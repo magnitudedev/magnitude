@@ -65,8 +65,11 @@
 #define ROUTED_DOWN_PUB_R(R_LIT, FIRST_VAR, HIDDEN_VAR, M_VAR, K_VAR, TOT) \
     if ((R_LIT) < DOWN_R) { \
         const uint _rdpr_n = (FIRST_VAR) + (R_LIT); \
-        if (_rdpr_n < (HIDDEN_VAR) && SEISMIC_LANE % DOWN_LANES == (R_LIT)) \
-            ROUTED_PROJECTED_PUT((M_VAR), (K_VAR), uint64_t(_rdpr_n), projection_gemv_acc_get((TOT), (R_LIT), 0u)); \
+        if (_rdpr_n < (HIDDEN_VAR) && SEISMIC_LANE % DOWN_LANES == (R_LIT)) { \
+            float _rdpr_v; \
+            PROJECTION_GEMV_ACC_GET((TOT), (R_LIT), 0u, _rdpr_v); \
+            ROUTED_PROJECTED_PUT((M_VAR), (K_VAR), uint64_t(_rdpr_n), _rdpr_v); \
+        } \
     }
 
 // Workgroup (x, m)'s projections of every choice, each channel's by one lane.
@@ -119,7 +122,8 @@
         if ((R) < DOWN_R) {                                                                                            \
             const uint _dpr_n = first + (R);                                                                           \
             if (_dpr_n < hidden && SEISMIC_LANE % DOWN_LANES == (R)) {                                                 \
-                const float _dpr_v = projection_gemv_acc_get(totals, (R), (I));                                        \
+                float _dpr_v;                                                                                          \
+                PROJECTION_GEMV_ACC_GET(totals, (R), (I), _dpr_v);                                                     \
                 ROUTED_PROJECTED_PUT((M_VAL), (K_VAL), uint64_t(_dpr_n), _dpr_v);                                      \
             }                                                                                                          \
         }                                                                                                              \

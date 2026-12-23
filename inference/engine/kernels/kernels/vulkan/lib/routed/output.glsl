@@ -33,8 +33,11 @@
 #define ROUTED_OUTPUT_PROJ_PUT_R(R_LIT, FIRST_VAR, HIDDEN_VAR, M_VAR, CHOICE_VAR, TOT) \
     if ((R_LIT) < OUTPUT_R) { \
         const uint _ropp_n = (FIRST_VAR) + (R_LIT); \
-        if (_ropp_n < (HIDDEN_VAR) && SEISMIC_LANE % OUTPUT_LANES == (R_LIT)) \
-            ROUTED_PROJECTED_PUT((M_VAR), (CHOICE_VAR), uint64_t(_ropp_n), projection_gemv_acc_get((TOT), (R_LIT), 0u)); \
+        if (_ropp_n < (HIDDEN_VAR) && SEISMIC_LANE % OUTPUT_LANES == (R_LIT)) { \
+            float _ropp_v; \
+            PROJECTION_GEMV_ACC_GET((TOT), (R_LIT), 0u, _ropp_v); \
+            ROUTED_PROJECTED_PUT((M_VAR), (CHOICE_VAR), uint64_t(_ropp_n), _ropp_v); \
+        } \
     }
 
 // The projection launch: each (row, choice)'s, and the shared expert's,
@@ -114,7 +117,8 @@
         if ((R) < OUTPUT_R) {                                                                                          \
             const uint _opr_n = first + (R);                                                                           \
             if (_opr_n < hidden && SEISMIC_LANE % OUTPUT_LANES == (R)) {                                               \
-                const float _opr_v = projection_gemv_acc_get(totals, (R), (I));                                        \
+                float _opr_v;                                                                                          \
+                PROJECTION_GEMV_ACC_GET(totals, (R), (I), _opr_v);                                                     \
                 ROUTED_PROJECTED_PUT((M_VAL), (K_VAL), uint64_t(_opr_n), _opr_v);                                      \
             }                                                                                                          \
         }                                                                                                              \

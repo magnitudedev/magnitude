@@ -4632,6 +4632,7 @@ dependencies = [
  "seismic-native-cpu",
  "seismic-native-library",
  "seismic-native-target",
+ "seismic-threads",
  "seismic-topology",
  "spirv-tools",
  "tracing",

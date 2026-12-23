@@ -110,8 +110,11 @@ void readout_project_rows_gather_choice() {
             const int token = element_i32_at(selected + uint64_t(n) * SEISMIC_TOKEN_ROWS_STRIDE_2 * 4ul); \
             if (token < 0 || uint64_t(token) >= SEISMIC_DIM_V) \
                 out_put(row, uint64_t(n) * SEISMIC_RESULT_0_STRIDE_1, uintBitsToFloat(0xff800000u)); \
-            else \
-                projection_put(logits_at(row), 0u, n, projection_gemv_acc_get(totals, (R_LIT), 0u)); \
+            else { \
+                float _rgp_v; \
+                PROJECTION_GEMV_ACC_GET(totals, (R_LIT), 0u, _rgp_v); \
+                projection_put(logits_at(row), 0u, n, _rgp_v); \
+            } \
         } \
     }
     READOUT_GATHER_PUT_R(0u)

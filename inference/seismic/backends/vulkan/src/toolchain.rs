@@ -130,8 +130,19 @@ impl Toolchain for VulkanToolchain {
         let modules = source
             .entries
             .iter()
-            .map(|entry| formation::form(&source.text, entry, environment))
-            .collect::<Result<Vec<_>, _>>()?;
+            .map(|entry| {
+                let mut guard = formation::InFlightCompile::begin(
+                    "formation::form",
+                    &entry.symbol,
+                    None,
+                    entry.group_size,
+                    &entry.constants,
+                );
+                let words = formation::form(&source.text, entry, environment)?;
+                guard.set_words(words.len());
+                Ok(words)
+            })
+            .collect::<Result<Vec<_>, NativeCompilationError>>()?;
         let entries = modules
             .iter()
             .map(Vec::as_slice)

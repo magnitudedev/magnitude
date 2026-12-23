@@ -637,16 +637,20 @@ uint projection_gemv_sums_float(const bool f32, uint word, const uint maxm, uint
     return 4u * (word + (f32 ? 8u : 4u) * maxm * chunk);
 }
 
-// The eight staged values at `at` (`projection_gemv_x_word`), read through
-// the unified `seismic_shared_u32` block.
-void projection_gemv_x8(const int act, const bool f32, uint at, uint chunk, out vec4 xe, out vec4 xo) {
-    if (f32) {
-        xe = uintBitsToFloat(PROJECTION_SH_UVEC4_LOAD(at));
-        xo = uintBitsToFloat(PROJECTION_SH_UVEC4_LOAD(at + chunk));
-    } else {
-        element_split8(act, PROJECTION_SH_UVEC4_LOAD(at), xe, xo);
-    }
-}
+// The eight staged values at `AT_ARG` (`projection_gemv_x_word`), read directly
+// inside the entry function through the unified `seismic_shared_u32` block so
+// no non-inlined helper touches Workgroup LDS under `inline_calls = false`
+// (`AMD_PROPRIETARY` LLPC, Issue #716).
+#define PROJECTION_GEMV_X8_INLINE(ACT_ARG, F32_ARG, AT_ARG, CHUNK_ARG, XE_OUT, XO_OUT) \
+    do { \
+        const uint _pgx_at = (AT_ARG); \
+        if (F32_ARG) { \
+            (XE_OUT) = uintBitsToFloat(PROJECTION_SH_UVEC4_LOAD(_pgx_at)); \
+            (XO_OUT) = uintBitsToFloat(PROJECTION_SH_UVEC4_LOAD(_pgx_at + (CHUNK_ARG))); \
+        } else { \
+            element_split8((ACT_ARG), PROJECTION_SH_UVEC4_LOAD(_pgx_at), (XE_OUT), (XO_OUT)); \
+        } \
+    } while (false)
 // The register arrays are sized for the largest R and bound; every loop over
 // weight rows runs to `r_rows` and every loop over activation rows to `maxm`,
 // both literals in each pipeline, so the driver unrolls only the iterations
@@ -695,34 +699,46 @@ uint projection_gemv_first_row(const uint r_rows, const uint lanes, uint tile) {
         } \
     } while (false)
 
-float projection_gemv_inverse(projection_prologue in_, uint m) {
-    const uint at = m * PROJECTION_RMS_PARTS;
-    if (in_.kind == PROJECTION_ORDERED_RMS || in_.kind == PROJECTION_ORDERED_SUMMED)
-        return PROJECTION_SH_F32_LOAD(at);
-    const float sum = ((PROJECTION_SH_F32_LOAD(at) + PROJECTION_SH_F32_LOAD(at + 1u))
-                          + (PROJECTION_SH_F32_LOAD(at + 2u) + PROJECTION_SH_F32_LOAD(at + 3u)))
-        + ((PROJECTION_SH_F32_LOAD(at + 4u) + PROJECTION_SH_F32_LOAD(at + 5u))
-            + (PROJECTION_SH_F32_LOAD(at + 6u) + PROJECTION_SH_F32_LOAD(at + 7u)));
-    return inversesqrt(seismic_div_rn(sum, float(in_.columns)) + in_.eps);
-}
+// The norm inverse of row `M_ARG` read directly from the unified
+// `seismic_shared_u32` block inside the entry function (zero non-entry
+// Workgroup LDS loads under `inline_calls = false`, Issue #716).
+#define PROJECTION_GEMV_INVERSE_INLINE(IN_ARG, M_ARG, OUT_INV) \
+    do { \
+        const projection_prologue _pgi_in = (IN_ARG); \
+        const uint _pgi_at = (M_ARG) * PROJECTION_RMS_PARTS; \
+        if (_pgi_in.kind == PROJECTION_ORDERED_RMS || _pgi_in.kind == PROJECTION_ORDERED_SUMMED) { \
+            (OUT_INV) = PROJECTION_SH_F32_LOAD(_pgi_at); \
+        } else { \
+            const float _pgi_sum = ((PROJECTION_SH_F32_LOAD(_pgi_at) + PROJECTION_SH_F32_LOAD(_pgi_at + 1u)) \
+                                      + (PROJECTION_SH_F32_LOAD(_pgi_at + 2u) + PROJECTION_SH_F32_LOAD(_pgi_at + 3u))) \
+                + ((PROJECTION_SH_F32_LOAD(_pgi_at + 4u) + PROJECTION_SH_F32_LOAD(_pgi_at + 5u)) \
+                    + (PROJECTION_SH_F32_LOAD(_pgi_at + 6u) + PROJECTION_SH_F32_LOAD(_pgi_at + 7u))); \
+            (OUT_INV) = inversesqrt(seismic_div_rn(_pgi_sum, float(_pgi_in.columns)) + _pgi_in.eps); \
+        } \
+    } while (false)
 
-// The norm inverse of row m (0 without a norm).
-float projection_gemv_norm_inverse(projection_prologue in_, const int norm, uint m) {
-    return norm == PROJECTION_NORM_SHARED ? projection_gemv_inverse(in_, m) : 0.0;
-}
+// The norm inverse of row `M_ARG` (0 without a norm).
+#define PROJECTION_GEMV_NORM_INVERSE_INLINE(IN_ARG, NORM_ARG, M_ARG, OUT_INV) \
+    do { \
+        if ((NORM_ARG) == PROJECTION_NORM_SHARED) { \
+            PROJECTION_GEMV_INVERSE_INLINE((IN_ARG), (M_ARG), (OUT_INV)); \
+        } else { \
+            (OUT_INV) = 0.0; \
+        } \
+    } while (false)
 
 // The global scales of the workgroup's NVFP4 operand rows (recipes 1 and 2).
 #if PACKETS_ANY_OPERAND_RECIPE(1) || PACKETS_ANY_OPERAND_RECIPE(2)
 #define projection_gemv_globals(IN_ARG, NORM_ARG, M_ROWS_ARG) \
     do { \
         const projection_prologue _pgg_in = (IN_ARG); \
-        const int _pgg_norm = (NORM_ARG); \
         const uint _pgg_m_rows = (M_ROWS_ARG); \
         barrier(); \
         bool _pgg_held; \
         for (uint _pgg_m = SEISMIC_SUBGROUP; seismic_steer(_pgg_held, _pgg_m < _pgg_m_rows); _pgg_m += SEISMIC_SUBGROUPS) { \
             const uint _pgg_row = _pgg_held ? _pgg_m : _pgg_m_rows - 1u; \
-            const float _pgg_inv = projection_gemv_norm_inverse(_pgg_in, _pgg_norm, _pgg_row); \
+            float _pgg_inv; \
+            PROJECTION_GEMV_NORM_INVERSE_INLINE(_pgg_in, (NORM_ARG), _pgg_row, _pgg_inv); \
             uint _pgg_amax = 0u; \
             seismic_strided(uint, _pgg_k, 8u * SEISMIC_LANE, _pgg_in.columns, 8u * 32u) { \
                 vec4 _pgg_e, _pgg_o; \
@@ -743,19 +759,27 @@ float projection_gemv_norm_inverse(projection_prologue in_, const int norm, uint
 #define projection_gemv_globals(IN_ARG, NORM_ARG, M_ROWS_ARG) do {} while (false)
 #endif
 
-// The staged prologue output of x[m, k..k+8), as the prologue's operands.
-void projection_gemv_prologue8(projection_prologue in_, const int norm, uint m, uint k, out vec4 even, out vec4 odd) {
-    const float g = projection_operands_need_global(in_.operands) ? PROJECTION_SH_F32_LOAD(PROJECTION_GEMV_GLOBALS + m) : 0.0;
-    projection_operand_load8(in_, m, k, projection_gemv_norm_inverse(in_, norm, m), g, even, odd);
-}
+// The staged prologue output of x[m, k..k+8), as the prologue's operands,
+// reading any Workgroup LDS inverse/global scale directly in the entry body.
+#define PROJECTION_GEMV_PROLOGUE8_INLINE(IN_ARG, NORM_ARG, M_ARG, K_ARG, EVEN_OUT, ODD_OUT) \
+    do { \
+        const uint _pgp_m = (M_ARG); \
+        const float _pgp_g = projection_operands_need_global((IN_ARG).operands) \
+            ? PROJECTION_SH_F32_LOAD(PROJECTION_GEMV_GLOBALS + _pgp_m) : 0.0; \
+        float _pgp_inv; \
+        PROJECTION_GEMV_NORM_INVERSE_INLINE((IN_ARG), (NORM_ARG), _pgp_m, _pgp_inv); \
+        projection_operand_load8((IN_ARG), _pgp_m, (K_ARG), _pgp_inv, _pgp_g, (EVEN_OUT), (ODD_OUT)); \
+    } while (false)
 
 #if PACKETS_ANY_OPERAND_RECIPE(3)
 #define PROJECTION_GEMV_STAGE_MXFP8(IN_VAR, NORM_VAR, ITEM_VAR, ITEMS_VAR, M_VAR, FIRST_VAR, LOCAL_VAR, STEP_VAR, EVEN_VAR, ODD_VAR) \
     if ((IN_VAR).operands == PROJECTION_OPERANDS_MXFP8) { \
         uint _pgst_peak = 0u; \
         if ((ITEM_VAR) < (ITEMS_VAR)) { \
+            float _pgst_inv; \
+            PROJECTION_GEMV_NORM_INVERSE_INLINE((IN_VAR), (NORM_VAR), (M_VAR), _pgst_inv); \
             projection_load8((IN_VAR), (M_VAR), 32u * ((FIRST_VAR) + (LOCAL_VAR)) + 8u * (STEP_VAR), \
-                projection_gemv_norm_inverse((IN_VAR), (NORM_VAR), (M_VAR)), EVEN_VAR, ODD_VAR); \
+                _pgst_inv, EVEN_VAR, ODD_VAR); \
             _pgst_peak = nvfp4_peak(0u, EVEN_VAR, ODD_VAR); \
         } \
         _pgst_peak = max(_pgst_peak, subgroupShuffleXor(_pgst_peak, 1u)); \
@@ -791,7 +815,7 @@ void projection_gemv_prologue8(projection_prologue in_, const int norm, uint m, 
             vec4 _pgst_even = vec4(0.0), _pgst_odd = vec4(0.0); \
             PROJECTION_GEMV_STAGE_MXFP8(_pgst_in, (NORM_ARG), _pgst_item, _pgst_items, _pgst_m, _pgst_first, _pgst_local, _pgst_step, _pgst_even, _pgst_odd) \
             if (_pgst_item < _pgst_items) { \
-                projection_gemv_prologue8(_pgst_in, (NORM_ARG), _pgst_m, 32u * (_pgst_first + _pgst_local) + 8u * _pgst_step, _pgst_even, _pgst_odd); \
+                PROJECTION_GEMV_PROLOGUE8_INLINE(_pgst_in, (NORM_ARG), _pgst_m, 32u * (_pgst_first + _pgst_local) + 8u * _pgst_step, _pgst_even, _pgst_odd); \
             } \
             float _pgst_sum = 0.0; \
             if (_pgst_item < _pgst_items) { \
@@ -848,9 +872,7 @@ float projection_code_dot8(const int kind, packets_packet packet, uint step, con
 // Register-only GEMV accumulator (up to 4 weight rows x 8 activation rows),
 // stored as `vec4` fields rather than a `Function`-class array so Windows
 // `AMD_PROPRIETARY` LLPC (`inline_calls = false`) never sees a dynamic
-// `OpAccessChain` into a `Function` array (#500, #716) AND `projection_gemv_step`
-// stays a single compact leaf helper (zero barriers, zero subgroup ops) instead
-// of macro-duplicating across R x M (#469, #473).
+// `OpAccessChain` into a `Function` array (#500, #716).
 struct projection_gemv_acc {
     vec4 lo0, hi0;
     vec4 lo1, hi1;
@@ -864,107 +886,160 @@ projection_gemv_acc projection_gemv_acc_zero() {
         vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0));
 }
 
-float projection_gemv_acc_get(projection_gemv_acc a, uint r, uint m) {
-    const vec4 v = (r == 0u) ? (m < 4u ? a.lo0 : a.hi0)
-        : (r == 1u) ? (m < 4u ? a.lo1 : a.hi1)
-        : (r == 2u) ? (m < 4u ? a.lo2 : a.hi2)
-        : (m < 4u ? a.lo3 : a.hi3);
-    const uint k = m & 3u;
-    return k == 0u ? v.x : (k == 1u ? v.y : (k == 2u ? v.z : v.w));
-}
-
-void projection_gemv_row_step(const int kind, const uint maxm, const bool f32, const bool arithmetic,
-    const int act, projection_weights w, uint n, uint p, uint local, uint m_rows, uint chunk, uint word,
-    uint sums, inout vec4 acc_lo, inout vec4 acc_hi) {
-    const packets_packet pkt = projection_packet(kind, w, n, p);
-    [[unroll]] for (uint step = 0u; step < 4u; ++step) {
-        const float scale = packets_scale(kind, pkt, step);
-        if (maxm == 1u) {
-            if (m_rows > 0u) {
-                vec4 xe, xo;
-                projection_gemv_x8(act, f32, projection_gemv_x_word(f32, word, 0u, step, chunk, local), chunk, xe, xo);
-                acc_lo.x = seismic_fma_rn(scale, projection_code_dot8(kind, pkt, step, arithmetic, xe, xo), acc_lo.x);
-            }
-        } else {
-            vec4 ce, co;
-            packets_codes(kind, pkt, step, arithmetic, ce, co);
-#define PROJECTION_GEMV_ROW_M(M_LIT, COMP) \
-            if ((M_LIT) < maxm && (M_LIT) < m_rows) { \
-                vec4 xe, xo; \
-                projection_gemv_x8(act, f32, projection_gemv_x_word(f32, word, (M_LIT), step, chunk, local), chunk, xe, xo); \
-                COMP = seismic_fma_rn(scale, projection_dot8(ce, co, xe, xo), COMP); \
-            }
-            PROJECTION_GEMV_ROW_M(0u, acc_lo.x)
-            PROJECTION_GEMV_ROW_M(1u, acc_lo.y)
-            PROJECTION_GEMV_ROW_M(2u, acc_lo.z)
-            PROJECTION_GEMV_ROW_M(3u, acc_lo.w)
-            PROJECTION_GEMV_ROW_M(4u, acc_hi.x)
-            PROJECTION_GEMV_ROW_M(5u, acc_hi.y)
-            PROJECTION_GEMV_ROW_M(6u, acc_hi.z)
-            PROJECTION_GEMV_ROW_M(7u, acc_hi.w)
-#undef PROJECTION_GEMV_ROW_M
-        }
-    }
-#if PACKETS_ANY_BIASED
-    if (packets_biased(kind)) {
-        const bool single = packets_groups(kind) == 1u;
-        const float b0 = packets_bias(kind, pkt, 0u);
-        const float b1 = single ? b0 : packets_bias(kind, pkt, 1u);
-#define PROJECTION_GEMV_ROW_BIAS(M_LIT, COMP) \
-        if ((M_LIT) < maxm && (M_LIT) < m_rows) { \
-            const float sx = PROJECTION_SH_F32_LOAD(sums + 2u * ((M_LIT) * chunk + local)); \
-            const float sy = PROJECTION_SH_F32_LOAD(sums + 2u * ((M_LIT) * chunk + local) + 1u); \
-            if (single) { \
-                COMP = seismic_fma_rn(b0, sx + sy, COMP); \
-            } else { \
-                COMP = seismic_fma_rn(b0, sx, COMP); \
-                COMP = seismic_fma_rn(b1, sy, COMP); \
-            } \
-        }
-        PROJECTION_GEMV_ROW_BIAS(0u, acc_lo.x)
-        PROJECTION_GEMV_ROW_BIAS(1u, acc_lo.y)
-        PROJECTION_GEMV_ROW_BIAS(2u, acc_lo.z)
-        PROJECTION_GEMV_ROW_BIAS(3u, acc_lo.w)
-        PROJECTION_GEMV_ROW_BIAS(4u, acc_hi.x)
-        PROJECTION_GEMV_ROW_BIAS(5u, acc_hi.y)
-        PROJECTION_GEMV_ROW_BIAS(6u, acc_hi.z)
-        PROJECTION_GEMV_ROW_BIAS(7u, acc_hi.w)
-#undef PROJECTION_GEMV_ROW_BIAS
-    }
-#endif
-}
-
-void projection_gemv_step(const int kind, const uint r_rows, const uint maxm, const bool f32, const bool arithmetic,
-    const int act, projection_weights w, uint first_row, uint rows, uint p, uint local, uint m_rows, uint chunk,
-    uint word, inout projection_gemv_acc acc) {
-    const uint sums = projection_gemv_sums_float(f32, word, maxm, chunk);
-    if (0u < r_rows) projection_gemv_row_step(kind, maxm, f32, arithmetic, act, w, min(first_row + 0u, rows - 1u), p, local, m_rows, chunk, word, sums, acc.lo0, acc.hi0);
-    if (1u < r_rows) projection_gemv_row_step(kind, maxm, f32, arithmetic, act, w, min(first_row + 1u, rows - 1u), p, local, m_rows, chunk, word, sums, acc.lo1, acc.hi1);
-    if (2u < r_rows) projection_gemv_row_step(kind, maxm, f32, arithmetic, act, w, min(first_row + 2u, rows - 1u), p, local, m_rows, chunk, word, sums, acc.lo2, acc.hi2);
-    if (3u < r_rows) projection_gemv_row_step(kind, maxm, f32, arithmetic, act, w, min(first_row + 3u, rows - 1u), p, local, m_rows, chunk, word, sums, acc.lo3, acc.hi3);
-}
-
-#define PROJECTION_GEMV_REDUCE_VEC4(V, M_OFF, MAXM, M_ROWS, LANES) \
+// Inline accumulator element extraction: avoids passing the 128-byte
+// `projection_gemv_acc` struct by value into a non-inlined helper and
+// constant-folds to a single field load when `R_EXPR` and `M_EXPR` are
+// literals (`output.glsl`, `down.glsl`, `readout_project_rows.comp`).
+#define PROJECTION_GEMV_ACC_GET(ACC, R_EXPR, M_EXPR, OUT_VAL) \
     do { \
-        if ((M_OFF) + 0u < (MAXM)) { if ((M_OFF) + 0u < (M_ROWS)) { REDUCE_LANES_SUM_INLINE((V).x, (LANES), (V).x); } else { (V).x = 0.0; } } \
-        if ((M_OFF) + 1u < (MAXM)) { if ((M_OFF) + 1u < (M_ROWS)) { REDUCE_LANES_SUM_INLINE((V).y, (LANES), (V).y); } else { (V).y = 0.0; } } \
-        if ((M_OFF) + 2u < (MAXM)) { if ((M_OFF) + 2u < (M_ROWS)) { REDUCE_LANES_SUM_INLINE((V).z, (LANES), (V).z); } else { (V).z = 0.0; } } \
-        if ((M_OFF) + 3u < (MAXM)) { if ((M_OFF) + 3u < (M_ROWS)) { REDUCE_LANES_SUM_INLINE((V).w, (LANES), (V).w); } else { (V).w = 0.0; } } \
+        const vec4 _pgag_v = ((R_EXPR) == 0u) ? ((M_EXPR) < 4u ? (ACC).lo0 : (ACC).hi0) \
+            : ((R_EXPR) == 1u) ? ((M_EXPR) < 4u ? (ACC).lo1 : (ACC).hi1) \
+            : ((R_EXPR) == 2u) ? ((M_EXPR) < 4u ? (ACC).lo2 : (ACC).hi2) \
+            : ((M_EXPR) < 4u ? (ACC).lo3 : (ACC).hi3); \
+        const uint _pgag_k = (M_EXPR) & 3u; \
+        (OUT_VAL) = _pgag_k == 0u ? _pgag_v.x : (_pgag_k == 1u ? _pgag_v.y : (_pgag_k == 2u ? _pgag_v.z : _pgag_v.w)); \
     } while (false)
 
-#define PROJECTION_GEMV_REDUCE_ROW(R_LIT, R_ROWS, MAXM, M_ROWS, LANES, PAIRED, LO1, HI1, LO2, HI2) \
-    if ((R_LIT) < (R_ROWS)) { \
-        PROJECTION_GEMV_REDUCE_VEC4(LO1, 0u, MAXM, M_ROWS, LANES); \
-        if ((MAXM) > 4u) { PROJECTION_GEMV_REDUCE_VEC4(HI1, 4u, MAXM, M_ROWS, LANES); } \
+// Helper macro to add `DELTA` into the `M_VAR`-th component of `(LO, HI)`
+// without dynamic `OpAccessChain` into a `Function` vector/array (#500, #716).
+#define PROJECTION_GEMV_ACC_FMA_M(MAXM_ARG, M_VAR, A_VAL, B_VAL, LO_VAR, HI_VAR) \
+    do { \
+        if ((M_VAR) == 0u) (LO_VAR).x = seismic_fma_rn((A_VAL), (B_VAL), (LO_VAR).x); \
+        else if ((M_VAR) == 1u) (LO_VAR).y = seismic_fma_rn((A_VAL), (B_VAL), (LO_VAR).y); \
+        else if ((M_VAR) == 2u) (LO_VAR).z = seismic_fma_rn((A_VAL), (B_VAL), (LO_VAR).z); \
+        else if ((M_VAR) == 3u) (LO_VAR).w = seismic_fma_rn((A_VAL), (B_VAL), (LO_VAR).w); \
+        else if ((MAXM_ARG) > 4u) { \
+            if ((M_VAR) == 4u) (HI_VAR).x = seismic_fma_rn((A_VAL), (B_VAL), (HI_VAR).x); \
+            else if ((M_VAR) == 5u) (HI_VAR).y = seismic_fma_rn((A_VAL), (B_VAL), (HI_VAR).y); \
+            else if ((M_VAR) == 6u) (HI_VAR).z = seismic_fma_rn((A_VAL), (B_VAL), (HI_VAR).z); \
+            else (HI_VAR).w = seismic_fma_rn((A_VAL), (B_VAL), (HI_VAR).w); \
+        } \
+    } while (false)
+
+#if PACKETS_ANY_BIASED
+#define PROJECTION_GEMV_STEP_BIAS(MAXM_ARG) \
+    if (packets_biased(_pgs_kind)) { \
+        const bool _pgs_single = packets_groups(_pgs_kind) == 1u; \
+        const float _pgs_b0 = packets_bias(_pgs_kind, _pgs_pkt, 0u); \
+        const float _pgs_b1 = _pgs_single ? _pgs_b0 : packets_bias(_pgs_kind, _pgs_pkt, 1u); \
+        for (uint _pgs_m = 0u; _pgs_m < (MAXM_ARG); ++_pgs_m) { \
+            if (_pgs_m < _pgs_m_rows) { \
+                const float _pgs_sx = PROJECTION_SH_F32_LOAD(_pgs_sums + 2u * (_pgs_m * _pgs_chunk + _pgs_local)); \
+                const float _pgs_sy = PROJECTION_SH_F32_LOAD(_pgs_sums + 2u * (_pgs_m * _pgs_chunk + _pgs_local) + 1u); \
+                if (_pgs_single) { \
+                    PROJECTION_GEMV_ACC_FMA_M(MAXM_ARG, _pgs_m, _pgs_b0, _pgs_sx + _pgs_sy, _pgs_lo, _pgs_hi); \
+                } else { \
+                    PROJECTION_GEMV_ACC_FMA_M(MAXM_ARG, _pgs_m, _pgs_b0, _pgs_sx, _pgs_lo, _pgs_hi); \
+                    PROJECTION_GEMV_ACC_FMA_M(MAXM_ARG, _pgs_m, _pgs_b1, _pgs_sy, _pgs_lo, _pgs_hi); \
+                } \
+            } \
+        } \
+    }
+#else
+#define PROJECTION_GEMV_STEP_BIAS(MAXM_ARG)
+#endif
+
+// Entry-inlined packet accumulation step across `R_ROWS_ARG` weight rows and
+// up to `MAXM_ARG` activation rows: keeps every Workgroup LDS load directly
+// inside the entry function (zero cross-call LDS reads), eliminates the
+// 15-parameter / >32-VGPR ABI call boundary spilling `acc_hi` on Windows
+// `AMD_PROPRIETARY` LLPC (`inline_calls = false`, Issue #716), and keeps
+// `R_ROWS_ARG`, `MAXM_ARG`, `F32_ARG`, and `ARITHMETIC_ARG` as compile-time
+// literals so dead rows (`>= MAXM_ARG`) and dead `f32` branches prune cleanly
+// without bloating SPIR-V word counts (#469, #473).
+#define PROJECTION_GEMV_STEP_INLINE(KIND_EXPR, R_ROWS_ARG, MAXM_ARG, F32_ARG, ARITHMETIC_ARG, ACT_EXPR, W_EXPR, \
+    FIRST_ROW_EXPR, ROWS_EXPR, P_EXPR, LOCAL_EXPR, M_ROWS_EXPR, CHUNK_EXPR, WORD_EXPR, SUMS_EXPR, ACC_VAR) \
+    do { \
+        const int _pgs_kind = (KIND_EXPR); \
+        const uint _pgs_first_row = (FIRST_ROW_EXPR), _pgs_rows = (ROWS_EXPR); \
+        const uint _pgs_p = (P_EXPR), _pgs_local = (LOCAL_EXPR); \
+        const uint _pgs_m_rows = (M_ROWS_EXPR), _pgs_chunk = (CHUNK_EXPR); \
+        const uint _pgs_word = (WORD_EXPR), _pgs_sums = (SUMS_EXPR); \
+        for (uint _pgs_r = 0u; _pgs_r < (R_ROWS_ARG); ++_pgs_r) { \
+            vec4 _pgs_lo = ((R_ROWS_ARG) == 1u || _pgs_r == 0u) ? (ACC_VAR).lo0 \
+                : (_pgs_r == 1u ? (ACC_VAR).lo1 : (_pgs_r == 2u ? (ACC_VAR).lo2 : (ACC_VAR).lo3)); \
+            vec4 _pgs_hi = vec4(0.0); \
+            if ((MAXM_ARG) > 4u) { \
+                _pgs_hi = ((R_ROWS_ARG) == 1u || _pgs_r == 0u) ? (ACC_VAR).hi0 \
+                    : (_pgs_r == 1u ? (ACC_VAR).hi1 : (_pgs_r == 2u ? (ACC_VAR).hi2 : (ACC_VAR).hi3)); \
+            } \
+            const packets_packet _pgs_pkt = projection_packet(_pgs_kind, (W_EXPR), min(_pgs_first_row + _pgs_r, _pgs_rows - 1u), _pgs_p); \
+            for (uint _pgs_step = 0u; _pgs_step < 4u; ++_pgs_step) { \
+                const float _pgs_scale = packets_scale(_pgs_kind, _pgs_pkt, _pgs_step); \
+                if ((MAXM_ARG) == 1u) { \
+                    if (_pgs_m_rows > 0u) { \
+                        vec4 _pgs_xe, _pgs_xo; \
+                        PROJECTION_GEMV_X8_INLINE((ACT_EXPR), (F32_ARG), \
+                            projection_gemv_x_word((F32_ARG), _pgs_word, 0u, _pgs_step, _pgs_chunk, _pgs_local), \
+                            _pgs_chunk, _pgs_xe, _pgs_xo); \
+                        _pgs_lo.x = seismic_fma_rn(_pgs_scale, projection_code_dot8(_pgs_kind, _pgs_pkt, _pgs_step, (ARITHMETIC_ARG), _pgs_xe, _pgs_xo), _pgs_lo.x); \
+                    } \
+                } else { \
+                    vec4 _pgs_ce, _pgs_co; \
+                    packets_codes(_pgs_kind, _pgs_pkt, _pgs_step, (ARITHMETIC_ARG), _pgs_ce, _pgs_co); \
+                    for (uint _pgs_m = 0u; _pgs_m < (MAXM_ARG); ++_pgs_m) { \
+                        if (_pgs_m < _pgs_m_rows) { \
+                            vec4 _pgs_xe, _pgs_xo; \
+                            PROJECTION_GEMV_X8_INLINE((ACT_EXPR), (F32_ARG), \
+                                projection_gemv_x_word((F32_ARG), _pgs_word, _pgs_m, _pgs_step, _pgs_chunk, _pgs_local), \
+                                _pgs_chunk, _pgs_xe, _pgs_xo); \
+                            const float _pgs_dot = projection_dot8(_pgs_ce, _pgs_co, _pgs_xe, _pgs_xo); \
+                            PROJECTION_GEMV_ACC_FMA_M(MAXM_ARG, _pgs_m, _pgs_scale, _pgs_dot, _pgs_lo, _pgs_hi); \
+                        } \
+                    } \
+                } \
+            } \
+            PROJECTION_GEMV_STEP_BIAS(MAXM_ARG) \
+            if ((R_ROWS_ARG) == 1u) { \
+                (ACC_VAR).lo0 = _pgs_lo; \
+                if ((MAXM_ARG) > 4u) (ACC_VAR).hi0 = _pgs_hi; \
+            } else if (_pgs_r == 0u) { \
+                (ACC_VAR).lo0 = _pgs_lo; \
+                if ((MAXM_ARG) > 4u) (ACC_VAR).hi0 = _pgs_hi; \
+            } else if (_pgs_r == 1u) { \
+                (ACC_VAR).lo1 = _pgs_lo; \
+                if ((MAXM_ARG) > 4u) (ACC_VAR).hi1 = _pgs_hi; \
+            } else if (_pgs_r == 2u) { \
+                (ACC_VAR).lo2 = _pgs_lo; \
+                if ((MAXM_ARG) > 4u) (ACC_VAR).hi2 = _pgs_hi; \
+            } else { \
+                (ACC_VAR).lo3 = _pgs_lo; \
+                if ((MAXM_ARG) > 4u) (ACC_VAR).hi3 = _pgs_hi; \
+            } \
+        } \
+    } while (false)
+
+#define PROJECTION_GEMV_XOR_VEC4(V, M_OFF, MAXM, MASK) \
+    do { \
+        if ((M_OFF) + 0u < (MAXM)) (V).x += subgroupShuffleXor((V).x, (MASK)); \
+        if ((M_OFF) + 1u < (MAXM)) (V).y += subgroupShuffleXor((V).y, (MASK)); \
+        if ((M_OFF) + 2u < (MAXM)) (V).z += subgroupShuffleXor((V).z, (MASK)); \
+        if ((M_OFF) + 3u < (MAXM)) (V).w += subgroupShuffleXor((V).w, (MASK)); \
+    } while (false)
+
+#define PROJECTION_GEMV_REDUCE_STEP(LANES, MASK, MAXM, PAIRED, LO1, HI1, LO2, HI2) \
+    if ((LANES) >= 2u * (MASK)) { \
+        PROJECTION_GEMV_XOR_VEC4(LO1, 0u, MAXM, MASK); \
+        if ((MAXM) > 4u) { PROJECTION_GEMV_XOR_VEC4(HI1, 4u, MAXM, MASK); } \
         if (PAIRED) { \
-            PROJECTION_GEMV_REDUCE_VEC4(LO2, 0u, MAXM, M_ROWS, LANES); \
-            if ((MAXM) > 4u) { PROJECTION_GEMV_REDUCE_VEC4(HI2, 4u, MAXM, M_ROWS, LANES); } \
+            PROJECTION_GEMV_XOR_VEC4(LO2, 0u, MAXM, MASK); \
+            if ((MAXM) > 4u) { PROJECTION_GEMV_XOR_VEC4(HI2, 4u, MAXM, MASK); } \
         } \
     }
 
+#define PROJECTION_GEMV_REDUCE_ROW(R_LIT, R_ROWS, MAXM, M_ROWS, LANES, PAIRED, LO1, HI1, LO2, HI2) \
+    if ((R_LIT) < (R_ROWS)) { \
+        PROJECTION_GEMV_REDUCE_STEP(LANES, 16u, MAXM, PAIRED, LO1, HI1, LO2, HI2) \
+        PROJECTION_GEMV_REDUCE_STEP(LANES, 8u,  MAXM, PAIRED, LO1, HI1, LO2, HI2) \
+        PROJECTION_GEMV_REDUCE_STEP(LANES, 4u,  MAXM, PAIRED, LO1, HI1, LO2, HI2) \
+        PROJECTION_GEMV_REDUCE_STEP(LANES, 2u,  MAXM, PAIRED, LO1, HI1, LO2, HI2) \
+        PROJECTION_GEMV_REDUCE_STEP(LANES, 1u,  MAXM, PAIRED, LO1, HI1, LO2, HI2) \
+    }
+
 // The sums of one GEMV workgroup with the activation-row bound `MAXM_ARG`.
-// Staging, `barrier()`s, and subgroup reductions stay in the entry function
-// while `projection_gemv_step` stays a single compact leaf helper (#469, #716).
+// Staging, `barrier()`s, Workgroup LDS reads, and subgroup reductions stay in
+// the entry function while packet decode/dot math stays in compact pure leaf
+// helpers (#469, #716).
 #define projection_gemv_sums(WK_ARG, UK_ARG, PAIRED_ARG, R_ROWS_ARG, LANES_ARG, MAXM_ARG, F32_ARG, ARITHMETIC_ARG, \
     NORM_ARG, IN_ARG, W_ARG, U_ARG, M_ROWS_ARG, ROWS_ARG, K_ARG, TILE_ARG, TOTALS_ACC, TOTALS2_ACC) \
     do { \
@@ -981,6 +1056,7 @@ void projection_gemv_step(const int kind, const uint r_rows, const uint maxm, co
         TOTALS_ACC = projection_gemv_acc_zero(); \
         if (PAIRED_ARG) TOTALS2_ACC = projection_gemv_acc_zero(); \
         const uint _pgsu_word = projection_gemv_stage_word(_pgsu_in); \
+        const uint _pgsu_sums = projection_gemv_sums_float((F32_ARG), _pgsu_word, (MAXM_ARG), _pgsu_chunk); \
         for (uint _pgsu_first = 0u; _pgsu_first < _pgsu_packets; _pgsu_first += _pgsu_chunk) { \
             const uint _pgsu_count = min(_pgsu_chunk, _pgsu_packets - _pgsu_first); \
             barrier(); \
@@ -988,21 +1064,18 @@ void projection_gemv_step(const int kind, const uint r_rows, const uint maxm, co
             barrier(); \
             const uint _pgsu_first_row = projection_gemv_first_row((R_ROWS_ARG), (LANES_ARG), _pgsu_tile); \
             if (_pgsu_first_row < _pgsu_rows) { \
-                [[dont_unroll]] for (uint _pgsu_base = 0u; _pgsu_base < _pgsu_count; _pgsu_base += (LANES_ARG)) { \
-                    const uint _pgsu_local = _pgsu_base + _pgsu_sub; \
-                    if (_pgsu_packets % (LANES_ARG) == 0u || _pgsu_local < _pgsu_count) { \
-                        projection_gemv_step(_pgsu_wk, (R_ROWS_ARG), (MAXM_ARG), (F32_ARG), (ARITHMETIC_ARG), _pgsu_in.act, _pgsu_w, _pgsu_first_row, _pgsu_rows, \
-                            _pgsu_first + _pgsu_local, _pgsu_local, _pgsu_m_rows, _pgsu_chunk, _pgsu_word, TOTALS_ACC); \
-                    } \
-                } \
-                if (PAIRED_ARG) { \
+                for (uint _pgsu_pass = 0u; _pgsu_pass < ((PAIRED_ARG) ? 2u : 1u); ++_pgsu_pass) { \
+                    const int _pgsu_kind = ((PAIRED_ARG) && _pgsu_pass != 0u) ? _pgsu_uk : _pgsu_wk; \
+                    const projection_weights _pgsu_mat = ((PAIRED_ARG) && _pgsu_pass != 0u) ? _pgsu_u : _pgsu_w; \
+                    projection_gemv_acc _pgsu_acc = ((PAIRED_ARG) && _pgsu_pass != 0u) ? TOTALS2_ACC : TOTALS_ACC; \
                     [[dont_unroll]] for (uint _pgsu_base = 0u; _pgsu_base < _pgsu_count; _pgsu_base += (LANES_ARG)) { \
                         const uint _pgsu_local = _pgsu_base + _pgsu_sub; \
                         if (_pgsu_packets % (LANES_ARG) == 0u || _pgsu_local < _pgsu_count) { \
-                            projection_gemv_step(_pgsu_uk, (R_ROWS_ARG), (MAXM_ARG), (F32_ARG), (ARITHMETIC_ARG), _pgsu_in.act, _pgsu_u, _pgsu_first_row, _pgsu_rows, \
-                                _pgsu_first + _pgsu_local, _pgsu_local, _pgsu_m_rows, _pgsu_chunk, _pgsu_word, TOTALS2_ACC); \
+                            PROJECTION_GEMV_STEP_INLINE(_pgsu_kind, (R_ROWS_ARG), (MAXM_ARG), (F32_ARG), (ARITHMETIC_ARG), _pgsu_in.act, _pgsu_mat, _pgsu_first_row, _pgsu_rows, \
+                                _pgsu_first + _pgsu_local, _pgsu_local, _pgsu_m_rows, _pgsu_chunk, _pgsu_word, _pgsu_sums, _pgsu_acc); \
                         } \
                     } \
+                    if ((PAIRED_ARG) && _pgsu_pass != 0u) TOTALS2_ACC = _pgsu_acc; else TOTALS_ACC = _pgsu_acc; \
                 } \
             } \
         } \
@@ -1034,11 +1107,15 @@ void projection_gemv_step(const int kind, const uint r_rows, const uint maxm, co
                 const uint _pgv_r = _pgv_idx / (MAXM_ARG); \
                 const uint _pgv_m = _pgv_idx % (MAXM_ARG); \
                 if (_pgv_m < _pgv_m_rows && _pgv_first_row + _pgv_r < _pgv_rows) { \
-                    const float _pgv_first = projection_gemv_acc_get(_pgv_totals, _pgv_r, _pgv_m); \
-                    if (PAIRED_ARG) \
-                        projection_put_pair(_pgv_out, _pgv_m, _pgv_first_row + _pgv_r, _pgv_first, projection_gemv_acc_get(_pgv_totals2, _pgv_r, _pgv_m)); \
-                    else \
+                    float _pgv_first; \
+                    PROJECTION_GEMV_ACC_GET(_pgv_totals, _pgv_r, _pgv_m, _pgv_first); \
+                    if (PAIRED_ARG) { \
+                        float _pgv_second; \
+                        PROJECTION_GEMV_ACC_GET(_pgv_totals2, _pgv_r, _pgv_m, _pgv_second); \
+                        projection_put_pair(_pgv_out, _pgv_m, _pgv_first_row + _pgv_r, _pgv_first, _pgv_second); \
+                    } else { \
                         projection_put(_pgv_out, _pgv_m, _pgv_first_row + _pgv_r, _pgv_first); \
+                    } \
                 } \
             } \
         } \
@@ -1164,7 +1241,7 @@ void projection_gemv_step(const int kind, const uint r_rows, const uint maxm, co
                     barrier(); \
                     if (_pos_gid == 0u) { \
                         const uint _pos_lim = min(_pos_in.columns - _pos_bs * 8u, 512u); \
-                        _pos_sum = projection_ordered_accumulate_sram8(4u, _pos_lim, _pos_u, _pos_sum); \
+                        PROJECTION_ORDERED_ACCUMULATE_SRAM8_INLINE(4u, _pos_lim, _pos_u, _pos_sum); \
                     } \
                 } \
                 float _pos_total_sq; \
@@ -1235,30 +1312,40 @@ struct projection_ord_acc {
     vec4 r0, r1, r2, r3;
 };
 
-void projection_ord_fma_step(uint m, uint maxm, uint col, float w_val, inout projection_ord_acc acc) {
-    if (0u < maxm && 0u < m) acc.r0.x = seismic_fma_rn(PROJECTION_SH_F32_LOAD(64u + 0u * 256u + col), w_val, acc.r0.x);
-    if (1u < maxm && 1u < m) acc.r0.y = seismic_fma_rn(PROJECTION_SH_F32_LOAD(64u + 1u * 256u + col), w_val, acc.r0.y);
-    if (2u < maxm && 2u < m) acc.r0.z = seismic_fma_rn(PROJECTION_SH_F32_LOAD(64u + 2u * 256u + col), w_val, acc.r0.z);
-    if (3u < maxm && 3u < m) acc.r0.w = seismic_fma_rn(PROJECTION_SH_F32_LOAD(64u + 3u * 256u + col), w_val, acc.r0.w);
-    if (4u < maxm && 4u < m) acc.r1.x = seismic_fma_rn(PROJECTION_SH_F32_LOAD(64u + 4u * 256u + col), w_val, acc.r1.x);
-    if (5u < maxm && 5u < m) acc.r1.y = seismic_fma_rn(PROJECTION_SH_F32_LOAD(64u + 5u * 256u + col), w_val, acc.r1.y);
-    if (6u < maxm && 6u < m) acc.r1.z = seismic_fma_rn(PROJECTION_SH_F32_LOAD(64u + 6u * 256u + col), w_val, acc.r1.z);
-    if (7u < maxm && 7u < m) acc.r1.w = seismic_fma_rn(PROJECTION_SH_F32_LOAD(64u + 7u * 256u + col), w_val, acc.r1.w);
-    if (8u < maxm && 8u < m) acc.r2.x = seismic_fma_rn(PROJECTION_SH_F32_LOAD(64u + 8u * 256u + col), w_val, acc.r2.x);
-    if (9u < maxm && 9u < m) acc.r2.y = seismic_fma_rn(PROJECTION_SH_F32_LOAD(64u + 9u * 256u + col), w_val, acc.r2.y);
-    if (10u < maxm && 10u < m) acc.r2.z = seismic_fma_rn(PROJECTION_SH_F32_LOAD(64u + 10u * 256u + col), w_val, acc.r2.z);
-    if (11u < maxm && 11u < m) acc.r2.w = seismic_fma_rn(PROJECTION_SH_F32_LOAD(64u + 11u * 256u + col), w_val, acc.r2.w);
-    if (12u < maxm && 12u < m) acc.r3.x = seismic_fma_rn(PROJECTION_SH_F32_LOAD(64u + 12u * 256u + col), w_val, acc.r3.x);
-    if (13u < maxm && 13u < m) acc.r3.y = seismic_fma_rn(PROJECTION_SH_F32_LOAD(64u + 13u * 256u + col), w_val, acc.r3.y);
-    if (14u < maxm && 14u < m) acc.r3.z = seismic_fma_rn(PROJECTION_SH_F32_LOAD(64u + 14u * 256u + col), w_val, acc.r3.z);
-    if (15u < maxm && 15u < m) acc.r3.w = seismic_fma_rn(PROJECTION_SH_F32_LOAD(64u + 15u * 256u + col), w_val, acc.r3.w);
-}
-
-#define PROJECTION_ORD_STEP_S_TAIL(S_LIT, MAXM_EXPR, W_VAL) \
+// Entry-inlined ordered FMA step reading Workgroup LDS directly inside the
+// entry function (eliminating non-entry LDS loads and `inout projection_ord_acc`
+// pointer calls under `inline_calls = false`, Issue #716) in a single compact
+// loop over rows `0..MAXM_EXPR-1` to keep SPIR-V word count small (#469, #473).
+#define PROJECTION_ORD_FMA_INLINE(MAXM_EXPR, COL_VAR, W_VAR, ACC_VAR) \
     do { \
-        const uint _pog_col = _pog_sub + 8u * (S_LIT) + _pog_u; \
-        if (_pog_col < _pog_chunk) \
-            projection_ord_fma_step(_pog_m, (MAXM_EXPR), _pog_col, (W_VAL), _pog_acc); \
+        for (uint _pof_r = 0u; _pof_r < (MAXM_EXPR); ++_pof_r) { \
+            if (_pof_r < _pog_m) { \
+                const float _pof_x = PROJECTION_SH_F32_LOAD(64u + _pof_r * 256u + (COL_VAR)); \
+                if (_pof_r < 4u) { \
+                    if (_pof_r == 0u) (ACC_VAR).r0.x = seismic_fma_rn(_pof_x, (W_VAR), (ACC_VAR).r0.x); \
+                    else if (_pof_r == 1u) (ACC_VAR).r0.y = seismic_fma_rn(_pof_x, (W_VAR), (ACC_VAR).r0.y); \
+                    else if (_pof_r == 2u) (ACC_VAR).r0.z = seismic_fma_rn(_pof_x, (W_VAR), (ACC_VAR).r0.z); \
+                    else (ACC_VAR).r0.w = seismic_fma_rn(_pof_x, (W_VAR), (ACC_VAR).r0.w); \
+                } else if ((MAXM_EXPR) > 4u) { \
+                    if (_pof_r < 8u) { \
+                        if (_pof_r == 4u) (ACC_VAR).r1.x = seismic_fma_rn(_pof_x, (W_VAR), (ACC_VAR).r1.x); \
+                        else if (_pof_r == 5u) (ACC_VAR).r1.y = seismic_fma_rn(_pof_x, (W_VAR), (ACC_VAR).r1.y); \
+                        else if (_pof_r == 6u) (ACC_VAR).r1.z = seismic_fma_rn(_pof_x, (W_VAR), (ACC_VAR).r1.z); \
+                        else (ACC_VAR).r1.w = seismic_fma_rn(_pof_x, (W_VAR), (ACC_VAR).r1.w); \
+                    } else if (_pof_r < 12u) { \
+                        if (_pof_r == 8u) (ACC_VAR).r2.x = seismic_fma_rn(_pof_x, (W_VAR), (ACC_VAR).r2.x); \
+                        else if (_pof_r == 9u) (ACC_VAR).r2.y = seismic_fma_rn(_pof_x, (W_VAR), (ACC_VAR).r2.y); \
+                        else if (_pof_r == 10u) (ACC_VAR).r2.z = seismic_fma_rn(_pof_x, (W_VAR), (ACC_VAR).r2.z); \
+                        else (ACC_VAR).r2.w = seismic_fma_rn(_pof_x, (W_VAR), (ACC_VAR).r2.w); \
+                    } else { \
+                        if (_pof_r == 12u) (ACC_VAR).r3.x = seismic_fma_rn(_pof_x, (W_VAR), (ACC_VAR).r3.x); \
+                        else if (_pof_r == 13u) (ACC_VAR).r3.y = seismic_fma_rn(_pof_x, (W_VAR), (ACC_VAR).r3.y); \
+                        else if (_pof_r == 14u) (ACC_VAR).r3.z = seismic_fma_rn(_pof_x, (W_VAR), (ACC_VAR).r3.z); \
+                        else (ACC_VAR).r3.w = seismic_fma_rn(_pof_x, (W_VAR), (ACC_VAR).r3.w); \
+                    } \
+                } \
+            } \
+        } \
     } while (false)
 
 #define PROJECTION_ORD_PUT_ONE(R_LIT, MAXM_EXPR, VAL_EXPR) \
@@ -1323,24 +1410,15 @@ void projection_ord_fma_step(uint m, uint maxm, uint col, float w_val, inout pro
                     } \
                     PROJECTION_ORDERED_TRANSPOSE8_INLINE(_pog_wt0, _pog_wt1, _pog_wt2, _pog_wt3, _pog_wt4, _pog_wt5, _pog_wt6, _pog_wt7, _pog_u); \
                     if (_pog_w_row < _pog_n) { \
-                        if (_pog_sub + 64u <= _pog_chunk) { \
-                            projection_ord_fma_step(_pog_m, (MAXM_ARG), _pog_sub + 0u + _pog_u, _pog_wt0, _pog_acc); \
-                            projection_ord_fma_step(_pog_m, (MAXM_ARG), _pog_sub + 8u + _pog_u, _pog_wt1, _pog_acc); \
-                            projection_ord_fma_step(_pog_m, (MAXM_ARG), _pog_sub + 16u + _pog_u, _pog_wt2, _pog_acc); \
-                            projection_ord_fma_step(_pog_m, (MAXM_ARG), _pog_sub + 24u + _pog_u, _pog_wt3, _pog_acc); \
-                            projection_ord_fma_step(_pog_m, (MAXM_ARG), _pog_sub + 32u + _pog_u, _pog_wt4, _pog_acc); \
-                            projection_ord_fma_step(_pog_m, (MAXM_ARG), _pog_sub + 40u + _pog_u, _pog_wt5, _pog_acc); \
-                            projection_ord_fma_step(_pog_m, (MAXM_ARG), _pog_sub + 48u + _pog_u, _pog_wt6, _pog_acc); \
-                            projection_ord_fma_step(_pog_m, (MAXM_ARG), _pog_sub + 56u + _pog_u, _pog_wt7, _pog_acc); \
-                        } else { \
-                            PROJECTION_ORD_STEP_S_TAIL(0u, (MAXM_ARG), _pog_wt0); \
-                            PROJECTION_ORD_STEP_S_TAIL(1u, (MAXM_ARG), _pog_wt1); \
-                            PROJECTION_ORD_STEP_S_TAIL(2u, (MAXM_ARG), _pog_wt2); \
-                            PROJECTION_ORD_STEP_S_TAIL(3u, (MAXM_ARG), _pog_wt3); \
-                            PROJECTION_ORD_STEP_S_TAIL(4u, (MAXM_ARG), _pog_wt4); \
-                            PROJECTION_ORD_STEP_S_TAIL(5u, (MAXM_ARG), _pog_wt5); \
-                            PROJECTION_ORD_STEP_S_TAIL(6u, (MAXM_ARG), _pog_wt6); \
-                            PROJECTION_ORD_STEP_S_TAIL(7u, (MAXM_ARG), _pog_wt7); \
+                        for (uint _pog_s = 0u; _pog_s < 8u; ++_pog_s) { \
+                            const uint _pog_col = _pog_sub + 8u * _pog_s + _pog_u; \
+                            if (_pog_sub + 64u <= _pog_chunk || _pog_col < _pog_chunk) { \
+                                const float _pog_wval = _pog_s == 0u ? _pog_wt0 : (_pog_s == 1u ? _pog_wt1 \
+                                    : (_pog_s == 2u ? _pog_wt2 : (_pog_s == 3u ? _pog_wt3 \
+                                    : (_pog_s == 4u ? _pog_wt4 : (_pog_s == 5u ? _pog_wt5 \
+                                    : (_pog_s == 6u ? _pog_wt6 : _pog_wt7)))))); \
+                                PROJECTION_ORD_FMA_INLINE((MAXM_ARG), _pog_col, _pog_wval, _pog_acc); \
+                            } \
                         } \
                     } \
                 } \
@@ -1357,19 +1435,21 @@ void projection_ord_fma_step(uint m, uint maxm, uint col, float w_val, inout pro
         PROJECTION_ORD_PUT_ONE(14u, (MAXM_ARG), _pog_acc.r3.z) PROJECTION_ORD_PUT_ONE(15u, (MAXM_ARG), _pog_acc.r3.w) \
     } while (false)
 
+void projection_ord_gemm_fma_row(inout vec4 acc_lo, inout vec4 acc_hi, float xval, vec4 wc0, vec4 wc1) {
+    acc_lo = vec4(
+        seismic_fma_rn(xval, wc0.x, acc_lo.x),
+        seismic_fma_rn(xval, wc0.y, acc_lo.y),
+        seismic_fma_rn(xval, wc0.z, acc_lo.z),
+        seismic_fma_rn(xval, wc0.w, acc_lo.w));
+    acc_hi = vec4(
+        seismic_fma_rn(xval, wc1.x, acc_hi.x),
+        seismic_fma_rn(xval, wc1.y, acc_hi.y),
+        seismic_fma_rn(xval, wc1.z, acc_hi.z),
+        seismic_fma_rn(xval, wc1.w, acc_hi.w));
+}
+
 #define PROJECTION_ORD_GEMM_FMA_ROW(ACC_LO, ACC_HI, XVAL, WC0, WC1) \
-    do { \
-        ACC_LO = vec4( \
-            seismic_fma_rn((XVAL), (WC0).x, (ACC_LO).x), \
-            seismic_fma_rn((XVAL), (WC0).y, (ACC_LO).y), \
-            seismic_fma_rn((XVAL), (WC0).z, (ACC_LO).z), \
-            seismic_fma_rn((XVAL), (WC0).w, (ACC_LO).w)); \
-        ACC_HI = vec4( \
-            seismic_fma_rn((XVAL), (WC1).x, (ACC_HI).x), \
-            seismic_fma_rn((XVAL), (WC1).y, (ACC_HI).y), \
-            seismic_fma_rn((XVAL), (WC1).z, (ACC_HI).z), \
-            seismic_fma_rn((XVAL), (WC1).w, (ACC_HI).w)); \
-    } while (false)
+    projection_ord_gemm_fma_row((ACC_LO), (ACC_HI), (XVAL), (WC0), (WC1))
 
 #define PROJECTION_ORD_GEMM_STEP_S(S_LIT, CX0_COMP, CX1_COMP) \
     do { \

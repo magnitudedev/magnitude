@@ -213,8 +213,13 @@ fn compiled(
     .map_err(malformed)?;
     validate(&sealed).map_err(NativeCompilationError::MalformedToolchainOutput)?;
     let reads_subgroups = !joins.is_empty() || uniformity::reads_subgroups(&sealed).map_err(malformed)?;
-    let merges_returns =
-        findings.relies_on_maximal_reconvergence && environment.merge_maximal_reconvergence_returns;
+    // When the environment requests return merging (`AMD_PROPRIETARY` LLPC,
+    // `QUALCOMM_PROPRIETARY`), prune dead branches, merge early returns, and
+    // drop unreachable helpers across every module (not only those declaring
+    // `MaximallyReconvergesKHR`) so statically-false macro branches (e.g.
+    // `MAXM`/`ROWS`/`PAIRED` in GEMV shaders under `inline_calls = false`) do
+    // not ship hundreds of dead subgroup ops and multi-return helpers (#716).
+    let merges_returns = environment.merge_maximal_reconvergence_returns;
     let inline_calls = environment.inline_calls || requests_inline_calls(source);
     Ok((
         shipped(sealed, &joins, merges_returns, inline_calls)?,
@@ -299,21 +304,32 @@ pub fn validate(module: &[u32]) -> Result<(), String> {
 /// Dead-code cleanup only: the driver compiler does all optimization, and
 /// the performance passes would rewrite float math.
 ///
+/// `DeadBranchElim` runs first so statically-dead branches (e.g. `if (false)`,
+/// `if (MAXM > 4u)`, `if (PAIRED)`) are folded away before dead-code,
+/// dead-variable, and dead-function elimination rather than surviving into
+/// shipped SPIR-V on targets that neither merge returns nor inline calls
+/// (such as GCN/Vega `AMD_PROPRIETARY` LLPC without `maximal_reconvergence`,
+/// Issue #832). `preserve_spec_constants` keeps every specialization-constant
+/// branch intact.
+///
 /// `RemoveUnusedInterfaceVariables` runs before `DeadVariableElimination` so
 /// unused `Workgroup` shared-memory views declared by the ABI prefix are
 /// dropped from `OpEntryPoint` and deleted rather than surviving into
 /// downstream passes (#688).
 fn clean(module: &[u32]) -> Result<Vec<u32>, NativeCompilationError> {
     use spirv_tools::opt::Passes;
-    optimized(
+    let cleaned = optimized(
         module,
         &[
+            Passes::DeadBranchElim,
             Passes::AggressiveDCE,
             Passes::RemoveUnusedInterfaceVariables,
             Passes::DeadVariableElimination,
             Passes::EliminateDeadFunctions,
+            Passes::EliminateDeadConstant,
         ],
-    )
+    )?;
+    prune_dead_types(&cleaned).map_err(malformed)
 }
 
 /// The analysed copies of a cleaned module ([`analysed`]).
@@ -1854,6 +1870,189 @@ fn launch_size(entry: &ProgramEntry, reads_subgroups: bool) -> Result<[u32; 3], 
     Ok(threads)
 }
 
+/// Threshold above which a completed Vulkan shader formation or
+/// `vkCreateComputePipelines` call logs a slow-compilation warning.
+const SLOW_COMPILE_WARN: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Initial delay before logging an in-flight Vulkan shader compile that has
+/// not yet returned (pinpoints driver hangs / OOMs inside `vkCreateComputePipelines`
+/// or `formation::form` in `inference.log`, Issue #832).
+const IN_FLIGHT_WARN_INITIAL: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Repeat interval for still-in-flight Vulkan shader compile warnings.
+const IN_FLIGHT_WARN_REPEAT: std::time::Duration = std::time::Duration::from_secs(15);
+
+struct InFlightEntry {
+    id: u64,
+    phase: &'static str,
+    symbol: String,
+    words: Option<usize>,
+    group_size: Option<[u32; 3]>,
+    constants: Vec<u32>,
+    started: std::time::Instant,
+    next_warn: std::time::Instant,
+}
+
+struct InFlightMonitor {
+    state: std::sync::Mutex<(u64, Vec<InFlightEntry>)>,
+    wake: std::sync::Condvar,
+}
+
+impl InFlightMonitor {
+    fn global() -> &'static Self {
+        static MONITOR: std::sync::OnceLock<InFlightMonitor> = std::sync::OnceLock::new();
+        MONITOR.get_or_init(|| {
+            let monitor = Self {
+                state: std::sync::Mutex::new((0, Vec::new())),
+                wake: std::sync::Condvar::new(),
+            };
+            let _ = seismic_threads::spawn("vulkan-compile-watchdog", || Self::run(MONITOR.wait()));
+            monitor
+        })
+    }
+
+    fn run(monitor: &'static Self) {
+        let mut guard = monitor
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        loop {
+            while guard.1.is_empty() {
+                guard = monitor
+                    .wake
+                    .wait(guard)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+            let now = std::time::Instant::now();
+            let mut soonest = None::<std::time::Instant>;
+            for item in &mut guard.1 {
+                if now >= item.next_warn {
+                    let elapsed = now.duration_since(item.started).as_secs_f64();
+                    tracing::warn!(
+                        entry = %item.symbol,
+                        phase = item.phase,
+                        words = item.words,
+                        group_size = ?item.group_size,
+                        constants = ?item.constants,
+                        elapsed_s = format_args!("{elapsed:.1}"),
+                        "vulkan shader compilation still in flight"
+                    );
+                    item.next_warn = now + IN_FLIGHT_WARN_REPEAT;
+                }
+                soonest = Some(match soonest {
+                    Some(prev) => prev.min(item.next_warn),
+                    None => item.next_warn,
+                });
+            }
+            let wait = soonest
+                .and_then(|t| t.checked_duration_since(std::time::Instant::now()))
+                .unwrap_or(std::time::Duration::from_millis(250));
+            let (next_guard, _) = monitor
+                .wake
+                .wait_timeout(guard, wait)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard = next_guard;
+        }
+    }
+}
+
+/// RAII diagnostic guard for one Vulkan shader `form` or
+/// `vkCreateComputePipelines` call. Logs start/done at `debug`, warns on
+/// completion if slower than [`SLOW_COMPILE_WARN`], and emits periodic `warn`
+/// heartbeats while still in flight past [`IN_FLIGHT_WARN_INITIAL`] so driver
+/// hangs or OOMs immediately pinpoint the exact entry and phase.
+pub(crate) struct InFlightCompile {
+    id: u64,
+    phase: &'static str,
+    symbol: String,
+    words: Option<usize>,
+    started: std::time::Instant,
+}
+
+impl InFlightCompile {
+    pub(crate) fn begin(
+        phase: &'static str,
+        symbol: &str,
+        words: Option<usize>,
+        group_size: Option<[u32; 3]>,
+        constants: &[u32],
+    ) -> Self {
+        let started = std::time::Instant::now();
+        tracing::debug!(
+            entry = %symbol,
+            phase,
+            words,
+            group_size = ?group_size,
+            constants = ?constants,
+            "vulkan shader compile start"
+        );
+        let monitor = InFlightMonitor::global();
+        let mut guard = monitor
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.0 = guard.0.wrapping_add(1);
+        let id = guard.0;
+        let was_empty = guard.1.is_empty();
+        guard.1.push(InFlightEntry {
+            id,
+            phase,
+            symbol: symbol.to_owned(),
+            words,
+            group_size,
+            constants: constants.to_vec(),
+            started,
+            next_warn: started + IN_FLIGHT_WARN_INITIAL,
+        });
+        if was_empty {
+            monitor.wake.notify_one();
+        }
+        Self {
+            id,
+            phase,
+            symbol: symbol.to_owned(),
+            words,
+            started,
+        }
+    }
+
+    pub(crate) fn set_words(&mut self, words: usize) {
+        self.words = Some(words);
+    }
+}
+
+impl Drop for InFlightCompile {
+    fn drop(&mut self) {
+        let monitor = InFlightMonitor::global();
+        let mut guard = monitor
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(pos) = guard.1.iter().position(|item| item.id == self.id) {
+            guard.1.swap_remove(pos);
+        }
+        drop(guard);
+        let elapsed = self.started.elapsed();
+        if elapsed >= SLOW_COMPILE_WARN {
+            tracing::warn!(
+                entry = %self.symbol,
+                phase = self.phase,
+                words = self.words,
+                elapsed_s = format_args!("{:.2}", elapsed.as_secs_f64()),
+                "vulkan shader compile slow"
+            );
+        } else {
+            tracing::debug!(
+                entry = %self.symbol,
+                phase = self.phase,
+                words = self.words,
+                elapsed_ms = format_args!("{:.1}", elapsed.as_secs_f64() * 1000.0),
+                "vulkan shader compile done"
+            );
+        }
+    }
+}
+
 /// The pipelines of one specialization, one per launch in order.
 pub struct DirectModule {
     device: Device,
@@ -2127,6 +2326,17 @@ impl DirectModule {
             .stage(stage)
             .layout(inner.layout);
         let created = {
+            let _in_flight = (!flags
+                .contains(vk::PipelineCreateFlags::FAIL_ON_PIPELINE_COMPILE_REQUIRED))
+            .then(|| {
+                InFlightCompile::begin(
+                    "vkCreateComputePipelines",
+                    &entry.symbol,
+                    Some(words.len()),
+                    Some(threads),
+                    &entry.constants,
+                )
+            });
             let _creating = crate::device::creating_pipelines();
             unsafe { device.create_compute_pipelines(cache, &[info], None) }
         };
@@ -2902,10 +3112,12 @@ mod tests {
         );
     }
 
-    /// Under `merge_maximal_reconvergence_returns` (`vk::DriverId::AMD_PROPRIETARY`),
-    /// statically-false branches (such as `if (ATTENTION_FRESH)` when `F == 0`)
-    /// are pruned along with any barriers inside them and any helper functions
-    /// reachable only through them.
+    /// Statically-dead branches (such as `if (ATTENTION_FRESH)` when `F == 0`)
+    /// are pruned universally in `clean()` along with any barriers inside them
+    /// and any helper functions reachable only through them (Issues #355, #832),
+    /// while `MergeReturn` still runs only when `merge_maximal_reconvergence_returns`
+    /// is enabled so non-AMD targets remain bit-for-bit identical to their sealed
+    /// module.
     #[test]
     fn a_module_with_merge_returns_prunes_dead_branch_and_dead_helpers() {
         const OP_FUNCTION: u32 = 54;
@@ -2942,16 +3154,16 @@ mod tests {
         );
         assert_eq!(
             count_op(&unmerged, OP_CONTROL_BARRIER),
-            1,
-            "dead branch subgroupBarrier() should remain untouched when merge_maximal_reconvergence_returns is false"
+            0,
+            "dead branch subgroupBarrier() should also be pruned in clean() when merge_maximal_reconvergence_returns is false"
         );
-        // `source()` defines `main` calling `probe`, plus `dead_fresh` (3 total);
-        // `dead_fresh` must be eliminated under `merge_maximal_reconvergence_returns`.
-        assert_eq!(count_op(&unmerged, OP_FUNCTION), 3);
+        // `source()` defines `main` calling `probe`, plus `dead_fresh`;
+        // `dead_fresh` must be eliminated universally once its dead branch is pruned.
+        assert_eq!(count_op(&unmerged, OP_FUNCTION), 2);
         assert_eq!(
             count_op(&merged, OP_FUNCTION),
             2,
-            "helper reachable only from dead branch should be eliminated when merge_maximal_reconvergence_returns is true"
+            "helper reachable only from dead branch should be eliminated"
         );
         let cleaned = cleaned(&glsl, "probe").expect("cleaned");
         let sealed = seal::seal(&cleaned, unmerged_env, false, true).expect("sealed");
@@ -3069,6 +3281,70 @@ mod tests {
         assert!(
             calls(&kept) > 0,
             "commented pragma must not trigger call inlining when env.inline_calls is false"
+        );
+    }
+
+    /// Under `merge_maximal_reconvergence_returns: true` (`AMD_PROPRIETARY` LLPC)
+    /// with `inline_calls: false`, even modules that do NOT declare
+    /// `MaximallyReconvergesKHR` prune dead branches, drop dead helpers, and
+    /// merge early returns in helpers, while `merge_maximal_reconvergence_returns: false`
+    /// keeps shipped SPIR-V bit-for-bit identical to the sealed module (#716).
+    #[test]
+    fn non_maximal_reconvergence_module_prunes_dead_branches_under_merge_returns() {
+        const OP_FUNCTION: u32 = 54;
+        const OP_FUNCTION_END: u32 = 56;
+        const OP_RETURN: u32 = 253;
+        const OP_RETURN_VALUE: u32 = 254;
+        let max_returns = |module: &[u32]| {
+            let (mut current, mut max) = (0usize, 0usize);
+            for instruction in seal::instructions(module).expect("valid module") {
+                match instruction.opcode {
+                    OP_FUNCTION => current = 0,
+                    OP_RETURN | OP_RETURN_VALUE => current += 1,
+                    OP_FUNCTION_END => max = max.max(current),
+                    _ => {}
+                }
+            }
+            max
+        };
+        let fn_count = |module: &[u32]| {
+            seal::instructions(module)
+                .expect("valid module")
+                .into_iter()
+                .filter(|instruction| instruction.opcode == OP_FUNCTION)
+                .count()
+        };
+        let helpers = "\
+            uint64_t live_early(uint x) { if (x == 0u) return 0ul; return uint64_t(x) + 1ul; }\n\
+            void dead_only(uint x) { data.x[x] = 99ul; }";
+        let body = "if (uint(0u) != 0u) { dead_only(gl_WorkGroupID.x); } data.x[gl_WorkGroupID.x] = live_early(gl_WorkGroupID.x);";
+        let glsl = source(helpers, body);
+
+        let amd_env = seal::Environment {
+            maximal_reconvergence: true,
+            merge_maximal_reconvergence_returns: true,
+            inline_calls: false,
+            ..ENVIRONMENT
+        };
+        let amd = compile(&glsl, "probe", amd_env).expect("compiles for AMD LLPC");
+        validate(&amd).expect("valid SPIR-V");
+        assert!(
+            max_returns(&amd) <= 1,
+            "expected early returns merged in non-MR AMD LLPC module, found {}",
+            max_returns(&amd)
+        );
+        assert_eq!(
+            fn_count(&amd),
+            3,
+            "expected dead_only helper pruned (main + probe + live_early = 3)"
+        );
+
+        let plain = compile(&glsl, "probe", ENVIRONMENT).expect("compiles for default env");
+        let cleaned_plain = cleaned(&glsl, "probe").expect("cleaned");
+        let sealed_plain = seal::seal(&cleaned_plain, ENVIRONMENT, false, false).expect("sealed");
+        assert_eq!(
+            plain, sealed_plain,
+            "expected bit-for-bit identical SPIR-V when merge_maximal_reconvergence_returns is false"
         );
     }
 

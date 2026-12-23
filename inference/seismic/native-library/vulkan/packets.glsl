@@ -887,6 +887,12 @@ vec4 packets_detail_interpret(const int kind, uint bytes, const bool centred, co
     && AXES(SEISMIC_AXIS_CODES_GRID_SIGNS) == SEISMIC_GRID_SIGNS_NONE)
 #define PACKETS_DETAIL_GRID_DELTA(AXES) (PACKETS_DETAIL_GRID_OF(AXES) && AXES(SEISMIC_AXIS_CODES_GRID_DELTA) != 0)
 
+// Component select on a Function-storage `uvec4` without dynamic `OpAccessChain`
+// (Windows `AMD_PROPRIETARY` LLPC under `inline_calls = false`, Issue #716).
+uint packets_detail_uvec4_at(uvec4 v, uint i) {
+    return i == 0u ? v.x : (i == 1u ? v.y : (i == 2u ? v.z : v.w));
+}
+
 #if PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODES, SEISMIC_CODES_GRID)
 // The whole bytes (`LOW` bits) of entry `step` of a packet's four.
 uint packets_detail_grid_entry(const int kind, uvec4 entries, uint step) {
@@ -897,11 +903,11 @@ uint packets_detail_grid_entry(const int kind, uvec4 entries, uint step) {
 #if PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODE_LOW_BITS, 24)
     if (PACKETS_DETAIL_AXIS(kind, SEISMIC_AXIS_CODE_LOW_BITS) == 24) {
         const uint word = (3u * step) >> 2, shift = (24u * step) & 31u;
-        const uint spill = shift > 8u ? entries[word + 1u] << (32u - shift) : 0u;
-        return ((entries[word] >> shift) | spill) & 0xffffffu;
+        const uint spill = shift > 8u ? packets_detail_uvec4_at(entries, word + 1u) << (32u - shift) : 0u;
+        return ((packets_detail_uvec4_at(entries, word) >> shift) | spill) & 0xffffffu;
     }
 #endif
-    return (entries[step >> 1] >> (16u * (step & 1u))) & 0xffffu;
+    return ((step < 2u ? entries.x : entries.y) >> (16u * (step & 1u))) & 0xffffu;
 }
 
 // An entry's grid point (lanes 0..3 in x, 4..7 in y): one index of an
@@ -1392,7 +1398,7 @@ void packets_detail_high_codes(const int kind, packets_packet packet, uint step,
 #endif
 #if PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODE_HIGH_BITS, 2)
     if (PACKETS_DETAIL_AXIS(kind, SEISMIC_AXIS_CODE_HIGH_BITS) == 2)
-        packets_detail_split_high2((packet.high[step >> 1] >> (16u * (step & 1u))) & 0xffffu, he, ho);
+        packets_detail_split_high2(((step < 2u ? packet.high.x : packet.high.y) >> (16u * (step & 1u))) & 0xffffu, he, ho);
 #endif
     even |= he >> (4u - low);
     odd |= ho >> (4u - low);
@@ -1450,9 +1456,9 @@ void packets_detail_decode(const int kind, packets_packet packet, uint step, con
 #if PACKETS_DETAIL_SOME(PACKETS_DETAIL_SECOND_WORD)
     if (PACKETS_DETAIL_AXIS(kind, SEISMIC_AXIS_CODE_LOW_BITS) == 8) {
         const uvec4 words = step < 2u ? packet.low : packet.second;
-        const uint base = (step & 1u) * 2u;
-        const vec4 a = packets_detail_interpret(kind, words[base], centred, arithmetic);
-        const vec4 b = packets_detail_interpret(kind, words[base + 1u], centred, arithmetic);
+        const bool hi = (step & 1u) != 0u;
+        const vec4 a = packets_detail_interpret(kind, hi ? words.z : words.x, centred, arithmetic);
+        const vec4 b = packets_detail_interpret(kind, hi ? words.w : words.y, centred, arithmetic);
         even = vec4(a.x, a.z, b.x, b.z);
         odd = vec4(a.y, a.w, b.y, b.w);
         return;
@@ -1462,7 +1468,7 @@ void packets_detail_decode(const int kind, packets_packet packet, uint step, con
     if (PACKETS_DETAIL_AXIS(kind, SEISMIC_AXIS_CODE_LOW_BITS) == 2) {
         // A sub-step's codes are the 16 bits at bit 16 step of the packet's.
         uint e, o;
-        packets_detail_split_low2((packet.low[step >> 1] >> (16u * (step & 1u))) & 0xffffu, e, o);
+        packets_detail_split_low2(((step < 2u ? packet.low.x : packet.low.y) >> (16u * (step & 1u))) & 0xffffu, e, o);
         packets_detail_high_codes(kind, packet, step, 2u, e, o);
         even = packets_detail_interpret(kind, e, centred, arithmetic);
         odd = packets_detail_interpret(kind, o, centred, arithmetic);
@@ -1481,7 +1487,7 @@ void packets_detail_decode(const int kind, packets_packet packet, uint step, con
     }
 #endif
     // 4-bit codes and their high bits.
-    const uint word = packet.low[step];
+    const uint word = packets_detail_uvec4_at(packet.low, step);
     uint he = 0u, ho = 0u;
 #if PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODE_HIGH_BITS, 1)
     if (PACKETS_DETAIL_AXIS(kind, SEISMIC_AXIS_CODE_HIGH_BITS) == 1)
@@ -1489,7 +1495,7 @@ void packets_detail_decode(const int kind, packets_packet packet, uint step, con
 #endif
 #if PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODE_HIGH_BITS, 2)
     if (PACKETS_DETAIL_AXIS(kind, SEISMIC_AXIS_CODE_HIGH_BITS) == 2)
-        packets_detail_split_high2((packet.high[step >> 1] >> (16u * (step & 1u))) & 0xffffu, he, ho);
+        packets_detail_split_high2(((step < 2u ? packet.high.x : packet.high.y) >> (16u * (step & 1u))) & 0xffffu, he, ho);
 #endif
     even = packets_detail_interpret(kind, (word & 0x0f0f0f0fu) | he, centred, arithmetic);
     odd = packets_detail_interpret(kind, ((word >> 4) & 0x0f0f0f0fu) | ho, centred, arithmetic);
@@ -1574,10 +1580,16 @@ void packets_values(const int kind, packets_packet packet, uint step, out vec4 e
     if (PACKETS_DETAIL_AXIS(kind, SEISMIC_AXIS_COEFF_BIAS) != 0
         || PACKETS_DETAIL_AXIS(kind, SEISMIC_AXIS_CODES) == SEISMIC_CODES_OFFSET) {
         const float bias = packets_bias(kind, packet, packets_groups(kind) == 2u ? step >> 1 : 0u);
-        [[unroll]] for (uint i = 0u; i < 4u; ++i) {
-            even[i] = seismic_fma_rn(scale, even[i], bias);
-            odd[i] = seismic_fma_rn(scale, odd[i], bias);
-        }
+        even = vec4(
+            seismic_fma_rn(scale, even.x, bias),
+            seismic_fma_rn(scale, even.y, bias),
+            seismic_fma_rn(scale, even.z, bias),
+            seismic_fma_rn(scale, even.w, bias));
+        odd = vec4(
+            seismic_fma_rn(scale, odd.x, bias),
+            seismic_fma_rn(scale, odd.y, bias),
+            seismic_fma_rn(scale, odd.z, bias),
+            seismic_fma_rn(scale, odd.w, bias));
     } else {
         even *= scale;
         odd *= scale;
@@ -1588,10 +1600,16 @@ void packets_values(const int kind, packets_packet packet, uint step, out vec4 e
 // them (`packets_detail_value`): a zero keeps the sign of scale * 0.
 void packets_exact_values(const int kind, packets_packet packet, uint step, out vec4 even, out vec4 odd) {
     packets_detail_decode(kind, packet, step, true, false, even, odd);
-    [[unroll]] for (uint i = 0u; i < 4u; ++i) {
-        even[i] = packets_detail_value(kind, packet, step, even[i]);
-        odd[i] = packets_detail_value(kind, packet, step, odd[i]);
-    }
+    even = vec4(
+        packets_detail_value(kind, packet, step, even.x),
+        packets_detail_value(kind, packet, step, even.y),
+        packets_detail_value(kind, packet, step, even.z),
+        packets_detail_value(kind, packet, step, even.w));
+    odd = vec4(
+        packets_detail_value(kind, packet, step, odd.x),
+        packets_detail_value(kind, packet, step, odd.y),
+        packets_detail_value(kind, packet, step, odd.z),
+        packets_detail_value(kind, packet, step, odd.w));
 }
 
 // One decoded logical weight value (used by gathers such as the embedding):
@@ -1600,5 +1618,7 @@ float packets_value_at(const int kind, packets_packet packet, uint i) {
     vec4 even, odd;
     packets_detail_decode(kind, packet, i >> 3, true, false, even, odd);
     const uint lane = (i & 7u) >> 1;
-    return packets_detail_value(kind, packet, i >> 3, (i & 1u) != 0u ? odd[lane] : even[lane]);
+    const vec4 src = (i & 1u) != 0u ? odd : even;
+    const float code = lane == 0u ? src.x : (lane == 1u ? src.y : (lane == 2u ? src.z : src.w));
+    return packets_detail_value(kind, packet, i >> 3, code);
 }

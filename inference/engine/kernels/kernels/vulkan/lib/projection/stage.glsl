@@ -237,8 +237,11 @@ float projection_rms_squares(projection_prologue in_, uint m, uint part, uint la
         if (vector) {
             v = stored_vec4_at(in_.x, row + uint64_t(c));
         } else {
-            [[unroll]] for (uint i = 0u; i < 4u; ++i)
-                v[i] = c + i < in_.columns ? stored_at(in_.x, row + uint64_t(c + i) * in_.x1) : 0.0;
+            v = vec4(
+                c + 0u < in_.columns ? stored_at(in_.x, row + uint64_t(c + 0u) * in_.x1) : 0.0,
+                c + 1u < in_.columns ? stored_at(in_.x, row + uint64_t(c + 1u) * in_.x1) : 0.0,
+                c + 2u < in_.columns ? stored_at(in_.x, row + uint64_t(c + 2u) * in_.x1) : 0.0,
+                c + 3u < in_.columns ? stored_at(in_.x, row + uint64_t(c + 3u) * in_.x1) : 0.0);
         }
         sum = seismic_fma_rn(v.x, v.x, sum);
         sum = seismic_fma_rn(v.y, v.y, sum);
@@ -366,31 +369,73 @@ projection_prologue projection_ordered_input(const int act, uint64_t x, uint64_t
     } while (false)
 
 // Accumulate `PROJECTION_SH_F32_LOAD(scratch_off + u), +8, ... < count` in exact
-// 8-lane reference order.
-float projection_ordered_accumulate_sram8(uint scratch_off, uint count, uint u, float sum) {
-    uint k0 = 0u;
-    for (; k0 + 64u <= count; k0 += 64u) {
-        const uint c = k0 + u;
-        const float v0 = PROJECTION_SH_F32_LOAD(scratch_off + c);
-        const float v1 = PROJECTION_SH_F32_LOAD(scratch_off + c + 8u);
-        const float v2 = PROJECTION_SH_F32_LOAD(scratch_off + c + 16u);
-        const float v3 = PROJECTION_SH_F32_LOAD(scratch_off + c + 24u);
-        const float v4 = PROJECTION_SH_F32_LOAD(scratch_off + c + 32u);
-        const float v5 = PROJECTION_SH_F32_LOAD(scratch_off + c + 40u);
-        const float v6 = PROJECTION_SH_F32_LOAD(scratch_off + c + 48u);
-        const float v7 = PROJECTION_SH_F32_LOAD(scratch_off + c + 56u);
-        sum = seismic_fma_rn(v0, v0, sum);
-        sum = seismic_fma_rn(v1, v1, sum);
-        sum = seismic_fma_rn(v2, v2, sum);
-        sum = seismic_fma_rn(v3, v3, sum);
-        sum = seismic_fma_rn(v4, v4, sum);
-        sum = seismic_fma_rn(v5, v5, sum);
-        sum = seismic_fma_rn(v6, v6, sum);
-        sum = seismic_fma_rn(v7, v7, sum);
-    }
-    seismic_strided_from(uint, c, k0, u, count, 8u) {
-        const float v = PROJECTION_SH_F32_LOAD(scratch_off + c);
-        sum = seismic_fma_rn(v, v, sum);
+// 8-lane reference order. Expanded via macro so all Workgroup LDS reads stay in
+// the entry function under `inline_calls = false` (`AMD_PROPRIETARY` LLPC, #716).
+#define PROJECTION_ORDERED_ACCUMULATE_SRAM8_INLINE(SCRATCH_OFF, COUNT_ARG, U_ARG, SUM_VAR) \
+    do { \
+        const uint _poas_off = (SCRATCH_OFF), _poas_count = (COUNT_ARG), _poas_u = (U_ARG); \
+        uint _poas_k0 = 0u; \
+        for (; _poas_k0 + 64u <= _poas_count; _poas_k0 += 64u) { \
+            const uint _poas_c = _poas_k0 + _poas_u; \
+            const float _poas_v0 = PROJECTION_SH_F32_LOAD(_poas_off + _poas_c); \
+            const float _poas_v1 = PROJECTION_SH_F32_LOAD(_poas_off + _poas_c + 8u); \
+            const float _poas_v2 = PROJECTION_SH_F32_LOAD(_poas_off + _poas_c + 16u); \
+            const float _poas_v3 = PROJECTION_SH_F32_LOAD(_poas_off + _poas_c + 24u); \
+            const float _poas_v4 = PROJECTION_SH_F32_LOAD(_poas_off + _poas_c + 32u); \
+            const float _poas_v5 = PROJECTION_SH_F32_LOAD(_poas_off + _poas_c + 40u); \
+            const float _poas_v6 = PROJECTION_SH_F32_LOAD(_poas_off + _poas_c + 48u); \
+            const float _poas_v7 = PROJECTION_SH_F32_LOAD(_poas_off + _poas_c + 56u); \
+            (SUM_VAR) = seismic_fma_rn(_poas_v0, _poas_v0, (SUM_VAR)); \
+            (SUM_VAR) = seismic_fma_rn(_poas_v1, _poas_v1, (SUM_VAR)); \
+            (SUM_VAR) = seismic_fma_rn(_poas_v2, _poas_v2, (SUM_VAR)); \
+            (SUM_VAR) = seismic_fma_rn(_poas_v3, _poas_v3, (SUM_VAR)); \
+            (SUM_VAR) = seismic_fma_rn(_poas_v4, _poas_v4, (SUM_VAR)); \
+            (SUM_VAR) = seismic_fma_rn(_poas_v5, _poas_v5, (SUM_VAR)); \
+            (SUM_VAR) = seismic_fma_rn(_poas_v6, _poas_v6, (SUM_VAR)); \
+            (SUM_VAR) = seismic_fma_rn(_poas_v7, _poas_v7, (SUM_VAR)); \
+        } \
+        seismic_strided_from(uint, _poas_c, _poas_k0, _poas_u, _poas_count, 8u) { \
+            const float _poas_v = PROJECTION_SH_F32_LOAD(_poas_off + _poas_c); \
+            (SUM_VAR) = seismic_fma_rn(_poas_v, _poas_v, (SUM_VAR)); \
+        } \
+    } while (false)
+
+// Accumulate row `row_index`'s squared values in exact 8-lane reference order
+// directly from global memory (pure arithmetic leaf helper so
+// `projection_ordered_inverses` stays compact when expanded in mixed entries).
+float projection_ordered_row_sq_sum(projection_prologue in_, uint row_index, uint u) {
+    float sum = 0.0;
+    const uint64_t row = uint64_t(projection_row(in_.rows, row_index)) * in_.x0;
+    if (in_.x1 == 1ul) {
+        uint k0 = 0u;
+        for (; k0 + 64u <= in_.columns; k0 += 64u) {
+            const uint c = k0 + u;
+            const float v0 = stored_at(in_.x, row + uint64_t(c));
+            const float v1 = stored_at(in_.x, row + uint64_t(c + 8u));
+            const float v2 = stored_at(in_.x, row + uint64_t(c + 16u));
+            const float v3 = stored_at(in_.x, row + uint64_t(c + 24u));
+            const float v4 = stored_at(in_.x, row + uint64_t(c + 32u));
+            const float v5 = stored_at(in_.x, row + uint64_t(c + 40u));
+            const float v6 = stored_at(in_.x, row + uint64_t(c + 48u));
+            const float v7 = stored_at(in_.x, row + uint64_t(c + 56u));
+            sum = seismic_fma_rn(v0, v0, sum);
+            sum = seismic_fma_rn(v1, v1, sum);
+            sum = seismic_fma_rn(v2, v2, sum);
+            sum = seismic_fma_rn(v3, v3, sum);
+            sum = seismic_fma_rn(v4, v4, sum);
+            sum = seismic_fma_rn(v5, v5, sum);
+            sum = seismic_fma_rn(v6, v6, sum);
+            sum = seismic_fma_rn(v7, v7, sum);
+        }
+        seismic_strided_from(uint, c, k0, u, in_.columns, 8u) {
+            const float v = stored_at(in_.x, row + uint64_t(c));
+            sum = seismic_fma_rn(v, v, sum);
+        }
+    } else {
+        seismic_strided(uint, c, u, in_.columns, 8u) {
+            const float v = stored_at(in_.x, row + uint64_t(c) * in_.x1);
+            sum = seismic_fma_rn(v, v, sum);
+        }
     }
     return sum;
 }
@@ -439,7 +484,7 @@ float projection_ordered_accumulate_sram8(uint scratch_off, uint count, uint u, 
                     } \
                     barrier(); \
                     if (_poi_group_id == 0u) \
-                        _poi_sum = projection_ordered_accumulate_sram8(_poi_scratch_off, _poi_chunk, _poi_u, _poi_sum); \
+                        PROJECTION_ORDERED_ACCUMULATE_SRAM8_INLINE(_poi_scratch_off, _poi_chunk, _poi_u, _poi_sum); \
                 } \
                 float _poi_total_sq; \
                 PROJECTION_ORDERED_COMBINE8_INLINE(_poi_sum, _poi_total_sq); \
@@ -450,41 +495,9 @@ float projection_ordered_accumulate_sram8(uint scratch_off, uint count, uint u, 
             } else { \
                 for (uint _poi_base = 0u; _poi_base < _poi_m_rows; _poi_base += _poi_groups) { \
                     const uint _poi_r = _poi_base + _poi_group_id; \
-                    float _poi_sum = 0.0; \
-                    if (_poi_r < _poi_m_rows) { \
-                        const uint64_t _poi_row = uint64_t(projection_row(_poi_in.rows, _poi_first_row + _poi_r)) * _poi_in.x0; \
-                        if (_poi_in.x1 == 1ul) { \
-                            uint _poi_k0 = 0u; \
-                            for (; _poi_k0 + 64u <= _poi_in.columns; _poi_k0 += 64u) { \
-                                const uint _poi_c = _poi_k0 + _poi_u; \
-                                const float _poi_v0 = stored_at(_poi_in.x, _poi_row + uint64_t(_poi_c)); \
-                                const float _poi_v1 = stored_at(_poi_in.x, _poi_row + uint64_t(_poi_c + 8u)); \
-                                const float _poi_v2 = stored_at(_poi_in.x, _poi_row + uint64_t(_poi_c + 16u)); \
-                                const float _poi_v3 = stored_at(_poi_in.x, _poi_row + uint64_t(_poi_c + 24u)); \
-                                const float _poi_v4 = stored_at(_poi_in.x, _poi_row + uint64_t(_poi_c + 32u)); \
-                                const float _poi_v5 = stored_at(_poi_in.x, _poi_row + uint64_t(_poi_c + 40u)); \
-                                const float _poi_v6 = stored_at(_poi_in.x, _poi_row + uint64_t(_poi_c + 48u)); \
-                                const float _poi_v7 = stored_at(_poi_in.x, _poi_row + uint64_t(_poi_c + 56u)); \
-                                _poi_sum = seismic_fma_rn(_poi_v0, _poi_v0, _poi_sum); \
-                                _poi_sum = seismic_fma_rn(_poi_v1, _poi_v1, _poi_sum); \
-                                _poi_sum = seismic_fma_rn(_poi_v2, _poi_v2, _poi_sum); \
-                                _poi_sum = seismic_fma_rn(_poi_v3, _poi_v3, _poi_sum); \
-                                _poi_sum = seismic_fma_rn(_poi_v4, _poi_v4, _poi_sum); \
-                                _poi_sum = seismic_fma_rn(_poi_v5, _poi_v5, _poi_sum); \
-                                _poi_sum = seismic_fma_rn(_poi_v6, _poi_v6, _poi_sum); \
-                                _poi_sum = seismic_fma_rn(_poi_v7, _poi_v7, _poi_sum); \
-                            } \
-                            seismic_strided_from(uint, _poi_c, _poi_k0, _poi_u, _poi_in.columns, 8u) { \
-                                const float _poi_v = stored_at(_poi_in.x, _poi_row + uint64_t(_poi_c)); \
-                                _poi_sum = seismic_fma_rn(_poi_v, _poi_v, _poi_sum); \
-                            } \
-                        } else { \
-                            seismic_strided(uint, _poi_c, _poi_u, _poi_in.columns, 8u) { \
-                                const float _poi_v = stored_at(_poi_in.x, _poi_row + uint64_t(_poi_c) * _poi_in.x1); \
-                                _poi_sum = seismic_fma_rn(_poi_v, _poi_v, _poi_sum); \
-                            } \
-                        } \
-                    } \
+                    const float _poi_sum = _poi_r < _poi_m_rows \
+                        ? projection_ordered_row_sq_sum(_poi_in, _poi_first_row + _poi_r, _poi_u) \
+                        : 0.0; \
                     float _poi_total_sq; \
                     PROJECTION_ORDERED_COMBINE8_INLINE(_poi_sum, _poi_total_sq); \
                     if (_poi_r < _poi_m_rows && _poi_u == 0u) \

@@ -25,7 +25,8 @@ void routed_down_summed() {
         routed_down_choice(m, uint64_t(k), tile, totals);
         ROUTED_DOWN_WEIGHT_SUBGROUP(routed_down_weight_row(m) + uint64_t(k) * SEISMIC_WEIGHTS_STRIDE_1 * 4ul, weight);
         if (my_r < DOWN_R) {
-            const float projected = projection_gemv_acc_get(totals, my_r, 0u);
+            float projected;
+            PROJECTION_GEMV_ACC_GET(totals, my_r, 0u, projected);
             selected = routed_down_term_weighted(selected, weight, element_round(ROUTED_ACT, projected));
         }
     }
