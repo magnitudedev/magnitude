@@ -5,7 +5,7 @@ import { isNewerVersion } from "@magnitudedev/release"
 import { LINUX_DESKTOP_PACKAGE_NAME } from "@magnitudedev/release/executables"
 import { linuxPackageArchitecture, linuxPackageVersion, pacmanPackageIdentity, type LinuxPackageFormat } from "@magnitudedev/release/linux-package"
 import { PreparedUpdateStore } from "../desktop-native/prepared-update"
-import { linuxUpdateFailureReason } from "../desktop-native/linux-update-package"
+import { linuxUpdateFailureReason, waitForPacmanLock } from "../desktop-native/linux-update-package"
 import { TerminalCommand } from "../desktop-native/terminal-command"
 import { ApplicationUpdateFailed, linuxDesktopDowngradeRefusal } from "./application-update"
 
@@ -90,6 +90,7 @@ export const completeLinuxForegroundUpdate = (dataDirectory: string, invoker: Li
     }
     yield* store.recordAttempt(release)
     return yield* Effect.gen(function* () {
+      if (pkg.value === "pacman") yield* waitForPacmanLock
       const status = yield* (yield* TerminalCommand).run("/usr/bin/sudo", ["--", ...downgradeCommandFor(pkg.value, archive)], { stdin: "lifetime" }).pipe(
         Effect.mapError(() => failed("authorization")),
       )

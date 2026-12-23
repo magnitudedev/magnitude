@@ -1,6 +1,7 @@
 import { Command, CommandExecutor, FileSystem } from "@effect/platform"
-import { Context, Effect, Option, Schema, Stream } from "effect"
+import { Context, Effect, Option, Schedule, Schema, Stream } from "effect"
 import { createHash, type KeyObject } from "node:crypto"
+import { existsSync } from "node:fs"
 import { join } from "node:path"
 import { LINUX_DESKTOP_PACKAGE_NAME } from "@magnitudedev/release/executables"
 import { linuxPackageArchitecture, linuxPackageVersion, pacmanPackageIdentity, type LinuxPackageFormat } from "@magnitudedev/release/linux-package"
@@ -23,10 +24,23 @@ export const linuxUpdateFailureReason = (code: number): Exclude<UpdateFailureRea
   code === linuxPackageUpdateExitCode.verify ? "verify" : code === linuxPackageUpdateExitCode.install ? "install"
   : code === 1 || code === 126 || code === 127 ? "authorization" : "install"
 /**
- * How long apt waits for the dpkg lock that unattended-upgrades or another package run holds, so
+ * How long apt and pacman wait for the lock that unattended-upgrades or another package run holds, so
  * routine contention delays an update instead of failing it. dnf waits for its lock by itself.
  */
-const aptLockTimeoutSeconds = 300
+const lockTimeoutSeconds = 300
+/**
+ * pacman has no lock timeout, and its lock is the existence of `db.lck`, so there is nothing to block on.
+ * A lock that outlasts the wait may be stale; pacman then refuses it and names the file to remove.
+ */
+export const waitForPacmanLock = Effect.gen(function* () {
+  const database = (yield* Command.string(Command.make("/usr/bin/pacman-conf", "DBPath"))).trim()
+  if (!database) return
+  const lock = join("/", database, "db.lck")
+  if (!existsSync(lock)) return
+  yield* Effect.sync(() => { process.stderr.write(`Waiting up to 5 minutes for another pacman transaction to release ${lock}...\n`) })
+  yield* Effect.sync(() => existsSync(lock)).pipe(
+    Effect.repeat({ while: held => held, times: lockTimeoutSeconds, schedule: Schedule.spaced("1 second") }))
+}).pipe(Effect.ignore)
 export interface LinuxPackageInstaller {
   readonly install: (request: typeof LinuxPackageUpdate.Type) => Effect.Effect<void, LinuxPackageUpdateFailed>
 }
@@ -90,9 +104,10 @@ export const makeLinuxPackageInstaller = (options: {
     }
     const environment = Object.fromEntries(Object.entries(process.env).filter((entry): entry is [string, string] => entry[1] !== undefined))
     const result = yield* (target.package === "deb"
-      ? guarded.run("/usr/bin/apt-get", ["install", "--yes", "--no-remove", "-o", `DPkg::Lock::Timeout=${aptLockTimeoutSeconds}`, "--", archive], { ...environment, DEBIAN_FRONTEND: "noninteractive", NEEDRESTART_MODE: "l" })
+      ? guarded.run("/usr/bin/apt-get", ["install", "--yes", "--no-remove", "-o", `DPkg::Lock::Timeout=${lockTimeoutSeconds}`, "--", archive], { ...environment, DEBIAN_FRONTEND: "noninteractive", NEEDRESTART_MODE: "l" })
       : target.package === "rpm" ? guarded.run("/usr/bin/dnf", ["--assumeyes", "install", archive], environment)
-      : guarded.run("/usr/bin/pacman", ["--upgrade", "--noconfirm", "--", archive], environment))
+      : waitForPacmanLock.pipe(Effect.provideService(CommandExecutor.CommandExecutor, executor),
+        Effect.zipRight(guarded.run("/usr/bin/pacman", ["--upgrade", "--noconfirm", "--", archive], environment))))
     yield* Effect.sync(() => { process.stdout.write(result.stdout); process.stderr.write(result.stderr) })
     if (result.code !== 0) return yield* new LinuxPackageUpdateFailed({ reason: "install", message: "The system package manager could not install Magnitude. Check its installation details before retrying." })
   })).pipe(Effect.mapError(error => error instanceof LinuxPackageUpdateFailed ? error

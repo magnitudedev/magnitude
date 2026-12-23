@@ -1,7 +1,10 @@
 import { CommandExecutor } from "@effect/platform"
 import { Deferred, Effect, Fiber, Option, Ref } from "effect"
 import { createHash, generateKeyPairSync } from "node:crypto"
-import { describe, expect, it } from "vitest"
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { describe, expect, it, vi } from "vitest"
 import { signUpdateRelease } from "../../../release/src/hosted-update/release"
 import { PreparedUpdateFailed, PreparedUpdateStore } from "../desktop-native/prepared-update"
 import { TerminalCommand } from "../desktop-native/terminal-command"
@@ -87,6 +90,43 @@ describe("foreground Linux update completion", () => {
     expect(ran[0]!.executable).toBe("/usr/bin/sudo")
     expect(ran[0]!.args).toContain("--allow-downgrades")
     expect(ran[0]!.args).not.toContain("_install-application-update")
+  })
+  it("runs an explicit pacman downgrade only after another transaction releases the lock", async () => {
+    const database = mkdtempSync(join(tmpdir(), "pacman-database-"))
+    const lock = join(database, "db.lck")
+    vi.stubGlobal("process", { ...process, arch: "x64" })
+    try {
+      const f = fixture("success", true)
+      const lockedAtInstall: boolean[] = []
+      const installed = await Effect.runPromise(completeLinuxForegroundUpdate("/profile", "Terminal", "0.2.0").pipe(
+        Effect.provideService(PreparedUpdateStore, PreparedUpdateStore.of({
+          ...f.store,
+          read: Effect.succeed(Option.some({ release, from: Option.some("0.2.0"), explicit: true, installation: { _tag: "Unattempted" } })),
+          verify: () => Effect.succeed("/tmp/magnitude.pacman"),
+        })),
+        Effect.provideService(CommandExecutor.CommandExecutor, {
+          ...f.executor,
+          string: (command: import("@effect/platform/Command").Command) => Effect.sync(() => {
+            if (command._tag !== "StandardCommand") throw new Error("Expected command")
+            if (command.command === "/usr/bin/pacman-conf") return `${database}/\n`
+            if (command.command !== "/usr/bin/bsdtar") return "0.1.6\n"
+            writeFileSync(lock, "")
+            setTimeout(() => rmSync(lock, { force: true }), 100)
+            return "pkgname = magnitude-desktop\npkgver = 0.1.6-1\narch = x86_64\n"
+          }),
+        }),
+        Effect.provideService(TerminalCommand, TerminalCommand.of({ run: (_, args) => Effect.sync(() => {
+          expect(args).toContain("/usr/bin/pacman")
+          lockedAtInstall.push(existsSync(lock))
+          return 0
+        }) })),
+      ))
+      expect(installed).toBe("0.1.6")
+      expect(lockedAtInstall).toEqual([false])
+    } finally {
+      vi.unstubAllGlobals()
+      rmSync(database, { recursive: true, force: true })
+    }
   })
   it.each([false, true])("waits for replacement and verifies its version before clearing state (prompt %s)", async prompt => {
     const f = fixture("success", prompt)
