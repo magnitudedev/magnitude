@@ -9,6 +9,12 @@ type NetworkReach = Pick<NetworkAccessSettings, "enabled" | "bind" | "reachableA
 export const reachableAt = (settings: NetworkReach): Option.Option<string> => !settings.enabled ? Option.none()
   : Option.orElse(Option.filter(settings.bind, bind => settings.reachableAddresses.includes(bind)), () => Array.head(settings.reachableAddresses))
 
+/** Heading for a network-access warning banner, matching whether the problem is TLS or the bound address. */
+export const networkWarningTitle = (warning: string): string =>
+  warning.includes("network.tls")
+    ? "Network TLS couldn’t be used"
+    : "The saved network address couldn’t be used"
+
 /** Why a restart is needed, from what the service serves now against what is saved. */
 export const restartReason = (pending: { readonly storage: boolean; readonly network: Option.Option<NetworkReach> }): string => {
   if (pending.storage) return Option.isSome(pending.network) ? "Magnitude is still using the previous model folder and network settings." : "Magnitude is still using the previous model folder."

@@ -29,7 +29,33 @@ export interface ServerReach {
   readonly kubernetes: boolean
 }
 
-const host = (address: string) => address.includes(":") ? `[${address}]` : address
+const host = (address: string) => address.includes(":") && !address.startsWith("[") ? `[${address}]` : address
+
+type ReachAddress = {
+  readonly address: string
+  readonly kind: NetworkAccessSettings["interfaces"][number]["kind"] | undefined
+}
+
+const reachAddresses = (
+  network: NonNullable<Option.Option.Value<ServerReach["network"]>>,
+): readonly ReachAddress[] => {
+  const kindByAddress = new Map(network.interfaces.map(entry => [entry.address, entry.kind]))
+  if (network.reachableAddresses !== undefined) {
+    const entries = network.reachableAddresses.map((address): ReachAddress => ({
+      address,
+      kind: kindByAddress.get(address),
+    }))
+    // Omit virtual adapters when listening on all interfaces alongside real ones,
+    // while keeping an explicit virtual-interface bind (the only address served).
+    const nonVirtual = entries.filter(entry => entry.kind !== "virtual")
+    return nonVirtual.length > 0 ? nonVirtual : entries
+  }
+  const configuredBind = Option.getOrUndefined(network.bind)
+  if (configuredBind !== undefined && configuredBind !== "0.0.0.0" && configuredBind !== "::") {
+    return [{ address: configuredBind, kind: kindByAddress.get(configuredBind) }]
+  }
+  return network.interfaces.filter(entry => entry.kind !== "virtual")
+}
 
 /** The SSH tunnel to the loopback endpoint, forwarding the same port on the other device. */
 const sshTunnel = (endpoint: string) => {
@@ -53,7 +79,7 @@ export const renderServerReach = (reach: ServerReach): readonly string[] => {
     && network.reachableAddresses.length === 0
     && warning !== undefined
   const addresses = network?.enabled && !fallbackToLoopback
-    ? network.interfaces.filter(entry => entry.kind !== "virtual")
+    ? reachAddresses(network)
     : []
   if (fallbackToLoopback) {
     lines.push(

@@ -20,7 +20,9 @@ describe("network access resolution", () => {
   it("binds all interfaces unless a specific address is configured", () => {
     expect(resolveNetworkAccess(Option.some({ enabled: true, requireApiKey: true, allowedHosts: [] })).bind).toBe("0.0.0.0")
     expect(resolveNetworkAccess(Option.some({ enabled: true, bind: "100.64.1.5", requireApiKey: true, allowedHosts: [] })).bind).toBe("100.64.1.5")
-    expect(resolveNetworkAccess(Option.some({ enabled: true, bind: "::", requireApiKey: true, allowedHosts: [] })).bind).toBe("0.0.0.0")
+    for (const unspecified of ["::", "0:0:0:0:0:0:0:0", "::0", "::ffff:0.0.0.0", "0:0:0:0:0:ffff:0.0.0.0"]) {
+      expect(resolveNetworkAccess(Option.some({ enabled: true, bind: unspecified, requireApiKey: true, allowedHosts: [] })).bind).toBe("0.0.0.0")
+    }
     const bad = resolveNetworkAccess(Option.some({ enabled: true, bind: "my-mac", requireApiKey: true, allowedHosts: [] }))
     expect(bad.bind).toBe("0.0.0.0")
     expect(Option.isSome(bad.warning)).toBe(true)
@@ -30,7 +32,25 @@ describe("network access resolution", () => {
     const bound = resolveNetworkAccess(Option.some({ enabled: true, bind: "100.64.1.5", requireApiKey: true, allowedHosts: [], tls }))
     expect(bound.bind).toBe("100.64.1.5")
     expect(bound.tls).toEqual(Option.some(tls))
-    for (const bind of [undefined, "0.0.0.0", "::", "127.0.0.1"]) {
+    for (const bind of [
+      undefined,
+      "0.0.0.0",
+      "::",
+      "0:0:0:0:0:0:0:0",
+      "::0",
+      "0::0",
+      "::ffff:0.0.0.0",
+      "0:0:0:0:0:ffff:0.0.0.0",
+      "::ffff:0:0",
+      "127.0.0.1",
+      "127.0.0.53",
+      "::1",
+      "0:0:0:0:0:0:0:1",
+      "::0001",
+      "::ffff:127.0.0.1",
+      "0:0:0:0:0:ffff:127.0.0.1",
+      "::ffff:7f00:1",
+    ]) {
       const unbound = resolveNetworkAccess(Option.some({ enabled: true, bind, requireApiKey: true, allowedHosts: [], tls }))
       expect(unbound.enabled).toBe(false)
       expect(unbound.bind).toBe("127.0.0.1")
@@ -47,7 +67,21 @@ describe("network access resolution", () => {
 
 describe("loopback detection", () => {
   it("recognises IPv4, IPv6, and mapped loopback addresses", () => {
-    for (const address of ["127.0.0.1", "127.0.0.53", "::1", "::ffff:127.0.0.1", "::FFFF:127.0.0.9", "[::1]"]) expect(isLoopbackAddress(address)).toBe(true)
+    for (const address of [
+      "127.0.0.1",
+      "127.0.0.53",
+      "::1",
+      "0:0:0:0:0:0:0:1",
+      "::0001",
+      "0::1",
+      "[0:0:0:0:0:0:0:1]",
+      "::ffff:127.0.0.1",
+      "::FFFF:127.0.0.9",
+      "0:0:0:0:0:ffff:127.0.0.1",
+      "::ffff:7f00:1",
+      "0:0:0:0:0:ffff:7f00:0001",
+      "[::1]",
+    ]) expect(isLoopbackAddress(address)).toBe(true)
     for (const address of ["192.168.1.67", "100.124.15.114", "::ffff:192.168.1.2", "::ffff:10.0.0.1", "fd00::127", "10.0.0.1"]) expect(isLoopbackAddress(address)).toBe(false)
   })
 })

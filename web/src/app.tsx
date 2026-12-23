@@ -3,7 +3,7 @@ import { SidePanel } from "./components/panel/side-panel"
 import { SkillsSettings } from "./components/skills-settings"
 import { ErrorBoundary } from "./components/error-boundary"
 import { ErrorNotice, NoticeAction } from "./components/error-notice"
-import { RestartNotice, reachableAt, restartReason } from "./components/restart-notice"
+import { RestartNotice, networkWarningTitle, reachableAt, restartReason } from "./components/restart-notice"
 import { SkeletonLine, ConnectionsSkeleton } from "./components/page-skeletons"
 import { MachineCardSkeleton, ModelsSkeleton } from "./components/models/skeletons"
 import { Skeleton } from "./components/ui/skeleton"
@@ -454,7 +454,7 @@ function NetworkAccessRows() {
   return <>
     {disconnect.dialog}
     <SettingsRow label="Network access" hint={current ? <>{managed ? "Set by the container: it accepts connections on every interface with an API key. MAGNITUDE_NETWORK_KEY sets the key and MAGNITUDE_ALLOWED_HOSTS adds host names. " : remote ? "Network access settings can only be changed on the computer running Magnitude. " : "Let other devices on your network use Magnitude for inference. "}<a href={managed ? "https://docs.magnitude.dev/installation/docker" : "https://docs.magnitude.dev/api/network-access"} target="_blank" rel="noreferrer" className="inline-flex items-center gap-0.5 font-medium text-slate-700 hover:underline dark:text-slate-300">{managed ? "Docker guide" : "Network access guide"}<ArrowUpRightIcon aria-hidden="true" className="size-3" /></a></> : Result.isInitial(settings) ? <SkeletonLine className="h-4 text-xs" width="240px" /> : undefined}
-      alert={!busy && failure ? <ErrorNotice title="Network settings weren’t saved" description="Your previous saved settings are still in use." /> : Result.isFailure(settings) ? <ErrorNotice title="Couldn’t read network settings" description="The running service’s network settings have not been changed." /> : current && Option.isSome(current.warning) ? <ErrorNotice severity="warning" title="The saved network address couldn’t be used" description={current.warning.value} /> : undefined}
+      alert={!busy && failure ? <ErrorNotice title="Network settings weren’t saved" description="Your previous saved settings are still in use." /> : Result.isFailure(settings) ? <ErrorNotice title="Couldn’t read network settings" description="The running service’s network settings have not been changed." /> : current && Option.isSome(current.warning) ? <ErrorNotice severity="warning" title={networkWarningTitle(current.warning.value)} description={current.warning.value} /> : undefined}
       control={current && <Switch aria-label="Network access" checked={current.enabled} disabled={busy} onCheckedChange={checked => checked ? update({ enabled: Option.some(true) }) : disconnect.warn("TurnOffNetworkAccess", () => update({ enabled: Option.some(false) }))} />}>
       {current?.pending && !managed && <div className="mt-2"><RestartRequired storage={Option.none()} network={Option.some(current)} /></div>}
     </SettingsRow>

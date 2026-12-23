@@ -6,7 +6,7 @@ import type { MagnitudeHealthResponse } from "@magnitudedev/acn-protocol"
 import { FetchHttpClient, HttpBody, HttpClient, HttpClientRequest, HttpServer, HttpServerRequest, HttpServerResponse } from "@effect/platform"
 import * as HttpLayerRouter from "@effect/platform/HttpLayerRouter"
 import { Rpc, RpcClient, RpcGroup, RpcSerialization, RpcServer } from "@effect/rpc"
-import { Cause, Context, Deferred, Effect, Either, Exit, Layer, Option, Queue, Schema, Scope, Stream } from "effect"
+import { Cause, Context, Deferred, Effect, Either, Exit, HashMap, Layer, Logger, LogLevel, Option, Queue, Schema, Scope, Stream } from "effect"
 import { networkInterfaces } from "node:os"
 import { LOOPBACK_ONLY, type NetworkAccess, type NetworkTls } from "@magnitudedev/storage"
 import { IcnBinaryNotFound } from "@magnitudedev/icn"
@@ -533,7 +533,23 @@ describe("network access read at startup", () => {
       expect((await readIn(dataDir, "a-key-from-the-environment")).apiKey).toEqual(Option.some("a-key-from-the-environment"))
       expect((await saved(dataDir)).network.apiKey).toBe("mag-saved")
     }))
-  it("saves nothing in a container given MAGNITUDE_NETWORK_KEY", () =>
+  it("logs a warning when config.json has an invalid network block instead of falling back silently", () =>
+    withDataDir({ network: { enabled: true, bind: "192.168.1.5", tls: { certificate: "/etc/magnitude/tls.crt" } } }, async dataDir => {
+      const warnings: Array<{ readonly message: string; readonly cause: unknown }> = []
+      const capture = Logger.make(({ logLevel, message, annotations }) => {
+        if (logLevel === LogLevel.Warning) {
+          warnings.push({ message: String(message), cause: Option.getOrUndefined(HashMap.get(annotations, "cause")) })
+        }
+      })
+      const network = await Effect.runPromise(
+        readNetworkAccess(dataDir).pipe(
+          Effect.provide(Layer.merge(BunContext.layer, Logger.replace(Logger.defaultLogger, capture))),
+        ),
+      )
+      expect(network).toEqual(LOOPBACK_ONLY)
+      expect(warnings.some(entry => entry.message.includes("Invalid network settings") && String(entry.cause ?? "").length > 0)).toBe(true)
+    }))
+    it("saves nothing in a container given MAGNITUDE_NETWORK_KEY", () =>
     withDataDir({ unknownSetting: 1 }, async dataDir => {
       expect((await readIn(dataDir, "a-key-from-the-environment")).enabled).toBe(true)
       expect(await saved(dataDir)).toEqual({ unknownSetting: 1 })

@@ -103,4 +103,90 @@ describe("serve ready output", () => {
     expect(output).toContain("Warning: Configured network.bind \"192.0.2.1\" is not available")
     expect(output).not.toContain("http://192.168.1.5:10100/inference/v1")
   })
+  it("lists only the actually bound https address on a multi-homed TLS host", () => {
+    const output = renderServeReady(reach({
+      network: Option.some({
+        enabled: true,
+        bind: Option.some("100.64.0.3"),
+        port: 10100,
+        pending: false,
+        container: false,
+        remoteApp: true,
+        tls: true,
+        reachableAddresses: ["100.64.0.3"],
+        interfaces: [
+          { name: "eth0", address: "192.168.1.5", kind: "lan" },
+          { name: "tailscale0", address: "100.64.0.3", kind: "tailscale" },
+          { name: "docker0", address: "172.17.0.1", kind: "virtual" },
+        ],
+      }),
+    }))
+    expect(output).toContain("  https://100.64.0.3:10100/inference/v1  (Tailscale)")
+    expect(output).toContain("  https://100.64.0.3:10100  (Tailscale)")
+    expect(output).not.toContain("192.168.1.5")
+    expect(output).not.toContain("172.17.0.1")
+  })
+  it("lists an explicitly bound virtual interface address when TLS binds it", () => {
+    const output = renderServeReady(reach({
+      network: Option.some({
+        enabled: true,
+        bind: Option.some("172.17.0.1"),
+        port: 10100,
+        pending: false,
+        container: false,
+        remoteApp: false,
+        tls: true,
+        reachableAddresses: ["172.17.0.1"],
+        interfaces: [
+          { name: "eth0", address: "192.168.1.5", kind: "lan" },
+          { name: "docker0", address: "172.17.0.1", kind: "virtual" },
+        ],
+      }),
+    }))
+    expect(output).toContain("  https://172.17.0.1:10100/inference/v1")
+    expect(output).not.toContain("192.168.1.5")
+    expect(output).not.toContain("https://<this machine>")
+  })
+  it("brackets an IPv6 address bound with TLS even when omitted from IPv4 interfaces", () => {
+    const output = renderServeReady(reach({
+      network: Option.some({
+        enabled: true,
+        bind: Option.some("2001:db8::1"),
+        port: 10100,
+        pending: false,
+        container: false,
+        remoteApp: true,
+        tls: true,
+        reachableAddresses: ["2001:db8::1"],
+        interfaces: [
+          { name: "eth0", address: "192.168.1.5", kind: "lan" },
+        ],
+      }),
+    }))
+    expect(output).toContain("  https://[2001:db8::1]:10100/inference/v1")
+    expect(output).toContain("  https://[2001:db8::1]:10100")
+    expect(output).not.toContain("192.168.1.5")
+  })
+  it("omits virtual adapters on a non-TLS all-interfaces bind when real interfaces are present", () => {
+    const output = renderServeReady(reach({
+      network: Option.some({
+        enabled: true,
+        bind: Option.none(),
+        port: 10100,
+        pending: false,
+        container: false,
+        remoteApp: false,
+        tls: false,
+        reachableAddresses: ["192.168.1.5", "100.64.0.3", "172.17.0.1"],
+        interfaces: [
+          { name: "eth0", address: "192.168.1.5", kind: "lan" },
+          { name: "tailscale0", address: "100.64.0.3", kind: "tailscale" },
+          { name: "docker0", address: "172.17.0.1", kind: "virtual" },
+        ],
+      }),
+    }))
+    expect(output).toContain("  http://192.168.1.5:10100/inference/v1")
+    expect(output).toContain("  http://100.64.0.3:10100/inference/v1  (Tailscale)")
+    expect(output).not.toContain("172.17.0.1")
+  })
 })

@@ -566,6 +566,15 @@ const HUB_URL = /^https?:\/\/(?:www\.)?(?:huggingface\.co|hf\.co)\/([^/]+\/[^/]+
 const HUB_REFERENCE = /^(?:hf:)?([^/@:\s]+\/[^/@:\s]+)(?:@[^:]+)?:(.+)$/i
 const HUB_FILE = /^(?:hf:)?([^/@:\s]+\/[^/@:\s]+)\/([^:]+)$/i
 
+const decodeUrlSegment = (value: string): string | undefined => {
+  try {
+    return decodeURIComponent(value)
+  } catch (error) {
+    if (!(error instanceof URIError)) throw error
+    return undefined
+  }
+}
+
 /** Whether a typed drafter reference names an already listed candidate: the same Hub file or the same local path. */
 export const drafterReferenceMatches = (input: string, reference: DrafterCandidate["reference"]): boolean => {
   const typed = input.trim()
@@ -574,7 +583,7 @@ export const drafterReferenceMatches = (input: string, reference: DrafterCandida
       const hub = HUB_URL.exec(typed) ?? HUB_REFERENCE.exec(typed) ?? HUB_FILE.exec(typed)
       return hub !== null
         && hub[1]!.toLowerCase() === reference.repository.toLowerCase()
-        && decodeURIComponent(hub[2]!) === reference.path
+        && decodeUrlSegment(hub[2]!) === reference.path
     }
     case "Local":
       return absolutePath(typed) === reference.path

@@ -59,7 +59,9 @@ describe.skipIf(process.platform !== "linux" || !arch || !python || !setsid)("Li
     stub("systemctl", 'printf "systemctl %s\\n" "$*" >> "$TEST_LOG"\n[ "$1 ${TEST_SERVICE_INACTIVE:-}" != "is-active 1" ] || exit 3\n')
     stub("dpkg-query", '[ -n "${TEST_INSTALLED:-}" ] || exit 1\nprintf "%s" "$(cat "$TEST_INSTALLED")"\n')
     stub("env", 'while [ "$#" -gt 0 ]; do case "$1" in *=*) shift;; *) break;; esac; done\nexec "$@"\n')
-    stub("apt-get", 'if [ "$1 $2" = "install -s" ]; then echo simulate >> "$TEST_LOG"; [ -z "${TEST_UNRESOLVABLE:-}" ]; exit; fi\nprintf "%s\\n" "$1" >> "$TEST_LOG"\n[ "$1" != update ] || [ "$(grep -c "^update$" "$TEST_LOG")" -gt "${TEST_REFRESH_FAILURES:-0}" ] || exit 100\n[ "$1" != install ] || [ -z "${TEST_INSTALL_FAILS:-}" ] || exit 100\n[ "$1" != install ] || [ -z "${TEST_INSTALLED:-}" ] || printf "0.1.6" > "$TEST_INSTALLED"\n')
+    const realSleep = which("sleep")
+    stub("sleep", `if [ "$1" = 2 ]; then printf "sleep %s\\n" "$1" >> "$TEST_LOG"; exit 0; fi\nexec ${JSON.stringify(realSleep)} "$@"\n`)
+    stub("apt-get", 'if [ "$1 $2" = "install -s" ]; then echo simulate >> "$TEST_LOG"; if [ -n "${TEST_DPKG_INTERRUPTED:-}" ]; then echo "E: dpkg was interrupted, you must manually run \x27sudo dpkg --configure -a\x27 to correct the problem." >&2; exit 100; fi; [ -z "${TEST_UNRESOLVABLE:-}" ]; exit; fi\nprintf "%s\\n" "$1" >> "$TEST_LOG"\n[ "$1" != update ] || [ "$(grep -c "^update$" "$TEST_LOG")" -gt "${TEST_REFRESH_FAILURES:-0}" ] || exit 100\n[ "$1" != install ] || [ -z "${TEST_INSTALL_FAILS:-}" ] || exit 100\n[ "$1" != install ] || [ -z "${TEST_INSTALLED:-}" ] || printf "0.1.6" > "$TEST_INSTALLED"\n')
     stub("magnitude", 'printf "magnitude %s\\n" "$*" >> "$TEST_LOG"\n')
     // The installer behaves as an ordinary account, whatever account runs the tests.
     stub("id", 'case "$1" in -u) echo 1000;; *) exec /usr/bin/id "$@";; esac\n')
@@ -72,7 +74,8 @@ describe.skipIf(process.platform !== "linux" || !arch || !python || !setsid)("Li
     script = join(root, "install.sh")
     writeFileSync(script, (await Effect.runPromise(renderUnixInstallationScript({ origin: "https://magnitude.dev", appleTeam: "ABCDEFGHIJ",
       publicKey: keys.publicKey.export({ type: "spki", format: "pem" }).toString() }).pipe(Effect.provide(NodeContext.layer))))
-      .replace("server_marker=/etc/magnitude/server", `server_marker=${join(root, "server")}`))
+      .replace("server_marker=/etc/magnitude/server", `server_marker=${join(root, "server")}`)
+      .replace("linux_desktop=/usr/lib/magnitude-desktop/resources/magnitude", `linux_desktop=${join(root, "desktop-magnitude")}`))
     environment = { PATH: bin, HOME: root, TEST_LOG: log, TEST_OFFER: join(root, "offer.json"), TEST_PACKAGE: join(root, "package.deb") }
   })
   afterEach(() => rmSync(root, { recursive: true, force: true }))
@@ -138,24 +141,33 @@ describe.skipIf(process.platform !== "linux" || !arch || !python || !setsid)("Li
     expect(events().some(line => line.startsWith("download"))).toBe(false)
   })
   describe("when the package lists do not refresh", () => {
-    const packageManager = () => events().filter(line => ["update", "simulate", "install"].includes(line))
-    it("retries once, then installs as usual", () => {
+    const packageManager = () => events().filter(line => ["update", "sleep 2", "simulate", "install"].includes(line))
+    it("retries once after a brief pause, then installs as usual", () => {
       const result = unattended({ TEST_REFRESH_FAILURES: "1" })
       expect(result.status, result.stderr).toBe(0)
-      expect(packageManager()).toEqual(["update", "update", "install"])
+      expect(packageManager()).toEqual(["update", "sleep 2", "update", "install"])
     })
     it("still installs when the lists on the machine are enough, as with one broken third-party source", () => {
       const result = unattended({ TEST_REFRESH_FAILURES: "2" })
       expect(result.status, result.stderr).toBe(0)
       expect(result.stderr).toContain("installing with the ones available")
-      expect(packageManager()).toEqual(["update", "update", "simulate", "install"])
+      expect(packageManager()).toEqual(["update", "sleep 2", "update", "simulate", "install"])
     })
     it("names the refresh as the cause, before stopping a server, when they are not enough", () => {
       writeFileSync(join(root, "server"), "")
       const result = unattended({ TEST_REFRESH_FAILURES: "2", TEST_UNRESOLVABLE: "1" })
       expect(result.status).not.toBe(0)
       expect(result.stderr).toContain("The package lists could not be refreshed")
-      expect(packageManager()).toEqual(["update", "update", "simulate"])
+      expect(packageManager()).toEqual(["update", "sleep 2", "update", "simulate"])
+      expect(events().some(line => line.includes("systemctl"))).toBe(false)
+    })
+    it("reports interrupted dpkg instead of masking it as a package-list refresh failure", () => {
+      writeFileSync(join(root, "server"), "")
+      const result = unattended({ TEST_REFRESH_FAILURES: "2", TEST_DPKG_INTERRUPTED: "1" })
+      expect(result.status).not.toBe(0)
+      expect(result.stderr).toContain("dpkg --configure -a")
+      expect(result.stderr).not.toContain("The package lists could not be refreshed")
+      expect(packageManager()).toEqual(["update", "sleep 2", "update", "simulate"])
       expect(events().some(line => line.includes("systemctl"))).toBe(false)
     })
   })

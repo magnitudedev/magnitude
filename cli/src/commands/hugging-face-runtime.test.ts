@@ -1,7 +1,7 @@
 import { Effect, Option } from "effect"
 import { describe, expect, it, vi } from "vitest"
 import { HuggingFaceFormModelIdSchema, ModelSourceUnavailable } from "@magnitudedev/sdk"
-import { acquisitionHint, parseModelPart, pull, pullPart, pullJson, readSearch, renderInspection, renderPull, renderSearch, type PullResult } from "./hugging-face-runtime"
+import { acquisitionHint, parseModelPart, pull, pullPart, pullJson, readSearch, renderInspection, renderPull, renderSearch, type PullResult , resolveDrafterChoice } from "./hugging-face-runtime"
 import type { CliModelsClient } from "./inference-client"
 import { parseDrafterArgument, parsePullReference } from "./model-references"
 import { fitsAssessment, makeHardware, makeInspection, TEST_REPOSITORY } from "./fixtures/inference"
@@ -272,5 +272,34 @@ describe("Hugging Face search sort and filter", () => {
       "More results: magnitude models search --more page-2 --limit 10 --min-speed 100 -- 'qwen test'",
       "",
     ].join("\n"))
+  })
+
+  it("fails with ModelCommandError rather than URIError when --drafter has malformed percent-encoding", async () => {
+    const reference = "https://huggingface.co/owner/Model-GGUF/resolve/main/model%ZZ.gguf"
+    const client = {
+      models: {
+        listDrafterCandidates: () => Effect.succeed({
+          candidates: [
+            {
+              category: "Recommended",
+              reference: { _tag: "HuggingFace", repository: "owner/Model-GGUF", commit: "abc", path: "MTP/mtp-Model-Q8_0.gguf" },
+              verdict: { _tag: "Allowed" },
+            },
+          ],
+          entered: Option.none(),
+        }),
+      },
+    } as unknown as CliModelsClient
+
+    const exit = await Effect.runPromiseExit(resolveDrafterChoice(
+      client,
+      { _tag: "Model", modelId: "hf:owner/Model-GGUF/q4.gguf" } as never,
+      { _tag: "Lookup", reference },
+    ))
+    expect(exit._tag).toBe("Failure")
+    if (exit._tag === "Failure") {
+      expect(String(exit.cause)).toContain(`Magnitude couldn't find a drafter at ${reference}`)
+      expect(String(exit.cause)).not.toContain("URIError")
+    }
   })
 })
