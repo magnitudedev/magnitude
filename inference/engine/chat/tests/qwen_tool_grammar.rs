@@ -887,6 +887,96 @@ fn qwen4_xml_string_parameter_hits_bias_cache_and_parses_multiline_code() {
     );
 }
 
+fn check_qwen_calls(tools: Vec<Value>, calls: &[(&str, &str, Value)]) {
+    let source = include_str!("../../templates/tests/assets/Qwen3.5-4B.jinja");
+    let bundle = support::bundle(source, "<|endoftext|>", "<|im_end|>");
+    let tokenizer = byte_tokenizer("<|im_end|>");
+    let mut req = ChatRequest::new(vec![json!({"role":"user","content":"Hello"})], 946684800);
+    req.tools = tools;
+    req.reasoning = ReasoningIntent::Disabled;
+    let prepared =
+        PreparedChat::prepare(&bundle, &tokenizer, &req, &TemplateSelection::default()).unwrap();
+    let plan = prepared.input().constraint.as_ref().unwrap();
+    let mut vocab = vocabulary(&tokenizer);
+    for (name, params, expected) in calls {
+        let output = format!("<tool_call>\n<function={name}>\n{params}</function>\n</tool_call>");
+        let mut tokens = tokenizer.encode(&output, SpecialTokens::Recognize).unwrap();
+        tokens.push(TokenId(256));
+        let mut state = vocab.bind(&plan.grammar, &plan.prefix).unwrap();
+        for token in tokens {
+            let mask = state.mask().unwrap();
+            let id = token.0 as usize;
+            assert_ne!(mask[id / 32] & (1 << (id % 32)), 0, "{output} at {id}");
+            state = state.advance(&[token]).unwrap();
+        }
+
+        let (_, _, parsed) = parse_output(&prepared, &tokenizer, &output);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].0, *name);
+        assert_eq!(
+            &serde_json::from_str::<Value>(&parsed[0].1).unwrap(),
+            expected
+        );
+    }
+
+    let unknown = "<tool_call>\n<function=unknown>\n</function>\n</tool_call>";
+    let tokens = tokenizer.encode(unknown, SpecialTokens::Recognize).unwrap();
+    let state = vocab.bind(&plan.grammar, &plan.prefix).unwrap();
+    assert!(state.advance(&tokens).is_err());
+}
+
+#[test]
+fn qwen_keeps_call_distinct_from_the_tool_call_rule() {
+    check_qwen_calls(
+        vec![
+            tool("open_session", json!({"type":"object","properties":{}})),
+            tool("call", json!({"type":"object","properties":{}})),
+        ],
+        &[("open_session", "", json!({})), ("call", "", json!({}))],
+    );
+}
+
+#[test]
+fn qwen_keeps_tools_that_differ_only_by_punctuation() {
+    check_qwen_calls(
+        vec![
+            tool(
+                "list-databases",
+                json!({
+                    "type":"object","properties":{"connectionId":{"type":"string"}},"required":["connectionId"]
+                }),
+            ),
+            tool("list_databases", json!({"type":"object","properties":{}})),
+        ],
+        &[
+            (
+                "list-databases",
+                "<parameter=connectionId>\norders\n</parameter>\n",
+                json!({"connectionId":"orders"}),
+            ),
+            ("list_databases", "", json!({})),
+        ],
+    );
+}
+
+#[test]
+fn qwen_keeps_distinct_non_ascii_parameters() {
+    check_qwen_calls(
+        vec![tool(
+            "route",
+            json!({
+                "type":"object","properties":{"出发站":{"type":"string"},"到达站":{"type":"string"}},
+                "required":["出发站","到达站"]
+            }),
+        )],
+        &[(
+            "route",
+            "<parameter=出发站>\nA\n</parameter>\n<parameter=到达站>\nB\n</parameter>\n",
+            json!({"出发站":"A","到达站":"B"}),
+        )],
+    );
+}
+
 fn parse_output(
     prepared: &PreparedChat,
     tokenizer: &ByteBpeTokenizer,
