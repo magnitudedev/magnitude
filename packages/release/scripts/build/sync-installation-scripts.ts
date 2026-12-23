@@ -25,6 +25,8 @@ export interface SyncInstallationScriptsOptions {
   readonly push?: boolean
   readonly authorName?: string
   readonly authorEmail?: string
+  readonly deployHookUrl?: string
+  readonly fetchImpl?: typeof fetch
 }
 
 const POWERSHELL_SIGNATURE_MARKER = "# SIG # Begin signature block"
@@ -56,7 +58,13 @@ const isValidSignedPs1 = (content: string): boolean =>
 export type SyncInstallationScriptsResult =
   | { readonly status: "skipped-prerelease"; readonly changed: readonly [] }
   | { readonly status: "up-to-date"; readonly changed: readonly [] }
-  | { readonly status: "synced"; readonly changed: readonly ("install.sh" | "install.ps1")[]; readonly commit: string }
+  | {
+    readonly status: "synced"
+    readonly changed: readonly ("install.sh" | "install.ps1")[]
+    readonly commit: string
+    readonly deployTriggered: boolean
+    readonly deployJobId?: string
+  }
 
 const fail = (message: string) => Effect.fail(new SyncInstallationScriptsError({ message }))
 
@@ -170,6 +178,51 @@ const validateUnixShellSyntax = (shell: string) =>
           : String(error)
       return new SyncInstallationScriptsError({ message: `Rendered install.sh failed sh -n syntax check: ${detail}` })
     },
+  })
+
+const DEPLOY_HOOK_TIMEOUT_MS = 30_000
+
+const validateDeployHookUrl = (url: string) =>
+  Effect.try({
+    try: () => {
+      const parsed = new URL(url)
+      if (parsed.protocol !== "https:") {
+        throw new Error("protocol must be https:")
+      }
+    },
+    catch: () =>
+      new SyncInstallationScriptsError({
+        message: "Invalid Vercel deploy hook URL: expected an https:// URL",
+      }),
+  })
+
+const triggerDeployHook = (url: string, fetchImpl: typeof fetch) =>
+  Effect.gen(function* () {
+    yield* validateDeployHookUrl(url)
+    const response = yield* Effect.tryPromise({
+      try: () => fetchImpl(url, { method: "POST", signal: AbortSignal.timeout(DEPLOY_HOOK_TIMEOUT_MS) }),
+      catch: (error) => {
+        const reason = error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError")
+          ? `timed out after ${DEPLOY_HOOK_TIMEOUT_MS}ms`
+          : "request failed"
+        return new SyncInstallationScriptsError({ message: `Vercel deploy hook ${reason}` })
+      },
+    })
+    if (!response.ok) {
+      return yield* fail(`Vercel deploy hook failed with HTTP ${response.status}`)
+    }
+    const deployJobId = yield* Effect.tryPromise({
+      try: async () => {
+        const body: unknown = await response.json()
+        if (typeof body !== "object" || body === null || !("job" in body)) return undefined
+        const job = (body as { readonly job?: unknown }).job
+        if (typeof job !== "object" || job === null || !("id" in job)) return undefined
+        const id = (job as { readonly id?: unknown }).id
+        return typeof id === "string" && id.trim().length > 0 ? id.trim() : undefined
+      },
+      catch: () => undefined,
+    }).pipe(Effect.orElseSucceed(() => undefined))
+    return { deployJobId } as const
   })
 
 /**
@@ -309,8 +362,25 @@ export const syncInstallationScripts = (options: SyncInstallationScriptsOptions)
     const committedPs1 = yield* runCommandRaw("git", ["show", "HEAD:public/install.ps1"], options.landingRepo)
     yield* assertPowershellInvariants(committedPs1, "Committed public/install.ps1", signedPs1)
     const commit = yield* runCommand("git", ["rev-parse", "HEAD"], options.landingRepo)
+    const deployHookUrl = options.deployHookUrl?.trim()
+    let deployTriggered = false
+    let deployJobId: string | undefined
     if (push) {
+      if (deployHookUrl) {
+        yield* validateDeployHookUrl(deployHookUrl)
+      }
       yield* runCommand("git", ["push", "origin", `HEAD:refs/heads/${branch}`], options.landingRepo)
+      if (deployHookUrl) {
+        const deploy = yield* triggerDeployHook(deployHookUrl, options.fetchImpl ?? fetch)
+        deployTriggered = true
+        deployJobId = deploy.deployJobId
+      }
     }
-    return { status: "synced", changed, commit } as const satisfies SyncInstallationScriptsResult
+    return {
+      status: "synced",
+      changed,
+      commit,
+      deployTriggered,
+      ...(deployJobId !== undefined ? { deployJobId } : {}),
+    } as const satisfies SyncInstallationScriptsResult
   })
