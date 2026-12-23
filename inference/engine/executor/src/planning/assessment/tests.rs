@@ -25,18 +25,21 @@ fn checked_native_declarations_are_inspectable_without_a_device() {
         seismic::NativeBindingCheck::Unsupported(_)
     ));
 
+    let dims = [
+        ("M", 4),
+        ("O", 2),
+        ("H", 16),
+        ("SN", 1),
+        ("IN", 0),
+        ("F", 32),
+        ("DS", 0),
+        ("DB", 0),
+    ];
     let weight = seismic::generated::checked_native_tensor_parameter::<dense_output::Entry>(
         BackendName::Cpu,
         &[("DW", Element::f32()), ("A", Element::f32())],
         "down_weight",
-        &[
-            ("M", 4),
-            ("O", 2),
-            ("H", 16),
-            ("F", 32),
-            ("DS", 0),
-            ("DB", 0),
-        ],
+        &dims,
     )
     .unwrap();
     assert_eq!(
@@ -50,14 +53,7 @@ fn checked_native_declarations_are_inspectable_without_a_device() {
     let results = seismic::generated::checked_native_tensor_results::<dense_output::Entry>(
         BackendName::Cpu,
         &[("DW", Element::f32()), ("A", Element::f32())],
-        &[
-            ("M", 4),
-            ("O", 2),
-            ("H", 16),
-            ("F", 32),
-            ("DS", 0),
-            ("DB", 0),
-        ],
+        &dims,
     )
     .unwrap();
     assert_eq!(
@@ -71,14 +67,7 @@ fn checked_native_declarations_are_inspectable_without_a_device() {
     let call = seismic::generated::checked_native_graph_call::<dense_output::Entry>(
         BackendName::Cpu,
         &[("DW", Element::f32()), ("A", Element::f32())],
-        &[
-            ("M", 4),
-            ("O", 2),
-            ("H", 16),
-            ("F", 32),
-            ("DS", 0),
-            ("DB", 0),
-        ],
+        &dims,
     )
     .unwrap();
     let seismic::generated::CheckedNativeGraphCall::Checked {
@@ -741,15 +730,30 @@ fn assert_undrafted_is_the_target_alone(
     let definition = &ModelDefinition { draft: None, ..definition.clone() };
     let selection = ComponentSelection { head: false, vision: false };
     let plain = ModelLoadPlan::derive(&alone, definition, selection, Layout::Rows16, PlannedMethod::Plain, limits).unwrap();
+    // Give the plain target state the same target history capacity that the
+    // drafted load allocated to its target store (the drafted load splits its
+    // 512 MiB domain between target and draft/head history), so the census
+    // records matching KV capacity `T` alongside identical graph bounds.
+    let target_domain_bytes: u64 = state
+        .target_state()
+        .domains
+        .iter()
+        .map(|domain| (domain.rows as u64) * domain.row_bytes)
+        .sum();
     let plain_state = crate::ResourcePlanner::state_plan(
         definition,
         &plain,
         PlannedMethod::Plain,
         KvCodec::Dense,
         limits,
-        crate::ResourceCapacity { domain_bytes: 512 << 20, tensor_operations: crate::TensorOperations::Absent, allocations: seismic::NativeAllocations::EXACT },
+        crate::ResourceCapacity {
+            domain_bytes: if target_domain_bytes > 0 { target_domain_bytes } else { 512 << 20 },
+            tensor_operations: crate::TensorOperations::Absent,
+            allocations: seismic::NativeAllocations::EXACT,
+        },
     )
     .unwrap();
+    assert_eq!(plain_state.target_state().domains, state.target_state().domains);
     let alone =
         AssessmentGraphResourceBounds::derive(definition, &plain, &plain_state, PlannedMethod::Plain, KvCodec::Dense, limits, backend)
             .unwrap();

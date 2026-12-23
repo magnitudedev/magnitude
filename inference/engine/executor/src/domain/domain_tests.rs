@@ -3951,7 +3951,7 @@ fn memory_probe_answer_emits_memory_read_trace_for_every_answered_generation() {
 
     let (domain, _bindings) = fixture(None);
     let seen = Arc::new(Mutex::new(Vec::new()));
-    tracing::subscriber::with_default(Capture(seen.clone()), || {
+    crate::test_support::with_test_tracing_subscriber(Capture(seen.clone()), || {
         let probe = domain.memory_probe();
         assert!(probe.read(None, false));
         drop(probe.answer(

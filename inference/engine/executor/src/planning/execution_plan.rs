@@ -6378,7 +6378,7 @@ mod tests {
             fn exit(&self, _: &tracing::span::Id) {}
         }
         let events = Arc::new(Mutex::new(Vec::new()));
-        tracing::subscriber::with_default(Events(events.clone()), run);
+        crate::test_support::with_test_tracing_subscriber(Events(events.clone()), run);
         let logged = events.lock().unwrap().clone();
         logged
     }
@@ -7272,12 +7272,26 @@ mod tests {
             larger_fresh.bounds.device_process,
             "floor-primed cache hit must match fresh budgeted packing slack at larger bank slots",
         );
+        // With `Packing::stranded_bytes` reporting true uncarved shared-block
+        // slack (`free_bytes()`), roomy spare at `floor` allocates larger
+        // shared blocks with more uncarved slack than the tight 512 KiB spare
+        // at `larger`, where block-halving tightens blocks toward 2 MiB
+        // granules. Verify both that halving tightened slack relative to floor
+        // and that it tightened slack relative to the roomy stable budget at
+        // the same larger bank slots.
         assert!(
             larger_cached.bounds.device_process.bytes().unwrap()
-                > floor_cached.bounds.device_process.bytes().unwrap(),
-            "straddling live budget must cross halving boundary between floor ({} B) and larger bank ({} B)",
+                < floor_cached.bounds.device_process.bytes().unwrap(),
+            "straddling live budget must cross halving boundary and tighten packing slack between floor ({} B) and larger bank ({} B)",
             floor_cached.bounds.device_process.bytes().unwrap(),
             larger_cached.bounds.device_process.bytes().unwrap(),
+        );
+        assert!(
+            larger_cached.bounds.device_process.bytes().unwrap()
+                < larger_fresh_stable.bounds.device_process.bytes().unwrap(),
+            "tight live budget ({} B) must halve packing slack below stable budget ({} B) at the same bank slots",
+            larger_cached.bounds.device_process.bytes().unwrap(),
+            larger_fresh_stable.bounds.device_process.bytes().unwrap(),
         );
     }
 
@@ -11607,23 +11621,24 @@ mod tests {
             0,
             seismic::GraphCost::None,
         );
-        // Large mixed-quant MoE shaped like Qwen3.8 on a 48 GB unified Mac
-        // (~42 GB weights: 32 layers, 512 experts) where the expert bank
-        // carries hundreds of MiB of pool-block, record-table, and directory
-        // overhead above `WholeForm::Resident`.
+        // Large mixed-quant MoE on a 48 GB unified Mac (~44 GB weights: 128
+        // layers, 128 experts, intermediate 512) with tied embedding/output
+        // (so `with_streamed_embedding` does not drop 622 MiB behind the tight
+        // WholeForm::Bank vs WholeForm::Resident band) where the expert bank's
+        // pool-block, record-table, and directory overhead across 128 layers
+        // exceeds `WholeForm::Resident`'s single-layer expert upload peak even
+        // after front-loading oversized weights (#828).
         let mut definition = routed_fixture_definition(RoutedShape {
-            layers: 32,
-            experts: 512,
+            layers: 128,
+            experts: 128,
             selected: 8,
             hidden: 2048,
             intermediate: 512,
         });
-        // Real Qwen3.8-scale vocabulary (`151,936`) so `embedding`/`output`
-        // dominate `target_upload_peak_bytes` in both `WholeForm::Bank` and
-        // `WholeForm::Resident`, exposing the bank's slab/record-table overhead.
+        // Real Qwen3.8-scale vocabulary (`151,936`), tied with `output`.
         definition.decoder.vocabulary = 151_936;
         definition.decoder.entry.embedding.shape[0] = 151_936;
-        definition.decoder.exit.output.shape[0] = 151_936;
+        definition.decoder.exit.output = definition.decoder.entry.embedding.clone();
         definition.decoder.context_limit = 8192;
         let manifest = mixed_quant_moe_fixture_manifest(&definition);
         let mut limits = LIMITS;

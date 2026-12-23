@@ -134,3 +134,45 @@ pub(crate) fn is_device_backend(selected: &crate::platform::SelectedDevice) -> b
     }
     device
 }
+
+/// Run `f` with a thread-local `tracing` subscriber while keeping a second
+/// no-op dispatcher registered for the life of the test process.
+///
+/// `tracing_core` enables a `has_just_one` fast path whenever at most one
+/// dispatcher is registered (`LOCKED_DISPATCHERS.len() <= 1`), causing any
+/// sibling test thread that hits an unregistered callsite to evaluate
+/// `Rebuilder::JustOne` against its own `NoSubscriber` and cache
+/// `Interest::never()` globally—silencing the scoped subscriber on this thread.
+/// Keeping one permanent `NeverSubscriber` dispatcher forces `len() >= 2`
+/// (`has_just_one == false`) so every callsite registration combines all live
+/// dispatchers (`Interest::sometimes()`).
+#[cfg(test)]
+pub(crate) fn with_test_tracing_subscriber<S, T>(subscriber: S, f: impl FnOnce() -> T) -> T
+where
+    S: tracing::Subscriber + Send + Sync + 'static,
+{
+    struct NeverSubscriber;
+    impl tracing::Subscriber for NeverSubscriber {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            false
+        }
+        fn register_callsite(
+            &self,
+            _: &'static tracing::Metadata<'static>,
+        ) -> tracing::subscriber::Interest {
+            tracing::subscriber::Interest::never()
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, _: &tracing::Event<'_>) {}
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+    static KEEP_MULTI_DISPATCHER: std::sync::OnceLock<tracing::Dispatch> =
+        std::sync::OnceLock::new();
+    let _ = KEEP_MULTI_DISPATCHER.get_or_init(|| tracing::Dispatch::new(NeverSubscriber));
+    tracing::subscriber::with_default(subscriber, f)
+}
