@@ -889,9 +889,9 @@ vec4 packets_detail_interpret(const int kind, uint bytes, const bool centred, co
 
 // Component select on a Function-storage `uvec4` without dynamic `OpAccessChain`
 // (Windows `AMD_PROPRIETARY` LLPC under `inline_calls = false`, Issue #716).
-uint packets_detail_uvec4_at(uvec4 v, uint i) {
-    return i == 0u ? v.x : (i == 1u ? v.y : (i == 2u ? v.z : v.w));
-}
+// Expanded as a macro so 4-bit (`Q4_0`/`Q4_K`) and 24-bit grid (`IQ3_XXS`)
+// packet decoding pays zero extra call-depth overhead under `inline_calls = false`.
+#define PACKETS_DETAIL_UVEC4_AT(V, I) ((I) == 0u ? (V).x : ((I) == 1u ? (V).y : ((I) == 2u ? (V).z : (V).w)))
 
 #if PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODES, SEISMIC_CODES_GRID)
 // The whole bytes (`LOW` bits) of entry `step` of a packet's four.
@@ -903,8 +903,9 @@ uint packets_detail_grid_entry(const int kind, uvec4 entries, uint step) {
 #if PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODE_LOW_BITS, 24)
     if (PACKETS_DETAIL_AXIS(kind, SEISMIC_AXIS_CODE_LOW_BITS) == 24) {
         const uint word = (3u * step) >> 2, shift = (24u * step) & 31u;
-        const uint spill = shift > 8u ? packets_detail_uvec4_at(entries, word + 1u) << (32u - shift) : 0u;
-        return ((packets_detail_uvec4_at(entries, word) >> shift) | spill) & 0xffffffu;
+        const uint next_word = word + 1u;
+        const uint spill = shift > 8u ? PACKETS_DETAIL_UVEC4_AT(entries, next_word) << (32u - shift) : 0u;
+        return ((PACKETS_DETAIL_UVEC4_AT(entries, word) >> shift) | spill) & 0xffffffu;
     }
 #endif
     return ((step < 2u ? entries.x : entries.y) >> (16u * (step & 1u))) & 0xffffu;
@@ -1487,7 +1488,7 @@ void packets_detail_decode(const int kind, packets_packet packet, uint step, con
     }
 #endif
     // 4-bit codes and their high bits.
-    const uint word = packets_detail_uvec4_at(packet.low, step);
+    const uint word = PACKETS_DETAIL_UVEC4_AT(packet.low, step);
     uint he = 0u, ho = 0u;
 #if PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODE_HIGH_BITS, 1)
     if (PACKETS_DETAIL_AXIS(kind, SEISMIC_AXIS_CODE_HIGH_BITS) == 1)

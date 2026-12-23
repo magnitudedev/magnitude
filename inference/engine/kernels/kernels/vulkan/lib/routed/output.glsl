@@ -23,6 +23,12 @@
 #define EXPERT_OPERANDS PACKETS_OPERAND_RECIPE(SEISMIC_EXPERT_DOWN)
 #define SHARED_OPERANDS PACKETS_OPERAND_RECIPE(SEISMIC_SHARED_DOWN)
 
+#if PACKETS_W0 == PACKETS_W1
+#define ROUTED_OUTPUT_KIND(VAR) PACKETS_W0
+#else
+#define ROUTED_OUTPUT_KIND(VAR) (VAR)
+#endif
+
 
 
 #define OUTPUT_R SEISMIC_TUNE_ROWS
@@ -85,7 +91,7 @@
             _rop_width = uint(SEISMIC_DIM_S); \
         } \
         if (_rop_run) { \
-            projection_gemv_sums(_rop_kind, _rop_kind, false, OUTPUT_R, OUTPUT_LANES, 1u, false, false, \
+            projection_gemv_sums(ROUTED_OUTPUT_KIND(_rop_kind), ROUTED_OUTPUT_KIND(_rop_kind), false, OUTPUT_R, OUTPUT_LANES, 1u, false, false, \
                 PROJECTION_NORM_NONE, _rop_x, _rop_down, _rop_down, 1u, _rop_hidden, _rop_width, _rop_tile, _rop_totals, _rop_unused); \
         } \
         ROUTED_OUTPUT_PROJ_PUT_R(0u, _rop_first, _rop_hidden, _rop_m, _rop_choice, _rop_totals) \
@@ -216,7 +222,7 @@
                     else                                                                                               \
                         slice_x.x = stored_offset(slice_x.x, uint64_t(row_base) * slice_x.x0);                         \
                 }                                                                                                      \
-                projection_gemv_sums(kind, kind, false, OUTPUT_R, OUTPUT_LANES, (MAXM), false, false,                  \
+                projection_gemv_sums(ROUTED_OUTPUT_KIND(kind), ROUTED_OUTPUT_KIND(kind), false, OUTPUT_R, OUTPUT_LANES, (MAXM), false, false, \
                     PROJECTION_NORM_NONE, slice_x, down, down, slice_m, hidden, width, tile, totals, unused);          \
                 ROUTED_OUTPUT_EMIT_ROW(0u);                                                                            \
                 if ((MAXM) > 1u) {                                                                                     \

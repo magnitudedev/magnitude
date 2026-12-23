@@ -34,6 +34,17 @@
 #define EXPERT_OPERANDS PACKETS_OPERAND_RECIPE(SEISMIC_EXPERT_GATE)
 #define SHARED_OPERANDS PACKETS_OPERAND_RECIPE(SEISMIC_SHARED_GATE)
 
+#if PACKETS_W0 == PACKETS_W2
+#define ROUTED_EXPAND_WK(VAR) PACKETS_W0
+#else
+#define ROUTED_EXPAND_WK(VAR) (VAR)
+#endif
+#if PACKETS_W1 == PACKETS_W3
+#define ROUTED_EXPAND_UK(VAR) PACKETS_W1
+#else
+#define ROUTED_EXPAND_UK(VAR) (VAR)
+#endif
+
 
 
 
@@ -133,7 +144,7 @@
                         _re_so.y_f32 = out_offset(_re_so.y_f32, uint64_t(_re_rb) * _re_so.y0);                         \
                     }                                                                                                  \
                 }                                                                                                      \
-                projection_gemv(_re_wk, _re_uk, true, SEISMIC_TUNE_ROWS, SEISMIC_TUNE_LANES, (MAXM), false, false,     \
+                projection_gemv(ROUTED_EXPAND_WK(_re_wk), ROUTED_EXPAND_UK(_re_uk), true, SEISMIC_TUNE_ROWS, SEISMIC_TUNE_LANES, (MAXM), false, false, \
                     PROJECTION_NORM_NONE, _re_sx, _re_so, _re_gate, _re_up, _re_sm, _re_n, _re_hidden, _re_tile);      \
                 if (_re_rb + (MAXM) < _re_total)                                                                       \
                     barrier();                                                                                         \
