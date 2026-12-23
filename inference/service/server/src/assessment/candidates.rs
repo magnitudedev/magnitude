@@ -4388,7 +4388,7 @@ impl ManagedModelCandidates {
                 Reach::Hub => {
                     let snapshot = match self.snapshot(repository, revision).await {
                         Ok(snapshot) => Some(snapshot),
-                        Err(error) if transient(&error) => return Err(error),
+                        Err(error) if error.transient() => return Err(error),
                         Err(_) => None,
                     };
                     let first_hop = snapshot
@@ -4928,7 +4928,7 @@ impl ManagedModelCandidates {
                 .await
             {
                 Ok(classified) => classified,
-                Err(error) if transient(&error) => return Err(error),
+                Err(error) if error.transient() => return Err(error),
                 Err(_) => return Ok(Vec::new()),
             };
             let pending = classified
@@ -4940,7 +4940,7 @@ impl ManagedModelCandidates {
                 .map(|path| async move {
                     let material = match self.hugging_face_drafter(snapshot, &path).await {
                         Ok(material) => material,
-                        Err(error) if transient(&error) => return Err(error),
+                        Err(error) if error.transient() => return Err(error),
                         Err(_) => return Ok(None),
                     };
                     Ok(self
@@ -6247,20 +6247,6 @@ fn catalog_draft_key(
 
 /// A single-file Hugging Face drafter's bytes: the header digest its material was read with, its
 /// size, and its Hub SHA-256 when the Hub gives one.
-/// Whether a failure may not recur: the Hub or the disk failed to answer, or something was busy,
-/// rather than an answer that something isn't there or can't be used.
-fn transient(error: &InventoryError) -> bool {
-    match error {
-        InventoryError::Upstream(_)
-        | InventoryError::Io(_)
-        | InventoryError::NotReady(_)
-        | InventoryError::Busy(_)
-        | InventoryError::ConcurrentMutation(_) => true,
-        InventoryError::ModelOperation { retryable, .. } => *retryable,
-        _ => false,
-    }
-}
-
 fn hugging_face_drafter_content(
     file: &HuggingFaceRepositoryFile,
     material: &DrafterMaterial,
