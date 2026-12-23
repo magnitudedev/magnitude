@@ -2085,6 +2085,7 @@ mod elastic_bank_budget_tests {
                 recorded_graph_upload_bytes: 0,
                 qualification_peak_bytes: 0,
                 target_upload_peak_bytes: 0,
+                target_staging_peak_bytes: 0,
                 head_upload_peak_bytes: 0,
                 component_upload_bytes: 0,
                 vision_runtime_graph: crate::VisionGraphRuntimeBounds::default(),

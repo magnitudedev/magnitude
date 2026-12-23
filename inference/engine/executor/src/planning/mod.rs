@@ -10,7 +10,7 @@ mod capabilities;
 mod components;
 mod execution_plan;
 mod imports;
-pub(crate) use imports::ImportPlan;
+pub use imports::ImportPlan;
 mod programs;
 mod prices;
 pub use prices::{PlanForms, PlanPrices, PlanSteps, StreamedPrefillCosts};

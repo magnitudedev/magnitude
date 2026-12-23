@@ -829,6 +829,7 @@ pub struct StructuralCharge {
     component_upload_bytes: u64,
     head_upload_peak_bytes: u64,
     target_upload_peak_bytes: u64,
+    target_staging_peak_bytes: u64,
     /// Key of the load/bank fields for which `prepared_components`,
     /// `prepared_qualification_peak_bytes`, `prepared_deferred_bank_bytes`,
     /// `device_process`, and `prepared_load_largest_allocation` were derived.
@@ -1071,7 +1072,7 @@ impl BankSlotModel {
             .map(|&(_, bytes)| bytes)
             .max()
             .unwrap_or(0)
-            .max(load.target_upload_peak_bytes())
+            .max(load.target_staging_peak_bytes())
             .max(load.head_upload_peak_bytes())
             .max(load.vision_upload_peak_bytes());
         let qual_peak = AttestedPrograms::qualification_peak_model(load)?;
@@ -1749,6 +1750,7 @@ impl StructuralCharge {
                 component_upload_bytes: header.component_upload_bytes,
                 head_upload_peak_bytes: header.head_upload_peak_bytes,
                 target_upload_peak_bytes: header.target_upload_peak_bytes,
+                target_staging_peak_bytes: header.target_staging_peak_bytes,
                 prepared_load_key: PreparedLoadKey::of(load),
                 prepared_components,
                 prepared_qualification_peak_bytes: header.qualification_peak_bytes,
@@ -1909,6 +1911,7 @@ impl StructuralCharge {
         let header = AssessmentHeaderBounds {
             qualification_peak_bytes,
             target_upload_peak_bytes: self.target_upload_peak_bytes,
+            target_staging_peak_bytes: self.target_staging_peak_bytes,
             head_upload_peak_bytes: self.head_upload_peak_bytes,
             component_upload_bytes: self.component_upload_bytes,
         };

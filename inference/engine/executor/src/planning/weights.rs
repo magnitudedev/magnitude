@@ -2668,9 +2668,25 @@ impl ModelLoadPlan {
         super::ImportPlan::new(self.weights())
     }
 
-    /// Peak upload backing while the target component is imported.
+    /// Target import schedule: front-loaded outlier weights (imported one by
+    /// one before the sequential pass) and the resulting tail batch bound.
+    pub fn target_import_plan(&self) -> super::ImportPlan {
+        super::ImportPlan::staged(self.target.iter(), |weight| {
+            self.weight_storage_demand(weight)
+                .map_or(weight.resident_bytes, |demand| demand.device)
+        })
+    }
+
+    /// Peak device upload memory above total target resident weights while the
+    /// target component is imported through [`Self::target_import_plan`].
     pub fn target_upload_peak_bytes(&self) -> u64 {
-        super::ImportPlan::new(self.target.iter()).peak_bytes()
+        self.target_import_plan().device_overhead_bytes()
+    }
+
+    /// Largest single target weight upload source (host staging peak and
+    /// single-allocation ceiling while importing [`ImportPlan::front`]).
+    pub fn target_staging_peak_bytes(&self) -> u64 {
+        self.target_import_plan().peak_bytes()
     }
 
     /// The target's weights as its import claims them, held for the load:
@@ -2725,10 +2741,10 @@ impl ModelLoadPlan {
             .ok_or_else(|| "target non-bank weight demand underflows".to_owned())
     }
 
-    /// The target import's uploads: device storage staged through host
-    /// RAM, held while the target imports.
+    /// The target tail pass's upload window: device storage staged through
+    /// host RAM, held while non-front target weights import sequentially.
     pub fn target_upload_demand(&self) -> Result<ClaimDemand, String> {
-        let upload = self.target_upload_peak_bytes();
+        let upload = self.target_import_plan().tail_bytes();
         Ok(ClaimDemand { device: upload, staged: upload, ..ClaimDemand::default() })
     }
 
@@ -3724,7 +3740,7 @@ impl ModelLoadPlan {
     /// A weight's physical demand ([`Self::weight_storage_bytes`]) by where
     /// each of its allocations lies: its device storage is
     /// [`Self::weight_device_allocations`].
-    fn weight_storage_demand(&self, weight: &WeightPlan) -> Result<ClaimDemand, String> {
+    pub fn weight_storage_demand(&self, weight: &WeightPlan) -> Result<ClaimDemand, String> {
         let bytes = weight.storage_bytes()?;
         let device = self
             .weight_device_allocation_sizes(weight)?
@@ -3858,7 +3874,7 @@ impl ModelLoadPlan {
             largest = largest.max(bank.largest_single_allocation()?);
         }
         largest = largest
-            .max(self.target_upload_peak_bytes())
+            .max(self.target_staging_peak_bytes())
             .max(self.head_upload_peak_bytes())
             .max(self.vision_upload_peak_bytes());
         Ok(largest)

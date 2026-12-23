@@ -323,9 +323,12 @@ pub struct AssessmentMemoryBounds {
     /// `AttestedPrograms::DEVICE_BYTES` and is dropped before weights, graph
     /// pools, or state are allocated).
     pub qualification_peak_bytes: u64,
-    /// Target-only upload window held during target weight import (never
-    /// includes `head` or lazy `vision` upload peaks).
+    /// Peak device upload memory above target resident weights during target
+    /// weight import (Phase B1a, after front-loading outlier weights).
     pub target_upload_peak_bytes: u64,
+    /// Largest single target weight upload source (host staging peak during
+    /// Phase B1a target import).
+    pub target_staging_peak_bytes: u64,
     /// Drafter head upload window held during startup `bind_head` (Phase B1b),
     /// after `target_upload_peak_bytes` is released and before serving grows
     /// KV history (`state_slab_bytes`).
@@ -1026,6 +1029,7 @@ pub struct SealedGraphHostBytes {
 pub struct AssessmentHeaderBounds {
     pub qualification_peak_bytes: u64,
     pub target_upload_peak_bytes: u64,
+    pub target_staging_peak_bytes: u64,
     pub head_upload_peak_bytes: u64,
     pub component_upload_bytes: u64,
 }
@@ -2450,11 +2454,13 @@ impl AssessmentHeaderBounds {
     pub fn derive(load: &ModelLoadPlan) -> Result<Self, String> {
         let qualification_peak_bytes = AttestedPrograms::qualification_peak_bytes(load)?;
         let target_upload_peak_bytes = load.target_upload_peak_bytes();
+        let target_staging_peak_bytes = load.target_staging_peak_bytes();
         let head_upload_peak_bytes = load.head_upload_peak_bytes();
         let component_upload_bytes = load.vision_upload_peak_bytes();
         Ok(Self {
             qualification_peak_bytes,
             target_upload_peak_bytes,
+            target_staging_peak_bytes,
             head_upload_peak_bytes,
             component_upload_bytes,
         })
@@ -2510,6 +2516,7 @@ impl AssessmentHeaderBounds {
             recorded_graph_upload_bytes: recorded.upload,
             qualification_peak_bytes: self.qualification_peak_bytes,
             target_upload_peak_bytes: self.target_upload_peak_bytes,
+            target_staging_peak_bytes: self.target_staging_peak_bytes,
             head_upload_peak_bytes: self.head_upload_peak_bytes,
             component_upload_bytes: self.component_upload_bytes,
             vision_runtime_graph,
@@ -2919,7 +2926,8 @@ impl AssessmentMemoryCharge {
             phase_b_allocation_bytes,
             allocation_bytes,
             staging_bytes: bounds
-                .target_upload_peak_bytes
+                .target_staging_peak_bytes
+                .max(bounds.target_upload_peak_bytes)
                 .max(bounds.head_upload_peak_bytes)
                 .max(bounds.component_upload_bytes),
             host_table_bytes,
@@ -3318,7 +3326,8 @@ impl AssessmentMemoryCharge {
             }
             let loading_staging = self
                 .bounds
-                .target_upload_peak_bytes
+                .target_staging_peak_bytes
+                .max(self.bounds.target_upload_peak_bytes)
                 .max(self.bounds.head_upload_peak_bytes);
             let vision_staging = peaks
                 .vision_staging_host
@@ -3496,7 +3505,8 @@ impl AssessmentMemoryCharge {
             }
             let startup_staging = self
                 .bounds
-                .target_upload_peak_bytes
+                .target_staging_peak_bytes
+                .max(self.bounds.target_upload_peak_bytes)
                 .max(self.bounds.head_upload_peak_bytes);
             let host = host_bytes
                 .checked_add(peaks.host_weights)

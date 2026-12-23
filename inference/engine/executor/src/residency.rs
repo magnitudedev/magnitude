@@ -1215,6 +1215,51 @@ impl ResidencyStore {
         drop(self.upload.get_mut().take());
     }
 
+    /// Split an already-claimed expert bank's record claims out of `weights`
+    /// after staged front-weight preloading and remaining target weight claim.
+    pub fn split_bank_records(
+        &self,
+        weights: &mut crate::memory::ledger::Held,
+    ) -> Result<(), WeightImportError> {
+        self.ledgers
+            .split_records(weights, self.execution.load())
+            .map_err(invalid)
+    }
+
+    /// Pre-import one whole-device target weight ahead of the main sequential
+    /// import pass using its own transient `upload` window, releasing `upload`
+    /// immediately before returning.
+    pub fn preload_target_weight(
+        &mut self,
+        charges: &seismic::Charges,
+        upload: crate::memory::ledger::Held,
+        definition: &magnitude_family_contracts::ModelDefinition,
+        package: &magnitude_artifacts::Package,
+        weight: &WeightPlan,
+    ) -> Result<(), crate::ResidencyError> {
+        let artifact = match weight.component.kind {
+            crate::ArtifactComponentKind::Target => package.target(),
+            crate::ArtifactComponentKind::Draft => package
+                .draft()
+                .ok_or_else(|| invalid("draft weight planned without the draft component"))
+                .map_err(crate::ResidencyError::from)?,
+            crate::ArtifactComponentKind::Projector => {
+                return Err(crate::ResidencyError::from(invalid(
+                    "a target load plans a projector weight",
+                )));
+            }
+        };
+        let activation = crate::resident_weights::activation_dtype(definition.decoder.activation_dtype);
+        let target = weight.resident.dtype().unwrap_or(activation);
+        self.with_upload(upload);
+        let result = self
+            .import_gguf(charges, artifact, &weight.descriptor, target)
+            .map(|_| ())
+            .map_err(crate::ResidencyError::from);
+        self.release_upload();
+        result
+    }
+
     /// The store of an optional component that opens no expert bank (e.g., the
     /// vision tower): its plan strips any expert bank, while retaining
     /// `ledgers` so every store and component loader shares one ledger scope.
@@ -2307,9 +2352,23 @@ impl ResidencyStore {
             .chain([bank])
             .sum::<Result<u64, String>>()
             .map_err(crate::ResidencyError::Invalid)?;
-        observer(0, total);
+        let mut completed = 0u64;
+        let mut seen_completed = HashSet::new();
+        for weight in &weights {
+            if seen_completed.insert(weight.storage_identity())
+                && self
+                    .resident
+                    .get(&ResidencyKey::for_plan(weight, false))
+                    .is_some()
+            {
+                completed = completed.saturating_add(
+                    weight.storage_bytes().map_err(crate::ResidencyError::Invalid)?,
+                );
+            }
+        }
+        observer(completed, total);
         self.import_progress = Some(ImportProgress {
-            completed: 0,
+            completed,
             total,
             observer,
         });

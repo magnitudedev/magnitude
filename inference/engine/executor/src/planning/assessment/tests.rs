@@ -1809,7 +1809,8 @@ fn header_terms_include_exact_selected_weights_history_and_bounds() {
         charge.allocation_bytes,
         bounds.qualification_phase_bytes().unwrap().max(phase_b)
     );
-    assert_eq!(charge.staging_bytes, header.target_upload_peak_bytes);
+    assert_eq!(charge.staging_bytes, header.target_staging_peak_bytes);
+    assert!(header.target_upload_peak_bytes <= header.target_staging_peak_bytes);
 
     // The fit depth is the served context limit, uncapped.
     definition.decoder.context_limit = 262_144;
@@ -1855,6 +1856,7 @@ fn fixture_charge(allocation_bytes: u64, staging_bytes: u64) -> AssessmentMemory
             recorded_graph_upload_bytes: 0,
             qualification_peak_bytes: 0,
             target_upload_peak_bytes: staging_bytes,
+            target_staging_peak_bytes: staging_bytes,
             head_upload_peak_bytes: 0,
             component_upload_bytes: 0,
             vision_runtime_graph: VisionGraphRuntimeBounds::default(),
@@ -1909,6 +1911,7 @@ fn workload_charge_composes_exact_terms_and_upper_bounds() {
         qualification_peak_bytes: 80,
         // Target-only upload peak during Phase B1a.
         target_upload_peak_bytes: 60,
+        target_staging_peak_bytes: 60,
         head_upload_peak_bytes: 0,
         component_upload_bytes: 0,
         vision_runtime_graph: VisionGraphRuntimeBounds::default(),
@@ -1988,6 +1991,7 @@ fn qualification_phase_is_disjoint_from_weights_and_prepared_on_unified_and_spli
         // device), so it must add ZERO bytes on top of weights + prepared.
         qualification_peak_bytes: 4 * GIB,
         target_upload_peak_bytes: 256 << 20,
+        target_staging_peak_bytes: 256 << 20,
         head_upload_peak_bytes: 0,
         component_upload_bytes: 0,
         vision_runtime_graph: VisionGraphRuntimeBounds::default(),
@@ -2110,6 +2114,7 @@ fn transient_target_upload_does_not_steal_streamed_bank_slots_past_floor() {
         // 1 GiB target upload > 400 MiB serving state, so without Fix #3
         // loading_phase would steal 624 MiB from bank slots past floor.
         target_upload_peak_bytes: 1 * GIB,
+        target_staging_peak_bytes: 1 * GIB,
         head_upload_peak_bytes: 0,
         component_upload_bytes: 0,
         vision_runtime_graph: VisionGraphRuntimeBounds::default(),
@@ -3660,6 +3665,7 @@ fn head_upload_peak_runs_in_startup_phase_b1b_not_serving_phase_b2() {
         recorded_graph_upload_bytes: 0,
         qualification_peak_bytes: 1_000_000_000,
         target_upload_peak_bytes: 437_000_000,
+        target_staging_peak_bytes: 437_000_000,
         head_upload_peak_bytes: 472_000_000,
         component_upload_bytes: 0,
         vision_runtime_graph: VisionGraphRuntimeBounds::default(),
@@ -3759,6 +3765,7 @@ fn unified_metal_wired_ceiling_separates_device_from_unwired_host_bytes() {
         recorded_graph_upload_bytes: 0,
         qualification_peak_bytes: 1_000_000_000,
         target_upload_peak_bytes: 437_000_000,
+        target_staging_peak_bytes: 437_000_000,
         head_upload_peak_bytes: 472_000_000,
         component_upload_bytes: 0,
         vision_runtime_graph: VisionGraphRuntimeBounds::default(),
@@ -4203,6 +4210,7 @@ fn disjoint_decode_and_vision_phases_fit_tight_6gb_vram_and_recover_bank_slots()
         recorded_graph_upload_bytes: 0,
         qualification_peak_bytes: 1_000_000_000,
         target_upload_peak_bytes: target_upload,
+        target_staging_peak_bytes: target_upload,
         head_upload_peak_bytes: head_upload,
         component_upload_bytes: vision_upload,
         vision_runtime_graph: VisionGraphRuntimeBounds::default(),
@@ -4620,6 +4628,7 @@ fn bug057_unified_metal_streamable_whole_charges_host_bytes_against_budget_and_p
         recorded_graph_upload_bytes: 0,
         qualification_peak_bytes: 512 << 20,
         target_upload_peak_bytes: TARGET_IMPORT,
+        target_staging_peak_bytes: TARGET_IMPORT,
         head_upload_peak_bytes: 0,
         component_upload_bytes: 0,
         vision_runtime_graph: VisionGraphRuntimeBounds::default(),
@@ -4874,6 +4883,7 @@ fn phase_b2_vision_prices_max_of_upload_and_runtime_graph_storage() {
         recorded_graph_upload_bytes: 0,
         qualification_peak_bytes: 1_000_000_000,
         target_upload_peak_bytes: 100_000_000,
+        target_staging_peak_bytes: 100_000_000,
         head_upload_peak_bytes: 100_000_000,
         component_upload_bytes: vision_upload,
         vision_runtime_graph: vision_runtime,
@@ -5002,6 +5012,7 @@ fn phase_b2_vision_prices_max_of_upload_and_runtime_graph_storage() {
     let header = AssessmentHeaderBounds {
         qualification_peak_bytes: 0,
         target_upload_peak_bytes: 0,
+        target_staging_peak_bytes: 0,
         head_upload_peak_bytes: 0,
         component_upload_bytes: 50_000_000,
     };
@@ -5032,6 +5043,7 @@ fn short_context_decode_steady_bytes_strips_unallocated_kv_and_adds_extra_bank_b
         recorded_graph_upload_bytes: 0,
         qualification_peak_bytes: 4 * GIB,
         target_upload_peak_bytes: 256 << 20,
+        target_staging_peak_bytes: 256 << 20,
         head_upload_peak_bytes: 0,
         component_upload_bytes: 0,
         vision_runtime_graph: VisionGraphRuntimeBounds::default(),
@@ -5082,4 +5094,75 @@ fn short_context_decode_steady_bytes_strips_unallocated_kv_and_adds_extra_bank_b
             .unwrap(),
         16 * GIB + 2 * GIB + startup_state + extra_bank
     );
+}
+
+/// Issue #828: when front-loading an oversized weight (`output.weight` = 756 MB)
+/// shrinks `target_upload_peak_bytes` (51 MB) below `target_staging_peak_bytes`
+/// (756 MB), split discrete GPUs charge only `target_upload_peak_bytes` on
+/// device VRAM while still charging the full `target_staging_peak_bytes` on
+/// host RAM staging.
+#[test]
+fn front_loaded_target_upload_charges_tail_on_device_and_full_staging_on_host() {
+    const MIB: u64 = 1 << 20;
+    let target_weights = 11 * GIB;
+    let tail_upload = 51 * MIB;
+    let front_staging = 756 * MIB;
+    let prepared = 700 * MIB;
+    let state_32k = 210 * MIB;
+    let startup_state = 16 * MIB;
+    let host_table = 756 * MIB;
+
+    let components = ComponentDemands::target_only(ClaimDemand {
+        device: target_weights,
+        ..ClaimDemand::default()
+    });
+    let bounds = AssessmentMemoryBounds {
+        graph_bytes: prepared - AttestedPrograms::DEVICE_BYTES,
+        graph_upload_bytes: 0,
+        recorded_graph_bytes: 0,
+        recorded_graph_upload_bytes: 0,
+        qualification_peak_bytes: 128 * MIB,
+        target_upload_peak_bytes: tail_upload,
+        target_staging_peak_bytes: front_staging,
+        head_upload_peak_bytes: 0,
+        component_upload_bytes: 0,
+        vision_runtime_graph: VisionGraphRuntimeBounds::default(),
+        sealed_graph_host_bytes: SealedGraphHostBytes {
+            at_most: 0,
+            at_least: 0,
+        },
+        bound_graph_host_bytes: 0,
+        drafter_graph_host_bytes: 0,
+        host_process: NO_HOST_PROCESS,
+        device_process: NO_DEVICE_PROCESS,
+    };
+    let charge = AssessmentMemoryCharge::compose_components(
+        components,
+        bounds,
+        state_32k,
+        startup_state,
+        host_table,
+        0,
+        crate::PassLaunches::FLOOR,
+    )
+    .unwrap();
+
+    let split_topology = recorded::rtx3090();
+    let split_executor = executor(&split_topology, BackendName::Cuda);
+    let demands = charge.store_demands(&split_topology, split_executor).unwrap();
+    // Device peak = max(target_loading = 11 GiB + 700 MiB + 16 MiB + 51 MiB,
+    //                   decode_steady  = 11 GiB + 700 MiB + 210 MiB)
+    //             = 11 GiB + 700 MiB + 210 MiB (no 756 MiB upload spike on GPU!).
+    assert_eq!(demands.device_bytes(), target_weights + prepared + state_32k);
+    // Host peak = host_table (756 MiB) + full front_staging (756 MiB).
+    assert_eq!(demands.host_store_bytes(), Some(host_table + front_staging));
+
+    let startup = charge
+        .startup_store_demands(&split_topology, split_executor)
+        .unwrap();
+    assert_eq!(
+        startup.device_bytes(),
+        target_weights + prepared + startup_state + tail_upload
+    );
+    assert_eq!(startup.host_store_bytes(), Some(host_table + front_staging));
 }
