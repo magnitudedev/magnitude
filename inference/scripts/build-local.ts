@@ -1,4 +1,4 @@
-import { copyFile, mkdir, mkdtemp, rename, rm, writeFile } from "node:fs/promises"
+import { access, copyFile, mkdir, mkdtemp, rename, rm, writeFile } from "node:fs/promises"
 import { basename, resolve } from "node:path"
 import { IcnInstallationDeclaration } from "@magnitudedev/icn-protocol"
 import { INFERENCE_PLANNER_BUNDLE, inferenceExecutablePath } from "@magnitudedev/release"
@@ -50,6 +50,8 @@ export const buildLocalInference = async ({
   const host = hostById(currentHost())
   if (catalogBundle === undefined) {
     await run(["bun", "run", "catalog:build-bundle"], diagnostics)
+  } else {
+    await access(catalogBundle)
   }
   console.log(`[dev] Building the ${profile} inference service for ${host.id}...`)
   const build = await buildInferenceBinary({ host, profile, diagnostics })
@@ -90,7 +92,7 @@ if (import.meta.main) {
   const argumentsAfter = process.argv.slice(2)
   const catalogBundleAt = argumentsAfter.indexOf("--catalog-bundle")
   const catalogBundle = catalogBundleAt === -1 ? undefined : argumentsAfter[catalogBundleAt + 1]
-  if (catalogBundleAt !== -1 && catalogBundle === undefined) {
+  if (catalogBundleAt !== -1 && (!catalogBundle || catalogBundle.startsWith("-"))) {
     throw new Error("--catalog-bundle needs the path of a planner bundle")
   }
   const result = await buildLocalInference({
