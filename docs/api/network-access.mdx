@@ -60,7 +60,27 @@ Anyone with the network API key can sign in to the remote web interface to downl
 - Browsers stay signed in when Magnitude restarts, and sign out if `network.apiKey` (or `MAGNITUDE_NETWORK_KEY`) changes.
 - After five wrong keys, each further attempt waits longer, up to one minute.
 
-The connection is plain HTTP. Use it on a network you trust or a private network such as Tailscale, or put an HTTPS reverse proxy (such as Tailscale Serve) in front of Magnitude and add its name to [`network.allowedHosts`](#custom-hostnames) if it is not a `.ts.net` name.
+The connection is plain HTTP unless you [serve it over HTTPS](#https). Without HTTPS, use it on a network you trust or a private network such as Tailscale, or put an HTTPS reverse proxy (such as Tailscale Serve) in front of Magnitude and add its name to [`network.allowedHosts`](#custom-hostnames) if it is not a `.ts.net` name.
+
+## HTTPS
+
+Magnitude can serve the network address over HTTPS with your own certificate. Add `tls` under `network` in `config.json` with the paths of PEM files of the certificate (with its chain) and its private key, readable by the account running Magnitude:
+
+```json
+{
+  "network": {
+    "enabled": true,
+    "bind": "192.168.1.20",
+    "apiKey": "YOUR_LONG_RANDOM_KEY",
+    "tls": { "certificate": "/path/to/cert.pem", "key": "/path/to/key.pem" }
+  }
+}
+```
+
+- `bind` must be one IP address of this computer other than loopback. Apps on this computer keep using plain HTTP on `127.0.0.1`, so HTTPS gets a listener of its own.
+- Other devices use `https://ADDRESS:10100` and must trust the certificate's issuer. The certificate must name `ADDRESS`, or a name listed in [`network.allowedHosts`](#custom-hostnames).
+- If `bind` is missing, or the files cannot be read or do not match, Magnitude serves this computer only and **Settings → Network** shows the reason.
+- Restart Magnitude after replacing the files.
 
 ## SSH tunnel
 

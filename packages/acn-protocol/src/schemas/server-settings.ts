@@ -44,6 +44,7 @@ export const NetworkAccessSettings = Schema.Struct({
   apiKey: optional(Schema.String),
   interfaces: Schema.Array(NetworkInterfaceAddress),
   port: Schema.Int,
+  tls: Schema.Boolean,
   reachableAddresses: Schema.Array(Schema.String),
   pending: Schema.Boolean,
   warning: optional(Schema.String),

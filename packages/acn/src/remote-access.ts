@@ -193,7 +193,7 @@ export const makeRemoteAccess = (
 })
 
 const isHttps = (request: HttpServerRequest.HttpServerRequest) =>
-  request.headers["x-forwarded-proto"]?.split(",")[0]?.trim().toLowerCase() === "https" || request.url.startsWith("https:")
+  request.headers["x-forwarded-proto"]?.split(",")[0]?.trim().toLowerCase() === "https" || request.originalUrl.startsWith("https:")
 
 const withSessionCookie = (response: HttpServerResponse.HttpServerResponse, request: HttpServerRequest.HttpServerRequest, token: string, maxAge: Duration.Duration) =>
   HttpServerResponse.unsafeSetCookie(response, SESSION_COOKIE, token, {
