@@ -13,6 +13,8 @@ std::string json_schema_to_grammar(const common_chat_schema_document & schema);
 // Whether a JSON Schema pattern translates to a grammar over JSON string text.
 bool json_schema_pattern_supported(const std::string & pattern);
 
+std::optional<std::string> json_schema_string_text(const common_chat_schema_string & schema, const std::string & delimiter);
+
 // The GBNF of plain decimal JSON numbers within the bounds (integers only when
 // integral); null when no value is within them.
 std::optional<std::string> json_schema_numeric_range(const common_chat_schema_numeric & bounds, bool integral);
