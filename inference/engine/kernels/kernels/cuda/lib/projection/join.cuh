@@ -349,14 +349,29 @@ __device__ __forceinline__ void routed_join_pair(element::Out<element::F32> out,
 // Four adjacent columns n .. n + 3 joining their row's residual: `float4`
 // residual loads and `out.put_span<4>` stores when 16-byte aligned, hoisting
 // `inject[s]` once per quad.
+template <u32 STREAMS, bool INJECTED> struct ResidualQuad {
+    float4 base[STREAMS];
+    float gain[STREAMS];
+    __device__ __forceinline__ static ResidualQuad read(const float *residual, const float *inject, u64 width, u64 n) {
+        ResidualQuad quad;
+#pragma unroll
+        for (u32 s = 0; s < STREAMS; ++s) {
+            const u64 at = s * width + n;
+            quad.base[s] = ((reinterpret_cast<u64>(residual + at) & 15u) == 0u)
+                               ? *reinterpret_cast<const float4 *>(residual + at)
+                               : make_float4(residual[at], residual[at + 1], residual[at + 2], residual[at + 3]);
+            quad.gain[s] = INJECTED ? inject[s] : 1.0f;
+        }
+        return quad;
+    }
+};
+
 template <u32 STREAMS, bool INJECTED>
-__device__ __forceinline__ void routed_join_quad(element::Out<element::F32> out, const float *residual,
-                                                 const float *inject, u64 width, u64 n, float4 selected,
-                                                 float4 shared) {
+__device__ __forceinline__ void routed_join_quad(element::Out<element::F32> out,
+                                                 const ResidualQuad<STREAMS, INJECTED> &quad, u64 width, u64 n,
+                                                 float4 selected, float4 shared) {
     if constexpr (!INJECTED) {
-        const float4 base = ((reinterpret_cast<u64>(residual + n) & 15u) == 0u)
-                                ? *reinterpret_cast<const float4 *>(residual + n)
-                                : make_float4(residual[n], residual[n + 1], residual[n + 2], residual[n + 3]);
+        const float4 base = quad.base[0];
         const float result[4] = {base.x + selected.x + shared.x, base.y + selected.y + shared.y,
                                  base.z + selected.z + shared.z, base.w + selected.w + shared.w};
         if ((reinterpret_cast<u64>(out.stored(n)) & 15u) == 0u) {
@@ -374,11 +389,9 @@ __device__ __forceinline__ void routed_join_quad(element::Out<element::F32> out,
         const float total3 = selected.w + shared.w;
 #pragma unroll
         for (u32 s = 0; s < STREAMS; ++s) {
-            const float gain = inject[s];
+            const float gain = quad.gain[s];
             const u64 at = s * width + n;
-            const float4 base = ((reinterpret_cast<u64>(residual + at) & 15u) == 0u)
-                                    ? *reinterpret_cast<const float4 *>(residual + at)
-                                    : make_float4(residual[at], residual[at + 1], residual[at + 2], residual[at + 3]);
+            const float4 base = quad.base[s];
             const float result[4] = {base.x + total0 * gain, base.y + total1 * gain, base.z + total2 * gain,
                                      base.w + total3 * gain};
             if ((reinterpret_cast<u64>(out.stored(at)) & 15u) == 0u) {
