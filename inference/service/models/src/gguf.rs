@@ -19,7 +19,7 @@ const SUPPORTED_VERSIONS: std::ops::RangeInclusive<u32> = 2..=3;
 /// The version of the rules that derive an inspection's facts and labels from a header. Every
 /// cache of something they derive carries it in its key, so changing it re-derives all of them;
 /// bump it with any change to what an inspection reports.
-pub const RULES: &str = "gguf-rules-v4";
+pub const RULES: &str = "gguf-rules-v6";
 
 /// Body-matrix byte counts (`blk.<n>.*` with rank > 1) and declared `general.file_type`
 /// from one GGUF header, so single-file and multi-shard models evaluate quantization through
@@ -863,8 +863,9 @@ enum FileTypeKind {
 /// writer's slip: an MXFP4 file declaring `Q2_0`) or a dynamic quantization declaring one type
 /// across every file; or, when no recognized `general.file_type` is declared and every tensor type
 /// is known (e.g. Elastic `EQ1`–`EQ8` files that omit or customize `general.file_type`), the type
-/// most of its body weight bytes are stored in. A guessed type declares nothing, and a shard
-/// without body matrices has none to weigh, so those stand as declared.
+/// most of its body weight bytes are stored in. A mix that holds little of its declared type but
+/// averages its size does not contradict it. A guessed type declares nothing, and a shard without
+/// body matrices has none to weigh, so those stand as declared.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Quantization {
     Declared(FileType),
@@ -877,18 +878,19 @@ impl Quantization {
         unknown_types: &[u32],
         bytes_by_type: &std::collections::BTreeMap<u32, u64>,
     ) -> Option<Self> {
+        let body = || {
+            bytes_by_type.iter().filter_map(|(&type_id, &bytes)| {
+                Encoding::from_id(type_id).map(|encoding| (encoding, bytes))
+            })
+        };
         let dominant = || {
-            bytes_by_type
-                .iter()
-                .filter_map(|(&type_id, &bytes)| {
-                    Encoding::from_id(type_id).map(|encoding| (encoding, bytes))
-                })
+            body()
                 .max_by_key(|(_, bytes)| *bytes)
-                .map(|(encoding, _)| Self::Weights(encoding))
+                .map(|(encoding, _)| encoding)
         };
         let Some(file_type) = declared else {
             return if unknown_types.is_empty() {
-                dominant()
+                dominant().map(Self::Weights)
             } else {
                 None
             };
@@ -912,7 +914,27 @@ impl Quantization {
         if declared_bytes.saturating_mul(3) >= total {
             return Some(Self::Declared(file_type));
         }
-        Some(dominant().unwrap_or(Self::Declared(file_type)))
+        let Some(main) = dominant() else {
+            return Some(Self::Declared(file_type));
+        };
+        // A mix spread over many types (a GSQ-RCO IQ3_S, from IQ2_XXS to IQ4_NL) can hold little of
+        // the type it is named after. Its name stands while the body's average size is closer to
+        // that type than to the main one.
+        let bits = |encoding: Encoding| {
+            encoding.block_bytes() as f64 * 8.0 / encoding.block_elements() as f64
+        };
+        let weights: f64 = body()
+            .map(|(encoding, bytes)| bytes as f64 * 8.0 / bits(encoding))
+            .sum();
+        let distance = |encoding| (total as f64 * 8.0 / weights - bits(encoding)).abs();
+        let averages_declared = declared_bytes > 0
+            && Encoding::from_id(declared_type)
+                .is_some_and(|declared| distance(declared) < distance(main));
+        Some(if averages_declared {
+            Self::Declared(file_type)
+        } else {
+            Self::Weights(main)
+        })
     }
 
     fn name(self) -> String {
@@ -1811,6 +1833,33 @@ mod tests {
             (Some("IQ3_S - 3.4375 bpw".to_owned()), Some("3-bit".to_owned()))
         );
         assert_eq!(quantization_label(iq3_s.0.as_deref().unwrap()), Some("IQ3_S"));
+    }
+
+    #[test]
+    fn a_mix_that_averages_its_declared_type_keeps_it() {
+        // Inkling-2-Mini-GSQ-RCO-IQ3_S (#609): IQ4_NL holds the most body bytes and IQ3_S about a
+        // tenth, but the body averages 3.4 bits per weight, as IQ3_S does.
+        let mix: &[(&str, &[u64], u32, u64)] = &[
+            ("blk.0.ffn_down_exps.weight", &[256, 28], 20, 28 * 144),
+            ("blk.0.ffn_gate_exps.weight", &[256, 15], 18, 15 * 98),
+            ("blk.0.ffn_up_exps.weight", &[256, 10], 21, 10 * 110),
+            ("blk.1.ffn_gate_exps.weight", &[256, 15], 16, 15 * 66),
+            ("blk.1.ffn_up_exps.weight", &[256, 7], 22, 7 * 82),
+        ];
+        assert_eq!(
+            quantization_of(26, false, mix),
+            (
+                Some("IQ3_S - 3.4375 bpw".to_owned()),
+                Some("3-bit".to_owned())
+            )
+        );
+        // The same body declared Q8_0, which it is nowhere near, is named by its main type.
+        let mut declared_q8 = mix.to_vec();
+        declared_q8.push(("blk.1.attn_q.weight", &[256, 1], 8, 272));
+        assert_eq!(
+            quantization_of(7, false, &declared_q8),
+            (Some("IQ4_NL".to_owned()), Some("4-bit".to_owned()))
+        );
     }
 
     #[test]
