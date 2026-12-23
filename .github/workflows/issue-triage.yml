@@ -8,9 +8,14 @@ on:
   workflow_dispatch:
     inputs:
       issue_number:
-        description: "Existing issue number to dry-run label classification (no labels modified)"
+        description: "Existing issue number to classify"
         required: true
         type: string
+      apply:
+        description: "Apply the generated title tags to the issue (leave unchecked for dry-run)"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   issues: write
@@ -68,73 +73,215 @@ jobs:
               throw lastErr;
             }
 
-            function buildLabelQuestions(repoLabels) {
-              const typeLabels = repoLabels.filter((l) => l.name.startsWith("type:"));
-              const backendLabels = repoLabels.filter((l) => l.name.startsWith("backend:"));
-              const osLabels = repoLabels.filter((l) => l.name.startsWith("os:"));
+            const BACKENDS = [
+              {
+                key: "backend_metal",
+                tag: "Metal",
+                threshold: 0.75,
+                instructions: "Does this issue specifically involve or report a problem on the Metal compute backend?",
+                criteria: {
+                  true: "Mentions Metal, Apple Silicon, or M1/M2/M3/M4/M5 Macs in the context of GPU inference, model loading, or engine execution",
+                  false: "Does not specifically involve the Metal compute backend (e.g., purely UI, installer, agent, or backend-independent issue)",
+                },
+              },
+              {
+                key: "backend_cuda",
+                tag: "CUDA",
+                threshold: 0.75,
+                instructions: "Does this issue specifically involve or report a problem on the CUDA compute backend?",
+                criteria: {
+                  true: "Mentions CUDA, NVIDIA GPUs (RTX/GTX/Tesla/A100/H100/Spark), or cuBLAS/PTX in the context of inference or engine execution",
+                  false: "Does not specifically involve the CUDA compute backend (e.g., purely UI, installer, agent, or backend-independent issue)",
+                },
+              },
+              {
+                key: "backend_vulkan",
+                tag: "Vulkan",
+                threshold: 0.75,
+                instructions: "Does this issue specifically involve or report a problem on the Vulkan compute backend?",
+                criteria: {
+                  true: "Mentions Vulkan, AMD Radeon/RDNA/Vega/Polaris/Strix Halo, Intel Arc/Iris/Arrow Lake GPUs, RADV, ANV, or Mesa in the context of inference or engine execution",
+                  false: "Does not specifically involve the Vulkan compute backend (e.g., purely UI, installer, agent, or backend-independent issue)",
+                },
+              },
+              {
+                key: "backend_cpu",
+                tag: "CPU",
+                threshold: 0.75,
+                instructions: "Does this issue specifically involve CPU-only inference or the CPU compute backend?",
+                criteria: {
+                  true: "Specifically involves CPU-only inference, CPU backend execution, or CPU compute kernels (not merely mentioning a CPU model alongside a GPU)",
+                  false: "Does not specifically involve the CPU compute backend",
+                },
+              },
+            ];
 
-              const questions = {};
-              const noulMap = [];
+            const OSES = [
+              {
+                key: "os_macos",
+                tag: "macOS",
+                threshold: 0.75,
+                instructions: "Does this issue specifically occur on or target macOS?",
+                criteria: {
+                  true: "User is running on or targeting macOS, OS X, or an Apple Silicon / Intel Mac",
+                  false: "Does not specify or specifically target macOS",
+                },
+              },
+              {
+                key: "os_windows",
+                tag: "Windows",
+                threshold: 0.75,
+                instructions: "Does this issue specifically occur on or target Windows?",
+                criteria: {
+                  true: "User is running on or targeting Windows (including Windows 10/11, WSL host, Win32, WDDM, or Windows installer)",
+                  false: "Does not specify or specifically target Windows",
+                },
+              },
+              {
+                key: "os_linux",
+                tag: "Linux",
+                threshold: 0.75,
+                instructions: "Does this issue specifically occur on or target Linux?",
+                criteria: {
+                  true: "User is running on or targeting Linux (including Ubuntu, Arch, Fedora, Debian, Linux Docker containers, Wayland, X11, RADV, or Mesa)",
+                  false: "Does not specify or specifically target Linux",
+                },
+              },
+            ];
 
-              if (typeLabels.length > 0) {
-                const criteria = { none: "Neither a bug report nor a feature request (e.g., general question or discussion)" };
-                for (const l of typeLabels) {
-                  criteria[l.name] = l.description || `Issue is a ${l.name.replace(/^type:\s*/, "")}`;
-                }
-                questions.issue_type = {
+            const KNOWN_TAG_TOKENS = new Set([
+              "bug",
+              "bug report",
+              "feature",
+              "feat",
+              "feature request",
+              "enhancement",
+              "engine",
+              "inference",
+              "agent",
+              "other",
+              "metal",
+              "cuda",
+              "vulkan",
+              "cpu",
+              "macos",
+              "mac",
+              "osx",
+              "os x",
+              "windows",
+              "win",
+              "win32",
+              "linux",
+            ]);
+
+            function buildTriageQuestions() {
+              const questions = {
+                issue_type: {
                   type: "choice",
                   instructions: "Classify the type of this GitHub issue.",
-                  criteria,
-                };
-              }
-
-              for (let i = 0; i < backendLabels.length; i++) {
-                const l = backendLabels[i];
-                const key = `backend_${i}`;
-                const target = l.name.replace(/^backend:\s*/, "");
-                questions[key] = {
-                  type: "noul",
-                  instructions: `Does this issue specifically involve or report a problem on the ${target} compute backend?`,
                   criteria: {
-                    true: l.description || `Mentions or clearly applies to the ${target} backend`,
-                    false: `Does not mention or specifically apply to the ${target} backend`,
+                    Bug: "Bug report, crash, hang, unexpected error, wrong output, performance regression, unexpected model refusal/fallback, or broken behavior",
+                    "Feature Request": "Request for a new feature, capability, model/architecture support, integration, setting, or enhancement",
+                    none: "Neither a bug report nor a feature request (e.g., general usage question or open-ended discussion)",
                   },
-                };
-                noulMap.push({ key, label: l.name, threshold: 0.75 });
-              }
-
-              for (let i = 0; i < osLabels.length; i++) {
-                const l = osLabels[i];
-                const key = `os_${i}`;
-                const target = l.name.replace(/^os:\s*/, "");
-                questions[key] = {
-                  type: "noul",
-                  instructions: `Does this issue specifically occur on or target ${target}?`,
+                },
+                issue_area: {
+                  type: "choice",
+                  instructions: "Classify which area of Magnitude this GitHub issue primarily affects.",
                   criteria: {
-                    true: l.description || `User is running on or targeting ${target}`,
-                    false: `Does not specify or specifically target ${target}`,
+                    Engine: "Inference engine, model loading, GGUF parsing, quantization, KV cache, VRAM/RAM memory planning, GPU/CPU kernels, Seismic compiler, multi-GPU, or generation speed/output quality",
+                    Agent: "Built-in coding agent, chat agent behavior, agent tools (bash/edit/glob/grep), auto mode, or external agent/harness integrations (Claude Code, Codex, Cursor, OpenCode, etc.)",
+                    Other: "Desktop app UI, web UI, CLI, installer/updater, packaging, Docker, networking/remote access, telemetry, docs, or anything outside the inference engine and agent",
                   },
+                },
+              };
+
+              for (const b of BACKENDS) {
+                questions[b.key] = {
+                  type: "noul",
+                  instructions: b.instructions,
+                  criteria: b.criteria,
                 };
-                noulMap.push({ key, label: l.name, threshold: 0.75 });
+              }
+              for (const o of OSES) {
+                questions[o.key] = {
+                  type: "noul",
+                  instructions: o.instructions,
+                  criteria: o.criteria,
+                };
               }
 
-              return { questions, noulMap };
+              return questions;
             }
 
-            function selectLabels(answers, noulMap) {
-              const chosen = [];
+            function selectTitleTags(answers) {
+              const tags = [];
               if (answers.issue_type) {
                 const { choice, confidence } = answers.issue_type;
                 if (choice && choice !== "none" && confidence >= 0.70) {
-                  chosen.push(choice);
+                  tags.push(choice);
                 }
               }
-              for (const { key, label, threshold } of noulMap) {
-                if (answers[key] && answers[key].noul >= threshold) {
-                  chosen.push(label);
-                }
+
+              const area = answers.issue_area;
+              if (area && (area.choice === "Engine" || area.choice === "Agent") && area.confidence >= 0.70) {
+                tags.push(area.choice);
+              } else {
+                tags.push("Other");
               }
-              return chosen;
+
+              const backends = BACKENDS.filter((b) => (answers[b.key]?.noul ?? 0) >= b.threshold).map((b) => b.tag);
+              if (backends.length > 0) {
+                tags.push(backends.join("/"));
+              }
+
+              const oses = OSES.filter((o) => (answers[o.key]?.noul ?? 0) >= o.threshold).map((o) => o.tag);
+              if (oses.length > 0) {
+                tags.push(oses.join("/"));
+              }
+
+              return tags;
+            }
+
+            function stripLeadingTagPrefixes(rawTitle) {
+              const trimmed = (rawTitle || "").trim();
+              let rest = trimmed;
+              const preservedBrackets = [];
+
+              while (true) {
+                const bracketMatch = rest.match(/^\s*\[([^\]]+)\]\s*/);
+                if (bracketMatch) {
+                  const content = bracketMatch[1];
+                  const parts = content.split(/[/,+|]/).map((p) => p.trim()).filter(Boolean);
+                  const kept = parts.filter((p) => !KNOWN_TAG_TOKENS.has(p.toLowerCase()));
+                  if (kept.length === parts.length) {
+                    preservedBrackets.push(`[${content}]`);
+                  } else if (kept.length > 0) {
+                    preservedBrackets.push(`[${kept.join("/")}]`);
+                  }
+                  rest = rest.slice(bracketMatch[0].length);
+                  continue;
+                }
+
+                const colonMatch = rest.match(/^\s*(?:bug(?:\s+report)?|feature(?:\s+request)?|feat)\s*:\s*/i);
+                if (colonMatch) {
+                  rest = rest.slice(colonMatch[0].length);
+                  continue;
+                }
+
+                break;
+              }
+
+              const rebuilt = [preservedBrackets.join(""), rest.trim()].filter(Boolean).join(" ").trim();
+              return rebuilt || trimmed;
+            }
+
+            function buildTaggedTitle(originalTitle, tags) {
+              if (!tags || tags.length === 0) return originalTitle;
+              const prefix = tags.map((t) => `[${t}]`).join("");
+              const clean = stripLeadingTagPrefixes(originalTitle);
+              const combined = `${prefix} ${clean}`;
+              return combined.length > 256 ? `${combined.slice(0, 255)}…` : combined;
             }
 
             function buildModerationQuestions() {
@@ -188,29 +335,22 @@ jobs:
 
             if (context.eventName === "issues") {
               const issue = context.payload.issue;
-              const repoLabels = await github.paginate(github.rest.issues.listLabelsForRepo, {
-                owner,
-                repo,
-                per_page: 100,
-              });
-              const { questions, noulMap } = buildLabelQuestions(repoLabels);
-              if (Object.keys(questions).length === 0) {
-                core.info("No matching prefix labels found in repository.");
-                return;
-              }
+              const questions = buildTriageQuestions();
               const state = {
                 title: issue.title || "",
                 body: (issue.body || "").slice(0, 6000),
               };
               const result = await callJev(state, questions);
-              const labels = selectLabels(result.answers, noulMap);
-              core.info(`Issue #${issue.number} labels selected: ${JSON.stringify(labels)}`);
-              if (labels.length > 0) {
-                await github.rest.issues.addLabels({
+              const tags = selectTitleTags(result.answers);
+              const newTitle = buildTaggedTitle(issue.title || "", tags);
+              core.info(`Issue #${issue.number} tags selected: ${JSON.stringify(tags)}`);
+              core.info(`Issue #${issue.number} title: ${JSON.stringify(issue.title)} -> ${JSON.stringify(newTitle)}`);
+              if (newTitle && newTitle !== issue.title) {
+                await github.rest.issues.update({
                   owner,
                   repo,
                   issue_number: issue.number,
-                  labels,
+                  title: newTitle,
                 });
               }
               return;
@@ -306,26 +446,37 @@ jobs:
               if (!Number.isInteger(issueNumber) || issueNumber <= 0) {
                 throw new Error(`Invalid issue_number input: ${context.payload.inputs?.issue_number}`);
               }
-              const [{ data: issue }, repoLabels] = await Promise.all([
-                github.rest.issues.get({ owner, repo, issue_number: issueNumber }),
-                github.paginate(github.rest.issues.listLabelsForRepo, {
-                  owner,
-                  repo,
-                  per_page: 100,
-                }),
-              ]);
-              const { questions, noulMap } = buildLabelQuestions(repoLabels);
+              const apply = context.payload.inputs?.apply === true || context.payload.inputs?.apply === "true";
+              const { data: issue } = await github.rest.issues.get({
+                owner,
+                repo,
+                issue_number: issueNumber,
+              });
+              const questions = buildTriageQuestions();
               const result = await callJev(
                 { title: issue.title || "", body: (issue.body || "").slice(0, 6000) },
                 questions
               );
-              const labels = selectLabels(result.answers, noulMap);
-              core.info(`Dry-run issue #${issueNumber} labels: ${JSON.stringify(labels)}`);
+              const tags = selectTitleTags(result.answers);
+              const newTitle = buildTaggedTitle(issue.title || "", tags);
+              const updated = apply && newTitle && newTitle !== issue.title;
+              if (updated) {
+                await github.rest.issues.update({
+                  owner,
+                  repo,
+                  issue_number: issueNumber,
+                  title: newTitle,
+                });
+              }
+              core.info(`Issue #${issueNumber} (${apply ? "apply" : "dry-run"}) tags: ${JSON.stringify(tags)}`);
+              core.info(`Title: ${JSON.stringify(issue.title)} -> ${JSON.stringify(newTitle)}`);
               await core.summary
-                .addHeading(`Dry-Run Label Classification: #${issueNumber}`)
+                .addHeading(`${apply ? "Applied" : "Dry-Run"} Title Tagging: #${issueNumber}`)
                 .addRaw(
                   `- **Model:** \`${result.model}\`\n` +
-                  `- **Selected labels (not applied):** \`${JSON.stringify(labels)}\`\n` +
+                  `- **Selected tags:** \`${JSON.stringify(tags)}\`\n` +
+                  `- **Original title:** \`${issue.title}\`\n` +
+                  `- **Result title${updated ? " (applied)" : " (not applied)"}:** \`${newTitle}\`\n` +
                   `- **Raw answers:** \`${JSON.stringify(result.answers)}\`\n`
                 )
                 .write();
