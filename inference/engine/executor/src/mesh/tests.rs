@@ -994,13 +994,13 @@ fn recurrent_gated_delta_sharding_tiled_grouped_and_fallback() {
         "overlapping recurrent value_heads must be rejected"
     );
 
-    // 3b. Stale incompatible alignment: plan with `[0..6), [6..12)` for W=64 (384 elems, valid
+    // 3b. Stale incompatible alignment: plan with `[0..4), [4..8)` for W=32 (128 elems, valid
     //     at k_align=32) rejected when artifact requires recurrent_k_align=256.
-    let def_12 = synthetic_gated_delta_definition(
+    let def_8 = synthetic_gated_delta_definition(
         2048,
-        12,
-        12,
-        64,
+        8,
+        8,
+        32,
         RecurrentHeadMapping::Grouped,
         false,
         false,
@@ -1009,16 +1009,16 @@ fn recurrent_gated_delta_sharding_tiled_grouped_and_fallback() {
     let mut stale_align = p2_nvlink;
     stale_align.recurrent_mixers = RecurrentPlacement::Sharded {
         ranges: vec![
-            (IndexRange::new(0, 6), IndexRange::new(0, 6)),
-            (IndexRange::new(6, 12), IndexRange::new(6, 12)),
+            (IndexRange::new(0, 4), IndexRange::new(0, 4)),
+            (IndexRange::new(4, 8), IndexRange::new(4, 8)),
         ],
     };
     assert!(
-        MeshShardPlan::from_definition_with_k_align(&def_12, &stale_align, 256, 256, 256).is_err(),
+        MeshShardPlan::from_definition_with_k_align(&def_8, &stale_align, 256, 256, 256).is_err(),
         "stale k_align=32 recurrent plan must be rejected when load requires recurrent_k_align=256"
     );
     assert!(
-        MeshShardPlan::from_definition_with_k_align(&def_12, &stale_align, 256, 256, 32).is_ok(),
+        MeshShardPlan::from_definition_with_k_align(&def_8, &stale_align, 256, 256, 32).is_ok(),
         "exact matching recurrent_k_align=32 must succeed"
     );
 
