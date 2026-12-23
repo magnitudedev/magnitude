@@ -78,39 +78,39 @@ jobs:
                 key: "backend_metal",
                 tag: "Metal",
                 threshold: 0.75,
-                instructions: "Does this issue specifically involve or report a problem on the Metal compute backend?",
+                instructions: "Should this issue be tagged [Metal] — i.e. is it specifically targeting Metal, or an engine/GPU execution bug occurring on Metal / Apple Silicon?",
                 criteria: {
-                  true: "Mentions Metal, Apple Silicon, or M1/M2/M3/M4/M5 Macs in the context of GPU inference, model loading, or engine execution",
-                  false: "Does not specifically involve the Metal compute backend (e.g., purely UI, installer, agent, or backend-independent issue)",
+                  true: "Feature request specifically targeting Metal or Apple Silicon GPU execution, OR an engine bug (crash, hang, wrong output, kernel compile/tuning, VRAM/memory allocation, decode/prefill performance) occurring on Metal or Apple Silicon (M1/M2/M3/M4/M5)",
+                  false: "Backend-agnostic feature request (e.g., multi-model loading, SSD KV cache, diffusion models, general VRAM offload API, model architecture support) where Apple Silicon/Metal is only mentioned as background, OR a non-engine/backend-independent bug (UI, installer, downloads, GGUF metadata display, agent tools, CLI/API)",
                 },
               },
               {
                 key: "backend_cuda",
                 tag: "CUDA",
                 threshold: 0.75,
-                instructions: "Does this issue specifically involve or report a problem on the CUDA compute backend?",
+                instructions: "Should this issue be tagged [CUDA] — i.e. is it specifically targeting CUDA, or an engine/GPU execution bug occurring on CUDA / NVIDIA GPUs?",
                 criteria: {
-                  true: "Mentions CUDA, NVIDIA GPUs (RTX/GTX/Tesla/A100/H100/Spark), or cuBLAS/PTX in the context of inference or engine execution",
-                  false: "Does not specifically involve the CUDA compute backend (e.g., purely UI, installer, agent, or backend-independent issue)",
+                  true: "Feature request specifically targeting CUDA or NVIDIA GPUs (e.g., legacy sm_60/61 support, cuBLAS/PTX), OR an engine bug (crash, hang, wrong output, kernel compile/tuning, VRAM allocation/refusal, multi-GPU, decode/prefill performance) occurring on CUDA / NVIDIA GPUs",
+                  false: "Backend-agnostic feature request (e.g., multi-model loading, SSD KV cache, general VRAM offload API, model architecture support) where an NVIDIA GPU is only mentioned as background, OR a non-engine/backend-independent bug (UI, installer, downloads, GGUF metadata display, agent tools, CLI/API)",
                 },
               },
               {
                 key: "backend_vulkan",
                 tag: "Vulkan",
                 threshold: 0.75,
-                instructions: "Does this issue specifically involve or report a problem on the Vulkan compute backend?",
+                instructions: "Should this issue be tagged [Vulkan] — i.e. is it specifically targeting Vulkan, or an engine/GPU execution bug occurring on Vulkan / AMD / Intel GPUs?",
                 criteria: {
-                  true: "Mentions Vulkan, AMD Radeon/RDNA/Vega/Polaris/Strix Halo, Intel Arc/Iris/Arrow Lake GPUs, RADV, ANV, or Mesa in the context of inference or engine execution",
-                  false: "Does not specifically involve the Vulkan compute backend (e.g., purely UI, installer, agent, or backend-independent issue)",
+                  true: "Feature request specifically targeting Vulkan or AMD/Intel GPU support, OR an engine bug (crash, hang, device lost, nonfinite/gibberish output, kernel compile/tuning, VRAM allocation, decode/prefill performance) occurring on Vulkan (AMD Radeon/RDNA/Vega/Polaris/Strix Halo, Intel Arc/Iris/Arrow Lake, RADV, ANV, Mesa)",
+                  false: "Backend-agnostic feature request (e.g., multi-model loading, SSD KV cache, general VRAM offload API, model architecture support) where Vulkan or an AMD/Intel GPU is only mentioned as background, OR a non-engine/backend-independent bug (UI, installer, downloads, GGUF metadata display, agent tools, CLI/API)",
                 },
               },
               {
                 key: "backend_cpu",
                 tag: "CPU",
                 threshold: 0.75,
-                instructions: "Does this issue specifically involve CPU-only inference or the CPU compute backend?",
+                instructions: "Should this issue be tagged [CPU] — i.e. is it specifically targeting CPU inference or reporting an engine execution bug on the CPU backend?",
                 criteria: {
-                  true: "Specifically involves CPU-only inference, CPU backend execution, or CPU compute kernels (not merely mentioning a CPU model alongside a GPU)",
+                  true: "Feature request or engine bug specifically involving CPU-only inference, the CPU compute backend, or CPU compute kernels (not merely mentioning a CPU model alongside a GPU or high host CPU usage in the desktop/service app)",
                   false: "Does not specifically involve the CPU compute backend",
                 },
               },
@@ -121,30 +121,30 @@ jobs:
                 key: "os_macos",
                 tag: "macOS",
                 threshold: 0.75,
-                instructions: "Does this issue specifically occur on or target macOS?",
+                instructions: "Should this issue be tagged [macOS] — i.e. is it specific to macOS, or an OS/driver/engine runtime bug where running on macOS matters to reproduce it?",
                 criteria: {
-                  true: "User is running on or targeting macOS, OS X, or an Apple Silicon / Intel Mac",
-                  false: "Does not specify or specifically target macOS",
+                  true: "Feature request specifically targeting macOS (e.g., Homebrew, macOS tray/menu bar, DMG/notarization), OR a bug involving macOS subsystems (installer, permissions, app bundle, Metal/Apple Silicon GPU crash/hang/perf) where macOS matters for diagnosis or reproduction",
+                  false: "Cross-platform feature request (e.g., UI layout, i18n, multi-model loading, KV cache offloading, API endpoints, new model support) or cross-platform logic/UI/parsing/API/agent bug where macOS is only mentioned incidentally as the reporter's machine, or macOS is not involved",
                 },
               },
               {
                 key: "os_windows",
                 tag: "Windows",
                 threshold: 0.75,
-                instructions: "Does this issue specifically occur on or target Windows?",
+                instructions: "Should this issue be tagged [Windows] — i.e. is it specific to Windows, or an OS/driver/engine runtime bug where running on Windows matters to reproduce it?",
                 criteria: {
-                  true: "User is running on or targeting Windows (including Windows 10/11, WSL host, Win32, WDDM, or Windows installer)",
-                  false: "Does not specify or specifically target Windows",
+                  true: "Feature request specifically targeting Windows (e.g., Windows installer/service, WSL, WDDM), OR a bug involving Windows subsystems (installer/updater, file locks/EPERM, paths, tray/window, WDDM/GPU drivers, engine crash/hang/perf on Windows) where Windows matters for diagnosis or reproduction",
+                  false: "Cross-platform feature request (e.g., UI layout, i18n, multi-model loading, KV cache offloading, API endpoints, new model support) or cross-platform logic/UI/parsing/API/agent bug where Windows is only mentioned incidentally as the reporter's machine, or Windows is not involved",
                 },
               },
               {
                 key: "os_linux",
                 tag: "Linux",
                 threshold: 0.75,
-                instructions: "Does this issue specifically occur on or target Linux?",
+                instructions: "Should this issue be tagged [Linux] — i.e. is it specific to Linux, or an OS/driver/engine runtime bug where running on Linux matters to reproduce it?",
                 criteria: {
-                  true: "User is running on or targeting Linux (including Ubuntu, Arch, Fedora, Debian, Linux Docker containers, Wayland, X11, RADV, or Mesa)",
-                  false: "Does not specify or specifically target Linux",
+                  true: "Feature request specifically targeting Linux (e.g., AppImage/Flatpak, apt/pacman, systemd, Wayland/X11), OR a bug involving Linux subsystems (install.sh, package managers, Wayland/X11, signals/PIDs, RADV/ANV/Mesa/CUDA drivers, engine crash/hang/perf on Linux) where Linux matters for diagnosis or reproduction",
+                  false: "Cross-platform feature request (e.g., UI layout, i18n, multi-model loading, KV cache offloading, API endpoints, new model support) or cross-platform logic/UI/parsing/API/agent bug where Linux is only mentioned incidentally as the reporter's machine, or Linux is not involved",
                 },
               },
             ];
@@ -164,8 +164,8 @@ jobs:
                   type: "choice",
                   instructions: "Classify which area of Magnitude this GitHub issue primarily affects.",
                   criteria: {
-                    Engine: "Inference engine, model loading, GGUF parsing, quantization, KV cache, VRAM/RAM memory planning, GPU/CPU kernels, Seismic compiler, multi-GPU, or generation speed/output quality",
-                    Agent: "Built-in coding agent, chat agent behavior, agent tools (bash/edit/glob/grep), auto mode, or external agent/harness integrations (Claude Code, Codex, Cursor, OpenCode, etc.)",
+                    Engine: "Inference engine, model loading, GGUF parsing/metadata, quantization, KV cache, VRAM/RAM memory planning, GPU/CPU kernels, kernel tuning or hardware measurement, model fit assessment, Seismic compiler, multi-GPU, or generation crashes/stalls/speed/output quality (even if triggered during an agent session)",
+                    Agent: "Built-in coding agent, chat agent behavior, agent tools (bash/edit/glob/grep), auto mode, or external agent/harness integrations (Claude Code, Codex, Cursor, OpenCode, MCP, etc.)",
                     Other: "Desktop app UI, web UI, CLI, installer/updater, packaging, Docker, networking/remote access, telemetry, docs, or anything outside the inference engine and agent",
                   },
                 },
@@ -199,7 +199,7 @@ jobs:
               }
 
               const area = answers.issue_area;
-              if (area && (area.choice === "Engine" || area.choice === "Agent") && area.confidence >= 0.70) {
+              if (area && (area.choice === "Engine" || area.choice === "Agent" || area.choice === "Other")) {
                 tags.push(area.choice);
               } else {
                 tags.push("Other");
