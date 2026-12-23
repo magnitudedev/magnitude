@@ -423,6 +423,7 @@ fn whole_bank_and_zero_miss_loads_price_verify_passes_and_transition_cleanly() {
         verify_samples: [0; crate::experts::DEPTHS],
         plain_streak: 0,
         plain_reprobe_interval: crate::experts::PLAIN_REPROBE_INTERVAL,
+        plain_confirmed_probes: 0,
         verify_streak: 0,
         verify_reprobe_interval: crate::experts::VERIFY_REPROBE_INTERVAL,
         verify_reprobe_active: false,
@@ -1402,6 +1403,7 @@ fn two_row_pricing_scales_verify_overhead_with_depth_instead_of_collapsing_to_fr
         verify_samples: [crate::experts::MIN_VERIFY_SAMPLES; crate::experts::DEPTHS],
         plain_streak: 0,
         plain_reprobe_interval: crate::experts::PLAIN_REPROBE_INTERVAL,
+        plain_confirmed_probes: 0,
         verify_streak: 0,
         verify_reprobe_interval: crate::experts::VERIFY_REPROBE_INTERVAL,
         verify_reprobe_active: false,
@@ -1529,6 +1531,7 @@ fn slow_verify_falls_back_to_plain_and_reprobes_when_due() {
         verify_samples,
         plain_streak: 0,
         plain_reprobe_interval: crate::experts::PLAIN_REPROBE_INTERVAL,
+        plain_confirmed_probes: 0,
         verify_streak: 0,
         verify_reprobe_interval: crate::experts::VERIFY_REPROBE_INTERVAL,
         verify_reprobe_active: false,
@@ -1659,6 +1662,7 @@ fn verify_streak_reprobes_plain_and_plain_reprobe_obeys_backed_off_interval() {
         verify_samples,
         plain_streak: 0,
         plain_reprobe_interval: crate::experts::PLAIN_REPROBE_INTERVAL,
+        plain_confirmed_probes: 0,
         verify_streak: crate::experts::VERIFY_REPROBE_INTERVAL - 1,
         verify_reprobe_interval: crate::experts::VERIFY_REPROBE_INTERVAL,
         verify_reprobe_active: false,
@@ -1800,6 +1804,7 @@ fn owner3_legal_width_beyond_learned_shadow_depth_receives_explicit_prior_never_
             verify_samples: [0; crate::experts::DEPTHS],
             plain_streak: 0,
             plain_reprobe_interval: crate::experts::PLAIN_REPROBE_INTERVAL,
+            plain_confirmed_probes: 0,
             verify_streak: 0,
             verify_reprobe_interval: crate::experts::VERIFY_REPROBE_INTERVAL,
             verify_reprobe_active: false,
@@ -2100,6 +2105,7 @@ fn whole_bank_mtp_expands_without_empty_fresh_cliff_and_narrows_on_partial_or_dr
         verify_samples,
         plain_streak: 0,
         plain_reprobe_interval: crate::experts::PLAIN_REPROBE_INTERVAL,
+        plain_confirmed_probes: 0,
         verify_streak: 0,
         verify_reprobe_interval: crate::experts::VERIFY_REPROBE_INTERVAL,
         verify_reprobe_active: false,
@@ -4124,6 +4130,7 @@ fn front_depth_regime_honors_verify_reprobe_to_plain() {
         verify_samples: [0; crate::experts::DEPTHS],
         plain_streak: 0,
         plain_reprobe_interval: crate::experts::PLAIN_REPROBE_INTERVAL,
+        plain_confirmed_probes: 0,
         verify_streak: crate::experts::VERIFY_REPROBE_INTERVAL - 1,
         verify_reprobe_interval: crate::experts::VERIFY_REPROBE_INTERVAL,
         verify_reprobe_active: false,
@@ -4481,6 +4488,7 @@ fn mtp_front_partial_bank_trigger_a_guards_and_preserves_649_yield() {
             verify_samples,
             plain_streak,
             plain_reprobe_interval,
+            plain_confirmed_probes: 0,
             verify_streak: 0,
             verify_reprobe_interval: crate::experts::VERIFY_REPROBE_INTERVAL,
             verify_reprobe_active: false,
@@ -7172,13 +7180,18 @@ fn unhit_turn1_prefix_does_not_evict_live_resident_expert_bank() {
     /// 3. Mid-request on `TwoRowPricing` (`external_signal == None`), Trigger A
     ///    MUST NOT irreversibly kill drafting at `plain_streak == 32` before
     ///    `TwoRowPricing` gets a live `plain_reprobe` at `PLAIN_REPROBE_INTERVAL`
-    ///    (64) that confirms `Verify` is still losing
-    ///    (`plain_reprobe_interval > PLAIN_REPROBE_INTERVAL`); once confirmed
-    ///    AND freeing the drafter genuinely gains `>= freed_bytes / 2` slots
-    ///    (or unlocks `Whole`), mid-request Trigger A yields cleanly.
+    ///    (`plain_confirmed_probes >= MIN_MID_REQUEST_YIELD_PROBES`), so a
+    ///    single warm `Verify(1)` probe (whose `plain_reprobe_interval` bumped
+    ///    `64 -> 128`) can never authorize an irreversible mid-request unload;
+    ///    once multi-probe plain dominance is confirmed AND freeing the drafter
+    ///    genuinely gains `>= freed_bytes / 2` slots (or unlocks `Whole`),
+    ///    mid-request Trigger A yields cleanly.
     #[test]
     fn issue_793_mtp_front_mid_request_trigger_a_honest_slots_and_reprobe_confirmation() {
-        use super::RUNTIME_YIELD_PLAIN_STREAK;
+        use super::{
+            DrafterYieldSignal, MIN_MID_REQUEST_YIELD_PROBES, RUNTIME_YIELD_DRAFT_STREAK,
+            RUNTIME_YIELD_PLAIN_STREAK, RUNTIME_YIELD_REPROBE_BASE_STEPS,
+        };
         use crate::domain::{ProgramFamily, ReservationLane};
         use crate::domain::fixtures::{banked_routed_fixture, fake_bank, loaded, misses_uniform_layers, price_growth};
         use crate::memory::ledger::{CacheKind, Value};
@@ -7235,39 +7248,41 @@ fn unhit_turn1_prefix_does_not_evict_live_resident_expert_bank() {
                 verify: vec![Some(0.0); crate::experts::DEPTHS],
             },
         };
-        let make_measured = |plain_streak: u64, plain_reprobe_interval: u64| {
-            let mut terms = [None; crate::experts::DEPTHS];
-            terms[0] = Some(compute(0.015));
-            let mut verify_terms = [None; crate::experts::DEPTHS];
-            let mut verify_samples = [0u64; crate::experts::DEPTHS];
-            verify_terms[1] = Some(compute(0.200));
-            verify_samples[1] = crate::experts::MIN_VERIFY_SAMPLES;
-            let mut needed = [[None; crate::experts::DEPTHS]; 2];
-            needed[0][0] = Some(Needed::Shadow(40.0));
-            needed[1][0] = Some(Needed::Shadow(40.0));
-            crate::experts::Measured {
-                layers: 4,
-                depth: 0,
-                verifying: false,
-                terms,
-                verify_terms,
-                verify_samples,
-                plain_streak,
-                plain_reprobe_interval,
-                verify_streak: 0,
-                verify_reprobe_interval: crate::experts::VERIFY_REPROBE_INTERVAL,
-                verify_reprobe_active: false,
-                paths: Some(vec![path.clone()]),
-                stall: Some(0.0),
-                front_stall: [Some(0.0); crate::experts::DEPTHS - 1],
-                verify_stall: [Some(0.0); crate::experts::DEPTHS - 1],
-                needed,
-                stand: Some(0.80),
-                accepts: [Some(0.80); crate::experts::DEPTHS - 1],
-                fresh: [Some(3.0); crate::experts::DEPTHS - 1],
-                held: Some(0.5),
-            }
-        };
+        let make_measured =
+            |plain_streak: u64, plain_reprobe_interval: u64, plain_confirmed_probes: u32| {
+                let mut terms = [None; crate::experts::DEPTHS];
+                terms[0] = Some(compute(0.015));
+                let mut verify_terms = [None; crate::experts::DEPTHS];
+                let mut verify_samples = [0u64; crate::experts::DEPTHS];
+                verify_terms[1] = Some(compute(0.200));
+                verify_samples[1] = crate::experts::MIN_VERIFY_SAMPLES;
+                let mut needed = [[None; crate::experts::DEPTHS]; 2];
+                needed[0][0] = Some(Needed::Shadow(40.0));
+                needed[1][0] = Some(Needed::Shadow(40.0));
+                crate::experts::Measured {
+                    layers: 4,
+                    depth: 0,
+                    verifying: false,
+                    terms,
+                    verify_terms,
+                    verify_samples,
+                    plain_streak,
+                    plain_reprobe_interval,
+                    plain_confirmed_probes,
+                    verify_streak: 0,
+                    verify_reprobe_interval: crate::experts::VERIFY_REPROBE_INTERVAL,
+                    verify_reprobe_active: false,
+                    paths: Some(vec![path.clone()]),
+                    stall: Some(0.0),
+                    front_stall: [Some(0.0); crate::experts::DEPTHS - 1],
+                    verify_stall: [Some(0.0); crate::experts::DEPTHS - 1],
+                    needed,
+                    stand: Some(0.80),
+                    accepts: [Some(0.80); crate::experts::DEPTHS - 1],
+                    fresh: [Some(3.0); crate::experts::DEPTHS - 1],
+                    held: Some(0.5),
+                }
+            };
 
         // Helper: set device budget cleanly to `target_budget` with `others == 0`
         // (so `rise == peak_rise == 0` regardless of unallocated reservations).
@@ -7309,13 +7324,14 @@ fn unhit_turn1_prefix_does_not_evict_live_resident_expert_bank() {
             "non-yielding Prefix mid-request must NEVER falsely claim Whole"
         );
 
-        // Even after confirmed slow reprobe (`plain_reprobe_interval == 128`),
+        // Even after multi-probe plain confirmation (`plain_confirmed_probes == 2`),
         // when releasing the drafter is strictly over ceiling and yields no
         // net slot gain, Trigger A must NOT kill the drafter mid-request.
         domain.served.borrow_mut().decode_steps = RUNTIME_YIELD_PLAIN_STREAK * 2;
         fake_bank(&domain).set_measured(Some(make_measured(
             RUNTIME_YIELD_PLAIN_STREAK,
-            crate::experts::PLAIN_REPROBE_INTERVAL * 2,
+            crate::experts::PLAIN_REPROBE_INTERVAL * 4,
+            MIN_MID_REQUEST_YIELD_PROBES,
         )));
         assert_eq!(
             domain.two_row_pricing().unwrap().unwrap().regime(1, 1).unwrap().unwrap().pass,
@@ -7393,23 +7409,35 @@ fn unhit_turn1_prefix_does_not_evict_live_resident_expert_bank() {
             "bound committed drafter release with exact budget must honestly convert into bank slots (got {slots_with_real_room}, cur={current_slots})"
         );
 
-        // 4. Mid-request BEFORE any `plain_reprobe` has run (`plain_reprobe_interval == 64`):
-        //    even if freeing the drafter WOULD gain bank slots, mid-request
-        //    `TwoRowPricing` Trigger A MUST NOT yield at plain_streak == 32
-        //    before `TwoRowPricing` gets a live `Verify(1)` re-probe at step 64.
+        // 4. Mid-request BEFORE multi-probe plain dominance:
+        //    (a) 0 probes (`plain_reprobe_interval == 64`, `plain_confirmed_probes == 0`)
+        //    (b) Single warm `Verify(1)` probe (Run 1 / Run 3 failure sequence:
+        //        `plain_reprobe_interval == 128`, `plain_confirmed_probes == 1`,
+        //        `plain_streak == 35`).
+        //    In BOTH cases mid-request `TwoRowPricing` Trigger A MUST NOT kill
+        //    the drafter during an active stream.
         fake_bank(&domain).set_measured(Some(make_measured(
             RUNTIME_YIELD_PLAIN_STREAK,
             crate::experts::PLAIN_REPROBE_INTERVAL,
+            0,
         )));
         assert!(
             !domain.evaluate_drafter_yield(&mut bindings, None, None).unwrap(),
-            "mid-request Trigger A must wait for at least one confirmed plain_reprobe before killing drafting"
+            "mid-request Trigger A must wait for multi-probe confirmation (0 probes)"
+        );
+        fake_bank(&domain).set_measured(Some(make_measured(
+            35,
+            crate::experts::PLAIN_REPROBE_INTERVAL * 2,
+            1,
+        )));
+        assert!(
+            !domain.evaluate_drafter_yield(&mut bindings, None, None).unwrap(),
+            "mid-request Trigger A must NOT yield after a single warm Verify(1) probe (interval=128, confirmed=1)"
         );
         assert!(!domain.drafter_is_runtime_yielded());
 
-        // 5. Once a live `plain_reprobe` confirms `Verify` is still losing
-        //    (`plain_reprobe_interval == 128 > PLAIN_REPROBE_INTERVAL`) AND
-        //    freeing the drafter genuinely converts >= 50% of `freed_bytes`
+        // 5. Once multi-probe plain dominance IS confirmed (`plain_confirmed_probes == 2`)
+        //    AND freeing the drafter genuinely converts >= 50% of `freed_bytes`
         //    into bank slots (or unlocks `Whole`), Trigger A yields cleanly!
         let slots_for_actual_drafter = domain.bank_slots_after_drafter_yield(&plan, current_slots, drafter_bytes);
         let baseline_slots = super::ExecutorDomain::<crate::domain::fixtures::TestFamily>::bank_slots_in_release(
@@ -7428,12 +7456,13 @@ fn unhit_turn1_prefix_does_not_evict_live_resident_expert_bank() {
                     >= drafter_bytes);
         fake_bank(&domain).set_measured(Some(make_measured(
             RUNTIME_YIELD_PLAIN_STREAK,
-            crate::experts::PLAIN_REPROBE_INTERVAL * 2,
+            crate::experts::PLAIN_REPROBE_INTERVAL * 4,
+            MIN_MID_REQUEST_YIELD_PROBES,
         )));
         assert_eq!(
             domain.evaluate_drafter_yield(&mut bindings, None, None).unwrap(),
             expected_mid_yield,
-            "confirmed-slow mid-request Trigger A must match honest slot-gain admission"
+            "multi-probe confirmed mid-request Trigger A must match honest slot-gain admission"
         );
 
         // If `drafter_bytes` in the tiny test fixture was smaller than 1 bank
@@ -7448,6 +7477,123 @@ fn unhit_turn1_prefix_does_not_evict_live_resident_expert_bank() {
             domain.close(req).unwrap();
         }
         assert!(domain.drafter_is_runtime_yielded());
+        let first_yield_steps = domain.served.borrow().decode_steps;
+        assert_eq!(
+            domain.drafter_yield.next_reprobe_at_steps,
+            first_yield_steps + RUNTIME_YIELD_REPROBE_BASE_STEPS,
+            "initial yield schedules reprobe at base 512 steps"
+        );
+
+        // 6. Bug 3 regression: `drafter_yield.backoff` increments on idle
+        //    re-probe (`0 -> 1 -> 2`), and MUST reset back to `0` after
+        //    sustained winning drafting (`draft_streak >= RUNTIME_YIELD_DRAFT_STREAK`
+        //    fresh steps since re-probe opened) so a later yield schedules
+        //    `+512` rather than ratcheting permanently to `1024 -> 2048 -> 4096`.
+        read(&ledger, start + Duration::from_millis(500));
+        domain.served.borrow_mut().decode_steps = domain.drafter_yield.next_reprobe_at_steps;
+        domain.maybe_open_drafter_reprobe_at_idle();
+        assert!(!domain.drafter_is_runtime_yielded());
+        assert_eq!(domain.drafter_yield.backoff, 1, "first idle reprobe bumps backoff 0 -> 1");
+        domain.bind_component(ReservationLane::Head).unwrap();
+
+        // Simulate a 2nd yield without sustained winning drafting: backoff stays 1
+        // so next_reprobe_at_steps backs off to +1024.
+        domain.served.borrow_mut().decode_steps += RUNTIME_YIELD_PLAIN_STREAK;
+        assert!(
+            domain
+                .evaluate_drafter_yield(
+                    &mut bindings,
+                    Some(DrafterYieldSignal {
+                        plain_streak: RUNTIME_YIELD_PLAIN_STREAK,
+                        draft_streak: 0,
+                        draft_tps: None,
+                        plain_seconds: Some(0.015),
+                    }),
+                    None,
+                )
+                .unwrap()
+        );
+        let second_yield_steps = domain.served.borrow().decode_steps;
+        assert_eq!(
+            domain.drafter_yield.next_reprobe_at_steps,
+            second_yield_steps + RUNTIME_YIELD_REPROBE_BASE_STEPS * 2,
+            "repeated unprofitable yield backs off to 1024 steps"
+        );
+
+        // Re-probe opens at idle (`backoff: 1 -> 2`).
+        read(&ledger, start + Duration::from_millis(600));
+        domain.served.borrow_mut().decode_steps = domain.drafter_yield.next_reprobe_at_steps;
+        domain.maybe_open_drafter_reprobe_at_idle();
+        assert!(!domain.drafter_is_runtime_yielded());
+        assert_eq!(domain.drafter_yield.backoff, 2);
+        domain.bind_component(ReservationLane::Head).unwrap();
+
+        // A stale `draft_streak` BEFORE `RUNTIME_YIELD_DRAFT_STREAK` fresh steps
+        // have elapsed since re-probe opened must NOT prematurely reset backoff.
+        assert!(
+            !domain
+                .evaluate_drafter_yield(
+                    &mut bindings,
+                    Some(DrafterYieldSignal {
+                        plain_streak: 0,
+                        draft_streak: RUNTIME_YIELD_DRAFT_STREAK,
+                        draft_tps: Some(42.5),
+                        plain_seconds: Some(0.028),
+                    }),
+                    None,
+                )
+                .unwrap()
+        );
+        assert_eq!(
+            domain.drafter_yield.backoff, 2,
+            "backoff must not reset before RUNTIME_YIELD_DRAFT_STREAK fresh steps since reprobe"
+        );
+
+        // Once sustained winning drafting runs (`>= RUNTIME_YIELD_DRAFT_STREAK`
+        // fresh decode steps, e.g. Run 2's 1,457 MTP rounds) without Trigger B
+        // yielding, `backoff` resets cleanly to `0`.
+        domain.served.borrow_mut().decode_steps += RUNTIME_YIELD_DRAFT_STREAK;
+        assert!(
+            !domain
+                .evaluate_drafter_yield(
+                    &mut bindings,
+                    Some(DrafterYieldSignal {
+                        plain_streak: 0,
+                        draft_streak: RUNTIME_YIELD_DRAFT_STREAK,
+                        draft_tps: Some(42.5),
+                        plain_seconds: Some(0.028),
+                    }),
+                    None,
+                )
+                .unwrap()
+        );
+        assert_eq!(
+            domain.drafter_yield.backoff, 0,
+            "sustained winning drafting must reset drafter_yield.backoff to 0"
+        );
+
+        // A subsequent yield starts fresh at base 512 steps (not 2048/4096).
+        domain.served.borrow_mut().decode_steps += RUNTIME_YIELD_PLAIN_STREAK;
+        assert!(
+            domain
+                .evaluate_drafter_yield(
+                    &mut bindings,
+                    Some(DrafterYieldSignal {
+                        plain_streak: RUNTIME_YIELD_PLAIN_STREAK,
+                        draft_streak: 0,
+                        draft_tps: None,
+                        plain_seconds: Some(0.015),
+                    }),
+                    None,
+                )
+                .unwrap()
+        );
+        let post_reset_yield_steps = domain.served.borrow().decode_steps;
+        assert_eq!(
+            domain.drafter_yield.next_reprobe_at_steps,
+            post_reset_yield_steps + RUNTIME_YIELD_REPROBE_BASE_STEPS,
+            "yield after sustained winning drafting must start fresh at 512 steps"
+        );
 
         drop(domain);
         drop(head_fixture);

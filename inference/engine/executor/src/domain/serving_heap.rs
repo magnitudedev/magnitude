@@ -398,8 +398,14 @@ pub struct DrafterYieldSignal {
 /// drafter on a partial expert bank.
 pub(super) const RUNTIME_YIELD_PLAIN_STREAK: u64 = 32;
 /// Consecutive drafting rounds/passes before Trigger B evaluates the
-/// memory-rent counterfactual on a partial expert bank.
-const RUNTIME_YIELD_DRAFT_STREAK: u64 = 16;
+/// memory-rent counterfactual on a partial expert bank, and before sustained
+/// winning drafting resets `RuntimeDrafterYield::backoff` back to `0`.
+pub(super) const RUNTIME_YIELD_DRAFT_STREAK: u64 = 16;
+/// Minimum distinct post-plain verify probes that returned to plain without
+/// establishing sustained drafting (`Measured::plain_confirmed_probes`) before
+/// mid-request `TwoRowPricing` Trigger A can irreversibly unload the drafter
+/// during an active stream.
+pub(super) const MIN_MID_REQUEST_YIELD_PROBES: u32 = 2;
 /// Initial backed-off re-probe cadence (in decode steps) after runtime yield.
 pub(super) const RUNTIME_YIELD_REPROBE_BASE_STEPS: u64 = 512;
 /// Plain steps measured after bank growth during a Trigger B counterfactual
@@ -3495,19 +3501,18 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 // `FrontEntry::Verify` -> `Operation::Head` re-anchor in flight.
                 // Mid-request (where unloading is irreversible until idle
                 // because `maybe_open_drafter_reprobe_at_idle()` requires
-                // `self.requests.is_empty()`), also require at least one
-                // confirmed slow `plain_reprobe` (`plain_reprobe_interval >
-                // PLAIN_REPROBE_INTERVAL`, i.e. `plain_reprobe_backoff >= 1`)
-                // so a transient 32-step dip after active drafting never kills
-                // MTP before `TwoRowPricing` gets a live `Verify(1)` re-probe
-                // at `PLAIN_REPROBE_INTERVAL` (64).
+                // `self.requests.is_empty()`), also require sustained
+                // multi-probe plain dominance (`plain_confirmed_probes >=
+                // MIN_MID_REQUEST_YIELD_PROBES`) so a transient dip or single
+                // warm `Verify(1)` probe (which does not beat its own warm
+                // average by 10%) can never kill MTP mid-request.
                 let plain_regime = matches!(front_regime.pass, magnitude_cost_model::Form::Front(0));
                 let verify_proven =
                     measured.verify_samples.iter().sum::<u64>() >= crate::experts::MIN_VERIFY_SAMPLES;
                 let mid_verify_transition = measured.plain_reprobe_due()
                     || self.verify_turns.is_open_for(|id| self.requests.contains_key(id));
                 let reprobe_confirmed_if_serving = self.requests.is_empty()
-                    || measured.plain_reprobe_interval > crate::experts::PLAIN_REPROBE_INTERVAL;
+                    || measured.plain_confirmed_probes >= MIN_MID_REQUEST_YIELD_PROBES;
                 let plain_streak = if plain_regime
                     && verify_proven
                     && !mid_verify_transition
@@ -3618,71 +3623,81 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         // bank, check whether handing the drafter's footprint to the expert
         // bank is predicted (via `decode_price()`) to beat active drafting by
         // at least 5%.
-        let Some((bank, plan)) = self.family.expert_bank().zip(self.expert_bank_plan()).filter(|_| partial_bank) else {
-            return Ok(false);
-        };
-        if signal.draft_streak >= RUNTIME_YIELD_DRAFT_STREAK {
-            if let Some(draft_tps) = signal.draft_tps.filter(|&r| r.is_finite() && r > 0.0) {
-                let draft_bytes = self.head_component.own_bytes().unwrap_or(0);
-                if draft_bytes > 0 {
-                    let est = self.resources.ledgers().device().estimate();
-                    let baseline_slots = Self::bank_slots_in_release(&est, plan, current_slots, 0, 0, false);
-                    let s_without = self.bank_slots_after_drafter_yield(plan, current_slots, draft_bytes);
-                    if s_without > baseline_slots.max(current_slots) {
-                        let host_slots = if plan.tiered() { bank.host_slots() } else { 0 };
-                        let held_with = plan.held_slots_runtime(current_slots, host_slots);
-                        let held_without = plan.held_slots_runtime(s_without, host_slots);
-                        if let Some(t_model_with) = self.decode_step_seconds(&held_with)? {
-                            let t_model_without = self
-                                .decode_step_seconds(&held_without)?
-                                .expect("cached decode_price is available");
-                            if let Some(pred_plain_tps) = counterfactual_predicted_plain_tps(
-                                structural_epoch,
-                                current_slots,
-                                s_without,
-                                draft_tps,
-                                signal.plain_seconds,
-                                t_model_with,
-                                t_model_without,
-                                self.drafter_yield.counterfactual_rejected,
-                            ) {
-                                let device_store = self.resources.ledgers().device().store();
-                                let expected_bytes = self
-                                    .head_component
-                                    .resident_device_bytes(&device_store)
-                                    .max(draft_bytes);
-                                let before = self.resources.ledgers().device().estimate().held_now();
-                                if self.yield_drafter_for_bank(bindings)? {
-                                    let after = self.resources.ledgers().device().estimate().held_now();
-                                    let yielded_bytes = before.saturating_sub(after).max(expected_bytes);
-                                    self.drafter_yield.enter_yield(
-                                        RuntimeYieldKind::Counterfactual(CounterfactualTrial {
-                                            baseline_draft_tps: draft_tps,
-                                            slots_before: current_slots,
-                                            target_slots: s_without,
-                                            plain_samples: 0,
-                                            plain_seconds_sum: 0.0,
-                                        }),
-                                        yielded_bytes,
-                                        current_slots,
-                                        decode_steps,
-                                        host_tier_epoch,
-                                    );
-                                    tracing::info!(
-                                        slots_before = current_slots,
-                                        target_slots = s_without,
-                                        draft_bytes = yielded_bytes,
-                                        draft_tps,
-                                        pred_plain_tps,
-                                        "runtime-yielded drafter for memory-rent counterfactual trial"
-                                    );
-                                    return Ok(true);
+        if let Some((bank, plan)) = self.family.expert_bank().zip(self.expert_bank_plan()).filter(|_| partial_bank) {
+            if signal.draft_streak >= RUNTIME_YIELD_DRAFT_STREAK {
+                if let Some(draft_tps) = signal.draft_tps.filter(|&r| r.is_finite() && r > 0.0) {
+                    let draft_bytes = self.head_component.own_bytes().unwrap_or(0);
+                    if draft_bytes > 0 {
+                        let est = self.resources.ledgers().device().estimate();
+                        let baseline_slots = Self::bank_slots_in_release(&est, plan, current_slots, 0, 0, false);
+                        let s_without = self.bank_slots_after_drafter_yield(plan, current_slots, draft_bytes);
+                        if s_without > baseline_slots.max(current_slots) {
+                            let host_slots = if plan.tiered() { bank.host_slots() } else { 0 };
+                            let held_with = plan.held_slots_runtime(current_slots, host_slots);
+                            let held_without = plan.held_slots_runtime(s_without, host_slots);
+                            if let Some(t_model_with) = self.decode_step_seconds(&held_with)? {
+                                let t_model_without = self
+                                    .decode_step_seconds(&held_without)?
+                                    .expect("cached decode_price is available");
+                                if let Some(pred_plain_tps) = counterfactual_predicted_plain_tps(
+                                    structural_epoch,
+                                    current_slots,
+                                    s_without,
+                                    draft_tps,
+                                    signal.plain_seconds,
+                                    t_model_with,
+                                    t_model_without,
+                                    self.drafter_yield.counterfactual_rejected,
+                                ) {
+                                    let device_store = self.resources.ledgers().device().store();
+                                    let expected_bytes = self
+                                        .head_component
+                                        .resident_device_bytes(&device_store)
+                                        .max(draft_bytes);
+                                    let before = self.resources.ledgers().device().estimate().held_now();
+                                    if self.yield_drafter_for_bank(bindings)? {
+                                        let after = self.resources.ledgers().device().estimate().held_now();
+                                        let yielded_bytes = before.saturating_sub(after).max(expected_bytes);
+                                        self.drafter_yield.enter_yield(
+                                            RuntimeYieldKind::Counterfactual(CounterfactualTrial {
+                                                baseline_draft_tps: draft_tps,
+                                                slots_before: current_slots,
+                                                target_slots: s_without,
+                                                plain_samples: 0,
+                                                plain_seconds_sum: 0.0,
+                                            }),
+                                            yielded_bytes,
+                                            current_slots,
+                                            decode_steps,
+                                            host_tier_epoch,
+                                        );
+                                        tracing::info!(
+                                            slots_before = current_slots,
+                                            target_slots = s_without,
+                                            draft_bytes = yielded_bytes,
+                                            draft_tps,
+                                            pred_plain_tps,
+                                            "runtime-yielded drafter for memory-rent counterfactual trial"
+                                        );
+                                        return Ok(true);
+                                    }
                                 }
                             }
                         }
                     }
                 }
             }
+        }
+
+        // Sustained winning drafting (surviving both Trigger A and Trigger B
+        // with at least `RUNTIME_YIELD_DRAFT_STREAK` fresh decode steps since
+        // the last re-probe window opened) clears prior yield backoff so a
+        // later yield starts fresh at `RUNTIME_YIELD_REPROBE_BASE_STEPS` (512)
+        // instead of ratcheting permanently toward 4096.
+        if signal.draft_streak >= RUNTIME_YIELD_DRAFT_STREAK
+            && decode_steps >= self.drafter_yield.reprobe_opened_at_steps.saturating_add(RUNTIME_YIELD_DRAFT_STREAK)
+        {
+            self.drafter_yield.backoff = 0;
         }
 
         Ok(false)
