@@ -1681,6 +1681,11 @@ mod tests {
         assert!(retain(&mut cache, &target, 80, rows(0..80)));
         assert_ne!(cache.insertion_epoch(), epoch);
         assert_eq!(cache.deepest(target.path(), usize::MAX), 80);
+
+        let epoch = cache.insertion_epoch();
+        assert!(cache.evict_one(&BTreeSet::new()));
+        assert_eq!(cache.insertion_epoch(), epoch);
+        assert_eq!(cache.deepest(target.path(), usize::MAX), 64);
     }
 
     /// A finished turn's prefix covers its prompt and its reply; the next
