@@ -8,7 +8,7 @@ Issues and PRs should be created to address a real, user-facing suggestion or co
 
 ## Issues
 
-Issue titles are tagged automatically (`[Bug]`/`[Feature Request]`, `[Engine]`/`[Agent]`/`[Other]`, plus `[Backend]` and `[OS]` when applicable), so you don't need to add labels or title tags yourself. Instead, include the relevant details in the description so the issue can be triaged and reproduced:
+Issue titles are tagged automatically (`[Bug]`/`[Feature Request]`, `[Engine]`/`[Agent]`/`[Other]`, plus `[OS]` and `[Backend]` when applicable), so you don't need to add labels or title tags yourself. Instead, include the relevant details in the description so the issue can be triaged and reproduced:
 - Your OS (`macOS`, `Windows`, or `Linux`), Magnitude version, and hardware (GPU / RAM) when relevant
 - The model / quant involved, exact error message, and steps to reproduce
 - **Full log files** from `~/.magnitude/logs` (`%USERPROFILE%\.magnitude\logs` on Windows, or `/data/.magnitude/logs` in Docker) — attach the complete files rather than short excerpts (each is size-capped; if you restarted after a crash, attach the `.1` rotated file too):

@@ -149,31 +149,6 @@ jobs:
               },
             ];
 
-            const KNOWN_TAG_TOKENS = new Set([
-              "bug",
-              "bug report",
-              "feature",
-              "feat",
-              "feature request",
-              "enhancement",
-              "engine",
-              "inference",
-              "agent",
-              "other",
-              "metal",
-              "cuda",
-              "vulkan",
-              "cpu",
-              "macos",
-              "mac",
-              "osx",
-              "os x",
-              "windows",
-              "win",
-              "win32",
-              "linux",
-            ]);
-
             function buildTriageQuestions() {
               const questions = {
                 issue_type: {
@@ -196,18 +171,18 @@ jobs:
                 },
               };
 
-              for (const b of BACKENDS) {
-                questions[b.key] = {
-                  type: "noul",
-                  instructions: b.instructions,
-                  criteria: b.criteria,
-                };
-              }
               for (const o of OSES) {
                 questions[o.key] = {
                   type: "noul",
                   instructions: o.instructions,
                   criteria: o.criteria,
+                };
+              }
+              for (const b of BACKENDS) {
+                questions[b.key] = {
+                  type: "noul",
+                  instructions: b.instructions,
+                  criteria: b.criteria,
                 };
               }
 
@@ -230,14 +205,14 @@ jobs:
                 tags.push("Other");
               }
 
-              const backends = BACKENDS.filter((b) => (answers[b.key]?.noul ?? 0) >= b.threshold).map((b) => b.tag);
-              if (backends.length > 0) {
-                tags.push(backends.join("/"));
-              }
-
               const oses = OSES.filter((o) => (answers[o.key]?.noul ?? 0) >= o.threshold).map((o) => o.tag);
               if (oses.length > 0) {
                 tags.push(oses.join("/"));
+              }
+
+              const backends = BACKENDS.filter((b) => (answers[b.key]?.noul ?? 0) >= b.threshold).map((b) => b.tag);
+              if (backends.length > 0) {
+                tags.push(backends.join("/"));
               }
 
               return tags;
@@ -246,19 +221,10 @@ jobs:
             function stripLeadingTagPrefixes(rawTitle) {
               const trimmed = (rawTitle || "").trim();
               let rest = trimmed;
-              const preservedBrackets = [];
 
               while (true) {
-                const bracketMatch = rest.match(/^\s*\[([^\]]+)\]\s*/);
+                const bracketMatch = rest.match(/^\s*\[[^\]]*\]\s*/);
                 if (bracketMatch) {
-                  const content = bracketMatch[1];
-                  const parts = content.split(/[/,+|]/).map((p) => p.trim()).filter(Boolean);
-                  const kept = parts.filter((p) => !KNOWN_TAG_TOKENS.has(p.toLowerCase()));
-                  if (kept.length === parts.length) {
-                    preservedBrackets.push(`[${content}]`);
-                  } else if (kept.length > 0) {
-                    preservedBrackets.push(`[${kept.join("/")}]`);
-                  }
                   rest = rest.slice(bracketMatch[0].length);
                   continue;
                 }
@@ -272,8 +238,7 @@ jobs:
                 break;
               }
 
-              const rebuilt = [preservedBrackets.join(""), rest.trim()].filter(Boolean).join(" ").trim();
-              return rebuilt || trimmed;
+              return rest.trim() || trimmed;
             }
 
             function buildTaggedTitle(originalTitle, tags) {
