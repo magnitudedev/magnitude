@@ -17,7 +17,7 @@ describe("ACN RPC recovery policy", () => {
     }
   })
 
-  it("replays a chat's start, which its IDs make idempotent", () => {
-    expect(recoveryPolicy("StartChat")).toBe("ReplaySafe")
+  it("replays a message send, which its message ID makes idempotent", () => {
+    expect(recoveryPolicy("SendMessage")).toBe("ReplaySafe")
   })
 })
