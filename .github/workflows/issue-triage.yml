@@ -8,11 +8,11 @@ on:
   workflow_dispatch:
     inputs:
       issue_number:
-        description: "Existing issue number to classify"
+        description: "Existing issue number to classify, or 'all-open' for all open issues"
         required: true
         type: string
       apply:
-        description: "Apply the generated title tags to the issue (leave unchecked for dry-run)"
+        description: "Apply the generated title tags to the issue(s) (leave unchecked for dry-run)"
         required: false
         default: false
         type: boolean
@@ -442,17 +442,112 @@ jobs:
             }
 
             if (context.eventName === "workflow_dispatch") {
-              const issueNumber = Number(context.payload.inputs?.issue_number);
-              if (!Number.isInteger(issueNumber) || issueNumber <= 0) {
-                throw new Error(`Invalid issue_number input: ${context.payload.inputs?.issue_number}`);
-              }
+              const rawInput = String(context.payload.inputs?.issue_number || "").trim();
               const apply = context.payload.inputs?.apply === true || context.payload.inputs?.apply === "true";
+              const questions = buildTriageQuestions();
+
+              async function updateIssueTitleWithBackoff(issueNumber, title) {
+                for (let attempt = 0; attempt < 3; attempt++) {
+                  try {
+                    await github.rest.issues.update({ owner, repo, issue_number: issueNumber, title });
+                    return;
+                  } catch (err) {
+                    if ((err.status === 403 || err.status === 429) && attempt < 2) {
+                      const waitMs = 15000 * (attempt + 1);
+                      core.warning(`Rate-limited updating #${issueNumber}, retrying in ${waitMs}ms...`);
+                      await new Promise((r) => setTimeout(r, waitMs));
+                      continue;
+                    }
+                    throw err;
+                  }
+                }
+              }
+
+              if (rawInput === "all-open") {
+                const allItems = await github.paginate(github.rest.issues.listForRepo, {
+                  owner,
+                  repo,
+                  state: "open",
+                  per_page: 100,
+                });
+                const openIssues = allItems.filter((i) => !i.pull_request);
+                core.info(`Found ${openIssues.length} open issues (apply=${apply}).`);
+
+                const results = new Array(openIssues.length);
+                let nextIdx = 0;
+                const CONCURRENCY = 6;
+
+                async function classifyWorker() {
+                  while (true) {
+                    const idx = nextIdx++;
+                    if (idx >= openIssues.length) return;
+                    const issue = openIssues[idx];
+                    try {
+                      const res = await callJev(
+                        { title: issue.title || "", body: (issue.body || "").slice(0, 6000) },
+                        questions
+                      );
+                      const tags = selectTitleTags(res.answers);
+                      const newTitle = buildTaggedTitle(issue.title || "", tags);
+                      results[idx] = { number: issue.number, oldTitle: issue.title || "", newTitle, tags, error: null };
+                    } catch (err) {
+                      core.warning(`Failed to classify #${issue.number}: ${err.message}`);
+                      results[idx] = { number: issue.number, oldTitle: issue.title || "", newTitle: issue.title || "", tags: [], error: err.message };
+                    }
+                  }
+                }
+
+                await Promise.all(Array.from({ length: Math.min(CONCURRENCY, openIssues.length) }, () => classifyWorker()));
+
+                let updatedCount = 0;
+                let unchangedCount = 0;
+                let errorCount = 0;
+                const lines = [];
+
+                for (const r of results) {
+                  if (r.error) {
+                    errorCount++;
+                    core.warning(`#${r.number} ERROR: ${r.error}`);
+                    lines.push(`- #${r.number}: ERROR (${r.error})`);
+                    continue;
+                  }
+                  const changed = Boolean(r.newTitle && r.newTitle !== r.oldTitle);
+                  if (apply && changed) {
+                    await updateIssueTitleWithBackoff(r.number, r.newTitle);
+                    updatedCount++;
+                    await new Promise((resolve) => setTimeout(resolve, 800));
+                  } else if (!changed) {
+                    unchangedCount++;
+                  }
+                  const status = r.error ? "ERR" : (changed ? (apply ? "UPDATED" : "WOULD_UPDATE") : "UNCHANGED");
+                  core.info(`#${r.number} [${status}] ${JSON.stringify(r.tags)} | ${r.oldTitle} -> ${r.newTitle}`);
+                  lines.push(`- #${r.number} (${status}): \`${r.newTitle}\``);
+                }
+
+                core.info(`Batch summary: total=${results.length}, updated=${updatedCount}, unchanged=${unchangedCount}, errors=${errorCount}`);
+                await core.summary
+                  .addHeading(`${apply ? "Applied" : "Dry-Run"} Batch Title Tagging (${results.length} open issues)`)
+                  .addRaw(
+                    `- **Total:** ${results.length} | **Updated:** ${updatedCount} | **Unchanged:** ${unchangedCount} | **Errors:** ${errorCount}\n\n` +
+                    lines.slice(0, 200).join("\n") +
+                    "\n"
+                  )
+                  .write();
+                if (errorCount > 0) {
+                  core.setFailed(`${errorCount} issue(s) failed classification`);
+                }
+                return;
+              }
+
+              const issueNumber = Number(rawInput);
+              if (!Number.isInteger(issueNumber) || issueNumber <= 0) {
+                throw new Error(`Invalid issue_number input: ${rawInput}`);
+              }
               const { data: issue } = await github.rest.issues.get({
                 owner,
                 repo,
                 issue_number: issueNumber,
               });
-              const questions = buildTriageQuestions();
               const result = await callJev(
                 { title: issue.title || "", body: (issue.body || "").slice(0, 6000) },
                 questions
@@ -461,12 +556,7 @@ jobs:
               const newTitle = buildTaggedTitle(issue.title || "", tags);
               const updated = apply && newTitle && newTitle !== issue.title;
               if (updated) {
-                await github.rest.issues.update({
-                  owner,
-                  repo,
-                  issue_number: issueNumber,
-                  title: newTitle,
-                });
+                await updateIssueTitleWithBackoff(issueNumber, newTitle);
               }
               core.info(`Issue #${issueNumber} (${apply ? "apply" : "dry-run"}) tags: ${JSON.stringify(tags)}`);
               core.info(`Title: ${JSON.stringify(issue.title)} -> ${JSON.stringify(newTitle)}`);
