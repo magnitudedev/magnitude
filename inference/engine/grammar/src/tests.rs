@@ -1212,3 +1212,11 @@ space ::= | " " | "\n"{1,2} [ \t]{0,20}
         code.len()
     );
 }
+
+
+#[test]
+fn literal_del_control_character_compiles_and_matches_exactly() {
+    let gbnf = "root ::= \"a\\u007Fb\"\n";
+    let report = check_language(gbnf, &["a\x7fb"], &["ab", "a b", "a\\u007Fb"]);
+    assert_eq!(report.character_lexemes, 0);
+}

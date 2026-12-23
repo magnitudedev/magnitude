@@ -45,7 +45,9 @@ fn definition(term: &Term) -> String {
             class.push_str("]/");
             class
         }
-        Term::Literal(text) => serde_json::to_string(text).expect("strings serialize"),
+        Term::Literal(text) => serde_json::to_string(text)
+            .expect("strings serialize")
+            .replace('\x7f', "\\u007f"),
         Term::Seq(parts) if parts.is_empty() => "\"\"".into(),
         Term::Seq(parts) => parts
             .iter()

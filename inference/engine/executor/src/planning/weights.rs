@@ -2677,6 +2677,24 @@ impl ModelLoadPlan {
         })
     }
 
+    /// Whole-device target weights scheduled for one-by-one front import by
+    /// [`Self::target_import_plan`], in front-load order.
+    pub fn target_front_weights(&self) -> Result<Vec<&WeightPlan>, String> {
+        let plan = self.target_import_plan();
+        plan.front()
+            .iter()
+            .map(|storage_id| {
+                self.target
+                    .iter()
+                    .find(|w| {
+                        super::ImportPlan::is_front_candidate(w)
+                            && w.storage_identity() == *storage_id
+                    })
+                    .ok_or_else(|| "front import weight missing from target load plan".to_owned())
+            })
+            .collect()
+    }
+
     /// Peak device upload memory above total target resident weights while the
     /// target component is imported through [`Self::target_import_plan`].
     pub fn target_upload_peak_bytes(&self) -> u64 {

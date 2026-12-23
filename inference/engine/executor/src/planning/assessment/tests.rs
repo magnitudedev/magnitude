@@ -5166,3 +5166,35 @@ fn front_loaded_target_upload_charges_tail_on_device_and_full_staging_on_host() 
     );
     assert_eq!(startup.host_store_bytes(), Some(host_table + front_staging));
 }
+
+#[test]
+fn synthetic_split_store_demands_with_idle_includes_target_staging_peak_bytes() {
+    const MIB: u64 = 1 << 20;
+    let cuda_topo = recorded::rtx3090();
+    let cuda_exec = executor(&cuda_topo, BackendName::Cuda);
+
+    let mut charge = fixture_charge(70 * MIB, 51 * MIB);
+    charge.bounds.qualification_peak_bytes = 100 * MIB;
+    charge.bounds.target_upload_peak_bytes = 51 * MIB;
+    charge.bounds.target_staging_peak_bytes = 756 * MIB;
+    charge.bounds.head_upload_peak_bytes = 0;
+    charge.bounds.component_upload_bytes = 10 * MIB;
+    charge.staging_bytes = 756 * MIB;
+    charge.allocation_bytes = 100 * MIB;
+    charge.idle_class_demand = ClaimDemand {
+        device: 20 * MIB,
+        shared: 50 * MIB,
+        ..Default::default()
+    };
+    assert!(charge.components.is_none());
+
+    let common_host = charge.host_bytes().unwrap();
+    let demands = charge
+        .resident_store_demands(&cuda_topo, cuda_exec, true)
+        .unwrap();
+    assert_eq!(
+        demands.host_store_bytes(),
+        Some(common_host + 756 * MIB),
+        "synthetic split include_idle host peak must include target_staging_peak_bytes"
+    );
+}

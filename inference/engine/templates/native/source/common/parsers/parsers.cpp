@@ -173,6 +173,9 @@ void common_chat_apply_cached_parser(
 }
 
 void foreach_function(const json & tools, const std::function<void(size_t, const json &)> & fn) {
+    if (!tools.is_array()) {
+        return;
+    }
     for (size_t i = 0; i < tools.size(); i++) {
         const auto & tool = tools[i];
         if (!tool.contains("type") || tool.at("type") != "function" || !tool.contains("function")) {

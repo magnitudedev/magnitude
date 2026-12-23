@@ -298,6 +298,11 @@ Ergo and Inkling variants. PEG rule names use tool and parameter indices because
 names such as `list-databases` and `list_databases` gives the same identifier. The grammar
 still matches the original names in calls.
 
+Patch 0055 hardens `_raw_pattern_text` (Patch 0053) and `foreach_function` (Patch 0054): `_raw_pattern_text`
+escapes ASCII DEL (`0x7F`) in double-quoted GBNF literals and catches `unsupported_pattern` / `invalid_pattern`
+to return `std::nullopt` rather than throwing out of Gemma 4 grammar construction, and `foreach_function`
+returns early when `tools` is not a JSON array instead of indexing a non-array JSON value.
+
 To refresh the extraction, use the provenance record and patch series in a maintainer workflow,
 then check in the resulting patched sources. Source preparation is deliberately not part of a
 consumer build.

@@ -1226,13 +1226,9 @@ impl ResidencyStore {
             .map_err(invalid)
     }
 
-    /// Pre-import one whole-device target weight ahead of the main sequential
-    /// import pass using its own transient `upload` window, releasing `upload`
-    /// immediately before returning.
-    pub fn preload_target_weight(
+    fn import_planned_target_weight(
         &mut self,
         charges: &seismic::Charges,
-        upload: crate::memory::ledger::Held,
         definition: &magnitude_family_contracts::ModelDefinition,
         package: &magnitude_artifacts::Package,
         weight: &WeightPlan,
@@ -1251,11 +1247,24 @@ impl ResidencyStore {
         };
         let activation = crate::resident_weights::activation_dtype(definition.decoder.activation_dtype);
         let target = weight.resident.dtype().unwrap_or(activation);
-        self.with_upload(upload);
-        let result = self
-            .import_gguf(charges, artifact, &weight.descriptor, target)
+        self.import_gguf(charges, artifact, &weight.descriptor, target)
             .map(|_| ())
-            .map_err(crate::ResidencyError::from);
+            .map_err(crate::ResidencyError::from)
+    }
+
+    /// Pre-import one whole-device target weight ahead of the main sequential
+    /// import pass using its own transient `upload` window, releasing `upload`
+    /// immediately before returning.
+    pub fn preload_target_weight(
+        &mut self,
+        charges: &seismic::Charges,
+        upload: crate::memory::ledger::Held,
+        definition: &magnitude_family_contracts::ModelDefinition,
+        package: &magnitude_artifacts::Package,
+        weight: &WeightPlan,
+    ) -> Result<(), crate::ResidencyError> {
+        self.with_upload(upload);
+        let result = self.import_planned_target_weight(charges, definition, package, weight);
         self.release_upload();
         result
     }
@@ -2372,14 +2381,36 @@ impl ResidencyStore {
             total,
             observer,
         });
-        let target = self
-            .preload_components(
-                charges,
-                package,
-                &weights,
-                crate::resident_weights::activation_dtype(definition.decoder.activation_dtype),
-            )
-            .map_err(crate::ResidencyError::from)
+        // When no pre-sized tail `upload` window is attached (e.g. sharded
+        // multi-GPU `load_sharded_rank` for P >= 2), import any scheduled front
+        // weights one-by-one here before the rest of the target weights land so
+        // physical VRAM matches `ModelLoadPlan::target_upload_peak_bytes()`.
+        let front_result = if self.upload.borrow().is_none() {
+            let front_weights: Result<Vec<_>, _> = self
+                .execution
+                .load()
+                .target_front_weights()
+                .map(|ws| ws.into_iter().cloned().collect())
+                .map_err(crate::ResidencyError::Invalid);
+            front_weights.and_then(|front_weights| {
+                for weight in &front_weights {
+                    self.import_planned_target_weight(charges, definition, package, weight)?;
+                }
+                Ok(())
+            })
+        } else {
+            Ok(())
+        };
+        let target = front_result
+            .and_then(|()| {
+                self.preload_components(
+                    charges,
+                    package,
+                    &weights,
+                    crate::resident_weights::activation_dtype(definition.decoder.activation_dtype),
+                )
+                .map_err(crate::ResidencyError::from)
+            })
             .and_then(|()| {
                 crate::resident_weights::import_target(
                     definition,
