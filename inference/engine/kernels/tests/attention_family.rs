@@ -1393,7 +1393,6 @@ fn configurations(device: &Device, decode: bool, form: Form) -> Vec<Vec<(&'stati
                     ("SPLIT_GROUPS", 256),
                     ("STAGES", 2),
                     ("COLUMNS", columns),
-                    ("QREG", 0),
                 ],
             ];
             // Register queries hold heads up to 256 columns.
