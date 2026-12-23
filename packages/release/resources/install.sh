@@ -657,7 +657,7 @@ install_desktop_macos() {
 }
 
 # By default apt only warns, and exits 0, when a source cannot be reached.
-refresh_apt_lists() { $privilege apt-get update -o APT::Update::Error-Mode=any; }
+refresh_apt_lists() { $privilege apt-get update -o APT::Update::Error-Mode=any -o DPkg::Lock::Timeout=300; }
 
 install_desktop_linux() {
   require_glibc
@@ -696,10 +696,17 @@ install_desktop_linux() {
   # Fresh cloud images ship without apt's package lists, so the package's dependencies would not resolve.
   if [ "$package" = deb ]; then
     printf 'Refreshing package lists...\n' >&2
-    if ! refresh_apt_lists && ! refresh_apt_lists; then
+    if ! refresh_apt_lists && { sleep 2; ! refresh_apt_lists; }; then
       # One broken third-party source fails the refresh too, though the lists here may still be enough.
-      apt-get install -s --allow-downgrades "$scratch/magnitude.deb" >/dev/null 2>&1 ||
+      if ! apt_sim=$(LC_ALL=C apt-get install -s --allow-downgrades "$scratch/magnitude.deb" 2>&1); then
+        case "$apt_sim" in
+          *'dpkg --configure -a'*|*'dpkg was interrupted'*)
+            printf '%s\n' "$apt_sim" >&2
+            fail "dpkg was interrupted by an earlier operation. Run `${privilege:+$privilege }dpkg --configure -a`, then run this installer again."
+            ;;
+        esac
         fail 'The package lists could not be refreshed, and the ones on this machine cannot provide what Magnitude depends on. Fix the apt errors above, then run this installer again.'
+      fi
       printf '%s\n' 'Could not refresh every package list; installing with the ones available.' >&2
     fi
   fi

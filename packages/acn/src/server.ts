@@ -402,8 +402,12 @@ const ensureNetworkKey = (dataDir: string, network: NetworkAccess, container: Op
 
 export const readNetworkAccess = (dataDir: string, container: Option.Option<ContainerInstallation> = Option.none()) =>
   readStructuredFile(makeGlobalStorage({ root: dataDir }).paths.configFile, MagnitudeConfigSchema.pick("network")).pipe(
-    Effect.map((result) => result._tag === "Invalid" ? LOOPBACK_ONLY
-      : resolveNetworkAccess(containerNetworkConfig(container, result._tag === "Missing" ? Option.none() : result.value.network))),
+    Effect.flatMap((result) => result._tag === "Invalid"
+      ? Effect.logWarning(`Invalid network settings in ${result.error.path}; listening on ${LOOPBACK_BIND} only until you fix config.json and restart.`).pipe(
+          Effect.annotateLogs({ cause: result.error.reason }),
+          Effect.as(LOOPBACK_ONLY),
+        )
+      : Effect.succeed(resolveNetworkAccess(containerNetworkConfig(container, result._tag === "Missing" ? Option.none() : result.value.network)))),
     Effect.tapError((error) => Effect.logWarning("Could not read network access from config.json; listening on loopback only").pipe(
       Effect.annotateLogs({ cause: error.message }),
     )),

@@ -30,6 +30,13 @@ pub struct ImportPlan {
 }
 
 impl ImportPlan {
+    /// Whether `weight` is eligible for whole-device front-loading
+    /// (`!placed_on_host` and `Holding::Whole`). Single owner shared by
+    /// [`ImportPlan::staged`] and target front-weight lookup.
+    pub fn is_front_candidate(weight: &WeightPlan) -> bool {
+        !weight.placed_on_host() && weight.holding == Holding::Whole
+    }
+
     pub(crate) fn new<'a>(weights: impl IntoIterator<Item = &'a WeightPlan>) -> Self {
         Self::staged(weights, |weight| weight.resident_bytes)
     }
@@ -47,7 +54,7 @@ impl ImportPlan {
         let mut whole: Vec<(WeightStorageIdentity, u64, u64)> = Vec::new();
         for weight in weights {
             max_source_bytes = max_source_bytes.max(weight.source_bytes);
-            if !weight.placed_on_host() && weight.holding == Holding::Whole {
+            if Self::is_front_candidate(weight) {
                 let id = weight.storage_identity();
                 if seen.insert(id.clone()) {
                     whole.push((id, resident_bytes(weight), weight.source_bytes));
@@ -271,5 +278,32 @@ mod tests {
         assert_eq!(plan.tail_bytes(), 500);
         assert_eq!(plan.device_overhead_bytes(), 500);
         assert_eq!(plan.peak_bytes(), 500);
+    }
+
+    #[test]
+    fn front_candidate_excludes_streamed_and_host_placed_weights() {
+        let mut streamed = whole_weight("token_embd.weight", 0, 0, 4096);
+        streamed.holding = Holding::Streamed(crate::planning::StreamedRows {
+            table_rows: 1024,
+            staging_rows: 0,
+            landing_rows: 0,
+            directory: crate::planning::DirectoryForm::Dense,
+            fill: crate::planning::TableFill::Stored,
+        });
+        let whole_device = whole_weight("token_embd.weight", 0, 756_467_712, 756_467_712);
+        assert_eq!(streamed.storage_identity(), whole_device.storage_identity());
+        assert!(!ImportPlan::is_front_candidate(&streamed));
+        assert!(ImportPlan::is_front_candidate(&whole_device));
+
+        let layer = whole_weight("blk.0.ffn_down.weight", 1, 50_878_464, 53_993_472);
+        let weights = [streamed, whole_device.clone(), layer];
+        let plan = ImportPlan::new(weights.iter());
+        assert_eq!(plan.front(), &[whole_device.storage_identity()]);
+        let picked = weights
+            .iter()
+            .find(|w| ImportPlan::is_front_candidate(w) && w.storage_identity() == plan.front()[0])
+            .unwrap();
+        assert_eq!(picked.holding, Holding::Whole);
+        assert!(!picked.placed_on_host());
     }
 }

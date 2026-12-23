@@ -214,6 +214,10 @@ describe("drafterReferenceMatches", () => {
     expect(drafterReferenceMatches("other/Model-GGUF:MTP/mtp-Model-Q8_0.gguf", hub as never)).toBe(false)
     expect(drafterReferenceMatches("owner/Model-GGUF:MTP/mtp-Model-Q8_0.gguf", { _tag: "Embedded" } as never)).toBe(false)
   })
+  it("returns false cleanly for malformed percent-encoding instead of throwing URIError", () => {
+    expect(drafterReferenceMatches("https://huggingface.co/owner/Model-GGUF/resolve/main/model%ZZ.gguf", hub as never)).toBe(false)
+    expect(drafterReferenceMatches("owner/Model-GGUF:model%ZZ.gguf", hub as never)).toBe(false)
+  })
   it("matches a local drafter by absolute path", () => {
     expect(drafterReferenceMatches("/models/draft.gguf", { _tag: "Local", path: "/models/draft.gguf" } as never)).toBe(true)
   })

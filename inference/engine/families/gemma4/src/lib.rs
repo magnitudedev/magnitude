@@ -565,10 +565,20 @@ fn routed(b: &mut Tensors, shape: &Shape, p: &str, experts: &Experts) -> Result<
         }],
     )?;
     let down = format!("{p}ffn_down_exps.weight");
+    let down_scale = format!("{p}ffn_down_exps.scale");
     let expert_scale = match b.encoding(&down)? {
         Encoding::Nvfp4 => None,
-        _ => Some(b.bind(&format!("{p}ffn_down_exps.scale"), &[experts.count])?),
+        _ => Some(b.bind(&down_scale, &[experts.count])?),
     };
+    let expert_down = b.bind(&down, &[experts.count, hidden, experts.intermediate])?;
+    if expert_scale.is_none()
+        && !expert_down
+            .transforms
+            .iter()
+            .any(|t| matches!(t, ImportTransform::ScaleByTensor { .. }))
+    {
+        return Err(HeaderError::MissingWeight(down_scale).into());
+    }
     Ok(Operator::RoutedFfn(Box::new(RoutedFfn {
         experts: experts.count,
         selected: experts.selected,
@@ -588,7 +598,7 @@ fn routed(b: &mut Tensors, shape: &Shape, p: &str, experts: &Experts) -> Result<
             scale: 1.0,
         },
         expert_up,
-        expert_down: b.bind(&down, &[experts.count, hidden, experts.intermediate])?,
+        expert_down,
         expert_scale,
         expert_output_norm: None,
         input_basis: None,
@@ -596,4 +606,117 @@ fn routed(b: &mut Tensors, shape: &Shape, p: &str, experts: &Experts) -> Result<
         shared: None,
         routed_input: None,
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use magnitude_artifacts::gguf::{ByteOrder, TensorDescriptor};
+
+    fn nvfp4_routed_directory(include_down_scale: bool) -> Directory {
+        let mut tensors = vec![
+            TensorDescriptor {
+                name: "blk.0.ffn_gate_exps.weight".into(),
+                shape: vec![4, 16, 32],
+                encoding: Encoding::Nvfp4,
+                offset: 0,
+                nbytes: 0,
+            },
+            TensorDescriptor {
+                name: "blk.0.ffn_gate_exps.scale".into(),
+                shape: vec![4],
+                encoding: Encoding::F32,
+                offset: 0,
+                nbytes: 0,
+            },
+            TensorDescriptor {
+                name: "blk.0.ffn_up_exps.weight".into(),
+                shape: vec![4, 16, 32],
+                encoding: Encoding::Nvfp4,
+                offset: 0,
+                nbytes: 0,
+            },
+            TensorDescriptor {
+                name: "blk.0.ffn_up_exps.scale".into(),
+                shape: vec![4],
+                encoding: Encoding::F32,
+                offset: 0,
+                nbytes: 0,
+            },
+            TensorDescriptor {
+                name: "blk.0.ffn_gate_inp.scale".into(),
+                shape: vec![32],
+                encoding: Encoding::F32,
+                offset: 0,
+                nbytes: 0,
+            },
+            TensorDescriptor {
+                name: "blk.0.ffn_gate_inp.weight".into(),
+                shape: vec![4, 32],
+                encoding: Encoding::F32,
+                offset: 0,
+                nbytes: 0,
+            },
+            TensorDescriptor {
+                name: "blk.0.ffn_down_exps.weight".into(),
+                shape: vec![4, 32, 16],
+                encoding: Encoding::Nvfp4,
+                offset: 0,
+                nbytes: 0,
+            },
+        ];
+        if include_down_scale {
+            tensors.push(TensorDescriptor {
+                name: "blk.0.ffn_down_exps.scale".into(),
+                shape: vec![4],
+                encoding: Encoding::F32,
+                offset: 0,
+                nbytes: 0,
+            });
+        }
+        Directory {
+            version: 3,
+            byte_order: ByteOrder::Little,
+            alignment: 32,
+            data_offset: 0,
+            metadata: Vec::new(),
+            tensors,
+        }
+    }
+
+    #[test]
+    fn nvfp4_routed_requires_down_exps_scale() {
+        let shape = Shape {
+            hidden: 32,
+            heads: 2,
+            epsilon: 1e-6,
+        };
+        let experts = Experts {
+            count: 4,
+            selected: 2,
+            intermediate: 16,
+        };
+
+        let valid = nvfp4_routed_directory(true);
+        let meta = Metadata::new(&valid, ARCHITECTURE);
+        let mut tensors = Tensors::new(&meta).unwrap();
+        let Operator::RoutedFfn(op) = routed(&mut tensors, &shape, "blk.0.", &experts).unwrap() else {
+            panic!("expected RoutedFfn");
+        };
+        assert!(op.expert_scale.is_none());
+        assert!(matches!(
+            op.expert_down.transforms.as_slice(),
+            [ImportTransform::ScaleByTensor { tensor, .. }] if tensor == "blk.0.ffn_down_exps.scale"
+        ));
+        tensors.finish().unwrap();
+
+        let missing = nvfp4_routed_directory(false);
+        let meta = Metadata::new(&missing, ARCHITECTURE);
+        let mut tensors = Tensors::new(&meta).unwrap();
+        let err = routed(&mut tensors, &shape, "blk.0.", &experts).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "missing weight \"blk.0.ffn_down_exps.scale\""
+        );
+    }
 }

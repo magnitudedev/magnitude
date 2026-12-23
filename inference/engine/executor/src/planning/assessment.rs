@@ -3390,7 +3390,8 @@ impl AssessmentMemoryCharge {
             let host_peak_staging = if include_idle {
                 let loading_staging = self
                     .bounds
-                    .target_upload_peak_bytes
+                    .target_staging_peak_bytes
+                    .max(self.bounds.target_upload_peak_bytes)
                     .max(self.bounds.head_upload_peak_bytes);
                 let serving_staging = self
                     .bounds

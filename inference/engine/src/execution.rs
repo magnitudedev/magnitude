@@ -3383,7 +3383,6 @@ fn import_target(
     // after its tensor lands so it never coexists with the full target weight
     // footprint. Then reserve the tighter tail upload window and claim the
     // remaining target weights.
-    let target_import = execution_plan.load().target_import_plan();
     let initial_plan_for_front = match execution_plan
         .load()
         .expert_bank()
@@ -3406,15 +3405,15 @@ fn import_target(
     )
     .map_err(|error| internal(error.to_string()))?;
     let mut front_claimed = ClaimDemand::default();
-    if !target_import.front().is_empty() {
-        for storage_id in target_import.front() {
-            let weight = initial_plan_for_front
-                .load()
-                .target()
-                .iter()
-                .find(|w| w.storage_identity() == *storage_id)
-                .ok_or_else(|| internal("front import weight missing from target load plan"))?
-                .clone();
+    let front_weights: Vec<_> = initial_plan_for_front
+        .load()
+        .target_front_weights()
+        .map_err(internal)?
+        .into_iter()
+        .cloned()
+        .collect();
+    if !front_weights.is_empty() {
+        for weight in front_weights {
             let weight_demand = initial_plan_for_front
                 .load()
                 .weight_storage_demand(&weight)

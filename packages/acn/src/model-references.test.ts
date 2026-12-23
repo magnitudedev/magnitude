@@ -41,6 +41,9 @@ describe("model references", () => {
     expect(Either.isLeft(parse("https://example.com/owner/repo"))).toBe(true)
     expect(Either.isLeft(parse("owner/repo:"))).toBe(true)
     expect(Either.isLeft(parse("   "))).toBe(true)
+    expect(parse("https://huggingface.co/owner/repo/resolve/main/model%ZZ.gguf")).toEqual(Either.left("This link isn't a valid URL"))
+    expect(parse("huggingface.co/owner/repo/resolve/main/model%ZZ.gguf")).toEqual(Either.left("This link isn't a valid URL"))
+    expect(drafterInput("https://huggingface.co/owner/repo/resolve/main/model%ZZ.gguf", mac)).toBe("https://huggingface.co/owner/repo/resolve/main/model%ZZ.gguf")
   })
 
   it("passes an entered drafter to the service as owner/repo[@revision]:path", () => {

@@ -332,6 +332,77 @@ fn gemma4_arguments_follow_the_function_schema() {
 }
 
 #[test]
+fn gemma4_string_pattern_escapes_del_and_handles_raw_unsupported_patterns() {
+    let template = Template::new(GEMMA4, &special("<bos>", "<eos>")).unwrap();
+
+    // 1. Literal \x7f (DEL) must be escaped as \u007F inside double-quoted GBNF literals,
+    //    never emitted as a raw 0x7F byte.
+    let mut del_request = request(false);
+    del_request.tools = vec![json!({
+        "type": "function",
+        "function": {
+            "name": "f",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "s": {"type": "string", "pattern": "^a\\x7fb$"}
+                },
+                "required": ["s"]
+            }
+        }
+    })];
+    let del_prepared = template.prepare(&del_request).unwrap();
+    let del_grammar = &del_prepared.description().grammar;
+    assert!(
+        !del_grammar.contains('\x7f'),
+        "grammar must not contain raw DEL byte: {del_grammar:?}"
+    );
+    assert!(
+        del_grammar.contains("\\u007F"),
+        "grammar should escape DEL as \\u007F: {del_grammar:?}"
+    );
+    assert!(del_prepared.description().relaxations.is_empty());
+
+    // 2. A pattern accepted by JSON-text lowering whose raw-text translation throws
+    //    `unsupported_pattern` (e.g. negated full codepoint class matching nothing)
+    //    as well as unsupported lookaheads and invalid regexes must fall back cleanly
+    //    to `gemma4-string` with a recorded `pattern` relaxation rather than failing.
+    for pattern in [
+        "^[^\\u0000-\\u{10FFFF}]$",
+        "^(?=foo)bar$",
+        "^[unclosed",
+    ] {
+        let mut req = request(false);
+        req.tools = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "f",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "s": {"type": "string", "pattern": pattern}
+                    }
+                }
+            }
+        })];
+        let prepared = template
+            .prepare(&req)
+            .unwrap_or_else(|e| panic!("pattern {pattern:?} must not fail prepare: {e}"));
+        assert!(!prepared.description().grammar.is_empty());
+        assert_eq!(
+            prepared.description().relaxations,
+            vec![Relaxation {
+                subject: RelaxationSubject::Tool { name: "f".into() },
+                path: "#/properties/s".into(),
+                keyword: "pattern".into(),
+                reason: RelaxationReason::Unenforced,
+            }],
+            "pattern {pattern:?}"
+        );
+    }
+}
+
+#[test]
 fn family_templates_render_tools_and_parse_reasoning_and_calls() {
     let mut failures = Vec::new();
     for family in families() {

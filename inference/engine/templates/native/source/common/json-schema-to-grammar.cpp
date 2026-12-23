@@ -899,7 +899,7 @@ private:
         pattern_spelling raw_text;
         raw_text.literal = [&](uint32_t cp) {
             admitted.push_back({ cp, cp });
-            return cp < 0x20 || cp == '"' || cp == '\\' ? class_endpoint(cp) : utf8_text(cp);
+            return cp < 0x20 || cp == 0x7F || cp == '"' || cp == '\\' ? class_endpoint(cp) : utf8_text(cp);
         };
         raw_text.char_class = [&](const codepoint_ranges & ranges, bool negated) -> std::string {
             auto matched = negated ? subtract_ranges(ANY, ranges) : ranges;
@@ -910,7 +910,14 @@ private:
         raw_text.dot      = [&]() { return raw_text.char_class(LINE_TERMINATORS, true); };
         raw_text.repeated = [](const std::string & sub) { return "(" + sub + ")"; };
 
-        auto text = _pattern_text(pattern, raw_text);
+        std::string text;
+        try {
+            text = _pattern_text(pattern, raw_text);
+        } catch (const unsupported_pattern &) {
+            return std::nullopt;
+        } catch (const invalid_pattern &) {
+            return std::nullopt;
+        }
         if (std::all_of(delimiter.begin(), delimiter.end(), [&](unsigned char c) { return ranges_contain(admitted, c); })) {
             return std::nullopt;
         }

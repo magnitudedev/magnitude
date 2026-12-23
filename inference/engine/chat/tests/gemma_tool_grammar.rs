@@ -119,6 +119,12 @@ fn gemma4_string_arguments_follow_their_format_and_pattern() {
             vec!["a>b", ""],
         ),
         (
+            json!({"type":"string","pattern":"^a\\x7fb$"}),
+            true,
+            vec!["a\x7fb"],
+            vec!["ab", "a b"],
+        ),
+        (
             json!({"type":"string","pattern":"^.+$"}),
             false,
             vec!["a>b", ""],

@@ -22,7 +22,7 @@ const resolveSystemTool = (tool: string): string => {
   return found
 }
 const managers = [
-  { manager: "apt-get", package: "deb", receipt: /^update\n-o\nAPT::Update::Error-Mode=any\ninstall\n-y\n-o\nDPkg::Lock::Timeout=300\n.*magnitude\.deb\n$/ },
+  { manager: "apt-get", package: "deb", receipt: /^update\n-o\nAPT::Update::Error-Mode=any\n-o\nDPkg::Lock::Timeout=300\ninstall\n-y\n-o\nDPkg::Lock::Timeout=300\n.*magnitude\.deb\n$/ },
   { manager: "pacman", package: "pacman", receipt: /^-Q\nmagnitude-desktop\n-U\n--noconfirm\n.*magnitude\.pacman\n-Q\nmagnitude-desktop\n$/ },
 ] as const
 
