@@ -1353,8 +1353,13 @@ fn canonical_default_gaps_are_closed() {
     .expect("CUDA routed_down defaults resolve");
     assert_eq!(param_value(&cuda_down, "KSPLIT"), 1);
 
-    // 5c. CUDA dense single: long-K under-tiled projections (K >= 8192, GEMM_TILES * G < units)
-    //     default to SPLIT=2, and GEMV KSPLIT targets 2 * units blocks.
+    // 5c. CUDA dense: long-K under-tiled single projections (K >= 8192, GEMM_TILES * G < units)
+    //     default to SPLIT=2. GEMV KSPLIT targets 2 * units blocks by default, and for
+    //     non-paired (SERVED == 1) large-K projections raises the target by +2 * units at
+    //     K / P >= KSPLIT * 2048 and another +2 * units at K / P >= KSPLIT * 4096:
+    //     - single K=4096 (G=8, N=1024, 128 blocks at KSPLIT=2 < 4 * 48 = 192) promotes to KSPLIT=4;
+    //     - single K=2048 (same grid, below K >= 4096) stays at KSPLIT=2 (128 >= 2 * 48 = 96);
+    //     - paired K=4096 (dense_expand F=8192, SERVED=2, 128 blocks at KSPLIT=2) stays at KSPLIT=2.
     let cuda_attn_out = magnitude_kernels::attention_output::Entry::contract_default_params(
         BackendName::Cuda,
         Some(&cuda_dev),
@@ -1370,9 +1375,40 @@ fn canonical_default_gaps_are_closed() {
         &[("A", bf16), ("W", bf16), ("Y", bf16)],
         &[("M", 4), ("G", 8), ("K", 4096), ("N", 1024), ("WS", 0), ("WB", 0)],
     )
-    .expect("CUDA project_rows G=8 defaults resolve");
-    assert_eq!(param_value(&cuda_proj_g8, "KSPLIT"), 2);
+    .expect("CUDA project_rows G=8 K=4096 defaults resolve");
+    assert_eq!(param_value(&cuda_proj_g8, "KSPLIT"), 4);
     assert_eq!(param_value(&cuda_proj_g8, "SPLIT"), 1);
+
+    let cuda_proj_g8_k2048 = magnitude_kernels::project_rows::Entry::contract_default_params(
+        BackendName::Cuda,
+        Some(&cuda_dev),
+        &[("A", bf16), ("W", bf16), ("Y", bf16)],
+        &[("M", 4), ("G", 8), ("K", 2048), ("N", 1024), ("WS", 0), ("WB", 0)],
+    )
+    .expect("CUDA project_rows G=8 K=2048 defaults resolve");
+    assert_eq!(param_value(&cuda_proj_g8_k2048, "KSPLIT"), 2);
+    assert_eq!(param_value(&cuda_proj_g8_k2048, "SPLIT"), 1);
+
+    let cuda_dense_expand_k4096 = magnitude_kernels::dense_expand::Entry::contract_default_params(
+        BackendName::Cuda,
+        Some(&cuda_dev),
+        &[("NW", Element::f32()), ("GW", bf16), ("UW", bf16), ("A", bf16)],
+        &[
+            ("M", 4),
+            ("O", 4),
+            ("H", 4096),
+            ("PT", 1),
+            ("NM", 4096),
+            ("F", 8192),
+            ("GS", 0),
+            ("US", 0),
+            ("GB", 0),
+            ("UB", 0),
+            ("LB", 0),
+        ],
+    )
+    .expect("CUDA dense_expand K=4096 defaults resolve");
+    assert_eq!(param_value(&cuda_dense_expand_k4096, "KSPLIT"), 2);
 
     let metal_down_k8 = magnitude_kernels::routed_down::Entry::contract_default_params(
         BackendName::Metal,
