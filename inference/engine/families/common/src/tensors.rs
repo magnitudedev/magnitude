@@ -64,6 +64,10 @@ impl<'a> Tensors<'a> {
         self.by_name.contains_key(name)
     }
 
+    pub fn encoding(&self, name: &str) -> Result<Encoding, HeaderError> {
+        Ok(self.stored(name)?.encoding)
+    }
+
     /// The stored shape of `name`, outermost first.
     pub fn shape(&self, name: &str) -> Result<&'a [u64], HeaderError> {
         Ok(&self.stored(name)?.shape)

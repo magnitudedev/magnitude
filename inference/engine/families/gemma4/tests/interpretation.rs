@@ -3,14 +3,14 @@
 //! (`headers::artifact`), plus negative cases derived from them.
 
 use magnitude_artifacts::{
-    gguf::{Array, Directory, Metadata, Scalar, Value},
+    gguf::{Array, Directory, Encoding, Metadata, Scalar, Value},
     ArtifactIdentity, InputLayout, PackageIdentity, TokenId,
 };
 use magnitude_family_common::headers;
 use magnitude_family_contracts::{
     ActivationFunction, CellReduction, EmbeddingScale, FeedForwardUp, HistoryRows,
     ImportTransform, InputNorm, MediaRowAttention, ProjectedRows, RowProducer, TokenDomain, ModelDefinition, ModelInputAdapter,
-    Operator, OutputForm, OutputRotary, PositionSampling, QueryProjection, Rotary, RotaryLayout, SublayerIndex, TokenPlan, ValueNorm,
+    Operator, OutputForm, OutputRotary, PositionSampling, QueryProjection, Rotary, RotaryLayout, ScaledActivations, SublayerIndex, TokenPlan, ValueNorm,
     ValueSource, VisionActivation, VisionAttentionScale, VisionOperator, VisionResize, VisionStem,
     VisionUp,
 };
@@ -322,6 +322,61 @@ fn routed_layers_are_parallel_dense_and_routed_branches() {
             )]
         );
         assert!(routed_op.expert_scale.is_some());
+    }
+}
+
+#[test]
+fn nvfp4_experts_bind_split_stacks_under_their_second_level_scales() {
+    let mut directory = target("26b-a4b");
+    let blocks = inspect(&directory).unwrap().decoder.blocks.len();
+    for block in 0..blocks {
+        let stem = |part: &str| format!("blk.{block}.ffn_{part}_exps");
+        headers::remove_tensor(&mut directory, &format!("{}.weight", stem("gate_up")));
+        for part in ["gate", "up"] {
+            headers::add_tensor(
+                &mut directory,
+                &format!("{}.weight", stem(part)),
+                &[128, 704, 2816],
+            );
+            headers::add_tensor(&mut directory, &format!("{}.scale", stem(part)), &[128]);
+        }
+        for part in ["gate", "up", "down"] {
+            headers::add_tensor(
+                &mut directory,
+                &format!("{}.input_scale", stem(part)),
+                &[128],
+            );
+            let name = format!("{}.weight", stem(part));
+            directory
+                .tensors
+                .iter_mut()
+                .find(|tensor| tensor.name == name)
+                .unwrap()
+                .encoding = Encoding::Nvfp4;
+        }
+    }
+    let definition = inspect(&directory).unwrap();
+    for (block, layer) in definition.decoder.blocks.iter().enumerate() {
+        let Operator::Parallel(branches) = &layer.sublayers[1].op else {
+            panic!("parallel branches");
+        };
+        let Operator::RoutedFfn(routed) = &branches[1].op else {
+            panic!("routed branch");
+        };
+        let FeedForwardUp::Gated { gate, up, .. } = &routed.expert_up else {
+            panic!("gated experts");
+        };
+        for (part, weight) in [("gate", gate), ("up", up), ("down", &routed.expert_down)] {
+            assert_eq!(weight.name, format!("blk.{block}.ffn_{part}_exps.weight"));
+            assert_eq!(
+                weight.transforms,
+                [ImportTransform::ScaleByTensor {
+                    tensor: format!("blk.{block}.ffn_{part}_exps.scale"),
+                    activations: ScaledActivations::Nvfp4,
+                }]
+            );
+        }
+        assert_eq!(routed.expert_scale, None);
     }
 }
 
