@@ -59,7 +59,7 @@ describe.skipIf(process.platform !== "linux" || !arch || !python || !setsid)("Li
     stub("systemctl", 'printf "systemctl %s\\n" "$*" >> "$TEST_LOG"\n[ "$1 ${TEST_SERVICE_INACTIVE:-}" != "is-active 1" ] || exit 3\n')
     stub("dpkg-query", '[ -n "${TEST_INSTALLED:-}" ] || exit 1\nprintf "%s" "$(cat "$TEST_INSTALLED")"\n')
     stub("env", 'while [ "$#" -gt 0 ]; do case "$1" in *=*) shift;; *) break;; esac; done\nexec "$@"\n')
-    stub("apt-get", 'printf "%s\\n" "$1" >> "$TEST_LOG"\n[ "$1" != install ] || [ -z "${TEST_INSTALL_FAILS:-}" ] || exit 100\n[ "$1" != install ] || [ -z "${TEST_INSTALLED:-}" ] || printf "0.1.6" > "$TEST_INSTALLED"\n')
+    stub("apt-get", 'if [ "$1 $2" = "install -s" ]; then echo simulate >> "$TEST_LOG"; [ -z "${TEST_UNRESOLVABLE:-}" ]; exit; fi\nprintf "%s\\n" "$1" >> "$TEST_LOG"\n[ "$1" != update ] || [ "$(grep -c "^update$" "$TEST_LOG")" -gt "${TEST_REFRESH_FAILURES:-0}" ] || exit 100\n[ "$1" != install ] || [ -z "${TEST_INSTALL_FAILS:-}" ] || exit 100\n[ "$1" != install ] || [ -z "${TEST_INSTALLED:-}" ] || printf "0.1.6" > "$TEST_INSTALLED"\n')
     stub("magnitude", 'printf "magnitude %s\\n" "$*" >> "$TEST_LOG"\n')
     // The installer behaves as an ordinary account, whatever account runs the tests.
     stub("id", 'case "$1" in -u) echo 1000;; *) exec /usr/bin/id "$@";; esac\n')
@@ -136,6 +136,28 @@ describe.skipIf(process.platform !== "linux" || !arch || !python || !setsid)("Li
     expect(result.status).not.toBe(0)
     expect(result.stderr).toContain("no terminal to ask for a password")
     expect(events().some(line => line.startsWith("download"))).toBe(false)
+  })
+  describe("when the package lists do not refresh", () => {
+    const packageManager = () => events().filter(line => ["update", "simulate", "install"].includes(line))
+    it("retries once, then installs as usual", () => {
+      const result = unattended({ TEST_REFRESH_FAILURES: "1" })
+      expect(result.status, result.stderr).toBe(0)
+      expect(packageManager()).toEqual(["update", "update", "install"])
+    })
+    it("still installs when the lists on the machine are enough, as with one broken third-party source", () => {
+      const result = unattended({ TEST_REFRESH_FAILURES: "2" })
+      expect(result.status, result.stderr).toBe(0)
+      expect(result.stderr).toContain("installing with the ones available")
+      expect(packageManager()).toEqual(["update", "update", "simulate", "install"])
+    })
+    it("names the refresh as the cause, before stopping a server, when they are not enough", () => {
+      writeFileSync(join(root, "server"), "")
+      const result = unattended({ TEST_REFRESH_FAILURES: "2", TEST_UNRESOLVABLE: "1" })
+      expect(result.status).not.toBe(0)
+      expect(result.stderr).toContain("The package lists could not be refreshed")
+      expect(packageManager()).toEqual(["update", "update", "simulate"])
+      expect(events().some(line => line.includes("systemctl"))).toBe(false)
+    })
   })
   it("replaces a CLI-only install, pointing its command at the package's", () => {
     mkdirSync(join(root, ".magnitude/cli/0.1.5"), { recursive: true })
