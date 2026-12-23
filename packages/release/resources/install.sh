@@ -718,11 +718,12 @@ install_desktop_linux() {
   else
     # pacman has no lock timeout, and its lock is the existence of db.lck, so there is nothing to block on.
     # A lock that outlasts the wait may be stale; pacman then refuses it and names the file to remove.
-    lock=$(pacman-conf DBPath)
-    lock="${lock%/}/db.lck"
-    waited=0
-    [ ! -e "$lock" ] || printf 'Waiting up to 5 minutes for another pacman transaction to release %s...\n' "$lock" >&2
-    while [ -e "$lock" ] && [ "$waited" -lt 300 ]; do sleep 1; waited=$((waited + 1)); done
+    if db_path=$(pacman-conf DBPath 2>/dev/null) && [ -n "$db_path" ]; then
+      lock="${db_path%/}/db.lck"
+      waited=0
+      [ ! -e "$lock" ] || printf 'Waiting up to 5 minutes for another pacman transaction to release %s...\n' "$lock" >&2
+      while [ -e "$lock" ] && [ "$waited" -lt 300 ]; do sleep 1; waited=$((waited + 1)); done
+    fi
     $privilege pacman -U --noconfirm "$scratch/magnitude.pacman"
   fi || fail 'The Magnitude package could not be installed; see the package manager output above.'
   restart=$stopped_server

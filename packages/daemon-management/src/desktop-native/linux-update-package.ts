@@ -33,7 +33,9 @@ const lockTimeoutSeconds = 300
  * A lock that outlasts the wait may be stale; pacman then refuses it and names the file to remove.
  */
 export const waitForPacmanLock = Effect.gen(function* () {
-  const lock = join("/", (yield* Command.string(Command.make("/usr/bin/pacman-conf", "DBPath"))).trim(), "db.lck")
+  const database = (yield* Command.string(Command.make("/usr/bin/pacman-conf", "DBPath"))).trim()
+  if (!database) return
+  const lock = join("/", database, "db.lck")
   if (!existsSync(lock)) return
   yield* Effect.sync(() => { process.stderr.write(`Waiting up to 5 minutes for another pacman transaction to release ${lock}...\n`) })
   yield* Effect.sync(() => existsSync(lock)).pipe(
