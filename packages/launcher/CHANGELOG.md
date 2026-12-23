@@ -1,5 +1,39 @@
 # @magnitudedev/cli
 
+## 0.3.51
+
+### Patch Changes
+
+- [#829](https://github.com/magnitudedev/magnitude/pull/829) [`96a5250`](https://github.com/magnitudedev/magnitude/commit/96a52509b98c3a6e2581ef6dc8a3d062c9b06d4c) Thanks [@devesh1011](https://github.com/devesh1011)! - Restore a custom Codex `model_provider` on disconnect instead of switching it to `openai` ([#827](https://github.com/magnitudedev/magnitude/issues/827))
+
+- [#744](https://github.com/magnitudedev/magnitude/pull/744) [`ca52e19`](https://github.com/magnitudedev/magnitude/commit/ca52e1946b6f4f599a1c63fd58f62185fcb45c63) Thanks [@Creeper5261](https://github.com/Creeper5261)! - Fix tool calls failing when tool or parameter names collide with each other or with internal grammar rules.
+
+- [#712](https://github.com/magnitudedev/magnitude/pull/712) [`62a3095`](https://github.com/magnitudedev/magnitude/commit/62a3095b8a418158ca28b67deaad9356cf843c2d) Thanks [@AdzerKI](https://github.com/AdzerKI)! - Serve network access over HTTPS: `network.tls` in config.json names PEM certificate and key files, and the address set in `network.bind` serves HTTPS with them while loopback stays plain HTTP for this computer.
+
+- [#806](https://github.com/magnitudedev/magnitude/pull/806) [`0b5ff30`](https://github.com/magnitudedev/magnitude/commit/0b5ff30ffbb0a1977ae4a4c184beb7846220d0c8) Thanks [@dante01yoon](https://github.com/dante01yoon)! - Wait up to 5 minutes for another pacman transaction to finish before installing or updating the Arch Linux package, instead of failing at once ([#776](https://github.com/magnitudedev/magnitude/issues/776)).
+
+- [#831](https://github.com/magnitudedev/magnitude/pull/831) [`cb26861`](https://github.com/magnitudedev/magnitude/commit/cb268618aed2df8b520d28a095b30e753616b85c) Thanks [@prajyotdev530](https://github.com/prajyotdev530)! - Fix the Linux desktop app never reopening after an update when another process takes over its process id ([#779](https://github.com/magnitudedev/magnitude/issues/779))
+
+- [#830](https://github.com/magnitudedev/magnitude/pull/830) [`ddc9f8e`](https://github.com/magnitudedev/magnitude/commit/ddc9f8e9c4ef3d58ad53b17e79d8c111b46190c8) Thanks [@prajyotdev530](https://github.com/prajyotdev530)! - Make the Linux installer retry a failed package list refresh and name it as the cause when dependencies cannot be installed ([#785](https://github.com/magnitudedev/magnitude/issues/785))
+
+- [`11d7f85`](https://github.com/magnitudedev/magnitude/commit/11d7f856131f2127059361ef00d20b9be91783bf) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Prevent premature mid-request MTP drafter yields by requiring confirmed multi-probe plain dominance instead of a single warm verify probe, preventing single-trial post-staleness acceptance collapse, and resetting yield backoff after sustained winning drafting ([#793](https://github.com/magnitudedev/magnitude/issues/793))
+
+- [#826](https://github.com/magnitudedev/magnitude/pull/826) [`9c26a9a`](https://github.com/magnitudedev/magnitude/commit/9c26a9a886ffd4551a51ab07523361be650ad859) Thanks [@prajyotdev530](https://github.com/prajyotdev530)! - Fix the remote web app crashing, and its file editor failing to save, when opened over plain HTTP on a LAN or Tailscale address ([#821](https://github.com/magnitudedev/magnitude/issues/821))
+
+- [`94aa766`](https://github.com/magnitudedev/magnitude/commit/94aa766b5fd38fd8f5bfb70b467f71aa55a27c22) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Front-load oversized target weights (such as large vocabulary output heads) ahead of sequential weight import so transient device upload buffers no longer stack on top of resident weights, letting models like Glimmer 1.5 30B IQ3_XXS fit at 32K–96K on 12 GB GPUs ([#828](https://github.com/magnitudedev/magnitude/issues/828))
+
+- [`8aa90d0`](https://github.com/magnitudedev/magnitude/commit/8aa90d09690cda5e8622f55d4864100b6473f899) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Shrink AMD Vulkan Wave64 MoE shaders by pruning dead branches/GEMV paths and unifying routed expand, eliminate M=5..16 AMD LLPC ABI-spill/LDS/dynamic-vector/MergeReturn hazards causing nonfinite errors on RDNA1, and add slow/stalled Vulkan shader compile watchdog logging ([#832](https://github.com/magnitudedev/magnitude/issues/832), [#716](https://github.com/magnitudedev/magnitude/issues/716))
+
+- [#753](https://github.com/magnitudedev/magnitude/pull/753) [`bccec66`](https://github.com/magnitudedev/magnitude/commit/bccec6667893ea95c2ffaa638ce570df3918b03f) Thanks [@NenadSteric](https://github.com/NenadSteric)! - Fix GLM-5.3-Flash failing to load on 3, 5, 6 or 7 CUDA GPUs by giving every GPU whole groups of four recurrent value heads.
+
+- [#792](https://github.com/magnitudedev/magnitude/pull/792) [`8549a40`](https://github.com/magnitudedev/magnitude/commit/8549a40c3e5a3c3dc1845b6d2da4c24ab3232a73) Thanks [@AdzerKI](https://github.com/AdzerKI)! - Load Gemma 4 26B-A4B GGUFs with NVFP4 experts, whose gate and up are stored as two stacks and whose per-expert output scale is folded into the down stack's scale
+
+- [#760](https://github.com/magnitudedev/magnitude/pull/760) [`4ea66f4`](https://github.com/magnitudedev/magnitude/commit/4ea66f4e4e19aa1b030406b4f39b6fc48ab8ff3c) Thanks [@AdzerKI](https://github.com/AdzerKI)! - Enforce `format` (`date`, `time`, `date-time`, `uuid`) and `pattern` of string arguments in Gemma 4 tool calls, as JSON tool formats already do.
+
+- [#740](https://github.com/magnitudedev/magnitude/pull/740) [`e8b2d87`](https://github.com/magnitudedev/magnitude/commit/e8b2d876c5f70ce9ecf95ea8e801342f838f75b8) Thanks [@tuncaycelikkanat](https://github.com/tuncaycelikkanat)! - Report malformed Hugging Face model links as invalid model references in the CLI.
+
+- [#833](https://github.com/magnitudedev/magnitude/pull/833) [`40785d0`](https://github.com/magnitudedev/magnitude/commit/40785d0a9be7242e4438247155556d78fb9202a4) Thanks [@devesh1011](https://github.com/devesh1011)! - Update the locked JavaScript dependencies that have published security advisories, including Electron 43.8.1.
+
 ## 0.3.50
 
 ### Patch Changes
