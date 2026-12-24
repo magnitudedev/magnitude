@@ -1349,8 +1349,10 @@ packets_packet packets_load(const int kind, uint64_t row, packets_rows16 geometr
 #endif
 #if PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODES, SEISMIC_CODES_TRELLIS)
     packet.trellis_carry = uvec4(0u);
+#if PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODE_HIGH_BITS, 2) || PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODE_HIGH_BITS, 4)
     packet.trellis_res = uvec4(0u);
     packet.trellis_rel_scale = 0.0;
+#endif
 #endif
     packet.scale0 = 0.0;
 #if PACKETS_DETAIL_SOME(PACKETS_DETAIL_TWO_SCALES)

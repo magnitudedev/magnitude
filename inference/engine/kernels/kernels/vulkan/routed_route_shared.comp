@@ -11,6 +11,9 @@
 #define KERNEL_W3 SEISMIC_SHARED_UP
 // The projection's decoding launches stage their weights' tables (`packets.glsl`).
 #define PACKETS_CONFIG_STAGED_TABLES 1
+#if SEISMIC_STATIC_SRHT != 0
+#define PROJECTION_HAS_STATIC_RHT 1
+#endif
 #include "lib/core/activation.glsl"
 #include "lib/projection/projection.glsl"
 #define ROUTE_E uint(SEISMIC_DIM_E)

@@ -9,6 +9,9 @@
 #define KERNEL_W3 SEISMIC_BETA_WEIGHT
 // The projection's decoding launches stage their weights' tables (`packets.glsl`).
 #define PACKETS_CONFIG_STAGED_TABLES 1
+#if SEISMIC_STATIC_RHT != 0
+#define PROJECTION_HAS_STATIC_RHT 1
+#endif
 #include "lib/core/activation.glsl"
 #if SEISMIC_STATIC_QS != 0 || SEISMIC_STATIC_ZS != 0
 #define PROJECTION_SCALED
@@ -74,7 +77,7 @@ projection_weights recurrent_project_weight(uint64_t base, packets_rows16 geomet
 projection_prologue projected_rows(uint g) {
     return projection_plain(PROJECT_ACT, PROJECTION_STAGED, uint64_t(PROJECT_K), 1ul, PROJECT_K, 0ul);
 }
-#ifdef SEISMIC_BUFFER_SCRATCH_UNROTATED
+#if SEISMIC_STATIC_RHT != 0 && SEISMIC_STATIC_RHT_MASK < 15 && defined(SEISMIC_BUFFER_SCRATCH_UNROTATED)
 projection_prologue projected_rows_unrotated() {
     return projection_plain(PROJECT_ACT, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_UNROTATED), uint64_t(PROJECT_K), 1ul,
         PROJECT_K, 0ul);

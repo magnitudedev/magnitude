@@ -6,6 +6,9 @@
 #define KERNEL_W0 SEISMIC_UP_WEIGHT
 // The projection's decoding launches stage their weights' tables (`packets.glsl`).
 #define PACKETS_CONFIG_STAGED_TABLES 1
+#if SEISMIC_STATIC_RHT != 0
+#define PROJECTION_HAS_STATIC_RHT 1
+#endif
 #include "lib/core/activation.glsl"
 #if SEISMIC_STATIC_US != 0
 #define PROJECTION_SCALED
@@ -37,7 +40,7 @@ projection_prologue projected_input(uint g) {
 }
 
 projection_prologue projected_rows(uint g) {
-#ifdef SEISMIC_BUFFER_SCRATCH_RHT_STAGED
+#if SEISMIC_STATIC_RHT != 0 && defined(SEISMIC_BUFFER_SCRATCH_RHT_STAGED)
     return projection_plain(MIX_ACT, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_RHT_STAGED), uint64_t(PROJECTION_K), 1ul,
         PROJECTION_K, 0ul);
 #else
@@ -46,7 +49,7 @@ projection_prologue projected_rows(uint g) {
 }
 
 projection_epilogue projected_output(uint g) {
-#ifdef SEISMIC_BUFFER_SCRATCH_PER_STREAM
+#if SEISMIC_STATIC_S > 1 && defined(SEISMIC_BUFFER_SCRATCH_PER_STREAM)
     return projection_scaled_dense(projection_mix(
         out_over_scratch(ELEMENT_F32, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PER_STREAM)),
         uint64_t(SEISMIC_DIM_S) * uint64_t(SEISMIC_DIM_H),
@@ -77,7 +80,7 @@ projection_weights projected_weight(uint g) {
 #include "lib/core/streams.glsl"
 
 void stream_mix_up_collapse() {
-#ifdef SEISMIC_BUFFER_SCRATCH_PER_STREAM
+#if SEISMIC_STATIC_S > 1 && defined(SEISMIC_BUFFER_SCRATCH_PER_STREAM)
     const uint64_t h = SEISMIC_DIM_H;
     const uint64_t s = SEISMIC_DIM_S;
     for (uint64_t row = gl_WorkGroupID.y; row < SEISMIC_DIM_M; row += gl_NumWorkGroups.y) {
@@ -90,7 +93,7 @@ void stream_mix_up_collapse() {
 }
 
 void stream_mix_up_rht_stage() {
-#ifdef SEISMIC_BUFFER_SCRATCH_RHT_STAGED
+#if SEISMIC_STATIC_RHT != 0 && defined(SEISMIC_BUFFER_SCRATCH_RHT_STAGED)
     projection_stage(projected_input(0u), gl_WorkGroupID.x, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_RHT_STAGED), PROJECTION_K);
 #endif
 }

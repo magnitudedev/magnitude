@@ -19,12 +19,10 @@ fn devices() -> Vec<seismic::Device> {
     seismic_native_tests::first_and_cpu(&[Cuda, Metal], &[Cuda, Metal, Vulkan, Cpu])
 }
 
-fn spec_for(device: &seismic::Device, statics: &[(&str, u64)]) -> seismic::NativeSpecialization {
+fn spec_for(_device: &seismic::Device, statics: &[(&str, u64)]) -> seismic::NativeSpecialization {
     let mut spec = seismic::NativeSpecialization::new();
-    if device.backend() != BackendName::Cpu {
-        for &(name, value) in statics {
-            spec = spec.with_static(name, value);
-        }
+    for &(name, value) in statics {
+        spec = spec.with_static(name, value);
     }
     spec
 }
@@ -506,7 +504,7 @@ fn gate_up_and_up_unowned_with_scales() {
         let r_t = i32_tensor(&device, &[m, k], &routes);
         let w_t = bf16_tensor(&device, &[e, f, h], &w);
         let empty_tier = bf16_tensor(&device, &[0, f, h], &[]);
-        let sc_t = f32_tensor(&device, &[e], &scales);
+        let sc_t = f32_tensor(&device, &[e, 1], &scales);
 
         let gu_spec = spec_for(
             &device,
@@ -515,7 +513,9 @@ fn gate_up_and_up_unowned_with_scales() {
                 ("K", k as u64),
                 ("F", f as u64),
                 ("GS", e as u64),
+                ("GR", 1),
                 ("US", e as u64),
+                ("UR", 1),
                 ("LB", 0),
                 ("RHT", 0),
             ],
@@ -532,7 +532,7 @@ fn gate_up_and_up_unowned_with_scales() {
         .unwrap();
         let up_spec = spec_for(
             &device,
-            &[("H", h as u64), ("K", k as u64), ("F", f as u64), ("US", e as u64)],
+            &[("H", h as u64), ("K", k as u64), ("F", f as u64), ("US", e as u64), ("UR", 1)],
         );
         let up_kernel = declared::prepared(
             &device,
@@ -628,17 +628,23 @@ fn vulkan_ownership_forms() {
         req(
             "routed_combine",
             &[("A", bf16), ("SGW", bf16), ("SUW", bf16), ("SDW", bf16)],
-            &[("H", 256), ("SN", 1), ("IN", 0), ("K", 4), ("S", 128)],
+            &[
+                ("H", 256), ("SN", 1), ("IN", 0), ("K", 4), ("S", 128),
+                ("SGS", 0), ("SUS", 0), ("SDS", 0), ("SRHT", 0), ("SRHTD", 0),
+            ],
         ),
         req(
             "routed_gate_up",
             &[("A", bf16), ("EGW", bf16), ("EUW", bf16)],
-            &[("H", 256), ("K", 4), ("F", 128), ("GS", 32), ("US", 32), ("LB", 0)],
+            &[
+                ("H", 256), ("K", 4), ("F", 128),
+                ("GS", 32), ("GR", 1), ("US", 32), ("UR", 1), ("LB", 0), ("RHT", 0),
+            ],
         ),
         req(
             "routed_up",
             &[("A", bf16), ("EUW", bf16)],
-            &[("H", 256), ("K", 4), ("F", 128), ("US", 32)],
+            &[("H", 256), ("K", 4), ("F", 128), ("US", 32), ("UR", 1)],
         ),
     ];
     let results = form_requests(&module, &toolchain, &InProcess, &requests, &Progress::default());

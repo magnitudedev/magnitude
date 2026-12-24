@@ -15,6 +15,9 @@
 #define KERNEL_A SEISMIC_ELEMENT_A
 #define KERNEL_W0 SEISMIC_EXPERT_GATE
 #define KERNEL_W1 SEISMIC_EXPERT_UP
+#if SEISMIC_STATIC_RHT != 0
+#define PROJECTION_HAS_STATIC_RHT 1
+#endif
 #include "lib/core/activation.glsl"
 #include "lib/streaming/control.glsl"
 // Whether flat choice `c` runs in this pass:

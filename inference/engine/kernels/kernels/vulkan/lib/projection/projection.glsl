@@ -555,6 +555,53 @@ void projection_stage_store8(const int act, uint64_t x, uint64_t row, uint i, ui
 // Workgroup `m` stores row m's prologue output as its weights' operands in A
 // at x[m * columns ..]. Expanded via macro so `barrier()` and subgroup ops
 // stay in the entry function under `inline_calls = false` (Issue #716).
+#ifndef PROJECTION_HAS_STATIC_RHT
+#define PROJECTION_HAS_STATIC_RHT 0
+#endif
+
+#if PROJECTION_HAS_STATIC_RHT
+#define PROJECTION_STAGE_RHT_PASS(IN_VAR, M_VAR, X_VAR, ROW_VAR, WIDTH_VAR, INV_VAR, VEC_VAR) \
+    if ((IN_VAR).rht != 0) { \
+        const uint _pst_lane = SEISMIC_LANE; \
+        const uint _pst_warps = PROJECTION_THREADS >> 5u; \
+        const uint _pst_warp = SEISMIC_SUBGROUP; \
+        bool _pst_valid; \
+        for (uint _pst_blk = _pst_warp * 256u; seismic_steer(_pst_valid, _pst_blk < (WIDTH_VAR)); _pst_blk += _pst_warps * 256u) { \
+            const uint _pst_i = _pst_blk + _pst_lane * 8u; \
+            vec4 _pst_e = vec4(0.0), _pst_o = vec4(0.0); \
+            if (_pst_valid) \
+                projection_load8((IN_VAR), (M_VAR), _pst_i, (INV_VAR), _pst_e, _pst_o); \
+            RHT_FWHT_256_WARP_MODE(_pst_e, _pst_o, (IN_VAR).rht, _pst_lane); \
+            if (_pst_valid) \
+                projection_stage_store8((IN_VAR).act, (X_VAR), (ROW_VAR), _pst_i, (WIDTH_VAR), (VEC_VAR), _pst_e, _pst_o); \
+        } \
+    } else
+#define PROJECTION_STAGE_STREAM_RHT_PASS(IN_VAR, M_VAR, FIRST_VAR, X_VAR, ROW_VAR, WIDTH_VAR, INV_VAR, VEC_VAR, THREADS_VAR) \
+    if ((IN_VAR).rht != 0) { \
+        const uint _pss_lane = SEISMIC_LANE; \
+        const uint _pss_warp = SEISMIC_SUBGROUP; \
+        const uint _pss_warps = (THREADS_VAR) >> 5u; \
+        bool _pss_valid; \
+        for (uint _pss_blk = _pss_warp * 256u; seismic_steer(_pss_valid, _pss_blk < (WIDTH_VAR)); _pss_blk += _pss_warps * 256u) { \
+            const uint _pss_i = _pss_blk + _pss_lane * 8u; \
+            vec4 _pss_e = vec4(0.0), _pss_o = vec4(0.0); \
+            if (_pss_valid) \
+                projection_load8((IN_VAR), (M_VAR), (FIRST_VAR) + _pss_i, (INV_VAR), _pss_e, _pss_o); \
+            RHT_FWHT_256_WARP_MODE(_pss_e, _pss_o, (IN_VAR).rht, _pss_lane); \
+            if (_pss_valid) \
+                projection_stage_store8((IN_VAR).act, (X_VAR), (ROW_VAR), _pss_i, (WIDTH_VAR), (VEC_VAR), _pss_e, _pss_o); \
+        } \
+    } else
+#define PROJECTION_GEMV_STAGE_RHT(IN_VAR, EVEN_VAR, ODD_VAR) \
+    if ((IN_VAR).rht != 0) { \
+        RHT_FWHT_256_WARP_MODE(EVEN_VAR, ODD_VAR, (IN_VAR).rht, SEISMIC_LANE); \
+    }
+#else
+#define PROJECTION_STAGE_RHT_PASS(IN_VAR, M_VAR, X_VAR, ROW_VAR, WIDTH_VAR, INV_VAR, VEC_VAR)
+#define PROJECTION_STAGE_STREAM_RHT_PASS(IN_VAR, M_VAR, FIRST_VAR, X_VAR, ROW_VAR, WIDTH_VAR, INV_VAR, VEC_VAR, THREADS_VAR)
+#define PROJECTION_GEMV_STAGE_RHT(IN_VAR, EVEN_VAR, ODD_VAR)
+#endif
+
 #define projection_stage(IN_ARG, M_ARG, X_ARG, COLUMNS_ARG) \
     do { \
         const projection_prologue _pst_in = (IN_ARG); \
@@ -572,23 +619,7 @@ void projection_stage_store8(const int act, uint64_t x, uint64_t row, uint i, ui
         PROJECTION_STAGE_MXFP8_PASS(_pst_in, _pst_m, _pst_x, _pst_row, _pst_width, _pst_inv, _pst_vec, _pst_thread, _pst_threads, _pst_handled) \
         PROJECTION_STAGE_NVFP4_PASS(_pst_in, _pst_m, _pst_x, _pst_row, _pst_width, _pst_inv, _pst_vec, _pst_thread, _pst_threads, _pst_handled) \
         if (!_pst_handled) { \
-            if (_pst_in.rht != 0) { \
-                const uint _pst_lane = SEISMIC_LANE; \
-                const uint _pst_warps = PROJECTION_THREADS >> 5u; \
-                const uint _pst_warp = SEISMIC_SUBGROUP; \
-                for (uint _pst_blk = _pst_warp * 256u; _pst_blk < _pst_width; _pst_blk += _pst_warps * 256u) { \
-                    const uint _pst_i = _pst_blk + _pst_lane * 8u; \
-                    vec4 _pst_e, _pst_o; \
-                    projection_load8(_pst_in, _pst_m, _pst_i, _pst_inv, _pst_e, _pst_o); \
-                    float _pst_v[8]; \
-                    _pst_v[0] = _pst_e.x; _pst_v[1] = _pst_o.x; _pst_v[2] = _pst_e.y; _pst_v[3] = _pst_o.y; \
-                    _pst_v[4] = _pst_e.z; _pst_v[5] = _pst_o.z; _pst_v[6] = _pst_e.w; _pst_v[7] = _pst_o.w; \
-                    rht_fwht_256_warp_mode(_pst_v, _pst_in.rht, _pst_lane); \
-                    projection_stage_store8(_pst_in.act, _pst_x, _pst_row, _pst_i, _pst_width, _pst_vec, \
-                        vec4(_pst_v[0], _pst_v[2], _pst_v[4], _pst_v[6]), \
-                        vec4(_pst_v[1], _pst_v[3], _pst_v[5], _pst_v[7])); \
-                } \
-            } else { \
+            PROJECTION_STAGE_RHT_PASS(_pst_in, _pst_m, _pst_x, _pst_row, _pst_width, _pst_inv, _pst_vec) { \
                 for (uint _pst_i = 8u * _pst_thread; _pst_i < _pst_width; _pst_i += 8u * _pst_threads) { \
                     vec4 _pst_e, _pst_o; \
                     projection_load8(_pst_in, _pst_m, _pst_i, _pst_inv, _pst_e, _pst_o); \
@@ -618,18 +649,17 @@ void projection_stage_store8(const int act, uint64_t x, uint64_t row, uint i, ui
         const uint _psd_lane = SEISMIC_LANE; \
         const uint _psd_warps = PROJECTION_THREADS >> 5u; \
         const uint _psd_warp = SEISMIC_SUBGROUP; \
-        for (uint _psd_blk = _psd_warp * 256u; _psd_blk < _psd_width; _psd_blk += _psd_warps * 256u) { \
+        bool _psd_valid; \
+        for (uint _psd_blk = _psd_warp * 256u; seismic_steer(_psd_valid, _psd_blk < _psd_width); _psd_blk += _psd_warps * 256u) { \
             const uint _psd_i = _psd_blk + _psd_lane * 8u; \
-            vec4 _psd_e, _psd_o; \
-            projection_load8(_psd_in, _psd_m, _psd_i, _psd_inv, _psd_e, _psd_o); \
-            projection_stage_store8(_psd_in.act, _psd_unrot_x, _psd_row, _psd_i, _psd_width, _psd_unrot_vec, _psd_e, _psd_o); \
-            float _psd_v[8]; \
-            _psd_v[0] = _psd_e.x; _psd_v[1] = _psd_o.x; _psd_v[2] = _psd_e.y; _psd_v[3] = _psd_o.y; \
-            _psd_v[4] = _psd_e.z; _psd_v[5] = _psd_o.z; _psd_v[6] = _psd_e.w; _psd_v[7] = _psd_o.w; \
-            rht_fwht_256_warp_mode(_psd_v, _psd_rht, _psd_lane); \
-            projection_stage_store8(_psd_in.act, _psd_rot_x, _psd_row, _psd_i, _psd_width, _psd_rot_vec, \
-                vec4(_psd_v[0], _psd_v[2], _psd_v[4], _psd_v[6]), \
-                vec4(_psd_v[1], _psd_v[3], _psd_v[5], _psd_v[7])); \
+            vec4 _psd_e = vec4(0.0), _psd_o = vec4(0.0); \
+            if (_psd_valid) { \
+                projection_load8(_psd_in, _psd_m, _psd_i, _psd_inv, _psd_e, _psd_o); \
+                projection_stage_store8(_psd_in.act, _psd_unrot_x, _psd_row, _psd_i, _psd_width, _psd_unrot_vec, _psd_e, _psd_o); \
+            } \
+            RHT_FWHT_256_WARP_MODE(_psd_e, _psd_o, _psd_rht, _psd_lane); \
+            if (_psd_valid) \
+                projection_stage_store8(_psd_in.act, _psd_rot_x, _psd_row, _psd_i, _psd_width, _psd_rot_vec, _psd_e, _psd_o); \
         } \
     } while (false)
 
@@ -646,23 +676,7 @@ void projection_stage_store8(const int act, uint64_t x, uint64_t row, uint i, ui
         PROJECTION_STAGE_INVERSE_INLINE(_pss_in, _pss_m, _pss_first, _pss_width, _pss_inv); \
         const uint64_t _pss_row = uint64_t(_pss_m) * _pss_columns + _pss_first; \
         const bool _pss_vec = (_pss_columns & 7u) == 0u && (_pss_first & 7u) == 0u; \
-        if (_pss_in.rht != 0) { \
-            const uint _pss_lane = SEISMIC_LANE; \
-            const uint _pss_warp = SEISMIC_SUBGROUP; \
-            const uint _pss_warps = _pss_threads >> 5u; \
-            for (uint _pss_blk = _pss_warp * 256u; _pss_blk < _pss_width; _pss_blk += _pss_warps * 256u) { \
-                const uint _pss_i = _pss_blk + _pss_lane * 8u; \
-                vec4 _pss_e, _pss_o; \
-                projection_load8(_pss_in, _pss_m, _pss_first + _pss_i, _pss_inv, _pss_e, _pss_o); \
-                float _pss_v[8]; \
-                _pss_v[0] = _pss_e.x; _pss_v[1] = _pss_o.x; _pss_v[2] = _pss_e.y; _pss_v[3] = _pss_o.y; \
-                _pss_v[4] = _pss_e.z; _pss_v[5] = _pss_o.z; _pss_v[6] = _pss_e.w; _pss_v[7] = _pss_o.w; \
-                rht_fwht_256_warp_mode(_pss_v, _pss_in.rht, _pss_lane); \
-                projection_stage_store8(_pss_in.act, _pss_x, _pss_row, _pss_i, _pss_width, _pss_vec, \
-                    vec4(_pss_v[0], _pss_v[2], _pss_v[4], _pss_v[6]), \
-                    vec4(_pss_v[1], _pss_v[3], _pss_v[5], _pss_v[7])); \
-            } \
-        } else { \
+        PROJECTION_STAGE_STREAM_RHT_PASS(_pss_in, _pss_m, _pss_first, _pss_x, _pss_row, _pss_width, _pss_inv, _pss_vec, _pss_threads) { \
             for (uint _pss_i = 8u * _pss_thread; _pss_i < _pss_width; _pss_i += 8u * _pss_threads) { \
                 vec4 _pss_e, _pss_o; \
                 projection_load8(_pss_in, _pss_m, _pss_first + _pss_i, _pss_inv, _pss_e, _pss_o); \
@@ -944,14 +958,7 @@ uint projection_gemv_first_row(const uint r_rows, const uint lanes, uint tile) {
             if (_pgst_item < _pgst_items) { \
                 PROJECTION_GEMV_PROLOGUE8_INLINE(_pgst_in, (NORM_ARG), _pgst_m, 32u * (_pgst_first + _pgst_local) + 8u * _pgst_step, _pgst_even, _pgst_odd); \
             } \
-            if (_pgst_in.rht != 0) { \
-                float _pgst_v[8]; \
-                _pgst_v[0] = _pgst_even.x; _pgst_v[1] = _pgst_odd.x; _pgst_v[2] = _pgst_even.y; _pgst_v[3] = _pgst_odd.y; \
-                _pgst_v[4] = _pgst_even.z; _pgst_v[5] = _pgst_odd.z; _pgst_v[6] = _pgst_even.w; _pgst_v[7] = _pgst_odd.w; \
-                rht_fwht_256_warp_mode(_pgst_v, _pgst_in.rht, SEISMIC_LANE); \
-                _pgst_even = vec4(_pgst_v[0], _pgst_v[2], _pgst_v[4], _pgst_v[6]); \
-                _pgst_odd = vec4(_pgst_v[1], _pgst_v[3], _pgst_v[5], _pgst_v[7]); \
-            } \
+            PROJECTION_GEMV_STAGE_RHT(_pgst_in, _pgst_even, _pgst_odd) \
             float _pgst_sum = 0.0; \
             if (_pgst_item < _pgst_items) { \
                 const uint _pgst_at = projection_gemv_x_word((F32_ARG), _pgst_word, _pgst_m, _pgst_step, _pgst_chunk, _pgst_local); \

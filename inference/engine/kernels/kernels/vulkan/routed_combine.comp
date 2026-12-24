@@ -39,7 +39,7 @@
 // Invocations of an L3 workgroup (8 columns each).
 #define COMBINE_THREADS 256u
 
-#ifdef SEISMIC_BUFFER_SCRATCH_RHT_STAGED
+#if SEISMIC_STATIC_SRHT != 0 && defined(SEISMIC_BUFFER_SCRATCH_RHT_STAGED)
 void routed_combine_rht_stage() {
     const uint64_t row = uint64_t(gl_WorkGroupID.x);
     const uint hidden = uint(SEISMIC_DIM_H);
@@ -52,15 +52,23 @@ void routed_combine_rht_stage() {
         const uint block = base_block + warp * 256u;
         const bool valid_block = block < hidden;
         const uint col = block + lane * 8u;
-        float v[8];
-        [[unroll]] for (uint j = 0u; j < 8u; ++j)
-            v[j] = valid_block
-                ? stored_at(src, row * SEISMIC_NORMALIZED_STRIDE_0 + uint64_t(col + j) * SEISMIC_NORMALIZED_STRIDE_1)
-                : 0.0;
-        rht_fwht_256_warp_mode(v, SEISMIC_STATIC_SRHT, lane);
+        vec4 even = vec4(0.0), odd = vec4(0.0);
+        if (valid_block) {
+            const uint64_t base = row * SEISMIC_NORMALIZED_STRIDE_0;
+            even = vec4(
+                stored_at(src, base + uint64_t(col + 0u) * SEISMIC_NORMALIZED_STRIDE_1),
+                stored_at(src, base + uint64_t(col + 2u) * SEISMIC_NORMALIZED_STRIDE_1),
+                stored_at(src, base + uint64_t(col + 4u) * SEISMIC_NORMALIZED_STRIDE_1),
+                stored_at(src, base + uint64_t(col + 6u) * SEISMIC_NORMALIZED_STRIDE_1));
+            odd = vec4(
+                stored_at(src, base + uint64_t(col + 1u) * SEISMIC_NORMALIZED_STRIDE_1),
+                stored_at(src, base + uint64_t(col + 3u) * SEISMIC_NORMALIZED_STRIDE_1),
+                stored_at(src, base + uint64_t(col + 5u) * SEISMIC_NORMALIZED_STRIDE_1),
+                stored_at(src, base + uint64_t(col + 7u) * SEISMIC_NORMALIZED_STRIDE_1));
+        }
+        RHT_FWHT_256_WARP_MODE(even, odd, SEISMIC_STATIC_SRHT, lane);
         if (valid_block)
-            out_put8(dst, row * uint64_t(hidden) + uint64_t(col),
-                vec4(v[0], v[2], v[4], v[6]), vec4(v[1], v[3], v[5], v[7]));
+            out_put8(dst, row * uint64_t(hidden) + uint64_t(col), even, odd);
     }
 }
 #endif
@@ -76,13 +84,19 @@ void routed_combine_rht_product() {
     const Out dst = out_over_scratch(ROUTED_ACT, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PRODUCT));
     for (uint block = 0u; block < width; block += 256u) {
         const uint col = block + lane * 8u;
-        float v[8];
-        [[unroll]] for (uint j = 0u; j < 8u; ++j)
-            v[j] = valid_row ? stored_at(src, row * uint64_t(width) + uint64_t(col + j)) : 0.0;
-        rht_fwht_256_warp_mode(v, SEISMIC_STATIC_SRHTD, lane);
+        vec4 even = vec4(0.0), odd = vec4(0.0);
+        if (valid_row) {
+            const uint64_t base = row * uint64_t(width) + uint64_t(col);
+            even = vec4(
+                stored_at(src, base + 0ul), stored_at(src, base + 2ul),
+                stored_at(src, base + 4ul), stored_at(src, base + 6ul));
+            odd = vec4(
+                stored_at(src, base + 1ul), stored_at(src, base + 3ul),
+                stored_at(src, base + 5ul), stored_at(src, base + 7ul));
+        }
+        RHT_FWHT_256_WARP_MODE(even, odd, SEISMIC_STATIC_SRHTD, lane);
         if (valid_row)
-            out_put8(dst, row * uint64_t(width) + uint64_t(col),
-                vec4(v[0], v[2], v[4], v[6]), vec4(v[1], v[3], v[5], v[7]));
+            out_put8(dst, row * uint64_t(width) + uint64_t(col), even, odd);
     }
 }
 #endif
@@ -90,7 +104,7 @@ void routed_combine_rht_product() {
 void routed_combine_expand() {
     packets_stage_tables();
     const uint hidden = uint(SEISMIC_DIM_H);
-#ifdef SEISMIC_BUFFER_SCRATCH_RHT_STAGED
+#if SEISMIC_STATIC_SRHT != 0 && defined(SEISMIC_BUFFER_SCRATCH_RHT_STAGED)
     const projection_prologue x = projection_plain(ROUTED_ACT, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_RHT_STAGED),
         SEISMIC_DIM_H, 1ul, hidden, 0ul);
 #else

@@ -471,6 +471,7 @@ fn readout_project_rows_parity_all_backends() {
         ("S", 32000),
         ("I", 0),
         ("WS", 0),
+        ("RHT", 0),
     ];
     assert_contract_parity::<magnitude_kernels::readout_project_rows::Entry>(
         "readout_project_rows/bf16",
@@ -998,6 +999,15 @@ fn contract_node_shape_presence_matches_native_implementation_all_entries() {
         routed_up_part,
         select_unit_segments,
         up_choice,
+        apply_static_rht,
+        gated_delta_project_impl,
+        gated_delta_splice_ab,
+        glu_rows,
+        rht_fixed_mask_word,
+        scale_inject,
+        stream_group_rms,
+        stream_mix_activate,
+        stream_mix_up_collapse,
     );
 
     let module = magnitude_kernels::module().expect("bundle decodes cleanly");
@@ -1067,6 +1077,11 @@ fn canonical_default_gaps_are_closed() {
             ("XS", 0),
             ("TR", 0),
             ("NO", 0),
+            ("DS", 0),
+            ("DR", 0),
+            ("SDS", 0),
+            ("RHT", 0),
+            ("SRHT", 0),
         ],
     )
     .expect("CUDA routed_output defaults resolve");
@@ -1088,6 +1103,8 @@ fn canonical_default_gaps_are_closed() {
             ("F", 2304),
             ("XS", 0),
             ("TR", 0),
+            ("DS", 0),
+            ("DR", 0),
         ],
     )
     .expect("CUDA routed_down wide-SM defaults resolve");
@@ -1250,10 +1267,13 @@ fn canonical_default_gaps_are_closed() {
             ("K", 8),
             ("F", 2048),
             ("GS", 0),
+            ("GR", 0),
             ("US", 0),
+            ("UR", 0),
             ("XS", 0),
             ("TR", 0),
             ("LB", 0),
+            ("RHT", 0),
         ],
     )
     .expect("CUDA routed_gate_up defaults resolve");
@@ -1287,10 +1307,13 @@ fn canonical_default_gaps_are_closed() {
             ("K", 6),
             ("F", 2304),
             ("GS", 0),
+            ("GR", 0),
             ("US", 0),
+            ("UR", 0),
             ("XS", 0),
             ("TR", 0),
             ("LB", 0),
+            ("RHT", 0),
         ],
     )
     .expect("CUDA routed_gate_up H=5120 defaults resolve");
@@ -1307,10 +1330,13 @@ fn canonical_default_gaps_are_closed() {
             ("K", 6),
             ("F", 2304),
             ("GS", 0),
+            ("GR", 0),
             ("US", 0),
+            ("UR", 0),
             ("XS", 0),
             ("TR", 0),
             ("LB", 0),
+            ("RHT", 0),
         ],
     )
     .expect("CUDA routed_gate_up H=5120 wide-SM defaults resolve");
@@ -1327,10 +1353,13 @@ fn canonical_default_gaps_are_closed() {
             ("K", 10),
             ("F", 640),
             ("GS", 0),
+            ("GR", 0),
             ("US", 0),
+            ("UR", 0),
             ("XS", 0),
             ("TR", 0),
             ("LB", 0),
+            ("RHT", 0),
         ],
     )
     .expect("CUDA routed_gate_up H=2560 defaults resolve");
@@ -1348,6 +1377,8 @@ fn canonical_default_gaps_are_closed() {
             ("F", 2304),
             ("XS", 0),
             ("TR", 0),
+            ("DS", 0),
+            ("DR", 0),
         ],
     )
     .expect("CUDA routed_down defaults resolve");
@@ -1364,7 +1395,7 @@ fn canonical_default_gaps_are_closed() {
         BackendName::Cuda,
         Some(&cuda_dev),
         &[("A", bf16), ("OW", bf16)],
-        &[("M", 512), ("D", 5120), ("SN", 4), ("IN", 20), ("Q", 8), ("W", 1024), ("OS", 0), ("OB", 0)],
+        &[("M", 512), ("D", 5120), ("SN", 4), ("IN", 20), ("Q", 8), ("W", 1024), ("OS", 0), ("OB", 0), ("RHT", 0)],
     )
     .expect("CUDA attention_output defaults resolve");
     assert_eq!(param_value(&cuda_attn_out, "SPLIT"), 2);
@@ -1422,6 +1453,8 @@ fn canonical_default_gaps_are_closed() {
             ("F", 1536),
             ("XS", 0),
             ("TR", 0),
+            ("DS", 0),
+            ("DR", 0),
         ],
     )
     .expect("Metal routed_down K=8 F=1536 defaults resolve");
@@ -1441,6 +1474,8 @@ fn canonical_default_gaps_are_closed() {
             ("F", 1536),
             ("XS", 0),
             ("TR", 0),
+            ("DS", 0),
+            ("DR", 0),
         ],
     )
     .expect("Metal routed_down K=4 F=1536 defaults resolve");
@@ -1464,6 +1499,11 @@ fn canonical_default_gaps_are_closed() {
             ("XS", 0),
             ("TR", 0),
             ("NO", 0),
+            ("DS", 0),
+            ("DR", 0),
+            ("SDS", 0),
+            ("RHT", 0),
+            ("SRHT", 0),
         ],
     )
     .expect("Metal routed_output defaults resolve");
@@ -1482,10 +1522,13 @@ fn canonical_default_gaps_are_closed() {
             ("K", 8),
             ("F", 1536),
             ("GS", 0),
+            ("GR", 0),
             ("US", 0),
+            ("UR", 0),
             ("XS", 0),
             ("TR", 0),
             ("LB", 0),
+            ("RHT", 0),
         ],
     )
     .expect("Metal routed_gate_up defaults resolve");
@@ -1511,10 +1554,13 @@ fn canonical_default_gaps_are_closed() {
             ("K", 10),
             ("F", 640),
             ("GS", 0),
+            ("GR", 0),
             ("US", 0),
+            ("UR", 0),
             ("XS", 0),
             ("TR", 0),
             ("LB", 0),
+            ("RHT", 0),
         ],
     )
     .expect("Metal M2 routed_gate_up defaults resolve");
@@ -1537,6 +1583,11 @@ fn canonical_default_gaps_are_closed() {
             ("XS", 0),
             ("TR", 0),
             ("NO", 0),
+            ("DS", 0),
+            ("DR", 0),
+            ("SDS", 0),
+            ("RHT", 0),
+            ("SRHT", 0),
         ],
     )
     .expect("Metal M2 routed_output defaults resolve");
@@ -1582,9 +1633,12 @@ fn metal_routed_decode_narrow_vs_gathered_defaults() {
                 ("F", 640),
                 ("GS", 0),
                 ("US", 0),
+                ("GR", 0),
+                ("UR", 0),
                 ("XS", 0),
                 ("TR", 0),
                 ("LB", 0),
+                ("RHT", 0),
             ],
         )
         .expect("Metal q2g64 routed_gate_up defaults resolve");
@@ -1610,6 +1664,11 @@ fn metal_routed_decode_narrow_vs_gathered_defaults() {
                 ("XS", 0),
                 ("TR", 0),
                 ("NO", 0),
+                ("DS", 0),
+                ("DR", 0),
+                ("SDS", 0),
+                ("RHT", 0),
+                ("SRHT", 0),
             ],
         )
         .expect("Metal q2g64/iq4g32s routed_output defaults resolve");
@@ -1635,9 +1694,12 @@ fn metal_routed_decode_narrow_vs_gathered_defaults() {
                     ("F", 1152),
                     ("GS", 0),
                     ("US", 0),
+                    ("GR", 0),
+                    ("UR", 0),
                     ("XS", 0),
                     ("TR", 0),
                     ("LB", 0),
+                    ("RHT", 0),
                 ],
             )
             .unwrap_or_else(|e| panic!("Metal {label} routed_gate_up defaults resolve: {e:?}"));
@@ -1657,6 +1719,8 @@ fn metal_routed_decode_narrow_vs_gathered_defaults() {
                     ("F", 1152),
                     ("XS", 0),
                     ("TR", 0),
+                    ("DS", 0),
+                    ("DR", 0),
                 ],
             )
             .unwrap_or_else(|e| panic!("Metal {label} routed_down defaults resolve: {e:?}"));
@@ -1695,10 +1759,13 @@ fn cuda_routed_gather_ksplit_defaults() {
         ("K", 8),
         ("F", 1152),
         ("GS", 0),
+        ("GR", 0),
         ("US", 0),
+        ("UR", 0),
         ("XS", 0),
         ("TR", 0),
         ("LB", 0),
+        ("RHT", 0),
     ];
     let gate_up_5090 = magnitude_kernels::routed_gate_up::Entry::contract_default_params(
         BackendName::Cuda,
@@ -1727,6 +1794,8 @@ fn cuda_routed_gather_ksplit_defaults() {
         ("F", 1152),
         ("XS", 0),
         ("TR", 0),
+        ("DS", 0),
+        ("DR", 0),
     ];
     let down_5090 = magnitude_kernels::routed_down::Entry::contract_default_params(
         BackendName::Cuda,
@@ -1759,10 +1828,13 @@ fn cuda_routed_gather_ksplit_defaults() {
             ("K", 2),
             ("F", 256),
             ("GS", 0),
+            ("GR", 0),
             ("US", 0),
+            ("UR", 0),
             ("XS", 0),
             ("TR", 0),
             ("LB", 0),
+            ("RHT", 0),
         ],
     )
     .expect("CUDA routed_gate_up small defaults resolve");
@@ -2196,7 +2268,7 @@ fn cuda_shared_row_respects_device_smem_limit() {
     );
 
     // 6. Routed gather_choice (readout_project_rows I=1) at D=40960 on RTX 5090 and D=16384 on 48k:
-    let gather_dims_40k = [("O", 1), ("V", 8192), ("D", 40960), ("S", 64), ("I", 1), ("WS", 0)];
+    let gather_dims_40k = [("O", 1), ("V", 8192), ("D", 40960), ("S", 64), ("I", 1), ("WS", 0), ("RHT", 0)];
     let gather_elems = [("A", bf16), ("OW", bf16)];
     let (l_gather, _) = inspect_launches::<magnitude_kernels::readout_project_rows::Entry>(
         &cuda_5090,
@@ -2242,9 +2314,14 @@ fn cuda_routed_experts_nvfp4g16_defaults_int8_off_on_fp4_mma_only() {
         ("E", 64),
         ("XS", 0),
         ("GS", 64),
+        ("GR", 1),
         ("US", 64),
+        ("UR", 1),
+        ("DS", 0),
+        ("DR", 0),
         ("LB", 0),
         ("CD", 1),
+        ("RHT", 0),
         ("M", 512),
         ("B", 64),
         ("T", 64),
@@ -2270,7 +2347,7 @@ fn cuda_routed_experts_nvfp4g16_defaults_int8_off_on_fp4_mma_only() {
     .expect("bundle decodes")
     .expect("CUDA implementation present");
     let on_sm120 = imp.at_device(&sm120);
-    let static_dims = [("H", 2048), ("F", 1024), ("GS", 64), ("US", 64), ("LB", 0), ("CD", 1)];
+    let static_dims = [("H", 2048), ("F", 1024), ("GS", 64), ("GR", 1), ("US", 64), ("UR", 1), ("DS", 0), ("DR", 0), ("LB", 0), ("CD", 1), ("RHT", 0)];
     let statics = static_dims
         .iter()
         .fold(seismic::NativeSpecialization::new(), |spec, &(k, v)| {
@@ -2313,6 +2390,9 @@ fn cuda_routed_experts_nvfp4g16_defaults_int8_off_on_fp4_mma_only() {
         ("E", 64),
         ("XS", 0),
         ("US", 64),
+        ("UR", 1),
+        ("DS", 0),
+        ("DR", 0),
         ("CD", 1),
         ("RHT", 0),
         ("M", 512),

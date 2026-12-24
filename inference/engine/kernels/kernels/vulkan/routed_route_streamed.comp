@@ -9,6 +9,9 @@
 #define KERNEL_W1 SEISMIC_SHARED_ROUTER
 #define KERNEL_W2 SEISMIC_SHARED_GATE
 #define KERNEL_W3 SEISMIC_SHARED_UP
+#if SEISMIC_STATIC_SRHT != 0
+#define PROJECTION_HAS_STATIC_RHT 1
+#endif
 #include "lib/core/activation.glsl"
 #include "lib/projection/projection.glsl"
 #include "lib/routed/streamed.glsl"

@@ -218,11 +218,10 @@ fn is_cpu(device: &seismic::Device) -> bool {
 }
 
 fn specialization(
-    device: &seismic::Device,
+    _device: &seismic::Device,
     statics: &[(&str, usize)],
     params: &[(&'static str, u64)],
 ) -> seismic::NativeSpecialization {
-    let statics = if is_cpu(device) { &[][..] } else { statics };
     let specialization = statics.iter().fold(
         seismic::NativeSpecialization::new(),
         |spec, (name, value)| spec.with_static(*name, *value as u64),
@@ -1460,6 +1459,7 @@ fn portable_expert_entries_match_host_reference() {
                         scale(&block.gate_scale),
                         scale(&block.up_scale),
                         ints(&[0, shape.limit_word()], &[]),
+                        ints(&[0, 0], &[]),
                     ],
                 ),
                 Expansion::Up => interpret(
@@ -2229,7 +2229,7 @@ fn native_decode_experts_match_host_reference_at_catalog_shapes() {
                                     EUW: bf16,
                                 });
                                 let gated_statics =
-                                    [expansion_statics.as_slice(), &[("LB", shape.limit_word())]].concat();
+                                    [expansion_statics.as_slice(), &[("LB", shape.limit_word()), ("RHT", 0)]].concat();
                                 let specialization =
                                     decode_specialization(device, &entry, index, &gated_statics, &mapping, int8);
                                 DecodeExpansion::Gated(declared::prepared(device, &entry, &specialization).unwrap())
@@ -2748,6 +2748,7 @@ fn glu_clamps_adversarial_sums_as_the_reference() {
                 no_scale(),
                 no_scale(),
                 ints(&[0, word], &[]),
+                ints(&[0, 0], &[]),
             ],
         );
         let portable = result(&portable, 0).into_iter().map(|value| value as f32).collect::<Vec<_>>();

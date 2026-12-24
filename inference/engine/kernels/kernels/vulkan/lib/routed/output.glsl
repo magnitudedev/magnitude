@@ -7,6 +7,9 @@
 // join is `lib/routed/output_sum.glsl`'s.
 #define KERNEL_W0 SEISMIC_EXPERT_DOWN
 #define KERNEL_W1 SEISMIC_SHARED_DOWN
+#if SEISMIC_STATIC_RHT != 0 || SEISMIC_STATIC_SRHT != 0
+#define PROJECTION_HAS_STATIC_RHT 1
+#endif
 #include "../core/activation.glsl"
 #include "routed.glsl"
 

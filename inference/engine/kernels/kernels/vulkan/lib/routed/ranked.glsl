@@ -49,14 +49,16 @@ bool selection_precedes(float value, uint candidate, float best, uint best_candi
 #if defined(SEISMIC_STATIC_E) && ((SEISMIC_STATIC_E + 31) / 32) > 32
 #error "ranked_f32 holds at most 32 experts per lane (E <= 1024)"
 #endif
-#if defined(SEISMIC_STATIC_K) && SEISMIC_STATIC_K > 16
-#error "ranked_f16 and ranked_i16 hold at most K <= 16 selected experts"
-#endif
 struct ranked_f32 {
     vec4 v0, v1, v2, v3;
     vec4 v4, v5, v6, v7;
 };
 
+ranked_f32 ranked_f32_zero() {
+    return ranked_f32(vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0));
+}
+
+#if !defined(SEISMIC_STATIC_K) || SEISMIC_STATIC_K <= 16
 struct ranked_f16 {
     vec4 v0, v1, v2, v3;
 };
@@ -65,10 +67,6 @@ struct ranked_i16 {
     ivec4 v0, v1, v2, v3;
 };
 
-ranked_f32 ranked_f32_zero() {
-    return ranked_f32(vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0));
-}
-
 ranked_f16 ranked_f16_zero() {
     return ranked_f16(vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0));
 }
@@ -76,6 +74,65 @@ ranked_f16 ranked_f16_zero() {
 ranked_i16 ranked_i16_zero() {
     return ranked_i16(ivec4(0), ivec4(0), ivec4(0), ivec4(0));
 }
+#elif SEISMIC_STATIC_K <= 32
+struct ranked_f16 {
+    vec4 v0, v1, v2, v3, v4, v5, v6, v7;
+};
+
+struct ranked_i16 {
+    ivec4 v0, v1, v2, v3, v4, v5, v6, v7;
+};
+
+ranked_f16 ranked_f16_zero() {
+    return ranked_f16(vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0));
+}
+
+ranked_i16 ranked_i16_zero() {
+    return ranked_i16(ivec4(0), ivec4(0), ivec4(0), ivec4(0), ivec4(0), ivec4(0), ivec4(0), ivec4(0));
+}
+#elif SEISMIC_STATIC_K <= 64
+struct ranked_f16 {
+    vec4 v0, v1, v2, v3, v4, v5, v6, v7;
+    vec4 v8, v9, v10, v11, v12, v13, v14, v15;
+};
+
+struct ranked_i16 {
+    ivec4 v0, v1, v2, v3, v4, v5, v6, v7;
+    ivec4 v8, v9, v10, v11, v12, v13, v14, v15;
+};
+
+ranked_f16 ranked_f16_zero() {
+    return ranked_f16(
+        vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0),
+        vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0));
+}
+
+ranked_i16 ranked_i16_zero() {
+    return ranked_i16(
+        ivec4(0), ivec4(0), ivec4(0), ivec4(0), ivec4(0), ivec4(0), ivec4(0), ivec4(0),
+        ivec4(0), ivec4(0), ivec4(0), ivec4(0), ivec4(0), ivec4(0), ivec4(0), ivec4(0));
+}
+#else
+struct ranked_f16 {
+    float v[SEISMIC_STATIC_K];
+};
+
+struct ranked_i16 {
+    int v[SEISMIC_STATIC_K];
+};
+
+ranked_f16 ranked_f16_zero() {
+    ranked_f16 r;
+    for (uint i = 0u; i < uint(SEISMIC_STATIC_K); ++i) r.v[i] = 0.0;
+    return r;
+}
+
+ranked_i16 ranked_i16_zero() {
+    ranked_i16 r;
+    for (uint i = 0u; i < uint(SEISMIC_STATIC_K); ++i) r.v[i] = 0;
+    return r;
+}
+#endif
 
 float ranked_v4_get(vec4 v, uint i) {
     return i == 0u ? v.x : (i == 1u ? v.y : (i == 2u ? v.z : v.w));
@@ -117,6 +174,7 @@ void ranked_f32_set(inout ranked_f32 a, uint i, float x) {
     }
 }
 
+#if !defined(SEISMIC_STATIC_K) || SEISMIC_STATIC_K <= 16
 float ranked_f16_get(ranked_f16 a, uint i) {
     const uint g = i >> 2u;
     const vec4 v = g == 0u ? a.v0 : (g == 1u ? a.v1 : (g == 2u ? a.v2 : a.v3));
@@ -146,6 +204,150 @@ void ranked_i16_set(inout ranked_i16 a, uint i, int x) {
     else if (g == 2u) ranked_iv4_set(a.v2, k, x);
     else ranked_iv4_set(a.v3, k, x);
 }
+#elif SEISMIC_STATIC_K <= 32
+float ranked_f16_get(ranked_f16 a, uint i) {
+    const uint g = i >> 2u;
+    const vec4 v = g < 4u
+        ? (g == 0u ? a.v0 : (g == 1u ? a.v1 : (g == 2u ? a.v2 : a.v3)))
+        : (g == 4u ? a.v4 : (g == 5u ? a.v5 : (g == 6u ? a.v6 : a.v7)));
+    return ranked_v4_get(v, i & 3u);
+}
+
+void ranked_f16_set(inout ranked_f16 a, uint i, float x) {
+    const uint g = i >> 2u;
+    const uint k = i & 3u;
+    if (g < 4u) {
+        if (g == 0u) ranked_v4_set(a.v0, k, x);
+        else if (g == 1u) ranked_v4_set(a.v1, k, x);
+        else if (g == 2u) ranked_v4_set(a.v2, k, x);
+        else ranked_v4_set(a.v3, k, x);
+    } else {
+        if (g == 4u) ranked_v4_set(a.v4, k, x);
+        else if (g == 5u) ranked_v4_set(a.v5, k, x);
+        else if (g == 6u) ranked_v4_set(a.v6, k, x);
+        else ranked_v4_set(a.v7, k, x);
+    }
+}
+
+int ranked_i16_get(ranked_i16 a, uint i) {
+    const uint g = i >> 2u;
+    const ivec4 v = g < 4u
+        ? (g == 0u ? a.v0 : (g == 1u ? a.v1 : (g == 2u ? a.v2 : a.v3)))
+        : (g == 4u ? a.v4 : (g == 5u ? a.v5 : (g == 6u ? a.v6 : a.v7)));
+    return ranked_iv4_get(v, i & 3u);
+}
+
+void ranked_i16_set(inout ranked_i16 a, uint i, int x) {
+    const uint g = i >> 2u;
+    const uint k = i & 3u;
+    if (g < 4u) {
+        if (g == 0u) ranked_iv4_set(a.v0, k, x);
+        else if (g == 1u) ranked_iv4_set(a.v1, k, x);
+        else if (g == 2u) ranked_iv4_set(a.v2, k, x);
+        else ranked_iv4_set(a.v3, k, x);
+    } else {
+        if (g == 4u) ranked_iv4_set(a.v4, k, x);
+        else if (g == 5u) ranked_iv4_set(a.v5, k, x);
+        else if (g == 6u) ranked_iv4_set(a.v6, k, x);
+        else ranked_iv4_set(a.v7, k, x);
+    }
+}
+#elif SEISMIC_STATIC_K <= 64
+float ranked_f16_get(ranked_f16 a, uint i) {
+    const uint g = i >> 2u;
+    vec4 v;
+    if (g < 8u) {
+        v = g < 4u
+            ? (g == 0u ? a.v0 : (g == 1u ? a.v1 : (g == 2u ? a.v2 : a.v3)))
+            : (g == 4u ? a.v4 : (g == 5u ? a.v5 : (g == 6u ? a.v6 : a.v7)));
+    } else {
+        v = g < 12u
+            ? (g == 8u ? a.v8 : (g == 9u ? a.v9 : (g == 10u ? a.v10 : a.v11)))
+            : (g == 12u ? a.v12 : (g == 13u ? a.v13 : (g == 14u ? a.v14 : a.v15)));
+    }
+    return ranked_v4_get(v, i & 3u);
+}
+
+void ranked_f16_set(inout ranked_f16 a, uint i, float x) {
+    const uint g = i >> 2u;
+    const uint k = i & 3u;
+    if (g < 8u) {
+        if (g < 4u) {
+            if (g == 0u) ranked_v4_set(a.v0, k, x);
+            else if (g == 1u) ranked_v4_set(a.v1, k, x);
+            else if (g == 2u) ranked_v4_set(a.v2, k, x);
+            else ranked_v4_set(a.v3, k, x);
+        } else {
+            if (g == 4u) ranked_v4_set(a.v4, k, x);
+            else if (g == 5u) ranked_v4_set(a.v5, k, x);
+            else if (g == 6u) ranked_v4_set(a.v6, k, x);
+            else ranked_v4_set(a.v7, k, x);
+        }
+    } else {
+        if (g < 12u) {
+            if (g == 8u) ranked_v4_set(a.v8, k, x);
+            else if (g == 9u) ranked_v4_set(a.v9, k, x);
+            else if (g == 10u) ranked_v4_set(a.v10, k, x);
+            else ranked_v4_set(a.v11, k, x);
+        } else {
+            if (g == 12u) ranked_v4_set(a.v12, k, x);
+            else if (g == 13u) ranked_v4_set(a.v13, k, x);
+            else if (g == 14u) ranked_v4_set(a.v14, k, x);
+            else ranked_v4_set(a.v15, k, x);
+        }
+    }
+}
+
+int ranked_i16_get(ranked_i16 a, uint i) {
+    const uint g = i >> 2u;
+    ivec4 v;
+    if (g < 8u) {
+        v = g < 4u
+            ? (g == 0u ? a.v0 : (g == 1u ? a.v1 : (g == 2u ? a.v2 : a.v3)))
+            : (g == 4u ? a.v4 : (g == 5u ? a.v5 : (g == 6u ? a.v6 : a.v7)));
+    } else {
+        v = g < 12u
+            ? (g == 8u ? a.v8 : (g == 9u ? a.v9 : (g == 10u ? a.v10 : a.v11)))
+            : (g == 12u ? a.v12 : (g == 13u ? a.v13 : (g == 14u ? a.v14 : a.v15)));
+    }
+    return ranked_iv4_get(v, i & 3u);
+}
+
+void ranked_i16_set(inout ranked_i16 a, uint i, int x) {
+    const uint g = i >> 2u;
+    const uint k = i & 3u;
+    if (g < 8u) {
+        if (g < 4u) {
+            if (g == 0u) ranked_iv4_set(a.v0, k, x);
+            else if (g == 1u) ranked_iv4_set(a.v1, k, x);
+            else if (g == 2u) ranked_iv4_set(a.v2, k, x);
+            else ranked_iv4_set(a.v3, k, x);
+        } else {
+            if (g == 4u) ranked_iv4_set(a.v4, k, x);
+            else if (g == 5u) ranked_iv4_set(a.v5, k, x);
+            else if (g == 6u) ranked_iv4_set(a.v6, k, x);
+            else ranked_iv4_set(a.v7, k, x);
+        }
+    } else {
+        if (g < 12u) {
+            if (g == 8u) ranked_iv4_set(a.v8, k, x);
+            else if (g == 9u) ranked_iv4_set(a.v9, k, x);
+            else if (g == 10u) ranked_iv4_set(a.v10, k, x);
+            else ranked_iv4_set(a.v11, k, x);
+        } else {
+            if (g == 12u) ranked_iv4_set(a.v12, k, x);
+            else if (g == 13u) ranked_iv4_set(a.v13, k, x);
+            else if (g == 14u) ranked_iv4_set(a.v14, k, x);
+            else ranked_iv4_set(a.v15, k, x);
+        }
+    }
+}
+#else
+float ranked_f16_get(ranked_f16 a, uint i) { return a.v[i]; }
+void ranked_f16_set(inout ranked_f16 a, uint i, float x) { a.v[i] = x; }
+int ranked_i16_get(ranked_i16 a, uint i) { return a.v[i]; }
+void ranked_i16_set(inout ranked_i16 a, uint i, int x) { a.v[i] = x; }
+#endif
 
 #define ROUTE_RANK_AT_INLINE(LOGITS_BASE, ROW, CHOSEN, WINNERS) \
     do { \

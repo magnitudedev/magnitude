@@ -13,6 +13,9 @@
 #define KERNEL_W1 SEISMIC_INJECT_WEIGHT
 // The projection's decoding launches stage their weights' tables (`packets.glsl`).
 #define PACKETS_CONFIG_STAGED_TABLES 1
+#if SEISMIC_STATIC_RHT != 0
+#define PROJECTION_HAS_STATIC_RHT 1
+#endif
 #include "lib/core/activation.glsl"
 #if SEISMIC_STATIC_DS != 0 || SEISMIC_STATIC_IS != 0
 #define PROJECTION_SCALED
