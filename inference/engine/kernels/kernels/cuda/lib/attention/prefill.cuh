@@ -431,11 +431,9 @@ struct Selection {
     int block_rows;
     u32 capacity;
 
-    // Whether row `token` reads key `key` of span `index` (whose bounds
-    // begin at `lo`): the bit of the key's block (a block past the bitmap is
-    // not read).
-    __device__ __forceinline__ bool reads(long long token, int index, int spans, int key, int lo) const {
-        const int ordinal = bases[token * (spans + 1) + index] + key - lo;
+    // Whether row `token` reads the key at ordinal `ordinal` of its key order:
+    // the bit of the key's block (a block past the bitmap is not read).
+    __device__ __forceinline__ bool reads(long long token, int ordinal) const {
         const u32 block = static_cast<u32>(ordinal) / static_cast<u32>(block_rows);
         return block / 32 < words && ((bitmap[token * words + block / 32] >> (block % 32)) & 1u) != 0u;
     }
@@ -1961,8 +1959,21 @@ __device__ __forceinline__ void attend(const Inputs &in, const History &history,
     float denominator[2];
     int cached_span = -1;
     Span interval_a{0, 0}, interval_b{0, 0};
-    // The rows' raw span bounds and key ordinals, for a WorkList mask.
-    Span raw_a{0, 0}, raw_b{0, 0};
+    // A WorkList tile's masks: bit k is set when the row reads the tile's key k,
+    // tested by lane k once for each token of the warp's rows; a tile no row of
+    // the warp reads takes no products.
+    struct TokenKeys {
+        Span keys{0, 0};
+        int ordinal = 0;
+    };
+    constexpr int WARP_TOKENS = H_TILE % 16 == 0 ? 1 : 16 % H_TILE == 0 ? 16 / H_TILE : 15 / H_TILE + 2;
+    const int warp_tile = row_block * 16 / H_TILE;
+    const int token_a_index = (row_block * 16 + g) / H_TILE - warp_tile;
+    const int token_b_index = (row_block * 16 + g + 8) / H_TILE - warp_tile;
+    TokenKeys token_keys[WARP_TOKENS];
+    int token_span = -1;
+    u32 mask_a = 0, mask_b = 0;
+    bool read = true;
     // A key tile's scores, accumulated over its pieces.
     float s[KEYS / 8][4];
     // Split scores: this warp's column, the key piece and first 16-column step
@@ -1976,6 +1987,40 @@ __device__ __forceinline__ void attend(const Inputs &in, const History &history,
     // columns; after the tile's last piece, the score exchange, the softmax
     // and O += P V.
     auto absorb_unit = [&](const Step &current, int piece, const u8 *k_base, const u8 *v_base) {
+        if constexpr (!Rows::POSITIONS) {
+            if (listing && piece == 0) {
+                read = computes;
+                if (computes && !is_picks(current)) {
+                    if (current.span != token_span) {
+                        token_span = current.span;
+#pragma unroll
+                        for (int i = 0; i < WARP_TOKENS; ++i) {
+                            const long long token = first_token + warp_tile + i;
+                            token_keys[i] = TokenKeys{};
+                            if (warp_tile + i < TILE_QT && token < rows_total) {
+                                const Span keys = span(in, token, current.span, spans);
+                                token_keys[i] = TokenKeys{
+                                    keys, selection.bases[token * (spans + 1) + current.span] - keys.lo};
+                            }
+                        }
+                    }
+                    const int key = current.first + lane;
+                    u32 mask = 0;
+#pragma unroll
+                    for (int i = 0; i < WARP_TOKENS; ++i) {
+                        const TokenKeys &row = token_keys[i];
+                        const u32 votes = __ballot_sync(
+                            0xffffffffu, lane < KEYS && key >= row.keys.lo && key < row.keys.hi &&
+                                             selection.reads(first_token + warp_tile + i, row.ordinal + key));
+                        mask |= votes;
+                        if (i == token_a_index) mask_a = votes;
+                        if (i == token_b_index) mask_b = votes;
+                    }
+                    read = mask != 0u;
+                }
+            }
+            if (listing && !read) return;
+        }
         if (piece == 0) {
 #pragma unroll
             for (int n = 0; n < KEYS / 8; ++n) s[n][0] = s[n][1] = s[n][2] = s[n][3] = 0.0f;
@@ -2041,7 +2086,7 @@ __device__ __forceinline__ void attend(const Inputs &in, const History &history,
         if constexpr (Rows::POSITIONS) {
             full = !picks && current.first >= plan->full_start && current.first + KEYS <= plan->full_end;
         } else {
-            if (current.span != cached_span) {
+            if ((!listing || picks) && current.span != cached_span) {
                 cached_span = current.span;
                 // A row reads its own token's picks, each masked by its pick.
                 auto interval = [&](bool valid, long long token) {
@@ -2051,8 +2096,6 @@ __device__ __forceinline__ void attend(const Inputs &in, const History &history,
                 };
                 interval_a = interval(valid_a, token_a);
                 interval_b = interval(valid_b, token_b);
-                raw_a = interval_a;
-                raw_b = interval_b;
             }
             full = !listing && current.first >= table[current.span * 4 + 2] &&
                    current.first + KEYS <= table[current.span * 4 + 3];
@@ -2107,15 +2150,13 @@ __device__ __forceinline__ void attend(const Inputs &in, const History &history,
                         } else if (key < (e < 2 ? start_a : start_b) || key >= (e < 2 ? end_a : end_b)) {
                             s[n][e] = NEG_INF;
                         }
+                    } else if (listing && !picks) {
+                        if ((((e < 2 ? mask_a : mask_b) >> (8 * n + 2 * t + (e & 1))) & 1u) == 0u) s[n][e] = NEG_INF;
                     } else {
                         const Span &interval = e < 2 ? interval_a : interval_b;
                         if (key < interval.lo || key >= interval.hi) {
                             s[n][e] = NEG_INF;
                         } else if (picks && pick_row(key) < 0) {
-                            s[n][e] = NEG_INF;
-                        } else if (listing &&
-                                   !selection.reads(e < 2 ? token_a : token_b, current.span, spans, key,
-                                                    (e < 2 ? raw_a : raw_b).lo)) {
                             s[n][e] = NEG_INF;
                         }
                     }

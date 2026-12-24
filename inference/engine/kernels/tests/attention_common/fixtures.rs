@@ -407,6 +407,22 @@ fn no_selection(device: &Device, rows: usize) -> Tensor {
     Tensor::from_host(&seismic::Charges::tally(device), Element::u32(), &[rows as u64, 0], &[]).unwrap()
 }
 
+#[allow(dead_code)]
+fn bitmap(rows: usize, words: usize, density: f32, seed: u64) -> Vec<u32> {
+    let mut noise = Noise(seed);
+    (0..rows * words)
+        .map(|_| (0..32).filter(|_| noise.next() < 2.0 * density - 1.0).fold(0u32, |word, bit| word | 1 << bit))
+        .collect()
+}
+
+#[allow(dead_code)]
+fn reads(bits: &[u32], words: usize, block_rows: usize) -> impl Fn(usize, usize) -> bool + '_ {
+    move |row, ordinal| {
+        let block = ordinal / block_rows;
+        block / 32 < words && bits[row * words + block / 32] >> (block % 32) & 1 != 0
+    }
+}
+
 /// A prefill's WorkList block keys `keys` (`BR`), carried by the extent of
 /// an empty table: 1 for a read of every visible row.
 #[allow(dead_code)]
