@@ -3176,6 +3176,14 @@ pub struct DraftController {
     /// from `pure_verify(1)`), and Pass 2 pipelines behind Pass 1 to measure
     /// true steady-state `V(1)`.
     plain_probe_followup: bool,
+    /// Net realized decode time saved (`tokens * plain_s - round_s`) by a
+    /// winning neural look from plain decode (`fastest == 0`, `kept == 0`).
+    /// While positive, the look continues drafting without paying a
+    /// `Switch::Leave` + `Switch::Enter` round-trip so rising acceptance
+    /// (mid-request or on a new prompt) updates `DepthMeans` and hands off to
+    /// normal drafting (`fastest > 0`); losing rounds drain it back to zero,
+    /// guaranteeing zero net latency loss against plain decode.
+    look_surplus_seconds: f64,
 }
 
 impl DraftController {
@@ -3251,6 +3259,7 @@ impl DraftController {
             last_round_was_cover_plain: false,
             last_round_was_plain_probe: false,
             plain_probe_followup: false,
+            look_surplus_seconds: 0.0,
         }
     }
 
@@ -4597,7 +4606,18 @@ impl DraftController {
             .max(singleton_cand.map_or(0.0, |cand| cand.gain));
         let pld_gain = pld_entry_probe.as_ref().map_or(0.0, |(_, gain, _)| *gain);
         let total_gain = look_gain.max(pld_gain).min(1.0);
-        if total_gain > 0.0 {
+        let surplus_continues = kept == 0
+            && self.look_surplus_seconds > 0.0
+            && !singleton_cand.is_some_and(|cand| state.look_seconds >= cand.modeled_loss)
+            && look.is_some_and(|(generated, _, _)| {
+                let (v, _) = self.verified(&right, &costs, generated, limit);
+                let max_loss = (costs.round(generated, v) - costs.verify(self.sequences.max(1))).max(0.0);
+                self.look_surplus_seconds >= max_loss
+            });
+        if !surplus_continues && kept == 0 {
+            self.look_surplus_seconds = 0.0;
+        }
+        if total_gain > 0.0 && !surplus_continues {
             let total_budget = LOOK_SHARE * total_gain * incumbent_round_s;
             let weight_sum = look_gain + pld_gain;
             if look_gain > 0.0 {
@@ -4624,7 +4644,9 @@ impl DraftController {
             match look {
                 Some((generated, _, lost)) => {
                     self.run_look = false;
-                    if singleton_cand.is_some() {
+                    if surplus_continues {
+                        generated
+                    } else if singleton_cand.is_some() {
                         // Reserve the shared `look_seconds` balance while saving
                         // for a viable singleton confirmation probe so cheaper
                         // generic looks cannot repeatedly drain it; free looks
@@ -5187,6 +5209,44 @@ impl DraftController {
                         && plan.verify < look_v
                         && !target_proven)
                         .then_some(look_v)
+                })
+                .or_else(|| {
+                    if !self.choice.look
+                        || plan.verify >= look_v
+                        || costs.verify_prior.is_some()
+                        || right.get(plan.verify).copied().unwrap_or(0.0) > 0.0
+                    {
+                        return None;
+                    }
+                    let base_v = costs.verify(self.sequences * (1 + plan.verify));
+                    if !(base_v.is_finite() && base_v > 0.0) {
+                        return None;
+                    }
+                    let ceiling = if self.kept.is_some_and(|(k, _)| k == 0) {
+                        base_v * 1.15
+                    } else {
+                        base_v * 1.05
+                    };
+                    let base_rows = self.sequences * (1 + plan.verify);
+                    let ratio = ceiling / base_v;
+                    self.verify_widths(look_v, costs.is_streamed()).into_iter()
+                        .filter(|&v| {
+                            if v <= plan.verify {
+                                return false;
+                            }
+                            let rows = self.sequences * (1 + v);
+                            if costs.has_proven_live_verify(rows) {
+                                costs.verify(rows) <= ceiling
+                            } else if let (Some(p_base), Some(p_v)) = (
+                                costs.launch_price_verify_seconds(base_rows),
+                                costs.launch_price_verify_seconds(rows),
+                            ) {
+                                p_v <= p_base * ratio && costs.verify(rows) <= ceiling
+                            } else {
+                                false
+                            }
+                        })
+                        .max()
                 });
             if let Some(probe_v) = probe_v {
                 plan = DecodePassScorer::seal_unchained_plan_on_widths(
@@ -5335,6 +5395,33 @@ impl DraftController {
                 round_tps
             };
         }
+        if self.last_round_was_neural && self.choice.look && self.kept.is_some_and(|(k, _)| k == 0) {
+            let costs = self.costs(&state);
+            let plain_s = costs.verify(self.sequences.max(1));
+            let draft_s = if self.last_round_draft_seconds > 0.0 {
+                self.last_round_draft_seconds
+            } else {
+                costs.draft(self.choice.generated)
+            };
+            let target_s = if self.last_round_target_seconds > 0.0 {
+                self.last_round_target_seconds
+            } else {
+                costs.verify(self.sequences.max(1) * (1 + self.choice.verified))
+            };
+            let round_s = draft_s + target_s;
+            if plain_s.is_finite()
+                && plain_s > 0.0
+                && round_s.is_finite()
+                && round_s > 0.0
+                && !tokens.is_empty()
+            {
+                let delta = tokens.len() as f64 * plain_s - round_s;
+                self.look_surplus_seconds =
+                    (self.look_surplus_seconds + delta).clamp(0.0, 2.0 * round_s);
+            }
+        } else if self.kept.is_some_and(|(k, _)| k > 0) {
+            self.look_surplus_seconds = 0.0;
+        }
         state.depths = self
             .depths
             .iter()
@@ -5410,7 +5497,7 @@ impl DraftController {
                 self.sequences,
                 self.after_drafting,
             );
-            let switch = costs.switching(drafting);
+            let switch = (!self.last_round_was_pld).then(|| costs.switching(drafting)).flatten();
             let switch_cost = switch.and_then(|s| costs.switch(s));
             let steady = if launch == TimedLaunch::Target {
                 costs.steady(generated_for_steady, size)
@@ -5468,7 +5555,9 @@ impl DraftController {
                 None => DrafterTiming::Recorded,
             };
             if let (Some(took), Some(paid)) = (took, paid_enter(Switch::Enter)) {
-                let draft_s = (took - paid).max(0.0);
+                let draft_s = (took - paid)
+                    .max(0.0)
+                    .min(seconds.unwrap_or(f64::INFINITY));
                 self.last_round_draft_seconds = draft_s;
                 self.summary.draft_seconds += draft_s;
                 self.summary.draft_samples += 1;
@@ -5479,7 +5568,9 @@ impl DraftController {
             return;
         }
         let drafter = std::mem::take(&mut self.timing.drafter);
-        self.after_drafting = Some(drafting);
+        if !self.last_round_was_pld {
+            self.after_drafting = Some(drafting);
+        }
         // A launch that recorded its graph measured that, not itself.
         let Some(took) = took else {
             Self::settle_sealed_mismatch(&mut self.singleton_probe, &mut load);

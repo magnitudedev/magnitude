@@ -7753,3 +7753,89 @@ fn transient_upward_outlier_preserves_median_and_sustained_contention_clears_dri
         "partial recovery 30ms -> 28ms must not resurrect stale cold->warm drifted_down flag"
     );
 }
+
+#[test]
+fn pld_from_plain_never_poisons_switch_enter_or_after_drafting() {
+    let load = Arc::new(DraftLoad::default());
+    let ctx = 1024usize;
+    let settled_us = |us: u64| Some(LaunchDuration::settled(Duration::from_micros(us)));
+    let mut ctrl = DraftController::new(15, Arc::clone(&load));
+
+    // Seed steady-state plain (3.0 ms), draft(7) (1.3 ms), and verify(16) (6.0 ms).
+    {
+        let mut state = load.lock();
+        let target = state
+            .target_costs
+            .entry((TargetRegimeId(None), ctx, 1))
+            .or_default();
+        target.insert_pure(1, super::Durations::settled(&[(1, 0.003), (2, 0.003), (3, 0.003)]));
+        target.insert_pure(16, super::Durations::settled(&[(1, 0.006), (2, 0.006), (3, 0.006)]));
+        let drafts = state
+            .draft_costs
+            .entry((DraftRegimeId(None), ctx, 1))
+            .or_default();
+        drafts.insert(7, super::Durations::settled(&[(1, 0.0013), (2, 0.0013), (3, 0.0013)]));
+    }
+
+    // Put controller into plain decode (`after_drafting == Some(false)`).
+    ctrl.after_drafting = Some(false);
+    ctrl.chosen = Some(false);
+
+    // Run a zero-cost PLD round from plain decode whose 16-row verify takes 9.5 ms
+    // (+3.5 ms over steady verify(16)). It must NOT record Switch::Enter or flip
+    // `after_drafting` to `Some(true)`.
+    let dec = ctrl.generate_with_pld(15, ctx, true, 15);
+    assert!(matches!(dec, super::DraftDecision::Pld { .. }), "got {dec:?}");
+    let block: Vec<TokenId> = (10..25).map(TokenId).collect();
+    ctrl.drafted_pld(&block);
+    ctrl.timed(TimedLaunch::Target, settled_us(9_500), 1, 16);
+    ctrl.committed(&[TokenId(10), TokenId(99)]);
+
+    let state = load.lock();
+    let measured_target = &state.target_costs[&(TargetRegimeId(None), ctx, 1)];
+    assert!(
+        !measured_target.enter.measured(),
+        "plain -> PLD must never record Switch::Enter: {:?}",
+        measured_target.enter
+    );
+    assert_eq!(
+        ctrl.after_drafting,
+        Some(false),
+        "plain -> PLD must keep after_drafting == Some(false)"
+    );
+}
+
+#[test]
+fn switch_enter_catchup_never_inflates_steady_draft_costs() {
+    let load = Arc::new(DraftLoad::default());
+    let ctx = 2048usize;
+    let settled_us = |us: u64| Some(LaunchDuration::settled(Duration::from_micros(us)));
+    let mut ctrl = DraftController::new(7, Arc::clone(&load));
+
+    // Seed a small prior Switch::Enter (0.3 ms) at a smaller context class.
+    {
+        let mut state = load.lock();
+        let target = state
+            .target_costs
+            .entry((TargetRegimeId(None), 1024, 1))
+            .or_default();
+        target.enter = super::Durations::settled(&[(1, 0.0003), (2, 0.0003), (3, 0.0003)]);
+    }
+
+    // Enter neural drafting from plain after a long plain streak: Entry catch-up
+    // takes 5.0 ms while the actual Draft launch takes 1.15 ms. Steady-state
+    // draft_costs must remain bounded by the raw Draft duration (1.15 ms).
+    ctrl.after_drafting = Some(false);
+    let g = ctrl.generate(7, ctx, true);
+    assert!(g > 0);
+    ctrl.timed(TimedLaunch::Entry, settled_us(5_000), 1, 60);
+    ctrl.timed(TimedLaunch::Draft, settled_us(1_150), 1, g + 1);
+
+    let state = load.lock();
+    let dg = state.draft_costs[&(DraftRegimeId(None), ctx, 1)][&g].cost();
+    assert!(
+        dg <= 0.00115 + 1e-6,
+        "Entry catch-up residual must never inflate draft_costs[{g}] above raw Draft launch: got {:.4} ms",
+        dg * 1000.0
+    );
+}
