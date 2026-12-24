@@ -6178,6 +6178,7 @@ async fn a_found_lm_studio_model_whose_repository_names_the_catalog_targets_pare
 /// used only the lineage its header declares, and the Hub's answer had not replaced it. Its
 /// repository's lineage and the catalog's upstream, once read, are on this computer, so with the
 /// Hub unreachable that answer already chooses the catalog drafter.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_models_repository_lineage_already_read_chooses_the_catalog_drafter_while_the_hub_is_unreachable()
  {
@@ -6234,6 +6235,7 @@ async fn a_models_repository_lineage_already_read_chooses_the_catalog_drafter_wh
 /// from what is on this computer, never the catalog drafter that isn't here: with the Hub out of
 /// reach, the repository's drafters already downloaded are listed by their Hub reference, so the
 /// model serves with the drafter it was downloaded with and none is shown missing.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn an_added_models_drafter_downloaded_from_its_repository_serves_while_the_hub_is_unreachable()
  {

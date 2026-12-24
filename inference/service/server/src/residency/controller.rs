@@ -1689,6 +1689,7 @@ impl EngineResidency {
         self.progress(&load_instance, ModelLoadStage::Preparing, Some(&plan));
         let preparation = self.preparations.load(preparation_key, plan.device.clone());
         let driver = self.clone();
+        let runtime = tokio::runtime::Handle::current();
         magnitude_service_utils::blocking::run(move || {
             let progression = RefCell::new(LoadProgression::default());
             let notifier = driver.client.notifier();
@@ -1735,7 +1736,19 @@ impl EngineResidency {
                         .connect(manifest.clone(), unprepared, &report)
                         .map_err(|(_, error)| error)
                 },
-                || spawn().map(SpawnedWorker::into_process),
+                || {
+                    let quiet = runtime.block_on(driver.environment.device.quiet_for_tuning());
+                    let process = spawn()?.into_process();
+                    let retire = process.retire;
+                    Ok(magnitude_engine::worker::WorkerProcess {
+                        transport: process.transport,
+                        retire: move |report| {
+                            let outcome = retire(report);
+                            drop(quiet);
+                            outcome
+                        },
+                    })
+                },
                 |progress: LoadProgress| {
                     preparation.borrow_mut().report(progress.clone());
                     report(progress);

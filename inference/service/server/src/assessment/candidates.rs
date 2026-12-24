@@ -2046,7 +2046,7 @@ impl ManagedModelCandidates {
             if let Some(cached) = self.read_cached_assessment(&evidence).await {
                 return Ok(cached);
             }
-            let _share = self.host.share().await;
+            let _share = self.host.share(priority).await;
             let (prepared, fallback_context) = self
                 .prepare_material_cancellable(
                     environment,

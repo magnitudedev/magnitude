@@ -749,11 +749,16 @@ impl HostDevice {
         self.settled.subscribe()
     }
 
-    /// A share of the device for one attempt, where it is the host's cores, once no job holds
-    /// it.
-    async fn share(&self) -> Option<DeviceShare> {
+    /// A share of the device for one attempt, where it is the host's cores: waits for any
+    /// measurement job or interactive `Prepare` tuning hold, and for background attempts also
+    /// yields while residency is loading or actively serving (resuming once vacant or genuinely
+    /// idle).
+    async fn share(&self, priority: AssessmentPriority) -> Option<DeviceShare> {
         match &self.device {
-            Some(device) => Some(device.share_after_measurement().await),
+            Some(device) => Some(match priority {
+                AssessmentPriority::Interactive => device.share_after_measurement().await,
+                _ => device.share_for_background_host().await,
+            }),
             None => None,
         }
     }
@@ -1201,7 +1206,7 @@ impl ManagedModelAssessments {
         item: AssessmentWork,
         priority: AssessmentPriority,
     ) -> Option<AssessmentOutcome> {
-        let _share = self.host.share().await;
+        let _share = self.host.share(priority).await;
         let key = item.key.clone();
         Some(
             tokio::time::timeout(
@@ -1631,13 +1636,17 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn attempts_share_the_host_cores_with_the_measurement_job() {
         let device = DeviceLock::default();
-        let share = HostDevice::new(&device, true).share().await;
+        let share = HostDevice::new(&device, true)
+            .share(AssessmentPriority::BackgroundCatalog)
+            .await;
         assert!(share.is_some());
         assert!(device.try_job().is_none());
         drop(share);
         let mut job = device.try_job().unwrap();
         let host = HostDevice::new(&device, true);
-        let waiting = tokio::spawn(async move { host.share().await.is_some() });
+        let waiting = tokio::spawn(async move {
+            host.share(AssessmentPriority::BackgroundCatalog).await.is_some()
+        });
         tokio::select! {
             () = job.preempted() => panic!("an attempt preempted the job"),
             () = tokio::time::sleep(std::time::Duration::from_secs(60)) => {}
@@ -1645,7 +1654,12 @@ mod tests {
         assert!(!waiting.is_finished());
         drop(job);
         assert!(waiting.await.unwrap());
-        assert!(HostDevice::new(&device, false).share().await.is_none());
+        assert!(
+            HostDevice::new(&device, false)
+                .share(AssessmentPriority::BackgroundCatalog)
+                .await
+                .is_none()
+        );
         assert!(device.try_job().is_some());
     }
 

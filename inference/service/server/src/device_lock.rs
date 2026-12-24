@@ -146,6 +146,13 @@ impl Quiet {
 #[derive(Clone, Default)]
 struct Sharing {
     shares: usize,
+    /// Shares held by background host-CPU work ([`DeviceLock::share_after_measurement`]), which
+    /// yield to interactive kernel tuning ([`DeviceLock::quiet_for_tuning`]) so CPU autotuning
+    /// never times kernels beside concurrent catalog assessments.
+    host_shares: usize,
+    /// Interactive kernel-tuning holds ([`DeviceLock::quiet_for_tuning`]): while non-zero,
+    /// `share_after_measurement` waits rather than starting new host-CPU work.
+    tuning: usize,
     /// Shares currently waiting to preempt a job ([`DeviceLock::share`]): while non-zero, no job
     /// starts and any running job's [`Preemption::preempted`] resolves.
     wanted_shares: usize,
@@ -207,15 +214,37 @@ pub struct DeviceShare {
     guard: Option<OwnedRwLockReadGuard<()>>,
     released: Arc<watch::Sender<u64>>,
     sharing: Arc<watch::Sender<Sharing>>,
+    /// Whether this share belongs to background host-CPU work
+    /// ([`DeviceLock::share_after_measurement`]).
+    host: bool,
 }
 
 impl Drop for DeviceShare {
     /// Release the share, then wake a waiting job: its next try sees the device released.
     fn drop(&mut self) {
-        self.sharing.send_modify(|sharing| sharing.shares -= 1);
+        self.sharing.send_modify(|sharing| {
+            sharing.shares -= 1;
+            if self.host {
+                sharing.host_shares -= 1;
+            }
+        });
         drop(self.guard.take());
         self.released
             .send_modify(|released| *released = released.wrapping_add(1));
+    }
+}
+
+/// Hold keeping background host-CPU assessments ([`DeviceLock::share_after_measurement`]) off the
+/// device while an interactive `Prepare` worker times kernels on it.
+pub struct TuningQuiet {
+    sharing: Arc<watch::Sender<Sharing>>,
+}
+
+impl Drop for TuningQuiet {
+    fn drop(&mut self) {
+        self.sharing.send_modify(|sharing| {
+            sharing.tuning -= 1;
+        });
     }
 }
 
@@ -478,7 +507,7 @@ impl DeviceLock {
     /// Share the device, without waiting: `None` while a job holds it.
     pub fn try_share(&self) -> Option<DeviceShare> {
         let guard = Arc::clone(&self.lock).try_read_owned().ok()?;
-        self.share_of(guard)
+        self.share_of(guard, false)
     }
 
     /// Share the device, preempting a job that holds it: the job's owner kills it and releases
@@ -488,32 +517,134 @@ impl DeviceLock {
             return share;
         }
         let _waiter = ShareWaiter::new(Arc::clone(&self.sharing));
-        self.share_after_measurement().await
+        self.acquire_share(false).await
     }
 
-    /// Share the device once no measurement job holds it, without preempting one: for work that
-    /// would rather wait for a job, bounded by its hang deadline, than end it.
+    /// Share the device for interactive host-CPU work once no measurement job or interactive
+    /// kernel-tuning `Prepare` holds it, without preempting either.
     pub async fn share_after_measurement(&self) -> DeviceShare {
+        self.acquire_share(true).await
+    }
+
+    /// Share the device for background host-CPU work once no measurement job or interactive
+    /// kernel-tuning `Prepare` holds it, and residency is either vacant or its resident model has
+    /// been idle for at least [`QUIET_FLOOR`]. Keeps background catalog work from stealing CPU
+    /// cores during model loading, kernel tuning, or active multi-turn serving, while resuming
+    /// promptly once idle or vacant.
+    pub async fn share_for_background_host(&self) -> DeviceShare {
         let mut sharing = self.sharing.subscribe();
         loop {
+            let wait_until = {
+                let state = sharing.borrow_and_update();
+                let residency_shares = state.shares.saturating_sub(state.host_shares);
+                if !state.job && state.tuning == 0 {
+                    if residency_shares == 0 {
+                        Ok(())
+                    } else if let (Some(_), Some(since)) = (&state.idle, state.idle_since) {
+                        let ready_at = since + QUIET_FLOOR;
+                        if ready_at <= Instant::now() {
+                            Ok(())
+                        } else {
+                            Err(Some(ready_at))
+                        }
+                    } else {
+                        Err(None)
+                    }
+                } else {
+                    Err(None)
+                }
+            };
+            if wait_until.is_ok() {
+                let guard = Arc::clone(&self.lock).read_owned().await;
+                let now = Instant::now();
+                let mut shared = false;
+                self.sharing.send_if_modified(|state| {
+                    let residency_shares = state.shares.saturating_sub(state.host_shares);
+                    let quiet = residency_shares == 0
+                        || state
+                            .idle
+                            .as_ref()
+                            .zip(state.idle_since)
+                            .is_some_and(|(_, since)| since + QUIET_FLOOR <= now);
+                    shared = !state.job && state.tuning == 0 && quiet;
+                    if shared {
+                        state.shares += 1;
+                        state.host_shares += 1;
+                    }
+                    shared
+                });
+                if shared {
+                    return DeviceShare {
+                        guard: Some(guard),
+                        released: Arc::clone(&self.released),
+                        sharing: Arc::clone(&self.sharing),
+                        host: true,
+                    };
+                }
+                continue;
+            }
+            let deadline = wait_until.unwrap_err();
+            tokio::select! {
+                () = changed(&mut sharing) => {}
+                () = async {
+                    match deadline {
+                        Some(at) => tokio::time::sleep_until(at).await,
+                        None => std::future::pending().await,
+                    }
+                } => {}
+            }
+        }
+    }
+
+    /// Hold background host-CPU work ([`Self::share_after_measurement`]) off the device while an
+    /// interactive `Prepare` worker times kernels on it, waiting for any in-flight host shares
+    /// to finish first. Residency shares ([`Self::share`], [`Self::try_share`]) are unaffected,
+    /// and on GPU devices (where `HostDevice` does not share this lock) `host_shares` is zero so
+    /// this returns immediately.
+    pub async fn quiet_for_tuning(&self) -> TuningQuiet {
+        self.sharing.send_modify(|sharing| {
+            sharing.tuning += 1;
+        });
+        let guard = TuningQuiet {
+            sharing: Arc::clone(&self.sharing),
+        };
+        let mut sharing = self.sharing.subscribe();
+        let _ = sharing.wait_for(|sharing| sharing.host_shares == 0).await;
+        guard
+    }
+
+    async fn acquire_share(&self, host: bool) -> DeviceShare {
+        let mut sharing = self.sharing.subscribe();
+        loop {
+            if host && sharing.borrow().tuning > 0 {
+                let _ = sharing
+                    .wait_for(|sharing| !sharing.job && sharing.tuning == 0)
+                    .await;
+            }
             let guard = Arc::clone(&self.lock).read_owned().await;
-            if let Some(share) = self.share_of(guard) {
+            if let Some(share) = self.share_of(guard, host) {
                 return share;
             }
             // The sender lives as long as this lock.
-            let _ = sharing.wait_for(|sharing| !sharing.job).await;
+            let _ = sharing
+                .wait_for(|sharing| !sharing.job && (!host || sharing.tuning == 0))
+                .await;
         }
     }
 
     /// A share of `guard`, unless a measurement runs beside the idle resident model (`guard`
-    /// excludes a job with the device to itself): decided with the count of shares, which that
+    /// excludes a job with the device to itself) or, for background host-CPU shares, interactive
+    /// kernel tuning holds the device quiet: decided with the count of shares, which that
     /// measurement's start reads.
-    fn share_of(&self, guard: OwnedRwLockReadGuard<()>) -> Option<DeviceShare> {
+    fn share_of(&self, guard: OwnedRwLockReadGuard<()>, host: bool) -> Option<DeviceShare> {
         let mut shared = false;
         self.sharing.send_if_modified(|sharing| {
-            shared = !sharing.job;
+            shared = !sharing.job && (!host || sharing.tuning == 0);
             if shared {
                 sharing.shares += 1;
+                if host {
+                    sharing.host_shares += 1;
+                }
             }
             shared
         });
@@ -521,6 +652,7 @@ impl DeviceLock {
             guard: Some(guard),
             released: Arc::clone(&self.released),
             sharing: Arc::clone(&self.sharing),
+            host,
         })
     }
 
@@ -1080,5 +1212,100 @@ mod tests {
         );
         drop(job);
         drop(waiting.await.unwrap());
+    }
+
+    /// Interactive kernel tuning (`quiet_for_tuning`) drains in-flight host-CPU background
+    /// shares (`share_after_measurement`), holds off new ones until dropped, and never blocks
+    /// residency's own shares.
+    #[tokio::test(start_paused = true)]
+    async fn quiet_for_tuning_drains_and_holds_off_host_shares_without_blocking_residency() {
+        let lock = DeviceLock::default();
+        let _resident = lock.try_share().expect("residency share");
+        let in_flight_host = lock.share_after_measurement().await;
+
+        let waiting_tune = tokio::spawn({
+            let lock = lock.clone();
+            async move { lock.quiet_for_tuning().await }
+        });
+        tokio::task::yield_now().await;
+        assert!(
+            !waiting_tune.is_finished(),
+            "quiet_for_tuning must wait for in-flight host assessment share"
+        );
+
+        // New host shares must wait behind the pending/active tuning hold, while residency
+        // shares remain unblocked.
+        let waiting_host = tokio::spawn({
+            let lock = lock.clone();
+            async move { lock.share_after_measurement().await }
+        });
+        tokio::task::yield_now().await;
+        assert!(!waiting_host.is_finished(), "new host share must not slip ahead of tuning");
+        assert!(
+            lock.try_share().is_some(),
+            "residency shares must remain unaffected while tuning holds the device quiet"
+        );
+
+        // Once the in-flight host share ends, tuning proceeds while new host shares still wait.
+        drop(in_flight_host);
+        let quiet = waiting_tune.await.unwrap();
+        tokio::task::yield_now().await;
+        assert!(
+            !waiting_host.is_finished(),
+            "host share must wait while TuningQuiet is held"
+        );
+
+        // Dropping TuningQuiet unblocks waiting host shares.
+        drop(quiet);
+        let _host = waiting_host.await.unwrap();
+    }
+
+    /// Background host-CPU work (`share_for_background_host`) runs immediately when residency is
+    /// vacant, yields while a model is loading or actively serving (and across short inter-turn
+    /// idle gaps below `QUIET_FLOOR`), and resumes once the resident model has been idle for
+    /// `QUIET_FLOOR` or becomes vacant. Interactive host shares remain unblocked by residency.
+    #[tokio::test(start_paused = true)]
+    async fn background_host_shares_yield_to_active_residency_and_short_inter_turn_gaps() {
+        let lock = DeviceLock::default();
+        // Vacant: background host share starts immediately.
+        drop(lock.share_for_background_host().await);
+
+        // Active load / serving: background host share waits; interactive host share proceeds.
+        let resident = lock.try_share().expect("residency share");
+        drop(lock.share_after_measurement().await);
+
+        let waiting_bg = tokio::spawn({
+            let lock = lock.clone();
+            async move { lock.share_for_background_host().await }
+        });
+        tokio::task::yield_now().await;
+        assert!(!waiting_bg.is_finished(), "background host must wait during active load/serving");
+
+        // Short inter-turn gap (1 s < QUIET_FLOOR = 5 s): must NOT wake background host.
+        lock.resident_idle(idle("load", Arc::new(Room)));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!waiting_bg.is_finished(), "background host must not start during short inter-turn gap");
+
+        // New turn leases model: resets quiet timer.
+        lock.resident_leased();
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert!(!waiting_bg.is_finished(), "background host must stay paused while leased");
+
+        // Model becomes genuinely idle for QUIET_FLOOR: background host resumes.
+        lock.resident_idle(idle("load", Arc::new(Room)));
+        tokio::time::sleep(QUIET_FLOOR).await;
+        let bg = waiting_bg.await.unwrap();
+        drop(bg);
+
+        // When residency unloads (vacant), a waiting background host resumes immediately.
+        lock.resident_leased();
+        let waiting_vacant = tokio::spawn({
+            let lock = lock.clone();
+            async move { lock.share_for_background_host().await }
+        });
+        tokio::task::yield_now().await;
+        assert!(!waiting_vacant.is_finished());
+        drop(resident);
+        let _bg2 = waiting_vacant.await.unwrap();
     }
 }

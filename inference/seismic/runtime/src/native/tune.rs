@@ -1751,17 +1751,23 @@ fn launch_key(
 ) -> LaunchKey {
     let mut values = BTreeMap::new();
     for parameter in &implementation.params {
-        let owners = implementation
-            .launches
-            .iter()
-            .enumerate()
-            .filter_map(|(ordinal, launch)| {
-                launch
-                    .parameters()
-                    .contains(&parameter.name)
-                    .then_some(ordinal)
-            })
-            .collect::<Vec<_>>();
+        let owners = match parameter.role {
+            seismic_lang::checked::NativeParameterRole::Workers { launch } => {
+                vec![launch as usize]
+            }
+            seismic_lang::checked::NativeParameterRole::Declared
+            | seismic_lang::checked::NativeParameterRole::Tier => implementation
+                .launches
+                .iter()
+                .enumerate()
+                .filter_map(|(ordinal, launch)| {
+                    launch
+                        .parameters()
+                        .contains(&parameter.name)
+                        .then_some(ordinal)
+                })
+                .collect::<Vec<_>>(),
+        };
         // Only condition-only boundaries are represented fully by the active
         // launch set. Other ownerless entry parameters conservatively affect
         // every launch because a source may read them.
@@ -11402,6 +11408,53 @@ mod tests {
         assert_ne!(
             launch_key(implementation, &[], vec![1], &default),
             launch_key(implementation, &[], vec![1], &split)
+        );
+    }
+
+    #[test]
+    fn launch_keys_ignore_cpu_workers_of_inactive_launches() {
+        use seismic_lang::checked::NativeParameter;
+        let text = r#"fn scale[N, RHT](x: &tensor[N] f32, rht: &host tensor[0, RHT] i32) -> tensor[N] f32:
+    return to_owned(x)
+
+native scale for cpu from "scale.rs":
+    static (RHT)
+    launch form:
+        threadgroups (1, 1, 1)
+        threads_per_threadgroup (1, 1, 1)
+    launch rht when RHT != 0:
+        threadgroups (1, 1, 1)
+        threads_per_threadgroup (1, 1, 1)
+    launch rows:
+        threadgroups (N, 1, 1)
+        threads_per_threadgroup (1, 1, 1)
+"#;
+        let module = check_source(SourceSet::new(vec![SourceFile {
+            path: "scale.seismic".into(),
+            text: text.into(),
+        }]))
+        .unwrap();
+        let mut implementation = module
+            .native_implementation(module.entry_named("scale").unwrap(), BackendName::Cpu)
+            .unwrap()
+            .clone();
+        implementation
+            .params
+            .extend(NativeParameter::cpu_parameters(implementation.launches.len(), 8, &[]));
+        let default = implementation
+            .default_specialization_without_device(
+                &NativeSpecialization::new().with_static("RHT", 0),
+            )
+            .unwrap()
+            .unwrap();
+        let dead_workers_moved = default.clone().with_param("cpu.workers.1", 4);
+        assert_eq!(
+            launch_key(&implementation, &[], vec![0, 2], &default),
+            launch_key(&implementation, &[], vec![0, 2], &dead_workers_moved)
+        );
+        assert_ne!(
+            launch_key(&implementation, &[], vec![0, 1, 2], &default),
+            launch_key(&implementation, &[], vec![0, 1, 2], &dead_workers_moved)
         );
     }
 
