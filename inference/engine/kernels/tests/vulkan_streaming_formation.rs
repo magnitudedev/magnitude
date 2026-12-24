@@ -11,7 +11,8 @@ fn request(
     let mut statics_map: std::collections::BTreeMap<String, u64> =
         statics.iter().map(|(k, v)| (k.to_string(), *v)).collect();
     let defaults: &[&str] = match entry {
-        "attention_output" | "attention_project" | "readout_head_rows" | "readout_project_rows" => &["RHT"],
+        "attention_output" | "attention_project" | "readout_head_rows" => &["RHT"],
+        "readout_project_rows" => &["RHT", "COARSE"],
         "gated_delta_project" => &["QS", "ZS", "RHT", "RHT_MASK"],
         "stream_mix_down" => &["DS", "IS", "RHT"],
         "stream_mix_up" => &["US", "RHT"],

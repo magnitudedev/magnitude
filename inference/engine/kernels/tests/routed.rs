@@ -1407,6 +1407,10 @@ impl Block {
                 floats(&[s, h], &self.shared_up),
                 floats(&[self.gate_scale.len(), usize::from(!self.gate_scale.is_empty())], &self.gate_scale),
                 floats(&[self.up_scale.len(), usize::from(!self.up_scale.is_empty())], &self.up_scale),
+                floats(&[0], &[]),
+                floats(&[0], &[]),
+                ints(&[0, 0], &[]),
+                ints(&[0, 0], &[]),
             ],
         );
         let output = interpret(
@@ -1424,10 +1428,13 @@ impl Block {
                 floats(&[m], &coefficient),
                 floats(&[e, h, f], &self.expert_down),
                 floats(&[0, h, f], &[]),
-                floats(&[0, 0], &[]),
                 floats(&[h, s], &self.shared_down),
+                floats(&[0, 0], &[]),
                 floats(&[0], &[]),
                 Input::F32(0.0),
+                floats(&[0], &[]),
+                ints(&[0, 0], &[]),
+                ints(&[0, 0], &[]),
             ],
         );
         Self::values(&result(&output, 0))
@@ -1523,6 +1530,11 @@ impl Block {
                 floats(&[s, h], &self.shared_gate),
                 floats(&[s, h], &self.shared_up),
                 floats(&[h, s], &self.shared_down),
+                floats(&[0], &[]),
+                floats(&[0], &[]),
+                floats(&[0], &[]),
+                ints(&[0, 0], &[]),
+                ints(&[0, 0], &[]),
             ],
         );
         Self::values(&result(&combined, 0))
@@ -1601,6 +1613,10 @@ fn portable_shared_route_equals_route_then_expand_for(block: &Block) {
             floats(&[s, h], &block.shared_up),
             floats(&[block.gate_scale.len(), usize::from(!block.gate_scale.is_empty())], &block.gate_scale),
             floats(&[block.up_scale.len(), usize::from(!block.up_scale.is_empty())], &block.up_scale),
+            floats(&[0], &[]),
+            floats(&[0], &[]),
+            ints(&[0, 0], &[]),
+            ints(&[0, 0], &[]),
         ],
     );
     let shared = interpret(
@@ -1626,6 +1642,9 @@ fn portable_shared_route_equals_route_then_expand_for(block: &Block) {
             Input::F32(1e-6),
             Input::I32(1),
             floats(&[block.down_scale.len()], &block.down_scale),
+            floats(&[0], &[]),
+            floats(&[0], &[]),
+            ints(&[0, 0], &[]),
         ],
     );
     let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
@@ -2708,7 +2727,10 @@ fn single_stream_statics<'a>(declared: &[String], statics: &[(&'a str, u64)]) ->
         ("SGS", 0),
         ("SUS", 0),
         ("SDS", 0),
+        ("QS", 0),
+        ("ZS", 0),
         ("RHT", 0),
+        ("RHT_MASK", 0),
         ("SRHT", 0),
         ("SRHTD", 0),
         ("LB", 0),
@@ -2716,6 +2738,7 @@ fn single_stream_statics<'a>(declared: &[String], statics: &[(&'a str, u64)]) ->
     statics
         .iter()
         .copied()
+        .filter(|(name, _)| declared.iter().any(|declared| declared == name))
         .chain(defaults.into_iter().filter(|(name, _)| {
             declared.iter().any(|declared| declared == name) && !statics.iter().any(|(given, _)| given == name)
         }))
@@ -2755,7 +2778,7 @@ fn decode_specialization<E: seismic::Entry>(
             && !mapping.iter().any(|(given, _)| given == name)
     });
     let mapped = mapping.iter().copied().chain(forms).collect::<Vec<_>>().iter().fold(
-        specialization_on(device, &statics, &[]),
+        specialize(&statics, &[]),
         |choice, (name, value)| {
             if implementation
                 .params
@@ -4976,11 +4999,7 @@ fn grouped_projection<E: seismic::Entry>(
         let implementation = seismic::generated::native_implementation::<E>(device)
             .unwrap()
             .unwrap();
-        let statics = statics
-            .iter()
-            .copied()
-            .filter(|(name, _)| implementation.statics.iter().any(|declared| declared == name))
-            .collect::<Vec<_>>();
+        let statics = single_stream_statics(&implementation.statics, &statics);
         let operand = (device.backend() == seismic::BackendName::Cuda).then_some(("OPERAND", operand));
         let params = configuration
             .mapping
@@ -4989,7 +5008,7 @@ fn grouped_projection<E: seismic::Entry>(
             .chain(operand)
             .chain(configuration.form.params.iter().copied())
             .collect::<Vec<_>>();
-        specialization_on(device, &statics, &params)
+        specialize(&statics, &params)
     })
 }
 
@@ -6701,7 +6720,7 @@ fn native_35b_shared_route_verify10_matches_reference() {
         }),
         &decode_specialization::<routed_gate_up::Entry>(
             &device,
-            &[("H", h), ("K", k), ("F", f), ("XS", 0)],
+            &[("H", h), ("K", k), ("F", f)],
             choices_mapping,
         ),
     )
@@ -6744,7 +6763,7 @@ fn native_35b_shared_route_verify10_matches_reference() {
             }),
             &decode_specialization::<routed_output::Entry>(
                 &device,
-                &[("H", h), ("K", k), ("F", f), ("S", s), ("XS", 0)],
+                &[("H", h), ("K", k), ("F", f), ("S", s)],
                 output_mapping,
             ),
         )
@@ -13021,6 +13040,9 @@ fn streaming_resolve_masks_unowned_experts_by_ep_range() {
             Input::I32(LANDING),
             ints(&[0, 0], &[]),
             floats(&[0, constants::VERIFY_ROWS as usize, hu], &[]),
+            floats(&[0], &[]),
+            floats(&[0], &[]),
+            ints(&[0, 0], &[]),
         ];
         let route_bindings = [
             ("NW", DType::BF16),
@@ -13393,6 +13415,9 @@ fn a_streamed_route_keys_every_expert_as_it_ranks_them() {
                     Input::I32(LANDING),
                     ints(&[0, 0], &[]),
                     floats(&[0, constants::VERIFY_ROWS as usize, hu], &[]),
+                    floats(&[0], &[]),
+                    floats(&[0], &[]),
+                    ints(&[0, 0], &[]),
                 ];
                 let bindings = [
                     ("NW", DType::BF16),
@@ -20728,17 +20753,18 @@ fn metal_routed_decode_gathered_matrix_adaptive_rows_parity() {
                 EGW: elem,
                 EUW: elem,
             });
-            let statics = [("H", h), ("K", k), ("F", f), ("GS", sc_n), ("US", sc_n), ("LB", 0), ("XS", 0)];
+            let imp = entry.offered(&device).unwrap().expect("Metal routed_gate_up offered");
+            let statics = single_stream_statics(&imp.statics, &[("H", h), ("K", k), ("F", f), ("GS", sc_n), ("US", sc_n), ("LB", 0)]);
             let k_g0 = declared::prepared(
                 &device,
                 &entry,
-                &specialization_on(&device, &statics, &[("GATHERED", 0), ("MATRIX", 0)]),
+                &specialize(&statics, &[("GATHERED", 0), ("MATRIX", 0)]),
             )
             .unwrap();
             let k_m1 = declared::prepared(
                 &device,
                 &entry,
-                &specialization_on(&device, &statics, &[("GATHERED", 1), ("MATRIX", 1)]),
+                &specialize(&statics, &[("GATHERED", 1), ("MATRIX", 1)]),
             )
             .unwrap();
             let sources = no_sources(&device, m, k);
@@ -20810,17 +20836,18 @@ fn metal_routed_decode_gathered_matrix_adaptive_rows_parity() {
             SDW: elem,
             NW: bf16,
         });
-        let statics_out = [("H", h), ("K", k), ("F", f), ("S", f), ("SN", 1), ("IN", 0), ("ES", 0), ("SS", 0), ("XS", 0)];
+        let imp_out = entry_out.offered(&device).unwrap().expect("Metal routed_output offered");
+        let statics_out = single_stream_statics(&imp_out.statics, &[("H", h), ("K", k), ("F", f), ("S", f), ("SN", 1), ("IN", 0)]);
         let k_out_g0 = declared::prepared(
             &device,
             &entry_out,
-            &specialization_on(&device, &statics_out, &[("ROWS", 2), ("LANES", 8), ("GATHERED", 0), ("MATRIX", 0)]),
+            &specialize(&statics_out, &[("ROWS", 2), ("LANES", 8), ("GATHERED", 0), ("MATRIX", 0)]),
         )
         .unwrap();
         let k_out_m1 = declared::prepared(
             &device,
             &entry_out,
-            &specialization_on(&device, &statics_out, &[("ROWS", 2), ("LANES", 8), ("GATHERED", 1), ("MATRIX", 1)]),
+            &specialize(&statics_out, &[("ROWS", 2), ("LANES", 8), ("GATHERED", 1), ("MATRIX", 1)]),
         )
         .unwrap();
         let run_out = |r: &seismic::Tensor, use_m1: bool| {
@@ -20903,8 +20930,8 @@ fn metal_routed_narrow_vs_gathered_decode_defaults_parity() {
                 EGW: elem,
                 EUW: elem,
             });
-            let statics = [("H", h), ("K", k), ("F", f), ("GS", sc_n), ("US", sc_n), ("LB", 0)];
             let imp = entry.offered(&device).unwrap().expect("Metal routed_gate_up offered");
+            let statics = single_stream_statics(&imp.statics, &[("H", h), ("K", k), ("F", f), ("GS", sc_n), ("US", sc_n), ("LB", 0)]);
             let default_spec = imp
                 .default_specialization(&specialize(&statics, &[]))
                 .unwrap_or_else(|err| panic!("{repr} routed_gate_up default_specialization failed: {err:?}"));
@@ -20915,7 +20942,7 @@ fn metal_routed_narrow_vs_gathered_decode_defaults_parity() {
             let k_alt = declared::prepared(
                 &device,
                 &entry,
-                &specialization_on(&device, &statics, &[("GATHERED", 1 - exp_gathered), ("ROWS", 1), ("MATRIX", 0)]),
+                &specialize(&statics, &[("GATHERED", 1 - exp_gathered), ("ROWS", 1), ("MATRIX", 0)]),
             )
             .unwrap();
 
@@ -20970,8 +20997,8 @@ fn metal_routed_narrow_vs_gathered_decode_defaults_parity() {
                 SDW: sdw_elem,
                 NW: bf16,
             });
-            let statics = [("H", h), ("SN", 1), ("IN", 0), ("K", k), ("F", f), ("S", f)];
             let imp = entry.offered(&device).unwrap().expect("Metal routed_output offered");
+            let statics = single_stream_statics(&imp.statics, &[("H", h), ("SN", 1), ("IN", 0), ("K", k), ("F", f), ("S", f)]);
             let default_spec = imp
                 .default_specialization(&specialize(&statics, &[]))
                 .unwrap_or_else(|err| panic!("{edw_repr}/{sdw_repr} routed_output default_specialization failed: {err:?}"));
@@ -20983,7 +21010,7 @@ fn metal_routed_narrow_vs_gathered_decode_defaults_parity() {
             let k_alt = declared::prepared(
                 &device,
                 &entry,
-                &specialization_on(&device, &statics, &[("ROWS", 2), ("LANES", 8), ("GATHERED", 1 - exp_gathered), ("MATRIX", 0)]),
+                &specialize(&statics, &[("ROWS", 2), ("LANES", 8), ("GATHERED", 1 - exp_gathered), ("MATRIX", 0)]),
             )
             .unwrap();
             let no_norm = bf16_tensor(&device, &[0], &[]);
@@ -22125,6 +22152,9 @@ fn routed_route_streamed_plain_input_zero_shared_matches_interpreter() {
         Input::I32(LANDING),
         ints(&[0, 0], &[]),
         floats(&[0, constants::VERIFY_ROWS as usize, hu], &[]),
+        floats(&[0], &[]),
+        floats(&[0], &[]),
+        ints(&[0, 0], &[]),
     ];
     let bindings = [
         ("NW", DType::F32),
