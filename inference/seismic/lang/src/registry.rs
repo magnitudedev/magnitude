@@ -691,6 +691,23 @@ impl RepresentationInfo {
             .any(|plane| matches!(plane.encoding, PlaneEncoding::Trellis(_)))
     }
 
+    /// Whether this representation is a residual Trellis format (`el6`, `el8`)
+    /// whose Chunk-0 base planes (`P0+P1` / `P0..P3`) can be projected in-place
+    /// without reading the separate `codes_hi` residual plane.
+    pub fn has_trellis_residual(&self) -> bool {
+        let packet = match &self.kind {
+            RepresentationKind::Packed(packet) => packet,
+            RepresentationKind::PackedRows(rows) => &rows.packet,
+            RepresentationKind::Dense(_) | RepresentationKind::External(_) => return false,
+        };
+        packet.planes.iter().any(|plane| {
+            matches!(
+                plane.encoding,
+                PlaneEncoding::Trellis(trellis) if trellis.residual_bits > 0
+            )
+        })
+    }
+
     /// Closed-form relative RMS rounding noise of this representation's stored
     /// values (`b_weight_rel`), derived purely from its structural coding
     /// geometry (floating mantissa bits or representable value codebook).

@@ -418,6 +418,7 @@ enum FeatureSource<'p> {
     /// A separate draft's fused taps: `fusion` projects the draft input rows.
     Taps {
         fusion: &'p crate::WeightPlan,
+        input_basis: Option<magnitude_family_contracts::InputBasis>,
     },
 }
 
@@ -428,7 +429,10 @@ impl<'p> FeatureSource<'p> {
             return Self::Residual { width };
         }
         match load.draft_fusion() {
-            Some(fusion) => Self::Taps { fusion },
+            Some(fusion) => Self::Taps {
+                fusion,
+                input_basis: load.draft_fusion_input_basis(),
+            },
             None => Self::Output,
         }
     }
@@ -484,6 +488,8 @@ enum FeatureEntries<'a, G: GraphDraft + 'a> {
     Residual(G::Binding<'a, feature_rows::Entry>),
     Output(G::Binding<'a, readout_features_rows::Entry>),
     Taps {
+        /// Optional `block_fwht_256` applied ahead of a rotated trellis fusion.
+        rht: Option<G::Binding<'a, block_fwht_256::Entry>>,
         /// The taps' fusion, by row range.
         fusion: G::Ranged<'a, project_rows::Entry>,
         features: G::Binding<'a, feature_rows::Entry>,
@@ -997,6 +1003,7 @@ impl PreparedTargetReadoutGraph {
             ),
             (FeatureSource::Output, _) => FeatureEntries::Output(&target.readout.features),
             (FeatureSource::Taps { .. }, Some(taps)) => FeatureEntries::Taps {
+                rht: taps.fusion_rht.as_ref(),
                 fusion: &taps.fusion,
                 features: &taps.features,
             },
@@ -1191,7 +1198,17 @@ fn feature_topology<'a, G: GraphDraft + 'a>(
                 .value;
             (PreparedFeatureInputs::Output(final_rows), out_rows, features)
         }
-        (FeatureEntries::Taps { fusion, features }, FeatureSource::Taps { fusion: plan }) => {
+        (
+            FeatureEntries::Taps {
+                rht,
+                fusion,
+                features,
+            },
+            FeatureSource::Taps {
+                fusion: plan,
+                input_basis,
+            },
+        ) => {
             let [_, width] = plan.shape[..] else {
                 return Err("the draft fusion is not a matrix".into());
             };
@@ -1200,6 +1217,24 @@ fn feature_topology<'a, G: GraphDraft + 'a>(
                 magnitude_family_contracts::ActivationDType::BF16 => Element::bf16(),
             };
             let taps = graph.port(activation, &[class.rows, width])?;
+            let rotated_taps = match (input_basis, rht) {
+                (Some(basis), Some(rht_entry)) => {
+                    let (seed, layer, role) = basis.dense_fwht_args();
+                    Some(crate::operators::routed::graph::apply_rht_2d(
+                        &mut graph,
+                        rht_entry,
+                        taps.tensor(),
+                        &Dim::from(class.rows),
+                        &Dim::from(width),
+                        seed.into(),
+                        layer.into(),
+                        role,
+                    )?)
+                }
+                (None, None) => None,
+                _ => return Err("tapped readout fusion rht entries disagree with input basis".into()),
+            };
+            let fusion_source = rotated_taps.as_ref().unwrap_or_else(|| taps.tensor());
             let weight = graph.weight_port(plan.resident, &plan.shape)?;
             // The fusion's resident second-level scale, or an absent scale.
             let scale_extent = plan.scale_extent();
@@ -1218,7 +1253,7 @@ fn feature_topology<'a, G: GraphDraft + 'a>(
                         ("WB", plan.bound),
                     ],
                     project_rows::WorkflowArgs {
-                        source: taps.tensor().into(),
+                        source: fusion_source.into(),
                         weight: weight.tensor().into(),
                         weight_scale: fusion_scale.tensor().into(),
                         weight_bound: fusion_bound.tensor().into(),
@@ -1324,6 +1359,7 @@ pub(crate) enum ReadoutInput<'p> {
         features: &'p WorkflowTensor,
         canonical_rows: Option<&'p WorkflowTensor>,
         rht_mode: u64,
+        coarse_mode: u64,
     },
 }
 
@@ -1572,7 +1608,7 @@ pub(crate) fn project_readout<'a, G: GraphDraft + 'a>(
                 rht: (&rht).into(),
             })?.value, certified: None })
         }
-        (ReadoutInput::PreparedFeatures { features, canonical_rows, rht_mode }, ProjectionEntries::PreparedPacked(entry),
+        (ReadoutInput::PreparedFeatures { features, canonical_rows, rht_mode, coarse_mode }, ProjectionEntries::PreparedPacked(entry),
             ProjectionPorts::Packed { weight, scale, scale_extent }) => {
             let entry = G::pick(entry, &geometry.projected);
             let operands = [geometry.projected.clone(), Dim::from(u64::from(canonical_rows.is_some())), geometry.columns.clone()];
@@ -1584,17 +1620,21 @@ pub(crate) fn project_readout<'a, G: GraphDraft + 'a>(
             let rht_constant = crate::programs::native_constants::GraphConstant::i32(graph, &[])?;
             let rht = rht_constant.port().tensor().reshape(&[Dim::from(0u64), Dim::from(rht_mode)]);
             constants.push(rht_constant);
+            let coarse_constant = crate::programs::native_constants::GraphConstant::i32(graph, &[])?;
+            let coarse = coarse_constant.port().tensor().reshape(&[Dim::from(0u64), Dim::from(coarse_mode)]);
+            constants.push(coarse_constant);
             let indexed = canonical_rows.map(|rows| rows.reshape(&operands));
             let [projected, indexes, columns] = operands;
             let dims = [("O", projected), ("V", geometry.vocabulary), ("D", geometry.hidden),
                 ("S", columns), ("I", indexes), ("WS", scale_extent.clone()),
-                ("RHT", Dim::from(rht_mode))];
+                ("RHT", Dim::from(rht_mode)), ("COARSE", Dim::from(coarse_mode))];
             let token_rows = match indexed.as_ref() { Some(rows) => rows.into(),
                 None => empty.as_ref().expect("implicit canonical rows own an empty operand").into() };
             Ok(Readout { logits: graph.enqueue(entry, &dims, readout_project_rows::WorkflowArgs {
                 features: features.into(), weight: weight.tensor().into(), token_rows,
                 weight_scale: scale.tensor().into(), softcap,
                 rht: (&rht).into(),
+                coarse: (&coarse).into(),
             })?.value, certified: None })
         }
         (ReadoutInput::RawRms { hidden, norm, form, out_rows, epsilon, .. }, ProjectionEntries::Progressive(entries),
@@ -1902,6 +1942,7 @@ fn head_topology<'a, G: GraphDraft + 'a>(
                     features: &feat_rot,
                     canonical_rows: None,
                     rht_mode: 0,
+                    coarse_mode: 0,
                 },
                 ProjectionGeometry {
                     rows: rows_dim,
@@ -2098,7 +2139,7 @@ fn checked_feature_prefix<G: ElementBoundDraft>(
     let feature_elements = [("NW", norm), ("A", activation)];
     let fusion_elements = match source {
         FeatureSource::Output | FeatureSource::Residual { .. } => Vec::new(),
-        FeatureSource::Taps { fusion } => vec![
+        FeatureSource::Taps { fusion, .. } => vec![
             ("A", activation),
             ("W", fusion.resident),
             ("Y", Element::f32()),
@@ -2109,7 +2150,8 @@ fn checked_feature_prefix<G: ElementBoundDraft>(
     let entries = match source {
         FeatureSource::Residual { .. } => FeatureEntries::Residual(G::bind(&residual_elements[..])),
         FeatureSource::Output => FeatureEntries::Output(G::bind(&feature_elements[..])),
-        FeatureSource::Taps { .. } => FeatureEntries::Taps {
+        FeatureSource::Taps { input_basis, .. } => FeatureEntries::Taps {
+            rht: input_basis.map(|_| G::bind(&tap_feature_elements[..])),
             fusion: G::bind_ranged(&fusion_elements[..]),
             features: G::bind(&tap_feature_elements[..]),
         },

@@ -1042,6 +1042,7 @@ impl PreparedRnnDraft {
                     ("I", 0),
                     ("WS", lm_head.scale_extent()),
                     ("RHT", 0),
+                    ("COARSE", 0),
                 ],
             )
             .ok(),
@@ -1409,6 +1410,7 @@ impl BoundRnnDraft {
                             weight_scale: scale_p.tensor().into(),
                             softcap: softcap.into(),
                             rht: empty_rht_p.tensor().into(),
+                            coarse: empty_rht_p.tensor().into(),
                         },
                     )
                     .map_err(SubmitError::from)?
@@ -1893,6 +1895,7 @@ impl BoundRnnDraft {
                             weight_scale: scale_p.tensor().into(),
                             softcap: softcap.into(),
                             rht: empty_rht_p.tensor().into(),
+                            coarse: empty_rht_p.tensor().into(),
                         },
                     )
                     .map_err(SubmitError::from)?
@@ -2412,6 +2415,7 @@ impl BoundRnnDraft {
                                 weight_scale: lm_scale_p.tensor().into(),
                                 softcap: softcap.into(),
                                 rht: empty_rht_p.tensor().into(),
+                                coarse: empty_rht_p.tensor().into(),
                             },
                         )
                         .map_err(SubmitError::from)?
@@ -4675,7 +4679,7 @@ mod tests {
                 A: Element::bf16(),
                 OW: Element::bf16(),
             }),
-            &[("V", vu), ("D", hu), ("S", vu), ("I", 0), ("WS", 0), ("RHT", 0)],
+            &[("V", vu), ("D", hu), ("S", vu), ("I", 0), ("WS", 0), ("RHT", 0), ("COARSE", 0)],
         )
         .ok();
         let mut projects = HashMap::new();
@@ -4718,6 +4722,7 @@ mod tests {
             logit_softcap: None,
             block_size: (steps + 1) as u64,
             layout: magnitude_family_contracts::BlockLayout::AnchorFirst,
+            input_basis: None,
             method: DraftMethod::DSpark {
                 markov: MarkovHead::RnnHidden(magnitude_family_contracts::RnnMarkovHead {
                     rank: ru,

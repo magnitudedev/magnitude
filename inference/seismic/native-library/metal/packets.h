@@ -1999,7 +1999,7 @@ struct Block<Packet<detail::TrellisPlanes<PLANES, RES_BITS>, detail::Trellis<PLA
             st.scale = detail::UE4M3Scale::value<0>(two & 0xffu);
             st.rel_scale = detail::UE4M3Scale::value<-4>(two >> 8);
         } else {
-            st.scale = detail::UE4M3Scale::read<0>(layout.super_at(row, ulong(p >> 3)));
+            st.scale = S::template read<0>(layout.super_at(row, ulong(p >> 3) * ulong(S::bytes)));
             st.rel_scale = 0.0f;
         }
         if ((p & 7u) == 0u) {
@@ -2361,7 +2361,11 @@ struct PlanesOf<SEISMIC_CODES_GRID, LOW, HIGH> {
 template <uint LOW, uint HIGH>
 struct PlanesOf<SEISMIC_CODES_TRELLIS, LOW, HIGH> {
     static_assert(HIGH == 0u || HIGH == 2u || HIGH == 4u, "Elastic trellis residual is 0, 2, or 4 bits");
+#ifdef PACKETS_CONFIG_TRELLIS_COARSE
+    typedef TrellisPlanes<LOW, 0u> type;
+#else
     typedef TrellisPlanes<LOW, HIGH> type;
+#endif
 };
 
 // The interpretation of LOW/HIGH-bit codes (a grid's with its signs and delta;
@@ -2418,7 +2422,11 @@ template <uint LOW, uint HIGH, int OFFSET, uint TABLE, uint GRID, uint INDEX_BIT
     uint DELTA_EXPONENT, uint SIGN_BIT, uint SIGN_BITS, uint DELTA_BIT>
 struct InterpretationOf<SEISMIC_CODES_TRELLIS, LOW, HIGH, OFFSET, TABLE, GRID, INDEX_BITS, LANES, SIGNS, DELTA,
     DELTA_EXPONENT, SIGN_BIT, SIGN_BITS, DELTA_BIT> {
+#ifdef PACKETS_CONFIG_TRELLIS_COARSE
+    typedef Trellis<LOW, GRID, 0u> type;
+#else
     typedef Trellis<LOW, GRID, HIGH> type;
+#endif
 };
 
 template <uint SCALE>

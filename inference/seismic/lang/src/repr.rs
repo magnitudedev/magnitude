@@ -1265,9 +1265,10 @@ pub enum QuantizedComponent {
     BiasFactor,
     CoefficientCodeMax,
     BiasPresent,
+    CoarseValue,
 }
 impl QuantizedComponent {
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::Code,
         Self::CodeValue,
         Self::ScaleCode,
@@ -1281,10 +1282,17 @@ impl QuantizedComponent {
         Self::BiasFactor,
         Self::CoefficientCodeMax,
         Self::BiasPresent,
+        Self::CoarseValue,
     ];
 
     pub fn requires_integer_code(self) -> bool {
         matches!(self, Self::Code | Self::CodeMin | Self::CodeMax)
+    }
+    /// Whether this role requires a packed representation (`CoarseValue` is
+    /// defined for every representation, returning the Chunk-0 base value on
+    /// residual Trellis weights and the ordinary `f32` value everywhere else).
+    pub fn requires_packed(self) -> bool {
+        !matches!(self, Self::CoarseValue)
     }
     pub fn dtype(self) -> DType {
         match self {
@@ -1296,9 +1304,12 @@ impl QuantizedComponent {
             | Self::CodeMax
             | Self::CoefficientCodeMax
             | Self::BiasPresent => DType::I32,
-            Self::CodeValue | Self::Scale | Self::Bias | Self::ScaleFactor | Self::BiasFactor => {
-                DType::F32
-            }
+            Self::CodeValue
+            | Self::Scale
+            | Self::Bias
+            | Self::ScaleFactor
+            | Self::BiasFactor
+            | Self::CoarseValue => DType::F32,
         }
     }
     pub fn name(self) -> &'static str {
@@ -1316,6 +1327,7 @@ impl QuantizedComponent {
             Self::BiasFactor => "bias_factor",
             Self::CoefficientCodeMax => "coefficient_code_max",
             Self::BiasPresent => "bias_present",
+            Self::CoarseValue => "coarse_value",
         }
     }
 }
@@ -1338,6 +1350,10 @@ pub struct DecodeRecipe {
     steps: Vec<DecodeStep>,
     /// The temporary holding the decoded value.
     output: DecodeTemp,
+    /// The temporary holding the residual-free Chunk-0 coarse value (equals
+    /// `output` as `f32` for non-residual representations, `scale * hi` for
+    /// residual Trellis `el6`/`el8`).
+    coarse_value: DecodeTemp,
     integer_code: Option<DecodeTemp>,
     code_value: DecodeTemp,
     scale_code: Option<DecodeTemp>,
@@ -1357,6 +1373,7 @@ impl DecodeRecipe {
         match role {
             QuantizedComponent::Code => self.integer_code.map(DecodeComponent::Temporary),
             QuantizedComponent::CodeValue => Some(DecodeComponent::Temporary(self.code_value)),
+            QuantizedComponent::CoarseValue => Some(DecodeComponent::Temporary(self.coarse_value)),
             QuantizedComponent::ScaleCode => Some(match self.scale_code {
                 Some(code) => DecodeComponent::Temporary(code),
                 None => DecodeComponent::Constant(crate::reference_math::ReferenceScalar::I32(1)),
@@ -3417,6 +3434,7 @@ impl Repr {
             temporaries: Vec::new(),
             steps: Vec::new(),
         };
+        let mut coarse_trellis_code = None;
         let (code_value, integer_code) = match self.coding.codes() {
             // A codebook's floating codes are its integers under the
             // codebook's exponent (`FloatCodeFormat::codebook`, as the
@@ -3446,6 +3464,7 @@ impl Repr {
                 let code = recipe.trellis_code(trellis);
                 let hi = recipe.to_f32(code);
                 if trellis.residual_bits > 0 {
+                    coarse_trellis_code = Some(hi);
                     let rel_raw = recipe.read(PlaneField::TrellisResidualScale, 0);
                     let rel = recipe.float_code(rel_raw, FloatCodeFormat::UE4M3);
                     let sixteenth = recipe.constant(
@@ -3558,6 +3577,10 @@ impl Repr {
             Some(bias) => recipe.multiply_add(scale, code_value, bias),
             None => recipe.multiply(scale, code_value),
         };
+        let coarse_value = match coarse_trellis_code {
+            Some(hi) => recipe.multiply(scale, hi),
+            None => value,
+        };
         let output_temp = if output == DType::F32 {
             value
         } else {
@@ -3605,6 +3628,7 @@ impl Repr {
                 .expect("decode recipe has more than u32::MAX temporaries"),
             steps,
             output: output_temp,
+            coarse_value,
             integer_code,
             code_value,
             scale_code,

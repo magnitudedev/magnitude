@@ -385,6 +385,7 @@ fn draft_readout_tuning_preserves_the_complete_artifact_vocabulary() {
         weight: Element::f16(),
         activation: Element::bf16(),
         rht: 0,
+        coarse: 0,
     };
     let separate = readout::HeadRowsTuning {
         projection_scope: magnitude_family_contracts::WeightScope::Target,

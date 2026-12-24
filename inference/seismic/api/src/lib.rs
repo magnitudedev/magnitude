@@ -1204,6 +1204,11 @@ impl Element {
     pub fn is_trellis(&self) -> bool {
         seismic_lang::registry::representation_info(self.0).is_trellis()
     }
+    /// Whether this element is a residual Trellis format (`el6`, `el8`) whose
+    /// base trellis planes can be projected in-place without reading `codes_hi`.
+    pub fn has_trellis_residual(&self) -> bool {
+        seismic_lang::registry::representation_info(self.0).has_trellis_residual()
+    }
     /// Closed-form relative RMS rounding noise of this element's stored
     /// values (`RepresentationInfo::relative_rounding_noise`).
     pub fn relative_rounding_noise(&self) -> Option<f64> {

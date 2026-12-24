@@ -549,6 +549,7 @@ fn qualify_readout_kernels(
                         &label,
                     )?;
                     let no_rht = semantic_i32(charges, &[0, 0], &[], "readout_project_rows", &label)?;
+                    let no_coarse = semantic_i32(charges, &[0, 0], &[], "readout_project_rows", &label)?;
                     let rht_logits = project
                         .first()
                         .call(charges, magnitude_kernels::readout_project_rows::Args {
@@ -558,6 +559,7 @@ fn qualify_readout_kernels(
                             weight_scale: &scale,
                             softcap: 0.0,
                             rht: &no_rht,
+                            coarse: &no_coarse,
                         })
                         .map_err(|error| {
                             qualification_dynamic("readout_project_rows", &label, error)

@@ -6706,6 +6706,7 @@ mod estimated_times_tests {
             indexed: false,
             softcap: 0.0,
             rht: 0,
+            coarse: 0,
         };
         let shortlist = readout::PreparedProjectionTuning {
             columns: Some(64),

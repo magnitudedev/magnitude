@@ -1475,6 +1475,7 @@ impl<'a> Preparation<'a> {
                             indexed: false,
                             softcap,
                             rht: 0,
+                            coarse: 0,
                         })?;
                         match (rht_k, project) {
                             (Some(r), Some(p)) => Some(Some((r, p))),
@@ -1556,6 +1557,16 @@ impl<'a> Preparation<'a> {
                 )?
                 .map(Some),
         };
+        let fusion_rht = match taps.input_basis {
+            None => Some(None),
+            Some(_) => fixed!(
+                self.spec,
+                block_fwht_256,
+                format!("A={}", activation.name()),
+                block_fwht_256::Elements { A: activation }
+            )
+            .map(Some),
+        };
         let fusion = self.projection(ProjectRowsTuning::single(
             taps.fusion,
             activation,
@@ -1570,12 +1581,13 @@ impl<'a> Preparation<'a> {
             bindings,
             feature_rows::Elements { A: activation }
         );
-        if let (Some(tap), Some(collapse), Some(fusion), Some(features)) =
-            (tap, collapse, fusion, features)
+        if let (Some(tap), Some(collapse), Some(fusion_rht), Some(fusion), Some(features)) =
+            (tap, collapse, fusion_rht, fusion, features)
         {
             self.target.taps = Some(TapKernels {
                 tap,
                 collapse,
+                fusion_rht,
                 fusion,
                 features,
             });
@@ -5460,6 +5472,7 @@ impl<'a> Preparation<'a> {
                         indexed: shortlist_columns.is_some(),
                         softcap: 0.0,
                         rht: b.fused_projection_rht(),
+                        coarse: 0,
                     })
                     .map(|kernels| kernels.map(ProjectionKernels::PreparedPacked)),
             }
@@ -5482,18 +5495,24 @@ impl<'a> Preparation<'a> {
         };
         let logits = qualified.or(logits);
         let shortlist = match b.shortlist {
-            Some(coarse_weight) => {
+            Some(shortlist_plan) => {
+                let (coarse_scope, coarse_kind) = if shortlist_plan.is_in_place() {
+                    (WeightScope::Target, WeightKind::Output)
+                } else {
+                    (head_scope(head_index), WeightKind::DraftOutput)
+                };
                 let coarse = self.with_served_rows(head_readout_served.clone(), |this| {
                     this.projection(PreparedProjectionTuning {
-                        scope: head_scope(head_index),
-                        kind: WeightKind::DraftOutput,
-                        weight: coarse_weight,
+                        scope: coarse_scope,
+                        kind: coarse_kind,
+                        weight: shortlist_plan.coarse_element(),
                         activation: b.activation,
                         rows: None,
                         columns: None,
                         indexed: false,
                         softcap: 0.0,
                         rht: b.fused_projection_rht(),
+                        coarse: shortlist_plan.coarse_mode(),
                     })
                 })?;
                 let selection = fixed!(self.spec, draft_top_k, "head shortlist");
@@ -5806,6 +5825,7 @@ impl<'a> Preparation<'a> {
                     indexed: head.clustered.is_some(),
                     softcap: 0.0,
                     rht: 0,
+                    coarse: 0,
                 })?
                 .map(ProjectionKernels::PreparedPacked),
         };
@@ -5841,6 +5861,7 @@ impl<'a> Preparation<'a> {
                     indexed: false,
                     softcap: 0.0,
                     rht: 0,
+                    coarse: 0,
                 })?;
                 let selection = fixed!(self.spec, draft_top_k, "");
                 let rows = fixed!(self.spec, cluster_token_rows, "");
@@ -6067,7 +6088,7 @@ impl<'a> Preparation<'a> {
             None => None,
         };
         let (head, shortlist_features, shortlist) = match draft_plan.shortlist() {
-            Some(coarse_weight) => {
+            Some(shortlist_plan) => {
                 let shortlist_features = self.readout_features(
                     WeightScope::Draft,
                     &format!(
@@ -6092,21 +6113,28 @@ impl<'a> Preparation<'a> {
                                 indexed: true,
                                 softcap: 0.0,
                                 rht: fused_projection_rht,
+                                coarse: 0,
                             })
                             .map(|kernels| kernels.map(ProjectionKernels::PreparedPacked)),
                     }
                 })?;
+                let (coarse_scope, coarse_kind) = if shortlist_plan.is_in_place() {
+                    (draft_plan.projection_scope(), WeightKind::Output)
+                } else {
+                    (WeightScope::Draft, WeightKind::DraftOutput)
+                };
                 let coarse = self.with_served_rows(readout_served.clone(), |this| {
                     this.projection(PreparedProjectionTuning {
-                        scope: WeightScope::Draft,
-                        kind: WeightKind::DraftOutput,
-                        weight: coarse_weight,
+                        scope: coarse_scope,
+                        kind: coarse_kind,
+                        weight: shortlist_plan.coarse_element(),
                         activation: draft_plan.activation(),
                         rows: Some(this.drafter_vocabulary),
                         columns: None,
                         indexed: false,
                         softcap: 0.0,
                         rht: fused_projection_rht,
+                        coarse: shortlist_plan.coarse_mode(),
                     })
                 })?;
                 let selection = fixed!(self.spec, draft_top_k, "draft shortlist");
@@ -6156,6 +6184,7 @@ impl<'a> Preparation<'a> {
                                 indexed: false,
                                 softcap: 0.0,
                                 rht: 0,
+                                coarse: 0,
                             })
                             .map(|kernels| kernels.map(ProjectionKernels::PreparedPacked)),
                     }
@@ -6397,7 +6426,7 @@ impl<'a> Preparation<'a> {
             }
             let mut expand_groups: Vec<((Element, Element), u64, Vec<WeightScope>)> = Vec::new();
             for (index, layer) in convolutions.layers.iter().enumerate() {
-                if layer.gate.element == layer.up.element {
+                if layer.uses_fused_expand(convolutions.input_basis) {
                     let key = (layer.gate.element, layer.up.element);
                     let features = match plan.blocks().get(index).map(|l| l.feed_forward) {
                         Some(FeedForwardProgramSlot::Dense(dense)) => dense.features,
@@ -6448,11 +6477,22 @@ impl<'a> Preparation<'a> {
                 bindings,
                 draft_gated_rows::Elements { A: activation }
             );
+            let rht = match convolutions.input_basis {
+                None => Some(None),
+                Some(_) => fixed!(
+                    self.spec,
+                    block_fwht_256,
+                    format!("A={}", activation.name()),
+                    block_fwht_256::Elements { A: activation }
+                )
+                .map(Some),
+            };
             self.draft_kernels().convolved = match (
                 convolve_input,
                 convolve_input_f32,
                 convolve_residual,
                 gated,
+                rht,
                 all_residual_norms,
                 all_expands,
             ) {
@@ -6461,6 +6501,7 @@ impl<'a> Preparation<'a> {
                     Some(convolve_input_f32),
                     Some(convolve_residual),
                     Some(gated),
+                    Some(rht),
                     true,
                     true,
                 ) => Some(ConvolvedKernels {
@@ -6470,6 +6511,7 @@ impl<'a> Preparation<'a> {
                     convolve_residual_norm,
                     expand,
                     gated,
+                    rht,
                 }),
                 _ => None,
             };
@@ -6492,12 +6534,23 @@ impl<'a> Preparation<'a> {
                     A: activation,
                 }),
             )?;
-            self.draft_kernels().selector = match (top_k, chain, successor) {
-                (Some(top_k), Some(chain), Some(successor)) => {
+            let rht = match selector.input_basis {
+                None => Some(None),
+                Some(_) => fixed!(
+                    self.spec,
+                    block_fwht_256,
+                    format!("A={}", activation.name()),
+                    block_fwht_256::Elements { A: activation }
+                )
+                .map(Some),
+            };
+            self.draft_kernels().selector = match (top_k, chain, successor, rht) {
+                (Some(top_k), Some(chain), Some(successor), Some(rht)) => {
                     Some(SelectorKernels {
                         top_k,
                         successor,
                         chain,
+                        rht,
                     })
                 }
                 _ => None,

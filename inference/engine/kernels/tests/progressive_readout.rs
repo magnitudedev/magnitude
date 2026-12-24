@@ -1230,7 +1230,8 @@ fn prepared_full_and_indexed_share_projection_and_mask_invalid_ids() {
             .with_static("S", columns as u64)
             .with_static("I", u64::from(indexed))
             .with_static("WS", 1)
-            .with_static("RHT", 0);
+            .with_static("RHT", 0)
+            .with_static("COARSE", 0);
         let spec = match device.backend() {
             BackendName::Metal => spec
                 .with_launch_param(0, "SIMDGROUPS", 4)
@@ -1252,6 +1253,7 @@ fn prepared_full_and_indexed_share_projection_and_mask_invalid_ids() {
         )
         .unwrap();
         let rht = tensor(&device, Element::i32(), &[0, 0], Vec::new());
+        let coarse = tensor(&device, Element::i32(), &[0, 0], Vec::new());
         read_f32(
             &kernel
                 .call(&charges, magnitude_kernels::readout_project_rows::Args {
@@ -1261,6 +1263,7 @@ fn prepared_full_and_indexed_share_projection_and_mask_invalid_ids() {
                     weight_scale: &scale_tensor,
                     softcap: cap,
                     rht: &rht,
+                    coarse: &coarse,
                 })
                 .unwrap()
                 .value,
@@ -1354,7 +1357,8 @@ fn prepared_indexed_gather_choice_matches_oracle_across_gather_lanes() {
                     .with_static("S", s as u64)
                     .with_static("I", 1)
                     .with_static("WS", 1)
-                    .with_static("RHT", 0);
+                    .with_static("RHT", 0)
+                    .with_static("COARSE", 0);
                 if device.backend() == BackendName::Vulkan {
                     spec = spec
                         .with_param("GATHER_LANES", gather_lanes)
@@ -1373,6 +1377,7 @@ fn prepared_indexed_gather_choice_matches_oracle_across_gather_lanes() {
                 )
                 .unwrap();
                 let rht = tensor(&device, Element::i32(), &[0, 0], Vec::new());
+                let coarse = tensor(&device, Element::i32(), &[0, 0], Vec::new());
                 let actual = read_f32(
                     &kernel
                         .call(
@@ -1384,6 +1389,7 @@ fn prepared_indexed_gather_choice_matches_oracle_across_gather_lanes() {
                                 weight_scale: &scale_tensor,
                                 softcap: 30.0,
                                 rht: &rht,
+                                coarse: &coarse,
                             },
                         )
                         .unwrap()
@@ -1567,6 +1573,239 @@ fn readout_top_rows_coherent_bounds_across_threadgroups() {
             );
         } else {
             baseline = Some(thresholds);
+        }
+    }
+}
+
+/// Zero-VRAM Elastic Chunk-0 coarse draft readout (`readout_project_rows` with
+/// `COARSE = 1` over resident `el6` and `el8`):
+/// 1. Mutating every byte of the residual plane (`TrellisResidualScale` +
+///    `TrellisResidual`) leaves `COARSE = 1` logits bit-for-bit identical while
+///    changing exact `COARSE = 0` logits — proving zero residual bytes are read.
+/// 2. `COARSE = 1` logits on `el6`/`el8` match exact `COARSE = 0` logits on an
+///    `el4p2`/`el4p4` weight carrying the identical Chunk-0 `BlockScale` +
+///    `TrellisInit` + `Words`, across both `RHT = 0` and `RHT = 1`, across GEMV
+///    (`O = 1`) and batched/GEMM (`O = 4, 16`), and across both CPU F32 (`INT8 = 0`)
+///    and default CPU quantized (`INT8` default) paths.
+#[test]
+fn el6_coarse_readout_matches_chunk0_and_ignores_residual_plane() {
+    use magnitude_ggml::Encoding;
+    use seismic::{GgufScales, Layout, OperandRecipe};
+
+    let devices = seismic_native_tests::devices(&[
+        BackendName::Cpu,
+        BackendName::Metal,
+        BackendName::Cuda,
+        BackendName::Vulkan,
+    ]);
+    if devices.is_empty() {
+        return;
+    }
+
+    const V: usize = 128;
+    const D: usize = 512;
+    const BLOCKS_PER_ROW: usize = D / 256;
+
+    let pairs = [
+        (Encoding::Elastic6, Encoding::Elastic2, 197usize, 68usize),
+        (Encoding::Elastic8, Encoding::Elastic4, 263usize, 134usize),
+    ];
+
+    for (res_enc, base_enc, res_blk_bytes, base_blk_bytes) in pairs {
+        let mut rng = Rng::new(0xE16C_0A25 ^ (res_blk_bytes as u64));
+        let mut res_src = vec![0u8; V * BLOCKS_PER_ROW * res_blk_bytes];
+        let mut res_corrupt_src = vec![0u8; V * BLOCKS_PER_ROW * res_blk_bytes];
+        let mut base_src = vec![0u8; V * BLOCKS_PER_ROW * base_blk_bytes];
+
+        for b in 0..(V * BLOCKS_PER_ROW) {
+            let mut blk = vec![0u8; res_blk_bytes];
+            for byte in &mut blk {
+                *byte = (rng.next() & 0xff) as u8;
+            }
+            // Valid finite UE4M3 block scale at byte 0 and relative residual scale at `base_blk_bytes`.
+            let exp0 = (5 + (rng.next() % 5)) as u8;
+            blk[0] = (exp0 << 3) | (rng.next() % 8) as u8;
+            let rel_exp = (5 + (rng.next() % 4)) as u8;
+            blk[base_blk_bytes] = (rel_exp << 3) | (rng.next() % 8) as u8;
+
+            let res_off = b * res_blk_bytes;
+            res_src[res_off..res_off + res_blk_bytes].copy_from_slice(&blk);
+
+            // Identical Chunk-0 prefix (`[0..base_blk_bytes]`) for the residual-free base encoding.
+            let base_off = b * base_blk_bytes;
+            base_src[base_off..base_off + base_blk_bytes]
+                .copy_from_slice(&blk[..base_blk_bytes]);
+
+            // Flip every residual byte and change the residual scale.
+            let mut corrupt = blk;
+            corrupt[base_blk_bytes] = (((rel_exp + 2) & 0x0f) << 3) | ((rng.next() + 3) % 8) as u8;
+            for byte in &mut corrupt[base_blk_bytes + 1..] {
+                *byte ^= 0xff;
+            }
+            res_corrupt_src[res_off..res_off + res_blk_bytes].copy_from_slice(&corrupt);
+        }
+
+        let shape = [V as u64, D as u64];
+        let src_res = Element::gguf_packet_source(res_enc, GgufScales::Own).unwrap();
+        let src_base = Element::gguf_packet_source(base_enc, GgufScales::Own).unwrap();
+
+        for device in &devices {
+            let layout = match device.backend() {
+                BackendName::Cpu | BackendName::Cuda => Layout::Mma16,
+                BackendName::Metal | BackendName::Vulkan => Layout::Rows16,
+            };
+            let res_elem = src_res.converted(layout, OperandRecipe::Rounded).unwrap();
+            let base_elem = src_base.converted(layout, OperandRecipe::Rounded).unwrap();
+            let res_bytes = res_elem.repack_host(src_res, &shape, &res_src).unwrap();
+            let res_corrupt_bytes = res_elem
+                .repack_host(src_res, &shape, &res_corrupt_src)
+                .unwrap();
+            let base_bytes = base_elem.repack_host(src_base, &shape, &base_src).unwrap();
+
+            let charges = seismic::Charges::tally(device);
+            let res_t = Tensor::from_host(&charges, res_elem, &shape, &res_bytes).unwrap();
+            let res_corrupt_t =
+                Tensor::from_host(&charges, res_elem, &shape, &res_corrupt_bytes).unwrap();
+            let base_t = Tensor::from_host(&charges, base_elem, &shape, &base_bytes).unwrap();
+            let empty_scale = tensor(device, Element::f32(), &[0], Vec::new());
+
+            let cpu_int8_modes: &[Option<u64>] = if device.backend() == BackendName::Cpu {
+                &[Some(0), None]
+            } else {
+                &[None]
+            };
+
+            for &cpu_int8 in cpu_int8_modes {
+                let make_spec = |rht_mode: u64, coarse_mode: u64| {
+                    let mut spec = NativeSpecialization::new()
+                        .with_static("I", 0)
+                        .with_static("WS", 0)
+                        .with_static("RHT", rht_mode)
+                        .with_static("COARSE", coarse_mode);
+                    if device.backend() != BackendName::Cpu {
+                        spec = spec
+                            .with_static("V", V as u64)
+                            .with_static("D", D as u64)
+                            .with_static("S", V as u64);
+                    } else if let Some(int8) = cpu_int8 {
+                        spec = spec.with_param("INT8", int8);
+                    }
+                    spec
+                };
+
+                for rht_mode in [0u64, 1u64] {
+                    let k_res_exact = declared::prepared(
+                        device,
+                        &magnitude_kernels::readout_project_rows::native_entry_with(
+                            magnitude_kernels::readout_project_rows::Elements {
+                                A: Element::bf16(),
+                                OW: res_elem,
+                            },
+                        ),
+                        &make_spec(rht_mode, 0),
+                    )
+                    .unwrap();
+                    let k_res_coarse = declared::prepared(
+                        device,
+                        &magnitude_kernels::readout_project_rows::native_entry_with(
+                            magnitude_kernels::readout_project_rows::Elements {
+                                A: Element::bf16(),
+                                OW: res_elem,
+                            },
+                        ),
+                        &make_spec(rht_mode, 1),
+                    )
+                    .unwrap();
+                    let k_base_exact = declared::prepared(
+                        device,
+                        &magnitude_kernels::readout_project_rows::native_entry_with(
+                            magnitude_kernels::readout_project_rows::Elements {
+                                A: Element::bf16(),
+                                OW: base_elem,
+                            },
+                        ),
+                        &make_spec(rht_mode, 0),
+                    )
+                    .unwrap();
+
+                    let rht_tag = tensor(device, Element::i32(), &[0, rht_mode as usize], Vec::new());
+                    let coarse_off = tensor(device, Element::i32(), &[0, 0], Vec::new());
+                    let coarse_on = tensor(device, Element::i32(), &[0, 1], Vec::new());
+
+                    for rows in [1usize, 4, 16] {
+                        let feats: Vec<f32> = (0..rows * D)
+                            .map(|i| bf16_round((((i * 29 + 11) % 97) as f32 - 48.0) / 48.0))
+                            .collect();
+                        let feat_t = tensor(device, Element::bf16(), &[rows, D], bf16_bytes(&feats));
+                        let empty_tokens = tensor(device, Element::i32(), &[rows, 0, V], Vec::new());
+
+                        let run = |kernel: &seismic::NativeKernel<
+                            magnitude_kernels::readout_project_rows::Entry,
+                        >,
+                                   weight: &Tensor,
+                                   coarse: &Tensor| {
+                            read_f32(
+                                &kernel
+                                    .call(
+                                        &charges,
+                                        magnitude_kernels::readout_project_rows::Args {
+                                            features: &feat_t,
+                                            weight,
+                                            token_rows: &empty_tokens,
+                                            weight_scale: &empty_scale,
+                                            softcap: 0.0,
+                                            rht: &rht_tag,
+                                            coarse,
+                                        },
+                                    )
+                                    .unwrap()
+                                    .value,
+                            )
+                        };
+
+                        let res_coarse = run(&k_res_coarse, &res_t, &coarse_on);
+                        let res_corrupt_coarse = run(&k_res_coarse, &res_corrupt_t, &coarse_on);
+                        let base_ref = run(&k_base_exact, &base_t, &coarse_off);
+                        let res_exact = run(&k_res_exact, &res_t, &coarse_off);
+                        let res_corrupt_exact = run(&k_res_exact, &res_corrupt_t, &coarse_off);
+
+                        // 1. Residual bytes have ZERO effect on COARSE = 1 (bit-for-bit identical).
+                        assert_eq!(
+                            res_coarse.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                            res_corrupt_coarse
+                                .iter()
+                                .map(|v| v.to_bits())
+                                .collect::<Vec<_>>(),
+                            "{:?} {res_enc:?} int8={cpu_int8:?} RHT={rht_mode} O={rows}: COARSE=1 must ignore residual plane",
+                            device.backend()
+                        );
+
+                        // 2. Exact COARSE = 0 actively reads the residual plane.
+                        let max_res_diff = res_exact
+                            .iter()
+                            .zip(&res_corrupt_exact)
+                            .map(|(a, b)| (a - b).abs())
+                            .fold(0.0f32, f32::max);
+                        assert!(
+                            max_res_diff > 1e-3,
+                            "{:?} {res_enc:?} int8={cpu_int8:?} RHT={rht_mode} O={rows}: COARSE=0 must depend on residual plane (max diff {max_res_diff})",
+                            device.backend()
+                        );
+
+                        // 3. COARSE = 1 on `el6`/`el8` matches `el4p2`/`el4p4` Chunk-0 reference.
+                        let max_ref_diff = res_coarse
+                            .iter()
+                            .zip(&base_ref)
+                            .map(|(a, b)| (a - b).abs())
+                            .fold(0.0f32, f32::max);
+                        assert!(
+                            max_ref_diff <= 1e-4,
+                            "{:?} {res_enc:?} int8={cpu_int8:?} RHT={rht_mode} O={rows}: COARSE=1 diverged from {base_enc:?} Chunk-0 by {max_ref_diff}",
+                            device.backend()
+                        );
+                    }
+                }
+            }
         }
     }
 }

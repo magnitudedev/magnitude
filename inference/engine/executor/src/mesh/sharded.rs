@@ -12429,6 +12429,7 @@ impl ShardedRank {
                 ("I", Dim::from(0u64)),
                 ("WS", scale_extent),
                 ("RHT", Dim::from(0u64)),
+                ("COARSE", Dim::from(0u64)),
             ];
             let logits = GraphDraft::enqueue(
                 &mut r_graph,
@@ -12441,6 +12442,7 @@ impl ShardedRank {
                     weight_scale: r_scale_port.tensor().into(),
                     softcap: seismic::Argument::from(softcap),
                     rht: r_rht_port.tensor().into(),
+                    coarse: r_rht_port.tensor().into(),
                 },
             )
             .map_err(|e| format!("sharded readout_project_rows enqueue: {e}"))?
@@ -12802,6 +12804,32 @@ impl ShardedRank {
                         .map_err(|e| e.to_string())?;
                     let b_port = GraphDraft::port(&mut g, Element::f32(), &[&bound_extent])
                         .map_err(|e| e.to_string())?;
+                    let fusion_source = match (
+                        self.load_plan.draft_fusion_input_basis(),
+                        taps_attested.fusion_rht.as_ref(),
+                    ) {
+                        (Some(basis), Some(rht_entry)) => {
+                            let (seed, layer, role) = basis.dense_fwht_args();
+                            crate::operators::routed::graph::apply_rht_2d(
+                                &mut g,
+                                rht_entry,
+                                src_port.tensor(),
+                                &rows_dim,
+                                &width_dim,
+                                seed.into(),
+                                layer.into(),
+                                role,
+                            )
+                            .map_err(|e| format!("enqueue linear draft fusion rht: {e}"))?
+                        }
+                        (None, None) => src_port.tensor().clone(),
+                        _ => {
+                            return Err(
+                                "sharded linear draft fusion rht kernel disagrees with input basis"
+                                    .into(),
+                            );
+                        }
+                    };
                     let fusion_entry =
                         <NativeGraph as GraphDraft>::pick(&taps_attested.fusion, &rows_dim);
                     let dims = [
@@ -12817,7 +12845,7 @@ impl ShardedRank {
                         fusion_entry,
                         &dims,
                         magnitude_kernels::project_rows::WorkflowArgs {
-                            source: src_port.tensor().into(),
+                            source: (&fusion_source).into(),
                             weight: w_port.tensor().into(),
                             weight_scale: s_port.tensor().into(),
                             weight_bound: b_port.tensor().into(),
@@ -38047,6 +38075,7 @@ mod tests {
                 block_size: 2,
                 mask: DraftMask::Token(TokenId(0)),
                 layout: BlockLayout::MaskSlots,
+                input_basis: None,
             });
             definition.validate().expect("definition with DFlash validates");
         };

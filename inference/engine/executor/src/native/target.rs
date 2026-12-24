@@ -534,6 +534,9 @@ pub struct TapKernels {
     /// Collapses multi-stream hyper-connection rows to their mean (`P = 0`)
     /// before `tap_rows`, when tapping a hyper-connection target.
     pub collapse: Option<NativeKernel<magnitude_kernels::stream_collapse::Entry>>,
+    /// Block-256 Walsh-Hadamard transform applied to concatenated tap rows
+    /// ahead of a rotated trellis `fc.weight` fusion projection.
+    pub fusion_rht: Option<NativeKernel<block_fwht_256::Entry>>,
     pub fusion: RangedKernels<project_rows::Entry>,
     pub features: NativeKernel<feature_rows::Entry>,
 }

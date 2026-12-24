@@ -9,6 +9,9 @@
 // (`projection::Gathered`), a selection past the vocabulary -inf.
 #define KERNEL_A SEISMIC_ELEMENT_A
 #define KERNEL_W0 SEISMIC_WEIGHT
+#if SEISMIC_STATIC_COARSE != 0
+#define PACKETS_CONFIG_TRELLIS_COARSE 1
+#endif
 #include "lib/projection/operator.cuh"
 #include "lib/routed/decode.cuh"
 

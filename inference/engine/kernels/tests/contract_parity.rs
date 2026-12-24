@@ -472,6 +472,7 @@ fn readout_project_rows_parity_all_backends() {
         ("I", 0),
         ("WS", 0),
         ("RHT", 0),
+        ("COARSE", 0),
     ];
     assert_contract_parity::<magnitude_kernels::readout_project_rows::Entry>(
         "readout_project_rows/bf16",
@@ -482,6 +483,22 @@ fn readout_project_rows_parity_all_backends() {
         "readout_project_rows/q4k",
         &[("A", bf16), ("OW", q4k)],
         &dims,
+    );
+    let el6 = Element::named("el6").expect("el6 registered");
+    let coarse_dims = [
+        ("O", 4),
+        ("V", 32000),
+        ("D", 2048),
+        ("S", 32000),
+        ("I", 0),
+        ("WS", 0),
+        ("RHT", 1),
+        ("COARSE", 1),
+    ];
+    assert_contract_parity::<magnitude_kernels::readout_project_rows::Entry>(
+        "readout_project_rows/el6_coarse",
+        &[("A", bf16), ("OW", el6)],
+        &coarse_dims,
     );
 }
 
@@ -2268,7 +2285,16 @@ fn cuda_shared_row_respects_device_smem_limit() {
     );
 
     // 6. Routed gather_choice (readout_project_rows I=1) at D=40960 on RTX 5090 and D=16384 on 48k:
-    let gather_dims_40k = [("O", 1), ("V", 8192), ("D", 40960), ("S", 64), ("I", 1), ("WS", 0), ("RHT", 0)];
+    let gather_dims_40k = [
+        ("O", 1),
+        ("V", 8192),
+        ("D", 40960),
+        ("S", 64),
+        ("I", 1),
+        ("WS", 0),
+        ("RHT", 0),
+        ("COARSE", 0),
+    ];
     let gather_elems = [("A", bf16), ("OW", bf16)];
     let (l_gather, _) = inspect_launches::<magnitude_kernels::readout_project_rows::Entry>(
         &cuda_5090,

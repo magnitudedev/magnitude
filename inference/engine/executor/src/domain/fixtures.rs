@@ -529,6 +529,7 @@ pub fn banked_dspark_fixture(limits: ResourceLimits, proposals: u8) -> Fixture {
         block_size: u64::from(proposals).max(2),
         mask: DraftMask::Token(crate::TokenId(0)),
         layout: BlockLayout::AnchorFirst,
+        input_basis: None,
     });
     definition.validate().unwrap();
     let mut manifest = streamed_experts_manifest(&definition);
@@ -624,6 +625,7 @@ pub fn unbanked_dflash_fixture(limits: ResourceLimits, proposals: u8) -> Fixture
         block_size: u64::from(proposals) + 1,
         mask: DraftMask::Token(crate::TokenId(0)),
         layout: BlockLayout::MaskSlots,
+        input_basis: None,
     });
     definition.validate().unwrap();
     let mut manifest = crate::planning::fixtures::stored_table_manifest(&definition);

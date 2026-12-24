@@ -1625,6 +1625,7 @@ pub(crate) mod tests {
                 block_size: 4,
                 mask: DraftMask::Token(TokenId(7)),
                 layout: BlockLayout::MaskSlots,
+                input_basis: None,
             }),
             ..definition(true)
         }

@@ -77,6 +77,8 @@ fn wide_vocab_readout_prunes_dead_split_k_scratch_across_gpu_backends() {
         ("S", 248_320),
         ("I", 0),
         ("WS", 0),
+        ("RHT", 0),
+        ("COARSE", 0),
     ];
     let head_dims: &[(&str, u64)] = &[
         ("M", 480),

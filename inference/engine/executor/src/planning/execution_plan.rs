@@ -10023,6 +10023,7 @@ mod tests {
             block_size: 16, // 15 DFlash proposals
             mask: DraftMask::Token(TokenId(0)),
             layout: BlockLayout::MaskSlots,
+            input_basis: None,
         });
         definition.validate().unwrap();
 

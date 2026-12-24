@@ -196,6 +196,49 @@ impl TargetBlockProgramSlot {
     }
 }
 
+/// Coarse-to-exact draft vocabulary shortlist readout strategy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DraftShortlist {
+    /// Narrow separate 2-bit `q2g64` coarse copy stored at `DraftOutput`.
+    Separate(Element),
+    /// Zero-VRAM in-place coarse Chunk-0 readout directly over a resident
+    /// residual Elastic `Target::Output` (`el6` -> `P0+P1`, `el8` -> `P0..P3`),
+    /// skipping `codes_hi` residual bytes.
+    InPlaceElastic(Element),
+}
+
+impl DraftShortlist {
+    /// The weight element projected in the coarse shortlist scan.
+    pub const fn coarse_element(self) -> Element {
+        match self {
+            Self::Separate(element) | Self::InPlaceElastic(element) => element,
+        }
+    }
+
+    /// Whether the coarse scan reads the resident `Target::Output` in-place
+    /// with zero extra VRAM.
+    pub const fn is_in_place(self) -> bool {
+        matches!(self, Self::InPlaceElastic(_))
+    }
+
+    /// Static `COARSE` mode passed to `readout_project_rows` (`0` = exact,
+    /// `1` = residual-free Chunk-0 coarse).
+    pub const fn coarse_mode(self) -> u64 {
+        match self {
+            Self::Separate(_) => 0,
+            Self::InPlaceElastic(_) => 1,
+        }
+    }
+
+    /// Zero-VRAM in-place Elastic Chunk-0 shortlist when the packed readout
+    /// weight has a residual plane (`el6`, `el8`) and at least
+    /// [`crate::shortlist::MIN_VOCABULARY`] rows.
+    pub(crate) fn in_place_elastic(vocabulary: u64, weight: Element) -> Option<Self> {
+        (vocabulary >= crate::shortlist::MIN_VOCABULARY && weight.has_trellis_residual())
+            .then_some(Self::InPlaceElastic(weight))
+    }
+}
+
 /// The target taps a separate draft reads: each tap rounds the residual rows
 /// the readout publishes into its column block of the draft input rows, and
 /// the readout's features are their fusion (`project_rows` into F32).
@@ -209,6 +252,9 @@ pub struct TapProgramPlan {
     /// True for `DraftFusion::Linear` (target-side `project_rows` matmul);
     /// false for `DraftFusion::SoftmaxMix` (fused inside the RNN draft).
     pub linear_fusion: bool,
+    /// Active input basis when `DraftFusion::Linear`'s `fc.weight` is a
+    /// trellis weight (`block_fwht_256` ahead of `project_rows`).
+    pub input_basis: Option<magnitude_family_contracts::InputBasis>,
     /// Stream count when tapping a Sinkhorn hyper-connection target
     /// (`stream_collapse` with `P = 0` computes the per-row stream mean).
     /// `None` for single-stream targets, BlockAttnRes, and low-rank gated
@@ -345,6 +391,8 @@ pub struct SelectorBinding {
     pub successor: Element,
     pub rank: u64,
     pub top_k: u64,
+    /// Active input basis when `selector_hidden.weight` is a trellis weight.
+    pub input_basis: Option<magnitude_family_contracts::InputBasis>,
 }
 
 /// One convolved draft layer's unfused projections (`project_rows`, each
@@ -366,6 +414,56 @@ pub struct ConvolvedLayerBinding {
     pub down: ScalableWeight,
 }
 
+impl ConvolvedLayerBinding {
+    pub fn rht_attention_coefficients(&self, basis: Option<magnitude_family_contracts::InputBasis>) -> bool {
+        basis.is_some() && self.attention_coefficients.element.is_trellis()
+    }
+    pub fn rht_query(&self, basis: Option<magnitude_family_contracts::InputBasis>) -> bool {
+        basis.is_some() && self.query.element.is_trellis()
+    }
+    pub fn rht_key(&self, basis: Option<magnitude_family_contracts::InputBasis>) -> bool {
+        basis.is_some() && self.key.element.is_trellis()
+    }
+    pub fn rht_value(&self, basis: Option<magnitude_family_contracts::InputBasis>) -> bool {
+        basis.is_some() && self.value.element.is_trellis()
+    }
+    pub fn rht_output(&self, basis: Option<magnitude_family_contracts::InputBasis>) -> bool {
+        basis.is_some() && self.output.element.is_trellis()
+    }
+    pub fn rht_feed_forward_coefficients(&self, basis: Option<magnitude_family_contracts::InputBasis>) -> bool {
+        basis.is_some() && self.feed_forward_coefficients.element.is_trellis()
+    }
+    pub fn rht_gate(&self, basis: Option<magnitude_family_contracts::InputBasis>) -> bool {
+        basis.is_some() && self.gate.element.is_trellis()
+    }
+    pub fn rht_up(&self, basis: Option<magnitude_family_contracts::InputBasis>) -> bool {
+        basis.is_some() && self.up.element.is_trellis()
+    }
+    pub fn rht_down(&self, basis: Option<magnitude_family_contracts::InputBasis>) -> bool {
+        basis.is_some() && self.down.element.is_trellis()
+    }
+    pub fn uses_rht(&self, basis: Option<magnitude_family_contracts::InputBasis>) -> bool {
+        self.rht_attention_coefficients(basis)
+            || self.rht_query(basis)
+            || self.rht_key(basis)
+            || self.rht_value(basis)
+            || self.rht_output(basis)
+            || self.rht_feed_forward_coefficients(basis)
+            || self.rht_gate(basis)
+            || self.rht_up(basis)
+            || self.rht_down(basis)
+    }
+    /// Whether gate and up run through fused `dense_expand` (homogeneous and unrotated).
+    pub fn uses_fused_expand(&self, basis: Option<magnitude_family_contracts::InputBasis>) -> bool {
+        self.gate.element == self.up.element && !self.rht_gate(basis)
+    }
+    /// Whether gate and up run through fused 2-way `project_segments` + `draft_gated_rows`
+    /// over `block_fwht_256(convolved)` (homogeneous and trellis-rotated).
+    pub fn uses_segmented_gate_up(&self, basis: Option<magnitude_family_contracts::InputBasis>) -> bool {
+        self.gate.element == self.up.element && self.rht_gate(basis)
+    }
+}
+
 /// A convolved backbone's block pass: every draft sublayer runs unfused
 /// (normed rows, half-0 convolution, plain projections, half-1 convolution
 /// plus the residual).
@@ -374,6 +472,9 @@ pub struct ConvolutionBinding {
     /// Convolution taps and coefficient groups.
     pub kernel: u64,
     pub groups: u64,
+    /// Active draft input basis when at least one convolved layer projection
+    /// is trellis-encoded.
+    pub input_basis: Option<magnitude_family_contracts::InputBasis>,
     /// One per draft layer.
     pub layers: Vec<ConvolvedLayerBinding>,
 }
@@ -428,12 +529,11 @@ pub struct DraftProgramPlan {
     /// The owned or target-shared vocabulary projection.
     projection: ReadoutHead,
     projection_scope: WeightScope,
-    /// Active input basis when the target-shared vocabulary projection is a
-    /// trellis weight.
+    /// Active input basis when the vocabulary projection is a trellis weight.
     projection_input_basis: Option<magnitude_family_contracts::InputBasis>,
-    /// Narrow coarse vocabulary projection (`Draft, DraftOutput`) when
-    /// shortlist drafting is planned for this separate draft.
-    shortlist: Option<Element>,
+    /// Coarse-to-exact shortlist readout strategy when planned for this draft
+    /// (separate `DraftOutput` or zero-VRAM in-place Elastic Chunk-0).
+    shortlist: Option<DraftShortlist>,
     markov: Option<MarkovBinding>,
     convolutions: Option<ConvolutionBinding>,
     selector: Option<SelectorBinding>,
@@ -505,7 +605,7 @@ impl DraftProgramPlan {
         self.projection_input_basis
     }
 
-    pub fn shortlist(&self) -> Option<Element> {
+    pub fn shortlist(&self) -> Option<DraftShortlist> {
         self.shortlist
     }
 
@@ -1033,6 +1133,19 @@ pub(super) fn derive_program_plan(
                 draft.fusion,
                 magnitude_family_contracts::DraftFusion::Linear { .. }
             );
+            let input_basis = draft
+                .input_basis
+                .filter(|_| linear_fusion && fusion.element.is_trellis());
+            if input_basis.is_some() {
+                let fusion_k = (draft.taps.len() as u64)
+                    .checked_mul(decoder.hidden)
+                    .ok_or(PlanError::Arithmetic("draft fusion width overflows"))?;
+                if fusion_k == 0 || !fusion_k.is_multiple_of(256) {
+                    return Err(PlanError::Unsupported(
+                        "rotated trellis draft fusion requires input width divisible by 256",
+                    ));
+                }
+            }
             let streams = match &decoder.residual {
                 magnitude_family_contracts::ResidualForm::HyperConnections(hc)
                     if matches!(
@@ -1052,6 +1165,7 @@ pub(super) fn derive_program_plan(
                 fusion_scale: fusion.scale,
                 activation: active_element,
                 linear_fusion,
+                input_basis,
                 streams,
             })
         })
@@ -1205,7 +1319,8 @@ pub(super) fn derive_program_plan(
                                             kind: WeightKind::DraftOutput,
                                         }
                                 })
-                                .map(|weight| weight.resident),
+                                .map(|weight| DraftShortlist::Separate(weight.resident))
+                                .or_else(|| in_place_elastic_shortlist(target, projection)),
                             activation: active_element,
                         });
                     }
@@ -1337,6 +1452,27 @@ fn shared_head_program_plan(
     })
 }
 
+/// Zero-VRAM in-place Elastic coarse shortlist (`el6` -> `P0+P1`, `el8` -> `P0..P3`)
+/// directly over the resident `Target::Output` tensor when `Target::Output` is a
+/// packed residual Trellis weight of at least [`crate::shortlist::MIN_VOCABULARY`] rows.
+fn in_place_elastic_shortlist(
+    target: &[WeightPlan],
+    projection: ReadoutHead,
+) -> Option<DraftShortlist> {
+    let output = target.iter().find(|weight| {
+        weight.role
+            == WeightRole {
+                scope: WeightScope::Target,
+                kind: WeightKind::Output,
+            }
+    })?;
+    let vocabulary = output.shape.first().copied().unwrap_or(0);
+    match projection {
+        ReadoutHead::Packed { weight, .. } => DraftShortlist::in_place_elastic(vocabulary, weight),
+        _ => None,
+    }
+}
+
 /// The separate draft's program slots from its weights (`weights`, the
 /// drafter's own) and the target's (the fusion norm, the target's embedding
 /// and vocabulary projection).
@@ -1368,7 +1504,7 @@ fn draft_program_plan(
             activation,
             KvCodec::Dense,
             None,
-            None,
+            draft.input_basis,
         )?;
         let feed_forward_slot = feed_forward_slot(
             &paired
@@ -1380,7 +1516,7 @@ fn draft_program_plan(
             |scope, kind| planned_scalable(weights, scope, kind),
             activation,
             false,
-            None,
+            draft.input_basis,
         )?;
         let bank_binding = bank
             .and_then(|bank| {
@@ -1434,15 +1570,136 @@ fn draft_program_plan(
     // target readout does; the target's projection is read as it is
     // stored, its planes when a reader of it selected a class.
     let (projection, projection_scope, projection_input_basis) = if draft.output.is_some() {
-        (
-            planned_readout(weights, WeightScope::Draft)?,
-            WeightScope::Draft,
-            None,
-        )
+        let projection = planned_readout(weights, WeightScope::Draft)?;
+        let basis = draft
+            .input_basis
+            .filter(|_| projection.packed().element.is_trellis());
+        (projection, WeightScope::Draft, basis)
     } else {
         let projection = planned_readout_recipe(target, WeightScope::Target, readout_choices)?;
         let basis = target_input_basis.filter(|_| projection.packed().element.is_trellis());
         (projection, WeightScope::Target, basis)
+    };
+    let admits_in_place_shortlist = draft.output.is_none()
+        && !matches!(
+            draft.method,
+            DraftMethod::DSpark {
+                markov: magnitude_family_contracts::MarkovHead::RnnHidden(_),
+                ..
+            }
+        )
+        && match &draft.method {
+            DraftMethod::DFlash2 { selector } => selector.top_k <= crate::shortlist::SHORTLIST_K,
+            DraftMethod::LiLiCorr { corrector } => corrector.top_k <= crate::shortlist::SHORTLIST_K,
+            _ => true,
+        };
+    let shortlist = weights
+        .iter()
+        .find(|weight| {
+            weight.role
+                == WeightRole {
+                    scope: WeightScope::Draft,
+                    kind: WeightKind::DraftOutput,
+                }
+        })
+        .map(|weight| DraftShortlist::Separate(weight.resident))
+        .or_else(|| {
+            admits_in_place_shortlist
+                .then(|| in_place_elastic_shortlist(target, projection))
+                .flatten()
+        });
+    let convolutions = draft
+        .convolutions
+        .as_ref()
+        .map(|convolutions| {
+            let layers = (0..convolutions.layers.len())
+                .map(|index| {
+                    let block = u32::try_from(index)
+                        .map_err(|_| PlanError::Arithmetic("draft block index exceeds u32"))?;
+                    let [mixer, feed_forward] = paired_scopes(block, WeightScope::DraftSublayer);
+                    let projection = |scope, kind| planned_scalable(weights, scope, kind);
+                    let layer = ConvolvedLayerBinding {
+                        attention_norm: lookup(weights, mixer, WeightKind::InputNorm)?,
+                        attention_coefficients: projection(
+                            mixer,
+                            WeightKind::ConvolutionProjection,
+                        )?,
+                        query: projection(mixer, WeightKind::Query)?,
+                        key: projection(mixer, WeightKind::Key)?,
+                        value: projection(mixer, WeightKind::Value)?,
+                        output: projection(mixer, WeightKind::AttentionOutput)?,
+                        feed_forward_norm: lookup(weights, feed_forward, WeightKind::InputNorm)?,
+                        feed_forward_coefficients: projection(
+                            feed_forward,
+                            WeightKind::ConvolutionProjection,
+                        )?,
+                        gate: projection(feed_forward, WeightKind::DenseGate)?,
+                        up: projection(feed_forward, WeightKind::DenseUp)?,
+                        down: projection(feed_forward, WeightKind::DenseDown)?,
+                    };
+                    if let Some(basis) = draft.input_basis {
+                        let check_k = |enabled: bool, k: u64| {
+                            if enabled && (k == 0 || !k.is_multiple_of(256)) {
+                                return Err(PlanError::Unsupported(
+                                    "rotated trellis draft projection requires input width divisible by 256",
+                                ));
+                            }
+                            Ok(())
+                        };
+                        check_k(
+                            layer.rht_attention_coefficients(Some(basis))
+                                || layer.rht_query(Some(basis))
+                                || layer.rht_key(Some(basis))
+                                || layer.rht_value(Some(basis))
+                                || layer.rht_feed_forward_coefficients(Some(basis))
+                                || layer.rht_gate(Some(basis))
+                                || layer.rht_up(Some(basis)),
+                            hidden,
+                        )?;
+                        let widths = blocks[index].attention.shape.widths;
+                        let attn_k = widths.kv_heads * widths.group * widths.width;
+                        check_k(layer.rht_output(Some(basis)), attn_k)?;
+                        let ffn_k = match blocks[index].feed_forward {
+                            FeedForwardProgramSlot::Dense(dense) => dense.features,
+                            _ => 0,
+                        };
+                        check_k(layer.rht_down(Some(basis)), ffn_k)?;
+                    }
+                    Ok(layer)
+                })
+                .collect::<Result<Vec<_>, PlanError>>()?;
+            let input_basis = draft
+                .input_basis
+                .filter(|basis| layers.iter().any(|layer| layer.uses_rht(Some(*basis))));
+            Ok::<_, PlanError>(ConvolutionBinding {
+                kernel: convolutions.kernel,
+                groups: hidden / convolutions.group,
+                input_basis,
+                layers,
+            })
+        })
+        .transpose()?;
+    let selector = match &draft.method {
+        DraftMethod::DFlash2 { selector } => {
+            let hidden_weight =
+                planned_scalable(weights, WeightScope::Draft, WeightKind::SelectorHidden)?.element;
+            let input_basis = draft.input_basis.filter(|_| hidden_weight.is_trellis());
+            if input_basis.is_some() && (hidden == 0 || !hidden.is_multiple_of(256)) {
+                return Err(PlanError::Unsupported(
+                    "rotated trellis selector projection requires input width divisible by 256",
+                ));
+            }
+            Some(SelectorBinding {
+                // `project_rows` binds the projection's scale (WS).
+                hidden: hidden_weight,
+                predecessor: lookup(weights, WeightScope::Draft, WeightKind::SelectorPredecessor)?,
+                successor: lookup(weights, WeightScope::Draft, WeightKind::SelectorSuccessor)?,
+                rank: selector.rank,
+                top_k: selector.top_k,
+                input_basis,
+            })
+        }
+        _ => None,
     };
     Ok(DraftProgramPlan {
         blocks,
@@ -1466,16 +1723,7 @@ fn draft_program_plan(
         projection,
         projection_scope,
         projection_input_basis,
-        shortlist: weights
-            .iter()
-            .find(|weight| {
-                weight.role
-                    == WeightRole {
-                        scope: WeightScope::Draft,
-                        kind: WeightKind::DraftOutput,
-                    }
-            })
-            .map(|weight| weight.resident),
+        shortlist,
         markov: match &draft.method {
             DraftMethod::DSpark { markov, .. } => {
                 let (projection_kind, projection) = match markov {
@@ -1503,62 +1751,8 @@ fn draft_program_plan(
             }
             _ => None,
         },
-        convolutions: draft
-            .convolutions
-            .as_ref()
-            .map(|convolutions| {
-                Ok::<_, PlanError>(ConvolutionBinding {
-                    kernel: convolutions.kernel,
-                    groups: hidden / convolutions.group,
-                    layers: (0..convolutions.layers.len())
-                        .map(|index| {
-                            let block = u32::try_from(index).map_err(|_| {
-                                PlanError::Arithmetic("draft block index exceeds u32")
-                            })?;
-                            let [mixer, feed_forward] =
-                                paired_scopes(block, WeightScope::DraftSublayer);
-                            let projection =
-                                |scope, kind| planned_scalable(weights, scope, kind);
-                            Ok(ConvolvedLayerBinding {
-                                attention_norm: lookup(weights, mixer, WeightKind::InputNorm)?,
-                                attention_coefficients: projection(
-                                    mixer,
-                                    WeightKind::ConvolutionProjection,
-                                )?,
-                                query: projection(mixer, WeightKind::Query)?,
-                                key: projection(mixer, WeightKind::Key)?,
-                                value: projection(mixer, WeightKind::Value)?,
-                                output: projection(mixer, WeightKind::AttentionOutput)?,
-                                feed_forward_norm: lookup(
-                                    weights,
-                                    feed_forward,
-                                    WeightKind::InputNorm,
-                                )?,
-                                feed_forward_coefficients: projection(
-                                    feed_forward,
-                                    WeightKind::ConvolutionProjection,
-                                )?,
-                                gate: projection(feed_forward, WeightKind::DenseGate)?,
-                                up: projection(feed_forward, WeightKind::DenseUp)?,
-                                down: projection(feed_forward, WeightKind::DenseDown)?,
-                            })
-                        })
-                        .collect::<Result<Vec<_>, PlanError>>()?,
-                })
-            })
-            .transpose()?,
-        selector: match &draft.method {
-            DraftMethod::DFlash2 { selector } => Some(SelectorBinding {
-                // `project_rows` binds the projection's scale (WS).
-                hidden: planned_scalable(weights, WeightScope::Draft, WeightKind::SelectorHidden)?
-                    .element,
-                predecessor: lookup(weights, WeightScope::Draft, WeightKind::SelectorPredecessor)?,
-                successor: lookup(weights, WeightScope::Draft, WeightKind::SelectorSuccessor)?,
-                rank: selector.rank,
-                top_k: selector.top_k,
-            }),
-            _ => None,
-        },
+        convolutions,
+        selector,
         corrector: match &draft.method {
             DraftMethod::LiLiCorr { corrector } => {
                 Some(corrector_binding(corrector, draft.max_proposals(), weights)?)

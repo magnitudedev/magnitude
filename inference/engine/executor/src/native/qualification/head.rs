@@ -274,7 +274,7 @@ fn qualify_head_readout(
     activation_element: Element,
     projection_binding: ReadoutHead,
     projection_input_basis: Option<magnitude_family_contracts::InputBasis>,
-    shortlist_binding: Option<Element>,
+    shortlist_binding: Option<crate::DraftShortlist>,
     features_kernel: &NativeKernel<readout_features_rows::Entry>,
     projection_rht: Option<&NativeKernel<magnitude_kernels::block_fwht_256::Entry>>,
     logits_kernels: &ProjectionKernels,
@@ -379,12 +379,12 @@ fn qualify_head_readout(
                 weight_scale,
             },
             Some(shortlist),
-            Some(coarse_element),
+            Some(shortlist_plan),
         ) => {
             let k = crate::shortlist::SHORTLIST_K;
             let coarse_weight = semantic_pattern(
                 charges,
-                coarse_element,
+                shortlist_plan.coarse_element(),
                 &[vocabulary, hidden],
                 "head",
                 label,
@@ -396,8 +396,17 @@ fn qualify_head_readout(
                 "head",
                 label,
             )?;
-            let no_scale = semantic_ones(charges, Element::f32(), &[0], "head", label)?;
+            let coarse_scale_extent = if shortlist_plan.is_in_place() { weight_scale } else { 0 };
+            let coarse_scale =
+                semantic_ones(charges, Element::f32(), &[coarse_scale_extent], "head", label)?;
             let rht_tag = semantic_zeros(charges, Element::i32(), &[0, fused_rht], "head", label)?;
+            let coarse_tag = semantic_zeros(
+                charges,
+                Element::i32(),
+                &[0, shortlist_plan.coarse_mode()],
+                "head",
+                label,
+            )?;
             let coarse_logits = shortlist
                 .coarse
                 .first()
@@ -405,9 +414,10 @@ fn qualify_head_readout(
                     features: exact_features,
                     weight: &coarse_weight,
                     token_rows: &empty_rows,
-                    weight_scale: &no_scale,
+                    weight_scale: &coarse_scale,
                     softcap: 0.0,
                     rht: &rht_tag,
+                    coarse: &coarse_tag,
                 })
                 .map_err(|error| {
                     qualification_dynamic("readout_project_rows(shortlist coarse)", label, error)
@@ -463,6 +473,7 @@ fn qualify_head_readout(
                 label,
             )?;
             let rht_tag = semantic_zeros(charges, Element::i32(), &[0, fused_rht], "head", label)?;
+            let no_coarse = semantic_zeros(charges, Element::i32(), &[0, 0], "head", label)?;
             let compact = kernel
                 .first()
                 .call(charges, readout_project_rows::Args {
@@ -472,6 +483,7 @@ fn qualify_head_readout(
                     weight_scale: &scale,
                     softcap: 0.0,
                     rht: &rht_tag,
+                    coarse: &no_coarse,
                 })
                 .map_err(|error| {
                     qualification_dynamic("readout_project_rows(shortlist refine)", label, error)
@@ -525,6 +537,7 @@ fn qualify_head_readout(
                 label,
             )?;
             let rht_tag = semantic_zeros(charges, Element::i32(), &[0, fused_rht], "head", label)?;
+            let no_coarse = semantic_zeros(charges, Element::i32(), &[0, 0], "head", label)?;
             let logits = kernel
                 .first()
                 .call(charges, readout_project_rows::Args {
@@ -534,6 +547,7 @@ fn qualify_head_readout(
                     weight_scale: &scale,
                     softcap: 0.0,
                     rht: &rht_tag,
+                    coarse: &no_coarse,
                 })
                 .map_err(|error| {
                     qualification_dynamic("readout_project_rows", label, error)
@@ -618,7 +632,7 @@ mod tests {
                     OW: coarse,
                     A: bf16,
                 }),
-                &[("WS", 0), ("I", 0), ("RHT", 0)],
+                &[("WS", 0), ("I", 0), ("RHT", 0), ("COARSE", 0)],
             )),
             selection: prepare(&device, magnitude_kernels::draft_top_k::native_entry(), &[]),
             rows: prepare(
@@ -643,7 +657,7 @@ mod tests {
                 OW: bf16,
                 A: bf16,
             }),
-            &[("WS", 0), ("I", 1), ("RHT", 0)],
+            &[("WS", 0), ("I", 1), ("RHT", 0), ("COARSE", 0)],
         )));
         let direct_logits = ProjectionKernels::PreparedPacked(every_row(prepare(
             &device,
@@ -651,7 +665,7 @@ mod tests {
                 OW: bf16,
                 A: bf16,
             }),
-            &[("WS", 0), ("I", 0), ("RHT", 0)],
+            &[("WS", 0), ("I", 0), ("RHT", 0), ("COARSE", 0)],
         )));
 
         let out_rows = semantic_zeros(&charges, Element::i32(), &[1], "test", "out_rows").unwrap();
@@ -683,7 +697,7 @@ mod tests {
                 bf16,
                 projection_binding,
                 None,
-                Some(coarse),
+                Some(crate::DraftShortlist::Separate(coarse)),
                 &features,
                 None,
                 &refine_logits,
@@ -774,6 +788,7 @@ mod tests {
                     ("I", 0),
                     ("WS", 0),
                     ("RHT", 0),
+                    ("COARSE", 0),
                 ],
             )),
             selection: prepare(&device, magnitude_kernels::draft_top_k::native_entry(), &[]),
@@ -806,6 +821,7 @@ mod tests {
                 ("I", 1),
                 ("WS", 0),
                 ("RHT", 0),
+                ("COARSE", 0),
             ],
         )));
         let direct_logits = ProjectionKernels::PreparedPacked(every_row(prepare(
@@ -821,6 +837,7 @@ mod tests {
                 ("I", 0),
                 ("WS", 0),
                 ("RHT", 0),
+                ("COARSE", 0),
             ],
         )));
 
@@ -845,7 +862,7 @@ mod tests {
             bf16,
             projection_binding,
             None,
-            Some(coarse),
+            Some(crate::DraftShortlist::Separate(coarse)),
             &features_pt1,
             None,
             &refine_logits,
@@ -884,7 +901,7 @@ mod tests {
             bf16,
             projection_binding,
             None,
-            Some(coarse),
+            Some(crate::DraftShortlist::Separate(coarse)),
             &features_pt4,
             None,
             &refine_logits,

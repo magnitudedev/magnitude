@@ -480,6 +480,8 @@ pub(crate) struct PreparedProjectionTuning {
     pub softcap: f32,
     /// Static `RHT` mode fused into `readout_project_rows` (`0` = none).
     pub rht: u64,
+    /// Static `COARSE` mode (`0` = exact, `1` = residual-free Elastic Chunk-0).
+    pub coarse: u64,
 }
 
 pub(crate) struct PreparedProjectionCase {
@@ -488,6 +490,7 @@ pub(crate) struct PreparedProjectionCase {
     token_rows: Tensor,
     weight_scale: Tensor,
     rht: Tensor,
+    coarse: Tensor,
     softcap: f32,
 }
 
@@ -507,11 +510,12 @@ impl EntryTuning for PreparedProjectionTuning {
     }
     fn bindings(&self) -> String {
         format!(
-            "OW={},A={},kind={:?},cap={:08x}",
+            "OW={},A={},kind={:?},cap={:08x},coarse={}",
             self.weight.name(),
             self.activation.name(),
             self.kind,
-            self.softcap.to_bits()
+            self.softcap.to_bits(),
+            self.coarse
         )
     }
     fn statics(&self, inputs: &ModelInputs<'_>) -> Result<Vec<(&'static str, u64)>, String> {
@@ -533,6 +537,7 @@ impl EntryTuning for PreparedProjectionTuning {
             ("I", u64::from(self.indexed)),
             ("WS", scale_extent),
             ("RHT", self.rht),
+            ("COARSE", self.coarse),
         ])
     }
 
@@ -599,6 +604,8 @@ impl EntryTuning for PreparedProjectionTuning {
             weight_scale: inputs.unit_scale(scale_extent)?,
             rht: Tensor::from_host(inputs.charges, Element::i32(), &[0, self.rht], &[])
                 .map_err(|error| error.to_string())?,
+            coarse: Tensor::from_host(inputs.charges, Element::i32(), &[0, self.coarse], &[])
+                .map_err(|error| error.to_string())?,
             softcap: self.softcap,
         }])
     }
@@ -610,6 +617,7 @@ impl EntryTuning for PreparedProjectionTuning {
             weight_scale: &case.weight_scale,
             softcap: case.softcap,
             rht: &case.rht,
+            coarse: &case.coarse,
         }
     }
     generated_entry!(readout_project_rows, this => readout_project_rows::Elements {

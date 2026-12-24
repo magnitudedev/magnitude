@@ -1032,17 +1032,19 @@ template <class P> struct IsGridPlanes {
 template <class G> struct IsGridPlanes<GridPlanes<G>> {
     static constexpr bool value = true;
 };
-template <int PLANES, u32 GRID, int RES_BITS = 0> struct TrellisPlanes;
+template <int PLANES, u32 GRID, int RES_BITS = 0, int FACTOR_RES_BITS = RES_BITS> struct TrellisPlanes;
 template <class P> struct IsTrellisPlanes {
     static constexpr bool value = false;
 };
-template <int PLANES, u32 GRID, int RES_BITS> struct IsTrellisPlanes<TrellisPlanes<PLANES, GRID, RES_BITS>> {
+template <int PLANES, u32 GRID, int RES_BITS, int FACTOR_RES_BITS>
+struct IsTrellisPlanes<TrellisPlanes<PLANES, GRID, RES_BITS, FACTOR_RES_BITS>> {
     static constexpr bool value = true;
 };
 template <class P> struct TrellisResBits {
     static constexpr int value = 0;
 };
-template <int PLANES, u32 GRID, int RES_BITS> struct TrellisResBits<TrellisPlanes<PLANES, GRID, RES_BITS>> {
+template <int PLANES, u32 GRID, int RES_BITS, int FACTOR_RES_BITS>
+struct TrellisResBits<TrellisPlanes<PLANES, GRID, RES_BITS, FACTOR_RES_BITS>> {
     static constexpr int value = RES_BITS;
 };
 // The int8 GEMV's superblock of planes P whose whole superblock is S: grid
@@ -3001,9 +3003,11 @@ template <> struct TrellisSuperResWords<0> {};
 // (`2 * PLANES` LE u32 words = `8 * PLANES` B/row; `16 * 8 * PLANES = 128 * PLANES`
 // B per 16-row tile = `8 * PLANES` 16-byte chunks). `GridOf` automatically stages
 // the 4 KiB `LUT1024_OFF8` table into `__shared__` via `BlockPoints`.
-template <int PLANES, u32 GRID_, int RES_BITS_> struct TrellisPlanes {
+template <int PLANES, u32 GRID_, int RES_BITS_, int FACTOR_RES_BITS_> struct TrellisPlanes {
     static_assert(PLANES >= 1 && PLANES <= 4, "Elastic trellis has 1 to 4 planes");
     static_assert(RES_BITS_ == 0 || RES_BITS_ == 2 || RES_BITS_ == 4, "Elastic residual is 0, 2, or 4 bits");
+    static_assert(FACTOR_RES_BITS_ == 0 || FACTOR_RES_BITS_ == 2 || FACTOR_RES_BITS_ == 4,
+                  "Elastic factor residual is 0, 2, or 4 bits");
     struct codes {
         struct points {
             static constexpr u32 GRID = GRID_;
@@ -3014,7 +3018,7 @@ template <int PLANES, u32 GRID_, int RES_BITS_> struct TrellisPlanes {
     static constexpr int BITS = 8;
     static constexpr int RES_BITS = RES_BITS_;
     static constexpr int INIT_BYTES = (10 * PLANES + 7) / 8;
-    static constexpr int ROW_BYTES = INIT_BYTES + 1 + (RES_BITS_ != 0 ? 1 : 0);
+    static constexpr int ROW_BYTES = INIT_BYTES + 1 + (FACTOR_RES_BITS_ != 0 ? 1 : 0);
     static constexpr int OFFSET = 8 * ((1 << PLANES) - 1);
     static constexpr int KBLOCK_BYTES = 8 * PLANES;
     static constexpr int RES_KBLOCK_BYTES = 8 * RES_BITS_;
@@ -4704,7 +4708,11 @@ struct Decoder<SEISMIC_CODES_TRELLIS, LOW, HIGH, OFFSET, TABLE, GRID, INDEX_BITS
     static_assert(!RECORDS, "trellis codes are not records");
     static_assert(HIGH == 0 || HIGH == 2 || HIGH == 4, "trellis residual is 0, 2, or 4 bits");
     static_assert(S8_ENTRIES, "trellis codes' int8 codes are in entry order (`TrellisPlanes::s8_half`)");
+#ifdef PACKETS_CONFIG_TRELLIS_COARSE
+    typedef Packed<TrellisPlanes<(int)LOW, GRID, 0, (int)HIGH>, Twos, K, FOLD, OPERAND_RECIPE, LOCAL> type;
+#else
     typedef Packed<TrellisPlanes<(int)LOW, GRID, (int)HIGH>, Twos, K, FOLD, OPERAND_RECIPE, LOCAL> type;
+#endif
 };
 
 // The grid whose points weights W decode (`GridPlanes`, `Records`), 0 for

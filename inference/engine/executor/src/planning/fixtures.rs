@@ -316,6 +316,7 @@ pub(crate) fn separate_draft_fixture(owns_output: bool) -> (ModelDefinition, Pac
         block_size: 2,
         mask: magnitude_family_contracts::DraftMask::Token(TokenId(0)),
         layout: BlockLayout::MaskSlots,
+        input_basis: None,
     });
     definition.validate().unwrap();
     let draft = definition.draft.as_ref().unwrap();

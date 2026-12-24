@@ -3433,6 +3433,7 @@ mod tests {
             block_size: 4,
             mask: DraftMask::Learned(weight("mask_embd", &[HIDDEN])),
             layout: BlockLayout::AnchorFirst,
+            input_basis: None,
         });
         model.validate().unwrap();
 

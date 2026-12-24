@@ -1340,11 +1340,11 @@ fn readout_project_specialization_on(
     (v, d): (usize, usize),
     mapping: Mapping,
 ) -> NativeSpecialization {
-    let statics = [("V", v), ("D", d), ("S", v), ("I", 0), ("WS", 0), ("RHT", 0)];
+    let statics = [("V", v), ("D", d), ("S", v), ("I", 0), ("WS", 0), ("RHT", 0), ("COARSE", 0)];
     if is_cpu(device) {
         return statics
             .iter()
-            .filter(|(name, _)| matches!(*name, "I" | "WS" | "RHT"))
+            .filter(|(name, _)| matches!(*name, "I" | "WS" | "RHT" | "COARSE"))
             .fold(NativeSpecialization::new(), |spec, (name, value)| spec.with_static(*name, *value as u64))
             .with_param("INT8", 0);
     }
@@ -6704,6 +6704,7 @@ fn head_logits_match_the_host(
                     weight_scale: &Tensor::zeros(&charges, Element::f32(), &[0]).unwrap(),
                     softcap: 0.0,
                     rht: &no_rht(device),
+                    coarse: &no_rht(device),
                 })
                 .unwrap()
                 .value;
@@ -10991,11 +10992,19 @@ fn dense_projections_fused_static_rht_parity() {
 
             // 6. readout_project_rows (I = 0 full vocab AND I = 1 shortlist).
             for &(indexed, s_cols) in &[(0usize, vocab), (1usize, 32usize)] {
-                let statics = [("V", vocab), ("D", d), ("S", s_cols), ("I", indexed), ("WS", 0), ("RHT", rht_mode)];
+                let statics = [
+                    ("V", vocab),
+                    ("D", d),
+                    ("S", s_cols),
+                    ("I", indexed),
+                    ("WS", 0),
+                    ("RHT", rht_mode),
+                    ("COARSE", 0),
+                ];
                 let spec = if is_cpu(&device) {
                     statics
                         .iter()
-                        .filter(|(name, _)| matches!(*name, "I" | "WS" | "RHT"))
+                        .filter(|(name, _)| matches!(*name, "I" | "WS" | "RHT" | "COARSE"))
                         .fold(NativeSpecialization::new(), |spec, (name, value)| spec.with_static(*name, *value as u64))
                         .with_param("INT8", 0)
                 } else {
@@ -11032,6 +11041,7 @@ fn dense_projections_fused_static_rht_parity() {
                             weight_scale: &no_scale(&device),
                             softcap: 0.0,
                             rht: &rht_t,
+                            coarse: &no_rht(&device),
                         })
                         .unwrap()
                         .value;

@@ -844,7 +844,8 @@ fn cuda_head_logits_scoped_launches_match_host_model() {
                 .with_static("S", v as u64)
                 .with_static("I", 0)
                 .with_static("WS", 0)
-                .with_static("RHT", 0);
+                .with_static("RHT", 0)
+                .with_static("COARSE", 0);
             let kernel = declared::prepared(
                 &device,
                 &readout_project_rows::native_entry_with(readout_project_rows::Elements {
@@ -867,6 +868,7 @@ fn cuda_head_logits_scoped_launches_match_host_model() {
                     weight_scale: &Tensor::zeros(&charges, Element::f32(), &[0]).unwrap(),
                     softcap: 0.0,
                     rht: &i32_tensor(&device, &[0, 0], &[]),
+                    coarse: &i32_tensor(&device, &[0, 0], &[]),
                 })
                 .unwrap()
                 .value;
@@ -898,6 +900,7 @@ fn cuda_head_logits_scoped_launches_match_host_model() {
                 weight_scale: &Tensor::zeros(&charges, Element::f32(), &[0]).unwrap(),
                 softcap: 0.0,
                 rht: &i32_tensor(&device, &[0, 0], &[]),
+                coarse: &i32_tensor(&device, &[0, 0], &[]),
             })
             .unwrap()
             .value;
@@ -949,6 +952,7 @@ fn cuda_indexed_readout_logits_are_the_full_readout_logits() {
                 .with_static("I", indexed)
                 .with_static("WS", 0)
                 .with_static("RHT", 0)
+                .with_static("COARSE", 0)
                 .with_param("OPERAND", 0)
                 .with_param("KSPLIT", 4)
                 .with_param("GATHER_KSPLIT", 4)
@@ -973,6 +977,7 @@ fn cuda_indexed_readout_logits_are_the_full_readout_logits() {
                         weight_scale: &Tensor::zeros(&charges, Element::f32(), &[0]).unwrap(),
                         softcap: 0.0,
                         rht: &i32_tensor(&device, &[0, 0], &[]),
+                        coarse: &i32_tensor(&device, &[0, 0], &[]),
                     })
                     .unwrap()
                     .value,

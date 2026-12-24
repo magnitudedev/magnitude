@@ -572,7 +572,7 @@ impl CheckedHeadEntries {
             ),
             shortlist: binding
                 .shortlist
-                .map(|coarse| [("OW", coarse), ("A", binding.activation)]),
+                .map(|shortlist| [("OW", shortlist.coarse_element()), ("A", binding.activation)]),
             selection: [],
             fronts: load.chains_front(),
         })
@@ -742,8 +742,8 @@ struct HeadDrafting {
     projection_input_basis: Option<InputBasis>,
     /// Whether its passes select through the certified levels.
     certified: bool,
-    /// Whether its passes run narrow coarse-to-exact shortlist readout.
-    shortlist: bool,
+    /// Coarse-to-exact shortlist readout strategy (`Separate` or `InPlaceElastic`).
+    shortlist: Option<crate::DraftShortlist>,
 }
 
 /// A head's feed-forward as its builder branches on it.
@@ -901,7 +901,7 @@ struct HeadSplit<'h> {
     /// The target projection as the head's drafting passes read it.
     plans: readout::HeadPlans<'h>,
     projection_input_basis: Option<InputBasis>,
-    shortlist: bool,
+    shortlist: Option<crate::DraftShortlist>,
     weights: GraphWeights<u64>,
 }
 
@@ -1018,7 +1018,13 @@ impl<'h> HeadSplit<'h> {
                     scope: WeightScope::HeadBlock(0),
                     kind: WeightKind::DraftOutput,
                 })
-                .is_some(),
+                .map(|weight| crate::DraftShortlist::Separate(weight.resident))
+                .or_else(|| match plans.selected() {
+                    readout::StoredHead::Packed { weight, .. } => {
+                        crate::DraftShortlist::in_place_elastic(geometry.vocabulary, weight)
+                    }
+                    _ => None,
+                }),
             weights: GraphWeights::of_draft(load, head_reads)?,
         })
     }
@@ -1195,28 +1201,30 @@ fn head_graph_draft<'a, G: GraphDraft + 'a>(
             drafting.projection.ports(&mut graph, drafting.certified, &mut readout::PlannedPorts(planned))
         })
         .transpose()?;
-    let shortlist_projection = if topology.drafting.is_some_and(|drafting| drafting.shortlist) {
-        let role = WeightRole {
-            scope: head,
-            kind: WeightKind::DraftOutput,
-        };
-        let port = crate::programs::native_target_graph::weight_port(
-            &mut graph,
-            planned,
-            role,
-            crate::programs::native_target_graph::WeightPart::Values,
-            &mut weights,
-        )?;
-        let empty_scale = GraphConstant::f32(&mut graph, &[])?;
-        let scale = empty_scale.port().clone();
-        constants.push(empty_scale);
-        Some(readout::ProjectionPorts::Packed {
-            weight: port,
-            scale,
-            scale_extent: Dim::from(0),
-        })
-    } else {
-        None
+    let shortlist_projection = match topology.drafting.and_then(|drafting| drafting.shortlist) {
+        Some(crate::DraftShortlist::Separate(_)) => {
+            let role = WeightRole {
+                scope: head,
+                kind: WeightKind::DraftOutput,
+            };
+            let port = crate::programs::native_target_graph::weight_port(
+                &mut graph,
+                planned,
+                role,
+                crate::programs::native_target_graph::WeightPart::Values,
+                &mut weights,
+            )?;
+            let empty_scale = GraphConstant::f32(&mut graph, &[])?;
+            let scale = empty_scale.port().clone();
+            constants.push(empty_scale);
+            Some(readout::ProjectionPorts::Packed {
+                weight: port,
+                scale,
+                scale_extent: Dim::from(0),
+            })
+        }
+        Some(crate::DraftShortlist::InPlaceElastic(_)) => projection.clone(),
+        None => None,
     };
 
     let entry_dims = [
@@ -2101,6 +2109,11 @@ fn pass_selection<'a, G: GraphDraft + 'a>(
     } = if let (Some(shortlist_entries), Some(shortlist_ports)) =
         (&entries.shortlist, context.shortlist)
     {
+        let coarse_mode = context
+            .topology
+            .drafting
+            .and_then(|drafting| drafting.shortlist)
+            .map_or(0, crate::DraftShortlist::coarse_mode);
         let coarse_logits = readout::project_readout(
             graph,
             readout::ProjectionEntries::PreparedPacked(shortlist_entries.coarse),
@@ -2109,6 +2122,7 @@ fn pass_selection<'a, G: GraphDraft + 'a>(
                 features: projection_features,
                 canonical_rows: None,
                 rht_mode: fused_projection_rht,
+                coarse_mode,
             },
             readout::ProjectionGeometry {
                 rows: rows.clone(),
@@ -2159,6 +2173,7 @@ fn pass_selection<'a, G: GraphDraft + 'a>(
                 features: projection_features,
                 canonical_rows: Some(&token_rows),
                 rht_mode: fused_projection_rht,
+                coarse_mode: 0,
             },
             readout::ProjectionGeometry {
                 rows: rows.clone(),
@@ -2257,6 +2272,7 @@ fn pass_selection<'a, G: GraphDraft + 'a>(
                     features: projection_features,
                     canonical_rows: None,
                     rht_mode: fused_projection_rht,
+                    coarse_mode: 0,
                 }
             }
             readout::ProjectionPorts::Progressive { .. } => readout::ReadoutInput::RawRms {

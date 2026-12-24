@@ -2489,9 +2489,9 @@ pub struct HeadBinding {
     /// Active input basis when the shared target vocabulary projection is a
     /// trellis weight.
     pub projection_input_basis: Option<magnitude_family_contracts::InputBasis>,
-    /// Narrow coarse vocabulary projection (`HeadBlock(0), DraftOutput`) when
-    /// shortlist drafting is planned for this head block.
-    pub shortlist: Option<Element>,
+    /// Coarse-to-exact shortlist readout strategy when planned for this head
+    /// block (separate `DraftOutput` or zero-VRAM in-place Elastic Chunk-0).
+    pub shortlist: Option<crate::DraftShortlist>,
     pub activation: Element,
 }
 
@@ -2657,6 +2657,8 @@ pub struct ModelLoadPlan {
     /// selection kernels only; rank-0 drafter kernels continue to use the full
     /// `definition.decoder.active_vocabulary()`.
     pub(super) target_readout_vocabulary: Option<u64>,
+    /// Optional draft-wide input-basis rotation (`DraftDefinition::input_basis`).
+    pub(super) draft_input_basis: Option<magnitude_family_contracts::InputBasis>,
     /// O(1) role lookup over `target`, `head`, and `vision` in `weights()`
     /// order; rebuilt whenever those vectors change shape or roles.
     role_index: FxHashMap<WeightRole, WeightSlot>,
@@ -2693,6 +2695,7 @@ impl ModelLoadPlan {
             prefill_submission: crate::programs::graph::PrefillSubmission::Graphed,
             parks_drafter_for_prefill: false,
             target_readout_vocabulary: None,
+            draft_input_basis: None,
             role_index: FxHashMap::default(),
             bank_table_index: FxHashMap::default(),
         };
@@ -3462,6 +3465,7 @@ impl ModelLoadPlan {
             prefill_submission: crate::programs::graph::PrefillSubmission::Graphed,
             parks_drafter_for_prefill: false,
             target_readout_vocabulary: None,
+            draft_input_basis: None,
             role_index: fx_map(),
             bank_table_index: fx_map(),
         };
@@ -3486,6 +3490,13 @@ impl ModelLoadPlan {
             .then(|| self.target_weight(role))
             .flatten()
             .filter(|w| hidden.is_none_or(|h| w.shape.first().copied() == Some(h)))
+    }
+
+    /// Active input-basis rotation for the target-side `DraftFusion::Linear`
+    /// projection (`fc.weight`), gated strictly on `fusion.resident.is_trellis()`.
+    pub(crate) fn draft_fusion_input_basis(&self) -> Option<magnitude_family_contracts::InputBasis> {
+        self.draft_input_basis
+            .filter(|_| self.draft_fusion().is_some_and(|w| w.resident.is_trellis()))
     }
 
     /// Resolve the ordered checked-entry topology from the same weight facts
@@ -3950,6 +3961,7 @@ impl ModelLoadPlan {
             prefill_submission: crate::programs::graph::PrefillSubmission::Graphed,
             parks_drafter_for_prefill: false,
             target_readout_vocabulary: None,
+            draft_input_basis: definition.draft.as_ref().and_then(|draft| draft.input_basis),
             role_index,
             bank_table_index: fx_map(),
         };
@@ -5863,8 +5875,10 @@ fn plan_draft_shortlist(
 /// Shared planner for a narrow 2-bit coarse shortlist copy of `Target::Output`
 /// bound at `scope / WeightKind::DraftOutput`. Skipped when the target output
 /// is progressive-eligible (`Q8_0` without softcap, which replaces packed
-/// `Output` with planes), when the vocabulary is small, or when the target
-/// output is already narrow.
+/// `Output` with planes), when the target output is a residual Elastic weight
+/// (`el6`/`el8`, which runs zero-VRAM in-place Chunk-0 coarse readout directly
+/// over resident `Target::Output`), when the vocabulary is small, or when the
+/// target output is already narrow.
 fn plan_target_output_shortlist(
     definition: &ModelDefinition,
     scope: WeightScope,
@@ -5882,6 +5896,9 @@ fn plan_target_output_shortlist(
     }) else {
         return Ok(None);
     };
+    if output.resident.has_trellis_residual() {
+        return Ok(None);
+    }
     let mut transforms = output.descriptor.transforms.clone();
     transforms.push(ImportTransform::Shortlist);
     let mut descriptor = WeightDescriptor {
@@ -8306,6 +8323,7 @@ mod draft_path_floor_tests {
             prefill_submission: crate::programs::graph::PrefillSubmission::Graphed,
             parks_drafter_for_prefill: false,
             target_readout_vocabulary: None,
+            draft_input_basis: None,
             role_index: FxHashMap::default(),
             bank_table_index: FxHashMap::default(),
         };

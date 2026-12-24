@@ -9,6 +9,9 @@
 // -inf.
 #define KERNEL_A SEISMIC_ELEMENT_A
 #define KERNEL_W0 SEISMIC_WEIGHT
+#if SEISMIC_STATIC_COARSE != 0
+#define PACKETS_CONFIG_TRELLIS_COARSE 1
+#endif
 // A selection past the vocabulary reads row 0 (`projection::Weights`).
 #define PROJECTION_TABLE_ROWS SEISMIC_DIM_V
 #include "lib/projection/projection.h"

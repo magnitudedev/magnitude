@@ -188,7 +188,7 @@ pub use planning::{
     ConvolutionBinding, ConvolvedLayerBinding, CorrectorBinding, CorrectorLayerBinding,
     DenseBinding, DenseBranchBinding, DenseScales, DeviceProcessBytes, DraftBlockBinding,
     bank_growth_device_claim_bytes, device_claim_bytes_for_allocations,
-    DraftProgramPlan, DrafterProgramPlan, DraftWidths,
+    DraftProgramPlan, DraftShortlist, DrafterProgramPlan, DraftWidths,
     BankForm, ChargedDraft, EmbeddingBinding, ExecutionPlan, ExecutionPlanDraft, ExecutionPlanner, FeaturesBinding, FloorForms, HeldForm, HeldBound, HeldCharge, Placed, Unplaced, WeightBound,
     FeedForwardProgramSlot, FlightDepth, GraphSlots, HeadBinding, HeadProgramPlan, HostProcessBytes,
     CandidatePool, CandidatesBinding, HostTablePlan, ImportPlan, ImportProgramSlot, IndexerBinding,

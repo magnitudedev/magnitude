@@ -69,6 +69,11 @@ fn readout_project_rows_rows<L: Isa, E: Elements>(
         let value = value * scale.at(token);
         if cap > 0.0 { functions::softcap(cap, value) } else { value }
     };
+    let weight = if cx.dim_coarse() != 0 {
+        cx.arg_weight().trellis_coarse()
+    } else {
+        cx.arg_weight()
+    };
     if cx.dim_i() == 0 {
         // Every row reads the work item's vocabulary rows, those past the
         // vocabulary none.
@@ -79,7 +84,7 @@ fn readout_project_rows_rows<L: Isa, E: Elements>(
             }
         }
         if !real.is_empty() {
-            projection::project_staged_arithmetic(&cx.arg_weight(), real.clone(), staged, quantized, |row, projected| {
+            projection::project_staged_arithmetic(&weight, real.clone(), staged, quantized, |row, projected| {
                 for (column, value) in real.clone().zip(projected) {
                     // SAFETY: each work item owns its columns of every row.
                     unsafe { result.set([row, column], finish(column, *value)) };
@@ -105,7 +110,7 @@ fn readout_project_rows_rows<L: Isa, E: Elements>(
             }
             let q8 = quantized.map(|q8| &q8[row * blocks..(row + 1) * blocks]);
             let mut projected = [0.0];
-            projection::project_arithmetic(&cx.arg_weight(), vocabulary, x, q8, &mut projected);
+            projection::project_arithmetic(&weight, vocabulary, x, q8, &mut projected);
             // SAFETY: each work item owns its columns of every row.
             unsafe { result.set([row, column], finish(vocabulary, projected[0])) };
         }

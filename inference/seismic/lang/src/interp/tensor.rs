@@ -257,15 +257,17 @@ impl TensorData {
         flat: usize,
         role: registry::QuantizedComponent,
     ) -> ReferenceScalar {
-        let Self::Encoded {
-            representation,
-            shape,
-            bytes,
-        } = self
-        else {
-            unreachable!("checked component needs encoded storage")
-        };
-        decode(*representation, shape, bytes, flat, Some(role))
+        match self {
+            Self::Encoded {
+                representation,
+                shape,
+                bytes,
+            } => decode(*representation, shape, bytes, flat, Some(role)),
+            Self::Dense { .. } if !role.requires_packed() => {
+                super::scalar::cast(role.dtype(), self.read_scalar(flat))
+            }
+            Self::Dense { .. } => unreachable!("checked component needs encoded storage"),
+        }
     }
 
     pub(super) fn write(&mut self, flat: usize, value: ReferenceScalar) {
