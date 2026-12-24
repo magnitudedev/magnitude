@@ -58,7 +58,12 @@ kernel void readout_features_rows(
                     squares = metal::fma(v, v, squares);
                 }
             }
-            const float total = reduce::group_sum<8>(squares, partials, sg, lane);
+            const float sg_sum = simd_sum(squares);
+            if (lane == 0u)
+                partials[sg] = sg_sum;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const float total = ((partials[0] + partials[1]) + (partials[2] + partials[3]))
+                + ((partials[4] + partials[5]) + (partials[6] + partials[7]));
             const float inverse = metal::rsqrt(total / float(width) + epsilon);
             if (store_vec) {
                 device const Norm::storage *norm_base = reinterpret_cast<device const Norm::storage *>(norm);
@@ -120,7 +125,12 @@ kernel void readout_features_rows(
                     squares = metal::fma(v, v, squares);
                 }
             }
-            const float total = reduce::group_sum<8>(squares, partials, sg, lane);
+            const float sg_sum = simd_sum(squares);
+            if (lane == 0u)
+                partials[sg] = sg_sum;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const float total = ((partials[0] + partials[1]) + (partials[2] + partials[3]))
+                + ((partials[4] + partials[5]) + (partials[6] + partials[7]));
             const float inverse = metal::rsqrt(total / float(width) + epsilon);
             if (store_vec) {
                 device const Norm::storage *norm_base = reinterpret_cast<device const Norm::storage *>(norm);

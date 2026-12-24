@@ -214,11 +214,46 @@ inline float gemv_step_add(float acc, thread const typename W::packet &k, uint s
 }
 
 // Accumulate one loaded packet (chunk-local `local` of a chunk of `count`)
-// into the accumulators of all MAXM staged rows.
+// into the accumulators of all MAXM staged rows, decoding Trellis weights
+// from constant memory when no threadgroup LUT is staged.
+template <typename W, typename U, bool PAIRED, uint R, uint MAXM, typename A, bool F32 = false>
+inline void gemv_accumulate(thread float (&acc)[R][MAXM], thread float (&acc2)[R][MAXM],
+    thread const gemv_packets<W, U, PAIRED, R> &packets, uint local, uint count, threadgroup const uint4 *words) {
+    PROJECTION_UNROLL
+    for (uint step = 0; step < 4; ++step) {
+        float4 ae[R], ao[R], be[R], bo[R];
+        PROJECTION_UNROLL
+        for (uint r = 0; r < R; ++r) {
+            gemv_step_weights<W>(packets.a[r], step, ae[r], ao[r]);
+            if (PAIRED)
+                gemv_step_weights<U>(packets.b[r], step, be[r], bo[r]);
+        }
+        PROJECTION_UNROLL
+        for (uint m = 0; m < MAXM; ++m) {
+            float4 xe, xo;
+            if constexpr (F32) {
+                threadgroup const float4 *floats = reinterpret_cast<threadgroup const float4 *>(words);
+                xe = floats[gemv_word(local, step, m, count)];
+                xo = floats[gemv_word(local, step, m, count) + 4u * MAXM * count];
+            } else {
+                A::split8(words[gemv_word(local, step, m, count)], xe, xo);
+            }
+            PROJECTION_UNROLL
+            for (uint r = 0; r < R; ++r) {
+                acc[r][m] = gemv_step_add<W>(acc[r][m], packets.a[r], step, ae[r], ao[r], xe, xo);
+                if (PAIRED)
+                    acc2[r][m] = gemv_step_add<U>(acc2[r][m], packets.b[r], step, be[r], bo[r], xe, xo);
+            }
+        }
+    }
+}
+
+// Same as above, decoding Trellis weights through a staged threadgroup LUT
+// (must be non-null whenever W or U is a Trellis weight).
 template <typename W, typename U, bool PAIRED, uint R, uint MAXM, typename A, bool F32 = false>
 inline void gemv_accumulate(thread float (&acc)[R][MAXM], thread float (&acc2)[R][MAXM],
     thread const gemv_packets<W, U, PAIRED, R> &packets, uint local, uint count, threadgroup const uint4 *words,
-    threadgroup const uint *trellis_lut = nullptr) {
+    threadgroup const uint *trellis_lut) {
     PROJECTION_UNROLL
     for (uint step = 0; step < 4; ++step) {
         float4 ae[R], ao[R], be[R], bo[R];
@@ -1021,6 +1056,11 @@ inline void gemv_prestaged_one(thread const RawIn &raw, thread const Out &out, t
     const uint first_row = ((tile * SIMDGROUPS + sg) * (32u / LANES) + group) * R;
     const bool active = first_row < rows;
     const uint packets = k >> 5u;
+    constexpr bool HAS_TRELLIS =
+        (packets::trellis_grid<W>::value != 0u) || (PAIRED && packets::trellis_grid<U>::value != 0u);
+    threadgroup uint *trellis_lut = HAS_TRELLIS ? reinterpret_cast<threadgroup uint *>(shared) : nullptr;
+    if constexpr (HAS_TRELLIS)
+        packets::stage_trellis_lut<W, U>(trellis_lut, sg * 32u + lane, SIMDGROUPS * 32u);
     constexpr bool preload_before_stage = !(PAIRED && R >= 4u);
     gemv_rows<W, U, PAIRED, R, (R == 1u)> at;
     gemv_packets<W, U, PAIRED, R> current;
@@ -1028,15 +1068,17 @@ inline void gemv_prestaged_one(thread const RawIn &raw, thread const Out &out, t
         at.locate(w, u, first_row, rows);
         if constexpr (preload_before_stage) {
             if (sub < packets)
-                current.load(w, u, at, sub);
+                current.load_simd(w, u, at, sub, sub);
         }
     }
     typename early<Out>::values loaded = {};
     if (gemv_emit<false>::template ahead<PAIRED, R, 1u, LANES>() && active && sub < R && first_row + sub < rows)
         loaded = early<Out>::load(out, 0u, first_row + sub);
-    threadgroup uint4 *words = reinterpret_cast<threadgroup uint4 *>(shared);
-    if (rht_mode_of<RawIn>::value != 0u || !ordered_stage_single_gemv_words<SIMDGROUPS>(raw, k, shared, sg, lane)) {
-        threadgroup float *smem_inv = reinterpret_cast<threadgroup float *>(shared);
+    threadgroup uchar *stage_shared = shared + (HAS_TRELLIS ? packets::TRELLIS_LUT_BYTES : 0u);
+    threadgroup uint4 *words = reinterpret_cast<threadgroup uint4 *>(stage_shared);
+    if (rht_mode_of<RawIn>::value != 0u || (HAS_TRELLIS && k < 512u)
+        || !ordered_stage_single_gemv_words<SIMDGROUPS>(raw, k, stage_shared, sg, lane)) {
+        threadgroup float *smem_inv = reinterpret_cast<threadgroup float *>(stage_shared);
         raw.ordered_inverses(1u, smem_inv, sg, lane, SIMDGROUPS);
         const float inv0 = smem_inv[0];
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1046,7 +1088,7 @@ inline void gemv_prestaged_one(thread const RawIn &raw, thread const Out &out, t
     }
     if constexpr (!preload_before_stage) {
         if (active && sub < packets)
-            current.load(w, u, at, sub);
+            current.load_simd(w, u, at, sub, sub);
     }
     float acc[R][1], acc2[R][1];
     PROJECTION_UNROLL
@@ -1056,8 +1098,8 @@ inline void gemv_prestaged_one(thread const RawIn &raw, thread const Out &out, t
         for (uint local = sub; local < packets; local += LANES) {
             gemv_packets<W, U, PAIRED, R> next;
             if (local + LANES < packets)
-                next.load(w, u, at, local + LANES);
-            gemv_accumulate<W, U, PAIRED, R, 1u, A>(acc, acc2, current, local, packets, words);
+                next.load_simd(w, u, at, local + LANES, sub);
+            gemv_accumulate<W, U, PAIRED, R, 1u, A>(acc, acc2, current, local, packets, words, trellis_lut);
             current = next;
         }
     }

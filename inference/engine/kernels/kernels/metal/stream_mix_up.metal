@@ -22,11 +22,14 @@ typedef projection::operands<OPERAND_RECIPE> Operands;
 
 #ifdef SEISMIC_BUFFER_SCRATCH_PER_STREAM
 #define PER_STREAM_PARAM device uchar *per_stream [[buffer(SEISMIC_BUFFER_SCRATCH_PER_STREAM)]],
+#else
+#define PER_STREAM_PARAM
+#endif
+#if defined(SEISMIC_BUFFER_SCRATCH_PER_STREAM) && (SEISMIC_STATIC_S > 1)
 #define MIX_UP_OUT_PTR element::out_over_scratch<element::F32>(per_stream)
 #define MIX_UP_OUT_STRIDE_0 ulong(SEISMIC_DIM_S * SEISMIC_DIM_H)
 #define MIX_UP_OUT_STRIDE_1 1ul
 #else
-#define PER_STREAM_PARAM
 #define MIX_UP_OUT_PTR element::Out<element::F32>(result_cells)
 #define MIX_UP_OUT_STRIDE_0 SEISMIC_RESULT_0_STRIDE_0
 #define MIX_UP_OUT_STRIDE_1 SEISMIC_RESULT_0_STRIDE_1
@@ -58,7 +61,7 @@ typedef projection::operands<OPERAND_RECIPE> Operands;
     RHT_STAGED_PARAM                                                                    \
     constant ulong *seismic_words [[buffer(SEISMIC_BUFFER_WORDS)]]
 
-#ifdef SEISMIC_BUFFER_SCRATCH_RHT_STAGED
+#if defined(SEISMIC_BUFFER_SCRATCH_RHT_STAGED) && (SEISMIC_STATIC_RHT != 0)
 #define MIX_UP_IN_DEF                                                                   \
     const projection::Plain<activation_element, projection::AllRows> in{rht_staged, k, 1, k, {}}
 #else

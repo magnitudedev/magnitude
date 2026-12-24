@@ -150,6 +150,7 @@ struct Weights<readout::ProgressiveTop> {
         return {progressive_high(top + ulong(n) * top_stride, p), float(PROGRESSIVE_COARSE_SCALE) * s,
             PROGRESSIVE_COARSE_BIAS * s};
     }
+    readout::ProgressiveTop::packet packet_simd(uint n, uint p, uint) const { return packet(n, p); }
     // The planes keep no coefficient run (every packet has its own scale)
     // and no row tiles.
     packets::Block<readout::ProgressiveTop>::state run(uint, uint) const { return {}; }
@@ -193,6 +194,7 @@ struct Weights<readout::ProgressiveExact> {
             uint4(bit3[ulong(n) * bit3_stride + p], low[0], PROGRESSIVE_LOW_PLANES == 3u ? low[rest_plane] : 0u, PROGRESSIVE_LOW_PLANES == 3u ? low[2u * rest_plane] : 0u),
             float(scales[ulong(n) * scale_stride + p])};
     }
+    readout::ProgressiveExact::packet packet_simd(uint n, uint p, uint) const { return packet(n, p); }
     // The planes keep no coefficient run: every packet has its own scale.
     packets::Block<readout::ProgressiveExact>::state run(uint, uint) const { return {}; }
     readout::ProgressiveExact::packet packet(uint n, uint p,

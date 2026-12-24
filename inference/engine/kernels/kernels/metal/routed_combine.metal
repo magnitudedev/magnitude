@@ -27,9 +27,12 @@ constant constexpr uint combine_threads = 256;
 
 #ifdef SEISMIC_BUFFER_SCRATCH_RHT_STAGED
 #define COMBINE_RHT_STAGED_PARAM device uchar *rht_staged [[buffer(SEISMIC_BUFFER_SCRATCH_RHT_STAGED)]],
-#define COMBINE_EXPAND_IN routed::activation(rht_staged, k, 1, k)
 #else
 #define COMBINE_RHT_STAGED_PARAM
+#endif
+#if defined(SEISMIC_BUFFER_SCRATCH_RHT_STAGED) && (SEISMIC_STATIC_SRHT != 0)
+#define COMBINE_EXPAND_IN routed::activation(rht_staged, k, 1, k)
+#else
 #define COMBINE_EXPAND_IN routed::activation(normalized, SEISMIC_NORMALIZED_STRIDE_0, SEISMIC_NORMALIZED_STRIDE_1, k)
 #endif
 

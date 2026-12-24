@@ -17,13 +17,19 @@
     ((uint(SEISMIC_STATIC_RHT) != 0u && (((uint(SEISMIC_STATIC_RHT_MASK) >> (s)) & 1u) != 0u)) \
         ? uint(SEISMIC_STATIC_RHT)                                                      \
         : 0u)
+#if SEISMIC_STATIC_RHT != 0 && SEISMIC_STATIC_RHT_MASK < 15
+#define PROJECTION_MIXED_RHT 1
+#endif
 #ifdef SEISMIC_BUFFER_SCRATCH_UNROTATED
 #define UNROTATED_PARAM device uchar *unrotated [[buffer(SEISMIC_BUFFER_SCRATCH_UNROTATED)]],
+#else
+#define UNROTATED_PARAM
+#endif
+#if defined(SEISMIC_BUFFER_SCRATCH_UNROTATED) && defined(PROJECTION_MIXED_RHT)
 #define UNROTATED_IN_DEF                                                                \
     const projection::Plain<activation_element, projection::AllRows> in_unrotated{unrotated, k, 1, k, {}};
 #define PROJECTION_SEGMENT_IN(s) (PROJECTION_SEGMENT_RHT(s) != 0u ? in : in_unrotated)
 #else
-#define UNROTATED_PARAM
 #define UNROTATED_IN_DEF
 #endif
 #include "lib/projection/projection.h"
