@@ -1223,6 +1223,7 @@ fn block_graph<'a, G: GraphDraft + 'a>(
                 rows.clone(),
                 epsilon.f32(),
                 false,
+                None,
                 weights,
                 constants,
             )?
