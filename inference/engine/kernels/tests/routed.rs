@@ -1158,6 +1158,25 @@ fn native_group_matches_portable_tables_on(device: &seismic::Device) {
     }
 }
 
+#[test]
+fn vulkan_group_large_expert_stable_scatter() {
+    let Some(device) = seismic_native_tests::every_device()
+        .into_iter()
+        .find(|device| device.backend() == BackendName::Vulkan)
+    else {
+        return;
+    };
+    for experts in [257, 512] {
+        // A full batch for one expert, then mixed batches and a partial
+        // final chunk. Check all positions, including duplicate choices.
+        let mut case = GroupCase::new(517, experts, 32);
+        case.routes[..256].fill((experts - 1) as i32);
+        case.routes[256] = (experts - 1) as i32;
+        let actual = case.contract(case.native(&device, None, case.rows, case.rows));
+        assert_eq!(actual, case.contract(case.host()), "experts {experts}");
+    }
+}
+
 /// Vulkan `routed_group` ignores route IDs outside `[0, E)` (`-1`, `E`, `E + 5`)
 /// in both the `E <= 256` per-subgroup histogram path and the `E > 256` batched
 /// scatter fallback, contributing no counts/placements and leaving poisoned
