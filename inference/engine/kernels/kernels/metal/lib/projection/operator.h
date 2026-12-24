@@ -23,11 +23,11 @@
     } else if (TILED == 1 && projection::gemv_tile_row_serves(w0) &&                                            \
         (!(PAIRED) || projection::gemv_tile_row_serves(w1))) {                                                  \
         PROJECTION_FOR_##COUNT##_ROWS(rows,                                                                     \
-            projection::gemv_tile_row<W0, W1, PAIRED, ROWS, MAXM, LANES>(                                       \
+            projection::gemv_tile_row<W0, W1, PAIRED, ROWS, MAXM, LANES, projection::gemv_stage_packet_rows, true>( \
                 x, out, w0, w1, rows, n, k, tile, shared, simdgroups, sg, lane));                               \
     } else {                                                                                                    \
         PROJECTION_FOR_##COUNT##_ROWS(rows,                                                                     \
-            projection::gemv_form<W0, W1, PAIRED, ROWS, MAXM, LANES, (TILED == 2), (STAGE == 1)>(              \
+            projection::gemv_form<W0, W1, PAIRED, ROWS, MAXM, LANES, (TILED == 2), (STAGE == 1), true>(         \
                 x, out, w0, w1, rows, n, k, tile, shared, simdgroups, sg, lane));                               \
     }
 
@@ -101,6 +101,7 @@
 #define PROJECTION_ROW_ARGUMENTS                                                                                \
     threadgroup uchar *shared [[threadgroup(0)]],                                                               \
     uint3 position [[threadgroup_position_in_grid]],                                                            \
+    uint3 grid [[threadgroups_per_grid]],                                                                       \
     uint simdgroups [[simdgroups_per_threadgroup]],                                                             \
     uint sg [[simdgroup_index_in_threadgroup]],                                                                 \
     uint lane [[thread_index_in_simdgroup]]
@@ -133,13 +134,36 @@
     const auto x = Operands::rows(input, m, k, globals, simdgroups, sg, lane);                                  \
     PROJECTION_GEMV(packets::W0, packets::W0, false, ROWS, LANES, TILED, COUNT, x, out, w, w, m, n, k)
 
+namespace projection {
+struct SingleBatchPartial {
+    device float *y;
+    ulong n;
+    void store(uint m, uint col, float value) const { y[ulong(m) * n + col] = value; }
+};
+} // namespace projection
+
 #define PROJECTION_SINGLE_BATCH                                                                                 \
     const uint tile = position.x;                                                                               \
-    PROJECTION_OPERANDS(PROJECTION_GROUP(position.z));                                                          \
-    constexpr bool QMATRIX_STATIC = (PROJECTION_GROUPS == 1) && (PROJECTION_GATHERED == 0)                      \
-        && projection::matrix_form<packets::W0>::available;                                                     \
-    PROJECTION_BATCH(packets::W0, packets::W0, false, BATCH_ROWS, BATCH_PARTS, QMATRIX_STATIC, in, out, w, w,   \
-        m, n, k)
+    const uint batch_splits = grid.z / uint(PROJECTION_GROUPS);                                                 \
+    const uint group = PROJECTION_GROUP(position.z / batch_splits);                                             \
+    PROJECTION_OPERANDS(group);                                                                                 \
+    if (batch_splits > 1u) {                                                                                    \
+        const uint part = (PROJECTION_GROUPS == 1) ? position.z : (position.z % batch_splits);                  \
+        const uint total_packets = k >> 5u;                                                                     \
+        const uint pkt_begin = part * total_packets / batch_splits;                                             \
+        const uint pkt_end = (part + 1u) * total_packets / batch_splits;                                        \
+        const uint sub_width = (part + 1u == batch_splits) ? (k - pkt_begin * 32u)                              \
+                                                           : ((pkt_end - pkt_begin) * 32u);                     \
+        const projection::SingleBatchPartial out_part{                                                          \
+            PROJECTION_PARTIALS(partials, group, batch_splits) + ulong(part) * m * n, n};                       \
+        projection::gemv_batch_runtime<packets::W0, BATCH_ROWS>(in, out_part, w, m, n, sub_width, tile, shared, \
+            simdgroups, sg, lane, pkt_begin, pkt_begin * 32u);                                                  \
+    } else {                                                                                                    \
+        constexpr bool QMATRIX_STATIC = (PROJECTION_GROUPS == 1) && (PROJECTION_GATHERED == 0)                  \
+            && projection::matrix_form<packets::W0>::available;                                                 \
+        PROJECTION_BATCH(packets::W0, packets::W0, false, BATCH_ROWS, BATCH_PARTS, QMATRIX_STATIC, in, out, w,  \
+            w, m, n, k)                                                                                         \
+    }
 
 // The batched launch over the rows each threadgroup forms as the GEMV does
 // (`PROJECTION_GEMV_INPUT`), for an entry that stages none to 16 rows.
@@ -252,7 +276,7 @@
 // memory a kernel does not use still slows its products.
 #define PROJECTION_SINGLE_INT8                                                                                  \
     constexpr bool PATH = projection::int8_path<packets::W0>();                                                 \
-    threadgroup float4 shared_words[PATH ? 1 : projection::gemm_tile<64, 64>::bytes / 16];                      \
+    threadgroup float4 shared_words[PATH ? 1 : projection::gemm_tile<64, 64>::shared_bytes / 16];                      \
     threadgroup uchar *shared = reinterpret_cast<threadgroup uchar *>(shared_words);                            \
     PROJECTION_OPERANDS(0u);                                                                                    \
     PROJECTION_SINGLE_INT8_SCRATCH;                                                                             \
@@ -407,7 +431,7 @@
 #define PROJECTION_PAIRED_INT8                                                                                  \
     constexpr bool PATH = PROJECTION_PAIRED_INT8_PATH;                                                          \
     threadgroup float exchange[PATH ? 2 * 32 * 32 : 1];                                                         \
-    threadgroup float4 shared_words[PATH ? 1 : projection::gemm_tile<64, 64>::bytes / 16];                      \
+    threadgroup float4 shared_words[PATH ? 1 : projection::gemm_tile<64, 64>::shared_bytes / 16];                      \
     threadgroup uchar *shared = reinterpret_cast<threadgroup uchar *>(shared_words);                            \
     PROJECTION_OPERANDS;                                                                                        \
     PROJECTION_PAIRED_INT8_SCRATCH;                                                                             \
@@ -689,6 +713,15 @@ inline void segment_batch(thread const In &in, thread const Out &out, thread con
             return;
         }
     }
+#if SEISMIC_HAS_TENSOR_OPS
+    if constexpr (!QMATRIX && !PAIRED && !COLUMNS && PARTS == 4u && BATCH_ROWS == 2u
+        && packets::trellis_grid<W>::value != 0u) {
+        if (tile * 16u >= n)
+            return;
+        gemv_batch_tensor_trellis_reg_16x8x32_ksplit4<W>(in, out, w, m, n, k, tile, shared, sg, lane);
+        return;
+    }
+#endif
     if (tile * simdgroups * BATCH_ROWS * 8u >= n)
         return;
     if constexpr (PAIRED)
@@ -855,7 +888,8 @@ inline void segment_tall(thread const In &in, thread const Out &out, thread cons
     PROJECTION_OPERANDS;                                                                                        \
     constexpr bool QMATRIX_STATIC = false PROJECTION_EACH_SEGMENT(PROJECTION_SEGMENT_HAS_MATRIX, );             \
     const bool qmatrix = QMATRIX_STATIC && (k % 32u == 0u);                                                     \
-    const uint per = qmatrix ? 8u * simdgroups / BATCH_PARTS : 8u * simdgroups * BATCH_ROWS;                    \
+    const uint per = qmatrix ? 8u * simdgroups / BATCH_PARTS                                                    \
+        : ((!QMATRIX_STATIC && BATCH_PARTS == 4u) ? (8u * BATCH_ROWS) : (8u * simdgroups * BATCH_ROWS));        \
     PROJECTION_SEGMENT_FIND(position.x, per);                                                                   \
     PROJECTION_SEGMENTED_ZEROS(0u, m, per, simdgroups * 32u);                                                   \
     if constexpr (QMATRIX_STATIC) {                                                                             \
@@ -1288,7 +1322,8 @@ struct PartPartial {
 #define PROJECTION_SEGMENT_PART_GEMV(s, COUNT)                                                                  \
     else if (segment == s##u)                                                                                   \
         PROJECTION_FOR_##COUNT##_ROWS(m,                                                                        \
-            projection::gemv_runtime<PROJECTION_PACKET(s), ROWS, MAXM, LANES, (STAGE == 1)>(x,                  \
+            projection::gemv_runtime<PROJECTION_PACKET(s), ROWS, MAXM, LANES, (STAGE == 1),                     \
+                projection::gemv_stage_packet_rows, true>(x,                                                    \
             projection::PartPartial{sums.y, sums.row, sums.column + PROJECTION_FIRST_##s}, w##s, m,             \
             uint(PROJECTION_N##s), width, local, shared, simdgroups, sg, lane, part * (width / 32u)));
 

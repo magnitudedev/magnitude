@@ -209,8 +209,9 @@ kernel void routed_expand_gathered_one(
         const uint rows = chosen.count;                                                                                \
         PROJECTION_OPERANDS_SHARED(globals, EXPERT_RECIPE);                                                            \
         if constexpr (IS_MATRIX) {                                                                                     \
-            const projection::Plain<A, routed::Listed> in{normalized, SEISMIC_NORMALIZED_STRIDE_0,                     \
-                SEISMIC_NORMALIZED_STRIDE_1, uint(SEISMIC_DIM_H), routed::Listed{chosen.rows}};                        \
+            const auto in = projection::with_rht<uint(SEISMIC_STATIC_RHT)>(                                            \
+                projection::Plain<A, routed::Listed>{normalized, SEISMIC_NORMALIZED_STRIDE_0,                          \
+                    SEISMIC_NORMALIZED_STRIDE_1, uint(SEISMIC_DIM_H), routed::Listed{chosen.rows}});                   \
             const auto out = projection::scaling<(SEISMIC_DIM_GS + SEISMIC_DIM_US != 0), (SEISMIC_DIM_GR > 1),         \
                 (SEISMIC_DIM_UR > 1)>::wrap(                                                                           \
                 routed::ChoiceRows<projection::SiluMul<A>>{                                                            \
@@ -249,8 +250,9 @@ kernel void routed_expand_gathered_one(
             SEISMIC_DIM_H);                                                                                            \
         const uint rows = uint(SEISMIC_DIM_M);                                                                         \
         PROJECTION_OPERANDS_SHARED(globals, SHARED_RECIPE);                                                            \
-        const auto in = routed::activation(normalized, SEISMIC_NORMALIZED_STRIDE_0, SEISMIC_NORMALIZED_STRIDE_1,       \
-            uint(SEISMIC_DIM_H));                                                                                      \
+        const auto in = projection::with_rht<uint(SEISMIC_STATIC_SRHT)>(                                               \
+            routed::activation(normalized, SEISMIC_NORMALIZED_STRIDE_0, SEISMIC_NORMALIZED_STRIDE_1,                   \
+                uint(SEISMIC_DIM_H)));                                                                                 \
         const auto out = projection::scaling<(SEISMIC_DIM_SGS + SEISMIC_DIM_SUS != 0), (SEISMIC_DIM_SGS > 1),          \
             (SEISMIC_DIM_SUS > 1)>::wrap(                                                                              \
             projection::SiluMul<A>{shared_product, SEISMIC_RESULT_1_STRIDE_0, SEISMIC_RESULT_1_STRIDE_1},              \

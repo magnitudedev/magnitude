@@ -5080,7 +5080,12 @@ fn vulkan_elastic_and_rht256_wave64_llpc_hazards() {
     requests.push(request(
         "readout_project_rows",
         &[("A", bf16), ("OW", eq4)],
-        &[("D", 768), ("V", 32000), ("S", 512), ("I", 1), ("WS", 0), ("RHT", 1)],
+        &[("D", 768), ("V", 32000), ("S", 512), ("I", 1), ("WS", 0), ("RHT", 1), ("COARSE", 0)],
+    ));
+    requests.push(request(
+        "readout_project_rows",
+        &[("A", bf16), ("OW", eq6)],
+        &[("D", 768), ("V", 32000), ("S", 512), ("I", 0), ("WS", 0), ("RHT", 1), ("COARSE", 1)],
     ));
     requests.push(request(
         "stream_mix_down",

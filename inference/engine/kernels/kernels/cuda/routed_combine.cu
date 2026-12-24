@@ -12,6 +12,7 @@
 #define KERNEL_W1 SEISMIC_SHARED_GATE
 #define KERNEL_W2 SEISMIC_SHARED_UP
 #include "lib/projection/projection.cuh"
+#include "lib/routed/routed.cuh"
 
 template <unsigned BM> struct CombineShape;
 template <> struct CombineShape<32> { using type = projection::GemmShape<32, 2, 4, 3>; };
@@ -242,6 +243,12 @@ struct CombineEpi {
 #define COMBINE_NORM_STRIDE SEISMIC_NORMALIZED_STRIDE_0
 #endif
 
+#ifdef SEISMIC_BUFFER_SCRATCH_RHT_PRODUCT
+#define COMBINE_RHT_PRODUCT_PTR SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_RHT_PRODUCT)
+#else
+#define COMBINE_RHT_PRODUCT_PTR SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PRODUCT)
+#endif
+
 #define COMBINE_SHARED_EXPAND_SCALED(epi)                                                                          \
     projection::scaling<(SEISMIC_DIM_SGS + SEISMIC_DIM_SUS != 0), (SEISMIC_DIM_SGS > 1),                           \
                         (SEISMIC_DIM_SUS > 1)>::wrap(                                                              \
@@ -252,6 +259,7 @@ struct CombineEpi {
                                                            SEISMIC_DIM_SUS, SEISMIC_SHARED_UP_SCALE_STRIDE_0))
 
 #ifdef SEISMIC_FORMING_ROUTED_COMBINE_RHT_STAGE
+template <unsigned INT8>
 __global__ void routed_combine_rht_stage(SEISMIC_KERNEL_PARAMS) {
     const projection::Plain<Act, projection::AllRows> source{SEISMIC_PTR(SEISMIC_BUFFER_NORMALIZED),
                                                              SEISMIC_NORMALIZED_STRIDE_0, projection::AllRows{}};
@@ -264,13 +272,19 @@ __global__ void routed_combine_rht_stage(SEISMIC_KERNEL_PARAMS) {
 template <unsigned INT8, unsigned K64, unsigned OPERAND>
 __global__ void routed_combine_stage(SEISMIC_KERNEL_PARAMS) {
     using Operands = typename projection::GemmOperands<OPERAND>::type;
-    const projection::Plain<Act, projection::AllRows> source{COMBINE_NORM_SRC, COMBINE_NORM_STRIDE, projection::AllRows{}};
-    if constexpr (GROUPED_S8)
+    if constexpr (GROUPED_S8) {
+        const projection::Plain<Act, projection::AllRows> raw{SEISMIC_PTR(SEISMIC_BUFFER_NORMALIZED),
+                                                              SEISMIC_NORMALIZED_STRIDE_0, projection::AllRows{}};
         projection::stage_row_s8<EXPAND_ENTRIES, EXPAND_K64>(
-            source, blockIdx.x, SEISMIC_DIM_H, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_STAGED),
-                                 reinterpret_cast<float2 *>(SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_GROUPS)));
-    else
-        projection::materialize_operand_row<Operands>(source, blockIdx.x, SEISMIC_DIM_H, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_STAGED));
+            projection::with_rht<SEISMIC_STATIC_SRHT>(raw), blockIdx.x, SEISMIC_DIM_H,
+            SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_STAGED),
+            reinterpret_cast<float2 *>(SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_GROUPS)));
+    } else {
+        const projection::Plain<Act, projection::AllRows> source{COMBINE_NORM_SRC, COMBINE_NORM_STRIDE,
+                                                                 projection::AllRows{}};
+        projection::materialize_operand_row<Operands>(source, blockIdx.x, SEISMIC_DIM_H,
+                                                      SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_STAGED));
+    }
 }
 #endif
 
@@ -278,6 +292,7 @@ __global__ void routed_combine_stage(SEISMIC_KERNEL_PARAMS) {
 template <unsigned INT8, unsigned K64, unsigned OPERAND, unsigned BM, unsigned SPLIT>
 __global__ void routed_combine_expand(SEISMIC_KERNEL_PARAMS) {
     constexpr bool S8 = GROUPED_S8;
+    constexpr bool FUSED_S8 = S8 && (SEISMIC_STATIC_SRHTD == 0);
     constexpr bool STAGED = S8 || OPERAND == 1;
     using Operands = typename projection::GemmOperands<OPERAND>::type;
     using Shape = typename CombineShape<BM>::type;
@@ -295,12 +310,21 @@ __global__ void routed_combine_expand(SEISMIC_KERNEL_PARAMS) {
             (unsigned)SEISMIC_DIM_M, SEISMIC_DIM_H, blockIdx.x, SEISMIC_DIM_S,
             KERNEL_W1_AT(SEISMIC_PTR(SEISMIC_BUFFER_SHARED_GATE)),
             KERNEL_W2_AT(SEISMIC_PTR(SEISMIC_BUFFER_SHARED_UP)), epi, blockIdx.z, SPLIT);
-    } else if constexpr (S8) {
+    } else if constexpr (FUSED_S8) {
         const auto inner = COMBINE_SHARED_EXPAND_SCALED(
             (projection::Glu<Act, Act>{element::out_over_scratch<Act>(nullptr), SEISMIC_DIM_S, 0}));
         const projection::FusedS8Epi<Act, DOWN_ENTRIES, DOWN_K64, decltype(inner)> epi{
             inner, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PRODUCT_CODES),
             reinterpret_cast<float2 *>(SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PRODUCT_GROUPS)), 0ull, SEISMIC_DIM_S};
+        projection::gemm_run<Shape, true, EXPAND_ENTRIES, Operands, EXPAND_K64>(
+            reinterpret_cast<projection::u8 *>(dynamic_shared), SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_STAGED),
+            SEISMIC_DIM_H, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_GROUPS), (unsigned)SEISMIC_DIM_M, SEISMIC_DIM_H,
+            blockIdx.x, SEISMIC_DIM_S, KERNEL_W1_AT(SEISMIC_PTR(SEISMIC_BUFFER_SHARED_GATE)),
+            KERNEL_W2_AT(SEISMIC_PTR(SEISMIC_BUFFER_SHARED_UP)), epi);
+    } else if constexpr (S8) {
+        // SRHTD != 0: emit BF16/F16 activated product for fused RHT256 + S8 quantize.
+        const auto epi = COMBINE_SHARED_EXPAND_SCALED((projection::Glu<Act, Act>{
+            element::out_over_scratch<Act>(COMBINE_RHT_PRODUCT_PTR), SEISMIC_DIM_S, 0}));
         projection::gemm_run<Shape, true, EXPAND_ENTRIES, Operands, EXPAND_K64>(
             reinterpret_cast<projection::u8 *>(dynamic_shared), SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_STAGED),
             SEISMIC_DIM_H, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_GROUPS), (unsigned)SEISMIC_DIM_M, SEISMIC_DIM_H,
@@ -334,6 +358,7 @@ __global__ void routed_combine_expand_finalize(SEISMIC_KERNEL_PARAMS) {
 #endif
 
 #ifdef SEISMIC_FORMING_ROUTED_COMBINE_RHT_PRODUCT
+template <unsigned INT8>
 __global__ void routed_combine_rht_product(SEISMIC_KERNEL_PARAMS) {
     const projection::u64 row = (projection::u64)blockIdx.x * 8u + (threadIdx.x >> 5u);
     if (row >= SEISMIC_DIM_M)
@@ -349,28 +374,52 @@ __global__ void routed_combine_rht_product(SEISMIC_KERNEL_PARAMS) {
         for (int j = 0; j < 8; ++j)
             v[j] = src.at(base + (projection::u64)j);
         rht::fwht_256_warp_mode<SEISMIC_STATIC_SRHTD>(v, lane);
-        const float lo[4] = {v[0], v[1], v[2], v[3]};
-        const float hi[4] = {v[4], v[5], v[6], v[7]};
-        dst.template put_span<4>(base, lo);
-        dst.template put_span<4>(base + 4ull, hi);
+        dst.template put_span<8>(base, v);
     }
+}
+#endif
+
+#ifdef SEISMIC_FORMING_ROUTED_COMBINE_RHT_QUANTIZE
+template <unsigned INT8, unsigned K64, unsigned OPERAND, unsigned SPLIT>
+__global__ void routed_combine_rht_quantize(SEISMIC_KERNEL_PARAMS) {
+    const projection::u64 row = (projection::u64)blockIdx.x * 8u + (threadIdx.x >> 5);
+    if (row >= SEISMIC_DIM_M)
+        return;
+    routed::rht_quantize_row_s8_warp<Act, DOWN_ENTRIES, DOWN_K64>(
+        COMBINE_RHT_PRODUCT_PTR + row * SEISMIC_DIM_S * Act::bytes, (projection::u32)row, SEISMIC_DIM_S,
+        SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PRODUCT_CODES),
+        reinterpret_cast<float2 *>(SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PRODUCT_GROUPS)),
+        [](float (&v)[8], projection::u64, unsigned int lane) {
+            rht::fwht_256_warp_mode<SEISMIC_STATIC_SRHTD>(v, lane);
+        });
 }
 #endif
 
 // Each product row's s8 row and groups, the int8 down GEMM's operands (a
 // launch of INT8 = 1 and SPLIT > 1 alone; SPLIT == 1 quantizes in `expand`'s
-// fused epilogue, 8 rows per 256-thread block, 1 warp/row).
+// fused epilogue, or `routed_combine_rht_quantize` when `SRHTD != 0`, 8 rows
+// per 256-thread block, 1 warp/row).
 #ifdef SEISMIC_FORMING_ROUTED_COMBINE_QUANTIZE
 template <unsigned INT8, unsigned K64, unsigned OPERAND, unsigned SPLIT>
 __global__ void routed_combine_quantize(SEISMIC_KERNEL_PARAMS) {
     const projection::u64 row = (projection::u64)blockIdx.x * 8u + (threadIdx.x >> 5);
     if (row >= SEISMIC_DIM_M)
         return;
-    projection::stage_row_s8_warp<DOWN_ENTRIES, DOWN_K64>(
-        projection::Plain<Act, projection::AllRows>{SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PRODUCT), SEISMIC_DIM_S,
-                                                    projection::AllRows{}},
-        (projection::u32)row, SEISMIC_DIM_S, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PRODUCT_CODES),
-        reinterpret_cast<float2 *>(SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PRODUCT_GROUPS)));
+    if constexpr (SEISMIC_STATIC_SRHTD != 0) {
+        routed::rht_quantize_row_s8_warp<Act, DOWN_ENTRIES, DOWN_K64>(
+            SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PRODUCT) + row * SEISMIC_DIM_S * Act::bytes, (projection::u32)row,
+            SEISMIC_DIM_S, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PRODUCT_CODES),
+            reinterpret_cast<float2 *>(SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PRODUCT_GROUPS)),
+            [](float (&v)[8], projection::u64, unsigned int lane) {
+                rht::fwht_256_warp_mode<SEISMIC_STATIC_SRHTD>(v, lane);
+            });
+    } else {
+        projection::stage_row_s8_warp<DOWN_ENTRIES, DOWN_K64>(
+            projection::Plain<Act, projection::AllRows>{SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PRODUCT), SEISMIC_DIM_S,
+                                                        projection::AllRows{}},
+            (projection::u32)row, SEISMIC_DIM_S, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PRODUCT_CODES),
+            reinterpret_cast<float2 *>(SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PRODUCT_GROUPS)));
+    }
 }
 #endif
 

@@ -163,17 +163,25 @@ __host__ __device__ constexpr projection::u64 mix_down_n_tiles() {
     return n_tiles;
 }
 
+constexpr bool MIX_DOWN_TRELLIS_ANY =
+    projection::IsTrellisWeight<packets::W0>::value || projection::IsTrellisWeight<packets::W1>::value;
+
 template <int KSPLIT> __host__ __device__ constexpr projection::u64 mix_down_gemv_part_sub() {
     const projection::u64 n_tiles = mix_down_n_tiles();
     const projection::u64 k_per_p = (projection::u64)SEISMIC_DIM_H;
     const projection::u64 cap =
         1ull + ((k_per_p >= 512ull && (k_per_p % 512ull) == 0ull) ? 1ull : 0ull) +
         ((k_per_p >= 1024ull && (k_per_p % 1024ull) == 0ull) ? 2ull : 0ull);
+    const projection::u64 s_tiles = (projection::u64)SEISMIC_DIM_S * n_tiles;
     const projection::u64 raw =
-        ((projection::u64)SEISMIC_DIM_S * n_tiles < (projection::u64)SEISMIC_DEVICE_UNITS) ? cap : 1ull;
+        (s_tiles < (MIX_DOWN_TRELLIS_ANY ? 2ull : 1ull) * (projection::u64)SEISMIC_DEVICE_UNITS) ? cap : 1ull;
     const projection::u64 limit = k_per_p / (256ull * (projection::u64)KSPLIT);
-    const projection::u64 sub = raw < limit ? raw : limit;
-    return sub > 1ull ? sub : 1ull;
+    const projection::u64 sub_min = raw < limit ? raw : limit;
+    if (sub_min >= 4ull)
+        return 4ull;
+    if (sub_min >= 2ull)
+        return 2ull;
+    return 1ull;
 }
 
 template <int NB, int KSPLIT, projection::u64 GRID = 0, int RESIDENCY = 1, int WARPS = 8, bool SINGLE_ROW = false>
@@ -189,7 +197,7 @@ __device__ __forceinline__ void mix_gemv(const Stream streams, const projection:
     const projection::u64 stage_stride =
         (NB == 1 && !SINGLE_ROW) ? projection::op::parted_inblock_stride<Stream>(M, sub_k) : sub_k;
     projection::u8 *stage_buf = nullptr;
-    if constexpr (NB == 1 && !SINGLE_ROW) {
+    if constexpr (NB == 1 && !SINGLE_ROW && !MIX_DOWN_TRELLIS_ANY) {
         if (projection::op::parted_inblock<Stream>(M, SEISMIC_DIM_H) && (stage_stride & 7ull) == 0ull) {
             projection::require_dynamic_shared((projection::u64)M * stage_stride * activation::Act::bytes);
             extern __shared__ uint4 dynamic_shared[];
@@ -235,7 +243,8 @@ __device__ __forceinline__ void mix_gemv(const Stream streams, const projection:
         };
     };
     constexpr bool ALWAYS_INBLOCK =
-        (NB == 1 && !SINGLE_ROW && projection::op::parted_inblock<Stream>(8u, SEISMIC_DIM_H) &&
+        (NB == 1 && !SINGLE_ROW && !MIX_DOWN_TRELLIS_ANY &&
+         projection::op::parted_inblock<Stream>(8u, SEISMIC_DIM_H) &&
          (((projection::u64)SEISMIC_DIM_H / mix_down_gemv_part_sub<KSPLIT>()) & 7ull) == 0ull);
     if constexpr (SINGLE_ROW) {
         if constexpr (projection::shared_row_fits_bytes<
@@ -334,7 +343,8 @@ __global__ void stream_mix_down_stage(SEISMIC_KERNEL_PARAMS) {
 #if defined(SEISMIC_FORMING_STREAM_MIX_DOWN_GEMV) || defined(SEISMIC_FORMING_STREAM_MIX_DOWN_GEMV1)
 template <int KSPLIT> __host__ __device__ constexpr int mix_down_gemv_warps() {
     const projection::u64 n_tiles = mix_down_n_tiles();
-    if ((projection::u64)SEISMIC_DIM_S * n_tiles < (projection::u64)SEISMIC_DEVICE_UNITS)
+    const projection::u64 target = (MIX_DOWN_TRELLIS_ANY ? 2ull : 1ull) * (projection::u64)SEISMIC_DEVICE_UNITS;
+    if ((projection::u64)SEISMIC_DIM_S * n_tiles < target)
         return (KSPLIT <= 2) ? 2 : (KSPLIT == 4 ? 4 : 8);
     return 8;
 }

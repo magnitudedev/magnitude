@@ -181,11 +181,16 @@ projection dense for metal:
       + min(1, sum(W, min(1, N) * (1 - min(1, N % 32)) * form(W, PACK) * (form(W, PACK_FOLDS) / 2) * (1 - form(W, PACK_RESIDUE)) * (1 - form(W, PACK_SUMS))))
       + min(1, sum(W, min(1, N) * (1 - min(1, N % 32)) * form(W, PACK) * (form(W, PACK_FOLDS) / 2) * (1 - form(W, PACK_RESIDUE)) * form(W, PACK_SUMS)))
       + min(1, sum(W, min(1, N) * (1 - min(1, N % 32)) * form(W, PACK) * (2 - form(W, PACK_FOLDS)) * form(W, PACK_RESIDUE) * (1 - form(W, PACK_SUMS))))) for segmented
-    let TRELLIS_LUT = min(1, sum(W, min(1, axis(W, CODES) / 8))) * 4096
     let ORDERED_GEMV_SHARED = 8192
-    let MIXED_GEMV_SHARED = min(ceil_div(K, 32) * (min(M, 2) + 2 * min(M / 3, 1) + 4 * min(M / 5, 1) + 8 * min(M / 9, 1)), 256) * 64 + TRELLIS_LUT
-    let QMATRIX = (1 - GATHERED) * (1 - PLANES) * (1 - min(1, G - 1)) * (1 - min(1, K % 32)) * (sum(W, form(W, MATRIX)) / WEIGHTS) for paired | single
-    let QMATRIX = (1 - PARTED) * (1 - PLANES) * (1 - min(1, K % 32)) * min(1, sum(W, min(1, N) * form(W, MATRIX))) for segmented
+    let MIXED_GEMV_SHARED = min(ceil_div(K, 32) * (min(M, 2) + 2 * min(M / 3, 1) + 4 * min(M / 5, 1) + 8 * min(M / 9, 1)), 256) * 64
+    let TRELLIS_HIGH_PLANES = min(1, sum(W, min(1, axis(W, CODES) / 8) * min(1, row_bytes(W, codes, 32) / 8)))
+    let ALL_TRELLIS = 1 - min(1, sum(W, 1 - min(1, axis(W, CODES) / 8)))
+    let ALL_REG16 = ALL_TRELLIS for paired | single
+    let ALL_REG16 = (1 - min(1, SERVED / 2)) * (1 - min(1, sum(W, 1 - max(min(1, axis(W, CODES) / 8), min(1, dense_bytes(W) / 2) * (1 - min(1, dense_bytes(W) / 3)))))) + min(1, SERVED / 2) * ALL_TRELLIS for segmented
+    let QMATRIX = (1 - GATHERED) * (1 - PLANES) * (1 - min(1, G - 1)) * (1 - min(1, K % 32)) * (1 - device.tensor_ops * min(1, sum(W, axis(W, CODES) / 8))) * (sum(W, form(W, MATRIX)) / WEIGHTS) for paired | single
+    let QMATRIX = (1 - PARTED) * (1 - PLANES) * (1 - min(1, K % 32)) * min(1, sum(W, min(1, N) * form(W, MATRIX) * (1 - device.tensor_ops * min(1, axis(W, CODES) / 8)))) for segmented
+    let SEG_REG_KSPLIT = 0 for paired | single
+    let SEG_REG_KSPLIT = (1 - PARTED) * (1 - PLANES) * (1 - min(1, G - 1)) * (1 - QMATRIX) * (1 - min(1, SERVED / 2)) * device.tensor_ops * ALL_TRELLIS * min(1, K / 1024) * (1 - min(1, K % 1024)) * min(1, device.shared_bytes_per_group / 21504) * (1 - min(1, tiles(W, ceil_div(N, 32)) / (device.units / 2))) for segmented
     let TOKENS = 128 / SERVED
     let INT8_ACTIVE = INT8 for paired | single
     let INT8_ACTIVE = INT8 * (1 - PARTED) for segmented
@@ -202,6 +207,8 @@ projection dense for metal:
     let PACK_ROWS = ceil_div(M, TOKENS) * TOKENS
     let SPLITS = 1 for paired
     let SPLITS = SPLIT for single | segmented
+    let SINGLE_BATCH_SPLITS = 1 for paired | segmented
+    let SINGLE_BATCH_SPLITS = 1 + ALL_TRELLIS * (1 - GATHERED) * (1 - PLANES) * (1 - ORDERED_ANY) * (1 - min(1, G - 1)) * (1 - min(1, K % 128)) * min(1, K / 1025) * (SPLIT - 1) for single
     let BATCH_SPLITS = 1 for paired | single
     let BATCH_SPLITS = 1 + PARTED * (SPLIT - 1) for segmented
     let SMALL_SPLITS = 1 for paired | segmented
@@ -213,15 +220,15 @@ projection dense for metal:
     let SMALL_VERIFY_SEG_SINGLE = sum(W, max(min(1, axis(W, COEFF_GROUP) / 32), min(1, dense_kind(W)) * (1 - min(1, dense_bytes(W) / 4)) * (1 - min(1, max(dense_kind(W), dense_kind(A)) - min(dense_kind(W), dense_kind(A)))))) / WEIGHTS for segmented
     let SMALL_VERIFY_EXACT = (1 - HAS_PAIRED_SEG) * SMALL_VERIFY_SEG_SINGLE + HAS_PAIRED_SEG * max(DENSE_MATCH, COEFF32_ALL) for segmented
     let SMALL_VERIFY_OK = device.tensor_ops * (1 - ORDERED_ANY) * (1 - PLANES) * (1 - PARTED) * (1 - GATHERED) * (1 - min(1, G - 1)) * (1 - min(1, K % 32)) * min(1, K / 256) * min(1, (tiles(W, ceil_div(N, 64 / SERVED)) * SMALL_SPLITS) / device.units) * SMALL_VERIFY_EXACT
-    params (arithmetic SPLIT in [1, 2, 4] default 1 for single,
-        arithmetic SPLIT in [1, 2, 4] default least where (PARTED == 0 and SPLIT == 1) or (PARTED == 1 and ((DENSE_ALL == 0 or SERVED == 0) and SPLIT == 1 or DENSE_ALL == 1 and SERVED == 1 and K >= P * SPLIT * 32 and (P * SPLIT * tiles(W, ceil_div(N, 64)) >= 4 * device.units or SPLIT == 4 or K < P * SPLIT * 64))) for segmented,
+    params (arithmetic SPLIT in [1, 2, 4] default least where (SPLIT == 1 and (device.tensor_ops == 0 or ALL_TRELLIS == 0 or GATHERED == 1 or PLANES == 1 or ORDERED_ANY == 1 or G > 1 or K % 128 != 0 or K <= 1024 or (1 - GATHERED) * tiles(W, ceil_div(N, 64)) >= 2 * device.units or 4 * (1 - GATHERED) * tiles(W, ceil_div(N, 64)) < 2 * device.units)) or (SPLIT == 4 and device.tensor_ops == 1 and ALL_TRELLIS == 1 and GATHERED == 0 and PLANES == 0 and ORDERED_ANY == 0 and G == 1 and K % 128 == 0 and K > 1024 and (1 - GATHERED) * tiles(W, ceil_div(N, 64)) < 2 * device.units and 4 * (1 - GATHERED) * tiles(W, ceil_div(N, 64)) >= 2 * device.units) for single,
+        arithmetic SPLIT in [1, 2, 4] default least where (PARTED == 0 and SPLIT == 1) or (PARTED == 1 and (((DENSE_ALL == 0 and (device.tensor_ops == 0 or ALL_TRELLIS == 0)) or SERVED == 0) and SPLIT == 1 or (DENSE_ALL == 1 or (device.tensor_ops == 1 and ALL_TRELLIS == 1)) and SERVED == 1 and K >= P * SPLIT * 32 and (P * SPLIT * tiles(W, ceil_div(N, 64)) >= 4 * device.units or SPLIT == 4 or K < P * SPLIT * 64))) for segmented,
         SIMDGROUPS in [8, 16, 4, 2] default 8 for ordered, ROWS in [1, 2, 4] default 1 for ordered,
-        form TALL in [1, 0] default greatest where TALL == 0 or (ORDERED_ANY == 0 and GATHERED == 0 and PLANES == 0 and G == 1 and SPLITS == 1 and (((device.tensor_ops == 0 or any(W, axis(W, CODES) == 8)) and K % 64 == 0) or (dense_kind(A) == 2 and INT8_ADMITS == 1 and each(W, axis(W, CODES) != 8)))),
+        form TALL in [1, 0] default greatest where TALL == 0 or (ORDERED_ANY == 0 and GATHERED == 0 and PLANES == 0 and G == 1 and (SPLITS == 1 or (device.tensor_ops == 1 and ALL_TRELLIS == 1 and SINGLE_BATCH_SPLITS > 1)) and (((device.tensor_ops == 0 or any(W, axis(W, CODES) == 8)) and K % 64 == 0) or (dense_kind(A) == 2 and INT8_ADMITS == 1 and each(W, axis(W, CODES) != 8)))),
         arithmetic form INT8 in [0, 1] default greatest where INT8 == 0 or (ORDERED_ANY == 0 and GATHERED == 0 and PLANES == 0 and G == 1 and TALL == 1 and dense_kind(A) == 2 and INT8_ADMITS == 1 and each(W, axis(W, CODES) != 8)) reference 0,
         arithmetic form PACK in [0, 1] default greatest where PACK == 0 or (device.tensor_ops == 0 and ORDERED_ANY == 0 and GATHERED == 0 and PLANES == 0 and G == 1 and TALL == 1 and INT8 == 0 and K % 128 == 0 and K < 1048576 and N % (64 / WEIGHTS) == 0 and each(W, axis(W, CODES) != 8 and form(W, PACK) == 1 and form(W, PACK_RESIDUE) == 0 and (form(W, PACK_FOLDS) == 1 or row_bytes(W, codes, 32) >= 16)) and agree(W, form(W, PACK_FOLDS)) and agree(W, form(W, PACK_RESIDUE)) and agree(W, form(W, PACK_SUMS))) reference 0 for paired | single,
         arithmetic form PACK in [0, 1] default greatest where PACK == 0 or (device.tensor_ops == 0 and ORDERED_ANY == 0 and PLANES == 0 and G == 1 and TALL == 1 and K % 128 == 0 and K < 1048576 and SERVED == 1 and each(W, axis(W, CODES) != 8) and any(W, N > 0 and N % 32 == 0 and form(W, PACK) == 1 and form(W, PACK_RESIDUE) == 0 and (form(W, PACK_FOLDS) == 1 or row_bytes(W, codes, 32) >= 16))) reference 0 for segmented,
         arithmetic form RESIDUE in [1, 2] default 1,
-        arithmetic form MATRIX_FROM in [5, 3, 9, 2, 17] default least where (ORDERED_ANY == 1 and MATRIX_FROM == 17) or (ORDERED_ANY == 0 and (MATRIX_FROM == 9 or (MATRIX_FROM == 5 and GATHERED == 0 and PLANES == 0 and K % 32 == 0) or (MATRIX_FROM == 3 and GATHERED == 0 and PLANES == 0 and G == 1 and K % 32 == 0 and K / P > 1024 and P * tiles(W, ceil_div(N, 8 * 8)) >= 2 * device.units))) reference (9 + 8 * ORDERED_ANY),
+        arithmetic form MATRIX_FROM in [5, 3, 9, 2, 17] default least where (ORDERED_ANY == 1 and MATRIX_FROM == 17) or (ORDERED_ANY == 0 and (MATRIX_FROM == 9 or (MATRIX_FROM == 5 and GATHERED == 0 and PLANES == 0 and K % 32 == 0 and (each(W, axis(W, CODES) != 8) or device.tensor_ops == 1)) or (MATRIX_FROM == 3 and GATHERED == 0 and PLANES == 0 and G == 1 and K % 32 == 0 and K / P > 1024 and P * (1 + (BATCH_SPLITS - 1) * ALL_TRELLIS) * SINGLE_BATCH_SPLITS * tiles(W, ceil_div(N, 8 * 8)) >= 2 * device.units and (each(W, axis(W, CODES) != 8) or device.tensor_ops == 1)))) reference (9 + 8 * ORDERED_ANY),
         arithmetic SMALL in [1, 0] default (1 - ORDERED_ANY),
         arithmetic SMALL_VERIFY in [1, 0] default greatest where SMALL_VERIFY == SMALL_VERIFY_OK,
         arithmetic LANES in [8, 16, 32] default least where (ORDERED_ALL == 1 and LANES == 32) or (ORDERED_ALL == 0 and ((LANES == 32 and ORDERED_ANY == 0 and PLANES == 0 and GATHERED == 0 and any(W, axis(W, CODES) == 8) and K / P >= 2048 and P * G * tiles(W, ceil_div(N, 32)) < device.units) or (LANES == 8 and ORDERED_ANY == 0 and PLANES == 0 and (GATHERED == 1 or P * G * (1 - GATHERED) * tiles(W, ceil_div(N, 32)) >= 2 * device.units)) or (LANES == 16 and (ORDERED_ANY == 1 or PLANES == 1 or GATHERED == 1 or each(W, axis(W, CODES) != 8) or K / P < 2048 or P * G * tiles(W, ceil_div(N, 32)) >= device.units)))),
@@ -242,7 +249,7 @@ projection dense for metal:
     where (TILED == 0 or (PLANES == 0 and PARTED == 0))
     where (STAGE == 0 or PLANES == 0)
     where (STAGE == 0 or (TILED == 0 and LANES < 32))
-    where (TALL == 0 or (GATHERED == 0 and PLANES == 0 and SPLITS == 1 and (K % 64 == 0 or INT8 == 1)))
+    where (TALL == 0 or (GATHERED == 0 and PLANES == 0 and (SPLITS == 1 or (device.tensor_ops == 1 and ALL_TRELLIS == 1 and SINGLE_BATCH_SPLITS > 1)) and (K % 64 == 0 or INT8 == 1)))
     where (TALL == 0 or K % 128 == 0 or TALL_K == 64)
     where (SMALL == 0 or (PLANES == 0 and PARTED == 0))
     where (SMALL_VERIFY == SMALL_VERIFY_OK)
@@ -261,11 +268,14 @@ projection dense for metal:
     where (RESIDUE == 1 or (PACK == 1 and any(W, bound(W) > 0 and form(W, PACK_RESIDUE) == 1)))
     where (G == 1 or (INT8 == 0 and PACK == 0 and each(W, operands(W) == 0)))
     where ((GATHERED == 0 and PLANES == 0 and K % 32 == 0) or MATRIX_FROM >= 9)
-    where (QMATRIX == 1 or BATCH_PARTS == 2)
+    where (QMATRIX == 1 or (SEG_REG_KSPLIT == 0 and BATCH_PARTS == 2) or (SEG_REG_KSPLIT == 1 and BATCH_PARTS == 4))
+    where (SEG_REG_KSPLIT == 0 or (BATCH_ROWS == 2 and BATCH_SIMDGROUPS == 4))
     where (QMATRIX == 0 or BATCH_ROWS == 1) for paired | single
+    where (SINGLE_BATCH_SPLITS == 1 or MATRIX_FROM == 3) for single
     where BATCH_SIMDGROUPS * 32 <= device.max_group_threads
+    where BATCH_SIMDGROUPS != 2 or (GATHERED == 0 and device.tensor_ops == 1 and ALL_REG16 == 1 and any(W, axis(W, CODES) == 8))
     scratch staged bytes (M * K * 2) when ORDERED_ALL == 1 and PUBLISHED == 0 and M > VERIFY_ROWS for rms
-    scratch partials bytes (SPLIT * G * M * N * 4) when ORDERED_ANY == 0 and M > 16 and (M > 64 or SMALL == 0) and SPLIT > 1 and PLANES == 0 for single
+    scratch partials bytes (SPLIT * G * M * N * 4) when ORDERED_ANY == 0 and PLANES == 0 and SPLIT > 1 and ((M > 16 and (M > 64 or SMALL == 0) and (M <= 64 or TALL == 0)) or (M >= 3 and M <= 16 and (SMALL == 0 or SMALL_VERIFY == 0 or M <= 8) and SINGLE_BATCH_SPLITS > 1)) for single
     scratch partials bytes (M * (P * SPLIT * (1 - min(1, M / 17)) + SPLIT * min(1, M / 17)) * sum(W, N) * 4) when ORDERED_ANY == 0 and PARTED == 1 and (M <= 16 or (SPLIT > 1 and PLANES == 0)) for segmented
     scratch arrivals bytes (sum(W, N) * 4) sync when ORDERED_ANY == 0 and M <= 16 and PARTED == 1 for segmented
     scratch small_partials bytes (4 * G * M * N * 4) when ORDERED_ANY == 0 and PLANES == 0 and SMALL == 1 and M <= 64 and (M > 16 or (SMALL_VERIFY == 1 and M > 8)) for single
@@ -289,22 +299,22 @@ projection dense for metal:
     launch ordered_gemv1 for segmented when ORDERED_ANY == 1 and ORDERED_ALL == 0 and M <= 1:
         threadgroups (tiles(W, ORDERED * ceil_div(N, min(SIMDGROUPS, 2) * 4) + (1 - ORDERED) * ceil_div(N, SIMDGROUPS * ROWS * 32 / LANES)), 1, G)
         threads_per_threadgroup (SIMDGROUPS * 32, 1, 1)
-        shared_bytes (max(1024, MIXED_GEMV_SHARED))
+        shared_bytes (max(1024, MIXED_GEMV_SHARED) + TRELLIS_HIGH_PLANES * 4096)
     launch ordered_gemv2 for segmented when ORDERED_ANY == 1 and ORDERED_ALL == 0 and M == 2:
         alike (ordered_gemv1)
         threadgroups (tiles(W, ORDERED * ceil_div(N, min(SIMDGROUPS, 2) * 4) + (1 - ORDERED) * ceil_div(N, SIMDGROUPS * ROWS * 32 / LANES)), 1, G)
         threads_per_threadgroup (SIMDGROUPS * 32, 1, 1)
-        shared_bytes (max(1536, MIXED_GEMV_SHARED))
+        shared_bytes (max(1536, MIXED_GEMV_SHARED) + TRELLIS_HIGH_PLANES * 4096)
     launch ordered_gemv4 for segmented when ORDERED_ANY == 1 and ORDERED_ALL == 0 and M >= 3 and M <= 4:
         alike (ordered_gemv1)
         threadgroups (tiles(W, ORDERED * ceil_div(N, min(SIMDGROUPS, 4) * 4) + (1 - ORDERED) * ceil_div(N, SIMDGROUPS * ROWS * 32 / LANES)), 1, G)
         threads_per_threadgroup (SIMDGROUPS * 32, 1, 1)
-        shared_bytes (max(2560, MIXED_GEMV_SHARED))
+        shared_bytes (max(2560, MIXED_GEMV_SHARED) + TRELLIS_HIGH_PLANES * 4096)
     launch ordered_gemv8 for segmented when ORDERED_ANY == 1 and ORDERED_ALL == 0 and M >= 5 and M <= PROJECTION_GEMV_MAX_M:
         alike (ordered_gemv1)
         threadgroups (tiles(W, ORDERED * ceil_div(N, min(SIMDGROUPS, 8) * 4) + (1 - ORDERED) * ceil_div(N, SIMDGROUPS * ROWS * 32 / LANES)), 1, G)
         threads_per_threadgroup (SIMDGROUPS * 32, 1, 1)
-        shared_bytes (max(4608, MIXED_GEMV_SHARED))
+        shared_bytes (max(4608, MIXED_GEMV_SHARED) + TRELLIS_HIGH_PLANES * 4096)
     launch ordered_gemv16 for segmented when ORDERED_ANY == 1 and ORDERED_ALL == 0 and M > PROJECTION_GEMV_MAX_M and M <= VERIFY_ROWS:
         threadgroups (tiles(W, ORDERED * ceil_div(N, min(SIMDGROUPS, 4) * 4) + (1 - ORDERED) * ceil_div(N, min(SIMDGROUPS, 4) * 8)), 1, G)
         threads_per_threadgroup (min(SIMDGROUPS, 4) * 32, 1, 1)
@@ -319,14 +329,14 @@ projection dense for metal:
             ROWS in [1, 2, 4] default 1 for paired | segmented)
         threadgroups (P * tiles(W, ceil_div(N, SIMDGROUPS * ROWS * 32 / LANES)), 1, G)
         threads_per_threadgroup (SIMDGROUPS * 32, 1, 1)
-        shared_bytes (max(min(ceil_div(K / P, 32) * (min(M, 2) + 2 * min(M / 3, 1) + 4 * min(M / 5, 1)), (448 - TRELLIS_LUT / 64) / (1 + STAGE)) * 64 * (1 + STAGE) + TRELLIS_LUT, TILED * SIMDGROUPS * (128 * SERVED)))
+        shared_bytes (max(min(ceil_div(K / P, 32) * (min(M, 2) + 2 * min(M / 3, 1) + 4 * min(M / 5, 1)), 448 / (1 + STAGE)) * 64 * (1 + STAGE), TILED * SIMDGROUPS * (128 * SERVED)) + TRELLIS_HIGH_PLANES * 4096)
     launch batch when ORDERED_ANY == 0 and M <= 16 and ((M >= MATRIX_FROM and PLANES == 0) or M > PROJECTION_GEMV_MAX_M) and (SMALL == 0 or SMALL_VERIFY == 0 or M <= 8):
-        params (BATCH_SIMDGROUPS in [8, 4, 16, 32] default greatest where BATCH_SIMDGROUPS <= 8 and (BATCH_SIMDGROUPS == 4 or GATHERED == 1 or P * BATCH_SPLITS * G * (1 - GATHERED) * tiles(W, QMATRIX * ceil_div(ceil_div(N, 8) * 2, BATCH_SIMDGROUPS) + (1 - QMATRIX) * ceil_div(N, BATCH_SIMDGROUPS * 8)) >= 2 * device.units), BATCH_ROWS in [1, 2, 4] default 1,
-            arithmetic BATCH_PARTS in [2, 4, 1] default 2)
+        params (BATCH_SIMDGROUPS in [8, 4, 2, 16, 32] default greatest where BATCH_SIMDGROUPS <= 8 and ((SEG_REG_KSPLIT == 1 and BATCH_SIMDGROUPS == 4) or (SEG_REG_KSPLIT == 0 and ((BATCH_SIMDGROUPS == 2 and any(W, axis(W, CODES) == 8)) or (BATCH_SIMDGROUPS == 4 and (GATHERED == 1 or device.tensor_ops == 0 or ALL_REG16 == 0 or each(W, axis(W, CODES) != 8) or P * BATCH_SPLITS * SINGLE_BATCH_SPLITS * G * (1 - GATHERED) * tiles(W, ceil_div(N, 64)) >= device.units / 2)) or (BATCH_SIMDGROUPS == 8 and device.tensor_ops == 1 and ALL_REG16 == 1 and QMATRIX == 0 and GATHERED == 0 and any(W, axis(W, CODES) == 8) and K % 32 == 0 and P * BATCH_SPLITS * SINGLE_BATCH_SPLITS * G * (1 - GATHERED) * tiles(W, ceil_div(N, 128)) >= 4 * device.units) or ((QMATRIX == 1 or device.tensor_ops == 0 or each(W, axis(W, CODES) != 8) or K % 32 != 0) and (GATHERED == 1 or P * BATCH_SPLITS * G * (1 - GATHERED) * tiles(W, QMATRIX * ceil_div(ceil_div(N, 8) * 2, BATCH_SIMDGROUPS) + (1 - QMATRIX) * ceil_div(N, BATCH_SIMDGROUPS * 8)) >= 2 * device.units))))), BATCH_ROWS in [1, 2, 4] default greatest where BATCH_ROWS == 1 or (BATCH_ROWS == 2 and QMATRIX == 0 and device.tensor_ops == 1 and ALL_REG16 == 1 and any(W, axis(W, CODES) == 8) and K % 32 == 0),
+            arithmetic BATCH_PARTS in [2, 4, 1] default greatest where (SEG_REG_KSPLIT == 1 and BATCH_PARTS == 4) or (SEG_REG_KSPLIT == 0 and BATCH_PARTS == 2))
         threadgroups (P * BATCH_SPLITS * tiles(W, QMATRIX * ceil_div(ceil_div(N, 8) * BATCH_PARTS, BATCH_SIMDGROUPS)
-            + (1 - QMATRIX) * ceil_div(N, BATCH_SIMDGROUPS * BATCH_ROWS * 8)), 1, G)
+            + (1 - QMATRIX) * (SEG_REG_KSPLIT * ceil_div(N, 16) + (1 - SEG_REG_KSPLIT) * ceil_div(N, BATCH_SIMDGROUPS * BATCH_ROWS * 8))), 1, G * SINGLE_BATCH_SPLITS)
         threads_per_threadgroup (BATCH_SIMDGROUPS * 32, 1, 1)
-        shared_bytes (max(15488, QMATRIX * min((BATCH_SIMDGROUPS * 256 + ceil_div(K, 32) * 32) * ceil_div(M, 8), 28672)))
+        shared_bytes (SEG_REG_KSPLIT * (17408 + TRELLIS_HIGH_PLANES * 4096) + (1 - SEG_REG_KSPLIT) * ((1 - (1 - min(1, M / 9)) * (1 - QMATRIX) * device.tensor_ops * ALL_REG16 * (1 - min(1, K % 32)) * min(1, BATCH_ROWS / 2) * (1 - min(1, BATCH_ROWS / 3)) * (1 - min(1, BATCH_SIMDGROUPS / 9))) * max(15488, QMATRIX * min((BATCH_SIMDGROUPS * 256 + ceil_div(K, 32) * 32) * ceil_div(M, 8), 28672)) + (1 - min(1, M / 9)) * (1 - QMATRIX) * device.tensor_ops * ALL_REG16 * (1 - min(1, K % 32)) * min(1, BATCH_ROWS / 2) * (1 - min(1, BATCH_ROWS / 3)) * (1 - min(1, BATCH_SIMDGROUPS / 9)) * (4352 + TRELLIS_HIGH_PLANES * 4096)))
     launch gemm_small when ORDERED_ANY == 0 and PLANES == 0 and SMALL == 1 and M <= 64 and (M > 16 or (SMALL_VERIFY == 1 and M > 8)):
         threadgroups (tiles(W, ceil_div(N, 64 / SERVED)), ceil_div(M, 32), SMALL_SPLITS * G)
         threads_per_threadgroup (128 - 64 * (1 - min(1, M / 17)), 1, 1)
@@ -338,10 +348,10 @@ projection dense for metal:
             TILE_N in [64, 128, 32] default least where TILE_N == 64 or (TILE_N == 32 and PARTED == 1 and PACK == 0))
         threadgroups (tiles(W, ceil_div(N, TILE_N / SERVED)), ceil_div(M, TILE_M), SPLITS * G)
         threads_per_threadgroup (max(TILE_M, 64) * TILE_N / 32, 1, 1)
-    launch reduce for single when ORDERED_ANY == 0 and M > 16 and (M > 64 or SMALL == 0) and SPLIT > 1 and PLANES == 0:
+    launch reduce for single when ORDERED_ANY == 0 and PLANES == 0 and SPLIT > 1 and ((M > 16 and (M > 64 or SMALL == 0) and (M <= 64 or TALL == 0)) or (M >= 3 and M <= 16 and (SMALL == 0 or SMALL_VERIFY == 0 or M <= 8) and SINGLE_BATCH_SPLITS > 1)):
         threadgroups (ceil_div(M * N, 256), 1, G)
         threads_per_threadgroup (256, 1, 1)
-    launch reduce for segmented when ORDERED_ANY == 0 and M > 16 and (M > 64 or SMALL == 0) and PARTED == 1 and SPLIT > 1 and PLANES == 0:
+    launch reduce for segmented when ORDERED_ANY == 0 and M > 16 and (M > 64 or SMALL == 0) and (M <= 64 or TALL == 0) and PARTED == 1 and SPLIT > 1 and PLANES == 0:
         threadgroups (ceil_div(M * sum(W, N), 256), 1, 1)
         threads_per_threadgroup (256, 1, 1)
     launch relayout for single when ORDERED_ANY == 0 and M > 64 and TALL == 1 and INT8 == 0 and PACK == 0 and PLANES == 0:
@@ -367,17 +377,17 @@ projection dense for metal:
         threadgroups (ceil_div(M, INT8_TILE), (INT8_TILE / 128) * ceil_div(N, 32) + (1 - INT8_TILE / 128) * ceil_div(N, 64), 1)
         threads_per_threadgroup (128, 1, 1)
     launch gemv_rows when ORDERED_ANY == 0 and M >= 3 and M <= PROJECTION_GEMV_MAX_M and M < MATRIX_FROM:
-        params (SIMDGROUPS in [8, 16, 4, 2, 32] default greatest where SIMDGROUPS <= 8 and (SIMDGROUPS == 2 or GATHERED == 1 or P * G * (1 - GATHERED) * tiles(W, ceil_div(N, SIMDGROUPS * 32 / LANES)) >= 2 * device.units), ROWS in [1, 2, 4] default 1 for paired | segmented, ROWS in [2, 1, 4] default 2 for single)
+        params (SIMDGROUPS in [8, 16, 4, 2, 32] default greatest where SIMDGROUPS <= 8 and (SIMDGROUPS == 2 or GATHERED == 1 or P * G * (1 - GATHERED) * tiles(W, ceil_div(N, SIMDGROUPS * 32 / LANES)) >= 2 * device.units), ROWS in [1, 2, 4] default 1 for paired | segmented, ROWS in [2, 1, 4] default greatest where ROWS == 1 or (ROWS == 2 and each(W, axis(W, CODES) != 8)) for single)
         alike (gemv)
         threadgroups (P * tiles(W, ceil_div(N, SIMDGROUPS * ROWS * 32 / LANES)), 1, G)
         threads_per_threadgroup (SIMDGROUPS * 32, 1, 1)
-        shared_bytes (max(min(ceil_div(K / P, 32) * (min(M, 2) + 2 * min(M / 3, 1) + 4 * min(M / 5, 1)), (448 - TRELLIS_LUT / 64) / (1 + STAGE)) * 64 * (1 + STAGE) + TRELLIS_LUT, TILED * SIMDGROUPS * (128 * SERVED)))
+        shared_bytes (max(min(ceil_div(K / P, 32) * (min(M, 2) + 2 * min(M / 3, 1) + 4 * min(M / 5, 1)), 448 / (1 + STAGE)) * 64 * (1 + STAGE), TILED * SIMDGROUPS * (128 * SERVED)) + (1 - min(1, M / 5)) * TRELLIS_HIGH_PLANES * 4096)
     launch gemv_pair when ORDERED_ANY == 0 and M == 2 and M < MATRIX_FROM:
         params (SIMDGROUPS in [8, 16, 4, 2, 32] default greatest where SIMDGROUPS <= 8 and (SIMDGROUPS == 2 or GATHERED == 1 or P * G * (1 - GATHERED) * tiles(W, ceil_div(N, SIMDGROUPS * 32 / LANES)) >= 2 * device.units), ROWS in [1, 2, 4] default 1 for paired | segmented, ROWS in [2, 1, 4] default 2 for single)
         alike (gemv)
         threadgroups (P * tiles(W, ceil_div(N, SIMDGROUPS * ROWS * 32 / LANES)), 1, G)
         threads_per_threadgroup (SIMDGROUPS * 32, 1, 1)
-        shared_bytes (max(min(ceil_div(K / P, 32) * (min(M, 2) + 2 * min(M / 3, 1) + 4 * min(M / 5, 1)), (448 - TRELLIS_LUT / 64) / (1 + STAGE)) * 64 * (1 + STAGE) + TRELLIS_LUT, TILED * SIMDGROUPS * (128 * SERVED)))
+        shared_bytes (max(min(ceil_div(K / P, 32) * (min(M, 2) + 2 * min(M / 3, 1) + 4 * min(M / 5, 1)), 448 / (1 + STAGE)) * 64 * (1 + STAGE), TILED * SIMDGROUPS * (128 * SERVED)) + TRELLIS_HIGH_PLANES * 4096)
     launch pack when ORDERED_ANY == 0 and M > 64 and PACK == 1 and PLANES == 0:
         reads (RESIDUE)
         threadgroups (PACK_CLASSES * ceil_div(M, TOKENS) * (TOKENS / 4), 1, 1)
@@ -538,16 +548,25 @@ projection dense for cuda:
     # IMMA) applies strictly to the GEMM band (`M > GEMV_ROWS`), matching
     # `routed.seismic`'s `grouped`-only INT8 rule.
     let GEMV_ROWS = 16
+    let TRELLIS_ANY = min(1, sum(W, min(1, axis(W, CODES) / 8)))
     let ORDERED_ANY = min(1, sum(W, ORDERED))
     let ORDERED_ALL = sum(W, ORDERED) / WEIGHTS
     let PART_SUB_CAP = 1 + PARTED * (min(1, (K / P) / 512) * (1 - min(1, (K / P) % 512)) + 2 * min(1, (K / P) / 1024) * (1 - min(1, (K / P) % 1024)))
-    let PART_SUB_RAW = 1 + (PART_SUB_CAP - 1) * (1 - min(1, P * tiles(W, ceil_div(N, 16)) / device.units))
-    let PART_SUB = max(1, min(PART_SUB_RAW, (K / P) / (256 * KSPLIT))) for segmented
+    let PARTED_UNDER_1X = 1 - min(1, P * tiles(W, ceil_div(N, 16)) / device.units)
+    let PARTED_UNDER_2X = 1 - min(1, P * tiles(W, ceil_div(N, 16)) / (2 * device.units))
+    let PARTED_SUB_WIDE = max(PARTED_UNDER_1X, TRELLIS_ANY * PARTED_UNDER_2X)
+    let PART_SUB_RAW = 1 + (PART_SUB_CAP - 1) * PARTED_SUB_WIDE
+    let PART_SUB_MIN = min(PART_SUB_RAW, (K / P) / (256 * KSPLIT)) for segmented
+    let PART_SUB = 1 + min(1, PART_SUB_MIN / 2) + 2 * min(1, PART_SUB_MIN / 4) for segmented
     let PART_SUB = 1 for paired | single
     let SINGLE_WARPS_2 = (1 - min(1, G - 1)) * (1 - min(1, K / 513)) * (1 - min(1, KSPLIT - 1)) * (1 - min(1, ceil_div(N, 128) / device.units)) for single
-    let GEMV_WARPS = 8 - 6 * SINGLE_WARPS_2 for single
+    let SINGLE_TRELLIS_4 = TRELLIS_ANY * (1 - min(1, G - 1)) * min(1, K / 2048) * min(1, ceil_div(N, 16) / (2 * device.units)) * (1 - min(1, ceil_div(N, 32) / (2 * device.units))) for single
+    let SINGLE_TRELLIS_4 = 0 for paired | segmented
+    let SINGLE_WARPS_4 = SINGLE_TRELLIS_4 * (min(1, KSPLIT / 4) - min(1, KSPLIT / 8)) for single
+    let GEMV_WARPS = 8 - 6 * SINGLE_WARPS_2 - 4 * SINGLE_WARPS_4 for single
     let GEMV_WARPS = 8 for paired
-    let PARTED_WIDE_UNDERFILL = 1 - min(1, P * tiles(W, ceil_div(N, 16)) / device.units) for segmented
+    let PARTED_WIDE_UNDERFILL = PARTED_SUB_WIDE for segmented
+    let PARTED_WIDE_UNDERFILL = 0 for paired | single
     let PARTED_GEMV_WARPS = (1 - PARTED_WIDE_UNDERFILL) * 8 + PARTED_WIDE_UNDERFILL * (2 + 2 * min(1, KSPLIT / 4) + 4 * min(1, KSPLIT / 8)) for segmented
     let GEMV_WARPS = PARTED * PARTED_GEMV_WARPS + (1 - PARTED) * 8 for segmented
     let PARTED_INBLOCK_CAP = min(32768, max(device.shared_bytes_per_group, 8704) - 8704) for segmented
@@ -557,7 +576,7 @@ projection dense for cuda:
     let PARTED_PAD = 0 for paired | single
     let PARTED_INBLOCK_STRIDE = PARTED_SUB_K + 8 * PARTED_PAD for segmented
     let PARTED_INBLOCK_STRIDE = PARTED_SUB_K for paired | single
-    let PARTED_INBLOCK = PARTED * min(1, M - 1) * (1 - min(1, M / 9)) * (1 - min(1, (K / P) % 8)) * (1 - min(1, (M * (K / P) * 2) / (PARTED_INBLOCK_CAP + 1))) for segmented
+    let PARTED_INBLOCK = (1 - TRELLIS_ANY) * PARTED * min(1, M - 1) * (1 - min(1, M / 9)) * (1 - min(1, (K / P) % 8)) * (1 - min(1, (M * (K / P) * 2) / (PARTED_INBLOCK_CAP + 1))) for segmented
     let PARTED_INBLOCK = 0 for paired | single
     let GEMM_TILES = tiles(W, ceil_div(ceil_div(N, 16), 8))
     let ZSPLIT = 1 for paired
@@ -632,7 +651,7 @@ projection dense for cuda:
         arithmetic GEMM_SPLIT in [1, 2, 4, 8] default least where (PARTED == 0 and GEMM_SPLIT == 1) or (PARTED == 1 and (GEMM_TILES * 2 * GEMM_SPLIT >= device.units or GEMM_SPLIT * 512 > K or GEMM_SPLIT == 8)) for segmented,
         TPW in [1, 2] default 1 for ordered,
         form STAGING in [0] default 0 for single | segmented, form STAGING in [0] default 0 for paired,
-        arithmetic KSPLIT in [4, 2, 8, 1] default least where (ORDERED_ALL == 1 and KSPLIT == 1) or (ORDERED_ALL == 0 and (K / P <= 256 or P * G * tiles(W, ceil_div(N, 16)) / 8 >= 2 * device.units) and KSPLIT == 1) or (ORDERED_ALL == 0 and K / P > 256 and KSPLIT != 1 and ((PARTED == 0 and (P * G * tiles(W, ceil_div(ceil_div(N, 16), 8 / KSPLIT)) >= (2 + min(1, device.units / 129) * min(1, (K / P) / 2048) * min(1, sum(W, min(1, axis(W, CODES) / 8))) + 2 * (2 - SERVED) * min(1, (K / P) / (KSPLIT * 2048)) + 2 * (2 - SERVED) * min(1, (K / P) / (KSPLIT * 4096))) * device.units or K / P < KSPLIT * 512 or KSPLIT == 8)) or (PARTED == 1 and (P * G * tiles(W, ceil_div(ceil_div(N, 16), 8 / KSPLIT)) >= 2 * device.units or K / P < KSPLIT * 512 or (KSPLIT == 4 and (K / P <= 2048 or P * G * tiles(W, ceil_div(ceil_div(N, 16), 2)) >= device.units)) or KSPLIT == 8)))))
+        arithmetic KSPLIT in [4, 2, 8, 1] default least where (ORDERED_ALL == 1 and KSPLIT == 1) or (ORDERED_ALL == 0 and (K / P <= 256 or P * G * tiles(W, ceil_div(N, 16)) / 8 >= 2 * device.units) and KSPLIT == 1) or (ORDERED_ALL == 0 and K / P > 256 and KSPLIT != 1 and ((PARTED == 0 and ((TRELLIS_ANY == 1 and ORDERED_ANY == 1 and K / P <= 2048 and KSPLIT == 8) or (SINGLE_TRELLIS_4 == 1 and KSPLIT == 4) or ((TRELLIS_ANY == 0 or ORDERED_ANY == 0 or K / P > 2048) and (P * G * tiles(W, ceil_div(ceil_div(N, 16), 8 / KSPLIT)) >= (2 + min(1, device.units / 129) * min(1, (K / P) / 2048) * TRELLIS_ANY + 2 * (2 - SERVED) * min(1, (K / P) / (KSPLIT * 2048)) + 2 * (2 - SERVED) * min(1, (K / P) / (KSPLIT * 4096))) * device.units or K / P < KSPLIT * 512 or KSPLIT == 8)))) or (PARTED == 1 and ((TRELLIS_ANY == 1 and PARTED_WIDE_UNDERFILL == 1 and K / P >= 1024 and KSPLIT == 2) or ((TRELLIS_ANY == 0 or PARTED_WIDE_UNDERFILL == 0 or K / P < 1024) and (P * G * tiles(W, ceil_div(ceil_div(N, 16), 8 / KSPLIT)) >= 2 * device.units or K / P < KSPLIT * 512 or (KSPLIT == 4 and (K / P <= 2048 or P * G * tiles(W, ceil_div(ceil_div(N, 16), 2)) >= device.units)) or KSPLIT == 8)))))))
     where dense_bytes(A) == 2
     where (GEMM_SPLIT == 1 or (PARTED == 1 and K >= GEMM_SPLIT * 256)) for segmented
     where (ORDERED_ANY == 1 or K / P <= 256 or P * G * tiles(W, ceil_div(N, 16)) / 8 >= 2 * device.units or KSPLIT != 1)
@@ -729,7 +748,7 @@ projection dense for cuda:
         threadgroups (M, 1, 1)
         threads_per_threadgroup (256, 1, 1)
     launch gemv when ORDERED_ANY == 0 and PLANES == 0 and ((PARTED == 0 and M <= 8) or (PARTED == 1 and M != 1 and M <= 8)):
-        params (RESIDENCY in [0, 1, 2] default greatest where RESIDENCY == 1 or (RESIDENCY == 2 and each(W, form(W, GEMV_RECORDS) == 0 and (axis(W, CODES) != 8 or axis(W, CODE_HIGH_BITS) == 0))))
+        params (RESIDENCY in [0, 1, 2] default greatest where RESIDENCY == 1 or (RESIDENCY == 2 and each(W, form(W, GEMV_RECORDS) == 0)))
         reads (INT8, STAGING)
         threadgroups (P * PART_SUB * tiles(W, ceil_div(ceil_div(N, 16), GEMV_WARPS / KSPLIT)), 1, G)
         threads_per_threadgroup (GEMV_WARPS * 32, 1, 1)
@@ -822,19 +841,60 @@ projection dense for cuda:
 projection dense for vulkan:
     let ORDERED_ANY = min(1, sum(W, ORDERED))
     let ORDERED_ALL = sum(W, ORDERED) / WEIGHTS
+    let TRELLIS_ANY = min(1, sum(W, min(1, axis(W, CODES) / 8)))
+    let UNBIASED_ALL = 1 - min(1, sum(W, 1 - max(min(1, dense_bytes(W)), min(1, axis(W, CODES) / 8))))
+    let GEMV_PARTS = 1 + (P - 1) * (1 - TRELLIS_ANY)
     let OPERANDS = min(1, sum(W, operands(W)))
     let NVFP4_GLOBALS = min(1, sum(W, min(1, operands(W)) * (1 - operands(W) / 3)))
     let GEMV_HEAD = 256 + 32 * NVFP4_GLOBALS
-    let GEMV_PACKET = 72 + 64 * STAGE
-    let GEMV_STAGING = min(8 * ceil_div(K / P, 32), 288 / (1 + STAGE)) * GEMV_PACKET
-    let GEMV_SHARED = GEMV_HEAD + GEMV_STAGING
-    let TABLE_SUM = sum(W, form(W, TABLE))
+    let GEMV_PACKET = (72 - 8 * UNBIASED_ALL * TRELLIS_ANY) + 64 * STAGE
+    let K_PKTS = ceil_div(K / GEMV_PARTS, 32)
+    let GEMV_CAP_12 = 128 * TRELLIS_ANY + 288 * (1 - TRELLIS_ANY)
+    let GEMV_CAP_48 = (256 - 128 * (1 - min(1, LANES / 16))) * TRELLIS_ANY + 288 * (1 - TRELLIS_ANY)
+    let GEMV_STAGING_1 = (TRELLIS_ANY * min(K_PKTS, GEMV_CAP_12 / (1 + STAGE)) + (1 - TRELLIS_ANY) * min(8 * K_PKTS, 288 / (1 + STAGE))) * GEMV_PACKET
+    let GEMV_STAGING_2 = (TRELLIS_ANY * min(2 * K_PKTS, GEMV_CAP_12 / (1 + STAGE)) + (1 - TRELLIS_ANY) * min(8 * K_PKTS, 288 / (1 + STAGE))) * GEMV_PACKET
+    let GEMV_STAGING_4 = (TRELLIS_ANY * min(4 * K_PKTS, GEMV_CAP_48 / (1 + STAGE)) + (1 - TRELLIS_ANY) * min(8 * K_PKTS, 288 / (1 + STAGE))) * GEMV_PACKET
+    let GEMV_STAGING_8 = (TRELLIS_ANY * min(8 * K_PKTS, GEMV_CAP_48 / (1 + STAGE)) + (1 - TRELLIS_ANY) * min(8 * K_PKTS, 288 / (1 + STAGE))) * GEMV_PACKET
+    let TABLE_SUM = sum(W, (1 - min(1, axis(W, CODES) / 8)) * form(W, TABLE)) + most(W, min(1, axis(W, CODES) / 8) * form(W, TABLE))
     let TABLE_REGION = min(1, TABLE_SUM) * (8 * ceil_div(TABLE_SUM, 8) + 4)
-    let GEMV_REGION = 8 * ceil_div(GEMV_SHARED, 8)
+    # Cooperative-matrix (`VK_KHR_cooperative_matrix`) GEMV8 for M in 5..=8 on
+    # unordered non-gathered Trellis projections: TM=16, TN=64 (128 threads =
+    # 4 warps/WG for full SM occupancy), K_STEP=128 (4 lanes/row for full
+    # 32-byte sector coalescing on el6 residuals, 75% carry/scale shuffle, and
+    # 2x fewer barriers), with split-K on small-N `single` (`attention_output`)
+    # and sub-parted `segmented` (`stream_mix_down`). Huge vocabularies
+    # (`N >= 65536`, e.g. `readout_head_rows`) stay on scalar `gemv8` to avoid
+    # 1 GB of F16 B-tile LDS traffic, and tiny segmented layers (< 4 tiles)
+    # stay on scalar `gemv8` for wave occupancy.
+    let GEMV8_SPLIT = 1 + 3 * (1 - GATHERED) * (1 - OPERANDS) * min(1, K / 2048) * (1 - min(1, K % 512)) * (1 - min(1, N / 4096)) for single
+    let GEMV8_SPLIT = 1 for paired | segmented
+    let GEMV8_SUB = 1 + PARTED * (3 * min(1, (K / P) / 1024) * (1 - min(1, (K / P) % 256)) + 4 * min(1, (K / P) / 2048) * (1 - min(1, (K / P) % 512)) * (1 - min(1, tiles(W, ceil_div(N, 64 / SERVED)) / 12))) for segmented
+    let GEMV8_SUB = 1 for single | paired
+    let GEMV8_MAT = device.matrix * TRELLIS_ANY * (1 - ORDERED_ANY) * (1 - GATHERED) * (1 - OPERANDS) * (1 - min(1, most(W, N) / 65536)) for single | paired
+    let GEMV8_MAT = device.matrix * TRELLIS_ANY * (1 - ORDERED_ANY) * (1 - GATHERED) * (1 - OPERANDS) * (1 - min(1, most(W, N) / 65536)) * min(1, ((1 + (P * GEMV8_SUB - 1) * PARTED) * tiles(W, ceil_div(N, 64 / SERVED))) / 4) for segmented
+    let GEMV8_PARTS = 1 + (P * GEMV8_SUB - 1) * PARTED * GEMV8_MAT for segmented
+    let GEMV8_PARTS = 1 for single | paired
+    let GEMV8_TN = 64
+    let GEMV8_THREADS = 128
+    let GEMV8_REGION = (16 + GEMV8_TN) * 272
+    let GEMV8_MAT_HELD = GEMV8_REGION + TABLE_REGION * (1 - min(1, 16 * ceil_div(GEMV8_REGION + TABLE_REGION, 16) / (device.shared_bytes_per_group + 1)))
     let GEMV_ROOM = max(device.shared_bytes_per_group, GEMV_HEAD + TABLE_REGION + 16) - GEMV_HEAD - TABLE_REGION - 16
-    let GEMV_FIT = min(GEMV_STAGING, GEMV_PACKET * (GEMV_ROOM / GEMV_PACKET))
-    let GEMV_FITS = min(1, TABLE_SUM) * min(1, GEMV_FIT / min(GEMV_STAGING, 8 * LANES * GEMV_PACKET))
-    let GEMV_HELD = GEMV_FITS * (8 * ceil_div(GEMV_HEAD + GEMV_FIT, 8) + TABLE_REGION) + (1 - GEMV_FITS) * GEMV_REGION
+    let GEMV_REGION_1 = 8 * ceil_div(GEMV_HEAD + GEMV_STAGING_1, 8)
+    let GEMV_FIT_1 = min(GEMV_STAGING_1, GEMV_PACKET * (GEMV_ROOM / GEMV_PACKET))
+    let GEMV_FITS_1 = min(1, TABLE_SUM) * min(1, GEMV_FIT_1 / min(GEMV_STAGING_1, LANES * GEMV_PACKET))
+    let GEMV_HELD_1 = GEMV_FITS_1 * (8 * ceil_div(GEMV_HEAD + GEMV_FIT_1, 8) + TABLE_REGION) + (1 - GEMV_FITS_1) * GEMV_REGION_1
+    let GEMV_REGION_2 = 8 * ceil_div(GEMV_HEAD + GEMV_STAGING_2, 8)
+    let GEMV_FIT_2 = min(GEMV_STAGING_2, GEMV_PACKET * (GEMV_ROOM / GEMV_PACKET))
+    let GEMV_FITS_2 = min(1, TABLE_SUM) * min(1, GEMV_FIT_2 / min(GEMV_STAGING_2, 2 * LANES * GEMV_PACKET))
+    let GEMV_HELD_2 = GEMV_FITS_2 * (8 * ceil_div(GEMV_HEAD + GEMV_FIT_2, 8) + TABLE_REGION) + (1 - GEMV_FITS_2) * GEMV_REGION_2
+    let GEMV_REGION_4 = 8 * ceil_div(GEMV_HEAD + GEMV_STAGING_4, 8)
+    let GEMV_FIT_4 = min(GEMV_STAGING_4, GEMV_PACKET * (GEMV_ROOM / GEMV_PACKET))
+    let GEMV_FITS_4 = min(1, TABLE_SUM) * min(1, GEMV_FIT_4 / min(GEMV_STAGING_4, 4 * LANES * GEMV_PACKET))
+    let GEMV_HELD_4 = GEMV_FITS_4 * (8 * ceil_div(GEMV_HEAD + GEMV_FIT_4, 8) + TABLE_REGION) + (1 - GEMV_FITS_4) * GEMV_REGION_4
+    let GEMV_REGION_8 = 8 * ceil_div(GEMV_HEAD + GEMV_STAGING_8, 8)
+    let GEMV_FIT_8 = min(GEMV_STAGING_8, GEMV_PACKET * (GEMV_ROOM / GEMV_PACKET))
+    let GEMV_FITS_8 = min(1, TABLE_SUM) * min(1, GEMV_FIT_8 / min(GEMV_STAGING_8, 8 * LANES * GEMV_PACKET))
+    let GEMV_HELD_8 = GEMV_FITS_8 * (8 * ceil_div(GEMV_HEAD + GEMV_FIT_8, 8) + TABLE_REGION) + (1 - GEMV_FITS_8) * GEMV_REGION_8
     let GEMM_WIDE_K = min(1, device.shared_bytes_per_group / ((TILE_M + TILE_N) * 144))
     let GEMM_REGION = (TILE_M + TILE_N) * (80 + 64 * GEMM_WIDE_K)
     let GEMM_HELD = GEMM_REGION + TABLE_REGION * (1 - min(1, 16 * ceil_div(GEMM_REGION + TABLE_REGION, 16) / (device.shared_bytes_per_group + 1)))
@@ -842,17 +902,19 @@ projection dense for vulkan:
     let ORDERED_GEMV_HELD = ORDERED_GEMV_REGION + TABLE_REGION * (1 - min(1, 16 * ceil_div(ORDERED_GEMV_REGION + TABLE_REGION, 16) / (device.shared_bytes_per_group + 1)))
     let ORDERED_GEMM_REGION = 9216
     let ORDERED_GEMM_HELD = ORDERED_GEMM_REGION + TABLE_REGION * (1 - min(1, 16 * ceil_div(ORDERED_GEMM_REGION + TABLE_REGION, 16) / (device.shared_bytes_per_group + 1)))
-    let MIXED_GEMV1_REGION = 8 * ceil_div(max(2304, GEMV_SHARED), 8)
+    let MIXED_GEMV1_REGION = 8 * ceil_div(max(2304, GEMV_HEAD + GEMV_STAGING_1), 8)
     let MIXED_GEMV1_HELD = MIXED_GEMV1_REGION + TABLE_REGION * (1 - min(1, 16 * ceil_div(MIXED_GEMV1_REGION + TABLE_REGION, 16) / (device.shared_bytes_per_group + 1)))
-    let MIXED_GEMV4_REGION = 8 * ceil_div(max(4352, GEMV_SHARED), 8)
+    let MIXED_GEMV2_REGION = 8 * ceil_div(max(2304, GEMV_HEAD + GEMV_STAGING_2), 8)
+    let MIXED_GEMV2_HELD = MIXED_GEMV2_REGION + TABLE_REGION * (1 - min(1, 16 * ceil_div(MIXED_GEMV2_REGION + TABLE_REGION, 16) / (device.shared_bytes_per_group + 1)))
+    let MIXED_GEMV4_REGION = 8 * ceil_div(max(4352, GEMV_HEAD + GEMV_STAGING_4), 8)
     let MIXED_GEMV4_HELD = MIXED_GEMV4_REGION + TABLE_REGION * (1 - min(1, 16 * ceil_div(MIXED_GEMV4_REGION + TABLE_REGION, 16) / (device.shared_bytes_per_group + 1)))
-    let MIXED_GEMV8_REGION = 8 * ceil_div(max(ORDERED_GEMV_REGION, GEMV_SHARED), 8)
+    let MIXED_GEMV8_REGION = 8 * ceil_div(max(ORDERED_GEMV_REGION, GEMV_HEAD + GEMV_STAGING_8), 8)
     let MIXED_GEMV8_HELD = MIXED_GEMV8_REGION + TABLE_REGION * (1 - min(1, 16 * ceil_div(MIXED_GEMV8_REGION + TABLE_REGION, 16) / (device.shared_bytes_per_group + 1)))
     let SPLITS = 1 for paired | segmented
     let SPLITS = SPLIT for single
-    params (SIMDGROUPS in [16, 8, 4, 2, 32] default greatest where SIMDGROUPS == 2 or (SIMDGROUPS == 4 and ORDERED_ANY == 0 and GATHERED == 0 and any(W, axis(W, CODES) == 8) and K >= 2048 and P * G * tiles(W, ceil_div(N, 32)) < device.units) or (SIMDGROUPS <= (16 - 8 * ORDERED_ANY) and SIMDGROUPS * 32 <= device.max_group_threads and (GATHERED == 1 or P * G * (1 - GATHERED) * tiles(W, ORDERED * ceil_div(N, 4 * SIMDGROUPS) + (1 - ORDERED) * ceil_div(N, SIMDGROUPS * (2 - ORDERED_ANY * (1 - ORDERED_ALL)))) >= 2 * device.units)),
-        ROWS in [1, 2, 4] default 1,
-        arithmetic LANES in [16, 32] default greatest where LANES == 16 or (ORDERED_ANY == 1 and ORDERED_ALL == 0) or (ORDERED_ANY == 0 and any(W, axis(W, CODES) == 8 and axis(W, CODE_HIGH_BITS) > 0)) or (ORDERED_ANY == 0 and GATHERED == 0 and any(W, axis(W, CODES) == 8) and K >= 2048 and P * G * tiles(W, ceil_div(N, 32)) < device.units),
+    params (SIMDGROUPS in [16, 8, 4, 2, 32] default greatest where SIMDGROUPS == 2 or (SIMDGROUPS * 32 <= device.max_group_threads and ((TRELLIS_ANY == 0 and SIMDGROUPS <= (16 - 8 * ORDERED_ANY) and (GATHERED == 1 or P * G * (1 - GATHERED) * tiles(W, ORDERED * ceil_div(N, 4 * SIMDGROUPS) + (1 - ORDERED) * ceil_div(N, SIMDGROUPS * (2 - ORDERED_ANY * (1 - ORDERED_ALL)))) >= 2 * device.units)) or (TRELLIS_ANY == 1 and ORDERED_ANY == 0 and ((SIMDGROUPS == 4 and (GATHERED == 1 or K / GEMV_PARTS >= 2048 or GEMV_PARTS * G * tiles(W, ceil_div(N, 32)) >= device.units)) or (SIMDGROUPS == 8 and GATHERED == 0 and GEMV_PARTS * G * tiles(W, ceil_div(N, 64)) >= 2 * device.units))) or (TRELLIS_ANY == 1 and ORDERED_ANY == 1 and ORDERED_ALL == 0 and SIMDGROUPS == 4))),
+        ROWS in [1, 2, 4] default greatest where ROWS == 1 or (ROWS == 2 and ORDERED_ANY == 0 and TRELLIS_ANY == 1 and SERVED == 1 and GATHERED == 0 and GEMV_PARTS * G * tiles(W, ceil_div(N, 16)) >= 2 * device.units),
+        arithmetic LANES in [8, 16, 32] default least where LANES == 32 or (TRELLIS_ANY == 0 and LANES == 16 and (ORDERED_ANY == 0 or ORDERED_ALL == 1)) or (TRELLIS_ANY == 1 and LANES == 16 and ORDERED_ANY == 0 and (GATHERED == 1 or GEMV_PARTS * G * tiles(W, ceil_div(N, 16)) >= 2 * device.units)) or (TRELLIS_ANY == 1 and LANES == 8 and ORDERED_ANY == 0 and GATHERED == 0 and (K / GEMV_PARTS <= 512 or GEMV_PARTS * G * tiles(W, ceil_div(N, 32)) >= 2 * device.units)),
         TILE_M in [128, 64, 32] default greatest where TILE_M == 64 or (device.matrix == 1 and TILE_M == 128 and ORDERED_ANY == 0 and (128 + 128) * 144 <= device.shared_bytes_per_group),
         TILE_N in [128, 64] default 128,
         SUB_M in [32, 16, 64] default greatest where SUB_M == 32 or (device.matrix == 1 and SUB_M == 64 and ORDERED_ANY == 0 and (128 + 128) * 144 <= device.shared_bytes_per_group),
@@ -861,6 +923,7 @@ projection dense for vulkan:
         form DECODE in [0, 1] default greatest where DECODE == 0 or any(W, axis(W, CODES) == 8 and axis(W, CODE_HIGH_BITS) > 0),
         arithmetic SPLIT in [1, 2, 4] default greatest where SPLIT == 1 or (SPLIT == 2 and ORDERED_ANY == 0 and GATHERED == 0 and any(W, axis(W, CODES) == 8) and K >= 2048 and G * tiles(W, ceil_div(N, 128)) < device.units) for single)
     where dense_bytes(A) == 2
+    where (LANES != 8 or TRELLIS_ANY == 1)
     where (ROWS != 4 or each(W, axis(W, CODES) != 8))
     where (STAGE == 0 or LANES < 32)
     where (ORDERED_ANY == 0 or SIMDGROUPS <= 16)
@@ -884,10 +947,10 @@ projection dense for vulkan:
     where (ORDERED_ANY == 1 or GEMM_REGION <= device.shared_bytes_per_group)
     where (G == 1 or OPERANDS == 0)
     where each(W, form(W, DECODED) == 1)
-    scratch partials bytes (SPLIT * G * M * N * 4) when ORDERED_ANY == 0 and M > PROJECTION_GEMV_MAX_M and SPLIT > 1 for single
-    scratch partials bytes (M * P * sum(W, N) * 4) when ORDERED_ANY == 0 and M <= PROJECTION_GEMV_MAX_M and PARTED == 1 for segmented
+    scratch partials bytes (((1 - min(1, M / (PROJECTION_GEMV_MAX_M + 1))) * GEMV8_SPLIT + min(1, M / (PROJECTION_GEMV_MAX_M + 1)) * SPLIT) * G * M * N * 4) when ORDERED_ANY == 0 and ((M > PROJECTION_GEMV_MAX_M and SPLIT > 1) or (M >= 5 and M <= PROJECTION_GEMV_MAX_M and TRELLIS_ANY == 1 and GEMV8_SPLIT > 1)) for single
+    scratch partials bytes (M * P * (1 + (GEMV8_SUB - 1) * TRELLIS_ANY * min(1, M / 5)) * sum(W, N) * 4) when ORDERED_ANY == 0 and M <= PROJECTION_GEMV_MAX_M and PARTED == 1 and (TRELLIS_ANY == 0 or (M >= 5 and GATHERED == 0 and OPERANDS == 0 and most(W, N) < 65536 and P * GEMV8_SUB * tiles(W, ceil_div(N, 64 / SERVED)) >= 4)) for segmented
     scratch staged bytes (M * K * 2) when ORDERED_ALL == 1 and PUBLISHED == 0 and M > VERIFY_ROWS for rms
-    scratch staged bytes (M * K * 2) when ORDERED_ANY == 0 and PUBLISHED == 0 and M > PROJECTION_GEMV_MAX_M for rms
+    scratch staged bytes (M * K * 2) when ORDERED_ANY == 0 and PUBLISHED == 0 and (M > PROJECTION_GEMV_MAX_M or TRELLIS_ANY == 1) for rms
     scratch staged bytes (M * K * 2) when ORDERED_ANY == 0 and PUBLISHED == 0 for staged
     scratch staged bytes (M * K * 2) when ORDERED_ANY == 0 and M > PROJECTION_GEMV_MAX_M and OPERANDS == 1 for plain
     launch ordered_stage for rms when ORDERED_ALL == 1 and M > VERIFY_ROWS:
@@ -907,7 +970,7 @@ projection dense for vulkan:
         alike (ordered_gemv1)
         threadgroups (tiles(W, ORDERED * ceil_div(N, 4 * SIMDGROUPS) + (1 - ORDERED) * ceil_div(N, SIMDGROUPS * ROWS * 32 / LANES)), 1, G)
         threads_per_threadgroup (SIMDGROUPS * 32, 1, 1)
-        shared_bytes (MIXED_GEMV1_HELD)
+        shared_bytes (MIXED_GEMV2_HELD)
     launch ordered_gemv4 for segmented when ORDERED_ANY == 1 and ORDERED_ALL == 0 and M >= 3 and M <= 4:
         alike (ordered_gemv1)
         threadgroups (tiles(W, ORDERED * ceil_div(N, 4 * SIMDGROUPS) + (1 - ORDERED) * ceil_div(N, SIMDGROUPS * ROWS * 32 / LANES)), 1, G)
@@ -922,7 +985,7 @@ projection dense for vulkan:
         threadgroups (tiles(W, ceil_div(N, 32)), ceil_div(M, 64), G)
         threads_per_threadgroup (256, 1, 1)
         shared_bytes (ORDERED_GEMM_HELD)
-    launch stage for rms when ORDERED_ANY == 0 and M > PROJECTION_GEMV_MAX_M:
+    launch stage for rms when ORDERED_ANY == 0 and (M > PROJECTION_GEMV_MAX_M or TRELLIS_ANY == 1):
         staging
         threadgroups (M * P, 1, 1)
         threads_per_threadgroup (256, 1, 1)
@@ -938,32 +1001,32 @@ projection dense for vulkan:
         threads_per_threadgroup (256, 1, 1)
         shared_bytes (128)
     launch gemv1 when ORDERED_ANY == 0 and M <= 1:
-        threadgroups (P * tiles(W, ceil_div(N, SIMDGROUPS * ROWS * 32 / LANES)), 1, G)
+        threadgroups (GEMV_PARTS * tiles(W, ceil_div(N, SIMDGROUPS * ROWS * 32 / LANES)), 1, G)
         threads_per_threadgroup (SIMDGROUPS * 32, 1, 1)
-        shared_bytes (GEMV_HELD)
+        shared_bytes (GEMV_HELD_1)
     launch gemv2 when ORDERED_ANY == 0 and M == 2:
         alike (gemv1)
-        threadgroups (P * tiles(W, ceil_div(N, SIMDGROUPS * ROWS * 32 / LANES)), 1, G)
+        threadgroups (GEMV_PARTS * tiles(W, ceil_div(N, SIMDGROUPS * ROWS * 32 / LANES)), 1, G)
         threads_per_threadgroup (SIMDGROUPS * 32, 1, 1)
-        shared_bytes (GEMV_HELD)
+        shared_bytes (GEMV_HELD_2)
     launch gemv4 when ORDERED_ANY == 0 and M >= 3 and M <= 4:
         alike (gemv1)
-        threadgroups (P * tiles(W, ceil_div(N, SIMDGROUPS * ROWS * 32 / LANES)), 1, G)
+        threadgroups (GEMV_PARTS * tiles(W, ceil_div(N, SIMDGROUPS * ROWS * 32 / LANES)), 1, G)
         threads_per_threadgroup (SIMDGROUPS * 32, 1, 1)
-        shared_bytes (GEMV_HELD)
+        shared_bytes (GEMV_HELD_4)
     launch gemv8 when ORDERED_ANY == 0 and M >= 5 and M <= PROJECTION_GEMV_MAX_M:
         alike (gemv1)
-        threadgroups (P * tiles(W, ceil_div(N, SIMDGROUPS * ROWS * 32 / LANES)), 1, G)
-        threads_per_threadgroup (SIMDGROUPS * 32, 1, 1)
-        shared_bytes (GEMV_HELD)
-    launch combine for segmented when ORDERED_ANY == 0 and M <= PROJECTION_GEMV_MAX_M and PARTED == 1:
+        threadgroups (GEMV8_MAT * GEMV8_PARTS * tiles(W, ceil_div(N, GEMV8_TN / SERVED)) + (1 - GEMV8_MAT) * GEMV_PARTS * tiles(W, ceil_div(N, SIMDGROUPS * ROWS * 32 / LANES)), 1, G * (GEMV8_MAT * GEMV8_SPLIT + (1 - GEMV8_MAT)))
+        threads_per_threadgroup (GEMV8_MAT * GEMV8_THREADS + (1 - GEMV8_MAT) * SIMDGROUPS * 32, 1, 1)
+        shared_bytes (GEMV8_MAT * GEMV8_MAT_HELD + (1 - GEMV8_MAT) * GEMV_HELD_8)
+    launch combine for segmented when ORDERED_ANY == 0 and M <= PROJECTION_GEMV_MAX_M and PARTED == 1 and (TRELLIS_ANY == 0 or (M >= 5 and GEMV8_MAT == 1)):
         threadgroups (ceil_div(M * sum(W, N), 256), 1, 1)
         threads_per_threadgroup (256, 1, 1)
     launch gemm when ORDERED_ANY == 0 and M > PROJECTION_GEMV_MAX_M:
         threadgroups (tiles(W, ceil_div(N, TILE_N / SERVED)), ceil_div(M, TILE_M), SPLITS * G)
         threads_per_threadgroup (TILE_M * TILE_N * 32 / (SUB_M * SUB_N), 1, 1)
         shared_bytes (GEMM_HELD)
-    launch finalize for single when ORDERED_ANY == 0 and M > PROJECTION_GEMV_MAX_M and SPLIT > 1:
+    launch finalize for single when ORDERED_ANY == 0 and ((M > PROJECTION_GEMV_MAX_M and SPLIT > 1) or (M >= 5 and M <= PROJECTION_GEMV_MAX_M and GEMV8_MAT == 1 and GEMV8_SPLIT > 1)):
         threadgroups (ceil_div(N, 256), M, G)
         threads_per_threadgroup (256, 1, 1)
 

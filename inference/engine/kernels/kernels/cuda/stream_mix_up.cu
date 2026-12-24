@@ -227,7 +227,8 @@ __global__ void stream_mix_up_rht_stage(SEISMIC_KERNEL_PARAMS) {
 #endif
 
 #ifdef SEISMIC_FORMING_STREAM_MIX_UP_COLLAPSED
-__launch_bounds__((SEISMIC_DIM_S <= 4 ? SEISMIC_DIM_S : 4) * 32)
+__launch_bounds__((SEISMIC_DIM_S <= 4 ? SEISMIC_DIM_S : 4) * 32,
+                  (projection::IsTrellisWeight<packets::W0>::value && SEISMIC_DIM_S <= 4) ? 4 : 1)
 __global__ void stream_mix_up_collapsed(SEISMIC_KERNEL_PARAMS) {
     mix_up_collapsed<1>(seismic_words_value, SEISMIC_PTR(SEISMIC_BUFFER_LOW), SEISMIC_LOW_STRIDE_0,
                         SEISMIC_LOW_STRIDE_1, SEISMIC_PTR(SEISMIC_BUFFER_UP_WEIGHT),

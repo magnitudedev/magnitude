@@ -182,7 +182,7 @@ kernel void routed_combine_int8_coefficients(COMBINE_ARGUMENTS, PROJECTION_ITEM_
 kernel void routed_combine_int8(COMBINE_ARGUMENTS, PROJECTION_TILE_ARGUMENTS) {
     constexpr bool PATH = projection::int8_path<packets::W1, packets::W2>();
     threadgroup float exchange[PATH ? 2 * 32 * 32 : 1];
-    threadgroup float4 shared_words[PATH ? 1 : projection::gemm_tile<64, 64>::bytes / 16];
+    threadgroup float4 shared_words[PATH ? 1 : projection::gemm_tile<64, 64>::shared_bytes / 16];
     threadgroup uchar *shared = reinterpret_cast<threadgroup uchar *>(shared_words);
     COMBINE_EXPANSION;
     projection::gemm_int8_paired<packets::W1, packets::W2, PATH, 64>(in, out, gate, up, COMBINE_INT8(2, 0),
@@ -294,7 +294,7 @@ kernel void routed_combine_down_int8_coefficients(COMBINE_ARGUMENTS, PROJECTION_
 template <uint INT8_TILE>
 kernel void routed_combine_down_int8(COMBINE_ARGUMENTS, PROJECTION_TILE_ARGUMENTS) {
     constexpr bool PATH = projection::int8_path<packets::W0>();
-    threadgroup float4 shared_words[PATH ? 1 : projection::gemm_tile<64, 64>::bytes / 16];
+    threadgroup float4 shared_words[PATH ? 1 : projection::gemm_tile<64, 64>::shared_bytes / 16];
     threadgroup uchar *shared = reinterpret_cast<threadgroup uchar *>(shared_words);
     COMBINE_DOWN;
     projection::gemm_int8<packets::W0, INT8_TILE, PATH>(in, out, down, COMBINE_INT8(1, 0), m, n, k, tile.x, tile.y,

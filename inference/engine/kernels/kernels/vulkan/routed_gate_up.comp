@@ -41,6 +41,8 @@
 #define ROUTED_GATE_UP_SOURCE_ROWS SEISMIC_DIM_XS
 #include "lib/routed/gate_up.glsl"
 
+void routed_gate_up_rht_stage() { ROUTED_GATE_UP_RHT_STAGE_BODY(); }
+
 void routed_gate_up_choice() {
     packets_stage_tables();
     routed_gate_up_rows(gl_WorkGroupID.y, 0ul, 0ul, 1u, 1u);

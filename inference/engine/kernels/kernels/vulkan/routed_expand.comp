@@ -54,6 +54,39 @@
 
 
 
+#if SEISMIC_STATIC_RHT != 0 && defined(SEISMIC_BUFFER_SCRATCH_RHT_EXPERT_OPERANDS)
+#define ROUTED_EXPAND_EXPERT_X_WORKLIST(HIDDEN_VAR, ROWS_VAR)                                                          \
+    projection_plain(ROUTED_ACT, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_RHT_EXPERT_OPERANDS),                              \
+        uint64_t(HIDDEN_VAR), 1ul, (HIDDEN_VAR), (ROWS_VAR))
+#define ROUTED_EXPAND_EXPERT_X_CHOICE(M_VAR, HIDDEN_VAR)                                                               \
+    projection_plain(ROUTED_ACT,                                                                                       \
+        SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_RHT_EXPERT_OPERANDS)                                                        \
+            + (M_VAR) * uint64_t(HIDDEN_VAR) * uint64_t(ELEMENT_BYTES(ROUTED_ACT)),                                    \
+        uint64_t(HIDDEN_VAR), 1ul, (HIDDEN_VAR), 0ul)
+#else
+#define ROUTED_EXPAND_EXPERT_X_WORKLIST(HIDDEN_VAR, ROWS_VAR)                                                          \
+    projection_rht(projection_operands(projection_plain(ROUTED_ACT,                                                    \
+        SEISMIC_PTR(SEISMIC_BUFFER_NORMALIZED), SEISMIC_NORMALIZED_STRIDE_0, SEISMIC_NORMALIZED_STRIDE_1,              \
+        (HIDDEN_VAR), (ROWS_VAR)), EXPERT_OPERANDS), SEISMIC_STATIC_RHT)
+#define ROUTED_EXPAND_EXPERT_X_CHOICE(M_VAR, HIDDEN_VAR)                                                               \
+    projection_rht(projection_operands(projection_plain(ROUTED_ACT,                                                    \
+        SEISMIC_PTR(SEISMIC_BUFFER_NORMALIZED)                                                                         \
+            + (M_VAR) * SEISMIC_NORMALIZED_STRIDE_0 * uint64_t(ELEMENT_BYTES(ROUTED_ACT)),                             \
+        SEISMIC_NORMALIZED_STRIDE_0, SEISMIC_NORMALIZED_STRIDE_1, (HIDDEN_VAR), 0ul), EXPERT_OPERANDS),                \
+        SEISMIC_STATIC_RHT)
+#endif
+
+#if SEISMIC_STATIC_SRHT != 0 && defined(SEISMIC_BUFFER_SCRATCH_RHT_SHARED_OPERANDS)
+#define ROUTED_EXPAND_SHARED_X(HIDDEN_VAR)                                                                             \
+    projection_plain(ROUTED_ACT, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_RHT_SHARED_OPERANDS),                              \
+        uint64_t(HIDDEN_VAR), 1ul, (HIDDEN_VAR), 0ul)
+#else
+#define ROUTED_EXPAND_SHARED_X(HIDDEN_VAR)                                                                             \
+    projection_rht(projection_operands(projection_plain(ROUTED_ACT,                                                    \
+        SEISMIC_PTR(SEISMIC_BUFFER_NORMALIZED), SEISMIC_NORMALIZED_STRIDE_0, SEISMIC_NORMALIZED_STRIDE_1,              \
+        (HIDDEN_VAR), 0ul), SHARED_OPERANDS), SEISMIC_STATIC_SRHT)
+#endif
+
 // Shared descriptor-unified GEMV body for `routed_expand_choice*` and
 // `routed_expand_gathered*`: expands `projection_gemv` ONCE per entry rather
 // than twice (expert + shared) so SPIR-V size and basic-block count stay
@@ -79,9 +112,7 @@
                 const uint64_t _re_expert = uint64_t(_re_entry.expert);                                                \
                 _re_wk = PACKETS_W0;                                                                                   \
                 _re_uk = PACKETS_W1;                                                                                   \
-                _re_x = projection_rht(projection_operands(projection_plain(ROUTED_ACT,                                \
-                    SEISMIC_PTR(SEISMIC_BUFFER_NORMALIZED), SEISMIC_NORMALIZED_STRIDE_0, SEISMIC_NORMALIZED_STRIDE_1,  \
-                    _re_hidden, _re_entry.rows), EXPERT_OPERANDS), SEISMIC_STATIC_RHT);                                \
+                _re_x = ROUTED_EXPAND_EXPERT_X_WORKLIST(_re_hidden, _re_entry.rows);                                   \
                 _re_gate = routed_record_weights(SEISMIC_PTR(SEISMIC_BUFFER_EXPERT_GATE), _re_expert,                  \
                     PACKETS_W0_STACKED_ROWS, _re_hidden);                                                              \
                 _re_up = routed_record_weights(SEISMIC_PTR(SEISMIC_BUFFER_EXPERT_UP), _re_expert,                      \
@@ -99,14 +130,10 @@
                 seismic_split(uint(gl_WorkGroupID.y), SEISMIC_DIM_K, _re_m, _re_k);                                    \
                 const uint64_t _re_expert = uint64_t(element_i32_at(SEISMIC_PTR(SEISMIC_BUFFER_ROUTES)                 \
                     + (_re_m * SEISMIC_ROUTES_STRIDE_0 + _re_k * SEISMIC_ROUTES_STRIDE_1) * 4ul));                     \
-                const uint _re_bytes = ELEMENT_BYTES(ROUTED_ACT);                                                      \
-                const uint64_t _re_own = _re_m * SEISMIC_NORMALIZED_STRIDE_0 * uint64_t(_re_bytes);                    \
                 const uint64_t _re_prod = _re_m * SEISMIC_RESULT_0_STRIDE_0 + _re_k * SEISMIC_RESULT_0_STRIDE_1;       \
                 _re_wk = PACKETS_W0;                                                                                   \
                 _re_uk = PACKETS_W1;                                                                                   \
-                _re_x = projection_rht(projection_operands(projection_plain(ROUTED_ACT,                                \
-                    SEISMIC_PTR(SEISMIC_BUFFER_NORMALIZED) + _re_own, SEISMIC_NORMALIZED_STRIDE_0,                     \
-                    SEISMIC_NORMALIZED_STRIDE_1, _re_hidden, 0ul), EXPERT_OPERANDS), SEISMIC_STATIC_RHT);              \
+                _re_x = ROUTED_EXPAND_EXPERT_X_CHOICE(_re_m, _re_hidden);                                              \
                 _re_gate = routed_record_weights(SEISMIC_PTR(SEISMIC_BUFFER_EXPERT_GATE), _re_expert,                  \
                     PACKETS_W0_STACKED_ROWS, _re_hidden);                                                              \
                 _re_up = routed_record_weights(SEISMIC_PTR(SEISMIC_BUFFER_EXPERT_UP), _re_expert,                      \
@@ -124,9 +151,7 @@
             if (uint64_t(_re_tile) * _re_rpt >= SEISMIC_DIM_S) {                                                       \
                 _re_run = false;                                                                                       \
             } else {                                                                                                   \
-                _re_x = projection_rht(projection_operands(projection_plain(ROUTED_ACT,                                \
-                    SEISMIC_PTR(SEISMIC_BUFFER_NORMALIZED), SEISMIC_NORMALIZED_STRIDE_0, SEISMIC_NORMALIZED_STRIDE_1,  \
-                    _re_hidden, 0ul), SHARED_OPERANDS), SEISMIC_STATIC_SRHT);                                          \
+                _re_x = ROUTED_EXPAND_SHARED_X(_re_hidden);                                                            \
                 _re_gate = routed_weights(SEISMIC_PTR(SEISMIC_BUFFER_SHARED_GATE), PACKETS_W2_ROWS, 0ul, _re_hidden);  \
                 _re_up = routed_weights(SEISMIC_PTR(SEISMIC_BUFFER_SHARED_UP), PACKETS_W3_ROWS, 0ul, _re_hidden);      \
                 _re_out = projection_scaled_dense(                                                                     \
@@ -162,6 +187,21 @@
             }                                                                                                          \
         }                                                                                                              \
     } while (false)
+
+void routed_expand_rht_stage() {
+#if SEISMIC_STATIC_RHT != 0 && defined(SEISMIC_BUFFER_SCRATCH_RHT_EXPERT_OPERANDS)
+    projection_stage(
+        projection_rht(projection_plain(ROUTED_ACT, SEISMIC_PTR(SEISMIC_BUFFER_NORMALIZED),
+            SEISMIC_NORMALIZED_STRIDE_0, SEISMIC_NORMALIZED_STRIDE_1, uint(SEISMIC_DIM_H), 0ul), SEISMIC_STATIC_RHT),
+        gl_WorkGroupID.x, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_RHT_EXPERT_OPERANDS), uint(SEISMIC_DIM_H));
+#endif
+#if SEISMIC_STATIC_SRHT != 0 && defined(SEISMIC_BUFFER_SCRATCH_RHT_SHARED_OPERANDS)
+    projection_stage(
+        projection_rht(projection_plain(ROUTED_ACT, SEISMIC_PTR(SEISMIC_BUFFER_NORMALIZED),
+            SEISMIC_NORMALIZED_STRIDE_0, SEISMIC_NORMALIZED_STRIDE_1, uint(SEISMIC_DIM_H), 0ul), SEISMIC_STATIC_SRHT),
+        gl_WorkGroupID.x, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_RHT_SHARED_OPERANDS), uint(SEISMIC_DIM_H));
+#endif
+}
 
 // The per-choice form with the shared expert's activation-row bound `MAXM`:
 // each choice over its own row.

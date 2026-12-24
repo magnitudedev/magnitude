@@ -1047,6 +1047,12 @@ template <int PLANES, u32 GRID, int RES_BITS, int FACTOR_RES_BITS>
 struct TrellisResBits<TrellisPlanes<PLANES, GRID, RES_BITS, FACTOR_RES_BITS>> {
     static constexpr int value = RES_BITS;
 };
+template <class P, bool IS_TRELLIS = IsTrellisPlanes<P>::value> struct GemmCarryOf {
+    struct type {};
+};
+template <class P> struct GemmCarryOf<P, true> {
+    typedef typename P::GemmCarry type;
+};
 // The int8 GEMV's superblock of planes P whose whole superblock is S: grid
 // planes' lane entries where they hold less (`GridPlanes::LANE_FETCH`,
 // `LaneSuper`), else S.
@@ -1581,13 +1587,31 @@ template <class S, int PLANES, bool HAS_RESIDUAL = false> struct TrellisDirect {
     struct Block {
         u32 words[2][BLOCK_WORDS];
     };
-    __device__ static __forceinline__ void load_row(const u8 *fields, u32 (&words)[BLOCK_WORDS]) {
-#pragma unroll
-        for (int w = 0; w < BLOCK_WORDS; ++w)
-            words[w] = 0u;
-#pragma unroll
-        for (int b = 0; b < ROW_BYTES; ++b)
-            words[b / 4] |= (u32)fields[b] << (8 * (b % 4));
+    __device__ static __forceinline__ u32 ld_nc_guarded_u32(const void *global) {
+        u32 value;
+        asm volatile("ld.global.nc.u32 %0, [%1];" : "=r"(value) : "l"(global));
+        return value;
+    }
+    __device__ static __forceinline__ void load_row(const u8 *sb_ptr, u32 off, u32 (&words)[BLOCK_WORDS]) {
+        const u32 aligned = off & ~3u;
+        const u32 rem = off & 3u;
+        const u32 w0 = seismic_ld_nc_u32(sb_ptr + aligned);
+        if constexpr (ROW_BYTES == 4) {
+            words[0] = w0;
+        } else if constexpr (BLOCK_WORDS == 1) {
+            if (rem + (u32)ROW_BYTES <= 4u)
+                words[0] = w0 >> (8u * rem);
+            else
+                words[0] = __funnelshift_r(w0, ld_nc_guarded_u32(sb_ptr + aligned + 4u), 8u * rem);
+        } else {
+            const u32 w1 = seismic_ld_nc_u32(sb_ptr + aligned + 4u);
+            const u32 sh = 8u * rem;
+            words[0] = rem == 0u ? w0 : __funnelshift_r(w0, w1, sh);
+            if (rem + (u32)ROW_BYTES <= 8u)
+                words[1] = w1 >> sh;
+            else
+                words[1] = __funnelshift_r(w1, ld_nc_guarded_u32(sb_ptr + aligned + 8u), sh);
+        }
     }
     typedef typename TileFactors<ROW_BYTES>::Raw SuperBlock;
     template <class W>
@@ -1602,8 +1626,8 @@ template <class S, int PLANES, bool HAS_RESIDUAL = false> struct TrellisDirect {
     }
     template <class W> __device__ static __forceinline__ Block block_rows(const W &w, u64 a, u64 b, u64 superblock) {
         Block blk;
-        load_row(sb_base(w, a / 16, superblock) + record_factor_place((u32)(a % 16)) * ROW_BYTES, blk.words[0]);
-        load_row(sb_base(w, b / 16, superblock) + record_factor_place((u32)(b % 16)) * ROW_BYTES, blk.words[1]);
+        load_row(sb_base(w, a / 16, superblock), record_factor_place((u32)(a % 16)) * (u32)ROW_BYTES, blk.words[0]);
+        load_row(sb_base(w, b / 16, superblock), record_factor_place((u32)(b % 16)) * (u32)ROW_BYTES, blk.words[1]);
         return blk;
     }
     template <class W>
@@ -1612,29 +1636,29 @@ template <class S, int PLANES, bool HAS_RESIDUAL = false> struct TrellisDirect {
         for (int r = 0; r < 2; ++r)
             decode(block.words[r], 0, c.scale[r][0], c.bias[r][0]);
     }
-    static constexpr int SUPER_WORDS = HAS_RESIDUAL ? 2 : 1;
+    // Stage the full aligned `[trellis_init | S_hi (| S_lo_rel)]` record into
+    // SMEM once per superblock so both `staged_coefficient` and Trellis GEMM
+    // `q == 0` `carry0` read from SMEM with zero global loads (`ROW_BYTES == 4`
+    // fits in 1 u32, `ROW_BYTES <= 6` fits in 2 u32 = same 8 B `RECORD` slot,
+    // `ROW_BYTES == 7` uses 3 u32).
+    static constexpr int SUPER_WORDS = (ROW_BYTES == 4) ? 1 : ((ROW_BYTES <= 6) ? 2 : 3);
     template <class W> __device__ static __forceinline__ const u8 *super_word(const W &w, u64 row, u64 superblock, int word) {
-        const u32 byte_off = record_factor_place((u32)(row % 16)) * (u32)ROW_BYTES + (u32)INIT_BYTES;
-        const u32 off = byte_off & ~3u;
-        // When `HAS_RESIDUAL` is true, `S_hi` and `S_lo_rel` are 2 consecutive bytes.
-        // Only when `S_hi` sits at byte 3 of an aligned word (`phase == 3`) does
-        // `S_lo_rel` spill into `off + 4` (always strictly within `16 * ROW_BYTES`);
-        // for `phase <= 2` (including `place == 15` at `16 * ROW_BYTES - 2`), both
-        // bytes live in `words[0]` and reading `off + 4` would read past the superblock.
-        const u32 delta = (HAS_RESIDUAL && word != 0 && (byte_off & 3u) == 3u) ? 4u : 0u;
-        return sb_base(w, row / 16, superblock) + off + delta;
+        const u32 off = record_factor_place((u32)(row % 16)) * (u32)ROW_BYTES;
+        const u32 aligned = off & ~3u;
+        const u32 byte_off = aligned + 4u * (u32)word;
+        const u32 limit = 16u * (u32)ROW_BYTES - 4u;
+        return sb_base(w, row / 16, superblock) + (byte_off <= limit ? byte_off : limit);
     }
     __host__ __device__ static constexpr int word_kblock(int) { return 0; }
     template <class W>
     __device__ static __forceinline__ void staged_coefficient(const W &, const u32 *words, u32 r, u64, int,
                                                               float &scale, float &bias) {
-        const u32 phase = (record_factor_place(r) * (u32)ROW_BYTES + (u32)INIT_BYTES) & 3u;
+        const u32 s_off = ((record_factor_place(r) * (u32)ROW_BYTES) & 3u) + (u32)INIT_BYTES;
+        scale = S::decode(words[s_off >> 2] >> (8u * (s_off & 3u)));
         if constexpr (HAS_RESIDUAL) {
-            const u64 two = (u64)words[0] | ((u64)words[1] << 32);
-            scale = S::decode((u32)(two >> (8u * phase)));
-            bias = scale * 0.0625f * S::decode((u32)(two >> (8u * (phase + 1u))));
+            const u32 rel_off = s_off + 1u;
+            bias = scale * 0.0625f * S::decode(words[rel_off >> 2] >> (8u * (rel_off & 3u)));
         } else {
-            scale = S::decode(words[0] >> (8u * phase));
             bias = 0.0f;
         }
     }
@@ -1982,12 +2006,19 @@ struct Packed : Rows, Select<K::BIAS, None, typename OrderOf<P, K::GROUP>::type>
     typedef typename P::Super Super;
     typedef typename K::Block Block;
     typedef typename K::SuperBlock SuperBlock;
+    typedef typename GemmCarryOf<P>::type GemmCarry;
 
     __device__ __forceinline__ Raw fetch(u64 tile, u64 kblock, u32 lane) const { return P::fetch(*this, tile, kblock, lane); }
     __device__ __forceinline__ Super fetch_superblock(u64 tile, u64 superblock, u64 kblocks, u32 lane) const {
         return P::fetch_superblock(*this, tile, superblock, kblocks, lane);
     }
     __device__ __forceinline__ Raw raw(const Super &super, int q, u32 lane) const { return P::raw(super, q, lane); }
+    __device__ __forceinline__ Raw raw(const Super &super, const Block &blk, int q, u32 lane) const {
+        if constexpr (IsTrellisPlanes<P>::value)
+            return P::raw(super, blk, q, lane);
+        else
+            return P::raw(super, q, lane);
+    }
     // The INT8 GEMV's superblock (`projection::S8Superblock`): under grid
     // planes of multi-byte entries each lane's own entries
     // (`GridPlanes::LaneSuper`), else whole.
@@ -2001,8 +2032,14 @@ struct Packed : Rows, Select<K::BIAS, None, typename OrderOf<P, K::GROUP>::type>
     __device__ __forceinline__ auto s8_raw(const S8Super &super, int q, u32 lane) const {
         if constexpr (!Same<S8Super, Super>::value)
             return super.raw[q];
+        else
+            return raw(super, q, lane);
+    }
+    __device__ __forceinline__ auto s8_raw(const S8Super &super, const Block &blk, int q, u32 lane) const {
+        if constexpr (!Same<S8Super, Super>::value)
+            return super.raw[q];
         else if constexpr (IsTrellisPlanes<P>::value)
-            return P::s8_raw(super, q, lane);
+            return P::s8_raw(super, blk, q, lane);
         else
             return raw(super, q, lane);
     }
@@ -2019,6 +2056,39 @@ struct Packed : Rows, Select<K::BIAS, None, typename OrderOf<P, K::GROUP>::type>
     // lane's own entries (`S8Super`).
     static constexpr bool S8_ENTRIES = IsGridPlanes<P>::value || IsTrellisPlanes<P>::value;
     static constexpr bool S8_GEMM_ENTRIES = s8_gemm_entries<P, GROUP>();
+    template <class T, class = void> struct TrellisKPayloadOf {
+        struct type {};
+    };
+    template <class T> struct TrellisKPayloadOf<T, decltype(void(sizeof(typename T::KPayload)))> {
+        typedef typename T::KPayload type;
+    };
+    template <class T, class = void> struct TrellisKCarryOf {
+        struct type {};
+    };
+    template <class T> struct TrellisKCarryOf<T, decltype(void(sizeof(typename T::KCarry)))> {
+        typedef typename T::KCarry type;
+    };
+    typedef typename TrellisKPayloadOf<P>::type KPayload;
+    typedef typename TrellisKCarryOf<P>::type KCarry;
+    __device__ __forceinline__ KPayload fetch_kblock(u64 tile, u64 kblock, u32 lane) const {
+        if constexpr (IsTrellisPlanes<P>::value)
+            return P::fetch_kblock(*this, tile, kblock, lane);
+        else
+            return KPayload{};
+    }
+    __device__ __forceinline__ Raw raw_from_kpayload(const KPayload &cur, const KCarry &prev, const Block &blk,
+                                                     int q, u32 lane) const {
+        if constexpr (IsTrellisPlanes<P>::value)
+            return P::raw_from_kpayload(cur, prev, blk, q, lane);
+        else
+            return Raw{};
+    }
+    __device__ static __forceinline__ KCarry kcarry_from_kpayload(const KPayload &cur) {
+        if constexpr (IsTrellisPlanes<P>::value)
+            return P::kcarry_from_kpayload(cur);
+        else
+            return KCarry{};
+    }
     static constexpr bool TRELLIS_SHARED = IsTrellisPlanes<P>::value;
     static constexpr bool HAS_RESIDUAL = TrellisResBits<P>::value != 0;
     template <class O>
@@ -2121,9 +2191,11 @@ struct Packed : Rows, Select<K::BIAS, None, typename OrderOf<P, K::GROUP>::type>
                ((lo_g >> 4) << 16) | ((lo_g8 >> 4) << 20) | ((hi_g >> 4) << 24) | ((hi_g8 >> 4) << 28);
     }
     template <bool ENTRIES = true>
-    __device__ __forceinline__ Raw from_shared_trellis(const u8 *staged, u64 tile, u64 kblock, u32 lane,
-                                                       int half = -1) const {
-        return P::template from_shared_trellis<ENTRIES>(*this, staged, tile, kblock, lane, half);
+    __device__ __forceinline__ Raw from_shared_trellis(const u8 *staged, const u8 *records, int record_stride,
+                                                       u32 row0, u64 tile, u64 kblock, bool use_prev_carry,
+                                                       GemmCarry &prev_carry, u32 lane, int half = -1) const {
+        return P::template from_shared_trellis<ENTRIES>(*this, staged, records, record_stride, row0, tile, kblock,
+                                                        use_prev_carry, prev_carry, lane, half);
     }
     __device__ __forceinline__ Raw from_shared(const u8 *staged, u32 lane) const {
         if constexpr (NVFP4_OPERANDS) {
@@ -2992,11 +3064,10 @@ template <int N> struct TrellisResWords {
 };
 template <> struct TrellisResWords<0> {};
 
-template <int N> struct TrellisSuperResWords {
-    u32 rg[N];
-    u32 rg8[N];
+template <bool HAS_RES> struct TrellisSuperResPtr {
+    const u8 *res_sb;
 };
-template <> struct TrellisSuperResWords<0> {};
+template <> struct TrellisSuperResPtr<false> {};
 
 // Elastic Matryoshka SignSwap trellis code planes (`Packed<TrellisPlanes<P, GRID>,
 // Twos, TrellisDirect<UE4M3Scale, P>>`): each 64-weight k-block holds 2 packets
@@ -3022,7 +3093,6 @@ template <int PLANES, u32 GRID_, int RES_BITS_, int FACTOR_RES_BITS_> struct Tre
     static constexpr int OFFSET = 8 * ((1 << PLANES) - 1);
     static constexpr int KBLOCK_BYTES = 8 * PLANES;
     static constexpr int RES_KBLOCK_BYTES = 8 * RES_BITS_;
-    static constexpr int RES_WORDS = RES_BITS_ == 2 ? 4 : (RES_BITS_ == 4 ? 8 : 0);
     // Per-lane residual register words in `RowData`: each lane of a 4-lane quad
     // consumes only 1/4 of a k-block's residual bytes (8 B = 2 u32 for 4-bit
     // `el6`/`el8`, 4 B = 1 u32 for 2-bit, 0 B via EBO for `el4p1..4`).
@@ -3044,38 +3114,115 @@ template <int PLANES, u32 GRID_, int RES_BITS_, int FACTOR_RES_BITS_> struct Tre
         u32 t;
     };
     static constexpr int INIT_SUPER_WORDS = PLANES == 1 ? 1 : (PLANES <= 3 ? 2 : 3);
-    struct Super : TrellisSuperResWords<RES_WORDS> {
+    struct GemmCarry {
+        u32 words[INIT_SUPER_WORDS];
+    };
+    // Residual planes carry no cross-k-block state, and `trellis_init` is
+    // already unpacked per-lane by `TileFactors` (`TrellisDirect::Block`), so
+    // `Super` holds only the 2 packets of code planes plus an 8-byte superblock
+    // residual pointer (0 B via EBO when `RES_BITS == 0`):
+    // `el4p1=16 B, el4p2=32 B, el4p3=48 B, el4p4=64 B, el6=40 B, el8=72 B`.
+    // Per-k-block register payload for zero-shuffle `TrellisKBlockPipe`:
+    // holds only the 2 packets of code planes plus raw residual words (0 B via
+    // EBO for `el4p1..4`, 8 B/row for `el6`/`el8`), with `carry0` carried across
+    // k-blocks in `KCarry` (zero global `load_carry0`, zero `SHFL.IDX` for `w`
+    // and `carry0`, and 100% double-buffered residual loads for `el6`/`el8`).
+    struct KRow : TrellisResWords<RES_LANE_WORDS> {
+        u32 w[2][PLANES];
+    };
+    struct KPayload {
+        KRow g;
+        KRow g8;
+    };
+    // Reuse packed `GemmCarry` (1 u32 for p=1, 2 u32 for p=2..3, 3 u32 for p=4)
+    // instead of unpacked 2*PLANES u32 (-5 regs/stream, -10 regs paired/TPW=2).
+    typedef GemmCarry KCarry;
+    struct Super : TrellisSuperResPtr<RES_BITS_ != 0> {
         u32 wg[2][PLANES];
         u32 wg8[2][PLANES];
-        u32 init[INIT_SUPER_WORDS];
     };
 
     __device__ static __forceinline__ u32 pack_byte_t(u32 w0, u32 w1, u32 w2, u32 w3, u32 t) {
-        const u32 sh = 8u * t;
-        return ((w0 >> sh) & 0xFFu) | (((w1 >> sh) & 0xFFu) << 8) | (((w2 >> sh) & 0xFFu) << 16) |
-               (((w3 >> sh) & 0xFFu) << 24);
+        const u32 sel = 0x0040u + 0x0011u * t;
+        return prmt(prmt(w0, w1, sel), prmt(w2, w3, sel), 0x5410u);
     }
 
     __device__ static __forceinline__ u32 pack_nib_t(u32 w0, u32 w1, u32 w2, u32 w3, u32 t) {
-        const u32 sh0 = 4u * t, sh1 = 16u + 4u * t;
-        auto byte_of = [sh0, sh1](u32 w) -> u32 { return ((w >> sh0) & 0xFu) | (((w >> sh1) & 0xFu) << 4); };
+        const u32 sh0 = 4u * t;
+        auto byte_of = [sh0](u32 w) -> u32 {
+            const u32 s = w >> sh0;
+            return (s & 0xFu) | ((s >> 12) & 0xF0u);
+        };
         return byte_of(w0) | (byte_of(w1) << 8) | (byte_of(w2) << 16) | (byte_of(w3) << 24);
+    }
+
+    // 4x4 byte-transpose each 16-byte half of a 32-byte 4-bit residual k-block
+    // across a 4-lane quad in 3 warp shuffles + 4 prmts so lane `t` gets
+    // `res0 = [B(0+t), B(4+t), B(8+t), B(12+t)]`, `res1 = [B(16+t), ..., B(28+t)]`.
+    __device__ static __forceinline__ void res4_transpose_warp(u32 vx, u32 vy, u32 t, u32 &res0, u32 &res1) {
+        const u32 p0 = prmt(vx, vy, 0x5140u);
+        const u32 p1 = prmt(vx, vy, 0x7362u);
+        const u32 q0 = __shfl_xor_sync(0xffffffffu, p0, 1);
+        const u32 q1 = __shfl_xor_sync(0xffffffffu, p1, 1);
+        const u32 odd = t & 1u;
+        const u32 sel = odd ? 0x7632u : 0x5410u;
+        const u32 u0 = prmt(odd ? q0 : p0, odd ? p0 : q0, sel);
+        const u32 u1 = prmt(odd ? q1 : p1, odd ? p1 : q1, sel);
+        const u32 hi = t & 2u;
+        const u32 got = __shfl_xor_sync(0xffffffffu, hi ? u0 : u1, 2);
+        res0 = hi ? got : u0;
+        res1 = hi ? u1 : got;
+    }
+
+    __device__ static __forceinline__ void load_res4_slot_warp(const u8 *row_base, u32 t, u32 &res0, u32 &res1) {
+        const uint2 v = seismic_ld_nc_na_v2(row_base + 8u * t);
+        res4_transpose_warp(v.x, v.y, t, res0, res1);
+    }
+
+    // Non-speculatable read-only global loads for guarded Trellis boundary
+    // reads (`load_init_bits`, `load_carry0`): `volatile` prevents NVVM/PTXAS
+    // from treating inline asm loads as `readnone` and hoisting them past
+    // `(kblock & 3) == 0` or `rem + INIT_BYTES <= 4` guards without changing
+    // `seismic_ld_nc_*` for any non-Trellis kernel.
+    __device__ static __forceinline__ u32 ld_nc_guarded_u32(const void *global) {
+        u32 value;
+        asm volatile("ld.global.nc.u32 %0, [%1];" : "=r"(value) : "l"(global));
+        return value;
+    }
+    __device__ static __forceinline__ uint2 ld_nc_guarded_v2(const void *global) {
+        uint2 value;
+        asm volatile("ld.global.nc.v2.u32 {%0, %1}, [%2];" : "=r"(value.x), "=r"(value.y) : "l"(global));
+        return value;
+    }
+    __device__ static __forceinline__ uint4 ld_nc_guarded_v4(const void *global) {
+        uint4 value;
+        asm volatile("ld.global.nc.v4.u32 {%0, %1, %2, %3}, [%4];"
+                     : "=r"(value.x), "=r"(value.y), "=r"(value.z), "=r"(value.w)
+                     : "l"(global));
+        return value;
     }
 
     template <class W>
     __device__ static __forceinline__ u64 load_init_bits(const W &w, u64 tile, u64 sb, u32 r) {
-        const u8 *at = w.base + tile * 16 * w.stride + w.supers * 16 + sb * 16 * ROW_BYTES +
-                       record_factor_place(r) * (u64)ROW_BYTES;
-        u64 bits = 0ull;
+        const u8 *sb_ptr = w.base + tile * 16 * w.stride + w.supers * 16 + sb * 16 * ROW_BYTES;
+        const u32 off = record_factor_place(r) * (u32)ROW_BYTES;
         if constexpr (PLANES == 2 && ROW_BYTES == 4) {
             // ROW_BYTES == 4: 4-byte aligned, single read-only u32 load.
-            bits = (u64)seismic_ld_nc_u32(at);
+            return (u64)ld_nc_guarded_u32(sb_ptr + off);
         } else {
-#pragma unroll
-            for (int i = 0; i < INIT_BYTES; ++i)
-                bits |= (u64)at[i] << (8 * i);
+            // `sb_ptr` is 16-byte aligned and `16 * ROW_BYTES` is a multiple of 16,
+            // so up to two 4-byte-aligned reads covering `[off, off + INIT_BYTES)`
+            // are always strictly in-bounds (`INIT_BYTES <= 5`).
+            const u32 aligned = off & ~3u;
+            const u32 rem = off & 3u;
+            const u32 w0 = ld_nc_guarded_u32(sb_ptr + aligned);
+            if constexpr (INIT_BYTES <= 4) {
+                if (rem + (u32)INIT_BYTES <= 4u)
+                    return (u64)(w0 >> (8u * rem));
+            }
+            const u32 w1 = ld_nc_guarded_u32(sb_ptr + aligned + 4u);
+            return ((u64)w0 | ((u64)w1 << 32)) >> (8u * rem);
         }
-        return bits;
     }
 
     template <class W>
@@ -3093,13 +3240,13 @@ template <int PLANES, u32 GRID_, int RES_BITS_, int FACTOR_RES_BITS_> struct Tre
         } else {
             const u8 *prev = w.low.chunk(w.base, w.stride, tile, ((kblock - 1ull) * 16 + r) * KBLOCK_BYTES + 4 * PLANES);
             if constexpr (PLANES == 1) {
-                carry[0] = seismic_ld_nc_u32(prev) & 0x3FFu;
+                carry[0] = ld_nc_guarded_u32(prev) & 0x3FFu;
             } else if constexpr (PLANES == 2) {
-                const uint2 v = seismic_ld_nc_v2(prev);
+                const uint2 v = ld_nc_guarded_v2(prev);
                 carry[0] = v.x & 0x3FFu;
                 carry[1] = v.y & 0x3FFu;
             } else if constexpr (PLANES == 4) {
-                const uint4 v = seismic_ld_nc_v4(prev);
+                const uint4 v = ld_nc_guarded_v4(prev);
                 carry[0] = v.x & 0x3FFu;
                 carry[1] = v.y & 0x3FFu;
                 carry[2] = v.z & 0x3FFu;
@@ -3107,7 +3254,7 @@ template <int PLANES, u32 GRID_, int RES_BITS_, int FACTOR_RES_BITS_> struct Tre
             } else {
 #pragma unroll
                 for (int k = 0; k < PLANES; ++k)
-                    carry[k] = seismic_ld_nc_u32(prev + 4 * k) & 0x3FFu;
+                    carry[k] = ld_nc_guarded_u32(prev + 4 * k) & 0x3FFu;
             }
         }
     }
@@ -3117,19 +3264,19 @@ template <int PLANES, u32 GRID_, int RES_BITS_, int FACTOR_RES_BITS_> struct Tre
                                                           u32 (&words)[2][PLANES]) {
         const u8 *at = w.low.chunk(w.base, w.stride, tile, (kblock * 16 + r) * KBLOCK_BYTES);
         if constexpr (PLANES == 1) {
-            const uint2 v = seismic_ld_nc_v2(at);
+            const uint2 v = seismic_ld_nc_na_v2(at);
             words[0][0] = v.x;
             words[1][0] = v.y;
         } else if constexpr (PLANES == 2) {
-            const uint4 v = seismic_ld_nc_v4(at);
+            const uint4 v = seismic_ld_nc_na_v4(at);
             words[0][0] = v.x;
             words[0][1] = v.y;
             words[1][0] = v.z;
             words[1][1] = v.w;
         } else if constexpr (PLANES == 3) {
-            const uint2 v0 = seismic_ld_nc_v2(at);
-            const uint2 v1 = seismic_ld_nc_v2(at + 8);
-            const uint2 v2 = seismic_ld_nc_v2(at + 16);
+            const uint2 v0 = seismic_ld_nc_na_v2(at);
+            const uint2 v1 = seismic_ld_nc_na_v2(at + 8);
+            const uint2 v2 = seismic_ld_nc_na_v2(at + 16);
             words[0][0] = v0.x;
             words[0][1] = v0.y;
             words[0][2] = v1.x;
@@ -3137,8 +3284,8 @@ template <int PLANES, u32 GRID_, int RES_BITS_, int FACTOR_RES_BITS_> struct Tre
             words[1][1] = v2.x;
             words[1][2] = v2.y;
         } else {
-            const uint4 v0 = seismic_ld_nc_v4(at);
-            const uint4 v1 = seismic_ld_nc_v4(at + 16);
+            const uint4 v0 = seismic_ld_nc_na_v4(at);
+            const uint4 v1 = seismic_ld_nc_na_v4(at + 16);
             words[0][0] = v0.x;
             words[0][1] = v0.y;
             words[0][2] = v0.z;
@@ -3151,34 +3298,16 @@ template <int PLANES, u32 GRID_, int RES_BITS_, int FACTOR_RES_BITS_> struct Tre
     }
 
     template <class W>
-    __device__ static __forceinline__ void load_row_res_super(const W &w, u64 tile, u64 kblock, u32 r,
-                                                              Super &super, bool is_g8) {
-        if constexpr (RES_BITS_ == 2) {
-            const u8 *at = w.high.chunk(w.base, w.stride, tile, (kblock * 16 + r) * 16);
-            const uint4 v = seismic_ld_nc_v4(at);
-            u32 *dst = is_g8 ? super.rg8 : super.rg;
-            dst[0] = v.x; dst[1] = v.y; dst[2] = v.z; dst[3] = v.w;
-        } else if constexpr (RES_BITS_ == 4) {
-            const u8 *at = w.high.chunk(w.base, w.stride, tile, (kblock * 16 + r) * 32);
-            const uint4 v0 = seismic_ld_nc_v4(at);
-            const uint4 v1 = seismic_ld_nc_v4(at + 16);
-            u32 *dst = is_g8 ? super.rg8 : super.rg;
-            dst[0] = v0.x; dst[1] = v0.y; dst[2] = v0.z; dst[3] = v0.w;
-            dst[4] = v1.x; dst[5] = v1.y; dst[6] = v1.z; dst[7] = v1.w;
-        }
-    }
-
-    template <class W>
     __device__ static __forceinline__ void load_row_res_slot(const W &w, u64 tile, u64 kblock, u32 r, u32 t,
                                                              RowData &row) {
         if constexpr (RES_BITS_ == 2) {
             const u8 *at = w.high.chunk(w.base, w.stride, tile, (kblock * 16 + r) * 16);
-            const uint4 v = seismic_ld_nc_v4(at);
+            const uint4 v = seismic_ld_nc_na_v4(at);
             row.res[0] = pack_nib_t(v.x, v.y, v.z, v.w, t);
         } else if constexpr (RES_BITS_ == 4) {
             const u8 *at = w.high.chunk(w.base, w.stride, tile, (kblock * 16 + r) * 32);
-            const uint4 v0 = seismic_ld_nc_v4(at);
-            const uint4 v1 = seismic_ld_nc_v4(at + 16);
+            const uint4 v0 = seismic_ld_nc_na_v4(at);
+            const uint4 v1 = seismic_ld_nc_na_v4(at + 16);
             row.res[0] = pack_byte_t(v0.x, v0.y, v0.z, v0.w, t);
             row.res[1] = pack_byte_t(v1.x, v1.y, v1.z, v1.w, t);
         }
@@ -3202,36 +3331,32 @@ template <int PLANES, u32 GRID_, int RES_BITS_, int FACTOR_RES_BITS_> struct Tre
     }
 
     template <class W>
-    __device__ static __forceinline__ Super fetch_superblock(const W &w, u64 tile, u64 superblock, u64, u32 lane) {
+    __device__ static __forceinline__ Super fetch_superblock(const W &w, u64 tile, u64 superblock, u64 kblocks,
+                                                             u32 lane) {
         Super super{};
         const u32 r = lane >> 2, t = lane & 3u;
         load_row_words(w, tile, 4 * superblock + (u64)t, r, super.wg);
         load_row_words(w, tile, 4 * superblock + (u64)t, r + 8u, super.wg8);
-        load_row_res_super(w, tile, 4 * superblock + (u64)t, r, super, false);
-        load_row_res_super(w, tile, 4 * superblock + (u64)t, r + 8u, super, true);
-        if (t == 0u) {
-            const u64 bg = load_init_bits(w, tile, superblock, r);
-            const u64 bg8 = load_init_bits(w, tile, superblock, r + 8u);
-            if constexpr (PLANES == 1) {
-                super.init[0] = ((u32)bg & 0x3FFu) | (((u32)bg8 & 0x3FFu) << 10);
-            } else if constexpr (PLANES <= 3) {
-                super.init[0] = (u32)bg;
-                super.init[1] = (u32)bg8;
-            } else {
-                super.init[0] = (u32)bg;
-                super.init[1] = (u32)bg8;
-                super.init[2] = ((u32)(bg >> 32) & 0xFFu) | (((u32)(bg8 >> 32) & 0xFFu) << 8);
-            }
+        if constexpr (RES_BITS_ != 0) {
+            const u8 *res_sb = w.base + tile * 16 * w.stride + w.high.offset * 16 +
+                               superblock * (u64)(4 * 16 * RES_KBLOCK_BYTES);
+            super.res_sb = res_sb;
+            // Prefetch all residual lines of this superblock into L2 while the
+            // previous superblock computes (0 registers, preserves L1-hot LUT).
+            constexpr u32 RES_LINES = (4 * 16 * RES_KBLOCK_BYTES) / 128;
+            constexpr u32 LINES_PER_KB = (16 * RES_KBLOCK_BYTES) / 128;
+            if (lane < RES_LINES && (4 * superblock + (u64)(lane / LINES_PER_KB)) < kblocks)
+                seismic_prefetch_l2(res_sb + (u64)lane * 128ull);
         }
         return super;
     }
 
-    template <bool ENTRIES>
-    __device__ static __forceinline__ Raw raw_from_super(const Super &super, int q, u32 lane) {
+    template <bool ENTRIES, class Block>
+    __device__ static __forceinline__ Raw raw_from_super(const Super &super, const Block &blk, int q, u32 lane) {
+        const u32 r = lane >> 2;
         const u32 base = lane & ~3u;
         const u32 t = lane & 3u;
         const u32 src = base + (u32)q;
-        const u32 csrc = base + (u32)(q > 0 ? q - 1 : 0);
         Raw out;
 #pragma unroll
         for (int h = 0; h < 2; ++h)
@@ -3241,123 +3366,214 @@ template <int PLANES, u32 GRID_, int RES_BITS_, int FACTOR_RES_BITS_> struct Tre
                 out.g8.w[h][k] = __shfl_sync(0xffffffffu, super.wg8[h][k], src);
             }
         if constexpr (RES_BITS_ == 2) {
-            const u32 g0 = __shfl_sync(0xffffffffu, super.rg[0], src);
-            const u32 g1 = __shfl_sync(0xffffffffu, super.rg[1], src);
-            const u32 g2 = __shfl_sync(0xffffffffu, super.rg[2], src);
-            const u32 g3 = __shfl_sync(0xffffffffu, super.rg[3], src);
-            const u32 g80 = __shfl_sync(0xffffffffu, super.rg8[0], src);
-            const u32 g81 = __shfl_sync(0xffffffffu, super.rg8[1], src);
-            const u32 g82 = __shfl_sync(0xffffffffu, super.rg8[2], src);
-            const u32 g83 = __shfl_sync(0xffffffffu, super.rg8[3], src);
+            const u8 *kb_res = super.res_sb + (u64)q * (16ull * 16ull);
+            const u32 vg = seismic_ld_nc_na_u32(kb_res + (u64)r * 16ull + (u64)(4u * t));
+            const u32 vg8 = seismic_ld_nc_na_u32(kb_res + (u64)(r + 8u) * 16ull + (u64)(4u * t));
             if constexpr (ENTRIES) {
                 const u32 sh = 16u * (t & 1u);
-                const u32 gl = (t < 2u ? g0 : g1) >> sh;
-                const u32 gh = (t < 2u ? g2 : g3) >> sh;
-                const u32 g8l = (t < 2u ? g80 : g81) >> sh;
-                const u32 g8h = (t < 2u ? g82 : g83) >> sh;
+                const u32 gl = __shfl_sync(0xffffffffu, vg, base + (t >> 1)) >> sh;
+                const u32 gh = __shfl_sync(0xffffffffu, vg, base + 2u + (t >> 1)) >> sh;
+                const u32 g8l = __shfl_sync(0xffffffffu, vg8, base + (t >> 1)) >> sh;
+                const u32 g8h = __shfl_sync(0xffffffffu, vg8, base + 2u + (t >> 1)) >> sh;
                 out.g.res[0] = (gl & 0xFFFFu) | ((gh & 0xFFFFu) << 16);
                 out.g8.res[0] = (g8l & 0xFFFFu) | ((g8h & 0xFFFFu) << 16);
             } else {
+                const u32 g0 = __shfl_sync(0xffffffffu, vg, base + 0u);
+                const u32 g1 = __shfl_sync(0xffffffffu, vg, base + 1u);
+                const u32 g2 = __shfl_sync(0xffffffffu, vg, base + 2u);
+                const u32 g3 = __shfl_sync(0xffffffffu, vg, base + 3u);
                 out.g.res[0] = pack_nib_t(g0, g1, g2, g3, t);
+                const u32 g80 = __shfl_sync(0xffffffffu, vg8, base + 0u);
+                const u32 g81 = __shfl_sync(0xffffffffu, vg8, base + 1u);
+                const u32 g82 = __shfl_sync(0xffffffffu, vg8, base + 2u);
+                const u32 g83 = __shfl_sync(0xffffffffu, vg8, base + 3u);
                 out.g8.res[0] = pack_nib_t(g80, g81, g82, g83, t);
             }
         } else if constexpr (RES_BITS_ == 4) {
+            const u8 *kb_res = super.res_sb + (u64)q * (16ull * 32ull);
+            const u8 *pg = kb_res + (u64)r * 32ull;
+            const u8 *pg8 = kb_res + (u64)(r + 8u) * 32ull;
             if constexpr (ENTRIES) {
-                u32 r0 = 0u, r1 = 0u, r80 = 0u, r81 = 0u;
-#pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    const u32 vg = __shfl_sync(0xffffffffu, super.rg[i], src);
-                    const u32 vg8 = __shfl_sync(0xffffffffu, super.rg8[i], src);
-                    const u32 vgh = __shfl_sync(0xffffffffu, super.rg[4 + i], src);
-                    const u32 vg8h = __shfl_sync(0xffffffffu, super.rg8[4 + i], src);
-                    if (t == (u32)i) {
-                        r0 = vg; r80 = vg8; r1 = vgh; r81 = vg8h;
-                    }
-                }
-                out.g.res[0] = r0; out.g.res[1] = r1;
-                out.g8.res[0] = r80; out.g8.res[1] = r81;
+                const uint2 lg = seismic_ld_nc_na_v2(pg + 8u * t);
+                const uint2 lg8 = seismic_ld_nc_na_v2(pg8 + 8u * t);
+                const u32 lo_src = base + (t >> 1);
+                const u32 hi_src = base + 2u + (t >> 1);
+                const u32 odd = t & 1u;
+                const u32 gx0 = __shfl_sync(0xffffffffu, lg.x, lo_src);
+                const u32 gy0 = __shfl_sync(0xffffffffu, lg.y, lo_src);
+                const u32 gx1 = __shfl_sync(0xffffffffu, lg.x, hi_src);
+                const u32 gy1 = __shfl_sync(0xffffffffu, lg.y, hi_src);
+                const u32 g8x0 = __shfl_sync(0xffffffffu, lg8.x, lo_src);
+                const u32 g8y0 = __shfl_sync(0xffffffffu, lg8.y, lo_src);
+                const u32 g8x1 = __shfl_sync(0xffffffffu, lg8.x, hi_src);
+                const u32 g8y1 = __shfl_sync(0xffffffffu, lg8.y, hi_src);
+                out.g.res[0] = odd ? gy0 : gx0;
+                out.g.res[1] = odd ? gy1 : gx1;
+                out.g8.res[0] = odd ? g8y0 : g8x0;
+                out.g8.res[1] = odd ? g8y1 : g8x1;
             } else {
-                const u32 g0 = __shfl_sync(0xffffffffu, super.rg[0], src);
-                const u32 g1 = __shfl_sync(0xffffffffu, super.rg[1], src);
-                const u32 g2 = __shfl_sync(0xffffffffu, super.rg[2], src);
-                const u32 g3 = __shfl_sync(0xffffffffu, super.rg[3], src);
-                out.g.res[0] = pack_byte_t(g0, g1, g2, g3, t);
-                const u32 g4 = __shfl_sync(0xffffffffu, super.rg[4], src);
-                const u32 g5 = __shfl_sync(0xffffffffu, super.rg[5], src);
-                const u32 g6 = __shfl_sync(0xffffffffu, super.rg[6], src);
-                const u32 g7 = __shfl_sync(0xffffffffu, super.rg[7], src);
-                out.g.res[1] = pack_byte_t(g4, g5, g6, g7, t);
-                const u32 g80 = __shfl_sync(0xffffffffu, super.rg8[0], src);
-                const u32 g81 = __shfl_sync(0xffffffffu, super.rg8[1], src);
-                const u32 g82 = __shfl_sync(0xffffffffu, super.rg8[2], src);
-                const u32 g83 = __shfl_sync(0xffffffffu, super.rg8[3], src);
-                out.g8.res[0] = pack_byte_t(g80, g81, g82, g83, t);
-                const u32 g84 = __shfl_sync(0xffffffffu, super.rg8[4], src);
-                const u32 g85 = __shfl_sync(0xffffffffu, super.rg8[5], src);
-                const u32 g86 = __shfl_sync(0xffffffffu, super.rg8[6], src);
-                const u32 g87 = __shfl_sync(0xffffffffu, super.rg8[7], src);
-                out.g8.res[1] = pack_byte_t(g84, g85, g86, g87, t);
+                load_res4_slot_warp(pg, t, out.g.res[0], out.g.res[1]);
+                load_res4_slot_warp(pg8, t, out.g8.res[0], out.g8.res[1]);
             }
         }
-        u64 bg = 0ull, bg8 = 0ull;
         if (q == 0) {
-            if constexpr (PLANES == 1) {
-                bg = (u64)(super.init[0] & 0x3FFu);
-                bg8 = (u64)((super.init[0] >> 10) & 0x3FFu);
-            } else if constexpr (PLANES <= 3) {
-                bg = (u64)super.init[0];
-                bg8 = (u64)super.init[1];
-            } else {
-                bg = (u64)super.init[0] | ((u64)(super.init[2] & 0xFFu) << 32);
-                bg8 = (u64)super.init[1] | ((u64)((super.init[2] >> 8) & 0xFFu) << 32);
+            // `TileFactors::unpack` already delivered row `g` and `g+8`
+            // `[trellis_init | S_hi ...]` into every lane's `blk.words`: zero
+            // shuffles and zero duplicate global loads on `q == 0`.
+            u64 bg = (u64)blk.words[0][0];
+            u64 bg8 = (u64)blk.words[1][0];
+            if constexpr (PLANES == 4) {
+                bg |= (u64)blk.words[0][1] << 32;
+                bg8 |= (u64)blk.words[1][1] << 32;
             }
-        }
 #pragma unroll
-        for (int k = 0; k < PLANES; ++k) {
-            const u32 cg = (q == 0) ? (u32)((bg >> (10 * k)) & 0x3FFull) : (super.wg[1][k] & 0x3FFu);
-            const u32 cg8 = (q == 0) ? (u32)((bg8 >> (10 * k)) & 0x3FFull) : (super.wg8[1][k] & 0x3FFu);
-            out.g.carry0[k] = __shfl_sync(0xffffffffu, cg, csrc);
-            out.g8.carry0[k] = __shfl_sync(0xffffffffu, cg8, csrc);
+            for (int k = 0; k < PLANES; ++k) {
+                out.g.carry0[k] = (u32)((bg >> (10 * k)) & 0x3FFull);
+                out.g8.carry0[k] = (u32)((bg8 >> (10 * k)) & 0x3FFull);
+            }
+        } else {
+            const u32 csrc = base + (u32)(q - 1);
+#pragma unroll
+            for (int k = 0; k < PLANES; ++k) {
+                out.g.carry0[k] = __shfl_sync(0xffffffffu, super.wg[1][k] & 0x3FFu, csrc);
+                out.g8.carry0[k] = __shfl_sync(0xffffffffu, super.wg8[1][k] & 0x3FFu, csrc);
+            }
         }
         out.t = t;
         return out;
     }
 
-    __device__ static __forceinline__ Raw raw(const Super &super, int q, u32 lane) {
-        return raw_from_super<false>(super, q, lane);
+    // Async per-k-block fetch for `TrellisKBlockPipe` (100% coalesced L1-broadcast
+    // loads, zero shuffles so `next` loads overlap completely with `current` compute).
+    template <class W>
+    __device__ static __forceinline__ KPayload fetch_kblock(const W &w, u64 tile, u64 kblock, u32 lane) {
+        KPayload p;
+        const u32 r = lane >> 2, t = lane & 3u;
+        load_row_words(w, tile, kblock, r, p.g.w);
+        load_row_words(w, tile, kblock, r + 8u, p.g8.w);
+        if constexpr (RES_BITS_ == 2) {
+            const u8 *kb_res = w.high.chunk(w.base, w.stride, tile, kblock * (16ull * 16ull));
+            p.g.res[0] = seismic_ld_nc_na_u32(kb_res + (u64)r * 16ull + (u64)(4u * t));
+            p.g8.res[0] = seismic_ld_nc_na_u32(kb_res + (u64)(r + 8u) * 16ull + (u64)(4u * t));
+        } else if constexpr (RES_BITS_ == 4) {
+            const u8 *kb_res = w.high.chunk(w.base, w.stride, tile, kblock * (16ull * 32ull));
+            const uint2 lg = seismic_ld_nc_na_v2(kb_res + (u64)r * 32ull + (u64)(8u * t));
+            const uint2 lg8 = seismic_ld_nc_na_v2(kb_res + (u64)(r + 8u) * 32ull + (u64)(8u * t));
+            p.g.res[0] = lg.x;
+            p.g.res[1] = lg.y;
+            p.g8.res[0] = lg8.x;
+            p.g8.res[1] = lg8.y;
+        }
+        return p;
     }
 
-    __device__ static __forceinline__ Raw s8_raw(const Super &super, int q, u32 lane) {
-        return raw_from_super<true>(super, q, lane);
+    __device__ static __forceinline__ KCarry kcarry_from_kpayload(const KPayload &cur) {
+        KCarry c;
+        pack_gemm_carry(cur.g.w[1], cur.g8.w[1], c);
+        return c;
+    }
+
+    // Consume-time assembly of `Raw` from `KPayload`: zero shuffles for code
+    // planes and `carry0`; for `el6`/`el8`, transposes already-loaded residual
+    // words while `next`'s global loads are in flight.
+    template <class Block>
+    __device__ static __forceinline__ Raw raw_from_kpayload(const KPayload &cur, const KCarry &prev, const Block &blk,
+                                                            int q, u32 lane) {
+        const u32 base = lane & ~3u;
+        const u32 t = lane & 3u;
+        Raw out;
+#pragma unroll
+        for (int h = 0; h < 2; ++h)
+#pragma unroll
+            for (int k = 0; k < PLANES; ++k) {
+                out.g.w[h][k] = cur.g.w[h][k];
+                out.g8.w[h][k] = cur.g8.w[h][k];
+            }
+        if (q == 0) {
+            u64 bg = (u64)blk.words[0][0];
+            u64 bg8 = (u64)blk.words[1][0];
+            if constexpr (PLANES == 4) {
+                bg |= (u64)blk.words[0][1] << 32;
+                bg8 |= (u64)blk.words[1][1] << 32;
+            }
+#pragma unroll
+            for (int k = 0; k < PLANES; ++k) {
+                out.g.carry0[k] = (u32)((bg >> (10 * k)) & 0x3FFull);
+                out.g8.carry0[k] = (u32)((bg8 >> (10 * k)) & 0x3FFull);
+            }
+        } else {
+            unpack_gemm_carry(prev, out.g.carry0, out.g8.carry0);
+        }
+        if constexpr (RES_BITS_ == 2) {
+            const u32 g0 = __shfl_sync(0xffffffffu, cur.g.res[0], base + 0u);
+            const u32 g1 = __shfl_sync(0xffffffffu, cur.g.res[0], base + 1u);
+            const u32 g2 = __shfl_sync(0xffffffffu, cur.g.res[0], base + 2u);
+            const u32 g3 = __shfl_sync(0xffffffffu, cur.g.res[0], base + 3u);
+            out.g.res[0] = pack_nib_t(g0, g1, g2, g3, t);
+            const u32 g80 = __shfl_sync(0xffffffffu, cur.g8.res[0], base + 0u);
+            const u32 g81 = __shfl_sync(0xffffffffu, cur.g8.res[0], base + 1u);
+            const u32 g82 = __shfl_sync(0xffffffffu, cur.g8.res[0], base + 2u);
+            const u32 g83 = __shfl_sync(0xffffffffu, cur.g8.res[0], base + 3u);
+            out.g8.res[0] = pack_nib_t(g80, g81, g82, g83, t);
+        } else if constexpr (RES_BITS_ == 4) {
+            res4_transpose_warp(cur.g.res[0], cur.g.res[1], t, out.g.res[0], out.g.res[1]);
+            res4_transpose_warp(cur.g8.res[0], cur.g8.res[1], t, out.g8.res[0], out.g8.res[1]);
+        }
+        out.t = t;
+        return out;
+    }
+
+    template <class Block>
+    __device__ static __forceinline__ Raw raw(const Super &super, const Block &blk, int q, u32 lane) {
+        return raw_from_super<false>(super, blk, q, lane);
+    }
+
+    template <class Block>
+    __device__ static __forceinline__ Raw s8_raw(const Super &super, const Block &blk, int q, u32 lane) {
+        return raw_from_super<true>(super, blk, q, lane);
     }
 
     // Decode 4 consecutive weights (quad q in 0..7) of packet `h` (0 or 1) into
     // 4 unsigned bytes in `[0 .. 2 * OFFSET]` (`value + OFFSET`) via borrow-free
     // `0x10101010u - b` and carry-free `(acc << 1) + pk`.
+    // Step-specialized quad decode for `step = 0..3` (`h = step >> 1`): on odd
+    // steps (`q in 4..7`, `shift in {12, 8, 4, 0}`), all 14 bits lie inside
+    // `w[h][k]` so `carry0` (step 1) and `w[0]` (step 3) are dead and
+    // `__funnelshift_r` reduces to a single right-shift.
     template <class Src = GlobalPoints>
-    __device__ static __forceinline__ u32 quad_off(const RowData &row, int h, int q) {
+    __device__ static __forceinline__ u32 quad_off_step(const RowData &row, int step, int q) {
+        const int h = step >> 1;
+        const u32 shift = 28u - 4u * (u32)q;
         u32 acc = 0u;
 #pragma unroll
         for (int k = 0; k < PLANES; ++k) {
-            const u32 c = h == 0 ? row.carry0[k] : (row.w[0][k] & 0x3FFu);
-            const u32 raw = __funnelshift_r(row.w[h][k], c, 28 - 4 * q) & 0x3FFFu;
-            // Dual-pipe LUT split: even planes hit __shared__ (`Src`), odd planes
-            // hit read-only L1/TEX (`GlobalPoints`, 4 KiB table stays 100% L1-hot),
-            // halving SMEM bank-conflict traffic across el4p2..el4p4, el6, and el8.
-            const u32 b = ((k & 1) == 0) ? Src::template word<GRID_>(raw & 0x3FFu)
-                                         : GlobalPoints::template word<GRID_>(raw & 0x3FFu);
-            const u32 m = sign_bytes(raw >> 10);
+            const u32 raw = (step & 1) != 0
+                                ? (row.w[h][k] >> shift)
+                                : __funnelshift_r(row.w[h][k], h == 0 ? row.carry0[k] : row.w[0][k], shift);
+            u32 sgn;
+            asm("bfe.u32 %0, %1, 10, 4;" : "=r"(sgn) : "r"(raw));
+            const u32 b = Src::template word<GRID_>(raw & 0x3FFu);
+            const u32 m = sign_bytes(sgn);
             const u32 pk = (b & ~m) | ((0x10101010u - b) & m);
             acc = k == 0 ? pk : ((acc << 1) + pk);
         }
         return acc;
     }
 
+    template <class Src = GlobalPoints>
+    __device__ static __forceinline__ u32 quad_off(const RowData &row, int h, int q) {
+        return quad_off_step<Src>(row, h << 1, q);
+    }
+
     // Signed int8 bytes via `(quad_off + PAD) ^ 0x80808080u`.
     template <class Src = GlobalPoints>
-    __device__ static __forceinline__ u32 quad_s8(const RowData &row, int h, int q) {
+    __device__ static __forceinline__ u32 quad_s8_step(const RowData &row, int step, int q) {
         constexpr u32 PAD = (u32)(128 - OFFSET) * 0x01010101u;
-        return (quad_off<Src>(row, h, q) + PAD) ^ 0x80808080u;
+        return (quad_off_step<Src>(row, step, q) + PAD) ^ 0x80808080u;
+    }
+    template <class Src = GlobalPoints>
+    __device__ static __forceinline__ u32 quad_s8(const RowData &row, int h, int q) {
+        return quad_s8_step<Src>(row, h << 1, q);
     }
 
     // Blackwell p=1 W4A4 helper: 4 packed OCP E2M1 nibbles (16 bits) from the
@@ -3411,26 +3627,25 @@ template <int PLANES, u32 GRID_, int RES_BITS_, int FACTOR_RES_BITS_> struct Tre
     // sign-extension ALU).
     template <class O, class Src = GlobalPoints>
     __device__ static __forceinline__ void decode_operands(const Raw &raw, int step, u32 (&a)[4]) {
-        const int h = step >> 1;
         const int e_base = 2 * (step & 1);
         const int q_off = (int)(raw.t >> 1);
         const u32 odd = raw.t & 1u;
         const int my_q = 2 * (e_base + (int)odd) + q_off;
         constexpr bool DIRECT_OFF = (PLANES <= 3) || Same<O, OpF16>::value;
-        const u32 mine_g = DIRECT_OFF ? quad_off<Src>(raw.g, h, my_q) : quad_s8<Src>(raw.g, h, my_q);
-        const u32 mine_g8 = DIRECT_OFF ? quad_off<Src>(raw.g8, h, my_q) : quad_s8<Src>(raw.g8, h, my_q);
+        const u32 mine_g = DIRECT_OFF ? quad_off_step<Src>(raw.g, step, my_q) : quad_s8_step<Src>(raw.g, step, my_q);
+        const u32 mine_g8 = DIRECT_OFF ? quad_off_step<Src>(raw.g8, step, my_q) : quad_s8_step<Src>(raw.g8, step, my_q);
         const u32 other_g = __shfl_xor_sync(0xffffffffu, mine_g, 1);
         const u32 other_g8 = __shfl_xor_sync(0xffffffffu, mine_g8, 1);
-        const u32 g0 = (odd ? (other_g >> 16) : (mine_g & 0xFFFFu));
-        const u32 g1 = (odd ? (mine_g >> 16) : (other_g & 0xFFFFu));
-        const u32 g8_0 = (odd ? (other_g8 >> 16) : (mine_g8 & 0xFFFFu));
-        const u32 g8_1 = (odd ? (mine_g8 >> 16) : (other_g8 & 0xFFFFu));
-        const u32 x = g0 | (g8_0 << 16), y = g1 | (g8_1 << 16);
+        const u32 sel = odd ? 0x4342u : 0x4140u;
+        const u32 p0 = prmt(odd ? other_g : mine_g, 0u, sel);
+        const u32 p1 = prmt(odd ? other_g8 : mine_g8, 0u, sel);
+        const u32 p2 = prmt(odd ? mine_g : other_g, 0u, sel);
+        const u32 p3 = prmt(odd ? mine_g8 : other_g8, 0u, sel);
         if constexpr (DIRECT_OFF) {
-            a[0] = O::template codes<(u32)OFFSET>(prmt(x, 0u, 0x4140u));
-            a[1] = O::template codes<(u32)OFFSET>(prmt(x, 0u, 0x4342u));
-            a[2] = O::template codes<(u32)OFFSET>(prmt(y, 0u, 0x4140u));
-            a[3] = O::template codes<(u32)OFFSET>(prmt(y, 0u, 0x4342u));
+            a[0] = O::template codes<(u32)OFFSET>(p0);
+            a[1] = O::template codes<(u32)OFFSET>(p1);
+            a[2] = O::template codes<(u32)OFFSET>(p2);
+            a[3] = O::template codes<(u32)OFFSET>(p3);
         } else {
             auto bf16_s8_pair = [](u32 pair) -> u32 {
                 const u32 biased = (pair & 0x007F007Fu) | 0x43004300u;
@@ -3439,10 +3654,10 @@ template <int PLANES, u32 GRID_, int RES_BITS_, int FACTOR_RES_BITS_> struct Tre
                 asm("fma.rn.bf16x2 %0, %1, %2, %3;" : "=r"(value) : "r"(biased), "r"(0x3F803F80u), "r"(negative));
                 return value;
             };
-            a[0] = bf16_s8_pair(prmt(x, 0u, 0x4140u));
-            a[1] = bf16_s8_pair(prmt(x, 0u, 0x4342u));
-            a[2] = bf16_s8_pair(prmt(y, 0u, 0x4140u));
-            a[3] = bf16_s8_pair(prmt(y, 0u, 0x4342u));
+            a[0] = bf16_s8_pair(p0);
+            a[1] = bf16_s8_pair(p1);
+            a[2] = bf16_s8_pair(p2);
+            a[3] = bf16_s8_pair(p3);
         }
     }
 
@@ -3564,9 +3779,72 @@ template <int PLANES, u32 GRID_, int RES_BITS_, int FACTOR_RES_BITS_> struct Tre
         return Raw{};
     }
 
+    __device__ static __forceinline__ void load_init_from_record(const u32 *words, u32 r, u32 (&carry)[PLANES]) {
+        const u32 rem = (record_factor_place(r) * (u32)ROW_BYTES) & 3u;
+        u64 bits;
+        if constexpr (PLANES == 2 && ROW_BYTES == 4) {
+            bits = (u64)words[0];
+        } else {
+            bits = ((u64)words[0] | ((u64)words[1] << 32)) >> (8u * rem);
+        }
+#pragma unroll
+        for (int k = 0; k < PLANES; ++k)
+            carry[k] = (u32)((bits >> (10 * k)) & 0x3FFull);
+    }
+
+    __device__ static __forceinline__ void pack_gemm_carry(const u32 (&wg1)[PLANES], const u32 (&wg81)[PLANES],
+                                                           GemmCarry &out) {
+        if constexpr (PLANES == 1) {
+            out.words[0] = (wg1[0] & 0x3FFu) | ((wg81[0] & 0x3FFu) << 10);
+        } else if constexpr (PLANES <= 3) {
+            u32 cg = 0u, cg8 = 0u;
+#pragma unroll
+            for (int k = 0; k < PLANES; ++k) {
+                cg |= (wg1[k] & 0x3FFu) << (10 * k);
+                cg8 |= (wg81[k] & 0x3FFu) << (10 * k);
+            }
+            out.words[0] = cg;
+            out.words[1] = cg8;
+        } else {
+            u64 bg = 0ull, bg8 = 0ull;
+#pragma unroll
+            for (int k = 0; k < PLANES; ++k) {
+                bg |= (u64)(wg1[k] & 0x3FFu) << (10 * k);
+                bg8 |= (u64)(wg81[k] & 0x3FFu) << (10 * k);
+            }
+            out.words[0] = (u32)bg;
+            out.words[1] = (u32)bg8;
+            out.words[2] = ((u32)(bg >> 32) & 0xFFu) | (((u32)(bg8 >> 32) & 0xFFu) << 8);
+        }
+    }
+
+    __device__ static __forceinline__ void unpack_gemm_carry(const GemmCarry &in, u32 (&cg)[PLANES],
+                                                             u32 (&cg8)[PLANES]) {
+        if constexpr (PLANES == 1) {
+            cg[0] = in.words[0] & 0x3FFu;
+            cg8[0] = (in.words[0] >> 10) & 0x3FFu;
+        } else if constexpr (PLANES <= 3) {
+#pragma unroll
+            for (int k = 0; k < PLANES; ++k) {
+                cg[k] = (in.words[0] >> (10 * k)) & 0x3FFu;
+                cg8[k] = (in.words[1] >> (10 * k)) & 0x3FFu;
+            }
+        } else {
+            const u64 bg = (u64)in.words[0] | ((u64)(in.words[2] & 0xFFu) << 32);
+            const u64 bg8 = (u64)in.words[1] | ((u64)((in.words[2] >> 8) & 0xFFu) << 32);
+#pragma unroll
+            for (int k = 0; k < PLANES; ++k) {
+                cg[k] = (u32)((bg >> (10 * k)) & 0x3FFull);
+                cg8[k] = (u32)((bg8 >> (10 * k)) & 0x3FFull);
+            }
+        }
+    }
+
     template <bool ENTRIES = true, class W>
-    __device__ static __forceinline__ Raw from_shared_trellis(const W &w, const u8 *staged, u64 tile, u64 kblock,
-                                                              u32 lane, int half = -1) {
+    __device__ static __forceinline__ Raw from_shared_trellis(const W &w, const u8 *staged, const u8 *records,
+                                                              int record_stride, u32 row0, u64 tile, u64 kblock,
+                                                              bool use_prev_carry, GemmCarry &prev_carry, u32 lane,
+                                                              int half = -1) {
         const u32 r = lane >> 2, t = lane & 3u;
         Raw raw{};
         const u8 *pg = staged + r * KBLOCK_BYTES;
@@ -3606,10 +3884,26 @@ template <int PLANES, u32 GRID_, int RES_BITS_, int FACTOR_RES_BITS_> struct Tre
         // Packet 1 (`half == 1`) carries from `w[0][k] & 0x3FF` in SMEM, never
         // `carry0`; and in entry-order INT8 (`s8_half`), lanes `t >= 2` read
         // quads `4..7` which never depend on `carry0`.
+        // On `q == 0` read `trellis_init` from the staged SMEM superblock record;
+        // on `q > 0` reuse `prev_carry` carried in warp registers from k-block
+        // `kb - 1` (falling back to global `load_carry0` only on the first
+        // k-block of a misaligned split-K slice).
         if (half != 1 && (!ENTRIES || t < 2u)) {
-            load_carry0(w, tile, kblock, r, raw.g.carry0);
-            load_carry0(w, tile, kblock, r + 8u, raw.g8.carry0);
+            if ((kblock & 3ull) == 0ull) {
+                load_init_from_record(
+                    reinterpret_cast<const u32 *>(records + (row0 + r) * (u32)record_stride), r, raw.g.carry0);
+                load_init_from_record(
+                    reinterpret_cast<const u32 *>(records + (row0 + r + 8u) * (u32)record_stride), r + 8u,
+                    raw.g8.carry0);
+            } else if (use_prev_carry) {
+                unpack_gemm_carry(prev_carry, raw.g.carry0, raw.g8.carry0);
+            } else {
+                load_carry0(w, tile, kblock, r, raw.g.carry0);
+                load_carry0(w, tile, kblock, r + 8u, raw.g8.carry0);
+            }
         }
+        if (half != 0 && (!ENTRIES || t < 2u))
+            pack_gemm_carry(raw.g.w[1], raw.g8.w[1], prev_carry);
         if constexpr (RES_BITS_ != 0) {
             const u8 *res_base = staged + 16 * KBLOCK_BYTES;
             const u8 *rg = res_base + r * RES_KBLOCK_BYTES;
@@ -4157,11 +4451,6 @@ template <class G, class K> struct Records {
         } else {
             return entries_at(tile, kblock / 4) + kblock % 4 / 2 * 512 + chunk * 16 + kblock % 2 * 8;
         }
-    }
-    template <bool ENTRIES = true>
-    __device__ __forceinline__ Raw from_shared_trellis(const u8 *staged, u64 tile, u64 kblock, u32 lane,
-                                                       int half = -1) const {
-        return P::template from_shared_trellis<ENTRIES>(*this, staged, tile, kblock, lane, half);
     }
     __device__ __forceinline__ Raw from_shared(const u8 *staged, u32 lane) const {
         Raw raw;

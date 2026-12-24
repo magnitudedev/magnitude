@@ -132,10 +132,19 @@
 projection routed for metal:
     let CHOICE_GROUPS = ceil_div(most(W, N), SIMDGROUPS * ROWS * 32 / LANES) for choice
     let GATHERED_MATRIX_GROUPS = ceil_div(most(W, N), SIMDGROUPS * 8) for choice
-    let TRELLIS_LUT = min(1, sum(W, min(1, axis(W, CODES) / 8))) * 4096 for choice
-    let CHOICE_SHARED = min(ceil_div(WIDTH, 32) * (1 + SHARED * (min(M, 2) - 1 + 2 * min(M / 3, 1) + 4 * min(M / 5, 1))), 448 - TRELLIS_LUT / 64) * 64 + TRELLIS_LUT for choice
-    let GATHERED_ONE_SHARED = min(ceil_div(WIDTH, 32), 448 - TRELLIS_LUT / 64) * 64 + TRELLIS_LUT for choice
-    let GATHERED_SHARED = min(ceil_div(WIDTH, 32) * (min(M, 2) + 2 * min(M / 3, 1) + 4 * min(M / 5, 1)), 256) * 64 + TRELLIS_LUT for choice
+    let TRELLIS_ROUTED = min(1, sum(W, min(1, axis(W, CODES) / 8))) for choice | summed
+    let TRELLIS_HIGH_PLANES = min(1, sum(W, min(1, axis(W, CODES) / 8) * min(1, row_bytes(W, codes, 32) / 8))) for choice | summed
+    let ALL_TRELLIS_REG = (1 - SHARED) * device.tensor_ops * (1 - min(1, sum(W, 1 - min(1, axis(W, CODES) / 8)))) * (1 - min(1, sum(W, min(1, WIDTH % 32)))) for choice
+    let ALL_TRELLIS_REG = SHARED * device.tensor_ops * (1 - min(1, sum(W, 1 - min(1, axis(W, CODES) / 8)))) * (1 - min(1, sum(W, min(1, WIDTH % 32)))) for summed
+    let CHOICE_MATRIX_SHARED = (1 - ALL_TRELLIS_REG * (1 - min(1, SIMDGROUPS / 9))) * 15488 + ALL_TRELLIS_REG * (1 - min(1, SIMDGROUPS / 9)) * (4352 + TRELLIS_HIGH_PLANES * 4096) for choice
+    let SUMMED_TILE_8 = min(1, (ROWS * 32 / LANES) / 8) * (1 - min(1, (ROWS * 32 / LANES) / 9)) for summed
+    let SUMMED_TILE_16 = min(1, (ROWS * 32 / LANES) / 16) * (1 - min(1, (ROWS * 32 / LANES) / 17)) for summed
+    let SUMMED_REG_2SG = ALL_TRELLIS_REG * SUMMED_TILE_8 for summed
+    let SUMMED_MATRIX_THREADS = 128 - 64 * SUMMED_REG_2SG for summed
+    let SUMMED_MATRIX_SHARED = (1 - ALL_TRELLIS_REG * (SUMMED_TILE_16 + SUMMED_TILE_8)) * 15488 + ALL_TRELLIS_REG * (SUMMED_TILE_16 + SUMMED_TILE_8) * (4352 + TRELLIS_HIGH_PLANES * 4096) for summed
+    let CHOICE_SHARED = max(min(ceil_div(WIDTH, 32) * (1 + SHARED * (min(M, 2) - 1 + 2 * min(M / 3, 1) + 4 * min(M / 5, 1))), 448) * 64, TRELLIS_ROUTED * SIMDGROUPS * 256) + TRELLIS_HIGH_PLANES * 4096 for choice
+    let GATHERED_ONE_SHARED = max(min(ceil_div(WIDTH, 32), 448) * 64, TRELLIS_ROUTED * SIMDGROUPS * 256) + TRELLIS_HIGH_PLANES * 4096 for choice
+    let GATHERED_SHARED = max(min(ceil_div(WIDTH, 32) * (min(M, 2) + 2 * min(M / 3, 1) + 4 * min(M / 5, 1)), 256) * 64, TRELLIS_ROUTED * SIMDGROUPS * 256) + TRELLIS_HIGH_PLANES * 4096 for choice
     let SUMMED_GROUPS = ceil_div(most(W, N), ROWS * 32 / LANES) for summed
     let GATHERED_SUMMED_GROUPS = ceil_div(most(W, N), 4 * ROWS * 32 / LANES) for summed
     let SUMMED_PACKETS = ceil_div(most(W, WIDTH), 32) for summed
@@ -155,15 +164,15 @@ projection routed for metal:
     let DOWN_TABLES = sum(W, (1 - FIRST) * (DOWN_INT8 * (N * max(WIDTH / 32, 3) * 4 + ceil_div(N, 32) * 32 * ceil_div(WIDTH, 1024) * 64) + DOWN_PACK * (N * (WIDTH / 32) * 4 * (1 + form(W, PACK_SUMS)) + N * 4))) for grouped
     let USED_EXPERTS = STACKED * min(max(E, X), B) + 1 - STACKED for grouped
     let ORDINAL_BYTES = STACKED * ceil_div(B, 4) * 32 for grouped
-    let WIDE_ROUTED = min(1, sum(W, FIRST * ((1 - packed(W)) + (1 - min(1, row_bytes(W, codes, 32))) + row_bytes(W, codes, 32) / 13 + min(1, axis(W, CODES) / 8)))) for choice | summed
-    params (SIMDGROUPS in [2, 4, 8, 16] default greatest where SIMDGROUPS <= 8 + 8 * PER_ROW and SIMDGROUPS * 32 <= device.max_group_threads and (SIMDGROUPS == 2 or ceil_div(most(W, N), SIMDGROUPS * 2) * (K + SHARED) >= 2 * device.units) for choice,
-        ROWS in [1, 2, 4] default greatest where ROWS == 1 or (ROWS == 2 and WIDE_ROUTED == 0) for choice,
-        arithmetic LANES in [16, 32] default 16 for choice, form GATHERED in [0, 1] default greatest where GATHERED == 0 or WIDE_ROUTED == 1 for choice,
-        arithmetic form MATRIX in [0, 1] default greatest where MATRIX == 0 or (GATHERED == 1 and PER_ROW == 0) reference 0 for choice,
-        ROWS in [2, 1, 4, 8] default greatest where (ROWS == 1 and any(W, axis(W, CODES) == 8)) or (ROWS == 2 and each(W, axis(W, CODES) != 8)) for summed,
+    let WIDE_ROUTED = min(1, sum(W, FIRST * ((1 - packed(W)) + (1 - min(1, row_bytes(W, codes, 32))) + row_bytes(W, codes, 32) / 13))) for choice | summed
+    params (SIMDGROUPS in [2, 4, 8, 16] default greatest where ((TRELLIS_ROUTED == 1 and SIMDGROUPS <= 4) or (TRELLIS_ROUTED == 0 and SIMDGROUPS <= 8 + 8 * PER_ROW)) and SIMDGROUPS * 32 <= device.max_group_threads and (SIMDGROUPS == 2 or ceil_div(most(W, N), SIMDGROUPS * 2) * (K + SHARED) >= 2 * device.units) for choice,
+        ROWS in [1, 2, 4] default greatest where ROWS == 1 or (ROWS == 2 and WIDE_ROUTED == 0 and TRELLIS_ROUTED == 0) for choice,
+        arithmetic LANES in [8, 16, 32] default least where (LANES == 8 and TRELLIS_ROUTED == 1 and WIDTH >= 256) or LANES == 16 for choice, form GATHERED in [0, 1] default greatest where GATHERED == 0 or WIDE_ROUTED == 1 or TRELLIS_ROUTED == 1 for choice,
+        arithmetic form MATRIX in [0, 1] default greatest where MATRIX == 0 or (GATHERED == 1 and PER_ROW == 0 and (TRELLIS_ROUTED == 0 or (device.tensor_ops == 1 and WIDTH % 32 == 0))) reference 0 for choice,
+        ROWS in [2, 1, 4, 8] default greatest where (ROWS == 1 and any(W, axis(W, CODES) == 8)) or (ROWS == 2 and (each(W, axis(W, CODES) != 8) or (each(W, axis(W, CODES) != 8 or row_bytes(W, codes, 32) < 12) and SUMMED_STAGE <= 32))) for summed,
         arithmetic LANES in [8, 16, 32, 4] default greatest where (LANES == 4 and any(W, axis(W, CODES) == 8 and row_bytes(W, codes, 32) >= 12)) or (LANES == 8 and each(W, axis(W, CODES) != 8 or row_bytes(W, codes, 32) < 12)) or (LANES == 16 and each(W, axis(W, CODES) != 8) and SUMMED_STAGE > 32 and (SHARED == 0 or SUMMED_PACKETS <= 64)) reference 8 for summed,
-        form GATHERED in [0, 1] default greatest where GATHERED == 0 or WIDE_ROUTED == 1 for summed,
-        arithmetic form MATRIX in [0, 1] default greatest where MATRIX == 0 or (GATHERED == 1 and most(W, row_bytes(W, codes, 32)) > 20 and (ROWS * 32 / LANES == 8 or ROWS * 32 / LANES == 16)) reference 0 for summed,
+        form GATHERED in [0, 1] default greatest where GATHERED == 0 or WIDE_ROUTED == 1 or TRELLIS_ROUTED == 1 for summed,
+        arithmetic form MATRIX in [0, 1] default greatest where MATRIX == 0 or (GATHERED == 1 and (most(W, row_bytes(W, codes, 32)) > 20 or (TRELLIS_ROUTED == 1 and device.tensor_ops == 1 and most(W, WIDTH) % 32 == 0)) and (ROWS * 32 / LANES == 8 or ROWS * 32 / LANES == 16)) reference 0 for summed,
         form TALL in [0, 1] default greatest where TALL == 0 or (each(W, FIRST == 0 or axis(W, CODES) != 8) and ((device.tensor_ops == 0 and (STACKED == 0 or (T % 32 == 0 and WIDTH % 128 == 0 and WIDTH < 1048576 and N % (64 / SERVED) == 0 and each(W, FIRST == 0 or (form(W, PACK) == 1 and form(W, PACK_RESIDUE) == 0 and (form(W, PACK_FOLDS) == 1 or row_bytes(W, codes, 32) >= 16))) and sum(W, FIRST * form(W, PACK_FOLDS)) == SERVED * most(W, FIRST * form(W, PACK_FOLDS)) and sum(W, FIRST * form(W, PACK_RESIDUE)) % SERVED == 0 and sum(W, FIRST * form(W, PACK_SUMS)) % SERVED == 0))) or (device.tensor_ops == 1 and (STACKED == 1 or SERVED == 2) and (STACKED == 0 or T % 32 == 0) and WIDTH % 32 == 0 and N % (64 / SERVED) == 0 and each(W, FIRST == 0 or form(W, INT8) == 1)))) for grouped,
         arithmetic form INT8 in [0, 1] default greatest where INT8 == 0 or (device.tensor_ops == 1 and TALL == 1 and (STACKED == 1 or SERVED == 2) and WIDTH % 32 == 0 and N % (64 / SERVED) == 0 and each(W, FIRST == 0 or (axis(W, CODES) != 8 and form(W, INT8) == 1))) reference 0 for grouped,
         arithmetic form PACK in [0, 1] default greatest where PACK == 0 or (device.tensor_ops == 0 and TALL == 1 and INT8 == 0 and WIDTH % 128 == 0 and WIDTH < 1048576 and N % (64 / SERVED) == 0 and each(W, FIRST == 0 or (axis(W, CODES) != 8 and form(W, PACK) == 1 and form(W, PACK_RESIDUE) == 0 and (form(W, PACK_FOLDS) == 1 or row_bytes(W, codes, 32) >= 16))) and sum(W, FIRST * form(W, PACK_FOLDS)) == SERVED * most(W, FIRST * form(W, PACK_FOLDS)) and sum(W, FIRST * form(W, PACK_RESIDUE)) % SERVED == 0 and sum(W, FIRST * form(W, PACK_SUMS)) % SERVED == 0) reference 0 for grouped,
@@ -173,6 +182,7 @@ projection routed for metal:
         TILE_M in [32, 64, 128] default greatest where TILE_M == 32 or (device.tensor_ops == 1 and TILE_M == 64 and (STACKED == 0 or TALL == 0 or DOWN_TALL == 0)) for grouped,
         TILE_N in [128, 64] default least where TILE_N == 128 or ((TALL == 0 or DOWN_TALL == 0) and ((device.tensor_ops == 1 and STACKED == 1) or ((device.tensor_ops == 0 or STACKED == 0) and ceil_div(most(W, N), 128) < device.units))) for grouped)
     where (MATRIX == 0 or (GATHERED == 1 and PER_ROW == 0)) for choice
+    where LANES != 8 or (TRELLIS_ROUTED == 1 and WIDTH >= 256) for choice
     where K + SHARED <= device.max_group_threads / device.subgroup_width for summed
     where ROWS * ceil_div(SUMMED_PACKETS - (1 - min(1, LANES / 16) + (min(1, LANES / 16) - LANES / 32) * SUMMED_STAGES_16) * (SUMMED_PACKETS - SUMMED_STAGE), LANES) <= 8 for summed
     where GATHERED == 0 or LANES <= 16 for summed
@@ -226,7 +236,7 @@ projection routed for metal:
     launch gather for choice when GATHERED == 1 and M >= 2 and M <= VERIFY_ROWS and PER_ROW == 0:
         reads (SIMDGROUPS, ROWS, LANES, MATRIX)
         threadgroups (1, 1, 1)
-        threads_per_threadgroup (32, 1, 1)
+        threads_per_threadgroup (32 + 224 * TRELLIS_ROUTED * (1 - SHARED), 1, 1)
     launch gathered_one for choice when GATHERED == 1 and M >= 2 and M <= VERIFY_ROWS and PER_ROW == 0 and (RECORDS == 0 or SHARED == 1 or XS > 0):
         reads (ROWS, LANES)
         threadgroups (CHOICE_GROUPS, M * K, 1)
@@ -240,13 +250,13 @@ projection routed for metal:
         grid (gather_one_grid)
         threads_per_threadgroup (32 * SIMDGROUPS, 1, 1)
         shared_bytes (GATHERED_ONE_SHARED)
-    launch gathered for choice when GATHERED == 1 and M >= 2 and M <= VERIFY_ROWS and PER_ROW == 0 and (RECORDS == 0 or SHARED == 1 or XS > 0):
+    launch gathered for choice when GATHERED == 1 and (MATRIX == 0 or ALL_TRELLIS_REG == 0) and M >= 2 and M <= VERIFY_ROWS and PER_ROW == 0 and (RECORDS == 0 or SHARED == 1 or XS > 0):
         reads (ROWS, LANES)
         threadgroups (CHOICE_GROUPS, M * K + SHARED, 1)
         grid (gather_grid)
         threads_per_threadgroup (32 * SIMDGROUPS, 1, 1)
         shared_bytes (GATHERED_SHARED)
-    launch gathered_resident for choice when GATHERED == 1 and M >= 2 and M <= VERIFY_ROWS and RECORDS == 1 and SHARED == 0 and XS == 0:
+    launch gathered_resident for choice when GATHERED == 1 and (MATRIX == 0 or ALL_TRELLIS_REG == 0) and M >= 2 and M <= VERIFY_ROWS and RECORDS == 1 and SHARED == 0 and XS == 0:
         reads (ROWS, LANES)
         records (W)
         threadgroups (CHOICE_GROUPS, M * K + SHARED, 1)
@@ -258,14 +268,14 @@ projection routed for metal:
         threadgroups (GATHERED_MATRIX_GROUPS, M * K + SHARED, 1)
         grid (gather_matrix_grid)
         threads_per_threadgroup (32 * SIMDGROUPS, 1, 1)
-        shared_bytes (15488)
+        shared_bytes (CHOICE_MATRIX_SHARED)
     launch gathered_matrix_resident for choice when GATHERED == 1 and MATRIX == 1 and M >= 2 and M <= VERIFY_ROWS and RECORDS == 1 and SHARED == 0 and XS == 0:
         reads (ROWS, LANES)
         records (W)
         threadgroups (GATHERED_MATRIX_GROUPS, M * K + SHARED, 1)
         grid (gather_matrix_grid)
         threads_per_threadgroup (32 * SIMDGROUPS, 1, 1)
-        shared_bytes (15488)
+        shared_bytes (CHOICE_MATRIX_SHARED)
     launch summed for summed when (GATHERED == 0 or M == 1 or M > VERIFY_ROWS) and XS > 0 and WHOLE == 0:
         reads (ROWS, LANES)
         threadgroups (SUMMED_GROUPS, M, 1)
@@ -288,7 +298,7 @@ projection routed for metal:
     launch gather for summed when GATHERED == 1 and M >= 2 and M <= VERIFY_ROWS:
         reads (ROWS, LANES, MATRIX)
         threadgroups (1, 1, 1)
-        threads_per_threadgroup (32, 1, 1)
+        threads_per_threadgroup (32 + 224 * TRELLIS_ROUTED * SHARED, 1, 1)
     launch gathered_one for summed when GATHERED == 1 and M >= 2 and M <= VERIFY_ROWS and XS > 0 and WHOLE == 0:
         reads (ROWS, LANES)
         threadgroups (GATHERED_SUMMED_GROUPS, M * K, 1)
@@ -312,24 +322,24 @@ projection routed for metal:
         threadgroups (GATHERED_SUMMED_GROUPS, M * K, 1)
         grid (gather_one_grid)
         threads_per_threadgroup (128, 1, 1)
-    launch gathered for summed when GATHERED == 1 and M >= 2 and M <= VERIFY_ROWS and XS > 0 and WHOLE == 0:
+    launch gathered for summed when GATHERED == 1 and (MATRIX == 0 or ALL_TRELLIS_REG * (SUMMED_TILE_16 + SUMMED_TILE_8) == 0) and M >= 2 and M <= VERIFY_ROWS and XS > 0 and WHOLE == 0:
         reads (ROWS, LANES)
         threadgroups (GATHERED_SUMMED_GROUPS, M * K + SHARED, 1)
         grid (gather_grid)
         threads_per_threadgroup (128, 1, 1)
-    launch gathered for summed when GATHERED == 1 and M >= 2 and M <= VERIFY_ROWS and XS > 0 and WHOLE == 1:
+    launch gathered for summed when GATHERED == 1 and (MATRIX == 0 or ALL_TRELLIS_REG * (SUMMED_TILE_16 + SUMMED_TILE_8) == 0) and M >= 2 and M <= VERIFY_ROWS and XS > 0 and WHOLE == 1:
         reads (ROWS, LANES)
         threadgroups (GATHERED_SUMMED_GROUPS, M * K + SHARED, 1)
         grid (gather_grid)
         unless (policy[POLICY_WHOLE])
         threads_per_threadgroup (128, 1, 1)
-    launch gathered_whole for summed when GATHERED == 1 and M >= 2 and M <= VERIFY_ROWS and XS > 0 and WHOLE == 1:
+    launch gathered_whole for summed when GATHERED == 1 and (MATRIX == 0 or ALL_TRELLIS_REG * (SUMMED_TILE_16 + SUMMED_TILE_8) == 0) and M >= 2 and M <= VERIFY_ROWS and XS > 0 and WHOLE == 1:
         reads (ROWS, LANES)
         threadgroups (GATHERED_SUMMED_GROUPS, M * K + SHARED, 1)
         grid (gather_grid)
         if (policy[POLICY_WHOLE])
         threads_per_threadgroup (128, 1, 1)
-    launch gathered_resident for summed when GATHERED == 1 and M >= 2 and M <= VERIFY_ROWS and XS == 0:
+    launch gathered_resident for summed when GATHERED == 1 and (MATRIX == 0 or ALL_TRELLIS_REG * (SUMMED_TILE_16 + SUMMED_TILE_8) == 0) and M >= 2 and M <= VERIFY_ROWS and XS == 0:
         reads (ROWS, LANES)
         records (W)
         threadgroups (GATHERED_SUMMED_GROUPS, M * K + SHARED, 1)
@@ -339,29 +349,29 @@ projection routed for metal:
         reads (ROWS, LANES)
         threadgroups (GATHERED_SUMMED_GROUPS, M * K + SHARED, 1)
         grid (gather_matrix_grid)
-        threads_per_threadgroup (128, 1, 1)
-        shared_bytes (15488)
+        threads_per_threadgroup (SUMMED_MATRIX_THREADS, 1, 1)
+        shared_bytes (SUMMED_MATRIX_SHARED)
     launch gathered_matrix for summed when GATHERED == 1 and MATRIX == 1 and M >= 2 and M <= VERIFY_ROWS and XS > 0 and WHOLE == 1:
         reads (ROWS, LANES)
         threadgroups (GATHERED_SUMMED_GROUPS, M * K + SHARED, 1)
         grid (gather_matrix_grid)
         unless (policy[POLICY_WHOLE])
-        threads_per_threadgroup (128, 1, 1)
-        shared_bytes (15488)
+        threads_per_threadgroup (SUMMED_MATRIX_THREADS, 1, 1)
+        shared_bytes (SUMMED_MATRIX_SHARED)
     launch gathered_matrix_whole for summed when GATHERED == 1 and MATRIX == 1 and M >= 2 and M <= VERIFY_ROWS and XS > 0 and WHOLE == 1:
         reads (ROWS, LANES)
         threadgroups (GATHERED_SUMMED_GROUPS, M * K + SHARED, 1)
         grid (gather_matrix_grid)
         if (policy[POLICY_WHOLE])
-        threads_per_threadgroup (128, 1, 1)
-        shared_bytes (15488)
+        threads_per_threadgroup (SUMMED_MATRIX_THREADS, 1, 1)
+        shared_bytes (SUMMED_MATRIX_SHARED)
     launch gathered_matrix_resident for summed when GATHERED == 1 and MATRIX == 1 and M >= 2 and M <= VERIFY_ROWS and XS == 0:
         reads (ROWS, LANES)
         records (W)
         threadgroups (GATHERED_SUMMED_GROUPS, M * K + SHARED, 1)
         grid (gather_matrix_grid)
-        threads_per_threadgroup (128, 1, 1)
-        shared_bytes (15488)
+        threads_per_threadgroup (SUMMED_MATRIX_THREADS, 1, 1)
+        shared_bytes (SUMMED_MATRIX_SHARED)
     launch grids for grouped when STACKED == 1:
         reads (TILE_M, TILE_N, TALL, INT8, PACK, DOWN_INT8, DOWN_PACK)
         threadgroups (1, 1, 1)
@@ -540,7 +550,9 @@ const SHARED_ROW_NEEDED(WIDTH, TABLE_RESERVE) = WIDTH * SHARED_ROW_PAIR_BYTES / 
 projection routed for cuda:
     let DECODE_GROUPS = ceil_div(ceil_div(ceil_div(most(W, N), 16), TPW), 4 / KSPLIT) for choice | summed
     let GATHER_GROUPS = ceil_div(ceil_div(ceil_div(most(W, N), 16), GATHER_TPW), 4 / GATHER_KSPLIT) for choice | summed
+    let SUMMED_ALL_TRELLIS = 1 - min(1, sum(W, 1 - min(1, axis(W, CODES) / 8))) for summed
     let INBLOCK_SMEM_LIMIT = max(1, min(device.shared_bytes_per_group, 49152) - 4096) for choice | summed
+    let SUMMED_RHT_INBLOCK_SHARED = SUMMED_ALL_TRELLIS * (1 - min(1, most(W, operands(W)))) * (1 - min(1, (8 * most(W, WIDTH) * 2) / (INBLOCK_SMEM_LIMIT + 1))) * M * most(W, WIDTH) * 2 for summed
     let SHARED_ROW_TABLE_RESERVE = sum(W, form(W, GEMV_RECORDS) * SHARED_ROW_RECORD_BYTES + (1 - form(W, GEMV_RECORDS)) * (min(1, axis(W, CODES) / 8) * SHARED_ROW_TRELLIS_BYTES + (1 - min(1, axis(W, CODES) / 8)) * form(W, S8_ENTRIES) * SHARED_ROW_S8_BYTES)) for choice | summed
     let SHARED_ROW_FITS_ALWAYS = 1 - min(1, SHARED_ROW_NEEDED(most(W, WIDTH), SHARED_ROW_TABLE_RESERVE) / (SHARED_ROW_MIN_GROUP_BYTES + 1)) for choice | summed
     let SHARED_ROW_FITS = 1 - min(1, SHARED_ROW_NEEDED(most(W, WIDTH), SHARED_ROW_TABLE_RESERVE) / (device.shared_bytes_per_group + 1)) for choice | summed
@@ -552,8 +564,8 @@ projection routed for cuda:
     let HALF_SM_SHARED = device.shared_bytes_per_unit / 2 for grouped
     let EXPAND_CODES = sum(W, FIRST * (128 * row_bytes(W, codes, 64) + (2 - SERVED) * min(1, dense_bytes(W)) * (1 - min(1, dense_bytes(W) / 4)) * 128 * 128)) for grouped
     let DOWN_CODES = sum(W, (1 - FIRST) * (128 * row_bytes(W, codes, 64) + min(1, dense_bytes(W)) * (1 - min(1, dense_bytes(W) / 4)) * 128 * 128)) for grouped
-    let EXPAND_RECORDS = sum(W, FIRST * 256 * 8 * ceil_div(row_bytes(W, coefficients, 256), 8)) for grouped
-    let DOWN_RECORDS = sum(W, (1 - FIRST) * 256 * 8 * ceil_div(row_bytes(W, coefficients, 256), 8)) for grouped
+    let EXPAND_RECORDS = sum(W, FIRST * 256 * 8 * (ceil_div(row_bytes(W, coefficients, 256), 8) + min(1, axis(W, CODES) / 8) * min(1, axis(W, CODE_LOW_BITS) / 4) * min(1, axis(W, CODE_HIGH_BITS)))) for grouped
+    let DOWN_RECORDS = sum(W, (1 - FIRST) * 256 * 8 * (ceil_div(row_bytes(W, coefficients, 256), 8) + min(1, axis(W, CODES) / 8) * min(1, axis(W, CODE_LOW_BITS) / 4) * min(1, axis(W, CODE_HIGH_BITS)))) for grouped
     let EXPAND_COEF = SERVED * COEF_ROWS * most(W, FIRST * packed(W) * (1 - packed(W) * (1 - INT8) * (1 - form(W, GEMM_FOLD)) * (2 - axis(W, COEFF)) * (1 - min(1, axis(W, COEFF_BIAS))) * (1 - min(1, axis(W, COEFF_GROUP) / 17)) * (1 - min(1, row_bytes(W, codes, 64) / 33))) * 16 * ceil_div(4 * (64 / max(1, min(axis(W, COEFF_GROUP), 64))) * (2 - (2 - axis(W, COEFF)) * (1 - min(1, axis(W, COEFF_BIAS)))), 16)) for grouped
     let DOWN_COEF = COEF_ROWS * most(W, (1 - FIRST) * packed(W) * (1 - packed(W) * (1 - INT8) * (1 - form(W, GEMM_FOLD)) * (2 - axis(W, COEFF)) * (1 - min(1, axis(W, COEFF_BIAS))) * (1 - min(1, axis(W, COEFF_GROUP) / 17)) * (1 - min(1, row_bytes(W, codes, 64) / 33))) * 16 * ceil_div(4 * (64 / max(1, min(axis(W, COEFF_GROUP), 64))) * (2 - (2 - axis(W, COEFF)) * (1 - min(1, axis(W, COEFF_BIAS)))), 16)) for grouped
     let S8_EXPAND_3 = (1 - min(1, BM / 65)) * min(1, BM / 64) * STACKED * INT8 * (2 - SERVED) * min(1, device.shared_bytes_per_group / 98304) * (1 - min(1, (3 * (64 * A_ROW + EXPAND_CODES) + EXPAND_RECORDS + EXPAND_COEF) / 49153)) for grouped
@@ -584,7 +596,7 @@ projection routed for cuda:
         # decode CTAs, so demanding `4 * device.units` needlessly forces
         # `GATHER_KSPLIT = 2` (halving N per CTA and adding SMEM K-reduction,
         # 2-4x slower on high-SM GPUs) when 2+ waves already saturate the SMs.
-        arithmetic GATHER_KSPLIT in [1, 2, 4] default least where (GATHER_KSPLIT == 1 and (most(W, WIDTH) / (64 * 2) < 8 or ceil_div(ceil_div(most(W, N), 16), 4) * 6 * (K + SHARED) >= 2 * device.units)) or (GATHER_KSPLIT == 2 and (most(W, WIDTH) / (64 * 4) < 8 or ceil_div(ceil_div(most(W, N), 16), 4 / 2) * 6 * (K + SHARED) >= 2 * device.units)) or GATHER_KSPLIT == 4 for choice | summed,
+        arithmetic GATHER_KSPLIT in [1, 2, 4] default least where (GATHER_KSPLIT == 1 and (most(W, WIDTH) / (64 * 2) < 8 or ceil_div(ceil_div(most(W, N), 16), 4) * 6 * (K + SHARED) >= (2 + 2 * min(1, device.units / 129) * min(1, sum(W, min(1, axis(W, CODES) / 8) * (1 - min(1, axis(W, CODE_LOW_BITS) / 3)))) * min(1, most(W, WIDTH) / 2048)) * device.units)) or (GATHER_KSPLIT == 2 and (most(W, WIDTH) / (64 * 4) < 8 or ceil_div(ceil_div(most(W, N), 16), 4 / 2) * 6 * (K + SHARED) >= 2 * device.units)) or GATHER_KSPLIT == 4 for choice | summed,
         GATHER_TPW in [1, 2] default 1 for choice | summed,
         form GATHERED in [0, 1] default 1 for choice,
         # On SM120/SM121 (`device.fp4_mma == 1`), stacked direct-operand-scale
@@ -670,7 +682,7 @@ projection routed for cuda:
         reads (GATHER_KSPLIT, GATHER_TPW)
         threadgroups (GATHER_GROUPS, M * K + SHARED, 1)
         threads_per_threadgroup (128, 1, 1)
-        shared_bytes (SUMMED_INBLOCK_SHARED)
+        shared_bytes (max(SUMMED_INBLOCK_SHARED, SUMMED_RHT_INBLOCK_SHARED))
     launch gathered16 for summed when M > 8 and M <= VERIFY_ROWS:
         reads (GATHER_KSPLIT, GATHER_TPW)
         alike (gathered)
@@ -815,53 +827,90 @@ projection routed for cuda:
 # Vulkan device reads a host write across a submission boundary.
 projection routed for vulkan:
     let CHOICE_GROUPS = ceil_div(most(W, N), SIMDGROUPS * ROWS * 32 / LANES) for choice
+    let CHOICE_TRELLIS_ANY = min(1, sum(W, min(1, axis(W, CODES) / 8))) for choice
+    let CHOICE_UNBIASED_ALL = 1 - min(1, sum(W, 1 - max(min(1, dense_bytes(W)), min(1, axis(W, CODES) / 8)))) for choice
+    let CHOICE_PKT = 72 - 8 * CHOICE_UNBIASED_ALL * CHOICE_TRELLIS_ANY for choice
     let CHOICE_GLOBALS = min(1, sum(W, min(1, operands(W)) * (1 - operands(W) / 3))) for choice
     let CHOICE_HEAD = 256 + 32 * CHOICE_GLOBALS for choice
-    let CHOICE_STAGING = min(8 * ceil_div(WIDTH, 32), 288) * 72 for choice
-    let CHOICE_SHARED = CHOICE_HEAD + CHOICE_STAGING for choice
-    let CHOICE_TABLE_SUM = sum(W, form(W, TABLE)) for choice
+    let CHOICE_W_PKTS = ceil_div(WIDTH, 32) for choice
+    let CHOICE_CAP_12 = 128 * CHOICE_TRELLIS_ANY + 288 * (1 - CHOICE_TRELLIS_ANY) for choice
+    let CHOICE_CAP_48 = (256 - 128 * (1 - min(1, LANES / 16))) * CHOICE_TRELLIS_ANY + 288 * (1 - CHOICE_TRELLIS_ANY) for choice
+    let CHOICE_STAGING_1 = (CHOICE_TRELLIS_ANY * min(CHOICE_W_PKTS, CHOICE_CAP_12) + (1 - CHOICE_TRELLIS_ANY) * min(8 * CHOICE_W_PKTS, 288)) * CHOICE_PKT for choice
+    let CHOICE_STAGING_2 = (CHOICE_TRELLIS_ANY * min(2 * CHOICE_W_PKTS, CHOICE_CAP_12) + (1 - CHOICE_TRELLIS_ANY) * min(8 * CHOICE_W_PKTS, 288)) * CHOICE_PKT for choice
+    let CHOICE_STAGING_4 = (CHOICE_TRELLIS_ANY * min(4 * CHOICE_W_PKTS, CHOICE_CAP_48) + (1 - CHOICE_TRELLIS_ANY) * min(8 * CHOICE_W_PKTS, 288)) * CHOICE_PKT for choice
+    let CHOICE_STAGING_8 = (CHOICE_TRELLIS_ANY * min(8 * CHOICE_W_PKTS, CHOICE_CAP_48) + (1 - CHOICE_TRELLIS_ANY) * min(8 * CHOICE_W_PKTS, 288)) * CHOICE_PKT for choice
+    let CHOICE_TABLE_SUM = sum(W, (1 - min(1, axis(W, CODES) / 8)) * form(W, TABLE)) + most(W, min(1, axis(W, CODES) / 8) * form(W, TABLE)) for choice
     let CHOICE_TABLE_REGION = min(1, CHOICE_TABLE_SUM) * (8 * ceil_div(CHOICE_TABLE_SUM, 8) + 4) for choice
-    let CHOICE_REGION = 8 * ceil_div(CHOICE_SHARED, 8) for choice
     let CHOICE_ROOM = max(device.shared_bytes_per_group, CHOICE_HEAD + CHOICE_TABLE_REGION + 16) - CHOICE_HEAD - CHOICE_TABLE_REGION - 16 for choice
-    let CHOICE_FIT = min(CHOICE_STAGING, 72 * (CHOICE_ROOM / 72)) for choice
-    let CHOICE_FITS = min(1, CHOICE_TABLE_SUM) * min(1, CHOICE_FIT / min(CHOICE_STAGING, 8 * LANES * 72)) for choice
-    let CHOICE_HELD = CHOICE_FITS * (8 * ceil_div(CHOICE_HEAD + CHOICE_FIT, 8) + CHOICE_TABLE_REGION) + (1 - CHOICE_FITS) * CHOICE_REGION for choice
+    let CHOICE_REGION_1 = 8 * ceil_div(CHOICE_HEAD + CHOICE_STAGING_1, 8) for choice
+    let CHOICE_FIT_1 = min(CHOICE_STAGING_1, CHOICE_PKT * (CHOICE_ROOM / CHOICE_PKT)) for choice
+    let CHOICE_FITS_1 = min(1, CHOICE_TABLE_SUM) * min(1, CHOICE_FIT_1 / min(CHOICE_STAGING_1, LANES * CHOICE_PKT)) for choice
+    let CHOICE_HELD_1 = CHOICE_FITS_1 * (8 * ceil_div(CHOICE_HEAD + CHOICE_FIT_1, 8) + CHOICE_TABLE_REGION) + (1 - CHOICE_FITS_1) * CHOICE_REGION_1 for choice
+    let CHOICE_REGION_2 = 8 * ceil_div(CHOICE_HEAD + CHOICE_STAGING_2, 8) for choice
+    let CHOICE_FIT_2 = min(CHOICE_STAGING_2, CHOICE_PKT * (CHOICE_ROOM / CHOICE_PKT)) for choice
+    let CHOICE_FITS_2 = min(1, CHOICE_TABLE_SUM) * min(1, CHOICE_FIT_2 / min(CHOICE_STAGING_2, 2 * LANES * CHOICE_PKT)) for choice
+    let CHOICE_HELD_2 = CHOICE_FITS_2 * (8 * ceil_div(CHOICE_HEAD + CHOICE_FIT_2, 8) + CHOICE_TABLE_REGION) + (1 - CHOICE_FITS_2) * CHOICE_REGION_2 for choice
+    let CHOICE_REGION_4 = 8 * ceil_div(CHOICE_HEAD + CHOICE_STAGING_4, 8) for choice
+    let CHOICE_FIT_4 = min(CHOICE_STAGING_4, CHOICE_PKT * (CHOICE_ROOM / CHOICE_PKT)) for choice
+    let CHOICE_FITS_4 = min(1, CHOICE_TABLE_SUM) * min(1, CHOICE_FIT_4 / min(CHOICE_STAGING_4, 4 * LANES * CHOICE_PKT)) for choice
+    let CHOICE_HELD_4 = CHOICE_FITS_4 * (8 * ceil_div(CHOICE_HEAD + CHOICE_FIT_4, 8) + CHOICE_TABLE_REGION) + (1 - CHOICE_FITS_4) * CHOICE_REGION_4 for choice
+    let CHOICE_REGION_8 = 8 * ceil_div(CHOICE_HEAD + CHOICE_STAGING_8, 8) for choice
+    let CHOICE_FIT_8 = min(CHOICE_STAGING_8, CHOICE_PKT * (CHOICE_ROOM / CHOICE_PKT)) for choice
+    let CHOICE_FITS_8 = min(1, CHOICE_TABLE_SUM) * min(1, CHOICE_FIT_8 / min(CHOICE_STAGING_8, 8 * LANES * CHOICE_PKT)) for choice
+    let CHOICE_HELD_8 = CHOICE_FITS_8 * (8 * ceil_div(CHOICE_HEAD + CHOICE_FIT_8, 8) + CHOICE_TABLE_REGION) + (1 - CHOICE_FITS_8) * CHOICE_REGION_8 for choice
     let SUMMED_GROUPS = ceil_div(most(W, N), SIMDGROUPS * ROWS * 32 / LANES) for summed
+    let SUMMED_TRELLIS_ANY = min(1, sum(W, min(1, axis(W, CODES) / 8))) for summed
+    let SUMMED_UNBIASED_ALL = 1 - min(1, sum(W, 1 - max(min(1, dense_bytes(W)), min(1, axis(W, CODES) / 8)))) for summed
+    let SUMMED_PKT = 72 - 8 * SUMMED_UNBIASED_ALL * SUMMED_TRELLIS_ANY for summed
     let SUMMED_GLOBALS = min(1, sum(W, min(1, operands(W)) * (1 - operands(W) / 3))) for summed
     let SUMMED_HEAD = 256 + 32 * SUMMED_GLOBALS for summed
-    let SUMMED_STAGING = min(ceil_div(most(W, WIDTH), 32), 288) * 72 for summed
+    let SUMMED_W_PKTS = ceil_div(most(W, WIDTH), 32) for summed
+    let SUMMED_CAP_12 = 128 * SUMMED_TRELLIS_ANY + 288 * (1 - SUMMED_TRELLIS_ANY) for summed
+    let SUMMED_CAP_48 = (256 - 128 * (1 - min(1, LANES / 16))) * SUMMED_TRELLIS_ANY + 288 * (1 - SUMMED_TRELLIS_ANY) for summed
+    let SUMMED_STAGING = min(SUMMED_W_PKTS, SUMMED_CAP_12) * SUMMED_PKT for summed
     let SUMMED_SHARED = SUMMED_HEAD + SUMMED_STAGING for summed
-    let GATHERED_SUMMED_STAGING = min(8 * ceil_div(most(W, WIDTH), 32), 288) * 72 for summed
-    let GATHERED_SUMMED_SHARED = SUMMED_HEAD + GATHERED_SUMMED_STAGING for summed
-    let SUMMED_TABLE_SUM = sum(W, form(W, TABLE)) for summed
+    let GATHERED_SUMMED_STAGING_2 = (SUMMED_TRELLIS_ANY * min(2 * SUMMED_W_PKTS, SUMMED_CAP_12) + (1 - SUMMED_TRELLIS_ANY) * min(8 * SUMMED_W_PKTS, 288)) * SUMMED_PKT for summed
+    let GATHERED_SUMMED_STAGING_4 = (SUMMED_TRELLIS_ANY * min(4 * SUMMED_W_PKTS, SUMMED_CAP_48) + (1 - SUMMED_TRELLIS_ANY) * min(8 * SUMMED_W_PKTS, 288)) * SUMMED_PKT for summed
+    let GATHERED_SUMMED_STAGING_8 = (SUMMED_TRELLIS_ANY * min(8 * SUMMED_W_PKTS, SUMMED_CAP_48) + (1 - SUMMED_TRELLIS_ANY) * min(8 * SUMMED_W_PKTS, 288)) * SUMMED_PKT for summed
+    let SUMMED_TABLE_SUM = sum(W, (1 - min(1, axis(W, CODES) / 8)) * form(W, TABLE)) + most(W, min(1, axis(W, CODES) / 8) * form(W, TABLE)) for summed
     let SUMMED_TABLE_REGION = min(1, SUMMED_TABLE_SUM) * (8 * ceil_div(SUMMED_TABLE_SUM, 8) + 4) for summed
     let SUMMED_REGION = 8 * ceil_div(SUMMED_SHARED, 8) for summed
     let SUMMED_ROOM = max(device.shared_bytes_per_group, SUMMED_HEAD + SUMMED_TABLE_REGION + 16) - SUMMED_HEAD - SUMMED_TABLE_REGION - 16 for summed
-    let SUMMED_FIT = min(SUMMED_STAGING, 72 * (SUMMED_ROOM / 72)) for summed
-    let SUMMED_FITS = min(1, SUMMED_TABLE_SUM) * min(1, SUMMED_FIT / min(SUMMED_STAGING, LANES * 72)) for summed
+    let SUMMED_FIT = min(SUMMED_STAGING, SUMMED_PKT * (SUMMED_ROOM / SUMMED_PKT)) for summed
+    let SUMMED_FITS = min(1, SUMMED_TABLE_SUM) * min(1, SUMMED_FIT / min(SUMMED_STAGING, LANES * SUMMED_PKT)) for summed
     let SUMMED_HELD = SUMMED_FITS * (8 * ceil_div(SUMMED_HEAD + SUMMED_FIT, 8) + SUMMED_TABLE_REGION) + (1 - SUMMED_FITS) * SUMMED_REGION for summed
-    let GATHERED_SUMMED_REGION = 8 * ceil_div(GATHERED_SUMMED_SHARED, 8) for summed
-    let GATHERED_SUMMED_FIT = min(GATHERED_SUMMED_STAGING, 72 * (SUMMED_ROOM / 72)) for summed
-    let GATHERED_SUMMED_FITS = min(1, SUMMED_TABLE_SUM) * min(1, GATHERED_SUMMED_FIT / min(GATHERED_SUMMED_STAGING, 8 * LANES * 72)) for summed
-    let GATHERED_SUMMED_HELD = GATHERED_SUMMED_FITS * (8 * ceil_div(SUMMED_HEAD + GATHERED_SUMMED_FIT, 8) + SUMMED_TABLE_REGION) + (1 - GATHERED_SUMMED_FITS) * GATHERED_SUMMED_REGION for summed
+    let GATHERED_SUMMED_REGION_2 = 8 * ceil_div(SUMMED_HEAD + GATHERED_SUMMED_STAGING_2, 8) for summed
+    let GATHERED_SUMMED_FIT_2 = min(GATHERED_SUMMED_STAGING_2, SUMMED_PKT * (SUMMED_ROOM / SUMMED_PKT)) for summed
+    let GATHERED_SUMMED_FITS_2 = min(1, SUMMED_TABLE_SUM) * min(1, GATHERED_SUMMED_FIT_2 / min(GATHERED_SUMMED_STAGING_2, 2 * LANES * SUMMED_PKT)) for summed
+    let GATHERED_SUMMED_HELD_2 = GATHERED_SUMMED_FITS_2 * (8 * ceil_div(SUMMED_HEAD + GATHERED_SUMMED_FIT_2, 8) + SUMMED_TABLE_REGION) + (1 - GATHERED_SUMMED_FITS_2) * GATHERED_SUMMED_REGION_2 for summed
+    let GATHERED_SUMMED_REGION_4 = 8 * ceil_div(SUMMED_HEAD + GATHERED_SUMMED_STAGING_4, 8) for summed
+    let GATHERED_SUMMED_FIT_4 = min(GATHERED_SUMMED_STAGING_4, SUMMED_PKT * (SUMMED_ROOM / SUMMED_PKT)) for summed
+    let GATHERED_SUMMED_FITS_4 = min(1, SUMMED_TABLE_SUM) * min(1, GATHERED_SUMMED_FIT_4 / min(GATHERED_SUMMED_STAGING_4, 4 * LANES * SUMMED_PKT)) for summed
+    let GATHERED_SUMMED_HELD_4 = GATHERED_SUMMED_FITS_4 * (8 * ceil_div(SUMMED_HEAD + GATHERED_SUMMED_FIT_4, 8) + SUMMED_TABLE_REGION) + (1 - GATHERED_SUMMED_FITS_4) * GATHERED_SUMMED_REGION_4 for summed
+    let GATHERED_SUMMED_REGION_8 = 8 * ceil_div(SUMMED_HEAD + GATHERED_SUMMED_STAGING_8, 8) for summed
+    let GATHERED_SUMMED_FIT_8 = min(GATHERED_SUMMED_STAGING_8, SUMMED_PKT * (SUMMED_ROOM / SUMMED_PKT)) for summed
+    let GATHERED_SUMMED_FITS_8 = min(1, SUMMED_TABLE_SUM) * min(1, GATHERED_SUMMED_FIT_8 / min(GATHERED_SUMMED_STAGING_8, 8 * LANES * SUMMED_PKT)) for summed
+    let GATHERED_SUMMED_HELD_8 = GATHERED_SUMMED_FITS_8 * (8 * ceil_div(SUMMED_HEAD + GATHERED_SUMMED_FIT_8, 8) + SUMMED_TABLE_REGION) + (1 - GATHERED_SUMMED_FITS_8) * GATHERED_SUMMED_REGION_8 for summed
     let ROW_TILES = STACKED * B * ceil_div(T, TILE_M) + (1 - STACKED) * ceil_div(M, TILE_M) for grouped
     let GEMM_THREADS = TILE_M * TILE_N * 32 / (SUB_M * SUB_N) for grouped
     let GEMM_WIDE_K = min(1, device.shared_bytes_per_group / ((TILE_M + TILE_N) * 144)) for grouped
     let GEMM_REGION = (TILE_M + TILE_N) * (80 + 64 * GEMM_WIDE_K) for grouped
-    let TABLE_SUM = sum(W, form(W, TABLE)) for grouped
+    let TABLE_SUM = sum(W, (1 - min(1, axis(W, CODES) / 8)) * form(W, TABLE)) + most(W, min(1, axis(W, CODES) / 8) * form(W, TABLE)) for grouped
     let TABLE_REGION = min(1, TABLE_SUM) * (8 * ceil_div(TABLE_SUM, 8) + 4) for grouped
     let GEMM_HELD = GEMM_REGION + TABLE_REGION * (1 - min(1, 16 * ceil_div(GEMM_REGION + TABLE_REGION, 16) / (device.shared_bytes_per_group + 1))) for grouped
-    params (SIMDGROUPS in [2, 4, 8] default greatest where SIMDGROUPS * 32 <= device.max_group_threads and (SIMDGROUPS == 2 or ceil_div(most(W, N), SIMDGROUPS) * (K + SHARED) >= 2 * device.units) for choice,
-        SIMDGROUPS in [2, 4, 8] default greatest where SIMDGROUPS * 32 <= device.max_group_threads and (SIMDGROUPS <= 4 or each(W, axis(W, CODES) != 8)) and (SIMDGROUPS == 2 or ceil_div(most(W, N), SIMDGROUPS) * (K + SHARED) >= 2 * device.units) for summed,
-        ROWS in [1, 2, 4] default 1 for choice | summed,
+    params (SIMDGROUPS in [2, 4, 8] default greatest where SIMDGROUPS * 32 <= device.max_group_threads and (SIMDGROUPS == 2 or (CHOICE_TRELLIS_ANY == 0 and ceil_div(most(W, N), SIMDGROUPS) * (K + SHARED) >= 2 * device.units) or (CHOICE_TRELLIS_ANY == 1 and ceil_div(most(W, N), SIMDGROUPS * 4) * (K + SHARED) >= 2 * device.units)) for choice,
+        SIMDGROUPS in [2, 4, 8] default greatest where SIMDGROUPS * 32 <= device.max_group_threads and (SIMDGROUPS == 2 or (SUMMED_TRELLIS_ANY == 0 and ceil_div(most(W, N), SIMDGROUPS) * (K + SHARED) >= 2 * device.units) or (SUMMED_TRELLIS_ANY == 1 and ceil_div(most(W, N), SIMDGROUPS * 8) * (K + SHARED) >= 2 * device.units)) for summed,
+        ROWS in [1, 2, 4] default 1 for choice,
+        ROWS in [1, 2, 4] default greatest where ROWS == 1 or (ROWS == 2 and SUMMED_TRELLIS_ANY == 1 and ceil_div(most(W, N), 64) * (K + SHARED) >= 2 * device.units) or (ROWS == 4 and SUMMED_TRELLIS_ANY == 1 and ceil_div(most(W, N), 128) * (K + SHARED) >= 2 * device.units) for summed,
         form GATHERED in [0, 1] default 1 for choice | summed,
-        arithmetic LANES in [16, 32] default 16 for choice,
+        arithmetic LANES in [8, 16, 32] default least where LANES == 16 or (LANES == 8 and CHOICE_TRELLIS_ANY == 1 and WIDTH >= 256) for choice,
         arithmetic LANES in [8, 16, 32] default least where LANES == 32 or most(W, WIDTH) / (32 * LANES) <= 4 reference 32 for summed,
         TILE_M in [32, 64, 128] default 32 for grouped, TILE_N in [128, 64] default 128 for grouped,
         SUB_N in [32, 64] default 32 for grouped,
         SUB_M in [16, 32, 64] default least where SUB_M >= 32 or (device.matrix == 1 and TILE_M * TILE_N * 32 / (SUB_M * SUB_N) <= min(512, device.max_group_threads) and TILE_M * TILE_N * 1024 / (SUB_M * SUB_N) <= GEMM_REGION) for grouped)
     where SIMDGROUPS * 32 <= device.max_group_threads for choice | summed
-    where (ROWS != 4 or each(W, axis(W, CODES) != 8)) for choice | summed
+    where (LANES != 8 or CHOICE_TRELLIS_ANY == 1) for choice
+    where (ROWS != 4 or each(W, axis(W, CODES) != 8)) for choice
     where SUB_M <= TILE_M and SUB_N <= TILE_N for grouped
     where SUB_M >= 32 or device.matrix == 1 for grouped
     # Every workgroup holds whole 64-lane hardware subgroups (Vulkan contract)
@@ -885,22 +934,22 @@ projection routed for vulkan:
     launch choice for choice when (GATHERED == 0 or M <= 1 or M > VERIFY_ROWS or PER_ROW == 1) and (SHARED == 0 or M <= 1):
         threadgroups (CHOICE_GROUPS, M * K + SHARED, 1)
         threads_per_threadgroup (32 * SIMDGROUPS, 1, 1)
-        shared_bytes (CHOICE_HELD)
+        shared_bytes (CHOICE_HELD_1)
     launch choice2 for choice when (GATHERED == 0 or PER_ROW == 1) and SHARED == 1 and M == 2:
         alike (choice)
         threadgroups (CHOICE_GROUPS, M * K + SHARED, 1)
         threads_per_threadgroup (32 * SIMDGROUPS, 1, 1)
-        shared_bytes (CHOICE_HELD)
+        shared_bytes (CHOICE_HELD_2)
     launch choice4 for choice when (GATHERED == 0 or PER_ROW == 1) and SHARED == 1 and M >= 3 and M <= 4:
         alike (choice)
         threadgroups (CHOICE_GROUPS, M * K + SHARED, 1)
         threads_per_threadgroup (32 * SIMDGROUPS, 1, 1)
-        shared_bytes (CHOICE_HELD)
+        shared_bytes (CHOICE_HELD_4)
     launch choice8 for choice when (GATHERED == 0 or M > VERIFY_ROWS or PER_ROW == 1) and SHARED == 1 and M >= 5:
         alike (choice)
         threadgroups (CHOICE_GROUPS, M * K + SHARED, 1)
         threads_per_threadgroup (32 * SIMDGROUPS, 1, 1)
-        shared_bytes (CHOICE_HELD)
+        shared_bytes (CHOICE_HELD_8)
     launch gather for choice when GATHERED == 1 and M >= 2 and M <= VERIFY_ROWS and PER_ROW == 0:
         threadgroups (1, 1, 1)
         threads_per_threadgroup (64, 1, 1)
@@ -909,19 +958,19 @@ projection routed for vulkan:
         threadgroups (CHOICE_GROUPS, M * K + SHARED, 1)
         grid (gather_grid)
         threads_per_threadgroup (32 * SIMDGROUPS, 1, 1)
-        shared_bytes (CHOICE_HELD)
+        shared_bytes (CHOICE_HELD_2)
     launch gathered4 for choice when GATHERED == 1 and PER_ROW == 0 and M >= 3 and M <= 4:
         alike (gathered2)
         threadgroups (CHOICE_GROUPS, M * K + SHARED, 1)
         grid (gather_grid)
         threads_per_threadgroup (32 * SIMDGROUPS, 1, 1)
-        shared_bytes (CHOICE_HELD)
+        shared_bytes (CHOICE_HELD_4)
     launch gathered8 for choice when GATHERED == 1 and PER_ROW == 0 and M >= 5 and M <= VERIFY_ROWS:
         alike (gathered2)
         threadgroups (CHOICE_GROUPS, M * K + SHARED, 1)
         grid (gather_grid)
         threads_per_threadgroup (32 * SIMDGROUPS, 1, 1)
-        shared_bytes (CHOICE_HELD)
+        shared_bytes (CHOICE_HELD_8)
     launch summed for summed when SHARED == 0 and (GATHERED == 0 or M <= 1 or M > VERIFY_ROWS):
         threadgroups (SUMMED_GROUPS, M, 1)
         threads_per_threadgroup (32 * SIMDGROUPS, 1, 1)
@@ -938,19 +987,19 @@ projection routed for vulkan:
         threadgroups (SUMMED_GROUPS, M * K + SHARED, 1)
         grid (gather_grid)
         threads_per_threadgroup (32 * SIMDGROUPS, 1, 1)
-        shared_bytes (GATHERED_SUMMED_HELD)
+        shared_bytes (GATHERED_SUMMED_HELD_2)
     launch gathered4 for summed when GATHERED == 1 and M >= 3 and M <= 4:
         alike (gathered2)
         threadgroups (SUMMED_GROUPS, M * K + SHARED, 1)
         grid (gather_grid)
         threads_per_threadgroup (32 * SIMDGROUPS, 1, 1)
-        shared_bytes (GATHERED_SUMMED_HELD)
+        shared_bytes (GATHERED_SUMMED_HELD_4)
     launch gathered8 for summed when GATHERED == 1 and M >= 5 and M <= VERIFY_ROWS:
         alike (gathered2)
         threadgroups (SUMMED_GROUPS, M * K + SHARED, 1)
         grid (gather_grid)
         threads_per_threadgroup (32 * SIMDGROUPS, 1, 1)
-        shared_bytes (GATHERED_SUMMED_HELD)
+        shared_bytes (GATHERED_SUMMED_HELD_8)
     launch grids for grouped when STACKED == 1:
         threadgroups (1, 1, 1)
         threads_per_threadgroup (64, 1, 1)
@@ -1095,9 +1144,16 @@ native routed_route_shared for cuda from "cuda/routed_route_shared.cu":
 
 native routed_route_shared for vulkan from "vulkan/routed_route_shared.comp":
     static (H, PT, NM, E, K, S, ES, SGS, SUS, SRHT)
+    let RRS_TRELLIS = max(max(min(1, axis(RW, CODES) / 8), min(1, axis(SRW, CODES) / 8)), max(min(1, axis(SGW, CODES) / 8), min(1, axis(SUW, CODES) / 8)))
     where H % 32 == 0 and E <= device.max_group_threads and (SRHT == 0 or (operands(SGW) == 0 and operands(SUW) == 0))
     project dense segmented (router, shared_router, (shared_gate, shared_up)) rows rms publishes (result 0) ordered (router, shared_router)
     scratch logits bytes (M * (E + 1) * 4)
+    scratch rht_staged bytes (M * H * 2) when RRS_TRELLIS == 1 and SRHT != 0
+    launch routed_route_shared_stage before ordered_gemv1 when RRS_TRELLIS == 1:
+        staging
+        threadgroups (M, 1, 1)
+        threads_per_threadgroup (256, 1, 1)
+        shared_bytes (2064)
     launch routed_route_select:
         threadgroups (ceil_div(M, 8), 1, 1)
         threads_per_threadgroup (256, 1, 1)
@@ -1189,7 +1245,7 @@ fn routed_expand[M, H, E, K, F, S, GS, GR, US, UR, SGS, SUS, RHT, SRHT](normaliz
 native routed_expand for metal from "metal/routed_expand.metal":
     static (H, K, F, S, GS, GR, US, UR, SGS, SUS, RHT, SRHT)
     records (expert_gate, expert_up)
-    where (MATRIX == 0 or (RHT == 0 and SRHT == 0)) and (RHT == 0 or (operands(EGW) == 0 and operands(EUW) == 0)) and (SRHT == 0 or (operands(SGW) == 0 and operands(SUW) == 0))
+    where (RHT == 0 or (operands(EGW) == 0 and operands(EUW) == 0)) and (SRHT == 0 or (operands(SGW) == 0 and operands(SUW) == 0))
     project routed choice (expert_gate, expert_up) shared (shared_gate, shared_up)
 
 # CUDA: the swap-AB GEMV (TPW tiles per warp group; KSPLIT splits K across
@@ -1220,6 +1276,12 @@ native routed_expand for vulkan from "vulkan/routed_expand.comp":
     records (expert_gate, expert_up)
     where (RHT == 0 or (operands(EGW) == 0 and operands(EUW) == 0)) and (SRHT == 0 or (operands(SGW) == 0 and operands(SUW) == 0))
     project routed choice (expert_gate, expert_up) shared (shared_gate, shared_up)
+    scratch rht_expert_operands bytes (M * H * 2) when RHT != 0
+    scratch rht_shared_operands bytes (M * H * 2) when SRHT != 0
+    launch routed_expand_rht_stage before choice when RHT != 0 or SRHT != 0:
+        staging
+        threadgroups (M, 1, 1)
+        threads_per_threadgroup (256, 1, 1)
 
 # CPU: the normalized rows are the projection's operand, formed once as F32
 # rows (NVFP4 operands where every expert takes them; where only one expert
@@ -1341,10 +1403,16 @@ fn decode_output_join[M, H, SN, IN, K, SF, R](residual: &tensor[M, SN * H] f32,
 native routed_output for metal from "metal/routed_output.metal":
     static (H, SN, IN, K, F, S, DS, DR, SDS, RHT, SRHT)
     records (expert_down, tier_down)
-    where (MATRIX == 0 or (RHT == 0 and SRHT == 0)) and (RHT == 0 or operands(EDW) == 0) and (SRHT == 0 or operands(SDW) == 0)
+    where (RHT == 0 or operands(EDW) == 0) and (SRHT == 0 or operands(SDW) == 0)
     project routed summed (expert_down) shared (shared_down)
     scratch published bytes (M * (K + 1) * H * 2) when GATHERED == 1 and M >= 2 and M <= VERIFY_ROWS
     scratch arrivals bytes (ceil_div(H, 4 * ROWS * 32 / LANES) * 4) sync when GATHERED == 1 and M >= 2 and M <= VERIFY_ROWS
+    scratch rht_expert_operands bytes (M * K * F * 2) when RHT != 0
+    scratch rht_shared_operands bytes (M * S * 2) when SRHT != 0
+    launch routed_output_rht_stage before summed when (RHT != 0 or SRHT != 0) and (GATHERED == 0 or M < 2 or M > VERIFY_ROWS):
+        staging
+        threadgroups (ceil_div(min(1, RHT) * M * K * (F / 256) + min(1, SRHT) * M * (S / 256), 8), 1, 1)
+        threads_per_threadgroup (256, 1, 1)
 
 # CUDA: the swap-AB GEMV (TPW, KSPLIT as in the expansion), the choices and
 # the shared expert in separate blocks publishing A-rounded channels per
@@ -1362,15 +1430,16 @@ native routed_output for cuda from "cuda/routed_output.cu":
     let R1 = form(SDW, GEMV_RECORDS)
     let T1 = min(1, axis(SDW, CODES) / 8)
     let SHARED_ROW_BYTES = SHARED_ROW_NEEDED(max(F, S), R0 * SHARED_ROW_RECORD_BYTES + (1 - R0) * (T0 * SHARED_ROW_TRELLIS_BYTES + (1 - T0) * form(EDW, S8_ENTRIES) * SHARED_ROW_S8_BYTES) + R1 * SHARED_ROW_RECORD_BYTES + (1 - R1) * (T1 * SHARED_ROW_TRELLIS_BYTES + (1 - T1) * form(SDW, S8_ENTRIES) * SHARED_ROW_S8_BYTES))
+    let RHT_INBLOCK = T0 * T1 * (1 - min(1, (8 * max(F, S) * 2) / (max(1, min(device.shared_bytes_per_group, 49152) - 4096) + 1)))
     where (RHT == 0 or operands(EDW) == 0) and (SRHT == 0 or operands(SDW) == 0)
     project routed summed (expert_down) shared (shared_down)
     scratch published bytes (M * (K + 1) * H * 2)
     scratch arrivals bytes (M * ceil_div(H, 16) * 4) sync
     scratch rht_expert_operands bytes (M * K * F * 2) when RHT != 0 and (M >= 2 and M <= VERIFY_ROWS or SHARED_ROW_BYTES > SHARED_ROW_MIN_GROUP_BYTES)
     scratch rht_shared_operands bytes (M * S * 2) when SRHT != 0 and (M >= 2 and M <= VERIFY_ROWS or SHARED_ROW_BYTES > SHARED_ROW_MIN_GROUP_BYTES)
-    launch routed_output_rht_stage before stage when (RHT != 0 or SRHT != 0) and (M >= 2 and M <= VERIFY_ROWS or SHARED_ROW_BYTES > device.shared_bytes_per_group):
+    launch routed_output_rht_stage before stage when (RHT != 0 or SRHT != 0) and ((M >= 2 and M <= VERIFY_ROWS and (M > 8 or RHT_INBLOCK == 0)) or SHARED_ROW_BYTES > device.shared_bytes_per_group):
         staging
-        threadgroups (M * (K + 1), 1, 1)
+        threadgroups (ceil_div(min(1, RHT) * M * K * (F / 256) + min(1, SRHT) * M * (S / 256), 8), 1, 1)
         threads_per_threadgroup (256, 1, 1)
 
 # Vulkan: project the expert choices and shared expert in parallel workgroups
@@ -1382,10 +1451,33 @@ native routed_output for cuda from "cuda/routed_output.cu":
 native routed_output for vulkan from "vulkan/routed_output.comp":
     static (H, SN, IN, K, F, S, DS, DR, SDS, RHT, SRHT)
     records (expert_down, tier_down)
+    let RO_TRELLIS = min(1, axis(EDW, CODES) / 8) * min(1, axis(SDW, CODES) / 8)
+    let RO_SH_TABLE = form(SDW, TABLE)
+    let RO_SH_TABLE_REGION = min(1, RO_SH_TABLE) * (8 * ceil_div(RO_SH_TABLE, 8) + 4)
+    let RO_SH_STAGING = min(ceil_div(S, 32) * 8, 256) * 64
+    let RO_SH_REGION = 8 * ceil_div(256 + RO_SH_STAGING, 8)
+    let RO_SH_HELD = RO_SH_REGION + RO_SH_TABLE_REGION * (1 - min(1, 16 * ceil_div(RO_SH_REGION + RO_SH_TABLE_REGION, 16) / (device.shared_bytes_per_group + 1)))
+    let RO_SH_CM8_REGION = (16 + 64) * 272
+    let RO_SH_CM8_HELD = RO_SH_CM8_REGION + RO_SH_TABLE_REGION * (1 - min(1, 16 * ceil_div(RO_SH_CM8_REGION + RO_SH_TABLE_REGION, 16) / (device.shared_bytes_per_group + 1)))
+    let RO_SH_MAT = device.matrix * (1 - min(1, RO_SH_CM8_REGION / (device.shared_bytes_per_group + 1)))
     where (RHT == 0 or operands(EDW) == 0) and (SRHT == 0 or operands(SDW) == 0)
     project routed summed (expert_down) shared (shared_down)
     scratch projected bytes (M * (K + 1) * H * 2)
-    scratch arrivals bytes (M * ceil_div(H, SIMDGROUPS * ROWS * 32 / LANES) * 4) sync
+    scratch arrivals bytes (M * ceil_div(H, SIMDGROUPS * ROWS * 32 / LANES) * 4) sync when RO_TRELLIS == 0 or GATHERED == 0 or M <= 1 or M > VERIFY_ROWS
+    scratch rht_expert_operands bytes (M * K * F * 2) when RHT != 0
+    scratch rht_shared_operands bytes (M * S * 2) when SRHT != 0
+    launch routed_output_rht_stage before summed when RHT != 0 or SRHT != 0:
+        staging
+        threadgroups (ceil_div(min(1, RHT) * M * K * (F / 256) + min(1, SRHT) * M * (S / 256), 8), 1, 1)
+        threads_per_threadgroup (256, 1, 1)
+    launch routed_output_shared_combine_mat when RO_TRELLIS == 1 and GATHERED == 1 and M >= 5 and M <= VERIFY_ROWS and RO_SH_MAT == 1:
+        threadgroups (ceil_div(H, 64), 1, 1)
+        threads_per_threadgroup (128, 1, 1)
+        shared_bytes (RO_SH_CM8_HELD)
+    launch routed_output_shared_combine when RO_TRELLIS == 1 and GATHERED == 1 and M >= 2 and M <= VERIFY_ROWS and (M < 5 or RO_SH_MAT == 0):
+        threadgroups (ceil_div(H, 32), 1, 1)
+        threads_per_threadgroup (128, 1, 1)
+        shared_bytes (RO_SH_HELD)
 
 # CPU: the products are the projection's operands, each formed once as F32
 # rows (NVFP4 operands where its down weight takes them) and their Q8 blocks
@@ -1664,8 +1756,8 @@ native routed_experts for cuda from "cuda/routed_experts.cu":
     scratch rht_product bytes (ceil_div(B, CD) * T * F * 2) when RHT == 1 and INT8 == 1
     launch routed_experts_rht before quantize when RHT == 1 and INT8 == 0:
         reads (INT8, OPERAND)
-        threadgroups (F / 256, ceil_div(B, CD), T)
-        threads_per_threadgroup (32, 1, 1)
+        threadgroups (ceil_div(T * (F / 256), 8), ceil_div(B, CD), 1)
+        threads_per_threadgroup (256, 1, 1)
     launch routed_experts_rht_quantize before down when RHT == 1 and INT8 == 1:
         reads (INT8, K64, OPERAND)
         threadgroups (ceil_div(ceil_div(B, CD) * T, 8), 1, 1)
@@ -1674,8 +1766,8 @@ native routed_experts for cuda from "cuda/routed_experts.cu":
     launch routed_experts_rht1 before quantize1 when RHT == 1 and INT8 == 0 and CD >= 2:
         reads (INT8, OPERAND)
         alike (routed_experts_rht)
-        threadgroups (F / 256, ceil_div(B, CD), T)
-        threads_per_threadgroup (32, 1, 1)
+        threadgroups (ceil_div(T * (F / 256), 8), ceil_div(B, CD), 1)
+        threads_per_threadgroup (256, 1, 1)
     launch routed_experts_rht_quantize1 before down1 when RHT == 1 and INT8 == 1 and CD >= 2:
         reads (INT8, K64, OPERAND)
         alike (routed_experts_rht_quantize)
@@ -1685,8 +1777,8 @@ native routed_experts for cuda from "cuda/routed_experts.cu":
     launch routed_experts_rht2 before quantize2 when RHT == 1 and INT8 == 0 and CD >= 3:
         reads (INT8, OPERAND)
         alike (routed_experts_rht)
-        threadgroups (F / 256, ceil_div(B, CD), T)
-        threads_per_threadgroup (32, 1, 1)
+        threadgroups (ceil_div(T * (F / 256), 8), ceil_div(B, CD), 1)
+        threads_per_threadgroup (256, 1, 1)
     launch routed_experts_rht_quantize2 before down2 when RHT == 1 and INT8 == 1 and CD >= 3:
         reads (INT8, K64, OPERAND)
         alike (routed_experts_rht_quantize)
@@ -1696,8 +1788,8 @@ native routed_experts for cuda from "cuda/routed_experts.cu":
     launch routed_experts_rht3 before quantize3 when RHT == 1 and INT8 == 0 and CD >= 4:
         reads (INT8, OPERAND)
         alike (routed_experts_rht)
-        threadgroups (F / 256, ceil_div(B, CD), T)
-        threads_per_threadgroup (32, 1, 1)
+        threadgroups (ceil_div(T * (F / 256), 8), ceil_div(B, CD), 1)
+        threads_per_threadgroup (256, 1, 1)
     launch routed_experts_rht_quantize3 before down3 when RHT == 1 and INT8 == 1 and CD >= 4:
         reads (INT8, K64, OPERAND)
         alike (routed_experts_rht_quantize)
@@ -1845,14 +1937,19 @@ native routed_combine for metal from "metal/routed_combine.metal":
 # unpermutes the grouped expert outputs (2 launches). (Metal: 3 launches.)
 native routed_combine for cuda from "cuda/routed_combine.cu":
     static (H, SN, IN, K, S, SGS, SUS, SDS, SRHT, SRHTD)
-    where (INT8 == 0 and OPERAND == 0) or (SRHT == 0 and SRHTD == 0)
+    where (OPERAND == 0 and (INT8 == 0 or (axis(SGW, CODES) == 8 and axis(SUW, CODES) == 8 and axis(SDW, CODES) == 8))) or (SRHT == 0 and SRHTD == 0)
     project routed grouped (shared_gate, shared_up) down (shared_down)
-    scratch rht_staged bytes (M * H * 2) when SRHT != 0
-    launch routed_combine_rht_stage before stage when SRHT != 0:
+    scratch rht_staged bytes (M * H * 2) when SRHT != 0 and INT8 == 0
+    scratch rht_product bytes (M * S * 2) when SRHTD != 0 and INT8 == 1 and SPLIT == 1
+    launch routed_combine_rht_stage before stage when SRHT != 0 and INT8 == 0:
         staging
         threadgroups (M, 1, 1)
         threads_per_threadgroup (256, 1, 1)
-    launch routed_combine_rht_product before down when SRHTD != 0:
+    launch routed_combine_rht_product before down when SRHTD != 0 and INT8 == 0:
+        threadgroups (ceil_div(M, 8), 1, 1)
+        threads_per_threadgroup (256, 1, 1)
+    launch routed_combine_rht_quantize before down when SRHTD != 0 and INT8 == 1 and SPLIT == 1:
+        reads (INT8, K64, OPERAND)
         threadgroups (ceil_div(M, 8), 1, 1)
         threads_per_threadgroup (256, 1, 1)
 
@@ -2475,8 +2572,13 @@ fn routed_scatter[M, H, K, B, T](base: &tensor[M, H] f32,
 native routed_gate_up for metal from "metal/routed_gate_up.metal":
     static (H, K, F, GS, GR, US, UR, LB, RHT)
     records (expert_gate, expert_up, tier_gate, tier_up)
-    where (MATRIX == 0 or RHT == 0) and (RHT == 0 or (operands(EGW) == 0 and operands(EUW) == 0))
+    where RHT == 0 or (operands(EGW) == 0 and operands(EUW) == 0)
     project routed choice (expert_gate, expert_up)
+    scratch rht_operands bytes (M * H * 2) when RHT != 0
+    launch routed_gate_up_rht_stage before choice when RHT != 0 and (GATHERED == 0 or M < 2 or M > VERIFY_ROWS):
+        staging
+        threadgroups (M, 1, 1)
+        threads_per_threadgroup (256, 1, 1)
 
 # Metal: `routed_gate_up_part` projects in `routed_gate_up`'s streamed forms
 # (`project routed choice`), tuned following the resident gate/up, as the early
@@ -2484,8 +2586,13 @@ native routed_gate_up for metal from "metal/routed_gate_up.metal":
 native routed_gate_up_part for metal from "metal/routed_gate_up_part.metal":
     static (H, K, F, GS, GR, US, UR, LB, RHT)
     records (expert_gate, expert_up, tier_gate, tier_up)
-    where (MATRIX == 0 or RHT == 0) and (RHT == 0 or (operands(EGW) == 0 and operands(EUW) == 0))
+    where RHT == 0 or (operands(EGW) == 0 and operands(EUW) == 0)
     project routed choice (expert_gate, expert_up)
+    scratch rht_operands bytes (M * H * 2) when RHT != 0
+    launch routed_gate_up_part_rht_stage before choice when RHT != 0 and (GATHERED == 0 or M < 2 or M > VERIFY_ROWS):
+        staging
+        threadgroups (M, 1, 1)
+        threads_per_threadgroup (256, 1, 1)
 
 native routed_gate_up for cuda from "cuda/routed_gate_up.cu":
     static (H, K, F, GS, GR, US, UR, LB, RHT)
@@ -2525,6 +2632,11 @@ native routed_gate_up for vulkan from "vulkan/routed_gate_up.comp":
     records (expert_gate, expert_up, tier_gate, tier_up)
     where RHT == 0 or (operands(EGW) == 0 and operands(EUW) == 0)
     project routed choice (expert_gate, expert_up)
+    scratch rht_operands bytes (M * H * 2) when RHT != 0
+    launch routed_gate_up_rht_stage before choice when RHT != 0:
+        staging
+        threadgroups (M, 1, 1)
+        threads_per_threadgroup (256, 1, 1)
 
 # Vulkan: `routed_gate_up`'s forms over the in/out `product` of the early and late passes.
 native routed_gate_up_part for vulkan from "vulkan/routed_gate_up_part.comp":
@@ -2532,6 +2644,11 @@ native routed_gate_up_part for vulkan from "vulkan/routed_gate_up_part.comp":
     records (expert_gate, expert_up, tier_gate, tier_up)
     where RHT == 0 or (operands(EGW) == 0 and operands(EUW) == 0)
     project routed choice (expert_gate, expert_up)
+    scratch rht_operands bytes (M * H * 2) when RHT != 0
+    launch routed_gate_up_part_rht_stage before choice when RHT != 0:
+        staging
+        threadgroups (M, 1, 1)
+        threads_per_threadgroup (256, 1, 1)
 
 native routed_gate_up for cpu from "cpu/routed_gate_up.rs":
     static (RHT)

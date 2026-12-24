@@ -46,16 +46,38 @@ fn routed_expand_rht<L: Isa, E: Elements>(
     if cx.dim_srht() != 0 {
         // SAFETY: each work item owns its row of `rht_shared_rows` / `rht_shared_q8`.
         let dst = unsafe { cx.scratch_rht_shared_rows().slice_mut::<f32>(4 * row * h, h) };
-        projection::stage::<E::A>(cx.arg_normalized().row([row, 0]), dst);
-        rht::transform_row_mode_published::<E::A>(dst, cx.dim_srht() as u32);
-        if cx.param_int8() == 1 {
-            let q8 = unsafe {
-                cx.scratch_rht_shared_q8().slice_mut::<seismic::cpu::quant::Q8Block>(
-                    row * blocks * core::mem::size_of::<seismic::cpu::quant::Q8Block>(),
-                    blocks,
-                )
-            };
-            seismic::cpu::quant::quantize(dst, q8);
+        if cx.dim_rht() == cx.dim_srht()
+            && !cx.arg_expert_gate().operand_recipe().transforms_rows()
+        {
+            let src = unsafe { cx.scratch_rht_expert_rows().slice::<f32>(4 * row * h, h) };
+            dst.copy_from_slice(src);
+            if cx.param_int8() == 1 {
+                let src_q8 = unsafe {
+                    cx.scratch_rht_expert_q8().slice::<seismic::cpu::quant::Q8Block>(
+                        row * blocks * core::mem::size_of::<seismic::cpu::quant::Q8Block>(),
+                        blocks,
+                    )
+                };
+                let dst_q8 = unsafe {
+                    cx.scratch_rht_shared_q8().slice_mut::<seismic::cpu::quant::Q8Block>(
+                        row * blocks * core::mem::size_of::<seismic::cpu::quant::Q8Block>(),
+                        blocks,
+                    )
+                };
+                dst_q8.copy_from_slice(src_q8);
+            }
+        } else {
+            projection::stage::<E::A>(cx.arg_normalized().row([row, 0]), dst);
+            rht::transform_row_mode_published::<E::A>(dst, cx.dim_srht() as u32);
+            if cx.param_int8() == 1 {
+                let q8 = unsafe {
+                    cx.scratch_rht_shared_q8().slice_mut::<seismic::cpu::quant::Q8Block>(
+                        row * blocks * core::mem::size_of::<seismic::cpu::quant::Q8Block>(),
+                        blocks,
+                    )
+                };
+                seismic::cpu::quant::quantize(dst, q8);
+            }
         }
         seismic::cpu::quant::nvfp4::apply_recipe(cx.arg_shared_gate().operand_recipe(), dst);
     }
@@ -169,6 +191,61 @@ fn routed_expand_rows<L: Isa, E: Elements>(
         quantized
     };
     let products = cx.result_1();
+    let gs = functions::dense_scale(cx.dim_sgs(), |idx| shared_gate_scale.get([idx]));
+    let us = functions::dense_scale(cx.dim_sus(), |idx| shared_up_scale.get([idx]));
+    if m >= 2 && gate.is_trellis() && up.is_trellis() && gate.tiled() && up.tiled() {
+        if let Some(q8_all) = shared_q8 {
+            let n_rows = rows.len();
+            routed::trellis_pair_contiguous(
+                &gate,
+                &up,
+                rows.start,
+                n_rows,
+                q8_all,
+                m,
+                blocks,
+                |gate_out, up_out| {
+                    let mut values = [0.0f32; projection::MAX_ROWS];
+                    let values = &mut values[..n_rows];
+                    for row in 0..m {
+                        let g_row = &gate_out[row * n_rows..(row + 1) * n_rows];
+                        let u_row = &up_out[row * n_rows..(row + 1) * n_rows];
+                        let pairs = values.iter_mut().enumerate().map(|(i, target)| {
+                            let col = rows.start + i;
+                            (target, g_row[i] * gs.at(col), u_row[i] * us.at(col))
+                        });
+                        functions::glu_row::<E::A, _>(
+                            functions::SILU,
+                            None,
+                            (1.0, 1.0),
+                            pairs,
+                            |target, value| *target = value,
+                        );
+                        // SAFETY: each work item writes its own shared features of every row.
+                        let out = unsafe { cx.result_1().span_mut([row, rows.start], n_rows) };
+                        lib::core::activation::store::<E::A>(values, out);
+                        if cx.emits_result_1_rows() {
+                            // SAFETY: the emitted operand's buffers; this item stored these
+                            // shared features of row `row`, which arrive once.
+                            unsafe {
+                                projection::emit(
+                                    cx.scratch_result_1_rows(),
+                                    cx.emits_result_1_quantized().then(|| cx.scratch_result_1_quantized()),
+                                    cx.recipe_result_1_rows(),
+                                    cx.scratch_result_1_arrivals(),
+                                    s,
+                                    row,
+                                    n_rows,
+                                    |out| projection::stage::<E::A>(products.row([row, 0]), out),
+                                )
+                            };
+                        }
+                    }
+                },
+            );
+            return;
+        }
+    }
     for row in 0..m {
         // SAFETY: each work item writes its own shared features of every row.
         let out = unsafe { cx.result_1().span_mut([row, rows.start], rows.len()) };
@@ -181,8 +258,8 @@ fn routed_expand_rows<L: Isa, E: Elements>(
             q8,
             functions::SILU,
             None,
-            functions::dense_scale(cx.dim_sgs(), |idx| shared_gate_scale.get([idx])),
-            functions::dense_scale(cx.dim_sus(), |idx| shared_up_scale.get([idx])),
+            gs,
+            us,
             out,
         );
         if cx.emits_result_1_rows() {

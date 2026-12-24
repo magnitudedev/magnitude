@@ -39,15 +39,32 @@ projection_prologue projected_rows(uint g) {
 }
 
 projection_prologue routed_segment_input(const uint s) {
+#if PACKETS_ANY_TRELLIS
+    if (s == 2u) {
+#if SEISMIC_STATIC_SRHT != 0 && defined(SEISMIC_BUFFER_SCRATCH_RHT_STAGED)
+        return projection_plain(ACTIVATION_A, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_RHT_STAGED),
+            ROUTE_H, 1ul, ROUTE_H, 0ul);
+#else
+        return projection_operands(projected_rows(0u), SHARED_OPERANDS);
+#endif
+    }
+    return projected_rows(0u);
+#else
     return s == 2u
         ? projection_rht(projection_operands(projected_input(0u), SHARED_OPERANDS), SEISMIC_STATIC_SRHT)
         : projected_input(0u);
+#endif
 }
 
 #define PROJECTION_M uint(SEISMIC_DIM_M)
 #define PROJECTION_K ROUTE_H
+#if PACKETS_ANY_TRELLIS
+#define PROJECTION_NORM PROJECTION_NORM_NONE
+#define PROJECTION_ORDERED_PUBLISH false
+#else
 #define PROJECTION_NORM PROJECTION_NORM_SHARED
 #define PROJECTION_ORDERED_PUBLISH true
+#endif
 #define PROJECTION_ORDERED_PUB_OUT SEISMIC_RESULT_0_OUT
 #define PROJECTION_ORDERED_PUB_S0 SEISMIC_RESULT_0_STRIDE_0
 #define PROJECTION_ORDERED_PUB_S1 SEISMIC_RESULT_0_STRIDE_1
@@ -68,6 +85,19 @@ projection_prologue routed_segment_input(const uint s) {
     SEISMIC_PTR(SEISMIC_BUFFER_SHARED_GATE_SCALE), SEISMIC_DIM_SGS, SEISMIC_SHARED_GATE_SCALE_STRIDE_0, 0ul, \
     SEISMIC_PTR(SEISMIC_BUFFER_SHARED_UP_SCALE), SEISMIC_DIM_SUS, SEISMIC_SHARED_UP_SCALE_STRIDE_0, 0ul)
 #include "lib/projection/ordered.glsl"
+
+void routed_route_shared_stage() {
+#if PACKETS_ANY_TRELLIS
+#if SEISMIC_STATIC_SRHT != 0 && defined(SEISMIC_BUFFER_SCRATCH_RHT_STAGED)
+    projection_ordered_stage_row_rht(projected_input(0u), gl_WorkGroupID.x, SEISMIC_RESULT_0_OUT,
+        SEISMIC_RESULT_0_STRIDE_0, SEISMIC_RESULT_0_STRIDE_1,
+        SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_RHT_STAGED), SEISMIC_STATIC_SRHT);
+#else
+    projection_ordered_stage_row(projected_input(0u), gl_WorkGroupID.x, SEISMIC_RESULT_0_OUT,
+        SEISMIC_RESULT_0_STRIDE_0, SEISMIC_RESULT_0_STRIDE_1);
+#endif
+#endif
+}
 
 void routed_route_shared_ordered_gemv1() { projection_segmented_ordered_gemv_mixed(1u, SEISMIC_TUNE_ROWS, SEISMIC_TUNE_LANES); }
 void routed_route_shared_ordered_gemv2() { projection_segmented_ordered_gemv_mixed(2u, SEISMIC_TUNE_ROWS, SEISMIC_TUNE_LANES); }

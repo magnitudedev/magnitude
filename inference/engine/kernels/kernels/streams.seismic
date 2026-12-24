@@ -349,11 +349,14 @@ native stream_mix_down for cpu from "cpu/stream_mix_down.rs":
 # GEMM launches into `per_stream` partials and collapse them in stream order.
 native stream_mix_up for metal from "metal/stream_mix_up.metal":
     static (H, S, LR, US, RHT)
-    where H % 32 == 0 and LR % 32 == 0
-    scratch per_stream bytes (M * S * H * 4) when S > 1 and (M > 2 or M >= MATRIX_FROM or S > 32 or LR > 1024 or operands(UW) != 0)
-    scratch rht_staged bytes (M * LR * 2) when RHT != 0 and (M > 16 or M >= MATRIX_FROM)
+    params (arithmetic COLLAPSED_BATCH in [0, 1] default greatest where COLLAPSED_BATCH == 0 or (device.tensor_ops == 1 and axis(UW, CODES) == 8 and S > 1 and S <= 32 and LR <= 1024 and operands(UW) == 0))
+    let TRELLIS_UW_HIGH = min(1, axis(UW, CODES) / 8) * min(1, row_bytes(UW, codes, 32) / 8)
+    let COLLAPSED_MAX_M = 2 + 6 * COLLAPSED_BATCH
+    where H % 32 == 0 and LR % 32 == 0 and (COLLAPSED_BATCH == 0 or (device.tensor_ops == 1 and axis(UW, CODES) == 8 and S > 1 and S <= 32 and LR <= 1024 and operands(UW) == 0))
+    scratch per_stream bytes (M * S * H * 4) when S > 1 and (M > COLLAPSED_MAX_M or (COLLAPSED_BATCH == 0 and M >= MATRIX_FROM) or S > 32 or LR > 1024 or operands(UW) != 0)
+    scratch rht_staged bytes (M * LR * 2) when RHT != 0 and (M > 16 or (M >= MATRIX_FROM and (M > COLLAPSED_MAX_M or COLLAPSED_BATCH == 0)))
     project dense single (up_weight)
-    launch stream_mix_up_rht_stage before batch when RHT != 0 and (M > 16 or M >= MATRIX_FROM):
+    launch stream_mix_up_rht_stage before batch when RHT != 0 and (M > 16 or (M >= MATRIX_FROM and (M > COLLAPSED_MAX_M or COLLAPSED_BATCH == 0))):
         staging
         threadgroups (M, 1, 1)
         threads_per_threadgroup (256, 1, 1)
@@ -366,7 +369,16 @@ native stream_mix_up for metal from "metal/stream_mix_up.metal":
         threadgroups (ceil_div(H, 8), 1, 1)
         threads_per_threadgroup (min(S, 4) * 32, 1, 1)
         shared_bytes (M * (LR * 2 + S * 4 + min(S, 4) * 32 + min(1, S / 5) * 32))
-    launch stream_mix_up_collapse when S > 1 and (M > 2 or M >= MATRIX_FROM or S > 32 or LR > 1024 or operands(UW) != 0):
+    launch stream_mix_up_collapsed_rows replaces gemv_rows when COLLAPSED_BATCH == 1:
+        alike (stream_mix_up_collapsed_batch)
+        threadgroups (ceil_div(H, 16), 1, 1)
+        threads_per_threadgroup (min(S, 4) * 32, 1, 1)
+        shared_bytes (4224 + 8 * S * 4 + min(1, S / 5) * 512 + TRELLIS_UW_HIGH * 4096)
+    launch stream_mix_up_collapsed_batch replaces batch when COLLAPSED_BATCH == 1 and M <= 8:
+        threadgroups (ceil_div(H, 16), 1, 1)
+        threads_per_threadgroup (min(S, 4) * 32, 1, 1)
+        shared_bytes (4224 + 8 * S * 4 + min(1, S / 5) * 512 + TRELLIS_UW_HIGH * 4096)
+    launch stream_mix_up_collapse when S > 1 and (M > COLLAPSED_MAX_M or (COLLAPSED_BATCH == 0 and M >= MATRIX_FROM) or S > 32 or LR > 1024 or operands(UW) != 0):
         threadgroups (ceil_div(H, 1024), min(M, 32768), 1)
         threads_per_threadgroup (256, 1, 1)
 
@@ -398,18 +410,51 @@ native stream_mix_up for cuda from "cuda/stream_mix_up.cu":
         threadgroups (ceil_div(H, 1024), min(M, 32768), 1)
         threads_per_threadgroup (256, 1, 1)
 
-# Vulkan: the `dense` projection (single) over the low-rank rows read in
-# place (or rotated in-subgroup for GEMV / staged into `rht_staged` for GEMM).
+# Vulkan: for Trellis (`axis(UW, CODES) == 8`) at M <= 4 (or M <= 8 without
+# cooperative matrix), fused `stream_mix_up_collapsed{1,2,4,8}` project all
+# streams over an 8-column tile per workgroup (LANES = 8, ROWS = 2) directly
+# into collapsed `[M, H]` with zero `per_stream` scratch and zero separate
+# collapse launch. At M in 5..=8 with cooperative matrix (`device.matrix == 1`),
+# `gemv8` runs `PROJECTION_COOPMAT_GEMV8` into `per_stream` and joins via
+# `stream_mix_up_collapse`. Wider, prefill, or non-Trellis calls run the
+# `dense` projection into `per_stream` partials and collapse in stream order.
 native stream_mix_up for vulkan from "vulkan/stream_mix_up.comp":
     static (H, S, LR, US, RHT)
-    scratch per_stream bytes (M * S * H * 4) when S > 1
-    scratch rht_staged bytes (M * LR * 2) when RHT != 0 and M > PROJECTION_GEMV_MAX_M
+    params (arithmetic MATRIX_GEMV8 in [0, 1] default greatest where MATRIX_GEMV8 == 0 or (device.matrix == 1 and operands(UW) == 0 and axis(UW, CODES) == 8 and S * H < 65536))
+    let COLLAPSED_SG = min(S, 4) + (min(S, 4) % 2)
+    let COLLAPSED_TABLE = min(1, form(UW, TABLE)) * (8 * ceil_div(form(UW, TABLE), 8) + 4)
+    let COLLAPSED_SHARED_1 = 8 * ceil_div(LR * 2 + S * 4 + COLLAPSED_SG * 8 * 4 + min(1, S / 5) * 8 * 4, 8) + COLLAPSED_TABLE
+    let COLLAPSED_SHARED_2 = 8 * ceil_div(2 * LR * 2 + 2 * S * 4 + COLLAPSED_SG * 2 * 8 * 4 + min(1, S / 5) * 2 * 8 * 4, 8) + COLLAPSED_TABLE
+    let COLLAPSED_SHARED_4 = 8 * ceil_div(4 * LR * 2 + 4 * S * 4 + COLLAPSED_SG * 4 * 8 * 4 + min(1, S / 5) * 4 * 8 * 4, 8) + COLLAPSED_TABLE
+    let COLLAPSED_SHARED_8 = 8 * ceil_div(8 * LR * 2 + 8 * S * 4 + COLLAPSED_SG * 8 * 8 * 4 + min(1, S / 5) * 8 * 8 * 4, 8) + COLLAPSED_TABLE
+    where (MATRIX_GEMV8 == 0 and (device.matrix == 0 or operands(UW) != 0 or axis(UW, CODES) != 8 or S * H >= 65536)) or (MATRIX_GEMV8 == 1 and device.matrix == 1 and operands(UW) == 0 and axis(UW, CODES) == 8 and S * H < 65536)
+    scratch per_stream bytes (M * S * H * 4) when S > 1 and (M > PROJECTION_GEMV_MAX_M or (M >= 5 and MATRIX_GEMV8 == 1) or S > 32 or H % 8 != 0 or LR % 32 != 0 or LR > 1024 or operands(UW) != 0 or axis(UW, CODES) != 8)
+    scratch rht_staged bytes (M * LR * 2) when RHT != 0 and (M > PROJECTION_GEMV_MAX_M or (M >= 5 and MATRIX_GEMV8 == 1))
     project dense single (up_weight)
-    launch stream_mix_up_rht_stage before stage when RHT != 0 and M > PROJECTION_GEMV_MAX_M:
+    launch stream_mix_up_rht_stage before gemv8 when RHT != 0 and (M > PROJECTION_GEMV_MAX_M or (M >= 5 and MATRIX_GEMV8 == 1)):
         staging
         threadgroups (M, 1, 1)
         threads_per_threadgroup (256, 1, 1)
-    launch stream_mix_up_collapse when S > 1:
+    launch stream_mix_up_collapsed1 replaces gemv1 when S > 1 and S <= 32 and H % 8 == 0 and LR % 32 == 0 and LR <= 1024 and operands(UW) == 0 and axis(UW, CODES) == 8:
+        threadgroups (ceil_div(H, 8), 1, 1)
+        threads_per_threadgroup (COLLAPSED_SG * 32, 1, 1)
+        shared_bytes (COLLAPSED_SHARED_1)
+    launch stream_mix_up_collapsed2 replaces gemv2 when S > 1 and S <= 32 and H % 8 == 0 and LR % 32 == 0 and LR <= 1024 and operands(UW) == 0 and axis(UW, CODES) == 8:
+        alike (stream_mix_up_collapsed1)
+        threadgroups (ceil_div(H, 8), 1, 1)
+        threads_per_threadgroup (COLLAPSED_SG * 32, 1, 1)
+        shared_bytes (COLLAPSED_SHARED_2)
+    launch stream_mix_up_collapsed4 replaces gemv4 when S > 1 and S <= 32 and H % 8 == 0 and LR % 32 == 0 and LR <= 1024 and operands(UW) == 0 and axis(UW, CODES) == 8:
+        alike (stream_mix_up_collapsed1)
+        threadgroups (ceil_div(H, 8), 1, 1)
+        threads_per_threadgroup (COLLAPSED_SG * 32, 1, 1)
+        shared_bytes (COLLAPSED_SHARED_4)
+    launch stream_mix_up_collapsed8 replaces gemv8 when MATRIX_GEMV8 == 0 and S > 1 and S <= 32 and H % 8 == 0 and LR % 32 == 0 and LR <= 1024 and operands(UW) == 0 and axis(UW, CODES) == 8:
+        alike (stream_mix_up_collapsed1)
+        threadgroups (ceil_div(H, 8), 1, 1)
+        threads_per_threadgroup (COLLAPSED_SG * 32, 1, 1)
+        shared_bytes (COLLAPSED_SHARED_8)
+    launch stream_mix_up_collapse when S > 1 and (M > PROJECTION_GEMV_MAX_M or (M >= 5 and MATRIX_GEMV8 == 1) or S > 32 or H % 8 != 0 or LR % 32 != 0 or LR > 1024 or operands(UW) != 0 or axis(UW, CODES) != 8):
         threadgroups (ceil_div(H, 1024), min(M, 32768), 1)
         threads_per_threadgroup (256, 1, 1)
 

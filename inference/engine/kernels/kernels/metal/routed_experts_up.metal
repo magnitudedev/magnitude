@@ -324,7 +324,7 @@ kernel void routed_experts_up_int8_coefficients(EXPERTS_UP_ARGUMENTS, PROJECTION
 #ifdef SEISMIC_FORMING_ROUTED_EXPERTS_UP_INT8
 kernel void routed_experts_up_int8(EXPERTS_UP_ARGUMENTS, PROJECTION_TILE_ARGUMENTS) {
     constexpr bool PATH = projection::int8_path<packets::W0>();
-    threadgroup float4 shared_words[PATH ? 1 : projection::gemm_tile<32, 64>::bytes / 16];
+    threadgroup float4 shared_words[PATH ? 1 : projection::gemm_tile<32, 64>::shared_bytes / 16];
     threadgroup uchar *shared = reinterpret_cast<threadgroup uchar *>(shared_words);
     const uint block = tile.y / BLOCK_TILES, first_row = block * uint(SEISMIC_DIM_T);
     const uint f = uint(SEISMIC_DIM_F), h = uint(SEISMIC_DIM_H);
@@ -607,7 +607,7 @@ kernel void routed_experts_up_down_int8_coefficients(EXPERTS_UP_ARGUMENTS, PROJE
 #ifdef SEISMIC_FORMING_ROUTED_EXPERTS_UP_DOWN_INT8
 kernel void routed_experts_up_down_int8(EXPERTS_UP_ARGUMENTS, PROJECTION_TILE_ARGUMENTS) {
     constexpr bool PATH = projection::int8_path<packets::W1>();
-    threadgroup float4 shared_words[PATH ? 1 : projection::gemm_tile<32, 64>::bytes / 16];
+    threadgroup float4 shared_words[PATH ? 1 : projection::gemm_tile<32, 64>::shared_bytes / 16];
     threadgroup uchar *shared = reinterpret_cast<threadgroup uchar *>(shared_words);
     const uint block = tile.y / BLOCK_TILES, first_row = block * uint(SEISMIC_DIM_T);
     const uint h = uint(SEISMIC_DIM_H), f = uint(SEISMIC_DIM_F);

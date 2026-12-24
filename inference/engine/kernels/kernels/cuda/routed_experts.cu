@@ -268,84 +268,6 @@ __device__ void routed_experts_expand3_block(SEISMIC_KERNEL_PARAMS) {
 }
 #endif
 
-// Fused warp-per-row RHT256 + S8 quantization (`SEISMIC_STATIC_RHT != 0` &&
-// `GROUPED_S8`): reads BF16 `rht_product`, applies `rht::fwht_256_warp` in
-// registers, rounds to `Act` (bit-exact to separate RHT + quantize), and writes
-// s8 codes + groups directly with zero BF16 write-back and one fewer launch.
-template <bool ENTRIES, bool GROUP64>
-__device__ __forceinline__ void rht_quantize_row_s8_warp(const projection::u8 *row_ptr, projection::u32 local_row,
-                                                         projection::u64 F, unsigned long long seed,
-                                                         unsigned int layer, projection::u8 *codes_out,
-                                                         float2 *groups_out) {
-    const unsigned int lane = threadIdx.x & 31u;
-    const unsigned int q = lane >> 2;
-    const unsigned int t = lane & 3u;
-    const unsigned int q_base = lane & ~3u;
-    const projection::u64 blocks = F / 256ull;
-    for (projection::u64 fb = 0ull; fb < blocks; ++fb) {
-        const projection::u64 col = fb * 256ull + static_cast<projection::u64>(lane) * 8ull;
-        float v[8], lo[4], hi[4];
-        element::span<Act, 4, false>(row_ptr, col, lo);
-        element::span<Act, 4, false>(row_ptr, col + 4ull, hi);
-#pragma unroll
-        for (unsigned int j = 0u; j < 4u; ++j) {
-            v[j] = lo[j];
-            v[j + 4u] = hi[j];
-        }
-        rht::fwht_256_warp(v, seed, layer, 1u, static_cast<unsigned int>(fb), lane);
-        float maximum = 0.0f;
-#pragma unroll
-        for (unsigned int j = 0u; j < 8u; ++j) {
-            v[j] = Act::load(Act::store(v[j]));
-            maximum = packets::peak_with(maximum, v[j]);
-        }
-        maximum = packets::peak_with(maximum, __shfl_xor_sync(0xffffffffu, maximum, 1));
-        maximum = packets::peak_with(maximum, __shfl_xor_sync(0xffffffffu, maximum, 2));
-        if constexpr (GROUP64)
-            maximum = packets::peak_with(maximum, __shfl_xor_sync(0xffffffffu, maximum, 4));
-        const float d = packets::int8_scale_of(maximum);
-        int sum8 = 0;
-        projection::u32 w0 = 0u, w1 = 0u;
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const int c0 = packets::int8_code_of(v[j], d);
-            const int c1 = packets::int8_code_of(v[j + 4], d);
-            sum8 += c0 + c1;
-            w0 |= (static_cast<projection::u32>(c0) & 0xFFu) << (8 * j);
-            w1 |= (static_cast<projection::u32>(c1) & 0xFFu) << (8 * j);
-        }
-        int total = sum8;
-        total += __shfl_xor_sync(0xffffffffu, total, 1);
-        total += __shfl_xor_sync(0xffffffffu, total, 2);
-        const projection::u64 g_idx = fb * 8ull + static_cast<projection::u64>(q);
-        projection::u32 *dst =
-            reinterpret_cast<projection::u32 *>(codes_out + static_cast<projection::u64>(local_row) * F + g_idx * 32ull);
-        if constexpr (ENTRIES) {
-            dst[t] = w0;
-            dst[4u + t] = w1;
-        } else {
-            const projection::u32 a0 = __shfl_sync(0xffffffffu, w0, q_base + 0u);
-            const projection::u32 a1 = __shfl_sync(0xffffffffu, w1, q_base + 0u);
-            const projection::u32 b0 = __shfl_sync(0xffffffffu, w0, q_base + 1u);
-            const projection::u32 b1 = __shfl_sync(0xffffffffu, w1, q_base + 1u);
-            const projection::u32 c0 = __shfl_sync(0xffffffffu, w0, q_base + 2u);
-            const projection::u32 c1 = __shfl_sync(0xffffffffu, w1, q_base + 2u);
-            const projection::u32 d0 = __shfl_sync(0xffffffffu, w0, q_base + 3u);
-            const projection::u32 d1 = __shfl_sync(0xffffffffu, w1, q_base + 3u);
-            const projection::u32 sh = 16u * (t & 1u);
-            const projection::u32 x0 = (t & 2u) ? a1 : a0;
-            const projection::u32 y0 = (t & 2u) ? b1 : b0;
-            const projection::u32 x1 = (t & 2u) ? c1 : c0;
-            const projection::u32 y1 = (t & 2u) ? d1 : d0;
-            dst[t] = ((x0 >> sh) & 0xFFFFu) | (((y0 >> sh) & 0xFFFFu) << 16);
-            dst[4u + t] = ((x1 >> sh) & 0xFFFFu) | (((y1 >> sh) & 0xFFFFu) << 16);
-        }
-        if (t == 0u)
-            groups_out[static_cast<projection::u64>(local_row) * (F / 32ull) + g_idx] =
-                make_float2(d, d * static_cast<float>(total));
-    }
-}
-
 // Each live product row as the down GEMM's operands: its s8 row and groups
 // (INT8, 8 rows per 256-thread block, 1 warp/row; fused with RHT256 when
 // `SEISMIC_STATIC_RHT != 0`), or its NVFP4 operands in place (1 block per row).
@@ -366,13 +288,17 @@ __device__ __forceinline__ void rht_quantize_row_s8_warp(const projection::u8 *r
                 EXPERT_SLOT(ROUTED_BLOCK_EXPERT(block)) == -1)                                             \
                 return;                                                                                    \
             if constexpr (SEISMIC_STATIC_RHT != 0) {                                                       \
-                rht_quantize_row_s8_warp<DOWN_ENTRIES, DOWN_GROUP64>(                                      \
+                const unsigned long long rht_seed = static_cast<unsigned long long>(SEISMIC_PARAM_RHT_SEED); \
+                const unsigned int rht_layer = static_cast<unsigned int>(SEISMIC_PARAM_RHT_LAYER);         \
+                routed::rht_quantize_row_s8_warp<Act, DOWN_ENTRIES, DOWN_GROUP64>(                         \
                     ROUTED_RHT_PRODUCT_PTR + local_row * SEISMIC_DIM_F * Act::bytes,                       \
                     (projection::u32)local_row, SEISMIC_DIM_F,                                             \
-                    static_cast<unsigned long long>(SEISMIC_PARAM_RHT_SEED),                               \
-                    static_cast<unsigned int>(SEISMIC_PARAM_RHT_LAYER),                                    \
                     SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PRODUCT_CODES),                                     \
-                    reinterpret_cast<float2 *>(SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PRODUCT_GROUPS)));       \
+                    reinterpret_cast<float2 *>(SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PRODUCT_GROUPS)),        \
+                    [=](float (&v)[8], projection::u64 fb, unsigned int wlane) {                           \
+                        rht::fwht_256_warp(v, rht_seed, rht_layer, 1u, static_cast<unsigned int>(fb),      \
+                                           wlane);                                                         \
+                    });                                                                                    \
             } else {                                                                                       \
                 projection::stage_row_s8_warp<DOWN_ENTRIES, DOWN_GROUP64>(                                 \
                     projection::Plain<Act, projection::AllRows>{                                           \
@@ -447,13 +373,19 @@ __device__ void routed_experts_quantize3_block(SEISMIC_KERNEL_PARAMS) {
         const projection::u64 block = b_start + local_block;                                               \
         if (used_blocks <= 0 || block >= b_end || block >= static_cast<projection::u64>(used_blocks))      \
             return;                                                                                        \
-        const projection::u64 tile_row = blockIdx.z;                                                       \
+        const projection::u64 f_blks = SEISMIC_DIM_F / 256ull;                                             \
+        const unsigned int lane = threadIdx.x & 31u;                                                       \
+        const projection::u64 wid =                                                                        \
+            static_cast<projection::u64>(blockIdx.x) * static_cast<projection::u64>(blockDim.x >> 5u) +    \
+            static_cast<projection::u64>(threadIdx.x >> 5u);                                               \
+        const projection::u64 tile_row = wid / f_blks;                                                     \
+        const projection::u64 f_block = wid % f_blks;                                                      \
+        if (tile_row >= SEISMIC_DIM_T)                                                                     \
+            return;                                                                                        \
         if (ROUTED_BLOCK_ORDER(block)[tile_row * SEISMIC_ORDER_STRIDE_1] < 0 ||                            \
             EXPERT_SLOT(ROUTED_BLOCK_EXPERT(block)) == -1)                                                 \
             return;                                                                                        \
         const projection::u64 local_row = local_block * SEISMIC_DIM_T + tile_row;                          \
-        const projection::u64 f_block = blockIdx.x;                                                        \
-        const unsigned int lane = threadIdx.x;                                                             \
         const projection::u64 col = f_block * 256ull + static_cast<projection::u64>(lane) * 8ull;          \
         projection::u8 *base_product =                                                                     \
             GROUPED_S8 ? ROUTED_RHT_PRODUCT_PTR : SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PRODUCT);             \

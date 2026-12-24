@@ -2735,7 +2735,10 @@ fn stream_mix_down_and_up_fused_rht_and_scale_parity() {
             for device in devices() {
                 let charges = seismic::Charges::tally(&device);
                 let down_entry = Case::down_entry();
-                let down_spec = without_f16_operand(default_spec(&device, &down_entry, &statics));
+                let mut down_spec = without_f16_operand(default_spec(&device, &down_entry, &statics));
+                if down_spec.param("INT8").is_some() {
+                    down_spec = down_spec.with_param("INT8", 0);
+                }
                 let mixed = down_entry
                     .prepare(&device, &down_spec)
                     .unwrap()
@@ -2759,7 +2762,10 @@ fn stream_mix_down_and_up_fused_rht_and_scale_parity() {
                 assert_close(&format!("{label} down inv"), &read(&mixed.r2, DType::F32), &down_ref[2], 0.0, 1e-5);
 
                 let up_entry = Case::up_entry();
-                let up_spec = without_f16_operand(default_spec(&device, &up_entry, &statics));
+                let mut up_spec = without_f16_operand(default_spec(&device, &up_entry, &statics));
+                if up_spec.param("INT8").is_some() {
+                    up_spec = up_spec.with_param("INT8", 0);
+                }
                 let gated = up_entry
                     .prepare(&device, &up_spec)
                     .unwrap()

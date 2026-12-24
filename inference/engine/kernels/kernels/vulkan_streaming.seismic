@@ -152,6 +152,12 @@ native routed_output_project for vulkan from "vulkan/routed_output_project.comp"
     records (expert_down, tier_down)
     where (RHT == 0 or operands(EDW) == 0) and (SRHT == 0 or operands(SDW) == 0)
     project routed summed (expert_down) shared (shared_down)
+    scratch rht_expert_operands bytes (M * K * F * 2) when RHT != 0
+    scratch rht_shared_operands bytes (M * S * 2) when SRHT != 0
+    launch routed_output_project_rht_stage before summed when RHT != 0 or SRHT != 0:
+        staging
+        threadgroups (ceil_div(min(1, RHT) * M * K * (F / 256) + min(1, SRHT) * M * (S / 256), 8), 1, 1)
+        threads_per_threadgroup (256, 1, 1)
 
 # Vulkan: `routed_output`'s combine launch (`lib/routed/output_sum.glsl`),
 # four channels per invocation, its workgroup's invocation 0 reading the CPU's

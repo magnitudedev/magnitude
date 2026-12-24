@@ -288,6 +288,22 @@ void projection_gemm_store_a() {
 void projection_gemm_load_b_of(const int kind, projection_weights w, uint first, const uint item_begin,
     const uint item_end, uint rows, uint k0, uint k) {
     const uint p0 = k0 / 32u;
+#if PACKETS_ANY_TRELLIS
+#define PROJECTION_GEMM_LOAD_PKT(KIND, W, ROW, P, DST) \
+    do { \
+        if (PACKETS_IS_TRELLIS(KIND)) { \
+            PACKETS_LOAD_TRELLIS_INLINE(KIND, projection_weights_row(W, ROW), (W).geometry, \
+                (W).packet_first + (P), false, false, DST); \
+        } else { \
+            (DST) = projection_packet(KIND, W, ROW, P); \
+        } \
+    } while (false)
+#else
+#define PROJECTION_GEMM_LOAD_PKT(KIND, W, ROW, P, DST) \
+    do { \
+        (DST) = projection_packet(KIND, W, ROW, P); \
+    } while (false)
+#endif
 #define PROJECTION_GEMM_LOAD_B_AT(J) \
     { \
         const uint item = SEISMIC_THREAD + (J) * PROJECTION_GEMM_THREADS; \
@@ -302,7 +318,7 @@ void projection_gemm_load_b_of(const int kind, projection_weights w, uint first,
             const uint mask = 1u << (J); \
             if (valid) { \
                 projection_gemm_w_valid |= mask; \
-                projection_gemm_w[(J)] = projection_packet(kind, w, min(first + row_local, rows - 1u), p); \
+                PROJECTION_GEMM_LOAD_PKT(kind, w, min(first + row_local, rows - 1u), p, projection_gemm_w[(J)]); \
             } else { \
                 projection_gemm_w_valid &= ~mask; \
             } \
@@ -310,6 +326,7 @@ void projection_gemm_load_b_of(const int kind, projection_weights w, uint first,
     }
     PROJECTION_GEMM_FOR_B(PROJECTION_GEMM_LOAD_B_AT);
 #undef PROJECTION_GEMM_LOAD_B_AT
+#undef PROJECTION_GEMM_LOAD_PKT
 }
 
 // Decode the staged whole packets for tile items [item_begin, item_end) into
@@ -317,6 +334,37 @@ void projection_gemm_load_b_of(const int kind, projection_weights w, uint first,
 // (all 32 weights = 4 uvec4s decoded once per packet).
 void projection_gemm_store_b_of(const int kind, const uint item_begin, const uint item_end, uint tile_row0,
     uint spacing, uint b_word) {
+#if PACKETS_ANY_TRELLIS
+#define PROJECTION_GEMM_STORE_PKT(KIND, PKT, AT) \
+    do { \
+        if (PACKETS_IS_TRELLIS(KIND)) { \
+            [[unroll]] for (uint s = 0u; s < 4u; ++s) { \
+                vec4 even; \
+                vec4 odd; \
+                PACKETS_TRELLIS_CODES_INLINE(KIND, PKT, s, even, odd); \
+                PROJECTION_SH_UVEC4_STORE((AT) + s, \
+                    element_pack8(ELEMENT_F16, even * (PKT).scale0, odd * (PKT).scale0)); \
+            } \
+        } else { \
+            [[unroll]] for (uint s = 0u; s < 4u; ++s) { \
+                vec4 even; \
+                vec4 odd; \
+                packets_values(KIND, PKT, s, even, odd); \
+                PROJECTION_SH_UVEC4_STORE((AT) + s, element_pack8(ELEMENT_F16, even, odd)); \
+            } \
+        } \
+    } while (false)
+#else
+#define PROJECTION_GEMM_STORE_PKT(KIND, PKT, AT) \
+    do { \
+        [[unroll]] for (uint s = 0u; s < 4u; ++s) { \
+            vec4 even; \
+            vec4 odd; \
+            packets_values(KIND, PKT, s, even, odd); \
+            PROJECTION_SH_UVEC4_STORE((AT) + s, element_pack8(ELEMENT_F16, even, odd)); \
+        } \
+    } while (false)
+#endif
 #define PROJECTION_GEMM_STORE_B_AT(J) \
     { \
         const uint item = SEISMIC_THREAD + (J) * PROJECTION_GEMM_THREADS; \
@@ -328,12 +376,7 @@ void projection_gemm_store_b_of(const int kind, const uint item_begin, const uin
             const uint row_local = block16 * 16u + (in_block % 16u); \
             const uint at = b_word + (tile_row0 + row_local * spacing) * (PROJECTION_GEMM_LDA / 8u) + pkt_local * 4u; \
             if ((projection_gemm_w_valid & (1u << (J))) != 0u) { \
-                [[unroll]] for (uint s = 0u; s < 4u; ++s) { \
-                    vec4 even; \
-                    vec4 odd; \
-                    packets_values(kind, projection_gemm_w[(J)], s, even, odd); \
-                    PROJECTION_SH_UVEC4_STORE(at + s, element_pack8(ELEMENT_F16, even, odd)); \
-                } \
+                PROJECTION_GEMM_STORE_PKT(kind, projection_gemm_w[(J)], at); \
             } else { \
                 [[unroll]] for (uint s = 0u; s < 4u; ++s) \
                     PROJECTION_SH_UVEC4_STORE(at + s, uvec4(0u)); \
@@ -342,6 +385,7 @@ void projection_gemm_store_b_of(const int kind, const uint item_begin, const uin
     }
     PROJECTION_GEMM_FOR_B(PROJECTION_GEMM_STORE_B_AT);
 #undef PROJECTION_GEMM_STORE_B_AT
+#undef PROJECTION_GEMM_STORE_PKT
 }
 #undef PROJECTION_GEMM_FOR_B
 
