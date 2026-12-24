@@ -349,8 +349,10 @@ __global__ void routed_combine_rht_product(SEISMIC_KERNEL_PARAMS) {
         for (int j = 0; j < 8; ++j)
             v[j] = src.at(base + (projection::u64)j);
         rht::fwht_256_warp_mode<SEISMIC_STATIC_SRHTD>(v, lane);
-        dst.template put_span<4>(base, v);
-        dst.template put_span<4>(base + 4ull, v + 4);
+        const float lo[4] = {v[0], v[1], v[2], v[3]};
+        const float hi[4] = {v[4], v[5], v[6], v[7]};
+        dst.template put_span<4>(base, lo);
+        dst.template put_span<4>(base + 4ull, hi);
     }
 }
 #endif

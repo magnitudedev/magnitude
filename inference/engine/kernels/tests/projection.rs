@@ -139,6 +139,9 @@ impl Repr {
     const fn gguf(encoding: Encoding) -> Repr {
         Repr::Gguf(Format::rounded(encoding))
     }
+    const fn is_elastic(self) -> bool {
+        matches!(self, Repr::Gguf(format) if format.encoding.is_elastic())
+    }
     /// The weight of `format`: host-built where a host builder writes its
     /// storage, else imported.
     fn of(format: Format) -> Repr {
@@ -813,6 +816,15 @@ fn mappings_for(device: &Device, mappings: &[Mapping]) -> Vec<Mapping> {
         .collect()
 }
 
+/// [`mappings_for`] filtering out Vulkan `ROWS == 4` for Elastic trellis weights
+/// (`el4p*`/`el6`/`el8`), which `dense.seismic` rejects (`axis(W, CODES) == 8`).
+fn mappings_for_repr(device: &Device, mappings: &[Mapping], repr: Repr) -> Vec<Mapping> {
+    mappings_for(device, mappings)
+        .into_iter()
+        .filter(|m| !(device.backend() == BackendName::Vulkan && repr.is_elastic() && m.rows == 4))
+        .collect()
+}
+
 /// The static dimensions of an entry on `device`: CPU implementations have
 /// none.
 fn statics_on(device: &Device, statics: &[(&str, usize)]) -> NativeSpecialization {
@@ -1447,12 +1459,13 @@ fn cuda_projecting_entries_check_to_their_projections_launches() {
     /// The paired and segmented variants do not split.
     const WHOLE: [&str; 5] = ["stage", "gemv", "gemv16", "gemm_small", "gemm"];
     const SINGLE: [&str; 6] = ["stage", "gemv", "gemv16", "gemm_small", "gemm", "finalize"];
+    const SINGLE_RHT: [&str; 7] = ["stage", "rht_stage", "gemv", "gemv16", "gemm_small", "gemm", "finalize"];
     let module = crate::common::kernels();
     let cases: [(&str, &[&str]); 10] = [
         ("dense_expand", &WHOLE),
         ("dense_output", &SINGLE),
         ("dense_up", &SINGLE),
-        ("attention_output", &SINGLE),
+        ("attention_output", &SINGLE_RHT),
         ("project_rows", &SINGLE),
         ("readout_head_rows", &SINGLE),
         ("per_layer_gate", &SINGLE),
@@ -5154,7 +5167,7 @@ fn dense_output_matches_its_portable_body_and_the_host_reference_on(device: &Dev
             ],
         );
         let oracle = result(&outcome, 0);
-        for mapping in mappings_for(device, &MAPPINGS) {
+        for mapping in mappings_for_repr(device, &MAPPINGS, repr) {
             let (_, bound) = dense_output_reference(device.backend(), act, &down, &residual, &product, &out_rows);
             let native = dense_output_native(
                 &device, act, &down, &residual, rows, &product, &out_rows, mapping,
@@ -5179,7 +5192,7 @@ fn dense_output_matches_its_portable_body_and_the_host_reference_on(device: &Dev
         let product = (0..rows * f)
             .map(|_| act.round(rng.symmetric()))
             .collect::<Vec<_>>();
-        for mapping in mappings_for(device, &MAPPINGS) {
+        for mapping in mappings_for_repr(device, &MAPPINGS, repr) {
             let (expected, bound) = dense_output_reference(
                 device.backend(), act, &down, &residual, &product, &out_rows,
             );

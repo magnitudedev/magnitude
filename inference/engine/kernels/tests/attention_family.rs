@@ -1885,7 +1885,7 @@ fn check_cpu_decode_to_output_fusion(
             |name| match name {
                 "Q" => heads as u64,
                 "W" => w as u64,
-                "OS" => 0,
+                "OS" | "RHT" => 0,
                 _ => panic!("unexpected static {name}"),
             },
             &[("INT8", int8)],
