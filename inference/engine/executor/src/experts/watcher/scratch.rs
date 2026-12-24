@@ -1591,9 +1591,17 @@ impl Scratch {
         )
     }
 
-    /// Snapshot of `published[layer]`, `SCRATCH_ASK` request words for the
-    /// serving group's steps, and `POLICY_WHOLE` across active tiers (plus the
-    /// immediately preceding layer, if any) for `SIGUSR1` / watchdog reports.
+    /// Whether the active prompt group is currently mid-group under a compact
+    /// partial lease (preserving unleased `Host::Kept` records inside `0..lent`
+    /// once at least one tier is open, so earlier steps `< serving.group.first()`
+    /// are never starved of refill slots).
+    pub(super) fn has_compact_lease(&self) -> bool {
+        self.conveyor.serving.is_some() && self.compact_scratch && !self.tiers.is_empty()
+    }
+
+    /// Snapshot of `published[layer]`, `SCRATCH_ASK` request words, per-layer
+    /// `ROUND_LANE` request/answer counts, and `POLICY_WHOLE` across active
+    /// tiers (plus adjacent layers) for `SIGUSR1` / watchdog reports.
     pub(super) fn describe_tables(&self, core: &Core) -> String {
         let Some(serving) = self.conveyor.serving else {
             return String::from("scratch tables []");
@@ -1624,9 +1632,27 @@ impl Scratch {
                     .filter(|seq| !asks.contains(seq))
                     .map(|seq| (seq, l.scratch.request_of(seq, constants::SCRATCH_ASK)))
                     .collect();
+                let shape = l.scratch.table();
+                let slots = shape.slots();
+                let lanes = shape.lanes();
+                let (mut round_req, mut round_ans) = (0u64, 0u64);
+                if slots > 0 {
+                    for seq in first..=last {
+                        let slot = seq % slots;
+                        for lane in constants::ROUND_LANE(0)..lanes {
+                            let (req, ans) = l.scratch.held(slot, lane);
+                            if req == seq {
+                                round_req += 1;
+                            }
+                            if (ans & !crate::experts::exchange::FAILED) == seq {
+                                round_ans += 1;
+                            }
+                        }
+                    }
+                }
                 let whole = l.policy.load(constants::POLICY_WHOLE as usize);
                 Some(format!(
-                    "layer {layer}: pub={}, asks={asks:?}, missing_req={missing:?}, whole={whole}",
+                    "layer {layer}: pub={}, asks={asks:?}, missing_req={missing:?}, rounds={round_req}/{round_ans}, whole={whole}",
                     self.published[layer]
                 ))
             })
@@ -3172,7 +3198,10 @@ impl Scratch {
         if lease_cap == 0 {
             return None;
         }
-        let group_first = self.conveyor.serving.map(|serving| serving.group.first());
+        let group_bounds = self
+            .conveyor
+            .serving
+            .map(|serving| (serving.group.first(), serving.group.last()));
         let mut stack_missing = vec![0usize; core.stack_visits.len()];
         let mut max_missing = 0usize;
         let mut max_lw = 0usize;
@@ -3182,7 +3211,9 @@ impl Scratch {
             max_lw = max_lw.max(layer.layer_window);
             for expert in 0..layer.experts {
                 let kept_for_group = matches!(core.directory.located(stack, expert), crate::experts::host_records::Located::Kept(_))
-                    && group_first.is_none_or(|step| mapped_hit(core, rep, expert, step));
+                    && group_bounds.is_none_or(|(first, last)| {
+                        mapped_hit(core, rep, expert, first) && mapped_hit(core, rep, expert, last)
+                    });
                 if !kept_for_group {
                     stack_missing[stack] += 1;
                 }
@@ -3222,7 +3253,10 @@ impl Scratch {
             for r in pending {
                 inspected.insert(r);
                 if let Some((stack, expert)) = core.directory.host_kept_at(lender, r) {
-                    if group_first.is_some_and(|step| !mapped_hit(core, core.stack_rep(stack), expert, step)) {
+                    if group_bounds.is_some_and(|(first, last)| {
+                        let rep = core.stack_rep(stack);
+                        !mapped_hit(core, rep, expert, first) || !mapped_hit(core, rep, expert, last)
+                    }) {
                         continue;
                     }
                     stack_missing[stack] += 1;
@@ -4471,14 +4505,14 @@ impl Scratch {
                 // `Record::Held` victims, but must still honor live transport
                 // reader pins and quarantines (`can_reuse`). When a partial
                 // `Placer::Bank` lease left `Host::Kept` residents inside the
-                // permanently lent core `0..seeded_from`, restrict seeding to
+                // lent range `0..host_lent`, restrict seeding to
                 // `SeedMode::FreeOnly` so earlier layers cannot evict a later
                 // layer's resident expert and force mid-group `claim_scratch`
-                // to steal a core record still readable by live group steps.
+                // to steal a lent record still readable by live group steps.
                 let seed_mode = if core.extents.placer == crate::planning::Placer::Bank
                     && self.lease_records.as_ref().is_some_and(|leased| {
-                        let core_cap = core.directory.host_seeded_from(lender);
-                        (0..core_cap).any(|r| {
+                        let lent = core.directory.host_lent(lender);
+                        (0..lent).any(|r| {
                             leased.binary_search(&r).is_err()
                                 && core.directory.host_kept_at(lender, r).is_some()
                         })
@@ -4793,6 +4827,7 @@ impl Scratch {
                 fail(core, shared, sequence, reason);
             }
             None => {
+                self.tiers[index].served_windows += 1;
                 if window == 0 {
                     for &(expert, _) in &hits {
                         core.layers[layer].windows[0].store(expert, -2);
