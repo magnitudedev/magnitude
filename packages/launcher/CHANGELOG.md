@@ -1,5 +1,23 @@
 # @magnitudedev/cli
 
+## 0.3.52
+
+### Patch Changes
+
+- [`68d9490`](https://github.com/magnitudedev/magnitude/commit/68d94909c392a203aaa59143a6975faf61985d66) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Support quantized Elastic `DFlash2` drafters, zero-VRAM progressive coarse draft readout, accelerated Elastic Trellis kernels across CUDA/Metal/Vulkan/CPU, Elastic quant UI/recommendation labels, and automatic local discovery of sibling-directory shared shards (`ngram/`) and parent-root vision projectors (`mmproj`).
+
+- [`981173d`](https://github.com/magnitudedev/magnitude/commit/981173dcd2a89fc7d6c4723b0640b2632fb02bd1) Thanks [@anerli](https://github.com/anerli)! - Add native Magnitude Elastic (`EQ1`–`EQ6`, `EQ8`) quantization and fused `RHT256` input-basis rotation across CUDA, Metal, Vulkan, and CPU.
+
+- [`68d9490`](https://github.com/magnitudedev/magnitude/commit/68d94909c392a203aaa59143a6975faf61985d66) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Unify Linux Automatic host-tier 8 GiB OS memory reserve, swap-enabled `oom_floor`, and PSI memory-pressure retreat without double-counting `--ram-reserve` ([#822](https://github.com/magnitudedev/magnitude/issues/822)).
+
+- [`68d9490`](https://github.com/magnitudedev/magnitude/commit/68d94909c392a203aaa59143a6975faf61985d66) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Flush Metal command buffers after `Fill(L)`, harden `Placer::Bank` compact leases, and fix `served_windows` diagnostics on Apple Silicon ([#807](https://github.com/magnitudedev/magnitude/issues/807), [#847](https://github.com/magnitudedev/magnitude/issues/847)).
+
+- [`68d9490`](https://github.com/magnitudedev/magnitude/commit/68d94909c392a203aaa59143a6975faf61985d66) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Prevent PLD switch-cost poisoning and draft-cost inflation, isolate CPU tuning/serving from background assessments, and fix CPU `GatedDeltaNet` native-graph planning for Qwen3.5/3.6 MoE models.
+
+- [`68d9490`](https://github.com/magnitudedev/magnitude/commit/68d94909c392a203aaa59143a6975faf61985d66) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Add Vulkan `denorm_preserve_32` and `wide_accumulators` driver probes, eliminate Adreno dynamic `vec4`/`ldexp` hazards, add Intel ANV watchdog/k2 staging, and shrink AMD RADV/ANV/Adreno routed projection SPIR-V modules by 50x to eliminate multi-minute cold shader compile stalls ([#757](https://github.com/magnitudedev/magnitude/issues/757), [#749](https://github.com/magnitudedev/magnitude/issues/749), [#717](https://github.com/magnitudedev/magnitude/issues/717), [#688](https://github.com/magnitudedev/magnitude/issues/688), [#693](https://github.com/magnitudedev/magnitude/issues/693), [#724](https://github.com/magnitudedev/magnitude/issues/724), [#356](https://github.com/magnitudedev/magnitude/issues/356)).
+
+- [`68d9490`](https://github.com/magnitudedev/magnitude/commit/68d94909c392a203aaa59143a6975faf61985d66) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix Windows 11 `?:\pagefile.sys` memory parsing, partition WDDM multi-rank shared host aperture across GPUs, and preserve custom GPU selection in Settings ([#568](https://github.com/magnitudedev/magnitude/issues/568), [#714](https://github.com/magnitudedev/magnitude/issues/714), [#854](https://github.com/magnitudedev/magnitude/issues/854)).
+
 ## 0.3.51
 
 ### Patch Changes
