@@ -751,7 +751,7 @@ fn scan_folder(
         root,
         root,
         LinkedFiles::Anywhere,
-        ProjectorScope::SameDirectory,
+        ProjectorScope::Folder(root),
         cache,
         architectures,
         &BTreeMap::new(),
@@ -799,47 +799,58 @@ fn scan_folder_file(
             {
                 named
             } else {
-                let mut folder_files = Vec::new();
-                if let Ok(entries) = read_dir_sorted(folder) {
-                    for entry in entries {
-                        let path = entry.path();
-                        if !entry.file_name().to_string_lossy().starts_with('.')
-                            && path.is_file()
-                            && !is_partial_download(&path)
-                            && path
-                                .extension()
-                                .and_then(|ext| ext.to_str())
-                                .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
-                        {
-                            folder_files.push(crate::candidate_files::CandidateGguf {
-                                path,
-                                size_bytes: 0,
-                            });
+                let mut folder_files = direct_gguf_candidates(folder);
+                let resolved = crate::candidate_files::resolve_local_split_groups(
+                    Path::new(""),
+                    &folder_files,
+                )
+                .into_iter()
+                .find(|group| group.primary().path == file)
+                .or_else(|| {
+                    let parent_dir = folder.parent()?;
+                    if parent_dir.is_absolute() && parent_dir.parent().is_none() {
+                        return None;
+                    }
+                    // Scan `folder.parent()` and its direct 1-level child directories for stray
+                    // later shards (`split.no > 0`) so registering `.../EQ4/shard1.gguf` finds
+                    // shared shards in `../` or `../ngram/`.
+                    let mut extra_dirs = vec![parent_dir.to_path_buf()];
+                    if let Ok(entries) = read_dir_sorted(parent_dir) {
+                        for entry in entries {
+                            let path = entry.path();
+                            if path != folder
+                                && !is_ignored_dir_name(&entry.file_name())
+                                && path.is_dir()
+                            {
+                                extra_dirs.push(path);
+                            }
                         }
                     }
-                }
-                let partitioned = crate::candidate_files::partition_ggufs(&folder_files);
-                let mut split_headers = std::collections::BTreeMap::new();
-                for candidate in &partitioned.unstemmed {
-                    let split = crate::candidate_files::local_directory(&candidate.path)
-                        .ok()
-                        .and_then(|directory| crate::candidate_files::SplitMetadata::of(&directory));
-                    split_headers.insert(candidate.path.clone(), split);
-                }
-                for incomplete in &partitioned.incomplete_splits {
-                    if let Some(probe) = incomplete.probe_shard() {
-                        let split = crate::candidate_files::local_directory(&probe.path)
-                            .ok()
-                            .and_then(|directory| {
-                                crate::candidate_files::SplitMetadata::of(&directory)
-                            });
-                        split_headers.insert(probe.path.clone(), split);
+                    for dir in extra_dirs {
+                        for candidate in direct_gguf_candidates(&dir) {
+                            if crate::candidate_files::split_shard(&candidate.path).is_some() {
+                                continue;
+                            }
+                            let is_later_shard =
+                                crate::candidate_files::local_directory(&candidate.path)
+                                    .ok()
+                                    .and_then(|directory| {
+                                        crate::candidate_files::SplitMetadata::of(&directory)
+                                    })
+                                    .is_some_and(|meta| meta.index > 0);
+                            if is_later_shard {
+                                folder_files.push(candidate);
+                            }
+                        }
                     }
-                }
-                match crate::candidate_files::resolve_split_groups(partitioned, &split_headers)
+                    crate::candidate_files::resolve_local_split_groups(
+                        Path::new(""),
+                        &folder_files,
+                    )
                     .into_iter()
                     .find(|group| group.primary().path == file)
-                {
+                });
+                match resolved {
                     Some(group) => group.files.into_iter().map(|candidate| candidate.path).collect(),
                     None => return Ok(()),
                 }
@@ -853,10 +864,40 @@ fn scan_folder_file(
     {
         return Ok(());
     }
-    let model = ModelGroup {
-        paths,
-        projector: None,
+    let role = inspect_cached(cache, file).map(|inspection| inspection.role(architectures));
+    let projector = match role {
+        Some(crate::gguf::GgufRole::Model { .. }) => {
+            let same_dir = folder_projectors(folder, cache, architectures);
+            if !same_dir.is_empty() {
+                (same_dir.len() == 1).then(|| same_dir[0].clone())
+            } else if let Some(repo_dir) =
+                crate::candidate_files::folder_model_repo_root(file, &paths)
+            {
+                let parent_dir = folder_projectors(repo_dir, cache, architectures);
+                (parent_dir.len() == 1).then(|| parent_dir[0].clone())
+            } else {
+                None
+            }
+        }
+        _ => None,
     };
+    let model_root = if paths
+        .iter()
+        .chain(projector.iter())
+        .all(|path| path.starts_with(folder))
+    {
+        folder
+    } else {
+        folder.parent().unwrap_or(folder)
+    };
+    let model = ModelGroup { paths, projector };
+    push_group(
+        model_root,
+        "folder",
+        ExternalOrigin::Folder,
+        &model,
+        &mut output.candidates,
+    )?;
     let beside = folder_drafters(folder, cache, architectures)
         .into_iter()
         .filter(|path| path != file)
@@ -864,7 +905,7 @@ fn scan_folder_file(
             paths: vec![path],
             projector: None,
         });
-    for group in std::iter::once(model).chain(beside) {
+    for group in beside {
         push_group(
             folder,
             "folder",
@@ -901,6 +942,46 @@ pub(crate) fn scan_attached_drafters(
             );
         }
     }
+}
+
+fn direct_gguf_candidates(folder: &Path) -> Vec<crate::candidate_files::CandidateGguf> {
+    let Ok(entries) = read_dir_sorted(folder) else {
+        return Vec::new();
+    };
+    entries
+        .into_iter()
+        .filter(|entry| !entry.file_name().to_string_lossy().starts_with('.'))
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.is_file()
+                && !is_partial_download(path)
+                && path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
+        })
+        .map(|path| crate::candidate_files::CandidateGguf {
+            path,
+            size_bytes: 0,
+        })
+        .collect()
+}
+
+fn folder_projectors(
+    folder: &Path,
+    cache: &ModelCache,
+    architectures: &RecognizedArchitectures,
+) -> Vec<PathBuf> {
+    direct_gguf_candidates(folder)
+        .into_iter()
+        .map(|candidate| candidate.path)
+        .filter(|path| crate::candidate_files::split_shard(path).is_none())
+        .filter(|path| {
+            inspect_cached(cache, path).is_some_and(|inspection| {
+                inspection.role(architectures) == crate::gguf::GgufRole::Projector
+            })
+        })
+        .collect()
 }
 
 /// The drafters "in this folder" for a model listed by its file in `folder`: its own single-file
@@ -1653,6 +1734,159 @@ mod tests {
                     Some(PathBuf::from("vlm/mmproj-vlm.gguf"))
                 ),
             ])
+        );
+    }
+
+    #[test]
+    fn folder_scan_matches_sibling_ngram_shard_and_parent_repo_root_projector() {
+        use crate::test_gguf::Meta;
+
+        let temporary = tempfile::tempdir().unwrap();
+        let cache = ModelCache::new(&temporary.path().join("cache")).unwrap();
+        let root = temporary.path().join("Qwen4-35B-A3B-Magnitude");
+        let write_split = |rel: &str, name: &str, split_no: u32, tensors_count: u32| {
+            crate::test_gguf::write_gguf(
+                &root.join(rel),
+                &[
+                    ("general.architecture", Meta::Str("qwen4exp")),
+                    ("general.name", Meta::Str(name)),
+                    ("split.no", Meta::U32(split_no)),
+                    ("split.count", Meta::U32(2)),
+                    ("split.tensors.count", Meta::U32(tensors_count)),
+                ],
+                &["token_embd.weight", "blk.0.attn_q.weight"],
+            );
+        };
+        write_split("EQ1/Qwen4-35B-A3B-EQ1-00001-of-00002.gguf", "qwen4-eq1", 0, 1962);
+        write_split("EQ4/Qwen4-35B-A3B-EQ4-00001-of-00002.gguf", "qwen4-eq4", 0, 1962);
+        write_split("ngram/Qwen4-35B-A3B-ngram-IQ4_NL.gguf", "qwen4-ngram", 1, 1962);
+        crate::test_gguf::write_projector(&root.join("mmproj-BF16.gguf"), "qwen4-mmproj");
+
+        let found = scan(ModelRootKind::Folder, &root, &cache);
+        let discovered = found
+            .candidates
+            .iter()
+            .map(|DiscoveryCandidate::Artifact(artifact)| {
+                let shards = artifact
+                    .location
+                    .components()
+                    .iter()
+                    .filter(|c| c.role == ComponentRole::Shard)
+                    .map(|c| c.path.clone())
+                    .collect::<Vec<_>>();
+                let projector = artifact
+                    .location
+                    .components()
+                    .iter()
+                    .find(|c| c.role == ComponentRole::Projector)
+                    .map(|c| c.path.clone());
+                (
+                    artifact.primary.strip_prefix(&root).unwrap().to_path_buf(),
+                    (shards, projector),
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+
+        assert_eq!(
+            discovered,
+            BTreeMap::from([
+                (
+                    PathBuf::from("EQ1/Qwen4-35B-A3B-EQ1-00001-of-00002.gguf"),
+                    (
+                        vec![
+                            PathBuf::from("EQ1/Qwen4-35B-A3B-EQ1-00001-of-00002.gguf"),
+                            PathBuf::from("ngram/Qwen4-35B-A3B-ngram-IQ4_NL.gguf"),
+                        ],
+                        Some(PathBuf::from("mmproj-BF16.gguf")),
+                    ),
+                ),
+                (
+                    PathBuf::from("EQ4/Qwen4-35B-A3B-EQ4-00001-of-00002.gguf"),
+                    (
+                        vec![
+                            PathBuf::from("EQ4/Qwen4-35B-A3B-EQ4-00001-of-00002.gguf"),
+                            PathBuf::from("ngram/Qwen4-35B-A3B-ngram-IQ4_NL.gguf"),
+                        ],
+                        Some(PathBuf::from("mmproj-BF16.gguf")),
+                    ),
+                ),
+            ])
+        );
+    }
+
+    #[test]
+    fn single_file_folder_root_finds_sibling_ngram_shard_and_parent_root_projector() {
+        use crate::test_gguf::Meta;
+
+        let temporary = tempfile::tempdir().unwrap();
+        let cache = ModelCache::new(&temporary.path().join("cache")).unwrap();
+        let repo = temporary.path().join("Qwen4-35B-A3B-Magnitude");
+        let eq4 = repo.join("EQ4/Qwen4-35B-A3B-EQ4-00001-of-00002.gguf");
+        let ngram = repo.join("ngram/Qwen4-35B-A3B-ngram-IQ4_NL.gguf");
+        crate::test_gguf::write_gguf(
+            &eq4,
+            &[
+                ("general.architecture", Meta::Str("qwen4exp")),
+                ("general.name", Meta::Str("qwen4-eq4")),
+                ("split.no", Meta::U32(0)),
+                ("split.count", Meta::U32(2)),
+                ("split.tensors.count", Meta::U32(1962)),
+            ],
+            &["token_embd.weight", "blk.0.attn_q.weight"],
+        );
+        crate::test_gguf::write_gguf(
+            &ngram,
+            &[
+                ("general.architecture", Meta::Str("qwen4exp")),
+                ("general.name", Meta::Str("qwen4-ngram")),
+                ("split.no", Meta::U32(1)),
+                ("split.count", Meta::U32(2)),
+                ("split.tensors.count", Meta::U32(1962)),
+            ],
+            &["token_embd.weight", "blk.0.attn_q.weight"],
+        );
+        crate::test_gguf::write_projector(&repo.join("mmproj-BF16.gguf"), "qwen4-mmproj");
+
+        let found = scan(ModelRootKind::Folder, &eq4, &cache);
+        assert_eq!(found.candidates.len(), 1);
+        let DiscoveryCandidate::Artifact(artifact) = &found.candidates[0];
+        assert_eq!(artifact.primary, eq4);
+        let shards = artifact
+            .location
+            .components()
+            .iter()
+            .filter(|c| c.role == ComponentRole::Shard)
+            .map(|c| c.path.clone())
+            .collect::<Vec<_>>();
+        let projector = artifact
+            .location
+            .components()
+            .iter()
+            .find(|c| c.role == ComponentRole::Projector)
+            .map(|c| c.path.clone());
+        assert_eq!(
+            shards,
+            vec![
+                PathBuf::from("EQ4/Qwen4-35B-A3B-EQ4-00001-of-00002.gguf"),
+                PathBuf::from("ngram/Qwen4-35B-A3B-ngram-IQ4_NL.gguf"),
+            ]
+        );
+        assert_eq!(projector, Some(PathBuf::from("mmproj-BF16.gguf")));
+
+        // Negative control: registering an unrelated subfolder file never grabs a loose parent projector.
+        let loose_root = temporary.path().join("loose");
+        crate::test_gguf::write_projector(&loose_root.join("mmproj-loose.gguf"), "loose");
+        let unrelated = loose_root.join("unrelated/model.gguf");
+        crate::test_gguf::write_model(&unrelated, "unrelated");
+        let unrelated_found = scan(ModelRootKind::Folder, &unrelated, &cache);
+        assert_eq!(unrelated_found.candidates.len(), 1);
+        let DiscoveryCandidate::Artifact(unrelated_artifact) = &unrelated_found.candidates[0];
+        assert!(
+            unrelated_artifact
+                .location
+                .components()
+                .iter()
+                .all(|c| c.role != ComponentRole::Projector)
         );
     }
 

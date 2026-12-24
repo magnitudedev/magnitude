@@ -2777,9 +2777,12 @@ pub(crate) enum LinkedFiles {
 /// names one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ProjectorScope<'a> {
-    /// Only in the model's immediate directory (arbitrary user folders and flat caches, so a loose
-    /// top-level projector never attaches to an unrelated model in a subfolder).
+    /// Only in the model's immediate directory (flat caches).
     SameDirectory,
+    /// User folders: the model's immediate directory first, else its immediate parent directory
+    /// (depth 1 up, never above `root`) when the model lives in a quantization subdirectory
+    /// (such as `EQ4/` or `UD-IQ3_XXS/`) or its split shards already span that parent directory.
+    Folder(&'a Path),
     /// Anywhere inside a single repository root (a Hugging Face or llama.cpp hub snapshot),
     /// preferring the closest ancestor directory up to the repository root before falling back to
     /// a sole projector elsewhere in that repository.
@@ -2821,23 +2824,8 @@ pub(crate) fn discover_groups(
             size_bytes: 0,
         })
         .collect::<Vec<_>>();
-    let partitioned = crate::candidate_files::partition_ggufs(&candidate_files);
-    let mut split_headers = BTreeMap::new();
-    for file in &partitioned.unstemmed {
-        let split = crate::candidate_files::local_directory(&file.path)
-            .ok()
-            .and_then(|directory| crate::candidate_files::SplitMetadata::of(&directory));
-        split_headers.insert(file.path.clone(), split);
-    }
-    for incomplete in &partitioned.incomplete_splits {
-        if let Some(probe) = incomplete.probe_shard() {
-            let split = crate::candidate_files::local_directory(&probe.path)
-                .ok()
-                .and_then(|directory| crate::candidate_files::SplitMetadata::of(&directory));
-            split_headers.insert(probe.path.clone(), split);
-        }
-    }
-    let resolved_groups = crate::candidate_files::resolve_split_groups(partitioned, &split_headers);
+    let resolved_groups =
+        crate::candidate_files::resolve_local_split_groups(Path::new(""), &candidate_files);
     let mut projectors = Vec::new();
     let mut candidates = Vec::new();
     for group in resolved_groups {
@@ -2849,21 +2837,26 @@ pub(crate) fn discover_groups(
             candidates.push((group, role));
         }
     }
-    let pairing = |path: &Path, role: Option<&gguf::GgufRole>| match role {
+    let pairing = |path: &Path, shards: &[PathBuf], role: Option<&gguf::GgufRole>| match role {
         Some(gguf::GgufRole::Model { .. }) => declared
             .get(path)
             .filter(|projector| projectors.contains(projector))
             .cloned()
-            .or_else(|| unique_projector_for(path, &projectors, projector_scope)),
+            .or_else(|| unique_projector_for(path, shards, &projectors, projector_scope)),
         _ => None,
     };
     let output = candidates
         .into_iter()
         .map(|(group, role)| {
             let first = group.primary().path.clone();
+            let paths = group
+                .files
+                .into_iter()
+                .map(|file| file.path)
+                .collect::<Vec<_>>();
             ModelGroup {
-                projector: pairing(&first, role.as_ref()),
-                paths: group.files.into_iter().map(|file| file.path).collect(),
+                projector: pairing(&first, &paths, role.as_ref()),
+                paths,
             }
         })
         .collect::<Vec<_>>();
@@ -3027,12 +3020,31 @@ fn lm_studio_repository_root(root: &Path, path: &Path) -> Option<PathBuf> {
 
 fn unique_projector_for(
     model: &Path,
+    shards: &[PathBuf],
     projectors: &[PathBuf],
     scope: ProjectorScope<'_>,
 ) -> Option<PathBuf> {
     let parent = model.parent()?;
+    if let ProjectorScope::Folder(root) = scope {
+        let same_dir = projectors
+            .iter()
+            .filter(|path| path.parent() == Some(parent))
+            .collect::<Vec<_>>();
+        if !same_dir.is_empty() {
+            return (same_dir.len() == 1).then(|| same_dir[0].clone());
+        }
+        let repo_dir = crate::candidate_files::folder_model_repo_root(model, shards)?;
+        if parent == root || !repo_dir.starts_with(root) {
+            return None;
+        }
+        let parent_dir = projectors
+            .iter()
+            .filter(|path| path.parent() == Some(repo_dir))
+            .collect::<Vec<_>>();
+        return (parent_dir.len() == 1).then(|| parent_dir[0].clone());
+    }
     let repo_root = match scope {
-        ProjectorScope::SameDirectory => None,
+        ProjectorScope::SameDirectory | ProjectorScope::Folder(_) => None,
         ProjectorScope::WithinRepository(root) => {
             parent.starts_with(root).then(|| root.to_path_buf())
         }

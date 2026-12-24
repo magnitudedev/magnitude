@@ -3694,8 +3694,74 @@ impl ManagedModelCandidates {
         } else {
             MAX_LOCAL_SCAN_DEPTH
         };
-        let (_, classified) = self.scan_local(&root, depth).await;
-        let projector = choose_projector(&classified);
+        let (mut root, mut selected) = (root, selected);
+        let (_, mut classified) = self.scan_local(&root, depth).await;
+        let has_selected_target = |classified: &[ClassifiedGroup], selected: &Option<PathBuf>| {
+            classified
+                .iter()
+                .filter(|group| matches!(group.role, CandidateFileRole::Target { .. }))
+                .any(|group| {
+                    selected.as_ref().is_none_or(|selected| {
+                        group.group.files.iter().any(|file| &file.path == selected)
+                    })
+                })
+        };
+        if selected.is_some()
+            && (!has_selected_target(&classified, &selected)
+                && magnitude_service_models::candidate_files::split_shard(&path).is_some()
+                || choose_projector(&classified).is_none()
+                    && root
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(magnitude_service_models::candidate_files::is_quantization_dir_name))
+            && let Some(parent_root) = root.parent().map(Path::to_path_buf)
+            && !(parent_root.is_absolute() && parent_root.parent().is_none())
+            && let Ok(rel_selected) = path.strip_prefix(&parent_root).map(Path::to_path_buf)
+        {
+            let (_, parent_classified) = self.scan_local(&parent_root, 2).await;
+            let rel_selected = Some(rel_selected);
+            let widened_has_target = has_selected_target(&parent_classified, &rel_selected);
+            let had_target = has_selected_target(&classified, &selected);
+            let widened_adds_root_projector = had_target
+                && parent_classified.iter().any(|group| {
+                    group.role == CandidateFileRole::Projector
+                        && group.group.files.len() == 1
+                        && group.group.primary().path.parent() == Some(Path::new(""))
+                });
+            if widened_has_target && (!had_target || widened_adds_root_projector) {
+                root = parent_root;
+                selected = rel_selected;
+                classified = parent_classified;
+            }
+        }
+        let projector = if let Some(selected_rel) = selected.as_ref() {
+            let selected_dir = selected_rel.parent().unwrap_or_else(|| Path::new(""));
+            let same_dir = classified
+                .iter()
+                .filter(|group| {
+                    group.role == CandidateFileRole::Projector
+                        && group.group.files.len() == 1
+                        && group.group.primary().path.parent().unwrap_or_else(|| Path::new(""))
+                            == selected_dir
+                })
+                .min_by_key(|group| (group.group.size_bytes(), group.group.primary().path.clone()));
+            same_dir.or_else(|| {
+                (selected_dir != Path::new("")).then(|| {
+                    classified
+                        .iter()
+                        .filter(|group| {
+                            group.role == CandidateFileRole::Projector
+                                && group.group.files.len() == 1
+                                && group.group.primary().path.parent() == Some(Path::new(""))
+                        })
+                        .min_by_key(|group| {
+                            (group.group.size_bytes(), group.group.primary().path.clone())
+                        })
+                })?
+            })
+        } else {
+            choose_projector(&classified)
+        };
         let targets = classified
             .iter()
             .filter(|group| matches!(group.role, CandidateFileRole::Target { .. }))
@@ -6458,7 +6524,7 @@ fn classify_local(
     files: &[CandidateGguf],
     architectures: &RecognizedArchitectures,
 ) -> Vec<ClassifiedGroup> {
-    group_ggufs(files)
+    magnitude_service_models::candidate_files::resolve_local_split_groups(root, files)
         .into_iter()
         .filter_map(|group| {
             let (gguf, classification) = store
