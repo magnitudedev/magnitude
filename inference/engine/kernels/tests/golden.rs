@@ -2482,19 +2482,20 @@ fn parameters(native: &NativeImplementation) -> Vec<Parameter> {
 /// configurations. Inadmissible configurations (`where`) are dropped.
 fn configurations(
     native: &NativeImplementation,
+    device: &Device,
     statics: &[(&str, u64)],
     seed: &str,
 ) -> Vec<Vec<(String, u64)>> {
     let params = &parameters(native);
     let total = params.iter().map(|p| p.values.len()).product::<usize>();
-    // The declaration's default at the statics, the one device-free
-    // default, each parameter's value in `parameters`' order.
+    let offered = native.at_device(device.properties());
+    // The default the opened device offers at the statics, each parameter's
+    // value in `parameters`' order.
     let at = statics
         .iter()
         .fold(NativeSpecialization::new(), |at, (name, value)| at.with_static(*name, *value));
-    let defaults = native
-        .default_specialization_without_device(&at)
-        .expect("a golden declaration's defaults read no device property")
+    let defaults = offered
+        .default_specialization(&at)
         .expect("the case's statics admit a default");
     let defaults = &defaults;
     let valued = |value: Option<u64>| value.expect("a default values every parameter");
@@ -2572,10 +2573,7 @@ fn configurations(
                 .collect::<Vec<_>>()
         })
         .filter(
-            |config| match native
-                .at_device(&seismic::device::BackendFloor(native.backend))
-                .validate(&specialization(statics, config))
-            {
+            |config| match offered.validate(&specialization(statics, config)) {
                 Ok(_) => true,
                 Err(error) => {
                     if std::env::var_os("GOLDEN_VERBOSE").is_some() {
@@ -2746,7 +2744,7 @@ fn run_entry(
             .chain([("SN", 1), ("IN", 0), ("PT", 1), ("NM", width)])
             .filter(|(name, _)| native.statics.iter().any(|s| s == name))
             .collect::<Vec<_>>();
-        let mut configs = configurations(native, &statics, spec.id);
+        let mut configs = configurations(native, &ctx.device, &statics, spec.id);
         if !variant.every_configuration {
             configs.truncate(3);
         }
