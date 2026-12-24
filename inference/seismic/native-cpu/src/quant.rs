@@ -15,9 +15,9 @@
 //! half away from zero. A NaN or ±Inf value makes its sub-block's scale NaN
 //! and every code in that sub-block 0, so the product is NaN. Every step is
 //! scalar-exact, so every tier produces the same block, and CUDA's and
-//! Metal's INT8 staging (over groups of 32, Metal's scale on F16's grid)
-//! follow the same rule, which `tests/int8_rule` in `magnitude-kernels`
-//! checks against this quantizer.
+//! Metal's INT8 staging (over groups of 32, CUDA's scale on
+//! [`Significand22Grid`], Metal's on F16's) follow the same rule, which
+//! `tests/int8_rule` in `magnitude-kernels` checks against this quantizer.
 //!
 //! Quantizing activations changes a projection's arithmetic: an entry offers
 //! it as an `arithmetic` tuning parameter, validated like any other.
@@ -264,8 +264,8 @@ pub fn quantize(x: &[f32], out: &mut [Q8Block]) {
     }
 }
 
-/// The format a block's scale is stored in, whose grid the rule rounds it
-/// to: F32 for the CPU, F16 for Metal's INT8 form.
+/// The grid the rule rounds a block's scale to: F32's for the CPU, F32 of 22
+/// significand bits for CUDA's INT8 form, F16's for Metal's.
 pub trait ScaleGrid {
     /// The least normal value of the grid.
     const LEAST_NORMAL: f32;
@@ -287,6 +287,24 @@ impl ScaleGrid for F32Grid {
     #[inline(always)]
     fn above(scale: f32) -> f32 {
         f32::from_bits(scale.to_bits() + 1)
+    }
+}
+
+pub struct Significand22Grid;
+
+impl ScaleGrid for Significand22Grid {
+    const LEAST_NORMAL: f32 = f32::MIN_POSITIVE;
+    #[inline(always)]
+    fn nearest(value: f32) -> f32 {
+        if !value.is_finite() {
+            return value;
+        }
+        let bits = value.to_bits();
+        f32::from_bits((bits + 1 + (bits >> 2 & 1)) & !3)
+    }
+    #[inline(always)]
+    fn above(scale: f32) -> f32 {
+        f32::from_bits(scale.to_bits() + 4)
     }
 }
 
@@ -639,6 +657,26 @@ pub(crate) mod tests {
         quantize(&x, &mut blocks);
         assert_exact(&x, &blocks);
         assert!(blocks.iter().all(|block| block.d.iter().all(|&d| d > 0.0 && d < f32::MIN_POSITIVE)));
+    }
+
+    #[test]
+    fn a_22_bit_scale_times_three_is_exact() {
+        let maxima = (0..4096u32)
+            .map(|i| f32::from_bits(0x3f80_0000 + i * 2053))
+            .chain((0..4096u32).map(|i| f32::from_bits(1 + i * 3)))
+            .chain((0..4096u32).map(|i| f32::from_bits(0x03f0_0000 + i * 1021)));
+        for maximum in maxima {
+            let nearest = f64::from(maximum / 127.0);
+            let d = scale_on::<Significand22Grid>(maximum);
+            assert!(d > 0.0, "{maximum:e}");
+            assert_eq!(f64::from(d * 3.0), f64::from(d) * 3.0, "{maximum:e}");
+            assert!((f64::from(maximum) / f64::from(d)).round() <= 127.0, "{maximum:e}");
+            if d >= f32::MIN_POSITIVE {
+                assert!((f64::from(d) - nearest).abs() <= nearest * 2f64.powi(-22), "{maximum:e}");
+            } else {
+                assert!(f64::from(d) * 127.0 >= f64::from(maximum), "{maximum:e}");
+            }
+        }
     }
 
     #[test]

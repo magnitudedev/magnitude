@@ -68,17 +68,22 @@ __device__ __forceinline__ float peak_with(float peak, float x) {
 // x ~= d * q.
 
 // The scale of a group whose largest magnitude is `maximum` (`peak_with`'s):
-// `maximum / 127` rounded to nearest, or where that is subnormal, rounded up
-// onto the subnormal grid, so `maximum / d <= 127` and `d` is zero only for
-// an all-zero group; NaN where `maximum` is NaN or +Inf.
+// `maximum / 127` rounded to nearest on the grid of F32 values of 22
+// significand bits, or where that is subnormal, rounded up onto the grid, so
+// `maximum / d <= 127` and `d` is zero only for an all-zero group; NaN where
+// `maximum` is NaN or +Inf. The CPU's rule on that grid (`quant.rs`,
+// `Significand22Grid`), on which `3 d` is exact: the int8 folds take a
+// product's bias, 3 * 2^22, off under the scale.
 __device__ __forceinline__ float int8_scale_of(float maximum) {
     if (!(maximum < __int_as_float(0x7f800000)))
         return __int_as_float(0x7fffffff);
     const float least_normal = __uint_as_float(0x00800000u);
-    float d = __fdiv_rn(maximum, 127.0f);
+    const u32 quotient = __float_as_uint(__fdiv_rn(maximum, 127.0f));
+    const u32 nearest = (quotient + 1u + ((quotient >> 2) & 1u)) & ~3u;
+    const float d = __uint_as_float(nearest);
     // F64 holds `d * 127` exactly.
     if (d < least_normal && (double)d * 127.0 < (double)maximum)
-        d = __uint_as_float(__float_as_uint(d) + 1u);
+        return __uint_as_float(nearest + 4u);
     return d;
 }
 
