@@ -15,6 +15,7 @@
 #define PROJECTION_HAS_STATIC_RHT 1
 #endif
 #include "lib/core/activation.glsl"
+#define PROJECTION_EPILOGUE_SILU_MUL
 #include "lib/projection/projection.glsl"
 #define ROUTE_E uint(SEISMIC_DIM_E)
 #define ROUTE_STRIDE (uint(SEISMIC_DIM_E) + 1u)

@@ -7,6 +7,7 @@
 // The projection's decoding launches stage their weights' tables (`packets.glsl`).
 #define PACKETS_CONFIG_STAGED_TABLES 1
 #include "lib/core/activation.glsl"
+#define PROJECTION_EPILOGUE_LOGITS
 #include "lib/projection/projection.glsl"
 
 #if ELEMENT_KIND(SEISMIC_ELEMENT_A) != ELEMENT_BF16 && ELEMENT_KIND(SEISMIC_ELEMENT_A) != ELEMENT_F16

@@ -16,6 +16,7 @@
             && streaming_left_absent(SEISMIC_PTR(SEISMIC_BUFFER_STEP), SEISMIC_STEP_STRIDE_0,                          \
                 SEISMIC_PTR(SEISMIC_BUFFER_ROUTING), SEISMIC_ROUTING_STRIDE_0, SEISMIC_ROUTING_STRIDE_1,               \
                 uint(SEISMIC_DIM_FLIGHT), uint(SEISMIC_DIM_P), (c))))
+#define PROJECTION_EPILOGUE_ACTIVATED
 #include "lib/routed/routed.glsl"
 
 #define ROUTED_UP_PRODUCT SEISMIC_OUT_PRODUCT

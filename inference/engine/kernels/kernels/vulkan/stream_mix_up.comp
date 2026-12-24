@@ -21,6 +21,7 @@
 #define MIX_NORM ELEMENT_OF(SEISMIC_NORM)
 
 
+#define PROJECTION_EPILOGUE_MIX_UP
 #include "lib/projection/projection.glsl"
 
 #define PROJECTION_SINGLE
@@ -109,36 +110,6 @@ float stream_mix_up_scale_at(uint row) {
 #endif
 }
 
-#define STREAM_MIX_UP_EMIT_ONE(R_LIT, MI_LIT, MAXM_ARG)                                                             \
-    if ((MI_LIT) < (MAXM_ARG) && _smu_active && (MI_LIT) < _smu_m && _smu_sub == ((R_LIT) * (MAXM_ARG) + (MI_LIT)) % 8u) { \
-        const uint _smue_col = _smu_col0 + (R_LIT);                                                                 \
-        const uint64_t _smue_hc = uint64_t(_smu_h0 + _smue_col);                                                    \
-        float _smue_tot;                                                                                            \
-        PROJECTION_GEMV_ACC_GET(_smu_acc, (R_LIT), (MI_LIT), _smue_tot);                                            \
-        if (SEISMIC_STATIC_US != 0) {                                                                               \
-            _smue_tot *= stream_mix_up_scale_at(_smu_si * _smu_h + _smu_h0 + _smue_col);                            \
-        }                                                                                                           \
-        const float _smue_xv = element_f32_at(SEISMIC_PTR(SEISMIC_BUFFER_HIDDEN)                                    \
-            + (uint64_t(MI_LIT) * SEISMIC_HIDDEN_STRIDE_0 + uint64_t(_smu_si) * SEISMIC_HIDDEN_STRIDE_1             \
-                + _smue_hc * SEISMIC_HIDDEN_STRIDE_2) * 4ul);                                                       \
-        const float _smue_nv = element_at(MIX_NORM, SEISMIC_PTR(SEISMIC_BUFFER_NORM),                               \
-            uint64_t(_smu_si) * SEISMIC_NORM_STRIDE_0 + _smue_hc * SEISMIC_NORM_STRIDE_1);                          \
-        const float _smue_inv = PROJECTION_SH_F32_LOAD(_smu_inv_base + (MI_LIT) * _smu_s + _smu_si);                \
-        const float _smue_gate = seismic_div_rn(1.0, 1.0 + exp(-_smue_tot));                                        \
-        const float _smue_term = seismic_div_rn(_smue_gate * (_smue_xv * _smue_inv * _smue_nv), float(_smu_s));     \
-        PROJECTION_SH_F32_STORE(_smu_partial_base + (SEISMIC_SUBGROUP * (MAXM_ARG) + (MI_LIT)) * 8u + _smue_col,    \
-            _smue_term);                                                                                            \
-    }
-
-#define STREAM_MIX_UP_EMIT_ROW(R_LIT, MAXM_ARG)                                                                     \
-    STREAM_MIX_UP_EMIT_ONE(R_LIT, 0u, MAXM_ARG)                                                                     \
-    STREAM_MIX_UP_EMIT_ONE(R_LIT, 1u, MAXM_ARG)                                                                     \
-    STREAM_MIX_UP_EMIT_ONE(R_LIT, 2u, MAXM_ARG)                                                                     \
-    STREAM_MIX_UP_EMIT_ONE(R_LIT, 3u, MAXM_ARG)                                                                     \
-    STREAM_MIX_UP_EMIT_ONE(R_LIT, 4u, MAXM_ARG)                                                                     \
-    STREAM_MIX_UP_EMIT_ONE(R_LIT, 5u, MAXM_ARG)                                                                     \
-    STREAM_MIX_UP_EMIT_ONE(R_LIT, 6u, MAXM_ARG)                                                                     \
-    STREAM_MIX_UP_EMIT_ONE(R_LIT, 7u, MAXM_ARG)
 
 // Fused collapsed `stream_mix_up` for Vulkan Trellis (`S in 2..=32`,
 // `H % 8 == 0`, `LR % 32 == 0`, `LR <= 1024`, `LANES = 8`, `ROWS = 2`):
@@ -209,8 +180,33 @@ float stream_mix_up_scale_at(uint row) {
                 _smu_acc.lo0, _smu_acc.hi0, _smu_unused.lo0, _smu_unused.hi0)                                       \
             PROJECTION_GEMV_REDUCE_ROW(1u, 2u, (MAXM_ARG), _smu_m, 8u, false,                                       \
                 _smu_acc.lo1, _smu_acc.hi1, _smu_unused.lo1, _smu_unused.hi1)                                       \
-            STREAM_MIX_UP_EMIT_ROW(0u, MAXM_ARG)                                                                    \
-            STREAM_MIX_UP_EMIT_ROW(1u, MAXM_ARG)                                                                    \
+            const uint _smue_count = 2u * (MAXM_ARG);                                                               \
+            [[dont_unroll]] for (uint _smue_base = 0u; _smue_base < _smue_count; _smue_base += 8u) {                \
+                const uint _smue_idx = _smue_base + _smu_sub;                                                       \
+                if (_smu_active && _smue_idx < _smue_count) {                                                       \
+                    const uint _smue_r = _smue_idx / (MAXM_ARG);                                                    \
+                    const uint _smue_mi = _smue_idx % (MAXM_ARG);                                                   \
+                    if (_smue_mi < _smu_m) {                                                                        \
+                        const uint _smue_col = _smu_col0 + _smue_r;                                                 \
+                        const uint64_t _smue_hc = uint64_t(_smu_h0 + _smue_col);                                    \
+                        float _smue_tot;                                                                            \
+                        PROJECTION_GEMV_ACC_GET(_smu_acc, _smue_r, _smue_mi, _smue_tot);                            \
+                        if (SEISMIC_STATIC_US != 0) {                                                               \
+                            _smue_tot *= stream_mix_up_scale_at(_smu_si * _smu_h + _smu_h0 + _smue_col);            \
+                        }                                                                                           \
+                        const float _smue_xv = element_f32_at(SEISMIC_PTR(SEISMIC_BUFFER_HIDDEN)                    \
+                            + (uint64_t(_smue_mi) * SEISMIC_HIDDEN_STRIDE_0 + uint64_t(_smu_si) * SEISMIC_HIDDEN_STRIDE_1 \
+                                + _smue_hc * SEISMIC_HIDDEN_STRIDE_2) * 4ul);                                       \
+                        const float _smue_nv = element_at(MIX_NORM, SEISMIC_PTR(SEISMIC_BUFFER_NORM),               \
+                            uint64_t(_smu_si) * SEISMIC_NORM_STRIDE_0 + _smue_hc * SEISMIC_NORM_STRIDE_1);          \
+                        const float _smue_inv = PROJECTION_SH_F32_LOAD(_smu_inv_base + _smue_mi * _smu_s + _smu_si);\
+                        const float _smue_gate = seismic_div_rn(1.0, 1.0 + exp(-_smue_tot));                        \
+                        const float _smue_term = seismic_div_rn(_smue_gate * (_smue_xv * _smue_inv * _smue_nv), float(_smu_s)); \
+                        PROJECTION_SH_F32_STORE(_smu_partial_base + (SEISMIC_SUBGROUP * (MAXM_ARG) + _smue_mi) * 8u + _smue_col, \
+                            _smue_term);                                                                            \
+                    }                                                                                               \
+                }                                                                                                   \
+            }                                                                                                       \
             barrier();                                                                                              \
             const uint _smu_act_s = min(_smu_s_sg, _smu_s - _smu_sbase);                                            \
             const bool _smu_last = (_smu_sbase + _smu_s_sg >= _smu_s);                                              \

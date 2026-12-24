@@ -21,6 +21,7 @@
 #endif
 // A selection past the vocabulary reads row 0 (`projection_weights_row`).
 #define PROJECTION_TABLE_ROWS SEISMIC_DIM_V
+#define PROJECTION_EPILOGUE_LOGITS
 #include "lib/projection/projection.glsl"
 
 #if ELEMENT_KIND(SEISMIC_ELEMENT_A) != ELEMENT_BF16 && ELEMENT_KIND(SEISMIC_ELEMENT_A) != ELEMENT_F16

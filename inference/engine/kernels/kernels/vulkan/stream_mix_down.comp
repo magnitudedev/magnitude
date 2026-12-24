@@ -28,6 +28,7 @@
 #define MIX_NORM ELEMENT_OF(SEISMIC_NORM)
 
 
+#define PROJECTION_EPILOGUE_MIX_DOWN
 #include "lib/projection/projection.glsl"
 
 #define MIX_K uint(SEISMIC_DIM_S * SEISMIC_DIM_H)

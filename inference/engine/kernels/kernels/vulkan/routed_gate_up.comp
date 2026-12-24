@@ -32,6 +32,7 @@
 #define PROJECTION_HAS_STATIC_RHT 1
 #endif
 #include "lib/core/activation.glsl"
+#define PROJECTION_EPILOGUE_GLU
 #include "lib/routed/routed.glsl"
 
 #define ROUTED_GATE_UP_PRODUCT SEISMIC_RESULT_0_OUT

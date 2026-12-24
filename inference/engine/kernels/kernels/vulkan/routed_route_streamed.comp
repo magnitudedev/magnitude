@@ -13,6 +13,7 @@
 #define PROJECTION_HAS_STATIC_RHT 1
 #endif
 #include "lib/core/activation.glsl"
+#define PROJECTION_EPILOGUE_SILU_MUL
 #include "lib/projection/projection.glsl"
 #include "lib/routed/streamed.glsl"
 #include "../streaming/site.hpp"

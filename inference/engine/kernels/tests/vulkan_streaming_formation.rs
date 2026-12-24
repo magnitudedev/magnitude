@@ -2660,8 +2660,16 @@ fn vulkan_amd_llpc_qwen_matrix_hazards() {
                         "[{label}] {sym} has {helper_subgroup_ops} OpGroupNonUniform* op(s) in non-entry helpers {helper_subgroup_fns:?}"
                     ));
                 }
-                let word_limit = if facts.merge_maximal_reconvergence_returns { 110_000 } else { 140_000 };
-                if !facts.inline_calls && module.len() > word_limit {
+                let word_limit = if facts.inline_calls {
+                    // InlineExhaustive (RADV / ANV / Adreno): keep every entry well
+                    // below the 3.8M-word projection epilogue / unroll explosion.
+                    500_000
+                } else if facts.merge_maximal_reconvergence_returns {
+                    110_000
+                } else {
+                    140_000
+                };
+                if module.len() > word_limit {
                     return Verdict::Failed(format!(
                         "[{label}] {sym} SPIR-V word count {} exceeds {word_limit} word #469/#473 bloat guard",
                         module.len()
@@ -6015,4 +6023,157 @@ fn vulkan_intel_anv_narrow_register_prefill_and_gemm_formation_regression() {
     assert_eq!(expected_rounds(32, 0), 17, "Arc A770 narrow prefill must split 32K context into 17 rounds");
     assert_eq!(expected_rounds(16, 0), 33, "Meteor Lake iGPU narrow prefill must split 32K context into 33 rounds");
     assert_eq!(expected_rounds(32, 1), 2, "wide-register non-matrix (RDNA2/Pascal) keeps 2 rounds (1024+16 tiles) at 32 units");
+}
+
+/// Regression guard for `inline_calls = true` (Mesa RADV / Intel ANV / Adreno)
+/// SPIR-V bloat caused by unspecialized `projection_put_as` / `projection_put_pair`
+/// and macro-unrolled `projection_ordered_gemm` / `stream_mix_up_collapsed*`
+/// epilogues (`routed_route_ordered_gemm` previously exploded to 3.80M words /
+/// 15.2 MB and >5 min pipeline compile on Mesa RADV).
+#[test]
+fn vulkan_radv_inline_calls_projection_bloat_guard() {
+    use seismic::coverage::{form_requests_on, Configuration, Formation, Forming, Target, Verdict};
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+
+    const RADV_W64: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
+        subgroup_lanes: 64,
+        float16: true,
+        matrix: false,
+        matrix_hardware: false,
+        wide_accumulators: false,
+        mixed_dot: false,
+        rounding_rte_32: true,
+        denorm_preserve_32: true,
+        subgroup_uniform_control_flow: true,
+        maximal_reconvergence: true,
+        merge_maximal_reconvergence_returns: false,
+        inline_calls: true,
+        ..seismic_vulkan::FormationTarget::FLOOR
+    };
+    const ADRENO_W64: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
+        subgroup_lanes: 64,
+        float16: false,
+        matrix: false,
+        matrix_hardware: false,
+        wide_accumulators: false,
+        mixed_dot: false,
+        rounding_rte_32: true,
+        denorm_preserve_32: true,
+        subgroup_uniform_control_flow: true,
+        maximal_reconvergence: true,
+        merge_maximal_reconvergence_returns: true,
+        inline_calls: true,
+        ..seismic_vulkan::FormationTarget::FLOOR
+    };
+
+    struct Guard {
+        words: Mutex<BTreeMap<(bool, String), usize>>,
+    }
+    impl Forming for Guard {
+        fn form(&self, formation: Formation<'_>) -> Verdict {
+            let Target::Vulkan(facts) = formation.target else {
+                return Verdict::Failed("expected Vulkan".into());
+            };
+            for entry in &formation.program.entries {
+                if !matches!(
+                    entry.symbol.as_str(),
+                    "routed_route_ordered_gemm"
+                        | "routed_select_ordered_gemm"
+                        | "attention_project_gemv8"
+                        | "stream_mix_up_collapsed8"
+                ) {
+                    continue;
+                }
+                let module = match seismic_vulkan::formation::form(
+                    &formation.program.text,
+                    entry,
+                    facts.environment(),
+                ) {
+                    Ok(m) => m,
+                    Err(e) => return Verdict::Failed(format!("{}: {e}", entry.symbol)),
+                };
+                if let Err(e) = seismic_vulkan::formation::validate(&module) {
+                    return Verdict::Failed(format!("{} failed spirv-val: {e}", entry.symbol));
+                }
+                self.words
+                    .lock()
+                    .unwrap()
+                    .insert((facts.float16, entry.symbol.clone()), module.len());
+            }
+            Verdict::Formed
+        }
+    }
+
+    let module = magnitude_kernels::module().unwrap();
+    let toolchain = Toolchain::open(BackendName::Vulkan).unwrap();
+    let bf16 = Element::bf16();
+    let f32_el = Element::f32();
+    let q4k = Element::named("q4k@rows16").unwrap();
+    let eq4 = Element::named("el4p4@rows16").unwrap();
+
+    let requests = vec![
+        request(
+            "routed_route",
+            &[("A", bf16), ("NW", bf16), ("RW", bf16), ("SRW", f32_el)],
+            &[("H", 2048), ("PT", 1), ("NM", 2048), ("E", 256), ("K", 8), ("ES", 0)],
+        ),
+        request(
+            "routed_select",
+            &[("A", bf16), ("NW", bf16), ("RNW", bf16), ("RW", bf16)],
+            &[("H", 2048), ("E", 64), ("K", 4), ("ES", 0), ("MB", 0)],
+        ),
+        request(
+            "attention_project",
+            &[
+                ("A", bf16), ("NW", bf16), ("QW", q4k), ("GW", q4k), ("KW", q4k), ("VW", q4k),
+                ("IQW", q4k), ("IKW", q4k), ("Y", bf16), ("IY", bf16),
+            ],
+            &[
+                ("D", 2048), ("PT", 1), ("NM", 2048), ("Q", 4096), ("GR", 4096),
+                ("K", 512), ("V", 512), ("IQ", 0), ("IK", 0), ("QS", 0), ("GS", 0),
+                ("KS", 0), ("VS", 0), ("RHT", 0),
+            ],
+        ),
+        request(
+            "stream_mix_up",
+            &[("A", bf16), ("NW", bf16), ("UW", eq4)],
+            &[("H", 768), ("S", 4), ("LR", 768), ("US", 0), ("RHT", 1)],
+        ),
+    ];
+
+    let guard = Guard { words: Mutex::new(BTreeMap::new()) };
+    let configs = [Configuration::Vulkan(RADV_W64), Configuration::Vulkan(ADRENO_W64)];
+    let results = form_requests_on(
+        &module,
+        &toolchain,
+        &guard,
+        &requests,
+        &configs,
+        &Progress::default(),
+    );
+    let failed: Vec<_> = requests
+        .iter()
+        .zip(results)
+        .filter_map(|(r, res)| res.err().map(|e| format!("{r}: {e:?}")))
+        .collect();
+    assert!(failed.is_empty(), "formation failed:\n{}", failed.join("\n"));
+
+    let counts = guard.words.lock().unwrap();
+    let limits = [
+        ("routed_route_ordered_gemm", 100_000usize),
+        ("routed_select_ordered_gemm", 100_000usize),
+        ("attention_project_gemv8", 180_000usize),
+        ("stream_mix_up_collapsed8", 100_000usize),
+    ];
+    for float16 in [true, false] {
+        let profile = if float16 { "W64_RADV" } else { "W64_ADRENO" };
+        for (sym, limit) in limits {
+            let words = counts[&(float16, sym.to_owned())];
+            assert!(
+                words <= limit,
+                "[{profile}] {sym} SPIR-V word count {words} exceeds {limit}-word bloat guard"
+            );
+        }
+    }
 }

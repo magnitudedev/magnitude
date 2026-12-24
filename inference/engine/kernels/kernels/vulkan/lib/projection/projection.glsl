@@ -198,11 +198,19 @@ float projection_scale_factor(uint64_t scale, uint64_t extent, uint64_t stride, 
     return extent == 0ul ? 1.0 : element_f32_at(scale + index * stride * 4ul);
 }
 
+// Epilogue constructors and `projection_put_as` / `projection_put_pair` are
+// specialized per shader via `PROJECTION_EPILOGUE_*` macros defined before
+// including `projection.glsl`: `PROJECTION_STORE` (`projection_store`) is
+// always available, while each heavier epilogue gates both its constructor and
+// its dispatch branch so forgetting a macro is a compile error and shaders
+// under `inline_calls = true` (RADV, ANV, Adreno) never inline dead epilogue
+// trees (`seismic_div_rn`, `precise_exp`, `join_scatter`, `functions_activate`).
 projection_epilogue projection_store(Out y, uint64_t stride0, uint64_t stride1, uint64_t column) {
     return projection_epilogue(PROJECTION_STORE, 0, y, y, stride0, stride1, column, 0ul, 0ul, 0ul, 0ul, 0, 0.0, 1.0,
         1.0, 0ul, 0ul, 1u, 0u, 0ul, 0u, 0ul, 0ul, 0ul, 0ul);
 }
 
+#if defined(PROJECTION_EPILOGUE_OUTPUT)
 projection_epilogue projection_residual(const int act, Out y, uint64_t stride0, uint64_t stride1,
     uint64_t residual, uint64_t residual0, uint64_t residual1, uint64_t rows) {
     return projection_epilogue(PROJECTION_RESIDUAL, act, y, y, stride0, stride1, 0ul, residual, residual0, residual1,
@@ -233,7 +241,9 @@ projection_epilogue projection_output(const int act, Out y, uint64_t stride0, ui
             streams, width, inject_extent > streams)
         : projection_residual(act, y, stride0, stride1, residual, residual0, residual1, rows);
 }
+#endif
 
+#if defined(PROJECTION_EPILOGUE_MIX_DOWN)
 // A mix site's low-rank rows (`stream_mix_down`): round_A(silu(v / streams)).
 // Carries both result handles so the segmented GEMM keeps both `Out` kinds
 // constant across its branches.
@@ -247,7 +257,9 @@ projection_epilogue projection_mix_inject(Out low_y, Out inject_y, uint64_t stri
     return projection_epilogue(PROJECTION_MIX_INJECT, 0, low_y, inject_y, stride0, stride1, 0ul, 0ul, 0ul, 0ul, 0ul, 0,
         0.0, 1.0, 1.0, 0ul, 0ul, streams, 0u, 0ul, 0u, 0ul, 0ul, 0ul, 0ul);
 }
+#endif
 
+#if defined(PROJECTION_EPILOGUE_MIX_UP)
 // A mix site's per-stream partials (`stream_mix_up`): column n of stream
 // n / width, sigmoid(v) * x[m, n] * inverse[m, n / width] * norm[n] / streams,
 // F32 (`x` the streams' rows, `inverse` their [M, streams] inverses).
@@ -256,37 +268,50 @@ projection_epilogue projection_mix(Out y, uint64_t stride0, uint64_t stride1, ui
     return projection_epilogue(PROJECTION_MIX, 0, y, y, stride0, stride1, norm, x, x0, x1, 0ul, norm_kind,
         0.0, 1.0, 1.0, inverse, inverse0, streams, width, 0ul, 0u, 0ul, 0ul, 0ul, 0ul);
 }
+#endif
 
+#if defined(PROJECTION_EPILOGUE_SILU_MUL)
 projection_epilogue projection_silu_mul(const int act, Out y, uint64_t stride0, uint64_t stride1) {
     return projection_epilogue(PROJECTION_SILU_MUL, act, y, y, stride0, stride1, 0ul, 0ul, 0ul, 0ul, 0ul, 0, 0.0, 1.0,
         1.0, 0ul, 0ul, 1u, 0u, 0ul, 0u, 0ul, 0ul, 0ul, 0ul);
 }
+#endif
 
+#if defined(PROJECTION_EPILOGUE_GLU)
 projection_epilogue projection_glu(const int act, Out y, uint64_t stride0, uint64_t stride1, int function) {
     return projection_epilogue(PROJECTION_GLU, act, y, y, stride0, stride1, 0ul, 0ul, 0ul, 0ul, 0ul, function, 0.0, 1.0,
         1.0, 0ul, 0ul, 1u, 0u, 0ul, 0u, 0ul, 0ul, 0ul, 0ul);
 }
+#endif
 
+#if defined(PROJECTION_EPILOGUE_ACTIVATED)
 projection_epilogue projection_activated(const int act, Out y, uint64_t stride0, uint64_t stride1, int function) {
     return projection_epilogue(PROJECTION_ACTIVATED, act, y, y, stride0, stride1, 0ul, 0ul, 0ul, 0ul, 0ul, function,
         0.0, 1.0, 1.0, 0ul, 0ul, 1u, 0u, 0ul, 0u, 0ul, 0ul, 0ul, 0ul);
 }
+#endif
 
+#if defined(PROJECTION_EPILOGUE_MUL)
 projection_epilogue projection_mul(Out y, uint64_t stride0, uint64_t stride1) {
     return projection_epilogue(PROJECTION_MUL, 0, y, y, stride0, stride1, 0ul, 0ul, 0ul, 0ul, 0ul, 0, 0.0, 1.0,
         1.0, 0ul, 0ul, 1u, 0u, 0ul, 0u, 0ul, 0ul, 0ul, 0ul);
 }
+#endif
 
+#if defined(PROJECTION_EPILOGUE_ACTIVATED_MUL)
 projection_epilogue projection_activated_mul(const int act, Out y, uint64_t stride0, uint64_t stride1,
     uint64_t multiplier, uint64_t multiplier0, uint64_t multiplier1, int function) {
     return projection_epilogue(PROJECTION_ACTIVATED_MUL, act, y, y, stride0, stride1, 0ul, multiplier, multiplier0,
         multiplier1, 0ul, function, 0.0, 1.0, 1.0, 0ul, 0ul, 1u, 0u, 0ul, 0u, 0ul, 0ul, 0ul, 0ul);
 }
+#endif
 
+#if defined(PROJECTION_EPILOGUE_LOGITS)
 projection_epilogue projection_logits(Out y, uint64_t stride0, uint64_t stride1, float cap) {
     return projection_epilogue(PROJECTION_LOGITS, 0, y, y, stride0, stride1, 0ul, 0ul, 0ul, 0ul, 0ul, 0, cap, 1.0,
         1.0, 0ul, 0ul, 1u, 0u, 0ul, 0u, 0ul, 0ul, 0ul, 0ul);
 }
+#endif
 
 // Where row m's outputs start (element offset): m y0, or where the
 // epilogue's outputs are gathered (`projection_gathered`), outputs[m].
@@ -311,41 +336,65 @@ void projection_put_as(projection_epilogue out_, const bool unrounded, uint m, u
         : out_.scale;
     value *= _ps;
 #endif
-    const uint64_t at = projection_out_row(out_, m) + uint64_t(n) * out_.y1;
+#if !defined(PROJECTION_EPILOGUE_ACTIVATED) && !defined(PROJECTION_EPILOGUE_ACTIVATED_MUL)     && !defined(PROJECTION_EPILOGUE_LOGITS) && !defined(PROJECTION_EPILOGUE_OUTPUT)     && !defined(PROJECTION_EPILOGUE_MIX_DOWN) && !defined(PROJECTION_EPILOGUE_MIX_UP)
+    out_put(out_.y, projection_out_row(out_, m) + (out_.column + uint64_t(n)) * out_.y1, value);
+#else
     if (out_.kind == PROJECTION_STORE) {
         out_put(out_.y, projection_out_row(out_, m) + (out_.column + uint64_t(n)) * out_.y1, value);
-    } else if (out_.kind == PROJECTION_ACTIVATED) {
-        out_put(out_.y, at, functions_activate(out_.function, element_round(out_.act, value)));
-    } else if (out_.kind == PROJECTION_ACTIVATED_MUL) {
-        const float activated = element_round(out_.act,
-            functions_activate(out_.function, element_round(out_.act, value)));
-        const uint64_t source = uint64_t(m) * out_.r0 + uint64_t(n) * out_.r1;
-        out_put(out_.y, at, activated * element_f32_at(out_.residual + source * 4ul));
-    } else if (out_.kind == PROJECTION_LOGITS) {
-        out_put(out_.y_f32, at, out_.cap > 0.0 ? functions_softcap(out_.cap, value) : value);
-    } else if (out_.kind == PROJECTION_SCATTER || out_.kind == PROJECTION_SCATTER_COMBED) {
-        const float published = unrounded ? value : element_round(out_.act, value);
-        join_scatter(out_offset(out_.y, projection_out_row(out_, m)), out_.y1,
-            out_.residual + uint64_t(projection_row(out_.rows, m)) * out_.r0 * 4ul, out_.r1,
-            out_.inject + uint64_t(m) * out_.inject0 * 4ul, out_.streams, out_.width,
-            out_.kind == PROJECTION_SCATTER_COMBED, uint64_t(n), published);
-    } else if (out_.kind == PROJECTION_MIX_LOW) {
-        const float v = seismic_div_rn(value, float(out_.streams));
-        out_put(out_.y, at, seismic_div_rn(v, 1.0 + exp(-v)));
-    } else if (out_.kind == PROJECTION_MIX_INJECT) {
-        out_put(out_.y_f32, at,
-            seismic_div_rn(2.0, 1.0 + exp(-seismic_div_rn(value, float(out_.streams)))));
-    } else if (out_.kind == PROJECTION_MIX) {
-        const float normalized = element_f32_at(out_.residual + (uint64_t(m) * out_.r0 + uint64_t(n) * out_.r1) * 4ul)
-            * element_f32_at(out_.inject + (uint64_t(m) * out_.inject0 + uint64_t(n / out_.width)) * 4ul)
-            * element_at(out_.function, out_.column, uint64_t(n));
-        const float gate = seismic_div_rn(1.0, 1.0 + exp(-value));
-        out_put(out_.y_f32, at, seismic_div_rn(gate * normalized, float(out_.streams)));
     } else {
-        const float published = unrounded ? value : element_round(out_.act, value);
-        const uint64_t source = uint64_t(projection_row(out_.rows, m)) * out_.r0 + uint64_t(n) * out_.r1;
-        out_put(out_.y, at, element_f32_at(out_.residual + source * 4ul) + published);
+        const uint64_t at = projection_out_row(out_, m) + uint64_t(n) * out_.y1;
+#if defined(PROJECTION_EPILOGUE_ACTIVATED)
+        if (out_.kind == PROJECTION_ACTIVATED) {
+            out_put(out_.y, at, functions_activate(out_.function, element_round(out_.act, value)));
+        } else
+#endif
+#if defined(PROJECTION_EPILOGUE_ACTIVATED_MUL)
+        if (out_.kind == PROJECTION_ACTIVATED_MUL) {
+            const float activated = element_round(out_.act,
+                functions_activate(out_.function, element_round(out_.act, value)));
+            const uint64_t source = uint64_t(m) * out_.r0 + uint64_t(n) * out_.r1;
+            out_put(out_.y, at, activated * element_f32_at(out_.residual + source * 4ul));
+        } else
+#endif
+#if defined(PROJECTION_EPILOGUE_LOGITS)
+        if (out_.kind == PROJECTION_LOGITS) {
+            out_put(out_.y_f32, at, out_.cap > 0.0 ? functions_softcap(out_.cap, value) : value);
+        } else
+#endif
+#if defined(PROJECTION_EPILOGUE_OUTPUT)
+        if (out_.kind == PROJECTION_SCATTER || out_.kind == PROJECTION_SCATTER_COMBED) {
+            const float published = unrounded ? value : element_round(out_.act, value);
+            join_scatter(out_offset(out_.y, projection_out_row(out_, m)), out_.y1,
+                out_.residual + uint64_t(projection_row(out_.rows, m)) * out_.r0 * 4ul, out_.r1,
+                out_.inject + uint64_t(m) * out_.inject0 * 4ul, out_.streams, out_.width,
+                out_.kind == PROJECTION_SCATTER_COMBED, uint64_t(n), published);
+        } else if (out_.kind == PROJECTION_RESIDUAL) {
+            const float published = unrounded ? value : element_round(out_.act, value);
+            const uint64_t source = uint64_t(projection_row(out_.rows, m)) * out_.r0 + uint64_t(n) * out_.r1;
+            out_put(out_.y, at, element_f32_at(out_.residual + source * 4ul) + published);
+        } else
+#endif
+#if defined(PROJECTION_EPILOGUE_MIX_DOWN)
+        if (out_.kind == PROJECTION_MIX_LOW) {
+            const float v = seismic_div_rn(value, float(out_.streams));
+            out_put(out_.y, at, seismic_div_rn(v, 1.0 + exp(-v)));
+        } else if (out_.kind == PROJECTION_MIX_INJECT) {
+            out_put(out_.y_f32, at,
+                seismic_div_rn(2.0, 1.0 + exp(-seismic_div_rn(value, float(out_.streams)))));
+        } else
+#endif
+#if defined(PROJECTION_EPILOGUE_MIX_UP)
+        if (out_.kind == PROJECTION_MIX) {
+            const float normalized = element_f32_at(out_.residual + (uint64_t(m) * out_.r0 + uint64_t(n) * out_.r1) * 4ul)
+                * element_f32_at(out_.inject + (uint64_t(m) * out_.inject0 + uint64_t(n / out_.width)) * 4ul)
+                * element_at(out_.function, out_.column, uint64_t(n));
+            const float gate = seismic_div_rn(1.0, 1.0 + exp(-value));
+            out_put(out_.y_f32, at, seismic_div_rn(gate * normalized, float(out_.streams)));
+        } else
+#endif
+        {}
     }
+#endif
 }
 
 void projection_put(projection_epilogue out_, uint m, uint n, float value) {
@@ -354,6 +403,7 @@ void projection_put(projection_epilogue out_, uint m, uint n, float value) {
 
 // Publishes one paired feature from its gate and up sums.
 void projection_put_pair(projection_epilogue out_, uint m, uint n, float gate_sum, float up_sum) {
+#if defined(PROJECTION_EPILOGUE_MUL) || defined(PROJECTION_EPILOGUE_GLU) || defined(PROJECTION_EPILOGUE_SILU_MUL)
 #if defined(PROJECTION_SCALED)
     const float _ps1 = out_.scale_ptr != 0ul
         ? element_f32_at(out_.scale_ptr + uint64_t(n) * out_.scale_stride * 4ul)
@@ -365,11 +415,18 @@ void projection_put_pair(projection_epilogue out_, uint m, uint n, float gate_su
     up_sum *= _ps2;
 #endif
     const uint64_t at = projection_out_row(out_, m) + uint64_t(n) * out_.y1;
+#if defined(PROJECTION_EPILOGUE_MUL)
+#if !defined(PROJECTION_EPILOGUE_GLU) && !defined(PROJECTION_EPILOGUE_SILU_MUL)
+    out_put(out_.y_f32, at, gate_sum * up_sum);
+#else
     if (out_.kind == PROJECTION_MUL) {
         out_put(out_.y_f32, at, gate_sum * up_sum);
         return;
     }
-#if defined(PROJECTION_GLU_LIMIT)
+#endif
+#endif
+#if defined(PROJECTION_EPILOGUE_GLU) || defined(PROJECTION_EPILOGUE_SILU_MUL)
+#if defined(PROJECTION_EPILOGUE_GLU) && defined(PROJECTION_GLU_LIMIT)
     // PROJECTION_GLU_LIMIT, the entry's nonzero LB: for function 0/1/2 the F32
     // bits of its clamp limit L; for function 3 (SITU) two packed BF16 caps
     // `(gate_cap_bf16 << 16) | up_cap_bf16`.
@@ -393,10 +450,18 @@ void projection_put_pair(projection_epilogue out_, uint m, uint n, float gate_su
     const float gate = element_round(out_.act, gate_sum);
     const float up = element_round(out_.act, up_sum);
 #endif
+#if defined(PROJECTION_EPILOGUE_GLU) && defined(PROJECTION_EPILOGUE_SILU_MUL)
     const float activated = out_.kind == PROJECTION_GLU
         ? element_round(out_.act, functions_activate(out_.function, gate))
         : projection_silu_rounded(out_.act, gate);
+#elif defined(PROJECTION_EPILOGUE_GLU)
+    const float activated = element_round(out_.act, functions_activate(out_.function, gate));
+#else
+    const float activated = projection_silu_rounded(out_.act, gate);
+#endif
     out_put(out_.y, at, activated * up);
+#endif
+#endif
 }
 
 // Rows of one weight tensor from row `first` (expert-stacked weights start
@@ -1984,15 +2049,6 @@ struct projection_ord_acc {
         PROJECTION_ORD_FMA_ONE(15u, MAXM_EXPR, W_VAR, (ACC_VAR).r3.w) \
     } while (false)
 
-#define PROJECTION_ORD_PUT_ONE(R_LIT, MAXM_EXPR, VAL_EXPR) \
-    if ((R_LIT) < (MAXM_EXPR) && (R_LIT) < uint(SEISMIC_CONST_VERIFY_ROWS)) { \
-        if ((R_LIT) < _pog_m) { \
-            float _pog_sum; \
-            PROJECTION_ORDERED_COMBINE8_INLINE((VAL_EXPR), _pog_sum); \
-            if (_pog_w_row < _pog_n && _pog_u == 0u) \
-                projection_put(_pog_out, (R_LIT), _pog_w_row, _pog_sum); \
-        } \
-    }
 
 #define projection_ordered_gemv_ex(KIND_ARG, PUBLISH_ARG, MAXM_ARG, DENSE_ONLY_ARG, IN_ARG, OUT_ARG, W_ARG, \
     PUB_OUT_ARG, PUB_S0_ARG, PUB_S1_ARG, PUB_ROWS_ARG, M_ARG, N_ARG, K_ARG, LOCAL_TILE_ARG) \
@@ -2159,27 +2215,6 @@ void projection_ord_gemm_fma_row(inout vec4 acc_lo, inout vec4 acc_hi, float xva
         } \
     } while (false)
 
-#define PROJECTION_ORD_GEMM_PUB_ONE(OUT_R, J_LIT, VAL) \
-    do { \
-        float _pomp_sum; \
-        PROJECTION_ORDERED_COMBINE8_INLINE((VAL), _pomp_sum); \
-        const uint _pomp_c = _pom_tn * 32u + 8u * _pom_gn + (J_LIT); \
-        if (_pom_u == 0u && (OUT_R) < _pom_m && _pomp_c < _pom_n) \
-            projection_put(_pom_out, (OUT_R), _pomp_c, _pomp_sum); \
-    } while (false)
-
-#define PROJECTION_ORD_GEMM_PUB_ROW(OUT_R, ACC_LO, ACC_HI) \
-    do { \
-        PROJECTION_ORD_GEMM_PUB_ONE((OUT_R), 0u, (ACC_LO).x); \
-        PROJECTION_ORD_GEMM_PUB_ONE((OUT_R), 1u, (ACC_LO).y); \
-        PROJECTION_ORD_GEMM_PUB_ONE((OUT_R), 2u, (ACC_LO).z); \
-        PROJECTION_ORD_GEMM_PUB_ONE((OUT_R), 3u, (ACC_LO).w); \
-        PROJECTION_ORD_GEMM_PUB_ONE((OUT_R), 4u, (ACC_HI).x); \
-        PROJECTION_ORD_GEMM_PUB_ONE((OUT_R), 5u, (ACC_HI).y); \
-        PROJECTION_ORD_GEMM_PUB_ONE((OUT_R), 6u, (ACC_HI).z); \
-        PROJECTION_ORD_GEMM_PUB_ONE((OUT_R), 7u, (ACC_HI).w); \
-    } while (false)
-
 #define projection_ordered_gemm(KIND_ARG, IN_ARG, OUT_ARG, W_ARG, M_ARG, N_ARG, K_ARG, TILE_M_ARG, TILE_N_ARG) \
     do { \
         const int _pom_kind = (KIND_ARG); \
@@ -2289,19 +2324,30 @@ void projection_ord_gemm_fma_row(inout vec4 acc_lo, inout vec4 acc_hi, float xva
                     PROJECTION_SH_F32_STORE(_pom_dst + (8u * _pom_s_dec + 7u) * 36u + _pom_c_dec, _pom_nw1.w); \
                 } \
             } \
-            bool _pom_lo_pub; \
-            if (seismic_steer(_pom_lo_pub, _pom_has_lo)) { \
-                PROJECTION_ORD_GEMM_PUB_ROW(_pom_act_lo + 0u, _pom_a0_0l, _pom_a0_0h); \
-                PROJECTION_ORD_GEMM_PUB_ROW(_pom_act_lo + 1u, _pom_a0_1l, _pom_a0_1h); \
-                PROJECTION_ORD_GEMM_PUB_ROW(_pom_act_lo + 2u, _pom_a0_2l, _pom_a0_2h); \
-                PROJECTION_ORD_GEMM_PUB_ROW(_pom_act_lo + 3u, _pom_a0_3l, _pom_a0_3h); \
-            } \
-            bool _pom_hi_pub; \
-            if (seismic_steer(_pom_hi_pub, _pom_has_hi)) { \
-                PROJECTION_ORD_GEMM_PUB_ROW(_pom_act_hi + 0u, _pom_a1_0l, _pom_a1_0h); \
-                PROJECTION_ORD_GEMM_PUB_ROW(_pom_act_hi + 1u, _pom_a1_1l, _pom_a1_1h); \
-                PROJECTION_ORD_GEMM_PUB_ROW(_pom_act_hi + 2u, _pom_a1_2l, _pom_a1_2h); \
-                PROJECTION_ORD_GEMM_PUB_ROW(_pom_act_hi + 3u, _pom_a1_3l, _pom_a1_3h); \
+            [[dont_unroll]] for (uint _pom_h = 0u; _pom_h < 2u; ++_pom_h) { \
+                bool _pom_pub; \
+                if (seismic_steer(_pom_pub, _pom_h == 0u ? _pom_has_lo : _pom_has_hi)) { \
+                    const uint _pomp_base_r = _pom_h == 0u ? _pom_act_lo : _pom_act_hi; \
+                    [[dont_unroll]] for (uint _pom_r = 0u; _pom_r < 4u; ++_pom_r) { \
+                        const vec4 _pomp_lo = _pom_h == 0u \
+                            ? (_pom_r == 0u ? _pom_a0_0l : _pom_r == 1u ? _pom_a0_1l : _pom_r == 2u ? _pom_a0_2l : _pom_a0_3l) \
+                            : (_pom_r == 0u ? _pom_a1_0l : _pom_r == 1u ? _pom_a1_1l : _pom_r == 2u ? _pom_a1_2l : _pom_a1_3l); \
+                        const vec4 _pomp_hi = _pom_h == 0u \
+                            ? (_pom_r == 0u ? _pom_a0_0h : _pom_r == 1u ? _pom_a0_1h : _pom_r == 2u ? _pom_a0_2h : _pom_a0_3h) \
+                            : (_pom_r == 0u ? _pom_a1_0h : _pom_r == 1u ? _pom_a1_1h : _pom_r == 2u ? _pom_a1_2h : _pom_a1_3h); \
+                        const uint _pomp_out_r = _pomp_base_r + _pom_r; \
+                        [[dont_unroll]] for (uint _pom_j = 0u; _pom_j < 8u; ++_pom_j) { \
+                            const vec4 _pomp_v = (_pom_j < 4u) ? _pomp_lo : _pomp_hi; \
+                            const uint _pomp_k = _pom_j & 3u; \
+                            const float _pomp_val = _pomp_k == 0u ? _pomp_v.x : _pomp_k == 1u ? _pomp_v.y : _pomp_k == 2u ? _pomp_v.z : _pomp_v.w; \
+                            float _pomp_sum; \
+                            PROJECTION_ORDERED_COMBINE8_INLINE(_pomp_val, _pomp_sum); \
+                            const uint _pomp_c = _pom_tn * 32u + 8u * _pom_gn + _pom_j; \
+                            if (_pom_pub && _pom_u == 0u && _pomp_out_r < _pom_m && _pomp_c < _pom_n) \
+                                projection_put(_pom_out, _pomp_out_r, _pomp_c, _pomp_sum); \
+                        } \
+                    } \
+                } \
             } \
         } \
     } while (false)

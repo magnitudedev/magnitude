@@ -37,6 +37,7 @@ int routed_gate_up_routing_source(uint choice) {
         || (int(SEISMIC_PARAM_LATE) == 2 && (source).code >= 0)                                                 \
         || (int(SEISMIC_PARAM_LATE) == 3 && !slab_source_none(source))                                          \
         || (int(SEISMIC_PARAM_LATE) == 1 && !slab_source_none(source) && routed_gate_up_routing_source(c) == -1))
+#define PROJECTION_EPILOGUE_GLU
 #include "lib/routed/routed.glsl"
 
 #define ROUTED_GATE_UP_PRODUCT SEISMIC_OUT_PRODUCT

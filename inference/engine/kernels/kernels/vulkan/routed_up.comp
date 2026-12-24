@@ -8,6 +8,7 @@
 #define KERNEL_A SEISMIC_ELEMENT_A
 #define KERNEL_W0 SEISMIC_EXPERT_UP
 #include "lib/core/activation.glsl"
+#define PROJECTION_EPILOGUE_ACTIVATED
 #include "lib/routed/routed.glsl"
 
 #define ROUTED_UP_PRODUCT SEISMIC_RESULT_0_OUT
