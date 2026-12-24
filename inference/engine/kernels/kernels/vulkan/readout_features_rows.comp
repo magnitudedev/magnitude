@@ -84,22 +84,33 @@ void readout_features_rows() {
     const bool store_vec = hidden_vec && features_vec && norm_vec;
     float squares = 0.0;
 #if SEISMIC_STATIC_D <= 8192
-    vec4 cached[8];
+    vec4 c0 = vec4(0.0), c1 = vec4(0.0), c2 = vec4(0.0), c3 = vec4(0.0);
+    vec4 c4 = vec4(0.0), c5 = vec4(0.0), c6 = vec4(0.0), c7 = vec4(0.0);
     float tail_cached = 0.0;
     const uint base = thread * 4u;
     const uint tail = width4 + thread;
     if (hidden_vec) {
-        [[unroll]] for (uint slot = 0u; slot < 8u; ++slot) {
-            const uint i = base + slot * step4;
-            if (i < width4) {
-                const vec4 v = element_vec4_at(src + uint64_t(i) * 4ul);
-                cached[slot] = v;
-                squares = seismic_fma_rn(v.x, v.x, squares);
-                squares = seismic_fma_rn(v.y, v.y, squares);
-                squares = seismic_fma_rn(v.z, v.z, squares);
-                squares = seismic_fma_rn(v.w, v.w, squares);
-            }
+#define READOUT_CACHE_LOAD(SLOT, DST)                                        \
+        {                                                                    \
+            const uint _i = base + (SLOT) * step4;                           \
+            if (_i < width4) {                                               \
+                const vec4 _v = element_vec4_at(src + uint64_t(_i) * 4ul);   \
+                (DST) = _v;                                                  \
+                squares = seismic_fma_rn(_v.x, _v.x, squares);               \
+                squares = seismic_fma_rn(_v.y, _v.y, squares);               \
+                squares = seismic_fma_rn(_v.z, _v.z, squares);               \
+                squares = seismic_fma_rn(_v.w, _v.w, squares);               \
+            }                                                                \
         }
+        READOUT_CACHE_LOAD(0u, c0)
+        READOUT_CACHE_LOAD(1u, c1)
+        READOUT_CACHE_LOAD(2u, c2)
+        READOUT_CACHE_LOAD(3u, c3)
+        READOUT_CACHE_LOAD(4u, c4)
+        READOUT_CACHE_LOAD(5u, c5)
+        READOUT_CACHE_LOAD(6u, c6)
+        READOUT_CACHE_LOAD(7u, c7)
+#undef READOUT_CACHE_LOAD
         if (tail < width) {
             tail_cached = element_f32_at(src + uint64_t(tail) * 4ul);
             squares = seismic_fma_rn(tail_cached, tail_cached, squares);
@@ -113,10 +124,13 @@ void readout_features_rows() {
     REDUCE_GROUP_SUM_INLINE(squares, 0u, squares);
     const float inverse = inversesqrt(seismic_div_rn(squares, float(width)) + epsilon);
     if (store_vec) {
-        [[unroll]] for (uint slot = 0u; slot < 8u; ++slot) {
+        for (uint slot = 0u; slot < 8u; ++slot) {
             const uint i = base + slot * step4;
             if (i < width4) {
-                const vec4 r = (cached[slot] * inverse) * readout_load_norm4(norm, i);
+                const vec4 v = slot < 4u
+                    ? (slot < 2u ? (slot == 0u ? c0 : c1) : (slot == 2u ? c2 : c3))
+                    : (slot < 6u ? (slot == 4u ? c4 : c5) : (slot == 6u ? c6 : c7));
+                const vec4 r = (v * inverse) * readout_load_norm4(norm, i);
                 readout_put4(features, out_row, i, r);
             }
         }
@@ -125,10 +139,12 @@ void readout_features_rows() {
                 (tail_cached * inverse) * element_at(FEATURES_NORM, norm, uint64_t(tail)));
         }
     } else if (hidden_vec) {
-        [[unroll]] for (uint slot = 0u; slot < 8u; ++slot) {
+        for (uint slot = 0u; slot < 8u; ++slot) {
             const uint i = base + slot * step4;
             if (i < width4) {
-                const vec4 v = cached[slot];
+                const vec4 v = slot < 4u
+                    ? (slot < 2u ? (slot == 0u ? c0 : c1) : (slot == 2u ? c2 : c3))
+                    : (slot < 6u ? (slot == 4u ? c4 : c5) : (slot == 6u ? c6 : c7));
                 out_put(features, out_row + uint64_t(i + 0u) * SEISMIC_RESULT_0_STRIDE_1,
                     (v.x * inverse) * element_at(FEATURES_NORM, norm, uint64_t(i + 0u) * SEISMIC_NORM_STRIDE_0));
                 out_put(features, out_row + uint64_t(i + 1u) * SEISMIC_RESULT_0_STRIDE_1,

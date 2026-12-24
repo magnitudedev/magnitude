@@ -33,13 +33,13 @@ REQUIRE_DIVISOR_BELOW_2_16(flash_keys_below_2_16, FLASH_KEYS);
 #define FLASH_FACTORS 256u
 #define FLASH_INF uintBitsToFloat(0x7f800000u)
 // The widest output window a device takes in one pass: the whole head (256
-// columns) where cooperative matrices support wide accumulator arrays
-// (`SEISMIC_HAS_MATRIX && SEISMIC_HAS_WIDE_ACCUMULATORS`) or on 32-lane
-// non-matrix devices (`!SEISMIC_HAS_MATRIX && SEISMIC_SUBGROUP_LANES == 32`,
-// where `float c[128]` fits in 256 VGPRs/lane without spilling on Wave32
-// RDNA2/Pascal and halves wide-head K/V passes), or 64 columns on 64-lane
-// (Wave64 / GCN) and narrow-accumulator devices (`float c[32]`).
-#if (SEISMIC_HAS_MATRIX && SEISMIC_HAS_WIDE_ACCUMULATORS) || (!SEISMIC_HAS_MATRIX && SEISMIC_SUBGROUP_LANES == 32)
+// columns) where the device's `wide_accumulators` probe confirmed support (16
+// cooperative-matrix fragments on matrix devices, or 128 scalar fp32
+// accumulators/lane without scratch spilling on 32-lane non-matrix devices such
+// as RDNA2/Pascal), or 64 columns on narrow-register devices (Intel 128-GRF
+// SIMD32 Xe/Arc, 64-lane Wave64 GCN/Adreno, and narrow-accumulator matrix
+// drivers, Issues #395/#693).
+#if SEISMIC_HAS_WIDE_ACCUMULATORS
 #define FLASH_WINDOW FLASH_MAX_W
 #define FLASH_WIDE_WINDOW 1
 #else

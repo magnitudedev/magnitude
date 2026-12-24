@@ -454,9 +454,10 @@ bool packets_detail_staged = false;
 // `WorkgroupMemoryExplicitLayoutKHR` block on Windows `AMD_PROPRIETARY` LLPC
 // (#500, #716).
 #define PACKETS_DETAIL_STAGE_GRID8(AXES, PLACE) \
-    for (uint _pst_i = SEISMIC_THREAD; _pst_i < PACKETS_DETAIL_TABLE_WORDS_OF(AXES); _pst_i += _pst_threads) \
-        seismic_shared_u32[PACKETS_DETAIL_TABLES_AT + (PLACE) + _pst_i] = \
-            PACKETS_DETAIL_CAT(GRIDS_TABLE_, AXES(SEISMIC_AXIS_CODES_GRID))[_pst_i >> 1u][_pst_i & 1u];
+    for (uint _pst_i = SEISMIC_THREAD; _pst_i < PACKETS_DETAIL_TABLE_WORDS_OF(AXES); _pst_i += _pst_threads) { \
+        const uvec2 _pst_pt = PACKETS_DETAIL_CAT(GRIDS_TABLE_, AXES(SEISMIC_AXIS_CODES_GRID))[_pst_i >> 1u]; \
+        seismic_shared_u32[PACKETS_DETAIL_TABLES_AT + (PLACE) + _pst_i] = (_pst_i & 1u) == 0u ? _pst_pt.x : _pst_pt.y; \
+    }
 #define PACKETS_DETAIL_STAGE_GRID4(AXES, PLACE) \
     for (uint _pst_i = SEISMIC_THREAD; _pst_i < PACKETS_DETAIL_TABLE_WORDS_OF(AXES); _pst_i += _pst_threads) \
         seismic_shared_u32[PACKETS_DETAIL_TABLES_AT + (PLACE) + _pst_i] = PACKETS_DETAIL_CAT(GRIDS_TABLE_, AXES(SEISMIC_AXIS_CODES_GRID))[_pst_i];
@@ -1103,13 +1104,17 @@ uint packets_detail_trellis_lut(const int kind, uint index) {
     return 0u;
 }
 
+uint packets_detail_uvec4_at(uvec4 v, uint i) {
+    return i == 0u ? v.x : (i == 1u ? v.y : (i == 2u ? v.z : v.w));
+}
+
 uint packets_detail_trellis_quad(const int kind, packets_packet packet, uint q) {
     const uint planes = uint(PACKETS_DETAIL_AXIS(kind, SEISMIC_AXIS_CODE_LOW_BITS));
     uint acc = 0u;
     [[unroll]] for (uint k = 0u; k < 4u; ++k) {
         if (k < planes) {
-            const uint w = packet.low[k];
-            const uint c = packet.trellis_carry[k];
+            const uint w = packets_detail_uvec4_at(packet.low, k);
+            const uint c = packets_detail_uvec4_at(packet.trellis_carry, k);
             const uint raw = q < 3u
                 ? (((c << (4u + 4u * q)) | (w >> (28u - 4u * q))) & 0x3fffu)
                 : ((w >> (28u - 4u * q)) & 0x3fffu);
@@ -1221,6 +1226,10 @@ float packets_detail_local_value(const int kind, uint code, uint bits) {
 // an add of a value's own split bit fields (`(p & ~7) + (p & 7)`, as an
 // address or a value) in the GEMV, while `p` itself, or the fields joined
 // with `|`, compile.
+// Exact 2^e for a compile-time representation exponent e in [-126, 127]
+// (avoids `OpExtInst Ldexp` across Vulkan drivers).
+#define PACKETS_DETAIL_POW2(E) uintBitsToFloat(uint(127 + (E)) << 23u)
+
 void packets_detail_coefficients(const int kind, uint64_t row, packets_rows16 geometry, uint p, inout packets_packet packet) {
     const int coeff = PACKETS_DETAIL_AXIS(kind, SEISMIC_AXIS_COEFF), scale = PACKETS_DETAIL_AXIS(kind, SEISMIC_AXIS_COEFF_SCALE);
     // A minimum: a direct group's stored bias, or a hierarchical group's
@@ -1238,7 +1247,7 @@ void packets_detail_coefficients(const int kind, uint64_t row, packets_rows16 ge
         if (groups == 2u && !minimum) {
             // The packet's two scales are adjacent: one load.
             const vec2 stored = packets_detail_scale_pair_at(scale, row + geometry.supers + uint64_t(first * bytes));
-            const vec2 scales = code_exponent != 0 ? ldexp(stored, ivec2(code_exponent)) : stored;
+            const vec2 scales = code_exponent != 0 ? stored * PACKETS_DETAIL_POW2(code_exponent) : stored;
             packet.scale0 = scales.x;
             packet.scale1 = scales.y;
             return;
@@ -1250,7 +1259,7 @@ void packets_detail_coefficients(const int kind, uint64_t row, packets_rows16 ge
                 // coefficient group).
                 const uint64_t at = row + geometry.supers + uint64_t(first + g) * (minimum ? 2u * bytes : bytes);
                 const float stored = packets_detail_scale_at(scale, at);
-                packets_detail_set_group(packet, g, code_exponent != 0 ? ldexp(stored, code_exponent) : stored, minimum,
+                packets_detail_set_group(packet, g, code_exponent != 0 ? stored * PACKETS_DETAIL_POW2(code_exponent) : stored, minimum,
                     minimum ? packets_detail_scale_at(scale, at + uint64_t(bytes)) : 0.0);
             }
         }
@@ -1265,9 +1274,9 @@ void packets_detail_coefficients(const int kind, uint64_t row, packets_rows16 ge
         const int exponent = PACKETS_DETAIL_AXIS(kind, SEISMIC_AXIS_COEFF_EXPONENT);
         // The scale factor and the minimum factor after it, one load.
         const vec2 stored = minimum ? packets_detail_scale_pair_at(scale, factors) : vec2(packets_detail_scale_at(scale, factors), 0.0);
-        const float factor = exponent + code_exponent != 0 ? ldexp(stored.x, exponent + code_exponent) : stored.x;
+        const float factor = exponent + code_exponent != 0 ? stored.x * PACKETS_DETAIL_POW2(exponent + code_exponent) : stored.x;
         const float minimum_factor = minimum ? float(PACKETS_DETAIL_AXIS(kind, SEISMIC_AXIS_COEFF_BIAS_SIGN))
-            * (exponent != 0 ? ldexp(stored.y, exponent) : stored.y) : 0.0;
+            * (exponent != 0 ? stored.y * PACKETS_DETAIL_POW2(exponent) : stored.y) : 0.0;
         // The packet's local field: per group a local code, then its minimum
         // code, LOCAL_BITS each; a local code's low LOCAL_SCALE_BITS bits are
         // its scale code.
@@ -1318,7 +1327,7 @@ void packets_detail_coefficients(const int kind, uint64_t row, packets_rows16 ge
                     const uint code = (field >> (g * width)) & mask;
                     const float local = packets_detail_local_value(kind, code & scale_mask, scale_bits);
                     const float group_scale = factor * local;
-                    const float term = ldexp(stored.x * local, signed_exponent);
+                    const float term = (stored.x * local) * PACKETS_DETAIL_POW2(signed_exponent);
                     packets_detail_set_group(packet, g, group_scale, true, (code >> scale_bits) != 0u ? -term : term);
                 }
             }
@@ -1596,13 +1605,13 @@ void packets_detail_decode(const int kind, packets_packet packet, uint step, con
 #if !defined(PACKETS_CONFIG_TRELLIS_COARSE) && (PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODE_HIGH_BITS, 2) || PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODE_HIGH_BITS, 4))
         const uint res_bits = uint(PACKETS_DETAIL_AXIS(kind, SEISMIC_AXIS_CODE_HIGH_BITS));
         if (res_bits == 2u) {
-            const uint r16 = (packet.trellis_res[step >> 1u] >> (16u * (step & 1u))) & 0xffffu;
+            const uint r16 = (((step >> 1u) == 0u ? packet.trellis_res.x : packet.trellis_res.y) >> (16u * (step & 1u))) & 0xffffu;
             const ivec4 ev_q = (ivec4((uvec4(r16) >> uvec4(0u, 4u, 8u, 12u)) & 3u) << 1) - 3;
             const ivec4 od_q = (ivec4((uvec4(r16) >> uvec4(2u, 6u, 10u, 14u)) & 3u) << 1) - 3;
             even = fma(vec4(ev_q), vec4(packet.trellis_rel_scale), even);
             odd = fma(vec4(od_q), vec4(packet.trellis_rel_scale), odd);
         } else if (res_bits == 4u) {
-            const uint r32 = packet.trellis_res[step];
+            const uint r32 = packets_detail_uvec4_at(packet.trellis_res, step);
             const ivec4 ev_q = (ivec4((uvec4(r32) >> uvec4(0u, 8u, 16u, 24u)) & 15u) << 1) - 15;
             const ivec4 od_q = (ivec4((uvec4(r32) >> uvec4(4u, 12u, 20u, 28u)) & 15u) << 1) - 15;
             even = fma(vec4(ev_q), vec4(packet.trellis_rel_scale), even);

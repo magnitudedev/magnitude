@@ -401,19 +401,31 @@ uvec4 history_piece_affine(const uint b, uint64_t code_row, Stored pair_row, uin
         const vec4 hi = history_unpack_u8(pair.y);
         vec4 even = vec4(lo.x, lo.z, hi.x, hi.z);
         vec4 odd = vec4(lo.y, lo.w, hi.y, hi.w);
-        [[unroll]] for (uint i = 0u; i < 4u; ++i) {
-            even[i] = seismic_fma_rn(even[i], sz.x, sz.y);
-            odd[i] = seismic_fma_rn(odd[i], sz.x, sz.y);
-        }
+        even = vec4(
+            seismic_fma_rn(even.x, sz.x, sz.y),
+            seismic_fma_rn(even.y, sz.x, sz.y),
+            seismic_fma_rn(even.z, sz.x, sz.y),
+            seismic_fma_rn(even.w, sz.x, sz.y));
+        odd = vec4(
+            seismic_fma_rn(odd.x, sz.x, sz.y),
+            seismic_fma_rn(odd.y, sz.x, sz.y),
+            seismic_fma_rn(odd.z, sz.x, sz.y),
+            seismic_fma_rn(odd.w, sz.x, sz.y));
         return element_pack8(ELEMENT_F16, even, odd);
     } else {
         const uint w0 = element_u32_at(word);
         vec4 even = history_unpack_u8(w0 & 0x0f0f0f0fu);
         vec4 odd = history_unpack_u8((w0 >> 4u) & 0x0f0f0f0fu);
-        [[unroll]] for (uint i = 0u; i < 4u; ++i) {
-            even[i] = seismic_fma_rn(even[i], sz.x, sz.y);
-            odd[i] = seismic_fma_rn(odd[i], sz.x, sz.y);
-        }
+        even = vec4(
+            seismic_fma_rn(even.x, sz.x, sz.y),
+            seismic_fma_rn(even.y, sz.x, sz.y),
+            seismic_fma_rn(even.z, sz.x, sz.y),
+            seismic_fma_rn(even.w, sz.x, sz.y));
+        odd = vec4(
+            seismic_fma_rn(odd.x, sz.x, sz.y),
+            seismic_fma_rn(odd.y, sz.x, sz.y),
+            seismic_fma_rn(odd.z, sz.x, sz.y),
+            seismic_fma_rn(odd.w, sz.x, sz.y));
         return element_pack8(ELEMENT_F16, even, odd);
     }
 }

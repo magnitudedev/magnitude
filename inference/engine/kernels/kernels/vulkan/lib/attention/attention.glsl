@@ -357,11 +357,6 @@ void attn_lv_round_a(inout attn_lv x) {
         attn_lv_set(x, i, element_round(ACTIVATION_A, attn_lv_get(x, i)));
 }
 
-void attn_lv_ldexp(inout attn_lv x, int e) {
-    for (uint i = 0u; i < ATTENTION_E; ++i)
-        attn_lv_set(x, i, ldexp(attn_lv_get(x, i), e));
-}
-
 attn_lv attn_lv_load_stored(Stored source, uint64_t index) {
     attn_lv x = attn_lv_zero();
     if (ATTENTION_E % 8u == 0u && stored_aligned16(source) && (index & 7ul) == 0ul) {

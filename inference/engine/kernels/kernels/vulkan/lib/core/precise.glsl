@@ -4,7 +4,8 @@
 // arguments). These use Cody-Waite reduction by ln 2 (fused products) and a
 // degree-8 Taylor polynomial on |r| <= ln(2) / 2 (truncation below 2^-27),
 // so the result is within about 1 ulp. Results below the normal range flush
-// to zero (`ldexp` is defined for exponents in [-126, 128] only).
+// to zero (the integer exponent k lies in [-126, 128] and is split into two
+// normal powers of two so no `OpExtInst Ldexp` is emitted).
 //
 // This file is independent of any entry ABI.
 
@@ -25,5 +26,8 @@ float precise_exp(float x) {
     p = seismic_fma_rn(p, r, 0.5);
     p = seismic_fma_rn(p, r, 1.0);
     p = seismic_fma_rn(p, r, 1.0);
-    return ldexp(p, int(k));
+    const int ki = int(k);
+    const int k0 = ki >> 1;
+    const int k1 = ki - k0;
+    return (p * uintBitsToFloat(uint(k0 + 127) << 23u)) * uintBitsToFloat(uint(k1 + 127) << 23u);
 }

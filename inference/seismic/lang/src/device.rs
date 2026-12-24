@@ -659,6 +659,7 @@ properties! {
     probes {
         // `seismic_vulkan::probe`: each probe's kernel and its expected result.
         rte_32_division: Support,
+        denorm_preserve_32: Support,
         float16_arithmetic: Support,
         logical_subgroup_ops: Support,
         shader_fma_32: Support,
@@ -705,14 +706,14 @@ properties! {
             & query(cooperative_matrix_f16_16x16x16)
             & probe(float16_arithmetic)
             & probe(cooperative_matrix_f16);
-        // A subgroup's cooperative-matrix accumulator arrays of 8 and 16
-        // fragments in the flash-attention body compute correctly: the
-        // NVIDIA 580 compiler was seen returning wrong outputs for wide
-        // accumulator arrays in an earlier form of the body.
-        wide_accumulators: Support = query(cooperative_matrix)
-            & query(cooperative_matrix_f16_16x16x16)
-            & probe(float16_arithmetic)
-            & probe(wide_accumulators);
+        // Wide per-subgroup output accumulators (`FLASH_WINDOW = 256` and
+        // double-buffered non-matrix GEMM): on cooperative-matrix devices, 8-
+        // and 16-fragment accumulator arrays compute accurately (catching the
+        // NVIDIA 580 compiler bug); on 32-lane non-matrix devices, 128 live
+        // fp32 accumulators per lane fit in hardware registers without scratch
+        // spilling (separating 256-VGPR RDNA2/Pascal from 128-GRF SIMD32 Intel
+        // Xe/Arc).
+        wide_accumulators: Support = probe(wide_accumulators);
         // `RoundingModeRTE 32` forms and rounds fp32 as declared: the NVIDIA
         // 580 driver's compiler traps on fp32 `OpFDiv` under it.
         rounding_rte_32: Support = query(shader_rounding_mode_rte_float32) & probe(rte_32_division);
@@ -725,7 +726,12 @@ properties! {
         mixed_dot: Support = query(integer_dot_product_4x8_mixed_signedness_accelerated);
         f32_atomic_add: Support = query(shader_buffer_float32_atomic_add);
         shared_int64_atomics: Support = query(shader_shared_int64_atomics);
-        denorm_preserve_32: Support = query(shader_denorm_preserve_float32);
+        // `DenormPreserve 32` preserves fp32 subnormals and computes uniform and
+        // lane-varying `inversesqrt`, `log2`, `sqrt`, and `1/x` accurately: Mesa
+        // RADV/ACO < 26.2.5 on AMD GFX6-9 (Polaris/Vega/Renoir) miscompiles
+        // `emit_scaled_op` under `DenormPreserve 32` (illegal VOP3 `v_cndmask_b32`
+        // with two SGPR operands), corrupting RMSNorm `inversesqrt` (#717, #749, #757).
+        denorm_preserve_32: Support = query(shader_denorm_preserve_float32) & probe(denorm_preserve_32);
         // `VK_KHR_shader_fma` (`OpFmaKHR` / `SPV_KHR_fma`): verified bit-exact
         // fused fp32 FMA on hardware; degrades cleanly to GLSL `fma` if broken (#749).
         fma_32: Support = query(shader_fma_float32) & probe(shader_fma_32);
@@ -951,6 +957,7 @@ mod tests {
         let answers = Answers { matrix: Some(true), later_asked: Default::default() };
         let unmeasured = vulkan::describe(&answers, &vulkan::Probed::default()).unwrap();
         assert!(!unmeasured.rounding_rte_32.holds());
+        assert!(!unmeasured.denorm_preserve_32.holds());
         assert!(!unmeasured.float16.holds());
         assert!(!unmeasured.logical_subgroup_ops.holds());
         assert!(!unmeasured.compute_numerics.holds());
@@ -965,6 +972,7 @@ mod tests {
         let mut probed = vulkan::Probed::default();
         assert_eq!(probed.unrun().len(), <vulkan::Probed as Probes>::PROBES.len());
         probed.record("rte_32_division", ProbeResult::Answer(1)).unwrap();
+        probed.record("denorm_preserve_32", ProbeResult::Answer(1)).unwrap();
         probed.record("float16_arithmetic", ProbeResult::Answer(1)).unwrap();
         probed.record("logical_subgroup_ops", ProbeResult::Answer(1)).unwrap();
         probed.record("shader_fma_32", ProbeResult::Answer(1)).unwrap();
@@ -978,6 +986,7 @@ mod tests {
         assert_eq!(probed.unrun(), ["thread_registers"]);
         let measured = vulkan::describe(&answers, &probed).unwrap();
         assert!(measured.rounding_rte_32.holds());
+        assert!(measured.denorm_preserve_32.holds());
         assert!(measured.logical_subgroup_ops.holds());
         assert!(measured.compute_numerics.holds());
         assert!(measured.maximal_reconvergence.holds());
@@ -987,6 +996,21 @@ mod tests {
         assert_eq!(measured.registers_per_group.get(), Some(65536));
         assert_eq!(measured.registers_per_thread.get(), None);
         assert!(measured.identity().contains("registers_per_thread=unmeasured;registers_per_group=65536"));
+
+        // On non-matrix devices (`matrix = false`), `wide_accumulators` is
+        // still governed solely by its probe so wide-register Wave32 devices
+        // (RDNA2/Pascal) can hold 256-column windows while narrow-GRF devices
+        // (Intel Xe/Arc) keep 64-column windows.
+        let non_matrix = Answers { matrix: Some(false), later_asked: Default::default() };
+        let mut non_matrix_probed = vulkan::Probed::default();
+        assert!(!vulkan::describe(&non_matrix, &non_matrix_probed).unwrap().wide_accumulators.holds());
+        non_matrix_probed.record("wide_accumulators", ProbeResult::Answer(1)).unwrap();
+        let wide_non_matrix = vulkan::describe(&non_matrix, &non_matrix_probed).unwrap();
+        assert!(!wide_non_matrix.matrix.holds());
+        assert!(wide_non_matrix.wide_accumulators.holds());
+        let mut narrow_probed = vulkan::Probed::default();
+        narrow_probed.record("wide_accumulators", ProbeResult::Answer(0)).unwrap();
+        assert!(!vulkan::describe(&non_matrix, &narrow_probed).unwrap().wide_accumulators.holds());
     }
 
     #[test]

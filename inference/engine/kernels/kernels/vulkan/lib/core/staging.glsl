@@ -8,9 +8,13 @@
 // F16 is infinite either way). Scaling by a power of two keeps every value
 // within F16's range exact, and its consumer takes 2^e back exactly.
 int staging_f16_exponent(float largest) {
-    if (largest < 32768.0 || isinf(largest))
+    if (!(largest >= 32768.0) || isinf(largest))
         return 0;
-    int e;
-    frexp(largest, e);
-    return e - 15;
+    return int((floatBitsToUint(largest) >> 23u) & 0xffu) - 141;
+}
+
+// Exact 2^e for a staging exponent e in [-113, 113] (always a normal f32,
+// avoiding `OpExtInst Ldexp` / `FrexpStruct` across Vulkan drivers).
+float staging_pow2(int e) {
+    return uintBitsToFloat(uint(127 + e) << 23u);
 }

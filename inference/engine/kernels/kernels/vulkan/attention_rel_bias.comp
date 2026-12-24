@@ -784,7 +784,7 @@ uint rel_bias_item_qhead(bool is_verify, uint base_id, uint64_t kv_head, uint G_
     return is_verify ? (uint(kv_head) * G_u + ((base_id + item) % G_u)) : q_head_u;
 }
 
-#if (SEISMIC_HAS_MATRIX && SEISMIC_HAS_WIDE_ACCUMULATORS) || (!SEISMIC_HAS_MATRIX && SEISMIC_SUBGROUP_LANES == 32)
+#if SEISMIC_HAS_WIDE_ACCUMULATORS
 #define RB_FLASH_EPILOGUE_WIN 128u
 #else
 #define RB_FLASH_EPILOGUE_WIN 64u
@@ -929,14 +929,14 @@ void rel_bias_flash_tile(
         }
         const float lmax = max(max(abs(qv.x), abs(qv.y)), max(abs(qv.z), abs(qv.w)));
         const int q_exp = staging_f16_exponent(seismic_subgroup_max_f32(lmax));
-        const float inv = ldexp(1.0, -q_exp);
+        const float inv = staging_pow2(-q_exp);
         if (lane < w_quads) {
             const uint dst = (RB_SH_Q_H + item * pitch + lane * 4u) >> 1u;
             seismic_shared_u32[dst + 0u] = element_pack2(ELEMENT_F16, qv.x * inv, qv.y * inv);
             seismic_shared_u32[dst + 1u] = element_pack2(ELEMENT_F16, qv.z * inv, qv.w * inv);
         }
         if (lane == 0u)
-            seismic_shared_f32[RB_SH_Q_FACT_F + item] = ldexp(1.0, q_exp);
+            seismic_shared_f32[RB_SH_Q_FACT_F + item] = staging_pow2(q_exp);
     }
 
     if (DR_u == 16u) {
@@ -961,14 +961,14 @@ void rel_bias_flash_tile(
             }
             const float lmax = max(max(abs(rqv.x), abs(rqv.y)), max(abs(rqv.z), abs(rqv.w)));
             const int rq_exp = staging_f16_exponent(seismic_subgroup_max_f32(lmax));
-            const float inv = ldexp(1.0, -rq_exp);
+            const float inv = staging_pow2(-rq_exp);
             if (lane < 4u) {
                 const uint dst = (RB_SH_RQ_H + item * 16u + lane * 4u) >> 1u;
                 seismic_shared_u32[dst + 0u] = element_pack2(ELEMENT_F16, rqv.x * inv, rqv.y * inv);
                 seismic_shared_u32[dst + 1u] = element_pack2(ELEMENT_F16, rqv.z * inv, rqv.w * inv);
             }
             if (lane == 0u)
-                seismic_shared_f32[RB_SH_RQ_FACT_F + item] = ldexp(1.0, rq_exp);
+                seismic_shared_f32[RB_SH_RQ_FACT_F + item] = staging_pow2(rq_exp);
         }
     }
 
@@ -1154,8 +1154,8 @@ void rel_bias_flash_tile(
                             const float m23 = max(max(max(abs(p2.x), abs(p2.y)), max(abs(p2.z), abs(p2.w))),
                                                   max(max(abs(p3.x), abs(p3.y)), max(abs(p3.z), abs(p3.w))));
                             const int rp_exp = staging_f16_exponent(max(m01, m23));
-                            const float inv = ldexp(1.0, -rp_exp);
-                            seismic_shared_f32[RB_SH_RP_FACT_F + tid] = ldexp(1.0, rp_exp);
+                            const float inv = staging_pow2(-rp_exp);
+                            seismic_shared_f32[RB_SH_RP_FACT_F + tid] = staging_pow2(rp_exp);
                             const uint rp_dst = (RB_SH_RP_H + tid * 16u) >> 3u;
                             seismic_shared_uvec4[rp_dst + 0u] = uvec4(
                                 element_pack2(ELEMENT_F16, p0.x * inv, p0.y * inv),

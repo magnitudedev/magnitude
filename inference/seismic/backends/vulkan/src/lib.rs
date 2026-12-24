@@ -27,6 +27,7 @@ pub mod toolchain;
 pub mod topology;
 pub mod transfer;
 mod uniformity;
+pub mod watchdog;
 
 pub use ash::vk;
 pub use device::{Device, DeviceHandle, HeapBudget, MemoryBudget, OpenError};
@@ -36,6 +37,7 @@ pub use device_info::{
     SUBGROUP_WIDTH,
 };
 pub use graph_cost::{graph_cost, UNMEASURED as UNMEASURED_GRAPH_COST};
+pub use watchdog::WatchdogBudget;
 
 /// The programs of one opened device under its toolchain: the one way the
 /// backend's code forms a program (the runtime's program former, over the
