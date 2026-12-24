@@ -1763,6 +1763,15 @@ fn el6_coarse_readout_matches_chunk0_and_ignores_residual_plane() {
                         &make_spec(rht_mode, 1),
                     )
                     .unwrap();
+                    // On CUDA, `dense.seismic` forbids `INT8 = 1` on residual Trellis
+                    // weights (`el6`/`el8`) while defaulting non-residual `el4p2`/`el4p4`
+                    // to `INT8 = 1` for GEMM (`O > 16`). Pin `INT8 = 0` on the base
+                    // reference so `O = 32` compares BF16 GEMM against BF16 GEMM rather
+                    // than BF16 against INT8-quantized activations.
+                    let mut base_spec = make_spec(rht_mode, 0);
+                    if device.backend() == BackendName::Cuda {
+                        base_spec = base_spec.with_param("INT8", 0);
+                    }
                     let k_base_exact = declared::prepared(
                         device,
                         &magnitude_kernels::readout_project_rows::native_entry_with(
@@ -1771,7 +1780,7 @@ fn el6_coarse_readout_matches_chunk0_and_ignores_residual_plane() {
                                 OW: base_elem,
                             },
                         ),
-                        &make_spec(rht_mode, 0),
+                        &base_spec,
                     )
                     .unwrap();
 
