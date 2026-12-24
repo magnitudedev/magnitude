@@ -33395,6 +33395,9 @@ mod tests {
         let mut definition =
             test_routed_moe_definition(experts, selected, hidden, inter, Some(true));
         definition.decoder.context_limit = 256;
+        if rank0_fronts_target {
+            definition = crate::planning::fixtures::with_mtp_head(definition);
+        }
         let vocab = definition.decoder.vocabulary;
         let (directory, base_def, base_package) = fixture_valued(
             test_name,
@@ -33708,7 +33711,8 @@ mod tests {
         for (rank, device) in devices.iter().enumerate() {
             let sharded_def = shard_model_definition(&definition, &shard_plan, rank)
                 .expect("shard_model_definition");
-            let rank_method = if rank == 0 && rank0_fronts_target {
+            let rank_has_head = rank == 0 && rank0_fronts_target;
+            let rank_method = if rank_has_head {
                 PlannedMethod::Mtp {
                     greedy_proposals: 2,
                     sampled_proposals: 2,
@@ -33717,12 +33721,16 @@ mod tests {
             } else {
                 PlannedMethod::Plain
             };
+            let mut rank_prep_def = (*definition).clone();
+            if !rank_has_head {
+                rank_prep_def.head = None;
+            }
             let base_draft = ExecutionPlanner::prepare(
                 &selected_dev,
                 &pkg_manifest,
-                &definition,
+                &rank_prep_def,
                 ComponentSelection {
-                    head: false,
+                    head: rank_has_head,
                     vision: false,
                 },
                 ExecutionPath::Native,
@@ -33731,12 +33739,6 @@ mod tests {
                 default_sharded_limits_for_method(max_rows, rank_method),
             )
             .expect("prepare base draft");
-            if rank == 0 && rank0_fronts_target {
-                assert!(
-                    base_draft.load().fronts_target(),
-                    "MTP rank 0 streamed load plan must set fronts_target() so StepInputs.guesses is emitted"
-                );
-            }
             let whole = base_draft
                 .load()
                 .clone()
@@ -33762,7 +33764,13 @@ mod tests {
             let sharded_load = banked_load
                 .sliced_for_rank(&shard_plan, rank, &resolve_encoding)
                 .expect("sliced_for_rank");
-            staged.push((rank, device.clone(), base_draft, sharded_def, sharded_load));
+            if rank_has_head {
+                assert!(
+                    sharded_load.fronts_target(),
+                    "MTP rank 0 streamed load plan must set fronts_target() so StepInputs.guesses is emitted"
+                );
+            }
+            staged.push((rank, device.clone(), base_draft, sharded_def, sharded_load, rank_method));
         }
 
         let output_role = WeightRole {
@@ -33771,7 +33779,7 @@ mod tests {
         };
         let output_plans: Vec<&crate::WeightPlan> = staged
             .iter()
-            .map(|(_, _, _, _, load)| {
+            .map(|(_, _, _, _, load, _)| {
                 load.weights()
                     .find(|w| w.role == output_role)
                     .expect("output weight plan")
@@ -33788,18 +33796,32 @@ mod tests {
         let numerical_profile = crate::ResolvedNumericalProfile::standard();
         let ledgers_scope = crate::memory::ledger::Ledgers::new();
         let mut rank_inits = Vec::with_capacity(2);
-        for ((rank, device, base_draft, sharded_def, sharded_load), readout_vocab) in
+        for ((rank, device, base_draft, sharded_def, sharded_load, rank_method), readout_vocab) in
             staged.into_iter().zip(readout_vocabs)
         {
-            let state_plan =
-                plan_sharded_state(&sharded_def, &sharded_load, KvCodec::Dense, max_rows, 1u64 << 30)
-                    .expect("plan_sharded_state");
+            let state_plan = plan_sharded_state_with_method(
+                &sharded_def,
+                &sharded_load,
+                rank_method,
+                KvCodec::Dense,
+                max_rows,
+                1u64 << 30,
+            )
+            .expect("plan_sharded_state");
+            let load_for_draft = if rank == 0 && rank0_fronts_target {
+                sharded_load.clone().with_target_readout_vocabulary(readout_vocab.vocab_len)
+            } else {
+                sharded_load.clone()
+            };
             let draft = base_draft
-                .with_sharded_load(&sharded_def, sharded_load.clone())
+                .with_sharded_load(&sharded_def, load_for_draft)
                 .expect("with_sharded_load");
             let charges = Charges::tally(&device);
-            let prepare_def =
-                definition_for_readout_prepare(&sharded_def, readout_vocab).expect("prepare_def");
+            let prepare_def = if rank == 0 && rank0_fronts_target {
+                sharded_def.clone()
+            } else {
+                definition_for_readout_prepare(&sharded_def, readout_vocab).expect("prepare_def")
+            };
             let attested = AttestedPrograms::prepare_draft(
                 &draft,
                 &charges,

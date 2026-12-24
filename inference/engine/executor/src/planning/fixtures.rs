@@ -413,7 +413,7 @@ pub(crate) fn mix_site_hidden() -> u64 {
                 "S" => STREAMS,
                 "LR" => RANK,
                 "C" => u64::from(injected),
-                "DS" | "IS" => 0,
+                "DS" | "IS" | "RHT" => 0,
                 other => unreachable!("`stream_mix_down` declares no static `{other}`"),
             };
             statics.with_static(name.clone(), value)

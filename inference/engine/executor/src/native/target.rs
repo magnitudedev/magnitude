@@ -256,7 +256,7 @@ impl SiteForm {
                 // The fused form's experts are unclamped (`is_fused`).
                 limit: None,
                 expert_output_norm: None,
-                input_basis: false,
+                input_basis: binding.input_basis,
             },
             BankedFeedForward::GeneralRouted(binding)
             | BankedFeedForward::Parallel(crate::ParallelBinding { routed: binding, .. }) => Self {
@@ -1224,5 +1224,98 @@ mod tests {
             ];
             assert!(declared.iter().all(|&reads| reads), "{backend:?}: {declared:?}");
         }
+    }
+
+    /// Fused `Routed` MoE layers with Elastic (`rht256`/`wht256`) routed
+    /// experts and a non-Elastic shared expert (`shared_rht_up/down == 0`)
+    /// must propagate `binding.input_basis` into `SiteForm` so `CpuForm::of`
+    /// and `SiteShape::of` agree with `BankLayer::input_basis`.
+    #[test]
+    fn site_form_propagates_routed_input_basis_for_hybrid_elastic_moe() {
+        use crate::assessment::CpuForm;
+        use crate::experts::SiteShape;
+        use crate::planning::{BankBinding, BankedFeedForward, Placer, RecordTensor, RecordTensors, RegionWords};
+        use crate::{ExpertScales, RoutedBinding};
+        use seismic::{Element, Layout};
+
+        let bf16 = Element::bf16();
+        let q8 = Element::stored("q8g32s", Layout::Mma16).expect("q8g32s@mma16");
+        let el4 = Element::stored("el4p4", Layout::Mma16).expect("el4p4@mma16");
+        let make_binding = |input_basis: bool| RoutedBinding {
+            hidden: 2048,
+            experts: 256,
+            local_experts: 256,
+            selected: 8,
+            features: 512,
+            shared: 512,
+            normalize_selected: true,
+            norm: bf16,
+            router: bf16,
+            expert_gate: if input_basis { el4 } else { q8 },
+            expert_up: if input_basis { el4 } else { q8 },
+            expert_down: if input_basis { el4 } else { q8 },
+            // Hybrid Elastic MoE: non-Elastic Q8_0 shared expert (`shared_rht_* == 0`).
+            shared_gate: q8,
+            shared_up: q8,
+            shared_down: q8,
+            activation: bf16,
+            scales: ExpertScales::default(),
+            shared_scales: [0, 0, 0],
+            input_basis,
+            expert_rht: u64::from(input_basis),
+            shared_rht_up: 0,
+            shared_rht_down: 0,
+        };
+        let rec = |resident, matrix| RecordTensor { source: resident, resident, matrix };
+        let bank_binding = |resident| BankBinding {
+            record: RecordTensors {
+                gate: Some(rec(resident, [512, 2048])),
+                up: rec(resident, [512, 2048]),
+                down: rec(resident, [2048, 512]),
+            },
+            records: 32,
+            experts: 256,
+            selected: 8,
+            staging: 16,
+            round_records: 8,
+            widest: 256,
+            window_slots: 16,
+            window_rounds: 2,
+            conveyor: 16,
+            tier: 256,
+            placer: Placer::Tier,
+            words: RegionWords {
+                choices: 8 * magnitude_kernels::constants::VERIFY_ROWS,
+                rounds: 2,
+                flight: 2,
+                sites: 2,
+            },
+        };
+
+        let fixed_basis = Some((
+            magnitude_kernels::constants::RHT_FIXED_SEED,
+            magnitude_kernels::constants::RHT_LAYER_RHT256_FIXED as u32,
+        ));
+        let elastic_form = super::SiteForm::of(BankedFeedForward::Routed(make_binding(true)));
+        assert!(elastic_form.input_basis, "fused Elastic routed binding must set SiteForm.input_basis");
+        let elastic_cpu = CpuForm::of(&bank_binding(el4), elastic_form);
+        let elastic_shape = SiteShape::of(&elastic_cpu, fixed_basis)
+            .expect("hybrid Elastic routed + plain shared expert SiteShape must admit");
+        assert_eq!(elastic_shape.input_basis, fixed_basis);
+        assert!(
+            SiteShape::of(&elastic_cpu, None).is_err(),
+            "rotated SiteForm must reject layer without input_basis"
+        );
+
+        let plain_form = super::SiteForm::of(BankedFeedForward::Routed(make_binding(false)));
+        assert!(!plain_form.input_basis, "plain routed binding must keep SiteForm.input_basis = false");
+        let plain_cpu = CpuForm::of(&bank_binding(q8), plain_form);
+        let plain_shape = SiteShape::of(&plain_cpu, None)
+            .expect("plain routed SiteShape must admit");
+        assert_eq!(plain_shape.input_basis, None);
+        assert!(
+            SiteShape::of(&plain_cpu, fixed_basis).is_err(),
+            "unrotated SiteForm must reject layer with input_basis"
+        );
     }
 }
