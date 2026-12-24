@@ -936,6 +936,14 @@ pub(crate) struct DecodeShape<'d> {
     pub rows: &'d Dim,
 }
 
+type StreamedRht<'a, 'd, G> = (
+    <G as GraphDraft>::Binding<'a, block_fwht_256::Entry>,
+    seismic::Argument<u64>,
+    seismic::Argument<u32>,
+    &'d Dim,
+    &'d Dim,
+);
+
 impl<'p, 'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized> StreamedLayer<'p, 'a, G, W> {
     /// The routed layer of `scope` of `form` with its `bank`'s graph, when
     /// its graph reads its experts through the bank that streams them; none
@@ -1286,6 +1294,7 @@ impl<'p, 'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized> StreamedLayer<'p, '
             gate_scale,
             up_scale,
             glu_limit,
+            rht,
         } = args;
         let part_args = routed_gate_up_part::WorkflowArgs {
             normalized,
@@ -1299,6 +1308,7 @@ impl<'p, 'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized> StreamedLayer<'p, '
             gate_scale,
             up_scale,
             glu_limit,
+            rht,
             routing: routing.into(),
             step: step.into(),
             late: late.into(),
@@ -1904,6 +1914,7 @@ impl<'p, 'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized> StreamedLayer<'p, '
                 gate_scale,
                 up_scale,
                 glu_limit,
+                rht,
             } = args();
             let args = routed_gate_up_part::WorkflowArgs {
                 normalized,
@@ -1917,6 +1928,7 @@ impl<'p, 'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized> StreamedLayer<'p, '
                 gate_scale,
                 up_scale,
                 glu_limit,
+                rht,
                 routing: step.routing.tensor().into(),
                 step: step.ports.step.tensor().into(),
                 late: i32::from(late).into(),
@@ -1961,12 +1973,14 @@ impl<'p, 'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized> StreamedLayer<'p, '
         down_dimensions: &[(&str, Dim)],
         expert_down: &WorkflowTensor,
         tier_down: &WorkflowTensorView,
+        down_scale: &WorkflowTensor,
         sources: &WorkflowTensorView,
         records: RecordTensors<&mut NativePort>,
         choices: &StepChoices<'_>,
         always_project: bool,
+        rht: Option<StreamedRht<'a, '_, G>>,
         constants: &mut Vec<GraphConstant>,
-    ) -> Result<(WorkflowTensor, WorkflowTensor), GraphError> {
+    ) -> Result<(WorkflowTensorView, WorkflowTensor), GraphError> {
         let Some(BankExpansionPartEntry::Gated(gate_up)) = self.entries.expansion else {
             panic!("a gated streamed layer's bank holds its gate/up passes (`bank_expansion`)");
         };
@@ -1976,11 +1990,29 @@ impl<'p, 'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized> StreamedLayer<'p, '
         };
         let project_entry = G::pick(project, choices.rows);
         let numbers = self.numbers;
-        let routing_dims = [("FLIGHT", numbers.flight.clone()), ("P", numbers.choices.clone())];
+        let routing_dims = [("FLIGHT", numbers.flight), ("P", numbers.choices)];
         let gate_up_dims = [dimensions, &routing_dims].concat();
         let down_dims = [down_dimensions, &routing_dims].concat();
         let mut product = graph.local_for(gate_up_entry, "product", &gate_up_dims)?;
         let mut published = graph.local_for(project_entry, "published", &down_dims)?;
+        let mut rht_state = match rht {
+            Some((rht_entry, seed, layer, selected, intermediate)) => {
+                let total_rows = choices.rows * *selected;
+                let rht_dims = [("R", total_rows), ("W", *intermediate)];
+                let product_rht = graph.local_for(rht_entry, "result", &rht_dims)?;
+                Some((
+                    rht_entry,
+                    seed,
+                    layer,
+                    rht_dims,
+                    total_rows,
+                    *selected,
+                    *intermediate,
+                    product_rht,
+                ))
+            }
+            None => None,
+        };
         let combine_policy = if step.ports.site.is_some() {
             magnitude_kernels::constants::POLICY_WHOLE
         } else {
@@ -1999,6 +2031,7 @@ impl<'p, 'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized> StreamedLayer<'p, '
                 gate_scale,
                 up_scale,
                 glu_limit,
+                rht,
             } = args();
             let args = routed_gate_up_part::WorkflowArgs {
                 normalized,
@@ -2012,6 +2045,7 @@ impl<'p, 'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized> StreamedLayer<'p, '
                 gate_scale,
                 up_scale,
                 glu_limit,
+                rht,
                 routing: step.routing.tensor().into(),
                 step: step.ports.step.tensor().into(),
                 late: i32::from(late).into(),
@@ -2035,14 +2069,15 @@ impl<'p, 'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized> StreamedLayer<'p, '
                          step: &RoutedStep,
                          mode: i32,
                          policy_word: Option<u64>,
-                         product: &NativePort,
+                         down_input: seismic::WorkflowTensorRef<'_>,
                          published: &mut NativePort| {
             let args = routed_down_project::WorkflowArgs {
-                product: product.tensor().into(),
+                product: down_input,
                 routes: choices.routes.into(),
                 sources: sources.into(),
                 expert_down: expert_down.into(),
                 tier_down: tier_down.into(),
+                down_scale: down_scale.into(),
                 routing: step.routing.tensor().into(),
                 step: step.ports.step.tensor().into(),
                 mode: mode.into(),
@@ -2063,25 +2098,88 @@ impl<'p, 'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized> StreamedLayer<'p, '
             }
         };
         gate_up_pass(graph, step, false, &mut product)?;
+        let down_input: WorkflowTensorView = if let Some((
+            rht_entry,
+            seed,
+            layer,
+            ref rht_dims,
+            total_rows,
+            selected,
+            intermediate,
+            ref mut product_rht,
+        )) = rht_state
+        {
+            let flat_in = product.tensor().reshape(&[total_rows, intermediate]);
+            graph.enqueue(
+                rht_entry,
+                rht_dims,
+                block_fwht_256::WorkflowArgs {
+                    input: (&flat_in).into(),
+                    seed,
+                    layer,
+                    role: (magnitude_kernels::constants::RHT_ROLE_DOWN as u32).into(),
+                    block_offset: 0u32.into(),
+                    result: product_rht.tensor_mut().into(),
+                },
+            )?;
+            product_rht
+                .tensor()
+                .reshape(&[*choices.rows, selected, intermediate])
+        } else {
+            product.tensor().slice_leading(0, *choices.rows)
+        };
         down_pass(
             graph,
             step,
             0,
             (!always_project).then_some(combine_policy),
-            &product,
+            (&down_input).into(),
             &mut published,
         )?;
         self.settle(graph, step, records, choices, constants)?;
         gate_up_pass(graph, step, true, &mut product)?;
+        let down_input_late: WorkflowTensorView = if let Some((
+            rht_entry,
+            seed,
+            layer,
+            ref rht_dims,
+            total_rows,
+            selected,
+            intermediate,
+            ref mut product_rht,
+        )) = rht_state
+        {
+            let flat_in = product.tensor().reshape(&[total_rows, intermediate]);
+            graph.enqueue_under(
+                rht_entry,
+                rht_dims,
+                block_fwht_256::WorkflowArgs {
+                    input: (&flat_in).into(),
+                    seed,
+                    layer,
+                    role: (magnitude_kernels::constants::RHT_ROLE_DOWN as u32).into(),
+                    block_offset: 0u32.into(),
+                    result: product_rht.tensor_mut().into(),
+                },
+                &step.ports.policy,
+                magnitude_kernels::constants::POLICY_RESOLVED,
+                seismic::LaunchEncoding::WhileClear,
+            )?;
+            product_rht
+                .tensor()
+                .reshape(&[*choices.rows, selected, intermediate])
+        } else {
+            product.tensor().slice_leading(0, *choices.rows)
+        };
         down_pass(
             graph,
             step,
             3,
             Some(magnitude_kernels::constants::POLICY_RESOLVED),
-            &product,
+            (&down_input_late).into(),
             &mut published,
         )?;
-        Ok((product.tensor().clone(), published.tensor().clone()))
+        Ok((down_input_late, published.tensor().clone()))
     }
 
     /// A plain-expansion layer's decode up around its landing
@@ -2163,6 +2261,7 @@ impl<'p, 'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized> StreamedLayer<'p, '
         down_dimensions: &[(&str, Dim)],
         expert_down: &WorkflowTensor,
         tier_down: &WorkflowTensorView,
+        down_scale: &WorkflowTensor,
         sources: &WorkflowTensorView,
         records: RecordTensors<&mut NativePort>,
         choices: &StepChoices<'_>,
@@ -2262,6 +2361,7 @@ impl<'p, 'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized> StreamedLayer<'p, '
                 sources: sources.into(),
                 expert_down: expert_down.into(),
                 tier_down: tier_down.into(),
+                down_scale: down_scale.into(),
                 routing: step.routing.tensor().into(),
                 step: step.ports.step.tensor().into(),
                 mode: mode.into(),

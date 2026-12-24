@@ -571,8 +571,12 @@ fn qualify_gate_up(
     let gate = |records: &RecordTensors<Tensor>| records.gate.clone().ok_or_else(|| failed(&"a gated layer's records have no gate"));
     let tier = reads.tier_records(label)?;
     let (records_gate, tier_gate) = (gate(&reads.records)?, gate(&tier)?);
-    let (gate_scale, up_scale) = (unit_scale(charges, part, "GS", entry, label)?, unit_scale(charges, part, "US", entry, label)?);
+    let (gate_scale, up_scale) = (
+        unit_scale_2d(charges, part, "GS", "GR", entry, label)?,
+        unit_scale_2d(charges, part, "US", "UR", entry, label)?,
+    );
     let glu_limit = glu_limit(charges, limit, entry, label)?;
+    let rht = rht_mode_tag(charges, part, "RHT", entry, label)?;
     let mut product = semantic_zeros(charges, element, &[1, selected, features], entry, label)?;
     let pass = |sources: &Tensor, late: i32, product: &mut Tensor| {
         part.call(charges, routed_gate_up_part::Args {
@@ -587,6 +591,7 @@ fn qualify_gate_up(
             gate_scale: &gate_scale,
             up_scale: &up_scale,
             glu_limit: &glu_limit,
+            rht: &rht,
             routing: &routing,
             step,
             late,
@@ -610,6 +615,7 @@ fn qualify_gate_up(
             gate_scale: &gate_scale,
             up_scale: &up_scale,
             glu_limit: &glu_limit,
+            rht: &rht,
         })
         .map_err(|error| failed(&error))?
         .value;
@@ -669,7 +675,7 @@ fn qualify_up(
     let experts = (0..i32::try_from(selected).map_err(|error| failed(&error))?).collect::<Vec<_>>();
     let routes = semantic_i32(charges, &[1, selected], &experts, entry, label)?;
     let tier = reads.tier_records(label)?;
-    let up_scale = unit_scale(charges, part, "US", entry, label)?;
+    let up_scale = unit_scale_2d(charges, part, "US", "UR", entry, label)?;
     let mut product = semantic_zeros(charges, element, &[1, selected, features], entry, label)?;
     let pass = |sources: &Tensor, late: i32, product: &mut Tensor| {
         part.call(charges, routed_up_part::Args {
@@ -907,6 +913,9 @@ impl<'a> Served<'a> {
                             eps: 1.0e-5,
                             normalize: 1,
                             expert_scale: &unit_scale(charges, kernel, "ES", entry, label)?,
+                            shared_gate_scale: &unit_scale(charges, kernel, "SGS", entry, label)?,
+                            shared_up_scale: &unit_scale(charges, kernel, "SUS", entry, label)?,
+                            srht: &rht_mode_tag(charges, kernel, "SRHT", entry, label)?,
                             map: &map,
                             tier: &tier,
                             policy: &policy,
@@ -943,6 +952,9 @@ impl<'a> Served<'a> {
                             eps: 1.0e-5,
                             normalize: i32::from(b.shape.normalization != 0),
                             expert_scale: &unit_scale(charges, kernel, "ES", entry, label)?,
+                            shared_gate_scale: &unit_scale(charges, kernel, "SGS", entry, label)?,
+                            shared_up_scale: &unit_scale(charges, kernel, "SUS", entry, label)?,
+                            srht: &rht_mode_tag(charges, kernel, "SRHT", entry, label)?,
                             map: &map,
                             tier: &tier,
                             policy: &policy,
@@ -1432,7 +1444,7 @@ mod tests {
                         EUW: up.resident,
                         A: Element::bf16(),
                     }),
-                    &[("H", HIDDEN), ("K", bank.selected), ("F", FEATURES), ("GS", 0), ("US", 0), ("LB", 0)],
+                    &[("H", HIDDEN), ("K", bank.selected), ("F", FEATURES), ("GS", 0), ("GR", 0), ("US", 0), ("UR", 0), ("LB", 0)],
                 ))),
                 None => BankExpansionPart::Plain(every_row(prepare(
                     device,
@@ -1440,7 +1452,7 @@ mod tests {
                         EUW: up.resident,
                         A: Element::bf16(),
                     }),
-                    &[("H", HIDDEN), ("K", bank.selected), ("F", FEATURES), ("US", 0)],
+                    &[("H", HIDDEN), ("K", bank.selected), ("F", FEATURES), ("US", 0), ("UR", 0)],
                 ))),
             }),
         }
@@ -1501,6 +1513,11 @@ mod tests {
             shared_down: bf16,
             activation: bf16,
             scales: Default::default(),
+            shared_scales: [0; 3],
+            input_basis: false,
+            expert_rht: 0,
+            shared_rht_up: 0,
+            shared_rht_down: 0,
         };
         let statics = [
             ("H", HIDDEN),
@@ -1513,7 +1530,17 @@ mod tests {
             ("F", FEATURES),
             ("T", TILE_ROWS),
             ("GS", 0),
+            ("GR", 0),
             ("US", 0),
+            ("UR", 0),
+            ("DS", 0),
+            ("DR", 0),
+            ("SGS", 0),
+            ("SUS", 0),
+            ("SDS", 0),
+            ("RHT", 0),
+            ("SRHT", 0),
+            ("SRHTD", 0),
             ("LB", 0),
             ("CD", 1),
             ("SN", 1),
@@ -1541,6 +1568,7 @@ mod tests {
             combine: every_row(
                 prepare(&device, routed_combine::native_entry_with(routed_combine::Elements { A: bf16, SGW: bf16, SUW: bf16, SDW: bf16 }), &statics),
             ),
+            rht: None,
         };
         let route = every_row(
             prepare(&device, routed_route_streamed::native_entry_with(routed_route_streamed::Elements {
@@ -1615,6 +1643,9 @@ mod tests {
             ("F", FEATURES),
             ("T", TILE_ROWS),
             ("US", 0),
+            ("UR", 0),
+            ("DS", 0),
+            ("DR", 0),
             ("CD", 1),
         ];
         let up_resident = prepare(
@@ -1625,7 +1656,7 @@ mod tests {
         let up_part = prepare(
             &device,
             routed_up_part::native_entry_with(routed_up_part::Elements { EUW: q8, A: bf16 }),
-            &[("H", HIDDEN), ("K", SELECTED), ("F", FEATURES), ("US", 0)],
+            &[("H", HIDDEN), ("K", SELECTED), ("F", FEATURES), ("US", 0), ("UR", 0)],
         );
         let project = prepare(
             &device,
@@ -1690,7 +1721,8 @@ mod tests {
         let label = "plain_unified_decode_three_pass_graph";
         let normalized = semantic_ones(&charges, bf16, &[1, HIDDEN], "routed_up_part", label).unwrap();
         let routes = semantic_i32(&charges, &[1, SELECTED], &[0, 1, 2, 3], "routed_up_part", label).unwrap();
-        let up_scale = unit_scale(&charges, &up_part, "US", "routed_up_part", label).unwrap();
+        let up_scale = unit_scale_2d(&charges, &up_part, "US", "UR", "routed_up_part", label).unwrap();
+        let down_scale = unit_scale_2d(&charges, &project, "DS", "DR", "routed_down_project", label).unwrap();
         let step = shared_words(
             &charges,
             &[STEP_WORDS],
@@ -1741,6 +1773,7 @@ mod tests {
         let p_expert_down = port(&expert_down);
         let p_tier_down = port(&tier_down);
         let p_up_scale = port(&up_scale);
+        let p_down_scale = port(&down_scale);
         let p_routing = port(&routing);
         let p_step = port(&step);
         let p_base = port(&base);
@@ -1754,6 +1787,7 @@ mod tests {
             ("K", SELECTED),
             ("F", FEATURES),
             ("US", 0),
+            ("UR", 0),
             ("TR", 2),
             ("FLIGHT", flight),
             ("P", routing_words),
@@ -1765,6 +1799,8 @@ mod tests {
             ("E", 2),
             ("K", SELECTED),
             ("F", FEATURES),
+            ("DS", 0),
+            ("DR", 0),
             ("TR", 2),
             ("FLIGHT", flight),
             ("P", routing_words),
@@ -1802,6 +1838,7 @@ mod tests {
                     sources: p_front.tensor().into(),
                     expert_down: p_expert_down.tensor().into(),
                     tier_down: p_tier_down.tensor().into(),
+                    down_scale: p_down_scale.tensor().into(),
                     routing: p_routing.tensor().into(),
                     step: p_step.tensor().into(),
                     mode: 1i32.into(),
@@ -1840,6 +1877,7 @@ mod tests {
                     sources: p_back.tensor().into(),
                     expert_down: p_expert_down.tensor().into(),
                     tier_down: p_tier_down.tensor().into(),
+                    down_scale: p_down_scale.tensor().into(),
                     routing: p_routing.tensor().into(),
                     step: p_step.tensor().into(),
                     mode: 2i32.into(),
@@ -1878,6 +1916,7 @@ mod tests {
                     sources: p_file.tensor().into(),
                     expert_down: p_expert_down.tensor().into(),
                     tier_down: p_tier_down.tensor().into(),
+                    down_scale: p_down_scale.tensor().into(),
                     routing: p_routing.tensor().into(),
                     step: p_step.tensor().into(),
                     mode: 2i32.into(),
@@ -1928,6 +1967,7 @@ mod tests {
             (&p_expert_down, &expert_down),
             (&p_tier_down, &tier_down),
             (&p_up_scale, &up_scale),
+            (&p_down_scale, &down_scale),
             (&p_routing, &routing),
             (&p_step, &step),
             (&p_base, &base),
@@ -2014,6 +2054,7 @@ mod tests {
                     sources: &combined_sources,
                     expert_down: &expert_down,
                     tier_down: &tier_down,
+                    down_scale: &down_scale,
                     routing: &routing,
                     step: &step,
                     mode: 0,
@@ -2096,6 +2137,7 @@ mod tests {
                 // ReLU², up-only.
                 experts_expansion: Expansion { gated: false, activation: 2, limit: None },
                 shared: None,
+                shared_gate: false,
                 score: 1,
                 normalization: 1,
                 normalization_epsilon: 0,
@@ -2121,6 +2163,7 @@ mod tests {
             latent: None,
             latent_norm: None,
             shared: None,
+            shared_input_basis: None,
             shared_output_norm: None,
             expert_output_norm: None,
             tail: crate::SublayerTail::Residual,
@@ -2136,6 +2179,9 @@ mod tests {
             ("F", FEATURES),
             ("T", TILE_ROWS),
             ("US", 0),
+            ("UR", 0),
+            ("DS", 0),
+            ("DR", 0),
             ("CD", 1),
             ("RHT", 0),
         ];
@@ -2159,6 +2205,8 @@ mod tests {
             latent_norm: None,
             expert_norm: None,
             rht: None,
+            shared_rht: None,
+            shared_gate: None,
             tail: None,
         };
         let select = prepare(&device, routed_select_streamed::native_entry_with(routed_select_streamed::Elements {

@@ -45,16 +45,43 @@ use crate::{
     },
     programs::native_constants::GraphConstant,
 };
-use magnitude_family_contracts::{Rotary, WeightKind, WeightScope};
+use magnitude_family_contracts::{InputBasis, Rotary, WeightKind, WeightScope};
 use magnitude_kernels::{
     attention_append_dense, attention_append_k8v4, attention_decode, attention_decode_k8v4,
-    attention_output, attention_prefill, attention_prefill_k8v4, attention_project, candidate_rows,
-    pool_rows, project_rows, select_unit_segments, unit_reads, vision_norm, widen_rows,
+    attention_output, attention_prefill, attention_prefill_k8v4, attention_project, block_fwht_256,
+    candidate_rows, pool_rows, project_rows, readout_features_rows, select_unit_segments,
+    unit_reads, vision_norm, widen_rows,
 };
 use magnitude_state::{CodecSpec, HistoryEncoding, HistoryValue};
 use seismic::{
     Argument, Dim, Element, NativeGraph, NativePort, WorkflowTensor, WorkflowTensorView,
 };
+
+/// Online `RHT256`/`WHT256` rotation entries for an attention block.
+pub(crate) struct AttentionRhtEntries<'a, G: GraphDraft + 'a> {
+    pub basis: InputBasis,
+    pub rht_in: bool,
+    pub rht_out: bool,
+    pub rht_ik: bool,
+    pub rht_iq: bool,
+    pub fused_in: u64,
+    pub fused_out: u64,
+    pub fused_ik: u64,
+    pub fused_iq: u64,
+    pub rht_f32: Option<G::Binding<'a, block_fwht_256::Entry>>,
+    pub rht_act: Option<G::Binding<'a, block_fwht_256::Entry>>,
+    pub pre_norm: Option<(
+        G::Binding<'a, readout_features_rows::Entry>,
+        G::Binding<'a, widen_rows::Entry>,
+    )>,
+}
+
+impl<'a, G: GraphDraft + 'a> Copy for AttentionRhtEntries<'a, G> {}
+impl<'a, G: GraphDraft + 'a> Clone for AttentionRhtEntries<'a, G> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
 
 /// An attention block's entries; each projection's by row range.
 pub(crate) struct AttentionGraphEntries<'a, G: GraphDraft + 'a> {
@@ -71,6 +98,8 @@ pub(crate) struct AttentionGraphEntries<'a, G: GraphDraft + 'a> {
     pub low_rank_query: Option<LowRankQueryEntries<'a, G>>,
     /// An indexing index-list source's rows (an own source's) and indexer.
     pub picked: Option<PickedEntries<'a, G>>,
+    /// Online `RHT256`/`WHT256` rotation entries for trellis projections.
+    pub rht: Option<AttentionRhtEntries<'a, G>>,
 }
 
 impl<'a, G: GraphDraft + 'a> Copy for AttentionGraphEntries<'a, G> {}
@@ -326,6 +355,20 @@ impl<'a> From<&'a AttentionKernels> for AttentionGraphEntries<'a, NativeGraph> {
                 }),
                 indexer: (&picked.indexer).into(),
             }),
+            rht: kernels.rht.as_ref().map(|rht| AttentionRhtEntries {
+                basis: rht.basis,
+                rht_in: rht.rht_in,
+                rht_out: rht.rht_out,
+                rht_ik: rht.rht_ik,
+                rht_iq: rht.rht_iq,
+                fused_in: rht.fused_in,
+                fused_out: rht.fused_out,
+                fused_ik: rht.fused_ik,
+                fused_iq: rht.fused_iq,
+                rht_f32: rht.rht_f32.as_ref(),
+                rht_act: rht.rht_act.as_ref(),
+                pre_norm: rht.pre_norm.as_ref().map(|(f, w)| (f, w)),
+            }),
         }
     }
 }
@@ -351,6 +394,22 @@ impl<'a> From<&'a crate::native::IndexerKernels> for IndexerEntries<'a, NativeGr
 
 type CheckedLowRankQueryEntries = ([(&'static str, Element); 1], [(&'static str, Element); 10]);
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct CheckedAttentionRht {
+    basis: InputBasis,
+    rht_in: bool,
+    rht_out: bool,
+    rht_ik: bool,
+    rht_iq: bool,
+    fused_in: u64,
+    fused_out: u64,
+    fused_ik: u64,
+    fused_iq: u64,
+    rht_f32: Option<[(&'static str, Element); 1]>,
+    rht_act: Option<[(&'static str, Element); 1]>,
+    pre_norm: Option<([(&'static str, Element); 2], [(&'static str, Element); 1])>,
+}
+
 /// Entry element assignments from the same program binding used by native
 /// preparation. The checked graph obtains all shapes from the entries.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -375,6 +434,7 @@ pub(crate) struct CheckedAttentionEntries {
     low_rank_query: Option<CheckedLowRankQueryEntries>,
     /// An indexing index-list source's entries.
     picked: Option<CheckedPickedEntries>,
+    rht: Option<CheckedAttentionRht>,
 }
 
 /// An indexing index-list source's entry elements: an own source's `u | g`
@@ -518,7 +578,11 @@ impl CheckedSelectionEntries {
             project: (!fuse_key).then(|| {
                 super::pooled::tokens_project(
                     activation,
-                    binding.norm,
+                    if binding.needs_external_rht_ik() {
+                        Element::f32()
+                    } else {
+                        binding.norm
+                    },
                     selection.keys.projection,
                     selection.keys.gate,
                     Pooling::Grouped,
@@ -668,6 +732,44 @@ impl CheckedAttentionEntries {
             }),
             tail: CheckedTailEntries::from_tail(binding.tail, binding.output, binding.activation),
             history: binding.history,
+            rht: binding.input_basis.filter(|_| binding.uses_rht()).map(|basis| {
+                let rht_in = binding.rht_in();
+                let rht_out = binding.rht_out();
+                let rht_ik = binding.rht_indexer_key();
+                let rht_iq = binding.rht_indexer_query();
+                let fused_in = binding.fused_rht_in();
+                let fused_out = binding.fused_rht_out();
+                let fused_ik = binding.fused_rht_ik();
+                let fused_iq = binding.fused_rht_iq();
+                let ext_in = binding.needs_external_rht_in();
+                let ext_out = binding.needs_external_rht_out();
+                let ext_ik = binding.needs_external_rht_ik();
+                let ext_iq = binding.needs_external_rht_iq();
+                let iq_pre_norm = binding
+                    .selection
+                    .is_some_and(|sel| sel.indexer.pre_norm.is_some());
+                let need_shared_rot = ext_in || ext_ik || (ext_iq && !iq_pre_norm);
+                let need_pre_norm = need_shared_rot && !binding.plain_input;
+                let need_rht_f32 = (need_shared_rot && binding.plain_input) || (ext_iq && iq_pre_norm);
+                let need_rht_act = ext_out || need_pre_norm;
+                CheckedAttentionRht {
+                    basis,
+                    rht_in,
+                    rht_out,
+                    rht_ik,
+                    rht_iq,
+                    fused_in,
+                    fused_out,
+                    fused_ik,
+                    fused_iq,
+                    rht_f32: need_rht_f32.then_some([("A", Element::f32())]),
+                    rht_act: need_rht_act.then_some([("A", binding.activation)]),
+                    pre_norm: need_pre_norm.then_some((
+                        [("NW", binding.norm), ("A", binding.activation)],
+                        [("A", binding.activation)],
+                    )),
+                }
+            }),
         })
     }
 
@@ -719,6 +821,23 @@ impl CheckedAttentionEntries {
                     project: G::bind_ranged(&project[..]),
                 }),
             picked: self.picked.as_ref().map(CheckedPickedEntries::entries),
+            rht: self.rht.as_ref().map(|rht| AttentionRhtEntries {
+                basis: rht.basis,
+                rht_in: rht.rht_in,
+                rht_out: rht.rht_out,
+                rht_ik: rht.rht_ik,
+                rht_iq: rht.rht_iq,
+                fused_in: rht.fused_in,
+                fused_out: rht.fused_out,
+                fused_ik: rht.fused_ik,
+                fused_iq: rht.fused_iq,
+                rht_f32: rht.rht_f32.as_ref().map(|els| G::bind(&els[..])),
+                rht_act: rht.rht_act.as_ref().map(|els| G::bind(&els[..])),
+                pre_norm: rht
+                    .pre_norm
+                    .as_ref()
+                    .map(|(f, w)| (G::bind(&f[..]), G::bind(&w[..]))),
+            }),
         })
     }
 }
@@ -945,6 +1064,14 @@ pub(crate) struct SelectionInputs<'n, 'v, 'a, G: GraphDraft + 'a> {
     pub x: ProjectionInput<'v>,
     pub input_norm: &'v WorkflowTensorView,
     pub epsilon: Argument<f32>,
+    /// Shared rotated F32 hidden input (`InputForm::PLAIN`) and empty norm when
+    /// online `RHT256`/`WHT256` rotated `x` once for this layer.
+    pub x_rot: Option<(ProjectionInput<'v>, &'v WorkflowTensorView)>,
+    pub rht_ik: bool,
+    pub rht_iq: bool,
+    pub fused_ik: u64,
+    pub fused_iq: u64,
+    pub rht_f32: Option<(G::Binding<'a, block_fwht_256::Entry>, InputBasis)>,
     pub qr: Option<(ProjectionInput<'v>, &'v WorkflowTensorView, Argument<f32>)>,
     /// Pre-projected indexer key (`u`, F32) and query (`A`) from the fused
     /// 6-segment `attention_project` when `entries.project` is `None`.
@@ -992,6 +1119,15 @@ fn select<'a, G: GraphDraft + 'a>(
     // into the main 6-segment `attention_project`, `preprojected_key` holds `u`
     // directly and no separate `attention_project` launch is emitted.
     let x = &selection.x;
+    let (ik_x, ik_norm) = if selection.rht_ik && selection.fused_ik == 0 {
+        selection
+            .x_rot
+            .as_ref()
+            .map(|(rx, rn)| (rx, *rn))
+            .ok_or("rotated indexer key projection missing rotated hidden input")?
+    } else {
+        (x, selection.input_norm)
+    };
     let (u, g) = match &selection.preprojected_key {
         Some(u) => {
             if weights.gate.is_some() {
@@ -1009,12 +1145,18 @@ fn select<'a, G: GraphDraft + 'a>(
             let (projection, gate_operands) =
                 (&weights.projection.operands, gate.map(|gate| &gate.operands));
             let operand = |extent: Option<&Dim>| extent.copied().unwrap_or(Dim::from(0));
+            let ik_rht_tag = GraphConstant::empty_of(
+                graph,
+                Element::i32(),
+                &[0, selection.fused_ik],
+                constants,
+            )?;
             let projected = graph.enqueue(
                 G::pick(project_entry, rows),
                 &[
                     [
                         ("M", *rows),
-                        ("D", x.width),
+                        ("D", ik_x.width),
                         ("Q", *width),
                         ("GR", gate_rows),
                         ("K", Dim::from(0)),
@@ -1031,14 +1173,15 @@ fn select<'a, G: GraphDraft + 'a>(
                         ("VB", Dim::from(0)),
                         ("IQB", Dim::from(0)),
                         ("IKB", Dim::from(0)),
+                        ("RHT", Dim::from(selection.fused_ik)),
                     ]
                     .as_slice(),
-                    &x.form.dimensions(x.width),
+                    &ik_x.form.dimensions(ik_x.width),
                 ]
                 .concat(),
                 attention_project::WorkflowArgs {
-                    hidden: x.rows.into(),
-                    input_norm: selection.input_norm.into(),
+                    hidden: ik_x.rows.into(),
+                    input_norm: ik_norm.into(),
                     query_weight: (&weights.projection.weight).into(),
                     gate_weight: match gate {
                         Some(gate) => (&gate.weight).into(),
@@ -1066,6 +1209,7 @@ fn select<'a, G: GraphDraft + 'a>(
                     value_bound: (&absent).into(),
                     indexer_query_bound: (&absent).into(),
                     indexer_key_bound: (&absent).into(),
+                    rht: (&ik_rht_tag).into(),
                 },
             )?;
             // Grouped pool projections are published directly in F32
@@ -1342,10 +1486,25 @@ fn select<'a, G: GraphDraft + 'a>(
         .query_norm
         .as_ref()
         .map(|norm| norm.reshape(&[Dim::from(1), width.clone()]));
-    let (query_input, query_norm_input, query_epsilon) = match &selection.qr {
-        Some((qr, norm, epsilon)) => (qr, *norm, *epsilon),
-        None => (x, selection.input_norm, selection.epsilon),
-    };
+    let (query_input, query_norm_input, query_epsilon, query_rht, query_fused_rht) =
+        match &selection.qr {
+            Some((qr, norm, epsilon)) => (qr, *norm, *epsilon, None, 0u64),
+            None => {
+                if selection.fused_iq != 0 {
+                    (x, selection.input_norm, selection.epsilon, None, selection.fused_iq)
+                } else if selection.rht_iq && indexer_weights.query_pre_norm.is_none() {
+                    let (rx, rn) = selection
+                        .x_rot
+                        .as_ref()
+                        .ok_or("rotated indexer query projection missing rotated hidden input")?;
+                    (rx, *rn, selection.epsilon, None, 0u64)
+                } else if selection.rht_iq && indexer_weights.query_pre_norm.is_some() {
+                    (x, selection.input_norm, selection.epsilon, selection.rht_f32, 0u64)
+                } else {
+                    (x, selection.input_norm, selection.epsilon, None, 0u64)
+                }
+            }
+        };
     let head_weights = indexer_weights.head_weights.as_ref().map(|head_weights| {
         (
             ProjectionInput { rows: x.rows, width: x.width.clone(), form: x.form },
@@ -1373,6 +1532,8 @@ fn select<'a, G: GraphDraft + 'a>(
             .query_pre_norm
             .as_ref()
             .map(|(w, b)| (w, b)),
+        query_rht,
+        query_fused_rht,
         preprojected_query: selection.preprojected_query.clone(),
         query_norm: query_norm.as_ref(),
         head_weights,
@@ -2135,6 +2296,114 @@ pub(crate) fn attention<'a, G: GraphDraft + 'a>(
             |w| &w.operands.bound.tensor,
         )
     }
+    // Rotate the layer's hidden input ONCE when any input-side projection
+    // (`attention_project`, unfused `IndexerKey`, or non-pre-normed unfused
+    // `IndexerQuery`) uses online `RHT256`/`WHT256`, then reuse the rotated
+    // F32 buffer across all of them.
+    let shared_rotated = if let Some(rht) = kernels.rht {
+        let ext_in = rht.rht_in && rht.fused_in == 0;
+        let ext_ik = rht.rht_ik && rht.fused_ik == 0;
+        let ext_iq = rht.rht_iq && rht.fused_iq == 0;
+        let iq_no_prenorm = ext_iq
+            && weights
+                .selection
+                .as_deref()
+                .and_then(|s| s.indexer.as_ref())
+                .is_some_and(|i| i.query_pre_norm.is_none());
+        if ext_in || ext_ik || iq_no_prenorm {
+            let (seed, layer, role) = rht.basis.dense_fwht_args();
+            let rotated = if input.form.normalized {
+                let (feat_entry, widen_entry) =
+                    rht.pre_norm.ok_or("attention rht missing pre_norm entries")?;
+                let rht_act = rht.rht_act.ok_or("attention rht missing rht_act entry")?;
+                let [parts, normalized] = input.form.dimensions(hidden.clone());
+                let out_rows = GraphConstant::row_identity(graph, rows, Some("M"))?;
+                let hidden_3d = input.rows.reshape(&[
+                    rows.clone(),
+                    parts.1.clone(),
+                    hidden.clone(),
+                ]);
+                let normed = graph
+                    .enqueue(
+                        feat_entry,
+                        &[
+                            ("M", rows.clone()),
+                            ("O", rows.clone()),
+                            ("D", hidden.clone()),
+                            parts,
+                            normalized,
+                        ],
+                        readout_features_rows::WorkflowArgs {
+                            hidden: (&hidden_3d).into(),
+                            norm: (&input_norm).into(),
+                            out_rows: out_rows.port().tensor().into(),
+                            epsilon: topology.epsilon.f32(),
+                        },
+                    )?
+                    .value;
+                constants.push(out_rows);
+                let normed_rot = crate::operators::routed::graph::apply_rht_2d(
+                    graph,
+                    rht_act,
+                    &normed,
+                    rows,
+                    hidden,
+                    seed.into(),
+                    layer.into(),
+                    role,
+                )?;
+                graph
+                    .enqueue(
+                        widen_entry,
+                        &[("M", rows.clone()), ("D", hidden.clone())],
+                        widen_rows::WorkflowArgs {
+                            rows: (&normed_rot).into(),
+                        },
+                    )?
+                    .value
+            } else {
+                let rht_f32 = rht.rht_f32.ok_or("attention rht missing rht_f32 entry")?;
+                crate::operators::routed::graph::apply_rht_2d(
+                    graph,
+                    rht_f32,
+                    input.rows,
+                    rows,
+                    hidden,
+                    seed.into(),
+                    layer.into(),
+                    role,
+                )?
+            };
+            let empty_norm = input_norm.slice_leading(0, 0);
+            Some((rotated, empty_norm))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let fused_rht_in = kernels.rht.map_or(0u64, |r| r.fused_in);
+    let main_uses_ext_rht = kernels.rht.is_some_and(|r| r.rht_in && r.fused_in == 0);
+    let main_form = if main_uses_ext_rht {
+        InputForm::PLAIN
+    } else {
+        input.form
+    };
+    let (main_hidden, main_norm): (&WorkflowTensor, seismic::WorkflowTensorRef<'_>) =
+        if main_uses_ext_rht {
+            let (rot, empty) = shared_rotated
+                .as_ref()
+                .ok_or("attention_project rht missing rotated input")?;
+            (rot, empty.into())
+        } else {
+            (input.rows, (&input_norm).into())
+        };
+    let main_rht_tag = GraphConstant::empty_of(
+        graph,
+        Element::i32(),
+        &[0, fused_rht_in],
+        constants,
+    )?;
     // The query projection yields the attended query rows, or an absorbed
     // query's heads at their own width; a low-rank query's projection
     // segment projects its `rank` rows of `qr` (a history injection projects
@@ -2152,12 +2421,13 @@ pub(crate) fn attention<'a, G: GraphDraft + 'a>(
             .as_slice(),
             weights.project_dimensions(inject_only).as_slice(),
             &indexer_dims,
-            &input.form.dimensions(hidden.clone()),
+            &main_form.dimensions(hidden.clone()),
+            &[("RHT", Dim::from(fused_rht_in))],
         ]
         .concat(),
         attention_project::WorkflowArgs {
-            hidden: input.rows.into(),
-            input_norm: (&input_norm).into(),
+            hidden: main_hidden.into(),
+            input_norm: main_norm,
             query_weight: opt_weight(active_query, &empty_weight),
             gate_weight: opt_weight(active_gate, &empty_gate_weight),
             key_weight: opt_weight(active_key, &empty_weight),
@@ -2176,6 +2446,7 @@ pub(crate) fn attention<'a, G: GraphDraft + 'a>(
             value_bound: opt_bound(active_value, absent.as_ref()).into(),
             indexer_query_bound: opt_bound(active_indexer_query, absent.as_ref()).into(),
             indexer_key_bound: opt_bound(active_indexer_key, absent.as_ref()).into(),
+            rht: (&main_rht_tag).into(),
         },
     )?;
     let preprojected_indexer_query = active_indexer_query.map(|_| projected.r4.clone());
@@ -2205,6 +2476,7 @@ pub(crate) fn attention<'a, G: GraphDraft + 'a>(
             let empty = up.up.weight.slice_leading(0, 0);
             let absent = GraphConstant::absent(graph, constants)?.tensor().clone();
             let up_operands = &up.up.operands;
+            let no_rht = GraphConstant::empty_of(graph, Element::i32(), &[0, 0], constants)?;
             let query = graph
                 .enqueue(
                     G::pick(entries.project, &rows),
@@ -2212,6 +2484,7 @@ pub(crate) fn attention<'a, G: GraphDraft + 'a>(
                         query_projection_dimensions(rows.clone(), rank.clone(), query_rows.clone()).as_slice(),
                         query_operand_dimensions(up_operands).as_slice(),
                         &InputForm::SINGLE.dimensions(rank.clone()),
+                        &[("RHT", Dim::from(0u64))],
                     ]
                     .concat(),
                     attention_project::WorkflowArgs {
@@ -2235,6 +2508,7 @@ pub(crate) fn attention<'a, G: GraphDraft + 'a>(
                         value_bound: (&absent).into(),
                         indexer_query_bound: (&absent).into(),
                         indexer_key_bound: (&absent).into(),
+                        rht: (&no_rht).into(),
                     },
                 )?
                 .r0;
@@ -2316,6 +2590,28 @@ pub(crate) fn attention<'a, G: GraphDraft + 'a>(
         (qr.slice_leading(0, rows.clone()), rank.clone(), *epsilon, norm.reshape(&[rank.clone()]))
     });
     let x_input = || ProjectionInput { rows: &x, width: hidden.clone(), form: input.form };
+    // External rotated indexer key/query entries prepare their absent norm with
+    // `NW = F32` (unlike the main `attention_project` which preserves `input_norm`'s
+    // element type), so `x_rot_views` carries an F32 `[0]` view only when consumed.
+    let x_rot_views = if let Some((rot, _)) = shared_rotated.as_ref() {
+        let needs_sel_x_rot = kernels.selection.is_some()
+            && kernels
+                .rht
+                .is_some_and(|r| (r.rht_ik && r.fused_ik == 0) || (r.rht_iq && r.fused_iq == 0));
+        if needs_sel_x_rot {
+            let empty_f32 = match absent.as_ref() {
+                Some(t) => t.reshape(&[Dim::from(0)]),
+                None => GraphConstant::absent(graph, constants)?
+                    .tensor()
+                    .reshape(&[Dim::from(0)]),
+            };
+            Some((rot.slice_leading(0, rows.clone()), empty_f32))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     // A selected read projects its keys from `x` and its query from `x` or
     // the low-rank query's `qr`.
     let selection = match (
@@ -2330,6 +2626,23 @@ pub(crate) fn attention<'a, G: GraphDraft + 'a>(
             x: x_input(),
             input_norm: &x_norm,
             epsilon: topology.epsilon.f32(),
+            x_rot: x_rot_views.as_ref().map(|(rv, en)| {
+                (
+                    ProjectionInput {
+                        rows: rv,
+                        width: hidden.clone(),
+                        form: InputForm::PLAIN,
+                    },
+                    en,
+                )
+            }),
+            rht_ik: kernels.rht.is_some_and(|r| r.rht_ik),
+            rht_iq: kernels.rht.is_some_and(|r| r.rht_iq),
+            fused_ik: kernels.rht.map_or(0u64, |r| r.fused_ik),
+            fused_iq: kernels.rht.map_or(0u64, |r| r.fused_iq),
+            rht_f32: kernels
+                .rht
+                .and_then(|r| r.rht_f32.map(|entry| (entry, r.basis))),
             // Only a graph that runs the indexer reads them.
             qr: match (selection.read.query_rank && weights.indexer.is_some(), &qr_rows) {
                 (false, _) => None,
@@ -2438,6 +2751,26 @@ pub(crate) fn attention<'a, G: GraphDraft + 'a>(
         }
         _ => return Err("grouped attention output entries, weights and form disagree".into()),
     };
+    let fused_rht_out = kernels.rht.map_or(0u64, |r| r.fused_out);
+    let attended = if let Some(rht) = kernels.rht.filter(|r| r.rht_out && r.fused_out == 0) {
+        let rht_act = rht.rht_act.ok_or("attention output rht missing rht_act")?;
+        let (seed, layer, role) = rht.basis.dense_fwht_args();
+        let flat_width = &q * &w;
+        let flat_in = attended.reshape(&[rows.clone(), flat_width.clone()]);
+        let flat_rot = crate::operators::routed::graph::apply_rht_2d(
+            graph,
+            rht_act,
+            &flat_in,
+            rows,
+            &flat_width,
+            seed.into(),
+            layer.into(),
+            role,
+        )?;
+        flat_rot.reshape(&[rows.clone(), q.clone(), w.clone()])
+    } else {
+        attended
+    };
     let mixed = match (
         kernels.output,
         &weights.post_norm,
@@ -2447,6 +2780,12 @@ pub(crate) fn attention<'a, G: GraphDraft + 'a>(
         (TailEntries::Residual(output), None, None, None) => {
             let [streams, injected] = join.dimensions();
             let inject = join.inject(graph, rows.clone(), constants)?;
+            let out_rht_tag = GraphConstant::empty_of(
+                graph,
+                Element::i32(),
+                &[0, fused_rht_out],
+                constants,
+            )?;
             graph
                 .enqueue(
                     G::pick(output, &rows),
@@ -2459,6 +2798,7 @@ pub(crate) fn attention<'a, G: GraphDraft + 'a>(
                         ("W", w),
                         ("OS", output_weight.operands.scale.extent.clone()),
                         ("OB", output_weight.operands.bound.extent.clone()),
+                        ("RHT", Dim::from(fused_rht_out)),
                     ],
                     attention_output::WorkflowArgs {
                         hidden: residual.into(),
@@ -2468,6 +2808,7 @@ pub(crate) fn attention<'a, G: GraphDraft + 'a>(
                         unrounded: join.unrounded_arg(),
                         output_scale: (&output_weight.operands.scale.tensor).into(),
                         output_bound: (&output_weight.operands.bound.tensor).into(),
+                        rht: (&out_rht_tag).into(),
                     },
                 )?
                 .value
@@ -3462,6 +3803,8 @@ mod tests {
                     key_rounding: shape.key_rounding,
                 },
                 key_value_only: false,
+                plain_input: false,
+                input_basis: None,
                 norm: Element::bf16(),
                 query: Element::bf16(),
                 low_rank_query: None,

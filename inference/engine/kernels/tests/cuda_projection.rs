@@ -1,3 +1,4 @@
+#![allow(clippy::large_stack_frames)]
 //! CUDA K1 / K2 / K5 entries (`kernels/cuda_{dense,target,sampling}.seismic`)
 //! against host models, over mma16 weights produced by the registry's host
 //! conversion from random GGUF blocks. The dense host model is pinned to the
@@ -778,7 +779,8 @@ fn head_rows_match_host_model(format: Format) {
                     .with_static("D", d as u64)
                     .with_static("PT", 1)
                     .with_static("NM", d as u64)
-                    .with_static("WS", 0),
+                    .with_static("WS", 0)
+                    .with_static("RHT", 0),
             )
         },
     );
@@ -799,6 +801,7 @@ fn head_rows_match_host_model(format: Format) {
                     epsilon: EPSILON,
                     softcap: 0.0,
                     weight_scale: &f32_tensor(&device, &[0], &[]),
+                    rht: &i32_tensor(&device, &[0, 0], &[]),
                 })
                 .unwrap()
                 .value;
@@ -840,7 +843,8 @@ fn cuda_head_logits_scoped_launches_match_host_model() {
                 .with_static("D", d as u64)
                 .with_static("S", v as u64)
                 .with_static("I", 0)
-                .with_static("WS", 0);
+                .with_static("WS", 0)
+                .with_static("RHT", 0);
             let kernel = declared::prepared(
                 &device,
                 &readout_project_rows::native_entry_with(readout_project_rows::Elements {
@@ -862,6 +866,7 @@ fn cuda_head_logits_scoped_launches_match_host_model() {
                     .unwrap(),
                     weight_scale: &Tensor::zeros(&charges, Element::f32(), &[0]).unwrap(),
                     softcap: 0.0,
+                    rht: &i32_tensor(&device, &[0, 0], &[]),
                 })
                 .unwrap()
                 .value;
@@ -892,6 +897,7 @@ fn cuda_head_logits_scoped_launches_match_host_model() {
                 token_rows: &i32_tensor(&device, &[rows as u64, 1, columns as u64], &ids),
                 weight_scale: &Tensor::zeros(&charges, Element::f32(), &[0]).unwrap(),
                 softcap: 0.0,
+                rht: &i32_tensor(&device, &[0, 0], &[]),
             })
             .unwrap()
             .value;
@@ -942,6 +948,7 @@ fn cuda_indexed_readout_logits_are_the_full_readout_logits() {
                 .with_static("S", s as u64)
                 .with_static("I", indexed)
                 .with_static("WS", 0)
+                .with_static("RHT", 0)
                 .with_param("OPERAND", 0)
                 .with_param("KSPLIT", 4)
                 .with_param("GATHER_KSPLIT", 4)
@@ -965,6 +972,7 @@ fn cuda_indexed_readout_logits_are_the_full_readout_logits() {
                         token_rows,
                         weight_scale: &Tensor::zeros(&charges, Element::f32(), &[0]).unwrap(),
                         softcap: 0.0,
+                        rht: &i32_tensor(&device, &[0, 0], &[]),
                     })
                     .unwrap()
                     .value,
@@ -2362,6 +2370,7 @@ fn cuda_dense_k64_fold_q3k_qualification_and_mixed_segmented_parity() {
                 "W" => w as u64,
                 "NM" => h as u64,
                 "PT" => 1,
+                "QS" | "ZS" | "RHT" | "RHT_MASK" => 0,
                 other => panic!("unexpected static {other}"),
             },
             &[("INT8", int8), ("K64", k64), ("OPERAND", 0), ("GEMM_SPLIT", 1)],
@@ -2369,6 +2378,7 @@ fn cuda_dense_k64_fold_q3k_qualification_and_mixed_segmented_parity() {
         .unwrap();
         assert_eq!(spec.param("INT8"), Some(int8), "expected INT8={int8}");
         assert_eq!(spec.param("K64"), Some(k64), "expected K64={k64}");
+        let no_rht = i32_tensor(&device, &[0, 0, 0], &[]);
         let out = declared::prepared(&device, &entry, &spec)
             .unwrap()
             .call(
@@ -2380,8 +2390,11 @@ fn cuda_dense_k64_fold_q3k_qualification_and_mixed_segmented_parity() {
                     gate_weight: &gate_w.tensor,
                     alpha_weight: &alpha_w,
                     beta_weight: &beta_w,
+                    qkv_scale: &absent,
+                    gate_scale: &absent,
                     qkv_bound: &absent,
                     gate_bound: &absent,
+                    rht: &no_rht,
                     epsilon: 1e-6,
                 },
             )

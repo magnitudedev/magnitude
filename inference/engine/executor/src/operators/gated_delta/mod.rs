@@ -246,6 +246,8 @@ pub(super) fn shape_key(delta: AdmittedGatedDelta<'_>) -> String {
 /// `gated_delta_project` has none, so GDN's input projections take `lookup`.
 pub(super) fn binding(
     delta: AdmittedGatedDelta<'_>,
+    plain_input: bool,
+    input_basis: Option<magnitude_family_contracts::InputBasis>,
     lookup: impl Fn(WeightKind) -> Result<Element, PlanError>,
     scalable: impl Fn(WeightKind) -> Result<crate::ScalableWeight, PlanError>,
     activation: Element,
@@ -271,9 +273,47 @@ pub(super) fn binding(
         },
     };
     let projection = |kind| match form {
-        RecurrentForm::PerHead | RecurrentForm::DeltaProduct { .. } => lookup(kind),
+        RecurrentForm::PerHead => match kind {
+            WeightKind::RecurrentQueryKeyValue | WeightKind::RecurrentGate => {
+                Ok(scalable(kind)?.element)
+            }
+            _ => lookup(kind),
+        },
+        RecurrentForm::DeltaProduct { .. } => lookup(kind),
         RecurrentForm::PerChannel { .. } => Ok(scalable(kind)?.element),
     };
+    let qkv = projection(WeightKind::RecurrentQueryKeyValue)?;
+    let gate = projection(WeightKind::RecurrentGate)?;
+    let alpha = projection(WeightKind::RecurrentAlpha)?;
+    let beta = projection(WeightKind::RecurrentBeta)?;
+    let output = scalable(WeightKind::RecurrentOutput)?.element;
+    let any_trellis = qkv.is_trellis()
+        || gate.is_trellis()
+        || alpha.is_trellis()
+        || beta.is_trellis()
+        || output.is_trellis();
+    let effective_basis = input_basis.filter(|_| any_trellis);
+    if let Some(basis) = effective_basis {
+        let mask = u64::from(qkv.is_trellis())
+            | (u64::from(gate.is_trellis()) << 1)
+            | (u64::from(alpha.is_trellis()) << 2)
+            | (u64::from(beta.is_trellis()) << 3);
+        let can_fuse_in = mask != 0
+            && matches!(form, RecurrentForm::PerHead)
+            && qkv.operand_recipe() == seismic::OperandRecipe::Rounded
+            && basis.static_rht_mode().is_some();
+        if mask != 0 && !can_fuse_in {
+            // External (unfused) RHT fallback only supports PerHead with paired
+            // (qkv & gate) rotated and (alpha & beta) both rotated or both plain.
+            let supported_external = matches!(form, RecurrentForm::PerHead)
+                && (mask == 0b0011 || mask == 0b1111);
+            if !supported_external {
+                return Err(PlanError::Unsupported(
+                    "unsupported mixed trellis/non-trellis recurrent input mask for external input basis",
+                ));
+            }
+        }
+    }
     Ok(RecurrentBinding {
         key_heads: operator.key_heads,
         value_heads: operator.value_heads,
@@ -283,13 +323,15 @@ pub(super) fn binding(
         key_norm_epsilon: (operator.key_norm_epsilon as f32).to_bits(),
         gate_function: delta.gate_function().code(),
         norm: lookup(WeightKind::InputNorm)?,
-        qkv: projection(WeightKind::RecurrentQueryKeyValue)?,
-        gate: projection(WeightKind::RecurrentGate)?,
-        alpha: projection(WeightKind::RecurrentAlpha)?,
-        beta: projection(WeightKind::RecurrentBeta)?,
+        qkv,
+        gate,
+        alpha,
+        beta,
         recurrent_norm: lookup(WeightKind::RecurrentNorm)?,
-        output: scalable(WeightKind::RecurrentOutput)?.element,
+        output,
         activation,
         form,
+        plain_input,
+        input_basis: effective_basis,
     })
 }

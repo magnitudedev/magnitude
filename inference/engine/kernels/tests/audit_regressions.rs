@@ -780,6 +780,7 @@ fn metal_attention_output_conditional_round_forms_and_parity() {
         ("W", w as u64),
         ("OS", 1u64),
         ("OB", 0u64),
+        ("RHT", 0u64),
     ];
     let statics = implementation.statics.iter().fold(
         NativeSpecialization::new(),
@@ -855,6 +856,7 @@ fn metal_attention_output_conditional_round_forms_and_parity() {
         )
         .unwrap();
 
+        let no_rht = seismic::Tensor::from_host(&charges, Element::i32(), &[0, 0], &[]).unwrap();
         for unrounded in [0i32, 1i32] {
             let out = prepared
                 .call(
@@ -867,6 +869,7 @@ fn metal_attention_output_conditional_round_forms_and_parity() {
                         unrounded,
                         output_scale: &scale_tensor,
                         output_bound: &empty_f32,
+                        rht: &no_rht,
                     },
                 )
                 .unwrap();

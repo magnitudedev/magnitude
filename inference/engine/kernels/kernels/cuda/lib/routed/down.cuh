@@ -61,7 +61,8 @@ struct ChoiceProjectedEpi {
     __shared__ projection::GemvShared<Shape, projection::SharedRow, 0, routed::DecodePoints<packets::W0>> shared;  \
     const projection::u64 m = blockIdx.y / SEISMIC_DIM_K, k = blockIdx.y % SEISMIC_DIM_K;                          \
     const int *routes = reinterpret_cast<const int *>(SEISMIC_PTR(SEISMIC_BUFFER_ROUTES));                         \
-    const slab::Source src = DOWN_SOURCE(m, k, routes[m * SEISMIC_ROUTES_STRIDE_0 + k * SEISMIC_ROUTES_STRIDE_1]); \
+    const int expert = routes[m * SEISMIC_ROUTES_STRIDE_0 + k * SEISMIC_ROUTES_STRIDE_1];                          \
+    const slab::Source src = DOWN_SOURCE(m, k, expert);                                                            \
     const int mode = ROUTED_DOWN_MODE;                                                                             \
     const projection::u64 s2 = ROUTED_PROJECTED_S2;                                                                \
     const element::Out<activation::Act> projected =                                                                \
@@ -91,6 +92,12 @@ struct ChoiceProjectedEpi {
                               0, projection::AllRows{}}};                                                          \
             const projection::u64 group = Shape::tile_group();                                                     \
             constexpr bool USE_SHARED_ROW = projection::shared_row_fits<SEISMIC_DIM_F, packets::W0>();             \
+            const auto epi = projection::scaling<(SEISMIC_DIM_DS != 0), (SEISMIC_DIM_DR > 1), false>::wrap(        \
+                ProjectedEpi{projected, s2},                                                                       \
+                projection::scale_ref<(SEISMIC_DIM_DR > 1)>(SEISMIC_PTR(SEISMIC_BUFFER_DOWN_SCALE),                \
+                                                            SEISMIC_DIM_DS, SEISMIC_DOWN_SCALE_STRIDE_0,           \
+                                                            (projection::u64)expert, SEISMIC_DOWN_SCALE_STRIDE_1), \
+                projection::ScaleRef<false>{1.0f});                                                                \
             projection::gemv_segment_ready<Shape>(                                                                 \
                 shared,                                                                                            \
                 projection::one_row_source_after_dependency<USE_SHARED_ROW>(                                       \
@@ -98,8 +105,7 @@ struct ChoiceProjectedEpi {
                     NVFP4 ? SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_EXPERT_DOWN_OPERANDS) + blockIdx.y * SEISMIC_DIM_F * 2 \
                           : nullptr),                                                                              \
                 1u, SEISMIC_DIM_F / 64, group, SEISMIC_DIM_H,                                                      \
-                PACKETS_MATRIX(KERNEL_W0, down), projection::NoWeight{},                                           \
-                ProjectedEpi{projected, s2});                                                                      \
+                PACKETS_MATRIX(KERNEL_W0, down), projection::NoWeight{}, epi);                                     \
         }                                                                                                          \
     }                                                                                                              \
     ROUTED_DOWN_ARRIVED(m, static_cast<unsigned>(SEISMIC_DIM_K), m * gridDim.x + blockIdx.x, blockIdx.x * CHANNELS, CHANNELS)
@@ -162,10 +168,16 @@ struct ChoiceProjectedEpi {
             const projection::u8 *rows =                                                                           \
                 NVFP4 ? SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_EXPERT_DOWN_OPERANDS)                                   \
                       : SEISMIC_PTR(SEISMIC_BUFFER_PRODUCT);                                                       \
+            const auto epi = projection::scaling<(SEISMIC_DIM_DS != 0), (SEISMIC_DIM_DR > 1), false>::wrap(        \
+                ChoiceProjectedEpi{projected, table.products, s2},                                                 \
+                projection::scale_ref<(SEISMIC_DIM_DR > 1)>(SEISMIC_PTR(SEISMIC_BUFFER_DOWN_SCALE),                \
+                                                            SEISMIC_DIM_DS, SEISMIC_DOWN_SCALE_STRIDE_0,           \
+                                                            (projection::u64)table.expert,                         \
+                                                            SEISMIC_DOWN_SCALE_STRIDE_1),                          \
+                projection::ScaleRef<false>{1.0f});                                                                \
             routed::gemv_gathered_or_inblock<Shape, INBLOCK_OP, RECIPE, true>(                                     \
                 shared, table, SEISMIC_PTR(SEISMIC_BUFFER_PRODUCT), rows, (unsigned)SEISMIC_DIM_M, SEISMIC_DIM_F,  \
-                group, SEISMIC_DIM_H, PACKETS_MATRIX(KERNEL_W0, down), projection::NoWeight{},                     \
-                ChoiceProjectedEpi{projected, table.products, s2});                                                \
+                group, SEISMIC_DIM_H, PACKETS_MATRIX(KERNEL_W0, down), projection::NoWeight{}, epi);               \
         }                                                                                                          \
     } else {                                                                                                       \
         seismic_dependency_start();                                                                                \

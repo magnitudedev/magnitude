@@ -32,12 +32,19 @@ typedef projection::operands<OPERAND_RECIPE> Operands;
 #define MIX_UP_OUT_STRIDE_1 SEISMIC_RESULT_0_STRIDE_1
 #endif
 
+#ifdef SEISMIC_BUFFER_SCRATCH_RHT_STAGED
+#define RHT_STAGED_PARAM device uchar *rht_staged [[buffer(SEISMIC_BUFFER_SCRATCH_RHT_STAGED)]],
+#else
+#define RHT_STAGED_PARAM
+#endif
+
 #define PROJECTION_ARGUMENTS                                                            \
     device const uchar *low [[buffer(SEISMIC_BUFFER_LOW)]],                             \
     device const uchar *up_weight [[buffer(SEISMIC_BUFFER_UP_WEIGHT)]],                 \
     device const float *hidden [[buffer(SEISMIC_BUFFER_HIDDEN)]],                       \
     device const float *inverse [[buffer(SEISMIC_BUFFER_INVERSE)]],                     \
     device const uchar *norm [[buffer(SEISMIC_BUFFER_NORM)]],                           \
+    device const float *up_scale [[buffer(SEISMIC_BUFFER_UP_SCALE)]],                   \
     SEISMIC_RESULT_0_PARAM(result_cells),                                               \
     device float *partials [[buffer(SEISMIC_BUFFER_SCRATCH_PARTIALS)]],                 \
     device float *small_partials [[buffer(SEISMIC_BUFFER_SCRATCH_SMALL_PARTIALS)]],     \
@@ -48,30 +55,56 @@ typedef projection::operands<OPERAND_RECIPE> Operands;
     device float *operand_scales [[buffer(SEISMIC_BUFFER_SCRATCH_OPERAND_SCALES)]],     \
     device float *up_scales [[buffer(SEISMIC_BUFFER_SCRATCH_UP_SCALES)]],               \
     PER_STREAM_PARAM                                                                    \
+    RHT_STAGED_PARAM                                                                    \
     constant ulong *seismic_words [[buffer(SEISMIC_BUFFER_WORDS)]]
 
-// `raw` and `in` are the low-rank rows, read in place by every form.
+#ifdef SEISMIC_BUFFER_SCRATCH_RHT_STAGED
+#define MIX_UP_IN_DEF                                                                   \
+    const projection::Plain<activation_element, projection::AllRows> in{rht_staged, k, 1, k, {}}
+#else
+#define MIX_UP_IN_DEF const auto in = raw
+#endif
+
+// `raw` is the low-rank rows as given; `in` is `rht_staged` when staged for
+// batch/GEMM with RHT != 0, else `raw`.
 #define PROJECTION_OPERANDS(group)                                                      \
     const uint m = uint(SEISMIC_DIM_M), n = uint(SEISMIC_DIM_S * SEISMIC_DIM_H), k = uint(SEISMIC_DIM_LR); \
     const projection::Plain<activation_element, projection::AllRows> raw{low, SEISMIC_LOW_STRIDE_0, \
         SEISMIC_LOW_STRIDE_1, k, {}};                                                   \
-    const auto in = raw;                                                                \
-    const projection::Mix<norm_element> out{                                            \
-        MIX_UP_OUT_PTR,                                                                 \
-        MIX_UP_OUT_STRIDE_0,                                                            \
-        MIX_UP_OUT_STRIDE_1,                                                            \
-        hidden, SEISMIC_HIDDEN_STRIDE_0, SEISMIC_HIDDEN_STRIDE_2,                       \
-        inverse, SEISMIC_INVERSE_STRIDE_0, SEISMIC_INVERSE_STRIDE_1, norm,              \
-        SEISMIC_NORM_STRIDE_1, uint(SEISMIC_DIM_H), float(SEISMIC_DIM_S)};              \
+    MIX_UP_IN_DEF;                                                                      \
+    const auto out = projection::scaling<(SEISMIC_DIM_US != 0), (SEISMIC_DIM_US > 1), false>::wrap( \
+        projection::Mix<norm_element>{                                                  \
+            MIX_UP_OUT_PTR,                                                             \
+            MIX_UP_OUT_STRIDE_0,                                                        \
+            MIX_UP_OUT_STRIDE_1,                                                        \
+            hidden, SEISMIC_HIDDEN_STRIDE_0, SEISMIC_HIDDEN_STRIDE_2,                   \
+            inverse, SEISMIC_INVERSE_STRIDE_0, SEISMIC_INVERSE_STRIDE_1, norm,          \
+            SEISMIC_NORM_STRIDE_1, uint(SEISMIC_DIM_H), float(SEISMIC_DIM_S)},          \
+        projection::dense_scale_ref<(SEISMIC_DIM_US > 1)>(up_scale, SEISMIC_DIM_US,     \
+            SEISMIC_UP_SCALE_STRIDE_0),                                                 \
+        projection::ScaleRef<false>{1.0f});                                             \
     projection::Weights<packets::W0> w{{up_weight, KERNEL_W0_LAYOUT(k), k}}
 
 #define PROJECTION_GROUPS 1
-#define PROJECTION_GEMV_INPUT(x) const auto x = raw
+#define PROJECTION_GEMV_INPUT(x) const auto x = projection::with_rht<uint(SEISMIC_STATIC_RHT)>(raw)
 #define PROJECTION_FACTORS up_factors
 #define PROJECTION_SCALES up_scales
 #define PROJECTION_BOUNDS                                                               \
     constexpr uint BOUNDS = 0;                                                          \
     const projection::packing_bounds<BOUNDS> bounds{{}}
+
+#ifdef SEISMIC_FORMING_STREAM_MIX_UP_RHT_STAGE
+template <uint MATRIX_FROM>
+kernel void stream_mix_up_rht_stage(PROJECTION_ARGUMENTS,
+    uint row [[threadgroup_position_in_grid]],
+    uint thread_index [[thread_index_in_threadgroup]]) {
+    const uint k = uint(SEISMIC_DIM_LR);
+    const projection::Plain<activation_element, projection::AllRows> raw{
+        low, SEISMIC_LOW_STRIDE_0, SEISMIC_LOW_STRIDE_1, k, {}};
+    projection::device_normalize_with<256, projection::RowOrder<activation_element>>(
+        projection::with_rht<uint(SEISMIC_STATIC_RHT)>(raw), row, 0u, 0.0f, rht_staged, k, thread_index);
+}
+#endif
 
 // The `dense` projection's launches (`lib/projection/operator.h`).
 #ifdef SEISMIC_FORMING_STREAM_MIX_UP_GEMV
@@ -176,6 +209,7 @@ kernel void stream_mix_up_unpacked(PROJECTION_ARGUMENTS, PROJECTION_TILE_ARGUMEN
     device const float *hidden [[buffer(SEISMIC_BUFFER_HIDDEN)]],               \
     device const float *inverse [[buffer(SEISMIC_BUFFER_INVERSE)]],             \
     device const uchar *norm [[buffer(SEISMIC_BUFFER_NORM)]],                   \
+    device const float *up_scale [[buffer(SEISMIC_BUFFER_UP_SCALE)]],           \
     SEISMIC_RESULT_0_PARAM(result_cells),                                       \
     constant ulong *seismic_words [[buffer(SEISMIC_BUFFER_WORDS)]],             \
     threadgroup uchar *shared [[threadgroup(0)]],                               \
@@ -186,8 +220,8 @@ kernel void stream_mix_up_unpacked(PROJECTION_ARGUMENTS, PROJECTION_TILE_ARGUMEN
 template <uint MAXM>
 static inline void mix_up_collapsed(device const uchar *low, device const uchar *up_weight,
     device const float *hidden, device const float *inverse, device const uchar *norm,
-    SEISMIC_RESULT_0_PARAM(result_cells), constant ulong *seismic_words, threadgroup uchar *shared,
-    uint2 group, uint sg, uint lane) {
+    device const float *up_scale, SEISMIC_RESULT_0_PARAM(result_cells), constant ulong *seismic_words,
+    threadgroup uchar *shared, uint2 group, uint sg, uint lane) {
     constexpr uint S = uint(SEISMIC_DIM_S);
     constexpr uint S_SG = S <= 4u ? S : 4u;
     constexpr bool MULTI_PASS = S > 4u;
@@ -208,7 +242,7 @@ static inline void mix_up_collapsed(device const uchar *low, device const uchar 
 
     const projection::Plain<activation_element, projection::AllRows> raw{
         low, SEISMIC_LOW_STRIDE_0, SEISMIC_LOW_STRIDE_1, LR, {}};
-    projection::gemv_stage<MAXM>(raw, m, 0u, PACKETS, words, tid, threads);
+    projection::gemv_stage<MAXM>(projection::with_rht<uint(SEISMIC_STATIC_RHT)>(raw), m, 0u, PACKETS, words, tid, threads);
     for (uint idx = tid; idx < m * S; idx += threads) {
         const uint mi = idx / S;
         const uint si = idx % S;
@@ -248,6 +282,8 @@ static inline void mix_up_collapsed(device const uchar *low, device const uchar 
                     acc, acc2, current, local, PACKETS, words);
                 current = next;
             }
+            const auto scale_ref = projection::dense_scale_ref<(SEISMIC_DIM_US > 1)>(
+                up_scale, SEISMIC_DIM_US, SEISMIC_UP_SCALE_STRIDE_0);
             PROJECTION_UNROLL
             for (uint r = 0u; r < ROWS; ++r) {
                 const uint col = col0 + r;
@@ -257,8 +293,10 @@ static inline void mix_up_collapsed(device const uchar *low, device const uchar 
                 PROJECTION_UNROLL
                 for (uint mi = 0u; mi < MAXM; ++mi) {
                     if (mi < m) {
-                        const float total = projection::gemv_group_sum<LANES>(acc[r][mi]);
+                        float total = projection::gemv_group_sum<LANES>(acc[r][mi]);
                         if (sub == (r * MAXM + mi) % LANES) {
+                            if constexpr (SEISMIC_DIM_US != 0)
+                                total *= scale_ref.at(s * H + h0 + col);
                             const float xv = hidden[ulong(mi) * SEISMIC_HIDDEN_STRIDE_0
                                 + ulong(s) * SEISMIC_HIDDEN_STRIDE_1 + h_col * SEISMIC_HIDDEN_STRIDE_2];
                             const float normalized = xv * smem_inv[mi * S + s] * nv;
@@ -296,13 +334,13 @@ static inline void mix_up_collapsed(device const uchar *low, device const uchar 
 #ifdef SEISMIC_FORMING_STREAM_MIX_UP_COLLAPSED
 template <uint MATRIX_FROM>
 kernel void stream_mix_up_collapsed(MIX_UP_COLLAPSED_PORTS) {
-    mix_up_collapsed<1u>(low, up_weight, hidden, inverse, norm, result_cells, seismic_words, shared, group, sg, lane);
+    mix_up_collapsed<1u>(low, up_weight, hidden, inverse, norm, up_scale, result_cells, seismic_words, shared, group, sg, lane);
 }
 #endif
 #ifdef SEISMIC_FORMING_STREAM_MIX_UP_COLLAPSED_PAIR
 template <uint MATRIX_FROM>
 kernel void stream_mix_up_collapsed_pair(MIX_UP_COLLAPSED_PORTS) {
-    mix_up_collapsed<2u>(low, up_weight, hidden, inverse, norm, result_cells, seismic_words, shared, group, sg, lane);
+    mix_up_collapsed<2u>(low, up_weight, hidden, inverse, norm, up_scale, result_cells, seismic_words, shared, group, sg, lane);
 }
 #endif
 

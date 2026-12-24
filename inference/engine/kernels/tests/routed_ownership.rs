@@ -327,7 +327,10 @@ fn scatter_and_combine_negative_inverse() {
         let coeff = vec![1.0f32; m];
         let combine_spec = spec_for(
             &device,
-            &[("H", h as u64), ("SN", 1), ("IN", 0), ("K", k as u64), ("S", s as u64)],
+            &[
+                ("H", h as u64), ("SN", 1), ("IN", 0), ("K", k as u64), ("S", s as u64),
+                ("SGS", 0), ("SUS", 0), ("SDS", 0), ("SRHT", 0), ("SRHTD", 0),
+            ],
         );
         let combine_out = declared::prepared(
             &device,
@@ -353,6 +356,11 @@ fn scatter_and_combine_negative_inverse() {
                 shared_gate: &bf16_tensor(&device, &[s, h], &zeros_sh),
                 shared_up: &bf16_tensor(&device, &[s, h], &zeros_sh),
                 shared_down: &bf16_tensor(&device, &[h, s], &zeros_hs),
+                shared_gate_scale: &f32_tensor(&device, &[0], &[]),
+                shared_up_scale: &f32_tensor(&device, &[0], &[]),
+                shared_down_scale: &f32_tensor(&device, &[0], &[]),
+                srht: &i32_tensor(&device, &[0, 0], &[]),
+                srht_down: &i32_tensor(&device, &[0, 0], &[]),
             },
         )
         .unwrap()
@@ -432,7 +440,10 @@ fn combine_negative_inverse_coalesced_drain() {
         let charges = seismic::Charges::tally(&device);
         let combine_spec = spec_for(
             &device,
-            &[("H", h as u64), ("SN", 1), ("IN", 0), ("K", k as u64), ("S", s as u64)],
+            &[
+                ("H", h as u64), ("SN", 1), ("IN", 0), ("K", k as u64), ("S", s as u64),
+                ("SGS", 0), ("SUS", 0), ("SDS", 0), ("SRHT", 0), ("SRHTD", 0),
+            ],
         );
         let combine_out = declared::prepared(
             &device,
@@ -458,6 +469,11 @@ fn combine_negative_inverse_coalesced_drain() {
                 shared_gate: &bf16_tensor(&device, &[s, h], &zeros_sh),
                 shared_up: &bf16_tensor(&device, &[s, h], &zeros_sh),
                 shared_down: &bf16_tensor(&device, &[h, s], &zeros_hs),
+                shared_gate_scale: &f32_tensor(&device, &[0], &[]),
+                shared_up_scale: &f32_tensor(&device, &[0], &[]),
+                shared_down_scale: &f32_tensor(&device, &[0], &[]),
+                srht: &i32_tensor(&device, &[0, 0], &[]),
+                srht_down: &i32_tensor(&device, &[0, 0], &[]),
             },
         )
         .unwrap()
@@ -501,6 +517,7 @@ fn gate_up_and_up_unowned_with_scales() {
                 ("GS", e as u64),
                 ("US", e as u64),
                 ("LB", 0),
+                ("RHT", 0),
             ],
         );
         let gu_kernel = declared::prepared(
@@ -544,6 +561,7 @@ fn gate_up_and_up_unowned_with_scales() {
                         gate_scale: &sc_t,
                         up_scale: &sc_t,
                         glu_limit: &i32_tensor(&device, &[0, 0], &[]),
+                        rht: &i32_tensor(&device, &[0, 0], &[]),
                     },
                 )
                 .unwrap()

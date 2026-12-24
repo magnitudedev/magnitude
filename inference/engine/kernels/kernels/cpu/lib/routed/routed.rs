@@ -46,18 +46,21 @@ pub fn expand<A: Dense>(
     q8: Option<&[Q8Block]>,
     function: i32,
     limit: Option<f32>,
-    scales: (f32, f32),
+    gate_scale: functions::Scale<impl Fn(usize) -> f32>,
+    up_scale: functions::Scale<impl Fn(usize) -> f32>,
     out: &mut [f32],
 ) {
     let mut up_sums = [0.0f32; projection::MAX_ROWS];
     let up_sums = &mut up_sums[..out.len()];
     projection::project_arithmetic(gate, first, x, q8, out);
     projection::project_arithmetic(up, first, x, q8, up_sums);
+    gate_scale.apply(first, out);
+    up_scale.apply(first, up_sums);
     let pairs = out.iter_mut().zip(up_sums.iter()).map(|(target, up)| {
         let gate = *target;
         (target, gate, *up)
     });
-    functions::glu_row::<A, _>(function, limit, scales, pairs, |target, value| *target = value);
+    functions::glu_row::<A, _>(function, limit, (1.0, 1.0), pairs, |target, value| *target = value);
 }
 
 /// [`expand`] stored to a row span of `A` elements.
@@ -70,22 +73,45 @@ pub fn expand_into<A: Dense>(
     q8: Option<&[Q8Block]>,
     function: i32,
     limit: Option<f32>,
-    scales: (f32, f32),
+    gate_scale: functions::Scale<impl Fn(usize) -> f32>,
+    up_scale: functions::Scale<impl Fn(usize) -> f32>,
     out: Store<'_, A>,
 ) {
     let mut values = [0.0f32; projection::MAX_ROWS];
     let values = &mut values[..out.len()];
-    expand::<A>(gate, up, first, x, q8, function, limit, scales, values);
+    expand::<A>(gate, up, first, x, q8, function, limit, gate_scale, up_scale, values);
     activation::store::<A>(values, out);
 }
 
-/// A per-expert scale port's factor for `expert`: 1 where the port is
-/// absent (`extent` 0), which leaves the accumulator's bits as they are.
+/// A 1D per-expert scale factor (`expert_scale[expert]` when `scales > 0`,
+/// else 1.0), used by router weight folding (`routed_route`, `routed_select`).
 #[inline(always)]
-pub fn scale_factor(extent: u64, scale: impl Fn(usize) -> f32, expert: i32) -> f32 {
-    match extent {
-        0 => 1.0,
-        _ => scale(usize::try_from(expert).expect("a routed expert index is non-negative")),
+pub fn scale_factor(scales: u64, get: impl Fn(usize) -> f32, expert: i32) -> f32 {
+    if scales == 0 {
+        1.0
+    } else {
+        get(usize::try_from(expert).expect("a routed expert index is non-negative"))
+    }
+}
+
+/// A 2D routed scale port `[S, R]` for `expert`: absent when `s_dim == 0`,
+/// per-expert scalar when `r_dim <= 1`, or per-row when `r_dim > 1`.
+#[inline(always)]
+pub fn expert_scale(
+    s_dim: u64,
+    r_dim: u64,
+    get: impl Fn(usize, usize) -> f32 + Copy,
+    expert: i32,
+) -> functions::Scale<impl Fn(usize) -> f32 + Copy> {
+    if s_dim == 0 {
+        functions::Scale::One
+    } else {
+        let e = usize::try_from(expert).expect("a routed expert index is non-negative");
+        if r_dim > 1 {
+            functions::Scale::Rows(move |row| get(e, row))
+        } else {
+            functions::Scale::Scalar(get(e, 0))
+        }
     }
 }
 
@@ -100,14 +126,15 @@ pub fn activated_into<A: Dense>(
     x: &[f32],
     q8: Option<&[Q8Block]>,
     function: i32,
-    scale: f32,
+    scale: functions::Scale<impl Fn(usize) -> f32>,
     mut out: Store<'_, A>,
 ) {
     let mut ups = [0.0f32; projection::MAX_ROWS];
     let ups = &mut ups[..out.len()];
     projection::project_arithmetic(up, first, x, q8, ups);
+    scale.apply(first, ups);
     for (target, up) in out.iter_mut().zip(ups.iter()) {
-        target.set(functions::activated_value::<A>(function, scale * *up));
+        target.set(functions::activated_value::<A>(function, *up));
     }
 }
 

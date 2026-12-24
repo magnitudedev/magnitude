@@ -392,6 +392,7 @@ pub fn inspect_components(
                 softcap: None,
                 unpadded_vocabulary: None,
             },
+            input_basis: None,
         },
         head: None,
         vision: None,

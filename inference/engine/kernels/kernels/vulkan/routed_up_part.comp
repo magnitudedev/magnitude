@@ -3,6 +3,7 @@
 #if SEISMIC_STATIC_US != 0
 #define PROJECTION_SCALED
 #endif
+#define PACKETS_CONFIG_STAGED_TABLES 1
 #define KERNEL_A SEISMIC_ELEMENT_A
 #define KERNEL_W0 SEISMIC_EXPERT_UP
 #include "lib/core/activation.glsl"
@@ -24,7 +25,7 @@
 #define ROUTED_UP_SOURCE_ROWS SEISMIC_CONST_SOURCE_ROWS
 #include "lib/routed/up.glsl"
 
-void routed_up_part_choice() { routed_up_rows(gl_WorkGroupID.y, 0ul, 0ul, 1u, 1u); }
+void routed_up_part_choice() { packets_stage_tables(); routed_up_rows(gl_WorkGroupID.y, 0ul, 0ul, 1u, 1u); }
 
 void routed_up_part_gather() {
     const uint per_group = SEISMIC_TUNE_SIMDGROUPS * SEISMIC_TUNE_ROWS * (32u / SEISMIC_TUNE_LANES);
@@ -37,6 +38,6 @@ void routed_up_part_gather() {
         SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_GATHER_GRID));
 }
 
-void routed_up_part_gathered2() { ROUTED_UP_GATHERED_BOUNDED(2u); }
-void routed_up_part_gathered4() { ROUTED_UP_GATHERED_BOUNDED(4u); }
-void routed_up_part_gathered8() { ROUTED_UP_GATHERED_BOUNDED(8u); }
+void routed_up_part_gathered2() { packets_stage_tables(); ROUTED_UP_GATHERED_BOUNDED(2u); }
+void routed_up_part_gathered4() { packets_stage_tables(); ROUTED_UP_GATHERED_BOUNDED(4u); }
+void routed_up_part_gathered8() { packets_stage_tables(); ROUTED_UP_GATHERED_BOUNDED(8u); }

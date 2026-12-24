@@ -143,14 +143,16 @@ __device__ void routed_experts_up_stage_block(SEISMIC_KERNEL_PARAMS) {
         const projection::u64 rows = (block - b_start) * SEISMIC_DIM_T;                                    \
         projection::u8 *product_ptr =                                                                      \
             FUSED_S8 ? nullptr : (S8 ? ROUTED_UP_RHT_PRODUCT_PTR : SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PRODUCT)); \
-        const auto epi = projection::scaling<(SEISMIC_DIM_US != 0)>::wrap(                                 \
+        const auto epi = projection::scaling<(SEISMIC_DIM_US != 0), (SEISMIC_DIM_UR > 1), false>::wrap(    \
             projection::Activated<typename Operands::Storage, Act>{                                        \
                 element::out_over_scratch<typename Operands::Storage>(product_ptr)                         \
                     .offset(rows * SEISMIC_DIM_F),                                                         \
                 SEISMIC_DIM_F, (int)SEISMIC_PARAM_ACTIVATION},                                             \
-            projection::scale_factor(SEISMIC_PTR(SEISMIC_BUFFER_UP_SCALE), SEISMIC_DIM_US,                 \
-                                     SEISMIC_UP_SCALE_STRIDE_0, (projection::u64)expert),                  \
-            1.0f);                                                                                         \
+            projection::scale_ref<(SEISMIC_DIM_UR > 1)>(SEISMIC_PTR(SEISMIC_BUFFER_UP_SCALE),              \
+                                                        SEISMIC_DIM_US, SEISMIC_UP_SCALE_STRIDE_0,         \
+                                                        (projection::u64)expert,                           \
+                                                        SEISMIC_UP_SCALE_STRIDE_1),                        \
+            projection::ScaleRef<false>{1.0f});                                                            \
         constexpr bool STAGED = S8 || (UP_RECIPE != 0);                                                    \
         const auto source = routed::grouped_rows(                                                          \
             projection::gemm_source<S8, UP_ENTRIES, UP_GROUP64>(                                           \
@@ -426,9 +428,15 @@ __device__ void routed_experts_up_quantize3_block(SEISMIC_KERNEL_PARAMS) {
             return;                                                                                        \
         const projection::u64 b_start = (projection::u64)(CHUNK) * chunk_b;                                \
         const projection::u64 rows = (block - b_start) * SEISMIC_DIM_T;                                    \
-        const routed::BlockStore<Act> epi{SEISMIC_RESULT_0_OUT.offset(block * SEISMIC_RESULT_0_STRIDE_0),  \
-                                          SEISMIC_RESULT_0_STRIDE_0, SEISMIC_RESULT_0_STRIDE_1,            \
-                                          (projection::u32)SEISMIC_DIM_T};                                 \
+        const auto epi = projection::scaling<(SEISMIC_DIM_DS != 0), (SEISMIC_DIM_DR > 1), false>::wrap(    \
+            routed::BlockStore<Act>{SEISMIC_RESULT_0_OUT.offset(block * SEISMIC_RESULT_0_STRIDE_0),        \
+                                    SEISMIC_RESULT_0_STRIDE_0, SEISMIC_RESULT_0_STRIDE_1,                  \
+                                    (projection::u32)SEISMIC_DIM_T},                                       \
+            projection::scale_ref<(SEISMIC_DIM_DR > 1)>(SEISMIC_PTR(SEISMIC_BUFFER_DOWN_SCALE),            \
+                                                        SEISMIC_DIM_DS, SEISMIC_DOWN_SCALE_STRIDE_0,       \
+                                                        (projection::u64)expert,                           \
+                                                        SEISMIC_DOWN_SCALE_STRIDE_1),                      \
+            projection::ScaleRef<false>{1.0f});                                                            \
         const auto source = projection::gemm_source<S8, DOWN_ENTRIES, DOWN_GROUP64>(                       \
             S8 ? SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PRODUCT_CODES) + rows * SEISMIC_DIM_F                  \
                : SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PRODUCT) + rows * SEISMIC_DIM_F * 2,                   \

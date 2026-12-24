@@ -171,7 +171,7 @@ pub use operation::{
 };
 pub use two_row::{BuiltForm, CHAINED_ROWS, FrontGrant, FrontPass, TwoRowDecode, fronted_requests};
 pub use operators::routed::{
-    Expansion, ExpertScales, GeneralRoutedBinding, GeneralRoutedScales, GeneralRoutedShape,
+    Expansion, ExpertScale, ExpertScales, GeneralRoutedBinding, GeneralRoutedScales, GeneralRoutedShape,
 };
 pub use operators::short_conv::{ShortConvBinding, ShortConvShape};
 pub use operators::state_space::{StateSpaceBinding, StateSpaceScales, StateSpaceShape};

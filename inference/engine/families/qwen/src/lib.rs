@@ -11,7 +11,9 @@ mod projector;
 pub use projector::describe_projector;
 
 use magnitude_artifacts::gguf::Directory;
-use magnitude_family_common::{HeaderError, Metadata, Tensors};
+use magnitude_family_common::{
+    HeaderError, INPUT_BASIS_BLOCK_SIZE, InputBasisSpec, Metadata, Tensors,
+};
 use magnitude_family_contracts::{
     ActivationFunction, Attention, AttentionGate, AttentionSinks, DenseFfn, ExpertSelection,
     FeedForwardUp,
@@ -164,6 +166,8 @@ pub struct Geometry {
     pub experts: Option<Experts>,
     /// The dense feed-forward width, or the expert width when routed.
     pub intermediate: u64,
+    /// Optional artifact-level input-basis rotation (`rht256` or `wht256`) for routed experts.
+    pub input_basis: Option<InputBasisSpec>,
 }
 
 impl Geometry {
@@ -225,6 +229,24 @@ impl Geometry {
                 .ok_or_else(|| Error::invalid("Qwen recurrent dimensions overflow"))?,
             recurrent_width,
         ])?;
+        let input_basis = m.input_basis()?;
+        if let Some(basis) = input_basis {
+            if !hidden.is_multiple_of(INPUT_BASIS_BLOCK_SIZE) {
+                return Err(Error::invalid(format!(
+                    "Qwen: {} input basis requires embedding_length ({hidden}) to be divisible by {INPUT_BASIS_BLOCK_SIZE}",
+                    basis.kind_name(),
+                )));
+            }
+            if let Some(ref e) = experts {
+                if !e.intermediate.is_multiple_of(INPUT_BASIS_BLOCK_SIZE) {
+                    return Err(Error::invalid(format!(
+                        "Qwen: {} input basis requires expert_feed_forward_length ({}) to be divisible by {INPUT_BASIS_BLOCK_SIZE}",
+                        basis.kind_name(),
+                        e.intermediate
+                    )));
+                }
+            }
+        }
         Ok(Self {
             hidden,
             attention_heads,
@@ -240,6 +262,7 @@ impl Geometry {
             recurrent_channels,
             experts,
             intermediate,
+            input_basis,
         })
     }
 
@@ -396,15 +419,110 @@ impl Geometry {
 
     /// The routed feed-forward with a sigmoid-gated shared expert, or the
     /// dense one of `intermediate` width.
-    pub fn feed_forward(&self, weight: &mut Weight, intermediate: u64) -> Result<Operator, Error> {
+    pub fn feed_forward(
+        &self,
+        tensors: &mut Tensors,
+        prefix: &str,
+        layer: u32,
+        intermediate: u64,
+    ) -> Result<Operator, Error> {
         let hidden = self.hidden;
+        let bind = |tensors: &mut Tensors, name: &str, shape: &[u64]| -> Result<WeightDescriptor, Error> {
+            Ok(tensors.bind(&format!("{prefix}{name}"), shape)?)
+        };
         Ok(if let Some(e) = &self.experts {
+            let canon_gate = format!("{prefix}ffn_gate_exps.weight");
+            let canon_up = format!("{prefix}ffn_up_exps.weight");
+            let canon_down = format!("{prefix}ffn_down_exps.weight");
+            let rht_gate = format!("{prefix}ffn_gate_exps.rht256.weight");
+            let rht_up = format!("{prefix}ffn_up_exps.rht256.weight");
+            let rht_down = format!("{prefix}ffn_down_exps.rht256.weight");
+            let wht_gate = format!("{prefix}ffn_gate_exps.wht256.weight");
+            let wht_up = format!("{prefix}ffn_up_exps.wht256.weight");
+            let wht_down = format!("{prefix}ffn_down_exps.wht256.weight");
+            let (exp_gate, exp_up, exp_down, input_basis) = match self.input_basis {
+                Some(basis) => {
+                    let (suffix_gate, suffix_up, suffix_down, other_gate, other_up, other_down) =
+                        match basis {
+                            InputBasisSpec::Rht256 { .. } => (
+                                &rht_gate, &rht_up, &rht_down, &wht_gate, &wht_up, &wht_down,
+                            ),
+                            InputBasisSpec::Wht256 => (
+                                &wht_gate, &wht_up, &wht_down, &rht_gate, &rht_up, &rht_down,
+                            ),
+                        };
+                    if tensors.contains(other_gate)
+                        || tensors.contains(other_up)
+                        || tensors.contains(other_down)
+                    {
+                        return Err(Error::invalid(format!(
+                            "Qwen layer {layer}: routed expert input-basis suffix disagrees with magnitude.input_basis.kind = {:?}",
+                            basis.kind_name()
+                        )));
+                    }
+                    let has_suffix = tensors.contains(suffix_gate)
+                        || tensors.contains(suffix_up)
+                        || tensors.contains(suffix_down);
+                    let has_canon = tensors.contains(&canon_gate)
+                        || tensors.contains(&canon_up)
+                        || tensors.contains(&canon_down);
+                    if has_suffix && has_canon {
+                        return Err(Error::invalid(format!(
+                            "Qwen layer {layer}: canonical and {} routed expert weights cannot coexist",
+                            basis.kind_name()
+                        )));
+                    }
+                    let (g, u, d, rotated) = if has_suffix {
+                        (suffix_gate, suffix_up, suffix_down, true)
+                    } else {
+                        let names = [&canon_gate, &canon_up, &canon_down];
+                        let any_elastic = names
+                            .iter()
+                            .any(|n| tensors.encoding(n).is_ok_and(|enc| enc.is_elastic()));
+                        let all_elastic = names
+                            .iter()
+                            .all(|n| tensors.encoding(n).is_ok_and(|enc| enc.is_elastic()));
+                        if any_elastic && !all_elastic {
+                            return Err(Error::invalid(format!(
+                                "Qwen layer {layer}: canonical routed expert weights cannot mix Elastic and non-Elastic encodings under {}",
+                                basis.kind_name()
+                            )));
+                        }
+                        (&canon_gate, &canon_up, &canon_down, all_elastic)
+                    };
+                    (
+                        tensors.bind(g, &[e.count, e.intermediate, hidden])?,
+                        tensors.bind(u, &[e.count, e.intermediate, hidden])?,
+                        tensors.bind(d, &[e.count, hidden, e.intermediate])?,
+                        rotated.then(|| basis.for_layer(layer)),
+                    )
+                }
+                None => {
+                    if tensors.contains(&rht_gate)
+                        || tensors.contains(&rht_up)
+                        || tensors.contains(&rht_down)
+                        || tensors.contains(&wht_gate)
+                        || tensors.contains(&wht_up)
+                        || tensors.contains(&wht_down)
+                    {
+                        return Err(Error::invalid(format!(
+                            "Qwen layer {layer}: found rotated routed expert weight without magnitude.input_basis metadata"
+                        )));
+                    }
+                    (
+                        tensors.bind(&canon_gate, &[e.count, e.intermediate, hidden])?,
+                        tensors.bind(&canon_up, &[e.count, e.intermediate, hidden])?,
+                        tensors.bind(&canon_down, &[e.count, hidden, e.intermediate])?,
+                        None,
+                    )
+                }
+            };
             Operator::RoutedFfn(Box::new(RoutedFfn {
                 experts: e.count,
                 selected: e.selected,
                 intermediate: e.intermediate,
                 router: Router {
-                    weight: weight("ffn_gate_inp.weight", &[e.count, hidden])?,
+                    weight: bind(tensors, "ffn_gate_inp.weight", &[e.count, hidden])?,
                     input: RouterInput::Operator,
                     score: ScoreFunction::Softmax,
                     selection: ExpertSelection::TopK {
@@ -418,28 +536,52 @@ impl Geometry {
                 expert_up: FeedForwardUp::Gated {
                     activation: ActivationFunction::Silu,
                     limit: None,
-                    gate: weight("ffn_gate_exps.weight", &[e.count, e.intermediate, hidden])?,
-                    up: weight("ffn_up_exps.weight", &[e.count, e.intermediate, hidden])?,
+                    gate: exp_gate,
+                    up: exp_up,
                 },
-                expert_down: weight("ffn_down_exps.weight", &[e.count, hidden, e.intermediate])?,
+                expert_down: exp_down,
                 expert_scale: None,
                 expert_output_norm: None,
-                input_basis: None,
+                input_basis,
                 latent: None,
-                shared: Some(SharedExpert {
-                    intermediate: e.shared_intermediate,
-                    up: FeedForwardUp::Gated {
-                        activation: ActivationFunction::Silu,
-                        limit: None,
-                        gate: weight("ffn_gate_shexp.weight", &[e.shared_intermediate, hidden])?,
-                        up: weight("ffn_up_shexp.weight", &[e.shared_intermediate, hidden])?,
-                    },
-                    down: weight("ffn_down_shexp.weight", &[hidden, e.shared_intermediate])?,
-                    gate: SharedExpertGate::Sigmoid(weight(
-                        "ffn_gate_inp_shexp.weight",
-                        &[hidden],
-                    )?),
-                    output_norm: None,
+                shared: Some({
+                    let gate_name = format!("{prefix}ffn_gate_shexp.weight");
+                    let up_name = format!("{prefix}ffn_up_shexp.weight");
+                    let down_name = format!("{prefix}ffn_down_shexp.weight");
+                    let shared_elastic = [gate_name.as_str(), up_name.as_str(), down_name.as_str()]
+                        .into_iter()
+                        .any(|n| tensors.encoding(n).is_ok_and(|e| e.is_elastic()));
+                    SharedExpert {
+                        intermediate: e.shared_intermediate,
+                        up: FeedForwardUp::Gated {
+                            activation: ActivationFunction::Silu,
+                            limit: None,
+                            gate: bind(
+                                tensors,
+                                "ffn_gate_shexp.weight",
+                                &[e.shared_intermediate, hidden],
+                            )?,
+                            up: bind(
+                                tensors,
+                                "ffn_up_shexp.weight",
+                                &[e.shared_intermediate, hidden],
+                            )?,
+                        },
+                        down: bind(
+                            tensors,
+                            "ffn_down_shexp.weight",
+                            &[hidden, e.shared_intermediate],
+                        )?,
+                        gate: SharedExpertGate::Sigmoid(bind(
+                            tensors,
+                            "ffn_gate_inp_shexp.weight",
+                            &[hidden],
+                        )?),
+                        output_norm: None,
+                        input_basis: shared_elastic
+                            .then(|| self.input_basis.map(|b| b.to_contract()))
+                            .flatten(),
+                    }
                 }),
                 routed_input: None,
             }))
@@ -449,10 +591,10 @@ impl Geometry {
                 up: FeedForwardUp::Gated {
                     activation: ActivationFunction::Silu,
                     limit: None,
-                    gate: weight("ffn_gate.weight", &[intermediate, hidden])?,
-                    up: weight("ffn_up.weight", &[intermediate, hidden])?,
+                    gate: bind(tensors, "ffn_gate.weight", &[intermediate, hidden])?,
+                    up: bind(tensors, "ffn_up.weight", &[intermediate, hidden])?,
                 },
-                down: weight("ffn_down.weight", &[hidden, intermediate])?,
+                down: bind(tensors, "ffn_down.weight", &[hidden, intermediate])?,
             }))
         })
     }

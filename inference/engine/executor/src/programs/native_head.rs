@@ -74,7 +74,8 @@ use crate::{
 };
 use magnitude_batching::{HistoryTables, TargetBatchUpload, row_class};
 use magnitude_family_contracts::{
-    ActivationDType, Decoder, ProgressivePlane, SublayerIndex, WeightKind, WeightRole, WeightScope,
+    ActivationDType, Decoder, InputBasis, ProgressivePlane, SublayerIndex, WeightKind, WeightRole,
+    WeightScope,
 };
 use magnitude_kernels::feature_rows;
 use magnitude_kernels::constants::{
@@ -82,10 +83,9 @@ use magnitude_kernels::constants::{
     VERIFY_ROWS,
 };
 use magnitude_kernels::{
-    attention_project, draft_rows, draft_top_k, feature_copy, guess_chain, place_logits_rows,
-    readout_features_rows, readout_project_rows, sample_rows, select_compact_rows, shape_rows,
-    shortlist_token_rows,
-    token_confidence,
+    attention_project, block_fwht_256, draft_rows, draft_top_k, feature_copy, guess_chain,
+    place_logits_rows, readout_features_rows, readout_project_rows, sample_rows,
+    select_compact_rows, shape_rows, shortlist_token_rows, token_confidence,
 };
 use magnitude_state::LayerRef;
 use seismic::{
@@ -418,6 +418,7 @@ struct HeadGraphEntries<'a, G: GraphDraft + 'a> {
     feed_forward: HeadFeedForwardEntries<'a, G>,
     bank: Option<BankGraphEntries<'a, G>>,
     features: G::Binding<'a, readout_features_rows::Entry>,
+    projection_rht: Option<G::Binding<'a, block_fwht_256::Entry>>,
     logits: readout::ProjectionEntries<'a, G>,
     shortlist: Option<ShortlistEntries<'a, G>>,
     shape: G::Binding<'a, shape_rows::Entry>,
@@ -477,6 +478,7 @@ impl<'a> HeadGraphEntries<'a, NativeGraph> {
                 .as_deref()
                 .map(|bank| BankGraphEntries::for_backend(bank, backend)),
             features: &block.features,
+            projection_rht: block.projection_rht.as_ref(),
             logits: readout::ProjectionEntries::prepared(&block.logits),
             shortlist: block.shortlist.as_ref().map(|shortlist| ShortlistEntries {
                 coarse: &shortlist.coarse,
@@ -505,6 +507,7 @@ struct CheckedHeadEntries {
     feed_forward: CheckedHeadFeedForwardEntries,
     bank: Option<CheckedBankEntries>,
     features: [(&'static str, Element); 2],
+    projection_rht: Option<[(&'static str, Element); 1]>,
     logits: readout::CheckedProjectionEntries,
     shortlist: Option<[(&'static str, Element); 2]>,
     selection: [(&'static str, Element); 0],
@@ -558,6 +561,9 @@ impl CheckedHeadEntries {
                 .map(|(slot, bank)| CheckedBankEntries::new(slot, bank, backend))
                 .transpose()?,
             features: [("NW", binding.output_norm), ("A", binding.activation)],
+            projection_rht: binding
+                .needs_external_projection_rht()
+                .then_some([("A", binding.activation)]),
             logits: readout::CheckedProjectionEntries::new(
                 binding.projection,
                 binding.output_norm,
@@ -594,6 +600,7 @@ impl CheckedHeadEntries {
             },
             bank: self.bank.as_ref().map(CheckedBankEntries::entries::<G>),
             features: G::bind(&self.features),
+            projection_rht: self.projection_rht.as_ref().map(|rht| G::bind(&rht[..])),
             logits: self.logits.entries(),
             shortlist: self.shortlist.as_ref().map(|coarse| ShortlistEntries {
                 coarse: G::bind_ranged(coarse),
@@ -730,6 +737,9 @@ struct HeadDrafting {
     steps: std::num::NonZeroU64,
     /// The projection as its scope is stored.
     projection: readout::StoredHead,
+    /// Active input basis when the shared target vocabulary projection is a
+    /// trellis weight.
+    projection_input_basis: Option<InputBasis>,
     /// Whether its passes select through the certified levels.
     certified: bool,
     /// Whether its passes run narrow coarse-to-exact shortlist readout.
@@ -890,6 +900,7 @@ struct HeadSplit<'h> {
     feed_forward: (HeadFeedForward<f64>, HeadFeedForwardNumbers<u64>),
     /// The target projection as the head's drafting passes read it.
     plans: readout::HeadPlans<'h>,
+    projection_input_basis: Option<InputBasis>,
     shortlist: bool,
     weights: GraphWeights<u64>,
 }
@@ -939,11 +950,19 @@ impl<'h> HeadSplit<'h> {
                 let (expansion, numbers) = dense_split(load, feed_forward_scope, &dense.up)?;
                 (HeadFeedForward::Dense(expansion), HeadFeedForwardNumbers::Dense(numbers))
             }
-            FeedForwardProgramSlot::Routed(binding) => {
+            FeedForwardProgramSlot::Routed(_) => {
+                let Some(crate::operators::FeedForward::Routed(operator)) =
+                    paired.feed_forward.map(|sublayer| sublayer.op)
+                else {
+                    return Err("draft head routed entries without a routed feed-forward".into());
+                };
                 let (topology, shape) = routed::split::<NativeGraphMetadata>(
                     load,
                     feed_forward_scope,
-                    routed::RoutedSource::Binding(&binding),
+                    routed::RoutedSource::Operator {
+                        routed: operator,
+                        hidden,
+                    },
                     &layer_bank,
                 )?;
                 (HeadFeedForward::Routed(topology), HeadFeedForwardNumbers::Routed(shape))
@@ -971,6 +990,15 @@ impl<'h> HeadSplit<'h> {
                 return Err("draft head parallel feed-forward form".into());
             }
         };
+        let plans = readout::HeadPlans::for_recipe(
+            load,
+            WeightScope::Target,
+            WeightScope::HeadBlock(0),
+            true,
+        )?;
+        let projection_input_basis = geometry.input_basis.filter(|_| {
+            matches!(plans.selected(), readout::StoredHead::Packed { weight, .. } if weight.is_trellis())
+        });
         Ok(Self {
             attention,
             attention_shape,
@@ -983,7 +1011,8 @@ impl<'h> HeadSplit<'h> {
             vocabulary: geometry.vocabulary,
             streams,
             feed_forward,
-            plans: readout::HeadPlans::for_recipe(load, WeightScope::Target, WeightScope::HeadBlock(0), true)?,
+            plans,
+            projection_input_basis,
             shortlist: load
                 .weight_by_role(WeightRole {
                     scope: WeightScope::HeadBlock(0),
@@ -1017,6 +1046,7 @@ impl<'h> HeadSplit<'h> {
         let drafting = std::num::NonZeroU64::new(class.steps()).map(|steps| HeadDrafting {
             steps,
             projection: self.plans.selected(),
+            projection_input_basis: self.projection_input_basis,
             certified: self.plans.certifies(class.slots()),
             shortlist: self.shortlist,
         });
@@ -1554,6 +1584,7 @@ fn head_pass<'a, G: GraphDraft + 'a>(
             epsilon,
             true,
             weights,
+            constants,
         )?),
         (None, None) => None,
         _ => return Err("head streams entries disagree with its residual form".into()),
@@ -1616,6 +1647,7 @@ fn head_pass<'a, G: GraphDraft + 'a>(
             epsilon,
             true,
             weights,
+            constants,
         )?),
         _ => None,
     };
@@ -1650,6 +1682,7 @@ fn head_pass<'a, G: GraphDraft + 'a>(
                 epsilon,
                 false,
                 weights,
+                constants,
             )?
             .partials
         }
@@ -1909,7 +1942,7 @@ fn head_feed_forward<'a, G: GraphDraft + 'a>(
             };
             crate::operators::dense_ffn::graph::dense(
                 graph,
-                DenseGraphEntries { expand: entries.expand, output: TailEntries::Residual(output) },
+                DenseGraphEntries { expand: entries.expand, output: TailEntries::Residual(output), rht: entries.rht },
                 *expansion,
                 dense_numbers,
                 planned,
@@ -1950,6 +1983,7 @@ fn head_feed_forward<'a, G: GraphDraft + 'a>(
                     group: entries.group,
                     experts: entries.experts,
                     combine: entries.combine,
+                    rht: entries.rht,
                 },
                 layer_bank,
                 routed_topology,
@@ -2033,6 +2067,34 @@ fn pass_selection<'a, G: GraphDraft + 'a>(
     let (entries, numbers) = (context.entries, context.numbers);
     let (slots, hidden, vocabulary) = (&numbers.slots, &numbers.hidden, &numbers.vocabulary);
     let projection_entries = entries.logits.borrowed();
+    let projection_input_basis = context
+        .topology
+        .drafting
+        .and_then(|drafting| drafting.projection_input_basis);
+    let fused_projection_rht = projection_input_basis
+        .and_then(|basis| basis.static_rht_mode())
+        .unwrap_or(0);
+    let rotated_features = match (
+        projection_input_basis.filter(|_| fused_projection_rht == 0),
+        entries.projection_rht,
+    ) {
+        (Some(basis), Some(rht_entry)) => {
+            let (seed, layer, role) = basis.dense_fwht_args();
+            Some(crate::operators::routed::graph::apply_rht_2d(
+                graph,
+                rht_entry,
+                features,
+                slots,
+                hidden,
+                seed.into(),
+                layer.into(),
+                role,
+            )?)
+        }
+        (None, None) => None,
+        _ => return Err("head projection rht entries disagree with projection input basis".into()),
+    };
+    let projection_features = rotated_features.as_ref().unwrap_or(features);
     let readout::Readout {
         mut logits,
         certified,
@@ -2044,8 +2106,9 @@ fn pass_selection<'a, G: GraphDraft + 'a>(
             readout::ProjectionEntries::PreparedPacked(shortlist_entries.coarse),
             shortlist_ports,
             readout::ReadoutInput::PreparedFeatures {
-                features,
+                features: projection_features,
                 canonical_rows: None,
+                rht_mode: fused_projection_rht,
             },
             readout::ProjectionGeometry {
                 rows: rows.clone(),
@@ -2093,8 +2156,9 @@ fn pass_selection<'a, G: GraphDraft + 'a>(
             projection_entries,
             projection,
             readout::ReadoutInput::PreparedFeatures {
-                features,
+                features: projection_features,
                 canonical_rows: Some(&token_rows),
+                rht_mode: fused_projection_rht,
             },
             readout::ProjectionGeometry {
                 rows: rows.clone(),
@@ -2190,8 +2254,9 @@ fn pass_selection<'a, G: GraphDraft + 'a>(
         let input = match projection {
             readout::ProjectionPorts::Packed { .. } => {
                 readout::ReadoutInput::PreparedFeatures {
-                    features,
+                    features: projection_features,
                     canonical_rows: None,
+                    rht_mode: fused_projection_rht,
                 }
             }
             readout::ProjectionPorts::Progressive { .. } => readout::ReadoutInput::RawRms {
@@ -2200,6 +2265,7 @@ fn pass_selection<'a, G: GraphDraft + 'a>(
                 form: context.form,
                 out_rows: pass_rows,
                 epsilon: context.epsilon,
+                rht_mode: 0,
             },
         };
         readout::project_readout(

@@ -372,6 +372,7 @@ fn synthetic_routed_definition(
         down: w("blk.0.ffn_down_shexp.weight", vec![hidden, s]),
         gate: SharedExpertGate::Sigmoid(w("blk.0.ffn_gate_inp_shexp.weight", vec![hidden])),
         output_norm: None,
+        input_basis: None,
     });
     let routed = RoutedFfn {
         experts,
@@ -489,6 +490,7 @@ fn synthetic_routed_definition(
                 softcap: None,
                 unpadded_vocabulary: Some(vocab),
             },
+            input_basis: None,
         },
         head: None,
         draft: None,
@@ -759,6 +761,7 @@ fn synthetic_gated_delta_definition(
                 softcap: None,
                 unpadded_vocabulary: Some(vocab),
             },
+            input_basis: None,
         },
         head: None,
         draft: None,

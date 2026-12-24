@@ -39,10 +39,29 @@ template <int NB, int TPW, bool S8, class WA, class WB> struct DecodeNarrowPaire
                       || projection::GemvRecords<WA>::value || projection::GemvEntries<WA>::value
                       || projection::GemvRecords<WB>::value || projection::GemvEntries<WB>::value)
             return false;
+        else if constexpr (projection::IsTrellisWeight<WA>::value && projection::IsTrellisWeight<WB>::value)
+            // Paired Trellis fits 4 blocks/SM (<=128 regs/thread) up to 3 planes
+            // (el4p1..3: paired Stage <= 128 B). 4-plane Trellis (el4p4: 160 B)
+            // spills 136-192 B/thread under a 128-reg cap; cap it at 2 blocks/SM
+            // (256 threads/SM = full 255-reg ceiling, 0 spills, 2x occupancy over 1).
+            return sizeof(projection::GemvStage<WA, WB, TPW, S8>) <= 128ull;
         else
             return projection::gemv_stage_mode<WA, WB, TPW, S8, NB>() == projection::GemvStageMode::KBlockPipe
                    && sizeof(projection::GemvKStage<WA, WB, TPW>) <= projection::GEMV_PAIRED_KBLOCK_LIMIT
                    && sizeof(projection::GemvStage<WA, WB, TPW, S8>) <= projection::GEMV_DOUBLE_STAGE_LIMIT;
+    }
+    static constexpr bool value = eval();
+};
+template <int NB, int TPW, bool S8, class... W> struct DecodeMediumPairedTrellis {
+    static constexpr bool value = false;
+};
+template <int NB, int TPW, bool S8, class WA, class WB> struct DecodeMediumPairedTrellis<NB, TPW, S8, WA, WB> {
+    __host__ __device__ static constexpr bool eval() {
+        if constexpr (projection::IsTrellisWeight<WA>::value && projection::IsTrellisWeight<WB>::value)
+            return sizeof(projection::GemvStage<WA, WB, TPW, S8>) > 128ull &&
+                   sizeof(projection::GemvStage<WA, WB, TPW, S8>) <= projection::GEMV_DOUBLE_STAGE_LIMIT;
+        else
+            return false;
     }
     static constexpr bool value = eval();
 };
@@ -56,7 +75,10 @@ template <int NB, int TPW, class... W> __host__ __device__ constexpr int decode_
         (NB == 1) && (LIVE_WEIGHTS == 1) && (decode_narrow_unpaired_mma<NB, TPW, false, W>() || ...);
     constexpr bool NARROW_PAIRED_MMA =
         (NB == 1) && (LIVE_WEIGHTS == 2) && DecodeNarrowPaired<NB, TPW, false, W...>::value;
-    return (HIGH_OCCUPANCY || NARROW_UNPAIRED_MMA || NARROW_PAIRED_MMA) ? (16 / DECODE_WARPS) : 1;
+    constexpr bool MEDIUM_PAIRED_TRELLIS =
+        (NB == 1) && (LIVE_WEIGHTS == 2) && DecodeMediumPairedTrellis<NB, TPW, false, W...>::value;
+    return (HIGH_OCCUPANCY || NARROW_UNPAIRED_MMA || NARROW_PAIRED_MMA) ? (16 / DECODE_WARPS)
+                                                                        : (MEDIUM_PAIRED_TRELLIS ? 2 : 1);
 }
 template <int NB, class... W> __host__ __device__ constexpr int decode_min_blocks() {
     return decode_min_blocks_tpw<NB, 1, W...>();

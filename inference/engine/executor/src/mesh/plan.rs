@@ -2136,6 +2136,7 @@ mod tests {
                 down: w("blk.0.ffn_down_shexp.weight", vec![hidden, shared_inter]),
                 gate: SharedExpertGate::Sigmoid(w("blk.0.ffn_gate_inp_shexp.weight", vec![hidden])),
                 output_norm: None,
+                input_basis: None,
             }),
         };
         let attn = Attention {
@@ -2223,6 +2224,7 @@ mod tests {
                     softcap: None,
                     unpadded_vocabulary: Some(vocab),
                 },
+                input_basis: None,
             },
             head: None,
             draft: None,
@@ -2372,6 +2374,7 @@ mod tests {
                         softcap: None,
                         unpadded_vocabulary: Some(vocab),
                     },
+                    input_basis: None,
                 },
                 head: None,
                 draft: None,
@@ -2422,6 +2425,7 @@ mod tests {
                     down: w(&format!("{p}ffn_down_shexp.weight"), vec![hidden, s]),
                     gate: SharedExpertGate::None,
                     output_norm: None,
+                    input_basis: None,
                 }),
             }))
         };
@@ -3144,6 +3148,7 @@ mod tests {
                 down: w("blk.0.ffn_down_shexp.weight", vec![hidden, shared_inter]),
                 gate: SharedExpertGate::None,
                 output_norm: Some(rms("blk.0.ffn_out_norm_shexp.weight", hidden)),
+                input_basis: None,
             }),
         };
         let def = ModelDefinition {
@@ -3188,6 +3193,7 @@ mod tests {
                     softcap: None,
                     unpadded_vocabulary: Some(vocab),
                 },
+                input_basis: None,
             },
             head: None,
             draft: None,
@@ -3360,6 +3366,7 @@ mod tests {
                     softcap: None,
                     unpadded_vocabulary: Some(vocab),
                 },
+                input_basis: None,
             },
             head: None,
             draft: None,

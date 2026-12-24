@@ -28,7 +28,8 @@ fn dense_output_rows<L: Isa, E: Elements>(
         cx.result_0(),
     );
     let (streams, inject_width) = (cx.dim_sn() as usize, cx.dim_in() as usize);
-    let down_scale = if cx.dim_ds() == 0 { 1.0 } else { cx.arg_down_scale().get([0]) };
+    let down_scale_arg = cx.arg_down_scale();
+    let down_scale = functions::dense_scale(cx.dim_ds(), |r| down_scale_arg.get([r]));
     // SAFETY: the form launch (or the operand's producer) wrote every row before this launch.
     let staged = unsafe { cx.scratch_rows().slice::<f32>(0, o * f) };
     let quantized = (cx.param_int8() == 1).then(|| unsafe {
@@ -48,7 +49,7 @@ fn dense_output_rows<L: Isa, E: Elements>(
                     streams,
                     inject_width,
                     stream,
-                    |column| activation::publish::<E::A>(down_scale * projected[column]),
+                    |column| activation::publish::<E::A>(down_scale.at(rows.start + column) * projected[column]),
                     |at| inject.get([row, at]),
                     |from| residual.span([source_row, from * h + rows.start], rows.len()),
                     out,

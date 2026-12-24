@@ -13,7 +13,12 @@ const RECORDS: usize = 3;
 
 /// Each of the fixture's experts' gate and up scales.
 fn scales() -> SiteScales {
-    SiteScales { gate: Some([0.5, 1.25, 2.0].into()), up: Some([1.5, 0.75, 1.0].into()), output_norm: None }
+    SiteScales {
+        gate: Some(SiteScale::PerExpert([0.5, 1.25, 2.0].into())),
+        up: Some(SiteScale::PerExpert([1.5, 0.75, 1.0].into())),
+        down: None,
+        output_norm: None,
+    }
 }
 
 /// A layer of gated bf16 records of F = 128 features and H = 64 channels,
@@ -95,7 +100,7 @@ fn clamped_reference(
                     gate: Some(&values[0][at.clone()]),
                     up: &values[1][at.clone()],
                     down: &values[2][at],
-                    scales: (gate[expert], up[expert]),
+                    scales: (gate.scalar_of(expert), up.scalar_of(expert)),
                 };
                 (weight, values)
             })
@@ -182,16 +187,19 @@ fn a_clamped_sites_every_choice_is_clamped() {
     // Every choice of both rows (`rows * choices` entries).
     let entries = [(0, 0, 0.5, 0), (0, 1, 0.5, 1), (1, 2, 1.0, 2), (1, 1, 0.25, 1)];
     let (gate_scales, up_scales) = (scales().gate.unwrap(), scales().up.unwrap());
-    let sums = |side: usize, scale: &[f32]| {
+    let sums = |side: usize, scale: &SiteScale| {
         let (values, x) = (&values, &x);
         entries
             .iter()
             .flat_map(|&(row, record, _, expert)| {
                 let x = &x[row * h..(row + 1) * h];
-                let scale = scale[expert];
                 (0..f).map(move |feature| {
                     let at = (record * f + feature) * h;
-                    scale * values[side][at..at + h].iter().zip(x).map(|(w, x)| w * x).sum::<f32>()
+                    let factor = match scale {
+                        SiteScale::PerExpert(v) => v[expert],
+                        SiteScale::PerRow { values, rows } => values[expert * rows + feature],
+                    };
+                    factor * values[side][at..at + h].iter().zip(x).map(|(w, x)| w * x).sum::<f32>()
                 })
             })
             .collect::<Vec<_>>()
@@ -440,7 +448,7 @@ fn packed_records_are_served_where_they_lie() {
     let values = [tensors.gate.as_ref().unwrap(), &tensors.up, &tensors.down]
         .map(|records| (0..2).flat_map(|record| records.values(record)).collect::<Vec<_>>());
     let shape = packed_shape(2, 2, 2, h, f);
-    let layer = SiteLayer::owned(&seismic::Charges::tally(&device), tensors, SiteScales { gate: None, up: None, output_norm: None }, shape).unwrap();
+    let layer = SiteLayer::owned(&seismic::Charges::tally(&device), tensors, SiteScales { gate: None, up: None, down: None, output_norm: None }, shape).unwrap();
     let compute = HostCompute::start(vec![layer], &threads(3)).unwrap();
     let handle = compute.handle();
     let _flight = handle.flight().unwrap();
@@ -483,7 +491,7 @@ fn an_expert_of_several_rows_answers_each_as_alone() {
     let (h, f, rows) = (512usize, 256usize, 4usize);
     let x = (0..rows * h).map(|index| ((index * 53 % 211) as f32 / 211.0 - 0.5) * 2.0).collect::<Vec<_>>();
     for workers in [1usize, 3, 5] {
-        let layer = SiteLayer::owned(&charges, packed(&device, h, f, 2), SiteScales { gate: None, up: None, output_norm: None }, packed_shape(rows, 2, 2, h, f)).unwrap();
+        let layer = SiteLayer::owned(&charges, packed(&device, h, f, 2), SiteScales { gate: None, up: None, down: None, output_norm: None }, packed_shape(rows, 2, 2, h, f)).unwrap();
         let compute = HostCompute::start(vec![layer], &threads(workers)).unwrap();
         let handle = compute.handle();
         let _flight = handle.flight().unwrap();
@@ -620,7 +628,7 @@ fn tiled_formats_multi_row_matches_single_row_bit_for_bit() {
             up: build(name, source, f, h, 22),
             down: build(name, source, h, f, 33),
         };
-        let ref_layer = SiteLayer::owned(&charges, ref_tensors, SiteScales { gate: None, up: None, output_norm: None }, packed_shape(max_rows, 2, 2, h, f)).unwrap();
+        let ref_layer = SiteLayer::owned(&charges, ref_tensors, SiteScales { gate: None, up: None, down: None, output_norm: None }, packed_shape(max_rows, 2, 2, h, f)).unwrap();
         let ref_compute = HostCompute::start(vec![ref_layer], &threads(1)).unwrap();
         let ref_handle = ref_compute.handle();
         let ref_flight = ref_handle.flight().unwrap();
@@ -646,7 +654,7 @@ fn tiled_formats_multi_row_matches_single_row_bit_for_bit() {
                 up: build(name, source, f, h, 22),
                 down: build(name, source, h, f, 33),
             };
-            let layer = SiteLayer::owned(&charges, tensors, SiteScales { gate: None, up: None, output_norm: None }, packed_shape(max_rows, 2, 2, h, f)).unwrap();
+            let layer = SiteLayer::owned(&charges, tensors, SiteScales { gate: None, up: None, down: None, output_norm: None }, packed_shape(max_rows, 2, 2, h, f)).unwrap();
             let compute = HostCompute::start(vec![layer], &threads(workers)).unwrap();
             let handle = compute.handle();
             let flight = handle.flight().unwrap();
@@ -803,8 +811,9 @@ fn per_expert_output_norm_matches_reference_across_workers_and_rows() {
             down: make_records(&values[2], h, f),
         };
         let scales = SiteScales {
-            gate: Some(gate_scales.clone()),
-            up: Some(up_scales.clone()),
+            gate: Some(SiteScale::PerExpert(gate_scales.clone())),
+            up: Some(SiteScale::PerExpert(up_scales.clone())),
+            down: None,
             output_norm: Some(norm_weights.clone()),
         };
         let layer = SiteLayer::owned(&charges, tensors, scales, shape).unwrap();
@@ -885,7 +894,7 @@ fn per_expert_output_norm_mixed_host_device_routes_zero_unassigned_rows() {
         up: make_records(&values[1], f, h),
         down: make_records(&values[2], h, f),
     };
-    let scales = SiteScales { gate: None, up: None, output_norm: Some(norm_weights.clone()) };
+    let scales = SiteScales { gate: None, up: None, down: None, output_norm: Some(norm_weights.clone()) };
     let layer = SiteLayer::owned(&charges, tensors, scales, shape).unwrap();
     let compute = HostCompute::start(vec![layer], &threads(3)).unwrap();
     let handle = compute.handle();
@@ -1000,6 +1009,7 @@ fn cpu_site_rht256_matches_canonical_reference() {
         let scales = SiteScales {
             gate: None,
             up: None,
+            down: None,
             output_norm: Some(norm_weights.clone()),
         };
         let layer = SiteLayer::owned(&charges, tensors, scales, shape).unwrap();
@@ -1024,4 +1034,123 @@ fn cpu_site_rht256_matches_canonical_reference() {
     let rel_l2 = (sq_err / sq_ref.max(1e-12)).sqrt();
     // CPU site quantizes activations to Q8 blocks; canonical vs rotated Q8 noise is ~1%.
     assert!(rel_l2 < 2.5e-2, "CPU site rht256 parity failed: rel_l2={rel_l2}");
+}
+
+/// CPU site applies per-row scales (`SiteScale::PerRow`) on gate, up, AND down
+/// (both with and without `expert_output_norm`), matching exact F32 reference.
+#[test]
+fn per_row_scales_on_gate_up_and_down_match_reference() {
+    let device = cpu();
+    let charges = seismic::Charges::tally(&device);
+    let (experts, h, f, rows, choices) = (3usize, 64usize, 64usize, 2usize, 2usize);
+    let gate_vals: Vec<f32> = (0..experts * f * h)
+        .map(|i| (((i * 23 + 5) % 97) as f32 / 97.0 - 0.5) * 0.25)
+        .collect();
+    let up_vals: Vec<f32> = (0..experts * f * h)
+        .map(|i| (((i * 31 + 11) % 89) as f32 / 89.0 - 0.5) * 0.25)
+        .collect();
+    let down_vals: Vec<f32> = (0..experts * h * f)
+        .map(|i| (((i * 41 + 3) % 101) as f32 / 101.0 - 0.5) * 0.25)
+        .collect();
+    let gate_row_scales: Arc<[f32]> = (0..experts * f)
+        .map(|i| 0.3 + 0.017 * ((i * 7 + 3) % 53) as f32)
+        .collect();
+    let up_row_scales: Arc<[f32]> = (0..experts * f)
+        .map(|i| 0.4 + 0.013 * ((i * 11 + 5) % 47) as f32)
+        .collect();
+    let down_row_scales: Arc<[f32]> = (0..experts * h)
+        .map(|i| 0.25 + 0.019 * ((i * 13 + 7) % 59) as f32)
+        .collect();
+    let norm_weights: Arc<[f32]> = (0..experts * h)
+        .map(|i| 0.8 + 0.01 * ((i * 17) % 37) as f32)
+        .collect();
+    let x: Vec<f32> = (0..rows * h)
+        .map(|i| (((i * 29 + 1) % 73) as f32 / 73.0 - 0.5) * 2.0)
+        .collect();
+    let entries = vec![(0usize, 0usize, 0.6f32, 0usize), (0, 2, 0.4, 2), (1, 1, 0.9, 1)];
+    let epsilon = 1e-6_f32;
+
+    let make_records = |vals: &[f32], r: usize, c: usize| {
+        let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let tensor = Tensor::shared(&charges, seismic::Element::f32(), &[experts as u64, r as u64, c as u64]).unwrap();
+        let records = Records::rows(&tensor, (r * c * 4) as u64, experts as u64).unwrap();
+        for record in 0..experts {
+            let at = record * r * c * 4;
+            // SAFETY: no work uses the records yet.
+            unsafe { records.tensor(record as u64).write_shared(0, &bytes[at..at + r * c * 4]).unwrap() };
+        }
+        SiteRecords::new(records, r, c, seismic::Element::f32()).unwrap()
+    };
+
+    for with_norm in [false, true] {
+        let shape = SiteShape {
+            table: magnitude_kernels::SlotTable::site(2, (rows * choices) as u64),
+            rows,
+            choices,
+            experts,
+            hidden: h,
+            features: f,
+            function: 0, // SiLU
+            limit: None,
+            expert_output_norm: with_norm.then_some(epsilon.to_bits()),
+            input_basis: None,
+        };
+        let tensors = SiteTensors {
+            gate: Some(make_records(&gate_vals, f, h)),
+            up: make_records(&up_vals, f, h),
+            down: make_records(&down_vals, h, f),
+        };
+        let scales = SiteScales {
+            gate: Some(SiteScale::PerRow { values: gate_row_scales.clone(), rows: f }),
+            up: Some(SiteScale::PerRow { values: up_row_scales.clone(), rows: f }),
+            down: Some(SiteScale::PerRow { values: down_row_scales.clone(), rows: h }),
+            output_norm: with_norm.then(|| norm_weights.clone()),
+        };
+        let layer = SiteLayer::owned(&charges, tensors, scales, shape).unwrap();
+        let compute = HostCompute::start(vec![layer], &threads(2)).unwrap();
+        let handle = compute.handle();
+        let _flight = handle.flight().unwrap();
+        let layer = &handle.layers()[0];
+        layer.request(1, &entries, &x);
+        assert_eq!(answer(layer, 1, 1), 1);
+        let got = layer.output(1);
+
+        let mut expected = vec![0.0f32; rows * h];
+        for &(row, record, weight, expert) in &entries {
+            let x_row = &x[row * h..(row + 1) * h];
+            let mut hidden = vec![0.0f32; f];
+            for feat in 0..f {
+                let g_base = (record * f + feat) * h;
+                let g_dot: f32 = gate_vals[g_base..g_base + h].iter().zip(x_row).map(|(w, a)| w * a).sum();
+                let u_dot: f32 = up_vals[g_base..g_base + h].iter().zip(x_row).map(|(w, a)| w * a).sum();
+                let g = g_dot * gate_row_scales[expert * f + feat];
+                let u = u_dot * up_row_scales[expert * f + feat];
+                let silu = g / (1.0 + (-g).exp());
+                hidden[feat] = silu * u;
+            }
+            let mut down_out = vec![0.0f32; h];
+            for col in 0..h {
+                let d_base = (record * h + col) * f;
+                let d_dot: f32 = down_vals[d_base..d_base + f].iter().zip(&hidden).map(|(w, a)| w * a).sum();
+                down_out[col] = d_dot * down_row_scales[expert * h + col];
+            }
+            if with_norm {
+                let ms = down_out.iter().map(|v| v * v).sum::<f32>() / (h as f32);
+                let inv_rms = 1.0 / (ms + epsilon).sqrt();
+                for col in 0..h {
+                    down_out[col] = down_out[col] * inv_rms * norm_weights[expert * h + col];
+                }
+            }
+            for col in 0..h {
+                expected[row * h + col] += weight * down_out[col];
+            }
+        }
+        let sq_err: f64 = got.iter().zip(&expected).map(|(&a, &b)| f64::from(a - b).powi(2)).sum();
+        let sq_ref: f64 = expected.iter().map(|&b| f64::from(b).powi(2)).sum();
+        let rel_l2 = (sq_err / sq_ref.max(1e-12)).sqrt();
+        assert!(
+            rel_l2 < 1.5e-2,
+            "CPU site per-row scales (with_norm={with_norm}) mismatch: rel_l2={rel_l2}"
+        );
+    }
 }

@@ -206,6 +206,7 @@ fn routed_mtp_fixture() -> (ModelDefinition, PackageManifest) {
                 unpadded_vocabulary: None,
                 softcap: None,
             },
+            input_basis: None,
         },
         head: Some(head),
         vision: None,

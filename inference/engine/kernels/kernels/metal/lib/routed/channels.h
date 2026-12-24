@@ -26,11 +26,12 @@ namespace routed {
 // (DeepSeek V4.1) 270.2 / 202.9, 5.25 (Nemotron Super) 381.5 / 250.3; 1.4
 // (Gemma 4 26B) 57.9 / 68.1 and 2 (Laguna) 116.7 / 152.0. Each entry's
 // declaration bounds the weight packets a lane then holds (routed.seismic).
-template <uint SIMDGROUPS, uint LANES, uint COLUMN_PACKETS, bool AT_16>
+template <uint SIMDGROUPS, uint LANES, uint COLUMN_PACKETS, bool AT_16, bool FORCE_STAGE = false>
 constexpr uint stage_packets() {
     constexpr uint SHARE = (uint(SEISMIC_DEVICE_SHARED_BYTES_PER_GROUP) / 2u) / (SIMDGROUPS * 64u);
-    constexpr uint CAP = SHARE < 64u ? SHARE : 64u;
-    constexpr bool STAGED = LANES < 16u || (AT_16 && LANES == 16u && (COLUMN_PACKETS + 15u) / 16u > 2u);
+    constexpr uint RAW_CAP = SHARE < 64u ? SHARE : 64u;
+    constexpr uint CAP = FORCE_STAGE ? (RAW_CAP >= 8u ? (RAW_CAP & ~7u) : 8u) : RAW_CAP;
+    constexpr bool STAGED = FORCE_STAGE || LANES < 16u || (AT_16 && LANES == 16u && (COLUMN_PACKETS + 15u) / 16u > 2u);
     return !STAGED ? 0u : COLUMN_PACKETS < CAP ? COLUMN_PACKETS : CAP;
 }
 
@@ -66,7 +67,8 @@ constexpr uint projection_region() {
 // on 8-bit formats like `mxfp8g32`) while preserving exact packet order.
 template <typename W, uint ROWS, uint LANES, uint COLUMNS, uint STAGE, typename In>
 inline void project_channels_one(thread const In &in, thread const projection::Weights<W> &w,
-    thread const uint (&n)[ROWS], uint P, threadgroup float *region, uint lane, thread float (&acc)[ROWS]) {
+    thread const uint (&n)[ROWS], uint P, threadgroup float *region, uint lane, thread float (&acc)[ROWS],
+    threadgroup const uint *trellis_lut = nullptr) {
     constexpr uint COLUMN_PACKETS = (COLUMNS + 31u) / 32u;
     const uint sub = lane % LANES;
     typename projection::Weights<W>::located at[ROWS];
@@ -82,7 +84,7 @@ inline void project_channels_one(thread const In &in, thread const projection::W
         if (sub < P) {
             PROJECTION_UNROLL
             for (uint r = 0; r < ROWS; ++r)
-                current[r] = w.packet(at[r], sub);
+                current[r] = w.packet_simd(at[r], sub, sub);
         }
         PROJECTION_UNROLL
         for (uint i = 0; i < PL; ++i) {
@@ -92,7 +94,7 @@ inline void project_channels_one(thread const In &in, thread const projection::W
             if (p + LANES < P) {
                 PROJECTION_UNROLL
                 for (uint r = 0; r < ROWS; ++r)
-                    next[r] = w.packet(at[r], p + LANES);
+                    next[r] = w.packet_simd(at[r], p + LANES, sub);
             }
             uint4 x[4];
             PROJECTION_UNROLL
@@ -105,7 +107,7 @@ inline void project_channels_one(thread const In &in, thread const projection::W
                 PROJECTION_UNROLL
                 for (uint r = 0; r < ROWS; ++r) {
                     float4 we, wo;
-                    projection::gemv_step_weights<W>(current[r], step, we, wo);
+                    projection::gemv_step_weights<W>(current[r], step, we, wo, trellis_lut);
                     acc[r] = projection::gemv_step_add<W>(acc[r], current[r], step, we, wo, xe, xo);
                 }
             }
@@ -124,20 +126,33 @@ inline void project_channels_one(thread const In &in, thread const projection::W
             if (sub < count) {
                 PROJECTION_UNROLL
                 for (uint r = 0; r < ROWS; ++r)
-                    current[r] = w.packet(at[r], base + sub);
+                    current[r] = w.packet_simd(at[r], base + sub, sub);
             }
             // The previous chunk's reads of the stage end before this one's
             // writes; its writes before any lane reads them.
             if (base > 0u)
                 simdgroup_barrier(mem_flags::mem_threadgroup);
-            for (uint word = lane; word < 4u * count; word += 32u)
-                staged[word] = in.words8(0, 32u * base + 8u * word);
+            if constexpr (projection::rht_mode_of<In>::value != 0u) {
+                constexpr uint RHT_MODE = projection::rht_mode_of<In>::value;
+                for (uint blk = 0u; blk < count; blk += 8u) {
+                    float4 even, odd;
+                    in.load8(0u, 32u * (base + blk) + 8u * lane, 0.0f, even, odd);
+                    float v[8] = {even.x, odd.x, even.y, odd.y, even.z, odd.z, even.w, odd.w};
+                    rht::fwht_256_simdgroup_mode<RHT_MODE>(v, lane);
+                    even = float4(Act::round(v[0]), Act::round(v[2]), Act::round(v[4]), Act::round(v[6]));
+                    odd = float4(Act::round(v[1]), Act::round(v[3]), Act::round(v[5]), Act::round(v[7]));
+                    staged[4u * (blk + (lane >> 2u)) + (lane & 3u)] = Act::pack8(even, odd);
+                }
+            } else {
+                for (uint word = lane; word < 4u * count; word += 32u)
+                    staged[word] = in.words8(0, 32u * base + 8u * word);
+            }
             simdgroup_barrier(mem_flags::mem_threadgroup);
             for (uint p = sub; p < count; p += LANES) {
                 if (p + LANES < count) {
                     PROJECTION_UNROLL
                     for (uint r = 0; r < ROWS; ++r)
-                        next[r] = w.packet(at[r], base + p + LANES);
+                        next[r] = w.packet_simd(at[r], base + p + LANES, sub);
                 }
                 PROJECTION_UNROLL
                 for (uint step = 0; step < 4; ++step) {
@@ -146,7 +161,7 @@ inline void project_channels_one(thread const In &in, thread const projection::W
                     PROJECTION_UNROLL
                     for (uint r = 0; r < ROWS; ++r) {
                         float4 we, wo;
-                        projection::gemv_step_weights<W>(current[r], step, we, wo);
+                        projection::gemv_step_weights<W>(current[r], step, we, wo, trellis_lut);
                         acc[r] = projection::gemv_step_add<W>(acc[r], current[r], step, we, wo, xe, xo);
                     }
                 }
@@ -160,9 +175,11 @@ inline void project_channels_one(thread const In &in, thread const projection::W
     }
 }
 
-template <typename W, uint ROWS, uint LANES, uint COLUMNS, uint STAGE, typename In>
+template <typename W, uint ROWS, uint LANES, uint COLUMNS, uint STAGE, typename In,
+    typename Scale = projection::Unscaled>
 inline void project_channels(thread const In &in, thread const projection::Weights<W> &w, uint first,
-    uint rows, uint extent, threadgroup float *region, uint lane) {
+    uint rows, uint extent, threadgroup float *region, uint lane, Scale scale = projection::Unscaled{},
+    threadgroup const uint *trellis_lut = nullptr) {
     constexpr uint G = 32u / LANES;
     constexpr uint COLUMN_PACKETS = (COLUMNS + 31u) / 32u;
     // The packets read: those of the extent.
@@ -173,7 +190,7 @@ inline void project_channels(thread const In &in, thread const projection::Weigh
     for (uint r = 0; r < ROWS; ++r)
         n[r] = min(first + g + G * r, rows - 1u);
     float acc[ROWS];
-    project_channels_one<W, ROWS, LANES, COLUMNS, STAGE>(in, w, n, P, region, lane, acc);
+    project_channels_one<W, ROWS, LANES, COLUMNS, STAGE>(in, w, n, P, region, lane, acc, trellis_lut);
     if constexpr (STAGE > 0) {
         // The last chunk's reads of the stage end before the projections
         // take its place.
@@ -183,7 +200,7 @@ inline void project_channels(thread const In &in, thread const projection::Weigh
     for (uint r = 0; r < ROWS; ++r) {
         const float total = projection::gemv_group_sum<LANES>(acc[r]);
         if (sub == 0)
-            region[g + G * r] = total;
+            region[g + G * r] = scale.apply(n[r], total);
     }
 }
 
@@ -191,7 +208,7 @@ inline void project_channels(thread const In &in, thread const projection::Weigh
 // accumulators, decoding each weight once across all rows.
 template <typename W, uint ROWS, uint MAXM, typename In>
 inline void project_channels_step(thread const In &in, thread const typename W::packet (&pkt)[ROWS], uint col_base,
-    uint m_rows, thread float (&acc)[ROWS][MAXM]) {
+    uint m_rows, thread float (&acc)[ROWS][MAXM], threadgroup const uint *trellis_lut = nullptr) {
     PROJECTION_UNROLL
     for (uint step = 0; step < 4; ++step) {
         const uint col = col_base + 8u * step;
@@ -199,7 +216,7 @@ inline void project_channels_step(thread const In &in, thread const typename W::
             float4 we[ROWS], wo[ROWS];
             PROJECTION_UNROLL
             for (uint r = 0; r < ROWS; ++r)
-                projection::gemv_step_weights<W>(pkt[r], step, we[r], wo[r]);
+                projection::gemv_step_weights<W>(pkt[r], step, we[r], wo[r], trellis_lut);
             PROJECTION_UNROLL
             for (uint m = 0; m < MAXM; ++m) {
                 if (m < m_rows) {
@@ -218,7 +235,7 @@ inline void project_channels_step(thread const In &in, thread const typename W::
             PROJECTION_UNROLL
             for (uint r = 0; r < ROWS; ++r) {
                 float4 we, wo;
-                projection::gemv_step_weights<W>(pkt[r], step, we, wo);
+                projection::gemv_step_weights<W>(pkt[r], step, we, wo, trellis_lut);
                 PROJECTION_UNROLL
                 for (uint m = 0; m < MAXM; ++m) {
                     if (m < m_rows) {
@@ -252,21 +269,21 @@ struct StagedRows {
 template <typename W, uint ROWS, uint LANES, uint MAXM, typename In>
 inline void project_channels_slice(thread const In &in, thread const projection::Weights<W> &w,
     thread const typename projection::Weights<W>::located (&at)[ROWS], uint pkt_base, uint in_pkt_base, uint count,
-    uint m_rows, uint sub, thread float (&acc)[ROWS][MAXM]) {
+    uint m_rows, uint sub, thread float (&acc)[ROWS][MAXM], threadgroup const uint *trellis_lut = nullptr) {
     if constexpr (ROWS <= 2u && MAXM < 8u) {
         typename W::packet current[ROWS], next[ROWS];
         if (sub < count) {
             PROJECTION_UNROLL
             for (uint r = 0; r < ROWS; ++r)
-                current[r] = w.packet(at[r], pkt_base + sub);
+                current[r] = w.packet_simd(at[r], pkt_base + sub, sub);
         }
         for (uint p = sub; p < count; p += LANES) {
             if (p + LANES < count) {
                 PROJECTION_UNROLL
                 for (uint r = 0; r < ROWS; ++r)
-                    next[r] = w.packet(at[r], pkt_base + p + LANES);
+                    next[r] = w.packet_simd(at[r], pkt_base + p + LANES, sub);
             }
-            project_channels_step<W, ROWS, MAXM>(in, current, 32u * (in_pkt_base + p), m_rows, acc);
+            project_channels_step<W, ROWS, MAXM>(in, current, 32u * (in_pkt_base + p), m_rows, acc, trellis_lut);
             if (p + LANES < count) {
                 PROJECTION_UNROLL
                 for (uint r = 0; r < ROWS; ++r)
@@ -278,8 +295,8 @@ inline void project_channels_slice(thread const In &in, thread const projection:
             typename W::packet pkt[ROWS];
             PROJECTION_UNROLL
             for (uint r = 0; r < ROWS; ++r)
-                pkt[r] = w.packet(at[r], pkt_base + p);
-            project_channels_step<W, ROWS, MAXM>(in, pkt, 32u * (in_pkt_base + p), m_rows, acc);
+                pkt[r] = w.packet_simd(at[r], pkt_base + p, sub);
+            project_channels_step<W, ROWS, MAXM>(in, pkt, 32u * (in_pkt_base + p), m_rows, acc, trellis_lut);
         }
     }
 }
@@ -291,7 +308,7 @@ inline void project_channels_slice(thread const In &in, thread const projection:
 // stays staged.
 constexpr constant uint GATHERED_SUMMED_SIMDGROUPS = 4u;
 
-template <uint LANES, bool ONE = false, bool MATRIX = false>
+template <uint LANES, bool ONE = false, bool MATRIX = false, bool TRELLIS = false>
 struct GatheredSummedShared {
     // Single-row experts (`ONE == true`) stage up to 64 packets (4 KB, all of
     // F <= 2048 in one pass with 1 staging barrier, full 128-thread utilization,
@@ -306,6 +323,7 @@ struct GatheredSummedShared {
     }
     static constexpr uint alloc_packet_rows() { return stage_rows() * stage_pkts(); }
     uint4 staged[MATRIX ? 1u : (stage_rows() * 4u * stage_pkts())];
+    uint trellis_lut[TRELLIS ? packets::TRELLIS_LUT_WORDS : 1u];
     uint products[ONE ? 1u : SEISMIC_CONST_VERIFY_ROWS];
     ulong offsets[ONE ? 1u : SEISMIC_CONST_VERIFY_ROWS];
     float globals[ONE ? 1u : SEISMIC_CONST_VERIFY_ROWS];
@@ -350,17 +368,21 @@ constexpr uint gathered_summed_chunk() {
 // row keeps its one-row bits) into `staged`, and each active simdgroup
 // (`first < H`) publishing its channels directly to `published_rows[m]`.
 template <typename W, uint ROWS, uint LANES, uint MAXM, uint COLUMNS, uint H, int RECIPE, typename In,
-    typename Published>
+    typename Published, typename Scale = projection::Unscaled>
 inline void project_channels_published(thread const In &raw, thread const projection::Weights<W> &w, uint m_rows,
     threadgroup const uint *published_rows, uint first, uint rows, uint extent, threadgroup uint4 *staged,
-    threadgroup float *globals_tg, Published published, uint tid, uint lane) {
+    threadgroup float *globals_tg, Published published, uint tid, uint lane, Scale scale = projection::Unscaled{},
+    threadgroup uint *trellis_lut = nullptr) {
     constexpr uint G = 32u / LANES;
     constexpr uint COLUMN_PACKETS = (COLUMNS + 31u) / 32u;
     constexpr uint ALLOC_PKT_ROWS = GatheredSummedShared<LANES, (MAXM == 1u)>::alloc_packet_rows();
-    constexpr uint STAGE_PKTS = ((ALLOC_PKT_ROWS / MAXM) / LANES) * LANES;
-    static_assert(STAGE_PKTS >= LANES && STAGE_PKTS * MAXM <= ALLOC_PKT_ROWS,
-        "staged packets must fit GatheredSummedShared::staged and align to LANES");
+    constexpr uint CHUNK_ALIGN = (projection::rht_mode_of<In>::value != 0u && LANES < 8u) ? 8u : LANES;
+    constexpr uint STAGE_PKTS = ((ALLOC_PKT_ROWS / MAXM) / CHUNK_ALIGN) * CHUNK_ALIGN;
+    static_assert(STAGE_PKTS >= CHUNK_ALIGN && STAGE_PKTS * MAXM <= ALLOC_PKT_ROWS,
+        "staged packets must fit GatheredSummedShared::staged and align to CHUNK_ALIGN");
     constexpr uint THREADS = 32u * GATHERED_SUMMED_SIMDGROUPS;
+    if constexpr (packets::trellis_grid<W>::value != 0u)
+        packets::stage_trellis_lut<W>(trellis_lut, tid, THREADS);
     const uint P = min(COLUMN_PACKETS, (extent + 31u) / 32u);
     const uint g = lane / LANES, sub = lane % LANES;
     const bool active_sg = first < H;
@@ -384,7 +406,24 @@ inline void project_channels_published(thread const In &raw, thread const projec
         const uint count = min(STAGE_PKTS, P - base);
         if (base > 0u)
             threadgroup_barrier(mem_flags::mem_threadgroup);
-        if constexpr (MAXM == 1u) {
+        if constexpr (projection::rht_mode_of<In>::value != 0u) {
+            constexpr uint RHT_MODE = projection::rht_mode_of<In>::value;
+            const uint sg_idx = tid >> 5u;
+            const uint blocks = count >> 3u;
+            for (uint mb = sg_idx; mb < m_rows * blocks; mb += GATHERED_SUMMED_SIMDGROUPS) {
+                const uint m = mb / blocks;
+                const uint blk = mb - m * blocks;
+                const uint p = (blk << 3u) + (lane >> 2u);
+                const uint step = lane & 3u;
+                float4 even, odd;
+                in.load8(m, 32u * (base + p) + 8u * step, 0.0f, even, odd);
+                float v[8] = {even.x, odd.x, even.y, odd.y, even.z, odd.z, even.w, odd.w};
+                rht::fwht_256_simdgroup_mode<RHT_MODE>(v, lane);
+                even = float4(Act::round(v[0]), Act::round(v[2]), Act::round(v[4]), Act::round(v[6]));
+                odd = float4(Act::round(v[1]), Act::round(v[3]), Act::round(v[5]), Act::round(v[7]));
+                staged[(m * 4u + step) * STAGE_PKTS + p] = Act::pack8(even, odd);
+            }
+        } else if constexpr (MAXM == 1u) {
             const uint total_words = 4u * count;
             for (uint word = tid; word < total_words; word += THREADS) {
                 const uint p = word >> 2;
@@ -404,7 +443,8 @@ inline void project_channels_published(thread const In &raw, thread const projec
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (active_sg)
-            project_channels_slice<W, ROWS, LANES, MAXM>(staged_in, w, at, base, 0u, count, m_rows, sub, acc);
+            project_channels_slice<W, ROWS, LANES, MAXM>(
+                staged_in, w, at, base, 0u, count, m_rows, sub, acc, trellis_lut);
     }
     if (!active_sg)
         return;
@@ -416,7 +456,7 @@ inline void project_channels_published(thread const In &raw, thread const projec
             if (m < m_rows) {
                 const float total = projection::gemv_group_sum<LANES>(acc[r][m]);
                 if (sub == (r * MAXM + m) % LANES && channel < H)
-                    publish_channel<H>(published, published_rows[m], channel, total);
+                    publish_channel<H>(published, published_rows[m], channel, scale.apply(channel, total));
             }
         }
     }
@@ -424,35 +464,42 @@ inline void project_channels_published(thread const In &raw, thread const projec
 
 // Dispatch one gathered chunk (`<= gathered_summed_chunk<ROWS, LANES>()`) to
 // the tightest power-of-two `MAXM` instantiation (`2, 4, 8, ...`).
-template <typename W, uint ROWS, uint LANES, uint COLUMNS, uint H, int RECIPE, typename In, typename Published>
+template <typename W, uint ROWS, uint LANES, uint COLUMNS, uint H, int RECIPE, typename In, typename Published,
+    typename Scale = projection::Unscaled>
 inline void project_channels_published_chunk(thread const In &raw, thread const projection::Weights<W> &w, uint chunk,
     threadgroup const uint *published_rows, uint first, uint rows, uint extent, threadgroup uint4 *staged,
-    threadgroup float *globals_tg, Published published, uint tid, uint lane) {
+    threadgroup float *globals_tg, Published published, uint tid, uint lane, Scale scale = projection::Unscaled{},
+    threadgroup uint *trellis_lut = nullptr) {
     constexpr uint MAX_CHUNK = gathered_summed_chunk<ROWS, LANES>();
     if (chunk <= 2u) {
         project_channels_published<W, ROWS, LANES, 2u, COLUMNS, H, RECIPE>(
-            raw, w, chunk, published_rows, first, rows, extent, staged, globals_tg, published, tid, lane);
+            raw, w, chunk, published_rows, first, rows, extent, staged, globals_tg, published, tid, lane, scale,
+            trellis_lut);
     } else if (chunk <= 4u) {
         project_channels_published<W, ROWS, LANES, 4u, COLUMNS, H, RECIPE>(
-            raw, w, chunk, published_rows, first, rows, extent, staged, globals_tg, published, tid, lane);
+            raw, w, chunk, published_rows, first, rows, extent, staged, globals_tg, published, tid, lane, scale,
+            trellis_lut);
     } else if constexpr (MAX_CHUNK > 4u) {
         if (chunk <= 8u) {
             project_channels_published<W, ROWS, LANES, 8u, COLUMNS, H, RECIPE>(
-                raw, w, chunk, published_rows, first, rows, extent, staged, globals_tg, published, tid, lane);
+                raw, w, chunk, published_rows, first, rows, extent, staged, globals_tg, published, tid, lane, scale,
+                trellis_lut);
         } else if constexpr (MAX_CHUNK > 8u) {
             project_channels_published<W, ROWS, LANES, MAX_CHUNK, COLUMNS, H, RECIPE>(
-                raw, w, chunk, published_rows, first, rows, extent, staged, globals_tg, published, tid, lane);
+                raw, w, chunk, published_rows, first, rows, extent, staged, globals_tg, published, tid, lane, scale,
+                trellis_lut);
         }
     }
 }
 
-template <uint H, typename Published>
+template <uint H, typename Published, typename Scale = projection::Unscaled>
 struct PublishedOut {
     Published published;
     threadgroup const uint *products;
+    Scale scale;
     void store(uint m, uint n, float v) const {
         if (n < H)
-            publish_channel<H>(published, products[m], n, v);
+            publish_channel<H>(published, products[m], n, scale.apply(n, v));
     }
 };
 
@@ -462,11 +509,12 @@ struct PublishedOut {
 // slice `[first, first + TILE)`, publishing each choice's slot directly into
 // `published`.
 template <typename W, uint ROWS, uint LANES, uint SLOTS, uint COLUMNS, uint H, int RECIPE, bool ONE = false,
-    bool MATRIX = false, typename Published>
+    bool MATRIX = false, bool TRELLIS = false, uint RHT_MODE = 0u, typename Published, typename Scale = projection::Unscaled>
 inline void project_gathered_expert(device const uchar *product, ulong p0, ulong p1, ulong p2,
     device const WorkEntry &entry, device const ulong *expert_down, device const ulong *tier_down,
     packets::Rows16 layout, uint first, uint tile, uint tid, uint sg, uint lane,
-    threadgroup GatheredSummedShared<LANES, ONE, MATRIX> &tg, threadgroup uchar *shared, Published published) {
+    threadgroup GatheredSummedShared<LANES, ONE, MATRIX, TRELLIS> &tg, threadgroup uchar *shared, Published published,
+    Scale scale = projection::Unscaled{}) {
     constexpr uint TILE = (32u / LANES) * ROWS;
     const slab::Source source{entry.source};
     if constexpr (ONE) {
@@ -483,9 +531,10 @@ inline void project_gathered_expert(device const uchar *product, ulong p0, ulong
             tg.products[0] = prod0;
         const bool aligned = p2 == 1ul && (p0 & 7ul) == 0ul && (p1 & 7ul) == 0ul;
         const auto down = expert_matrix<W>(Experts{expert_down, tier_down}, source, layout, COLUMNS);
-        const SingleProduct in{product, ulong(m) * p0 + ulong(k) * p1, p2, COLUMNS, aligned};
+        const auto in = projection::with_rht<RHT_MODE>(SingleProduct{product, ulong(m) * p0 + ulong(k) * p1, p2, COLUMNS, aligned});
         project_channels_published<W, ROWS, LANES, 1u, COLUMNS, H, RECIPE>(
-            in, down, 1u, tg.products, first, H, COLUMNS, tg.staged, tg.globals, published, tid, lane);
+            in, down, 1u, tg.products, first, H, COLUMNS, tg.staged, tg.globals, published, tid, lane, scale,
+            tg.trellis_lut);
         return;
     }
     const uint m_rows = entry.count;
@@ -511,7 +560,7 @@ inline void project_gathered_expert(device const uchar *product, ulong p0, ulong
         const GatheredProduct in{product, tg.offsets, p2, COLUMNS, aligned};
         const auto x = projection::operands<RECIPE>::rows(
             in, m_rows, COLUMNS, tg.globals, GATHERED_SUMMED_SIMDGROUPS, sg, lane);
-        const PublishedOut<H, Published> out{published, tg.products};
+        const PublishedOut<H, Published, Scale> out{published, tg.products, scale};
         projection::gemv_batch_runtime<W, MATRIX_R>(x, out, down, m_rows, H, COLUMNS, tile, shared,
             GATHERED_SUMMED_SIMDGROUPS, sg, lane);
     } else {
@@ -520,9 +569,10 @@ inline void project_gathered_expert(device const uchar *product, ulong p0, ulong
             const uint chunk = min(CHUNK, m_rows - base);
             if (base > 0u)
                 threadgroup_barrier(mem_flags::mem_threadgroup);
-            const GatheredProduct in{product, tg.offsets + base, p2, COLUMNS, aligned};
+            const auto in = projection::with_rht<RHT_MODE>(GatheredProduct{product, tg.offsets + base, p2, COLUMNS, aligned});
             project_channels_published_chunk<W, ROWS, LANES, COLUMNS, H, RECIPE>(
-                in, down, chunk, tg.products + base, first, H, COLUMNS, tg.staged, tg.globals, published, tid, lane);
+                in, down, chunk, tg.products + base, first, H, COLUMNS, tg.staged, tg.globals, published, tid, lane,
+                scale, tg.trellis_lut);
         }
     }
 }

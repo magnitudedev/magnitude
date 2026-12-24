@@ -619,6 +619,7 @@ mod tests {
                 down: WeightDescriptor::stored("sh_down", [hidden, features]),
                 gate: SharedExpertGate::None,
                 output_norm: Some(rms("sh_out_norm", &[hidden])),
+                input_basis: None,
             }),
         };
         definition.decoder.blocks[0].sublayers[1].op = Operator::RoutedFfn(Box::new(routed));

@@ -3376,6 +3376,7 @@ mod tests {
                 softcap: Some(30.0),
                 unpadded_vocabulary: Some(vocab_unpadded),
             },
+            input_basis: None,
         };
         decoder.validate(1).expect("synthetic inkling2 decoder validates");
         (decoder, host_weights)

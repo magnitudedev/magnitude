@@ -939,6 +939,21 @@ pub(super) unsafe fn tile<C: Codes, K: Coefficients, const STORAGE: usize, V: Ve
             for s in 0..strips {
                 strip!(Decoded(&panel), s, b, packets);
             }
+            if const { C::TRELLIS_RESIDUAL_BITS > 0 } {
+                for r in 0..8 {
+                    let s_ptr = At::group(&rows[r], b * (Q8_BLOCK / STORAGE))
+                        .field(RowPlaneRole::Supers, 1, 8)
+                        .0;
+                    let rel = unsafe { scales::Ue4m3::read(s_ptr) * 0.0625f32 };
+                    for u in 0..(packets * PACKET / K::UNIT) {
+                        side.scales[u][r] *= rel;
+                    }
+                }
+                unsafe { convert_trellis_residual::<C, STORAGE>(&rows, b, packets, least, &mut panel) };
+                for s in 0..strips {
+                    strip!(Decoded(&panel), s, b, packets);
+                }
+            }
         }
     }
 }
@@ -1392,6 +1407,37 @@ unsafe fn convert<C: Codes, const STORAGE: usize, V: Vectors>(rows: &[Row; 8], b
             let values = unsafe { C::values(block.at::<STORAGE>(local)) };
             for (j, word) in values.chunks_exact(4).enumerate() {
                 panel.0[8 * local + j][4 * r..4 * r + 4].copy_from_slice(word);
+            }
+        }
+    }
+}
+
+/// Decodes the zero-LUT Chunk 1 trellis residual (`q_lo`) of eight rows into
+/// `panel` in the exact step layout the tiled integer core expects.
+#[inline(always)]
+unsafe fn convert_trellis_residual<C: Codes, const STORAGE: usize>(
+    rows: &[Row; 8],
+    b: usize,
+    packets: usize,
+    least: i32,
+    panel: &mut Panel,
+) {
+    let mut blocks = [Block::of::<STORAGE>(&rows[0], b); 8];
+    for (block, row) in blocks.iter_mut().zip(rows).skip(1) {
+        *block = Block::of::<STORAGE>(row, b);
+    }
+    for local in packets_of(packets) {
+        for (r, block) in blocks.iter().enumerate() {
+            let values = unsafe { C::trellis_residual_values(block.at::<STORAGE>(local)) };
+            for (j, word) in values.chunks_exact(4).enumerate() {
+                let dst = &mut panel.0[8 * local + j][4 * r..4 * r + 4];
+                if least != 0 {
+                    for (d, &v) in dst.iter_mut().zip(word) {
+                        *d = (i32::from(v) - least) as u8 as i8;
+                    }
+                } else {
+                    dst.copy_from_slice(word);
+                }
             }
         }
     }

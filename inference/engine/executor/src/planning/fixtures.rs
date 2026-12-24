@@ -143,6 +143,7 @@ pub(crate) fn fixture_definition_of(hidden: u64) -> ModelDefinition {
                 unpadded_vocabulary: None,
                 softcap: None,
             },
+            input_basis: None,
         },
         head: None,
         vision: None,
@@ -411,6 +412,7 @@ pub(crate) fn mix_site_hidden() -> u64 {
                 "S" => STREAMS,
                 "LR" => RANK,
                 "C" => u64::from(injected),
+                "DS" | "IS" => 0,
                 other => unreachable!("`stream_mix_down` declares no static `{other}`"),
             };
             statics.with_static(name.clone(), value)
@@ -781,6 +783,7 @@ pub fn glm_slice_b_fixture() -> (ModelDefinition, PackageManifest) {
             down: fp8("ffn_down_shexp", &[hidden, FEATURES]),
             gate: SharedExpertGate::None,
             output_norm: None,
+            input_basis: None,
         }),
     }));
     let mut block = definition.decoder.blocks[0].clone();
@@ -1040,6 +1043,7 @@ pub fn qwen4exp_fixture_definition_of(attention_blocks: u64, experts: u64) -> Mo
                     &[hidden],
                 )),
                 output_norm: None,
+                input_basis: None,
             }),
         }))
     };

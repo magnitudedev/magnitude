@@ -45,9 +45,11 @@ typedef projection::operands<OPERAND_RECIPE> Operands;
         SEISMIC_NORMALIZED_STRIDE_0, SEISMIC_NORMALIZED_STRIDE_1, uint(SEISMIC_DIM_H));                                \
     const auto up = routed::expert_matrix<packets::W0>(routed::Experts{expert_up, tier_up}, source,                    \
         KERNEL_W0_LAYOUT(SEISMIC_DIM_H), SEISMIC_DIM_H);                                                               \
-    const auto out = projection::scaling<(SEISMIC_DIM_US != 0)>::wrap(                                                 \
+    const auto out = projection::scaling<(SEISMIC_DIM_US != 0), (SEISMIC_DIM_UR > 1), false>::wrap(                    \
         projection::Activated<A>{choice, 0, ROUTED_UP_PRODUCT_STRIDE_2, int(SEISMIC_PARAM_ACTIVATION)},                \
-        projection::scale_factor(up_scale, SEISMIC_DIM_US, SEISMIC_UP_SCALE_STRIDE_0, ulong(expert)), 1.0f);           \
+        projection::scale_ref<(SEISMIC_DIM_UR > 1)>(up_scale, SEISMIC_DIM_US, SEISMIC_UP_SCALE_STRIDE_0,               \
+            ulong(expert), SEISMIC_UP_SCALE_STRIDE_1),                                                                 \
+        projection::ScaleRef<false>{1.0f});                                                                            \
     PROJECTION_OPERANDS_SHARED(globals, OPERAND_RECIPE);                                                               \
     const auto x = Operands::rows(in, 1u, uint(SEISMIC_DIM_H), globals, simdgroups, sg, lane);                         \
     projection::gemv_runtime<packets::W0, ROWS, 1, LANES>(x, out, up, 1, SEISMIC_DIM_F, SEISMIC_DIM_H, tile,           \
@@ -88,9 +90,11 @@ typedef projection::operands<OPERAND_RECIPE> Operands;
         SEISMIC_NORMALIZED_STRIDE_0, SEISMIC_NORMALIZED_STRIDE_1, uint(SEISMIC_DIM_H));                                \
     const auto up = routed::expert_matrix<packets::W0>(routed::Experts{expert_up, tier_up}, source,                    \
         KERNEL_W0_LAYOUT(SEISMIC_DIM_H), SEISMIC_DIM_H);                                                               \
-    const auto out = projection::scaling<(SEISMIC_DIM_US != 0)>::wrap(                                                 \
+    const auto out = projection::scaling<(SEISMIC_DIM_US != 0), (SEISMIC_DIM_UR > 1), false>::wrap(                    \
         projection::Activated<A>{product_row, 0, ROUTED_UP_PRODUCT_STRIDE_2, int(SEISMIC_PARAM_ACTIVATION)},           \
-        projection::scale_factor(up_scale, SEISMIC_DIM_US, SEISMIC_UP_SCALE_STRIDE_0, ulong(entry.expert)), 1.0f);     \
+        projection::scale_ref<(SEISMIC_DIM_UR > 1)>(up_scale, SEISMIC_DIM_US, SEISMIC_UP_SCALE_STRIDE_0,               \
+            ulong(entry.expert), SEISMIC_UP_SCALE_STRIDE_1),                                                           \
+        projection::ScaleRef<false>{1.0f});                                                                            \
     PROJECTION_OPERANDS_SHARED(globals, OPERAND_RECIPE);                                                               \
     const auto x = Operands::rows(in, 1u, uint(SEISMIC_DIM_H), globals, simdgroups, sg, lane);                         \
     projection::gemv_runtime<packets::W0, ROWS, 1, LANES>(x, out, up, 1, SEISMIC_DIM_F, SEISMIC_DIM_H, tile, shared,   \
@@ -124,18 +128,18 @@ typedef projection::operands<OPERAND_RECIPE> Operands;
     }                                                                                                                  \
     const auto up = routed::expert_matrix<packets::W0>(routed::Experts{expert_up, tier_up}, source,                    \
         KERNEL_W0_LAYOUT(SEISMIC_DIM_H), SEISMIC_DIM_H);                                                               \
-    const float up_sc = projection::scale_factor(up_scale, SEISMIC_DIM_US, SEISMIC_UP_SCALE_STRIDE_0,                  \
-        ulong(chosen.expert));                                                                                         \
+    const auto up_sc = projection::scale_ref<(SEISMIC_DIM_UR > 1)>(up_scale, SEISMIC_DIM_US,                           \
+        SEISMIC_UP_SCALE_STRIDE_0, ulong(chosen.expert), SEISMIC_UP_SCALE_STRIDE_1);                                   \
     const uint rows = chosen.count;                                                                                    \
     PROJECTION_OPERANDS_SHARED(globals, OPERAND_RECIPE);                                                               \
     if constexpr (IS_MATRIX) {                                                                                         \
         const projection::Plain<A, routed::Listed> in{normalized, SEISMIC_NORMALIZED_STRIDE_0,                         \
             SEISMIC_NORMALIZED_STRIDE_1, uint(SEISMIC_DIM_H), routed::Listed{chosen.rows}};                            \
-        const auto out = projection::scaling<(SEISMIC_DIM_US != 0)>::wrap(                                             \
+        const auto out = projection::scaling<(SEISMIC_DIM_US != 0), (SEISMIC_DIM_UR > 1), false>::wrap(                \
             routed::ChoiceRows<projection::Activated<A>>{                                                              \
                 projection::Activated<A>{product, 1, ROUTED_UP_PRODUCT_STRIDE_2, int(SEISMIC_PARAM_ACTIVATION)},       \
                 chosen.products},                                                                                      \
-            up_sc, 1.0f);                                                                                              \
+            up_sc, projection::ScaleRef<false>{1.0f});                                                                 \
         const auto x = Operands::rows(in, rows, uint(SEISMIC_DIM_H), globals, simdgroups, sg, lane);                   \
         projection::gemv_batch_runtime<packets::W0, 1u>(x, out, up, rows, SEISMIC_DIM_F, SEISMIC_DIM_H, tile, shared,  \
             simdgroups, sg, lane);                                                                                     \
@@ -146,11 +150,11 @@ typedef projection::operands<OPERAND_RECIPE> Operands;
                 threadgroup_barrier(mem_flags::mem_threadgroup);                                                       \
             const projection::Plain<A, routed::Listed> in{normalized, SEISMIC_NORMALIZED_STRIDE_0,                     \
                 SEISMIC_NORMALIZED_STRIDE_1, uint(SEISMIC_DIM_H), routed::Listed{chosen.rows + base}};                 \
-            const auto out = projection::scaling<(SEISMIC_DIM_US != 0)>::wrap(                                         \
+            const auto out = projection::scaling<(SEISMIC_DIM_US != 0), (SEISMIC_DIM_UR > 1), false>::wrap(            \
                 routed::ChoiceRows<projection::Activated<A>>{                                                          \
                     projection::Activated<A>{product, 1, ROUTED_UP_PRODUCT_STRIDE_2, int(SEISMIC_PARAM_ACTIVATION)},   \
                     chosen.products + base},                                                                           \
-                up_sc, 1.0f);                                                                                          \
+                up_sc, projection::ScaleRef<false>{1.0f});                                                             \
             const auto x = Operands::rows(in, chunk, uint(SEISMIC_DIM_H), globals, simdgroups, sg, lane);              \
             PROJECTION_FOR_ROWS_248(chunk,                                                                             \
                 (projection::gemv_runtime<packets::W0, ROWS, MAXM, LANES, false, 256u>(x, out, up, chunk,              \

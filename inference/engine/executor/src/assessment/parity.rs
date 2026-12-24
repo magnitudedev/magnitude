@@ -1038,7 +1038,7 @@ fn device_dependent_contracts_build_assessment_graphs_without_device_dependent_e
             backend,
             Some(dev),
             &[("A", bf16), ("DW", bf16)],
-            &[("M", 32), ("O", 32), ("H", 2048), ("F", 5632), ("DS", 0), ("DB", 0)],
+            &[("M", 32), ("O", 32), ("H", 2048), ("SN", 1), ("IN", 0), ("F", 5632), ("DS", 0), ("DB", 0)],
         )
         .unwrap_or_else(|e| panic!("dense_output default_params on {backend:?}: {e:?}"));
 
@@ -1046,7 +1046,11 @@ fn device_dependent_contracts_build_assessment_graphs_without_device_dependent_e
             backend,
             Some(dev),
             &[("A", bf16), ("EGW", bf16), ("EUW", bf16), ("SGW", bf16), ("SUW", bf16)],
-            &[("M", 16), ("H", 2048), ("E", 64), ("K", 8), ("F", 1536), ("S", 0), ("GS", 0), ("US", 0)],
+            &[
+                ("M", 16), ("H", 2048), ("E", 64), ("K", 8), ("F", 1536), ("S", 0),
+                ("GS", 0), ("GR", 0), ("US", 0), ("UR", 0),
+                ("SGS", 0), ("SUS", 0), ("RHT", 0), ("SRHT", 0),
+            ],
         )
         .unwrap_or_else(|e| panic!("routed_expand default_params on {backend:?}: {e:?}"));
 

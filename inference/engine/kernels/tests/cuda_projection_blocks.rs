@@ -106,6 +106,10 @@ fn recurrent_project_cases(mixes: &[[Option<Format>; 4]], seed: u64) {
                     ("NK", nk),
                     ("NV", nv),
                     ("W", w),
+                    ("QS", 0),
+                    ("ZS", 0),
+                    ("RHT", 0),
+                    ("RHT_MASK", 0),
                 ]))
             },
         );
@@ -139,8 +143,11 @@ fn recurrent_project_cases(mixes: &[[Option<Format>; 4]], seed: u64) {
                         alpha_weight: &weights[2].tensor,
                         beta_weight: &weights[3].tensor,
                         epsilon: EPSILON,
+                        qkv_scale: &f32_tensor(&device, &[0], &[]),
+                        gate_scale: &f32_tensor(&device, &[0], &[]),
                         qkv_bound: &f32_tensor(&device, &[0], &[]),
                         gate_bound: &f32_tensor(&device, &[0], &[]),
+                        rht: &i32_tensor(&device, &[0, 0, 0], &[]),
                     })
                     .unwrap()
                     .value;
@@ -227,6 +234,7 @@ fn cuda_attention_project_mixed_grid_and_q8_admits_int8_and_matches_host_model()
                     ("GS", 0),
                     ("KS", 0),
                     ("VS", 0),
+                    ("RHT", 0),
                 ]))
             },
         );
@@ -282,6 +290,7 @@ fn attention_project_cases(sets: &[[Format; 3]], seed: u64) {
                     ("GS", 0),
                     ("KS", 0),
                     ("VS", 0),
+                    ("RHT", 0),
                 ]))
             },
         );
@@ -335,6 +344,7 @@ fn attention_project_cases(sets: &[[Format; 3]], seed: u64) {
                             value_bound: &f32_tensor(&device, &[0], &[]),
                             indexer_query_bound: &f32_tensor(&device, &[0], &[]),
                             indexer_key_bound: &f32_tensor(&device, &[0], &[]),
+                            rht: &i32_tensor(&device, &[0, 0], &[]),
                         })
                         .unwrap()
                 };
@@ -387,6 +397,7 @@ fn attention_output_projection(
                 ("Q", q),
                 ("W", w),
                 ("OS", os),
+                ("RHT", 0),
             ]))
         },
     )
@@ -427,6 +438,7 @@ fn attention_output_matches_host_model(format: Format) {
                     unrounded: 0,
                     output_scale: &f32_tensor(&device, &[0], &[]),
                     output_bound: &f32_tensor(&device, &[0], &[]),
+                    rht: &i32_tensor(&device, &[0, 0], &[]),
                 })
                 .unwrap()
                 .value;
@@ -493,6 +505,7 @@ fn cuda_scaled_projections_match_host_model() {
                     ("GS", 1),
                     ("KS", 1),
                     ("VS", 1),
+                    ("RHT", 0),
                 ]))
             },
         );
@@ -540,6 +553,7 @@ fn cuda_scaled_projections_match_host_model() {
                         value_bound: &none,
                         indexer_query_bound: &none,
                         indexer_key_bound: &none,
+                        rht: &i32_tensor(&device, &[0, 0], &[]),
                     })
                     .unwrap();
                 let outputs = [&projected.r0, &projected.r1, &projected.r2, &projected.r3];
@@ -597,6 +611,7 @@ fn cuda_scaled_projections_match_host_model() {
                         unrounded: 0,
                         output_scale: &scale,
                         output_bound: &none,
+                        rht: &i32_tensor(&device, &[0, 0], &[]),
                     })
                     .unwrap()
                     .value;

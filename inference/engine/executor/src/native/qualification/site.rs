@@ -8,7 +8,7 @@
 //! it: it reads the verdict.
 
 use super::super::*;
-use crate::experts::{SiteLayer, SiteRecords, SiteScales, SiteShape, SiteTensors};
+use crate::experts::{SiteLayer, SiteRecords, SiteScale, SiteScales, SiteShape, SiteTensors};
 use crate::assessment::{PendingPrices, PointRequest, Priced, SiteRequest};
 use crate::planning::{BankBinding, RecordTensor};
 use magnitude_kernels::cpu_library::cpu::lib::core::functions;
@@ -72,7 +72,12 @@ pub(crate) fn admit_site(charges: &seismic::Charges, request: &SiteRequest) -> R
             .map(|w| w.abs() + 0.5)
             .collect::<std::sync::Arc<[f32]>>()
     });
-    let scales = SiteScales { gate: held.gate.is_some().then(|| scale(13)), up: Some(scale(17)), output_norm };
+    let scales = SiteScales {
+        gate: held.gate.is_some().then(|| SiteScale::PerExpert(scale(13))),
+        up: Some(SiteScale::PerExpert(scale(17))),
+        down: None,
+        output_norm,
+    };
     let layer = SiteLayer::owned(charges, tensors, scales.clone(), shape).map_err(|error| failed(&error))?;
     // No file is read beside a qualification: the read engine needs no core.
     let threads = crate::experts::Machine::discover(&charges.device(), 0.).and_then(|machine| machine.widest()).map_err(|error| failed(&error))?;
@@ -140,7 +145,11 @@ pub(crate) fn admit_site(charges: &seismic::Charges, request: &SiteRequest) -> R
         fn matrix(held: &Held, record: usize, row: usize, width: usize) -> &[f32] {
             &held.values[(record * held.records.rows + row) * width..][..width]
         }
-        let scaled = |scales: &Option<std::sync::Arc<[f32]>>, sum: f32| scales.as_ref().map_or(sum, |scales| scales[expert] * sum);
+        let scaled = |scales: &Option<SiteScale>, sum: f32| match scales {
+            None => sum,
+            Some(SiteScale::PerExpert(scales)) => scales[expert] * sum,
+            Some(SiteScale::PerRow { .. }) => unreachable!("qualification uses per-expert scales"),
+        };
         let mut product = (0..features)
             .map(|feature| {
                 let up = scaled(&scales.up, dot(matrix(&held.up, record, feature, hidden), x));

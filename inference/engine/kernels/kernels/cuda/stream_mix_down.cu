@@ -34,18 +34,27 @@ using Stream = projection::GroupRms<Norm, projection::AllRows, 1>;
     }
 
 // The two segments: rows, weights and results in segment order.
+using LowOut = projection::scaling<(SEISMIC_DIM_DS != 0), (SEISMIC_DIM_DS > 1), false>::type<Low>;
+using InjectOut = projection::scaling<(SEISMIC_DIM_IS != 0), (SEISMIC_DIM_IS > 1), false>::type<projection::MixInject>;
 #define SEGMENT_ROWS SEISMIC_DIM_LR, SEISMIC_DIM_C * SEISMIC_DIM_S
 using Segments = projection::op::SegmentSet<0, projection::op::Types<packets::W0, packets::W1>,
-                                            projection::op::Types<Low, projection::MixInject>,
+                                            projection::op::Types<LowOut, InjectOut>,
                                             projection::op::empty_mask(SEGMENT_ROWS)>;
 #define SEGMENTS                                                                                          \
     Segments {                                                                                            \
         {SEGMENT_ROWS},                                                                                   \
             {KERNEL_W0_AT(SEISMIC_PTR(SEISMIC_BUFFER_DOWN_WEIGHT)),                                        \
              KERNEL_W1_AT(SEISMIC_PTR(SEISMIC_BUFFER_INJECT_WEIGHT))},                                     \
-        {Low{SEISMIC_RESULT_0_OUT, SEISMIC_RESULT_0_STRIDE_0, (float)SEISMIC_DIM_S},       \
-         projection::MixInject{SEISMIC_RESULT_1_OUT,            \
-                               SEISMIC_RESULT_1_STRIDE_0, (float)SEISMIC_DIM_S}}                          \
+        {projection::scaling<(SEISMIC_DIM_DS != 0), (SEISMIC_DIM_DS > 1), false>::wrap(                    \
+             Low{SEISMIC_RESULT_0_OUT, SEISMIC_RESULT_0_STRIDE_0, (float)SEISMIC_DIM_S},                   \
+             projection::dense_scale_ref<(SEISMIC_DIM_DS > 1)>(                                            \
+                 SEISMIC_PTR(SEISMIC_BUFFER_DOWN_SCALE), SEISMIC_DIM_DS, SEISMIC_DOWN_SCALE_STRIDE_0),     \
+             projection::ScaleRef<false>{1.0f}),                                                           \
+         projection::scaling<(SEISMIC_DIM_IS != 0), (SEISMIC_DIM_IS > 1), false>::wrap(                    \
+             projection::MixInject{SEISMIC_RESULT_1_OUT, SEISMIC_RESULT_1_STRIDE_0, (float)SEISMIC_DIM_S}, \
+             projection::dense_scale_ref<(SEISMIC_DIM_IS > 1)>(                                            \
+                 SEISMIC_PTR(SEISMIC_BUFFER_INJECT_SCALE), SEISMIC_DIM_IS, SEISMIC_INJECT_SCALE_STRIDE_0), \
+             projection::ScaleRef<false>{1.0f})}                                                           \
     }
 
 static __device__ __noinline__ void stage_mix_down_inblock_fallback(
@@ -55,8 +64,8 @@ static __device__ __noinline__ void stage_mix_down_inblock_fallback(
     for (unsigned m = 0u; m < M; ++m) {
         const element::Out<element::F32> inv_m =
             inv_out.offset((projection::u64)m * inv_row_stride + (projection::u64)stream * inv_col_stride);
-        projection::form_row(pro, m, H, stage_buf, publish_inv ? &inv_m : nullptr, 1ull, store_lo, store_hi,
-                             stage_stride);
+        projection::form_row(projection::with_rht<SEISMIC_STATIC_RHT>(pro), m, H, stage_buf,
+                             publish_inv ? &inv_m : nullptr, 1ull, store_lo, store_hi, stage_stride);
     }
     __syncthreads();
 }
@@ -107,11 +116,32 @@ static __device__ __forceinline__ void stage_mix_down_inblock(
                 stage_buf + (projection::u64)m * stage_stride * activation::Act::bytes);
             const float inv = shared_inv[m];
             const float *row_ptr = pro.x + pro.rows(m) * pro.stride;
-            for (projection::u64 k = store_lo + (projection::u64)threadIdx.x * 4ull; k < store_hi; k += step4) {
-                const float4 v = *reinterpret_cast<const float4 *>(row_ptr + k);
-                float vals[4];
-                pro.value4_from_cached(inv, v, k, vals);
-                dst.template put_span<4>(k - store_lo, vals);
+            if constexpr (SEISMIC_STATIC_RHT != 0) {
+                const unsigned warp = threadIdx.x >> 5u;
+                const unsigned lane = threadIdx.x & 31u;
+                const unsigned warps = blockDim.x >> 5u;
+                for (projection::u64 blk = store_lo + (projection::u64)warp * 256ull; blk < store_hi;
+                     blk += (projection::u64)warps * 256ull) {
+                    const projection::u64 col = blk + (projection::u64)lane * 8ull;
+                    const float4 v0 = *reinterpret_cast<const float4 *>(row_ptr + col);
+                    const float4 v1 = *reinterpret_cast<const float4 *>(row_ptr + col + 4ull);
+                    float lo4[4], hi4[4];
+                    pro.value4_from_cached(inv, v0, col, lo4);
+                    pro.value4_from_cached(inv, v1, col + 4ull, hi4);
+                    float vals[8] = {lo4[0], lo4[1], lo4[2], lo4[3], hi4[0], hi4[1], hi4[2], hi4[3]};
+                    rht::fwht_256_warp_mode<SEISMIC_STATIC_RHT>(vals, lane);
+                    float out_lo[4] = {vals[0], vals[1], vals[2], vals[3]};
+                    float out_hi[4] = {vals[4], vals[5], vals[6], vals[7]};
+                    dst.template put_span<4>(col - store_lo, out_lo);
+                    dst.template put_span<4>(col + 4ull - store_lo, out_hi);
+                }
+            } else {
+                for (projection::u64 k = store_lo + (projection::u64)threadIdx.x * 4ull; k < store_hi; k += step4) {
+                    const float4 v = *reinterpret_cast<const float4 *>(row_ptr + k);
+                    float vals[4];
+                    pro.value4_from_cached(inv, v, k, vals);
+                    dst.template put_span<4>(k - store_lo, vals);
+                }
             }
         }
         __syncthreads();
@@ -187,8 +217,8 @@ __device__ __forceinline__ void mix_gemv(const Stream streams, const projection:
         return [=] {
             seismic_dependency_start();
             const element::Out<element::F32> part_inverse = inverse.offset(stream * inverse_col_stride);
-            return projection::shared_row(pro, SEISMIC_DIM_H, first ? &part_inverse : nullptr, store_lo,
-                                          store_lo + sk);
+            return projection::shared_row(projection::with_rht<SEISMIC_STATIC_RHT>(pro), SEISMIC_DIM_H,
+                                          first ? &part_inverse : nullptr, store_lo, store_lo + sk);
         };
     };
     const auto rows_smem = [=](unsigned, unsigned, unsigned, bool) {
@@ -295,7 +325,7 @@ __global__ void stream_mix_down_stage(SEISMIC_KERNEL_PARAMS) {
     const element::Out<element::F32> inverse =
         INVERSE.offset(static_cast<unsigned long long>(m) * SEISMIC_RESULT_2_STRIDE_0 +
                        static_cast<unsigned long long>(s) * SEISMIC_RESULT_2_STRIDE_1);
-    projection::form_row(pro, 0u, SEISMIC_DIM_H,
+    projection::form_row(projection::with_rht<SEISMIC_STATIC_RHT>(pro), 0u, SEISMIC_DIM_H,
                          STAGED_ROWS + (static_cast<unsigned long long>(m) * WIDTH + offset) * activation::Act::bytes,
                          &inverse, 1);
 }

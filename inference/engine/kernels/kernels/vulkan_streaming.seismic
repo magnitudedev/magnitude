@@ -10,8 +10,8 @@
 # `seismic_shared_i32`.
 
 native routed_route_streamed for vulkan from "vulkan/routed_route_streamed.comp":
-    static (H, PT, NM, E, K, S, ES, TM)
-    where H % 32 == 0 and E <= 1024 and K <= E
+    static (H, PT, NM, E, K, S, ES, TM, SGS, SUS, SRHT)
+    where H % 32 == 0 and E <= 1024 and K <= E and (SRHT == 0 or (operands(SGW) == 0 and operands(SUW) == 0))
     project dense segmented (router, shared_router, (shared_gate, shared_up)) rows rms publishes (result 0) ordered (router, shared_router)
     scratch logits bytes (M * (E + 1) * 4)
     launch routed_route_streamed_select:
@@ -132,7 +132,7 @@ native routed_site_request for vulkan from "vulkan/routed_site_request.comp":
 # Vulkan: `routed_down`'s projection (`summed`, `lib/routed/down.glsl`),
 # its epilogue publishing each choice's projection in place of their sum.
 native routed_down_project for vulkan from "vulkan/routed_down_project.comp":
-    static (H, K, F)
+    static (H, K, F, DS, DR)
     records (expert_down, tier_down)
     project routed summed (expert_down)
 
@@ -148,8 +148,9 @@ native routed_down_sited for vulkan from "vulkan/routed_down_sited.comp":
 # Vulkan: `routed_output`'s projection (`summed` with the shared expert,
 # `lib/routed/output.glsl`), its epilogue publishing into the result.
 native routed_output_project for vulkan from "vulkan/routed_output_project.comp":
-    static (H, K, F, S)
+    static (H, K, F, S, DS, DR, SDS, RHT, SRHT)
     records (expert_down, tier_down)
+    where (RHT == 0 or operands(EDW) == 0) and (SRHT == 0 or operands(SDW) == 0)
     project routed summed (expert_down) shared (shared_down)
 
 # Vulkan: `routed_output`'s combine launch (`lib/routed/output_sum.glsl`),

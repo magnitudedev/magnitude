@@ -12,7 +12,7 @@ using Raw = projection::Plain<ELEMENT_OF(SEISMIC_ELEMENT_A), projection::AllRows
 using Pro = projection::Operands<projection::OperandRecipe<packets::W0_OPERAND_RECIPE>::RECIPE, Raw>;
 using Output = projection::OutputOf<projection::Act, projection::SelectedRows, SEISMIC_DIM_SN, (SEISMIC_DIM_IN != 0),
                                     (SEISMIC_DIM_IN > SEISMIC_DIM_SN)>;
-using Scaling = projection::scaling<(SEISMIC_DIM_DS != 0)>;
+using Scaling = projection::scaling<(SEISMIC_DIM_DS != 0), (SEISMIC_DIM_DS > 1), false>;
 
 #define PROJECTION_G 1
 #define PROJECTION_M SEISMIC_DIM_O
@@ -37,7 +37,9 @@ using Scaling = projection::scaling<(SEISMIC_DIM_DS != 0)>;
             SEISMIC_RESULT_0_OUT, SEISMIC_RESULT_0_STRIDE_0,                                                 \
             reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_INJECT)), SEISMIC_INJECT_STRIDE_0,    \
             SEISMIC_DIM_H),                                                                                  \
-        projection::scale_factor(SEISMIC_PTR(SEISMIC_BUFFER_DOWN_SCALE), SEISMIC_DIM_DS, 0, 0), 1.0f)
+        projection::dense_scale_ref<(SEISMIC_DIM_DS > 1)>(SEISMIC_PTR(SEISMIC_BUFFER_DOWN_SCALE), SEISMIC_DIM_DS, \
+                                                          SEISMIC_DOWN_SCALE_STRIDE_0),                           \
+        projection::ScaleRef<false>{1.0f})
 
 #ifdef SEISMIC_FORMING_DENSE_OUTPUT_STAGE
 template <unsigned INT8, unsigned K64, unsigned OPERAND>

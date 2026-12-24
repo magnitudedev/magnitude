@@ -208,7 +208,13 @@ pub fn k_align_for(encoding: Encoding, grid: Option<Grid>) -> u64 {
         | Encoding::Iq2S
         | Encoding::Iq3Xxs
         | Encoding::Iq3S
-        | Encoding::Iq4Xs => 256,
+        | Encoding::Iq4Xs
+        | Encoding::Elastic1
+        | Encoding::Elastic2
+        | Encoding::Elastic3
+        | Encoding::Elastic4
+        | Encoding::Elastic6
+        | Encoding::Elastic8 => 256,
         Encoding::I8 | Encoding::I16 | Encoding::I32 | Encoding::I64 | Encoding::F64 => 32,
     };
     let tile_k = grid.map_or(1, |g| g.tile[1].max(1));

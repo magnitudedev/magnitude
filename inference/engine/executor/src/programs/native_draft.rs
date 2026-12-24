@@ -83,16 +83,17 @@ use crate::{
 use magnitude_batching::{row_class, TargetBatchUpload};
 use magnitude_family_contracts::{
     ActivationDType, AffinePart, BlockAttention, CorrectorSite, CorrectorWeight, DraftDefinition,
-    DraftEmbedding, DraftMethod, EntryNorm, ModelDefinition, ProjectedRows as ProjectedSource,
-    SelectorSoftcapMode, SublayerIndex, TokenDomain, WeightKind, WeightRole, WeightScope,
+    DraftEmbedding, DraftMethod, EntryNorm, InputBasis, ModelDefinition,
+    ProjectedRows as ProjectedSource, SelectorSoftcapMode, SublayerIndex, TokenDomain, WeightKind,
+    WeightRole, WeightScope,
 };
 use magnitude_kernels::{
-    corrector_attention, corrector_factors, corrector_features, corrector_nodes, corrector_path,
-    corrector_rows, dense_expand, dense_output, draft_convolve_input, draft_convolve_residual,
-    draft_convolve_residual_norm, draft_gated_rows, draft_select_chain, draft_top_k,
-    embedding_rows, place_logits_rows, post_norm_residual, project_rows, project_segments,
-    readout_features_rows, readout_project_rows, repeat_rows, sample_rows, shape_rows,
-    shortlist_token_rows, token_confidence, widen_rows,
+    block_fwht_256, corrector_attention, corrector_factors, corrector_features, corrector_nodes,
+    corrector_path, corrector_rows, dense_expand, dense_output, draft_convolve_input,
+    draft_convolve_residual, draft_convolve_residual_norm, draft_gated_rows, draft_select_chain,
+    draft_top_k, embedding_rows, place_logits_rows, post_norm_residual, project_rows,
+    project_segments, readout_features_rows, readout_project_rows, repeat_rows, sample_rows,
+    shape_rows, shortlist_token_rows, token_confidence, widen_rows,
 };
 use magnitude_state::LayerRef;
 use seismic::{
@@ -438,6 +439,8 @@ pub(crate) struct DraftGraphEntries<'a, G: GraphDraft + 'a> {
     /// slots.
     pub landing: Option<LandingEntries<'a, G>>,
     pub head: readout::ProjectionEntries<'a, G>,
+    pub projection_features: Option<G::Binding<'a, readout_features_rows::Entry>>,
+    pub projection_rht: Option<G::Binding<'a, block_fwht_256::Entry>>,
     pub shortlist: Option<DraftShortlistEntries<'a, G>>,
     pub shape: G::Binding<'a, shape_rows::Entry>,
     pub sample: G::Binding<'a, sample_rows::Entry>,
@@ -454,7 +457,6 @@ pub(crate) struct DraftGraphEntries<'a, G: GraphDraft + 'a> {
 /// extraction, coarse vocabulary projection, top-64 candidate selection,
 /// global token ID extraction, and exact-score scatter into full logits.
 pub(crate) struct DraftShortlistEntries<'a, G: GraphDraft + 'a> {
-    pub features: G::Binding<'a, readout_features_rows::Entry>,
     pub coarse: G::Ranged<'a, readout_project_rows::Entry>,
     pub selection: G::Binding<'a, draft_top_k::Entry>,
     pub rows: G::Binding<'a, shortlist_token_rows::Entry>,
@@ -658,17 +660,14 @@ impl<'a> DraftGraphEntries<'a, NativeGraph> {
             embedding: &draft.embedding,
             entry_norm: draft.entry_norm.as_ref(),
             head: readout::ProjectionEntries::prepared(&draft.head),
-            shortlist: draft
-                .shortlist_features
-                .as_ref()
-                .zip(draft.shortlist.as_ref())
-                .map(|(features, shortlist)| DraftShortlistEntries {
-                    features,
-                    coarse: &shortlist.coarse,
-                    selection: &shortlist.selection,
-                    rows: &shortlist.rows,
-                    placement: &shortlist.placement,
-                }),
+            projection_features: draft.shortlist_features.as_ref(),
+            projection_rht: draft.projection_rht.as_ref(),
+            shortlist: draft.shortlist.as_ref().map(|shortlist| DraftShortlistEntries {
+                coarse: &shortlist.coarse,
+                selection: &shortlist.selection,
+                rows: &shortlist.rows,
+                placement: &shortlist.placement,
+            }),
             shape: &draft.shape,
             sample: &draft.sample,
             confidence: &draft.confidence,
@@ -732,6 +731,8 @@ struct CheckedDraftEntries {
     entry_norm: Option<Assignments<1>>,
     landing: Option<CheckedLandingEntries>,
     head: readout::CheckedProjectionEntries,
+    projection_features: Option<Assignments<2>>,
+    projection_rht: Option<Assignments<1>>,
     shortlist: Option<CheckedDraftShortlistEntries>,
     selection: Assignments<0>,
     widen: Assignments<1>,
@@ -741,7 +742,6 @@ struct CheckedDraftEntries {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct CheckedDraftShortlistEntries {
-    features: Assignments<2>,
     coarse: Assignments<2>,
     none: Assignments<0>,
 }
@@ -1141,10 +1141,21 @@ impl CheckedDraftEntries {
                 plan.projection(),
                 plan.output_norm(),
                 activation,
-                plan.shortlist().is_some(),
+                plan.shortlist().is_some()
+                    || plan
+                        .projection_input_basis()
+                        .is_some_and(|b| b.static_rht_mode().is_none()),
             ),
+            projection_features: (plan.shortlist().is_some()
+                || plan
+                    .projection_input_basis()
+                    .is_some_and(|b| b.static_rht_mode().is_none()))
+            .then(|| normed(plan.output_norm(), activation)),
+            projection_rht: plan
+                .projection_input_basis()
+                .filter(|b| b.static_rht_mode().is_none())
+                .map(|_| [("A", activation)]),
             shortlist: plan.shortlist().map(|coarse| CheckedDraftShortlistEntries {
-                features: normed(plan.output_norm(), activation),
                 coarse: [("OW", coarse), ("A", activation)],
                 none: [],
             }),
@@ -1181,8 +1192,12 @@ impl CheckedDraftEntries {
             entry_norm: self.entry_norm.as_ref().map(|entry| G::bind(&entry[..])),
             landing: self.landing.as_ref().map(CheckedLandingEntries::entries::<G>),
             head: self.head.entries(),
+            projection_features: self
+                .projection_features
+                .as_ref()
+                .map(|entry| G::bind(&entry[..])),
+            projection_rht: self.projection_rht.as_ref().map(|entry| G::bind(&entry[..])),
             shortlist: self.shortlist.as_ref().map(|shortlist| DraftShortlistEntries {
-                features: G::bind(&shortlist.features[..]),
                 coarse: G::bind_ranged(&shortlist.coarse[..]),
                 selection: G::bind(&shortlist.none[..]),
                 rows: G::bind(&shortlist.none[..]),
@@ -1476,6 +1491,7 @@ struct DraftModelTopology {
     /// planes of a scope another reader selected a class of
     /// (`ModelLoadPlan::finalize_readout`), read through their full pass.
     projection: readout::StoredHead,
+    projection_input_basis: Option<InputBasis>,
     scalars: DraftScalars<RealIndex>,
 }
 
@@ -1696,6 +1712,7 @@ impl<'d> DraftSplit<'d> {
                 },
             )?
             .selected(),
+            projection_input_basis: plan.projection_input_basis(),
             scalars: facts.index_reals(DraftScalars {
                 epsilon: draft.output_norm.epsilon,
                 embedding_scale: draft.embedding_scale,
@@ -2997,6 +3014,7 @@ impl<'r, 'a, G: GraphDraft + 'a> BlockPass<'r, 'a, G> {
                             DenseGraphEntries {
                                 expand: dense_entries.expand,
                                 output: dense_entries.output,
+                                rht: dense_entries.rht,
                             },
                             expansion,
                             dense_numbers,
@@ -3020,6 +3038,7 @@ impl<'r, 'a, G: GraphDraft + 'a> BlockPass<'r, 'a, G> {
                             DenseGraphEntries {
                                 expand: dense_entries.expand,
                                 output: dense_entries.output,
+                                rht: dense_entries.rht,
                             },
                             expansion,
                             dense_numbers,
@@ -3230,6 +3249,9 @@ impl<'r, 'a, G: GraphDraft + 'a> BlockPass<'r, 'a, G> {
             },
         )?;
         let (head_rows, logits) = if let Some(shortlist) = &entries.shortlist {
+            let features_entry = entries
+                .projection_features
+                .ok_or("draft shortlist readout missing readout_features_rows entry")?;
             let feature_dims = [
                 ("M", Dim::from(rows)),
                 ("O", Dim::from(outputs)),
@@ -3237,10 +3259,10 @@ impl<'r, 'a, G: GraphDraft + 'a> BlockPass<'r, 'a, G> {
                 ("PT", Dim::from(1)),
                 ("NM", hidden.clone()),
             ];
-            let head_rows = graph.input_for(shortlist.features, "out_rows", &feature_dims)?;
+            let head_rows = graph.input_for(features_entry, "out_rows", &feature_dims)?;
             let features = graph
                 .enqueue(
-                    shortlist.features,
+                    features_entry,
                     &feature_dims,
                     readout_features_rows::WorkflowArgs {
                         hidden: (&residual.reshape(&[&Dim::from(rows), &Dim::from(1), hidden])).into(),
@@ -3250,6 +3272,38 @@ impl<'r, 'a, G: GraphDraft + 'a> BlockPass<'r, 'a, G> {
                     },
                 )?
                 .value;
+            let fused_projection_rht = self
+                .model
+                .projection_input_basis
+                .and_then(|b| b.static_rht_mode())
+                .unwrap_or(0);
+            let rotated_features = match (
+                self.model
+                    .projection_input_basis
+                    .filter(|_| fused_projection_rht == 0),
+                entries.projection_rht,
+            ) {
+                (Some(basis), Some(rht_entry)) => {
+                    let (seed, layer, role) = basis.dense_fwht_args();
+                    Some(crate::operators::routed::graph::apply_rht_2d(
+                        graph,
+                        rht_entry,
+                        &features,
+                        &Dim::from(outputs),
+                        hidden,
+                        seed.into(),
+                        layer.into(),
+                        role,
+                    )?)
+                }
+                (None, None) => None,
+                _ => {
+                    return Err(
+                        "draft projection rht entries disagree with projection input basis".into(),
+                    );
+                }
+            };
+            let projection_features = rotated_features.as_ref().unwrap_or(&features);
             let shortlist_role = WeightRole {
                 scope: WeightScope::Draft,
                 kind: WeightKind::DraftOutput,
@@ -3277,8 +3331,9 @@ impl<'r, 'a, G: GraphDraft + 'a> BlockPass<'r, 'a, G> {
                 readout::ProjectionEntries::PreparedPacked(shortlist.coarse),
                 &shortlist_ports,
                 readout::ReadoutInput::PreparedFeatures {
-                    features: &features,
+                    features: projection_features,
                     canonical_rows: None,
+                    rht_mode: fused_projection_rht,
                 },
                 readout::ProjectionGeometry {
                     rows: Dim::from(outputs),
@@ -3327,8 +3382,9 @@ impl<'r, 'a, G: GraphDraft + 'a> BlockPass<'r, 'a, G> {
                 entries.head.borrowed(),
                 &projection,
                 readout::ReadoutInput::PreparedFeatures {
-                    features: &features,
+                    features: projection_features,
                     canonical_rows: Some(&token_rows),
+                    rht_mode: fused_projection_rht,
                 },
                 readout::ProjectionGeometry {
                     rows: Dim::from(outputs),
@@ -3359,7 +3415,77 @@ impl<'r, 'a, G: GraphDraft + 'a> BlockPass<'r, 'a, G> {
                 },
             )?;
             (head_rows, placed.tensor().clone())
+        } else if let Some(basis) = self
+            .model
+            .projection_input_basis
+            .filter(|b| b.static_rht_mode().is_none())
+        {
+            let features_entry = entries
+                .projection_features
+                .ok_or("draft rht readout missing readout_features_rows entry")?;
+            let rht_entry = entries
+                .projection_rht
+                .ok_or("draft rht readout missing block_fwht_256 entry")?;
+            let feature_dims = [
+                ("M", Dim::from(rows)),
+                ("O", Dim::from(outputs)),
+                ("D", hidden.clone()),
+                ("PT", Dim::from(1)),
+                ("NM", hidden.clone()),
+            ];
+            let head_rows = graph.input_for(features_entry, "out_rows", &feature_dims)?;
+            let features = graph
+                .enqueue(
+                    features_entry,
+                    &feature_dims,
+                    readout_features_rows::WorkflowArgs {
+                        hidden: (&residual.reshape(&[&Dim::from(rows), &Dim::from(1), hidden])).into(),
+                        norm: (&output_norm).into(),
+                        out_rows: head_rows.tensor().into(),
+                        epsilon: self.epsilon,
+                    },
+                )?
+                .value;
+            let (seed, layer, role) = basis.dense_fwht_args();
+            let feat_rot = crate::operators::routed::graph::apply_rht_2d(
+                graph,
+                rht_entry,
+                &features,
+                &Dim::from(outputs),
+                hidden,
+                seed.into(),
+                layer.into(),
+                role,
+            )?;
+            let logits = readout::project_readout(
+                graph,
+                entries.head.borrowed(),
+                &projection,
+                readout::ReadoutInput::PreparedFeatures {
+                    features: &feat_rot,
+                    canonical_rows: None,
+                    rht_mode: 0,
+                },
+                readout::ProjectionGeometry {
+                    rows: Dim::from(rows),
+                    projected: Dim::from(outputs),
+                    selected: Dim::from(0),
+                    vocabulary: vocabulary.clone(),
+                    hidden: hidden.clone(),
+                    columns: vocabulary.clone(),
+                },
+                self.softcap,
+                Some(entries.sample),
+                constants,
+            )?
+            .logits;
+            (head_rows, logits)
         } else {
+            let fused_projection_rht = self
+                .model
+                .projection_input_basis
+                .and_then(|b| b.static_rht_mode())
+                .unwrap_or(0);
             let mut dimensions = vec![
                 ("M", Dim::from(rows)),
                 ("O", Dim::from(outputs)),
@@ -3371,6 +3497,7 @@ impl<'r, 'a, G: GraphDraft + 'a> BlockPass<'r, 'a, G> {
             match &projection {
                 readout::ProjectionPorts::Packed { scale_extent, .. } => {
                     dimensions.push(("WS", scale_extent.clone()));
+                    dimensions.push(("RHT", Dim::from(fused_projection_rht)));
                 }
                 readout::ProjectionPorts::Progressive { depth, .. } => {
                     dimensions.push(("P", Dim::from(u64::from(depth.rest_planes()))));
@@ -3387,6 +3514,7 @@ impl<'r, 'a, G: GraphDraft + 'a> BlockPass<'r, 'a, G> {
                     form: InputForm::SINGLE,
                     out_rows: head_rows.tensor(),
                     epsilon: self.epsilon,
+                    rht_mode: fused_projection_rht,
                 },
                 readout::ProjectionGeometry {
                     rows: Dim::from(rows),
@@ -6646,6 +6774,7 @@ mod composition_tests {
                     ),
                     gate: SharedExpertGate::None,
                     output_norm: None,
+                    input_basis: None,
                 }),
             };
             Block {
@@ -6711,6 +6840,7 @@ mod composition_tests {
                     unpadded_vocabulary: None,
                     softcap: None,
                 },
+                input_basis: None,
             },
             head: None,
             vision: None,

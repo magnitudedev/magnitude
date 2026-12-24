@@ -77,6 +77,7 @@ struct ArrivedProjections4 {
         device const float *weights [[buffer(SEISMIC_BUFFER_WEIGHTS)]],                                           \
         device const ulong *expert_down [[buffer(SEISMIC_BUFFER_EXPERT_DOWN)]],                                   \
         device const ulong *tier_down [[buffer(SEISMIC_BUFFER_TIER_DOWN)]],                                       \
+        device const float *down_scale [[buffer(SEISMIC_BUFFER_DOWN_SCALE)]],                                     \
         SEISMIC_RESULT_0_PARAM(value_cells),                                                                      \
         constant ulong *seismic_words [[buffer(SEISMIC_BUFFER_WORDS)]],                                           \
         uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],                   \
@@ -87,12 +88,18 @@ struct ArrivedProjections4 {
     constexpr uint TILE = routed::down_tile<ROWS, LANES>();                                                       \
     constexpr uint REGION = routed::down_region<ROWS, LANES>();                                                   \
     constexpr uint H = uint(SEISMIC_DIM_H);                                                                       \
+    constexpr bool HAS_TRELLIS = packets::trellis_grid<packets::W0>::value != 0u;                                 \
     threadgroup float projected[uint(SEISMIC_DIM_K)][REGION];                                                     \
+    threadgroup uint trellis_lut[HAS_TRELLIS ? packets::TRELLIS_LUT_WORDS : 1u];                                  \
+    if constexpr (HAS_TRELLIS) {                                                                                  \
+        packets::stage_trellis_lut<packets::W0>(trellis_lut, tid, uint(SEISMIC_DIM_K) * 32u);                     \
+        threadgroup_barrier(mem_flags::mem_threadgroup);                                                          \
+    }                                                                                                             \
     const ulong m = group.y;                                                                                      \
     const uint first = group.x * TILE;                                                                            \
     const element::Out<ELEMENT_OF(SEISMIC_RESULT_0)> value(value_cells);                                          \
-    routed::down_project<ROWS, LANES>(product, routes, sources, expert_down, tier_down, m, first, sg, lane,       \
-        projected[sg], seismic_words);                                                                            \
+    routed::down_project<ROWS, LANES>(product, routes, sources, expert_down, tier_down, down_scale, m, first, sg, \
+        lane, projected[sg], seismic_words, trellis_lut);                                                         \
     threadgroup_barrier(mem_flags::mem_threadgroup);                                                              \
     const uint c = tid * 4u;                                                                                      \
     if (c >= TILE)                                                                                                \
@@ -130,12 +137,13 @@ struct ArrivedProjections4 {
     constexpr uint GROUP_TILE = SG_COUNT * TILE;                                                                  \
     constexpr uint H = uint(SEISMIC_DIM_H);                                                                       \
     constexpr uint QUADS = (GROUP_TILE + 3u) / 4u;                                                                \
-    threadgroup routed::GatheredSummedShared<LANES, ONE, MATRIX> tg;                                              \
+    constexpr bool HAS_TRELLIS = !(MATRIX) && (packets::trellis_grid<packets::W0>::value != 0u);                  \
+    threadgroup routed::GatheredSummedShared<LANES, ONE, MATRIX, HAS_TRELLIS> tg;                                 \
     threadgroup uint last;                                                                                        \
     const uint first = group.x * GROUP_TILE;                                                                      \
     const element::Out<ELEMENT_OF(SEISMIC_RESULT_0)> value(value_cells);                                          \
-    routed::down_project_gathered<ROWS, LANES, ONE, MATRIX>(product, worklist, expert_down, tier_down, group.x,   \
-        group.y, first, tid, sg, lane, tg, SHARED, published, seismic_words);                                     \
+    routed::down_project_gathered<ROWS, LANES, ONE, MATRIX, HAS_TRELLIS>(product, worklist, expert_down,          \
+        tier_down, down_scale, group.x, group.y, first, tid, sg, lane, tg, SHARED, published, seismic_words);                \
     if (!arrive::last(arrivals + group.x, worklist->count, &last, tid))                                           \
         return;                                                                                                   \
     for (uint item = tid; item < uint(SEISMIC_DIM_M) * QUADS; item += 32u * SG_COUNT) {                           \

@@ -245,9 +245,12 @@ impl<'a> QualificationView<'a> {
             qualify_head_readout(
                 charges,
                 binding.output_norm,
+                binding.activation,
                 binding.projection,
+                binding.projection_input_basis,
                 binding.shortlist,
                 &block.features,
+                block.projection_rht.as_ref(),
                 &block.logits,
                 block.shortlist.as_ref(),
                 form.form,
@@ -268,9 +271,12 @@ impl<'a> QualificationView<'a> {
 fn qualify_head_readout(
     charges: &seismic::Charges,
     output_norm_element: Element,
+    activation_element: Element,
     projection_binding: ReadoutHead,
+    projection_input_basis: Option<magnitude_family_contracts::InputBasis>,
     shortlist_binding: Option<Element>,
     features_kernel: &NativeKernel<readout_features_rows::Entry>,
+    projection_rht: Option<&NativeKernel<magnitude_kernels::block_fwht_256::Entry>>,
     logits_kernels: &ProjectionKernels,
     shortlist_kernels: Option<&ShortlistReadoutKernels>,
     form: crate::operators::InputForm,
@@ -302,6 +308,44 @@ fn qualify_head_readout(
         })
         .map_err(|error| qualification_dynamic("readout_features_rows", label, error))?
         .value;
+    let fused_rht = projection_input_basis
+        .and_then(|basis| basis.static_rht_mode())
+        .unwrap_or(0);
+    let rotated_features = match (
+        projection_input_basis.filter(|_| fused_rht == 0),
+        projection_rht,
+    ) {
+        (Some(basis), Some(rht_kernel)) => {
+            let (seed, layer, role) = basis.dense_fwht_args();
+            let mut rotated = semantic_zeros(
+                charges,
+                activation_element,
+                &[out_rows.extents()[0], hidden],
+                "block_fwht_256",
+                label,
+            )?;
+            rht_kernel
+                .call(charges, magnitude_kernels::block_fwht_256::Args {
+                    input: &projected_features,
+                    seed,
+                    layer,
+                    role,
+                    block_offset: 0,
+                    result: &mut rotated,
+                })
+                .map_err(|error| qualification_dynamic("block_fwht_256", label, error))?;
+            Some(rotated)
+        }
+        (None, None) => None,
+        _ => {
+            return Err(qualification_dynamic(
+                "head",
+                label,
+                "prepared head projection RHT kernel disagrees with the binding's input basis",
+            ));
+        }
+    };
+    let exact_features = rotated_features.as_ref().unwrap_or(&projected_features);
     let logits = match logits_kernels {
         ProjectionKernels::Qualified {
             packed,
@@ -353,15 +397,17 @@ fn qualify_head_readout(
                 label,
             )?;
             let no_scale = semantic_ones(charges, Element::f32(), &[0], "head", label)?;
+            let rht_tag = semantic_zeros(charges, Element::i32(), &[0, fused_rht], "head", label)?;
             let coarse_logits = shortlist
                 .coarse
                 .first()
                 .call(charges, readout_project_rows::Args {
-                    features: &projected_features,
+                    features: exact_features,
                     weight: &coarse_weight,
                     token_rows: &empty_rows,
                     weight_scale: &no_scale,
                     softcap: 0.0,
+                    rht: &rht_tag,
                 })
                 .map_err(|error| {
                     qualification_dynamic("readout_project_rows(shortlist coarse)", label, error)
@@ -416,14 +462,16 @@ fn qualify_head_readout(
                 "head",
                 label,
             )?;
+            let rht_tag = semantic_zeros(charges, Element::i32(), &[0, fused_rht], "head", label)?;
             let compact = kernel
                 .first()
                 .call(charges, readout_project_rows::Args {
-                    features: &projected_features,
+                    features: exact_features,
                     weight: &projection,
                     token_rows: &token_rows_3d,
                     weight_scale: &scale,
                     softcap: 0.0,
+                    rht: &rht_tag,
                 })
                 .map_err(|error| {
                     qualification_dynamic("readout_project_rows(shortlist refine)", label, error)
@@ -476,14 +524,16 @@ fn qualify_head_readout(
                 "head",
                 label,
             )?;
+            let rht_tag = semantic_zeros(charges, Element::i32(), &[0, fused_rht], "head", label)?;
             let logits = kernel
                 .first()
                 .call(charges, readout_project_rows::Args {
-                    features: &projected_features,
+                    features: exact_features,
                     weight: &projection,
                     token_rows: &token_rows,
                     weight_scale: &scale,
                     softcap: 0.0,
+                    rht: &rht_tag,
                 })
                 .map_err(|error| {
                     qualification_dynamic("readout_project_rows", label, error)
@@ -568,7 +618,7 @@ mod tests {
                     OW: coarse,
                     A: bf16,
                 }),
-                &[("WS", 0), ("I", 0)],
+                &[("WS", 0), ("I", 0), ("RHT", 0)],
             )),
             selection: prepare(&device, magnitude_kernels::draft_top_k::native_entry(), &[]),
             rows: prepare(
@@ -593,7 +643,7 @@ mod tests {
                 OW: bf16,
                 A: bf16,
             }),
-            &[("WS", 0), ("I", 1)],
+            &[("WS", 0), ("I", 1), ("RHT", 0)],
         )));
         let direct_logits = ProjectionKernels::PreparedPacked(every_row(prepare(
             &device,
@@ -601,7 +651,7 @@ mod tests {
                 OW: bf16,
                 A: bf16,
             }),
-            &[("WS", 0), ("I", 0)],
+            &[("WS", 0), ("I", 0), ("RHT", 0)],
         )));
 
         let out_rows = semantic_zeros(&charges, Element::i32(), &[1], "test", "out_rows").unwrap();
@@ -630,9 +680,12 @@ mod tests {
             qualify_head_readout(
                 &charges,
                 bf16,
+                bf16,
                 projection_binding,
+                None,
                 Some(coarse),
                 &features,
+                None,
                 &refine_logits,
                 Some(&shortlist),
                 form,
@@ -648,9 +701,12 @@ mod tests {
             qualify_head_readout(
                 &charges,
                 bf16,
+                bf16,
                 projection_binding,
                 None,
+                None,
                 &features,
+                None,
                 &direct_logits,
                 None,
                 form,
@@ -717,6 +773,7 @@ mod tests {
                     ("S", VOCABULARY),
                     ("I", 0),
                     ("WS", 0),
+                    ("RHT", 0),
                 ],
             )),
             selection: prepare(&device, magnitude_kernels::draft_top_k::native_entry(), &[]),
@@ -748,6 +805,7 @@ mod tests {
                 ("S", k),
                 ("I", 1),
                 ("WS", 0),
+                ("RHT", 0),
             ],
         )));
         let direct_logits = ProjectionKernels::PreparedPacked(every_row(prepare(
@@ -762,6 +820,7 @@ mod tests {
                 ("S", VOCABULARY),
                 ("I", 0),
                 ("WS", 0),
+                ("RHT", 0),
             ],
         )));
 
@@ -783,9 +842,12 @@ mod tests {
         qualify_head_readout(
             &charges,
             bf16,
+            bf16,
             projection_binding,
+            None,
             Some(coarse),
             &features_pt1,
+            None,
             &refine_logits,
             Some(&shortlist),
             form,
@@ -799,9 +861,12 @@ mod tests {
         qualify_head_readout(
             &charges,
             bf16,
+            bf16,
             projection_binding,
             None,
+            None,
             &features_pt1,
+            None,
             &direct_logits,
             None,
             form,
@@ -816,9 +881,12 @@ mod tests {
         let mismatch = qualify_head_readout(
             &charges,
             bf16,
+            bf16,
             projection_binding,
+            None,
             Some(coarse),
             &features_pt4,
+            None,
             &refine_logits,
             Some(&shortlist),
             form,

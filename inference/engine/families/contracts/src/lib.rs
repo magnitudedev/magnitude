@@ -29,7 +29,8 @@ pub use decoder::{
     GateFunction, GateGranularity, GateNormOrder, GateProjection, GatedDelta, GluCap, GluLimit,
     HeadNorm, HeadWeights, HistoryDomain, HistoryReads, HistoryRows, HistorySource,
     HyperConnectionExit, HyperConnectionInput, HyperConnectionMixing, HyperConnectionWeights,
-    HyperConnections, Indexer, IndexerInput, IndexerKeys, IndexerQuery, InputNorm, LatentExperts,
+    HyperConnections, Indexer, IndexerInput, IndexerKeys, IndexerQuery, InputBasis, InputNorm,
+    LatentExperts,
     LayerNorm, LogScale, LowRank, LowRankGatedSite, MediaRowAttention, MessageController,
     NGramConvolution, NGramGate, NGramHash, NGramInput, NGramMedia, Operator, OutputForm,
     OutputProjection, OutputRotary, PerLayerEntry, PerLayerInput, Pool, PoolNorm, PooledRows,
@@ -246,6 +247,20 @@ impl WeightDescriptor {
                     if matches!(activations, ScaledActivations::Mxfp8) {
                         return Err(DefinitionError::new(format!(
                             "scale tensor of {:?} cannot take MXFP8 activations",
+                            self.name
+                        )));
+                    }
+                }
+                ImportTransform::ScaleByRow { tensor } => {
+                    if tensor.is_empty() || *tensor == self.name {
+                        return Err(DefinitionError::new(format!(
+                            "row scale tensor of {:?} must name another stored tensor",
+                            self.name
+                        )));
+                    }
+                    if !matches!(shape.len(), 2 | 3) {
+                        return Err(DefinitionError::new(format!(
+                            "row scale tensor of {:?} requires a matrix or stack of matrices, not {shape:?}",
                             self.name
                         )));
                     }
@@ -475,13 +490,21 @@ pub enum ImportTransform {
     /// Multiply every matrix of a stack (the whole tensor when it is not a
     /// stack) by the matching element of the stored F32 tensor `tensor`,
     /// shaped `[1]` or `[stack]`. A container format's second-level scale
-    /// (NVFP4) stays a separate factor of the resident weight, so it is exact
-    /// for block encodings too. `activations` is how the weight's producer
-    /// calibrated its products' activations.
+    /// (NVFP4, Elastic `tscale`) stays a separate factor of the resident
+    /// weight, so it is exact for block encodings too. `activations` is how
+    /// the weight's producer calibrated its products' activations.
     ScaleByTensor {
         tensor: String,
         activations: ScaledActivations,
     },
+    /// Multiply each output row of a matrix (`[rows, columns]`) or each
+    /// matrix of a stack (`[stack, rows, columns]`) by the matching element
+    /// of the stored F16 tensor `tensor` (`<stem>.row_scale`), shaped
+    /// `[rows]` or `[stack, rows]` (GGUF on-disk `ne = [rows]` or
+    /// `[rows, stack]`). Applied strictly in the epilogue in F32 (fused with
+    /// any `ScaleByTensor` F32 scale at import time to avoid FP16 overflow or
+    /// underflow).
+    ScaleByRow { tensor: String },
     /// Read the stored matrix, or stack of matrices, (of single-value
     /// blocks) under the stored grid `tensor` of block scales: one scale of
     /// `codes` per `tile` (`[rows, columns]`, [`Self::tiles`]) of each
@@ -551,6 +574,14 @@ impl ImportTransform {
         weight
             .strip_suffix(".weight")
             .map(|stem| format!("{stem}.scale"))
+    }
+
+    /// The stored companion per-row scale of weight `<stem>.weight`:
+    /// `<stem>.row_scale` (`ScaleByRow`'s tensor).
+    pub fn companion_row_scale(weight: &str) -> Option<String> {
+        weight
+            .strip_suffix(".weight")
+            .map(|stem| format!("{stem}.row_scale"))
     }
 
     /// The stored grid of block scales (`ScaleBlocks`) a weight `weight` of
@@ -800,6 +831,9 @@ impl std::hash::Hash for ImportTransform {
             } => {
                 tensor.hash(state);
                 activations.hash(state);
+            }
+            Self::ScaleByRow { tensor } => {
+                tensor.hash(state);
             }
             Self::ScaleBlocks {
                 tensor,
@@ -1710,6 +1744,7 @@ mod tests {
                     softcap: None,
                     unpadded_vocabulary: None,
                 },
+                input_basis: None,
             },
             head: None,
             vision: None,
@@ -3305,6 +3340,7 @@ mod tests {
                     softcap: Some(30.0),
                     unpadded_vocabulary: Some(UNPADDED),
                 },
+                input_basis: None,
             },
             head: None,
             vision: None,

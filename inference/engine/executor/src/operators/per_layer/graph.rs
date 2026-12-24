@@ -207,11 +207,16 @@ pub(crate) fn per_layer_entry<'a, G: GraphDraft + 'a>(
             .map(|extent| graph.port(Element::f32(), std::slice::from_ref(extent)))
             .transpose()
     };
-    let projection_scale = operand(&projection.scale)?;
+    let projection_scale_dim = match projection.scale.as_deref() {
+        Some([extent]) => Some(extent.clone()),
+        Some(other) => return Err(format!("per-layer projection scale expects 1D shape, got {other:?}").into()),
+        None => None,
+    };
+    let projection_scale = operand(&projection_scale_dim)?;
     let projection_bound = operand(&projection.bound)?;
     let none = || Dim::from(0);
     let (scale_extent, bound_extent) =
-        (projection.scale.clone().unwrap_or_else(none), projection.bound.clone().unwrap_or_else(none));
+        (projection_scale_dim.unwrap_or_else(none), projection.bound.clone().unwrap_or_else(none));
     let projection = graph.weight_port(projection.resident, &projection.shape)?;
     let norm = graph.weight_port(norm.resident, &norm.shape)?;
     let absent = graph.port(Element::f32(), &[0])?;

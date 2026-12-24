@@ -177,12 +177,12 @@ pub(crate) fn prediction_head(
             block_ratio,
         )?;
     }
-    let feed_forward = {
-        let mut weight = |name: &str, shape: &[u64]| -> Result<WeightDescriptor, Error> {
-            Ok(tensors.bind(&format!("{prefix}{name}"), shape)?)
-        };
-        geometry.feed_forward(&mut weight, geometry.intermediate)?
-    };
+    let feed_forward = geometry.feed_forward(
+        tensors,
+        prefix,
+        decoder.blocks.len() as u32,
+        geometry.intermediate,
+    )?;
     match &feed_forward {
         Operator::RoutedFfn(ffn) => {
             let target_feed_forward = decoder

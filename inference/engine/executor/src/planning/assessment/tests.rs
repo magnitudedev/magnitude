@@ -513,6 +513,7 @@ fn checked_head_family_includes_chained_and_shaped_classes() {
             down: descriptor("shared_down", &[hidden, 64]),
             gate: SharedExpertGate::Sigmoid(descriptor("shared_router", &[hidden])),
             output_norm: None,
+            input_basis: None,
         }),
     };
     for weight in [

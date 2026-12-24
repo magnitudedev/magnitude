@@ -56,6 +56,7 @@
 
 #include "../core/activation.h"
 #include "../core/functions.h"
+#include "../core/rht.h"
 #include "join.h"
 #include <seismic/forms.h>
 #include <seismic/activation.h>
@@ -114,6 +115,7 @@ struct Weights {
         return located{ref.row, geom};
     }
     typename W::packet packet(uint n, uint p) const { return matrix.packet(locate(n), p); }
+    typename W::packet packet_simd(uint n, uint p, uint sub) const { return matrix.packet_simd(locate(n), p, sub); }
     // Row n's coefficient run positioned at packet p, and the packet a run
     // is positioned at (`packets::Block`).
     typename packets::Block<W>::state run(uint n, uint p) const { return matrix.run(locate(n), p); }
@@ -131,6 +133,9 @@ struct Weights {
     // (`packets::Matrix::after`).
     static located after(located at, uint r) { return packets::Matrix<W>::after(at, r); }
     typename W::packet packet(thread const located &at, uint p) const { return matrix.packet(at, p); }
+    typename W::packet packet_simd(thread const located &at, uint p, uint sub) const {
+        return matrix.packet_simd(at, p, sub);
+    }
     typename packets::Block<W>::state run(thread const located &at, uint p) const { return matrix.run(at, p); }
     typename W::packet packet(thread const located &at, uint p,
         thread typename packets::Block<W>::state &state) const {
@@ -140,6 +145,7 @@ struct Weights {
     // row n's code plane, and the same in the plane of high code bits.
     uint codes_at(uint n, uint bytes, uint unit) const { return matrix.codes_at(locate(n), bytes, unit); }
     uint high_at(uint n, uint bytes, uint unit) const { return matrix.high_at(locate(n), bytes, unit); }
+    uint scales_at(uint n) const { return matrix.scales_at(locate(n)); }
 };
 
 #include "stage.h"
@@ -401,65 +407,127 @@ inline auto row_of(Out out, uint m) -> decltype(row_of(out, m, 0)) {
     return row_of(out, m, 0);
 }
 
-// A weight's second-level scale (NVFP4 `.scale`, per tensor or per expert)
-// on the F32 accumulator, before the wrapped epilogue: `first` scales the
-// projection (a paired epilogue's gate stream), `second` a paired
-// epilogue's up stream. Entries wrap their epilogue only when a scale port
-// is present (its static extent is 1), so an unscaled entry compiles as
-// before.
-template <typename Out>
+// Scale reference for a weight's second-level scale (`.scale` and/or `.row_scale`):
+// `PER_ROW == false` carries one F32 scalar per tensor/expert; `PER_ROW == true`
+// carries a device F32 row-scale slice `[N]` (already fused with any `.scale` at
+// load time) indexed by output column `n`. `Unscaled` is the zero-cost identity.
+struct Unscaled {
+    inline float at(uint) const { return 1.0f; }
+    inline float apply(uint, float v) const { return v; }
+};
+
+template <bool PER_ROW>
+struct ScaleRef;
+
+template <>
+struct ScaleRef<false> {
+    float value;
+    inline float at(uint) const { return value; }
+    inline float apply(uint, float v) const { return v * value; }
+    inline void at8(uint, thread float4 &even, thread float4 &odd) const {
+        even = float4(value);
+        odd = float4(value);
+    }
+};
+
+template <>
+struct ScaleRef<true> {
+    device const float *ptr;
+    ulong stride;
+    inline float at(uint n) const { return ptr[ulong(n) * stride]; }
+    inline float apply(uint n, float v) const { return v * ptr[ulong(n) * stride]; }
+    inline void at8(uint n, thread float4 &even, thread float4 &odd) const {
+        if (stride == 1ul) {
+            const float4 lo = float4(*reinterpret_cast<device const packed_float4 *>(ptr + n));
+            const float4 hi = float4(*reinterpret_cast<device const packed_float4 *>(ptr + n + 4u));
+            even = float4(lo.x, lo.z, hi.x, hi.z);
+            odd = float4(lo.y, lo.w, hi.y, hi.w);
+        } else {
+            even = float4(ptr[ulong(n) * stride], ptr[ulong(n + 2u) * stride],
+                          ptr[ulong(n + 4u) * stride], ptr[ulong(n + 6u) * stride]);
+            odd = float4(ptr[ulong(n + 1u) * stride], ptr[ulong(n + 3u) * stride],
+                         ptr[ulong(n + 5u) * stride], ptr[ulong(n + 7u) * stride]);
+        }
+    }
+};
+
+// A weight's second-level scale (`.scale` and/or `.row_scale`) on the F32
+// accumulator, before the wrapped epilogue: `first` scales the projection (a
+// paired epilogue's gate stream), `second` a paired epilogue's up stream.
+// Entries wrap their epilogue only when a scale port is present, so an unscaled
+// entry compiles as before.
+template <typename Out, bool FIRST_ROW = false, bool SECOND_ROW = false>
 struct Scaled {
     Out out;
-    float first, second;
-    void store(uint m, uint n, float value) const { out.store(m, n, value * first); }
-    void store2(uint m, uint n, float a, float b) const { out.store2(m, n, a * first, b * first); }
-    void store_pair(uint m, uint n, float gate, float up) const { out.store_pair(m, n, gate * first, up * second); }
+    ScaleRef<FIRST_ROW> first;
+    ScaleRef<SECOND_ROW> second;
+    void store(uint m, uint n, float value) const { out.store(m, n, value * first.at(n)); }
+    void store2(uint m, uint n, float a, float b) const { out.store2(m, n, a * first.at(n), b * first.at(n + 1u)); }
+    void store_pair(uint m, uint n, float gate, float up) const {
+        out.store_pair(m, n, gate * first.at(n), up * second.at(n));
+    }
     // The wrapped epilogue's resolved row m, scaled alike.
     template <typename Inner>
     struct Row {
         Inner row;
-        float first;
-        void store(uint n, float value) const { row.store(n, value * first); }
-        void store8(uint n, float4 even, float4 odd) const { row.store8(n, even * first, odd * first); }
+        ScaleRef<FIRST_ROW> first;
+        void store(uint n, float value) const { row.store(n, value * first.at(n)); }
+        void store8(uint n, float4 even, float4 odd) const {
+            float4 se, so;
+            first.at8(n, se, so);
+            row.store8(n, even * se, odd * so);
+        }
     };
     template <typename Inner>
-    static Row<Inner> make_row(Inner row, float first) { return Row<Inner>{row, first}; }
+    static Row<Inner> make_row(Inner row, ScaleRef<FIRST_ROW> first) { return Row<Inner>{row, first}; }
     auto row(uint m) const { return make_row(row_of(out, m), first); }
 };
 
-template <typename Out>
-struct EpilogueRound<Scaled<Out>> {
+template <typename Out, bool FIRST_ROW, bool SECOND_ROW>
+struct EpilogueRound<Scaled<Out, FIRST_ROW, SECOND_ROW>> {
     static constant constexpr bool CONDITIONAL = EpilogueRound<Out>::CONDITIONAL;
-    static bool is_unrounded(thread const Scaled<Out> &s) { return EpilogueRound<Out>::is_unrounded(s.out); }
-    template <typename Inner>
-    static Scaled<Inner> rewrap(Inner inner, thread const Scaled<Out> &s) {
-        return Scaled<Inner>{inner, s.first, s.second};
+    static bool is_unrounded(thread const Scaled<Out, FIRST_ROW, SECOND_ROW> &s) {
+        return EpilogueRound<Out>::is_unrounded(s.out);
     }
-    static auto static_rounded(thread const Scaled<Out> &s) {
+    template <typename Inner>
+    static Scaled<Inner, FIRST_ROW, SECOND_ROW> rewrap(Inner inner,
+        thread const Scaled<Out, FIRST_ROW, SECOND_ROW> &s) {
+        return Scaled<Inner, FIRST_ROW, SECOND_ROW>{inner, s.first, s.second};
+    }
+    static auto static_rounded(thread const Scaled<Out, FIRST_ROW, SECOND_ROW> &s) {
         return rewrap(EpilogueRound<Out>::static_rounded(s.out), s);
     }
-    static auto unrounded(thread const Scaled<Out> &s) {
+    static auto unrounded(thread const Scaled<Out, FIRST_ROW, SECOND_ROW> &s) {
         return rewrap(EpilogueRound<Out>::unrounded(s.out), s);
     }
 };
 
 // The epilogue of a projection with scale ports of static extents: the
 // epilogue itself when every extent is 0 (no scale, no load), else wrapped.
-template <bool SCALED>
+template <bool SCALED, bool FIRST_ROW = false, bool SECOND_ROW = false>
 struct scaling;
-template <>
-struct scaling<false> {
+template <bool FIRST_ROW, bool SECOND_ROW>
+struct scaling<false, FIRST_ROW, SECOND_ROW> {
     template <typename Out>
     using type = Out;
     template <typename Out>
     static Out wrap(thread const Out &out, float, float) { return out; }
+    template <typename Out>
+    static Out wrap(thread const Out &out, ScaleRef<FIRST_ROW>, ScaleRef<SECOND_ROW>) { return out; }
 };
-template <>
-struct scaling<true> {
+template <bool FIRST_ROW, bool SECOND_ROW>
+struct scaling<true, FIRST_ROW, SECOND_ROW> {
     template <typename Out>
-    using type = Scaled<Out>;
+    using type = Scaled<Out, FIRST_ROW, SECOND_ROW>;
     template <typename Out>
-    static Scaled<Out> wrap(thread const Out &out, float first, float second) { return Scaled<Out>{out, first, second}; }
+    static Scaled<Out, false, false> wrap(thread const Out &out, float first, float second) {
+        return Scaled<Out, false, false>{out, ScaleRef<false>{first}, ScaleRef<false>{second}};
+    }
+    template <typename Out>
+    static Scaled<Out, FIRST_ROW, SECOND_ROW> wrap(thread const Out &out, ScaleRef<FIRST_ROW> first,
+        ScaleRef<SECOND_ROW> second) {
+        return Scaled<Out, FIRST_ROW, SECOND_ROW>{out, first, second};
+    }
 };
 
 // A scale port's value at `index` along its expert axis (0 for a
@@ -467,6 +535,28 @@ struct scaling<true> {
 // (static `extent` 0: the port is never read).
 inline float scale_factor(device const float *scale, ulong extent, ulong stride, ulong index) {
     return extent == 0 ? 1.0f : scale[index * stride];
+}
+
+// A 2D routed scale port `[S, R]` at expert `index`: per-row slice when
+// `PER_ROW` (`R > 1`), else per-expert scalar (or 1 when `extent == 0`).
+template <bool PER_ROW>
+inline ScaleRef<PER_ROW> scale_ref(device const float *scale, ulong extent, ulong stride0, ulong index, ulong stride1) {
+    if constexpr (PER_ROW) {
+        return ScaleRef<true>{scale + index * stride0, stride1};
+    } else {
+        return ScaleRef<false>{extent == 0 ? 1.0f : scale[index * stride0]};
+    }
+}
+
+// A 1D dense scale port `[WS]` starting at row `first`: per-row slice when
+// `PER_ROW` (`WS > 1`), else per-tensor scalar (or 1 when `extent == 0`).
+template <bool PER_ROW>
+inline ScaleRef<PER_ROW> dense_scale_ref(device const float *scale, ulong extent, ulong stride0, ulong first = 0ul) {
+    if constexpr (PER_ROW) {
+        return ScaleRef<true>{scale + first * stride0, stride0};
+    } else {
+        return ScaleRef<false>{extent == 0 ? 1.0f : scale[0]};
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -525,6 +615,28 @@ inline void device_normalize_with(thread const In &in, uint m, uint group, float
     device typename A::storage *row = reinterpret_cast<device typename A::storage *>(x) + ulong(m) * columns;
     uint first = group * in.width();
     bool vector = (columns & 7u) == 0 && (first & 7u) == 0;
+    constexpr uint RHT_MODE = rht_mode_of<In>::value;
+    if constexpr (RHT_MODE != 0u) {
+        const uint sg = thread_index >> 5u;
+        const uint lane = thread_index & 31u;
+        constexpr uint WARPS = THREADS >> 5u;
+        for (uint blk = sg * 256u; blk < in.width(); blk += WARPS * 256u) {
+            const uint i = blk + lane * 8u;
+            float4 even, odd;
+            in.load8(m, first + i, inverse, even, odd);
+            float v[8] = {even.x, odd.x, even.y, odd.y, even.z, odd.z, even.w, odd.w};
+            rht::fwht_256_simdgroup_mode<RHT_MODE>(v, lane);
+            const float4 re = float4(A::round(v[0]), A::round(v[2]), A::round(v[4]), A::round(v[6]));
+            const float4 ro = float4(A::round(v[1]), A::round(v[3]), A::round(v[5]), A::round(v[7]));
+            if (vector && i + 8u <= in.width()) {
+                Order::store8(x, columns, m, first + i, A::pack8(re, ro));
+            } else {
+                for (uint j = 0; j < 8u && i + j < in.width(); ++j)
+                    row[first + i + j] = A::store(v[j]);
+            }
+        }
+        return;
+    }
     for (uint i = 8u * thread_index; i < in.width(); i += 8u * THREADS) {
         float4 even, odd;
         in.load8(m, first + i, inverse, even, odd);
@@ -554,6 +666,62 @@ inline float device_normalize(thread const In &in, uint item, device uchar *x, u
     threadgroup float *partials, uint thread_index) {
     return device_normalize<THREADS, RowOrder<typename In::activation>>(in, item, x, columns, partials,
         thread_index);
+}
+
+// Single-pass dual normalization for mixed-RHT segmented projections: computes
+// the norm inverse once, writes the unrotated rounded-A row to `unrotated`, and
+// writes the static-RHT rotated rounded-A row to `rotated` in `Order`.
+template <uint THREADS, typename Order, uint RHT_MODE, typename In>
+inline void device_normalize_dual_with(thread const In &in, uint m, uint group, float inverse,
+    device uchar *rotated, device uchar *unrotated, uint columns, uint thread_index) {
+    static_assert(RHT_MODE == 1u || RHT_MODE == 2u, "device_normalize_dual requires active static RHT mode");
+    typedef typename In::activation A;
+    device typename A::storage *rot_row = reinterpret_cast<device typename A::storage *>(rotated) + ulong(m) * columns;
+    device typename A::storage *unrot_row = reinterpret_cast<device typename A::storage *>(unrotated) + ulong(m) * columns;
+    const uint first = group * in.width();
+    const bool vector = (columns & 7u) == 0 && (first & 7u) == 0;
+    const uint sg = thread_index >> 5u;
+    const uint lane = thread_index & 31u;
+    constexpr uint WARPS = THREADS >> 5u;
+    for (uint blk = sg * 256u; blk < in.width(); blk += WARPS * 256u) {
+        const uint i = blk + lane * 8u;
+        float4 even, odd;
+        in.load8(m, first + i, inverse, even, odd);
+        if (vector && i + 8u <= in.width()) {
+            Order::store8(unrotated, columns, m, first + i, A::pack8(even, odd));
+        } else {
+            for (uint j = 0; j < 8u && i + j < in.width(); ++j)
+                unrot_row[first + i + j] = A::store((j & 1u) ? odd[j >> 1] : even[j >> 1]);
+        }
+        float v[8] = {even.x, odd.x, even.y, odd.y, even.z, odd.z, even.w, odd.w};
+        rht::fwht_256_simdgroup_mode<RHT_MODE>(v, lane);
+        const float4 re = float4(A::round(v[0]), A::round(v[2]), A::round(v[4]), A::round(v[6]));
+        const float4 ro = float4(A::round(v[1]), A::round(v[3]), A::round(v[5]), A::round(v[7]));
+        if (vector && i + 8u <= in.width()) {
+            Order::store8(rotated, columns, m, first + i, A::pack8(re, ro));
+        } else {
+            for (uint j = 0; j < 8u && i + j < in.width(); ++j)
+                rot_row[first + i + j] = A::store(v[j]);
+        }
+    }
+}
+
+template <uint THREADS, typename Order, uint RHT_MODE, typename In>
+inline float device_normalize_dual(thread const In &in, uint item, device uchar *rotated, device uchar *unrotated,
+    uint columns, threadgroup float *partials, uint thread_index) {
+    static_assert(THREADS % 32 == 0 && THREADS <= 1024, "a normalizing threadgroup is whole simdgroups");
+    const uint m = item / in.groups(), group = item % in.groups();
+    const float inverse = normalization_inverse<THREADS>(in, m, group, partials, thread_index);
+    device_normalize_dual_with<THREADS, Order, RHT_MODE>(in, m, group, inverse, rotated, unrotated, columns,
+        thread_index);
+    return inverse;
+}
+
+template <uint THREADS, uint RHT_MODE, typename In>
+inline float device_normalize_dual(thread const In &in, uint item, device uchar *rotated, device uchar *unrotated,
+    uint columns, threadgroup float *partials, uint thread_index) {
+    return device_normalize_dual<THREADS, RowOrder<typename In::activation>, RHT_MODE>(
+        in, item, rotated, unrotated, columns, partials, thread_index);
 }
 
 // ---------------------------------------------------------------------------
@@ -844,6 +1012,17 @@ struct early<Mix<N>> {
     static values load(thread const Mix<N> &out, uint m, uint n) { return out.load_early(m, n); }
     static void store(thread const Mix<N> &out, uint m, uint n, float value, thread const values &e) {
         out.store(m, n, value, e);
+    }
+};
+template <typename N, bool FIRST_ROW, bool SECOND_ROW>
+struct early<Scaled<Mix<N>, FIRST_ROW, SECOND_ROW>> {
+    typedef typename Mix<N>::early values;
+    static values load(thread const Scaled<Mix<N>, FIRST_ROW, SECOND_ROW> &out, uint m, uint n) {
+        return out.out.load_early(m, n);
+    }
+    static void store(thread const Scaled<Mix<N>, FIRST_ROW, SECOND_ROW> &out, uint m, uint n, float value,
+        thread const values &e) {
+        out.out.store(m, n, value * out.first.at(n), e);
     }
 };
 
@@ -1630,7 +1809,7 @@ struct gemm_coalesce<gemm_store<Store<A>>> {
     static uint tile_cols(thread const gemm_store<Store<A>> &f) {
         return f.first < f.rows ? (f.rows - f.first) : 0u;
     }
-    static ushort encode(thread const gemm_store<Store<A>> &, float value, float) {
+    static ushort encode(thread const gemm_store<Store<A>> &, uint, float value, float) {
         return as_type<ushort>(A::store(value));
     }
     static void flush8(thread const gemm_store<Store<A>> &f, uint m, uint c, uint valid_cols,
@@ -1650,7 +1829,7 @@ struct gemm_coalesce<gemm_store<Activated<A>>> {
     static uint tile_cols(thread const gemm_store<Activated<A>> &f) {
         return f.first < f.rows ? (f.rows - f.first) : 0u;
     }
-    static ushort encode(thread const gemm_store<Activated<A>> &f, float value, float) {
+    static ushort encode(thread const gemm_store<Activated<A>> &f, uint, float value, float) {
         return as_type<ushort>(A::store(f.out.eval(value)));
     }
     static void flush8(thread const gemm_store<Activated<A>> &f, uint m, uint c, uint valid_cols,
@@ -1660,21 +1839,28 @@ struct gemm_coalesce<gemm_store<Activated<A>>> {
     }
 };
 
-template <typename Inner>
-struct gemm_coalesce<gemm_store<Scaled<Inner>>> {
+template <typename Inner, bool FIRST_ROW, bool SECOND_ROW>
+struct gemm_coalesce<gemm_store<Scaled<Inner, FIRST_ROW, SECOND_ROW>>> {
     typedef gemm_coalesce<gemm_store<Inner>> base_t;
     static constant constexpr bool enabled = base_t::enabled;
-    static gemm_store<Inner> unwrap(thread const gemm_store<Scaled<Inner>> &f) {
+    static gemm_store<Inner> unwrap(thread const gemm_store<Scaled<Inner, FIRST_ROW, SECOND_ROW>> &f) {
         return gemm_store<Inner>{f.out.out, f.m0, f.m_rows, f.first, f.rows};
     }
-    static bool contiguous(thread const gemm_store<Scaled<Inner>> &f) { return base_t::contiguous(unwrap(f)); }
-    static uint tile_rows(thread const gemm_store<Scaled<Inner>> &f) { return base_t::tile_rows(unwrap(f)); }
-    static uint tile_cols(thread const gemm_store<Scaled<Inner>> &f) { return base_t::tile_cols(unwrap(f)); }
-    static ushort encode(thread const gemm_store<Scaled<Inner>> &f, float value, float second) {
-        return base_t::encode(unwrap(f), value * f.out.first, second);
+    static bool contiguous(thread const gemm_store<Scaled<Inner, FIRST_ROW, SECOND_ROW>> &f) {
+        return base_t::contiguous(unwrap(f));
     }
-    static void flush8(thread const gemm_store<Scaled<Inner>> &f, uint m, uint c, uint valid_cols,
-        threadgroup const ushort *slm_row) {
+    static uint tile_rows(thread const gemm_store<Scaled<Inner, FIRST_ROW, SECOND_ROW>> &f) {
+        return base_t::tile_rows(unwrap(f));
+    }
+    static uint tile_cols(thread const gemm_store<Scaled<Inner, FIRST_ROW, SECOND_ROW>> &f) {
+        return base_t::tile_cols(unwrap(f));
+    }
+    static ushort encode(thread const gemm_store<Scaled<Inner, FIRST_ROW, SECOND_ROW>> &f, uint c, float value,
+        float second) {
+        return base_t::encode(unwrap(f), c, value * f.out.first.at(f.first + c), second);
+    }
+    static void flush8(thread const gemm_store<Scaled<Inner, FIRST_ROW, SECOND_ROW>> &f, uint m, uint c,
+        uint valid_cols, threadgroup const ushort *slm_row) {
         base_t::flush8(unwrap(f), m, c, valid_cols, slm_row);
     }
 };
@@ -1689,7 +1875,7 @@ struct gemm_coalesce<gemm_store_pair<Glu<A>>> {
     static uint tile_cols(thread const gemm_store_pair<Glu<A>> &f) {
         return f.first < f.rows ? (f.rows - f.first) : 0u;
     }
-    static ushort encode(thread const gemm_store_pair<Glu<A>> &f, float gate, float up) {
+    static ushort encode(thread const gemm_store_pair<Glu<A>> &f, uint, float gate, float up) {
         return as_type<ushort>(A::store(f.out.eval(gate, up)));
     }
     static void flush8(thread const gemm_store_pair<Glu<A>> &f, uint m, uint c, uint valid_cols,
@@ -1709,7 +1895,7 @@ struct gemm_coalesce<gemm_store_pair<SiluMul<A>>> {
     static uint tile_cols(thread const gemm_store_pair<SiluMul<A>> &f) {
         return f.first < f.rows ? (f.rows - f.first) : 0u;
     }
-    static ushort encode(thread const gemm_store_pair<SiluMul<A>> &f, float gate, float up) {
+    static ushort encode(thread const gemm_store_pair<SiluMul<A>> &f, uint, float gate, float up) {
         return as_type<ushort>(A::store(f.out.eval(gate, up)));
     }
     static void flush8(thread const gemm_store_pair<SiluMul<A>> &f, uint m, uint c, uint valid_cols,
@@ -1719,21 +1905,28 @@ struct gemm_coalesce<gemm_store_pair<SiluMul<A>>> {
     }
 };
 
-template <typename Inner>
-struct gemm_coalesce<gemm_store_pair<Scaled<Inner>>> {
+template <typename Inner, bool FIRST_ROW, bool SECOND_ROW>
+struct gemm_coalesce<gemm_store_pair<Scaled<Inner, FIRST_ROW, SECOND_ROW>>> {
     typedef gemm_coalesce<gemm_store_pair<Inner>> base_t;
     static constant constexpr bool enabled = base_t::enabled;
-    static gemm_store_pair<Inner> unwrap(thread const gemm_store_pair<Scaled<Inner>> &f) {
+    static gemm_store_pair<Inner> unwrap(thread const gemm_store_pair<Scaled<Inner, FIRST_ROW, SECOND_ROW>> &f) {
         return gemm_store_pair<Inner>{f.out.out, f.m0, f.m_rows, f.first, f.rows};
     }
-    static bool contiguous(thread const gemm_store_pair<Scaled<Inner>> &f) { return base_t::contiguous(unwrap(f)); }
-    static uint tile_rows(thread const gemm_store_pair<Scaled<Inner>> &f) { return base_t::tile_rows(unwrap(f)); }
-    static uint tile_cols(thread const gemm_store_pair<Scaled<Inner>> &f) { return base_t::tile_cols(unwrap(f)); }
-    static ushort encode(thread const gemm_store_pair<Scaled<Inner>> &f, float gate, float up) {
-        return base_t::encode(unwrap(f), gate * f.out.first, up * f.out.second);
+    static bool contiguous(thread const gemm_store_pair<Scaled<Inner, FIRST_ROW, SECOND_ROW>> &f) {
+        return base_t::contiguous(unwrap(f));
     }
-    static void flush8(thread const gemm_store_pair<Scaled<Inner>> &f, uint m, uint c, uint valid_cols,
-        threadgroup const ushort *slm_row) {
+    static uint tile_rows(thread const gemm_store_pair<Scaled<Inner, FIRST_ROW, SECOND_ROW>> &f) {
+        return base_t::tile_rows(unwrap(f));
+    }
+    static uint tile_cols(thread const gemm_store_pair<Scaled<Inner, FIRST_ROW, SECOND_ROW>> &f) {
+        return base_t::tile_cols(unwrap(f));
+    }
+    static ushort encode(thread const gemm_store_pair<Scaled<Inner, FIRST_ROW, SECOND_ROW>> &f, uint c, float gate,
+        float up) {
+        return base_t::encode(unwrap(f), c, gate * f.out.first.at(f.first + c), up * f.out.second.at(f.first + c));
+    }
+    static void flush8(thread const gemm_store_pair<Scaled<Inner, FIRST_ROW, SECOND_ROW>> &f, uint m, uint c,
+        uint valid_cols, threadgroup const ushort *slm_row) {
         base_t::flush8(unwrap(f), m, c, valid_cols, slm_row);
     }
 };
@@ -1814,7 +2007,7 @@ struct gemm_tensor {
                             const uint c = idx % half_n;
                             if (c < valid_cols)
                                 slm_out[r * half_n + c] = gemm_coalesce<F>::encode(
-                                    f, fslm[r * TN + c], fslm[r * TN + half_n + c]);
+                                    f, c, fslm[r * TN + c], fslm[r * TN + half_n + c]);
                         }
                         threadgroup_barrier(mem_flags::mem_threadgroup);
                         const uint total_chunks = pass_rows * col_chunks;
@@ -1875,7 +2068,7 @@ struct gemm_tensor {
                             const uint c = uint(index[0]);
                             if (r >= row_lo && r < row_hi && c < valid_cols)
                                 slm[(r - row_lo) * columns + c] =
-                                    gemm_coalesce<F>::encode(f, acc[i], 0.0f);
+                                    gemm_coalesce<F>::encode(f, c, acc[i], 0.0f);
                         }
                     }
                     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -5043,7 +5236,12 @@ inline void int8_coefficients(thread const Weights<W> &w, thread const int8_scra
     }
 }
 
-template <typename W, bool DENSE = packets::dense_weight<W>::value>
+template <typename W, bool DENSE = packets::dense_weight<W>::value, typename = void>
+struct is_trellis_int8 : metal::false_type {};
+template <typename W>
+struct is_trellis_int8<W, false, metal::enable_if_t<packets::int8<W>::trellis>> : metal::true_type {};
+
+template <typename W, bool DENSE = packets::dense_weight<W>::value, bool TRELLIS = is_trellis_int8<W>::value>
 struct int8_weight_reader {
     uint codes[4], high[4];
     uint block_step, high_step;
@@ -5074,7 +5272,34 @@ struct int8_weight_reader {
 };
 
 template <typename W>
-struct int8_weight_reader<W, true> {
+struct int8_weight_reader<W, false, true> {
+    uint codes[4], scales[4];
+    uint block_step, chunk;
+
+    int8_weight_reader(thread const Weights<W> &w, thread const int8_scratch &, uint tile_n, uint, uint,
+        int8_lane at) {
+        const uint n0 = tile_n * 32u;
+        PROJECTION_UNROLL
+        for (uint q = 0; q < 4; ++q) {
+            codes[q] = w.codes_at(n0 + at.r + 8u * q, packets::int8<W>::block_bytes, 0u);
+            scales[q] = w.scales_at(n0 + at.r + 8u * q);
+        }
+        block_step = packets::int8<W>::block_bytes * w.tile();
+        chunk = at.c / 4u;
+    }
+
+    inline void load_pair(thread const Weights<W> &w, uint g, uint i, thread char4 (&first)[2],
+        thread char4 (&second)[2]) const {
+        PROJECTION_UNROLL
+        for (uint h = 0; h < 2; ++h) {
+            packets::int8<W>::slot_trellis(w.matrix.base, codes[2u * i + h], scales[2u * i + h], block_step, g, chunk,
+                first[h], second[h]);
+        }
+    }
+};
+
+template <typename W>
+struct int8_weight_reader<W, true, false> {
     device const uint4 *dense_codes;
 
     int8_weight_reader(thread const Weights<W> &, thread const int8_scratch &s, uint tile_n, uint groups,

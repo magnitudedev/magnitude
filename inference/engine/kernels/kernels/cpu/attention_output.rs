@@ -6,8 +6,30 @@
 // weight's second-level scale, where it has one) published to A, as the
 // portable body adds it.
 
-use lib::core::{activation, functions};
+use lib::core::{activation, functions, rht};
 use lib::projection::projection;
+
+#[inline(always)]
+fn attention_output_rht<L: Isa, E: Elements>(
+    _l: L,
+    cx: &Context<'_, E>,
+    group: [u64; 3],
+    _shared: &mut [u8],
+) {
+    let (m, k) = (cx.dim_m() as usize, (cx.dim_q() * cx.dim_w()) as usize);
+    let row = group[0] as usize;
+    // SAFETY: `form` (or the gated producer's `emits`) wrote `scratch_rows`
+    // before this launch, and each work item owns its own row in `rht_rows`
+    // and `rht_quantized`.
+    let src = unsafe { cx.scratch_rows().slice::<f32>(4 * row * k, k) };
+    let dst = unsafe { cx.scratch_rht_rows().slice_mut::<f32>(4 * row * k, k) };
+    dst.copy_from_slice(src);
+    rht::transform_row_mode_published::<E::A>(dst, cx.dim_rht() as u32);
+    if cx.param_int8() == 1 {
+        let tiles = projection::tiled(m, &[&cx.arg_output_weight()]);
+        unsafe { projection::quantize_columns(dst, row, m, 0, k, tiles, cx.scratch_rht_quantized(), 0) };
+    }
+}
 
 #[inline(always)]
 fn scatter_row<E: Elements>(
@@ -15,7 +37,7 @@ fn scatter_row<E: Elements>(
     rows: &core::ops::Range<usize>,
     row: usize,
     projected: &[f32],
-    output_scale: f32,
+    output_scale: impl Fn(usize) -> f32,
     publish: impl Fn(f32) -> f32,
 ) {
     let d = cx.dim_d() as usize;
@@ -29,7 +51,7 @@ fn scatter_row<E: Elements>(
             streams,
             inject_width,
             stream,
-            |column| publish(output_scale * projected[column]),
+            |column| publish(output_scale(rows.start + column) * projected[column]),
             |at| inject.get([row, at]),
             |from| hidden.span([row, from * d + rows.start], rows.len()),
             out,
@@ -50,12 +72,19 @@ fn attention_output_rows<L: Isa, E: Elements>(
         (cx.dim_q() * cx.dim_w()) as usize,
     );
     let rows = projection::item_rows(group[0], cx.param_rows(), d);
-    let output_scale = if cx.dim_os() == 0 { 1.0 } else { cx.arg_output_scale().get([0]) };
+    let scale_arg = cx.arg_output_scale();
+    let output_scale = functions::dense_scale(cx.dim_os(), |r| scale_arg.get([r]));
     let unrounded = cx.arg_unrounded() != 0;
-    // SAFETY: the form launch (or the gated rows' producer) wrote every row before this launch.
-    let staged = unsafe { cx.scratch_rows().slice::<f32>(0, m * k) };
+    // SAFETY: the form launch (or the gated rows' producer) wrote every row before this launch,
+    // and `attention_output_rht` wrote `scratch_rht_rows` / `scratch_rht_quantized` when RHT != 0.
+    let staged = if cx.dim_rht() != 0 {
+        unsafe { cx.scratch_rht_rows().slice::<f32>(0, m * k) }
+    } else {
+        unsafe { cx.scratch_rows().slice::<f32>(0, m * k) }
+    };
     let quantized = (cx.param_int8() == 1).then(|| unsafe {
-        projection::quantized(cx.scratch_quantized(), 0, m, k, projection::tiled(m, &[&cx.arg_output_weight()]))
+        let buf = if cx.dim_rht() != 0 { cx.scratch_rht_quantized() } else { cx.scratch_quantized() };
+        projection::quantized(buf, 0, m, k, projection::tiled(m, &[&cx.arg_output_weight()]))
     });
     projection::project_staged_arithmetic(
         &cx.arg_output_weight(),
@@ -64,9 +93,9 @@ fn attention_output_rows<L: Isa, E: Elements>(
         quantized,
         |row, projected| {
             if unrounded {
-                scatter_row(cx, &rows, row, projected, output_scale, |x| x);
+                scatter_row(cx, &rows, row, projected, |r| output_scale.at(r), |x| x);
             } else {
-                scatter_row(cx, &rows, row, projected, output_scale, activation::publish::<E::A>);
+                scatter_row(cx, &rows, row, projected, |r| output_scale.at(r), activation::publish::<E::A>);
             }
         },
     );

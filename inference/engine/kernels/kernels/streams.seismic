@@ -39,50 +39,60 @@ fn group_rms[M, H, S](x: &tensor[M, S, H] f32, norm: &tensor[S, H] T,
 # rows `silu(v / S)` in A, the inject values `2 sigmoid(v / S)` in F32 (C = 1;
 # none for the exit site, C = 0), and the per-stream norm inverses the second
 # stage reads.
-fn stream_mix_down[M, H, S, LR, C](hidden: &tensor[M, S, H] f32, norm: &tensor[S, H] NW,
-    down_weight: &tensor[LR, S * H] DW, inject_weight: &tensor[C * S, S * H] IW, epsilon: f32)
+fn stream_mix_down[M, H, S, LR, C, DS, IS, RHT](hidden: &tensor[M, S, H] f32, norm: &tensor[S, H] NW,
+    down_weight: &tensor[LR, S * H] DW, inject_weight: &tensor[C * S, S * H] IW, epsilon: f32,
+    down_scale: &tensor[DS] f32, inject_scale: &tensor[IS] f32,
+    rht: &host tensor[0, RHT] i32)
     -> (tensor[M, LR] A, tensor[M, C * S] f32, tensor[M, S] f32)
-    where S >= 1 and LR >= 1 and C >= 0 and C <= 1 and operands(DW) == 0 and operands(IW) == 0:
+    where S >= 1 and LR >= 1 and C >= 0 and C <= 1 and DS >= 0 and (DS <= 1 or DS == LR) and IS >= 0 and (IS <= 1 or IS == C * S) and RHT >= 0 and (RHT == 0 or (RHT <= 2 and H >= 256 and H % 256 == 0)) and operands(DW) == 0 and operands(IW) == 0:
     let mut normalized = tensor[M, S * H] A
+    let mut rotated = tensor[M, S * H] A
     let mut inverse = tensor[M, S] f32
     let mut low_sum = tensor[M, LR] f32
+    let mut low_scaled = tensor[M, LR] f32
     let mut low = tensor[M, LR] A
     let mut inject_sum = tensor[M, C * S] f32
+    let mut inject_scaled = tensor[M, C * S] f32
     let mut inject = tensor[M, C * S] f32
     group_rms(hidden, norm, normalized, inverse, epsilon)
-    linear(normalized, down_weight, low_sum)
+    apply_static_rht(normalized, rotated, i32(RHT))
+    linear(rotated, down_weight, low_sum)
+    scale_rows(low_sum, down_scale, low_scaled)
     parallel for row in 0..M:
         parallel for column in 0..LR:
-            let v = low_sum[row, column] / f32(S)
+            let v = low_scaled[row, column] / f32(S)
             low[row, column] = v / (1.0 + exp(-v))
     if C > 0:
-        linear(normalized, inject_weight, inject_sum)
+        linear(rotated, inject_weight, inject_sum)
+        scale_rows(inject_sum, inject_scale, inject_scaled)
         parallel for row in 0..M:
             parallel for column in 0..C * S:
-                inject[row, column] = 2.0 / (1.0 + exp(-inject_sum[row, column] / f32(S)))
+                inject[row, column] = 2.0 / (1.0 + exp(-inject_scaled[row, column] / f32(S)))
     return low, inject, inverse
 
 # A mix site's second stage: the low-rank rows through `up`, each output the
 # gate of its stream's column, publishing the per-stream partials
 # `sigmoid(v) * xn / S` in F32 (xn unrounded, from the first stage's
 # inverses).
-fn stream_mix_up[M, H, S, LR](low: &tensor[M, LR] A, up_weight: &tensor[S * H, LR] UW,
-    hidden: &tensor[M, S, H] f32, inverse: &tensor[M, S] f32, norm: &tensor[S, H] NW)
-    -> tensor[M, H] f32 where S >= 1 and LR >= 1 and operands(UW) == 0:
-    # The rows are dense activations: staging them in A (an exact copy)
-    # states that domain (`project_rows`).
+fn stream_mix_up[M, H, S, LR, US, RHT](low: &tensor[M, LR] A, up_weight: &tensor[S * H, LR] UW,
+    hidden: &tensor[M, S, H] f32, inverse: &tensor[M, S] f32, norm: &tensor[S, H] NW,
+    up_scale: &tensor[US] f32, rht: &host tensor[0, RHT] i32)
+    -> tensor[M, H] f32 where S >= 1 and LR >= 1 and US >= 0 and (US <= 1 or US == S * H) and RHT >= 0 and (RHT == 0 or (RHT <= 2 and LR >= 256 and LR % 256 == 0)) and operands(UW) == 0:
+    # The rows are dense activations: staging them in A (with optional static
+    # 256-lane basis rotation) states that domain (`project_rows`).
     let mut rows = tensor[M, LR] A
-    parallel for row in 0..M:
-        rows[row] = low[row]
+    apply_static_rht(low, rows, i32(RHT))
     let mut gate_sum = tensor[M, S * H] f32
+    let mut gate_scaled = tensor[M, S * H] f32
     let mut collapsed = tensor[M, H] f32
     linear(rows, up_weight, gate_sum)
+    scale_rows(gate_sum, up_scale, gate_scaled)
     parallel for row in 0..M:
         parallel for column in 0..H:
             let mut total = f32(0.0)
             for stream in 0..S:
                 let at = stream * H + column
-                let gate = 1.0 / (1.0 + exp(-gate_sum[row, at]))
+                let gate = 1.0 / (1.0 + exp(-gate_scaled[row, at]))
                 let normalized = hidden[row, stream, column] * inverse[row, stream] * f32(norm[stream, column])
                 total = total + gate * normalized / f32(S)
             collapsed[row, column] = total
@@ -273,11 +283,11 @@ fn stream_read_static[M, H, S, W, D](hidden: &tensor[M, S, H] f32, read: &tensor
 # launch's tile mapping and lanes the entry ran; the matrix GEMV, the small
 # GEMM and the tile GEMVs are 0 for a parted entry (the projection's rule).
 native stream_mix_down for metal from "metal/stream_mix_down.metal":
-    static (H, S, LR, C)
+    static (H, S, LR, C, DS, IS, RHT)
     where H % 32 == 0 and C <= 1
     project dense segmented (down_weight, inject_weight) parts S rows rms
-    scratch normalized bytes ((M + TALL * (ceil_div(M, 64) * 64 - M)) * S * H * 2) when M > 16
-    launch stream_mix_down_stage before gemm when M > 16 and (M <= 64 or TALL == 0 or PACK == 1):
+    scratch normalized bytes ((M + TALL * (ceil_div(M, 64) * 64 - M)) * S * H * 2) when M > 16 or (RHT != 0 and M >= MATRIX_FROM)
+    launch stream_mix_down_stage before batch when (M > 16 or (RHT != 0 and M >= MATRIX_FROM)) and (M <= 64 or TALL == 0 or PACK == 1):
         staging
         threadgroups (M * S, 1, 1)
         threads_per_threadgroup (256, 1, 1)
@@ -295,7 +305,7 @@ native stream_mix_down for metal from "metal/stream_mix_down.metal":
 # the epilogues. A stream is whole superblocks of 256 inputs. The int8 and
 # operand GEMMs and coefficient staging read no parts (the projection's rule).
 native stream_mix_down for cuda from "cuda/stream_mix_down.cu":
-    static (H, S, LR, C)
+    static (H, S, LR, C, DS, IS, RHT)
     where H % 256 == 0 and C <= 1
     project dense segmented (down_weight, inject_weight) parts S rows rms
 
@@ -307,7 +317,7 @@ native stream_mix_down for cuda from "cuda/stream_mix_down.cu":
 # normalizes every stream into `staged` (and publishes its inverse), one
 # workgroup per row and stream, and the GEMM reads the staged rows.
 native stream_mix_down for vulkan from "vulkan/stream_mix_down.comp":
-    static (H, S, LR, C)
+    static (H, S, LR, C, DS, IS, RHT)
     where H % 32 == 0 and C <= 1
     project dense segmented (down_weight, inject_weight) parts S rows rms
 
@@ -318,6 +328,7 @@ native stream_mix_down for vulkan from "vulkan/stream_mix_down.comp":
 # Each output column is its own row's dot whichever item forms it, so the
 # split never changes result bits.
 native stream_mix_down for cpu from "cpu/stream_mix_down.rs":
+    static (DS, IS, RHT)
     scratch normalized bytes (M * S * H * 4)
     launch stream_mix_down_normalize:
         staging
@@ -337,10 +348,15 @@ native stream_mix_down for cpu from "cpu/stream_mix_down.rs":
 # prefill calls, run the projection's `gemv_rows` / `simdgroup_matrix` `batch` /
 # GEMM launches into `per_stream` partials and collapse them in stream order.
 native stream_mix_up for metal from "metal/stream_mix_up.metal":
-    static (H, S, LR)
+    static (H, S, LR, US, RHT)
     where H % 32 == 0 and LR % 32 == 0
     scratch per_stream bytes (M * S * H * 4) when S > 1 and (M > 2 or M >= MATRIX_FROM or S > 32 or LR > 1024 or operands(UW) != 0)
+    scratch rht_staged bytes (M * LR * 2) when RHT != 0 and (M > 16 or M >= MATRIX_FROM)
     project dense single (up_weight)
+    launch stream_mix_up_rht_stage before batch when RHT != 0 and (M > 16 or M >= MATRIX_FROM):
+        staging
+        threadgroups (M, 1, 1)
+        threads_per_threadgroup (256, 1, 1)
     launch stream_mix_up_collapsed replaces gemv when S > 1 and S <= 32 and LR <= 1024 and operands(UW) == 0:
         threadgroups (ceil_div(H, 8), 1, 1)
         threads_per_threadgroup (min(S, 4) * 32, 1, 1)
@@ -360,10 +376,15 @@ native stream_mix_up for metal from "metal/stream_mix_up.metal":
 # zero `per_stream` scratch or collapse launch; wider or prefill calls write
 # `per_stream` partials and collapse them in stream order.
 native stream_mix_up for cuda from "cuda/stream_mix_up.cu":
-    static (H, S, LR)
+    static (H, S, LR, US, RHT)
     scratch per_stream bytes (M * S * H * 4) when S > 1 and (M > VERIFY_ROWS or S > 32 or H % 16 != 0 or LR % 64 != 0 or LR > 1024 or operands(UW) != 0)
+    scratch rht_staged bytes (M * LR * 2) when RHT != 0 and (M > VERIFY_ROWS or S == 1 or S > 32 or H % 16 != 0 or LR % 64 != 0 or LR > 1024 or operands(UW) != 0)
     project dense single (up_weight)
     restate arithmetic SPLIT in [1, 2] default 1
+    launch stream_mix_up_rht_stage before stage when RHT != 0 and (M > VERIFY_ROWS or S == 1 or S > 32 or H % 16 != 0 or LR % 64 != 0 or LR > 1024 or operands(UW) != 0):
+        staging
+        threadgroups (M, 1, 1)
+        threads_per_threadgroup (256, 1, 1)
     launch stream_mix_up_collapsed replaces gemv when S > 1 and S <= 32 and H % 16 == 0 and LR % 64 == 0 and LR <= 1024 and operands(UW) == 0:
         threadgroups (ceil_div(H, 16), 1, 1)
         threads_per_threadgroup (min(S, 4) * 32, 1, 1)
@@ -378,22 +399,28 @@ native stream_mix_up for cuda from "cuda/stream_mix_up.cu":
         threads_per_threadgroup (256, 1, 1)
 
 # Vulkan: the `dense` projection (single) over the low-rank rows read in
-# place.
+# place (or rotated in-subgroup for GEMV / staged into `rht_staged` for GEMM).
 native stream_mix_up for vulkan from "vulkan/stream_mix_up.comp":
-    static (H, S, LR)
+    static (H, S, LR, US, RHT)
     scratch per_stream bytes (M * S * H * 4) when S > 1
+    scratch rht_staged bytes (M * LR * 2) when RHT != 0 and M > PROJECTION_GEMV_MAX_M
     project dense single (up_weight)
+    launch stream_mix_up_rht_stage before stage when RHT != 0 and M > PROJECTION_GEMV_MAX_M:
+        staging
+        threadgroups (M, 1, 1)
+        threads_per_threadgroup (256, 1, 1)
     launch stream_mix_up_collapse when S > 1:
         threadgroups (ceil_div(H, 1024), min(M, 32768), 1)
         threads_per_threadgroup (256, 1, 1)
 
 # CPU: the projection operator over the low-rank rows, its operand (formed by
-# the operator's `form` launch); the row launch gives each work item ROWS
-# output columns across all S streams in order, decoding one stream's norm
-# columns at a time through its shared bytes and accumulating the collapsed
-# [M, H] output directly.
+# the operator's `form` launch via `stream_mix_up_input`); the row launch gives
+# each work item ROWS output columns across all S streams in order, decoding one
+# stream's norm columns at a time through its shared bytes and accumulating the
+# collapsed [M, H] output directly.
 native stream_mix_up for cpu from "cpu/stream_mix_up.rs":
-    project quantized tiled (UW) over (M, LR) operand (low)
+    static (US, RHT)
+    project quantized tiled (UW) over (M, LR) operand (values (stream_mix_up_input))
     launch stream_mix_up_rows:
         threadgroups (ceil_div(H, ROWS), 1, 1)
         threads_per_threadgroup (1, 1, 1)
@@ -583,5 +610,146 @@ native stream_read_static for vulkan from "vulkan/stream_read_static.comp":
 
 native stream_read_static for cpu from "cpu/stream_read_static.rs":
     launch stream_read_static:
+        threadgroups (M, 1, 1)
+        threads_per_threadgroup (1, 1, 1)
+
+# Per-stream RMS normalization of the S hyper-connection streams, publishing
+# both the normalized rows in A (`[M, S * H]`) and each stream's inverse RMS
+# (`[M, S]`). Used when the downstream mix projections take `RHT256`-rotated
+# activations via `block_fwht_256`.
+fn stream_group_rms[M, H, S](hidden: &tensor[M, S, H] f32, norm: &tensor[S, H] NW,
+    epsilon: f32) -> (tensor[M, S * H] A, tensor[M, S] f32) where S >= 1:
+    let mut normalized = tensor[M, S * H] A
+    let mut inverse = tensor[M, S] f32
+    group_rms(hidden, norm, normalized, inverse, epsilon)
+    return normalized, inverse
+
+native stream_group_rms for metal from "metal/stream_group_rms.metal":
+    launch stream_group_rms:
+        threadgroups (M * S, 1, 1)
+        threads_per_threadgroup (256, 1, 1)
+
+native stream_group_rms for cuda from "cuda/stream_group_rms.cu":
+    launch stream_group_rms:
+        threadgroups (M * S, 1, 1)
+        threads_per_threadgroup (256, 1, 1)
+
+native stream_group_rms for vulkan from "vulkan/stream_group_rms.comp":
+    launch stream_group_rms:
+        threadgroups (M * S, 1, 1)
+        threads_per_threadgroup (256, 1, 1)
+        shared_bytes (128)
+
+native stream_group_rms for cpu from "cpu/stream_group_rms.rs":
+    launch stream_group_rms:
+        threadgroups (M, 1, 1)
+        threads_per_threadgroup (1, 1, 1)
+        shared_bytes (H * 4)
+
+# Epilogue of a mix site's down/inject linear sums:
+# `low = A(silu(low_sum / streams))`, `inject = 2 * sigmoid(inject_sum / streams)`.
+fn stream_mix_activate[M, LR, CS](low_sum: &tensor[M, LR] f32, inject_sum: &tensor[M, CS] f32,
+    streams: f32) -> (tensor[M, LR] A, tensor[M, CS] f32) where LR >= 1 and CS >= 0:
+    let mut low = tensor[M, LR] A
+    let mut inject = tensor[M, CS] f32
+    parallel for row in 0..M:
+        parallel for col in 0..LR:
+            let v = low_sum[row, col] / streams
+            low[row, col] = v / (1.0 + exp(-v))
+        for col in 0..CS:
+            inject[row, col] = 2.0 / (1.0 + exp(-inject_sum[row, col] / streams))
+    return low, inject
+
+native stream_mix_activate for metal from "metal/stream_mix_activate.metal":
+    launch stream_mix_activate:
+        threadgroups (M, 1, 1)
+        threads_per_threadgroup (256, 1, 1)
+
+native stream_mix_activate for cuda from "cuda/stream_mix_activate.cu":
+    launch stream_mix_activate:
+        threadgroups (M, 1, 1)
+        threads_per_threadgroup (256, 1, 1)
+
+native stream_mix_activate for vulkan from "vulkan/stream_mix_activate.comp":
+    launch stream_mix_activate:
+        threadgroups (M, 1, 1)
+        threads_per_threadgroup (256, 1, 1)
+
+native stream_mix_activate for cpu from "cpu/stream_mix_activate.rs":
+    launch stream_mix_activate:
+        threadgroups (M, 1, 1)
+        threads_per_threadgroup (1, 1, 1)
+
+# Epilogue of a mix site's rotated up projection: applies sigmoid to the
+# `[M, S * H]` linear gate sums and collapses the per-stream normalized
+# residual streams into `[M, H]` F32 (`sum_s sigmoid(gate_sum[s]) * xn[s] / S`).
+fn stream_mix_up_collapse[M, H, S](gate_sum: &tensor[M, S * H] f32,
+    hidden: &tensor[M, S, H] f32, inverse: &tensor[M, S] f32, norm: &tensor[S, H] NW)
+    -> tensor[M, H] f32 where S >= 1:
+    let mut collapsed = tensor[M, H] f32
+    parallel for row in 0..M:
+        parallel for column in 0..H:
+            let mut total = f32(0.0)
+            for stream in 0..S:
+                let at = stream * H + column
+                let gate = 1.0 / (1.0 + exp(-gate_sum[row, at]))
+                let normalized = hidden[row, stream, column] * inverse[row, stream] * f32(norm[stream, column])
+                total = total + gate * normalized / f32(S)
+            collapsed[row, column] = total
+    return collapsed
+
+native stream_mix_up_collapse for metal from "metal/stream_mix_up_collapse.metal":
+    launch stream_mix_up_collapse:
+        threadgroups (M, 1, 1)
+        threads_per_threadgroup (256, 1, 1)
+
+native stream_mix_up_collapse for cuda from "cuda/stream_mix_up_collapse.cu":
+    launch stream_mix_up_collapse:
+        threadgroups (M, 1, 1)
+        threads_per_threadgroup (256, 1, 1)
+
+native stream_mix_up_collapse for vulkan from "vulkan/stream_mix_up_collapse.comp":
+    launch stream_mix_up_collapse:
+        threadgroups (M, 1, 1)
+        threads_per_threadgroup (256, 1, 1)
+
+native stream_mix_up_collapse for cpu from "cpu/stream_mix_up_collapse.rs":
+    launch stream_mix_up_collapse:
+        threadgroups (M, 1, 1)
+        threads_per_threadgroup (1, 1, 1)
+        shared_bytes (H * 4)
+
+# Scale a sublayer's stream inject weights (or implicit 1.0 when `use_inject == 0`)
+# by `sigmoid(logit[row, 0])` for a sigmoid-gated shared expert's `dense_output`.
+fn scale_inject[M, S](inject: &tensor[M, S] f32, logit: &tensor[M, 1] f32,
+    use_inject: i32) -> tensor[M, S] f32
+    where S >= 1:
+    let mut result = tensor[M, S] f32
+    parallel for row in 0..M:
+        let gate = 1.0 / (1.0 + exp(-logit[row, 0]))
+        for stream in 0..S:
+            if use_inject == 0:
+                result[row, stream] = gate
+            else:
+                result[row, stream] = inject[row, stream] * gate
+    return result
+
+native scale_inject for metal from "metal/scale_inject.metal":
+    launch scale_inject:
+        threadgroups (ceil_div(M * S, 64), 1, 1)
+        threads_per_threadgroup (64, 1, 1)
+
+native scale_inject for cuda from "cuda/scale_inject.cu":
+    launch scale_inject:
+        threadgroups (ceil_div(M * S, 64), 1, 1)
+        threads_per_threadgroup (64, 1, 1)
+
+native scale_inject for vulkan from "vulkan/scale_inject.comp":
+    launch scale_inject:
+        threadgroups (ceil_div(M * S, 64), 1, 1)
+        threads_per_threadgroup (64, 1, 1)
+
+native scale_inject for cpu from "cpu/scale_inject.rs":
+    launch scale_inject:
         threadgroups (M, 1, 1)
         threads_per_threadgroup (1, 1, 1)

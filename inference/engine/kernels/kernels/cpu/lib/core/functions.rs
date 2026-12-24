@@ -119,6 +119,52 @@ pub fn glu_row<A: Dense, T>(
     }
 }
 
+/// Second-level weight scale (per-tensor/per-expert scalar or per-row slice).
+#[derive(Clone, Copy)]
+pub enum Scale<F> {
+    One,
+    Scalar(f32),
+    Rows(F),
+}
+
+impl<F: Fn(usize) -> f32> Scale<F> {
+    #[inline(always)]
+    pub fn at(&self, row: usize) -> f32 {
+        match self {
+            Self::One => 1.0,
+            Self::Scalar(s) => *s,
+            Self::Rows(f) => f(row),
+        }
+    }
+
+    #[inline(always)]
+    pub fn apply(&self, first: usize, values: &mut [f32]) {
+        match self {
+            Self::One => {}
+            Self::Scalar(s) => {
+                for v in values.iter_mut() {
+                    *v *= *s;
+                }
+            }
+            Self::Rows(f) => {
+                for (i, v) in values.iter_mut().enumerate() {
+                    *v *= f(first + i);
+                }
+            }
+        }
+    }
+}
+
+/// 1D dense scale port `[extent]` starting at row `first`.
+#[inline(always)]
+pub fn dense_scale(extent: u64, get: impl Fn(usize) -> f32 + Copy) -> Scale<impl Fn(usize) -> f32 + Copy> {
+    match extent {
+        0 => Scale::One,
+        1 => Scale::Scalar(get(0)),
+        _ => Scale::Rows(get),
+    }
+}
+
 /// Contiguous slice form of [`glu_row`] writing published F32 values into
 /// `dst`. Uses SIMD `silu(gate_scale * gate) * (up_scale * up)` on F32
 /// activations when `limit.is_none()` and `function == SILU`.
@@ -151,6 +197,44 @@ pub fn glu_slice<A: Dense>(
     glu_row::<A, _>(function, limit, (gate_scale, up_scale), pairs, |target, value| {
         *target = value
     });
+}
+
+/// [`glu_slice`] with optional per-row scales on `gate` and/or `up` (at output
+/// columns `first..first + dst.len()`). Falls straight through to SIMD
+/// [`glu_slice`] when both scales are scalar.
+#[inline(always)]
+pub fn glu_slice_scaled<A: Dense>(
+    function: i32,
+    limit: Option<f32>,
+    first: usize,
+    gate_scale: Scale<impl Fn(usize) -> f32>,
+    up_scale: Scale<impl Fn(usize) -> f32>,
+    gate: &[f32],
+    up: &[f32],
+    dst: &mut [f32],
+) {
+    match (&gate_scale, &up_scale) {
+        (Scale::One, Scale::One) => glu_slice::<A>(function, limit, (1.0, 1.0), gate, up, dst),
+        (Scale::One, Scale::Scalar(us)) => glu_slice::<A>(function, limit, (1.0, *us), gate, up, dst),
+        (Scale::Scalar(gs), Scale::One) => glu_slice::<A>(function, limit, (*gs, 1.0), gate, up, dst),
+        (Scale::Scalar(gs), Scale::Scalar(us)) => glu_slice::<A>(function, limit, (*gs, *us), gate, up, dst),
+        _ => {
+            let mut g_buf = [0.0f32; 256];
+            let mut u_buf = [0.0f32; 256];
+            let mut offset = 0;
+            while offset < dst.len() {
+                let len = (dst.len() - offset).min(g_buf.len());
+                let g_scaled = &mut g_buf[..len];
+                let u_scaled = &mut u_buf[..len];
+                for i in 0..len {
+                    g_scaled[i] = gate_scale.at(first + offset + i) * gate[offset + i];
+                    u_scaled[i] = up_scale.at(first + offset + i) * up[offset + i];
+                }
+                glu_slice::<A>(function, limit, (1.0, 1.0), g_scaled, u_scaled, &mut dst[offset..offset + len]);
+                offset += len;
+            }
+        }
+    }
 }
 
 /// A gated delta net's output gate on `z`, by the code the entries take

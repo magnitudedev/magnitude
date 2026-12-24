@@ -288,6 +288,7 @@ mod tests {
             let weights = graph.port(f32, &[m, k]).unwrap();
             let expert_down = graph.port(edw, &[e, h, f]).unwrap();
             let tier_down = graph.port(edw, &[tr, h, f]).unwrap();
+            let down_scale = graph.port(f32, &[0, 0]).unwrap();
             let policy = graph.port(i32, &[constants::POLICY_WORDS]).unwrap();
             graph
                 .enqueue::<routed_down::Entry>(
@@ -298,6 +299,8 @@ mod tests {
                         ("E", e),
                         ("K", k),
                         ("F", f),
+                        ("DS", 0),
+                        ("DR", 0),
                         ("XS", xs),
                         ("TR", tr),
                     ],
@@ -309,6 +312,7 @@ mod tests {
                         weights: weights.tensor().into(),
                         expert_down: expert_down.tensor().into(),
                         tier_down: tier_down.tensor().into(),
+                        down_scale: down_scale.tensor().into(),
                         policy: policy.tensor().into(),
                     },
                 )
@@ -383,7 +387,7 @@ mod tests {
                         "IN" => 0,
                         "Q" => q,
                         "W" => w,
-                        "OS" | "OB" => 0,
+                        "OS" | "OB" | "RHT" => 0,
                         other => panic!("unexpected static {other}"),
                     };
                     acc.with_static(name.clone(), v)
@@ -399,6 +403,7 @@ mod tests {
             let gated_t = seismic::Tensor::from_host(&charges, bf16, &[m, q, w], &to_bf16_bytes(gated)).unwrap();
             let weight_t = seismic::Tensor::from_host(&charges, bf16, &[d, q * w], &to_bf16_bytes(weight)).unwrap();
             let absent_t = seismic::Tensor::from_host(&charges, f32_el, &[0], &[]).unwrap();
+            let rht_t = seismic::Tensor::from_host(&charges, seismic::Element::i32(), &[0, 0], &[]).unwrap();
             let out = compiled
                 .call(
                     &charges,
@@ -410,6 +415,7 @@ mod tests {
                         unrounded,
                         output_scale: &absent_t,
                         output_bound: &absent_t,
+                        rht: &rht_t,
                     },
                 )
                 .unwrap()

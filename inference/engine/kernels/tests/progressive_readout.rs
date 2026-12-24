@@ -1229,7 +1229,8 @@ fn prepared_full_and_indexed_share_projection_and_mask_invalid_ids() {
             .with_static("D", d as u64)
             .with_static("S", columns as u64)
             .with_static("I", u64::from(indexed))
-            .with_static("WS", 1);
+            .with_static("WS", 1)
+            .with_static("RHT", 0);
         let spec = match device.backend() {
             BackendName::Metal => spec
                 .with_launch_param(0, "SIMDGROUPS", 4)
@@ -1250,6 +1251,7 @@ fn prepared_full_and_indexed_share_projection_and_mask_invalid_ids() {
             &spec,
         )
         .unwrap();
+        let rht = tensor(&device, Element::i32(), &[0, 0], Vec::new());
         read_f32(
             &kernel
                 .call(&charges, magnitude_kernels::readout_project_rows::Args {
@@ -1258,6 +1260,7 @@ fn prepared_full_and_indexed_share_projection_and_mask_invalid_ids() {
                     token_rows: &tokens,
                     weight_scale: &scale_tensor,
                     softcap: cap,
+                    rht: &rht,
                 })
                 .unwrap()
                 .value,
@@ -1350,7 +1353,8 @@ fn prepared_indexed_gather_choice_matches_oracle_across_gather_lanes() {
                     .with_static("D", d as u64)
                     .with_static("S", s as u64)
                     .with_static("I", 1)
-                    .with_static("WS", 1);
+                    .with_static("WS", 1)
+                    .with_static("RHT", 0);
                 if device.backend() == BackendName::Vulkan {
                     spec = spec
                         .with_param("GATHER_LANES", gather_lanes)
@@ -1368,6 +1372,7 @@ fn prepared_indexed_gather_choice_matches_oracle_across_gather_lanes() {
                     &spec,
                 )
                 .unwrap();
+                let rht = tensor(&device, Element::i32(), &[0, 0], Vec::new());
                 let actual = read_f32(
                     &kernel
                         .call(
@@ -1378,6 +1383,7 @@ fn prepared_indexed_gather_choice_matches_oracle_across_gather_lanes() {
                                 token_rows: &tokens,
                                 weight_scale: &scale_tensor,
                                 softcap: 30.0,
+                                rht: &rht,
                             },
                         )
                         .unwrap()

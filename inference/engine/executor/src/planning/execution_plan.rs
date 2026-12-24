@@ -11398,6 +11398,7 @@ mod tests {
                     down: descriptor(&name("ffn_down_shexp"), &[hidden, features]),
                     gate: SharedExpertGate::Sigmoid(descriptor(&name("ffn_gate_inp_shexp"), &[hidden])),
                     output_norm: None,
+                    input_basis: None,
                 }),
             }))
         };

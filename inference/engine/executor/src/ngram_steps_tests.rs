@@ -3780,3 +3780,1487 @@ fn a_prompt_chunk_resumed_level_with_its_head_primes_without_a_boundary_feature(
     }
     std::fs::remove_dir_all(&directory).ok();
 }
+
+/// Full end-to-end Unified V3 `qwen4exp` GGUF forward-pass parity test:
+/// - `general.architecture = "qwen4exp"`,
+/// - `magnitude.input_basis.{version=1, kind="rht256", seed=0x52485432}`,
+/// - Layer 0: Gated DeltaNet (`attn_qkv`/`attn_gate`/`ssm_out` in `ELASTIC_6`
+///   `197 B` + `.scale` + `.row_scale`, `ssm_alpha`/`ssm_beta` unrotated BF16) +
+///   Routed MoE (`ELASTIC_2/3/4` routed experts + `ELASTIC_6` sigmoid-gated
+///   shared expert, all with `.scale` + `.row_scale`, unrotated BF16/F32 routers),
+/// - N-gram PLE between Layer 0 and Layer 1 (`IQ4_NL` `per_layer_token_embd.weight`
+///   width `128`, `ple_key`/`ple_value` in `ELASTIC_6` + `.scale` + `.row_scale`),
+/// - Layer 1: QSA Attention (`attn_q`/`attn_k`/`attn_v`/`attn_output`/
+///   `indexer.q_proj`/`indexer.k_proj` in `ELASTIC_6` + `.scale` + `.row_scale`) +
+///   Routed MoE (`ELASTIC_1/2/3` routed experts + `ELASTIC_6` sigmoid-gated
+///   shared expert),
+/// - LowRankGated HyperConnections (`hc_*_down`/`hc_*_inject`/`hc_*_up`/
+///   `output_hc_down`/`output_hc_up` all in `ELASTIC_6` + `.scale` + `.row_scale`),
+/// - `Q8_0` `token_embd.weight` (unrotated) and `ELASTIC_6` `output.weight`
+///   (`lm_head`, with `.scale` + `.row_scale` + `RHT256`).
+///
+/// Compares exported logits on both prefill (`M = 4`) and decode (`M = 1`)
+/// against a second mathematically identical plain F32 `qwen4exp` GGUF holding
+/// the exact dequantized, inverse-rotated weights (`W_plain = ((W_rot @ H_256)/16) * D`)
+/// without `RHT256` or `.scale`/`.row_scale`, across every available backend.
+#[test]
+fn qwen4exp_unified_v3_rht256_el6_iq4_nl_full_forward_parity() {
+    use seismic_lang::registry;
+    use std::io::Write;
+
+    const VOCAB: u64 = 256;
+    const HIDDEN: u64 = 256;
+    const STREAMS: u64 = 4;
+    const WIDE: u64 = STREAMS * HIDDEN;
+    const RANK: u64 = 256;
+    const HEADS: u64 = 4;
+    const KV_HEADS: u64 = 2;
+    const HEAD_DIM: u64 = 64;
+    const ROPE_DIM: u64 = 32;
+    const IDX_HEADS: u64 = 2;
+    const IDX_DIM: u64 = 64;
+    const IDX_TOP_K: u64 = 16;
+    const CONV_K: u64 = 4;
+    const K_HEADS: u64 = 2;
+    const V_HEADS: u64 = 4;
+    const STATE_SIZE: u64 = 64;
+    const INNER: u64 = V_HEADS * STATE_SIZE;
+    const CHANNELS: u64 = (2 * K_HEADS + V_HEADS) * STATE_SIZE;
+    const EXPERTS: u64 = 4;
+    const EXPERTS_USED: u64 = 2;
+    const INTER: u64 = 256;
+    const SHARED_INTER: u64 = 256;
+    const PLE_WIDTH: u64 = 128;
+    const PLE_NGRAM: u64 = 2;
+    const PLE_HEADS_PER: u64 = 2;
+    const PLE_ROWS: u64 = 512;
+    const PLE_EMB: u64 = (PLE_NGRAM - 1) * PLE_HEADS_PER * PLE_WIDTH;
+    const RHT_SEED: u64 = magnitude_kernels::constants::RHT_FIXED_SEED;
+    const RHT_MASK: [u32; 8] = [
+        0x20BC34D8, 0xF2B42B43, 0x7C172A2E, 0x06F6B8B3,
+        0x927E0481, 0xA67BA805, 0x2A8A92A0, 0x363BB1DB,
+    ];
+
+    fn f32_to_f16_bits(v: f32) -> u16 {
+        let b = v.to_bits();
+        let sign = ((b >> 16) & 0x8000) as u16;
+        let exp = ((b >> 23) & 0xff) as i32 - 127 + 15;
+        let frac = b & 0x7fffff;
+        if exp <= 0 {
+            sign
+        } else if exp >= 31 {
+            sign | 0x7c00
+        } else {
+            sign | ((exp as u16) << 10) | ((frac >> 13) as u16)
+        }
+    }
+
+    fn inv_rht256_rows(rows: &mut [f32], cols: usize) {
+        assert_eq!(cols % 256, 0);
+        for row in rows.chunks_exact_mut(cols) {
+            for blk in row.chunks_exact_mut(256) {
+                let mut step = 1usize;
+                while step < 256 {
+                    let stride = step * 2;
+                    for base in (0..256).step_by(stride) {
+                        for j in 0..step {
+                            let a = blk[base + j];
+                            let b = blk[base + j + step];
+                            blk[base + j] = a + b;
+                            blk[base + j + step] = a - b;
+                        }
+                    }
+                    step = stride;
+                }
+                for (lane, val) in blk.iter_mut().enumerate() {
+                    let bit = (RHT_MASK[lane >> 5] >> (lane & 31)) & 1;
+                    let s = if bit != 0 { -1.0f32 } else { 1.0f32 };
+                    *val = (*val * (1.0f32 / 16.0f32)) * s;
+                }
+            }
+        }
+    }
+
+    struct XorShift(u64);
+    impl XorShift {
+        fn next_u64(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+        fn next_f32(&mut self, amp: f32) -> f32 {
+            let u = ((self.next_u64() >> 40) as f32) * (1.0 / ((1u64 << 24) as f32));
+            (u * 2.0 - 1.0) * amp
+        }
+    }
+
+    enum MetaVal {
+        U32(u32),
+        U64(u64),
+        F32(f32),
+        Str(String),
+        U32Arr(Vec<u32>),
+    }
+
+    struct TensorEntry {
+        name: String,
+        shape: Vec<u64>,
+        encoding: Encoding,
+        bytes: Vec<u8>,
+    }
+
+    fn write_gguf_file(path: &std::path::Path, meta: &[(&str, MetaVal)], tensors: &[TensorEntry]) {
+        let mut hdr = Vec::new();
+        let push_str = |buf: &mut Vec<u8>, s: &str| {
+            buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            buf.extend_from_slice(s.as_bytes());
+        };
+        hdr.extend_from_slice(b"GGUF");
+        hdr.extend_from_slice(&3u32.to_le_bytes());
+        hdr.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+        hdr.extend_from_slice(&(meta.len() as u64).to_le_bytes());
+        for (k, v) in meta {
+            push_str(&mut hdr, k);
+            match v {
+                MetaVal::U32(x) => {
+                    hdr.extend_from_slice(&4u32.to_le_bytes());
+                    hdr.extend_from_slice(&x.to_le_bytes());
+                }
+                MetaVal::U64(x) => {
+                    hdr.extend_from_slice(&10u32.to_le_bytes());
+                    hdr.extend_from_slice(&x.to_le_bytes());
+                }
+                MetaVal::F32(x) => {
+                    hdr.extend_from_slice(&6u32.to_le_bytes());
+                    hdr.extend_from_slice(&x.to_le_bytes());
+                }
+                MetaVal::Str(s) => {
+                    hdr.extend_from_slice(&8u32.to_le_bytes());
+                    push_str(&mut hdr, s);
+                }
+                MetaVal::U32Arr(arr) => {
+                    hdr.extend_from_slice(&9u32.to_le_bytes());
+                    hdr.extend_from_slice(&4u32.to_le_bytes());
+                    hdr.extend_from_slice(&(arr.len() as u64).to_le_bytes());
+                    for x in arr {
+                        hdr.extend_from_slice(&x.to_le_bytes());
+                    }
+                }
+            }
+        }
+        let mut offset = 0usize;
+        for t in tensors {
+            offset = offset.div_ceil(32) * 32;
+            push_str(&mut hdr, &t.name);
+            hdr.extend_from_slice(&(t.shape.len() as u32).to_le_bytes());
+            for &ext in t.shape.iter().rev() {
+                hdr.extend_from_slice(&ext.to_le_bytes());
+            }
+            hdr.extend_from_slice(&(t.encoding as u32).to_le_bytes());
+            hdr.extend_from_slice(&(offset as u64).to_le_bytes());
+            offset += t.bytes.len();
+        }
+        hdr.resize(hdr.len().div_ceil(32) * 32, 0);
+        let file = std::fs::File::create(path).unwrap();
+        let mut w = std::io::BufWriter::new(file);
+        w.write_all(&hdr).unwrap();
+        let mut written = 0usize;
+        for t in tensors {
+            let pad = written.div_ceil(32) * 32 - written;
+            if pad > 0 {
+                w.write_all(&[0u8; 32][..pad]).unwrap();
+                written += pad;
+            }
+            w.write_all(&t.bytes).unwrap();
+            written += t.bytes.len();
+        }
+        w.flush().unwrap();
+    }
+
+    fn decode_gguf_elastic(encoding: Encoding, repr: &str, shape: &[u64], bytes: &[u8]) -> Vec<f32> {
+        let gguf_name = match encoding {
+            Encoding::Elastic1 => "gguf_elastic_1",
+            Encoding::Elastic2 => "gguf_elastic_2",
+            Encoding::Elastic3 => "gguf_elastic_3",
+            Encoding::Elastic4 => "gguf_elastic_4",
+            Encoding::Elastic6 => "gguf_elastic_6",
+            other => panic!("unexpected elastic encoding {other:?}"),
+        };
+        let src_id = registry::representation(gguf_name).unwrap();
+        let dst_id = registry::storage(repr, registry::Layout::Packet).unwrap();
+        let conv = registry::representation_conversion(src_id, dst_id).unwrap();
+        let dims: Vec<usize> = shape.iter().map(|&d| d as usize).collect();
+        let converted = seismic_lang::interp::repack(conv.id, &dims, bytes).unwrap();
+        seismic_lang::interp::TensorData::encoded(dst_id, dims, converted)
+            .unwrap()
+            .values()
+            .unwrap()
+            .into_iter()
+            .map(|v| v as f32)
+            .collect()
+    }
+
+    let make_elastic_packets = |rng: &mut XorShift, encoding: Encoding, shape: &[u64], scale_byte: u8| -> Vec<u8> {
+        let total = shape.iter().product::<u64>() as usize;
+        let grp = encoding.block_elements() as usize;
+        let pb = encoding.block_bytes() as usize;
+        assert_eq!(total % grp, 0);
+        let n_pkts = total / grp;
+        let mut bytes = vec![0u8; n_pkts * pb];
+        for pkt in bytes.chunks_exact_mut(pb) {
+            for b in pkt.iter_mut() {
+                *b = (rng.next_u64() & 0xff) as u8;
+            }
+            pkt[0] = scale_byte;
+            if encoding == Encoding::Elastic6 {
+                // Canonical 197 B layout: byte 68 is UE4M3 S_lo_rel (~1.0 = 0x38).
+                assert_eq!(pb, 197);
+                pkt[68] = 0x38;
+            }
+        }
+        bytes
+    };
+
+    let mut rng = XorShift(0xCAFE_BABE_1234_5678);
+    let mut v3_tensors: Vec<TensorEntry> = Vec::new();
+    let mut ref_tensors: Vec<TensorEntry> = Vec::new();
+
+    let push_f32_both = |v3: &mut Vec<TensorEntry>, rf: &mut Vec<TensorEntry>, name: &str, shape: &[u64], vals: &[f32]| {
+        let mut b = Vec::with_capacity(vals.len() * 4);
+        for &v in vals {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        v3.push(TensorEntry { name: name.into(), shape: shape.to_vec(), encoding: Encoding::F32, bytes: b.clone() });
+        rf.push(TensorEntry { name: name.into(), shape: shape.to_vec(), encoding: Encoding::F32, bytes: b });
+    };
+
+    let push_bf16_both = |v3: &mut Vec<TensorEntry>, rf: &mut Vec<TensorEntry>, rng: &mut XorShift, name: &str, shape: &[u64], amp: f32| {
+        let n = shape.iter().product::<u64>() as usize;
+        let mut b_bf16 = Vec::with_capacity(n * 2);
+        let mut b_f32 = Vec::with_capacity(n * 4);
+        for _ in 0..n {
+            let v = rng.next_f32(amp);
+            let bf = (v.to_bits() >> 16) as u16;
+            let rounded = f32::from_bits(u32::from(bf) << 16);
+            b_bf16.extend_from_slice(&bf.to_le_bytes());
+            b_f32.extend_from_slice(&rounded.to_le_bytes());
+        }
+        v3.push(TensorEntry { name: name.into(), shape: shape.to_vec(), encoding: Encoding::BF16, bytes: b_bf16 });
+        rf.push(TensorEntry { name: name.into(), shape: shape.to_vec(), encoding: Encoding::F32, bytes: b_f32 });
+    };
+
+    let push_elastic = |v3: &mut Vec<TensorEntry>,
+                        rf: &mut Vec<TensorEntry>,
+                        rng: &mut XorShift,
+                        name: &str,
+                        shape: &[u64],
+                        encoding: Encoding,
+                        repr: &str,
+                        tscale_amp: f32| {
+        // Low UE4M3 S_hi (0x08 = 2^-6 = 1/64) keeps dequantized weights in realistic ~1/sqrt(H) range.
+        let bytes = make_elastic_packets(rng, encoding, shape, 0x08);
+        let mut decoded = decode_gguf_elastic(encoding, repr, shape, &bytes);
+        assert!(decoded.iter().all(|v| v.is_finite()), "{name} ({repr}) decoded non-finite");
+        let stem = name.strip_suffix(".weight").unwrap();
+        let (outer, rows, cols) = match shape {
+            [m, k] => (1usize, *m as usize, *k as usize),
+            [e, m, k] => (*e as usize, *m as usize, *k as usize),
+            _ => panic!("unexpected shape {shape:?}"),
+        };
+        let mut tscales = Vec::with_capacity(outer);
+        let mut tscale_bytes = Vec::with_capacity(outer * 4);
+        for i in 0..outer {
+            let ts = tscale_amp * (0.75 + 0.13 * ((i % 5) as f32));
+            tscales.push(ts);
+            tscale_bytes.extend_from_slice(&ts.to_le_bytes());
+        }
+        let mut rscales = Vec::with_capacity(outer * rows);
+        let mut rscale_bytes = Vec::with_capacity(outer * rows * 2);
+        for i in 0..outer * rows {
+            let rs_raw = 0.6 + 0.8 * (((i * 17 + 3) % 31) as f32 / 30.0);
+            let rs_bits = f32_to_f16_bits(rs_raw);
+            let rs = half_value(rs_bits);
+            rscales.push(rs);
+            rscale_bytes.extend_from_slice(&rs_bits.to_le_bytes());
+        }
+        for e in 0..outer {
+            let ts = tscales[e];
+            for r in 0..rows {
+                let eff = ts * rscales[e * rows + r];
+                let row_off = (e * rows + r) * cols;
+                for v in &mut decoded[row_off..row_off + cols] {
+                    *v *= eff;
+                }
+            }
+        }
+        inv_rht256_rows(&mut decoded, cols);
+        let mut ref_bytes = Vec::with_capacity(decoded.len() * 4);
+        for &v in &decoded {
+            ref_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        v3.push(TensorEntry { name: name.into(), shape: shape.to_vec(), encoding, bytes });
+        let tscale_shape = if shape.len() == 3 { vec![outer as u64] } else { vec![1u64] };
+        let rscale_shape = if shape.len() == 3 {
+            vec![outer as u64, rows as u64]
+        } else {
+            vec![rows as u64]
+        };
+        v3.push(TensorEntry {
+            name: format!("{stem}.scale"),
+            shape: tscale_shape,
+            encoding: Encoding::F32,
+            bytes: tscale_bytes,
+        });
+        v3.push(TensorEntry {
+            name: format!("{stem}.row_scale"),
+            shape: rscale_shape,
+            encoding: Encoding::F16,
+            bytes: rscale_bytes,
+        });
+        rf.push(TensorEntry { name: name.into(), shape: shape.to_vec(), encoding: Encoding::F32, bytes: ref_bytes });
+    };
+
+    // 1. `token_embd.weight` in `Q8_0` (unrotated) vs exact dequantized F32.
+    {
+        let n_blks = (VOCAB * HIDDEN / 32) as usize;
+        let mut q8_bytes = vec![0u8; n_blks * 34];
+        let d_bits = f32_to_f16_bits(1.0 / 256.0);
+        for blk in q8_bytes.chunks_exact_mut(34) {
+            blk[..2].copy_from_slice(&d_bits.to_le_bytes());
+            for b in &mut blk[2..] {
+                *b = (rng.next_u64() & 0xff) as u8;
+            }
+        }
+        let mut decoded = Vec::with_capacity((VOCAB * HIDDEN) as usize);
+        for blk in q8_bytes.chunks_exact(34) {
+            let d = half_value(u16::from_le_bytes([blk[0], blk[1]]));
+            for &q in &blk[2..] {
+                decoded.push(d * f32::from(q as i8));
+            }
+        }
+        let mut ref_bytes = Vec::with_capacity(decoded.len() * 4);
+        for &v in &decoded {
+            ref_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        v3_tensors.push(TensorEntry {
+            name: "token_embd.weight".into(),
+            shape: vec![VOCAB, HIDDEN],
+            encoding: Encoding::Q8_0,
+            bytes: q8_bytes,
+        });
+        ref_tensors.push(TensorEntry {
+            name: "token_embd.weight".into(),
+            shape: vec![VOCAB, HIDDEN],
+            encoding: Encoding::F32,
+            bytes: ref_bytes,
+        });
+    }
+
+    // 2. `per_layer_token_embd.weight` (`ple_cold`, width 128) in `IQ4_NL`.
+    {
+        let n_blks = (PLE_ROWS * PLE_WIDTH / 32) as usize;
+        let mut iq4_bytes = vec![0u8; n_blks * 18];
+        let d_bits = f32_to_f16_bits(1.0 / 256.0);
+        for blk in iq4_bytes.chunks_exact_mut(18) {
+            blk[..2].copy_from_slice(&d_bits.to_le_bytes());
+            for b in &mut blk[2..] {
+                *b = (rng.next_u64() & 0xff) as u8;
+            }
+        }
+        v3_tensors.push(TensorEntry {
+            name: "per_layer_token_embd.weight".into(),
+            shape: vec![PLE_ROWS, PLE_WIDTH],
+            encoding: Encoding::Iq4Nl,
+            bytes: iq4_bytes.clone(),
+        });
+        ref_tensors.push(TensorEntry {
+            name: "per_layer_token_embd.weight".into(),
+            shape: vec![PLE_ROWS, PLE_WIDTH],
+            encoding: Encoding::Iq4Nl,
+            bytes: iq4_bytes,
+        });
+    }
+
+    let push_hc = |v3: &mut Vec<TensorEntry>, rf: &mut Vec<TensorEntry>, rng: &mut XorShift, prefix: &str, site: &str, inject: bool| {
+        let norm_vals: Vec<f32> = (0..WIDE as usize)
+            .map(|i| 0.9 + 0.2 * ((i % 7) as f32 / 6.0))
+            .collect();
+        push_f32_both(v3, rf, &format!("{prefix}{site}_norm.weight"), &[WIDE], &norm_vals);
+        push_elastic(
+            v3, rf, rng,
+            &format!("{prefix}{site}_up.weight"), &[WIDE, RANK], Encoding::Elastic6, "el6", 0.04,
+        );
+        push_elastic(
+            v3, rf, rng,
+            &format!("{prefix}{site}_down.weight"), &[RANK, WIDE], Encoding::Elastic6, "el6", 0.02,
+        );
+        if inject {
+            push_elastic(
+                v3, rf, rng,
+                &format!("{prefix}{site}_inject.weight"), &[STREAMS, WIDE], Encoding::Elastic6, "el6", 0.02,
+            );
+        }
+    };
+
+    let push_moe = |v3: &mut Vec<TensorEntry>, rf: &mut Vec<TensorEntry>, rng: &mut XorShift, prefix: &str, gate_enc: (Encoding, &str), up_enc: (Encoding, &str), down_enc: (Encoding, &str)| {
+        push_bf16_both(v3, rf, rng, &format!("{prefix}ffn_gate_inp.weight"), &[EXPERTS, HIDDEN], 0.08);
+        let sr_vals: Vec<f32> = (0..HIDDEN as usize).map(|_| rng.next_f32(0.08)).collect();
+        push_f32_both(v3, rf, &format!("{prefix}ffn_gate_inp_shexp.weight"), &[HIDDEN], &sr_vals);
+        push_elastic(v3, rf, rng, &format!("{prefix}ffn_gate_exps.weight"), &[EXPERTS, INTER, HIDDEN], gate_enc.0, gate_enc.1, 0.02);
+        push_elastic(v3, rf, rng, &format!("{prefix}ffn_up_exps.weight"), &[EXPERTS, INTER, HIDDEN], up_enc.0, up_enc.1, 0.02);
+        push_elastic(v3, rf, rng, &format!("{prefix}ffn_down_exps.weight"), &[EXPERTS, HIDDEN, INTER], down_enc.0, down_enc.1, 0.02);
+        push_elastic(v3, rf, rng, &format!("{prefix}ffn_gate_shexp.weight"), &[SHARED_INTER, HIDDEN], Encoding::Elastic6, "el6", 0.02);
+        push_elastic(v3, rf, rng, &format!("{prefix}ffn_up_shexp.weight"), &[SHARED_INTER, HIDDEN], Encoding::Elastic6, "el6", 0.02);
+        push_elastic(v3, rf, rng, &format!("{prefix}ffn_down_shexp.weight"), &[HIDDEN, SHARED_INTER], Encoding::Elastic6, "el6", 0.02);
+    };
+
+    // Layer 0: Gated DeltaNet + Routed MoE (`ELASTIC_2/3/4` experts + `ELASTIC_6` core & shared)
+    {
+        let p = "blk.0.";
+        push_hc(&mut v3_tensors, &mut ref_tensors, &mut rng, p, "hc_attn", true);
+        push_hc(&mut v3_tensors, &mut ref_tensors, &mut rng, p, "hc_ffn", true);
+        push_elastic(&mut v3_tensors, &mut ref_tensors, &mut rng, &format!("{p}attn_qkv.weight"), &[CHANNELS, HIDDEN], Encoding::Elastic6, "el6", 0.08);
+        push_elastic(&mut v3_tensors, &mut ref_tensors, &mut rng, &format!("{p}attn_gate.weight"), &[INNER, HIDDEN], Encoding::Elastic6, "el6", 0.08);
+        push_elastic(&mut v3_tensors, &mut ref_tensors, &mut rng, &format!("{p}ssm_out.weight"), &[HIDDEN, INNER], Encoding::Elastic6, "el6", 0.08);
+        push_bf16_both(&mut v3_tensors, &mut ref_tensors, &mut rng, &format!("{p}ssm_alpha.weight"), &[V_HEADS, HIDDEN], 0.08);
+        push_bf16_both(&mut v3_tensors, &mut ref_tensors, &mut rng, &format!("{p}ssm_beta.weight"), &[V_HEADS, HIDDEN], 0.08);
+        let conv_vals: Vec<f32> = (0..(CHANNELS * CONV_K) as usize).map(|_| rng.next_f32(0.15)).collect();
+        push_f32_both(&mut v3_tensors, &mut ref_tensors, &format!("{p}ssm_conv1d.weight"), &[CHANNELS, CONV_K], &conv_vals);
+        let dt_vals: Vec<f32> = (0..V_HEADS as usize).map(|i| -0.5 + 0.2 * (i as f32)).collect();
+        push_f32_both(&mut v3_tensors, &mut ref_tensors, &format!("{p}ssm_dt.bias"), &[V_HEADS], &dt_vals);
+        let a_vals: Vec<f32> = (0..V_HEADS as usize).map(|i| -0.3 - 0.1 * (i as f32)).collect();
+        push_f32_both(&mut v3_tensors, &mut ref_tensors, &format!("{p}ssm_a"), &[V_HEADS], &a_vals);
+        push_f32_both(&mut v3_tensors, &mut ref_tensors, &format!("{p}ssm_norm.weight"), &[STATE_SIZE], &vec![1.0; STATE_SIZE as usize]);
+        push_moe(&mut v3_tensors, &mut ref_tensors, &mut rng, p, (Encoding::Elastic2, "el4p2"), (Encoding::Elastic3, "el4p3"), (Encoding::Elastic4, "el4p4"));
+    }
+
+    // Layer 1: N-gram PLE + QSA Attention + Routed MoE (`ELASTIC_1/2/3` experts + `ELASTIC_6` core & shared)
+    {
+        let p = "blk.1.";
+        push_elastic(&mut v3_tensors, &mut ref_tensors, &mut rng, &format!("{p}ple_key.weight"), &[WIDE, PLE_EMB], Encoding::Elastic6, "el6", 0.08);
+        push_elastic(&mut v3_tensors, &mut ref_tensors, &mut rng, &format!("{p}ple_value.weight"), &[HIDDEN, PLE_EMB], Encoding::Elastic6, "el6", 0.08);
+        push_f32_both(&mut v3_tensors, &mut ref_tensors, &format!("{p}ple_norm_key.weight"), &[WIDE], &vec![1.0; WIDE as usize]);
+        push_f32_both(&mut v3_tensors, &mut ref_tensors, &format!("{p}ple_norm_query.weight"), &[WIDE], &vec![1.0; WIDE as usize]);
+        push_f32_both(&mut v3_tensors, &mut ref_tensors, &format!("{p}ple_norm_conv.weight"), &[WIDE], &vec![1.0; WIDE as usize]);
+        let pconv_vals: Vec<f32> = (0..(WIDE * CONV_K) as usize).map(|_| rng.next_f32(0.1)).collect();
+        push_f32_both(&mut v3_tensors, &mut ref_tensors, &format!("{p}ple_conv1d.weight"), &[WIDE, CONV_K], &pconv_vals);
+
+        push_hc(&mut v3_tensors, &mut ref_tensors, &mut rng, p, "hc_attn", true);
+        push_hc(&mut v3_tensors, &mut ref_tensors, &mut rng, p, "hc_ffn", true);
+        push_elastic(&mut v3_tensors, &mut ref_tensors, &mut rng, &format!("{p}attn_q.weight"), &[HEADS * HEAD_DIM * 2, HIDDEN], Encoding::Elastic6, "el6", 0.08);
+        push_elastic(&mut v3_tensors, &mut ref_tensors, &mut rng, &format!("{p}attn_k.weight"), &[KV_HEADS * HEAD_DIM, HIDDEN], Encoding::Elastic6, "el6", 0.08);
+        push_elastic(&mut v3_tensors, &mut ref_tensors, &mut rng, &format!("{p}attn_v.weight"), &[KV_HEADS * HEAD_DIM, HIDDEN], Encoding::Elastic6, "el6", 0.08);
+        push_elastic(&mut v3_tensors, &mut ref_tensors, &mut rng, &format!("{p}attn_output.weight"), &[HIDDEN, HEADS * HEAD_DIM], Encoding::Elastic6, "el6", 0.08);
+        push_f32_both(&mut v3_tensors, &mut ref_tensors, &format!("{p}attn_q_norm.weight"), &[HEAD_DIM], &vec![1.0; HEAD_DIM as usize]);
+        push_f32_both(&mut v3_tensors, &mut ref_tensors, &format!("{p}attn_k_norm.weight"), &[HEAD_DIM], &vec![1.0; HEAD_DIM as usize]);
+        push_elastic(&mut v3_tensors, &mut ref_tensors, &mut rng, &format!("{p}indexer.q_proj.weight"), &[IDX_HEADS * IDX_DIM, HIDDEN], Encoding::Elastic6, "el6", 0.08);
+        push_elastic(&mut v3_tensors, &mut ref_tensors, &mut rng, &format!("{p}indexer.k_proj.weight"), &[IDX_DIM, HIDDEN], Encoding::Elastic6, "el6", 0.08);
+        push_f32_both(&mut v3_tensors, &mut ref_tensors, &format!("{p}indexer.q_norm.weight"), &[IDX_DIM], &vec![1.0; IDX_DIM as usize]);
+        push_f32_both(&mut v3_tensors, &mut ref_tensors, &format!("{p}indexer.k_norm.weight"), &[IDX_DIM], &vec![1.0; IDX_DIM as usize]);
+        push_moe(&mut v3_tensors, &mut ref_tensors, &mut rng, p, (Encoding::Elastic1, "el4p1"), (Encoding::Elastic2, "el4p2"), (Encoding::Elastic3, "el4p3"));
+    }
+
+    // Exit HyperConnection + `lm_head` (`output.weight`) in `ELASTIC_6`
+    push_hc(&mut v3_tensors, &mut ref_tensors, &mut rng, "", "output_hc", false);
+    push_elastic(&mut v3_tensors, &mut ref_tensors, &mut rng, "output.weight", &[VOCAB, HIDDEN], Encoding::Elastic6, "el6", 0.15);
+
+    let base_meta = || -> Vec<(&'static str, MetaVal)> {
+        vec![
+            ("general.architecture", MetaVal::Str("qwen4exp".into())),
+            ("qwen4exp.block_count", MetaVal::U32(2)),
+            ("qwen4exp.context_length", MetaVal::U32(128)),
+            ("qwen4exp.embedding_length", MetaVal::U32(HIDDEN as u32)),
+            ("qwen4exp.feed_forward_length", MetaVal::U32(INTER as u32)),
+            ("qwen4exp.expert_count", MetaVal::U32(EXPERTS as u32)),
+            ("qwen4exp.expert_used_count", MetaVal::U32(EXPERTS_USED as u32)),
+            ("qwen4exp.expert_feed_forward_length", MetaVal::U32(INTER as u32)),
+            ("qwen4exp.expert_shared_feed_forward_length", MetaVal::U32(SHARED_INTER as u32)),
+            ("qwen4exp.attention.head_count", MetaVal::U32(HEADS as u32)),
+            ("qwen4exp.attention.head_count_kv", MetaVal::U32(KV_HEADS as u32)),
+            ("qwen4exp.attention.key_length", MetaVal::U32(HEAD_DIM as u32)),
+            ("qwen4exp.attention.value_length", MetaVal::U32(HEAD_DIM as u32)),
+            ("qwen4exp.attention.layer_norm_rms_epsilon", MetaVal::F32(1e-6)),
+            ("qwen4exp.full_attention_interval", MetaVal::U32(2)),
+            ("qwen4exp.rope.dimension_count", MetaVal::U32(ROPE_DIM as u32)),
+            ("qwen4exp.rope.freq_base", MetaVal::F32(10_000.0)),
+            ("qwen4exp.rope.dimension_sections", MetaVal::U32Arr(vec![8, 4, 4, 0])),
+            ("qwen4exp.ssm.conv_kernel", MetaVal::U32(CONV_K as u32)),
+            ("qwen4exp.ssm.state_size", MetaVal::U32(STATE_SIZE as u32)),
+            ("qwen4exp.ssm.group_count", MetaVal::U32(K_HEADS as u32)),
+            ("qwen4exp.ssm.time_step_rank", MetaVal::U32(V_HEADS as u32)),
+            ("qwen4exp.ssm.inner_size", MetaVal::U32(INNER as u32)),
+            ("qwen4exp.hyper_connection.count", MetaVal::U32(STREAMS as u32)),
+            ("qwen4exp.hyper_connection.low_rank", MetaVal::U32(RANK as u32)),
+            ("qwen4exp.attention.indexer.head_count", MetaVal::U32(IDX_HEADS as u32)),
+            ("qwen4exp.attention.indexer.key_length", MetaVal::U32(IDX_DIM as u32)),
+            ("qwen4exp.attention.indexer.top_k", MetaVal::U32(IDX_TOP_K as u32)),
+            ("qwen4exp.attention.compress_ratios", MetaVal::U32Arr(vec![0, 4])),
+            ("qwen4exp.embedding_length_per_layer_input", MetaVal::U32(PLE_WIDTH as u32)),
+            ("qwen4exp.ple.layers", MetaVal::U32Arr(vec![1])),
+            ("qwen4exp.ple.ngram_size", MetaVal::U32(PLE_NGRAM as u32)),
+            ("qwen4exp.ple.eos_token_id", MetaVal::U32(0)),
+            ("qwen4exp.ple.heads_per_ngram", MetaVal::U32(PLE_HEADS_PER as u32)),
+            ("qwen4exp.ple.layer_multipliers", MetaVal::U32Arr(vec![131, 257])),
+            ("qwen4exp.ple.head_vocab_sizes", MetaVal::U32Arr(vec![256, 256])),
+            ("qwen4exp.ple.head_offsets", MetaVal::U32Arr(vec![0, 256])),
+            ("qwen4exp.ple.conv_kernel", MetaVal::U32(CONV_K as u32)),
+        ]
+    };
+
+    let mut v3_meta = base_meta();
+    v3_meta.push(("magnitude.input_basis.version", MetaVal::U32(1)));
+    v3_meta.push(("magnitude.input_basis.kind", MetaVal::Str("rht256".into())));
+    v3_meta.push(("magnitude.input_basis.seed", MetaVal::U64(RHT_SEED)));
+    let ref_meta = base_meta();
+
+    let directory = std::env::temp_dir().join(format!(
+        "magnitude-qwen4-v3-parity-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&directory).unwrap();
+    let v3_path = directory.join("qwen4exp-unified-v3.gguf");
+    let ref_path = directory.join("qwen4exp-f32-ref.gguf");
+    write_gguf_file(&v3_path, &v3_meta, &v3_tensors);
+    write_gguf_file(&ref_path, &ref_meta, &ref_tensors);
+
+    let v3_pkg = Arc::new(Package::open(&v3_path).unwrap());
+    let ref_pkg = Arc::new(Package::open(&ref_path).unwrap());
+    let v3_def = Rc::new(magnitude_family_qwen4exp::inspect_package(&v3_pkg).unwrap());
+    let ref_def = Rc::new(magnitude_family_qwen4exp::inspect_package(&ref_pkg).unwrap());
+
+    let run_model = |catalog: &seismic::Devices,
+                     definition: &Rc<ModelDefinition>,
+                     package: &Arc<Package>,
+                     backend: seismic::BackendName|
+     -> (Vec<f32>, Vec<f32>) {
+        let (mut domain, mut bindings, _, _) = load_read(&LoadRequest {
+            catalog,
+            definition,
+            package,
+            backend,
+            limits: ResourceLimits { max_selected_rows: 4, ..limits(4, false, 1, 4) },
+            banked: Banked::Resident,
+            method: PlannedMethod::Plain,
+            codec: KvCodec::Dense,
+            machine: Machine::Live,
+            pass: None,
+        });
+        let req = RequestId(1);
+        domain.install_input(req, PreparedModelInput::continuation_only()).unwrap();
+        domain.open_served(&mut bindings, req, None).unwrap();
+
+        let make_op = |kind: WorkKind, toks: &[u32], pos: usize| -> Operation {
+            Operation::Forward {
+                request: req,
+                kind,
+                tokens: toks.iter().map(|&t| TokenId(t)).collect(),
+                position: pos,
+                conditioning: None,
+                demand: crate::batching::Demand::SELECT | crate::batching::Demand::LOGITS,
+                select: vec![SelectSpec {
+                    sampling: Sampling::Greedy,
+                    seed: 0,
+                    position: pos + toks.len() - 1,
+                    domain: 0,
+                    mask: None,
+                    shaping: Shaping::default(),
+                    history: None,
+                }],
+                committed: toks.len(),
+                prime: None,
+                front: Vec::new(),
+                chain: None,
+            }
+        };
+
+        let (pre_out, returned) = run(&mut domain, bindings, make_op(WorkKind::Prefill, &[7, 19, 42, 103], 0), false, backend);
+        let Outcome::Forward { rows: pre_rows, .. } = pre_out else { panic!("prefill outcome") };
+        let pre_logits: Vec<f32> = pre_rows
+            .last()
+            .and_then(|r| r.logits.as_ref())
+            .expect("prefill logits")
+            .read_to_host()
+            .unwrap();
+
+        let (dec_out, _returned) = run(&mut domain, returned, make_op(WorkKind::Decode, &[55], 4), false, backend);
+        let Outcome::Forward { rows: dec_rows, .. } = dec_out else { panic!("decode outcome") };
+        let dec_logits: Vec<f32> = dec_rows
+            .last()
+            .and_then(|r| r.logits.as_ref())
+            .expect("decode logits")
+            .read_to_host()
+            .unwrap();
+
+        (pre_logits, dec_logits)
+    };
+
+    let _placement = crate::test_support::process_placement();
+    let catalog = seismic::Devices::discover(&[]).expect("devices are discovered");
+    let (ref_pre, ref_dec) = run_model(&catalog, &ref_def, &ref_pkg, seismic::BackendName::Cpu);
+    assert!(
+        ref_pre.iter().all(|v| v.is_finite()) && ref_dec.iter().all(|v| v.is_finite()),
+        "ref logits non-finite: pre={:?} dec={:?}",
+        &ref_pre[..8.min(ref_pre.len())],
+        &ref_dec[..8.min(ref_dec.len())],
+    );
+
+    let backends = [
+        seismic::BackendName::Cpu,
+        seismic::BackendName::Metal,
+        seismic::BackendName::Cuda,
+        seismic::BackendName::Vulkan,
+    ];
+    for backend in backends.into_iter().filter(|&b| available(&catalog, b)) {
+        let (v3_pre, v3_dec) = run_model(&catalog, &v3_def, &v3_pkg, backend);
+        let kl_pre = kl_of(&ref_pre, &v3_pre);
+        let kl_dec = kl_of(&ref_dec, &v3_dec);
+        let max_pre = ref_pre.iter().zip(&v3_pre).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let max_dec = ref_dec.iter().zip(&v3_dec).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        eprintln!(
+            "qwen4exp_unified_v3_parity backend={backend:?}: prefill KL={kl_pre:.3e} max_diff={max_pre:.4e} | decode KL={kl_dec:.3e} max_diff={max_dec:.4e}"
+        );
+        assert!(
+            kl_pre < 1e-3 && kl_dec < 1e-3,
+            "{backend:?}: Qwen4 Unified V3 parity failed: prefill KL={kl_pre:.3e} (max={max_pre:.4e}), decode KL={kl_dec:.3e} (max={max_dec:.4e})"
+        );
+    }
+
+    std::fs::remove_dir_all(&directory).ok();
+}
+
+/// Full end-to-end Unified V3 `qwen4exp` + MTP prediction head parity test:
+/// - `magnitude.input_basis.{version=1, kind="rht256", seed=0x52485432}`,
+/// - `blk.0`: Gated DeltaNet (`ELASTIC_6`) + Fused Routed MoE (`ELASTIC_2/3/4`
+///   rotated routed experts + unrotated `BF16` shared expert -> exercises
+///   `FeedForwardProgramSlot::Routed` with `input_basis = true` and
+///   `qualify_routed` with `RHT = 1`),
+/// - `blk.1`: N-gram PLE (`IQ4_NL`) + QSA Attention (`ELASTIC_6`) + General
+///   Routed MoE (`ELASTIC_1/2/3` routed experts + `ELASTIC_6` shared expert),
+/// - `blk.2` (`nextn_predict_layers = 1`, mirrors `blk.40` in real Unified V3
+///   GGUFs): unrotated `MXFP4` routed + shared experts, unrotated `BF16`
+///   attention / hyper-connections / `eh_proj`, sharing the target's ROTATED
+///   `ELASTIC_6` `output.weight` (`lm_head`).
+///
+/// Verifies:
+/// 1. Inspection attaches `Rht256` to `blk.0`/`blk.1` Elastic routed experts
+///    and `None` to `blk.2` unrotated `MXFP4` MTP routed + shared experts.
+/// 2. Qualification passes for fused `RoutedBinding { input_basis: true }`,
+///    unrotated MTP `RoutedBinding { input_basis: false }`, and rotated
+///    `ELASTIC_6` target + head readout (`block_fwht_256` + `readout_project_rows`).
+/// 3. Target prefill logits AND chained 2-step MTP head proposals + confidences
+///    match an exact dequantized, inverse-rotated plain F32 reference GGUF
+///    across every available backend.
+#[test]
+fn qwen4exp_unified_v3_rht256_mtp_mxfp4_head_parity() {
+    use seismic_lang::registry;
+    use std::io::Write;
+
+    const VOCAB: u64 = 256;
+    const HIDDEN: u64 = 256;
+    const STREAMS: u64 = 4;
+    const WIDE: u64 = STREAMS * HIDDEN;
+    const RANK: u64 = 256;
+    const HEADS: u64 = 4;
+    const KV_HEADS: u64 = 2;
+    const HEAD_DIM: u64 = 64;
+    const ROPE_DIM: u64 = 32;
+    const IDX_HEADS: u64 = 2;
+    const IDX_DIM: u64 = 64;
+    const IDX_TOP_K: u64 = 16;
+    const CONV_K: u64 = 4;
+    const K_HEADS: u64 = 2;
+    const V_HEADS: u64 = 4;
+    const STATE_SIZE: u64 = 64;
+    const INNER: u64 = V_HEADS * STATE_SIZE;
+    const CHANNELS: u64 = (2 * K_HEADS + V_HEADS) * STATE_SIZE;
+    const EXPERTS: u64 = 4;
+    const EXPERTS_USED: u64 = 2;
+    const INTER: u64 = 256;
+    const SHARED_INTER: u64 = 256;
+    const PLE_WIDTH: u64 = 128;
+    const PLE_NGRAM: u64 = 2;
+    const PLE_HEADS_PER: u64 = 2;
+    const PLE_ROWS: u64 = 512;
+    const PLE_EMB: u64 = (PLE_NGRAM - 1) * PLE_HEADS_PER * PLE_WIDTH;
+    const RHT_SEED: u64 = magnitude_kernels::constants::RHT_FIXED_SEED;
+    const RHT_MASK: [u32; 8] = [
+        0x20BC34D8, 0xF2B42B43, 0x7C172A2E, 0x06F6B8B3,
+        0x927E0481, 0xA67BA805, 0x2A8A92A0, 0x363BB1DB,
+    ];
+
+    fn f32_to_f16_bits(v: f32) -> u16 {
+        let b = v.to_bits();
+        let sign = ((b >> 16) & 0x8000) as u16;
+        let exp = ((b >> 23) & 0xff) as i32 - 127 + 15;
+        let frac = b & 0x7fffff;
+        if exp <= 0 {
+            sign
+        } else if exp >= 31 {
+            sign | 0x7c00
+        } else {
+            sign | ((exp as u16) << 10) | ((frac >> 13) as u16)
+        }
+    }
+
+    fn inv_rht256_rows(rows: &mut [f32], cols: usize) {
+        assert_eq!(cols % 256, 0);
+        for row in rows.chunks_exact_mut(cols) {
+            for blk in row.chunks_exact_mut(256) {
+                let mut step = 1usize;
+                while step < 256 {
+                    let stride = step * 2;
+                    for base in (0..256).step_by(stride) {
+                        for j in 0..step {
+                            let a = blk[base + j];
+                            let b = blk[base + j + step];
+                            blk[base + j] = a + b;
+                            blk[base + j + step] = a - b;
+                        }
+                    }
+                    step = stride;
+                }
+                for (lane, val) in blk.iter_mut().enumerate() {
+                    let bit = (RHT_MASK[lane >> 5] >> (lane & 31)) & 1;
+                    let s = if bit != 0 { -1.0f32 } else { 1.0f32 };
+                    *val = (*val * (1.0f32 / 16.0f32)) * s;
+                }
+            }
+        }
+    }
+
+    struct XorShift(u64);
+    impl XorShift {
+        fn next_u64(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+        fn next_f32(&mut self, amp: f32) -> f32 {
+            let u = ((self.next_u64() >> 40) as f32) * (1.0 / ((1u64 << 24) as f32));
+            (u * 2.0 - 1.0) * amp
+        }
+    }
+
+    enum MetaVal {
+        U32(u32),
+        U64(u64),
+        F32(f32),
+        Str(String),
+        U32Arr(Vec<u32>),
+        BoolArr(Vec<bool>),
+    }
+
+    struct TensorEntry {
+        name: String,
+        shape: Vec<u64>,
+        encoding: Encoding,
+        bytes: Vec<u8>,
+    }
+
+    fn write_gguf_file(path: &std::path::Path, meta: &[(&str, MetaVal)], tensors: &[TensorEntry]) {
+        let mut hdr = Vec::new();
+        let push_str = |buf: &mut Vec<u8>, s: &str| {
+            buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            buf.extend_from_slice(s.as_bytes());
+        };
+        hdr.extend_from_slice(b"GGUF");
+        hdr.extend_from_slice(&3u32.to_le_bytes());
+        hdr.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+        hdr.extend_from_slice(&(meta.len() as u64).to_le_bytes());
+        for (k, v) in meta {
+            push_str(&mut hdr, k);
+            match v {
+                MetaVal::U32(x) => {
+                    hdr.extend_from_slice(&4u32.to_le_bytes());
+                    hdr.extend_from_slice(&x.to_le_bytes());
+                }
+                MetaVal::U64(x) => {
+                    hdr.extend_from_slice(&10u32.to_le_bytes());
+                    hdr.extend_from_slice(&x.to_le_bytes());
+                }
+                MetaVal::F32(x) => {
+                    hdr.extend_from_slice(&6u32.to_le_bytes());
+                    hdr.extend_from_slice(&x.to_le_bytes());
+                }
+                MetaVal::Str(s) => {
+                    hdr.extend_from_slice(&8u32.to_le_bytes());
+                    push_str(&mut hdr, s);
+                }
+                MetaVal::U32Arr(arr) => {
+                    hdr.extend_from_slice(&9u32.to_le_bytes());
+                    hdr.extend_from_slice(&4u32.to_le_bytes());
+                    hdr.extend_from_slice(&(arr.len() as u64).to_le_bytes());
+                    for x in arr {
+                        hdr.extend_from_slice(&x.to_le_bytes());
+                    }
+                }
+                MetaVal::BoolArr(arr) => {
+                    hdr.extend_from_slice(&9u32.to_le_bytes());
+                    hdr.extend_from_slice(&7u32.to_le_bytes());
+                    hdr.extend_from_slice(&(arr.len() as u64).to_le_bytes());
+                    for &x in arr {
+                        hdr.push(u8::from(x));
+                    }
+                }
+            }
+        }
+        let mut offset = 0usize;
+        for t in tensors {
+            offset = offset.div_ceil(32) * 32;
+            push_str(&mut hdr, &t.name);
+            hdr.extend_from_slice(&(t.shape.len() as u32).to_le_bytes());
+            for &ext in t.shape.iter().rev() {
+                hdr.extend_from_slice(&ext.to_le_bytes());
+            }
+            hdr.extend_from_slice(&(t.encoding as u32).to_le_bytes());
+            hdr.extend_from_slice(&(offset as u64).to_le_bytes());
+            offset += t.bytes.len();
+        }
+        hdr.resize(hdr.len().div_ceil(32) * 32, 0);
+        let file = std::fs::File::create(path).unwrap();
+        let mut w = std::io::BufWriter::new(file);
+        w.write_all(&hdr).unwrap();
+        let mut written = 0usize;
+        for t in tensors {
+            let pad = written.div_ceil(32) * 32 - written;
+            if pad > 0 {
+                w.write_all(&[0u8; 32][..pad]).unwrap();
+                written += pad;
+            }
+            w.write_all(&t.bytes).unwrap();
+            written += t.bytes.len();
+        }
+        w.flush().unwrap();
+    }
+
+    fn decode_gguf_elastic(encoding: Encoding, repr: &str, shape: &[u64], bytes: &[u8]) -> Vec<f32> {
+        let gguf_name = match encoding {
+            Encoding::Elastic1 => "gguf_elastic_1",
+            Encoding::Elastic2 => "gguf_elastic_2",
+            Encoding::Elastic3 => "gguf_elastic_3",
+            Encoding::Elastic4 => "gguf_elastic_4",
+            Encoding::Elastic6 => "gguf_elastic_6",
+            other => panic!("unexpected elastic encoding {other:?}"),
+        };
+        let src_id = registry::representation(gguf_name).unwrap();
+        let dst_id = registry::storage(repr, registry::Layout::Packet).unwrap();
+        let conv = registry::representation_conversion(src_id, dst_id).unwrap();
+        let dims: Vec<usize> = shape.iter().map(|&d| d as usize).collect();
+        let converted = seismic_lang::interp::repack(conv.id, &dims, bytes).unwrap();
+        seismic_lang::interp::TensorData::encoded(dst_id, dims, converted)
+            .unwrap()
+            .values()
+            .unwrap()
+            .into_iter()
+            .map(|v| v as f32)
+            .collect()
+    }
+
+    fn decode_mxfp4(shape: &[u64], bytes: &[u8]) -> Vec<f32> {
+        let src_id = registry::representation("gguf_mxfp4").unwrap();
+        let dst_id = registry::storage("mxfp4g32", registry::Layout::Packet).unwrap();
+        let conv = registry::representation_conversion(src_id, dst_id).unwrap();
+        let dims: Vec<usize> = shape.iter().map(|&d| d as usize).collect();
+        let converted = seismic_lang::interp::repack(conv.id, &dims, bytes).unwrap();
+        seismic_lang::interp::TensorData::encoded(dst_id, dims, converted)
+            .unwrap()
+            .values()
+            .unwrap()
+            .into_iter()
+            .map(|v| v as f32)
+            .collect()
+    }
+
+    let make_elastic_packets = |rng: &mut XorShift, encoding: Encoding, shape: &[u64], scale_byte: u8| -> Vec<u8> {
+        let total = shape.iter().product::<u64>() as usize;
+        let grp = encoding.block_elements() as usize;
+        let pb = encoding.block_bytes() as usize;
+        assert_eq!(total % grp, 0);
+        let n_pkts = total / grp;
+        let mut bytes = vec![0u8; n_pkts * pb];
+        for pkt in bytes.chunks_exact_mut(pb) {
+            for b in pkt.iter_mut() {
+                *b = (rng.next_u64() & 0xff) as u8;
+            }
+            pkt[0] = scale_byte;
+            if encoding == Encoding::Elastic6 {
+                assert_eq!(pb, 197);
+                pkt[68] = 0x38;
+            }
+        }
+        bytes
+    };
+
+    let mut rng = XorShift(0xDEAD_BEEF_9001_CAFE);
+    let mut v3_tensors: Vec<TensorEntry> = Vec::new();
+    let mut ref_tensors: Vec<TensorEntry> = Vec::new();
+
+    let push_f32_both = |v3: &mut Vec<TensorEntry>, rf: &mut Vec<TensorEntry>, name: &str, shape: &[u64], vals: &[f32]| {
+        let mut b = Vec::with_capacity(vals.len() * 4);
+        for &v in vals {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        v3.push(TensorEntry { name: name.into(), shape: shape.to_vec(), encoding: Encoding::F32, bytes: b.clone() });
+        rf.push(TensorEntry { name: name.into(), shape: shape.to_vec(), encoding: Encoding::F32, bytes: b });
+    };
+
+    let push_bf16_both = |v3: &mut Vec<TensorEntry>, rf: &mut Vec<TensorEntry>, rng: &mut XorShift, name: &str, shape: &[u64], amp: f32| {
+        let n = shape.iter().product::<u64>() as usize;
+        let mut b_bf16 = Vec::with_capacity(n * 2);
+        let mut b_f32 = Vec::with_capacity(n * 4);
+        for _ in 0..n {
+            let v = rng.next_f32(amp);
+            let bf = (v.to_bits() >> 16) as u16;
+            let rounded = f32::from_bits(u32::from(bf) << 16);
+            b_bf16.extend_from_slice(&bf.to_le_bytes());
+            b_f32.extend_from_slice(&rounded.to_le_bytes());
+        }
+        v3.push(TensorEntry { name: name.into(), shape: shape.to_vec(), encoding: Encoding::BF16, bytes: b_bf16 });
+        rf.push(TensorEntry { name: name.into(), shape: shape.to_vec(), encoding: Encoding::F32, bytes: b_f32 });
+    };
+
+    let push_mxfp4_unrotated = |v3: &mut Vec<TensorEntry>, rf: &mut Vec<TensorEntry>, rng: &mut XorShift, name: &str, shape: &[u64], e8m0: u8| {
+        let total = shape.iter().product::<u64>() as usize;
+        assert_eq!(total % 32, 0);
+        let n_blks = total / 32;
+        let mut bytes = vec![0u8; n_blks * 17];
+        for blk in bytes.chunks_exact_mut(17) {
+            blk[0] = e8m0;
+            for b in &mut blk[1..] {
+                *b = (rng.next_u64() & 0xff) as u8;
+            }
+        }
+        let decoded = decode_mxfp4(shape, &bytes);
+        assert!(decoded.iter().all(|v| v.is_finite()), "{name} (mxfp4) decoded non-finite");
+        let mut ref_bytes = Vec::with_capacity(decoded.len() * 4);
+        for &v in &decoded {
+            ref_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        v3.push(TensorEntry { name: name.into(), shape: shape.to_vec(), encoding: Encoding::Mxfp4, bytes });
+        rf.push(TensorEntry { name: name.into(), shape: shape.to_vec(), encoding: Encoding::F32, bytes: ref_bytes });
+    };
+
+    let push_elastic = |v3: &mut Vec<TensorEntry>,
+                        rf: &mut Vec<TensorEntry>,
+                        rng: &mut XorShift,
+                        name: &str,
+                        shape: &[u64],
+                        encoding: Encoding,
+                        repr: &str,
+                        tscale_amp: f32| {
+        let bytes = make_elastic_packets(rng, encoding, shape, 0x08);
+        let mut decoded = decode_gguf_elastic(encoding, repr, shape, &bytes);
+        assert!(decoded.iter().all(|v| v.is_finite()), "{name} ({repr}) decoded non-finite");
+        let stem = name.strip_suffix(".weight").unwrap();
+        let (outer, rows, cols) = match shape {
+            [m, k] => (1usize, *m as usize, *k as usize),
+            [e, m, k] => (*e as usize, *m as usize, *k as usize),
+            _ => panic!("unexpected shape {shape:?}"),
+        };
+        let mut tscales = Vec::with_capacity(outer);
+        let mut tscale_bytes = Vec::with_capacity(outer * 4);
+        for i in 0..outer {
+            let ts = tscale_amp * (0.75 + 0.13 * ((i % 5) as f32));
+            tscales.push(ts);
+            tscale_bytes.extend_from_slice(&ts.to_le_bytes());
+        }
+        let mut rscales = Vec::with_capacity(outer * rows);
+        let mut rscale_bytes = Vec::with_capacity(outer * rows * 2);
+        for i in 0..outer * rows {
+            let rs_raw = 0.6 + 0.8 * (((i * 17 + 3) % 31) as f32 / 30.0);
+            let rs_bits = f32_to_f16_bits(rs_raw);
+            let rs = half_value(rs_bits);
+            rscales.push(rs);
+            rscale_bytes.extend_from_slice(&rs_bits.to_le_bytes());
+        }
+        for e in 0..outer {
+            let ts = tscales[e];
+            for r in 0..rows {
+                let eff = ts * rscales[e * rows + r];
+                let row_off = (e * rows + r) * cols;
+                for v in &mut decoded[row_off..row_off + cols] {
+                    *v *= eff;
+                }
+            }
+        }
+        inv_rht256_rows(&mut decoded, cols);
+        let mut ref_bytes = Vec::with_capacity(decoded.len() * 4);
+        for &v in &decoded {
+            ref_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        v3.push(TensorEntry { name: name.into(), shape: shape.to_vec(), encoding, bytes });
+        let tscale_shape = if shape.len() == 3 { vec![outer as u64] } else { vec![1u64] };
+        let rscale_shape = if shape.len() == 3 {
+            vec![outer as u64, rows as u64]
+        } else {
+            vec![rows as u64]
+        };
+        v3.push(TensorEntry {
+            name: format!("{stem}.scale"),
+            shape: tscale_shape,
+            encoding: Encoding::F32,
+            bytes: tscale_bytes,
+        });
+        v3.push(TensorEntry {
+            name: format!("{stem}.row_scale"),
+            shape: rscale_shape,
+            encoding: Encoding::F16,
+            bytes: rscale_bytes,
+        });
+        rf.push(TensorEntry { name: name.into(), shape: shape.to_vec(), encoding: Encoding::F32, bytes: ref_bytes });
+    };
+
+    // 1. `token_embd.weight` in `Q8_0` (unrotated) vs exact dequantized F32.
+    {
+        let n_blks = (VOCAB * HIDDEN / 32) as usize;
+        let mut q8_bytes = vec![0u8; n_blks * 34];
+        let d_bits = f32_to_f16_bits(1.0 / 256.0);
+        for blk in q8_bytes.chunks_exact_mut(34) {
+            blk[..2].copy_from_slice(&d_bits.to_le_bytes());
+            for b in &mut blk[2..] {
+                *b = (rng.next_u64() & 0xff) as u8;
+            }
+        }
+        let mut decoded = Vec::with_capacity((VOCAB * HIDDEN) as usize);
+        for blk in q8_bytes.chunks_exact(34) {
+            let d = half_value(u16::from_le_bytes([blk[0], blk[1]]));
+            for &q in &blk[2..] {
+                decoded.push(d * f32::from(q as i8));
+            }
+        }
+        let mut ref_bytes = Vec::with_capacity(decoded.len() * 4);
+        for &v in &decoded {
+            ref_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        v3_tensors.push(TensorEntry {
+            name: "token_embd.weight".into(),
+            shape: vec![VOCAB, HIDDEN],
+            encoding: Encoding::Q8_0,
+            bytes: q8_bytes,
+        });
+        ref_tensors.push(TensorEntry {
+            name: "token_embd.weight".into(),
+            shape: vec![VOCAB, HIDDEN],
+            encoding: Encoding::F32,
+            bytes: ref_bytes,
+        });
+    }
+
+    // 2. `per_layer_token_embd.weight` (`ple_cold`, width 128) in `IQ4_NL`.
+    {
+        let n_blks = (PLE_ROWS * PLE_WIDTH / 32) as usize;
+        let mut iq4_bytes = vec![0u8; n_blks * 18];
+        let d_bits = f32_to_f16_bits(1.0 / 256.0);
+        for blk in iq4_bytes.chunks_exact_mut(18) {
+            blk[..2].copy_from_slice(&d_bits.to_le_bytes());
+            for b in &mut blk[2..] {
+                *b = (rng.next_u64() & 0xff) as u8;
+            }
+        }
+        v3_tensors.push(TensorEntry {
+            name: "per_layer_token_embd.weight".into(),
+            shape: vec![PLE_ROWS, PLE_WIDTH],
+            encoding: Encoding::Iq4Nl,
+            bytes: iq4_bytes.clone(),
+        });
+        ref_tensors.push(TensorEntry {
+            name: "per_layer_token_embd.weight".into(),
+            shape: vec![PLE_ROWS, PLE_WIDTH],
+            encoding: Encoding::Iq4Nl,
+            bytes: iq4_bytes,
+        });
+    }
+
+    let push_hc_elastic = |v3: &mut Vec<TensorEntry>, rf: &mut Vec<TensorEntry>, rng: &mut XorShift, prefix: &str, site: &str, inject: bool| {
+        let norm_vals: Vec<f32> = (0..WIDE as usize)
+            .map(|i| 0.9 + 0.2 * ((i % 7) as f32 / 6.0))
+            .collect();
+        push_f32_both(v3, rf, &format!("{prefix}{site}_norm.weight"), &[WIDE], &norm_vals);
+        push_elastic(v3, rf, rng, &format!("{prefix}{site}_up.weight"), &[WIDE, RANK], Encoding::Elastic6, "el6", 0.04);
+        push_elastic(v3, rf, rng, &format!("{prefix}{site}_down.weight"), &[RANK, WIDE], Encoding::Elastic6, "el6", 0.02);
+        if inject {
+            push_elastic(v3, rf, rng, &format!("{prefix}{site}_inject.weight"), &[STREAMS, WIDE], Encoding::Elastic6, "el6", 0.02);
+        }
+    };
+
+    let push_hc_bf16 = |v3: &mut Vec<TensorEntry>, rf: &mut Vec<TensorEntry>, rng: &mut XorShift, prefix: &str, site: &str, inject: bool| {
+        let norm_vals: Vec<f32> = (0..WIDE as usize)
+            .map(|i| 0.9 + 0.2 * ((i % 7) as f32 / 6.0))
+            .collect();
+        push_f32_both(v3, rf, &format!("{prefix}{site}_norm.weight"), &[WIDE], &norm_vals);
+        push_bf16_both(v3, rf, rng, &format!("{prefix}{site}_up.weight"), &[WIDE, RANK], 0.05);
+        push_bf16_both(v3, rf, rng, &format!("{prefix}{site}_down.weight"), &[RANK, WIDE], 0.03);
+        if inject {
+            push_bf16_both(v3, rf, rng, &format!("{prefix}{site}_inject.weight"), &[STREAMS, WIDE], 0.03);
+        }
+    };
+
+    // Layer 0: Gated DeltaNet + FUSED Routed MoE (`ELASTIC_2/3/4` rotated routed experts + unrotated BF16 shared expert).
+    {
+        let p = "blk.0.";
+        push_hc_elastic(&mut v3_tensors, &mut ref_tensors, &mut rng, p, "hc_attn", true);
+        push_hc_elastic(&mut v3_tensors, &mut ref_tensors, &mut rng, p, "hc_ffn", true);
+        push_elastic(&mut v3_tensors, &mut ref_tensors, &mut rng, &format!("{p}attn_qkv.weight"), &[CHANNELS, HIDDEN], Encoding::Elastic6, "el6", 0.08);
+        push_elastic(&mut v3_tensors, &mut ref_tensors, &mut rng, &format!("{p}attn_gate.weight"), &[INNER, HIDDEN], Encoding::Elastic6, "el6", 0.08);
+        push_elastic(&mut v3_tensors, &mut ref_tensors, &mut rng, &format!("{p}ssm_out.weight"), &[HIDDEN, INNER], Encoding::Elastic6, "el6", 0.08);
+        push_bf16_both(&mut v3_tensors, &mut ref_tensors, &mut rng, &format!("{p}ssm_alpha.weight"), &[V_HEADS, HIDDEN], 0.08);
+        push_bf16_both(&mut v3_tensors, &mut ref_tensors, &mut rng, &format!("{p}ssm_beta.weight"), &[V_HEADS, HIDDEN], 0.08);
+        let conv_vals: Vec<f32> = (0..(CHANNELS * CONV_K) as usize).map(|_| rng.next_f32(0.15)).collect();
+        push_f32_both(&mut v3_tensors, &mut ref_tensors, &format!("{p}ssm_conv1d.weight"), &[CHANNELS, CONV_K], &conv_vals);
+        let dt_vals: Vec<f32> = (0..V_HEADS as usize).map(|i| -0.5 + 0.2 * (i as f32)).collect();
+        push_f32_both(&mut v3_tensors, &mut ref_tensors, &format!("{p}ssm_dt.bias"), &[V_HEADS], &dt_vals);
+        let a_vals: Vec<f32> = (0..V_HEADS as usize).map(|i| -0.3 - 0.1 * (i as f32)).collect();
+        push_f32_both(&mut v3_tensors, &mut ref_tensors, &format!("{p}ssm_a"), &[V_HEADS], &a_vals);
+        push_f32_both(&mut v3_tensors, &mut ref_tensors, &format!("{p}ssm_norm.weight"), &[STATE_SIZE], &vec![1.0; STATE_SIZE as usize]);
+        push_bf16_both(&mut v3_tensors, &mut ref_tensors, &mut rng, &format!("{p}ffn_gate_inp.weight"), &[EXPERTS, HIDDEN], 0.08);
+        let sr_vals: Vec<f32> = (0..HIDDEN as usize).map(|_| rng.next_f32(0.08)).collect();
+        push_f32_both(&mut v3_tensors, &mut ref_tensors, &format!("{p}ffn_gate_inp_shexp.weight"), &[HIDDEN], &sr_vals);
+        push_elastic(&mut v3_tensors, &mut ref_tensors, &mut rng, &format!("{p}ffn_gate_exps.weight"), &[EXPERTS, INTER, HIDDEN], Encoding::Elastic2, "el4p2", 0.02);
+        push_elastic(&mut v3_tensors, &mut ref_tensors, &mut rng, &format!("{p}ffn_up_exps.weight"), &[EXPERTS, INTER, HIDDEN], Encoding::Elastic3, "el4p3", 0.02);
+        push_elastic(&mut v3_tensors, &mut ref_tensors, &mut rng, &format!("{p}ffn_down_exps.weight"), &[EXPERTS, HIDDEN, INTER], Encoding::Elastic4, "el4p4", 0.02);
+        // Unrotated BF16 shared expert forces `is_fused == true` -> `RoutedBinding { input_basis: true }`!
+        push_bf16_both(&mut v3_tensors, &mut ref_tensors, &mut rng, &format!("{p}ffn_gate_shexp.weight"), &[SHARED_INTER, HIDDEN], 0.04);
+        push_bf16_both(&mut v3_tensors, &mut ref_tensors, &mut rng, &format!("{p}ffn_up_shexp.weight"), &[SHARED_INTER, HIDDEN], 0.04);
+        push_bf16_both(&mut v3_tensors, &mut ref_tensors, &mut rng, &format!("{p}ffn_down_shexp.weight"), &[HIDDEN, SHARED_INTER], 0.04);
+    }
+
+    // Layer 1: N-gram PLE + QSA Attention + General Routed MoE (`ELASTIC_1/2/3` routed + `ELASTIC_6` shared).
+    {
+        let p = "blk.1.";
+        push_elastic(&mut v3_tensors, &mut ref_tensors, &mut rng, &format!("{p}ple_key.weight"), &[WIDE, PLE_EMB], Encoding::Elastic6, "el6", 0.08);
+        push_elastic(&mut v3_tensors, &mut ref_tensors, &mut rng, &format!("{p}ple_value.weight"), &[HIDDEN, PLE_EMB], Encoding::Elastic6, "el6", 0.08);
+        push_f32_both(&mut v3_tensors, &mut ref_tensors, &format!("{p}ple_norm_key.weight"), &[WIDE], &vec![1.0; WIDE as usize]);
+        push_f32_both(&mut v3_tensors, &mut ref_tensors, &format!("{p}ple_norm_query.weight"), &[WIDE], &vec![1.0; WIDE as usize]);
+        push_f32_both(&mut v3_tensors, &mut ref_tensors, &format!("{p}ple_norm_conv.weight"), &[WIDE], &vec![1.0; WIDE as usize]);
+        let pconv_vals: Vec<f32> = (0..(WIDE * CONV_K) as usize).map(|_| rng.next_f32(0.1)).collect();
+        push_f32_both(&mut v3_tensors, &mut ref_tensors, &format!("{p}ple_conv1d.weight"), &[WIDE, CONV_K], &pconv_vals);
+
+        push_hc_elastic(&mut v3_tensors, &mut ref_tensors, &mut rng, p, "hc_attn", true);
+        push_hc_elastic(&mut v3_tensors, &mut ref_tensors, &mut rng, p, "hc_ffn", true);
+        push_elastic(&mut v3_tensors, &mut ref_tensors, &mut rng, &format!("{p}attn_q.weight"), &[HEADS * HEAD_DIM * 2, HIDDEN], Encoding::Elastic6, "el6", 0.08);
+        push_elastic(&mut v3_tensors, &mut ref_tensors, &mut rng, &format!("{p}attn_k.weight"), &[KV_HEADS * HEAD_DIM, HIDDEN], Encoding::Elastic6, "el6", 0.08);
+        push_elastic(&mut v3_tensors, &mut ref_tensors, &mut rng, &format!("{p}attn_v.weight"), &[KV_HEADS * HEAD_DIM, HIDDEN], Encoding::Elastic6, "el6", 0.08);
+        push_elastic(&mut v3_tensors, &mut ref_tensors, &mut rng, &format!("{p}attn_output.weight"), &[HIDDEN, HEADS * HEAD_DIM], Encoding::Elastic6, "el6", 0.08);
+        push_f32_both(&mut v3_tensors, &mut ref_tensors, &format!("{p}attn_q_norm.weight"), &[HEAD_DIM], &vec![1.0; HEAD_DIM as usize]);
+        push_f32_both(&mut v3_tensors, &mut ref_tensors, &format!("{p}attn_k_norm.weight"), &[HEAD_DIM], &vec![1.0; HEAD_DIM as usize]);
+        push_elastic(&mut v3_tensors, &mut ref_tensors, &mut rng, &format!("{p}indexer.q_proj.weight"), &[IDX_HEADS * IDX_DIM, HIDDEN], Encoding::Elastic6, "el6", 0.08);
+        push_elastic(&mut v3_tensors, &mut ref_tensors, &mut rng, &format!("{p}indexer.k_proj.weight"), &[IDX_DIM, HIDDEN], Encoding::Elastic6, "el6", 0.08);
+        push_f32_both(&mut v3_tensors, &mut ref_tensors, &format!("{p}indexer.q_norm.weight"), &[IDX_DIM], &vec![1.0; IDX_DIM as usize]);
+        push_f32_both(&mut v3_tensors, &mut ref_tensors, &format!("{p}indexer.k_norm.weight"), &[IDX_DIM], &vec![1.0; IDX_DIM as usize]);
+        push_bf16_both(&mut v3_tensors, &mut ref_tensors, &mut rng, &format!("{p}ffn_gate_inp.weight"), &[EXPERTS, HIDDEN], 0.08);
+        let sr_vals: Vec<f32> = (0..HIDDEN as usize).map(|_| rng.next_f32(0.08)).collect();
+        push_f32_both(&mut v3_tensors, &mut ref_tensors, &format!("{p}ffn_gate_inp_shexp.weight"), &[HIDDEN], &sr_vals);
+        push_elastic(&mut v3_tensors, &mut ref_tensors, &mut rng, &format!("{p}ffn_gate_exps.weight"), &[EXPERTS, INTER, HIDDEN], Encoding::Elastic1, "el4p1", 0.02);
+        push_elastic(&mut v3_tensors, &mut ref_tensors, &mut rng, &format!("{p}ffn_up_exps.weight"), &[EXPERTS, INTER, HIDDEN], Encoding::Elastic2, "el4p2", 0.02);
+        push_elastic(&mut v3_tensors, &mut ref_tensors, &mut rng, &format!("{p}ffn_down_exps.weight"), &[EXPERTS, HIDDEN, INTER], Encoding::Elastic3, "el4p3", 0.02);
+        push_elastic(&mut v3_tensors, &mut ref_tensors, &mut rng, &format!("{p}ffn_gate_shexp.weight"), &[SHARED_INTER, HIDDEN], Encoding::Elastic6, "el6", 0.02);
+        push_elastic(&mut v3_tensors, &mut ref_tensors, &mut rng, &format!("{p}ffn_up_shexp.weight"), &[SHARED_INTER, HIDDEN], Encoding::Elastic6, "el6", 0.02);
+        push_elastic(&mut v3_tensors, &mut ref_tensors, &mut rng, &format!("{p}ffn_down_shexp.weight"), &[HIDDEN, SHARED_INTER], Encoding::Elastic6, "el6", 0.02);
+    }
+
+    // Layer 2 (MTP prediction head, mirrors real `blk.40`): unrotated MXFP4 experts + BF16 attention/HC/eh_proj, sharing rotated ELASTIC_6 `output.weight`!
+    {
+        let p = "blk.2.";
+        push_f32_both(&mut v3_tensors, &mut ref_tensors, &format!("{p}nextn.enorm.weight"), &[HIDDEN], &vec![1.0; HIDDEN as usize]);
+        push_f32_both(&mut v3_tensors, &mut ref_tensors, &format!("{p}nextn.hnorm.weight"), &[WIDE], &vec![1.0; WIDE as usize]);
+        push_bf16_both(&mut v3_tensors, &mut ref_tensors, &mut rng, &format!("{p}nextn.eh_proj.weight"), &[HIDDEN, 2 * HIDDEN], 0.08);
+        push_hc_bf16(&mut v3_tensors, &mut ref_tensors, &mut rng, p, "hc_attn", true);
+        push_hc_bf16(&mut v3_tensors, &mut ref_tensors, &mut rng, p, "hc_ffn", true);
+        push_hc_bf16(&mut v3_tensors, &mut ref_tensors, &mut rng, p, "nextn.hc_head", false);
+        push_bf16_both(&mut v3_tensors, &mut ref_tensors, &mut rng, &format!("{p}attn_q.weight"), &[HEADS * HEAD_DIM * 2, HIDDEN], 0.08);
+        push_bf16_both(&mut v3_tensors, &mut ref_tensors, &mut rng, &format!("{p}attn_k.weight"), &[KV_HEADS * HEAD_DIM, HIDDEN], 0.08);
+        push_bf16_both(&mut v3_tensors, &mut ref_tensors, &mut rng, &format!("{p}attn_v.weight"), &[KV_HEADS * HEAD_DIM, HIDDEN], 0.08);
+        push_bf16_both(&mut v3_tensors, &mut ref_tensors, &mut rng, &format!("{p}attn_output.weight"), &[HIDDEN, HEADS * HEAD_DIM], 0.08);
+        push_f32_both(&mut v3_tensors, &mut ref_tensors, &format!("{p}attn_q_norm.weight"), &[HEAD_DIM], &vec![1.0; HEAD_DIM as usize]);
+        push_f32_both(&mut v3_tensors, &mut ref_tensors, &format!("{p}attn_k_norm.weight"), &[HEAD_DIM], &vec![1.0; HEAD_DIM as usize]);
+        push_bf16_both(&mut v3_tensors, &mut ref_tensors, &mut rng, &format!("{p}indexer.q_proj.weight"), &[IDX_HEADS * IDX_DIM, HIDDEN], 0.08);
+        push_bf16_both(&mut v3_tensors, &mut ref_tensors, &mut rng, &format!("{p}indexer.k_proj.weight"), &[IDX_DIM, HIDDEN], 0.08);
+        push_f32_both(&mut v3_tensors, &mut ref_tensors, &format!("{p}indexer.q_norm.weight"), &[IDX_DIM], &vec![1.0; IDX_DIM as usize]);
+        push_f32_both(&mut v3_tensors, &mut ref_tensors, &format!("{p}indexer.k_norm.weight"), &[IDX_DIM], &vec![1.0; IDX_DIM as usize]);
+        push_bf16_both(&mut v3_tensors, &mut ref_tensors, &mut rng, &format!("{p}ffn_gate_inp.weight"), &[EXPERTS, HIDDEN], 0.08);
+        let sr_vals: Vec<f32> = (0..HIDDEN as usize).map(|_| rng.next_f32(0.08)).collect();
+        push_f32_both(&mut v3_tensors, &mut ref_tensors, &format!("{p}ffn_gate_inp_shexp.weight"), &[HIDDEN], &sr_vals);
+        // E8M0 = 121 -> 2^-6 = 1/64 keeps MXFP4 weights in realistic magnitude.
+        push_mxfp4_unrotated(&mut v3_tensors, &mut ref_tensors, &mut rng, &format!("{p}ffn_gate_exps.weight"), &[EXPERTS, INTER, HIDDEN], 121);
+        push_mxfp4_unrotated(&mut v3_tensors, &mut ref_tensors, &mut rng, &format!("{p}ffn_up_exps.weight"), &[EXPERTS, INTER, HIDDEN], 121);
+        push_mxfp4_unrotated(&mut v3_tensors, &mut ref_tensors, &mut rng, &format!("{p}ffn_down_exps.weight"), &[EXPERTS, HIDDEN, INTER], 121);
+        push_mxfp4_unrotated(&mut v3_tensors, &mut ref_tensors, &mut rng, &format!("{p}ffn_gate_shexp.weight"), &[SHARED_INTER, HIDDEN], 121);
+        push_mxfp4_unrotated(&mut v3_tensors, &mut ref_tensors, &mut rng, &format!("{p}ffn_up_shexp.weight"), &[SHARED_INTER, HIDDEN], 121);
+        push_mxfp4_unrotated(&mut v3_tensors, &mut ref_tensors, &mut rng, &format!("{p}ffn_down_shexp.weight"), &[HIDDEN, SHARED_INTER], 121);
+    }
+
+    // Exit HyperConnection + shared rotated `ELASTIC_6` `output.weight` (`lm_head`).
+    push_hc_elastic(&mut v3_tensors, &mut ref_tensors, &mut rng, "", "output_hc", false);
+    push_elastic(&mut v3_tensors, &mut ref_tensors, &mut rng, "output.weight", &[VOCAB, HIDDEN], Encoding::Elastic6, "el6", 0.30);
+
+    let base_meta = || -> Vec<(&'static str, MetaVal)> {
+        vec![
+            ("general.architecture", MetaVal::Str("qwen4exp".into())),
+            ("qwen4exp.block_count", MetaVal::U32(3)),
+            ("qwen4exp.nextn_predict_layers", MetaVal::U32(1)),
+            ("qwen4exp.context_length", MetaVal::U32(128)),
+            ("qwen4exp.embedding_length", MetaVal::U32(HIDDEN as u32)),
+            ("qwen4exp.feed_forward_length", MetaVal::U32(INTER as u32)),
+            ("qwen4exp.expert_count", MetaVal::U32(EXPERTS as u32)),
+            ("qwen4exp.expert_used_count", MetaVal::U32(EXPERTS_USED as u32)),
+            ("qwen4exp.expert_feed_forward_length", MetaVal::U32(INTER as u32)),
+            ("qwen4exp.expert_shared_feed_forward_length", MetaVal::U32(SHARED_INTER as u32)),
+            ("qwen4exp.attention.head_count", MetaVal::U32(HEADS as u32)),
+            ("qwen4exp.attention.head_count_kv", MetaVal::U32(KV_HEADS as u32)),
+            ("qwen4exp.attention.key_length", MetaVal::U32(HEAD_DIM as u32)),
+            ("qwen4exp.attention.value_length", MetaVal::U32(HEAD_DIM as u32)),
+            ("qwen4exp.attention.layer_norm_rms_epsilon", MetaVal::F32(1e-6)),
+            ("qwen4exp.full_attention_interval", MetaVal::U32(2)),
+            ("qwen4exp.attention.recurrent_layers", MetaVal::BoolArr(vec![true, false, false])),
+            ("qwen4exp.rope.dimension_count", MetaVal::U32(ROPE_DIM as u32)),
+            ("qwen4exp.rope.freq_base", MetaVal::F32(10_000.0)),
+            ("qwen4exp.rope.dimension_sections", MetaVal::U32Arr(vec![8, 4, 4, 0])),
+            ("qwen4exp.ssm.conv_kernel", MetaVal::U32(CONV_K as u32)),
+            ("qwen4exp.ssm.state_size", MetaVal::U32(STATE_SIZE as u32)),
+            ("qwen4exp.ssm.group_count", MetaVal::U32(K_HEADS as u32)),
+            ("qwen4exp.ssm.time_step_rank", MetaVal::U32(V_HEADS as u32)),
+            ("qwen4exp.ssm.inner_size", MetaVal::U32(INNER as u32)),
+            ("qwen4exp.hyper_connection.count", MetaVal::U32(STREAMS as u32)),
+            ("qwen4exp.hyper_connection.low_rank", MetaVal::U32(RANK as u32)),
+            ("qwen4exp.attention.indexer.head_count", MetaVal::U32(IDX_HEADS as u32)),
+            ("qwen4exp.attention.indexer.key_length", MetaVal::U32(IDX_DIM as u32)),
+            ("qwen4exp.attention.indexer.top_k", MetaVal::U32(IDX_TOP_K as u32)),
+            ("qwen4exp.attention.compress_ratios", MetaVal::U32Arr(vec![0, 4, 4])),
+            ("qwen4exp.embedding_length_per_layer_input", MetaVal::U32(PLE_WIDTH as u32)),
+            ("qwen4exp.ple.layers", MetaVal::U32Arr(vec![1])),
+            ("qwen4exp.ple.ngram_size", MetaVal::U32(PLE_NGRAM as u32)),
+            ("qwen4exp.ple.eos_token_id", MetaVal::U32(0)),
+            ("qwen4exp.ple.heads_per_ngram", MetaVal::U32(PLE_HEADS_PER as u32)),
+            ("qwen4exp.ple.layer_multipliers", MetaVal::U32Arr(vec![131, 257])),
+            ("qwen4exp.ple.head_vocab_sizes", MetaVal::U32Arr(vec![256, 256])),
+            ("qwen4exp.ple.head_offsets", MetaVal::U32Arr(vec![0, 256])),
+            ("qwen4exp.ple.conv_kernel", MetaVal::U32(CONV_K as u32)),
+        ]
+    };
+
+    let mut v3_meta = base_meta();
+    v3_meta.push(("magnitude.input_basis.version", MetaVal::U32(1)));
+    v3_meta.push(("magnitude.input_basis.kind", MetaVal::Str("rht256".into())));
+    v3_meta.push(("magnitude.input_basis.seed", MetaVal::U64(RHT_SEED)));
+    let ref_meta = base_meta();
+
+    let directory = std::env::temp_dir().join(format!(
+        "magnitude-qwen4-v3-mtp-parity-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&directory).unwrap();
+    let v3_path = directory.join("qwen4exp-unified-v3-mtp.gguf");
+    let ref_path = directory.join("qwen4exp-f32-ref-mtp.gguf");
+    write_gguf_file(&v3_path, &v3_meta, &v3_tensors);
+    write_gguf_file(&ref_path, &ref_meta, &ref_tensors);
+
+    let v3_pkg = Arc::new(Package::open(&v3_path).unwrap());
+    let ref_pkg = Arc::new(Package::open(&ref_path).unwrap());
+    let v3_def = Rc::new(magnitude_family_qwen4exp::inspect_package(&v3_pkg).unwrap());
+    let ref_def = Rc::new(magnitude_family_qwen4exp::inspect_package(&ref_pkg).unwrap());
+
+    // 1. Verify exact `input_basis` binding on target blocks vs unrotated MXFP4 MTP head.
+    fn routed_of(block: &magnitude_family_contracts::Block) -> &magnitude_family_contracts::RoutedFfn {
+        match &block.sublayers[1].op {
+            magnitude_family_contracts::Operator::RoutedFfn(ffn) => ffn.as_ref(),
+            other => panic!("expected RoutedFfn, got {other:?}"),
+        }
+    }
+    let blk0 = routed_of(&v3_def.decoder.blocks[0]);
+    assert_eq!(
+        blk0.input_basis,
+        Some(magnitude_family_contracts::RoutedInputBasis::Rht256 { seed: RHT_SEED, layer: 0 }),
+        "blk.0 Elastic routed experts must bind Rht256"
+    );
+    assert_eq!(
+        blk0.shared.as_ref().unwrap().input_basis,
+        None,
+        "blk.0 BF16 shared expert must stay unrotated (exercises fused RoutedBinding with input_basis=true)"
+    );
+    let blk1 = routed_of(&v3_def.decoder.blocks[1]);
+    assert_eq!(
+        blk1.input_basis,
+        Some(magnitude_family_contracts::RoutedInputBasis::Rht256 { seed: RHT_SEED, layer: 1 }),
+        "blk.1 Elastic routed experts must bind Rht256"
+    );
+    assert_eq!(
+        blk1.shared.as_ref().unwrap().input_basis,
+        Some(magnitude_family_contracts::InputBasis::Rht256 { seed: RHT_SEED }),
+        "blk.1 Elastic shared expert must bind Rht256"
+    );
+    let head_blk = routed_of(&v3_def.head.as_ref().expect("embedded MTP head").blocks[0].blocks[0]);
+    assert_eq!(
+        head_blk.input_basis, None,
+        "MTP head unrotated MXFP4 routed experts must NOT inherit decoder Rht256"
+    );
+    assert_eq!(
+        head_blk.shared.as_ref().unwrap().input_basis, None,
+        "MTP head unrotated MXFP4 shared expert must NOT inherit decoder Rht256"
+    );
+
+    let method = PlannedMethod::Mtp {
+        greedy_proposals: 2,
+        sampled_proposals: 2,
+        widths: crate::DraftWidths::Adaptive,
+    };
+
+    let run_model = |catalog: &seismic::Devices,
+                     definition: &Rc<ModelDefinition>,
+                     package: &Arc<Package>,
+                     backend: seismic::BackendName|
+     -> (Vec<f32>, Vec<crate::Selected>, Vec<f32>) {
+        let (mut domain, mut bindings, _, _) = load_read(&LoadRequest {
+            catalog,
+            definition,
+            package,
+            backend,
+            limits: ResourceLimits { max_selected_rows: 4, ..limits(4, true, 1, 4) },
+            banked: Banked::Resident,
+            method,
+            codec: KvCodec::Dense,
+            machine: Machine::Live,
+            pass: None,
+        });
+        let req = RequestId(1);
+        domain.install_input(req, PreparedModelInput::continuation_only()).unwrap();
+        domain.open_served(&mut bindings, req, None).unwrap();
+
+        let prompt: Vec<TokenId> = [7u32, 19, 42, 103].into_iter().map(TokenId).collect();
+        let greedy = |pos: usize| SelectSpec {
+            sampling: Sampling::Greedy,
+            seed: 0,
+            position: pos,
+            domain: 0,
+            mask: None,
+            shaping: Shaping::default(),
+            history: None,
+        };
+        let pre_op = Operation::Forward {
+            request: req,
+            kind: WorkKind::Prefill,
+            tokens: prompt.clone(),
+            position: 0,
+            conditioning: None,
+            demand: crate::batching::Demand::FEATURES
+                | crate::batching::Demand::SELECT
+                | crate::batching::Demand::LOGITS,
+            select: vec![greedy(prompt.len() - 1)],
+            committed: prompt.len(),
+            prime: Some(crate::Priming {
+                boundary: true,
+                tokens: prompt[1..].to_vec(),
+                position: 0,
+                draft_from: prompt.len(),
+            }),
+            front: Vec::new(),
+            chain: None,
+        };
+        let (pre_out, mut bindings) = run(&mut domain, bindings, pre_op, false, backend);
+        let Outcome::Forward { rows: pre_rows, .. } = pre_out else {
+            panic!("prefill outcome");
+        };
+        let last_row = pre_rows.last().expect("prefill last row");
+        let pre_logits: Vec<f32> = last_row
+            .logits
+            .as_ref()
+            .expect("prefill logits")
+            .read_to_host()
+            .unwrap();
+        let selected_tok = match last_row.selected {
+            Some(crate::Selected::Token(tok)) => tok,
+            other => panic!("expected selected token from prefill, got {other:?}"),
+        };
+        let conditioning = crate::HeadFeatures::Device {
+            features: last_row.features.clone().expect("prefill features"),
+            rows: 1,
+        };
+
+        // Run a 2-step chained MTP head draft conditioned on the target's
+        // boundary features and selected token (exercises unrotated MXFP4 head
+        // block + rotated ELASTIC_6 shared `output.weight`).
+        let head_ops = [Operation::Head {
+            request: req,
+            phase: crate::HeadPhase::Generation,
+            tokens: vec![selected_tok],
+            conditioning,
+            position: prompt.len() - 1,
+            proposals: vec![greedy(prompt.len()), greedy(prompt.len() + 1)],
+            form: crate::DraftForm::Chained,
+        }];
+        let reserved = domain
+            .reserve(&mut bindings, &head_ops)
+            .unwrap_or_else(|e| panic!("head reserve failed: {e}"))
+            .into_resources();
+        let ReservedResources::Head(workspace, output, advances) = reserved else {
+            panic!("expected ReservedResources::Head");
+        };
+        let flight = domain
+            .submit_head(bindings, &head_ops, workspace, output, advances)
+            .unwrap_or_else(|failure| panic!("submit_head failed: {}", failure.error()));
+        let (pendings, _bindings) = domain
+            .finish_head(flight)
+            .unwrap_or_else(|e| panic!("finish_head failed: {e}"));
+        assert_eq!(pendings.len(), 1);
+        let Outcome::Head { proposals, confidence } = pendings[0].outcome().clone() else {
+            panic!("expected Outcome::Head");
+        };
+        let conf = confidence.expect("head draft confidences");
+        assert_eq!(proposals.len(), 2);
+        assert_eq!(conf.len(), 2);
+        (pre_logits, proposals, conf)
+    };
+
+    let _placement = crate::test_support::process_placement();
+    let catalog = seismic::Devices::discover(&[]).expect("devices are discovered");
+    let (ref_pre, ref_proposals, ref_conf) =
+        run_model(&catalog, &ref_def, &ref_pkg, seismic::BackendName::Cpu);
+    assert!(ref_pre.iter().all(|v| v.is_finite()), "ref prefill logits non-finite");
+    assert!(ref_conf.iter().all(|v| v.is_finite() && *v > 0.0), "ref confidences invalid: {ref_conf:?}");
+
+    let backends = [
+        seismic::BackendName::Cpu,
+        seismic::BackendName::Metal,
+        seismic::BackendName::Cuda,
+        seismic::BackendName::Vulkan,
+    ];
+    for backend in backends.into_iter().filter(|&b| available(&catalog, b)) {
+        let (v3_pre, v3_proposals, v3_conf) = run_model(&catalog, &v3_def, &v3_pkg, backend);
+        let kl_pre = kl_of(&ref_pre, &v3_pre);
+        let max_conf_diff = ref_conf
+            .iter()
+            .zip(&v3_conf)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        eprintln!(
+            "qwen4exp_unified_v3_mtp_parity backend={backend:?}: prefill KL={kl_pre:.3e} | ref_proposals={ref_proposals:?} v3_proposals={v3_proposals:?} | ref_conf={ref_conf:?} v3_conf={v3_conf:?} max_conf_diff={max_conf_diff:.4e}"
+        );
+        assert!(
+            kl_pre < 1e-3,
+            "{backend:?}: target prefill KL too large: {kl_pre:.3e}"
+        );
+        assert_eq!(
+            v3_proposals, ref_proposals,
+            "{backend:?}: MTP head proposals diverged from F32 reference (ref={ref_proposals:?}, v3={v3_proposals:?})"
+        );
+        assert!(
+            max_conf_diff < 5e-3,
+            "{backend:?}: MTP head confidences diverged from F32 reference (ref={ref_conf:?}, v3={v3_conf:?}, max_diff={max_conf_diff:.4e})"
+        );
+    }
+
+    std::fs::remove_dir_all(&directory).ok();
+}

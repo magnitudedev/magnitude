@@ -806,12 +806,26 @@ fn rejects_rht256_contract_violations() {
         "expected kind error, got: {err}"
     );
 
-    // 6. Missing seed key.
+    // 6. Absent seed key defaults to the universal fixed RHT256 mask; non-integer seed fails.
     let mut no_seed = build_rht256_ergo_directory(seed);
     no_seed
         .metadata
         .retain(|m| m.name != "magnitude.input_basis.seed");
-    assert!(inspect_components(&no_seed, None, identity()).is_err());
+    let def_fixed = inspect_components(&no_seed, None, identity())
+        .expect("seedless rht256 should default to universal fixed mask");
+    assert_eq!(
+        def_fixed.decoder.input_basis,
+        Some(magnitude_family_contracts::InputBasis::Rht256 {
+            seed: magnitude_artifacts::gguf::RHT256_FIXED_SEED,
+        })
+    );
+    let mut bad_seed = build_rht256_ergo_directory(seed);
+    for entry in &mut bad_seed.metadata {
+        if entry.name == "magnitude.input_basis.seed" {
+            entry.value = Value::Scalar(Scalar::String("bad".into()));
+        }
+    }
+    assert!(inspect_components(&bad_seed, None, identity()).is_err());
 
     // 7. Unknown key under magnitude.input_basis.*.
     let mut unknown_key = build_rht256_ergo_directory(seed);

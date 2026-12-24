@@ -1448,6 +1448,7 @@ pub(crate) mod tests {
                 unpadded_vocabulary: None,
                 softcap: None,
             },
+            input_basis: None,
         }
     }
 

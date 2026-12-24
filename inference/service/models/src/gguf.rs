@@ -922,10 +922,13 @@ impl Quantization {
                 Encoding::F64 | Encoding::I64 => "64-bit",
                 Encoding::F32 | Encoding::I32 => "32-bit",
                 Encoding::F16 | Encoding::BF16 | Encoding::I16 => "16-bit",
-                Encoding::Q8_0 | Encoding::Q8_1 | Encoding::Q8K | Encoding::I8 | Encoding::F8E4M3 => {
-                    "8-bit"
-                }
-                Encoding::Q6K => "6-bit",
+                Encoding::Q8_0
+                | Encoding::Q8_1
+                | Encoding::Q8K
+                | Encoding::I8
+                | Encoding::F8E4M3
+                | Encoding::Elastic8 => "8-bit",
+                Encoding::Q6K | Encoding::Elastic6 => "6-bit",
                 Encoding::Q5_0 | Encoding::Q5_1 | Encoding::Q5K => "5-bit",
                 Encoding::Q4_0
                 | Encoding::Q4_1
@@ -933,15 +936,21 @@ impl Quantization {
                 | Encoding::Iq4Nl
                 | Encoding::Iq4Xs
                 | Encoding::Mxfp4
-                | Encoding::Nvfp4 => "4-bit",
-                Encoding::Q3K | Encoding::Iq3Xxs | Encoding::Iq3S => "3-bit",
+                | Encoding::Nvfp4
+                | Encoding::Elastic4 => "4-bit",
+                Encoding::Q3K | Encoding::Iq3Xxs | Encoding::Iq3S | Encoding::Elastic3 => "3-bit",
                 Encoding::Q2K
                 | Encoding::Iq2Xxs
                 | Encoding::Iq2Xs
                 | Encoding::Iq2S
                 | Encoding::Tq2_0
-                | Encoding::Q2_0 => "2-bit",
-                Encoding::Iq1S | Encoding::Iq1M | Encoding::Tq1_0 | Encoding::Q1_0 => "1-bit",
+                | Encoding::Q2_0
+                | Encoding::Elastic2 => "2-bit",
+                Encoding::Iq1S
+                | Encoding::Iq1M
+                | Encoding::Tq1_0
+                | Encoding::Q1_0
+                | Encoding::Elastic1 => "1-bit",
             },
         }
     }

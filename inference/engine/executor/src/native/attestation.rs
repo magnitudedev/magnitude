@@ -269,6 +269,7 @@ pub(crate) struct AttestedHeadBlock {
     pub feed_forward: AttestedFeedForward,
     pub bank: Option<Box<super::ExpertBankKernels>>,
     pub features: NativeKernel<readout_features_rows::Entry>,
+    pub projection_rht: Option<NativeKernel<magnitude_kernels::block_fwht_256::Entry>>,
     pub logits: ProjectionKernels,
     pub shortlist: Option<super::ShortlistReadoutKernels>,
 }
@@ -305,9 +306,10 @@ pub(crate) struct AttestedDraft {
     pub embedding: NativeKernel<embedding_rows::Entry>,
     pub entry_norm: Option<NativeKernel<post_norm_residual::Entry>>,
     pub head: ProjectionKernels,
-    /// Output-norm feature extraction and 2-bit shortlist readout kernels when
-    /// shortlist drafting is planned for this separate draft.
+    /// Output-norm feature extraction (`readout_features_rows`) used by
+    /// shortlist drafting or online `RHT256`/`WHT256` vocabulary projection.
     pub shortlist_features: Option<NativeKernel<readout_features_rows::Entry>>,
+    pub projection_rht: Option<NativeKernel<magnitude_kernels::block_fwht_256::Entry>>,
     pub shortlist: Option<super::ShortlistReadoutKernels>,
     /// Token selection over the readout vocabulary.
     pub shape: NativeKernel<shape_rows::Entry>,
@@ -1074,273 +1076,169 @@ impl AttestedPrograms {
         Ok(Box::new(NativePreparationCache::prepare_programs(inputs, unprepared)?))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn prepare_for(
-        path: ExecutionPath,
-        planned_device: &PlannedDevice,
-        topology: &ProgramPlan,
+    #[inline(never)]
+    fn attest_blocks(
+        prepared: &NativePreparationCache,
         load: &crate::ModelLoadPlan,
-        limits: TuningLimits,
-        selection_limits: crate::ResourceLimits,
-        method: crate::PlannedMethod,
-        charges: &seismic::Charges,
         tuning: TuningContext<'_>,
-        unprepared: super::tuning::UnpreparedUnits,
-    ) -> Result<Self, CatalogFailure> {
-        let definition = tuning.definition;
-        let mut prepared = Self::prepare_programs_boxed(
-            path,
-            planned_device,
-            topology,
-            load,
-            limits,
-            selection_limits,
-            method,
-            charges,
-            tuning,
-            unprepared,
-        )?;
-        let tuned = std::mem::take(&mut prepared.tuned);
-        let is_block_attn_res = matches!(
-            definition.decoder.residual,
-            magnitude_family_contracts::ResidualForm::BlockAttention { .. }
-        );
-        let report = Self::qualification_report(topology, is_block_attn_res);
-        let target_plan = topology.target();
-        check_rotary_divisors(load, tuning)?;
-        // The decoder blocks of `slots`, whose sublayers' weights `scope`
-        // names: the target's, or those of a draft head reading its history.
-        let attest_blocks = |slots: &[crate::TargetBlockProgramSlot],
-                             scope: fn(SublayerIndex) -> WeightScope|
-         -> Result<Vec<AttestedTargetBlock>, CatalogFailure> {
-            let mut blocks = Vec::with_capacity(slots.len());
-            for (index, block) in slots.iter().enumerate() {
-                let sublayer = |sublayer| {
-                    u32::try_from(index)
-                        .map(|block| scope(SublayerIndex { block, sublayer }))
-                        .map_err(|_| CatalogFailure::Preparation {
-                            entry: "program_factory",
-                            bindings: "target block index".into(),
-                            outcome: "the block index exceeds u32".into(),
-                        })
-                };
-                let [mixer_tail, feed_forward_tail, per_layer_tail] = output_tails(*block);
-                let output_scales = OutputScales {
-                    mixer: output_scale(load, tuning, sublayer(0)?, mixer_tail)?,
-                    feed_forward: output_scale(load, tuning, sublayer(1)?, feed_forward_tail)?,
-                    per_layer: output_scale(load, tuning, sublayer(2)?, per_layer_tail)?,
-                };
-                let per_layer = block
-                    .per_layer()
-                    .map(|binding| {
-                        prepared
-                            .target
-                            .per_layer
-                            .get(&binding)
-                            .cloned()
-                            .ok_or_else(|| missing("per_layer_stages", binding))
+        is_block_attn_res: bool,
+        slots: &[crate::TargetBlockProgramSlot],
+        scope: fn(SublayerIndex) -> WeightScope,
+    ) -> Result<Vec<AttestedTargetBlock>, CatalogFailure> {
+        let mut blocks = Vec::with_capacity(slots.len());
+        for (index, block) in slots.iter().enumerate() {
+            let sublayer = |sublayer| {
+                u32::try_from(index)
+                    .map(|block| scope(SublayerIndex { block, sublayer }))
+                    .map_err(|_| CatalogFailure::Preparation {
+                        entry: "program_factory",
+                        bindings: "target block index".into(),
+                        outcome: "the block index exceeds u32".into(),
                     })
-                    .transpose()?;
-                let mixer = match block.mixer() {
-                    MixerProgramSlot::Attention(_) if is_block_attn_res => {
-                        AttestedMixer::BlockAttention
-                    }
-                    MixerProgramSlot::Attention(binding) => AttestedMixer::Attention(
-                        prepared
-                            .target
-                            .attention
-                            .get(&binding)
-                            .cloned()
-                            .ok_or_else(|| missing("attention_stages", binding))?,
-                    ),
-                    MixerProgramSlot::Recurrent(binding) => AttestedMixer::Recurrent(
-                        prepared
-                            .target
-                            .recurrent
-                            .get(&binding)
-                            .cloned()
-                            .ok_or_else(|| missing("gated_delta_stages", binding))?,
-                    ),
-                    MixerProgramSlot::StateSpace(binding) => AttestedMixer::StateSpace(
-                        prepared
-                            .target
-                            .state_space
-                            .get(&binding)
-                            .cloned()
-                            .ok_or_else(|| missing("state_space_stages", binding))?,
-                    ),
-                    MixerProgramSlot::ShortConv(binding) => AttestedMixer::ShortConv(
-                        prepared
-                            .target
-                            .short_conv
-                            .get(&binding)
-                            .cloned()
-                            .ok_or_else(|| missing("short_conv_stages", binding))?,
-                    ),
-                };
-                let feed_forward = block
-                    .feed_forward()
-                    .map(|slot| match slot {
-                        FeedForwardProgramSlot::Dense(binding) => prepared
-                            .target
-                            .dense
-                            .get(&binding)
-                            .cloned()
-                            .map(AttestedFeedForward::Dense)
-                            .ok_or_else(|| missing("dense_stages", binding)),
-                        FeedForwardProgramSlot::Routed(binding) => prepared
-                            .target
-                            .routed
-                            .get(&binding)
-                            .cloned()
-                            .map(AttestedFeedForward::Routed)
-                            .ok_or_else(|| missing("routed_stages", binding)),
-                        FeedForwardProgramSlot::GeneralRouted(binding) => prepared
-                            .target
-                            .general_routed
-                            .get(&binding)
-                            .cloned()
-                            .map(AttestedFeedForward::GeneralRouted)
-                            .ok_or_else(|| missing("general_routed_stages", binding)),
-                        FeedForwardProgramSlot::Parallel(binding) => prepared
-                            .target
-                            .parallel
-                            .get(&binding)
-                            .cloned()
-                            .map(AttestedFeedForward::Parallel)
-                            .ok_or_else(|| missing("parallel_stages", binding)),
-                    })
-                    .transpose()?;
-                let streams = block
-                    .block_streams()
-                    .map(|binding| {
-                        prepared
-                            .target
-                            .streams
-                            .kernels(binding)
-                            .ok_or_else(|| missing("stream_mix", binding))
-                    })
-                    .transpose()?;
-                let ngram = block
-                    .ngram()
-                    .map(|binding| {
-                        prepared
-                            .target
-                            .ngram
-                            .get(&binding)
-                            .cloned()
-                            .ok_or_else(|| missing("ngram_gate", binding))
-                    })
-                    .transpose()?;
-                // Only the target's routed layers stream: a draft head reading
-                // the target's history runs blocks of its own, held whole.
-                let bank = block
-                    .bank()
-                    .map(|(slot, bank)| {
-                        prepared
-                            .target
-                            .banks
-                            .get(&(slot, bank))
-                            .cloned()
-                            .ok_or_else(|| missing("routed_bank", bank))
-                    })
-                    .transpose()?;
-                blocks.push(AttestedTargetBlock {
-                    mixer,
-                    feed_forward,
-                    output_scales,
-                    per_layer,
-                    streams,
-                    ngram,
-                    bank,
-                    site_refused: None,
-                });
-            }
-            Ok(blocks)
-        };
-        let blocks = attest_blocks(target_plan.blocks(), WeightScope::TargetSublayer)?;
-        let entry_norm = target_plan
-            .entry_norm()
-            .map(|nw| slot(&prepared.target.entry_norm, nw, "post_norm_residual"))
-            .transpose()?;
-        let target = AttestedTarget {
-            residual_features: prepared.target.residual_features.clone(),
-            embedding: slot(
-                &prepared.target.embedding,
-                target_plan.embedding(),
-                "embedding_rows",
-            )?,
-            entry_norm,
-            blocks,
-            readout: prepared
-                .target
-                .readout
-                .get(&target_plan.readout())
-                .cloned()
-                .ok_or_else(|| missing("qwen_readout_stages", target_plan.readout()))?,
-            features: target_plan
-                .features()
-                .map(|binding| slot(&prepared.target.features, binding, "readout_features_rows"))
-                .transpose()?,
-            shape: prepared
-                .glue
-                .shape_rows
-                .clone()
-                .ok_or_else(|| missing("shape_rows", "fixed"))?,
-            sample: prepared
-                .glue
-                .sample_rows
-                .clone()
-                .ok_or_else(|| missing("sample_rows", "fixed"))?,
-            token_copy: prepared.glue.selection_notice.clone(),
-            taps: target_plan
-                .taps()
-                .filter(|t| t.linear_fusion)
-                .map(|taps| {
-                    prepared
-                        .target
-                        .taps
-                        .clone()
-                        .ok_or_else(|| missing("tap_stages", taps))
-                })
-                .transpose()?,
-            per_layer: target_plan
+            };
+            let [mixer_tail, feed_forward_tail, per_layer_tail] = output_tails(*block);
+            let output_scales = OutputScales {
+                mixer: output_scale(load, tuning, sublayer(0)?, mixer_tail)?,
+                feed_forward: output_scale(load, tuning, sublayer(1)?, feed_forward_tail)?,
+                per_layer: output_scale(load, tuning, sublayer(2)?, per_layer_tail)?,
+            };
+            let per_layer = block
                 .per_layer()
                 .map(|binding| {
                     prepared
                         .target
-                        .per_layer_entry
+                        .per_layer
                         .get(&binding)
                         .cloned()
-                        .ok_or_else(|| missing("per_layer_entry_stages", binding))
+                        .ok_or_else(|| missing("per_layer_stages", binding))
                 })
-                .transpose()?,
-            attention_rel_bias: if is_block_attn_res
-                && target_plan
-                    .blocks()
-                    .iter()
-                    .any(|b| matches!(b.mixer(), MixerProgramSlot::Attention(_)))
-            {
-                Some(
+                .transpose()?;
+            let mixer = match block.mixer() {
+                MixerProgramSlot::Attention(_) if is_block_attn_res => {
+                    AttestedMixer::BlockAttention
+                }
+                MixerProgramSlot::Attention(binding) => AttestedMixer::Attention(
                     prepared
-                        .attention_rel_bias
-                        .clone()
-                        .ok_or_else(|| missing("attention_rel_bias", "block_attn_res"))?,
-                )
-            } else {
-                None
-            },
-            block_attn_res_projects: if is_block_attn_res {
-                prepared.block_attn_res_projects.clone()
-            } else {
-                HashMap::new()
-            },
-            block_attn_res_segments: if is_block_attn_res {
-                prepared.block_attn_res_segments.clone()
-            } else {
-                HashMap::new()
-            },
-        };
+                        .target
+                        .attention
+                        .get(&binding)
+                        .cloned()
+                        .ok_or_else(|| missing("attention_stages", binding))?,
+                ),
+                MixerProgramSlot::Recurrent(binding) => AttestedMixer::Recurrent(
+                    prepared
+                        .target
+                        .recurrent
+                        .get(&binding)
+                        .cloned()
+                        .ok_or_else(|| missing("gated_delta_stages", binding))?,
+                ),
+                MixerProgramSlot::StateSpace(binding) => AttestedMixer::StateSpace(
+                    prepared
+                        .target
+                        .state_space
+                        .get(&binding)
+                        .cloned()
+                        .ok_or_else(|| missing("state_space_stages", binding))?,
+                ),
+                MixerProgramSlot::ShortConv(binding) => AttestedMixer::ShortConv(
+                    prepared
+                        .target
+                        .short_conv
+                        .get(&binding)
+                        .cloned()
+                        .ok_or_else(|| missing("short_conv_stages", binding))?,
+                ),
+            };
+            let feed_forward = block
+                .feed_forward()
+                .map(|slot| match slot {
+                    FeedForwardProgramSlot::Dense(binding) => prepared
+                        .target
+                        .dense
+                        .get(&binding)
+                        .cloned()
+                        .map(AttestedFeedForward::Dense)
+                        .ok_or_else(|| missing("dense_stages", binding)),
+                    FeedForwardProgramSlot::Routed(binding) => prepared
+                        .target
+                        .routed
+                        .get(&binding)
+                        .cloned()
+                        .map(AttestedFeedForward::Routed)
+                        .ok_or_else(|| missing("routed_stages", binding)),
+                    FeedForwardProgramSlot::GeneralRouted(binding) => prepared
+                        .target
+                        .general_routed
+                        .get(&binding)
+                        .cloned()
+                        .map(AttestedFeedForward::GeneralRouted)
+                        .ok_or_else(|| missing("general_routed_stages", binding)),
+                    FeedForwardProgramSlot::Parallel(binding) => prepared
+                        .target
+                        .parallel
+                        .get(&binding)
+                        .cloned()
+                        .map(AttestedFeedForward::Parallel)
+                        .ok_or_else(|| missing("parallel_stages", binding)),
+                })
+                .transpose()?;
+            let streams = block
+                .block_streams()
+                .map(|binding| {
+                    prepared
+                        .target
+                        .streams
+                        .kernels(binding)
+                        .ok_or_else(|| missing("stream_mix", binding))
+                })
+                .transpose()?;
+            let ngram = block
+                .ngram()
+                .map(|binding| {
+                    prepared
+                        .target
+                        .ngram
+                        .get(&binding)
+                        .cloned()
+                        .ok_or_else(|| missing("ngram_gate", binding))
+                })
+                .transpose()?;
+            // Only the target's routed layers stream: a draft head reading
+            // the target's history runs blocks of its own, held whole.
+            let bank = block
+                .bank()
+                .map(|(slot, bank)| {
+                    prepared
+                        .target
+                        .banks
+                        .get(&(slot, bank))
+                        .cloned()
+                        .ok_or_else(|| missing("routed_bank", bank))
+                })
+                .transpose()?;
+            blocks.push(AttestedTargetBlock {
+                mixer,
+                feed_forward,
+                output_scales,
+                per_layer,
+                streams,
+                ngram,
+                bank,
+                site_refused: None,
+            });
+        }
+        Ok(blocks)
+    }
+
+    #[inline(never)]
+    fn attest_drafter(
+        prepared: &NativePreparationCache,
+        topology: &ProgramPlan,
+        load: &crate::ModelLoadPlan,
+        tuning: TuningContext<'_>,
+        is_block_attn_res: bool,
+    ) -> Result<Option<AttestedDrafter>, CatalogFailure> {
         let drafter = match (topology.drafter(), prepared.drafter.as_ref()) {
             (None, None) => None,
             (
@@ -1356,7 +1254,14 @@ impl AttestedPrograms {
                     .input
                     .clone()
                     .ok_or_else(|| missing("project_rows", "head input"))?,
-                blocks: attest_blocks(&plan.blocks, WeightScope::HeadSublayer)?,
+                blocks: Self::attest_blocks(
+                    prepared,
+                    load,
+                    tuning,
+                    is_block_attn_res,
+                    &plan.blocks,
+                    WeightScope::HeadSublayer,
+                )?,
                 features: handles
                     .features
                     .clone()
@@ -1485,6 +1390,10 @@ impl AttestedPrograms {
                             })
                             .transpose()?,
                         features: slot(&handles.features, binding, "readout_features_rows")?,
+                        projection_rht: binding
+                            .needs_external_projection_rht()
+                            .then(|| slot(&handles.projection_rht, binding, "block_fwht_256"))
+                            .transpose()?,
                         logits,
                         shortlist: binding
                             .shortlist
@@ -1626,13 +1535,25 @@ impl AttestedPrograms {
                         .head
                         .clone()
                         .ok_or_else(|| missing("readout_head_rows", "draft"))?,
-                    shortlist_features: draft_plan
-                        .shortlist()
-                        .map(|weight| {
+                    shortlist_features: (draft_plan.shortlist().is_some()
+                        || draft_plan
+                            .projection_input_basis()
+                            .is_some_and(|b| b.static_rht_mode().is_none()))
+                    .then(|| {
+                        handles
+                            .shortlist_features
+                            .clone()
+                            .ok_or_else(|| missing("readout_features_rows", "draft"))
+                    })
+                    .transpose()?,
+                    projection_rht: draft_plan
+                        .projection_input_basis()
+                        .filter(|b| b.static_rht_mode().is_none())
+                        .map(|basis| {
                             handles
-                                .shortlist_features
+                                .projection_rht
                                 .clone()
-                                .ok_or_else(|| missing("readout_features_rows", weight))
+                                .ok_or_else(|| missing("block_fwht_256", basis))
                         })
                         .transpose()?,
                     shortlist: draft_plan
@@ -1709,6 +1630,134 @@ impl AttestedPrograms {
                 return Err(missing("drafter", "unexpected"));
             }
         };
+        Ok(drafter)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_for(
+        path: ExecutionPath,
+        planned_device: &PlannedDevice,
+        topology: &ProgramPlan,
+        load: &crate::ModelLoadPlan,
+        limits: TuningLimits,
+        selection_limits: crate::ResourceLimits,
+        method: crate::PlannedMethod,
+        charges: &seismic::Charges,
+        tuning: TuningContext<'_>,
+        unprepared: super::tuning::UnpreparedUnits,
+    ) -> Result<Self, CatalogFailure> {
+        let definition = tuning.definition;
+        let mut prepared = Self::prepare_programs_boxed(
+            path,
+            planned_device,
+            topology,
+            load,
+            limits,
+            selection_limits,
+            method,
+            charges,
+            tuning,
+            unprepared,
+        )?;
+        let tuned = std::mem::take(&mut prepared.tuned);
+        let is_block_attn_res = matches!(
+            definition.decoder.residual,
+            magnitude_family_contracts::ResidualForm::BlockAttention { .. }
+        );
+        let report = Self::qualification_report(topology, is_block_attn_res);
+        let target_plan = topology.target();
+        check_rotary_divisors(load, tuning)?;
+        let blocks = Self::attest_blocks(
+            &prepared,
+            load,
+            tuning,
+            is_block_attn_res,
+            target_plan.blocks(),
+            WeightScope::TargetSublayer,
+        )?;
+        let entry_norm = target_plan
+            .entry_norm()
+            .map(|nw| slot(&prepared.target.entry_norm, nw, "post_norm_residual"))
+            .transpose()?;
+        let target = AttestedTarget {
+            residual_features: prepared.target.residual_features.clone(),
+            embedding: slot(
+                &prepared.target.embedding,
+                target_plan.embedding(),
+                "embedding_rows",
+            )?,
+            entry_norm,
+            blocks,
+            readout: prepared
+                .target
+                .readout
+                .get(&target_plan.readout())
+                .cloned()
+                .ok_or_else(|| missing("qwen_readout_stages", target_plan.readout()))?,
+            features: target_plan
+                .features()
+                .map(|binding| slot(&prepared.target.features, binding, "readout_features_rows"))
+                .transpose()?,
+            shape: prepared
+                .glue
+                .shape_rows
+                .clone()
+                .ok_or_else(|| missing("shape_rows", "fixed"))?,
+            sample: prepared
+                .glue
+                .sample_rows
+                .clone()
+                .ok_or_else(|| missing("sample_rows", "fixed"))?,
+            token_copy: prepared.glue.selection_notice.clone(),
+            taps: target_plan
+                .taps()
+                .filter(|t| t.linear_fusion)
+                .map(|taps| {
+                    prepared
+                        .target
+                        .taps
+                        .clone()
+                        .ok_or_else(|| missing("tap_stages", taps))
+                })
+                .transpose()?,
+            per_layer: target_plan
+                .per_layer()
+                .map(|binding| {
+                    prepared
+                        .target
+                        .per_layer_entry
+                        .get(&binding)
+                        .cloned()
+                        .ok_or_else(|| missing("per_layer_entry_stages", binding))
+                })
+                .transpose()?,
+            attention_rel_bias: if is_block_attn_res
+                && target_plan
+                    .blocks()
+                    .iter()
+                    .any(|b| matches!(b.mixer(), MixerProgramSlot::Attention(_)))
+            {
+                Some(
+                    prepared
+                        .attention_rel_bias
+                        .clone()
+                        .ok_or_else(|| missing("attention_rel_bias", "block_attn_res"))?,
+                )
+            } else {
+                None
+            },
+            block_attn_res_projects: if is_block_attn_res {
+                prepared.block_attn_res_projects.clone()
+            } else {
+                HashMap::new()
+            },
+            block_attn_res_segments: if is_block_attn_res {
+                prepared.block_attn_res_segments.clone()
+            } else {
+                HashMap::new()
+            },
+        };
+        let drafter = Self::attest_drafter(&prepared, topology, load, tuning, is_block_attn_res)?;
         let vision = topology
             .vision()
             .map(|vision_plan| {

@@ -428,6 +428,9 @@ pub struct DraftProgramPlan {
     /// The owned or target-shared vocabulary projection.
     projection: ReadoutHead,
     projection_scope: WeightScope,
+    /// Active input basis when the target-shared vocabulary projection is a
+    /// trellis weight.
+    projection_input_basis: Option<magnitude_family_contracts::InputBasis>,
     /// Narrow coarse vocabulary projection (`Draft, DraftOutput`) when
     /// shortlist drafting is planned for this separate draft.
     shortlist: Option<Element>,
@@ -496,6 +499,10 @@ impl DraftProgramPlan {
 
     pub fn projection_scope(&self) -> WeightScope {
         self.projection_scope
+    }
+
+    pub fn projection_input_basis(&self) -> Option<magnitude_family_contracts::InputBasis> {
+        self.projection_input_basis
     }
 
     pub fn shortlist(&self) -> Option<Element> {
@@ -875,6 +882,7 @@ pub(super) fn derive_program_plan(
                             |scope, kind| planned_scalable(target, scope, kind),
                             active_element,
                             has_vision,
+                            decoder.input_basis,
                         )
                     })
                     .transpose()?,
@@ -915,7 +923,9 @@ pub(super) fn derive_program_plan(
                                     paired.feed_forward.is_some().then_some(feed_forward),
                                     last.then_some(WeightScope::Target),
                                     |scope, kind| lookup(target, scope, kind),
+                                    |scope, kind| planned_scalable(target, scope, kind),
                                     active_element,
+                                    decoder.input_basis,
                                 )
                             },
                             || SinkhornExit::of_decoder(decoder),
@@ -952,6 +962,7 @@ pub(super) fn derive_program_plan(
                             sublayer,
                             decoder,
                             |kind| lookup(target, scope, kind),
+                            |kind| planned_scalable(target, scope, kind),
                             table,
                             active_element,
                             has_vision,
@@ -1009,6 +1020,9 @@ pub(super) fn derive_program_plan(
         },
         head: readout_head,
         activation: active_element,
+        input_basis: decoder
+            .input_basis
+            .filter(|_| readout_head.packed().element.is_trellis()),
     };
     // A selected separate draft is the drafter; a draft head otherwise.
     let separate = head.and(definition.draft.as_ref());
@@ -1067,6 +1081,7 @@ pub(super) fn derive_program_plan(
             (Some(draft), _) => Some(DrafterProgramPlan::Draft(draft_program_plan(
                 draft,
                 decoder.hidden,
+                decoder.input_basis,
                 entry_norm,
                 target,
                 weights,
@@ -1086,6 +1101,10 @@ pub(super) fn derive_program_plan(
                     )?,
                 )),
                 operators::HeadForm::Causal => {
+                    let head_input_basis = (head.component
+                        == magnitude_family_contracts::HeadComponent::Target)
+                        .then_some(decoder.input_basis)
+                        .flatten();
                     let mut slots = Vec::with_capacity(head.depth());
                     let mut banks = Vec::with_capacity(head.depth());
                     for (index, head_block) in head.blocks.iter().enumerate() {
@@ -1102,6 +1121,7 @@ pub(super) fn derive_program_plan(
                             active_element,
                             KvCodec::Dense,
                             Some(decoder.context_limit),
+                            head_input_basis,
                         )?;
                         let streams = operators::streams::StreamsGeometry::from_residual(
                             decoder.hidden,
@@ -1118,7 +1138,9 @@ pub(super) fn derive_program_plan(
                                 Some(feed_forward),
                                 Some(scope),
                                 |scope, kind| lookup(weights, scope, kind),
+                                |scope, kind| planned_scalable(weights, scope, kind),
                                 active_element,
+                                head_input_basis,
                             )
                         })
                         .transpose()?;
@@ -1132,6 +1154,7 @@ pub(super) fn derive_program_plan(
                             |scope, kind| planned_scalable(weights, scope, kind),
                             active_element,
                             false,
+                            head_input_basis,
                         )?;
                         let bank_binding = bank
                             .and_then(|bank| {
@@ -1145,6 +1168,14 @@ pub(super) fn derive_program_plan(
                             })
                             .transpose()?;
                         banks.push(bank_binding);
+                        let projection = planned_readout_recipe(
+                            target,
+                            WeightScope::Target,
+                            readout_choices,
+                        )?;
+                        let projection_input_basis = decoder
+                            .input_basis
+                            .filter(|_| projection.packed().element.is_trellis());
                         slots.push(HeadBinding {
                             streams,
                             conditioning: if head.residual_conditioning() {
@@ -1163,11 +1194,8 @@ pub(super) fn derive_program_plan(
                             } else {
                                 lookup(weights, scope, WeightKind::OutputNorm)?
                             },
-                            projection: planned_readout_recipe(
-                                target,
-                                WeightScope::Target,
-                                readout_choices,
-                            )?,
+                            projection,
+                            projection_input_basis,
                             shortlist: weights
                                 .iter()
                                 .find(|weight| {
@@ -1278,6 +1306,7 @@ fn shared_head_program_plan(
                         |scope, kind| planned_scalable(weights, scope, kind),
                         activation,
                         false,
+                        None,
                     )
                 })
                 .transpose()?,
@@ -1314,6 +1343,7 @@ fn shared_head_program_plan(
 fn draft_program_plan(
     draft: &DraftDefinition,
     hidden: u64,
+    target_input_basis: Option<magnitude_family_contracts::InputBasis>,
     target_entry_norm: Option<Element>,
     target: &[WeightPlan],
     weights: &[WeightPlan],
@@ -1338,6 +1368,7 @@ fn draft_program_plan(
             activation,
             KvCodec::Dense,
             None,
+            None,
         )?;
         let feed_forward_slot = feed_forward_slot(
             &paired
@@ -1349,6 +1380,7 @@ fn draft_program_plan(
             |scope, kind| planned_scalable(weights, scope, kind),
             activation,
             false,
+            None,
         )?;
         let bank_binding = bank
             .and_then(|bank| {
@@ -1398,6 +1430,20 @@ fn draft_program_plan(
             })
         })
         .transpose()?;
+    // The draft's head entry binds the projection's scale port as the
+    // target readout does; the target's projection is read as it is
+    // stored, its planes when a reader of it selected a class.
+    let (projection, projection_scope, projection_input_basis) = if draft.output.is_some() {
+        (
+            planned_readout(weights, WeightScope::Draft)?,
+            WeightScope::Draft,
+            None,
+        )
+    } else {
+        let projection = planned_readout_recipe(target, WeightScope::Target, readout_choices)?;
+        let basis = target_input_basis.filter(|_| projection.packed().element.is_trellis());
+        (projection, WeightScope::Target, basis)
+    };
     Ok(DraftProgramPlan {
         blocks,
         streams,
@@ -1417,19 +1463,9 @@ fn draft_program_plan(
             DraftEmbedding::Own(_) => None,
         },
         output_norm: lookup(weights, WeightScope::Draft, WeightKind::OutputNorm)?,
-        // The draft's head entry binds the projection's scale port as the
-        // target readout does; the target's projection is read as it is
-        // stored, its planes when a reader of it selected a class.
-        projection: if draft.output.is_some() {
-            planned_readout(weights, WeightScope::Draft)?
-        } else {
-            planned_readout_recipe(target, WeightScope::Target, readout_choices)?
-        },
-        projection_scope: if draft.output.is_some() {
-            WeightScope::Draft
-        } else {
-            WeightScope::Target
-        },
+        projection,
+        projection_scope,
+        projection_input_basis,
         shortlist: weights
             .iter()
             .find(|weight| {

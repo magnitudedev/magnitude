@@ -30,6 +30,8 @@ constant constexpr int SHARED_RECIPE = projection::OperandRecipe<
     device int *routes [[buffer(SEISMIC_BUFFER_ROUTES)]],                                   \
     SEISMIC_OUT_SCORES_PARAM(scores_cells),                                                 \
     device const float *expert_scale [[buffer(SEISMIC_BUFFER_EXPERT_SCALE)]],               \
+    device const float *shared_gate_scale [[buffer(SEISMIC_BUFFER_SHARED_GATE_SCALE)]],     \
+    device const float *shared_up_scale [[buffer(SEISMIC_BUFFER_SHARED_UP_SCALE)]],         \
     SEISMIC_RESULT_0_PARAM(normalized_cells),                                               \
     SEISMIC_RESULT_1_PARAM(coefficient_cells),                                              \
     SEISMIC_RESULT_2_PARAM(shared_product_cells),                                           \
@@ -55,11 +57,17 @@ constant constexpr int SHARED_RECIPE = projection::OperandRecipe<
     const projection::Weights<packets::W3> w_up{{shared_up, KERNEL_W3_LAYOUT(k), k}};       \
     const projection::CoherentStore out0{logits, SEISMIC_DIM_E + 1ul, 1ul, 0ul}; \
     const projection::CoherentStore out1{logits, SEISMIC_DIM_E + 1ul, 1ul, SEISMIC_DIM_E}; \
-    const projection::SiluMul<Act> out2{element::Out<Act>(shared_product_cells),            \
-        SEISMIC_RESULT_2_STRIDE_0, SEISMIC_RESULT_2_STRIDE_1}
+    const auto out2 = projection::scaling<(SEISMIC_DIM_SGS + SEISMIC_DIM_SUS != 0), (SEISMIC_DIM_SGS > 1), \
+        (SEISMIC_DIM_SUS > 1)>::wrap(                                                       \
+        projection::SiluMul<Act>{element::Out<Act>(shared_product_cells),                   \
+            SEISMIC_RESULT_2_STRIDE_0, SEISMIC_RESULT_2_STRIDE_1},                          \
+        projection::dense_scale_ref<(SEISMIC_DIM_SGS > 1)>(shared_gate_scale, SEISMIC_DIM_SGS, \
+            SEISMIC_SHARED_GATE_SCALE_STRIDE_0),                                            \
+        projection::dense_scale_ref<(SEISMIC_DIM_SUS > 1)>(shared_up_scale, SEISMIC_DIM_SUS, \
+            SEISMIC_SHARED_UP_SCALE_STRIDE_0))
 
 #define PROJECTION_SEGMENT_RECIPE(s) ((s) == 2 ? SHARED_RECIPE : 0)
-#define PROJECTION_SEGMENT_INPUT(s, name) const auto name = raw
+#define PROJECTION_SEGMENT_INPUT(s, name) const auto name = projection::with_rht<((s) == 2 ? uint(SEISMIC_STATIC_SRHT) : 0u)>(raw)
 
 #define PROJECTION_ORDERED_EPILOGUE(ordered_tiles)                                          \
     do {                                                                                    \

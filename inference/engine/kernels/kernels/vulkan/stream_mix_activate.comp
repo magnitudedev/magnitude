@@ -1,0 +1,24 @@
+// stream_mix_activate (contract and portable body in streams.seismic).
+#define KERNEL_A SEISMIC_ELEMENT_A
+#include "lib/core/activation.glsl"
+
+void stream_mix_activate() {
+    const uint64_t row = uint64_t(gl_WorkGroupID.x);
+    const uint lr = uint(SEISMIC_DIM_LR);
+    const uint cs = uint(SEISMIC_DIM_CS);
+    const float streams = element_word_f32(SEISMIC_PARAM_STREAMS);
+    const uint64_t low_in = SEISMIC_PTR(SEISMIC_BUFFER_LOW_SUM) + row * SEISMIC_LOW_SUM_STRIDE_0 * 4ul;
+    const Out low_out = out_offset(SEISMIC_RESULT_0_OUT, row * SEISMIC_RESULT_0_STRIDE_0);
+    for (uint i = gl_LocalInvocationIndex; i < lr; i += gl_WorkGroupSize.x) {
+        const float v = seismic_div_rn(element_f32_at(low_in + uint64_t(i) * SEISMIC_LOW_SUM_STRIDE_1 * 4ul), streams);
+        out_put(low_out, uint64_t(i) * SEISMIC_RESULT_0_STRIDE_1, seismic_div_rn(v, 1.0 + exp(-v)));
+    }
+    if (cs > 0u) {
+        const uint64_t inj_in = SEISMIC_PTR(SEISMIC_BUFFER_INJECT_SUM) + row * SEISMIC_INJECT_SUM_STRIDE_0 * 4ul;
+        const Out inj_out = out_offset(SEISMIC_RESULT_1_OUT, row * SEISMIC_RESULT_1_STRIDE_0);
+        for (uint i = gl_LocalInvocationIndex; i < cs; i += gl_WorkGroupSize.x) {
+            const float v = seismic_div_rn(element_f32_at(inj_in + uint64_t(i) * SEISMIC_INJECT_SUM_STRIDE_1 * 4ul), streams);
+            out_put(inj_out, uint64_t(i) * SEISMIC_RESULT_1_STRIDE_1, seismic_div_rn(2.0, 1.0 + exp(-v)));
+        }
+    }
+}

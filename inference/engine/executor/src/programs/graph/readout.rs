@@ -30,9 +30,9 @@ use magnitude_family_contracts::{
     Decoder, ExitNorm, ProgressiveCodeDepth, ProgressivePlane, WeightKind, WeightRole, WeightScope,
 };
 use magnitude_kernels::{
-    feature_rows, project_rows, readout_exact_rows, readout_features_rows, readout_head_rows,
-    readout_planes_rows, readout_project_rows, readout_refine_rows, readout_top_rows, sample_rows,
-    selection_notice, shape_rows, token_confidence,
+    block_fwht_256, feature_rows, project_rows, readout_exact_rows, readout_features_rows,
+    readout_head_rows, readout_planes_rows, readout_project_rows, readout_refine_rows,
+    readout_top_rows, sample_rows, selection_notice, shape_rows, token_confidence,
 };
 #[cfg(test)]
 use seismic::NativeGraphMetadata;
@@ -317,7 +317,11 @@ impl<G: GraphDraft, W: PlannedWeights + ?Sized> ProjectionBinding<G> for Planned
     }
 
     fn scale(&mut self, graph: &mut G, role: WeightRole) -> Result<(NativePort, Dim), GraphError> {
-        let extent = self.0.weight(role)?.scale.unwrap_or_else(|| Dim::from(0));
+        let extent = match self.0.weight(role)?.scale.as_deref() {
+            Some([extent]) => extent.clone(),
+            Some(other) => return Err(format!("readout scale for {role:?} expects 1D shape, got {other:?}").into()),
+            None => Dim::from(0),
+        };
         Ok((graph.port::<Dim>(Element::f32(), std::slice::from_ref(&extent))?, extent))
     }
 }
@@ -531,6 +535,8 @@ pub(crate) struct PreparedProjection {
     pub logits: Option<WorkflowTensor>,
     /// Present in selecting classes (`ReadoutKind::Selection`).
     pub selection: Option<PreparedSelection>,
+    /// Empty i32 constant ports (`token_rows`, `rht` host tags) bound to `[0]` i32.
+    pub empty_i32_ports: Vec<NativePort>,
 }
 
 #[derive(Clone)]
@@ -834,6 +840,13 @@ impl PreparedTargetReadoutGraphs {
                 &[],
             )
             .map_err(|error| error.to_string())?;
+            let absent_i32 = seismic::Tensor::from_host(
+                charges,
+                Element::i32(),
+                &[0],
+                &[],
+            )
+            .map_err(|error| error.to_string())?;
             if let Some(rows) = graph.final_rows() {
                 // A hyper-connection exit's partials have no norm: the
                 // port is empty.
@@ -865,6 +878,9 @@ impl PreparedTargetReadoutGraphs {
                             "the readout graph's head differs from the resident head".into(),
                         );
                     }
+                }
+                for port in &projection.empty_i32_ports {
+                    fixed.push((port, &absent_i32));
                 }
             }
             if let PreparedFeatureInputs::Taps(taps) = &graph.feature_inputs {
@@ -1004,27 +1020,45 @@ impl PreparedTargetReadoutGraph {
                     final_row_ports(&mut prefix.graph, geometry, norm_plan, class).map_err(error)?
                 }
             };
-            let (packed, progressive) = match &target.readout.head {
-                ReadoutHeadKernels::Packed { head, .. } => (Some(head), None),
+            let (packed, packed_rht, progressive) = match &target.readout.head {
+                ReadoutHeadKernels::Packed { head, rht, .. } => (Some(head), rht.as_ref(), None),
                 ReadoutHeadKernels::Qualified {
                     packed,
                     progressive,
                     ..
                 } => {
-                    let ReadoutHeadKernels::Packed { head, .. } = packed.as_ref() else {
+                    let ReadoutHeadKernels::Packed { head, rht, .. } = packed.as_ref() else {
                         return Err(
                             "qualified target readout has no canonical packed kernel".into()
                         );
                     };
-                    (Some(head), Some(progressive))
+                    (Some(head), rht.as_ref(), Some(progressive))
                 }
             };
             // A class reads the form its scope is stored in: a qualified
             // scope's planes, through the certified levels or the full pass.
             let stored = head_plans.selected();
             let entries = match stored {
-                StoredHead::Packed { .. } => {
-                    HeadEntries::Packed(packed.ok_or("target readout has no packed recipe")?)
+                StoredHead::Packed { weight, .. } => {
+                    let rht_basis = geometry.input_basis.filter(|_| weight.is_trellis());
+                    if let Some(mode) = rht_basis.and_then(|b| b.static_rht_mode()) {
+                        HeadEntries::Packed {
+                            entry: packed.ok_or("target readout has no packed recipe")?,
+                            rht_mode: mode,
+                        }
+                    } else if let (Some(basis), Some((rht, project))) = (rht_basis, packed_rht) {
+                        HeadEntries::PackedRht {
+                            features: &target.readout.features,
+                            rht,
+                            project,
+                            basis,
+                        }
+                    } else {
+                        HeadEntries::Packed {
+                            entry: packed.ok_or("target readout has no packed recipe")?,
+                            rht_mode: 0,
+                        }
+                    }
                 }
                 StoredHead::Progressive { .. } => {
                     let kernels = progressive
@@ -1227,7 +1261,16 @@ fn feature_topology<'a, G: GraphDraft + 'a>(
 /// The head entries of a readout graph, by its head plans; the packed
 /// projection's by row range.
 enum HeadEntries<'a, G: GraphDraft + 'a> {
-    Packed(G::Ranged<'a, readout_head_rows::Entry>),
+    Packed {
+        entry: G::Ranged<'a, readout_head_rows::Entry>,
+        rht_mode: u64,
+    },
+    PackedRht {
+        features: G::Binding<'a, readout_features_rows::Entry>,
+        rht: G::Binding<'a, block_fwht_256::Entry>,
+        project: G::Ranged<'a, readout_project_rows::Entry>,
+        basis: magnitude_family_contracts::InputBasis,
+    },
     Progressive {
         top: G::Binding<'a, readout_top_rows::Entry>,
         refine: G::Binding<'a, readout_refine_rows::Entry>,
@@ -1275,10 +1318,12 @@ pub(crate) enum ReadoutInput<'p> {
         form: InputForm,
         out_rows: &'p WorkflowTensor,
         epsilon: Argument<f32>,
+        rht_mode: u64,
     },
     PreparedFeatures {
         features: &'p WorkflowTensor,
         canonical_rows: Option<&'p WorkflowTensor>,
+        rht_mode: u64,
     },
 }
 
@@ -1509,20 +1554,25 @@ pub(crate) fn project_readout<'a, G: GraphDraft + 'a>(
     }
 
     match (input, entries, ports) {
-        (ReadoutInput::RawRms { hidden, norm, form, out_rows, epsilon }, ProjectionEntries::RawPacked(entry),
+        (ReadoutInput::RawRms { hidden, norm, form, out_rows, epsilon, rht_mode }, ProjectionEntries::RawPacked(entry),
             ProjectionPorts::Packed { weight, scale, scale_extent }) => {
             if !geometry.columns.equals(&geometry.vocabulary) { return Err("raw packed full projection columns disagree with its table".into()); }
             let [parts, normalized] = form.dimensions(geometry.hidden.clone());
             // A projection's kernel is the range of the rows it projects.
             let entry = G::pick(entry, &geometry.projected);
+            let rht_constant = crate::programs::native_constants::GraphConstant::i32(graph, &[])?;
+            let rht = rht_constant.port().tensor().reshape(&[Dim::from(0u64), Dim::from(rht_mode)]);
+            constants.push(rht_constant);
             let dims = [("M", geometry.rows), ("O", geometry.projected), ("V", geometry.vocabulary),
-                ("D", geometry.hidden), parts, normalized, ("WS", scale_extent.clone())];
+                ("D", geometry.hidden), parts, normalized, ("WS", scale_extent.clone()),
+                ("RHT", Dim::from(rht_mode))];
             Ok(Readout { logits: graph.enqueue(entry, &dims, readout_head_rows::WorkflowArgs {
                 hidden: hidden.into(), norm: norm.into(), weight: weight.tensor().into(),
                 out_rows: out_rows.into(), weight_scale: scale.tensor().into(), epsilon, softcap,
+                rht: (&rht).into(),
             })?.value, certified: None })
         }
-        (ReadoutInput::PreparedFeatures { features, canonical_rows }, ProjectionEntries::PreparedPacked(entry),
+        (ReadoutInput::PreparedFeatures { features, canonical_rows, rht_mode }, ProjectionEntries::PreparedPacked(entry),
             ProjectionPorts::Packed { weight, scale, scale_extent }) => {
             let entry = G::pick(entry, &geometry.projected);
             let operands = [geometry.projected.clone(), Dim::from(u64::from(canonical_rows.is_some())), geometry.columns.clone()];
@@ -1531,18 +1581,23 @@ pub(crate) fn project_readout<'a, G: GraphDraft + 'a>(
                 let rows = constant.port().tensor().reshape(&operands);
                 constants.push(constant); Some(rows)
             } else { None };
+            let rht_constant = crate::programs::native_constants::GraphConstant::i32(graph, &[])?;
+            let rht = rht_constant.port().tensor().reshape(&[Dim::from(0u64), Dim::from(rht_mode)]);
+            constants.push(rht_constant);
             let indexed = canonical_rows.map(|rows| rows.reshape(&operands));
             let [projected, indexes, columns] = operands;
             let dims = [("O", projected), ("V", geometry.vocabulary), ("D", geometry.hidden),
-                ("S", columns), ("I", indexes), ("WS", scale_extent.clone())];
+                ("S", columns), ("I", indexes), ("WS", scale_extent.clone()),
+                ("RHT", Dim::from(rht_mode))];
             let token_rows = match indexed.as_ref() { Some(rows) => rows.into(),
                 None => empty.as_ref().expect("implicit canonical rows own an empty operand").into() };
             Ok(Readout { logits: graph.enqueue(entry, &dims, readout_project_rows::WorkflowArgs {
                 features: features.into(), weight: weight.tensor().into(), token_rows,
                 weight_scale: scale.tensor().into(), softcap,
+                rht: (&rht).into(),
             })?.value, certified: None })
         }
-        (ReadoutInput::RawRms { hidden, norm, form, out_rows, epsilon }, ProjectionEntries::Progressive(entries),
+        (ReadoutInput::RawRms { hidden, norm, form, out_rows, epsilon, .. }, ProjectionEntries::Progressive(entries),
             ProjectionPorts::Progressive { depth, planes }) => {
             if !geometry.columns.equals(&geometry.vocabulary) { return Err("progressive full projection columns disagree with its table".into()); }
             let plane = |requested| planes.iter().find(|(kind, _)| *kind == requested).map(|(_, port)| port.tensor());
@@ -1759,15 +1814,108 @@ fn head_topology<'a, G: GraphDraft + 'a>(
         }
     );
     let head = plans.ports(&mut graph, certified, &mut PlannedPorts(weights))?;
-    let (rows, projection_entries) = match (entries, &head) {
-        (HeadEntries::Packed(entry), ProjectionPorts::Packed { scale_extent, .. })
-            if !certified =>
-        {
+    let mut constants = Vec::new();
+    let (rows, Readout { logits, certified }) = match (entries, &head) {
+        (
+            HeadEntries::Packed { entry, rht_mode },
+            ProjectionPorts::Packed { scale_extent, .. },
+        ) if !certified => {
             dimensions.push(("WS", scale_extent.clone()));
-            (
-                graph.input_for(G::first(entry), "out_rows", &dimensions)?,
+            dimensions.push(("RHT", Dim::from(rht_mode)));
+            let rows = graph.input_for(G::first(entry), "out_rows", &dimensions)?;
+            let readout = project_readout(
+                &mut graph,
                 ProjectionEntries::RawPacked(entry),
-            )
+                &head,
+                ReadoutInput::RawRms {
+                    hidden: hidden.tensor(),
+                    norm: norm.tensor(),
+                    form,
+                    out_rows: rows.tensor(),
+                    epsilon,
+                    rht_mode,
+                },
+                ProjectionGeometry {
+                    rows: rows_dim,
+                    projected,
+                    selected: selected.clone(),
+                    vocabulary: vocabulary.clone(),
+                    hidden: width,
+                    columns: vocabulary.clone(),
+                },
+                readout_softcap(geometry).into(),
+                Some(sampler),
+                &mut constants,
+            )?;
+            (rows, readout)
+        }
+        (
+            HeadEntries::PackedRht {
+                features: feat_entry,
+                rht: rht_entry,
+                project,
+                basis,
+            },
+            ProjectionPorts::Packed { .. },
+        ) if !certified => {
+            let hidden_3d = hidden.tensor().reshape(&[
+                rows_dim.clone(),
+                parts.1.clone(),
+                width.clone(),
+            ]);
+            let feat_dims = [
+                ("M", rows_dim.clone()),
+                ("O", projected.clone()),
+                ("D", width.clone()),
+                parts,
+                normalized,
+            ];
+            let rows = graph.input_for(feat_entry, "out_rows", &feat_dims)?;
+            let feat = graph
+                .enqueue::<readout_features_rows::Entry>(
+                    feat_entry,
+                    &feat_dims,
+                    readout_features_rows::WorkflowArgs {
+                        hidden: (&hidden_3d).into(),
+                        norm: norm.tensor().into(),
+                        out_rows: rows.tensor().into(),
+                        epsilon,
+                    },
+                )?
+                .value;
+            let (seed, layer, role) = basis.dense_fwht_args();
+            let feat_rot = crate::operators::routed::graph::apply_rht_2d(
+                &mut graph,
+                rht_entry,
+                &feat,
+                &projected,
+                &width,
+                seed.into(),
+                layer.into(),
+                role,
+            )?;
+            let readout = project_readout(
+                &mut graph,
+                ProjectionEntries::PreparedPacked(project),
+                &head,
+                ReadoutInput::PreparedFeatures {
+                    features: &feat_rot,
+                    canonical_rows: None,
+                    rht_mode: 0,
+                },
+                ProjectionGeometry {
+                    rows: rows_dim,
+                    projected,
+                    selected: selected.clone(),
+                    vocabulary: vocabulary.clone(),
+                    hidden: width,
+                    columns: vocabulary.clone(),
+                },
+                readout_softcap(geometry).into(),
+                Some(sampler),
+                &mut constants,
+            )?;
+            (rows, readout)
         }
         (
             HeadEntries::Progressive {
@@ -1783,41 +1931,41 @@ fn head_topology<'a, G: GraphDraft + 'a>(
             } else {
                 graph.input_for(planes, "out_rows", &dimensions)?
             };
-            (
-                rows,
+            let readout = project_readout(
+                &mut graph,
                 ProjectionEntries::Progressive(ProgressiveEntries {
                     top,
                     refine,
                     exact,
                     planes,
                 }),
-            )
+                &head,
+                ReadoutInput::RawRms {
+                    hidden: hidden.tensor(),
+                    norm: norm.tensor(),
+                    form,
+                    out_rows: rows.tensor(),
+                    epsilon,
+                    rht_mode: 0,
+                },
+                ProjectionGeometry {
+                    rows: rows_dim,
+                    projected,
+                    selected: selected.clone(),
+                    vocabulary: vocabulary.clone(),
+                    hidden: width,
+                    columns: vocabulary.clone(),
+                },
+                readout_softcap(geometry).into(),
+                Some(sampler),
+                &mut constants,
+            )?;
+            (rows, readout)
         }
         _ => return Err("readout head entries disagree with the physical projection".into()),
     };
-    let Readout { logits, certified } = project_readout(
-        &mut graph,
-        projection_entries,
-        &head,
-        ReadoutInput::RawRms {
-            hidden: hidden.tensor(),
-            norm: norm.tensor(),
-            form,
-            out_rows: rows.tensor(),
-            epsilon,
-        },
-        ProjectionGeometry {
-            rows: rows_dim,
-            projected,
-            selected: selected.clone(),
-            vocabulary: vocabulary.clone(),
-            hidden: width,
-            columns: vocabulary.clone(),
-        },
-        readout_softcap(geometry).into(),
-        Some(sampler),
-        &mut Vec::new(),
-    )?;
+    let empty_i32_ports: Vec<NativePort> =
+        constants.into_iter().map(|c| c.port().clone()).collect();
     if export {
         graph.export(&logits)?;
     }
@@ -1831,6 +1979,7 @@ fn head_topology<'a, G: GraphDraft + 'a>(
                 logit_rows: rows,
                 logits: exported,
                 selection: None,
+                empty_i32_ports,
             },
         });
     };
@@ -1886,6 +2035,7 @@ fn head_topology<'a, G: GraphDraft + 'a>(
                 selected,
                 token_rows,
             }),
+            empty_i32_ports,
         },
     })
 }
@@ -1996,10 +2146,34 @@ fn checked_readout_class_draft<G: ElementBoundDraft, W: PlannedWeights + ?Sized>
         StoredHead::Packed { weight, .. } => vec![("NW", norm), ("OW", weight), ("A", activation)],
         StoredHead::Progressive { .. } => Vec::new(),
     };
+    let prepared_elements = match head {
+        StoredHead::Packed { weight, .. } => vec![("OW", weight), ("A", activation)],
+        StoredHead::Progressive { .. } => Vec::new(),
+    };
     let normed_elements = [("NW", norm), ("A", activation)];
     let level_elements = [("A", activation)];
     let entries = match head {
-        StoredHead::Packed { .. } => HeadEntries::Packed(G::bind_ranged(&packed_elements[..])),
+        StoredHead::Packed { weight, .. } => {
+            let rht_basis = geometry.input_basis.filter(|_| weight.is_trellis());
+            if let Some(mode) = rht_basis.and_then(|b| b.static_rht_mode()) {
+                HeadEntries::Packed {
+                    entry: G::bind_ranged(&packed_elements[..]),
+                    rht_mode: mode,
+                }
+            } else if let Some(basis) = rht_basis {
+                HeadEntries::PackedRht {
+                    features: G::bind(&normed_elements[..]),
+                    rht: G::bind(&level_elements[..]),
+                    project: G::bind_ranged(&prepared_elements[..]),
+                    basis,
+                }
+            } else {
+                HeadEntries::Packed {
+                    entry: G::bind_ranged(&packed_elements[..]),
+                    rht_mode: 0,
+                }
+            }
+        }
         StoredHead::Progressive { .. } => HeadEntries::Progressive {
             top: G::bind(&normed_elements[..]),
             refine: G::bind(&level_elements[..]),

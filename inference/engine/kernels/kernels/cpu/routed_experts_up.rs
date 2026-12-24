@@ -43,7 +43,7 @@ fn routed_experts_up_expand<L: Isa, E: Elements>(_l: L, cx: &Context<'_, E>, gro
     };
     let function = cx.arg_activation();
     let up_scale = cx.arg_up_scale();
-    let scale = routed::scale_factor(cx.dim_us(), |e| up_scale.get([e]), expert);
+    let scale = routed::expert_scale(cx.dim_us(), cx.dim_ur(), |e, r| up_scale.get([e, r]), expert);
     let order = cx.arg_order().row([block, 0]);
     // SAFETY: the form launch (or the rows' producer) wrote every row of the
     // window before this launch.
@@ -65,8 +65,9 @@ fn routed_experts_up_expand<L: Isa, E: Elements>(_l: L, cx: &Context<'_, E>, gro
         let out = unsafe { products.slice_mut::<f32>(4 * (row * f + rows.start), rows.len()) };
         let q8 = quantized.map(|q8| &q8[source * blocks..(source + 1) * blocks]);
         projection::project_arithmetic(&up, rows.start, &staged[source * h..(source + 1) * h], q8, out);
+        scale.apply(rows.start, out);
         for value in out.iter_mut() {
-            *value = E::A::widen(functions::activated::<E::A>(function, scale * *value));
+            *value = E::A::widen(functions::activated::<E::A>(function, *value));
         }
         // SAFETY: the grids launch cleared the row's counter; these
         // features are this item's, stored above.
@@ -108,6 +109,8 @@ fn routed_experts_up_down<L: Isa, E: Elements>(_l: L, cx: &Context<'_, E>, group
         return;
     };
     let output = cx.result_0();
+    let down_scale = cx.arg_down_scale();
+    let ds = routed::expert_scale(cx.dim_ds(), cx.dim_dr(), |e, r| down_scale.get([e, r]), expert);
     let order = cx.arg_order().row([block, 0]);
     // SAFETY: the expand launch wrote and formed every live row before this
     // launch.
@@ -121,6 +124,7 @@ fn routed_experts_up_down<L: Isa, E: Elements>(_l: L, cx: &Context<'_, E>, group
         let row = block * t + lane;
         let q8 = quantized.map(|q8| &q8[row * blocks..(row + 1) * blocks]);
         projection::project_arithmetic(&down, columns.start, &product[row * f..(row + 1) * f], q8, projected);
+        ds.apply(columns.start, projected);
         // SAFETY: each work item writes its own channels of its own block's rows.
         let out = unsafe { output.span_mut([block, lane, columns.start], columns.len()) };
         activation::store::<E::A>(projected, out);

@@ -1696,7 +1696,8 @@ mod tests {
             .with_static("F", 512)
             .with_static("GS", 256)
             .with_static("US", 256)
-            .with_static("LB", 0);
+            .with_static("LB", 0)
+            .with_static("RHT", 0);
         let cuts = row_cuts(&cuda, &statics, "M", &(1..17), &[1, 2, 4, 8, 16]);
         assert!(
             cuts.contains(&2) && cuts.contains(&5),

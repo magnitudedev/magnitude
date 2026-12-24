@@ -57,6 +57,7 @@ constant constexpr uint TALL_TILES = (uint(SEISMIC_DIM_T) + 63u) / 64u;
     device const ulong *records_up [[buffer(SEISMIC_BUFFER_RECORDS_UP)]],                                       \
     device const ulong *records_down [[buffer(SEISMIC_BUFFER_RECORDS_DOWN)]],                                   \
     device const float *up_scale [[buffer(SEISMIC_BUFFER_UP_SCALE)]],                                           \
+    device const float *down_scale [[buffer(SEISMIC_BUFFER_DOWN_SCALE)]],                                       \
     SEISMIC_RESULT_0_PARAM(output_cells),                                                                       \
     device uchar *staged [[buffer(SEISMIC_BUFFER_SCRATCH_STAGED)]],                                             \
     device uchar *product [[buffer(SEISMIC_BUFFER_SCRATCH_PRODUCT)]],                                           \
@@ -103,20 +104,29 @@ constant constexpr uint TALL_TILES = (uint(SEISMIC_DIM_T) + 63u) / 64u;
 // Block `block`'s products: the activation of its up sums, scaled by its
 // expert's `up_scale` where that port is present.
 #define EXPERTS_UP_PRODUCTS(block)                                                                              \
-    projection::scaling<(SEISMIC_DIM_US != 0)>::wrap(                                                           \
+    projection::scaling<(SEISMIC_DIM_US != 0), (SEISMIC_DIM_UR > 1), false>::wrap(                              \
         projection::Activated<routed::Act>{element::out_over_scratch<routed::Act>(product).offset(ulong(block) * SEISMIC_DIM_T * SEISMIC_DIM_F), \
             SEISMIC_DIM_F, 1, int(SEISMIC_PARAM_ACTIVATION)},                                                   \
-        projection::scale_factor(up_scale, SEISMIC_DIM_US, SEISMIC_UP_SCALE_STRIDE_0, ulong(expert)), 1.0f)
+        projection::scale_ref<(SEISMIC_DIM_UR > 1)>(up_scale, SEISMIC_DIM_US, SEISMIC_UP_SCALE_STRIDE_0,        \
+            ulong(expert), SEISMIC_UP_SCALE_STRIDE_1),                                                          \
+        projection::ScaleRef<false>{1.0f})
 
 // Block `block`'s product rows as the down weights take them, and its
 // published output rows.
 #define EXPERTS_UP_BLOCK_PRODUCTS(block)                                                                        \
     routed::activation(product + ulong(block) * SEISMIC_DIM_T * SEISMIC_DIM_F * routed::Act::bytes,             \
         SEISMIC_DIM_F, 1, uint(SEISMIC_DIM_F))
+#define EXPERTS_UP_SCALE_DOWN(inner)                                                                            \
+    projection::scaling<(SEISMIC_DIM_DS != 0), (SEISMIC_DIM_DR > 1), false>::wrap(                              \
+        (inner),                                                                                                \
+        projection::scale_ref<(SEISMIC_DIM_DR > 1)>(down_scale, SEISMIC_DIM_DS, SEISMIC_DOWN_SCALE_STRIDE_0,    \
+            ulong(expert), SEISMIC_DOWN_SCALE_STRIDE_1),                                                        \
+        projection::ScaleRef<false>{1.0f})
 #define EXPERTS_UP_OUTPUT(block)                                                                                \
-    projection::Store<routed::Act>{element::Out<ELEMENT_OF(SEISMIC_RESULT_0)>(output_cells).offset(             \
+    EXPERTS_UP_SCALE_DOWN((projection::Store<routed::Act>{                                                      \
+        element::Out<ELEMENT_OF(SEISMIC_RESULT_0)>(output_cells).offset(                                        \
             ulong(block) * SEISMIC_RESULT_0_STRIDE_0),                                                          \
-        SEISMIC_RESULT_0_STRIDE_1, SEISMIC_RESULT_0_STRIDE_2, 0}
+        SEISMIC_RESULT_0_STRIDE_1, SEISMIC_RESULT_0_STRIDE_2, 0}))
 
 // Every block's products at their positions, padding positions zero.
 #define EXPERTS_UP_PRODUCT_ROWS                                                                                 \
@@ -483,9 +493,9 @@ kernel void routed_experts_up_down(EXPERTS_UP_ARGUMENTS, PROJECTION_TILE_ARGUMEN
         EXPERTS_UP_BLOCK(block);
         EXPERTS_UP_DOWN;
         const auto in = EXPERTS_UP_BLOCK_PRODUCTS(block);
-        const routed::BlockOutput<ELEMENT_OF(SEISMIC_RESULT_0)> block_out{
+        const auto block_out = EXPERTS_UP_SCALE_DOWN((routed::BlockOutput<ELEMENT_OF(SEISMIC_RESULT_0)>{
             element::Out<ELEMENT_OF(SEISMIC_RESULT_0)>(output_cells).offset(ulong(block) * SEISMIC_RESULT_0_STRIDE_0),
-            SEISMIC_RESULT_0_STRIDE_0, SEISMIC_RESULT_0_STRIDE_1, SEISMIC_RESULT_0_STRIDE_2, 32u};
+            SEISMIC_RESULT_0_STRIDE_0, SEISMIC_RESULT_0_STRIDE_1, SEISMIC_RESULT_0_STRIDE_2, 32u}));
 #if SEISMIC_HAS_TENSOR_OPS
         if constexpr (TILE_M == 64) {
             if (span_rows <= 32u) {
@@ -547,9 +557,9 @@ kernel void routed_experts_up_down_tall(EXPERTS_UP_ARGUMENTS, PROJECTION_TILE_AR
         EXPERTS_UP_BLOCK(block);
         EXPERTS_UP_DOWN;
         const auto in = EXPERTS_UP_BLOCK_PRODUCTS(block);
-        const routed::BlockOutput<ELEMENT_OF(SEISMIC_RESULT_0)> block_out{
+        const auto block_out = EXPERTS_UP_SCALE_DOWN((routed::BlockOutput<ELEMENT_OF(SEISMIC_RESULT_0)>{
             element::Out<ELEMENT_OF(SEISMIC_RESULT_0)>(output_cells).offset(ulong(block) * SEISMIC_RESULT_0_STRIDE_0),
-            SEISMIC_RESULT_0_STRIDE_0, SEISMIC_RESULT_0_STRIDE_1, SEISMIC_RESULT_0_STRIDE_2, 32u};
+            SEISMIC_RESULT_0_STRIDE_0, SEISMIC_RESULT_0_STRIDE_1, SEISMIC_RESULT_0_STRIDE_2, 32u}));
         projection::gemm_tall<packets::W1, 64, DOWN_TALL_K, DOWN_STAGERS>(projection::tall_operand(in,
             routed::block_fragments(operand, tile.y, 64u, uint(SEISMIC_DIM_F))), block_out, down,
             span_rows, uint(SEISMIC_DIM_H), uint(SEISMIC_DIM_F), 0u, tile.x, shared, sg, lane);
@@ -661,9 +671,9 @@ kernel void routed_experts_up_down_packed(EXPERTS_UP_ARGUMENTS, PROJECTION_TILE_
             const uint pair_first_row = first_block * 32u;
             const uint pair_m_rows = (first_block + 1u) * 32u + EXPERTS_UP_LIVE(first_block + 1u);
             const uint side = (role == routed::ORDINAL_PAIR_ODD) ? 1u : 0u;
-            const routed::BlockOutput<ELEMENT_OF(SEISMIC_RESULT_0)> out{
+            const auto out = EXPERTS_UP_SCALE_DOWN((routed::BlockOutput<ELEMENT_OF(SEISMIC_RESULT_0)>{
                 element::Out<ELEMENT_OF(SEISMIC_RESULT_0)>(output_cells),
-                SEISMIC_RESULT_0_STRIDE_0, SEISMIC_RESULT_0_STRIDE_1, SEISMIC_RESULT_0_STRIDE_2, uint(SEISMIC_DIM_T)};
+                SEISMIC_RESULT_0_STRIDE_0, SEISMIC_RESULT_0_STRIDE_1, SEISMIC_RESULT_0_STRIDE_2, uint(SEISMIC_DIM_T)}));
             projection::gemm_packed_tile<packets::W1, 1, 4, DOWN_WEIGHTS_AHEAD>(
                 out, down, EXPERTS_UP_PACKING(block, 1, 0, h, f, packets::W1),
                 pair_m_rows, pair_first_row, tile.x * 128u + side * 64u + sg * 16u, h, f, lane);

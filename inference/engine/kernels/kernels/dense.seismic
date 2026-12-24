@@ -181,8 +181,9 @@ projection dense for metal:
       + min(1, sum(W, min(1, N) * (1 - min(1, N % 32)) * form(W, PACK) * (form(W, PACK_FOLDS) / 2) * (1 - form(W, PACK_RESIDUE)) * (1 - form(W, PACK_SUMS))))
       + min(1, sum(W, min(1, N) * (1 - min(1, N % 32)) * form(W, PACK) * (form(W, PACK_FOLDS) / 2) * (1 - form(W, PACK_RESIDUE)) * form(W, PACK_SUMS)))
       + min(1, sum(W, min(1, N) * (1 - min(1, N % 32)) * form(W, PACK) * (2 - form(W, PACK_FOLDS)) * form(W, PACK_RESIDUE) * (1 - form(W, PACK_SUMS))))) for segmented
+    let TRELLIS_LUT = min(1, sum(W, min(1, axis(W, CODES) / 8))) * 4096
     let ORDERED_GEMV_SHARED = 8192
-    let MIXED_GEMV_SHARED = min(ceil_div(K, 32) * (min(M, 2) + 2 * min(M / 3, 1) + 4 * min(M / 5, 1) + 8 * min(M / 9, 1)), 256) * 64
+    let MIXED_GEMV_SHARED = min(ceil_div(K, 32) * (min(M, 2) + 2 * min(M / 3, 1) + 4 * min(M / 5, 1) + 8 * min(M / 9, 1)), 256) * 64 + TRELLIS_LUT
     let QMATRIX = (1 - GATHERED) * (1 - PLANES) * (1 - min(1, G - 1)) * (1 - min(1, K % 32)) * (sum(W, form(W, MATRIX)) / WEIGHTS) for paired | single
     let QMATRIX = (1 - PARTED) * (1 - PLANES) * (1 - min(1, K % 32)) * min(1, sum(W, min(1, N) * form(W, MATRIX))) for segmented
     let TOKENS = 128 / SERVED
@@ -215,16 +216,17 @@ projection dense for metal:
     params (arithmetic SPLIT in [1, 2, 4] default 1 for single,
         arithmetic SPLIT in [1, 2, 4] default least where (PARTED == 0 and SPLIT == 1) or (PARTED == 1 and ((DENSE_ALL == 0 or SERVED == 0) and SPLIT == 1 or DENSE_ALL == 1 and SERVED == 1 and K >= P * SPLIT * 32 and (P * SPLIT * tiles(W, ceil_div(N, 64)) >= 4 * device.units or SPLIT == 4 or K < P * SPLIT * 64))) for segmented,
         SIMDGROUPS in [8, 16, 4, 2] default 8 for ordered, ROWS in [1, 2, 4] default 1 for ordered,
-        form TALL in [1, 0] default greatest where TALL == 0 or (ORDERED_ANY == 0 and GATHERED == 0 and PLANES == 0 and G == 1 and SPLITS == 1 and ((device.tensor_ops == 0 and K % 64 == 0) or (dense_kind(A) == 2 and INT8_ADMITS == 1))),
-        arithmetic form INT8 in [0, 1] default greatest where INT8 == 0 or (ORDERED_ANY == 0 and GATHERED == 0 and PLANES == 0 and G == 1 and TALL == 1 and dense_kind(A) == 2 and INT8_ADMITS == 1) reference 0,
-        arithmetic form PACK in [0, 1] default greatest where PACK == 0 or (device.tensor_ops == 0 and ORDERED_ANY == 0 and GATHERED == 0 and PLANES == 0 and G == 1 and TALL == 1 and INT8 == 0 and K % 128 == 0 and K < 1048576 and N % (64 / WEIGHTS) == 0 and each(W, form(W, PACK) == 1 and form(W, PACK_RESIDUE) == 0 and (form(W, PACK_FOLDS) == 1 or row_bytes(W, codes, 32) >= 16)) and agree(W, form(W, PACK_FOLDS)) and agree(W, form(W, PACK_RESIDUE)) and agree(W, form(W, PACK_SUMS))) reference 0 for paired | single,
-        arithmetic form PACK in [0, 1] default greatest where PACK == 0 or (device.tensor_ops == 0 and ORDERED_ANY == 0 and PLANES == 0 and G == 1 and TALL == 1 and K % 128 == 0 and K < 1048576 and SERVED == 1 and any(W, N > 0 and N % 32 == 0 and form(W, PACK) == 1 and form(W, PACK_RESIDUE) == 0 and (form(W, PACK_FOLDS) == 1 or row_bytes(W, codes, 32) >= 16))) reference 0 for segmented,
+        form TALL in [1, 0] default greatest where TALL == 0 or (ORDERED_ANY == 0 and GATHERED == 0 and PLANES == 0 and G == 1 and SPLITS == 1 and (((device.tensor_ops == 0 or any(W, axis(W, CODES) == 8)) and K % 64 == 0) or (dense_kind(A) == 2 and INT8_ADMITS == 1 and each(W, axis(W, CODES) != 8)))),
+        arithmetic form INT8 in [0, 1] default greatest where INT8 == 0 or (ORDERED_ANY == 0 and GATHERED == 0 and PLANES == 0 and G == 1 and TALL == 1 and dense_kind(A) == 2 and INT8_ADMITS == 1 and each(W, axis(W, CODES) != 8)) reference 0,
+        arithmetic form PACK in [0, 1] default greatest where PACK == 0 or (device.tensor_ops == 0 and ORDERED_ANY == 0 and GATHERED == 0 and PLANES == 0 and G == 1 and TALL == 1 and INT8 == 0 and K % 128 == 0 and K < 1048576 and N % (64 / WEIGHTS) == 0 and each(W, axis(W, CODES) != 8 and form(W, PACK) == 1 and form(W, PACK_RESIDUE) == 0 and (form(W, PACK_FOLDS) == 1 or row_bytes(W, codes, 32) >= 16)) and agree(W, form(W, PACK_FOLDS)) and agree(W, form(W, PACK_RESIDUE)) and agree(W, form(W, PACK_SUMS))) reference 0 for paired | single,
+        arithmetic form PACK in [0, 1] default greatest where PACK == 0 or (device.tensor_ops == 0 and ORDERED_ANY == 0 and PLANES == 0 and G == 1 and TALL == 1 and K % 128 == 0 and K < 1048576 and SERVED == 1 and each(W, axis(W, CODES) != 8) and any(W, N > 0 and N % 32 == 0 and form(W, PACK) == 1 and form(W, PACK_RESIDUE) == 0 and (form(W, PACK_FOLDS) == 1 or row_bytes(W, codes, 32) >= 16))) reference 0 for segmented,
         arithmetic form RESIDUE in [1, 2] default 1,
         arithmetic form MATRIX_FROM in [5, 3, 9, 2, 17] default least where (ORDERED_ANY == 1 and MATRIX_FROM == 17) or (ORDERED_ANY == 0 and (MATRIX_FROM == 9 or (MATRIX_FROM == 5 and GATHERED == 0 and PLANES == 0 and K % 32 == 0) or (MATRIX_FROM == 3 and GATHERED == 0 and PLANES == 0 and G == 1 and K % 32 == 0 and K / P > 1024 and P * tiles(W, ceil_div(N, 8 * 8)) >= 2 * device.units))) reference (9 + 8 * ORDERED_ANY),
         arithmetic SMALL in [1, 0] default (1 - ORDERED_ANY),
         arithmetic SMALL_VERIFY in [1, 0] default greatest where SMALL_VERIFY == SMALL_VERIFY_OK,
-        arithmetic LANES in [8, 16, 32] default least where (ORDERED_ALL == 1 and LANES == 32) or (ORDERED_ALL == 0 and ((LANES == 8 and ORDERED_ANY == 0 and PLANES == 0 and (GATHERED == 1 or P * G * tiles(W, ceil_div(N, 32)) >= 2 * device.units)) or LANES == 16)), arithmetic form TILED in [0, 1, 2] default 0,
-        form STAGE in [0, 1] default greatest where STAGE == 0 or (PLANES == 0 and TILED == 0 and LANES < 32 and ORDERED_ANY == 0 and K / P >= 512 and ceil_div(K / P, 32) * 128 <= min(device.shared_bytes_per_group, 28672)))
+        arithmetic LANES in [8, 16, 32] default least where (ORDERED_ALL == 1 and LANES == 32) or (ORDERED_ALL == 0 and ((LANES == 32 and ORDERED_ANY == 0 and PLANES == 0 and GATHERED == 0 and any(W, axis(W, CODES) == 8) and K / P >= 2048 and P * G * tiles(W, ceil_div(N, 32)) < device.units) or (LANES == 8 and ORDERED_ANY == 0 and PLANES == 0 and (GATHERED == 1 or P * G * (1 - GATHERED) * tiles(W, ceil_div(N, 32)) >= 2 * device.units)) or (LANES == 16 and (ORDERED_ANY == 1 or PLANES == 1 or GATHERED == 1 or each(W, axis(W, CODES) != 8) or K / P < 2048 or P * G * tiles(W, ceil_div(N, 32)) >= device.units)))),
+        arithmetic form TILED in [0, 1, 2] default greatest where TILED == 0 or (TILED == 1 and PLANES == 0 and PARTED == 0 and ORDERED_ANY == 0 and any(W, axis(W, CODES) == 8) and K / P >= 512),
+        form STAGE in [0, 1] default greatest where STAGE == 0 or (PLANES == 0 and TILED == 0 and LANES < 32 and ORDERED_ANY == 0 and each(W, axis(W, CODES) != 8) and K / P >= 512 and ceil_div(K / P, 32) * 128 <= min(device.shared_bytes_per_group, 28672)))
     where dense_bytes(A) == 2
     where (ORDERED_ANY == 0 or (TALL == 0 and PACK == 0 and RESIDUE == 1 and MATRIX_FROM == 17 and SMALL == 0 and LANES != 8 and TILED == 0))
     where (ORDERED_ANY == 1 or MATRIX_FROM <= 9)
@@ -246,10 +248,13 @@ projection dense for metal:
     where (SMALL_VERIFY == SMALL_VERIFY_OK)
     where (SPLIT == 1 or (PARTED == 1 and SERVED == 1 and ORDERED_ANY == 0 and PLANES == 0 and K >= P * SPLIT * 32)) for segmented
     where (TILE_N != 32 or (SERVED == 1 and PARTED == 1))
-    where (INT8 == 0 or (TALL == 1 and INT8_ADMITS == 1))
+    # Metal `slot_trellis` lacks threadgroup LUT staging (4x redundant global loads,
+    # 1.18-1.40x slower) and UE4M3/BF16 products overflow F16 `row_scales` into the
+    # scalar exceptional fallback (7.89-8.92x slower); forbid INT8/PACK on Trellis.
+    where (INT8 == 0 or (TALL == 1 and INT8_ADMITS == 1 and each(W, axis(W, CODES) != 8)))
     where (INT8 == 1 or INT8_TILE == 128) for single
-    where (PACK == 0 or (GATHERED == 0 and TALL == 1 and INT8 == 0 and K % 128 == 0 and K < 1048576 and N % (64 / WEIGHTS) == 0 and each(W, form(W, PACK) == 1) and agree(W, form(W, PACK_FOLDS)) and agree(W, form(W, PACK_RESIDUE)) and agree(W, form(W, PACK_SUMS)))) for paired | single
-    where (PACK == 0 or (TALL == 1 and INT8 == 0 and K % 128 == 0 and K < 1048576 and SERVED == 1 and any(W, N > 0 and N % 32 == 0 and form(W, PACK) == 1))) for segmented
+    where (PACK == 0 or (GATHERED == 0 and TALL == 1 and INT8 == 0 and K % 128 == 0 and K < 1048576 and N % (64 / WEIGHTS) == 0 and each(W, axis(W, CODES) != 8 and form(W, PACK) == 1) and agree(W, form(W, PACK_FOLDS)) and agree(W, form(W, PACK_RESIDUE)) and agree(W, form(W, PACK_SUMS)))) for paired | single
+    where (PACK == 0 or (TALL == 1 and INT8 == 0 and K % 128 == 0 and K < 1048576 and SERVED == 1 and each(W, axis(W, CODES) != 8) and any(W, N > 0 and N % 32 == 0 and form(W, PACK) == 1))) for segmented
     where (PACK == 1 or (PACK_TOKENS == 4 and WEIGHTS_AHEAD == 0))
     where (PACK == 0 or (TILE_M == 64 and TILE_N == 64))
     where (PACK == 0 or (TALL_M == 128 and TALL_K == 64 and STAGERS == 2))
@@ -309,12 +314,12 @@ projection dense for metal:
         threads_per_threadgroup (256, 1, 1)
         shared_bytes (24576)
     launch gemv when ORDERED_ANY == 0 and M < 2 and M < MATRIX_FROM:
-        params (SIMDGROUPS in [16, 8, 4, 2, 32] default greatest where SIMDGROUPS <= 16 and (SIMDGROUPS == 2 or GATHERED == 1 or P * G * (1 - GATHERED) * tiles(W, ceil_div(N, SIMDGROUPS * 32 / LANES)) >= 2 * device.units),
-            ROWS in [1, 2, 4] default greatest where ROWS == 1 or (ROWS == 2 and most(W, row_bytes(W, codes, 32)) <= 24 and (GATHERED == 1 or P * G * (1 - GATHERED) * tiles(W, ceil_div(N, SIMDGROUPS * 2 * 32 / LANES)) >= 8 * device.units)) for single,
+        params (SIMDGROUPS in [16, 8, 4, 2, 32] default greatest where SIMDGROUPS <= 16 and (SIMDGROUPS == 2 or GATHERED == 1 or (any(W, axis(W, CODES) == 8) and K / P >= 2048 and P * G * tiles(W, ceil_div(N, 32)) < device.units) or P * G * (1 - GATHERED) * tiles(W, ceil_div(N, SIMDGROUPS * 32 / LANES)) >= 2 * device.units),
+            ROWS in [1, 2, 4] default greatest where ROWS == 1 or (ROWS == 2 and each(W, axis(W, CODES) != 8) and most(W, row_bytes(W, codes, 32)) <= 24 and (GATHERED == 1 or P * G * (1 - GATHERED) * tiles(W, ceil_div(N, SIMDGROUPS * 2 * 32 / LANES)) >= 8 * device.units)) for single,
             ROWS in [1, 2, 4] default 1 for paired | segmented)
         threadgroups (P * tiles(W, ceil_div(N, SIMDGROUPS * ROWS * 32 / LANES)), 1, G)
         threads_per_threadgroup (SIMDGROUPS * 32, 1, 1)
-        shared_bytes (max(min(ceil_div(K / P, 32) * (min(M, 2) + 2 * min(M / 3, 1) + 4 * min(M / 5, 1)), 448 / (1 + STAGE)) * 64 * (1 + STAGE), TILED * SIMDGROUPS * (128 * SERVED)))
+        shared_bytes (max(min(ceil_div(K / P, 32) * (min(M, 2) + 2 * min(M / 3, 1) + 4 * min(M / 5, 1)), (448 - TRELLIS_LUT / 64) / (1 + STAGE)) * 64 * (1 + STAGE) + TRELLIS_LUT, TILED * SIMDGROUPS * (128 * SERVED)))
     launch batch when ORDERED_ANY == 0 and M <= 16 and ((M >= MATRIX_FROM and PLANES == 0) or M > PROJECTION_GEMV_MAX_M) and (SMALL == 0 or SMALL_VERIFY == 0 or M <= 8):
         params (BATCH_SIMDGROUPS in [8, 4, 16, 32] default greatest where BATCH_SIMDGROUPS <= 8 and (BATCH_SIMDGROUPS == 4 or GATHERED == 1 or P * BATCH_SPLITS * G * (1 - GATHERED) * tiles(W, QMATRIX * ceil_div(ceil_div(N, 8) * 2, BATCH_SIMDGROUPS) + (1 - QMATRIX) * ceil_div(N, BATCH_SIMDGROUPS * 8)) >= 2 * device.units), BATCH_ROWS in [1, 2, 4] default 1,
             arithmetic BATCH_PARTS in [2, 4, 1] default 2)
@@ -343,7 +348,7 @@ projection dense for metal:
         threadgroups (ceil_div(ceil_div(M, 64) * K, 256), 1, G)
         threads_per_threadgroup (256, 1, 1)
     launch tall when ORDERED_ANY == 0 and M > 64 and TALL == 1 and INT8 == 0 and PACK == 0 and PLANES == 0:
-        params (TALL_M in [128, 256, 512] default 128,
+        params (TALL_M in [128, 256, 512] default greatest where TALL_M == 128 or (TALL_M == 512 and any(W, axis(W, CODES) == 8)),
             TALL_K in [64, 128] default greatest where TALL_K == 64 or (TALL_K == 128 and PACK == 0 and K % 128 == 0 and ((DENSE_ALL == 1 and PARTED == 1) or any(W, form(W, PACK_FOLDS) == 2 or form(W, PACK_RESIDUE) == 1))),
             STAGERS in [2, 1] default 2)
         threadgroups (tiles(W, ceil_div(N, 32 / SERVED)), ceil_div(M, TALL_M), G)
@@ -366,13 +371,13 @@ projection dense for metal:
         alike (gemv)
         threadgroups (P * tiles(W, ceil_div(N, SIMDGROUPS * ROWS * 32 / LANES)), 1, G)
         threads_per_threadgroup (SIMDGROUPS * 32, 1, 1)
-        shared_bytes (max(min(ceil_div(K / P, 32) * (min(M, 2) + 2 * min(M / 3, 1) + 4 * min(M / 5, 1)), 448 / (1 + STAGE)) * 64 * (1 + STAGE), TILED * SIMDGROUPS * (128 * SERVED)))
+        shared_bytes (max(min(ceil_div(K / P, 32) * (min(M, 2) + 2 * min(M / 3, 1) + 4 * min(M / 5, 1)), (448 - TRELLIS_LUT / 64) / (1 + STAGE)) * 64 * (1 + STAGE) + TRELLIS_LUT, TILED * SIMDGROUPS * (128 * SERVED)))
     launch gemv_pair when ORDERED_ANY == 0 and M == 2 and M < MATRIX_FROM:
         params (SIMDGROUPS in [8, 16, 4, 2, 32] default greatest where SIMDGROUPS <= 8 and (SIMDGROUPS == 2 or GATHERED == 1 or P * G * (1 - GATHERED) * tiles(W, ceil_div(N, SIMDGROUPS * 32 / LANES)) >= 2 * device.units), ROWS in [1, 2, 4] default 1 for paired | segmented, ROWS in [2, 1, 4] default 2 for single)
         alike (gemv)
         threadgroups (P * tiles(W, ceil_div(N, SIMDGROUPS * ROWS * 32 / LANES)), 1, G)
         threads_per_threadgroup (SIMDGROUPS * 32, 1, 1)
-        shared_bytes (max(min(ceil_div(K / P, 32) * (min(M, 2) + 2 * min(M / 3, 1) + 4 * min(M / 5, 1)), 448 / (1 + STAGE)) * 64 * (1 + STAGE), TILED * SIMDGROUPS * (128 * SERVED)))
+        shared_bytes (max(min(ceil_div(K / P, 32) * (min(M, 2) + 2 * min(M / 3, 1) + 4 * min(M / 5, 1)), (448 - TRELLIS_LUT / 64) / (1 + STAGE)) * 64 * (1 + STAGE) + TRELLIS_LUT, TILED * SIMDGROUPS * (128 * SERVED)))
     launch pack when ORDERED_ANY == 0 and M > 64 and PACK == 1 and PLANES == 0:
         reads (RESIDUE)
         threadgroups (PACK_CLASSES * ceil_div(M, TOKENS) * (TOKENS / 4), 1, 1)
@@ -581,7 +586,7 @@ projection dense for cuda:
     let ORDERED_INBLOCK_ALWAYS = ORDERED_ANY * (1 - ORDERED_ALL) * min(1, M - 1) * (1 - min(1, M / 9)) * (1 - min(1, (M * K * 2) / 16385))
     let ORDERED_INBLOCK = ORDERED_ANY * (1 - ORDERED_ALL) * min(1, M - 1) * (1 - min(1, M / 9)) * (1 - min(1, (M * ORDERED_ROW_BYTES) / (ORDERED_INBLOCK_CAP + 1))) for segmented
     let ORDERED_INBLOCK = 0 for paired | single
-    let SHARED_ROW_TABLE_RESERVE = sum(W, min(1, N) * (1 - ORDERED) * (form(W, GEMV_RECORDS) * 8192 + (1 - form(W, GEMV_RECORDS)) * form(W, S8_ENTRIES) * 16384))
+    let SHARED_ROW_TABLE_RESERVE = sum(W, min(1, N) * (1 - ORDERED) * (form(W, GEMV_RECORDS) * 8192 + (1 - form(W, GEMV_RECORDS)) * form(W, S8_ENTRIES) * (16384 - 12288 * min(1, axis(W, CODES) / 8))))
     let SHARED_ROW_RESERVE = 8192 + 1024 + SHARED_ROW_TABLE_RESERVE
     let SHARED_ROW_FITS_ALWAYS = 1 - min(1, ((K / P) * SHARED_ROW_PAIR_BYTES / 2 + SHARED_ROW_RESERVE) / 49153)
     let SHARED_ROW_FITS = 1 - min(1, ((K / P) * SHARED_ROW_PAIR_BYTES / 2 + SHARED_ROW_RESERVE) / (device.shared_bytes_per_group + 1))
@@ -618,16 +623,16 @@ projection dense for cuda:
     # group only under direct coefficients without a bias, for each group of
     # the k-block, in whole 16 bytes). Each term is the GEMM's own or more.
     let BLOCKS2_LAYOUT = most(W, min(1, N) * (form(W, INT8) * (2 * (128 * 96 + 8 * 16 * row_bytes(W, codes, 64)) + 2 * 128 * 16 * ceil_div(row_bytes(W, coefficients, 256), 16) + 8 * 16 * 16 * ceil_div(4 * (64 / max(1, min(axis(W, COEFF_GROUP), 64))) * (2 - (2 - axis(W, COEFF)) * (1 - min(1, axis(W, COEFF_BIAS)))), 16)) + (1 - form(W, INT8)) * min(1, dense_bytes(W)) * ((2 - SERVED) * (1 - min(1, dense_bytes(W) / 4)) * (2 * (64 * 128 + 128 * 128)) + (1 - (2 - SERVED) * (1 - min(1, dense_bytes(W) / 4))) * (2 * 128 * 144))))
-    params (arithmetic INT8 in [0, 1] default greatest where INT8 == 0 or (ORDERED_ANY == 0 and G == 1 and each(W, form(W, INT8) == 1)) reference 0 for paired | single,
-        arithmetic INT8 in [0, 1] default greatest where INT8 == 0 or (ORDERED_ANY == 0 and PARTED == 0 and any(W, N > 0 and form(W, INT8) == 1)) reference 0 for segmented,
+    params (arithmetic INT8 in [0, 1] default greatest where INT8 == 0 or (ORDERED_ANY == 0 and G == 1 and each(W, form(W, INT8) == 1 and (axis(W, CODES) != 8 or axis(W, CODE_HIGH_BITS) == 0))) reference 0 for paired | single,
+        arithmetic INT8 in [0, 1] default greatest where INT8 == 0 or (ORDERED_ANY == 0 and PARTED == 0 and each(W, axis(W, CODES) != 8 or axis(W, CODE_HIGH_BITS) == 0) and any(W, N > 0 and form(W, INT8) == 1)) reference 0 for segmented,
         arithmetic K64 in [0, 1] default greatest where K64 == 0 or (INT8 == 1 and PLANES == 0 and each(W, form(W, INT8) == 1 and (axis(W, COEFF_GROUP) >= 64 or form(W, INT8_LOCAL) == 1))) reference 0 for paired | single,
         arithmetic K64 in [0, 1] default greatest where K64 == 0 or (INT8 == 1 and PARTED == 0 and PLANES == 0 and any(W, N > 0 and form(W, INT8) == 1 and (axis(W, COEFF_GROUP) >= 64 or form(W, INT8_LOCAL) == 1))) reference 0 for segmented,
         arithmetic OPERAND in [0, 1] default greatest where OPERAND == 0 or (ORDERED_ANY == 0 and G == 1 and DENSE16_ALL == 1 and device.fp4_mma == 1 and device.units > 64) reference 0,
         arithmetic SPLIT in [2, 1, 4] default least where (ORDERED_ANY == 1 and SPLIT == 1) or (ORDERED_ANY == 0 and ((SPLIT == 1 and (PLANES == 1 or K < 512 or (GEMM_TILES * 4 * G >= device.units and (K < 8192 or GEMM_TILES * G >= device.units)))) or (SPLIT == 2 and (K < 2048 or GEMM_TILES * 4 * G * 2 >= device.units)) or SPLIT == 4)) for single,
         arithmetic GEMM_SPLIT in [1, 2, 4, 8] default least where (PARTED == 0 and GEMM_SPLIT == 1) or (PARTED == 1 and (GEMM_TILES * 2 * GEMM_SPLIT >= device.units or GEMM_SPLIT * 512 > K or GEMM_SPLIT == 8)) for segmented,
         TPW in [1, 2] default 1 for ordered,
-        form STAGING in [0, 1] default 0 for single | segmented, form STAGING in [0] default 0 for paired,
-        arithmetic KSPLIT in [4, 2, 8, 1] default least where (ORDERED_ALL == 1 and KSPLIT == 1) or (ORDERED_ALL == 0 and (K / P <= 256 or P * G * tiles(W, ceil_div(N, 16)) / 8 >= 2 * device.units) and KSPLIT == 1) or (ORDERED_ALL == 0 and K / P > 256 and KSPLIT != 1 and ((PARTED == 0 and (P * G * tiles(W, ceil_div(ceil_div(N, 16), 8 / KSPLIT)) >= (2 + 2 * (2 - SERVED) * min(1, (K / P) / (KSPLIT * 2048)) + 2 * (2 - SERVED) * min(1, (K / P) / (KSPLIT * 4096))) * device.units or K / P < KSPLIT * 512 or KSPLIT == 8)) or (PARTED == 1 and (P * G * tiles(W, ceil_div(ceil_div(N, 16), 8 / KSPLIT)) >= 2 * device.units or K / P < KSPLIT * 512 or (KSPLIT == 4 and (K / P <= 2048 or P * G * tiles(W, ceil_div(ceil_div(N, 16), 2)) >= device.units)) or KSPLIT == 8)))))
+        form STAGING in [0] default 0 for single | segmented, form STAGING in [0] default 0 for paired,
+        arithmetic KSPLIT in [4, 2, 8, 1] default least where (ORDERED_ALL == 1 and KSPLIT == 1) or (ORDERED_ALL == 0 and (K / P <= 256 or P * G * tiles(W, ceil_div(N, 16)) / 8 >= 2 * device.units) and KSPLIT == 1) or (ORDERED_ALL == 0 and K / P > 256 and KSPLIT != 1 and ((PARTED == 0 and (P * G * tiles(W, ceil_div(ceil_div(N, 16), 8 / KSPLIT)) >= (2 + min(1, device.units / 129) * min(1, (K / P) / 2048) * min(1, sum(W, min(1, axis(W, CODES) / 8))) + 2 * (2 - SERVED) * min(1, (K / P) / (KSPLIT * 2048)) + 2 * (2 - SERVED) * min(1, (K / P) / (KSPLIT * 4096))) * device.units or K / P < KSPLIT * 512 or KSPLIT == 8)) or (PARTED == 1 and (P * G * tiles(W, ceil_div(ceil_div(N, 16), 8 / KSPLIT)) >= 2 * device.units or K / P < KSPLIT * 512 or (KSPLIT == 4 and (K / P <= 2048 or P * G * tiles(W, ceil_div(ceil_div(N, 16), 2)) >= device.units)) or KSPLIT == 8)))))
     where dense_bytes(A) == 2
     where (GEMM_SPLIT == 1 or (PARTED == 1 and K >= GEMM_SPLIT * 256)) for segmented
     where (ORDERED_ANY == 1 or K / P <= 256 or P * G * tiles(W, ceil_div(N, 16)) / 8 >= 2 * device.units or KSPLIT != 1)
@@ -640,13 +645,20 @@ projection dense for cuda:
     where (ORDERED_ALL == 0 or TPW == 1) for ordered
     where (ORDERED_ALL == 0 or KSPLIT == 1)
     where (PLANES == 1 or K % 64 == 0 or (ORDERED_ALL == 1 and each(W, dense_bytes(W) > 0) and K % 32 == 0))
-    where (OPERAND == 0 or INT8 == 0)
-    where (INT8 == 0 or each(W, form(W, INT8) == 1 or dense_bytes(W) == 2)) for paired | single
-    where (INT8 == 0 or (PARTED == 0 and any(W, N > 0 and (form(W, INT8) == 1 or dense_bytes(W) == 2)))) for segmented
+    # Elastic/Trellis weights (`axis(W, CODES) == 8`) carry UE4M3 block scales up to
+    # 448 with deferred per-row/tensor scales and codes up to ±120, which overflow
+    # FP16 operands and FP16 MMA accumulators (`OPERAND == 1`); forbid `OPERAND == 1`.
+    where (OPERAND == 0 or (INT8 == 0 and each(W, axis(W, CODES) != 8)))
+    # Residual Trellis (`el6`/`el8`, `CODES == 8 && CODE_HIGH_BITS > 0`): INT8
+    # runs 2x s8 MMAs + 2x FP32 fold passes per MI tile (1.22-2.09x slower than
+    # BF16 MMA which fuses hi+lo once per weight fragment); forbid INT8 on el6/el8.
+    where (INT8 == 0 or each(W, (form(W, INT8) == 1 or dense_bytes(W) == 2) and (axis(W, CODES) != 8 or axis(W, CODE_HIGH_BITS) == 0))) for paired | single
+    where (INT8 == 0 or (PARTED == 0 and each(W, axis(W, CODES) != 8 or axis(W, CODE_HIGH_BITS) == 0) and any(W, N > 0 and (form(W, INT8) == 1 or dense_bytes(W) == 2)))) for segmented
     where (K64 == 0 or (INT8 == 1 and PLANES == 0 and each(W, form(W, INT8) == 1 and (axis(W, COEFF_GROUP) >= 64 or form(W, INT8_LOCAL) == 1)))) for paired | single
     where (K64 == 0 or (INT8 == 1 and PARTED == 0 and PLANES == 0 and any(W, N > 0 and form(W, INT8) == 1 and (axis(W, COEFF_GROUP) >= 64 or form(W, INT8_LOCAL) == 1)))) for segmented
     where (BLOCKS == 1 or (SERVED == 1 and ((INT8 == 1 and each(W, N == 0 or dense_bytes(W) != 2) and (each(W, N == 0 or form(W, INT8) == 1) or each(W, N == 0 or (form(W, INT8) == 0 and dense_bytes(W) > 0)))) or (INT8 == 0 and each(W, dense_bytes(W) > 0) and (each(W, N == 0 or dense_bytes(W) == 2) or each(W, N == 0 or dense_bytes(W) != 2)))) and BLOCKS2_LAYOUT <= HALF_SM_SHARED))
     where (STAGING == 0 or PARTED == 0)
+    where (RESIDENCY != 0 or each(W, axis(W, CODES) != 8))
     where (RESIDENCY != 2 or each(W, form(W, GEMV_RECORDS) == 0))
     where (G == 1 or (N % 16 == 0 and INT8 == 0 and OPERAND == 0 and each(W, operands(W) == 0))) for single
     scratch staged bytes (M * K * 2) when ORDERED_ALL == 1 and PUBLISHED == 0 and M > VERIFY_ROWS for rms
@@ -717,7 +729,7 @@ projection dense for cuda:
         threadgroups (M, 1, 1)
         threads_per_threadgroup (256, 1, 1)
     launch gemv when ORDERED_ANY == 0 and PLANES == 0 and ((PARTED == 0 and M <= 8) or (PARTED == 1 and M != 1 and M <= 8)):
-        params (RESIDENCY in [0, 1, 2] default greatest where RESIDENCY == 1 or (RESIDENCY == 2 and each(W, form(W, GEMV_RECORDS) == 0)))
+        params (RESIDENCY in [0, 1, 2] default greatest where RESIDENCY == 1 or (RESIDENCY == 2 and each(W, form(W, GEMV_RECORDS) == 0 and (axis(W, CODES) != 8 or axis(W, CODE_HIGH_BITS) == 0))))
         reads (INT8, STAGING)
         threadgroups (P * PART_SUB * tiles(W, ceil_div(ceil_div(N, 16), GEMV_WARPS / KSPLIT)), 1, G)
         threads_per_threadgroup (GEMV_WARPS * 32, 1, 1)
@@ -838,15 +850,18 @@ projection dense for vulkan:
     let MIXED_GEMV8_HELD = MIXED_GEMV8_REGION + TABLE_REGION * (1 - min(1, 16 * ceil_div(MIXED_GEMV8_REGION + TABLE_REGION, 16) / (device.shared_bytes_per_group + 1)))
     let SPLITS = 1 for paired | segmented
     let SPLITS = SPLIT for single
-    params (SIMDGROUPS in [16, 8, 4, 2, 32] default greatest where SIMDGROUPS == 2 or (SIMDGROUPS <= (16 - 8 * ORDERED_ANY) and SIMDGROUPS * 32 <= device.max_group_threads and (GATHERED == 1 or P * G * (1 - GATHERED) * tiles(W, ORDERED * ceil_div(N, 4 * SIMDGROUPS) + (1 - ORDERED) * ceil_div(N, SIMDGROUPS * (2 - ORDERED_ANY * (1 - ORDERED_ALL)))) >= 2 * device.units)),
-        ROWS in [1, 2, 4] default 1, arithmetic LANES in [16, 32] default (16 + 16 * ORDERED_ANY * (1 - ORDERED_ALL)),
+    params (SIMDGROUPS in [16, 8, 4, 2, 32] default greatest where SIMDGROUPS == 2 or (SIMDGROUPS == 4 and ORDERED_ANY == 0 and GATHERED == 0 and any(W, axis(W, CODES) == 8) and K >= 2048 and P * G * tiles(W, ceil_div(N, 32)) < device.units) or (SIMDGROUPS <= (16 - 8 * ORDERED_ANY) and SIMDGROUPS * 32 <= device.max_group_threads and (GATHERED == 1 or P * G * (1 - GATHERED) * tiles(W, ORDERED * ceil_div(N, 4 * SIMDGROUPS) + (1 - ORDERED) * ceil_div(N, SIMDGROUPS * (2 - ORDERED_ANY * (1 - ORDERED_ALL)))) >= 2 * device.units)),
+        ROWS in [1, 2, 4] default 1,
+        arithmetic LANES in [16, 32] default greatest where LANES == 16 or (ORDERED_ANY == 1 and ORDERED_ALL == 0) or (ORDERED_ANY == 0 and any(W, axis(W, CODES) == 8 and axis(W, CODE_HIGH_BITS) > 0)) or (ORDERED_ANY == 0 and GATHERED == 0 and any(W, axis(W, CODES) == 8) and K >= 2048 and P * G * tiles(W, ceil_div(N, 32)) < device.units),
         TILE_M in [128, 64, 32] default greatest where TILE_M == 64 or (device.matrix == 1 and TILE_M == 128 and ORDERED_ANY == 0 and (128 + 128) * 144 <= device.shared_bytes_per_group),
         TILE_N in [128, 64] default 128,
         SUB_M in [32, 16, 64] default greatest where SUB_M == 32 or (device.matrix == 1 and SUB_M == 64 and ORDERED_ANY == 0 and (128 + 128) * 144 <= device.shared_bytes_per_group),
         SUB_N in [32, 64] default 32,
-        form STAGE in [0, 1] default 0, form DECODE in [0, 1] default 0,
-        arithmetic SPLIT in [1, 2, 4] default 1 for single)
+        form STAGE in [0, 1] default 0,
+        form DECODE in [0, 1] default greatest where DECODE == 0 or any(W, axis(W, CODES) == 8 and axis(W, CODE_HIGH_BITS) > 0),
+        arithmetic SPLIT in [1, 2, 4] default greatest where SPLIT == 1 or (SPLIT == 2 and ORDERED_ANY == 0 and GATHERED == 0 and any(W, axis(W, CODES) == 8) and K >= 2048 and G * tiles(W, ceil_div(N, 128)) < device.units) for single)
     where dense_bytes(A) == 2
+    where (ROWS != 4 or each(W, axis(W, CODES) != 8))
     where (STAGE == 0 or LANES < 32)
     where (ORDERED_ANY == 0 or SIMDGROUPS <= 16)
     where (ORDERED_ANY == 0 or (TILE_M == 64 and TILE_N == 128 and SUB_M == 32 and SUB_N == 32))
@@ -1067,7 +1082,7 @@ projection quantized for cpu:
 # ungrouped projection is G = 1. One scale and bound cover the whole tensor.
 fn project_rows[M, G, K, N, WS, WB](source: &tensor[M, G * K] A, weight: &tensor[G * N, K] W,
     weight_scale: &tensor[WS] f32, weight_bound: &tensor[WB] f32) -> tensor[M, G * N] Y
-    where G >= 1 and WS >= 0 and WS <= 1 and WB >= 0 and (WB == 0 or K % WB == 0):
+    where G >= 1 and WS >= 0 and (WS <= 1 or WS == G * N) and WB >= 0 and (WB == 0 or K % WB == 0):
     # The rows are dense activations: staging them in A (an exact copy)
     # states that domain, which the CUDA forms' A staging requires.
     let mut rows = tensor[M, G * K] A
@@ -1086,7 +1101,6 @@ fn project_rows[M, G, K, N, WS, WB](source: &tensor[M, G * K] A, weight: &tensor
 # entry's own prologue (`stage`, into `staged`, G = 1 only).
 native project_rows for metal from "metal/project_rows.metal":
     static (G, K, N, WS, WB)
-    where WS <= 1
     project dense single (weight) groups G
     scratch staged bytes (M * K * 2) when (M > PROJECTION_GEMV_MAX_M or M >= MATRIX_FROM) and ((operands(W) == 1 or operands(W) == 2) or operands(W) == 3)
     launch project_rows_stage before batch when (M > PROJECTION_GEMV_MAX_M or M >= MATRIX_FROM) and ((operands(W) == 1 or operands(W) == 2) or operands(W) == 3):
@@ -1098,7 +1112,6 @@ native project_rows for metal from "metal/project_rows.metal":
 # of a grouped weight, as on CUDA.
 native project_rows for vulkan from "vulkan/project_rows.comp":
     static (G, K, N, WS)
-    where WS <= 1
     project dense single (weight) groups G
 
 # `attention_output`'s bands (GEMV to 16 rows reading the rows in place, the
@@ -1113,7 +1126,6 @@ native project_rows for vulkan from "vulkan/project_rows.comp":
 # whole source row and run only G = 1.
 native project_rows for cuda from "cuda/project_rows.cu":
     static (G, K, N, WS)
-    where WS <= 1
     project dense single (weight) groups G
 
 # Groups: the operator's `form` launch forms each row's G runs of K as G
@@ -1121,7 +1133,6 @@ native project_rows for cuda from "cuda/project_rows.cu":
 # projects the group's ROWS weight rows against its operand rows.
 native project_rows for cpu from "cpu/project_rows.rs":
     static (WS)
-    where WS <= 1
     project quantized tiled (W) over (M, K) groups G operand (source)
     launch project_rows_rows:
         threadgroups (ceil_div(N, ROWS), G, 1)
@@ -1132,7 +1143,7 @@ native project_rows for cpu from "cpu/project_rows.rs":
 # each active segment into its own contiguous `[M, N_i]` Y tensor with optional
 # per-segment second-level weight scale and packing bound.
 fn project_segments[M, K, N0, N1, N2, N3, WS0, WS1, WS2, WS3, WB0, WB1, WB2, WB3](source: &tensor[M, K] A, w0: &tensor[N0, K] W0, w1: &tensor[N1, K] W1, w2: &tensor[N2, K] W2, w3: &tensor[N3, K] W3, w0_scale: &tensor[WS0] f32, w1_scale: &tensor[WS1] f32, w2_scale: &tensor[WS2] f32, w3_scale: &tensor[WS3] f32, w0_bound: &tensor[WB0] f32, w1_bound: &tensor[WB1] f32, w2_bound: &tensor[WB2] f32, w3_bound: &tensor[WB3] f32) -> (tensor[M, N0] Y, tensor[M, N1] Y, tensor[M, N2] Y, tensor[M, N3] Y)
-    where N0 >= 1 and N1 >= 1 and N2 >= 0 and N3 >= 0 and WS0 >= 0 and WS0 <= 1 and WS1 >= 0 and WS1 <= 1 and WS2 >= 0 and WS2 <= 1 and WS3 >= 0 and WS3 <= 1 and WB0 >= 0 and (WB0 == 0 or K % WB0 == 0) and WB1 >= 0 and (WB1 == 0 or K % WB1 == 0) and WB2 >= 0 and (WB2 == 0 or K % WB2 == 0) and WB3 >= 0 and (WB3 == 0 or K % WB3 == 0) and operands(W0) == operands(W1) and operands(W0) == operands(W2) and operands(W0) == operands(W3):
+    where N0 >= 1 and N1 >= 1 and N2 >= 0 and N3 >= 0 and WS0 >= 0 and (WS0 <= 1 or WS0 == N0) and WS1 >= 0 and (WS1 <= 1 or WS1 == N1) and WS2 >= 0 and (WS2 <= 1 or WS2 == N2) and WS3 >= 0 and (WS3 <= 1 or WS3 == N3) and WB0 >= 0 and (WB0 == 0 or K % WB0 == 0) and WB1 >= 0 and (WB1 == 0 or K % WB1 == 0) and WB2 >= 0 and (WB2 == 0 or K % WB2 == 0) and WB3 >= 0 and (WB3 == 0 or K % WB3 == 0) and operands(W0) == operands(W1) and operands(W0) == operands(W2) and operands(W0) == operands(W3):
     let mut rows = tensor[M, K] A
     parallel for row in 0..M:
         rows[row] = source[row]
@@ -1161,7 +1172,6 @@ fn project_segments[M, K, N0, N1, N2, N3, WS0, WS1, WS2, WS3, WB0, WB1, WB2, WB3
 # `relayout` before `tall`.
 native project_segments for metal from "metal/project_segments.metal":
     static (K, N0, N1, N2, N3, WS0, WS1, WS2, WS3, WB0, WB1, WB2, WB3)
-    where WS0 <= 1 and WS1 <= 1 and WS2 <= 1 and WS3 <= 1
     project dense segmented (w0, w1, w2, w3)
     scratch staged bytes (M * K * 2) when (M > PROJECTION_GEMV_MAX_M or M >= MATRIX_FROM) and ((operands(W0) == 1 or operands(W0) == 2) or operands(W0) == 3)
     scratch fragments bytes (ceil_div(M, 64) * 64 * K * 2) when M > 64 and TALL == 1 and INT8 == 0 and PACK == 0
@@ -1177,20 +1187,17 @@ native project_segments for metal from "metal/project_segments.metal":
 # Vulkan: the `dense` projection, segmented, over the plain source rows.
 native project_segments for vulkan from "vulkan/project_segments.comp":
     static (K, N0, N1, N2, N3, WS0, WS1, WS2, WS3)
-    where WS0 <= 1 and WS1 <= 1 and WS2 <= 1 and WS3 <= 1
     project dense segmented (w0, w1, w2, w3)
 
 # CUDA: the `dense` projection, segmented, over the plain source rows.
 native project_segments for cuda from "cuda/project_segments.cu":
     static (K, N0, N1, N2, N3, WS0, WS1, WS2, WS3)
-    where WS0 <= 1 and WS1 <= 1 and WS2 <= 1 and WS3 <= 1
     project dense segmented (w0, w1, w2, w3)
 
 # CPU: the `quantized` projection over the plain source rows, projecting every
 # active segment into its own result tensor.
 native project_segments for cpu from "cpu/project_segments.rs":
     static (WS0, WS1, WS2, WS3)
-    where WS0 <= 1 and WS1 <= 1 and WS2 <= 1 and WS3 <= 1
     project quantized tiled (W0, W1, W2, W3) over (M, K) operand (source)
     launch project_segments_rows:
         threadgroups (ceil_div(N0, ROWS) + ceil_div(N1, ROWS) + ceil_div(N2, ROWS) + ceil_div(N3, ROWS), 1, 1)

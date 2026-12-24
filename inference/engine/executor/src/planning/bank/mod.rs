@@ -130,6 +130,11 @@ pub struct BankLayer {
     pub expert_output_norm: bool,
     /// Per-layer `rht256` input-basis rotation `(seed, layer)`, when present.
     pub input_basis: Option<(u64, u32)>,
+    /// For fused routed layers, static 256-lane basis modes
+    /// `(shared_rht_up, shared_rht_down)` fused into shared expert kernels.
+    /// Included in [`ExpertBankPlan::routed_kinds`] so layers whose shared
+    /// expert basis differs get distinct routed kinds.
+    pub shared_rht: (u64, u64),
 }
 
 /// One expert stack as its model file stores it: `experts` experts of one
@@ -1137,7 +1142,29 @@ impl ExpertBankPlan {
     /// by which its routed passes are priced (`magnitude_cost_model::RoutedKind`).
     pub fn routed_kinds(&self) -> Vec<magnitude_cost_model::RoutedKind> {
         magnitude_cost_model::RoutedKind::number(self.layers().iter().enumerate().map(|(index, layer)| {
-            (layer.group, layer.experts, self.sited(index), layer.shared_down.as_ref())
+            // Key by effective launch mode rather than raw per-layer basis so
+            // layers sharing a basis mode (which emit identical launches) are
+            // priced once in the streamed census: None = plain, Some(0) = custom
+            // seed external RHT, Some(1) = fixed RHT256, Some(2) = WHT256.
+            let basis_mode = layer.input_basis.map(|(seed, basis_layer)| {
+                let basis = if basis_layer == magnitude_kernels::constants::RHT_LAYER_WHT256 as u32 {
+                    magnitude_family_contracts::RoutedInputBasis::Wht256
+                } else {
+                    magnitude_family_contracts::RoutedInputBasis::Rht256 {
+                        seed,
+                        layer: basis_layer,
+                    }
+                };
+                basis.static_rht_mode().unwrap_or(0)
+            });
+            (
+                layer.group,
+                layer.experts,
+                self.sited(index),
+                layer.shared_down.as_ref(),
+                basis_mode,
+                layer.shared_rht,
+            )
         }))
     }
 

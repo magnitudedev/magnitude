@@ -1782,6 +1782,44 @@ pub struct SharedExpert {
     /// Optional RMSNorm applied to the shared expert output before adding to the routed sum.
     #[serde(default)]
     pub output_norm: Option<RmsNorm>,
+    /// Optional model-wide input-basis rotation active on Elastic shared-expert weights.
+    #[serde(default)]
+    pub input_basis: Option<InputBasis>,
+}
+
+/// Model-wide online block-256 input-basis rotation declared by `magnitude.input_basis.*`.
+/// Every dense projection whose weight is stored in an Elastic/Trellis encoding rotates its
+/// input activation vector with this basis before the projection, while non-Elastic weights
+/// remain unrotated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum InputBasis {
+    /// Block-256 randomized Walsh-Hadamard transform (`rht256`, version 1).
+    Rht256 { seed: u64 },
+    /// Self-inverse block-256 Walsh-Hadamard transform (`wht256`, `D = +1`, version 1).
+    Wht256,
+}
+
+impl InputBasis {
+    /// `(seed, layer, role)` passed to `block_fwht_256` for dense projections.
+    /// Universal fixed `RHT256` (`seed = 0x52485432`) and `WHT256` (`role = 2`)
+    /// are layer- and role-independent.
+    pub const fn dense_fwht_args(self) -> (u64, u32, u32) {
+        match self {
+            Self::Rht256 { seed } => (seed, 0, 0),
+            Self::Wht256 => (0, 0, 2),
+        }
+    }
+
+    /// Compile-time static basis mode (`1`: universal fixed `RHT256_NEG_MASK`,
+    /// `2`: pure `WHT256`) when the basis is layer- and role-independent and can
+    /// be fused directly into kernel prologues; `None` for custom-seed `Rht256`.
+    pub const fn static_rht_mode(self) -> Option<u64> {
+        match self {
+            Self::Rht256 { seed: 0x5248_5432 } => Some(1),
+            Self::Wht256 => Some(2),
+            Self::Rht256 { .. } => None,
+        }
+    }
 }
 
 /// Online input-basis rotation applied to activations entering rotated routed weights.
@@ -1794,6 +1832,21 @@ pub struct SharedExpert {
 pub enum RoutedInputBasis {
     /// Block-256 randomized Walsh-Hadamard transform (`rht256`, version 1).
     Rht256 { seed: u64, layer: u32 },
+    /// Self-inverse block-256 Walsh-Hadamard transform (`wht256`, `D = +1`, version 1).
+    Wht256,
+}
+
+impl RoutedInputBasis {
+    /// Compile-time static basis mode (`1`: universal fixed `RHT256_NEG_MASK`,
+    /// `2`: pure `WHT256`) when layer- and role-independent; `None` for custom-seed.
+    pub const fn static_rht_mode(self) -> Option<u64> {
+        match self {
+            Self::Rht256 { seed: 0x5248_5432, .. } => Some(1),
+            Self::Rht256 { layer, .. } if layer == u32::MAX - 1 => Some(1),
+            Self::Wht256 => Some(2),
+            Self::Rht256 { .. } => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -2045,6 +2098,10 @@ pub struct Decoder {
     pub entry: EntryForm,
     pub blocks: Vec<Block>,
     pub exit: ExitForm,
+    /// Optional model-wide online block-256 input-basis rotation (`magnitude.input_basis.*`).
+    /// Active on every dense projection whose weight is stored as an Elastic/Trellis encoding.
+    #[serde(default)]
+    pub input_basis: Option<InputBasis>,
 }
 
 impl Decoder {
@@ -3661,17 +3718,12 @@ fn validate_routed(routed: &RoutedFfn, context: &Context) -> Result<(), Definiti
             "routed expert output norm",
         )?;
     }
-    if let Some(RoutedInputBasis::Rht256 { .. }) = routed.input_basis {
+    if let Some(RoutedInputBasis::Rht256 { .. } | RoutedInputBasis::Wht256) = routed.input_basis {
         if !expert_hidden.is_multiple_of(256) || !routed.intermediate.is_multiple_of(256) {
             return Err(DefinitionError::new(format!(
-                "rht256 input basis requires expert hidden ({expert_hidden}) and intermediate ({}) to be divisible by 256",
+                "input basis rotation requires expert hidden ({expert_hidden}) and intermediate ({}) to be divisible by 256",
                 routed.intermediate
             )));
-        }
-        if routed.expert_up.gate().is_some() {
-            return Err(DefinitionError::new(
-                "rht256 input basis requires plain (up-only) routed experts",
-            ));
         }
     }
     if let Some(latent) = &routed.latent {

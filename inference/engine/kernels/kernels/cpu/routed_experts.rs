@@ -17,8 +17,7 @@
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use lib::core::activation;
-use lib::core::functions;
+use lib::core::{activation, functions, rht};
 use lib::projection::projection;
 use lib::routed::routed;
 
@@ -31,7 +30,7 @@ use lib::routed::routed;
 /// contributes disjoint feature columns of `row`, and `down_a_tiles` holds
 /// `amx::a_tiles_bytes(live, f)` writable bytes for this block.
 #[inline(always)]
-unsafe fn product_arrival_bf16(
+unsafe fn product_arrival_bf16<A: seismic::cpu::Dense>(
     products: seismic::cpu::Scratch<'_>,
     down_a_tiles: seismic::cpu::Scratch<'_>,
     block_tile_offset: usize,
@@ -42,6 +41,7 @@ unsafe fn product_arrival_bf16(
     lane: usize,
     live: usize,
     arrived: usize,
+    rht: Option<(u64, u32)>,
 ) {
     if arrived == 0 {
         return;
@@ -57,8 +57,14 @@ unsafe fn product_arrival_bf16(
     // SAFETY: the row's last arrival alone transforms and packs `row` into its
     // dedicated `lane` of `down_a_tiles`.
     let formed = unsafe { products.slice_mut::<f32>(4 * row * f, f) };
+    if let Some((seed, layer)) = rht {
+        rht::transform_row_f32(formed, seed, layer, rht::ROLE_DOWN, 0);
+        for v in formed.iter_mut() {
+            *v = activation::publish::<A>(*v);
+        }
+    }
     seismic::cpu::quant::nvfp4::apply_recipe(recipe, formed);
-    let dst = unsafe { down_a_tiles.pointer::<u8>(block_tile_offset) };
+    let dst = down_a_tiles.pointer::<u8>(block_tile_offset);
     unsafe { seismic::cpu::amx::pack_a_row(formed, lane, live, 0, f, dst) };
 }
 
@@ -131,7 +137,7 @@ fn routed_experts_pack_expand<L: Isa, E: Elements>(
     // each work item owns its own `block`'s `expand_a_tiles` slice.
     let staged = unsafe { cx.scratch_rows().slice::<f32>(0, m * h) };
     let block_stride = seismic::cpu::amx::a_tiles_bytes(t, h);
-    let dst = unsafe { cx.scratch_expand_a_tiles().pointer::<u8>(block * block_stride) };
+    let dst = cx.scratch_expand_a_tiles().pointer::<u8>(block * block_stride);
     for (lane, &src) in order[..live].iter().enumerate() {
         let source = src as usize;
         unsafe {
@@ -166,10 +172,8 @@ fn routed_experts_expand<L: Isa, E: Elements>(
         return;
     };
     let (gate_scale, up_scale) = (cx.arg_gate_scale(), cx.arg_up_scale());
-    let scales = (
-        routed::scale_factor(cx.dim_gs(), |e| gate_scale.get([e]), expert),
-        routed::scale_factor(cx.dim_us(), |e| up_scale.get([e]), expert),
-    );
+    let gs = routed::expert_scale(cx.dim_gs(), cx.dim_gr(), |e, r| gate_scale.get([e, r]), expert);
+    let us = routed::expert_scale(cx.dim_us(), cx.dim_ur(), |e, r| up_scale.get([e, r]), expert);
     let order = cx.arg_order().row([block, 0]);
     // SAFETY: the form launch (or the rows' producer) wrote every row of the
     // window before this launch.
@@ -214,12 +218,13 @@ fn routed_experts_expand<L: Isa, E: Elements>(
                 let row = block * t + lane;
                 // SAFETY: each work item writes its own features of its own block's rows.
                 let out = unsafe { products.slice_mut::<f32>(4 * (row * f + rows.start), rows.len()) };
-                functions::glu_slice::<E::A>(activation_fn, limit, scales, g_vals, u_vals, out);
+                functions::glu_slice_scaled::<E::A>(activation_fn, limit, rows.start, gs, us, g_vals, u_vals, out);
                 // SAFETY: the grids launch cleared the row's counter; these
                 // features are this item's, stored above.
+                let rht = (cx.dim_rht() != 0).then(|| (cx.arg_rht_seed(), cx.arg_rht_layer()));
                 if down_bf16 {
                     unsafe {
-                        product_arrival_bf16(
+                        product_arrival_bf16::<E::A>(
                             products,
                             cx.scratch_down_a_tiles(),
                             down_block_offset,
@@ -230,6 +235,25 @@ fn routed_experts_expand<L: Isa, E: Elements>(
                             lane,
                             live,
                             rows.len(),
+                            rht,
+                        );
+                    }
+                } else if let Some((seed, layer)) = rht {
+                    unsafe {
+                        projection::emit(
+                            products,
+                            down_q8,
+                            recipe,
+                            cx.scratch_product_arrivals(),
+                            f,
+                            row,
+                            rows.len(),
+                            |row_vals| {
+                                rht::transform_row_f32(row_vals, seed, layer, rht::ROLE_DOWN, 0);
+                                for v in row_vals.iter_mut() {
+                                    *v = activation::publish::<E::A>(*v);
+                                }
+                            },
                         );
                     }
                 } else {
@@ -264,14 +288,16 @@ fn routed_experts_expand<L: Isa, E: Elements>(
             q8,
             cx.arg_activation(),
             functions::glu_limit(cx.dim_lb()),
-            scales,
+            gs,
+            us,
             out,
         );
         // SAFETY: the grids launch cleared the row's counter; these
         // features are this item's, stored above.
+        let rht = (cx.dim_rht() != 0).then(|| (cx.arg_rht_seed(), cx.arg_rht_layer()));
         if down_bf16 {
             unsafe {
-                product_arrival_bf16(
+                product_arrival_bf16::<E::A>(
                     products,
                     cx.scratch_down_a_tiles(),
                     down_block_offset,
@@ -282,6 +308,25 @@ fn routed_experts_expand<L: Isa, E: Elements>(
                     lane,
                     live,
                     rows.len(),
+                    rht,
+                );
+            }
+        } else if let Some((seed, layer)) = rht {
+            unsafe {
+                projection::emit(
+                    products,
+                    down_q8,
+                    recipe,
+                    cx.scratch_product_arrivals(),
+                    f,
+                    row,
+                    rows.len(),
+                    |row_vals| {
+                        rht::transform_row_f32(row_vals, seed, layer, rht::ROLE_DOWN, 0);
+                        for v in row_vals.iter_mut() {
+                            *v = activation::publish::<E::A>(*v);
+                        }
+                    },
                 );
             }
         } else {
@@ -312,6 +357,8 @@ fn routed_experts_down<L: Isa, E: Elements>(
         return;
     };
     let output = cx.result_0();
+    let down_scale = cx.arg_down_scale();
+    let ds = routed::expert_scale(cx.dim_ds(), cx.dim_dr(), |e, r| down_scale.get([e, r]), expert);
     let order = cx.arg_order().row([block, 0]);
     let live = routed::block_rows(order);
     if live > 0
@@ -326,6 +373,7 @@ fn routed_experts_down<L: Isa, E: Elements>(
         // SAFETY: `routed_experts_expand` packed every completed product row of
         // this block into `down_a_tiles` once before this launch.
         let a_tiles = unsafe { cx.scratch_down_a_tiles().slice::<u8>(block * block_stride, a_bytes) };
+        let mut scaled = [0.0f32; projection::MAX_ROWS];
         seismic::cpu::amx::tile_bf16_stream(
             &down,
             columns.start,
@@ -335,7 +383,14 @@ fn routed_experts_down<L: Isa, E: Elements>(
             |lane, projected| {
                 // SAFETY: each work item writes its own channels of its own block's rows.
                 let out = unsafe { output.span_mut([block, lane, columns.start], columns.len()) };
-                activation::store::<E::A>(projected, out);
+                if cx.dim_ds() == 0 {
+                    activation::store::<E::A>(projected, out);
+                } else {
+                    let buf = &mut scaled[..columns.len()];
+                    buf.copy_from_slice(projected);
+                    ds.apply(columns.start, buf);
+                    activation::store::<E::A>(buf, out);
+                }
             },
         );
         return;
@@ -355,6 +410,7 @@ fn routed_experts_down<L: Isa, E: Elements>(
         let row = block * t + lane;
         let q8 = quantized.map(|q8| &q8[row * blocks..(row + 1) * blocks]);
         projection::project_arithmetic(&down, columns.start, &product[at..at + f], q8, projected);
+        ds.apply(columns.start, projected);
         // SAFETY: each work item writes its own channels of its own block's rows.
         let out = unsafe { output.span_mut([block, lane, columns.start], columns.len()) };
         activation::store::<E::A>(projected, out);

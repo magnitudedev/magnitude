@@ -119,6 +119,15 @@ impl<B: PhysicalDialect> registry::DecodeDomain for Lowering<'_, '_, '_, B> {
         ))
     }
 
+    fn interpret_trellis_code(
+        &mut self,
+        _words_plane: &registry::PlaneSchema,
+        _init_plane: &registry::PlaneSchema,
+        _trellis: &'static registry::TrellisCodes,
+    ) -> Result<PortableValue, Self::Error> {
+        panic!("trellis packet decode runs through native row layouts")
+    }
+
     fn decode_float_code(
         &mut self,
         raw: &PortableValue,

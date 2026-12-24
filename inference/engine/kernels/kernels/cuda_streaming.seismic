@@ -99,8 +99,8 @@ native routed_select_streamed for cuda from "cuda/routed_select_streamed.cu":
     scratch arrivals bytes (4) sync
 
 native routed_route_streamed for cuda from "cuda/routed_route_streamed.cu":
-    static (H, PT, NM, E, K, S, ES, TM)
-    where H % 64 == 0 and E <= 1024 and K <= 32
+    static (H, PT, NM, E, K, S, ES, TM, SGS, SUS, SRHT)
+    where H % 64 == 0 and E <= 1024 and K <= 32 and (SRHT == 0 or (operands(SGW) == 0 and operands(SUW) == 0))
     project dense segmented (router, shared_router, (shared_gate, shared_up)) rows rms publishes (result 0) ordered (router, shared_router)
     scratch logits bytes (M * ceil_div(E + 1, 4) * 16)
     scratch arrivals bytes (4) sync
@@ -122,7 +122,7 @@ native routed_site_request for cuda from "cuda/routed_site_request.cu":
 # CUDA: `routed_down`'s projection launches (`lib/routed/down.cuh`),
 # publishing into the result.
 native routed_down_project for cuda from "cuda/routed_down_project.cu":
-    static (H, K, F)
+    static (H, K, F, DS, DR)
     records (expert_down, tier_down)
     project routed summed (expert_down)
 
@@ -137,9 +137,21 @@ native routed_down_sited for cuda from "cuda/routed_down_sited.cu":
 # CUDA: `routed_output`'s projection launches (`lib/routed/output.cuh`),
 # publishing into the result, no block combining.
 native routed_output_project for cuda from "cuda/routed_output_project.cu":
-    static (H, K, F, S)
+    static (H, K, F, S, DS, DR, SDS, RHT, SRHT)
     records (expert_down, tier_down)
+    let R0 = form(EDW, GEMV_RECORDS)
+    let T0 = min(1, axis(EDW, CODES) / 8)
+    let R1 = form(SDW, GEMV_RECORDS)
+    let T1 = min(1, axis(SDW, CODES) / 8)
+    let SHARED_ROW_BYTES = SHARED_ROW_NEEDED(max(F, S), R0 * SHARED_ROW_RECORD_BYTES + (1 - R0) * (T0 * SHARED_ROW_TRELLIS_BYTES + (1 - T0) * form(EDW, S8_ENTRIES) * SHARED_ROW_S8_BYTES) + R1 * SHARED_ROW_RECORD_BYTES + (1 - R1) * (T1 * SHARED_ROW_TRELLIS_BYTES + (1 - T1) * form(SDW, S8_ENTRIES) * SHARED_ROW_S8_BYTES))
+    where (RHT == 0 or operands(EDW) == 0) and (SRHT == 0 or operands(SDW) == 0)
     project routed summed (expert_down) shared (shared_down)
+    scratch rht_expert_operands bytes (M * K * F * 2) when RHT != 0 and (M >= 2 and M <= VERIFY_ROWS or SHARED_ROW_BYTES > SHARED_ROW_MIN_GROUP_BYTES)
+    scratch rht_shared_operands bytes (M * S * 2) when SRHT != 0 and (M >= 2 and M <= VERIFY_ROWS or SHARED_ROW_BYTES > SHARED_ROW_MIN_GROUP_BYTES)
+    launch routed_output_project_rht_stage before stage when (RHT != 0 or SRHT != 0) and (M >= 2 and M <= VERIFY_ROWS or SHARED_ROW_BYTES > device.shared_bytes_per_group):
+        staging
+        threadgroups (M * (K + 1), 1, 1)
+        threads_per_threadgroup (256, 1, 1)
 
 # CUDA: 4 contiguous channels a thread (`lib/routed/output_sum.cuh`), its
 # block's thread 0 spinning on the CPU's answer before it joins.
@@ -153,11 +165,23 @@ native routed_output_sited for cuda from "cuda/routed_output_sited.cu":
 # projections into scratch + wait-free `arrive::last` block that awaits the
 # CPU site only when `streaming_site_any` is true and joins).
 native routed_output_streamed for cuda from "cuda/routed_output_streamed.cu":
-    static (H, SN, IN, K, F, S)
+    static (H, SN, IN, K, F, S, DS, DR, SDS, RHT, SRHT)
     records (expert_down, tier_down)
+    let R0 = form(EDW, GEMV_RECORDS)
+    let T0 = min(1, axis(EDW, CODES) / 8)
+    let R1 = form(SDW, GEMV_RECORDS)
+    let T1 = min(1, axis(SDW, CODES) / 8)
+    let SHARED_ROW_BYTES = SHARED_ROW_NEEDED(max(F, S), R0 * SHARED_ROW_RECORD_BYTES + (1 - R0) * (T0 * SHARED_ROW_TRELLIS_BYTES + (1 - T0) * form(EDW, S8_ENTRIES) * SHARED_ROW_S8_BYTES) + R1 * SHARED_ROW_RECORD_BYTES + (1 - R1) * (T1 * SHARED_ROW_TRELLIS_BYTES + (1 - T1) * form(SDW, S8_ENTRIES) * SHARED_ROW_S8_BYTES))
+    where (RHT == 0 or operands(EDW) == 0) and (SRHT == 0 or operands(SDW) == 0)
     project routed summed (expert_down) shared (shared_down)
     scratch published bytes (M * (K + 1) * H * 2)
     scratch arrivals bytes (M * ceil_div(H, 16) * 4) sync
+    scratch rht_expert_operands bytes (M * K * F * 2) when RHT != 0 and (M >= 2 and M <= VERIFY_ROWS or SHARED_ROW_BYTES > SHARED_ROW_MIN_GROUP_BYTES)
+    scratch rht_shared_operands bytes (M * S * 2) when SRHT != 0 and (M >= 2 and M <= VERIFY_ROWS or SHARED_ROW_BYTES > SHARED_ROW_MIN_GROUP_BYTES)
+    launch routed_output_streamed_rht_stage before stage when (RHT != 0 or SRHT != 0) and (M >= 2 and M <= VERIFY_ROWS or SHARED_ROW_BYTES > device.shared_bytes_per_group):
+        staging
+        threadgroups (M * (K + 1), 1, 1)
+        threads_per_threadgroup (256, 1, 1)
 
 # CUDA: unified device-classified 3-tier staging + on-device self-gate.
 # Launches 1 CTA when `E == 0` (zero staging slots: no SM copy work, so no

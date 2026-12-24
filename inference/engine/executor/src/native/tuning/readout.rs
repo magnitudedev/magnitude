@@ -212,6 +212,8 @@ pub(crate) struct HeadRowsTuning {
     pub epsilon: f32,
     /// Optional declared output rows; `None` projects onto every row.
     pub rows: Option<u64>,
+    /// Static `RHT` mode fused into `readout_head_rows` (`0` = none).
+    pub rht: u64,
 }
 
 pub(crate) struct HeadRowsCase {
@@ -220,6 +222,7 @@ pub(crate) struct HeadRowsCase {
     weight: Tensor,
     weight_scale: Tensor,
     out_rows: Tensor,
+    rht: Tensor,
     epsilon: f32,
 }
 
@@ -261,19 +264,17 @@ impl EntryTuning for HeadRowsTuning {
     fn statics(&self, inputs: &ModelInputs<'_>) -> Result<Vec<(&'static str, u64)>, String> {
         let (vocabulary, hidden) =
             projection_shape(inputs, &[self.projection_scope], WeightKind::Output)?;
+        let local_v = self.rows.map_or(vocabulary, |rows| rows.min(vocabulary));
         let (parts, norm) = inputs.readout_form(self.norm_scope, hidden)?;
+        let raw_scale = inputs.scale_extent(self.projection_scope, WeightKind::Output)?;
+        let scale_extent = if raw_scale > 1 { local_v } else { raw_scale };
         Ok(vec![
-            (
-                "V",
-                self.rows.map_or(vocabulary, |rows| rows.min(vocabulary)),
-            ),
+            ("V", local_v),
             ("D", hidden),
             ("PT", parts),
             ("NM", norm),
-            (
-                "WS",
-                inputs.scale_extent(self.projection_scope, WeightKind::Output)?,
-            ),
+            ("WS", scale_extent),
+            ("RHT", self.rht),
         ])
     }
 
@@ -299,17 +300,21 @@ impl EntryTuning for HeadRowsTuning {
         let [vocabulary, hidden] = weight.extents()[..] else {
             return Err("the output weight is not a matrix".into());
         };
+        let local_v = self.rows.map_or(vocabulary, |rows| rows.min(vocabulary));
         let weight = weight
-            .slice_leading(0, self.rows.map_or(vocabulary, |rows| rows.min(vocabulary)))
+            .slice_leading(0, local_v)
             .map_err(|error| error.to_string())?;
         let (parts, norm) = inputs.readout_form(self.norm_scope, hidden)?;
+        let raw_scale = inputs.scale_extent(self.projection_scope, WeightKind::Output)?;
+        let scale_extent = if raw_scale > 1 { local_v } else { raw_scale };
         Ok(vec![HeadRowsCase {
             hidden: inputs.activation(Element::f32(), &[point.rows, parts * hidden], 1)?,
             norm: inputs.input_norm(self.norm_scope, WeightKind::OutputNorm, self.norm, norm)?,
             out_rows: inputs.every_row(point.rows)?,
             weight,
-            weight_scale: inputs
-                .unit_scale(inputs.scale_extent(self.projection_scope, WeightKind::Output)?)?,
+            weight_scale: inputs.unit_scale(scale_extent)?,
+            rht: Tensor::from_host(inputs.charges, Element::i32(), &[0, self.rht], &[])
+                .map_err(|error| error.to_string())?,
             epsilon: self.epsilon,
         }])
     }
@@ -323,6 +328,7 @@ impl EntryTuning for HeadRowsTuning {
             epsilon: case.epsilon,
             softcap: 0.0,
             weight_scale: &case.weight_scale,
+            rht: &case.rht,
         }
     }
 
@@ -421,6 +427,7 @@ impl EntryTuning for SelectedRowsTuning {
             activation: self.activation,
             epsilon: self.epsilon,
             rows: self.rows,
+            rht: 0,
         }
         .rotation(inputs, point)?;
         let (vocabulary, _) = vocabulary_shape(inputs)?;
@@ -471,6 +478,8 @@ pub(crate) struct PreparedProjectionTuning {
     pub columns: Option<u64>,
     pub indexed: bool,
     pub softcap: f32,
+    /// Static `RHT` mode fused into `readout_project_rows` (`0` = none).
+    pub rht: u64,
 }
 
 pub(crate) struct PreparedProjectionCase {
@@ -478,6 +487,7 @@ pub(crate) struct PreparedProjectionCase {
     weight: Tensor,
     token_rows: Tensor,
     weight_scale: Tensor,
+    rht: Tensor,
     softcap: f32,
 }
 
@@ -514,12 +524,15 @@ impl EntryTuning for PreparedProjectionTuning {
         if columns == 0 || columns > vocabulary {
             return Err("prepared projection columns exceed its vocabulary".into());
         }
+        let raw_scale = inputs.scale_extent(self.scope, self.kind)?;
+        let scale_extent = if raw_scale > 1 { vocabulary } else { raw_scale };
         Ok(vec![
             ("V", vocabulary),
             ("D", hidden),
             ("S", columns),
             ("I", u64::from(self.indexed)),
-            ("WS", inputs.scale_extent(self.scope, self.kind)?),
+            ("WS", scale_extent),
+            ("RHT", self.rht),
         ])
     }
 
@@ -577,11 +590,15 @@ impl EntryTuning for PreparedProjectionTuning {
         } else {
             Vec::new()
         };
+        let raw_scale = inputs.scale_extent(self.scope, self.kind)?;
+        let scale_extent = if raw_scale > 1 { vocabulary } else { raw_scale };
         Ok(vec![PreparedProjectionCase {
             features: inputs.activation(self.activation, &[point.rows, hidden], 1)?,
             weight,
             token_rows: inputs.i32s(&[point.rows, u64::from(self.indexed), columns], &tokens)?,
-            weight_scale: inputs.unit_scale(inputs.scale_extent(self.scope, self.kind)?)?,
+            weight_scale: inputs.unit_scale(scale_extent)?,
+            rht: Tensor::from_host(inputs.charges, Element::i32(), &[0, self.rht], &[])
+                .map_err(|error| error.to_string())?,
             softcap: self.softcap,
         }])
     }
@@ -592,6 +609,7 @@ impl EntryTuning for PreparedProjectionTuning {
             token_rows: &case.token_rows,
             weight_scale: &case.weight_scale,
             softcap: case.softcap,
+            rht: &case.rht,
         }
     }
     generated_entry!(readout_project_rows, this => readout_project_rows::Elements {

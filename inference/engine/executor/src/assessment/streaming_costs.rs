@@ -894,10 +894,13 @@ impl TierCopyCosts {
                 ("K", k),
                 ("F", f),
                 ("GS", 0),
+                ("GR", 0),
                 ("US", 0),
+                ("UR", 0),
                 ("XS", constants::SOURCE_ROWS),
                 ("TR", k),
                 ("LB", 0),
+                ("RHT", 0),
             ],
         )
     }
@@ -1613,8 +1616,8 @@ fn routed_zerocopy_point(
     let expert_up = Tensor::zeros(charges, element, &[1, f, h]).map_err(|cause| error(&cause))?;
     let tier_gate = Tensor::shared(charges, element, &[k, f, h]).map_err(|cause| error(&cause))?;
     let tier_up = Tensor::shared(charges, element, &[k, f, h]).map_err(|cause| error(&cause))?;
-    let gate_scale = Tensor::zeros(charges, Element::f32(), &[0]).map_err(|cause| error(&cause))?;
-    let up_scale = Tensor::zeros(charges, Element::f32(), &[0]).map_err(|cause| error(&cause))?;
+    let gate_scale = Tensor::zeros(charges, Element::f32(), &[0, 0]).map_err(|cause| error(&cause))?;
+    let up_scale = Tensor::zeros(charges, Element::f32(), &[0, 0]).map_err(|cause| error(&cause))?;
     let tensors = [
         normalized,
         routes,
@@ -1646,6 +1649,7 @@ fn routed_zerocopy_point(
         unreachable!("nine ports");
     };
     let glu_limit = crate::operators::glu_limit(routes_port.tensor(), None);
+    let rht = crate::operators::rht_mode(routes_port.tensor(), 0);
     let _product = graph
         .enqueue(
             kernel,
@@ -1661,6 +1665,7 @@ fn routed_zerocopy_point(
                 gate_scale: gate_scale_port.tensor().into(),
                 up_scale: up_scale_port.tensor().into(),
                 glu_limit: (&glu_limit).into(),
+                rht: (&rht).into(),
             },
         )
         .map_err(|cause| error(&cause))?;

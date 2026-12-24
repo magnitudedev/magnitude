@@ -40,16 +40,16 @@ pub(crate) use shared_head::ClusteredReadoutKernels;
 use shared_head::SharedHeadKernels;
 use target::TargetKernels;
 pub(crate) use target::{
-    AttentionHistoryKernels, AttentionKernels, BankCombine, BankExpansionPart, DenseDecodeKernels, BankRouteForm, BankRouteKernels, DevicePlacement,
+    AttentionHistoryKernels, AttentionKernels, AttentionRhtKernels, BankCombine, BankExpansionPart, DenseDecodeKernels, BankRouteForm, BankRouteKernels, DevicePlacement,
     BankSite, SiteAdmission, SiteForm,
-    DenseExpansionKernel, DenseKernels, ExpertBankKernels, ExpertKernels, ExpertOutputNormKernels,
+    DenseExpansionKernel, DenseKernels, DenseRhtKernels, ExpertBankKernels, ExpertKernels, ExpertOutputNormKernels,
     GatedPostNormKernels, GeneralRoutedKernels, GeneralRoutedSelectKernel, GeneralRoutedTailKernel,
-    NGramKernels,
+    MixDownKernel, MixUpKernel, NGramKernels,
     NGramOutputKernel, ParallelKernels, PerLayerEntryKernels, PerLayerKernels,
     PostNormKernels, ProgressiveReadoutKernels, ReadoutHeadKernels, ReadoutKernels,
     DeltaProductStepKernels, KimiKernels, RecurrentFormKernels, RecurrentKernels,
-    RecurrentStepKernels, RoutedDecodeKernels,
-    RoutedKernels,
+    RecurrentRhtKernels, RecurrentSpliceAbKernels, RecurrentStepKernels, RoutedDecodeKernels,
+    RoutedKernels, SharedGateKernels, SharedRhtKernels,
     CandidateKernels, IndexerKernels, IndexerPreNormKernels, LowRankQueryKernels, PickedKernels, PoolKernel, PooledKernels, ProjectRowsKey, ProjectSegmentsKey, RangedKernels,
     SelectedPrefillKernel, SelectionKernels, SelectionKeyKernels, SelectionKeyPoolKernel,
     MixingKernels, ShortConvKernels, SinkhornKernels, StateSpaceKernels, StaticStreamKernels,
@@ -290,6 +290,8 @@ mod qualification_tests {
             output: q5k,
             activation: Element::bf16(),
             form: RecurrentForm::PerHead,
+            plain_input: false,
+            input_basis: None,
         };
         let heads = seismic::NativeSpecialization::new()
             .with_static("NK", binding.key_heads)

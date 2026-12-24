@@ -15,7 +15,8 @@
 using Raw = projection::Input<ELEMENT_OF(SEISMIC_NORM), projection::SelectedRows, SEISMIC_DIM_NM, SEISMIC_DIM_PT>;
 using Pro = projection::Operands<
     projection::OperandRecipe<packets::W0_OPERAND_RECIPE, packets::W1_OPERAND_RECIPE>::RECIPE, Raw>;
-using Scaling = projection::scaling<(SEISMIC_DIM_GS != 0 || SEISMIC_DIM_US != 0)>;
+using Scaling =
+    projection::scaling<(SEISMIC_DIM_GS != 0 || SEISMIC_DIM_US != 0), (SEISMIC_DIM_GS > 1), (SEISMIC_DIM_US > 1)>;
 
 #define PROJECTION_G 1
 #define PROJECTION_M SEISMIC_DIM_O
@@ -40,11 +41,15 @@ using Scaling = projection::scaling<(SEISMIC_DIM_GS != 0 || SEISMIC_DIM_US != 0)
 #define PROJECTION_PARTIALS(g, parts) nullptr
 #define PROJECTION_WEIGHTS(g) KERNEL_W0_AT(SEISMIC_PTR(SEISMIC_BUFFER_GATE_WEIGHT)), KERNEL_W1_AT(SEISMIC_PTR(SEISMIC_BUFFER_UP_WEIGHT))
 #define PROJECTION_EPILOGUE(g)                                                                               \
-    Scaling::wrap(projection::Glu<ELEMENT_OF(SEISMIC_ELEMENT_A)>{SEISMIC_RESULT_0_OUT,     \
-                                                                 SEISMIC_RESULT_0_STRIDE_0,               \
-                                                                 (int)SEISMIC_PARAM_ACTIVATION},          \
-                  projection::scale_factor(SEISMIC_PTR(SEISMIC_BUFFER_GATE_SCALE), SEISMIC_DIM_GS, 0, 0), \
-                  projection::scale_factor(SEISMIC_PTR(SEISMIC_BUFFER_UP_SCALE), SEISMIC_DIM_US, 0, 0))
+    Scaling::wrap(projection::Glu<ELEMENT_OF(SEISMIC_ELEMENT_A)>{SEISMIC_RESULT_0_OUT,                       \
+                                                                 SEISMIC_RESULT_0_STRIDE_0,                  \
+                                                                 (int)SEISMIC_PARAM_ACTIVATION},             \
+                  projection::dense_scale_ref<(SEISMIC_DIM_GS > 1)>(SEISMIC_PTR(SEISMIC_BUFFER_GATE_SCALE),  \
+                                                                    SEISMIC_DIM_GS,                          \
+                                                                    SEISMIC_GATE_SCALE_STRIDE_0),            \
+                  projection::dense_scale_ref<(SEISMIC_DIM_US > 1)>(SEISMIC_PTR(SEISMIC_BUFFER_UP_SCALE),    \
+                                                                    SEISMIC_DIM_US,                          \
+                                                                    SEISMIC_UP_SCALE_STRIDE_0))
 
 #ifdef SEISMIC_FORMING_DENSE_EXPAND_STAGE
 template <unsigned INT8, unsigned K64, unsigned OPERAND>

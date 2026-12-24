@@ -869,7 +869,7 @@ struct gemm_coalesce<gemm_store<routed::BlockOutput<A>>> {
     static uint tile_cols(thread const gemm_store<routed::BlockOutput<A>> &f) {
         return f.first < f.rows ? (f.rows - f.first) : 0u;
     }
-    static ushort encode(thread const gemm_store<routed::BlockOutput<A>> &, float value, float) {
+    static ushort encode(thread const gemm_store<routed::BlockOutput<A>> &, uint, float value, float) {
         return as_type<ushort>(A::store(value));
     }
     static void flush8(thread const gemm_store<routed::BlockOutput<A>> &f, uint m, uint c, uint valid_cols,

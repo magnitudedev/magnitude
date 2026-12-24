@@ -17,18 +17,21 @@ using Pro = projection::Operands<
                               packets::W3_OPERAND_RECIPE>::RECIPE,
     Raw>;
 using Store = projection::Store<ELEMENT_OF(SEISMIC_ELEMENT_Y)>;
-using Scaling = projection::scaling<(SEISMIC_DIM_WS0 != 0 || SEISMIC_DIM_WS1 != 0 || SEISMIC_DIM_WS2 != 0 ||
-                                     SEISMIC_DIM_WS3 != 0)>;
-using Out = Scaling::type<Store>;
+using Out0 = projection::scaling<(SEISMIC_DIM_WS0 != 0), (SEISMIC_DIM_WS0 > 1), false>::type<Store>;
+using Out1 = projection::scaling<(SEISMIC_DIM_WS1 != 0), (SEISMIC_DIM_WS1 > 1), false>::type<Store>;
+using Out2 = projection::scaling<(SEISMIC_DIM_WS2 != 0), (SEISMIC_DIM_WS2 > 1), false>::type<Store>;
+using Out3 = projection::scaling<(SEISMIC_DIM_WS3 != 0), (SEISMIC_DIM_WS3 > 1), false>::type<Store>;
 
 #define SEGMENT_ROWS SEISMIC_DIM_N0, SEISMIC_DIM_N1, SEISMIC_DIM_N2, SEISMIC_DIM_N3
 using Segments = projection::op::SegmentSet<0, projection::op::Types<packets::W0, packets::W1, packets::W2, packets::W3>,
-                                            projection::op::Types<Out, Out, Out, Out>,
+                                            projection::op::Types<Out0, Out1, Out2, Out3>,
                                             projection::op::empty_mask(SEGMENT_ROWS)>;
 
-#define SEGMENT_OUT(RESULT, STRIDE, SCALE, EXTENT)                                                        \
-    Scaling::wrap(Store{RESULT, STRIDE, 0}, projection::scale_factor(SEISMIC_PTR(SCALE), EXTENT, 0, 0),   \
-                  1.0f)
+#define SEGMENT_OUT(RESULT, STRIDE, SCALE, EXTENT, SCALE_STRIDE)                                          \
+    projection::scaling<(EXTENT != 0), (EXTENT > 1), false>::wrap(                                        \
+        Store{RESULT, STRIDE, 0},                                                                         \
+        projection::dense_scale_ref<(EXTENT > 1)>(SEISMIC_PTR(SCALE), EXTENT, SCALE_STRIDE),              \
+        projection::ScaleRef<false>{1.0f})
 
 #define PROJECTION_M SEISMIC_DIM_M
 #define PROJECTION_K SEISMIC_DIM_K
@@ -52,13 +55,13 @@ using Segments = projection::op::SegmentSet<0, projection::op::Types<packets::W0
              KERNEL_W2_AT(SEISMIC_PTR(SEISMIC_BUFFER_W2)),                                                \
              KERNEL_W3_AT(SEISMIC_PTR(SEISMIC_BUFFER_W3))},                                               \
         {SEGMENT_OUT(SEISMIC_RESULT_0_OUT, SEISMIC_RESULT_0_STRIDE_0, SEISMIC_BUFFER_W0_SCALE,            \
-                     SEISMIC_DIM_WS0),                                                                    \
+                     SEISMIC_DIM_WS0, SEISMIC_W0_SCALE_STRIDE_0),                                         \
          SEGMENT_OUT(SEISMIC_RESULT_1_OUT, SEISMIC_RESULT_1_STRIDE_0, SEISMIC_BUFFER_W1_SCALE,            \
-                     SEISMIC_DIM_WS1),                                                                    \
+                     SEISMIC_DIM_WS1, SEISMIC_W1_SCALE_STRIDE_0),                                         \
          SEGMENT_OUT(SEISMIC_RESULT_2_OUT, SEISMIC_RESULT_2_STRIDE_0, SEISMIC_BUFFER_W2_SCALE,            \
-                     SEISMIC_DIM_WS2),                                                                    \
+                     SEISMIC_DIM_WS2, SEISMIC_W2_SCALE_STRIDE_0),                                         \
          SEGMENT_OUT(SEISMIC_RESULT_3_OUT, SEISMIC_RESULT_3_STRIDE_0, SEISMIC_BUFFER_W3_SCALE,            \
-                     SEISMIC_DIM_WS3)}                                                                    \
+                     SEISMIC_DIM_WS3, SEISMIC_W3_SCALE_STRIDE_0)}                                         \
     }
 
 #ifdef SEISMIC_FORMING_PROJECT_SEGMENTS_STAGE

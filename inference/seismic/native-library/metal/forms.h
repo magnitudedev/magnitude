@@ -161,6 +161,10 @@ template <>
 struct code_of<E4M3Codes> {
     static constexpr uint value() { return producers::E4M3; }
 };
+template <uint PLANES, uint GRID>
+struct code_of<Trellis<PLANES, GRID>> {
+    static constexpr uint value() { return producers::TRELLIS; }
+};
 
 // The lane codes of decoders of codes in planes P interpreted by C, entering
 // at ZERO (`implemented()`); none by default. A specialization is the decode
@@ -439,6 +443,56 @@ struct lane_codes<Entries<BYTES, HIGH>,
     static half2 operand(words codes, uint p) { return pair_operand<ZERO>(pair(codes, p)); }
 };
 
+// Elastic trellis lane codes: chunk k (columns 8k..8k+7) of packet g decodes
+// quads 2k and 2k+1 into 8 unsigned bytes (`value + 128`) in column order,
+// feeding both `matrix_symmetric` GEMV and G2 `PACK` GEMM (`residue=false` for
+// p=1..2, `residue=true` for p=3..4).
+template <uint PLANES, uint GRID, int ZERO>
+struct lane_codes<TrellisPlanes<PLANES>, Trellis<PLANES, GRID>, ZERO> {
+    typedef TrellisPlanes<PLANES> P;
+    typedef Trellis<PLANES, GRID> C;
+    struct place {
+        uint codes;
+        uint scales;
+        uint chunk;
+    };
+    typedef uint2 words;
+    static constexpr int own() { return producers::lane_zero(producers::TRELLIS, PLANES, 0u, 0); }
+    static constexpr bool implemented() {
+        return producers::lane(producers::TRELLIS, PLANES, 0u)
+            && producers::lane_bytes(producers::TRELLIS, PLANES, 0u)
+            && own() == 128;
+    }
+    static constexpr int zero() { return ZERO; }
+    static constexpr bool bytes() { return ZERO == 128; }
+    static constexpr bool byte_words() { return bytes(); }
+    static uint2 byte_codes(words codes) { return codes; }
+    template <typename W>
+    static place at(thread const Matrix<W> &m, thread const Located &row, uint k) {
+        return place{m.codes_at(row, P::unit_bytes, 0u), m.scales_at(row), k};
+    }
+    template <bool INDEXED, typename W>
+    static words load(thread const Matrix<W> &m, place at, uint g) {
+        uint w[PLANES], carry[PLANES];
+        const uint step = P::unit_bytes * m.layout.tile;
+        P::load_words(m.base + at.codes + ulong(g * step), w);
+        // Only chunks 0..1 (quads 0..3) can read `carry`; chunks 2..3 (quads 4..7)
+        // decode purely from `w`, so skip their `init`/`prev` global loads.
+        if (at.chunk < 2u) {
+            if ((g & 7u) == 0u) {
+                P::load_init(m.base + at.scales + ulong((g >> 3) * P::init_bytes), carry);
+            } else {
+                P::load_prev_carry(m.base + at.codes + ulong((g - 1u) * step), carry);
+            }
+        }
+        constexpr uint pad = uint(128 - C::offset) * 0x01010101u;
+        return uint2(C::quad_off(w, carry, 2u * at.chunk) + pad,
+            C::quad_off(w, carry, 2u * at.chunk + 1u) + pad);
+    }
+    static uint pair(words codes, uint p) { return byte_lane_pair<128, ZERO>(codes, p); }
+    static half2 operand(words codes, uint p) { return pair_operand<ZERO>(pair(codes, p)); }
+};
+
 // The lane codes a declared lane producer (`producers.decl`, rendered as
 // `PRODUCERS_LANE`) names: each must have its decode function, so a
 // declaration without one fails the build.
@@ -463,6 +517,10 @@ struct declared_lane<producers::ODD, LOW, HIGH> {
 template <uint LOW, uint HIGH>
 struct declared_lane<producers::TABLE, LOW, HIGH> {
     typedef lane_codes<Planes<LOW, HIGH>, Table<1>> type;
+};
+template <uint LOW, uint HIGH>
+struct declared_lane<producers::TRELLIS, LOW, HIGH> {
+    typedef lane_codes<TrellisPlanes<LOW>, Trellis<LOW, SEISMIC_GRID_ELASTIC_OFF8>> type;
 };
 #define PACKETS_DETAIL_DECLARED_LANE_HAS_DECODE(CODE, LOW, HIGH) \
     static_assert(declared_lane<CODE, LOW, HIGH>::type::implemented(), "a declared lane producer has a decode function");
@@ -982,6 +1040,50 @@ public:
         const uint2 words = detail::codebook_pair_words<ID>(*slab::as<uint>(at)) ^ uint2(0x80808080u);
         first = as_type<char4>(words.x);
         second = as_type<char4>(words.y);
+    }
+    static constant constexpr bool factored = false;
+    static constant constexpr bool signed_scales = false;
+    static constant constexpr bool negated = false;
+    static constant constexpr uint local_groups = 1u;
+    static void coefficients(thread const Located &row, uint block, uint count, thread float &factor,
+        thread float (&scale)[16], thread float (&bias)[8]) {
+        direct_int8_coefficients<K>(row, block, count, factor, scale, bias);
+    }
+};
+// Elastic trellis codes (`TrellisPlanes<PLANES>`, `Trellis<PLANES, GRID>`),
+// direct UE4M3 superblock scales (M5/M6 NAX int8 product): decodes quads 2k
+// and 2k+1 directly into signed `char4` pairs via `(S_p + pad_p) ^ 0x80808080u`.
+template <uint PLANES, uint GRID, typename S, uint GROUP, uint STORAGE, int EXPONENT, typename F>
+struct int8<Packet<detail::TrellisPlanes<PLANES>, detail::Trellis<PLANES, GRID>,
+    detail::Direct<S, GROUP, false, STORAGE, EXPONENT>, F>> {
+private:
+    typedef detail::Direct<S, GROUP, false, STORAGE, EXPONENT> K;
+    typedef detail::TrellisPlanes<PLANES> P;
+    typedef detail::Trellis<PLANES, GRID> C;
+
+public:
+    static constant constexpr bool biased = false;
+    static constant constexpr bool trellis = true;
+    static constant constexpr uint block_bytes = P::unit_bytes;
+    static constant constexpr uint init_bytes = P::init_bytes;
+    static constant constexpr uint slot_bytes = 0u;
+    static constant constexpr uint high_block_bytes = 0u, high_slot_bytes = 0u;
+    static void slot_trellis(weight_bytes base, uint codes_base, uint scales_base, uint block_step, uint g, uint chunk,
+        thread char4 &first, thread char4 &second) {
+        uint w[PLANES], carry[PLANES];
+        P::load_words(base + codes_base + ulong(g * block_step), w);
+        // Only chunks 0..1 (quads 0..3) read `carry`; chunks 2..3 (quads 4..7)
+        // decode purely from `w`, so skip their `init`/`prev` global loads.
+        if (chunk < 2u) {
+            if ((g & 7u) == 0u) {
+                P::load_init(base + scales_base + ulong((g >> 3) * P::init_bytes), carry);
+            } else {
+                P::load_prev_carry(base + codes_base + ulong((g - 1u) * block_step), carry);
+            }
+        }
+        constexpr uint pad = uint(128 - C::offset) * 0x01010101u;
+        first = as_type<char4>((C::quad_off(w, carry, 2u * chunk) + pad) ^ 0x80808080u);
+        second = as_type<char4>((C::quad_off(w, carry, 2u * chunk + 1u) + pad) ^ 0x80808080u);
     }
     static constant constexpr bool factored = false;
     static constant constexpr bool signed_scales = false;

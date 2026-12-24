@@ -5988,6 +5988,7 @@ mod tests {
                             format!("{p}ffn_shexp_out_norm.weight"),
                             vec![hidden],
                         )),
+                        input_basis: None,
                     }),
                 }))
             };
@@ -6048,6 +6049,7 @@ mod tests {
                     softcap: None,
                     unpadded_vocabulary: None,
                 },
+                input_basis: None,
             },
             head: None,
             vision: None,
@@ -6396,6 +6398,7 @@ mod tests {
                     softcap: None,
                     unpadded_vocabulary: None,
                 },
+                input_basis: None,
             },
             head: None,
             vision: None,

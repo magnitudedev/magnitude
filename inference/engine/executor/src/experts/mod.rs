@@ -89,7 +89,7 @@ pub use bank::{GroupLend, ExpertCosts, GroupCost, GroupLayer, LayerTimeline, Loa
 pub(crate) use directory::Ranks;
 pub(crate) use horizon::{RegimeEpoch, RegimeWindow, Tally};
 pub(crate) use compute::{Compute, ComputeThreads, HostCompute, Machine};
-pub(crate) use site::{SiteLayer, SiteRecords, SiteScales, SiteShape, SiteTensors, gated, measure as measure_site, measure_cpu_site};
+pub(crate) use site::{SiteLayer, SiteRecords, SiteScale, SiteScales, SiteShape, SiteTensors, gated, measure as measure_site, measure_cpu_site};
 pub use site::{SITE_TERM_NAMES, SiteServed};
 #[cfg(test)]
 pub(crate) use site::{Answered, ExpertValues, reference as site_reference};

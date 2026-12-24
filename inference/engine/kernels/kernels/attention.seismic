@@ -115,15 +115,18 @@ fn attention_absorb[G, W](qt: &tensor[G, W] A, key: &tensor[W] f32,
 # the scaled projection stays in F32 (skipping `round_A`) so a sharded
 # `ExactF32` AllReduce can sum all ranks' partials in F32 and apply one
 # `round_A` before adding the residual.
-fn attention_output[M, D, SN, IN, Q, W, OS, OB](hidden: &tensor[M, SN * D] f32, inject: &tensor[M, IN] f32,
+fn attention_output[M, D, SN, IN, Q, W, OS, OB, RHT](hidden: &tensor[M, SN * D] f32, inject: &tensor[M, IN] f32,
     gated: &tensor[M, Q, W] A, output_weight: &tensor[D, Q * W] OW, unrounded: i32,
-    output_scale: &tensor[OS] f32, output_bound: &tensor[OB] f32) -> tensor[M, SN * D] f32
-    where OS >= 0 and OS <= 1 and OB >= 0 and (OB == 0 or Q * W % OB == 0) and IN >= 0 and ((IN == 0 and SN == 1) or (IN == SN and SN >= 1) or (IN == SN + SN * SN and SN >= 1)):
+    output_scale: &tensor[OS] f32, output_bound: &tensor[OB] f32,
+    rht: &host tensor[0, RHT] i32) -> tensor[M, SN * D] f32
+    where OS >= 0 and (OS <= 1 or OS == D) and OB >= 0 and (OB == 0 or Q * W % OB == 0) and IN >= 0 and ((IN == 0 and SN == 1) or (IN == SN and SN >= 1) or (IN == SN + SN * SN and SN >= 1)) and RHT >= 0 and (RHT == 0 or (RHT <= 2 and Q * W >= 256 and (Q * W) % 256 == 0)):
+    let mut rotated = tensor[M, Q * W] A
     let mut summed = tensor[M, D] f32
     let mut scaled = tensor[M, D] f32
     let mut projected = tensor[M, D] A
     let mut result = tensor[M, SN * D] f32
-    linear(reshape(gated, (M, Q * W)), output_weight, summed)
+    apply_static_rht(reshape(gated, (M, Q * W)), rotated, i32(RHT))
+    linear(rotated, output_weight, summed)
     if unrounded != 0:
         scale_rows(summed, output_scale, scaled)
         scatter(hidden, scaled, inject, result)
@@ -136,11 +139,11 @@ fn attention_output[M, D, SN, IN, Q, W, OS, OB](hidden: &tensor[M, SN * D] f32, 
 # gated rows; the NVFP4 operands of an output weight that takes them are the
 # entry's own prologue (`stage`, into `staged`).
 native attention_output for metal from "metal/attention_output.metal":
-    static (D, SN, IN, Q, W, OS, OB)
-    where Q * W > 0
+    static (D, SN, IN, Q, W, OS, OB, RHT)
+    where Q * W > 0 and (RHT == 0 or operands(OW) == 0)
     project dense single (output_weight)
-    scratch staged bytes (M * Q * W * 2) when (M > PROJECTION_GEMV_MAX_M or M >= MATRIX_FROM) and ((operands(OW) == 1 or operands(OW) == 2) or operands(OW) == 3)
-    launch attention_output_stage before batch when (M > PROJECTION_GEMV_MAX_M or M >= MATRIX_FROM) and ((operands(OW) == 1 or operands(OW) == 2) or operands(OW) == 3):
+    scratch staged bytes (M * Q * W * 2) when (M > PROJECTION_GEMV_MAX_M or M >= MATRIX_FROM) and (RHT != 0 or operands(OW) == 1 or operands(OW) == 2 or operands(OW) == 3)
+    launch attention_output_stage before batch when (M > PROJECTION_GEMV_MAX_M or M >= MATRIX_FROM) and (RHT != 0 or operands(OW) == 1 or operands(OW) == 2 or operands(OW) == 3):
         staging
         threadgroups (M, 1, 1)
         threads_per_threadgroup (256, 1, 1)
@@ -151,16 +154,28 @@ native attention_output for metal from "metal/attention_output.metal":
 # `dense.seismic`); the shared stage produces selected S8 or F16 matrix operands.
 # (Metal: batched GEMV class, no INT8 path.)
 native attention_output for cuda from "cuda/attention_output.cu":
-    static (D, SN, IN, Q, W, OS)
-    where Q * W > 0
+    static (D, SN, IN, Q, W, OS, RHT)
+    let RHT_SHARED_RESERVE = 9216 + form(OW, GEMV_RECORDS) * 8192 + (1 - form(OW, GEMV_RECORDS)) * form(OW, S8_ENTRIES) * (16384 - 12288 * min(1, axis(OW, CODES) / 8))
+    where Q * W > 0 and (RHT == 0 or operands(OW) == 0)
     project dense single (output_weight)
+    scratch rht_staged bytes (M * Q * W * 2) when RHT != 0 and (M <= 16 or INT8 == 0)
+    launch attention_output_rht_stage before gemv when RHT != 0 and (M > 1 or Q * W * SHARED_ROW_PAIR_BYTES / 2 + RHT_SHARED_RESERVE > device.shared_bytes_per_group) and (M <= 16 or INT8 == 0):
+        reads (INT8, OPERAND)
+        staging
+        threadgroups (M, 1, 1)
+        threads_per_threadgroup (256, 1, 1)
 
 # Vulkan: the `dense` projection (single) over the gated rows read in place,
 # its GEMM splitting K SPLIT ways.
 native attention_output for vulkan from "vulkan/attention_output.comp":
-    static (D, SN, IN, Q, W, OS)
-    where Q * W > 0
+    static (D, SN, IN, Q, W, OS, RHT)
+    where Q * W > 0 and (RHT == 0 or operands(OW) == 0)
+    scratch rht_staged bytes (M * Q * W * 2) when RHT != 0 and M > PROJECTION_GEMV_MAX_M
     project dense single (output_weight)
+    launch attention_output_rht_stage before gemm when RHT != 0 and M > PROJECTION_GEMV_MAX_M:
+        staging
+        threadgroups (M, 1, 1)
+        threads_per_threadgroup (256, 1, 1)
 
 # CPU: the CPU projection library (`cpu/lib/projection/projection.rs`). The
 # gated rows are the projection's operand: the operator's `form` launch
@@ -170,9 +185,14 @@ native attention_output for vulkan from "vulkan/attention_output.comp":
 # launch gives each work item ROWS output weight rows, projected against
 # every operand row and added to the hidden row.
 native attention_output for cpu from "cpu/attention_output.rs":
-    static (Q, W, OS)
-    where Q * W > 0
+    static (Q, W, OS, RHT)
+    where Q * W > 0 and (RHT == 0 or operands(OW) == 0)
     project quantized tiled (OW) over (M, Q * W) operand (gated)
+    scratch rht_rows bytes (M * Q * W * 4) when RHT != 0
+    scratch rht_quantized bytes (max(ceil_div(M, Q8_ROWS) * Q8_ROWS * Q8_BYTES * ceil_div(Q * W, Q8_VALUES), BF16_TILES * min(1, M / 16) * ceil_div(M, 16) * ceil_div(Q * W, 32) * 1024)) when RHT != 0 and INT8 == 1
+    launch attention_output_rht when RHT != 0:
+        threadgroups (M, 1, 1)
+        threads_per_threadgroup (1, 1, 1)
     launch attention_output_rows:
         threadgroups (ceil_div(D, ROWS), 1, 1)
         threads_per_threadgroup (1, 1, 1)
@@ -269,7 +289,7 @@ native attention_output for cpu from "cpu/attention_output.rs":
 # where a pooled source pools them, `pooled.seismic`), and segment 5
 # (`indexer_key`) is published in IY (F32 for grouped pooled keys, A
 # otherwise).
-fn attention_project[M, D, PT, NM, Q, GR, K, V, IQ, IK, QS, GS, KS, VS, QB, GB, KB, VB, IQB, IKB](hidden: &tensor[M, PT * D] f32,
+fn attention_project[M, D, PT, NM, Q, GR, K, V, IQ, IK, QS, GS, KS, VS, QB, GB, KB, VB, IQB, IKB, RHT](hidden: &tensor[M, PT * D] f32,
     input_norm: &tensor[NM] NW,
     query_weight: &tensor[Q, D] QW, gate_weight: &tensor[GR, D] GW,
     key_weight: &tensor[K, D] KW, value_weight: &tensor[V, D] VW,
@@ -278,9 +298,11 @@ fn attention_project[M, D, PT, NM, Q, GR, K, V, IQ, IK, QS, GS, KS, VS, QB, GB, 
     key_scale: &tensor[KS] f32, value_scale: &tensor[VS] f32,
     query_bound: &tensor[QB] f32, gate_bound: &tensor[GB] f32,
     key_bound: &tensor[KB] f32, value_bound: &tensor[VB] f32,
-    indexer_query_bound: &tensor[IQB] f32, indexer_key_bound: &tensor[IKB] f32)
+    indexer_query_bound: &tensor[IQB] f32, indexer_key_bound: &tensor[IKB] f32,
+    rht: &host tensor[0, RHT] i32)
     -> (tensor[M, Q] Y, tensor[M, GR] Y, tensor[M, K] Y, tensor[M, V] Y, tensor[M, IQ] Y, tensor[M, IK] IY)
-    where Q >= 0 and GR >= 0 and K >= 0 and V >= 0 and IQ >= 0 and IK >= 0 and QS >= 0 and QS <= 1 and GS >= 0 and GS <= 1 and KS >= 0 and KS <= 1 and VS >= 0 and VS <= 1 and QB >= 0 and GB >= 0 and KB >= 0 and VB >= 0 and IQB >= 0 and IKB >= 0 and (QB == 0 or D % QB == 0) and (GB == 0 or D % GB == 0) and (KB == 0 or D % KB == 0) and (VB == 0 or D % VB == 0) and (IQB == 0 or D % IQB == 0) and (IKB == 0 or D % IKB == 0) and NM >= 0 and ((NM == D and PT == 1) or (NM == 0 and PT >= 1)) and operands(QW) == operands(GW) and operands(QW) == operands(KW) and operands(QW) == operands(VW) and operands(QW) == operands(IQW) and operands(QW) == operands(IKW):
+    where Q >= 0 and GR >= 0 and K >= 0 and V >= 0 and IQ >= 0 and IK >= 0 and QS >= 0 and (QS <= 1 or QS == Q) and GS >= 0 and (GS <= 1 or GS == GR) and KS >= 0 and (KS <= 1 or KS == K) and VS >= 0 and (VS <= 1 or VS == V) and QB >= 0 and GB >= 0 and KB >= 0 and VB >= 0 and IQB >= 0 and IKB >= 0 and (QB == 0 or D % QB == 0) and (GB == 0 or D % GB == 0) and (KB == 0 or D % KB == 0) and (VB == 0 or D % VB == 0) and (IQB == 0 or D % IQB == 0) and (IKB == 0 or D % IKB == 0) and NM >= 0 and ((NM == D and PT == 1) or (NM == 0 and PT >= 1)) and operands(QW) == operands(GW) and operands(QW) == operands(KW) and operands(QW) == operands(VW) and operands(QW) == operands(IQW) and operands(QW) == operands(IKW) and RHT >= 0 and (RHT == 0 or (RHT <= 2 and D >= 256 and D % 256 == 0)):
+    let mut norm_rows = tensor[M, D] A
     let mut normalized = tensor[M, D] A
     let mut query = tensor[M, Q] Y
     let mut gate = tensor[M, GR] Y
@@ -294,7 +316,8 @@ fn attention_project[M, D, PT, NM, Q, GR, K, V, IQ, IK, QS, GS, KS, VS, QB, GB, 
     let mut value_sum = tensor[M, V] f32
     let mut indexer_query_sum = tensor[M, IQ] f32
     let mut indexer_key_sum = tensor[M, IK] f32
-    form_input(hidden, input_norm, normalized, epsilon)
+    form_input(hidden, input_norm, norm_rows, epsilon)
+    apply_static_rht(norm_rows, normalized, i32(RHT))
     if Q > 0 and project_mode == 0:
         linear(normalized, query_weight, query_sum)
         scale_rows(query_sum, query_scale, query)
@@ -333,8 +356,8 @@ fn attention_project[M, D, PT, NM, Q, GR, K, V, IQ, IK, QS, GS, KS, VS, QB, GB, 
 # `stage_tall` in the tall GEMM's order. Mode 1's query and gate segments
 # are zeros in every form.
 native attention_project for metal from "metal/attention_project.metal":
-    static (D, PT, NM, Q, GR, K, V, IQ, IK, QS, GS, KS, VS, QB, GB, KB, VB, IQB, IKB)
-    where D > 0
+    static (D, PT, NM, Q, GR, K, V, IQ, IK, QS, GS, KS, VS, QB, GB, KB, VB, IQB, IKB, RHT)
+    where D > 0 and (RHT == 0 or operands(QW) == 0)
     project dense segmented (query_weight, gate_weight, key_weight, value_weight, indexer_query_weight, indexer_key_weight)
     scratch normalized bytes ((M + TALL * (ceil_div(M, 64) * 64 - M)) * D * 2) when M > 16 or M >= MATRIX_FROM
     launch attention_project_stage before batch when (M > 16 or M >= MATRIX_FROM) and (M <= 64 or TALL == 0 or INT8 == 1 or PACK == 1):
@@ -361,14 +384,14 @@ native attention_project for metal from "metal/attention_project.metal":
 # the 1..8-row launch's 8; sharing one setting, 8 would make its 16 rows 6%
 # slower on the 3090 (51.5 against 48.5), which no order requires.
 native attention_project for cuda from "cuda/attention_project.cu":
-    static (D, PT, NM, Q, GR, K, V, IQ, IK, QS, GS, KS, VS)
-    where D > 0
+    static (D, PT, NM, Q, GR, K, V, IQ, IK, QS, GS, KS, VS, RHT)
+    where D > 0 and (RHT == 0 or operands(QW) == 0)
     project dense segmented (query_weight, gate_weight, key_weight, value_weight, indexer_query_weight, indexer_key_weight) rows rms
 
 # Vulkan: the `dense` projection (segmented) over the normalized rows.
 native attention_project for vulkan from "vulkan/attention_project.comp":
-    static (D, PT, NM, Q, GR, K, V, IQ, IK, QS, GS, KS, VS)
-    where D > 0
+    static (D, PT, NM, Q, GR, K, V, IQ, IK, QS, GS, KS, VS, RHT)
+    where D > 0 and (RHT == 0 or operands(QW) == 0)
     project dense segmented (query_weight, gate_weight, key_weight, value_weight, indexer_query_weight, indexer_key_weight) rows rms
 
 # CPU: the hidden rows under the input norm are the projection's operand:
@@ -377,9 +400,14 @@ native attention_project for vulkan from "vulkan/attention_project.comp":
 # the hidden rows' producer emits them under the same norm (`routed_output`'s
 # `operand_norm`); the rows launch projects every segment against them.
 native attention_project for cpu from "cpu/attention_project.rs":
-    static (D, QS, GS, KS, VS)
-    where D > 0
+    static (D, QS, GS, KS, VS, RHT)
+    where D > 0 and (RHT == 0 or operands(QW) == 0)
     project quantized tiled (QW, GW, KW, VW, IQW, IKW) over (M, D) operand (hidden normed (input_norm, epsilon))
+    scratch rht_rows bytes (M * D * 4) when RHT != 0
+    scratch rht_quantized bytes (max(ceil_div(M, Q8_ROWS) * Q8_ROWS * Q8_BYTES * ceil_div(D, Q8_VALUES), BF16_TILES * min(1, M / 16) * ceil_div(M, 16) * ceil_div(D, 32) * 1024)) when RHT != 0 and INT8 == 1
+    launch attention_project_rht when RHT != 0:
+        threadgroups (M, 1, 1)
+        threads_per_threadgroup (1, 1, 1)
     launch attention_project_rows:
         threadgroups (ceil_div(Q, min(128, ROWS * (1 + BF16_TILES))) + ceil_div(GR, min(128, ROWS * (1 + BF16_TILES))) + ceil_div(K, min(128, ROWS * (1 + BF16_TILES))) + ceil_div(V, min(128, ROWS * (1 + BF16_TILES))) + ceil_div(IQ, min(128, ROWS * (1 + BF16_TILES))) + ceil_div(IK, min(128, ROWS * (1 + BF16_TILES))), 1, 1)
         threads_per_threadgroup (1, 1, 1)

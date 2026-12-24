@@ -2576,10 +2576,14 @@ fn step_form(
             .with_static("NK", g.key_heads as u64)
             .with_static("NV", g.value_heads as u64)
             .with_static("W", g.width as u64)
+            .with_static("QS", 0)
+            .with_static("ZS", 0)
             .with_static("QB", 0)
             .with_static("ZB", 0)
             .with_static("PT", 1)
             .with_static("NM", hidden as u64)
+            .with_static("RHT", 0)
+            .with_static("RHT_MASK", 0)
             .with_param("TALL", 0)
             .with_param("PACK", 0)
             .with_param("RESIDUE", 1)
@@ -2615,8 +2619,11 @@ fn step_form(
         alpha_weight: &inputs.weights[2],
         beta_weight: &inputs.weights[3],
         epsilon: 1e-6,
+        qkv_scale: &Tensor::from_host(&charges, Element::f32(), &[0], &[]).unwrap(),
+        gate_scale: &Tensor::from_host(&charges, Element::f32(), &[0], &[]).unwrap(),
         qkv_bound: &Tensor::from_host(&charges, Element::f32(), &[0], &[]).unwrap(),
         gate_bound: &Tensor::from_host(&charges, Element::f32(), &[0], &[]).unwrap(),
+        rht: &Tensor::from_host(&charges, Element::i32(), &[0, 0, 0], &[]).unwrap(),
     })
     .unwrap()
     .value;
@@ -2658,7 +2665,13 @@ fn convolved_form(
             .with_static("W", g.width as u64)
             .with_static("C", g.convolution as u64)
             .with_static("PT", 1)
-            .with_static("NM", hidden as u64),
+            .with_static("NM", hidden as u64)
+            .with_static("RHT", 0)
+            .with_static("RHT_MASK", 0)
+            .with_static("QS", 0)
+            .with_static("ZS", 0)
+            .with_static("RHT", 0)
+            .with_static("RHT_MASK", 0),
         crate::common::metal_launch::<gated_delta_project_convolved::Entry>,
         mapping,
     );
@@ -2691,6 +2704,9 @@ fn convolved_form(
         following_bank: &t.following,
         window: &mut t.window,
         epsilon: 1e-6,
+        qkv_scale: &Tensor::from_host(&charges, Element::f32(), &[0], &[]).unwrap(),
+        gate_scale: &Tensor::from_host(&charges, Element::f32(), &[0], &[]).unwrap(),
+        rht: &Tensor::from_host(&charges, Element::i32(), &[0, 0, 0], &[]).unwrap(),
         slab_banks: t.slab_banks,
     })
     .unwrap();

@@ -66,10 +66,12 @@ constexpr bool STAGED_OPERANDS = RECIPE != 0;
     }                                                                                                           \
     projection::stage_points(Readers{});                                                                        \
     const projection::u64 group = Shape::tile_group();                                                          \
-    const auto epi = projection::scaling<(SEISMIC_DIM_US != 0)>::wrap(                                          \
+    const auto epi = projection::scaling<(SEISMIC_DIM_US != 0), (SEISMIC_DIM_UR > 1), false>::wrap(             \
         Epi{product, 0, (int)SEISMIC_PARAM_ACTIVATION},                                                         \
-        projection::scale_factor(SEISMIC_PTR(SEISMIC_BUFFER_UP_SCALE), SEISMIC_DIM_US,                          \
-                                 SEISMIC_UP_SCALE_STRIDE_0, expert), 1.0f);                                     \
+        projection::scale_ref<(SEISMIC_DIM_UR > 1)>(SEISMIC_PTR(SEISMIC_BUFFER_UP_SCALE), SEISMIC_DIM_US,       \
+                                                    SEISMIC_UP_SCALE_STRIDE_0, expert,                          \
+                                                    SEISMIC_UP_SCALE_STRIDE_1),                                 \
+        projection::ScaleRef<false>{1.0f});                                                                     \
     projection::gemv_segment<Shape>(shared, pro, 1u, SEISMIC_DIM_H / 64, group, SEISMIC_DIM_F,                  \
                                     PACKETS_MATRIX(KERNEL_W0, weights), projection::NoWeight{}, epi);
 
@@ -107,12 +109,13 @@ constexpr bool STAGED_OPERANDS = RECIPE != 0;
     }                                                                                                           \
     projection::stage_points(Readers{});                                                                        \
     const projection::u64 group = Shape::tile_group();                                                          \
-    const auto epi = projection::scaling<(SEISMIC_DIM_US != 0)>::wrap(                                          \
+    const auto epi = projection::scaling<(SEISMIC_DIM_US != 0), (SEISMIC_DIM_UR > 1), false>::wrap(             \
         routed::ChoiceRows<Epi>{Epi{ROUTED_UP_PRODUCT_OUT, 0, (int)SEISMIC_PARAM_ACTIVATION},                   \
                                 table.products},                                                                \
-        projection::scale_factor(SEISMIC_PTR(SEISMIC_BUFFER_UP_SCALE), SEISMIC_DIM_US,                          \
-                                 SEISMIC_UP_SCALE_STRIDE_0, expert),                                            \
-        1.0f);                                                                                                  \
+        projection::scale_ref<(SEISMIC_DIM_UR > 1)>(SEISMIC_PTR(SEISMIC_BUFFER_UP_SCALE), SEISMIC_DIM_US,       \
+                                                    SEISMIC_UP_SCALE_STRIDE_0, expert,                          \
+                                                    SEISMIC_UP_SCALE_STRIDE_1),                                 \
+        projection::ScaleRef<false>{1.0f});                                                                     \
     routed::gemv_gathered_or_inblock<Shape, INBLOCK_OP, RECIPE, false>(                                         \
         shared, table, SEISMIC_PTR(SEISMIC_BUFFER_NORMALIZED), GATHERED_ROWS, (unsigned)SEISMIC_DIM_M,          \
         SEISMIC_DIM_H, group, SEISMIC_DIM_F, PACKETS_MATRIX(KERNEL_W0, weights), projection::NoWeight{}, epi);

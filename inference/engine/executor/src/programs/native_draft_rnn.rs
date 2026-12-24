@@ -657,13 +657,25 @@ impl PreparedRnnDraft {
         // Target LM head sliced to active (unpadded) vocabulary.
         let mut lm_head = match &resident.output {
             ResidentOutput::Packed(w) => {
+                if w.tensor().element().is_trellis() {
+                    return Err(invalid(
+                        "Inkling 2 DSpark does not support rotated trellis target LM head",
+                    ));
+                }
                 let sliced = w
                     .tensor()
                     .slice_leading(0, self.active_vocab)
                     .map_err(SubmitError::from)?;
+                let sliced_scale = match w.scale() {
+                    Some(s) if s.extents().first().copied().unwrap_or(0) > 1 => Some(
+                        s.slice_leading(0, self.active_vocab)
+                            .map_err(SubmitError::from)?,
+                    ),
+                    other => other.cloned(),
+                };
                 BoundWeight {
                     tensor: sliced,
-                    scale: w.scale().cloned(),
+                    scale: sliced_scale,
                     bound: w.bound().cloned(),
                 }
             }
@@ -1029,6 +1041,7 @@ impl PreparedRnnDraft {
                     ("S", self.active_vocab.min(v)),
                     ("I", 0),
                     ("WS", lm_head.scale_extent()),
+                    ("RHT", 0),
                 ],
             )
             .ok(),
@@ -1378,6 +1391,14 @@ impl BoundRnnDraft {
                     .map_err(SubmitError::from)?;
                 static_binds.push((empty_tok_p.clone(), empty_tok_t.clone()));
                 owned.push(empty_tok_t);
+                let empty_rht_t =
+                    Tensor::from_host(&self.charges, Element::i32(), &[0, 0], &[])
+                        .map_err(SubmitError::from)?;
+                let empty_rht_p = graph
+                    .port(Element::i32(), &[0, 0])
+                    .map_err(SubmitError::from)?;
+                static_binds.push((empty_rht_p.clone(), empty_rht_t.clone()));
+                owned.push(empty_rht_t);
                 graph
                     .enqueue(
                         rp_k,
@@ -1387,6 +1408,7 @@ impl BoundRnnDraft {
                             token_rows: empty_tok_p.tensor().into(),
                             weight_scale: scale_p.tensor().into(),
                             softcap: softcap.into(),
+                            rht: empty_rht_p.tensor().into(),
                         },
                     )
                     .map_err(SubmitError::from)?
@@ -1853,6 +1875,14 @@ impl BoundRnnDraft {
                     .map_err(SubmitError::from)?;
                 static_binds.push((empty_tok_p.clone(), empty_tok_t.clone()));
                 owned.push(empty_tok_t);
+                let empty_rht_t =
+                    Tensor::from_host(&self.charges, Element::i32(), &[0, 0], &[])
+                        .map_err(SubmitError::from)?;
+                let empty_rht_p = graph
+                    .port(Element::i32(), &[0, 0])
+                    .map_err(SubmitError::from)?;
+                static_binds.push((empty_rht_p.clone(), empty_rht_t.clone()));
+                owned.push(empty_rht_t);
                 graph
                     .enqueue(
                         rp_k,
@@ -1862,6 +1892,7 @@ impl BoundRnnDraft {
                             token_rows: empty_tok_p.tensor().into(),
                             weight_scale: scale_p.tensor().into(),
                             softcap: softcap.into(),
+                            rht: empty_rht_p.tensor().into(),
                         },
                     )
                     .map_err(SubmitError::from)?
@@ -2363,6 +2394,14 @@ impl BoundRnnDraft {
                     .value;
 
                 let logits = if let Some(rp_k) = &self.readout_project {
+                    let empty_rht_t =
+                        Tensor::from_host(&self.charges, Element::i32(), &[0, 0], &[])
+                            .map_err(SubmitError::from)?;
+                    let empty_rht_p = graph
+                        .port(Element::i32(), &[0, 0])
+                        .map_err(SubmitError::from)?;
+                    static_binds.push((empty_rht_p.clone(), empty_rht_t.clone()));
+                    owned.push(empty_rht_t);
                     graph
                         .enqueue(
                             rp_k,
@@ -2372,6 +2411,7 @@ impl BoundRnnDraft {
                                 token_rows: empty_tok_p_opt.as_ref().unwrap().tensor().into(),
                                 weight_scale: lm_scale_p.tensor().into(),
                                 softcap: softcap.into(),
+                                rht: empty_rht_p.tensor().into(),
                             },
                         )
                         .map_err(SubmitError::from)?
@@ -3332,9 +3372,18 @@ impl BoundRnnDraft {
                         ("W", head_dim),
                         ("OS", wo.scale_extent()),
                         ("OB", wo.bound_extent()),
+                        ("RHT", 0),
                     ],
                 )
                 .map_err(SubmitError::execution)?;
+                let empty_rht_t =
+                    Tensor::from_host(&self.charges, Element::i32(), &[0, 0], &[])
+                        .map_err(SubmitError::from)?;
+                let empty_rht_p = graph
+                    .port(Element::i32(), &[0, 0])
+                    .map_err(SubmitError::from)?;
+                static_binds.push((empty_rht_p.clone(), empty_rht_t.clone()));
+                owned.push(empty_rht_t);
                 x = graph
                     .enqueue(
                         &ao_k,
@@ -3346,6 +3395,7 @@ impl BoundRnnDraft {
                             unrounded: 0.into(),
                             output_scale: wo_s_p.tensor().into(),
                             output_bound: wo_b_p.tensor().into(),
+                            rht: empty_rht_p.tensor().into(),
                         },
                     )
                     .map_err(SubmitError::from)?
@@ -4625,7 +4675,7 @@ mod tests {
                 A: Element::bf16(),
                 OW: Element::bf16(),
             }),
-            &[("V", vu), ("D", hu), ("S", vu), ("I", 0), ("WS", 0)],
+            &[("V", vu), ("D", hu), ("S", vu), ("I", 0), ("WS", 0), ("RHT", 0)],
         )
         .ok();
         let mut projects = HashMap::new();

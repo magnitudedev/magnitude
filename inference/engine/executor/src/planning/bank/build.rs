@@ -172,6 +172,27 @@ impl ModelLoadPlan {
             let shared_down = is_fused(routed)
                 .then(|| planned(WeightKind::SharedDown).map(|plan| (plan.resident, plan.resident_bytes, plan.shape.clone())))
                 .flatten();
+            let shared_rht = if is_fused(routed) {
+                match (
+                    planned(WeightKind::SharedGate),
+                    planned(WeightKind::SharedUp),
+                    planned(WeightKind::SharedDown),
+                ) {
+                    (Some(sg), Some(su), Some(sd)) => {
+                        let hidden = sd.shape.first().copied().unwrap_or(0);
+                        crate::operators::routed::fused_shared_rht_modes(
+                            routed,
+                            hidden,
+                            sg.resident,
+                            su.resident,
+                            sd.resident,
+                        )?
+                    }
+                    _ => (0, 0),
+                }
+            } else {
+                (0, 0)
+            };
             max_selected = max_selected.max(routed.selected);
             layers.push(BankLayer {
                 scope,
@@ -186,7 +207,11 @@ impl ModelLoadPlan {
                     magnitude_family_contracts::RoutedInputBasis::Rht256 { seed, layer } => {
                         (seed, layer)
                     }
+                    magnitude_family_contracts::RoutedInputBasis::Wht256 => {
+                        (0, magnitude_kernels::constants::RHT_LAYER_WHT256 as u32)
+                    }
                 }),
+                shared_rht,
             });
         }
         let _ = target_shape.ok_or(PlanError::Unstreamed(UnstreamedExperts::Unrouted))?;

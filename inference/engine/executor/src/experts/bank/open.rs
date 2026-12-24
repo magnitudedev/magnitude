@@ -180,10 +180,15 @@ impl ExpertBank {
                 },
                 BankAllocation::Records { .. } => Ok((allocation.clone(), None)),
                 BankAllocation::Imported(scale) => {
+                    let probe_name = scale
+                        .tensor
+                        .as_deref()
+                        .or(scale.row_tensor.as_deref())
+                        .expect("WeightScalePlan carries at least one scale tensor");
                     let source = draft
                         .filter(|d| {
-                            artifact.directory().tensor(&scale.tensor).is_none()
-                                && d.directory().tensor(&scale.tensor).is_some()
+                            artifact.directory().tensor(probe_name).is_none()
+                                && d.directory().tensor(probe_name).is_some()
                         })
                         .unwrap_or(artifact);
                     crate::residency::import_scale(charges, source, scale)

@@ -131,6 +131,7 @@ impl Analysis<'_> {
             }
             registry::PlaneEncoding::Packed { .. }
             | registry::PlaneEncoding::Grid(_)
+            | registry::PlaneEncoding::Trellis(_)
             | registry::PlaneEncoding::SignedLocal { .. }
             | registry::PlaneEncoding::FloatCode { .. } => {
                 if state.writes.iter().any(|write| match (write.root(), root) {

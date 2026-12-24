@@ -7,6 +7,9 @@
 // The projection's decoding launches stage their weights' tables (`packets.glsl`).
 #define PACKETS_CONFIG_STAGED_TABLES 1
 #include "lib/core/activation.glsl"
+#if SEISMIC_STATIC_US != 0
+#define PROJECTION_SCALED
+#endif
 
 #if ELEMENT_KIND(SEISMIC_ELEMENT_A) != ELEMENT_BF16 && ELEMENT_KIND(SEISMIC_ELEMENT_A) != ELEMENT_F16
 #error "stream_mix_up requires a bf16 or f16 activation"
@@ -27,31 +30,42 @@
 #define PROJECTION_SPLIT SEISMIC_TUNE_SPLIT
 #define PROJECTION_PARTIALS SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PARTIALS)
 
-// The low-rank rows, read in place (the up weight takes no NVFP4 operands).
+// The low-rank rows, rotated inline in GEMV or staged into `rht_staged` for GEMM.
 projection_prologue projected_input(uint g) {
-    return projection_plain(MIX_ACT, SEISMIC_PTR(SEISMIC_BUFFER_LOW), SEISMIC_LOW_STRIDE_0, SEISMIC_LOW_STRIDE_1,
-        PROJECTION_K, 0ul);
+    return projection_rht(projection_plain(MIX_ACT, SEISMIC_PTR(SEISMIC_BUFFER_LOW), SEISMIC_LOW_STRIDE_0,
+        SEISMIC_LOW_STRIDE_1, PROJECTION_K, 0ul), SEISMIC_STATIC_RHT);
 }
 
-projection_prologue projected_rows(uint g) { return projected_input(g); }
+projection_prologue projected_rows(uint g) {
+#ifdef SEISMIC_BUFFER_SCRATCH_RHT_STAGED
+    return projection_plain(MIX_ACT, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_RHT_STAGED), uint64_t(PROJECTION_K), 1ul,
+        PROJECTION_K, 0ul);
+#else
+    return projected_input(g);
+#endif
+}
 
 projection_epilogue projected_output(uint g) {
 #ifdef SEISMIC_BUFFER_SCRATCH_PER_STREAM
-    return projection_mix(
+    return projection_scaled_dense(projection_mix(
         out_over_scratch(ELEMENT_F32, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PER_STREAM)),
         uint64_t(SEISMIC_DIM_S) * uint64_t(SEISMIC_DIM_H),
         1ul,
         SEISMIC_PTR(SEISMIC_BUFFER_HIDDEN), SEISMIC_HIDDEN_STRIDE_0, SEISMIC_HIDDEN_STRIDE_2,
         SEISMIC_PTR(SEISMIC_BUFFER_INVERSE), SEISMIC_INVERSE_STRIDE_0, SEISMIC_PTR(SEISMIC_BUFFER_NORM), MIX_NORM,
-        uint(SEISMIC_DIM_S), uint(SEISMIC_DIM_H));
+        uint(SEISMIC_DIM_S), uint(SEISMIC_DIM_H)),
+        SEISMIC_PTR(SEISMIC_BUFFER_UP_SCALE), SEISMIC_DIM_US, SEISMIC_UP_SCALE_STRIDE_0, 0ul,
+        0ul, 0ul, 0ul, 0ul);
 #else
-    return projection_mix(
+    return projection_scaled_dense(projection_mix(
         SEISMIC_RESULT_0_OUT,
         SEISMIC_RESULT_0_STRIDE_0,
         SEISMIC_RESULT_0_STRIDE_1,
         SEISMIC_PTR(SEISMIC_BUFFER_HIDDEN), SEISMIC_HIDDEN_STRIDE_0, SEISMIC_HIDDEN_STRIDE_2,
         SEISMIC_PTR(SEISMIC_BUFFER_INVERSE), SEISMIC_INVERSE_STRIDE_0, SEISMIC_PTR(SEISMIC_BUFFER_NORM), MIX_NORM,
-        uint(SEISMIC_DIM_S), uint(SEISMIC_DIM_H));
+        uint(SEISMIC_DIM_S), uint(SEISMIC_DIM_H)),
+        SEISMIC_PTR(SEISMIC_BUFFER_UP_SCALE), SEISMIC_DIM_US, SEISMIC_UP_SCALE_STRIDE_0, 0ul,
+        0ul, 0ul, 0ul, 0ul);
 #endif
 }
 
@@ -72,6 +86,12 @@ void stream_mix_up_collapse() {
             SEISMIC_RESULT_0_STRIDE_1, uint(s), uint(h), gl_WorkGroupID.x * gl_WorkGroupSize.x + gl_LocalInvocationIndex,
             gl_NumWorkGroups.x * gl_WorkGroupSize.x);
     }
+#endif
+}
+
+void stream_mix_up_rht_stage() {
+#ifdef SEISMIC_BUFFER_SCRATCH_RHT_STAGED
+    projection_stage(projected_input(0u), gl_WorkGroupID.x, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_RHT_STAGED), PROJECTION_K);
 #endif
 }
 

@@ -1374,6 +1374,7 @@ pub(crate) mod tests {
                     softcap: None,
                     unpadded_vocabulary: None,
                 },
+                input_basis: None,
             },
             head,
             vision: None,

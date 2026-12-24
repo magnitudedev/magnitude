@@ -39,16 +39,17 @@
 
 // Feature row `row` onward, as the weight's operands.
 projection_prologue feature_rows(uint64_t row) {
-    return projection_operands(projection_plain(HEAD_ACT,
+    return projection_rht(projection_operands(projection_plain(HEAD_ACT,
         SEISMIC_PTR(SEISMIC_BUFFER_FEATURES) + row * SEISMIC_FEATURES_STRIDE_0 * uint64_t(ELEMENT_BYTES(HEAD_ACT)),
-        SEISMIC_FEATURES_STRIDE_0, SEISMIC_FEATURES_STRIDE_1, HEAD_K, 0ul), HEAD_OPERANDS);
+        SEISMIC_FEATURES_STRIDE_0, SEISMIC_FEATURES_STRIDE_1, HEAD_K, 0ul), HEAD_OPERANDS), SEISMIC_STATIC_RHT);
 }
 
 // The logits from those at `at`, scaled, then softcapped.
 projection_epilogue logits_at(Out at) {
-    return projection_scaled(projection_logits(at, SEISMIC_RESULT_0_STRIDE_0, SEISMIC_RESULT_0_STRIDE_1,
+    return projection_scaled_dense(projection_logits(at, SEISMIC_RESULT_0_STRIDE_0, SEISMIC_RESULT_0_STRIDE_1,
         element_word_f32(SEISMIC_PARAM_SOFTCAP)),
-        projection_scale_factor(SEISMIC_PTR(SEISMIC_BUFFER_WEIGHT_SCALE), SEISMIC_DIM_WS, 0ul, 0ul), 1.0);
+        SEISMIC_PTR(SEISMIC_BUFFER_WEIGHT_SCALE), SEISMIC_DIM_WS, SEISMIC_WEIGHT_SCALE_STRIDE_0, 0ul,
+        0ul, 0ul, 0ul, 0ul);
 }
 
 projection_prologue projected_input(uint g) { return feature_rows(0ul); }
@@ -58,6 +59,9 @@ projection_prologue projected_input(uint g) { return feature_rows(0ul); }
 projection_prologue projected_rows(uint g) {
 #if PACKETS_OPERAND_RECIPE(SEISMIC_WEIGHT) != 0
     return projection_plain(HEAD_ACT, PROJECTION_STAGED, uint64_t(HEAD_K), 1ul, HEAD_K, 0ul);
+#elif SEISMIC_STATIC_RHT != 0 && defined(SEISMIC_BUFFER_SCRATCH_RHT_STAGED)
+    return projection_plain(HEAD_ACT, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_RHT_STAGED), uint64_t(HEAD_K), 1ul, HEAD_K,
+        0ul);
 #else
     return projection_plain(HEAD_ACT, SEISMIC_PTR(SEISMIC_BUFFER_FEATURES), SEISMIC_FEATURES_STRIDE_0,
         SEISMIC_FEATURES_STRIDE_1, HEAD_K, 0ul);
@@ -74,6 +78,11 @@ projection_weights projected_weight(uint g) {
 #include "lib/projection/operator.glsl"
 
 // The `dense` projection's launches (`lib/projection/operator.glsl`).
+void readout_project_rows_rht_stage() {
+#ifdef SEISMIC_BUFFER_SCRATCH_RHT_STAGED
+    projection_stage(projected_input(0u), gl_WorkGroupID.x, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_RHT_STAGED), HEAD_K);
+#endif
+}
 void readout_project_rows_stage() { projection_dense_stage(); }
 void readout_project_rows_gemv1() { projection_single_gemv(1u); }
 void readout_project_rows_gemv2() { projection_single_gemv(2u); }
@@ -108,12 +117,17 @@ void readout_project_rows_gather_choice() {
         const uint n = first_row + (R_LIT); \
         if (sub == (R_LIT) % lanes && n < s) { \
             const int token = element_i32_at(selected + uint64_t(n) * SEISMIC_TOKEN_ROWS_STRIDE_2 * 4ul); \
-            if (token < 0 || uint64_t(token) >= SEISMIC_DIM_V) \
+            if (token < 0 || uint64_t(token) >= SEISMIC_DIM_V) { \
                 out_put(row, uint64_t(n) * SEISMIC_RESULT_0_STRIDE_1, uintBitsToFloat(0xff800000u)); \
-            else { \
+            } else { \
                 float _rgp_v; \
                 PROJECTION_GEMV_ACC_GET(totals, (R_LIT), 0u, _rgp_v); \
-                projection_put(logits_at(row), 0u, n, _rgp_v); \
+                if (SEISMIC_DIM_WS == 1ul) \
+                    _rgp_v *= element_f32_at(SEISMIC_PTR(SEISMIC_BUFFER_WEIGHT_SCALE)); \
+                else if (SEISMIC_DIM_WS > 1ul) \
+                    _rgp_v *= element_f32_at(SEISMIC_PTR(SEISMIC_BUFFER_WEIGHT_SCALE) + uint64_t(token) * SEISMIC_WEIGHT_SCALE_STRIDE_0 * 4ul); \
+                const float cap = element_word_f32(SEISMIC_PARAM_SOFTCAP); \
+                out_put(row, uint64_t(n) * SEISMIC_RESULT_0_STRIDE_1, cap > 0.0 ? functions_softcap(cap, _rgp_v) : _rgp_v); \
             } \
         } \
     }

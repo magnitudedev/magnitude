@@ -233,7 +233,12 @@ impl RowGeometry {
                     geometry.row_bytes[role] = rows
                         .plane_bytes_per_row(plane, k)
                         .expect("a weight plane's bytes") as usize;
-                    if matches!(row_plane.content, RowPlaneContent::Grids { .. }) {
+                    if matches!(
+                        row_plane.content,
+                        RowPlaneContent::Grids { .. }
+                            | RowPlaneContent::Trellis { .. }
+                            | RowPlaneContent::TrellisResidual { .. }
+                    ) {
                         geometry.grids = true;
                     }
                 }
@@ -1142,7 +1147,7 @@ impl<'a> At<'a> {
 /// groups (a divisor of the block): its first storage group and the bytes
 /// from one group to the next in each plane.
 #[derive(Clone, Copy, Debug)]
-struct Block<'a> {
+pub struct Block<'a> {
     first: At<'a>,
     steps: [usize; 4],
 }
@@ -1635,6 +1640,70 @@ pub trait Codes: Copy + Send + Sync + 'static {
     ) -> std::arch::x86_64::__m128i {
         unreachable!("only RECORDS_GRID_OFFSET codes implement x86_records_kblock_avx512")
     }
+
+    /// Zero-LUT symmetric mid-riser residual bits per weight (`0` for all
+    /// non-residual formats, `4` for `el6` and `el8`).
+    const TRELLIS_RESIDUAL_BITS: usize = 0;
+
+    /// Decode one 32-value packet's zero-LUT residual codes `q_lo` in
+    /// `{-15, -13, ..., +13, +15}` (`el6` and `el8`) from `RowPlaneRole::High`.
+    #[inline(always)]
+    unsafe fn trellis_residual_values(_at: At) -> [i8; PACKET] {
+        unreachable!("only residual Trellis codes implement trellis_residual_values")
+    }
+
+    /// Exact integer dot products of one 256-value superblock's residual codes
+    /// `q_lo` against `x[0..M]`, returning per-packet sums as `f32`.
+    #[inline(always)]
+    unsafe fn trellis_residual_block_dots<const STORAGE: usize, const M: usize, V: Vectors>(
+        _block: &Block,
+        _packets: usize,
+        _x: [&Q8Block; M],
+    ) -> [[f32; 8]; M] {
+        unreachable!("only residual Trellis codes implement trellis_residual_block_dots")
+    }
+
+    /// Whether this code type implements [`Self::aarch64_trellis_block_neon`].
+    #[cfg(target_arch = "aarch64")]
+    const TRELLIS_NEON: bool = false;
+
+    /// NEON SDOT superblock dot products of all `packets` (up to 8) packets of
+    /// one 256-value trellis superblock against `x[0..M]`, carrying 10-bit
+    /// trellis state in registers and fusing base + residual dots in one pass.
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    unsafe fn aarch64_trellis_block_neon<const STORAGE: usize, const M: usize>(
+        _block: &Block,
+        _packets: usize,
+        _x: [&Q8Block; M],
+        _scale: f32,
+        _rel_scale: f32,
+    ) -> [[f32; 8]; M] {
+        unreachable!("only Trellis codes implement aarch64_trellis_block_neon")
+    }
+
+    /// Whether this code type implements [`Self::x86_trellis_block_avx512`].
+    #[cfg(target_arch = "x86_64")]
+    const TRELLIS_AVX512: bool = false;
+
+    /// AVX-512BW + AVX-512VNNI superblock dot products of all `packets` (up to
+    /// 8) packets of one 256-value trellis superblock against `x[0..M]`,
+    /// returning `(scale * rel_scale).mul_add(exact_lo, scale * exact_hi)` per
+    /// `[m][packet]` (bit-identical to the scalar tier).
+    ///
+    /// # Safety
+    /// Only called when `Self::TRELLIS_AVX512` and `V::AVX512_VNNI`.
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    unsafe fn x86_trellis_block_avx512<const STORAGE: usize, const M: usize>(
+        _block: &Block,
+        _packets: usize,
+        _x: [&Q8Block; M],
+        _scale: f32,
+        _rel_scale: f32,
+    ) -> [[f32; 8]; M] {
+        unreachable!("only Trellis codes implement x86_trellis_block_avx512")
+    }
 }
 
 /// Codes in a `LOW`-bit low plane and a `HIGH`-bit high plane
@@ -2101,6 +2170,641 @@ impl<const LOW: u32, const HIGH: u32, I: ByteValues<LOW, HIGH>, const LEAST: i32
 /// deltas as bytes ([`Grid::parts`]), which the scalar body applies entry by
 /// entry and the vector bodies to the whole packet at once, bit for bit
 /// alike.
+/// Elastic Matryoshka SignSwap trellis codes (`PLANES` in `1..=4`, pre-hashed
+/// 4 KiB offset-8 table `GRID` in `tables::GRIDS`). Uses scalar L1D `u32`
+/// loads (never `vpgatherdd`) followed by borrow-free/carry-free SIMD SWAR
+/// feeding AVX-512 VNNI `vpdpbusd`, AVX2 (`Steps::Sign` enforced via
+/// `LEAST`/`GREATEST` for `p=4`), and ARM64 NEON `sdot`/`smmla`.
+#[derive(Clone, Copy, Debug)]
+pub struct Trellis<
+    const PLANES: usize,
+    const RES_BITS: usize,
+    const GRID: usize,
+    const LEAST: i32,
+    const GREATEST: i32,
+>;
+
+impl<
+        const PLANES: usize,
+        const RES_BITS: usize,
+        const GRID: usize,
+        const LEAST: i32,
+        const GREATEST: i32,
+    > Trellis<PLANES, RES_BITS, GRID, LEAST, GREATEST>
+{
+    const INIT_BYTES: usize = (10 * PLANES).div_ceil(8);
+    const OFFSET: u8 = (8 * ((1usize << PLANES) - 1)) as u8;
+    const POINTS: &'static [u32] = match tables::GRIDS[GRID].points {
+        tables::GridPoints::Lanes4(points) => {
+            assert!(points.len() >= 1024, "Elastic trellis LUT must cover 10-bit states");
+            points
+        }
+        tables::GridPoints::Lanes8(_) => panic!("Elastic trellis table is 4-lane"),
+    };
+
+    #[inline(always)]
+    unsafe fn load_packet(at: At) -> ([u32; PLANES], [u32; PLANES]) {
+        let pkt = packet_bytes(at, RowPlaneRole::Codes);
+        let words = std::array::from_fn(|k| {
+            unsafe { pkt.add(4 * k).cast::<u32>().read_unaligned() }.to_le()
+        });
+        let carry = if at.packet == 0 {
+            let (ptr, _) = at.field(RowPlaneRole::Scales, 0, Self::INIT_BYTES * 8);
+            let mut bits = 0u64;
+            for b in 0..Self::INIT_BYTES {
+                bits |= u64::from(unsafe { *ptr.add(b) }) << (8 * b);
+            }
+            std::array::from_fn(|k| ((bits >> (10 * k)) & 0x3ff) as u32)
+        } else {
+            let prev = packet_bytes(at.packet(at.packet - 1), RowPlaneRole::Codes);
+            std::array::from_fn(|k| {
+                unsafe { prev.add(4 * k).cast::<u32>().read_unaligned() }.to_le() & 0x3ff
+            })
+        };
+        (words, carry)
+    }
+
+    /// Decode one plane's 8 quads into 4 packed `u64` point words (zero bounds
+    /// checks, zero stack round-trip) plus one 32-bit sign bitmask (byte `e` =
+    /// sign bits of quads `2e` and `2e+1`) for `packed_x86`/`packed_neon::lane_masks`.
+    #[inline(always)]
+    fn plane_quads_packed(w: u32, carry: u32) -> ([u64; 4], u32) {
+        let base = Self::POINTS.as_ptr();
+        let stream = (u64::from(carry) << 32) | u64::from(w);
+        let mut points = [0u64; 4];
+        let mut signs = 0u32;
+        for (pair, slot) in points.iter_mut().enumerate() {
+            let raw0 = ((stream >> (28 - 8 * pair)) & 0x3fff) as usize;
+            let raw1 = ((stream >> (24 - 8 * pair)) & 0x3fff) as usize;
+            // SAFETY: `(raw & 0x3ff) < 1024 <= Self::POINTS.len()` (const-asserted above).
+            let lo = unsafe { *base.add(raw0 & 0x3ff) };
+            let hi = unsafe { *base.add(raw1 & 0x3ff) };
+            *slot = u64::from(lo) | (u64::from(hi) << 32);
+            signs |= (((raw0 >> 10) | ((raw1 >> 10) << 4)) as u32) << (8 * pair);
+        }
+        (points, signs)
+    }
+}
+
+impl<
+        const PLANES: usize,
+        const RES_BITS: usize,
+        const GRID: usize,
+        const LEAST: i32,
+        const GREATEST: i32,
+    > Codes for Trellis<PLANES, RES_BITS, GRID, LEAST, GREATEST>
+{
+    const TRELLIS_RESIDUAL_BITS: usize = RES_BITS;
+    #[cfg(target_arch = "x86_64")]
+    const LEAST: i32 = LEAST;
+    #[cfg(target_arch = "x86_64")]
+    const GREATEST: i32 = GREATEST;
+    #[cfg(target_arch = "x86_64")]
+    const TRELLIS_AVX512: bool = true;
+    #[cfg(target_arch = "aarch64")]
+    const TRELLIS_NEON: bool = true;
+
+    #[inline(always)]
+    unsafe fn trellis_residual_values(at: At) -> [i8; PACKET] {
+        let mut out = [0i8; PACKET];
+        let ptr = packet_bytes(at, RowPlaneRole::High);
+        if RES_BITS == 2 {
+            for b in 0..8usize {
+                let byte = unsafe { *ptr.add(b) };
+                for j in 0..4usize {
+                    let c = ((byte >> (2 * j)) & 0x3) as i8;
+                    out[4 * b + j] = (c << 1) - 3;
+                }
+            }
+        } else if RES_BITS == 4 {
+            for b in 0..16usize {
+                let byte = unsafe { *ptr.add(b) };
+                let c0 = (byte & 0xf) as i8;
+                let c1 = (byte >> 4) as i8;
+                out[2 * b] = (c0 << 1) - 15;
+                out[2 * b + 1] = (c1 << 1) - 15;
+            }
+        }
+        out
+    }
+
+    #[inline(always)]
+    unsafe fn trellis_residual_block_dots<const STORAGE: usize, const M: usize, V: Vectors>(
+        block: &Block,
+        packets: usize,
+        x: [&Q8Block; M],
+    ) -> [[f32; 8]; M] {
+        let mut exact = [[0.0f32; 8]; M];
+        for local in packets_of(packets) {
+            let at = block.at::<STORAGE>(local);
+            #[cfg(target_arch = "aarch64")]
+            if V::QUANTIZED_DOTS >= 1 {
+                unsafe {
+                    use std::arch::aarch64::*;
+                    let ptr = packet_bytes(at, RowPlaneRole::High);
+                    let (q0, q1) = if RES_BITS == 4 {
+                        let raw = vld1q_u8(ptr);
+                        let lo = vandq_u8(raw, vdupq_n_u8(0x0f));
+                        let hi = vshrq_n_u8::<4>(raw);
+                        let u0 = vzip1q_u8(lo, hi);
+                        let u1 = vzip2q_u8(lo, hi);
+                        let off = vdupq_n_s8(15);
+                        (
+                            vsubq_s8(vreinterpretq_s8_u8(vshlq_n_u8::<1>(u0)), off),
+                            vsubq_s8(vreinterpretq_s8_u8(vshlq_n_u8::<1>(u1)), off),
+                        )
+                    } else if RES_BITS == 2 {
+                        let raw = vld1_u8(ptr);
+                        let m3 = vdup_n_u8(0x03);
+                        let c0 = vand_u8(raw, m3);
+                        let c1 = vand_u8(vshr_n_u8::<2>(raw), m3);
+                        let c2 = vand_u8(vshr_n_u8::<4>(raw), m3);
+                        let c3 = vshr_n_u8::<6>(raw);
+                        let p01 = vcombine_u8(vzip1_u8(c0, c1), vzip2_u8(c0, c1));
+                        let p23 = vcombine_u8(vzip1_u8(c2, c3), vzip2_u8(c2, c3));
+                        let u0 = vreinterpretq_u8_u16(vzip1q_u16(vreinterpretq_u16_u8(p01), vreinterpretq_u16_u8(p23)));
+                        let u1 = vreinterpretq_u8_u16(vzip2q_u16(vreinterpretq_u16_u8(p01), vreinterpretq_u16_u8(p23)));
+                        let off = vdupq_n_s8(3);
+                        (
+                            vsubq_s8(vreinterpretq_s8_u8(vshlq_n_u8::<1>(u0)), off),
+                            vsubq_s8(vreinterpretq_s8_u8(vshlq_n_u8::<1>(u1)), off),
+                        )
+                    } else {
+                        (vdupq_n_s8(0), vdupq_n_s8(0))
+                    };
+                    for m in 0..M {
+                        let a_ptr = x[m].codes.as_ptr().add(PACKET * local);
+                        let a0 = vld1q_s8(a_ptr);
+                        let a1 = vld1q_s8(a_ptr.add(16));
+                        let acc = packed_neon::sdot(packed_neon::sdot(vdupq_n_s32(0), q0, a0), q1, a1);
+                        exact[m][local] = vaddvq_s32(acc) as f32;
+                    }
+                }
+            } else {
+                let q = unsafe { Self::trellis_residual_values(at) };
+                for m in 0..M {
+                    let act = &x[m].codes[PACKET * local..PACKET * (local + 1)];
+                    let mut sum = 0i32;
+                    for i in 0..PACKET {
+                        sum += i32::from(q[i]) * i32::from(act[i]);
+                    }
+                    exact[m][local] = sum as f32;
+                }
+            }
+            #[cfg(target_arch = "x86_64")]
+            if V::QUANTIZED_DOTS >= 1 {
+                unsafe {
+                    use std::arch::x86_64::*;
+                    let ptr = packet_bytes(at, RowPlaneRole::High);
+                    // Unpack 32 unsigned `2*c` bytes (`[0..6]` or `[0..30]`) into
+                    // `__m256i` for `vpmaddubsw` (`u8 * i8 -> i16`).
+                    let q2_256 = if RES_BITS == 4 {
+                        let raw = _mm_loadu_si128(ptr.cast());
+                        let m0f = _mm_set1_epi8(0x0f);
+                        let lo = _mm_and_si128(raw, m0f);
+                        let hi = _mm_and_si128(_mm_srli_epi16::<4>(raw), m0f);
+                        let u0 = _mm_unpacklo_epi8(lo, hi);
+                        let u1 = _mm_unpackhi_epi8(lo, hi);
+                        let nib = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(u0), u1);
+                        _mm256_add_epi8(nib, nib)
+                    } else if RES_BITS == 2 {
+                        let w0 = ptr.cast::<u64>().read_unaligned() as i64;
+                        let raw = _mm_cvtsi64_si128(w0);
+                        let m03 = _mm_set1_epi8(0x03);
+                        let c0 = _mm_and_si128(raw, m03);
+                        let c1 = _mm_and_si128(_mm_srli_epi16::<2>(raw), m03);
+                        let c2 = _mm_and_si128(_mm_srli_epi16::<4>(raw), m03);
+                        let c3 = _mm_and_si128(_mm_srli_epi16::<6>(raw), m03);
+                        let p01 = _mm_unpacklo_epi8(c0, c1);
+                        let p23 = _mm_unpacklo_epi8(c2, c3);
+                        let u0 = _mm_unpacklo_epi16(p01, p23);
+                        let u1 = _mm_unpackhi_epi16(p01, p23);
+                        let v = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(u0), u1);
+                        _mm256_add_epi8(v, v)
+                    } else {
+                        _mm256_setzero_si256()
+                    };
+                    let offset_lo = if RES_BITS == 2 { 3i32 } else if RES_BITS == 4 { 15i32 } else { 0i32 };
+                    let ones = _mm256_set1_epi16(1);
+                    for m in 0..M {
+                        let act = _mm256_loadu_si256(x[m].codes.as_ptr().add(PACKET * local).cast());
+                        let prod16 = _mm256_maddubs_epi16(q2_256, act);
+                        let prod32 = _mm256_madd_epi16(prod16, ones);
+                        let hi128 = _mm256_extracti128_si256::<1>(prod32);
+                        let sum128 = _mm_add_epi32(_mm256_castsi256_si128(prod32), hi128);
+                        let shuf = _mm_add_epi32(sum128, _mm_shuffle_epi32::<0b01_00_11_10>(sum128));
+                        let tot = _mm_cvtsi128_si32(_mm_add_epi32(shuf, _mm_shuffle_epi32::<0b10_11_00_01>(shuf)));
+                        let act_sum = i32::from(x[m].sums[2 * local]) + i32::from(x[m].sums[2 * local + 1]);
+                        exact[m][local] = (tot - offset_lo * act_sum) as f32;
+                    }
+                }
+            } else {
+                let q = unsafe { Self::trellis_residual_values(at) };
+                for m in 0..M {
+                    let act = &x[m].codes[PACKET * local..PACKET * (local + 1)];
+                    let mut sum = 0i32;
+                    for i in 0..PACKET {
+                        sum += i32::from(q[i]) * i32::from(act[i]);
+                    }
+                    exact[m][local] = sum as f32;
+                }
+            }
+            #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+            {
+                let q = unsafe { Self::trellis_residual_values(at) };
+                for m in 0..M {
+                    let act = &x[m].codes[PACKET * local..PACKET * (local + 1)];
+                    let mut sum = 0i32;
+                    for i in 0..PACKET {
+                        sum += i32::from(q[i]) * i32::from(act[i]);
+                    }
+                    exact[m][local] = sum as f32;
+                }
+            }
+        }
+        exact
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    unsafe fn aarch64_trellis_block_neon<const STORAGE: usize, const M: usize>(
+        block: &Block,
+        packets: usize,
+        x: [&Q8Block; M],
+        scale: f32,
+        rel_scale: f32,
+    ) -> [[f32; 8]; M] {
+        use std::arch::aarch64::*;
+        let mut terms = [[0.0f32; 8]; M];
+        if packets == 0 {
+            return terms;
+        }
+        let scale_lo = scale * rel_scale;
+        unsafe {
+            // Load initial 10-bit trellis state once per 256-value superblock;
+            // subsequent packets carry state in registers (zero prev-packet reloads).
+            let at0 = block.at::<STORAGE>(0);
+            let (init_ptr, _) = at0.field(RowPlaneRole::Scales, 0, Self::INIT_BYTES * 8);
+            let mut init_bits = 0u64;
+            for b in 0..Self::INIT_BYTES {
+                init_bits |= u64::from(*init_ptr.add(b)) << (8 * b);
+            }
+            let mut carry: [u32; PLANES] =
+                std::array::from_fn(|k| ((init_bits >> (10 * k)) & 0x3ff) as u32);
+            let sixteen = vdupq_n_u8(16);
+            let off = vdupq_n_u8(Self::OFFSET);
+            let zero = vdupq_n_s32(0);
+
+            for local in packets_of(packets) {
+                let at = block.at::<STORAGE>(local);
+                let pkt = packet_bytes(at, RowPlaneRole::Codes);
+                let mut acc0 = vdupq_n_u8(0);
+                let mut acc1 = vdupq_n_u8(0);
+                for k in 0..PLANES {
+                    let wk = pkt.add(4 * k).cast::<u32>().read_unaligned().to_le();
+                    let (points, signs) = Self::plane_quads_packed(wk, carry[k]);
+                    carry[k] = wk & 0x3ff;
+                    let b0 = vreinterpretq_u8_u64(vcombine_u64(vcreate_u64(points[0]), vcreate_u64(points[1])));
+                    let b1 = vreinterpretq_u8_u64(vcombine_u64(vcreate_u64(points[2]), vcreate_u64(points[3])));
+                    let [m0, m1] = packed_neon::lane_masks(signs);
+                    let pk0 = vbslq_u8(vreinterpretq_u8_s8(m0), vsubq_u8(sixteen, b0), b0);
+                    let pk1 = vbslq_u8(vreinterpretq_u8_s8(m1), vsubq_u8(sixteen, b1), b1);
+                    if k == 0 {
+                        acc0 = pk0;
+                        acc1 = pk1;
+                    } else {
+                        acc0 = vaddq_u8(vaddq_u8(acc0, acc0), pk0);
+                        acc1 = vaddq_u8(vaddq_u8(acc1, acc1), pk1);
+                    }
+                }
+                let w0 = vreinterpretq_s8_u8(vsubq_u8(acc0, off));
+                let w1 = vreinterpretq_s8_u8(vsubq_u8(acc1, off));
+
+                let (r0, r1) = if RES_BITS == 4 {
+                    let rptr = packet_bytes(at, RowPlaneRole::High);
+                    let raw = vld1q_u8(rptr);
+                    let lo = vandq_u8(raw, vdupq_n_u8(0x0f));
+                    let hi = vshrq_n_u8::<4>(raw);
+                    let u0 = vzip1q_u8(lo, hi);
+                    let u1 = vzip2q_u8(lo, hi);
+                    let roff = vdupq_n_s8(15);
+                    (
+                        vsubq_s8(vreinterpretq_s8_u8(vshlq_n_u8::<1>(u0)), roff),
+                        vsubq_s8(vreinterpretq_s8_u8(vshlq_n_u8::<1>(u1)), roff),
+                    )
+                } else if RES_BITS == 2 {
+                    let rptr = packet_bytes(at, RowPlaneRole::High);
+                    let raw = vld1_u8(rptr);
+                    let m3 = vdup_n_u8(0x03);
+                    let c0 = vand_u8(raw, m3);
+                    let c1 = vand_u8(vshr_n_u8::<2>(raw), m3);
+                    let c2 = vand_u8(vshr_n_u8::<4>(raw), m3);
+                    let c3 = vshr_n_u8::<6>(raw);
+                    let p01 = vcombine_u8(vzip1_u8(c0, c1), vzip2_u8(c0, c1));
+                    let p23 = vcombine_u8(vzip1_u8(c2, c3), vzip2_u8(c2, c3));
+                    let u0 = vreinterpretq_u8_u16(vzip1q_u16(vreinterpretq_u16_u8(p01), vreinterpretq_u16_u8(p23)));
+                    let u1 = vreinterpretq_u8_u16(vzip2q_u16(vreinterpretq_u16_u8(p01), vreinterpretq_u16_u8(p23)));
+                    let roff = vdupq_n_s8(3);
+                    (
+                        vsubq_s8(vreinterpretq_s8_u8(vshlq_n_u8::<1>(u0)), roff),
+                        vsubq_s8(vreinterpretq_s8_u8(vshlq_n_u8::<1>(u1)), roff),
+                    )
+                } else {
+                    (vdupq_n_s8(0), vdupq_n_s8(0))
+                };
+
+                for m in 0..M {
+                    let a_ptr = x[m].codes.as_ptr().add(PACKET * local);
+                    let a0 = vld1q_s8(a_ptr);
+                    let a1 = vld1q_s8(a_ptr.add(16));
+                    let hi = vaddvq_s32(packed_neon::sdot(packed_neon::sdot(zero, w0, a0), w1, a1)) as f32;
+                    let mut term = scale * hi;
+                    if RES_BITS > 0 {
+                        let lo = vaddvq_s32(packed_neon::sdot(packed_neon::sdot(zero, r0, a0), r1, a1)) as f32;
+                        term = scale_lo.mul_add(lo, term);
+                    }
+                    terms[m][local] = term;
+                }
+            }
+        }
+        terms
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    unsafe fn x86_trellis_block_avx512<const STORAGE: usize, const M: usize>(
+        block: &Block,
+        packets: usize,
+        x: [&Q8Block; M],
+        scale: f32,
+        rel_scale: f32,
+    ) -> [[f32; 8]; M] {
+        use std::arch::x86_64::*;
+        let mut exact = [[0.0f32; 8]; M];
+        if packets == 0 {
+            return exact;
+        }
+        let scale_lo = scale * rel_scale;
+        unsafe {
+            // Load initial 10-bit trellis state once per 256-value superblock;
+            // subsequent packets carry state in registers (zero prev-packet reloads).
+            let at0 = block.at::<STORAGE>(0);
+            let (init_ptr, _) = at0.field(RowPlaneRole::Scales, 0, Self::INIT_BYTES * 8);
+            let mut init_bits = 0u64;
+            for b in 0..Self::INIT_BYTES {
+                init_bits |= u64::from(*init_ptr.add(b)) << (8 * b);
+            }
+            let mut carry: [u32; PLANES] =
+                std::array::from_fn(|k| ((init_bits >> (10 * k)) & 0x3ff) as u32);
+
+            let shifts = _mm512_setr_epi64(28, 24, 20, 16, 12, 8, 4, 0);
+            let mask10 = _mm512_set1_epi32(0x3ff);
+            let mask4 = _mm512_set1_epi32(0xf);
+            // Bit j of `(sgn & 0xf) * 0x1020_4080` lands at bit 7 of byte j
+            // without carry interference (max low-7-bit sum <= 113 < 128),
+            // feeding `_mm512_movepi8_mask` (`vpmovb2m`) directly.
+            let sign_mul = _mm512_set1_epi32(0x1020_4080u32 as i32);
+            let sixteen = _mm512_set1_epi8(16);
+            let base_ptr = Self::POINTS.as_ptr().cast::<i32>();
+            let offset_i32 = i32::from(Self::OFFSET);
+
+            let pairs = packets.div_ceil(2);
+            for pair in 0..pairs {
+                let p0 = 2 * pair;
+                let p1 = p0 + 1;
+                let has_p1 = p1 < packets;
+                let pkt0 = packet_bytes(block.at::<STORAGE>(p0), RowPlaneRole::Codes);
+                let w0: [u32; PLANES] = std::array::from_fn(|k| {
+                    pkt0.add(4 * k).cast::<u32>().read_unaligned().to_le()
+                });
+                let w1: [u32; PLANES] = if has_p1 {
+                    let pkt1 = packet_bytes(block.at::<STORAGE>(p1), RowPlaneRole::Codes);
+                    std::array::from_fn(|k| {
+                        pkt1.add(4 * k).cast::<u32>().read_unaligned().to_le()
+                    })
+                } else {
+                    [0u32; PLANES]
+                };
+
+                let mut acc = _mm512_setzero_si512();
+                for k in 0..PLANES {
+                    let s0 = (u64::from(carry[k]) << 32) | u64::from(w0[k]);
+                    let c1 = w0[k] & 0x3ff;
+                    let s1 = (u64::from(c1) << 32) | u64::from(w1[k]);
+                    carry[k] = w1[k] & 0x3ff;
+
+                    let r0 = _mm512_cvtepi64_epi32(_mm512_srlv_epi64(_mm512_set1_epi64(s0 as i64), shifts));
+                    let r1 = _mm512_cvtepi64_epi32(_mm512_srlv_epi64(_mm512_set1_epi64(s1 as i64), shifts));
+                    let raw16 = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(r0), r1);
+                    let idx16 = _mm512_and_si512(raw16, mask10);
+                    let b = _mm512_i32gather_epi32::<4>(idx16, base_ptr);
+                    let sgn = _mm512_and_si512(_mm512_srli_epi32::<10>(raw16), mask4);
+                    let sign_k64 = _mm512_movepi8_mask(_mm512_mullo_epi32(sgn, sign_mul));
+                    let pk = _mm512_mask_sub_epi8(b, sign_k64, sixteen, b);
+                    acc = if k == 0 {
+                        pk
+                    } else {
+                        _mm512_add_epi8(_mm512_add_epi8(acc, acc), pk)
+                    };
+                }
+
+                // `acc` holds 64 unsigned bytes in `[0 .. 2 * OFFSET]` (<= 240 <= 255):
+                // feed directly into `vpdpbusd` with zero offset subtract/re-add.
+                // When `RES_BITS > 0`, also unpack 64 zero-LUT unsigned `2*c` bytes
+                // (`[0..6]` or `[0..30]`) and accumulate `dot(2*c - offset_lo, act512)`
+                // against the exact same `act512` register!
+                let acc_lo = if RES_BITS == 2 {
+                    let r0 = packet_bytes(block.at::<STORAGE>(p0), RowPlaneRole::High);
+                    let w0 = r0.cast::<u64>().read_unaligned() as i64;
+                    let w1 = if has_p1 {
+                        packet_bytes(block.at::<STORAGE>(p1), RowPlaneRole::High)
+                            .cast::<u64>()
+                            .read_unaligned() as i64
+                    } else {
+                        0i64
+                    };
+                    let raw128 = _mm_set_epi64x(w1, w0);
+                    let m03 = _mm_set1_epi8(0x03);
+                    let c0 = _mm_and_si128(raw128, m03);
+                    let c1 = _mm_and_si128(_mm_srli_epi16::<2>(raw128), m03);
+                    let c2 = _mm_and_si128(_mm_srli_epi16::<4>(raw128), m03);
+                    let c3 = _mm_and_si128(_mm_srli_epi16::<6>(raw128), m03);
+                    let p01_lo = _mm_unpacklo_epi8(c0, c1);
+                    let p01_hi = _mm_unpackhi_epi8(c0, c1);
+                    let p23_lo = _mm_unpacklo_epi8(c2, c3);
+                    let p23_hi = _mm_unpackhi_epi8(c2, c3);
+                    let q0 = _mm_unpacklo_epi16(p01_lo, p23_lo);
+                    let q1 = _mm_unpackhi_epi16(p01_lo, p23_lo);
+                    let q2 = _mm_unpacklo_epi16(p01_hi, p23_hi);
+                    let q3 = _mm_unpackhi_epi16(p01_hi, p23_hi);
+                    let lo256 = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(q0), q1);
+                    let hi256 = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(q2), q3);
+                    let v512 = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(lo256), hi256);
+                    _mm512_add_epi8(v512, v512)
+                } else if RES_BITS == 4 {
+                    let r0 = packet_bytes(block.at::<STORAGE>(p0), RowPlaneRole::High);
+                    let v0 = _mm_loadu_si128(r0.cast());
+                    let v1 = if has_p1 {
+                        let r1 = packet_bytes(block.at::<STORAGE>(p1), RowPlaneRole::High);
+                        _mm_loadu_si128(r1.cast())
+                    } else {
+                        _mm_setzero_si128()
+                    };
+                    let raw256 = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(v0), v1);
+                    let m0f = _mm256_set1_epi8(0x0f);
+                    let lo256 = _mm256_and_si256(raw256, m0f);
+                    let hi256 = _mm256_and_si256(_mm256_srli_epi16::<4>(raw256), m0f);
+                    let u_lo = _mm256_unpacklo_epi8(lo256, hi256);
+                    let u_hi = _mm256_unpackhi_epi8(lo256, hi256);
+                    let p0_256 = _mm256_permute2x128_si256::<0x20>(u_lo, u_hi);
+                    let p1_256 = _mm256_permute2x128_si256::<0x31>(u_lo, u_hi);
+                    let nib512 = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(p0_256), p1_256);
+                    _mm512_add_epi8(nib512, nib512)
+                } else {
+                    _mm512_setzero_si512()
+                };
+                let offset_lo_i32 = if RES_BITS == 2 { 3i32 } else if RES_BITS == 4 { 15i32 } else { 0i32 };
+
+                for m in 0..M {
+                    let act_ptr = x[m].codes.as_ptr().add(PACKET * p0);
+                    let act512 = if has_p1 {
+                        _mm512_loadu_si512(act_ptr.cast())
+                    } else {
+                        _mm512_zextsi256_si512(_mm256_loadu_si256(act_ptr.cast()))
+                    };
+                    let dots512 = _mm512_dpbusd_epi32(_mm512_setzero_si512(), acc, act512);
+                    let t1 = _mm512_add_epi32(dots512, _mm512_shuffle_epi32::<0b01_00_11_10>(dots512));
+                    let t2 = _mm512_add_epi32(t1, _mm512_shuffle_epi32::<0b10_11_00_01>(t1));
+                    let sum0 = _mm_cvtsi128_si32(_mm512_castsi512_si128(t2))
+                        + _mm_cvtsi128_si32(_mm512_extracti32x4_epi32::<1>(t2));
+                    let act_sum0 = i32::from(x[m].sums[2 * p0]) + i32::from(x[m].sums[2 * p0 + 1]);
+                    let mut val0 = scale * (sum0 - offset_i32 * act_sum0) as f32;
+                    if RES_BITS > 0 {
+                        let lo512 = _mm512_dpbusd_epi32(_mm512_setzero_si512(), acc_lo, act512);
+                        let l1 = _mm512_add_epi32(lo512, _mm512_shuffle_epi32::<0b01_00_11_10>(lo512));
+                        let l2 = _mm512_add_epi32(l1, _mm512_shuffle_epi32::<0b10_11_00_01>(l1));
+                        let lo0 = _mm_cvtsi128_si32(_mm512_castsi512_si128(l2))
+                            + _mm_cvtsi128_si32(_mm512_extracti32x4_epi32::<1>(l2));
+                        val0 = scale_lo.mul_add((lo0 - offset_lo_i32 * act_sum0) as f32, val0);
+                        if has_p1 {
+                            let sum1 = _mm_cvtsi128_si32(_mm512_extracti32x4_epi32::<2>(t2))
+                                + _mm_cvtsi128_si32(_mm512_extracti32x4_epi32::<3>(t2));
+                            let lo1 = _mm_cvtsi128_si32(_mm512_extracti32x4_epi32::<2>(l2))
+                                + _mm_cvtsi128_si32(_mm512_extracti32x4_epi32::<3>(l2));
+                            let act_sum1 = i32::from(x[m].sums[2 * p1]) + i32::from(x[m].sums[2 * p1 + 1]);
+                            let val1 = scale * (sum1 - offset_i32 * act_sum1) as f32;
+                            exact[m][p1] = scale_lo.mul_add((lo1 - offset_lo_i32 * act_sum1) as f32, val1);
+                        }
+                    } else if has_p1 {
+                        let sum1 = _mm_cvtsi128_si32(_mm512_extracti32x4_epi32::<2>(t2))
+                            + _mm_cvtsi128_si32(_mm512_extracti32x4_epi32::<3>(t2));
+                        let act_sum1 = i32::from(x[m].sums[2 * p1]) + i32::from(x[m].sums[2 * p1 + 1]);
+                        exact[m][p1] = scale * (sum1 - offset_i32 * act_sum1) as f32;
+                    }
+                    exact[m][p0] = val0;
+                }
+            }
+        }
+        exact
+    }
+
+    #[inline(always)]
+    unsafe fn values(at: At) -> [i8; PACKET] {
+        let (words, carry) = unsafe { Self::load_packet(at) };
+        let mut acc = [0u64; 4];
+        for k in 0..PLANES {
+            let (points, signs) = Self::plane_quads_packed(words[k], carry[k]);
+            for pair in 0..4 {
+                let b = points[pair];
+                let s = u64::from((signs >> (8 * pair)) & 0xff);
+                let spread = s.wrapping_mul(0x0101_0101_0101_0101) & 0x8040_2010_0804_0201;
+                let m = ((spread.wrapping_add(0x7f7f_7f7f_7f7f_7f7f) >> 7) & 0x0101_0101_0101_0101) * 0xff;
+                let pk = (b & !m) | (0x1010_1010_1010_1010u64.wrapping_sub(b) & m);
+                acc[pair] = if k == 0 { pk } else { (acc[pair] << 1).wrapping_add(pk) };
+            }
+        }
+        let mut out = [0i8; PACKET];
+        for pair in 0..4 {
+            let bytes = acc[pair].to_le_bytes();
+            for lane in 0..8 {
+                out[8 * pair + lane] = bytes[lane].wrapping_sub(Self::OFFSET) as i8;
+            }
+        }
+        out
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    unsafe fn neon(at: At) -> [std::arch::aarch64::int8x16_t; 2] {
+        use std::arch::aarch64::*;
+        let (words, carry) = unsafe { Self::load_packet(at) };
+        unsafe {
+            let sixteen = vdupq_n_u8(16);
+            let mut acc0 = vdupq_n_u8(0);
+            let mut acc1 = vdupq_n_u8(0);
+            for k in 0..PLANES {
+                let (points, signs) = Self::plane_quads_packed(words[k], carry[k]);
+                let b0 = vreinterpretq_u8_u64(vcombine_u64(vcreate_u64(points[0]), vcreate_u64(points[1])));
+                let b1 = vreinterpretq_u8_u64(vcombine_u64(vcreate_u64(points[2]), vcreate_u64(points[3])));
+                let [m0, m1] = packed_neon::lane_masks(signs);
+                let pk0 = vbslq_u8(vreinterpretq_u8_s8(m0), vsubq_u8(sixteen, b0), b0);
+                let pk1 = vbslq_u8(vreinterpretq_u8_s8(m1), vsubq_u8(sixteen, b1), b1);
+                if k == 0 {
+                    acc0 = pk0;
+                    acc1 = pk1;
+                } else {
+                    acc0 = vaddq_u8(vaddq_u8(acc0, acc0), pk0);
+                    acc1 = vaddq_u8(vaddq_u8(acc1, acc1), pk1);
+                }
+            }
+            let off = vdupq_n_u8(Self::OFFSET);
+            [
+                vreinterpretq_s8_u8(vsubq_u8(acc0, off)),
+                vreinterpretq_s8_u8(vsubq_u8(acc1, off)),
+            ]
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    unsafe fn x86(at: At) -> std::arch::x86_64::__m256i {
+        use std::arch::x86_64::*;
+        let (words, carry) = unsafe { Self::load_packet(at) };
+        unsafe {
+            let sixteen = _mm256_set1_epi8(16);
+            let shifts_lo = _mm256_setr_epi64x(28, 24, 20, 16);
+            let shifts_hi = _mm256_setr_epi64x(12, 8, 4, 0);
+            let mask10 = _mm256_set1_epi32(0x3ff);
+            let mask4 = _mm256_set1_epi32(0xf);
+            let sign_mul = _mm256_set1_epi32(0x1020_4080u32 as i32);
+            let pack_even = _mm256_setr_epi32(0, 2, 4, 6, 1, 3, 5, 7);
+            let base_ptr = Self::POINTS.as_ptr().cast::<i32>();
+            let mut acc = _mm256_setzero_si256();
+            for k in 0..PLANES {
+                let s = ((u64::from(carry[k]) << 32) | u64::from(words[k])) as i64;
+                let sv = _mm256_set1_epi64x(s);
+                let lo64 = _mm256_srlv_epi64(sv, shifts_lo);
+                let hi64 = _mm256_srlv_epi64(sv, shifts_hi);
+                // Pack low 32 bits of lo64[0..4] and hi64[0..4] into 8 u32 lanes.
+                let lo32 = _mm256_permutevar8x32_epi32(lo64, pack_even);
+                let hi32 = _mm256_permutevar8x32_epi32(hi64, pack_even);
+                let raw8 = _mm256_permute2x128_si256::<0x20>(lo32, hi32);
+                let idx8 = _mm256_and_si256(raw8, mask10);
+                let b = _mm256_i32gather_epi32::<4>(base_ptr, idx8);
+                let sgn = _mm256_and_si256(_mm256_srli_epi32::<10>(raw8), mask4);
+                let m = _mm256_mullo_epi32(sgn, sign_mul);
+                let pk = _mm256_blendv_epi8(b, _mm256_sub_epi8(sixteen, b), m);
+                acc = if k == 0 {
+                    pk
+                } else {
+                    _mm256_add_epi8(_mm256_add_epi8(acc, acc), pk)
+                };
+            }
+            _mm256_sub_epi8(acc, _mm256_set1_epi8(Self::OFFSET as i8))
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Grid<
     const GRID: usize,
@@ -3685,15 +4389,30 @@ impl<S: Scale, const GROUP: usize, const BIAS: bool, const CODE_EXPONENT: i32> C
     unsafe fn reference<C: Codes, const STORAGE: usize>(row: &Row, b: usize, packets: usize, x: &Q8Block) -> f32 {
         // Per unit in group order: `fma(d[local], scale * Σ v a + bias * Σ a, sum)`.
         let (block, mut sum) = (Block::of::<STORAGE>(row, b), 0.0f32);
+        let rel_scale = if C::TRELLIS_RESIDUAL_BITS > 0 {
+            let s_ptr = block.at::<STORAGE>(0).field(RowPlaneRole::Supers, 1, 8).0;
+            unsafe { scales::Ue4m3::read(s_ptr) * 0.0625f32 }
+        } else {
+            0.0f32
+        };
         for local in packets_of(packets) {
             let at = block.at::<STORAGE>(local);
             let (coefficients, values) = unsafe { (Self::decode::<STORAGE>(at), C::values(at)) };
+            let res_values = if C::TRELLIS_RESIDUAL_BITS > 0 {
+                unsafe { C::trellis_residual_values(at) }
+            } else {
+                [0i8; PACKET]
+            };
             let d = x.d[local];
             for (h, (scale, bias)) in coefficients.into_iter().enumerate().take(PACKET / Self::UNIT) {
                 let unit = h * Self::UNIT..(h + 1) * Self::UNIT;
                 let codes = |i: usize| i32::from(x.codes[PACKET * local + i]);
                 let exact: i32 = unit.clone().map(|i| i32::from(values[i]) * codes(i)).sum();
-                let term = scale * exact as f32;
+                let mut term = scale * exact as f32;
+                if C::TRELLIS_RESIDUAL_BITS > 0 {
+                    let exact_lo: i32 = unit.clone().map(|i| i32::from(res_values[i]) * codes(i)).sum();
+                    term = (scale * rel_scale).mul_add(exact_lo as f32, term);
+                }
                 let term = if BIAS {
                     bias.mul_add(unit.map(codes).sum::<i32>() as f32, term)
                 } else {
@@ -3818,17 +4537,80 @@ impl<S: Scale, const GROUP: usize, const BIAS: bool, const CODE_EXPONENT: i32> C
     ) -> [[f32; M]; R] {
         let halves = const { groups_per_packet(GROUP) };
         #[cfg(target_arch = "x86_64")]
-        if M == 4 && V::QUANTIZED_DOTS >= 1 {
+        if C::TRELLIS_AVX512 && V::AVX512_VNNI && GROUP == 256 && !BIAS {
+            let mut out = [[0.0f32; M]; R];
+            for (out, row) in out.iter_mut().zip(rows) {
+                let block = Block::of::<STORAGE>(row, b);
+                let at0 = block.at::<STORAGE>(0);
+                let (scale, _) = unsafe { Self::decode::<STORAGE>(at0) }[0];
+                let rel_scale = if C::TRELLIS_RESIDUAL_BITS > 0 {
+                    let s_ptr = at0.field(RowPlaneRole::Supers, 1, 8).0;
+                    unsafe { scales::Ue4m3::read(s_ptr) * 0.0625f32 }
+                } else {
+                    0.0f32
+                };
+                let terms = unsafe { C::x86_trellis_block_avx512::<STORAGE, M>(&block, packets, x, scale, rel_scale) };
+                let mut sums = [0.0f32; M];
+                for local in packets_of(packets) {
+                    for m in 0..M {
+                        sums[m] = x[m].d[local].mul_add(terms[m][local], sums[m]);
+                    }
+                }
+                for (out, sum) in out.iter_mut().zip(sums) {
+                    *out = sum;
+                }
+            }
+            return out;
+        }
+        #[cfg(target_arch = "aarch64")]
+        if C::TRELLIS_NEON && V::QUANTIZED_DOTS >= 1 && GROUP == 256 && !BIAS {
+            let mut out = [[0.0f32; M]; R];
+            for (out, row) in out.iter_mut().zip(rows) {
+                let block = Block::of::<STORAGE>(row, b);
+                let at0 = block.at::<STORAGE>(0);
+                let (scale, _) = unsafe { Self::decode::<STORAGE>(at0) }[0];
+                let rel_scale = if C::TRELLIS_RESIDUAL_BITS > 0 {
+                    let s_ptr = at0.field(RowPlaneRole::Supers, 1, 8).0;
+                    unsafe { scales::Ue4m3::read(s_ptr) * 0.0625f32 }
+                } else {
+                    0.0f32
+                };
+                let terms = unsafe { C::aarch64_trellis_block_neon::<STORAGE, M>(&block, packets, x, scale, rel_scale) };
+                let mut sums = [0.0f32; M];
+                for local in packets_of(packets) {
+                    for m in 0..M {
+                        sums[m] = x[m].d[local].mul_add(terms[m][local], sums[m]);
+                    }
+                }
+                for (out, sum) in out.iter_mut().zip(sums) {
+                    *out = sum;
+                }
+            }
+            return out;
+        }
+        #[cfg(target_arch = "x86_64")]
+        if M == 4 && V::QUANTIZED_DOTS >= 1 && C::TRELLIS_RESIDUAL_BITS == 0 {
             return unsafe { Self::dot_q8_four::<C, STORAGE, R, M, V>(rows, b, packets, x) };
         }
         #[cfg(target_arch = "aarch64")]
-        if M == 4 && V::QUANTIZED_DOTS >= 1 {
+        if M == 4 && V::QUANTIZED_DOTS >= 1 && C::TRELLIS_RESIDUAL_BITS == 0 {
             return unsafe { Self::dot_q8_four_neon::<C, STORAGE, R, M, V>(rows, b, packets, x) };
         }
         let mut out = [[0.0f32; M]; R];
         for (out, row) in out.iter_mut().zip(rows) {
             let block = Block::of::<STORAGE>(row, b);
             let exact = unsafe { packet_dots::<C, STORAGE, M, GROUP, V>(&block, packets, x) };
+            let exact_lo = if C::TRELLIS_RESIDUAL_BITS > 0 {
+                unsafe { C::trellis_residual_block_dots::<STORAGE, M, V>(&block, packets, x) }
+            } else {
+                [[0.0f32; 8]; M]
+            };
+            let rel_scale = if C::TRELLIS_RESIDUAL_BITS > 0 {
+                let s_ptr = block.at::<STORAGE>(0).field(RowPlaneRole::Supers, 1, 8).0;
+                unsafe { scales::Ue4m3::read(s_ptr) * 0.0625f32 }
+            } else {
+                0.0f32
+            };
             let mut sums = [0.0f32; M];
             for local in packets_of(packets) {
                 let coefficients = unsafe { Self::decode::<STORAGE>(block.at::<STORAGE>(local)) };
@@ -3836,7 +4618,10 @@ impl<S: Scale, const GROUP: usize, const BIAS: bool, const CODE_EXPONENT: i32> C
                     let d = x[m].d[local];
                     for h in 0..halves {
                         let (scale, bias) = coefficients[h];
-                        let term = scale * exact[m][h][local];
+                        let mut term = scale * exact[m][h][local];
+                        if C::TRELLIS_RESIDUAL_BITS > 0 {
+                            term = (scale * rel_scale).mul_add(exact_lo[m][local], term);
+                        }
                         let term = if BIAS {
                             let codes = activation_sum(x[m], local, h, halves == 1);
                             bias.mul_add(codes as f32, term)
@@ -5644,6 +6429,17 @@ impl<C: Codes, K: Coefficients, const STORAGE: usize> Format for PackedRows<C, K
         const { assert!(STORAGE % PACKET == 0, "storage groups of whole packets") };
         let at = At::of::<STORAGE>(row, p);
         let coefficients = unsafe { K::decode::<STORAGE>(at) };
+        if C::TRELLIS_RESIDUAL_BITS > 0 {
+            let s_hi = coefficients[0].0;
+            let s_ptr = at.field(RowPlaneRole::Supers, 1, 8).0;
+            let s_lo = s_hi * 0.0625f32 * unsafe { scales::Ue4m3::read(s_ptr) };
+            let hi = unsafe { C::values(at) };
+            let lo = unsafe { C::trellis_residual_values(at) };
+            for i in 0..PACKET {
+                out[i] = s_lo.mul_add(f32::from(lo[i]), s_hi * f32::from(hi[i]));
+            }
+            return;
+        }
         #[cfg(target_arch = "aarch64")]
         unsafe {
             let values = C::neon(at);

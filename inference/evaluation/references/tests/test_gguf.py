@@ -148,3 +148,97 @@ def test_package_local_falls_back_to_shard_paths_for_legacy_single_path(tmp_path
     }))
     with pytest.raises(ContractError, match="target_files"):
         read_artifacts(bad_artifacts)
+
+
+def test_elastic_dequantize_matches_golden_vectors_bit_for_bit() -> None:
+    """Every Elastic1..4/6/8 decoder matches the engine's canonical golden vectors bit-for-bit."""
+    import struct
+    from magnitude_references.gguf import ELASTIC_SPECS, ElasticType, parse_tensor_type, tensor_type_from_name
+
+    assert [(e.name, int(e)) for e in ElasticType] == [
+        ("EQ1", 10101),
+        ("EQ2", 10102),
+        ("EQ3", 10103),
+        ("EQ4", 10104),
+        ("EQ6", 10106),
+        ("EQ8", 10108),
+    ]
+    assert parse_tensor_type(10106) is ElasticType.EQ6
+    assert tensor_type_from_name("EQ6") is ElasticType.EQ6
+    assert tensor_type_from_name("ELASTIC_6") is ElasticType.EQ6
+
+    vec_dir = Path(__file__).resolve().parents[3] / "engine" / "kernels" / "tests" / "support" / "gguf_vectors"
+    for etype, (_, _, block_elems, block_bytes) in ELASTIC_SPECS.items():
+        raw = (vec_dir / f"{etype.name}.bin").read_bytes()
+        (n_blocks,) = struct.unpack_from("<I", raw, 0)
+        blocks_end = 4 + n_blocks * block_bytes
+        blocks = np.frombuffer(raw[4:blocks_end], dtype=np.uint8)
+        expected = np.frombuffer(raw[blocks_end:], dtype="<f4").reshape(n_blocks, block_elems)
+        info = TensorInfo(f"t.{etype.name}", (block_elems, n_blocks), etype, 0)
+        decoded = dequantize(info, blocks)
+        assert np.array_equal(decoded.view(np.uint32), expected.view(np.uint32)), etype.name
+
+
+def test_elastic_weights_apply_scales_row_scales_and_rht256_inverse(tmp_path: Path) -> None:
+    """Elastic weights in a GGUF package apply .scale, .row_scale, and inverse RHT256 rotation."""
+    import struct
+    import torch
+    from magnitude_references.gguf import ELASTIC_SPECS, ElasticType
+    from magnitude_references.model import RHT256_FIXED_SEED, Weights, _hadamard_256, _rht256_signs
+
+    vec_dir = Path(__file__).resolve().parents[3] / "engine" / "kernels" / "tests" / "support" / "gguf_vectors"
+    raw = (vec_dir / "EQ6.bin").read_bytes()
+    (n_blocks,) = struct.unpack_from("<I", raw, 0)
+    _, _, block_elems, block_bytes = ELASTIC_SPECS[ElasticType.EQ6]
+    blocks = np.frombuffer(raw[4 : 4 + n_blocks * block_bytes], dtype=np.uint8).reshape(n_blocks, block_bytes)
+    expected_raw = np.frombuffer(raw[4 + n_blocks * block_bytes :], dtype="<f4").reshape(n_blocks, block_elems)
+
+    rows = 4
+    w_blocks = blocks[:rows].reshape(-1)
+    scale = np.array([0.25], dtype=np.float32)
+    row_scale = np.array([1.0, 0.5, 1.5, 2.0], dtype=np.float16)
+
+    for suffix, extra_meta in [
+        ("seedless", {}),
+        ("fixed_seed", {"magnitude.input_basis.seed": Value(GGUFValueType.UINT32, RHT256_FIXED_SEED)}),
+    ]:
+        path = tmp_path / f"elastic_{suffix}.gguf"
+        meta = {
+            "general.architecture": Value(GGUFValueType.STRING, "qwen4exp"),
+            "magnitude.input_basis.version": Value(GGUFValueType.UINT32, 1),
+            "magnitude.input_basis.kind": Value(GGUFValueType.STRING, "rht256"),
+            **extra_meta,
+        }
+        writer = Writer(path, meta)
+        writer.declare("blk.0.attn_q.weight", (256, rows), ElasticType.EQ6)
+        writer.declare("blk.0.attn_q.scale", (1,), GGMLQuantizationType.F32)
+        writer.declare("blk.0.attn_q.row_scale", (rows,), GGMLQuantizationType.F16)
+        # Stacked expert tensor with broadcast [1] global scale and [E, N] row_scale.
+        exp_blocks = np.concatenate([w_blocks, w_blocks])
+        exp_row_scale = np.stack([row_scale, row_scale * np.float16(0.5)], axis=0)
+        writer.declare("blk.0.ffn_up_exps.weight", (256, rows, 2), ElasticType.EQ6)
+        writer.declare("blk.0.ffn_up_exps.scale", (1,), GGMLQuantizationType.F32)
+        writer.declare("blk.0.ffn_up_exps.row_scale", (rows, 2), GGMLQuantizationType.F16)
+        writer.begin()
+        writer.write("blk.0.attn_q.weight", w_blocks)
+        writer.write("blk.0.attn_q.scale", scale)
+        writer.write("blk.0.attn_q.row_scale", row_scale)
+        writer.write("blk.0.ffn_up_exps.weight", exp_blocks)
+        writer.write("blk.0.ffn_up_exps.scale", scale)
+        writer.write("blk.0.ffn_up_exps.row_scale", exp_row_scale)
+        writer.close()
+
+        weights = Weights(Package.local(path), torch.device("cpu"), cache=True)
+        got = weights("blk.0.attn_q.weight")
+        ref = torch.from_numpy(expected_raw[:rows].copy()) * 0.25 * torch.from_numpy(row_scale.astype(np.float32))[:, None]
+        ref = torch.matmul(ref, _hadamard_256("cpu")) * _rht256_signs("cpu")
+        assert torch.equal(got, ref)
+        got_e1 = weights.expert("blk.0.ffn_up_exps.weight", 1)
+        ref_e1 = (
+            torch.from_numpy(expected_raw[:rows].copy())
+            * 0.25
+            * torch.from_numpy(exp_row_scale[1].astype(np.float32))[:, None]
+        )
+        ref_e1 = torch.matmul(ref_e1, _hadamard_256("cpu")) * _rht256_signs("cpu")
+        assert torch.equal(got_e1, ref_e1)
+        assert weights.unread() == []

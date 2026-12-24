@@ -267,6 +267,7 @@ fn bank_of(groups: &[usize], slots: u64, experts: impl Fn(usize) -> u64, form: R
                     shared_down: None,
                     expert_output_norm: false,
                     input_basis: None,
+                    shared_rht: (0, 0),
                 });
             }
             BankGroup {

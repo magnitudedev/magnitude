@@ -9,9 +9,11 @@
 
 SEISMIC_PROGRAMMATIC_DEPENDENCY
 
-// The low-rank rows, read in place (the up weight takes no NVFP4 operands).
+// The low-rank rows, read in place (or from `rht_staged` when RHT != 0 on
+// non-collapsed paths; the up weight takes no NVFP4 operands).
 using Pro = projection::Plain<ELEMENT_OF(SEISMIC_ELEMENT_A), projection::AllRows>;
-using Epi = projection::Mix<ELEMENT_OF(SEISMIC_NORM), SEISMIC_DIM_H>;
+using BaseEpi = projection::Mix<ELEMENT_OF(SEISMIC_NORM), SEISMIC_DIM_H>;
+using Epi = projection::scaling<(SEISMIC_DIM_US != 0), (SEISMIC_DIM_US > 1), false>::type<BaseEpi>;
 
 #define PROJECTION_M SEISMIC_DIM_M
 #define PROJECTION_K SEISMIC_DIM_LR
@@ -21,9 +23,15 @@ using Epi = projection::Mix<ELEMENT_OF(SEISMIC_NORM), SEISMIC_DIM_H>;
 #define PROJECTION_WB projection::NoWeight
 #define PROJECTION_WEIGHT_TYPES projection::op::Types<packets::W0>
 #define PROJECTION_INT8 PACKETS_FORM_INT8(KERNEL_W0)
+#ifdef SEISMIC_BUFFER_SCRATCH_RHT_STAGED
+#define PROJECTION_ROWS(g) Pro{SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_RHT_STAGED), SEISMIC_DIM_LR, projection::AllRows{}}
+#define PROJECTION_PLACE(g) SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_RHT_STAGED)
+#define PROJECTION_PLACE_STRIDE SEISMIC_DIM_LR
+#else
 #define PROJECTION_ROWS(g) Pro{SEISMIC_PTR(SEISMIC_BUFFER_LOW), SEISMIC_LOW_STRIDE_0, projection::AllRows{}}
 #define PROJECTION_PLACE(g) SEISMIC_PTR(SEISMIC_BUFFER_LOW)
 #define PROJECTION_PLACE_STRIDE SEISMIC_LOW_STRIDE_0
+#endif
 #define PROJECTION_STAGING SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_STAGED)
 #define PROJECTION_GROUPS SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_GROUPS)
 #define PROJECTION_PARTIALS(g, parts) reinterpret_cast<float *>(SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PARTIALS))
@@ -37,13 +45,15 @@ using Epi = projection::Mix<ELEMENT_OF(SEISMIC_NORM), SEISMIC_DIM_H>;
 #endif
 
 #define PROJECTION_EPILOGUE(g)                                                                                       \
-    Epi {                                                                                                            \
-        MIX_UP_EPILOGUE_OUT,                                                                                         \
-        MIX_UP_EPILOGUE_STRIDE,                                                                                      \
-            reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_HIDDEN)), SEISMIC_HIDDEN_STRIDE_0,            \
-            reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_INVERSE)), SEISMIC_INVERSE_STRIDE_0,          \
-            SEISMIC_PTR(SEISMIC_BUFFER_NORM), SEISMIC_DIM_H, (float)SEISMIC_DIM_S                                    \
-    }
+    projection::scaling<(SEISMIC_DIM_US != 0), (SEISMIC_DIM_US > 1), false>::wrap(                                   \
+        BaseEpi{MIX_UP_EPILOGUE_OUT,                                                                                 \
+                MIX_UP_EPILOGUE_STRIDE,                                                                              \
+                reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_HIDDEN)), SEISMIC_HIDDEN_STRIDE_0,        \
+                reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_INVERSE)), SEISMIC_INVERSE_STRIDE_0,      \
+                SEISMIC_PTR(SEISMIC_BUFFER_NORM), SEISMIC_DIM_H, (float)SEISMIC_DIM_S},                              \
+        projection::dense_scale_ref<(SEISMIC_DIM_US > 1)>(                                                           \
+            SEISMIC_PTR(SEISMIC_BUFFER_UP_SCALE), SEISMIC_DIM_US, SEISMIC_UP_SCALE_STRIDE_0),                        \
+        projection::ScaleRef<false>{1.0f})
 
 #if defined(SEISMIC_FORMING_STREAM_MIX_UP_COLLAPSED) || defined(SEISMIC_FORMING_STREAM_MIX_UP_COLLAPSED16)
 template <int NB>
@@ -52,7 +62,8 @@ __device__ __forceinline__ void mix_up_collapsed(
     projection::u64 low_stride_1, const projection::u8 *up_weight_ptr, const float *hidden_ptr,
     projection::u64 hidden_stride_0, projection::u64 hidden_stride_1, projection::u64 hidden_stride_2,
     const float *inv_ptr, projection::u64 inv_stride_0, projection::u64 inv_stride_1, const projection::u8 *norm_ptr,
-    projection::u64 norm_stride_0, projection::u64 norm_stride_1, const element::Out<element::F32> &out,
+    projection::u64 norm_stride_0, projection::u64 norm_stride_1, const projection::u8 *up_scale_ptr,
+    projection::u64 up_scale_stride_0, const element::Out<element::F32> &out,
     projection::u64 out_stride_0, projection::u64 out_stride_1) {
     using u16 = projection::u16;
     using u32 = projection::u32;
@@ -99,21 +110,45 @@ __device__ __forceinline__ void mix_up_collapsed(
         if (!dep_ready) {
             seismic_dependency_wait();
             seismic_dependents_launch();
-            const u64 total_low = (u64)M * LR;
-            if (low_stride_1 == 1ull && low_stride_0 == LR && (reinterpret_cast<u64>(low_ptr) & 15ull) == 0ull &&
-                (total_low & 7ull) == 0ull) {
-                const u64 vecs = total_low / 8ull;
-                const uint4 *const src4 = reinterpret_cast<const uint4 *>(low_ptr);
-                uint4 *const dst4 = reinterpret_cast<uint4 *>(smem_low);
-                for (u64 i = threadIdx.x; i < vecs; i += blockDim.x)
-                    dst4[i] = src4[i];
+            if constexpr (SEISMIC_STATIC_RHT != 0) {
+                const u64 blocks = LR / 256ull;
+                const u64 total_blocks = (u64)M * blocks;
+                const element::Out<Act> dst = element::out_over_scratch<Act>(smem_low);
+                for (u64 mb = warp; mb < total_blocks; mb += S_WARPS) {
+                    const u32 m = (u32)(mb / blocks);
+                    const u64 blk = (mb % blocks) * 256ull;
+                    const u64 col = blk + (u64)lane * 8ull;
+                    float v[8];
+                    if (low_stride_1 == 1ull && ((reinterpret_cast<u64>(low_ptr) + (m * low_stride_0 + col) * Act::bytes) & 15ull) == 0ull) {
+                        element::span<Act, 8, false>(low_ptr, m * low_stride_0 + col, v);
+                    } else {
+#pragma unroll
+                        for (int j = 0; j < 8; ++j)
+                            v[j] = element::at<Act>(low_ptr, m * low_stride_0 + (col + (u64)j) * low_stride_1);
+                    }
+                    rht::fwht_256_warp_mode<SEISMIC_STATIC_RHT>(v, lane);
+                    float lo4[4] = {v[0], v[1], v[2], v[3]};
+                    float hi4[4] = {v[4], v[5], v[6], v[7]};
+                    dst.template put_span<4>((u64)m * LR + col, lo4);
+                    dst.template put_span<4>((u64)m * LR + col + 4ull, hi4);
+                }
             } else {
-                u16 *const dst16 = reinterpret_cast<u16 *>(smem_low);
-                for (u64 idx = threadIdx.x; idx < total_low; idx += blockDim.x) {
-                    const u32 m = (u32)(idx / LR);
-                    const u64 k = idx % LR;
-                    dst16[idx] = *reinterpret_cast<const u16 *>(low_ptr + (m * low_stride_0 + k * low_stride_1) *
-                                                                              Act::bytes);
+                const u64 total_low = (u64)M * LR;
+                if (low_stride_1 == 1ull && low_stride_0 == LR && (reinterpret_cast<u64>(low_ptr) & 15ull) == 0ull &&
+                    (total_low & 7ull) == 0ull) {
+                    const u64 vecs = total_low / 8ull;
+                    const uint4 *const src4 = reinterpret_cast<const uint4 *>(low_ptr);
+                    uint4 *const dst4 = reinterpret_cast<uint4 *>(smem_low);
+                    for (u64 i = threadIdx.x; i < vecs; i += blockDim.x)
+                        dst4[i] = src4[i];
+                } else {
+                    u16 *const dst16 = reinterpret_cast<u16 *>(smem_low);
+                    for (u64 idx = threadIdx.x; idx < total_low; idx += blockDim.x) {
+                        const u32 m = (u32)(idx / LR);
+                        const u64 k = idx % LR;
+                        dst16[idx] = *reinterpret_cast<const u16 *>(low_ptr + (m * low_stride_0 + k * low_stride_1) *
+                                                                                  Act::bytes);
+                    }
                 }
             }
             for (u32 idx = threadIdx.x; idx < M * S; idx += blockDim.x) {
@@ -139,7 +174,11 @@ __device__ __forceinline__ void mix_up_collapsed(
             nv0 = element::at<Norm>(norm_ptr, (u64)s * norm_stride_0 + col0 * norm_stride_1);
             nv1 = element::at<Norm>(norm_ptr, (u64)s * norm_stride_0 + col1 * norm_stride_1);
         }
+        const auto up_scale = projection::dense_scale_ref<(SEISMIC_DIM_US > 1)>(
+            up_scale_ptr, SEISMIC_DIM_US, up_scale_stride_0);
         const auto epi = [&](u32 m, u64 n, float v0, float) {
+            if constexpr (SEISMIC_DIM_US != 0)
+                v0 *= up_scale.at(n);
             const u32 local_col = (u32)(n - ((u64)s * H + h0));
             const float nv = local_col < 8u ? nv0 : nv1;
             const float xv = hidden_ptr[(u64)m * hidden_stride_0 + (u64)s * hidden_stride_1 +
@@ -177,6 +216,16 @@ __device__ __forceinline__ void mix_up_collapsed(
 }
 #endif
 
+#ifdef SEISMIC_FORMING_STREAM_MIX_UP_RHT_STAGE
+__global__ void stream_mix_up_rht_stage(SEISMIC_KERNEL_PARAMS) {
+    seismic_dependency_start();
+    seismic_dependents_launch();
+    const Pro raw{SEISMIC_PTR(SEISMIC_BUFFER_LOW), SEISMIC_LOW_STRIDE_0, projection::AllRows{}};
+    projection::form_row(projection::with_rht<SEISMIC_STATIC_RHT>(raw), blockIdx.x, SEISMIC_DIM_LR,
+                         SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_RHT_STAGED));
+}
+#endif
+
 #ifdef SEISMIC_FORMING_STREAM_MIX_UP_COLLAPSED
 __launch_bounds__((SEISMIC_DIM_S <= 4 ? SEISMIC_DIM_S : 4) * 32)
 __global__ void stream_mix_up_collapsed(SEISMIC_KERNEL_PARAMS) {
@@ -186,8 +235,8 @@ __global__ void stream_mix_up_collapsed(SEISMIC_KERNEL_PARAMS) {
                         SEISMIC_HIDDEN_STRIDE_1, SEISMIC_HIDDEN_STRIDE_2,
                         reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_INVERSE)), SEISMIC_INVERSE_STRIDE_0,
                         SEISMIC_INVERSE_STRIDE_1, SEISMIC_PTR(SEISMIC_BUFFER_NORM), SEISMIC_NORM_STRIDE_0,
-                        SEISMIC_NORM_STRIDE_1, SEISMIC_RESULT_0_OUT, SEISMIC_RESULT_0_STRIDE_0,
-                        SEISMIC_RESULT_0_STRIDE_1);
+                        SEISMIC_NORM_STRIDE_1, SEISMIC_PTR(SEISMIC_BUFFER_UP_SCALE), SEISMIC_UP_SCALE_STRIDE_0,
+                        SEISMIC_RESULT_0_OUT, SEISMIC_RESULT_0_STRIDE_0, SEISMIC_RESULT_0_STRIDE_1);
 }
 #endif
 
@@ -200,8 +249,8 @@ __global__ void stream_mix_up_collapsed16(SEISMIC_KERNEL_PARAMS) {
                         SEISMIC_HIDDEN_STRIDE_1, SEISMIC_HIDDEN_STRIDE_2,
                         reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_INVERSE)), SEISMIC_INVERSE_STRIDE_0,
                         SEISMIC_INVERSE_STRIDE_1, SEISMIC_PTR(SEISMIC_BUFFER_NORM), SEISMIC_NORM_STRIDE_0,
-                        SEISMIC_NORM_STRIDE_1, SEISMIC_RESULT_0_OUT, SEISMIC_RESULT_0_STRIDE_0,
-                        SEISMIC_RESULT_0_STRIDE_1);
+                        SEISMIC_NORM_STRIDE_1, SEISMIC_PTR(SEISMIC_BUFFER_UP_SCALE), SEISMIC_UP_SCALE_STRIDE_0,
+                        SEISMIC_RESULT_0_OUT, SEISMIC_RESULT_0_STRIDE_0, SEISMIC_RESULT_0_STRIDE_1);
 }
 #endif
 

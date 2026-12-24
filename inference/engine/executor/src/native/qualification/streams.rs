@@ -11,8 +11,9 @@ use crate::operators::streams::{
 };
 use magnitude_family_contracts::{NGramHash, Operator, SublayerIndex, WeightKind, WeightScope};
 use magnitude_kernels::{
-    ngram_add, ngram_gate, ngram_inject, ngram_rows, repeat_rows, stored_rows, stream_collapse, stream_join,
-    stream_mix_down, stream_mix_sinkhorn, stream_mix_up,
+    block_fwht_256, ngram_add, ngram_gate, ngram_inject, ngram_rows, project_rows, repeat_rows,
+    stored_rows, stream_collapse, stream_group_rms, stream_join, stream_mix_activate,
+    stream_mix_down, stream_mix_sinkhorn, stream_mix_up, stream_mix_up_collapse,
 };
 
 /// Values agree with an expectation within this relative error: an entry
@@ -493,38 +494,171 @@ fn qualify_stream_binding(
                 .slice_leading(0, 0)
                 .map_err(|error| qualification_dynamic("stream_mix_down", &label, error))?,
         };
-        let mixed = kernels
-            .down
-            .first()
-            .call(charges, stream_mix_down::Args {
-                hidden: &hidden,
-                norm: &norm,
-                down_weight: &down,
-                inject_weight: &inject,
-                epsilon: EPSILON,
-            })
-            .map_err(|error| qualification_dynamic("stream_mix_down", &label, error))?;
-        require_zero_result(&mixed.r0, "stream_mix_down", &label)?;
+        let (low_tensor, inject_tensor, inverse_tensor) = match &kernels.down {
+            MixDownKernel::Fused {
+                kernel: down_ranged,
+                rht_mode,
+            } => {
+                let down_kernel = down_ranged.first();
+                let down_scale = unit_scale(charges, down_kernel, "DS", "stream_mix_down", &label)?;
+                let inject_scale = unit_scale(charges, down_kernel, "IS", "stream_mix_down", &label)?;
+                let rht = semantic_zeros(charges, Element::i32(), &[0, *rht_mode], "stream_mix_down", &label)?;
+                let mixed = down_kernel
+                    .call(charges, stream_mix_down::Args {
+                        hidden: &hidden,
+                        norm: &norm,
+                        down_weight: &down,
+                        inject_weight: &inject,
+                        down_scale: &down_scale,
+                        inject_scale: &inject_scale,
+                        rht: &rht,
+                        epsilon: EPSILON,
+                    })
+                    .map_err(|error| qualification_dynamic("stream_mix_down", &label, error))?;
+                (mixed.r0, mixed.r1, mixed.r2)
+            }
+            MixDownKernel::Rotated {
+                basis,
+                rms,
+                rht,
+                down: down_ranged,
+                inject: inject_ranged,
+                activate,
+                ..
+            } => {
+                let grouped = rms
+                    .call(charges, stream_group_rms::Args {
+                        hidden: &hidden,
+                        norm: &norm,
+                        epsilon: EPSILON,
+                    })
+                    .map_err(|error| qualification_dynamic("stream_group_rms", &label, error))?;
+                let (seed, layer, role) = basis.dense_fwht_args();
+                let mut rotated = semantic_zeros(charges, site.down.activation, &[1, s * h], "block_fwht_256", &label)?;
+                rht.call(charges, block_fwht_256::Args {
+                    input: &grouped.r0,
+                    seed,
+                    layer,
+                    role,
+                    block_offset: 0,
+                    result: &mut rotated,
+                })
+                .map_err(|error| qualification_dynamic("block_fwht_256", &label, error))?;
+                let down_kernel = down_ranged.first();
+                let down_scale = unit_scale(charges, down_kernel, "WS", "project_rows", &label)?;
+                let down_bound = unit_scale(charges, down_kernel, "WB", "project_rows", &label)?;
+                let low_sum = down_kernel
+                    .call(charges, project_rows::Args {
+                        source: &rotated,
+                        weight: &down,
+                        weight_scale: &down_scale,
+                        weight_bound: &down_bound,
+                    })
+                    .map_err(|error| qualification_dynamic("project_rows", &label, error))?
+                    .value;
+                let inject_sum = match inject_ranged {
+                    Some(inj_ranged) => {
+                        let inj_kernel = inj_ranged.first();
+                        let inj_scale = unit_scale(charges, inj_kernel, "WS", "project_rows", &label)?;
+                        let inj_bound = unit_scale(charges, inj_kernel, "WB", "project_rows", &label)?;
+                        inj_kernel
+                            .call(charges, project_rows::Args {
+                                source: &rotated,
+                                weight: &inject,
+                                weight_scale: &inj_scale,
+                                weight_bound: &inj_bound,
+                            })
+                            .map_err(|error| qualification_dynamic("project_rows", &label, error))?
+                            .value
+                    }
+                    None => semantic_zeros(charges, Element::f32(), &[1, 0], "stream_mix_activate", &label)?,
+                };
+                let act = activate
+                    .call(charges, stream_mix_activate::Args {
+                        low_sum: &low_sum,
+                        inject_sum: &inject_sum,
+                        streams: s as f32,
+                    })
+                    .map_err(|error| qualification_dynamic("stream_mix_activate", &label, error))?;
+                (act.r0, act.r1, grouped.r1)
+            }
+        };
+        require_zero_result(&low_tensor, "stream_mix_down", &label)?;
         if site.down.injected() {
-            require_f32_near(&mixed.r1, &vec![1.0; s as usize], "stream_mix_down", &label)?;
+            require_f32_near(&inject_tensor, &vec![1.0; s as usize], "stream_mix_down", &label)?;
         }
-        require_f32_near(&mixed.r2, &inverses, "stream_mix_down", &label)?;
+        require_f32_near(&inverse_tensor, &inverses, "stream_mix_down", &label)?;
         if !up_pending {
             continue;
         }
         let up = semantic_zeros(charges, site.up.up, &[s * h, r], entry, &label)?;
-        let collapsed = kernels
-            .up
-            .first()
-            .call(charges, stream_mix_up::Args {
-                low: &mixed.r0,
-                up_weight: &up,
-                hidden: &hidden,
-                inverse: &mixed.r2,
-                norm: &norm,
-            })
-            .map_err(|error| qualification_dynamic("stream_mix_up", &label, error))?
-            .value;
+        let collapsed = match &kernels.up {
+            MixUpKernel::Fused {
+                kernel: up_ranged,
+                rht_mode,
+            } => {
+                let up_kernel = up_ranged.first();
+                let up_scale = unit_scale(charges, up_kernel, "US", "stream_mix_up", &label)?;
+                let rht = semantic_zeros(charges, Element::i32(), &[0, *rht_mode], "stream_mix_up", &label)?;
+                up_kernel
+                    .call(charges, stream_mix_up::Args {
+                        low: &low_tensor,
+                        up_weight: &up,
+                        hidden: &hidden,
+                        inverse: &inverse_tensor,
+                        norm: &norm,
+                        up_scale: &up_scale,
+                        rht: &rht,
+                    })
+                    .map_err(|error| qualification_dynamic("stream_mix_up", &label, error))?
+                    .value
+            }
+            MixUpKernel::Rotated {
+                basis,
+                rht,
+                up: up_ranged,
+                collapse,
+            } => {
+                let (seed, layer, role) = basis.dense_fwht_args();
+                let mut rotated_low = semantic_zeros(
+                    charges,
+                    site.up.activation,
+                    &[1, r],
+                    "block_fwht_256",
+                    &label,
+                )?;
+                rht.call(charges, block_fwht_256::Args {
+                    input: &low_tensor,
+                    seed,
+                    layer,
+                    role,
+                    block_offset: 0,
+                    result: &mut rotated_low,
+                })
+                .map_err(|error| qualification_dynamic("block_fwht_256", &label, error))?;
+                let up_kernel = up_ranged.first();
+                let up_scale = unit_scale(charges, up_kernel, "WS", "project_rows", &label)?;
+                let up_bound = unit_scale(charges, up_kernel, "WB", "project_rows", &label)?;
+                let gate_sum = up_kernel
+                    .call(charges, project_rows::Args {
+                        source: &rotated_low,
+                        weight: &up,
+                        weight_scale: &up_scale,
+                        weight_bound: &up_bound,
+                    })
+                    .map_err(|error| qualification_dynamic("project_rows", &label, error))?
+                    .value;
+                collapse
+                    .call(charges, stream_mix_up_collapse::Args {
+                        gate_sum: &gate_sum,
+                        hidden: &hidden,
+                        inverse: &inverse_tensor,
+                        norm: &norm,
+                    })
+                    .map_err(|error| qualification_dynamic("stream_mix_up_collapse", &label, error))?
+                    .value
+            }
+        };
         require_f32_near(
             &collapsed,
             &vec![0.5 * inverse; h as usize],

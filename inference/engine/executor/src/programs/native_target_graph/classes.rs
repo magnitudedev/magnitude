@@ -1109,7 +1109,11 @@ pub(super) fn block_carries(
         let Some(crate::FeedForwardProgramSlot::Routed(routed)) = slot.feed_forward() else {
             continue;
         };
-        if consumer == tail || slot.per_layer().is_some() || slot.ngram().is_some() {
+        if routed.input_basis
+            || consumer == tail
+            || slot.per_layer().is_some()
+            || slot.ngram().is_some()
+        {
             continue;
         }
         let paired = paired_block(&geometry.blocks[consumer]).map_err(|error| error.to_string())?;

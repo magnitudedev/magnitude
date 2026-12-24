@@ -16,14 +16,17 @@
 // operands, which the GEMV forms at M = 1 and the stage launch above.
 using Element = ELEMENT_OF(SEISMIC_ELEMENT_A);
 using Raw = projection::Plain<Element, projection::AllRows>;
-using Pro = projection::Operands<projection::OperandRecipe<packets::W0_OPERAND_RECIPE>::RECIPE, Raw>;
-using Scaling = projection::scaling<(SEISMIC_DIM_WS != 0)>;
+using BasePro = projection::Operands<projection::OperandRecipe<packets::W0_OPERAND_RECIPE>::RECIPE, Raw>;
+using Pro = projection::WithRht<SEISMIC_STATIC_RHT, BasePro>;
+using Scaling = projection::scaling<(SEISMIC_DIM_WS != 0), (SEISMIC_DIM_WS > 1), false>;
 using Epi = Scaling::type<projection::Logits>;
 
 // The logits of feature row 0 at `out`: scaled, then softcapped.
 #define READOUT_LOGITS(out)                                                                                    \
     Scaling::wrap(projection::Logits{(out), SEISMIC_RESULT_0_STRIDE_0, __uint_as_float((unsigned)SEISMIC_PARAM_SOFTCAP)}, \
-                  projection::scale_factor(SEISMIC_PTR(SEISMIC_BUFFER_WEIGHT_SCALE), SEISMIC_DIM_WS, 0, 0), 1.0f)
+                  projection::dense_scale_ref<(SEISMIC_DIM_WS > 1)>(                                            \
+                      SEISMIC_PTR(SEISMIC_BUFFER_WEIGHT_SCALE), SEISMIC_DIM_WS, SEISMIC_WEIGHT_SCALE_STRIDE_0), \
+                  projection::ScaleRef<false>{1.0f})
 
 #define PROJECTION_M SEISMIC_DIM_O
 #define PROJECTION_K SEISMIC_DIM_D
@@ -33,14 +36,49 @@ using Epi = Scaling::type<projection::Logits>;
 #define PROJECTION_WB projection::NoWeight
 #define PROJECTION_WEIGHT_TYPES projection::op::Types<packets::W0>
 #define PROJECTION_INT8 PACKETS_FORM_INT8(KERNEL_W0)
-#define PROJECTION_ROWS(g) Pro{Raw{SEISMIC_PTR(SEISMIC_BUFFER_FEATURES), SEISMIC_FEATURES_STRIDE_0, projection::AllRows{}}}
+#define PROJECTION_ROWS(g)                                                                                      \
+    projection::with_rht<SEISMIC_STATIC_RHT>(                                                                   \
+        BasePro{Raw{SEISMIC_PTR(SEISMIC_BUFFER_FEATURES), SEISMIC_FEATURES_STRIDE_0, projection::AllRows{}}})
 #define PROJECTION_PLACE(g) SEISMIC_PTR(SEISMIC_BUFFER_FEATURES)
 #define PROJECTION_PLACE_STRIDE SEISMIC_FEATURES_STRIDE_0
+#if SEISMIC_STATIC_RHT != 0 && defined(SEISMIC_BUFFER_SCRATCH_RHT_STAGED)
+#if defined(SEISMIC_FORMING_READOUT_PROJECT_ROWS_GEMV) || defined(SEISMIC_FORMING_READOUT_PROJECT_ROWS_GEMV16)
+#define PROJECTION_STAGING SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_RHT_STAGED)
+#elif defined(SEISMIC_FORMING_READOUT_PROJECT_ROWS_GEMM) || defined(SEISMIC_FORMING_READOUT_PROJECT_ROWS_GEMM_SMALL)
+#ifdef SEISMIC_BUFFER_SCRATCH_STAGED
+#define PROJECTION_STAGING                                                                                      \
+    (PROJECTION_S8 ? SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_STAGED) : SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_RHT_STAGED))
+#else
+#define PROJECTION_STAGING SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_RHT_STAGED)
+#endif
+#elif defined(SEISMIC_BUFFER_SCRATCH_STAGED)
 #define PROJECTION_STAGING SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_STAGED)
+#else
+#define PROJECTION_STAGING nullptr
+#endif
+#elif defined(SEISMIC_BUFFER_SCRATCH_STAGED)
+#define PROJECTION_STAGING SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_STAGED)
+#else
+#define PROJECTION_STAGING nullptr
+#endif
 #define PROJECTION_GROUPS SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_GROUPS)
 #define PROJECTION_PARTIALS(g, parts) reinterpret_cast<float *>(SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PARTIALS))
 #define PROJECTION_WEIGHTS(g) KERNEL_W0_AT(SEISMIC_PTR(SEISMIC_BUFFER_WEIGHT)), projection::NoWeight{}
 #define PROJECTION_EPILOGUE(g) READOUT_LOGITS(SEISMIC_RESULT_0_OUT)
+
+#ifdef SEISMIC_FORMING_READOUT_PROJECT_ROWS_RHT_STAGE
+template <unsigned INT8, unsigned OPERAND>
+__global__ void readout_project_rows_rht_stage(SEISMIC_KERNEL_PARAMS) {
+    if (SEISMIC_DIM_I == 0 && PROJECTION_M > projection::GEMV_ROWS) {
+        using Storage = typename projection::op::OperandsOf<OPERAND, PROJECTION_WEIGHT_TYPES>::type::Storage;
+        projection::form_row<Storage>(
+            PROJECTION_ROWS(0u), blockIdx.x, PROJECTION_K, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_RHT_STAGED));
+    } else {
+        projection::form_row(PROJECTION_ROWS(0u), blockIdx.x, PROJECTION_K,
+                             SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_RHT_STAGED));
+    }
+}
+#endif
 
 #ifdef SEISMIC_FORMING_READOUT_PROJECT_ROWS_STAGE
 template <unsigned INT8, unsigned K64, unsigned OPERAND>
@@ -88,8 +126,7 @@ __global__ void readout_project_rows_finalize(SEISMIC_KERNEL_PARAMS) {
 #ifdef SEISMIC_FORMING_READOUT_PROJECT_ROWS_GATHER_STAGE
 __global__ void readout_project_rows_gather_stage(SEISMIC_KERNEL_PARAMS) {
     projection::form_gemv_row(
-        Pro{Raw{SEISMIC_PTR(SEISMIC_BUFFER_FEATURES), SEISMIC_FEATURES_STRIDE_0, projection::AllRows{}}},
-        blockIdx.x, SEISMIC_DIM_D, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_GATHER_OPERANDS));
+        PROJECTION_ROWS(0u), blockIdx.x, SEISMIC_DIM_D, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_GATHER_OPERANDS));
 }
 #endif
 
@@ -97,15 +134,20 @@ __global__ void readout_project_rows_gather_stage(SEISMIC_KERNEL_PARAMS) {
 // A selection's logit, or -inf for a selection past the vocabulary (which
 // the GEMV read as row 0).
 struct SelectedLogits {
-    Epi logits;
+    projection::Logits logits;
+    projection::ScaleRef<(SEISMIC_DIM_WS > 1)> scale;
     const int *selected;
     projection::u64 stride;
     element::Out<element::F32> out;
     __device__ __forceinline__ void operator()(unsigned m, projection::u64 n, float first, float second) const {
-        if ((projection::u64)(long long)selected[n * stride] < SEISMIC_DIM_V)
+        const projection::u64 token = (projection::u64)(long long)selected[n * stride];
+        if (token < SEISMIC_DIM_V) {
+            if constexpr (SEISMIC_DIM_WS != 0)
+                first *= scale.at(token);
             logits(m, n, first, second);
-        else
+        } else {
             out.put(n, __int_as_float(0xff800000));
+        }
     }
 };
 
@@ -120,15 +162,28 @@ __launch_bounds__(routed::DECODE_THREADS) __global__ void readout_project_rows_g
     const projection::u64 m = blockIdx.y / SEISMIC_DIM_I, choice = blockIdx.y % SEISMIC_DIM_I;
     // Block-collective: before any warp leaves.
     constexpr bool USE_SHARED_ROW = projection::shared_row_fits<SEISMIC_DIM_D, packets::W0>();
+    const projection::u8 *gather_staged = nullptr;
+#ifdef SEISMIC_BUFFER_SCRATCH_RHT_STAGED
+    if constexpr (SEISMIC_STATIC_RHT != 0)
+        gather_staged = SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_RHT_STAGED) + m * SEISMIC_DIM_D * 2;
+#endif
+#ifdef SEISMIC_BUFFER_SCRATCH_GATHER_OPERANDS
+    if constexpr (SEISMIC_STATIC_RHT == 0 && Pro::STAGED)
+        gather_staged = SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_GATHER_OPERANDS) + m * SEISMIC_DIM_D * 2;
+#endif
     const auto pro = projection::one_row_source<USE_SHARED_ROW>(
-        Pro{Raw{SEISMIC_PTR(SEISMIC_BUFFER_FEATURES) + m * SEISMIC_FEATURES_STRIDE_0 * Element::bytes,
-                SEISMIC_FEATURES_STRIDE_0, projection::AllRows{}}},
-        SEISMIC_DIM_D,
-        Pro::STAGED ? SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_GATHER_OPERANDS) + m * SEISMIC_DIM_D * 2 : nullptr);
+        projection::with_rht<SEISMIC_STATIC_RHT>(BasePro{
+            Raw{SEISMIC_PTR(SEISMIC_BUFFER_FEATURES) + m * SEISMIC_FEATURES_STRIDE_0 * Element::bytes,
+                SEISMIC_FEATURES_STRIDE_0, projection::AllRows{}}}),
+        SEISMIC_DIM_D, gather_staged);
     const int *selected = reinterpret_cast<const int *>(SEISMIC_PTR(SEISMIC_BUFFER_TOKEN_ROWS)) +
                           m * SEISMIC_TOKEN_ROWS_STRIDE_0 + choice * SEISMIC_TOKEN_ROWS_STRIDE_1;
     const element::Out<element::F32> row = SEISMIC_RESULT_0_OUT.offset(m * SEISMIC_RESULT_0_STRIDE_0);
-    const SelectedLogits epi{READOUT_LOGITS(row), selected, SEISMIC_TOKEN_ROWS_STRIDE_2, row};
+    const SelectedLogits epi{
+        projection::Logits{row, SEISMIC_RESULT_0_STRIDE_0, __uint_as_float((unsigned)SEISMIC_PARAM_SOFTCAP)},
+        projection::dense_scale_ref<(SEISMIC_DIM_WS > 1)>(
+            SEISMIC_PTR(SEISMIC_BUFFER_WEIGHT_SCALE), SEISMIC_DIM_WS, SEISMIC_WEIGHT_SCALE_STRIDE_0),
+        selected, SEISMIC_TOKEN_ROWS_STRIDE_2, row};
     const projection::Gathered<packets::W0> weight{KERNEL_W0_AT(SEISMIC_PTR(SEISMIC_BUFFER_WEIGHT)), selected,
                                                    SEISMIC_TOKEN_ROWS_STRIDE_2, SEISMIC_DIM_S, SEISMIC_DIM_V};
     projection::gemv_segment<Shape>(shared, pro, 1u, SEISMIC_DIM_D / 64, Shape::tile_group(), SEISMIC_DIM_S, weight,

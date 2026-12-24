@@ -376,6 +376,7 @@ fn vulkan_table(info: &RepresentationInfo) -> u32 {
     };
     let words = match weight.axes.coding.codes() {
         ValueCodes::Grid(grid) => grid.grid.points.words(),
+        ValueCodes::Trellis(trellis) => trellis.grid.points.words(),
         ValueCodes::Fields(CodeInterpretation::Table(codebook)) => codebook.values.len(),
         ValueCodes::Fields(_) | ValueCodes::E4m3 => 0,
     };
@@ -399,7 +400,10 @@ fn cuda_forms(rows: &registry::PackedRowLayout, weight: &Weight, operands: Opera
         // codes of a row are one entry: `GridPlanes::s8_half`), every other
         // weight's in slot order; a launch's int8 weights that share rows
         // share one order (`dense.seismic`, `routed.seismic`).
-        u32::from(matches!(weight.axes.coding.codes(), ValueCodes::Grid(_))),
+        u32::from(matches!(
+            weight.axes.coding.codes(),
+            ValueCodes::Grid(_) | ValueCodes::Trellis(_)
+        )),
     ]
 }
 
@@ -437,8 +441,8 @@ fn cuda_gemm_fold(axes: &registry::DecodeAxes) -> bool {
                 && axes.low != 8
                 && !exact_in_half_operand(axes, &profile)
         }
-        // Floating codes are no operand integers of 8 bits.
-        ValueMap::Float => false,
+        // Floating codes are no operand integers of 8 bits; trellis has group 256.
+        ValueMap::Float | ValueMap::Trellis => false,
     };
     admitted && chosen
 }
@@ -633,6 +637,14 @@ fn metal_packing(weight: &Weight, operands: OperandRecipe) -> Option<MetalPackin
     let profile = weight.axes.profile();
     let lanes = producers::lanes(METAL_PACK, weight)?;
     let (bits, offset) = lane_entries(profile.codes)?;
+    // 7-bit signed values (`centre = 64`, e.g. `el4p3` `[-56, +56]`) leave only
+    // ~4.9-bit activations in 16-bit packed sums without residue bits; promote
+    // them to the 8-bit byte residue layout when the producer supports it.
+    let (bits, offset) = if bits == 7 && lanes.enter_at(128, true) {
+        (8, 128)
+    } else {
+        (bits, offset)
+    };
     let folds = runs(profile.local.group, METAL_PACKET);
     let entries = (bits < 8 || folds == 1) && lanes.enter_at(offset, bits == 8);
     let centre = 1u32 << (bits - 1);
@@ -877,6 +889,7 @@ mod tests {
             };
             let words = match weight.axes.coding.codes() {
                 ValueCodes::Grid(grid) => grid.grid.points.words(),
+                ValueCodes::Trellis(trellis) => trellis.grid.points.words(),
                 ValueCodes::Fields(CodeInterpretation::Table(codebook)) => codebook.values.len(),
                 ValueCodes::Fields(_) | ValueCodes::E4m3 => 0,
             };
@@ -891,7 +904,10 @@ mod tests {
                 u32::from(rows.records()),
                 u32::from(local.is_some()),
                 u32::from(local == Some(true)),
-                u32::from(matches!(weight.axes.coding.codes(), ValueCodes::Grid(_))),
+                u32::from(matches!(
+            weight.axes.coding.codes(),
+            ValueCodes::Grid(_) | ValueCodes::Trellis(_)
+        )),
                 cuda_int8_shared(rows, &weight.axes, operands),
             ]
         }
@@ -911,6 +927,8 @@ mod tests {
                 match plane.content {
                     registry::RowPlaneContent::Codes { .. }
                     | registry::RowPlaneContent::Grids { .. }
+                    | registry::RowPlaneContent::Trellis { .. }
+                    | registry::RowPlaneContent::TrellisResidual { .. }
                     | registry::RowPlaneContent::GridHigh { .. } => codes += per(plane, 64),
                     registry::RowPlaneContent::Groups { .. }
                     | registry::RowPlaneContent::TileFactors { .. } => words += per(plane, 256).div_ceil(4),
@@ -944,7 +962,7 @@ mod tests {
                 ValueMap::Linear | ValueMap::Table => {
                     matches!(profile.local.scale, LocalScale::Stored(_)) && axes.low != 8 && !exact_half
                 }
-                ValueMap::Float => false,
+                ValueMap::Float | ValueMap::Trellis => false,
             };
             admitted && chosen
         }
@@ -1029,6 +1047,11 @@ mod tests {
                 let reach = u32::try_from((-profile.codes.least).max(profile.codes.greatest + 1)).ok()?;
                 let centre = reach.next_power_of_two();
                 (centre.trailing_zeros() + 1, centre)
+            };
+            let (bits, offset) = if bits == 7 && lanes.enter_at(128, true) {
+                (8, 128)
+            } else {
+                (bits, offset)
             };
             let folds = metal_packet_groups(&profile);
             let entries = (bits < 8 || folds == 1) && lanes.enter_at(offset, bits == 8);

@@ -13,6 +13,19 @@
 #define KERNEL_W1 SEISMIC_GATE_WEIGHT
 #define KERNEL_W2 SEISMIC_ALPHA_WEIGHT
 #define KERNEL_W3 SEISMIC_BETA_WEIGHT
+#define PROJECTION_SEGMENT_RHT(s)                                                       \
+    ((uint(SEISMIC_STATIC_RHT) != 0u && (((uint(SEISMIC_STATIC_RHT_MASK) >> (s)) & 1u) != 0u)) \
+        ? uint(SEISMIC_STATIC_RHT)                                                      \
+        : 0u)
+#ifdef SEISMIC_BUFFER_SCRATCH_UNROTATED
+#define UNROTATED_PARAM device uchar *unrotated [[buffer(SEISMIC_BUFFER_SCRATCH_UNROTATED)]],
+#define UNROTATED_IN_DEF                                                                \
+    const projection::Plain<activation_element, projection::AllRows> in_unrotated{unrotated, k, 1, k, {}};
+#define PROJECTION_SEGMENT_IN(s) (PROJECTION_SEGMENT_RHT(s) != 0u ? in : in_unrotated)
+#else
+#define UNROTATED_PARAM
+#define UNROTATED_IN_DEF
+#endif
 #include "lib/projection/projection.h"
 #include "lib/projection/operator.h"
 #include "lib/recurrent/versions.h"
@@ -87,6 +100,7 @@ struct ConvolvedChannel {
     ulong convolved0, convolved1;
     device const float *convolution;
     threadgroup const ConvolvedRow *rows;
+    projection::ScaleRef<(SEISMIC_DIM_QS > 1)> scale;
     constant ulong *seismic_words;
 
     // Channel n of row m, given `value(j)`, row j's projection value of
@@ -127,6 +141,8 @@ struct ConvolvedChannel {
     // The GEMV classes' store: the projection value alone (the pass after
     // the projection convolves).
     void store(uint m, uint n, float value) const {
+        if constexpr (SEISMIC_DIM_QS != 0)
+            value *= scale.at(n);
         projection.put(ulong(m) * projection0 + ulong(n) * projection1, value);
     }
 
@@ -134,8 +150,9 @@ struct ConvolvedChannel {
     // channel from every row's sum of it.
     template <uint N>
     void store_column(uint m, uint n, thread const float (&sums)[N]) const {
-        projection.put(ulong(m) * projection0 + ulong(n) * projection1, row_sum(sums, m));
-        convolve(m, n, [&](ulong j) { return activation_element::round(row_sum(sums, j)); });
+        const float factor = (SEISMIC_DIM_QS != 0) ? scale.at(n) : 1.0f;
+        projection.put(ulong(m) * projection0 + ulong(n) * projection1, row_sum(sums, m) * factor);
+        convolve(m, n, [&](ulong j) { return activation_element::round(row_sum(sums, j) * factor); });
     }
 
     // The GEMV classes' pass after their projection of channels first ..
@@ -167,7 +184,10 @@ struct ConvolvedChannel {
     SEISMIC_OUT_WINDOW_PARAM(window),                                                   \
     SEISMIC_RESULT_0_PARAM(result_cells),                                               \
     device uchar *normalized [[buffer(SEISMIC_BUFFER_SCRATCH_NORMALIZED)]],             \
+    UNROTATED_PARAM                                                                     \
     SEISMIC_RESULT_1_PARAM(convolved_cells),                                            \
+    device const float *qkv_scale [[buffer(SEISMIC_BUFFER_QKV_SCALE)]],                 \
+    device const float *gate_scale [[buffer(SEISMIC_BUFFER_GATE_SCALE)]],               \
     constant ulong *seismic_words [[buffer(SEISMIC_BUFFER_WORDS)]]
 
 #define PROJECTION_N0 ((2 * SEISMIC_DIM_NK + SEISMIC_DIM_NV) * SEISMIC_DIM_W)
@@ -186,6 +206,7 @@ struct ConvolvedChannel {
     const uint m = uint(SEISMIC_DIM_M), k = uint(SEISMIC_DIM_H);                        \
     RECURRENT_PROJECT_RAW;                                                              \
     const projection::Plain<activation_element, projection::AllRows> in{normalized, k, 1, k, {}}; \
+    UNROTATED_IN_DEF                                                                    \
     threadgroup ConvolvedRow slot_rows[16];                                             \
     projection::Weights<packets::W0> w0{{qkv_weight, KERNEL_W0_LAYOUT(k), k}};          \
     projection::Weights<packets::W1> w1{{gate_weight, KERNEL_W1_LAYOUT(k), k}};         \
@@ -194,9 +215,15 @@ struct ConvolvedChannel {
     ConvolvedChannel out0{element::Out<activation_element>(result_cells), SEISMIC_RESULT_0_STRIDE_0, \
         SEISMIC_RESULT_0_STRIDE_1, element::Out<element::F32>(convolved_cells),         \
         SEISMIC_RESULT_1_STRIDE_0, SEISMIC_RESULT_1_STRIDE_1, convolution, slot_rows,   \
+        projection::dense_scale_ref<(SEISMIC_DIM_QS > 1)>(qkv_scale, SEISMIC_DIM_QS,    \
+            SEISMIC_QKV_SCALE_STRIDE_0),                                                \
         seismic_words};                                                                 \
-    projection::Store<activation_element> out1{element::Out<activation_element>(result_cells), SEISMIC_RESULT_0_STRIDE_0, SEISMIC_RESULT_0_STRIDE_1, \
-        PROJECTION_FIRST_1};                                                            \
+    const auto out1 = projection::scaling<(SEISMIC_DIM_ZS != 0), (SEISMIC_DIM_ZS > 1), false>::wrap( \
+        projection::Store<activation_element>{element::Out<activation_element>(result_cells), SEISMIC_RESULT_0_STRIDE_0, \
+            SEISMIC_RESULT_0_STRIDE_1, PROJECTION_FIRST_1},                             \
+        projection::dense_scale_ref<(SEISMIC_DIM_ZS > 1)>(gate_scale, SEISMIC_DIM_ZS,   \
+            SEISMIC_GATE_SCALE_STRIDE_0),                                               \
+        projection::ScaleRef<false>{1.0f});                                             \
     projection::Store<activation_element> out2{element::Out<activation_element>(result_cells), SEISMIC_RESULT_0_STRIDE_0, SEISMIC_RESULT_0_STRIDE_1, \
         PROJECTION_FIRST_2};                                                            \
     projection::Store<activation_element> out3{element::Out<activation_element>(result_cells), SEISMIC_RESULT_0_STRIDE_0, SEISMIC_RESULT_0_STRIDE_1, \
@@ -247,7 +274,13 @@ kernel void gated_delta_project_convolved_normalize(PROJECTION_ARGUMENTS,
     PROJECTION_NORMALIZE_SHARED(norms);
     const uint k = uint(SEISMIC_DIM_H);
     RECURRENT_PROJECT_RAW;
-    Operands::normalize<256>(raw, item, normalized, k, norms, thread_index);
+#if SEISMIC_STATIC_RHT != 0 && SEISMIC_STATIC_RHT_MASK < 15
+    projection::device_normalize_dual<256, uint(SEISMIC_STATIC_RHT)>(
+        raw, item, normalized, unrotated, k, norms, thread_index);
+#else
+    Operands::normalize<256>(projection::with_rht<uint(SEISMIC_STATIC_RHT)>(raw), item, normalized, k, norms,
+        thread_index);
+#endif
 }
 #endif
 

@@ -8,8 +8,9 @@
 
 
 using Raw = projection::Input<ELEMENT_OF(SEISMIC_NORM), projection::SelectedRows, SEISMIC_DIM_NM, SEISMIC_DIM_PT>;
-using Pro = projection::Operands<projection::OperandRecipe<packets::W0_OPERAND_RECIPE>::RECIPE, Raw>;
-using Scaling = projection::scaling<(SEISMIC_DIM_WS != 0)>;
+using BasePro = projection::Operands<projection::OperandRecipe<packets::W0_OPERAND_RECIPE>::RECIPE, Raw>;
+using Pro = projection::WithRht<SEISMIC_STATIC_RHT, BasePro>;
+using Scaling = projection::scaling<(SEISMIC_DIM_WS != 0), (SEISMIC_DIM_WS > 1), false>;
 
 #define PROJECTION_M SEISMIC_DIM_O
 #define PROJECTION_K SEISMIC_DIM_D
@@ -20,13 +21,13 @@ using Scaling = projection::scaling<(SEISMIC_DIM_WS != 0)>;
 #define PROJECTION_WEIGHT_TYPES projection::op::Types<packets::W0>
 #define PROJECTION_INT8 PACKETS_FORM_INT8(KERNEL_W0)
 #define PROJECTION_ROWS(g)                                                                                        \
-    Pro {                                                                                                         \
+    projection::with_rht<SEISMIC_STATIC_RHT>(BasePro {                                                            \
         Raw {                                                                                                     \
             reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_HIDDEN)), SEISMIC_HIDDEN_STRIDE_0,          \
                 SEISMIC_PTR(SEISMIC_BUFFER_NORM), __uint_as_float((unsigned)SEISMIC_PARAM_EPSILON), SEISMIC_DIM_D, \
                 projection::SelectedRows{reinterpret_cast<const int *>(SEISMIC_PTR(SEISMIC_BUFFER_OUT_ROWS))}     \
         }                                                                                                         \
-    }
+    })
 #define PROJECTION_PLACE(g) SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_STAGED)
 #define PROJECTION_PLACE_STRIDE SEISMIC_DIM_D
 #define PROJECTION_STAGING SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_STAGED)
@@ -36,7 +37,9 @@ using Scaling = projection::scaling<(SEISMIC_DIM_WS != 0)>;
 #define PROJECTION_EPILOGUE(g)                                                                                \
     Scaling::wrap(projection::Logits{SEISMIC_RESULT_0_OUT, SEISMIC_RESULT_0_STRIDE_0,              \
                                      __uint_as_float((unsigned)SEISMIC_PARAM_SOFTCAP)},                           \
-                  projection::scale_factor(SEISMIC_PTR(SEISMIC_BUFFER_WEIGHT_SCALE), SEISMIC_DIM_WS, 0, 0), 1.0f)
+                  projection::dense_scale_ref<(SEISMIC_DIM_WS > 1)>(                                              \
+                      SEISMIC_PTR(SEISMIC_BUFFER_WEIGHT_SCALE), SEISMIC_DIM_WS, SEISMIC_WEIGHT_SCALE_STRIDE_0),   \
+                  projection::ScaleRef<false>{1.0f})
 
 #ifdef SEISMIC_FORMING_READOUT_HEAD_ROWS_STAGE
 template <unsigned INT8, unsigned K64, unsigned OPERAND>

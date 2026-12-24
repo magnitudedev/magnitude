@@ -395,6 +395,9 @@ fn lattice(encoding: &PlaneEncoding) -> Lattice {
         PlaneEncoding::Grid(grid) => {
             Lattice::Codes(CodeLevels::of(grid.codes().into_iter().map(f64::from)))
         }
+        PlaneEncoding::Trellis(trellis) => {
+            Lattice::Codes(CodeLevels::of(trellis.codes().into_iter().map(f64::from)))
+        }
         // A signed local code's value is its scale code, either sign.
         PlaneEncoding::SignedLocal {
             scale_bits,
@@ -432,10 +435,15 @@ fn packed(
     let planes = recipe
         .planes()
         .iter()
+        .filter(|plane| plane.field != PlaneField::TrellisInit)
         .map(|plane| Plane {
             field: plane.field,
             group: plane.group,
-            fields: plane.fields,
+            fields: if matches!(plane.encoding, PlaneEncoding::Trellis(_)) {
+                1
+            } else {
+                plane.fields
+            },
             lattice: lattice(&plane.encoding),
         })
         .collect();
@@ -533,6 +541,15 @@ impl registry::DecodeDomain for DecodeTerms<'_> {
         _: &'static registry::GridCodes,
     ) -> Result<Term, Self::Error> {
         Ok(raw.clone())
+    }
+
+    fn interpret_trellis_code(
+        &mut self,
+        words_plane: &registry::PlaneSchema,
+        _: &registry::PlaneSchema,
+        _: &'static registry::TrellisCodes,
+    ) -> Result<Term, Self::Error> {
+        self.read_plane_field(words_plane, 0)
     }
 
     fn decode_float_code(

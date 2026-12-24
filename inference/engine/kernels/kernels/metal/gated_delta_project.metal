@@ -9,6 +9,23 @@
 #define KERNEL_W1 SEISMIC_GATE_WEIGHT
 #define KERNEL_W2 SEISMIC_ALPHA_WEIGHT
 #define KERNEL_W3 SEISMIC_BETA_WEIGHT
+#define PROJECTION_SEGMENT_RHT(s)                                                       \
+    ((uint(SEISMIC_STATIC_RHT) != 0u && (((uint(SEISMIC_STATIC_RHT_MASK) >> (s)) & 1u) != 0u)) \
+        ? uint(SEISMIC_STATIC_RHT)                                                      \
+        : 0u)
+#if SEISMIC_STATIC_RHT != 0 && SEISMIC_STATIC_RHT_MASK < 15
+#define PROJECTION_MIXED_RHT 1
+#endif
+#ifdef SEISMIC_BUFFER_SCRATCH_UNROTATED
+#define UNROTATED_PARAM device uchar *unrotated [[buffer(SEISMIC_BUFFER_SCRATCH_UNROTATED)]],
+#define UNROTATED_IN_DEF                                                                \
+    const projection::Plain<activation_element, projection::AllRows> in_unrotated{unrotated, k, 1, k, {}};
+#define PROJECTION_SEGMENT_IN(s) (PROJECTION_SEGMENT_RHT(s) != 0u ? in : in_unrotated)
+#define PROJECTION_SEGMENT_FRAGMENTS(s) (PROJECTION_SEGMENT_RHT(s) != 0u ? normalized : unrotated)
+#else
+#define UNROTATED_PARAM
+#define UNROTATED_IN_DEF
+#endif
 #include "lib/projection/projection.h"
 #include "lib/projection/packing.h"
 #include "lib/projection/operator.h"
@@ -33,11 +50,14 @@ typedef projection::operands<OPERAND_RECIPE> Operands;
     device const uchar *beta_weight [[buffer(SEISMIC_BUFFER_BETA_WEIGHT)]],             \
     SEISMIC_RESULT_0_PARAM(result_cells),                                               \
     device uchar *normalized [[buffer(SEISMIC_BUFFER_SCRATCH_NORMALIZED)]],             \
+    UNROTATED_PARAM                                                                     \
     device float *operand [[buffer(SEISMIC_BUFFER_SCRATCH_OPERAND)]],                   \
     device half *operand_factors [[buffer(SEISMIC_BUFFER_SCRATCH_OPERAND_FACTORS)]],    \
     device half *factors [[buffer(SEISMIC_BUFFER_SCRATCH_FACTORS)]],                    \
     device float *operand_scales [[buffer(SEISMIC_BUFFER_SCRATCH_OPERAND_SCALES)]],     \
     device float *scales [[buffer(SEISMIC_BUFFER_SCRATCH_SCALES)]],                     \
+    device const float *qkv_scale [[buffer(SEISMIC_BUFFER_QKV_SCALE)]],                 \
+    device const float *gate_scale [[buffer(SEISMIC_BUFFER_GATE_SCALE)]],               \
     device const float *qkv_bound [[buffer(SEISMIC_BUFFER_QKV_BOUND)]],                 \
     device const float *gate_bound [[buffer(SEISMIC_BUFFER_GATE_BOUND)]],               \
     constant ulong *seismic_words [[buffer(SEISMIC_BUFFER_WORDS)]]
@@ -56,14 +76,23 @@ typedef projection::operands<OPERAND_RECIPE> Operands;
         raw{hidden, SEISMIC_HIDDEN_STRIDE_0, SEISMIC_HIDDEN_STRIDE_1, input_norm,        \
         SEISMIC_INPUT_NORM_STRIDE_0, as_type<float>(uint(SEISMIC_PARAM_EPSILON)), k, {}}; \
     const projection::Plain<activation_element, projection::AllRows> in{normalized, k, 1, k, {}}; \
+    UNROTATED_IN_DEF                                                                    \
     projection::Weights<packets::W0> w0{{qkv_weight, KERNEL_W0_LAYOUT(k), k}};          \
     projection::Weights<packets::W1> w1{{gate_weight, KERNEL_W1_LAYOUT(k), k}};         \
     projection::Weights<packets::W2> w2{{alpha_weight, KERNEL_W2_LAYOUT(k), k}};        \
     projection::Weights<packets::W3> w3{{beta_weight, KERNEL_W3_LAYOUT(k), k}};         \
-    projection::Store<activation_element> out0{element::Out<activation_element>(result_cells), SEISMIC_RESULT_0_STRIDE_0, SEISMIC_RESULT_0_STRIDE_1, \
-        PROJECTION_FIRST_0};                                                            \
-    projection::Store<activation_element> out1{element::Out<activation_element>(result_cells), SEISMIC_RESULT_0_STRIDE_0, SEISMIC_RESULT_0_STRIDE_1, \
-        PROJECTION_FIRST_1};                                                            \
+    const auto out0 = projection::scaling<(SEISMIC_DIM_QS != 0), (SEISMIC_DIM_QS > 1), false>::wrap( \
+        projection::Store<activation_element>{element::Out<activation_element>(result_cells), SEISMIC_RESULT_0_STRIDE_0, \
+            SEISMIC_RESULT_0_STRIDE_1, PROJECTION_FIRST_0},                             \
+        projection::dense_scale_ref<(SEISMIC_DIM_QS > 1)>(qkv_scale, SEISMIC_DIM_QS,    \
+            SEISMIC_QKV_SCALE_STRIDE_0),                                                \
+        projection::ScaleRef<false>{1.0f});                                             \
+    const auto out1 = projection::scaling<(SEISMIC_DIM_ZS != 0), (SEISMIC_DIM_ZS > 1), false>::wrap( \
+        projection::Store<activation_element>{element::Out<activation_element>(result_cells), SEISMIC_RESULT_0_STRIDE_0, \
+            SEISMIC_RESULT_0_STRIDE_1, PROJECTION_FIRST_1},                             \
+        projection::dense_scale_ref<(SEISMIC_DIM_ZS > 1)>(gate_scale, SEISMIC_DIM_ZS,   \
+            SEISMIC_GATE_SCALE_STRIDE_0),                                               \
+        projection::ScaleRef<false>{1.0f});                                             \
     projection::Store<activation_element> out2{element::Out<activation_element>(result_cells), SEISMIC_RESULT_0_STRIDE_0, SEISMIC_RESULT_0_STRIDE_1, \
         PROJECTION_FIRST_2};                                                            \
     projection::Store<activation_element> out3{element::Out<activation_element>(result_cells), SEISMIC_RESULT_0_STRIDE_0, SEISMIC_RESULT_0_STRIDE_1, \
@@ -93,7 +122,13 @@ kernel void gated_delta_project_stage(PROJECTION_ARGUMENTS,
     uint thread_index [[thread_index_in_threadgroup]]) {
     PROJECTION_NORMALIZE_SHARED(norms);
     PROJECTION_OPERANDS;
-    Operands::normalize<256>(raw, item, normalized, k, norms, thread_index);
+#if SEISMIC_STATIC_RHT != 0 && SEISMIC_STATIC_RHT_MASK < 15
+    projection::device_normalize_dual<256, uint(SEISMIC_STATIC_RHT)>(
+        raw, item, normalized, unrotated, k, norms, thread_index);
+#else
+    Operands::normalize<256>(projection::with_rht<uint(SEISMIC_STATIC_RHT)>(raw), item, normalized, k, norms,
+        thread_index);
+#endif
 }
 #endif
 #ifdef SEISMIC_FORMING_GATED_DELTA_PROJECT_STAGE_TALL
@@ -102,7 +137,13 @@ kernel void gated_delta_project_stage_tall(PROJECTION_ARGUMENTS,
     uint thread_index [[thread_index_in_threadgroup]]) {
     PROJECTION_NORMALIZE_SHARED(norms);
     PROJECTION_OPERANDS;
-    Operands::normalize<256, projection::TallOrder<activation_element>>(raw, item, normalized, k, norms, thread_index);
+#if SEISMIC_STATIC_RHT != 0 && SEISMIC_STATIC_RHT_MASK < 15
+    projection::device_normalize_dual<256, projection::TallOrder<activation_element>, uint(SEISMIC_STATIC_RHT)>(
+        raw, item, normalized, unrotated, k, norms, thread_index);
+#else
+    Operands::normalize<256, projection::TallOrder<activation_element>>(
+        projection::with_rht<uint(SEISMIC_STATIC_RHT)>(raw), item, normalized, k, norms, thread_index);
+#endif
 }
 #endif
 

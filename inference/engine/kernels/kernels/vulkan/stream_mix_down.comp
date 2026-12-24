@@ -14,6 +14,9 @@
 // The projection's decoding launches stage their weights' tables (`packets.glsl`).
 #define PACKETS_CONFIG_STAGED_TABLES 1
 #include "lib/core/activation.glsl"
+#if SEISMIC_STATIC_DS != 0 || SEISMIC_STATIC_IS != 0
+#define PROJECTION_SCALED
+#endif
 
 #if ELEMENT_KIND(SEISMIC_ELEMENT_A) != ELEMENT_BF16 && ELEMENT_KIND(SEISMIC_ELEMENT_A) != ELEMENT_F16
 #error "stream_mix_down requires a bf16 or f16 activation"
@@ -29,9 +32,9 @@
 #define MIX_INJECT_ROWS uint(SEISMIC_DIM_C * SEISMIC_DIM_S)
 
 projection_prologue stream_mix_down_input() {
-    return projection_rms(MIX_ACT, SEISMIC_PTR(SEISMIC_BUFFER_HIDDEN), SEISMIC_HIDDEN_STRIDE_0,
+    return projection_rht(projection_rms(MIX_ACT, SEISMIC_PTR(SEISMIC_BUFFER_HIDDEN), SEISMIC_HIDDEN_STRIDE_0,
         SEISMIC_HIDDEN_STRIDE_2, SEISMIC_PTR(SEISMIC_BUFFER_NORM), SEISMIC_NORM_STRIDE_1, MIX_NORM,
-        element_word_f32(SEISMIC_PARAM_EPSILON), MIX_K, 0ul);
+        element_word_f32(SEISMIC_PARAM_EPSILON), MIX_K, 0ul), SEISMIC_STATIC_RHT);
 }
 
 projection_weights stream_mix_down_down() {
@@ -42,12 +45,16 @@ projection_weights stream_mix_down_inject() {
 }
 
 projection_epilogue stream_mix_down_low_out() {
-    return projection_mix_low(SEISMIC_RESULT_0_OUT, SEISMIC_RESULT_1_OUT, SEISMIC_RESULT_0_STRIDE_0,
-        SEISMIC_RESULT_0_STRIDE_1, uint(SEISMIC_DIM_S));
+    return projection_scaled_dense(projection_mix_low(SEISMIC_RESULT_0_OUT, SEISMIC_RESULT_1_OUT, SEISMIC_RESULT_0_STRIDE_0,
+        SEISMIC_RESULT_0_STRIDE_1, uint(SEISMIC_DIM_S)),
+        SEISMIC_PTR(SEISMIC_BUFFER_DOWN_SCALE), SEISMIC_DIM_DS, SEISMIC_DOWN_SCALE_STRIDE_0, 0ul,
+        0ul, 0ul, 0ul, 0ul);
 }
 projection_epilogue stream_mix_down_inject_out() {
-    return projection_mix_inject(SEISMIC_RESULT_0_OUT, SEISMIC_RESULT_1_OUT, SEISMIC_RESULT_1_STRIDE_0,
-        SEISMIC_RESULT_1_STRIDE_1, uint(SEISMIC_DIM_S));
+    return projection_scaled_dense(projection_mix_inject(SEISMIC_RESULT_0_OUT, SEISMIC_RESULT_1_OUT, SEISMIC_RESULT_1_STRIDE_0,
+        SEISMIC_RESULT_1_STRIDE_1, uint(SEISMIC_DIM_S)),
+        SEISMIC_PTR(SEISMIC_BUFFER_INJECT_SCALE), SEISMIC_DIM_IS, SEISMIC_INJECT_SCALE_STRIDE_0, 0ul,
+        0ul, 0ul, 0ul, 0ul);
 }
 
 #define PROJECTION_M uint(SEISMIC_DIM_M)
@@ -72,10 +79,11 @@ projection_prologue projected_rows(uint g) {
 // Stream `part`'s rows under its own norm group.
 projection_prologue projected_part(uint part) {
     const uint64_t first = uint64_t(part) * uint(SEISMIC_DIM_H);
-    return projection_rms(MIX_ACT, SEISMIC_PTR(SEISMIC_BUFFER_HIDDEN) + first * SEISMIC_HIDDEN_STRIDE_2 * 4ul,
+    return projection_rht(projection_rms(MIX_ACT, SEISMIC_PTR(SEISMIC_BUFFER_HIDDEN) + first * SEISMIC_HIDDEN_STRIDE_2 * 4ul,
         SEISMIC_HIDDEN_STRIDE_0, SEISMIC_HIDDEN_STRIDE_2,
         SEISMIC_PTR(SEISMIC_BUFFER_NORM) + first * SEISMIC_NORM_STRIDE_1 * ELEMENT_BYTES(MIX_NORM),
-        SEISMIC_NORM_STRIDE_1, MIX_NORM, element_word_f32(SEISMIC_PARAM_EPSILON), uint(SEISMIC_DIM_H), 0ul);
+        SEISMIC_NORM_STRIDE_1, MIX_NORM, element_word_f32(SEISMIC_PARAM_EPSILON), uint(SEISMIC_DIM_H), 0ul),
+        SEISMIC_STATIC_RHT);
 }
 
 // The stream's first workgroup publishes its rows' inverses, row m by

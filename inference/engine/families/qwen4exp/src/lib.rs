@@ -298,10 +298,7 @@ fn block(
     };
     let attn_site = extensions.site(geometry, tensors, prefix, "hc_attn", true)?;
     let ffn_site = extensions.site(geometry, tensors, prefix, "hc_ffn", true)?;
-    let mut weight = |name: &str, shape: &[u64]| -> Result<WeightDescriptor, Error> {
-        Ok(tensors.bind(&format!("{prefix}{name}"), shape)?)
-    };
-    let feed_forward = geometry.feed_forward(&mut weight, geometry.intermediate)?;
+    let feed_forward = geometry.feed_forward(tensors, prefix, layer as u32, geometry.intermediate)?;
     sublayers.push(Sublayer {
         input: mix_input(attn_site),
         op: mixer,
@@ -422,6 +419,7 @@ pub fn inspect_components(
                 softcap: None,
                 unpadded_vocabulary: None,
             },
+            input_basis: geometry.input_basis.map(|b| b.to_contract()),
         },
         head: None,
         vision,

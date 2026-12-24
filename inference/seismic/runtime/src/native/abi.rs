@@ -1601,6 +1601,12 @@ fn render_representation(
                             ));
                         }
                     }
+                    registry::RowPlaneContent::Trellis { planes, .. } => {
+                        out.push_str(&format!("#define {plane_prefix}_CODE_BITS {planes}\n"));
+                    }
+                    registry::RowPlaneContent::TrellisResidual { bits, .. } => {
+                        out.push_str(&format!("#define {plane_prefix}_CODE_BITS {bits}\n"));
+                    }
                     registry::RowPlaneContent::Records { entry_bits, .. } => {
                         // A records tile's factors follow every group's
                         // entries (`PackedRowLayout::record_byte`).
@@ -1741,6 +1747,7 @@ struct Interpretation {
     offset: i32,
     table: String,
     grid: Option<&'static registry::GridCodes>,
+    trellis: Option<&'static registry::TrellisCodes>,
 }
 
 impl Interpretation {
@@ -1749,6 +1756,7 @@ impl Interpretation {
             offset: 0,
             table: "0".to_owned(),
             grid: None,
+            trellis: None,
         }
     }
 
@@ -1775,6 +1783,11 @@ impl Interpretation {
             registry::ValueCodes::Fields(code) => Self::of(code),
             registry::ValueCodes::Grid(grid) => Self {
                 grid: Some(grid),
+                ..Self::none()
+            },
+            registry::ValueCodes::Trellis(trellis) => Self {
+                offset: trellis.offset(),
+                trellis: Some(trellis),
                 ..Self::none()
             },
             registry::ValueCodes::E4m3 => Self::none(),
@@ -1921,13 +1934,27 @@ const CODING_AXES: [(&str, fn(&Coded) -> String); 32] = [
     (producers::Axis::CodesOffset.name(), |c| c.axis(producers::Axis::CodesOffset)),
     ("CODES_TABLE", |c| c.code.table.clone()),
     ("CODES_GRID", |c| {
-        c.code.grid.map_or_else(|| "0".to_owned(), grid_id)
+        if let Some(grid) = c.code.grid {
+            grid_id(grid)
+        } else if let Some(trellis) = c.code.trellis {
+            format!("SEISMIC_GRID_{}", native_macro(trellis.grid.name))
+        } else {
+            "0".to_owned()
+        }
     }),
     ("CODES_GRID_INDEX_BITS", |c| {
-        c.code.grid_value(registry::GridCodes::index_bits)
+        if c.code.trellis.is_some() {
+            "10".to_owned()
+        } else {
+            c.code.grid_value(registry::GridCodes::index_bits)
+        }
     }),
     ("CODES_GRID_LANES", |c| {
-        c.code.grid_value(registry::GridCodes::lanes)
+        if c.code.trellis.is_some() {
+            "4".to_owned()
+        } else {
+            c.code.grid_value(registry::GridCodes::lanes)
+        }
     }),
     ("CODES_EXPONENT", |c| c.code_exponent.to_string()),
     (producers::Axis::Coeff.name(), |c| c.axis(producers::Axis::Coeff)),

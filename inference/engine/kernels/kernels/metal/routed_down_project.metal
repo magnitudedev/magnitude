@@ -33,6 +33,7 @@ inline bool down_project_active(int mode, uint c, slab::Source src, device const
     device const int *sources [[buffer(SEISMIC_BUFFER_SOURCES)]],               \
     device const ulong *expert_down [[buffer(SEISMIC_BUFFER_EXPERT_DOWN)]],     \
     device const ulong *tier_down [[buffer(SEISMIC_BUFFER_TIER_DOWN)]],         \
+    device const float *down_scale [[buffer(SEISMIC_BUFFER_DOWN_SCALE)]],       \
     SYSTEM const int *routing [[buffer(SEISMIC_BUFFER_ROUTING)]],               \
     device const int *step [[buffer(SEISMIC_BUFFER_STEP)]],                     \
     SEISMIC_OUT_PUBLISHED_PARAM(published_cells),                               \
@@ -44,9 +45,15 @@ inline bool down_project_active(int mode, uint c, slab::Source src, device const
 
 #define ROUTED_DOWN_PROJECT_SUMMED_BODY                                                                             \
     constexpr uint TILE = routed::down_tile<ROWS, LANES>();                                                         \
+    constexpr bool HAS_TRELLIS = packets::trellis_grid<packets::W0>::value != 0u;                                   \
     const element::Out<ELEMENT_OF(SEISMIC_ELEMENT_A)> published(published_cells);                                   \
     threadgroup float projected[uint(SEISMIC_DIM_K)][routed::down_region<ROWS, LANES>()];                           \
+    threadgroup uint trellis_lut[HAS_TRELLIS ? packets::TRELLIS_LUT_WORDS : 1u];                                    \
     threadgroup uchar active_mask[uint(SEISMIC_DIM_K)];                                                             \
+    if constexpr (HAS_TRELLIS) {                                                                                    \
+        packets::stage_trellis_lut<packets::W0>(trellis_lut, tid, uint(SEISMIC_DIM_K) * 32u);                       \
+        threadgroup_barrier(mem_flags::mem_threadgroup);                                                            \
+    }                                                                                                               \
     const ulong m = group.y;                                                                                        \
     const uint first = group.x * TILE;                                                                              \
     const int mode = int(SEISMIC_PARAM_MODE);                                                                       \
@@ -64,8 +71,8 @@ inline bool down_project_active(int mode, uint c, slab::Source src, device const
             for (uint channel = lane; channel < TILE; channel += 32u)                                               \
                 projected[sg][channel] = 0.0f;                                                                      \
         } else {                                                                                                    \
-            routed::down_project<ROWS, LANES>(product, routes, sources, expert_down, tier_down, m, first, sg, lane, \
-                projected[sg], seismic_words);                                                                      \
+            routed::down_project<ROWS, LANES>(product, routes, sources, expert_down, tier_down, down_scale, m,      \
+                first, sg, lane, projected[sg], seismic_words, trellis_lut);                                        \
         }                                                                                                           \
     }                                                                                                               \
     threadgroup_barrier(mem_flags::mem_threadgroup);                                                                \
@@ -81,24 +88,26 @@ inline bool down_project_active(int mode, uint c, slab::Source src, device const
 #define ROUTED_DOWN_PROJECT_GATHERED_ONE_BODY                                                                       \
     constexpr uint TILE = routed::down_tile<ROWS, LANES>();                                                         \
     constexpr uint SLOTS = uint(SEISMIC_DIM_K);                                                                     \
-    threadgroup routed::GatheredSummedShared<LANES, true, false> tg;                                                \
+    constexpr bool HAS_TRELLIS = packets::trellis_grid<packets::W0>::value != 0u;                                   \
+    threadgroup routed::GatheredSummedShared<LANES, true, false, HAS_TRELLIS> tg;                                   \
     const uint first = group.x * (routed::GATHERED_SUMMED_SIMDGROUPS * TILE);                                       \
     const routed::OutPublishedSlots<SLOTS> published{                                                               \
         element::Out<ELEMENT_OF(SEISMIC_ELEMENT_A)>(published_cells),                                               \
         SEISMIC_PUBLISHED_STRIDE_0, SEISMIC_PUBLISHED_STRIDE_1, SEISMIC_PUBLISHED_STRIDE_2};                        \
-    routed::down_project_gathered<ROWS, LANES, true, false>(product, worklist, expert_down, tier_down, group.x,     \
-        group.y, first, tid, sg, lane, tg, nullptr, published, seismic_words);
+    routed::down_project_gathered<ROWS, LANES, true, false, HAS_TRELLIS>(product, worklist, expert_down, tier_down, \
+        down_scale, group.x, group.y, first, tid, sg, lane, tg, nullptr, published, seismic_words);
 
 #define ROUTED_DOWN_PROJECT_GATHERED_BODY(IS_MATRIX, SHARED_PTR)                                                    \
     constexpr uint TILE = routed::down_tile<ROWS, LANES>();                                                         \
     constexpr uint SLOTS = uint(SEISMIC_DIM_K);                                                                     \
-    threadgroup routed::GatheredSummedShared<LANES, false, (IS_MATRIX)> tg;                                         \
+    constexpr bool HAS_TRELLIS = !(IS_MATRIX) && (packets::trellis_grid<packets::W0>::value != 0u);                 \
+    threadgroup routed::GatheredSummedShared<LANES, false, (IS_MATRIX), HAS_TRELLIS> tg;                            \
     const uint first = group.x * (routed::GATHERED_SUMMED_SIMDGROUPS * TILE);                                       \
     const routed::OutPublishedSlots<SLOTS> published{                                                               \
         element::Out<ELEMENT_OF(SEISMIC_ELEMENT_A)>(published_cells),                                               \
         SEISMIC_PUBLISHED_STRIDE_0, SEISMIC_PUBLISHED_STRIDE_1, SEISMIC_PUBLISHED_STRIDE_2};                        \
-    routed::down_project_gathered<ROWS, LANES, false, (IS_MATRIX)>(product, worklist, expert_down, tier_down,       \
-        group.x, group.y, first, tid, sg, lane, tg, (SHARED_PTR), published, seismic_words);
+    routed::down_project_gathered<ROWS, LANES, false, (IS_MATRIX), HAS_TRELLIS>(product, worklist, expert_down,     \
+        tier_down, down_scale, group.x, group.y, first, tid, sg, lane, tg, (SHARED_PTR), published, seismic_words);
 
 #ifdef SEISMIC_FORMING_ROUTED_DOWN_PROJECT_SUMMED
 template <uint ROWS, uint LANES>

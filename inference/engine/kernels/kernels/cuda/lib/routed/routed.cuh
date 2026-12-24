@@ -384,7 +384,12 @@ __host__ __device__ constexpr bool routed_w4a16_fits_2cta() {
 
 template <u32 BM, class WA, class WB = projection::NoWeight>
 __host__ __device__ constexpr bool routed_s8_fits_2cta() {
-    if constexpr (BM <= 64u && SEISMIC_DEVICE_SHARED_BYTES_PER_GROUP >= 98304) {
+    // Multi-plane paired Trellis (el4p3/el4p4) exceeds the 128-reg/thread cap
+    // of 2-CTA BM=64 residency and spills 48-128 B/thread; keep it at 1 CTA/SM.
+    constexpr bool WIDE_PAIRED_TRELLIS =
+        projection::IsTrellisWeight<WA>::value && !element::Same<WB, projection::NoWeight>::value &&
+        sizeof(typename WA::Super) > 48ull;
+    if constexpr (BM <= 64u && SEISMIC_DEVICE_SHARED_BYTES_PER_GROUP >= 98304 && !WIDE_PAIRED_TRELLIS) {
         constexpr int STAGES = routed_stages<BM, true, WA, WB>();
         return RoutedShapeOf<BM, 1, STAGES>::template LAYOUT_BYTES<WA, WB, true, false, false> <= 49152;
     } else

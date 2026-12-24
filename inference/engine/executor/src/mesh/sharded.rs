@@ -1766,6 +1766,7 @@ fn build_sharded_hc_site(
                 seismic::Argument::from(epsilon),
                 true,
                 weights,
+                consts,
             )
             .map_err(|e| format!("low-rank mix_site: {e}"))?;
             let join_values = site
@@ -5185,6 +5186,23 @@ fn pick_head_kernel(
         }
         crate::native::ReadoutHeadKernels::Qualified { packed, .. } => {
             pick_head_kernel(packed, out_rows)
+        }
+    }
+}
+
+fn pick_head_rht_kernels(
+    head: &crate::native::ReadoutHeadKernels,
+    out_rows: u64,
+) -> Option<(
+    &seismic::NativeKernel<magnitude_kernels::block_fwht_256::Entry>,
+    &seismic::NativeKernel<magnitude_kernels::readout_project_rows::Entry>,
+)> {
+    match head {
+        crate::native::ReadoutHeadKernels::Packed { rht, .. } => rht
+            .as_ref()
+            .map(|(rht, project)| (rht, <NativeGraph as GraphDraft>::pick(project, &Dim::from(out_rows)))),
+        crate::native::ReadoutHeadKernels::Qualified { packed, .. } => {
+            pick_head_rht_kernels(packed, out_rows)
         }
     }
 }
@@ -8973,6 +8991,7 @@ impl ShardedRank {
                 seismic::Argument::from(exit_eps),
                 false,
                 &mut w_ports,
+                &mut consts,
             )
             .map_err(|e| format!("hc low-rank exit mix_site: {e}"))?
             .partials
@@ -11910,6 +11929,19 @@ impl ShardedRank {
                                 .map(|w| w.resident)
                                 .ok_or(crate::PlanError::Unsupported("missing ngram weight"))
                         },
+                        |kind| {
+                            self.load_plan
+                                .weight_by_role(WeightRole {
+                                    scope: ng_scope,
+                                    kind,
+                                })
+                                .map(|w| crate::ScalableWeight {
+                                    element: w.resident,
+                                    scale: w.scale_extent(),
+                                    scale_rows: w.scale_rows(),
+                                })
+                                .ok_or(crate::PlanError::Unsupported("missing ngram weight"))
+                        },
                         self.load_plan
                             .weight_by_role(WeightRole {
                                 scope: ng_scope,
@@ -12305,13 +12337,19 @@ impl ShardedRank {
         let r_weight_port =
             GraphDraft::port(&mut r_graph, out_plan.resident, &[&v_dim, &hidden_dim])
                 .map_err(|e| e.to_string())?;
-        let scale_extent = Dim::from(out_plan.scale.as_ref().map_or(0, |s| s.extent));
+        let scale_len = out_plan.scale.as_ref().map_or(0, |s| {
+            if s.is_per_row() {
+                self.vocab_len
+            } else {
+                s.port_extent()
+            }
+        });
+        let scale_extent = Dim::from(scale_len);
         let r_scale_port = GraphDraft::port(&mut r_graph, Element::f32(), &[&scale_extent])
             .map_err(|e| e.to_string())?;
 
         let exit_form = InputForm::exit(decoder);
         let [parts, normalized] = exit_form.dimensions(hidden_dim);
-        let head_entry = pick_head_kernel(&attested.readout.head, out_rows);
         let eps = match &decoder.exit.norm {
             magnitude_family_contracts::ExitNorm::Rms(rms) => rms.epsilon as f32,
             magnitude_family_contracts::ExitNorm::Layer(layer) => layer.epsilon as f32,
@@ -12325,31 +12363,126 @@ impl ShardedRank {
             }
         };
         let softcap = decoder.exit.softcap.unwrap_or(0.0) as f32;
-        let dims = [
-            ("M", rows_dim),
-            ("O", out_rows_dim),
-            ("V", v_dim),
-            ("D", hidden_dim),
-            parts,
-            normalized,
-            ("WS", scale_extent),
-        ];
-        let r_logits = GraphDraft::enqueue(
-            &mut r_graph,
-            head_entry,
-            &dims,
-            readout_head_rows::WorkflowArgs {
-                hidden: r_hidden_port.tensor().into(),
-                norm: r_norm_port.tensor().into(),
-                weight: r_weight_port.tensor().into(),
-                out_rows: r_out_rows_port.tensor().into(),
-                weight_scale: r_scale_port.tensor().into(),
-                epsilon: seismic::Argument::from(eps),
-                softcap: seismic::Argument::from(softcap),
-            },
-        )
-        .map_err(|e| format!("readout enqueue: {e}"))?
-        .value;
+        let rht_basis = decoder
+            .input_basis
+            .filter(|_| out_plan.resident.is_trellis());
+        let fused_rht = rht_basis.and_then(|b| b.static_rht_mode()).unwrap_or(0);
+        let (r_logits, empty_token_rows_port, r_rht_port) = if let Some(basis) =
+            rht_basis.filter(|_| fused_rht == 0)
+        {
+            let (rht_entry, project_entry) = pick_head_rht_kernels(&attested.readout.head, out_rows)
+                .ok_or("sharded readout missing RHT kernels for trellis output.weight")?;
+            let feat_dims = [
+                ("M", rows_dim.clone()),
+                ("O", out_rows_dim.clone()),
+                ("D", hidden_dim.clone()),
+                parts,
+                normalized,
+            ];
+            let hidden_3d = r_hidden_port.tensor().reshape(&[
+                rows_dim.clone(),
+                Dim::from(exit_form.parts),
+                hidden_dim.clone(),
+            ]);
+            let feat = GraphDraft::enqueue(
+                &mut r_graph,
+                &attested.readout.features,
+                &feat_dims,
+                magnitude_kernels::readout_features_rows::WorkflowArgs {
+                    hidden: (&hidden_3d).into(),
+                    norm: r_norm_port.tensor().into(),
+                    out_rows: r_out_rows_port.tensor().into(),
+                    epsilon: seismic::Argument::from(eps),
+                },
+            )
+            .map_err(|e| format!("sharded readout features enqueue: {e}"))?
+            .value;
+            let (seed, layer, role) = basis.dense_fwht_args();
+            let feat_rot = crate::operators::routed::graph::apply_rht_2d(
+                &mut r_graph,
+                rht_entry,
+                &feat,
+                &out_rows_dim,
+                &hidden_dim,
+                seed.into(),
+                layer.into(),
+                role,
+            )
+            .map_err(|e| format!("sharded readout block_fwht_256 enqueue: {e}"))?;
+            let r_token_rows_port = GraphDraft::port(
+                &mut r_graph,
+                Element::i32(),
+                &[&out_rows_dim, &Dim::from(0u64), &v_dim],
+            )
+            .map_err(|e| e.to_string())?;
+            let r_rht_port = GraphDraft::port(
+                &mut r_graph,
+                Element::i32(),
+                &[&Dim::from(0u64), &Dim::from(0u64)],
+            )
+            .map_err(|e| e.to_string())?;
+            let proj_dims = [
+                ("O", out_rows_dim),
+                ("V", v_dim.clone()),
+                ("D", hidden_dim),
+                ("S", v_dim),
+                ("I", Dim::from(0u64)),
+                ("WS", scale_extent),
+                ("RHT", Dim::from(0u64)),
+            ];
+            let logits = GraphDraft::enqueue(
+                &mut r_graph,
+                project_entry,
+                &proj_dims,
+                magnitude_kernels::readout_project_rows::WorkflowArgs {
+                    features: (&feat_rot).into(),
+                    weight: r_weight_port.tensor().into(),
+                    token_rows: r_token_rows_port.tensor().into(),
+                    weight_scale: r_scale_port.tensor().into(),
+                    softcap: seismic::Argument::from(softcap),
+                    rht: r_rht_port.tensor().into(),
+                },
+            )
+            .map_err(|e| format!("sharded readout_project_rows enqueue: {e}"))?
+            .value;
+            (logits, Some(r_token_rows_port), (r_rht_port, 0u64))
+        } else {
+            let head_entry = pick_head_kernel(&attested.readout.head, out_rows);
+            let r_rht_port = GraphDraft::port(
+                &mut r_graph,
+                Element::i32(),
+                &[&Dim::from(0u64), &Dim::from(fused_rht)],
+            )
+            .map_err(|e| e.to_string())?;
+            let dims = [
+                ("M", rows_dim),
+                ("O", out_rows_dim),
+                ("V", v_dim),
+                ("D", hidden_dim),
+                parts,
+                normalized,
+                ("WS", scale_extent),
+                ("RHT", Dim::from(fused_rht)),
+            ];
+            let logits = GraphDraft::enqueue(
+                &mut r_graph,
+                head_entry,
+                &dims,
+                readout_head_rows::WorkflowArgs {
+                    hidden: r_hidden_port.tensor().into(),
+                    norm: r_norm_port.tensor().into(),
+                    weight: r_weight_port.tensor().into(),
+                    out_rows: r_out_rows_port.tensor().into(),
+                    weight_scale: r_scale_port.tensor().into(),
+                    epsilon: seismic::Argument::from(eps),
+                    softcap: seismic::Argument::from(softcap),
+                    rht: r_rht_port.tensor().into(),
+                },
+            )
+            .map_err(|e| format!("readout enqueue: {e}"))?
+            .value;
+            (logits, None, (r_rht_port, fused_rht))
+        };
         r_graph.export(&r_logits).map_err(|e| e.to_string())?;
         let r_plan =
             seal_plan_with_mode(r_graph, submission).map_err(|e| format!("seal readout: {e}"))?;
@@ -12369,10 +12502,28 @@ impl ShardedRank {
         } else {
             out_weight.tensor().clone()
         };
+        let rht_tag_tensor = Tensor::from_host(
+            graph_charges,
+            Element::i32(),
+            &[0, r_rht_port.1],
+            &[],
+        )
+        .map_err(|e| e.to_string())?;
         let mut r_fixed: Vec<(&NativePort, Tensor)> = vec![
             (&r_weight_port, weight_tensor),
             (&r_out_rows_port, out_row_buf.clone()),
+            (&r_rht_port.0, rht_tag_tensor),
         ];
+        if let Some(ref token_rows_port) = empty_token_rows_port {
+            let empty_rows = Tensor::from_host(
+                graph_charges,
+                Element::i32(),
+                &[out_rows, 0, self.vocab_len],
+                &[],
+            )
+            .map_err(|e| e.to_string())?;
+            r_fixed.push((token_rows_port, empty_rows));
+        }
         if let Some(norm_w) = &self.resident.output_norm {
             r_fixed.push((&r_norm_port, norm_w.tensor().clone()));
         } else {
@@ -12381,7 +12532,23 @@ impl ShardedRank {
             r_fixed.push((&r_norm_port, empty));
         }
         if let Some(scale_t) = out_weight.scale() {
-            r_fixed.push((&r_scale_port, scale_t.clone()));
+            let bound_scale = if self.slice_output_weight_view
+                && out_plan.scale.as_ref().is_some_and(|s| s.is_per_row())
+            {
+                scale_t
+                    .slice_leading(self.vocab_start, self.vocab_start + self.vocab_len)
+                    .map_err(|e| {
+                        format!(
+                            "rank {} slice_leading readout scale [{}..{}): {e}",
+                            self.rank,
+                            self.vocab_start,
+                            self.vocab_start + self.vocab_len
+                        )
+                    })?
+            } else {
+                scale_t.clone()
+            };
+            r_fixed.push((&r_scale_port, bound_scale));
         } else {
             let empty =
                 Tensor::zeros(graph_charges, Element::f32(), &[0]).map_err(|e| e.to_string())?;
@@ -29694,7 +29861,9 @@ mod tests {
             OW: Element::f32(),
             A: Element::f32(),
         });
-        let statics = seismic::NativeSpecialization::new().with_static("WS", 0);
+        let statics = seismic::NativeSpecialization::new()
+            .with_static("WS", 0)
+            .with_static("RHT", 0);
         let spec = entry
             .default_specialization(&device, &statics)
             .expect("default_specialization")
@@ -29719,6 +29888,8 @@ mod tests {
                 .map_err(|e| e.to_string())?;
             let scale_p = GraphDraft::port(&mut g, Element::f32(), &[&scale_dim])
                 .map_err(|e| e.to_string())?;
+            let rht_p = GraphDraft::port(&mut g, Element::i32(), &[&Dim::from(0u64), &Dim::from(0u64)])
+                .map_err(|e| e.to_string())?;
             let dims = [
                 ("M", rows_dim),
                 ("O", Dim::from(1u64)),
@@ -29727,6 +29898,7 @@ mod tests {
                 ("PT", Dim::from(1u64)),
                 ("NM", Dim::from(hidden)),
                 ("WS", scale_dim),
+                ("RHT", Dim::from(0u64)),
             ];
             let logits = GraphDraft::enqueue(
                 &mut g,
@@ -29740,13 +29912,14 @@ mod tests {
                     weight_scale: scale_p.tensor().into(),
                     epsilon: seismic::Argument::from(1e-5f32),
                     softcap: seismic::Argument::from(0.0f32),
+                    rht: rht_p.tensor().into(),
                 },
             )
             .map_err(|e| e.to_string())?
             .value;
             g.export(&logits).map_err(|e| e.to_string())?;
             let plan = g.seal().map_err(|e| e.to_string())?;
-            Ok((plan, hidden_p, norm_p, weight_p, out_rows_p, scale_p, logits))
+            Ok((plan, hidden_p, norm_p, weight_p, out_rows_p, scale_p, rht_p, logits))
         };
 
         let mut full_weight = Tensor::zeros(&charges, Element::f32(), &[full_vocab, hidden]).unwrap();
@@ -29773,9 +29946,10 @@ mod tests {
         let mut out_rows_t = Tensor::zeros(&charges, Element::i32(), &[1]).unwrap();
         out_rows_t.write_from_host(&0i32.to_le_bytes()).unwrap();
         let empty_scale = Tensor::zeros(&charges, Element::f32(), &[0]).unwrap();
+        let empty_rht = Tensor::from_host(&charges, Element::i32(), &[0, 0], &[]).unwrap();
 
         let run_readout = |v_rows: u64, weight_view: &Tensor| -> Vec<f32> {
-            let (plan, hidden_p, norm_p, weight_p, out_rows_p, scale_p, logits_ref) =
+            let (plan, hidden_p, norm_p, weight_p, out_rows_p, scale_p, rht_p, logits_ref) =
                 build_readout_graph(v_rows).expect("seal readout graph");
             let bound = plan
                 .bind_static(
@@ -29785,6 +29959,7 @@ mod tests {
                         (&norm_p, &norm_t),
                         (&out_rows_p, &out_rows_t),
                         (&scale_p, &empty_scale),
+                        (&rht_p, &empty_rht),
                     ],
                 )
                 .expect("bind static readout");
@@ -30014,6 +30189,7 @@ mod tests {
             let form = SplitForm {
                 activation: Element::bf16(),
                 fused,
+                shared_normalized: false,
                 join_width: 0,
                 pre_width: 0,
             };
@@ -31190,6 +31366,7 @@ mod tests {
                     SharedExpertGate::None
                 },
                 output_norm: None,
+                input_basis: None,
             });
         }
         def.validate().expect("test routed MoE definition valid");
@@ -32853,7 +33030,8 @@ mod tests {
                         let all_scales = scales
                             .get(&wp.role.kind)
                             .unwrap_or_else(|| panic!("missing test scales for {:?}", wp.role.kind));
-                        let scale_extent = scale_plan.fixed();
+                        let scale_shape: Vec<u64> = scale_plan.iter().map(Dim::fixed).collect();
+                        let scale_extent = scale_shape[0];
                         let slice_vals = match (wp.role.kind, owned_range) {
                             (WeightKind::ExpertGate | WeightKind::ExpertUp, Some((start, end))) => {
                                 assert_eq!(
@@ -32876,7 +33054,7 @@ mod tests {
                         let scale_t = encode_tensor(
                             &charges,
                             Element::f32(),
-                            &[scale_extent],
+                            &scale_shape,
                             slice_vals,
                         );
                         fixed_owned.push((np.clone(), scale_t));

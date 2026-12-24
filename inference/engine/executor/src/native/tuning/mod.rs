@@ -2515,6 +2515,32 @@ impl ModelInputs<'_> {
         Ok(weights::weight_plan(self.load, scope, kind)?.scale_extent())
     }
 
+    /// The planned inner row extent of one routed weight role's 2D scale port
+    /// (`0` absent, `1` per-expert scalar, `N` per-row).
+    pub fn scale_rows(&self, scope: WeightScope, kind: WeightKind) -> Result<u64, String> {
+        Ok(weights::weight_plan(self.load, scope, kind)?.scale_rows())
+    }
+
+    /// Extent of `ExpertDown`'s scale when folded into router weights (`ES`),
+    /// or `0` when per-row (applied in the down epilogue instead).
+    pub fn down_route_scale_extent(&self, scope: WeightScope) -> Result<u64, String> {
+        let plan = weights::weight_plan(self.load, scope, WeightKind::ExpertDown)?;
+        Ok(match &plan.scale {
+            Some(scale) if scale.folded_per_expert => scale.extent,
+            _ => 0,
+        })
+    }
+
+    /// `(DS, DR)` extents of `ExpertDown`'s epilogue 2D scale port (`(E, H)`
+    /// when per-row, `(0, 0)` when absent or folded into router weights).
+    pub fn down_epilogue_scale(&self, scope: WeightScope) -> Result<(u64, u64), String> {
+        let plan = weights::weight_plan(self.load, scope, WeightKind::ExpertDown)?;
+        Ok(match &plan.scale {
+            Some(scale) if !scale.folded_per_expert => (scale.extent, scale.rows),
+            _ => (0, 0),
+        })
+    }
+
     /// The planned packing bound of one weight role: its port's extent (0
     /// without a bound).
     pub fn packing(&self, scope: WeightScope, kind: WeightKind) -> Result<u64, String> {
@@ -2676,6 +2702,15 @@ impl TuningInputs<'_, '_> {
     pub fn unit_scale(&self, extent: u64) -> Result<Tensor, BuildError> {
         let count = usize::try_from(extent).map_err(|_| "scale extent exceeds usize")?;
         self.f32s(&[extent], &vec![1.0; count])
+    }
+
+    /// A unit 2D routed accumulator-scale port `[extent, rows]` (absent at `[0, 0]`).
+    pub fn unit_scale_2d(&self, extent: u64, rows: u64) -> Result<Tensor, BuildError> {
+        let total = extent
+            .checked_mul(rows)
+            .ok_or("2D scale extent overflows u64")?;
+        let count = usize::try_from(total).map_err(|_| "2D scale extent exceeds usize")?;
+        self.f32s(&[extent, rows], &vec![1.0; count])
     }
 
     /// A deterministic pseudo-random activation in [-1, 1).
@@ -6215,6 +6250,7 @@ mod estimated_times_tests {
             shape: shape_cfg,
             scopes: Vec::new(),
             chunk_div: 1,
+            input_basis: false,
         };
         let expand_tuning = routed::RoutedExpandTuning {
             expert_gate: nvfp4,
@@ -6225,6 +6261,8 @@ mod estimated_times_tests {
             shape: shape_cfg,
             scopes: Vec::new(),
             experts: 128,
+            expert_rht: 0,
+            shared_rht: 0,
         };
         let output_tuning = routed::RoutedOutputTuning {
             expert_down: nvfp4,
@@ -6234,6 +6272,8 @@ mod estimated_times_tests {
             shape: shape_cfg,
             scopes: Vec::new(),
             experts: 128,
+            expert_rht: 0,
+            shared_rht: 0,
         };
         let route_tuning = routed::RoutedRouteTuning {
             norm: bf16,
@@ -6435,6 +6475,7 @@ mod estimated_times_tests {
             shape: shape_cfg,
             scopes: Vec::new(),
             chunk_div: 1,
+            input_basis: false,
         };
 
         let statics = BTreeMap::from([("H".into(), 2304), ("F".into(), 1152)]);
@@ -6584,6 +6625,7 @@ mod estimated_times_tests {
             shape: attn_shape,
             input: (32, 128),
             scopes: Vec::new(),
+            rht: 0,
         };
         let out_statics = BTreeMap::from([
             ("D".into(), 4096),
@@ -6663,6 +6705,7 @@ mod estimated_times_tests {
             columns: None,
             indexed: false,
             softcap: 0.0,
+            rht: 0,
         };
         let shortlist = readout::PreparedProjectionTuning {
             columns: Some(64),

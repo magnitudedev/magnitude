@@ -1224,6 +1224,7 @@ fn block_graph<'a, G: GraphDraft + 'a>(
                 epsilon.f32(),
                 false,
                 weights,
+                constants,
             )?
             .partials;
             ResidualCarry::rows(partials)

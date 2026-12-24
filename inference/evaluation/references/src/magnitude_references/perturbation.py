@@ -27,10 +27,14 @@ import torch
 
 from gguf.constants import GGMLQuantizationType as Q
 
+from magnitude_references.gguf import ELASTIC_SPECS, ElasticType, TensorType
+
 VARIANT = "perturbed:"
 CHANCES = 24  # a value moves down on draw 0, up on draw 1, of 24 equally likely
 MXFP4_BLOCK, MXFP4_BYTES = 32, 17  # values per block; one E8M0 byte, then 16 bytes of nibble pairs
 NVFP4_SUBS, NVFP4_SUB_BLOCK, NVFP4_BYTES = 4, 16, 36  # 4 sub-blocks of 16: 4 UE4M3 scales + 4*8 nibble-pair bytes
+Q8_0_BLOCK, Q8_0_BYTES = 32, 34  # 2-byte F16 scale + 32 int8 values
+IQ4_NL_BLOCK, IQ4_NL_BYTES = 32, 18  # 2-byte F16 scale + 16 bytes of ordered 4-bit KVALUES_IQ4NL indices
 
 
 @dataclass(frozen=True)
@@ -54,6 +58,7 @@ E8M0 = Format("E8M0", 8, False, 254)  # 2^(b - 127); 255 is NaN (OCP MX)
 # An FP8 weight's UE8M0 tile exponent, within the range where its products are exact in float32
 # (precision.md, "Block-scaled FP8 weights"): a file holds no byte above 246.
 UE8M0 = Format("UE8M0", 8, False, 246)
+U4 = Format("U4", 4, False, 15)  # strictly ordered 4-bit codes (IQ4_NL KVALUES, Elastic 4-bit mid-riser residual)
 
 ELEMENTS = {Q.F32: (F32, np.uint32), Q.F16: (F16, np.uint16), Q.BF16: (BF16, np.uint16), Q.F8_E4M3: (E4M3, np.uint8)}
 E2M1_VALUES = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0])
@@ -155,6 +160,75 @@ def nvfp4_moved(blocks: np.ndarray, rows: np.ndarray, scale_key: np.uint64, valu
                     out[r, b, base + k] = low | (high << 4)
 
 
+@numba.njit(nogil=True, cache=True)
+def q8_0_moved(blocks: np.ndarray, rows: np.ndarray, scale_key: np.uint64, value_key: np.uint64,
+               scale_moves: np.ndarray, out: np.ndarray) -> None:
+    """Q8_0 blocks [n, blocks a row, 34] (2B LE F16 scale + 32 int8 weights) moved into `out`."""
+    count = blocks.shape[1]
+    for r in range(blocks.shape[0]):
+        for b in range(count):
+            block = rows[r] * count + b
+            d_u16 = np.uint16(blocks[r, b, 0]) | (np.uint16(blocks[r, b, 1]) << np.uint16(8))
+            moved_d = scale_moves[draw(scale_key, block), d_u16]
+            out[r, b, 0] = np.uint8(moved_d & np.uint16(0xFF))
+            out[r, b, 1] = np.uint8(moved_d >> np.uint16(8))
+            first = block * Q8_0_BLOCK
+            for k in range(Q8_0_BLOCK):
+                step = draw(value_key, first + k) - 1
+                raw_b = blocks[r, b, 2 + k]
+                val = int(raw_b) - 256 if raw_b >= 128 else int(raw_b)
+                moved_v = val + step
+                if moved_v < -128 or moved_v > 127:
+                    moved_v = val
+                out[r, b, 2 + k] = np.uint8(moved_v & 0xFF)
+
+
+@numba.njit(nogil=True, cache=True)
+def iq4_nl_moved(blocks: np.ndarray, rows: np.ndarray, scale_key: np.uint64, value_key: np.uint64,
+                 scale_moves: np.ndarray, index_moves: np.ndarray, out: np.ndarray) -> None:
+    """IQ4_NL blocks [n, blocks a row, 18] (2B LE F16 scale + 16B ordered 4-bit nibble pairs) moved into `out`."""
+    count = blocks.shape[1]
+    for r in range(blocks.shape[0]):
+        for b in range(count):
+            block = rows[r] * count + b
+            d_u16 = np.uint16(blocks[r, b, 0]) | (np.uint16(blocks[r, b, 1]) << np.uint16(8))
+            moved_d = scale_moves[draw(scale_key, block), d_u16]
+            out[r, b, 0] = np.uint8(moved_d & np.uint16(0xFF))
+            out[r, b, 1] = np.uint8(moved_d >> np.uint16(8))
+            first = block * IQ4_NL_BLOCK
+            for k in range(IQ4_NL_BLOCK // 2):
+                pair = blocks[r, b, 2 + k]
+                low = index_moves[draw(value_key, first + k), pair & 0x0F]
+                high = index_moves[draw(value_key, first + IQ4_NL_BLOCK // 2 + k), pair >> 4]
+                out[r, b, 2 + k] = low | (high << 4)
+
+
+@numba.njit(nogil=True, cache=True)
+def elastic_moved(blocks: np.ndarray, rows: np.ndarray, planes: int, residual_bits: int,
+                  scale_key: np.uint64, rel_scale_key: np.uint64, res_key: np.uint64,
+                  scale_moves: np.ndarray, res_moves: np.ndarray, out: np.ndarray) -> None:
+    """Elastic1..4/6/8 blocks [n, blocks a row, block_bytes] moved into `out`: byte 0 UE4M3 block scale, plus
+    for Elastic6/8 its relative UE4M3 scale and 4-bit mid-riser residual codes (trellis bitstreams preserved)."""
+    count = blocks.shape[1]
+    init_bytes = (10 * planes + 7) // 8
+    chunk0_bytes = 1 + init_bytes + 32 * planes
+    for r in range(blocks.shape[0]):
+        for b in range(count):
+            block = rows[r] * count + b
+            for i in range(blocks.shape[2]):
+                out[r, b, i] = blocks[r, b, i]
+            out[r, b, 0] = scale_moves[draw(scale_key, block), blocks[r, b, 0]]
+            if residual_bits == 4:
+                out[r, b, chunk0_bytes] = scale_moves[draw(rel_scale_key, block), blocks[r, b, chunk0_bytes]]
+                first = block * 256
+                res_off = chunk0_bytes + 1
+                for k in range(128):
+                    pair = blocks[r, b, res_off + k]
+                    low = res_moves[draw(res_key, first + 2 * k), pair & 0x0F]
+                    high = res_moves[draw(res_key, first + 2 * k + 1), pair >> 4]
+                    out[r, b, res_off + k] = low | (high << 4)
+
+
 @cache
 def moves(format: Format) -> np.ndarray:
     """`move` tabulated for a format of at most 16 bits: [draw (0 down, 1 stay, 2 up), code] -> moved code."""
@@ -193,7 +267,7 @@ class Perturbation:
         draws_of(self.key(plane), flat, out)
         return out.reshape(np.shape(index))
 
-    def stored(self, name: str, kind: Q, width: int, data: np.ndarray, rows: np.ndarray,
+    def stored(self, name: str, kind: TensorType, width: int, data: np.ndarray, rows: np.ndarray,
                encoding: Format | None = None) -> np.ndarray:
         """GGUF rows `rows` [n] of tensor `name` (type `kind`, `width` elements a row), stored as `data`
         [n, row bytes], moved. Element i of row r is element r * width + i of the tensor's plane. An I8 tensor
@@ -210,6 +284,24 @@ class Perturbation:
             blocks = data.reshape(len(rows), -1, NVFP4_BYTES)
             moved = np.empty_like(blocks)
             nvfp4_moved(blocks, rows, self.key(name + "/scales"), self.key(name), moves(UE4M3), moves(E2M1), moved)
+            return moved.reshape(data.shape)
+        if kind == Q.Q8_0:
+            blocks = data.reshape(len(rows), -1, Q8_0_BYTES)
+            moved = np.empty_like(blocks)
+            q8_0_moved(blocks, rows, self.key(name + "/scales"), self.key(name), moves(F16), moved)
+            return moved.reshape(data.shape)
+        if kind == Q.IQ4_NL:
+            blocks = data.reshape(len(rows), -1, IQ4_NL_BYTES)
+            moved = np.empty_like(blocks)
+            iq4_nl_moved(blocks, rows, self.key(name + "/scales"), self.key(name), moves(F16), moves(U4), moved)
+            return moved.reshape(data.shape)
+        if isinstance(kind, ElasticType):
+            planes, residual_bits, _, block_bytes = ELASTIC_SPECS[kind]
+            blocks = data.reshape(len(rows), -1, block_bytes)
+            moved = np.empty_like(blocks)
+            elastic_moved(blocks, rows, planes, residual_bits, self.key(name + "/scales"),
+                          self.key(name + "/rel_scales"), self.key(name + "/residual"),
+                          moves(UE4M3), moves(U4), moved)
             return moved.reshape(data.shape)
         if kind == Q.I8 and encoding is not None:
             format, dtype = encoding, np.uint8

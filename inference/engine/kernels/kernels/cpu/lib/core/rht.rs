@@ -8,6 +8,22 @@
 pub const BLOCK_SIZE: usize = 256;
 pub const ROLE_UP: u32 = 0;
 pub const ROLE_DOWN: u32 = 1;
+/// Pure self-inverse Walsh-Hadamard (`D = +1`, no sign flips).
+pub const ROLE_WHT256: u32 = 2;
+/// Universal fixed 256-bit `RHT256` sign mask (`RHT256_NEG_MASK`, `seed = 0x52485432`).
+pub const ROLE_RHT256_FIXED: u32 = 3;
+/// Sentinel `layer` value selecting pure `WHT256` (`D = +1`) in kernels whose
+/// role is fixed (e.g. `routed_experts`, `routed_experts_up`).
+pub const LAYER_WHT256: u32 = u32::MAX;
+/// Sentinel `layer` value selecting universal fixed `RHT256` (`RHT256_NEG_MASK`).
+pub const LAYER_RHT256_FIXED: u32 = u32::MAX - 1;
+/// Canonical fixed seed (`"RHT2"`) selecting `RHT256_NEG_MASK` across all layers and roles.
+pub const RHT256_FIXED_SEED: u64 = 0x5248_5432;
+/// Universal fixed 256-bit `RHT256` negate mask: bit `i` == 1 flips the sign bit of `i % 256`.
+pub const RHT256_NEG_MASK: [u32; 8] = [
+    0x20BC_34D8, 0xF2B4_2B43, 0x7C17_2A2E, 0x06F6_B8B3,
+    0x927E_0481, 0xA67B_A805, 0x2A8A_92A0, 0x363B_B1DB,
+];
 
 const SM_ADD: u64 = 0x9E37_79B9_7F4A_7C15;
 const SM_M1: u64 = 0xBF58_476D_1CE4_E5B9;
@@ -38,8 +54,19 @@ pub const fn lane_sign(h1: u64, block_idx: u32, lane: u8) -> f32 {
 }
 
 #[inline(always)]
+pub const fn fixed_lane_negated(lane: u8) -> bool {
+    ((RHT256_NEG_MASK[(lane >> 5) as usize] >> (lane & 31)) & 1) != 0
+}
+
+#[inline(always)]
 pub const fn sign(seed: u64, layer: u32, role_id: u32, block_idx: u32, lane: u8) -> f32 {
-    lane_sign(block_hash_prefix(seed, layer, role_id, block_idx), block_idx, lane)
+    if role_id == ROLE_WHT256 || layer == LAYER_WHT256 {
+        1.0
+    } else if role_id == ROLE_RHT256_FIXED || layer == LAYER_RHT256_FIXED || seed == RHT256_FIXED_SEED {
+        if fixed_lane_negated(lane) { -1.0 } else { 1.0 }
+    } else {
+        lane_sign(block_hash_prefix(seed, layer, role_id, block_idx), block_idx, lane)
+    }
 }
 
 /// Apply exact `block_fwht_256` in-place to a single 256-element FP32 block:
@@ -52,9 +79,22 @@ pub fn transform_block_f32(
     role_id: u32,
     block_idx: u32,
 ) {
-    let h1 = block_hash_prefix(seed, layer, role_id, block_idx);
-    for (lane, val) in buf.iter_mut().enumerate() {
-        *val *= lane_sign(h1, block_idx, lane as u8);
+    if role_id == ROLE_WHT256 || layer == LAYER_WHT256 {
+        // Pure WHT256 (D = +1).
+    } else if role_id == ROLE_RHT256_FIXED || layer == LAYER_RHT256_FIXED || seed == RHT256_FIXED_SEED {
+        for (word_idx, &mask) in RHT256_NEG_MASK.iter().enumerate() {
+            let base = word_idx * 32;
+            for bit in 0..32usize {
+                if ((mask >> bit) & 1) != 0 {
+                    buf[base + bit] = f32::from_bits(buf[base + bit].to_bits() ^ 0x8000_0000);
+                }
+            }
+        }
+    } else {
+        let h1 = block_hash_prefix(seed, layer, role_id, block_idx);
+        for (lane, val) in buf.iter_mut().enumerate() {
+            *val *= lane_sign(h1, block_idx, lane as u8);
+        }
     }
     let mut stride = 1usize;
     while stride < BLOCK_SIZE {
@@ -94,5 +134,30 @@ pub fn transform_row_f32(
     for (idx, chunk) in row.chunks_exact_mut(BLOCK_SIZE).enumerate() {
         let block: &mut [f32; BLOCK_SIZE] = chunk.try_into().expect("256-element chunk");
         transform_block_f32(block, seed, layer, role_id, block_offset.wrapping_add(idx as u32));
+    }
+}
+
+/// Apply static basis mode (`0`: identity, `1`: universal fixed RHT256_NEG_MASK,
+/// `2`: pure WHT256 D=+1) in-place to an F32 row whose width is divisible by 256.
+#[inline(always)]
+pub fn transform_row_mode_f32(row: &mut [f32], mode: u32) {
+    match mode {
+        0 => {}
+        1 => transform_row_f32(row, RHT256_FIXED_SEED, 0, ROLE_RHT256_FIXED, 0),
+        2 => transform_row_f32(row, 0, 0, ROLE_WHT256, 0),
+        other => panic!("unsupported static RHT mode {other}"),
+    }
+}
+
+/// Apply static basis mode in-place and re-round every value to activation element `A`
+/// (matching `block_fwht_256` output publication bit-for-bit).
+#[inline(always)]
+pub fn transform_row_mode_published<A: seismic::cpu::Dense>(row: &mut [f32], mode: u32) {
+    if mode == 0 {
+        return;
+    }
+    transform_row_mode_f32(row, mode);
+    for value in row.iter_mut() {
+        *value = super::activation::publish::<A>(*value);
     }
 }

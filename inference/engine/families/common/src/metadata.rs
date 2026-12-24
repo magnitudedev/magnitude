@@ -4,9 +4,180 @@
 
 use crate::HeaderError;
 use magnitude_artifacts::gguf::{self, Directory, Element, Scalar, Value};
-use magnitude_family_contracts::ScaledActivations;
+use magnitude_family_contracts::{FamilyError, InputBasis, RoutedInputBasis, ScaledActivations};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+
+const INPUT_BASIS_PREFIX: &str = "magnitude.input_basis.";
+const INPUT_BASIS_VERSION_KEY: &str = "magnitude.input_basis.version";
+const INPUT_BASIS_KIND_KEY: &str = "magnitude.input_basis.kind";
+const INPUT_BASIS_SEED_KEY: &str = "magnitude.input_basis.seed";
+const INPUT_BASIS_VERSION_V1: u64 = 1;
+const INPUT_BASIS_KIND_RHT256: &str = "rht256";
+const INPUT_BASIS_KIND_WHT256: &str = "wht256";
+pub const INPUT_BASIS_BLOCK_SIZE: u64 = 256;
+
+/// Artifact-level `magnitude.input_basis.*` specification shared across model families.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum InputBasisSpec {
+    /// Randomized block-256 Walsh-Hadamard transform with per-layer SplitMix64 signs.
+    Rht256 { seed: u64 },
+    /// Self-inverse block-256 Walsh-Hadamard transform (`D = +1`, no seed).
+    Wht256,
+}
+
+impl InputBasisSpec {
+    pub const fn for_layer(self, layer: u32) -> RoutedInputBasis {
+        match self {
+            Self::Rht256 { seed } => RoutedInputBasis::Rht256 { seed, layer },
+            Self::Wht256 => RoutedInputBasis::Wht256,
+        }
+    }
+
+    pub const fn to_contract(self) -> InputBasis {
+        match self {
+            Self::Rht256 { seed } => InputBasis::Rht256 { seed },
+            Self::Wht256 => InputBasis::Wht256,
+        }
+    }
+
+    pub const fn kind_name(self) -> &'static str {
+        match self {
+            Self::Rht256 { .. } => INPUT_BASIS_KIND_RHT256,
+            Self::Wht256 => INPUT_BASIS_KIND_WHT256,
+        }
+    }
+
+    /// Whether this spec uses the universal fixed 256-bit `RHT256` mask (`seed = 0x52485432`)
+    /// or pure `WHT256` (`D = +1`), both of which are layer- and role-independent.
+    pub const fn is_universal_fixed(self) -> bool {
+        match self {
+            Self::Rht256 { seed } => seed == magnitude_artifacts::gguf::RHT256_FIXED_SEED,
+            Self::Wht256 => true,
+        }
+    }
+}
+
+/// Parse and strictly validate optional `magnitude.input_basis.*` metadata.
+///
+/// Returns `Ok(Some(spec))` for a valid v1 `rht256` or `wht256` declaration,
+/// `Ok(None)` when no `magnitude.input_basis.*` keys exist, and `Err` on any
+/// partial, duplicate, unknown, or unsupported declaration.
+pub fn parse_input_basis(directory: &Directory) -> Result<Option<InputBasisSpec>, FamilyError> {
+    let mut version: Option<&Value> = None;
+    let mut kind: Option<&Value> = None;
+    let mut seed: Option<&Value> = None;
+
+    for entry in &directory.metadata {
+        if !entry.name.starts_with(INPUT_BASIS_PREFIX) {
+            continue;
+        }
+        match entry.name.as_str() {
+            INPUT_BASIS_VERSION_KEY => {
+                if version.replace(&entry.value).is_some() {
+                    return Err(FamilyError::metadata(
+                        INPUT_BASIS_VERSION_KEY,
+                        "duplicate metadata key",
+                    ));
+                }
+            }
+            INPUT_BASIS_KIND_KEY => {
+                if kind.replace(&entry.value).is_some() {
+                    return Err(FamilyError::metadata(
+                        INPUT_BASIS_KIND_KEY,
+                        "duplicate metadata key",
+                    ));
+                }
+            }
+            INPUT_BASIS_SEED_KEY => {
+                if seed.replace(&entry.value).is_some() {
+                    return Err(FamilyError::metadata(
+                        INPUT_BASIS_SEED_KEY,
+                        "duplicate metadata key",
+                    ));
+                }
+            }
+            unknown => {
+                return Err(FamilyError::metadata(
+                    unknown,
+                    format!("unsupported input_basis metadata key {unknown}"),
+                ));
+            }
+        }
+    }
+
+    if version.is_none() && kind.is_none() && seed.is_none() {
+        return Ok(None);
+    }
+
+    let version_val = version
+        .ok_or_else(|| {
+            FamilyError::missing_metadata(
+                INPUT_BASIS_VERSION_KEY,
+                "missing magnitude.input_basis.version",
+            )
+        })?
+        .unsigned()
+        .ok_or_else(|| {
+            FamilyError::metadata(
+                INPUT_BASIS_VERSION_KEY,
+                "magnitude.input_basis.version must be an unsigned integer",
+            )
+        })?;
+    if version_val != INPUT_BASIS_VERSION_V1 {
+        return Err(FamilyError::metadata(
+            INPUT_BASIS_VERSION_KEY,
+            format!(
+                "unsupported magnitude.input_basis.version {version_val} (expected {INPUT_BASIS_VERSION_V1})"
+            ),
+        ));
+    }
+
+    let kind_val = kind
+        .ok_or_else(|| {
+            FamilyError::missing_metadata(
+                INPUT_BASIS_KIND_KEY,
+                "missing magnitude.input_basis.kind",
+            )
+        })?
+        .string()
+        .ok_or_else(|| {
+            FamilyError::metadata(
+                INPUT_BASIS_KIND_KEY,
+                "magnitude.input_basis.kind must be a string",
+            )
+        })?;
+
+    match kind_val {
+        INPUT_BASIS_KIND_RHT256 => {
+            let seed_val = match seed {
+                Some(value) => value.unsigned().ok_or_else(|| {
+                    FamilyError::metadata(
+                        INPUT_BASIS_SEED_KEY,
+                        "magnitude.input_basis.seed must be an unsigned integer (u64)",
+                    )
+                })?,
+                None => magnitude_artifacts::gguf::RHT256_FIXED_SEED,
+            };
+            Ok(Some(InputBasisSpec::Rht256 { seed: seed_val }))
+        }
+        INPUT_BASIS_KIND_WHT256 => {
+            if seed.is_some() {
+                return Err(FamilyError::metadata(
+                    INPUT_BASIS_SEED_KEY,
+                    "magnitude.input_basis.seed is not used by wht256",
+                ));
+            }
+            Ok(Some(InputBasisSpec::Wht256))
+        }
+        _ => Err(FamilyError::metadata(
+            INPUT_BASIS_KIND_KEY,
+            format!(
+                "unsupported magnitude.input_basis.kind {kind_val:?} (expected {INPUT_BASIS_KIND_RHT256:?} or {INPUT_BASIS_KIND_WHT256:?})"
+            ),
+        )),
+    }
+}
 
 /// Version-1 `<arch>.operand_recipe.*` schema parsed from GGUF metadata,
 /// mapping exact final GGUF tensor names to their dynamic activation recipes.
@@ -88,6 +259,11 @@ impl<'a> Metadata<'a> {
 
     pub(crate) fn directory(&self) -> &'a Directory {
         self.directory
+    }
+
+    /// Parse optional `magnitude.input_basis.*` metadata from this directory.
+    pub fn input_basis(&self) -> Result<Option<InputBasisSpec>, FamilyError> {
+        parse_input_basis(self.directory)
     }
 
     /// Explicitly accounts for a known non-semantic or provenance key in
@@ -697,5 +873,53 @@ mod tests {
             m.reject_rope_scaling(),
             Err(HeaderError::RopeScaling("yarn".into()))
         );
+    }
+
+    #[test]
+    fn input_basis_metadata_parses_rht256_wht256_and_rejects_malformed() {
+        assert_eq!(parse_input_basis(&directory(&[])).unwrap(), None);
+
+        let rht = directory(&[
+            ("magnitude.input_basis.version", Value::Scalar(Scalar::Unsigned(1))),
+            ("magnitude.input_basis.kind", Value::Scalar(Scalar::String("rht256".into()))),
+            ("magnitude.input_basis.seed", Value::Scalar(Scalar::Unsigned(42))),
+        ]);
+        assert_eq!(
+            parse_input_basis(&rht).unwrap(),
+            Some(InputBasisSpec::Rht256 { seed: 42 })
+        );
+
+        let wht = directory(&[
+            ("magnitude.input_basis.version", Value::Scalar(Scalar::Unsigned(1))),
+            ("magnitude.input_basis.kind", Value::Scalar(Scalar::String("wht256".into()))),
+        ]);
+        assert_eq!(parse_input_basis(&wht).unwrap(), Some(InputBasisSpec::Wht256));
+
+        let wht_with_seed = directory(&[
+            ("magnitude.input_basis.version", Value::Scalar(Scalar::Unsigned(1))),
+            ("magnitude.input_basis.kind", Value::Scalar(Scalar::String("wht256".into()))),
+            ("magnitude.input_basis.seed", Value::Scalar(Scalar::Unsigned(1))),
+        ]);
+        assert!(parse_input_basis(&wht_with_seed).is_err());
+
+        let rht_no_seed = directory(&[
+            ("magnitude.input_basis.version", Value::Scalar(Scalar::Unsigned(1))),
+            ("magnitude.input_basis.kind", Value::Scalar(Scalar::String("rht256".into()))),
+        ]);
+        let fixed = parse_input_basis(&rht_no_seed).unwrap().unwrap();
+        assert_eq!(
+            fixed,
+            InputBasisSpec::Rht256 {
+                seed: magnitude_artifacts::gguf::RHT256_FIXED_SEED
+            }
+        );
+        assert!(fixed.is_universal_fixed());
+
+        let rht_bad_seed = directory(&[
+            ("magnitude.input_basis.version", Value::Scalar(Scalar::Unsigned(1))),
+            ("magnitude.input_basis.kind", Value::Scalar(Scalar::String("rht256".into()))),
+            ("magnitude.input_basis.seed", Value::Scalar(Scalar::String("bad".into()))),
+        ]);
+        assert!(parse_input_basis(&rht_bad_seed).is_err());
     }
 }

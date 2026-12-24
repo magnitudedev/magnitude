@@ -31,13 +31,28 @@ inline float lane_sign(ulong h1, uint block_idx, uint lane_idx) {
     return (h2 & 1ul) == 0ul ? 1.0f : -1.0f;
 }
 
+constant constexpr uint RHT256_NEG_MASK[8] = {
+    0x20BC34D8u, 0xF2B42B43u, 0x7C172A2Eu, 0x06F6B8B3u,
+    0x927E0481u, 0xA67BA805u, 0x2A8A92A0u, 0x363BB1DBu,
+};
+
 // One 32-lane simdgroup transforms one 256-element block in registers (8 floats/lane, 0 shared memory).
 inline void fwht_256_simdgroup(thread float (&v)[8], ulong seed, uint layer, uint role_id, uint block_idx, uint lane) {
-    const ulong h1 = block_hash_prefix(seed, layer, role_id, block_idx);
-    const uint base = lane * 8u;
-    #pragma unroll
-    for (uint j = 0u; j < 8u; ++j) {
-        v[j] *= lane_sign(h1, block_idx, base + j);
+    if (role_id == 2u || layer == 0xFFFFFFFFu) {
+        // Pure WHT256 (D = +1).
+    } else if (role_id == 3u || layer == 0xFFFFFFFEu || seed == 0x52485432ul) {
+        const uint byte_mask = (RHT256_NEG_MASK[lane >> 2u] >> ((lane & 3u) << 3u)) & 0xFFu;
+        #pragma unroll
+        for (uint j = 0u; j < 8u; ++j) {
+            v[j] = as_type<float>(as_type<uint>(v[j]) ^ (((byte_mask >> j) & 1u) << 31u));
+        }
+    } else {
+        const ulong h1 = block_hash_prefix(seed, layer, role_id, block_idx);
+        const uint base = lane * 8u;
+        #pragma unroll
+        for (uint j = 0u; j < 8u; ++j) {
+            v[j] *= lane_sign(h1, block_idx, base + j);
+        }
     }
 
     // Stage 0 (stride 1)
@@ -82,6 +97,64 @@ inline void fwht_256_simdgroup(thread float (&v)[8], ulong seed, uint layer, uin
     #pragma unroll
     for (uint j = 0u; j < 8u; ++j) {
         v[j] *= 0.0625f;
+    }
+}
+
+// Compile-time static basis mode (`0`: identity, `1`: universal fixed RHT256_NEG_MASK,
+// `2`: pure WHT256 D=+1) with zero SplitMix64 hash ALU and zero runtime arguments.
+template <uint MODE>
+inline void fwht_256_simdgroup_mode(thread float (&v)[8], uint lane) {
+    if constexpr (MODE == 0u) {
+        return;
+    } else {
+        if constexpr (MODE == 1u) {
+            const uint byte_mask = (RHT256_NEG_MASK[lane >> 2u] >> ((lane & 3u) << 3u)) & 0xFFu;
+            #pragma unroll
+            for (uint j = 0u; j < 8u; ++j) {
+                v[j] = as_type<float>(as_type<uint>(v[j]) ^ (((byte_mask >> j) & 1u) << 31u));
+            }
+        }
+        // Stage 0 (stride 1)
+        #pragma unroll
+        for (uint j = 0u; j < 8u; j += 2u) {
+            const float a = v[j];
+            const float b = v[j + 1u];
+            v[j] = a + b;
+            v[j + 1u] = a - b;
+        }
+        // Stage 1 (stride 2)
+        #pragma unroll
+        for (uint g = 0u; g < 8u; g += 4u) {
+            #pragma unroll
+            for (uint j = 0u; j < 2u; ++j) {
+                const float a = v[g + j];
+                const float b = v[g + j + 2u];
+                v[g + j] = a + b;
+                v[g + j + 2u] = a - b;
+            }
+        }
+        // Stage 2 (stride 4)
+        #pragma unroll
+        for (uint j = 0u; j < 4u; ++j) {
+            const float a = v[j];
+            const float b = v[j + 4u];
+            v[j] = a + b;
+            v[j + 4u] = a - b;
+        }
+        // Stages 3..7 (strides 8..128) via simdgroup XOR shuffles
+        #pragma unroll
+        for (uint mask = 1u; mask < 32u; mask <<= 1u) {
+            const bool upper = (lane & mask) != 0u;
+            #pragma unroll
+            for (uint j = 0u; j < 8u; ++j) {
+                const float other = simd_shuffle_xor(v[j], ushort(mask));
+                v[j] = upper ? (other - v[j]) : (v[j] + other);
+            }
+        }
+        #pragma unroll
+        for (uint j = 0u; j < 8u; ++j) {
+            v[j] *= 0.0625f;
+        }
     }
 }
 

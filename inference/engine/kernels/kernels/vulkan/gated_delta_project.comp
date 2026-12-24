@@ -10,6 +10,9 @@
 // The projection's decoding launches stage their weights' tables (`packets.glsl`).
 #define PACKETS_CONFIG_STAGED_TABLES 1
 #include "lib/core/activation.glsl"
+#if SEISMIC_STATIC_QS != 0 || SEISMIC_STATIC_ZS != 0
+#define PROJECTION_SCALED
+#endif
 
 #if ELEMENT_KIND(SEISMIC_ELEMENT_A) != ELEMENT_BF16 && ELEMENT_KIND(SEISMIC_ELEMENT_A) != ELEMENT_F16
 #error "gated_delta_project requires a bf16 or f16 activation"
@@ -38,6 +41,11 @@ projection_epilogue recurrent_project_out(uint column) {
     return projection_store(SEISMIC_RESULT_0_OUT, SEISMIC_RESULT_0_STRIDE_0,
         SEISMIC_RESULT_0_STRIDE_1, uint64_t(column));
 }
+projection_epilogue recurrent_project_scaled_out(uint column, uint64_t scale_ptr, uint64_t extent, uint64_t stride) {
+    return projection_scaled_dense(recurrent_project_out(column),
+        scale_ptr, extent, stride, 0ul,
+        0ul, 0ul, 0ul, 0ul);
+}
 
 projection_weights recurrent_project_weight(uint64_t base, packets_rows16 geometry) {
     return projection_weights(base, geometry, PROJECT_K, 0ul, 1ul, 0u);
@@ -55,20 +63,40 @@ projection_weights recurrent_project_weight(uint64_t base, packets_rows16 geomet
 #define PROJECTION_WEIGHT1 recurrent_project_weight(SEISMIC_PTR(SEISMIC_BUFFER_GATE_WEIGHT), PACKETS_W1_ROWS)
 #define PROJECTION_WEIGHT2 recurrent_project_weight(SEISMIC_PTR(SEISMIC_BUFFER_ALPHA_WEIGHT), PACKETS_W2_ROWS)
 #define PROJECTION_WEIGHT3 recurrent_project_weight(SEISMIC_PTR(SEISMIC_BUFFER_BETA_WEIGHT), PACKETS_W3_ROWS)
-#define PROJECTION_OUTPUT0 recurrent_project_out(0u)
-#define PROJECTION_OUTPUT1 recurrent_project_out(PROJECT_QKV_ROWS)
+#define PROJECTION_OUTPUT0 recurrent_project_scaled_out(0u, SEISMIC_PTR(SEISMIC_BUFFER_QKV_SCALE), SEISMIC_DIM_QS, SEISMIC_QKV_SCALE_STRIDE_0)
+#define PROJECTION_OUTPUT1 recurrent_project_scaled_out(PROJECT_QKV_ROWS, SEISMIC_PTR(SEISMIC_BUFFER_GATE_SCALE), SEISMIC_DIM_ZS, SEISMIC_GATE_SCALE_STRIDE_0)
 #define PROJECTION_OUTPUT2 recurrent_project_out(PROJECT_QKV_ROWS + PROJECT_GATE_ROWS)
 #define PROJECTION_OUTPUT3 recurrent_project_out(PROJECT_QKV_ROWS + PROJECT_GATE_ROWS + PROJECT_HEAD_ROWS)
+#define PROJECTION_SEGMENT_RHT(s) \
+    ((SEISMIC_STATIC_RHT != 0 && ((SEISMIC_STATIC_RHT_MASK >> (s)) & 1) != 0) ? SEISMIC_STATIC_RHT : 0)
 
 // The normalized rows the stage launch formed.
 projection_prologue projected_rows(uint g) {
     return projection_plain(PROJECT_ACT, PROJECTION_STAGED, uint64_t(PROJECT_K), 1ul, PROJECT_K, 0ul);
 }
+#ifdef SEISMIC_BUFFER_SCRATCH_UNROTATED
+projection_prologue projected_rows_unrotated() {
+    return projection_plain(PROJECT_ACT, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_UNROTATED), uint64_t(PROJECT_K), 1ul,
+        PROJECT_K, 0ul);
+}
+#define PROJECTION_SEGMENT_ROWS(s) \
+    (PROJECTION_SEGMENT_RHT(s) != 0 ? projected_rows(0u) : projected_rows_unrotated())
+#endif
 
 #include "lib/projection/operator.glsl"
 
 // The `dense` projection's launches (`lib/projection/operator.glsl`).
-void gated_delta_project_stage() { projection_dense_stage(); }
+void gated_delta_project_stage() {
+#if SEISMIC_STATIC_RHT != 0 && SEISMIC_STATIC_RHT_MASK < 15
+    projection_stage_dual(projected_input(0u), gl_WorkGroupID.x, PROJECTION_STAGED,
+        SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_UNROTATED), PROJECTION_K, SEISMIC_STATIC_RHT);
+#elif SEISMIC_STATIC_RHT != 0
+    projection_stage(projection_rht(projected_input(0u), SEISMIC_STATIC_RHT), gl_WorkGroupID.x, PROJECTION_STAGED,
+        PROJECTION_K);
+#else
+    projection_dense_stage();
+#endif
+}
 void gated_delta_project_gemv1() { projection_segmented_gemv(1u); }
 void gated_delta_project_gemv2() { projection_segmented_gemv(2u); }
 void gated_delta_project_gemv4() { projection_segmented_gemv(4u); }

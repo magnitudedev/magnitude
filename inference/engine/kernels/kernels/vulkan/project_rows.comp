@@ -56,9 +56,11 @@ projection_prologue projected_rows(uint g) {
 
 // Group `g`'s output columns.
 projection_epilogue projected_output(uint g) {
-    return projection_scaled(projection_store(SEISMIC_RESULT_0_OUT,
+    return projection_scaled_dense(projection_store(SEISMIC_RESULT_0_OUT,
         SEISMIC_RESULT_0_STRIDE_0, SEISMIC_RESULT_0_STRIDE_1, uint64_t(g) * SEISMIC_DIM_N),
-        projection_scale_factor(SEISMIC_PTR(SEISMIC_BUFFER_WEIGHT_SCALE), SEISMIC_DIM_WS, 0ul, 0ul), 1.0);
+        SEISMIC_PTR(SEISMIC_BUFFER_WEIGHT_SCALE), SEISMIC_DIM_WS, SEISMIC_WEIGHT_SCALE_STRIDE_0,
+        uint64_t(g) * SEISMIC_DIM_N,
+        0ul, 0ul, 0ul, 0ul);
 }
 
 // Group `g`'s N weight rows.

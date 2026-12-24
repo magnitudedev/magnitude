@@ -19,13 +19,52 @@ constexpr int EXPERT_RECIPE = projection::OperandRecipe<packets::W0_OPERAND_RECI
 constexpr int SHARED_RECIPE = projection::OperandRecipe<packets::W1_OPERAND_RECIPE>::RECIPE;
 constexpr bool EXPERT_NVFP4 = EXPERT_RECIPE != 0;
 constexpr bool SHARED_NVFP4 = SHARED_RECIPE != 0;
+#ifdef SEISMIC_BUFFER_SCRATCH_RHT_EXPERT_OPERANDS
+constexpr bool EXPERT_RHT_STAGED = true;
+#define EXPERT_RHT_ROWS SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_RHT_EXPERT_OPERANDS)
+#define EXPERT_RHT_STRIDE_0 (SEISMIC_DIM_K * SEISMIC_DIM_F)
+#define EXPERT_RHT_STRIDE_1 SEISMIC_DIM_F
+#define ROUTED_OUTPUT_RHT_STAGE_EXPERT(b, K)                                                                       \
+    do {                                                                                                           \
+        const projection::u64 m = (b) / (K), k = (b) % (K);                                                        \
+        const Pro row{SEISMIC_PTR(SEISMIC_BUFFER_EXPERT_PRODUCT) +                                                 \
+                          (m * SEISMIC_EXPERT_PRODUCT_STRIDE_0 + k * SEISMIC_EXPERT_PRODUCT_STRIDE_1) * 2,         \
+                      0, projection::AllRows{}};                                                                   \
+        projection::form_gemv_row(projection::with_rht<SEISMIC_STATIC_RHT>(row), 0, SEISMIC_DIM_F,                 \
+                                  SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_RHT_EXPERT_OPERANDS) + (b) * SEISMIC_DIM_F * 2); \
+    } while (0)
+#else
+constexpr bool EXPERT_RHT_STAGED = false;
+#define EXPERT_RHT_ROWS SEISMIC_PTR(SEISMIC_BUFFER_EXPERT_PRODUCT)
+#define EXPERT_RHT_STRIDE_0 SEISMIC_EXPERT_PRODUCT_STRIDE_0
+#define EXPERT_RHT_STRIDE_1 SEISMIC_EXPERT_PRODUCT_STRIDE_1
+#define ROUTED_OUTPUT_RHT_STAGE_EXPERT(b, K) do {} while (0)
+#endif
+#ifdef SEISMIC_BUFFER_SCRATCH_RHT_SHARED_OPERANDS
+constexpr bool SHARED_RHT_STAGED = true;
+#define SHARED_RHT_ROWS SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_RHT_SHARED_OPERANDS)
+#define SHARED_RHT_STRIDE_0 SEISMIC_DIM_S
+#define ROUTED_OUTPUT_RHT_STAGE_SHARED(m)                                                                          \
+    do {                                                                                                           \
+        const Pro row{SEISMIC_PTR(SEISMIC_BUFFER_SHARED_PRODUCT) + (m) * SEISMIC_SHARED_PRODUCT_STRIDE_0 * 2, 0,   \
+                      projection::AllRows{}};                                                                      \
+        projection::form_gemv_row(projection::with_rht<SEISMIC_STATIC_SRHT>(row), 0, SEISMIC_DIM_S,                \
+                                  SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_RHT_SHARED_OPERANDS) + (m) * SEISMIC_DIM_S * 2); \
+    } while (0)
+#else
+constexpr bool SHARED_RHT_STAGED = false;
+#define SHARED_RHT_ROWS SEISMIC_PTR(SEISMIC_BUFFER_SHARED_PRODUCT)
+#define SHARED_RHT_STRIDE_0 SEISMIC_SHARED_PRODUCT_STRIDE_0
+#define ROUTED_OUTPUT_RHT_STAGE_SHARED(m) do {} while (0)
+#endif
+
 #define EXPERT_ROWS \
-    (EXPERT_NVFP4 ? SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_EXPERT_DOWN_OPERANDS) : SEISMIC_PTR(SEISMIC_BUFFER_EXPERT_PRODUCT))
-#define EXPERT_STRIDE_0 (EXPERT_NVFP4 ? SEISMIC_DIM_K * SEISMIC_DIM_F : SEISMIC_EXPERT_PRODUCT_STRIDE_0)
-#define EXPERT_STRIDE_1 (EXPERT_NVFP4 ? SEISMIC_DIM_F : SEISMIC_EXPERT_PRODUCT_STRIDE_1)
+    (EXPERT_NVFP4 ? SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_EXPERT_DOWN_OPERANDS) : EXPERT_RHT_ROWS)
+#define EXPERT_STRIDE_0 (EXPERT_NVFP4 ? SEISMIC_DIM_K * SEISMIC_DIM_F : EXPERT_RHT_STRIDE_0)
+#define EXPERT_STRIDE_1 (EXPERT_NVFP4 ? SEISMIC_DIM_F : EXPERT_RHT_STRIDE_1)
 #define SHARED_ROWS \
-    (SHARED_NVFP4 ? SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_SHARED_DOWN_OPERANDS) : SEISMIC_PTR(SEISMIC_BUFFER_SHARED_PRODUCT))
-#define SHARED_STRIDE_0 (SHARED_NVFP4 ? SEISMIC_DIM_S : SEISMIC_SHARED_PRODUCT_STRIDE_0)
+    (SHARED_NVFP4 ? SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_SHARED_DOWN_OPERANDS) : SHARED_RHT_ROWS)
+#define SHARED_STRIDE_0 (SHARED_NVFP4 ? SEISMIC_DIM_S : SHARED_RHT_STRIDE_0)
 
 // Where choice (m, k) of `expert` reads its down weights: a bank record, or
 // its tier record in place. In the kernel's own scope, where its ports are.
@@ -62,22 +101,29 @@ struct SharedPublishEpi {
     }
 };
 
+#define ROUTED_OUTPUT_RHT_STAGE_BODY                                                                               \
+    seismic_dependency_start();                                                                                    \
+    const projection::u64 K = SEISMIC_DIM_K, b = blockIdx.x;                                                       \
+    if (b < SEISMIC_DIM_M * K) {                                                                                   \
+        ROUTED_OUTPUT_RHT_STAGE_EXPERT(b, K);                                                                      \
+    } else {                                                                                                       \
+        ROUTED_OUTPUT_RHT_STAGE_SHARED(b - SEISMIC_DIM_M * K);                                                     \
+    }
+
 #define ROUTED_OUTPUT_STAGE_BODY                                                                                   \
     seismic_dependency_start();                                                                                    \
     const projection::u64 K = SEISMIC_DIM_K, b = blockIdx.x;                                                       \
     if (b < SEISMIC_DIM_M * K) {                                                                                   \
         if constexpr (EXPERT_NVFP4) {                                                                              \
             const projection::u64 m = b / K, k = b % K;                                                            \
-            const Pro row{SEISMIC_PTR(SEISMIC_BUFFER_EXPERT_PRODUCT) +                                             \
-                              (m * SEISMIC_EXPERT_PRODUCT_STRIDE_0 + k * SEISMIC_EXPERT_PRODUCT_STRIDE_1) * 2,     \
-                          0, projection::AllRows{}};                                                               \
+            const Pro row{EXPERT_RHT_ROWS + (m * EXPERT_RHT_STRIDE_0 + k * EXPERT_RHT_STRIDE_1) * 2, 0,            \
+                          projection::AllRows{}};                                                                  \
             projection::form_gemv_row(projection::Operands<EXPERT_RECIPE, Pro>{row}, 0, SEISMIC_DIM_F,             \
                                       SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_EXPERT_DOWN_OPERANDS) + b * SEISMIC_DIM_F * 2); \
         }                                                                                                          \
     } else if constexpr (SHARED_NVFP4) {                                                                           \
         const projection::u64 m = b - SEISMIC_DIM_M * K;                                                           \
-        const Pro row{SEISMIC_PTR(SEISMIC_BUFFER_SHARED_PRODUCT) + m * SEISMIC_SHARED_PRODUCT_STRIDE_0 * 2, 0,     \
-                      projection::AllRows{}};                                                                      \
+        const Pro row{SHARED_RHT_ROWS + m * SHARED_RHT_STRIDE_0 * 2, 0, projection::AllRows{}};                    \
         projection::form_gemv_row(projection::Operands<SHARED_RECIPE, Pro>{row}, 0, SEISMIC_DIM_S,                 \
                                   SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_SHARED_DOWN_OPERANDS) + m * SEISMIC_DIM_S * 2); \
     }
@@ -99,38 +145,74 @@ struct SharedPublishEpi {
     constexpr bool USE_SHARED_ROW = projection::shared_row_fits<MAX_W, packets::W0, packets::W1>();                \
     if (slot < K) {                                                                                                \
         const int *routes = reinterpret_cast<const int *>(SEISMIC_PTR(SEISMIC_BUFFER_ROUTES));                     \
-        const slab::Matrix down =                                                                                  \
-            DOWN_WEIGHTS(m, slot, routes[m * SEISMIC_ROUTES_STRIDE_0 + slot * SEISMIC_ROUTES_STRIDE_1]);           \
+        const int expert = routes[m * SEISMIC_ROUTES_STRIDE_0 + slot * SEISMIC_ROUTES_STRIDE_1];                   \
+        const slab::Matrix down = DOWN_WEIGHTS(m, slot, expert);                                                   \
         if (down.stack == nullptr) {                                                                               \
             seismic_dependency_start();                                                                            \
             routed::zero_block_rows<Shape>(H, [&](projection::u64 n) { epi.published.put(n * s2, 0.0f); });        \
         } else {                                                                                                   \
             projection::stage_points(ExpertReaders{});                                                             \
-            const Pro raw_row{SEISMIC_PTR(SEISMIC_BUFFER_EXPERT_PRODUCT) +                                         \
-                                  (m * SEISMIC_EXPERT_PRODUCT_STRIDE_0 + slot * SEISMIC_EXPERT_PRODUCT_STRIDE_1) * 2, \
+            constexpr bool EXPERT_INLINE_RHT = (SEISMIC_STATIC_RHT != 0) && USE_SHARED_ROW;                        \
+            constexpr bool EXPERT_STAGED_RHT = (SEISMIC_STATIC_RHT != 0) && !USE_SHARED_ROW;                       \
+            static_assert(!EXPERT_INLINE_RHT || !EXPERT_NVFP4,                                                     \
+                          "inline expert RHT requires rounded operands");                                          \
+            static_assert(!EXPERT_STAGED_RHT || EXPERT_RHT_STAGED,                                                 \
+                          "staged expert RHT requires rht_expert_operands scratch");                               \
+            const projection::u8 *expert_src =                                                                     \
+                EXPERT_STAGED_RHT ? EXPERT_RHT_ROWS : SEISMIC_PTR(SEISMIC_BUFFER_EXPERT_PRODUCT);                  \
+            const projection::u64 expert_s0 = EXPERT_STAGED_RHT ? EXPERT_RHT_STRIDE_0 : SEISMIC_EXPERT_PRODUCT_STRIDE_0; \
+            const projection::u64 expert_s1 = EXPERT_STAGED_RHT ? EXPERT_RHT_STRIDE_1 : SEISMIC_EXPERT_PRODUCT_STRIDE_1; \
+            const Pro raw_row{expert_src + (m * expert_s0 + slot * expert_s1) * 2,                                 \
                               0, projection::AllRows{}};                                                           \
+            const auto expert_epi = projection::scaling<(SEISMIC_DIM_DS != 0), (SEISMIC_DIM_DR > 1), false>::wrap( \
+                epi,                                                                                               \
+                projection::scale_ref<(SEISMIC_DIM_DR > 1)>(SEISMIC_PTR(SEISMIC_BUFFER_DOWN_SCALE),                \
+                                                            SEISMIC_DIM_DS, SEISMIC_DOWN_SCALE_STRIDE_0,           \
+                                                            (projection::u64)expert, SEISMIC_DOWN_SCALE_STRIDE_1), \
+                projection::ScaleRef<false>{1.0f});                                                                \
+            const auto expert_pro = projection::Operands<                                                          \
+                EXPERT_RECIPE, projection::WithRht<EXPERT_INLINE_RHT ? SEISMIC_STATIC_RHT : 0, Pro>>{              \
+                projection::with_rht<EXPERT_INLINE_RHT ? SEISMIC_STATIC_RHT : 0>(raw_row)};                        \
             projection::gemv_segment_ready<Shape>(                                                                 \
                 shared,                                                                                            \
                 projection::one_row_source_after_dependency<USE_SHARED_ROW>(                                       \
-                    projection::Operands<EXPERT_RECIPE, Pro>{raw_row}, SEISMIC_DIM_F,                              \
+                    expert_pro, SEISMIC_DIM_F,                                                                     \
                     EXPERT_NVFP4                                                                                   \
                         ? SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_EXPERT_DOWN_OPERANDS) +                               \
                               (m * K + slot) * SEISMIC_DIM_F * 2                                                   \
                         : nullptr),                                                                                \
-                1u, SEISMIC_DIM_F / 64, group, H, PACKETS_MATRIX(KERNEL_W0, down), projection::NoWeight{}, epi);    \
+                1u, SEISMIC_DIM_F / 64, group, H, PACKETS_MATRIX(KERNEL_W0, down), projection::NoWeight{},         \
+                expert_epi);                                                                                       \
         }                                                                                                          \
     } else {                                                                                                       \
         projection::stage_points(SharedReaders{});                                                                 \
-        const Pro raw_row{SEISMIC_PTR(SEISMIC_BUFFER_SHARED_PRODUCT) + m * SEISMIC_SHARED_PRODUCT_STRIDE_0 * 2,    \
-                          0, projection::AllRows{}};                                                               \
+        constexpr bool SHARED_INLINE_RHT = (SEISMIC_STATIC_SRHT != 0) && USE_SHARED_ROW;                           \
+        constexpr bool SHARED_STAGED_RHT = (SEISMIC_STATIC_SRHT != 0) && !USE_SHARED_ROW;                          \
+        static_assert(!SHARED_INLINE_RHT || !SHARED_NVFP4,                                                         \
+                      "inline shared RHT requires rounded operands");                                              \
+        static_assert(!SHARED_STAGED_RHT || SHARED_RHT_STAGED,                                                     \
+                      "staged shared RHT requires rht_shared_operands scratch");                                   \
+        const projection::u8 *shared_src =                                                                         \
+            SHARED_STAGED_RHT ? SHARED_RHT_ROWS : SEISMIC_PTR(SEISMIC_BUFFER_SHARED_PRODUCT);                      \
+        const projection::u64 shared_s0 = SHARED_STAGED_RHT ? SHARED_RHT_STRIDE_0 : SEISMIC_SHARED_PRODUCT_STRIDE_0; \
+        const Pro raw_row{shared_src + m * shared_s0 * 2, 0, projection::AllRows{}};                               \
+        const auto shared_epi = projection::scaling<(SEISMIC_DIM_SDS != 0), (SEISMIC_DIM_SDS > 1), false>::wrap(   \
+            epi,                                                                                                   \
+            projection::dense_scale_ref<(SEISMIC_DIM_SDS > 1)>(SEISMIC_PTR(SEISMIC_BUFFER_SHARED_DOWN_SCALE),      \
+                                                               SEISMIC_DIM_SDS,                                    \
+                                                               SEISMIC_SHARED_DOWN_SCALE_STRIDE_0),                \
+            projection::ScaleRef<false>{1.0f});                                                                    \
+        const auto shared_pro = projection::Operands<                                                              \
+            SHARED_RECIPE, projection::WithRht<SHARED_INLINE_RHT ? SEISMIC_STATIC_SRHT : 0, Pro>>{                 \
+            projection::with_rht<SHARED_INLINE_RHT ? SEISMIC_STATIC_SRHT : 0>(raw_row)};                           \
         projection::gemv_segment_ready<Shape>(                                                                     \
             shared,                                                                                                \
             projection::one_row_source_after_dependency<USE_SHARED_ROW>(                                           \
-                projection::Operands<SHARED_RECIPE, Pro>{raw_row}, SEISMIC_DIM_S,                                  \
+                shared_pro, SEISMIC_DIM_S,                                                                         \
                 SHARED_NVFP4 ? SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_SHARED_DOWN_OPERANDS) + m * SEISMIC_DIM_S * 2    \
                              : nullptr),                                                                           \
             1u, SEISMIC_DIM_S / 64, group, H, KERNEL_W1_AT(SEISMIC_PTR(SEISMIC_BUFFER_SHARED_DOWN)),               \
-            projection::NoWeight{}, epi);                                                                          \
+            projection::NoWeight{}, shared_epi);                                                                   \
     }                                                                                                              \
     ROUTED_OUTPUT_ARRIVED(m, static_cast<unsigned>(K) + 1u, m * gridDim.x + blockIdx.x, blockIdx.x * CHANNELS, CHANNELS)
 
@@ -148,8 +230,10 @@ struct SharedPublishEpi {
     const projection::u64 group = Shape::tile_group();                                                             \
     const projection::u64 s2 = ROUTED_PUBLISHED_S2;                                                                \
     const element::Out<activation::Act> published = ROUTED_PUBLISHED_OUT;                                          \
-    constexpr bool EXPERT_INBLOCK = (NB == 1) && routed::gathered_inblock_op<EXPERT_RECIPE>(SEISMIC_DIM_F);        \
-    constexpr bool SHARED_INBLOCK = (NB == 1) && routed::gathered_inblock_op<SHARED_RECIPE>(SEISMIC_DIM_S);        \
+    constexpr bool EXPERT_INBLOCK =                                                                                \
+        (NB == 1) && (SEISMIC_STATIC_RHT == 0) && routed::gathered_inblock_op<EXPERT_RECIPE>(SEISMIC_DIM_F);       \
+    constexpr bool SHARED_INBLOCK =                                                                                \
+        (NB == 1) && (SEISMIC_STATIC_SRHT == 0) && routed::gathered_inblock_op<SHARED_RECIPE>(SEISMIC_DIM_S);      \
     if (blockIdx.y < choices) {                                                                                    \
         const projection::u64 m = blockIdx.y / K, slot = blockIdx.y % K;                                           \
         const int *routes = reinterpret_cast<const int *>(SEISMIC_PTR(SEISMIC_BUFFER_ROUTES));                     \
@@ -162,7 +246,13 @@ struct SharedPublishEpi {
         const projection::u64 row1 = EXPERT_INBLOCK ? SEISMIC_EXPERT_PRODUCT_STRIDE_1 : EXPERT_STRIDE_1;           \
         if (routed::gather(table, record, (unsigned)M, (unsigned)K, choice, row0, row1, ROUTED_PUBLISHED_S0,       \
                            ROUTED_PUBLISHED_S1)) {                                                                 \
-            const GatheredPublishEpi epi{published, table.products, s2};                                           \
+            const auto epi = projection::scaling<(SEISMIC_DIM_DS != 0), (SEISMIC_DIM_DR > 1), false>::wrap(        \
+                GatheredPublishEpi{published, table.products, s2},                                                 \
+                projection::scale_ref<(SEISMIC_DIM_DR > 1)>(SEISMIC_PTR(SEISMIC_BUFFER_DOWN_SCALE),                \
+                                                            SEISMIC_DIM_DS, SEISMIC_DOWN_SCALE_STRIDE_0,           \
+                                                            (projection::u64)table.expert,                         \
+                                                            SEISMIC_DOWN_SCALE_STRIDE_1),                          \
+                projection::ScaleRef<false>{1.0f});                                                                \
             const slab::Matrix down = DOWN_WEIGHTS(m, slot, table.expert);                                         \
             if (down.stack == nullptr) {                                                                           \
                 seismic_dependency_start();                                                                        \
@@ -180,7 +270,12 @@ struct SharedPublishEpi {
         }                                                                                                          \
     } else {                                                                                                       \
         projection::stage_points(SharedReaders{});                                                                 \
-        const SharedPublishEpi epi{published.offset(K * (ROUTED_PUBLISHED_S1)), ROUTED_PUBLISHED_S0, s2};          \
+        const auto epi = projection::scaling<(SEISMIC_DIM_SDS != 0), (SEISMIC_DIM_SDS > 1), false>::wrap(          \
+            SharedPublishEpi{published.offset(K * (ROUTED_PUBLISHED_S1)), ROUTED_PUBLISHED_S0, s2},                \
+            projection::dense_scale_ref<(SEISMIC_DIM_SDS > 1)>(SEISMIC_PTR(SEISMIC_BUFFER_SHARED_DOWN_SCALE),      \
+                                                               SEISMIC_DIM_SDS,                                    \
+                                                               SEISMIC_SHARED_DOWN_SCALE_STRIDE_0),                \
+            projection::ScaleRef<false>{1.0f});                                                                    \
         if constexpr (SHARED_INBLOCK) {                                                                            \
             routed::gemv_inblock<Shape, SHARED_RECIPE, true>(                                                      \
                 shared, SEISMIC_PTR(SEISMIC_BUFFER_SHARED_PRODUCT),                                                \

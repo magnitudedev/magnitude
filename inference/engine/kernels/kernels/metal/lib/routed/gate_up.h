@@ -45,16 +45,19 @@ typedef projection::operands<OPERAND_RECIPE> Operands;
                 simdgroups * 32);                                                                                      \
         return;                                                                                                        \
     }                                                                                                                  \
-    const auto in = routed::activation(normalized + m * SEISMIC_NORMALIZED_STRIDE_0 * A::bytes,                        \
-        SEISMIC_NORMALIZED_STRIDE_0, SEISMIC_NORMALIZED_STRIDE_1, uint(SEISMIC_DIM_H));                                \
+    const auto in = projection::with_rht<uint(SEISMIC_STATIC_RHT)>(routed::activation(normalized + m * SEISMIC_NORMALIZED_STRIDE_0 * A::bytes,                        \
+        SEISMIC_NORMALIZED_STRIDE_0, SEISMIC_NORMALIZED_STRIDE_1, uint(SEISMIC_DIM_H)));                               \
     const auto gate = routed::expert_matrix<packets::W0>(routed::Experts{expert_gate, tier_gate}, source,              \
         KERNEL_W0_LAYOUT(SEISMIC_DIM_H), SEISMIC_DIM_H);                                                               \
     const auto up = routed::expert_matrix<packets::W1>(routed::Experts{expert_up, tier_up}, source,                    \
         KERNEL_W1_LAYOUT(SEISMIC_DIM_H), SEISMIC_DIM_H);                                                               \
-    const auto out = projection::scaling<(SEISMIC_DIM_GS + SEISMIC_DIM_US != 0)>::wrap(                                \
+    const auto out = projection::scaling<(SEISMIC_DIM_GS + SEISMIC_DIM_US != 0), (SEISMIC_DIM_GR > 1),                 \
+        (SEISMIC_DIM_UR > 1)>::wrap(                                                                                   \
         projection::Glu<A>{choice, 0, ROUTED_GATE_UP_PRODUCT_STRIDE_2, int(SEISMIC_PARAM_ACTIVATION)},                 \
-        projection::scale_factor(gate_scale, SEISMIC_DIM_GS, SEISMIC_GATE_SCALE_STRIDE_0, ulong(expert)),              \
-        projection::scale_factor(up_scale, SEISMIC_DIM_US, SEISMIC_UP_SCALE_STRIDE_0, ulong(expert)));                 \
+        projection::scale_ref<(SEISMIC_DIM_GR > 1)>(gate_scale, SEISMIC_DIM_GS, SEISMIC_GATE_SCALE_STRIDE_0,           \
+            ulong(expert), SEISMIC_GATE_SCALE_STRIDE_1),                                                               \
+        projection::scale_ref<(SEISMIC_DIM_UR > 1)>(up_scale, SEISMIC_DIM_US, SEISMIC_UP_SCALE_STRIDE_0,               \
+            ulong(expert), SEISMIC_UP_SCALE_STRIDE_1));                                                                \
     PROJECTION_OPERANDS_SHARED(globals, OPERAND_RECIPE);                                                               \
     const auto x = Operands::rows(in, 1u, uint(SEISMIC_DIM_H), globals, simdgroups, sg, lane);                         \
     projection::gemv_paired_runtime<packets::W0, packets::W1, ROWS, 1, LANES>(x, out, gate, up, 1,                     \
@@ -93,16 +96,19 @@ typedef projection::operands<OPERAND_RECIPE> Operands;
                 sg * 32 + lane, simdgroups * 32);                                                                      \
         return;                                                                                                        \
     }                                                                                                                  \
-    const auto in = routed::activation(normalized + m * SEISMIC_NORMALIZED_STRIDE_0 * A::bytes,                        \
-        SEISMIC_NORMALIZED_STRIDE_0, SEISMIC_NORMALIZED_STRIDE_1, uint(SEISMIC_DIM_H));                                \
+    const auto in = projection::with_rht<uint(SEISMIC_STATIC_RHT)>(routed::activation(normalized + m * SEISMIC_NORMALIZED_STRIDE_0 * A::bytes,                        \
+        SEISMIC_NORMALIZED_STRIDE_0, SEISMIC_NORMALIZED_STRIDE_1, uint(SEISMIC_DIM_H)));                               \
     const auto gate = routed::expert_matrix<packets::W0>(routed::Experts{expert_gate, tier_gate}, source,              \
         KERNEL_W0_LAYOUT(SEISMIC_DIM_H), SEISMIC_DIM_H);                                                               \
     const auto up = routed::expert_matrix<packets::W1>(routed::Experts{expert_up, tier_up}, source,                    \
         KERNEL_W1_LAYOUT(SEISMIC_DIM_H), SEISMIC_DIM_H);                                                               \
-    const auto out = projection::scaling<(SEISMIC_DIM_GS + SEISMIC_DIM_US != 0)>::wrap(                                \
+    const auto out = projection::scaling<(SEISMIC_DIM_GS + SEISMIC_DIM_US != 0), (SEISMIC_DIM_GR > 1),                 \
+        (SEISMIC_DIM_UR > 1)>::wrap(                                                                                   \
         projection::Glu<A>{product_row, 0, ROUTED_GATE_UP_PRODUCT_STRIDE_2, int(SEISMIC_PARAM_ACTIVATION)},            \
-        projection::scale_factor(gate_scale, SEISMIC_DIM_GS, SEISMIC_GATE_SCALE_STRIDE_0, ulong(entry.expert)),        \
-        projection::scale_factor(up_scale, SEISMIC_DIM_US, SEISMIC_UP_SCALE_STRIDE_0, ulong(entry.expert)));           \
+        projection::scale_ref<(SEISMIC_DIM_GR > 1)>(gate_scale, SEISMIC_DIM_GS, SEISMIC_GATE_SCALE_STRIDE_0,           \
+            ulong(entry.expert), SEISMIC_GATE_SCALE_STRIDE_1),                                                         \
+        projection::scale_ref<(SEISMIC_DIM_UR > 1)>(up_scale, SEISMIC_DIM_US, SEISMIC_UP_SCALE_STRIDE_0,               \
+            ulong(entry.expert), SEISMIC_UP_SCALE_STRIDE_1));                                                          \
     PROJECTION_OPERANDS_SHARED(globals, OPERAND_RECIPE);                                                               \
     const auto x = Operands::rows(in, 1u, uint(SEISMIC_DIM_H), globals, simdgroups, sg, lane);                         \
     projection::gemv_paired_runtime<packets::W0, packets::W1, ROWS, 1, LANES>(x, out, gate, up, 1, SEISMIC_DIM_F,      \
@@ -140,16 +146,17 @@ typedef projection::operands<OPERAND_RECIPE> Operands;
         KERNEL_W0_LAYOUT(SEISMIC_DIM_H), SEISMIC_DIM_H);                                                               \
     const auto up = routed::expert_matrix<packets::W1>(routed::Experts{expert_up, tier_up}, source,                    \
         KERNEL_W1_LAYOUT(SEISMIC_DIM_H), SEISMIC_DIM_H);                                                               \
-    const float gate_sc = projection::scale_factor(gate_scale, SEISMIC_DIM_GS, SEISMIC_GATE_SCALE_STRIDE_0,            \
-        ulong(chosen.expert));                                                                                         \
-    const float up_sc = projection::scale_factor(up_scale, SEISMIC_DIM_US, SEISMIC_UP_SCALE_STRIDE_0,                  \
-        ulong(chosen.expert));                                                                                         \
+    const auto gate_sc = projection::scale_ref<(SEISMIC_DIM_GR > 1)>(gate_scale, SEISMIC_DIM_GS,                       \
+        SEISMIC_GATE_SCALE_STRIDE_0, ulong(chosen.expert), SEISMIC_GATE_SCALE_STRIDE_1);                               \
+    const auto up_sc = projection::scale_ref<(SEISMIC_DIM_UR > 1)>(up_scale, SEISMIC_DIM_US,                           \
+        SEISMIC_UP_SCALE_STRIDE_0, ulong(chosen.expert), SEISMIC_UP_SCALE_STRIDE_1);                                   \
     const uint rows = chosen.count;                                                                                    \
     PROJECTION_OPERANDS_SHARED(globals, OPERAND_RECIPE);                                                               \
     if constexpr (IS_MATRIX) {                                                                                         \
         const projection::Plain<A, routed::Listed> in{normalized, SEISMIC_NORMALIZED_STRIDE_0,                         \
             SEISMIC_NORMALIZED_STRIDE_1, uint(SEISMIC_DIM_H), routed::Listed{chosen.rows}};                            \
-        const auto out = projection::scaling<(SEISMIC_DIM_GS + SEISMIC_DIM_US != 0)>::wrap(                            \
+        const auto out = projection::scaling<(SEISMIC_DIM_GS + SEISMIC_DIM_US != 0), (SEISMIC_DIM_GR > 1),             \
+            (SEISMIC_DIM_UR > 1)>::wrap(                                                                               \
             routed::ChoiceRows<projection::Glu<A>>{                                                                    \
                 projection::Glu<A>{product, 1, ROUTED_GATE_UP_PRODUCT_STRIDE_2, int(SEISMIC_PARAM_ACTIVATION)},        \
                 chosen.products},                                                                                      \
@@ -162,9 +169,10 @@ typedef projection::operands<OPERAND_RECIPE> Operands;
             const uint chunk = min(4u, rows - base);                                                                   \
             if (base > 0u)                                                                                             \
                 threadgroup_barrier(mem_flags::mem_threadgroup);                                                       \
-            const projection::Plain<A, routed::Listed> in{normalized, SEISMIC_NORMALIZED_STRIDE_0,                     \
-                SEISMIC_NORMALIZED_STRIDE_1, uint(SEISMIC_DIM_H), routed::Listed{chosen.rows + base}};                 \
-            const auto out = projection::scaling<(SEISMIC_DIM_GS + SEISMIC_DIM_US != 0)>::wrap(                        \
+            const auto in = projection::with_rht<uint(SEISMIC_STATIC_RHT)>(projection::Plain<A, routed::Listed>{normalized, SEISMIC_NORMALIZED_STRIDE_0,                     \
+                SEISMIC_NORMALIZED_STRIDE_1, uint(SEISMIC_DIM_H), routed::Listed{chosen.rows + base}});                \
+            const auto out = projection::scaling<(SEISMIC_DIM_GS + SEISMIC_DIM_US != 0), (SEISMIC_DIM_GR > 1),         \
+                (SEISMIC_DIM_UR > 1)>::wrap(                                                                           \
                 routed::ChoiceRows<projection::Glu<A>>{                                                                \
                     projection::Glu<A>{product, 1, ROUTED_GATE_UP_PRODUCT_STRIDE_2, int(SEISMIC_PARAM_ACTIVATION)},    \
                     chosen.products + base},                                                                           \

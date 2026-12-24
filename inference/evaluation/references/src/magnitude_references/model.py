@@ -27,8 +27,66 @@ import torch
 from gguf.constants import GGMLQuantizationType
 
 from magnitude_references import digest
-from magnitude_references.gguf import Package, TensorInfo, dequantize
+from magnitude_references.gguf import Package, TensorInfo, dequantize, is_elastic
 from magnitude_references.perturbation import UE8M0 as UE8M0_CODES, Format, Perturbation
+
+RHT256_FIXED_SEED = 0x52485432
+RHT256_NEG_MASK = (
+    0x20BC34D8, 0xF2B42B43, 0x7C172A2E, 0x06F6B8B3,
+    0x927E0481, 0xA67BA805, 0x2A8A92A0, 0x363BB1DB,
+)
+
+
+@cache
+def _hadamard_256(device_str: str) -> torch.Tensor:
+    h = torch.tensor([[1.0]], dtype=torch.float32)
+    while h.shape[0] < 256:
+        h = torch.cat((torch.cat((h, h), dim=1), torch.cat((h, -h), dim=1)), dim=0)
+    return (h / 16.0).to(torch.device(device_str))
+
+
+@cache
+def _rht256_signs(device_str: str) -> torch.Tensor:
+    signs = [-1.0 if ((RHT256_NEG_MASK[i >> 5] >> (i & 31)) & 1) else 1.0 for i in range(256)]
+    return torch.tensor(signs, dtype=torch.float32, device=torch.device(device_str))
+
+
+def _parse_input_basis(package: Package) -> str | None:
+    """Parse optional `magnitude.input_basis.*` metadata: None, `'wht256'`, or universal fixed `'rht256'`."""
+    meta = package.metadata
+    keys = [k for k in meta if k.startswith("magnitude.input_basis.")]
+    if not keys:
+        return None
+    version = meta.get("magnitude.input_basis.version")
+    kind = meta.get("magnitude.input_basis.kind")
+    if version is None or int(version.value) != 1:
+        raise ValueError(f"unsupported magnitude.input_basis.version: {version}")
+    if kind is None or not isinstance(kind.value, str):
+        raise ValueError(f"missing or invalid magnitude.input_basis.kind: {kind}")
+    if kind.value == "wht256":
+        if "magnitude.input_basis.seed" in meta:
+            raise ValueError("magnitude.input_basis.seed is not valid for wht256")
+        return "wht256"
+    if kind.value == "rht256":
+        seed = meta.get("magnitude.input_basis.seed")
+        if seed is not None and (isinstance(seed.value, bool) or not isinstance(seed.value, int) or int(seed.value) != RHT256_FIXED_SEED):
+            raise ValueError(f"unsupported rht256 seed {seed} (expected absent or {RHT256_FIXED_SEED:#x})")
+        return "rht256"
+    raise ValueError(f"unsupported magnitude.input_basis.kind {kind.value!r}")
+
+
+def _inverse_input_basis(value: torch.Tensor, basis: str | None) -> torch.Tensor:
+    """Unrotate stored rotated weights (`W_plain = (W_rot @ H_256) * D` for rht256, `W_rot @ H_256` for wht256)."""
+    if basis is None:
+        return value
+    k = value.shape[-1]
+    if k % 256 != 0:
+        raise ValueError(f"input basis {basis!r} requires K divisible by 256, got {tuple(value.shape)}")
+    dev = str(value.device)
+    out = torch.matmul(value.reshape(-1, 256), _hadamard_256(dev))
+    if basis == "rht256":
+        out = out * _rht256_signs(dev)
+    return out.reshape(value.shape)
 
 F32 = torch.float32
 # Where a row's bits can be its own (`digest.platform`'s rows_exact: Accelerate, nvpl), every product runs in calls
@@ -143,6 +201,7 @@ class Weights:
 
     def __init__(self, package: Package, device: torch.device, cache: bool, perturbation: Perturbation | None = None):
         self.package, self.device, self.cache, self.perturbation = package, device, cache, perturbation
+        self.input_basis = _parse_input_basis(package)
         set_threads(THREADS)  # this thread's team size (`THREADS`): the reference runs here
         assert not torch.backends.mkldnn.enabled, "oneDNN sizes its own teams from the host: a reference keeps it off"
         self.values: dict[str, torch.Tensor] = {}
@@ -206,10 +265,26 @@ class Weights:
     def scaled(self, name: str, value: torch.Tensor, rows: torch.Tensor | None = None,
                expert: int | None = None) -> torch.Tensor:
         """Stored values of `name` (only its `rows`, or only its `expert`'s matrix, when given) times their
-        companion scale."""
+        companion scale (and inverse input-basis rotation for Elastic tensors)."""
+        info = self.package.info(name)
+        if is_elastic(info.type):
+            if (scale := self.global_scale(name)) is not None:
+                if expert is not None:
+                    s = scale[0] if scale.numel() == 1 else scale[expert]
+                else:
+                    s = scale.reshape(*scale.shape, *([1] * (value.ndim - scale.ndim)))
+                value = value * s
+            if (row_scale := self.row_scale(name)) is not None:
+                if expert is not None:
+                    rs = row_scale[expert]
+                elif rows is not None:
+                    rs = row_scale[rows]
+                else:
+                    rs = row_scale
+                value = value * rs.unsqueeze(-1)
+            return _inverse_input_basis(value, self.input_basis)
         if (scale := self.global_scale(name)) is not None:
             return value * (scale if expert is None else scale[expert])
-        info = self.package.info(name)
         if info.type != GGMLQuantizationType.F8_E4M3:
             return value
         if rows is not None:
@@ -244,16 +319,25 @@ class Weights:
         return torch.from_numpy(tiles.factors(codes)).to(self.device)
 
     def global_scale(self, name: str) -> torch.Tensor | None:
-        """An NVFP4 tensor's second-level scale (`<base>.scale`: [1], or [experts] for stacked experts).
-        The format's value is fp4 * ue4m3 block scale * this scale; ggml applies it to the matmul output,
-        which is the same product."""
-        if self.package.info(name).type != GGMLQuantizationType.NVFP4:
+        """An NVFP4 or Elastic tensor's second-level scale (`<base>.scale`: [1], or [experts] for stacked experts)."""
+        kind = self.package.info(name).type
+        if kind != GGMLQuantizationType.NVFP4 and not is_elastic(kind):
             return None
         scale_name = name.removesuffix(".weight") + ".scale"
         if not self.package.has(scale_name):
             return None
         self.read.add(scale_name)
-        return torch.from_numpy(self.package.tensor(scale_name)).to(self.device)
+        return torch.from_numpy(self.decode(scale_name)).to(self.device)
+
+    def row_scale(self, name: str) -> torch.Tensor | None:
+        """An Elastic tensor's optional per-output-row FP16 scale (`<base>.row_scale`: [M] or [experts, M])."""
+        if not is_elastic(self.package.info(name).type):
+            return None
+        rs_name = name.removesuffix(".weight") + ".row_scale"
+        if not self.package.has(rs_name):
+            return None
+        self.read.add(rs_name)
+        return torch.from_numpy(self.decode(rs_name)).to(self.device)
 
     def expert(self, name: str, index: int) -> torch.Tensor:
         """One expert's matrix [rows, cols] of a stacked expert tensor (GGUF shape [cols, rows, experts])."""

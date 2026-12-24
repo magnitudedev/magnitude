@@ -798,6 +798,14 @@ struct Place {
                                                 step0 / 2 * 4 * S::CODES_WORDS,
                                             B::row_plane(Role::codes, seismic_words_value)),
                       words, 4 * S::CODES_WORDS, B::role_alignment(Role::codes));
+                if constexpr (S::HIGH_WORDS > 0) {
+                    constexpr u32 HIGH_KBLOCK = (B::kblock_columns() / S::TILE_COLUMNS) * 4u * S::HIGH_WORDS;
+                    store(tile_plane_byte<B, O>(destination, seismic_words_value, b, row0 + lane - r,
+                                                (u64(block) * S::MMA_ROWS + r) * HIGH_KBLOCK +
+                                                    step0 / 2 * 4 * S::HIGH_WORDS,
+                                                B::row_plane(Role::high, seismic_words_value)),
+                          words + S::CODES_WORDS, 4 * S::HIGH_WORDS, B::role_alignment(Role::high));
+                }
             }
         } else if constexpr (B::mma16() && B::grids()) {
             // A unit of whole k-blocks: per k-block the row's entry bytes, and its

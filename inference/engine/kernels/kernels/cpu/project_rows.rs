@@ -5,6 +5,7 @@
 // `project_rows_rows` projects ROWS of group g's weight rows against its
 // operand rows and publishes them in Y at the group's columns.
 
+use lib::core::functions;
 use lib::projection::projection;
 
 #[inline(always)]
@@ -14,7 +15,8 @@ fn project_rows_rows<L: Isa, E: Elements>(_l: L, cx: &Context<'_, E>, group: [u6
     let rows = projection::item_rows(group[0], cx.param_rows(), n);
     let (first, columns) = (g * n + rows.start, rows.len());
     let result = cx.result_0();
-    let scale = if cx.dim_ws() == 0 { 1.0 } else { cx.arg_weight_scale().get([0]) };
+    let weight_scale = cx.arg_weight_scale();
+    let scale = functions::dense_scale(cx.dim_ws(), |r| weight_scale.get([r]));
     // SAFETY: the form launch (or the operand's producer) wrote every row before this launch.
     let staged = unsafe { cx.scratch_rows().slice::<f32>(4 * g * m * k, m * k) };
     let quantized = (cx.param_int8() == 1).then(|| unsafe {
@@ -23,8 +25,8 @@ fn project_rows_rows<L: Isa, E: Elements>(_l: L, cx: &Context<'_, E>, group: [u6
     projection::project_staged_arithmetic(&cx.arg_weight(), first..first + columns, staged, quantized, |row, projected| {
         // SAFETY: each work item writes its own columns of every row.
         let mut out = unsafe { result.span_mut([row, first], columns) };
-        for (target, projected) in out.iter_mut().zip(projected) {
-            target.set(scale * *projected);
+        for (i, (target, projected)) in out.iter_mut().zip(projected).enumerate() {
+            target.set(scale.at(first + i) * *projected);
         }
     });
 }

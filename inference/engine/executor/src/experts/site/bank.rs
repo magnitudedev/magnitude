@@ -52,7 +52,7 @@ fn site_layer(
     output_norm: Option<std::sync::Arc<[f32]>>,
     pulse: &super::exchange::Pulse,
 ) -> Result<super::SiteLayer, String> {
-    use super::{SiteLayer, SiteRecords, SiteScales, SiteStorage, SiteTensors};
+    use super::{SiteLayer, SiteRecords, SiteScale, SiteScales, SiteStorage, SiteTensors};
     let Some(sited) = &layout.layers[index].sited else {
         return Err(format!("streamed layer {index}'s entries serve a CPU site its bank allocates none for"));
     };
@@ -69,8 +69,8 @@ fn site_layer(
         down: tensor(records.down)?,
     };
     // Each expert's second-level scales of each stack that has them, which
-    // the site layer admits (one a layer's expert).
-    let scales = |scale: &Option<Tensor>| -> Result<Option<std::sync::Arc<[f32]>>, String> {
+    // the site layer admits (per-expert `[E]`/`[E, 1]` or per-row `[E, N]`).
+    let scales = |scale: &Option<Tensor>| -> Result<Option<SiteScale>, String> {
         scale
             .as_ref()
             .map(|tensor| {
@@ -78,15 +78,30 @@ fn site_layer(
                 if bytes.len() % 4 != 0 {
                     return Err(format!("an expert scale of {} bytes, no whole f32s", bytes.len()));
                 }
-                Ok(bytes.chunks_exact(4).map(|word| f32::from_le_bytes(word.try_into().expect("four bytes"))).collect())
+                let values: std::sync::Arc<[f32]> =
+                    bytes.chunks_exact(4).map(|word| f32::from_le_bytes(word.try_into().expect("four bytes"))).collect();
+                match tensor.extents() {
+                    [_] | [_, 1] => Ok(SiteScale::PerExpert(values)),
+                    [_, rows] => Ok(SiteScale::PerRow { values, rows: *rows as usize }),
+                    extents => Err(format!("unexpected expert scale shape {extents:?}")),
+                }
             })
             .transpose()
     };
     let rep = plan.stack_representative(plan.stack_of(index));
     let scales_layer = &layout.layers[rep];
+    // Per-expert scalar `down` scales (rank 1 `[E]`) are folded into the router
+    // weights; only per-row `down` scales (rank 2 `[E, H]`) are applied here.
+    let down_scale = scales_layer
+        .expert_scales
+        .down
+        .as_ref()
+        .filter(|tensor| tensor.extents().len() == 2)
+        .cloned();
     let scales = SiteScales {
         gate: scales(&scales_layer.expert_scales.gate.clone().flatten())?,
         up: scales(&scales_layer.expert_scales.up)?,
+        down: scales(&down_scale)?,
         output_norm,
     };
     let shape = super::SiteShape::of(

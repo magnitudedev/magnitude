@@ -41,7 +41,7 @@ typedef projection::operands<OPERAND_RECIPE> Operands;
     const uint m = uint(SEISMIC_DIM_M), n = uint(SEISMIC_DIM_D), k = uint(SEISMIC_DIM_Q * SEISMIC_DIM_W); \
     const projection::Plain<activation_element, projection::AllRows> raw{gated, SEISMIC_GATED_STRIDE_0, \
         SEISMIC_GATED_STRIDE_2, k, {}};                                                 \
-    const projection::Plain<activation_element, projection::AllRows> in = (OPERAND_RECIPE != 0) \
+    const projection::Plain<activation_element, projection::AllRows> in = (OPERAND_RECIPE != 0 || SEISMIC_STATIC_RHT != 0) \
         ? projection::Plain<activation_element, projection::AllRows>{staged, k, 1, k, {}}       \
         : raw;                                                                          \
     ATTENTION_OUTPUT_EPILOGUE;                                                          \
@@ -55,11 +55,13 @@ typedef projection::ConditionalRound<activation_element> output_round;
 typedef projection::OutputOf<activation_element, projection::AllRows, SEISMIC_DIM_SN, SEISMIC_DIM_IN != 0,
     (SEISMIC_DIM_IN > SEISMIC_DIM_SN), output_round> output_join;
 #define ATTENTION_OUTPUT_EPILOGUE                                                       \
-    const auto out = projection::scaling<(SEISMIC_DIM_OS != 0)>::wrap(                  \
+    const auto out = projection::scaling<(SEISMIC_DIM_OS != 0), (SEISMIC_DIM_OS > 1), false>::wrap( \
         output_join::make(element::Out<element::F32>(result_cells), SEISMIC_RESULT_0_STRIDE_0, \
             SEISMIC_RESULT_0_STRIDE_1, hidden, SEISMIC_HIDDEN_STRIDE_0, SEISMIC_HIDDEN_STRIDE_1, {}, \
             inject, SEISMIC_INJECT_STRIDE_0, uint(SEISMIC_DIM_D), output_round{SEISMIC_PARAM_UNROUNDED != 0}), \
-        projection::scale_factor(output_scale, SEISMIC_DIM_OS, 0, 0), 1.0f)
+        projection::dense_scale_ref<(SEISMIC_DIM_OS > 1)>(output_scale, SEISMIC_DIM_OS, \
+            SEISMIC_OUTPUT_SCALE_STRIDE_0),                                             \
+        projection::ScaleRef<false>{1.0f})
 
 
 // The gated rows as NVFP4 operands into `staged`, one row a threadgroup.
@@ -70,12 +72,13 @@ kernel void attention_output_stage(PROJECTION_ARGUMENTS,
     uint thread_index [[thread_index_in_threadgroup]]) {
     PROJECTION_NORMALIZE_SHARED(maxima);
     PROJECTION_OPERANDS(0u);
-    projection::operands<OPERAND_RECIPE>::form<256>(raw, item, staged, k, maxima, thread_index);
+    projection::operands<OPERAND_RECIPE>::form<256>(
+        projection::with_rht<uint(SEISMIC_STATIC_RHT)>(raw), item, staged, k, maxima, thread_index);
 }
 #endif
 
 #define PROJECTION_GROUPS 1
-#define PROJECTION_GEMV_INPUT(x) const auto x = raw
+#define PROJECTION_GEMV_INPUT(x) const auto x = projection::with_rht<uint(SEISMIC_STATIC_RHT)>(raw)
 #define PROJECTION_FACTORS output_factors
 #define PROJECTION_SCALES output_scales
 #define PROJECTION_BOUNDS                                                               \

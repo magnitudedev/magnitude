@@ -1422,7 +1422,13 @@ fn portable_expert_entries_match_host_reference() {
                 .collect::<Vec<_>>()
         };
 
-        let scale = |scales: &[f32]| floats(DType::F32, &[scales.len()], scales);
+        let scale = |scales: &[f32]| {
+            if scales.is_empty() {
+                floats(DType::F32, &[0, 0], &[])
+            } else {
+                floats(DType::F32, &[scales.len(), 1], scales)
+            }
+        };
         let case = ExpertCase::new(&block, 3);
         let m = case.rows;
         // The decode entries over the experts as `bank` stacks them and a
@@ -1492,6 +1498,7 @@ fn portable_expert_entries_match_host_reference() {
                     floats(DType::F32, &[m, k], scores),
                     weights(&bank(&block.down), h, f),
                     bf16(&[tiered, h, f], &tier(&block.down)),
+                    floats(DType::F32, &[0, 0], &[]),
                     // A resident layer's policy words: zero, read by none.
                     ints(&[constants::POLICY_WORDS as usize], &[0; constants::POLICY_WORDS as usize]),
                 ],
@@ -1595,8 +1602,12 @@ fn portable_expert_entries_match_host_reference() {
                     Input::I32(shape.activation),
                     scale(&block.gate_scale),
                     scale(&block.up_scale),
+                    floats(DType::F32, &[0, 0], &[]),
                     ints(&[0, shape.limit_word()], &[]),
                     ints(&[0, 1], &[]),
+                    ints(&[0, 0], &[]),
+                    Input::U64(0),
+                    Input::U32(0),
                 ],
             ),
             Expansion::Up => interpret(
@@ -1617,6 +1628,7 @@ fn portable_expert_entries_match_host_reference() {
                     weights(&block.up, f, h),
                     weights(&block.down, h, f),
                     scale(&block.up_scale),
+                    floats(DType::F32, &[0, 0], &[]),
                     Input::I32(shape.activation),
                     ints(&[0, 1], &[]),
                     ints(&[0, 0], &[]),
@@ -1921,7 +1933,13 @@ struct DeviceExperts {
 impl DeviceExperts {
     fn new(device: &seismic::Device, block: &ExpertBlock) -> Self {
         let (h, f, e) = (block.shape.hidden, block.shape.features, block.experts);
-        let scale = |scales: &[f32]| tensor(device, DType::F32, &[scales.len()], scales);
+        let scale = |scales: &[f32]| {
+            if scales.is_empty() {
+                tensor(device, DType::F32, &[0, 0], &[])
+            } else {
+                tensor(device, DType::F32, &[scales.len(), 1], scales)
+            }
+        };
         Self {
             gate: match &block.expansion {
                 Expansion::Gated(gate) => Some(tensor(device, DType::BF16, &[e, f, h], gate)),
@@ -2127,6 +2145,7 @@ impl DecodeExpansion {
                         gate_scale: &experts.gate_scale,
                         up_scale: &experts.up_scale,
                         glu_limit,
+                        rht: &i32_tensor(&charges.device(), &[0, 0], &[]),
                     })
                     .unwrap()
                     .value
@@ -2154,10 +2173,15 @@ impl ExpertBlock {
     /// The expansion entry's per-expert scale statics: GS and US for gated
     /// experts, US for up-only ones.
     fn scale_statics(&self) -> Vec<(&'static str, usize)> {
-        let up = ("US", self.up_scale.len());
+        let up = [("US", self.up_scale.len()), ("UR", usize::from(!self.up_scale.is_empty()))];
         match self.expansion {
-            Expansion::Gated(_) => vec![("GS", self.gate_scale.len()), up],
-            Expansion::Up => vec![up],
+            Expansion::Gated(_) => vec![
+                ("GS", self.gate_scale.len()),
+                ("GR", usize::from(!self.gate_scale.is_empty())),
+                up[0],
+                up[1],
+            ],
+            Expansion::Up => up.to_vec(),
         }
     }
 }
@@ -2239,15 +2263,17 @@ fn native_decode_experts_match_host_reference_at_catalog_shapes() {
                             2e-2,
                             2e-3,
                         );
+                        let down_statics = [statics.as_slice(), &[("DS", 0), ("DR", 0)]].concat();
                         let down_native = |published: DType| {
                             let entry = routed_down::native_entry_with(routed_down::Elements {
                                 A: bf16,
                                 EDW: bf16,
                                 R: element(published),
                             });
-                            declared::prepared(device, &entry, &decode_specialization(device, &entry, index, &statics, &down, int8))
+                            declared::prepared(device, &entry, &decode_specialization(device, &entry, index, &down_statics, &down, int8))
                                 .unwrap()
                         };
+                        let no_down_scale = tensor(device, DType::F32, &[0, 0], &[]);
                         let project = |native: &seismic::NativeKernel<routed_down::Entry>,
                                        base: &[f32],
                                        sources: &seismic::Tensor,
@@ -2263,6 +2289,7 @@ fn native_decode_experts_match_host_reference_at_catalog_shapes() {
                                     weights: &tensor(device, DType::F32, &[m, k], weights),
                                     expert_down,
                                     tier_down,
+                                    down_scale: &no_down_scale,
                                     policy: &i32_tensor(device, &[constants::POLICY_WORDS as usize], &[0; constants::POLICY_WORDS as usize]),
                                 })
                                 .unwrap()
@@ -2420,8 +2447,8 @@ fn native_grouped_experts_match_host_reference_at_catalog_shapes() {
             assert_eq!(read_i32(&native_inverse), inverse, "{label} inverse");
             assert_eq!(read_i32(&native_table)[..live], table[..live], "{label} blocks");
             let normalized = tensor(device, DType::BF16, &[m, h], &case.normalized);
-            let grouped_statics = [[("H", h), ("F", f), ("CD", 1)].as_slice(), &block.scale_statics()].concat();
-            let gated_statics = [grouped_statics.as_slice(), &[("LB", shape.limit_word())]].concat();
+            let grouped_statics = [[("H", h), ("F", f), ("CD", 1), ("DS", 0), ("DR", 0)].as_slice(), &block.scale_statics()].concat();
+            let gated_statics = [grouped_statics.as_slice(), &[("LB", shape.limit_word()), ("RHT", 0)]].concat();
             let up_statics = [grouped_statics.as_slice(), &[("RHT", 0)]].concat();
             let gated_entry = grouped_entry(
                 routed_experts::native_entry_with(routed_experts::Elements {
@@ -2443,6 +2470,7 @@ fn native_grouped_experts_match_host_reference_at_catalog_shapes() {
             let glu_limit = i32_tensor(device, &[0, shape.limit_word()], &[]);
             let chunk_div = i32_tensor(device, &[0, 1], &[]);
             let rht_off = i32_tensor(device, &[0, 0], &[]);
+            let no_down_scale = tensor(device, DType::F32, &[0, 0], &[]);
             // Every mapping in the default form, then each other form at the
             // first mapping: a form's launches are its own, and its other
             // GEMM's the default's, which every mapping runs.
@@ -2498,8 +2526,12 @@ fn native_grouped_experts_match_host_reference_at_catalog_shapes() {
                                 activation: shape.activation,
                                 gate_scale: &experts.gate_scale,
                                 up_scale: &experts.up_scale,
+                                down_scale: &no_down_scale,
                                 glu_limit: &glu_limit,
                                 chunk_div: &chunk_div,
+                                rht: &rht_off,
+                                rht_seed: 0,
+                                rht_layer: 0,
                             },
                             routed_experts::OutputArgs { value: output },
                         )
@@ -2524,6 +2556,7 @@ fn native_grouped_experts_match_host_reference_at_catalog_shapes() {
                                 records_up: records[1].unwrap_or(&experts.up),
                                 records_down: records[2].unwrap_or(&experts.down),
                                 up_scale: &experts.up_scale,
+                                down_scale: &no_down_scale,
                                 activation: shape.activation,
                                 chunk_div: &chunk_div,
                                 rht: &rht_off,
@@ -2695,7 +2728,7 @@ fn glu_clamps_adversarial_sums_as_the_reference() {
     };
     let module = crate::common::kernels();
     let bf16 = |shape: &[usize], values: &[f32]| floats(DType::BF16, shape, values);
-    let no_scale = || floats(DType::F32, &[0], &[]);
+    let no_scale = || floats(DType::F32, &[0, 0], &[]);
     for limit in [10.0, inf] {
         let expected = reference(limit);
         let word = glu_limit_word(limit);
@@ -2723,7 +2756,7 @@ fn glu_clamps_adversarial_sums_as_the_reference() {
             let charges = seismic::Charges::tally(device);
             let bf16 = seismic::Element::bf16();
             let entry = routed_gate_up::native_entry_with(routed_gate_up::Elements { A: bf16, EGW: bf16, EUW: bf16 });
-            let statics = [("H", H), ("K", 1), ("F", f), ("GS", 0), ("US", 0), ("LB", word)];
+            let statics = [("H", H), ("K", 1), ("F", f), ("GS", 0), ("GR", 0), ("US", 0), ("UR", 0), ("LB", word), ("RHT", 0)];
             for (index, mapping) in decode_mappings(device).into_iter().enumerate() {
                 let native =
                     declared::prepared(device, &entry, &decode_specialization(device, &entry, index, &statics, &mapping, false))
@@ -2740,9 +2773,10 @@ fn glu_clamps_adversarial_sums_as_the_reference() {
                         tier_gate: &no_tier(&gate_stack),
                         tier_up: &no_tier(&up_stack),
                         activation: 0,
-                        gate_scale: &tensor(device, DType::F32, &[0], &[]),
-                        up_scale: &tensor(device, DType::F32, &[0], &[]),
+                        gate_scale: &tensor(device, DType::F32, &[0, 0], &[]),
+                        up_scale: &tensor(device, DType::F32, &[0, 0], &[]),
                         glu_limit: &i32_tensor(device, &[0, word], &[]),
+                        rht: &i32_tensor(device, &[0, 0], &[]),
                     })
                     .unwrap()
                     .value;

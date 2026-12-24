@@ -66,10 +66,11 @@ typedef projection::operands<OPERAND_RECIPE> Operands;
 
 // A segment's result after its weight's second-level scale, where the
 // segment's scale port (static extent EXTENT) is present.
-#define ATTENTION_PROJECT_SCALED(OUT_EL, EXTENT, SCALE, RESULT, STRIDE_0, STRIDE_1)     \
-    projection::scaling<(EXTENT != 0)>::wrap(                                           \
+#define ATTENTION_PROJECT_SCALED(OUT_EL, EXTENT, SCALE, SCALE_STRIDE, RESULT, STRIDE_0, STRIDE_1) \
+    projection::scaling<(EXTENT != 0), (EXTENT > 1), false>::wrap(                      \
         projection::Store<OUT_EL>{RESULT, STRIDE_0, STRIDE_1, 0},                       \
-        projection::scale_factor(SCALE, EXTENT, 0, 0), 1.0f)
+        projection::dense_scale_ref<(EXTENT > 1)>(SCALE, EXTENT, SCALE_STRIDE),         \
+        projection::ScaleRef<false>{1.0f})
 
 #define PROJECTION_N0 SEISMIC_DIM_Q
 #define PROJECTION_N1 SEISMIC_DIM_GR
@@ -92,25 +93,23 @@ typedef projection::operands<OPERAND_RECIPE> Operands;
     projection::Weights<packets::W3> w3{{value_weight, KERNEL_W3_LAYOUT(k), k}};        \
     projection::Weights<packets::W4> w4{{indexer_query_weight, KERNEL_W4_LAYOUT(k), k}}; \
     projection::Weights<packets::W5> w5{{indexer_key_weight, KERNEL_W5_LAYOUT(k), k}};  \
-    const auto out0 = ATTENTION_PROJECT_SCALED(published, SEISMIC_DIM_QS, query_scale, element::Out<published>(query_cells), \
-        SEISMIC_RESULT_0_STRIDE_0, SEISMIC_RESULT_0_STRIDE_1);                          \
-    const auto out1 = ATTENTION_PROJECT_SCALED(published, SEISMIC_DIM_GS, gate_scale, element::Out<published>(gate_cells), \
-        SEISMIC_RESULT_1_STRIDE_0, SEISMIC_RESULT_1_STRIDE_1);                          \
-    const auto out2 = ATTENTION_PROJECT_SCALED(published, SEISMIC_DIM_KS, key_scale, element::Out<published>(key_cells), \
-        SEISMIC_RESULT_2_STRIDE_0, SEISMIC_RESULT_2_STRIDE_1);                          \
-    const auto out3 = ATTENTION_PROJECT_SCALED(published, SEISMIC_DIM_VS, value_scale, element::Out<published>(value_cells), \
-        SEISMIC_RESULT_3_STRIDE_0, SEISMIC_RESULT_3_STRIDE_1);                          \
-    const auto out4 = projection::Store<published>{element::Out<published>(indexer_query_cells), \
-        SEISMIC_RESULT_4_STRIDE_0, SEISMIC_RESULT_4_STRIDE_1, 0};                       \
-    const auto out5 = projection::Store<published_ik>{element::Out<published_ik>(indexer_key_cells), \
-        SEISMIC_RESULT_5_STRIDE_0, SEISMIC_RESULT_5_STRIDE_1, 0}
+    const auto out0 = ATTENTION_PROJECT_SCALED(published, SEISMIC_DIM_QS, query_scale, SEISMIC_QUERY_SCALE_STRIDE_0, \
+        element::Out<published>(query_cells), SEISMIC_RESULT_0_STRIDE_0, SEISMIC_RESULT_0_STRIDE_1); \
+    const auto out1 = ATTENTION_PROJECT_SCALED(published, SEISMIC_DIM_GS, gate_scale, SEISMIC_GATE_SCALE_STRIDE_0, \
+        element::Out<published>(gate_cells), SEISMIC_RESULT_1_STRIDE_0, SEISMIC_RESULT_1_STRIDE_1); \
+    const auto out2 = ATTENTION_PROJECT_SCALED(published, SEISMIC_DIM_KS, key_scale, SEISMIC_KEY_SCALE_STRIDE_0, \
+        element::Out<published>(key_cells), SEISMIC_RESULT_2_STRIDE_0, SEISMIC_RESULT_2_STRIDE_1); \
+    const auto out3 = ATTENTION_PROJECT_SCALED(published, SEISMIC_DIM_VS, value_scale, SEISMIC_VALUE_SCALE_STRIDE_0, \
+        element::Out<published>(value_cells), SEISMIC_RESULT_3_STRIDE_0, SEISMIC_RESULT_3_STRIDE_1); \
+    const projection::Store<published> out4{element::Out<published>(indexer_query_cells), SEISMIC_RESULT_4_STRIDE_0, SEISMIC_RESULT_4_STRIDE_1, 0}; \
+    const projection::Store<published_ik> out5{element::Out<published_ik>(indexer_key_cells), SEISMIC_RESULT_5_STRIDE_0, SEISMIC_RESULT_5_STRIDE_1, 0}
 
 // The GEMV's rows: the norm applied as they stage, from their sums of
 // squares over the threadgroup.
 #define PROJECTION_GEMV_INPUT(x)                                                        \
     PROJECTION_SQUARES_SHARED(squares, decltype(raw)::parts);                           \
     projection::threadgroup_squares_runtime(raw, m, squares, simdgroups, sg, lane);     \
-    const auto x = projection::shared_norm(raw, squares)
+    const auto x = projection::with_rht<uint(SEISMIC_STATIC_RHT)>(projection::shared_norm(raw, squares))
 #define PROJECTION_FRAGMENTS normalized
 // Mode 1 has no query or gate projection.
 #define PROJECTION_ZEROED(s) (SEISMIC_PARAM_PROJECT_MODE != 0 && s < 2)
@@ -133,7 +132,8 @@ kernel void attention_project_stage(PROJECTION_ARGUMENTS,
     uint thread_index [[thread_index_in_threadgroup]]) {
     PROJECTION_NORMALIZE_SHARED(norms);
     PROJECTION_OPERANDS;
-    Operands::normalize<256>(raw, item, normalized, k, norms, thread_index);
+    Operands::normalize<256>(projection::with_rht<uint(SEISMIC_STATIC_RHT)>(raw), item, normalized, k, norms,
+        thread_index);
 }
 #endif
 #ifdef SEISMIC_FORMING_ATTENTION_PROJECT_STAGE_TALL
@@ -142,7 +142,8 @@ kernel void attention_project_stage_tall(PROJECTION_ARGUMENTS,
     uint thread_index [[thread_index_in_threadgroup]]) {
     PROJECTION_NORMALIZE_SHARED(norms);
     PROJECTION_OPERANDS;
-    Operands::normalize<256, projection::TallOrder<activation_element>>(raw, item, normalized, k, norms, thread_index);
+    Operands::normalize<256, projection::TallOrder<activation_element>>(
+        projection::with_rht<uint(SEISMIC_STATIC_RHT)>(raw), item, normalized, k, norms, thread_index);
 }
 #endif
 

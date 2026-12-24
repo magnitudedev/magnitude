@@ -14,7 +14,7 @@ use crate::isa::Tier;
 use crate::quant::{Q8Block, Q8Tile};
 use crate::weights::{
     self, Placement, codes, scales, Carried, Delta, DenseRows, Direct, E4m3, FloatRows, Format, Grid, Hier,
-    Minimum, NoDelta, PackedRows, Planes, RowGeometry, Scales, SignedBias, Unbiased,
+    Minimum, NoDelta, PackedRows, Planes, RowGeometry, Scales, SignedBias, Trellis, Unbiased,
 };
 use seismic_lang::ids::RepresentationId;
 #[cfg(test)]

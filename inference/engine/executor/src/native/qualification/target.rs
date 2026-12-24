@@ -470,7 +470,7 @@ fn qualify_readout_kernels(
     };
     match (readout, binding.head) {
         (
-            ReadoutHeadKernels::Packed { head, selected },
+            ReadoutHeadKernels::Packed { head, selected, rht },
             ReadoutHead::Packed {
                 weight: element,
                 weight_scale,
@@ -487,6 +487,25 @@ fn qualify_readout_kernels(
                 "target_readout",
                 &label,
             )?;
+            let effective_scale = if weight_scale > 1 {
+                vocabulary
+            } else {
+                weight_scale
+            };
+            let scale = semantic_ones(
+                charges,
+                Element::f32(),
+                &[effective_scale],
+                "target_readout",
+                &label,
+            )?;
+            let rht_tag = semantic_i32(
+                charges,
+                &[0, binding.fused_rht()],
+                &[],
+                "readout_head_rows",
+                &label,
+            )?;
             let logits = head
                 .first()
                 .call(charges, readout_head_rows::Args {
@@ -496,17 +515,65 @@ fn qualify_readout_kernels(
                     out_rows,
                     epsilon: 1.0e-5,
                     softcap: 0.0,
-                    weight_scale: &semantic_ones(
-                        charges,
-                        Element::f32(),
-                        &[weight_scale],
-                        "target_readout",
-                        &label,
-                    )?,
+                    weight_scale: &scale,
+                    rht: &rht_tag,
                 })
                 .map_err(|error| qualification_dynamic("readout_head_rows", &label, error))?
                 .value;
             require_zero_result(&logits, "readout_head_rows", &label)?;
+            match (binding.input_basis.filter(|_| binding.needs_external_rht()), rht) {
+                (Some(basis), Some((rht_kernel, project))) => {
+                    let (seed, layer, role) = basis.dense_fwht_args();
+                    let mut rotated = semantic_zeros(
+                        charges,
+                        binding.activation,
+                        &[1, hidden],
+                        "block_fwht_256",
+                        &label,
+                    )?;
+                    rht_kernel
+                        .call(charges, magnitude_kernels::block_fwht_256::Args {
+                            input: &features,
+                            seed,
+                            layer,
+                            role,
+                            block_offset: 0,
+                            result: &mut rotated,
+                        })
+                        .map_err(|error| qualification_dynamic("block_fwht_256", &label, error))?;
+                    let token_rows = semantic_zeros(
+                        charges,
+                        Element::i32(),
+                        &[1, 0, vocabulary],
+                        "readout_project_rows",
+                        &label,
+                    )?;
+                    let no_rht = semantic_i32(charges, &[0, 0], &[], "readout_project_rows", &label)?;
+                    let rht_logits = project
+                        .first()
+                        .call(charges, magnitude_kernels::readout_project_rows::Args {
+                            features: &rotated,
+                            weight: &weight,
+                            token_rows: &token_rows,
+                            weight_scale: &scale,
+                            softcap: 0.0,
+                            rht: &no_rht,
+                        })
+                        .map_err(|error| {
+                            qualification_dynamic("readout_project_rows", &label, error)
+                        })?
+                        .value;
+                    require_zero_result(&rht_logits, "readout_project_rows", &label)?;
+                }
+                (None, None) => {}
+                _ => {
+                    return Err(qualification_dynamic(
+                        "target_readout",
+                        &label,
+                        "prepared readout RHT kernels disagree with the binding's input basis",
+                    ));
+                }
+            }
             let rows = semantic_i32(charges, &[1], &[0], "readout_selected_rows", &label)?;
             let selected_result = selected
                 .first()
@@ -726,8 +793,16 @@ impl RecurrentFixture {
         let taps = binding.convolution_width;
         let channels = binding.channels();
         let entry = "target_recurrent";
-        let norm = rows.norm(charges, binding.norm, hidden, entry, label)?;
-        let input = rows.input(charges, 1, hidden, entry, label)?;
+        let project_rows = if binding.needs_external_rht_in() && !binding.plain_input {
+            SublayerRows {
+                form: crate::operators::InputForm::PLAIN,
+                ..rows
+            }
+        } else {
+            rows
+        };
+        let norm = project_rows.norm(charges, binding.norm, hidden, entry, label)?;
+        let input = project_rows.input(charges, 1, hidden, entry, label)?;
         let residual_values = vec![1.0_f32; rows.residual_width(hidden) as usize];
         let residual = semantic_f32(
             charges,
@@ -824,6 +899,13 @@ fn qualify_recurrent(
         } => recurrent_delta_product(charges, project, step, chunk, binding, &mut fixture, label)?,
         RecurrentFormKernels::Kimi(kimi) => recurrent_kimi(charges, kimi, binding, &mut fixture, label)?,
     };
+    let out_rht = semantic_i32(
+        charges,
+        &[0, binding.fused_rht_out()],
+        &[],
+        "attention_output",
+        label,
+    )?;
     let result = kernels
         .output
         .first()
@@ -835,6 +917,7 @@ fn qualify_recurrent(
             unrounded: 0,
             output_scale: &unit_scale(charges, kernels.output.first(), "OS", "attention_output", label)?,
             output_bound: &any_row_bound(charges, kernels.output.first(), "OB", "attention_output", label)?,
+            rht: &out_rht,
         })
         .map_err(|error| qualification_dynamic("attention_output", label, error))?
         .value;
@@ -859,6 +942,16 @@ fn recurrent_gated(
     let alpha = zeros(binding.alpha, &[value_heads, hidden])?;
     let time_bias = zeros(Element::f32(), &[value_heads])?;
     let project = project.first();
+    let qkv_scale = unit_scale(charges, project, "QS", "gated_delta_project", label)?;
+    let gate_scale = unit_scale(charges, project, "ZS", "gated_delta_project", label)?;
+    let (rht_mode, rht_mask) = binding.fused_rht_in();
+    let rht_tag = semantic_i32(
+        charges,
+        &[0, rht_mode, rht_mask],
+        &[],
+        "gated_delta_project",
+        label,
+    )?;
     let projection = project
         .call(charges, gated_delta_project::Args {
             hidden: &fixture.input,
@@ -868,8 +961,11 @@ fn recurrent_gated(
             alpha_weight: &alpha,
             beta_weight: &fixture.beta,
             epsilon: 1.0e-5,
+            qkv_scale: &qkv_scale,
+            gate_scale: &gate_scale,
             qkv_bound: &any_row_bound(charges, project, "QB", "gated_delta_project", label)?,
             gate_bound: &any_row_bound(charges, project, "ZB", "gated_delta_project", label)?,
+            rht: &rht_tag,
         })
         .map_err(|error| qualification_dynamic("gated_delta_project", label, error))?
         .value;
@@ -899,8 +995,10 @@ fn recurrent_gated(
             .value
         }
         RecurrentStepKernels::Convolved { project, step } => {
-            let projected = project
-                .first()
+            let conv_project = project.first();
+            let conv_qkv_scale = unit_scale(charges, conv_project, "QS", "gated_delta_project_convolved", label)?;
+            let conv_gate_scale = unit_scale(charges, conv_project, "ZS", "gated_delta_project_convolved", label)?;
+            let projected = conv_project
                 .call(charges, gated_delta_project_convolved::Args {
                     hidden: &fixture.input,
                     input_norm: &fixture.norm,
@@ -916,6 +1014,9 @@ fn recurrent_gated(
                     following_bank: &fixture.following_bank,
                     window: &mut fixture.window,
                     epsilon: 1.0e-5,
+                    qkv_scale: &conv_qkv_scale,
+                    gate_scale: &conv_gate_scale,
+                    rht: &rht_tag,
                     slab_banks: 2,
                 })
                 .map_err(|error| {
@@ -1144,6 +1245,7 @@ fn recurrent_kimi(
     let project = kimi.project.first();
     let scale = |name| unit_scale(charges, project, name, "attention_project", label);
     let bound = |name| any_row_bound(charges, project, name, "attention_project", label);
+    let no_rht = semantic_i32(charges, &[0, 0], &[], "attention_project", label)?;
     let projected = project
         .call(charges, attention_project::Args {
             hidden: &fixture.input,
@@ -1166,6 +1268,7 @@ fn recurrent_kimi(
             value_bound: &bound("VB")?,
             indexer_query_bound: &bound("IQB")?,
             indexer_key_bound: &bound("IKB")?,
+            rht: &no_rht,
         })
         .map_err(|error| qualification_dynamic("attention_project", label, error))?;
     // The gate and decay inputs: the down products through
@@ -1383,6 +1486,13 @@ pub(super) fn qualify_routed(
     reads: &ExpertReads,
 ) -> Result<(), CatalogFailure> {
     let label = format!("{binding:?}");
+    if kernels.rht.is_some() != binding.input_basis {
+        return Err(qualification_dynamic(
+            "target_routed",
+            &label,
+            "prepared routed RHT kernel disagrees with the binding's input basis",
+        ));
+    }
     let (h, e, local_e, k, s) = (
         binding.hidden,
         binding.experts,
@@ -1409,7 +1519,7 @@ pub(super) fn qualify_routed(
     let shared_up = zeros(binding.shared_up, &[s, h])?;
     let shared_down = zeros(binding.shared_down, &[h, s])?;
     let grouped_rows = VERIFY_ROWS * 2;
-    for rows in [1, grouped_rows] {
+    for rows in [1, 2, grouped_rows] {
         // Each projection's kernel of the range these rows lie in.
         let at = seismic::Dim::from(rows);
         let width = sublayer.residual_width(h);
@@ -1457,8 +1567,12 @@ pub(super) fn qualify_routed(
                             expert_up: &reads.records.up,
                             shared_gate: &shared_gate,
                             shared_up: &shared_up,
-                            gate_scale: &unit_scale(charges, expand, "GS", "routed_expand", &label)?,
-                            up_scale: &unit_scale(charges, expand, "US", "routed_expand", &label)?,
+                            gate_scale: &unit_scale_2d(charges, expand, "GS", "GR", "routed_expand", &label)?,
+                            up_scale: &unit_scale_2d(charges, expand, "US", "UR", "routed_expand", &label)?,
+                            shared_gate_scale: &unit_scale(charges, expand, "SGS", "routed_expand", &label)?,
+                            shared_up_scale: &unit_scale(charges, expand, "SUS", "routed_expand", &label)?,
+                            rht: &rht_mode_tag(charges, expand, "RHT", "routed_expand", &label)?,
+                            srht: &rht_mode_tag(charges, expand, "SRHT", "routed_expand", &label)?,
                         })
                         .map_err(|error| qualification_dynamic("routed_expand", &label, error))?;
                     (expanded.r0, expanded.r1, routed.r1)
@@ -1478,14 +1592,36 @@ pub(super) fn qualify_routed(
                             eps: 1.0e-5,
                             normalize: 1,
                             expert_scale: &unit_scale(charges, route, "ES", "routed_route_shared", &label)?,
+                            shared_gate_scale: &unit_scale(charges, route, "SGS", "routed_route_shared", &label)?,
+                            shared_up_scale: &unit_scale(charges, route, "SUS", "routed_route_shared", &label)?,
+                            srht: &rht_mode_tag(charges, route, "SRHT", "routed_route_shared", &label)?,
                         })
                         .map_err(|error| {
                             qualification_dynamic("routed_route_shared", &label, error)
                         })?;
                     let choices = choices.for_rows(&at);
+                    let rotated_input = match &kernels.rht {
+                        Some(rht_kernel) if binding.expert_rht == 0 => {
+                            let mut rotated = zeros(binding.activation, &[rows, h])?;
+                            rht_kernel
+                                .call(charges, magnitude_kernels::block_fwht_256::Args {
+                                    input: &routed.r0,
+                                    seed: 0,
+                                    layer: 0,
+                                    role: magnitude_kernels::constants::RHT_ROLE_UP as u32,
+                                    block_offset: 0,
+                                    result: &mut rotated,
+                                })
+                                .map_err(|error| {
+                                    qualification_dynamic("block_fwht_256", &label, error)
+                                })?;
+                            Some(rotated)
+                        }
+                        _ => None,
+                    };
                     let product = choices
                         .call(charges, routed_gate_up::Args {
-                            normalized: &routed.r0,
+                            normalized: rotated_input.as_ref().unwrap_or(&routed.r0),
                             routes: &decode_routes,
                             sources: &sources,
                             expert_gate: &records_gate,
@@ -1493,18 +1629,18 @@ pub(super) fn qualify_routed(
                             tier_gate: &tier_gate,
                             tier_up: &tier.up,
                             activation: 0,
-                            gate_scale: &unit_scale(charges, choices, "GS", "routed_gate_up", &label)?,
-                            up_scale: &unit_scale(charges, choices, "US", "routed_gate_up", &label)?,
+                            gate_scale: &unit_scale_2d(charges, choices, "GS", "GR", "routed_gate_up", &label)?,
+                            up_scale: &unit_scale_2d(charges, choices, "US", "UR", "routed_gate_up", &label)?,
                             glu_limit: &glu_limit(charges, None, "routed_gate_up", &label)?,
+                            rht: &rht_mode_tag(charges, choices, "RHT", "routed_gate_up", &label)?,
                         })
                         .map_err(|error| qualification_dynamic("routed_gate_up", &label, error))?
                         .value;
                     (product, routed.r2, routed.r1)
                 }
             };
-            kernels
-                .output
-                .for_rows(&at)
+            let output_kernel = kernels.output.for_rows(&at);
+            output_kernel
                 .call(charges, routed_output::Args {
                     residual: &residual,
                     inject: &inject,
@@ -1516,10 +1652,14 @@ pub(super) fn qualify_routed(
                     coefficient: &coefficient,
                     expert_down: &reads.records.down,
                     tier_down: &tier.down,
+                    down_scale: &unit_scale_2d(charges, output_kernel, "DS", "DR", "routed_output", &label)?,
                     shared_down: &shared_down,
                     operand_norm: &seismic::Tensor::from_host(charges, binding.norm, &[0], &[])
                         .map_err(|error| qualification_dynamic("routed_output", &label, error))?,
                     operand_epsilon: 0.0,
+                    shared_down_scale: &unit_scale(charges, output_kernel, "SDS", "routed_output", &label)?,
+                    rht: &rht_mode_tag(charges, output_kernel, "RHT", "routed_output", &label)?,
+                    srht: &rht_mode_tag(charges, output_kernel, "SRHT", "routed_output", &label)?,
                 })
                 .map_err(|error| qualification_dynamic("routed_output", &label, error))?
                 .value
@@ -1550,13 +1690,30 @@ pub(super) fn qualify_routed(
                     used: &mut used,
                 })
                 .map_err(|error| qualification_dynamic("routed_group", &label, error))?;
+            let rotated_grouped = match &kernels.rht {
+                Some(rht_kernel) => {
+                    let mut rotated = zeros(binding.activation, &[rows, h])?;
+                    rht_kernel
+                        .call(charges, magnitude_kernels::block_fwht_256::Args {
+                            input: &routed.r0,
+                            seed: 0,
+                            layer: 0,
+                            role: magnitude_kernels::constants::RHT_ROLE_UP as u32,
+                            block_offset: 0,
+                            result: &mut rotated,
+                        })
+                        .map_err(|error| qualification_dynamic("block_fwht_256", &label, error))?;
+                    Some(rotated)
+                }
+                None => None,
+            };
             let experts = kernels
                 .experts
                 .for_rows(&at)
                 .call(charges, routed_experts::Args {
                     first: &from_row,
                     rows: &grouped,
-                    normalized: &routed.r0,
+                    normalized: rotated_grouped.as_ref().unwrap_or(&routed.r0),
                     order: &order,
                     blocks: &block_experts,
                     used: &used,
@@ -1569,16 +1726,25 @@ pub(super) fn qualify_routed(
                     records_up: &reads.records.up,
                     records_down: &reads.records.down,
                     activation: 0,
-                    gate_scale: &unit_scale(charges, kernels.experts.for_rows(&at), "GS", "routed_experts", &label)?,
-                    up_scale: &unit_scale(charges, kernels.experts.for_rows(&at), "US", "routed_experts", &label)?,
+                    gate_scale: &unit_scale_2d(charges, kernels.experts.for_rows(&at), "GS", "GR", "routed_experts", &label)?,
+                    up_scale: &unit_scale_2d(charges, kernels.experts.for_rows(&at), "US", "UR", "routed_experts", &label)?,
+                    down_scale: &unit_scale_2d(charges, kernels.experts.for_rows(&at), "DS", "DR", "routed_experts", &label)?,
                     glu_limit: &glu_limit(charges, None, "routed_experts", &label)?,
                     chunk_div: &chunk_div(charges, kernels.experts.for_rows(&at), "routed_experts", &label)?,
+                    rht: &seismic::Tensor::from_host(
+                        charges,
+                        seismic::Element::i32(),
+                        &[0, u64::from(binding.input_basis)],
+                        &[],
+                    )
+                    .map_err(|error| qualification_dynamic("routed_experts", &label, error))?,
+                    rht_seed: 0,
+                    rht_layer: 0,
                 })
                 .map_err(|error| qualification_dynamic("routed_experts", &label, error))?
                 .value;
-            kernels
-                .combine
-                .for_rows(&at)
+            let combine_kernel = kernels.combine.for_rows(&at);
+            combine_kernel
                 .call(charges, routed_combine::Args {
                     residual: &residual,
                     inject: &inject,
@@ -1590,6 +1756,11 @@ pub(super) fn qualify_routed(
                     shared_gate: &shared_gate,
                     shared_up: &shared_up,
                     shared_down: &shared_down,
+                    shared_gate_scale: &unit_scale(charges, combine_kernel, "SGS", "routed_combine", &label)?,
+                    shared_up_scale: &unit_scale(charges, combine_kernel, "SUS", "routed_combine", &label)?,
+                    shared_down_scale: &unit_scale(charges, combine_kernel, "SDS", "routed_combine", &label)?,
+                    srht: &rht_mode_tag(charges, combine_kernel, "SRHT", "routed_combine", &label)?,
+                    srht_down: &rht_mode_tag(charges, combine_kernel, "SRHTD", "routed_combine", &label)?,
                 })
                 .map_err(|error| qualification_dynamic("routed_combine", &label, error))?
                 .value
@@ -1684,6 +1855,33 @@ pub(super) fn qualify_general_routed(
 ) -> Result<(), CatalogFailure> {
     let label = format!("{binding:?}");
     let entry = "target_general_routed";
+    let needs_rht = binding.shape.input_basis || binding.shared_uses_rht();
+    if kernels.rht.is_some() != needs_rht {
+        return Err(qualification_dynamic(
+            entry,
+            &label,
+            "prepared general routed RHT kernel disagrees with the binding's input basis",
+        ));
+    }
+    if let Some(rht_kernel) = &kernels.rht {
+        let width = if binding.shape.input_basis {
+            binding.shape.expert_hidden
+        } else {
+            binding.shape.hidden
+        };
+        let sample = semantic_zeros(charges, binding.activation, &[1, width], "block_fwht_256", &label)?;
+        let mut rotated = semantic_zeros(charges, binding.activation, &[1, width], "block_fwht_256", &label)?;
+        rht_kernel
+            .call(charges, magnitude_kernels::block_fwht_256::Args {
+                input: &sample,
+                seed: 0,
+                layer: 0,
+                role: magnitude_kernels::constants::RHT_ROLE_UP as u32,
+                block_offset: 0,
+                result: &mut rotated,
+            })
+            .map_err(|error| qualification_dynamic("block_fwht_256", &label, error))?;
+    }
     // Each dense entry's scale ports at their bound extents.
     let scale = |extent| semantic_ones(charges, Element::f32(), &[extent], entry, &label);
     let scales = binding.scales;
@@ -1702,7 +1900,7 @@ pub(super) fn qualify_general_routed(
             |error| qualification_dynamic($name, &label, error)
         };
     }
-    let norm = zeros(binding.norm, &[h])?;
+    let norm = zeros(binding.norm, &[if binding.plain_input { 0 } else { h }])?;
     let select_norm = match binding.shortcut_norm {
         Some(shortcut_norm) => zeros(shortcut_norm, &[h])?,
         None => norm.clone(),
@@ -1778,7 +1976,7 @@ pub(super) fn qualify_general_routed(
                 match (output, binding.shared_output_norm) {
                     (SublayerOutput::Residual(output), None) => {
                         let output = output.for_rows(&at);
-                        let inject = zeros(Element::f32(), &[rows, 0])?;
+                        let inject = zeros(Element::f32(), &[rows, u64::from(shape.shared_gate)])?;
                         output
                             .call(charges, dense_output::Args {
                                 residual: &residual,
@@ -1896,9 +2094,10 @@ pub(super) fn qualify_general_routed(
                             tier_gate: &tier_gate,
                             tier_up: &tier.up,
                             activation: shape.experts_expansion.activation,
-                            gate_scale: &unit_scale(charges, decode, "GS", "routed_gate_up", &label)?,
-                            up_scale: &unit_scale(charges, decode, "US", "routed_gate_up", &label)?,
+                            gate_scale: &unit_scale_2d(charges, decode, "GS", "GR", "routed_gate_up", &label)?,
+                            up_scale: &unit_scale_2d(charges, decode, "US", "UR", "routed_gate_up", &label)?,
                             glu_limit: &glu_limit(charges, shape.experts_expansion.limit, "routed_gate_up", &label)?,
+                            rht: &rht_mode_tag(charges, decode, "RHT", "routed_gate_up", &label)?,
                         })
                         .map_err(failed!("routed_gate_up"))?
                         .value
@@ -1912,7 +2111,7 @@ pub(super) fn qualify_general_routed(
                             sources: &sources,
                             expert_up: &reads.records.up,
                             tier_up: &tier.up,
-                            up_scale: &unit_scale(charges, decode, "US", "routed_up", &label)?,
+                            up_scale: &unit_scale_2d(charges, decode, "US", "UR", "routed_up", &label)?,
                             activation: shape.experts_expansion.activation,
                         })
                         .map_err(failed!("routed_up"))?
@@ -1935,6 +2134,7 @@ pub(super) fn qualify_general_routed(
                             sources: &sources,
                             expert_down: &reads.records.down,
                             tier_down: &tier.down,
+                            down_scale: &unit_scale_2d(charges, project, "DS", "DR", "routed_down_project", &label)?,
                             routing: &empty_routing,
                             step: &step_words,
                             mode: 0,
@@ -1955,27 +2155,29 @@ pub(super) fn qualify_general_routed(
                         .map_err(failed!("routed_down_norm_combine"))?
                         .value
                 }
-                (None, None) => kernels
-                    .down
-                    .for_rows(&at)
-                    .call(charges, routed_down::Args {
-                        base: &sum_base,
-                        product: &product,
-                        routes: &chosen,
-                        sources: &sources,
-                        weights: &weights,
-                        expert_down: &reads.records.down,
-                        tier_down: &tier.down,
-                        policy: &semantic_i32(
-                            charges,
-                            &[magnitude_kernels::constants::POLICY_WORDS],
-                            &[0; magnitude_kernels::constants::POLICY_WORDS as usize],
-                            "routed_down",
-                            &label,
-                        )?,
-                    })
-                    .map_err(failed!("routed_down"))?
-                    .value,
+                (None, None) => {
+                    let down_kernel = kernels.down.for_rows(&at);
+                    down_kernel
+                        .call(charges, routed_down::Args {
+                            base: &sum_base,
+                            product: &product,
+                            routes: &chosen,
+                            sources: &sources,
+                            weights: &weights,
+                            expert_down: &reads.records.down,
+                            tier_down: &tier.down,
+                            down_scale: &unit_scale_2d(charges, down_kernel, "DS", "DR", "routed_down", &label)?,
+                            policy: &semantic_i32(
+                                charges,
+                                &[magnitude_kernels::constants::POLICY_WORDS],
+                                &[0; magnitude_kernels::constants::POLICY_WORDS as usize],
+                                "routed_down",
+                                &label,
+                            )?,
+                        })
+                        .map_err(failed!("routed_down"))?
+                        .value
+                }
                 _ => {
                     return Err(qualification_dynamic(
                         "routed_expert_norm",
@@ -2011,6 +2213,14 @@ pub(super) fn qualify_general_routed(
             let expert_output = match &kernels.experts {
                 ExpertKernels::Gated { grouped, .. } => {
                     let grouped = grouped.for_rows(&at);
+                    let rht_enabled = shape.input_basis;
+                    let rht_marker = seismic::Tensor::from_host(
+                        charges,
+                        seismic::Element::i32(),
+                        &[0, u64::from(rht_enabled)],
+                        &[],
+                    )
+                    .map_err(failed!("routed_experts"))?;
                     grouped
                         .call(charges, routed_experts::Args {
                             first: &from_row,
@@ -2028,10 +2238,14 @@ pub(super) fn qualify_general_routed(
                             records_up: &reads.records.up,
                             records_down: &reads.records.down,
                             activation: shape.experts_expansion.activation,
-                            gate_scale: &unit_scale(charges, grouped, "GS", "routed_experts", &label)?,
-                            up_scale: &unit_scale(charges, grouped, "US", "routed_experts", &label)?,
+                            gate_scale: &unit_scale_2d(charges, grouped, "GS", "GR", "routed_experts", &label)?,
+                            up_scale: &unit_scale_2d(charges, grouped, "US", "UR", "routed_experts", &label)?,
+                            down_scale: &unit_scale_2d(charges, grouped, "DS", "DR", "routed_experts", &label)?,
                             glu_limit: &glu_limit(charges, shape.experts_expansion.limit, "routed_experts", &label)?,
                             chunk_div: &chunk_div(charges, grouped, "routed_experts", &label)?,
+                            rht: &rht_marker,
+                            rht_seed: 0,
+                            rht_layer: 0,
                         })
                         .map_err(failed!("routed_experts"))?
                         .value
@@ -2061,7 +2275,8 @@ pub(super) fn qualify_general_routed(
                             step,
                             records_up: &reads.records.up,
                             records_down: &reads.records.down,
-                            up_scale: &unit_scale(charges, grouped, "US", "routed_experts_up", &label)?,
+                            up_scale: &unit_scale_2d(charges, grouped, "US", "UR", "routed_experts_up", &label)?,
+                            down_scale: &unit_scale_2d(charges, grouped, "DS", "DR", "routed_experts_up", &label)?,
                             activation: shape.experts_expansion.activation,
                             chunk_div: &chunk_div(charges, grouped, "routed_experts_up", &label)?,
                             rht: &rht_marker,
@@ -2272,21 +2487,25 @@ fn qualify_short_conv(
         .map_err(|error| qualification_dynamic("short_conv_rows", &label, error))?
         .value;
     let result = match (&kernels.output, binding.tail) {
-        (SublayerOutput::Residual(output_kernel), SublayerTail::Residual) => output_kernel
-            .first()
-            .call(charges, attention_output::Args {
-                hidden: hidden_residual,
-                inject: &semantic_zeros(charges, Element::f32(), &[1, 0], "attention_output", &label)?,
-                gated: &gated
-                    .reshape(&[1, 1, shape.channels])
-                    .map_err(|error| qualification_dynamic("short_conv_rows", &label, error))?,
-                output_weight: &output,
-                unrounded: 0,
-                output_scale: &unit_scale(charges, output_kernel.first(), "OS", "attention_output", &label)?,
-                output_bound: &any_row_bound(charges, output_kernel.first(), "OB", "attention_output", &label)?,
-            })
-            .map_err(|error| qualification_dynamic("attention_output", &label, error))?
-            .value,
+        (SublayerOutput::Residual(output_kernel), SublayerTail::Residual) => {
+            let no_rht = semantic_i32(charges, &[0, 0], &[], "attention_output", &label)?;
+            output_kernel
+                .first()
+                .call(charges, attention_output::Args {
+                    hidden: hidden_residual,
+                    inject: &semantic_zeros(charges, Element::f32(), &[1, 0], "attention_output", &label)?,
+                    gated: &gated
+                        .reshape(&[1, 1, shape.channels])
+                        .map_err(|error| qualification_dynamic("short_conv_rows", &label, error))?,
+                    output_weight: &output,
+                    unrounded: 0,
+                    output_scale: &unit_scale(charges, output_kernel.first(), "OS", "attention_output", &label)?,
+                    output_bound: &any_row_bound(charges, output_kernel.first(), "OB", "attention_output", &label)?,
+                    rht: &no_rht,
+                })
+                .map_err(|error| qualification_dynamic("attention_output", &label, error))?
+                .value
+        }
         (SublayerOutput::PostNorm(tail), SublayerTail::PostNorm { norm, .. }) => {
             qualify_post_norm(charges, tail, hidden_residual, &gated, &output, norm, &label)?
         }
@@ -2374,6 +2593,7 @@ fn qualify_state_space(
         &label,
     )?;
     let [mut window, mut state, mut tape] = regions;
+    let no_rht = semantic_i32(charges, &[0, 0], &[], entry, &label)?;
     let projection = kernels
         .project
         .first()
@@ -2398,6 +2618,7 @@ fn qualify_state_space(
             value_bound: &any_row_bound(charges, kernels.project.first(), "VB", "attention_project", &label)?,
             indexer_query_bound: &any_row_bound(charges, kernels.project.first(), "IQB", "attention_project", &label)?,
             indexer_key_bound: &any_row_bound(charges, kernels.project.first(), "IKB", "attention_project", &label)?,
+            rht: &no_rht,
         })
         .map_err(|error| qualification_dynamic("attention_project", &label, error))?
         .r0;
@@ -2448,6 +2669,7 @@ fn qualify_state_space(
             unrounded: 0,
             output_scale: &scale(binding.scales.output)?,
             output_bound: &any_row_bound(charges, kernels.output.first(), "OB", "attention_output", &label)?,
+            rht: &no_rht,
         })
         .map_err(|error| qualification_dynamic("attention_output", &label, error))?
         .value;
@@ -2821,6 +3043,11 @@ mod tests {
             ("LB", 0),
             ("CD", 1),
             ("RHT", 0),
+            ("SRHT", 0),
+            ("SRHTD", 0),
+            ("SGS", 0),
+            ("SUS", 0),
+            ("SDS", 0),
             ("SN", 1),
             ("IN", 0),
             ("MB", 0),
@@ -2838,6 +3065,7 @@ mod tests {
                 latent: false,
                 experts_expansion: Expansion { gated: false, activation: 2, limit: None },
                 shared: None,
+                shared_gate: false,
                 score: 1,
                 normalization: 1,
                 normalization_epsilon: 0,
@@ -2863,6 +3091,7 @@ mod tests {
             latent: None,
             latent_norm: None,
             shared: None,
+            shared_input_basis: None,
             shared_output_norm: None,
             expert_output_norm: None,
             tail: crate::SublayerTail::Residual,
@@ -2893,6 +3122,8 @@ mod tests {
             latent_norm: None,
             expert_norm: None,
             rht: None,
+            shared_rht: None,
+            shared_gate: None,
             tail: None,
         };
         let reads = ExpertReads::general(&charges, general_binding).unwrap();
@@ -2917,6 +3148,11 @@ mod tests {
             shared_down: bf16,
             activation: bf16,
             scales: Default::default(),
+            shared_scales: [0; 3],
+            input_basis: false,
+            expert_rht: 0,
+            shared_rht_up: 0,
+            shared_rht_down: 0,
         };
         let fused_kernels = RoutedKernels {
             route: prepare(&device, routed_route::native_entry_with(routed_route::Elements { NW: bf16, RW: bf16, SRW: f32, A: bf16 }), &statics, &[]),
@@ -2952,6 +3188,7 @@ mod tests {
                 &statics,
                 &[],
             )),
+            rht: None,
         };
         let reads = ExpertReads::routed(&charges, fused_binding).unwrap();
         qualify_routed(&charges, fused_binding, &fused_kernels, SublayerRows::SINGLE, &reads).unwrap();
@@ -3018,6 +3255,7 @@ mod tests {
                 latent: false,
                 experts_expansion: expansion,
                 shared: Some((SHARED, expansion)),
+                shared_gate: false,
                 score: 1,
                 normalization: 2,
                 normalization_epsilon: 507_307_272,
@@ -3043,6 +3281,7 @@ mod tests {
             latent: None,
             latent_norm: None,
             shared: Some((Some(q5k), q5k, q6k)),
+            shared_input_basis: None,
             shared_output_norm: None,
             expert_output_norm: None,
             tail: crate::SublayerTail::Residual,
@@ -3124,6 +3363,8 @@ mod tests {
             latent_norm: None,
             expert_norm: None,
             rht: None,
+            shared_rht: None,
+            shared_gate: None,
             tail: None,
         };
         let reads = ExpertReads::general(&charges, binding).unwrap();
@@ -3170,7 +3411,11 @@ mod tests {
                     ("F", FEATURES),
                     ("T", TILE_ROWS),
                     ("GS", 0),
+                    ("GR", 0),
                     ("US", 0),
+                    ("UR", 0),
+                    ("DS", 0),
+                    ("DR", 0),
                     ("LB", 0),
                     ("CD", cd),
                 ],
@@ -3239,11 +3484,12 @@ mod tests {
 
         let empty_map = Tensor::zeros(&charges, Element::i32(), &[0, magnitude_kernels::constants::MAP_WORDS]).unwrap();
         let empty_step = Tensor::zeros(&charges, Element::i32(), &[0]).unwrap();
-        let empty_scale = Tensor::zeros(&charges, f32_el, &[0]).unwrap();
+        let empty_scale = Tensor::zeros(&charges, f32_el, &[0, 0]).unwrap();
         let no_limit = glu_limit(&charges, None, "routed_experts", "cd").unwrap();
 
         let run = |kernel: &NativeKernel<routed_experts::Entry>, cd: u64| -> Vec<f32> {
             let cd_tensor = semantic_i32(&charges, &[0, cd], &[], "routed_experts", "cd").unwrap();
+            let rht_tensor = semantic_i32(&charges, &[0, 0], &[], "routed_experts", "rht").unwrap();
             let out = kernel
                 .call(&charges, routed_experts::Args {
                     first: &first,
@@ -3263,8 +3509,12 @@ mod tests {
                     activation: 0,
                     gate_scale: &empty_scale,
                     up_scale: &empty_scale,
+                    down_scale: &empty_scale,
                     glu_limit: &no_limit,
                     chunk_div: &cd_tensor,
+                    rht: &rht_tensor,
+                    rht_seed: 0,
+                    rht_layer: 0,
                 })
                 .unwrap()
                 .value;
@@ -3343,7 +3593,11 @@ mod tests {
                 ("F", FEATURES),
                 ("T", TILE_ROWS),
                 ("GS", 0),
+                ("GR", 0),
                 ("US", 0),
+                ("UR", 0),
+                ("DS", 0),
+                ("DR", 0),
                 ("LB", 0),
                 ("CD", 2),
             ],
@@ -3423,7 +3677,7 @@ mod tests {
             })
             .unwrap();
 
-        let empty_scale = Tensor::zeros(&charges, f32_el, &[0]).unwrap();
+        let empty_scale = Tensor::zeros(&charges, f32_el, &[0, 0]).unwrap();
         let no_limit = glu_limit(&charges, None, "shared_mw", "lim").unwrap();
         let cd_tensor = semantic_i32(&charges, &[0, 2], &[], "shared_mw", "cd").unwrap();
 
@@ -3463,9 +3717,10 @@ mod tests {
         let p_d = graph.port(bf16, &[EXPERTS, HIDDEN, FEATURES]).unwrap();
         let p_map = graph.port(Element::i32(), &[EXPERTS, MAP_WORDS]).unwrap();
         let p_step = graph.port(Element::i32(), &[STEP_WORDS]).unwrap();
-        let p_es = graph.port(f32_el, &[0u64]).unwrap();
+        let p_es = graph.port(f32_el, &[0u64, 0u64]).unwrap();
         let p_lim = graph.port(Element::i32(), &[0u64, 0u64]).unwrap();
         let p_cd = graph.port(Element::i32(), &[0u64, 2u64]).unwrap();
+        let p_rht = graph.port(Element::i32(), &[0u64, 0u64]).unwrap();
         let mut p_out = graph.port(bf16, &[blocks, TILE_ROWS, HIDDEN]).unwrap();
         let out = graph
             .enqueue(
@@ -3488,8 +3743,12 @@ mod tests {
                     activation: 0i32.into(),
                     gate_scale: p_es.tensor().into(),
                     up_scale: p_es.tensor().into(),
+                    down_scale: p_es.tensor().into(),
                     glu_limit: p_lim.tensor().into(),
                     chunk_div: p_cd.tensor().into(),
+                    rht: p_rht.tensor().into(),
+                    rht_seed: 0u64.into(),
+                    rht_layer: 0u32.into(),
                 },
             )
             .unwrap()
@@ -3515,6 +3774,7 @@ mod tests {
                 bindings.set(&charges, &p_es, &empty_scale).unwrap();
                 bindings.set(&charges, &p_lim, &no_limit).unwrap();
                 bindings.set(&charges, &p_cd, &cd_tensor).unwrap();
+                bindings.set(&charges, &p_rht, &no_limit).unwrap();
                 bindings.set(&charges, &p_out, experts_buf).unwrap();
                 let mut seq = device.native_sequence(seismic::NativeQueue::Compute);
                 slot.attach(bindings, plan.new_outputs(&charges).unwrap())
@@ -3609,7 +3869,7 @@ mod tests {
                 OW: bf16,
                 A: bf16,
             }),
-            &[("WS", 0)],
+            &[("WS", 0), ("RHT", 0)],
             &[],
         ));
         let selected_kernel = every_row(prepare(
@@ -3628,6 +3888,7 @@ mod tests {
             head: ReadoutHeadKernels::Packed {
                 head: head_kernel,
                 selected: selected_kernel,
+                rht: None,
             },
         };
         let readout_binding = ReadoutBinding {
@@ -3637,6 +3898,7 @@ mod tests {
                 weight_scale: 0,
             },
             activation: bf16,
+            input_basis: None,
         };
         let features_binding = FeaturesBinding {
             norm: bf16,

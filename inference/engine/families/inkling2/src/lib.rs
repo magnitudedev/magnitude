@@ -1031,6 +1031,7 @@ pub fn inspect_components(
                 softcap,
                 unpadded_vocabulary: Some(vocab_unpadded),
             },
+            input_basis: None,
         },
         head: None,
         vision,

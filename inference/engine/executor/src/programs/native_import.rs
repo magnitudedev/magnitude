@@ -382,6 +382,7 @@ pub(crate) fn import_expert_ranges_bounded(
                     | magnitude_family_contracts::ImportTransform::PermuteRows { .. }
                     | magnitude_family_contracts::ImportTransform::Scale { .. }
                     | magnitude_family_contracts::ImportTransform::ScaleByTensor { .. }
+                    | magnitude_family_contracts::ImportTransform::ScaleByRow { .. }
             )
         });
         if !per_expert_transforms || stored.slice_experts(0, 1).is_none() {

@@ -53,24 +53,39 @@ const VULKAN_CHUNK_PIECE = 16
 # stored there: every native's gating reads a row outside every slot as zero
 # raw outputs, so no launch or workgroup zeroes them.
 
-fn gated_delta_project[M, H, PT, NM, NK, NV, W, QB, ZB](hidden: &tensor[M, PT * H] f32,
+fn gated_delta_project_impl[M, H, PT, NM, NK, NV, W, QS, ZS](hidden: &tensor[M, PT * H] f32,
     input_norm: &tensor[NM] NW, qkv_weight: &tensor[(2 * NK + NV) * W, H] QW,
     gate_weight: &tensor[NV * W, H] GW, alpha_weight: &tensor[NV, H] AW,
-    beta_weight: &tensor[NV, H] BW, epsilon: f32, qkv_bound: &tensor[QB] f32,
-    gate_bound: &tensor[ZB] f32)
+    beta_weight: &tensor[NV, H] BW, epsilon: f32,
+    qkv_scale: &tensor[QS] f32, gate_scale: &tensor[ZS] f32,
+    rht_mode: i32, rht_mask: i32)
     -> tensor[M, (2 * NK + NV) * W + NV * W + 2 * NV] A
-    where NM >= 0 and ((NM == H and PT == 1) or (NM == 0 and PT >= 1)) and QB >= 0 and ZB >= 0 and (QB == 0 or H % QB == 0) and (ZB == 0 or H % ZB == 0) and operands(QW) == operands(GW) and operands(QW) == operands(AW) and operands(QW) == operands(BW):
+    where NM >= 0 and ((NM == H and PT == 1) or (NM == 0 and PT >= 1)) and QS >= 0 and (QS <= 1 or QS == (2 * NK + NV) * W) and ZS >= 0 and (ZS <= 1 or ZS == NV * W) and operands(QW) == operands(GW) and operands(QW) == operands(AW) and operands(QW) == operands(BW):
     let mut normalized = tensor[M, H] A
     form_input(hidden, input_norm, normalized, epsilon)
+    let mut rotated = tensor[M, H] A
+    apply_static_rht(normalized, rotated, rht_mode)
     let mut projection = tensor[M, (2 * NK + NV) * W + NV * W + 2 * NV] A
     let mut qkv_rows = tensor[M, H] f32
     let mut gate_rows = tensor[M, H] f32
     let mut alpha_rows = tensor[M, H] f32
     let mut beta_rows = tensor[M, H] f32
-    operand_rows(normalized, operands(qkv_weight), qkv_rows)
-    operand_rows(normalized, operands(gate_weight), gate_rows)
-    operand_rows(normalized, operands(alpha_weight), alpha_rows)
-    operand_rows(normalized, operands(beta_weight), beta_rows)
+    if rht_mode != 0 and rht_mask % 2 == 1:
+        operand_rows(rotated, operands(qkv_weight), qkv_rows)
+    else:
+        operand_rows(normalized, operands(qkv_weight), qkv_rows)
+    if rht_mode != 0 and (rht_mask / 2) % 2 == 1:
+        operand_rows(rotated, operands(gate_weight), gate_rows)
+    else:
+        operand_rows(normalized, operands(gate_weight), gate_rows)
+    if rht_mode != 0 and (rht_mask / 4) % 2 == 1:
+        operand_rows(rotated, operands(alpha_weight), alpha_rows)
+    else:
+        operand_rows(normalized, operands(alpha_weight), alpha_rows)
+    if rht_mode != 0 and (rht_mask / 8) % 2 == 1:
+        operand_rows(rotated, operands(beta_weight), beta_rows)
+    else:
+        operand_rows(normalized, operands(beta_weight), beta_rows)
     for row in 0..M:
         for column in 0..(2 * NK + NV) * W + NV * W + 2 * NV:
             projection[row, column] = 0.0
@@ -79,12 +94,22 @@ fn gated_delta_project[M, H, PT, NM, NK, NV, W, QB, ZB](hidden: &tensor[M, PT * 
             let mut sum = f32(0.0)
             for source in 0..H:
                 sum = fma(qkv_rows[row, source], f32(qkv_weight[output, source]), sum)
-            projection[row, output] = sum
+            let mut q_factor = f32(1.0)
+            if QS == 1:
+                q_factor = qkv_scale[0]
+            if QS > 1:
+                q_factor = qkv_scale[output]
+            projection[row, output] = sum * q_factor
         for output in 0..NV * W:
             let mut sum = f32(0.0)
             for source in 0..H:
                 sum = fma(gate_rows[row, source], f32(gate_weight[output, source]), sum)
-            projection[row, (2 * NK + NV) * W + output] = sum
+            let mut z_factor = f32(1.0)
+            if ZS == 1:
+                z_factor = gate_scale[0]
+            if ZS > 1:
+                z_factor = gate_scale[output]
+            projection[row, (2 * NK + NV) * W + output] = sum * z_factor
         for output in 0..NV:
             let mut alpha = f32(0.0)
             let mut beta = f32(0.0)
@@ -95,6 +120,18 @@ fn gated_delta_project[M, H, PT, NM, NK, NV, W, QB, ZB](hidden: &tensor[M, PT * 
             projection[row, (2 * NK + NV) * W + NV * W + NV + output] = beta
     return projection
 
+fn gated_delta_project[M, H, PT, NM, NK, NV, W, QS, ZS, QB, ZB, RHT, RHT_MASK](hidden: &tensor[M, PT * H] f32,
+    input_norm: &tensor[NM] NW, qkv_weight: &tensor[(2 * NK + NV) * W, H] QW,
+    gate_weight: &tensor[NV * W, H] GW, alpha_weight: &tensor[NV, H] AW,
+    beta_weight: &tensor[NV, H] BW, epsilon: f32,
+    qkv_scale: &tensor[QS] f32, gate_scale: &tensor[ZS] f32,
+    qkv_bound: &tensor[QB] f32, gate_bound: &tensor[ZB] f32,
+    rht: &host tensor[0, RHT, RHT_MASK] i32)
+    -> tensor[M, (2 * NK + NV) * W + NV * W + 2 * NV] A
+    where NM >= 0 and ((NM == H and PT == 1) or (NM == 0 and PT >= 1)) and QS >= 0 and (QS <= 1 or QS == (2 * NK + NV) * W) and ZS >= 0 and (ZS <= 1 or ZS == NV * W) and QB >= 0 and ZB >= 0 and (QB == 0 or H % QB == 0) and (ZB == 0 or H % ZB == 0) and operands(QW) == operands(GW) and operands(QW) == operands(AW) and operands(QW) == operands(BW) and RHT >= 0 and RHT_MASK >= 0 and ((RHT == 0 and RHT_MASK == 0) or (RHT >= 1 and RHT <= 2 and RHT_MASK >= 1 and RHT_MASK <= 15 and H >= 256 and H % 256 == 0)):
+    return gated_delta_project_impl(hidden, input_norm, qkv_weight, gate_weight, alpha_weight,
+        beta_weight, epsilon, qkv_scale, gate_scale, i32(RHT), i32(RHT_MASK))
+
 # Both backends: one segmented K1 projection qkv | z | alpha | beta (see
 # `dense.seismic` for the projection library's launches on each backend;
 # segments enumerate their tile groups or block columns in segment order).
@@ -104,9 +141,11 @@ fn gated_delta_project[M, H, PT, NM, NK, NV, W, QB, ZB](hidden: &tensor[M, PT * 
 # `stage_tall` in the tall GEMM's order.
 # (CUDA: GEMV to 16 rows, no batched class, GEMM row bands; see below.)
 native gated_delta_project for metal from "metal/gated_delta_project.metal":
-    static (H, PT, NM, NK, NV, W, QB, ZB)
+    static (H, PT, NM, NK, NV, W, QS, ZS, QB, ZB, RHT, RHT_MASK)
+    where RHT == 0 or operands(QW) == 0
     project dense segmented (qkv_weight, gate_weight, alpha_weight, beta_weight)
     scratch normalized bytes ((M + TALL * (ceil_div(M, 64) * 64 - M)) * H * 2) when M > 16 or M >= MATRIX_FROM
+    scratch unrotated bytes ((M + TALL * (ceil_div(M, 64) * 64 - M)) * H * 2) when RHT != 0 and RHT_MASK < 15 and (M > 16 or M >= MATRIX_FROM)
     launch gated_delta_project_stage before batch when (M > 16 or M >= MATRIX_FROM) and (M <= 64 or TALL == 0 or INT8 == 1 or PACK == 1):
         staging
         threadgroups (M, 1, 1)
@@ -121,12 +160,16 @@ native gated_delta_project for metal from "metal/gated_delta_project.metal":
 # (`gemm_small` to 64 rows, `gemm` beyond; either supports selected operands; see
 # `dense.seismic`); one shared stage forms semantic rows or selected S8/F16 matrix operands. (Metal: batched GEMV class, no INT8 path.)
 native gated_delta_project for cuda from "cuda/gated_delta_project.cu":
-    static (H, PT, NM, NK, NV, W)
+    static (H, PT, NM, NK, NV, W, QS, ZS, RHT, RHT_MASK)
+    where RHT == 0 or (operands(QW) == 0 and (RHT_MASK == 15 or INT8 == 0 or BLOCKS == 1))
     project dense segmented (qkv_weight, gate_weight, alpha_weight, beta_weight) rows rms
+    scratch unrotated bytes (M * H * 2) when RHT != 0 and RHT_MASK < 15
 
 # Vulkan: the `dense` projection (segmented) over the normalized rows.
 native gated_delta_project for vulkan from "vulkan/gated_delta_project.comp":
-    static (H, PT, NM, NK, NV, W)
+    static (H, PT, NM, NK, NV, W, QS, ZS, RHT, RHT_MASK)
+    where RHT == 0 or operands(QW) == 0
+    scratch unrotated bytes (M * H * 2) when RHT != 0 and RHT_MASK < 15 and M > PROJECTION_GEMV_MAX_M
     project dense segmented (qkv_weight, gate_weight, alpha_weight, beta_weight) rows rms
 
 # CPU: the CPU projection library (`cpu/lib/projection/projection.rs`). The
@@ -138,7 +181,14 @@ native gated_delta_project for vulkan from "vulkan/gated_delta_project.comp":
 # beta, ROWS weight rows per work item, projected against every operand row;
 # only qkv and z read the Q8 blocks.
 native gated_delta_project for cpu from "cpu/gated_delta_project.rs":
+    static (QS, ZS, RHT, RHT_MASK)
+    where RHT == 0 or operands(QW) == 0
     project quantized tiled (QW, GW) over (M, H) operand (hidden normed (input_norm, epsilon))
+    scratch rht_rows bytes (M * H * 4) when RHT != 0
+    scratch rht_quantized bytes (max(ceil_div(M, Q8_ROWS) * Q8_ROWS * Q8_BYTES * ceil_div(H, Q8_VALUES), BF16_TILES * min(1, M / 16) * ceil_div(M, 16) * ceil_div(H, 32) * 1024)) when RHT != 0 and INT8 == 1
+    launch gated_delta_project_rht when RHT != 0:
+        threadgroups (M, 1, 1)
+        threads_per_threadgroup (1, 1, 1)
     launch gated_delta_project_rows:
         threadgroups (ceil_div(NV * W, min(128, ROWS + (ROWS / 2) * BF16_TILES)) + ceil_div(NK * W, min(128, ROWS + (ROWS / 2) * BF16_TILES)) + 2 * ceil_div(NV, min(128, ROWS + (ROWS / 2) * BF16_TILES)), 1, 1)
         threads_per_threadgroup (1, 1, 1)
@@ -465,20 +515,20 @@ native gated_delta_step for cpu from "cpu/gated_delta_step.rs":
 # has at least one row. Given equal rounded projection values, the convolved
 # channels and successor window have `gated_delta_step`'s bits: the F32 tap
 # chain reads the projection values rounded to A.
-fn gated_delta_project_convolved[M, B, S, H, PT, NM, NK, NV, W, C, T](hidden: &tensor[M, PT * H] f32,
+fn gated_delta_project_convolved[M, B, S, H, PT, NM, NK, NV, W, C, T, QS, ZS, RHT, RHT_MASK](hidden: &tensor[M, PT * H] f32,
     input_norm: &tensor[NM] NW, qkv_weight: &tensor[(2 * NK + NV) * W, H] QW,
     gate_weight: &tensor[NV * W, H] GW, alpha_weight: &tensor[NV, H] AW,
     beta_weight: &tensor[NV, H] BW, convolution: &tensor[(2 * NK + NV) * W, C] f32,
     segments: &tensor[B + 1, 2] i32, stop: &tensor[B] i32,
     previous_bank: &tensor[B] i32, previous_tape: &tensor[B] i32, following_bank: &tensor[B] i32,
-    window: &slab mut tensor[S, C - 1 + T, (2 * NK + NV) * W] A, epsilon: f32, slab_banks: u32)
+    window: &slab mut tensor[S, C - 1 + T, (2 * NK + NV) * W] A, epsilon: f32,
+    qkv_scale: &tensor[QS] f32, gate_scale: &tensor[ZS] f32,
+    rht: &host tensor[0, RHT, RHT_MASK] i32, slab_banks: u32)
     -> (tensor[M, (2 * NK + NV) * W + NV * W + 2 * NV] A, tensor[M, (2 * NK + NV) * W] f32)
-    where M <= 16 and T >= 0 and NM >= 0 and ((NM == H and PT == 1) or (NM == 0 and PT >= 1)) and operands(QW) == operands(GW) and operands(QW) == operands(AW) and operands(QW) == operands(BW):
+    where M <= 16 and T >= 0 and NM >= 0 and ((NM == H and PT == 1) or (NM == 0 and PT >= 1)) and QS >= 0 and (QS <= 1 or QS == (2 * NK + NV) * W) and ZS >= 0 and (ZS <= 1 or ZS == NV * W) and operands(QW) == operands(GW) and operands(QW) == operands(AW) and operands(QW) == operands(BW) and RHT >= 0 and RHT_MASK >= 0 and ((RHT == 0 and RHT_MASK == 0) or (RHT >= 1 and RHT <= 2 and RHT_MASK >= 1 and RHT_MASK <= 15 and H >= 256 and H % 256 == 0)):
     # Decode classes: no packed form, so no packing bounds.
-    let qkv_bound = tensor[0] f32
-    let gate_bound = tensor[0] f32
-    let projection = gated_delta_project(hidden, input_norm, qkv_weight, gate_weight, alpha_weight,
-        beta_weight, epsilon, qkv_bound, gate_bound)
+    let projection = gated_delta_project_impl(hidden, input_norm, qkv_weight, gate_weight,
+        alpha_weight, beta_weight, epsilon, qkv_scale, gate_scale, i32(RHT), i32(RHT_MASK))
     let convolved = gated_delta_convolve(projection, convolution, segments, stop, previous_bank,
         previous_tape, following_bank, window)
     return (projection, convolved)
@@ -495,12 +545,14 @@ fn gated_delta_project_convolved[M, B, S, H, PT, NM, NK, NV, W, C, T](hidden: &t
 # to the successor window when the window keeps it; the owner of a slot's
 # first row also copies the source window rows the successor keeps.
 native gated_delta_project_convolved for metal from "metal/gated_delta_project_convolved.metal":
-    static (H, PT, NM, NK, NV, W, C)
+    static (H, PT, NM, NK, NV, W, C, QS, ZS, RHT, RHT_MASK)
+    where RHT == 0 or operands(QW) == 0
     project dense segmented (qkv_weight, gate_weight, alpha_weight, beta_weight)
     restate arithmetic SMALL in [0] default 0
     restate gemv_rows ROWS in [2, 1, 4] default 2
     restate gemv_pair ROWS in [2, 1, 4] default 2
     scratch normalized bytes (M * H * 2) when M >= MATRIX_FROM
+    scratch unrotated bytes (M * H * 2) when RHT != 0 and RHT_MASK < 15 and M >= MATRIX_FROM
     launch gated_delta_project_convolved_normalize before batch when M >= MATRIX_FROM:
         staging
         threadgroups (M, 1, 1)
@@ -1459,3 +1511,35 @@ native delta_product_step_convolved for metal from "metal/delta_product_step_con
         alike (delta_product_step_convolved)
         threadgroups (NV, DV / ROWS, B)
         threads_per_threadgroup (128, 1, 1)
+
+
+# Overwrite the trailing `2 * NV` columns of a `gated_delta_project` buffer
+# (`[M, P]`) in place with `(alpha, beta)`. Used when `qkv`/`gate` consume an
+# `RHT256`-rotated input while `alpha`/`beta` remain unrotated.
+fn gated_delta_splice_ab[M, P, NV](projection: &mut tensor[M, P] A, alpha: &tensor[M, NV] A,
+    beta: &tensor[M, NV] A) where NV >= 1 and P >= 2 * NV:
+    let base = P - 2 * NV
+    parallel for row in 0..M:
+        for col in 0..NV:
+            projection[row, base + col] = alpha[row, col]
+            projection[row, base + NV + col] = beta[row, col]
+
+native gated_delta_splice_ab for metal from "metal/gated_delta_splice_ab.metal":
+    launch gated_delta_splice_ab:
+        threadgroups (ceil_div(M * NV, 64), 1, 1)
+        threads_per_threadgroup (64, 1, 1)
+
+native gated_delta_splice_ab for cuda from "cuda/gated_delta_splice_ab.cu":
+    launch gated_delta_splice_ab:
+        threadgroups (ceil_div(M * NV, 64), 1, 1)
+        threads_per_threadgroup (64, 1, 1)
+
+native gated_delta_splice_ab for vulkan from "vulkan/gated_delta_splice_ab.comp":
+    launch gated_delta_splice_ab:
+        threadgroups (ceil_div(M * NV, 64), 1, 1)
+        threads_per_threadgroup (64, 1, 1)
+
+native gated_delta_splice_ab for cpu from "cpu/gated_delta_splice_ab.rs":
+    launch gated_delta_splice_ab:
+        threadgroups (M, 1, 1)
+        threads_per_threadgroup (1, 1, 1)

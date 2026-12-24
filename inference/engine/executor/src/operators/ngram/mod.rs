@@ -105,6 +105,7 @@ pub(crate) fn binding(
     sublayer: NGramSublayer<'_>,
     decoder: &Decoder,
     lookup: impl Fn(WeightKind) -> Result<Element, PlanError>,
+    scalable: impl Fn(WeightKind) -> Result<crate::ScalableWeight, PlanError>,
     table: Element,
     activation: Element,
     vision: bool,
@@ -140,6 +141,11 @@ pub(crate) fn binding(
             })
         }
     };
+    let key = scalable(WeightKind::NGramKey)?.element;
+    let value = scalable(WeightKind::NGramValue)?.element;
+    let input_basis = decoder
+        .input_basis
+        .filter(|_| key.is_trellis() || value.is_trellis());
     Ok(NGramBinding {
         hidden: decoder.hidden,
         streams: streams.streams,
@@ -148,9 +154,10 @@ pub(crate) fn binding(
         gate,
         convolution,
         table,
-        key: lookup(WeightKind::NGramKey)?,
-        value: lookup(WeightKind::NGramValue)?,
+        key,
+        value,
         norm,
         activation,
+        input_basis,
     })
 }

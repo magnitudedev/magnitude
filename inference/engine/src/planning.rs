@@ -5590,6 +5590,7 @@ mod tests {
                     softcap: None,
                     unpadded_vocabulary: None,
                 },
+                input_basis: None,
             },
             head: None,
             vision: None,

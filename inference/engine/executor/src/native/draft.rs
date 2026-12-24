@@ -7,11 +7,11 @@ use magnitude_family_contracts::{
     AffinePart, CorrectorSite, CorrectorWeight, SublayerIndex, WeightKind, WeightScope,
 };
 use magnitude_kernels::{
-    corrector_attention, corrector_factors, corrector_features, corrector_nodes, corrector_path,
-    corrector_rows, dense_expand, dense_output, draft_convolve_input, draft_convolve_residual,
-    draft_convolve_residual_norm, draft_gated_rows, draft_select_chain, draft_top_k,
-    embedding_rows, post_norm_residual, project_rows, project_segments, readout_features_rows,
-    repeat_rows, sample_rows, shape_rows, widen_rows,
+    block_fwht_256, corrector_attention, corrector_factors, corrector_features, corrector_nodes,
+    corrector_path, corrector_rows, dense_expand, dense_output, draft_convolve_input,
+    draft_convolve_residual, draft_convolve_residual_norm, draft_gated_rows, draft_select_chain,
+    draft_top_k, embedding_rows, post_norm_residual, project_rows, project_segments,
+    readout_features_rows, repeat_rows, sample_rows, shape_rows, widen_rows,
 };
 use seismic::{Element, NativeKernel};
 use std::collections::HashMap;
@@ -37,9 +37,12 @@ pub struct DraftKernels {
     /// The output norm and the target's vocabulary projection of the
     /// proposing rows.
     pub(super) head: Option<super::ProjectionKernels>,
-    /// Output-norm feature extraction and 2-bit shortlist readout kernels when
-    /// shortlist drafting is planned for this separate draft.
+    /// Output-norm feature extraction (`readout_features_rows`) used by
+    /// shortlist drafting or online `RHT256`/`WHT256` vocabulary projection.
     pub(super) shortlist_features: Option<NativeKernel<readout_features_rows::Entry>>,
+    /// Block-256 Walsh-Hadamard transform applied ahead of a rotated target
+    /// vocabulary projection (`DraftProgramPlan::projection_input_basis`).
+    pub(super) projection_rht: Option<NativeKernel<block_fwht_256::Entry>>,
     pub(super) shortlist: Option<super::ShortlistReadoutKernels>,
     /// Token selection over the readout vocabulary.
     pub(super) shape: Option<NativeKernel<shape_rows::Entry>>,
@@ -405,6 +408,7 @@ impl DraftKernels {
                 ScalableWeight {
                     element: binding.hidden,
                     scale: 0,
+                    scale_rows: 0,
                 },
                 plan.activation(),
             )?,
@@ -626,6 +630,7 @@ pub(crate) fn stage_entries(
             ScalableWeight {
                 element: selector.hidden,
                 scale: 0,
+                scale_rows: 0,
             },
             activation,
             WeightScope::Draft,

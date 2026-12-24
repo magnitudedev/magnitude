@@ -801,13 +801,24 @@ inline void segment_tall(thread const In &in, thread const Out &out, thread cons
     PROJECTION_SEGMENT_CHAIN                                                                                    \
     PROJECTION_EACH_SEGMENT(PROJECTION_SEGMENT_ZEROS, ROW0, ROWS, PER, THREADS)
 
+#ifndef PROJECTION_SEGMENT_RHT
+#define PROJECTION_SEGMENT_RHT(s) 0u
+#endif
+#ifndef PROJECTION_SEGMENT_IN
+#define PROJECTION_SEGMENT_IN(s) in
+#endif
+#ifndef PROJECTION_SEGMENT_FRAGMENTS
+#define PROJECTION_SEGMENT_FRAGMENTS(s) PROJECTION_FRAGMENTS
+#endif
+
 #define PROJECTION_SEGMENT_GEMV(s, COUNT, TILED, PER)                                                           \
     else if (segment == s##u) {                                                                                 \
         PROJECTION_GEMV_PROLOGUE(s);                                                                            \
         {                                                                                                       \
             const uint tile = local;                                                                            \
+            const auto seg_x = projection::with_rht<PROJECTION_SEGMENT_RHT(s)>(x);                              \
             PROJECTION_GEMV(PROJECTION_PACKET(s), PROJECTION_PARTNER_PACKET(s), PROJECTION_PAIRED(s), ROWS, LANES,  \
-                TILED, COUNT, x, out##s, w##s, PROJECTION_PARTNER(s), m, uint(PROJECTION_N##s), k);              \
+                TILED, COUNT, seg_x, out##s, w##s, PROJECTION_PARTNER(s), m, uint(PROJECTION_N##s), k);         \
         }                                                                                                       \
         PROJECTION_GEMV_EPILOGUE(s, local * (PER), metal::min(PER, uint(PROJECTION_N##s) - local * (PER)));     \
     }
@@ -833,8 +844,8 @@ inline void segment_tall(thread const In &in, thread const Out &out, thread cons
     else if (segment == s##u) {                                                                                 \
         PROJECTION_BATCH_PROLOGUE(s);                                                                           \
         projection::segment_batch<PROJECTION_PACKET(s), PROJECTION_PARTNER_PACKET(s), PROJECTION_PAIRED(s),     \
-            BATCH_ROWS, BATCH_PARTS, QMATRIX, PROJECTION_COLUMNS(s)>(x, out##s, w##s, PROJECTION_PARTNER(s), m, \
-            uint(PROJECTION_N##s), k, local, shared, simdgroups, sg, lane);                                     \
+            BATCH_ROWS, BATCH_PARTS, QMATRIX, PROJECTION_COLUMNS(s)>(PROJECTION_SEGMENT_IN(s), out##s, w##s,    \
+            PROJECTION_PARTNER(s), m, uint(PROJECTION_N##s), k, local, shared, simdgroups, sg, lane);           \
     }
 
 // The batched launch over the staged rows: when any active segment supports
@@ -863,8 +874,9 @@ inline void segment_tall(thread const In &in, thread const Out &out, thread cons
 // SKIP(s): whether the tiles leave segment s to another launch.
 #define PROJECTION_SEGMENT_TILES(s, TM, TN, SKIP)                                                               \
     else if (segment == s##u && !(SKIP(s)))                                                                     \
-        projection::segment_gemm<PROJECTION_PACKET(s), PROJECTION_PARTNER_PACKET(s), PROJECTION_PAIRED(s), TM, TN>(in,  \
-            out##s, w##s, PROJECTION_PARTNER(s), m, uint(PROJECTION_N##s), k, tile.y, local, shared, sg, lane);
+        projection::segment_gemm<PROJECTION_PACKET(s), PROJECTION_PARTNER_PACKET(s), PROJECTION_PAIRED(s), TM, TN>( \
+            PROJECTION_SEGMENT_IN(s), out##s, w##s, PROJECTION_PARTNER(s), m, uint(PROJECTION_N##s), k, tile.y, \
+            local, shared, sg, lane);
 #define PROJECTION_NONE(s) false
 
 // The staged tiles of the segments not SKIP, TM x TN each, THREADS threads,
@@ -903,18 +915,19 @@ inline void segment_tall(thread const In &in, thread const Out &out, thread cons
     PROJECTION_SEGMENTED_TILES(TILE_M, TILE_N, max(TILE_M, 64u) * TILE_N / 32u, PROJECTION_NONE)
 
 #define PROJECTION_SEGMENT_TALL(s, ...)                                                                         \
-    else if (segment == s##u)                                                                                   \
-        projection::segment_tall<PROJECTION_PACKET(s), PROJECTION_PARTNER_PACKET(s), PROJECTION_PAIRED(s), TALL_M,     \
-            TALL_K, STAGERS>(x, out##s, w##s, PROJECTION_PARTNER(s), m, uint(PROJECTION_N##s), k, tile.y, local,  \
-            shared, sg, lane);
+    else if (segment == s##u) {                                                                                 \
+        const auto seg_x = projection::tall_operand(PROJECTION_SEGMENT_IN(s), PROJECTION_SEGMENT_FRAGMENTS(s)); \
+        projection::segment_tall<PROJECTION_PACKET(s), PROJECTION_PARTNER_PACKET(s), PROJECTION_PAIRED(s), TALL_M, \
+            TALL_K, STAGERS>(seg_x, out##s, w##s, PROJECTION_PARTNER(s), m, uint(PROJECTION_N##s), k, tile.y,   \
+            local, shared, sg, lane);                                                                           \
+    }
 
 // The TALL form past 64 rows: the tall GEMM's tiles over the rows staged in
 // its order, 32 weight rows of one segment each.
 #define PROJECTION_SEGMENTED_TALL                                                                               \
     PROJECTION_GEMM_TALL_SHARED(shared, TALL_K);                                                                \
     PROJECTION_OPERANDS;                                                                                        \
-    const auto x = projection::tall_operand(in, PROJECTION_FRAGMENTS);                                          \
-    PROJECTION_SEGMENT_FIND_TILES(tile.x, projection::tall_n);                                                        \
+    PROJECTION_SEGMENT_FIND_TILES(tile.x, projection::tall_n);                                                  \
     PROJECTION_SEGMENTED_ZEROS(tile.y * TALL_M, TALL_M, projection::tall_n, (TALL_M / 32u + STAGERS) * 32u);    \
     PROJECTION_SEGMENT_CHAIN                                                                                    \
     PROJECTION_EACH_SEGMENT(PROJECTION_SEGMENT_TALL, )
@@ -1016,7 +1029,29 @@ inline void segment_tall(thread const In &in, thread const Out &out, thread cons
     uint tile = index;                                                                                          \
     PROJECTION_EACH_SEGMENT(PROJECTION_SEGMENT_COEFFICIENTS, )
 
+#ifdef PROJECTION_MIXED_RHT
+#define PROJECTION_SEGMENT_PACKED_UNROT(s)                                                                      \
+    if constexpr (PROJECTION_SERVED(s) && PROJECTION_SEGMENT_RHT(s) == 0u) {                                    \
+        const uint seg_ntiles = uint(PROJECTION_N##s) / 32u;                                                    \
+        const uint seg_groups = (padded / 128u) * seg_ntiles;                                                   \
+        if (group < seg_groups) {                                                                               \
+            if (PROJECTION_ZEROED(s)) {                                                                         \
+                projection::zero_segment<false>(out##s, m, uint(PROJECTION_N##s),                               \
+                    (group / seg_ntiles) * 128u, 128u, (group % seg_ntiles) * 32u, 32u, sg * 32u + lane, 128u); \
+            } else {                                                                                            \
+                projection::gemm<PROJECTION_PACKET(s), 128u, 32u>(PROJECTION_SEGMENT_IN(s), out##s, w##s, m,    \
+                    uint(PROJECTION_N##s), k, group / seg_ntiles, group % seg_ntiles, packed_shared, sg, lane); \
+            }                                                                                                   \
+            return;                                                                                             \
+        }                                                                                                       \
+        group -= seg_groups;                                                                                    \
+    } else
+#else
+#define PROJECTION_SEGMENT_PACKED_UNROT(s)
+#endif
+
 #define PROJECTION_SEGMENT_PACKED(s, ...)                                                                       \
+    PROJECTION_SEGMENT_PACKED_UNROT(s)                                                                          \
     if (projection::gemm_packed_segment<PROJECTION_PACKET(s), PROJECTION_SERVED(s),                             \
             classes::template of<PROJECTION_PACKET(s)>::residue, PACK_TOKENS, WEIGHTS_AHEAD>(                   \
             out##s, w##s,                                                                                       \
@@ -1026,8 +1061,15 @@ inline void segment_tall(thread const In &in, thread const Out &out, thread cons
             projection::packing_simdgroups, sg, lane, PROJECTION_ZEROED(s)))                                    \
         return;
 
+#ifdef PROJECTION_MIXED_RHT
+#define PROJECTION_PACKED_UNROT_SHARED PROJECTION_GEMM_SHARED(packed_shared, 128u, 32u);
+#else
+#define PROJECTION_PACKED_UNROT_SHARED
+#endif
+
 #define PROJECTION_SEGMENTED_PACKED                                                                             \
     PROJECTION_PACKING_ADMITTED;                                                                                \
+    PROJECTION_PACKED_UNROT_SHARED                                                                              \
     PROJECTION_OPERANDS;                                                                                        \
     typedef PROJECTION_PACKING_CLASSES_OF(RESIDUE) classes;                                                     \
     const uint padded = projection::packing_padded(m, 2u);                                                      \
@@ -1155,6 +1197,18 @@ inline void segment_tall(thread const In &in, thread const Out &out, thread cons
         }                                                                                                       \
     }
 
+#ifdef PROJECTION_MIXED_RHT
+#define PROJECTION_SEGMENT_INT8_UNROT(s)                                                                        \
+    if constexpr (PROJECTION_SEGMENT_RHT(s) == 0u) {                                                            \
+        projection::gemm<PROJECTION_PACKET(s), 128u, 32u>(PROJECTION_SEGMENT_IN(s), out##s, w##s, m,            \
+            uint(PROJECTION_N##s), k, tile.y, local, shared, sg, lane);                                         \
+    } else
+#define PROJECTION_INT8_SHARED_DECL PROJECTION_GEMM_SHARED(shared, 128u, 32u);
+#else
+#define PROJECTION_SEGMENT_INT8_UNROT(s)
+#define PROJECTION_INT8_SHARED_DECL threadgroup uchar *shared = nullptr;
+#endif
+
 #define PROJECTION_SEGMENT_INT8(s, ...)                                                                         \
     else if (segment == s##u) {                                                                                 \
         if constexpr (PROJECTION_INT8_SERVED(s)) {                                                              \
@@ -1165,7 +1219,7 @@ inline void segment_tall(thread const In &in, thread const Out &out, thread cons
                         in, out##s, w##s, PROJECTION_PARTNER(s), PROJECTION_SEGMENT_INT8_SCRATCH_0(s),          \
                         PROJECTION_SEGMENT_INT8_SCRATCH_1(s), m, uint(PROJECTION_N##s), k, tm, local >> 1u,     \
                         shared, exchange, sg, lane);                                                            \
-            } else {                                                                                            \
+            } else PROJECTION_SEGMENT_INT8_UNROT(s) {                                                           \
                 projection::gemm_int8<PROJECTION_PACKET(s), 128, true>(in, out##s, w##s,                        \
                     PROJECTION_SEGMENT_INT8_SCRATCH_0(s), m, uint(PROJECTION_N##s), k, tile.y, local, shared,   \
                     sg, lane);                                                                                  \
@@ -1178,7 +1232,7 @@ inline void segment_tall(thread const In &in, thread const Out &out, thread cons
     if constexpr (SEISMIC_HAS_TENSOR_OPS) {                                                                     \
         constexpr bool ANY_PAIRED = false PROJECTION_EACH_SEGMENT(PROJECTION_SEGMENT_ANY_PAIRED, );             \
         threadgroup float exchange[ANY_PAIRED ? 2 * 32 * 32 : 1];                                               \
-        threadgroup uchar *shared = nullptr;                                                                    \
+        PROJECTION_INT8_SHARED_DECL                                                                             \
         PROJECTION_OPERANDS;                                                                                    \
         uint segment = 0u, local = tile.x;                                                                      \
         PROJECTION_EACH_SEGMENT(PROJECTION_SEGMENT_FOUND_INT8, )                                                \

@@ -257,6 +257,33 @@ impl Format {
                     *field = (exponent << 3) | (rng.next() % 8) as u8;
                 }
             }
+            // Elastic 1..4 & Unified V3 Elastic 6/8: UE4M3 block scale for 256 weights
+            // (plus relative UE4M3 scale at byte 68 for Elastic6 / byte 134 for Elastic8).
+            Encoding::Elastic1
+            | Encoding::Elastic2
+            | Encoding::Elastic3
+            | Encoding::Elastic4
+            | Encoding::Elastic6
+            | Encoding::Elastic8 => {
+                let max_code = match self.encoding {
+                    Encoding::Elastic1 => 8.0f32,
+                    Encoding::Elastic2 | Encoding::Elastic6 => 24.0,
+                    Encoding::Elastic3 => 56.0,
+                    Encoding::Elastic4 | Encoding::Elastic8 => 120.0,
+                    _ => unreachable!(),
+                };
+                let exponent = ((factor / max_code).log2().floor() as i32 + 7).clamp(1, 14) as u8;
+                block[0] = (exponent << 3) | (rng.next() % 8) as u8;
+                if let Some(rel_off) = match self.encoding {
+                    Encoding::Elastic6 => Some(68usize),
+                    Encoding::Elastic8 => Some(134usize),
+                    _ => None,
+                } {
+                    // Valid finite UE4M3 relative scale in [0.125 .. 4.0] (e in 4..9).
+                    let rel_exp = (4 + (rng.next() % 6)) as u8;
+                    block[rel_off] = (rel_exp << 3) | (rng.next() % 8) as u8;
+                }
+            }
             // A packet: its scale, of factor / 448 (the E4M3 range), then
             // random finite E4M3 codes (a NaN code, S.1111.111, loses its
             // exponent's top bit). An E8M0 scale is the power of two

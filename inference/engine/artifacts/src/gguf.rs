@@ -34,7 +34,7 @@ pub enum ByteOrder {
     Big,
 }
 
-pub use magnitude_ggml::Encoding;
+pub use magnitude_ggml::{Encoding, RHT256_FIXED_SEED, RHT256_NEG_MASK};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Scalar {

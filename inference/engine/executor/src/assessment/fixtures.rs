@@ -413,6 +413,7 @@ pub(crate) fn declared_model(
                         false,
                     )),
                     output_norm: None,
+                    input_basis: None,
                 }),
             })),
         };
@@ -464,6 +465,7 @@ pub(crate) fn declared_model(
                 unpadded_vocabulary: None,
                 softcap: None,
             },
+            input_basis: None,
         },
         head: None,
         vision: None,

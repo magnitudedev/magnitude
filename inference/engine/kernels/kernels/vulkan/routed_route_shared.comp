@@ -1,6 +1,9 @@
 // Decode routing with the shared expert's gate/up expansion (`routed_route_shared`)
 // on the `dense` projection operator, segmented over
 // `(router, shared_router, (shared_gate, shared_up))`.
+#if SEISMIC_STATIC_SGS + SEISMIC_STATIC_SUS != 0
+#define PROJECTION_SCALED
+#endif
 #define KERNEL_A SEISMIC_ELEMENT_A
 #define KERNEL_W0 SEISMIC_ROUTER
 #define KERNEL_W1 SEISMIC_SHARED_ROUTER
@@ -33,7 +36,9 @@ projection_prologue projected_rows(uint g) {
 }
 
 projection_prologue routed_segment_input(const uint s) {
-    return s == 2u ? projection_operands(projected_input(0u), SHARED_OPERANDS) : projected_input(0u);
+    return s == 2u
+        ? projection_rht(projection_operands(projected_input(0u), SHARED_OPERANDS), SEISMIC_STATIC_SRHT)
+        : projected_input(0u);
 }
 
 #define PROJECTION_M uint(SEISMIC_DIM_M)
@@ -55,7 +60,10 @@ projection_prologue routed_segment_input(const uint s) {
 #define PROJECTION_WEIGHT2 projection_weights(SEISMIC_PTR(SEISMIC_BUFFER_SHARED_GATE), PACKETS_W2_ROWS, ROUTE_H, 0ul, 1ul, 0u)
 #define PROJECTION_OUTPUT0 projection_store(out_over_scratch(ELEMENT_F32, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_LOGITS)), SEISMIC_DIM_E + 1ul, 1ul, 0ul)
 #define PROJECTION_OUTPUT1 projection_store(out_over_scratch(ELEMENT_F32, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_LOGITS)), SEISMIC_DIM_E + 1ul, 1ul, SEISMIC_DIM_E)
-#define PROJECTION_OUTPUT2 projection_silu_mul(ACTIVATION_A, SEISMIC_RESULT_2_OUT, SEISMIC_RESULT_2_STRIDE_0, SEISMIC_RESULT_2_STRIDE_1)
+#define PROJECTION_OUTPUT2 projection_scaled_dense( \
+    projection_silu_mul(ACTIVATION_A, SEISMIC_RESULT_2_OUT, SEISMIC_RESULT_2_STRIDE_0, SEISMIC_RESULT_2_STRIDE_1), \
+    SEISMIC_PTR(SEISMIC_BUFFER_SHARED_GATE_SCALE), SEISMIC_DIM_SGS, SEISMIC_SHARED_GATE_SCALE_STRIDE_0, 0ul, \
+    SEISMIC_PTR(SEISMIC_BUFFER_SHARED_UP_SCALE), SEISMIC_DIM_SUS, SEISMIC_SHARED_UP_SCALE_STRIDE_0, 0ul)
 #include "lib/projection/ordered.glsl"
 
 void routed_route_shared_ordered_gemv1() { projection_segmented_ordered_gemv_mixed(1u, SEISMIC_TUNE_ROWS, SEISMIC_TUNE_LANES); }

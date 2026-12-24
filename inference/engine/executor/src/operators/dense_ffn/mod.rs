@@ -83,6 +83,8 @@ pub(super) fn shape_key(dense: &DenseFfn) -> String {
 pub(super) fn binding(
     dense: &DenseFfn,
     output: &OutputForm,
+    plain_input: bool,
+    input_basis: Option<magnitude_family_contracts::InputBasis>,
     lookup: impl Fn(WeightKind) -> Result<Element, PlanError>,
     scalable: impl Fn(WeightKind) -> Result<ScalableWeight, PlanError>,
     activation: Element,
@@ -97,6 +99,9 @@ pub(super) fn binding(
         scalable(WeightKind::DenseUp)?,
         scalable(WeightKind::DenseDown)?,
     );
+    let any_trellis = gate.is_some_and(|g| g.element.is_trellis())
+        || up.element.is_trellis()
+        || down.element.is_trellis();
     Ok(DenseBinding {
         features: dense.intermediate,
         function: activation_code_for(&dense.up),
@@ -112,5 +117,7 @@ pub(super) fn binding(
             up: up.scale,
             down: down.scale,
         },
+        plain_input,
+        input_basis: input_basis.filter(|_| any_trellis),
     })
 }

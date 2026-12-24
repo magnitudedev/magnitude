@@ -2990,6 +2990,137 @@ mod sinkhorn_graph_tests {
             );
         }
     }
+
+    #[test]
+    fn low_rank_rotated_shared_general_routed_split_combine_certifies_on_all_backends() {
+        use crate::planning::{HostTier, fixtures};
+        use crate::programs::graph::sizing::SizingOutline;
+        use crate::FeedForwardProgramSlot;
+        use magnitude_family_contracts::{FeedForwardUp, InputBasis, Operator};
+        use magnitude_artifacts::gguf::Encoding;
+
+        let mut definition = fixtures::qwen4exp_fixture_definition_of(1, 64);
+        let mut shared_weights = Vec::new();
+        let hidden = definition.decoder.hidden;
+        for block in &mut definition.decoder.blocks {
+            for sublayer in &mut block.sublayers {
+                if let Operator::RoutedFfn(routed) = &mut sublayer.op {
+                    if let Some(shared) = routed.shared.as_mut() {
+                        shared.intermediate = 256;
+                        shared.input_basis = Some(InputBasis::Rht256 {
+                            seed: magnitude_kernels::constants::RHT_FIXED_SEED as u64,
+                        });
+                        if let FeedForwardUp::Gated { gate, up, .. } = &mut shared.up {
+                            gate.shape = vec![256, hidden];
+                            up.shape = vec![256, hidden];
+                            shared_weights.push(gate.name.clone());
+                            shared_weights.push(up.name.clone());
+                        }
+                        shared.down.shape = vec![hidden, 256];
+                        shared_weights.push(shared.down.name.clone());
+                    }
+                }
+            }
+        }
+        let mut manifest = fixtures::streamed_experts_manifest(&definition);
+        let mut offset = 0u64;
+        for tensor in &mut manifest.target.tensors {
+            if shared_weights.iter().any(|name| name == &tensor.name) {
+                tensor.encoding = Encoding::Elastic6;
+                let elements: u64 = tensor.shape.iter().product();
+                tensor.nbytes = (elements / 256) * 197;
+            }
+            tensor.offset = offset;
+            offset += tensor.nbytes;
+        }
+        manifest.target.files[0].size = offset;
+        let codec = KvCodec::Dense;
+        let limits = fixtures::LIMITS;
+        let selection = ComponentSelection { head: false, vision: false };
+        let capacity = ResourceCapacity {
+            domain_bytes: 1 << 30,
+            tensor_operations: crate::TensorOperations::Absent,
+            allocations: seismic::NativeAllocations::EXACT,
+        };
+
+        for backend in [BackendName::Cuda, BackendName::Vulkan, BackendName::Metal] {
+            let layout = resident_layout(ExecutionPath::Native, backend);
+            let resident = ModelLoadPlan::derive(
+                &manifest,
+                &definition,
+                selection,
+                layout,
+                PlannedMethod::Plain,
+                limits,
+            )
+            .unwrap_or_else(|e| panic!("{backend:?}: derive rotated shared load failed: {e}"));
+            let substrate = crate::planning::bank_substrate(
+                backend,
+                seismic::NativeAllocations::EXACT,
+                Some(HostTier::Linked),
+                backend.fills_beside_compute(),
+                false,
+                &definition,
+            )
+            .unwrap_or_else(|e| panic!("{backend:?}: linked bank substrate failed: {e}"));
+            let load = resident
+                .with_expert_bank_at_floor(&definition, substrate)
+                .unwrap_or_else(|e| panic!("{backend:?}: partial bank failed: {e}"));
+            let state = ResourcePlanner::state_plan(
+                &definition,
+                &load,
+                PlannedMethod::Plain,
+                codec,
+                limits,
+                capacity,
+            )
+            .unwrap_or_else(|e| panic!("{backend:?}: state plan failed: {e}"));
+            let plan = load
+                .program_plan(&definition, codec)
+                .unwrap_or_else(|e| panic!("{backend:?}: program plan failed: {e}"));
+            match plan.target().blocks()[0].feed_forward() {
+                Some(FeedForwardProgramSlot::GeneralRouted(binding)) => {
+                    assert!(binding.shared_rht_up(), "{backend:?}: expected shared_rht_up");
+                }
+                other => panic!("{backend:?}: expected GeneralRouted slot, got {other:?}"),
+            }
+            let meta_certified = certify_target_family::<NativeGraphLayout>(
+                backend,
+                &load,
+                &definition.decoder,
+                &state,
+                plan.target(),
+                limits,
+                crate::PassLaunches::whole_chain(limits),
+            )
+            .unwrap_or_else(|e| panic!("{backend:?}: NativeGraphLayout certification failed: {e}"));
+            let sizing_certified = certify_target_family::<SizingOutline>(
+                backend,
+                &load,
+                &definition.decoder,
+                &state,
+                plan.target(),
+                limits,
+                crate::PassLaunches::whole_chain(limits),
+            )
+            .unwrap_or_else(|e| panic!("{backend:?}: SizingOutline certification failed: {e}"));
+            let combine_key = meta_certified.blocks[0]
+                .keys()
+                .copied()
+                .find(|&(_, _, _, stage, _)| stage == Stage::Run(RunStage::Combine))
+                .expect("split Combine stage must be certified");
+            assert_eq!(
+                sizing_certified.blocks[0][&combine_key].layout.plan_heap(),
+                meta_certified.blocks[0][&combine_key].layout.plan_heap(),
+                "{backend:?}: SizingOutline and NativeGraphLayout must agree on Combine plan_heap"
+            );
+            assert_eq!(
+                sizing_certified.blocks[0][&combine_key].layout.topology_heap(),
+                meta_certified.blocks[0][&combine_key].layout.topology_heap(),
+                "{backend:?}: SizingOutline and NativeGraphLayout must agree on Combine topology_heap"
+            );
+        }
+    }
 }
 
 /// Regression tests for Issue #385: chunking oversized `GroupBuffers` and pool

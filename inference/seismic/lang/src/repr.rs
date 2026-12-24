@@ -11,6 +11,9 @@ use magnitude_ggml::tables;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PlaneField {
     Words,
+    TrellisInit,
+    TrellisResidual,
+    TrellisResidualScale,
     Scale,
     Bias,
     Coefficients,
@@ -23,6 +26,9 @@ impl PlaneField {
     pub fn name(self) -> &'static str {
         match self {
             PlaneField::Words => "words",
+            PlaneField::TrellisInit => "trellis_init",
+            PlaneField::TrellisResidual => "trellis_residual",
+            PlaneField::TrellisResidualScale => "trellis_residual_scale",
             PlaneField::Scale => "scale",
             PlaneField::Bias => "bias",
             PlaneField::Coefficients => "coefficients",
@@ -55,6 +61,9 @@ pub(crate) enum CodeStorage {
     Float(FloatCodeFormat),
     /// Grid entries, each coding eight values (`GRID_VALUES`).
     Grid(&'static GridCodes),
+    /// Elastic Matryoshka SignSwap trellis planes (`L=10, K=4, V=4`, `8:4:2:1`),
+    /// each 32-value packet holding `planes` LE `u32` words of 8 MSB-first nibbles.
+    Trellis(&'static TrellisCodes),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -181,6 +190,8 @@ pub enum PlaneEncoding {
     FloatCode {
         format: FloatCodeFormat,
     },
+    /// Elastic Matryoshka SignSwap trellis words (`32` bits per plane per 32-value packet).
+    Trellis(&'static TrellisCodes),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -373,6 +384,7 @@ impl PlaneEncoding {
             PlaneEncoding::SignedLocal { scale_bits, .. } => scale_bits + 1,
             PlaneEncoding::Grid(grid) => grid.entry_bits(),
             PlaneEncoding::FloatCode { format } => format.bits(),
+            PlaneEncoding::Trellis(_) => 32,
         }
     }
 
@@ -390,7 +402,8 @@ impl PlaneEncoding {
             | PlaneEncoding::FloatCode { format: FloatCodeFormat::E4M3 | FloatCodeFormat::UE4M3 | FloatCodeFormat::E2M1 }
             | PlaneEncoding::Packed { .. }
             | PlaneEncoding::SignedLocal { .. }
-            | PlaneEncoding::Grid(_) => None,
+            | PlaneEncoding::Grid(_)
+            | PlaneEncoding::Trellis(_) => None,
         }
     }
 
@@ -412,7 +425,8 @@ impl PlaneEncoding {
             PlaneEncoding::Packed { .. }
             | PlaneEncoding::Grid(_)
             | PlaneEncoding::SignedLocal { .. }
-            | PlaneEncoding::FloatCode { .. } => DType::U32,
+            | PlaneEncoding::FloatCode { .. }
+            | PlaneEncoding::Trellis(_) => DType::U32,
         }
     }
 }
@@ -434,7 +448,8 @@ impl Plane {
             PlaneEncoding::Dense(dtype) => entries.checked_mul(u64::from(dtype.bytes())),
             PlaneEncoding::Packed { .. }
             | PlaneEncoding::Grid(_)
-            | PlaneEncoding::SignedLocal { .. } => entries
+            | PlaneEncoding::SignedLocal { .. }
+            | PlaneEncoding::Trellis(_) => entries
                 .checked_mul(u64::from(self.entry_bits()))
                 .map(|n| n.div_ceil(32) * u64::from(DType::U32.bytes())),
             PlaneEncoding::FloatCode { format } => entries
@@ -469,10 +484,11 @@ pub enum CodeKind {
     Table,
     Grid,
     E4m3,
+    Trellis,
 }
 
 impl CodeKind {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Unsigned,
         Self::TwosComplement,
         Self::Offset,
@@ -480,6 +496,7 @@ impl CodeKind {
         Self::Table,
         Self::Grid,
         Self::E4m3,
+        Self::Trellis,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -491,6 +508,7 @@ impl CodeKind {
             Self::Table => "TABLE",
             Self::Grid => "GRID",
             Self::E4m3 => "E4M3",
+            Self::Trellis => "TRELLIS",
         }
     }
 }
@@ -607,6 +625,126 @@ impl LookupTable {
 
 /// Values one grid entry codes.
 pub const GRID_VALUES: u32 = 8;
+
+/// Values one Elastic trellis packet (one `u32` per plane) codes.
+pub const TRELLIS_PACKET_VALUES: u32 = 32;
+
+/// Values one Elastic trellis superblock (one `UE4M3` scale and one set of 10-bit
+/// init states) codes.
+pub const TRELLIS_SUPER_VALUES: u32 = 256;
+
+/// Elastic Matryoshka SignSwap trellis codes (`L=10, K=4, V=4`, `G=256`,
+/// binary `8:4:2:1` planes, `p in 1..=4`, `max_u_i8 = 8`).
+///
+/// Each 256-value superblock has 8 32-value packets (`words[g * planes + k]`,
+/// 8 MSB-first 4-bit symbols per LE `u32`), `init_bytes = ceil(10 * planes / 8)`
+/// bytes of packed 10-bit initial states (`trellis_init`), and 1 `UE4M3` block scale.
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub struct TrellisCodes {
+    /// Number of binary-weighted trellis planes (`1..=4`).
+    pub planes: u32,
+    /// Zero-LUT symmetric mid-riser residual bits per weight (`0` for Elastic1..4,
+    /// `2` for Elastic6 `2*c - 3`, `4` for Elastic8 `2*c - 15`).
+    pub residual_bits: u32,
+    /// Pre-hashed 1024-entry offset-8 LUT (`tables::ELASTIC_OFF8`).
+    pub grid: &'static tables::Grid,
+}
+
+impl TrellisCodes {
+    /// Packed bytes holding `planes` 10-bit initial states (`2, 3, 4, 5`).
+    pub const fn init_bytes(&self) -> u32 {
+        (10 * self.planes).div_ceil(8)
+    }
+
+    /// Unsigned SWAR offset `8 * ((1 << planes) - 1)` (`8, 24, 56, 120`).
+    pub const fn offset(&self) -> i32 {
+        8 * ((1i32 << self.planes) - 1)
+    }
+
+    /// 10-bit initial state for plane `plane` (`0..self.planes`) from packed `init_bytes`.
+    pub fn init_state(init_bytes: &[u8], plane: u32) -> u32 {
+        let first = (10 * plane) as usize;
+        let mut val = 0u32;
+        for bit in 0..10usize {
+            let byte = (first + bit) / 8;
+            let shift = (first + bit) % 8;
+            val |= u32::from((init_bytes[byte] >> shift) & 1) << bit;
+        }
+        val
+    }
+
+    /// Decode one 4-weight step of one plane from a 14-bit window `raw = (sgn << 10) | low`,
+    /// returning 4 packed offset-8 bytes in `[0..=16]` (`u32`, byte `j` = `u[j] + 8`).
+    pub fn decode_plane_off8(&self, raw: u32) -> u32 {
+        let sgn = (raw >> 10) & 0xf;
+        let low = (raw & 0x3ff) as usize;
+        let b = self.grid.points.point(low) as u32;
+        let neg_b = 0x1010_1010u32 - b;
+        let mut out = 0u32;
+        for j in 0..4u32 {
+            let byte = if ((sgn >> j) & 1) != 0 {
+                (neg_b >> (8 * j)) & 0xff
+            } else {
+                (b >> (8 * j)) & 0xff
+            };
+            out |= byte << (8 * j);
+        }
+        out
+    }
+
+    /// Decode one logical element at `local` (`0..256`) of a superblock given a
+    /// reader for packet `g`'s plane `k` word (`word(g, k)`) and packed init byte `b` (`init(b)`).
+    pub fn decode_element(
+        &self,
+        local: u32,
+        mut word: impl FnMut(u32, u32) -> u32,
+        mut init: impl FnMut(u32) -> u8,
+    ) -> i32 {
+        let g = local / TRELLIS_PACKET_VALUES;
+        let within = local % TRELLIS_PACKET_VALUES;
+        let step = within / 4;
+        let lane = within % 4;
+        let mut init_buf = [0u8; 8];
+        if g == 0 {
+            for b in 0..self.init_bytes() {
+                init_buf[b as usize] = init(b);
+            }
+        }
+        let mut acc = 0u32;
+        for k in 0..self.planes {
+            let carry_in = if g == 0 {
+                Self::init_state(&init_buf, k)
+            } else {
+                word(g - 1, k) & 0x3ff
+            };
+            let w = word(g, k);
+            let stream = (u64::from(carry_in) << 32) | u64::from(w);
+            let raw = ((stream >> (28 - 4 * step)) & 0x3fff) as u32;
+            let p_k = self.decode_plane_off8(raw);
+            let byte = (p_k >> (8 * lane)) & 0xff;
+            acc = (acc << 1) + byte;
+        }
+        acc as i32 - self.offset()
+    }
+
+    /// Every integer code achievable across `planes` binary-weighted `E2M1_13` planes, ascending.
+    pub fn codes(&self) -> Vec<i32> {
+        const BASE: [i32; 13] = [-8, -6, -4, -3, -2, -1, 0, 1, 2, 3, 4, 6, 8];
+        let mut cur = BASE.to_vec();
+        for _ in 1..self.planes {
+            let mut next = Vec::with_capacity(cur.len() * BASE.len());
+            for &a in &cur {
+                for &b in &BASE {
+                    next.push(2 * a + b);
+                }
+            }
+            next.sort_unstable();
+            next.dedup();
+            cur = next;
+        }
+        cur
+    }
+}
 
 impl GridCodes {
     /// The grid's points.
@@ -766,7 +904,7 @@ impl Repr {
                 bits,
                 interpretation,
             } => interpretation.decode(raw, *bits),
-            CodeStorage::Float(_) | CodeStorage::Grid(_) => {
+            CodeStorage::Float(_) | CodeStorage::Grid(_) | CodeStorage::Trellis(_) => {
                 panic!("`{}` stores no integer fields", self.name)
             }
         }
@@ -901,6 +1039,14 @@ pub enum DecodeStep {
         lane: DecodeTemp,
         grid: &'static GridCodes,
     },
+    /// `into: i32 :=` Elastic trellis decoded integer code at the logical element's
+    /// position in its 256-value superblock, reading `words_plane` and `init_plane`.
+    InterpretTrellisCode {
+        into: DecodeTemp,
+        words_plane: u32,
+        init_plane: u32,
+        trellis: &'static TrellisCodes,
+    },
     /// Decode one closed floating code to its exact `f32` value.
     DecodeFloatCode {
         into: DecodeTemp,
@@ -950,6 +1096,7 @@ impl DecodeStep {
             | DecodeStep::InterpretCode { into, .. }
             | DecodeStep::SignedCode { into, .. }
             | DecodeStep::InterpretGridCode { into, .. }
+            | DecodeStep::InterpretTrellisCode { into, .. }
             | DecodeStep::DecodeFloatCode { into, .. }
             | DecodeStep::ConvertToF32 { into, .. }
             | DecodeStep::Constant { into, .. }
@@ -965,6 +1112,7 @@ impl DecodeStep {
         match self {
             DecodeStep::ReadPlaneField { .. }
             | DecodeStep::ReadPlaneLane { .. }
+            | DecodeStep::InterpretTrellisCode { .. }
             | DecodeStep::Constant { .. } => Vec::new(),
             DecodeStep::InterpretCode { raw, .. } => vec![*raw],
             DecodeStep::SignedCode { code, raw, .. } => vec![*code, *raw],
@@ -1037,6 +1185,15 @@ pub trait DecodeDomain {
         raw: &Self::Value,
         lane: &Self::Value,
         grid: &'static GridCodes,
+    ) -> Result<Self::Value, Self::Error>;
+
+    /// Elastic trellis integer code at the logical element being decoded
+    /// (`DecodeStep::InterpretTrellisCode`).
+    fn interpret_trellis_code(
+        &mut self,
+        words_plane: &PlaneSchema,
+        init_plane: &PlaneSchema,
+        trellis: &'static TrellisCodes,
     ) -> Result<Self::Value, Self::Error>;
 
     /// `raw`'s exact `f32` value as a `format` code
@@ -1246,6 +1403,9 @@ impl DecodeRecipe {
                         DecodeStep::InterpretGridCode { into, grid, .. } if *into == code => {
                             Some(grid.codes())
                         }
+                        DecodeStep::InterpretTrellisCode { into, trellis, .. } if *into == code => {
+                            Some(trellis.codes())
+                        }
                         _ => None,
                     })
                     .expect("integer code owns its interpretation");
@@ -1381,6 +1541,16 @@ impl DecodeRecipe {
                 DecodeStep::InterpretGridCode {
                     raw, lane, grid, ..
                 } => domain.interpret_grid_code(get(*raw), get(*lane), grid),
+                DecodeStep::InterpretTrellisCode {
+                    words_plane,
+                    init_plane,
+                    trellis,
+                    ..
+                } => domain.interpret_trellis_code(
+                    &self.planes[*words_plane as usize],
+                    &self.planes[*init_plane as usize],
+                    trellis,
+                ),
                 DecodeStep::DecodeFloatCode { raw, format, .. } => {
                     domain.decode_float_code(get(*raw), *format)
                 }
@@ -1534,6 +1704,19 @@ impl RecipeBuilder<'_> {
             raw,
             lane,
             grid,
+        });
+        into
+    }
+
+    fn trellis_code(&mut self, trellis: &'static TrellisCodes) -> DecodeTemp {
+        let words_plane = self.ordinal(PlaneField::Words);
+        let init_plane = self.ordinal(PlaneField::TrellisInit);
+        let into = self.temp(DType::I32);
+        self.steps.push(DecodeStep::InterpretTrellisCode {
+            into,
+            words_plane,
+            init_plane,
+            trellis,
         });
         into
     }
@@ -2206,7 +2389,124 @@ pub(crate) const REPRS: &[Repr] = &[
         },
         operands: &[OperandRecipe::Rounded],
     },
+    // Elastic Matryoshka SignSwap trellis (1..4 binary 8:4:2:1 planes, L=10,
+    // K=4, V=4, G=256) under one UE4M3 block scale per 256 values: 35, 68,
+    // 101, and 134 bytes per 256 values (1.094, 2.125, 3.156, 4.188 bpw).
+    Repr {
+        name: "el4p1",
+        packing_axis: PackingAxisRule::Last,
+        group: 256,
+        coding: Coding::Direct {
+            codes: CodeStorage::Trellis(&EL4P1_CODES),
+            scales: Scales::BlockFloat {
+                format: FloatCodeFormat::UE4M3,
+                packet_group: 256,
+            },
+        },
+        operands: &[OperandRecipe::Rounded],
+    },
+    Repr {
+        name: "el4p2",
+        packing_axis: PackingAxisRule::Last,
+        group: 256,
+        coding: Coding::Direct {
+            codes: CodeStorage::Trellis(&EL4P2_CODES),
+            scales: Scales::BlockFloat {
+                format: FloatCodeFormat::UE4M3,
+                packet_group: 256,
+            },
+        },
+        operands: &[OperandRecipe::Rounded],
+    },
+    Repr {
+        name: "el4p3",
+        packing_axis: PackingAxisRule::Last,
+        group: 256,
+        coding: Coding::Direct {
+            codes: CodeStorage::Trellis(&EL4P3_CODES),
+            scales: Scales::BlockFloat {
+                format: FloatCodeFormat::UE4M3,
+                packet_group: 256,
+            },
+        },
+        operands: &[OperandRecipe::Rounded],
+    },
+    Repr {
+        name: "el4p4",
+        packing_axis: PackingAxisRule::Last,
+        group: 256,
+        coding: Coding::Direct {
+            codes: CodeStorage::Trellis(&EL4P4_CODES),
+            scales: Scales::BlockFloat {
+                format: FloatCodeFormat::UE4M3,
+                packet_group: 256,
+            },
+        },
+        operands: &[OperandRecipe::Rounded],
+    },
+    // Unified Elastic V3 zero-LUT Chunk 1:
+    // - `el6` (`197 B`, 6.156 bpw): `el4p2` Chunk 0 (2 LUTs) + 1 B relative UE4M3 scale
+    //   `S_lo = (S_hi / 16) * UE4M3(s_lo_rel)` + 128 B 4-bit odd residual `2*c - 15`.
+    // - `el8` (`263 B`, 8.219 bpw): `el4p4` Chunk 0 (4 LUTs) + 1 B relative UE4M3 scale
+    //   `S_lo = (S_hi / 16) * UE4M3(s_lo_rel)` + 128 B 4-bit odd residual `2*c - 15`.
+    Repr {
+        name: "el6",
+        packing_axis: PackingAxisRule::Last,
+        group: 256,
+        coding: Coding::Direct {
+            codes: CodeStorage::Trellis(&EL6_CODES),
+            scales: Scales::BlockFloat {
+                format: FloatCodeFormat::UE4M3,
+                packet_group: 256,
+            },
+        },
+        operands: &[OperandRecipe::Rounded],
+    },
+    Repr {
+        name: "el8",
+        packing_axis: PackingAxisRule::Last,
+        group: 256,
+        coding: Coding::Direct {
+            codes: CodeStorage::Trellis(&EL8_CODES),
+            scales: Scales::BlockFloat {
+                format: FloatCodeFormat::UE4M3,
+                packet_group: 256,
+            },
+        },
+        operands: &[OperandRecipe::Rounded],
+    },
 ];
+
+pub(crate) static EL4P1_CODES: TrellisCodes = TrellisCodes {
+    planes: 1,
+    residual_bits: 0,
+    grid: &tables::ELASTIC_OFF8,
+};
+pub(crate) static EL4P2_CODES: TrellisCodes = TrellisCodes {
+    planes: 2,
+    residual_bits: 0,
+    grid: &tables::ELASTIC_OFF8,
+};
+pub(crate) static EL4P3_CODES: TrellisCodes = TrellisCodes {
+    planes: 3,
+    residual_bits: 0,
+    grid: &tables::ELASTIC_OFF8,
+};
+pub(crate) static EL4P4_CODES: TrellisCodes = TrellisCodes {
+    planes: 4,
+    residual_bits: 0,
+    grid: &tables::ELASTIC_OFF8,
+};
+pub(crate) static EL6_CODES: TrellisCodes = TrellisCodes {
+    planes: 2,
+    residual_bits: 4,
+    grid: &tables::ELASTIC_OFF8,
+};
+pub(crate) static EL8_CODES: TrellisCodes = TrellisCodes {
+    planes: 4,
+    residual_bits: 4,
+    grid: &tables::ELASTIC_OFF8,
+};
 
 pub(crate) static IQ2XS_CODES: GridCodes = GridCodes {
     entry_bits: 16,
@@ -2389,6 +2689,7 @@ pub enum ValueCodes {
     Fields(CodeInterpretation),
     Grid(&'static GridCodes),
     E4m3,
+    Trellis(&'static TrellisCodes),
 }
 
 impl ValueCodes {
@@ -2467,6 +2768,7 @@ impl DecodeAxes {
                 (interpretation.codes(self.low + self.high), self.code_exponent)
             }
             ValueCodes::Grid(grid) => (grid.codes(), self.code_exponent),
+            ValueCodes::Trellis(trellis) => (trellis.codes(), self.code_exponent),
             ValueCodes::E4m3 => (
                 ValueCodes::e4m3_integers(),
                 self.code_exponent + ValueCodes::E4M3_EXPONENT,
@@ -2477,6 +2779,7 @@ impl DecodeAxes {
             code_exponent,
             map: match &values {
                 ValueCodes::Grid(_) => ValueMap::Grid,
+                ValueCodes::Trellis(_) => ValueMap::Trellis,
                 ValueCodes::Fields(CodeInterpretation::Table(_)) => ValueMap::Table,
                 ValueCodes::Fields(_) => ValueMap::Linear,
                 ValueCodes::E4m3 => ValueMap::Float,
@@ -2540,6 +2843,7 @@ pub enum ValueMap {
     Table,
     Grid,
     Float,
+    Trellis,
 }
 
 /// A weight's local level: a scale per `group` values, stored, or an
@@ -2800,6 +3104,9 @@ impl Repr {
                 let bits = grid.entry_bits();
                 (ValueCodes::Grid(grid), 0, (bits / 8 * 8, bits % 8))
             }
+            CodeStorage::Trellis(trellis) => {
+                (ValueCodes::Trellis(trellis), 0, (trellis.planes, trellis.residual_bits))
+            }
         };
         let (values, code_exponent, (low, high)) = codes(&self.coding.codes());
         let coding = match &self.coding {
@@ -2898,16 +3205,25 @@ impl Repr {
     /// Ordered physical ABI planes with their typed field identities.
     fn plane_table(&self) -> Vec<(PlaneField, Plane)> {
         let codes = self.coding.codes();
+        let trellis = match &codes {
+            CodeStorage::Trellis(t) => Some(*t),
+            _ => None,
+        };
         let mut result = vec![(
             PlaneField::Words,
             Plane {
                 name: "words",
-                // A vector code's entry is shared by its eight values.
+                // A vector code's entry is shared by its eight values; a trellis
+                // packet holds `planes` LE u32 words per 32 values.
                 group: match &codes {
                     CodeStorage::Grid(_) => GRID_VALUES,
+                    CodeStorage::Trellis(_) => TRELLIS_PACKET_VALUES,
                     CodeStorage::Fields { .. } | CodeStorage::Float(_) => 1,
                 },
-                fields: 1,
+                fields: match &codes {
+                    CodeStorage::Trellis(t) => t.planes,
+                    _ => 1,
+                },
                 encoding: match codes {
                     CodeStorage::Float(format) => PlaneEncoding::FloatCode { format },
                     CodeStorage::Fields {
@@ -2918,9 +3234,40 @@ impl Repr {
                         interpretation,
                     },
                     CodeStorage::Grid(grid) => PlaneEncoding::Grid(grid),
+                    CodeStorage::Trellis(t) => PlaneEncoding::Trellis(t),
                 },
             },
         )];
+        if let Some(trellis) = trellis {
+            result.push((
+                PlaneField::TrellisInit,
+                Plane {
+                    name: "trellis_init",
+                    group: TRELLIS_SUPER_VALUES,
+                    fields: trellis.init_bytes(),
+                    encoding: PlaneEncoding::Packed {
+                        bits: 8,
+                        interpretation: CodeInterpretation::Unsigned,
+                    },
+                },
+            ));
+            if trellis.residual_bits > 0 {
+                result.push((
+                    PlaneField::TrellisResidual,
+                    Plane {
+                        name: "trellis_residual",
+                        group: 1,
+                        fields: 1,
+                        encoding: PlaneEncoding::Packed {
+                            bits: trellis.residual_bits,
+                            interpretation: CodeInterpretation::Odd(
+                                1i32 << (trellis.residual_bits - 1),
+                            ),
+                        },
+                    },
+                ));
+            }
+        }
         match &self.coding {
             Coding::Direct {
                 scales: Scales::Stored { dtype, bias, .. },
@@ -2950,15 +3297,32 @@ impl Repr {
             Coding::Direct {
                 scales: Scales::BlockFloat { format, .. },
                 ..
-            } => result.push((
-                PlaneField::BlockScale,
-                Plane {
-                    name: "block_scale",
-                    group: self.group,
-                    fields: 1,
-                    encoding: PlaneEncoding::FloatCode { format: *format },
-                },
-            )),
+            } => {
+                result.push((
+                    PlaneField::BlockScale,
+                    Plane {
+                        name: "block_scale",
+                        group: self.group,
+                        fields: 1,
+                        encoding: PlaneEncoding::FloatCode { format: *format },
+                    },
+                ));
+                if let Some(trellis) = trellis {
+                    if trellis.residual_bits > 0 {
+                        result.push((
+                            PlaneField::TrellisResidualScale,
+                            Plane {
+                                name: "trellis_residual_scale",
+                                group: self.group,
+                                fields: 1,
+                                encoding: PlaneEncoding::FloatCode {
+                                    format: FloatCodeFormat::UE4M3,
+                                },
+                            },
+                        ));
+                    }
+                }
+            }
             Coding::Hierarchical {
                 factor_group,
                 factor_dtype,
@@ -3053,13 +3417,13 @@ impl Repr {
             temporaries: Vec::new(),
             steps: Vec::new(),
         };
-        let raw = recipe.read(PlaneField::Words, 0);
         let (code_value, integer_code) = match self.coding.codes() {
             // A codebook's floating codes are its integers under the
             // codebook's exponent (`FloatCodeFormat::codebook`, as the
             // decode axes read them); E4M3's have no integer code. The
             // value is the raw code's last reader, its decode.
             CodeStorage::Float(format) => {
+                let raw = recipe.read(PlaneField::Words, 0);
                 let code = format.codebook().map(|(codebook, _)| {
                     recipe.interpret(raw, format.bits(), CodeInterpretation::Table(codebook))
                 });
@@ -3069,12 +3433,36 @@ impl Repr {
                 bits,
                 interpretation,
             } => {
+                let raw = recipe.read(PlaneField::Words, 0);
                 let code = recipe.interpret(raw, bits, interpretation);
                 (recipe.to_f32(code), Some(code))
             }
             CodeStorage::Grid(grid) => {
+                let raw = recipe.read(PlaneField::Words, 0);
                 let code = recipe.grid_code(raw, grid);
                 (recipe.to_f32(code), Some(code))
+            }
+            CodeStorage::Trellis(trellis) => {
+                let code = recipe.trellis_code(trellis);
+                let hi = recipe.to_f32(code);
+                if trellis.residual_bits > 0 {
+                    let rel_raw = recipe.read(PlaneField::TrellisResidualScale, 0);
+                    let rel = recipe.float_code(rel_raw, FloatCodeFormat::UE4M3);
+                    let sixteenth = recipe.constant(
+                        crate::reference_math::ReferenceScalar::F32(0.0625f32.to_bits()),
+                    );
+                    let rel_step = recipe.multiply(rel, sixteenth);
+                    let q_raw = recipe.read(PlaneField::TrellisResidual, 0);
+                    let q_i32 = recipe.interpret(
+                        q_raw,
+                        trellis.residual_bits,
+                        CodeInterpretation::Odd(1i32 << (trellis.residual_bits - 1)),
+                    );
+                    let q_f32 = recipe.to_f32(q_i32);
+                    (recipe.multiply_add(rel_step, q_f32, hi), None)
+                } else {
+                    (hi, Some(code))
+                }
             }
         };
         let mut scale_code = None;
@@ -3391,6 +3779,28 @@ mod tests {
             Ok(f64::from(grid.code(*raw as u32, *lane as u32)))
         }
 
+        fn interpret_trellis_code(
+            &mut self,
+            words_plane: &PlaneSchema,
+            init_plane: &PlaneSchema,
+            trellis: &'static TrellisCodes,
+        ) -> Result<f64, Self::Error> {
+            let superblock = self.value / u64::from(TRELLIS_SUPER_VALUES);
+            let local = (self.value % u64::from(TRELLIS_SUPER_VALUES)) as u32;
+            let code = trellis.decode_element(
+                local,
+                |g, k| {
+                    let entry = (superblock * 8 + u64::from(g)) * u64::from(trellis.planes) + u64::from(k);
+                    (self.plane_entry)(words_plane.ordinal, entry) as u32
+                },
+                |b| {
+                    let entry = superblock * u64::from(trellis.init_bytes()) + u64::from(b);
+                    (self.plane_entry)(init_plane.ordinal, entry) as u8
+                },
+            );
+            Ok(f64::from(code))
+        }
+
         fn decode_float_code(
             &mut self,
             raw: &f64,
@@ -3491,11 +3901,12 @@ mod tests {
             match plane.encoding {
                 PlaneEncoding::Packed { .. }
                 | PlaneEncoding::Grid(_)
-                | PlaneEncoding::SignedLocal { .. } => f64::from(
+                | PlaneEncoding::SignedLocal { .. }
+                | PlaneEncoding::Trellis(_) => f64::from(
                     (entry as u32)
                         .wrapping_mul(2_654_435_761)
                         .wrapping_add(ordinal.wrapping_mul(97))
-                        & ((1u32 << plane.entry_bits()) - 1),
+                        & ((1u64 << plane.entry_bits()) - 1) as u32,
                 ),
                 PlaneEncoding::FloatCode { format } => f64::from(
                     (entry as u32)
@@ -3549,8 +3960,8 @@ mod tests {
                             code
                         }
                     }
-                    PlaneEncoding::Grid(_) => {
-                        unreachable!("grid entries are codes, not coefficients")
+                    PlaneEncoding::Grid(_) | PlaneEncoding::Trellis(_) => {
+                        unreachable!("grid/trellis entries are codes, not coefficients")
                     }
                     PlaneEncoding::FloatCode { format } => format.decode(raw as u32),
                     PlaneEncoding::Dense(_) => raw as f32,
@@ -3599,6 +4010,34 @@ mod tests {
                     CodeStorage::Float(format) => format.decode(code),
                     CodeStorage::Grid(grid) => grid.code(code, flat as u32 % GRID_VALUES) as f32,
                     CodeStorage::Fields { .. } => repr.decode_code(code) as f32,
+                    CodeStorage::Trellis(trellis) => {
+                        let superblock = flat as u64 / u64::from(TRELLIS_SUPER_VALUES);
+                        let local = (flat as u64 % u64::from(TRELLIS_SUPER_VALUES)) as u32;
+                        let init_ord = repr.plane_index("trellis_init").unwrap() as u32;
+                        let hi = trellis.decode_element(
+                            local,
+                            |g, k| {
+                                let entry = (superblock * 8 + u64::from(g)) * u64::from(trellis.planes) + u64::from(k);
+                                plane_entry(0, entry) as u32
+                            },
+                            |b| {
+                                let entry = superblock * u64::from(trellis.init_bytes()) + u64::from(b);
+                                plane_entry(init_ord, entry) as u8
+                            },
+                        ) as f32;
+                        if trellis.residual_bits > 0 {
+                            let res_ord = repr.plane_index("trellis_residual").unwrap() as u32;
+                            let rel_ord = repr.plane_index("trellis_residual_scale").unwrap() as u32;
+                            let q_raw = plane_entry(res_ord, flat as u64) as u32;
+                            let q = CodeInterpretation::Odd(1i32 << (trellis.residual_bits - 1))
+                                .decode(q_raw, trellis.residual_bits) as f32;
+                            let rel = FloatCodeFormat::UE4M3
+                                .decode(plane_entry(rel_ord, superblock) as u32);
+                            (rel * 0.0625f32).mul_add(q, hi)
+                        } else {
+                            hi
+                        }
+                    }
                 };
                 let expected = (coefficient(false) as f64 * f64::from(decoded_code)
                     + coefficient(true) as f64) as f32 as f64;
@@ -3662,6 +4101,16 @@ mod tests {
                         } => {
                             assert_eq!(recipe.dtype(*raw), DType::U32);
                             assert_eq!(recipe.dtype(*lane), DType::U32);
+                            assert_eq!(recipe.dtype(*into), DType::I32);
+                        }
+                        DecodeStep::InterpretTrellisCode {
+                            into,
+                            words_plane,
+                            init_plane,
+                            ..
+                        } => {
+                            assert!((*words_plane as usize) < recipe.planes().len());
+                            assert!((*init_plane as usize) < recipe.planes().len());
                             assert_eq!(recipe.dtype(*into), DType::I32);
                         }
                         DecodeStep::DecodeFloatCode {
@@ -3770,7 +4219,16 @@ mod tests {
                 .steps
                 .iter()
                 .any(|step| matches!(step, DecodeStep::MultiplyAdd { .. }));
-            assert_eq!(has_add, repr.has_bias(), "`{}`", repr.name);
+            let has_trellis_residual = matches!(
+                repr.coding.codes(),
+                CodeStorage::Trellis(trellis) if trellis.residual_bits > 0
+            );
+            assert_eq!(
+                has_add,
+                repr.has_bias() || has_trellis_residual,
+                "`{}`",
+                repr.name
+            );
         }
     }
 

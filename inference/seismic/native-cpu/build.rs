@@ -72,6 +72,15 @@ fn packed(id: seismic_lang::ids::RepresentationId, storage: u32) -> String {
                 Some(exponent) => format!("Delta<{exponent}>"),
             }
         )),
+        ValueCodes::Trellis(trellis) => ("PackedRows", format!(
+            "Trellis<{}, {}, {}, {least}, {greatest}>",
+            trellis.planes,
+            trellis.residual_bits,
+            magnitude_ggml::tables::GRIDS
+                .iter()
+                .position(|known| *known == trellis.grid)
+                .expect("a ggml grid"),
+        )),
         ValueCodes::Fields(code) => ("PackedRows", format!(
             "Planes<{}, {}, {}, {least}, {greatest}>",
             axes.low,

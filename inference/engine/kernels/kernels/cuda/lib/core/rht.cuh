@@ -30,15 +30,33 @@ __device__ __forceinline__ float lane_sign(
     return (h2 & 1ull) == 0ull ? 1.0f : -1.0f;
 }
 
+__device__ __forceinline__ unsigned int fixed_neg_mask_word(unsigned int word_idx) {
+    static constexpr unsigned int MASK[8] = {
+        0x20BC34D8u, 0xF2B42B43u, 0x7C172A2Eu, 0x06F6B8B3u,
+        0x927E0481u, 0xA67BA805u, 0x2A8A92A0u, 0x363BB1DBu,
+    };
+    return MASK[word_idx];
+}
+
 // One 32-lane warp transforms one 256-element block in registers (8 floats/lane, 0 shared memory).
 __device__ __forceinline__ void fwht_256_warp(
     float (&v)[8], unsigned long long seed, unsigned int layer, unsigned int role_id,
     unsigned int block_idx, unsigned int lane) {
-    const unsigned long long h1 = block_hash_prefix(seed, layer, role_id, block_idx);
-    const unsigned int base = lane * 8u;
-    #pragma unroll
-    for (unsigned int j = 0u; j < 8u; ++j) {
-        v[j] *= lane_sign(h1, block_idx, base + j);
+    if (role_id == 2u || layer == 0xFFFFFFFFu) {
+        // Pure WHT256 (D = +1).
+    } else if (role_id == 3u || layer == 0xFFFFFFFEu || seed == 0x52485432ull) {
+        const unsigned int byte_mask = (fixed_neg_mask_word(lane >> 2u) >> ((lane & 3u) << 3u)) & 0xFFu;
+        #pragma unroll
+        for (unsigned int j = 0u; j < 8u; ++j) {
+            v[j] = __uint_as_float(__float_as_uint(v[j]) ^ (((byte_mask >> j) & 1u) << 31u));
+        }
+    } else {
+        const unsigned long long h1 = block_hash_prefix(seed, layer, role_id, block_idx);
+        const unsigned int base = lane * 8u;
+        #pragma unroll
+        for (unsigned int j = 0u; j < 8u; ++j) {
+            v[j] *= lane_sign(h1, block_idx, base + j);
+        }
     }
 
     // Stage 0 (stride 1)
@@ -83,6 +101,64 @@ __device__ __forceinline__ void fwht_256_warp(
     #pragma unroll
     for (unsigned int j = 0u; j < 8u; ++j) {
         v[j] *= 0.0625f;
+    }
+}
+
+// Compile-time static basis mode (`0`: identity, `1`: universal fixed RHT256_NEG_MASK,
+// `2`: pure WHT256 D=+1) with zero SplitMix64 hash ALU and zero runtime arguments.
+template <int MODE>
+__device__ __forceinline__ void fwht_256_warp_mode(float (&v)[8], unsigned int lane) {
+    if constexpr (MODE == 0) {
+        return;
+    } else {
+        if constexpr (MODE == 1) {
+            const unsigned int byte_mask = (fixed_neg_mask_word(lane >> 2u) >> ((lane & 3u) << 3u)) & 0xFFu;
+            #pragma unroll
+            for (unsigned int j = 0u; j < 8u; ++j) {
+                v[j] = __uint_as_float(__float_as_uint(v[j]) ^ (((byte_mask >> j) & 1u) << 31u));
+            }
+        }
+        // Stage 0 (stride 1)
+        #pragma unroll
+        for (unsigned int j = 0u; j < 8u; j += 2u) {
+            const float a = v[j];
+            const float b = v[j + 1u];
+            v[j] = a + b;
+            v[j + 1u] = a - b;
+        }
+        // Stage 1 (stride 2)
+        #pragma unroll
+        for (unsigned int g = 0u; g < 8u; g += 4u) {
+            #pragma unroll
+            for (unsigned int j = 0u; j < 2u; ++j) {
+                const float a = v[g + j];
+                const float b = v[g + j + 2u];
+                v[g + j] = a + b;
+                v[g + j + 2u] = a - b;
+            }
+        }
+        // Stage 2 (stride 4)
+        #pragma unroll
+        for (unsigned int j = 0u; j < 4u; ++j) {
+            const float a = v[j];
+            const float b = v[j + 4u];
+            v[j] = a + b;
+            v[j + 4u] = a - b;
+        }
+        // Stages 3..7 (strides 8..128) via warp XOR shuffles
+        #pragma unroll
+        for (unsigned int mask = 1u; mask < 32u; mask <<= 1u) {
+            const bool upper = (lane & mask) != 0u;
+            #pragma unroll
+            for (unsigned int j = 0u; j < 8u; ++j) {
+                const float other = __shfl_xor_sync(0xffffffffu, v[j], mask);
+                v[j] = upper ? (other - v[j]) : (v[j] + other);
+            }
+        }
+        #pragma unroll
+        for (unsigned int j = 0u; j < 8u; ++j) {
+            v[j] *= 0.0625f;
+        }
     }
 }
 

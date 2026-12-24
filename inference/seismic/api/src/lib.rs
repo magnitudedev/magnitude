@@ -1200,6 +1200,10 @@ impl Element {
     pub fn name(&self) -> &'static str {
         seismic_lang::registry::representation_info(self.0).name
     }
+    /// Whether this element uses Trellis/Elastic quantization (`el1..el8`).
+    pub fn is_trellis(&self) -> bool {
+        seismic_lang::registry::representation_info(self.0).is_trellis()
+    }
     /// Closed-form relative RMS rounding noise of this element's stored
     /// values (`RepresentationInfo::relative_rounding_noise`).
     pub fn relative_rounding_noise(&self) -> Option<f64> {
@@ -1279,9 +1283,14 @@ impl Element {
         let DecodeComponent::Temporary(code) = recipe.component(QuantizedComponent::Code)? else {
             return None;
         };
-        let grid = recipe.steps().iter().any(
-            |step| matches!(step, DecodeStep::InterpretGridCode { into, .. } if *into == code),
-        );
+        let grid = recipe.steps().iter().any(|step| {
+            matches!(
+                step,
+                DecodeStep::InterpretGridCode { into, .. }
+                    | DecodeStep::InterpretTrellisCode { into, .. }
+                    if *into == code
+            )
+        });
         if grid {
             return None;
         }

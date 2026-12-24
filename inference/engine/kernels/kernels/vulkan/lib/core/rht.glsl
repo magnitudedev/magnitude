@@ -25,13 +25,33 @@ float rht_lane_sign(uint64_t h1, uint block_idx, uint lane_idx) {
     return (h2 & 1ul) == 0ul ? 1.0 : -1.0;
 }
 
+uint rht_fixed_mask_word(uint idx) {
+    if (idx == 0u) return 0x20BC34D8u;
+    if (idx == 1u) return 0xF2B42B43u;
+    if (idx == 2u) return 0x7C172A2Eu;
+    if (idx == 3u) return 0x06F6B8B3u;
+    if (idx == 4u) return 0x927E0481u;
+    if (idx == 5u) return 0xA67BA805u;
+    if (idx == 6u) return 0x2A8A92A0u;
+    return 0x363BB1DBu;
+}
+
 // 32 lanes within a subgroup (works identically on 32-lane and 64-lane subgroups
 // because mask in {1, 2, 4, 8, 16} stays within each aligned 32-lane half).
 void rht_fwht_256_warp(inout float v[8], uint64_t seed, uint layer, uint role_id, uint block_idx, uint lane) {
-    const uint64_t h1 = rht_block_hash_prefix(seed, layer, role_id, block_idx);
-    const uint base = lane * 8u;
-    [[unroll]] for (uint j = 0u; j < 8u; ++j) {
-        v[j] *= rht_lane_sign(h1, block_idx, base + j);
+    if (role_id == 2u || layer == 0xFFFFFFFFu) {
+        // Pure WHT256 (D = +1).
+    } else if (role_id == 3u || layer == 0xFFFFFFFEu || seed == 0x52485432ul) {
+        const uint byte_mask = (rht_fixed_mask_word(lane >> 2u) >> ((lane & 3u) << 3u)) & 0xFFu;
+        [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+            v[j] = uintBitsToFloat(floatBitsToUint(v[j]) ^ (((byte_mask >> j) & 1u) << 31u));
+        }
+    } else {
+        const uint64_t h1 = rht_block_hash_prefix(seed, layer, role_id, block_idx);
+        const uint base = lane * 8u;
+        [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+            v[j] *= rht_lane_sign(h1, block_idx, base + j);
+        }
     }
 
     // Stage 0 (stride 1)
@@ -67,6 +87,52 @@ void rht_fwht_256_warp(inout float v[8], uint64_t seed, uint layer, uint role_id
         }
     }
 
+    [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+        v[j] *= 0.0625;
+    }
+}
+
+// Static basis mode (`0`: identity, `1`: fixed RHT256_NEG_MASK, `2`: pure WHT256).
+void rht_fwht_256_warp_mode(inout float v[8], int mode, uint lane) {
+    if (mode == 0)
+        return;
+    if (mode == 1) {
+        const uint byte_mask = (rht_fixed_mask_word(lane >> 2u) >> ((lane & 3u) << 3u)) & 0xFFu;
+        [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+            v[j] = uintBitsToFloat(floatBitsToUint(v[j]) ^ (((byte_mask >> j) & 1u) << 31u));
+        }
+    }
+    // Stage 0 (stride 1)
+    [[unroll]] for (uint j = 0u; j < 8u; j += 2u) {
+        const float a = v[j];
+        const float b = v[j + 1u];
+        v[j] = a + b;
+        v[j + 1u] = a - b;
+    }
+    // Stage 1 (stride 2)
+    [[unroll]] for (uint g = 0u; g < 8u; g += 4u) {
+        [[unroll]] for (uint j = 0u; j < 2u; ++j) {
+            const float a = v[g + j];
+            const float b = v[g + j + 2u];
+            v[g + j] = a + b;
+            v[g + j + 2u] = a - b;
+        }
+    }
+    // Stage 2 (stride 4)
+    [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+        const float a = v[j];
+        const float b = v[j + 4u];
+        v[j] = a + b;
+        v[j + 4u] = a - b;
+    }
+    // Stages 3..7 (strides 8..128) via subgroup XOR shuffles (safe on 32- and 64-lane subgroups)
+    [[unroll]] for (uint mask = 1u; mask < 32u; mask <<= 1u) {
+        const bool upper = (lane & mask) != 0u;
+        [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+            const float other = subgroupShuffleXor(v[j], mask);
+            v[j] = upper ? (other - v[j]) : (v[j] + other);
+        }
+    }
     [[unroll]] for (uint j = 0u; j < 8u; ++j) {
         v[j] *= 0.0625;
     }

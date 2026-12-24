@@ -451,6 +451,7 @@ fn own_rows<'a, G: GraphDraft + 'a>(
         gate.map(|gate| &gate.operands),
     );
     let operand = |extent: Option<&Dim>| extent.cloned().unwrap_or(Dim::from(0));
+    let no_rht = GraphConstant::empty_of(graph, Element::i32(), &[0, 0], constants)?;
     let projected = graph.enqueue(
         G::pick(entries.project, rows),
         &[
@@ -473,6 +474,7 @@ fn own_rows<'a, G: GraphDraft + 'a>(
                 ("VB", Dim::from(0)),
                 ("IQB", Dim::from(0)),
                 ("IKB", Dim::from(0)),
+                ("RHT", Dim::from(0u64)),
             ]
             .as_slice(),
             &inputs.x.form.dimensions(inputs.x.width.clone()),
@@ -508,6 +510,7 @@ fn own_rows<'a, G: GraphDraft + 'a>(
             value_bound: (&absent).into(),
             indexer_query_bound: (&absent).into(),
             indexer_key_bound: (&absent).into(),
+            rht: (&no_rht).into(),
         },
     )?;
     // A grouped pool's projections are published directly in F32
@@ -932,6 +935,8 @@ pub(crate) fn picked<'a, G: GraphDraft + 'a>(
             .query_pre_norm
             .as_ref()
             .map(|(w, b)| (w, b)),
+        query_rht: None,
+        query_fused_rht: 0,
         preprojected_query: None,
         query_norm: query_norm.as_ref(),
         head_weights,

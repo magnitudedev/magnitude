@@ -42,14 +42,16 @@
             routed_zero_features(_rgu_base, _rgu_count, _rgu_tile * _rgu_rpt, _rgu_rpt, uint(SEISMIC_DIM_F)); \
             break; \
         } \
-        const projection_epilogue _rgu_out = projection_scaled(_rgu_base, \
-            projection_scale_factor(SEISMIC_PTR(SEISMIC_BUFFER_GATE_SCALE), SEISMIC_DIM_GS, SEISMIC_GATE_SCALE_STRIDE_0, _rgu_expert), \
-            projection_scale_factor(SEISMIC_PTR(SEISMIC_BUFFER_UP_SCALE), SEISMIC_DIM_US, SEISMIC_UP_SCALE_STRIDE_0, _rgu_expert)); \
+        const projection_epilogue _rgu_out = projection_scaled_routed(_rgu_base, \
+            SEISMIC_PTR(SEISMIC_BUFFER_GATE_SCALE), SEISMIC_DIM_GS, SEISMIC_GATE_SCALE_STRIDE_0, SEISMIC_DIM_GR, \
+            SEISMIC_GATE_SCALE_STRIDE_1, _rgu_expert, \
+            SEISMIC_PTR(SEISMIC_BUFFER_UP_SCALE), SEISMIC_DIM_US, SEISMIC_UP_SCALE_STRIDE_0, SEISMIC_DIM_UR, \
+            SEISMIC_UP_SCALE_STRIDE_1, _rgu_expert); \
         const uint _rgu_bytes = ELEMENT_BYTES(ROUTED_ACT); \
         const uint64_t _rgu_own = _rgu_rows == 0ul ? _rgu_m * SEISMIC_NORMALIZED_STRIDE_0 * uint64_t(_rgu_bytes) : 0ul; \
-        const projection_prologue _rgu_x = projection_operands(projection_plain(ROUTED_ACT, \
+        const projection_prologue _rgu_x = projection_rht(projection_operands(projection_plain(ROUTED_ACT, \
             SEISMIC_PTR(SEISMIC_BUFFER_NORMALIZED) + _rgu_own, SEISMIC_NORMALIZED_STRIDE_0, SEISMIC_NORMALIZED_STRIDE_1, _rgu_hidden, \
-            _rgu_rows), ROUTED_OPERANDS); \
+            _rgu_rows), ROUTED_OPERANDS), SEISMIC_STATIC_RHT); \
         const projection_weights _rgu_gate = routed_expert_matrix(slab_experts(SEISMIC_PTR(SEISMIC_BUFFER_EXPERT_GATE), \
             SEISMIC_PTR(SEISMIC_BUFFER_TIER_GATE)), _rgu_src, PACKETS_W0_STACKED_ROWS, _rgu_hidden); \
         const projection_weights _rgu_up = routed_expert_matrix(slab_experts(SEISMIC_PTR(SEISMIC_BUFFER_EXPERT_UP), \
@@ -78,14 +80,14 @@
             routed_zero_features(base_out, entry.count, tile * rows_per_tile, rows_per_tile, uint(SEISMIC_DIM_F));     \
             break;                                                                                                     \
         }                                                                                                              \
-        const projection_epilogue out_ = projection_scaled(base_out,                                                   \
-            projection_scale_factor(SEISMIC_PTR(SEISMIC_BUFFER_GATE_SCALE), SEISMIC_DIM_GS,                            \
-                SEISMIC_GATE_SCALE_STRIDE_0, expert),                                                                  \
-            projection_scale_factor(SEISMIC_PTR(SEISMIC_BUFFER_UP_SCALE), SEISMIC_DIM_US,                              \
-                SEISMIC_UP_SCALE_STRIDE_0, expert));                                                                   \
-        const projection_prologue x = projection_operands(projection_plain(ROUTED_ACT,                                 \
+        const projection_epilogue out_ = projection_scaled_routed(base_out,                                            \
+            SEISMIC_PTR(SEISMIC_BUFFER_GATE_SCALE), SEISMIC_DIM_GS, SEISMIC_GATE_SCALE_STRIDE_0, SEISMIC_DIM_GR,       \
+            SEISMIC_GATE_SCALE_STRIDE_1, expert,                                                                       \
+            SEISMIC_PTR(SEISMIC_BUFFER_UP_SCALE), SEISMIC_DIM_US, SEISMIC_UP_SCALE_STRIDE_0, SEISMIC_DIM_UR,           \
+            SEISMIC_UP_SCALE_STRIDE_1, expert);                                                                        \
+        const projection_prologue x = projection_rht(projection_operands(projection_plain(ROUTED_ACT,                  \
             SEISMIC_PTR(SEISMIC_BUFFER_NORMALIZED), SEISMIC_NORMALIZED_STRIDE_0, SEISMIC_NORMALIZED_STRIDE_1, hidden,  \
-            entry.rows), ROUTED_OPERANDS);                                                                             \
+            entry.rows), ROUTED_OPERANDS), SEISMIC_STATIC_RHT);                                                        \
         const projection_weights gate = routed_expert_matrix(slab_experts(SEISMIC_PTR(SEISMIC_BUFFER_EXPERT_GATE),     \
             SEISMIC_PTR(SEISMIC_BUFFER_TIER_GATE)), entry.source, PACKETS_W0_STACKED_ROWS, hidden);                    \
         const projection_weights up = routed_expert_matrix(slab_experts(SEISMIC_PTR(SEISMIC_BUFFER_EXPERT_UP),         \
