@@ -2812,6 +2812,59 @@ mod sinkhorn_graph_tests {
         }
     }
 
+    #[test]
+    fn low_rank_streams_certify_across_band_boundaries_on_all_backends() {
+        use crate::planning::fixtures;
+        use crate::programs::graph::sizing::SizingOutline;
+
+        let definition = fixtures::qwen4exp_fixture_definition_at(4 * fixtures::mix_site_hidden(), 1, 64);
+        let rows = magnitude_batching::MAX_CLASS_ROWS;
+        let manifest = fixtures::streamed_experts_manifest(&definition);
+        let codec = KvCodec::Dense;
+        let limits = crate::ResourceLimits {
+            max_launch_rows: rows,
+            max_prefill_rows: rows,
+            ..fixtures::LIMITS
+        };
+        let capacity = ResourceCapacity {
+            domain_bytes: 32 << 30,
+            tensor_operations: crate::TensorOperations::Absent,
+            allocations: seismic::NativeAllocations::EXACT,
+        };
+        for backend in [BackendName::Cuda, BackendName::Vulkan, BackendName::Metal] {
+            let load = ModelLoadPlan::derive(
+                &manifest,
+                &definition,
+                ComponentSelection { head: false, vision: false },
+                resident_layout(ExecutionPath::Native, backend),
+                PlannedMethod::Plain,
+                limits,
+            )
+            .unwrap_or_else(|e| panic!("{backend:?}: load plan failed: {e}"));
+            let state = ResourcePlanner::state_plan(&definition, &load, PlannedMethod::Plain, codec, limits, capacity)
+                .unwrap_or_else(|e| panic!("{backend:?}: state plan failed: {e}"));
+            let plan = load
+                .program_plan(&definition, codec)
+                .unwrap_or_else(|e| panic!("{backend:?}: program plan failed: {e}"));
+            let outline =
+                FamilyOutline::of(backend, &load, &definition.decoder, &state, plan.target(), limits).unwrap();
+            let bands = |rows| outline.tile_tag(1, rows, false, Stage::Run(RunStage::Whole)).streams;
+            assert_eq!(bands(512), 0, "{backend:?}");
+            assert!(bands(rows as u64) > 1, "{backend:?}");
+
+            let passes = crate::PassLaunches::whole_chain(limits);
+            let layouts = certify_target_family::<NativeGraphLayout>(
+                backend, &load, &definition.decoder, &state, plan.target(), limits, passes,
+            )
+            .unwrap_or_else(|e| panic!("{backend:?}: NativeGraphLayout certification failed: {e}"));
+            let sizes = certify_target_family::<SizingOutline>(
+                backend, &load, &definition.decoder, &state, plan.target(), limits, passes,
+            )
+            .unwrap_or_else(|e| panic!("{backend:?}: SizingOutline certification failed: {e}"));
+            assert_eq!(layouts.resources.storage, sizes.resources.storage, "{backend:?}");
+        }
+    }
+
     /// Regression test for BUG-T3-4: a `LowRankGated` `HyperConnections` MoE
     /// model (`Qwen3.8-Flash-Next` / `Qwen4-35B-A3B` shape) on streamed `P >= 2`
     /// drops `routed.shared` on non-shared-owner ranks, turning their FFN into

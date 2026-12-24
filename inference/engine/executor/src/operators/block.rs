@@ -42,7 +42,7 @@ use super::routed::graph::{
     begin_shortcut_unified_decode as begin_routed_shortcut_unified_decode, general_pass,
     general_routed, split as general_split,
 };
-use super::routed::split::{PassPorts, Split};
+use super::routed::split::{Crossing, PassPorts, Split};
 use super::routed::streamed::{BankForm, BankNumbers, LayerBank, scratch_fill};
 use super::routed::ExpansionForm;
 use super::output::{PostNorm, gated_post_norm_tail, post_norm_tail};
@@ -1066,6 +1066,40 @@ impl<W: PlannedWeights + ?Sized> SublayerGraph<'_, W> {
         weights: &mut Vec<(WeightPort, NativePort)>,
         constants: &mut Vec<GraphConstant>,
     ) -> Result<SublayerRead, GraphError> {
+        self.read_into(graph, read, streams, sublayer, hidden, None, weights, constants)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn read_crossing<'e, G: GraphDraft + 'e>(
+        &self,
+        graph: &mut G,
+        read: ReadTopology,
+        streams: Option<StreamsEntries<'e, G>>,
+        hidden: &ResidualCarry<WorkflowTensor>,
+        crossing: &mut Crossing<NativePort>,
+        weights: &mut Vec<(WeightPort, NativePort)>,
+        constants: &mut Vec<GraphConstant>,
+    ) -> Result<SublayerRead, GraphError> {
+        let mixed = matches!(read, ReadTopology::Mix { .. });
+        let inject_into = crossing.join.as_ref().filter(|_| mixed);
+        let sublayer_read = self.read_into(graph, read, streams, 1, hidden, inject_into, weights, constants)?;
+        let join = crossing.join.as_mut().filter(|_| !mixed);
+        store_crossed_read(graph, &sublayer_read, join, crossing.pre.as_mut())?;
+        Ok(sublayer_read)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn read_into<'e, G: GraphDraft + 'e>(
+        &self,
+        graph: &mut G,
+        read: ReadTopology,
+        streams: Option<StreamsEntries<'e, G>>,
+        sublayer: u32,
+        hidden: &ResidualCarry<WorkflowTensor>,
+        inject_into: Option<&NativePort>,
+        weights: &mut Vec<(WeightPort, NativePort)>,
+        constants: &mut Vec<GraphConstant>,
+    ) -> Result<SublayerRead, GraphError> {
         let site = streams.and_then(|entries| entries.site(sublayer));
         let rows = &self.numbers.rows;
         match read {
@@ -1090,6 +1124,7 @@ impl<W: PlannedWeights + ?Sized> SublayerGraph<'_, W> {
                     rows.clone(),
                     epsilon.f32(),
                     true,
+                    inject_into,
                     weights,
                     constants,
                 )?;
@@ -1540,9 +1575,7 @@ impl<W: PlannedWeights + ?Sized> SublayerGraph<'_, W> {
                         self.crossed_read(read, carry, back.crossing.join.as_ref(), back.crossing.pre.as_ref())?
                     }
                     Some(Split::Front(crossing)) => {
-                        let sublayer_read = self.read(graph, read, streams, 1, carry, weights, constants)?;
-                        store_crossed_read(graph, &sublayer_read, crossing.join.as_mut(), crossing.pre.as_mut())?;
-                        sublayer_read
+                        self.read_crossing(graph, read, streams, carry, crossing, weights, constants)?
                     }
                     None => self.read(graph, read, streams, 1, carry, weights, constants)?,
                 };
@@ -1724,15 +1757,7 @@ impl<W: PlannedWeights + ?Sized> SublayerGraph<'_, W> {
                                 back.crossing.pre.as_ref(),
                             )?,
                             Some(Split::Front(crossing)) => {
-                                let sublayer_read =
-                                    self.read(graph, read, streams, 1, carry, weights, constants)?;
-                                store_crossed_read(
-                                    graph,
-                                    &sublayer_read,
-                                    crossing.join.as_mut(),
-                                    crossing.pre.as_mut(),
-                                )?;
-                                sublayer_read
+                                self.read_crossing(graph, read, streams, carry, crossing, weights, constants)?
                             }
                             None => self.read(graph, read, streams, 1, carry, weights, constants)?,
                         };

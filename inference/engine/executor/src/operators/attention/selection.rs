@@ -324,7 +324,7 @@ const fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
 /// Smallest leading-row quantum whose byte stride is a multiple of
 /// `seismic::sizing::BUFFER_ALIGNMENT` given a guaranteed byte divisor of one
 /// row (`row_bytes_divisor > 0`).
-const fn aligned_row_step(row_bytes_divisor: u64) -> u64 {
+pub(crate) const fn aligned_row_step(row_bytes_divisor: u64) -> u64 {
     let align = seismic::sizing::BUFFER_ALIGNMENT;
     align / gcd_u64(align, if row_bytes_divisor == 0 { 1 } else { row_bytes_divisor })
 }
@@ -351,25 +351,29 @@ const fn selected_align_rows(words: u64) -> u64 {
     if bitmap > segments { bitmap } else { segments }
 }
 
-/// Row-tile step `chunk_m` for scoring `rows` query rows over `scores`
-/// candidates per row, rounded to a power of two and aligned to `align_rows`
-/// (itself a power-of-two divisor of `BUFFER_ALIGNMENT`).
-fn indexer_row_tile(rows: u64, scores: u64, align_rows: u64) -> u64 {
+/// Row-tile step over `rows` rows of `row_bytes` bytes within `budget_bytes`,
+/// rounded to a power of two and aligned to `align_rows` (itself a
+/// power-of-two divisor of `BUFFER_ALIGNMENT`).
+pub(crate) fn budget_row_tile(rows: u64, row_bytes: u64, budget_bytes: u64, align_rows: u64) -> u64 {
     let align_rows = align_rows.max(1);
-    let score_row_bytes = scores.saturating_mul(4);
-    if rows == 0
-        || score_row_bytes == 0
-        || rows.saturating_mul(score_row_bytes) <= INDEXER_SCORE_TILE_BUDGET_BYTES
-    {
+    if rows == 0 || row_bytes == 0 || rows.saturating_mul(row_bytes) <= budget_bytes {
         return rows;
     }
-    let raw = INDEXER_SCORE_TILE_BUDGET_BYTES / score_row_bytes;
+    let raw = budget_bytes / row_bytes;
     let floored = if raw == 0 {
         1
     } else {
         1u64 << (63 - raw.leading_zeros())
     };
     floored.max(align_rows).next_multiple_of(align_rows).min(rows)
+}
+
+pub(crate) fn row_tile_tag(rows: u64, step: u64) -> u64 {
+    if rows == 0 {
+        return 0;
+    }
+    let chunks = rows.div_ceil(step);
+    if chunks > 1 { chunks } else { 0 }
 }
 
 /// Row-tiling geometry for a sparse indexer (`scores` candidates per row and
@@ -408,18 +412,17 @@ impl IndexerRowTiling {
 
     /// Row-tile step `chunk_m` emitted by the graph builder for `rows` query rows.
     pub(crate) fn row_tile(self, rows: u64) -> u64 {
-        indexer_row_tile(rows, self.scores, self.align_rows)
+        budget_row_tile(
+            rows,
+            self.scores.saturating_mul(4),
+            INDEXER_SCORE_TILE_BUDGET_BYTES,
+            self.align_rows,
+        )
     }
 
-    /// Structural tile tag for certified-group partitioning: `0` when untiled
-    /// (`chunks <= 1`), or `chunks` (`> 1`) when row-tiled.
+    /// Structural tile tag for certified-group partitioning (`row_tile_tag`).
     pub(crate) fn tile_tag(self, rows: u64) -> u64 {
-        if rows == 0 {
-            return 0;
-        }
-        let step = self.row_tile(rows);
-        let chunks = rows.div_ceil(step);
-        if chunks > 1 { chunks } else { 0 }
+        row_tile_tag(rows, self.row_tile(rows))
     }
 }
 
