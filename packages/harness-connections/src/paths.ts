@@ -29,6 +29,7 @@ export interface ClaudeCodeLoginLocations {
 
 export interface HarnessConnectionPaths {
   readonly manifest: string
+  readonly piExecutables: ReadonlyArray<string>
   readonly piModels: string
   readonly piSettings: string
   readonly opencodeFiles?: ReadonlyArray<string>
@@ -96,7 +97,10 @@ export const harnessConnectionPaths = (
   const home = isolatedHome ?? homedir()
   const environment = isolatedHome === undefined ? inheritedEnvironment : {}
   const env = (name: string) => envVar(environment, name, platform)
-  const piRoot = path.resolve(env("PI_CODING_AGENT_DIR") ?? path.join(home, ".pi", "agent"))
+  const defaultPiRoot = path.resolve(home, ".pi", "agent")
+  const piRoot = path.resolve(env("PI_CODING_AGENT_DIR") ?? defaultPiRoot)
+  const piRoots = [...new Set([piRoot, defaultPiRoot])]
+  const piBinaries = platform === "win32" ? ["pi.exe", "pi.cmd"] : ["pi"]
   const ompProfile = (env("OMP_PROFILE") ?? env("PI_PROFILE"))?.trim()
   const namedOmpProfile = ompProfile && ompProfile !== "default" ? ompProfile : undefined
   if (namedOmpProfile && (!/^[a-z0-9][a-z0-9._-]{0,63}$/.test(namedOmpProfile)
@@ -123,6 +127,7 @@ export const harnessConnectionPaths = (
   })
   return {
     manifest: path.join(home, ".magnitude", "harness-connections.json"),
+    piExecutables: piRoots.flatMap(root => piBinaries.map(name => path.join(root, "bin", name))),
     piModels: path.join(piRoot, "models.json"),
     piSettings: path.join(piRoot, "settings.json"),
     opencode: env("OPENCODE_CONFIG")?.trim() || path.join(openCodeConfigDir, "opencode.json"),

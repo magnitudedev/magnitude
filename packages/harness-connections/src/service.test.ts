@@ -100,6 +100,7 @@ const bundledCodexCatalog = {
 
 const fixturePaths = (root: string): HarnessConnectionPaths => ({
   manifest: `${root}/magnitude/harness-connections.json`,
+  piExecutables: [],
   piModels: `${root}/pi/models.json`,
   piSettings: `${root}/pi/settings.json`,
   opencode: `${root}/opencode/opencode.json`,

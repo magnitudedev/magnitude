@@ -36,6 +36,21 @@ it("builds every path for a Windows home with Windows separators only", () => {
   for (const path of all) expect(path).not.toContain("/")
 })
 
+it("orders Pi executables from the configured agent directory to the default one", () => {
+  const environment = { PI_CODING_AGENT_DIR: "D:\\pi-agent" }
+  const windows = harnessConnectionPaths(undefined, environment, "win32").piExecutables
+  expect(windows.slice(0, 2)).toEqual(["D:\\pi-agent\\bin\\pi.exe", "D:\\pi-agent\\bin\\pi.cmd"])
+  expect(windows.slice(2)).toEqual([
+    expect.stringMatching(/\\\.pi\\agent\\bin\\pi\.exe$/),
+    expect.stringMatching(/\\\.pi\\agent\\bin\\pi\.cmd$/),
+  ])
+  expect(harnessConnectionPaths("C:\\isolated", environment, "win32").piExecutables).toEqual([
+    "C:\\isolated\\.pi\\agent\\bin\\pi.exe",
+    "C:\\isolated\\.pi\\agent\\bin\\pi.cmd",
+  ])
+  expect(harnessConnectionPaths("/isolated", {}, "linux").piExecutables).toEqual(["/isolated/.pi/agent/bin/pi"])
+})
+
 it("uses explicit harness config paths and agent directories", () => {
   const environment = { PI_CODING_AGENT_DIR: "/custom/agent", OPENCODE_CONFIG: "/custom/opencode.jsonc", OPENCLAW_CONFIG_PATH: "/custom/claw.json" }
   const paths = harnessConnectionPaths(undefined, environment)
