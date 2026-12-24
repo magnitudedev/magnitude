@@ -5705,7 +5705,7 @@ fn expert_owned_routed_kernels_separate_global_and_local_experts() {
     const SELECTED: u64 = 8;
     const HIDDEN: u64 = 128;
     const FEATURES: u64 = 64;
-    const SHARED: u64 = 64;
+    const SHARED: u64 = 0;
 
     let definition = routed_fixture_definition(FixtureRoutedShape {
         layers: 1,

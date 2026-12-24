@@ -288,13 +288,9 @@ mod tests {
             Ok(Pinned::Tune) => "tune".to_owned(),
             Ok(Pinned::Chosen(_, choice)) => format!("{choice:?}"),
         };
-        let check = |implementation: NativeImplementation, key: TuningKey, (name, value): (&str, u64), other: u64| {
-            let implementation = implementation
-                .device_independent()
-                .expect("the declaration reads no device property")
-                .owned();
+        let check = |implementation: &OnDevice, key: TuningKey, (name, value): (&str, u64), other: u64| {
             let defaults = Installed::of(TuningPin::Defaults);
-            let decided = decide(&defaults, &key, &implementation);
+            let decided = decide(&defaults, &key, implementation);
             let Ok(Pinned::Chosen(chosen, PinnedChoice::Defaults)) = decided else {
                 panic!("{} resolves under the defaults: {}", key.0, what(&decided));
             };
@@ -308,13 +304,13 @@ mod tests {
                 launch_params: chosen.launch_params().clone(),
             };
             let replay = Installed::of(TuningPin::Replay(vec![recorded]));
-            let decided = decide(&replay, &key, &implementation);
+            let decided = decide(&replay, &key, implementation);
             let Ok(Pinned::Chosen(replayed, PinnedChoice::Replayed)) = decided else {
                 panic!("{} replays its recorded configuration: {}", key.0, what(&decided));
             };
             assert_eq!(replayed.param(name), Some(value), "the fixed value is kept");
             let absent = Installed::of(TuningPin::Replay(Vec::new()));
-            let decided = decide(&absent, &key, &implementation);
+            let decided = decide(&absent, &key, implementation);
             let Ok(Pinned::Chosen(unrecorded, PinnedChoice::NotReplayed)) = decided else {
                 panic!("{} runs its default where nothing was recorded: {}", key.0, what(&decided));
             };
@@ -328,16 +324,21 @@ mod tests {
                 params: [("ANOTHER_BUILDS".to_owned(), 1)].into(),
                 launch_params: BTreeMap::new(),
             };
-            let decided = decide(&Installed::of(TuningPin::Replay(vec![foreign])), &key, &implementation);
+            let decided = decide(&Installed::of(TuningPin::Replay(vec![foreign])), &key, implementation);
             let Ok(Pinned::Chosen(_, PinnedChoice::NotReplayed)) = decided else {
                 panic!("{} runs its default where another build's configuration was recorded: {}", key.0, what(&decided));
             };
         };
-        let metal = |implementation: Result<Option<std::sync::Arc<NativeImplementation>>, _>| (*implementation.unwrap().unwrap()).clone();
+        let metal = |implementation: Result<Option<std::sync::Arc<NativeImplementation>>, _>| {
+            implementation
+                .unwrap()
+                .unwrap()
+                .at_device(&seismic::device::BackendFloor(BackendName::Metal))
+        };
         // A unit's key at the first statics its implementation admits (its
         // own search, so the key follows the declaration's statics) and
         // the parameter its call site fixes.
-        let at = |entry: &'static str, implementation: &NativeImplementation, fixed: (&str, u64)| {
+        let at = |entry: &'static str, implementation: &OnDevice, fixed: (&str, u64)| {
             let statics = implementation.search_statics(&[]).unwrap().expect("the implementation admits some statics");
             let statics = statics.statics().iter().map(|(name, &value)| (name.as_str(), value)).collect::<Vec<_>>();
             key(entry, &statics, &[fixed])
@@ -361,13 +362,13 @@ mod tests {
             ],
         ));
         let key_of = at("attention_project", &projection, ("RESIDUE", 1));
-        check(projection, key_of, ("RESIDUE", 1), 2);
+        check(&projection, key_of, ("RESIDUE", 1), 2);
         let route = metal(seismic::generated::native_implementation_at::<magnitude_kernels::routed_route_streamed::Entry>(
             BackendName::Metal,
             &[("NW", activation), ("RW", weights), ("SRW", activation), ("SGW", weights), ("SUW", weights), ("A", rows)],
         ));
         let key_of = at("routed_route_streamed", &route, ("LANES", 16));
-        check(route, key_of, ("LANES", 16), 32);
+        check(&route, key_of, ("LANES", 16), 32);
     }
 
     /// A configuration recorded before a parameter moved between a native

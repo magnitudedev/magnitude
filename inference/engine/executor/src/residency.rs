@@ -3857,14 +3857,15 @@ mod tests {
             .collect();
         assert_eq!(decoded, vec![3.0, 4.0]);
 
-        // `WeightKind::ExpertDown` scale (`expert_scale`) is folded at router
-        // selection before E-split route filtering, so `Leading` slice preserves
-        // full `[global_E]` scale extent and reads `[0..global_E)`.
-        let mut down_plan = full_plan;
+        // Folded scalar `WeightKind::ExpertDown` scale (`folded_per_expert = true`)
+        // is folded at router selection before E-split route filtering, so
+        // `Leading` slice preserves full `[global_E]` scale extent and reads `[0..global_E)`.
+        let mut down_plan = full_plan.clone();
         down_plan.role.kind = WeightKind::ExpertDown;
+        down_plan.scale.as_mut().unwrap().folded_per_expert = true;
         let sliced_down = down_plan
-            .sliced(slice, magnitude_artifacts::gguf::Encoding::F16, None)
-            .expect("Leading slice on ExpertDown");
+            .sliced(slice.clone(), magnitude_artifacts::gguf::Encoding::F16, None)
+            .expect("Leading slice on folded scalar ExpertDown");
         let down_scale = sliced_down.scale.as_ref().expect("ExpertDown scale preserved");
         assert_eq!(down_scale.stored, 4);
         assert_eq!(down_scale.extent, 4);
@@ -3876,6 +3877,26 @@ mod tests {
             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .collect();
         assert_eq!(down_decoded, vec![1.0, 2.0, 3.0, 4.0]);
+
+        // Per-row `WeightKind::ExpertDown` scale (Elastic: `row_tensor.is_some()`,
+        // `folded_per_expert = false`) is applied in the `down` epilogue rather
+        // than folded at router selection, so `Leading` slice narrows its extent.
+        let mut row_down_plan = full_plan;
+        row_down_plan.role.kind = WeightKind::ExpertDown;
+        let row_scale = row_down_plan.scale.as_mut().unwrap();
+        row_scale.row_tensor = Some("blk.0.ffn_down_exps.row_scale".into());
+        row_scale.stored_rows = 64;
+        row_scale.rows = 64;
+        row_scale.folded_per_expert = false;
+        row_scale.resident_bytes = 4 * 64 * size_of::<f32>() as u64;
+        let sliced_row_down = row_down_plan
+            .sliced(slice, magnitude_artifacts::gguf::Encoding::F16, None)
+            .expect("Leading slice on per-row ExpertDown");
+        let sliced_row_scale = sliced_row_down.scale.as_ref().expect("per-row ExpertDown scale preserved");
+        assert_eq!(sliced_row_scale.stored, 4);
+        assert_eq!(sliced_row_scale.extent, 2);
+        assert_eq!(sliced_row_scale.rows, 64);
+        assert_eq!(sliced_row_scale.resident_bytes, 2 * 64 * size_of::<f32>() as u64);
     }
 
     /// `filled_import` maps ledger capacity refusals into typed

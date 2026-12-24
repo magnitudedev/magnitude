@@ -1444,7 +1444,7 @@ mod tests {
                         EUW: up.resident,
                         A: Element::bf16(),
                     }),
-                    &[("H", HIDDEN), ("K", bank.selected), ("F", FEATURES), ("GS", 0), ("GR", 0), ("US", 0), ("UR", 0), ("LB", 0)],
+                    &[("H", HIDDEN), ("K", bank.selected), ("F", FEATURES), ("GS", 0), ("GR", 0), ("US", 0), ("UR", 0), ("LB", 0), ("RHT", 0)],
                 ))),
                 None => BankExpansionPart::Plain(every_row(prepare(
                     device,

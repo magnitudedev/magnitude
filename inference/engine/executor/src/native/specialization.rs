@@ -1009,6 +1009,8 @@ mod tests {
     fn statics_outside_the_kernel_domain_are_refused() {
         use seismic_lang::device::DeviceValues;
 
+        let bf16 = seismic::Element::bf16();
+        let bound_elements = [("A", bf16), ("EDW", bf16), ("SDW", bf16), ("NW", bf16)];
         let check = |implementation: &seismic::OnDevice, props: &dyn DeviceValues| {
             // With `S = 256` (`SHARED = 1`), `K = max_simdgroups` gives
             // `K + SHARED = max_simdgroups + 1`, violating `routed.seismic`'s
@@ -1021,32 +1023,51 @@ mod tests {
                 ("K", max_simdgroups),
                 ("F", 512),
                 ("S", 256),
+                ("DS", 0),
+                ("DR", 0),
+                ("SDS", 0),
+                ("RHT", 0),
+                ("SRHT", 0),
             ];
+            let outcome = domain_statics(
+                implementation,
+                "routed_output",
+                &bound_elements,
+                "A=bf16,EDW=bf16,SDW=bf16,NW=bf16",
+                &values,
+            );
             let Err(CatalogFailure::KernelDomain {
                 entry,
                 elements,
                 statics,
-            }) = domain_statics(
-                implementation,
-                "routed_output",
-                &[("A", seismic::Element::bf16())],
-                "A=bf16",
-                &values,
-            )
+            }) = outcome
             else {
-                panic!("out-of-domain statics were admitted (K={max_simdgroups}, S=256)");
+                panic!(
+                    "expected KernelDomain refusal for out-of-domain statics (K={max_simdgroups}, S=256), got {outcome:?}"
+                );
             };
             assert_eq!(entry, "routed_output");
-            assert_eq!(elements, vec![("A".to_owned(), "bf16".to_owned())]);
+            assert_eq!(
+                elements,
+                bound_elements
+                    .iter()
+                    .map(|(name, element)| ((*name).to_owned(), element.name().to_owned()))
+                    .collect::<Vec<_>>()
+            );
             assert_eq!(
                 statics,
                 [
+                    ("DR", 0),
+                    ("DS", 0),
                     ("F", 512),
                     ("H", 256),
                     ("IN", 0),
                     ("K", max_simdgroups),
+                    ("RHT", 0),
                     ("S", 256),
+                    ("SDS", 0),
                     ("SN", 1),
+                    ("SRHT", 0),
                 ]
                 .map(|(name, value)| (name.to_owned(), value))
                 .to_vec()
@@ -1055,8 +1076,8 @@ mod tests {
                 domain_statics(
                     implementation,
                     "routed_output",
-                    &[("A", seismic::Element::bf16())],
-                    "A=bf16",
+                    &bound_elements,
+                    "A=bf16,EDW=bf16,SDW=bf16,NW=bf16",
                     &[
                         ("H", 256),
                         ("SN", 1),
@@ -1064,6 +1085,11 @@ mod tests {
                         ("K", 2),
                         ("F", 512),
                         ("S", 256),
+                        ("DS", 0),
+                        ("DR", 0),
+                        ("SDS", 0),
+                        ("RHT", 0),
+                        ("SRHT", 0),
                     ],
                 )
                 .is_ok()
@@ -1073,8 +1099,9 @@ mod tests {
         // Always verify against the Metal backend floor so non-Metal hosts catch
         // kernel-domain drift too.
         let floor = seismic::device::BackendFloor(BackendName::Metal);
-        let floor_impl = seismic::generated::native_implementation_for_backend::<routed_output::Entry>(
+        let floor_impl = seismic::generated::native_implementation_at::<routed_output::Entry>(
             BackendName::Metal,
+            &bound_elements,
         )
         .unwrap()
         .unwrap()
@@ -1086,11 +1113,13 @@ mod tests {
         if crate::test_support::available(&catalog, BackendName::Metal) {
             let device = crate::test_support::open_backend(&catalog, BackendName::Metal)
                 .expect("an available Metal executor opens");
-            let implementation =
-                seismic::generated::native_implementation::<routed_output::Entry>(&device)
-                    .unwrap()
-                    .unwrap()
-                    .at_device(device.properties());
+            let implementation = seismic::generated::native_implementation_at::<routed_output::Entry>(
+                BackendName::Metal,
+                &bound_elements,
+            )
+            .unwrap()
+            .unwrap()
+            .at_device(device.properties());
             check(&implementation, device.properties());
         }
     }
@@ -1198,7 +1227,21 @@ mod tests {
                 "routed_expand",
                 &[("A", bf16), ("EGW", bf16), ("EUW", bf16), ("SGW", bf16), ("SUW", bf16)],
                 "A=bf16",
-                &[("H", 2048), ("E", 64), ("K", 8), ("F", 1536), ("S", 0), ("GS", 0), ("US", 0)],
+                &[
+                    ("H", 2048),
+                    ("E", 64),
+                    ("K", 8),
+                    ("F", 1536),
+                    ("S", 0),
+                    ("GS", 0),
+                    ("GR", 0),
+                    ("US", 0),
+                    ("UR", 0),
+                    ("SGS", 0),
+                    ("SUS", 0),
+                    ("RHT", 0),
+                    ("SRHT", 0),
+                ],
             )
             .unwrap_or_else(|e| panic!("routed_expand domain_statics on {backend:?}: {e:?}"));
             routed_impl
