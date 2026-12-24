@@ -357,17 +357,22 @@ impl Case {
         let (s, h, r, width) = (self.s, self.h, self.r, self.width());
         let gamma_f16 = Self::gamma_f16_block(r);
         let subnormal = r as f64 * 2f64.powi(-24);
-        let mut bounds = Vec::with_capacity(self.rows * width);
+        let mut bounds = Vec::with_capacity(self.rows * h);
         for row in 0..self.rows {
             let x = &self.hidden[row * width..(row + 1) * width];
             let scales = Self::scales(x, s, h);
             let row_low = &low[row * r..(row + 1) * r];
-            for at in 0..width {
-                let abs_dot: f64 = (0..r)
-                    .map(|k| (row_low[k] * f64::from(self.up[at * r + k])).abs())
-                    .sum();
-                let normalized = f64::from(x[at]) * scales[at / h] * f64::from(self.norm[at]);
-                bounds.push(0.25 * (gamma_f16 * abs_dot + subnormal) * normalized.abs() / s as f64);
+            for col in 0..h {
+                let mut bound = 0.0f64;
+                for stream in 0..s {
+                    let at = stream * h + col;
+                    let abs_dot: f64 = (0..r)
+                        .map(|k| (row_low[k] * f64::from(self.up[at * r + k])).abs())
+                        .sum();
+                    let normalized = f64::from(x[at]) * scales[stream] * f64::from(self.norm[at]);
+                    bound += 0.25 * (gamma_f16 * abs_dot + subnormal) * normalized.abs() / s as f64;
+                }
+                bounds.push(bound);
             }
         }
         bounds
@@ -646,7 +651,7 @@ fn native_stream_mix_matches_portable_bodies() {
                         assert_close(&format!("{label} OPERAND=1 inverse"), &inverse_f16, &expected[2], 0.0, 1e-5);
                     }
                     if case.rows > common::bound::gemv_rows(device.backend())
-                        && default_spec(device, &Case::up_entry(), &statics[..3]).param("OPERAND") == Some(1)
+                        && default_spec(device, &Case::up_entry(), &statics).param("OPERAND") == Some(1)
                     {
                         let partials_f16 = case.gated(device, &expected, |s| s);
                         assert_within_bounds(
@@ -1021,7 +1026,7 @@ impl Projection {
             OW: seismic::Element::bf16(),
             A: seismic::Element::bf16(),
         };
-        let specialization =
+        let specialization = without_f16_operand(
             seismic::generated::native_default_specialization::<attention_output::Entry>(
                 device,
                 &statics,
@@ -1031,7 +1036,8 @@ impl Projection {
                 ],
             )
             .unwrap()
-            .expect("attention_output joins through the comb on this backend");
+            .expect("attention_output joins through the comb on this backend"),
+        );
         let joined = declared::prepared(device, &attention_output::native_entry_with(elements), &specialization)
             .unwrap()
             .call(&charges, attention_output::Args {
@@ -1833,7 +1839,7 @@ fn metal_q3k_and_iq4xs_default_to_tall_k128() {
         let routed_statics = |dim: &str| match dim {
             "H" | "F" => 512,
             "T" => 32,
-            "GS" | "US" | "LB" => 0,
+            "GS" | "GR" | "US" | "UR" | "DS" | "DR" | "LB" | "RHT" => 0,
             other => panic!("unexpected static {other}"),
         };
         let default_spec = metal_floor_spec::<magnitude_kernels::routed_experts::Entry>(
@@ -1878,7 +1884,7 @@ fn metal_q3k_and_iq4xs_default_to_tall_k128() {
         |dim| match dim {
             "H" | "F" => 512,
             "T" => 32,
-            "GS" | "US" | "LB" => 0,
+            "GS" | "GR" | "US" | "UR" | "DS" | "DR" | "LB" | "RHT" => 0,
             other => panic!("unexpected static {other}"),
         },
         &[],
@@ -1917,7 +1923,7 @@ fn metal_routed_experts_with_defaults_at_preserves_reference_tall_k() {
             let value = match name.as_str() {
                 "H" | "F" => 512,
                 "T" => 32,
-                "GS" | "US" | "LB" => 0,
+                "GS" | "GR" | "US" | "UR" | "DS" | "DR" | "LB" | "RHT" => 0,
                 other => panic!("unexpected static {other}"),
             };
             at.with_static(name.clone(), value)

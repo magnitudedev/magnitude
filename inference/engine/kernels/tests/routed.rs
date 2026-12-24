@@ -5320,7 +5320,7 @@ fn metal_down_pack_admitted_and_agrees_with_reference_at_width_640() {
             EUW: block.expert_up.element(),
             EDW: block.expert_down.element(),
         }),
-        [[("H", h), ("F", f), ("T", tile)].as_slice(), &block.routed.expansion_statics(), &[("LB", 0), ("CD", 1)]].concat(),
+        [[("H", h), ("F", f), ("T", tile)].as_slice(), &block.routed.expansion_statics(), &[("DS", 0), ("DR", 0), ("LB", 0), ("CD", 1), ("RHT", 0)]].concat(),
         0,
     );
     let mappings = grouped_mappings(&device);
@@ -5526,7 +5526,7 @@ fn native_grouped_prefill_matches_reference_on(
             EUW: block.expert_up.element(),
             EDW: block.expert_down.element(),
         }),
-        [[("H", h), ("F", f), ("T", tile)].as_slice(), &block.routed.expansion_statics(), &[("LB", 0), ("CD", 1)]].concat(),
+        [[("H", h), ("F", f), ("T", tile)].as_slice(), &block.routed.expansion_statics(), &[("DS", 0), ("DR", 0), ("LB", 0), ("CD", 1), ("RHT", 0)]].concat(),
         operand,
     );
     let combine = grouped_projection(
@@ -5536,7 +5536,7 @@ fn native_grouped_prefill_matches_reference_on(
             SUW: block.shared_up.element(),
             SDW: block.shared_down.element(),
         }),
-        joined_statics(&[("H", h), ("K", k), ("S", s)]),
+        joined_statics(&[("H", h), ("K", k), ("S", s), ("SGS", 0), ("SUS", 0), ("SDS", 0), ("SRHT", 0), ("SRHTD", 0)]),
         operand,
     );
     // Every mapping in the entries' default forms, then each form at the
@@ -6461,7 +6461,7 @@ fn native_35b_geometry_chain_matches_reference_on(device: &seismic::Device) {
                     SUW: element(&device, "q8g32s"),
                     SDW: element(&device, "q8g32s"),
                 }),
-                joined_statics(&[("H", h), ("K", k), ("S", s)]),
+                joined_statics(&[("H", h), ("K", k), ("S", s), ("SGS", 0), ("SUS", 0), ("SDS", 0), ("SRHT", 0), ("SRHTD", 0)]),
                 0,
             )
             .kernel(device, configuration)
@@ -6937,7 +6937,7 @@ fn cuda_35b_shared_route_nvfp4_parity() {
         SGW: nvfp4,
         SUW: nvfp4,
     });
-    let statics = route_statics(&[("H", h), ("E", e), ("K", k), ("S", s)], h, 0);
+    let statics = route_statics(&[("H", h), ("E", e), ("K", k), ("S", s), ("SGS", 0), ("SUS", 0), ("SRHT", 0)], h, 0);
     let run_case = |ksplit: u64, rows: usize| {
         let m = rows as u64;
         let residual = f32_tensor(&device, &[m, h], &Qwen35b::residual(rows));
@@ -7734,7 +7734,7 @@ fn native_35b_grouped_capacity_keeps_every_bit_on(device: &seismic::Device) {
                         SUW: element(device, "q8g32s"),
                         SDW: element(device, "q8g32s"),
                     }),
-                    joined_statics(&[("H", h), ("K", k), ("S", s)]),
+                    joined_statics(&[("H", h), ("K", k), ("S", s), ("SGS", 0), ("SUS", 0), ("SDS", 0), ("SRHT", 0), ("SRHTD", 0)]),
                     0,
                 )
                 .kernel(device, configuration)
@@ -14733,9 +14733,14 @@ fn cuda_routed_experts_q2g64_k64_fold_outlier_half_matches_reference() {
             ("H", h as u64),
             ("F", f as u64),
             ("GS", 0),
+            ("GR", 0),
             ("US", 0),
+            ("UR", 0),
+            ("DS", 0),
+            ("DR", 0),
             ("LB", 0),
             ("CD", 1),
+            ("RHT", 0),
         ],
         &[("OPERAND", 0), ("BM", 64), ("DOWN_BM", 64)],
     );
@@ -15503,7 +15508,7 @@ fn cuda_routed_nvfp4_operand1_f16_acc_parity() {
             EUW: up.element(),
             EDW: down.element(),
         });
-        let statics = [("H", h as u64), ("F", f as u64), ("GS", e as u64), ("US", e as u64), ("LB", 0u64), ("CD", 1u64)];
+        let statics = [("H", h as u64), ("F", f as u64), ("GS", e as u64), ("GR", 1u64), ("US", e as u64), ("UR", 1u64), ("DS", 0u64), ("DR", 0u64), ("LB", 0u64), ("CD", 1u64), ("RHT", 0u64)];
         let gate_scale = f32_tensor(&device, &[e as u64, 1], &vec![1.0f32; e]);
         let up_scale = f32_tensor(&device, &[e as u64, 1], &vec![1.0f32; e]);
         let norm_t = bf16_tensor(&device, &[m as u64, h as u64], &pattern(m * h, 505, 1.5));
@@ -16220,7 +16225,8 @@ fn cuda_dense_smem_staging_ragged_parity() {
             });
             let has_scale = repr == "nvfp4g16";
             let sc_n = if has_scale { e as u64 } else { 0u64 };
-            let mut statics = vec![("H", h as u64), ("F", f as u64), ("GS", sc_n), ("US", sc_n), ("LB", 0u64), ("CD", 1u64)];
+            let sc_r = u64::from(has_scale);
+            let mut statics = vec![("H", h as u64), ("F", f as u64), ("GS", sc_n), ("GR", sc_r), ("US", sc_n), ("UR", sc_r), ("DS", 0u64), ("DR", 0u64), ("LB", 0u64), ("CD", 1u64), ("RHT", 0u64)];
             if device.backend() == seismic::BackendName::Metal {
                 statics.push(("T", t as u64));
             }
@@ -18758,7 +18764,7 @@ fn cuda_routed_nvfp4_operand1_quantize_contract_parity() {
                 EDW: down.element(),
             });
             let impl_info = entry.offered(&device).unwrap().unwrap();
-            let statics = [("H", h as u64), ("F", f as u64), ("GS", e as u64), ("US", e as u64), ("LB", 0u64), ("CD", 1u64)];
+            let statics = [("H", h as u64), ("F", f as u64), ("GS", e as u64), ("GR", 1u64), ("US", e as u64), ("UR", 1u64), ("DS", 0u64), ("DR", 0u64), ("LB", 0u64), ("CD", 1u64), ("RHT", 0u64)];
             let rht_off = no_limit(&device);
             let no_down_scale = absent_2d(&device);
             let make_args = || routed_experts::Args {
@@ -18815,7 +18821,7 @@ fn cuda_routed_nvfp4_operand1_quantize_contract_parity() {
                 EDW: down.element(),
             });
             let impl_info = entry.offered(&device).unwrap().unwrap();
-            let statics = [("H", h as u64), ("F", f as u64), ("US", e as u64), ("CD", 1u64), ("RHT", 0u64)];
+            let statics = [("H", h as u64), ("F", f as u64), ("US", e as u64), ("UR", 1u64), ("DS", 0u64), ("DR", 0u64), ("CD", 1u64), ("RHT", 0u64)];
             let rht_off = i32_tensor(&device, &[0, 0], &[]);
             let no_down_scale = absent_2d(&device);
             let make_args = || routed_experts_up::Args {
@@ -20970,6 +20976,9 @@ fn routed_experts_up_iq2xxs_rht256_matches_reference() {
                 .with_static("H", h as u64)
                 .with_static("F", f as u64)
                 .with_static("US", 0)
+                .with_static("UR", 0)
+                .with_static("DS", 0)
+                .with_static("DR", 0)
                 .with_static("RHT", 1);
             if device.backend() == seismic::BackendName::Metal {
                 s = s.with_static("T", tile as u64);
@@ -21480,6 +21489,9 @@ fn routed_experts_up_mxfp8_rht256_matches_reference() {
                 .with_static("H", h as u64)
                 .with_static("F", f as u64)
                 .with_static("US", 0)
+                .with_static("UR", 0)
+                .with_static("DS", 0)
+                .with_static("DR", 0)
                 .with_static("RHT", 1);
             if device.backend() == seismic::BackendName::Metal {
                 s = s.with_static("T", tile as u64);
@@ -21493,7 +21505,7 @@ fn routed_experts_up_mxfp8_rht256_matches_reference() {
         let norm_t = bf16_tensor(device, &[m as u64, h as u64], &x_vals);
         let map = i32_tensor(device, &[0, constants::MAP_WORDS], &[]);
         let step = i32_tensor(device, &[0], &[]);
-        let no_scale = f32_tensor(device, &[0], &[]);
+        let no_scale = absent_2d(device);
         let chunk_div = i32_tensor(device, &[0, 1], &[]);
         let rht_t = i32_tensor(device, &[0, 1], &[]);
         let out = kernel

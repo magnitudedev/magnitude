@@ -234,7 +234,7 @@ struct CombineEpi {
     }
 };
 
-#ifdef SEISMIC_BUFFER_SCRATCH_RHT_STAGED
+#if SEISMIC_STATIC_SRHT != 0 && defined(SEISMIC_BUFFER_SCRATCH_RHT_STAGED)
 #define COMBINE_NORM_SRC SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_RHT_STAGED)
 #define COMBINE_NORM_STRIDE SEISMIC_DIM_H
 #else
@@ -256,7 +256,7 @@ __global__ void routed_combine_rht_stage(SEISMIC_KERNEL_PARAMS) {
     const projection::Plain<Act, projection::AllRows> source{SEISMIC_PTR(SEISMIC_BUFFER_NORMALIZED),
                                                              SEISMIC_NORMALIZED_STRIDE_0, projection::AllRows{}};
     projection::form_gemv_row(projection::with_rht<SEISMIC_STATIC_SRHT>(source), blockIdx.x, SEISMIC_DIM_H,
-                              COMBINE_NORM_SRC);
+                              SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_RHT_STAGED));
 }
 #endif
 

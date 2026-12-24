@@ -1612,8 +1612,15 @@ template <class S, int PLANES, bool HAS_RESIDUAL = false> struct TrellisDirect {
     }
     static constexpr int SUPER_WORDS = HAS_RESIDUAL ? 2 : 1;
     template <class W> __device__ static __forceinline__ const u8 *super_word(const W &w, u64 row, u64 superblock, int word) {
-        const u32 off = (record_factor_place((u32)(row % 16)) * (u32)ROW_BYTES + (u32)INIT_BYTES) & ~3u;
-        return sb_base(w, row / 16, superblock) + off + (HAS_RESIDUAL ? 4u * (u32)word : 0u);
+        const u32 byte_off = record_factor_place((u32)(row % 16)) * (u32)ROW_BYTES + (u32)INIT_BYTES;
+        const u32 off = byte_off & ~3u;
+        // When `HAS_RESIDUAL` is true, `S_hi` and `S_lo_rel` are 2 consecutive bytes.
+        // Only when `S_hi` sits at byte 3 of an aligned word (`phase == 3`) does
+        // `S_lo_rel` spill into `off + 4` (always strictly within `16 * ROW_BYTES`);
+        // for `phase <= 2` (including `place == 15` at `16 * ROW_BYTES - 2`), both
+        // bytes live in `words[0]` and reading `off + 4` would read past the superblock.
+        const u32 delta = (HAS_RESIDUAL && word != 0 && (byte_off & 3u) == 3u) ? 4u : 0u;
+        return sb_base(w, row / 16, superblock) + off + delta;
     }
     __host__ __device__ static constexpr int word_kblock(int) { return 0; }
     template <class W>

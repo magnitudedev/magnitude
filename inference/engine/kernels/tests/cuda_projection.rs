@@ -2728,3 +2728,90 @@ fn wide_k_40960_rms_and_packed_zero_smem_parity() {
     assert_eq!(q4k_m1, &q4k_m2[..n], "project_rows q4k K=40960 M=1 must match row 0 of M=2");
     assert!(q4k_m1.iter().all(|v| v.is_finite()));
 }
+
+/// Regression for `TrellisDirect::super_word` on residual Elastic formats (`el6`/`el8`):
+/// a single 16-row tile x 256-col superblock places `record_factor_place(15) == 15`
+/// at `16 * ROW_BYTES - 2` (bytes 78..79 of 80 B for `el6`, 110..111 of 112 B for `el8`),
+/// right at the end of the weight allocation. Staged GEMM (`M > 16`, both FP and INT8)
+/// must read `S_hi`/`S_lo_rel` without reading 4 bytes past the superblock boundary and
+/// must match the host model on every row including row 15.
+#[test]
+fn cuda_elastic_residual_super_word_boundary_gemm() {
+    let Some(device) = cuda() else { return };
+    let charges = seismic::Charges::tally(&device);
+    let mut rng = Rng(613);
+    for encoding in [magnitude_ggml::Encoding::Elastic6, magnitude_ggml::Encoding::Elastic8] {
+        let format = Format::rounded(encoding);
+        for &(n, k) in &[(16usize, 256usize), (32usize, 512usize)] {
+            let w = weight(&device, format, n, k, &mut rng);
+            let projection = Mapped::new(
+                project_rows::native_entry_with(project_rows::Elements {
+                    A: Element::bf16(),
+                    W: format.resident(),
+                    Y: Element::f32(),
+                }),
+                move |device: &Device, mapping: Mapping| {
+                    let entry = project_rows::native_entry_with(project_rows::Elements {
+                        A: Element::bf16(),
+                        W: format.resident(),
+                        Y: Element::f32(),
+                    });
+                    mapping.single_params_for(
+                        device,
+                        &entry,
+                        NativeSpecialization::new()
+                            .with_static("G", 1)
+                            .with_static("K", k as u64)
+                            .with_static("N", n as u64)
+                            .with_static("WS", 0),
+                    )
+                },
+            );
+            let absent = f32_tensor(&device, &[0], &[]);
+            for m in [17usize, 32usize] {
+                let source_values: Vec<f32> = (0..m * k)
+                    .map(|_| bf16_round(rng.uniform(-1.0, 1.0)))
+                    .collect();
+                let source = bf16_tensor(&device, &[m as u64, k as u64], &source_values);
+                let mut ran = 0usize;
+                let boundary_mappings = [
+                    Mapping { ksplit: 4, int8: 0, k64: 0, rotate: 2, residency: 1, split: 1, staging: 0 },
+                    Mapping { ksplit: 4, int8: 1, k64: 0, rotate: 2, residency: 1, split: 1, staging: 1 },
+                ];
+                for mapping in boundary_mappings {
+                    if !projection.admits(&device, mapping) {
+                        continue;
+                    }
+                    ran += 1;
+                    let (x, slack) = operand_rows(&source_values, k, mapping, Some(format));
+                    let (expected, sums) = project_with_slack(&x, &slack, &w, m, n, k, mapping);
+                    let tolerance: Vec<f64> = expected
+                        .iter()
+                        .zip(&sums)
+                        .map(|(&y, &d)| Float::F32.rounded_from_exact(d, y))
+                        .collect();
+                    let result = projection
+                        .kernel(&device, mapping)
+                        .call(
+                            &charges,
+                            project_rows::Args {
+                                source: &source,
+                                weight: &w.tensor,
+                                weight_scale: &absent,
+                                weight_bound: &absent,
+                            },
+                        )
+                        .unwrap()
+                        .value;
+                    assert_within(
+                        &format!("elastic boundary {format:?} N={n} K={k} M={m} {mapping:?}"),
+                        &read_f32(&result),
+                        &expected,
+                        &tolerance,
+                    );
+                }
+                assert!(ran > 0, "elastic boundary {format:?} N={n} K={k} M={m} admitted 0 mappings");
+            }
+        }
+    }
+}

@@ -42,7 +42,7 @@ struct Weights {
 // The rows the gathered GEMV reads: the normalized rows, or where the experts
 // take quantized operands the rows `routed_gate_up_stage` formed.
 constexpr bool STAGED_OPERANDS = RECIPE != 0;
-#ifdef SEISMIC_BUFFER_SCRATCH_RHT_OPERANDS
+#if SEISMIC_STATIC_RHT != 0 && defined(SEISMIC_BUFFER_SCRATCH_RHT_OPERANDS)
 constexpr bool CHOICE_RHT_STAGED = true;
 #define CHOICE_RHT_ROWS SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_RHT_OPERANDS)
 #define CHOICE_RHT_STRIDE SEISMIC_DIM_H
@@ -112,7 +112,7 @@ constexpr bool CHOICE_RHT_STAGED = false;
                                     PACKETS_MATRIX(KERNEL_W0, weights.gate),                                     \
                                     PACKETS_MATRIX(KERNEL_W1, weights.up), epi);
 
-#ifdef SEISMIC_BUFFER_SCRATCH_RHT_OPERANDS
+#if SEISMIC_STATIC_RHT != 0 && defined(SEISMIC_BUFFER_SCRATCH_RHT_OPERANDS)
 #define ROUTED_GATE_UP_STAGE_BODY                                                                               \
     projection::form_gemv_row(projection::Operands<RECIPE, Raw>{                                                \
                                   Raw{SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_RHT_OPERANDS),                         \

@@ -389,16 +389,24 @@ fn attention_output_projection(
             A: Element::bf16(),
             OW: weight,
         }),
-        move |_: &Device, mapping: Mapping| {
-            mapping.single_params(statics_specialization(&[
-                ("D", d),
-                ("SN", 1),
-                ("IN", 0),
-                ("Q", q),
-                ("W", w),
-                ("OS", os),
-                ("RHT", 0),
-            ]))
+        move |device: &Device, mapping: Mapping| {
+            let entry = attention_output::native_entry_with(attention_output::Elements {
+                A: Element::bf16(),
+                OW: weight,
+            });
+            mapping.single_params_for(
+                device,
+                &entry,
+                statics_specialization(&[
+                    ("D", d),
+                    ("SN", 1),
+                    ("IN", 0),
+                    ("Q", q),
+                    ("W", w),
+                    ("OS", os),
+                    ("RHT", 0),
+                ]),
+            )
         },
     )
 }

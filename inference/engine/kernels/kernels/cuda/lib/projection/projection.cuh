@@ -2659,6 +2659,7 @@ template <class W0, class W1> struct ConcatDense16 {
     static constexpr int GROUP = 0;
     static constexpr bool LOCAL = false;
     static constexpr bool BIAS = false;
+    static constexpr bool HAS_RESIDUAL = false;
     using Elem = typename W0::Elem;
     template <class Operand> __device__ static __forceinline__ void decode_staged(u32 (&r)[4]) {
         W0::template decode_staged<Operand>(r);
