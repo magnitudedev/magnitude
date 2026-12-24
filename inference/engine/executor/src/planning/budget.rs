@@ -227,9 +227,10 @@ impl MemoryBudget {
                 .host
                 .as_ref()
                 .expect("invariant violated: split store demands require a host room reading");
+            let host_static_usable = h.pinned_capacity();
             let capacity = match discrete_host_aperture_static(topology, executor) {
-                Some(cap) => h.capacity().min(cap),
-                None => h.capacity(),
+                Some(cap) => host_static_usable.min(cap),
+                None => host_static_usable,
             };
             let mut available = h.pinned_room().min(capacity);
             if let Some(live_aperture) = reading.host_aperture_room() {
@@ -695,15 +696,21 @@ impl MemoryBudget {
         } else {
             let host_fit = host_fit_opt.expect("invariant violated: split topology has host_fit");
             let host_aperture = discrete_host_aperture(topology, executor, status, mode);
+            let host_static_usable = static_os_ram_usable(
+                status.sample.host.total,
+                status.sample.host.user_reserve,
+                status.sample.host.user_cap,
+            )
+            .min(host_fit.capacity_bytes);
             let host_capacity = match host_aperture {
-                Some(aperture) => host_fit.capacity_bytes.min(aperture.static_usable),
-                None => host_fit.capacity_bytes,
+                Some(aperture) => host_static_usable.min(aperture.static_usable),
+                None => host_static_usable,
             };
             let host_available = match mode {
                 FitMode::Stable => host_capacity,
                 FitMode::Live => {
-                    let host_policy = StoreReservePolicy::host(
-                        status.sample.host.reclaim_band,
+                    let host_policy = StoreReservePolicy::host_for_sample(
+                        &status.sample.host,
                         host_capacity,
                     );
                     let host_imm = u64::try_from(
@@ -811,7 +818,7 @@ impl MemoryBudget {
             < device_headroom.resident_budget)
             .then_some(device_headroom.elastic_bank_budget.min(device_available));
         let allows_startup_fallback = host.is_none() && !device_policy.is_unwired_unified();
-        let reclaim_band = device_policy.pinned_reserve(0);
+        let reclaim_band = device_policy.reclaim_band();
         let max_allocation_bytes = device_headroom.max_allocation_bytes;
         Ok(Self {
             device,
@@ -1703,6 +1710,7 @@ mod elastic_bank_budget_tests {
                 release: std::time::Duration::ZERO,
                 growth: std::time::Duration::ZERO,
             },
+            applied_floor: 0,
             user_reserve: 0,
             user_cap: None,
             commit_headroom: None,
@@ -1819,6 +1827,7 @@ mod elastic_bank_budget_tests {
             pressure: Some(seismic::PressureLevel::Normal),
             psi_stall_us: None,
             lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
+            applied_floor: 0,
             user_reserve: 0,
             user_cap: None,
             commit_headroom: None,
@@ -1855,7 +1864,7 @@ mod elastic_bank_budget_tests {
 
         let gb10_stable = MemoryBudget::stable(&gb10, gb10_cuda, &gb10_status).unwrap();
         let gb10_os_ram = (128 * GIB).min(gb10.host_ram().capacity().value);
-        let gb10_os_reserve = crate::memory::headroom::unwired_uma_os_reserve(gb10_os_ram);
+        let gb10_os_reserve = crate::memory::headroom::host_os_working_set_reserve(gb10_os_ram);
         let expected_gb10_static = gb10_os_ram
             .saturating_sub(gb10_os_reserve)
             .saturating_sub(expected_uma_reserve);
@@ -2166,6 +2175,7 @@ mod elastic_bank_budget_tests {
                     pressure: None,
                     psi_stall_us: None,
                     lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
+                    applied_floor: 0,
                     user_reserve: 0,
                     user_cap: None,
                     commit_headroom: None,
@@ -2315,6 +2325,7 @@ mod elastic_bank_budget_tests {
                 release: std::time::Duration::ZERO,
                 growth: std::time::Duration::ZERO,
             },
+            applied_floor: 0,
             user_reserve: 0,
             user_cap: None,
             commit_headroom: None,
@@ -2404,9 +2415,9 @@ mod elastic_bank_budget_tests {
         // 2a. Idle RAM (12 GiB free) > WDDM NON_LOCAL (8 GiB - 512 MiB = 7.5 GiB) -> bounded by 7.5 GiB.
         let live_idle = MemoryBudget::live_status(&topo16, cuda16, &status_of(12 * GIB, 8 * GIB)).unwrap();
         assert_eq!(live_idle.host.unwrap().available, 7 * GIB + 512 * MIB);
-        // 2b. Busy RAM (5 GiB free) < WDDM NON_LOCAL (7.5 GiB) -> bounded by 5 GiB OS RAM.
+        // 2b. Busy RAM (5 GiB free - 2 GiB OS working-set reserve = 3 GiB) < WDDM NON_LOCAL (7.5 GiB) -> bounded by 3 GiB OS RAM.
         let live_busy_ram = MemoryBudget::live_status(&topo16, cuda16, &status_of(5 * GIB, 8 * GIB)).unwrap();
-        assert_eq!(live_busy_ram.host.unwrap().available, 5 * GIB);
+        assert_eq!(live_busy_ram.host.unwrap().available, 3 * GIB);
         // 2c. Competing GPU app shrinks live WDDM NON_LOCAL to 6 GiB -> 6 GiB - 384 MiB = 5.625 GiB.
         let live_gpu_pressure = MemoryBudget::live_status(&topo16, cuda16, &status_of(12 * GIB, 6 * GIB)).unwrap();
         assert_eq!(live_gpu_pressure.host.unwrap().available, 6 * GIB - 384 * MIB);
@@ -2434,7 +2445,8 @@ mod elastic_bank_budget_tests {
         let ledger_live = MemoryBudget::live_ledger(&topo16, cuda16, &tightened_reading, &ledgers, 0);
         assert_eq!(ledger_live.host.unwrap().available, 5 * GIB + 256 * MIB);
 
-        // 4. Negative control: Linux CUDA discrete keeps full 16 GiB host RAM (ungranted).
+        // 4. Negative control: Linux CUDA discrete has no WDDM 50% aperture cap and
+        //    preserves only the single-owner 2 GiB OS working-set reserve on 16 GiB RAM (14 GiB).
         let mut linux_reports = seismic::fixtures::linux_host(16 * GIB);
         let mut linux_cuda_rep = seismic::fixtures::rtx3090_cuda(seismic::fixtures::rtx3090_uuid());
         linux_cuda_rep.luid = None;
@@ -2456,8 +2468,8 @@ mod elastic_bank_budget_tests {
             runtime: seismic::RuntimeStatus::default(),
         };
         let linux_stable = MemoryBudget::stable(&linux_topo, linux_exec, &linux_status).unwrap();
-        assert_eq!(linux_stable.host.unwrap().capacity, 16 * GIB);
-        assert_eq!(linux_stable.host.unwrap().available, 16 * GIB);
+        assert_eq!(linux_stable.host.unwrap().capacity, 14 * GIB);
+        assert_eq!(linux_stable.host.unwrap().available, 14 * GIB);
 
         // 5. UI / hardware snapshot invariant: `Fit::store(host_ram)` and
         //    `topology.host_ram().capacity()` still report full 16 GiB System RAM
@@ -2511,6 +2523,7 @@ mod elastic_bank_budget_tests {
                 release: std::time::Duration::ZERO,
                 growth: std::time::Duration::ZERO,
             },
+            applied_floor: 0,
             user_reserve: 0,
             user_cap: None,
             commit_headroom: None,
@@ -2819,6 +2832,7 @@ mod elastic_bank_budget_tests {
                         release: std::time::Duration::ZERO,
                         growth: std::time::Duration::ZERO,
                     },
+                    applied_floor: 0,
                     user_reserve: 0,
                     user_cap,
                     commit_headroom: None,
@@ -2894,6 +2908,7 @@ mod elastic_bank_budget_tests {
                             release: std::time::Duration::ZERO,
                             growth: std::time::Duration::ZERO,
                         },
+                        applied_floor: 0,
                         user_reserve: 0,
                         user_cap: None,
                         commit_headroom: None,
@@ -3015,6 +3030,7 @@ mod elastic_bank_budget_tests {
                             release: std::time::Duration::ZERO,
                             growth: std::time::Duration::ZERO,
                         },
+                        applied_floor: 0,
                         user_reserve: 0,
                         user_cap: Some(90 * GIB),
                         commit_headroom: Some(commit),
@@ -3093,5 +3109,98 @@ mod elastic_bank_budget_tests {
         });
         assert!(rejected.short.is_some());
         assert_eq!(rejected.limiting, Some(DomainRole::Staging));
+    }
+
+    /// Regression for issue #822: on a 125 GiB Linux discrete CUDA host,
+    /// `MemoryBudget::stable` and `MemoryBudget::live_status` preserve the
+    /// single-owner 8 GiB OS working-set reserve in Automatic mode (leaving
+    /// `117 GiB` static capacity and `free - 8 GiB - reclaim_band` live), and
+    /// compose cleanly with `--ram-reserve 24GB` with zero double-counting.
+    #[test]
+    fn discrete_cuda_125g_host_budget_leaves_8g_and_avoids_double_counting_ram_reserve() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        const TOTAL: u64 = 125 * GIB;
+        const FLOOR: u64 = 2 * GIB;
+        const BAND: u64 = 128 * MIB;
+        const FREE: u64 = 100 * GIB;
+
+        let mut reports = seismic::fixtures::linux_host(TOTAL);
+        reports.cuda.push(seismic::fixtures::rtx3090_cuda(
+            seismic::fixtures::rtx3090_uuid(),
+        ));
+        let topo = seismic::fixtures::topology(&reports);
+        let cuda = topo
+            .executors()
+            .iter()
+            .find(|e| e.backend() == BackendName::Cuda)
+            .expect("discrete Linux CUDA executor");
+
+        let now = std::time::Instant::now();
+        let make_status = |applied_floor: u64, user_reserve: u64| seismic::Status {
+            sample: seismic::Sample {
+                taken: std::time::SystemTime::UNIX_EPOCH,
+                host: seismic::HostSample {
+                    at: now,
+                    page_bytes: 4096,
+                    total: TOTAL - user_reserve,
+                    supply: seismic::Supply {
+                        free_beyond_target: (FREE - applied_floor - user_reserve) as i64,
+                        clean_cache: 0,
+                        cold_reclaimable: 4 * GIB,
+                    },
+                    reclaim_band: BAND,
+                    counted: seismic::Counted {
+                        at: now,
+                        lag: std::time::Duration::ZERO,
+                    },
+                    cold: seismic::ColdPages::default(),
+                    evicted_anon: 0,
+                    swap_used: 0,
+                    own_reclaimed: None,
+                    wired: None,
+                    harm: None,
+                    pressure: Some(seismic::PressureLevel::Normal),
+                    psi_stall_us: None,
+                    lag: seismic::Lag {
+                        release: std::time::Duration::ZERO,
+                        growth: std::time::Duration::ZERO,
+                    },
+                    applied_floor,
+                    user_reserve,
+                    user_cap: None,
+                    commit_headroom: None,
+                },
+                volumes: Vec::new(),
+                executors: vec![cuda.id()],
+                grants: Vec::new(),
+                memory_limits: seismic::MemoryLimits::default(),
+            },
+            runtime: seismic::RuntimeStatus::default(),
+        };
+
+        // 1. Automatic mode (2 GiB oom_floor + 6 GiB remaining pinned OS reserve = 8 GiB):
+        let auto_status = make_status(FLOOR, 0);
+        let auto_stable = MemoryBudget::stable(&topo, cuda, &auto_status).unwrap();
+        let auto_live = MemoryBudget::live_status(&topo, cuda, &auto_status).unwrap();
+        assert_eq!(auto_stable.host.unwrap().capacity, TOTAL - 8 * GIB);
+        assert_eq!(auto_stable.host.unwrap().available, TOTAL - 8 * GIB);
+        assert_eq!(
+            auto_live.host.unwrap().available,
+            FREE - 8 * GIB - BAND,
+            "automatic 125 GiB live host budget must preserve 8 GiB + reclaim_band"
+        );
+
+        // 2. Explicit `--ram-reserve 24GB` (2 GiB floor + 22 GiB user_reserve = 24 GiB):
+        //    zero double-counting of either floor or pinned OS reserve!
+        let reserved_status = make_status(FLOOR, 22 * GIB);
+        let reserved_stable = MemoryBudget::stable(&topo, cuda, &reserved_status).unwrap();
+        let reserved_live = MemoryBudget::live_status(&topo, cuda, &reserved_status).unwrap();
+        assert_eq!(reserved_stable.host.unwrap().capacity, TOTAL - 22 * GIB);
+        assert_eq!(
+            reserved_live.host.unwrap().available,
+            FREE - 24 * GIB - BAND,
+            "--ram-reserve 24GB must leave exact 24 GiB + reclaim_band with zero double-count"
+        );
     }
 }

@@ -128,14 +128,14 @@ pub(crate) fn sample_with_limits(sys: &impl Sys, limit: &StoreMemoryLimit) -> Ho
         .saturating_sub(cma_used)
         .saturating_add(misc_reclaimable)
         .min(total.saturating_sub(raw_free));
-    // When host swap is explicitly disabled (`SwapTotal: 0 kB`), kswapd has no
-    // anonymous escape valve once clean file cache drains: reserve the same
-    // swapless OOM-safety floor as a swapless cgroup (`min(total / 12, 4 GiB)`).
-    let floor = if swap_disabled {
-        zone_floor.max(limits::oom_floor(total, true))
-    } else {
-        zone_floor
-    };
+    // Protect hot mapped executables (`sshd`, `systemd`, `libcuda.so`), kernel
+    // slab/PTEs, and uncharged serving/driver RSS uniformly across bare-metal
+    // hosts and hard cgroups (`min(total / 12, 2 GiB)` when swap-enabled,
+    // `min(total / 12, 4 GiB)` when swapless), since `clean_cache` credits 100%
+    // of `Active(file)` (#822). `applied_floor` flows into `apply_host_user_limit`
+    // and `HostSample::applied_floor`, so explicit `--ram-reserve` never
+    // double-counts it.
+    let floor = zone_floor.max(limits::oom_floor(total, swap_disabled));
     let free_beyond_target = beyond(free, floor);
     let immediate = u64::try_from(free_beyond_target.max(0))
         .unwrap_or(0)
@@ -240,6 +240,7 @@ pub(crate) fn sample_with_limits(sys: &impl Sys, limit: &StoreMemoryLimit) -> Ho
                 _ => Duration::ZERO,
             },
         },
+        applied_floor,
         user_reserve,
         user_cap,
         commit_headroom: None,
@@ -291,7 +292,8 @@ fn stat_interval(sys: &impl Sys) -> Duration {
 /// `high`, so `high − low` is the active reclaim band above `low`. Read from
 /// `/proc/zoneinfo` in pages of `page` bytes; where missing or zero, the
 /// kernel's own formula from `total` ([`watermark_formula`]) with zero CMA.
-fn reclaim_watermarks_and_cma(sys: &impl Sys, total: u64, page: u64) -> (u64, u64, u64, u64) {
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn reclaim_watermarks_and_cma(sys: &impl Sys, total: u64, page: u64) -> (u64, u64, u64, u64) {
     resolve(
         &[((), &|| {
             let zoneinfo = sys.text(Path::new("/proc/zoneinfo"))?;

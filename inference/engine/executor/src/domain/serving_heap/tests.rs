@@ -281,6 +281,7 @@ fn bank_regrows_immediately_from_ledger_valuation_after_shrink() {
             pressure: Some(seismic::PressureLevel::Normal),
             psi_stall_us: None,
             lag: NO_LAG,
+            applied_floor: 0,
             user_reserve: 0,
             user_cap: None,
             commit_headroom: None,
@@ -1287,9 +1288,11 @@ fn post_warmup_settled_read_absorbs_load_overhead_without_poisoning_pinned_headr
     const MIB: u64 = 1 << 20;
     const GIB: u64 = 1 << 30;
     const TOTAL_64G: u64 = 62 * GIB;
+    const CGROUP_FLOOR: u64 = 4 * GIB;
     const RECLAIM_BAND: u64 = 64 * MIB;
     const BLOCK: u64 = 130 * MIB;
-    const RESERVE: u64 = RECLAIM_BAND + BLOCK;
+    const PINNED_OS_REMAINING: u64 = (TOTAL_64G / 8) - CGROUP_FLOOR;
+    const RESERVE: u64 = PINNED_OS_REMAINING + RECLAIM_BAND + BLOCK;
     const WARMUP_UNCHANGED_RSS: u64 = 5_583_413_248; // 5.20 GiB observed in 7aa835
 
     let sample_at = |at: Instant, free_beyond_target: i64, clean_cache: u64| seismic::HostSample {
@@ -1308,6 +1311,7 @@ fn post_warmup_settled_read_absorbs_load_overhead_without_poisoning_pinned_headr
         pressure: Some(seismic::PressureLevel::Normal),
         psi_stall_us: None,
         lag: NO_LAG,
+        applied_floor: CGROUP_FLOOR,
         user_reserve: 0,
         user_cap: None,
         commit_headroom: None,

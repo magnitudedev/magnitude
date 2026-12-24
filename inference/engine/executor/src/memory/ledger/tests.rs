@@ -109,6 +109,7 @@ pub(crate) fn host_sample(total: u64, available: u64) -> seismic::HostSample {
         pressure: Some(seismic::PressureLevel::Normal),
         psi_stall_us: None,
         lag: NOW,
+        applied_floor: 0,
         user_reserve: 0,
         user_cap: None,
         commit_headroom: None,
@@ -1979,6 +1980,7 @@ fn linux_unified_host_prices_cuda_and_vulkan_grants_without_wired_figures() {
         pressure: None,
         psi_stall_us: None,
         lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
+        applied_floor: 0,
         user_reserve: 0,
         user_cap: None,
         commit_headroom: None,
@@ -5508,6 +5510,7 @@ fn wired_metal_admits_in_ram_cold_while_unwired_uma_excludes_swap_cold_reclaimab
         pressure: Some(seismic::PressureLevel::Normal),
         psi_stall_us: None,
         lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
+        applied_floor: 0,
         user_reserve: 0,
         user_cap: None,
         commit_headroom: None,
@@ -6176,12 +6179,13 @@ fn backing_pinned_reclaims_host_overflow_table_cache_synchronously() {
         cache_reserve: 0,
         reserve_policy: crate::memory::supply::DiscreteCacheReservePolicy::TtmSpill,
     };
-    let sample = Sample::scripted(scope.changes(), host_sample(total, 8 * GB));
+    let sample = Sample::scripted(scope.changes(), host_sample(total, 10 * GB));
     let (ledgers, _) = DeviceLedgers::discrete_in(&scope, shape()).read_granted(&sample, grant);
     let host = ledgers.host();
     let _pool = host.pool_block(PoolClass::PRIMARY_RECORDS, NonZeroU64::new(GB).unwrap());
-    // Re-read after opening the records pool so `pinned_reserve` reflects the 1 GiB block unit.
-    ledgers.read_granted(&Sample::scripted(scope.changes(), host_sample(total, 8 * GB)), grant);
+    // Re-read after opening the records pool so `pinned_reserve` reflects the 2 GiB OS
+    // working-set reserve (16 GiB RAM, applied_floor=0) + 1 GiB block unit -> 7 GiB pinned_budget.
+    ledgers.read_granted(&Sample::scripted(scope.changes(), host_sample(total, 10 * GB)), grant);
     assert_eq!(host.estimate().pinned_budget(), 7 * GB);
 
     // Fill 4 GiB with pinned HostTier (`CacheKind::Bank`) and the remaining
@@ -6528,6 +6532,7 @@ fn issue_620_reserve_bypasses_guarantee_and_cap_and_classifies_structural_vs_liv
             pressure: None,
             psi_stall_us: None,
             lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
+            applied_floor: 0,
             user_reserve: 0,
             user_cap: cap_user,
             commit_headroom: None,
@@ -6644,6 +6649,7 @@ fn issue_698_mandatory_request_state_bypasses_boundary_cap_while_elastic_caches_
             pressure: Some(pressure),
             psi_stall_us: None,
             lag: NOW,
+            applied_floor: 0,
             user_reserve: 0,
             user_cap: None,
             commit_headroom: None,

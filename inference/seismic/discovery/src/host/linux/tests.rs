@@ -1,6 +1,6 @@
 use super::super::{ColdPages, Limit, PressureLevel, ProcessLimitKind, PsiStallUs};
-use super::limits::{diagnostics, limits, own_cgroup};
-use super::memory::{host_total, sample};
+use super::limits::{diagnostics, limits, oom_floor, own_cgroup};
+use super::memory::{host_total, reclaim_watermarks_and_cma, sample};
 use super::*;
 use seismic_topology::ReportedBy;
 use std::time::Duration;
@@ -89,7 +89,8 @@ const MEMINFO: &str = "MemTotal:       16777216 kB\nMemFree:         8388608 kB\
 
 // Fallbacks: each reading past its last source is its documented value.
 
-/// The floor is the zones' low watermarks summed, in pages.
+/// The zone watermark floor is the zones' low watermarks summed, in pages;
+/// `sample()` takes `max(zone_floor, oom_floor(total, swap_disabled))`.
 #[test]
 fn the_floor_is_the_zones_low_watermarks() {
     let machine = Machine::new("floor-zoneinfo");
@@ -98,14 +99,17 @@ fn the_floor_is_the_zones_low_watermarks() {
         "/proc/zoneinfo",
         "Node 0, zone   Normal\n  pages free     3\n        min      10\n        low      12\n        high     14\n        protection: (0, 0)\nNode 0, zone DMA32\n        low      5\n",
     );
+    assert_eq!(reclaim_watermarks_and_cma(&*machine, 16 * GB, 4096), (17 * 4096, 2 * 4096, 0, 0));
     let s = sample(&*machine);
-    assert_eq!(s.supply.free_beyond_target, (8 * GB - 17 * 4096) as i64);
+    let expected_floor = (17 * 4096).max(oom_floor(16 * GB, false));
+    assert_eq!(s.applied_floor, expected_floor);
+    assert_eq!(s.supply.free_beyond_target, (8 * GB - expected_floor) as i64);
     assert_eq!(s.reclaim_band, 2 * 4096);
 }
 
-/// Where `/proc/zoneinfo` is refused, the floor is the kernel's formula
-/// from its tunables: `min_free + max(min_free / 4, total × scale /
-/// 10000)`.
+/// Where `/proc/zoneinfo` is refused, the zone watermark floor is the kernel's
+/// formula from its tunables: `min_free + max(min_free / 4, total × scale /
+/// 10000)`, and `sample()` takes `max(zone_floor, oom_floor)`.
 #[test]
 fn the_floor_is_the_kernels_formula_where_zoneinfo_is_refused() {
     let machine = Machine::new("floor-formula").refuse("/proc/zoneinfo");
@@ -114,10 +118,13 @@ fn the_floor_is_the_kernels_formula_where_zoneinfo_is_refused() {
     machine.file("/proc/sys/vm/watermark_scale_factor", "10\n");
     let min_free = 67584 * 1024;
     let distance = (min_free / 4).max(16 * GB * 10 / 10_000);
-    let floor = min_free + distance;
-    assert_eq!(floor, 86_507_520);
+    let zone_floor = min_free + distance;
+    assert_eq!(zone_floor, 86_507_520);
+    assert_eq!(reclaim_watermarks_and_cma(&*machine, 16 * GB, 4096), (zone_floor, distance, 0, 0));
     let s = sample(&*machine);
-    assert_eq!(s.supply.free_beyond_target, (8 * GB - floor) as i64);
+    let expected_floor = zone_floor.max(oom_floor(16 * GB, false));
+    assert_eq!(s.applied_floor, expected_floor);
+    assert_eq!(s.supply.free_beyond_target, (8 * GB - expected_floor) as i64);
     assert_eq!(s.reclaim_band, distance);
 }
 
@@ -131,8 +138,11 @@ fn the_floor_takes_the_kernels_defaults_where_the_tunables_are_refused() {
         .refuse("/proc/sys/vm");
     machine.file("/proc/meminfo", MEMINFO);
     machine.file("/proc/sys/vm/min_free_kbytes", "67584\n");
-    let floor = 16384 * 1024 + 16 * GB * 10 / 10_000;
-    assert_eq!(sample(&*machine).supply.free_beyond_target, (8 * GB - floor) as i64);
+    let distance = 16 * GB * 10 / 10_000;
+    let zone_floor = 16384 * 1024 + distance;
+    assert_eq!(reclaim_watermarks_and_cma(&*machine, 16 * GB, 4096), (zone_floor, distance, 0, 0));
+    let expected_floor = zone_floor.max(oom_floor(16 * GB, false));
+    assert_eq!(sample(&*machine).supply.free_beyond_target, (8 * GB - expected_floor) as i64);
 }
 
 /// Where `/proc/meminfo` is missing, `MemTotal` and `MemFree` are
@@ -145,8 +155,10 @@ fn total_and_free_are_sysinfos_where_meminfo_is_missing() {
     let total = host_total(&*machine);
     assert_eq!((total.value, total.by), (32 * GB, ReportedBy::LinuxSysinfo));
     let sample = sample(&*machine);
+    let expected_floor = 4096u64.max(oom_floor(32 * GB, false));
     assert_eq!(sample.total, 32 * GB);
-    assert_eq!(sample.supply.free_beyond_target, (20 * GB - 4096) as i64);
+    assert_eq!(sample.applied_floor, expected_floor);
+    assert_eq!(sample.supply.free_beyond_target, (20 * GB - expected_floor) as i64);
 }
 
 /// Clean cache, cold pages and free swap are 0 where `/proc/meminfo` has
@@ -652,14 +664,15 @@ fn cpuset_mems_a_strict_subset_limits_to_those_nodes() {
         "Node 2 MemTotal:       16777216 kB\nNode 2 MemFree:        12582912 kB\n",
     );
     machine.file("/proc/self/status", "Mems_allowed:\t00000006\nMems_allowed_list:\t1-2\n");
+    let expected_floor = (150 * 4096).max(oom_floor(32 * GB, false));
     assert_eq!(
         limits(&*machine),
         [Limit {
             kind: ProcessLimitKind::AllowedNodes { nodes: vec![1, 2] },
             limit_bytes: 32 * GB,
-            used_bytes: 16 * GB + 150 * 4096,
+            used_bytes: 16 * GB + expected_floor,
             reclaimable_bytes: 200 * 1024 * 1024,
-            floor_bytes: 150 * 4096,
+            floor_bytes: expected_floor,
         }]
     );
     machine.file("/proc/self/status", "Mems_allowed_list:\t0-2\n");
@@ -985,13 +998,14 @@ fn swapless_v2_cgroup_reserves_swapless_floor_and_never_masks_host_immediate_exh
     assert_eq!(container.used_bytes, current + 4 * GB);
 
     // 2. Verify sample() does NOT let cgroup's 4 GiB immediate supply hide
-    //    the physical host's 1.5 GiB immediate supply behind 8 GiB host swap.
+    //    the physical host's immediate supply (1.5 GiB - 2 GiB swap-enabled
+    //    host oom_floor = -0.5 GiB) behind 8 GiB host swap.
     let s = sample(&*machine);
     assert_eq!(s.total, limit);
     assert_eq!(
         s.supply.free_beyond_target + s.supply.clean_cache as i64,
-        (GB + GB / 2 - 4096) as i64,
-        "immediate non-swapping supply must stay bounded by the physical host (1.5 GiB - 1 page low watermark)"
+        (GB + GB / 2) as i64 - (2 * GB) as i64,
+        "immediate non-swapping supply must stay bounded by the physical host (1.5 GiB - 2 GiB host oom_floor)"
     );
     assert_eq!(
         s.supply.balance(),
@@ -1113,8 +1127,10 @@ fn linux_cma_and_swapless_host_floor_prevent_pinned_oom() {
     );
     assert_eq!(at_oom.supply.total(), 0, "at dmesg OOM state supply must be 0");
 
-    // Case 3: With swap enabled (`SwapTotal > 0`) and no CMA, host floor stays
-    // at zoneinfo `low` (zero regression on swap-backed Linux hosts).
+    // Case 3: With swap enabled (`SwapTotal > 0`) and no CMA, bare-metal host
+    // applies `max(zone_floor, oom_floor(total, false))` (`min(total / 12, 2 GiB)`),
+    // matching hard cgroup limits and protecting `Active(file)` hot executables
+    // (`sshd`, `systemd`, `libcuda.so`) (#822).
     machine.file(
         "/proc/zoneinfo",
         "Node 0, zone Normal\n        low 34789\n        high 41524\n",
@@ -1129,10 +1145,13 @@ fn linux_cma_and_swapless_host_floor_prevent_pinned_oom() {
         ),
     );
     let with_swap = sample(&*machine);
+    let expected_swap_floor = oom_floor(TOTAL_KIB * 1024, false);
+    assert_eq!(expected_swap_floor, 2 * GB);
+    assert_eq!(with_swap.applied_floor, expected_swap_floor);
     assert_eq!(
         with_swap.supply.free_beyond_target,
-        (10 * GB - 34_789 * 4096) as i64,
-        "swap-backed Linux hosts keep the kernel zone low watermark"
+        (10 * GB - expected_swap_floor) as i64,
+        "swap-enabled bare-metal Linux host applies min(total / 12, 2 GiB) oom_floor"
     );
 }
 
@@ -1340,11 +1359,13 @@ fn lxcfs_host_wide_kreclaimable_never_exceeds_container_memtotal_or_inflates_sup
         s.supply.total(),
         s.total
     );
-    // Container has 2 GiB clean file cache; host's 8 GiB KReclaimable and
+    // Container has 2 GiB clean file cache and 2 GiB swap-enabled oom_floor
+    // (60 GiB free - 2 GiB floor = 58 GiB); host's 8 GiB KReclaimable and
     // 4 GiB CmaFree must neither inflate clean_cache nor subtract from MemFree.
     assert_eq!(s.supply.clean_cache, 2 * GB);
-    assert!(
-        s.supply.free_beyond_target > (59 * GB) as i64,
+    assert_eq!(
+        s.supply.free_beyond_target,
+        (58 * GB) as i64,
         "host CmaFree must not subtract 4 GiB from lxcfs container MemFree (got {})",
         s.supply.free_beyond_target
     );
@@ -1469,6 +1490,80 @@ fn linux_user_reserve_composes_with_cgroup_without_double_reserving_or_drift() {
         base_used,
         "cgroup + reserve_bytes must keep used invariant"
     );
+}
+
+/// Regression for issue #822: 125 GiB swap-enabled bare-metal Linux host applies
+/// `oom_floor(125 GiB, false) == 2 GiB` in automatic mode and composes cleanly
+/// with `--ram-reserve 24GB` without double-counting `applied_floor`.
+#[test]
+fn bare_metal_125g_swap_enabled_applies_oom_floor_without_double_counting_ram_reserve() {
+    use super::memory::sample_with_limits;
+    use seismic_topology::StoreMemoryLimit;
+
+    const TOTAL_KIB: u64 = 125 * 1024 * 1024;
+    const TOTAL: u64 = 125 * GB;
+    let machine = Machine::new("bare-metal-125g-swap");
+    machine.file(
+        "/proc/zoneinfo",
+        "Node 0, zone Normal\n        low 48640\n        high 80640\n",
+    );
+    machine.file(
+        "/proc/meminfo",
+        &format!(
+            "MemTotal:       {TOTAL_KIB} kB\n\
+             MemFree:        104857600 kB\n\
+             Active(file):     4194304 kB\n\
+             Inactive(file):   4194304 kB\n\
+             Dirty:                  0 kB\n\
+             Writeback:              0 kB\n\
+             SwapTotal:        8388608 kB\n\
+             SwapFree:         8388608 kB\n"
+        ),
+    );
+
+    // 1. Automatic mode: applies 2 GiB swap-enabled oom_floor (> ~190 MiB zone_floor).
+    let auto = sample_with_limits(&*machine, &StoreMemoryLimit::default());
+    assert_eq!(auto.total, TOTAL);
+    assert_eq!(auto.raw_total(), TOTAL);
+    assert_eq!(auto.applied_floor, 2 * GB);
+    assert_eq!(auto.user_reserve, 0);
+    assert_eq!(auto.os_reserve_applied(), 2 * GB);
+    assert_eq!(auto.supply.free_beyond_target, (100 * GB - 2 * GB) as i64);
+    let auto_used = i128::from(auto.total) - i128::from(auto.supply.balance());
+
+    // 2. Explicit `--ram-reserve 24GB`: extra = 22 GiB only, so total applied
+    //    reserve is exact 24 GiB (zero double-counting of 2 GiB oom_floor).
+    let reserved = sample_with_limits(
+        &*machine,
+        &StoreMemoryLimit {
+            max_bytes: None,
+            reserve_bytes: Some(24 * GB),
+        },
+    );
+    assert_eq!(reserved.applied_floor, 2 * GB);
+    assert_eq!(reserved.user_reserve, 22 * GB);
+    assert_eq!(reserved.os_reserve_applied(), 24 * GB);
+    assert_eq!(reserved.total, TOTAL - 22 * GB);
+    assert_eq!(reserved.raw_total(), TOTAL);
+    assert_eq!(reserved.supply.free_beyond_target, (100 * GB - 24 * GB) as i64);
+    assert_eq!(
+        i128::from(reserved.total) - i128::from(reserved.supply.balance()),
+        auto_used,
+        "--ram-reserve must keep used invariant"
+    );
+
+    // 3. Explicit `--ram-reserve 1GB` (< 2 GiB oom_floor): extra = 0, floor stays 2 GiB.
+    let small_reserve = sample_with_limits(
+        &*machine,
+        &StoreMemoryLimit {
+            max_bytes: None,
+            reserve_bytes: Some(GB),
+        },
+    );
+    assert_eq!(small_reserve.applied_floor, 2 * GB);
+    assert_eq!(small_reserve.user_reserve, 0);
+    assert_eq!(small_reserve.os_reserve_applied(), 2 * GB);
+    assert_eq!(small_reserve.total, TOTAL);
 }
 
 /// Swapless constraints inherit from both an ancestor cgroup (`memory.swap.max = 0`

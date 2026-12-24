@@ -189,8 +189,8 @@ pub(crate) use super::headroom::windows_uma_bank_reserve;
 #[cfg(test)]
 pub(crate) use super::headroom::{discrete_device_safe_occupancy, parse_linux_uma_reserve};
 pub(crate) use super::headroom::{
-    discrete_cuda_elastic_headroom, discrete_device_cache_reserve, scarcity_threshold,
-    unified_gpu_bank_reserve, wddm_local_cache_reserve,
+    discrete_cuda_elastic_headroom, discrete_device_cache_reserve, remaining_pinned_os_reserve,
+    scarcity_threshold, static_os_ram_usable, unified_gpu_bank_reserve, wddm_local_cache_reserve,
 };
 
 /// One store's figures at one sample: the ledger's one OS input
@@ -221,6 +221,14 @@ pub struct Reading {
     /// The OS's active reclaim band above the floor already subtracted from
     /// `supply.free_beyond_target` (`0` on non-host device stores).
     reclaim_band: u64,
+    /// Remaining OS working-set reserve preserved in immediate supply for
+    /// unreclaimable pinned host allocations ([`remaining_pinned_os_reserve`],
+    /// `0` on non-host device stores).
+    pinned_os_reserve: u64,
+    /// Structural static usable capacity for pinned host staging
+    /// ([`static_os_ram_usable`], or `total` bounded by `user_cap` on device
+    /// stores).
+    pinned_capacity: u64,
     /// Elastic-cache-only headroom reserved below `budget()` on discrete device
     /// stores (CUDA primary-context and Vulkan ReBAR upload/driver headroom);
     /// `0` on host stores. Never subtracted from `budget()` or resident
@@ -336,6 +344,8 @@ impl Reading {
             commit_headroom: sample.commit_headroom,
             supply: sample.supply,
             reclaim_band: sample.reclaim_band,
+            pinned_os_reserve: remaining_pinned_os_reserve(sample),
+            pinned_capacity: static_os_ram_usable(sample.total, sample.user_reserve, sample.user_cap),
             cache_reserve: 0,
             reserve_policy: DiscreteCacheReservePolicy::Fixed,
             unwired_uma: false,
@@ -540,6 +550,8 @@ impl Reading {
             commit_headroom: None,
             supply,
             reclaim_band: 0,
+            pinned_os_reserve: 0,
+            pinned_capacity: limit.max_bytes.map_or(total, |cap| total.min(cap)),
             cache_reserve: 0,
             reserve_policy: DiscreteCacheReservePolicy::Fixed,
             unwired_uma: false,
@@ -613,6 +625,10 @@ impl Reading {
         self.reclaim_band
     }
 
+    pub(crate) fn pinned_capacity(&self) -> u64 {
+        self.pinned_capacity
+    }
+
     pub(crate) fn grant(&self) -> Option<HostGrant> {
         self.grant
     }
@@ -676,6 +692,7 @@ impl Reading {
             }
             (_, Some(_)) => StoreReserveKind::Host {
                 reclaim_band: self.reclaim_band,
+                pinned_os_reserve: self.pinned_os_reserve,
             },
             (_, None) => StoreReserveKind::Discrete {
                 policy: self.reserve_policy,
@@ -1023,10 +1040,68 @@ impl Boundary {
         }
         let pressure_calm = self.level.is_none() || (self.pressed.is_none() && !scarce_free);
         let Some(harm) = paging.harm else {
-            // No share of the process's is counted: nothing judges harm,
-            // growth or a step; B, where pressure set it, lifts on others' release.
+            // No share of this process's refaults is counted (e.g. bare-metal
+            // Linux outside a solo cgroup v2, or Windows): refault thrash is
+            // unjudged, but live growth steps still track swap/eviction growth
+            // (`evaluate_step_compression_harm`) so swap-out under scarcity or
+            // `Warn`/`Critical` pressure immediately settles `cap` and blocks
+            // elastic regrowth (#822).
             self.unjudged = true;
-            if pressure_calm {
+            let point = Point {
+                at: live_at,
+                machine: 0,
+                own: 0,
+                allocated,
+                live_allocated,
+                held,
+                free,
+                room,
+                evicted_anon,
+                swap_used,
+            };
+            let mut step_compression_harm = false;
+            if let Some(last) = self.last {
+                if live_allocated > last.live_allocated || allocated > last.allocated {
+                    self.open_or_extend_step(last, live_at);
+                }
+                let (harmful_eviction, triggered) = evaluate_step_compression_harm(
+                    self.step,
+                    unit,
+                    threshold,
+                    held,
+                    evicted_anon,
+                    swap_used,
+                    scarce_free,
+                    self.level.is_some(),
+                    0,
+                );
+                step_compression_harm = triggered;
+                match self.step {
+                    Some(step) if triggered => {
+                        self.settle_step_harm(
+                            step,
+                            false,
+                            harmful_eviction,
+                            held,
+                            free,
+                            evicted_anon,
+                            unit,
+                            paging.page_bytes,
+                        );
+                    }
+                    Some(step)
+                        if allocated <= last.allocated
+                            && live_allocated <= last.live_allocated
+                            && live_at >= step.grown + lag =>
+                    {
+                        self.step = None;
+                    }
+                    _ => {}
+                }
+            }
+            self.last = Some(point);
+            let step_harmed = self.step.is_some_and(|step| step.harmed);
+            if pressure_calm && !step_compression_harm && !step_harmed {
                 self.raise_on_exogenous_release(held, free, room, evicted_anon, unit, threshold, at);
             } else if let Some(cap) = self.cap.as_mut() {
                 cap.calm_since = None;
@@ -1054,18 +1129,7 @@ impl Boundary {
         if self.judged {
             if let Some(last) = self.last {
                 if live_allocated > last.live_allocated {
-                    let (from, harmed, step_evicted, step_swap) = self
-                        .step
-                        .map_or((last.held, false, last.evicted_anon, last.swap_used), |step| {
-                            (step.from, step.harmed, step.evicted_anon, step.swap_used)
-                        });
-                    self.step = Some(Step {
-                        from,
-                        grown: live_at,
-                        harmed,
-                        evicted_anon: step_evicted,
-                        swap_used: step_swap,
-                    });
+                    self.open_or_extend_step(last, live_at);
                     self.quiet_since = None;
                 }
             }
@@ -1112,75 +1176,33 @@ impl Boundary {
             None
         };
         if allocated > last.allocated {
-            let (from, harmed, step_evicted, step_swap) = self
-                .step
-                .map_or((last.held, false, last.evicted_anon, last.swap_used), |step| {
-                    (step.from, step.harmed, step.evicted_anon, step.swap_used)
-                });
-            self.step = Some(Step {
-                from,
-                grown: at.max(live_at),
-                harmed,
-                evicted_anon: step_evicted,
-                swap_used: step_swap,
-            });
+            self.open_or_extend_step(last, at.max(live_at));
             self.quiet_since = None;
         }
         let thrashing = confirmed_excess.is_some();
-        let (harmful_eviction, step_compression_harm) = match self.step {
-            Some(step) if unit > 0 => {
-                let evicted_gain = evicted_anon.saturating_sub(step.evicted_anon);
-                let swap_gain = swap_used.saturating_sub(step.swap_used);
-                // Genuine eviction harm during a growth step under scarcity or OS pressure:
-                // - Any disk swap growth (`swap_gain`), e.g. macOS APFS swap or Linux swap (#383).
-                // - Any compression/eviction growth under non-Normal pressure (`Warn`/`Critical`)
-                //   or alongside active other-app decompressions/refaults (`harmed_bytes > 0`).
-                // Pure in-RAM compression of idle desktop apps on macOS (`swap_gain == 0`,
-                // `pressure == Normal`, `harmed_bytes == 0`) is normal XNU VM behavior (#614).
-                let harmful = if self.level.is_some() || harmed_bytes > 0 {
-                    evicted_gain.max(swap_gain)
-                } else {
-                    swap_gain
-                };
-                let step_growth = held.saturating_sub(step.from);
-                let harm_threshold = (step_growth / 2)
-                    .max(unit / 2)
-                    .min(unit.max(threshold / 2))
-                    .max(1);
-                let triggered = !step.harmed
-                    && (scarce_free || self.level.is_some())
-                    && harmful >= harm_threshold;
-                (harmful, triggered)
-            }
-            _ => (0, false),
-        };
+        let (harmful_eviction, step_compression_harm) = evaluate_step_compression_harm(
+            self.step,
+            unit,
+            threshold,
+            held,
+            evicted_anon,
+            swap_used,
+            scarce_free,
+            self.level.is_some(),
+            harmed_bytes,
+        );
         match self.step {
             Some(step) if thrashing || step_compression_harm => {
-                // Sustained active thrashing reverts the whole step to `step.from`.
-                // Growth-induced swap or pressured/active compression trims only
-                // the harmful eviction overshoot (`held - harmful_eviction`, bounded
-                // to `[step.from, held - unit]`), firing at most once per open step
-                // (`!step.harmed`) so a multi-GB startup burst never double-subtracts
-                // or throws away safe uncompressed free RAM (#383, #614).
-                self.step = Some(Step { harmed: true, ..step });
-                let floor_from = if thrashing {
-                    step.from
-                } else {
-                    held.saturating_sub(harmful_eviction)
-                        .min(held.saturating_sub(unit))
-                        .max(step.from)
-                }
-                .max(self.committed);
-                let delta = held.saturating_sub(floor_from).max(unit).max(paging.page_bytes);
-                self.settle(Cap {
-                    bytes: floor_from,
-                    step: delta,
+                self.settle_step_harm(
+                    step,
+                    thrashing,
+                    harmful_eviction,
+                    held,
                     free,
-                    anchor: held.saturating_add(free),
                     evicted_anon,
-                    calm_since: None,
-                    strikes: 0,
-                });
+                    unit,
+                    paging.page_bytes,
+                );
             }
             Some(step) if allocated <= last.allocated && live_allocated <= last.live_allocated && last.at >= step.grown + window => {
                 self.step = None;
@@ -1311,6 +1333,64 @@ impl Boundary {
         }
     }
 
+    /// Open a growth step anchored at `last`, or extend an already-open step's
+    /// `grown` timestamp while preserving its original baseline (`from`,
+    /// `harmed`, `evicted_anon`, `swap_used`).
+    fn open_or_extend_step(&mut self, last: Point, grown: Instant) {
+        let (from, harmed, evicted_anon, swap_used) = self
+            .step
+            .map_or((last.held, false, last.evicted_anon, last.swap_used), |step| {
+                (step.from, step.harmed, step.evicted_anon, step.swap_used)
+            });
+        self.step = Some(Step {
+            from,
+            grown,
+            harmed,
+            evicted_anon,
+            swap_used,
+        });
+    }
+
+    /// Mark an open growth step as harmed and settle `cap` downward:
+    /// sustained active thrashing reverts the whole step to `step.from`;
+    /// growth-induced swap or pressured/active compression trims only the
+    /// harmful eviction overshoot (`held - harmful_eviction`, bounded to
+    /// `[step.from, held - unit]`), firing at most once per open step
+    /// (`!step.harmed`) so a multi-GB startup burst never double-subtracts or
+    /// throws away safe uncompressed free RAM (#383, #614, #822).
+    #[allow(clippy::too_many_arguments)]
+    fn settle_step_harm(
+        &mut self,
+        step: Step,
+        thrashing: bool,
+        harmful_eviction: u64,
+        held: u64,
+        free: u64,
+        evicted_anon: u64,
+        unit: u64,
+        page_bytes: u64,
+    ) {
+        self.step = Some(Step { harmed: true, ..step });
+        let floor_from = if thrashing {
+            step.from
+        } else {
+            held.saturating_sub(harmful_eviction)
+                .min(held.saturating_sub(unit))
+                .max(step.from)
+        }
+        .max(self.committed);
+        let delta = held.saturating_sub(floor_from).max(unit).max(page_bytes);
+        self.settle(Cap {
+            bytes: floor_from,
+            step: delta,
+            free,
+            anchor: held.saturating_add(free),
+            evicted_anon,
+            calm_since: None,
+            strikes: 0,
+        });
+    }
+
     /// Hold no more than `cap` allows from now, a lower boundary standing.
     fn settle(&mut self, mut cap: Cap) {
         self.cap = Some(match self.cap {
@@ -1348,7 +1428,10 @@ impl Boundary {
         if self.level.is_some() && self.scarce {
             return false;
         }
-        self.unjudged || (self.judged && self.step.is_none())
+        if self.unjudged {
+            return self.step.is_none_or(|step| !step.harmed);
+        }
+        self.judged && self.step.is_none()
     }
 
     /// End any active counter span before an unmonitored idle sleep, keeping
@@ -1385,6 +1468,50 @@ impl Boundary {
     pub(crate) fn pressed(&self) -> Option<seismic::PressureLevel> {
         self.pressed
     }
+}
+
+/// Evaluate swap / pressured compression harm during an open growth step.
+/// Single owner shared across both judged (`paging.harm.is_some()`) and
+/// unjudged (`paging.harm.is_none()`, e.g. bare-metal Linux outside a solo
+/// cgroup v2) hosts so swap growth under scarcity or pressure always settles
+/// `cap` and blocks elastic regrowth (#822).
+#[allow(clippy::too_many_arguments)]
+fn evaluate_step_compression_harm(
+    step: Option<Step>,
+    unit: u64,
+    threshold: u64,
+    held: u64,
+    evicted_anon: u64,
+    swap_used: u64,
+    scarce_free: bool,
+    pressure_active: bool,
+    harmed_bytes: u64,
+) -> (u64, bool) {
+    let Some(step) = step.filter(|_| unit > 0) else {
+        return (0, false);
+    };
+    let evicted_gain = evicted_anon.saturating_sub(step.evicted_anon);
+    let swap_gain = swap_used.saturating_sub(step.swap_used);
+    // Genuine eviction harm during a growth step under scarcity or OS pressure:
+    // - Any disk swap growth (`swap_gain`), e.g. macOS APFS swap or Linux swap (#383).
+    // - Any compression/eviction growth under non-Normal pressure (`Warn`/`Critical`)
+    //   or alongside active other-app decompressions/refaults (`harmed_bytes > 0`).
+    // Pure in-RAM compression of idle desktop apps on macOS (`swap_gain == 0`,
+    // `pressure == Normal`, `harmed_bytes == 0`) is normal XNU VM behavior (#614).
+    let harmful = if pressure_active || harmed_bytes > 0 {
+        evicted_gain.max(swap_gain)
+    } else {
+        swap_gain
+    };
+    let step_growth = held.saturating_sub(step.from);
+    let harm_threshold = (step_growth / 2)
+        .max(unit / 2)
+        .min(unit.max(threshold / 2))
+        .max(1);
+    let triggered = !step.harmed
+        && (scarce_free || pressure_active)
+        && harmful >= harm_threshold;
+    (harmful, triggered)
 }
 
 #[cfg(test)]
@@ -1893,19 +2020,92 @@ mod tests {
         boundary.observe(competing);
         assert_eq!(boundary.pressed(), Some(seismic::PressureLevel::Critical), "competing allocation step makes free <= threshold scarce");
 
-        // `pinned_reserve(unit) + guarantee == scarcity_threshold(band, unit, guarantee)`.
+        // `pinned_reserve(unit) + guarantee == pinned_os_reserve + scarcity_threshold(band, unit, guarantee)`.
         let sample = seismic::HostSample {
-            supply: seismic::Supply { free_beyond_target: (2 * GB) as i64, clean_cache: 0, cold_reclaimable: 0 },
+            supply: seismic::Supply { free_beyond_target: (10 * GB) as i64, clean_cache: 0, cold_reclaimable: 0 },
             reclaim_band: band,
             ..seismic::host_samples::m4_pro()
         };
+        let pinned_os = remaining_pinned_os_reserve(&sample);
         let reading = Reading::host(&sample);
-        assert_eq!(reading.pinned_reserve(unit), band + unit);
+        assert_eq!(reading.pinned_reserve(unit), pinned_os + band + unit);
         assert_eq!(
             reading.pinned_headroom(others_step, unit),
-            2 * GB - scarcity_threshold(band, unit, others_step),
-            "pinned_headroom preserves reclaim_band + unit + guarantee without double-counting"
+            10 * GB - pinned_os - scarcity_threshold(band, unit, others_step),
+            "pinned_headroom preserves pinned_os_reserve + reclaim_band + unit + guarantee without double-counting"
         );
+    }
+
+    /// Regression for issue #822: outside a solo cgroup v2 (`paging.harm == None`,
+    /// e.g. bare-metal Linux), `Boundary::observe` must STILL catch swap growth
+    /// during a growth step under `Warn`/`Critical` pressure, settle `cap`
+    /// downward, and block elastic growth from relaunching into swap thrash.
+    #[test]
+    fn unjudged_boundary_catches_swap_growth_under_pressure_when_harm_is_none() {
+        let t0 = Instant::now();
+        let unit = 256 * MB;
+        let band = 128 * MB;
+        let obs = |at: Instant, allocated: u64, held: u64, free: u64, swap_used: u64, pressure: seismic::PressureLevel| Observed {
+            paging: Paging {
+                harm: None,
+                page_bytes: 4096,
+                cold: 0,
+                own_cold: None,
+                evicted_anon: swap_used,
+                swap_used,
+                pressure: Some(pressure),
+                counted: seismic::Counted { at, lag: Duration::from_secs(2) },
+            },
+            live_at: at,
+            reclaim_band: band,
+            others_step: 0,
+            allocated,
+            live_allocated: allocated,
+            held,
+            room: held + free,
+            free,
+            unit,
+            events: 0,
+            committed: 10 * GB,
+        };
+
+        let mut boundary = Boundary::default();
+        // Baseline reading before growth: calm, 0 swap.
+        boundary.observe(obs(t0, 60 * GB, 60 * GB, 12 * GB, 0, seismic::PressureLevel::Normal));
+        assert!(boundary.admits_growth());
+        assert_eq!(boundary.cap(), None);
+
+        // Growth step (+2 GiB) causes 1 GiB swap-out under Warn pressure (even
+        // before `free` falls below `scarcity_threshold` and without `harm`!).
+        boundary.observe(obs(
+            t0 + Duration::from_secs(1),
+            62 * GB,
+            62 * GB,
+            10 * GB,
+            GB,
+            seismic::PressureLevel::Warn,
+        ));
+        assert!(
+            !boundary.admits_growth(),
+            "swap growth under pressure with harm == None must immediately gate elastic regrowth"
+        );
+        let cap = boundary.cap().expect("swap growth under pressure must settle cap");
+        assert!(
+            cap <= 61 * GB,
+            "cap ({cap}) must trim swap overshoot below grown held (62 GiB)"
+        );
+
+        // Once the lag window closes calmly without exogenous release, `cap`
+        // remains standing so growth cannot relaunch above the settled ceiling.
+        boundary.observe(obs(
+            t0 + Duration::from_secs(4),
+            61 * GB,
+            61 * GB,
+            11 * GB,
+            GB,
+            seismic::PressureLevel::Normal,
+        ));
+        assert_eq!(boundary.cap(), Some(cap));
     }
 
     #[test]
@@ -2300,6 +2500,7 @@ Node 0, zone   Normal
             pressure: Some(seismic::PressureLevel::Normal),
             psi_stall_us: None,
             lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
+            applied_floor: 0,
             user_reserve: 0,
             user_cap: Some(90 * GIB),
             commit_headroom: commit,

@@ -1939,7 +1939,8 @@ fn wddm_non_local_ceiling_accurately_sizes_host_tier_disk_spill_and_decode_speed
         "Case B: 32 GiB WDDM NON_LOCAL cap (15 GiB) must spill Q8_0 experts to disk"
     );
 
-    // Case C1 (negative control): Linux CUDA RTX 4060 8 GiB VRAM + 16 GiB RAM -> ungranted 16 GiB HostRam, 0 disk spill
+    // Case C1 (negative control): Linux CUDA RTX 4060 8 GiB VRAM + 16 GiB RAM ->
+    // no WDDM 50% cap, preserves only the 2 GiB OS working-set reserve (14 GiB HostRam, #822), 0 disk spill
     let linux_4060_16g = build_cuda_topology(8, 16, None);
     let case_c1 = evaluate(
         "CaseC1_Linux_4060_8G_16G_256K_IQ2S",
@@ -1948,7 +1949,7 @@ fn wddm_non_local_ceiling_accurately_sizes_host_tier_disk_spill_and_decode_speed
         262_144,
         &linux_4060_16g,
     );
-    assert_eq!(case_c1.host_budget, 16 * GIB);
+    assert_eq!(case_c1.host_budget, 14 * GIB);
     assert_eq!(case_c1.disk_bytes, 0, "Linux CUDA must not be nerfed by WDDM 50% cap");
     assert!(
         case_c1.tps_ctx > case_a_256k.tps_ctx,

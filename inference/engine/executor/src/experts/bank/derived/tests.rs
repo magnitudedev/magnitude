@@ -268,10 +268,12 @@ fn pinned_host_budget_clamping_and_per_slot_guard_agree_on_64g_linux_container()
     const MIB: u64 = 1 << 20;
     const GIB: u64 = 1 << 30;
     const TOTAL: u64 = 64 * GIB;
+    const CGROUP_FLOOR: u64 = 2 * GIB; // swap-enabled 64 GiB Linux cgroup oom_floor
     const RECLAIM_BAND: u64 = 64 * MIB; // Linux 64 GiB zone (high - low)
     const HOST_SLOT: u64 = 384 * MIB;
     const HOST_FLOOR: u64 = 3 * GIB;
-    const RESERVE: u64 = RECLAIM_BAND + HOST_SLOT;
+    const PINNED_OS_REMAINING: u64 = 8 * GIB - CGROUP_FLOOR; // 6 GiB remaining -> 8 GiB total
+    const RESERVE: u64 = PINNED_OS_REMAINING + RECLAIM_BAND + HOST_SLOT;
 
     let t0 = Instant::now();
     let sample = seismic::HostSample {
@@ -294,6 +296,7 @@ fn pinned_host_budget_clamping_and_per_slot_guard_agree_on_64g_linux_container()
         pressure: Some(seismic::PressureLevel::Normal),
         psi_stall_us: None,
         lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
+        applied_floor: CGROUP_FLOOR,
         user_reserve: 0,
         user_cap: None,
         commit_headroom: None,
@@ -390,6 +393,7 @@ fn head_upload_reserve_prevents_host_tier_from_starving_drafter_upload() {
         pressure: Some(seismic::PressureLevel::Normal),
         psi_stall_us: None,
         lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
+        applied_floor: 0,
         user_reserve: 0,
         user_cap: None,
         commit_headroom: None,
@@ -453,12 +457,14 @@ fn tight_ram_swapless_cma_host_clamps_and_guards_host_tier_below_oom() {
 
     const MIB: u64 = 1 << 20;
     const TOTAL: u64 = 33_258_901_504; // 30.97 GiB
+    const SWAPLESS_FLOOR: u64 = TOTAL / 12; // 2.58 GiB swapless host oom_floor
     const RECLAIM_BAND: u64 = 30_547_968; // 29.13 MiB zone (high - low)
     const HOST_SLOT: u64 = 67_326_669; // 22,689,087,488 / 337
     const POOL_BLOCK: u64 = 64 * MIB;
     const PLANNED_SLOTS: u64 = 337;
     const LANDING_FLOOR: u64 = 197_132_288;
-    const RESERVE: u64 = RECLAIM_BAND + POOL_BLOCK;
+    const PINNED_OS_REMAINING: u64 = (TOTAL / 8) - SWAPLESS_FLOOR;
+    const RESERVE: u64 = PINNED_OS_REMAINING + RECLAIM_BAND + POOL_BLOCK;
 
     let scope = Ledgers::new();
     let ledger = scope.ledger(seismic::StoreIdentity::HostRam, Arc::new(LoadShape { stores: Vec::new() }));
@@ -488,6 +494,7 @@ fn tight_ram_swapless_cma_host_clamps_and_guards_host_tier_below_oom() {
         pressure: Some(seismic::PressureLevel::Normal),
         psi_stall_us: None,
         lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
+        applied_floor: SWAPLESS_FLOOR,
         user_reserve: 0,
         user_cap: None,
         commit_headroom: None,
@@ -582,6 +589,7 @@ fn other_cache_jitter_never_shrinks_while_falling_grant_relieves_without_double_
         pressure: Some(seismic::PressureLevel::Normal),
         psi_stall_us: None,
         lag: now,
+        applied_floor: 0,
         user_reserve: 0,
         user_cap: None,
         commit_headroom: None,
@@ -753,6 +761,7 @@ fn uma_guarantee_pulse_never_oscillates_bank_slots() {
         pressure: Some(seismic::PressureLevel::Normal),
         psi_stall_us: None,
         lag,
+        applied_floor: 0,
         user_reserve: 0,
         user_cap: None,
         commit_headroom: None,
@@ -936,6 +945,7 @@ fn multi_slot_uma_pulse_never_oscillates_and_decays_after_sustained_calm() {
         pressure: Some(seismic::PressureLevel::Normal),
         psi_stall_us: None,
         lag,
+        applied_floor: 0,
         user_reserve: 0,
         user_cap: None,
         commit_headroom: None,
@@ -1089,6 +1099,7 @@ fn linux_uma_bank_reserves_compaction_floor_and_excludes_cold_reclaimable() {
         pressure: None,
         psi_stall_us: None,
         lag,
+        applied_floor: 0,
         user_reserve: 0,
         user_cap: None,
         commit_headroom: None,
@@ -1239,6 +1250,7 @@ fn linux_uma_bank_guard_reserves_unallocated_prefill_without_double_counting() {
         pressure: None,
         psi_stall_us: None,
         lag,
+        applied_floor: 0,
         user_reserve: 0,
         user_cap: None,
         commit_headroom: None,
@@ -1407,6 +1419,7 @@ fn unwired_uma_single_owner_admission_420_to_421_with_shortlist_graph_yield_and_
         pressure,
         psi_stall_us: None,
         lag,
+        applied_floor: 0,
         user_reserve: 0,
         user_cap: None,
         commit_headroom: None,
@@ -1616,6 +1629,7 @@ fn unwired_uma_guard_credits_own_claim_without_hiding_competing_unbacked() {
         pressure: Some(seismic::PressureLevel::Normal),
         psi_stall_us: None,
         lag,
+        applied_floor: 0,
         user_reserve: 0,
         user_cap: None,
         commit_headroom: None,
@@ -1746,6 +1760,7 @@ fn unwired_uma_binding_cap_reserves_unallocated_prefill_under_abundant_supply() 
         pressure,
         psi_stall_us: None,
         lag,
+        applied_floor: 0,
         user_reserve: 0,
         user_cap: None,
         commit_headroom: None,
@@ -1921,6 +1936,7 @@ fn unwired_uma_settlement_room_counts_records_spare_once_and_survives_critical_t
         pressure,
         psi_stall_us: None,
         lag,
+        applied_floor: 0,
         user_reserve: 0,
         user_cap: None,
         commit_headroom: None,
@@ -2023,6 +2039,7 @@ fn unwired_uma_import_slots_with_demand_prices_tables_and_layout_for_deferred_an
         pressure: Some(seismic::PressureLevel::Normal),
         psi_stall_us: None,
         lag,
+        applied_floor: 0,
         user_reserve: 0,
         user_cap: None,
         commit_headroom: None,
@@ -2237,6 +2254,7 @@ fn discrete_and_wired_stores_do_not_withhold_prefill_idle_class_and_match_bank_g
         pressure: None,
         psi_stall_us: None,
         lag,
+        applied_floor: 0,
         user_reserve: 0,
         user_cap: None,
         commit_headroom: None,
@@ -2419,6 +2437,7 @@ fn discrete_pressure_bank_shrinks_against_bank_budget_without_oscillation() {
         pressure: Some(seismic::PressureLevel::Normal),
         psi_stall_us: None,
         lag,
+        applied_floor: 0,
         user_reserve: 0,
         user_cap: None,
         commit_headroom: None,
@@ -2592,6 +2611,7 @@ fn parked_drafter_device_reserve_blocks_blind_bank_growth_without_shrinking_held
         pressure: None,
         psi_stall_us: None,
         lag,
+        applied_floor: 0,
         user_reserve: 0,
         user_cap: None,
         commit_headroom: None,
@@ -2714,6 +2734,7 @@ fn linked_host_tier_derive_reserves_prefill_host_headroom_and_shrinks_on_heap_ex
         pressure: None,
         psi_stall_us: None,
         lag,
+        applied_floor: 0,
         user_reserve: 0,
         user_cap: None,
         commit_headroom: None,
@@ -2918,6 +2939,7 @@ fn shared_host_import_room_partitions_pinned_room_across_sharded_ranks() {
         pressure: Some(seismic::PressureLevel::Normal),
         psi_stall_us: None,
         lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
+        applied_floor: 0,
         user_reserve: 0,
         user_cap: None,
         commit_headroom: None,
@@ -3005,6 +3027,7 @@ fn gated_growth_never_lets_experts_steal_table_cache() {
         pressure: Some(seismic::PressureLevel::Normal),
         psi_stall_us: None,
         lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
+        applied_floor: 0,
         user_reserve: 0,
         user_cap: None,
         commit_headroom: None,
@@ -3130,6 +3153,7 @@ fn wired_unified_hold_ceiling_absorbs_wired_jitter_for_small_tables_and_startup_
         pressure: Some(seismic::PressureLevel::Normal),
         psi_stall_us: None,
         lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
+        applied_floor: 0,
         user_reserve: 0,
         user_cap: None,
         commit_headroom: None,
@@ -3324,6 +3348,7 @@ fn overflow_host_slots_exceeds_aperture_capped_plan_host_slots_up_to_host_ceilin
             pressure: Some(seismic::PressureLevel::Normal),
             psi_stall_us: None,
             lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
+            applied_floor: 0,
             user_reserve: 0,
             user_cap: None,
             commit_headroom: None,
@@ -3338,7 +3363,7 @@ fn overflow_host_slots_exceeds_aperture_capped_plan_host_slots_up_to_host_ceilin
 
     // 1. Abundant HostRam: pinned HostTier stays capped at `plan.host_slots` (64),
     //    while pageable HostOverflow reaches the full `host_ceiling()` (128).
-    let abundant = make_estimate(full_above_floor + 4 * GIB);
+    let abundant = make_estimate(full_above_floor + 12 * GIB);
     assert_eq!(clamped_host_slots_for_share(&abundant, &plan, 1, 0), GTT_CAPPED_SLOTS);
     assert_eq!(
         overflow_host_slots_for_share(&abundant, &plan, 1, 0),
@@ -3346,10 +3371,10 @@ fn overflow_host_slots_exceeds_aperture_capped_plan_host_slots_up_to_host_ceilin
         "overflow_host_slots_for_share must reach host_ceiling() past aperture-capped plan.host_slots"
     );
 
-    // 2. Partial HostRam (room for ~96 slots): overflow sizes strictly between
-    //    `plan.host_slots` (64) and `host_ceiling()` (128).
+    // 2. Partial HostRam (room for ~96 slots above the 8 GiB OS working-set reserve):
+    //    overflow sizes strictly between `plan.host_slots` (64) and `host_ceiling()` (128).
     let target_96_above_floor = plan.host_charge(96).unwrap() - floor_charge;
-    let partial_ram = make_estimate(target_96_above_floor + 64 * MIB + plan.tier_block_bytes(BankTier::Host));
+    let partial_ram = make_estimate(target_96_above_floor + 8 * GIB + 64 * MIB + plan.tier_block_bytes(BankTier::Host));
     assert_eq!(clamped_host_slots_for_share(&partial_ram, &plan, 1, 0), GTT_CAPPED_SLOTS);
     let overflow_partial = overflow_host_slots_for_share(&partial_ram, &plan, 1, 0);
     assert!(
@@ -3416,6 +3441,7 @@ fn issue_614_returning_bank_spare_does_not_cascade_shrink_table() {
         pressure: Some(seismic::PressureLevel::Normal),
         psi_stall_us: None,
         lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
+        applied_floor: 0,
         user_reserve: 0,
         user_cap: None,
         commit_headroom: None,
@@ -3577,6 +3603,7 @@ fn issue_413_bug2_wddm_vidmm_reserve_breach_with_bank_spare_shrinks_and_never_os
         pressure: None,
         psi_stall_us: None,
         lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
+        applied_floor: 0,
         user_reserve: 0,
         user_cap: None,
         commit_headroom: None,

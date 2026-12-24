@@ -1685,6 +1685,7 @@ fn open_group_whole_bank_on_live_budget_unwired_unified_respects_reserve_ceiling
             counted: seismic::Counted { at: now, lag: std::time::Duration::ZERO },
             psi_stall_us: None,
             lag: NO_LAG,
+            applied_floor: 0,
             user_reserve: 0,
             user_cap: None,
             commit_headroom: None,

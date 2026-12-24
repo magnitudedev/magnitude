@@ -5347,6 +5347,7 @@ mod tests {
                 release: at_once,
                 growth: at_once,
             },
+            applied_floor: 0,
             user_reserve: 0,
             user_cap: None,
             commit_headroom: None,

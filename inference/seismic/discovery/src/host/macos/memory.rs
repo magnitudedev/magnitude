@@ -775,6 +775,7 @@ pub(crate) fn sample_with_limits(sys: &impl Sys, limit: &StoreMemoryLimit) -> Ho
     // remaining in compressed segment counts); taking `.max(swap_used)` also
     // reflects live swap-file growth immediately.
     let evicted_anon = logical.saturating_sub(stored).max(swap_used);
+    let applied_floor = pages(free_target);
     let (total, supply, user_reserve, user_cap) = apply_host_user_limit(
         total,
         Supply {
@@ -782,7 +783,7 @@ pub(crate) fn sample_with_limits(sys: &impl Sys, limit: &StoreMemoryLimit) -> Ho
             clean_cache,
             cold_reclaimable,
         },
-        pages(free_target),
+        applied_floor,
         limit,
     );
     HostSample {
@@ -878,6 +879,7 @@ pub(crate) fn sample_with_limits(sys: &impl Sys, limit: &StoreMemoryLimit) -> Ho
             release: Duration::ZERO,
             growth: Duration::ZERO,
         },
+        applied_floor,
         user_reserve,
         user_cap,
         commit_headroom: None,
