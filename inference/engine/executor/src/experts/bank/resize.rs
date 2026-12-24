@@ -1306,6 +1306,7 @@ impl ExpertBank {
             } else {
                 ceiling.min(sat)
             };
+            let shared_ranks = self.shared_host_ranks.load(Ordering::Acquire).max(1);
             targets.push(crate::experts::derived::HoldingTarget {
                 holding: BankHolding::Host,
                 tier: BankTier::Host,
@@ -1314,7 +1315,16 @@ impl ExpertBank {
                     .cache
                     .deficit(BankHolding::Host, self.above_floor(BankTier::Host, host)),
                 prefill_reserve: self.plan.prefill_idle_host_bytes,
-                device_headroom: self.device.host_tier_headroom(),
+                device_headroom: self.device.host_tier_headroom().map(|room| {
+                    seismic::HostTierHeadroom {
+                        available: seismic::shared_discrete_host_aperture_share(
+                            self.device.is_wddm(),
+                            room.available,
+                            shared_ranks,
+                        ),
+                        excess: room.excess,
+                    }
+                }),
                 shape: crate::experts::derived::BankShape::host(
                     host_block,
                     ceiling,
@@ -1480,17 +1490,25 @@ impl ExpertBank {
     }
 
     /// Most host slots in `[0, limit]` that fit within the host tier's current
-    /// charged bytes adjusted by the device host-tier heap's `device_room`
-    /// (`available` less unallocated `prefill_reserve`, minus any `excess`).
+    /// charged bytes adjusted by this rank's share of the device host-tier
+    /// heap's `device_room` (`available` less unallocated `prefill_reserve`,
+    /// partitioned via [`seismic::shared_discrete_host_aperture_share`] across
+    /// `shared_host_ranks`, minus any `excess`).
     pub(super) fn device_host_slots(
         &self,
         limit: u64,
         device_room: seismic::HostTierHeadroom,
         prefill_reserve: u64,
+        shared_host_ranks: usize,
     ) -> u64 {
+        let usable_available = seismic::shared_discrete_host_aperture_share(
+            self.device.is_wddm(),
+            device_room.available.saturating_sub(prefill_reserve),
+            shared_host_ranks.max(1),
+        );
         let above_floor = self
             .host_charged()
-            .saturating_add(device_room.available.saturating_sub(prefill_reserve))
+            .saturating_add(usable_available)
             .saturating_sub(device_room.excess)
             .saturating_sub(self.counts.host_charge(0));
         let shape = crate::experts::derived::BankShape::new(
@@ -1541,6 +1559,8 @@ impl ExpertBank {
         if trimmed > 0 {
             tracing::info!("returned {trimmed} freed host bytes before host tier backing");
         }
+        let shared_ranks = shared_host_ranks.max(1);
+        self.shared_host_ranks.store(shared_ranks, Ordering::Release);
         let host_estimate = ledgers.host().estimate();
         let planned = self.plan.host_slots;
         let prefill_host = host_estimate.unallocated_prefill_reserve(self.plan.prefill_idle_host_bytes);
@@ -1548,11 +1568,16 @@ impl ExpertBank {
         let mut clamped = crate::experts::derived::clamped_host_slots_for_share(
             &host_estimate,
             &self.plan,
-            shared_host_ranks.max(1),
+            shared_ranks,
             extra_host_reserve,
         );
         if let Some(device_room) = device_room {
-            clamped = clamped.min(self.device_host_slots(planned, device_room, prefill_host));
+            clamped = clamped.min(self.device_host_slots(
+                planned,
+                device_room,
+                prefill_host,
+                shared_ranks,
+            ));
         }
         if self.cache.host_opened() {
             self.cache.fit(BankHolding::Host, self.above_floor(BankTier::Host, clamped));
@@ -1736,6 +1761,8 @@ impl ExpertBank {
         let device = self.device.clone();
         let prefill_idle_class_bytes = self.plan.prefill_idle_class_bytes;
         let prefill_idle_host_bytes = self.plan.prefill_idle_host_bytes;
+        let shared_ranks = self.shared_host_ranks.load(Ordering::Acquire).max(1);
+        let host_slot_bytes = self.plan.host_charge(1).unwrap_or(0);
         let done = thread.run(wake, move || {
             let slot = || shared.backing_slot(&stopping, yield_active_steps);
             let wait_quiet = |duration: Duration| -> bool {
@@ -1759,10 +1786,11 @@ impl ExpertBank {
             // (preserving pinned OS working-set reserve, `reclaim_band + unit`,
             // `guarantee`, competing unbacked ledger commitments, live swap
             // growth `newly_evicted`, standing `cap`, unallocated
-            // `prefill_idle_host_bytes`, and any device-side host-tier aperture
-            // such as Vulkan GTT) and guard against sustained host PSI stalls
-            // via the shared `check_host_stall_guard` before each slot that
-            // requires a new OS block (#822).
+            // `prefill_idle_host_bytes`, concurrent peer rank margin, and any
+            // device-side host-tier aperture such as Vulkan GTT or Windows WDDM
+            // aggregate non-local shared memory) and guard against sustained
+            // host PSI stalls via the shared `check_host_stall_guard` before
+            // each slot that requires a new OS block (#714, #822).
             let host_guard = |at: u64| {
                 let delta = counts.host_charge(at).saturating_sub(stores.charged());
                 if delta == 0 {
@@ -1771,6 +1799,13 @@ impl ExpertBank {
                 let self_reserved_unbacked = counts
                     .host_charge(to)
                     .saturating_sub(stores.charged().max(counts.host_charge(from)));
+                let peer_margin = if shared_ranks > 1 {
+                    host_slot_bytes.saturating_mul((shared_ranks - 1) as u64)
+                } else {
+                    0
+                };
+                let wddm_mult =
+                    seismic::wddm_shared_aperture_multiplier(device.is_wddm(), shared_ranks);
                 let sample_host = || {
                     let estimate = tier_ledger
                         .as_ref()
@@ -1780,10 +1815,12 @@ impl ExpertBank {
                     let prefill_host = estimate.unallocated_prefill_reserve(prefill_idle_host_bytes);
                     let host_headroom = estimate
                         .live_pinned_headroom_with_reserved(&sample, self_reserved_unbacked)
-                        .saturating_sub(prefill_host);
-                    let device_headroom = device
-                        .host_tier_headroom()
-                        .map(|room| room.available.saturating_sub(prefill_host));
+                        .saturating_sub(prefill_host)
+                        .saturating_sub(peer_margin);
+                    let device_headroom = device.host_tier_headroom().map(|room| {
+                        (room.available.saturating_sub(prefill_host) / wddm_mult)
+                            .saturating_sub(peer_margin)
+                    });
                     let headroom = device_headroom
                         .map_or(host_headroom, |room| host_headroom.min(room));
                     let obs = HostGuardSample {
@@ -1803,6 +1840,7 @@ impl ExpertBank {
                             "host tier growth stopped before slot {at} of {to}: live pinned headroom \
                              ({headroom} bytes; host_headroom={host_headroom} bytes, \
                              device_host_headroom={device_headroom:?} bytes, \
+                             shared_ranks={shared_ranks}, wddm_mult={wddm_mult}, \
                              prefill_host_reserve={prefill_host} bytes, \
                              free_beyond_target={} bytes, clean_cache={} bytes, \
                              evicted_anon={} bytes, pressure={:?}, \
@@ -1828,6 +1866,7 @@ impl ExpertBank {
                              allocation in flight (quiet_full_pct={:?}, delta_full_us={:?}, \
                              headroom={headroom} bytes, host_headroom={host_headroom} bytes, \
                              device_host_headroom={device_headroom:?} bytes, \
+                             shared_ranks={shared_ranks}, wddm_mult={wddm_mult}, \
                              free_beyond_target={} bytes, clean_cache={} bytes, \
                              evicted_anon={} bytes)",
                             quiet_elapsed.as_millis(),

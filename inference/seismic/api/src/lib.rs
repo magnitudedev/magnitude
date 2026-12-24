@@ -502,8 +502,9 @@ pub use seismic_runtime::native::{
 };
 pub use seismic_topology::{
     discrete_host_aperture_reserve, discrete_host_aperture_usable, mirrors_upload_to_device,
-    unified_multi_heap_device_local_reserve, vulkan_non_device_local_submit_reserve,
-    wddm_non_local_headroom, wddm_non_local_reserve, wddm_non_local_room, AccessPath,
+    shared_discrete_host_aperture_share, unified_multi_heap_device_local_reserve,
+    vulkan_non_device_local_submit_reserve, wddm_non_local_headroom, wddm_non_local_reserve,
+    wddm_non_local_room, wddm_shared_aperture_multiplier, AccessPath,
     AccessPathId, AllocationLimit, Availability, CacheSize,
     Contract, DeviceMemory, DeviceTopology, Diagnostic, DiagnosticSource, DrmMemory, Executor,
     ExecutorId, ExecutorKind, ExecutorSelector, Grant, GrantKind, Host, HostReads, Identity,

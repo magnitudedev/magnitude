@@ -222,6 +222,12 @@ pub(crate) struct ExpertBank {
     /// has already been started; makes `begin_host_backing` idempotent across
     /// both `P = 1` (`ServedBank`) and `P >= 2` (`ShardedMeshExecutor`).
     host_backing_started: std::sync::atomic::AtomicBool,
+    /// Number of concurrent mesh ranks in this process sharing `HostRam` and
+    /// any discrete host-RAM aperture (`1` for single-GPU, `P >= 2` set by
+    /// `begin_host_backing_shared`), used by `host_guard` and
+    /// `follow_live_target` so multi-GPU WDDM ranks never oversubscribe shared
+    /// non-local segments (#714).
+    shared_host_ranks: std::sync::atomic::AtomicUsize,
     /// Each layer's slot map: its view of its group's map
     /// (`BankPart::SlotMap`).
     slot_maps: Vec<Tensor>,

@@ -16536,7 +16536,14 @@ impl ShardedMeshExecutor {
                     std::time::Instant::now,
                     || catalog.device_status(&rank.device),
                 ) {
-                    let _ = ledgers.read_after(&rank.device, &sample, true);
+                    if let Some(error) = ledgers.try_read_after(&rank.device, &sample, true).device_error {
+                        tracing::warn!(
+                            rank = rank.rank,
+                            device = %rank.device.info().selector(),
+                            error = %error,
+                            "multi-GPU rank device memory observation failed before host backing; continuing with updated HostRam sample"
+                        );
+                    }
                 }
             }
         }
@@ -16809,6 +16816,53 @@ impl ShardedMeshExecutor {
         total_reclaimed
     }
 
+    /// Synchronously reclaim evictable host-tier caches (`HostOverflow` first
+    /// via `CacheKind::Table`, then pinned `HostTier` via `BankReclaimer`)
+    /// across ranks when VRAM banks are already at floor or WDDM shared
+    /// non-local / Windows commit pressure blocks device allocations (#714).
+    /// Installs a per-rank growth backoff and returns freed OS pages so the
+    /// retrying allocation sees the recovered commit/WDDM headroom immediately.
+    fn reclaim_streamed_host_tiers_for(&mut self, need_bytes: u64) -> u64 {
+        if !self.has_any_streamed_bank || self.quarantined || need_bytes == 0 {
+            return 0;
+        }
+        let mut total_reclaimed = 0u64;
+        for rank_idx in 0..self.ranks.len() {
+            let Some(rank) = self.ranks.get(rank_idx) else {
+                continue;
+            };
+            let Some(bank) = &rank.bank else {
+                continue;
+            };
+            if !bank.has_planned_host_tier() {
+                continue;
+            }
+            let reclaimed = rank
+                .resident
+                .ledgers
+                .host()
+                .reclaim(need_bytes, crate::memory::ledger::ReliefBoundary::Idle);
+            if reclaimed > 0 {
+                let backoff_until = std::time::Instant::now() + std::time::Duration::from_secs(8);
+                if let Some(slot) = self.rank_growth_backoff.get_mut(rank_idx) {
+                    *slot = Some((backoff_until, 1));
+                }
+                tracing::info!(
+                    rank = rank_idx,
+                    need = need_bytes,
+                    reclaimed,
+                    host_slots = bank.host_slots(),
+                    "multi-GPU rank synchronously reclaimed streamed expert host tier for WDDM/commit relief"
+                );
+                total_reclaimed = total_reclaimed.saturating_add(reclaimed);
+            }
+        }
+        if total_reclaimed > 0 {
+            let _ = seismic::return_freed_pages();
+        }
+        total_reclaimed
+    }
+
     /// Release idle pipelined banks, non-decode cached row classes (excluding
     /// `keep_class`), and empty KV/recurrent/head state pool blocks on the
     /// targeted rank (`Some(r)`) or across all ranks (`None`). Returns a
@@ -16880,7 +16934,16 @@ impl ShardedMeshExecutor {
         } else {
             0
         };
-        freed_idle.saturating_add(freed_bank)
+        let freed_vram = freed_idle.saturating_add(freed_bank);
+        if freed_vram > 0 {
+            return freed_vram;
+        }
+        // When VRAM caches and expert banks are already at floor (e.g. 18 slots
+        // on 2x RTX 3060 under WDDM shared/commit pressure, #714), synchronously
+        // shed host-tier caches (`HostOverflow` + pinned `HostTier`) across
+        // ranks so WDDM non-local / Windows commit headroom recovers instead of
+        // permanently returning 503.
+        self.reclaim_streamed_host_tiers_for(need)
     }
 
     /// Execute `op` with progressive synchronous VRAM reclaim on recoverable
@@ -16946,6 +17009,9 @@ impl ShardedMeshExecutor {
         let mut returned = self.reclaim_idle_caches_in_scope(None, None);
         if self.has_any_streamed_bank {
             returned = returned.saturating_add(self.reclaim_streamed_banks_for(256 << 20));
+            if returned == 0 {
+                returned = returned.saturating_add(self.reclaim_streamed_host_tiers_for(256 << 20));
+            }
             let _ = self.poll_streamed_banks_inner(&|| crate::CompletionWake::new(|| {}), false);
         }
         returned

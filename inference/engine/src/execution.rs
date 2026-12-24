@@ -90,26 +90,11 @@ pub(crate) fn planning_load_error(
     }
 }
 
-/// Partition shared host-RAM budget across `ranks` mesh ranks in one process so
-/// banked `host_slots` never over-subscribe physical `HostRam` by `P`x.
-fn partition_mesh_host_budget(mut budget: MemoryBudget, ranks: usize) -> MemoryBudget {
-    if ranks < 2 {
-        return budget;
-    }
-    let p = ranks as u64;
-    if let Some(host) = &mut budget.host {
-        host.available /= p;
-        host.capacity /= p;
-    }
-    if let Some(unified) = &mut budget.unified_host_ram {
-        unified.available /= p;
-        unified.capacity /= p;
-    }
-    if let Some(os) = &mut budget.unified_os_ram {
-        os.available /= p;
-        os.capacity /= p;
-    }
-    budget
+/// Partition shared host-RAM and discrete host-aperture budgets across `ranks`
+/// mesh ranks in one process so banked `host_slots` never over-subscribe
+/// physical `HostRam` by `P`x or Windows WDDM's shared non-local aperture (#714).
+fn partition_mesh_host_budget(budget: MemoryBudget, ranks: usize, is_wddm: bool) -> MemoryBudget {
+    budget.partition_for_mesh(ranks, is_wddm)
 }
 
 /// Shared check before device opening for all `P >= 1` loads: a load asked to
@@ -892,6 +877,7 @@ fn stage_sharded_mesh_ranks(
         let rank_budget = partition_mesh_host_budget(
             MemoryBudget::of_selected_stable(&selected).map_err(|e| plan_load_error(e, &selected))?,
             p,
+            selected.info.is_wddm(),
         );
         let vision = rank == 0 && manifest.definition.vision.is_some();
         let head = rank == 0 && drafter_admitted;
@@ -7004,13 +6990,36 @@ mod tests {
     fn partition_mesh_host_budget_splits_host_ram_across_ranks() {
         let base = MemoryBudget::fixed(32 << 30, Some(64 << 30)).with_unified_host_ram(40 << 30);
 
-        assert_eq!(partition_mesh_host_budget(base, 1), base);
-        let per_rank = partition_mesh_host_budget(base, 2);
+        assert_eq!(partition_mesh_host_budget(base, 1, false), base);
+        assert_eq!(partition_mesh_host_budget(base, 1, true), base);
+        let per_rank = partition_mesh_host_budget(base, 2, false);
         assert_eq!(per_rank.device, base.device);
         assert_eq!(per_rank.host.unwrap().capacity, 32 << 30);
         assert_eq!(per_rank.host.unwrap().available, 32 << 30);
         assert_eq!(per_rank.unified_host_ram.unwrap().capacity, 20 << 30);
         assert_eq!(per_rank.unified_host_ram.unwrap().available, 20 << 30);
+
+        // Windows WDDM 2x RTX 3060 + 64 GiB RAM (31 GiB usable WDDM non-local
+        // aperture, #714): each rank's pinned host budget is bounded to
+        // `31 GiB / 4 = 7.75 GiB` so 2 ranks * 2-way WDDM accounting stays
+        // within 31 GiB (while remaining HostRam spills into pageable HostOverflow).
+        let wddm_base = MemoryBudget::fixed(12 << 30, Some(60 << 30)).with_host_aperture(31 << 30);
+        let wddm_rank = partition_mesh_host_budget(wddm_base, 2, true);
+        assert_eq!(wddm_rank.host.unwrap().capacity, (31u64 << 30) / 4);
+        assert_eq!(wddm_rank.host.unwrap().available, (31u64 << 30) / 4);
+        // Non-WDDM discrete Vulkan GTT splits 1/P (15.5 GiB per rank).
+        let gtt_rank = partition_mesh_host_budget(wddm_base, 2, false);
+        assert_eq!(gtt_rank.host.unwrap().capacity, (31u64 << 30) / 2);
+        // User-capped RAM below WDDM share (`10 GiB / 2 = 5 GiB < 7.75 GiB`) is not over-clamped.
+        let capped_wddm =
+            MemoryBudget::fixed(12 << 30, Some(10 << 30)).with_host_aperture(31 << 30);
+        assert_eq!(
+            partition_mesh_host_budget(capped_wddm, 2, true)
+                .host
+                .unwrap()
+                .capacity,
+            5 << 30
+        );
     }
 
     #[test]
@@ -7288,6 +7297,7 @@ mod tests {
         let rank_budget = partition_mesh_host_budget(
             MemoryBudget::of_selected_stable(&sel0).unwrap(),
             2,
+            sel0.info.is_wddm(),
         );
         let unsliced_res = crate::planning::plan_banked::<magnitude_executor::AssessmentMemoryCharge>(
             &manifest,

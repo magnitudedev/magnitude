@@ -9,8 +9,8 @@ use crate::DxgiVideoMemory;
 use seismic_topology::AdapterReport;
 use windows::core::Interface;
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, IDXGIAdapter1, IDXGIAdapter3, IDXGIFactory1, DXGI_ERROR_NOT_FOUND,
-    DXGI_MEMORY_SEGMENT_GROUP, DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
+    CreateDXGIFactory1, IDXGIAdapter1, IDXGIAdapter3, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE,
+    DXGI_ERROR_NOT_FOUND, DXGI_MEMORY_SEGMENT_GROUP, DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
     DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO,
 };
 
@@ -100,13 +100,48 @@ pub(crate) fn local_video_memory(luid: [u8; 8]) -> Result<DxgiVideoMemory, Strin
     )
 }
 
-/// Query live WDDM non-local (shared GPU / system) video memory budget and
-/// current usage for the DXGI adapter matching `luid`
+/// Query live WDDM non-local (shared GPU / system) video memory budget for the
+/// DXGI adapter matching `luid` paired with this process's aggregate non-local
+/// `CurrentUsage` across all hardware WDDM adapters
 /// (`DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL`).
+///
+/// On single-GPU processes unused adapters report `CurrentUsage == 0`, so the
+/// result equals the single adapter's own reading. On multi-GPU WDDM processes
+/// (`P >= 2`), pinned host memory is charged against each active adapter's
+/// non-local segment, so summing per-process `CurrentUsage` across hardware
+/// adapters exposes total WDDM shared-segment occupancy (#714).
 pub(crate) fn non_local_video_memory(luid: [u8; 8]) -> Result<DxgiVideoMemory, String> {
-    video_memory_for_luid(
-        luid,
-        DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL,
-        "DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL",
-    )
+    let factory: IDXGIFactory1 =
+        unsafe { CreateDXGIFactory1() }.map_err(|error| format!("CreateDXGIFactory1: {error}"))?;
+    let mut own: Option<DxgiVideoMemory> = None;
+    let mut hardware_usages = Vec::new();
+    let mut index = 0;
+    loop {
+        let adapter = match unsafe { factory.EnumAdapters1(index) } {
+            Ok(adapter) => adapter,
+            Err(error) if error.code() == DXGI_ERROR_NOT_FOUND => break,
+            Err(error) => return Err(format!("IDXGIFactory1::EnumAdapters1({index}): {error}")),
+        };
+        let description = unsafe { adapter.GetDesc1() }
+            .map_err(|error| format!("IDXGIAdapter1::GetDesc1 of adapter {index}: {error}"))?;
+        let is_own = luid_bytes(description.AdapterLuid) == luid;
+        let is_software = (description.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0;
+        if is_own || !is_software {
+            if let Some(info) =
+                query_adapter_video_memory(&adapter, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL)
+            {
+                if is_own {
+                    own = Some(info);
+                }
+                if !is_software {
+                    hardware_usages.push(info.current_usage);
+                }
+            }
+        }
+        index += 1;
+    }
+    let own = own.ok_or_else(|| {
+        "no DXGI adapter matched the device LUID for DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL".to_owned()
+    })?;
+    Ok(crate::aggregate_non_local_video_memory(own, hardware_usages))
 }

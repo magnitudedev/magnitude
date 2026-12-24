@@ -84,6 +84,15 @@ pub struct MemoryBudget {
     /// Separate host RAM store on split (discrete GPU) topologies; `None` on
     /// unified memory.
     pub host: Option<StoreBudget>,
+    /// Static usable ceiling of a discrete GPU's driver-capped host-RAM
+    /// aperture (`discrete_host_aperture_static`), when present. Preserved so
+    /// [`Self::partition_for_mesh`] applies `P`-way WDDM shared-aperture
+    /// accounting without over-clamping user-capped `HostRam` (#714).
+    host_aperture_static: Option<u64>,
+    /// Live usable ceiling of a discrete GPU's driver-capped host-RAM aperture
+    /// (`discrete_host_aperture` / `reading.host_aperture_room()`), when
+    /// present.
+    host_aperture_live: Option<u64>,
     /// Physical host RAM budget on unified Metal where `device` is bounded by
     /// the wired GPU working-set ceiling (`HostGrant::Wired`). Enforces
     /// `device + host <= unified_host_ram` beside `device <= self.device` so
@@ -220,28 +229,34 @@ impl MemoryBudget {
             capacity: device_capacity,
             available: device_available,
         };
-        let host = if unified_host {
-            None
+        let (host, host_aperture_static, host_aperture_live) = if unified_host {
+            (None, None, None)
         } else {
             let h = at
                 .host
                 .as_ref()
                 .expect("invariant violated: split store demands require a host room reading");
             let host_static_usable = h.pinned_capacity();
-            let capacity = match discrete_host_aperture_static(topology, executor) {
+            let aperture_static = discrete_host_aperture_static(topology, executor);
+            let aperture_live = reading.host_aperture_room();
+            let capacity = match aperture_static {
                 Some(cap) => host_static_usable.min(cap),
                 None => host_static_usable,
             };
             let mut available = h.pinned_room().min(capacity);
-            if let Some(live_aperture) = reading.host_aperture_room() {
+            if let Some(live_aperture) = aperture_live {
                 available = available.min(live_aperture);
             }
-            Some(StoreBudget {
-                store: Some(host_ram),
-                role: DomainRole::Staging,
-                capacity,
-                available,
-            })
+            (
+                Some(StoreBudget {
+                    store: Some(host_ram),
+                    role: DomainRole::Staging,
+                    capacity,
+                    available,
+                }),
+                aperture_static,
+                aperture_live,
+            )
         };
         let unified_host_ram = (unified_host && at.device.wired_limit().is_some()).then(|| {
             let host_available = at.device.host_room().saturating_add(held);
@@ -276,6 +291,8 @@ impl MemoryBudget {
         Self {
             device,
             host,
+            host_aperture_static,
+            host_aperture_live,
             unified_host_ram,
             unified_os_ram,
             wired_immediate_available,
@@ -304,6 +321,8 @@ impl MemoryBudget {
                 capacity: bytes,
                 available: bytes,
             }),
+            host_aperture_static: None,
+            host_aperture_live: None,
             unified_host_ram: None,
             unified_os_ram: None,
             wired_immediate_available: None,
@@ -326,6 +345,51 @@ impl MemoryBudget {
     #[cfg(test)]
     pub fn with_bank_device_available(mut self, bytes: u64) -> Self {
         self.bank_device_available = Some(bytes);
+        self
+    }
+
+    /// Attach a discrete host-RAM aperture usable ceiling for unit tests.
+    pub fn with_host_aperture(mut self, usable: u64) -> Self {
+        self.host_aperture_static = Some(usable);
+        if let Some(host) = &mut self.host {
+            host.capacity = host.capacity.min(usable);
+            host.available = host.available.min(usable);
+        }
+        self
+    }
+
+    /// Partition shared host-RAM and discrete host-aperture budgets across
+    /// `ranks` concurrent mesh ranks in one process so banked `host_slots`
+    /// never over-subscribe physical `HostRam` by `P`x or Windows WDDM's
+    /// shared non-local aperture (`P`-way accounting across `P >= 2` WDDM
+    /// adapters, #714).
+    pub fn partition_for_mesh(mut self, ranks: usize, is_wddm: bool) -> Self {
+        if ranks < 2 {
+            return self;
+        }
+        let p = ranks as u64;
+        if let Some(host) = &mut self.host {
+            host.available /= p;
+            host.capacity /= p;
+            if let Some(aperture) = self.host_aperture_static {
+                let share = seismic::shared_discrete_host_aperture_share(is_wddm, aperture, ranks);
+                host.capacity = host.capacity.min(share);
+                host.available = host.available.min(share);
+            }
+            if let Some(live_aperture) = self.host_aperture_live {
+                let share =
+                    seismic::shared_discrete_host_aperture_share(is_wddm, live_aperture, ranks);
+                host.available = host.available.min(share);
+            }
+        }
+        if let Some(unified) = &mut self.unified_host_ram {
+            unified.available /= p;
+            unified.capacity /= p;
+        }
+        if let Some(os) = &mut self.unified_os_ram {
+            os.available /= p;
+            os.capacity /= p;
+        }
         self
     }
 
@@ -691,8 +755,8 @@ impl MemoryBudget {
             capacity: device_capacity,
             available: device_available,
         };
-        let host = if unified_host {
-            None
+        let (host, host_aperture_static, host_aperture_live) = if unified_host {
+            (None, None, None)
         } else {
             let host_fit = host_fit_opt.expect("invariant violated: split topology has host_fit");
             let host_aperture = discrete_host_aperture(topology, executor, status, mode);
@@ -743,12 +807,18 @@ impl MemoryBudget {
                         .min(host_capacity)
                 }
             };
-            Some(StoreBudget {
-                store: Some(host_ram),
-                role: DomainRole::Staging,
-                capacity: host_capacity,
-                available: host_available,
-            })
+            (
+                Some(StoreBudget {
+                    store: Some(host_ram),
+                    role: DomainRole::Staging,
+                    capacity: host_capacity,
+                    available: host_available,
+                }),
+                host_aperture.map(|a| a.static_usable),
+                (mode == FitMode::Live)
+                    .then(|| host_aperture.map(|a| a.live_usable))
+                    .flatten(),
+            )
         };
         let unified_host_ram = if device_policy.is_wired_unified() {
             let host_fit = host_fit_opt.expect("invariant violated: wired unified has host_fit");
@@ -823,6 +893,8 @@ impl MemoryBudget {
         Ok(Self {
             device,
             host,
+            host_aperture_static,
+            host_aperture_live,
             unified_host_ram,
             unified_os_ram,
             wired_immediate_available,
@@ -1581,6 +1653,8 @@ impl MeshBudget {
         Some(MemoryBudget {
             device,
             host: self.host,
+            host_aperture_static: None,
+            host_aperture_live: None,
             unified_host_ram: (self.devices.len() == 1)
                 .then_some(self.unified_host_ram)
                 .flatten(),

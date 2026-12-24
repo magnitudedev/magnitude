@@ -1415,7 +1415,16 @@ impl Memory {
                     }
                     return Err(error);
                 }
-                Err(_) => {}
+                Err(error) => {
+                    tracing::warn!(
+                        heap = candidate.heap,
+                        memory_type = candidate.memory_type,
+                        required = least,
+                        room,
+                        error = %error,
+                        "vulkan pool_block passable heap allocation failed; falling back to next candidate"
+                    );
+                }
             }
         }
         let room = self.candidate_block_room(pool, &pool.last, &snap);
@@ -1753,7 +1762,17 @@ impl Memory {
                     }
                     return Err(error);
                 }
-                Err(_) => continue,
+                Err(error) => {
+                    tracing::warn!(
+                        heap = pool.heap,
+                        memory_type = pool.memory_type,
+                        required,
+                        room,
+                        error = %error,
+                        "vulkan granule_block passable heap allocation failed; falling back to next candidate"
+                    );
+                    continue;
+                }
             }
         }
 

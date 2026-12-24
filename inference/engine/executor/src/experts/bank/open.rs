@@ -568,6 +568,7 @@ impl ExpertBank {
             host_stores: host_stores_direct,
             host,
             host_backing_started: std::sync::atomic::AtomicBool::new(false),
+            shared_host_ranks: std::sync::atomic::AtomicUsize::new(1),
             slot_maps,
             layer_residents,
             watcher,
