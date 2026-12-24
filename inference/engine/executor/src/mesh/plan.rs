@@ -1039,7 +1039,10 @@ impl MeshShardPlan {
                             let has_latent_norm =
                                 routed.latent.as_ref().is_some_and(|l| l.norm.is_some());
                             if routed.expert_output_norm.is_some()
-                                || routed.shared.as_ref().is_some_and(|s| s.output_norm.is_some())
+                                || routed
+                                    .shared
+                                    .as_ref()
+                                    .is_some_and(|s| s.output_norm.is_some() || s.input_basis.is_some())
                                 || routed.input_basis.is_some()
                                 || has_latent_norm
                             {
@@ -1095,12 +1098,21 @@ impl MeshShardPlan {
         // per-layer `kv_heads` / `width` such as Gemma 4 SWA vs global layers,
         // and enforces `GroupedLowRank` output-group divisibility on every rank).
         let p = plan.ranks.len();
+        let custom_rht256_input_basis = decoder
+            .input_basis
+            .is_some_and(|basis| basis.static_rht_mode().is_none());
         let all_q_replicated = p == 1
             || plan.full_model_overlap_funded
             || plan
                 .ranks
                 .iter()
                 .all(|r| r.attention.q_heads == IndexRange::new(0, q_heads));
+        if custom_rht256_input_basis && !all_q_replicated && !attention_ops.is_empty() {
+            return Err(
+                "custom-seed Rht256 input_basis forbids TP K-sharding of AttentionOutput (use universal RHT256_FIXED_SEED or Wht256, or replicate attention)"
+                    .into(),
+            );
+        }
         for (key, attn) in attention_ops {
             if all_q_replicated {
                 for r in &mut plan.ranks {
@@ -1157,6 +1169,12 @@ impl MeshShardPlan {
                 .ranks
                 .iter()
                 .all(|r| r.ffn.resident == IndexRange::new(0, ffn_intermediate));
+        if custom_rht256_input_basis && !all_ffn_replicated && !dense_ffn_ops.is_empty() {
+            return Err(
+                "custom-seed Rht256 input_basis forbids TP K-sharding of DenseDown (use universal RHT256_FIXED_SEED or Wht256, or replicate dense FFN)"
+                    .into(),
+            );
+        }
         let dense_rank_weights: Vec<u64> = plan
             .ranks
             .iter()
@@ -1430,6 +1448,12 @@ impl MeshShardPlan {
                         if plan.is_single() || plan.full_model_overlap_funded {
                             return Err(
                                 "sharded recurrent placement is invalid for single-device or full-model-overlap plans"
+                                    .into(),
+                            );
+                        }
+                        if custom_rht256_input_basis {
+                            return Err(
+                                "custom-seed Rht256 input_basis forbids TP K-sharding of RecurrentOutput (use universal RHT256_FIXED_SEED or Wht256, or replicate recurrent mixers)"
                                     .into(),
                             );
                         }
@@ -3252,6 +3276,42 @@ mod tests {
         for r in 0..2 {
             assert!(!fs_plan.ranks[r].expert.as_ref().unwrap().is_sharded());
         }
+
+        // 3. Shared-only input_basis must also block FeatureSplit even when routed experts have no basis/norm.
+        let mut shared_basis_def = def.clone();
+        if let Operator::RoutedFfn(ref mut rffn) = shared_basis_def.decoder.blocks[0].sublayers[1].op {
+            rffn.input_basis = None;
+            rffn.expert_output_norm = None;
+            let shared = rffn.shared.as_mut().unwrap();
+            shared.output_norm = None;
+            shared.input_basis = Some(InputBasis::Wht256);
+        }
+        let shared_fs_plan = MeshShardPlan::from_definition(&shared_basis_def, &placement)
+            .expect("shared input_basis FeatureSplit fallback");
+        for r in 0..2 {
+            assert!(!shared_fs_plan.ranks[r].expert.as_ref().unwrap().is_sharded());
+        }
+
+        // 4. Custom-seed Rht256 decoder input_basis forbids TP Cols sharding, while universal
+        //    RHT256_FIXED_SEED and Wht256 remain allowed.
+        let mut custom_basis_def = def.clone();
+        custom_basis_def.decoder.input_basis = Some(InputBasis::Rht256 { seed: 0x1234 });
+        assert!(
+            MeshShardPlan::from_definition(&custom_basis_def, &placement).is_err(),
+            "custom-seed Rht256 must forbid TP K-sharding"
+        );
+
+        let mut fixed_basis_def = def.clone();
+        fixed_basis_def.decoder.input_basis = Some(InputBasis::Rht256 {
+            seed: magnitude_kernels::constants::RHT_FIXED_SEED as u64,
+        });
+        MeshShardPlan::from_definition(&fixed_basis_def, &placement)
+            .expect("universal fixed-seed Rht256 must allow TP sharding");
+
+        let mut wht_basis_def = def;
+        wht_basis_def.decoder.input_basis = Some(InputBasis::Wht256);
+        MeshShardPlan::from_definition(&wht_basis_def, &placement)
+            .expect("Wht256 must allow TP sharding");
     }
 
     #[test]

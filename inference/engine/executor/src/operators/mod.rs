@@ -1714,13 +1714,19 @@ pub(crate) fn mixer_slot(
             &scalable,
             activation,
         )?),
-        Mixer::StateSpace(operator) => {
-            Slot::StateSpace(state_space::binding(operator, hidden, lookup, scalable, activation)?)
-        }
+        Mixer::StateSpace(operator) => Slot::StateSpace(state_space::binding(
+            operator,
+            hidden,
+            input_basis,
+            lookup,
+            scalable,
+            activation,
+        )?),
         Mixer::ShortConv(operator) => Slot::ShortConv(short_conv::binding(
             operator,
             paired.mixer_output,
             hidden,
+            input_basis,
             lookup,
             &scalable,
             activation,

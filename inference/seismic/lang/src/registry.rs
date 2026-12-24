@@ -6289,7 +6289,7 @@ mod tests {
                     "gguf_elastic_2" => (2, 0),
                     "gguf_elastic_3" => (3, 0),
                     "gguf_elastic_4" => (4, 0),
-                    "gguf_elastic_6" => (4, 2),
+                    "gguf_elastic_6" => (2, 4),
                     "gguf_elastic_8" => (4, 4),
                     _ => unreachable!(),
                 };
@@ -6310,14 +6310,15 @@ mod tests {
                     PlaneRepackRecipe::BitRoutes(direct_bits(1, init_bytes)),
                 ));
                 if res_bits > 0 {
+                    let res_scale_byte = code_start + p * 32;
                     let res_bytes = 256 * res_bits / 8;
                     push(plane(
                         "trellis_residual",
-                        PlaneRepackRecipe::BitRoutes(direct_bits(135, res_bytes)),
+                        PlaneRepackRecipe::BitRoutes(direct_bits(res_scale_byte + 1, res_bytes)),
                     ));
                     push(plane(
                         "trellis_residual_scale",
-                        PlaneRepackRecipe::BitRoutes(direct_bits(134, 1)),
+                        PlaneRepackRecipe::BitRoutes(direct_bits(res_scale_byte, 1)),
                     ));
                 }
                 push(plane(

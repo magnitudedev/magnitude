@@ -758,7 +758,7 @@ pub(crate) mod tests {
             [-127i8; 16],
             [-128i8; 16],
             [0i8; 16],
-            std::array::from_fn(|i| (i as i8) * 15 - 110),
+            std::array::from_fn(|i| ((i as i32) * 15 - 110) as i8),
         ] {
             let expected: i16 = pattern.iter().map(|&c| i16::from(c)).sum();
             assert_eq!(neon::sum_16(&pattern), expected);

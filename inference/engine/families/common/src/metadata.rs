@@ -242,18 +242,21 @@ pub struct Metadata<'a> {
     prefix: String,
     accounted: RefCell<HashSet<String>>,
     ignored_prefixes: RefCell<Vec<String>>,
+    input_basis_consumed: RefCell<bool>,
 }
 
 impl<'a> Metadata<'a> {
     /// Begins reading `architecture.*` keys. Every read marks its key as
     /// accounted for; [`Self::finish`] rejects any `<architecture>.*` key
-    /// that was neither read nor explicitly ignored.
+    /// that was neither read nor explicitly ignored, as well as any
+    /// `magnitude.input_basis.*` key if [`Self::input_basis`] was not called.
     pub fn new(directory: &'a Directory, architecture: &str) -> Self {
         Self {
             directory,
             prefix: format!("{architecture}."),
             accounted: RefCell::new(HashSet::new()),
             ignored_prefixes: RefCell::new(Vec::new()),
+            input_basis_consumed: RefCell::new(false),
         }
     }
 
@@ -263,6 +266,7 @@ impl<'a> Metadata<'a> {
 
     /// Parse optional `magnitude.input_basis.*` metadata from this directory.
     pub fn input_basis(&self) -> Result<Option<InputBasisSpec>, FamilyError> {
+        *self.input_basis_consumed.borrow_mut() = true;
         parse_input_basis(self.directory)
     }
 
@@ -279,21 +283,28 @@ impl<'a> Metadata<'a> {
     }
 
     /// Verifies that every `<architecture>.*` key in the directory was either
-    /// read or explicitly ignored.
+    /// read or explicitly ignored, and rejects any unconsumed
+    /// `magnitude.input_basis.*` keys on families that did not read them.
     pub fn finish(self) -> Result<(), HeaderError> {
         let accounted = self.accounted.into_inner();
         let ignored_prefixes = self.ignored_prefixes.into_inner();
+        let input_basis_consumed = self.input_basis_consumed.into_inner();
         let unknown = self
             .directory
             .metadata
             .iter()
             .filter_map(|entry| {
-                let key = entry.name.strip_prefix(&self.prefix)?;
-                let covered = accounted.contains(key)
-                    || ignored_prefixes
-                        .iter()
-                        .any(|prefix| key.starts_with(prefix));
-                (!covered).then(|| entry.name.clone())
+                if let Some(key) = entry.name.strip_prefix(&self.prefix) {
+                    let covered = accounted.contains(key)
+                        || ignored_prefixes
+                            .iter()
+                            .any(|prefix| key.starts_with(prefix));
+                    return (!covered).then(|| entry.name.clone());
+                }
+                if !input_basis_consumed && entry.name.starts_with(INPUT_BASIS_PREFIX) {
+                    return Some(entry.name.clone());
+                }
+                None
             })
             .collect::<Vec<_>>();
         if unknown.is_empty() {
@@ -921,5 +932,34 @@ mod tests {
             ("magnitude.input_basis.seed", Value::Scalar(Scalar::String("bad".into()))),
         ]);
         assert!(parse_input_basis(&rht_bad_seed).is_err());
+    }
+
+    #[test]
+    fn metadata_finish_rejects_unconsumed_input_basis_keys() {
+        let dir = directory(&[
+            ("llama.block_count", Value::Scalar(Scalar::Unsigned(4))),
+            ("magnitude.input_basis.version", Value::Scalar(Scalar::Unsigned(1))),
+            ("magnitude.input_basis.kind", Value::Scalar(Scalar::String("rht256".into()))),
+        ]);
+
+        let m = Metadata::new(&dir, "llama");
+        assert_eq!(m.integer("block_count").unwrap(), 4);
+        match m.finish() {
+            Err(HeaderError::UnknownMetadata(keys)) => {
+                assert_eq!(
+                    keys,
+                    vec![
+                        "magnitude.input_basis.version".to_owned(),
+                        "magnitude.input_basis.kind".to_owned(),
+                    ]
+                );
+            }
+            other => panic!("expected UnknownMetadata for unconsumed input_basis, got {other:?}"),
+        }
+
+        let m = Metadata::new(&dir, "llama");
+        assert_eq!(m.integer("block_count").unwrap(), 4);
+        assert!(m.input_basis().unwrap().is_some());
+        m.finish().expect("consumed input_basis keys must pass finish()");
     }
 }

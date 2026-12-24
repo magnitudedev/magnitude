@@ -1141,11 +1141,10 @@ impl SumBase {
                     unrot_a = Some(normed.clone());
                     Ok(normed)
                 };
-                let product = if let Some((srht, (seg_entry, glu_entry))) = ctx
-                    .shared_rht
-                    .filter(|r| r.rht_up)
-                    .and_then(|r| r.gated_up.map(|g| (r, g)))
-                {
+                let product = if let Some(srht) = ctx.shared_rht.filter(|r| r.rht_up) {
+                    let (seg_entry, glu_entry) = srht
+                        .gated_up
+                        .ok_or("shared_rht rht_up requires gated expansion")?;
                     let can_reuse_rot = form.input_basis
                         && form.shortcut_norm.is_none()
                         && matches!(

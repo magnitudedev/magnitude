@@ -1108,7 +1108,7 @@ impl EntryTuning for RoutedGatedTilesTuning {
         let limit = crate::operators::glu_limit_word(self.0.binding.shape.experts_expansion.limit);
         Ok([
             self.0.statics(inputs)?,
-            vec![("LB", limit), ("RHT", 0)],
+            vec![("LB", limit), ("RHT", u64::from(self.0.binding.shape.input_basis))],
         ]
         .concat())
     }

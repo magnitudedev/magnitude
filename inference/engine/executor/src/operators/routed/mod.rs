@@ -1061,12 +1061,18 @@ pub(super) fn binding(
             })
         });
     if shared_input_basis.is_some() {
-        if let Some((Some(g), u, _)) = shared {
-            if g.is_trellis() != u.is_trellis() {
+        match shared {
+            Some((Some(g), u, _)) if g.is_trellis() != u.is_trellis() => {
                 return Err(PlanError::Unsupported(
                     "mixed trellis and non-trellis shared expert gate/up with input basis",
                 ));
             }
+            Some((None, u, _)) if u.is_trellis() => {
+                return Err(PlanError::Unsupported(
+                    "plain shared expert up projection with trellis weight and input basis",
+                ));
+            }
+            _ => {}
         }
     }
     let tail = super::tail(output, &lookup)?;

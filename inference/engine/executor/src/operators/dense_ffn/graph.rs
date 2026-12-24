@@ -251,9 +251,10 @@ pub(crate) fn dense<'a, G: GraphDraft + 'a>(
     };
     let out_rows = GraphConstant::row_identity(graph, rows, rows_class)?;
     let activation = scalar(&numbers.activation, "a dense activation code")?;
-    let product = if let Some((rht_cfg, (seg_entry, glu_entry))) =
-        kernels.rht.filter(|r| r.rht_up).and_then(|r| r.gated_up.map(|g| (r, g)))
-    {
+    let product = if let Some(rht_cfg) = kernels.rht.filter(|r| r.rht_up) {
+        let (seg_entry, glu_entry) = rht_cfg
+            .gated_up
+            .ok_or("dense_ffn rht_up requires gated expansion")?;
         let pre_norm = rht_cfg
             .pre_norm
             .ok_or("dense_ffn rht_up missing pre_norm entry")?;

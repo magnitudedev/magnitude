@@ -5924,6 +5924,122 @@ fn expert_owned_routed_kernels_separate_global_and_local_experts() {
     assert!(!down.bindings().contains(",E="));
 }
 
+#[test]
+fn routed_gated_tiles_tuning_emits_rht_static_from_input_basis() {
+    use crate::planning::fixtures::{RoutedShape as FixtureRoutedShape, routed_fixture_definition};
+    use crate::{Expansion, GeneralRoutedBinding, GeneralRoutedScales, GeneralRoutedShape};
+    use super::general_routed::{
+        RoutedExpertTilesTuning, RoutedGatedTilesTuning, RoutedUpTilesTuning,
+    };
+
+    const GLOBAL_EXPERTS: u64 = 16;
+    const LOCAL_EXPERTS: u64 = 8;
+    const SELECTED: u64 = 2;
+    const HIDDEN: u64 = 256;
+    const FEATURES: u64 = 256;
+
+    let definition = routed_fixture_definition(FixtureRoutedShape {
+        layers: 1,
+        experts: GLOBAL_EXPERTS,
+        selected: SELECTED,
+        hidden: HIDDEN,
+        intermediate: FEATURES,
+    });
+    let manifest = fixture_manifest(&definition);
+    let load = ModelLoadPlan::derive(
+        &manifest,
+        &definition,
+        ComponentSelection {
+            head: false,
+            vision: false,
+        },
+        crate::resident_layout(crate::ExecutionPath::Native, BackendName::Cuda),
+        crate::PlannedMethod::Plain,
+        crate::planning::fixtures::LIMITS,
+    )
+    .unwrap();
+    let inputs = ModelInputs {
+        definition: &definition,
+        limits: LIMITS,
+        load: &load,
+    };
+    let scopes = vec![WeightScope::TargetSublayer(
+        magnitude_family_contracts::SublayerIndex {
+            block: 0,
+            sublayer: 1,
+        },
+    )];
+    let bf16 = Element::bf16();
+    let stat_rht = |statics: &[(&str, u64)]| {
+        statics.iter().find(|(name, _)| *name == "RHT").map(|(_, value)| *value)
+    };
+
+    let make_binding = |input_basis: bool| GeneralRoutedBinding {
+        shape: GeneralRoutedShape {
+            hidden: HIDDEN,
+            experts: GLOBAL_EXPERTS,
+            local_experts: LOCAL_EXPERTS,
+            selected: SELECTED,
+            intermediate: FEATURES,
+            expert_hidden: HIDDEN,
+            latent: false,
+            experts_expansion: Expansion {
+                gated: true,
+                activation: 0,
+                limit: None,
+            },
+            shared: None,
+            shared_gate: false,
+            score: 0,
+            normalization: 1,
+            normalization_epsilon: 0,
+            scale: 1.0_f32.to_bits(),
+            bias: false,
+            media_bias: false,
+            expert_scale: false,
+            router_norm: false,
+            latent_norm_epsilon: None,
+            shortcut_norm_epsilon: None,
+            shared_output_norm_epsilon: None,
+            expert_output_norm_epsilon: None,
+            input_basis,
+        },
+        norm: bf16,
+        plain_input: false,
+        router_norm: bf16,
+        router: bf16,
+        expert_gate: Some(bf16),
+        expert_up: bf16,
+        expert_down: bf16,
+        latent: None,
+        latent_norm: None,
+        shortcut_norm: None,
+        shared: None,
+        shared_input_basis: None,
+        shared_output_norm: None,
+        expert_output_norm: None,
+        tail: crate::SublayerTail::Residual,
+        activation: bf16,
+        scales: GeneralRoutedScales::default(),
+    };
+
+    let plain_tiles = RoutedExpertTilesTuning {
+        binding: make_binding(false),
+        scopes: scopes.clone(),
+        chunk_div: 1,
+    };
+    assert_eq!(stat_rht(&RoutedGatedTilesTuning(plain_tiles.clone()).statics(&inputs).unwrap()), Some(0));
+    assert_eq!(stat_rht(&RoutedUpTilesTuning(plain_tiles).statics(&inputs).unwrap()), Some(0));
+
+    let rht_tiles = RoutedExpertTilesTuning {
+        binding: make_binding(true),
+        scopes,
+        chunk_div: 1,
+    };
+    assert_eq!(stat_rht(&RoutedGatedTilesTuning(rht_tiles.clone()).statics(&inputs).unwrap()), Some(1));
+    assert_eq!(stat_rht(&RoutedUpTilesTuning(rht_tiles).statics(&inputs).unwrap()), Some(1));
+}
+
 /// Regression for Wave-1 budget starvation vs Wave-2 `recount()` starvation:
 /// 1. Wave 1 keeps its full `settings.budget` even when provisional `follows`
 ///    dependants exist (`!tuner.provisional.is_empty()`), so slow-compiling

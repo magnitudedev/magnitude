@@ -1209,15 +1209,30 @@ mod tests {
             .position(|launch| launch.kernel == "dense_output_gemm")
             .expect("the large-band GEMM");
         let activation = registry::representation("bf16").expect("bf16");
+        let on_device = native.at_device(&crate::device::BackendFloor(BackendName::Cuda));
         for info in registry::representations() {
-            let bound = native
+            let bound = on_device
                 .at_elements(&crate::entry::ElementBindings::new().bind("A", activation).bind("DW", info.id))
                 .expect("the weight forms");
             let bytes = bound.launches[gemm]
                 .shared_bytes
-                .evaluate(&|_: &str| None, &|name: &str| (name == "BLOCKS").then_some(2))
+                .evaluate(&|dim: &str| (dim == "H").then_some(256), &|name: &str| match name {
+                    "BLOCKS" => Some(2),
+                    "INT8" => Some(1),
+                    _ => None,
+                })
                 .expect("the layout evaluates");
-            assert_eq!(bytes, u64::from(main::cuda_int8_shared_of(info)), "{}", info.name);
+            let expected = match info.kind {
+                registry::RepresentationKind::Dense(dtype) => {
+                    if dtype.bytes() < 4 {
+                        2 * (64 * 128 + 128 * 128)
+                    } else {
+                        2 * 128 * 144
+                    }
+                }
+                _ => u64::from(main::cuda_int8_shared_of(info)),
+            };
+            assert_eq!(bytes, expected, "{}", info.name);
         }
     }
 

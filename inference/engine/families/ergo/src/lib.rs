@@ -22,7 +22,7 @@ use magnitude_artifacts::{
     gguf::{Directory, Value},
 };
 use magnitude_family_common::{
-    INPUT_BASIS_BLOCK_SIZE, InputBasisSpec, Metadata, Tensors, binders, parse_input_basis, rotary,
+    INPUT_BASIS_BLOCK_SIZE, InputBasisSpec, Metadata, Tensors, binders, rotary,
 };
 use magnitude_family_contracts::{
     ActivationDType, ActivationFunction, Attention, AttentionGate, AttentionSinks, Block, Decoder,
@@ -516,9 +516,9 @@ pub fn inspect_components(
         return Err(FamilyError::mismatch("Ergo has no vision projector"));
     }
     reject_duplicate_tensor_names(directory)?;
-    let input_basis = parse_input_basis(directory)?;
 
     let m = Metadata::new(directory, ARCHITECTURE);
+    let input_basis = m.input_basis()?;
     let block_count = m.bounded_block_count("block_count")?;
     let context_limit = m.integer("context_length")?;
     let hidden = m.integer("embedding_length")?;

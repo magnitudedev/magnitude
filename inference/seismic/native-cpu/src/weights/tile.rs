@@ -164,7 +164,43 @@ impl<const W: usize> Integers<W> for Sums<W> {
     #[cfg(target_arch = "x86_64")]
     #[inline(always)]
     unsafe fn x86<C: Codes, K: Coefficients, V: Vectors, S: Source, const R: usize>(source: S, side: &Side, x: &Q8Tile<R>, packets: usize) -> Self {
-        unsafe { x86::units::<C, K, V, S, W, R>(source, side, x, packets) }
+        unsafe { x86::units::<C, K, V, S, Self, W, R>(source, side, x, packets) }
+    }
+}
+
+/// Exact integer unit dots per activation row, unit, and weight row, used when
+/// combining two code streams (e.g. residual Trellis base + residual) per packet
+/// in the exact single-row FMA order.
+struct RawUnitDots<const W: usize> {
+    dots: [[[i32; 8]; UNITS]; W],
+}
+
+impl<const W: usize> Integers<W> for RawUnitDots<W> {
+    const ZERO: Self = Self { dots: [[[0; 8]; UNITS]; W] };
+
+    #[inline(always)]
+    fn add<K: Coefficients, const R: usize>(&mut self, u: usize, a: usize, sums: [i32; 8], _side: &Side, _x: &Q8Tile<R>) {
+        self.dots[a][u] = sums;
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    unsafe fn add_neon_quad<K: Coefficients, const R: usize>(
+        &mut self,
+        u: usize,
+        a: usize,
+        quad: usize,
+        sums: std::arch::aarch64::int32x4_t,
+        _side: &Side,
+        _x: &Q8Tile<R>,
+    ) {
+        unsafe { std::arch::aarch64::vst1q_s32(self.dots[a][u][4 * quad..].as_mut_ptr(), sums) };
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    unsafe fn x86<C: Codes, K: Coefficients, V: Vectors, S: Source, const R: usize>(source: S, side: &Side, x: &Q8Tile<R>, packets: usize) -> Self {
+        unsafe { x86::units::<C, K, V, S, Self, W, R>(source, side, x, packets) }
     }
 }
 
@@ -936,20 +972,49 @@ pub(super) unsafe fn tile<C: Codes, K: Coefficients, const STORAGE: usize, V: Ve
             } else {
                 unsafe { convert::<C, STORAGE, V>(&rows, b, packets, tiled, least, &mut panel) };
             }
-            for s in 0..strips {
-                strip!(Decoded(&panel), s, b, packets);
-            }
             if const { C::TRELLIS_RESIDUAL_BITS > 0 } {
+                let mut rel = [0.0f32; 8];
                 for r in 0..8 {
                     let s_ptr = At::group(&rows[r], b * (Q8_BLOCK / STORAGE))
                         .field(RowPlaneRole::Supers, 1, 8)
                         .0;
-                    let rel = unsafe { scales::Ue4m3::read(s_ptr) * 0.0625f32 };
-                    for u in 0..(packets * PACKET / K::UNIT) {
-                        side.scales[u][r] *= rel;
+                    rel[r] = unsafe { scales::Ue4m3::read(s_ptr) * 0.0625f32 };
+                }
+                let mut res_panel = Panel([[0; 32]; STEPS]);
+                unsafe { convert_trellis_residual::<C, STORAGE>(&rows, b, packets, least, &mut res_panel) };
+                for s in 0..strips {
+                    let (x, width) = (&x[s * blocks + b], (m - R * s).min(R));
+                    let out = &mut out[R * s * n + group..];
+                    macro_rules! wide_res {
+                        ($w:literal) => {
+                            if const { $w <= R } {
+                                unsafe {
+                                    strip_trellis_residual::<C, K, V, $w, R>(
+                                        Decoded(&panel),
+                                        Decoded(&res_panel),
+                                        &side,
+                                        &rel,
+                                        x,
+                                        packets,
+                                        width,
+                                        live,
+                                        n,
+                                        out,
+                                    )
+                                }
+                            } else {
+                                unreachable!("a strip is at most {R} rows wide")
+                            }
+                        };
+                    }
+                    match width {
+                        1 => wide_res!(1),
+                        2 => wide_res!(2),
+                        3 | 4 => wide_res!(4),
+                        _ => wide_res!(8),
                     }
                 }
-                unsafe { convert_trellis_residual::<C, STORAGE>(&rows, b, packets, least, &mut panel) };
+            } else {
                 for s in 0..strips {
                     strip!(Decoded(&panel), s, b, packets);
                 }
@@ -1113,6 +1178,43 @@ unsafe fn strip<C: Codes, K: Coefficients, V: Vectors, S: Source, const W: usize
     }
 }
 
+/// One strip of `width` (at most `W`) activation rows against both the base
+/// trellis codes and residual trellis codes of a block, fusing `hi` and `lo`
+/// per packet in the exact `Direct::reference` FMA order.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn strip_trellis_residual<C: Codes, K: Coefficients, V: Vectors, const W: usize, const R: usize>(
+    hi_source: Decoded<'_>,
+    lo_source: Decoded<'_>,
+    side: &Side,
+    rel: &[f32; 8],
+    x: &Q8Tile<R>,
+    packets: usize,
+    width: usize,
+    live: usize,
+    n: usize,
+    out: &mut [f32],
+) {
+    let hi = unsafe { integers_into::<C, K, V, _, RawUnitDots<W>, W, R>(hi_source, side, x, packets) };
+    let lo = unsafe { integers_into::<C, K, V, _, RawUnitDots<W>, W, R>(lo_source, side, x, packets) };
+    let units_per_packet = PACKET / K::UNIT;
+    for a in 0..width {
+        for r in 0..live {
+            let mut sum = 0.0f32;
+            for local in 0..packets {
+                let d = x.d[a][local];
+                for h in 0..units_per_packet {
+                    let u = local * units_per_packet + h;
+                    let scale = side.scales[u][r];
+                    let term = (scale * rel[r]).mul_add(lo.dots[a][u][r] as f32, scale * hi.dots[a][u][r] as f32);
+                    sum = d.mul_add(term, sum);
+                }
+            }
+            out[a * n + r] += sum;
+        }
+    }
+}
+
 /// The integer core: the coefficient component's exact integers
 /// (`Coefficients::Units`) of the first `packets` packets of the source
 /// against the strip.
@@ -1123,18 +1225,28 @@ unsafe fn integers<C: Codes, K: Coefficients, V: Vectors, S: Source, const W: us
     x: &Q8Tile<R>,
     packets: usize,
 ) -> K::Units<W> {
+    unsafe { integers_into::<C, K, V, S, K::Units<W>, W, R>(source, side, x, packets) }
+}
+
+#[inline(always)]
+unsafe fn integers_into<C: Codes, K: Coefficients, V: Vectors, S: Source, U: Integers<W>, const W: usize, const R: usize>(
+    source: S,
+    side: &Side,
+    x: &Q8Tile<R>,
+    packets: usize,
+) -> U {
     #[cfg(target_arch = "x86_64")]
     if V::QUANTIZED_DOTS >= 1 {
-        return unsafe { <K::Units<W> as Integers<W>>::x86::<C, K, V, S, R>(source, side, x, packets) };
+        return unsafe { U::x86::<C, K, V, S, R>(source, side, x, packets) };
     }
-    let mut out = <K::Units<W> as Integers<W>>::ZERO;
+    let mut out = U::ZERO;
     let (count, steps) = (packets * PACKET / K::UNIT, K::UNIT / 4);
     #[cfg(target_arch = "aarch64")]
     if V::QUANTIZED_DOTS >= 1 {
         if V::I8MM && W >= 2 {
-            unsafe { core_mmla::<K, S, W, R>(source, side, x, count, steps, &mut out) };
+            unsafe { core_mmla::<K, S, U, W, R>(source, side, x, count, steps, &mut out) };
         } else {
-            unsafe { core_neon::<K, S, W, R>(source, side, x, count, steps, &mut out) };
+            unsafe { core_neon::<K, S, U, W, R>(source, side, x, count, steps, &mut out) };
         }
         return out;
     }
@@ -1163,13 +1275,13 @@ unsafe fn integers<C: Codes, K: Coefficients, V: Vectors, S: Source, const W: us
 /// widened by each row's integer.
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
-unsafe fn core_neon<K: Coefficients, S: Source, const W: usize, const R: usize>(
+unsafe fn core_neon<K: Coefficients, S: Source, U: Integers<W>, const W: usize, const R: usize>(
     source: S,
     side: &Side,
     x: &Q8Tile<R>,
     count: usize,
     steps: usize,
-    out: &mut K::Units<W>,
+    out: &mut U,
 ) {
     use std::arch::aarch64::*;
     unsafe {
@@ -1239,13 +1351,13 @@ unsafe fn core_neon<K: Coefficients, S: Source, const W: usize, const R: usize>(
 /// [`core_neon`]'s.
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
-unsafe fn core_mmla<K: Coefficients, S: Source, const W: usize, const R: usize>(
+unsafe fn core_mmla<K: Coefficients, S: Source, U: Integers<W>, const W: usize, const R: usize>(
     source: S,
     side: &Side,
     x: &Q8Tile<R>,
     count: usize,
     steps: usize,
-    out: &mut K::Units<W>,
+    out: &mut U,
 ) {
     use std::arch::aarch64::*;
     // Instantiated for every strip width, called for the even ones.

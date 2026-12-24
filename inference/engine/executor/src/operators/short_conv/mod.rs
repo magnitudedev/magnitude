@@ -176,6 +176,7 @@ pub(super) fn binding(
     conv: &ShortConv,
     output: &OutputForm,
     hidden: u64,
+    input_basis: Option<magnitude_family_contracts::InputBasis>,
     lookup: impl Fn(magnitude_family_contracts::WeightKind) -> Result<Element, PlanError>,
     scalable: impl Fn(
         magnitude_family_contracts::WeightKind,
@@ -184,13 +185,27 @@ pub(super) fn binding(
 ) -> Result<ShortConvBinding, PlanError> {
     use magnitude_family_contracts::WeightKind;
     let projection = |kind| scalable(kind).map(|weight| weight.element);
+    let input_gate = projection(WeightKind::ShortConvInputGate)?;
+    let output_gate = projection(WeightKind::ShortConvOutputGate)?;
+    let value = projection(WeightKind::ShortConvValue)?;
+    let output_el = projection(WeightKind::RecurrentOutput)?;
+    if input_basis.is_some()
+        && (input_gate.is_trellis()
+            || output_gate.is_trellis()
+            || value.is_trellis()
+            || output_el.is_trellis())
+    {
+        return Err(PlanError::Unsupported(
+            "short-convolution trellis projection with input basis",
+        ));
+    }
     Ok(ShortConvBinding {
         shape: ShortConvShape::of(hidden, conv)?,
         norm: lookup(WeightKind::InputNorm)?,
-        input_gate: projection(WeightKind::ShortConvInputGate)?,
-        output_gate: projection(WeightKind::ShortConvOutputGate)?,
-        value: projection(WeightKind::ShortConvValue)?,
-        output: projection(WeightKind::RecurrentOutput)?,
+        input_gate,
+        output_gate,
+        value,
+        output: output_el,
         activation,
         tail: super::tail(output, &lookup)?,
     })

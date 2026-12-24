@@ -25,6 +25,7 @@ from magnitude_references.model import (
     rms_norm,
     route_top_k,
     sigmoid,
+    softplus,
     visibility,
 )
 
@@ -34,8 +35,8 @@ ROUTE_EPS = 1e-20
 def residual_gate(branch: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     """ErgoResidualGate in float32: `sigmoid(w) * branch + sqrt(1 + sigmoid(w)) * exp(-0.5 * softplus(w)) * residual`."""
     w = weight.to(F32)
-    branch_gate = torch.sigmoid(w)
-    residual_gate_coeff = torch.sqrt(1.0 + branch_gate) * torch.exp(-0.5 * torch.nn.functional.softplus(w))
+    branch_gate = sigmoid(w)
+    residual_gate_coeff = torch.sqrt(1.0 + branch_gate) * torch.exp(-0.5 * softplus(w))
     return branch_gate * branch + residual_gate_coeff * residual
 
 

@@ -242,3 +242,49 @@ def test_elastic_weights_apply_scales_row_scales_and_rht256_inverse(tmp_path: Pa
         ref_e1 = torch.matmul(ref_e1, _hadamard_256("cpu")) * _rht256_signs("cpu")
         assert torch.equal(got_e1, ref_e1)
         assert weights.unread() == []
+
+
+def test_token_embd_elastic_not_unrotated_and_suffixed_non_elastic_unrotated(tmp_path: Path) -> None:
+    """Elastic token_embd.weight stays unrotated; non-Elastic .rht256/.wht256.weight tensors are unrotated."""
+    import struct
+    import torch
+    from magnitude_references.gguf import ELASTIC_SPECS, ElasticType
+    from magnitude_references.model import Weights, _hadamard_256, _rht256_signs
+
+    vec_dir = Path(__file__).resolve().parents[3] / "engine" / "kernels" / "tests" / "support" / "gguf_vectors"
+    raw = (vec_dir / "EQ6.bin").read_bytes()
+    (n_blocks,) = struct.unpack_from("<I", raw, 0)
+    _, _, block_elems, block_bytes = ELASTIC_SPECS[ElasticType.EQ6]
+    blocks = np.frombuffer(raw[4 : 4 + n_blocks * block_bytes], dtype=np.uint8).reshape(n_blocks, block_bytes)
+    expected_raw = np.frombuffer(raw[4 + n_blocks * block_bytes :], dtype="<f4").reshape(n_blocks, block_elems)
+
+    rows = 4
+    w_blocks = blocks[:rows].reshape(-1)
+    dense_rht = np.linspace(-1.0, 1.0, rows * 256, dtype=np.float32).reshape(rows, 256)
+    dense_wht = np.linspace(1.0, -1.0, rows * 256, dtype=np.float32).reshape(rows, 256)
+
+    path = tmp_path / "mixed_basis.gguf"
+    meta = {
+        "general.architecture": Value(GGUFValueType.STRING, "qwen4exp"),
+        "magnitude.input_basis.version": Value(GGUFValueType.UINT32, 1),
+        "magnitude.input_basis.kind": Value(GGUFValueType.STRING, "rht256"),
+    }
+    writer = Writer(path, meta)
+    writer.declare("token_embd.weight", (256, rows), ElasticType.EQ6)
+    writer.declare("blk.0.ffn_up_exps.rht256.weight", (256, rows), GGMLQuantizationType.F32)
+    writer.declare("blk.0.ffn_down_exps.wht256.weight", (256, rows), GGMLQuantizationType.F32)
+    writer.begin()
+    writer.write("token_embd.weight", w_blocks)
+    writer.write("blk.0.ffn_up_exps.rht256.weight", dense_rht)
+    writer.write("blk.0.ffn_down_exps.wht256.weight", dense_wht)
+    writer.close()
+
+    weights = Weights(Package.local(path), torch.device("cpu"), cache=True)
+    # Elastic token_embd.weight must NOT be inverse-rotated (matches Rust embedding_rows).
+    assert torch.equal(weights("token_embd.weight"), torch.from_numpy(expected_raw[:rows].copy()))
+    # Non-Elastic .rht256.weight and .wht256.weight MUST be inverse-rotated.
+    ref_rht = torch.matmul(torch.from_numpy(dense_rht.copy()), _hadamard_256("cpu")) * _rht256_signs("cpu")
+    ref_wht = torch.matmul(torch.from_numpy(dense_wht.copy()), _hadamard_256("cpu"))
+    assert torch.equal(weights("blk.0.ffn_up_exps.rht256.weight"), ref_rht)
+    assert torch.equal(weights("blk.0.ffn_down_exps.wht256.weight"), ref_wht)
+    assert weights.unread() == []

@@ -1228,6 +1228,43 @@ pub(super) fn binding(
         .transpose()?;
     let output_element = projection(WeightKind::AttentionOutput)?;
     let query_seg = low_rank_query.map_or(query, |lr| lr.down);
+    let grouped = grouped_output(attention)
+        .map(|shape| {
+            Ok::<_, PlanError>(GroupedOutputBinding {
+                shape,
+                element: projection(WeightKind::AttentionOutputGrouped)?,
+            })
+        })
+        .transpose()?;
+    if input_basis.is_some() {
+        let unrotated_mla_or_indexer_trellis = (low_rank_query.is_some() && query.is_trellis())
+            || absorbed.is_some_and(|a| a.element.is_trellis())
+            || grouped.is_some_and(|g| g.element.is_trellis())
+            || selection.is_some_and(|sel| {
+                sel.indexer.head_weights.is_some_and(|e| e.is_trellis())
+                    || (!matches!(sel.indexer.input, IndexerInput::Hidden)
+                        && sel.indexer.query.is_trellis())
+            })
+            || match picked {
+                Some(PickedBinding::Own(p)) => {
+                    p.projection.is_trellis()
+                        || p.gate.is_some_and(|e| e.is_trellis())
+                        || p.key.is_trellis()
+                        || p.indexer.query.is_trellis()
+                        || p.indexer.head_weights.is_some_and(|e| e.is_trellis())
+                }
+                Some(PickedBinding::Reindex { indexer, .. }) => {
+                    indexer.query.is_trellis()
+                        || indexer.head_weights.is_some_and(|e| e.is_trellis())
+                }
+                Some(PickedBinding::Reused) | None => false,
+            };
+        if unrotated_mla_or_indexer_trellis {
+            return Err(PlanError::Unsupported(
+                "MLA low-rank, absorbed, grouped, or unrotated indexer/pooled trellis projection with input basis",
+            ));
+        }
+    }
     let any_trellis = query_seg.is_trellis()
         || gate.separate().is_some_and(|e| e.is_trellis())
         || key_value.key().is_some_and(|e| e.is_trellis())
@@ -1289,14 +1326,7 @@ pub(super) fn binding(
         history,
         tail: tail(output, &lookup)?,
         selection,
-        grouped: grouped_output(attention)
-            .map(|shape| {
-                Ok::<_, PlanError>(GroupedOutputBinding {
-                    shape,
-                    element: projection(WeightKind::AttentionOutputGrouped)?,
-                })
-            })
-            .transpose()?,
+        grouped,
         picked,
         plain_input,
         input_basis,

@@ -215,6 +215,7 @@ fn attention_project_classifies_each_weight_by_its_own_representation() {
             ("value_bound", "f32"),
             ("indexer_query_bound", "f32"),
             ("indexer_key_bound", "f32"),
+            ("rht", "discrete"),
         ]
     );
     assert_eq!(coded(&analysis, "query_weight"), Q4K_CODES);
@@ -259,6 +260,7 @@ fn dense_output_has_one_packed_weight_and_a_discrete_row_table() {
         kinds(&analysis),
         [
             ("residual", "f32"),
+            ("inject", "f32"),
             ("product", "bf16"),
             ("down_weight", "packed"),
             ("out_rows", "discrete"),
@@ -447,6 +449,10 @@ fn routed_expert_weights_are_packed_and_routes_are_discrete() {
             ("shared_up", "f32"),
             ("gate_scale", "f32"),
             ("up_scale", "f32"),
+            ("shared_gate_scale", "f32"),
+            ("shared_up_scale", "f32"),
+            ("rht", "discrete"),
+            ("srht", "discrete"),
         ]
     );
     assert_eq!(coded(&analysis, "expert_gate"), Q4K_CODES);

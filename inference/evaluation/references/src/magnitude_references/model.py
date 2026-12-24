@@ -265,8 +265,13 @@ class Weights:
     def scaled(self, name: str, value: torch.Tensor, rows: torch.Tensor | None = None,
                expert: int | None = None) -> torch.Tensor:
         """Stored values of `name` (only its `rows`, or only its `expert`'s matrix, when given) times their
-        companion scale (and inverse input-basis rotation for Elastic tensors)."""
+        companion scale (and inverse input-basis rotation for Elastic or explicitly rotated tensors)."""
         info = self.package.info(name)
+        explicit_basis = (
+            "rht256" if name.endswith(".rht256.weight")
+            else "wht256" if name.endswith(".wht256.weight")
+            else None
+        )
         if is_elastic(info.type):
             if (scale := self.global_scale(name)) is not None:
                 if expert is not None:
@@ -282,19 +287,23 @@ class Weights:
                 else:
                     rs = row_scale
                 value = value * rs.unsqueeze(-1)
-            return _inverse_input_basis(value, self.input_basis)
+            if name == "token_embd.weight":
+                return value
+            return _inverse_input_basis(value, explicit_basis or self.input_basis)
         if (scale := self.global_scale(name)) is not None:
-            return value * (scale if expert is None else scale[expert])
-        if info.type != GGMLQuantizationType.F8_E4M3:
-            return value
-        if rows is not None:
-            index = rows.cpu().numpy()
-        elif expert is not None:
-            index = np.arange(expert * info.shape[1], (expert + 1) * info.shape[1])
-        else:
-            index = np.arange(int(np.prod(info.shape[1:], dtype=np.int64)))
-        factors = self.tile_scale(name, index)  # [rows, grid cols], each over its tile of columns
-        return (value.reshape(*factors.shape, -1) * factors[..., None]).view_as(value)
+            value = value * (scale if expert is None else scale[expert])
+        elif info.type == GGMLQuantizationType.F8_E4M3:
+            if rows is not None:
+                index = rows.cpu().numpy()
+            elif expert is not None:
+                index = np.arange(expert * info.shape[1], (expert + 1) * info.shape[1])
+            else:
+                index = np.arange(int(np.prod(info.shape[1:], dtype=np.int64)))
+            factors = self.tile_scale(name, index)  # [rows, grid cols], each over its tile of columns
+            value = (value.reshape(*factors.shape, -1) * factors[..., None]).view_as(value)
+        if explicit_basis is not None:
+            return _inverse_input_basis(value, explicit_basis)
+        return value
 
     def tile_scale(self, name: str, rows: np.ndarray) -> torch.Tensor:
         """The tile factors of F8_E4M3 `name`'s GGUF `rows` (rows of its matrix, or of a stack's matrices one after
