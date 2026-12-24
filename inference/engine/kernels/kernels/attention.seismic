@@ -1113,14 +1113,14 @@ native attention_prefill for cuda from "cuda/attention_prefill.cu":
     scratch partials bytes (PARTITIONS * M * KV * G * (2 * P + S) * 4)
     scratch statistics bytes (PARTITIONS * M * KV * G * 8)
     scratch counts bytes (ceil_div(M, WARPS * 16 / G) * 4)
-    scratch worklist bytes (ceil_div(M, (WARPS * 16 / G)) * ((WARPS * 16 / G) * (ceil_div(32 * B * BR, (32 - 16 * min(1, (2 * P + S) / 257))) + R + 1) * 8 + 4) + M * (R + 1) * 4) when B > 0
+    scratch worklist bytes (ceil_div(M, (WARPS * 16 / G)) * (min((WARPS * 16 / G) * (ceil_div(32 * B * BR, (32 - 16 * min(1, (2 * P + S) / 257))) + R + 1), R * ceil_div(T, (32 - 16 * min(1, (2 * P + S) / 257))) + ceil_div(M, (32 - 16 * min(1, (2 * P + S) / 257)))) * (36 - 16 * min(1, (2 * P + S) / 257)) + 4) + M * (R + 1) * 4) when B > 0
     launch attention_prefill_prepare:
         threadgroups (ceil_div(M * KV * (G + 1), 8), 1, 1)
         threads_per_threadgroup (256, 1, 1)
     launch attention_prefill_list when B > 0:
         threadgroups (ceil_div(M, (WARPS * 16 / G)), 1, 1)
         threads_per_threadgroup (256, 1, 1)
-        shared_bytes ((R + 1) * 8 + 9 * 4)
+        shared_bytes ((R + 1) * 8 + 8 * 4)
     launch attention_prefill_attend when M > VERIFY_ROWS or B > 0:
         threadgroups (ceil_div(M, WARPS * 16 / G), KV, PARTITIONS)
         threads_per_threadgroup (COLUMNS * WARPS * 32, 1, 1)
@@ -1963,7 +1963,7 @@ native attention_prefill_k8v4 for cuda from "cuda/attention_prefill_k8v4.cu":
     scratch partials bytes (max(1, ceil_div(SPLIT_GROUPS, ceil_div(M, WARPS * 16 / G) * KV)) * M * KV * G * (2 * P + S) * 4)
     scratch statistics bytes (max(1, ceil_div(SPLIT_GROUPS, ceil_div(M, WARPS * 16 / G) * KV)) * M * KV * G * 8)
     scratch counts bytes (ceil_div(M, WARPS * 16 / G) * 4)
-    scratch worklist bytes (ceil_div(M, (WARPS * 16 / G)) * ((WARPS * 16 / G) * (ceil_div(32 * B * BR, (32 - 16 * min(1, (2 * P + S) / 257))) + R + 1) * 8 + 4) + M * (R + 1) * 4) when B > 0
+    scratch worklist bytes (ceil_div(M, (WARPS * 16 / G)) * (min((WARPS * 16 / G) * (ceil_div(32 * B * BR, (32 - 16 * min(1, (2 * P + S) / 257))) + R + 1), R * ceil_div(T, (32 - 16 * min(1, (2 * P + S) / 257))) + ceil_div(M, (32 - 16 * min(1, (2 * P + S) / 257)))) * (36 - 16 * min(1, (2 * P + S) / 257)) + 4) + M * (R + 1) * 4) when B > 0
     scratch history_valid bytes (HT * 8 * 4) when HISTORY_STAGE == 1
     scratch history_keys bytes (HT * 256 * KV * (2 * P + S) * 2) when HISTORY_STAGE == 1
     scratch history_values bytes (HT * 256 * KV * (2 * P + S) * 2) when HISTORY_STAGE == 1
@@ -1980,7 +1980,7 @@ native attention_prefill_k8v4 for cuda from "cuda/attention_prefill_k8v4.cu":
     launch attention_prefill_k8v4_list when B > 0:
         threadgroups (ceil_div(M, (WARPS * 16 / G)), 1, 1)
         threads_per_threadgroup (256, 1, 1)
-        shared_bytes ((R + 1) * 8 + 9 * 4)
+        shared_bytes ((R + 1) * 8 + 8 * 4)
     launch attention_prefill_k8v4_attend:
         threadgroups (ceil_div(M, WARPS * 16 / G), KV, max(1, ceil_div(SPLIT_GROUPS, ceil_div(M, WARPS * 16 / G) * KV)))
         threads_per_threadgroup ((COLUMNS * WARPS + PRODUCERS) * 32, 1, 1)

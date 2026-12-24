@@ -347,6 +347,10 @@ struct Tile {
     int index = 0;  // its place in a WorkList's list
 };
 
+constexpr int LISTED_KEYS = 4;
+constexpr int LISTED_RUNS = KEYS / LISTED_KEYS;
+constexpr int LISTED_INTS = 1 + LISTED_RUNS;
+
 // A block of `attend`: query tile `tile` (tokens [tile * QT, (tile + 1) *
 // QT)), kv head `kv`, and key partition `partition` of `parts`. Prefill
 // rows: the query tile's key tiles (each span's union interval in KEYS steps,
@@ -420,8 +424,9 @@ struct Picked {
 // bitmap, `words` words a row, `block_rows` keys a block; none when `words`
 // is 0), with what its list launch (`list`) leaves: each row's key ordinal at
 // the start of each of its spans (`bases`, [M][R + 1]) and each query tile's
-// listed key tiles (`lists`, [tiles][capacity] (span, first) pairs; `listed`
-// counts them).
+// listed key tiles (`lists`, [tiles][capacity][LISTED_INTS]: a tile's span,
+// then the first keys of its LISTED_RUNS runs of LISTED_KEYS keys, -1 for
+// none; `listed` counts them).
 struct Selection {
     const u32 *bitmap;
     const int *bases;
@@ -436,6 +441,9 @@ struct Selection {
     __device__ __forceinline__ bool reads(long long token, int ordinal) const {
         const u32 block = static_cast<u32>(ordinal) / static_cast<u32>(block_rows);
         return block / 32 < words && ((bitmap[token * words + block / 32] >> (block % 32)) & 1u) != 0u;
+    }
+    __device__ __forceinline__ const int *entry(int tile, int index) const {
+        return lists + (static_cast<long long>(tile) * capacity + index) * LISTED_INTS;
     }
 };
 
@@ -845,10 +853,11 @@ __device__ __forceinline__ void stage_history(const ListedF16History &history, u
 
 // The list launch of a WorkList prefill: block per query tile of QT rows,
 // 256 threads. It writes each tile row's key ordinal at the start of each of
-// its spans (`bases`), then lists, in `attend`'s tile order (each span's
-// union interval in KEYS-key tiles, spans then fresh), the key tiles some row
-// of the tile reads (a row reads a key of its span interval when the bit of
-// the key's block is set). `attend` walks exactly these.
+// its spans (`bases`), then lists the key tiles `attend` walks: for each span
+// (the spans, then fresh) the runs of LISTED_KEYS keys of the span's union
+// interval in which some row of the tile reads a key (a row reads a key of its
+// span interval when the bit of the key's block is set), LISTED_RUNS to a
+// tile. A fresh tile is one KEYS-key window, as its stager copies it.
 __device__ __forceinline__ void list(const Inputs &in, int *bases, int *lists, u32 *listed, const u32 *bitmap,
                                      u32 words, int block_rows, u32 capacity, int tile) {
     [[maybe_unused]] const seismic_words_t &seismic_words_value = *in.words;
@@ -857,10 +866,8 @@ __device__ __forceinline__ void list(const Inputs &in, int *bases, int *lists, u
     const long long rows_total = static_cast<long long>(SEISMIC_DIM_M);
     extern __shared__ __align__(16) u8 shared[];
     int *table = reinterpret_cast<int *>(shared);  // [R + 1][2] union intervals
-    u32 *sums = reinterpret_cast<u32 *>(table + (spans + 1) * 2);  // [8], then the count
+    u32 *partials = reinterpret_cast<u32 *>(table + (spans + 1) * 2);  // [8]
     const int thread = threadIdx.x;
-    const int warp = thread / 32;
-    const int lane = thread % 32;
     if (thread < QT && first_token + thread < rows_total) {
         int base = 0;
         for (int index = 0; index <= spans; ++index) {
@@ -882,63 +889,51 @@ __device__ __forceinline__ void list(const Inputs &in, int *bases, int *lists, u
         table[index * 2] = union_lo;
         table[index * 2 + 1] = union_hi;
     }
-    if (thread == 0) sums[8] = 0;
     __syncthreads();
-    int total = 0;
-    for (int index = 0; index <= spans; ++index)
-        if (table[index * 2 + 1] > table[index * 2]) total += (table[index * 2 + 1] - table[index * 2] + KEYS - 1) / KEYS;
-    for (int round = 0; round < total; round += 256) {
-        const int candidate = round + thread;
-        bool read = false;
-        int entry_span = 0, entry_first = 0;
-        if (candidate < total) {
-            int before = 0;
-            for (int index = 0; index <= spans; ++index) {
-                const int lo = table[index * 2], hi = table[index * 2 + 1];
-                if (hi <= lo) continue;
-                const int n = (hi - lo + KEYS - 1) / KEYS;
-                if (candidate < before + n) {
-                    entry_span = index;
-                    entry_first = lo + (candidate - before) * KEYS;
-                    break;
+    int *entries = lists + static_cast<long long>(tile) * capacity * LISTED_INTS;
+    auto put = [&](int index, u32 at, int key) {
+        if (at / LISTED_RUNS >= capacity) return;
+        int *entry = entries + static_cast<long long>(at / LISTED_RUNS) * LISTED_INTS;
+        entry[1 + at % LISTED_RUNS] = key;
+        if (at % LISTED_RUNS == 0) entry[0] = index;
+    };
+    u32 taken = 0;
+    for (int index = 0; index <= spans; ++index) {
+        const int lo = table[index * 2], hi = table[index * 2 + 1];
+        for (int start = lo; start < hi; start += 256 * KEYS) {
+            const int first = start + thread * KEYS;
+            u32 runs = 0;
+            for (long long token = first_token; first < hi && token < min(first_token + QT, rows_total); ++token) {
+                const Span s = span(in, token, index, spans);
+                const int first_key = max(first, s.lo);
+                const int last_key = min(first + KEYS, s.hi) - 1;
+                if (first_key > last_key) continue;
+                const int ordinal = bases[token * (spans + 1) + index] - s.lo;
+                const u32 first_block = static_cast<u32>(ordinal + first_key) / static_cast<u32>(block_rows);
+                const u32 last_block = static_cast<u32>(ordinal + last_key) / static_cast<u32>(block_rows);
+                for (u32 word = first_block / 32; word <= last_block / 32 && word < words; ++word) {
+                    u32 set = bitmap[token * words + word];
+                    if (word == first_block / 32) set &= ~0u << (first_block % 32);
+                    if (word == last_block / 32) set &= ~0u >> (31 - last_block % 32);
+                    for (; set != 0u; set &= set - 1u) {
+                        const int start_key = (static_cast<int>(word) * 32 + __ffs(set) - 1) * block_rows - ordinal;
+                        const int from = max(start_key, first_key) - first;
+                        const int to = min(start_key + block_rows - 1, last_key) - first;
+                        runs |= (2u << (to / LISTED_KEYS)) - (1u << (from / LISTED_KEYS));
+                    }
                 }
-                before += n;
             }
-            const int end = min(entry_first + KEYS, table[entry_span * 2 + 1]);
-            for (long long token = first_token; token < min(first_token + QT, rows_total) && !read; ++token) {
-                const Span s = span(in, token, entry_span, spans);
-                const int first_key = max(entry_first, s.lo);
-                const int last_key = min(end, s.hi);
-                if (first_key >= last_key) continue;
-                const int base = bases[token * (spans + 1) + entry_span];
-                const u32 first_block = static_cast<u32>(base + first_key - s.lo) / static_cast<u32>(block_rows);
-                const u32 last_block = static_cast<u32>(base + last_key - 1 - s.lo) / static_cast<u32>(block_rows);
-                for (u32 b = first_block; b <= last_block && !read; ++b)
-                    read = b / 32 < words && ((bitmap[token * words + b / 32] >> (b % 32)) & 1u) != 0u;
-            }
+            if (index == spans && runs != 0u) runs = (1u << LISTED_RUNS) - 1u;
+            u32 total = 0;
+            u32 at = taken + reduce::group_exclusive_add(__popc(runs), partials, total);
+            for (; runs != 0u; runs &= runs - 1u, ++at) put(index, at, first + (__ffs(runs) - 1) * LISTED_KEYS);
+            taken += total;
         }
-        // Compact this round's listed tiles in tile order.
-        const u32 votes = __ballot_sync(0xffffffffu, read);
-        const u32 before_lane = __popc(votes & ((1u << lane) - 1u));
-        __syncthreads();
-        if (lane == 0) sums[warp] = __popc(votes);
-        __syncthreads();
-        u32 offset = sums[8];
-        for (int other = 0; other < warp; ++other) offset += sums[other];
-        if (read && offset + before_lane < capacity) {
-            int *slot = lists + (static_cast<long long>(tile) * capacity + offset + before_lane) * 2;
-            slot[0] = entry_span;
-            slot[1] = entry_first;
-        }
-        __syncthreads();
-        if (thread == 0) {
-            u32 added = 0;
-            for (int other = 0; other < 8; ++other) added += sums[other];
-            sums[8] += added;
-        }
-        __syncthreads();
+        const u32 whole = (taken + LISTED_RUNS - 1) / LISTED_RUNS * LISTED_RUNS;
+        if (taken + thread < whole) put(index, taken + thread, -1);
+        taken = whole;
     }
-    if (thread == 0) listed[tile] = min(sums[8], capacity);
+    if (thread == 0) listed[tile] = min(taken / LISTED_RUNS, capacity);
 }
 
 struct SpanPlacement {
@@ -1700,7 +1695,7 @@ __device__ __forceinline__ void attend(const Inputs &in, const History &history,
     auto nth = [&](int index) {
         if (listing) {
             if (index >= total_tiles) return Tile{last + 1, 0, index};
-            const int *entry = selection.lists + (static_cast<long long>(block.tile) * selection.capacity + index) * 2;
+            const int *entry = selection.entry(block.tile, index);
             return Tile{entry[0], entry[1], index};
         }
         const reduce::Located at = reduce::span_locate(static_cast<u64>(last) + 1, index, span_tiles, lane);
@@ -1816,6 +1811,12 @@ __device__ __forceinline__ void attend(const Inputs &in, const History &history,
     auto tokens_at = [](int row_tokens) {
         return [row_tokens](int r) -> int { return __shfl_sync(0xffffffffu, row_tokens, r & 31); };
     };
+    auto listed_key = [&](const Tile &tile) -> int {
+        if (lane >= KEYS) return -1;
+        const int run = selection.entry(block.tile, tile.index)[1 + lane / LISTED_KEYS];
+        const int key = run + lane % LISTED_KEYS;
+        return run >= 0 && key < table[tile.span * 4 + 1] ? key : -1;
+    };
     auto stage_fresh_at = [&](const Step &step, int held, int buffer, int piece, int column0, int thread,
                               int threads) {
         if constexpr (Rows::POSITIONS) {
@@ -1879,6 +1880,8 @@ __device__ __forceinline__ void attend(const Inputs &in, const History &history,
                     const int f0 = s.first + plan->walk[s.index].shift0;
                     return Affine::fetch_produced(history, f0, held, kv, s_piece, column0, thread);
                 } else {
+                    if (listing)
+                        return Affine::fetch_produced_tokens(history, listed_key(s), held, kv, s_piece, column0, thread);
                     const int f0 = s.first;
                     const int rows_cnt = min(KEYS, max(table[s.span * 4 + 1] - f0, 0));
                     return Affine::fetch_produced(history, f0, rows_cnt, kv, s_piece, column0, thread);
@@ -2004,13 +2007,13 @@ __device__ __forceinline__ void attend(const Inputs &in, const History &history,
                             }
                         }
                     }
-                    const int key = current.first + lane;
+                    const int key = listed_key(current);
                     u32 mask = 0;
 #pragma unroll
                     for (int i = 0; i < WARP_TOKENS; ++i) {
                         const TokenKeys &row = token_keys[i];
                         const u32 votes = __ballot_sync(
-                            0xffffffffu, lane < KEYS && key >= row.keys.lo && key < row.keys.hi &&
+                            0xffffffffu, key >= 0 && key >= row.keys.lo && key < row.keys.hi &&
                                              selection.reads(first_token + warp_tile + i, row.ordinal + key));
                         mask |= votes;
                         if (i == token_a_index) mask_a = votes;
@@ -2259,10 +2262,12 @@ __device__ __forceinline__ void attend(const Inputs &in, const History &history,
                     } else {
                         f0 = step.first;
                         lim = table[step.span * 4 + 1];
+                        if (listing) st = listed_key(step);
                     }
+                    const bool scattered = Rows::POSITIONS ? straddle : listing;
 #ifdef ATTENTION_AFFINE_HISTORY
                     if constexpr (INLINE) {
-                        if (Rows::POSITIONS && straddle) {
+                        if (scattered) {
                             Affine::stage_codes(history, code_tile(buffer), tokens_at(st), held, kv, tile_piece, column0,
                                         threadIdx.x, MMA_THREADS);
                         } else {
@@ -2272,7 +2277,7 @@ __device__ __forceinline__ void attend(const Inputs &in, const History &history,
                     } else
 #endif
                     {
-                        if (Rows::POSITIONS && straddle) {
+                        if (scattered) {
                             stage_history(history, k_tile(buffer), v_tile(buffer), tokens_at(st), held, kv,
                                           tile_piece, column0);
                         } else {
