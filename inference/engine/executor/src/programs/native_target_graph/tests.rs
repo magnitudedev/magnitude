@@ -4232,3 +4232,317 @@ fn non_rounded_mixed_recipe_hidden_no_pre_norm_certifies_unscored_without_unboun
         assert_eq!(dim("IQB"), seismic::Dim::from(0), "{backend:?}: IQB");
     }
 }
+
+fn gated_delta_per_head_operator(block: u64, hidden: u64) -> magnitude_family_contracts::Operator {
+    use crate::planning::fixtures::descriptor;
+    use magnitude_family_contracts::{
+        GateFunction, GateNormOrder, GateProjection, GatedDelta, Operator, RecurrentDecay,
+        RecurrentGate, RecurrentHeadMapping, RmsNorm,
+    };
+    const STATE: u64 = 128;
+    let (key_heads, value_heads) = (1, 4);
+    let channels = (2 * key_heads + value_heads) * STATE;
+    let name = |part: &str| format!("blk.{block}.{part}");
+    Operator::GatedDelta(Box::new(GatedDelta {
+        convolution_width: 4,
+        key_heads,
+        value_heads,
+        width: STATE,
+        value_width: None,
+        householder_steps: 1,
+        gate_norm_order: GateNormOrder::NormBeforeGate,
+        head_mapping: RecurrentHeadMapping::Tiled,
+        query_key_value: descriptor(&name("attn_qkv"), &[channels, hidden]),
+        beta: descriptor(&name("ssm_beta"), &[value_heads, hidden]),
+        convolution: descriptor(&name("ssm_conv1d"), &[channels, 4]),
+        decay: RecurrentDecay::PerHead {
+            alpha: descriptor(&name("ssm_alpha"), &[value_heads, hidden]),
+            time_bias: descriptor(&name("ssm_dt"), &[value_heads]),
+            decay: descriptor(&name("ssm_a"), &[value_heads]),
+            decay_min: None,
+        },
+        key_norm_epsilon: 1e-6 * STATE as f64,
+        norm: RmsNorm {
+            weight: descriptor(&name("ssm_norm"), &[STATE]),
+            epsilon: 1e-6,
+        },
+        output_gate: RecurrentGate {
+            projection: GateProjection::Full(descriptor(
+                &name("attn_gate"),
+                &[value_heads * STATE, hidden],
+            )),
+            function: GateFunction::Sigmoid,
+        },
+        output: descriptor(&name("ssm_out"), &[hidden, value_heads * STATE]),
+    }))
+}
+
+fn attach_fused_shared_experts(definition: &mut magnitude_family_contracts::ModelDefinition) {
+    use crate::planning::fixtures::descriptor;
+    use magnitude_family_contracts::{
+        ActivationFunction, FeedForwardUp, Operator, SharedExpert, SharedExpertGate,
+    };
+    let hidden = definition.decoder.hidden;
+    for (block, blk) in definition.decoder.blocks.iter_mut().enumerate() {
+        let name = |part: &str| format!("blk.{block}.{part}");
+        for sublayer in &mut blk.sublayers {
+            if let Operator::RoutedFfn(routed) = &mut sublayer.op {
+                let intermediate = routed.intermediate;
+                routed.shared = Some(SharedExpert {
+                    intermediate,
+                    up: FeedForwardUp::Gated {
+                        activation: ActivationFunction::Silu,
+                        limit: None,
+                        gate: descriptor(&name("ffn_gate_shexp"), &[intermediate, hidden]),
+                        up: descriptor(&name("ffn_up_shexp"), &[intermediate, hidden]),
+                    },
+                    down: descriptor(&name("ffn_down_shexp"), &[hidden, intermediate]),
+                    gate: SharedExpertGate::Sigmoid(descriptor(
+                        &name("ffn_gate_inp_shexp"),
+                        &[hidden],
+                    )),
+                    output_norm: None,
+                    input_basis: None,
+                });
+            }
+        }
+    }
+}
+
+/// Regression: a non-Elastic CPU decoder with a fused `RoutedFfn` on block 0
+/// feeding a `GatedDelta(PerHead)` mixer on block 1 carries the pre-formed
+/// operand across the boundary. `gated_delta_project` must pass the bare
+/// `input_norm` `WorkflowTensor` (`WorkflowTensorArgument::Result`) rather than
+/// a `.reshape(..)` view so `resolve_operand_links` matches `whole_port()`.
+#[test]
+fn cpu_routed_to_gated_delta_per_head_certifies_operand_carry() {
+    use crate::planning::fixtures::{
+        RoutedShape, fixture_manifest, routed_fixture_definition,
+    };
+    use crate::{
+        ComponentSelection, ExecutionPath, FeedForwardProgramSlot, PlannedMethod, ResourceCapacity,
+        ResourceLimits, ResourcePlanner, resident_layout,
+    };
+    use magnitude_state::KvCodec;
+
+    let mut definition = routed_fixture_definition(RoutedShape {
+        layers: 2,
+        experts: 8,
+        selected: 2,
+        hidden: 256,
+        intermediate: 64,
+    });
+    definition.decoder.context_limit = 64;
+    attach_fused_shared_experts(&mut definition);
+    definition.decoder.blocks[1].sublayers[0].op =
+        gated_delta_per_head_operator(1, definition.decoder.hidden);
+    definition.validate().expect("valid 2-block routed + gated_delta fixture");
+
+    let manifest = fixture_manifest(&definition);
+    let limits = ResourceLimits {
+        max_launch_rows: 16,
+        max_prefill_rows: 16,
+        max_launch_slots: 16,
+        max_selected_rows: 16,
+        max_drafting_slots: 16,
+        exported_logits_rows: 0,
+        max_images_per_request: 1,
+        max_image_cells: 0,
+        lookahead: false,
+        chain_capacity: std::num::NonZeroUsize::MIN,
+        conversations: std::num::NonZeroUsize::MIN,
+    };
+    let backend = BackendName::Cpu;
+    let load = ModelLoadPlan::derive(
+        &manifest,
+        &definition,
+        ComponentSelection { head: false, vision: false },
+        resident_layout(ExecutionPath::Native, backend),
+        PlannedMethod::Plain,
+        limits,
+    )
+    .expect("derive CPU load plan");
+    let plan = load
+        .program_plan(&definition, KvCodec::Dense)
+        .expect("program plan");
+    assert!(
+        matches!(
+            plan.target().blocks()[0].feed_forward(),
+            Some(FeedForwardProgramSlot::Routed(routed)) if !routed.input_basis
+        ),
+        "block 0 must bind fused Routed(input_basis=false)"
+    );
+    let state = ResourcePlanner::state_plan(
+        &definition,
+        &load,
+        PlannedMethod::Plain,
+        KvCodec::Dense,
+        limits,
+        ResourceCapacity {
+            domain_bytes: 64 << 30,
+            tensor_operations: crate::TensorOperations::Absent,
+            allocations: seismic::NativeAllocations::EXACT,
+        },
+    )
+    .expect("state plan");
+
+    let certificate = certify_target_family::<seismic::NativeGraphLayout>(
+        backend,
+        &load,
+        &definition.decoder,
+        &state,
+        plan.target(),
+        limits,
+        crate::PassLaunches::whole_chain(limits),
+    )
+    .unwrap_or_else(|e| panic!("CPU Routed -> GatedDelta(PerHead) certification failed: {e}"));
+
+    assert!(
+        certificate.outline.carries[0].carry_out.is_some(),
+        "block 0 RoutedFfn must carry operand out to block 1 GatedDelta"
+    );
+    assert!(
+        certificate.outline.carries[1].carry_in.is_some(),
+        "block 1 GatedDelta(PerHead) must carry operand in from block 0 RoutedFfn"
+    );
+}
+
+/// Mixed-rotation regression: when block 0 has an unrotated `RoutedFfn`
+/// (`routed.input_basis == false`) and block 1's mixer (`Attention` or
+/// `Recurrent(PerHead)`) needs external RHT (`needs_external_rht_in()`),
+/// `block_carries` must omit the boundary carry so block 1 never fails
+/// execution planning with `UnreadOperandCarry`.
+#[test]
+fn cpu_routed_to_external_rht_mixer_omits_operand_carry() {
+    use crate::planning::fixtures::{
+        RoutedShape, fixture_manifest, routed_fixture_definition,
+    };
+    use crate::{
+        ComponentSelection, ExecutionPath, FeedForwardProgramSlot, MixerProgramSlot, PlannedMethod,
+        ResourceCapacity, ResourceLimits, ResourcePlanner, resident_layout,
+    };
+    use magnitude_artifacts::gguf::Encoding;
+    use magnitude_family_contracts::InputBasis;
+    use magnitude_state::KvCodec;
+
+    let limits = ResourceLimits {
+        max_launch_rows: 16,
+        max_prefill_rows: 16,
+        max_launch_slots: 16,
+        max_selected_rows: 16,
+        max_drafting_slots: 16,
+        exported_logits_rows: 0,
+        max_images_per_request: 1,
+        max_image_cells: 0,
+        lookahead: false,
+        chain_capacity: std::num::NonZeroUsize::MIN,
+        conversations: std::num::NonZeroUsize::MIN,
+    };
+
+    for (label, recurrent, trellis_names) in [
+        (
+            "Attention",
+            false,
+            &["blk.1.attn_qg", "blk.1.attn_k", "blk.1.attn_v"][..],
+        ),
+        (
+            "Recurrent(PerHead)",
+            true,
+            &["blk.1.attn_qkv", "blk.1.attn_gate"][..],
+        ),
+    ] {
+        let mut definition = routed_fixture_definition(RoutedShape {
+            layers: 2,
+            experts: 8,
+            selected: 2,
+            hidden: 256,
+            intermediate: 64,
+        });
+        definition.decoder.context_limit = 64;
+        attach_fused_shared_experts(&mut definition);
+        // Custom seed => static_rht_mode() == None => needs_external_rht_in() == true
+        // for any mixer with trellis weights, while block 0's RoutedFfn keeps input_basis == None.
+        definition.decoder.input_basis = Some(InputBasis::Rht256 { seed: 0x1234 });
+        if recurrent {
+            definition.decoder.blocks[1].sublayers[0].op =
+                gated_delta_per_head_operator(1, definition.decoder.hidden);
+        }
+        definition.validate().expect("valid mixed-rotation fixture");
+
+        let mut manifest = fixture_manifest(&definition);
+        let mut offset = 0u64;
+        for tensor in &mut manifest.target.tensors {
+            if trellis_names.contains(&tensor.name.as_str()) {
+                tensor.encoding = Encoding::Elastic4;
+                let elems: u64 = tensor.shape.iter().product();
+                tensor.nbytes = (elems / 256) * 134;
+            }
+            tensor.offset = offset;
+            offset += tensor.nbytes;
+        }
+        manifest.target.files[0].size = offset;
+
+        let backend = BackendName::Cpu;
+        let load = ModelLoadPlan::derive(
+            &manifest,
+            &definition,
+            ComponentSelection { head: false, vision: false },
+            resident_layout(ExecutionPath::Native, backend),
+            PlannedMethod::Plain,
+            limits,
+        )
+        .unwrap_or_else(|e| panic!("{label}: derive CPU load plan failed: {e}"));
+        let plan = load
+            .program_plan(&definition, KvCodec::Dense)
+            .unwrap_or_else(|e| panic!("{label}: program plan failed: {e}"));
+        assert!(
+            matches!(
+                plan.target().blocks()[0].feed_forward(),
+                Some(FeedForwardProgramSlot::Routed(routed)) if !routed.input_basis
+            ),
+            "{label}: block 0 must bind fused Routed(input_basis=false)"
+        );
+        match plan.target().blocks()[1].mixer() {
+            MixerProgramSlot::Attention(b) => {
+                assert!(b.needs_external_rht_in(), "{label}: expected needs_external_rht_in()");
+            }
+            MixerProgramSlot::Recurrent(b) => {
+                assert!(b.needs_external_rht_in(), "{label}: expected needs_external_rht_in()");
+            }
+            other => panic!("{label}: unexpected mixer {other:?}"),
+        }
+        let state = ResourcePlanner::state_plan(
+            &definition,
+            &load,
+            PlannedMethod::Plain,
+            KvCodec::Dense,
+            limits,
+            ResourceCapacity {
+                domain_bytes: 64 << 30,
+                tensor_operations: crate::TensorOperations::Absent,
+                allocations: seismic::NativeAllocations::EXACT,
+            },
+        )
+        .unwrap_or_else(|e| panic!("{label}: state plan failed: {e}"));
+
+        let certificate = certify_target_family::<seismic::NativeGraphLayout>(
+            backend,
+            &load,
+            &definition.decoder,
+            &state,
+            plan.target(),
+            limits,
+            crate::PassLaunches::whole_chain(limits),
+        )
+        .unwrap_or_else(|e| panic!("{label}: certification failed: {e}"));
+
+        assert!(
+            certificate.outline.carries[0].carry_out.is_none(),
+            "{label}: block 0 must not carry out to an external-RHT block 1"
+        );
+        assert!(
+            certificate.outline.carries[1].carry_in.is_none(),
+            "{label}: external-RHT block 1 must not carry in"
+        );
+    }
+}

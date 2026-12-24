@@ -1123,7 +1123,8 @@ pub(super) fn block_carries(
         let reader = blocks[consumer].mixer();
         let (norm, activation) = match reader {
             MixerProgramSlot::Attention(binding)
-                if binding.low_rank_query.is_none()
+                if !binding.needs_external_rht_in()
+                    && binding.low_rank_query.is_none()
                     && !binding.key_value_only
                     && binding.selection.is_none()
                     && binding.picked.is_none() =>
@@ -1131,11 +1132,12 @@ pub(super) fn block_carries(
                 (binding.norm, binding.activation)
             }
             MixerProgramSlot::Recurrent(binding)
-                if matches!(binding.form, crate::RecurrentForm::PerChannel { .. })
-                    || (matches!(binding.form, crate::RecurrentForm::DeltaProduct { .. })
-                        && dp_step == crate::operators::gated_delta::graph::StepForm::Step)
-                    || (matches!(binding.form, crate::RecurrentForm::PerHead)
-                        && step == crate::operators::gated_delta::graph::StepForm::Step) =>
+                if !binding.needs_external_rht_in()
+                    && (matches!(binding.form, crate::RecurrentForm::PerChannel { .. })
+                        || (matches!(binding.form, crate::RecurrentForm::DeltaProduct { .. })
+                            && dp_step == crate::operators::gated_delta::graph::StepForm::Step)
+                        || (matches!(binding.form, crate::RecurrentForm::PerHead)
+                            && step == crate::operators::gated_delta::graph::StepForm::Step)) =>
             {
                 (binding.norm, binding.activation)
             }

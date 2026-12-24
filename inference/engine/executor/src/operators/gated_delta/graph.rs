@@ -904,10 +904,9 @@ pub(crate) fn recurrent<'a, G: GraphDraft + 'a>(
             };
             let [p, n] = crate::operators::InputForm::PLAIN.dimensions(block.hidden.clone());
             let empty_norm = input_norm.slice_leading(0, 0);
-            (Some(rotated), empty_norm, p, n, unrot_act)
+            (Some(rotated), Some(empty_norm), p, n, unrot_act)
         } else {
-            let norm_view = input_norm.reshape(&[normalized.1.clone()]);
-            (None, norm_view, parts.clone(), normalized.clone(), None)
+            (None, None, parts, normalized, None)
         };
     let dimensions = [
         ("M", &block.rows),
@@ -997,7 +996,9 @@ pub(crate) fn recurrent<'a, G: GraphDraft + 'a>(
                             hidden: proj_hidden
                                 .as_ref()
                                 .map_or_else(|| input.rows.into(), |t| t.into()),
-                            input_norm: (&proj_norm).into(),
+                            input_norm: proj_norm
+                                .as_ref()
+                                .map_or_else(|| (&input_norm).into(), |v| v.into()),
                             qkv_weight: (&qkv_weight.weight).into(),
                             gate_weight: (&gate_weight.weight).into(),
                             alpha_weight: (&alpha_weight).into(),
@@ -1122,7 +1123,9 @@ pub(crate) fn recurrent<'a, G: GraphDraft + 'a>(
                                 hidden: proj_hidden
                                     .as_ref()
                                     .map_or_else(|| input.rows.into(), |t| t.into()),
-                                input_norm: (&proj_norm).into(),
+                                input_norm: proj_norm
+                                    .as_ref()
+                                    .map_or_else(|| (&input_norm).into(), |v| v.into()),
                                 qkv_weight: (&qkv_weight.weight).into(),
                                 gate_weight: (&gate_weight.weight).into(),
                                 alpha_weight: (&alpha_weight).into(),
