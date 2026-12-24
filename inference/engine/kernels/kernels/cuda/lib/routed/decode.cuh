@@ -21,6 +21,12 @@ template <int NB, int TPW, bool S8, class W> __host__ __device__ constexpr bool 
                   || projection::GemvRecords<W>::value
                   || projection::GemvEntries<W>::value)
         return false;
+    else if constexpr (projection::IsTrellisWeight<W>::value)
+        // With zero-shuffle `TrellisKBlockPipe` (`current + next` <= 64 regs, no
+        // `Raw` copy), unpaired Trellis up to 128 B `KStage` (`el4p1..4` TPW=1..2,
+        // `el6` TPW=1..2, `el8` TPW=1) fits 4 blocks/SM (<=128 regs/thread); wider
+        // `el8` TPW=2 (160 B) uses the 2 blocks/SM tier below.
+        return sizeof(projection::TrellisGemvKStage<W, projection::NoWeight, TPW>) <= 128ull;
     else {
         const auto mode = projection::gemv_stage_mode<W, projection::NoWeight, TPW, S8, NB>();
         return mode == projection::GemvStageMode::DoubleSuper ||
@@ -28,6 +34,14 @@ template <int NB, int TPW, bool S8, class W> __host__ __device__ constexpr bool 
                 sizeof(projection::GemvKStage<W, projection::NoWeight, TPW>) <= projection::GEMV_PAIRED_KBLOCK_LIMIT &&
                 sizeof(projection::GemvStage<W, projection::NoWeight, TPW, S8>) <= projection::GEMV_DOUBLE_STAGE_LIMIT);
     }
+}
+template <int NB, int TPW, bool S8, class W> __host__ __device__ constexpr bool decode_medium_unpaired_trellis() {
+    if constexpr (projection::IsTrellisWeight<W>::value)
+        return sizeof(projection::TrellisGemvKStage<W, projection::NoWeight, TPW>) > 128ull &&
+               sizeof(projection::TrellisGemvKStage<W, projection::NoWeight, TPW>) <=
+                   projection::GEMV_DOUBLE_STAGE_LIMIT;
+    else
+        return false;
 }
 template <int NB, int TPW, bool S8, class... W> struct DecodeNarrowPaired {
     static constexpr bool value = false;
@@ -40,11 +54,12 @@ template <int NB, int TPW, bool S8, class WA, class WB> struct DecodeNarrowPaire
                       || projection::GemvRecords<WB>::value || projection::GemvEntries<WB>::value)
             return false;
         else if constexpr (projection::IsTrellisWeight<WA>::value && projection::IsTrellisWeight<WB>::value)
-            // Paired Trellis fits 4 blocks/SM (<=128 regs/thread) up to 3 planes
-            // (el4p1..3: paired Stage <= 128 B). 4-plane Trellis (el4p4: 160 B)
-            // spills 136-192 B/thread under a 128-reg cap; cap it at 2 blocks/SM
-            // (256 threads/SM = full 255-reg ceiling, 0 spills, 2x occupancy over 1).
-            return sizeof(projection::GemvStage<WA, WB, TPW, S8>) <= 128ull;
+            // Paired Trellis up to 96 B `KStage` (`el4p1..2`, `el6` TPW=1) runs
+            // full double-buffered `TrellisKBlockPipe` at 4 blocks/SM (<=128
+            // regs/thr, 16 warps/SM); wider paired Trellis (`el4p3`/`el4p4`
+            // `KStage > 96 B`) uses `DoubleSuper` at 2 blocks/SM (255 regs/thr,
+            // 0 spills).
+            return sizeof(projection::TrellisGemvKStage<WA, WB, TPW>) <= projection::GEMV_PAIRED_KBLOCK_LIMIT;
         else
             return projection::gemv_stage_mode<WA, WB, TPW, S8, NB>() == projection::GemvStageMode::KBlockPipe
                    && sizeof(projection::GemvKStage<WA, WB, TPW>) <= projection::GEMV_PAIRED_KBLOCK_LIMIT
@@ -58,8 +73,8 @@ template <int NB, int TPW, bool S8, class... W> struct DecodeMediumPairedTrellis
 template <int NB, int TPW, bool S8, class WA, class WB> struct DecodeMediumPairedTrellis<NB, TPW, S8, WA, WB> {
     __host__ __device__ static constexpr bool eval() {
         if constexpr (projection::IsTrellisWeight<WA>::value && projection::IsTrellisWeight<WB>::value)
-            return sizeof(projection::GemvStage<WA, WB, TPW, S8>) > 128ull &&
-                   sizeof(projection::GemvStage<WA, WB, TPW, S8>) <= projection::GEMV_DOUBLE_STAGE_LIMIT;
+            return sizeof(projection::TrellisGemvKStage<WA, WB, TPW>) > projection::GEMV_PAIRED_KBLOCK_LIMIT &&
+                   sizeof(projection::TrellisGemvKStage<WA, WB, TPW>) <= projection::GEMV_DOUBLE_STAGE_LIMIT;
         else
             return false;
     }
@@ -73,12 +88,15 @@ template <int NB, int TPW, class... W> __host__ __device__ constexpr int decode_
                                      && ...);
     constexpr bool NARROW_UNPAIRED_MMA =
         (NB == 1) && (LIVE_WEIGHTS == 1) && (decode_narrow_unpaired_mma<NB, TPW, false, W>() || ...);
+    constexpr bool MEDIUM_UNPAIRED_TRELLIS =
+        (NB == 1) && (LIVE_WEIGHTS == 1) && (decode_medium_unpaired_trellis<NB, TPW, false, W>() || ...);
     constexpr bool NARROW_PAIRED_MMA =
         (NB == 1) && (LIVE_WEIGHTS == 2) && DecodeNarrowPaired<NB, TPW, false, W...>::value;
     constexpr bool MEDIUM_PAIRED_TRELLIS =
         (NB == 1) && (LIVE_WEIGHTS == 2) && DecodeMediumPairedTrellis<NB, TPW, false, W...>::value;
-    return (HIGH_OCCUPANCY || NARROW_UNPAIRED_MMA || NARROW_PAIRED_MMA) ? (16 / DECODE_WARPS)
-                                                                        : (MEDIUM_PAIRED_TRELLIS ? 2 : 1);
+    return (HIGH_OCCUPANCY || NARROW_UNPAIRED_MMA || NARROW_PAIRED_MMA)
+               ? (16 / DECODE_WARPS)
+               : ((MEDIUM_UNPAIRED_TRELLIS || MEDIUM_PAIRED_TRELLIS) ? 2 : 1);
 }
 template <int NB, class... W> __host__ __device__ constexpr int decode_min_blocks() {
     return decode_min_blocks_tpw<NB, 1, W...>();
@@ -90,6 +108,20 @@ template <int NB, int TPW, class WA, class WB> __host__ __device__ constexpr int
     constexpr int a = decode_min_blocks_tpw<NB, TPW, WA>();
     constexpr int b = decode_min_blocks_tpw<NB, TPW, WB>();
     return a < b ? a : b;
+}
+// Mutually exclusive paired branches (e.g. expert gate/up vs shared gate/up in
+// `routed_expand`): each branch runs only one pair at a time, so the kernel's
+// residency is the minimum of each branch's paired residency at `TPW`.
+template <int NB, int TPW, class WA0, class WB0, class WA1, class WB1>
+__host__ __device__ constexpr int decode_branch_pair_min_blocks() {
+    if constexpr (projection::IsTrellisWeight<WA0>::value || projection::IsTrellisWeight<WB0>::value
+                  || projection::IsTrellisWeight<WA1>::value || projection::IsTrellisWeight<WB1>::value) {
+        constexpr int a = decode_min_blocks_tpw<NB, TPW, WA0, WB0>();
+        constexpr int b = decode_min_blocks_tpw<NB, TPW, WA1, WB1>();
+        return a < b ? a : b;
+    } else {
+        return decode_min_blocks_tpw<NB, TPW, WA0, WB0, WA1, WB1>();
+    }
 }
 
 namespace detail {

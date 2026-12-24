@@ -612,7 +612,10 @@ fn tiled_formats_multi_row_matches_single_row_bit_for_bit() {
         let records = Records::rows(&tensor, tensor.byte_len() / 2, 2).unwrap();
         for index in 0..2u32 {
             let bytes = (0..stored_bytes)
-                .map(|at| ((at as u32).wrapping_mul(2_654_435_761).wrapping_add(seed + index) >> 24) as u8)
+                .map(|at| {
+                    let mix = (at as u32).wrapping_add(seed.wrapping_mul(17).wrapping_add(index.wrapping_mul(131)));
+                    (mix.wrapping_mul(2_654_435_761) >> 24) as u8
+                })
                 .collect();
             let stored = resident.finite_source(source, &record, bytes).unwrap();
             let converted = resident.repack_host(source, &record, &stored).unwrap();
@@ -1152,5 +1155,137 @@ fn per_row_scales_on_gate_up_and_down_match_reference() {
             rel_l2 < 1.5e-2,
             "CPU site per-row scales (with_norm={with_norm}) mismatch: rel_l2={rel_l2}"
         );
+    }
+}
+
+/// Rotated (`rht256`) Elastic Trellis experts (`el4p1`, `el4p4`, `el6`) match
+/// single-row (`M = 1`) bit-for-bit across `M = 1, 2, 4, 8` under both
+/// `no_k_split` (`workers = 1, 2`) and K-split (`workers = 8`) execution,
+/// verifying SIMD `tile_q8` + `convert_trellis_residual` and rotated inline
+/// `expand_whole_groups`.
+#[test]
+fn rht256_elastic_multi_row_no_k_split_matches_single_row_bit_for_bit() {
+    let device = cpu();
+    let charges = seismic::Charges::tally(&device);
+    let tier = seismic::cpu::Tier::detected().unwrap();
+    let (h, f, max_rows) = (512usize, 768usize, 8usize);
+    let rht_seed = 0x1234_5678_9abc_def0u64;
+    let x = (0..max_rows * h)
+        .map(|index| ((index * 53 % 211) as f32 / 211.0 - 0.5) * 2.0)
+        .collect::<Vec<_>>();
+    let formats = [
+        ("el4p1@mma16", "gguf_elastic_1"),
+        ("el4p4@mma16", "gguf_elastic_4"),
+        ("el6@mma16", "gguf_elastic_6"),
+    ];
+    let build = |name: &str, source: &str, rows: usize, columns: usize, seed: u32| {
+        let resident = seismic::Element::named(name).unwrap_or_else(|| panic!("{name}"));
+        let source = seismic::Element::named(source).unwrap_or_else(|| panic!("{source}"));
+        assert!(resident.cpu_operand(tier).is_some(), "the CPU reads {name}");
+        let record = [1, rows as u64, columns as u64];
+        let stored_bytes = source.canonical_byte_len(&record).unwrap() as usize;
+        let tensor = Tensor::shared(&charges, resident, &[2, rows as u64, columns as u64]).unwrap();
+        let records = Records::rows(&tensor, tensor.byte_len() / 2, 2).unwrap();
+        for index in 0..2u32 {
+            let bytes = (0..stored_bytes)
+                .map(|at| {
+                    let mix = (at as u32).wrapping_add(seed.wrapping_mul(17).wrapping_add(index.wrapping_mul(131)));
+                    (mix.wrapping_mul(2_654_435_761) >> 24) as u8
+                })
+                .collect();
+            let stored = resident.finite_source(source, &record, bytes).unwrap();
+            let converted = resident.repack_host(source, &record, &stored).unwrap();
+            // SAFETY: no work uses the records.
+            unsafe { records.tensor(u64::from(index)).write_shared(0, &converted).unwrap() };
+        }
+        SiteRecords::new(records, rows, columns, resident).unwrap()
+    };
+
+    for (resident_name, source_name) in formats {
+        let tensors = SiteTensors {
+            gate: Some(build(resident_name, source_name, f, h, 101)),
+            up: build(resident_name, source_name, f, h, 211),
+            down: build(resident_name, source_name, h, f, 307),
+        };
+        let scales = SiteScales { gate: None, up: None, down: None, output_norm: None };
+        let shape = SiteShape {
+            table: magnitude_kernels::SlotTable::site(2, (max_rows * 2) as u64),
+            rows: max_rows,
+            choices: 2,
+            experts: 2,
+            hidden: h,
+            features: f,
+            function: 0, // SiLU
+            limit: None,
+            expert_output_norm: None,
+            input_basis: Some((rht_seed, 0)),
+        };
+
+        // Reference: single-row (`M = 1`) for each row individually at 1 worker (`no_k_split = true`).
+        let mut expected = vec![0.0f32; max_rows * h];
+        {
+            let layer = SiteLayer::owned(&charges, tensors.clone(), scales.clone(), shape).unwrap();
+            let compute = HostCompute::start(vec![layer], &threads(1)).unwrap();
+            let handle = compute.handle();
+            let _flight = handle.flight().unwrap();
+            let layer = &handle.layers()[0];
+            for row in 0..max_rows {
+                let step = (row + 1) as u64;
+                let slot = shape.slot(step);
+                let entries = [(row, 0usize, 0.6f32, 0usize), (row, 1, 0.4, 1)];
+                layer.request(step, &entries, &x);
+                assert_eq!(answer(layer, slot, step), step);
+                let out = layer.output(slot);
+                expected[row * h..(row + 1) * h].copy_from_slice(&out[row * h..(row + 1) * h]);
+            }
+        }
+
+        // Multi-row (`M = 2, 4, 8`) under both `no_k_split` (3 workers: 2 experts * 3 blocks = 6 >= 2*3,
+        // exercising `u_start != 0` with an offset-sensitive dynamic seed) and K-split (8 workers: 6 < 2*8).
+        for worker_count in [1usize, 3, 8] {
+            let layer = SiteLayer::owned(&charges, tensors.clone(), scales.clone(), shape).unwrap();
+            let compute = HostCompute::start(vec![layer], &threads(worker_count)).unwrap();
+            let handle = compute.handle();
+            let _flight = handle.flight().unwrap();
+            let layer = &handle.layers()[0];
+            let mut step = 1u64;
+            for m in [1usize, 2, 4, 8] {
+                let slot = shape.slot(step);
+                let mut entries = Vec::with_capacity(m * 2);
+                for row in 0..m {
+                    entries.push((row, 0usize, 0.6f32, 0usize));
+                    entries.push((row, 1, 0.4, 1));
+                }
+                layer.request(step, &entries, &x);
+                assert_eq!(answer(layer, slot, step), step);
+                let got = layer.output(slot);
+                for row in 0..m {
+                    let g = &got[row * h..(row + 1) * h];
+                    let e = &expected[row * h..(row + 1) * h];
+                    assert!(
+                        g.iter().all(|v| v.is_finite()) && e.iter().all(|v| v.is_finite()),
+                        "{resident_name} M={m} workers={worker_count} row={row} non-finite output"
+                    );
+                    let max_diff = g
+                        .iter()
+                        .zip(e)
+                        .map(|(&a, &b)| (a - b).abs())
+                        .fold(0.0f32, f32::max);
+                    if worker_count <= 3 {
+                        assert_eq!(
+                            g.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                            e.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                            "{resident_name} M={m} workers={worker_count} row={row} no_k_split bit mismatch (max_diff={max_diff})"
+                        );
+                    } else {
+                        assert!(
+                            max_diff < 1e-4,
+                            "{resident_name} M={m} workers={worker_count} row={row} k-split mismatch (max_diff={max_diff})"
+                        );
+                    }
+                }
+                step += 1;
+            }
+        }
     }
 }

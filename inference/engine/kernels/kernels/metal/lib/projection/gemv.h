@@ -194,11 +194,14 @@ inline void gemv_step_weights(thread const typename W::packet &k, uint step, thr
     else
         W::values(k, step, even, odd);
 }
+
+// Threadgroup-LUT overload for multi-plane Trellis decoders (`PLANES >= 2`):
+// explicit `threadgroup const uint *` parameter (no null default possible).
 template <typename W>
-inline void gemv_step_weights(thread const typename W::packet &k, uint step, thread float4 &even, thread float4 &odd,
-    threadgroup const uint *trellis_lut) {
-    if constexpr (packets::trellis_grid<W>::value != 0u)
-        packets::TrellisDecoder<W>::codes(k, step, even, odd, trellis_lut);
+inline void gemv_step_weights_tgem(thread const typename W::packet &k, uint step, threadgroup const uint *lut,
+    thread float4 &even, thread float4 &odd) {
+    if constexpr (packets::trellis_planes<W>::value >= 2u)
+        packets::TrellisDecoder<W>::codes_tgem(k, step, lut, even, odd);
     else
         gemv_step_weights<W>(k, step, even, odd);
 }
@@ -214,8 +217,7 @@ inline float gemv_step_add(float acc, thread const typename W::packet &k, uint s
 }
 
 // Accumulate one loaded packet (chunk-local `local` of a chunk of `count`)
-// into the accumulators of all MAXM staged rows, decoding Trellis weights
-// from constant memory when no threadgroup LUT is staged.
+// into the accumulators of all MAXM staged rows (constant-LUT decoder).
 template <typename W, typename U, bool PAIRED, uint R, uint MAXM, typename A, bool F32 = false>
 inline void gemv_accumulate(thread float (&acc)[R][MAXM], thread float (&acc2)[R][MAXM],
     thread const gemv_packets<W, U, PAIRED, R> &packets, uint local, uint count, threadgroup const uint4 *words) {
@@ -248,20 +250,20 @@ inline void gemv_accumulate(thread float (&acc)[R][MAXM], thread float (&acc2)[R
     }
 }
 
-// Same as above, decoding Trellis weights through a staged threadgroup LUT
-// (must be non-null whenever W or U is a Trellis weight).
+// Threadgroup-LUT overload of `gemv_accumulate` for multi-plane Trellis
+// (`PLANES >= 2`): required non-defaulted `tgem_lut` pointer (never null).
 template <typename W, typename U, bool PAIRED, uint R, uint MAXM, typename A, bool F32 = false>
-inline void gemv_accumulate(thread float (&acc)[R][MAXM], thread float (&acc2)[R][MAXM],
+inline void gemv_accumulate_tgem(thread float (&acc)[R][MAXM], thread float (&acc2)[R][MAXM],
     thread const gemv_packets<W, U, PAIRED, R> &packets, uint local, uint count, threadgroup const uint4 *words,
-    threadgroup const uint *trellis_lut) {
+    threadgroup const uint *tgem_lut) {
     PROJECTION_UNROLL
     for (uint step = 0; step < 4; ++step) {
         float4 ae[R], ao[R], be[R], bo[R];
         PROJECTION_UNROLL
         for (uint r = 0; r < R; ++r) {
-            gemv_step_weights<W>(packets.a[r], step, ae[r], ao[r], trellis_lut);
+            gemv_step_weights_tgem<W>(packets.a[r], step, tgem_lut, ae[r], ao[r]);
             if (PAIRED)
-                gemv_step_weights<U>(packets.b[r], step, be[r], bo[r], trellis_lut);
+                gemv_step_weights_tgem<U>(packets.b[r], step, tgem_lut, be[r], bo[r]);
         }
         PROJECTION_UNROLL
         for (uint m = 0; m < MAXM; ++m) {
@@ -376,7 +378,7 @@ struct gemv_emit<true> {
 // argument, not a field of the weight view, so no other reader of a view
 // (the GEMMs among them) carries it.
 template <typename W, typename U, bool PAIRED, uint R, uint MAXM, uint LANES, bool COLUMNS = false,
-    bool F32 = false, uint STAGE_ROWS = gemv_stage_packet_rows, typename In, typename Out>
+    bool F32 = false, uint STAGE_ROWS = gemv_stage_packet_rows, bool TGEM_LUT_SHARED = false, typename In, typename Out>
 inline void gemv_body(thread const In &in, thread const Out &out, thread const Weights<W> &w,
     thread const Weights<U> &u, uint m_rows, uint rows, uint k, uint tile,
     threadgroup uchar *shared, uint simdgroups, uint sg, uint lane, uint first_packet = 0) {
@@ -389,15 +391,6 @@ inline void gemv_body(thread const In &in, thread const Out &out, thread const W
     // A lane group of one row derives it at each load: across four activation
     // rows' accumulators the located row costs more than the arithmetic
     // (`Weights::locate`).
-    constexpr bool HAS_TRELLIS =
-        (packets::trellis_grid<W>::value != 0u) || (PAIRED && packets::trellis_grid<U>::value != 0u);
-    constexpr uint EFFECTIVE_STAGE_ROWS =
-        (HAS_TRELLIS && STAGE_ROWS > (gemv_stage_packet_rows - packets::TRELLIS_LUT_PACKET_ROWS))
-            ? (gemv_stage_packet_rows - packets::TRELLIS_LUT_PACKET_ROWS)
-            : STAGE_ROWS;
-    threadgroup uint *trellis_lut = HAS_TRELLIS ? reinterpret_cast<threadgroup uint *>(shared) : nullptr;
-    if constexpr (HAS_TRELLIS)
-        packets::stage_trellis_lut<W, U>(trellis_lut, sg * 32u + lane, simdgroups * 32u);
     gemv_rows<W, U, PAIRED, R, (R == 1u)> at;
     constexpr bool prefetch_packets = !(PAIRED && MAXM >= 8u);
     gemv_packets<W, U, PAIRED, R> current;
@@ -414,12 +407,20 @@ inline void gemv_body(thread const In &in, thread const Out &out, thread const W
     if (gemv_emit<COLUMNS>::template ahead<PAIRED, R, MAXM, LANES>() && active && sub < R * MAXM
         && sub % MAXM < m_rows && first_row + sub / MAXM < rows)
         loaded = early<Out>::load(out, sub % MAXM, first_row + sub / MAXM);
-    static_assert(LANES * MAXM <= EFFECTIVE_STAGE_ROWS / (F32 ? 2u : 1u),
+    static_assert(LANES * MAXM <= STAGE_ROWS / (F32 ? 2u : 1u),
         "a chunk holds a packet per lane of every staged row");
     constexpr uint CHUNK_ALIGN = (rht_mode_of<In>::value != 0u && LANES < 8u) ? 8u : LANES;
-    uint chunk = min(packets, (EFFECTIVE_STAGE_ROWS / (F32 ? 2u : 1u) / MAXM) / CHUNK_ALIGN * CHUNK_ALIGN);
-    threadgroup uint4 *words =
-        reinterpret_cast<threadgroup uint4 *>(shared + (HAS_TRELLIS ? packets::TRELLIS_LUT_BYTES : 0u));
+    uint chunk = min(packets, (STAGE_ROWS / (F32 ? 2u : 1u) / MAXM) / CHUNK_ALIGN * CHUNK_ALIGN);
+    constexpr bool USE_TGEM_LUT = TGEM_LUT_SHARED && (MAXM <= 4u || STAGE_ROWS <= 256u)
+        && ((packets::trellis_planes<W>::value >= 2u) || (PAIRED && packets::trellis_planes<U>::value >= 2u));
+    threadgroup uint *tgem_lut = reinterpret_cast<threadgroup uint *>(shared);
+    threadgroup uint4 *words = reinterpret_cast<threadgroup uint4 *>(shared + (USE_TGEM_LUT ? 4096u : 0u));
+    if constexpr (USE_TGEM_LUT) {
+        if constexpr (packets::trellis_planes<W>::value >= 2u)
+            packets::trellis_stage_lut<W>(tgem_lut, sg * 32u + lane, simdgroups * 32u);
+        else
+            packets::trellis_stage_lut<U>(tgem_lut, sg * 32u + lane, simdgroups * 32u);
+    }
     float acc[R][MAXM], acc2[R][MAXM];
     for (uint r = 0; r < R; ++r)
         for (uint m = 0; m < MAXM; ++m)
@@ -438,19 +439,25 @@ inline void gemv_body(thread const In &in, thread const Out &out, thread const W
                     gemv_packets<W, U, PAIRED, R> next;
                     if (first + local + LANES < packets)
                         next.load_simd(w, u, at, first_packet + first + local + LANES, sub);
-                    gemv_accumulate<W, U, PAIRED, R, MAXM, A, F32>(acc, acc2, current, local, count, words, trellis_lut);
+                    if constexpr (USE_TGEM_LUT)
+                        gemv_accumulate_tgem<W, U, PAIRED, R, MAXM, A, F32>(
+                            acc, acc2, current, local, count, words, tgem_lut);
+                    else
+                        gemv_accumulate<W, U, PAIRED, R, MAXM, A, F32>(
+                            acc, acc2, current, local, count, words);
                     current = next;
                 } else {
                     current.load_simd(w, u, at, first_packet + first + local, sub);
-                    gemv_accumulate<W, U, PAIRED, R, MAXM, A, F32>(acc, acc2, current, local, count, words, trellis_lut);
+                    if constexpr (USE_TGEM_LUT)
+                        gemv_accumulate_tgem<W, U, PAIRED, R, MAXM, A, F32>(
+                            acc, acc2, current, local, count, words, tgem_lut);
+                    else
+                        gemv_accumulate<W, U, PAIRED, R, MAXM, A, F32>(
+                            acc, acc2, current, local, count, words);
                 }
             }
         }
     }
-    // Ensure all simdgroups finish reading the staged Trellis LUT before a
-    // caller can invoke `gemv_body` again on the next row slice.
-    if constexpr (HAS_TRELLIS)
-        threadgroup_barrier(mem_flags::mem_threadgroup);
     gemv_emit<COLUMNS>::template run<PAIRED, R, MAXM, LANES>(out, acc, acc2, m_rows, rows, first_row, sub, loaded);
 }
 
@@ -461,21 +468,36 @@ inline void gemv(thread const In &in, thread const Out &out, thread const Weight
 }
 
 template <typename W, uint R, uint MAXM, uint LANES = 32, bool F32 = false,
-    uint STAGE_ROWS = gemv_stage_packet_rows, typename In, typename Out>
+    uint STAGE_ROWS = gemv_stage_packet_rows, bool TGEM_LUT_SHARED = false, typename In, typename Out>
 inline void gemv_runtime(thread const In &in, thread const Out &out, thread const Weights<W> &w,
     uint m_rows, uint rows, uint k, uint tile, threadgroup uchar *shared,
     uint simdgroups, uint sg, uint lane, uint first_packet = 0) {
-    gemv_body<W, W, false, R, MAXM, LANES, false, F32, STAGE_ROWS>(in, out, w, w, m_rows, rows, k, tile, shared,
-        simdgroups, sg, lane, first_packet);
+    gemv_body<W, W, false, R, MAXM, LANES, false, F32, STAGE_ROWS, TGEM_LUT_SHARED>(in, out, w, w, m_rows, rows, k,
+        tile, shared, simdgroups, sg, lane, first_packet);
 }
 
+template <typename W, typename U, bool PAIRED, uint R, uint MAXM, uint LANES,
+    uint STAGE_ROWS = gemv_stage_packet_rows, bool TGEM_LUT_SHARED = false, typename In, typename Out>
+inline void gemv_tile_row(thread const In &in, thread const Out &out, thread const Weights<W> &w,
+    thread const Weights<U> &u, uint m_rows, uint rows, uint k, uint tile, threadgroup uchar *shared,
+    uint simdgroups, uint sg, uint lane);
+
 template <typename G, typename U, uint R, uint MAXM, uint LANES = 32,
-    uint STAGE_ROWS = gemv_stage_packet_rows, typename In, typename Out>
+    uint STAGE_ROWS = gemv_stage_packet_rows, bool TGEM_LUT_SHARED = false, typename In, typename Out>
 inline void gemv_paired_runtime(thread const In &in, thread const Out &out, thread const Weights<G> &gate,
     thread const Weights<U> &up, uint m_rows, uint rows, uint k, uint tile,
     threadgroup uchar *shared, uint simdgroups, uint sg, uint lane) {
-    gemv_body<G, U, true, R, MAXM, LANES, false, false, STAGE_ROWS>(in, out, gate, up, m_rows, rows, k, tile, shared,
-        simdgroups, sg, lane);
+    if constexpr ((packets::trellis_grid<G>::value != 0u || packets::trellis_grid<U>::value != 0u)
+        && (LANES == 8u || LANES == 16u || LANES == 32u) && (LANES % R == 0u)
+        && (STAGE_ROWS / MAXM >= LANES)) {
+        if (gate.tile() > 1u && up.tile() > 1u) {
+            gemv_tile_row<G, U, true, R, MAXM, LANES, STAGE_ROWS, TGEM_LUT_SHARED>(in, out, gate, up, m_rows, rows, k,
+                tile, shared, simdgroups, sg, lane);
+            return;
+        }
+    }
+    gemv_body<G, U, true, R, MAXM, LANES, false, false, STAGE_ROWS, TGEM_LUT_SHARED>(in, out, gate, up, m_rows, rows, k,
+        tile, shared, simdgroups, sg, lane);
 }
 
 // ---------------------------------------------------------------------------
@@ -525,13 +547,6 @@ inline void gemv_classes(thread const In &in, thread const Out &out, thread cons
     uint first_row = (tile * span + within) * R;
     bool active = first_row < rows;
     uint packets = (k + 31u) / 32u;
-    constexpr bool HAS_TRELLIS =
-        (packets::trellis_grid<W>::value != 0u) || (PAIRED && packets::trellis_grid<U>::value != 0u);
-    constexpr uint EFFECTIVE_STAGE_ROWS =
-        HAS_TRELLIS ? (gemv_stage_packet_rows - packets::TRELLIS_LUT_PACKET_ROWS) : gemv_stage_packet_rows;
-    threadgroup uint *trellis_lut = HAS_TRELLIS ? reinterpret_cast<threadgroup uint *>(shared) : nullptr;
-    if constexpr (HAS_TRELLIS)
-        packets::stage_trellis_lut<W, U>(trellis_lut, thread_index, threads);
     gemv_rows<W, U, PAIRED, R> at;
     gemv_packets<W, U, PAIRED, R> current, next;
     if (active) {
@@ -540,9 +555,8 @@ inline void gemv_classes(thread const In &in, thread const Out &out, thread cons
             current.load(w, u, at, sub);
     }
     constexpr uint CHUNK_ALIGN = (rht_mode_of<In>::value != 0u && LANES < 8u) ? 8u : LANES;
-    uint chunk = min(packets, (EFFECTIVE_STAGE_ROWS / MAXM) / CHUNK_ALIGN * CHUNK_ALIGN);
-    threadgroup uint4 *words =
-        reinterpret_cast<threadgroup uint4 *>(shared + (HAS_TRELLIS ? packets::TRELLIS_LUT_BYTES : 0u));
+    uint chunk = min(packets, (gemv_stage_packet_rows / MAXM) / CHUNK_ALIGN * CHUNK_ALIGN);
+    threadgroup uint4 *words = reinterpret_cast<threadgroup uint4 *>(shared);
     float acc[R][MAXM], acc2[R][MAXM];
     for (uint r = 0; r < R; ++r)
         for (uint m = 0; m < MAXM; ++m)
@@ -556,7 +570,7 @@ inline void gemv_classes(thread const In &in, thread const Out &out, thread cons
             for (uint local = sub; local < count; local += LANES) {
                 if (first + local + LANES < packets)
                     next.load(w, u, at, first + local + LANES);
-                gemv_accumulate<W, U, PAIRED, R, MAXM, A>(acc, acc2, current, local, count, words, trellis_lut);
+                gemv_accumulate<W, U, PAIRED, R, MAXM, A>(acc, acc2, current, local, count, words);
                 current = next;
             }
         }
@@ -709,7 +723,7 @@ inline void gemv_recipe_rows(thread const In &x, thread const Out &out, thread c
 // (CLASSES): the walk where it serves, the row mapping otherwise, its
 // activations staged as F32 where the launch's STAGE asks (`gemv_stage`).
 template <typename W, typename U, bool PAIRED, uint R, uint MAXM, uint LANES, bool CLASSES, bool F32,
-    typename In, typename Out>
+    bool TGEM_LUT_SHARED = false, typename In, typename Out>
 inline void gemv_form(thread const In &in, thread const Out &out, thread const Weights<W> &w,
     thread const Weights<U> &u, uint m_rows, uint rows, uint k, uint tile,
     threadgroup uchar *shared, uint simdgroups, uint sg, uint lane) {
@@ -718,8 +732,8 @@ inline void gemv_form(thread const In &in, thread const Out &out, thread const W
             lane);
         return;
     }
-    gemv_body<W, U, PAIRED, R, MAXM, LANES, false, F32>(in, out, w, u, m_rows, rows, k, tile, shared, simdgroups,
-        sg, lane);
+    gemv_body<W, U, PAIRED, R, MAXM, LANES, false, F32, gemv_stage_packet_rows, TGEM_LUT_SHARED>(in, out, w, u, m_rows,
+        rows, k, tile, shared, simdgroups, sg, lane);
 }
 
 // ---------------------------------------------------------------------------
@@ -887,13 +901,15 @@ inline void gemv_walk_load(thread gemv_walk<W> &walk, thread const Weights<W> &w
     walk.next += 1u;
 }
 
-template <typename W, typename U, bool PAIRED, uint R, uint MAXM, uint LANES, typename In, typename Out>
+template <typename W, typename U, bool PAIRED, uint R, uint MAXM, uint LANES, uint STAGE_ROWS,
+    bool TGEM_LUT_SHARED, typename In, typename Out>
 inline void gemv_tile_row(thread const In &in, thread const Out &out, thread const Weights<W> &w,
     thread const Weights<U> &u, uint m_rows, uint rows, uint k, uint tile, threadgroup uchar *shared,
     uint simdgroups, uint sg, uint lane) {
     static_assert(LANES == 32 || LANES == 16 || LANES == 8, "a GEMV row has 8, 16 or 32 packet ranges");
     static_assert(LANES % R == 0, "a thread owns a whole share of its row's ranges");
-    static_assert(gemv_stage_packet_rows / MAXM >= LANES, "a chunk stages a packet of every range");
+    constexpr uint EFFECTIVE_STAGE_ROWS = STAGE_ROWS;
+    static_assert(EFFECTIVE_STAGE_ROWS / MAXM >= LANES, "a chunk stages a packet of every range");
     typedef typename In::activation A;
     constexpr uint sharers = LANES / R;
     uint threads = simdgroups * 32u, thread_index = sg * 32u + lane;
@@ -904,6 +920,101 @@ inline void gemv_tile_row(thread const In &in, thread const Out &out, thread con
     uint n = min(tile * span + within, rows - 1u);
     uint packets = (k + 31u) / 32u;
     gemv_split split{LANES, packets / LANES, packets % LANES};
+    constexpr uint window = (EFFECTIVE_STAGE_ROWS / MAXM) / LANES;
+    constexpr bool USE_TGEM_LUT = TGEM_LUT_SHARED && (MAXM <= 4u || STAGE_ROWS <= 256u)
+        && ((packets::trellis_planes<W>::value >= 2u) || (PAIRED && packets::trellis_planes<U>::value >= 2u));
+    threadgroup uint *tgem_lut = reinterpret_cast<threadgroup uint *>(shared);
+    threadgroup uint4 *words = reinterpret_cast<threadgroup uint4 *>(shared + (USE_TGEM_LUT ? 4096u : 0u));
+    if constexpr (USE_TGEM_LUT) {
+        if constexpr (packets::trellis_planes<W>::value >= 2u)
+            packets::trellis_stage_lut<W>(tgem_lut, thread_index, threads);
+        else
+            packets::trellis_stage_lut<U>(tgem_lut, thread_index, threads);
+    }
+    float acc[R][MAXM], acc2[R][MAXM];
+    PROJECTION_UNROLL
+    for (uint j = 0; j < R; ++j) {
+        PROJECTION_UNROLL
+        for (uint m = 0; m < MAXM; ++m)
+            acc[j][m] = acc2[j][m] = 0.0f;
+    }
+    constexpr bool SEQ_PAIRED_TRELLIS = PAIRED && (MAXM == 1u)
+        && (packets::trellis_grid<W>::value != 0u || packets::trellis_grid<U>::value != 0u);
+    bool ran_seq_paired = false;
+    if constexpr (SEQ_PAIRED_TRELLIS) {
+        if (split.longest() <= window) {
+            ran_seq_paired = true;
+            gemv_chunk chunk = gemv_chunk_at(split, 0u, window);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            gemv_stage_chunk<1u>(in, m_rows, chunk, words, thread_index, threads);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const uint slots = chunk.slots();
+            const uint iters = (split.extra == 0u ? chunk.shorter : chunk.longer);
+            {
+                typename Weights<W>::located a_at = w.locate(n);
+                gemv_walk<W> a[R];
+                PROJECTION_UNROLL
+                for (uint j = 0; j < R; ++j) {
+                    const uint range = share * R + j;
+                    a[j].next = split.start(range);
+                    a[j].end = a[j].next + split.length(range);
+                    gemv_walk_load(a[j], w, a_at, true);
+                }
+                for (uint at = 0; at < iters; ++at) {
+                    PROJECTION_UNROLL
+                    for (uint j = 0; j < R; ++j) {
+                        const uint range = share * R + j;
+                        if (at < chunk.count(range)) {
+                            a[j].current = a[j].ahead;
+                            gemv_walk_load(a[j], w, a_at, false);
+                            PROJECTION_UNROLL
+                            for (uint step = 0; step < 4; ++step) {
+                                float4 ae, ao, xe, xo;
+                                if constexpr (USE_TGEM_LUT)
+                                    gemv_step_weights_tgem<W>(a[j].current, step, tgem_lut, ae, ao);
+                                else
+                                    gemv_step_weights<W>(a[j].current, step, ae, ao);
+                                A::split8(words[gemv_word(chunk.slot(range) + at, step, 0u, slots)], xe, xo);
+                                acc[j][0] = gemv_step_add<W>(acc[j][0], a[j].current, step, ae, ao, xe, xo);
+                            }
+                        }
+                    }
+                }
+            }
+            {
+                typename Weights<U>::located b_at = u.locate(n);
+                gemv_walk<U> b[R];
+                PROJECTION_UNROLL
+                for (uint j = 0; j < R; ++j) {
+                    const uint range = share * R + j;
+                    b[j].next = split.start(range);
+                    b[j].end = b[j].next + split.length(range);
+                    gemv_walk_load(b[j], u, b_at, true);
+                }
+                for (uint at = 0; at < iters; ++at) {
+                    PROJECTION_UNROLL
+                    for (uint j = 0; j < R; ++j) {
+                        const uint range = share * R + j;
+                        if (at < chunk.count(range)) {
+                            b[j].current = b[j].ahead;
+                            gemv_walk_load(b[j], u, b_at, false);
+                            PROJECTION_UNROLL
+                            for (uint step = 0; step < 4; ++step) {
+                                float4 be, bo, xe, xo;
+                                if constexpr (USE_TGEM_LUT)
+                                    gemv_step_weights_tgem<U>(b[j].current, step, tgem_lut, be, bo);
+                                else
+                                    gemv_step_weights<U>(b[j].current, step, be, bo);
+                                A::split8(words[gemv_word(chunk.slot(range) + at, step, 0u, slots)], xe, xo);
+                                acc2[j][0] = gemv_step_add<U>(acc2[j][0], b[j].current, step, be, bo, xe, xo);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (!ran_seq_paired) {
     typename Weights<W>::located a_at = w.locate(n);
     typename Weights<U>::located b_at = u.locate(n);
     gemv_walk<W> a[R];
@@ -919,15 +1030,6 @@ inline void gemv_tile_row(thread const In &in, thread const Out &out, thread con
             b[j].end = a[j].end;
             gemv_walk_load(b[j], u, b_at, true);
         }
-    }
-    constexpr uint window = (gemv_stage_packet_rows / MAXM) / LANES;
-    threadgroup uint4 *words = reinterpret_cast<threadgroup uint4 *>(shared);
-    float acc[R][MAXM], acc2[R][MAXM];
-    PROJECTION_UNROLL
-    for (uint j = 0; j < R; ++j) {
-        PROJECTION_UNROLL
-        for (uint m = 0; m < MAXM; ++m)
-            acc[j][m] = acc2[j][m] = 0.0f;
     }
     for (uint offset = 0; offset < split.longest(); offset += window) {
         gemv_chunk chunk = gemv_chunk_at(split, offset, window);
@@ -952,9 +1054,15 @@ inline void gemv_tile_row(thread const In &in, thread const Out &out, thread con
                     PROJECTION_UNROLL
                     for (uint step = 0; step < 4; ++step) {
                         float4 ae, ao, be, bo;
-                        gemv_step_weights<W>(a[j].current, step, ae, ao);
-                        if (PAIRED)
-                            gemv_step_weights<U>(b[j].current, step, be, bo);
+                        if constexpr (USE_TGEM_LUT) {
+                            gemv_step_weights_tgem<W>(a[j].current, step, tgem_lut, ae, ao);
+                            if (PAIRED)
+                                gemv_step_weights_tgem<U>(b[j].current, step, tgem_lut, be, bo);
+                        } else {
+                            gemv_step_weights<W>(a[j].current, step, ae, ao);
+                            if (PAIRED)
+                                gemv_step_weights<U>(b[j].current, step, be, bo);
+                        }
                         PROJECTION_UNROLL
                         for (uint m = 0; m < MAXM; ++m) {
                             float4 xe, xo;
@@ -968,35 +1076,74 @@ inline void gemv_tile_row(thread const In &in, thread const Out &out, thread con
             }
         }
     }
-    // Each activation row's sums cross the threadgroup in a round of their
-    // own: every thread publishes its ranges' sum and the row's first thread
-    // adds them.
+    }
+    // Cross-threadgroup reduction: batch all `m < m_rows` into a single pair of
+    // barriers whenever all rows' partials fit in the staged TGEM buffer
+    // (cuts 16 barriers -> 2 barriers at M = 8); fall back to one-row-at-a-time
+    // only when the threadgroup buffer is smaller.
     threadgroup float *sums = reinterpret_cast<threadgroup float *>(shared);
+    const uint avail_floats = min(packets * MAXM, EFFECTIVE_STAGE_ROWS) * 16u;
+    const uint need_floats = m_rows * threads * (PAIRED ? 2u : 1u);
     with_static_round(out, [&](auto resolved) {
-        PROJECTION_UNROLL
-        for (uint m = 0; m < MAXM; ++m) {
-            if (m < m_rows) {
-                float own[R], own2[R];
-                PROJECTION_UNROLL
-                for (uint j = 0; j < R; ++j) {
-                    own[j] = acc[j][m];
-                    own2[j] = acc2[j][m];
-                }
-                // The staged activations (and the previous round) are read
-                // before the sums overwrite them.
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                sums[thread_index] = gemv_pair_sum<R>(own);
-                if (PAIRED)
-                    sums[threads + thread_index] = gemv_pair_sum<R>(own2);
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                if (active && share == 0u) {
-                    float part[sharers], part2[sharers];
+        if (MAXM > 1u && need_floats <= avail_floats) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            PROJECTION_UNROLL
+            for (uint m = 0; m < MAXM; ++m) {
+                if (m < m_rows) {
+                    float own[R], own2[R];
                     PROJECTION_UNROLL
-                    for (uint s = 0; s < sharers; ++s) {
-                        part[s] = sums[within + s * span];
-                        part2[s] = PAIRED ? sums[threads + within + s * span] : 0.0f;
+                    for (uint j = 0; j < R; ++j) {
+                        own[j] = acc[j][m];
+                        own2[j] = acc2[j][m];
                     }
-                    emit<PAIRED>::run(resolved, m, n, gemv_pair_sum<sharers>(part), gemv_pair_sum<sharers>(part2));
+                    const uint base = m * threads * (PAIRED ? 2u : 1u);
+                    sums[base + thread_index] = gemv_pair_sum<R>(own);
+                    if (PAIRED)
+                        sums[base + threads + thread_index] = gemv_pair_sum<R>(own2);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (active && share == 0u) {
+                PROJECTION_UNROLL
+                for (uint m = 0; m < MAXM; ++m) {
+                    if (m < m_rows) {
+                        const uint base = m * threads * (PAIRED ? 2u : 1u);
+                        float part[sharers], part2[sharers];
+                        PROJECTION_UNROLL
+                        for (uint s = 0; s < sharers; ++s) {
+                            part[s] = sums[base + within + s * span];
+                            part2[s] = PAIRED ? sums[base + threads + within + s * span] : 0.0f;
+                        }
+                        emit<PAIRED>::run(resolved, m, n, gemv_pair_sum<sharers>(part), gemv_pair_sum<sharers>(part2));
+                    }
+                }
+            }
+        } else {
+            PROJECTION_UNROLL
+            for (uint m = 0; m < MAXM; ++m) {
+                if (m < m_rows) {
+                    float own[R], own2[R];
+                    PROJECTION_UNROLL
+                    for (uint j = 0; j < R; ++j) {
+                        own[j] = acc[j][m];
+                        own2[j] = acc2[j][m];
+                    }
+                    // The staged activations (and the previous round) are read
+                    // before the sums overwrite them.
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    sums[thread_index] = gemv_pair_sum<R>(own);
+                    if (PAIRED)
+                        sums[threads + thread_index] = gemv_pair_sum<R>(own2);
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    if (active && share == 0u) {
+                        float part[sharers], part2[sharers];
+                        PROJECTION_UNROLL
+                        for (uint s = 0; s < sharers; ++s) {
+                            part[s] = sums[within + s * span];
+                            part2[s] = PAIRED ? sums[threads + within + s * span] : 0.0f;
+                        }
+                        emit<PAIRED>::run(resolved, m, n, gemv_pair_sum<sharers>(part), gemv_pair_sum<sharers>(part2));
+                    }
                 }
             }
         }
@@ -1047,7 +1194,8 @@ struct SharedGlobals {
     float at(uint m) const { return g[m]; }
 };
 
-template <typename W, typename U, bool PAIRED, uint R, uint LANES, uint SIMDGROUPS, typename RawIn, typename Out>
+template <typename W, typename U, bool PAIRED, uint R, uint LANES, uint SIMDGROUPS, bool TGEM_LUT_SHARED = false,
+    typename RawIn, typename Out>
 inline void gemv_prestaged_one(thread const RawIn &raw, thread const Out &out, thread const Weights<W> &w,
     thread const Weights<U> &u, uint rows, uint k, uint tile, threadgroup uchar *shared, uint sg, uint lane) {
     static_assert(LANES == 32 || LANES == 16 || LANES == 8, "a GEMV lane group is 8, 16 or 32 lanes");
@@ -1056,11 +1204,6 @@ inline void gemv_prestaged_one(thread const RawIn &raw, thread const Out &out, t
     const uint first_row = ((tile * SIMDGROUPS + sg) * (32u / LANES) + group) * R;
     const bool active = first_row < rows;
     const uint packets = k >> 5u;
-    constexpr bool HAS_TRELLIS =
-        (packets::trellis_grid<W>::value != 0u) || (PAIRED && packets::trellis_grid<U>::value != 0u);
-    threadgroup uint *trellis_lut = HAS_TRELLIS ? reinterpret_cast<threadgroup uint *>(shared) : nullptr;
-    if constexpr (HAS_TRELLIS)
-        packets::stage_trellis_lut<W, U>(trellis_lut, sg * 32u + lane, SIMDGROUPS * 32u);
     constexpr bool preload_before_stage = !(PAIRED && R >= 4u);
     gemv_rows<W, U, PAIRED, R, (R == 1u)> at;
     gemv_packets<W, U, PAIRED, R> current;
@@ -1074,11 +1217,20 @@ inline void gemv_prestaged_one(thread const RawIn &raw, thread const Out &out, t
     typename early<Out>::values loaded = {};
     if (gemv_emit<false>::template ahead<PAIRED, R, 1u, LANES>() && active && sub < R && first_row + sub < rows)
         loaded = early<Out>::load(out, 0u, first_row + sub);
-    threadgroup uchar *stage_shared = shared + (HAS_TRELLIS ? packets::TRELLIS_LUT_BYTES : 0u);
-    threadgroup uint4 *words = reinterpret_cast<threadgroup uint4 *>(stage_shared);
-    if (rht_mode_of<RawIn>::value != 0u || (HAS_TRELLIS && k < 512u)
-        || !ordered_stage_single_gemv_words<SIMDGROUPS>(raw, k, stage_shared, sg, lane)) {
-        threadgroup float *smem_inv = reinterpret_cast<threadgroup float *>(stage_shared);
+    constexpr bool USE_TGEM_LUT = TGEM_LUT_SHARED
+        && ((packets::trellis_planes<W>::value >= 2u) || (PAIRED && packets::trellis_planes<U>::value >= 2u));
+    threadgroup uint *tgem_lut = reinterpret_cast<threadgroup uint *>(shared);
+    threadgroup uchar *stage_buf = shared + (USE_TGEM_LUT ? 4096u : 0u);
+    if constexpr (USE_TGEM_LUT) {
+        if constexpr (packets::trellis_planes<W>::value >= 2u)
+            packets::trellis_stage_lut<W>(tgem_lut, sg * 32u + lane, SIMDGROUPS * 32u);
+        else
+            packets::trellis_stage_lut<U>(tgem_lut, sg * 32u + lane, SIMDGROUPS * 32u);
+    }
+    threadgroup uint4 *words = reinterpret_cast<threadgroup uint4 *>(stage_buf);
+    if (rht_mode_of<RawIn>::value != 0u
+        || !ordered_stage_single_gemv_words<SIMDGROUPS>(raw, k, stage_buf, sg, lane)) {
+        threadgroup float *smem_inv = reinterpret_cast<threadgroup float *>(stage_buf);
         raw.ordered_inverses(1u, smem_inv, sg, lane, SIMDGROUPS);
         const float inv0 = smem_inv[0];
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1099,7 +1251,10 @@ inline void gemv_prestaged_one(thread const RawIn &raw, thread const Out &out, t
             gemv_packets<W, U, PAIRED, R> next;
             if (local + LANES < packets)
                 next.load_simd(w, u, at, local + LANES, sub);
-            gemv_accumulate<W, U, PAIRED, R, 1u, A>(acc, acc2, current, local, packets, words, trellis_lut);
+            if constexpr (USE_TGEM_LUT)
+                gemv_accumulate_tgem<W, U, PAIRED, R, 1u, A>(acc, acc2, current, local, packets, words, tgem_lut);
+            else
+                gemv_accumulate<W, U, PAIRED, R, 1u, A>(acc, acc2, current, local, packets, words);
             current = next;
         }
     }
@@ -1137,6 +1292,229 @@ struct RowOffsetOut {
     void store_pair(uint m, uint n, float gate, float up) const { base_out.store_pair(row_offset + m, n, gate, up); }
 };
 
+#if SEISMIC_HAS_TENSOR_OPS
+// Direct-to-register Metal 4 NAX 4-way K-split for `ordered_gemv8` paired
+// Trellis segments (`routed_route_shared` `shared_gate` + `shared_up`):
+// `SIMDGROUPS == 8`, 16 paired output rows per threadgroup (`sg 0..3` split K
+// across `w0`, `sg 4..7` split K across `w1`), holding RMS inverses in
+// registers (`inv_lane`, 0 static TGEM bytes) so `16384 B` fits 2 TGs/core
+// on `el4p1`, with `tgem_lut` at `shared + 16384` for `PLANES >= 2`.
+template <typename W0, typename W1, typename RawIn, typename Out>
+static void gemv_unordered_trellis_reg_16x8x32_ksplit(thread const RawIn &raw, float inv_lane, thread const Out &out,
+    thread const Weights<W0> &w0, thread const Weights<W1> &w1, uint m_rows, uint rows, uint k, uint tile,
+    threadgroup uchar *shared, uint sg, uint lane) {
+    typedef typename RawIn::activation A;
+    typedef typename A::native E;
+    constexpr bool USE_BF16_LEFT = metal::is_same<E, bfloat>::value && packets::trellis_bf16_exact<W0>::value
+        && packets::trellis_bf16_exact<W1>::value;
+    typedef metal::conditional_t<USE_BF16_LEFT, bfloat, half> LeftE;
+    constexpr bool USE_TGEM_LUT = (packets::trellis_planes<W0>::value >= 2u)
+        || (packets::trellis_planes<W1>::value >= 2u);
+    constexpr uint RHT_MODE = rht_mode_of<RawIn>::value;
+    threadgroup E *staged_a = reinterpret_cast<threadgroup E *>(shared);
+    threadgroup uint *tgem_lut = reinterpret_cast<threadgroup uint *>(shared + 16384u);
+
+    typedef metal::extents<int32_t, 32, 8> right_extents;
+    typedef metal::tensor<threadgroup E, right_extents, metal::tensor_inline> right_tensor;
+    typedef mpp::tensor_ops::matmul2d<
+        mpp::tensor_ops::matmul2d_descriptor(16, 8, 32, false, true, false,
+            mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
+        metal::execution_simdgroup> operation;
+    typedef mpp::tensor_ops::matmul2d<
+        mpp::tensor_ops::matmul2d_descriptor(16, 8, 32, false, true, false,
+            mpp::tensor_ops::matmul2d_descriptor::mode::multiply),
+        metal::execution_simdgroup> mul_operation;
+    operation op;
+    mul_operation mul_op;
+    typedef decltype(op.template get_left_input_cooperative_tensor<LeftE, E, float>()) left_t;
+    typedef decltype(op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<left_t>,
+        right_tensor, float>()) destination;
+
+    const uint r = ((lane >> 1u) & 3u) + ((lane >> 4u) & 1u) * 4u;
+    const uint q = (lane & 1u) + ((lane >> 3u) & 1u) * 2u;
+    const uint tid = sg * 32u + lane;
+    if constexpr (USE_TGEM_LUT) {
+        if constexpr (packets::trellis_planes<W0>::value >= 2u)
+            packets::trellis_stage_lut<W0>(tgem_lut, tid, 256u);
+        else
+            packets::trellis_stage_lut<W1>(tgem_lut, tid, 256u);
+    }
+    const bool is_up = sg >= 4u;
+    const uint ks = sg & 3u;
+    const uint sg_row0 = tile * 16u;
+    const bool active = sg_row0 < rows;
+    const uint n0 = min(sg_row0 + r, rows - 1u);
+    const uint n1 = min(sg_row0 + r + 8u, rows - 1u);
+    const typename Weights<W0>::located at0_0 = w0.locate(n0);
+    const typename Weights<W0>::located at0_1 = w0.locate(n1);
+    const typename Weights<W1>::located at1_0 = w1.locate(n0);
+    const typename Weights<W1>::located at1_1 = w1.locate(n1);
+
+    destination acc = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<left_t>,
+        right_tensor, float>();
+    destination partial = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<left_t>,
+        right_tensor, float>();
+    PROJECTION_UNROLL
+    for (uint16_t e = 0; e < acc.get_capacity(); ++e) {
+        if (acc.is_valid_element(e))
+            acc[e] = 0.0f;
+    }
+
+    auto pack_left = [](thread left_t &left, vec<LeftE, 4> r0_lo, vec<LeftE, 4> r0_hi,
+        vec<LeftE, 4> r1_lo, vec<LeftE, 4> r1_hi) {
+        left[0] = r0_lo.x;  left[1] = r0_lo.y;  left[2] = r0_lo.z;  left[3] = r0_lo.w;
+        left[4] = r1_lo.x;  left[5] = r1_lo.y;  left[6] = r1_lo.z;  left[7] = r1_lo.w;
+        left[8] = r0_hi.x;  left[9] = r0_hi.y;  left[10] = r0_hi.z; left[11] = r0_hi.w;
+        left[12] = r1_hi.x; left[13] = r1_hi.y; left[14] = r1_hi.z; left[15] = r1_hi.w;
+    };
+
+    for (uint k0 = 0u; k0 < k; k0 += 1024u) {
+        const uint chunk_sbs = min(4u, (k - k0) >> 8u);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint stage_rows = (k0 > 0u) ? m_rows : 8u;
+        if constexpr (RHT_MODE != 0u) {
+            for (uint mb = sg; mb < stage_rows * chunk_sbs; mb += 8u) {
+                const uint m = mb / chunk_sbs;
+                const uint sb = mb - m * chunk_sbs;
+                const uint col = lane << 3u;
+                const float inv_m = metal::simd_shuffle(inv_lane, ushort(m & 7u));
+                float4 even = float4(0.0f), odd = float4(0.0f);
+                if (m < m_rows) {
+                    raw.load8(m, k0 + (sb << 8u) + col, inv_m, even, odd);
+                    float v[8] = {even.x, odd.x, even.y, odd.y, even.z, odd.z, even.w, odd.w};
+                    rht::fwht_256_simdgroup_mode<RHT_MODE>(v, lane);
+                    even = float4(A::round(v[0]), A::round(v[2]), A::round(v[4]), A::round(v[6]));
+                    odd = float4(A::round(v[1]), A::round(v[3]), A::round(v[5]), A::round(v[7]));
+                }
+                threadgroup vec<E, 4> *dst = reinterpret_cast<threadgroup vec<E, 4> *>(
+                    staged_a + sb * 2048u + m * 256u + col);
+                dst[0] = vec<E, 4>(E(even.x), E(odd.x), E(even.y), E(odd.y));
+                dst[1] = vec<E, 4>(E(even.z), E(odd.z), E(even.w), E(odd.w));
+            }
+        } else {
+            const uint items = stage_rows * chunk_sbs * 32u;
+            for (uint base = 0u; base < items; base += 256u) {
+                const uint item = base + tid;
+                const bool in_range = item < items;
+                const uint sb_g = in_range ? (item % (chunk_sbs * 32u)) : 0u;
+                const uint m = in_range ? (item / (chunk_sbs * 32u)) : 0u;
+                const float inv_m = metal::simd_shuffle(inv_lane, ushort(m & 7u));
+                if (in_range) {
+                    const uint sb = sb_g >> 5u;
+                    const uint g = sb_g & 31u;
+                    float4 even = float4(0.0f), odd = float4(0.0f);
+                    if (m < m_rows)
+                        raw.load8(m, k0 + (sb << 8u) + (g << 3u), inv_m, even, odd);
+                    threadgroup vec<E, 4> *dst = reinterpret_cast<threadgroup vec<E, 4> *>(
+                        staged_a + sb * 2048u + m * 256u + (g << 3u));
+                    dst[0] = vec<E, 4>(E(even.x), E(odd.x), E(even.y), E(odd.y));
+                    dst[1] = vec<E, 4>(E(even.z), E(odd.z), E(even.w), E(odd.w));
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (!active || ks >= chunk_sbs)
+            continue;
+        const uint p0 = ((k0 >> 8u) + ks) * 8u;
+        threadgroup E *a_sb = staged_a + ks * 2048u;
+        if (!is_up) {
+            typename packets::TrellisReg16x32<W0>::state run0;
+            typename packets::TrellisReg16x32<W0>::packet cur =
+                packets::TrellisReg16x32<W0>::load(at0_0, at0_1, p0, q, true, run0);
+            typename packets::TrellisReg16x32<W0>::packet nxt;
+            for (uint local = 0u; local < 8u; ++local) {
+                if (local + 1u < 8u)
+                    nxt = packets::TrellisReg16x32<W0>::load(at0_0, at0_1, p0 + local + 1u, q, false, run0);
+                right_tensor right_tile(a_sb + 32u * local, right_extents(), metal::array<int32_t, 2>{1, 256});
+                left_t left = op.template get_left_input_cooperative_tensor<LeftE, E, float>();
+                vec<LeftE, 4> r0_lo, r0_hi, r1_lo, r1_hi;
+                if constexpr (USE_TGEM_LUT)
+                    packets::TrellisReg16x32<W0>::template decode_rows_tgem<LeftE>(cur, q, tgem_lut, r0_lo, r0_hi, r1_lo, r1_hi);
+                else
+                    packets::TrellisReg16x32<W0>::template decode_rows<LeftE>(cur, q, r0_lo, r0_hi, r1_lo, r1_hi);
+                pack_left(left, r0_lo, r0_hi, r1_lo, r1_hi);
+                if (local == 0u)
+                    mul_op.run(left, right_tile, partial);
+                else
+                    op.run(left, right_tile, partial);
+                if (local == 7u) {
+                    float s0, s1;
+                    packets::TrellisReg16x32<W0>::scales(cur, q, s0, s1);
+                    PROJECTION_UNROLL
+                    for (uint16_t e = 0; e < acc.get_capacity(); ++e) {
+                        if (acc.is_valid_element(e)) {
+                            const uint n_loc = uint(acc.get_multidimensional_index(e)[1]);
+                            acc[e] = metal::fma(partial[e], (n_loc < 8u) ? s0 : s1, acc[e]);
+                        }
+                    }
+                }
+                cur = nxt;
+            }
+        } else {
+            typename packets::TrellisReg16x32<W1>::state run1;
+            typename packets::TrellisReg16x32<W1>::packet cur =
+                packets::TrellisReg16x32<W1>::load(at1_0, at1_1, p0, q, true, run1);
+            typename packets::TrellisReg16x32<W1>::packet nxt;
+            for (uint local = 0u; local < 8u; ++local) {
+                if (local + 1u < 8u)
+                    nxt = packets::TrellisReg16x32<W1>::load(at1_0, at1_1, p0 + local + 1u, q, false, run1);
+                right_tensor right_tile(a_sb + 32u * local, right_extents(), metal::array<int32_t, 2>{1, 256});
+                left_t left = op.template get_left_input_cooperative_tensor<LeftE, E, float>();
+                vec<LeftE, 4> r0_lo, r0_hi, r1_lo, r1_hi;
+                if constexpr (USE_TGEM_LUT)
+                    packets::TrellisReg16x32<W1>::template decode_rows_tgem<LeftE>(cur, q, tgem_lut, r0_lo, r0_hi, r1_lo, r1_hi);
+                else
+                    packets::TrellisReg16x32<W1>::template decode_rows<LeftE>(cur, q, r0_lo, r0_hi, r1_lo, r1_hi);
+                pack_left(left, r0_lo, r0_hi, r1_lo, r1_hi);
+                if (local == 0u)
+                    mul_op.run(left, right_tile, partial);
+                else
+                    op.run(left, right_tile, partial);
+                if (local == 7u) {
+                    float s0, s1;
+                    packets::TrellisReg16x32<W1>::scales(cur, q, s0, s1);
+                    PROJECTION_UNROLL
+                    for (uint16_t e = 0; e < acc.get_capacity(); ++e) {
+                        if (acc.is_valid_element(e)) {
+                            const uint n_loc = uint(acc.get_multidimensional_index(e)[1]);
+                            acc[e] = metal::fma(partial[e], (n_loc < 8u) ? s0 : s1, acc[e]);
+                        }
+                    }
+                }
+                cur = nxt;
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!active)
+        return;
+    threadgroup float *reduce_buf = reinterpret_cast<threadgroup float *>(staged_a);
+    PROJECTION_UNROLL
+    for (uint16_t e = 0; e < acc.get_capacity(); ++e) {
+        if (acc.is_valid_element(e)) {
+            auto idx = acc.get_multidimensional_index(e);
+            reduce_buf[(sg * 16u + uint(idx[1])) * 8u + uint(idx[0])] = acc[e];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 128u) {
+        const uint n_loc = tid >> 3u;
+        const uint m_loc = tid & 7u;
+        if (m_loc < m_rows && sg_row0 + n_loc < rows) {
+            const float g_sum = reduce_buf[(0u * 16u + n_loc) * 8u + m_loc]
+                + reduce_buf[(1u * 16u + n_loc) * 8u + m_loc]
+                + reduce_buf[(2u * 16u + n_loc) * 8u + m_loc]
+                + reduce_buf[(3u * 16u + n_loc) * 8u + m_loc];
+            const float u_sum = reduce_buf[(4u * 16u + n_loc) * 8u + m_loc]
+                + reduce_buf[(5u * 16u + n_loc) * 8u + m_loc]
+                + reduce_buf[(6u * 16u + n_loc) * 8u + m_loc]
+                + reduce_buf[(7u * 16u + n_loc) * 8u + m_loc];
+            out.store_pair(m_loc, sg_row0 + n_loc, g_sum, u_sum);
+        }
+    }
+}
+#endif
+
 template <typename W0, typename W1, bool PAIRED, uint ROWS, uint MAXM, uint LANES, int RECIPE, uint SIMDGROUPS,
     uint STATIC_K = 0u, typename RawIn, typename Out>
 __attribute__((noinline))
@@ -1150,13 +1528,13 @@ static void unordered_from_ordered_maxm_run(thread const RawIn &raw, thread cons
             && ((STATIC_K >> 5u) <= mixed_gemv_stage_packet_rows);
         if constexpr (PRESTAGED_ONLY) {
             if (m == 1u) {
-                gemv_prestaged_one<W0, W1, PAIRED, ROWS, LANES, SIMDGROUPS>(
+                gemv_prestaged_one<W0, W1, PAIRED, ROWS, LANES, SIMDGROUPS, true>(
                     raw, out, w0, w1, n, k, tile, shared, sg, lane);
             }
         } else {
             if constexpr (MAXM == 1u) {
                 if (m == 1u && k > 0u && (k & 31u) == 0u && (k >> 5u) <= mixed_gemv_stage_packet_rows) {
-                    gemv_prestaged_one<W0, W1, PAIRED, ROWS, LANES, SIMDGROUPS>(
+                    gemv_prestaged_one<W0, W1, PAIRED, ROWS, LANES, SIMDGROUPS, true>(
                         raw, out, w0, w1, n, k, tile, shared, sg, lane);
                     return;
                 }
@@ -1167,36 +1545,64 @@ static void unordered_from_ordered_maxm_run(thread const RawIn &raw, thread cons
                 metal::min(((k + 31u) >> 5u) * MAXM, mixed_gemv_stage_packet_rows) * 64u);
             threadgroup float *smem = reinterpret_cast<threadgroup float *>(shared);
             raw.ordered_inverses_sram(m, smem, smem, avail_bytes >> 2u, sg, lane, SIMDGROUPS);
-            if (sg == 0u && lane < MAXM)
-                inv_smem[lane] = (lane < m) ? smem[lane] : 0.0f;
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            SharedOrderedNorm<RawIn> input{raw, inv_smem};
-            if constexpr (USE_BATCH && rht_mode_of<RawIn>::value != 0u) {
-                for (uint base = 0u; base < m; base += 8u) {
-                    const uint chunk = metal::min(8u, m - base);
-                    const RowOffsetIn<SharedOrderedNorm<RawIn>> sliced_in{input, base};
-                    const RowOffsetOut<Out> sliced_out{out, base};
-                    // `ordered_gemv16` grids 8 output channels per SIMD group
-                    // (`dense.seismic:311`); `R = 2, LANES = 8` covers 2 * 32 / 8 = 8
-                    // channels per SIMD group regardless of the entry's tuned ROWS/LANES.
-                    gemv_body<W0, W1, PAIRED, 2u, 8u, 8u, false, false, mixed_gemv_stage_packet_rows>(
-                        sliced_in, sliced_out, w0, w1, chunk, n, k, tile, shared, SIMDGROUPS, sg, lane);
-                }
-            } else if constexpr (USE_BATCH) {
-                constexpr uint NB = (MAXM <= 8u) ? 1u : 2u;
-                unordered_gemv_batch_run<W0, W1, PAIRED, NB>(
-                    input, out, w0, w1, m, n, k, tile, shared, SIMDGROUPS, sg, lane);
-            } else if constexpr (MAXM == 8u && PAIRED && ROWS > 2u) {
-                for (uint base = 0u; base < m; base += 4u) {
-                    const uint chunk = metal::min(4u, m - base);
-                    const RowOffsetIn<SharedOrderedNorm<RawIn>> sliced_in{input, base};
-                    const RowOffsetOut<Out> sliced_out{out, base};
-                    gemv_body<W0, W1, PAIRED, ROWS, 4u, LANES, false, false, mixed_gemv_stage_packet_rows>(
-                        sliced_in, sliced_out, w0, w1, chunk, n, k, tile, shared, SIMDGROUPS, sg, lane);
-                }
+            constexpr bool KSPLIT_STATIC =
+#if SEISMIC_HAS_TENSOR_OPS
+                (MAXM == 8u) && PAIRED && (SIMDGROUPS == 8u)
+                && (ROWS * (32u / LANES) == 2u)
+                && (packets::trellis_grid<W0>::value != 0u) && (packets::trellis_grid<W1>::value != 0u)
+                && (STATIC_K >= 1024u) && ((STATIC_K & 255u) == 0u);
+#else
+                false;
+#endif
+            if constexpr (KSPLIT_STATIC) {
+#if SEISMIC_HAS_TENSOR_OPS
+                const float inv_lane = (lane < MAXM && lane < m) ? smem[lane] : 0.0f;
+                gemv_unordered_trellis_reg_16x8x32_ksplit<W0, W1>(
+                    raw, inv_lane, out, w0, w1, m, n, k, tile, shared, sg, lane);
+#endif
             } else {
-                gemv_body<W0, W1, PAIRED, ROWS, MAXM, LANES, false, false, mixed_gemv_stage_packet_rows>(
-                    input, out, w0, w1, m, n, k, tile, shared, SIMDGROUPS, sg, lane);
+                if (sg == 0u && lane < MAXM)
+                    inv_smem[lane] = (lane < m) ? smem[lane] : 0.0f;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                SharedOrderedNorm<RawIn> input{raw, inv_smem};
+#if SEISMIC_HAS_TENSOR_OPS
+                if constexpr (MAXM == 8u && PAIRED && SIMDGROUPS == 8u && (ROWS * (32u / LANES) == 2u)
+                    && (packets::trellis_grid<W0>::value != 0u) && (packets::trellis_grid<W1>::value != 0u)) {
+                    if (k >= 1024u && (k & 255u) == 0u) {
+                        const float inv_lane = (lane < MAXM && lane < m) ? inv_smem[lane] : 0.0f;
+                        gemv_unordered_trellis_reg_16x8x32_ksplit<W0, W1>(
+                            raw, inv_lane, out, w0, w1, m, n, k, tile, shared, sg, lane);
+                        return;
+                    }
+                }
+#endif
+                if constexpr (USE_BATCH && rht_mode_of<RawIn>::value != 0u) {
+                    for (uint base = 0u; base < m; base += 8u) {
+                        const uint chunk = metal::min(8u, m - base);
+                        const RowOffsetIn<SharedOrderedNorm<RawIn>> sliced_in{input, base};
+                        const RowOffsetOut<Out> sliced_out{out, base};
+                        // `ordered_gemv16` grids 8 output channels per SIMD group
+                        // (`dense.seismic:311`); `R = 2, LANES = 8` covers 2 * 32 / 8 = 8
+                        // channels per SIMD group regardless of the entry's tuned ROWS/LANES.
+                        gemv_body<W0, W1, PAIRED, 2u, 8u, 8u, false, false, mixed_gemv_stage_packet_rows, false>(
+                            sliced_in, sliced_out, w0, w1, chunk, n, k, tile, shared, SIMDGROUPS, sg, lane);
+                    }
+                } else if constexpr (USE_BATCH) {
+                    constexpr uint NB = (MAXM <= 8u) ? 1u : 2u;
+                    unordered_gemv_batch_run<W0, W1, PAIRED, NB>(
+                        input, out, w0, w1, m, n, k, tile, shared, SIMDGROUPS, sg, lane);
+                } else if constexpr (MAXM == 8u && PAIRED && ROWS > 2u) {
+                    for (uint base = 0u; base < m; base += 4u) {
+                        const uint chunk = metal::min(4u, m - base);
+                        const RowOffsetIn<SharedOrderedNorm<RawIn>> sliced_in{input, base};
+                        const RowOffsetOut<Out> sliced_out{out, base};
+                        gemv_body<W0, W1, PAIRED, ROWS, 4u, LANES, false, false, mixed_gemv_stage_packet_rows, true>(
+                            sliced_in, sliced_out, w0, w1, chunk, n, k, tile, shared, SIMDGROUPS, sg, lane);
+                    }
+                } else {
+                    gemv_body<W0, W1, PAIRED, ROWS, MAXM, LANES, false, false, mixed_gemv_stage_packet_rows, (MAXM <= 8u)>(
+                        input, out, w0, w1, m, n, k, tile, shared, SIMDGROUPS, sg, lane);
+                }
             }
         }
     } else {

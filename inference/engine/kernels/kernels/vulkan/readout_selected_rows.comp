@@ -54,6 +54,8 @@ projection_weights projected_weight(uint g) {
         SEISMIC_PTR(SEISMIC_BUFFER_SELECTED), 1ul, 0u);
 }
 
+// GATHERED == 1 in readout.seismic -> dense.seismic GEMV8_MAT == 0.
+#define PROJECTION_NO_COOPMAT_GEMV8 1
 #include "lib/projection/operator.glsl"
 
 // The `dense` projection's launches (`lib/projection/operator.glsl`).

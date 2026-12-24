@@ -1269,8 +1269,9 @@ impl Work {
         let shape = self.shape;
         let hidden_blocks = quant::blocks(shape.hidden);
         let feat_blocks = quant::blocks(shape.features);
-        let total_groups = self.experts.len() * shape.features.div_ceil(quant::Q8_GROUP);
-        self.no_k_split = self.shape.input_basis.is_none() && total_groups >= 2 * self.workers;
+        let unit_width = if shape.input_basis.is_some() { quant::Q8_BLOCK } else { quant::Q8_GROUP };
+        let total_units = self.experts.len() * shape.features.div_ceil(unit_width);
+        self.no_k_split = total_units >= 2 * self.workers;
 
         let x_len = rows * shape.hidden;
         if self.x.len() < x_len {
@@ -1575,8 +1576,10 @@ impl Work {
     }
 
     /// Whole-group expand path (`self.no_k_split`): assigns contiguous runs of
-    /// `(expert, Q8_GROUP)` to each worker, projects gate/up over full K,
-    /// activates, and quantizes directly into `q_tiles` / `quantized` (or
+    /// `(expert, unit)` to each worker — `Q8_GROUP` (32) when unrotated, or
+    /// complete `Q8_BLOCK` (`rht::BLOCK_SIZE` = 256) when `input_basis` is
+    /// active — projects gate/up over full K, activates, applies `rht256` in
+    /// L1 when active, and quantizes directly into `q_tiles` / `quantized` (or
     /// writes `products` for unquantized down weights), eliminating `partials`
     /// and the `JOIN` barrier.
     ///
@@ -1586,22 +1589,27 @@ impl Work {
         let (features, hidden) = (self.shape.features, self.shape.hidden);
         let hidden_blocks = quant::blocks(hidden);
         let feat_blocks = quant::blocks(features);
-        let groups_per_expert = features.div_ceil(quant::Q8_GROUP);
-        let total_groups = self.experts.len() * groups_per_expert;
-        let units = share(worker, self.workers, total_groups);
+        let unit_width = if self.shape.input_basis.is_some() { quant::Q8_BLOCK } else { quant::Q8_GROUP };
+        let groups_per_unit = unit_width / quant::Q8_GROUP;
+        let units_per_expert = features.div_ceil(unit_width);
+        let total_units = self.experts.len() * units_per_expert;
+        let units = share(worker, self.workers, total_units);
         if units.is_empty() {
             return;
         }
         // SAFETY: unit `worker` of EXPAND is claimed by this thread alone.
         let scratch = unsafe { &mut *self.scratch[worker].get() };
-        let first_expert = units.start / groups_per_expert;
-        let last_expert = (units.end - 1) / groups_per_expert;
+        let first_expert = units.start / units_per_expert;
+        let last_expert = (units.end - 1) / units_per_expert;
+        let total_feat_groups = features.div_ceil(quant::Q8_GROUP);
         for index in first_expert..=last_expert {
             let expert = &self.experts[index];
-            let base = index * groups_per_expert;
-            let g_start = units.start.max(base) - base;
-            let g_end = units.end.min(base + groups_per_expert) - base;
-            let range = g_start * quant::Q8_GROUP..(g_end * quant::Q8_GROUP).min(features);
+            let base = index * units_per_expert;
+            let u_start = units.start.max(base) - base;
+            let u_end = units.end.min(base + units_per_expert) - base;
+            let g_start = u_start * groups_per_unit;
+            let g_end = (u_end * groups_per_unit).min(total_feat_groups);
+            let range = u_start * unit_width..(u_end * unit_width).min(features);
             let width = range.len();
             let count = expert.rows;
             let len = count * width;
@@ -1633,7 +1641,7 @@ impl Work {
             let down_quantized = expert.down.quantized();
             for row in 0..count {
                 let slice = row * width..(row + 1) * width;
-                let activated: &[f32] = if expert.gate.is_some() {
+                let activated: &mut [f32] = if expert.gate.is_some() {
                     let gate = &mut scratch.a[slice.clone()];
                     let up = &scratch.b[slice];
                     self.activate(expert, range.start, gate, up);
@@ -1645,6 +1653,9 @@ impl Work {
                     }
                     up
                 };
+                if let Some((seed, layer)) = self.shape.input_basis {
+                    rht::transform_row_f32(activated, seed, layer, rht::ROLE_DOWN, u_start as u32);
+                }
                 if !down_quantized {
                     // SAFETY: these feature groups of the expert's rows are this worker's alone.
                     let out = unsafe { writable(&self.products[(expert.at + row) * features + range.start..][..width]) };

@@ -8,6 +8,7 @@
 #define KERNEL_A SEISMIC_ELEMENT_A
 #include "lib/routed/output.glsl"
 
+void routed_output_project_rht_stage() { ROUTED_OUTPUT_RHT_STAGE_BODY(); }
 void routed_output_project_project() { packets_stage_tables(); routed_output_projection(); }
 void routed_output_project_gather() { ROUTED_OUTPUT_GATHER_WORKLIST(); }
 void routed_output_project_gathered2() { packets_stage_tables(); ROUTED_OUTPUT_GATHERED_BOUNDED(2u); }

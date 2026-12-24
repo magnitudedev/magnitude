@@ -144,13 +144,14 @@ native routed_output_project for cuda from "cuda/routed_output_project.cu":
     let R1 = form(SDW, GEMV_RECORDS)
     let T1 = min(1, axis(SDW, CODES) / 8)
     let SHARED_ROW_BYTES = SHARED_ROW_NEEDED(max(F, S), R0 * SHARED_ROW_RECORD_BYTES + (1 - R0) * (T0 * SHARED_ROW_TRELLIS_BYTES + (1 - T0) * form(EDW, S8_ENTRIES) * SHARED_ROW_S8_BYTES) + R1 * SHARED_ROW_RECORD_BYTES + (1 - R1) * (T1 * SHARED_ROW_TRELLIS_BYTES + (1 - T1) * form(SDW, S8_ENTRIES) * SHARED_ROW_S8_BYTES))
+    let RHT_INBLOCK = T0 * T1 * (1 - min(1, (8 * max(F, S) * 2) / (max(1, min(device.shared_bytes_per_group, 49152) - 4096) + 1)))
     where (RHT == 0 or operands(EDW) == 0) and (SRHT == 0 or operands(SDW) == 0)
     project routed summed (expert_down) shared (shared_down)
     scratch rht_expert_operands bytes (M * K * F * 2) when RHT != 0 and (M >= 2 and M <= VERIFY_ROWS or SHARED_ROW_BYTES > SHARED_ROW_MIN_GROUP_BYTES)
     scratch rht_shared_operands bytes (M * S * 2) when SRHT != 0 and (M >= 2 and M <= VERIFY_ROWS or SHARED_ROW_BYTES > SHARED_ROW_MIN_GROUP_BYTES)
-    launch routed_output_project_rht_stage before stage when (RHT != 0 or SRHT != 0) and (M >= 2 and M <= VERIFY_ROWS or SHARED_ROW_BYTES > device.shared_bytes_per_group):
+    launch routed_output_project_rht_stage before stage when (RHT != 0 or SRHT != 0) and ((M >= 2 and M <= VERIFY_ROWS and (M > 8 or RHT_INBLOCK == 0)) or SHARED_ROW_BYTES > device.shared_bytes_per_group):
         staging
-        threadgroups (M * (K + 1), 1, 1)
+        threadgroups (ceil_div(min(1, RHT) * M * K * (F / 256) + min(1, SRHT) * M * (S / 256), 8), 1, 1)
         threads_per_threadgroup (256, 1, 1)
 
 # CUDA: 4 contiguous channels a thread (`lib/routed/output_sum.cuh`), its
@@ -172,15 +173,16 @@ native routed_output_streamed for cuda from "cuda/routed_output_streamed.cu":
     let R1 = form(SDW, GEMV_RECORDS)
     let T1 = min(1, axis(SDW, CODES) / 8)
     let SHARED_ROW_BYTES = SHARED_ROW_NEEDED(max(F, S), R0 * SHARED_ROW_RECORD_BYTES + (1 - R0) * (T0 * SHARED_ROW_TRELLIS_BYTES + (1 - T0) * form(EDW, S8_ENTRIES) * SHARED_ROW_S8_BYTES) + R1 * SHARED_ROW_RECORD_BYTES + (1 - R1) * (T1 * SHARED_ROW_TRELLIS_BYTES + (1 - T1) * form(SDW, S8_ENTRIES) * SHARED_ROW_S8_BYTES))
+    let RHT_INBLOCK = T0 * T1 * (1 - min(1, (8 * max(F, S) * 2) / (max(1, min(device.shared_bytes_per_group, 49152) - 4096) + 1)))
     where (RHT == 0 or operands(EDW) == 0) and (SRHT == 0 or operands(SDW) == 0)
     project routed summed (expert_down) shared (shared_down)
     scratch published bytes (M * (K + 1) * H * 2)
     scratch arrivals bytes (M * ceil_div(H, 16) * 4) sync
     scratch rht_expert_operands bytes (M * K * F * 2) when RHT != 0 and (M >= 2 and M <= VERIFY_ROWS or SHARED_ROW_BYTES > SHARED_ROW_MIN_GROUP_BYTES)
     scratch rht_shared_operands bytes (M * S * 2) when SRHT != 0 and (M >= 2 and M <= VERIFY_ROWS or SHARED_ROW_BYTES > SHARED_ROW_MIN_GROUP_BYTES)
-    launch routed_output_streamed_rht_stage before stage when (RHT != 0 or SRHT != 0) and (M >= 2 and M <= VERIFY_ROWS or SHARED_ROW_BYTES > device.shared_bytes_per_group):
+    launch routed_output_streamed_rht_stage before stage when (RHT != 0 or SRHT != 0) and ((M >= 2 and M <= VERIFY_ROWS and (M > 8 or RHT_INBLOCK == 0)) or SHARED_ROW_BYTES > device.shared_bytes_per_group):
         staging
-        threadgroups (M * (K + 1), 1, 1)
+        threadgroups (ceil_div(min(1, RHT) * M * K * (F / 256) + min(1, SRHT) * M * (S / 256), 8), 1, 1)
         threads_per_threadgroup (256, 1, 1)
 
 # CUDA: unified device-classified 3-tier staging + on-device self-gate.

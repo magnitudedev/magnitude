@@ -630,6 +630,13 @@ impl<'a> Weights<'a> {
         self.quantized && self.kernels.tiled()
     }
 
+    /// Whether these weights use an Elastic Trellis representation
+    /// (`el4p1..4`, `el6`, `el8`).
+    #[inline(always)]
+    pub fn is_trellis(&self) -> bool {
+        self.kernels.is_trellis()
+    }
+
     /// `out[a n + r] = (row first + r) · activation a` for `n = out.len() /
     /// m` rows from `first` and the `m` activation rows quantized into the
     /// tiles `x` ([`quant::interleave`]): each weight block decoded once for

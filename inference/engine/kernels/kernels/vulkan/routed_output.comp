@@ -12,18 +12,29 @@ layout(buffer_reference, scalar, buffer_reference_align = 4) buffer routed_outpu
 
 #define ROUTED_SOURCE_ROWS SEISMIC_DIM_XS
 #define ROUTED_PROJECTED_KIND ROUTED_ACT
-#define ROUTED_PROJECTED_COHERENT
 #define ROUTED_PROJECTED_BASE SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PROJECTED)
 #define ROUTED_PROJECTED_INDEX(m, k, n) (((m) * (SEISMIC_DIM_K + 1ul) + (k)) * SEISMIC_DIM_H + (n))
+#define ROUTED_OUTPUT_CAN_SPLIT_SHARED 1
+#define PACKETS_CONFIG_STAGED_TABLES 1
+#define KERNEL_A SEISMIC_ELEMENT_A
+#include "lib/routed/output.glsl"
+
+#define ROUTED_PROJECTED_COHERENT
 #define ROUTED_PROJECTED_PUT(m, k, n, value)                                                                           \
     do {                                                                                                               \
         const uint16_t packed =                                                                                        \
             (ROUTED_PROJECTED_KIND == ELEMENT_BF16) ? seismic_f32_to_bf16(value) : seismic_f32_to_f16(value);          \
         routed_output_coherent_u16(ROUTED_PROJECTED_BASE + ROUTED_PROJECTED_INDEX(m, k, n) * 2ul).v = packed;          \
     } while (false)
-#define PACKETS_CONFIG_STAGED_TABLES 1
-#define KERNEL_A SEISMIC_ELEMENT_A
-#include "lib/routed/output.glsl"
+// Non-coherent L1/L2-cached scratch write for all-Trellis gathered expert
+// projections (`routed_output_gathered{2,4,8}`), read across the dispatch
+// barrier by `routed_output_shared_combine*`.
+#define ROUTED_PROJECTED_PUT_PLAIN(m, k, n, value)                                                                     \
+    do {                                                                                                               \
+        const uint16_t packed =                                                                                        \
+            (ROUTED_PROJECTED_KIND == ELEMENT_BF16) ? seismic_f32_to_bf16(value) : seismic_f32_to_f16(value);          \
+        element_u16_put(ROUTED_PROJECTED_BASE + ROUTED_PROJECTED_INDEX(m, k, n) * 2ul, uint(packed));                  \
+    } while (false)
 #include "lib/routed/output_sum.glsl"
 
 // Whether this workgroup is the last of `expected` to arrive at `counter`
@@ -60,6 +71,8 @@ layout(buffer_reference, scalar, buffer_reference_align = 4) buffer routed_outpu
         }                                                                                                              \
     } while (false)
 
+void routed_output_rht_stage() { ROUTED_OUTPUT_RHT_STAGE_BODY(); }
+
 void routed_output_project() {
     packets_stage_tables();
     routed_output_projection();
@@ -89,6 +102,9 @@ void routed_output_gather() { ROUTED_OUTPUT_GATHER_WORKLIST(); }
 // `ROUTED_OUTPUT_GATHERED_BOUNDED`'s slice barrier and `ROUTED_OUTPUT_ARRIVE_LAST`'s
 // workgroup + device barriers stay in the entry function body on drivers with
 // `inline_calls = false` (`AMD_PROPRIETARY` LLPC, Issues #500, #716).
+#if ROUTED_OUTPUT_SPLIT_SHARED
+#define ROUTED_OUTPUT_GATHERED_JOIN(MAXM) ROUTED_OUTPUT_GATHERED_BOUNDED(MAXM)
+#else
 #define ROUTED_OUTPUT_GATHERED_JOIN(MAXM)                                                                              \
     do {                                                                                                               \
         ROUTED_OUTPUT_GATHERED_BOUNDED(MAXM);                                                                          \
@@ -115,7 +131,10 @@ void routed_output_gather() { ROUTED_OUTPUT_GATHER_WORKLIST(); }
             routed_output_join_channel(uint64_t(_ogj_m), uint64_t(_ogj_first + _ogj_c), false, 0ul);                   \
         }                                                                                                              \
     } while (false)
+#endif
 
 void routed_output_gathered2() { packets_stage_tables(); ROUTED_OUTPUT_GATHERED_JOIN(2u); }
 void routed_output_gathered4() { packets_stage_tables(); ROUTED_OUTPUT_GATHERED_JOIN(4u); }
 void routed_output_gathered8() { packets_stage_tables(); ROUTED_OUTPUT_GATHERED_JOIN(8u); }
+void routed_output_shared_combine() { ROUTED_OUTPUT_SHARED_COMBINE_BODY(); }
+void routed_output_shared_combine_mat() { ROUTED_OUTPUT_SHARED_COMBINE_MAT_BODY(); }

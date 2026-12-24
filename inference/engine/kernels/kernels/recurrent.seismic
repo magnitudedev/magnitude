@@ -169,7 +169,7 @@ native gated_delta_project for cuda from "cuda/gated_delta_project.cu":
 native gated_delta_project for vulkan from "vulkan/gated_delta_project.comp":
     static (H, PT, NM, NK, NV, W, QS, ZS, RHT, RHT_MASK)
     where RHT == 0 or operands(QW) == 0
-    scratch unrotated bytes (M * H * 2) when RHT != 0 and RHT_MASK < 15 and M > PROJECTION_GEMV_MAX_M
+    scratch unrotated bytes (M * H * 2) when RHT != 0 and RHT_MASK < 15 and (M > PROJECTION_GEMV_MAX_M or axis(QW, CODES) == 8 or axis(GW, CODES) == 8 or axis(AW, CODES) == 8 or axis(BW, CODES) == 8)
     project dense segmented (qkv_weight, gate_weight, alpha_weight, beta_weight) rows rms
 
 # CPU: the CPU projection library (`cpu/lib/projection/projection.rs`). The
@@ -474,7 +474,7 @@ native gated_delta_step for cuda from "cuda/gated_delta_step.cu":
 # then a butterfly; beyond, lanes stride the columns, then a subgroup sum.
 native gated_delta_step for vulkan from "vulkan/gated_delta_step.comp":
     static (NK, NV, W, C)
-    params (ROWS in [2, 4] default 2, WARPS in [4, 8] default 4)
+    params (ROWS in [2, 4] default 4, WARPS in [4, 8] default 8)
     where W % 32 == 0 and W <= 256 and W % (ROWS * WARPS) == 0 and C <= 8 and (8 * (2 * W + ROWS * WARPS) + 16) * 4 <= device.shared_bytes_per_group
     scratch mixed bytes (M * NV * W * 4)
     launch gated_delta_step:

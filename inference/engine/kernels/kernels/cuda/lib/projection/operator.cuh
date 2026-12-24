@@ -61,11 +61,17 @@ template <int STAGING, class Shape, u64 K, class WA, class WB> __host__ __device
     return 0;
 }
 
-template <u64 G, u64 K, u64 N, int KSPLIT, class WB> __host__ __device__ constexpr int gemv_warps() {
-    return (Same<WB, NoWeight>::value && G == 1ull && K <= 512ull && KSPLIT == 1 &&
-            (N + 127ull) / 128ull < (u64)SEISMIC_DEVICE_UNITS)
-               ? 2
-               : 8;
+template <u64 G, u64 K, u64 N, int KSPLIT, class WA, class WB> __host__ __device__ constexpr int gemv_warps() {
+    if constexpr (Same<WB, NoWeight>::value && G == 1ull && K <= 512ull && KSPLIT == 1 &&
+                  (N + 127ull) / 128ull < (u64)SEISMIC_DEVICE_UNITS)
+        return 2;
+    else if constexpr (Same<WB, NoWeight>::value && G == 1ull && IsTrellisWeight<WA>::value &&
+                       KSPLIT == 4 && K >= 2048ull &&
+                       (N + 15ull) / 16ull >= 2ull * (u64)SEISMIC_DEVICE_UNITS &&
+                       (N + 31ull) / 32ull < 2ull * (u64)SEISMIC_DEVICE_UNITS)
+        return 4;
+    else
+        return 8;
 }
 
 // The launch's grid where it states it (RESIDENCY 1 or 2), else 0.
@@ -909,7 +915,14 @@ template <int NB, int KSPLIT, int PARTS, u64 PART_K, class Part, u64 GRID = 0, i
 __device__ __forceinline__ void gemv_parts(const Row &row, const Rows &rows, float *partials, unsigned *arrivals, u32 M,
                                            const Segments &s) {
     using Shape = GemvShape<WARPS, 1, KSPLIT, NB>;
-    __shared__ GemvShared<Shape, typename GemvSource<Part>::type> shared;
+    using TrellisWeights = TrellisWeightsOf<typename Segments::Weights>;
+    using Points = typename element::Select<
+        TrellisWeights::any,
+        typename PointsOf<typename Segments::Weights>::type,
+        typename PointsOf<Types<>>::type>::type;
+    __shared__ GemvShared<Shape, typename GemvSource<Part>::type, 0, Points> shared;
+    if constexpr (TrellisWeights::any)
+        stage_points(typename Segments::Weights{});
     u64 groups[Segments::COUNT], firsts[Segments::COUNT];
     u64 outputs = 0, blocks_per_part = 0;
 #pragma unroll
@@ -920,6 +933,8 @@ __device__ __forceinline__ void gemv_parts(const Row &row, const Rows &rows, flo
         blocks_per_part += (groups[i] + Shape::GROUPS - 1) / Shape::GROUPS;
     }
     const unsigned subparts = (unsigned)((u64)gridDim.x / ((u64)PARTS * blocks_per_part));
+    if (subparts > 1u && (PART_K % ((u64)subparts * 256ull)) != 0ull)
+        __trap();
     const unsigned total_parts = (unsigned)PARTS * subparts;
     const u64 kblocks = (PART_K / (u64)subparts) / 64;
     const u64 part = (u64)blockIdx.x / blocks_per_part;
@@ -1014,7 +1029,7 @@ __device__ __forceinline__ void gemv_parts(const Row &row, const Rows &rows, flo
 // `__launch_bounds__(256, PROJECTION_GEMV_BLOCKS(KSPLIT, RESIDENCY))` itself,
 // which the checker reads).
 #define PROJECTION_GEMV_WARPS(KSPLIT)                                                                              \
-    (projection::op::gemv_warps<PROJECTION_G, PROJECTION_K, PROJECTION_N, KSPLIT, PROJECTION_WB>())
+    (projection::op::gemv_warps<PROJECTION_G, PROJECTION_K, PROJECTION_N, KSPLIT, PROJECTION_WA, PROJECTION_WB>())
 #define PROJECTION_GEMV_THREADS(KSPLIT) (PROJECTION_GEMV_WARPS(KSPLIT) * 32)
 #define PROJECTION_GEMV_BLOCKS(KSPLIT, RESIDENCY)                                                                  \
     (projection::op::gemv_blocks<KSPLIT, RESIDENCY, PROJECTION_N, PROJECTION_WA, PROJECTION_WB, false,             \
@@ -1900,13 +1915,23 @@ __device__ __forceinline__ void ordered_gemv_segment_of(u8 *shared_raw, const Pr
     if constexpr (Segments::served(I) == 2) {
         constexpr int ORDERED_NB = (SEISMIC_CONST_VERIFY_ROWS + 7) / 8;
         static_assert(ORDERED_NB * 8 >= SEISMIC_CONST_VERIFY_ROWS, "ordered_gemv_segment_of must cover VERIFY_ROWS");
+        using WA = typename TypeAt<A, typename Segments::Weights>::type;
+        using WB = typename TypeAt<A + 1, typename Segments::Weights>::type;
+        using AllReaders = typename GemvPointReaders<false, WA, WB>::type;
+        using TrellisReaders = TrellisWeightsOf<AllReaders>;
+        using Points = typename element::Select<
+            TrellisReaders::any,
+            typename PointsOf<AllReaders>::type,
+            typename PointsOf<Types<>>::type>::type;
         using Shape = GemvShape<8, TPW, KSPLIT, ORDERED_NB>;
         using Shape1 = GemvShape<8, TPW, KSPLIT, 1>;
-        using Shared = GemvShared<Shape, typename GemvSource<UnordPro>::type, 0>;
-        using Shared1 = GemvShared<Shape1, typename GemvSource<UnordPro>::type, 0>;
+        using Shared = GemvShared<Shape, typename GemvSource<UnordPro>::type, 0, Points>;
+        using Shared1 = GemvShared<Shape1, typename GemvSource<UnordPro>::type, 0, Points>;
         static_assert(sizeof(Shared1) <= sizeof(Shared) && alignof(Shared1) <= alignof(Shared),
                       "Shape1 GemvShared fits inside Shape GemvShared");
         static_assert(alignof(Shared) <= 16, "dynamic_shared alignment covers GemvShared");
+        if constexpr (TrellisReaders::any)
+            stage_points(AllReaders{});
         const u64 group = local * Shape::GROUPS + Shape::group();
         auto run_external = [&]() {
             require_dynamic_shared(sizeof(Shared1));

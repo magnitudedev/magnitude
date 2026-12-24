@@ -1113,11 +1113,12 @@ struct gemm_tile {
     // 8-column activation words one thread stages per step.
     static constant constexpr uint a_items = (TM * (gemm_k / 8u) + threads - 1u) / threads;
     static constant constexpr uint bytes = (TM + TN) * gemm_lda * 2u;
+    static constant constexpr uint shared_bytes = bytes;
 };
 
 // Threadgroup storage of one TM x TN GEMM threadgroup, as `threadgroup uchar *name`.
 #define PROJECTION_GEMM_SHARED(name, TM, TN)                                                        \
-    threadgroup float4 name##_words[projection::gemm_tile<TM, TN>::bytes / 16];                     \
+    threadgroup float4 name##_words[projection::gemm_tile<TM, TN>::shared_bytes / 16];              \
     threadgroup uchar *name = reinterpret_cast<threadgroup uchar *>(name##_words)
 
 // Whether W is a dense 16-bit weight (f16 or bf16) that `gemm` stages directly
@@ -1526,7 +1527,7 @@ inline void gemm_store_b(thread const gemm_b_registers<W, COUNT, 1u> &regs, uint
 
 template <typename W, uint THREADS, uint COUNT, typename B>
 inline void gemm_store_b(thread const gemm_b_registers<W, COUNT, 2u> &regs, uint count, uint tile_row0,
-    uint spacing, threadgroup B *b, uint thread_index) {
+    uint spacing, threadgroup B *b, uint thread_index, threadgroup const uint * = nullptr) {
     PROJECTION_UNROLL
     for (uint j = 0; j < COUNT; ++j) {
         uint item = thread_index + j * THREADS;
@@ -1567,7 +1568,7 @@ inline void gemm_store_b(thread const gemm_b_registers<W, COUNT, 2u> &regs, uint
 
 template <typename W, uint THREADS, uint COUNT, typename B>
 inline void gemm_store_b(thread const gemm_b_registers<W, COUNT, 3u> &regs, uint count, uint tile_row0,
-    uint spacing, threadgroup B *b, uint thread_index) {
+    uint spacing, threadgroup B *b, uint thread_index, threadgroup const uint * = nullptr) {
     PROJECTION_UNROLL
     for (uint j = 0; j < COUNT; ++j) {
         uint item = thread_index + j * THREADS;
@@ -2113,7 +2114,8 @@ inline void gemm_step(gemm_buffer<TM, TN, E, B> buffer, thread D &acc) {
 // `matmul2d` multiplies exact codes and scales/biases accumulate in F32.
 template <typename W, uint THREADS, uint COUNT, bool BIASED>
 inline void gemm_store_b_exact(thread const gemm_b_registers<W, COUNT, 0u> &regs, uint count, uint tile_row0,
-    threadgroup half *b, threadgroup float *scale_slm, threadgroup float *bias_slm, uint thread_index) {
+    threadgroup half *b, threadgroup float *scale_slm, threadgroup float *bias_slm, uint thread_index,
+    threadgroup const uint * = nullptr) {
     PROJECTION_UNROLL
     for (uint j = 0; j < COUNT; ++j) {
         uint local = thread_index + j * THREADS;
@@ -3160,12 +3162,14 @@ inline void gemv_batch_step(thread simdgroup_float8x8 (&acc)[R][NB],
         simdgroup_matrix<T, 8, 8> wa[R];
         simdgroup_matrix<T, 8, 8> wb[PAIRED ? R : 1];
         for (uint r = 0; r < R; ++r) {
-            const float2 pv = gemv_batch_quarters<W>::value ? float2(a_even[r][step], a_odd[r][step])
-                                                            : W::pair_values(a[r], step, pair_index);
+            const float2 pv = gemv_batch_quarters<W>::value
+                ? float2(a_even[r][step], a_odd[r][step])
+                : W::pair_values(a[r], step, pair_index);
             reinterpret_cast<thread vec<T, 2> &>(wa[r].thread_elements()) = vec<T, 2>(T(pv.x), T(pv.y));
             if constexpr (PAIRED) {
-                const float2 pv2 = gemv_batch_quarters<U>::value ? float2(b_even[r][step], b_odd[r][step])
-                                                                 : U::pair_values(b[r], step, pair_index);
+                const float2 pv2 = gemv_batch_quarters<U>::value
+                    ? float2(b_even[r][step], b_odd[r][step])
+                    : U::pair_values(b[r], step, pair_index);
                 reinterpret_cast<thread vec<T, 2> &>(wb[r].thread_elements()) = vec<T, 2>(T(pv2.x), T(pv2.y));
             }
         }
@@ -3254,9 +3258,14 @@ template <typename W, typename U, bool PAIRED, uint R, uint NB, bool COLUMNS = f
 inline void gemv_batch_body(thread const In &in, thread const Out &out, thread const Weights<W> &w,
     thread const Weights<U> &u, uint m_rows, uint rows, uint k, uint tile, threadgroup uchar *shared,
     uint simdgroups, uint sg, uint lane, uint first_packet = 0, uint in_col0 = 0) {
-    typedef typename gemv_batch_operand<typename In::activation::native, W, U, PAIRED>::type T;
-    constexpr uint chunk = gemv_batch_chunk<NB, T>();
-    constexpr uint pitch = chunk + ((sizeof(T) == 2u) ? 8u : 4u);
+    typedef typename In::activation A;
+    typedef typename gemv_batch_operand<typename A::native, W, U, PAIRED>::type T;
+    constexpr uint RHT_MODE = rht_mode_of<In>::value;
+    constexpr uint pad = (sizeof(T) == 2u) ? 8u : 4u;
+    constexpr uint align = (RHT_MODE != 0u) ? 256u : 32u;
+    constexpr uint chunk = (gemv_batch_shared_bytes / (8u * NB * uint(sizeof(T))) - pad) / align * align;
+    static_assert(chunk >= align, "gemv_batch_body staging must fit at least one aligned chunk");
+    constexpr uint pitch = chunk + pad;
     constexpr bool QUARTERS = gemv_batch_quarters<W>::value;
     static_assert(!PAIRED || gemv_batch_quarters<U>::value == QUARTERS,
         "a paired batched GEMV stages one column order for both tensors");
@@ -3302,21 +3311,48 @@ inline void gemv_batch_body(thread const In &in, thread const Out &out, thread c
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint item = thread_index; item < 8u * NB * 4u * packets; item += simdgroups * 32u) {
-            uint m = item / (4u * packets), g = item % (4u * packets);
-            float4 even = float4(0.0f), odd = float4(0.0f);
-            if (m < m_rows)
-                in.load8(m, in_col0 + c0 + 8u * g, 0.0f, even, odd);
-            if (QUARTERS) {
-                // Step g % 4's pair j is packet columns 8 (g % 4) + 2j, + 1.
-                threadgroup T *packet = staged + m * pitch + 32u * (g / 4u);
-                for (uint j = 0; j < 4u; ++j)
-                    *reinterpret_cast<threadgroup vec<T, 2> *>(packet + gemv_batch_column<true>(8u * (g % 4u) + 2u * j))
-                        = vec<T, 2>(T(even[j]), T(odd[j]));
-            } else {
-                threadgroup vec<T, 4> *dst = reinterpret_cast<threadgroup vec<T, 4> *>(staged + m * pitch + 8u * g);
-                dst[0] = vec<T, 4>(T(even.x), T(odd.x), T(even.y), T(odd.y));
-                dst[1] = vec<T, 4>(T(even.z), T(odd.z), T(even.w), T(odd.w));
+        if constexpr (RHT_MODE != 0u) {
+            const uint blocks = packets >> 3u;
+            for (uint mb = sg; mb < 8u * NB * blocks; mb += simdgroups) {
+                const uint m = mb / blocks;
+                const uint blk = mb - m * blocks;
+                const uint g = (blk << 5u) + lane;
+                float4 even = float4(0.0f), odd = float4(0.0f);
+                if (m < m_rows) {
+                    in.load8(m, in_col0 + c0 + 8u * g, 0.0f, even, odd);
+                    float v[8] = {even.x, odd.x, even.y, odd.y, even.z, odd.z, even.w, odd.w};
+                    rht::fwht_256_simdgroup_mode<RHT_MODE>(v, lane);
+                    even = float4(A::round(v[0]), A::round(v[2]), A::round(v[4]), A::round(v[6]));
+                    odd = float4(A::round(v[1]), A::round(v[3]), A::round(v[5]), A::round(v[7]));
+                }
+                if (QUARTERS) {
+                    threadgroup T *packet = staged + m * pitch + 32u * (g / 4u);
+                    for (uint j = 0; j < 4u; ++j)
+                        *reinterpret_cast<threadgroup vec<T, 2> *>(packet + gemv_batch_column<true>(8u * (g % 4u) + 2u * j))
+                            = vec<T, 2>(T(even[j]), T(odd[j]));
+                } else {
+                    threadgroup vec<T, 4> *dst = reinterpret_cast<threadgroup vec<T, 4> *>(staged + m * pitch + 8u * g);
+                    dst[0] = vec<T, 4>(T(even.x), T(odd.x), T(even.y), T(odd.y));
+                    dst[1] = vec<T, 4>(T(even.z), T(odd.z), T(even.w), T(odd.w));
+                }
+            }
+        } else {
+            for (uint item = thread_index; item < 8u * NB * 4u * packets; item += simdgroups * 32u) {
+                uint m = item / (4u * packets), g = item % (4u * packets);
+                float4 even = float4(0.0f), odd = float4(0.0f);
+                if (m < m_rows)
+                    in.load8(m, in_col0 + c0 + 8u * g, 0.0f, even, odd);
+                if (QUARTERS) {
+                    // Step g % 4's pair j is packet columns 8 (g % 4) + 2j, + 1.
+                    threadgroup T *packet = staged + m * pitch + 32u * (g / 4u);
+                    for (uint j = 0; j < 4u; ++j)
+                        *reinterpret_cast<threadgroup vec<T, 2> *>(packet + gemv_batch_column<true>(8u * (g % 4u) + 2u * j))
+                            = vec<T, 2>(T(even[j]), T(odd[j]));
+                } else {
+                    threadgroup vec<T, 4> *dst = reinterpret_cast<threadgroup vec<T, 4> *>(staged + m * pitch + 8u * g);
+                    dst[0] = vec<T, 4>(T(even.x), T(odd.x), T(even.y), T(odd.y));
+                    dst[1] = vec<T, 4>(T(even.z), T(odd.z), T(even.w), T(odd.w));
+                }
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -3344,7 +3380,13 @@ inline void gemv_batch_body(thread const In &in, thread const Out &out, thread c
 #if SEISMIC_HAS_TENSOR_OPS
 // Admission and B-tile element type for `gemv_batch_tensor` (`R == 1` so
 // `cooperative_tensor` accumulators stay plain locals, reusing
-// `gemv_batch_is_f16` and `packets::bf16_exact`).
+// `gemv_batch_is_f16`, `packets::bf16_exact`, and Elastic trellis superblock
+// scaling into exact/11-bit `half` codes with per-256-col F32 scale fold).
+template <typename W>
+struct gemv_batch_is_trellis {
+    static constant constexpr bool value = (packets::trellis_grid<W>::value != 0u);
+};
+
 template <typename E, typename W, typename U, bool PAIRED, uint R>
 struct gemv_batch_tensor_traits {
     static constant constexpr bool all_f16 =
@@ -3353,7 +3395,10 @@ struct gemv_batch_tensor_traits {
         metal::is_same<E, bfloat>::value
         && packets::bf16_exact<W>::value
         && (!PAIRED || packets::bf16_exact<U>::value);
-    static constant constexpr bool admitted = (R == 1u) && (all_f16 || use_bfloat);
+    static constant constexpr bool all_trellis =
+        gemv_batch_is_trellis<W>::value && (!PAIRED || gemv_batch_is_trellis<U>::value);
+    static constant constexpr bool admitted = (R == 1u || (R == 2u && all_trellis))
+        && (all_f16 || use_bfloat || all_trellis);
     typedef typename metal::conditional<use_bfloat, bfloat, half>::type B;
 };
 
@@ -3361,18 +3406,23 @@ struct gemv_batch_tensor_traits {
 // simdgroup owns one quarter (8 consecutive columns) of one of the block's 8
 // weight rows (`row_local = lane / 4`, `quarter = lane % 4`). Dense 16-bit
 // weights load only their own 8 elements (one `uint4` = 16 bytes) directly;
-// <= 4-bit quantized weights load one packet through coefficient runs and
-// decode their own quarter once into `bfloat` (preserving F32 exponent range).
-template <typename W, typename B, bool DENSE16 = gemm_dense16<W>::value>
+// Elastic trellis weights decode unscaled codes directly into `half` (reading
+// the LUT directly from constant memory) and fold their F32 UE4M3 scale once
+// per 256-column superblock; <= 4-bit `bf16_exact` weights decode into `bfloat`.
+template <typename W, typename B, bool DENSE16 = gemm_dense16<W>::value,
+    bool TRELLIS = gemv_batch_is_trellis<W>::value>
 struct gemv_batch_tensor_weight {
+    typedef typename packets::Block<W>::state run_state;
     typename W::packet packet;
 
     inline void load(thread const Weights<W> &w, thread const typename Weights<W>::located &at,
-        uint global_packet, uint, uint, uint, bool fresh, thread typename packets::Block<W>::state &run) thread {
+        uint global_packet, uint, uint, uint, bool fresh, thread run_state &run) thread {
         packet = gemv_batch_load(w, at, global_packet, run, fresh);
     }
 
-    inline void stage(threadgroup B *b_row, uint quarter) const thread {
+    inline float scale() const thread { return 1.0f; }
+
+    inline void stage(threadgroup B *b_row, uint, uint quarter) const thread {
         static_assert(metal::is_same<B, bfloat>::value,
             "quantized gemv_batch_tensor stages into bfloat to preserve F32 exponent range");
         float4 even, odd;
@@ -3384,13 +3434,37 @@ struct gemv_batch_tensor_weight {
 };
 
 template <typename W, typename B>
-struct gemv_batch_tensor_weight<W, B, true> {
+struct gemv_batch_tensor_weight<W, B, false, true> {
+    typedef typename packets::TrellisCoop<W>::state run_state;
+    typename packets::TrellisCoop<W>::packet packet;
+
+    inline void load(thread const Weights<W> &, thread const typename Weights<W>::located &at,
+        uint global_packet, uint, uint, uint quarter, bool fresh, thread run_state &run) thread {
+        packet = packets::TrellisCoop<W>::load(at, global_packet, quarter, fresh, run);
+    }
+
+    inline float scale() const thread { return packet.scale; }
+
+    inline void stage(threadgroup B *b_row, uint lane, uint quarter) const thread {
+        static_assert(metal::is_same<B, half>::value || metal::is_same<B, bfloat>::value,
+            "trellis gemv_batch_tensor stages unscaled codes into half or exact bfloat");
+        vec<B, 4> lo, hi;
+        packets::TrellisCoop<W>::template codes_vec4<B>(packet, lane, quarter, lo, hi);
+        threadgroup vec<B, 4> *out = reinterpret_cast<threadgroup vec<B, 4> *>(b_row + 8u * quarter);
+        out[0] = lo;
+        out[1] = hi;
+    }
+};
+
+template <typename W, typename B>
+struct gemv_batch_tensor_weight<W, B, true, false> {
     typedef typename gemm_dense16<W>::elem WE;
+    typedef typename packets::Block<W>::state run_state;
     uint4 words;
 
     inline void load(thread const Weights<W> &, thread const typename Weights<W>::located &at,
         uint global_packet, uint local_col, uint k, uint quarter, bool,
-        thread typename packets::Block<W>::state &) thread {
+        thread run_state &) thread {
         const uint col = local_col + 8u * quarter;
         if (col < k) {
             const uint global_col = global_packet * 32u + 8u * quarter;
@@ -3416,43 +3490,738 @@ struct gemv_batch_tensor_weight<W, B, true> {
         }
     }
 
-    inline void stage(threadgroup B *b_row, uint quarter) const thread {
+    inline float scale() const thread { return 1.0f; }
+
+    inline void stage(threadgroup B *b_row, uint, uint quarter) const thread {
         static_assert(metal::is_same<B, typename WE::native>::value,
             "gemv_batch_tensor never narrows dense 16-bit weights across element types");
         *reinterpret_cast<threadgroup uint4 *>(b_row + 8u * quarter) = words;
     }
 };
 
-// Batched GEMV on Metal 4 tensor operations (`matmul2d` 16 x 8 x 32 per
-// simdgroup, F32 accumulator, `R = 1`): handles M = 1..16 in a single 16-row
-// tile with activations staged in native A (`half` or `bfloat`) and
-// per-simdgroup 8 x 32 weight staging in
-// `gemv_batch_tensor_traits<E, W, U, PAIRED, 1>::B`. Fits inside
-// `gemv_batch_shared_bytes` (15488 B) for any `simdgroups <= 16`.
+// Direct-to-register Metal 4 NAX path for Trellis `R == 2` (`m_rows <= 8`,
+// `k % 32 == 0`): `matmul2d(16, 8, 32, false, true, false)` keeps weights
+// (`16 x 32` `half`) 100% in register `cooperative_tensor` via `TrellisReg16x32`
+// and reads activations (`8 x 32` native `E`) straight from `staged_a`.
+// Eliminates `b_sg` TGEM staging (4224 B total TGEM for PLANES == 1, 8320 B
+// with 32-bank `tgem_lut` for PLANES >= 2) and eliminates ALL `simdgroup_barrier`s
+// from the inner K-loop.
 template <typename W, typename U, bool PAIRED, bool COLUMNS = false, typename In, typename Out>
-inline void gemv_batch_tensor(thread const In &in, thread const Out &out, thread const Weights<W> &w,
+inline void gemv_batch_tensor_trellis_reg_16x8x32(thread const In &in, thread const Out &out,
+    thread const Weights<W> &w, thread const Weights<U> &u, uint m_rows, uint rows, uint k, uint tile,
+    threadgroup uchar *shared, uint simdgroups, uint sg, uint lane, uint first_packet, uint in_col0) {
+    typedef typename In::activation A;
+    typedef typename A::native E;
+    constexpr bool USE_BF16_LEFT = metal::is_same<E, bfloat>::value && packets::trellis_bf16_exact<W>::value
+        && (!PAIRED || packets::trellis_bf16_exact<U>::value);
+    typedef metal::conditional_t<USE_BF16_LEFT, bfloat, half> LeftE;
+    constexpr uint RHT_MODE = rht_mode_of<In>::value;
+    constexpr uint chunk = 256u;
+    constexpr uint a_pitch = chunk + 8u;
+    constexpr bool USE_TGEM_LUT = (packets::trellis_planes<W>::value >= 2u)
+        || (PAIRED && packets::trellis_planes<U>::value >= 2u);
+    threadgroup uint *tgem_lut = reinterpret_cast<threadgroup uint *>(shared);
+    threadgroup E *staged_a = reinterpret_cast<threadgroup E *>(shared + (USE_TGEM_LUT ? 4096u : 0u));
+
+    typedef metal::extents<int32_t, 32, 8> right_extents;
+    typedef metal::tensor<threadgroup E, right_extents, metal::tensor_inline> right_tensor;
+    typedef mpp::tensor_ops::matmul2d<
+        mpp::tensor_ops::matmul2d_descriptor(16, 8, 32, false, true, false,
+            mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
+        metal::execution_simdgroup> operation;
+    typedef mpp::tensor_ops::matmul2d<
+        mpp::tensor_ops::matmul2d_descriptor(16, 8, 32, false, true, false,
+            mpp::tensor_ops::matmul2d_descriptor::mode::multiply),
+        metal::execution_simdgroup> mul_operation;
+    operation op;
+    mul_operation mul_op;
+    typedef decltype(op.template get_left_input_cooperative_tensor<LeftE, E, float>()) left_t;
+    typedef decltype(op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<left_t>,
+        right_tensor, float>()) destination;
+
+    const uint r = ((lane >> 1u) & 3u) + ((lane >> 4u) & 1u) * 4u;
+    const uint q = (lane & 1u) + ((lane >> 3u) & 1u) * 2u;
+    const uint q_row = q & 1u;
+    const uint q_hi = q >> 1u;
+    const uint thread_index = sg * 32u + lane;
+    if constexpr (USE_TGEM_LUT) {
+        if constexpr (packets::trellis_planes<W>::value >= 2u)
+            packets::trellis_stage_lut<W>(tgem_lut, thread_index, simdgroups * 32u);
+        else
+            packets::trellis_stage_lut<U>(tgem_lut, thread_index, simdgroups * 32u);
+    }
+    const uint sg_row0 = tile * simdgroups * 16u + sg * 16u;
+    const bool active = sg_row0 < rows;
+    const uint n0 = min(sg_row0 + r, rows - 1u);
+    const uint n1 = min(sg_row0 + r + 8u, rows - 1u);
+    const typename Weights<W>::located a_at0 = w.locate(n0);
+    const typename Weights<W>::located a_at1 = w.locate(n1);
+    typename Weights<U>::located b_at0, b_at1;
+    if constexpr (PAIRED) {
+        b_at0 = u.locate(n0);
+        b_at1 = u.locate(n1);
+    }
+
+    destination acc = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<left_t>,
+        right_tensor, float>();
+    destination acc2 = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<left_t>,
+        right_tensor, float>();
+    destination partial = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<left_t>,
+        right_tensor, float>();
+    PROJECTION_UNROLL
+    for (uint16_t e = 0; e < acc.get_capacity(); ++e) {
+        if (acc.is_valid_element(e)) {
+            acc[e] = 0.0f;
+            if constexpr (PAIRED)
+                acc2[e] = 0.0f;
+        }
+    }
+
+    typename packets::TrellisReg16x32<W>::state a_run;
+    typename packets::TrellisReg16x32<U>::state b_run;
+
+    auto pack_left = [](thread left_t &left, vec<LeftE, 4> r0_lo, vec<LeftE, 4> r0_hi,
+        vec<LeftE, 4> r1_lo, vec<LeftE, 4> r1_hi) {
+        left[0] = r0_lo.x;  left[1] = r0_lo.y;  left[2] = r0_lo.z;  left[3] = r0_lo.w;
+        left[4] = r1_lo.x;  left[5] = r1_lo.y;  left[6] = r1_lo.z;  left[7] = r1_lo.w;
+        left[8] = r0_hi.x;  left[9] = r0_hi.y;  left[10] = r0_hi.z; left[11] = r0_hi.w;
+        left[12] = r1_hi.x; left[13] = r1_hi.y; left[14] = r1_hi.z; left[15] = r1_hi.w;
+    };
+
+    for (uint c0 = 0; c0 < k; c0 += chunk) {
+        const uint packets = min(chunk, k - c0) >> 5u;
+        const uint p0 = first_packet + (c0 >> 5u);
+        typename packets::TrellisReg16x32<W>::packet a, a_next;
+        if (active)
+            a = packets::TrellisReg16x32<W>::load(a_at0, a_at1, p0, q, c0 == 0u, a_run);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint stage_rows = (c0 > 0u) ? m_rows : 8u;
+        if constexpr (RHT_MODE != 0u) {
+            const uint blocks = packets >> 3u;
+            for (uint mb = sg; mb < stage_rows * blocks; mb += simdgroups) {
+                const uint m = mb / blocks;
+                const uint blk = mb - m * blocks;
+                const uint col = (blk << 8u) + (lane << 3u);
+                float4 even = float4(0.0f), odd = float4(0.0f);
+                if (m < m_rows) {
+                    in.load8(m, in_col0 + c0 + col, 0.0f, even, odd);
+                    float v[8] = {even.x, odd.x, even.y, odd.y, even.z, odd.z, even.w, odd.w};
+                    rht::fwht_256_simdgroup_mode<RHT_MODE>(v, lane);
+                    even = float4(A::round(v[0]), A::round(v[2]), A::round(v[4]), A::round(v[6]));
+                    odd = float4(A::round(v[1]), A::round(v[3]), A::round(v[5]), A::round(v[7]));
+                }
+                threadgroup vec<E, 4> *dst = reinterpret_cast<threadgroup vec<E, 4> *>(staged_a + m * a_pitch + col);
+                dst[0] = vec<E, 4>(E(even.x), E(odd.x), E(even.y), E(odd.y));
+                dst[1] = vec<E, 4>(E(even.z), E(odd.z), E(even.w), E(odd.w));
+            }
+        } else {
+            for (uint item = thread_index; item < stage_rows * 4u * packets; item += simdgroups * 32u) {
+                const uint m = item / (4u * packets), g = item % (4u * packets);
+                float4 even = float4(0.0f), odd = float4(0.0f);
+                if (m < m_rows)
+                    in.load8(m, in_col0 + c0 + 8u * g, 0.0f, even, odd);
+                threadgroup vec<E, 4> *dst = reinterpret_cast<threadgroup vec<E, 4> *>(staged_a + m * a_pitch + 8u * g);
+                dst[0] = vec<E, 4>(E(even.x), E(odd.x), E(even.y), E(odd.y));
+                dst[1] = vec<E, 4>(E(even.z), E(odd.z), E(even.w), E(odd.w));
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (!active)
+            continue;
+        // Walk W over this 256-column superblock first, then U (when paired),
+        // reusing `partial` and avoiding simultaneous live `a`/`b` packet state.
+        // For compact residual-free `el4p1`/`el4p2`/`el6 COARSE=1` (`PLANES <= 2
+        // && RES_BITS == 0`), fully unroll aligned 8-packet superblocks
+        // (eliminates per-packet `sb_start`/`sb_end` branches and loop overhead
+        // without spilling registers).
+        if constexpr (packets::trellis_planes<W>::value <= 2u && packets::trellis_res_bits<W>::value == 0u) {
+            if (packets == 8u && (p0 & 7u) == 0u) {
+                PROJECTION_UNROLL
+                for (uint local = 0; local < 8u; ++local) {
+                    if (local + 1u < 8u)
+                        a_next = packets::TrellisReg16x32<W>::load(a_at0, a_at1, p0 + local + 1u, q, false, a_run);
+                    right_tensor right_tile(staged_a + 32u * local, right_extents(), metal::array<int32_t, 2>{1, int32_t(a_pitch)});
+                    left_t left = op.template get_left_input_cooperative_tensor<LeftE, E, float>();
+                    vec<LeftE, 4> r0_lo, r0_hi, r1_lo, r1_hi;
+                    if constexpr (USE_TGEM_LUT)
+                        packets::TrellisReg16x32<W>::template decode_rows_tgem<LeftE>(a, q, tgem_lut, r0_lo, r0_hi, r1_lo, r1_hi);
+                    else
+                        packets::TrellisReg16x32<W>::template decode_rows<LeftE>(a, q, r0_lo, r0_hi, r1_lo, r1_hi);
+                    pack_left(left, r0_lo, r0_hi, r1_lo, r1_hi);
+                    if (local == 0u)
+                        mul_op.run(left, right_tile, partial);
+                    else
+                        op.run(left, right_tile, partial);
+                    if (local == 7u) {
+                        float s0, s1;
+                        packets::TrellisReg16x32<W>::scales(a, q, s0, s1);
+                        PROJECTION_UNROLL
+                        for (uint16_t e = 0; e < acc.get_capacity(); ++e) {
+                            if (acc.is_valid_element(e)) {
+                                const uint n_loc = uint(acc.get_multidimensional_index(e)[1]);
+                                acc[e] = metal::fma(partial[e], (n_loc < 8u) ? s0 : s1, acc[e]);
+                            }
+                        }
+                    }
+                    a = a_next;
+                }
+            } else {
+                for (uint local = 0; local < packets; ++local) {
+                    if (local + 1u < packets)
+                        a_next = packets::TrellisReg16x32<W>::load(a_at0, a_at1, p0 + local + 1u, q, false, a_run);
+                    right_tensor right_tile(staged_a + 32u * local, right_extents(), metal::array<int32_t, 2>{1, int32_t(a_pitch)});
+                    const uint p_cur = p0 + local;
+                    const bool sb_start = ((p_cur & 7u) == 0u) || (c0 == 0u && local == 0u);
+                    const bool sb_end = ((p_cur & 7u) == 7u) || (c0 + 32u * (local + 1u) >= k);
+                    left_t left = op.template get_left_input_cooperative_tensor<LeftE, E, float>();
+                    vec<LeftE, 4> r0_lo, r0_hi, r1_lo, r1_hi;
+                    if constexpr (USE_TGEM_LUT)
+                        packets::TrellisReg16x32<W>::template decode_rows_tgem<LeftE>(a, q, tgem_lut, r0_lo, r0_hi, r1_lo, r1_hi);
+                    else
+                        packets::TrellisReg16x32<W>::template decode_rows<LeftE>(a, q, r0_lo, r0_hi, r1_lo, r1_hi);
+                    pack_left(left, r0_lo, r0_hi, r1_lo, r1_hi);
+                    if (sb_start)
+                        mul_op.run(left, right_tile, partial);
+                    else
+                        op.run(left, right_tile, partial);
+                    if (sb_end) {
+                        float s0, s1;
+                        packets::TrellisReg16x32<W>::scales(a, q, s0, s1);
+                        PROJECTION_UNROLL
+                        for (uint16_t e = 0; e < acc.get_capacity(); ++e) {
+                            if (acc.is_valid_element(e)) {
+                                const uint n_loc = uint(acc.get_multidimensional_index(e)[1]);
+                                acc[e] = metal::fma(partial[e], (n_loc < 8u) ? s0 : s1, acc[e]);
+                            }
+                        }
+                    }
+                    a = a_next;
+                }
+            }
+        } else {
+            for (uint local = 0; local < packets; ++local) {
+                if (local + 1u < packets)
+                    a_next = packets::TrellisReg16x32<W>::load(a_at0, a_at1, p0 + local + 1u, q, false, a_run);
+                right_tensor right_tile(staged_a + 32u * local, right_extents(), metal::array<int32_t, 2>{1, int32_t(a_pitch)});
+                const uint p_cur = p0 + local;
+                const bool sb_start = ((p_cur & 7u) == 0u) || (c0 == 0u && local == 0u);
+                const bool sb_end = ((p_cur & 7u) == 7u) || (c0 + 32u * (local + 1u) >= k);
+                left_t left = op.template get_left_input_cooperative_tensor<LeftE, E, float>();
+                vec<LeftE, 4> r0_lo, r0_hi, r1_lo, r1_hi;
+                if constexpr (USE_TGEM_LUT)
+                    packets::TrellisReg16x32<W>::template decode_rows_tgem<LeftE>(a, q, tgem_lut, r0_lo, r0_hi, r1_lo, r1_hi);
+                else
+                    packets::TrellisReg16x32<W>::template decode_rows<LeftE>(a, q, r0_lo, r0_hi, r1_lo, r1_hi);
+                pack_left(left, r0_lo, r0_hi, r1_lo, r1_hi);
+                if (sb_start)
+                    mul_op.run(left, right_tile, partial);
+                else
+                    op.run(left, right_tile, partial);
+                if (sb_end) {
+                    float s0, s1;
+                    packets::TrellisReg16x32<W>::scales(a, q, s0, s1);
+                    PROJECTION_UNROLL
+                    for (uint16_t e = 0; e < acc.get_capacity(); ++e) {
+                        if (acc.is_valid_element(e)) {
+                            const uint n_loc = uint(acc.get_multidimensional_index(e)[1]);
+                            acc[e] = metal::fma(partial[e], (n_loc < 8u) ? s0 : s1, acc[e]);
+                        }
+                    }
+                }
+                a = a_next;
+            }
+        }
+        if constexpr (PAIRED) {
+            typename packets::TrellisReg16x32<U>::packet b =
+                packets::TrellisReg16x32<U>::load(b_at0, b_at1, p0, q, c0 == 0u, b_run);
+            typename packets::TrellisReg16x32<U>::packet b_next;
+            if constexpr (packets::trellis_planes<U>::value <= 2u && packets::trellis_res_bits<U>::value == 0u) {
+                if (packets == 8u && (p0 & 7u) == 0u) {
+                    PROJECTION_UNROLL
+                    for (uint local = 0; local < 8u; ++local) {
+                        if (local + 1u < 8u)
+                            b_next = packets::TrellisReg16x32<U>::load(b_at0, b_at1, p0 + local + 1u, q, false, b_run);
+                        right_tensor right_tile(staged_a + 32u * local, right_extents(), metal::array<int32_t, 2>{1, int32_t(a_pitch)});
+                        left_t left2 = op.template get_left_input_cooperative_tensor<LeftE, E, float>();
+                        vec<LeftE, 4> b0_lo, b0_hi, b1_lo, b1_hi;
+                        if constexpr (USE_TGEM_LUT)
+                            packets::TrellisReg16x32<U>::template decode_rows_tgem<LeftE>(b, q, tgem_lut, b0_lo, b0_hi, b1_lo, b1_hi);
+                        else
+                            packets::TrellisReg16x32<U>::template decode_rows<LeftE>(b, q, b0_lo, b0_hi, b1_lo, b1_hi);
+                        pack_left(left2, b0_lo, b0_hi, b1_lo, b1_hi);
+                        if (local == 0u)
+                            mul_op.run(left2, right_tile, partial);
+                        else
+                            op.run(left2, right_tile, partial);
+                        if (local == 7u) {
+                            float s0_2, s1_2;
+                            packets::TrellisReg16x32<U>::scales(b, q, s0_2, s1_2);
+                            PROJECTION_UNROLL
+                            for (uint16_t e = 0; e < acc2.get_capacity(); ++e) {
+                                if (acc2.is_valid_element(e)) {
+                                    const uint n_loc = uint(acc2.get_multidimensional_index(e)[1]);
+                                    acc2[e] = metal::fma(partial[e], (n_loc < 8u) ? s0_2 : s1_2, acc2[e]);
+                                }
+                            }
+                        }
+                        b = b_next;
+                    }
+                } else {
+                    for (uint local = 0; local < packets; ++local) {
+                        if (local + 1u < packets)
+                            b_next = packets::TrellisReg16x32<U>::load(b_at0, b_at1, p0 + local + 1u, q, false, b_run);
+                        right_tensor right_tile(staged_a + 32u * local, right_extents(), metal::array<int32_t, 2>{1, int32_t(a_pitch)});
+                        const uint p_cur = p0 + local;
+                        const bool sb_start = ((p_cur & 7u) == 0u) || (c0 == 0u && local == 0u);
+                        const bool sb_end = ((p_cur & 7u) == 7u) || (c0 + 32u * (local + 1u) >= k);
+                        left_t left2 = op.template get_left_input_cooperative_tensor<LeftE, E, float>();
+                        vec<LeftE, 4> b0_lo, b0_hi, b1_lo, b1_hi;
+                        if constexpr (USE_TGEM_LUT)
+                            packets::TrellisReg16x32<U>::template decode_rows_tgem<LeftE>(b, q, tgem_lut, b0_lo, b0_hi, b1_lo, b1_hi);
+                        else
+                            packets::TrellisReg16x32<U>::template decode_rows<LeftE>(b, q, b0_lo, b0_hi, b1_lo, b1_hi);
+                        pack_left(left2, b0_lo, b0_hi, b1_lo, b1_hi);
+                        if (sb_start)
+                            mul_op.run(left2, right_tile, partial);
+                        else
+                            op.run(left2, right_tile, partial);
+                        if (sb_end) {
+                            float s0_2, s1_2;
+                            packets::TrellisReg16x32<U>::scales(b, q, s0_2, s1_2);
+                            PROJECTION_UNROLL
+                            for (uint16_t e = 0; e < acc2.get_capacity(); ++e) {
+                                if (acc2.is_valid_element(e)) {
+                                    const uint n_loc = uint(acc2.get_multidimensional_index(e)[1]);
+                                    acc2[e] = metal::fma(partial[e], (n_loc < 8u) ? s0_2 : s1_2, acc2[e]);
+                                }
+                            }
+                        }
+                        b = b_next;
+                    }
+                }
+            } else {
+                for (uint local = 0; local < packets; ++local) {
+                    if (local + 1u < packets)
+                        b_next = packets::TrellisReg16x32<U>::load(b_at0, b_at1, p0 + local + 1u, q, false, b_run);
+                    right_tensor right_tile(staged_a + 32u * local, right_extents(), metal::array<int32_t, 2>{1, int32_t(a_pitch)});
+                    const uint p_cur = p0 + local;
+                    const bool sb_start = ((p_cur & 7u) == 0u) || (c0 == 0u && local == 0u);
+                    const bool sb_end = ((p_cur & 7u) == 7u) || (c0 + 32u * (local + 1u) >= k);
+                    left_t left2 = op.template get_left_input_cooperative_tensor<LeftE, E, float>();
+                    vec<LeftE, 4> b0_lo, b0_hi, b1_lo, b1_hi;
+                    if constexpr (USE_TGEM_LUT)
+                        packets::TrellisReg16x32<U>::template decode_rows_tgem<LeftE>(b, q, tgem_lut, b0_lo, b0_hi, b1_lo, b1_hi);
+                    else
+                        packets::TrellisReg16x32<U>::template decode_rows<LeftE>(b, q, b0_lo, b0_hi, b1_lo, b1_hi);
+                    pack_left(left2, b0_lo, b0_hi, b1_lo, b1_hi);
+                    if (sb_start)
+                        mul_op.run(left2, right_tile, partial);
+                    else
+                        op.run(left2, right_tile, partial);
+                    if (sb_end) {
+                        float s0_2, s1_2;
+                        packets::TrellisReg16x32<U>::scales(b, q, s0_2, s1_2);
+                        PROJECTION_UNROLL
+                        for (uint16_t e = 0; e < acc2.get_capacity(); ++e) {
+                            if (acc2.is_valid_element(e)) {
+                                const uint n_loc = uint(acc2.get_multidimensional_index(e)[1]);
+                                acc2[e] = metal::fma(partial[e], (n_loc < 8u) ? s0_2 : s1_2, acc2[e]);
+                            }
+                        }
+                    }
+                    b = b_next;
+                }
+            }
+        }
+    }
+    if constexpr (COLUMNS) {
+        static_assert(!PAIRED, "a column epilogue is plain");
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (!active)
+            return;
+        threadgroup float *scratch = reinterpret_cast<threadgroup float *>(staged_a) + sg * 128u;
+        PROJECTION_UNROLL
+        for (uint16_t e = 0; e < acc.get_capacity(); ++e) {
+            if (acc.is_valid_element(e)) {
+                auto idx = acc.get_multidimensional_index(e);
+                scratch[uint(idx[1]) * 8u + uint(idx[0])] = acc[e];
+            }
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        const uint row_local = r + 8u * q_row;
+        const uint n = sg_row0 + row_local;
+        if (n < rows) {
+            float column[8];
+            PROJECTION_UNROLL
+            for (uint m = 0; m < 8u; ++m)
+                column[m] = scratch[row_local * 8u + m];
+            for (uint m = q_hi; m < m_rows; m += 2u)
+                out.store_column(m, n, column);
+        }
+    } else {
+        if (!active)
+            return;
+        with_static_round(out, [&](auto resolved) {
+            PROJECTION_UNROLL
+            for (uint16_t e = 0; e < acc.get_capacity(); ++e) {
+                if (!acc.is_valid_element(e))
+                    continue;
+                auto idx = acc.get_multidimensional_index(e);
+                const uint m = uint(idx[0]), n = sg_row0 + uint(idx[1]);
+                if (m < m_rows && n < rows) {
+                    const float c2 = PAIRED ? acc2[e] : 0.0f;
+                    emit<PAIRED>::run(resolved, m, n, acc[e], c2);
+                }
+            }
+        });
+    }
+}
+
+// In-threadgroup 4-way K-split direct-to-register Metal 4 NAX path for small-N
+// segmented Trellis projections (`K % 1024 == 0`, 16 output rows per TG, 4 SGs
+// each owning disjoint 256-col superblocks `c0 = sg * 256 + 1024 * iter` in its
+// own 4224 B TGEM slice with zero cross-SG barriers in the K-loop, reducing
+// once in TGEM at the end). Serves M = 1..16 via 8-row outer loop.
+template <typename W, typename In, typename Out>
+inline void gemv_batch_tensor_trellis_reg_16x8x32_ksplit4(thread const In &in, thread const Out &out,
+    thread const Weights<W> &w, uint m_rows, uint rows, uint k, uint tile, threadgroup uchar *shared,
+    uint sg, uint lane) {
+    typedef typename In::activation A;
+    typedef typename A::native E;
+    constexpr bool USE_BF16_LEFT = metal::is_same<E, bfloat>::value && packets::trellis_bf16_exact<W>::value;
+    typedef metal::conditional_t<USE_BF16_LEFT, bfloat, half> LeftE;
+    constexpr uint RHT_MODE = rht_mode_of<In>::value;
+    constexpr uint chunk = 256u;
+    constexpr uint a_pitch = chunk + 8u;
+    constexpr uint sg_stage_elems = 8u * a_pitch;
+    constexpr bool USE_TGEM_LUT = packets::trellis_planes<W>::value >= 2u;
+    const uint thread_index = sg * 32u + lane;
+
+    threadgroup uint *tgem_lut = reinterpret_cast<threadgroup uint *>(shared);
+    threadgroup E *staged_a_all = reinterpret_cast<threadgroup E *>(shared + (USE_TGEM_LUT ? 4096u : 0u));
+    threadgroup E *staged_a = staged_a_all + sg * sg_stage_elems;
+    if constexpr (USE_TGEM_LUT) {
+        packets::trellis_stage_lut<W>(tgem_lut, thread_index, 128u);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    typedef metal::extents<int32_t, 32, 8> right_extents;
+    typedef metal::tensor<threadgroup E, right_extents, metal::tensor_inline> right_tensor;
+    typedef mpp::tensor_ops::matmul2d<
+        mpp::tensor_ops::matmul2d_descriptor(16, 8, 32, false, true, false,
+            mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
+        metal::execution_simdgroup> operation;
+    typedef mpp::tensor_ops::matmul2d<
+        mpp::tensor_ops::matmul2d_descriptor(16, 8, 32, false, true, false,
+            mpp::tensor_ops::matmul2d_descriptor::mode::multiply),
+        metal::execution_simdgroup> mul_operation;
+    operation op;
+    mul_operation mul_op;
+    typedef decltype(op.template get_left_input_cooperative_tensor<LeftE, E, float>()) left_t;
+    typedef decltype(op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<left_t>,
+        right_tensor, float>()) destination;
+
+    const uint r = ((lane >> 1u) & 3u) + ((lane >> 4u) & 1u) * 4u;
+    const uint q = (lane & 1u) + ((lane >> 3u) & 1u) * 2u;
+    const uint sg_row0 = tile * 16u;
+    const bool active = sg_row0 < rows;
+    const uint n0 = min(sg_row0 + r, rows - 1u);
+    const uint n1 = min(sg_row0 + r + 8u, rows - 1u);
+    const typename Weights<W>::located a_at0 = w.locate(n0);
+    const typename Weights<W>::located a_at1 = w.locate(n1);
+
+    auto pack_left = [](thread left_t &left, vec<LeftE, 4> r0_lo, vec<LeftE, 4> r0_hi,
+        vec<LeftE, 4> r1_lo, vec<LeftE, 4> r1_hi) {
+        left[0] = r0_lo.x;  left[1] = r0_lo.y;  left[2] = r0_lo.z;  left[3] = r0_lo.w;
+        left[4] = r1_lo.x;  left[5] = r1_lo.y;  left[6] = r1_lo.z;  left[7] = r1_lo.w;
+        left[8] = r0_hi.x;  left[9] = r0_hi.y;  left[10] = r0_hi.z; left[11] = r0_hi.w;
+        left[12] = r1_hi.x; left[13] = r1_hi.y; left[14] = r1_hi.z; left[15] = r1_hi.w;
+    };
+
+    for (uint m0 = 0u; m0 < m_rows; m0 += 8u) {
+        const uint m_sub = min(8u, m_rows - m0);
+        destination acc = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<left_t>,
+            right_tensor, float>();
+        destination partial = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<left_t>,
+            right_tensor, float>();
+        PROJECTION_UNROLL
+        for (uint16_t e = 0; e < acc.get_capacity(); ++e) {
+            if (acc.is_valid_element(e))
+                acc[e] = 0.0f;
+        }
+        typename packets::TrellisReg16x32<W>::state a_run;
+        if (active) {
+            for (uint c0 = sg * chunk; c0 < k; c0 += 4u * chunk) {
+                const uint p0 = c0 >> 5u;
+                typename packets::TrellisReg16x32<W>::packet a =
+                    packets::TrellisReg16x32<W>::load(a_at0, a_at1, p0, q, true, a_run);
+                typename packets::TrellisReg16x32<W>::packet a_next;
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                const uint stage_rows = (c0 >= 4u * chunk) ? m_sub : 8u;
+                const uint col = lane << 3u;
+                for (uint mi = 0u; mi < stage_rows; ++mi) {
+                    float4 even = float4(0.0f), odd = float4(0.0f);
+                    if (mi < m_sub) {
+                        in.load8(m0 + mi, c0 + col, 0.0f, even, odd);
+                        if constexpr (RHT_MODE != 0u) {
+                            float v[8] = {even.x, odd.x, even.y, odd.y, even.z, odd.z, even.w, odd.w};
+                            rht::fwht_256_simdgroup_mode<RHT_MODE>(v, lane);
+                            even = float4(A::round(v[0]), A::round(v[2]), A::round(v[4]), A::round(v[6]));
+                            odd = float4(A::round(v[1]), A::round(v[3]), A::round(v[5]), A::round(v[7]));
+                        }
+                    }
+                    threadgroup vec<E, 4> *dst = reinterpret_cast<threadgroup vec<E, 4> *>(staged_a + mi * a_pitch + col);
+                    dst[0] = vec<E, 4>(E(even.x), E(odd.x), E(even.y), E(odd.y));
+                    dst[1] = vec<E, 4>(E(even.z), E(odd.z), E(even.w), E(odd.w));
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint local = 0u; local < 8u; ++local) {
+                    if (local + 1u < 8u)
+                        a_next = packets::TrellisReg16x32<W>::load(a_at0, a_at1, p0 + local + 1u, q, false, a_run);
+                    right_tensor right_tile(staged_a + 32u * local, right_extents(), metal::array<int32_t, 2>{1, int32_t(a_pitch)});
+                    left_t left = op.template get_left_input_cooperative_tensor<LeftE, E, float>();
+                    vec<LeftE, 4> r0_lo, r0_hi, r1_lo, r1_hi;
+                    if constexpr (USE_TGEM_LUT)
+                        packets::TrellisReg16x32<W>::template decode_rows_tgem<LeftE>(a, q, tgem_lut, r0_lo, r0_hi, r1_lo, r1_hi);
+                    else
+                        packets::TrellisReg16x32<W>::template decode_rows<LeftE>(a, q, r0_lo, r0_hi, r1_lo, r1_hi);
+                    pack_left(left, r0_lo, r0_hi, r1_lo, r1_hi);
+                    if (local == 0u)
+                        mul_op.run(left, right_tile, partial);
+                    else
+                        op.run(left, right_tile, partial);
+                    if (local == 7u) {
+                        float s0, s1;
+                        packets::TrellisReg16x32<W>::scales(a, q, s0, s1);
+                        PROJECTION_UNROLL
+                        for (uint16_t e = 0; e < acc.get_capacity(); ++e) {
+                            if (acc.is_valid_element(e)) {
+                                const uint n_loc = uint(acc.get_multidimensional_index(e)[1]);
+                                acc[e] = metal::fma(partial[e], (n_loc < 8u) ? s0 : s1, acc[e]);
+                            }
+                        }
+                    }
+                    a = a_next;
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup float *reduce_buf = reinterpret_cast<threadgroup float *>(staged_a_all);
+        if (active) {
+            PROJECTION_UNROLL
+            for (uint16_t e = 0; e < acc.get_capacity(); ++e) {
+                if (acc.is_valid_element(e)) {
+                    auto idx = acc.get_multidimensional_index(e);
+                    reduce_buf[sg * 128u + uint(idx[1]) * 8u + uint(idx[0])] = acc[e];
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (active) {
+            const uint n_loc = thread_index >> 3u;
+            const uint mi = thread_index & 7u;
+            const uint n = sg_row0 + n_loc;
+            if (mi < m_sub && n < rows) {
+                const float sum = (reduce_buf[thread_index] + reduce_buf[128u + thread_index])
+                    + (reduce_buf[256u + thread_index] + reduce_buf[384u + thread_index]);
+                with_static_round(out, [&](auto resolved) {
+                    emit<false>::run(resolved, m0 + mi, n, sum, 0.0f);
+                });
+            }
+        }
+        if (m0 + 8u < m_rows)
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+template <typename W>
+struct dense16_weight_traits {
+    static constant constexpr bool value = false;
+};
+template <typename WE>
+struct dense16_weight_traits<packets::Dense<WE>> {
+    static constant constexpr bool value = (sizeof(typename WE::storage) == 2u);
+    typedef WE element_type;
+};
+
+// Direct-to-register Metal 4 NAX path for dense 16-bit (`BF16`/`F16`) weights
+// paired with `R == 2` segmented Trellis entries (`gated_delta_project_convolved`'s
+// `alpha`/`beta` segments): runs in 4224 B TGEM (`chunk = 256`), allowing the
+// whole segmented launch to drop `shared_bytes` from 15488 B to 4352 / 8448 B.
+template <typename W, bool COLUMNS = false, typename In, typename Out>
+inline void gemv_batch_tensor_dense16_reg_16x8x32(thread const In &in, thread const Out &out,
+    thread const Weights<W> &w, uint m_rows, uint rows, uint k, uint tile, threadgroup uchar *shared,
+    uint simdgroups, uint sg, uint lane, uint first_packet, uint in_col0) {
+    typedef typename In::activation A;
+    typedef typename A::native E;
+    typedef typename dense16_weight_traits<W>::element_type WE;
+    typedef typename WE::native WB;
+    constexpr uint RHT_MODE = rht_mode_of<In>::value;
+    constexpr uint chunk = 256u;
+    constexpr uint a_pitch = chunk + 8u;
+    threadgroup E *staged_a = reinterpret_cast<threadgroup E *>(shared);
+
+    typedef metal::extents<int32_t, 32, 8> right_extents;
+    typedef metal::tensor<threadgroup E, right_extents, metal::tensor_inline> right_tensor;
+    typedef mpp::tensor_ops::matmul2d<
+        mpp::tensor_ops::matmul2d_descriptor(16, 8, 32, false, true, false,
+            mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
+        metal::execution_simdgroup> operation;
+    operation op;
+    typedef decltype(op.template get_left_input_cooperative_tensor<WB, E, float>()) left_t;
+    typedef decltype(op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<left_t>,
+        right_tensor, float>()) destination;
+
+    const uint r = ((lane >> 1u) & 3u) + ((lane >> 4u) & 1u) * 4u;
+    const uint q = (lane & 1u) + ((lane >> 3u) & 1u) * 2u;
+    const uint thread_index = sg * 32u + lane;
+    const uint sg_row0 = tile * simdgroups * 16u + sg * 16u;
+    const bool active = sg_row0 < rows;
+    const auto a_at0 = w.locate(min(sg_row0 + r, rows - 1u));
+    const auto a_at1 = w.locate(min(sg_row0 + r + 8u, rows - 1u));
+
+    destination acc = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<left_t>,
+        right_tensor, float>();
+    PROJECTION_UNROLL
+    for (uint16_t e = 0; e < acc.get_capacity(); ++e) {
+        if (acc.is_valid_element(e))
+            acc[e] = 0.0f;
+    }
+
+    for (uint c0 = 0; c0 < k; c0 += chunk) {
+        const uint packets = min(chunk, k - c0) >> 5u;
+        const uint p0 = first_packet + (c0 >> 5u);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint stage_rows = (c0 > 0u) ? m_rows : 8u;
+        if constexpr (RHT_MODE != 0u) {
+            const uint blocks = packets >> 3u;
+            for (uint mb = sg; mb < stage_rows * blocks; mb += simdgroups) {
+                const uint m = mb / blocks;
+                const uint blk = mb - m * blocks;
+                const uint col = (blk << 8u) + (lane << 3u);
+                float4 even = float4(0.0f), odd = float4(0.0f);
+                if (m < m_rows) {
+                    in.load8(m, in_col0 + c0 + col, 0.0f, even, odd);
+                    float v[8] = {even.x, odd.x, even.y, odd.y, even.z, odd.z, even.w, odd.w};
+                    rht::fwht_256_simdgroup_mode<RHT_MODE>(v, lane);
+                    even = float4(A::round(v[0]), A::round(v[2]), A::round(v[4]), A::round(v[6]));
+                    odd = float4(A::round(v[1]), A::round(v[3]), A::round(v[5]), A::round(v[7]));
+                }
+                threadgroup vec<E, 4> *dst = reinterpret_cast<threadgroup vec<E, 4> *>(staged_a + m * a_pitch + col);
+                dst[0] = vec<E, 4>(E(even.x), E(odd.x), E(even.y), E(odd.y));
+                dst[1] = vec<E, 4>(E(even.z), E(odd.z), E(even.w), E(odd.w));
+            }
+        } else {
+            for (uint item = thread_index; item < stage_rows * 4u * packets; item += simdgroups * 32u) {
+                const uint m = item / (4u * packets), g = item % (4u * packets);
+                float4 even = float4(0.0f), odd = float4(0.0f);
+                if (m < m_rows)
+                    in.load8(m, in_col0 + c0 + 8u * g, 0.0f, even, odd);
+                threadgroup vec<E, 4> *dst = reinterpret_cast<threadgroup vec<E, 4> *>(staged_a + m * a_pitch + 8u * g);
+                dst[0] = vec<E, 4>(E(even.x), E(odd.x), E(even.y), E(odd.y));
+                dst[1] = vec<E, 4>(E(even.z), E(odd.z), E(even.w), E(odd.w));
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (!active)
+            continue;
+        for (uint local = 0; local < packets; ++local) {
+            const uint col_base = (p0 + local) * 32u;
+            const auto ptr0 = packets::Dense<WE>::row_values(a_at0);
+            const auto ptr1 = packets::Dense<WE>::row_values(a_at1);
+            const vec<WB, 4> r0_lo = *slab::as<vec<WB, 4>>(ptr0 + ulong(col_base + 4u * q) * 2ul);
+            const vec<WB, 4> r0_hi = *slab::as<vec<WB, 4>>(ptr0 + ulong(col_base + 16u + 4u * q) * 2ul);
+            const vec<WB, 4> r1_lo = *slab::as<vec<WB, 4>>(ptr1 + ulong(col_base + 4u * q) * 2ul);
+            const vec<WB, 4> r1_hi = *slab::as<vec<WB, 4>>(ptr1 + ulong(col_base + 16u + 4u * q) * 2ul);
+            left_t left = op.template get_left_input_cooperative_tensor<WB, E, float>();
+            left[0] = r0_lo.x;  left[1] = r0_lo.y;  left[2] = r0_lo.z;  left[3] = r0_lo.w;
+            left[4] = r1_lo.x;  left[5] = r1_lo.y;  left[6] = r1_lo.z;  left[7] = r1_lo.w;
+            left[8] = r0_hi.x;  left[9] = r0_hi.y;  left[10] = r0_hi.z; left[11] = r0_hi.w;
+            left[12] = r1_hi.x; left[13] = r1_hi.y; left[14] = r1_hi.z; left[15] = r1_hi.w;
+            right_tensor right_tile(staged_a + 32u * local, right_extents(), metal::array<int32_t, 2>{1, int32_t(a_pitch)});
+            op.run(left, right_tile, acc);
+        }
+    }
+    if constexpr (COLUMNS) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (!active)
+            return;
+        threadgroup float *scratch = reinterpret_cast<threadgroup float *>(staged_a) + sg * 128u;
+        PROJECTION_UNROLL
+        for (uint16_t e = 0; e < acc.get_capacity(); ++e) {
+            if (acc.is_valid_element(e)) {
+                auto idx = acc.get_multidimensional_index(e);
+                scratch[uint(idx[1]) * 8u + uint(idx[0])] = acc[e];
+            }
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        const uint q_row = q & 1u;
+        const uint q_hi = q >> 1u;
+        const uint row_local = r + 8u * q_row;
+        const uint n = sg_row0 + row_local;
+        if (n < rows) {
+            float column[8];
+            PROJECTION_UNROLL
+            for (uint m = 0; m < 8u; ++m)
+                column[m] = scratch[row_local * 8u + m];
+            for (uint m = q_hi; m < m_rows; m += 2u)
+                out.store_column(m, n, column);
+        }
+    } else {
+        if (!active)
+            return;
+        with_static_round(out, [&](auto resolved) {
+            PROJECTION_UNROLL
+            for (uint16_t e = 0; e < acc.get_capacity(); ++e) {
+                if (!acc.is_valid_element(e))
+                    continue;
+                auto idx = acc.get_multidimensional_index(e);
+                const uint m = uint(idx[0]), n = sg_row0 + uint(idx[1]);
+                if (m < m_rows && n < rows)
+                    emit<false>::run(resolved, m, n, acc[e], 0.0f);
+            }
+        });
+    }
+}
+
+// Trellis fast path for `gemv_batch_tensor` when `k % 64 == 0` and
+// `16 x 8 x 64` staging fits inside `gemv_batch_shared_bytes` (15488 B):
+// uses K_TILE = 64 (`matmul2d(16, 8, 64)`, 2 packets per matmul -> 2x fewer
+// matmuls and 2x fewer simdgroup barriers, 2 packets in flight per row),
+// homogeneous `bfloat x bfloat` NAX for residual-free `el4p1..4`, and
+// `simd_shuffle(sign_bytes)` decode.
+template <typename W, typename U, bool PAIRED, bool COLUMNS = false, typename In, typename Out>
+inline void gemv_batch_tensor_trellis_k64(thread const In &in, thread const Out &out, thread const Weights<W> &w,
     thread const Weights<U> &u, uint m_rows, uint rows, uint k, uint tile, threadgroup uchar *shared,
-    uint simdgroups, uint sg, uint lane, uint first_packet = 0, uint in_col0 = 0) {
-    typedef typename In::activation::native E;
-    typedef typename gemv_batch_tensor_traits<E, W, U, PAIRED, 1u>::B B;
-    constexpr uint b_pitch = 40u;
+    uint simdgroups, uint sg, uint lane, uint first_packet, uint in_col0) {
+    typedef typename In::activation A;
+    typedef typename A::native E;
+    typedef gemv_batch_tensor_traits<E, W, U, PAIRED, 1u> traits;
+    typedef typename traits::B B;
+    constexpr uint RHT_MODE = rht_mode_of<In>::value;
+    constexpr uint align = (RHT_MODE != 0u) ? 256u : 64u;
+    constexpr uint b_pitch = 72u; // 64 cols + 8 pad
     constexpr uint b_sg_elems = 8u * b_pitch;
     const uint b_bytes = simdgroups * b_sg_elems * uint(sizeof(B));
     const uint a_bytes = gemv_batch_shared_bytes - b_bytes;
-    const uint chunk = ((a_bytes / (16u * uint(sizeof(E)))) - 8u) / 32u * 32u;
+    const uint chunk = ((a_bytes / (16u * uint(sizeof(E)))) - 8u) / align * align;
     const uint a_pitch = chunk + 8u;
     threadgroup E *staged_a = reinterpret_cast<threadgroup E *>(shared);
     threadgroup B *b_sg = reinterpret_cast<threadgroup B *>(shared + gemv_batch_shared_bytes - b_bytes)
         + sg * b_sg_elems;
 
-    typedef metal::extents<int32_t, 32, 16> a_extents;
-    typedef metal::extents<int32_t, 32, 8> b_extents;
+    typedef metal::extents<int32_t, 64, 16> a_extents;
+    typedef metal::extents<int32_t, 64, 8> b_extents;
     typedef metal::tensor<threadgroup E, a_extents, metal::tensor_inline> a_tensor;
     typedef metal::tensor<threadgroup B, b_extents, metal::tensor_inline> b_tensor;
     typedef mpp::tensor_ops::matmul2d<
-        mpp::tensor_ops::matmul2d_descriptor(16, 8, 32, false, true, false,
+        mpp::tensor_ops::matmul2d_descriptor(16, 8, 64, false, true, false,
             mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
         metal::execution_simdgroup> operation;
+    typedef mpp::tensor_ops::matmul2d<
+        mpp::tensor_ops::matmul2d_descriptor(16, 8, 64, false, true, false,
+            mpp::tensor_ops::matmul2d_descriptor::mode::multiply),
+        metal::execution_simdgroup> mul_operation;
     typedef typename operation::template cooperative_tensor_destination_t<a_tensor, b_tensor, float> destination;
 
     const uint row_local = lane / 4u, quarter = lane % 4u;
@@ -3468,8 +4237,240 @@ inline void gemv_batch_tensor(thread const In &in, thread const Out &out, thread
         b_at = u.locate(clamped_n);
 
     operation op;
+    mul_operation mul_op;
     destination acc = op.template get_destination_cooperative_tensor<a_tensor, b_tensor, float>();
     destination acc2 = op.template get_destination_cooperative_tensor<a_tensor, b_tensor, float>();
+    destination partial = op.template get_destination_cooperative_tensor<a_tensor, b_tensor, float>();
+    destination partial2 = op.template get_destination_cooperative_tensor<a_tensor, b_tensor, float>();
+    PROJECTION_UNROLL
+    for (uint16_t e = 0; e < acc.get_capacity(); ++e) {
+        if (acc.is_valid_element(e)) {
+            acc[e] = 0.0f;
+            if constexpr (PAIRED)
+                acc2[e] = 0.0f;
+        }
+    }
+
+    gemv_batch_tensor_weight<W, B> a0, a1, a0_next, a1_next;
+    gemv_batch_tensor_weight<U, B> b0, b1, b0_next, b1_next;
+    typename gemv_batch_tensor_weight<W, B>::run_state a_run;
+    typename gemv_batch_tensor_weight<U, B>::run_state b_run;
+    b_tensor b_tile(b_sg, b_extents(), metal::array<int32_t, 2>{1, int32_t(b_pitch)});
+
+    for (uint c0 = 0; c0 < k; c0 += chunk) {
+        const uint packets = min(chunk, k - c0) >> 5u;
+        const uint p0 = first_packet + (c0 >> 5u);
+        if (active) {
+            a0.load(w, a_at, p0, c0, k, quarter, c0 == 0u, a_run);
+            a1.load(w, a_at, p0 + 1u, c0 + 32u, k, quarter, false, a_run);
+            if constexpr (PAIRED) {
+                b0.load(u, b_at, p0, c0, k, quarter, c0 == 0u, b_run);
+                b1.load(u, b_at, p0 + 1u, c0 + 32u, k, quarter, false, b_run);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint stage_rows = (c0 > 0u) ? m_rows : 16u;
+        if constexpr (RHT_MODE != 0u) {
+            const uint blocks = packets >> 3u;
+            for (uint mb = sg; mb < stage_rows * blocks; mb += simdgroups) {
+                const uint m = mb / blocks;
+                const uint blk = mb - m * blocks;
+                const uint col = (blk << 8u) + (lane << 3u);
+                float4 even = float4(0.0f), odd = float4(0.0f);
+                if (m < m_rows) {
+                    in.load8(m, in_col0 + c0 + col, 0.0f, even, odd);
+                    float v[8] = {even.x, odd.x, even.y, odd.y, even.z, odd.z, even.w, odd.w};
+                    rht::fwht_256_simdgroup_mode<RHT_MODE>(v, lane);
+                    even = float4(A::round(v[0]), A::round(v[2]), A::round(v[4]), A::round(v[6]));
+                    odd = float4(A::round(v[1]), A::round(v[3]), A::round(v[5]), A::round(v[7]));
+                }
+                threadgroup vec<E, 4> *dst = reinterpret_cast<threadgroup vec<E, 4> *>(staged_a + m * a_pitch + col);
+                dst[0] = vec<E, 4>(E(even.x), E(odd.x), E(even.y), E(odd.y));
+                dst[1] = vec<E, 4>(E(even.z), E(odd.z), E(even.w), E(odd.w));
+            }
+        } else {
+            for (uint item = thread_index; item < stage_rows * 4u * packets; item += simdgroups * 32u) {
+                const uint m = item / (4u * packets), g = item % (4u * packets);
+                float4 even = float4(0.0f), odd = float4(0.0f);
+                if (m < m_rows)
+                    in.load8(m, in_col0 + c0 + 8u * g, 0.0f, even, odd);
+                threadgroup vec<E, 4> *dst = reinterpret_cast<threadgroup vec<E, 4> *>(staged_a + m * a_pitch + 8u * g);
+                dst[0] = vec<E, 4>(E(even.x), E(odd.x), E(even.y), E(odd.y));
+                dst[1] = vec<E, 4>(E(even.z), E(odd.z), E(even.w), E(odd.w));
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (!active)
+            continue;
+        for (uint local = 0; local < packets; local += 2u) {
+            if (local + 2u < packets) {
+                const uint p_next = p0 + local + 2u;
+                const uint col_next = c0 + 32u * (local + 2u);
+                a0_next.load(w, a_at, p_next, col_next, k, quarter, false, a_run);
+                a1_next.load(w, a_at, p_next + 1u, col_next + 32u, k, quarter, false, a_run);
+                if constexpr (PAIRED) {
+                    b0_next.load(u, b_at, p_next, col_next, k, quarter, false, b_run);
+                    b1_next.load(u, b_at, p_next + 1u, col_next + 32u, k, quarter, false, b_run);
+                }
+            }
+            a_tensor a_tile(staged_a + 32u * local, a_extents(), metal::array<int32_t, 2>{1, int32_t(a_pitch)});
+            const uint p_cur = p0 + local;
+            const bool sb_start = ((p_cur & 7u) == 0u) || (c0 == 0u && local == 0u);
+            const bool sb_end = ((p_cur & 7u) == 6u) || (c0 + 32u * (local + 2u) >= k);
+            a0.stage(b_sg + row_local * b_pitch, lane, quarter);
+            a1.stage(b_sg + row_local * b_pitch + 32u, lane, quarter);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            if (sb_start)
+                mul_op.run(a_tile, b_tile, partial);
+            else
+                op.run(a_tile, b_tile, partial);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            if (sb_end) {
+                const float my_scale = a0.scale();
+                PROJECTION_UNROLL
+                for (uint16_t e = 0; e < acc.get_capacity(); ++e) {
+                    const uint col = acc.is_valid_element(e) ? uint(acc.get_multidimensional_index(e)[0]) : 0u;
+                    const float s = metal::simd_shuffle(my_scale, ushort(col << 2u));
+                    if (acc.is_valid_element(e))
+                        acc[e] = metal::fma(partial[e], s, acc[e]);
+                }
+            }
+            if constexpr (PAIRED) {
+                b0.stage(b_sg + row_local * b_pitch, lane, quarter);
+                b1.stage(b_sg + row_local * b_pitch + 32u, lane, quarter);
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                if (sb_start)
+                    mul_op.run(a_tile, b_tile, partial2);
+                else
+                    op.run(a_tile, b_tile, partial2);
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                if (sb_end) {
+                    const float my_scale2 = b0.scale();
+                    PROJECTION_UNROLL
+                    for (uint16_t e = 0; e < acc2.get_capacity(); ++e) {
+                        const uint col = acc2.is_valid_element(e) ? uint(acc2.get_multidimensional_index(e)[0]) : 0u;
+                        const float s2 = metal::simd_shuffle(my_scale2, ushort(col << 2u));
+                        if (acc2.is_valid_element(e))
+                            acc2[e] = metal::fma(partial2[e], s2, acc2[e]);
+                    }
+                }
+            }
+            a0 = a0_next;
+            a1 = a1_next;
+            if constexpr (PAIRED) {
+                b0 = b0_next;
+                b1 = b1_next;
+            }
+        }
+    }
+    if (!active)
+        return;
+    if constexpr (COLUMNS) {
+        static_assert(!PAIRED, "a column epilogue is plain");
+        threadgroup float *scratch = reinterpret_cast<threadgroup float *>(b_sg);
+        PROJECTION_UNROLL
+        for (uint16_t e = 0; e < acc.get_capacity(); ++e) {
+            if (acc.is_valid_element(e)) {
+                auto idx = acc.get_multidimensional_index(e);
+                scratch[uint(idx[0]) * 16u + uint(idx[1])] = acc[e];
+            }
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        const uint n = map.at(0u, row_local);
+        if (n < rows) {
+            float column[16];
+            PROJECTION_UNROLL
+            for (uint m = 0; m < 16u; ++m)
+                column[m] = scratch[row_local * 16u + m];
+            for (uint m = quarter; m < m_rows; m += 4u)
+                out.store_column(m, n, column);
+        }
+    } else {
+        with_static_round(out, [&](auto resolved) {
+            PROJECTION_UNROLL
+            for (uint16_t e = 0; e < acc.get_capacity(); ++e) {
+                if (!acc.is_valid_element(e))
+                    continue;
+                auto idx = acc.get_multidimensional_index(e);
+                const uint m = uint(idx[1]), n = map.at(0u, uint(idx[0]));
+                if (m < m_rows && n < rows) {
+                    const float c2 = PAIRED ? acc2[e] : 0.0f;
+                    emit<PAIRED>::run(resolved, m, n, acc[e], c2);
+                }
+            }
+        });
+    }
+}
+
+// Batched GEMV on Metal 4 tensor operations (`matmul2d` 16 x 8 x 32 per
+// simdgroup, F32 accumulator, `R = 1`): handles M = 1..16 in a single 16-row
+// tile with activations staged in native A (`half` or `bfloat`, applying static
+// RHT256 in-staging when `rht_mode_of<In>::value != 0`) and per-simdgroup
+// 8 x 32 weight staging in `gemv_batch_tensor_traits<E, W, U, PAIRED, 1>::B`.
+// Fits inside `gemv_batch_shared_bytes` (15488 B) for any `simdgroups <= 16`.
+template <typename W, typename U, bool PAIRED, bool COLUMNS = false, typename In, typename Out>
+inline void gemv_batch_tensor(thread const In &in, thread const Out &out, thread const Weights<W> &w,
+    thread const Weights<U> &u, uint m_rows, uint rows, uint k, uint tile, threadgroup uchar *shared,
+    uint simdgroups, uint sg, uint lane, uint first_packet = 0, uint in_col0 = 0) {
+    typedef typename In::activation A;
+    typedef typename A::native E;
+    typedef gemv_batch_tensor_traits<E, W, U, PAIRED, 1u> traits;
+    typedef typename traits::B B;
+    constexpr bool TRELLIS = traits::all_trellis;
+    constexpr uint RHT_MODE = rht_mode_of<In>::value;
+    if constexpr (TRELLIS) {
+        constexpr uint k64_align = (RHT_MODE != 0u) ? 256u : 64u;
+        const uint k64_b_bytes = simdgroups * 8u * 72u * uint(sizeof(B));
+        if ((k & 63u) == 0u && (first_packet & 1u) == 0u
+            && k64_b_bytes + 16u * (k64_align + 8u) * uint(sizeof(E)) <= gemv_batch_shared_bytes) {
+            gemv_batch_tensor_trellis_k64<W, U, PAIRED, COLUMNS>(in, out, w, u, m_rows, rows, k, tile, shared,
+                simdgroups, sg, lane, first_packet, in_col0);
+            return;
+        }
+    }
+    constexpr uint align = (RHT_MODE != 0u) ? 256u : 32u;
+    constexpr uint b_pitch = 40u;
+    constexpr uint b_sg_elems = 8u * b_pitch;
+    const uint b_bytes = simdgroups * b_sg_elems * uint(sizeof(B));
+    const uint a_bytes = gemv_batch_shared_bytes - b_bytes;
+    const uint chunk = ((a_bytes / (16u * uint(sizeof(E)))) - 8u) / align * align;
+    const uint a_pitch = chunk + 8u;
+    threadgroup E *staged_a = reinterpret_cast<threadgroup E *>(shared);
+    threadgroup B *b_sg = reinterpret_cast<threadgroup B *>(shared + gemv_batch_shared_bytes - b_bytes)
+        + sg * b_sg_elems;
+
+    typedef metal::extents<int32_t, 32, 16> a_extents;
+    typedef metal::extents<int32_t, 32, 8> b_extents;
+    typedef metal::tensor<threadgroup E, a_extents, metal::tensor_inline> a_tensor;
+    typedef metal::tensor<threadgroup B, b_extents, metal::tensor_inline> b_tensor;
+    typedef mpp::tensor_ops::matmul2d<
+        mpp::tensor_ops::matmul2d_descriptor(16, 8, 32, false, true, false,
+            mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
+        metal::execution_simdgroup> operation;
+    typedef mpp::tensor_ops::matmul2d<
+        mpp::tensor_ops::matmul2d_descriptor(16, 8, 32, false, true, false,
+            mpp::tensor_ops::matmul2d_descriptor::mode::multiply),
+        metal::execution_simdgroup> mul_operation;
+    typedef typename operation::template cooperative_tensor_destination_t<a_tensor, b_tensor, float> destination;
+
+    const uint row_local = lane / 4u, quarter = lane % 4u;
+    const uint thread_index = sg * 32u + lane;
+    gemv_batch_rows map{tile * simdgroups * 8u, sg,
+        w.tile() == 32u && simdgroups % 4u == 0u};
+
+    const bool active = map.at(0u, 0u) < rows;
+    const uint clamped_n = min(map.at(0u, row_local), rows - 1u);
+    typename Weights<W>::located a_at = w.locate(clamped_n);
+    typename Weights<U>::located b_at;
+    if constexpr (PAIRED)
+        b_at = u.locate(clamped_n);
+
+    operation op;
+    mul_operation mul_op;
+    destination acc = op.template get_destination_cooperative_tensor<a_tensor, b_tensor, float>();
+    destination acc2 = op.template get_destination_cooperative_tensor<a_tensor, b_tensor, float>();
+    destination partial = op.template get_destination_cooperative_tensor<a_tensor, b_tensor, float>();
+    destination partial2 = op.template get_destination_cooperative_tensor<a_tensor, b_tensor, float>();
     PROJECTION_UNROLL
     for (uint16_t e = 0; e < acc.get_capacity(); ++e) {
         if (acc.is_valid_element(e)) {
@@ -3481,8 +4482,8 @@ inline void gemv_batch_tensor(thread const In &in, thread const Out &out, thread
 
     gemv_batch_tensor_weight<W, B> a, a_next;
     gemv_batch_tensor_weight<U, B> b, b_next;
-    typename packets::Block<W>::state a_run;
-    typename packets::Block<U>::state b_run;
+    typename gemv_batch_tensor_weight<W, B>::run_state a_run;
+    typename gemv_batch_tensor_weight<U, B>::run_state b_run;
     b_tensor b_tile(b_sg, b_extents(), metal::array<int32_t, 2>{1, int32_t(b_pitch)});
 
     for (uint c0 = 0; c0 < k; c0 += chunk) {
@@ -3494,14 +4495,35 @@ inline void gemv_batch_tensor(thread const In &in, thread const Out &out, thread
                 b.load(u, b_at, p0, c0, k, quarter, c0 == 0u, b_run);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint item = thread_index; item < 16u * 4u * packets; item += simdgroups * 32u) {
-            const uint m = item / (4u * packets), g = item % (4u * packets);
-            float4 even = float4(0.0f), odd = float4(0.0f);
-            if (m < m_rows)
-                in.load8(m, in_col0 + c0 + 8u * g, 0.0f, even, odd);
-            threadgroup vec<E, 4> *dst = reinterpret_cast<threadgroup vec<E, 4> *>(staged_a + m * a_pitch + 8u * g);
-            dst[0] = vec<E, 4>(E(even.x), E(odd.x), E(even.y), E(odd.y));
-            dst[1] = vec<E, 4>(E(even.z), E(odd.z), E(even.w), E(odd.w));
+        const uint stage_rows = (TRELLIS && c0 > 0u) ? m_rows : 16u;
+        if constexpr (RHT_MODE != 0u) {
+            const uint blocks = packets >> 3u;
+            for (uint mb = sg; mb < stage_rows * blocks; mb += simdgroups) {
+                const uint m = mb / blocks;
+                const uint blk = mb - m * blocks;
+                const uint col = (blk << 8u) + (lane << 3u);
+                float4 even = float4(0.0f), odd = float4(0.0f);
+                if (m < m_rows) {
+                    in.load8(m, in_col0 + c0 + col, 0.0f, even, odd);
+                    float v[8] = {even.x, odd.x, even.y, odd.y, even.z, odd.z, even.w, odd.w};
+                    rht::fwht_256_simdgroup_mode<RHT_MODE>(v, lane);
+                    even = float4(A::round(v[0]), A::round(v[2]), A::round(v[4]), A::round(v[6]));
+                    odd = float4(A::round(v[1]), A::round(v[3]), A::round(v[5]), A::round(v[7]));
+                }
+                threadgroup vec<E, 4> *dst = reinterpret_cast<threadgroup vec<E, 4> *>(staged_a + m * a_pitch + col);
+                dst[0] = vec<E, 4>(E(even.x), E(odd.x), E(even.y), E(odd.y));
+                dst[1] = vec<E, 4>(E(even.z), E(odd.z), E(even.w), E(odd.w));
+            }
+        } else {
+            for (uint item = thread_index; item < stage_rows * 4u * packets; item += simdgroups * 32u) {
+                const uint m = item / (4u * packets), g = item % (4u * packets);
+                float4 even = float4(0.0f), odd = float4(0.0f);
+                if (m < m_rows)
+                    in.load8(m, in_col0 + c0 + 8u * g, 0.0f, even, odd);
+                threadgroup vec<E, 4> *dst = reinterpret_cast<threadgroup vec<E, 4> *>(staged_a + m * a_pitch + 8u * g);
+                dst[0] = vec<E, 4>(E(even.x), E(odd.x), E(even.y), E(odd.y));
+                dst[1] = vec<E, 4>(E(even.z), E(odd.z), E(even.w), E(odd.w));
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (!active)
@@ -3515,15 +4537,57 @@ inline void gemv_batch_tensor(thread const In &in, thread const Out &out, thread
                     b_next.load(u, b_at, p_next, col_next, k, quarter, false, b_run);
             }
             a_tensor a_tile(staged_a + 32u * local, a_extents(), metal::array<int32_t, 2>{1, int32_t(a_pitch)});
-            a.stage(b_sg + row_local * b_pitch, quarter);
-            simdgroup_barrier(mem_flags::mem_threadgroup);
-            op.run(a_tile, b_tile, acc);
-            simdgroup_barrier(mem_flags::mem_threadgroup);
-            if constexpr (PAIRED) {
-                b.stage(b_sg + row_local * b_pitch, quarter);
+            if constexpr (TRELLIS) {
+                const uint p_cur = p0 + local;
+                const bool sb_start = ((p_cur & 7u) == 0u) || (c0 == 0u && local == 0u);
+                const bool sb_end = ((p_cur & 7u) == 7u) || (c0 + 32u * (local + 1u) >= k);
+                a.stage(b_sg + row_local * b_pitch, lane, quarter);
                 simdgroup_barrier(mem_flags::mem_threadgroup);
-                op.run(a_tile, b_tile, acc2);
+                if (sb_start)
+                    mul_op.run(a_tile, b_tile, partial);
+                else
+                    op.run(a_tile, b_tile, partial);
                 simdgroup_barrier(mem_flags::mem_threadgroup);
+                if (sb_end) {
+                    const float my_scale = a.scale();
+                    PROJECTION_UNROLL
+                    for (uint16_t e = 0; e < acc.get_capacity(); ++e) {
+                        const uint col = acc.is_valid_element(e) ? uint(acc.get_multidimensional_index(e)[0]) : 0u;
+                        const float s = metal::simd_shuffle(my_scale, ushort(col << 2u));
+                        if (acc.is_valid_element(e))
+                            acc[e] = metal::fma(partial[e], s, acc[e]);
+                    }
+                }
+                if constexpr (PAIRED) {
+                    b.stage(b_sg + row_local * b_pitch, lane, quarter);
+                    simdgroup_barrier(mem_flags::mem_threadgroup);
+                    if (sb_start)
+                        mul_op.run(a_tile, b_tile, partial2);
+                    else
+                        op.run(a_tile, b_tile, partial2);
+                    simdgroup_barrier(mem_flags::mem_threadgroup);
+                    if (sb_end) {
+                        const float my_scale2 = b.scale();
+                        PROJECTION_UNROLL
+                        for (uint16_t e = 0; e < acc2.get_capacity(); ++e) {
+                            const uint col = acc2.is_valid_element(e) ? uint(acc2.get_multidimensional_index(e)[0]) : 0u;
+                            const float s2 = metal::simd_shuffle(my_scale2, ushort(col << 2u));
+                            if (acc2.is_valid_element(e))
+                                acc2[e] = metal::fma(partial2[e], s2, acc2[e]);
+                        }
+                    }
+                }
+            } else {
+                a.stage(b_sg + row_local * b_pitch, lane, quarter);
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                op.run(a_tile, b_tile, acc);
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                if constexpr (PAIRED) {
+                    b.stage(b_sg + row_local * b_pitch, lane, quarter);
+                    simdgroup_barrier(mem_flags::mem_threadgroup);
+                    op.run(a_tile, b_tile, acc2);
+                    simdgroup_barrier(mem_flags::mem_threadgroup);
+                }
             }
             a = a_next;
             if constexpr (PAIRED)
@@ -3568,25 +4632,89 @@ inline void gemv_batch_tensor(thread const In &in, thread const Out &out, thread
 }
 #endif
 
+template <typename In>
+struct BatchRowOffsetIn {
+    typedef typename In::activation activation;
+    In base_in;
+    uint row_offset;
+    uint width() const { return base_in.width(); }
+    void load8(uint m, uint k, float inv, thread float4 &even, thread float4 &odd) const {
+        base_in.load8(row_offset + m, k, inv, even, odd);
+    }
+};
+template <typename In>
+struct rht_mode_of<BatchRowOffsetIn<In>> {
+    static constant constexpr uint value = rht_mode_of<In>::value;
+};
+
+template <typename Out>
+struct BatchRowOffsetOut {
+    Out base_out;
+    uint row_offset;
+    void store(uint m, uint n, float v) const { base_out.store(row_offset + m, n, v); }
+    void store_pair(uint m, uint n, float gate, float up) const { base_out.store_pair(row_offset + m, n, gate, up); }
+};
+
 template <typename W, uint R, typename In, typename Out>
 inline void gemv_batch_runtime(thread const In &in, thread const Out &out, thread const Weights<W> &w,
     uint m_rows, uint rows, uint k, uint tile, threadgroup uchar *shared, uint simdgroups,
     uint sg, uint lane, uint first_packet = 0, uint in_col0 = 0) {
+    typedef typename In::activation::native E;
 #if SEISMIC_HAS_TENSOR_OPS
-    if constexpr (gemv_batch_tensor_traits<typename In::activation::native, W, W, false, R>::admitted) {
-        if (simdgroups <= 16u) {
-            gemv_batch_tensor<W, W, false, false>(in, out, w, w, m_rows, rows, k, tile, shared, simdgroups, sg,
+    if constexpr (R == 2u && dense16_weight_traits<W>::value) {
+        if ((k & 31u) == 0u && simdgroups <= 8u && m_rows <= 8u) {
+            gemv_batch_tensor_dense16_reg_16x8x32<W>(in, out, w, m_rows, rows, k, tile, shared, simdgroups, sg,
                 lane, first_packet, in_col0);
             return;
         }
     }
+    if constexpr (gemv_batch_tensor_traits<E, W, W, false, R>::admitted) {
+        if constexpr (R == 2u) {
+            if ((k & 31u) == 0u && simdgroups <= 8u) {
+                if (m_rows <= 8u) {
+                    gemv_batch_tensor_trellis_reg_16x8x32<W, W, false, false>(in, out, w, w, m_rows, rows, k, tile,
+                        shared, simdgroups, sg, lane, first_packet, in_col0);
+                } else {
+                    for (uint base = 0u; base < m_rows; base += 8u) {
+                        const uint chunk_m = min(8u, m_rows - base);
+                        if (base > 0u)
+                            threadgroup_barrier(mem_flags::mem_threadgroup);
+                        gemv_batch_tensor_trellis_reg_16x8x32<W, W, false, false>(BatchRowOffsetIn<In>{in, base},
+                            BatchRowOffsetOut<Out>{out, base}, w, w, chunk_m, rows, k, tile, shared, simdgroups, sg,
+                            lane, first_packet, in_col0);
+                    }
+                }
+                return;
+            }
+        } else {
+            const bool fits = (simdgroups <= 16u)
+                && (rht_mode_of<In>::value == 0u
+                    || (gemv_batch_shared_bytes >= simdgroups * 8u * 40u * uint(sizeof(typename gemv_batch_tensor_traits<E, W, W, false, R>::B))
+                        + 16u * 264u * uint(sizeof(E))));
+            if (fits) {
+                gemv_batch_tensor<W, W, false, false>(in, out, w, w, m_rows, rows, k, tile, shared, simdgroups, sg,
+                    lane, first_packet, in_col0);
+                return;
+            }
+        }
+    }
 #endif
-    if (m_rows <= 8)
+    typedef typename gemv_batch_operand<E, W, W, false>::type T;
+    if constexpr (rht_mode_of<In>::value != 0u && sizeof(T) == 4u) {
+        for (uint base = 0u; base < m_rows; base += 8u) {
+            const uint chunk = min(8u, m_rows - base);
+            if (base > 0u)
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            gemv_batch_body<W, W, false, R, 1>(BatchRowOffsetIn<In>{in, base}, BatchRowOffsetOut<Out>{out, base}, w, w,
+                chunk, rows, k, tile, shared, simdgroups, sg, lane, first_packet, in_col0);
+        }
+    } else if (m_rows <= 8) {
         gemv_batch_body<W, W, false, R, 1>(in, out, w, w, m_rows, rows, k, tile, shared, simdgroups, sg, lane,
             first_packet, in_col0);
-    else
+    } else {
         gemv_batch_body<W, W, false, R, 2>(in, out, w, w, m_rows, rows, k, tile, shared, simdgroups, sg, lane,
             first_packet, in_col0);
+    }
 }
 
 // `gemv_batch_runtime` with a column epilogue (`gemv_emit<true>`).
@@ -3594,12 +4722,32 @@ template <typename W, uint R, typename In, typename Out>
 inline void gemv_batch_columns_runtime(thread const In &in, thread const Out &out, thread const Weights<W> &w,
     uint m_rows, uint rows, uint k, uint tile, threadgroup uchar *shared, uint simdgroups,
     uint sg, uint lane) {
+    typedef typename In::activation::native E;
 #if SEISMIC_HAS_TENSOR_OPS
-    if constexpr (gemv_batch_tensor_traits<typename In::activation::native, W, W, false, R>::admitted) {
-        if (simdgroups <= 16u) {
-            gemv_batch_tensor<W, W, false, true>(in, out, w, w, m_rows, rows, k, tile, shared, simdgroups, sg,
-                lane);
+    if constexpr (R == 2u && dense16_weight_traits<W>::value) {
+        if (m_rows <= 8u && (k & 31u) == 0u && simdgroups <= 8u) {
+            gemv_batch_tensor_dense16_reg_16x8x32<W, true>(in, out, w, m_rows, rows, k, tile, shared, simdgroups, sg,
+                lane, 0u, 0u);
             return;
+        }
+    }
+    if constexpr (gemv_batch_tensor_traits<E, W, W, false, R>::admitted) {
+        if constexpr (R == 2u) {
+            if (m_rows <= 8u && (k & 31u) == 0u && simdgroups <= 8u) {
+                gemv_batch_tensor_trellis_reg_16x8x32<W, W, false, true>(in, out, w, w, m_rows, rows, k, tile, shared,
+                    simdgroups, sg, lane, 0u, 0u);
+                return;
+            }
+        } else {
+            const bool fits = (simdgroups <= 16u)
+                && (rht_mode_of<In>::value == 0u
+                    || (gemv_batch_shared_bytes >= simdgroups * 8u * 40u * uint(sizeof(typename gemv_batch_tensor_traits<E, W, W, false, R>::B))
+                        + 16u * 264u * uint(sizeof(E))));
+            if (fits) {
+                gemv_batch_tensor<W, W, false, true>(in, out, w, w, m_rows, rows, k, tile, shared, simdgroups, sg,
+                    lane);
+                return;
+            }
         }
     }
 #endif
@@ -3613,19 +4761,53 @@ template <typename G, typename U, uint R, typename In, typename Out>
 inline void gemv_batch_paired_runtime(thread const In &in, thread const Out &out, thread const Weights<G> &gate,
     thread const Weights<U> &up, uint m_rows, uint rows, uint k, uint tile, threadgroup uchar *shared,
     uint simdgroups, uint sg, uint lane) {
+    typedef typename In::activation::native E;
 #if SEISMIC_HAS_TENSOR_OPS
-    if constexpr (gemv_batch_tensor_traits<typename In::activation::native, G, U, true, R>::admitted) {
-        if (simdgroups <= 16u) {
-            gemv_batch_tensor<G, U, true, false>(in, out, gate, up, m_rows, rows, k, tile, shared, simdgroups, sg,
-                lane);
-            return;
+    if constexpr (gemv_batch_tensor_traits<E, G, U, true, R>::admitted) {
+        if constexpr (R == 2u) {
+            if ((k & 31u) == 0u && simdgroups <= 8u) {
+                if (m_rows <= 8u) {
+                    gemv_batch_tensor_trellis_reg_16x8x32<G, U, true, false>(in, out, gate, up, m_rows, rows, k, tile,
+                        shared, simdgroups, sg, lane, 0u, 0u);
+                } else {
+                    for (uint base = 0u; base < m_rows; base += 8u) {
+                        const uint chunk_m = min(8u, m_rows - base);
+                        if (base > 0u)
+                            threadgroup_barrier(mem_flags::mem_threadgroup);
+                        gemv_batch_tensor_trellis_reg_16x8x32<G, U, true, false>(BatchRowOffsetIn<In>{in, base},
+                            BatchRowOffsetOut<Out>{out, base}, gate, up, chunk_m, rows, k, tile, shared, simdgroups, sg,
+                            lane, 0u, 0u);
+                    }
+                }
+                return;
+            }
+        } else {
+            const bool fits = (simdgroups <= 16u)
+                && (rht_mode_of<In>::value == 0u
+                    || (gemv_batch_shared_bytes >= simdgroups * 8u * 40u * uint(sizeof(typename gemv_batch_tensor_traits<E, G, U, true, R>::B))
+                        + 16u * 264u * uint(sizeof(E))));
+            if (fits) {
+                gemv_batch_tensor<G, U, true, false>(in, out, gate, up, m_rows, rows, k, tile, shared, simdgroups, sg,
+                    lane);
+                return;
+            }
         }
     }
 #endif
-    if (m_rows <= 8)
+    typedef typename gemv_batch_operand<E, G, U, true>::type T;
+    if constexpr (rht_mode_of<In>::value != 0u && sizeof(T) == 4u) {
+        for (uint base = 0u; base < m_rows; base += 8u) {
+            const uint chunk = min(8u, m_rows - base);
+            if (base > 0u)
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            gemv_batch_body<G, U, true, R, 1>(BatchRowOffsetIn<In>{in, base}, BatchRowOffsetOut<Out>{out, base}, gate,
+                up, chunk, rows, k, tile, shared, simdgroups, sg, lane);
+        }
+    } else if (m_rows <= 8) {
         gemv_batch_body<G, U, true, R, 1>(in, out, gate, up, m_rows, rows, k, tile, shared, simdgroups, sg, lane);
-    else
+    } else {
         gemv_batch_body<G, U, true, R, 2>(in, out, gate, up, m_rows, rows, k, tile, shared, simdgroups, sg, lane);
+    }
 }
 
 #if !SEISMIC_HAS_TENSOR_OPS
@@ -4642,7 +5824,7 @@ inline void gemv_matrix_body(thread const In &in, thread const Out &out, thread 
 // the operand's strides and for whether the block sums are staged, once per
 // call.
 template <typename W, bool CODES = packets::admits<W>::matrix_codes, bool RUNS = packets::admits<W>::matrix_runs,
-    bool SYMMETRIC = packets::admits<W>::matrix_symmetric>
+    bool SYMMETRIC = packets::admits<W>::matrix_symmetric && !(SEISMIC_HAS_TENSOR_OPS && packets::trellis_grid<W>::value != 0u)>
 struct matrix_form;
 template <typename W>
 struct matrix_form<W, false, false, false> {

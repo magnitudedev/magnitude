@@ -165,14 +165,15 @@ native attention_output for cuda from "cuda/attention_output.cu":
         threadgroups (M, 1, 1)
         threads_per_threadgroup (256, 1, 1)
 
-# Vulkan: the `dense` projection (single) over the gated rows read in place,
-# its GEMM splitting K SPLIT ways.
+# Vulkan: the `dense` projection (single) over the gated rows read in place
+# (or pre-staged through RHT256 into `rht_staged` when RHT != 0), its GEMM
+# splitting K SPLIT ways.
 native attention_output for vulkan from "vulkan/attention_output.comp":
     static (D, SN, IN, Q, W, OS, RHT)
     where Q * W > 0 and (RHT == 0 or operands(OW) == 0)
-    scratch rht_staged bytes (M * Q * W * 2) when RHT != 0 and M > PROJECTION_GEMV_MAX_M
+    scratch rht_staged bytes (M * Q * W * 2) when RHT != 0
     project dense single (output_weight)
-    launch attention_output_rht_stage before gemm when RHT != 0 and M > PROJECTION_GEMV_MAX_M:
+    launch attention_output_rht_stage before stage when RHT != 0:
         staging
         threadgroups (M, 1, 1)
         threads_per_threadgroup (256, 1, 1)

@@ -144,12 +144,17 @@ struct ConvolvedChannel {
         }
     }
 
-    // The GEMV classes' store: the projection value alone (the pass after
-    // the projection convolves).
+    // The GEMV classes' store: the projection value alone (for M == 1, inline
+    // the convolution directly in-register to eliminate the `mem_device`
+    // fence and DRAM readback; for M > 1, the pass after the projection
+    // convolves across all M rows).
     void store(uint m, uint n, float value) const {
         if constexpr (SEISMIC_DIM_QS != 0)
             value *= scale.at(n);
         projection.put(ulong(m) * projection0 + ulong(n) * projection1, value);
+#ifdef SEISMIC_FORMING_GATED_DELTA_PROJECT_CONVOLVED_GEMV
+        convolve(m, n, [&](ulong) { return activation_element::round(value); });
+#endif
     }
 
     // The batched class's column epilogue: the projection value, then the
@@ -247,27 +252,34 @@ struct ConvolvedChannel {
 #define PROJECTION_BOUND_TABLES {}
 // The qkv segment: the batched launch's column epilogue receives every row's
 // sum of a channel; a GEMV threadgroup convolves the channels it published
-// after storing them.
+// after storing them (for M == 1, inlined directly in `store`).
 #define PROJECTION_COLUMNS(s) (s == 0)
-// The slots' rows, resolved before the convolution reads them: a GEMV
-// threadgroup's last simdgroup resolves them beside the others' GEMV, and the
-// body's own barrier publishes them to the convolution pass; the batched
-// launch resolves them first and waits.
+#ifdef SEISMIC_FORMING_GATED_DELTA_PROJECT_CONVOLVED_GEMV
 #define PROJECTION_GEMV_PROLOGUE(s)                                                     \
-    if (s == 0 && sg + 1 == simdgroups)                                                 \
-        convolved_rows({segments, stop, previous_bank, previous_tape, following_bank}, window, slot_rows, lane, \
-            seismic_words);
-#define PROJECTION_BATCH_PROLOGUE(s)                                                    \
     if (s == 0) {                                                                       \
         if (sg == 0)                                                                    \
             convolved_rows({segments, stop, previous_bank, previous_tape, following_bank}, window, slot_rows, lane, \
                 seismic_words);                                                         \
         threadgroup_barrier(mem_flags::mem_threadgroup);                                \
     }
+#define PROJECTION_GEMV_EPILOGUE(s, first, count)
+#else
+#define PROJECTION_GEMV_PROLOGUE(s)                                                     \
+    if (s == 0 && sg + 1 == simdgroups)                                                 \
+        convolved_rows({segments, stop, previous_bank, previous_tape, following_bank}, window, slot_rows, lane, \
+            seismic_words);
 #define PROJECTION_GEMV_EPILOGUE(s, first, count)                                       \
     if (s == 0) {                                                                       \
         threadgroup_barrier(mem_flags::mem_device);                                     \
         out0.convolve_channels(first, count, m, sg * 32u + lane, simdgroups * 32u);     \
+    }
+#endif
+#define PROJECTION_BATCH_PROLOGUE(s)                                                    \
+    if (s == 0) {                                                                       \
+        if (sg == 0)                                                                    \
+            convolved_rows({segments, stop, previous_bank, previous_tape, following_bank}, window, slot_rows, lane, \
+                seismic_words);                                                         \
+        threadgroup_barrier(mem_flags::mem_threadgroup);                                \
     }
 
 // The normalized rows into `normalized` for the matrix GEMV, one row a

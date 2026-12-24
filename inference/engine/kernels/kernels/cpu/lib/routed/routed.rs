@@ -29,6 +29,162 @@ pub fn record<'w>(stack: &Stack<'w>, record: i32) -> Weights<'w> {
     stack.record(usize::try_from(record).expect("a routed record index is non-negative"))
 }
 
+/// Reusable thread-local scratch for multi-row Trellis `tile_q8` projections
+/// inside routed MoE blocks. Retains allocated capacity across work items
+/// (avoiding grow/shrink allocator thrashing on large prefills) and only clears
+/// padding lanes of partial final strips rather than memsetting whole buffers.
+#[inline(always)]
+fn with_trellis_scratch<R>(
+    n_tiles: usize,
+    live: usize,
+    blocks: usize,
+    zero_tail: bool,
+    out1_len: usize,
+    out2_len: usize,
+    f: impl FnOnce(&mut [seismic::cpu::quant::Q8Tile], &mut [f32], &mut [f32]) -> R,
+) -> R {
+    use seismic::cpu::quant::{Q8Tile, TILE_ROWS};
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<(Vec<Q8Tile>, Vec<f32>, Vec<f32>)> =
+            const { std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new())) };
+    }
+    SCRATCH.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let (tiles, out1, out2) = &mut *guard;
+        if tiles.len() < n_tiles {
+            tiles.resize(n_tiles, Q8Tile::ZERO);
+        }
+        // Only zero the final strip for gathered `place` calls when `live` is
+        // not a multiple of `TILE_ROWS` (`interleave` zeroes its own tail).
+        if zero_tail && n_tiles > 0 && !live.is_multiple_of(TILE_ROWS) {
+            let tail_start = (live / TILE_ROWS) * blocks;
+            tiles[tail_start..n_tiles].fill(Q8Tile::ZERO);
+        }
+        if out1.len() < out1_len {
+            out1.resize(out1_len, 0.0);
+        }
+        if out2.len() < out2_len {
+            out2.resize(out2_len, 0.0);
+        }
+        f(&mut tiles[..n_tiles], &mut out1[..out1_len], &mut out2[..out2_len])
+    })
+}
+
+/// Interleaves `order[..live]` rows from `q8_all` into reusable TLS `Q8Tile`s
+/// and projects a paired Trellis `(gate, up)` weight block ONCE across all
+/// `live` rows (avoiding `live`x redundant Trellis weight reads and decodes).
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub fn trellis_pair_gathered(
+    gate: &Weights<'_>,
+    up: &Weights<'_>,
+    first: usize,
+    n_rows: usize,
+    q8_all: &[Q8Block],
+    blocks: usize,
+    order: &[i32],
+    consume: impl FnOnce(&[f32], &[f32]),
+) {
+    let live = order.len();
+    let n_tiles = seismic::cpu::quant::tiles(live, blocks);
+    with_trellis_scratch(n_tiles, live, blocks, true, live * n_rows, live * n_rows, |tiles, gate_out, up_out| {
+        for (lane, &src) in order.iter().enumerate() {
+            let source = src as usize;
+            let group_tiles = &mut tiles[lane / seismic::cpu::quant::TILE_ROWS * blocks..][..blocks];
+            let src_blocks = &q8_all[source * blocks..(source + 1) * blocks];
+            for (tile, blk) in group_tiles.iter_mut().zip(src_blocks) {
+                unsafe {
+                    seismic::cpu::quant::Q8Tile::place(
+                        tile,
+                        lane % seismic::cpu::quant::TILE_ROWS,
+                        blk,
+                    )
+                };
+            }
+        }
+        gate.tile_q8(first, tiles, live, gate_out);
+        up.tile_q8(first, tiles, live, up_out);
+        consume(gate_out, up_out);
+    });
+}
+
+/// Interleaves `order[..live]` rows from `q8_all` into reusable TLS `Q8Tile`s
+/// and projects one Trellis weight block ONCE across all `live` rows.
+#[inline(always)]
+pub fn trellis_single_gathered(
+    weight: &Weights<'_>,
+    first: usize,
+    n_rows: usize,
+    q8_all: &[Q8Block],
+    blocks: usize,
+    order: &[i32],
+    consume: impl FnOnce(&mut [f32]),
+) {
+    let live = order.len();
+    let n_tiles = seismic::cpu::quant::tiles(live, blocks);
+    with_trellis_scratch(n_tiles, live, blocks, true, live * n_rows, 0, |tiles, out, _| {
+        for (lane, &src) in order.iter().enumerate() {
+            let source = src as usize;
+            let group_tiles = &mut tiles[lane / seismic::cpu::quant::TILE_ROWS * blocks..][..blocks];
+            let src_blocks = &q8_all[source * blocks..(source + 1) * blocks];
+            for (tile, blk) in group_tiles.iter_mut().zip(src_blocks) {
+                unsafe {
+                    seismic::cpu::quant::Q8Tile::place(
+                        tile,
+                        lane % seismic::cpu::quant::TILE_ROWS,
+                        blk,
+                    )
+                };
+            }
+        }
+        weight.tile_q8(first, tiles, live, out);
+        consume(out);
+    });
+}
+
+/// Interleaves `live` contiguous `Q8Block` rows into reusable TLS `Q8Tile`s
+/// and projects a paired Trellis `(gate, up)` weight block ONCE across all rows.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub fn trellis_pair_contiguous(
+    gate: &Weights<'_>,
+    up: &Weights<'_>,
+    first: usize,
+    n_rows: usize,
+    q8_rows: &[Q8Block],
+    live: usize,
+    blocks: usize,
+    consume: impl FnOnce(&[f32], &[f32]),
+) {
+    let n_tiles = seismic::cpu::quant::tiles(live, blocks);
+    with_trellis_scratch(n_tiles, live, blocks, false, live * n_rows, live * n_rows, |tiles, gate_out, up_out| {
+        seismic::cpu::quant::interleave(q8_rows, live, blocks, tiles);
+        gate.tile_q8(first, tiles, live, gate_out);
+        up.tile_q8(first, tiles, live, up_out);
+        consume(gate_out, up_out);
+    });
+}
+
+/// Interleaves `live` contiguous `Q8Block` rows into reusable TLS `Q8Tile`s
+/// and projects one Trellis weight block ONCE across all `live` rows.
+#[inline(always)]
+pub fn trellis_single_contiguous(
+    weight: &Weights<'_>,
+    first: usize,
+    n_rows: usize,
+    q8_rows: &[Q8Block],
+    live: usize,
+    blocks: usize,
+    consume: impl FnOnce(&mut [f32]),
+) {
+    let n_tiles = seismic::cpu::quant::tiles(live, blocks);
+    with_trellis_scratch(n_tiles, live, blocks, false, live * n_rows, 0, |tiles, out, _| {
+        seismic::cpu::quant::interleave(q8_rows, live, blocks, tiles);
+        weight.tile_q8(first, tiles, live, out);
+        consume(out);
+    });
+}
+
 /// The expansion of weight rows `first..first + out.len()` (at most
 /// `projection::MAX_BLOCK`) of a paired gate/up operand against the F32
 /// activation row `x` (or its quantized form `q8`), as published F32: the

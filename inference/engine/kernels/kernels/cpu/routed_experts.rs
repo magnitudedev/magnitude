@@ -273,6 +273,78 @@ fn routed_experts_expand<L: Isa, E: Elements>(
         );
         return;
     }
+    // Multi-row Trellis weight reuse (`live >= 2`, e.g. DFlash2 M=8 verify &
+    // prefill on non-AMX CPUs or small blocks): decode each gate/up Trellis
+    // superblock ONCE across all `live` rows via TLS `tile_q8` instead of `live`x!
+    if live >= 2 && gate.is_trellis() && up.is_trellis() && gate.tiled() && up.tiled() {
+        if let Some(q8_all) = quantized {
+            let n_rows = rows.len();
+            let activation_fn = cx.arg_activation();
+            let limit = functions::glu_limit(cx.dim_lb());
+            let rht = (cx.dim_rht() != 0).then(|| (cx.arg_rht_seed(), cx.arg_rht_layer()));
+            routed::trellis_pair_gathered(
+                &gate,
+                &up,
+                rows.start,
+                n_rows,
+                q8_all,
+                blocks,
+                &order[..live],
+                |gate_out, up_out| {
+                    for step in 0..live {
+                        let lane = (group[0] as usize + step) % live;
+                        let row = block * t + lane;
+                        let out = unsafe { products.slice_mut::<f32>(4 * (row * f + rows.start), n_rows) };
+                        let g_row = &gate_out[lane * n_rows..(lane + 1) * n_rows];
+                        let u_row = &up_out[lane * n_rows..(lane + 1) * n_rows];
+                        let pairs = out.iter_mut().enumerate().map(|(i, target)| {
+                            let col = rows.start + i;
+                            (target, g_row[i] * gs.at(col), u_row[i] * us.at(col))
+                        });
+                        functions::glu_row::<E::A, _>(
+                            activation_fn,
+                            limit,
+                            (1.0, 1.0),
+                            pairs,
+                            |target, value| *target = value,
+                        );
+                        if let Some((seed, layer)) = rht {
+                            unsafe {
+                                projection::emit(
+                                    products,
+                                    down_q8,
+                                    recipe,
+                                    cx.scratch_product_arrivals(),
+                                    f,
+                                    row,
+                                    n_rows,
+                                    |row_vals| {
+                                        rht::transform_row_f32(row_vals, seed, layer, rht::ROLE_DOWN, 0);
+                                        for v in row_vals.iter_mut() {
+                                            *v = activation::publish::<E::A>(*v);
+                                        }
+                                    },
+                                );
+                            }
+                        } else {
+                            unsafe {
+                                routed::product_arrival(
+                                    products,
+                                    down_q8,
+                                    recipe,
+                                    cx.scratch_product_arrivals(),
+                                    f,
+                                    row,
+                                    n_rows,
+                                );
+                            }
+                        }
+                    }
+                },
+            );
+            return;
+        }
+    }
     for step in 0..live {
         let lane = (group[0] as usize + step) % live;
         let source = order[lane] as usize;
@@ -403,6 +475,29 @@ fn routed_experts_down<L: Isa, E: Elements>(
         cx.scratch_edw_quantized()
             .slice::<seismic::cpu::quant::Q8Block>(0, b * t * blocks)
     });
+    if live >= 2 && down.is_trellis() && down.tiled() {
+        if let Some(q8_all) = quantized {
+            let n_cols = columns.len();
+            let first_row = block * t;
+            routed::trellis_single_contiguous(
+                &down,
+                columns.start,
+                n_cols,
+                &q8_all[first_row * blocks..(first_row + live) * blocks],
+                live,
+                blocks,
+                |proj_all| {
+                    for lane in 0..live {
+                        let projected = &mut proj_all[lane * n_cols..(lane + 1) * n_cols];
+                        ds.apply(columns.start, projected);
+                        let out = unsafe { output.span_mut([block, lane, columns.start], n_cols) };
+                        activation::store::<E::A>(projected, out);
+                    }
+                },
+            );
+            return;
+        }
+    }
     let mut projected = [0.0f32; projection::MAX_ROWS];
     let projected = &mut projected[..columns.len()];
     for lane in 0..live {

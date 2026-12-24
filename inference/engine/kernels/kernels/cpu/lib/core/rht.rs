@@ -25,6 +25,20 @@ pub const RHT256_NEG_MASK: [u32; 8] = [
     0x927E_0481, 0xA67B_A805, 0x2A8A_92A0, 0x363B_B1DB,
 ];
 
+/// Precomputed per-lane IEEE-754 sign-bit XOR masks derived from `RHT256_NEG_MASK`
+/// for branchless SIMD sign flips (`0x8000_0000` where bit `i` is set, else `0`).
+const RHT256_SIGN_XOR: [u32; BLOCK_SIZE] = {
+    let mut table = [0u32; BLOCK_SIZE];
+    let mut i = 0usize;
+    while i < BLOCK_SIZE {
+        if ((RHT256_NEG_MASK[i >> 5] >> (i & 31)) & 1) != 0 {
+            table[i] = 0x8000_0000;
+        }
+        i += 1;
+    }
+    table
+};
+
 const SM_ADD: u64 = 0x9E37_79B9_7F4A_7C15;
 const SM_M1: u64 = 0xBF58_476D_1CE4_E5B9;
 const SM_M2: u64 = 0x94D0_49BB_1331_11EB;
@@ -69,6 +83,166 @@ pub const fn sign(seed: u64, layer: u32, role_id: u32, block_idx: u32, lane: u8)
     }
 }
 
+/// Apply exact 8-stage `H_256` butterfly and `1/16` scaling in-place to `buf`
+/// using register-resident passes (bit-for-bit identical pairwise order to the
+/// 8-stage radix-2 Sylvester butterfly).
+#[inline(always)]
+fn fwht256_butterfly_and_scale(buf: &mut [f32; BLOCK_SIZE]) {
+    const SCALE: f32 = 1.0 / 16.0;
+
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        let ptr = buf.as_mut_ptr();
+        // Pass 1: stages 1, 2, 4, 8 in registers per 16-element chunk.
+        for c in 0..16usize {
+            let p = ptr.add(16 * c);
+            let a0 = vld1q_f32(p);
+            let a1 = vld1q_f32(p.add(4));
+            let a2 = vld1q_f32(p.add(8));
+            let a3 = vld1q_f32(p.add(12));
+
+            // Stage 1 (stride 1)
+            let e0 = vuzp1q_f32(a0, a1);
+            let o0 = vuzp2q_f32(a0, a1);
+            let s0 = vaddq_f32(e0, o0);
+            let d0 = vsubq_f32(e0, o0);
+            let b0 = vzip1q_f32(s0, d0);
+            let b1 = vzip2q_f32(s0, d0);
+
+            let e1 = vuzp1q_f32(a2, a3);
+            let o1 = vuzp2q_f32(a2, a3);
+            let s1 = vaddq_f32(e1, o1);
+            let d1 = vsubq_f32(e1, o1);
+            let b2 = vzip1q_f32(s1, d1);
+            let b3 = vzip2q_f32(s1, d1);
+
+            // Stage 2 (stride 2)
+            let l0 = vreinterpretq_f32_f64(vtrn1q_f64(vreinterpretq_f64_f32(b0), vreinterpretq_f64_f32(b1)));
+            let h0 = vreinterpretq_f32_f64(vtrn2q_f64(vreinterpretq_f64_f32(b0), vreinterpretq_f64_f32(b1)));
+            let s0 = vaddq_f32(l0, h0);
+            let d0 = vsubq_f32(l0, h0);
+            let c0 = vreinterpretq_f32_f64(vtrn1q_f64(vreinterpretq_f64_f32(s0), vreinterpretq_f64_f32(d0)));
+            let c1 = vreinterpretq_f32_f64(vtrn2q_f64(vreinterpretq_f64_f32(s0), vreinterpretq_f64_f32(d0)));
+
+            let l1 = vreinterpretq_f32_f64(vtrn1q_f64(vreinterpretq_f64_f32(b2), vreinterpretq_f64_f32(b3)));
+            let h1 = vreinterpretq_f32_f64(vtrn2q_f64(vreinterpretq_f64_f32(b2), vreinterpretq_f64_f32(b3)));
+            let s1 = vaddq_f32(l1, h1);
+            let d1 = vsubq_f32(l1, h1);
+            let c2 = vreinterpretq_f32_f64(vtrn1q_f64(vreinterpretq_f64_f32(s1), vreinterpretq_f64_f32(d1)));
+            let c3 = vreinterpretq_f32_f64(vtrn2q_f64(vreinterpretq_f64_f32(s1), vreinterpretq_f64_f32(d1)));
+
+            // Stage 4 (stride 4)
+            let (t0, t1) = (vaddq_f32(c0, c1), vsubq_f32(c0, c1));
+            let (t2, t3) = (vaddq_f32(c2, c3), vsubq_f32(c2, c3));
+
+            // Stage 8 (stride 8)
+            vst1q_f32(p, vaddq_f32(t0, t2));
+            vst1q_f32(p.add(4), vaddq_f32(t1, t3));
+            vst1q_f32(p.add(8), vsubq_f32(t0, t2));
+            vst1q_f32(p.add(12), vsubq_f32(t1, t3));
+        }
+
+        // Pass 2: stages 16, 32, 64, 128 + scale in 16 NEON registers per 4-lane stripe.
+        let vscale = vdupq_n_f32(SCALE);
+        for j in (0..16usize).step_by(4) {
+            let mut v = [vdupq_n_f32(0.0); 16];
+            for k in 0..16usize {
+                v[k] = vld1q_f32(ptr.add(16 * k + j));
+            }
+            // Stage 16
+            for k in (0..16usize).step_by(2) {
+                let (a, b) = (v[k], v[k + 1]);
+                v[k] = vaddq_f32(a, b);
+                v[k + 1] = vsubq_f32(a, b);
+            }
+            // Stage 32
+            for k in (0..16usize).step_by(4) {
+                for o in 0..2usize {
+                    let (a, b) = (v[k + o], v[k + o + 2]);
+                    v[k + o] = vaddq_f32(a, b);
+                    v[k + o + 2] = vsubq_f32(a, b);
+                }
+            }
+            // Stage 64
+            for k in (0..16usize).step_by(8) {
+                for o in 0..4usize {
+                    let (a, b) = (v[k + o], v[k + o + 4]);
+                    v[k + o] = vaddq_f32(a, b);
+                    v[k + o + 4] = vsubq_f32(a, b);
+                }
+            }
+            // Stage 128 + 1/16 scale
+            for o in 0..8usize {
+                let (a, b) = (v[o], v[o + 8]);
+                vst1q_f32(ptr.add(16 * o + j), vmulq_f32(vaddq_f32(a, b), vscale));
+                vst1q_f32(ptr.add(16 * (o + 8) + j), vmulq_f32(vsubq_f32(a, b), vscale));
+            }
+        }
+        return;
+    }
+
+    // Portable register-resident 3-pass FWHT256 (auto-vectorizes to 16-wide AVX-512
+    // or 8-wide AVX2 under the caller's `#[target_feature]` with zero register spills).
+    #[allow(unreachable_code)]
+    {
+        // Pass 1: stages 1, 2, 4, 8 per 16-element chunk.
+        for chunk in buf.chunks_exact_mut(16) {
+            let mut t = [0.0f32; 16];
+            // Stage 1
+            for i in (0..16).step_by(2) {
+                let (a, b) = (chunk[i], chunk[i + 1]);
+                t[i] = a + b;
+                t[i + 1] = a - b;
+            }
+            // Stage 2
+            for i in (0..16).step_by(4) {
+                for o in 0..2 {
+                    let (a, b) = (t[i + o], t[i + o + 2]);
+                    t[i + o] = a + b;
+                    t[i + o + 2] = a - b;
+                }
+            }
+            // Stage 4
+            for i in (0..16).step_by(8) {
+                for o in 0..4 {
+                    let (a, b) = (t[i + o], t[i + o + 4]);
+                    t[i + o] = a + b;
+                    t[i + o + 4] = a - b;
+                }
+            }
+            // Stage 8
+            for o in 0..8 {
+                let (a, b) = (t[o], t[o + 8]);
+                chunk[o] = a + b;
+                chunk[o + 8] = a - b;
+            }
+        }
+        // Pass 2: stages 16 & 32 fused per 64-element block (4 × 16-wide vector regs).
+        for blk in buf.chunks_exact_mut(64) {
+            for j in 0..16 {
+                let (x0, x1, x2, x3) = (blk[j], blk[16 + j], blk[32 + j], blk[48 + j]);
+                let (s01, d01) = (x0 + x1, x0 - x1);
+                let (s23, d23) = (x2 + x3, x2 - x3);
+                blk[j] = s01 + s23;
+                blk[16 + j] = d01 + d23;
+                blk[32 + j] = s01 - s23;
+                blk[48 + j] = d01 - d23;
+            }
+        }
+        // Pass 3: stages 64 & 128 + 1/16 scale fused across all 4 × 64-element blocks.
+        for j in 0..64 {
+            let (x0, x1, x2, x3) = (buf[j], buf[64 + j], buf[128 + j], buf[192 + j]);
+            let (s01, d01) = (x0 + x1, x0 - x1);
+            let (s23, d23) = (x2 + x3, x2 - x3);
+            buf[j] = (s01 + s23) * SCALE;
+            buf[64 + j] = (d01 + d23) * SCALE;
+            buf[128 + j] = (s01 - s23) * SCALE;
+            buf[192 + j] = (d01 - d23) * SCALE;
+        }
+    }
+}
+
 /// Apply exact `block_fwht_256` in-place to a single 256-element FP32 block:
 /// `x' = ((x * D) @ H_256) * (1/16)`.
 #[inline(always)]
@@ -82,13 +256,9 @@ pub fn transform_block_f32(
     if role_id == ROLE_WHT256 || layer == LAYER_WHT256 {
         // Pure WHT256 (D = +1).
     } else if role_id == ROLE_RHT256_FIXED || layer == LAYER_RHT256_FIXED || seed == RHT256_FIXED_SEED {
-        for (word_idx, &mask) in RHT256_NEG_MASK.iter().enumerate() {
-            let base = word_idx * 32;
-            for bit in 0..32usize {
-                if ((mask >> bit) & 1) != 0 {
-                    buf[base + bit] = f32::from_bits(buf[base + bit].to_bits() ^ 0x8000_0000);
-                }
-            }
+        // Branchless SIMD XOR with precomputed 256-lane sign mask.
+        for i in 0..BLOCK_SIZE {
+            buf[i] = f32::from_bits(buf[i].to_bits() ^ RHT256_SIGN_XOR[i]);
         }
     } else {
         let h1 = block_hash_prefix(seed, layer, role_id, block_idx);
@@ -96,25 +266,7 @@ pub fn transform_block_f32(
             *val *= lane_sign(h1, block_idx, lane as u8);
         }
     }
-    let mut stride = 1usize;
-    while stride < BLOCK_SIZE {
-        let step = stride * 2;
-        let mut base = 0usize;
-        while base < BLOCK_SIZE {
-            for j in 0..stride {
-                let a = buf[base + j];
-                let b = buf[base + j + stride];
-                buf[base + j] = a + b;
-                buf[base + j + stride] = a - b;
-            }
-            base += step;
-        }
-        stride = step;
-    }
-    const SCALE: f32 = 1.0 / 16.0;
-    for val in buf.iter_mut() {
-        *val *= SCALE;
-    }
+    fwht256_butterfly_and_scale(buf);
 }
 
 /// Apply exact `block_fwht_256` in-place to a row whose length is a multiple of 256.

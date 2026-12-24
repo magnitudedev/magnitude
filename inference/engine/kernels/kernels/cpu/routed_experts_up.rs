@@ -57,6 +57,55 @@ fn routed_experts_up_expand<L: Isa, E: Elements>(_l: L, cx: &Context<'_, E>, gro
         cx.arg_expert_down().operand_recipe(),
     );
     let live = routed::block_rows(order);
+    if live >= 2 && up.is_trellis() && up.tiled() {
+        if let Some(q8_all) = quantized {
+            let n_rows = rows.len();
+            routed::trellis_single_gathered(
+                &up,
+                rows.start,
+                n_rows,
+                q8_all,
+                blocks,
+                &order[..live],
+                |up_out| {
+                    for step in 0..live {
+                        let lane = (group[0] as usize + step) % live;
+                        let row = block * t + lane;
+                        let out = unsafe { products.slice_mut::<f32>(4 * (row * f + rows.start), n_rows) };
+                        out.copy_from_slice(&up_out[lane * n_rows..(lane + 1) * n_rows]);
+                        scale.apply(rows.start, out);
+                        for value in out.iter_mut() {
+                            *value = E::A::widen(functions::activated::<E::A>(function, *value));
+                        }
+                        if cx.dim_rht() != 0 {
+                            let seed = cx.arg_rht_seed();
+                            let layer = cx.arg_rht_layer();
+                            unsafe {
+                                projection::emit(
+                                    products,
+                                    down_q8,
+                                    recipe,
+                                    cx.scratch_product_arrivals(),
+                                    f,
+                                    row,
+                                    n_rows,
+                                    |row_vals| {
+                                        rht::transform_row_f32(row_vals, seed, layer, rht::ROLE_DOWN, 0);
+                                        for v in row_vals.iter_mut() {
+                                            *v = E::A::widen(E::A::narrow(*v));
+                                        }
+                                    },
+                                );
+                            }
+                        } else {
+                            unsafe { routed::product_arrival(products, down_q8, recipe, cx.scratch_product_arrivals(), f, row, n_rows) };
+                        }
+                    }
+                },
+            );
+            return;
+        }
+    }
     for step in 0..live {
         let lane = (group[0] as usize + step) % live;
         let source = order[lane] as usize;
@@ -118,9 +167,33 @@ fn routed_experts_up_down<L: Isa, E: Elements>(_l: L, cx: &Context<'_, E>, group
     let blocks = seismic::cpu::quant::blocks(f);
     let quantized = (cx.param_int8() == 1)
         .then(|| unsafe { cx.scratch_edw_quantized().slice::<seismic::cpu::quant::Q8Block>(0, b * t * blocks) });
+    let live = routed::block_rows(order);
+    if live >= 2 && down.is_trellis() && down.tiled() {
+        if let Some(q8_all) = quantized {
+            let n_cols = columns.len();
+            let first_row = block * t;
+            routed::trellis_single_contiguous(
+                &down,
+                columns.start,
+                n_cols,
+                &q8_all[first_row * blocks..(first_row + live) * blocks],
+                live,
+                blocks,
+                |proj_all| {
+                    for lane in 0..live {
+                        let projected = &mut proj_all[lane * n_cols..(lane + 1) * n_cols];
+                        ds.apply(columns.start, projected);
+                        let out = unsafe { output.span_mut([block, lane, columns.start], n_cols) };
+                        activation::store::<E::A>(projected, out);
+                    }
+                },
+            );
+            return;
+        }
+    }
     let mut projected = [0.0f32; projection::MAX_ROWS];
     let projected = &mut projected[..columns.len()];
-    for lane in 0..routed::block_rows(order) {
+    for lane in 0..live {
         let row = block * t + lane;
         let q8 = quantized.map(|q8| &q8[row * blocks..(row + 1) * blocks]);
         projection::project_arithmetic(&down, columns.start, &product[row * f..(row + 1) * f], q8, projected);

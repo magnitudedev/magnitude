@@ -197,9 +197,9 @@ native readout_project_rows for cuda from "cuda/readout_project_rows.cu":
 native readout_project_rows for vulkan from "vulkan/readout_project_rows.comp":
     static (V, D, S, I, WS, RHT, COARSE)
     where (I > 0 or ceil_div(S, SIMDGROUPS * ROWS * 32 / LANES) <= device.max_grid_x) and (I == 0 or ceil_div(S, GATHER_SIMDGROUPS * GATHER_ROWS * 32 / GATHER_LANES) <= device.max_grid_x) and (RHT == 0 or operands(OW) == 0) and (COARSE == 0 or (axis(OW, CODES) == 8 and axis(OW, CODE_HIGH_BITS) > 0))
-    scratch rht_staged bytes (O * D * 2) when I == 0 and RHT != 0 and O > PROJECTION_GEMV_MAX_M
+    scratch rht_staged bytes (O * D * 2) when I == 0 and RHT != 0 and (O > PROJECTION_GEMV_MAX_M or (O >= 5 and axis(OW, CODES) == 8 and S < 65536))
     project dense single (weight) gathered token_rows
-    launch readout_project_rows_rht_stage before gemm when I == 0 and RHT != 0 and O > PROJECTION_GEMV_MAX_M:
+    launch readout_project_rows_rht_stage before gemv8 when I == 0 and RHT != 0 and (O > PROJECTION_GEMV_MAX_M or (O >= 5 and device.matrix == 1 and axis(OW, CODES) == 8 and S < 65536)):
         staging
         threadgroups (O, 1, 1)
         threads_per_threadgroup (256, 1, 1)

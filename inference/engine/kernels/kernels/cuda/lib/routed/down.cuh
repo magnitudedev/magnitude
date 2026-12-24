@@ -86,7 +86,7 @@ struct ChoiceProjectedEpi {
             seismic_dependency_start();                                                                            \
             routed::zero_block_rows<Shape>(SEISMIC_DIM_H, [&](projection::u64 n) { projected.put(n * s2, 0.0f); });\
         } else {                                                                                                   \
-            projection::stage_points(Readers{});                                                                   \
+            projection::stage_points(Readers{});                                                                    \
             const Pro pro{Raw{SEISMIC_PTR(SEISMIC_BUFFER_PRODUCT) +                                                \
                                   (m * SEISMIC_PRODUCT_STRIDE_0 + k * SEISMIC_PRODUCT_STRIDE_1) * 2,               \
                               0, projection::AllRows{}}};                                                          \
@@ -163,7 +163,7 @@ struct ChoiceProjectedEpi {
                 routed::zero_block_rows<Shape>(                                                                    \
                     SEISMIC_DIM_H, [&](projection::u64 n) { projected.put(table.products[r] + n * s2, 0.0f); });   \
         } else {                                                                                                   \
-            projection::stage_points(Readers{});                                                                   \
+            projection::stage_points(Readers{});                                                                    \
             const projection::u64 group = Shape::tile_group();                                                     \
             const projection::u8 *rows =                                                                           \
                 NVFP4 ? SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_EXPERT_DOWN_OPERANDS)                                   \

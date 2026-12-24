@@ -166,9 +166,31 @@ inline uint worklist_multi_slot(uint capacity, uint idx) {
 inline uint worklist_matrix_slot(uint capacity, uint idx) {
     return capacity - 4u * (idx + 1u);
 }
-template <bool IS_MATRIX>
+inline uint worklist_matrix2_slot(uint capacity, uint idx) {
+    return capacity - 2u * (idx + 1u);
+}
+// Apply one 256-column block of RHT_MODE to `src_row` and store rotated A
+// elements into `dst_row` (1 warp = 32 lanes × 8 elements).
+template <uint RHT_MODE>
+inline void rht_stage_warp(device const uchar *src_row, ulong src_stride, device uchar *dst_row,
+    uint width, uint blk, uint lane) {
+    const projection::Plain<Act, projection::AllRows> in{src_row, 0ul, src_stride, width, {}};
+    const uint col = blk + (lane << 3u);
+    float4 even, odd;
+    in.load8(0u, col, 0.0f, even, odd);
+    float v[8] = {even.x, odd.x, even.y, odd.y, even.z, odd.z, even.w, odd.w};
+    rht::fwht_256_simdgroup_mode<RHT_MODE>(v, lane);
+    typedef typename Act::native E;
+    device vec<E, 4> *dst = reinterpret_cast<device vec<E, 4> *>(dst_row + ulong(col) * Act::bytes);
+    dst[0] = vec<E, 4>(E(v[0]), E(v[1]), E(v[2]), E(v[3]));
+    dst[1] = vec<E, 4>(E(v[4]), E(v[5]), E(v[6]), E(v[7]));
+}
+
+template <bool IS_MATRIX, bool ALL_MULTI_MATRIX = false>
 inline uint worklist_group_slot(uint capacity, uint idx) {
-    return IS_MATRIX ? worklist_matrix_slot(capacity, idx) : worklist_multi_slot(capacity, idx);
+    return IS_MATRIX
+        ? (ALL_MULTI_MATRIX ? worklist_matrix2_slot(capacity, idx) : worklist_matrix_slot(capacity, idx))
+        : worklist_multi_slot(capacity, idx);
 }
 
 // Minimum active rows for a gathered expert to dispatch the separate 8-row
@@ -191,13 +213,15 @@ template <typename Active>
 inline void build_worklist(device const int *routes, ulong r0, ulong r1, device const int *sources, ulong source_rows,
     ulong src1, ulong src2, uint m_rows, uint slots, uint x_groups_one, uint x_groups_matrix, bool use_matrix,
     uint extra_y, device Worklist *worklist, device int *gather_grid, device int *gather_one_grid,
-    device int *gather_matrix_grid, threadgroup int *cache, uint lane, Active active, bool hits_only = false) {
+    device int *gather_matrix_grid, threadgroup int *cache, uint lane, Active active, bool hits_only = false,
+    uint min_matrix_rows = GATHERED_MATRIX_MIN_ROWS) {
     constexpr uint CACHE = WORKLIST_CACHE;
     threadgroup int *cached_expert = cache;
     threadgroup int *cached_source = cache + CACHE;
     threadgroup uint *tmp_packed = reinterpret_cast<threadgroup uint *>(cache + 2u * CACHE);
 
     const uint total = m_rows * slots;
+    const bool all_multi_matrix = use_matrix && (min_matrix_rows <= 2u);
     uint one_count = 0u;
     uint multi_count = 0u;
     uint matrix_count = 0u;
@@ -205,8 +229,9 @@ inline void build_worklist(device const int *routes, ulong r0, ulong r1, device 
         uint slot;
         if (count == 1u) {
             slot = worklist_one_slot(one_count++);
-        } else if (use_matrix && count >= GATHERED_MATRIX_MIN_ROWS) {
-            slot = worklist_matrix_slot(total, matrix_count++);
+        } else if (use_matrix && count >= min_matrix_rows) {
+            slot = all_multi_matrix ? worklist_matrix2_slot(total, matrix_count++)
+                                    : worklist_matrix_slot(total, matrix_count++);
         } else {
             slot = worklist_multi_slot(total, multi_count++);
         }
@@ -220,10 +245,104 @@ inline void build_worklist(device const int *routes, ulong r0, ulong r1, device 
         }
         simdgroup_barrier(mem_flags::mem_threadgroup);
     };
-    if (total <= CACHE) {
+    if (total <= 64u) {
+        // Fast register-resident path for M * K <= 64 (all DFlash2 verify
+        // batches): zero TGEM reads/writes and zero integer divisions inside
+        // the matching loop.
+        const uint c0 = lane;
+        const uint c1 = lane + 32u;
+        int ex0 = -1, src0 = -1;
+        uint pk0 = 0u;
+        bool act0 = false;
+        if (c0 < total) {
+            const uint m0 = c0 / slots, k0 = c0 - m0 * slots;
+            ex0 = routes[ulong(m0) * r0 + ulong(k0) * r1];
+            slab::Source s0 = decode_source(sources, source_rows, src1, src2, m0, k0, ex0);
+            if (hits_only && s0.code < 0)
+                s0 = slab::Source{-1};
+            src0 = s0.code;
+            pk0 = (m0 << 16u) | k0;
+            act0 = active(c0, s0);
+        }
+        int ex1 = -1, src1_v = -1;
+        uint pk1 = 0u;
+        bool act1 = false;
+        if (c1 < total) {
+            const uint m1 = c1 / slots, k1 = c1 - m1 * slots;
+            ex1 = routes[ulong(m1) * r0 + ulong(k1) * r1];
+            slab::Source s1 = decode_source(sources, source_rows, src1, src2, m1, k1, ex1);
+            if (hits_only && s1.code < 0)
+                s1 = slab::Source{-1};
+            src1_v = s1.code;
+            pk1 = (m1 << 16u) | k1;
+            act1 = active(c1, s1);
+        }
+        uint live0 = uint(uint64_t(metal::simd_ballot(act0)));
+        uint live1 = uint(uint64_t(metal::simd_ballot(act1)));
+        const uint lt_mask = (1u << lane) - 1u;
+        while ((live0 | live1) != 0u) {
+            const bool in0 = live0 != 0u;
+            const uint bit_idx = in0 ? metal::ctz(live0) : metal::ctz(live1);
+            const int ex = in0 ? metal::simd_shuffle(ex0, ushort(bit_idx))
+                               : metal::simd_shuffle(ex1, ushort(bit_idx));
+            const int src = in0 ? metal::simd_shuffle(src0, ushort(bit_idx))
+                                : metal::simd_shuffle(src1_v, ushort(bit_idx));
+            if (src == -1) {
+                const uint pk = in0 ? metal::simd_shuffle(pk0, ushort(bit_idx))
+                                    : metal::simd_shuffle(pk1, ushort(bit_idx));
+                if (in0)
+                    live0 &= ~(1u << bit_idx);
+                else
+                    live1 &= ~(1u << bit_idx);
+                const uint slot = worklist_one_slot(one_count++);
+                if (lane == 0u) {
+                    worklist->entries[slot].packed[0] = pk;
+                    worklist->entries[slot].expert = ex;
+                    worklist->entries[slot].source = -1;
+                    worklist->entries[slot].count = 1u;
+                    worklist->entries[slot].pad = 0u;
+                }
+                continue;
+            }
+            const bool m0 = in0 && ((live0 & (1u << lane)) != 0u) && ex0 == ex && src0 == src;
+            const bool m1 = ((live1 & (1u << lane)) != 0u) && ex1 == ex && src1_v == src;
+            const uint mask0 = in0 ? uint(uint64_t(metal::simd_ballot(m0))) : 0u;
+            const uint mask1 = uint(uint64_t(metal::simd_ballot(m1)));
+            live0 &= ~mask0;
+            live1 &= ~mask1;
+            const uint c0_cnt = metal::popcount(mask0);
+            const uint count = metal::min(c0_cnt + metal::popcount(mask1), uint(SEISMIC_CONST_VERIFY_ROWS));
+            uint slot;
+            if (count == 1u) {
+                slot = worklist_one_slot(one_count++);
+            } else if (use_matrix && count >= min_matrix_rows) {
+                slot = all_multi_matrix ? worklist_matrix2_slot(total, matrix_count++)
+                                        : worklist_matrix_slot(total, matrix_count++);
+            } else {
+                slot = worklist_multi_slot(total, multi_count++);
+            }
+            if ((mask0 & (1u << lane)) != 0u) {
+                const uint pos = metal::popcount(mask0 & lt_mask);
+                if (pos < uint(SEISMIC_CONST_VERIFY_ROWS))
+                    worklist->entries[slot].packed[pos] = pk0;
+            }
+            if ((mask1 & (1u << lane)) != 0u) {
+                const uint pos = c0_cnt + metal::popcount(mask1 & lt_mask);
+                if (pos < uint(SEISMIC_CONST_VERIFY_ROWS))
+                    worklist->entries[slot].packed[pos] = pk1;
+            }
+            if (lane == 0u) {
+                worklist->entries[slot].expert = ex;
+                worklist->entries[slot].source = src;
+                worklist->entries[slot].count = count;
+                worklist->entries[slot].pad = 0u;
+            }
+        }
+    } else if (total <= CACHE) {
+        const uint nwords = (total + 31u) >> 5u;
         uint active_mask[CACHE / 32u];
         uint claimed[CACHE / 32u];
-        for (uint w = 0u; w < CACHE / 32u; ++w) {
+        for (uint w = 0u; w < nwords; ++w) {
             active_mask[w] = 0u;
             claimed[w] = 0u;
         }
@@ -252,33 +371,62 @@ inline void build_worklist(device const int *routes, ulong r0, ulong r1, device 
             const int src = cached_source[at];
             if (src == -1) {
                 claimed[word] |= bit;
-                if (lane == 0u)
-                    tmp_packed[0] = ((at / slots) << 16u) | (at % slots);
-                simdgroup_barrier(mem_flags::mem_threadgroup);
-                emit_entry(ex, -1, 1u);
+                const uint slot = worklist_one_slot(one_count++);
+                if (lane == 0u) {
+                    worklist->entries[slot].packed[0] = ((at / slots) << 16u) | (at % slots);
+                    worklist->entries[slot].expert = ex;
+                    worklist->entries[slot].source = -1;
+                    worklist->entries[slot].count = 1u;
+                    worklist->entries[slot].pad = 0u;
+                }
                 continue;
             }
+            // Collect per-word match masks in registers (no TGEM writes or
+            // per-expert barriers), determine the target bucket slot from the
+            // exact count, then scatter packed `(m << 16) | k` directly.
+            uint match_masks[CACHE / 32u];
             uint count = 0u;
-            const uint start_base = at & ~31u;
-            for (uint base = start_base; base < total; base += 32u) {
-                const uint c = base + lane;
-                const uint w = base >> 5u;
+            const uint start_word = at >> 5u;
+            for (uint w = start_word; w < nwords; ++w) {
+                const uint c = (w << 5u) + lane;
                 const bool live = c < total && c >= at && ((active_mask[w] & ~claimed[w]) & (1u << lane)) != 0u;
                 const bool match = live && (c == at || (cached_expert[c] == ex && cached_source[c] == src));
                 const uint mask = uint(uint64_t(metal::simd_ballot(match)));
+                match_masks[w] = mask;
+                claimed[w] |= mask;
+                count += metal::popcount(mask);
+            }
+            count = metal::min(count, uint(SEISMIC_CONST_VERIFY_ROWS));
+            uint slot;
+            if (count == 1u) {
+                slot = worklist_one_slot(one_count++);
+            } else if (use_matrix && count >= min_matrix_rows) {
+                slot = all_multi_matrix ? worklist_matrix2_slot(total, matrix_count++)
+                                        : worklist_matrix_slot(total, matrix_count++);
+            } else {
+                slot = worklist_multi_slot(total, multi_count++);
+            }
+            uint written = 0u;
+            const uint lt_mask = (1u << lane) - 1u;
+            for (uint w = start_word; w < nwords; ++w) {
+                const uint mask = match_masks[w];
                 if (mask != 0u) {
-                    claimed[w] |= mask;
-                    const uint lt_mask = (1u << lane) - 1u;
-                    const uint pos = count + metal::popcount(mask & lt_mask);
-                    if (match && pos < uint(SEISMIC_CONST_VERIFY_ROWS)) {
-                        const uint m = c / slots, k = c % slots;
-                        tmp_packed[pos] = (m << 16u) | k;
+                    if ((mask & (1u << lane)) != 0u) {
+                        const uint pos = written + metal::popcount(mask & lt_mask);
+                        if (pos < uint(SEISMIC_CONST_VERIFY_ROWS)) {
+                            const uint c = (w << 5u) + lane;
+                            worklist->entries[slot].packed[pos] = ((c / slots) << 16u) | (c % slots);
+                        }
                     }
-                    count = metal::min(count + metal::popcount(mask), uint(SEISMIC_CONST_VERIFY_ROWS));
+                    written += metal::popcount(mask);
                 }
             }
-            simdgroup_barrier(mem_flags::mem_threadgroup);
-            emit_entry(ex, src, count);
+            if (lane == 0u) {
+                worklist->entries[slot].expert = ex;
+                worklist->entries[slot].source = src;
+                worklist->entries[slot].count = count;
+                worklist->entries[slot].pad = 0u;
+            }
         }
     } else {
         for (uint at = 0u; at < total; ++at) {
@@ -340,7 +488,7 @@ inline void build_worklist(device const int *routes, ulong r0, ulong r1, device 
         }
     }
     if (lane == 0u) {
-        const uint matrix_extra = (use_matrix && m_rows >= GATHERED_MATRIX_MIN_ROWS) ? extra_y : 0u;
+        const uint matrix_extra = (use_matrix && m_rows >= min_matrix_rows) ? extra_y : 0u;
         const uint multi_extra = extra_y - matrix_extra;
         worklist->count = one_count + multi_count + matrix_count;
         worklist->matrix_count = matrix_count;
@@ -373,10 +521,10 @@ inline void build_worklist(device const int *routes, ulong r0, ulong r1, device 
 inline void build_worklist(device const int *routes, ulong r0, ulong r1, device const int *sources, ulong source_rows,
     ulong src1, ulong src2, uint m_rows, uint slots, uint x_groups, bool use_matrix, uint extra_y,
     device Worklist *worklist, device int *gather_grid, device int *gather_one_grid, device int *gather_matrix_grid,
-    threadgroup int *cache, uint lane) {
+    threadgroup int *cache, uint lane, uint min_matrix_rows = GATHERED_MATRIX_MIN_ROWS) {
     build_worklist(routes, r0, r1, sources, source_rows, src1, src2, m_rows, slots, x_groups, x_groups, use_matrix,
         extra_y, worklist, gather_grid, gather_one_grid, gather_matrix_grid, cache, lane,
-        [](uint, slab::Source) { return true; });
+        [](uint, slab::Source) { return true; }, false, min_matrix_rows);
 }
 
 inline void build_worklist(device const int *routes, ulong r0, ulong r1, uint m_rows, uint slots, uint x_groups_one,

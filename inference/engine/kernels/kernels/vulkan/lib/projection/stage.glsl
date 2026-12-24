@@ -459,7 +459,8 @@ float projection_ordered_row_sq_sum(projection_prologue in_, uint row_index, uin
         const bool _poi_has_scratch = (HAS_SCRATCH); \
         const uint _poi_scratch_off = (SCRATCH_OFF); \
         const uint _poi_tid = SEISMIC_THREAD, _poi_threads = SEISMIC_SUBGROUPS * 32u; \
-        if (_poi_in.kind == PROJECTION_ORDERED_SUMMED) { \
+        if (_poi_in.kind == PROJECTION_PLAIN) { \
+        } else if (_poi_in.kind == PROJECTION_ORDERED_SUMMED) { \
             for (uint _poi_r = _poi_tid; _poi_r < _poi_m_rows; _poi_r += _poi_threads) \
                 PROJECTION_SH_F32_STORE(_poi_inv_off + _poi_r * _poi_inv_stride, 1.0); \
             barrier(); \
@@ -516,6 +517,8 @@ float projection_ordered_row_sq_sum(projection_prologue in_, uint row_index, uin
     } while (false)
 
 float projection_ordered_at(projection_prologue in_, uint m, uint c, float inv) {
+    if (in_.kind == PROJECTION_PLAIN)
+        return stored_at(in_.x, uint64_t(projection_row(in_.rows, m)) * in_.x0 + uint64_t(c) * in_.x1);
     if (in_.kind == PROJECTION_ORDERED_SUMMED)
         return element_round(in_.act, projection_summed_at(in_, m, c));
     const uint64_t row = uint64_t(projection_row(in_.rows, m)) * in_.x0;

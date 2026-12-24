@@ -61,12 +61,14 @@ constexpr int STAGE_RECIPE = ROUTED_RECIPE != 0 ? ROUTED_RECIPE : SHARED_RECIPE;
 __global__ void routed_expand_rht_stage(SEISMIC_KERNEL_PARAMS) {
     seismic_dependency_start();
     const Pro src{SEISMIC_PTR(SEISMIC_BUFFER_NORMALIZED), SEISMIC_NORMALIZED_STRIDE_0, projection::AllRows{}};
-    if constexpr (SEISMIC_STATIC_RHT != 0)
-        projection::form_gemv_row(projection::with_rht<SEISMIC_STATIC_RHT>(src), blockIdx.x, SEISMIC_DIM_H,
-                                  SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_RHT_EXPERT_OPERANDS));
-    if constexpr (SEISMIC_STATIC_SRHT != 0)
-        projection::form_gemv_row(projection::with_rht<SEISMIC_STATIC_SRHT>(src), blockIdx.x, SEISMIC_DIM_H,
-                                  SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_RHT_SHARED_OPERANDS));
+#if SEISMIC_STATIC_RHT != 0
+    projection::form_gemv_row(projection::with_rht<SEISMIC_STATIC_RHT>(src), blockIdx.x, SEISMIC_DIM_H,
+                              SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_RHT_EXPERT_OPERANDS));
+#endif
+#if SEISMIC_STATIC_SRHT != 0
+    projection::form_gemv_row(projection::with_rht<SEISMIC_STATIC_SRHT>(src), blockIdx.x, SEISMIC_DIM_H,
+                              SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_RHT_SHARED_OPERANDS));
+#endif
 }
 #endif
 
@@ -108,7 +110,7 @@ __global__ void routed_expand_stage(SEISMIC_KERNEL_PARAMS) {
 // buffers are kernel parameters).
 #define SHARED_EXPERT(Shape, shared, group, INBLOCK)                                                        \
     do {                                                                                                    \
-        projection::stage_points(routed::DecodeReaders<packets::W2, packets::W3>{});                        \
+        projection::stage_points(routed::DecodeReaders<packets::W2, packets::W3>{}); \
         const Pro pro{SHARED_ROWS_OF(SHARED_NVFP4), SHARED_STRIDE_OF(SHARED_NVFP4), projection::AllRows{}}; \
         const auto epi = SHARED_SCALED((Epi{SEISMIC_RESULT_1_OUT, SEISMIC_RESULT_1_STRIDE_0}));             \
         const auto gate = KERNEL_W2_AT(SEISMIC_PTR(SEISMIC_BUFFER_SHARED_GATE));                            \
@@ -187,7 +189,7 @@ __device__ __forceinline__ void routed_expand_run_choice(Shared &shared, const P
 }
 
 template <int TPW, int KSPLIT>
-__launch_bounds__(routed::DECODE_THREADS, routed::decode_min_blocks<1, packets::W0, packets::W1, packets::W2, packets::W3>())
+__launch_bounds__(routed::DECODE_THREADS, routed::decode_branch_pair_min_blocks<1, TPW, packets::W0, packets::W1, packets::W2, packets::W3>())
 __global__ void routed_expand_choice(SEISMIC_KERNEL_PARAMS) {
     using Shape = routed::DecodeShape<TPW, KSPLIT>;
     using RoutedReaders = routed::DecodeReaders<packets::W0, packets::W1>;
@@ -267,7 +269,7 @@ __global__ void routed_expand_choice(SEISMIC_KERNEL_PARAMS) {
                             (unsigned)SEISMIC_DIM_M, slots, blockIdx.y, row_stride,                            \
                             SEISMIC_RESULT_0_STRIDE_0, SEISMIC_RESULT_0_STRIDE_1))                             \
             return;                                                                                            \
-        projection::stage_points(RoutedReaders{});                                                             \
+        projection::stage_points(RoutedReaders{});                                  \
         const projection::u64 expert = (projection::u64)table.expert;                                          \
         const auto gate = PACKETS_RECORD(KERNEL_W0, slab::region(SEISMIC_PTR(SEISMIC_BUFFER_EXPERT_GATE), expert)); \
         const auto up = PACKETS_RECORD(KERNEL_W1, slab::region(SEISMIC_PTR(SEISMIC_BUFFER_EXPERT_UP), expert));     \
@@ -282,7 +284,7 @@ __global__ void routed_expand_choice(SEISMIC_KERNEL_PARAMS) {
 
 #ifdef SEISMIC_FORMING_ROUTED_EXPAND_GATHERED
 template <int GATHER_KSPLIT, int GATHER_TPW>
-__launch_bounds__(routed::DECODE_THREADS, routed::decode_min_blocks<1, packets::W0, packets::W1, packets::W2, packets::W3>())
+__launch_bounds__(routed::DECODE_THREADS, routed::decode_branch_pair_min_blocks<1, GATHER_TPW, packets::W0, packets::W1, packets::W2, packets::W3>())
 __global__ void routed_expand_gathered(SEISMIC_KERNEL_PARAMS) {
     ROUTED_EXPAND_GATHERED_BODY(1)
 }
@@ -290,7 +292,7 @@ __global__ void routed_expand_gathered(SEISMIC_KERNEL_PARAMS) {
 
 #ifdef SEISMIC_FORMING_ROUTED_EXPAND_GATHERED8
 template <int GATHER_KSPLIT, int GATHER_TPW>
-__launch_bounds__(routed::DECODE_THREADS, routed::decode_min_blocks<1, packets::W0, packets::W1, packets::W2, packets::W3>())
+__launch_bounds__(routed::DECODE_THREADS, routed::decode_branch_pair_min_blocks<1, GATHER_TPW, packets::W0, packets::W1, packets::W2, packets::W3>())
 __global__ void routed_expand_gathered8(SEISMIC_KERNEL_PARAMS) {
     ROUTED_EXPAND_GATHERED_BODY(1)
 }
@@ -298,7 +300,7 @@ __global__ void routed_expand_gathered8(SEISMIC_KERNEL_PARAMS) {
 
 #ifdef SEISMIC_FORMING_ROUTED_EXPAND_GATHERED16
 template <int GATHER_KSPLIT, int GATHER_TPW>
-__launch_bounds__(routed::DECODE_THREADS, routed::decode_min_blocks<routed::DECODE_BATCHES, packets::W0, packets::W1, packets::W2, packets::W3>())
+__launch_bounds__(routed::DECODE_THREADS, routed::decode_branch_pair_min_blocks<routed::DECODE_BATCHES, GATHER_TPW, packets::W0, packets::W1, packets::W2, packets::W3>())
 __global__ void routed_expand_gathered16(SEISMIC_KERNEL_PARAMS) {
     ROUTED_EXPAND_GATHERED_BODY(routed::DECODE_BATCHES)
 }

@@ -103,6 +103,7 @@ void readout_project_rows_finalize() { projection_single_finalize(); }
 // the lane that holds its sum (`projection_gemv`'s epilogue lane), -inf for a
 // selection past the vocabulary, so one invocation stores each logit.
 void readout_project_rows_gather_choice() {
+    packets_stage_tables();
     const uint r_rows = SEISMIC_TUNE_GATHER_ROWS;
     const uint lanes = SEISMIC_TUNE_GATHER_LANES;
     const uint tile = gl_WorkGroupID.x, s = uint(SEISMIC_DIM_S);

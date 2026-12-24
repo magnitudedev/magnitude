@@ -40,6 +40,27 @@ void routed_output_join_channel(const uint64_t m, const uint64_t c, const bool a
         projected_shared * coefficient);
 }
 
+// Fused shared-projection + join epilogue reading non-coherent expert scratch
+// across a dispatch barrier (`routed_output_shared_combine*`), taking the
+// already A-rounded shared-expert channel directly from registers.
+void routed_output_join_channel_plain(const uint64_t m, const uint64_t c, const float projected_shared) {
+    float selected = 0.0;
+    for (uint64_t choice = 0ul; choice < SEISMIC_DIM_K; ++choice) {
+        const float score = element_f32_at(SEISMIC_PTR(SEISMIC_BUFFER_SCORES)
+            + (m * SEISMIC_SCORES_STRIDE_0 + choice * SEISMIC_SCORES_STRIDE_1) * 4ul);
+        const float projected = element_at(ROUTED_PROJECTED_KIND, ROUTED_PROJECTED_BASE,
+            ROUTED_PROJECTED_INDEX(m, choice, c));
+        selected = seismic_fma_rn(score, projected, selected);
+    }
+    const float coefficient = element_f32_at(SEISMIC_PTR(SEISMIC_BUFFER_COEFFICIENT)
+        + m * SEISMIC_COEFFICIENT_STRIDE_0 * 4ul);
+    projection_routed_join(SEISMIC_RESULT_0_OUT, SEISMIC_RESULT_0_STRIDE_0, SEISMIC_RESULT_0_STRIDE_1,
+        SEISMIC_PTR(SEISMIC_BUFFER_RESIDUAL), SEISMIC_RESIDUAL_STRIDE_0, SEISMIC_RESIDUAL_STRIDE_1,
+        SEISMIC_PTR(SEISMIC_BUFFER_INJECT), SEISMIC_INJECT_STRIDE_0, uint(SEISMIC_DIM_IN), uint(SEISMIC_DIM_SN),
+        uint(SEISMIC_DIM_H), m, c, selected,
+        projected_shared * coefficient);
+}
+
 // Four contiguous channels of slot k of row m from the includer's projected
 // tensor, vectorized when unit-strided and aligned (16 bytes for F32, 8 bytes
 // for 16-bit), scalar otherwise.
@@ -95,6 +116,54 @@ void routed_output_put4(Out y, const uint64_t y0, const uint64_t y1, const uint6
         out_put(y, row_at + (column + 1ul) * y1, value.y);
         out_put(y, row_at + (column + 2ul) * y1, value.z);
         out_put(y, row_at + (column + 3ul) * y1, value.w);
+    }
+}
+
+// Coalesced 4-channel fused shared-projection + join epilogue reading
+// non-coherent expert scratch across a dispatch barrier
+// (`routed_output_shared_combine_mat`), taking the 4 A-rounded shared-expert
+// channels directly from registers.
+void routed_output_join4_plain(const uint64_t m, const uint64_t n, const vec4 projected_shared) {
+    if (n + 4ul > SEISMIC_DIM_H) {
+        if (n < SEISMIC_DIM_H) routed_output_join_channel_plain(m, n, projected_shared.x);
+        if (n + 1ul < SEISMIC_DIM_H) routed_output_join_channel_plain(m, n + 1ul, projected_shared.y);
+        if (n + 2ul < SEISMIC_DIM_H) routed_output_join_channel_plain(m, n + 2ul, projected_shared.z);
+        if (n + 3ul < SEISMIC_DIM_H) routed_output_join_channel_plain(m, n + 3ul, projected_shared.w);
+        return;
+    }
+    const bool projected_unit =
+        (ROUTED_PROJECTED_INDEX(0ul, 0ul, 1ul) - ROUTED_PROJECTED_INDEX(0ul, 0ul, 0ul)) == 1ul;
+    vec4 selected = vec4(0.0);
+    for (uint64_t choice = 0ul; choice < SEISMIC_DIM_K; ++choice) {
+        const float score = element_f32_at(SEISMIC_PTR(SEISMIC_BUFFER_SCORES)
+            + (m * SEISMIC_SCORES_STRIDE_0 + choice * SEISMIC_SCORES_STRIDE_1) * 4ul);
+        const vec4 projected = routed_output_projected4(m, choice, n, projected_unit);
+        selected = vec4(
+            seismic_fma_rn(score, projected.x, selected.x),
+            seismic_fma_rn(score, projected.y, selected.y),
+            seismic_fma_rn(score, projected.z, selected.z),
+            seismic_fma_rn(score, projected.w, selected.w));
+    }
+    const float coefficient = element_f32_at(SEISMIC_PTR(SEISMIC_BUFFER_COEFFICIENT)
+        + m * SEISMIC_COEFFICIENT_STRIDE_0 * 4ul);
+    const vec4 expert = projected_shared * coefficient;
+    const uint64_t residual = SEISMIC_PTR(SEISMIC_BUFFER_RESIDUAL);
+    if (SEISMIC_DIM_IN == 0ul) {
+        const vec4 value = (routed_output_residual4(residual, SEISMIC_RESIDUAL_STRIDE_0,
+            SEISMIC_RESIDUAL_STRIDE_1, m, n) + selected) + expert;
+        routed_output_put4(SEISMIC_RESULT_0_OUT, SEISMIC_RESULT_0_STRIDE_0, SEISMIC_RESULT_0_STRIDE_1,
+            m, n, value);
+        return;
+    }
+    const vec4 combined = selected + expert;
+    for (uint s = 0u; s < uint(SEISMIC_DIM_SN); ++s) {
+        const uint64_t column = uint64_t(s) * SEISMIC_DIM_H + n;
+        const float weight = element_f32_at(SEISMIC_PTR(SEISMIC_BUFFER_INJECT)
+            + (m * SEISMIC_INJECT_STRIDE_0 + uint64_t(s)) * 4ul);
+        const vec4 value = routed_output_residual4(residual, SEISMIC_RESIDUAL_STRIDE_0,
+            SEISMIC_RESIDUAL_STRIDE_1, m, column) + combined * weight;
+        routed_output_put4(SEISMIC_RESULT_0_OUT, SEISMIC_RESULT_0_STRIDE_0, SEISMIC_RESULT_0_STRIDE_1,
+            m, column, value);
     }
 }
 
