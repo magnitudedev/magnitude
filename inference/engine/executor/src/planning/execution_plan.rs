@@ -126,18 +126,6 @@ fn drafting_slots_ladder(max_drafting_slots: usize) -> Vec<usize> {
     classes
 }
 
-/// Strictly smaller prefill row classes below `max_prefill_rows` down to
-/// `VERIFY_ROWS` (inclusive), largest first, derived from
-/// `magnitude_batching::row_classes` so single-allocation shortfalls on
-/// `prefill_arena` step prefill rows down before rejecting.
-fn prefill_rows_ladder(max_prefill_rows: usize) -> Vec<usize> {
-    let floor = magnitude_kernels::constants::VERIFY_ROWS as usize;
-    let mut classes = magnitude_batching::row_classes(max_prefill_rows);
-    classes.retain(|&rows| rows < max_prefill_rows && rows >= floor);
-    classes.reverse();
-    classes
-}
-
 /// The most launches a prompt group chains for `context_limit` under `limits`:
 /// every chunk of a whole-context prompt. Single owner shared by execution
 /// planning, assessment tier sizing, and group-class reservation.
@@ -697,8 +685,8 @@ impl ExecutionPlanDraft {
                     Err(NoBank::Short { single_allocation: true, .. })
                 ) && self.policy.limits.max_prefill_rows > magnitude_kernels::constants::VERIFY_ROWS as usize
                 {
-                    for rows in prefill_rows_ladder(self.policy.limits.max_prefill_rows) {
-                        let stepped = self.with_prefill_rows_cap(rows);
+                    for rows in self.prefill_rows_ladder(definition) {
+                        let stepped = self.with_prefill_rows_cap(rows, definition);
                         match stepped.place_whole_resident(definition, bound, held, budget, confirm, &mut figures, &reason)? {
                             Ok(found) => {
                                 outcome = Ok(found);
@@ -819,13 +807,14 @@ impl ExecutionPlanDraft {
             } else {
                 (self.clone(), ceiling.whole.clone())
             };
-            for rows in prefill_rows_ladder(base.policy.limits.max_prefill_rows)
+            for rows in base
+                .prefill_rows_ladder(definition)
                 .into_iter()
                 .filter(|&rows| rows >= WHOLE_PREFILL_ROWS_FLOOR)
             {
-                let stepped = base.with_prefill_rows_cap(rows);
+                let stepped = base.with_prefill_rows_cap(rows, definition);
                 let places = prompt_places_at(stepped.policy.limits, definition.decoder.context_limit).max(1);
-                let stepped_whole = base_whole.with_prefill_rows_cap(rows).with_chain(places)?;
+                let stepped_whole = base_whole.with_prefill_rows_cap(rows, definition).with_chain(places)?;
                 let stepped_ceiling = BankCeiling {
                     whole: stepped_whole,
                     ceiling: ceiling.ceiling,
@@ -1336,10 +1325,10 @@ impl ExecutionPlanDraft {
             Err(NoBank::Short { single_allocation: true, .. })
         ) && self.policy.limits.max_prefill_rows > magnitude_kernels::constants::VERIFY_ROWS as usize
         {
-            for rows in prefill_rows_ladder(self.policy.limits.max_prefill_rows) {
-                let stepped = self.with_prefill_rows_cap(rows);
+            for rows in self.prefill_rows_ladder(definition) {
+                let stepped = self.with_prefill_rows_cap(rows, definition);
                 let places = prompt_places_at(stepped.policy.limits, definition.decoder.context_limit).max(1);
-                let whole = ceiling.whole.with_prefill_rows_cap(rows).with_chain(places)?;
+                let whole = ceiling.whole.with_prefill_rows_cap(rows, definition).with_chain(places)?;
                 let stepped_ceiling = BankCeiling {
                     whole,
                     ceiling: ceiling.ceiling,
@@ -1437,14 +1426,33 @@ impl ExecutionPlanDraft {
         }
     }
 
+    fn min_prefill_rows(&self, definition: &ModelDefinition) -> usize {
+        let limits = &self.policy.limits;
+        (magnitude_kernels::constants::VERIFY_ROWS as usize)
+            .max(limits.exported_logits_rows)
+            .max(crate::image_launch_rows(definition, limits.max_image_cells))
+    }
+
+    /// Strictly smaller prefill row classes below `max_prefill_rows` down to
+    /// [`Self::min_prefill_rows`] (inclusive), largest first, derived from
+    /// `magnitude_batching::row_classes` so single-allocation shortfalls on
+    /// `prefill_arena` step prefill rows down before rejecting.
+    fn prefill_rows_ladder(&self, definition: &ModelDefinition) -> Vec<usize> {
+        let max_prefill_rows = self.policy.limits.max_prefill_rows;
+        let floor = self.min_prefill_rows(definition);
+        let mut classes = magnitude_batching::row_classes(max_prefill_rows);
+        classes.retain(|&rows| rows < max_prefill_rows && rows >= floor);
+        classes.reverse();
+        classes
+    }
+
     /// Clone this draft with `max_prefill_rows` and `max_launch_rows` capped to
-    /// `max_prefill_rows` (down to `VERIFY_ROWS`), shrinking the target prefill
-    /// workspace arena on devices whose `max_allocation_bytes` cannot hold a
-    /// wider prefill class.
-    pub(crate) fn with_prefill_rows_cap(&self, max_prefill_rows: usize) -> Self {
+    /// `max_prefill_rows` (down to [`Self::min_prefill_rows`]), shrinking the
+    /// target prefill workspace arena on devices whose `max_allocation_bytes`
+    /// cannot hold a wider prefill class.
+    pub(crate) fn with_prefill_rows_cap(&self, max_prefill_rows: usize, definition: &ModelDefinition) -> Self {
+        let min_launch = self.min_prefill_rows(definition);
         let mut policy = self.policy.clone();
-        let floor = magnitude_kernels::constants::VERIFY_ROWS as usize;
-        let min_launch = policy.limits.exported_logits_rows.max(floor);
         let cap = max_prefill_rows.clamp(min_launch, policy.limits.max_prefill_rows);
         policy.limits.max_prefill_rows = cap;
         policy.limits.max_launch_rows = policy.limits.max_launch_rows.min(cap).max(min_launch);
@@ -11291,7 +11299,7 @@ mod tests {
 
         let max_512 = roomy_placed.charge().largest_single_allocation_bytes;
         let max_64 = roomy_draft
-            .with_prefill_rows_cap(64)
+            .with_prefill_rows_cap(64, &definition)
             .memory_charge(&definition)
             .unwrap()
             .largest_single_allocation_bytes;
@@ -11693,7 +11701,7 @@ mod tests {
             .unwrap()
             .allocation_bytes();
 
-        let min_draft = draft.with_prefill_rows_cap(256);
+        let min_draft = draft.with_prefill_rows_cap(256, &definition);
         let min_resident = min_draft.held_whole_at(&definition, 1).unwrap();
         let min_resident_charge = min_resident.memory_charge(&definition).unwrap();
         let min_resident_total = min_resident_charge
@@ -11704,7 +11712,7 @@ mod tests {
             prompt_places_at(min_draft.policy().limits(), definition.decoder.context_limit).max(1);
         let stepped_whole_bank = ceiling
             .whole
-            .with_prefill_rows_cap(256)
+            .with_prefill_rows_cap(256, &definition)
             .with_chain(stepped_places)
             .unwrap()
             .resized(

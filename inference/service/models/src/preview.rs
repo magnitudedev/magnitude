@@ -4387,6 +4387,7 @@ mod tests {
                     profile: ServingProfile {
                         context_length: 8192,
                     },
+                    image_tokens: None,
                 },
                 display_name: "Llama Test".to_owned(),
                 variant_label: "Q8".to_owned(),

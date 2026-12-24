@@ -81,6 +81,7 @@ fn resolved() -> ResolvedEngineConfiguration {
         ),
         model: policy(),
         context_tokens: None,
+        image_cells: None,
         service: standard_service_limits(),
         path: ExecutionPath::Native,
         device: DeviceRequest::Automatic,

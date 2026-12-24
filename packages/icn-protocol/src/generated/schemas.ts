@@ -1926,6 +1926,13 @@ export const ImageSource = S.Union(
 export type ImageSource = S.Schema.Type<typeof ImageSource>
 export type ImageSourceEncoded = S.Schema.Encoded<typeof ImageSource>
 
+export const ImageTokensAttachment = S.Struct({
+  modelId: S.suspend((): S.Schema<ModelId, ModelIdEncoded> => ModelId),
+  tokens: S.Number.pipe(S.int(), S.greaterThanOrEqualTo(1)),
+})
+export type ImageTokensAttachment = S.Schema.Type<typeof ImageTokensAttachment>
+export type ImageTokensAttachmentEncoded = S.Schema.Encoded<typeof ImageTokensAttachment>
+
 export const ImageUrlRequest = S.Struct({
   url: S.String,
 })
@@ -2171,6 +2178,10 @@ export const LocalModelsConfiguration = S.Struct({
   ),
   drafters: S.Array(S.suspend((): S.Schema<DrafterAttachment, DrafterAttachmentEncoded> => DrafterAttachment)),
   hidden: S.Array(S.suspend((): S.Schema<ModelId, ModelIdEncoded> => ModelId)),
+  imageTokens: S.optionalWith(
+    S.Array(S.suspend((): S.Schema<ImageTokensAttachment, ImageTokensAttachmentEncoded> => ImageTokensAttachment)),
+    { exact: true, as: "Option" },
+  ),
   roots: S.Array(S.suspend((): S.Schema<ModelRoot, ModelRootEncoded> => ModelRoot)),
 })
 export type LocalModelsConfiguration = S.Schema.Type<typeof LocalModelsConfiguration>

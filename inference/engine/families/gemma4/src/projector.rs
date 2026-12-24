@@ -17,13 +17,21 @@ use magnitude_family_contracts::{
 
 /// The released vision configuration's facts the header does not record:
 /// the pooling kernel (`pooling_kernel_size`), the rotary base
-/// (`rope_parameters.rope_theta`), the soft-token budget of the image
-/// processor (`max_soft_tokens`) and the feed-forward activation
+/// (`rope_parameters.rope_theta`), the image processor's default soft-token
+/// budget (`max_soft_tokens`) and its supported budgets
+/// (`_SUPPORTED_SOFT_TOKENS`), and the feed-forward activation
 /// (`hidden_activation = gelu_pytorch_tanh`; llama.cpp resolves GELU_QUICK
 /// because the header has no `clip.use_gelu`, and departs from the model).
 const POOLING: u64 = 3;
 const ROTARY_BASE: f64 = 100.0;
 const SOFT_TOKENS: u64 = 280;
+const MIN_SOFT_TOKENS: u64 = 70;
+const MAX_SOFT_TOKENS: u64 = 1120;
+const SOFT_TOKEN_BUDGET: VisionResize = VisionResize::PatchBudgetSteps {
+    cells: SOFT_TOKENS,
+    min_cells: MIN_SOFT_TOKENS,
+    max_cells: MAX_SOFT_TOKENS,
+};
 const ACTIVATION: VisionActivation = VisionActivation::GeluTanh;
 
 /// The unified embedder's layer norms are PyTorch's default (eps 1e-5); the
@@ -240,9 +248,7 @@ fn encoder(reader: &mut Reader, output_hidden: u64) -> Result<Box<VisionDescript
         hidden,
         output_hidden,
         preprocessing: VisionPreprocessing {
-            resize: VisionResize::PatchBudget {
-                max_patches: SOFT_TOKENS * POOLING * POOLING,
-            },
+            resize: SOFT_TOKEN_BUDGET,
             resampling: VisionResampling::Bicubic,
             // The header records the processor's identity normalization;
             // the model's embedder maps pixels to 2 (p − ½).
@@ -321,9 +327,7 @@ fn unified(reader: &mut Reader, output_hidden: u64) -> Result<Box<VisionDescript
         hidden,
         output_hidden,
         preprocessing: VisionPreprocessing {
-            resize: VisionResize::PatchBudget {
-                max_patches: SOFT_TOKENS,
-            },
+            resize: SOFT_TOKEN_BUDGET,
             resampling: VisionResampling::Bicubic,
             mean: reader.meta.f64_array("clip.vision.image_mean")?,
             std: reader.meta.f64_array("clip.vision.image_std")?,

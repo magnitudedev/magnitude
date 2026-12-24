@@ -121,6 +121,7 @@ pub fn configuration(
             record_routes: load.record_routes,
         },
         context_tokens: Some(load.context_tokens),
+        image_cells: None,
         service: ServiceLimits {
             prefill: magnitude_scheduler::PrefillAllowance::Auto,
             decode_tokens: load.decode_rows,

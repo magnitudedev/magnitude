@@ -1269,6 +1269,8 @@ export const ContextChoiceSchema = Schema.Union(
 )
 export type ContextChoice = typeof ContextChoiceSchema.Type
 
+export const ImageTokensSchema = Schema.Int.pipe(Schema.between(1, 4_294_967_295))
+
 /** How choosing a context rung changes the model's automatic drafter eligibility. */
 export const ContextDrafterEffectSchema = Schema.Union(
   Schema.TaggedStruct("Unlocks", { method: SpeculativeMethodSchema }),

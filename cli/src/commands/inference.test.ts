@@ -195,15 +195,15 @@ describe("inference command surface", () => {
     expect(memory.commands.map((command) => command.name())).toEqual(["show", "set", "reset"])
     const models = root.commands[3]!
     expect(models.commands.map((command) => command.name())).toEqual([
-      "list", "recommend", "search", "show", "pull", "cancel", "load", "stop", "rm", "drafter", "context", "hide", "unhide", "folders", "families",
+      "list", "recommend", "search", "show", "pull", "cancel", "load", "stop", "rm", "drafter", "context", "image-tokens", "hide", "unhide", "folders", "families",
     ])
-    expect(models.commands[13]!.commands.map((command) => command.name())).toEqual(["list", "add", "remove", "enable", "disable"])
+    expect(models.commands[14]!.commands.map((command) => command.name())).toEqual(["list", "add", "remove", "enable", "disable"])
     expect(models.commands[7]!.registeredArguments.map((argument) => argument.required)).toEqual([false])
   })
 
   it("accepts --json on every inference command", () => {
     const leaves = leafCommands(program())
-    expect(leaves.length).toBe(25)
+    expect(leaves.length).toBe(26)
     for (const command of leaves) {
       expect(command.options.map(({ long }) => long), command.name()).toContain("--json")
     }
@@ -235,6 +235,7 @@ describe("inference command surface", () => {
       "models rm": { arguments: ["<model-id>"], options: [] },
       "models drafter": { arguments: ["<model-id>", "<drafter>"], options: [] },
       "models context": { arguments: ["<model-id>", "[context]"], options: [] },
+      "models image-tokens": { arguments: ["<model-id>", "<tokens>"], options: [] },
       "models hide": { arguments: ["<model-id>"], options: [] },
       "models unhide": { arguments: ["<model-id>"], options: [] },
       "folders list": { arguments: [], options: [] },

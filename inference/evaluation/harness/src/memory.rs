@@ -415,6 +415,7 @@ fn configured(
         },
         model: policy,
         context_tokens,
+        image_cells: None,
         service: standard_service_limits(),
         path: ExecutionPath::Native,
         device,

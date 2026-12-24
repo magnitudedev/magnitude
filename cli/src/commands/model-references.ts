@@ -3,6 +3,7 @@ import { isAbsolute, join, resolve } from "node:path"
 import {
   ExploreGroupIdSchema,
   HuggingFaceRepositoryIdSchema,
+  ImageTokensSchema,
   ModelIdSchema,
   type ContextChoice,
   type DrafterReference,
@@ -210,4 +211,13 @@ export const parseContextArgument = (input: string): Effect.Effect<ContextChoice
   const tokens = amount * multiplier
   if (!Number.isSafeInteger(tokens) || tokens < MINIMUM_CONTEXT_TOKENS) return fail(invalid)
   return Effect.succeed({ _tag: "Fixed", tokens })
+}
+
+export const parseImageTokensArgument = (input: string): Effect.Effect<Option.Option<number>, ModelCommandError> => {
+  const value = input.trim().toLowerCase()
+  if (value === "auto") return Effect.succeed(Option.none())
+  const tokens = /^\d+$/.test(value) ? Number(value) : Number.NaN
+  return Schema.is(ImageTokensSchema)(tokens)
+    ? Effect.succeed(Option.some(tokens))
+    : fail("Image tokens must be auto or a positive token count")
 }

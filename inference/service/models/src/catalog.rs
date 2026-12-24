@@ -2566,7 +2566,11 @@ fn recommendable_model(
             .map_err(|error| InventoryError::Integrity(error.to_string()))?,
         variant_id: CatalogVariantId::new(variant.variant_id.clone())
             .map_err(|error| InventoryError::Integrity(error.to_string()))?,
-        configuration: ModelServingConfiguration { bundle, profile },
+        configuration: ModelServingConfiguration {
+            bundle,
+            profile,
+            image_tokens: None,
+        },
         display_name: declaration.display_name.clone(),
         variant_label: variant.variant_label.clone(),
         description: declaration.description.clone(),

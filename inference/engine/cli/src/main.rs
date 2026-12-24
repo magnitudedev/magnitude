@@ -420,6 +420,7 @@ fn run() -> Result<(), String> {
             record_routes: false,
         },
         context_tokens: options.context_tokens,
+        image_cells: None,
         service,
         path: ExecutionPath::Native,
         device: options.device,

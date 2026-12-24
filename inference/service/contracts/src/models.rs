@@ -1,7 +1,7 @@
 //! Transport-neutral local-model package, assessment, download, and residency contracts.
 
 use std::fmt;
-use std::num::NonZeroU64;
+use std::num::{NonZeroU32, NonZeroU64};
 use std::path::PathBuf;
 use std::str::FromStr;
 
@@ -23,7 +23,8 @@ pub use schema::{
     DrafterLineage, DrafterPruning, DrafterReference, DrafterVerdict, DrafterWithheldReason,
     EffectiveModel,
     ExploreDrafter, ExploreModel, ExploreProjector, ExploreQuant, ExploreResponse, FoundSource,
-    HuggingFaceArtifactSelector, HuggingFaceRepositoryId, InstalledModelPackage,
+    HuggingFaceArtifactSelector, HuggingFaceRepositoryId, ImageTokensAttachment,
+    InstalledModelPackage,
     InstalledModelPackagesResponse, KernelStatic, KnownUnsupportedReason, LabId, LocalModel,
     LocalModelFile, LocalModelHash, LocalModelLabel, LocalModelOrigin, LocalModelPart,
     LocalModelRemoval, LocalModelState, LocalModelsConfiguration, LocalModelsResponse,
@@ -645,6 +646,9 @@ mod schema {
     pub struct ModelServingConfiguration {
         pub bundle: ServableModelBundle,
         pub profile: ServingProfile,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(value_type = Option<u32>, minimum = 1, nullable = false))]
+        pub image_tokens: Option<NonZeroU32>,
     }
 
     #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -1195,6 +1199,15 @@ mod schema {
         pub context: ContextChoice,
     }
 
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct ImageTokensAttachment {
+        pub model_id: ModelId,
+        #[cfg_attr(feature = "openapi", schema(value_type = u32, minimum = 1))]
+        pub tokens: NonZeroU32,
+    }
+
     /// A model on this computer (added via Magnitude or found in an external location).
     /// `drafter_pending`: its drafter choice is automatic and its automatic drafter isn't worked out
     /// yet, so it has no drafter for now rather than none. `drafter_withheld`: its drafter choice is
@@ -1349,6 +1362,8 @@ mod schema {
         pub drafters: Vec<DrafterAttachment>,
         #[serde(default)]
         pub contexts: Vec<ContextAttachment>,
+        #[serde(default)]
+        pub image_tokens: Vec<ImageTokensAttachment>,
     }
 
     /// Files not yet added: a Hugging Face repository at a commit, or a local directory.

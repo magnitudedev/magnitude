@@ -224,24 +224,26 @@ pub const fn max_image_cells(backend: BackendName) -> usize {
     }
 }
 
-/// The most merged cells one image of `definition` encodes in a load whose
-/// launches carry `launch_rows` rows and whose device encodes at most
-/// `device_cells` ([`max_image_cells`]): the declared resize's bound within
-/// `device_cells`. Prefill places an image's features across launches, unless
-/// its rows attend each other in the decoder: such an image is one launch.
-/// Zero without vision.
-pub fn image_cell_limit(
-    definition: &ModelDefinition,
-    launch_rows: usize,
-    device_cells: usize,
-) -> Result<usize, crate::PlanError> {
+/// The most merged cells one image of `definition` encodes on a device that
+/// encodes at most `device_cells` ([`max_image_cells`]): the declared resize's
+/// bound within `device_cells`. Zero without vision.
+pub fn image_cell_limit(definition: &ModelDefinition, device_cells: usize) -> Result<usize, crate::PlanError> {
     let Some(vision) = &definition.vision else {
         return Ok(0);
     };
     let declared = vision
         .max_cells()
         .map_err(|error| crate::PlanError::InvalidDefinition(error.to_string()))?;
-    let declared = usize::try_from(declared).unwrap_or(usize::MAX);
+    let limit = usize::try_from(declared).unwrap_or(usize::MAX).min(device_cells);
+    if limit == 0 {
+        return Err(crate::PlanError::InvalidDefinition(
+            "the model's images encode no cells".into(),
+        ));
+    }
+    Ok(limit)
+}
+
+pub fn image_launch_rows(definition: &ModelDefinition, image_cells: usize) -> usize {
     let bidirectional = definition.decoder.sublayers().any(|(_, sublayer)| {
         matches!(
             &sublayer.op,
@@ -249,18 +251,7 @@ pub fn image_cell_limit(
                 if attention.media_rows == magnitude_family_contracts::MediaRowAttention::Bidirectional
         )
     });
-    let limit = declared.min(device_cells);
-    let limit = if bidirectional {
-        limit.min(launch_rows)
-    } else {
-        limit
-    };
-    if limit == 0 {
-        return Err(crate::PlanError::InvalidDefinition(
-            "the model's images encode no cells".into(),
-        ));
-    }
-    Ok(limit)
+    if bidirectional { image_cells } else { 0 }
 }
 
 /// The submitter's in-flight depth: the one authority on how many copies of

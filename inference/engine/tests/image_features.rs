@@ -47,6 +47,7 @@ fn resolved() -> ResolvedEngineConfiguration {
             record_routes: false,
         },
         context_tokens: Some(4096),
+        image_cells: None,
         service: ServiceLimits {
             prefill: magnitude_scheduler::PrefillAllowance::Explicit(512),
             decode_tokens: 32,

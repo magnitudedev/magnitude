@@ -44,6 +44,7 @@ fn open_domain() -> Option<(Box<ExecutorDomain>, StateBindings, usize)> {
             record_routes: false,
         },
         context_tokens: Some(1024),
+        image_cells: None,
         service: ServiceLimits {
             prefill: magnitude_scheduler::PrefillAllowance::Explicit(64),
             decode_tokens: 16,

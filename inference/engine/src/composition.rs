@@ -24,6 +24,7 @@ use magnitude_executor::{
 };
 use magnitude_scheduler::ServiceLimits;
 use std::fmt;
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -38,6 +39,7 @@ pub struct EngineConfiguration {
     /// Host-selected serving context. The executor sizes all context-bound
     /// state to this limit. `None` serves the artifact's declared maximum.
     pub context_tokens: Option<usize>,
+    pub image_cells: Option<NonZeroUsize>,
     pub service: ServiceLimits,
     pub path: ExecutionPath,
     /// The device the numerical worker opens (selection rule §5.5). A host
@@ -73,7 +75,7 @@ impl EngineConfiguration {
         let host = HostArtifacts::interpret(
             package,
             self.context_tokens,
-            Some(self.service.launch_rows()),
+            Some(self.image_cells),
         )?;
         let definition = host.definition();
         definition.validate().map_err(|error| {
@@ -184,14 +186,10 @@ impl ReadyEngine {
                 worker: ready.modalities,
             });
         }
-        let host = image_cell_limit(
-            host.definition(),
-            ready.service.launch_rows(),
-            max_image_cells(ready.backend),
-        )
-        .map_err(|error| error.to_string())
-        .and_then(|cells| host.within_image_cells(cells))
-        .map_err(|reason| ReadinessMismatch::ImageCells { reason })?;
+        let host = image_cell_limit(host.definition(), max_image_cells(ready.backend))
+            .map_err(|error| error.to_string())
+            .and_then(|cells| host.within_image_cells(cells))
+            .map_err(|reason| ReadinessMismatch::ImageCells { reason })?;
         Ok(Self {
             host,
             client: connection.client,
