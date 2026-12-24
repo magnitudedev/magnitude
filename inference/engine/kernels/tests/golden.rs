@@ -29,6 +29,7 @@ use magnitude_ggml::Encoding;
 use seismic::dynamic::{Function, Module, Scalar, SignatureType, Tensor, TensorAccess, Value};
 use seismic::{BackendName, Device, Element, Layout, NativeSpecialization};
 use seismic_lang::checked::{CheckedModule, NativeImplementation};
+use seismic_lang::entry::ElementBindings;
 use seismic_lang::registry::{bf16_round, f16_bits};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
@@ -2847,7 +2848,20 @@ fn run_entry(
                 (name.as_str(), value)
             })
             .collect::<Vec<_>>();
-        let mut configs = configurations(native, &ctx.device, &statics, spec.id);
+        let elements = variant
+            .elements
+            .iter()
+            .map(|(n, e)| (n.to_string(), *e))
+            .collect::<BTreeMap<_, _>>();
+        let bindings = elements
+            .iter()
+            .fold(ElementBindings::new(), |bindings, (name, element)| {
+                bindings.bind(name, element.id())
+            });
+        let formed = native
+            .at_elements(&bindings)
+            .expect("the variant's elements form the implementation");
+        let mut configs = configurations(&formed, &ctx.device, &statics, spec.id);
         if !variant.every_configuration {
             configs.truncate(3);
         }
@@ -2858,11 +2872,6 @@ fn run_entry(
                 .take(range.end - range.start)
                 .collect();
         }
-        let elements = variant
-            .elements
-            .iter()
-            .map(|(n, e)| (n.to_string(), *e))
-            .collect::<BTreeMap<_, _>>();
         for config in &configs {
             let config_label = config
                 .iter()
