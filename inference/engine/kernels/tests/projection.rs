@@ -10890,6 +10890,8 @@ fn dense_projections_fused_static_rht_parity() {
                                 floats(&[0], &[]),
                                 floats(&[0], &[]),
                                 floats(&[0], &[]),
+                                floats(&[0], &[]),
+                                floats(&[0], &[]),
                                 ints(&[0, rht_mode], &[]),
                             ],
                         );

@@ -3573,14 +3573,12 @@ impl Repr {
                 (scale, None, scale, None, 1)
             }
         };
+        let coarse_trellis_scaled = coarse_trellis_code.map(|hi| recipe.multiply(scale, hi));
         let value = match bias {
             Some(bias) => recipe.multiply_add(scale, code_value, bias),
             None => recipe.multiply(scale, code_value),
         };
-        let coarse_value = match coarse_trellis_code {
-            Some(hi) => recipe.multiply(scale, hi),
-            None => value,
-        };
+        let coarse_value = coarse_trellis_scaled.unwrap_or(value);
         let output_temp = if output == DType::F32 {
             value
         } else {

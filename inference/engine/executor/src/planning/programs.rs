@@ -1320,7 +1320,11 @@ pub(super) fn derive_program_plan(
                                         }
                                 })
                                 .map(|weight| DraftShortlist::Separate(weight.resident))
-                                .or_else(|| in_place_elastic_shortlist(target, projection)),
+                                .or_else(|| {
+                                    (index == 0 && CausalHeadBlock::of(head, head_block).is_ok())
+                                        .then(|| in_place_elastic_shortlist(target, projection))
+                                        .flatten()
+                                }),
                             activation: active_element,
                         });
                     }

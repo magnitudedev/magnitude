@@ -910,7 +910,7 @@ impl<'h> HeadSplit<'h> {
         load: &'h ModelLoadPlan,
         geometry: &Decoder,
         head: CausalHeadBlock<'h>,
-        feed_forward: FeedForwardProgramSlot,
+        binding: HeadBinding,
         bank: Option<&CheckedBankEntries>,
     ) -> Result<Self, GraphError> {
         let hidden = geometry.hidden;
@@ -940,7 +940,7 @@ impl<'h> HeadSplit<'h> {
             }),
             None => LayerBank::<NativeGraphMetadata>::Held,
         };
-        let feed_forward = match feed_forward {
+        let feed_forward = match binding.feed_forward {
             FeedForwardProgramSlot::Dense(_) => {
                 let Some(crate::operators::FeedForward::Dense(dense)) =
                     paired.feed_forward.map(|sublayer| sublayer.op)
@@ -1013,18 +1013,7 @@ impl<'h> HeadSplit<'h> {
             feed_forward,
             plans,
             projection_input_basis,
-            shortlist: load
-                .weight_by_role(WeightRole {
-                    scope: WeightScope::HeadBlock(0),
-                    kind: WeightKind::DraftOutput,
-                })
-                .map(|weight| crate::DraftShortlist::Separate(weight.resident))
-                .or_else(|| match plans.selected() {
-                    readout::StoredHead::Packed { weight, .. } => {
-                        crate::DraftShortlist::in_place_elastic(geometry.vocabulary, weight)
-                    }
-                    _ => None,
-                }),
+            shortlist: binding.shortlist,
             weights: GraphWeights::of_draft(load, head_reads)?,
         })
     }
@@ -2525,7 +2514,7 @@ impl HeadFamilyComposition {
         GraphError,
     > {
         let entries = CheckedHeadEntries::new(binding, backend, load)?;
-        let split = HeadSplit::of(load, geometry, head, binding.feed_forward, entries.bank.as_ref())?;
+        let split = HeadSplit::of(load, geometry, head, binding, entries.bank.as_ref())?;
         let groups = partition_head_groups(classes, &split)?;
         crate::assessment::stage_timer::record_stage(|t| {
             t.native_head_groups += groups.len() as u64;
@@ -2605,7 +2594,7 @@ pub(crate) fn certify_head_family<L: Certified>(
     classes: &[HeadGraphClass],
 ) -> Result<(CheckedGraphResources, BTreeMap<HeadGraphClass, L>), GraphError> {
     let entries = CheckedHeadEntries::new(binding, backend, load)?;
-    let split = HeadSplit::of(load, geometry, head, binding.feed_forward, entries.bank.as_ref())?;
+    let split = HeadSplit::of(load, geometry, head, binding, entries.bank.as_ref())?;
     let groups = partition_head_groups(classes, &split)?;
     crate::assessment::stage_timer::record_stage(|t| t.native_head_groups += groups.len() as u64);
     let mut family = CheckedGraphFamilyResources::new();
@@ -2637,7 +2626,7 @@ pub(crate) fn verify_head_family_certificates(
 ) -> Result<(), GraphError> {
     let (_, layouts) = certify_head_family::<NativeGraphLayout>(backend, load, geometry, head, binding, classes)?;
     let checked = CheckedHeadEntries::new(binding, backend, load)?;
-    let split = HeadSplit::of(load, geometry, head, binding.feed_forward, checked.bank.as_ref())?;
+    let split = HeadSplit::of(load, geometry, head, binding, checked.bank.as_ref())?;
     for &class in classes {
         let (form, numbers) = split.class(class)?;
         let exact = head_graph_draft(
@@ -2708,7 +2697,7 @@ impl PreparedHeadGraphs {
             .map(|(slot, bank)| CheckedBankEntries::new(slot, bank, target_device.backend()))
             .transpose()
             .map_err(invalid)?;
-        let split = HeadSplit::of(load, geometry, head, binding.feed_forward, checked_bank.as_ref())
+        let split = HeadSplit::of(load, geometry, head, binding, checked_bank.as_ref())
             .map_err(|error| invalid(error.to_string()))?;
         let mut prepared = BTreeMap::new();
         for class in classes {
@@ -3931,7 +3920,7 @@ mod composition_tests {
             &load,
             &definition.decoder,
             head_block,
-            binding.feed_forward,
+            binding,
             checked.bank.as_ref(),
         )
         .unwrap();
@@ -4222,7 +4211,7 @@ mod composition_tests {
                 &load,
                 &definition.decoder,
                 head_block,
-                binding.feed_forward,
+                binding,
                 checked.bank.as_ref(),
             )
             .unwrap();
@@ -4331,7 +4320,7 @@ mod composition_tests {
             &load,
             &definition.decoder,
             head_block,
-            binding.feed_forward,
+            binding,
             checked.bank.as_ref(),
         )
         .unwrap();
@@ -4357,5 +4346,107 @@ mod composition_tests {
             &chained_classes,
         )
         .unwrap_or_else(|error| panic!("chained slot-tiling certificate failed: {error}"));
+    }
+
+    /// `HeadBinding` is the sole authority for a causal head's shortlist:
+    /// 1. When `unpadded_vocabulary < MIN_VOCABULARY <= vocabulary` (padded
+    ///    vocabulary crosses the shortlist threshold while active vocabulary
+    ///    does not), `HeadBinding.shortlist` and `HeadSplit.shortlist` agree on
+    ///    `None`.
+    /// 2. When `active_vocabulary() >= MIN_VOCABULARY` with an `el6` target
+    ///    output, only head block 0 activates `InPlaceElastic`, `HeadSplit`
+    ///    inherits it identically, and subsequent head blocks keep `None`.
+    #[test]
+    fn in_place_elastic_shortlist_agrees_between_head_binding_and_head_split() {
+        use magnitude_artifacts::gguf::Encoding;
+
+        let hidden = 256u64;
+        let padded_vocab = crate::shortlist::MIN_VOCABULARY;
+        let unpadded_vocab = padded_vocab / 2;
+
+        let build = |unpadded: Option<u64>, extra_head_block: bool| {
+            let mut definition = crate::planning::fixtures::with_mtp_head(
+                crate::planning::fixtures::fixture_definition_of(hidden),
+            );
+            definition.decoder.vocabulary = padded_vocab;
+            definition.decoder.entry.embedding.shape = vec![padded_vocab, hidden];
+            definition.decoder.exit.output.shape = vec![padded_vocab, hidden];
+            definition.decoder.exit.unpadded_vocabulary = unpadded;
+            if extra_head_block {
+                let head = definition.head.as_mut().unwrap();
+                let second = head.blocks[0].clone();
+                head.blocks.push(second);
+            }
+
+            let mut manifest = crate::planning::fixtures::fixture_manifest(&definition);
+            let mut offset = 0u64;
+            for tensor in &mut manifest.target.tensors {
+                if tensor.name == definition.decoder.exit.output.name {
+                    let elems: u64 = tensor.shape.iter().product();
+                    tensor.encoding = Encoding::Elastic6;
+                    tensor.nbytes = (elems / 256) * 197;
+                }
+                tensor.offset = offset;
+                offset += tensor.nbytes;
+            }
+            let backend = BackendName::Cpu;
+            let layout = crate::resident_layout(crate::ExecutionPath::Native, backend);
+            let method = crate::PlannedMethod::Mtp {
+                greedy_proposals: 2,
+                sampled_proposals: 2,
+                widths: crate::DraftWidths::Adaptive,
+            };
+            let load = ModelLoadPlan::derive(
+                &manifest,
+                &definition,
+                crate::ComponentSelection { head: true, vision: false },
+                layout,
+                method,
+                crate::planning::fixtures::LIMITS,
+            )
+            .unwrap();
+            let plan = load
+                .program_plan(&definition, magnitude_state::KvCodec::Dense)
+                .unwrap();
+            let head = definition.head.clone().unwrap();
+            let head_block = CausalHeadBlock::of(&head, &head.blocks[0]).unwrap();
+            let head_plan = plan.head().unwrap();
+            let binding0 = head_plan.blocks()[0];
+            let checked = CheckedHeadEntries::new(binding0, backend, &load).unwrap();
+            let split = HeadSplit::of(
+                &load,
+                &definition.decoder,
+                head_block,
+                binding0,
+                checked.bank.as_ref(),
+            )
+            .unwrap();
+            (
+                head_plan.blocks().iter().map(|b| b.shortlist).collect::<Vec<_>>(),
+                split.shortlist,
+            )
+        };
+
+        // Case 1: unpadded (2048) < MIN_VOCABULARY (4096) <= padded (4096).
+        let (bindings_unpadded, split_unpadded) = build(Some(unpadded_vocab), false);
+        assert_eq!(bindings_unpadded, vec![None]);
+        assert_eq!(split_unpadded, None);
+
+        // Case 2: active vocabulary == 4096 with 2 causal head blocks.
+        let (bindings_full, split_full) = build(None, true);
+        assert_eq!(bindings_full.len(), 2);
+        assert!(
+            matches!(bindings_full[0], Some(crate::DraftShortlist::InPlaceElastic(_))),
+            "head block 0 must activate InPlaceElastic, got {:?}",
+            bindings_full[0]
+        );
+        assert_eq!(
+            split_full, bindings_full[0],
+            "HeadSplit must inherit HeadBinding.shortlist identically"
+        );
+        assert_eq!(
+            bindings_full[1], None,
+            "head blocks after index 0 must not attach an in-place shortlist"
+        );
     }
 }

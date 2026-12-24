@@ -956,7 +956,14 @@ fn cuda_indexed_readout_logits_are_the_full_readout_logits() {
                 .with_param("OPERAND", 0)
                 .with_param("KSPLIT", 4)
                 .with_param("GATHER_KSPLIT", 4)
-                .with_launch_param(4, "ROTATE", 2),
+                .with_launch_param(
+                    common::backend_launch::<readout_project_rows::Entry>(
+                        BackendName::Cuda,
+                        "gemm",
+                    ),
+                    "ROTATE",
+                    2,
+                ),
         )
         .unwrap()
     };

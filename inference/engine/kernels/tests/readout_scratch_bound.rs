@@ -88,6 +88,7 @@ fn wide_vocab_readout_prunes_dead_split_k_scratch_across_gpu_backends() {
         ("PT", 1),
         ("NM", 2560),
         ("WS", 0),
+        ("RHT", 0),
     ];
 
     // Any `SPLIT >= 2` adds at least `2 * 480 * 248_320 * 4 = 953_548_800` B
@@ -162,6 +163,7 @@ fn narrow_under_occupied_single_projections_retain_split_k() {
         ("W", 1024),
         ("OS", 0),
         ("OB", 0),
+        ("RHT", 0),
     ];
     for (backend, units) in [
         (BackendName::Vulkan, 80),

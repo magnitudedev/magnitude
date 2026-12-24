@@ -32,27 +32,51 @@ fn device() -> Option<Device> {
     seismic_native_tests::devices(&[BackendName::Metal, BackendName::Cuda]).into_iter().next()
 }
 
+/// Apply `name = value` to `E`'s native implementation on `backend`: entry-wide
+/// when the entry declares `name` at entry scope, otherwise on every launch of
+/// `E` that declares `name`.
+fn with_declared_param<E: seismic::Entry>(
+    mut spec: NativeSpecialization,
+    backend: BackendName,
+    name: &str,
+    value: u64,
+) -> NativeSpecialization {
+    let native = seismic::generated::native_implementation_for_backend::<E>(backend)
+        .expect("the kernel bundle decodes")
+        .unwrap_or_else(|| panic!("`{}` has a {backend:?} implementation", E::NAME));
+    if native.params.iter().any(|parameter| parameter.name == name) {
+        return spec.with_param(name, value);
+    }
+    for (ordinal, launch) in native.launches.iter().enumerate() {
+        if launch.params.iter().any(|parameter| parameter.name == name) {
+            spec = spec.with_launch_param(ordinal, name, value);
+        }
+    }
+    spec
+}
+
 /// A top level's or full pass's specialization with the scan parameters.
-/// CUDA: the `planes` form's, after the stage launch. Metal: the GEMV's tile
-/// mapping (entry-wide, every GEMV row count's), and on the full pass, whose
-/// rows past VERIFY_ROWS the batched GEMV and the GEMM serve, theirs (the top
-/// level serves only GEMV rows).
-fn scan_spec<E: seismic::Entry>(
-    device: &Device,
+/// CUDA: the `planes` form's, resolved by launch name. Metal: `LANES`
+/// entry-wide, `SIMDGROUPS` / `ROWS` placed at whichever scope (entry-wide or
+/// GEMV launches) `E` declares them, and on the full pass, whose rows past
+/// VERIFY_ROWS the batched GEMV and the GEMM serve, theirs (the top level
+/// serves only GEMV rows).
+fn scan_spec_for<E: seismic::Entry>(
+    backend: BackendName,
     head: &Head,
     planes: bool,
     scan: u64,
     rows: u64,
 ) -> NativeSpecialization {
     let spec = formed_statics(head);
-    if device.backend() != BackendName::Metal {
-        spec.with_launch_param(1, width_param(device), scan)
-            .with_launch_param(1, "ROWS", rows)
+    if backend != BackendName::Metal {
+        let launch = common::backend_launch::<E>(backend, "planes");
+        spec.with_launch_param(launch, width_param_for(backend), scan)
+            .with_launch_param(launch, "ROWS", rows)
     } else {
-        let spec = spec
-            .with_param(width_param(device), scan)
-            .with_param("ROWS", rows)
-            .with_param("LANES", 32);
+        let spec = spec.with_param("LANES", 32);
+        let spec = with_declared_param::<E>(spec, backend, width_param_for(backend), scan);
+        let spec = with_declared_param::<E>(spec, backend, "ROWS", rows);
         if planes {
             let (batch, gemm) = (common::metal_launch::<E>("batch"), common::metal_launch::<E>("gemm"));
             spec.with_launch_param(batch, "BATCH_SIMDGROUPS", scan)
@@ -65,13 +89,27 @@ fn scan_spec<E: seismic::Entry>(
     }
 }
 
+fn scan_spec<E: seismic::Entry>(
+    device: &Device,
+    head: &Head,
+    planes: bool,
+    scan: u64,
+    rows: u64,
+) -> NativeSpecialization {
+    scan_spec_for::<E>(device.backend(), head, planes, scan, rows)
+}
+
 /// The threadgroup-size parameter of the scan and gather launches.
-fn width_param(device: &Device) -> &'static str {
-    if device.backend() == BackendName::Metal {
+fn width_param_for(backend: BackendName) -> &'static str {
+    if backend == BackendName::Metal {
         "SIMDGROUPS"
     } else {
         "WARPS"
     }
+}
+
+fn width_param(device: &Device) -> &'static str {
+    width_param_for(device.backend())
 }
 
 fn f16_value(bits: u16) -> f32 {
@@ -1233,14 +1271,23 @@ fn prepared_full_and_indexed_share_projection_and_mask_invalid_ids() {
             .with_static("RHT", 0)
             .with_static("COARSE", 0);
         let spec = match device.backend() {
-            BackendName::Metal => spec
-                .with_launch_param(0, "SIMDGROUPS", 4)
-                .with_launch_param(0, "ROWS", 1)
-                .with_param("LANES", 32),
+            BackendName::Metal => {
+                let gemv = common::metal_launch::<magnitude_kernels::readout_project_rows::Entry>("gemv");
+                spec.with_launch_param(gemv, "SIMDGROUPS", 4)
+                    .with_launch_param(gemv, "ROWS", 1)
+                    .with_param("LANES", 32)
+            }
             BackendName::Cuda => spec
                 .with_param("OPERAND", 0)
                 .with_param("KSPLIT", 4)
-                .with_launch_param(4, "ROTATE", 2),
+                .with_launch_param(
+                    common::backend_launch::<magnitude_kernels::readout_project_rows::Entry>(
+                        BackendName::Cuda,
+                        "gemm",
+                    ),
+                    "ROTATE",
+                    2,
+                ),
             _ => spec,
         };
         let kernel = declared::prepared(
@@ -1585,7 +1632,7 @@ fn readout_top_rows_coherent_bounds_across_threadgroups() {
 /// 2. `COARSE = 1` logits on `el6`/`el8` match exact `COARSE = 0` logits on an
 ///    `el4p2`/`el4p4` weight carrying the identical Chunk-0 `BlockScale` +
 ///    `TrellisInit` + `Words`, across both `RHT = 0` and `RHT = 1`, across GEMV
-///    (`O = 1`) and batched/GEMM (`O = 4, 16`), and across both CPU F32 (`INT8 = 0`)
+///    (`O = 1`) and batched/GEMM (`O = 4, 16, 32`), and across both CPU F32 (`INT8 = 0`)
 ///    and default CPU quantized (`INT8` default) paths.
 #[test]
 fn el6_coarse_readout_matches_chunk0_and_ignores_residual_plane() {
@@ -1732,7 +1779,7 @@ fn el6_coarse_readout_matches_chunk0_and_ignores_residual_plane() {
                     let coarse_off = tensor(device, Element::i32(), &[0, 0], Vec::new());
                     let coarse_on = tensor(device, Element::i32(), &[0, 1], Vec::new());
 
-                    for rows in [1usize, 4, 16] {
+                    for rows in [1usize, 4, 16, 32] {
                         let feats: Vec<f32> = (0..rows * D)
                             .map(|i| bf16_round((((i * 29 + 11) % 97) as f32 - 48.0) / 48.0))
                             .collect();
@@ -1808,4 +1855,62 @@ fn el6_coarse_readout_matches_chunk0_and_ignores_residual_plane() {
             }
         }
     }
+}
+
+/// Validates that `scan_spec_for` (Metal & CUDA) and `readout_project_rows`
+/// launch parameter lookups bind only parameters actually declared at those
+/// scopes in the compiled kernel bundle (runs on any host, no GPU required).
+#[test]
+fn readout_fixture_specializations_match_declared_parameters() {
+    let head = Head::new(64, 64, 1);
+    let check_spec = |backend: BackendName, native: &seismic::NativeImplementation, spec: &NativeSpecialization| {
+        for name in spec.params().keys() {
+            assert!(
+                native.params.iter().any(|p| p.name == *name),
+                "{:?} on {backend:?} declares no entry-wide param `{name}`",
+                native.entry
+            );
+        }
+        for (launch, name) in spec.launch_params().keys() {
+            assert!(
+                native
+                    .launches
+                    .get(*launch)
+                    .is_some_and(|l| l.params.iter().any(|p| p.name == *name)),
+                "{:?} on {backend:?} declares no param `{name}` on launch {launch}",
+                native.entry
+            );
+        }
+    };
+
+    for backend in [BackendName::Metal, BackendName::Cuda] {
+        let top_native = seismic::generated::native_implementation_for_backend::<readout_top_rows::Entry>(backend)
+            .unwrap()
+            .unwrap();
+        let top_spec = scan_spec_for::<readout_top_rows::Entry>(backend, &head, false, 4, 1);
+        check_spec(backend, &top_native, &top_spec);
+
+        let planes_native = seismic::generated::native_implementation_for_backend::<readout_planes_rows::Entry>(backend)
+            .unwrap()
+            .unwrap();
+        let planes_spec = scan_spec_for::<readout_planes_rows::Entry>(backend, &head, true, 4, 2);
+        check_spec(backend, &planes_native, &planes_spec);
+    }
+
+    let cuda_proj = seismic::generated::native_implementation_for_backend::<
+        magnitude_kernels::readout_project_rows::Entry,
+    >(BackendName::Cuda)
+    .unwrap()
+    .unwrap();
+    let cuda_gemm = common::backend_launch::<magnitude_kernels::readout_project_rows::Entry>(
+        BackendName::Cuda,
+        "gemm",
+    );
+    assert!(
+        cuda_proj.launches[cuda_gemm]
+            .params
+            .iter()
+            .any(|p| p.name == "ROTATE"),
+        "readout_project_rows CUDA gemm launch {cuda_gemm} must declare ROTATE"
+    );
 }

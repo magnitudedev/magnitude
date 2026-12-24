@@ -2105,7 +2105,9 @@ mod tests {
     fn a_sited_layers_cpu_site_is_admitted_against_the_reference() {
         // Its admission sizes a pool from the CPUs the process may run on.
         let _placement = crate::test_support::process_placement();
-        let standard = ResolvedNumericalProfile::standard().requirement_of(Some(DType::BF16));
+        let resident = bank(false, Down::Q8).record.up.resident;
+        let standard = ResolvedNumericalProfile::standard()
+            .requirement_with_weights(Some(DType::BF16), [resident]);
         assert!(general_up_only_bank(&metal(), Some(&standard)));
         let exact = seismic::NumericalRequirement::FidelityMargin {
             margin_bits: 12.0,
