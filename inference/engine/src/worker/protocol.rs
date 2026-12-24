@@ -282,7 +282,9 @@ pub enum WorkerMessage {
     },
     /// A `Load` asked to report tuning units without a stored record met
     /// one and placed nothing; the worker exits after this message.
-    Unprepared,
+    Unprepared {
+        planned_prefill_rows: Option<usize>,
+    },
     LoadFailed {
         error: LoadError,
     },

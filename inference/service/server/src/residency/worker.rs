@@ -304,8 +304,8 @@ impl SpawnedWorker {
                     .unwrap_or_else(|_| unreachable!("a worker connects once"));
                 Ok(LoadAttempt::Loaded(Box::new((self.worker, *connection))))
             }
-            Ok(LoadAttempt::Unprepared) => match self.worker.retire_reported() {
-                Ok(_) => Ok(LoadAttempt::Unprepared),
+            Ok(LoadAttempt::Unprepared { planned_prefill_rows }) => match self.worker.retire_reported() {
+                Ok(_) => Ok(LoadAttempt::Unprepared { planned_prefill_rows }),
                 Err(error) => Err((
                     self.worker,
                     LoadError::WorkerLost {
