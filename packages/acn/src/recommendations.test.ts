@@ -186,6 +186,31 @@ describe("recommendations", () => {
     expect(dense?.chosen).toEqual(Option.some(hf("dense:gguf:q4")))
   })
 
+  it("recognizes EQ2 (and TQ2) as 2-bit when ranking recommendation rungs", () => {
+    // Tier 2 (EQ2) beats smaller tier 3 (EQ1) and larger tier 3 (EQ4) when all meet target speed.
+    const { models: [elastic] } = project([
+      rung({ id: "elastic:gguf:eq1", storageBytes: 8 * GB, tokensPerSecond: 60, quantName: "EQ1-RHT256", quantRepository: "magnitudedev/Elastic-GGUF" }),
+      rung({ id: "elastic:gguf:eq2", storageBytes: 14 * GB, tokensPerSecond: 45, quantName: "EQ2-RHT256", quantRepository: "magnitudedev/Elastic-GGUF" }),
+      rung({ id: "elastic:gguf:eq4", storageBytes: 24 * GB, tokensPerSecond: 30, quantName: "EQ4-RHT256", quantRepository: "magnitudedev/Elastic-GGUF" }),
+    ])
+    expect(elastic?.chosen).toEqual(Option.some(hf("elastic:gguf:eq2")))
+
+    // Tier 0 (GSQ-RCO 2-bit) beats tier 1 (NVFP4).
+    const { models: [gsqElastic] } = project([
+      rung({ id: "gsq:gguf:nvfp4", storageBytes: 40 * GB, tokensPerSecond: 30, quantName: "NVFP4", quantRepository: "magnitudedev/Model-GGUF" }),
+      rung({ id: "gsq:gguf:eq2", storageBytes: 20 * GB, tokensPerSecond: 40, quantName: "RHT256-EQ2", quantRepository: "ISTA-DASLab/Model-GSQ-RCO-GGUF" }),
+    ])
+    expect(gsqElastic?.chosen).toEqual(Option.some(hf("gsq:gguf:eq2")))
+
+    // Tier 2 (TQ2_0) beats smaller tier 3 (TQ1_0).
+    const { models: [ternary] } = project([
+      rung({ id: "tq:gguf:tq1", storageBytes: 10 * GB, tokensPerSecond: 50, quantName: "TQ1_0", quantRepository: "unsloth/Model-GGUF" }),
+      rung({ id: "tq:gguf:tq2", storageBytes: 14 * GB, tokensPerSecond: 40, quantName: "TQ2_0", quantRepository: "unsloth/Model-GGUF" }),
+      rung({ id: "tq:gguf:q4", storageBytes: 24 * GB, tokensPerSecond: 30, quantName: "Q4_K_M", quantRepository: "unsloth/Model-GGUF" }),
+    ])
+    expect(ternary?.chosen).toEqual(Option.some(hf("tq:gguf:tq2")))
+  })
+
   it("skips a rung without room on disk unless it is already downloaded", () => {
     const ladder = (installed: boolean) => [
       rung({ id: "big:gguf:iq2", storageBytes: 10 * GB, tokensPerSecond: 40 }),

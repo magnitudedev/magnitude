@@ -681,12 +681,12 @@ pub fn split_set(path: &str) -> Vec<String> {
         .collect()
 }
 
-/// The bit width a quantization label names: 4 for `UD-Q4_K_XL` or `IQ4_XS`, 16 for `BF16`.
+/// The bit width a quantization label names: 4 for `UD-Q4_K_XL`, `IQ4_XS` or `EQ4`, 16 for `BF16`.
 fn label_bits(label: &str) -> Option<u32> {
     let label = label.to_ascii_uppercase();
     let label = label.strip_prefix("UD-").unwrap_or(&label);
     let digits = |rest: &str| rest.chars().take_while(char::is_ascii_digit).collect::<String>().parse().ok();
-    ["IQ", "TQ", "Q"]
+    ["IQ", "TQ", "EQ", "Q"]
         .iter()
         .find_map(|prefix| label.strip_prefix(prefix).and_then(digits))
         .or_else(|| ["BF", "FP", "F", "MXFP", "NVFP"].iter().find_map(|prefix| label.strip_prefix(prefix).and_then(digits)))
@@ -762,11 +762,12 @@ fn is_quantization_token(token: &str) -> bool {
     let rest = token
         .strip_prefix("IQ")
         .or_else(|| token.strip_prefix("TQ"))
+        .or_else(|| token.strip_prefix("EQ"))
         .or_else(|| token.strip_prefix('Q'));
     let Some(rest) = rest else {
         return false;
     };
-    // One digit of bits: `Q4_0`, `IQ2_XXS`; `q40` is no quantization name.
+    // One digit of bits: `Q4_0`, `IQ2_XXS`, `EQ4`; `q40` is no quantization name.
     let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
     digits == 1
         && rest[digits..]
@@ -1498,6 +1499,70 @@ mod tests {
             model_presentation(Path::new("renamed-q8.gguf"), None, None, &[], None).1,
             Some("Q8".to_owned()),
             "without a header type, the name's"
+        );
+    }
+
+    #[test]
+    fn elastic_filenames_extract_version_labels_bit_widths_and_strip_from_display_names() {
+        for (label, bits) in [
+            ("EQ1", 1),
+            ("EQ2", 2),
+            ("EQ3", 3),
+            ("EQ4", 4),
+            ("EQ6", 6),
+            ("EQ8", 8),
+            ("UD-EQ4", 4),
+            ("EQ2_RHT256", 2),
+        ] {
+            assert_eq!(label_bits(label), Some(bits), "{label}");
+        }
+        assert!(is_quantization_token("EQ4"));
+        assert!(is_quantization_token("EQ2_RHT256"));
+        assert!(!is_quantization_token("EQ40"));
+        assert!(!is_quantization_token("RHT256"));
+        assert!(!is_quantization_token("REQ4"));
+
+        assert_eq!(
+            version_label(Path::new("Qwen3-8B-EQ4.gguf"), Some("EQ4")),
+            "EQ4"
+        );
+        assert_eq!(
+            version_label(Path::new("Qwen3-8B-EQ4.gguf"), None),
+            "EQ4"
+        );
+        assert_eq!(
+            version_label(Path::new("Model-EQ2_RHT256.gguf"), Some("EQ2")),
+            "EQ2_RHT256"
+        );
+        assert_eq!(
+            version_label(Path::new("Qwen4-35B-A3B-EQ6.gguf"), Some("EQ6")),
+            "EQ6"
+        );
+        assert_eq!(
+            version_label(Path::new("Qwen4-35B-A3B-UD-EQ4.gguf"), Some("EQ4")),
+            "UD-EQ4"
+        );
+        assert_eq!(
+            version_label(Path::new("renamed-EQ4.gguf"), Some("EQ8")),
+            "EQ8",
+            "mismatched filename bit width yields to header quantization"
+        );
+
+        assert_eq!(
+            model_presentation(Path::new("Qwen3-8B-EQ4.gguf"), None, None, &[], Some("EQ4")),
+            ("Qwen3 8B".to_owned(), Some("EQ4".to_owned()))
+        );
+        assert_eq!(
+            model_presentation(Path::new("Model-EQ2_RHT256.gguf"), None, None, &[], Some("EQ2")),
+            ("Model".to_owned(), Some("EQ2_RHT256".to_owned()))
+        );
+        assert_eq!(
+            model_presentation(Path::new("Qwen4-35B-A3B-EQ6.gguf"), None, None, &[], Some("EQ6")),
+            ("Qwen4 35B A3B".to_owned(), Some("EQ6".to_owned()))
+        );
+        assert_eq!(
+            model_presentation(Path::new("Qwen4-35B-A3B-UD-EQ4.gguf"), None, None, &[], Some("EQ4")),
+            ("Qwen4 35B A3B".to_owned(), Some("UD-EQ4".to_owned()))
         );
     }
 
