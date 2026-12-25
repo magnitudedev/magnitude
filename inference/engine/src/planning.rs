@@ -176,13 +176,28 @@ fn widens_prefill_alone(
         && whole_bank(promoted) == whole_bank(base)
 }
 
+fn serves_beside_whole_bank<C: HeldCharge>(
+    whole: &ChargedDraft<C>,
+    budget: &MemoryBudget,
+) -> Result<bool, ExecutionPlanningError> {
+    let Some(bank) = whole.draft().load().expert_bank() else {
+        return Ok(true);
+    };
+    let fit = budget
+        .for_elastic_bank()
+        .fit_whole_resident(whole.draft(), whole.charge(), bank.places)
+        .map_err(ExecutionPlanningError::Plan)?;
+    Ok(fit.short.is_none())
+}
+
 /// Promote a whole-resident load's `max_launch_rows` and `max_prefill_rows` on
 /// CUDA and Metal to the largest of [`PROMOTED_PREFILL_ROWS`] that
-/// [`widens_prefill_alone`], keeping the auto 512-row plan if none does.
+/// [`widens_prefill_alone`] and [`serves_beside_whole_bank`], keeping the auto
+/// 512-row plan if none does.
 ///
-/// No headroom is kept for the wider workspace: `prefill_arena` is elastic,
-/// and each prefill launches the widest row class that fits beside saved
-/// prompts and a resident bank (`ExecutorDomain::fitting_prefill_rows`).
+/// No further headroom is kept for the wider workspace: `prefill_arena` is
+/// elastic, and each prefill launches the widest row class that fits beside
+/// saved prompts and a resident bank (`ExecutorDomain::fitting_prefill_rows`).
 fn promote_whole_prefill<C: HeldCharge>(
     manifest: &ExecutionManifest,
     selected: &SelectedDevice,
@@ -213,6 +228,7 @@ fn promote_whole_prefill<C: HeldCharge>(
             budget,
         ) {
             if widens_prefill_alone(whole.draft(), promoted_whole.draft(), rows)
+                && serves_beside_whole_bank(&promoted_whole, budget)?
                 && check_recording(&promoted_whole).is_ok()
             {
                 return Ok(promoted_whole);
@@ -3368,66 +3384,76 @@ mod tests {
             platform::{DeviceRequest, ReleaseRate},
         };
         let cache = tempfile::tempdir().unwrap();
-        let definition = magnitude_executor::fixtures::tiny_definition();
-        let model = crate::options::ModelPolicy::default().resolve(&definition).unwrap();
-        let package = magnitude_executor::fixtures::tiny_manifest(&definition);
+        let dense = magnitude_executor::fixtures::tiny_definition();
+        let mut routed = magnitude_executor::fixtures::qwen4exp_fixture_definition_of(1, 128);
+        routed.decoder.context_limit = 4096;
+        let models = [
+            (magnitude_executor::fixtures::tiny_manifest(&dense), dense, 0),
+            (magnitude_executor::fixtures::streamed_experts_manifest(&routed), routed, 1 << 30),
+        ];
         let catalog = Devices::discover(&[]).unwrap();
-        let Some((manifest, selected)) = [seismic::BackendName::Cuda, seismic::BackendName::Metal]
-            .into_iter()
-            .find_map(|backend| {
-                let candidate = ExecutionManifest::new(
-                    package.clone(),
-                    definition.clone(),
-                    model.clone(),
-                    crate::options::standard_service_limits(),
-                    ExecutionPath::Native,
-                    DeviceRequest::Backend(backend),
-                    Some(cache.path().to_owned()),
-                    Some(cache.path().to_owned()),
-                    ReleaseRate::of_machine(None),
+        for (package, definition, bank_reserve) in models {
+            let model = crate::options::ModelPolicy::default().resolve(&definition).unwrap();
+            let Some((manifest, selected)) = [seismic::BackendName::Cuda, seismic::BackendName::Metal]
+                .into_iter()
+                .find_map(|backend| {
+                    let candidate = ExecutionManifest::new(
+                        package.clone(),
+                        definition.clone(),
+                        model.clone(),
+                        crate::options::standard_service_limits(),
+                        ExecutionPath::Native,
+                        DeviceRequest::Backend(backend),
+                        Some(cache.path().to_owned()),
+                        Some(cache.path().to_owned()),
+                        ReleaseRate::of_machine(None),
+                    )
+                    .ok()?;
+                    let selected = select_load_device(&catalog, &candidate).ok()?;
+                    Some((candidate, selected))
+                })
+            else {
+                return;
+            };
+            let measurements = Measurements::Unavailable { reason: "a test measures nothing".into() };
+            let planned = |prefill, budget: &MemoryBudget| {
+                let mut manifest = manifest.clone();
+                manifest.service.prefill = prefill;
+                let resident = plan_resident(&manifest, &selected).unwrap();
+                let (whole, form) = plan_banked_with_measurements::<AssessmentMemoryCharge>(
+                    &manifest, &selected, resident, Some(PlanForm::Whole), budget, &measurements,
                 )
-                .ok()?;
-                let selected = select_load_device(&catalog, &candidate).ok()?;
-                Some((candidate, selected))
-            })
-        else {
-            return;
-        };
-        let measurements = Measurements::Unavailable { reason: "a test measures nothing".into() };
-        let planned = |prefill, budget: &MemoryBudget| {
-            let mut manifest = manifest.clone();
-            manifest.service.prefill = prefill;
-            let resident = plan_resident(&manifest, &selected).unwrap();
-            let (whole, form) = plan_banked_with_measurements::<AssessmentMemoryCharge>(
-                &manifest, &selected, resident, Some(PlanForm::Whole), budget, &measurements,
-            )
-            .unwrap();
-            assert_eq!(form, PlanForm::Whole);
-            whole
-        };
-        let required = |rows| {
-            let whole = planned(
-                PrefillAllowance::Explicit(rows),
-                &MemoryBudget::fixed(16 << 30, None),
-            );
-            let device = whole.draft().device();
-            whole
-                .charge()
-                .resident_store_demands(device.topology(), device.executor(), true)
-                .unwrap()
-                .allocation_bytes()
-        };
-        let promoted = |bytes| {
-            planned(PrefillAllowance::Auto, &MemoryBudget::fixed(bytes, None))
-                .draft()
-                .policy()
-                .limits()
-                .max_prefill_rows
-        };
-        assert_eq!(promoted(required(512)), 512);
-        for (rows, narrower) in [(1024, 512), (2048, 1024), (4096, 2048)] {
-            assert_eq!(promoted(required(rows)), rows);
-            assert_eq!(promoted(required(rows) - 1), narrower);
+                .unwrap();
+                assert_eq!(form, PlanForm::Whole);
+                assert_eq!(whole.draft().load().expert_bank().is_some(), bank_reserve > 0);
+                whole
+            };
+            let required = |rows| {
+                let whole = planned(
+                    PrefillAllowance::Explicit(rows),
+                    &MemoryBudget::fixed(16 << 30, None),
+                );
+                let device = whole.draft().device();
+                whole
+                    .charge()
+                    .resident_store_demands(device.topology(), device.executor(), true)
+                    .unwrap()
+                    .allocation_bytes()
+            };
+            let promoted = |bytes: u64| {
+                let budget = MemoryBudget::fixed(bytes + bank_reserve, None)
+                    .with_bank_device_available(bytes);
+                planned(PrefillAllowance::Auto, &budget)
+                    .draft()
+                    .policy()
+                    .limits()
+                    .max_prefill_rows
+            };
+            assert_eq!(promoted(required(512)), 512);
+            for (rows, narrower) in [(1024, 512), (2048, 1024), (4096, 2048)] {
+                assert_eq!(promoted(required(rows)), rows);
+                assert_eq!(promoted(required(rows) - 1), narrower);
+            }
         }
     }
 

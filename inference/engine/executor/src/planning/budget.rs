@@ -345,7 +345,6 @@ impl MemoryBudget {
     }
 
     /// Override the elastic-bank device ceiling for unit tests.
-    #[cfg(test)]
     pub fn with_bank_device_available(mut self, bytes: u64) -> Self {
         self.bank_device_available = Some(bytes);
         self
