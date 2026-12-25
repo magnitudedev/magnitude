@@ -2411,9 +2411,69 @@ fn fit_bank_slots_at_paths(
     let holds = |fit: &crate::AssessmentFit| matches!(fit.verdict, AssessmentFitVerdict::Fits);
     let floor = bank_plan.floor_with_paths(paths);
     if floor > ceiling_slots {
-        return Err(AssessmentError::Plan(format!(
-            "priced bank floor ({floor}) exceeds ceiling ({ceiling_slots})"
-        )));
+        // Priced path records pushed the mandatory floor past `ceiling_slots`:
+        // report a clean `DoesNotFit` shortfall instead of aborting assessment
+        // with a hard `Plan` error, so windowed / relaxed rungs can still run.
+        let device_store = budget
+            .device
+            .store
+            .unwrap_or_else(|| topology.host_ram().id());
+        if floor <= bank_plan.max_slots() {
+            let floor_charge = structure.charge_at_slots_places_and_paths(
+                context_bounds,
+                state_bytes,
+                bank_plan,
+                floor,
+                tier_places,
+                paths,
+                pricing,
+                budget,
+            )?;
+            let floor_fit = budget.fit(topology, executor, &floor_charge)?;
+            if !holds(&floor_fit) {
+                return Ok(Err(floor_fit));
+            }
+            let floor_bytes = bank_plan
+                .resident_charge(floor)
+                .map_err(AssessmentError::Memory)?;
+            let ceiling_bytes = bank_plan
+                .resident_charge(ceiling_slots)
+                .map_err(AssessmentError::Memory)?;
+            let deficit_bytes = NonZeroU64::new(floor_bytes.saturating_sub(ceiling_bytes).max(1))
+                .expect("non-zero deficit");
+            return Ok(Err(crate::AssessmentFit {
+                verdict: AssessmentFitVerdict::DoesNotFit {
+                    limiting: device_store,
+                    deficit_bytes,
+                },
+                domains: floor_fit.domains,
+            }));
+        }
+        let ceiling_charge = structure.charge_at_slots_places_and_paths(
+            context_bounds,
+            state_bytes,
+            bank_plan,
+            ceiling_slots,
+            tier_places,
+            bank_plan.paths,
+            pricing,
+            budget,
+        )?;
+        let ceiling_fit = budget.fit(topology, executor, &ceiling_charge)?;
+        let slot_bytes = bank_plan
+            .slot_bytes()
+            .map_err(AssessmentError::Memory)?;
+        let extra_bytes = (floor - ceiling_slots)
+            .saturating_mul(slot_bytes)
+            .max(1);
+        let deficit_bytes = NonZeroU64::new(extra_bytes).expect("non-zero deficit");
+        return Ok(Err(crate::AssessmentFit {
+            verdict: AssessmentFitVerdict::DoesNotFit {
+                limiting: device_store,
+                deficit_bytes,
+            },
+            domains: ceiling_fit.domains,
+        }));
     }
     let floor_charge = structure.charge_at_slots_places_and_paths(
         context_bounds,
@@ -4919,6 +4979,92 @@ pub(crate) mod tests {
                     .prefill_arena
                     .at(crate::planning::PassLaunches::FLOOR),
             "262K prefill arena must reflect larger pooled-indexer workspace than 32K"
+        );
+    }
+
+    #[test]
+    fn fit_bank_slots_at_paths_returns_does_not_fit_when_priced_floor_exceeds_ceiling() {
+        use crate::planning::fixtures::RoutedShape;
+        use crate::platform::GraphPricing;
+        const GIB: u64 = 1 << 30;
+
+        let topology = seismic::fixtures::topology(&seismic::fixtures::rtx3090_granting(
+            seismic::BackendName::Cuda,
+            12 * GIB,
+        ));
+        let info = topology
+            .executors()
+            .iter()
+            .find(|executor| executor.backend() == seismic::BackendName::Cuda)
+            .unwrap()
+            .clone();
+        let status = Status {
+            sample: seismic::Sample {
+                taken: std::time::SystemTime::now(),
+                host: crate::memory::ledger::tests::host_sample(u64::MAX, 64 * GIB),
+                volumes: Vec::new(),
+                executors: topology.executors().iter().map(|executor| executor.id()).collect(),
+                grants: Vec::new(),
+                memory_limits: seismic::MemoryLimits::default(),
+            },
+            runtime: Default::default(),
+        };
+        let release = ReleaseRate::of_machine(None);
+        let device = crate::platform::selected(
+            &topology,
+            &status,
+            &release,
+            info.clone(),
+            GraphPricing::Measured(seismic::GraphCost::None),
+        );
+        let shape = RoutedShape {
+            layers: 4,
+            experts: 16,
+            selected: 4,
+            hidden: 1024,
+            intermediate: 512,
+        };
+        let prepared = prepare_routed_moe(&device, shape, 4096);
+        let bank_form = prepared.forms.bank().expect("banked MoE fixture");
+        let bank_plan = bank_form.form.draft.load().expert_bank().unwrap();
+        let budget = crate::planning::MemoryBudget::stable(&topology, &info, &status).unwrap();
+        let state_bytes = bank_form.form.structure.state_bytes_at_context(4096).unwrap();
+        let bounds = bank_form
+            .form
+            .structure
+            .context_bounds(prepared.definition(), &bank_form.form.draft, 4096)
+            .unwrap();
+        let priced_paths = crate::planning::BankPaths::Priced {
+            line: magnitude_cost_model::ReadLine::new(0.0, 1.0 / 5.0e9).unwrap(),
+            records: magnitude_cost_model::PathRecords {
+                ahead: 4,
+                reserve: 4,
+            },
+        };
+        let priced_floor = bank_plan.floor_with_paths(priced_paths);
+        assert!(priced_floor > 1, "priced floor must exceed 1");
+        let tight_ceiling = priced_floor - 1;
+
+        let res = fit_bank_slots_at_paths(
+            bank_plan,
+            &bank_form.form.structure,
+            &bounds,
+            tight_ceiling,
+            state_bytes,
+            1,
+            priced_paths,
+            device.graph_cost,
+            &topology,
+            &info,
+            &budget,
+        )
+        .expect("priced floor exceeding ceiling must return Ok(Err(DoesNotFit)), not Err(AssessmentError::Plan)");
+        let Err(shortfall) = res else {
+            panic!("ceiling below priced floor must not return Ok(Ok(_))");
+        };
+        assert!(
+            matches!(shortfall.verdict, AssessmentFitVerdict::DoesNotFit { .. }),
+            "expected DoesNotFit shortfall, got {shortfall:?}"
         );
     }
 }
