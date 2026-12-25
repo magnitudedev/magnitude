@@ -454,6 +454,8 @@ pub struct BankSubstrate {
     /// device memory; false on non-ReBAR iGPUs whose carve-out is unmapped,
     /// falling back to `Contract::DeviceOnly` without host `Group::tier` views).
     pub mapped_bank: bool,
+    /// Recorded-graph cost model of the target device (`PlannedDevice::graph_cost`).
+    pub(in crate::planning) graph_cost: seismic::GraphCost,
 }
 
 impl BankSubstrate {
@@ -470,7 +472,13 @@ impl BankSubstrate {
             wddm: false,
             site_workers: 1,
             mapped_bank: matches!(host, HostTier::Unified(_)),
+            graph_cost: seismic::GraphCost::None,
         }
+    }
+
+    pub fn with_graph_cost(mut self, graph_cost: seismic::GraphCost) -> Self {
+        self.graph_cost = graph_cost;
+        self
     }
 
     pub fn with_site_workers(mut self, site_workers: u64) -> Self {
@@ -1157,7 +1165,7 @@ impl ExpertBankPlan {
         whole: bool,
     ) -> Result<Option<(u64, RecordTensors<u64>)>, String> {
         if !self.tier_copy_dma()
-            || self.backend != seismic::BackendName::Cuda
+            || self.backend() != seismic::BackendName::Cuda
             || whole
             || self.ceiling < 32
         {

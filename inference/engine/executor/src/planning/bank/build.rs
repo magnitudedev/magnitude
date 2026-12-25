@@ -70,7 +70,7 @@ impl ModelLoadPlan {
         flights: FlightDepth,
         substrate: BankSubstrate,
     ) -> Result<Self, PlanError> {
-        let BankSubstrate { backend, allocations, host, has_side_queue, wddm, site_workers, mapped_bank } = substrate;
+        let BankSubstrate { backend, allocations, host, has_side_queue, wddm, site_workers, mapped_bank, graph_cost } = substrate;
         let mapped_bank = matches!(host, super::HostTier::Unified(_)) && mapped_bank;
         if self.bank.is_some() {
             return Err(PlanError::Topology("the load plan already streams its experts"));
@@ -225,7 +225,7 @@ impl ModelLoadPlan {
         // A conveyor or a scratch without a layout, or a pool without a
         // granule, is refused here, so every sizing past this may rely on
         // them (`ExpertBankPlan::prompt_records`, `ExpertBankPlan::granule`).
-        let structured = conveyor::Structured::new(selected, host, groups, layers, window_slots, self.decode_rows)
+        let structured = conveyor::Structured::new(backend, graph_cost, selected, host, groups, layers, window_slots, self.decode_rows)
             .map_err(PlanError::InvalidDefinition)?;
         // Every stored table whose slots the host fills in place, held in
         // granules of the bank's largest records pool: only where the host
@@ -263,7 +263,6 @@ impl ModelLoadPlan {
         );
         let bank = ExpertBankPlan {
             structured,
-            backend,
             has_side_queue,
             wddm,
             allocations,

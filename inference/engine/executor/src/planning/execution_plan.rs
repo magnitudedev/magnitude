@@ -1518,7 +1518,8 @@ impl ExecutionPlanDraft {
                     self.device
                         .topology()
                         .upload_covers_device_memory(&self.device.executor),
-                ),
+                )
+                .with_graph_cost(self.device.graph_cost()),
             Err(error) => return unstreamed(error),
         };
         let places = self.prompt_places(definition);
@@ -3314,6 +3315,7 @@ impl ExecutionPlanDraft {
             wddm: false,
             site_workers: 1,
             mapped_bank: matches!(host, super::bank::HostTier::Unified(_)),
+            graph_cost: seismic::GraphCost::None,
         }
     }
 
@@ -5083,6 +5085,7 @@ pub(crate) fn bank_substrate(
         wddm,
         site_workers: 1,
         mapped_bank: matches!(host, HostTier::Unified(_)),
+        graph_cost: seismic::GraphCost::None,
     })
 }
 
