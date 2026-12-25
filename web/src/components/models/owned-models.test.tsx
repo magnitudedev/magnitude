@@ -396,8 +396,34 @@ describe("the user's models", () => {
     expect(tightHtml).toContain("Use 16K")
     expect(tightHtml).not.toContain("Doesn’t fit")
 
+    const boundDrafter = Option.some({
+      reference: { _tag: "Embedded" as const },
+      name: "MTP",
+      label: "Built into this model",
+      sizeBytes: 0,
+      verdict: { _tag: "Bound" as const, method: { _tag: "Mtp" as const }, memoryBytes: 2 * 1024 ** 3 },
+      availability: { _tag: "Present" as const },
+      updateAvailable: false,
+    })
+
+    // Tight-fit recovery option takes precedence even when a drafter is pinned.
+    const pinnedTightFitModel: LocalModel = {
+      ...tightFitModel,
+      drafter: boundDrafter,
+      drafterChoice: { _tag: "Reference", reference: { _tag: "Embedded" } },
+    }
+    const pinnedTightView = ownedModel(pinnedTightFitModel, "Device")
+    const pinnedTightRowHtml = renderToStaticMarkup(
+      <>{modelRowAction(pinnedTightView, pinnedTightFitModel, { ...noopActions, onQuickContext: () => {}, onDisableDrafter: () => {} })}</>,
+    )
+    expect(pinnedTightRowHtml).toContain("Fits at 16K")
+    expect(pinnedTightRowHtml).toContain("Use 16K")
+    expect(pinnedTightRowHtml).not.toContain("Doesn’t fit with drafter")
+
+    // Pinned bound drafter whose memory accounts for the shortfall offers "Turn off drafter".
     const pinnedDrafterModel: LocalModel = {
       ...tightFitModel,
+      drafter: boundDrafter,
       drafterChoice: { _tag: "Reference", reference: { _tag: "Embedded" } },
       servingState: {
         ...assessed,
@@ -433,5 +459,44 @@ describe("the user's models", () => {
     )
     expect(pinnedDetailsHtml).toContain("Turn off drafter")
     expect(nestsControls(pinnedDetailsHtml)).toBe(false)
+
+    // Model too big even without the pinned drafter (deficit 8 GiB > drafter 2 GiB) must NOT blame the drafter.
+    const tooBigEvenWithoutDrafter: LocalModel = {
+      ...pinnedDrafterModel,
+      servingState: {
+        ...assessed,
+        assessment: {
+          _tag: "DoesNotFit",
+          assessmentId: fitsAssessment.assessmentId,
+          environmentId: fitsAssessment.environmentId,
+          profile: { contextLength: 32_768 },
+          shortfall: { contextLength: 32_768 },
+          memoryDomains: [],
+          totalRequiredBytes: 0,
+          limitingResource: "device",
+          deficitBytes: 8 * 1024 ** 3,
+          tightFitContext: Option.none(),
+        },
+      },
+    }
+    const tooBigView = ownedModel(tooBigEvenWithoutDrafter, "Device")
+    const tooBigRowHtml = renderToStaticMarkup(
+      <>{modelRowAction(tooBigView, tooBigEvenWithoutDrafter, { ...noopActions, onDisableDrafter: () => {} })}</>,
+    )
+    expect(tooBigRowHtml).not.toContain("Turn off drafter")
+    expect(tooBigRowHtml).not.toContain("Doesn’t fit with drafter")
+    const tooBigDetailsHtml = renderToStaticMarkup(
+      <YourModels
+        models={[tooBigView]}
+        defaultOpen={tooBigView.modelId}
+        action={item => modelRowAction(item, tooBigEvenWithoutDrafter, { ...noopActions, onDisableDrafter: () => {} })}
+        onExploreQuants={() => {}}
+        onRemove={() => {}}
+        onDrafter={() => {}}
+        onDisableDrafter={() => {}}
+      />,
+    )
+    expect(tooBigDetailsHtml).toContain("Doesn’t fit on this computer")
+    expect(tooBigDetailsHtml).not.toContain("Doesn’t fit with this drafter")
   })
 })

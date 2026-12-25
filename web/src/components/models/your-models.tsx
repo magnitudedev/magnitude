@@ -26,7 +26,7 @@ export interface OwnedModel {
   readonly drafter: { readonly method: string; readonly sizeBytes: number | null; readonly attached: boolean } | null
   readonly drafterPending?: boolean
   readonly drafterWithheldNote?: string | null
-  readonly drafterPinned?: boolean
+  readonly drafterBlocksFit?: boolean
   readonly drafterChoosable: boolean
   readonly searchText: string
   readonly unsupported: string | null
@@ -193,7 +193,8 @@ function Details({ model, onDrafter, onDisableDrafter, onContext, onQuickContext
   const pinnedDrafterDoesNotFit = !model.quant.fits
     && !model.quant.measuring
     && model.quant.assessmentStatus === "DoesNotFit"
-    && model.drafterPinned === true
+    && tightFit == null
+    && model.drafterBlocksFit === true
   const contextLabel = model.quant.customContext != null
     ? <span className="inline-flex items-center gap-1.5 text-slate-700 dark:text-slate-300">
         <span className="rounded border border-slate-300 px-1.5 text-[11px] font-medium tabular-nums text-slate-600 dark:border-slate-600 dark:text-slate-300">
@@ -273,7 +274,7 @@ function Details({ model, onDrafter, onDisableDrafter, onContext, onQuickContext
             ? "Not assessed yet."
             : model.quant.assessmentStatus === "Unsupported"
               ? "Unsupported on this computer."
-              : tightFit ? "Doesn’t fit at 32K context." : "Doesn’t fit on this computer"}</p>}
+              : tightFit ? `Doesn’t fit at ${formatContext(model.quant.customContext ?? 32_768)} context.` : "Doesn’t fit on this computer"}</p>}
     <dl className="grid grid-cols-[80px_minmax(0,1fr)] items-center gap-x-4 gap-y-2 text-xs">
       {rows.map(([label, value]) => <Fragment key={label}><dt className="text-slate-500">{label}</dt><dd className="flex min-w-0 items-center">{value}</dd></Fragment>)}
     </dl>

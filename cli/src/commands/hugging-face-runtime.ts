@@ -398,7 +398,7 @@ const selectedVersionVerdict = (inspection: CandidateInspection, version: Candid
           })
           return Option.match(assessment.tightFitContext, {
             onNone: () => `${refusal} Download it anyway with: ${acquireCommand(inspectedRepository(inspection), version, true)}`,
-            onSome: ({ tokens }) => `${refusal} Fits at ${formatContext(tokens)} context: magnitude models pull ${inspectedRepository(inspection)}:${version.label} --context ${formatContextArgument(tokens)}`,
+            onSome: ({ tokens }) => `${refusal} Download with: magnitude models pull ${inspectedRepository(inspection)}:${version.label} --context ${formatContextArgument(tokens)}`,
           })
         }
         case "Unsupported":
@@ -692,17 +692,14 @@ export const renderPull = (result: PullResult): string => {
 export const pullJson = jsonDocument(PullResultSchema, (result: PullResult) => result)
 
 /** A refused version in the CLI's words; one that fits at a smaller context suggests `--context`, otherwise `--force`. */
-const versionRefusal = (error: ModelVersionNotRunnable): ModelCommandError => {
-  const verdict = error.verdict
-  return new ModelCommandError({
-    message: verdict._tag === "DoesNotFit"
-      ? Option.match(verdict.tightFitContextTokens, {
-          onNone: () => `${modelVersionNotRunnableMessage(error)} Download it anyway with: magnitude models pull ${error.reference} --force`,
-          onSome: (tokens) => `${modelVersionNotRunnableMessage({ version: error.version, verdict: { ...verdict, tightFitContextTokens: Option.none() } })} Fits at ${formatContext(tokens)} context: magnitude models pull ${error.reference} --context ${formatContextArgument(tokens)}`,
-        })
-      : modelVersionNotRunnableMessage(error),
-  })
-}
+const versionRefusal = (error: ModelVersionNotRunnable): ModelCommandError => new ModelCommandError({
+  message: error.verdict._tag === "DoesNotFit"
+    ? Option.match(error.verdict.tightFitContextTokens, {
+        onNone: () => `${modelVersionNotRunnableMessage(error)} Download it anyway with: magnitude models pull ${error.reference} --force`,
+        onSome: (tokens) => `${modelVersionNotRunnableMessage(error)} Download with: magnitude models pull ${error.reference} --context ${formatContextArgument(tokens)}`,
+      })
+    : modelVersionNotRunnableMessage(error),
+})
 
 const addHuggingFaceModel = (
   client: CliModelsClient,

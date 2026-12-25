@@ -103,17 +103,17 @@ export function modelRowAction(
   }
   if (!view.quant.fits) {
     if (!view.quant.measuring && view.quant.assessmentStatus === "DoesNotFit") {
-      if (model.drafterChoice._tag === "Reference") {
-        return <span className="flex items-center gap-2">
-          <Status tone="warning">Doesn’t fit with drafter</Status>
-          {onDisableDrafter && <Button size="sm" variant="outline" onClick={onDisableDrafter}>Turn off drafter</Button>}
-        </span>
-      }
       if (view.quant.tightFitContext != null) {
         const tokens = view.quant.tightFitContext.tokens
         return <span className="flex items-center gap-2">
           <Status>Fits at {formatContext(tokens)}</Status>
           {onQuickContext && <Button size="sm" variant="outline" onClick={() => onQuickContext(tokens)}>Use {formatContext(tokens)}</Button>}
+        </span>
+      }
+      if (view.drafterBlocksFit === true) {
+        return <span className="flex items-center gap-2">
+          <Status tone="warning">Doesn’t fit with drafter</Status>
+          {onDisableDrafter && <Button size="sm" variant="outline" onClick={onDisableDrafter}>Turn off drafter</Button>}
         </span>
       }
     }

@@ -2150,7 +2150,7 @@ describe("hardware output", () => {
       ),
     )
     expect(pullErr.exitCode).toBe(1)
-    expect(pullErr.stderr).toContain(`Fits at 131K context: magnitude models pull ${TEST_REPOSITORY}:Q4_K_M --context 131000`)
+    expect(pullErr.stderr).toContain(`Fits at 131K context. Download with: magnitude models pull ${TEST_REPOSITORY}:Q4_K_M --context 131000`)
     expect(pullErr.stderr).not.toContain("--context 131k")
   })
 })

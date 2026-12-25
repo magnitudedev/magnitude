@@ -11,6 +11,7 @@ import { downloadContents, transferLabel, methodName, onThisComputer, quantView,
 import { AUTO_CONTEXT, LiveContextSection } from "./context-picker"
 import { AUTO_DRAFTER, DrafterSection, drafterChoice, useDrafters, type DrafterSelection } from "./drafter-picker"
 import type { QuantView } from "./view"
+import { WithheldCatalogDrafter } from "./parts"
 import type { OfferedModel } from "./expanding-model"
 import { ExploreView, type ExploreHuggingFaceAccess, type ExploreMore, type ExploreResults, type ExploreRow, type PopularHuggingFaceState, type PopularHuggingFaceTab, type UnsupportedSearchResult } from "./explore-view"
 import {
@@ -534,20 +535,6 @@ function CatalogDrafter({ drafter }: { drafter: NonNullable<OfferedModel["drafte
   </span>
 }
 
-/** A catalog model's drafter withheld so the quant fits on this machine: quiet note + tooltip instead of vanishing. */
-function WithheldCatalogDrafter({ drafter, fits, note }: { drafter: NonNullable<OfferedModel["drafter"]>; fits: boolean; note: string | null }) {
-  const tooltip = note ?? `${drafter.method} drafter is turned off because this model only fits on your machine without it.`
-  return <span className="inline-flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400" title={tooltip}>
-    <LightningIcon weight="fill" className="size-3.5 text-slate-400 dark:text-slate-500" />
-    <span>{drafter.method} drafter off</span>
-    <span className="text-slate-400 dark:text-slate-500">· {fits ? "only fits without it" : "doesn’t fit with it"}</span>
-  </span>
-}
-
-/**
- * The drafter beside an opened model's download: a Hugging Face quant's choice once its repository is inspected, a
- * catalog quant's own drafter (or a quiet withheld note), or nothing for a catalog quant without one.
- */
 const drafterFor = (
   selections: Readonly<Record<string, DrafterSelection>>,
   contextSelections: Readonly<Record<string, ContextChoice>>,
@@ -556,7 +543,7 @@ const drafterFor = (
   (model: OfferedModel, quant: QuantView) => {
     if (model.catalog) {
       if (model.drafter && quant.drafterBytes > 0) return <CatalogDrafter drafter={model.drafter} />
-      if (model.drafter && quant.drafterWithheld) return <WithheldCatalogDrafter drafter={model.drafter} fits={quant.fits} note={quant.drafterWithheldNote ?? null} />
+      if (model.drafter && quant.drafterWithheld) return <WithheldCatalogDrafter method={model.drafter.method} fits={quant.fits} note={quant.drafterWithheldNote} />
       return null
     }
     if (quant.drafterTarget) {

@@ -1,7 +1,7 @@
 import { Fragment, type ReactNode } from "react"
 import { CircleNotchIcon, StarIcon } from "@phosphor-icons/react"
 import type { ModelLab } from "../model-logo"
-import { ContextText, DownloadsCount, ModelCardShell, PlacementBar, QuantLadder, QuantList, RepositoryLink, bitWidthLabel, quantSource } from "./parts"
+import { ContextText, DownloadsCount, ModelCardShell, PlacementBar, QuantLadder, QuantList, RepositoryLink, WithheldCatalogDrafter, bitWidthLabel, quantSource } from "./parts"
 import type { QuantView } from "./view"
 
 /** A model offered for download: its quant ladder, the rung chosen for this machine, and what it pairs with. */
@@ -85,13 +85,7 @@ export function ExpandingModel({ model, note, featured = false, expanded, onTogg
     : undefined
   const drafterNode = drafter?.(current) ?? (
     model.catalog && model.drafter && current.drafterWithheld
-      ? <span
-          className="inline-flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400"
-          title={current.drafterWithheldNote ?? `${model.drafter.method} drafter is turned off because this model only fits on your machine without it.`}
-        >
-          <span>{model.drafter.method} drafter off</span>
-          <span className="text-slate-400 dark:text-slate-500">· {current.fits ? "only fits without it" : "doesn’t fit with it"}</span>
-        </span>
+      ? <WithheldCatalogDrafter method={model.drafter.method} fits={current.fits} note={current.drafterWithheldNote} />
       : null
   )
   return <ModelCardShell lab={model.lab} title={model.name} badge={badge} note={note} quant={current} sizeLabel={sizeLabel}

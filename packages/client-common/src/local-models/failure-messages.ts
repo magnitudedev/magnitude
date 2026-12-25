@@ -1,6 +1,6 @@
 import { Option } from "effect"
 import type { DrafterNotUsable, ModelAcquisitionFailure, ModelLocationKind, ModelVersionNotRunnable, UnsupportedReason } from "@magnitudedev/sdk"
-import { formatContext, formatContextArgument, formatMemorySize, formatStorageSize } from "../utils/format-bytes"
+import { formatContext, formatMemorySize, formatStorageSize } from "../utils/format-bytes"
 import { huggingFaceAccessMessage } from "../hugging-face/account"
 
 export const modelDownloadFailureMessage = (failure: ModelAcquisitionFailure): string => {
@@ -119,7 +119,7 @@ export const modelVersionNotRunnableMessage = ({ version, verdict }: Pick<ModelV
   const base = `${version} needs ${formatMemorySize(verdict.deficitBytes, { rounding: "up" })} more memory than this computer can provide.`
   return Option.match(verdict.tightFitContextTokens, {
     onNone: () => base,
-    onSome: (tokens) => `${base} Fits at ${formatContext(tokens)} — pass --context ${formatContextArgument(tokens)}.`,
+    onSome: (tokens) => `${base} Fits at ${formatContext(tokens)} context.`,
   })
 }
 

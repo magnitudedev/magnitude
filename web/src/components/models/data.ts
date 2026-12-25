@@ -224,6 +224,22 @@ const unsupportedOf = (assessment: LocalModelAssessment | null): string | null =
   return reasons || assessment.detail.trim() || "Magnitude can’t run this model"
 }
 
+/**
+ * Whether an explicitly pinned, bound drafter is implicated in a `DoesNotFit` verdict:
+ * the model doesn't fit at its current context, has no verified `tightFitContext` recovery option,
+ * and carries an attached `Bound` drafter whose memory overhead can account for the shortfall
+ * (`assessment.deficitBytes <= drafter.verdict.memoryBytes`).
+ */
+export const pinnedDrafterBlocksFit = (model: LocalModel): boolean => {
+  if (model.drafterChoice._tag !== "Reference") return false
+  const assessment = assessmentOf(model)
+  if (assessment?._tag !== "DoesNotFit") return false
+  if (Option.isSome(assessment.tightFitContext)) return false
+  const attached = Option.getOrNull(model.drafter)
+  if (attached === null || attached.verdict._tag !== "Bound") return false
+  return attached.verdict.memoryBytes > 0 && assessment.deficitBytes <= attached.verdict.memoryBytes
+}
+
 /** A model on this computer as the Your models list shows it. */
 export const ownedModel = (
   model: LocalModel,
@@ -247,7 +263,7 @@ export const ownedModel = (
     drafter: drafterOf(model),
     drafterPending: model.drafterPending && Option.isNone(model.drafter),
     drafterWithheldNote: Option.getOrNull(drafterWithheldNote(model)),
-    drafterPinned: model.drafterChoice._tag === "Reference",
+    drafterBlocksFit: pinnedDrafterBlocksFit(model),
     drafterChoosable: true,
     searchText: `${model.presentation.displayName} ${quant.repository ?? ""} ${quant.name}`,
     unsupported: unsupportedOf(assessment),

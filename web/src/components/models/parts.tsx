@@ -3,7 +3,7 @@ import { Button } from "../ui/button"
 import { Skeleton } from "../ui/skeleton"
 import { ActionTooltip } from "../ui/tooltip"
 import { Switch } from "../ui/switch"
-import { ArrowSquareOutIcon, CaretDownIcon, CheckIcon, CircleNotchIcon, CubeIcon, DesktopTowerIcon, DownloadSimpleIcon, GraphicsCardIcon, HardDrivesIcon, InfoIcon, LaptopIcon, MemoryIcon, MonitorIcon, SlidersHorizontalIcon, WarningCircleIcon } from "@phosphor-icons/react"
+import { ArrowSquareOutIcon, CaretDownIcon, CheckIcon, CircleNotchIcon, CubeIcon, DesktopTowerIcon, DownloadSimpleIcon, GraphicsCardIcon, HardDrivesIcon, InfoIcon, LaptopIcon, LightningIcon, MemoryIcon, MonitorIcon, SlidersHorizontalIcon, WarningCircleIcon } from "@phosphor-icons/react"
 import { formatContext, formatMemoryCapacity, formatStorageSize } from "@magnitudedev/client-common"
 import { cn } from "@/lib/utils"
 import { ErrorNotice } from "../error-notice"
@@ -1053,4 +1053,14 @@ export function ModelCardShell({ lab, title, badge, note, detail, quant, sizeLab
     </div>
     {children}
   </div>
+}
+
+/** A catalog model's drafter withheld so the quant fits on this machine: quiet note + tooltip instead of vanishing. */
+export function WithheldCatalogDrafter({ method, fits, note }: { method: string; fits: boolean; note?: string | null }) {
+  const tooltip = note ?? `${method} drafter is turned off because this model only fits on your machine without it.`
+  return <span className="inline-flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400" title={tooltip}>
+    <LightningIcon weight="fill" aria-hidden="true" className="size-3.5 text-slate-400 dark:text-slate-500" />
+    <span>{method} drafter off</span>
+    <span className="text-slate-400 dark:text-slate-500">· {fits ? "only fits without it" : "doesn’t fit with it"}</span>
+  </span>
 }

@@ -53,12 +53,12 @@ describe("unsupported reasons in the UI", () => {
       reference: "owner/model-GGUF:Q4_K_M",
       version: "Q4_K_M",
       verdict: { _tag: "DoesNotFit", deficitBytes: 2 * 1024 ** 3, tightFitContextTokens: Option.some(16_384) },
-    }))).toBe("Q4_K_M needs 2.2 GB more memory than this computer can provide. Fits at 16K — pass --context 16k.")
+    }))).toBe("Q4_K_M needs 2.2 GB more memory than this computer can provide. Fits at 16K context.")
     expect(modelVersionNotRunnableMessage(new ModelVersionNotRunnable({
       reference: "owner/model-GGUF:Q4_K_M",
       version: "Q4_K_M",
       verdict: { _tag: "DoesNotFit", deficitBytes: 2 * 1024 ** 3, tightFitContextTokens: Option.some(131_000) },
-    }))).toBe("Q4_K_M needs 2.2 GB more memory than this computer can provide. Fits at 131K — pass --context 131000.")
+    }))).toBe("Q4_K_M needs 2.2 GB more memory than this computer can provide. Fits at 131K context.")
   })
 
   it("explains a refused drafter in the client's words, never the engine's detail", () => {
