@@ -2862,7 +2862,9 @@ fn unified_decode_general<'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized>(
             },
         )?;
         if direct_tier {
-            layer.publish_site_unless_whole(graph, &ports.policy)?;
+            // Site publication was already emitted once in
+            // `begin_unified_decode_general` (`publish_site_unless_whole` or
+            // `site_request`); do not emit a duplicate `Publish` here.
             // Single-wave gate under `direct_tier`: `DecodeHits` (`late == 3`,
             // `mode == 0`) already computed both VRAM hits (`>= 0`) and direct
             // zero-copy HostTier misses (`<= -2`), so `DecodeReactor` lands

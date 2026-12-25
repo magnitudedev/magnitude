@@ -2916,7 +2916,11 @@ impl Prefetch {
             if matches!(ahead, Ahead::Cover) {
                 core.directory.landed_prompt(target, HostRecord(tier), expert, None);
             } else {
-                core.directory.landed(target, HostRecord(tier), expert, None);
+                let read = match ahead {
+                    Ahead::Interest { target_step, .. } => Some(target_step),
+                    Ahead::Cover | Ahead::Carryover { .. } => None,
+                };
+                core.directory.landed(target, HostRecord(tier), expert, read);
             }
             if matches!(ahead, Ahead::Carryover { .. } | Ahead::Interest { .. }) {
                 self.landed_prefetches.insert(

@@ -6490,7 +6490,7 @@ mod tests {
                 )
                 .unwrap()
                 .unwrap(),
-                &[("D", 2048), ("PT", 1), ("NM", 2048), ("Q", 2048), ("GR", 0), ("K", 512), ("V", 512), ("IQ", 0), ("IK", 0), ("QS", s), ("GS", 0), ("KS", s), ("VS", s)],
+                &[("D", 2048), ("PT", 1), ("NM", 2048), ("Q", 2048), ("GR", 0), ("K", 512), ("V", 512), ("IQ", 0), ("IK", 0), ("QS", s), ("GS", 0), ("KS", s), ("VS", s), ("RHT", 0)],
             );
             check(
                 "attention_output",
@@ -6500,7 +6500,7 @@ mod tests {
                 )
                 .unwrap()
                 .unwrap(),
-                &[("D", 2048), ("SN", 1), ("IN", 0), ("Q", 16), ("W", 128), ("OS", s)],
+                &[("D", 2048), ("SN", 1), ("IN", 0), ("Q", 16), ("W", 128), ("OS", s), ("RHT", 0)],
             );
             check(
                 "routed_up",
@@ -6510,7 +6510,7 @@ mod tests {
                 )
                 .unwrap()
                 .unwrap(),
-                &[("H", 2048), ("K", 8), ("F", 512), ("US", s)],
+                &[("H", 2048), ("K", 8), ("F", 512), ("US", s), ("UR", s)],
             );
             check(
                 "routed_down",
@@ -6520,7 +6520,7 @@ mod tests {
                 )
                 .unwrap()
                 .unwrap(),
-                &[("H", 2048), ("K", 8), ("F", 512)],
+                &[("H", 2048), ("K", 8), ("F", 512), ("DS", s), ("DR", s)],
             );
             check(
                 "routed_experts_up",
@@ -6530,7 +6530,7 @@ mod tests {
                 )
                 .unwrap()
                 .unwrap(),
-                &[("H", 2048), ("F", 512), ("US", s), ("RHT", 1)],
+                &[("H", 2048), ("F", 512), ("US", s), ("UR", s), ("DS", s), ("DR", s), ("RHT", 1)],
             );
         }
     }
@@ -6790,6 +6790,14 @@ mod tests {
         let _ = ExecutorCosts::stored(&topology, &executor, &store).unwrap();
         assert!(store.checked.load(Ordering::SeqCst));
         let weak = store.weak_module.lock().unwrap().take().unwrap();
+        // `seismic::PlanningSession` shares a process-wide refcounted wave across
+        // concurrent tests in the same binary; wait briefly for any overlapping
+        // sibling test's planning wave to finish before asserting release (a real
+        // leak in `ExecutorCosts::stored` keeps the wave pinned indefinitely).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while weak.upgrade().is_some() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         assert!(
             weak.upgrade().is_none(),
             "ExecutorCosts::stored must release its PlanningSession pin on return"

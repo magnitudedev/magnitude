@@ -2693,7 +2693,9 @@ mod sinkhorn_graph_tests {
         };
 
         for (backend, expected_stage_host, expected_land, expected_timelines, unified) in [
-            (BackendName::Vulkan, 1usize, 0usize, Some(6usize), true),
+            // Vulkan boundary-parked unified sited fused decode emits 7 timeline
+            // nodes (including `front_done` Signal added for #355/#663 coherency).
+            (BackendName::Vulkan, 1usize, 0usize, Some(7usize), true),
             (BackendName::Metal, 0, 1, None, false),
         ] {
             let layout = resident_layout(ExecutionPath::Native, backend);
@@ -3007,8 +3009,12 @@ mod sinkhorn_graph_tests {
                 if let Operator::RoutedFfn(routed) = &mut sublayer.op {
                     if let Some(shared) = routed.shared.as_mut() {
                         shared.intermediate = 256;
+                        // Fixed-seed `RHT_FIXED_SEED` now fuses directly into
+                        // `FeedForwardProgramSlot::Routed` (`shared_rht_up/down = 1`);
+                        // use a non-fixed seed to exercise `GeneralRouted` with
+                        // `shared_rht_up() == true` and split `Combine`.
                         shared.input_basis = Some(InputBasis::Rht256 {
-                            seed: magnitude_kernels::constants::RHT_FIXED_SEED as u64,
+                            seed: magnitude_kernels::constants::RHT_FIXED_SEED ^ 1,
                         });
                         if let FeedForwardUp::Gated { gate, up, .. } = &mut shared.up {
                             gate.shape = vec![256, hidden];
