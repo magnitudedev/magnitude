@@ -11,7 +11,7 @@ import {
 import { Effect, Option, Schema } from "effect"
 import { applyEdits, modify, parse, type ParseError } from "jsonc-parser"
 import { isDeepStrictEqual } from "node:util"
-import { parseDocument } from "yaml"
+import { parseDocument, type Tags } from "yaml"
 import { writeFileAtomic } from "./configuration-file"
 import * as Command from "@effect/platform/Command"
 import { findExecutable, harnessCommand } from "./executable"
@@ -193,12 +193,33 @@ export const removeJsoncPaths = (
   { formattingOptions: { insertSpaces: true, tabSize: 2, eol: "\n" } },
 )), source)
 
+/**
+ * Print a parsed number as it was written. Printed from its value, a 19-digit ID is rounded, and `0644` becomes `644`,
+ * another number to a YAML 1.1 reader such as Hermes.
+ */
+const numbersAsWritten = (tags: Tags): Tags => tags.map((tag): Tags[number] => {
+  if (typeof tag === "string" || tag.collection || !tag.stringify || !/:(?:int|float)$/.test(tag.tag)) return tag
+  const stringify = tag.stringify
+  return {
+    ...tag,
+    stringify: (node, ...context) => node.source && Object.is(Number(node.source), Number(node.value))
+      ? node.source
+      : stringify(node, ...context),
+  }
+})
+
+/** Parse configuration to edit and print again; printing covers the whole file, not only the edited paths. */
+const editableYaml = (source: string) => {
+  const document = parseDocument(source.trim() === "" ? "{}\n" : source, { customTags: numbersAsWritten })
+  if (document.errors.length > 0) throw new Error("configuration is not valid YAML")
+  return document
+}
+
 export const updateYaml = (
   source: string,
   changes: ReadonlyArray<readonly [ReadonlyArray<string>, unknown]>,
 ): string => {
-  const document = parseDocument(source.trim() === "" ? "{}\n" : source)
-  if (document.errors.length > 0) throw new Error("configuration is not valid YAML")
+  const document = editableYaml(source)
   for (const [segments, value] of changes) document.setIn([...segments], value)
   return String(document)
 }
@@ -218,8 +239,7 @@ export const removeYamlPaths = (
   source: string,
   paths: ReadonlyArray<ReadonlyArray<string>>,
 ): string => {
-  const document = parseDocument(source.trim() === "" ? "{}\n" : source)
-  if (document.errors.length > 0) throw new Error("configuration is not valid YAML")
+  const document = editableYaml(source)
   for (const segments of paths) deleteYamlPath(document, segments)
   return String(document)
 }
@@ -228,8 +248,7 @@ export const removeOwnedYaml = (
   source: string,
   owned: ReadonlyArray<OwnedValue>,
 ): string => {
-  const document = parseDocument(source.trim() === "" ? "{}\n" : source)
-  if (document.errors.length > 0) throw new Error("configuration is not valid YAML")
+  const document = editableYaml(source)
   for (const [segments, expected] of owned) {
     if (isDeepStrictEqual(valueAt(document.toJS(), segments), expected)) {
       deleteYamlPath(document, segments)
