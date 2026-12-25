@@ -1298,6 +1298,8 @@ pub struct ExecutorDomain<F: ProgramFamily = NativeFamily> {
     /// warm 1-place `IdleClass` instead of detaching it to retry an unfeasible
     /// multi-place upgrade.
     multi_place_stepdown_at: Option<(u64, u64)>,
+    #[cfg(test)]
+    test_parks_drafter_for_prefill: bool,
 
     /// Identity of the next target flight.
     next_flight: u64,
@@ -2655,6 +2657,10 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     /// in host RAM during single-stream target prefill so wide prompt groups
     /// fit in device VRAM.
     pub fn parks_drafter_for_prefill(&self) -> bool {
+        #[cfg(test)]
+        if self.test_parks_drafter_for_prefill {
+            return true;
+        }
         self.execution.load().parks_drafter_for_prefill()
     }
 
@@ -2824,7 +2830,36 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     .device()
                     .shortage_would_evict_graph_slots_or_prefix(evictable)
             {
-                let _ = self.yield_drafter_under_pressure(bindings, "memory shortage")?;
+                // Under OS memory pressure (`Cause::Pressure`), shrink elastic
+                // `CacheKind::Bank` slots above `floor` FIRST before yielding
+                // an active drafter, so pressure dips covered by elastic bank
+                // slots never kill a 2-3x drafter or evict `GraphSlots`/`Prefix`.
+                let bank_need = {
+                    let device = self.resources.ledgers().device();
+                    match device.standing() {
+                        Some(crate::memory::ledger::Standing::Shortage(
+                            crate::memory::shortage::Cause::Pressure(_),
+                        )) => {
+                            let est = device.estimate();
+                            est.cap().map_or(0, |cap| est.held().saturating_sub(cap))
+                        }
+                        _ => 0,
+                    }
+                };
+                if bank_need > 0 {
+                    let _ = self.reclaim_elastic_bank_before_drafter_yield(
+                        bank_need,
+                        crate::memory::ledger::ReliefBoundary::Idle,
+                    )?;
+                }
+                if self
+                    .resources
+                    .ledgers()
+                    .device()
+                    .shortage_would_evict_graph_slots_or_prefix(evictable)
+                {
+                    let _ = self.yield_drafter_under_pressure(bindings, "memory shortage")?;
+                }
             }
         }
         let cost = began.elapsed();
@@ -4662,6 +4697,8 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             idle_class: state::IdleClass::default(),
             wants_idle_class_gap,
             multi_place_stepdown_at: None,
+            #[cfg(test)]
+            test_parks_drafter_for_prefill: false,
             answered: RefCell::default(),
             next_flight: 0,
             host_turn: None,
@@ -5107,6 +5144,11 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         Rc::get_mut(&mut self.execution)
             .expect("test domain holds unique execution plan")
             .set_test_prefill_idle_class_bytes(bytes);
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_test_parks_drafter_for_prefill(&mut self, enabled: bool) {
+        self.test_parks_drafter_for_prefill = enabled;
     }
 
     #[cfg(any(test, feature = "fixtures"))]

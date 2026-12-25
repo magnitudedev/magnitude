@@ -512,11 +512,15 @@ pub(super) struct RuntimeDrafterYield {
     /// credited as releasable room at idle re-probe and reclaimed bank-first
     /// when restoring the drafter.
     yielded_bank_slots: u64,
-    /// Elastic partial-bank growth bytes recorded when an idle re-probe window
-    /// opens, reclaimed from `Spare` / `Table` / `Bank` before `claim_growth`
+    /// Elastic bank reclaim bytes recorded when an idle re-probe window opens,
+    /// reclaimed from `Spare` / `Table` / `Bank` before `claim_growth`
     /// restores the drafter so warm `GraphSlots` (`IdleClass`) and `Prefix`
     /// are not evicted and `held_now` stays at or below `bank_hold_ceiling`.
     restore_bank_reclaim_bytes: u64,
+    /// True when the active restore (`pressure_yielded` or Trigger B
+    /// `counterfactual_revert`) is allowed to reclaim elastic `CacheKind::Bank`
+    /// slots even if the bank expanded into `Whole` residency while yielded.
+    restore_allows_whole_bank: bool,
     yielded_at_steps: u64,
     yielded_host_tier_epoch: u64,
     last_structural_epoch: Option<u64>,
@@ -541,6 +545,7 @@ impl RuntimeDrafterYield {
 
     pub(super) fn clear_restore_bank_reclaim(&mut self) {
         self.restore_bank_reclaim_bytes = 0;
+        self.restore_allows_whole_bank = false;
     }
 
     fn enter_yield(
@@ -555,6 +560,7 @@ impl RuntimeDrafterYield {
         self.yielded_bytes = yielded_bytes;
         self.yielded_bank_slots = yielded_bank_slots;
         self.restore_bank_reclaim_bytes = 0;
+        self.restore_allows_whole_bank = false;
         self.yielded_at_steps = decode_steps;
         self.yielded_host_tier_epoch = host_tier_epoch;
         self.pending_restore_at_idle = false;
@@ -580,6 +586,7 @@ impl RuntimeDrafterYield {
         &mut self,
         decode_steps: u64,
         restore_bank_reclaim_bytes: u64,
+        restore_allows_whole_bank: bool,
         counterfactual_revert: bool,
     ) {
         self.yielded = false;
@@ -587,6 +594,7 @@ impl RuntimeDrafterYield {
         self.yielded_bytes = 0;
         self.yielded_bank_slots = 0;
         self.restore_bank_reclaim_bytes = restore_bank_reclaim_bytes;
+        self.restore_allows_whole_bank = restore_allows_whole_bank;
         self.pending_restore_at_idle = false;
         self.reprobe_opened_at_steps = decode_steps;
         if !counterfactual_revert {
@@ -1595,9 +1603,14 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     },
                 ));
             }
-            // 2. Before detaching warm `IdleClass` (`GraphSlots`) or evicting
-            //    retained KV `Prefix` cache, yield any resident, runtime-yieldable
-            //    optional drafter (`ParkReason::RuntimeYield`).
+            // 2. When a runtime-yieldable optional drafter is resident and
+            //    over-ceiling relief would otherwise detach warm `IdleClass`
+            //    (`GraphSlots`) or evict retained KV `Prefix`, shrink elastic
+            //    `CacheKind::Bank` slots above `floor` FIRST so transient
+            //    over-ceiling dips never kill a 2-3x drafter while shrinkable
+            //    MoE bank slots sit untouched. Only yield the drafter if
+            //    pressure still persists after shrinking elastic `Bank` to
+            //    `floor`.
             let (mut remaining_over, mut gs_yields, mut prefix_yields) = {
                 let (over, _, _, gs, _, pfx) = compute_dev_pressure(self, reclaimed);
                 (over, gs, pfx)
@@ -1619,13 +1632,41 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                         false,
                     )
             {
-                let freed = self.yield_drafter_under_pressure(bindings, "bank hold ceiling")?;
-                if freed > 0 {
-                    reclaimed = reclaimed.saturating_add(freed);
+                let bank_freed = self.reclaim_elastic_bank_before_drafter_yield(
+                    remaining_over,
+                    crate::memory::ledger::ReliefBoundary::BankIdle,
+                )?;
+                if bank_freed > 0 {
+                    reclaimed = reclaimed.saturating_add(bank_freed);
                     let (over, _, _, gs, _, pfx) = compute_dev_pressure(self, reclaimed);
                     remaining_over = over;
                     gs_yields = gs;
                     prefix_yields = pfx;
+                }
+                if remaining_over > 0
+                    && (gs_yields || prefix_yields)
+                    && self
+                        .resources
+                        .ledgers()
+                        .device()
+                        .reclaim_would_evict_graph_slots_or_prefix(
+                            remaining_over,
+                            crate::memory::ledger::ReliefBoundary::BankIdle,
+                            |ck| {
+                                (gs_yields && ck == CacheKind::GraphSlots)
+                                    || (prefix_yields && ck == CacheKind::Prefix)
+                            },
+                            false,
+                        )
+                {
+                    let freed = self.yield_drafter_under_pressure(bindings, "bank hold ceiling")?;
+                    if freed > 0 {
+                        reclaimed = reclaimed.saturating_add(freed);
+                        let (over, _, _, gs, _, pfx) = compute_dev_pressure(self, reclaimed);
+                        remaining_over = over;
+                        gs_yields = gs;
+                        prefix_yields = pfx;
+                    }
                 }
             }
             // 3. Only if holdings still exceed the ceiling after yielding any
@@ -3264,6 +3305,50 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         adaptive_method || self.fronts()
     }
 
+    /// Single-owner pre-yield bank relief: synchronously reclaim zero-cost
+    /// caches (`Spare`, `Table`) and shrinkable elastic `CacheKind::Bank` slots
+    /// above `floor` up to `need` bytes before considering a runtime pressure
+    /// yield of an optional drafter (`yield_drafter_under_pressure`).
+    ///
+    /// Concludes any queued speculative `Queue::Successor` first so synchronous
+    /// bank reclaim never returns `ReclaimOutcome::Pending` while shrinkable
+    /// MoE expert slots sit untouched above `floor`.
+    pub(super) fn reclaim_elastic_bank_before_drafter_yield(
+        &mut self,
+        need: u64,
+        boundary: crate::memory::ledger::ReliefBoundary,
+    ) -> Result<u64, DomainError> {
+        if need == 0 || boundary == crate::memory::ledger::ReliefBoundary::InFlight {
+            return Ok(0);
+        }
+        let has_bank = self
+            .resources
+            .ledgers()
+            .device()
+            .estimate()
+            .cache_of(CacheKind::Bank)
+            > 0;
+        if !has_bank {
+            return Ok(0);
+        }
+        if matches!(self.queue, super::queue::Queue::Successor(_)) {
+            self.conclude_chain()?;
+        }
+        let device = self.resources.ledgers().device();
+        let reclaimed = device.reclaim_kinds(need, boundary, |ck| {
+            matches!(ck, CacheKind::Spare | CacheKind::Table | CacheKind::Bank)
+        });
+        if reclaimed > 0 {
+            tracing::info!(
+                need,
+                reclaimed,
+                remaining_bank_cache = device.estimate().cache_of(CacheKind::Bank),
+                "reclaimed elastic expert bank above floor instead of yielding drafter"
+            );
+        }
+        Ok(reclaimed)
+    }
+
     /// Single-owner memory-pressure drafter yield: atomically parks (discrete
     /// GPU, `ParkReason::RuntimeYield` reserving `0` VRAM bytes) or unloads
     /// (UMA / tight host RAM) a resident, runtime-yieldable optional drafter
@@ -3847,40 +3932,33 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         prefill_reserve.saturating_sub(held_prefill)
     }
 
-    /// Reclaimable elastic partial-bank bytes above the bank's floor once the
-    /// partial bank has grown strictly past `yielded_bank_slots` (proving the
-    /// pressure event cleared and elastic bank growth expanded into the freed
-    /// headroom), capped at `max_reclaim` (typically
+    /// Reclaimable elastic `CacheKind::Bank` bytes above the bank's `floor`,
+    /// clamped to live `CacheKind::Bank` holdings and `max_reclaim` (typically
     /// `drafter_bytes + extra_prefill_reserve`).
     ///
-    /// Crediting elastic slots above `floor` (rather than only slots above
-    /// `yielded_bank_slots`) up to `drafter_bytes + extra_prefill_reserve`
-    /// handles both:
-    /// - discrete GPUs where the elastic partial bank fills all headroom up to
-    ///   `bank_hold_ceiling`, absorbing both the yielded drafter footprint and
-    ///   any unallocated `extra_prefill_reserve()`, and
-    /// - transient over-ceiling pressure spikes where yield happened with
-    ///   `held_before > bank_hold_ceiling`, capping post-yield bank growth
-    ///   below `drafter_bytes + extra_prefill_reserve` even though pressure
-    ///   cleared and the partial bank holds ample elastic slots above `floor`.
+    /// - When `allow_whole` is `true` (used for `pressure_yielded` drafters and
+    ///   Trigger B `counterfactual_revert` restores), credits elastic bank
+    ///   slots above `floor` even if the bank grew into `Whole` residency or
+    ///   sits at/below `yielded_bank_slots`, so transient pressure never causes
+    ///   a one-way permanent drafter lockout while letting counterfactual
+    ///   Trigger A/B decide honestly once the drafter is back.
+    /// - When `allow_whole` is `false` (used for speculative re-probe after an
+    ///   empirical Trigger A/B yield proved plain + larger bank beat drafting),
+    ///   protects `Whole` (`RunStage::Resident`) residency by returning `0`.
     ///
     /// Capping at `drafter_bytes + extra_prefill_reserve` preserves zero
     /// oscillation under standing non-bank pressure: whenever
     /// `held_now - cheap_non_bank > limit`, `(held_now - cheap - R) + drafter_bytes
     /// > limit - extra_prefill_reserve` for every
     /// `R <= drafter_bytes + extra_prefill_reserve`.
-    ///
-    /// Returns `0` for unbanked loads, `Whole` (`RunStage::Resident`) banks
-    /// (never smash `Whole` back to `Partial`), or banks that have not grown
-    /// above `yielded_bank_slots`.
-    fn elastic_bank_growth_since_yield(&self, max_reclaim: u64) -> u64 {
+    fn reclaimable_elastic_bank_bytes(&self, max_reclaim: u64, allow_whole: bool) -> u64 {
         if max_reclaim == 0 {
             return 0;
         }
         let Some(bank) = self.family.expert_bank() else {
             return 0;
         };
-        if self.is_bank_whole_resident(bank) {
+        if !allow_whole && self.is_bank_whole_resident(bank) {
             return 0;
         }
         let current_slots = bank.slots();
@@ -3888,12 +3966,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             Some(plan) => {
                 let floor = plan.floor();
                 let current = current_slots.min(plan.ceiling);
-                let base = self
-                    .drafter_yield
-                    .yielded_bank_slots
-                    .max(floor)
-                    .min(plan.ceiling);
-                if current <= base {
+                if current <= floor {
                     return 0;
                 }
                 let charge = |slots| {
@@ -3915,12 +3988,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 let floor = target.shape.floor_slots();
                 let ceiling = target.shape.saturation_slots();
                 let current = current_slots.min(ceiling);
-                let base = self
-                    .drafter_yield
-                    .yielded_bank_slots
-                    .max(floor)
-                    .min(ceiling);
-                if current <= base {
+                if current <= floor {
                     return 0;
                 }
                 (target.charge)(current).saturating_sub((target.charge)(floor))
@@ -3934,16 +4002,16 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
 
     /// Before `try_bind_component(ReservationLane::Head)` calls `claim_growth`,
     /// synchronously reclaim up to `restore_bank_reclaim_bytes` from cheap
-    /// caches (`Spare`, `Table`) and the partial expert bank (`Bank`) whenever
-    /// restoring the drafter would otherwise push holdings past the device hold
-    /// limit (`min(bank_hold_ceiling, cap) - extra_prefill_reserve`).
+    /// caches (`Spare`, `Table`) and elastic `CacheKind::Bank` slots above
+    /// `floor` whenever restoring the drafter would otherwise push holdings
+    /// past the device hold limit (`min(bank_hold_ceiling, cap) - extra_prefill_reserve`).
     ///
     /// Without this bank-first step, `claim_growth` reclaims in ascending
-    /// `Value` order — where a warm partial `Bank` often outvalues `GraphSlots`
+    /// `Value` order — where a warm `Bank` often outvalues `GraphSlots`
     /// (`IdleClass`) and `Prefix` — either evicting `GraphSlots`/`Prefix`
-    /// instead of shrinking back the bank slots that grew into the yielded
-    /// drafter's footprint, or leaving `held_now > bank_hold_ceiling` so the
-    /// next flight boundary immediately re-fires `reclaim_over_bank_ceiling`.
+    /// instead of shrinking back elastic bank slots, or leaving
+    /// `held_now > bank_hold_ceiling` so the next flight boundary immediately
+    /// re-fires `reclaim_over_bank_ceiling`.
     pub(super) fn reclaim_bank_growth_for_drafter_restore(&mut self, need: u64) {
         let budget = self.drafter_yield.restore_bank_reclaim_bytes;
         if budget == 0 || need == 0 {
@@ -3953,7 +4021,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             self.drafter_yield.clear_restore_bank_reclaim();
             return;
         };
-        if self.is_bank_whole_resident(bank) {
+        if self.is_bank_whole_resident(bank) && !self.drafter_yield.restore_allows_whole_bank {
             self.drafter_yield.clear_restore_bank_reclaim();
             return;
         }
@@ -3983,15 +4051,17 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             budget,
             reclaimed,
             remaining_budget = self.drafter_yield.restore_bank_reclaim_bytes,
-            "reclaimed elastic partial-bank growth before restoring drafter"
+            allows_whole = self.drafter_yield.restore_allows_whole_bank,
+            "reclaimed elastic bank slots before restoring drafter"
         );
     }
 
-    /// Whether restoring the yielded drafter's device footprint fits within
-    /// the device store's hold ceiling alongside a live `Whole`
-    /// (`RunStage::Resident`) expert bank (after yielding lower-value caches
-    /// `Spare`, `GraphSlots`, and releasable `Prefix`) without shrinking the
-    /// `Whole` bank back to `Partial` SSD streaming.
+    /// Whether restoring a non-pressure (empirical Trigger A/B) yielded
+    /// drafter's device footprint fits within the device store's hold ceiling
+    /// alongside a live `Whole` (`RunStage::Resident`) expert bank (after
+    /// yielding lower-value caches `Spare`, `GraphSlots`, and releasable
+    /// `Prefix`) without shrinking the `Whole` bank back to `Partial` SSD
+    /// streaming.
     fn drafter_fits_beside_whole_bank(&self) -> bool {
         let drafter_bytes = self.drafter_restore_bytes();
         if drafter_bytes == 0 {
@@ -4022,8 +4092,10 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     /// within the device store's hold limit (`min(bank_hold_ceiling, cap)` for
     /// banked loads, or `min(budget, cap)` for unbanked loads) WITHOUT
     /// detaching warm `IdleClass` (`CacheKind::GraphSlots`) or evicting
-    /// retained `CacheKind::Prefix`, while crediting elastic partial-bank
-    /// growth that expanded into the yielded drafter's footprint.
+    /// retained `CacheKind::Prefix`, while crediting reclaimable elastic
+    /// `CacheKind::Bank` slots above `floor` (both `Partial` and `Whole`,
+    /// capped at `drafter_bytes + extra_prefill_reserve` so standing non-bank
+    /// pressure above `limit` still stays `false` with zero oscillation).
     fn drafter_fits_without_pressure(&self) -> bool {
         let drafter_bytes = self.drafter_restore_bytes();
         if drafter_bytes == 0 {
@@ -4044,7 +4116,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         let cheap_releasable = est
             .releasable_spare()
             .saturating_add(est.cache_of(CacheKind::Table))
-            .saturating_add(self.elastic_bank_growth_since_yield(max_bank_reclaim));
+            .saturating_add(self.reclaimable_elastic_bank_bytes(max_bank_reclaim, true));
         let needed_after = est
             .held_now()
             .saturating_sub(cheap_releasable)
@@ -4074,14 +4146,16 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         let counterfactual_revert = self.drafter_yield.pending_restore_at_idle;
         let speculative_reprobe_due = self.drafter_yield.counterfactual.is_none()
             && decode_steps >= self.drafter_yield.next_reprobe_at_steps;
+        let pressure_yielded = self.drafter_yield.pressure_yielded;
         if !counterfactual_revert {
             if !speculative_reprobe_due {
                 return;
             }
-            if self.drafter_yield.pressure_yielded && !self.drafter_fits_without_pressure() {
-                return;
-            }
-            if self
+            if pressure_yielded {
+                if !self.drafter_fits_without_pressure() {
+                    return;
+                }
+            } else if self
                 .family
                 .expert_bank()
                 .is_some_and(|bank| self.is_bank_whole_resident(bank))
@@ -4090,16 +4164,23 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 return;
             }
         }
-        let restore_bank_reclaim = self.elastic_bank_growth_since_yield(
+        let allow_whole_reclaim = pressure_yielded || counterfactual_revert;
+        let restore_bank_reclaim = self.reclaimable_elastic_bank_bytes(
             self.drafter_restore_bytes()
                 .saturating_add(self.extra_prefill_reserve()),
+            allow_whole_reclaim,
         );
-        self.drafter_yield
-            .open_reprobe(decode_steps, restore_bank_reclaim, counterfactual_revert);
+        self.drafter_yield.open_reprobe(
+            decode_steps,
+            restore_bank_reclaim,
+            allow_whole_reclaim,
+            counterfactual_revert,
+        );
         tracing::info!(
             decode_steps,
             current_slots,
             restore_bank_reclaim,
+            allow_whole_reclaim,
             forced_restore = counterfactual_revert,
             backoff = self.drafter_yield.backoff,
             "runtime drafter yield re-probe window opened at idle"
