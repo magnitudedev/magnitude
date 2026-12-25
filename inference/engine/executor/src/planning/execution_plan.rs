@@ -989,18 +989,18 @@ impl ExecutionPlanDraft {
         }
         // On a streamed MoE bank, target verify launches are bounded by
         // `decode_rows` (`<= VERIFY_ROWS = 16`). Keeping `max_drafting_slots`
-        // at 16–32 for a block drafter (DFlash/DSpark) inflates the shared
-        // readout workspace (`slots * proposals * vocab`) and recorded draft
-        // graphs by ~160–240 MB, stealing resident expert slots for concurrent
-        // draft batches that a streamed bank can never verify at once. Cap to 4
-        // concurrent drafting slots while preserving full proposal width.
-        const STREAMED_BLOCK_DRAFTING_SLOTS_CAP: usize = 4;
-        if matches!(self.policy.method, crate::PlannedMethod::DFlash { .. })
-            && self.policy.limits.max_drafting_slots > STREAMED_BLOCK_DRAFTING_SLOTS_CAP
+        // at 16–32 for any drafter (DFlash/DSpark or chained MTP) inflates the
+        // shared readout workspace (`slots * proposals * vocab`) and sealed
+        // drafter graphs for concurrent draft batches that a streamed bank can
+        // never verify at once. Cap to `STREAMED_DRAFTING_SLOTS_CAP` while
+        // preserving full proposal width.
+        const STREAMED_DRAFTING_SLOTS_CAP: usize = 4;
+        if self.policy.method.drafts()
+            && self.policy.limits.max_drafting_slots > STREAMED_DRAFTING_SLOTS_CAP
         {
-            let capped = self.with_drafting_slots_cap(STREAMED_BLOCK_DRAFTING_SLOTS_CAP);
+            let capped = self.with_drafting_slots_cap(STREAMED_DRAFTING_SLOTS_CAP);
             let capped_ceiling = BankCeiling {
-                whole: ceiling.whole.with_drafting_slots_cap(STREAMED_BLOCK_DRAFTING_SLOTS_CAP),
+                whole: ceiling.whole.with_drafting_slots_cap(STREAMED_DRAFTING_SLOTS_CAP),
                 ceiling: ceiling.ceiling,
                 places: ceiling.places,
             };
@@ -2354,14 +2354,12 @@ impl ExecutionPlanDraft {
         if let Some(short) = mandatory.host_short(floor_charge, budget)? {
             return Ok(Err(short));
         }
-        if let Some(deficit_bytes) = budget.single_allocation_shortfall(floor_charge) {
-            return Ok(Err(NoBank::Short {
-                resource: crate::ResourceKind::DeviceMemory,
-                deficit_bytes,
-                required: floor_charge.largest_single_allocation_bytes,
-                available: budget.max_allocation_bytes,
-                single_allocation: true,
-            }));
+        // Reject an infeasible mandatory floor before entering the pass ladder:
+        // otherwise `budget.room` saturates to 0 and `floor_bytes + floor_room`
+        // would falsely admit `floor_bytes > budget.device.available` in
+        // `fit_bank_pass_candidates`.
+        if let Some(short) = mandatory_floor_short(budget, mandatory, floor_charge)? {
+            return Ok(Err(short));
         }
         let prices = super::prices::measured(match prices {
             Priced::Measured(prices) => prices.of_bank(whole, definition)?,
@@ -2965,14 +2963,8 @@ impl ExecutionPlanDraft {
         if let Some(short) = mandatory.host_short(&floor_charge, budget)? {
             return Ok(Err(short));
         }
-        if let Some(deficit_bytes) = budget.single_allocation_shortfall(&floor_charge) {
-            return Ok(Err(NoBank::Short {
-                resource: crate::ResourceKind::DeviceMemory,
-                deficit_bytes,
-                required: floor_charge.largest_single_allocation_bytes,
-                available: budget.max_allocation_bytes,
-                single_allocation: true,
-            }));
+        if let Some(short) = mandatory_floor_short(budget, &mandatory, &floor_charge)? {
+            return Ok(Err(short));
         }
         let mandatory_bytes = floor_charge
             .store_demands(mandatory.device.topology(), mandatory.device.executor())
@@ -4115,6 +4107,29 @@ fn load_confirm<'a>(
         }
         Ok(Err(whole.short.expect("whole.short is Some")))
     }
+}
+
+/// Single-owner mandatory floor fit check shared by `settle_bank` and
+/// `settle_bank_at`: fits `charge` against `budget` (falling back to startup
+/// demand when live headroom is below structural capacity and the full
+/// workload fits capacity, matching `load_confirm`).
+fn mandatory_floor_short(
+    budget: &super::MemoryBudget,
+    draft: &ExecutionPlanDraft,
+    charge: &AssessmentMemoryCharge,
+) -> Result<Option<NoBank>, PlanError> {
+    let fit = if budget.live_below_capacity() && budget.fits_capacity(draft, charge)? {
+        budget.fit_startup(draft, charge)?
+    } else {
+        budget.fit_whole(draft, charge)?
+    };
+    Ok(fit.short.map(|deficit_bytes| NoBank::Short {
+        resource: limiting_resource(fit.limiting),
+        deficit_bytes,
+        required: fit.limiting_required,
+        available: fit.limiting_available,
+        single_allocation: fit.single_allocation_short,
+    }))
 }
 
 /// Map a `WholeFit`'s limiting domain role to its [`crate::ResourceKind`].
@@ -11809,6 +11824,210 @@ mod tests {
         assert!(
             matches!(roomy_placed, Placed::Whole(_)),
             "ample headroom beyond resident + cushion ({resident_total} + {cushion}) must still admit Whole cleanly",
+        );
+    }
+
+    #[test]
+    fn causal_mtp_uses_target_kv_codec_and_caps_streamed_drafting_slots() {
+        let mut definition = crate::planning::fixtures::with_mtp_head(
+            crate::planning::fixtures::fixture_definition(),
+        );
+        definition.decoder.context_limit = 65_536;
+        let manifest = crate::planning::fixtures::fixture_manifest(&definition);
+        let mtp = PlannedMethod::Mtp {
+            greedy_proposals: 3,
+            sampled_proposals: 3,
+            widths: crate::DraftWidths::Adaptive,
+        };
+        let mut limits = crate::planning::fixtures::LIMITS;
+        limits.max_drafting_slots = 16;
+        let load = ModelLoadPlan::derive(
+            &manifest,
+            &definition,
+            ComponentSelection { head: true, vision: false },
+            seismic::Layout::Rows16,
+            mtp,
+            limits,
+        )
+        .unwrap();
+        // 1. Causal MTP head KV layout must match target's AffineK8V4 codec rather than Dense BF16.
+        let state = crate::ResourcePlanner::state_plan(
+            &definition,
+            &load,
+            mtp,
+            KvCodec::AffineK8V4,
+            limits,
+            crate::ResourceCapacity {
+                domain_bytes: 4 * 1024 * 1024 * 1024,
+                tensor_operations: crate::TensorOperations::Absent,
+                allocations: seismic::NativeAllocations::EXACT,
+            },
+        )
+        .unwrap();
+        let (_, _, head_history, _, _, _) = state.into_layout_parts();
+        let head_comp = &head_history[0].components()[0];
+        assert_eq!(
+            head_comp.codec.encoding(),
+            magnitude_state::HistoryEncoding::Affine,
+            "causal MTP head attention must use target AffineK8V4 KV codec, got {:?}",
+            head_comp.codec
+        );
+        // 2. Program plan's Head attention slot must also use AffineK8V4.
+        let programs = load.program_plan(&definition, KvCodec::AffineK8V4).unwrap();
+        let head_slot = programs.head().unwrap().blocks()[0];
+        assert_eq!(
+            head_slot.attention.history.encoding(),
+            magnitude_state::HistoryEncoding::Affine,
+            "causal MTP head program plan must use AffineK8V4 attention codec"
+        );
+        // 3. Assessment memory terms must price causal MTP head with AffineK8V4 too
+        //    (strictly less history_per_token than Dense).
+        let affine_terms = crate::planning::AssessmentMemoryTerms::derive(
+            &definition,
+            &load,
+            ComponentSelection { head: true, vision: false },
+            KvCodec::AffineK8V4,
+            mtp,
+            limits,
+        )
+        .unwrap();
+        let dense_terms = crate::planning::AssessmentMemoryTerms::derive(
+            &definition,
+            &load,
+            ComponentSelection { head: true, vision: false },
+            KvCodec::Dense,
+            mtp,
+            limits,
+        )
+        .unwrap();
+        assert!(affine_terms.history_per_token < dense_terms.history_per_token);
+
+        // 4. Streamed MTP banks cap max_drafting_slots to <= 4.
+        let (_, _, device) = recorded(
+            seismic::fixtures::recorded::m4_pro(),
+            BackendName::Metal,
+            0,
+            seismic::GraphCost::None,
+        );
+        let mut moe_def = crate::planning::fixtures::with_mtp_head(
+            crate::planning::fixtures::routed_fixture_definition(
+                crate::planning::fixtures::RoutedShape {
+                    layers: 8,
+                    experts: 64,
+                    selected: 8,
+                    hidden: 1024,
+                    intermediate: 256,
+                },
+            ),
+        );
+        moe_def.decoder.context_limit = 8_192;
+        let moe_manifest = crate::planning::fixtures::fixture_manifest(&moe_def);
+        let draft = ExecutionPlanner::prepare(
+            &device,
+            &moe_manifest,
+            &moe_def,
+            ComponentSelection { head: true, vision: false },
+            ExecutionPath::Native,
+            mtp,
+            KvCodec::AffineK8V4,
+            limits,
+        )
+        .unwrap();
+        assert_eq!(draft.policy().limits().max_drafting_slots, 16);
+        let prices = synthetic();
+        let cap = super::MemoryBudget::of_stable(draft.device()).unwrap().capacity();
+        let bound = HeldBound::of(None, cap);
+        let ceiling = draft.bank_ceiling(&moe_def, bound, Some(&prices)).unwrap().unwrap();
+        let whole_bytes = ceiling.whole.allocation_bytes(&moe_def).unwrap();
+        let floor_slots = ceiling.whole.bank().floor();
+        let floor_bytes = ceiling
+            .whole
+            .resized(floor_slots, ceiling.ceiling, PassLaunches::FLOOR)
+            .unwrap()
+            .allocation_bytes(&moe_def)
+            .unwrap();
+        let tight = super::MemoryBudget::fixed(floor_bytes + (whole_bytes - floor_bytes) / 2, None);
+        let (streamed, ()) = draft
+            .with_held_experts(&moe_def, bound, &prices, &tight, |_, _| Ok::<_, PlanError>(Ok(())))
+            .unwrap()
+            .unwrap();
+        assert!(
+            streamed.draft().policy().limits().max_drafting_slots <= 4,
+            "streamed MTP must cap max_drafting_slots to <= 4, got {}",
+            streamed.draft().policy().limits().max_drafting_slots,
+        );
+    }
+
+    #[test]
+    fn settle_bank_rejects_over_budget_floor_even_when_shortlist_exceeds_deficit() {
+        use crate::planning::fixtures::{LIMITS, RoutedShape, routed_fixture_definition, with_mtp_head};
+
+        let (_, _, device) = recorded(
+            seismic::fixtures::recorded::m4_pro(),
+            BackendName::Metal,
+            0,
+            seismic::GraphCost::None,
+        );
+        let mut definition = with_mtp_head(routed_fixture_definition(RoutedShape {
+            layers: 16,
+            experts: 64,
+            selected: 8,
+            hidden: 1024,
+            intermediate: 128,
+        }));
+        let vocab = 65_536u64;
+        let hidden = definition.decoder.hidden;
+        definition.decoder.vocabulary = vocab;
+        definition.decoder.entry.embedding.shape = vec![vocab, hidden];
+        definition.decoder.exit.output.shape = vec![vocab, hidden];
+        let manifest = crate::planning::fixtures::fixture_manifest(&definition);
+        let draft = ExecutionPlanner::prepare(
+            &device,
+            &manifest,
+            &definition,
+            ComponentSelection { head: true, vision: false },
+            ExecutionPath::Native,
+            PlannedMethod::Mtp {
+                greedy_proposals: 3,
+                sampled_proposals: 3,
+                widths: crate::DraftWidths::Adaptive,
+            },
+            KvCodec::AffineK8V4,
+            LIMITS,
+        )
+        .unwrap();
+        assert!(draft.load().has_draft_shortlist());
+        let shortlist_bytes = draft.load().draft_shortlist_bytes().unwrap();
+        assert!(shortlist_bytes > 0);
+        let prices = synthetic();
+        let cap = super::MemoryBudget::of_stable(draft.device()).unwrap().capacity();
+        let bound = HeldBound::of(None, cap);
+        let ceiling = draft.bank_ceiling(&definition, bound, Some(&prices)).unwrap().unwrap();
+        let floor_slots = ceiling.whole.bank().floor();
+        let floor_bytes = ceiling
+            .whole
+            .resized(floor_slots, ceiling.ceiling, PassLaunches::FLOOR)
+            .unwrap()
+            .allocation_bytes(&definition)
+            .unwrap();
+        // Set budget strictly below `floor_bytes` by a deficit smaller than `shortlist_bytes`:
+        // `settle_bank` must reject the over-budget floor directly (even when `confirm` is permissive).
+        let deficit = (shortlist_bytes / 2).max(1);
+        let over_budget = super::MemoryBudget::fixed(floor_bytes.saturating_sub(deficit), None);
+        let mut held = HeldCharges::<AssessmentMemoryCharge>::default();
+        let res = ExecutionPlanDraft::settle_bank(
+            &ceiling,
+            bound,
+            &definition,
+            &prices,
+            &mut held,
+            &over_budget,
+            &mut |_, _| Ok::<_, PlanError>(Ok(())),
+        )
+        .unwrap();
+        assert!(
+            matches!(res, Err(NoBank::Short { .. })),
+            "settle_bank must reject over-budget mandatory floor directly instead of saturating floor_room to 0"
         );
     }
 }

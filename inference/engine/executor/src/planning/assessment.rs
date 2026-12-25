@@ -2614,8 +2614,13 @@ impl AssessmentMemoryTerms {
         } else {
             Vec::new()
         };
-        let layout =
-            ModelStateLayout::derive(&definition.decoder, &drafter, codec, method.draft_rows())?;
+        let layout = ModelStateLayout::derive_with_drafter_codec(
+            &definition.decoder,
+            &drafter,
+            codec,
+            super::resources::drafter_kv_codec(definition, codec),
+            method.draft_rows(),
+        )?;
         let history_per_token = history_row_bytes(&layout.target_history)?
             .checked_add(history_row_bytes(&layout.head_history)?)
             .ok_or("history row bytes overflow")?;
