@@ -32,6 +32,19 @@ describe("harness environment", () => {
       expect(process.env).toEqual(before)
     },
   ))
+  it("keeps the environment of a shell that exports functions", () => fixture(
+    `exec /bin/bash -c 'module() { local tool=nvm; echo "$tool"; }; export -f module; export PATH="/test/tools:/usr/bin:/bin" MAGNITUDE_ENV_TEST="first\nsecond=2"; eval "$1"' bash "$2"`, async shell => {
+      const result = await run(resolveHarnessEnvironment({ environment: { SHELL: shell, PATH: "/usr/bin:/bin" } }))
+      expect(result.PATH).toBe("/test/tools:/usr/bin:/bin")
+      expect(result.MAGNITUDE_ENV_TEST).toBe("first\nsecond=2")
+    },
+  ))
+  it("rejects a listing mixed with other shell output", () => fixture(
+    `exec /bin/sh -c "\${2%%/usr/bin/env*} printf 'Loading profile\\nPATH=/garbled\\0'; \${2#*env -0;}"`, async shell => {
+      const environment = { SHELL: shell, PATH: "/usr/bin:/bin" }
+      expect(await run(resolveHarnessEnvironment({ environment }))).toEqual(environment)
+    },
+  ))
   it("falls back to login-only or inherited environment", () => fixture(
     '[ "$1" = "-ilc" ] && exit 3\nexport MAGNITUDE_ENV_TEST=fallback\nexec /bin/sh -c "$2"', async shell => {
       expect((await run(resolveHarnessEnvironment({ environment: { SHELL: shell } }))).MAGNITUDE_ENV_TEST).toBe("fallback")
