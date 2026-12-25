@@ -284,7 +284,7 @@ describe("Finding 2 & 3 encoded-row and compaction-boundary invariants", () => {
     const skillRes = await Effect.runPromise(
       skillTool.execute({ name: "long-skill" }, toolCtx(root, [{ name: "long-skill", description: "Long", path: skillDir }])).pipe(Effect.provide(BunContext.layer)),
     )
-    const boundedSkill = await Effect.runPromise(
+    const { content: boundedSkill } = await Effect.runPromise(
       boundToolOutput(skillRes.content, { sessionDirectory: root, limitBytes: 512, keep: "head" }).pipe(Effect.provide(BunContext.layer)),
     )
     const skillEncoded = JSON.stringify(encodeEvent({
