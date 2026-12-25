@@ -59,6 +59,53 @@ struct exec_state {
     size_t max_steps = JINJA_DEFAULT_MAX_STEPS;
     size_t max_output_bytes = JINJA_DEFAULT_MAX_OUTPUT_BYTES;
     size_t max_collection_size = JINJA_DEFAULT_MAX_COLLECTION_SIZE;
+    bool fixed_max_steps = false;
+
+    void set_fixed_max_steps(size_t limit) {
+        max_steps = limit;
+        fixed_max_steps = true;
+    }
+
+    // Scale step budget with input size so legitimate quadratic message scans
+    // (e.g. tool-call lookup over long agent histories) succeed, while tiny or
+    // crafted inputs remain tightly bounded and runaway loops still hit a hard ceiling.
+    void scale_step_budget(size_t max_array_len, size_t total_nodes) {
+        if (fixed_max_steps) {
+            return;
+        }
+        uint64_t quad = 0;
+        if (max_array_len > 0) {
+            const uint64_t n = static_cast<uint64_t>(max_array_len);
+            if (n > JINJA_MAX_STEPS_CEILING / 64 / n) {
+                quad = JINJA_MAX_STEPS_CEILING;
+            } else {
+                quad = 64ULL * n * n;
+            }
+        }
+        uint64_t linear = 0;
+        if (total_nodes > 0) {
+            const uint64_t k = static_cast<uint64_t>(total_nodes);
+            if (k > JINJA_MAX_STEPS_CEILING / 128) {
+                linear = JINJA_MAX_STEPS_CEILING;
+            } else {
+                linear = 128ULL * k;
+            }
+        }
+        uint64_t budget = static_cast<uint64_t>(JINJA_DEFAULT_MAX_STEPS);
+        if (quad >= JINJA_MAX_STEPS_CEILING - budget) {
+            budget = JINJA_MAX_STEPS_CEILING;
+        } else {
+            budget += quad;
+        }
+        if (linear >= JINJA_MAX_STEPS_CEILING - budget) {
+            budget = JINJA_MAX_STEPS_CEILING;
+        } else {
+            budget += linear;
+        }
+        if (budget > max_steps) {
+            max_steps = static_cast<size_t>(budget);
+        }
+    }
 
     void check_step(size_t cost = 1) {
         if (cost > max_steps || steps > max_steps - cost) {
@@ -75,6 +122,32 @@ struct exec_state {
         if (count > max_collection_size) {
             throw std::runtime_error("template collection exceeded size limit (" + std::to_string(max_collection_size) + ")");
         }
+    }
+};
+
+// Lazy state for a `for` loop's `loop` variable, materialized only if the body reads `loop`.
+struct active_loop_state {
+    const std::vector<value> * items = nullptr;
+    size_t index = 0;
+    value materialized;
+
+    value & materialize() {
+        if (!materialized) {
+            auto loop_obj = mk_val<value_object>();
+            loop_obj->has_builtins = false; // loop object has no builtins
+            const size_t len = items->size();
+            loop_obj->insert("index", mk_val<value_int>(index + 1));
+            loop_obj->insert("index0", mk_val<value_int>(index));
+            loop_obj->insert("revindex", mk_val<value_int>(len - index));
+            loop_obj->insert("revindex0", mk_val<value_int>(len - index - 1));
+            loop_obj->insert("first", mk_val<value_bool>(index == 0));
+            loop_obj->insert("last", mk_val<value_bool>(index == len - 1));
+            loop_obj->insert("length", mk_val<value_int>(len));
+            loop_obj->insert("previtem", index > 0 ? (*items)[index - 1] : mk_val<value_undefined>("previtem"));
+            loop_obj->insert("nextitem", index < len - 1 ? (*items)[index + 1] : mk_val<value_undefined>("nextitem"));
+            materialized = std::move(loop_obj);
+        }
+        return materialized;
     }
 };
 
@@ -110,19 +183,32 @@ struct context {
           state(parent.state),
           current_time(parent.current_time),
           is_get_stats(parent.is_get_stats),
-          env(parent.env) {}
+          env(parent.env) {
+        if (parent.active_loop && !parent.active_loop_shadowed) {
+            env["loop"] = parent.active_loop->materialize();
+        }
+    }
 
     value * find_val(const std::string & name) {
+        if (active_loop && !active_loop_shadowed && name == "loop") {
+            return &active_loop->materialize();
+        }
         auto it = env.find(name);
         return it == env.end() ? nullptr : &it->second;
     }
 
     value get_val(const std::string & name) {
+        if (active_loop && !active_loop_shadowed && name == "loop") {
+            return active_loop->materialize();
+        }
         auto it = env.find(name);
         return it == env.end() ? mk_val<value_undefined>(name) : it->second;
     }
 
     void set_val(const std::string & name, const value & val) {
+        if (active_loop && name == "loop") {
+            active_loop_shadowed = true;
+        }
         if (iteration_assignments) {
             auto it = env.find(name);
             iteration_assignments->emplace_back(name, it != env.end() ? it->second : nullptr);
@@ -135,6 +221,24 @@ struct context {
             env[name] = val;
         }
     }
+
+    value save_env_binding(const std::string & name) const {
+        auto it = env.find(name);
+        return it != env.end() ? it->second : nullptr;
+    }
+
+    void restore_env_binding(const std::string & name, value prev) {
+        if (prev) {
+            env[name] = std::move(prev);
+        } else {
+            env.erase(name);
+        }
+    }
+
+    // Active `for` loop state for lazy `loop` object creation. Null outside a loop body;
+    // a copied context materializes `loop` into its own `env` and starts with null.
+    mutable active_loop_state * active_loop = nullptr;
+    bool active_loop_shadowed = false;
 
     // Each assignment made while a loop iteration runs, with the value its name had (null when it
     // had none), so the iteration's scope ends with it: Jinja gives every iteration of a loop body
@@ -157,6 +261,9 @@ struct context {
         auto obj = mk_val<value_object>();
         for (const auto & pair : env) {
             obj->insert(pair.first, pair.second);
+        }
+        if (active_loop && !active_loop_shadowed) {
+            obj->insert("loop", active_loop->materialize());
         }
         printf("Context Variables:\n%s\n", value_to_json(obj, 2).c_str());
     }

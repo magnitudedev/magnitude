@@ -42,7 +42,7 @@ static void caps_try_execute(jinja::program & prog,
     ctx.is_get_stats = track_stats;
     // Capability probes run on tiny synthetic conversations at model-inspection time.
     // Use tight execution budgets so crafted templates fail fast without exhausting memory or CPU.
-    ctx.state->max_steps = 200000;
+    ctx.state->set_fixed_max_steps(200000);
     ctx.state->max_output_bytes = 4 * 1024 * 1024;
     ctx.state->max_collection_size = 10000;
     jinja::global_from_json(ctx, input, track_stats);

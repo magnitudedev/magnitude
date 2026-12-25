@@ -303,6 +303,16 @@ escapes ASCII DEL (`0x7F`) in double-quoted GBNF literals and catches `unsupport
 to return `std::nullopt` rather than throwing out of Gemma 4 grammar construction, and `foreach_function`
 returns early when `tools` is not a JSON array instead of indexing a non-array JSON value.
 
+Patch 0056 scales the Jinja execution step budget (`exec_state::scale_step_budget`) from the
+2,000,000 base limit up to a 100,000,000 hard ceiling based on input array length and total JSON
+nodes via `global_from_json` (#873, #878), so templates with quadratic message/tool scans (Muse
+Glimmer 1.5, Inkling 2, DeepSeek V3.2, Gemma 4) render long agent tool-call histories cleanly while
+empty/small inputs remain tightly bounded at 2M, capability probes stay pinned at 200K via
+`set_fixed_max_steps`, and runaway loops still hit the safety ceiling cleanly. It also routes
+`range()` through `exec_state::check_step` and streamlines `for_statement::execute_impl` to avoid
+per-loop environment map copies, per-item `std::function` closures, and eager 9-key `loop` object
+allocations unless `loop` is read.
+
 To refresh the extraction, use the provenance record and patch series in a maintainer workflow,
 then check in the resulting patched sources. Source preparation is deliberately not part of a
 consumer build.
