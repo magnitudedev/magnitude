@@ -303,6 +303,15 @@ escapes ASCII DEL (`0x7F`) in double-quoted GBNF literals and catches `unsupport
 to return `std::nullopt` rather than throwing out of Gemma 4 grammar construction, and `foreach_function`
 returns early when `tools` is not a JSON array instead of indexing a non-array JSON value.
 
+Patch 0056 scales the default Jinja execution step budget (`JINJA_DEFAULT_MAX_STEPS`, 2M) with the
+caller's input size inside `global_from_json` when the caller has not overridden `max_steps`. Real
+chat templates that resolve `tool_call_id` or scan conversation history quadratically across
+`messages` and `tool_calls` (such as Muse Glimmer 1.5 and Gemma 4) previously hit the flat 2M step
+limit around 175 tool calls well below the model's context window. Small/empty inputs keep the exact
+2M cap, capability probes keep their explicit 200k cap (`caps.cpp`), and scaled renders stay bounded
+by a hard 64M ceiling (`JINJA_MAX_SCALED_STEPS`) computed with saturated arithmetic and iterative
+JSON traversal.
+
 To refresh the extraction, use the provenance record and patch series in a maintainer workflow,
 then check in the resulting patched sources. Source preparation is deliberately not part of a
 consumer build.

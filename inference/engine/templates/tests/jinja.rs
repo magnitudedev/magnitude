@@ -534,3 +534,94 @@ fn memory_and_cpu_exhaustion_payloads_are_bounded() {
     )
     .is_err());
 }
+
+#[test]
+fn long_tool_call_conversation_scales_step_budget_without_lifting_small_input_cap() {
+    const MUSE_GLIMMER_1_5: &str = include_str!("assets/Muse-Glimmer-1.5-30B.jinja");
+    let template = Template::new(MUSE_GLIMMER_1_5, &Default::default()).unwrap();
+
+    // Reproduces #873 and #878: ~175+ tool calls without explicit tool `name` trigger
+    // quadratic `tool_call_id` resolution across history in Muse-Glimmer-1.5-30B.jinja.
+    let mut messages = vec![serde_json::json!({"role": "system", "content": "You are a helpful assistant."})];
+    messages.push(serde_json::json!({"role": "user", "content": "Run the diagnostic sequence."}));
+    for i in 0..220 {
+        let id = format!("call_{i}");
+        messages.push(serde_json::json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{
+                "id": id,
+                "type": "function",
+                "function": {
+                    "name": "read_file",
+                    "arguments": format!(r#"{{"path":"/workspace/file_{i}.rs","offset":0,"limit":50}}"#)
+                }
+            }]
+        }));
+        messages.push(serde_json::json!({
+            "role": "tool",
+            "tool_call_id": id,
+            "content": format!("ok:{i}")
+        }));
+    }
+
+    let mut req = magnitude_templates::Request::new(messages, 1_700_000_000);
+    req.tools = vec![serde_json::json!({
+        "type": "function",
+        "function": {
+            "name": "read_file",
+            "description": "Read a file slice",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "offset": {"type": "integer"},
+                    "limit": {"type": "integer"}
+                },
+                "required": ["path"]
+            }
+        }
+    })];
+
+    let start = std::time::Instant::now();
+    let prepared = template.prepare(&req).expect("220 tool-call turns should render within scaled step budget");
+    let elapsed = start.elapsed();
+    assert!(prepared.description().prompt.contains("ok:219"));
+    assert!(
+        elapsed < std::time::Duration::from_secs(15),
+        "220 tool-call turns took unexpectedly long: {elapsed:?}"
+    );
+
+    // Small/empty inputs keep the exact 2M step cap.
+    let small_err = try_render(
+        "{% for i in range(5000) %}{% for j in range(5000) %}{% endfor %}{% endfor %}",
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        small_err.contains("step limit (2000000)"),
+        "expected small-input cap 2000000, got: {small_err}"
+    );
+
+    // Even with a large message history pushing the budget to its ceiling,
+    // unbounded nested loops still terminate cleanly at the 64M hard cap.
+    let loop_tpl = Template::new(
+        "{% for i in range(70) %}{% set _ = range(1000000) %}{% endfor %}",
+        &Default::default(),
+    )
+    .unwrap();
+    let mut padded = serde_json::Map::new();
+    padded.insert(
+        "messages".into(),
+        serde_json::Value::Array(
+            (0..800)
+                .map(|i| serde_json::json!({"role": "user", "content": format!("m{i}")}))
+                .collect(),
+        ),
+    );
+    let cap_err = loop_tpl.render(&padded, 946684800).unwrap_err().to_string();
+    assert!(
+        cap_err.contains("step limit (64000000)"),
+        "expected hard ceiling 64000000, got: {cap_err}"
+    );
+}

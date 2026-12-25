@@ -2397,11 +2397,84 @@ bool value_compare(const value & a, const value & b, value_compare_op op) {
     return result;
 }
 
+static size_t sat_add(size_t a, size_t b) noexcept {
+    return a > std::numeric_limits<size_t>::max() - b ? std::numeric_limits<size_t>::max() : a + b;
+}
+
+static size_t sat_mul(size_t a, size_t b) noexcept {
+    if (a == 0 || b == 0) {
+        return 0;
+    }
+    return a > std::numeric_limits<size_t>::max() / b ? std::numeric_limits<size_t>::max() : a * b;
+}
+
+// Scale the default step budget with the caller's input size so legitimate long conversations
+// on quadratic chat templates (e.g. O(M*(M+T)) tool_call_id lookups across M messages and T
+// tool calls) do not fail at the 2M baseline while tiny/empty inputs keep the exact 2M limit
+// and all executions stay strictly capped at JINJA_MAX_SCALED_STEPS.
+static size_t step_budget_for_input(const common_json & json_obj) {
+    size_t msg_count = 0;
+    size_t tool_call_count = 0;
+    for (auto it = json_obj.begin(); it != json_obj.end(); ++it) {
+        if (it.key() == "messages" && it.value().is_array()) {
+            const auto & msgs = it.value();
+            msg_count = msgs.size();
+            for (const auto & msg : msgs) {
+                if (!msg.is_object()) {
+                    continue;
+                }
+                for (auto mit = msg.begin(); mit != msg.end(); ++mit) {
+                    if (mit.key() == "tool_calls" && mit.value().is_array()) {
+                        tool_call_count = sat_add(tool_call_count, mit.value().size());
+                    }
+                }
+            }
+            break;
+        }
+    }
+
+    const size_t quad_pairs = sat_mul(msg_count, sat_add(msg_count, tool_call_count));
+    size_t budget = sat_add(JINJA_DEFAULT_MAX_STEPS, sat_mul(quad_pairs, JINJA_STEPS_PER_MSG_TOOL_PAIR));
+    if (budget >= JINJA_MAX_SCALED_STEPS) {
+        return JINJA_MAX_SCALED_STEPS;
+    }
+
+    const size_t remaining_budget = JINJA_MAX_SCALED_STEPS - budget;
+    const size_t max_nodes_needed = (remaining_budget / JINJA_STEPS_PER_INPUT_NODE) + 1;
+    size_t node_count = 0;
+    std::vector<const common_json *> stack;
+    stack.push_back(&json_obj);
+    while (!stack.empty() && node_count < max_nodes_needed) {
+        const common_json * cur = stack.back();
+        stack.pop_back();
+        ++node_count;
+        if (cur->is_array()) {
+            for (const auto & el : *cur) {
+                stack.push_back(&el);
+            }
+        } else if (cur->is_object()) {
+            for (auto it = cur->begin(); it != cur->end(); ++it) {
+                stack.push_back(&it.value());
+            }
+        }
+    }
+
+    // Preserve the exact 2M baseline for empty or minimal inputs.
+    if (msg_count == 0 && node_count <= 64) {
+        return JINJA_DEFAULT_MAX_STEPS;
+    }
+    budget = sat_add(budget, sat_mul(node_count, JINJA_STEPS_PER_INPUT_NODE));
+    return std::min(budget, JINJA_MAX_SCALED_STEPS);
+}
+
 template<>
 void global_from_json(context & ctx, const common_json & json_obj, bool mark_input) {
     // printf("global_from_json: %s\n" , json_obj.dump(2).c_str());
     if (json_obj.is_null() || !json_obj.is_object()) {
         throw std::runtime_error("global_from_json: input JSON value must be an object");
+    }
+    if (ctx.state && ctx.state->max_steps == JINJA_DEFAULT_MAX_STEPS) {
+        ctx.state->max_steps = step_budget_for_input(json_obj);
     }
     for (auto it = json_obj.begin(); it != json_obj.end(); ++it) {
         JJ_DEBUG("global_from_json: setting key '%s'", it.key().c_str());

@@ -13,6 +13,9 @@ namespace jinja {
 #endif
 
 static constexpr size_t JINJA_DEFAULT_MAX_STEPS           = 2000000;           // 2M AST evals / loop steps
+static constexpr size_t JINJA_MAX_SCALED_STEPS            = 64000000;          // 64M hard ceiling for large chat inputs
+static constexpr size_t JINJA_STEPS_PER_INPUT_NODE        = 64;                // linear budget per JSON input node
+static constexpr size_t JINJA_STEPS_PER_MSG_TOOL_PAIR     = 128;               // quadratic budget per message x (message + tool_call)
 static constexpr size_t JINJA_DEFAULT_MAX_OUTPUT_BYTES    = 64 * 1024 * 1024;  // 64 MiB
 static constexpr size_t JINJA_DEFAULT_MAX_COLLECTION_SIZE = 1000000;           // 1M items per collection op
 static constexpr int    JINJA_MAX_JSON_INDENT             = 128;               // max spaces per JSON indent level
