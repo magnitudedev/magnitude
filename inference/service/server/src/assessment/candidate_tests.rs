@@ -2961,6 +2961,12 @@ async fn a_local_inspection_reads_each_file_at_most_once() {
     assert_eq!(drafter_reads.reads().0, 1, "an unchanged drafter is not read again");
 }
 
+pub(crate) fn write_test_dense_llama(path: &std::path::Path) {
+    let mut gguf = llama(7, Encoding::Q8_0);
+    gguf.set("llama.context_length", Meta::U32(65_536));
+    write_complete(path, &gguf);
+}
+
 fn write_complete(path: &std::path::Path, gguf: &Gguf) {
     let (header, length) = gguf.bytes();
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -8013,4 +8019,178 @@ async fn hf_assessment_and_curated_drafter_pairing_write_zero_work_or_inspection
         walk_files(&cache_root.join("indexes/inspections/gguf")).is_empty(),
         "HF candidate assessment must never write indexes/inspections/gguf"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn exact_catalog_target_discovers_local_sibling_drafter_and_explicit_other() {
+    let fixture = fixture(Vec::new()).await;
+    let folder = tempfile::tempdir().expect("local folder");
+    let target_gguf = llama(7, Encoding::Q8_0);
+    write_complete(&folder.path().join("llama-Q8_0.gguf"), &target_gguf);
+    let mut sibling_drafter = dflash(HIDDEN);
+    sibling_drafter.set("general.name", Meta::Str("DFlash-EQ4".into()));
+    write_complete(
+        &folder.path().join("llama-DFlash-EQ4.gguf"),
+        &sibling_drafter,
+    );
+
+    let drafters = fixture
+        .candidates
+        .drafters(DrafterCandidatesRequest::Candidate {
+            candidate: ModelCandidate {
+                source: CandidateSource::Local {
+                    path: folder.path().to_path_buf(),
+                },
+                target: vec!["llama-Q8_0.gguf".to_owned()],
+                projector: None,
+                drafter: None,
+                context: ContextChoice::Auto,
+            },
+            other: None,
+        })
+        .await
+        .expect("drafter candidates")
+        .candidates;
+
+    assert!(
+        drafters.iter().any(|candidate| {
+            candidate.category == DrafterCategory::NextToModel
+                && candidate.name == "llama-DFlash-EQ4.gguf"
+                && matches!(candidate.verdict, DrafterVerdict::Bound { .. })
+        }),
+        "exact catalog target in a local folder must discover sibling drafter next to it: {drafters:#?}"
+    );
+    assert_eq!(
+        drafters[0].name, "llama-DFlash-EQ4.gguf",
+        "local sibling drafter must be preferred ahead of curated remote drafter: {drafters:#?}"
+    );
+
+    let explicit_local = folder.path().join("llama-DFlash-EQ4.gguf");
+    let catalog_with_other = fixture
+        .candidates
+        .drafters(DrafterCandidatesRequest::Model {
+            model_id: fixture.catalog_id.clone(),
+            other: Some(explicit_local.display().to_string()),
+        })
+        .await
+        .expect("explicit local drafter on HF catalog model");
+    assert_eq!(
+        catalog_with_other.entered,
+        Some(DrafterReference::Local {
+            path: explicit_local.clone(),
+        }),
+        "explicit local drafter path on catalog model must resolve to entered=Some(Local): {catalog_with_other:#?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hub_enrichment_failure_does_not_contaminate_local_fit_state() {
+    Box::pin(async {
+        use magnitude_service_contracts::models::{ModelRoot, ModelRootKind};
+        use magnitude_service_models::CustomModelEnrichment as _;
+
+        let directory = tempfile::tempdir().expect("tempdir");
+        let hf_cache = directory.path().join("hf-cache");
+        let repo_root = hf_cache.join("models--community--Llama-Finetune-GGUF");
+        let blob_path = repo_root.join("blobs").join("a".repeat(64));
+        write_complete(&blob_path, &llama(7, Encoding::Q8_0));
+        let snapshot_dir = repo_root.join("snapshots").join(commit('c'));
+        std::fs::create_dir_all(&snapshot_dir).expect("snapshot dir");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&blob_path, snapshot_dir.join("llama-Q8_0.gguf"))
+            .expect("symlink");
+        #[cfg(not(unix))]
+        write_complete(&snapshot_dir.join("llama-Q8_0.gguf"), &llama(7, Encoding::Q8_0));
+
+        let closed_listener =
+            std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
+        let closed_port = closed_listener.local_addr().expect("addr").port();
+        drop(closed_listener);
+
+        let mut config = InventoryConfig::with_roots(
+            directory.path().join("models"),
+            directory.path().join("cache"),
+        )
+        .expect("inventory config");
+        config.hub_endpoint = Some(format!("http://127.0.0.1:{closed_port}"));
+        config.local_models = LocalModelsConfiguration {
+            roots: vec![ModelRoot {
+                kind: ModelRootKind::HuggingFaceCache,
+                path: hf_cache,
+                enabled: true,
+            }],
+            ..LocalModelsConfiguration::default()
+        };
+        config.architectures = super::engine_architectures();
+        let models = Arc::new(
+            ManagedModelStore::open(
+                config,
+                Arc::new(|_| Ok::<u64, std::convert::Infallible>(u64::MAX)),
+            )
+            .await
+            .expect("open store"),
+        );
+        models.ensure_model_inventory().await.expect("scan");
+        let catalog = RecommendableModelCatalog {
+            models: Vec::new(),
+            diagnostics: Vec::new(),
+        };
+        let lineage = CatalogLineage::new(Arc::clone(&models), catalog.clone());
+        let resolver = ModelDomainResolver::new(Arc::clone(&models), catalog.clone());
+        let downloads = Arc::new(
+            magnitude_service_models::ManagedModelDownloads::open(Arc::clone(&models))
+                .await
+                .expect("downloads"),
+        );
+        let services = magnitude_service_models::managed_model_services(
+            resolver.clone(),
+            downloads,
+            Arc::new(NoModelEffects),
+            Arc::new(NoModelEffects),
+        )
+        .expect("services");
+        let release = Arc::new(ReleaseCatalog::without_material(catalog).expect("release"));
+        let assessor = Arc::new(ModelAssessor::new(
+            Arc::clone(&models),
+            resolver.clone(),
+            release,
+            cpu_environment(),
+        ));
+        let candidates = ManagedModelCandidates::new(
+            Arc::clone(&assessor),
+            lineage,
+            super::engine_architectures(),
+            services.local.clone(),
+            crate::assessment::HostDevice::new(&crate::device_lock::DeviceLock::default(), false),
+        );
+        let _ = candidates.resolver.set(resolver.clone());
+        let hf_model = &services.local.list_local().await.expect("list").models[0];
+        let hf_cfg = resolver
+            .serving_configuration(&hf_model.model_id)
+            .expect("hf cfg");
+        let hf_target_id = super::bundle_target(&hf_cfg.bundle).id.0.clone();
+
+        assert!(hf_model.model_id.as_str().starts_with("hf:"));
+        assert!(
+            candidates
+                .enrich_model(&hf_model.model_id, super::Reach::Hub)
+                .await
+                .is_err(),
+            "Reach::Hub enrichment must fail when Hub refuses connections"
+        );
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            candidates.enrich_custom_models(&resolver, super::Reach::Hub),
+        )
+        .await;
+        assert!(
+            !candidates.enrichment.knows_local_drafter_fit(
+                &hf_model.model_id,
+                &hf_target_id,
+                ContextChoice::Auto,
+            ),
+            "Reach::Hub enrichment failure must never call record_local_fit_failed"
+        );
+    })
+    .await;
 }
