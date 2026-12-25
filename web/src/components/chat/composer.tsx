@@ -10,7 +10,7 @@ import { FolderPicker, choosePath, useNativeOpenPath } from "../folder-picker"
 import { Button } from "../ui/button"
 import { ActionTooltip } from "../ui/tooltip"
 import { contextLabel } from "./shared"
-import { submitsChatMessage } from "./keyboard"
+import { composingKey, submitsChatMessage } from "./keyboard"
 import { SavedFileChip, userPartsText } from "./transcript"
 import { useOpenInPanel } from "../panel/state"
 import { matchingSkills, usePickableSkills } from "./skills"
@@ -466,9 +466,10 @@ export function Composer({
               }
             }}
             onKeyDown={(event) => {
+              if (composingKey(event.nativeEvent.isComposing, event.keyCode)) return
               // A chip goes whole: Backspace after it or Delete before it removes the mention and its space.
               const node = event.currentTarget
-              if ((event.key === "Backspace" || event.key === "Delete") && node.selectionStart === node.selectionEnd && !event.nativeEvent.isComposing) {
+              if ((event.key === "Backspace" || event.key === "Delete") && node.selectionStart === node.selectionEnd) {
                 const hit = mentionAtCaret(draft.text, draft.mentions, node.selectionStart, event.key)
                 if (hit !== undefined) {
                   event.preventDefault()
@@ -478,13 +479,13 @@ export function Composer({
                   return
                 }
               }
-              if (skillOptions.length > 0 && !event.nativeEvent.isComposing) {
+              if (skillOptions.length > 0) {
                 if (event.key === "ArrowDown") { event.preventDefault(); setHighlight((highlight + 1) % skillOptions.length); return }
                 if (event.key === "ArrowUp") { event.preventDefault(); setHighlight((highlight + skillOptions.length - 1) % skillOptions.length); return }
                 if (event.key === "Enter" || event.key === "Tab") { event.preventDefault(); chooseSkill(skillOptions[Math.min(highlight, skillOptions.length - 1)]!); return }
                 if (event.key === "Escape") { event.preventDefault(); setSkillQuery(undefined); return }
               }
-              if (mention !== undefined && candidates.length > 0 && !event.nativeEvent.isComposing) {
+              if (mention !== undefined && candidates.length > 0) {
                 const selected = candidates[Math.min(highlight, candidates.length - 1)]!
                 if (event.key === "ArrowDown") { event.preventDefault(); setHighlight((highlight + 1) % candidates.length); return }
                 if (event.key === "ArrowUp") { event.preventDefault(); setHighlight((highlight + candidates.length - 1) % candidates.length); return }
@@ -492,12 +493,12 @@ export function Composer({
                 if (event.key === "Enter" || event.key === "Tab") { event.preventDefault(); choose(selected); return }
                 if (event.key === "Escape") { event.preventDefault(); setMention(undefined); return }
               }
-              if (onToggleExpanded && (event.metaKey || event.ctrlKey) && event.shiftKey && event.key.toLowerCase() === "e" && !event.nativeEvent.isComposing) {
+              if (onToggleExpanded && (event.metaKey || event.ctrlKey) && event.shiftKey && event.key.toLowerCase() === "e") {
                 event.preventDefault()
                 onToggleExpanded()
                 return
               }
-              if (expanded && onToggleExpanded && event.key === "Escape" && !event.nativeEvent.isComposing) {
+              if (expanded && onToggleExpanded && event.key === "Escape") {
                 event.preventDefault()
                 onToggleExpanded()
                 return
@@ -603,7 +604,7 @@ function AddMenu({ cwd, onSkill, onFiles, onFolder, onUpload, input }: { cwd: st
                   <button type="button" aria-label="Back" className="chat-skill-back" onClick={() => { setChoosingSkill(false); setQuery("") }}><ArrowLeftIcon /></button>
                   <MagnifyingGlassIcon aria-hidden="true" className="size-4 shrink-0 opacity-60" />
                   <input autoFocus type="search" aria-label="Search skills" placeholder="Search skills" value={query} onChange={(event) => setQuery(event.target.value)}
-                    onKeyDown={(event) => { if (event.key === "Enter" && shown[0]) { event.preventDefault(); onSkill(shown[0]); changeOpen(false) } }} />
+                    onKeyDown={(event) => { if (event.key === "Enter" && shown[0] && !composingKey(event.nativeEvent.isComposing, event.keyCode)) { event.preventDefault(); onSkill(shown[0]); changeOpen(false) } }} />
                 </div>
                 <div className="chat-popover-list" role="listbox" aria-label="Skills">
                   {shown.map((skill) => (
