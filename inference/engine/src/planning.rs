@@ -152,45 +152,37 @@ pub fn plan_resident(
     })
 }
 
-/// Extra device memory headroom above a whole-resident 512-row plan required
-/// to promote prefill launches to 2048 rows (+~570 MiB workspace).
-pub const PREFILL_2048_HEADROOM_BYTES: u64 = 2 << 30;
-/// Extra device memory headroom above a whole-resident 512-row plan required
-/// to promote prefill launches to 4096 rows (+~1.33 GiB workspace).
-pub const PREFILL_4096_HEADROOM_BYTES: u64 = 4 << 30;
+pub const PROMOTED_PREFILL_ROWS: [usize; 3] = [4096, 2048, 1024];
 
-/// The VRAM-gated prefill launch row count for a whole-resident load on
-/// `backend` with `headroom_bytes` spare device memory beyond the 512-row
-/// whole-resident plan (weights, KV state, and 512-row scratch).
-///
-/// Only [`PrefillAllowance::Auto`] on CUDA and Metal promotes; tight budgets,
-/// streamed loads, explicit prefill budgets (including explicit 512), and
-/// other backends preserve the requested token allowance verbatim.
-pub const fn vram_gated_prefill_rows(
-    backend: seismic::BackendName,
-    prefill: PrefillAllowance,
-    headroom_bytes: u64,
-) -> usize {
-    let PrefillAllowance::Auto = prefill else {
-        return prefill.tokens();
-    };
-    let current_rows = prefill.tokens();
-    if !matches!(backend, seismic::BackendName::Cuda | seismic::BackendName::Metal) {
-        return current_rows;
-    }
-    if headroom_bytes >= PREFILL_4096_HEADROOM_BYTES {
-        4096
-    } else if headroom_bytes >= PREFILL_2048_HEADROOM_BYTES {
-        2048
-    } else {
-        current_rows
-    }
+/// Only [`PrefillAllowance::Auto`] on CUDA and Metal promotes; explicit
+/// prefill budgets (including explicit 512) and other backends preserve the
+/// requested token allowance verbatim.
+pub const fn prefill_promotes(backend: seismic::BackendName, prefill: PrefillAllowance) -> bool {
+    matches!(prefill, PrefillAllowance::Auto)
+        && matches!(backend, seismic::BackendName::Cuda | seismic::BackendName::Metal)
 }
 
-/// When a whole-resident load on CUDA or Metal has ample VRAM headroom beyond
-/// its auto 512-row plan, promote `max_launch_rows` and `max_prefill_rows`
-/// to `4096` (or `2048`), keeping the original 512-row whole plan if a larger
-/// launch class would not fit whole.
+fn widens_prefill_alone(
+    base: &ExecutionPlanDraft,
+    promoted: &ExecutionPlanDraft,
+    rows: usize,
+) -> bool {
+    let (held, limits) = (base.policy().limits(), promoted.policy().limits());
+    let whole_bank = |plan: &ExecutionPlanDraft| plan.load().expert_bank().map(|bank| bank.whole());
+    limits.max_prefill_rows == rows
+        && limits.max_drafting_slots == held.max_drafting_slots
+        && promoted.policy().method() == base.policy().method()
+        && promoted.programs().target().embedding() == base.programs().target().embedding()
+        && whole_bank(promoted) == whole_bank(base)
+}
+
+/// Promote a whole-resident load's `max_launch_rows` and `max_prefill_rows` on
+/// CUDA and Metal to the largest of [`PROMOTED_PREFILL_ROWS`] that
+/// [`widens_prefill_alone`], keeping the auto 512-row plan if none does.
+///
+/// No headroom is kept for the wider workspace: `prefill_arena` is elastic,
+/// and each prefill launches the widest row class that fits beside saved
+/// prompts and a resident bank (`ExecutorDomain::fitting_prefill_rows`).
 fn promote_whole_prefill<C: HeldCharge>(
     manifest: &ExecutionManifest,
     selected: &SelectedDevice,
@@ -201,20 +193,13 @@ fn promote_whole_prefill<C: HeldCharge>(
 ) -> Result<ChargedDraft<C>, ExecutionPlanningError> {
     check_recording(&whole)?;
     let current_rows = whole.draft().policy().limits().max_prefill_rows;
-    let headroom = budget
-        .room(whole.draft(), whole.charge())
-        .map_err(ExecutionPlanningError::Plan)?;
-    let target_rows =
-        vram_gated_prefill_rows(selected.info.backend(), manifest.service.prefill, headroom);
-    if target_rows <= current_rows {
+    if !prefill_promotes(selected.info.backend(), manifest.service.prefill) {
         return Ok(whole);
     }
-    let candidates: &[usize] = if target_rows >= 4096 {
-        &[4096, 2048]
-    } else {
-        &[2048]
-    };
-    for &rows in candidates {
+    for rows in PROMOTED_PREFILL_ROWS {
+        if rows <= current_rows {
+            break;
+        }
         let mut promoted_manifest = manifest.clone();
         promoted_manifest.service.prefill = PrefillAllowance::Explicit(rows);
         let Ok(promoted_resident) = plan_resident(&promoted_manifest, selected) else {
@@ -227,7 +212,9 @@ fn promote_whole_prefill<C: HeldCharge>(
             &promoted_prices,
             budget,
         ) {
-            if check_recording(&promoted_whole).is_ok() {
+            if widens_prefill_alone(whole.draft(), promoted_whole.draft(), rows)
+                && check_recording(&promoted_whole).is_ok()
+            {
                 return Ok(promoted_whole);
             }
         }
@@ -352,29 +339,18 @@ fn promote_streamed_prefill<C: HeldCharge>(
     ) {
         return streamed;
     }
-    let base_elastic_home = !base_bank.whole() && base_bank.may_hold_homes();
-    let max_rows = if base_elastic_home {
-        // An elastic bank whose ceiling reaches `max_slots` runs short contexts
-        // at full `RunStage::Resident` speed (zero streaming misses to amortize).
-        // Gate prefill row promotion with the exact same single-owner headroom
-        // ladder (`vram_gated_prefill_rows`) used by `promote_whole_prefill` so
-        // tight discrete GPUs never double `GroupBuffers` + `prefill_arena` and
-        // crowd out `bank_free()`.
-        let short_headroom = streamed
-            .draft()
-            .short_context_whole_headroom_bytes(streamed.charge(), budget)
-            .unwrap_or(0);
-        let gated = vram_gated_prefill_rows(
-            selected.info.backend(),
-            manifest.service.prefill,
-            short_headroom,
-        );
-        let streamed_cap = if base_places >= 8 * STREAMED_PREFILL_MIN_PLACES {
-            streamed_prefill_max_rows(current_rows, base_places).max(4096)
-        } else {
-            streamed_prefill_max_rows(current_rows, base_places)
-        };
-        streamed_cap.min(gated)
+    // An elastic bank that reaches `max_slots` beside a short context runs it
+    // at full `RunStage::Resident` speed (zero streaming misses to amortize).
+    // A promotion keeps that; the arena of its wider launches is fitted beside
+    // the resident bank at run time, as for `promote_whole_prefill`.
+    let elastic_home = |plan: &ChargedDraft<C>| {
+        plan.draft()
+            .short_context_whole_headroom_bytes(plan.charge(), budget)
+            .is_some_and(|headroom| headroom > 0)
+    };
+    let base_elastic_home = elastic_home(&streamed);
+    let max_rows = if base_elastic_home && base_places >= 8 * STREAMED_PREFILL_MIN_PLACES {
+        PROMOTED_PREFILL_ROWS[0]
     } else {
         streamed_prefill_max_rows(current_rows, base_places)
     };
@@ -392,12 +368,7 @@ fn promote_streamed_prefill<C: HeldCharge>(
     ) else {
         return streamed;
     };
-    let candidates: &[usize] = if max_rows >= 4096 {
-        &[4096, 2048, 1024]
-    } else {
-        &[2048, 1024]
-    };
-    for &rows in candidates {
+    for rows in PROMOTED_PREFILL_ROWS {
         if rows > max_rows || rows <= current_rows {
             continue;
         }
@@ -438,6 +409,9 @@ fn promote_streamed_prefill<C: HeldCharge>(
         if base_bank.whole() && !promoted_bank.whole() {
             continue;
         }
+        if base_elastic_home && !elastic_home(&promoted_streamed) {
+            continue;
+        }
         if !streamed_prefill_retains_bank(
             base_slots,
             base_host_slots,
@@ -457,14 +431,11 @@ fn promote_streamed_prefill<C: HeldCharge>(
         ) else {
             continue;
         };
-        // An elastic bank whose ceiling holds every expert (`may_hold_homes`)
-        // settles to `RunStage::Resident` at short contexts (zero short-context
-        // decode delta between `base` and `promoted`); allow prefill promotion
-        // when both plans retain `may_hold_homes()` and full-context worst-case
-        // streamed decode cost stays within 5%.
+        // Both plans run short contexts from a resident bank (zero
+        // short-context decode delta between them); allow prefill promotion
+        // when full-context worst-case streamed decode cost stays within 5%.
         let valid = |v: f64| v.is_finite() && v > 0.0;
         let elastic_home_upgrade = base_elastic_home
-            && promoted_bank.may_hold_homes()
             && valid(base_costs.decode_step_s)
             && valid(base_costs.prefill_prompt_s)
             && valid(promoted_costs.decode_step_s)
@@ -3378,37 +3349,85 @@ mod tests {
     }
 
     #[test]
-    fn vram_gated_prefill_rows_promotes_by_headroom_and_backend() {
+    fn auto_prefill_promotes_on_cuda_and_metal() {
         for backend in [seismic::BackendName::Cuda, seismic::BackendName::Metal] {
-            // Tight headroom stays at 512.
-            assert_eq!(vram_gated_prefill_rows(backend, PrefillAllowance::Auto, 0), 512);
-            assert_eq!(
-                vram_gated_prefill_rows(backend, PrefillAllowance::Auto, PREFILL_2048_HEADROOM_BYTES - 1),
-                512
-            );
-            // >= 2 GiB promotes to 2048.
-            assert_eq!(
-                vram_gated_prefill_rows(backend, PrefillAllowance::Auto, PREFILL_2048_HEADROOM_BYTES),
-                2048
-            );
-            assert_eq!(
-                vram_gated_prefill_rows(backend, PrefillAllowance::Auto, PREFILL_4096_HEADROOM_BYTES - 1),
-                2048
-            );
-            // >= 4 GiB promotes to 4096.
-            assert_eq!(
-                vram_gated_prefill_rows(backend, PrefillAllowance::Auto, PREFILL_4096_HEADROOM_BYTES),
-                4096
-            );
-            // Explicit budgets (including explicit 512 and sub-decode 8) are preserved verbatim.
-            assert_eq!(vram_gated_prefill_rows(backend, PrefillAllowance::Explicit(8), 64 << 30), 8);
-            assert_eq!(vram_gated_prefill_rows(backend, PrefillAllowance::Explicit(256), 64 << 30), 256);
-            assert_eq!(vram_gated_prefill_rows(backend, PrefillAllowance::Explicit(512), 64 << 30), 512);
-            assert_eq!(vram_gated_prefill_rows(backend, PrefillAllowance::Explicit(1024), 64 << 30), 1024);
+            assert!(prefill_promotes(backend, PrefillAllowance::Auto));
+            for rows in [8, 256, 512, 1024] {
+                assert!(!prefill_promotes(backend, PrefillAllowance::Explicit(rows)));
+            }
         }
-        // CPU and Vulkan stay at 512 regardless of headroom.
         for backend in [seismic::BackendName::Cpu, seismic::BackendName::Vulkan] {
-            assert_eq!(vram_gated_prefill_rows(backend, PrefillAllowance::Auto, 128 << 30), 512);
+            assert!(!prefill_promotes(backend, PrefillAllowance::Auto));
+        }
+    }
+
+    #[test]
+    fn plan_banked_promotes_a_whole_plan_to_the_widest_launch_the_budget_holds() {
+        use magnitude_executor::{
+            AssessmentMemoryCharge, ExecutionPath, MemoryBudget, PlanForm,
+            platform::{DeviceRequest, ReleaseRate},
+        };
+        let cache = tempfile::tempdir().unwrap();
+        let definition = magnitude_executor::fixtures::tiny_definition();
+        let model = crate::options::ModelPolicy::default().resolve(&definition).unwrap();
+        let package = magnitude_executor::fixtures::tiny_manifest(&definition);
+        let catalog = Devices::discover(&[]).unwrap();
+        let Some((manifest, selected)) = [seismic::BackendName::Cuda, seismic::BackendName::Metal]
+            .into_iter()
+            .find_map(|backend| {
+                let candidate = ExecutionManifest::new(
+                    package.clone(),
+                    definition.clone(),
+                    model.clone(),
+                    crate::options::standard_service_limits(),
+                    ExecutionPath::Native,
+                    DeviceRequest::Backend(backend),
+                    Some(cache.path().to_owned()),
+                    Some(cache.path().to_owned()),
+                    ReleaseRate::of_machine(None),
+                )
+                .ok()?;
+                let selected = select_load_device(&catalog, &candidate).ok()?;
+                Some((candidate, selected))
+            })
+        else {
+            return;
+        };
+        let measurements = Measurements::Unavailable { reason: "a test measures nothing".into() };
+        let planned = |prefill, budget: &MemoryBudget| {
+            let mut manifest = manifest.clone();
+            manifest.service.prefill = prefill;
+            let resident = plan_resident(&manifest, &selected).unwrap();
+            let (whole, form) = plan_banked_with_measurements::<AssessmentMemoryCharge>(
+                &manifest, &selected, resident, Some(PlanForm::Whole), budget, &measurements,
+            )
+            .unwrap();
+            assert_eq!(form, PlanForm::Whole);
+            whole
+        };
+        let required = |rows| {
+            let whole = planned(
+                PrefillAllowance::Explicit(rows),
+                &MemoryBudget::fixed(16 << 30, None),
+            );
+            let device = whole.draft().device();
+            whole
+                .charge()
+                .resident_store_demands(device.topology(), device.executor(), true)
+                .unwrap()
+                .allocation_bytes()
+        };
+        let promoted = |bytes| {
+            planned(PrefillAllowance::Auto, &MemoryBudget::fixed(bytes, None))
+                .draft()
+                .policy()
+                .limits()
+                .max_prefill_rows
+        };
+        assert_eq!(promoted(required(512)), 512);
+        for (rows, narrower) in [(1024, 512), (2048, 1024), (4096, 2048)] {
+            assert_eq!(promoted(required(rows)), rows);
+            assert_eq!(promoted(required(rows) - 1), narrower);
         }
     }
 
@@ -3429,21 +3448,12 @@ mod tests {
 
         // Explicit 512 must not be promoted even when Metal or CUDA has generous headroom.
         let explicit_512 = service(512, 32);
-        assert_eq!(
-            vram_gated_prefill_rows(seismic::BackendName::Metal, explicit_512.prefill, 64 << 30),
-            512
-        );
-        assert_eq!(
-            vram_gated_prefill_rows(seismic::BackendName::Cuda, explicit_512.prefill, 64 << 30),
-            512
-        );
+        assert!(!prefill_promotes(seismic::BackendName::Metal, explicit_512.prefill));
+        assert!(!prefill_promotes(seismic::BackendName::Cuda, explicit_512.prefill));
         // Standard auto 512 does promote on Metal/CUDA when headroom is available.
         let auto_service = crate::options::standard_service_limits();
         assert_eq!(auto_service.prefill_tokens(), 512);
-        assert_eq!(
-            vram_gated_prefill_rows(seismic::BackendName::Metal, auto_service.prefill, 64 << 30),
-            4096
-        );
+        assert!(prefill_promotes(seismic::BackendName::Metal, auto_service.prefill));
     }
 
     #[test]
