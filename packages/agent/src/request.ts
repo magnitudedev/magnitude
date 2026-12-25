@@ -16,6 +16,13 @@ import type { ServingModelId } from "@magnitudedev/acn-protocol/schemas/serving-
 import { blobFilePath } from "./blobs"
 import type { AgentModelCapabilities } from "./capabilities"
 import {
+  estimatedPreparedImageBytes,
+  exceedsDecodedImageCapacity,
+  imageDimensions,
+  MAX_REQUEST_PREPARED_IMAGE_BYTES,
+  UNKNOWN_IMAGE_PREPARED_BYTES,
+} from "./images"
+import {
   environmentMessage,
   type HostContext,
   PLAIN_SYSTEM_PROMPT,
@@ -52,6 +59,8 @@ export interface RequestInput {
   readonly tools: boolean
 }
 
+export { estimatedPreparedImageBytes, MAX_REQUEST_PREPARED_IMAGE_BYTES } from "./images"
+
 const MAX_IMAGES = 16
 const IMAGES_AFTER_DROP = 8
 /**
@@ -63,22 +72,48 @@ export const MAX_REQUEST_IMAGE_BYTES = 20 * 1024 * 1024
 /** How many of the oldest images are shown only by their anchor line: dropped in batches, so the cache moves rarely. */
 export const droppedImages = (total: number) => total <= MAX_IMAGES ? 0 : IMAGES_AFTER_DROP * Math.floor((total - (IMAGES_AFTER_DROP + 1)) / IMAGES_AFTER_DROP)
 
+const preparedBytesOf = (image: StoredFile): number =>
+  Option.isSome(image.width) && Option.isSome(image.height)
+    ? estimatedPreparedImageBytes(image.width.value, image.height.value)
+    : UNKNOWN_IMAGE_PREPARED_BYTES
+
+const undecodableImage = (image: StoredFile): boolean =>
+  Option.isSome(image.width) && Option.isSome(image.height)
+    && exceedsDecodedImageCapacity(image.width.value, image.height.value)
+
 /**
- * Selects the oldest images to omit by count (`MAX_IMAGES`) and total raw byte budget (`MAX_REQUEST_IMAGE_BYTES`),
- * always preserving at least the newest image when a single image fits the per-image limit.
+ * Selects the oldest images to omit by count (`MAX_IMAGES`), total raw byte budget (`MAX_REQUEST_IMAGE_BYTES`),
+ * and total prepared pixel tensor budget (`MAX_REQUEST_PREPARED_IMAGE_BYTES`), while dropping any image whose
+ * decoded pixels alone exceed engine capacity so a chat can never wedge on `"prepared image pixels exceed capacity"`.
+ * Always preserves at least the newest decodable image when it fits the per-image limits.
  */
 export const droppedImageIds = (images: ReadonlyArray<StoredFile>): ReadonlySet<StoredFile["id"]> => {
   let dropCount = droppedImages(images.length)
+  const dropped = new Set<StoredFile["id"]>()
   let totalBytes = 0
+  let totalPreparedBytes = 0
+  let keptCount = 0
   for (let i = images.length - 1; i >= dropCount; i -= 1) {
     const next = images[i]!
-    if (totalBytes + next.bytes > MAX_REQUEST_IMAGE_BYTES && i < images.length - 1) {
+    if (undecodableImage(next)) {
+      dropped.add(next.id)
+      continue
+    }
+    const preparedBytes = preparedBytesOf(next)
+    const exceedsRaw = totalBytes + next.bytes > MAX_REQUEST_IMAGE_BYTES
+    const exceedsPrepared = totalPreparedBytes + preparedBytes > MAX_REQUEST_PREPARED_IMAGE_BYTES
+    if ((exceedsRaw || exceedsPrepared) && keptCount > 0) {
       dropCount = i + 1
       break
     }
     totalBytes += next.bytes
+    totalPreparedBytes += preparedBytes
+    keptCount += 1
   }
-  return new Set(images.slice(0, dropCount).map((image) => image.id))
+  for (let i = 0; i < dropCount; i += 1) {
+    dropped.add(images[i]!.id)
+  }
+  return dropped
 }
 
 const field = <K extends string, A>(key: K, value: Option.Option<A>) =>
@@ -237,7 +272,31 @@ export const buildRequest = (input: RequestInput): Effect.Effect<Native.ChatComp
     onSome: (summary) => imagesFromBlocks(summary.content),
   })
   const images = [...summaryImages, ...entries.flatMap(imagesOfEntry)]
-  const dropped = droppedImageIds(images)
+  const prefetchedBlobs = new Map<StoredFile["id"], Uint8Array>()
+  const resolvedImages: ReadonlyArray<StoredFile> = input.capabilities.vision
+    ? yield* Effect.forEach(images, (file) => {
+        if (Option.isSome(file.width) && Option.isSome(file.height)) {
+          return Effect.succeed(file)
+        }
+        const absPath = blobFilePath(path, input.sessionDirectory, file.id)
+        return fs.readFile(absPath).pipe(
+          Effect.option,
+          Effect.map((maybeBytes) => {
+            if (Option.isNone(maybeBytes)) return file
+            prefetchedBlobs.set(file.id, maybeBytes.value)
+            return Option.match(imageDimensions(maybeBytes.value), {
+              onNone: () => file,
+              onSome: ({ width, height }) => ({
+                ...file,
+                width: Option.some(width),
+                height: Option.some(height),
+              }),
+            })
+          }),
+        )
+      })
+    : images
+  const dropped = droppedImageIds(resolvedImages)
 
   const renderFile = (file: StoredFile): Effect.Effect<ReadonlyArray<Part>> => Effect.gen(function* () {
     const absPath = blobFilePath(path, input.sessionDirectory, file.id)
@@ -254,7 +313,10 @@ export const buildRequest = (input: RequestInput): Effect.Effect<Native.ChatComp
       if (dropped.has(file.id)) {
         return [{ type: "text", text: `${anchor}\n[Older image left out to save space; read the file to see it again.]` }]
       }
-      const bytes = yield* fs.readFile(absPath).pipe(Effect.option)
+      const cached = prefetchedBlobs.get(file.id)
+      const bytes = cached !== undefined
+        ? Option.some(cached)
+        : yield* fs.readFile(absPath).pipe(Effect.option)
       return Option.match(bytes, {
         onNone: (): ReadonlyArray<Part> => [{ type: "text", text: `${anchor}\n[The image file is missing.]` }],
         onSome: (data): ReadonlyArray<Part> => [
