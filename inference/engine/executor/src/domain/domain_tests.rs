@@ -6963,3 +6963,165 @@ fn open_group_concludes_queued_successor_and_frees_running_steps() {
     domain.close(r2).unwrap();
     domain.close(r1).unwrap();
 }
+
+/// Regression for #879: a separate drafter whose own embedding table is
+/// streamed (`Holding::Streamed` -> `DeviceTable`, whose directory, landing
+/// staging, and notice live in `Contract::Shared` host-mapped memory on
+/// discrete GPUs) must claim its `ClaimDemand` across both device and host
+/// stores rather than flattening `device + shared` into a device-only claim.
+/// Otherwise `ExecutorDomain::idle_optional()` panics in `Claim::into_cache`
+/// (`claims.rs:605`) with the exact `shared` byte shortfall on the device claim.
+#[test]
+fn discrete_streamed_draft_embedding_component_idles_into_cache_without_shortfall() {
+    use crate::domain::fixtures::loaded;
+    use crate::memory::ledger::CacheKind;
+    use crate::PlannedMethod;
+    use magnitude_artifacts::{
+        Package,
+        gguf::{Encoding, TensorDescriptor},
+    };
+    use magnitude_family_contracts::{
+        BlockAttention, BlockLayout, DraftDefinition, DraftEmbedding, DraftFusion, DraftMask,
+        DraftMethod, ResidualForm, RmsNorm, TapPoint, TokenId, WeightDescriptor,
+    };
+    use magnitude_state::KvCodec;
+    use seismic::BackendName;
+
+    let catalog = seismic::Devices::discover(&[]).expect("devices are discovered");
+    let backend = if crate::test_support::available(&catalog, BackendName::Cuda) {
+        BackendName::Cuda
+    } else {
+        BackendName::Cpu
+    };
+
+    let vocab = crate::streamed_table::STREAMED_TABLE_ROWS + 256;
+    let mut definition = crate::planning::fixtures::fixture_definition();
+    let hidden = definition.decoder.hidden;
+    definition.decoder.vocabulary = vocab;
+    definition.decoder.entry.embedding.shape = vec![vocab, hidden];
+    definition.decoder.exit.output.shape = vec![vocab, hidden];
+    let norm = |name: &str| RmsNorm {
+        weight: WeightDescriptor::stored(name, &[hidden]),
+        epsilon: 1e-6,
+    };
+    definition.draft = Some(DraftDefinition {
+        method: DraftMethod::DFlash,
+        convolutions: None,
+        taps: vec![TapPoint::Exit],
+        fusion: DraftFusion::Linear {
+            projection: WeightDescriptor::stored("draft_fusion", &[hidden, hidden]),
+            norm: norm("draft_fusion_norm"),
+        },
+        context_projections: None,
+        embedding: DraftEmbedding::Own(WeightDescriptor::stored(
+            "draft_token_embd",
+            &[vocab, hidden],
+        )),
+        output: None,
+        embedding_scale: 1.0,
+        residual: ResidualForm::Single,
+        blocks: definition.decoder.blocks.clone(),
+        block_attention: vec![BlockAttention::Bidirectional],
+        output_norm: norm("draft_output_norm"),
+        logit_softcap: Some(0.1),
+        block_size: 2,
+        mask: DraftMask::Token(TokenId(0)),
+        layout: BlockLayout::MaskSlots,
+        input_basis: None,
+    });
+    definition.validate().unwrap();
+
+    let target_manifest = crate::planning::fixtures::fixture_manifest(&definition);
+    let draft = definition.draft.as_ref().unwrap();
+    let mut draft_offset = 0u64;
+    let draft_tensors: Vec<TensorDescriptor> = crate::operators::draft::fusion_weights(draft)
+        .into_iter()
+        .chain(crate::operators::draft::draft_weights(draft).unwrap())
+        .map(|(_, descriptor)| {
+            let nbytes = descriptor.shape.iter().product::<u64>() * 2;
+            let tensor = TensorDescriptor {
+                name: descriptor.name.clone(),
+                shape: descriptor.shape.clone(),
+                encoding: Encoding::F16,
+                offset: draft_offset,
+                nbytes,
+            };
+            draft_offset += nbytes;
+            tensor
+        })
+        .collect();
+
+    let directory = std::env::temp_dir().join(format!(
+        "magnitude-streamed-draft-idle-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&directory).unwrap();
+    let target_path = directory.join("target.gguf");
+    let draft_path = directory.join("draft.gguf");
+    loaded::write_gguf_tensors(&target_manifest.target.tensors, &target_path, &|_| None);
+    loaded::write_gguf_tensors(&draft_tensors, &draft_path, &|_| None);
+
+    let package = Arc::new(
+        Package::open_without_projector(&target_path)
+            .unwrap()
+            .with_draft(&draft_path)
+            .unwrap(),
+    );
+    definition.artifact_identity = package.manifest().identity;
+    let definition = Rc::new(definition);
+
+    let method = PlannedMethod::DFlash {
+        proposals: 1,
+        widths: crate::DraftWidths::Adaptive,
+    };
+    let (mut domain, _bindings, _, _) = loaded::load_read(&loaded::LoadRequest {
+        catalog: &catalog,
+        definition: &definition,
+        package: &package,
+        backend,
+        limits: loaded::limits(4, false, 1, 0),
+        banked: loaded::Banked::Resident,
+        method,
+        codec: KvCodec::Dense,
+        machine: loaded::Machine::Live,
+        pass: None,
+    });
+
+    let head_demand = domain.execution.load().weight_demands().unwrap()[1];
+    assert!(head_demand.device > 0, "streamed draft has device weights");
+    assert!(
+        head_demand.shared > 0,
+        "streamed draft embedding must place DeviceTable directory/landing/notice in shared memory"
+    );
+
+    domain.bind_component(ReservationLane::Head).unwrap();
+    // Before the fix, on discrete GPUs (`has_separate_host()`), `import_component`
+    // over-claimed `head_demand.shared` on the device ledger while `DeviceTable`
+    // allocated those bytes on the host ledger, panicking here in `Claim::into_cache`.
+    domain.idle_optional();
+
+    let ledgers = domain.resources.ledgers().clone();
+    if ledgers.has_separate_host() {
+        assert!(
+            ledgers.host().estimate().cache_of(CacheKind::Drafter) >= head_demand.shared,
+            "idle drafter host cache must hold at least its shared DeviceTable bytes ({} >= {})",
+            ledgers.host().estimate().cache_of(CacheKind::Drafter),
+            head_demand.shared,
+        );
+    }
+    assert!(
+        ledgers.device().estimate().cache_of(CacheKind::Drafter) >= head_demand.device,
+        "idle drafter device cache must hold at least its device weight bytes"
+    );
+
+    domain.unload_component(OptionalComponent::Drafter, ());
+    assert_eq!(ledgers.device().estimate().cache_of(CacheKind::Drafter), 0);
+    assert_eq!(ledgers.host().estimate().cache_of(CacheKind::Drafter), 0);
+
+    drop(domain);
+    let _ = std::fs::remove_dir_all(&directory);
+}

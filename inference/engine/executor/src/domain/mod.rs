@@ -3991,7 +3991,12 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     }
                     return bound;
                 }
-                let head_weights = self.execution.resources().bytes().head_weights;
+                let head_weight_demand = self
+                    .execution
+                    .load()
+                    .head_weight_demand()
+                    .map_err(DomainError::Input)?;
+                let head_device_weights = self.resources.ledgers().placed(&device, head_weight_demand).0;
                 let head_upload_peak = self.execution.load().head_upload_peak_bytes();
                 let available_room = Some(
                     self.memory
@@ -4000,7 +4005,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                         .room_after(self.resources.ledgers())
                         .device
                         .room()
-                        .saturating_sub(head_weights),
+                        .saturating_sub(head_device_weights),
                 );
                 let constants = {
                     let loader = self
@@ -4019,7 +4024,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     .bound_head_demand(self.group_places().get())
                     .map_or(0, |demand| demand.device);
                 self.reclaim_bank_growth_for_drafter_restore(
-                    head_weights
+                    head_device_weights
                         .saturating_add(head_upload_peak)
                         .saturating_add(constants)
                         .saturating_add(head_demand),
@@ -4032,7 +4037,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 let (resident, fresh) = self.import_component(
                     claiming,
                     loader,
-                    head_weights,
+                    head_weight_demand,
                     head_upload_peak,
                 )?;
                 let bound = (|| -> Result<(), DomainError> {
@@ -4174,6 +4179,12 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     }
                     return bound;
                 }
+                let vision_weight_demand = self
+                    .execution
+                    .load()
+                    .vision_weight_demand()
+                    .map_err(DomainError::Input)?;
+                let vision_device_weights = self.resources.ledgers().placed(&device, vision_weight_demand).0;
                 let loader = self
                     .vision_component
                     .loader()
@@ -4185,7 +4196,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                         .room_after(self.resources.ledgers())
                         .device
                         .room()
-                        .saturating_sub(self.execution.resources().bytes().vision_weights),
+                        .saturating_sub(vision_device_weights),
                 );
                 let constants = crate::planning::device_claim_bytes_for_allocations(
                     device.backend(),
@@ -4197,7 +4208,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 let (resident, fresh) = self.import_component(
                     claiming,
                     loader,
-                    self.execution.resources().bytes().vision_weights,
+                    vision_weight_demand,
                     self.execution.load().vision_upload_peak_bytes(),
                 )?;
                 let bound = (|| -> Result<(), DomainError> {
@@ -4226,22 +4237,23 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     }
 
     /// `loader`'s component, imported where it is not yet: its `resident`
-    /// bytes claimed for the import's life, kept by the loader, and its
-    /// upload `peak` (staged through host RAM where that is a store apart)
-    /// claimed only while the import runs, each in `claiming`. Returns
-    /// `(resident, fresh)` where `fresh` is true if this call imported it.
+    /// demand claimed across each store its weights lie in for the import's
+    /// life, kept by the loader, and its upload `peak` (staged through host
+    /// RAM where that is a store apart) claimed only while the import runs,
+    /// each in `claiming`. Returns `(resident, fresh)` where `fresh` is true
+    /// if this call imported it.
     fn import_component<T: Clone>(
         &self,
         claiming: &crate::memory::ledger::Claiming,
         loader: &ComponentLoader<T>,
-        resident: u64,
+        resident: crate::memory::ClaimDemand,
         peak: u64,
     ) -> Result<(T, bool), DomainError> {
         match loader.resident() {
             Some(resident) => Ok((resident, false)),
             None => {
                 use crate::memory::{ClaimDemand, ledger::CommittedKind};
-                let weights = self.claim_growth(claiming, CommittedKind::Component, ClaimDemand { device: resident, ..Default::default() })?;
+                let weights = self.claim_growth(claiming, CommittedKind::Component, resident)?;
                 let upload = self.claim_growth(claiming, CommittedKind::Upload, ClaimDemand { device: peak, staged: peak, ..Default::default() })?;
                 loader
                     .import(weights, upload)

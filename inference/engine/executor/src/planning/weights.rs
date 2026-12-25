@@ -3134,6 +3134,21 @@ impl ModelLoadPlan {
         Ok(ClaimDemand { host: weights.host.checked_add(self.host_tier_bytes()?).ok_or("target import demand overflows")?, ..weights })
     }
 
+    /// The drafter head's weights as its import claims them, each allocation
+    /// in the storage it lies in (`device` for `Contract::DeviceOnly` weights
+    /// and streamed table slots/staging; `shared` for `Contract::Shared` /
+    /// `Contract::Words` streamed table directories, landing staging, and
+    /// notices).
+    pub fn head_weight_demand(&self) -> Result<ClaimDemand, String> {
+        Ok(self.weight_demands()?[1])
+    }
+
+    /// The vision component's weights as its import claims them, each
+    /// allocation in the storage it lies in.
+    pub fn vision_weight_demand(&self) -> Result<ClaimDemand, String> {
+        Ok(self.weight_demands()?[2])
+    }
+
     /// The non-banked target weights imported by `load_target_without_bank`
     /// while the transient `upload_window` is held: excludes the expert bank's
     /// `storage_demand()` (minus absent granules) and `host_tier_bytes()`, both
@@ -8333,6 +8348,109 @@ mod draft_path_floor_tests {
             expected_delta,
             "tied streamed tables must be counted once and match WeightPlan::staging_bytes delta"
         );
+    }
+
+    /// Regression for #879: optional component weight demands (`head_weight_demand`
+    /// and `vision_weight_demand`) must preserve the exact `device` vs `shared`
+    /// split for streamed `DeviceTable` weights (such as Nemotron-3.5-Lightning's
+    /// DFlash own `token_embd.weight` `[131072, 2688]` BF16, whose host-shared
+    /// directory 524,288 B + landing staging 172,032 B + notice 256 B = 696,576 B)
+    /// rather than collapsing into a device-only byte total.
+    #[test]
+    fn head_and_vision_weight_demands_preserve_shared_device_table_split() {
+        let flights = TableFlights {
+            flights: super::super::FlightDepth::SERIAL,
+            lanes: 2,
+            fronts: false,
+        };
+        let make_streamed = |kind: ArtifactComponentKind, name: &str, role: WeightRole| WeightPlan {
+            component: ArtifactComponent {
+                kind,
+                identity: ArtifactIdentity([match kind {
+                    ArtifactComponentKind::Target => 0,
+                    ArtifactComponentKind::Draft => 1,
+                    ArtifactComponentKind::Projector => 2,
+                }; 32]),
+            },
+            role,
+            descriptor: WeightDescriptor::stored(name, [131_072, 2688]),
+            shape: vec![16_416, 2688],
+            source: Element::bf16(),
+            upload: Element::bf16(),
+            resident: Element::bf16(),
+            source_bytes: 16_384 * 2688 * 2,
+            resident_bytes: 16_416 * 2688 * 2,
+            scale: None,
+            bound: 0,
+            slice: crate::mesh::AxisSlice::Full,
+            holding: Holding::Streamed(StreamedRows {
+                table_rows: 131_072,
+                staging_rows: 512,
+                landing_rows: 32,
+                directory: DirectoryForm::Dense,
+                fill: TableFill::Imported(flights),
+            }),
+        };
+        let head_embd = make_streamed(
+            ArtifactComponentKind::Draft,
+            "token_embd.weight",
+            WeightRole {
+                scope: WeightScope::Draft,
+                kind: WeightKind::Embedding,
+            },
+        );
+        let vision_table = make_streamed(
+            ArtifactComponentKind::Projector,
+            "vision_embd.weight",
+            WeightRole {
+                scope: WeightScope::Vision,
+                kind: WeightKind::Embedding,
+            },
+        );
+        let load = ModelLoadPlan {
+            target: Vec::new(),
+            head: Some(HeadWeightsPlan {
+                weights: vec![head_embd],
+                own_history: false,
+                residual_conditioning: None,
+            }),
+            vision: Some(vec![vision_table]),
+            host_tables: Vec::new(),
+            readout_candidates: Vec::new(),
+            readout_choices: Vec::new(),
+            unplaced_output: Vec::new(),
+            streamed_embedding: None,
+            bank: None,
+            record_ports: Some(BackendName::Cuda),
+            recorded_routes: false,
+            decode_rows: magnitude_kernels::constants::VERIFY_ROWS,
+            head_steps: 1,
+            prefill_submission: crate::programs::graph::PrefillSubmission::Graphed,
+            parks_drafter_for_prefill: false,
+            target_readout_vocabulary: None,
+            draft_input_basis: None,
+            role_index: FxHashMap::default(),
+            bank_table_index: FxHashMap::default(),
+        };
+
+        // Nemotron-3.5-Lightning DFlash shared DeviceTable breakdown:
+        // directory (131_072 * 4 = 524_288) + landing (32 * 2688 * 2 = 172_032) + notice (32 * 2 * 4 = 256).
+        const EXPECTED_SHARED: u64 = 524_288 + 172_032 + 256;
+        assert_eq!(EXPECTED_SHARED, 696_576);
+
+        let [_, head_total, vision_total] = weight_bytes_by_component(&load).unwrap();
+        let head_demand = load.head_weight_demand().unwrap();
+        let vision_demand = load.vision_weight_demand().unwrap();
+
+        assert_eq!(head_demand.shared, EXPECTED_SHARED);
+        assert!(head_demand.device > 0);
+        assert_eq!(head_demand.device + head_demand.shared, head_total);
+        assert_eq!(head_demand.host, 0);
+        assert_eq!(head_demand.upload, 0);
+
+        assert_eq!(vision_demand.shared, EXPECTED_SHARED);
+        assert!(vision_demand.device > 0);
+        assert_eq!(vision_demand.device + vision_demand.shared, vision_total);
     }
 }
 

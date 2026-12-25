@@ -3057,7 +3057,7 @@ fn uncharged_recorded_graph_demand(
 #[inline(never)]
 fn reserve_drafter(
     startup: &mut Startup,
-    plan: &ResourcePlan,
+    load: &ModelLoadPlan,
     programs: &AttestedPrograms,
     manifest: &ExecutionManifest,
     head_enabled: bool,
@@ -3068,6 +3068,11 @@ fn reserve_drafter(
         return Ok(None);
     }
     let backend = startup.reader.device().backend();
+    let head_weight_demand = load.head_weight_demand().map_err(internal)?;
+    let head_device_weights = startup
+        .ledgers
+        .placed(startup.reader.device(), head_weight_demand)
+        .0;
     let boundary_bytes = if primes_drafter {
         let decoder = &manifest.definition.decoder;
         manifest.definition.head.as_ref().map_or(
@@ -3084,7 +3089,7 @@ fn reserve_drafter(
             .device
             .room()
             .saturating_sub(unclaimed_target_device_weights)
-            .saturating_sub(plan.bytes().head_weights)
+            .saturating_sub(head_device_weights)
             .saturating_sub(boundary_bytes),
     );
     let head_allocs = programs
@@ -3097,16 +3102,19 @@ fn reserve_drafter(
         available_room,
     )
     .map_err(internal)?;
-    let drafter_device = plan
-        .bytes()
-        .head_weights
-        .checked_add(head_binding_constants)
-        .and_then(|bytes| bytes.checked_add(boundary_bytes))
+    let drafter_extra_device = head_binding_constants
+        .checked_add(boundary_bytes)
+        .ok_or_else(|| internal("drafter reserve bytes overflow"))?;
+    let drafter_demand = head_weight_demand
+        .checked_plus(ClaimDemand {
+            device: drafter_extra_device,
+            ..ClaimDemand::default()
+        })
         .ok_or_else(|| internal("drafter reserve bytes overflow"))?;
     Ok(Some(startup.claim_as(
         "drafter reserve",
         CommittedKind::Component,
-        ClaimDemand { device: drafter_device, ..ClaimDemand::default() },
+        drafter_demand,
     )?))
 }
 
@@ -3162,7 +3170,6 @@ fn allocate_target_resources(
 fn open_target_bank_after_import(
     startup: &mut Startup,
     device: &seismic::Device,
-    plan: &ResourcePlan,
     programs: &AttestedPrograms,
     manifest: &ExecutionManifest,
     package: &Arc<Package>,
@@ -3186,7 +3193,7 @@ fn open_target_bank_after_import(
     startup.reading = startup.reader.settled_read(&startup.ledgers);
     let drafter_reserve = reserve_drafter(
         startup,
-        plan,
+        execution_plan.load(),
         programs,
         manifest,
         head_enabled,
@@ -3473,7 +3480,6 @@ fn import_target(
         let (sized_plan, sized_planned, drafter) = open_target_bank_after_import(
             &mut startup,
             &device,
-            &plan,
             &programs,
             manifest,
             package,
@@ -3494,7 +3500,7 @@ fn import_target(
     } else if execution_plan.load().expert_bank().is_some() {
         drafter_reserve = reserve_drafter(
             &mut startup,
-            &plan,
+            execution_plan.load(),
             &programs,
             manifest,
             head_enabled,
@@ -3611,7 +3617,10 @@ fn assemble_domain(
                 drop(drafter_reserve);
                 drop(request_slot);
             });
-            let head_weights = execution_plan.resources().bytes().head_weights;
+            let head_weight_demand = execution_plan
+                .load()
+                .head_weight_demand()
+                .map_err(internal)?;
             let head_peak = execution_plan.load().head_upload_peak_bytes();
             let import_result = startup.ledgers.changes().change(|keeping| {
                 let claiming = &keeping.claims();
@@ -3622,7 +3631,7 @@ fn assemble_domain(
                         &startup.reading,
                         startup.reader.device(),
                         CommittedKind::Component,
-                        ClaimDemand { device: head_weights, ..ClaimDemand::default() },
+                        head_weight_demand,
                     )
                     .map_err(|short| refused("the drafter head weights", short, &startup.ledgers))?;
                 let upload = startup
@@ -3711,14 +3720,21 @@ fn assemble_domain(
                 .vision_graphs()
                 .and_then(|vg| vg.max_runtime_slot_demand(&device).ok())
                 .map_or(0, |demand| startup.ledgers.placed(&device, demand).0);
-            let vision_need = bytes
-                .vision_weights
+            let vision_device_weights = execution_plan
+                .load()
+                .vision_weight_demand()
+                .map_or(bytes.vision_weights, |d| startup.ledgers.placed(&device, d).0);
+            let head_device_weights = execution_plan
+                .load()
+                .head_weight_demand()
+                .map_or(bytes.head_weights, |d| startup.ledgers.placed(&device, d).0);
+            let vision_need = vision_device_weights
                 .saturating_add(vision_consts)
                 .saturating_add(vision_upload.max(vision_runtime));
             let unified = startup.ledgers.host().store() == startup.ledgers.device().store();
             if !unified && head_enabled {
                 // Discrete GPU: drafter head parks to host RAM during vision encode.
-                vision_need.saturating_sub(bytes.head_weights)
+                vision_need.saturating_sub(head_device_weights)
             } else {
                 vision_need
             }
