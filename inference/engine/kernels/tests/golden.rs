@@ -26,8 +26,12 @@
 //! library) and `all`.
 
 use magnitude_ggml::Encoding;
-use seismic::dynamic::{Function, Module, Scalar, SignatureType, Tensor, TensorAccess, Value};
-use seismic::{BackendName, Device, Element, Layout, NativeSpecialization};
+use seismic::dynamic::{
+    Error, Function, Module, Scalar, SignatureType, Tensor, TensorAccess, Value,
+};
+use seismic::{
+    BackendName, Device, Element, Layout, NativeSpecialization, SlabFill, SlabRegion, SlabTensor,
+};
 use seismic_lang::checked::{CheckedModule, NativeImplementation, NativeSpecializationError};
 use seismic_lang::entry::ElementBindings;
 use seismic_lang::registry::{bf16_round, f16_bits};
@@ -36,7 +40,9 @@ use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
+mod common;
 mod gguf_formats;
 
 use gguf_formats::{Format, Rng};
@@ -303,7 +309,18 @@ enum Arg {
         shape: Vec<u64>,
         bytes: Vec<u8>,
     },
+    Region {
+        banks: Rc<Banks>,
+        region: usize,
+    },
     Scalar(Scalar),
+}
+
+const SLAB_BANKS: u64 = 2;
+
+struct Banks {
+    count: u64,
+    regions: Vec<(SlabRegion, Vec<u8>)>,
 }
 
 /// One call shape.
@@ -349,6 +366,27 @@ impl Ctx {
             shape: shape.to_vec(),
             bytes: dense_bytes(element, values),
         }
+    }
+    fn slabs(&self, banks: &Banks) -> SlabTensor {
+        let regions = banks
+            .regions
+            .iter()
+            .map(|(region, _)| region.clone())
+            .collect::<Vec<_>>();
+        let slabs = common::slab_tensor(&self.device, SLAB_BANKS, banks.count, &regions);
+        for start in (0..banks.count).step_by(SLAB_BANKS as usize) {
+            slabs.add_slab(SlabFill::Zeroed).unwrap();
+            let end = banks.count.min(start + SLAB_BANKS);
+            for (region, (_, bytes)) in banks.regions.iter().enumerate() {
+                let bank_bytes = bytes.len() / banks.count as usize;
+                slabs
+                    .region_rows(region, start, end - start)
+                    .unwrap()
+                    .write_from_host(&bytes[start as usize * bank_bytes..end as usize * bank_bytes])
+                    .unwrap();
+            }
+        }
+        slabs
     }
     fn ints(&self, shape: &[u64], values: &[i32]) -> Arg {
         Arg::Shared(self.tensor(Element::i32(), shape, &i32_bytes(values)))
@@ -895,6 +933,27 @@ fn recurrent_case(
     }
     segments.extend([rows as i32, rows as i32]);
     let b = slots.len() as u64;
+    let region = |element, row_shape: &[usize], values: &[f32]| {
+        (
+            SlabRegion {
+                element,
+                row_shape: row_shape.iter().map(|&extent| extent as u64).collect(),
+            },
+            dense_bytes(element, values),
+        )
+    };
+    let banks = Rc::new(Banks {
+        count: banks as u64,
+        regions: vec![
+            region(a, &[CONVOLUTION - 1 + TAPE, channels], &window),
+            region(f32e(), &[VALUE_HEADS, STATE, STATE], &delta),
+            region(f32e(), &[TAPE, tape_row], &tape),
+        ],
+    });
+    let bank_region = |region| Arg::Region {
+        banks: banks.clone(),
+        region,
+    };
     let gguf = ctx.gguf();
     let convolution = gguf.f32s("blk.0.ssm_conv1d.weight");
     Case {
@@ -923,26 +982,14 @@ fn recurrent_case(
                 &[b],
                 &slots.iter().map(|s| s.following as i32).collect::<Vec<_>>(),
             ),
-            ctx.dense_mut(
-                a,
-                &[
-                    banks as u64,
-                    (CONVOLUTION - 1 + TAPE) as u64,
-                    channels as u64,
-                ],
-                &window,
-            ),
-            ctx.dense_mut(
-                f32e(),
-                &[banks as u64, VALUE_HEADS as u64, STATE as u64, STATE as u64],
-                &delta,
-            ),
-            ctx.dense_mut(f32e(), &[banks as u64, TAPE as u64, tape_row as u64], &tape),
+            bank_region(0),
+            bank_region(1),
+            bank_region(2),
             f32s(1e-6 * STATE as f32),
             f32s(1e-6),
             Arg::Scalar(Scalar::Bool(grouped)),
             i32s(0),
-            Arg::Scalar(Scalar::U32(banks as u32)),
+            Arg::Scalar(Scalar::U32(SLAB_BANKS as u32)),
         ],
     }
 }
@@ -1187,7 +1234,11 @@ fn readout_project_rows(ctx: &Ctx) -> Vec<Variant> {
             Variant {
                 label: label.into(),
                 elements: vec![("OW", dense.unwrap_or_else(|| ctx.resident(wf))), ("A", a)],
-                statics: vec![("V", VOCABULARY_SLICE as u64), ("D", HIDDEN as u64)],
+                statics: vec![
+                    ("V", VOCABULARY_SLICE as u64),
+                    ("D", HIDDEN as u64),
+                    ("S", VOCABULARY_SLICE as u64),
+                ],
                 every_configuration: every,
                 cases,
             }
@@ -1251,7 +1302,7 @@ fn draft_rows(ctx: &Ctx) -> Vec<Variant> {
                 ("HN", norm_element),
                 ("CW", element(combine_format)),
             ],
-            statics: vec![],
+            statics: vec![("D", HIDDEN as u64)],
             every_configuration: true,
             cases,
         }
@@ -2300,7 +2351,8 @@ fn vision_attention(ctx: &Ctx) -> Vec<Variant> {
                 label: label.into(),
                 elements: vec![("A", a)],
                 statics: vec![
-                    ("H", heads as u64),
+                    ("KV", heads as u64),
+                    ("G", 1),
                     ("P", p as u64),
                     ("NQ", 0),
                     ("NV", 0),
@@ -2734,7 +2786,11 @@ fn run(
     ctx: &Ctx,
     kernel: &seismic::dynamic::Kernel,
     case: &Case,
-) -> Result<Vec<(String, String)>, String> {
+) -> Result<Vec<(String, String)>, Error> {
+    let slabs = case.args.iter().find_map(|arg| match arg {
+        Arg::Region { banks, .. } => Some(ctx.slabs(banks)),
+        _ => None,
+    });
     let args = case
         .args
         .iter()
@@ -2745,12 +2801,16 @@ fn run(
                 shape,
                 bytes,
             } => Value::Tensor(ctx.tensor(*element, shape, bytes)),
+            Arg::Region { region, .. } => {
+                let slabs = slabs.as_ref().expect("a region's store");
+                Value::Tensor(slabs.logical_region(*region).unwrap().into())
+            }
             Arg::Scalar(scalar) => Value::Scalar(scalar.clone()),
         })
         .collect::<Vec<_>>();
     let parameters = kernel.function().parameters().len();
     assert_eq!(args.len(), parameters, "{}: arguments", case.label);
-    let result = kernel.call(&args).map_err(|e| format!("ERR {}", e.kind))?;
+    let result = kernel.call(&args)?;
     let mut out = Vec::new();
     outputs(kernel.function(), &args, result, &mut out);
     Ok(out
@@ -2931,9 +2991,9 @@ fn run_entry(
                     }
                     Err(error) => {
                         if std::env::var_os("GOLDEN_VERBOSE").is_some() {
-                            println!("{}: {key}: {error}", spec.id);
+                            println!("{}: {key}: {}", spec.id, error.message);
                         }
-                        lines.insert(format!("{key}|call"), error);
+                        lines.insert(format!("{key}|call"), format!("ERR {}", error.kind));
                     }
                 }
             }
