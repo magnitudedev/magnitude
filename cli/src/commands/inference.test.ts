@@ -44,6 +44,7 @@ import {
   unreadableAssessment,
   recommendedModel,
 } from "./fixtures/inference"
+import { drafterVerdictLabel, renderDrafterChoices } from "./drafter-output"
 import { registerInferenceCommands } from "./inference"
 import { CliModelsConnection, type CliModelsClient } from "./inference-client"
 import { parseContextArgument, parseDrafterArgument, parsePullReference } from "./model-references"
@@ -598,6 +599,22 @@ describe("pull and model mutations", () => {
     expect(renderSetDrafter({ modelId, drafter: Option.none(), drafterDownloadStarted: false })).toBe(`Turned off the drafter for ${modelId}\n`)
     expect(renderSetDrafter({ modelId, drafter: Option.none(), drafterDownloadStarted: false }, "Auto"))
       .toBe(`No drafter is known to work with ${modelId}, so it runs without one.\n`)
+    const withheldAuto = renderSetDrafter(
+      { modelId, drafter: Option.none(), drafterDownloadStarted: false, withheldReason: "DoesNotFit" },
+      "Auto",
+    )
+    expect(withheldAuto).not.toContain("No drafter is known to work")
+    expect(withheldAuto).toContain("compatible drafter")
+    expect(withheldAuto).toContain("doesn't fit")
+    const unfittingCandidate = makeDrafterCandidate({
+      automatic: false,
+      method: Option.some({ _tag: "DFlash2" }),
+      verdict: { _tag: "Bound", method: { _tag: "DFlash2" }, memoryBytes: 900_000_000 },
+      withheldReason: "DoesNotFit",
+    })
+    expect(drafterVerdictLabel(unfittingCandidate)).toBe("Doesn't fit · DFlash2")
+    expect(renderDrafterChoices([unfittingCandidate], Option.none())).toContain("Doesn't fit · DFlash2")
+    expect(renderDrafterChoices([unfittingCandidate], Option.none())).not.toContain("Works · DFlash2")
     expect(renderRemoval(modelId, Option.some("hide")))
       .toBe(`Hid ${modelId} from Magnitude. Its files are untouched.\nUnhide it: magnitude models unhide ${modelId}\n`)
     expect(renderRemoval(FOUND_MODEL_ID, Option.some("hide")))

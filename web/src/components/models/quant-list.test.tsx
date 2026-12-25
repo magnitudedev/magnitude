@@ -144,6 +144,12 @@ describe("visibleLadderRungs", () => {
       <ExpandingModel model={offered} expanded={false} onToggle={() => {}} quantChoice={null} onQuantChoice={() => {}} owned={new Set()} />,
     )
     expect(html).not.toContain("DFlash")
+
+    const expandedHtml = renderToStaticMarkup(
+      <ExpandingModel model={offered} expanded={true} onToggle={() => {}} quantChoice={null} onQuantChoice={() => {}} owned={new Set()} />,
+    )
+    expect(expandedHtml).toContain("DFlash drafter off")
+    expect(expandedHtml).toContain("only fits without it")
   })
 
   it("renders Hugging Face repository rows with downloads first, uploader, quant count, no context, and Best label on the right", () => {

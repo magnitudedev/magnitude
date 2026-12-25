@@ -1,6 +1,6 @@
 import * as FileSystem from "@effect/platform/FileSystem"
 import { Context, Duration, Effect, Either, Layer, Option, Schema, Stream } from "effect"
-import { dirname, basename, isAbsolute, normalize } from "node:path"
+import { basename, isAbsolute, normalize } from "node:path"
 import {
   CandidateInspectionSchema,
   ContextCandidatesResponseSchema,
@@ -39,6 +39,7 @@ import {
   type DrafterChoice,
   type DrafterReference,
   type DrafterTarget,
+  type DrafterWithheldReason,
   type HuggingFaceBaseRelation,
   type HuggingFaceFormModelId,
   type HuggingFaceRepositoryId,
@@ -67,6 +68,7 @@ import type { GeneratedClientError } from "@magnitudedev/openapi-effect/client-r
 import type { AddedModelSetting, CustomModelsConfig } from "@magnitudedev/storage"
 import {
   addedModel,
+  configuredContextChoice,
   configuredDrafter,
   CustomModels,
   drafterSettingReference,
@@ -88,6 +90,7 @@ import {
 } from "./custom-model-downloads"
 import {
   drafterReferenceKey,
+  nativeDrafterReference,
   presentField,
   productDrafterCandidate,
   productDrafterReference,
@@ -103,6 +106,7 @@ import { productUnsupportedReasons } from "./unsupported-reasons"
 export interface ChosenDrafter {
   readonly drafter: Option.Option<DrafterCandidate>
   readonly drafterDownloadStarted: boolean
+  readonly withheldReason?: DrafterWithheldReason
 }
 
 const baseRelation: Record<Native.HuggingFaceBaseRelation, HuggingFaceBaseRelation> = {
@@ -467,63 +471,75 @@ export const makeCustomModelCommandsLive = (
     )
   }))
 
-  interface NativeTarget {
-    readonly request: (other: Option.Option<string>) => Native.DrafterCandidatesRequest
-    readonly candidate: Option.Option<Native.ModelCandidate>
-  }
+  type ResolvedNativeTarget =
+    | { readonly _tag: "Candidate"; readonly candidate: Native.ModelCandidate }
+    | { readonly _tag: "Model"; readonly modelId: ModelId }
 
-  const nativeTarget = (target: DrafterTarget): Effect.Effect<NativeTarget> => Effect.gen(function* () {
+  /**
+   * Single owner converting a product `DrafterTarget` / `ContextTarget` into the native ICN
+   * candidate or model target, threading projector, active drafter, and selected context so
+   * candidate previews and NotInstalled Added models match post-install assessment.
+   */
+  const resolveNativeTarget = (target: DrafterTarget): Effect.Effect<ResolvedNativeTarget> => Effect.gen(function* () {
     if (target._tag === "Candidate") {
-      const candidate: Native.ModelCandidate = {
-        source: target.source as Native.CandidateSource,
-        target: [...target.files],
-        projector: Option.none(),
-        drafter: Option.none(),
-        context: Option.none(),
-      }
       return {
-        request: (other: Option.Option<string>) =>
-          ({ _tag: "Candidate", candidate, other }) as Native.DrafterCandidatesRequest,
-        candidate: Option.some(candidate),
+        _tag: "Candidate",
+        candidate: {
+          source: target.source as Native.CandidateSource,
+          target: [...target.files],
+          projector: Option.fromNullable(target.projector),
+          drafter: Option.fromNullable(target.drafter).pipe(
+            Option.map(({ reference, method }): Native.CandidateDrafter => ({
+              reference: nativeDrafterReference(reference),
+              method,
+            })),
+          ),
+          context: Option.fromNullable(target.context) as Option.Option<Native.ContextChoice>,
+        },
       }
     }
-    const sourceState = yield* sources.state
+    const [sourceState, config] = yield* Effect.all([sources.state, customModels.get])
     const local = sourceState.localModels.find(({ id }) => id === target.modelId)
     if (local?.source.state._tag === "NotInstalled" && local.source.origin._tag === "Added") {
-      const candidate: Native.ModelCandidate = {
-        source: { _tag: "HuggingFace", repository: local.source.origin.repository, commit: local.source.origin.commit } as Native.CandidateSource,
-        target: local.source.files.map(({ path }) => path),
-        projector: Option.none(),
-        drafter: Option.none(),
-        context: Option.none(),
-      }
+      const configuredContext = configuredContextChoice(config, target.modelId)
+      const context = Option.orElse(
+        local.source.contextChoice,
+        () => configuredContext._tag === "Fixed"
+          ? Option.some(configuredContext as unknown as Native.ContextChoice)
+          : Option.none<Native.ContextChoice>(),
+      )
+      const drafter = Option.flatMap(local.source.drafter, (attached) =>
+        Option.map(attached.method, (method): Native.CandidateDrafter => ({
+          reference: attached.reference,
+          method,
+        })),
+      )
       return {
-        request: (other: Option.Option<string>) =>
-          ({ _tag: "Candidate", candidate, other }) as Native.DrafterCandidatesRequest,
-        candidate: Option.some(candidate),
+        _tag: "Candidate",
+        candidate: {
+          source: {
+            _tag: "HuggingFace",
+            repository: local.source.origin.repository,
+            commit: local.source.origin.commit,
+          } as Native.CandidateSource,
+          target: local.source.files.map(({ path }) => path),
+          projector: local.source.projector,
+          drafter,
+          context,
+        },
       }
     }
-    const primary = local?.source.files[0]?.path
-    return {
-      request: (other: Option.Option<string>) =>
-        ({ _tag: "Model", modelId: target.modelId, other }) as unknown as Native.DrafterCandidatesRequest,
-      candidate: primary === undefined || !isAbsolute(primary)
-        ? Option.none<Native.ModelCandidate>()
-        : Option.some<Native.ModelCandidate>({
-            source: { _tag: "Local", path: dirname(primary) } as Native.CandidateSource,
-            target: local!.source.files.map(({ path }) => basename(path)),
-            projector: Option.none(),
-            drafter: Option.none(),
-            context: Option.none(),
-          }),
-    }
+    return { _tag: "Model", modelId: target.modelId }
   })
 
   const listNativeDrafterCandidates = (target: DrafterTarget, other: Option.Option<string>) => Effect.gen(function* () {
-    const { request } = yield* nativeTarget(target)
+    const resolvedTarget = yield* resolveNativeTarget(target)
     const label = Option.getOrElse(other, () => target._tag === "Model" ? target.modelId : target.files[0])
     const entered = Option.map(other, (input) => drafterInput(input, locations.environment))
-    const native = yield* icn.drafters(request(entered)).pipe(Effect.catchAll(candidateFailed(label)))
+    const request: Native.DrafterCandidatesRequest = resolvedTarget._tag === "Candidate"
+      ? ({ _tag: "Candidate", candidate: resolvedTarget.candidate, other: entered } as Native.DrafterCandidatesRequest)
+      : ({ _tag: "Model", modelId: resolvedTarget.modelId, other: entered } as unknown as Native.DrafterCandidatesRequest)
+    const native = yield* icn.drafters(request).pipe(Effect.catchAll(candidateFailed(label)))
     const { exploreModels } = yield* sources.state
     const candidates = native.candidates.flatMap((candidate) => Option.toArray(productDrafterCandidate(candidate, exploreModels)))
     const resolved = Option.flatMap(native.entered, productDrafterReference)
@@ -580,40 +596,10 @@ export const makeCustomModelCommandsLive = (
   const listContextRungs = (target: ContextTarget): Effect.Effect<ContextCandidatesResponse, ModelCandidateError> =>
     Effect.gen(function* () {
       const label = target._tag === "Model" ? target.modelId : target.files[0]
-      let request: Native.ContextCandidatesRequest
-      if (target._tag === "Candidate") {
-        request = {
-          _tag: "Candidate",
-          candidate: {
-            source: target.source as Native.CandidateSource,
-            target: [...target.files],
-            projector: Option.none(),
-            drafter: Option.none(),
-            context: Option.none(),
-          },
-        } as unknown as Native.ContextCandidatesRequest
-      } else {
-        const sourceState = yield* sources.state
-        const local = sourceState.localModels.find(({ id }) => id === target.modelId)
-        if (local?.source.state._tag === "NotInstalled" && local.source.origin._tag === "Added") {
-          request = {
-            _tag: "Candidate",
-            candidate: {
-              source: {
-                _tag: "HuggingFace",
-                repository: local.source.origin.repository,
-                commit: local.source.origin.commit,
-              } as Native.CandidateSource,
-              target: local.source.files.map(({ path }) => path),
-              projector: Option.none(),
-              drafter: Option.none(),
-              context: Option.none(),
-            },
-          } as unknown as Native.ContextCandidatesRequest
-        } else {
-          request = { _tag: "Model", modelId: target.modelId } as unknown as Native.ContextCandidatesRequest
-        }
-      }
+      const resolvedTarget = yield* resolveNativeTarget(target)
+      const request: Native.ContextCandidatesRequest = resolvedTarget._tag === "Candidate"
+        ? ({ _tag: "Candidate", candidate: resolvedTarget.candidate } as unknown as Native.ContextCandidatesRequest)
+        : ({ _tag: "Model", modelId: resolvedTarget.modelId } as unknown as Native.ContextCandidatesRequest)
       const [native, snapshot] = yield* Effect.all([
         icn.contexts(request).pipe(Effect.catchAll(candidateFailed(label))),
         assessmentsSnapshot,
@@ -692,10 +678,18 @@ export const makeCustomModelCommandsLive = (
       return { rungsResponse, matched }
     })
 
-  const chooseDrafter = (target: DrafterTarget, choice: DrafterChoice) => Effect.gen(function* () {
-    if (choice._tag === "None") return Option.none<DrafterCandidate>()
+  const chooseDrafterWithReason = (target: DrafterTarget, choice: DrafterChoice) => Effect.gen(function* () {
+    if (choice._tag === "None") {
+      return { chosen: Option.none<DrafterCandidate>(), withheldReason: undefined as DrafterWithheldReason | undefined }
+    }
     const { candidates } = yield* listDrafterCandidates(target, Option.none())
-    if (choice._tag === "Auto") return preselectedDrafterCandidate(candidates)
+    if (choice._tag === "Auto") {
+      const chosen = preselectedDrafterCandidate(candidates)
+      const withheldReason = Option.isNone(chosen)
+        ? candidates.find((candidate) => candidate.withheldReason !== undefined)?.withheldReason
+        : undefined
+      return { chosen, withheldReason }
+    }
     const key = drafterReferenceKey(choice.reference)
     const matching = (list: readonly DrafterCandidate[]) =>
       Option.fromNullable(list.find(({ reference }) => drafterReferenceKey(reference) === key))
@@ -717,8 +711,11 @@ export const makeCustomModelCommandsLive = (
         reasons: candidate.verdict._tag === "Rejected" ? candidate.verdict.reasons : [],
       })
     }
-    return Option.some(candidate)
+    return { chosen: Option.some(candidate), withheldReason: undefined as DrafterWithheldReason | undefined }
   })
+
+  const chooseDrafter = (target: DrafterTarget, choice: DrafterChoice) =>
+    chooseDrafterWithReason(target, choice).pipe(Effect.map(({ chosen }) => chosen))
 
   const startDrafterOnly = (modelId: ModelId, chosen: DrafterCandidate) =>
     chosen.onThisComputer || chosen.reference._tag === "Embedded"
@@ -981,9 +978,10 @@ export const makeCustomModelCommandsLive = (
         })
       }
       const requestedContext = Option.getOrElse(context, (): ContextChoice => ({ _tag: "Auto" }))
+      const candidateProjector = Option.isSome(inspection.projector) ? { projector: inspection.projector.value } : {}
       if (requestedContext._tag === "Fixed") {
         const { rungsResponse, matched } = yield* resolveContextRung(
-          { _tag: "Candidate", source, files: selected.files },
+          { _tag: "Candidate", source, files: selected.files, ...candidateProjector },
           requestedContext.tokens,
           { allowUnfit: force },
         )
@@ -1026,7 +1024,13 @@ export const makeCustomModelCommandsLive = (
       }
       const target: DrafterTarget = Option.isSome(existing)
         ? { _tag: "Model", modelId }
-        : { _tag: "Candidate", source, files: selected.files }
+        : {
+            _tag: "Candidate",
+            source,
+            files: selected.files,
+            ...candidateProjector,
+            ...(requestedContext._tag === "Fixed" ? { context: requestedContext } : {}),
+          }
       const chosen = yield* (drafter._tag === "Auto" && force
         ? chooseDrafter(target, drafter).pipe(
             Effect.catchIf(
@@ -1062,7 +1066,7 @@ export const makeCustomModelCommandsLive = (
       const row = yield* rowFor(requested)
       if (Option.isNone(row)) return yield* notFound(requested)
       const modelId = row.value.modelId
-      const chosen = yield* chooseDrafter({ _tag: "Model", modelId }, drafter)
+      const { chosen, withheldReason: candidateWithheld } = yield* chooseDrafterWithReason({ _tag: "Model", modelId }, drafter)
       const recommended = Option.map(row.value.recommendedDrafter, ({ reference }) => reference)
       yield* customModels.modify((config) => Effect.succeed([undefined,
         withDrafterChoice(config, modelId, persistedChoice(drafter, chosen, recommended))] as const))
@@ -1071,7 +1075,14 @@ export const makeCustomModelCommandsLive = (
         onNone: () => Effect.succeed(false),
         onSome: (value) => startDrafterOnly(modelId, value),
       })
-      return { drafter: chosen, drafterDownloadStarted }
+      const withheldReason = Option.isNone(chosen) && drafter._tag === "Auto"
+        ? (candidateWithheld ?? row.value.drafterWithheldReason)
+        : undefined
+      return {
+        drafter: chosen,
+        drafterDownloadStarted,
+        ...(withheldReason !== undefined ? { withheldReason } : {}),
+      }
     }).pipe(Effect.catchAll(toMutation)),
 
     /** Unified: sets or resets a model's context window (Auto or Fixed rung in tokens). */

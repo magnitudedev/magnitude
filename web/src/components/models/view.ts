@@ -34,6 +34,7 @@ export interface QuantView {
   readonly downloadBytes: number
   readonly drafterBytes: number
   readonly drafterWithheld?: boolean
+  readonly drafterWithheldNote?: string | null
   readonly drafterTarget: DrafterTarget | null
   readonly assessmentStatus: QuantAssessmentStatus
   readonly fits: boolean

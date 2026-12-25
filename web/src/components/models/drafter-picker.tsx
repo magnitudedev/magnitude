@@ -47,7 +47,11 @@ export function useDrafters(target: DrafterTarget, selection: DrafterSelection) 
     : Result.isFailure(checked) ? { _tag: "Failed", message: Option.match(Cause.failureOption(checked.cause), { onNone: () => "Check the reference, then try again.", onSome: error => candidateErrorNotice(error).description ?? "Check the reference, then try again." }) }
     : { _tag: "Checking" }
   const preselected = preselectedDrafterCandidate(candidates ?? [])
-  const picked = selection._tag === "Candidate" ? Option.some(selection.candidate)
+  const picked = selection._tag === "Candidate"
+    ? Option.some(
+        candidates?.find(candidate => referenceKey(candidate.reference) === referenceKey(selection.candidate.reference))
+        ?? selection.candidate,
+      )
     : entered._tag === "Checked" ? entered.entered : Option.none<DrafterCandidate>()
   const chosen = selection._tag === "None" ? Option.none<DrafterCandidate>()
     : Option.isSome(picked) && drafterCandidateSelectable(picked.value) ? picked : preselected
@@ -106,7 +110,11 @@ function CandidateRow({ candidate, checked, recommended, onSelect }: { candidate
         {memory > 0 && <>· <span>+{formatStorageSize(memory)} memory</span></>}
       </span>
       {usable && candidate.lineage === "Fingerprint" && <span className="mt-1 flex items-center gap-1 text-xs text-orange-700 dark:text-orange-300"><WarningIcon className="size-3.5 shrink-0" />Not trained for this model. It may guess right less often.</span>}
-      {Option.isSome(rejection) && <span className="mt-1 flex items-center gap-1 text-xs text-red-600 dark:text-red-400"><XCircleIcon className="size-3.5 shrink-0" />{rejection.value}</span>}
+      {Option.isSome(rejection) && (
+        candidate.withheldReason === "DoesNotFit"
+          ? <span className="mt-1 flex items-center gap-1 text-xs text-orange-700 dark:text-orange-300"><WarningIcon className="size-3.5 shrink-0" />{rejection.value}</span>
+          : <span className="mt-1 flex items-center gap-1 text-xs text-red-600 dark:text-red-400"><XCircleIcon className="size-3.5 shrink-0" />{rejection.value}</span>
+      )}
     </span>
     {usable && <span className="shrink-0 text-xs tabular-nums text-slate-500">{download > 0 ? formatStorageSize(download) : "No download"}</span>}
   </button>
@@ -141,7 +149,7 @@ export function DrafterPicker({ target, selection, onSelect }: { target: Drafter
   const { candidates, entered, chosen } = useDrafters(target, selection)
   if (candidates === null) return <p role="status" className="flex items-center gap-1.5 text-xs text-slate-500"><CircleNotchIcon aria-hidden="true" className="size-3.5 motion-safe:animate-spin" />Finding drafters…</p>
   const extra = selection._tag === "Candidate" ? [selection.candidate] : entered._tag === "Checked" ? Option.toArray(entered.entered) : []
-  const listed = [...candidates, ...extra.filter(candidate => !candidates.some(listedCandidate => drafterKey(listedCandidate) === drafterKey(candidate)))]
+  const listed = [...candidates, ...extra.filter(candidate => !candidates.some(listedCandidate => referenceKey(listedCandidate.reference) === referenceKey(candidate.reference)))]
   const chosenKey = Option.map(chosen, drafterKey)
   const recommended = Option.map(preselectedDrafterCandidate(candidates), drafterKey)
   return <div>

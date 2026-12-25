@@ -50,7 +50,9 @@ export type SetDrafterResult = typeof SetDrafterResultSchema.Type
 export const renderSetDrafter = (result: SetDrafterResult, requested: DrafterArgument["_tag"] = "None"): string => Option.match(result.drafter, {
   onNone: () => requested === "None"
     ? `Turned off the drafter for ${result.modelId}\n`
-    : `No drafter is known to work with ${result.modelId}, so it runs without one.\n`,
+    : result.withheldReason === "DoesNotFit"
+      ? `A compatible drafter exists for ${result.modelId}, but it is turned off because it doesn't fit at the current context on this computer.\n`
+      : `No drafter is known to work with ${result.modelId}, so it runs without one.\n`,
   onSome: (drafter) => ensureTrailingNewline([
     `Drafter for ${result.modelId}: ${drafter.name}`,
     ...(result.drafterDownloadStarted

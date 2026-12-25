@@ -23,6 +23,7 @@ import {
   DrafterCandidateSchema,
   DrafterChoiceSchema,
   DrafterTargetSchema,
+  DrafterWithheldReasonSchema,
   HuggingFaceRepositoryCheckSchema,
   HuggingFaceRepositoryIdSchema,
   HuggingFaceSearchQuerySchema,
@@ -235,7 +236,11 @@ const AddHuggingFaceModel = Rpc.make("AddHuggingFaceModel", {
 /** Adds, changes, or turns off a custom model's drafter; downloads only the drafter when needed. */
 const SetModelDrafter = Rpc.make("SetModelDrafter", {
   payload: Schema.Struct({ modelId: ModelIdSchema, drafter: DrafterChoiceSchema }),
-  success: Schema.Struct({ drafter: optional(DrafterCandidateSchema), drafterDownloadStarted: Schema.Boolean }),
+  success: Schema.Struct({
+    drafter: optional(DrafterCandidateSchema),
+    drafterDownloadStarted: Schema.Boolean,
+    withheldReason: Schema.optional(DrafterWithheldReasonSchema),
+  }),
   error: CustomModelMutationError,
 }).pipe(atMostOnce)
 

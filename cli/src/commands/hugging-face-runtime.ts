@@ -516,7 +516,14 @@ export const inspectionJson = jsonDocument(InspectionJsonSchema, ({ inspection, 
 const candidateDrafterTarget = (
   inspection: CandidateInspection,
   version: CandidateVersion,
-): DrafterTarget => ({ _tag: "Candidate", source: inspection.source, files: version.files })
+  context: Option.Option<ContextChoice> = Option.none(),
+): DrafterTarget => ({
+  _tag: "Candidate",
+  source: inspection.source,
+  files: version.files,
+  ...(Option.isSome(inspection.projector) ? { projector: inspection.projector.value } : {}),
+  ...(Option.isSome(context) && context.value._tag === "Fixed" ? { context: context.value } : {}),
+})
 
 const listCandidateDrafters = (client: CliModelsClient, inspection: CandidateInspection) =>
   Option.match(Option.filter(chosenVersion(inspection), isRunnable), {
@@ -685,14 +692,17 @@ export const renderPull = (result: PullResult): string => {
 export const pullJson = jsonDocument(PullResultSchema, (result: PullResult) => result)
 
 /** A refused version in the CLI's words; one that fits at a smaller context suggests `--context`, otherwise `--force`. */
-const versionRefusal = (error: ModelVersionNotRunnable): ModelCommandError => new ModelCommandError({
-  message: error.verdict._tag === "DoesNotFit"
-    ? Option.match(error.verdict.tightFitContextTokens, {
-        onNone: () => `${modelVersionNotRunnableMessage(error)} Download it anyway with: magnitude models pull ${error.reference} --force`,
-        onSome: (tokens) => `${modelVersionNotRunnableMessage(error)} Fits at ${formatContext(tokens)} context: magnitude models pull ${error.reference} --context ${formatContextArgument(tokens)}`,
-      })
-    : modelVersionNotRunnableMessage(error),
-})
+const versionRefusal = (error: ModelVersionNotRunnable): ModelCommandError => {
+  const verdict = error.verdict
+  return new ModelCommandError({
+    message: verdict._tag === "DoesNotFit"
+      ? Option.match(verdict.tightFitContextTokens, {
+          onNone: () => `${modelVersionNotRunnableMessage(error)} Download it anyway with: magnitude models pull ${error.reference} --force`,
+          onSome: (tokens) => `${modelVersionNotRunnableMessage({ version: error.version, verdict: { ...verdict, tightFitContextTokens: Option.none() } })} Fits at ${formatContext(tokens)} context: magnitude models pull ${error.reference} --context ${formatContextArgument(tokens)}`,
+        })
+      : modelVersionNotRunnableMessage(error),
+  })
+}
 
 const addHuggingFaceModel = (
   client: CliModelsClient,
@@ -730,7 +740,7 @@ const addHuggingFaceModel = (
     repository: inspection.source.repository,
     revision: Option.some(inspection.source.commit),
     version: Option.some(version.label),
-    drafter: yield* resolveDrafterChoice(client, candidateDrafterTarget(inspection, version), drafter),
+    drafter: yield* resolveDrafterChoice(client, candidateDrafterTarget(inspection, version, context), drafter),
     context,
     force,
   })

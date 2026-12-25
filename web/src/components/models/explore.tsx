@@ -304,9 +304,31 @@ const useRepositoryQuants = (memory: ServingMemory) => function useOpened(
   }
   const repository = inspectCatalogRepo ? catalogRepo! : model.key
   const source = inspected.value.source
-  const quants = inspected.value.versions.map(version => quantView(
-    { key: version.modelId, name: version.label, repository, sizeBytes: version.sizeBytes, downloadBytes: version.downloadBytes, drafterTarget: { _tag: "Candidate", source, files: version.files } },
-    Option.getOrNull(version.assessment), memory)).sort((left, right) => left.sizeBytes - right.sizeBytes)
+  const projector = Option.getOrUndefined(inspected.value.projector)
+  const quants = inspected.value.versions.map(version => {
+    const versionDrafter = Option.getOrUndefined(Option.flatMap(version.drafter, (candidate) =>
+      candidate.verdict._tag === "Bound" && candidate.automatic
+        ? Option.some({ reference: candidate.reference, method: candidate.verdict.method })
+        : Option.none()))
+    return quantView(
+      {
+        key: version.modelId,
+        name: version.label,
+        repository,
+        sizeBytes: version.sizeBytes,
+        downloadBytes: version.downloadBytes,
+        drafterTarget: {
+          _tag: "Candidate",
+          source,
+          files: version.files,
+          ...(projector ? { projector } : {}),
+          ...(versionDrafter ? { drafter: versionDrafter } : {}),
+        },
+      },
+      Option.getOrNull(version.assessment),
+      memory,
+    )
+  }).sort((left, right) => left.sizeBytes - right.sizeBytes)
   if (quants.length === 0) return model
   const best = inspected.value.versions.find(version => version.recommended)
   const drafter = Option.getOrNull(Option.flatMap(Option.fromNullable(best), version => version.drafter))
@@ -461,11 +483,14 @@ function HuggingFaceDownloadWithDrafter({ quant, target, repository, selection, 
 }
 
 /** A Hugging Face quant's Download: its files and projector, plus the drafter chosen for it once inspected. */
-function HuggingFaceDownload({ quant, repository, selection, downloadable, start }: {
-  quant: QuantView; repository: HuggingFaceRepositoryId; selection: DrafterSelection; downloadable: boolean; start: (drafter: DrafterChoice) => void
+function HuggingFaceDownload({ quant, repository, selection, context, downloadable, start }: {
+  quant: QuantView; repository: HuggingFaceRepositoryId; selection: DrafterSelection; context: ContextChoice; downloadable: boolean; start: (drafter: DrafterChoice) => void
 }) {
   if (quant.drafterTarget !== null) {
-    return <HuggingFaceDownloadWithDrafter quant={quant} target={quant.drafterTarget} repository={repository} selection={selection} downloadable={downloadable} start={start} />
+    const target = quant.drafterTarget._tag === "Candidate" && context._tag === "Fixed"
+      ? { ...quant.drafterTarget, context }
+      : quant.drafterTarget
+    return <HuggingFaceDownloadWithDrafter quant={quant} target={target} repository={repository} selection={selection} downloadable={downloadable} start={start} />
   }
   return <DownloadButton key={`${repository}:${quant.key}`} size={quant.downloadBytes} contents={downloadContents({ drafter: null }, quant)} disabled={!downloadable}
     start={() => start({ _tag: "Auto" })} />
@@ -495,7 +520,7 @@ export function useDownload(
     if (model.catalog) return <DownloadButton key={quant.key} size={quant.downloadBytes} contents={downloadContents({ drafter: null }, quant)} disabled={!downloadable || quant.missingDiskBytes > 0} start={() => install(quant.key as HuggingFaceFormModelId, context)} />
     if (quant.repository === null) return null
     const repository = quant.repository as HuggingFaceRepositoryId
-    return <HuggingFaceDownload key={quant.key} quant={quant} repository={repository} selection={selections[quant.key] ?? AUTO_DRAFTER} downloadable={downloadable}
+    return <HuggingFaceDownload key={quant.key} quant={quant} repository={repository} selection={selections[quant.key] ?? AUTO_DRAFTER} context={choice} downloadable={downloadable}
       start={drafter => add({ repository, revision: Option.none(), version: Option.some(quant.name), drafter, context, force: false })} />
   }
 }
@@ -509,31 +534,72 @@ function CatalogDrafter({ drafter }: { drafter: NonNullable<OfferedModel["drafte
   </span>
 }
 
+/** A catalog model's drafter withheld so the quant fits on this machine: quiet note + tooltip instead of vanishing. */
+function WithheldCatalogDrafter({ drafter, fits, note }: { drafter: NonNullable<OfferedModel["drafter"]>; fits: boolean; note: string | null }) {
+  const tooltip = note ?? `${drafter.method} drafter is turned off because this model only fits on your machine without it.`
+  return <span className="inline-flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400" title={tooltip}>
+    <LightningIcon weight="fill" className="size-3.5 text-slate-400 dark:text-slate-500" />
+    <span>{drafter.method} drafter off</span>
+    <span className="text-slate-400 dark:text-slate-500">· {fits ? "only fits without it" : "doesn’t fit with it"}</span>
+  </span>
+}
+
 /**
  * The drafter beside an opened model's download: a Hugging Face quant's choice once its repository is inspected, a
- * catalog quant's own drafter, or nothing for a catalog quant without one.
+ * catalog quant's own drafter (or a quiet withheld note), or nothing for a catalog quant without one.
  */
-const drafterFor = (selections: Readonly<Record<string, DrafterSelection>>, select: (key: string, selection: DrafterSelection) => void) =>
-  (model: OfferedModel, quant: QuantView) => model.catalog
-    ? model.drafter && quant.drafterBytes > 0 ? <CatalogDrafter drafter={model.drafter} /> : null
-    : quant.drafterTarget
-      ? <DrafterSection key={quant.key} target={quant.drafterTarget} selection={selections[quant.key] ?? AUTO_DRAFTER} onSelect={selection => select(quant.key, selection)} />
-      : model.checking
-        ? <span role="status" className="flex items-center gap-1.5 text-xs text-slate-500"><CircleNotchIcon aria-hidden="true" className="size-3.5 motion-safe:animate-spin" />Finding a drafter…</span>
-        : null
+const drafterFor = (
+  selections: Readonly<Record<string, DrafterSelection>>,
+  contextSelections: Readonly<Record<string, ContextChoice>>,
+  select: (key: string, selection: DrafterSelection) => void,
+) =>
+  (model: OfferedModel, quant: QuantView) => {
+    if (model.catalog) {
+      if (model.drafter && quant.drafterBytes > 0) return <CatalogDrafter drafter={model.drafter} />
+      if (model.drafter && quant.drafterWithheld) return <WithheldCatalogDrafter drafter={model.drafter} fits={quant.fits} note={quant.drafterWithheldNote ?? null} />
+      return null
+    }
+    if (quant.drafterTarget) {
+      const choice = effectiveContextChoice(quant, contextSelections)
+      const target = quant.drafterTarget._tag === "Candidate" && choice._tag === "Fixed"
+        ? { ...quant.drafterTarget, context: choice }
+        : quant.drafterTarget
+      return <DrafterSection key={quant.key} target={target} selection={selections[quant.key] ?? AUTO_DRAFTER} onSelect={selection => select(quant.key, selection)} />
+    }
+    return model.checking
+      ? <span role="status" className="flex items-center gap-1.5 text-xs text-slate-500"><CircleNotchIcon aria-hidden="true" className="size-3.5 motion-safe:animate-spin" />Finding a drafter…</span>
+      : null
+  }
 
 /** Context selector beside Drafter in an opened Explore card. */
 const contextFor = (
   memory: ServingMemory,
   selections: Readonly<Record<string, ContextChoice>>,
+  drafterSelections: Readonly<Record<string, DrafterSelection>>,
   select: (key: string, choice: ContextChoice) => void,
 ) => (model: OfferedModel, quant: QuantView) => {
   if (!quant.fits && quant.tightFitContext == null) return null
   const choice = effectiveContextChoice(quant, selections)
-  const target = model.catalog
+  const baseTarget = model.catalog
     ? ({ _tag: "Model", modelId: quant.key as HuggingFaceFormModelId } as const)
     : quant.drafterTarget
-  if (!target) return null
+  if (!baseTarget) return null
+  let target = baseTarget
+  if (baseTarget._tag === "Candidate") {
+    const drafterSelection = drafterSelections[quant.key] ?? AUTO_DRAFTER
+    if (drafterSelection._tag === "None") {
+      const { drafter: _, ...withoutDrafter } = baseTarget
+      target = withoutDrafter
+    } else if (drafterSelection._tag === "Candidate" && drafterSelection.candidate.verdict._tag === "Bound") {
+      target = {
+        ...baseTarget,
+        drafter: {
+          reference: drafterSelection.candidate.reference,
+          method: drafterSelection.candidate.verdict.method,
+        },
+      }
+    }
+  }
   return (
     <LiveContextSection
       key={quant.key}
@@ -1080,8 +1146,8 @@ export function Explore(props: ExploreProps) {
   const [selections, setSelections] = useState<Readonly<Record<string, DrafterSelection>>>({})
   const [contextSelections, setContextSelections] = useState<Readonly<Record<string, ContextChoice>>>({})
   const download = useDownload(selections, contextSelections)
-  const drafters = drafterFor(selections, (key, selection) => setSelections(current => ({ ...current, [key]: selection })))
-  const contexts = contextFor(props.memory, contextSelections, (key, choice) => setContextSelections(current => ({ ...current, [key]: choice })))
+  const drafters = drafterFor(selections, contextSelections, (key, selection) => setSelections(current => ({ ...current, [key]: selection })))
+  const contexts = contextFor(props.memory, contextSelections, selections, (key, choice) => setContextSelections(current => ({ ...current, [key]: choice })))
   const notices = noticeFor(contextSelections)
   const idlePicks = useMemo(
     () => recommendedForYourMachine(props.recommendations.offered, props.owned),

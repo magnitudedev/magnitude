@@ -1,6 +1,6 @@
 import { Option } from "effect"
 import { comparisonTokensPerSecond, localModelResidency, type DrafterTarget, type LocalModel, type LocalModelAssessment, type LocalModelDeveloper, type LocalModelFamily, type ModelResidency, type ModelTransferProgress, type RecommendedModel, type SpeculativeMethod, type UnsupportedLocalModel } from "@magnitudedev/sdk"
-import { describeModelLoadFailure, fitPlacementPhrase, modelDownloadFailureMessage, modelFailureLabel, formatStorageSize, ladderBitWidths, localModelQuantName, localModelSizeBytes, quantBitWidth, unsupportedReasonMessages, type LocalModelCommandStatus, type ServingMemory } from "@magnitudedev/client-common"
+import { describeModelLoadFailure, drafterCandidateSelectable, drafterWithheldNote, fitPlacementPhrase, modelDownloadFailureMessage, modelFailureLabel, formatStorageSize, ladderBitWidths, localModelQuantName, localModelSizeBytes, quantBitWidth, unsupportedReasonMessages, type LocalModelCommandStatus, type ServingMemory } from "@magnitudedev/client-common"
 import { labForDeveloper } from "../model-logo"
 import { modelCommandNotice } from "../model-error"
 import type { DiscoveredModel } from "./onboarding"
@@ -183,12 +183,14 @@ const locationOf = (model: LocalModel): string | null => {
 const drafterOf = (model: LocalModel): OwnedModel["drafter"] => {
   const attached = Option.getOrNull(model.drafter)
   if (attached) return { method: attached.verdict._tag === "Bound" ? methodName[attached.verdict.method._tag] : attached.label, sizeBytes: attached.sizeBytes, attached: true }
+  if (model.drafterChoice._tag === "None" || model.drafterWithheld || model.drafterPending) return null
   const recommended = Option.getOrNull(model.recommendedDrafter)
-  if (recommended) return { method: Option.match(recommended.method, { onNone: () => recommended.label, onSome: method => methodName[method._tag] }), sizeBytes: recommended.sizeBytes, attached: false }
-  if (model.drafterChoice._tag === "None" || model.drafterWithheld) return null
+  if (recommended && drafterCandidateSelectable(recommended)) {
+    return { method: Option.match(recommended.method, { onNone: () => recommended.label, onSome: method => methodName[method._tag] }), sizeBytes: recommended.sizeBytes, attached: false }
+  }
   return Option.match(Option.flatMap(model.explore, explore => explore.drafter), {
     onNone: () => null,
-    onSome: drafter => ({ method: methodName[drafter.method._tag], sizeBytes: drafter.sizeBytes, attached: true }),
+    onSome: drafter => ({ method: methodName[drafter.method._tag], sizeBytes: drafter.sizeBytes, attached: false }),
   })
 }
 
@@ -243,6 +245,9 @@ export const ownedModel = (
     location: locationOf(model),
     found: Option.exists(model.origin, origin => origin._tag === "Found"),
     drafter: drafterOf(model),
+    drafterPending: model.drafterPending && Option.isNone(model.drafter),
+    drafterWithheldNote: Option.getOrNull(drafterWithheldNote(model)),
+    drafterPinned: model.drafterChoice._tag === "Reference",
     drafterChoosable: true,
     searchText: `${model.presentation.displayName} ${quant.repository ?? ""} ${quant.name}`,
     unsupported: unsupportedOf(assessment),
@@ -305,7 +310,13 @@ export const offeredFromRecommendation = (recommendation: RecommendedModel, mode
     fineTuneOf: null,
     drafter: drafter ? { method: methodName[drafter.method._tag], sizeBytes: drafter.sizeBytes } : null,
     contextLimit: assessment?._tag === "Fits" ? assessment.profile.contextLength : null,
-    quants: ladderOf(rungs.map(model => ({ ...quantOf(model, memory), drafterBytes: Option.isSome(model.explore) && !model.drafterWithheld ? drafter?.sizeBytes ?? 0 : 0, drafterWithheld: model.drafterWithheld, missingDiskBytes: missingDiskBytes(model, freeDiskBytes) }))),
+    quants: ladderOf(rungs.map(model => ({
+      ...quantOf(model, memory),
+      drafterBytes: Option.isSome(model.explore) && !model.drafterWithheld ? drafter?.sizeBytes ?? 0 : 0,
+      drafterWithheld: model.drafterWithheld,
+      drafterWithheldNote: Option.getOrNull(drafterWithheldNote(model)),
+      missingDiskBytes: missingDiskBytes(model, freeDiskBytes),
+    }))),
     recommended: Option.getOrNull(recommendation.chosen),
     checking: false,
   }

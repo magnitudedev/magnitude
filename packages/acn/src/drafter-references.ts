@@ -97,6 +97,7 @@ export const productDrafterCandidate = (
     automatic: candidate.automatic,
     onThisComputer: candidate.onThisComputer,
     ...presentField("method", candidate.method),
+    ...presentField("withheldReason", candidate.withheldReason ?? Option.none()),
     verdict: candidate.verdict._tag === "Rejected"
       ? { ...candidate.verdict, reasons: productUnsupportedReasons(candidate.verdict.reasons, candidate.verdict.detail) }
       : candidate.verdict,
