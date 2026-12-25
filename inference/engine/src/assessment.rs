@@ -1299,7 +1299,7 @@ fn finish_tiers(
     };
     let mesh = if structure.devices.len() >= 2 {
         if fit.streamed_bank().is_some()
-            && crate::planning::sharded_mesh_unsupported_output_form(execution.definition())
+            && crate::planning::sharded_mesh_unsupported_feature(execution.definition())
                 .is_none()
         {
             upgrade_streamed_fit_to_mesh(
@@ -1791,7 +1791,7 @@ fn evaluate_mesh_summary_for_fit(
     else {
         return (None, None);
     };
-    let unsupported = crate::planning::sharded_mesh_unsupported_output_form(execution.definition());
+    let unsupported = crate::planning::sharded_mesh_unsupported_feature(execution.definition());
     if unsupported.is_some() {
         links.clear();
     }
@@ -1868,7 +1868,7 @@ fn upgrade_streamed_fit_to_mesh(
     request: &AssessmentRequest,
     priced_bank: Option<&PricedBankContext>,
 ) -> Option<MeshAssessmentSummary> {
-    if crate::planning::sharded_mesh_unsupported_output_form(execution.definition()).is_some() {
+    if crate::planning::sharded_mesh_unsupported_feature(execution.definition()).is_some() {
         return None;
     }
     let bank = fit.streamed_bank()?.clone();
@@ -2090,7 +2090,7 @@ fn assess_mesh_pooled_fit(
     allow_streamed: bool,
     priced_bank: Option<&PricedBankContext>,
 ) -> Option<(ExecutionFit, ModelResidency, MeshAssessmentSummary)> {
-    if crate::planning::sharded_mesh_unsupported_output_form(execution.definition()).is_some() {
+    if crate::planning::sharded_mesh_unsupported_feature(execution.definition()).is_some() {
         return None;
     }
     let (budget, per_rank_costs, links, interconnect) =
@@ -5656,7 +5656,7 @@ mod tests {
             let mut def = base_def.clone();
             def.decoder.blocks[0].sublayers[0].output = output_form;
             assert_eq!(
-                crate::planning::sharded_mesh_unsupported_output_form(&def),
+                crate::planning::sharded_mesh_unsupported_feature(&def),
                 None,
                 "{label} must now be eligible for ShardedMeshExecutor multi-GPU pooling"
             );
@@ -5665,7 +5665,7 @@ mod tests {
         // Qwen4Exp (LowRankGated HyperConnections + GatedDelta) is now eligible.
         let qwen4_def = magnitude_executor::fixtures::qwen4exp_fixture_definition();
         assert_eq!(
-            crate::planning::sharded_mesh_unsupported_output_form(&qwen4_def),
+            crate::planning::sharded_mesh_unsupported_feature(&qwen4_def),
             None
         );
 
@@ -5685,7 +5685,7 @@ mod tests {
         );
         let label = "ShortConv";
         assert_eq!(
-            crate::planning::sharded_mesh_unsupported_output_form(&def),
+            crate::planning::sharded_mesh_unsupported_feature(&def),
             Some(label)
         );
         let pkg = magnitude_executor::fixtures::streamed_experts_manifest(&def);
@@ -6057,7 +6057,7 @@ mod tests {
             draft: None,
         };
         assert_eq!(
-            crate::planning::sharded_mesh_unsupported_output_form(&def),
+            crate::planning::sharded_mesh_unsupported_feature(&def),
             None,
             "Ergo GatedPostNorm + Rht256 must be mesh-eligible"
         );

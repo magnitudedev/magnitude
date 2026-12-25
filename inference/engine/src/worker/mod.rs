@@ -476,7 +476,7 @@ fn load_mesh_worker(
                 loaded.candidate_count,
                 &loaded.placement,
                 loaded.interconnect,
-                crate::planning::sharded_mesh_unsupported_output_form(&manifest.definition),
+                crate::planning::sharded_mesh_unsupported_feature(&manifest.definition),
             );
             let pricing = loaded
                 .pricing

@@ -22,9 +22,7 @@ use magnitude_scheduler::ServiceLimits;
 use seismic::Devices;
 use std::fmt;
 
-pub use magnitude_executor::mesh::{
-    sharded_mesh_unsupported_feature, sharded_mesh_unsupported_output_form,
-};
+pub use magnitude_executor::mesh::sharded_mesh_unsupported_feature;
 pub use magnitude_executor::platform::same_device_model;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -2564,7 +2562,7 @@ pub fn plan_mesh_execution<C: HeldCharge>(
     // Single-owner eligibility gate: models with unsupported decoder output forms
     // (`PostNorm`, `ScaledPostNorm`, `GatedPostNorm`) cannot run on
     // `ShardedMeshExecutor`, so force single-device placement by construction.
-    if sharded_mesh_unsupported_output_form(&manifest.definition).is_some() {
+    if sharded_mesh_unsupported_feature(&manifest.definition).is_some() {
         group_links.clear();
     }
     let per_rank_budgets: Vec<MemoryBudget> = selected
@@ -4768,7 +4766,7 @@ mod tests {
             let mut def = base_def.clone();
             def.decoder.blocks[0].sublayers[0].output = output_form;
             assert_eq!(
-                sharded_mesh_unsupported_output_form(&def),
+                sharded_mesh_unsupported_feature(&def),
                 None,
                 "{label} must now be eligible for ShardedMeshExecutor multi-GPU placement"
             );
@@ -4776,10 +4774,10 @@ mod tests {
 
         // Qwen4Exp (LowRankGated HyperConnections + GatedDelta) is now eligible.
         let qwen4_def = magnitude_executor::fixtures::qwen4exp_fixture_definition();
-        assert_eq!(sharded_mesh_unsupported_output_form(&qwen4_def), None);
+        assert_eq!(sharded_mesh_unsupported_feature(&qwen4_def), None);
 
         // Genuinely unsupported feature (`ShortConv`) must still enforce
-        // `sharded_mesh_unsupported_output_form`, collapse to P == 1 on GPU 1,
+        // `sharded_mesh_unsupported_feature`, collapse to P == 1 on GPU 1,
         // and reuse homogeneous GPU 0 standing costs.
         let mut def = base_def.clone();
         def.decoder.blocks[0].sublayers[0].op = magnitude_family_contracts::Operator::ShortConv(
@@ -4794,7 +4792,7 @@ mod tests {
             }),
         );
         let label = "ShortConv";
-        assert_eq!(sharded_mesh_unsupported_output_form(&def), Some(label));
+        assert_eq!(sharded_mesh_unsupported_feature(&def), Some(label));
         let pkg = magnitude_executor::fixtures::streamed_experts_manifest(&def);
         let policy = crate::options::ModelPolicy::default().resolve(&def).unwrap();
         let manifest = ExecutionManifest::new(
@@ -4837,7 +4835,7 @@ mod tests {
             2,
             &plan.placement,
             Some(seismic::InterconnectKind::PcieP2p),
-            sharded_mesh_unsupported_output_form(&manifest.definition),
+            sharded_mesh_unsupported_feature(&manifest.definition),
         )
         .expect("fallback reason must be present");
         assert!(
