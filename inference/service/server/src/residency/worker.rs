@@ -209,6 +209,13 @@ impl EngineWorker {
         }
     }
 
+    /// Prove retired a worker that reported a load failure (such as
+    /// `InsufficientMemory`) before sampling live memory or spawning a retry
+    /// worker, stopping it if it does not exit on its own.
+    pub(super) fn retire_failed(&self) -> std::io::Result<ExitStatus> {
+        self.retire_reported()
+    }
+
     /// Prove retired a worker that reported its outcome and is exiting on its own
     /// ([`reported_exit`]), stopping it only if it has not exited in time.
     fn retire_reported(&self) -> std::io::Result<ExitStatus> {
@@ -976,6 +983,29 @@ mod tests {
         reap_ownerless(process, hold, |_, _| {
             Err(std::io::Error::other("simulated thread exhaustion"))
         });
+        assert!(device.try_job().is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retire_failed_reaps_exited_worker_and_releases_device() {
+        let process = std::process::Command::new("sh")
+            .args(["-c", "exit 1"])
+            .spawn()
+            .unwrap();
+        let device = crate::device_lock::DeviceLock::default();
+        let worker = EngineWorker {
+            process: Mutex::new(Some(ProcessState::Owned {
+                process,
+                device: DeviceHold::Share(Arc::new(device.try_share().unwrap())),
+                killed: false,
+            })),
+            client: OnceLock::new(),
+            diagnostics: Arc::new(Mutex::new(DiagnosticTail::default())),
+        };
+        let status = worker.retire_failed().expect("retire_failed");
+        assert_eq!(status.code(), Some(1));
+        assert_eq!(worker.pid(), None);
         assert!(device.try_job().is_some());
     }
 }

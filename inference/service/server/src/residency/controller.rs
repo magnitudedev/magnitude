@@ -338,7 +338,11 @@ impl ModelInstances {
             return Ok(hidden_serving_target(target, drafter_choice, context_choice));
         }
         let Some(assessments) = self.assessments.get() else {
-            return Ok(target);
+            let context_choice = self
+                .environment
+                .model_variants
+                .model_context_choice(&target.model_id);
+            return Ok(hidden_serving_target(target, drafter_choice, context_choice));
         };
         let mut changes = assessments.watch();
         let deadline = tokio::time::Instant::now() + ASSESSMENT_WAIT;
@@ -378,7 +382,13 @@ impl ModelInstances {
                     ));
                 }
                 ServedProfile::Refused(refusal) => return Err(refusal),
-                ServedProfile::Unassessed => return Ok(target),
+                ServedProfile::Unassessed => {
+                    return Ok(hidden_serving_target(
+                        target,
+                        drafter_choice,
+                        expected_choice,
+                    ));
+                }
                 ServedProfile::Assessing => {}
             }
             match tokio::time::timeout_at(deadline, changes.next()).await {
@@ -963,7 +973,18 @@ fn residency_target(
         } else {
             servable_model_bundle_key_for_bundle(&configuration.bundle)
         };
-        let base = serving_configuration_fingerprint(&bundle_key, &configuration.profile);
+        // When context is Auto, exclude the resolved context length from the
+        // compatibility key so live headroom step-downs and background
+        // assessment refinements reuse the ready instance instead of triggering
+        // a spurious Replacement reload. Explicit Fixed context keeps the
+        // exact context length in the key so user context changes still
+        // replace immediately.
+        let pinned_profile = if auto_context {
+            ServingProfile { context_length: 0 }
+        } else {
+            configuration.profile.clone()
+        };
+        let base = serving_configuration_fingerprint(&bundle_key, &pinned_profile);
         let drafter_tag = if auto_drafter { "da" } else { "de" };
         let context_tag = if auto_context { "ca" } else { "ce" };
         format!("{drafter_tag}:{context_tag}:{base}")
@@ -2198,9 +2219,16 @@ impl EngineResidency {
                                     failed_worker,
                                     retry_sequence,
                                 )) => {
-                                    // Drop the failed worker handle before sampling live memory so
-                                    // the OS finishes reclaiming its pages.
-                                    drop(failed_worker);
+                                    // Prove the failed worker has exited and released its GPU/RAM
+                                    // allocations before sampling live memory or spawning a retry
+                                    // worker; dropping the local Arc alone is insufficient because
+                                    // `LoadingResidency` also retains a handle until completion.
+                                    if let Some(worker) = failed_worker {
+                                        let _ = magnitude_service_utils::blocking::run(move || {
+                                            worker.retire_failed()
+                                        })
+                                        .await;
+                                    }
                                     let was_whole = effective_preview.form
                                         == magnitude_executor::PlanForm::Whole;
                                     let next_target = if was_whole {
@@ -3900,17 +3928,31 @@ mod tests {
         assert_ne!(auto_plain.stable_auto_key, auto_drafter_fixed_ctx.stable_auto_key);
         assert!(!auto_drafted.matches(&auto_drafter_fixed_ctx));
 
-        // Static context profile change or target package change invalidates stable_auto_key.
+        // Under Auto context, a resolved context shift (32K -> 64K) keeps matching the ready
+        // instance (preventing spurious Replacement reloads when background assessment refines
+        // context or live headroom shifts), whereas under Fixed context a context change
+        // invalidates `stable_auto_key` immediately. Target package changes always invalidate it.
         let auto_64k = residency_target(
+            id.clone(),
+            ModelServingConfiguration {
+                profile: profile_64k.clone(),
+                ..standalone.clone()
+            },
+            DrafterChoice::Auto,
+            ContextChoice::Auto,
+        );
+        assert!(auto_plain.matches(&auto_64k));
+
+        let auto_drafter_fixed_64k = residency_target(
             id.clone(),
             ModelServingConfiguration {
                 profile: profile_64k,
                 ..standalone
             },
             DrafterChoice::Auto,
-            ContextChoice::Auto,
+            ContextChoice::Fixed { tokens: 65_536 },
         );
-        assert!(!auto_plain.matches(&auto_64k));
+        assert!(!auto_drafter_fixed_ctx.matches(&auto_drafter_fixed_64k));
 
         let auto_v2 = residency_target(
             id,
@@ -3922,6 +3964,84 @@ mod tests {
             ContextChoice::Auto,
         );
         assert!(!auto_plain.matches(&auto_v2));
+    }
+
+    #[test]
+    fn auto_context_refinement_preserves_stable_auto_key_without_replacement() {
+        let id = model_id(MODEL);
+        let target = test_package("target-v1");
+        let draft = test_package("draft-v1");
+        let cfg_192k = ModelServingConfiguration {
+            bundle: ServableModelBundle::SpeculativeDecoding {
+                target: target.clone(),
+                draft_source: magnitude_service_contracts::models::SpeculativeDraftSource::Separate {
+                    draft: draft.clone(),
+                },
+                method: magnitude_service_contracts::models::SpeculativeMethod::DFlash2,
+            },
+            profile: ServingProfile {
+                context_length: 196_608,
+            },
+        };
+        let cfg_128k = ModelServingConfiguration {
+            profile: ServingProfile {
+                context_length: 131_072,
+            },
+            ..cfg_192k.clone()
+        };
+        let explicit_ref = DrafterChoice::Reference {
+            reference: magnitude_service_contracts::models::DrafterReference::Embedded,
+        };
+        let loaded = residency_target(id.clone(), cfg_192k, explicit_ref.clone(), ContextChoice::Auto);
+        let incoming = residency_target(id.clone(), cfg_128k.clone(), explicit_ref.clone(), ContextChoice::Auto);
+        assert!(
+            loaded.matches(&incoming),
+            "Auto context refinement (192K -> 128K) must match the ready instance without Replacement"
+        );
+
+        let fixed_128k = residency_target(
+            id,
+            cfg_128k,
+            explicit_ref,
+            ContextChoice::Fixed { tokens: 131_072 },
+        );
+        assert!(
+            !loaded.matches(&fixed_128k),
+            "switching from Auto context to Fixed context must replace"
+        );
+    }
+
+    #[test]
+    fn hidden_serving_target_honors_fixed_context_clamped_to_ceiling() {
+        let id = model_id(MODEL);
+        let ceiling = ModelServingConfiguration {
+            bundle: ServableModelBundle::Standalone {
+                package: test_package("target-v1"),
+            },
+            profile: ServingProfile {
+                context_length: 131_072,
+            },
+        };
+        let auto_target = residency_target(
+            id.clone(),
+            ceiling.clone(),
+            DrafterChoice::Auto,
+            ContextChoice::Auto,
+        );
+        let fixed_64k = hidden_serving_target(
+            auto_target.clone(),
+            DrafterChoice::Auto,
+            ContextChoice::Fixed { tokens: 65_536 },
+        );
+        assert_eq!(fixed_64k.configuration.profile.context_length, 65_536);
+        assert!(!auto_target.matches(&fixed_64k));
+
+        let fixed_over_ceiling = hidden_serving_target(
+            auto_target,
+            DrafterChoice::Auto,
+            ContextChoice::Fixed { tokens: 262_144 },
+        );
+        assert_eq!(fixed_over_ceiling.configuration.profile.context_length, 131_072);
     }
 
     #[test]
