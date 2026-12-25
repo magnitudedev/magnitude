@@ -26,7 +26,8 @@ use magnitude_service_contracts::models::{
     ContextCandidatesRequest, ContextCandidatesResponse, ContextChoice, ContextDrafterEffect,
     ContextRungPreview, DrafterCandidate, DrafterCandidatesRequest, DrafterCandidatesResponse,
     DrafterCategory, DrafterChoice, DrafterLineage, DrafterReference, DrafterVerdict,
-    DrafterWithheldReason, HuggingFaceRepositoryId, LocalModel, LocalModelOrigin, LocalModelPart,
+    DrafterWithheldReason, FoundSource, HuggingFaceRepositoryId, LocalModel, LocalModelOrigin,
+    LocalModelPart,
     LocalModelState, LocalModels, ModelAssessment, ModelAssessmentProfile, ModelAssessmentSubject,
     ModelCandidate, ModelCandidates, ModelDeveloper, ModelFileRole, ModelFingerprint, ModelId,
     ModelPackage, ModelPackageSource, ModelPerformance, ModelResidency, ParsedModelId,
@@ -47,8 +48,8 @@ use magnitude_service_models::developers::DeveloperEvidence;
 use magnitude_service_models::lineage::{CatalogLineage, CatalogLineageMatch};
 use magnitude_service_models::{
     CachedModelAssessment, CachedModelPresentation, CatalogFingerprints, CustomModelEnrichment,
-    CustomModelEnrichmentResult, CustomModelFacts, DrafterContent, ManagedModelStore,
-    ModelAcquisition, ModelDomainResolver, ModelShape, RecommendedVersions,
+    CustomModelEnrichmentResult, CustomModelFacts, CustomModelLocation, DrafterContent,
+    ManagedModelStore, ModelAcquisition, ModelDomainResolver, ModelShape, RecommendedVersions,
     ServableModelBundleKey, WeightSample, refresh_hugging_face_repository,
     servable_model_bundle_key_for_bundle,
 };
@@ -4265,12 +4266,12 @@ impl ManagedModelCandidates {
                     .map(|file| path.join(&file.path));
                 let material = self.local_target(target_shards, projector)?;
                 let lineage = self.header_lineage(material.primary(), &material.headers);
-                let folders = material
-                    .primary()
-                    .parent()
-                    .map(|parent| DrafterFolder::whole(parent.to_path_buf()))
-                    .into_iter()
-                    .collect();
+                let mut folders = Vec::new();
+                push_whole_drafter_folders(
+                    &mut folders,
+                    material.primary().parent(),
+                    Some(path.as_path()),
+                );
                 Ok(DrafterTarget {
                     weights: Some(WeightSource::Files(material.target_shards.clone())),
                     material,
@@ -4365,12 +4366,11 @@ impl ManagedModelCandidates {
                 .filter(|locations| !locations.is_empty());
             if let Some(locations) = locations {
                 for location in locations {
-                    if let Some(parent) = location.parent() {
-                        let folder = DrafterFolder::whole(parent.to_path_buf());
-                        if !folders.contains(&folder) {
-                            folders.push(folder);
-                        }
-                    }
+                    push_whole_drafter_folders(
+                        &mut folders,
+                        location.primary.parent(),
+                        location.watched_folder_root.as_deref(),
+                    );
                 }
             }
             Ok(DrafterTarget {
@@ -4547,6 +4547,12 @@ impl ManagedModelCandidates {
         target_shards: &[PathBuf],
         hub_shards: &[PathBuf],
     ) -> (Vec<DrafterFolder>, Option<WeightSource>) {
+        let fallback_root = match &model.origin {
+            LocalModelOrigin::Found {
+                source: FoundSource::Folder { path },
+            } => Some(path.clone()),
+            _ => None,
+        };
         let locations = self
             .resolver
             .get()
@@ -4556,24 +4562,29 @@ impl ManagedModelCandidates {
                 model
                     .files
                     .iter()
-                    .map(|file| file.path.clone())
+                    .map(|file| CustomModelLocation {
+                        primary: file.path.clone(),
+                        watched_folder_root: fallback_root.clone(),
+                    })
                     .take(1)
                     .collect()
             });
         let mut folders = Vec::<DrafterFolder>::new();
         for location in &locations {
-            if let Some(folder) = drafter_folder(
+            for folder in drafter_folders(
                 &model.origin,
                 repository,
                 snapshot.is_some(),
-                location.parent(),
-            ) && !folders.contains(&folder)
-            {
-                folders.push(folder);
+                location.primary.parent(),
+                location.watched_folder_root.as_deref(),
+            ) {
+                if !folders.contains(&folder) {
+                    folders.push(folder);
+                }
             }
         }
         let weights = match (
-            locations.iter().find(|location| location.is_file()),
+            locations.iter().find(|location| location.primary.is_file()),
             snapshot,
             !hub_shards.is_empty(),
         ) {
@@ -6734,28 +6745,76 @@ fn hugging_face_model_id(repository: &str, group: &GgufGroup) -> Option<ModelId>
     Some(ModelId::hugging_face(&repository, &selector))
 }
 
+/// Directories from `parent` up to and including `boundary_root` (when `parent` is inside
+/// `boundary_root`), stopping strictly at `boundary_root` so scanning never escapes above a
+/// registered local watched folder.
+fn ancestor_drafter_folders(parent: &Path, boundary_root: Option<&Path>) -> Vec<PathBuf> {
+    let mut dirs = vec![parent.to_path_buf()];
+    if let Some(root) = boundary_root
+        && parent.starts_with(root)
+    {
+        let mut current = parent;
+        while current != root {
+            let Some(next) = current.parent() else {
+                break;
+            };
+            if !next.starts_with(root) {
+                break;
+            }
+            dirs.push(next.to_path_buf());
+            current = next;
+        }
+    }
+    dirs
+}
+
+fn push_whole_drafter_folders(
+    folders: &mut Vec<DrafterFolder>,
+    parent: Option<&Path>,
+    boundary_root: Option<&Path>,
+) {
+    let Some(parent) = parent else {
+        return;
+    };
+    for dir in ancestor_drafter_folders(parent, boundary_root) {
+        let folder = DrafterFolder::whole(dir);
+        if !folders.contains(&folder) {
+            folders.push(folder);
+        }
+    }
+}
+
 /// Where a model's "in this folder" drafters come from. An added model and a model whose Hub
 /// repository snapshot was read list that repository's drafters instead; a model from a known
 /// repository read offline is offered only that repository's flat files; any other model, its
-/// own folder.
-fn drafter_folder(
+/// own folder and — when inside a registered watched local folder — each ancestor directory up to
+/// and including `watched_folder_root` (never above it).
+fn drafter_folders(
     origin: &LocalModelOrigin,
     repository: Option<&str>,
     snapshot_read: bool,
     parent: Option<&Path>,
-) -> Option<DrafterFolder> {
-    let path = parent?.to_path_buf();
+    watched_folder_root: Option<&Path>,
+) -> Vec<DrafterFolder> {
+    let Some(parent) = parent else {
+        return Vec::new();
+    };
     match (origin, repository) {
-        (LocalModelOrigin::Added { .. }, _) => None,
-        (_, Some(_)) if snapshot_read => None,
+        (LocalModelOrigin::Added { .. }, _) => Vec::new(),
+        (_, Some(_)) if snapshot_read => Vec::new(),
         (_, Some(repository)) => {
-            let (owner, name) = repository.split_once('/')?;
-            Some(DrafterFolder {
-                path,
+            let Some((owner, name)) = repository.split_once('/') else {
+                return Vec::new();
+            };
+            vec![DrafterFolder {
+                path: parent.to_path_buf(),
                 prefix: Some(magnitude_service_models::llama_cpp_flat_prefix(owner, name)),
-            })
+            }]
         }
-        (_, None) => Some(DrafterFolder::whole(path)),
+        (_, None) => ancestor_drafter_folders(parent, watched_folder_root)
+            .into_iter()
+            .map(DrafterFolder::whole)
+            .collect(),
     }
 }
 

@@ -3003,7 +3003,14 @@ async fn a_flat_llama_cpp_root_offers_only_the_models_own_repository_drafters() 
     };
 
     assert!(
-        super::drafter_folder(&found, Some("owner/Llama-GGUF"), true, Some(root.path())).is_none(),
+        super::drafter_folders(
+            &found,
+            Some("owner/Llama-GGUF"),
+            true,
+            Some(root.path()),
+            None,
+        )
+        .is_empty(),
         "with its snapshot read, a known repository lists its own drafters, not the folder"
     );
     let added = LocalModelOrigin::Added {
@@ -3011,7 +3018,14 @@ async fn a_flat_llama_cpp_root_offers_only_the_models_own_repository_drafters() 
         commit: commit('a'),
     };
     assert!(
-        super::drafter_folder(&added, Some("owner/Llama-GGUF"), false, Some(root.path())).is_none()
+        super::drafter_folders(
+            &added,
+            Some("owner/Llama-GGUF"),
+            false,
+            Some(root.path()),
+            None,
+        )
+        .is_empty()
     );
 
     let target = super::DrafterTarget {
@@ -3021,9 +3035,13 @@ async fn a_flat_llama_cpp_root_offers_only_the_models_own_repository_drafters() 
             .expect("target material"),
         repository: Some(("owner/Llama-GGUF".to_owned(), String::new())),
         primary: None,
-        folders: super::drafter_folder(&found, Some("owner/Llama-GGUF"), false, Some(root.path()))
-            .into_iter()
-            .collect(),
+        folders: super::drafter_folders(
+            &found,
+            Some("owner/Llama-GGUF"),
+            false,
+            Some(root.path()),
+            None,
+        ),
         snapshot: None,
         downloaded_from: None,
         lineage: Default::default(),
@@ -8381,5 +8399,257 @@ async fn of8_s2_external_copy_without_mmproj_does_not_charge_phantom_catalog_mmp
         target.material.projector.is_none(),
         "external copy without mmproj on disk must NOT receive phantom catalog mmproj: {:?}",
         target.material.projector
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn of13_watched_folder_subfolder_model_discovers_root_drafter_and_never_escapes() {
+    use magnitude_service_contracts::models::{ModelRoot, ModelRootKind};
+
+    let outer = tempfile::tempdir().expect("outer tempdir");
+    // Stray drafter ABOVE the watched folder root — must NEVER be discovered.
+    let mut outside_drafter = dflash2();
+    outside_drafter.set("general.name", Meta::Str("Outside-DFlash2".into()));
+    write_complete(
+        &outer.path().join("outside-DFlash2.gguf"),
+        &outside_drafter,
+    );
+
+    // Watched folder root with subfolder-organized split model (EQ2/shard1 + EQ2/shard2)
+    // and companion drafter sitting at the watched folder root.
+    let watched_root = outer.path().join("qwen4-elastic");
+    let mut full = llama_with_base("base/Llama");
+    let total = full.tensors.len() as u32;
+    let last = full.tensors.pop().expect("at least one tensor");
+    let mut shard1 = full;
+    shard1.set("split.no", Meta::U32(0));
+    shard1.set("split.count", Meta::U32(2));
+    shard1.set("split.tensors.count", Meta::U32(total));
+    let mut shard2 = Gguf::default();
+    shard2.set("split.no", Meta::U32(1));
+    shard2.set("split.count", Meta::U32(2));
+    shard2.set("split.tensors.count", Meta::U32(total));
+    shard2.tensors.push(last);
+
+    let eq2_dir = watched_root.join("EQ2");
+    write_complete(
+        &eq2_dir.join("model-EQ2-00001-of-00002.gguf"),
+        &shard1,
+    );
+    write_complete(
+        &eq2_dir.join("model-EQ2-00002-of-00002.gguf"),
+        &shard2,
+    );
+    let mut root_drafter = dflash2();
+    root_drafter.set("general.name", Meta::Str("model-DFlash2-EQ4".into()));
+    let root_drafter_path = watched_root.join("model-DFlash2-EQ4.gguf");
+    write_complete(&root_drafter_path, &root_drafter);
+
+    let fixture = live_fixture(LocalModelsConfiguration {
+        roots: vec![ModelRoot {
+            kind: ModelRootKind::Folder,
+            path: watched_root.clone(),
+            enabled: true,
+        }],
+        ..LocalModelsConfiguration::default()
+    })
+    .await;
+
+    let listed = fixture.local.list_local().await.expect("list local");
+    let model = listed
+        .models
+        .iter()
+        .find(|model| {
+            model
+                .files
+                .iter()
+                .any(|file| file.path.ends_with("model-EQ2-00001-of-00002.gguf"))
+        })
+        .expect("subfolder split model discovered in watched folder");
+
+    let drafters = fixture
+        ._candidates
+        .drafters(DrafterCandidatesRequest::Model {
+            model_id: model.model_id.clone(),
+            other: None,
+        })
+        .await
+        .expect("drafter candidates for subfolder model")
+        .candidates;
+
+    assert!(
+        drafters.iter().any(|candidate| {
+            candidate.category == DrafterCategory::NextToModel
+                && candidate.reference
+                    == DrafterReference::Local {
+                        path: root_drafter_path.clone(),
+                    }
+                && candidate.automatic
+                && matches!(candidate.verdict, DrafterVerdict::Bound { .. })
+        }),
+        "watched folder root drafter must be discovered and automatic for subfolder model: {drafters:#?}"
+    );
+    assert_eq!(
+        drafters[0].reference,
+        DrafterReference::Local {
+            path: root_drafter_path.clone(),
+        },
+        "local watched-folder root DFlash2-EQ4 must rank first ahead of Hub curated drafter: {drafters:#?}"
+    );
+    assert!(
+        drafters.iter().all(|candidate| candidate.name != "outside-DFlash2.gguf"),
+        "drafter discovery must NEVER escape above the registered watched folder root: {drafters:#?}"
+    );
+
+    // Local candidate inspection rooted at `watched_root` for the subfolder target must behave
+    // identically: discover `watched_root/model-DFlash2-EQ4.gguf` and never escape above it.
+    let inspected_drafters = fixture
+        ._candidates
+        .drafters(DrafterCandidatesRequest::Candidate {
+            candidate: ModelCandidate {
+                source: CandidateSource::Local {
+                    path: watched_root.clone(),
+                },
+                target: vec![
+                    "EQ2/model-EQ2-00001-of-00002.gguf".to_owned(),
+                    "EQ2/model-EQ2-00002-of-00002.gguf".to_owned(),
+                ],
+                projector: None,
+                drafter: None,
+                context: ContextChoice::Auto,
+            },
+            other: None,
+        })
+        .await
+        .expect("candidate drafters")
+        .candidates;
+    assert_eq!(
+        inspected_drafters[0].reference,
+        DrafterReference::Local {
+            path: root_drafter_path,
+        },
+        "CandidateSource::Local must discover watched-folder root drafter first: {inspected_drafters:#?}"
+    );
+    assert!(
+        inspected_drafters
+            .iter()
+            .all(|candidate| candidate.name != "outside-DFlash2.gguf"),
+        "CandidateSource::Local must never escape above candidate root: {inspected_drafters:#?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn of13_catalog_target_in_watched_folder_subfolder_discovers_root_drafter_ahead_of_curated() {
+    use magnitude_service_contracts::models::{ModelRoot, ModelRootKind};
+
+    let outer = tempfile::tempdir().expect("outer tempdir");
+    let mut outside_drafter = dflash2();
+    outside_drafter.set("general.name", Meta::Str("Outside-DFlash2".into()));
+    write_complete(
+        &outer.path().join("outside-DFlash2.gguf"),
+        &outside_drafter,
+    );
+
+    let watched_root = outer.path().join("catalog-elastic");
+    // Catalog-lineage model placed in a quant subfolder `EQ2/` with a root-level sibling drafter.
+    write_complete(
+        &watched_root.join("EQ2/llama-Q8_0.gguf"),
+        &llama_with_base("base/Llama"),
+    );
+    let mut root_drafter = dflash2();
+    root_drafter.set("general.name", Meta::Str("llama-DFlash2-EQ4".into()));
+    let root_drafter_path = watched_root.join("llama-DFlash2-EQ4.gguf");
+    write_complete(&root_drafter_path, &root_drafter);
+
+    let fixture = live_fixture(LocalModelsConfiguration {
+        roots: vec![ModelRoot {
+            kind: ModelRootKind::Folder,
+            path: watched_root.clone(),
+            enabled: true,
+        }],
+        ..LocalModelsConfiguration::default()
+    })
+    .await;
+
+    let listed = fixture.local.list_local().await.expect("list local");
+    let model = listed
+        .models
+        .iter()
+        .find(|model| {
+            model
+                .files
+                .iter()
+                .any(|file| file.path.ends_with("llama-Q8_0.gguf"))
+        })
+        .expect("exact-catalog model discovered in watched-folder subfolder");
+
+    let drafters = fixture
+        ._candidates
+        .drafters(DrafterCandidatesRequest::Model {
+            model_id: model.model_id.clone(),
+            other: None,
+        })
+        .await
+        .expect("exact-catalog subfolder model drafters")
+        .candidates;
+
+    assert!(
+        drafters.iter().any(|candidate| {
+            candidate.category == DrafterCategory::CuratedDrafter && candidate.automatic
+        }),
+        "subfolder model must also match automatic curated Hub drafter: {drafters:#?}"
+    );
+    assert!(
+        drafters.iter().any(|candidate| {
+            candidate.category == DrafterCategory::NextToModel
+                && candidate.reference
+                    == DrafterReference::Local {
+                        path: root_drafter_path.clone(),
+                    }
+                && candidate.automatic
+                && matches!(candidate.verdict, DrafterVerdict::Bound { .. })
+        }),
+        "exact-catalog model in a watched-folder subfolder must discover root drafter: {drafters:#?}"
+    );
+    assert_eq!(
+        drafters[0].reference,
+        DrafterReference::Local {
+            path: root_drafter_path,
+        },
+        "local watched-folder root drafter must rank ahead of curated Hub drafter: {drafters:#?}"
+    );
+    assert!(
+        drafters
+            .iter()
+            .all(|candidate| candidate.name != "outside-DFlash2.gguf"),
+        "drafter discovery must NEVER escape above the watched folder root: {drafters:#?}"
+    );
+
+    // Direct unit check on `push_whole_drafter_folders` (shared by `catalog_target` and
+    // `CandidateSource::Local`): walks up to and including `watched_root` and stops strictly there.
+    let mut folders = Vec::new();
+    let nested = watched_root.join("repo").join("EQ2");
+    super::push_whole_drafter_folders(&mut folders, Some(nested.as_path()), Some(watched_root.as_path()));
+    assert_eq!(
+        folders
+            .iter()
+            .map(|folder| folder.path.clone())
+            .collect::<Vec<_>>(),
+        vec![nested, watched_root.join("repo"), watched_root.clone()],
+        "push_whole_drafter_folders must walk up to watched_root and never escape above it"
+    );
+    // When `parent` is outside `watched_root`, never walk up.
+    let mut outside_folders = Vec::new();
+    super::push_whole_drafter_folders(
+        &mut outside_folders,
+        Some(outer.path()),
+        Some(watched_root.as_path()),
+    );
+    assert_eq!(
+        outside_folders
+            .iter()
+            .map(|folder| folder.path.clone())
+            .collect::<Vec<_>>(),
+        vec![outer.path().to_path_buf()]
     );
 }

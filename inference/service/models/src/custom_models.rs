@@ -47,6 +47,15 @@ use crate::package_service::PrimaryEvidence;
 
 const DEFAULT_EXTERNAL_CONTEXT: u32 = 100_000;
 
+/// One on-disk location of a local model's primary weights file, together with the watched local
+/// folder root that discovered it when it came from a [`ModelPackageInstallationOrigin::Folder`]
+/// root.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct CustomModelLocation {
+    pub primary: PathBuf,
+    pub watched_folder_root: Option<PathBuf>,
+}
+
 /// What the projection knows about one local model, for the enrichment that finds its lineage
 /// and the drafter to recommend.
 pub struct CustomModelFacts<'a> {
@@ -701,13 +710,13 @@ impl ModelDomainResolver {
             .and_then(|projected| projected.lineage_repository.clone()))
     }
 
-    /// The primary file of every place a custom model's bytes are found, each with the folder
-    /// its "in this folder" drafters come from. Only this model's own files: another model whose
-    /// file shares their header is not one of its places.
+    /// The primary file of every place a custom model's bytes are found, together with its watched
+    /// folder root when found in a local folder root. Only this model's own files: another model
+    /// whose file shares their header is not one of its places.
     pub fn custom_model_locations(
         &self,
         model_id: &ModelId,
-    ) -> Result<Vec<PathBuf>, InventoryError> {
+    ) -> Result<Vec<CustomModelLocation>, InventoryError> {
         let projection = self.local_projection()?;
         Ok(projection
             .models
@@ -792,7 +801,7 @@ pub(crate) struct CustomDrafterUse {
 
 struct ProjectedModel {
     model: LocalModel,
-    locations: Vec<PathBuf>,
+    locations: Vec<CustomModelLocation>,
     lineage_repository: Option<String>,
     candidate_drafters: Vec<ModelPackageId>,
     configuration: Result<ModelServingConfiguration, ModelFailure>,
@@ -1602,7 +1611,12 @@ impl ModelContext<'_> {
             locations: group
                 .occurrences
                 .iter()
-                .map(|occurrence| occurrence.primary.clone())
+                .map(|occurrence| CustomModelLocation {
+                    primary: occurrence.primary.clone(),
+                    watched_folder_root: (occurrence.origin()
+                        == ModelPackageInstallationOrigin::Folder)
+                        .then(|| occurrence.base.clone()),
+                })
                 .collect(),
             lineage_repository,
             candidate_drafters,
@@ -3891,7 +3905,16 @@ mod tests {
         assert_eq!(listed.models[1].files[0].path, in_lm_studio);
         let mut locations = fixture.resolver.custom_model_locations(&local).unwrap();
         locations.sort();
-        let mut expected = vec![folder.join("copy-of-shared.gguf"), in_lm_studio.clone()];
+        let mut expected = vec![
+            CustomModelLocation {
+                primary: folder.join("copy-of-shared.gguf"),
+                watched_folder_root: Some(folder.clone()),
+            },
+            CustomModelLocation {
+                primary: in_lm_studio.clone(),
+                watched_folder_root: None,
+            },
+        ];
         expected.sort();
         assert_eq!(locations, expected, "one model, found in two places");
     }
