@@ -154,6 +154,22 @@ describe("the user's models", () => {
     expect(runningHtml).toContain("Stop")
   })
 
+  it("offers the download of an added model whose files aren't here instead of measuring it forever", () => {
+    const undownloaded: LocalModel = {
+      ...makeSetupModel(true),
+      origin: Option.some({ _tag: "Added", repository: "owner/custom-GGUF", commit: "c0ffee" }),
+      explore: Option.none(),
+      acquisitionState: { _tag: "NotInstalled" },
+      servingState: { _tag: "Assessing", profile: { contextLength: 32_768 } },
+    } as unknown as LocalModel
+    const view = ownedModel(undownloaded, "Device")
+    expect(view.quant.measuring).toBe(false)
+    const html = renderToStaticMarkup(<>{modelRowAction(view, undownloaded, noopActions)}</>)
+    expect(html).toContain("Not downloaded")
+    expect(html).toContain(">Download</button>")
+    expect(html).not.toContain("Measuring…")
+  })
+
   it("surfaces a rejected Load click on the row when residency stays unloaded", () => {
     const failedLoad: LocalModelCommandStatus = {
       pending: false,

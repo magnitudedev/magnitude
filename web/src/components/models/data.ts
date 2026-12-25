@@ -230,7 +230,9 @@ export const ownedModel = (
 ): OwnedModel => {
   const developer = Option.getOrNull(developerOf(model))
   const assessment = assessmentOf(model)
-  const quant = quantOf(model, memory)
+  const assessed = quantOf(model, memory)
+  // The service may leave a model whose files aren't here in Assessing for good, so its row never waits on that.
+  const quant = model.acquisitionState._tag === "NotInstalled" ? { ...assessed, measuring: false } : assessed
   return {
     modelId: model.modelId,
     name: model.presentation.displayName,
