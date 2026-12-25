@@ -132,7 +132,18 @@ impl ResolvedConfigurations {
         Box::pin(async move {
             let (input, package_ids) = (installed_bundle(&configuration.bundle), configuration.bundle.package_ids());
             let material = self.models.resolve_bundle(input).await?;
-            let paths = engine_material(&material)?;
+            let mut paths = engine_material(&material)?;
+            let target_package = match &configuration.bundle {
+                ServableModelBundle::Standalone { package }
+                | ServableModelBundle::SpeculativeDecoding { target: package, .. } => package,
+            };
+            if !target_package.files.is_empty()
+                && !target_package.files.iter().any(|file| {
+                    file.role == magnitude_service_contracts::models::ModelFileRole::Projector
+                })
+            {
+                paths.projector = None;
+            }
             let context_tokens = configuration.profile.context_length;
             let key = ResolutionKey {
                 bundle: servable_model_bundle_key_for_bundle(&configuration.bundle),

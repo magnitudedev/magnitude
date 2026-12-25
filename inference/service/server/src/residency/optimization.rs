@@ -395,7 +395,7 @@ async fn prepare(
                     configuration.profile = profile;
                     break;
                 }
-                ServedProfile::Refused(_) => {
+                ServedProfile::Refused(_) | ServedProfile::FallbackOnly { .. } => {
                     return Ok(Preparation::Skipped(
                         "the model does not fit or is unsupported",
                     ));

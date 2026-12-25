@@ -19,7 +19,7 @@ const SUPPORTED_VERSIONS: std::ops::RangeInclusive<u32> = 2..=3;
 /// The version of the rules that derive an inspection's facts and labels from a header. Every
 /// cache of something they derive carries it in its key, so changing it re-derives all of them;
 /// bump it with any change to what an inspection reports.
-pub const RULES: &str = "gguf-rules-v4";
+pub const RULES: &str = "gguf-rules-v5";
 
 /// Body-matrix byte counts (`blk.<n>.*` with rank > 1) and declared `general.file_type`
 /// from one GGUF header, so single-file and multi-shard models evaluate quantization through
@@ -92,6 +92,17 @@ pub struct GgufInspection {
     pub tags: Vec<String>,
     #[serde(default)]
     pub body_weights: BodyWeights,
+    /// Decoder embedding width (`<arch>.embedding_length`) for target models, used to validate
+    /// projector compatibility (`clip.vision.projection_dim`).
+    #[serde(default)]
+    pub embedding_length: Option<u64>,
+    /// Vision projector type (`clip.projector_type` or `clip.vision.projector_type`) for
+    /// `clip` projector files.
+    #[serde(default)]
+    pub projector_type: Option<String>,
+    /// Vision projector output dimension (`clip.vision.projection_dim`) for `clip` projector files.
+    #[serde(default)]
+    pub projection_dim: Option<u64>,
 }
 
 /// What a GGUF file is, read from its header rather than its name. Which architectures are
@@ -781,6 +792,13 @@ pub(crate) fn interpret(
         license => license,
     }
     .filter(|license| !license.trim().is_empty());
+    let embedding_length = architecture
+        .as_deref()
+        .filter(|arch| *arch != PROJECTOR_ARCHITECTURE)
+        .and_then(|arch| u64_value(directory, &format!("{arch}.embedding_length")));
+    let projector_type = string_value(directory, "clip.projector_type")
+        .or_else(|| string_value(directory, "clip.vision.projector_type"));
+    let projection_dim = u64_value(directory, "clip.vision.projection_dim");
     Ok(GgufInspection {
         license,
         architecture,
@@ -805,6 +823,9 @@ pub(crate) fn interpret(
         tensors,
         tags: header_tags(directory).map_err(GgufError::Header)?,
         body_weights,
+        embedding_length,
+        projector_type,
+        projection_dim,
     })
 }
 

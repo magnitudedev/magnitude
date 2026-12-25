@@ -2961,6 +2961,12 @@ async fn a_local_inspection_reads_each_file_at_most_once() {
     assert_eq!(drafter_reads.reads().0, 1, "an unchanged drafter is not read again");
 }
 
+pub(crate) fn write_test_dense_llama(path: &std::path::Path) {
+    let mut gguf = llama(7, Encoding::Q8_0);
+    gguf.set("llama.context_length", Meta::U32(65_536));
+    write_complete(path, &gguf);
+}
+
 fn write_complete(path: &std::path::Path, gguf: &Gguf) {
     let (header, length) = gguf.bytes();
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -8012,5 +8018,347 @@ async fn hf_assessment_and_curated_drafter_pairing_write_zero_work_or_inspection
     assert!(
         walk_files(&cache_root.join("indexes/inspections/gguf")).is_empty(),
         "HF candidate assessment must never write indexes/inspections/gguf"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn of8_s1_exact_catalog_target_discovers_local_sibling_drafter() {
+    let fixture = fixture(Vec::new()).await;
+    let folder = tempfile::tempdir().expect("local folder");
+    // Exact catalog target bytes in a local folder alongside a local sibling drafter.
+    let target_gguf = llama(7, Encoding::Q8_0);
+    write_complete(&folder.path().join("llama-Q8_0.gguf"), &target_gguf);
+    let mut sibling_drafter = dflash(HIDDEN);
+    sibling_drafter.set("general.name", Meta::Str("DFlash-EQ4".into()));
+    write_complete(
+        &folder.path().join("llama-DFlash-EQ4.gguf"),
+        &sibling_drafter,
+    );
+
+    let drafters = fixture
+        .candidates
+        .drafters(DrafterCandidatesRequest::Candidate {
+            candidate: ModelCandidate {
+                source: CandidateSource::Local {
+                    path: folder.path().to_path_buf(),
+                },
+                target: vec!["llama-Q8_0.gguf".to_owned()],
+                projector: None,
+                drafter: None,
+                context: ContextChoice::Auto,
+            },
+            other: None,
+        })
+        .await
+        .expect("drafter candidates")
+        .candidates;
+
+    assert!(
+        drafters.iter().any(|candidate| {
+            candidate.category == DrafterCategory::NextToModel
+                && candidate.name == "llama-DFlash-EQ4.gguf"
+                && matches!(candidate.verdict, DrafterVerdict::Bound { .. })
+        }),
+        "exact catalog target in a local folder must discover sibling drafter next to it: {drafters:#?}"
+    );
+    assert_eq!(
+        drafters[0].name, "llama-DFlash-EQ4.gguf",
+        "local sibling drafter must be preferred ahead of curated remote drafter: {drafters:#?}"
+    );
+
+    // BUG-O4-4: Passing an explicit local file path as `other` on an HF catalog model MUST resolve
+    // and return `entered: Some(DrafterReference::Local { .. })` instead of `entered: None`.
+    let explicit_local = folder.path().join("llama-DFlash-EQ4.gguf");
+    let catalog_with_other = fixture
+        .candidates
+        .drafters(DrafterCandidatesRequest::Model {
+            model_id: fixture.catalog_id.clone(),
+            other: Some(explicit_local.display().to_string()),
+        })
+        .await
+        .expect("explicit local drafter on HF catalog model");
+    assert_eq!(
+        catalog_with_other.entered,
+        Some(DrafterReference::Local {
+            path: explicit_local.clone(),
+        }),
+        "BUG-O4-4: explicit local drafter path on HF catalog model must resolve to entered=Some(Local): {catalog_with_other:#?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn of8_s1_hub_enrichment_failure_does_not_contaminate_local_fit_state() {
+    Box::pin(async {
+        use magnitude_service_contracts::models::{ModelRoot, ModelRootKind};
+        use magnitude_service_models::CustomModelEnrichment as _;
+
+        let directory = tempfile::tempdir().expect("tempdir");
+        let hf_cache = directory.path().join("hf-cache");
+        let repo_root = hf_cache.join("models--community--Llama-Finetune-GGUF");
+        let blob_path = repo_root.join("blobs").join("a".repeat(64));
+        write_complete(&blob_path, &llama(7, Encoding::Q8_0));
+        let snapshot_dir = repo_root.join("snapshots").join(commit('c'));
+        std::fs::create_dir_all(&snapshot_dir).expect("snapshot dir");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&blob_path, snapshot_dir.join("llama-Q8_0.gguf"))
+            .expect("symlink");
+        #[cfg(not(unix))]
+        write_complete(&snapshot_dir.join("llama-Q8_0.gguf"), &llama(7, Encoding::Q8_0));
+
+        // Point Hub at a closed local port so `Reach::Hub` enrichment fails immediately with a
+        // transient network error.
+        let closed_listener =
+            std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
+        let closed_port = closed_listener.local_addr().expect("addr").port();
+        drop(closed_listener);
+
+        let mut config = InventoryConfig::with_roots(
+            directory.path().join("models"),
+            directory.path().join("cache"),
+        )
+        .expect("inventory config");
+        config.hub_endpoint = Some(format!("http://127.0.0.1:{closed_port}"));
+        config.local_models = LocalModelsConfiguration {
+            roots: vec![ModelRoot {
+                kind: ModelRootKind::HuggingFaceCache,
+                path: hf_cache,
+                enabled: true,
+            }],
+            ..LocalModelsConfiguration::default()
+        };
+        config.architectures = super::engine_architectures();
+        let models = Arc::new(
+            ManagedModelStore::open(
+                config,
+                Arc::new(|_| Ok::<u64, std::convert::Infallible>(u64::MAX)),
+            )
+            .await
+            .expect("open store"),
+        );
+        models.ensure_model_inventory().await.expect("scan");
+        let catalog = RecommendableModelCatalog {
+            models: Vec::new(),
+            diagnostics: Vec::new(),
+        };
+        let lineage = CatalogLineage::new(Arc::clone(&models), catalog.clone());
+        let resolver = ModelDomainResolver::new(Arc::clone(&models), catalog.clone());
+        let downloads = Arc::new(
+            magnitude_service_models::ManagedModelDownloads::open(Arc::clone(&models))
+                .await
+                .expect("downloads"),
+        );
+        let services = magnitude_service_models::managed_model_services(
+            resolver.clone(),
+            downloads,
+            Arc::new(NoModelEffects),
+            Arc::new(NoModelEffects),
+        )
+        .expect("services");
+        let release = Arc::new(ReleaseCatalog::without_material(catalog).expect("release"));
+        let assessor = Arc::new(ModelAssessor::new(
+            Arc::clone(&models),
+            resolver.clone(),
+            release,
+            cpu_environment(),
+        ));
+        let candidates = ManagedModelCandidates::new(
+            Arc::clone(&assessor),
+            lineage,
+            super::engine_architectures(),
+            services.local.clone(),
+            crate::assessment::HostDevice::new(&crate::device_lock::DeviceLock::default(), false),
+        );
+        let _ = candidates.resolver.set(resolver.clone());
+        let hf_model = &services.local.list_local().await.expect("list").models[0];
+        let hf_cfg = resolver
+            .serving_configuration(&hf_model.model_id)
+            .expect("hf cfg");
+        let hf_target_id = super::bundle_target(&hf_cfg.bundle).id.0.clone();
+
+        assert!(
+            hf_model.model_id.as_str().starts_with("hf:"),
+            "expected hf: model id so Reach::Hub hits Hub, got {}",
+            hf_model.model_id
+        );
+        assert!(
+            candidates
+                .enrich_model(&hf_model.model_id, super::Reach::Hub)
+                .await
+                .is_err(),
+            "Reach::Hub enrichment must fail when Hub refuses connections"
+        );
+        assert!(
+            !candidates.enrichment.knows_local_drafter_fit(
+                &hf_model.model_id,
+                &hf_target_id,
+                ContextChoice::Auto,
+            )
+        );
+        // Run ONLY Reach::Hub enrichment while Hub refuses connections — it fails on the Hub request.
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            candidates.enrich_custom_models(&resolver, super::Reach::Hub),
+        )
+        .await;
+        assert!(
+            !candidates.enrichment.knows_local_drafter_fit(
+                &hf_model.model_id,
+                &hf_target_id,
+                ContextChoice::Auto,
+            ),
+            "Reach::Hub enrichment failure must NEVER call record_local_fit_failed and contaminate local fit state"
+        );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn of8_s2_external_copy_without_mmproj_does_not_charge_phantom_catalog_mmproj() {
+    use magnitude_service_contracts::models::{
+        ModelFile, ModelFileId, ModelFileRole, ModelRoot, ModelRootKind,
+    };
+
+    // Build a catalog VLM model (target + projector + drafter), then install an external HF-cache
+    // copy (as LM Studio / Ollama hf.co / HF cache does) of the exact catalog target weights
+    // WITHOUT any mmproj on disk.
+    let hf_cache = tempfile::tempdir().expect("external hf cache");
+    let qwen_target = fixture_file(&format!("headers/{QWEN_FILE}.gz"), QWEN_FILE);
+    let repo_root = hf_cache
+        .path()
+        .join("models--unsloth--Qwen3.5-4B-MTP-GGUF");
+    let blob_path = repo_root.join("blobs").join("e".repeat(64));
+    std::fs::create_dir_all(blob_path.parent().unwrap()).expect("blobs dir");
+    std::fs::write(&blob_path, &qwen_target.header).expect("write target header");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&blob_path)
+        .expect("open target")
+        .set_len(qwen_target.size_bytes)
+        .expect("set_len target");
+    let snapshot_dir = repo_root.join("snapshots").join(commit('1'));
+    std::fs::create_dir_all(&snapshot_dir).expect("snapshot dir");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&blob_path, snapshot_dir.join(QWEN_FILE)).expect("symlink target");
+    #[cfg(not(unix))]
+    std::fs::copy(&blob_path, snapshot_dir.join(QWEN_FILE)).expect("copy target");
+
+    let mut stub = hub();
+    stub.repositories.extend(qwen_repositories());
+    let (endpoint, _hub) = stub.serve();
+    let directory = tempfile::tempdir().expect("tempdir");
+    let mut config = InventoryConfig::with_roots(
+        directory.path().join("models"),
+        directory.path().join("cache"),
+    )
+    .expect("inventory config");
+    config.hub_endpoint = Some(endpoint);
+    config.local_models = LocalModelsConfiguration {
+        roots: vec![ModelRoot {
+            kind: ModelRootKind::HuggingFaceCache,
+            path: hf_cache.path().to_path_buf(),
+            enabled: true,
+        }],
+        ..LocalModelsConfiguration::default()
+    };
+    config.architectures = super::engine_architectures();
+    let models = Arc::new(
+        ManagedModelStore::open(
+            config,
+            Arc::new(|_| Ok::<u64, std::convert::Infallible>(u64::MAX)),
+        )
+        .await
+        .expect("open store"),
+    );
+    models.ensure_model_inventory().await.expect("scan");
+
+    let mut qwen_model = qwen_catalog_model(&models).await;
+    let mmproj_fixture = fixture_file("headers/mmproj-BF16.gguf.gz", "mmproj-BF16.gguf");
+    let ServableModelBundle::SpeculativeDecoding {
+        target: ref mut cat_target,
+        ..
+    } = qwen_model.configuration.bundle
+    else {
+        panic!("qwen catalog model is speculative");
+    };
+    cat_target.files.push(ModelFile {
+        id: ModelFileId("projector".to_owned()),
+        path: PathBuf::from("mmproj-BF16.gguf"),
+        role: ModelFileRole::Projector,
+        size_bytes: mmproj_fixture.size_bytes,
+        tensor_storage_bytes: Some(mmproj_fixture.size_bytes),
+        sha256: "d".repeat(64),
+    });
+    let catalog = RecommendableModelCatalog {
+        models: vec![qwen_model.clone()],
+        diagnostics: Vec::new(),
+    };
+    let qwen_id = qwen_catalog_id();
+    let lineage = CatalogLineage::new(Arc::clone(&models), catalog.clone());
+    let resolver = ModelDomainResolver::new(Arc::clone(&models), catalog.clone());
+    let downloads = Arc::new(
+        magnitude_service_models::ManagedModelDownloads::open(Arc::clone(&models))
+            .await
+            .expect("downloads"),
+    );
+    let services = magnitude_service_models::managed_model_services(
+        resolver.clone(),
+        downloads,
+        Arc::new(NoModelEffects),
+        Arc::new(NoModelEffects),
+    )
+    .expect("services");
+
+    // Supply release bundle headers INCLUDING the catalog projector, just like production!
+    let draft_file = fixture_file(&format!("headers/{QWEN_DRAFT_FILE}.gz"), QWEN_DRAFT_FILE);
+    let release = Arc::new(
+        ReleaseCatalog::without_material(catalog)
+            .expect("release")
+            .with_bundle_headers(
+                &qwen_model,
+                BTreeMap::from([
+                    (PathBuf::from(QWEN_FILE), qwen_target.header.clone()),
+                    (PathBuf::from("mmproj-BF16.gguf"), mmproj_fixture.header),
+                ]),
+                BTreeMap::from([(PathBuf::from(QWEN_DRAFT_FILE), draft_file.header)]),
+            )
+            .expect("bundle headers"),
+    );
+    let assessor = Arc::new(ModelAssessor::new(
+        Arc::clone(&models),
+        resolver.clone(),
+        release,
+        cpu_environment(),
+    ));
+    let candidates = ManagedModelCandidates::new(
+        Arc::clone(&assessor),
+        lineage,
+        super::engine_architectures(),
+        services.local.clone(),
+        crate::assessment::HostDevice::new(&crate::device_lock::DeviceLock::default(), false),
+    );
+    let _ = candidates.resolver.set(resolver.clone());
+
+    // Verify the installed external copy is indeed registered under `qwen_id` with NO projector.
+    let listed = services.local.list_local().await.expect("list local");
+    let installed_qwen = listed
+        .models
+        .iter()
+        .find(|model| model.model_id == qwen_id)
+        .expect("external copy attributed to qwen catalog id");
+    assert!(
+        installed_qwen.projector.is_none(),
+        "external copy on disk must have no projector"
+    );
+
+    // The external copy on disk has NO mmproj, so `model_target` MUST NOT attach the phantom
+    // catalog mmproj from `release_catalog().bundle_headers(...)`!
+    let target = candidates
+        .model_target(&qwen_id, super::Reach::Local)
+        .await
+        .expect("model_target for external copy");
+    assert!(
+        target.material.projector.is_none(),
+        "external copy without mmproj on disk must NOT receive phantom catalog mmproj: {:?}",
+        target.material.projector
     );
 }

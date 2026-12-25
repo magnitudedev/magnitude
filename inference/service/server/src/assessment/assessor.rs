@@ -1076,15 +1076,40 @@ async fn assess_prepared(
             &depths,
             PROFILE_SEQUENCES,
         )?;
-        let tight_fit = if check_tight_fit
-            && matches!(
-                outcome,
-                EngineAssessment::Assessed {
-                    execution: ModelExecution::DoesNotFit(_),
-                    ..
+        let tight_fit = if matches!(
+            outcome,
+            EngineAssessment::Assessed {
+                execution: ModelExecution::DoesNotFit(_),
+                ..
+            }
+        ) {
+            if check_tight_fit {
+                assess_tight_fit_context(&prepared, setup, &depths, PROFILE_SEQUENCES)?
+            } else if let ContextChoice::Fixed { tokens } = profile.context_choice {
+                let below_fixed: Vec<u32> = context_rungs(profile.profile.context_length)
+                    .into_iter()
+                    .filter(|&tier| tier < tokens)
+                    .collect();
+                if below_fixed.is_empty() {
+                    None
+                } else {
+                    match finish_model_assessment_at_tiers(
+                        &prepared,
+                        setup,
+                        Some(&below_fixed),
+                        &depths,
+                        PROFILE_SEQUENCES,
+                    )? {
+                        EngineAssessment::Assessed {
+                            execution: fits @ ModelExecution::Fits { .. },
+                            ..
+                        } => Some(fits),
+                        _ => None,
+                    }
                 }
-            ) {
-            assess_tight_fit_context(&prepared, setup, &depths, PROFILE_SEQUENCES)?
+            } else {
+                None
+            }
         } else {
             None
         };
