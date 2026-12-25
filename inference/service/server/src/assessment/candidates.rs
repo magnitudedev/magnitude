@@ -26,8 +26,7 @@ use magnitude_service_contracts::models::{
     ContextCandidatesRequest, ContextCandidatesResponse, ContextChoice, ContextDrafterEffect,
     ContextRungPreview, DrafterCandidate, DrafterCandidatesRequest, DrafterCandidatesResponse,
     DrafterCategory, DrafterChoice, DrafterLineage, DrafterReference, DrafterVerdict,
-    DrafterWithheldReason, FoundSource, HuggingFaceRepositoryId, LocalModel, LocalModelOrigin,
-    LocalModelPart,
+    DrafterWithheldReason, HuggingFaceRepositoryId, LocalModel, LocalModelOrigin, LocalModelPart,
     LocalModelState, LocalModels, ModelAssessment, ModelAssessmentProfile, ModelAssessmentSubject,
     ModelCandidate, ModelCandidates, ModelDeveloper, ModelFileRole, ModelFingerprint, ModelId,
     ModelPackage, ModelPackageSource, ModelPerformance, ModelResidency, ParsedModelId,
@@ -48,8 +47,8 @@ use magnitude_service_models::developers::DeveloperEvidence;
 use magnitude_service_models::lineage::{CatalogLineage, CatalogLineageMatch};
 use magnitude_service_models::{
     CachedModelAssessment, CachedModelPresentation, CatalogFingerprints, CustomModelEnrichment,
-    CustomModelEnrichmentResult, CustomModelFacts, CustomModelLocation, DrafterContent,
-    ManagedModelStore, ModelAcquisition, ModelDomainResolver, ModelShape, RecommendedVersions,
+    CustomModelEnrichmentResult, CustomModelFacts, DrafterContent, ManagedModelStore,
+    ModelAcquisition, ModelDomainResolver, ModelShape, RecommendedVersions,
     ServableModelBundleKey, WeightSample, refresh_hugging_face_repository,
     servable_model_bundle_key_for_bundle,
 };
@@ -740,19 +739,13 @@ impl CandidateEnrichment {
     }
 
     /// Note that computing local drafter fit for `(model_id, target_id, context_choice)` failed,
-    /// so assessment proceeds instead of waiting indefinitely. Only `Reach::Local` failures may
-    /// record a local-fit failure; a `Reach::Hub` failure (offline / HF rate-limit) must never
-    /// contaminate local fit state.
+    /// so assessment proceeds instead of waiting indefinitely.
     fn record_local_fit_failed(
         &self,
-        reach: Reach,
         model_id: ModelId,
         target_id: String,
         context_choice: ContextChoice,
     ) -> bool {
-        if reach != Reach::Local {
-            return false;
-        }
         let mut failed = self
             .failed_local_fits
             .write()
@@ -1484,7 +1477,6 @@ impl ManagedModelCandidates {
                     }
                     Err(error) => {
                         if self.enrichment.record_local_fit_failed(
-                            Reach::Local,
                             model_id.clone(),
                             target_id,
                             context_choice,
@@ -1681,7 +1673,6 @@ impl ManagedModelCandidates {
                     Err(error) => {
                         tracing::warn!(model.id = %key.0.as_str(), ?reach, %error, "custom model enrichment failed");
                         if enrichment.record_local_fit_failed(
-                            reach,
                             key.0.clone(),
                             key.1.clone(),
                             context_choice,
@@ -4266,12 +4257,12 @@ impl ManagedModelCandidates {
                     .map(|file| path.join(&file.path));
                 let material = self.local_target(target_shards, projector)?;
                 let lineage = self.header_lineage(material.primary(), &material.headers);
-                let mut folders = Vec::new();
-                push_whole_drafter_folders(
-                    &mut folders,
-                    material.primary().parent(),
-                    Some(path.as_path()),
-                );
+                let folders = material
+                    .primary()
+                    .parent()
+                    .map(|parent| DrafterFolder::whole(parent.to_path_buf()))
+                    .into_iter()
+                    .collect();
                 Ok(DrafterTarget {
                     weights: Some(WeightSource::Files(material.target_shards.clone())),
                     material,
@@ -4292,44 +4283,19 @@ impl ManagedModelCandidates {
     /// target package. Locally, a model from a known Hub repository has no snapshot, and the
     /// lineage its header declares and its repository's Hub lineage already on this computer; an
     /// added model has the repository snapshot it was downloaded from, when that is cached.
-    ///
-    /// For an installed external copy (Ollama / LM Studio / local folder) whose projector differs
-    /// from the catalog bundle (for example, weights installed without `mmproj`), route to
-    /// `custom_target` so drafter assessment never phantom-charges the catalog's `mmproj`.
     fn model_target<'a>(
         &'a self,
         model_id: &'a ModelId,
         reach: Reach,
     ) -> BoxFuture<'a, Result<DrafterTarget, InventoryError>> {
-        Box::pin(async move {
-            if let Some(matched) = self.lineage.variant(model_id) {
-                let catalog_has_projector = bundle_target(&matched.model.configuration.bundle)
-                    .files
-                    .iter()
-                    .any(|file| file.role == ModelFileRole::Projector);
-                if let Ok(installed_config) =
-                    self.assessor.configuration_for(&ModelAssessmentSubject {
-                        model_id: model_id.clone(),
-                    })
-                {
-                    let installed_has_projector = bundle_target(&installed_config.bundle)
-                        .files
-                        .iter()
-                        .any(|file| file.role == ModelFileRole::Projector);
-                    if installed_has_projector != catalog_has_projector
-                        && let Ok(custom) = self.custom_target(model_id, reach).await
-                    {
-                        return Ok(custom);
-                    }
-                }
-                return self.catalog_target(model_id, reach).await;
-            }
-            self.custom_target(model_id, reach).await
-        })
+        if self.lineage.variant(model_id).is_some() {
+            self.catalog_target(model_id, reach)
+        } else {
+            self.custom_target(model_id, reach)
+        }
     }
 
-    /// A catalog model's target: its release material, plus any local folders where its weights
-    /// are installed so sibling drafters (such as `DFlash2-EQ4.gguf`) next to it are discovered.
+    /// A catalog model's target: its release material.
     fn catalog_target<'a>(
         &'a self,
         model_id: &'a ModelId,
@@ -4358,26 +4324,11 @@ impl ManagedModelCandidates {
             } else {
                 self.target_material(bundle).await?
             };
-            let mut folders = Vec::new();
-            let locations = self
-                .resolver
-                .get()
-                .and_then(|resolver| resolver.custom_model_locations(model_id).ok())
-                .filter(|locations| !locations.is_empty());
-            if let Some(locations) = locations {
-                for location in locations {
-                    push_whole_drafter_folders(
-                        &mut folders,
-                        location.primary.parent(),
-                        location.watched_folder_root.as_deref(),
-                    );
-                }
-            }
             Ok(DrafterTarget {
                 material,
                 repository: None,
                 primary: None,
-                folders,
+                folders: Vec::new(),
                 snapshot: None,
                 downloaded_from: None,
                 lineage: BTreeSet::new(),
@@ -4547,12 +4498,6 @@ impl ManagedModelCandidates {
         target_shards: &[PathBuf],
         hub_shards: &[PathBuf],
     ) -> (Vec<DrafterFolder>, Option<WeightSource>) {
-        let fallback_root = match &model.origin {
-            LocalModelOrigin::Found {
-                source: FoundSource::Folder { path },
-            } => Some(path.clone()),
-            _ => None,
-        };
         let locations = self
             .resolver
             .get()
@@ -4562,29 +4507,24 @@ impl ManagedModelCandidates {
                 model
                     .files
                     .iter()
-                    .map(|file| CustomModelLocation {
-                        primary: file.path.clone(),
-                        watched_folder_root: fallback_root.clone(),
-                    })
+                    .map(|file| file.path.clone())
                     .take(1)
                     .collect()
             });
         let mut folders = Vec::<DrafterFolder>::new();
         for location in &locations {
-            for folder in drafter_folders(
+            if let Some(folder) = drafter_folder(
                 &model.origin,
                 repository,
                 snapshot.is_some(),
-                location.primary.parent(),
-                location.watched_folder_root.as_deref(),
-            ) {
-                if !folders.contains(&folder) {
-                    folders.push(folder);
-                }
+                location.parent(),
+            ) && !folders.contains(&folder)
+            {
+                folders.push(folder);
             }
         }
         let weights = match (
-            locations.iter().find(|location| location.primary.is_file()),
+            locations.iter().find(|location| location.is_file()),
             snapshot,
             !hub_shards.is_empty(),
         ) {
@@ -4757,10 +4697,31 @@ impl ManagedModelCandidates {
                     }
                 })
             };
-            // Always include sibling drafters (`next_to_model`, e.g. local `DFlash2-EQ4.gguf`
-            // sitting beside a catalog or exact-catalog model) and always evaluate an explicit
-            // `other` drafter reference even for catalog/exact-catalog targets.
+            // A catalog model, and a file that is exactly a catalog model's target, use only that
+            // catalog model's drafter, unless it doesn't fit or isn't faster on this machine,
+            // and their built-in heads, which serve while that drafter is not on this computer.
             let exact_catalog = matches!(&matched, Some((_, DrafterLineage::Exact)));
+            if target.catalog.is_some() || exact_catalog {
+                let Some((matched, lineage)) = &matched else {
+                    return Ok(DrafterList::default());
+                };
+                let catalog = self
+                    .catalog_drafter(
+                        environment,
+                        target,
+                        context_choice,
+                        plain,
+                        matched,
+                        *lineage,
+                        progress,
+                        priority,
+                    )
+                    .await;
+                return Ok(DrafterList {
+                    candidates: in_choice_order(catalog.into_iter().chain(built_in()).collect()),
+                    entered: None,
+                });
+            }
             let done = |candidates: &[DrafterCandidate]| {
                 stop_at_first_automatic && candidates.iter().any(|candidate| candidate.automatic)
             };
@@ -4778,25 +4739,9 @@ impl ManagedModelCandidates {
                     priority,
                 )
                 .await?;
-            // Deduplicate sibling drafters cleanly by canonical path.
-            {
-                let mut seen_paths = BTreeSet::new();
-                candidates.retain(|candidate| match &candidate.reference {
-                    DrafterReference::Local { path } => {
-                        let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
-                        seen_paths.insert(canonical)
-                    }
-                    _ => true,
-                });
-            }
-            let catalog_matches: &[_] = if target.catalog.is_some() || exact_catalog {
-                &matches[..matches.len().min(1)]
-            } else {
-                &matches
-            };
-            // The best catalog match's drafter; when the engine rejects it on a non-catalog target,
-            // the fingerprint-matched catalog model's drafter is offered too.
-            for (matched, lineage) in catalog_matches {
+            // The best catalog match's drafter; when the engine rejects it, the fingerprint-matched
+            // catalog model's drafter is offered too.
+            for (matched, lineage) in &matches {
                 if done(&candidates) {
                     break;
                 }
@@ -4815,11 +4760,6 @@ impl ManagedModelCandidates {
                 else {
                     continue;
                 };
-                // Deduplicate only when `next_to_model` produced the exact same reference key
-                // (never drop a user's local folder `NextToModel` drafter just because its bytes
-                // match a remote curated drafter).
-                let catalog_key = reference_key(&candidate.reference);
-                candidates.retain(|existing| reference_key(&existing.reference) != catalog_key);
                 let bound = is_bound(&candidate.verdict);
                 candidates.push(candidate);
                 if bound {
@@ -6223,16 +6163,14 @@ fn automatic_admission(
 }
 
 /// Candidates in automatic-choice order: by category (`DrafterCategory`'s order), then by method
-/// (LiLiCorr, DFlash2, DSpark, DFlash, MTP; one with no known method last), then the smaller
-/// download (0 when already on this computer), then smaller actual file/memory size (`size_bytes`)
-/// so a cached `EQ4` beats a cached `BF16` instead of alphabetical filename order.
+/// (LiLiCorr, DFlash2, DSpark, DFlash, MTP; one with no known method last), then the smaller download, and
+/// otherwise in enumeration order. The first bound candidate in this order is the recommendation.
 fn in_choice_order(mut candidates: Vec<DrafterCandidate>) -> Vec<DrafterCandidate> {
     candidates.sort_by_key(|candidate| {
         (
             candidate.category,
             candidate.method.as_ref().map_or(usize::MAX, method_rank),
             download_bytes(candidate),
-            candidate.size_bytes,
         )
     });
     candidates
@@ -6745,76 +6683,28 @@ fn hugging_face_model_id(repository: &str, group: &GgufGroup) -> Option<ModelId>
     Some(ModelId::hugging_face(&repository, &selector))
 }
 
-/// Directories from `parent` up to and including `boundary_root` (when `parent` is inside
-/// `boundary_root`), stopping strictly at `boundary_root` so scanning never escapes above a
-/// registered local watched folder.
-fn ancestor_drafter_folders(parent: &Path, boundary_root: Option<&Path>) -> Vec<PathBuf> {
-    let mut dirs = vec![parent.to_path_buf()];
-    if let Some(root) = boundary_root
-        && parent.starts_with(root)
-    {
-        let mut current = parent;
-        while current != root {
-            let Some(next) = current.parent() else {
-                break;
-            };
-            if !next.starts_with(root) {
-                break;
-            }
-            dirs.push(next.to_path_buf());
-            current = next;
-        }
-    }
-    dirs
-}
-
-fn push_whole_drafter_folders(
-    folders: &mut Vec<DrafterFolder>,
-    parent: Option<&Path>,
-    boundary_root: Option<&Path>,
-) {
-    let Some(parent) = parent else {
-        return;
-    };
-    for dir in ancestor_drafter_folders(parent, boundary_root) {
-        let folder = DrafterFolder::whole(dir);
-        if !folders.contains(&folder) {
-            folders.push(folder);
-        }
-    }
-}
-
 /// Where a model's "in this folder" drafters come from. An added model and a model whose Hub
 /// repository snapshot was read list that repository's drafters instead; a model from a known
 /// repository read offline is offered only that repository's flat files; any other model, its
-/// own folder and — when inside a registered watched local folder — each ancestor directory up to
-/// and including `watched_folder_root` (never above it).
-fn drafter_folders(
+/// own folder.
+fn drafter_folder(
     origin: &LocalModelOrigin,
     repository: Option<&str>,
     snapshot_read: bool,
     parent: Option<&Path>,
-    watched_folder_root: Option<&Path>,
-) -> Vec<DrafterFolder> {
-    let Some(parent) = parent else {
-        return Vec::new();
-    };
+) -> Option<DrafterFolder> {
+    let path = parent?.to_path_buf();
     match (origin, repository) {
-        (LocalModelOrigin::Added { .. }, _) => Vec::new(),
-        (_, Some(_)) if snapshot_read => Vec::new(),
+        (LocalModelOrigin::Added { .. }, _) => None,
+        (_, Some(_)) if snapshot_read => None,
         (_, Some(repository)) => {
-            let Some((owner, name)) = repository.split_once('/') else {
-                return Vec::new();
-            };
-            vec![DrafterFolder {
-                path: parent.to_path_buf(),
+            let (owner, name) = repository.split_once('/')?;
+            Some(DrafterFolder {
+                path,
                 prefix: Some(magnitude_service_models::llama_cpp_flat_prefix(owner, name)),
-            }]
+            })
         }
-        (_, None) => ancestor_drafter_folders(parent, watched_folder_root)
-            .into_iter()
-            .map(DrafterFolder::whole)
-            .collect(),
+        (_, None) => Some(DrafterFolder::whole(path)),
     }
 }
 
@@ -7708,7 +7598,7 @@ fn read_cached_in_store<T>(
 
 #[cfg(test)]
 #[path = "candidate_tests.rs"]
-pub(crate) mod hub_tests;
+mod hub_tests;
 
 #[cfg(test)]
 mod tests {
@@ -8211,32 +8101,6 @@ mod tests {
             here,
         ]);
         assert_eq!(names(&ordered), ["here", "remote"]);
-    }
-
-    #[test]
-    fn of8_s1_cached_drafters_prefer_smaller_size_over_alphabetical_order() {
-        use SpeculativeMethod::DFlash2;
-        let mut bf16 = candidate(
-            DrafterCategory::NextToModel,
-            Some(DFlash2),
-            2_600_000_000,
-            "Qwen3.8-DFlash2-BF16.gguf",
-        );
-        bf16.on_this_computer = true;
-        let mut eq4 = candidate(
-            DrafterCategory::NextToModel,
-            Some(DFlash2),
-            700_000_000,
-            "Qwen3.8-DFlash2-EQ4.gguf",
-        );
-        eq4.on_this_computer = true;
-        // Pass BF16 first (alphabetical `'B' < 'E'`) as directory/repo listing yields it.
-        let ordered = in_choice_order(vec![bf16, eq4]);
-        assert_eq!(
-            names(&ordered),
-            ["Qwen3.8-DFlash2-EQ4.gguf", "Qwen3.8-DFlash2-BF16.gguf"],
-            "smaller local/cached DFlash2-EQ4 must beat larger DFlash2-BF16 instead of alphabetical order"
-        );
     }
 
     #[test]

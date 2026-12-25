@@ -277,7 +277,7 @@ fn bank_of(groups: &[usize], slots: u64, experts: impl Fn(usize) -> u64, form: R
         })
         .collect();
     let layers = BankLayers::new(layers).unwrap();
-    let structured = conveyor::Structured::new(seismic::BackendName::Cuda, 8, HostTier::Linked, groups, layers, None, VERIFY_ROWS).unwrap();
+    let structured = conveyor::Structured::new(8, HostTier::Linked, groups, layers, None, VERIFY_ROWS).unwrap();
     let allocations = seismic::NativeAllocations::EXACT;
     let blocks = size_pool_blocks(structured.granules(), allocations).unwrap();
     let residency = ResidencyOrder::default_for(
@@ -290,6 +290,7 @@ fn bank_of(groups: &[usize], slots: u64, experts: impl Fn(usize) -> u64, form: R
     );
     ExpertBankPlan {
         structured,
+        backend: seismic::BackendName::Cuda,
         has_side_queue: true,
         wddm: false,
         mapped_bank: false,
@@ -340,10 +341,10 @@ fn restructured(
     let decode_rows = plan.decode_rows();
     let head_steps = plan.head_steps;
     let has_side_queue = plan.has_side_queue;
-    let backend = plan.backend();
+    let backend = plan.backend;
     let (selected, mut host, mut groups, layers) = plan.structured.into_parts();
     change(&mut host, &mut groups);
-    let structured = conveyor::Structured::new(backend, selected, host, groups, layers, None, decode_rows).unwrap();
+    let structured = conveyor::Structured::new(selected, host, groups, layers, None, decode_rows).unwrap();
     let blocks = size_pool_blocks(structured.granules(), plan.allocations).unwrap();
     let tier_copy_dma = host == HostTier::Linked && backend.fills_beside_compute() && has_side_queue;
     let residency = ResidencyOrder::default_for(
@@ -361,10 +362,9 @@ fn restructured(
 /// `plan` with its scratch bounded to `window_slots` experts of a layer,
 /// and its structure's lending derived again; or why it cannot be.
 fn windowed(plan: &ExpertBankPlan, window_slots: u64) -> Result<ExpertBankPlan, String> {
-    let backend = plan.backend();
     let decode_rows = plan.decode_rows();
     let (selected, host, groups, layers) = plan.structured.clone().into_parts();
-    let structured = conveyor::Structured::new(backend, selected, host, groups, layers, Some(window_slots), decode_rows)?;
+    let structured = conveyor::Structured::new(selected, host, groups, layers, Some(window_slots), decode_rows)?;
     Ok(ExpertBankPlan { structured, ..plan.clone() })
 }
 
@@ -814,10 +814,9 @@ fn the_demand_reserve_holds_the_widest_decode_set() {
 fn demand_records_sizes_for_single_and_multi_row_decode() {
     let with_shape = |selected: u64, widest: u64, host: HostTier| {
         let mut plan = bank_of(&[2], 1, |_| widest, RecordForm::Gated);
-        let backend = plan.backend();
         let decode_rows = plan.decode_rows();
         let (_, _, groups, layers) = plan.structured.into_parts();
-        plan.structured = conveyor::Structured::new(backend, selected, host, groups, layers, None, decode_rows).unwrap();
+        plan.structured = conveyor::Structured::new(selected, host, groups, layers, None, decode_rows).unwrap();
         plan
     };
     for host in [HostTier::Unified(Parking::InKernels), HostTier::Linked] {
@@ -1811,6 +1810,7 @@ fn vram_stage_records_derives_from_link_plateau_and_residency_budget() {
     };
     let base_large = ExpertBankPlan {
         places: 4,
+        backend: seismic::BackendName::Cuda,
         host_slots: 64,
         ..beside(bank(&[3, 1], 64), HostTier::Linked)
     };
@@ -1819,6 +1819,7 @@ fn vram_stage_records_derives_from_link_plateau_and_residency_budget() {
     let cuda_uma = ExpertBankPlan { prefill_stage: Some(uma_like), ..base_large };
     let cuda_tight = ExpertBankPlan {
         places: 4,
+        backend: seismic::BackendName::Cuda,
         prefill_stage: Some(gen5_fixture),
         ..beside(bank(&[3, 1], 24), HostTier::Linked)
     };
@@ -1894,6 +1895,7 @@ fn vram_stage_admitted_for_elastic_streamed_and_omitted_for_whole_resident() {
 
     let mut elastic = ExpertBankPlan {
         places: 4,
+        backend: seismic::BackendName::Cuda,
         prefill_stage: Some(rtx4080s),
         ..beside(bank(&[3, 1], 64), HostTier::Linked)
     };
@@ -2040,7 +2042,6 @@ fn cpu_site_host_demand_accounts_norm_weights_and_flight_buffers() {
         + flight * entries * hidden * 4
         + flight * 4 * entries * 4;
     let structured = conveyor::Structured::new(
-        normed.backend(),
         normed.selected(),
         normed.host(),
         normed.groups().to_vec(),
@@ -2219,7 +2220,6 @@ fn layers_with_different_shared_down_quants_get_distinct_routed_kinds_in_census(
     layers[0].shared_down = Some((q4, 1024, vec![64, 64]));
     layers[1].shared_down = Some((q6, 1536, vec![64, 64]));
     plan.structured = conveyor::Structured::new(
-        plan.backend(),
         plan.selected(),
         HostTier::Linked,
         plan.groups().to_vec(),
@@ -2323,7 +2323,6 @@ fn target_and_draft_bank(target_layers: usize, draft_layers: usize, paths: BankP
         });
     }
     let structured = conveyor::Structured::new(
-        plan.backend(),
         plan.selected(),
         HostTier::Linked,
         groups,
@@ -2354,7 +2353,6 @@ fn conveyor_alone_includes_draft_pools_and_scales_with_decode_rows() {
     let wide = target_and_draft_bank(10, 3, BankPaths::Unpriced);
     let mut narrow = wide.clone();
     narrow.structured = conveyor::Structured::new(
-        wide.backend(),
         wide.selected(),
         HostTier::Linked,
         wide.groups().to_vec(),
@@ -2477,7 +2475,7 @@ fn unified_marginal_residency_matches_optimal_2d_split_on_rtx5090_and_m5_pro() {
             layer.experts = if layer.is_draft() { 128 } else { 384 };
         }
         let layers = BankLayers::new(layers).unwrap();
-        let structured = conveyor::Structured::new(plan.backend(), 6, host, groups, layers, None, decode_rows).unwrap();
+        let structured = conveyor::Structured::new(6, host, groups, layers, None, decode_rows).unwrap();
         let blocks = size_pool_blocks(structured.granules(), plan.allocations).unwrap();
         plan.structured = structured;
         plan.blocks = blocks;
@@ -2957,9 +2955,8 @@ fn class_wide_hard_capacities_hold_for_short_prompts_and_chained_head_steps() {
         for host in [HostTier::Unified(Parking::InKernels), HostTier::Unified(Parking::AtBoundaries)] {
             let mut plan = bank_of(&[2], 1, |_| 256, RecordForm::Gated);
             let layers = with_selected(&plan);
-            let backend = plan.backend();
             let (_, _, groups, _) = plan.structured.into_parts();
-            plan.structured = conveyor::Structured::new(backend, selected, host, groups, layers, None, 1).unwrap();
+            plan.structured = conveyor::Structured::new(selected, host, groups, layers, None, 1).unwrap();
             assert_eq!(plan.decode_rows(), 1);
             assert_eq!(plan.table_choices(), VERIFY_ROWS * selected);
 
@@ -3012,10 +3009,9 @@ fn class_wide_hard_capacities_hold_for_short_prompts_and_chained_head_steps() {
         // `head_steps = 15`, `places = 7`, `sited = true`.
         let mut linked = bank_of(&[2], 1, |_| 256, RecordForm::Gated);
         let layers = with_selected(&linked);
-        let backend = linked.backend();
         let (_, _, groups, _) = linked.structured.into_parts();
         linked.structured =
-            conveyor::Structured::new(backend, selected, HostTier::Linked, groups, layers, None, 1).unwrap();
+            conveyor::Structured::new(selected, HostTier::Linked, groups, layers, None, 1).unwrap();
         linked.places = 7;
         linked.head_steps = 15;
         linked.flights = FlightDepth::PIPELINED;
@@ -3084,7 +3080,7 @@ fn shared_physical_stacks_allocate_p_stacks_and_share_homes_across_visits() {
         record: base.groups()[0].record,
         layers: NonEmpty::new(vec![0, 1]).unwrap(),
     }];
-    let structured = conveyor::Structured::new(base.backend(), 8, HostTier::Linked, groups, layers, None, VERIFY_ROWS).unwrap();
+    let structured = conveyor::Structured::new(8, HostTier::Linked, groups, layers, None, VERIFY_ROWS).unwrap();
     let allocations = seismic::NativeAllocations::EXACT;
     let blocks = size_pool_blocks(structured.granules(), allocations).unwrap();
     let looped = ExpertBankPlan { structured, blocks, ..base.clone() };
@@ -3173,7 +3169,6 @@ fn multi_group_raw_slots_exceeding_target_experts_reports_actual_target_vram_slo
         |layer| if layer < 36 { 384 } else { 128 },
         RecordForm::Gated,
     );
-    let backend = plan.backend();
     let (_, _, groups, layers) = plan.structured.into_parts();
     let mut layers_vec = layers.to_vec();
     for (i, layer) in layers_vec.iter_mut().enumerate() {
@@ -3184,7 +3179,6 @@ fn multi_group_raw_slots_exceeding_target_experts_reports_actual_target_vram_slo
         };
     }
     plan.structured = conveyor::Structured::new(
-        backend,
         8,
         HostTier::Linked,
         groups,
@@ -3368,7 +3362,7 @@ fn unified_staging_pool_scales_with_one_max_form_across_nine_quant_groups() {
     };
     let make_plan = |host: HostTier| {
         let base = beside(bank(&[1; 9], 8), host);
-        let (backend, selected, decode_rows) = (base.backend(), base.selected(), base.decode_rows());
+        let (selected, decode_rows) = (base.selected(), base.decode_rows());
         let (_, _, mut groups, layers) = base.structured.into_parts();
         for (group, &quant) in groups.iter_mut().zip(&quants) {
             for (_, tensor) in group.record.iter_mut() {
@@ -3376,7 +3370,7 @@ fn unified_staging_pool_scales_with_one_max_form_across_nine_quant_groups() {
                 tensor.resident = quant;
             }
         }
-        let structured = conveyor::Structured::new(backend, selected, host, groups, layers, None, decode_rows).unwrap();
+        let structured = conveyor::Structured::new(selected, host, groups, layers, None, decode_rows).unwrap();
         let blocks = structured
             .granules()
             .iter()
@@ -4173,344 +4167,4 @@ fn launches_routed_round_matches_runtime_dispatch_single_owner() {
     assert!(!bank.tier_copy_dma() && !bank.whole());
     assert!(bank.launches_routed_round(), "non-tier_copy_dma streamed bank launches OnceStage::Fill routed_round");
     assert!(!bank.prefill_gpu_rounds());
-}
-
-/// Regression for O10 Bug #1 (Vulkan Plain convert-round explosion):
-/// On Vulkan (`GraphCost::Chunked`, 256 KiB per recorded subgraph chunk),
-/// Plain (`decode_rows = 1`) must NEVER allocate more floor VRAM than Drafted
-/// (`decode_rows = 8`), and must not explode with 64–128 convert rounds (`RW`)
-/// per streamed MoE layer on `qwen4-35b-a3b` (40L, 256E, K=8) or
-/// `qwen3.8-flash-next` (48L, 512E, K=10) geometries.
-#[test]
-fn vulkan_conveyor_round_explosion_plain_never_exceeds_drafted() {
-    use crate::assessment::AssessmentError;
-    use crate::planning::execution_plan::{ExecutionPlanner, FloorForms};
-    use crate::planning::fixtures::{LIMITS, RoutedShape, gemma_moe_fixture_manifest, routed_fixture_definition};
-    use crate::platform::{GraphPricing, ReleaseRate};
-    use crate::{ComponentSelection, ExecutionPath, PlannedMethod};
-    use magnitude_state::KvCodec;
-    use std::num::NonZeroUsize;
-
-    const VULKAN_CHUNKED: seismic::GraphCost = seismic::GraphCost::Chunked { launch: 0, chunk: 256 << 10 };
-
-    let make_vulkan_device = |grant_bytes: u64| {
-        let topology = seismic::fixtures::topology(&seismic::fixtures::rtx3090_granting(
-            seismic::BackendName::Vulkan,
-            grant_bytes,
-        ));
-        let info = topology
-            .executors()
-            .iter()
-            .find(|e| e.backend() == seismic::BackendName::Vulkan)
-            .unwrap()
-            .clone();
-        let status = seismic::Status {
-            sample: seismic::Sample {
-                taken: std::time::SystemTime::now(),
-                host: crate::memory::ledger::tests::host_sample(u64::MAX, 64_u64 << 30),
-                volumes: Vec::new(),
-                executors: topology.executors().iter().map(|e| e.id()).collect(),
-                grants: Vec::new(),
-                memory_limits: seismic::MemoryLimits::default(),
-            },
-            runtime: Default::default(),
-        };
-        let release = ReleaseRate::of_machine(None);
-        let device = crate::platform::selected(&topology, &status, &release, info, GraphPricing::Measured(VULKAN_CHUNKED));
-        (topology, device)
-    };
-
-    let cases = [
-        (
-            "qwen4-35b-a3b (vulkan-8g)",
-            8_u64 << 30,
-            RoutedShape { layers: 40, experts: 256, selected: 8, hidden: 2048, intermediate: 512 },
-        ),
-        (
-            "qwen3.8-flash-next (vulkan-12g)",
-            12_u64 << 30,
-            RoutedShape { layers: 48, experts: 512, selected: 10, hidden: 2048, intermediate: 512 },
-        ),
-    ];
-
-    for (label, grant_bytes, shape) in cases {
-        let (topology, device) = make_vulkan_device(grant_bytes);
-        let mut definition = routed_fixture_definition(shape);
-        definition.decoder.context_limit = 32_768;
-        let manifest = gemma_moe_fixture_manifest(&definition);
-
-        let floor_for = |decode_rows: usize| {
-            let mut limits = LIMITS;
-            limits.conversations = NonZeroUsize::new(decode_rows).unwrap();
-            let draft = ExecutionPlanner::prepare(
-                &device,
-                &manifest,
-                &definition,
-                ComponentSelection { head: false, vision: false },
-                ExecutionPath::Native,
-                PlannedMethod::Plain,
-                KvCodec::Dense,
-                limits,
-            )
-            .unwrap();
-            let FloorForms::Banked { bank: bank_form, .. } = draft
-                .floor_forms(&definition, None, |d| {
-                    Ok::<_, AssessmentError>((crate::assessment::StructuralCharge::of(&definition, d)?, ()))
-                })
-                .unwrap()
-            else {
-                panic!("{label}: expected banked floor form");
-            };
-            let floor_draft = bank_form.at_slots(bank_form.points[0]).unwrap();
-            let bank = floor_draft.load().expert_bank().unwrap();
-            assert_eq!(bank.decode_rows(), decode_rows as u64);
-            let charge = bank_form.form.structure.charge(&definition, &floor_draft).unwrap();
-            let alloc_bytes = charge.store_demands(&topology, &device.info).unwrap().allocation_bytes();
-            let graph_bytes = charge.bounds.recorded_graph_bytes;
-            let (min_floor, min_overhead) = bank_form
-                .minimum_floor_and_overhead(
-                    &definition,
-                    definition.decoder.context_limit,
-                    &topology,
-                    &device.info,
-                    GraphPricing::Measured(VULKAN_CHUNKED),
-                )
-                .unwrap();
-            (
-                alloc_bytes,
-                graph_bytes,
-                min_floor + min_overhead,
-                bank.round_records(),
-                bank.window_rounds(),
-                bank.conveyor_records(),
-                bank.window_slots(),
-            )
-        };
-
-        let (plain_alloc, plain_graph, plain_min, plain_rr, plain_rw, plain_conv, plain_w) = floor_for(1);
-        let (draft_alloc, draft_graph, draft_min, draft_rr, draft_rw, draft_conv, _draft_w) = floor_for(8);
-        eprintln!(
-            "[{label}] Plain(r=1): alloc={:.1} MiB graph={:.1} MiB min={:.1} MiB rr={plain_rr} rw={plain_rw} conv={plain_conv} W={plain_w} | \
-             Drafted(r=8): alloc={:.1} MiB graph={:.1} MiB min={:.1} MiB rr={draft_rr} rw={draft_rw} conv={draft_conv}",
-            plain_alloc as f64 / (1024.0 * 1024.0),
-            plain_graph as f64 / (1024.0 * 1024.0),
-            plain_min as f64 / (1024.0 * 1024.0),
-            draft_alloc as f64 / (1024.0 * 1024.0),
-            draft_graph as f64 / (1024.0 * 1024.0),
-            draft_min as f64 / (1024.0 * 1024.0),
-        );
-
-        // Runtime/planner consistency invariants.
-        assert!(plain_conv >= plain_rr, "{label}: conveyor_records ({plain_conv}) must cover a full round ({plain_rr})");
-        assert!(plain_w >= plain_rr, "{label}: window_slots ({plain_w}) must be >= round_records ({plain_rr})");
-        assert_eq!(plain_rw, plain_w.div_ceil(plain_rr));
-
-        // Monotonicity invariant: Plain (decode_rows=1) MUST NOT cost more floor VRAM than Drafted (decode_rows=8).
-        assert!(
-            plain_alloc <= draft_alloc,
-            "{label}: Vulkan Plain floor ({:.1} MiB, rr={plain_rr}, rw={plain_rw}) must not exceed Drafted floor ({:.1} MiB, rr={draft_rr}, rw={draft_rw})",
-            plain_alloc as f64 / (1024.0 * 1024.0),
-            draft_alloc as f64 / (1024.0 * 1024.0),
-        );
-        assert!(
-            plain_min <= draft_min,
-            "{label}: Vulkan Plain minimum_floor_and_overhead ({:.1} MiB) must not exceed Drafted ({:.1} MiB)",
-            plain_min as f64 / (1024.0 * 1024.0),
-            draft_min as f64 / (1024.0 * 1024.0),
-        );
-        assert!(
-            plain_graph <= draft_graph,
-            "{label}: Vulkan Plain recorded graph bytes ({:.1} MiB, rw={plain_rw}) must not exceed Drafted ({:.1} MiB, rw={draft_rw})",
-            plain_graph as f64 / (1024.0 * 1024.0),
-            draft_graph as f64 / (1024.0 * 1024.0),
-        );
-        // Must not explode with dozens of chunked convert rounds per layer.
-        assert!(
-            plain_rw <= 8,
-            "{label}: Vulkan Plain window_rounds ({plain_rw}) exploded (rr={plain_rr}, W={plain_w})"
-        );
-    }
-}
-
-/// Regression for O10 Bug #1 (Vulkan vs CUDA MoE floor inflation on high-expert
-/// models like `deepseek-v4.1-flash` 40L/384E/K=8 and small-K 40L/256E/K=2):
-/// Vulkan Plain floor must stay within a bounded delta of CUDA Plain floor
-/// (never exploding by +1–5 GiB of chunked convert-round graphs), and
-/// monotonicity must hold for both discrete (`HostTier::Linked`) and unified
-/// (`HostTier::Unified`) Vulkan banks.
-#[test]
-fn vulkan_conveyor_round_explosion_moe_floor_bounded_vs_cuda() {
-    use crate::assessment::AssessmentError;
-    use crate::planning::execution_plan::{ExecutionPlanner, FloorForms};
-    use crate::planning::fixtures::{LIMITS, RoutedShape, gemma_moe_fixture_manifest, routed_fixture_definition};
-    use crate::platform::{GraphPricing, ReleaseRate};
-    use crate::{ComponentSelection, ExecutionPath, PlannedMethod};
-    use magnitude_state::KvCodec;
-    use std::num::NonZeroUsize;
-
-    const CUDA_POOLED: seismic::GraphCost = seismic::GraphCost::Pooled { graph: 92_663, launch: 8_102, granule: 2 << 20 };
-    const VULKAN_CHUNKED: seismic::GraphCost = seismic::GraphCost::Chunked { launch: 0, chunk: 256 << 10 };
-
-    let make_device = |backend: seismic::BackendName, cost: seismic::GraphCost| {
-        let topology = seismic::fixtures::topology(&seismic::fixtures::rtx3090_granting(backend, 8_u64 << 30));
-        let info = topology.executors().iter().find(|e| e.backend() == backend).unwrap().clone();
-        let status = seismic::Status {
-            sample: seismic::Sample {
-                taken: std::time::SystemTime::now(),
-                host: crate::memory::ledger::tests::host_sample(u64::MAX, 64_u64 << 30),
-                volumes: Vec::new(),
-                executors: topology.executors().iter().map(|e| e.id()).collect(),
-                grants: Vec::new(),
-                memory_limits: seismic::MemoryLimits::default(),
-            },
-            runtime: Default::default(),
-        };
-        let release = ReleaseRate::of_machine(None);
-        let device = crate::platform::selected(&topology, &status, &release, info, GraphPricing::Measured(cost));
-        (topology, device)
-    };
-
-    let (vk_topo, vk_dev) = make_device(seismic::BackendName::Vulkan, VULKAN_CHUNKED);
-    let (cu_topo, cu_dev) = make_device(seismic::BackendName::Cuda, CUDA_POOLED);
-
-    let shapes = [
-        (
-            "deepseek-v4.1-flash (40L 384E K=8)",
-            RoutedShape { layers: 40, experts: 384, selected: 8, hidden: 4096, intermediate: 1536 },
-        ),
-        (
-            "small-K high-expert (40L 256E K=2)",
-            RoutedShape { layers: 40, experts: 256, selected: 2, hidden: 2048, intermediate: 512 },
-        ),
-    ];
-
-    for (label, shape) in shapes {
-        let mut definition = routed_fixture_definition(shape);
-        definition.decoder.context_limit = 32_768;
-        let manifest = gemma_moe_fixture_manifest(&definition);
-
-        let measure = |topo: &seismic::DeviceTopology, dev: &crate::platform::SelectedDevice, decode_rows: usize| {
-            let mut limits = LIMITS;
-            limits.conversations = NonZeroUsize::new(decode_rows).unwrap();
-            let draft = ExecutionPlanner::prepare(
-                dev,
-                &manifest,
-                &definition,
-                ComponentSelection { head: false, vision: false },
-                ExecutionPath::Native,
-                PlannedMethod::Plain,
-                KvCodec::Dense,
-                limits,
-            )
-            .unwrap();
-            let FloorForms::Banked { bank: bank_form, .. } = draft
-                .floor_forms(&definition, None, |d| {
-                    Ok::<_, AssessmentError>((crate::assessment::StructuralCharge::of(&definition, d)?, ()))
-                })
-                .unwrap()
-            else {
-                panic!("{label}: expected banked floor form");
-            };
-            let floor_draft = bank_form.at_slots(bank_form.points[0]).unwrap();
-            let bank = floor_draft.load().expert_bank().unwrap();
-            let charge = bank_form.form.structure.charge(&definition, &floor_draft).unwrap();
-            let alloc = charge.store_demands(topo, &dev.info).unwrap().allocation_bytes();
-            let graph = charge.bounds.recorded_graph_bytes;
-            (alloc, graph, bank.round_records(), bank.window_rounds())
-        };
-
-        let (vk_plain_alloc, vk_plain_graph, vk_plain_rr, vk_plain_rw) = measure(&vk_topo, &vk_dev, 1);
-        let (vk_draft_alloc, vk_draft_graph, vk_draft_rr, vk_draft_rw) = measure(&vk_topo, &vk_dev, 8);
-        let (cu_plain_alloc, cu_plain_graph, cu_plain_rr, cu_plain_rw) = measure(&cu_topo, &cu_dev, 1);
-
-        let delta_mib = (vk_plain_alloc as i64 - cu_plain_alloc as i64) as f64 / (1024.0 * 1024.0);
-        eprintln!(
-            "[{label}] VK Plain: alloc={:.1} MiB graph={:.1} MiB (rr={vk_plain_rr}, rw={vk_plain_rw}) | \
-             VK Drafted: alloc={:.1} MiB graph={:.1} MiB (rr={vk_draft_rr}, rw={vk_draft_rw}) | \
-             CU Plain: alloc={:.1} MiB graph={:.1} MiB (rr={cu_plain_rr}, rw={cu_plain_rw}) | \
-             VK-CU delta={delta_mib:+.1} MiB",
-            vk_plain_alloc as f64 / (1024.0 * 1024.0),
-            vk_plain_graph as f64 / (1024.0 * 1024.0),
-            vk_draft_alloc as f64 / (1024.0 * 1024.0),
-            vk_draft_graph as f64 / (1024.0 * 1024.0),
-            cu_plain_alloc as f64 / (1024.0 * 1024.0),
-            cu_plain_graph as f64 / (1024.0 * 1024.0),
-        );
-
-        assert!(
-            vk_plain_alloc <= vk_draft_alloc,
-            "{label}: VK Plain ({:.1} MiB) must not exceed VK Drafted ({:.1} MiB)",
-            vk_plain_alloc as f64 / (1024.0 * 1024.0),
-            vk_draft_alloc as f64 / (1024.0 * 1024.0),
-        );
-        assert!(
-            vk_plain_rw <= 8,
-            "{label}: VK Plain window_rounds ({vk_plain_rw}) must stay <= 8 (rr={vk_plain_rr})"
-        );
-        // Vulkan graph bytes must not explode by 1–5 GiB on Plain (40L non-round
-        // Vulkan baseline is ~529 MiB; bounded convert rounds add <= 160 MiB).
-        assert!(
-            vk_plain_graph <= vk_draft_graph,
-            "{label}: VK Plain recorded graph bytes ({:.1} MiB) must not exceed VK Drafted ({:.1} MiB)",
-            vk_plain_graph as f64 / (1024.0 * 1024.0),
-            vk_draft_graph as f64 / (1024.0 * 1024.0),
-        );
-        assert!(
-            vk_plain_graph <= 768 << 20,
-            "{label}: VK Plain recorded graph bytes ({:.1} MiB) exploded beyond 768 MiB",
-            vk_plain_graph as f64 / (1024.0 * 1024.0),
-        );
-        // Vulkan vs CUDA floor delta must stay bounded (not +2..5 GiB!).
-        assert!(
-            vk_plain_alloc.saturating_sub(cu_plain_alloc) <= 768 << 20,
-            "{label}: VK Plain floor exceeds CUDA Plain floor by {delta_mib:.1} MiB (> 768 MiB)"
-        );
-    }
-
-    // Discrete & Unified Vulkan monotonicity check: Plain (decode_rows = 1) and
-    // Drafted (decode_rows = 8) share identical convert-round layout and lent
-    // records across all expert counts and small-K geometries (including E=512, K=1).
-    for (experts, selected) in [(256_u64, 8_u64), (384, 8), (512, 10), (256, 2), (512, 1)] {
-        let base = bank_of(&[4], 64, |_| experts, RecordForm::Gated);
-        let (_, _, groups, layers) = base.structured.clone().into_parts();
-        let make = |host: HostTier, decode_rows: u64| {
-            let structured = conveyor::Structured::new(
-                seismic::BackendName::Vulkan,
-                selected,
-                host,
-                groups.clone(),
-                layers.clone(),
-                None,
-                decode_rows,
-            )
-            .unwrap();
-            let blocks = size_pool_blocks(structured.granules(), base.allocations).unwrap();
-            ExpertBankPlan { structured, blocks, ..base.clone() }
-        };
-        for host in [HostTier::Linked, HostTier::Unified(Parking::AtBoundaries)] {
-            let plain = make(host, 1);
-            let drafted = make(host, 8);
-            assert_eq!(plain.round_records(), drafted.round_records());
-            assert_eq!(plain.window_rounds(), drafted.window_rounds());
-            assert_eq!(plain.conveyor_records(), drafted.conveyor_records());
-            assert_eq!(plain.lent(0), drafted.lent(0));
-            assert_eq!(plain.host_lent(0), drafted.host_lent(0));
-            assert!(plain.window_rounds() <= 8, "Vulkan ({host:?}, E={experts}, K={selected}): rw={}", plain.window_rounds());
-            assert!(plain.conveyor_records() >= plain.round_records());
-        }
-    }
-    // Verify 4x/8x scratch windowing (`W = 8` on `E = 32`) stays admitted on Vulkan.
-    let small = bank_of(&[4], 32, |_| 32, RecordForm::Gated);
-    let (_, _, small_groups, small_layers) = small.structured.into_parts();
-    let windowed_vk = conveyor::Structured::new(
-        seismic::BackendName::Vulkan,
-        2,
-        HostTier::Linked,
-        small_groups,
-        small_layers,
-        Some(8),
-        1,
-    )
-    .expect("Vulkan E=32 must still admit 4x scratch window W=8");
-    assert_eq!(windowed_vk.window_slots(), 8);
 }

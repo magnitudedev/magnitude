@@ -27,8 +27,7 @@ use std::num::NonZeroU64;
 /// Per-component weight demands and optional binding constants for disjoint
 /// phase composition:
 /// - Phase B1a (target import): `target` (minus `deferred_bank_bytes`) only.
-/// - Phase B1b (`bind_head` startup): `target` (at bank floor, minus
-///   `deferred_bank_bytes`) `+ head + head_binding_constants`.
+/// - Phase B1b (`bind_head` startup): `target + head + head_binding_constants`.
 /// - Phase B2-Decode (serving with drafter): `target + head + head_binding_constants`
 ///   (plus `head_upload_peak_bytes` at bank floor when `vision` is present and
 ///   `head` cannot park to host RAM).
@@ -2614,13 +2613,8 @@ impl AssessmentMemoryTerms {
         } else {
             Vec::new()
         };
-        let layout = ModelStateLayout::derive_with_drafter_codec(
-            &definition.decoder,
-            &drafter,
-            codec,
-            super::resources::drafter_kv_codec(definition, codec),
-            method.draft_rows(),
-        )?;
+        let layout =
+            ModelStateLayout::derive(&definition.decoder, &drafter, codec, method.draft_rows())?;
         let history_per_token = history_row_bytes(&layout.target_history)?
             .checked_add(history_row_bytes(&layout.head_history)?)
             .ok_or("history row bytes overflow")?;
@@ -2685,10 +2679,9 @@ impl AssessmentMemoryTerms {
     /// - Phase B1a (target import): `(target_weights - deferred_bank_bytes) +
     ///   prepared_target_resources + startup_state_bytes + target_upload_peak_bytes`
     ///   (neither `head` nor lazy `vision` is resident during target import).
-    /// - Phase B1b (`bind_head` startup): `(target_weights - deferred_bank_bytes) +
-    ///   head_weights + head_binding_constants + prepared_target_resources +
-    ///   startup_state_bytes + head_upload_peak_bytes` (bank still at floor,
-    ///   no lazy `vision`).
+    /// - Phase B1b (`bind_head` startup): `target_weights + head_weights +
+    ///   head_binding_constants + prepared_target_resources + startup_state_bytes +
+    ///   head_upload_peak_bytes` (no lazy `vision`).
     /// - Phase B2-Decode (serving with drafter): `target_weights + head_weights +
     ///   head_binding_constants + prepared_target_resources + state_slab_bytes`
     ///   (plus `head_upload_peak_bytes` at floor when `vision` is present and
@@ -2743,45 +2736,6 @@ impl AssessmentMemoryTerms {
 /// [`AssessmentMemoryCharge`] and `(topology, executor)`: the single owner read
 /// by `store_demands_inner`, `startup_store_demands`, `bank_growth_slack`, and
 /// `vision_only_slack`.
-/// Per-rank multi-GPU device overhead and disjoint Rank-0 optional component
-/// weight demand derived directly from [`AssessmentMemoryCharge`]'s single-owner
-/// `PhasePeaks` (zero double-counting of disjoint `head` + `vision` +
-/// `vision_transient_dev`, and target-only overhead on peer ranks `1..P`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct MeshRankOverhead {
-    /// Authoritative peak simultaneously-resident rank-0 optional component
-    /// device weights (`Some(...)` for composed charges; `None` for synthetic
-    /// componentless charges).
-    pub rank0_auxiliary_weight_bytes: Option<u64>,
-    /// Rank-0 device runtime/upload/graph/vision-transient overhead (bytes)
-    /// such that `rank0_auxiliary_weight_bytes + rank0_device_overhead_bytes`
-    /// equals the exact disjoint `PhasePeaks` non-target, non-state device peak
-    /// on Rank 0.
-    pub rank0_device_overhead_bytes: u64,
-    /// Peer-rank (`rank >= 1`) target-only device overhead (bytes), excluding
-    /// rank-0-only drafter (`head`) and `vision` binding constants, upload
-    /// windows, and vision workspace arenas.
-    pub peer_device_overhead_bytes: u64,
-}
-
-impl MeshRankOverhead {
-    /// Device overhead slice for `rank_count` ranks (`[rank0, peer, peer, ...]`).
-    pub fn per_rank_overheads(&self, rank_count: usize) -> Vec<u64> {
-        let mut out = vec![self.peer_device_overhead_bytes; rank_count];
-        if let Some(first) = out.first_mut() {
-            *first = self.rank0_device_overhead_bytes;
-        }
-        out
-    }
-
-    /// Total Rank-0 non-target, non-state peak (`aux_weights + overhead`).
-    pub fn rank0_total_extra_bytes(&self) -> u64 {
-        self.rank0_auxiliary_weight_bytes
-            .unwrap_or(0)
-            .saturating_add(self.rank0_device_overhead_bytes)
-    }
-}
-
 struct PhasePeaks {
     qualification: u64,
     target_loading: u64,
@@ -2793,10 +2747,6 @@ struct PhasePeaks {
     host_weights: u64,
     graph_host_addition: u64,
     head_park_host: u64,
-    device_overhead: u64,
-    rank0_aux_weight_bytes: u64,
-    rank0_device_overhead_bytes: u64,
-    peer_device_overhead_bytes: u64,
 }
 
 impl PhasePeaks {
@@ -2814,7 +2764,7 @@ impl PhasePeaks {
     }
 
     fn growing_peak(&self) -> u64 {
-        self.decode_steady
+        self.decode_steady.max(self.head_loading)
     }
 }
 
@@ -2900,10 +2850,9 @@ impl AssessmentMemoryCharge {
             .and_then(|bytes| bytes.checked_add(bounds.target_upload_peak_bytes))
             .ok_or("assessment startup charge overflow")?;
         // Phase B1b: startup drafter head import (`bind_head`), after target
-        // upload is released and while the streamed bank is still at
-        // `target_floor_bytes` (before elastic bank growth), without lazy `vision`.
+        // upload is released and the bank opens, without lazy `vision`.
         let head_loading_bytes = if has_head {
-            target_floor_bytes
+            target_bytes
                 .checked_add(head_bytes)
                 .and_then(|bytes| bytes.checked_add(components.head_binding_constants))
                 .and_then(|bytes| bytes.checked_add(prepared_target))
@@ -3101,44 +3050,6 @@ impl AssessmentMemoryCharge {
     }
 
 
-    /// Return a recomposed copy of this charge with `head_parkable = false`
-    /// (falling back to unload-on-vision with zero `head_park_host` in host
-    /// RAM and charging `decode_reimport = min(coexist, swap_reimport)` on
-    /// device VRAM) when this charge currently reserves `head_park_host` for a
-    /// multimodal drafted model, matching runtime `evict_optional_component`'s
-    /// automatic unload fallback under tight host RAM.
-    pub(crate) fn without_head_park(&self) -> Result<Option<Self>, String> {
-        let Some(mut components) = self.components else {
-            return Ok(None);
-        };
-        if !components.head_parkable {
-            return Ok(None);
-        }
-        let has_head = components.has_head(self.bounds.head_upload_peak_bytes);
-        let vision_transient = self
-            .bounds
-            .component_upload_bytes
-            .max(self.bounds.vision_runtime_graph.total_bytes()?);
-        let has_vision = components.has_vision(vision_transient);
-        if !has_head || !has_vision {
-            return Ok(None);
-        }
-        components.head_parkable = false;
-        let recomposed = Self::compose_components(
-            components,
-            self.bounds,
-            self.state_bytes,
-            self.startup_state_bytes,
-            self.host_table_bytes,
-            self.deferred_bank_bytes,
-            self.held_pass,
-        )?
-        .with_binding_constant_allocations(self.binding_constant_allocations.clone())
-        .with_idle_class_demand(self.idle_class_demand)
-        .with_largest_single_allocation(self.largest_single_allocation_bytes);
-        Ok(Some(recomposed))
-    }
-
     /// Everything the load holds in system RAM outside its device
     /// allocations: the host tables, the target graphs' sealed plans (the
     /// most a load seals) and static bindings, the drafter's graphs, and the
@@ -3312,7 +3223,7 @@ impl AssessmentMemoryCharge {
             .and_then(|bytes| bytes.checked_add(self.bounds.target_upload_peak_bytes))
             .ok_or_else(|| "target startup phase charge overflows".to_owned())?;
         let head_loading = if has_head {
-            target_floor_dev
+            target_dev
                 .checked_add(head_dev)
                 .and_then(|bytes| bytes.checked_add(components.head_binding_constants))
                 .and_then(|bytes| bytes.checked_add(prepared_target_dev))
@@ -3348,7 +3259,7 @@ impl AssessmentMemoryCharge {
         // `min(coexist, swap_reimport)`.
         let parks_head_for_vision =
             !unified_host && has_head && has_vision && components.head_parkable && head_dev > 0;
-        let (decode_reimport, reimport_overhead) = if has_head && has_vision && !parks_head_for_vision {
+        let decode_reimport = if has_head && has_vision && !parks_head_for_vision {
             let coexist = vision_serving
                 .checked_add(head_dev)
                 .and_then(|bytes| bytes.checked_add(components.head_binding_constants))
@@ -3360,118 +3271,14 @@ impl AssessmentMemoryCharge {
                 .and_then(|bytes| bytes.checked_add(self.state_bytes))
                 .and_then(|bytes| bytes.checked_add(self.bounds.head_upload_peak_bytes))
                 .ok_or_else(|| "decode reimport phase charge overflows".to_owned())?;
-            if swap_reimport <= coexist {
-                let overhead = prepared_target_dev
-                    .checked_add(components.head_binding_constants)
-                    .and_then(|bytes| bytes.checked_add(self.bounds.head_upload_peak_bytes))
-                    .ok_or_else(|| "decode reimport overhead overflows".to_owned())?;
-                (swap_reimport, overhead)
-            } else {
-                let overhead = prepared_target_dev
-                    .checked_add(components.head_binding_constants)
-                    .and_then(|bytes| bytes.checked_add(components.vision_binding_constants))
-                    .and_then(|bytes| bytes.checked_add(vision_transient_dev))
-                    .ok_or_else(|| "vision+head coexist overhead overflows".to_owned())?;
-                (coexist, overhead)
-            }
+            coexist.min(swap_reimport)
         } else {
-            (0, 0)
+            0
         };
         let host_weights = target_host
             .checked_add(head_host.max(vision_host))
             .ok_or_else(|| "split host weight storage overflows".to_owned())?;
         let head_park_host = if parks_head_for_vision { head_dev } else { 0 };
-        // Non-weight, non-state device overhead derived directly from each
-        // phase's own terms (never by subtracting a sum of disjoint component
-        // weights from a single-phase peak).
-        let decode_overhead = prepared_target_dev
-            .checked_add(components.head_binding_constants)
-            .ok_or_else(|| "decode overhead overflows".to_owned())?;
-        let vision_overhead = if has_vision {
-            prepared_target_dev
-                .checked_add(components.vision_binding_constants)
-                .and_then(|bytes| bytes.checked_add(vision_transient_dev))
-                .ok_or_else(|| "vision overhead overflows".to_owned())?
-        } else {
-            0
-        };
-        let target_loading_overhead = target_loading
-            .saturating_sub(target_floor_dev)
-            .saturating_sub(self.state_bytes);
-        let head_loading_overhead = if has_head {
-            head_loading
-                .saturating_sub(target_floor_dev.saturating_add(head_dev))
-                .saturating_sub(self.state_bytes)
-        } else {
-            0
-        };
-        let peak_device_weights = target_dev
-            .saturating_add(head_dev)
-            .max(if has_vision {
-                target_floor_dev.saturating_add(vision_dev)
-            } else {
-                0
-            });
-        let qualification_overhead = qualification
-            .saturating_sub(peak_device_weights)
-            .saturating_sub(self.state_bytes);
-        let device_overhead = decode_overhead
-            .max(vision_overhead)
-            .max(target_loading_overhead)
-            .max(head_loading_overhead)
-            .max(reimport_overhead)
-            .max(qualification_overhead);
-        // Exact per-rank multi-GPU decomposition from the same disjoint phases:
-        // - Rank 0 pays `max_phase(phase_aux_weights + phase_overhead)` with
-        //   zero double-counting of parked `head` vs `vision + vision_transient`.
-        // - Peer ranks (`1..P`) never host `head` or `vision` and pay only
-        //   target-only device overhead.
-        let decode_extra = head_dev.saturating_add(decode_overhead);
-        let head_loading_extra = if has_head {
-            head_dev.saturating_add(head_loading_overhead)
-        } else {
-            0
-        };
-        let vision_extra = if has_vision {
-            vision_dev.saturating_add(vision_overhead)
-        } else {
-            0
-        };
-        let mut rank0_aux_weight_bytes = head_dev.max(if has_vision { vision_dev } else { 0 });
-        let reimport_extra = if has_head && has_vision && !parks_head_for_vision {
-            let coexist_weights = head_dev.saturating_add(vision_dev);
-            let coexist_total = vision_serving
-                .saturating_add(head_dev)
-                .saturating_add(components.head_binding_constants);
-            let swap_total = target_floor_dev
-                .saturating_add(head_dev)
-                .saturating_add(components.head_binding_constants)
-                .saturating_add(prepared_target_dev)
-                .saturating_add(self.state_bytes)
-                .saturating_add(self.bounds.head_upload_peak_bytes);
-            if swap_total <= coexist_total {
-                head_dev.saturating_add(reimport_overhead)
-            } else {
-                rank0_aux_weight_bytes = coexist_weights;
-                coexist_weights.saturating_add(reimport_overhead)
-            }
-        } else {
-            0
-        };
-        let qualification_target_extra = qualification
-            .saturating_sub(target_dev)
-            .saturating_sub(self.state_bytes);
-        let rank0_peak_extra = decode_extra
-            .max(head_loading_extra)
-            .max(vision_extra)
-            .max(reimport_extra)
-            .max(target_loading_overhead)
-            .max(qualification_target_extra);
-        let rank0_aux_weight_bytes = rank0_aux_weight_bytes.min(rank0_peak_extra);
-        let rank0_device_overhead_bytes = rank0_peak_extra.saturating_sub(rank0_aux_weight_bytes);
-        let peer_device_overhead_bytes = prepared_target_dev
-            .max(target_loading_overhead)
-            .max(qualification_target_extra);
         Ok(PhasePeaks {
             qualification,
             target_loading,
@@ -3483,10 +3290,6 @@ impl AssessmentMemoryCharge {
             host_weights,
             graph_host_addition,
             head_park_host,
-            device_overhead,
-            rank0_aux_weight_bytes,
-            rank0_device_overhead_bytes,
-            peer_device_overhead_bytes,
         })
     }
 
@@ -3609,10 +3412,10 @@ impl AssessmentMemoryCharge {
     }
 
     /// Slack in the allocation store between the overall peak
-    /// ([`Self::store_demands`]) and the bank-growing peak (`decode_steady`).
-    /// When Phase A (qualification), Phase B1a (target upload at floor),
-    /// Phase B1b (head upload at floor), or Phase B2-Vision (lazy vision at
-    /// bank floor) exceeds `decode_steady` at a bank's floor, elastic
+    /// ([`Self::store_demands`]) and the bank-growing peak
+    /// (`max(decode_steady, head_loading)`). When Phase A (qualification),
+    /// Phase B1a (target upload), or Phase B2-Vision (lazy vision at bank
+    /// floor) exceeds the bank-growing phases at a bank's floor, elastic
     /// `CacheKind::Bank` slots past floor absorb this slack before growing
     /// `allocation_bytes`.
     pub(crate) fn bank_growth_slack(
@@ -3624,10 +3427,20 @@ impl AssessmentMemoryCharge {
             let peaks = self.phase_peaks(components, topology, executor)?;
             return Ok(peaks.device_peak().saturating_sub(peaks.growing_peak()));
         }
-        let growing_peak = self
+        let serving_peak = self
             .serving_bytes
             .checked_add(self.bounds.component_upload_bytes)
             .ok_or_else(|| "assessment serving peak overflow".to_owned())?;
+        let weight_bytes = self
+            .weight_demand
+            .checked_bytes()
+            .ok_or_else(|| "weight demand overflows".to_owned())?;
+        let head_loading_peak = weight_bytes
+            .checked_add(self.bounds.prepared_resource_bytes()?)
+            .and_then(|bytes| bytes.checked_add(self.startup_state_bytes))
+            .and_then(|bytes| bytes.checked_add(self.bounds.head_upload_peak_bytes))
+            .ok_or_else(|| "assessment head startup charge overflow".to_owned())?;
+        let growing_peak = serving_peak.max(head_loading_peak);
         let unified_host = is_unified_host(topology, executor);
         let growing_allocation = if unified_host {
             growing_peak
@@ -3665,11 +3478,11 @@ impl AssessmentMemoryCharge {
 
     /// Per-store startup peak demand: the max of Phase A (qualification),
     /// Phase B1a (non-banked + floor target weights, target prepared resources,
-    /// startup state, and target upload window), and Phase B1b (floor target +
-    /// head weights, head constants, target prepared resources, startup state,
-    /// and head upload window after the target upload window is released and
-    /// before elastic bank growth), excluding lazy `vision` and elastic KV
-    /// history allocated on demand as prompts grow.
+    /// startup state, and target upload window), and Phase B1b (target + head
+    /// weights, head constants, target prepared resources, startup state, and
+    /// head upload window after the target upload window is released and the
+    /// bank opens), excluding lazy `vision` and elastic KV history allocated on
+    /// demand as prompts grow.
     pub fn startup_store_demands(
         &self,
         topology: &DeviceTopology,
@@ -3717,7 +3530,7 @@ impl AssessmentMemoryCharge {
             .and_then(|bytes| bytes.checked_add(self.startup_state_bytes))
             .and_then(|bytes| bytes.checked_add(self.bounds.target_upload_peak_bytes))
             .ok_or_else(|| "startup target load bytes overflow".to_owned())?;
-        let phase_b1b = loading_weights
+        let phase_b1b = weight_bytes
             .checked_add(prepared_resources)
             .and_then(|bytes| bytes.checked_add(self.startup_state_bytes))
             .and_then(|bytes| bytes.checked_add(self.bounds.head_upload_peak_bytes))
@@ -3856,9 +3669,6 @@ impl AssessmentMemoryCharge {
         topology: &DeviceTopology,
         executor: &Executor,
     ) -> Result<u64, String> {
-        if let Some(components) = self.components {
-            return Ok(self.phase_peaks(components, topology, executor)?.device_overhead);
-        }
         let demands = self.store_demands(topology, executor)?;
         let total_weights = self
             .weight_demand
@@ -3867,7 +3677,11 @@ impl AssessmentMemoryCharge {
         let device_weights = match demands {
             StoreDemands::Unified { .. } => total_weights,
             StoreDemands::Split { .. } => {
-                let host_weights = self.split_host_weight_bytes(topology, executor)?;
+                let host_weights = if let Some(components) = self.components {
+                    self.phase_peaks(components, topology, executor)?.host_weights
+                } else {
+                    self.split_host_weight_bytes(topology, executor)?
+                };
                 total_weights.saturating_sub(host_weights)
             }
         };
@@ -3875,30 +3689,6 @@ impl AssessmentMemoryCharge {
             .device_bytes()
             .saturating_sub(device_weights)
             .saturating_sub(self.state_bytes))
-    }
-
-    /// Multi-GPU per-rank device overhead and disjoint Rank-0 optional
-    /// component weight demand derived from the same `PhasePeaks` single owner
-    /// as [`Self::store_demands`] and [`Self::device_overhead_bytes`].
-    pub fn mesh_rank_overhead(
-        &self,
-        topology: &DeviceTopology,
-        executor: &Executor,
-    ) -> Result<MeshRankOverhead, String> {
-        if let Some(components) = self.components {
-            let peaks = self.phase_peaks(components, topology, executor)?;
-            return Ok(MeshRankOverhead {
-                rank0_auxiliary_weight_bytes: Some(peaks.rank0_aux_weight_bytes),
-                rank0_device_overhead_bytes: peaks.rank0_device_overhead_bytes,
-                peer_device_overhead_bytes: peaks.peer_device_overhead_bytes,
-            });
-        }
-        let oh = self.device_overhead_bytes(topology, executor)?;
-        Ok(MeshRankOverhead {
-            rank0_auxiliary_weight_bytes: None,
-            rank0_device_overhead_bytes: oh,
-            peer_device_overhead_bytes: oh,
-        })
     }
 
     /// What `domains`, this charge's fit, require in all: the weights (their

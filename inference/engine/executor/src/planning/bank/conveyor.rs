@@ -141,7 +141,6 @@ pub(super) struct Lending {
 /// its structure's.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Structured {
-    backend: seismic::BackendName,
     selected: u64,
     host: HostTier,
     groups: Vec<BankGroup>,
@@ -163,12 +162,11 @@ pub(super) struct Structured {
 
 impl Structured {
     /// The structure of `groups` over `layers`, `selected` experts a row,
-    /// on `backend` beside `host`, with its scratch bounded to `window_slots`
-    /// (defaulting to `widest`), its lending ([`BankStructure::lending`]) and
-    /// each group's record slab granule ([`ExpertBankPlan::granules`]); or why
-    /// its lending or a granule cannot be made.
+    /// beside `host`, with its scratch bounded to `window_slots` (defaulting
+    /// to `widest`), its lending ([`BankStructure::lending`]) and each group's
+    /// record slab granule ([`ExpertBankPlan::granules`]); or why its lending
+    /// or a granule cannot be made.
     pub(super) fn new(
-        backend: seismic::BackendName,
         selected: u64,
         host: HostTier,
         groups: Vec<BankGroup>,
@@ -179,7 +177,7 @@ impl Structured {
         let widest = layers.widest().get();
         let window_slots = window_slots.unwrap_or(widest);
         let decode_rows = decode_rows.clamp(1, magnitude_kernels::constants::VERIFY_ROWS);
-        let structure = BankStructure { backend, groups: &groups, layers: &layers, selected, host, window_slots, decode_rows };
+        let structure = BankStructure { groups: &groups, layers: &layers, selected, host, window_slots, decode_rows };
         let round = structure.round_records();
         if window_slots < round || window_slots > widest {
             return Err(format!("scratch window slots {window_slots} must lie in {round}..={widest}"));
@@ -204,12 +202,7 @@ impl Structured {
             .max_by_key(|&(_, &g)| g)
             .expect("a bank holds a group")
             .0;
-        Ok(Self { backend, selected, host, groups, layers, window_slots, decode_rows, lending, granules, group_pool, table_pool })
-    }
-
-    /// [`ExpertBankPlan::backend`].
-    pub(super) fn backend(&self) -> seismic::BackendName {
-        self.backend
+        Ok(Self { selected, host, groups, layers, window_slots, decode_rows, lending, granules, group_pool, table_pool })
     }
 
     /// [`ExpertBankPlan::granules`].
@@ -257,7 +250,6 @@ impl Structured {
 /// slots (`W`), none of which changes once the plan is made.
 #[derive(Clone, Copy)]
 pub(super) struct BankStructure<'a> {
-    pub(super) backend: seismic::BackendName,
     pub(super) groups: &'a [BankGroup],
     pub(super) layers: &'a BankLayers,
     pub(super) selected: u64,
@@ -271,7 +263,6 @@ impl ExpertBankPlan {
     pub(super) fn structure(&self) -> BankStructure<'_> {
         let structured = &self.structured;
         BankStructure {
-            backend: structured.backend,
             groups: &structured.groups,
             layers: &structured.layers,
             selected: structured.selected,
@@ -329,7 +320,7 @@ impl ExpertBankPlan {
     /// What its device gives it ([`BankSubstrate`]).
     pub fn substrate(&self) -> super::BankSubstrate {
         super::BankSubstrate {
-            backend: self.structured.backend(),
+            backend: self.backend,
             allocations: self.allocations,
             host: self.structured.host,
             has_side_queue: self.has_side_queue,
@@ -618,34 +609,8 @@ impl BankStructure<'_> {
     }
 
     /// [`ExpertBankPlan::round_records`].
-    ///
-    /// On Vulkan (`GraphCost::Chunked`), every convert round in `OnceStage::Fill`
-    /// inserts a `ParkKind::Round` timeline boundary that splits the recorded
-    /// graph into a separate 256 KiB argument chunk per streamed layer and window.
-    /// Sizing prefill convert rounds by `decode_rows` shrinks `round_records` 8×
-    /// for Plain (`decode_rows = 1`) relative to Drafted (`decode_rows = 8`),
-    /// multiplying convert rounds (`window_rounds`) by 8× and inflating Vulkan
-    /// Plain VRAM floors by 0.5–5+ GiB above Drafted (breaking monotonicity and
-    /// causing false load refusals). Because prefill routing is independent of
-    /// `decode_rows` (and small-`K` high-expert models would otherwise still
-    /// emit dozens of chunked rounds), Vulkan sizes each convert round to
-    /// `ceil(widest / VULKAN_MAX_WINDOW_ROUNDS)` (`window_rounds <= 8`),
-    /// preserving full 8× scratch windowing (`W_min = ceil(widest / 8)`),
-    /// keeping `plain_floor <= drafted_floor` by construction, and keeping
-    /// planner costing and runtime execution identical.
-    ///
-    /// On all other backends, `round_records` keeps `decode_rows` sizing (needed
-    /// for tight UMA/CUDA floors and `decode_rows` step-down) while ensuring
-    /// `window_rounds` never exceeds `u8::MAX` (`BankPart::RoundList { round: u8 }`).
     pub(super) fn round_records(self) -> u64 {
-        const VULKAN_MAX_WINDOW_ROUNDS: u64 = 8;
-        let widest = self.widest();
-        match self.backend {
-            seismic::BackendName::Vulkan => widest.div_ceil(VULKAN_MAX_WINDOW_ROUNDS),
-            _ => decode_set(self.selected, widest, self.decode_rows)
-                .div_ceil(2)
-                .max(widest.div_ceil(u64::from(u8::MAX))),
-        }
+        decode_set(self.selected, self.widest(), self.decode_rows).div_ceil(2)
     }
 
     /// [`ExpertBankPlan::form`].

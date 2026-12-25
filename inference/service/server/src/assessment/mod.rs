@@ -1513,18 +1513,6 @@ impl ModelAssessments for ManagedModelAssessments {
             .chain(changes),
         )
     }
-
-    fn is_revalidating(&self, model_id: &ModelId) -> bool {
-        self.current
-            .read()
-            .map(|state| {
-                state
-                    .revalidating
-                    .iter()
-                    .any(|subject| subject.model_id() == model_id)
-            })
-            .unwrap_or(false)
-    }
 }
 
 fn group_refinish_batches(

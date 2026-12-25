@@ -23,7 +23,7 @@ mod weights;
 pub use assessment::{
     AssessmentFit, AssessmentFitVerdict, AssessmentGraphResourceBounds, AssessmentHeaderBounds,
     AssessmentMemoryBounds, AssessmentMemoryCharge, AssessmentMemoryTerms, CONVERSATION_CHECKPOINTS,
-    MeshRankOverhead, VisionGraphRuntimeBounds,
+    VisionGraphRuntimeBounds,
     ComponentDemands, DeviceProcessBytes, HostProcessBytes, SealedGraphHostBytes, StoreDemands, TargetGraphBounds, UndraftedBounds, VisionGraphBounds, bank_growth_device_claim_bytes, device_claim_bytes_for_allocations, measurement_process_bytes,
 };
 pub(crate) use assessment::{deferred_bank_bytes, deferred_bank_bytes_of_bank, fit_depth};
@@ -46,7 +46,7 @@ pub use capabilities::{
 pub use components::{ArtifactComponent, ArtifactComponentKind, ComponentPlan, ComponentSelection};
 #[cfg(test)]
 pub(crate) use execution_plan::bank_substrate;
-pub(crate) use execution_plan::{RelaxableCeiling, RelaxedFormKey, settle_bank_paths};
+pub(crate) use execution_plan::settle_bank_paths;
 pub use budget::{MemoryBudget, MeshBudget, PlanForm, StoreBudget, WholeFit};
 pub use execution_plan::{
     BackendPlan, BankForm, ChargedDraft, ExecutionPlan, ExecutionPlanDraft, ExecutionPlanner, FloorForms, HeldForm, HeldBound, HeldCharge, NoBank, Placed, Unplaced, WeightBound, PlannedDevice,

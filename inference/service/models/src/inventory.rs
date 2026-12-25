@@ -2830,51 +2830,24 @@ pub(crate) fn discover_groups(
     let mut candidates = Vec::new();
     for group in resolved_groups {
         let primary = &group.primary().path;
-        let inspection = inspect_cached(cache, primary);
-        let role = inspection
-            .as_ref()
-            .map(|inspection| inspection.role(architectures));
+        let role = inspect_cached(cache, primary).map(|inspection| inspection.role(architectures));
         if group.files.len() == 1 && role == Some(gguf::GgufRole::Projector) {
-            projectors.push((primary.clone(), inspection));
+            projectors.push(primary.clone());
         } else if role != Some(gguf::GgufRole::Projector) {
-            candidates.push((group, inspection, role));
+            candidates.push((group, role));
         }
     }
-    let peer_models: Vec<(PathBuf, Option<String>)> = candidates
-        .iter()
-        .filter(|(_, _, role)| matches!(role, Some(gguf::GgufRole::Model { .. })))
-        .map(|(group, inspection, _)| {
-            (
-                group.primary().path.clone(),
-                inspection
-                    .as_ref()
-                    .and_then(|inspection| inspection.name.clone()),
-            )
-        })
-        .collect();
-    let pairing = |path: &Path,
-                   shards: &[PathBuf],
-                   inspection: Option<&gguf::GgufInspection>,
-                   role: Option<&gguf::GgufRole>| match role {
+    let pairing = |path: &Path, shards: &[PathBuf], role: Option<&gguf::GgufRole>| match role {
         Some(gguf::GgufRole::Model { .. }) => declared
             .get(path)
-            .filter(|projector| projectors.iter().any(|(candidate, _)| candidate == *projector))
+            .filter(|projector| projectors.contains(projector))
             .cloned()
-            .or_else(|| {
-                unique_projector_for(
-                    path,
-                    shards,
-                    inspection,
-                    &projectors,
-                    &peer_models,
-                    projector_scope,
-                )
-            }),
+            .or_else(|| unique_projector_for(path, shards, &projectors, projector_scope)),
         _ => None,
     };
     let output = candidates
         .into_iter()
-        .map(|(group, inspection, role)| {
+        .map(|(group, role)| {
             let first = group.primary().path.clone();
             let paths = group
                 .files
@@ -2882,7 +2855,7 @@ pub(crate) fn discover_groups(
                 .map(|file| file.path)
                 .collect::<Vec<_>>();
             ModelGroup {
-                projector: pairing(&first, &paths, inspection.as_ref(), role.as_ref()),
+                projector: pairing(&first, &paths, role.as_ref()),
                 paths,
             }
         })
@@ -3045,202 +3018,16 @@ fn lm_studio_repository_root(root: &Path, path: &Path) -> Option<PathBuf> {
     Some(root.join(publisher).join(repository))
 }
 
-/// Known engine model architecture -> accepted `clip.projector_type` values. Mirrors each family's
-/// `projector_type(...)` check so incompatible cross-architecture projectors are never paired.
-fn accepted_projector_types(architecture: &str) -> Option<&'static [&'static str]> {
-    match architecture {
-        "qwen35" | "qwen35moe" => Some(&["qwen3vl_merger", "minicpmv4_7"]),
-        "qwen4exp" => Some(&["qwen3vl_merger"]),
-        "lfm2" | "lfm2moe" | "lfm3" => Some(&["lfm3vl"]),
-        "gemma4" => Some(&["gemma4v", "gemma4uv"]),
-        "muse-glimmer" => Some(&["muse-glimmer", "muse-glimmer-1.5"]),
-        "deepseek41" => Some(&["deepseek41v"]),
-        "glm5-next" => Some(&["glm5v"]),
-        "inkling2" | "inkling2_loop" => Some(&["inkling2v"]),
-        "nemotron_h_moe" => Some(&["nemotron_omni"]),
-        "nemochonk" | "mistral5" => Some(&["pixtral"]),
-        "llama" | "ergo" => Some(&[]),
-        _ => None,
-    }
-}
-
-fn is_known_engine_projector_type(projector_type: &str) -> bool {
-    matches!(
-        projector_type,
-        "qwen3vl_merger"
-            | "minicpmv4_7"
-            | "lfm3vl"
-            | "gemma4v"
-            | "gemma4uv"
-            | "muse-glimmer"
-            | "muse-glimmer-1.5"
-            | "deepseek41v"
-            | "glm5v"
-            | "inkling2v"
-            | "nemotron_omni"
-            | "pixtral"
-    )
-}
-
-fn is_quant_or_role_token(token: &str) -> bool {
-    if matches!(
-        token,
-        "mmproj"
-            | "projector"
-            | "vision"
-            | "model"
-            | "f16"
-            | "f32"
-            | "bf16"
-            | "fp16"
-            | "fp32"
-            | "fp8"
-            | "ud"
-            | "gguf"
-            | "xl"
-            | "xs"
-            | "xxs"
-            | "k"
-            | "s"
-            | "m"
-            | "l"
-            | "0"
-            | "1"
-            | "nl"
-            | "p"
-            | "i1"
-            | "qat"
-            | "qad"
-            | "mxfp4"
-            | "nvfp4"
-    ) {
-        return true;
-    }
-    let bytes = token.as_bytes();
-    // Standard GGUF quant prefixes: q2..q8, iq1..iq4, eq1..eq8, tq1..tq2, f8...
-    if let Some(rest) = token.strip_prefix("iq").or_else(|| token.strip_prefix("eq")).or_else(|| token.strip_prefix("tq")) {
-        return rest.as_bytes().first().is_some_and(u8::is_ascii_digit);
-    }
-    if bytes.len() >= 2 && bytes[0] == b'q' && bytes[1].is_ascii_digit() {
-        return true;
-    }
-    false
-}
-
-fn identifier_tokens(raw: &str) -> Vec<String> {
-    raw.split(|c: char| !c.is_ascii_alphanumeric() && c != '.')
-        .filter(|part| !part.is_empty())
-        .map(str::to_ascii_lowercase)
-        .collect()
-}
-
-/// Model-identifying tokens carried by a projector filename (empty for generic names like
-/// `mmproj-BF16.gguf`, `mmproj-F16.gguf`, `mmproj-model-f16.gguf`, or `vision.gguf`).
-fn projector_model_tokens(path: &Path) -> Vec<String> {
-    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-        return Vec::new();
-    };
-    identifier_tokens(stem)
-        .into_iter()
-        .filter(|token| !is_quant_or_role_token(token))
-        .collect()
-}
-
-fn model_matches_tokens(
-    model_path: &Path,
-    model_name: Option<&str>,
-    required: &[String],
-) -> bool {
-    let mut hay = Vec::new();
-    if let Some(stem) = model_path.file_stem().and_then(|s| s.to_str()) {
-        hay.extend(identifier_tokens(stem));
-    }
-    if let Some(name) = model_name {
-        hay.extend(identifier_tokens(name));
-    }
-    required.iter().all(|need| hay.iter().any(|tok| tok == need))
-}
-
-/// Single-owner GGUF compatibility validation between a model and a candidate projector:
-/// 1. When both `embedding_length` and `clip.vision.projection_dim` are present, they must match.
-/// 2. When both `general.architecture` and `clip[.vision].projector_type` are present, the
-///    projector type must be accepted by the model's family.
-/// 3. In flat/folder scopes, when a projector's filename carries explicit model-identifying tokens
-///    (such as `mmproj-LFM3-VL-2B-Q8_0.gguf` or `mmproj-Qwen3.5-0.8B-Q8_0.gguf`), those tokens
-///    must match the target model so a VLM projector never attaches to a text-only sibling sharing
-///    the same architecture and hidden width (e.g. `LFM3-1.7B-QAD`).
-fn projector_compatible(
-    model_path: &Path,
-    model: Option<&gguf::GgufInspection>,
-    projector_path: &Path,
-    projector: Option<&gguf::GgufInspection>,
-    peer_models: &[(PathBuf, Option<String>)],
-    scope: ProjectorScope<'_>,
-) -> bool {
-    if let (Some(model), Some(projector)) = (model, projector) {
-        if let (Some(model_dim), Some(proj_dim)) = (model.embedding_length, projector.projection_dim)
-            && model_dim != proj_dim
-        {
-            return false;
-        }
-        if let (Some(arch), Some(proj_type)) =
-            (model.architecture.as_deref(), projector.projector_type.as_deref())
-        {
-            if let Some(accepted) = accepted_projector_types(arch) {
-                if !accepted.contains(&proj_type) {
-                    return false;
-                }
-            } else if is_known_engine_projector_type(proj_type) {
-                return false;
-            }
-        }
-    }
-    if matches!(scope, ProjectorScope::Folder(_) | ProjectorScope::SameDirectory) {
-        let required = projector_model_tokens(projector_path);
-        if !required.is_empty() {
-            let enforce_stem = projector
-                .and_then(|inspection| inspection.projector_type.as_deref())
-                .is_some()
-                || peer_models.iter().any(|(peer_path, peer_name)| {
-                    peer_path.parent() == projector_path.parent()
-                        && model_matches_tokens(peer_path, peer_name.as_deref(), &required)
-                });
-            let model_name = model.and_then(|inspection| inspection.name.as_deref());
-            if enforce_stem && !model_matches_tokens(model_path, model_name, &required) {
-                return false;
-            }
-        }
-    }
-    true
-}
-
 fn unique_projector_for(
     model: &Path,
     shards: &[PathBuf],
-    model_inspection: Option<&gguf::GgufInspection>,
-    projectors: &[(PathBuf, Option<gguf::GgufInspection>)],
-    peer_models: &[(PathBuf, Option<String>)],
+    projectors: &[PathBuf],
     scope: ProjectorScope<'_>,
 ) -> Option<PathBuf> {
     let parent = model.parent()?;
-    let compatible = projectors
-        .iter()
-        .filter(|(path, inspection)| {
-            projector_compatible(
-                model,
-                model_inspection,
-                path,
-                inspection.as_ref(),
-                peer_models,
-                scope,
-            )
-        })
-        .map(|(path, _)| path)
-        .collect::<Vec<_>>();
     if let ProjectorScope::Folder(root) = scope {
-        let same_dir = compatible
+        let same_dir = projectors
             .iter()
-            .copied()
             .filter(|path| path.parent() == Some(parent))
             .collect::<Vec<_>>();
         if !same_dir.is_empty() {
@@ -3250,9 +3037,8 @@ fn unique_projector_for(
         if parent == root || !repo_dir.starts_with(root) {
             return None;
         }
-        let parent_dir = compatible
+        let parent_dir = projectors
             .iter()
-            .copied()
             .filter(|path| path.parent() == Some(repo_dir))
             .collect::<Vec<_>>();
         return (parent_dir.len() == 1).then(|| parent_dir[0].clone());
@@ -3267,9 +3053,8 @@ fn unique_projector_for(
     let stop = repo_root.as_deref().unwrap_or(parent);
     let mut current = Some(parent);
     while let Some(dir) = current.filter(|dir| dir.starts_with(stop)) {
-        let matches = compatible
+        let matches = projectors
             .iter()
-            .copied()
             .filter(|path| path.parent() == Some(dir))
             .collect::<Vec<_>>();
         if !matches.is_empty() {
@@ -3278,9 +3063,8 @@ fn unique_projector_for(
         current = dir.parent();
     }
     let repo_root = repo_root?;
-    let in_repo = compatible
+    let in_repo = projectors
         .iter()
-        .copied()
         .filter(|path| path.starts_with(&repo_root))
         .collect::<Vec<_>>();
     (in_repo.len() == 1).then(|| in_repo[0].clone())
@@ -5489,209 +5273,5 @@ mod tests {
         assert_eq!(visited, 5);
         assert!(files.is_empty());
         assert!(unreadable.is_empty());
-    }
-
-    #[test]
-    fn of8_h4_flat_folder_rejects_cross_arch_and_cross_size_mmproj() {
-        use crate::test_gguf::{Meta, engine_architectures, write_gguf};
-
-        let temporary = tempfile::tempdir().unwrap();
-        let cache = ModelCache::new(&temporary.path().join("cache")).unwrap();
-        let folder = temporary.path().join("flat-models");
-
-        // Qwen3.5-0.8B (arch=qwen35, emb=1024) — compatible with Qwen3.5-0.8B mmproj.
-        write_gguf(
-            &folder.join("Qwen3.5-0.8B.gguf"),
-            &[
-                ("general.architecture", Meta::Str("qwen35")),
-                ("general.name", Meta::Str("Qwen3.5-0.8B")),
-                ("qwen35.embedding_length", Meta::U32(1024)),
-            ],
-            &["token_embd.weight", "blk.0.attn_q.weight"],
-        );
-        // Qwen3.5-4B (arch=qwen35, emb=2560) — same arch, WRONG embedding/projection dim.
-        write_gguf(
-            &folder.join("Qwen3.5-4B.gguf"),
-            &[
-                ("general.architecture", Meta::Str("qwen35")),
-                ("general.name", Meta::Str("Qwen3.5-4B")),
-                ("qwen35.embedding_length", Meta::U32(2560)),
-            ],
-            &["token_embd.weight", "blk.0.attn_q.weight"],
-        );
-        // LFM3-1.7B (arch=lfm3, emb=2048) — WRONG architecture.
-        write_gguf(
-            &folder.join("LFM3-1.7B.gguf"),
-            &[
-                ("general.architecture", Meta::Str("lfm3")),
-                ("general.name", Meta::Str("LFM3-1.7B")),
-                ("lfm3.embedding_length", Meta::U32(2048)),
-            ],
-            &["token_embd.weight", "blk.0.attn_q.weight"],
-        );
-        // Projector for Qwen3.5-0.8B ONLY (qwen3vl_merger, projection_dim=1024).
-        write_gguf(
-            &folder.join("mmproj-Qwen3.5-0.8B-Q8_0.gguf"),
-            &[
-                ("general.architecture", Meta::Str("clip")),
-                ("general.type", Meta::Str("mmproj")),
-                ("general.name", Meta::Str("mmproj-Qwen3.5-0.8B")),
-                ("clip.has_vision_encoder", Meta::Bool(true)),
-                ("clip.projector_type", Meta::Str("qwen3vl_merger")),
-                ("clip.vision.projection_dim", Meta::U32(1024)),
-            ],
-            &["v.patch_embd.weight"],
-        );
-
-        let groups = discover_groups(
-            &folder,
-            &folder,
-            LinkedFiles::Anywhere,
-            ProjectorScope::Folder(&folder),
-            &cache,
-            &engine_architectures(),
-            &BTreeMap::new(),
-            &mut UnreadableDirectories::new(),
-        )
-        .unwrap();
-
-        let paired = groups
-            .iter()
-            .map(|group| {
-                (
-                    group.paths[0].file_name().unwrap().to_str().unwrap().to_owned(),
-                    group.projector.as_ref().map(|p| p.file_name().unwrap().to_str().unwrap().to_owned()),
-                )
-            })
-            .collect::<BTreeMap<_, _>>();
-        assert_eq!(
-            paired,
-            BTreeMap::from([
-                ("LFM3-1.7B.gguf".to_owned(), None),
-                (
-                    "Qwen3.5-0.8B.gguf".to_owned(),
-                    Some("mmproj-Qwen3.5-0.8B-Q8_0.gguf".to_owned()),
-                ),
-                ("Qwen3.5-4B.gguf".to_owned(), None),
-            ]),
-            "flat folder must pair mmproj ONLY to models matching architecture and projection_dim"
-        );
-
-        // Adding an LFM3-1.7B projector in the same flat folder must uniquely pair each model to
-        // its own compatible projector without cross-pairing or false ambiguity.
-        write_gguf(
-            &folder.join("mmproj-LFM3-1.7B-Q8_0.gguf"),
-            &[
-                ("general.architecture", Meta::Str("clip")),
-                ("general.type", Meta::Str("mmproj")),
-                ("general.name", Meta::Str("mmproj-LFM3-1.7B")),
-                ("clip.has_vision_encoder", Meta::Bool(true)),
-                ("clip.vision.projector_type", Meta::Str("lfm3vl")),
-                ("clip.vision.projection_dim", Meta::U32(2048)),
-            ],
-            &["v.patch_embd.weight"],
-        );
-        let groups_two = discover_groups(
-            &folder,
-            &folder,
-            LinkedFiles::Anywhere,
-            ProjectorScope::Folder(&folder),
-            &cache,
-            &engine_architectures(),
-            &BTreeMap::new(),
-            &mut UnreadableDirectories::new(),
-        )
-        .unwrap();
-        let paired_two = groups_two
-            .iter()
-            .map(|group| {
-                (
-                    group.paths[0].file_name().unwrap().to_str().unwrap().to_owned(),
-                    group.projector.as_ref().map(|p| p.file_name().unwrap().to_str().unwrap().to_owned()),
-                )
-            })
-            .collect::<BTreeMap<_, _>>();
-        assert_eq!(
-            paired_two,
-            BTreeMap::from([
-                (
-                    "LFM3-1.7B.gguf".to_owned(),
-                    Some("mmproj-LFM3-1.7B-Q8_0.gguf".to_owned()),
-                ),
-                (
-                    "Qwen3.5-0.8B.gguf".to_owned(),
-                    Some("mmproj-Qwen3.5-0.8B-Q8_0.gguf".to_owned()),
-                ),
-                ("Qwen3.5-4B.gguf".to_owned(), None),
-            ]),
-            "distinct compatible projectors in one flat folder must each pair unambiguously"
-        );
-
-        // BUG-O4-3: Same-architecture text-only model (`LFM3-1.7B-QAD-Q4_0.gguf`) alongside VLM
-        // (`LFM3-VL-2B-Q8_0.gguf`) and `mmproj-LFM3-VL-2B-Q8_0.gguf` sharing `lfm3` + `emb=2048`:
-        // the projector's model stem (`LFM3-VL-2B`) must pair ONLY to `LFM3-VL-2B-Q8_0.gguf`,
-        // NEVER to text-only `LFM3-1.7B-QAD-Q4_0.gguf`!
-        let lfm_folder = temporary.path().join("lfm-mixed");
-        write_gguf(
-            &lfm_folder.join("LFM3-1.7B-QAD-Q4_0.gguf"),
-            &[
-                ("general.architecture", Meta::Str("lfm3")),
-                ("general.name", Meta::Str("LFM3-1.7B-QAD")),
-                ("lfm3.embedding_length", Meta::U32(2048)),
-            ],
-            &["token_embd.weight", "blk.0.attn_q.weight"],
-        );
-        write_gguf(
-            &lfm_folder.join("LFM3-VL-2B-Q8_0.gguf"),
-            &[
-                ("general.architecture", Meta::Str("lfm3")),
-                ("general.name", Meta::Str("LFM3-VL-2B")),
-                ("lfm3.embedding_length", Meta::U32(2048)),
-            ],
-            &["token_embd.weight", "blk.0.attn_q.weight"],
-        );
-        write_gguf(
-            &lfm_folder.join("mmproj-LFM3-VL-2B-Q8_0.gguf"),
-            &[
-                ("general.architecture", Meta::Str("clip")),
-                ("general.type", Meta::Str("mmproj")),
-                ("general.name", Meta::Str("mmproj-LFM3-VL-2B")),
-                ("clip.has_vision_encoder", Meta::Bool(true)),
-                ("clip.vision.projector_type", Meta::Str("lfm3vl")),
-                ("clip.vision.projection_dim", Meta::U32(2048)),
-            ],
-            &["v.patch_embd.weight"],
-        );
-        let lfm_groups = discover_groups(
-            &lfm_folder,
-            &lfm_folder,
-            LinkedFiles::Anywhere,
-            ProjectorScope::Folder(&lfm_folder),
-            &cache,
-            &engine_architectures(),
-            &BTreeMap::new(),
-            &mut UnreadableDirectories::new(),
-        )
-        .unwrap();
-        let lfm_paired = lfm_groups
-            .iter()
-            .map(|group| {
-                (
-                    group.paths[0].file_name().unwrap().to_str().unwrap().to_owned(),
-                    group.projector.as_ref().map(|p| p.file_name().unwrap().to_str().unwrap().to_owned()),
-                )
-            })
-            .collect::<BTreeMap<_, _>>();
-        assert_eq!(
-            lfm_paired,
-            BTreeMap::from([
-                ("LFM3-1.7B-QAD-Q4_0.gguf".to_owned(), None),
-                (
-                    "LFM3-VL-2B-Q8_0.gguf".to_owned(),
-                    Some("mmproj-LFM3-VL-2B-Q8_0.gguf".to_owned()),
-                ),
-            ]),
-            "BUG-O4-3: mmproj-LFM3-VL-2B must NEVER attach to text-only LFM3-1.7B-QAD even when arch & emb match"
-        );
     }
 }

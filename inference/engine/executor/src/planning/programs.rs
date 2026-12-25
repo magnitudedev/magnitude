@@ -1233,7 +1233,7 @@ pub(super) fn derive_program_plan(
                             |kind| lookup(weights, mixer, kind),
                             |kind| planned_scalable(weights, mixer, kind),
                             active_element,
-                            super::resources::drafter_kv_codec(definition, history),
+                            KvCodec::Dense,
                             Some(decoder.context_limit),
                             head_input_basis,
                         )?;

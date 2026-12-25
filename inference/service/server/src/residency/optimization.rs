@@ -26,7 +26,7 @@ use tokio::sync::watch;
 
 use super::controller::{
     ASSESSMENT_WAIT, ResidencyEnvironment, ServedProfile, load_plan, preview, request_prices,
-    served_profile_for_bundle, settle_prices,
+    served_profile, settle_prices,
 };
 use super::worker::EngineWorker;
 use super::{ModelOperationFailure, ResidencyWorker as _};
@@ -383,21 +383,9 @@ async fn prepare(
         let mut changes = assessments.watch();
         let deadline = tokio::time::Instant::now() + ASSESSMENT_WAIT;
         loop {
-            configuration = environment.model_variants.serving_configuration(model_id)?;
             let expected_choice = environment.model_variants.model_context_choice(model_id);
-            let outcome = if assessments.is_revalidating(model_id) {
-                ServedProfile::Assessing
-            } else {
-                let snapshot = assessments.snapshot().await?;
-                served_profile_for_bundle(
-                    &snapshot,
-                    model_id,
-                    &configuration.profile,
-                    expected_choice,
-                    Some(&configuration.bundle),
-                )
-            };
-            match outcome {
+            let snapshot = assessments.snapshot().await?;
+            match served_profile(&snapshot, model_id, &configuration.profile, expected_choice) {
                 ServedProfile::Served(profile) => {
                     configuration = environment.model_variants.serving_configuration(model_id)?;
                     if environment.model_variants.model_context_choice(model_id) != expected_choice
@@ -407,7 +395,7 @@ async fn prepare(
                     configuration.profile = profile;
                     break;
                 }
-                ServedProfile::Refused(_) | ServedProfile::FallbackOnly { .. } => {
+                ServedProfile::Refused(_) => {
                     return Ok(Preparation::Skipped(
                         "the model does not fit or is unsupported",
                     ));

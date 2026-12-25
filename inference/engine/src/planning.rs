@@ -881,37 +881,6 @@ pub(crate) fn resolve_explicit_mesh_executors(
     Ok(resolved)
 }
 
-fn safe_mesh_cap_score(ex: &seismic::Executor) -> (u64, u64, u8) {
-    match ex.kind() {
-        seismic::ExecutorKind::DiscreteGpu | seismic::ExecutorKind::IntegratedGpu => {
-            auto_mesh_cap_score(ex)
-        }
-        _ => (0, 0, 0),
-    }
-}
-
-/// Sort `AutoMesh`-selected devices deterministically so the highest-capability
-/// and largest-effective-VRAM GPU is always index `0` (Rank 0 / primary device
-/// for drafter, vision, and single-GPU fallback), breaking remaining ties by
-/// name and stable physical identity (`#868`).
-pub(crate) fn sort_auto_mesh_selected(
-    topology: &seismic::DeviceTopology,
-    devices: &mut [SelectedDevice],
-) {
-    devices.sort_by(|a, b| {
-        let a_vram = MemoryBudget::of_selected_stable(a).map_or(0, |mb| mb.available());
-        let b_vram = MemoryBudget::of_selected_stable(b).map_or(0, |mb| mb.available());
-        (a.info.kind() != seismic::ExecutorKind::DiscreteGpu)
-            .cmp(&(b.info.kind() != seismic::ExecutorKind::DiscreteGpu))
-            .then_with(|| safe_mesh_cap_score(&b.info).cmp(&safe_mesh_cap_score(&a.info)))
-            .then_with(|| b_vram.cmp(&a_vram))
-            .then_with(|| a.info.name().cmp(b.info.name()))
-            .then_with(|| {
-                physical_tie_key(topology, &a.info).cmp(&physical_tie_key(topology, &b.info))
-            })
-    });
-}
-
 /// Select all participating devices for `selection` (`P >= 1`).
 pub fn select_mesh_devices_for(
     catalog: &Devices,
@@ -949,7 +918,6 @@ pub fn select_mesh_devices_for(
             for selector in selectors {
                 out.push(select_one(platform::DeviceRequest::Selector(selector))?);
             }
-            sort_auto_mesh_selected(&topology, &mut out);
             Ok(out)
         }
     }
@@ -2480,82 +2448,12 @@ pub(crate) fn build_placement_input(
     }
 }
 
-/// Single-owner memory budget mode shared across static multi-GPU assessment
-/// ([`MeshBudgetMode::Stable`]) and live multi-GPU execution planning
-/// ([`MeshBudgetMode::Live`]) (`O8-B6`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum MeshBudgetMode {
-    /// Static structural capacity (`MemoryBudget::of_selected_stable`), used
-    /// by assessment and pre-load rank staging.
-    Stable,
-    /// Live available headroom (`MemoryBudget::of_selected_live`), used by
-    /// `plan_mesh_execution` at load time.
-    Live,
-}
-
-/// Derive per-rank [`MemoryBudget`]s and the aggregated [`MeshBudget`] for
-/// `selected` under the explicit [`MeshBudgetMode`].
-pub(crate) fn mesh_budgets_for(
-    selected: &[SelectedDevice],
-    mode: MeshBudgetMode,
-) -> Result<(Vec<MemoryBudget>, magnitude_executor::MeshBudget), PlanError> {
-    let per_rank: Vec<MemoryBudget> = selected
-        .iter()
-        .map(|dev| match mode {
-            MeshBudgetMode::Stable => MemoryBudget::of_selected_stable(dev),
-            MeshBudgetMode::Live => MemoryBudget::of_selected_live(dev),
-        })
-        .collect::<Result<_, _>>()?;
-    let mesh = magnitude_executor::MeshBudget::from_budgets(per_rank.clone())?;
-    Ok((per_rank, mesh))
-}
-
-/// Index into `selected` that `solve_placement` will designate as Rank 0
-/// (highest capability score, breaking ties by effective VRAM descending, then
-/// index). Ensures Rank-0-only optional-component overhead is attributed to
-/// the true Rank-0 device even when an explicit `DeviceSelection::Mesh` lists
-/// a smaller GPU first (`#868`).
-pub(crate) fn expected_mesh_rank0_index(
-    selected: &[SelectedDevice],
-    budget: &magnitude_executor::MeshBudget,
-) -> usize {
-    selected
-        .iter()
-        .enumerate()
-        .max_by(|&(ia, a), &(ib, b)| {
-            let va = budget.devices.get(ia).map_or(0, |d| d.available);
-            let vb = budget.devices.get(ib).map_or(0, |d| d.available);
-            safe_mesh_cap_score(&a.info)
-                .cmp(&safe_mesh_cap_score(&b.info))
-                .then_with(|| va.cmp(&vb))
-                .then_with(|| ib.cmp(&ia))
-        })
-        .map_or(0, |(idx, _)| idx)
-}
-
-/// Build per-device overhead array (indexed by device index in `selected`)
-/// from a [`magnitude_executor::MeshRankOverhead`], assigning Rank-0 disjoint
-/// overhead strictly to `rank0_dev_idx` and target-only overhead to all peer
-/// devices (`O8-B4b`).
-pub(crate) fn device_overheads_for_mesh(
-    selected: &[SelectedDevice],
-    budget: &magnitude_executor::MeshBudget,
-    mesh_oh: magnitude_executor::MeshRankOverhead,
-) -> Vec<u64> {
-    let rank0_idx = expected_mesh_rank0_index(selected, budget);
-    let mut out = vec![mesh_oh.peer_device_overhead_bytes; selected.len()];
-    if let Some(slot) = out.get_mut(rank0_idx) {
-        *slot = mesh_oh.rank0_device_overhead_bytes;
-    }
-    out
-}
-
-fn mesh_rank_overhead_from_structure(
+fn device_overhead_from_structure(
     definition: &magnitude_family_contracts::ModelDefinition,
     resident: &magnitude_executor::ExecutionPlanDraft,
     structure: &magnitude_executor::assessment::StructuralCharge,
     dev: &SelectedDevice,
-) -> magnitude_executor::MeshRankOverhead {
+) -> u64 {
     structure
         .charge_at_context_with_pricing(
             definition,
@@ -2566,41 +2464,33 @@ fn mesh_rank_overhead_from_structure(
         .ok()
         .and_then(|charge| {
             charge
-                .mesh_rank_overhead(&dev.reading.topology, &dev.info)
+                .device_overhead_bytes(&dev.reading.topology, &dev.info)
                 .ok()
         })
-        .unwrap_or(magnitude_executor::MeshRankOverhead {
-            rank0_auxiliary_weight_bytes: None,
-            rank0_device_overhead_bytes: 0,
-            peer_device_overhead_bytes: 0,
+        .unwrap_or(0)
+}
+
+fn device_overhead_for_resident(
+    definition: &magnitude_family_contracts::ModelDefinition,
+    resident: &magnitude_executor::ExecutionPlanDraft,
+    dev: &SelectedDevice,
+) -> u64 {
+    magnitude_executor::assessment::StructuralCharge::of(definition, resident)
+        .ok()
+        .map_or(0, |structure| {
+            device_overhead_from_structure(definition, resident, &structure, dev)
         })
 }
 
-fn mesh_rank_overhead_for_resident(
+/// Derive the single-owner streamed `ExpertBank` floor VRAM charge and banked
+/// device runtime/workspace/graph overhead from [`ExecutionPlanDraft::floor_forms`]
+/// (matching `assessment.rs` without running a slow unsliced `plan_banked`
+/// search or failing on single-GPU VRAM shortage).
+fn streamed_bank_floor_and_overhead(
     definition: &magnitude_family_contracts::ModelDefinition,
     resident: &magnitude_executor::ExecutionPlanDraft,
     dev: &SelectedDevice,
-) -> magnitude_executor::MeshRankOverhead {
-    magnitude_executor::assessment::StructuralCharge::of(definition, resident)
-        .ok()
-        .map_or(
-            magnitude_executor::MeshRankOverhead {
-                rank0_auxiliary_weight_bytes: None,
-                rank0_device_overhead_bytes: 0,
-                peer_device_overhead_bytes: 0,
-            },
-            |structure| mesh_rank_overhead_from_structure(definition, resident, &structure, dev),
-        )
-}
-
-/// Derive the single-owner streamed `ExpertBank` floor VRAM charge and disjoint
-/// per-rank [`magnitude_executor::MeshRankOverhead`] from
-/// [`ExecutionPlanDraft::floor_forms`].
-fn streamed_bank_floor_and_mesh_overhead(
-    definition: &magnitude_family_contracts::ModelDefinition,
-    resident: &magnitude_executor::ExecutionPlanDraft,
-    dev: &SelectedDevice,
-) -> Option<(u64, magnitude_executor::MeshRankOverhead)> {
+) -> Option<(u64, u64)> {
     let forms = resident
         .floor_forms(definition, None, |draft| {
             let structure =
@@ -2609,7 +2499,7 @@ fn streamed_bank_floor_and_mesh_overhead(
         })
         .ok()?;
     let bank_form = forms.bank()?;
-    bank_form.minimum_floor_and_mesh_overhead(
+    bank_form.minimum_floor_and_overhead(
         definition,
         definition.decoder.context_limit,
         &dev.reading.topology,
@@ -2677,11 +2567,15 @@ pub fn plan_mesh_execution<C: HeldCharge>(
     if sharded_mesh_unsupported_output_form(&manifest.definition).is_some() {
         group_links.clear();
     }
-    let (per_rank_budgets, initial_budget) =
-        mesh_budgets_for(&selected, MeshBudgetMode::Live).map_err(ExecutionPlanningError::Plan)?;
-    let rank0_dev_idx = expected_mesh_rank0_index(&selected, &initial_budget);
+    let per_rank_budgets: Vec<MemoryBudget> = selected
+        .iter()
+        .map(MemoryBudget::of_selected_live)
+        .collect::<Result<_, _>>()
+        .map_err(ExecutionPlanningError::Plan)?;
+    let initial_budget = magnitude_executor::MeshBudget::from_budgets(per_rank_budgets.clone())
+        .map_err(ExecutionPlanningError::Plan)?;
 
-    let primary_resident = plan_resident(manifest, &selected[rank0_dev_idx]).ok();
+    let primary_resident = plan_resident(manifest, &selected[0]).ok();
     let mut model = match primary_resident.as_ref() {
         Some(resident) => model_geometry_from_load(&manifest.definition, resident.load()),
         None => model_geometry_from_manifest(&manifest.definition, &manifest.package),
@@ -2703,11 +2597,7 @@ pub fn plan_mesh_execution<C: HeldCharge>(
             })
             .unwrap_or_else(|| {
                 primary_resident.as_ref().map_or(0, |resident| {
-                    head_workload_state_bytes_for_resident(
-                        manifest,
-                        resident,
-                        &selected[rank0_dev_idx],
-                    )
+                    head_workload_state_bytes_for_resident(manifest, resident, &selected[0])
                 })
             })
             .min(target_kv_budget_bytes)
@@ -2717,40 +2607,25 @@ pub fn plan_mesh_execution<C: HeldCharge>(
     let shardable_kv_budget_bytes = target_kv_budget_bytes.saturating_sub(head_kv_bytes);
     model.rank0_unsharded_kv_bytes = head_kv_bytes;
 
-    let primary_mesh_oh = match (primary_resident.as_ref(), primary_structure.as_ref()) {
-        (Some(resident), Some(structure)) => mesh_rank_overhead_from_structure(
-            &manifest.definition,
-            resident,
-            structure,
-            &selected[rank0_dev_idx],
-        ),
-        _ => magnitude_executor::MeshRankOverhead {
-            rank0_auxiliary_weight_bytes: None,
-            rank0_device_overhead_bytes: 0,
-            peer_device_overhead_bytes: 0,
-        },
+    let primary_overhead = match (primary_resident.as_ref(), primary_structure.as_ref()) {
+        (Some(resident), Some(structure)) => {
+            device_overhead_from_structure(&manifest.definition, resident, structure, &selected[0])
+        }
+        _ => 0,
     };
-    if let Some(disjoint_aux) = primary_mesh_oh.rank0_auxiliary_weight_bytes {
-        model.rank0_auxiliary_weight_bytes = disjoint_aux;
-    }
     let per_rank_overhead: Vec<u64> = selected
         .iter()
         .enumerate()
         .map(|(idx, dev)| {
-            if idx == rank0_dev_idx {
-                primary_mesh_oh.rank0_device_overhead_bytes
-            } else if same_device_model(&dev.info, &selected[rank0_dev_idx].info)
-                && dev.graph_cost == selected[rank0_dev_idx].graph_cost
+            if idx == 0
+                || (same_device_model(&dev.info, &selected[0].info)
+                    && dev.graph_cost == selected[0].graph_cost)
             {
-                primary_mesh_oh.peer_device_overhead_bytes
+                primary_overhead
             } else {
-                plan_resident(manifest, dev).ok().map_or(
-                    primary_mesh_oh.peer_device_overhead_bytes,
-                    |res| {
-                        mesh_rank_overhead_for_resident(&manifest.definition, &res, dev)
-                            .peer_device_overhead_bytes
-                    },
-                )
+                plan_resident(manifest, dev).ok().map_or(primary_overhead, |res| {
+                    device_overhead_for_resident(&manifest.definition, &res, dev)
+                })
             }
         })
         .collect();
@@ -2818,32 +2693,24 @@ pub fn plan_mesh_execution<C: HeldCharge>(
         }
         if selected.len() >= 2 && (supports_streaming || forced_streamed) {
             let primary_banked = primary_resident.as_ref().and_then(|resident| {
-                streamed_bank_floor_and_mesh_overhead(
-                    &manifest.definition,
-                    resident,
-                    &selected[rank0_dev_idx],
-                )
+                streamed_bank_floor_and_overhead(&manifest.definition, resident, &selected[0])
             });
             if let Some((primary_floor, primary_banked_oh)) = primary_banked {
                 has_banked_overhead = true;
                 min_streamed_bank_bytes = Some(primary_floor);
                 for (idx, dev) in selected.iter().enumerate() {
-                    let (floor_b, banked_oh) = if idx == rank0_dev_idx {
-                        (primary_floor, primary_banked_oh.rank0_device_overhead_bytes)
-                    } else if same_device_model(&dev.info, &selected[rank0_dev_idx].info)
-                        && dev.graph_cost == selected[rank0_dev_idx].graph_cost
+                    let (floor_b, banked_oh) = if idx == 0
+                        || (same_device_model(&dev.info, &selected[0].info)
+                            && dev.graph_cost == selected[0].graph_cost)
                     {
-                        (primary_floor, primary_banked_oh.peer_device_overhead_bytes)
+                        (primary_floor, primary_banked_oh)
                     } else {
                         plan_resident(manifest, dev)
                             .ok()
                             .and_then(|res| {
-                                streamed_bank_floor_and_mesh_overhead(&manifest.definition, &res, dev)
+                                streamed_bank_floor_and_overhead(&manifest.definition, &res, dev)
                             })
-                            .map_or(
-                                (primary_floor, primary_banked_oh.peer_device_overhead_bytes),
-                                |(f, oh)| (f, oh.peer_device_overhead_bytes),
-                            )
+                            .unwrap_or((primary_floor, primary_banked_oh))
                     };
                     min_streamed_bank_bytes = Some(
                         min_streamed_bank_bytes.map_or(floor_b, |prev| prev.max(floor_b)),
@@ -5377,8 +5244,7 @@ mod tests {
 
         let resident = plan_resident(&manifest, &selected[0]).unwrap();
         let geom = model_geometry_from_load(&definition, resident.load());
-        let overhead = mesh_rank_overhead_for_resident(&definition, &resident, &selected[0])
-            .rank0_device_overhead_bytes;
+        let overhead = device_overhead_for_resident(&definition, &resident, &selected[0]);
 
         for p in 1..=4usize {
             let per_rank: Vec<MemoryBudget> = selected[..p]
@@ -5962,73 +5828,6 @@ mod tests {
             missing_geom.recurrent.as_ref().unwrap().total_sharded_weight_bytes,
             baseline
         );
-    }
-
-    /// Issue #868 regression: on `2x RTX 3090` with asymmetric `12+8 GiB`
-    /// memory limits where the 8 GiB card has the smaller physical UUID,
-    /// `AutoMesh` device selection must still order the larger 12 GiB GPU
-    /// first (`devices[0]`), so both single-GPU fallback (`Qwen4-EQ1 @ 32K`)
-    /// and multi-GPU rank 0 always land on the 12 GiB card.
-    #[test]
-    fn issue_868_auto_mesh_orders_asymmetric_12_plus_8gb_largest_vram_first() {
-        const GIB: u64 = 1 << 30;
-        let mut fixture = seismic::fixtures::rtx3090_host();
-        let uuid_small = [0x11; 16];
-        let uuid_large = [0x22; 16];
-        fixture.cuda.push(seismic::fixtures::rtx3090_cuda(uuid_small));
-        fixture.cuda.push(seismic::fixtures::rtx3090_cuda(uuid_large));
-        let topology = seismic::fixtures::topology(&fixture);
-
-        // Give the lexicographically smaller UUID only 8 GiB and the larger UUID 12 GiB.
-        let mut limits = seismic::MemoryLimits::default();
-        limits.devices.insert(
-            seismic::PhysicalIdentity::Uuid(uuid_small),
-            seismic::StoreMemoryLimit {
-                max_bytes: Some(8 * GIB),
-                reserve_bytes: None,
-            },
-        );
-        limits.devices.insert(
-            seismic::PhysicalIdentity::Uuid(uuid_large),
-            seismic::StoreMemoryLimit {
-                max_bytes: Some(12 * GIB),
-                reserve_bytes: None,
-            },
-        );
-        let mut status = fixture_status_for(&topology);
-        status.sample.memory_limits = limits;
-        let release = platform::ReleaseRate::of_machine(None);
-        let mut selected: Vec<SelectedDevice> = auto_mesh_selectors(&topology, Some(seismic::BackendName::Cuda))
-            .into_iter()
-            .map(|sel| {
-                let ex = topology
-                    .executors()
-                    .iter()
-                    .find(|e| e.selector() == sel)
-                    .unwrap()
-                    .clone();
-                platform::selected(
-                    &topology,
-                    &status,
-                    &release,
-                    ex,
-                    platform::GraphPricing::Bound(seismic::unmeasured_graph_cost(
-                        seismic::BackendName::Cuda,
-                    )),
-                )
-            })
-            .collect();
-        assert_eq!(selected.len(), 2);
-        sort_auto_mesh_selected(&topology, &mut selected);
-        let b0 = MemoryBudget::of_selected_stable(&selected[0]).unwrap();
-        let b1 = MemoryBudget::of_selected_stable(&selected[1]).unwrap();
-        assert!(
-            b0.available() >= b1.available(),
-            "#868: AutoMesh must order 12 GiB GPU ahead of 8 GiB GPU, got [{}, {}]",
-            b0.available(),
-            b1.available()
-        );
-        assert_eq!(selected.remove(0).info.selector(), seismic::ExecutorSelector::Cuda { uuid: uuid_large });
     }
 }
 

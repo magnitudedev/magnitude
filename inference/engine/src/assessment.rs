@@ -1406,11 +1406,13 @@ fn mesh_placement_context(
     std::collections::BTreeMap<Vec<usize>, magnitude_cost_model::LinkCurve>,
     Option<seismic::InterconnectKind>,
 )> {
-    let (_per_rank, budget) = crate::planning::mesh_budgets_for(
-        &structure.devices,
-        crate::planning::MeshBudgetMode::Stable,
-    )
-    .ok()?;
+    let per_rank: Vec<magnitude_executor::MemoryBudget> = structure
+        .devices
+        .iter()
+        .map(magnitude_executor::MemoryBudget::of_selected_stable)
+        .collect::<Result<_, _>>()
+        .ok()?;
+    let budget = magnitude_executor::MeshBudget::from_budgets(per_rank).ok()?;
     let per_rank_costs: Vec<Option<Arc<ExecutorCosts>>> = match measurements {
         Measurements::Measured { costs, records, .. } => {
             let store = SliceRecords(records.as_slice());
@@ -1503,12 +1505,12 @@ fn pool_streamed_mesh_ranks(
     placement: &magnitude_cost_model::PlacementPlan,
     budget: &magnitude_executor::MeshBudget,
     structure: &AssessmentStructure,
-    rank_overheads: &[u64],
+    per_rank_overhead: u64,
     total_stored: u64,
     min_rank_bank_bytes: u64,
 ) -> Option<PooledStreamedRanks> {
     let p = placement.active_devices.len();
-    if p == 0 || rank_overheads.len() != p {
+    if p == 0 {
         return None;
     }
     let experts = bank.max_slots().max(1);
@@ -1553,7 +1555,7 @@ fn pool_streamed_mesh_ranks(
         let elastic_cap = rank_budget.for_elastic_bank().device.available;
         let base_req = w_nonbank
             .checked_add(kv)?
-            .checked_add(rank_overheads[rank])?;
+            .checked_add(per_rank_overhead)?;
         let resident_spare = cap.checked_sub(base_req)?;
         if resident_spare < min_rank_bank_bytes {
             return None;
@@ -1638,20 +1640,20 @@ fn estimate_weight_bytes_per_elem(
 ///
 /// - Every active rank maps to a distinct [`seismic::StoreId`].
 /// - Every rank's required bytes equal
-///   `(device_weight_bytes[r] + device_overlap_bytes[r]) + device_kv_bytes[r] + rank_overheads[r]`
+///   `(device_weight_bytes[r] + device_overlap_bytes[r]) + device_kv_bytes[r] + per_rank_overhead_bytes`
 ///   and fit within its capacity (`remaining_bytes == capacity - required >= 0`).
 /// - `breakdown.weights_bytes + breakdown.context_bytes + breakdown.overhead_bytes`
 ///   equals `sum(domains[r].required_bytes)` to the single byte.
 fn build_mesh_domains_and_breakdown(
     placement: &magnitude_cost_model::PlacementPlan,
-    rank_overheads: &[u64],
+    per_rank_overhead_bytes: u64,
     rank_domains: &[(seismic::StoreId, u64)],
 ) -> Option<(
     Vec<magnitude_executor::assessment::DomainFit>,
     magnitude_executor::assessment::MemoryBreakdown,
 )> {
     let p = placement.active_devices.len();
-    if p == 0 || rank_domains.len() != p || rank_overheads.len() != p {
+    if p == 0 || rank_domains.len() != p {
         return None;
     }
     let mut domains = Vec::with_capacity(p);
@@ -1667,7 +1669,7 @@ fn build_mesh_domains_and_breakdown(
         let overlap_w = placement.device_overlap_bytes.get(rank).copied().unwrap_or(0);
         let w = base_w.checked_add(overlap_w)?;
         let kv = placement.device_kv_bytes.get(rank).copied().unwrap_or(0);
-        let req = w.checked_add(kv)?.checked_add(rank_overheads[rank])?;
+        let req = w.checked_add(kv)?.checked_add(per_rank_overhead_bytes)?;
         if req > cap {
             return None;
         }
@@ -1755,11 +1757,11 @@ fn build_mesh_summary(
     )
 }
 
-fn primary_mesh_rank_overhead(
+fn per_rank_device_overhead(
     execution: &PreparedExecutionAssessment,
     context_tokens: u32,
     structure: &AssessmentStructure,
-) -> magnitude_executor::MeshRankOverhead {
+) -> u64 {
     let primary = execution.primary();
     primary
         .structure
@@ -1772,14 +1774,10 @@ fn primary_mesh_rank_overhead(
         .ok()
         .and_then(|charge| {
             charge
-                .mesh_rank_overhead(&structure.topology, &structure.selected.info)
+                .device_overhead_bytes(&structure.topology, &structure.selected.info)
                 .ok()
         })
-        .unwrap_or(magnitude_executor::MeshRankOverhead {
-            rank0_auxiliary_weight_bytes: None,
-            rank0_device_overhead_bytes: 0,
-            peer_device_overhead_bytes: 0,
-        })
+        .unwrap_or(0)
 }
 
 fn evaluate_mesh_summary_for_fit(
@@ -1797,18 +1795,15 @@ fn evaluate_mesh_summary_for_fit(
     if unsupported.is_some() {
         links.clear();
     }
-    let mesh_oh = primary_mesh_rank_overhead(execution, fit.fit_context_tokens, structure);
-    let overheads =
-        crate::planning::device_overheads_for_mesh(&structure.devices, &budget, mesh_oh);
+    let per_rank_overhead =
+        per_rank_device_overhead(execution, fit.fit_context_tokens, structure);
+    let overheads = vec![per_rank_overhead; structure.devices.len()];
     let cost_refs: Vec<Option<&ExecutorCosts>> =
         per_rank_costs.iter().map(|c| c.as_deref()).collect();
-    let mut model = crate::planning::model_geometry_from_load(
+    let model = crate::planning::model_geometry_from_load(
         execution.definition(),
         execution.primary().draft.load(),
     );
-    if let Some(disjoint_aux) = mesh_oh.rank0_auxiliary_weight_bytes {
-        model.rank0_auxiliary_weight_bytes = disjoint_aux;
-    }
     let input = crate::planning::build_placement_input(crate::planning::PlacementInputParams {
         selected: &structure.devices,
         budget: &budget,
@@ -1888,7 +1883,7 @@ fn upgrade_streamed_fit_to_mesh(
     if total_stored == 0 {
         return None;
     }
-    let (min_bank_floor, mesh_oh) = match execution.minimum_bank_floor_and_mesh_overhead(
+    let (min_bank_floor, per_rank_overhead) = match execution.minimum_bank_floor_and_overhead(
         u64::from(fit.fit_context_tokens),
         &structure.topology,
         &structure.selected.info,
@@ -1898,20 +1893,16 @@ fn upgrade_streamed_fit_to_mesh(
         None => (
             bank.floor_allocation_bytes(&structure.topology, &structure.selected.info)
                 .ok(),
-            primary_mesh_rank_overhead(execution, fit.fit_context_tokens, structure),
+            per_rank_device_overhead(execution, fit.fit_context_tokens, structure),
         ),
     };
-    let overheads =
-        crate::planning::device_overheads_for_mesh(&structure.devices, &budget, mesh_oh);
+    let overheads = vec![per_rank_overhead; structure.devices.len()];
     let cost_refs: Vec<Option<&ExecutorCosts>> =
         per_rank_costs.iter().map(|c| c.as_deref()).collect();
     let mut model = crate::planning::model_geometry_from_load(
         execution.definition(),
         execution.primary().draft.load(),
     );
-    if let Some(disjoint_aux) = mesh_oh.rank0_auxiliary_weight_bytes {
-        model.rank0_auxiliary_weight_bytes = disjoint_aux;
-    }
     if let Some(moe) = model.moe.as_mut() {
         moe.streamed_experts = true;
         if let Some(bw) = streamed_transfer_bandwidth(measurements) {
@@ -1943,14 +1934,13 @@ fn upgrade_streamed_fit_to_mesh(
         return Some(build_mesh_summary(structure, &placement, interconnect, None));
     }
 
-    let active_rank_overheads = mesh_oh.per_rank_overheads(placement.active_devices.len());
     let pooled = pool_streamed_mesh_ranks(
         &bank,
         &model,
         &placement,
         &budget,
         structure,
-        &active_rank_overheads,
+        per_rank_overhead,
         total_stored,
         min_bank_floor.unwrap_or(0),
     )?;
@@ -2155,7 +2145,7 @@ fn assess_mesh_pooled_fit(
         let shardable_kv = kv_bytes.saturating_sub(head_kv);
         let mut tier_model = model.clone();
         tier_model.rank0_unsharded_kv_bytes = head_kv;
-        let resident_mesh_oh = execution
+        let resident_overhead = execution
             .resident()
             .and_then(|res| {
                 res.structure
@@ -2168,20 +2158,16 @@ fn assess_mesh_pooled_fit(
                     .ok()
                     .and_then(|res_charge| {
                         res_charge
-                            .mesh_rank_overhead(&structure.topology, &structure.selected.info)
+                            .device_overhead_bytes(&structure.topology, &structure.selected.info)
                             .ok()
                     })
             })
             .unwrap_or_else(|| {
                 charge
-                    .mesh_rank_overhead(&structure.topology, &structure.selected.info)
-                    .unwrap_or(magnitude_executor::MeshRankOverhead {
-                        rank0_auxiliary_weight_bytes: None,
-                        rank0_device_overhead_bytes: 0,
-                        peer_device_overhead_bytes: 0,
-                    })
+                    .device_overhead_bytes(&structure.topology, &structure.selected.info)
+                    .unwrap_or(0)
             });
-        let (min_bank_floor, banked_mesh_oh) = match execution.minimum_bank_floor_and_mesh_overhead(
+        let (min_bank_floor, banked_overhead) = match execution.minimum_bank_floor_and_overhead(
             u64::from(tier),
             &structure.topology,
             &structure.selected.info,
@@ -2193,25 +2179,11 @@ fn assess_mesh_pooled_fit(
                     b.floor_allocation_bytes(&structure.topology, &structure.selected.info)
                         .ok()
                 }),
-                resident_mesh_oh,
+                resident_overhead,
             ),
         };
-        if let Some(disjoint_aux) = resident_mesh_oh
-            .rank0_auxiliary_weight_bytes
-            .or(banked_mesh_oh.rank0_auxiliary_weight_bytes)
-        {
-            tier_model.rank0_auxiliary_weight_bytes = disjoint_aux;
-        }
-        let resident_overheads = crate::planning::device_overheads_for_mesh(
-            &structure.devices,
-            &budget,
-            resident_mesh_oh,
-        );
-        let banked_overheads = crate::planning::device_overheads_for_mesh(
-            &structure.devices,
-            &budget,
-            banked_mesh_oh,
-        );
+        let resident_overheads = vec![resident_overhead; structure.devices.len()];
+        let banked_overheads = vec![banked_overhead; structure.devices.len()];
         let input = crate::planning::build_placement_input(crate::planning::PlacementInputParams {
             selected: &structure.devices,
             budget: &budget,
@@ -2234,13 +2206,11 @@ fn assess_mesh_pooled_fit(
             let Some(bank) = primary_bank else {
                 continue;
             };
-            let active_banked_oh =
-                banked_mesh_oh.per_rank_overheads(placement.active_devices.len());
             let Some((fit, residency, summary)) = build_pooled_streamed_mesh_fit(
                 execution,
                 tier,
                 &charge,
-                &active_banked_oh,
+                banked_overhead,
                 min_bank_floor.unwrap_or(0),
                 total_weights,
                 bank,
@@ -2272,10 +2242,8 @@ fn assess_mesh_pooled_fit(
         if !stores_ok {
             continue;
         }
-        let active_resident_oh =
-            resident_mesh_oh.per_rank_overheads(placement.active_devices.len());
         let Some((domains, breakdown)) =
-            build_mesh_domains_and_breakdown(&placement, &active_resident_oh, &rank_domains)
+            build_mesh_domains_and_breakdown(&placement, resident_overhead, &rank_domains)
         else {
             continue;
         };
@@ -2327,7 +2295,7 @@ fn build_pooled_streamed_mesh_fit(
     execution: &PreparedExecutionAssessment,
     tier: u32,
     charge: &magnitude_executor::AssessmentMemoryCharge,
-    rank_overheads: &[u64],
+    per_rank_overhead: u64,
     min_rank_bank_bytes: u64,
     total_stored: u64,
     bank: &ExpertBankPlan,
@@ -2351,7 +2319,7 @@ fn build_pooled_streamed_mesh_fit(
         placement,
         budget,
         structure,
-        rank_overheads,
+        per_rank_overhead,
         total_stored,
         min_rank_bank_bytes,
     )?;
@@ -5021,12 +4989,9 @@ mod tests {
             .iter()
             .map(|&idx| (stores[idx], CAP))
             .collect();
-        let (domains, breakdown) = build_mesh_domains_and_breakdown(
-            &placement,
-            &vec![PER_RANK_OVERHEAD; placement.active_devices.len()],
-            &rank_domains,
-        )
-        .expect("mesh domains and breakdown must succeed");
+        let (domains, breakdown) =
+            build_mesh_domains_and_breakdown(&placement, PER_RANK_OVERHEAD, &rank_domains)
+                .expect("mesh domains and breakdown must succeed");
         assert_memory_evidence_invariant(&domains, &breakdown);
         assert_eq!(breakdown.overhead_bytes, 4 * PER_RANK_OVERHEAD);
         for d in &domains {
@@ -5086,12 +5051,9 @@ mod tests {
                 .iter()
                 .map(|&idx| (stores[idx], CAP))
                 .collect();
-            let (domains, breakdown) = build_mesh_domains_and_breakdown(
-                &placement,
-                &vec![ODD_OVERHEAD; placement.active_devices.len()],
-                &rank_domains,
-            )
-            .expect("dense placement domains/breakdown must succeed");
+            let (domains, breakdown) =
+                build_mesh_domains_and_breakdown(&placement, ODD_OVERHEAD, &rank_domains)
+                    .expect("dense placement domains/breakdown must succeed");
             assert_memory_evidence_invariant(&domains, &breakdown);
             assert_eq!(
                 breakdown.overhead_bytes,
@@ -5149,12 +5111,9 @@ mod tests {
                 .iter()
                 .map(|&idx| (stores[idx], CAP))
                 .collect();
-            let (domains, breakdown) = build_mesh_domains_and_breakdown(
-                &placement,
-                &vec![ODD_OVERHEAD; placement.active_devices.len()],
-                &rank_domains,
-            )
-            .expect("FullModelOverlap domains/breakdown must succeed");
+            let (domains, breakdown) =
+                build_mesh_domains_and_breakdown(&placement, ODD_OVERHEAD, &rank_domains)
+                    .expect("FullModelOverlap domains/breakdown must succeed");
             assert_memory_evidence_invariant(&domains, &breakdown);
             let expected_weights: u64 = placement
                 .device_weight_bytes
@@ -5204,12 +5163,9 @@ mod tests {
                 .iter()
                 .map(|&idx| (stores[idx], CAP))
                 .collect();
-            let (domains, breakdown) = build_mesh_domains_and_breakdown(
-                &placement,
-                &vec![ODD_OVERHEAD; placement.active_devices.len()],
-                &rank_domains,
-            )
-            .expect("heterogeneous domains/breakdown must succeed");
+            let (domains, breakdown) =
+                build_mesh_domains_and_breakdown(&placement, ODD_OVERHEAD, &rank_domains)
+                    .expect("heterogeneous domains/breakdown must succeed");
             assert_memory_evidence_invariant(&domains, &breakdown);
         }
 
@@ -5245,12 +5201,9 @@ mod tests {
                 .iter()
                 .map(|&idx| (stores[idx], CAP))
                 .collect();
-            let (domains, breakdown) = build_mesh_domains_and_breakdown(
-                &placement,
-                &vec![ODD_OVERHEAD; placement.active_devices.len()],
-                &rank_domains,
-            )
-            .expect("resident MoE domains/breakdown must succeed");
+            let (domains, breakdown) =
+                build_mesh_domains_and_breakdown(&placement, ODD_OVERHEAD, &rank_domains)
+                    .expect("resident MoE domains/breakdown must succeed");
             assert_memory_evidence_invariant(&domains, &breakdown);
         }
 
@@ -5292,12 +5245,9 @@ mod tests {
                 .iter()
                 .map(|&idx| (stores[idx], CAP))
                 .collect();
-            let (domains, breakdown) = build_mesh_domains_and_breakdown(
-                &placement,
-                &vec![ODD_OVERHEAD; placement.active_devices.len()],
-                &rank_domains,
-            )
-            .expect("streamed MoE domains/breakdown must succeed");
+            let (domains, breakdown) =
+                build_mesh_domains_and_breakdown(&placement, ODD_OVERHEAD, &rank_domains)
+                    .expect("streamed MoE domains/breakdown must succeed");
             assert_memory_evidence_invariant(&domains, &breakdown);
         }
     }
@@ -5333,22 +5283,14 @@ mod tests {
 
         // Duplicate store ID must be rejected.
         assert!(
-            build_mesh_domains_and_breakdown(
-                &placement,
-                &[1024, 1024],
-                &[(stores[0], CAP), (stores[0], CAP)],
-            )
-            .is_none(),
+            build_mesh_domains_and_breakdown(&placement, 1024, &[(stores[0], CAP), (stores[0], CAP)])
+                .is_none(),
             "duplicate StoreId must be rejected to enforce uniqueDomains"
         );
         // Over-capacity rank must be rejected.
         assert!(
-            build_mesh_domains_and_breakdown(
-                &placement,
-                &[CAP, CAP],
-                &[(stores[0], CAP), (stores[1], CAP)],
-            )
-            .is_none(),
+            build_mesh_domains_and_breakdown(&placement, CAP, &[(stores[0], CAP), (stores[1], CAP)])
+                .is_none(),
             "rank requiring more than capacity must be rejected"
         );
     }
@@ -6553,7 +6495,7 @@ mod tests {
             &prepared,
             tier,
             &charge,
-            &vec![per_rank_overhead; placement.active_devices.len()],
+            per_rank_overhead,
             min_bank_floor,
             total_stored,
             bank,
@@ -6691,57 +6633,5 @@ mod tests {
                 assert!((*after - 2.0 * *before).abs() < 1e-9);
             }
         }
-    }
-
-    /// O8-B4b regression: on discrete `2x 12 GiB` GPUs with BOTH a bound drafter
-    /// (`head`) and a vision projector (`vision`), multi-GPU placement must use
-    /// disjoint `PhasePeaks` on rank 0 (never summing `head_dev + vision_dev` on
-    /// top of `vision_transient_dev`) and target-only overhead on rank 1..P (never
-    /// charging rank 1 for rank 0's vision/drafter overhead).
-    #[test]
-    fn o8_b4b_discrete_multigpu_rank0_disjoint_head_vision_and_peer_target_only_overhead() {
-        const MIB: u64 = 1 << 20;
-        const GIB: u64 = 1 << 30;
-        let (_topo, stores) = multi_rtx3090_topology(2);
-
-        // Build a 2-GPU 12 GiB placement where rank 0 carries vision/drafter
-        // overhead (1444 MiB) while rank 1 carries only target-only overhead
-        // (512 MiB). Rank 1 has 10500 MiB weights + 768 MiB KV + 512 MiB target
-        // overhead = 11780 MiB <= 12288 MiB, whereas charging rank 0's 1444 MiB
-        // vision overhead onto rank 1 produces 12712 MiB > 12288 MiB and falsely
-        // rejects the 2-GPU fit!
-        let state_bytes = 1_536 * MIB;
-        let mut placement = magnitude_cost_model::solve_placement(
-            &magnitude_cost_model::PlacementInput::two_device(
-                [rtx3090_cap(12 * GIB), rtx3090_cap(12 * GIB)],
-                crate::planning::topology_link_curve(seismic::InterconnectKind::HostStaged, 2),
-                magnitude_cost_model::ModelGeometry::dense(
-                    2048, 8192, 4, 32, 32, 151_936, 0.5625, 256,
-                ),
-                state_bytes,
-                magnitude_cost_model::WorkloadPrior::default(),
-            ),
-        )
-        .unwrap();
-        let rank0_oh = 1_444 * MIB;
-        let peer_target_oh = 512 * MIB;
-        placement.active_devices = vec![0, 1];
-        placement.device_weight_bytes = vec![8 * GIB, 10_500 * MIB];
-        placement.device_overlap_bytes = vec![0, 0];
-        placement.device_kv_bytes = vec![768 * MIB, 768 * MIB];
-        let rank_domains = vec![(stores[0], 12 * GIB), (stores[1], 12 * GIB)];
-        assert!(peer_target_oh < rank0_oh);
-        let (domains, breakdown) = build_mesh_domains_and_breakdown(
-            &placement,
-            &[rank0_oh, peer_target_oh],
-            &rank_domains,
-        )
-        .expect("O8-B4b: rank 1 must not be rejected due to rank 0's vision/drafter overhead");
-        assert_memory_evidence_invariant(&domains, &breakdown);
-        assert_eq!(breakdown.overhead_bytes, rank0_oh + peer_target_oh);
-        assert_eq!(
-            domains[1].required_bytes,
-            10_500 * MIB + 768 * MIB + peer_target_oh
-        );
     }
 }

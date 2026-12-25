@@ -209,13 +209,6 @@ impl EngineWorker {
         }
     }
 
-    /// Prove retired a worker that reported a load failure (such as
-    /// `InsufficientMemory`) before sampling live memory or spawning a retry
-    /// worker, stopping it if it does not exit on its own.
-    pub(super) fn retire_failed(&self) -> std::io::Result<ExitStatus> {
-        self.retire_reported()
-    }
-
     /// Prove retired a worker that reported its outcome and is exiting on its own
     /// ([`reported_exit`]), stopping it only if it has not exited in time.
     fn retire_reported(&self) -> std::io::Result<ExitStatus> {

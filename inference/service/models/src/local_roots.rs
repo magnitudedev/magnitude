@@ -898,25 +898,21 @@ fn scan_folder_file(
         &model,
         &mut output.candidates,
     )?;
-    for dir in [folder]
+    let beside = folder_drafters(folder, cache, architectures)
         .into_iter()
-        .chain((model_root != folder).then_some(model_root))
-    {
-        for path in folder_drafters(dir, cache, architectures) {
-            if path == file {
-                continue;
-            }
-            push_group(
-                dir,
-                "folder",
-                ExternalOrigin::Folder,
-                &ModelGroup {
-                    paths: vec![path],
-                    projector: None,
-                },
-                &mut output.candidates,
-            )?;
-        }
+        .filter(|path| path != file)
+        .map(|path| ModelGroup {
+            paths: vec![path],
+            projector: None,
+        });
+    for group in beside {
+        push_group(
+            folder,
+            "folder",
+            ExternalOrigin::Folder,
+            &group,
+            &mut output.candidates,
+        )?;
     }
     Ok(())
 }

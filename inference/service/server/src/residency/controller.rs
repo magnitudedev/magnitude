@@ -338,33 +338,22 @@ impl ModelInstances {
             return Ok(hidden_serving_target(target, drafter_choice, context_choice));
         }
         let Some(assessments) = self.assessments.get() else {
-            let context_choice = self
-                .environment
-                .model_variants
-                .model_context_choice(&target.model_id);
-            return Ok(hidden_serving_target(target, drafter_choice, context_choice));
+            return Ok(target);
         };
         let mut changes = assessments.watch();
         let deadline = tokio::time::Instant::now() + ASSESSMENT_WAIT;
         loop {
-            let (current_target, current_drafter_choice) = self.target_for(model_id.clone())?;
             let expected_choice = self
                 .environment
                 .model_variants
-                .model_context_choice(&current_target.model_id);
-            let outcome = if assessments.is_revalidating(&current_target.model_id) {
-                ServedProfile::Assessing
-            } else {
-                let snapshot = assessments.snapshot().await?;
-                served_profile_for_bundle(
-                    &snapshot,
-                    &current_target.model_id,
-                    &current_target.configuration.profile,
-                    expected_choice,
-                    Some(&current_target.configuration.bundle),
-                )
-            };
-            match outcome {
+                .model_context_choice(&target.model_id);
+            let snapshot = assessments.snapshot().await?;
+            match served_profile(
+                &snapshot,
+                &target.model_id,
+                &target.configuration.profile,
+                expected_choice,
+            ) {
                 ServedProfile::Served(profile) => {
                     // Re-read the serving configuration after assessment settles so any
                     // automatic drafter shedding/restoration for `expected_choice` that landed
@@ -388,56 +377,8 @@ impl ModelInstances {
                         expected_choice,
                     ));
                 }
-                ServedProfile::FallbackOnly {
-                    refusal,
-                    has_projector,
-                    has_drafter,
-                } => {
-                    let (fresh_target, fresh_drafter_choice) = self.target_for(model_id.clone())?;
-                    if self
-                        .environment
-                        .model_variants
-                        .model_context_choice(&fresh_target.model_id)
-                        != expected_choice
-                    {
-                        continue;
-                    }
-                    let can_shed_drafter = has_drafter
-                        && fresh_drafter_choice == DrafterChoice::Auto
-                        && matches!(
-                            fresh_target.configuration.bundle,
-                            ServableModelBundle::SpeculativeDecoding { .. }
-                        );
-                    let can_shed_projector =
-                        has_projector || bundle_has_projector(&fresh_target.configuration.bundle);
-                    if !can_shed_drafter && !can_shed_projector {
-                        return Err(refusal);
-                    }
-                    let profile = match expected_choice {
-                        ContextChoice::Auto => fresh_target.configuration.profile.clone(),
-                        ContextChoice::Fixed { tokens } => ServingProfile {
-                            context_length: tokens
-                                .min(fresh_target.configuration.profile.context_length),
-                        },
-                    };
-                    return Ok(residency_target(
-                        fresh_target.model_id,
-                        ModelServingConfiguration {
-                            profile,
-                            ..fresh_target.configuration
-                        },
-                        fresh_drafter_choice,
-                        expected_choice,
-                    ));
-                }
                 ServedProfile::Refused(refusal) => return Err(refusal),
-                ServedProfile::Unassessed => {
-                    return Ok(hidden_serving_target(
-                        current_target,
-                        current_drafter_choice,
-                        expected_choice,
-                    ));
-                }
+                ServedProfile::Unassessed => return Ok(target),
                 ServedProfile::Assessing => {}
             }
             match tokio::time::timeout_at(deadline, changes.next()).await {
@@ -445,7 +386,7 @@ impl ModelInstances {
                 Ok(None) | Err(_) => {
                     return Err(InventoryError::NotReady(format!(
                         "{} is still being assessed for this computer",
-                        current_target.model_id
+                        target.model_id
                     )));
                 }
             }
@@ -862,15 +803,8 @@ pub(super) const ASSESSMENT_WAIT: std::time::Duration = std::time::Duration::fro
 
 /// What the assessment of `model_id` at `profile`, its ceiling, says it serves.
 pub(super) enum ServedProfile {
-    /// It fits at this context (either at/above the 32K floor or at a verified tight-fit context).
+    /// It fits at this context.
     Served(ServingProfile),
-    /// Static assessment returned `DoesNotFit`, but a bound projector or drafter was included so
-    /// live preview/fallback may still rescue the load by shedding `Auto` drafter or `mmproj`.
-    FallbackOnly {
-        refusal: InventoryError,
-        has_projector: bool,
-        has_drafter: bool,
-    },
     /// It fits at no context, or the engine cannot run it, with the engine's reasons.
     Refused(InventoryError),
     /// Its assessment is still to come.
@@ -879,38 +813,11 @@ pub(super) enum ServedProfile {
     Unassessed,
 }
 
-fn assessment_drafter_matches(
-    verdict: &magnitude_service_contracts::models::DrafterVerdict,
-    bundle: &ServableModelBundle,
-) -> bool {
-    use magnitude_service_contracts::models::DrafterVerdict;
-    match bundle {
-        ServableModelBundle::Standalone { .. } => matches!(verdict, DrafterVerdict::None),
-        ServableModelBundle::SpeculativeDecoding { method, .. } => match verdict {
-            DrafterVerdict::Bound {
-                method: assessed, ..
-            } => assessed == method,
-            DrafterVerdict::Rejected { .. } => true,
-            DrafterVerdict::None => false,
-        },
-    }
-}
-
 pub(super) fn served_profile(
     snapshot: &ModelAssessmentsSnapshot,
     model_id: &ModelId,
     profile: &ServingProfile,
     expected_choice: ContextChoice,
-) -> ServedProfile {
-    served_profile_for_bundle(snapshot, model_id, profile, expected_choice, None)
-}
-
-pub(super) fn served_profile_for_bundle(
-    snapshot: &ModelAssessmentsSnapshot,
-    model_id: &ModelId,
-    profile: &ServingProfile,
-    expected_choice: ContextChoice,
-    expected_bundle: Option<&ServableModelBundle>,
 ) -> ServedProfile {
     let entries = match &snapshot.models {
         ModelAssessmentDomainSnapshot::Available { entries, .. } => entries.as_slice(),
@@ -925,7 +832,6 @@ pub(super) fn served_profile_for_bundle(
         }
         _ => false,
     });
-    let mut stale_drafter = false;
     let assessed = entries
         .iter()
         .filter_map(|entry| match &entry.state {
@@ -941,85 +847,20 @@ pub(super) fn served_profile_for_bundle(
             ModelAssessment::Fits {
                 profile: assessed,
                 served,
-                drafter,
                 ..
-            } if assessed == profile => {
-                if let Some(bundle) = expected_bundle
-                    && !assessment_drafter_matches(drafter, bundle)
-                {
-                    stale_drafter = true;
-                    return None;
-                }
-                Some(ServedProfile::Served(served.clone()))
-            }
+            } if assessed == profile => Some(ServedProfile::Served(served.clone())),
             ModelAssessment::DoesNotFit {
                 profile: assessed,
                 shortfall,
                 deficit_bytes,
-                projector,
-                drafter,
-                tight_fit_context,
                 ..
-            } if assessed == profile => {
-                if let Some(bundle) = expected_bundle
-                    && !assessment_drafter_matches(drafter, bundle)
-                {
-                    stale_drafter = true;
-                    return None;
-                }
-                if expected_choice.is_auto()
-                    && let Some(tight) = tight_fit_context
-                {
-                    return Some(ServedProfile::Served(ServingProfile {
-                        context_length: tight.tokens,
-                    }));
-                }
-                let has_projector = matches!(
-                    projector,
-                    magnitude_service_contracts::models::ProjectorVerdict::Bound
-                );
-                let has_drafter = matches!(
-                    drafter,
-                    magnitude_service_contracts::models::DrafterVerdict::Bound { .. }
-                );
-                let message = match expected_choice {
-                    ContextChoice::Auto => format!(
-                        "{model_id} needs {} more memory than this computer can provide, even for a {} context",
-                        memory_size(*deficit_bytes),
-                        context_size(shortfall.context_length)
-                    ),
-                    ContextChoice::Fixed { .. } => {
-                        let base = format!(
-                            "{model_id} needs {} more memory than this computer can provide for a {} context",
-                            memory_size(*deficit_bytes),
-                            context_size(shortfall.context_length)
-                        );
-                        match (tight_fit_context, has_drafter) {
-                            (Some(tight), true) => format!(
-                                "{base} (fits at {} or try disabling the drafter)",
-                                context_size(tight.tokens)
-                            ),
-                            (Some(tight), false) => {
-                                format!("{base} (fits at {})", context_size(tight.tokens))
-                            }
-                            (None, true) => format!(
-                                "{base} — try reducing the context length or disabling the drafter"
-                            ),
-                            (None, false) => format!("{base} — try reducing the context length"),
-                        }
-                    }
-                };
-                let refusal = InventoryError::DoesNotFit(message);
-                if has_projector || has_drafter {
-                    Some(ServedProfile::FallbackOnly {
-                        refusal,
-                        has_projector,
-                        has_drafter,
-                    })
-                } else {
-                    Some(ServedProfile::Refused(refusal))
-                }
-            }
+            } if assessed == profile => Some(ServedProfile::Refused(InventoryError::DoesNotFit(
+                format!(
+                    "{model_id} needs {} more memory than this computer can provide, even for a {} context",
+                    memory_size(*deficit_bytes),
+                    context_size(shortfall.context_length)
+                ),
+            ))),
             ModelAssessment::Unsupported {
                 profile: assessed, reasons, detail,
             } if assessed.as_ref().is_none_or(|assessed| assessed == profile) => Some(ServedProfile::Refused(InventoryError::ModelUnsupported {
@@ -1028,14 +869,13 @@ pub(super) fn served_profile_for_bundle(
             })),
             _ => None,
         });
-    // Without a verdict for the profile (and expected context choice / drafter), the load waits
-    // while any of the model's assessments is still to come (none listed yet, one assessing, or
-    // one still carrying a stale context choice or drafter verdict while revalidating); once all
-    // have ended without one, it has none to wait for.
+    // Without a verdict for the profile (and expected context choice), the load waits while any of
+    // the model's assessments is still to come (none listed yet, one assessing, or one still
+    // carrying a stale context choice while revalidating); once all have ended without one, it
+    // has none to wait for.
     match assessed {
         Some(served) => served,
         None if stale_choice
-            || stale_drafter
             || entries.is_empty()
             || entries
                 .iter()
@@ -1123,18 +963,7 @@ fn residency_target(
         } else {
             servable_model_bundle_key_for_bundle(&configuration.bundle)
         };
-        // When context is Auto, exclude the resolved context length from the
-        // compatibility key so live headroom step-downs and background
-        // assessment refinishes reuse the ready instance instead of triggering
-        // a spurious Replacement reload. Explicit Fixed context keeps the
-        // exact context length in the key so user context changes still
-        // replace immediately.
-        let pinned_profile = if auto_context {
-            ServingProfile { context_length: 0 }
-        } else {
-            configuration.profile.clone()
-        };
-        let base = serving_configuration_fingerprint(&bundle_key, &pinned_profile);
+        let base = serving_configuration_fingerprint(&bundle_key, &configuration.profile);
         let drafter_tag = if auto_drafter { "da" } else { "de" };
         let context_tag = if auto_context { "ca" } else { "ce" };
         format!("{drafter_tag}:{context_tag}:{base}")
@@ -1147,59 +976,15 @@ fn residency_target(
     }
 }
 
-fn bundle_has_projector(bundle: &ServableModelBundle) -> bool {
-    let target = match bundle {
-        ServableModelBundle::Standalone { package }
-        | ServableModelBundle::SpeculativeDecoding { target: package, .. } => package,
-    };
-    target.files.iter().any(|file| {
-        file.role == magnitude_service_contracts::models::ModelFileRole::Projector
-    })
-}
-
-fn bundle_without_projector(bundle: &ServableModelBundle) -> ServableModelBundle {
-    let strip = |package: &magnitude_service_contracts::models::ModelPackage| {
-        let mut stripped = package.clone();
-        stripped.files.retain(|file| {
-            file.role != magnitude_service_contracts::models::ModelFileRole::Projector
-        });
-        stripped.relationships.retain(|rel| {
-            !matches!(
-                rel,
-                magnitude_service_contracts::models::ModelFileRelationship::ProjectorFor { .. }
-            )
-        });
-        stripped
-    };
-    match bundle {
-        ServableModelBundle::Standalone { package } => ServableModelBundle::Standalone {
-            package: strip(package),
-        },
-        ServableModelBundle::SpeculativeDecoding {
-            target,
-            draft_source,
-            method,
-        } => ServableModelBundle::SpeculativeDecoding {
-            target: strip(target),
-            draft_source: draft_source.clone(),
-            method: method.clone(),
-        },
-    }
-}
-
 /// Ordered fallback configurations when `initial` fails live preview/load with
-/// `InsufficientMemory`, matching static assessment's single-owner policy (#620):
+/// `InsufficientMemory`, matching static assessment's single-owner policy
+/// (`served_contexts` down to `SERVED_CONTEXT_FLOOR = 32K`) (#620):
 /// 1. Preserve the current bundle (including an `Auto` drafter like `DFlash2` for 2–3× decode
 ///    speedup) while stepping down `Auto` context rungs strictly below `initial` down to `32K`.
 /// 2. Only if `drafter_choice == DrafterChoice::Auto` and the current bundle is
-///    `SpeculativeDecoding`, shed the automatic drafter to `Standalone` across `>= 32K` rungs
-///    (or only the pinned rung for `Fixed`).
-/// 3. For `ContextChoice::Auto`, append tight-fit `< 32K` rungs (`24K -> 16K -> 12K -> 8K -> 4K`)
-///    after `>= 32K` tiers so `>= 32K` is always preferred whenever it fits.
-/// 4. Only if the initial bundle carried a vision projector (`mmproj`), append a text-only
-///    (`ProjectorSelection::Disabled`) rescue tail at the very end so a model whose `mmproj`
-///    alone pushes it over memory still loads for text inference.
-/// 5. Never degrade user-pinned `ContextChoice::Fixed` or shed user-pinned
+///    `SpeculativeDecoding`, shed the automatic drafter to `Standalone` across allowed context
+///    rungs (from `initial` down to `32K` for `Auto`, or only the pinned rung for `Fixed`).
+/// 3. Never degrade user-pinned `ContextChoice::Fixed` or shed user-pinned
 ///    `DrafterChoice::Reference`.
 fn live_fallback_configurations(
     initial: &ModelServingConfiguration,
@@ -1207,82 +992,40 @@ fn live_fallback_configurations(
     context_choice: ContextChoice,
 ) -> Vec<ModelServingConfiguration> {
     let initial_ctx = initial.profile.context_length;
-    let all_rungs = magnitude_engine::assessment::context_rungs(initial_ctx);
-    let floor_rungs = magnitude_engine::assessment::served_contexts(initial_ctx);
-    let tight_rungs: Vec<u32> = all_rungs
-        .iter()
-        .copied()
-        .filter(|&tokens| tokens < magnitude_engine::assessment::SERVED_CONTEXT_FLOOR)
-        .collect();
-    let shed_auto_drafter = *drafter_choice == DrafterChoice::Auto
-        && matches!(initial.bundle, ServableModelBundle::SpeculativeDecoding { .. });
-    let post_drafter_bundle = match &initial.bundle {
-        ServableModelBundle::SpeculativeDecoding { target, .. } if shed_auto_drafter => {
-            ServableModelBundle::Standalone {
-                package: target.clone(),
-            }
-        }
-        _ => initial.bundle.clone(),
-    };
-
     let mut candidates = Vec::new();
-    let mut push_rung = |bundle: &ServableModelBundle, tokens: u32| {
-        let candidate = ModelServingConfiguration {
-            bundle: bundle.clone(),
-            profile: ServingProfile {
-                context_length: tokens,
-            },
-        };
-        if candidate != *initial && !candidates.contains(&candidate) {
-            candidates.push(candidate);
-        }
-    };
-
-    // 1. Preserve current bundle across >= 32K tiers strictly below initial_ctx.
     if context_choice.is_auto() {
-        for &tokens in &floor_rungs {
+        for tokens in magnitude_engine::assessment::served_contexts(initial_ctx) {
             if tokens < initial_ctx {
-                push_rung(&initial.bundle, tokens);
+                candidates.push(ModelServingConfiguration {
+                    bundle: initial.bundle.clone(),
+                    profile: ServingProfile {
+                        context_length: tokens,
+                        ..initial.profile.clone()
+                    },
+                });
             }
         }
     }
-
-    // 2. Shed Auto drafter to Standalone across >= 32K tiers (or pinned Fixed context).
-    if shed_auto_drafter {
-        match context_choice {
-            ContextChoice::Auto => {
-                for &tokens in &floor_rungs {
-                    push_rung(&post_drafter_bundle, tokens);
-                }
-            }
-            ContextChoice::Fixed { tokens } => {
-                push_rung(&post_drafter_bundle, tokens);
-            }
+    if *drafter_choice == DrafterChoice::Auto
+        && let ServableModelBundle::SpeculativeDecoding { target, .. } = &initial.bundle
+    {
+        let standalone = ServableModelBundle::Standalone {
+            package: target.clone(),
+        };
+        let standalone_contexts: Vec<u32> = match context_choice {
+            ContextChoice::Auto => magnitude_engine::assessment::served_contexts(initial_ctx),
+            ContextChoice::Fixed { tokens } => vec![tokens],
+        };
+        for tokens in standalone_contexts {
+            candidates.push(ModelServingConfiguration {
+                bundle: standalone.clone(),
+                profile: ServingProfile {
+                    context_length: tokens,
+                    ..initial.profile.clone()
+                },
+            });
         }
     }
-
-    // 3. Tight-fit < 32K tiers (24K -> 16K -> 12K -> 8K -> 4K) for Auto context.
-    if context_choice.is_auto() {
-        for &tokens in &tight_rungs {
-            push_rung(&post_drafter_bundle, tokens);
-        }
-    }
-
-    // 4. Text-only (ProjectorSelection::Disabled) rescue tail when initial bundle has mmproj.
-    if bundle_has_projector(&initial.bundle) {
-        let text_only = bundle_without_projector(&post_drafter_bundle);
-        match context_choice {
-            ContextChoice::Auto => {
-                for &tokens in &all_rungs {
-                    push_rung(&text_only, tokens);
-                }
-            }
-            ContextChoice::Fixed { tokens } => {
-                push_rung(&text_only, tokens);
-            }
-        }
-    }
-
     candidates
 }
 
@@ -1294,48 +1037,21 @@ struct LivePreviewResolution {
     adapted: bool,
 }
 
-async fn preview_streamed_only(
-    catalog: &Arc<Devices>,
-    resolved: &Arc<ResolvedConfiguration>,
-) -> Result<LoadPreview, PreviewError> {
-    let catalog = Arc::clone(catalog);
-    let manifest = resolved
-        .manifest
-        .clone()
-        .with_plan_form(magnitude_executor::PlanForm::Streamed);
-    magnitude_service_utils::blocking::run(move || manifest.preview(&catalog)).await
-}
-
-enum InitialPreviewAttempt {
-    Ready(LoadPreview),
-    Fallback(PreviewError),
-}
-
 async fn preview_with_optional_streamed(
     catalog: &Arc<Devices>,
     resolved: &Arc<ResolvedConfiguration>,
     force_streamed: bool,
-) -> Result<InitialPreviewAttempt, PreviewError> {
-    let preview = match preview(catalog, resolved).await {
-        Ok(preview) => preview,
-        Err(error @ PreviewError::InsufficientMemory { .. }) => {
-            return Ok(InitialPreviewAttempt::Fallback(error));
-        }
-        Err(error) => return Err(error),
-    };
+) -> Result<LoadPreview, PreviewError> {
+    let preview = preview(catalog, resolved).await?;
     if force_streamed && preview.form == magnitude_executor::PlanForm::Whole {
-        return match preview_streamed_only(catalog, resolved).await {
-            Ok(streamed) => Ok(InitialPreviewAttempt::Ready(streamed)),
-            // Dense models cannot stream (`PlanError::Unstreamed` -> `PreviewError::Unsupported`):
-            // treat cleanly as "no streamed form available" so callers proceed down the fallback
-            // ladder instead of aborting recovery.
-            Err(error @ (PreviewError::InsufficientMemory { .. } | PreviewError::Unsupported(_))) => {
-                Ok(InitialPreviewAttempt::Fallback(error))
-            }
-            Err(error) => Err(error),
-        };
+        let catalog = Arc::clone(catalog);
+        let manifest = resolved
+            .manifest
+            .clone()
+            .with_plan_form(magnitude_executor::PlanForm::Streamed);
+        return magnitude_service_utils::blocking::run(move || manifest.preview(&catalog)).await;
     }
-    Ok(InitialPreviewAttempt::Ready(preview))
+    Ok(preview)
 }
 
 /// Search `live_fallback_configurations(initial_configuration, drafter_choice, context_choice)`
@@ -1364,13 +1080,10 @@ async fn first_live_fallback(
                         ServableModelBundle::Standalone { .. }
                     )
                 );
-                let projector_shed = bundle_has_projector(&initial_configuration.bundle)
-                    && !bundle_has_projector(&candidate.bundle);
                 tracing::info!(
                     from_context = initial_configuration.profile.context_length,
                     to_context = candidate.profile.context_length,
                     drafter_shed,
-                    projector_shed,
                     required_bytes = preview.required_bytes,
                     form = ?preview.form,
                     "adapted Auto serving target to fit live memory headroom"
@@ -1408,9 +1121,9 @@ async fn resolve_live_preview(
             force_streamed_initial,
         )
     })
-    .await?;
+    .await;
     let first_error = match first_attempt {
-        InitialPreviewAttempt::Ready(preview) => {
+        Ok(preview) => {
             return Ok(LivePreviewResolution {
                 configuration: initial_configuration.clone(),
                 resolved: initial_resolved,
@@ -1418,7 +1131,8 @@ async fn resolve_live_preview(
                 adapted: force_streamed_initial,
             });
         }
-        InitialPreviewAttempt::Fallback(error) => error,
+        Err(error @ PreviewError::InsufficientMemory { .. }) => error,
+        Err(error) => return Err(error),
     };
 
     if let Some(fallback) = first_live_fallback(
@@ -1921,7 +1635,6 @@ async fn release_worker_process(
 }
 
 struct RefreshedAutoTarget {
-    root_configuration: ModelServingConfiguration,
     target: ResolvedResidencyTarget,
     resolved: Arc<HeldConfiguration>,
     preview: LoadPreview,
@@ -2127,9 +1840,7 @@ impl EngineResidency {
     fn refresh_auto_target_if_measured<'a>(
         &'a self,
         model_id: &'a ModelId,
-        root_configuration: &'a ModelServingConfiguration,
         current_configuration: &'a ModelServingConfiguration,
-        initial_live_shed_drafter: bool,
     ) -> BoxFuture<'a, RefreshAutoResult> {
         Box::pin(async move {
         let (Some(assessor), Some(settler)) =
@@ -2196,14 +1907,8 @@ impl EngineResidency {
             return Ok(None);
         };
 
-        let fresh_key = servable_model_bundle_key_for_bundle(&fresh_config.bundle);
-        if fresh_key == servable_model_bundle_key_for_bundle(&root_configuration.bundle)
-            || fresh_key == servable_model_bundle_key_for_bundle(&current_configuration.bundle)
-            || (initial_live_shed_drafter
-                && matches!(
-                    fresh_config.bundle,
-                    ServableModelBundle::SpeculativeDecoding { .. }
-                ))
+        if servable_model_bundle_key_for_bundle(&fresh_config.bundle)
+            == servable_model_bundle_key_for_bundle(&current_configuration.bundle)
         {
             if caches_populated {
                 assessor.release_caches();
@@ -2296,7 +2001,6 @@ impl EngineResidency {
             stable_auto_key: static_updated_target.stable_auto_key,
         };
         Ok(Some(Box::new(RefreshedAutoTarget {
-            root_configuration: updated_config,
             target: updated_target,
             resolved: live.resolved,
             preview: live.preview,
@@ -2407,15 +2111,6 @@ impl EngineResidency {
                                 },
                             );
                         }
-                        let initial_live_shed_drafter = initial_live.adapted
-                            && matches!(
-                                ladder_root.bundle,
-                                ServableModelBundle::SpeculativeDecoding { .. }
-                            )
-                            && matches!(
-                                initial_live.configuration.bundle,
-                                ServableModelBundle::Standalone { .. }
-                            );
                         let (
                             mut effective_configuration,
                             mut effective_resolved,
@@ -2424,15 +2119,12 @@ impl EngineResidency {
                             match driver
                                 .refresh_auto_target_if_measured(
                                     &model_id,
-                                    &ladder_root,
                                     &initial_live.configuration,
-                                    initial_live_shed_drafter,
                                 )
                                 .await
                             {
                                 Ok(Some(refreshed)) => {
                                     let RefreshedAutoTarget {
-                                        root_configuration: refreshed_root,
                                         target: updated_target,
                                         resolved: fresh_resolved,
                                         preview: fresh_preview,
@@ -2442,7 +2134,7 @@ impl EngineResidency {
                                         "refreshed automatic drafter target after standing measurements settled"
                                     );
                                     active_stable_auto_key = updated_target.stable_auto_key.clone();
-                                    ladder_root = refreshed_root;
+                                    ladder_root = updated_target.configuration.clone();
                                     driver.client.notifier().send(
                                         ResidencyNotification::LoadConfigurationUpdated {
                                             instance_id: load_instance.clone(),
@@ -2486,9 +2178,7 @@ impl EngineResidency {
                         // stepping down Auto context rungs keeping Auto drafter, and shedding
                         // Auto drafter to Standalone only after 32K) until a candidate loads or
                         // the finite ladder is exhausted (#620).
-                        const MAX_MID_LOAD_MEMORY_RETRIES: usize = 4;
                         let mut min_fallback_idx: usize = 0;
-                        let mut mid_load_retries: usize = 0;
                         let mut active_sequence = sequence;
                         let (worker, connection) = loop {
                             let attempt = driver
@@ -2508,72 +2198,45 @@ impl EngineResidency {
                                     failed_worker,
                                     retry_sequence,
                                 )) => {
-                                    // Prove the failed worker has exited and released its GPU/RAM
-                                    // allocations before sampling live memory or spawning a retry
-                                    // worker; dropping the local Arc alone is insufficient because
-                                    // `LoadingResidency` also retains a handle until completion.
-                                    if let Some(worker) = failed_worker {
-                                        let _ = magnitude_service_utils::blocking::run(move || {
-                                            worker.retire_failed()
-                                        })
-                                        .await;
-                                    }
-                                    mid_load_retries += 1;
-                                    if mid_load_retries > MAX_MID_LOAD_MEMORY_RETRIES {
-                                        tracing::warn!(
-                                            retries = MAX_MID_LOAD_MEMORY_RETRIES,
-                                            "mid-load insufficient memory retries exhausted; failing cleanly"
-                                        );
-                                        return Err(PricedFailure::Load(
-                                            error,
-                                            None,
-                                            retry_sequence,
-                                        ));
-                                    }
+                                    // Drop the failed worker handle before sampling live memory so
+                                    // the OS finishes reclaiming its pages.
+                                    drop(failed_worker);
                                     let was_whole = effective_preview.form
                                         == magnitude_executor::PlanForm::Whole;
-                                    let streamed_retry = if was_whole {
-                                        seismic::reset_host_sample_history();
-                                        preview_streamed_only(
-                                            &driver.environment.catalog,
-                                            &effective_resolved.configuration,
+                                    let next_target = if was_whole {
+                                        resolve_live_preview(
+                                            &driver.environment,
+                                            &effective_configuration,
+                                            Arc::clone(&effective_resolved),
+                                            &drafter_choice,
+                                            context_choice,
+                                            None,
+                                            true,
                                         )
                                         .await
                                         .ok()
-                                        .map(|streamed_preview| LivePreviewResolution {
-                                            configuration: effective_configuration.clone(),
-                                            resolved: Arc::clone(&effective_resolved),
-                                            preview: streamed_preview,
-                                            adapted: true,
-                                        })
                                     } else {
-                                        None
-                                    };
-                                    let next_target = match streamed_retry {
-                                        Some(streamed) => Some(streamed),
-                                        None => {
-                                            let ladder = live_fallback_configurations(
-                                                &ladder_root,
-                                                &drafter_choice,
-                                                context_choice,
-                                            );
-                                            if let Some(pos) = ladder
-                                                .iter()
-                                                .position(|c| *c == effective_configuration)
-                                            {
-                                                min_fallback_idx = min_fallback_idx.max(pos + 1);
-                                            }
-                                            first_live_fallback(
-                                                &driver.environment,
-                                                &ladder_root,
-                                                &drafter_choice,
-                                                context_choice,
-                                                min_fallback_idx,
-                                            )
-                                            .await
-                                            .ok()
-                                            .flatten()
+                                        let ladder = live_fallback_configurations(
+                                            &ladder_root,
+                                            &drafter_choice,
+                                            context_choice,
+                                        );
+                                        if let Some(pos) = ladder
+                                            .iter()
+                                            .position(|c| *c == effective_configuration)
+                                        {
+                                            min_fallback_idx = min_fallback_idx.max(pos + 1);
                                         }
+                                        first_live_fallback(
+                                            &driver.environment,
+                                            &ladder_root,
+                                            &drafter_choice,
+                                            context_choice,
+                                            min_fallback_idx,
+                                        )
+                                        .await
+                                        .ok()
+                                        .flatten()
                                     };
                                     match next_target {
                                         Some(recovered)
@@ -4237,31 +3900,17 @@ mod tests {
         assert_ne!(auto_plain.stable_auto_key, auto_drafter_fixed_ctx.stable_auto_key);
         assert!(!auto_drafted.matches(&auto_drafter_fixed_ctx));
 
-        // Under Auto context, a resolved context shift (32K -> 64K) keeps matching the ready
-        // instance (preventing spurious Replacement reloads when background assessment refinishes
-        // or live headroom shifts), whereas under Fixed context a context change invalidates
-        // `stable_auto_key` immediately. Target package changes always invalidate it.
+        // Static context profile change or target package change invalidates stable_auto_key.
         let auto_64k = residency_target(
-            id.clone(),
-            ModelServingConfiguration {
-                profile: profile_64k.clone(),
-                ..standalone.clone()
-            },
-            DrafterChoice::Auto,
-            ContextChoice::Auto,
-        );
-        assert!(auto_plain.matches(&auto_64k));
-
-        let auto_drafter_fixed_64k = residency_target(
             id.clone(),
             ModelServingConfiguration {
                 profile: profile_64k,
                 ..standalone
             },
             DrafterChoice::Auto,
-            ContextChoice::Fixed { tokens: 65_536 },
+            ContextChoice::Auto,
         );
-        assert!(!auto_drafter_fixed_ctx.matches(&auto_drafter_fixed_64k));
+        assert!(!auto_plain.matches(&auto_64k));
 
         let auto_v2 = residency_target(
             id,
@@ -4273,122 +3922,6 @@ mod tests {
             ContextChoice::Auto,
         );
         assert!(!auto_plain.matches(&auto_v2));
-    }
-
-    #[test]
-    fn of11_served_profile_waits_on_stale_drafter_verdict() {
-        use magnitude_service_contracts::models::{
-            DrafterVerdict, SpeculativeDraftSource, SpeculativeMethod,
-        };
-        let id = model_id(MODEL);
-        let standalone = ServableModelBundle::Standalone {
-            package: test_package("target-v1"),
-        };
-        let mtp = ServableModelBundle::SpeculativeDecoding {
-            target: test_package("target-v1"),
-            draft_source: SpeculativeDraftSource::Embedded,
-            method: SpeculativeMethod::Mtp,
-        };
-        let dflash = ServableModelBundle::SpeculativeDecoding {
-            target: test_package("target-v1"),
-            draft_source: SpeculativeDraftSource::Separate {
-                draft: test_package("draft-v1"),
-            },
-            method: SpeculativeMethod::DFlash2,
-        };
-        let snapshot_with_drafter = |drafter: DrafterVerdict, served_ctx: u32| {
-            let mut assessment = fits(CEILING.context_length, served_ctx);
-            assessment["drafter"] = serde_json::to_value(drafter).expect("serialize drafter");
-            snapshot(MODEL, assessment)
-        };
-        // Stale Standalone verdict (DrafterVerdict::None) must NOT be accepted for MTP bundle.
-        let stale_none = snapshot_with_drafter(DrafterVerdict::None, 65_536);
-        assert!(matches!(
-            served_profile_for_bundle(&stale_none, &id, &CEILING, ContextChoice::Auto, Some(&mtp)),
-            ServedProfile::Assessing
-        ));
-        // Stale DFlash2 verdict must NOT be accepted for MTP or Standalone bundles.
-        let stale_dflash = snapshot_with_drafter(
-            DrafterVerdict::Bound {
-                method: SpeculativeMethod::DFlash2,
-                memory_bytes: 1_000_000,
-            },
-            131_072,
-        );
-        assert!(matches!(
-            served_profile_for_bundle(&stale_dflash, &id, &CEILING, ContextChoice::Auto, Some(&mtp)),
-            ServedProfile::Assessing
-        ));
-        assert!(matches!(
-            served_profile_for_bundle(
-                &stale_dflash,
-                &id,
-                &CEILING,
-                ContextChoice::Auto,
-                Some(&standalone)
-            ),
-            ServedProfile::Assessing
-        ));
-        // Matching MTP verdict is accepted immediately.
-        let fresh_mtp = snapshot_with_drafter(
-            DrafterVerdict::Bound {
-                method: SpeculativeMethod::Mtp,
-                memory_bytes: 1_000_000,
-            },
-            65_536,
-        );
-        assert!(matches!(
-            served_profile_for_bundle(&fresh_mtp, &id, &CEILING, ContextChoice::Auto, Some(&mtp)),
-            ServedProfile::Served(ServingProfile {
-                context_length: 65_536
-            })
-        ));
-        // Matching DFlash2 verdict is accepted for DFlash2 bundle.
-        assert!(matches!(
-            served_profile_for_bundle(
-                &stale_dflash,
-                &id,
-                &CEILING,
-                ContextChoice::Auto,
-                Some(&dflash)
-            ),
-            ServedProfile::Served(ServingProfile {
-                context_length: 131_072
-            })
-        ));
-    }
-
-    #[test]
-    fn of11_auto_context_change_must_not_trigger_replacement() {
-        let id = model_id(MODEL);
-        let target = test_package("target-v1");
-        let draft = test_package("draft-v1");
-        let cfg_192k = ModelServingConfiguration {
-            bundle: ServableModelBundle::SpeculativeDecoding {
-                target: target.clone(),
-                draft_source: magnitude_service_contracts::models::SpeculativeDraftSource::Separate {
-                    draft: draft.clone(),
-                },
-                method: magnitude_service_contracts::models::SpeculativeMethod::DFlash2,
-            },
-            profile: ServingProfile { context_length: 196_608 },
-        };
-        let cfg_128k = ModelServingConfiguration {
-            profile: ServingProfile { context_length: 131_072 },
-            ..cfg_192k.clone()
-        };
-        let explicit_ref = DrafterChoice::Reference {
-            reference: magnitude_service_contracts::models::DrafterReference::Embedded,
-        };
-        // Both targets have ContextChoice::Auto and identical user-pinned drafter:
-        // a background refinish/revalidation changing Auto served context from 192K to 128K
-        // must NOT cause ready.matches(incoming) == false (spurious Replacement reload).
-        let loaded = residency_target(id.clone(), cfg_192k, explicit_ref.clone(), ContextChoice::Auto);
-        let incoming = residency_target(id, cfg_128k, explicit_ref, ContextChoice::Auto);
-        assert!(
-            loaded.matches(&incoming),
-            "O2 BUG-3: Auto context change (192K -> 128K) must keep matching ready instance without Replacement"
-        );
     }
 
     #[test]
@@ -4438,11 +3971,8 @@ mod tests {
         );
         assert_eq!(
             standalone_part,
-            vec![
-                262_144, 196_608, 131_072, 98_304, 65_536, 49_152, 32_768, 24_576, 16_384,
-                12_288, 8_192, 4_096,
-            ],
-            "only after 32K+DFlash2 fails may Auto DFlash2 be shed to Standalone, followed by tight-fit < 32K rungs"
+            vec![262_144, 196_608, 131_072, 98_304, 65_536, 49_152, 32_768],
+            "only after 32K+DFlash2 fails may Auto DFlash2 be shed to Standalone"
         );
 
         // 2. (Pinned drafter, Auto context): step down Auto context, NEVER shed pinned drafter.
@@ -4462,10 +3992,7 @@ mod tests {
                 .iter()
                 .map(|c| c.profile.context_length)
                 .collect::<Vec<_>>(),
-            vec![
-                196_608, 131_072, 98_304, 65_536, 49_152, 32_768, 24_576, 16_384, 12_288, 8_192,
-                4_096,
-            ]
+            vec![196_608, 131_072, 98_304, 65_536, 49_152, 32_768]
         );
 
         // 3. (Auto drafter, Fixed context): NEVER drop Fixed context; only shed Auto drafter at
@@ -4626,329 +4153,5 @@ mod tests {
 
         let named_empty = format_model_not_found(Some("local-model"), None, &[], false);
         assert!(named_empty.contains("Model 'local-model' not found: no models are loaded or available for inference."));
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn of8_b2_dense_force_streamed_unsupported_falls_back_along_ladder() {
-        use magnitude_service_contracts::models::{
-            LocalModelsConfiguration, ModelRoot, ModelRootKind,
-        };
-        use magnitude_service_models::{
-            InventoryConfig, ManagedModelStore, ModelDomainResolver, RecommendableModelCatalog,
-        };
-
-        let temp = tempfile::tempdir().expect("tempdir");
-        let models_folder = temp.path().join("user-models");
-        std::fs::create_dir_all(&models_folder).expect("create user-models");
-
-        // Write a tiny valid dense Llama GGUF (supports Whole, unstreamable -> PlanError::Unstreamed).
-        let model_path = models_folder.join("dense-llama-Q8_0.gguf");
-        crate::assessment::candidates::hub_tests::write_test_dense_llama(&model_path);
-
-        let mut config = InventoryConfig::with_roots(
-            temp.path().join("store"),
-            temp.path().join("cache"),
-        )
-        .expect("inventory config");
-        config.local_models = LocalModelsConfiguration {
-            roots: vec![ModelRoot {
-                kind: ModelRootKind::Folder,
-                path: models_folder,
-                enabled: true,
-            }],
-            ..LocalModelsConfiguration::default()
-        };
-        let store = Arc::new(
-            ManagedModelStore::open(
-                config,
-                Arc::new(|_| Ok::<u64, std::convert::Infallible>(u64::MAX)),
-            )
-            .await
-            .expect("open store"),
-        );
-        store.ensure_model_inventory().await.expect("scan inventory");
-        let catalog = RecommendableModelCatalog {
-            models: Vec::new(),
-            diagnostics: Vec::new(),
-        };
-        let resolver = ModelDomainResolver::new(Arc::clone(&store), catalog);
-        let local = resolver.local_models_snapshot().expect("local snapshot");
-        let model_id = local.models[0].model_id.clone();
-        let mut initial_config = resolver
-            .serving_configuration(&model_id)
-            .expect("serving config");
-        initial_config.profile.context_length = 65_536;
-
-        let kernels_dir = temp.path().join("kernels");
-        let configurations = Arc::new(ResolvedConfigurations::new(
-            Arc::clone(&store),
-            kernels_dir.clone(),
-            magnitude_executor::platform::ReleaseRate::of_machine(None),
-            crate::assessment::environment::ServingDevice::of(seismic::ExecutorSelector::HostCpu),
-            Default::default(),
-        ));
-        let initial_resolved = Arc::new(
-            configurations
-                .resolve(&initial_config)
-                .await
-                .expect("resolve dense model"),
-        );
-        let catalog_devices = Arc::new(Devices::discover(&[]).expect("discover devices"));
-        let structure = magnitude_engine::assessment::AssessmentStructure::discover(
-            &catalog_devices,
-            magnitude_executor::platform::DeviceRequest::Backend(seismic::BackendName::Cpu),
-            None,
-            magnitude_executor::platform::ReleaseRate::of_machine(None),
-            crate::assessment::environment::serving_policy(),
-            magnitude_engine::options::standard_service_limits(),
-        )
-        .expect("cpu structure");
-        // Seed deterministic CPU executor costs so `manifest.preview(&catalog)` prices the plan
-        // (reaching `PlanForm::Whole` -> `force_streamed` -> `PlanError::Unstreamed`).
-        {
-            use magnitude_executor::assessment::{ExecutorCosts, StoredCosts};
-            use seismic::measure::{Record, RecordStore, Timing};
-            let records = magnitude_executor::KernelCache::measurement_records(&kernels_dir);
-            let cpu_exec = &structure.selected.info;
-            while let StoredCosts::Missing(key) = ExecutorCosts::stored(
-                &catalog_devices.topology(),
-                cpu_exec,
-                &records,
-            )
-            .expect("stored costs")
-            {
-                RecordStore::store(
-                    &records,
-                    &key,
-                    &Record::Measured(Timing {
-                        median: 1e-3,
-                        interval: None,
-                        samples: 1,
-                    }),
-                )
-                .expect("store fixed cost");
-            }
-        }
-        let setup = magnitude_engine::assessment::AssessmentSetup {
-            structure: Arc::new(structure),
-            measurements: magnitude_engine::assessment::Measurements::Pending(
-                magnitude_executor::assessment::PendingPrices::standing(
-                    magnitude_executor::assessment::PointRequest::Costs(
-                        magnitude_executor::assessment::CostWalk::Required,
-                    ),
-                ),
-            ),
-        };
-        let (_tx, measurement) = tokio::sync::watch::channel(MeasurementStatus::stored(setup));
-        let environment = ResidencyEnvironment {
-            models: store,
-            model_variants: resolver,
-            configurations,
-            assessor: None,
-            catalog: catalog_devices,
-            idle_timeout: Arc::new(std::sync::RwLock::new(None)),
-            launcher: WorkerLauncher::current().expect("worker launcher"),
-            device: DeviceLock::default(),
-            measurement,
-            instance_id_namespace: "of8-test".to_owned(),
-        };
-
-        // Dense 8B model cannot run `PlanForm::Streamed` (`PlanError::Unstreamed` ->
-        // `PreviewError::Unsupported`). `resolve_live_preview(..., force_streamed_initial=true)`
-        // must treat `Unsupported` cleanly as "unstreamable" and step down the fallback ladder
-        // instead of aborting with `Err(PreviewError::Unsupported)`.
-        let live = resolve_live_preview(
-            &environment,
-            &initial_config,
-            initial_resolved,
-            &DrafterChoice::Auto,
-            ContextChoice::Auto,
-            None,
-            true,
-        )
-        .await
-        .expect("dense model force_streamed must fall through to fallback ladder instead of aborting with Unsupported");
-        assert!(live.adapted);
-        assert!(
-            live.configuration.profile.context_length < 65_536,
-            "expected context step-down below 65536, got {}",
-            live.configuration.profile.context_length
-        );
-    }
-
-    #[test]
-    fn of8_b7_live_fallback_includes_below_32k_and_text_only_projector_rescue() {
-        use magnitude_service_contracts::models::{ModelFile, ModelFileId, ModelFileRole};
-
-        let mut vlm_pkg = test_package("vlm-target");
-        vlm_pkg.files = vec![
-            ModelFile {
-                id: ModelFileId("weights".to_owned()),
-                path: std::path::PathBuf::from("model.gguf"),
-                role: ModelFileRole::Weights,
-                size_bytes: 4_000_000_000,
-                tensor_storage_bytes: Some(4_000_000_000),
-                sha256: "a".repeat(64),
-            },
-            ModelFile {
-                id: ModelFileId("projector".to_owned()),
-                path: std::path::PathBuf::from("mmproj-BF16.gguf"),
-                role: ModelFileRole::Projector,
-                size_bytes: 1_000_000_000,
-                tensor_storage_bytes: Some(1_000_000_000),
-                sha256: "b".repeat(64),
-            },
-        ];
-        let vlm_64k = ModelServingConfiguration {
-            bundle: ServableModelBundle::Standalone { package: vlm_pkg },
-            profile: ServingProfile {
-                context_length: 65_536,
-            },
-        };
-        let fallbacks = live_fallback_configurations(
-            &vlm_64k,
-            &DrafterChoice::Auto,
-            ContextChoice::Auto,
-        );
-        let has_projector = |config: &ModelServingConfiguration| match &config.bundle {
-            ServableModelBundle::Standalone { package }
-            | ServableModelBundle::SpeculativeDecoding { target: package, .. } => package
-                .files
-                .iter()
-                .any(|file| file.role == ModelFileRole::Projector),
-        };
-        let with_proj_ctxs: Vec<u32> = fallbacks
-            .iter()
-            .take_while(|c| has_projector(c))
-            .map(|c| c.profile.context_length)
-            .collect();
-        let text_only_ctxs: Vec<u32> = fallbacks
-            .iter()
-            .skip(with_proj_ctxs.len())
-            .map(|c| {
-                assert!(
-                    !has_projector(c),
-                    "text-only rescue tail must come strictly after with-projector rungs"
-                );
-                c.profile.context_length
-            })
-            .collect();
-
-        assert_eq!(
-            with_proj_ctxs,
-            vec![49_152, 32_768, 24_576, 16_384, 12_288, 8_192, 4_096],
-            "must try >= 32K tiers first, then tight-fit < 32K rungs before dropping projector"
-        );
-        assert_eq!(
-            text_only_ctxs,
-            vec![65_536, 49_152, 32_768, 24_576, 16_384, 12_288, 8_192, 4_096],
-            "must append text-only (ProjectorSelection::Disabled) rescue tail when initial bundle has projector"
-        );
-    }
-
-    #[test]
-    fn of8_b7_served_profile_admits_tight_fit_and_projector_or_drafter_fallback() {
-        // 1. DoesNotFit with verified tightFitContext (< 32K) under Auto must NOT hard-refuse.
-        let tight_fit_snapshot = snapshot(
-            MODEL,
-            serde_json::json!({
-                "_tag": "DoesNotFit",
-                "profile": { "contextLength": 262_144 },
-                "shortfall": { "contextLength": 32_768 },
-                "assessmentId": "assessment",
-                "memory": [],
-                "limitingResource": "gpu",
-                "deficitBytes": 500_000_000,
-                "projector": { "_tag": "None" },
-                "drafter": { "_tag": "None" },
-                "tightFitContext": { "tokens": 16_384 }
-            }),
-        );
-        match served_profile(
-            &tight_fit_snapshot,
-            &model_id(MODEL),
-            &CEILING,
-            ContextChoice::Auto,
-        ) {
-            ServedProfile::Served(profile) => assert_eq!(profile.context_length, 16_384),
-            other => panic!(
-                "DoesNotFit with tightFitContext(16K) under Auto must serve 16K instead of hard-refusing, got {:?}",
-                std::mem::discriminant(&other)
-            ),
-        }
-
-        // 2. DoesNotFit without tightFitContext but with a Bound projector must NOT hard-refuse
-        //    before live fallback gets a chance to rescue text-only.
-        let projector_snapshot = snapshot(
-            MODEL,
-            serde_json::json!({
-                "_tag": "DoesNotFit",
-                "profile": { "contextLength": 262_144 },
-                "shortfall": { "contextLength": 32_768 },
-                "assessmentId": "assessment",
-                "memory": [],
-                "limitingResource": "gpu",
-                "deficitBytes": 500_000_000,
-                "projector": { "_tag": "Bound" },
-                "drafter": { "_tag": "None" }
-            }),
-        );
-        assert!(
-            !matches!(
-                served_profile(
-                    &projector_snapshot,
-                    &model_id(MODEL),
-                    &CEILING,
-                    ContextChoice::Auto,
-                ),
-                ServedProfile::Refused(_)
-            ),
-            "DoesNotFit with Bound projector must proceed to live fallback instead of premature hard-refusal"
-        );
-
-        // 3. BUG-O4-1: Fixed-context DoesNotFit (e.g. user pinned 1024K) must NOT claim
-        //    "even for a 1024K context" as if 1024K were a minimum floor; it must suggest
-        //    reducing context (and cite tightFitContext when present).
-        let fixed_1m = ContextChoice::Fixed { tokens: 1_048_576 };
-        let fixed_snapshot = snapshot_in(
-            MODEL,
-            serde_json::json!({
-                "_tag": "Assessed",
-                "contextChoice": { "_tag": "Fixed", "tokens": 1_048_576 },
-                "capabilities": {
-                    "vision": false, "tools": true, "structuredOutput": true,
-                    "reasoning": { "supported": false, "efforts": [] },
-                },
-                "templateFingerprint": "template",
-                "profiles": [{
-                    "_tag": "DoesNotFit",
-                    "profile": { "contextLength": 1_048_576 },
-                    "shortfall": { "contextLength": 1_048_576 },
-                    "assessmentId": "assessment",
-                    "memory": [],
-                    "limitingResource": "gpu",
-                    "deficitBytes": 858_680_000,
-                    "projector": { "_tag": "None" },
-                    "drafter": { "_tag": "None" },
-                    "tightFitContext": { "tokens": 524_288 }
-                }],
-            }),
-        );
-        let ServedProfile::Refused(InventoryError::DoesNotFit(fixed_msg)) = served_profile(
-            &fixed_snapshot,
-            &model_id(MODEL),
-            &ServingProfile { context_length: 1_048_576 },
-            fixed_1m,
-        ) else {
-            panic!("fixed 1M DoesNotFit with no sheddable drafter/projector must still refuse");
-        };
-        assert!(
-            !fixed_msg.contains("even for a 1024K context"),
-            "fixed-context refusal must not say 'even for a 1024K context': {fixed_msg}"
-        );
-        assert!(
-            fixed_msg.contains("512K"),
-            "fixed-context refusal should hint the fitting 512K tightFitContext: {fixed_msg}"
-        );
     }
 }

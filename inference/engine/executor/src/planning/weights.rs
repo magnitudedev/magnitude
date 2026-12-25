@@ -2961,32 +2961,6 @@ impl ModelLoadPlan {
             .ok_or_else(overflow)
     }
 
-    /// Device-store weight bytes of target + optional drafter head alone
-    /// (excluding mutually-exclusive vision weights, which never coexist with
-    /// decode steady state). Used as a strict O(1) lower bound before walking
-    /// whole-model memory relaxation ladders.
-    pub(crate) fn target_and_head_device_weight_bytes(
-        &self,
-        split_host: bool,
-    ) -> Result<u64, String> {
-        let overflow = || "resident target+head device weight byte count overflow".to_owned();
-        let [target, head, _vision] = self.weight_demands()?;
-        [target, head]
-            .into_iter()
-            .try_fold(0u64, |acc, demand| {
-                let bytes = if split_host {
-                    demand.device
-                } else {
-                    demand
-                        .device
-                        .checked_add(demand.upload)?
-                        .checked_add(demand.shared)?
-                };
-                acc.checked_add(bytes)
-            })
-            .ok_or_else(overflow)
-    }
-
     /// The model's weights as its files store them, by where the load holds
     /// them as it runs ([`WeightPlacement`]).
     pub fn weight_placement(&self) -> Result<WeightPlacement, String> {
@@ -3750,16 +3724,17 @@ impl ModelLoadPlan {
         // Chained drafting (MTP / target-reading MTP) embeds each pass's
         // device-selected token on the next pass inside one device graph.
         // Holding the embedding table whole avoids a host timeline round trip
-        // (`landed_read`) between every pair of consecutive draft steps when
-        // memory allows. Metal (`Layout::Rows32`) also holds untied embeddings
-        // whole on plain/block-drafted loads for the same reason. Whenever we
-        // hold untied embeddings whole opportunistically (including chained
-        // MTP on every layout), retain the streamed `DeviceTable` plan as a
-        // fallback so partial streamed-MoE banks or tight resident fits can
-        // reclaim the 327 MB–1 GB embedding table via `with_streamed_embedding`
-        // (native_head and domain/head already support `landed_read` on chained
-        // passes). Discrete layouts (`Mma16`, `Rows16`) keep large untied
-        // embeddings streamed by default on non-chained loads.
+        // (`landed_read`) between every pair of consecutive draft steps.
+        // Metal (`Layout::Rows32`) executes on Apple Silicon UMA where any
+        // pipelined `EntryTokens::Selected` decode step (plain, DFlash, or
+        // MTP) would otherwise emit a zero-overlap `landed_read`
+        // (`selection_notice` -> signal -> wait) command-buffer cut and host
+        // timeline round trip inside `Entry`. For non-chained Metal loads we
+        // also keep the streamed `DeviceTable` plan as a fallback so partial
+        // streamed-MoE banks (or tight resident fits) can reclaim the whole
+        // embedding's bytes for expert slots instead of stealing them.
+        // Discrete layouts (`Mma16`, `Rows16`) keep large untied embeddings
+        // streamed on non-chained loads so tight-VRAM discrete GPUs still fit.
         let require_whole_embeddings =
             selection.head && method.draft_form() == Some(crate::DraftForm::Chained);
         let read_whole_embeddings = layout == Layout::Rows32 || require_whole_embeddings;
@@ -3775,7 +3750,8 @@ impl ModelLoadPlan {
             target_form,
             reads,
             read_whole_embeddings,
-            read_whole_embeddings.then_some(&mut streamed_embedding),
+            (layout == Layout::Rows32 && !require_whole_embeddings)
+                .then_some(&mut streamed_embedding),
         )?;
 
         // The executed definition carries at most one drafter.
@@ -4157,18 +4133,6 @@ impl ModelLoadPlan {
     /// fitting under a tight memory budget.
     pub(crate) fn has_streamed_embedding_fallback(&self) -> bool {
         self.streamed_embedding.is_some()
-    }
-
-    /// Upper bound on device weight bytes that [`Self::with_streamed_embedding`]
-    /// can reclaim (`0` when no streamed-embedding fallback exists): the whole
-    /// target embedding table's storage bytes.
-    pub(crate) fn streamed_embedding_reclaim_bytes(&self) -> u64 {
-        let Some(streamed) = &self.streamed_embedding else {
-            return 0;
-        };
-        self.target_weight(streamed.role)
-            .and_then(|whole| self.weight_storage_bytes(whole).ok())
-            .unwrap_or(0)
     }
 
     /// Replace the target's opportunistically whole embedding weight with its
@@ -8034,8 +7998,8 @@ mod draft_path_floor_tests {
                 );
                 let plain_resident_bytes = plain_embedding.resident_bytes;
                 assert!(
-                    mtp_load.has_streamed_embedding_fallback(),
-                    "chained MTP must retain a streamed embedding fallback for partial streamed banks and tight fits"
+                    !mtp_load.has_streamed_embedding_fallback(),
+                    "chained MTP must never offer a streamed embedding fallback"
                 );
                 assert!(
                     plain_load.has_streamed_embedding_fallback(),
@@ -8068,43 +8032,6 @@ mod draft_path_floor_tests {
                     "discrete plain decode streamed embedding lands selected rows on {layout:?}"
                 );
             }
-        }
-    }
-
-    #[test]
-    fn of11_chained_mtp_offers_streamed_embedding_fallback() {
-        let mut definition = crate::planning::fixtures::with_mtp_head(
-            crate::planning::fixtures::fixture_definition(),
-        );
-        let vocab = STREAMED_TABLE_ROWS * 2;
-        let hidden = definition.decoder.hidden;
-        definition.decoder.vocabulary = vocab;
-        definition.decoder.entry.embedding.shape = vec![vocab, hidden];
-        definition.decoder.exit.output.shape = vec![vocab, hidden];
-        let manifest = crate::planning::fixtures::fixture_manifest(&definition);
-        let mtp = crate::PlannedMethod::Mtp {
-            greedy_proposals: 7,
-            sampled_proposals: 7,
-            widths: crate::DraftWidths::Adaptive,
-        };
-        for layout in [Layout::Rows32, Layout::Mma16, Layout::Rows16] {
-            let mtp_load = ModelLoadPlan::derive(
-                &manifest,
-                &definition,
-                crate::ComponentSelection { head: true, vision: false },
-                layout,
-                mtp,
-                crate::planning::fixtures::LIMITS,
-            )
-            .unwrap();
-            assert!(
-                mtp_load.has_streamed_embedding_fallback(),
-                "O2 BUG-1/BUG-2/O4-1: chained MTP must retain streamed embedding fallback on {layout:?}"
-            );
-            let streamed = mtp_load
-                .with_streamed_embedding()
-                .expect("chained MTP must swap to streamed embedding on tight memory / streamed banks");
-            assert!(streamed.has_streamed_embedding());
         }
     }
 
