@@ -28,7 +28,7 @@
 use magnitude_ggml::Encoding;
 use seismic::dynamic::{Function, Module, Scalar, SignatureType, Tensor, TensorAccess, Value};
 use seismic::{BackendName, Device, Element, Layout, NativeSpecialization};
-use seismic_lang::checked::{CheckedModule, NativeImplementation};
+use seismic_lang::checked::{CheckedModule, NativeImplementation, NativeSpecializationError};
 use seismic_lang::entry::ElementBindings;
 use seismic_lang::registry::{bf16_round, f16_bits};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -2585,10 +2585,11 @@ fn configurations(
     let at = statics
         .iter()
         .fold(NativeSpecialization::new(), |at, (name, value)| at.with_static(*name, *value));
-    let defaults = offered
-        .default_specialization(&at)
-        .unwrap_or_else(|error| panic!("{seed}: no default at {statics:?}: {error:?}"));
-    let defaults = &defaults;
+    let defaults = &match offered.default_specialization(&at) {
+        Ok(defaults) => defaults,
+        Err(NativeSpecializationError::Inadmissible) => return Vec::new(),
+        Err(error) => panic!("{seed}: no default at {statics:?}: {error:?}"),
+    };
     let valued = |value: Option<u64>| value.expect("a default values every parameter");
     let default = native
         .params
@@ -2862,6 +2863,9 @@ fn run_entry(
             .at_elements(&bindings)
             .expect("the variant's elements form the implementation");
         let mut configs = configurations(&formed, &ctx.device, &statics, spec.id);
+        if configs.is_empty() {
+            println!("{}|{}: {:?} admits no configuration", spec.id, variant.label, ctx.backend);
+        }
         if !variant.every_configuration {
             configs.truncate(3);
         }
