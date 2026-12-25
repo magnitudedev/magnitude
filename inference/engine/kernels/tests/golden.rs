@@ -2587,7 +2587,7 @@ fn configurations(
         .fold(NativeSpecialization::new(), |at, (name, value)| at.with_static(*name, *value));
     let defaults = offered
         .default_specialization(&at)
-        .expect("the case's statics admit a default");
+        .unwrap_or_else(|error| panic!("{seed}: no default at {statics:?}: {error:?}"));
     let defaults = &defaults;
     let valued = |value: Option<u64>| value.expect("a default values every parameter");
     let default = native
