@@ -805,7 +805,8 @@ class common_chat_schema_converter {
 private:
     friend std::string build_grammar(const std::function<void(const common_grammar_builder &)> & cb);
     std::map<std::string, std::string> _rules;
-    std::unordered_set<std::string> _refs_being_resolved;
+    // The rule of each referenced definition; empty while it is being written.
+    std::unordered_map<const common_chat_schema *, std::string> _ref_rules;
     std::vector<std::string> _errors;
 
     template <typename T>
@@ -1196,20 +1197,34 @@ private:
         return out;
     }
 
+    // A rule belongs to the definition a $ref names, not to the reference's text:
+    // tools share the grammar, and each may define its own "#/$defs/Item".
     std::string _resolve_ref(const common_chat_schema_ref & schema) {
-        auto it = schema.ref.find('#');
-        std::string ref_fragment = it != std::string::npos ? schema.ref.substr(it + 1) : schema.ref;
-        std::string ref_name = "ref" + sanitize_rule_name(ref_fragment);
-        if (_rules.find(ref_name) == _rules.end() && _refs_being_resolved.find(schema.ref) == _refs_being_resolved.end()) {
-            if (!schema.target) {
-                _errors.push_back("Unresolved $ref " + schema.ref);
-                return "";
-            }
-            _refs_being_resolved.insert(schema.ref);
-            ref_name = visit(*schema.target, ref_name);
-            _refs_being_resolved.erase(schema.ref);
+        if (!schema.target) {
+            _errors.push_back("Unresolved $ref " + schema.ref);
+            return "";
         }
-        return ref_name;
+        auto it = schema.ref.find('#');
+        const std::string base = "ref" + sanitize_rule_name(it != std::string::npos ? schema.ref.substr(it + 1) : schema.ref);
+
+        const auto [entry, first] = _ref_rules.try_emplace(schema.target);
+        std::string & name = entry->second;
+        if (first) {
+            // _add_rule reuses the rules of an equal definition.
+            const std::string rule = visit(*schema.target, base);
+            if (name.empty()) {
+                name = rule;
+            } else {
+                _rules[name] = rule;
+            }
+        } else if (name.empty()) {
+            // The definition refers to itself: reserve a name for the rule it will have.
+            name = base;
+            for (int i = 0; !_rules.try_emplace(name).second; i++) {
+                name = base + std::to_string(i);
+            }
+        }
+        return name;
     }
 
     std::string _build_object_rule(

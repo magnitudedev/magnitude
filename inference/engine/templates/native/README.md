@@ -336,6 +336,13 @@ guards `anyOf` distribution before cloning children past the budget (#892). Path
 relaxation and soundly keep one side (a superset of the intersection) instead of expanding
 exponentially in memory or emitting multi-megabyte GBNFs.
 
+Patch 0059 gives each definition a `$ref` names its own grammar rule. The converter named the rule
+by the reference's text and reused any rule of that name, but one converter serves every tool of a
+request, and a `$defs` name is only unique in its own schema: of two tools that each define
+`#/$defs/Item`, one was held to the other's arguments. Within one schema, names that differ only in
+characters a rule name cannot hold (`天气` and `城市`, `A_B` and `A B`) collided the same way. Equal
+definitions still share their rules, unless they refer to themselves.
+
 To refresh the extraction, use the provenance record and patch series in a maintainer workflow,
 then check in the resulting patched sources. Source preparation is deliberately not part of a
 consumer build.

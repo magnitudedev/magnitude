@@ -977,6 +977,41 @@ fn qwen_keeps_distinct_non_ascii_parameters() {
     );
 }
 
+#[test]
+fn qwen_reads_each_tools_references_in_its_own_schema() {
+    let order = json!({
+        "type":"object","properties":{"item":{"$ref":"#/$defs/Item"}},"required":["item"],
+        "$defs":{"Item":{"type":"object","properties":{"sku":{"type":"string"}},"required":["sku"]}}
+    });
+    // The same name, with another shape that refers to itself.
+    let task = json!({
+        "type":"object","properties":{"item":{"$ref":"#/$defs/Item"}},"required":["item"],
+        "$defs":{"Item":{
+            "type":"object",
+            "properties":{
+                "title":{"type":"string"},
+                "subtasks":{"type":"array","items":{"$ref":"#/$defs/Item"}}
+            },
+            "required":["title"]
+        }}
+    });
+    check_qwen_calls(
+        vec![tool("create_order", order), tool("create_task", task)],
+        &[
+            (
+                "create_order",
+                "<parameter=item>\n{\"sku\": \"A1\"}\n</parameter>\n",
+                json!({"item":{"sku":"A1"}}),
+            ),
+            (
+                "create_task",
+                "<parameter=item>\n{\"title\": \"a\", \"subtasks\": [{\"title\": \"b\"}]}\n</parameter>\n",
+                json!({"item":{"title":"a","subtasks":[{"title":"b"}]}}),
+            ),
+        ],
+    );
+}
+
 fn parse_output(
     prepared: &PreparedChat,
     tokenizer: &ByteBpeTokenizer,
