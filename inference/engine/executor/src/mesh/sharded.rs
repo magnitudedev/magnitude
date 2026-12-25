@@ -17033,10 +17033,21 @@ impl ShardedMeshExecutor {
     }
 
     /// Cached discovery catalog for live per-rank device status reads without
-    /// re-enumerating hardware on every poll.
+    /// re-enumerating hardware on every poll, preserving the opened devices'
+    /// configured [`seismic::MemoryLimits`] so per-GPU VRAM caps remain enforced
+    /// across `settle_streamed_banks` and `poll_streamed_banks` (#877).
     fn cached_catalog(&self) -> Option<&Arc<seismic::Devices>> {
         self.devices_catalog
-            .get_or_init(|| seismic::Devices::discover(&[]).ok().map(Arc::new))
+            .get_or_init(|| {
+                let limits = self
+                    .ranks
+                    .first()
+                    .map(|r| (**r.device.memory_limits()).clone())
+                    .unwrap_or_default();
+                seismic::Devices::discover_with_limits(&[], limits)
+                    .ok()
+                    .map(Arc::new)
+            })
             .as_ref()
     }
 
@@ -38772,5 +38783,295 @@ mod tests {
         attach_dflash(&mut sinkhorn, sinkhorn_taps);
         let sinkhorn_manifest = fixture_manifest(&sinkhorn);
         run_case("sinkhorn-dflash-taps", sinkhorn, sinkhorn_manifest, false);
+    }
+
+    /// Issue #877 / #868 regression: `ShardedMeshExecutor::cached_catalog()`
+    /// must preserve the `MemoryLimits` active on the opened rank devices (never
+    /// calling `Devices::discover(&[])` with `MemoryLimits::default()` and wiping
+    /// out per-GPU `12 GiB` / `8 GiB` VRAM caps during `settle_streamed_banks()`
+    /// and `poll_streamed_banks()`).
+    #[test]
+    fn issue_877_sharded_executor_preserves_memory_limits_in_cached_catalog() {
+        use crate::fixtures::{tiny_definition, tiny_manifest};
+        use crate::memory::ledger::{CommittedKind, DeviceLedgers, Ledgers, LoadShape};
+        use crate::memory::ClaimDemand;
+        use crate::{
+            AttestedPrograms, ComponentSelection, DeviceReader, ExecutionPath, ExecutionPlanner,
+            LoadPools, MachineReading, NumericalProfile, PlannedMethod, ResidencyStore,
+            ResourceDomainId, ResourcePlanner, TuningContext, TuningSettings, UnpreparedUnits,
+            UnreportedTuning,
+        };
+        use magnitude_cost_model::{
+            solve_placement, DeviceCapability, InterconnectKind, LinkCurve, ModelGeometry,
+            PlacementInput, WorkloadPrior,
+        };
+        use magnitude_state::KvCodec;
+
+        const GIB: u64 = 1 << 30;
+        let mut limits = seismic::MemoryLimits::default();
+        limits.vram = seismic::StoreMemoryLimit {
+            max_bytes: Some(12 * GIB),
+            reserve_bytes: None,
+        };
+        limits.host = seismic::StoreMemoryLimit {
+            max_bytes: Some(32 * GIB),
+            reserve_bytes: None,
+        };
+        let catalog = Rc::new(
+            seismic::Devices::discover_with_limits(&[], limits.clone())
+                .expect("discover with limits"),
+        );
+        let dev0 = catalog.open_backend(seismic::BackendName::Cpu).expect("cpu 0");
+        let dev1 = catalog.open_backend(seismic::BackendName::Cpu).expect("cpu 1");
+        assert_eq!(**dev0.memory_limits(), limits);
+
+        let def = tiny_definition();
+        let manifest = tiny_manifest(&def);
+        let gguf_path = std::env::temp_dir().join(format!(
+            "magnitude-issue-877-{}.gguf",
+            std::process::id()
+        ));
+        {
+            let mut header = Vec::new();
+            header.extend_from_slice(b"GGUF");
+            header.extend_from_slice(&3u32.to_le_bytes());
+            header.extend_from_slice(&(manifest.target.tensors.len() as u64).to_le_bytes());
+            header.extend_from_slice(&0u64.to_le_bytes());
+            let mut payload_len = 0usize;
+            for tensor in &manifest.target.tensors {
+                payload_len = payload_len.div_ceil(32) * 32;
+                header.extend_from_slice(&(tensor.name.len() as u64).to_le_bytes());
+                header.extend_from_slice(tensor.name.as_bytes());
+                header.extend_from_slice(&(tensor.shape.len() as u32).to_le_bytes());
+                for extent in tensor.shape.iter().rev() {
+                    header.extend_from_slice(&extent.to_le_bytes());
+                }
+                header.extend_from_slice(&(tensor.encoding as u32).to_le_bytes());
+                header.extend_from_slice(&(payload_len as u64).to_le_bytes());
+                payload_len += usize::try_from(tensor.nbytes).unwrap();
+            }
+            header.resize(header.len().div_ceil(32) * 32 + payload_len, 0);
+            std::fs::write(&gguf_path, header).unwrap();
+        }
+        let package = Arc::new(
+            magnitude_artifacts::Package::open_without_projector(&gguf_path).expect("open gguf"),
+        );
+        let mut def = def;
+        def.artifact_identity = package.manifest().identity;
+        let manifest = package.manifest().clone();
+
+        let cap = DeviceCapability::measured(100e9, 10e12, 8 * GIB, 10e-6);
+        let link = LinkCurve::single_regime(InterconnectKind::HostStaged, 1e-6, 100e9, 0.0);
+        let geom = ModelGeometry::dense(
+            def.decoder.hidden,
+            128,
+            1,
+            2,
+            def.decoder.blocks.len() as u64,
+            def.decoder.vocabulary,
+            2.0,
+            1,
+        );
+        let mut placement = solve_placement(&PlacementInput::two_device(
+            [cap.clone(), cap],
+            link,
+            geom,
+            16 << 20,
+            WorkloadPrior::default(),
+        ))
+        .expect("placement");
+        placement.active_devices = vec![0, 1];
+        placement.decode_active_devices = vec![0, 1];
+        placement.prefill_active_devices = vec![0, 1];
+        placement.full_model_overlap_funded = false;
+
+        let mut shard_plan =
+            crate::mesh::MeshShardPlan::from_definition_with_k_align(&def, &placement, 1, 1, 1)
+                .expect("shard_plan");
+        let max_rows = 32u64;
+        let limits_res = crate::mesh::default_sharded_limits_for_method(max_rows, PlannedMethod::Plain);
+        let numerical_profile = NumericalProfile::standard().resolve().unwrap();
+        let selected = crate::platform::select_device(
+            &catalog,
+            ExecutionPath::Native,
+            crate::platform::DeviceRequest::Backend(seismic::BackendName::Cpu),
+            &crate::platform::ReleaseRate::of_machine(None),
+        )
+        .expect("select cpu");
+        let base_draft = ExecutionPlanner::prepare(
+            &selected,
+            &manifest,
+            &def,
+            ComponentSelection { head: false, vision: false },
+            ExecutionPath::Native,
+            PlannedMethod::Plain,
+            KvCodec::Dense,
+            limits_res,
+        )
+        .expect("prepare");
+        let target_artifact = package.target();
+        let resolve_encoding = |w: &crate::WeightPlan| -> Result<
+            (magnitude_artifacts::gguf::Encoding, Option<seismic::Grid>),
+            crate::PlanError,
+        > {
+            let info = target_artifact
+                .tensor(&w.descriptor.name)
+                .map_err(|e| crate::PlanError::ResourcePlanning(e.to_string()))?;
+            Ok((info.encoding, None))
+        };
+        let mut sharded_loads = Vec::new();
+        for rank in 0..2 {
+            sharded_loads.push(
+                base_draft
+                    .load()
+                    .sliced_for_rank(&shard_plan, rank, &resolve_encoding)
+                    .expect("slice"),
+            );
+        }
+        let output_role = magnitude_family_contracts::WeightRole {
+            scope: magnitude_family_contracts::WeightScope::Target,
+            kind: magnitude_family_contracts::WeightKind::Output,
+        };
+        let output_refs: Vec<&crate::WeightPlan> = sharded_loads
+            .iter()
+            .map(|l| l.weights().find(|w| w.role == output_role).unwrap())
+            .collect();
+        let (_, readout_vocabs) = crate::resolve_readout_vocab(&mut shard_plan, &output_refs, |r, s, e| {
+            output_refs[r].resident.can_slice_leading(&output_refs[r].shape, s, e)
+        })
+        .expect("readout_vocab");
+
+        let ledgers_scope = Ledgers::new();
+        let devices = vec![dev0.clone(), dev1.clone()];
+        let device_group = crate::mesh::DeviceGroup::from_devices(devices.clone()).expect("group");
+        let mut rank_inits = Vec::new();
+        for (rank, ((device, sharded_load), readout_vocab)) in devices
+            .into_iter()
+            .zip(sharded_loads)
+            .zip(readout_vocabs)
+            .enumerate()
+        {
+            let sharded_def =
+                crate::mesh::shard_model_definition(&def, &shard_plan, rank).expect("shard_def");
+            let state_plan = crate::mesh::plan_sharded_state_with_method(
+                &sharded_def,
+                &sharded_load,
+                PlannedMethod::Plain,
+                KvCodec::Dense,
+                max_rows,
+                16 << 20,
+            )
+            .expect("state_plan");
+            let load_for_prepare = sharded_load
+                .clone()
+                .with_target_readout_vocabulary(readout_vocab.vocab_len);
+            let draft = base_draft
+                .clone()
+                .with_sharded_load(&sharded_def, load_for_prepare)
+                .expect("with_sharded_load");
+            let charges = seismic::Charges::tally(&device);
+            let attested = AttestedPrograms::prepare_draft(
+                &draft,
+                &charges,
+                TuningContext {
+                    definition: &sharded_def,
+                    weights: package.as_ref(),
+                    observer: &UnreportedTuning,
+                    cache: None,
+                    numerical_profile: &numerical_profile,
+                    settings: TuningSettings::STANDARD,
+                },
+                UnpreparedUnits::ServeDefaults,
+            )
+            .expect("prepare_draft");
+            let resources = ResourcePlanner::plan_sharded(state_plan.clone()).expect("plan_sharded");
+            let execution_plan = draft.admit(resources).expect("admit");
+            let attested_rc = Rc::new(attested);
+            let reader = DeviceReader::open(
+                Rc::new(MachineReading::new(Rc::clone(&catalog))),
+                crate::platform::ReleaseRate::of_machine(None),
+                Rc::new(device.clone()),
+            )
+            .expect("DeviceReader");
+            let (ledgers, reading) = reader.read_opened(DeviceLedgers::open_in_rank(
+                &ledgers_scope,
+                &device,
+                Arc::new(LoadShape::of(&execution_plan)),
+                rank as u32,
+            ));
+            let _owner = ledgers.changes().own();
+            let pools =
+                LoadPools::open_at(&device, &ledgers, Some(&reading), &execution_plan).expect("pools");
+            let domain_id = ResourceDomainId::new(format!("issue-877-rank-{rank}")).unwrap();
+            let host_tables = ledgers
+                .changes()
+                .back(|claiming| {
+                    ledgers.claim_at(
+                        &claiming,
+                        &reading,
+                        &device,
+                        CommittedKind::Component,
+                        ClaimDemand::default(),
+                    )
+                })
+                .expect("host_tables");
+            let weight_demand = execution_plan.load().weight_demands().unwrap()[0];
+            let mut weights = ledgers
+                .changes()
+                .back(|claiming| {
+                    ledgers.claim_at(
+                        &claiming,
+                        &reading,
+                        &device,
+                        CommittedKind::Component,
+                        weight_demand,
+                    )
+                })
+                .expect("claim weights");
+            let mut store = ResidencyStore::for_target_without_bank(
+                Rc::new(device.clone()),
+                Rc::clone(&attested_rc),
+                execution_plan,
+                domain_id,
+                &ledgers,
+                pools,
+            )
+            .expect("ResidencyStore");
+            let resident = weights
+                .allocate(&device, |weight_charges| {
+                    store.load_target_without_bank_for_owned_experts(
+                        weight_charges,
+                        &sharded_def,
+                        package.as_ref(),
+                        &host_tables,
+                        Box::new(|_, _| {}),
+                        None,
+                    )
+                })
+                .expect("load_target");
+            rank_inits.push(ShardedRankInit {
+                rank,
+                device,
+                definition: sharded_def,
+                load_plan: sharded_load,
+                resident,
+                attested: attested_rc,
+                state_plan,
+                readout_vocab,
+                vision: None,
+                drafter: None,
+            });
+        }
+        let exec = ShardedMeshExecutor::load(device_group, shard_plan, rank_inits, max_rows as usize)
+            .expect("ShardedMeshExecutor::load");
+        let cached = exec
+            .cached_catalog()
+            .expect("cached_catalog must initialize");
+        let _ = std::fs::remove_file(&gguf_path);
+        assert_eq!(
+            **cached.memory_limits(),
+            limits,
+            "#877: ShardedMeshExecutor::cached_catalog() must preserve opened device MemoryLimits, not drop to default()"
+        );
     }
 }

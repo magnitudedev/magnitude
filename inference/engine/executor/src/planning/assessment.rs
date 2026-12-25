@@ -2743,6 +2743,45 @@ impl AssessmentMemoryTerms {
 /// [`AssessmentMemoryCharge`] and `(topology, executor)`: the single owner read
 /// by `store_demands_inner`, `startup_store_demands`, `bank_growth_slack`, and
 /// `vision_only_slack`.
+/// Per-rank multi-GPU device overhead and disjoint Rank-0 optional component
+/// weight demand derived directly from [`AssessmentMemoryCharge`]'s single-owner
+/// `PhasePeaks` (zero double-counting of disjoint `head` + `vision` +
+/// `vision_transient_dev`, and target-only overhead on peer ranks `1..P`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MeshRankOverhead {
+    /// Authoritative peak simultaneously-resident rank-0 optional component
+    /// device weights (`Some(...)` for composed charges; `None` for synthetic
+    /// componentless charges).
+    pub rank0_auxiliary_weight_bytes: Option<u64>,
+    /// Rank-0 device runtime/upload/graph/vision-transient overhead (bytes)
+    /// such that `rank0_auxiliary_weight_bytes + rank0_device_overhead_bytes`
+    /// equals the exact disjoint `PhasePeaks` non-target, non-state device peak
+    /// on Rank 0.
+    pub rank0_device_overhead_bytes: u64,
+    /// Peer-rank (`rank >= 1`) target-only device overhead (bytes), excluding
+    /// rank-0-only drafter (`head`) and `vision` binding constants, upload
+    /// windows, and vision workspace arenas.
+    pub peer_device_overhead_bytes: u64,
+}
+
+impl MeshRankOverhead {
+    /// Device overhead slice for `rank_count` ranks (`[rank0, peer, peer, ...]`).
+    pub fn per_rank_overheads(&self, rank_count: usize) -> Vec<u64> {
+        let mut out = vec![self.peer_device_overhead_bytes; rank_count];
+        if let Some(first) = out.first_mut() {
+            *first = self.rank0_device_overhead_bytes;
+        }
+        out
+    }
+
+    /// Total Rank-0 non-target, non-state peak (`aux_weights + overhead`).
+    pub fn rank0_total_extra_bytes(&self) -> u64 {
+        self.rank0_auxiliary_weight_bytes
+            .unwrap_or(0)
+            .saturating_add(self.rank0_device_overhead_bytes)
+    }
+}
+
 struct PhasePeaks {
     qualification: u64,
     target_loading: u64,
@@ -2755,6 +2794,9 @@ struct PhasePeaks {
     graph_host_addition: u64,
     head_park_host: u64,
     device_overhead: u64,
+    rank0_aux_weight_bytes: u64,
+    rank0_device_overhead_bytes: u64,
+    peer_device_overhead_bytes: u64,
 }
 
 impl PhasePeaks {
@@ -3379,6 +3421,57 @@ impl AssessmentMemoryCharge {
             .max(head_loading_overhead)
             .max(reimport_overhead)
             .max(qualification_overhead);
+        // Exact per-rank multi-GPU decomposition from the same disjoint phases:
+        // - Rank 0 pays `max_phase(phase_aux_weights + phase_overhead)` with
+        //   zero double-counting of parked `head` vs `vision + vision_transient`.
+        // - Peer ranks (`1..P`) never host `head` or `vision` and pay only
+        //   target-only device overhead.
+        let decode_extra = head_dev.saturating_add(decode_overhead);
+        let head_loading_extra = if has_head {
+            head_dev.saturating_add(head_loading_overhead)
+        } else {
+            0
+        };
+        let vision_extra = if has_vision {
+            vision_dev.saturating_add(vision_overhead)
+        } else {
+            0
+        };
+        let mut rank0_aux_weight_bytes = head_dev.max(if has_vision { vision_dev } else { 0 });
+        let reimport_extra = if has_head && has_vision && !parks_head_for_vision {
+            let coexist_weights = head_dev.saturating_add(vision_dev);
+            let coexist_total = vision_serving
+                .saturating_add(head_dev)
+                .saturating_add(components.head_binding_constants);
+            let swap_total = target_floor_dev
+                .saturating_add(head_dev)
+                .saturating_add(components.head_binding_constants)
+                .saturating_add(prepared_target_dev)
+                .saturating_add(self.state_bytes)
+                .saturating_add(self.bounds.head_upload_peak_bytes);
+            if swap_total <= coexist_total {
+                head_dev.saturating_add(reimport_overhead)
+            } else {
+                rank0_aux_weight_bytes = coexist_weights;
+                coexist_weights.saturating_add(reimport_overhead)
+            }
+        } else {
+            0
+        };
+        let qualification_target_extra = qualification
+            .saturating_sub(target_dev)
+            .saturating_sub(self.state_bytes);
+        let rank0_peak_extra = decode_extra
+            .max(head_loading_extra)
+            .max(vision_extra)
+            .max(reimport_extra)
+            .max(target_loading_overhead)
+            .max(qualification_target_extra);
+        let rank0_aux_weight_bytes = rank0_aux_weight_bytes.min(rank0_peak_extra);
+        let rank0_device_overhead_bytes = rank0_peak_extra.saturating_sub(rank0_aux_weight_bytes);
+        let peer_device_overhead_bytes = prepared_target_dev
+            .max(target_loading_overhead)
+            .max(qualification_target_extra);
         Ok(PhasePeaks {
             qualification,
             target_loading,
@@ -3391,6 +3484,9 @@ impl AssessmentMemoryCharge {
             graph_host_addition,
             head_park_host,
             device_overhead,
+            rank0_aux_weight_bytes,
+            rank0_device_overhead_bytes,
+            peer_device_overhead_bytes,
         })
     }
 
@@ -3779,6 +3875,30 @@ impl AssessmentMemoryCharge {
             .device_bytes()
             .saturating_sub(device_weights)
             .saturating_sub(self.state_bytes))
+    }
+
+    /// Multi-GPU per-rank device overhead and disjoint Rank-0 optional
+    /// component weight demand derived from the same `PhasePeaks` single owner
+    /// as [`Self::store_demands`] and [`Self::device_overhead_bytes`].
+    pub fn mesh_rank_overhead(
+        &self,
+        topology: &DeviceTopology,
+        executor: &Executor,
+    ) -> Result<MeshRankOverhead, String> {
+        if let Some(components) = self.components {
+            let peaks = self.phase_peaks(components, topology, executor)?;
+            return Ok(MeshRankOverhead {
+                rank0_auxiliary_weight_bytes: Some(peaks.rank0_aux_weight_bytes),
+                rank0_device_overhead_bytes: peaks.rank0_device_overhead_bytes,
+                peer_device_overhead_bytes: peaks.peer_device_overhead_bytes,
+            });
+        }
+        let oh = self.device_overhead_bytes(topology, executor)?;
+        Ok(MeshRankOverhead {
+            rank0_auxiliary_weight_bytes: None,
+            rank0_device_overhead_bytes: oh,
+            peer_device_overhead_bytes: oh,
+        })
     }
 
     /// What `domains`, this charge's fit, require in all: the weights (their

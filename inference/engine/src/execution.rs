@@ -130,7 +130,10 @@ pub fn load_native_domain(
     package: Arc<Package>,
     unprepared: UnpreparedUnits,
 ) -> Result<LoadAttempt<(Box<ExecutorDomain>, StateBindings, ResourcePlan)>, LoadError> {
-    let catalog = Rc::new(Devices::discover(&[]).map_err(|error| internal(error.to_string()))?);
+    let catalog = Rc::new(
+        Devices::discover_with_limits(&[], manifest.memory_limits.clone())
+            .map_err(|error| internal(error.to_string()))?,
+    );
     Ok(
         match build(catalog, manifest, package, unprepared, Rc::new(|_| {}))? {
             LoadAttempt::Loaded(built) => {
@@ -237,7 +240,7 @@ fn cost_model_link_curve(
 }
 
 pub(crate) use crate::planning::{
-    candidate_mesh_groups, sharded_mesh_unsupported_feature, sharded_mesh_unsupported_output_form,
+    candidate_mesh_groups, sharded_mesh_unsupported_feature,
 };
 
 /// Measure candidate ordered groups and install every actually measured group
@@ -1020,15 +1023,49 @@ fn stage_sharded_mesh_ranks(
         ));
     }
 
-    let rank_has_bank: Vec<bool> = pre_reconcile
+    let mut rank_has_bank: Vec<bool> = pre_reconcile
         .iter()
         .map(|(_, _, _, _, _, _, _, _, planned_load)| planned_load.expert_bank().is_some())
         .collect();
+    let any_banked = rank_has_bank.iter().any(|&b| b);
+    let all_banked = rank_has_bank.iter().all(|&b| b);
+    // O8-B6: if bounded/auto bank planning placed some ranks (e.g. rank 0 with
+    // drafter/vision) into a streamed `ExpertBank` while a lighter peer rank
+    // fit `Whole`, uniformly promote non-banked ranks to `PlanForm::Streamed`
+    // before reconciling `shard_plan` rather than failing on mixed ranks.
+    if needs_bank_planning
+        && any_banked
+        && !all_banked
+        && !matches!(manifest.plan_form, Some(magnitude_executor::PlanForm::Whole))
+    {
+        for (idx, (_, _, selected, rank_budget, _, resident_draft, planned_draft, sharded_def, planned_load)) in
+            pre_reconcile.iter_mut().enumerate()
+        {
+            if !rank_has_bank[idx] {
+                let mut rank_manifest = manifest.clone();
+                rank_manifest.definition = (**sharded_def).clone();
+                rank_manifest.service.prefill =
+                    magnitude_scheduler::PrefillAllowance::Explicit(manifest.service.prefill_tokens());
+                let (charged, _) = crate::planning::plan_banked::<
+                    magnitude_executor::AssessmentMemoryCharge,
+                >(
+                    &rank_manifest,
+                    selected,
+                    (**resident_draft).clone(),
+                    Some(magnitude_executor::PlanForm::Streamed),
+                    rank_budget,
+                )
+                .map_err(|e| planning_load_error(e, selected))?;
+                let promoted = Box::new(charged.into_draft());
+                *planned_load = Box::new(promoted.load().clone());
+                *planned_draft = promoted;
+                rank_has_bank[idx] = planned_load.expert_bank().is_some();
+            }
+        }
+    }
     shard_plan
         .reconcile_streamed_bank(placement, &rank_has_bank)
         .map_err(internal)?;
-
-    let any_banked = rank_has_bank.iter().any(|&b| b);
     let mut staged_ranks = Vec::with_capacity(p);
     for (
         rank,
@@ -1161,15 +1198,30 @@ pub fn search_sharded_mesh(
     placement: &magnitude_cost_model::PlacementPlan,
     devices: Vec<seismic::Device>,
 ) -> Result<(usize, usize), LoadError> {
+    let catalog = Rc::new(
+        Devices::discover_with_limits(&[], manifest.memory_limits.clone())
+            .map_err(|e| internal(e.to_string()))?,
+    );
+    search_sharded_mesh_in(&catalog, manifest, package, placement, devices)
+}
+
+#[inline(never)]
+#[allow(clippy::large_stack_frames)]
+pub(crate) fn search_sharded_mesh_in(
+    catalog: &Rc<Devices>,
+    manifest: &ExecutionManifest,
+    package: &Package,
+    placement: &magnitude_cost_model::PlacementPlan,
+    devices: Vec<seismic::Device>,
+) -> Result<(usize, usize), LoadError> {
     let _planning = seismic::PlanningSession::begin();
-    let catalog = Rc::new(Devices::discover(&[]).map_err(|e| internal(e.to_string()))?);
     let StagedShardedMesh {
         staged_ranks,
         readout_vocabs,
         numerical_profile,
         kernel_cache,
         ..
-    } = stage_sharded_mesh_ranks(&catalog, manifest, package, placement, devices)?;
+    } = stage_sharded_mesh_ranks(catalog, manifest, package, placement, devices)?;
     if kernel_cache.is_none() {
         return Ok((0, 0));
     }
@@ -1195,15 +1247,14 @@ pub fn search_sharded_mesh(
         readout_vocab,
     ) in staged_ranks.into_iter().zip(readout_vocabs)
     {
-        let Some(remaining) =
-            remaining_sharded_search_budget(rank, manifest.tuning.budget, optional_spent)
-        else {
+        let optional_remaining =
+            remaining_sharded_search_budget(rank, manifest.tuning.budget, optional_spent);
+        if optional_remaining.is_none() {
             tracing::info!(
-                "sharded search optional budget ({:.2}s) exhausted before rank {rank}; skipping remaining cold ranks",
+                "sharded search optional budget ({:.2}s) exhausted before rank {rank}; publishing mandatory canonical records only",
                 manifest.tuning.budget.as_secs_f64()
             );
-            break;
-        };
+        }
         let sharded_load_for_prepare = (*sharded_load)
             .clone()
             .with_target_readout_vocabulary(readout_vocab.vocab_len);
@@ -1213,7 +1264,7 @@ pub fn search_sharded_mesh(
                 .map_err(|e| plan_load_error(e, &selected))?,
         );
         let reader = DeviceReader::open(
-            Rc::new(MachineReading::new(Rc::clone(&catalog))),
+            Rc::new(MachineReading::new(Rc::clone(catalog))),
             manifest.release,
             Rc::new(device.clone()),
         )
@@ -1230,9 +1281,11 @@ pub fn search_sharded_mesh(
         let observer = CountingTuningObserver::new();
         // Never pass a pre-census `Instant` cutoff to Rank 0: mandatory NVRTC
         // canonical compilation (`census`) must not starve optional challenger
-        // search. For `rank > 0`, cap optional search to `remaining` left after
-        // earlier ranks' optional search time (excluding census).
-        let rank_cutoff = (rank > 0).then(|| Instant::now() + remaining);
+        // search. For `rank > 0`, cap optional search to `optional_remaining`
+        // (or `Duration::ZERO` once exhausted, still publishing mandatory
+        // canonical records so later ranks never stop `Unprepared`, #883).
+        let rank_cutoff = (rank > 0)
+            .then(|| Instant::now() + optional_remaining.unwrap_or(std::time::Duration::ZERO));
         let tuned = AttestedPrograms::search_draft_with_cutoff(
             &draft,
             &charges,
@@ -1275,7 +1328,10 @@ pub fn load_sharded_mesh_executor(
     unprepared: UnpreparedUnits,
     max_seq_len: usize,
 ) -> Result<magnitude_executor::ShardedMeshExecutor, LoadError> {
-    let catalog = Rc::new(Devices::discover(&[]).map_err(|e| internal(e.to_string()))?);
+    let catalog = Rc::new(
+        Devices::discover_with_limits(&[], manifest.memory_limits.clone())
+            .map_err(|e| internal(e.to_string()))?,
+    );
     match load_sharded_mesh_executor_in(
         &catalog,
         manifest,
@@ -1886,7 +1942,10 @@ pub fn load_mesh_domain(
     unprepared: UnpreparedUnits,
     group_links: std::collections::BTreeMap<Vec<usize>, magnitude_cost_model::LinkCurve>,
 ) -> Result<LoadAttempt<MeshLoadedDomain>, LoadError> {
-    let catalog = Rc::new(Devices::discover(&[]).map_err(|error| internal(error.to_string()))?);
+    let catalog = Rc::new(
+        Devices::discover_with_limits(&[], manifest.memory_limits.clone())
+            .map_err(|error| internal(error.to_string()))?,
+    );
     load_mesh_domain_in(&catalog, manifest, package, unprepared, group_links)
 }
 
@@ -2399,7 +2458,7 @@ fn resolve_search_target(
         crate::planning::requested_kv_plan(manifest, &selected[0])
             .map_err(|e| planning_load_error(e, &selected[0]))?;
     let (opened, group_links) =
-        if let Some(unsupported) = sharded_mesh_unsupported_output_form(&manifest.definition) {
+        if let Some(unsupported) = sharded_mesh_unsupported_feature(&manifest.definition) {
             tracing::info!(
                 unsupported_feature = unsupported,
                 "sharded multi-device search ineligible for {unsupported}; falling back to single-device search"
@@ -2430,7 +2489,8 @@ fn resolve_search_target(
             .iter()
             .map(|&idx| opened[idx].clone())
             .collect();
-        let _ = search_sharded_mesh(manifest, package, &mesh_plan.placement, active_devices)?;
+        let _ =
+            search_sharded_mesh_in(catalog, manifest, package, &mesh_plan.placement, active_devices)?;
         if let Some(cache) = open_kernel_cache(manifest)? {
             cache
                 .store_prepared(&prepared_key(manifest)?)
@@ -2561,7 +2621,7 @@ fn prepared_key(manifest: &ExecutionManifest) -> Result<TuningCacheKey, LoadErro
         kernel_cache: None,
         model_store: None,
         tuning_trace: None,
-        memory_limits: seismic::MemoryLimits::default(),
+        memory_limits: manifest.memory_limits.clone(),
         tuning: TuningSettings {
             fresh: false,
             ..manifest.tuning
@@ -2586,9 +2646,12 @@ fn prepared_key(manifest: &ExecutionManifest) -> Result<TuningCacheKey, LoadErro
     }
     load.definition.artifact_identity = package.identity;
     let load = match &manifest.device_selection {
-        crate::options::DeviceSelection::Single(_) => {
+        crate::options::DeviceSelection::Single(_)
+            if manifest.memory_limits == seismic::MemoryLimits::default() =>
+        {
             // Hash the exact pre-multi-device P = 1 JSON representation (without
-            // `device_selection`) so existing P = 1 prepared markers on disk stay valid.
+            // `device_selection` or `memory_limits`) so existing uncapped P = 1
+            // prepared markers on disk stay valid.
             #[derive(serde::Serialize)]
             struct LegacySinglePreparedManifest<'a> {
                 package: &'a magnitude_artifacts::PackageManifest,
@@ -2635,7 +2698,8 @@ fn prepared_key(manifest: &ExecutionManifest) -> Result<TuningCacheKey, LoadErro
                 plan_form,
             })
         }
-        crate::options::DeviceSelection::Mesh(_)
+        crate::options::DeviceSelection::Single(_)
+        | crate::options::DeviceSelection::Mesh(_)
         | crate::options::DeviceSelection::AutoMesh { .. } => serde_json::to_string(&load),
     }
     .map_err(|error| internal(error.to_string()))?;
@@ -7768,5 +7832,68 @@ mod tests {
             }
             other => panic!("expected LoadError::InsufficientMemory, got {other:?}"),
         }
+    }
+
+    /// Issue #883 regression: `prepared_key` must distinguish `MemoryLimits`
+    /// configurations (e.g. `2x24 GiB` vs `2x12 GiB` vs `12+8 GiB` on multi-GPU,
+    /// and capped vs uncapped single-GPU) while preserving the exact legacy
+    /// `P = 1` key when `memory_limits` is `MemoryLimits::default()`, so changing
+    /// VRAM caps never reuses a stale prepared marker that leaves sharded rank 0
+    /// `unprepared > 0` / `stopping unprepared`.
+    #[test]
+    fn issue_883_prepared_key_distinguishes_memory_limits_for_mesh_and_capped_single() {
+        const GIB: u64 = 1 << 30;
+        let base_single = manifest_with_kernel_cache(Some(PathBuf::from("/cache/kernels")));
+        let base_mesh = base_single.clone().with_device_selection(
+            crate::options::DeviceSelection::AutoMesh {
+                backend: Some(BackendName::Cuda),
+            },
+        );
+
+        let mut limits_2x12 = seismic::MemoryLimits::default();
+        limits_2x12.vram = seismic::StoreMemoryLimit {
+            max_bytes: Some(12 * GIB),
+            reserve_bytes: None,
+        };
+        let mut limits_12_8 = seismic::MemoryLimits::default();
+        limits_12_8.devices.insert(
+            seismic::PhysicalIdentity::Uuid([0x11; 16]),
+            seismic::StoreMemoryLimit {
+                max_bytes: Some(12 * GIB),
+                reserve_bytes: None,
+            },
+        );
+        limits_12_8.devices.insert(
+            seismic::PhysicalIdentity::Uuid([0x22; 16]),
+            seismic::StoreMemoryLimit {
+                max_bytes: Some(8 * GIB),
+                reserve_bytes: None,
+            },
+        );
+
+        let mesh_default = prepared_key(&base_mesh).unwrap();
+        let mesh_2x12 = prepared_key(&base_mesh.clone().with_memory_limits(limits_2x12.clone())).unwrap();
+        let mesh_12_8 = prepared_key(&base_mesh.clone().with_memory_limits(limits_12_8)).unwrap();
+        assert_ne!(
+            mesh_default, mesh_2x12,
+            "#883: AutoMesh 2x24 GiB and 2x12 GiB must have distinct prepared_keys"
+        );
+        assert_ne!(
+            mesh_2x12, mesh_12_8,
+            "#883: AutoMesh 2x12 GiB and 12+8 GiB must have distinct prepared_keys"
+        );
+        assert_ne!(
+            mesh_default, mesh_12_8,
+            "#883: AutoMesh 2x24 GiB and 12+8 GiB must have distinct prepared_keys"
+        );
+
+        // Capped single-GPU must also differ from uncapped default (since
+        // `promote_streamed_prefill` / bank sizing depends on available VRAM).
+        let single_default = prepared_key(&base_single).unwrap();
+        let single_capped = prepared_key(&base_single.clone().with_memory_limits(limits_2x12)).unwrap();
+        assert_ne!(
+            single_default, single_capped,
+            "#883: capped single-GPU must not collide with uncapped prepared_key"
+        );
     }
 }

@@ -5526,3 +5526,81 @@ fn b4_head_park_host_tight_host_fallback_unloads_on_vision() {
     let unparked_fit = budget.fit(&cuda_topo, cuda_exec, &unparked).unwrap();
     assert_eq!(unparked_fit.verdict, AssessmentFitVerdict::Fits);
 }
+
+/// O8-B4b regression: on discrete multi-GPU with BOTH a parkable drafter
+/// (`head`, e.g. 1.63 GB DFlash) and a vision encoder (`vision`, e.g. 0.9 GB +
+/// 1.2 GB transient workspace), `AssessmentMemoryCharge::mesh_rank_overhead`
+/// must compute Rank 0's exact disjoint `PhasePeaks` (never summing
+/// `head + vision + vision_transient`) and target-only overhead on peer ranks
+/// (`rank >= 1`, zero `head` or `vision` overhead).
+#[test]
+fn o8_b4b_mesh_rank_overhead_uses_disjoint_phase_peaks_and_target_only_peers() {
+    const MIB: u64 = 1 << 20;
+    let cuda_topo = recorded::rtx3090();
+    let cuda_exec = executor(&cuda_topo, BackendName::Cuda);
+
+    let target_dev = 8 * GIB;
+    let head_dev = 1664 * MIB; // ~1.63 GiB DFlash
+    let vision_dev = 900 * MIB; // mmproj
+    let prepared_target = 450 * MIB;
+    let head_const = 32 * MIB;
+    let vision_const = 48 * MIB;
+    let vision_transient = 1200 * MIB;
+    let state_slab = 1024 * MIB;
+
+    let components = ComponentDemands {
+        target: ClaimDemand { device: target_dev, ..ClaimDemand::default() },
+        head: ClaimDemand { device: head_dev, ..ClaimDemand::default() },
+        vision: ClaimDemand { device: vision_dev, ..ClaimDemand::default() },
+        head_binding_constants: head_const,
+        vision_binding_constants: vision_const,
+        head_parkable: true,
+    };
+    let bounds = AssessmentMemoryBounds {
+        graph_bytes: prepared_target + head_const + vision_const - AttestedPrograms::DEVICE_BYTES,
+        graph_upload_bytes: 0,
+        recorded_graph_bytes: 0,
+        recorded_graph_upload_bytes: 0,
+        qualification_peak_bytes: 256 * MIB,
+        target_upload_peak_bytes: 128 * MIB,
+        target_staging_peak_bytes: 128 * MIB,
+        head_upload_peak_bytes: 256 * MIB,
+        component_upload_bytes: vision_transient,
+        vision_runtime_graph: VisionGraphRuntimeBounds::default(),
+        sealed_graph_host_bytes: SealedGraphHostBytes { at_most: 0, at_least: 0 },
+        bound_graph_host_bytes: 0,
+        drafter_graph_host_bytes: 0,
+        host_process: NO_HOST_PROCESS,
+        device_process: NO_DEVICE_PROCESS,
+    };
+    let charge = AssessmentMemoryCharge::compose_components(
+        components,
+        bounds,
+        state_slab,
+        64 * MIB,
+        64 * MIB,
+        0,
+        crate::PassLaunches::FLOOR,
+    )
+    .unwrap();
+
+    let mesh_oh = charge.mesh_rank_overhead(&cuda_topo, cuda_exec).unwrap();
+    // Vision serving extra: vision_dev (900) + prepared_target (450) + vision_const (48) + vision_transient (1200) = 2598 MiB
+    // Decode steady extra:  head_dev (1664) + prepared_target (450) + head_const (32) = 2146 MiB
+    let expected_vision_extra = vision_dev + prepared_target + vision_const + vision_transient;
+    let expected_decode_extra = head_dev + prepared_target + head_const;
+    assert_eq!(mesh_oh.rank0_auxiliary_weight_bytes, Some(head_dev));
+    assert_eq!(
+        mesh_oh.rank0_total_extra_bytes(),
+        expected_vision_extra.max(expected_decode_extra),
+        "Rank 0 total extra must equal exact disjoint max(decode, vision), never head+vision+vision_transient"
+    );
+    assert!(
+        mesh_oh.rank0_total_extra_bytes() < head_dev + vision_dev + prepared_target + vision_transient,
+        "O8-B4b: must not double-count head + vision + vision_transient"
+    );
+    assert_eq!(
+        mesh_oh.peer_device_overhead_bytes, prepared_target,
+        "O8-B4b: peer ranks (1..P) must pay target-only overhead with zero head/vision inflation"
+    );
+}

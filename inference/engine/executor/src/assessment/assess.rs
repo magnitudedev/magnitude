@@ -523,6 +523,22 @@ impl PreparedExecutionAssessment {
         )
     }
 
+    pub fn minimum_bank_floor_and_mesh_overhead(
+        &self,
+        context_limit: u64,
+        topology: &seismic::DeviceTopology,
+        executor: &seismic::Executor,
+        pricing: crate::platform::GraphPricing,
+    ) -> Option<(u64, crate::MeshRankOverhead)> {
+        self.forms.bank()?.minimum_floor_and_mesh_overhead(
+            &self.definition,
+            context_limit,
+            topology,
+            executor,
+            pricing,
+        )
+    }
+
     /// Cached [`Self::censuses`], computed once per prepared execution.
     pub fn target_census(&self) -> &TargetCensus {
         self.target_census.get_or_init(|| match &self.whole {
