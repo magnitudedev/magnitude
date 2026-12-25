@@ -457,8 +457,11 @@ projection dense for metal:
 # 512 rows a third stage was no faster, and 2 blocks cut the int8 GEMM of
 # q4g32s 13%, q8g32s and q3k 1% (runs 30053d, a8dd9f), while weights
 # whose GEMM spills at 128 registers (q4k, q6k, q2k, the iq formats: 200 to
-# 380 stack bytes) run 1.1 to 3.6x slower at 2; 1 is first, the smaller
-# worst-case gap. Entries with few output
+# 380 stack bytes) run 1.1 to 3.6x slower at 2. So 2 is the default where
+# every weight has direct scales without a bias over groups of at least 32,
+# whose fold is one product a group and fits 128 registers, and 1 elsewhere.
+# On an RTX 5060 Ti at 1024 rows of q4g32s, 2 blocks cut `attention_project`
+# 11 to 12%. Entries with few output
 # columns split either band over K up to 128 rows (grid z: 2 shares of
 # partials that `finalize` sums in part order). Measured on GB10 (17 to 512
 # rows, both paths, split 1/2/4, tiles 32/64/128): up to 64 rows want the
@@ -770,7 +773,7 @@ projection dense for cuda:
         threads_per_threadgroup (256, 1, 1)
         shared_bytes (3 * (64 * 144 + max(PACKED_ANY * SERVED * 10240, DENSE16_SINGLE_ANY * 16384)) + PACKED_ANY * SERVED * 2048)
     launch gemm when ORDERED_ANY == 0 and M > 64 and PLANES == 0:
-        params (ROTATE in [2, 1, 4] default least where (ROTATE == 1 and INT8 == 0 and SERVED == 1 and DENSE16_ALL == 1 and device.fp4_mma == 1 and device.units > 64 and device.shared_bytes_per_group >= 98304 and tiles(W, ceil_div(ceil_div(N, 16), 8)) >= 16) or ROTATE == 2, BLOCKS in [1, 2] default greatest where BLOCKS == 1 or (INT8 == 0 and SERVED == 1 and DENSE_ALL == 1 and (DENSE16_ALL == 1 or DENSE16_ANY == 0) and BLOCKS2_LAYOUT <= HALF_SM_SHARED and (DENSE16_ALL == 0 or device.fp4_mma == 0 or device.shared_bytes_per_group < 98304 or device.units <= 64 or tiles(W, ceil_div(ceil_div(N, 16), 8)) < 16)))
+        params (ROTATE in [2, 1, 4] default least where (ROTATE == 1 and INT8 == 0 and SERVED == 1 and DENSE16_ALL == 1 and device.fp4_mma == 1 and device.units > 64 and device.shared_bytes_per_group >= 98304 and tiles(W, ceil_div(ceil_div(N, 16), 8)) >= 16) or ROTATE == 2, BLOCKS in [1, 2] default greatest where BLOCKS == 1 or (INT8 == 1 and SERVED == 1 and each(W, N == 0 or (axis(W, CODES) != 8 and axis(W, COEFF) == 1 and axis(W, COEFF_BIAS) == 0 and axis(W, COEFF_GROUP) >= 32)) and BLOCKS2_LAYOUT <= HALF_SM_SHARED) or (INT8 == 0 and SERVED == 1 and DENSE_ALL == 1 and (DENSE16_ALL == 1 or DENSE16_ANY == 0) and BLOCKS2_LAYOUT <= HALF_SM_SHARED and (DENSE16_ALL == 0 or device.fp4_mma == 0 or device.shared_bytes_per_group < 98304 or device.units <= 64 or tiles(W, ceil_div(ceil_div(N, 16), 8)) < 16)))
         reads (INT8, K64, OPERAND)
         threadgroups (PARTED * DENSE16_SAME * ceil_div(sum(W, N), 128) + (1 - PARTED * DENSE16_SAME) * tiles(W, ceil_div(ceil_div(N, 16), 8)), ceil_div(M, 128 - 64 * (BLOCKS - 1) * (1 - INT8) * (2 - SERVED) * DENSE16_ALL), ZSPLIT * G)
         threads_per_threadgroup (256, 1, 1)
