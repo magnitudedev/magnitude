@@ -1,9 +1,9 @@
 import { useLayoutEffect, useRef, useState, type ReactNode } from "react"
 import { flushSync } from "react-dom"
 import { Option } from "effect"
-import { Atom, Result, useAtomValue } from "@effect-atom/atom-react"
-import type { ContextUsage, MentionCandidate, PendingMessage, RawMentionOccurrence, RawMessageUpload, Skill } from "@magnitudedev/sdk"
-import { type PendingUpload, type SessionDraft, uploadProblem, useAgentClient } from "@magnitudedev/client-common"
+import { Atom, type Registry, Result, useAtomValue } from "@effect-atom/atom-react"
+import type { ContextUsage, MentionCandidate, PendingMessage, RawMentionOccurrence, RawMessageUpload, SessionId, Skill } from "@magnitudedev/sdk"
+import { type PendingUpload, type PreparingUpload, preparingUploads, type SessionDraft, sessionDraft, uploadProblem, useAgentClient } from "@magnitudedev/client-common"
 import { ArrowLeftIcon, ArrowsInSimpleIcon, ArrowsOutSimpleIcon, ArrowUpIcon, CircleNotchIcon, FileIcon, FolderIcon, LightningIcon, MagnifyingGlassIcon, PaperPlaneRightIcon, PencilSimpleIcon, PlusIcon, SquareIcon } from "@phosphor-icons/react"
 import { Popover } from "@base-ui/react/popover"
 import { FolderPicker, choosePath, useNativeOpenPath } from "../folder-picker"
@@ -56,6 +56,39 @@ export const fileToUpload = async (file: File, pasted = false): Promise<PendingU
     return { key, name: file.name, upload: { type: "raw_text_file", data, filename: file.name }, previewUrl: Option.none() }
   }
   return { key, name: file.name, upload: { type: "raw_file", data, filename: file.name, mediaType: file.type || "application/octet-stream" }, previewUrl: Option.none() }
+}
+
+/**
+ * Adds files to a conversation's draft. Each is listed as being read until it joins, so the message waits for it;
+ * one the user removes meanwhile does not join.
+ */
+export const attachFiles = async (registry: Registry.Registry, id: SessionId | null, files: FileList | ReadonlyArray<File>, pasted: boolean, notify: (text: string) => void) => {
+  const draft = sessionDraft(id)
+  const preparing = preparingUploads(id)
+  const reading = [...files].flatMap((file) => {
+    const problem = uploadProblem([...registry.get(draft).uploads, ...registry.get(preparing)], { name: pasted ? "The pasted image" : file.name, size: file.size, image: IMAGE_TYPES.some((type) => type === file.type) })
+    if (Option.isSome(problem)) {
+      notify(problem.value)
+      return []
+    }
+    const item: PreparingUpload = { key: `${Date.now()}-${Math.random()}`, name: pasted ? "Pasted image" : file.name, size: file.size }
+    registry.set(preparing, [...registry.get(preparing), item])
+    return [{ file, item }]
+  })
+  // Read side by side, so one that never ends holds up only itself.
+  await Promise.all(reading.map(async ({ file, item }, index) => {
+    // A dropped folder arrives as a File that cannot be read; the files beside it are still added.
+    const upload = await fileToUpload(file, pasted).catch(() => undefined)
+    if (!registry.get(preparing).includes(item)) return
+    if (upload === undefined) notify(`${file.name} could not be added. To include a folder, use + and choose it.`)
+    else {
+      // Files chosen together keep the order they were chosen in, whichever is read first.
+      const uploads = registry.get(draft).uploads
+      const later = uploads.findIndex((other) => reading.slice(index + 1).some((next) => next.item.key === other.key))
+      registry.set(draft, { ...registry.get(draft), uploads: uploads.toSpliced(later === -1 ? uploads.length : later, 0, { ...upload, key: item.key }) })
+    }
+    registry.set(preparing, registry.get(preparing).filter((other) => other !== item))
+  }))
 }
 
 /** The `@query` the caret is in, if any: an @ at the start or after a space, then no spaces. */
@@ -159,6 +192,9 @@ export function Composer({
   cwd,
   draft,
   setDraft,
+  preparing,
+  setPreparing,
+  onAttach,
   pending,
   running,
   canSend,
@@ -180,6 +216,9 @@ export function Composer({
   cwd: string
   draft: SessionDraft
   setDraft: (next: SessionDraft) => void
+  preparing: ReadonlyArray<PreparingUpload>
+  setPreparing: (next: ReadonlyArray<PreparingUpload>) => void
+  onAttach: (files: FileList | ReadonlyArray<File>, pasted: boolean) => void
   pending: ReadonlyArray<PendingMessage>
   running: boolean
   canSend: boolean
@@ -215,25 +254,6 @@ export function Composer({
       : unsearched,
   ).result
   const candidates: ReadonlyArray<MentionCandidate> = mention !== undefined && Result.isSuccess(candidatesResult) ? candidatesResult.value.candidates.slice(0, 8) : []
-
-  // Files are read one by one, which can take a moment; the draft they join is the one current when they are read.
-  const latest = useRef(draft)
-  latest.current = draft
-  const addFiles = async (list: FileList | ReadonlyArray<File>, pasted = false) => {
-    const added: Array<PendingUpload> = []
-    for (const file of [...list]) {
-      const problem = uploadProblem([...latest.current.uploads, ...added], { name: pasted ? "The pasted image" : file.name, size: file.size, image: IMAGE_TYPES.some((type) => type === file.type) })
-      if (Option.isSome(problem)) {
-        notify(problem.value)
-        continue
-      }
-      // A dropped folder arrives as a File that cannot be read; the files beside it are still added.
-      const upload = await fileToUpload(file, pasted).catch(() => undefined)
-      if (upload === undefined) notify(`${file.name} could not be added. To include a folder, use + and choose it.`)
-      else added.push(upload)
-    }
-    if (added.length > 0) setDraft({ ...latest.current, uploads: [...latest.current.uploads, ...added] })
-  }
 
   // The new text is committed before the caret moves, in the same event, so nothing typed next lands where the
   // re-render would have left the caret.
@@ -356,7 +376,7 @@ export function Composer({
           setDragging(false)
           if (shouldInterceptDrop(event.dataTransfer)) {
             event.preventDefault()
-            void addFiles(event.dataTransfer.files)
+            onAttach(event.dataTransfer.files, false)
           }
         }}
         data-dragging={dragging}
@@ -364,7 +384,7 @@ export function Composer({
         data-expanded={expanded || undefined}
         className="chat-composer rounded-xl border border-slate-300 bg-white p-3 transition-colors dark:border-slate-700 dark:bg-slate-850"
       >
-        {(draft.uploads.length > 0 || draft.saved.length > 0) && (
+        {(draft.uploads.length > 0 || draft.saved.length > 0 || preparing.length > 0) && (
           <div className="mb-2 flex flex-wrap gap-1.5">
             {draft.saved.map((file, index) => (
               <SavedFileChip key={`saved-${file.id}-${index}`} file={file} onRemove={() => setDraft({ ...draft, saved: draft.saved.filter((_, i) => i !== index) })} />
@@ -379,6 +399,15 @@ export function Composer({
                   <span className="truncate">{upload.name}</span>
                 </span>
                 <button type="button" aria-label={`Remove ${upload.name}`} className="chat-chip-remove" onClick={() => setDraft({ ...draft, uploads: draft.uploads.filter((item) => item.key !== upload.key) })}>×</button>
+              </span>
+            ))}
+            {preparing.map((item) => (
+              <span key={item.key} className="chat-chip" aria-busy="true">
+                <span className="chat-chip-open">
+                  <CircleNotchIcon aria-hidden="true" className="shrink-0 motion-safe:animate-spin" />
+                  <span className="truncate">{item.name}</span>
+                </span>
+                <button type="button" aria-label={`Remove ${item.name}`} className="chat-chip-remove" onClick={() => setPreparing(preparing.filter((other) => other !== item))}>×</button>
               </span>
             ))}
           </div>
@@ -462,7 +491,7 @@ export function Composer({
               if (pasted.length > 0) return
               if (images.length > 0) {
                 event.preventDefault()
-                void addFiles(images, true)
+                onAttach(images, true)
               }
             }}
             onKeyDown={(event) => {
@@ -534,7 +563,7 @@ export function Composer({
         <div className="mt-3 flex items-end justify-between gap-2">
           <div className="flex shrink-0 items-center">
             <input ref={files} type="file" multiple hidden onChange={(event) => {
-              if (event.target.files) void addFiles(event.target.files)
+              if (event.target.files) onAttach(event.target.files, false)
               event.target.value = ""
             }} />
             <AddMenu cwd={cwd} input={inputRef} onSkill={chooseSkill} onFiles={(paths) => mentionPaths(paths, "file")} onFolder={(path) => mentionPaths([path], "directory")} onUpload={() => files.current?.click()} />

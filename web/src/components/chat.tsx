@@ -27,6 +27,7 @@ import {
   localModelResidency,
   reasoningEffortFor,
   mergeDrafts,
+  preparingUploads,
   restoreToDraft,
   selectedSession,
   sessionDraft,
@@ -43,7 +44,7 @@ import { SkeletonLine } from "./page-skeletons"
 import { errorText, none, number, value } from "./chat/shared"
 import { ChatTitle } from "./chat/chat-title"
 import { PermissionsPicker } from "./chat/permissions-picker"
-import { Composer } from "./chat/composer"
+import { attachFiles, Composer } from "./chat/composer"
 import { clearLastFolder, readLastFolder, saveLastFolder } from "./chat/folder"
 import { ModelPicker, type PickerModel } from "./chat/model-picker"
 import { SessionFolderPicker } from "./chat/session-folder-picker"
@@ -116,6 +117,8 @@ function ChatView({
   const draftAtom = sessionDraft(id)
   const draft = useAtomValue(draftAtom)
   const setDraft = useAtomSet(draftAtom)
+  const preparing = useAtomValue(preparingUploads(id))
+  const setPreparing = useAtomSet(preparingUploads(id))
   const watch = id ? client.Session.WatchSession({ sessionId: id }) : unwatched
   const watched = useAtomValue(watch).result
   const state = Result.isSuccess(watched) ? watched.value : null
@@ -284,7 +287,7 @@ function ChatView({
   }, [])
 
   const visionBlocked = model !== undefined && !model.architecture.input_modalities.includes("image") && hasPendingImageUpload(draft.uploads)
-  const canSend = draftSendable(draft) && request !== null && !visionBlocked && !submitting && !sendState.waiting && (!id || !!view)
+  const canSend = draftSendable(draft, preparing) && request !== null && !visionBlocked && !submitting && !sendState.waiting && (!id || !!view)
   const submit = async () => {
     if (visionBlocked) {
       setNotice("This model cannot view images. Choose a vision model or remove the attached image.")
@@ -494,6 +497,9 @@ function ChatView({
               cwd={cwd}
               draft={draft}
               setDraft={setDraft}
+              preparing={preparing}
+              setPreparing={setPreparing}
+              onAttach={(files, pasted) => void attachFiles(registry, id, files, pasted, setNotice)}
               pending={view?.transcript.pending ?? []}
               running={running}
               canSend={canSend}

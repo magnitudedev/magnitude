@@ -25,4 +25,10 @@ describe("attaching files", () => {
     expect(Option.isSome(uploadProblem(twenty, { name: "one-more.txt", size: 10, image: false }))).toBe(true)
     expect(uploadProblem([pending(20 * MB)], { name: "report.pdf", size: 6 * MB, image: false })).toEqual(Option.some("Attachments to one message can total up to 25 MB, so report.pdf was not attached."))
   })
+
+  it("counts files that are still being read toward the limits", () => {
+    const reading = [{ key: "a", name: "video.mov", size: 20 * MB }]
+    expect(Option.isSome(uploadProblem(reading, { name: "report.pdf", size: 6 * MB, image: false }))).toBe(true)
+    expect(Option.isNone(uploadProblem(reading, { name: "report.pdf", size: 5 * MB, image: false }))).toBe(true)
+  })
 })
