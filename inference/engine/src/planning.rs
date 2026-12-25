@@ -370,10 +370,16 @@ fn promote_streamed_prefill<C: HeldCharge>(
     } else {
         streamed_prefill_max_rows(current_rows, base_places)
     };
+    let refused = |rows: usize, reason: std::fmt::Arguments<'_>| {
+        tracing::info!("prompt launches stay at {current_rows} rows, not {rows}: {reason}");
+    };
     if max_rows <= current_rows {
+        refused(PROMOTED_PREFILL_ROWS[2], format_args!("{base_places} places chain a prompt"));
         return streamed;
     }
+    let unpriced = |rows| refused(rows, format_args!("the plan has no measured price"));
     let Priced::Measured(base_plan_prices) = base_prices else {
+        unpriced(max_rows);
         return streamed;
     };
     let base_held_pass = streamed.charge().held_pass.get() as u64;
@@ -382,6 +388,7 @@ fn promote_streamed_prefill<C: HeldCharge>(
         &manifest.definition,
         base_held_pass,
     ) else {
+        unpriced(max_rows);
         return streamed;
     };
     for rows in PROMOTED_PREFILL_ROWS {
@@ -390,11 +397,16 @@ fn promote_streamed_prefill<C: HeldCharge>(
         }
         let mut promoted_manifest = manifest.clone();
         promoted_manifest.service.prefill = PrefillAllowance::Explicit(rows);
-        let Ok(promoted_resident) = plan_resident(&promoted_manifest, selected) else {
-            continue;
+        let promoted_resident = match plan_resident(&promoted_manifest, selected) {
+            Ok(resident) => resident,
+            Err(error) => {
+                refused(rows, format_args!("{error}"));
+                continue;
+            }
         };
         let promoted_prices = plan_prices(measurements, &promoted_resident);
         let Priced::Measured(promoted_plan_prices) = &promoted_prices else {
+            unpriced(rows);
             continue;
         };
         let promoted_short = match form {
@@ -412,31 +424,48 @@ fn promote_streamed_prefill<C: HeldCharge>(
             },
         };
         let Some(promoted_short) = promoted_short else {
+            refused(rows, format_args!("no streamed plan fits the budget"));
             continue;
         };
-        let Ok(promoted_streamed) =
-            promoted_short.streamed(&promoted_manifest.definition, &promoted_prices, budget)
-        else {
-            continue;
+        let promoted_streamed = match promoted_short.streamed(
+            &promoted_manifest.definition,
+            &promoted_prices,
+            budget,
+        ) {
+            Ok(streamed) => streamed,
+            Err(error) => {
+                refused(rows, format_args!("{error}"));
+                continue;
+            }
         };
         let Some(promoted_bank) = promoted_streamed.draft().load().expert_bank() else {
             continue;
         };
-        if base_bank.whole() && !promoted_bank.whole() {
+        if base_bank.whole() && !promoted_bank.whole()
+            || !streamed_prefill_retains_bank(
+                base_slots,
+                base_host_slots,
+                promoted_bank.slots,
+                promoted_bank.host_slots,
+                promoted_bank.floor(),
+                promoted_bank.places,
+            )
+        {
+            refused(
+                rows,
+                format_args!(
+                    "the bank keeps {} of {base_slots} slots and {} of {base_host_slots} host slots, {} places",
+                    promoted_bank.slots, promoted_bank.host_slots, promoted_bank.places,
+                ),
+            );
             continue;
         }
         if base_elastic_home && !elastic_home(&promoted_streamed) {
+            refused(rows, format_args!("a short context would not hold every expert"));
             continue;
         }
-        if !streamed_prefill_retains_bank(
-            base_slots,
-            base_host_slots,
-            promoted_bank.slots,
-            promoted_bank.host_slots,
-            promoted_bank.floor(),
-            promoted_bank.places,
-        ) || check_recording(&promoted_streamed).is_err()
-        {
+        if let Err(error) = check_recording(&promoted_streamed) {
+            refused(rows, format_args!("{error}"));
             continue;
         }
         let promoted_held_pass = promoted_streamed.charge().held_pass.get() as u64;
@@ -445,6 +474,7 @@ fn promote_streamed_prefill<C: HeldCharge>(
             &promoted_manifest.definition,
             promoted_held_pass,
         ) else {
+            unpriced(rows);
             continue;
         };
         // Both plans run short contexts from a resident bank (zero
@@ -461,6 +491,7 @@ fn promote_streamed_prefill<C: HeldCharge>(
         if streamed_prefill_cost_improves(base_costs, promoted_costs) || elastic_home_upgrade {
             return promoted_streamed;
         }
+        refused(rows, format_args!("priced {promoted_costs:?} against {base_costs:?}"));
     }
     streamed
 }
