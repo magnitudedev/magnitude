@@ -2961,6 +2961,32 @@ impl ModelLoadPlan {
             .ok_or_else(overflow)
     }
 
+    /// Device-store weight bytes of target + optional drafter head alone
+    /// (excluding mutually-exclusive vision weights, which never coexist with
+    /// decode steady state). Used as a strict O(1) lower bound before walking
+    /// whole-model memory relaxation ladders.
+    pub(crate) fn target_and_head_device_weight_bytes(
+        &self,
+        split_host: bool,
+    ) -> Result<u64, String> {
+        let overflow = || "resident target+head device weight byte count overflow".to_owned();
+        let [target, head, _vision] = self.weight_demands()?;
+        [target, head]
+            .into_iter()
+            .try_fold(0u64, |acc, demand| {
+                let bytes = if split_host {
+                    demand.device
+                } else {
+                    demand
+                        .device
+                        .checked_add(demand.upload)?
+                        .checked_add(demand.shared)?
+                };
+                acc.checked_add(bytes)
+            })
+            .ok_or_else(overflow)
+    }
+
     /// The model's weights as its files store them, by where the load holds
     /// them as it runs ([`WeightPlacement`]).
     pub fn weight_placement(&self) -> Result<WeightPlacement, String> {
@@ -4131,6 +4157,18 @@ impl ModelLoadPlan {
     /// fitting under a tight memory budget.
     pub(crate) fn has_streamed_embedding_fallback(&self) -> bool {
         self.streamed_embedding.is_some()
+    }
+
+    /// Upper bound on device weight bytes that [`Self::with_streamed_embedding`]
+    /// can reclaim (`0` when no streamed-embedding fallback exists): the whole
+    /// target embedding table's storage bytes.
+    pub(crate) fn streamed_embedding_reclaim_bytes(&self) -> u64 {
+        let Some(streamed) = &self.streamed_embedding else {
+            return 0;
+        };
+        self.target_weight(streamed.role)
+            .and_then(|whole| self.weight_storage_bytes(whole).ok())
+            .unwrap_or(0)
     }
 
     /// Replace the target's opportunistically whole embedding weight with its

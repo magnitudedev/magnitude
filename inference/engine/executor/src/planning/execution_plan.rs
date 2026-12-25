@@ -184,12 +184,44 @@ pub(crate) enum RelaxationStep {
     StreamedEmbedding,
 }
 
+/// Form subset materialized by [`ExecutionPlanDraft::floor_forms_at_bound`]:
+/// primary preparation builds every form, while relaxed rungs build only the
+/// exact form(s) their stage actually evaluates (eliminating unused sibling
+/// certifications and peak memory).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum FloorFormsMode {
+    /// Primary preparation: full banked (with windowed rungs) + resident.
+    Full,
+    /// Relaxed `WholeStreamable`: bank only when `ceiling == experts` (no
+    /// windowed rungs) + resident.
+    WholeStreamable,
+    /// Relaxed `StreamedBank`: bank only (with windowed rungs), skipping
+    /// resident certification completely.
+    StreamedBank,
+    /// Relaxed `WholeUnstreamed`: resident only, skipping bank completely.
+    ResidentOnly,
+}
+
 /// Cache key for lazily materialized relaxed [`FloorForms`] rungs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct RelaxedFormKey {
+    pub(crate) mode: FloorFormsMode,
     pub(crate) streamed_embedding: bool,
     pub(crate) streamed_normalized: bool,
     pub(crate) step: Option<RelaxationStep>,
+}
+
+/// Strict O(1) mathematical upper bounds on how many bytes each relaxation
+/// axis can save from the unrelaxed primary charge's `deficit_bytes`. When
+/// `!single_allocation_short` and an axis's upper bound is strictly below
+/// `deficit_bytes`, that axis is mathematically unable to rescue the shortfall
+/// and is pruned in O(1) with zero graph materializations.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct RelaxableCeiling {
+    pub(crate) deficit_bytes: u64,
+    pub(crate) max_drafting_slots_savings: u64,
+    pub(crate) max_decode_rows_savings: u64,
+    pub(crate) max_streamed_embedding_alone_savings: u64,
 }
 
 /// The most launches a prompt group chains for `context_limit` under `limits`:
@@ -724,6 +756,13 @@ impl ExecutionPlanDraft {
             Ok(ceiling) => ceiling,
             Err(NoBank::Unstreamed(reason)) => {
                 let mut outcome = self.place_whole_resident(definition, bound, held, budget, confirm, &mut figures, &reason)?;
+                let split_host = matches!(self.device.host, Some(HostTier::Linked));
+                let whole_weight_floor = self
+                    .load
+                    .target_and_head_device_weight_bytes(split_host)
+                    .map_err(PlanError::ResourcePlanning)?;
+                let embed_reclaim = self.load.streamed_embedding_reclaim_bytes();
+                let max_room = budget.device.available.max(budget.capacity());
                 for step in self.relaxation_ladder(RelaxationStage::WholeUnstreamed, self.bank_decode_rows()) {
                     let short_single = match &outcome {
                         Ok(_) => break,
@@ -737,6 +776,9 @@ impl ExecutionPlanDraft {
                             continue;
                         }
                         RelaxationStep::StreamedEmbedding => {
+                            if whole_weight_floor.saturating_sub(embed_reclaim) > max_room {
+                                continue;
+                            }
                             if let Some(streamed) = self.apply_relaxation(step, definition)? {
                                 let retry = streamed.place(definition, bound, prices, held, budget, confirm)?;
                                 if matches!(retry.outcome, Placing::Whole { .. }) {
@@ -745,7 +787,11 @@ impl ExecutionPlanDraft {
                             }
                             continue;
                         }
-                        _ => {}
+                        _ => {
+                            if whole_weight_floor > max_room {
+                                continue;
+                            }
+                        }
                     }
                     let Some(stepped) = self.apply_relaxation(step, definition)? else {
                         continue;
@@ -801,14 +847,34 @@ impl ExecutionPlanDraft {
                 }
             }
         };
+        let split_host = matches!(self.device.host, Some(HostTier::Linked));
+        let whole_weight_floor = if self.load.bank.is_some() {
+            self.load
+                .clone()
+                .unbanked()
+                .target_and_head_device_weight_bytes(split_host)
+                .map_err(PlanError::ResourcePlanning)?
+        } else {
+            self.load
+                .target_and_head_device_weight_bytes(split_host)
+                .map_err(PlanError::ResourcePlanning)?
+        };
+        let embed_reclaim = self.load.streamed_embedding_reclaim_bytes();
+        let max_room = whole_budget.device.available.max(whole_budget.capacity());
         for step in self.relaxation_ladder(RelaxationStage::WholeStreamable, self.bank_decode_rows()) {
             if step == RelaxationStep::StreamedEmbedding {
+                if whole_weight_floor.saturating_sub(embed_reclaim) > max_room {
+                    continue;
+                }
                 if let Some(streamed) = self.apply_relaxation(step, definition)? {
                     let retry = streamed.place(definition, bound, prices, held, budget, confirm)?;
                     if matches!(retry.outcome, Placing::Whole { .. }) {
                         return Ok(retry);
                     }
                 }
+                continue;
+            }
+            if whole_weight_floor > max_room {
                 continue;
             }
             let Some(stepped) = self.apply_relaxation(step, definition)? else {
@@ -4339,12 +4405,20 @@ pub struct HeldForm<T = ()> {
     pub(crate) relaxed: Option<std::sync::Arc<RelaxedFloorCache>>,
 }
 
-/// Lazy cache of relaxed [`FloorForms`] rungs materialized on shortfall from
-/// the primary unrelaxed draft along [`ExecutionPlanDraft::relaxation_ladder`].
+/// Metadata for lazily materializing relaxed [`FloorForms`] rungs on
+/// shortfall from the primary unrelaxed draft along
+/// [`ExecutionPlanDraft::relaxation_ladder`].
+///
+/// Materialized rungs are never retained on [`RelaxedFloorCache`] itself (which
+/// lives inside long-lived `PreparedModelAssessment` cache entries); instead
+/// they are memoized transiently inside the active
+/// [`crate::assessment::ContextBoundsCacheScope`] and dropped completely when
+/// assessment finishes.
 pub(crate) struct RelaxedFloorCache {
     base_draft: ExecutionPlanDraft,
     bound: HeldBound,
-    rungs: std::sync::Mutex<std::collections::HashMap<RelaxedFormKey, Option<std::sync::Arc<FloorForms>>>>,
+    #[cfg(test)]
+    materialize_calls: std::sync::atomic::AtomicUsize,
 }
 
 impl RelaxedFloorCache {
@@ -4352,7 +4426,8 @@ impl RelaxedFloorCache {
         std::sync::Arc::new(Self {
             base_draft,
             bound,
-            rungs: std::sync::Mutex::new(std::collections::HashMap::new()),
+            #[cfg(test)]
+            materialize_calls: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -4362,9 +4437,13 @@ impl RelaxedFloorCache {
         draft: &ExecutionPlanDraft,
         definition: &ModelDefinition,
     ) -> Result<Option<std::sync::Arc<FloorForms>>, crate::assessment::AssessmentError> {
-        if let Some(cached) = self.rungs.lock().expect("relaxed floor cache lock poisoned").get(&key) {
-            return Ok(cached.clone());
+        let cache_id = std::ptr::from_ref(self) as usize;
+        if let Some(cached) = crate::assessment::assess::scoped_relaxed_rung_get(cache_id, key) {
+            return Ok(cached);
         }
+        #[cfg(test)]
+        self.materialize_calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let _scope = crate::programs::graph::sizing::SizingScope::enter_with_device(
             draft.device().properties(),
         );
@@ -4374,6 +4453,7 @@ impl RelaxedFloorCache {
             |d| crate::assessment::StructuralCharge::of(definition, d).map(|charge| (charge, ())),
             None::<fn(&HeldForm<()>)>,
             false,
+            key.mode,
         ) {
             Ok((mut forms, _)) => {
                 forms.release_target_cache();
@@ -4382,9 +4462,8 @@ impl RelaxedFloorCache {
             Err(crate::assessment::AssessmentError::Plan(_)) => None,
             Err(error) => return Err(error),
         };
-        let mut guard = self.rungs.lock().expect("relaxed floor cache lock poisoned");
-        let entry = guard.entry(key).or_insert_with(|| built);
-        Ok(entry.clone())
+        crate::assessment::assess::scoped_relaxed_rung_insert(cache_id, key, built.clone());
+        Ok(built)
     }
 }
 
@@ -4684,11 +4763,71 @@ impl FloorForms {
         self.primary().relaxed.as_ref()
     }
 
+    #[cfg(test)]
+    pub(crate) fn relaxed_materialize_calls(&self) -> usize {
+        self.relaxed_cache().map_or(0, |cache| {
+            cache
+                .materialize_calls
+                .load(std::sync::atomic::Ordering::Relaxed)
+        })
+    }
+
+    /// Strict O(1) mathematical lower bounds on device bytes required to hold
+    /// this model whole at `context_limit`:
+    /// `(exact_floor, prefill_relaxed_floor)`.
+    ///
+    /// - `exact_floor = target_dev + max(head_dev, vision_dev) + exact_target_state_bytes`,
+    ///   which is invariant under `DraftingSlots`, `DecodeRows`, and (less
+    ///   `embed_reclaim`) `StreamedEmbedding`.
+    /// - `prefill_relaxed_floor = target_dev + max(head_dev, vision_dev) + min_target_history_bytes`,
+    ///   which additionally bounds `PrefillRows` (where smaller `max_launch_rows`
+    ///   can slightly reduce history granule rounding).
+    pub(crate) fn min_whole_device_floor_bytes(
+        &self,
+        context_limit: u64,
+        topology: &seismic::DeviceTopology,
+        executor: &seismic::Executor,
+    ) -> (u64, u64) {
+        if let Some(resident) = self.resident() {
+            return resident
+                .structure
+                .min_whole_device_floor_bytes(context_limit, topology, executor);
+        }
+        match self.bank() {
+            Some(bank) => bank.form.structure.min_bank_whole_device_floor_bytes(
+                bank.experts,
+                context_limit,
+                topology,
+                executor,
+            ),
+            None => (0, 0),
+        }
+    }
+
+    /// Strict O(1) mathematical lower bounds on device bytes required to run
+    /// this model streamed at `context_limit` (even at 0 bank slots):
+    /// `(exact_floor, prefill_relaxed_floor)`.
+    pub(crate) fn min_streamed_device_floor_bytes(
+        &self,
+        context_limit: u64,
+        topology: &seismic::DeviceTopology,
+        executor: &seismic::Executor,
+    ) -> (u64, u64) {
+        self.primary()
+            .structure
+            .min_streamed_device_floor_bytes(context_limit, topology, executor)
+    }
+
     /// Lazily walk [`RelaxationStage::WholeStreamable`] rungs (matching
-    /// `ExecutionPlanDraft::place` before falling from Whole to Streamed).
+    /// `ExecutionPlanDraft::place` before falling from Whole to Streamed),
+    /// pruning impossible branches in O(1) and gating each monotone ladder
+    /// (`DraftingSlots`, `PrefillRows`) by its tightest rung first so failing
+    /// models never materialize intermediate rungs.
     pub(crate) fn for_each_relaxed_whole_streamable<R>(
         &self,
         definition: &ModelDefinition,
+        min_whole_floors: (u64, u64),
+        max_device_available: u64,
         mut try_rung: impl FnMut(&FloorForms) -> Result<std::ops::ControlFlow<R, ()>, crate::assessment::AssessmentError>,
     ) -> Result<Option<R>, crate::assessment::AssessmentError> {
         type TryRung<'a, R> = &'a mut dyn FnMut(
@@ -4700,57 +4839,107 @@ impl FloorForms {
         let Some(cache) = self.relaxed_cache() else {
             return Ok(None);
         };
+        let (exact_floor, prefill_floor) = min_whole_floors;
+        let embed_reclaim = cache.base_draft.load().streamed_embedding_reclaim_bytes();
+        if prefill_floor.saturating_sub(embed_reclaim) > max_device_available {
+            return Ok(None);
+        }
         let walk_inner = |base: &ExecutionPlanDraft,
                           streamed_embedding: bool,
+                          base_exact_floor: u64,
+                          base_prefill_floor: u64,
                           try_rung: TryRung<'_, R>|
          -> Result<Option<R>, crate::assessment::AssessmentError> {
-            for step in base.relaxation_ladder(RelaxationStage::WholeStreamable, base.bank_decode_rows()) {
-                if step == RelaxationStep::StreamedEmbedding {
-                    continue;
-                }
+            let steps = base.relaxation_ladder(RelaxationStage::WholeStreamable, base.bank_decode_rows());
+            let try_step = |step: RelaxationStep, try_rung: TryRung<'_, R>|
+             -> Result<Option<R>, crate::assessment::AssessmentError> {
                 let Some(stepped) = base.apply_relaxation(step, definition)? else {
-                    continue;
+                    return Ok(None);
                 };
                 let key = RelaxedFormKey {
+                    mode: FloorFormsMode::WholeStreamable,
                     streamed_embedding,
                     streamed_normalized: false,
                     step: Some(step),
                 };
                 let Some(forms) = cache.materialize(key, &stepped, definition)? else {
-                    continue;
+                    return Ok(None);
                 };
-                if let std::ops::ControlFlow::Break(found) = try_rung(&forms)? {
-                    return Ok(Some(found));
+                match try_rung(&forms)? {
+                    std::ops::ControlFlow::Break(found) => Ok(Some(found)),
+                    std::ops::ControlFlow::Continue(()) => Ok(None),
+                }
+            };
+            // Monotonicity gate: test the tightest `DraftingSlots` rung first;
+            // if even `DraftingSlots(1)` does not fit, skip all larger slot rungs.
+            if base_exact_floor <= max_device_available {
+                if let Some(&tightest_draft) = steps
+                    .iter()
+                    .rev()
+                    .find(|s| matches!(s, RelaxationStep::DraftingSlots(_)))
+                {
+                    if let Some(found) = try_step(tightest_draft, try_rung)? {
+                        return Ok(Some(found));
+                    }
+                }
+            }
+            // Monotonicity gate: test the tightest `PrefillRows` rung first;
+            // if even `WHOLE_PREFILL_ROWS_FLOOR` does not fit, skip larger rungs.
+            if base_prefill_floor <= max_device_available {
+                if let Some(&tightest_prefill) = steps
+                    .iter()
+                    .rev()
+                    .find(|s| matches!(s, RelaxationStep::PrefillRows { .. }))
+                {
+                    if let Some(found) = try_step(tightest_prefill, try_rung)? {
+                        return Ok(Some(found));
+                    }
                 }
             }
             Ok(None)
         };
-        if let Some(found) = walk_inner(&cache.base_draft, false, &mut try_rung)? {
-            return Ok(Some(found));
+        if prefill_floor <= max_device_available {
+            if let Some(found) = walk_inner(&cache.base_draft, false, exact_floor, prefill_floor, &mut try_rung)? {
+                return Ok(Some(found));
+            }
         }
-        if let Some(streamed) = cache.base_draft.with_streamed_embedding(definition)? {
-            let key = RelaxedFormKey {
-                streamed_embedding: true,
-                streamed_normalized: false,
-                step: None,
-            };
-            if let Some(forms) = cache.materialize(key, &streamed, definition)? {
-                if let std::ops::ControlFlow::Break(found) = try_rung(&forms)? {
+        if embed_reclaim > 0 && prefill_floor.saturating_sub(embed_reclaim) <= max_device_available {
+            if let Some(streamed) = cache.base_draft.with_streamed_embedding(definition)? {
+                let s_exact = exact_floor.saturating_sub(embed_reclaim);
+                let s_prefill = prefill_floor.saturating_sub(embed_reclaim);
+                if s_exact <= max_device_available {
+                    let key = RelaxedFormKey {
+                        mode: FloorFormsMode::WholeStreamable,
+                        streamed_embedding: true,
+                        streamed_normalized: false,
+                        step: None,
+                    };
+                    if let Some(forms) = cache.materialize(key, &streamed, definition)? {
+                        if let std::ops::ControlFlow::Break(found) = try_rung(&forms)? {
+                            return Ok(Some(found));
+                        }
+                    }
+                }
+                if let Some(found) = walk_inner(&streamed, true, s_exact, s_prefill, &mut try_rung)? {
                     return Ok(Some(found));
                 }
-            }
-            if let Some(found) = walk_inner(&streamed, true, &mut try_rung)? {
-                return Ok(Some(found));
             }
         }
         Ok(None)
     }
 
     /// Lazily walk [`RelaxationStage::WholeUnstreamed`] rungs (matching
-    /// `ExecutionPlanDraft::place` unstreamed rescue ladder).
+    /// `ExecutionPlanDraft::place` unstreamed rescue ladder), pruning
+    /// impossible branches in O(1) using both the exact non-relaxable floor
+    /// and step-specific savings ceilings against `ceiling.deficit_bytes`, and
+    /// gating each monotone ladder (`DraftingSlots`, `PrefillRows`) by its
+    /// tightest rung first.
     pub(crate) fn for_each_relaxed_whole_unstreamed<R>(
         &self,
         definition: &ModelDefinition,
+        min_whole_floors: (u64, u64),
+        max_device_available: u64,
+        ceiling: RelaxableCeiling,
         mut single_allocation_short: bool,
         mut try_rung: impl FnMut(&FloorForms) -> Result<std::ops::ControlFlow<R, bool>, crate::assessment::AssessmentError>,
     ) -> Result<Option<R>, crate::assessment::AssessmentError> {
@@ -4763,56 +4952,150 @@ impl FloorForms {
         let Some(cache) = self.relaxed_cache() else {
             return Ok(None);
         };
+        let (exact_floor, prefill_floor) = min_whole_floors;
+        let embed_reclaim = cache.base_draft.load().streamed_embedding_reclaim_bytes();
+        let active_floor = if single_allocation_short { prefill_floor } else { exact_floor };
+        if active_floor.saturating_sub(embed_reclaim) > max_device_available {
+            return Ok(None);
+        }
+        let can_cover = |max_savings: u64, single_alloc: bool| {
+            single_alloc || ceiling.deficit_bytes == 0 || max_savings >= ceiling.deficit_bytes
+        };
         let walk_inner = |base: &ExecutionPlanDraft,
                           streamed_embedding: bool,
+                          base_exact_floor: u64,
+                          base_prefill_floor: u64,
+                          extra_savings: u64,
                           single_alloc: &mut bool,
                           try_rung: TryRung<'_, R>|
          -> Result<Option<R>, crate::assessment::AssessmentError> {
-            for step in base.relaxation_ladder(RelaxationStage::WholeUnstreamed, base.bank_decode_rows()) {
-                match step {
-                    RelaxationStep::StreamedEmbedding => continue,
-                    RelaxationStep::PrefillRows { single_allocation_only: true, .. }
-                        if !*single_alloc =>
-                    {
-                        continue;
-                    }
-                    _ => {}
-                }
+            let steps = base.relaxation_ladder(RelaxationStage::WholeUnstreamed, base.bank_decode_rows());
+            let try_step = |step: RelaxationStep, single_alloc: &mut bool, try_rung: TryRung<'_, R>|
+             -> Result<Option<R>, crate::assessment::AssessmentError> {
                 let Some(stepped) = base.apply_relaxation(step, definition)? else {
-                    continue;
+                    return Ok(None);
                 };
                 let key = RelaxedFormKey {
+                    mode: FloorFormsMode::ResidentOnly,
                     streamed_embedding,
                     streamed_normalized: false,
                     step: Some(step),
                 };
                 let Some(forms) = cache.materialize(key, &stepped, definition)? else {
-                    continue;
+                    return Ok(None);
                 };
                 match try_rung(&forms)? {
-                    std::ops::ControlFlow::Break(found) => return Ok(Some(found)),
-                    std::ops::ControlFlow::Continue(next_single) => *single_alloc = next_single,
+                    std::ops::ControlFlow::Break(found) => Ok(Some(found)),
+                    std::ops::ControlFlow::Continue(next_single) => {
+                        *single_alloc = next_single;
+                        Ok(None)
+                    }
+                }
+            };
+            // 1. Monotonicity gate for `DraftingSlots`: test `DraftingSlots(1)` only.
+            if base_exact_floor <= max_device_available
+                && can_cover(
+                    ceiling.max_drafting_slots_savings.saturating_add(extra_savings),
+                    *single_alloc,
+                )
+            {
+                if let Some(&tightest_draft) = steps
+                    .iter()
+                    .rev()
+                    .find(|s| matches!(s, RelaxationStep::DraftingSlots(_)))
+                {
+                    if let Some(found) = try_step(tightest_draft, single_alloc, try_rung)? {
+                        return Ok(Some(found));
+                    }
+                }
+            }
+            // 2. Monotonicity gate for `PrefillRows` (only when `single_alloc` short).
+            if *single_alloc && base_prefill_floor <= max_device_available {
+                if let Some(&tightest_prefill) = steps
+                    .iter()
+                    .rev()
+                    .find(|s| matches!(s, RelaxationStep::PrefillRows { .. }))
+                {
+                    if let Some(found) = try_step(tightest_prefill, single_alloc, try_rung)? {
+                        return Ok(Some(found));
+                    }
+                }
+            }
+            // 3. `DecodeRows(8)` (single rung).
+            if base_exact_floor <= max_device_available
+                && can_cover(
+                    ceiling.max_decode_rows_savings.saturating_add(extra_savings),
+                    *single_alloc,
+                )
+            {
+                if let Some(&decode_step) = steps
+                    .iter()
+                    .find(|s| matches!(s, RelaxationStep::DecodeRows(_)))
+                {
+                    if let Some(found) = try_step(decode_step, single_alloc, try_rung)? {
+                        return Ok(Some(found));
+                    }
                 }
             }
             Ok(None)
         };
-        if let Some(found) = walk_inner(&cache.base_draft, false, &mut single_allocation_short, &mut try_rung)? {
-            return Ok(Some(found));
-        }
-        if let Some(streamed) = cache.base_draft.with_streamed_embedding(definition)? {
-            let key = RelaxedFormKey {
-                streamed_embedding: true,
-                streamed_normalized: false,
-                step: None,
-            };
-            if let Some(forms) = cache.materialize(key, &streamed, definition)? {
-                match try_rung(&forms)? {
-                    std::ops::ControlFlow::Break(found) => return Ok(Some(found)),
-                    std::ops::ControlFlow::Continue(next_single) => single_allocation_short = next_single,
-                }
-            }
-            if let Some(found) = walk_inner(&streamed, true, &mut single_allocation_short, &mut try_rung)? {
+        if active_floor <= max_device_available {
+            if let Some(found) = walk_inner(
+                &cache.base_draft,
+                false,
+                exact_floor,
+                prefill_floor,
+                0,
+                &mut single_allocation_short,
+                &mut try_rung,
+            )? {
                 return Ok(Some(found));
+            }
+        }
+        if embed_reclaim > 0 {
+            let s_exact = exact_floor.saturating_sub(embed_reclaim);
+            let s_prefill = prefill_floor.saturating_sub(embed_reclaim);
+            let s_active = if single_allocation_short { s_prefill } else { s_exact };
+            let max_streamed_total = ceiling
+                .max_streamed_embedding_alone_savings
+                .saturating_add(ceiling.max_decode_rows_savings);
+            if s_active <= max_device_available
+                && can_cover(max_streamed_total, single_allocation_short)
+            {
+                if let Some(streamed) = cache.base_draft.with_streamed_embedding(definition)? {
+                    if s_exact <= max_device_available
+                        && can_cover(
+                            ceiling.max_streamed_embedding_alone_savings,
+                            single_allocation_short,
+                        )
+                    {
+                        let key = RelaxedFormKey {
+                            mode: FloorFormsMode::ResidentOnly,
+                            streamed_embedding: true,
+                            streamed_normalized: false,
+                            step: None,
+                        };
+                        if let Some(forms) = cache.materialize(key, &streamed, definition)? {
+                            match try_rung(&forms)? {
+                                std::ops::ControlFlow::Break(found) => return Ok(Some(found)),
+                                std::ops::ControlFlow::Continue(next_single) => {
+                                    single_allocation_short = next_single;
+                                }
+                            }
+                        }
+                    }
+                    if let Some(found) = walk_inner(
+                        &streamed,
+                        true,
+                        s_exact,
+                        s_prefill,
+                        ceiling.max_streamed_embedding_alone_savings,
+                        &mut single_allocation_short,
+                        &mut try_rung,
+                    )? {
+                        return Ok(Some(found));
+                    }
+                }
             }
         }
         Ok(None)
@@ -4820,64 +5103,127 @@ impl FloorForms {
 
     /// Lazily walk streamed-bank normalization (`normalized_for_streamed`) and
     /// [`RelaxationStage::StreamedBank`] rungs (matching `streamed_in` +
-    /// `settled_in`).
+    /// `settled_in`), pruning impossible branches in O(1) and gating each
+    /// monotone ladder by its tightest rung first.
     pub(crate) fn for_each_relaxed_streamed_bank<R>(
         &self,
         definition: &ModelDefinition,
+        min_streamed_floors: (u64, u64),
+        max_device_available: u64,
         mut single_allocation_short: bool,
         mut try_rung: impl FnMut(&FloorForms) -> Result<std::ops::ControlFlow<R, bool>, crate::assessment::AssessmentError>,
     ) -> Result<Option<R>, crate::assessment::AssessmentError> {
         let Some(cache) = self.relaxed_cache() else {
             return Ok(None);
         };
-        let (streamed_base, streamed_normalized) = match cache.base_draft.normalized_for_streamed(definition)? {
-            Some(normalized) => {
-                let key = RelaxedFormKey {
-                    streamed_embedding: normalized.load.has_streamed_embedding_fallback()
-                        != cache.base_draft.load.has_streamed_embedding_fallback(),
-                    streamed_normalized: true,
-                    step: None,
-                };
-                if let Some(forms) = cache.materialize(key, &normalized, definition)? {
-                    match try_rung(&forms)? {
-                        std::ops::ControlFlow::Break(found) => return Ok(Some(found)),
-                        std::ops::ControlFlow::Continue(next_single) => single_allocation_short = next_single,
+        let (exact_floor, prefill_floor) = min_streamed_floors;
+        let embed_reclaim = cache.base_draft.load().streamed_embedding_reclaim_bytes();
+        let active_floor = if single_allocation_short { prefill_floor } else { exact_floor };
+        if active_floor.saturating_sub(embed_reclaim) > max_device_available {
+            return Ok(None);
+        }
+        let (streamed_base, streamed_normalized, reclaimed_embedding, eff_exact, eff_prefill) =
+            match cache.base_draft.normalized_for_streamed(definition)? {
+                Some(normalized) => {
+                    let reclaimed = normalized.load.has_streamed_embedding_fallback()
+                        != cache.base_draft.load.has_streamed_embedding_fallback();
+                    let s_exact = if reclaimed {
+                        exact_floor.saturating_sub(embed_reclaim)
+                    } else {
+                        exact_floor
+                    };
+                    let s_prefill = if reclaimed {
+                        prefill_floor.saturating_sub(embed_reclaim)
+                    } else {
+                        prefill_floor
+                    };
+                    let s_active = if single_allocation_short { s_prefill } else { s_exact };
+                    if s_active > max_device_available {
+                        return Ok(None);
                     }
+                    if s_exact <= max_device_available {
+                        let key = RelaxedFormKey {
+                            mode: FloorFormsMode::StreamedBank,
+                            streamed_embedding: reclaimed,
+                            streamed_normalized: true,
+                            step: None,
+                        };
+                        if let Some(forms) = cache.materialize(key, &normalized, definition)? {
+                            match try_rung(&forms)? {
+                                std::ops::ControlFlow::Break(found) => return Ok(Some(found)),
+                                std::ops::ControlFlow::Continue(next_single) => {
+                                    single_allocation_short = next_single;
+                                }
+                            }
+                        }
+                    }
+                    (normalized, true, reclaimed, s_exact, s_prefill)
                 }
-                (normalized, true)
-            }
-            None => (cache.base_draft.clone(), false),
-        };
+                None => {
+                    if active_floor > max_device_available {
+                        return Ok(None);
+                    }
+                    (cache.base_draft.clone(), false, false, exact_floor, prefill_floor)
+                }
+            };
         let current_decode_rows = self
             .bank()
             .and_then(|b| b.form.draft.load().expert_bank())
             .map_or_else(|| streamed_base.bank_decode_rows(), |bank| bank.decode_rows())
             .min(streamed_base.bank_decode_rows());
-        for step in streamed_base.relaxation_ladder(RelaxationStage::StreamedBank, current_decode_rows) {
-            if step == RelaxationStep::StreamedEmbedding {
-                continue;
-            }
-            if matches!(step, RelaxationStep::PrefillRows { single_allocation_only: true, .. })
-                && !single_allocation_short
-            {
-                continue;
-            }
+        let steps = streamed_base.relaxation_ladder(RelaxationStage::StreamedBank, current_decode_rows);
+        let mut try_step = |step: RelaxationStep, single_alloc: &mut bool|
+         -> Result<Option<R>, crate::assessment::AssessmentError> {
             let Some(stepped) = streamed_base.apply_relaxation(step, definition)? else {
-                continue;
+                return Ok(None);
             };
             let key = RelaxedFormKey {
-                streamed_embedding: streamed_normalized
-                    && !streamed_base.load.has_streamed_embedding_fallback()
-                    && cache.base_draft.load.has_streamed_embedding_fallback(),
+                mode: FloorFormsMode::StreamedBank,
+                streamed_embedding: reclaimed_embedding,
                 streamed_normalized,
                 step: Some(step),
             };
             let Some(forms) = cache.materialize(key, &stepped, definition)? else {
-                continue;
+                return Ok(None);
             };
             match try_rung(&forms)? {
-                std::ops::ControlFlow::Break(found) => return Ok(Some(found)),
-                std::ops::ControlFlow::Continue(next_single) => single_allocation_short = next_single,
+                std::ops::ControlFlow::Break(found) => Ok(Some(found)),
+                std::ops::ControlFlow::Continue(next_single) => {
+                    *single_alloc = next_single;
+                    Ok(None)
+                }
+            }
+        };
+        if eff_exact <= max_device_available {
+            if let Some(&tightest_draft) = steps
+                .iter()
+                .rev()
+                .find(|s| matches!(s, RelaxationStep::DraftingSlots(_)))
+            {
+                if let Some(found) = try_step(tightest_draft, &mut single_allocation_short)? {
+                    return Ok(Some(found));
+                }
+            }
+        }
+        if single_allocation_short && eff_prefill <= max_device_available {
+            if let Some(&tightest_prefill) = steps
+                .iter()
+                .rev()
+                .find(|s| matches!(s, RelaxationStep::PrefillRows { .. }))
+            {
+                if let Some(found) = try_step(tightest_prefill, &mut single_allocation_short)? {
+                    return Ok(Some(found));
+                }
+            }
+        }
+        if eff_exact <= max_device_available {
+            if let Some(&decode_step) = steps
+                .iter()
+                .find(|s| matches!(s, RelaxationStep::DecodeRows(_)))
+            {
+                if let Some(found) = try_step(decode_step, &mut single_allocation_short)? {
+                    return Ok(Some(found));
+                }
             }
         }
         Ok(None)
@@ -4935,7 +5281,7 @@ impl ExecutionPlanDraft {
         after_primary: Option<impl FnOnce(&HeldForm<T>) -> U + Send>,
     ) -> Result<(FloorForms<T>, Option<U>), E> {
         let bound = HeldBound::of(limit, super::MemoryBudget::of_stable(&self.device)?.capacity());
-        self.floor_forms_at_bound(definition, bound, structure, after_primary, true)
+        self.floor_forms_at_bound(definition, bound, structure, after_primary, true, FloorFormsMode::Full)
     }
 
     fn floor_forms_at_bound<T: Sync, U: Send, E: From<PlanError>>(
@@ -4945,64 +5291,86 @@ impl ExecutionPlanDraft {
         structure: impl Fn(&Self) -> Result<(crate::assessment::StructuralCharge, T), E>,
         after_primary: Option<impl FnOnce(&HeldForm<T>) -> U + Send>,
         attach_relaxation: bool,
+        mode: FloorFormsMode,
     ) -> Result<(FloorForms<T>, Option<U>), E> {
         let relaxed_cache = attach_relaxation.then(|| RelaxedFloorCache::new(self.clone(), bound));
         let form = |draft: Self, relaxed: Option<std::sync::Arc<RelaxedFloorCache>>| -> Result<HeldForm<T>, E> {
             let (structure, more) = structure(&draft)?;
             Ok(HeldForm { draft, structure, more, relaxed })
         };
+        if mode == FloorFormsMode::ResidentOnly {
+            let has_resident = stage_timer::time_stage(
+                |t, ns| t.ff_whole_chains_ns += ns,
+                || self.whole_chains(definition, bound),
+            )?
+            .is_some();
+            if !has_resident {
+                return Err(PlanError::Unstreamed(UnstreamedExperts::Unrouted).into());
+            }
+            let resident = form(self.held_whole_at(definition, 1)?, relaxed_cache)?;
+            let primary_out = after_primary.map(|f| f(&resident));
+            return Ok((FloorForms::Resident(Box::new(resident)), primary_out));
+        }
         let bank = match stage_timer::time_stage(
             |t, ns| t.ff_bank_ceiling_ns += ns,
             || self.bank_ceiling(definition, bound, None),
         )? {
             Ok(BankCeiling { whole, ceiling, .. }) => {
                 let bank = whole.bank();
-                let reserved = |slots| bank.resident_charge(slots).map_err(PlanError::ResourcePlanning);
-                let points = stage_timer::time_stage(
-                    |t, ns| t.ff_rising_ns += ns,
-                    || rising(bank.floor(), ceiling, &reserved),
-                )?;
-                let experts = bank.max_slots();
-                let ladder = bank.window_ladder();
-                let prior_ceiling = self.prior_ceiling_for(bank);
-                let prior_host_cap = self.load.bank.as_ref().and_then(|bank| bank.host_cap);
-                let (draft, windowed) = if ladder.len() > 1 {
-                    #[cfg(test)]
-                    let (draft, context) = {
-                        let draft = whole.resized(ceiling, ceiling, PassLaunches::FLOOR)?;
-                        let context = std::sync::Arc::new(WindowedBankContext {
-                            bound,
-                            prior_ceiling,
-                            prior_host_cap,
-                            whole,
-                            definition: definition.clone(),
-                        });
-                        (draft, context)
-                    };
-                    #[cfg(not(test))]
-                    let (draft, context) = {
-                        let draft = whole.into_resized(ceiling, ceiling, PassLaunches::FLOOR)?;
-                        let context = std::sync::Arc::new(WindowedBankContext {
-                            bound,
-                            prior_ceiling,
-                            prior_host_cap,
-                        });
-                        (draft, context)
-                    };
-                    let windowed = ladder[1..]
-                        .iter()
-                        .map(|&window_slots| WindowedBankForm {
-                            context: std::sync::Arc::clone(&context),
-                            window_slots,
-                            rung: std::sync::OnceLock::new(),
-                            structure: std::sync::OnceLock::new(),
-                        })
-                        .collect();
-                    (draft, windowed)
+                if mode == FloorFormsMode::WholeStreamable && !bank.whole_at(ceiling) {
+                    // Whole-streamable relaxation only evaluates whole banks
+                    // (`ceiling == experts`); skip certifying a partial bank
+                    // that `try_whole_on` will immediately ignore.
+                    Err(UnstreamedExperts::Unrouted)
                 } else {
-                    (whole.into_resized(ceiling, ceiling, PassLaunches::FLOOR)?, Vec::new())
-                };
-                Ok(BankForm { form: form(draft, relaxed_cache.clone())?, experts, points, windowed })
+                    let reserved = |slots| bank.resident_charge(slots).map_err(PlanError::ResourcePlanning);
+                    let points = stage_timer::time_stage(
+                        |t, ns| t.ff_rising_ns += ns,
+                        || rising(bank.floor(), ceiling, &reserved),
+                    )?;
+                    let experts = bank.max_slots();
+                    let build_windowed = mode != FloorFormsMode::WholeStreamable;
+                    let ladder = if build_windowed { bank.window_ladder() } else { Vec::new() };
+                    let prior_ceiling = self.prior_ceiling_for(bank);
+                    let prior_host_cap = self.load.bank.as_ref().and_then(|bank| bank.host_cap);
+                    let (draft, windowed) = if ladder.len() > 1 {
+                        #[cfg(test)]
+                        let (draft, context) = {
+                            let draft = whole.resized(ceiling, ceiling, PassLaunches::FLOOR)?;
+                            let context = std::sync::Arc::new(WindowedBankContext {
+                                bound,
+                                prior_ceiling,
+                                prior_host_cap,
+                                whole,
+                                definition: definition.clone(),
+                            });
+                            (draft, context)
+                        };
+                        #[cfg(not(test))]
+                        let (draft, context) = {
+                            let draft = whole.into_resized(ceiling, ceiling, PassLaunches::FLOOR)?;
+                            let context = std::sync::Arc::new(WindowedBankContext {
+                                bound,
+                                prior_ceiling,
+                                prior_host_cap,
+                            });
+                            (draft, context)
+                        };
+                        let windowed = ladder[1..]
+                            .iter()
+                            .map(|&window_slots| WindowedBankForm {
+                                context: std::sync::Arc::clone(&context),
+                                window_slots,
+                                rung: std::sync::OnceLock::new(),
+                                structure: std::sync::OnceLock::new(),
+                            })
+                            .collect();
+                        (draft, windowed)
+                    } else {
+                        (whole.into_resized(ceiling, ceiling, PassLaunches::FLOOR)?, Vec::new())
+                    };
+                    Ok(BankForm { form: form(draft, relaxed_cache.clone())?, experts, points, windowed })
+                }
             }
             Err(NoBank::Bound { bound: limit_bound, needed }) => {
                 if let Some(streamed) = self.with_streamed_embedding(definition)? {
@@ -5012,6 +5380,7 @@ impl ExecutionPlanDraft {
                         structure,
                         after_primary,
                         attach_relaxation,
+                        mode,
                     );
                 }
                 return Err(PlanError::WeightBound { bound: limit_bound, needed }.into());
@@ -5019,11 +5388,15 @@ impl ExecutionPlanDraft {
             Err(NoBank::Unstreamed(reason)) => Err(reason),
             Err(no @ NoBank::Short { .. }) => unreachable!("a bank's ceiling asks no room, so it is never {no:?}"),
         };
-        let has_resident = stage_timer::time_stage(
-            |t, ns| t.ff_whole_chains_ns += ns,
-            || self.whole_chains(definition, bound),
-        )?
-        .is_some();
+        let has_resident = if mode == FloorFormsMode::StreamedBank {
+            false
+        } else {
+            stage_timer::time_stage(
+                |t, ns| t.ff_whole_chains_ns += ns,
+                || self.whole_chains(definition, bound),
+            )?
+            .is_some()
+        };
         match (bank, has_resident) {
             (Ok(bank), true) => {
                 let certify_resident = || -> Result<(Self, crate::assessment::StructuralCharge), E> {

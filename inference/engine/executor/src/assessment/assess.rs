@@ -1019,6 +1019,33 @@ impl StateSizer {
         )
         .map_err(AssessmentError::Plan)
     }
+
+    /// Strict O(1) mathematical lower bound on target history state bytes at
+    /// `context_limit` across all memory-relaxation steps (`DraftingSlots`,
+    /// `PrefillRows`, `DecodeRows`, `StreamedEmbedding`): raw unrounded bytes
+    /// of `conversations` histories across `target_history` domains (ignoring
+    /// slab/granule rounding, address tables, recurrent banks, and head state).
+    fn min_target_history_bytes(&self, context_limit: u64) -> u64 {
+        let conversations = self.limits.conversations.get() as u64;
+        let mut per_conv = 0u64;
+        for domain in &self.target_history {
+            let rows = match domain.kind() {
+                magnitude_state::HistoryDomainKind::Token => context_limit,
+                magnitude_state::HistoryDomainKind::Window { rows } => {
+                    context_limit.min(rows as u64)
+                }
+                magnitude_state::HistoryDomainKind::Block { rate } => {
+                    context_limit / (rate.max(1) as u64)
+                }
+                magnitude_state::HistoryDomainKind::Shared { .. } => 0,
+            };
+            let Ok(row_bytes) = domain.row_bytes() else {
+                return 0;
+            };
+            per_conv = per_conv.saturating_add(rows.saturating_mul(row_bytes));
+        }
+        per_conv.saturating_mul(conversations)
+    }
 }
 
 /// Precomputed O(routed_layers) evaluator for banked `ModelLoadPlan` charges
@@ -1294,6 +1321,17 @@ impl PreparedLoadKey {
     }
 }
 
+/// Maximum transient target-family layout caches kept simultaneously inside one
+/// [`ContextBoundsCacheScope`]. Primary `FloorForms` has at most 2 forms
+/// (`bank` + `resident`); bounding to 4 prevents relaxed rungs from retaining
+/// unbounded multi-hundred-MB `FamilyLayouts` caches during a single finish.
+const MAX_CONTEXT_BOUNDS_TARGET_CACHES: usize = 4;
+
+/// Maximum relaxed [`crate::FloorForms`] rungs cached transiently inside one
+/// [`ContextBoundsCacheScope`], dropped completely when the scope exits so
+/// cached `PreparedModelAssessment` entries retain zero relaxed forms.
+const MAX_SCOPED_RELAXED_RUNGS: usize = 16;
+
 #[derive(Default)]
 struct ThreadContextBoundsCache {
     depth: usize,
@@ -1301,22 +1339,61 @@ struct ThreadContextBoundsCache {
     /// distinct forms (`bank`, `resident`, `windowed` rungs) evaluated inside one finish scope
     /// never reuse another form's incompatible layout cache.
     caches: std::collections::BTreeMap<usize, std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+    /// Scoped transient relaxed [`crate::FloorForms`] rungs keyed by
+    /// `(RelaxedFloorCache ptr, RelaxedFormKey)`, dropped completely when the
+    /// outermost [`ContextBoundsCacheScope`] exits.
+    relaxed_rungs: std::collections::HashMap<
+        (usize, crate::planning::RelaxedFormKey),
+        Option<std::sync::Arc<crate::FloorForms>>,
+    >,
 }
 
 std::thread_local! {
     static CONTEXT_BOUNDS_TARGET_CACHE: std::cell::RefCell<ThreadContextBoundsCache> =
-        const {
-            std::cell::RefCell::new(ThreadContextBoundsCache {
-                depth: 0,
-                caches: std::collections::BTreeMap::new(),
-            })
-        };
+        std::cell::RefCell::new(ThreadContextBoundsCache {
+            depth: 0,
+            caches: std::collections::BTreeMap::new(),
+            relaxed_rungs: std::collections::HashMap::new(),
+        });
+}
+
+pub(crate) fn scoped_relaxed_rung_get(
+    cache_id: usize,
+    key: crate::planning::RelaxedFormKey,
+) -> Option<Option<std::sync::Arc<crate::FloorForms>>> {
+    CONTEXT_BOUNDS_TARGET_CACHE.with(|cell| {
+        let state = cell.borrow();
+        if state.depth == 0 {
+            return None;
+        }
+        state.relaxed_rungs.get(&(cache_id, key)).cloned()
+    })
+}
+
+pub(crate) fn scoped_relaxed_rung_insert(
+    cache_id: usize,
+    key: crate::planning::RelaxedFormKey,
+    value: Option<std::sync::Arc<crate::FloorForms>>,
+) {
+    CONTEXT_BOUNDS_TARGET_CACHE.with(|cell| {
+        let mut state = cell.borrow_mut();
+        if state.depth == 0 {
+            return;
+        }
+        if state.relaxed_rungs.len() >= MAX_SCOPED_RELAXED_RUNGS
+            && !state.relaxed_rungs.contains_key(&(cache_id, key))
+        {
+            state.relaxed_rungs.clear();
+        }
+        state.relaxed_rungs.insert((cache_id, key), value);
+    });
 }
 
 /// Scoped transient target-family layout cache reused across multiple
 /// [`StructuralCharge::context_bounds`] context-rung evaluations within one
 /// finish/rung-walk call, then dropped completely on exit so cached
-/// [`PreparedExecutionAssessment`] entries retain zero certified graph layouts.
+/// [`PreparedExecutionAssessment`] entries retain zero certified graph layouts
+/// and zero relaxed [`crate::FloorForms`] rungs.
 pub struct ContextBoundsCacheScope {
     _not_send: std::marker::PhantomData<*const ()>,
 }
@@ -1341,6 +1418,18 @@ impl Drop for ContextBoundsCacheScope {
             state.depth = state.depth.saturating_sub(1);
             if state.depth == 0 {
                 state.caches.clear();
+                state.relaxed_rungs.clear();
+            }
+        });
+    }
+}
+
+impl Drop for StructuralCharge {
+    fn drop(&mut self) {
+        let self_key = std::ptr::from_ref(self) as usize;
+        let _ = CONTEXT_BOUNDS_TARGET_CACHE.try_with(|cell| {
+            if let Ok(mut state) = cell.try_borrow_mut() {
+                state.caches.remove(&self_key);
             }
         });
     }
@@ -1352,6 +1441,104 @@ impl Drop for ContextBoundsCacheScope {
 pub struct TargetLayoutCache(std::sync::Arc<dyn std::any::Any + Send + Sync>);
 
 impl StructuralCharge {
+    fn place_device_demand(
+        demand: ClaimDemand,
+        topology: &DeviceTopology,
+        executor: &Executor,
+    ) -> u64 {
+        if crate::platform::is_unified_host(topology, executor) {
+            demand.checked_bytes().unwrap_or(u64::MAX)
+        } else {
+            crate::planning::StoreDemands::from_claim_demand(topology, executor, demand)
+                .map_or(0, crate::planning::StoreDemands::device_bytes)
+        }
+    }
+
+    fn exact_target_state_bytes(&self, context_limit: u64) -> u64 {
+        let total = self
+            .state_bytes_at_context(context_limit)
+            .map_or(0, |(workload, _)| workload);
+        let head = self.head_state_bytes_at_context(context_limit).unwrap_or(0);
+        total.saturating_sub(head)
+    }
+
+    /// Strict O(1) mathematical lower bounds on device bytes required by this
+    /// whole-resident structure at `context_limit`:
+    /// `(exact_floor, prefill_relaxed_floor)`.
+    pub(crate) fn min_whole_device_floor_bytes(
+        &self,
+        context_limit: u64,
+        topology: &DeviceTopology,
+        executor: &Executor,
+    ) -> (u64, u64) {
+        let target_dev =
+            Self::place_device_demand(self.prepared_components.target, topology, executor);
+        let head_dev = Self::place_device_demand(self.prepared_components.head, topology, executor);
+        let vision_dev =
+            Self::place_device_demand(self.prepared_components.vision, topology, executor);
+        let weights = target_dev.saturating_add(head_dev.max(vision_dev));
+        let exact_state = self.exact_target_state_bytes(context_limit);
+        let min_history = self.state_sizer.min_target_history_bytes(context_limit);
+        (
+            weights.saturating_add(exact_state),
+            weights.saturating_add(min_history),
+        )
+    }
+
+    /// Strict O(1) mathematical lower bounds on device bytes required to hold a
+    /// banked model's experts whole at `context_limit`:
+    /// `(exact_floor, prefill_relaxed_floor)`.
+    pub(crate) fn min_bank_whole_device_floor_bytes(
+        &self,
+        experts: u64,
+        context_limit: u64,
+        topology: &DeviceTopology,
+        executor: &Executor,
+    ) -> (u64, u64) {
+        let Some(model) = &self.bank_slot_model else {
+            return self.min_whole_device_floor_bytes(context_limit, topology, executor);
+        };
+        let target_base_dev =
+            Self::place_device_demand(model.target_base_weight_demand, topology, executor);
+        let experts_dev = model.bank_template.resident_charge(experts).unwrap_or(0);
+        let head_dev = Self::place_device_demand(model.head_weight_demand, topology, executor);
+        let vision_dev = Self::place_device_demand(model.vision_weight_demand, topology, executor);
+        let weights = target_base_dev
+            .saturating_add(experts_dev)
+            .saturating_add(head_dev.max(vision_dev));
+        let exact_state = self.exact_target_state_bytes(context_limit);
+        let min_history = self.state_sizer.min_target_history_bytes(context_limit);
+        (
+            weights.saturating_add(exact_state),
+            weights.saturating_add(min_history),
+        )
+    }
+
+    /// Strict O(1) mathematical lower bounds on device bytes required by this
+    /// banked structure under ANY streamed-bank relaxation (even at 0 bank
+    /// slots): `(exact_floor, prefill_relaxed_floor)`.
+    pub(crate) fn min_streamed_device_floor_bytes(
+        &self,
+        context_limit: u64,
+        topology: &DeviceTopology,
+        executor: &Executor,
+    ) -> (u64, u64) {
+        let Some(model) = &self.bank_slot_model else {
+            return self.min_whole_device_floor_bytes(context_limit, topology, executor);
+        };
+        let target_base_dev =
+            Self::place_device_demand(model.target_base_weight_demand, topology, executor);
+        let head_dev = Self::place_device_demand(model.head_weight_demand, topology, executor);
+        let vision_dev = Self::place_device_demand(model.vision_weight_demand, topology, executor);
+        let weights = target_base_dev.saturating_add(head_dev.max(vision_dev));
+        let exact_state = self.exact_target_state_bytes(context_limit);
+        let min_history = self.state_sizer.min_target_history_bytes(context_limit);
+        (
+            weights.saturating_add(exact_state),
+            weights.saturating_add(min_history),
+        )
+    }
+
     pub(crate) fn graph(&self) -> &AssessmentGraphResourceBounds {
         &self.graph
     }
@@ -1850,6 +2037,11 @@ impl StructuralCharge {
             CONTEXT_BOUNDS_TARGET_CACHE.with(|cell| {
                 let mut state = cell.borrow_mut();
                 if state.depth > 0 {
+                    if state.caches.len() >= MAX_CONTEXT_BOUNDS_TARGET_CACHES
+                        && !state.caches.contains_key(&self_key)
+                    {
+                        state.caches.clear();
+                    }
                     state.caches.insert(self_key, certified_cache);
                 }
             });
@@ -2836,14 +3028,29 @@ pub fn assess_execution_fit_with_priced_bank(
         charge.largest_single_allocation_bytes > b.max_allocation_bytes
     };
 
+    let is_streamable = forms.bank().is_some();
+    let whole_budget = if is_streamable {
+        budget.for_streamable_whole()
+    } else {
+        budget
+    };
+    let resident_budget = if is_streamable {
+        budget.for_streamable_resident()
+    } else {
+        budget
+    };
+
+    struct WholeMiss {
+        shortfall: Option<crate::AssessmentFit>,
+        single_alloc: bool,
+        ceiling: crate::planning::RelaxableCeiling,
+    }
+
     // Try Whole placement (whole bank, else whole resident) on `candidate_forms`.
     // Returns `Ok(Ok(ExecutionAssessment::Fits(..)))` on fit, or
-    // `Ok(Err((resident_shortfall, single_allocation_short)))` when whole misses.
+    // `Ok(Err(WholeMiss))` when whole misses.
     let try_whole_on = |candidate_forms: &crate::FloorForms|
-     -> Result<
-        Result<ExecutionAssessment, (Option<crate::AssessmentFit>, bool)>,
-        AssessmentError,
-    > {
+     -> Result<Result<ExecutionAssessment, WholeMiss>, AssessmentError> {
         let primary_form = candidate_forms.primary();
         let state_bytes = primary_form
             .structure
@@ -2866,11 +3073,6 @@ pub fn assess_execution_fit_with_priced_bank(
                     .decode_rows(),
             )?),
             _ => None,
-        };
-        let whole_budget = if candidate_forms.bank().is_some() {
-            budget.for_streamable_whole()
-        } else {
-            budget
         };
         if let Some(bank) = candidate_forms
             .bank()
@@ -2929,12 +3131,57 @@ pub fn assess_execution_fit_with_priced_bank(
                 )?));
             }
         }
-        let resident_budget = if candidate_forms.bank().is_some() {
-            budget.for_streamable_resident()
-        } else {
-            budget
-        };
         let mut single_alloc_short = false;
+        let mut relaxable_ceiling = crate::planning::RelaxableCeiling::default();
+        let build_ceiling = |resident: &crate::HeldForm,
+                             charge: &AssessmentMemoryCharge,
+                             fit: &crate::AssessmentFit,
+                             graph: &AssessmentGraphResourceBounds| {
+            let deficit_bytes = match fit.verdict {
+                AssessmentFitVerdict::DoesNotFit { deficit_bytes, .. } => deficit_bytes.get(),
+                AssessmentFitVerdict::Fits => 0,
+            };
+            let head_state_bytes = resident
+                .structure
+                .head_state_bytes_at_context(context_limit)
+                .unwrap_or(0);
+            let head_bytes = graph
+                .head
+                .as_ref()
+                .map_or(0, |h| h.committed_bytes)
+                .saturating_add(charge.components.map_or(0, |c| c.head_binding_constants));
+            let readout_bytes = graph.readout.committed_bytes;
+            let common_host_and_proc = charge
+                .bounds
+                .recorded_graph_bytes
+                .saturating_add(charge.bounds.sealed_graph_host_bytes.at_most)
+                .saturating_add(charge.bounds.bound_graph_host_bytes)
+                .saturating_add(charge.bounds.drafter_graph_host_bytes)
+                .saturating_add(head_state_bytes)
+                .saturating_add(charge.bounds.host_process.programs)
+                .saturating_add(charge.bounds.device_process.programs)
+                .saturating_add(charge.bounds.device_process.slack);
+            let max_drafting_slots_savings = head_bytes
+                .saturating_add(readout_bytes)
+                .saturating_add(common_host_and_proc);
+            let max_decode_rows_savings = charge
+                .bounds
+                .graph_bytes
+                .saturating_add(common_host_and_proc);
+            let embed_reclaim = resident.draft.load().streamed_embedding_reclaim_bytes();
+            let max_streamed_embedding_alone_savings = embed_reclaim
+                .saturating_add(charge.bounds.target_upload_peak_bytes)
+                .saturating_add(charge.bounds.qualification_peak_bytes)
+                .saturating_add(charge.bounds.device_process.slack)
+                .saturating_add(charge.bounds.host_process.programs)
+                .saturating_add(charge.bounds.device_process.programs);
+            crate::planning::RelaxableCeiling {
+                deficit_bytes,
+                max_drafting_slots_savings,
+                max_decode_rows_savings,
+                max_streamed_embedding_alone_savings,
+            }
+        };
         let resident = match candidate_forms.resident() {
             Some(resident) => {
                 let resident_bounds = resident.structure.context_bounds(
@@ -2958,6 +3205,7 @@ pub fn assess_execution_fit_with_priced_bank(
                 )?;
                 if !holds(&base_fit) {
                     single_alloc_short = is_single_alloc_short(&charge, &resident_budget);
+                    relaxable_ceiling = build_ceiling(resident, &charge, &base_fit, resident_bounds.graph());
                     Some(base_fit)
                 } else {
                     let floor_idle = resident_bounds
@@ -2999,24 +3247,36 @@ pub fn assess_execution_fit_with_priced_bank(
                         )?));
                     }
                     single_alloc_short = is_single_alloc_short(&floor_charge, &resident_budget);
+                    relaxable_ceiling = build_ceiling(resident, &floor_charge, &fit, resident_bounds.graph());
                     Some(fit)
                 }
             }
             None => None,
         };
-        Ok(Err((resident, single_alloc_short)))
+        Ok(Err(WholeMiss {
+            shortfall: resident,
+            single_alloc: single_alloc_short,
+            ceiling: relaxable_ceiling,
+        }))
     };
+
+    struct StreamedMiss {
+        shortfall: Option<crate::AssessmentFit>,
+        single_alloc: bool,
+        max_relaxation_savings: u64,
+    }
 
     // Try Streamed bank settlement (primary bank + `window_ladder` rungs) on
     // `candidate_forms`. Returns `Ok(Ok(ExecutionAssessment::Fits(..)))` on fit,
-    // or `Ok(Err((least_shortfall, single_allocation_short)))` when streamed misses.
+    // or `Ok(Err(StreamedMiss))` when streamed misses.
     let try_streamed_on = |candidate_forms: &crate::FloorForms|
-     -> Result<
-        Result<ExecutionAssessment, (Option<crate::AssessmentFit>, bool)>,
-        AssessmentError,
-    > {
+     -> Result<Result<ExecutionAssessment, StreamedMiss>, AssessmentError> {
         let Some(bank) = candidate_forms.bank() else {
-            return Ok(Err((None, false)));
+            return Ok(Err(StreamedMiss {
+                shortfall: None,
+                single_alloc: false,
+                max_relaxation_savings: u64::MAX,
+            }));
         };
         let state_bytes = bank
             .form
@@ -3083,7 +3343,7 @@ pub fn assess_execution_fit_with_priced_bank(
             }
             Err(shortfall) => shortfall,
         };
-        let primary_single_alloc = bank
+        let primary_floor_charge = bank
             .form
             .structure
             .charge_at_slots_places_and_paths(
@@ -3096,12 +3356,36 @@ pub fn assess_execution_fit_with_priced_bank(
                 pricing,
                 &budget,
             )
+            .ok();
+        let primary_single_alloc = primary_floor_charge
+            .as_ref()
+            .is_some_and(|c| is_single_alloc_short(c, &budget));
+        let bank_storage_upper = bank_plan
+            .storage_demand()
             .ok()
-            .is_some_and(|c| is_single_alloc_short(&c, &budget));
-        if !bank.windowed.is_empty() {
+            .and_then(ClaimDemand::checked_bytes)
+            .unwrap_or(u64::MAX);
+        let max_window_savings = primary_floor_charge.as_ref().map_or(u64::MAX, |c| {
+            bank_storage_upper
+                .saturating_add(c.bounds.graph_bytes)
+                .saturating_add(c.bounds.recorded_graph_bytes)
+                .saturating_add(c.bounds.sealed_graph_host_bytes.at_most)
+                .saturating_add(c.bounds.bound_graph_host_bytes)
+                .saturating_add(c.bounds.device_process.slack)
+        });
+        let primary_deficit = match least_fit.verdict {
+            AssessmentFitVerdict::DoesNotFit { deficit_bytes, .. } => deficit_bytes.get(),
+            AssessmentFitVerdict::Fits => 0,
+        };
+        if !bank.windowed.is_empty()
+            && (primary_single_alloc || primary_deficit <= max_window_savings)
+        {
             let _scope = crate::programs::graph::sizing::SizingScope::enter_with_device(
                 bank.form.draft.device().properties(),
             );
+            // `window_slots` memory is U-shaped (issue #658: intermediate
+            // windows can beat both endpoints), so walk the full ladder once
+            // the O(1) upper bound confirms a window rung can cover the deficit.
             for windowed in &bank.windowed {
                 let Some((rung, structure)) = windowed.structure(
                     &bank.form.draft,
@@ -3154,22 +3438,68 @@ pub fn assess_execution_fit_with_priced_bank(
                 }
             }
         }
-        Ok(Err((Some(least_fit), primary_single_alloc)))
+        let max_relaxation_savings = primary_floor_charge.as_ref().map_or(u64::MAX, |c| {
+            let embed_reclaim = bank.form.draft.load().streamed_embedding_reclaim_bytes();
+            let can_shrink_decode_rows =
+                bank_plan.decode_rows() > 8 || bank.form.draft.policy().method().drafts();
+            let bank_savings = if can_shrink_decode_rows {
+                bank_storage_upper
+            } else {
+                0
+            };
+            let head_state = bank
+                .form
+                .structure
+                .head_state_bytes_at_context(context_limit)
+                .unwrap_or(0);
+            embed_reclaim
+                .saturating_add(bank_savings)
+                .saturating_add(c.bounds.graph_bytes)
+                .saturating_add(c.bounds.recorded_graph_bytes)
+                .saturating_add(c.bounds.sealed_graph_host_bytes.at_most)
+                .saturating_add(c.bounds.bound_graph_host_bytes)
+                .saturating_add(c.bounds.drafter_graph_host_bytes)
+                .saturating_add(c.bounds.target_upload_peak_bytes)
+                .saturating_add(c.bounds.qualification_peak_bytes)
+                .saturating_add(head_state)
+                .saturating_add(c.bounds.host_process.programs)
+                .saturating_add(c.bounds.device_process.programs)
+                .saturating_add(c.bounds.device_process.slack)
+        });
+        Ok(Err(StreamedMiss {
+            shortfall: Some(least_fit),
+            single_alloc: primary_single_alloc,
+            max_relaxation_savings,
+        }))
     };
 
     // 1. Whole placement on the unrelaxed primary form (fast path: zero
     //    relaxation work when the model already fits).
-    let (resident_short, resident_single_alloc) = match try_whole_on(forms)? {
+    let WholeMiss {
+        shortfall: resident_short,
+        single_alloc: resident_single_alloc,
+        ceiling: resident_relaxable_ceiling,
+    } = match try_whole_on(forms)? {
         Ok(fits) => return Ok(fits),
-        Err(short) => short,
+        Err(miss) => miss,
     };
+
+    let min_whole_device_floors =
+        forms.min_whole_device_floor_bytes(context_limit, topology, device);
 
     // 2. For streamable MoEs, try Whole placement along the shared
     //    `WholeStreamable` relaxation ladder before falling into Streamed
-    //    (matching `ExecutionPlanDraft::place`).
-    if forms.bank().is_some() {
+    //    (matching `ExecutionPlanDraft::place`), pruned in O(1) whenever
+    //    non-relaxable whole weights + state exceed device budget.
+    if is_streamable {
+        let max_whole_available = whole_budget
+            .device
+            .available
+            .max(resident_budget.device.available);
         if let Some(fits) = forms.for_each_relaxed_whole_streamable(
             prepared.definition(),
+            min_whole_device_floors,
+            max_whole_available,
             |relaxed| match try_whole_on(relaxed)? {
                 Ok(fits) => Ok(std::ops::ControlFlow::Break(fits)),
                 Err(_) => Ok(std::ops::ControlFlow::Continue(())),
@@ -3179,30 +3509,51 @@ pub fn assess_execution_fit_with_priced_bank(
         }
 
         // 3. Streamed bank on primary + `window_ladder` rungs.
-        let (mut least_fit, mut single_alloc_short) = match try_streamed_on(forms)? {
-            Ok(fits) => return Ok(fits),
-            Err((Some(shortfall), single_alloc)) => (shortfall, single_alloc),
-            Err((None, _)) => unreachable!("banked form has a bank"),
-        };
+        let (mut least_fit, mut single_alloc_short, max_streamed_savings) =
+            match try_streamed_on(forms)? {
+                Ok(fits) => return Ok(fits),
+                Err(StreamedMiss {
+                    shortfall: Some(shortfall),
+                    single_alloc,
+                    max_relaxation_savings,
+                }) => (shortfall, single_alloc, max_relaxation_savings),
+                Err(StreamedMiss { shortfall: None, .. }) => unreachable!("banked form has a bank"),
+            };
 
         // 4. Shared `StreamedBank` relaxation ladder (streamed normalization +
         //    `drafting_slots_ladder` + `prefill_rows_ladder` + `decode_rows(8)`),
-        //    matching `streamed_in` + `settled_in`.
-        if let Some(fits) = forms.for_each_relaxed_streamed_bank(
-            prepared.definition(),
-            single_alloc_short,
-            |relaxed| match try_streamed_on(relaxed)? {
-                Ok(fits) => Ok(std::ops::ControlFlow::Break(fits)),
-                Err((shortfall, next_single)) => {
-                    if let Some(cand) = shortfall {
-                        keep_closer_fit(&mut least_fit, cand);
+        //    matching `streamed_in` + `settled_in`, pruned in O(1) whenever
+        //    non-banked weights + state exceed device budget or relaxation
+        //    savings cannot mathematically cover `least_fit`'s deficit.
+        let streamed_deficit = match least_fit.verdict {
+            AssessmentFitVerdict::DoesNotFit { deficit_bytes, .. } => deficit_bytes.get(),
+            AssessmentFitVerdict::Fits => 0,
+        };
+        if single_alloc_short || streamed_deficit <= max_streamed_savings {
+            let min_streamed_device_floors =
+                forms.min_streamed_device_floor_bytes(context_limit, topology, device);
+            if let Some(fits) = forms.for_each_relaxed_streamed_bank(
+                prepared.definition(),
+                min_streamed_device_floors,
+                budget.device.available,
+                single_alloc_short,
+                |relaxed| match try_streamed_on(relaxed)? {
+                    Ok(fits) => Ok(std::ops::ControlFlow::Break(fits)),
+                    Err(StreamedMiss {
+                        shortfall,
+                        single_alloc: next_single,
+                        ..
+                    }) => {
+                        if let Some(cand) = shortfall {
+                            keep_closer_fit(&mut least_fit, cand);
+                        }
+                        single_alloc_short = next_single;
+                        Ok(std::ops::ControlFlow::Continue(next_single))
                     }
-                    single_alloc_short = next_single;
-                    Ok(std::ops::ControlFlow::Continue(next_single))
-                }
-            },
-        )? {
-            return Ok(fits);
+                },
+            )? {
+                return Ok(fits);
+            }
         }
 
         return match least_fit.verdict {
@@ -3221,15 +3572,24 @@ pub fn assess_execution_fit_with_priced_bank(
     // 5. Unstreamable / non-banked resident model: walk the shared
     //    `WholeUnstreamed` relaxation ladder (`drafting_slots_ladder` ->
     //    `prefill_rows_ladder` -> `with_decode_rows_cap(8)` ->
-    //    `with_streamed_embedding`), matching `ExecutionPlanDraft::place`.
+    //    `with_streamed_embedding`), matching `ExecutionPlanDraft::place`,
+    //    pruned in O(1) whenever non-relaxable whole weights + state exceed
+    //    device budget or step-specific savings ceilings cannot cover deficit.
     let mut least = resident_short
         .expect("experts that cannot stream are held whole (`FloorForms::Resident`)");
     if let Some(fits) = forms.for_each_relaxed_whole_unstreamed(
         prepared.definition(),
+        min_whole_device_floors,
+        budget.device.available,
+        resident_relaxable_ceiling,
         resident_single_alloc,
         |relaxed| match try_whole_on(relaxed)? {
             Ok(fits) => Ok(std::ops::ControlFlow::Break(fits)),
-            Err((shortfall, next_single)) => {
+            Err(WholeMiss {
+                shortfall,
+                single_alloc: next_single,
+                ..
+            }) => {
                 if let Some(cand) = shortfall {
                     keep_closer_fit(&mut least, cand);
                 }
@@ -5677,5 +6037,321 @@ pub(crate) mod tests {
             matches!(verdict, ExecutionAssessment::Fits(_)),
             "O8-B1: assess must rescue single-allocation shortfall via prefill_rows_ladder, got {verdict:?}"
         );
+    }
+
+    /// OF12 P0 regression test: an oversized streamable MoE whose raw weights
+    /// exceed device memory by far more than any relaxable overhead or
+    /// streamed-embedding reclaim must perform ZERO relaxed graph
+    /// materializations (`for_each_relaxed_whole_streamable` /
+    /// `for_each_relaxed_streamed_bank`) instead of materializing every rung
+    /// and exploding startup RSS/CPU.
+    #[test]
+    fn of12_oversized_moe_skips_relaxed_whole_materializations() {
+        use crate::planning::fixtures::{
+            gemma_moe_fixture_manifest, routed_fixture_definition, RoutedShape,
+        };
+        use crate::platform::GraphPricing;
+
+        let topology = seismic::fixtures::recorded::m4_pro();
+        let info = topology
+            .executors()
+            .iter()
+            .find(|executor| executor.backend() == seismic::BackendName::Metal)
+            .unwrap()
+            .clone();
+        let mut status = Status {
+            sample: seismic::Sample {
+                taken: std::time::SystemTime::now(),
+                host: crate::memory::ledger::tests::host_sample(u64::MAX, 48u64 << 30),
+                volumes: Vec::new(),
+                executors: topology.executors().iter().map(|executor| executor.id()).collect(),
+                grants: Vec::new(),
+                memory_limits: seismic::MemoryLimits::default(),
+            },
+            runtime: Default::default(),
+        };
+        let release = ReleaseRate::of_machine(None);
+        let device = crate::platform::selected(
+            &topology,
+            &status,
+            &release,
+            info.clone(),
+            GraphPricing::Measured(seismic::GraphCost::None),
+        );
+
+        let shape = RoutedShape {
+            layers: 4,
+            experts: 32,
+            selected: 4,
+            hidden: 1024,
+            intermediate: 512,
+        };
+        let mut definition = routed_fixture_definition(shape);
+        definition.decoder.vocabulary = 151_936;
+        definition.decoder.entry.embedding.shape[0] = 151_936;
+        definition.decoder.exit.output.shape[0] = 151_936;
+        definition.decoder.exit.output.name = "output.weight".into();
+        definition.decoder.context_limit = 4096;
+        let manifest = gemma_moe_fixture_manifest(&definition);
+
+        let limits = crate::ResourceLimits {
+            max_launch_rows: 512,
+            max_prefill_rows: 512,
+            ..LIMITS
+        };
+        let draft = ExecutionPlanner::prepare(
+            &device,
+            &manifest,
+            &definition,
+            ComponentSelection { head: false, vision: false },
+            ExecutionPath::Native,
+            PlannedMethod::Plain,
+            KvCodec::Dense,
+            limits,
+        )
+        .unwrap();
+        assert!(
+            draft.load().has_streamed_embedding_fallback(),
+            "large untied vocab Metal MoE fixture must carry a streamed-embedding fallback"
+        );
+        let forms = draft
+            .floor_forms::<(), AssessmentError>(&definition, None, |d| {
+                StructuralCharge::of(&definition, d).map(|charge| (charge, ()))
+            })
+            .unwrap();
+        assert!(forms.bank().is_some(), "fixture must be a banked MoE");
+        let prepared = prepare_execution_assessment(definition, forms).unwrap();
+
+        // Cap device memory strictly below non-banked output + attention weights
+        // so neither Whole nor Streamed can mathematically fit even after
+        // reclaiming the untied embedding table.
+        status.sample.host.user_cap = Some(128 << 20);
+        let _scope = ContextBoundsCacheScope::enter();
+        let verdict = assess_execution_fit_at_context(
+            4096,
+            &prepared,
+            device.graph_cost,
+            &topology,
+            &status,
+            None,
+        )
+        .unwrap();
+        assert!(
+            matches!(verdict, ExecutionAssessment::DoesNotFit(_)),
+            "oversized MoE on 128 MiB cap must return DoesNotFit, got {verdict:?}"
+        );
+        assert_eq!(
+            prepared.forms.relaxed_materialize_calls(),
+            0,
+            "OF12: oversized MoE whose non-relaxable weights exceed device budget must perform 0 relaxed materializations"
+        );
+    }
+
+    /// OF12 P0 regression test: an oversized dense/unstreamable model whose
+    /// non-relaxable weights (even after reclaiming any streamed embedding)
+    /// exceed device memory must perform ZERO relaxed graph materializations.
+    #[test]
+    fn of12_oversized_dense_skips_relaxed_unstreamed_materializations() {
+        use crate::planning::fixtures::{fixture_definition, fixture_manifest};
+        use crate::platform::GraphPricing;
+        use std::num::NonZeroUsize;
+
+        let topology = seismic::fixtures::recorded::m4_pro();
+        let info = topology
+            .executors()
+            .iter()
+            .find(|executor| executor.backend() == seismic::BackendName::Metal)
+            .unwrap()
+            .clone();
+        let mut status = Status {
+            sample: seismic::Sample {
+                taken: std::time::SystemTime::now(),
+                host: crate::memory::ledger::tests::host_sample(u64::MAX, 48u64 << 30),
+                volumes: Vec::new(),
+                executors: topology.executors().iter().map(|executor| executor.id()).collect(),
+                grants: Vec::new(),
+                memory_limits: seismic::MemoryLimits::default(),
+            },
+            runtime: Default::default(),
+        };
+        let release = ReleaseRate::of_machine(None);
+        let device = crate::platform::selected(
+            &topology,
+            &status,
+            &release,
+            info.clone(),
+            GraphPricing::Measured(seismic::GraphCost::None),
+        );
+
+        let mut definition = fixture_definition();
+        definition.decoder.vocabulary = 151_936;
+        definition.decoder.entry.embedding.shape[0] = 151_936;
+        definition.decoder.exit.output.shape[0] = 151_936;
+        definition.decoder.exit.output.name = "output.weight".into();
+        definition.decoder.context_limit = 512;
+        let manifest = fixture_manifest(&definition);
+        let mut limits = LIMITS;
+        limits.conversations = NonZeroUsize::new(16).unwrap();
+
+        let draft = ExecutionPlanner::prepare(
+            &device,
+            &manifest,
+            &definition,
+            ComponentSelection { head: false, vision: false },
+            ExecutionPath::Native,
+            PlannedMethod::Plain,
+            KvCodec::Dense,
+            limits,
+        )
+        .unwrap();
+        let forms = draft
+            .floor_forms::<(), AssessmentError>(&definition, None, |d| {
+                StructuralCharge::of(&definition, d).map(|charge| (charge, ()))
+            })
+            .unwrap();
+        let prepared = prepare_execution_assessment(definition, forms).unwrap();
+
+        // Cap device memory strictly below non-embedding weights (`output.weight`
+        // alone is ~24 MiB+ on this fixture; 8 MiB is mathematically impossible).
+        status.sample.host.user_cap = Some(8 << 20);
+        let _scope = ContextBoundsCacheScope::enter();
+        let verdict = assess_execution_fit_at_context(
+            512,
+            &prepared,
+            device.graph_cost,
+            &topology,
+            &status,
+            None,
+        )
+        .unwrap();
+        assert!(
+            matches!(verdict, ExecutionAssessment::DoesNotFit(_)),
+            "oversized dense model on 8 MiB cap must return DoesNotFit, got {verdict:?}"
+        );
+        assert_eq!(
+            prepared.forms.relaxed_materialize_calls(),
+            0,
+            "OF12: oversized dense model whose non-relaxable weights exceed device budget must perform 0 relaxed materializations"
+        );
+    }
+
+    /// OF12 P0 regression test: when a genuinely tight-fit model DOES rescue
+    /// via relaxation inside `ContextBoundsCacheScope`, both the transient
+    /// target-layout cache and the scoped relaxed-rung cache must release 100%
+    /// of their entries on scope drop so cached `PreparedModelAssessment`
+    /// entries retain zero relaxed `FloorForms`.
+    #[test]
+    fn of12_relaxed_cache_releases_all_memory_after_context_bounds_scope_drop() {
+        use crate::planning::fixtures::{fixture_definition, fixture_manifest};
+        use crate::platform::GraphPricing;
+
+        let topology = seismic::fixtures::recorded::m4_pro();
+        let info = topology
+            .executors()
+            .iter()
+            .find(|executor| executor.backend() == seismic::BackendName::Metal)
+            .unwrap()
+            .clone();
+        let mut status = Status {
+            sample: seismic::Sample {
+                taken: std::time::SystemTime::now(),
+                host: crate::memory::ledger::tests::host_sample(u64::MAX, 48u64 << 30),
+                volumes: Vec::new(),
+                executors: topology.executors().iter().map(|executor| executor.id()).collect(),
+                grants: Vec::new(),
+                memory_limits: seismic::MemoryLimits::default(),
+            },
+            runtime: Default::default(),
+        };
+        let release = ReleaseRate::of_machine(None);
+        let device = crate::platform::selected(
+            &topology,
+            &status,
+            &release,
+            info.clone(),
+            GraphPricing::Measured(seismic::GraphCost::None),
+        );
+
+        let mut definition = fixture_definition();
+        definition.decoder.vocabulary = 151_936;
+        definition.decoder.entry.embedding.shape[0] = 151_936;
+        definition.decoder.exit.output.shape[0] = 151_936;
+        definition.decoder.exit.output.name = "output.weight".into();
+        definition.decoder.context_limit = 512;
+        let manifest = fixture_manifest(&definition);
+
+        let draft = ExecutionPlanner::prepare(
+            &device,
+            &manifest,
+            &definition,
+            ComponentSelection { head: false, vision: false },
+            ExecutionPath::Native,
+            PlannedMethod::Plain,
+            KvCodec::Dense,
+            LIMITS,
+        )
+        .unwrap();
+        let streamed_load = draft.load().clone().with_streamed_embedding().unwrap();
+        let whole_bytes = StructuralCharge::of(&definition, &draft)
+            .unwrap()
+            .charge_at_context_with_pricing(&definition, 512, &draft, device.graph_cost)
+            .unwrap()
+            .resident_store_demands(&topology, &info, true)
+            .unwrap()
+            .allocation_bytes();
+        let streamed_draft = draft.clone().with_load_for_test(streamed_load);
+        let streamed_bytes = StructuralCharge::of(&definition, &streamed_draft)
+            .unwrap()
+            .charge_at_context_with_pricing(&definition, 512, &streamed_draft, device.graph_cost)
+            .unwrap()
+            .resident_store_demands(&topology, &info, true)
+            .unwrap()
+            .allocation_bytes();
+
+        status.sample.host.user_cap = Some(streamed_bytes + (whole_bytes - streamed_bytes) / 2);
+        let forms = draft
+            .floor_forms::<(), AssessmentError>(&definition, None, |d| {
+                StructuralCharge::of(&definition, d).map(|charge| (charge, ()))
+            })
+            .unwrap();
+        let prepared = prepare_execution_assessment(definition, forms).unwrap();
+
+        {
+            let _scope = ContextBoundsCacheScope::enter();
+            let verdict = assess_execution_fit_at_context(
+                512,
+                &prepared,
+                device.graph_cost,
+                &topology,
+                &status,
+                None,
+            )
+            .unwrap();
+            assert!(
+                matches!(verdict, ExecutionAssessment::Fits(_)),
+                "tight-fit model must still rescue via StreamedEmbedding"
+            );
+            assert!(
+                prepared.forms.relaxed_materialize_calls() >= 1,
+                "tight-fit rescue must materialize the needed relaxed rung"
+            );
+            CONTEXT_BOUNDS_TARGET_CACHE.with(|cell| {
+                let state = cell.borrow();
+                assert!(
+                    !state.relaxed_rungs.is_empty(),
+                    "relaxed rung must be memoized transiently while ContextBoundsCacheScope is active"
+                );
+            });
+        }
+
+        CONTEXT_BOUNDS_TARGET_CACHE.with(|cell| {
+            let state = cell.borrow();
+            assert_eq!(state.depth, 0);
+            assert!(state.caches.is_empty());
+            assert!(
+                state.relaxed_rungs.is_empty(),
+                "OF12: all transient relaxed rungs must be dropped when ContextBoundsCacheScope exits"
+            );
+        });
     }
 }
