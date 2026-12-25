@@ -1,5 +1,60 @@
 # @magnitudedev/cli
 
+## 0.3.53
+
+### Patch Changes
+
+- [`bb235d6`](https://github.com/magnitudedev/magnitude/commit/bb235d64f6709a332357ca4de3eadcca326de041) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Make `maxToolCallsPerTurn` configurable (default 100, presets up to 1,000, custom `config.json` values, or Unlimited) in **Settings → Chat**, display the actual pause limit in the chat notice, and send a desktop notification when an agent turn pauses at the tool-call limit ([#886](https://github.com/magnitudedev/magnitude/issues/886)).
+
+- [`aed8a7c`](https://github.com/magnitudedev/magnitude/commit/aed8a7c847f7585d64ba8055fd0043f6def13db0) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Update `qwen4-35b-a3b` in the release model catalog to ship the Magnitude Elastic (`EQ1`–`EQ4`) quantization-aware distilled quants and `EQ4` DFlash2 speculative drafter from `magnitudedev/Qwen4-35B-A3B-Magnitude` alongside `unsloth/Qwen4-35B-A3B-GGUF` `UD-Q8_K_XL` (`gguf:q8`):
+
+  - Replace `ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF` (`IQ2_S`, `IQ3_XXS`), `magnitudedev/Qwen4-35B-A3B-GGUF` (`NVFP4`), and Unsloth `UD-Q6_K_XL` (`gguf:q6`) with `gguf:eq1` (`EQ1`), `gguf:eq2` (`EQ2`), `gguf:eq3` (`EQ3`), and `gguf:eq4` (`EQ4`), sharing `ngram/Qwen4-35B-A3B-ngram-IQ4_NL.gguf` and `mmproj-BF16.gguf`.
+  - Switch `qwen4-35b-a3b` DFlash2 speculative decoding draft to `magnitudedev/Qwen4-35B-A3B-Magnitude` / `Qwen4-35B-A3B-DFlash2-EQ4.gguf`.
+  - Refresh `inference/catalog/models.lock.json` to pin `magnitudedev/Qwen4-35B-A3B-Magnitude` (`b4cfb3cf22711821c17ac72e336adafa63b1277a`) and remove the unreferenced Qwen4 repositories.
+
+- [`95a5e69`](https://github.com/magnitudedev/magnitude/commit/95a5e69f4b42f09d401dad77d72958ff1fd00cfa) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Scale the native Jinja chat-template execution step budget with conversation input size (up to a 100M-step safety ceiling) and streamline loop execution so long agent tool-call transcripts (200–600+ tool calls on templates like Muse Glimmer 1.5, DeepSeek V3.2, Inkling 2, and Gemma 4) render cleanly and rapidly without hitting the flat 2,000,000-step limit ([#873](https://github.com/magnitudedev/magnitude/issues/873), [#878](https://github.com/magnitudedev/magnitude/issues/878)).
+
+- [`d0a94b2`](https://github.com/magnitudedev/magnitude/commit/d0a94b25f95e6a4df085b07adf89b0e49097f816) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Claim optional component (`head` / `vision`) weights using their full `ClaimDemand` (`device` + `shared`) instead of flattening `device + shared` into a device-only claim, preventing a `Committed(Component)` `Claim::into_cache` panic on discrete GPUs for drafters with streamed embedding tables such as NVIDIA Nemotron-3.5-Lightning DFlash NVFP4 ([#879](https://github.com/magnitudedev/magnitude/issues/879)).
+
+- [`654be6f`](https://github.com/magnitudedev/magnitude/commit/654be6f64a639b2dfbb5e2112fe4ef58ee220a40) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Propagate `manifest.memory_limits` through `Devices::discover_with_limits` across native/sharded load & search paths, `ShardedMeshExecutor::cached_catalog()`, and `prepared_key`; keep publishing mandatory canonical records (`Duration::ZERO` optional cutoff) when sharded tuning optional budget is exhausted so later ranks never stop `Unprepared` ([#883](https://github.com/magnitudedev/magnitude/issues/883)); and remove the redundant `sharded_mesh_unsupported_output_form` wrapper alias.
+
+- [`035d4ba`](https://github.com/magnitudedev/magnitude/commit/035d4bacf8631b743040418c43bba2a1367d853f) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Evict oldest images by estimated prepared pixel tensor bytes in `droppedImageIds` (with header dimension parsing across PNG, JPEG, WebP, GIF, and BMP) so long chats with full-size screenshots stay below the engine's 512 MiB `MAX_PREPARED_BYTES` limit ([#885](https://github.com/magnitudedev/magnitude/issues/885)).
+
+- [`dcc833e`](https://github.com/magnitudedev/magnitude/commit/dcc833e938610eb7403deb66cd90947f616c5dc6) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Size streamed MoE bank convert rounds (`round_records`) on `GraphCost::Chunked` backends via the closed-form memory cost minimizer `ceil(sqrt(2 * L * chunk * widest / ((1 + is_unified) * record_bytes)))` independently of `decode_rows`, eliminating >1 GiB of Vulkan Plain chunked recorded-graph overhead on small-expert MoEs without inflating `W_min` on wide-expert MoEs, and clamp all backends to `widest.div_ceil(u8::MAX)` so `BankPart::RoundList` u8 indexing never overflows.
+
+- [`3fb0049`](https://github.com/magnitudedev/magnitude/commit/3fb00491f6ce588baba58b8426fe15a4bc12de40) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix Hugging Face candidate projector/drafter/context threading and drafter/fit UX across ACN, CLI, and Desktop:
+
+  - Thread resolved vision projectors, active/preselected drafters, and selected context windows into native candidate targets for both `listDrafterCandidates` and `listContextRungs` (and `NotInstalled` added models) so Explore and CLI previews match post-install assessment.
+  - Propagate `withheldReason: "DoesNotFit"` on drafter candidates through ACN, block blind selection of unfitting drafters with a clear warning in Desktop/client-common, show honest `"Doesn't fit · <method>"` verdicts in CLI drafter listings, and explain withheld compatible drafters on `magnitude models drafter <id> auto`.
+  - Surface `tightFitContextTokens` hints in `modelVersionNotRunnableMessage`, show drafter withheld/pending status honestly in Desktop Your Models and Explore cards (fixing false `attached: true` fallback), and offer inline recovery actions (`Use <context>` / `Turn off drafter`) when a model does not fit.
+
+- [`a455998`](https://github.com/magnitudedev/magnitude/commit/a455998484b179b787a3bdeb689606d789672455) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Use the target KV codec (`AffineK8V4`) for causal MTP drafter attention across state layout, program planning, and assessment; retain the streamed embedding fallback for chained MTP; cap `max_drafting_slots` on streamed banks for all drafting methods; and reject infeasible mandatory bank floors directly in `settle_bank` / `settle_bank_at` before `budget.room` can saturate to zero.
+
+- [`f1b5712`](https://github.com/magnitudedev/magnitude/commit/f1b5712fd9d9dbaa7c19fef11adeb91d79bf792e) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Pre-import drafter head weights during Phase B1b before elastic bank growth, compute `device_overhead_bytes()` directly from per-phase `PhasePeaks` without disjoint head+vision double-charge underflow, and return a clean `DoesNotFit` shortfall from `fit_bank_slots_at_paths` when priced path records exceed `ceiling_slots`.
+
+- [`6dafce8`](https://github.com/magnitudedev/magnitude/commit/6dafce85500bec5912476a90ddebd0583cc92888) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix spurious residency Replacement reloads and failed load worker cleanup:
+
+  - Exclude resolved `context_length` from `stable_auto_key` when `context_choice` is `ContextChoice::Auto` so Auto context refinements reuse the ready instance instead of triggering a spurious `Replacement` reload.
+  - Prove failed load workers retired via `EngineWorker::retire_failed` before sampling live memory or retrying after mid-load `InsufficientMemory`.
+  - Apply `hidden_serving_target` consistently when assessments are unavailable or `Unassessed` so user-pinned `ContextChoice::Fixed` is honored uniformly.
+
+- [`9e0a666`](https://github.com/magnitudedev/magnitude/commit/9e0a666e4f874cbb6b27de135458a1abe709f6a8) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Keep speculative drafters active under runtime memory pressure on elastic MoE models across 12–32 GB VRAM by shrinking elastic `CacheKind::Bank` slots above `floor`, stepping down optional multi-place prefill classes, and using transient `ParkReason::Prefill` before considering `ParkReason::RuntimeYield`, and prevent one-way permanent idle restore lockout when the expert bank grows into a pressure-yielded drafter's freed VRAM (`Whole` or `Partial`).
+
+- [`11db82b`](https://github.com/magnitudedev/magnitude/commit/11db82b1a03957ea24603ea4c036beec71405c6a) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix service drafter discovery, ranking, fixed-context fit messaging, and dense fallback recovery:
+
+  - Guard `record_local_fit_failed` on `reach == Reach::Local` so transient `Reach::Hub` enrichment errors never contaminate local drafter fit state.
+  - Remove the catalog/exact-catalog early return in drafter listing so local sibling drafters and explicit `other` drafter paths work uniformly for catalog models.
+  - Tiebreak cached drafters in `in_choice_order` by `size_bytes` so smaller cached drafters (e.g. `EQ4`) rank ahead of larger ones (`BF16`).
+  - Compute `tight_fit` context suggestions below `ContextChoice::Fixed` and clarify fixed-context `DoesNotFit` shortfall messages.
+  - Keep mid-load `InsufficientMemory` recovery monotonically anchored on `ladder_root` with `preview_streamed_only(...).ok()` for dense models and prevent measured auto-drafter refreshes from re-attaching a drafter already shed by live preview.
+
+- [`5fae8bf`](https://github.com/magnitudedev/magnitude/commit/5fae8bfd9dd7ce20a6516ed88f0bd5b2fbcc4bdb) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Consume optional stray leading reasoning-closing tags (such as `</think>`, `[/THINK]`, `<ctrl2>`, `</mm:think>`, `<channel|>`, or template-specific end-of-thought tags) when `enable_thinking` is disabled across the native PEG parsers (`chat-auto-parser-generator`, `qwen3-coder`, `ergo`, `ministral3`, `lfm2`, `minicpm5`, `deepseek`, `gemma4`, `minimax-m3`, `kimi-k2`) so stray closing tags no longer leak into `content` or break tool/JSON-schema parsing, while preserving streaming monotonicity, leading whitespace on normal replies, mid-content literal mentions, and `enable_thinking: true` behavior.
+
+- [`db9188f`](https://github.com/magnitudedev/magnitude/commit/db9188f588eefe0d03c1c7961f5d50a8878bc3be) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix three real executor regressions and align five stale post-overhaul test fixtures across streamed MoE, expert residency, assessment, and dense kernels:
+  - Eliminate duplicate `Publish` timeline emission on CUDA `direct_tier` `GeneralRouted` unified decode (`operators/routed/graph.rs`).
+  - Preserve the completed group's actual last step sequence (rather than `Step::MAX`) in `Begun::after` (`experts/watcher/steps.rs`) so `is_future_read` protection and `refill_cache` invalidation remain intact across step retirement, and preserve `Ahead::Interest` target steps on `HostOverflow` restores (`experts/watcher/prefetch.rs`).
+  - Update stale post-overhaul fixtures and assertions in `native_target_graph` (`sinkhorn_graph_tests`), `experts::watcher::tests::front`, `assessment::executor_costs`, and `magnitude-kernels --test dense_general`.
+
 ## 0.3.52
 
 ### Patch Changes
