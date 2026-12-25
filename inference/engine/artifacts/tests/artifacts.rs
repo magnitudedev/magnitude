@@ -662,6 +662,44 @@ fn split_gguf_requires_the_split_naming_and_consistent_shards() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// `gguf-split --merge` writes one whole file that keeps the first shard's
+/// split metadata, with a count of zero.
+#[test]
+fn a_merged_split_gguf_opens_as_one_file() {
+    let root = temporary_directory("split-merged");
+    let path = root.join("model.gguf");
+    let entries = [
+        ("first", vec![256, 2], Encoding::Q4K as u32, 0),
+        ("second", vec![32, 3], Encoding::Q8_0 as u32, 288),
+    ];
+    let merged = shard(
+        0,
+        0,
+        2,
+        &entries,
+        &[("general.name", 8, string_value("merged"))],
+        0x11,
+    );
+    std::fs::write(&path, merged).unwrap();
+    let artifact = gguf::GgufArtifact::open(&path).unwrap();
+    assert_eq!(artifact.sources().len(), 1);
+    let second = artifact.tensor("second").unwrap();
+    assert_eq!(second.read().unwrap(), vec![0x11; 102]);
+    let inspected = PackageHeaders::open(&path, None).unwrap();
+    assert_eq!(inspected.target().tensors, artifact.directory().tensors);
+
+    // A later shard still needs a count that holds it.
+    let stray = root.join("stray.gguf");
+    std::fs::write(&stray, shard(1, 0, 2, &entries, &[], 0x11)).unwrap();
+    assert!(matches!(
+        gguf::GgufArtifact::open(&stray),
+        Err(Error::Split(
+            magnitude_artifacts::SplitError::InconsistentMetadata(_)
+        ))
+    ));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// A header encodes back to the bytes it was read from, every metadata value in its own stored
 /// type, and an edited copy keeps those types.
 #[test]
