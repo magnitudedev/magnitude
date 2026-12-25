@@ -136,4 +136,49 @@ describe("Chat Markdown file links", () => {
     const html = render("[budget.csv](C:\\Users\\sam\\Docs\\budget.csv)")
     expect(html).toContain('title="C:\\Users\\sam\\Docs\\budget.csv"')
   })
+
+  it.each([
+    "C:\\Users\\sam\\.vscode\\settings.json",
+    "C:\\proj\\app\\(group)\\[slug]\\_page.tsx",
+    "C:\\Program Files (x86)\\App\\config.ini",
+    "C:\\Users\\sam\\",
+    "/Users/sam/Downloads/Report (1).pdf",
+    "/Users/sam/Report (1)",
+  ])("opens %s, exactly as the model wrote it", (path) => {
+    expect(render(`[file](${path})`)).toContain(`title="${path}"`)
+    expect(render(`[file](<${path}>)`)).toContain(`title="${path}"`)
+  })
+
+  it("keeps markdown's own escapes in a path that is already written for markdown", () => {
+    const html = render("[a](C:\\\\proj\\\\.env) and [b](/docs/foo\\_\\(1\\).md)")
+    expect(html).toContain('title="C:\\proj\\.env"')
+    expect(html).toContain('title="/docs/foo_(1).md"')
+  })
+
+  it("tells apart several links on a line, and a link's title from its path", () => {
+    const html = render('([a](/x/a (1).txt "First")), (see [b](C:\\p\\.env)), [web](https://example.com/a_(b))')
+    expect(html).toContain('title="/x/a (1).txt"')
+    expect(html).toContain('title="C:\\p\\.env"')
+    expect(html).toContain('href="https://example.com/a_(b)"')
+  })
+
+  it("links a file between list items that hold a lone backtick and inline code", () => {
+    const html = render("- the ` character\n- see [r](/x/Report (1).pdf)\n- run `ls`")
+    expect(html).toContain('title="/x/Report (1).pdf"')
+    expect(html).toContain("<code>ls</code>")
+  })
+
+  it("leaves alone a link that needs no change, where it is shown as text", () => {
+    expect(text(render("\\[notes\\](/Users/sam/notes.md)"))).toContain("[notes](/Users/sam/notes.md)")
+  })
+
+  it.each([
+    ["inline code", "`", "`"],
+    ["a fence in a list", "- Example\n\n  ```md\n  ", "\n  ```"],
+    ["a longer fence around a fence", "````md\n```\n", "\n```\n````"],
+    ["a fence that is still arriving", "```md\n", ""],
+  ])("shows a link inside %s as written", (_, before, after) => {
+    const link = "[raw](C:\\my app\\.env)"
+    expect(text(render(before + link + after))).toContain(link)
+  })
 })
