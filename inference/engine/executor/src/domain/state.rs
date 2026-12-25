@@ -404,7 +404,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         if let Err(DomainError::Capacity(cap)) = &outcome {
             if cap.resource == ResourceKind::DeviceMemory {
                 let reclaimed = self.reclaim_elastic_bank_before_drafter_yield(
-                    cap.required.max(1),
+                    super::serving_heap::BankReclaimNeed::Exact(cap.required.max(1)),
                     crate::memory::ledger::ReliefBoundary::Idle,
                 )?;
                 if reclaimed > 0 {
@@ -923,21 +923,10 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                         )
                     };
                     if would_evict(self.resources.ledgers().device()) {
-                        let bank_need = {
-                            let est = self.resources.ledgers().device().estimate();
-                            let alloc_total = history_alloc.saturating_add(recurrent_alloc);
-                            let over_budget = est
-                                .held_now()
-                                .saturating_add(alloc_total)
-                                .saturating_sub(est.budget());
-                            let over_reserve = est
-                                .physical_resident()
-                                .saturating_add(alloc_total)
-                                .saturating_sub(est.admission_reserve_ceiling());
-                            alloc_total.max(over_budget).max(over_reserve)
-                        };
                         let _ = self.reclaim_elastic_bank_before_drafter_yield(
-                            bank_need,
+                            super::serving_heap::BankReclaimNeed::ForClaim(
+                                history_alloc.saturating_add(recurrent_alloc),
+                            ),
                             crate::memory::ledger::ReliefBoundary::Idle,
                         )?;
                         if would_evict(self.resources.ledgers().device()) {
@@ -968,7 +957,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     if !head && self.drafter_is_runtime_yieldable() {
                         let alloc_total = history_alloc.saturating_add(recurrent_alloc);
                         if self.reclaim_elastic_bank_before_drafter_yield(
-                            alloc_total.max(1),
+                            super::serving_heap::BankReclaimNeed::Exact(alloc_total.max(1)),
                             crate::memory::ledger::ReliefBoundary::Idle,
                         )? > 0
                         {
@@ -2168,20 +2157,8 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     break;
                 }
                 if allow_bank {
-                    let bank_need = {
-                        let est = self.resources.ledgers().device().estimate();
-                        let over_budget = est
-                            .held_now()
-                            .saturating_add(on_device)
-                            .saturating_sub(est.budget());
-                        let over_reserve = est
-                            .physical_resident()
-                            .saturating_add(on_device)
-                            .saturating_sub(est.admission_reserve_ceiling());
-                        on_device.max(over_budget).max(over_reserve)
-                    };
                     let _ = self.reclaim_elastic_bank_before_drafter_yield(
-                        bank_need,
+                        super::serving_heap::BankReclaimNeed::ForClaim(on_device),
                         crate::memory::ledger::ReliefBoundary::Idle,
                     )?;
                     if !would_evict(self.resources.ledgers().device()) {
@@ -2200,22 +2177,19 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     }
                     return Ok(());
                 }
-                if allow_park_drafter {
+                let parked = if allow_park_drafter {
                     let changes = self.resources.ledgers().changes().clone();
-                    let parked =
-                        changes.change(|keeping| self.park_drafter_for_prefill(&keeping.claims()))?;
-                    if parked {
-                        allow_park_drafter = false;
-                        if !would_evict(self.resources.ledgers().device()) {
-                            break;
-                        }
-                    }
+                    changes.change(|keeping| self.park_drafter_for_prefill(&keeping.claims()))?
+                } else {
+                    false
+                };
+                if !parked {
+                    let _ = self.yield_drafter_for_pressure_or_abort_head(
+                        bindings,
+                        "open_group claim",
+                        requires_head,
+                    )?;
                 }
-                let _ = self.yield_drafter_for_pressure_or_abort_head(
-                    bindings,
-                    "open_group claim",
-                    requires_head,
-                )?;
                 allow_park_drafter = false;
                 break;
             }

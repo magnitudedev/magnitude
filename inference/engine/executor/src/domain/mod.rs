@@ -2834,24 +2834,10 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 // `CacheKind::Bank` slots above `floor` FIRST before yielding
                 // an active drafter, so pressure dips covered by elastic bank
                 // slots never kill a 2-3x drafter or evict `GraphSlots`/`Prefix`.
-                let bank_need = {
-                    let device = self.resources.ledgers().device();
-                    match device.standing() {
-                        Some(crate::memory::ledger::Standing::Shortage(
-                            crate::memory::shortage::Cause::Pressure(_),
-                        )) => {
-                            let est = device.estimate();
-                            est.cap().map_or(0, |cap| est.held().saturating_sub(cap))
-                        }
-                        _ => 0,
-                    }
-                };
-                if bank_need > 0 {
-                    let _ = self.reclaim_elastic_bank_before_drafter_yield(
-                        bank_need,
-                        crate::memory::ledger::ReliefBoundary::Idle,
-                    )?;
-                }
+                let _ = self.reclaim_elastic_bank_before_drafter_yield(
+                    serving_heap::BankReclaimNeed::PressureShortage,
+                    crate::memory::ledger::ReliefBoundary::Idle,
+                )?;
                 if self
                     .resources
                     .ledgers()
