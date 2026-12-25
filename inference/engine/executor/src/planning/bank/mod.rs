@@ -174,13 +174,11 @@ pub struct StoredPart {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExpertBankPlan {
     /// Its structure and the lending derived from it (`conveyor::Structured`):
-    /// the experts a row selects, its host tier, its groups and layers
-    /// ([`Self::selected`], [`Self::host`], [`Self::groups`], [`Self::layers`]), with its conveyor
+    /// its backend, the experts a row selects, its host tier, its groups and layers
+    /// ([`Self::backend`], [`Self::selected`], [`Self::host`], [`Self::groups`], [`Self::layers`]), with its conveyor
     /// and scratch ([`Self::conveyor`], [`Self::scratch`]) and its pools'
     /// granules ([`Self::granule`], [`Self::host_granule`]).
     structured: conveyor::Structured,
-    /// The backend whose launches serve it ([`Self::substrate`]).
-    backend: seismic::BackendName,
     /// Whether the target device exposes a distinct side queue for async
     /// transfers / fill DMA beside compute ([`Self::substrate`]).
     has_side_queue: bool,
@@ -784,7 +782,7 @@ impl ExpertBankPlan {
     }
 
     pub fn backend(&self) -> seismic::BackendName {
-        self.backend
+        self.structured.backend()
     }
 
     /// Whether unified `FusedInline` decode layers in `group` should read
@@ -800,7 +798,7 @@ impl ExpertBankPlan {
     /// otherwise (small records like 2-bit quants, WDDM, or links where
     /// on-device reads beat CE DMA), `direct_tier` stays `true`.
     pub fn direct_tier_for_group(&self, group: usize) -> bool {
-        if !self.decode_dma(self.backend) {
+        if !self.decode_dma(self.backend()) {
             return true;
         }
         let Some(rates) = self.prefill_stage else {
@@ -1008,7 +1006,7 @@ impl ExpertBankPlan {
     /// `whole` (allowing `ceiling_of` to price streamed banks before resizing
     /// away from the whole prototype).
     pub(crate) fn shared_decode_stage_spec_at(&self, whole: bool) -> Option<(u64, u64)> {
-        if self.placer() != Placer::Tier || whole || !self.decode_dma_at(self.backend, whole) {
+        if self.placer() != Placer::Tier || whole || !self.decode_dma_at(self.backend(), whole) {
             return None;
         }
         let slots = (0..self.groups().len())
@@ -1279,7 +1277,7 @@ impl ExpertBankPlan {
     /// supports fills beside compute AND whose device actually exposes a
     /// distinct side queue (never enabled on single-queue Vulkan devices).
     pub fn tier_copy_dma(&self) -> bool {
-        self.tiered() && self.backend.fills_beside_compute() && self.has_side_queue
+        self.tiered() && self.backend().fills_beside_compute() && self.has_side_queue
     }
 
     /// Whether this bank plan ever launches `routed_round` on the device at
@@ -1296,7 +1294,7 @@ impl ExpertBankPlan {
         if self.whole() {
             return false;
         }
-        !self.tier_copy_dma() || self.backend == seismic::BackendName::Cuda
+        !self.tier_copy_dma() || self.backend() == seismic::BackendName::Cuda
     }
 
     /// Whether this bank plan runs non-spinning GPU `routed_round`
@@ -2161,8 +2159,9 @@ impl ExpertBankPlan {
         let decode_rows = self.decode_rows();
         let head_steps = self.head_steps;
         let tier_copy_dma = self.tier_copy_dma();
+        let backend = self.backend();
         let (selected, host, groups, _) = self.structured.into_parts();
-        let structured = conveyor::Structured::new(selected, host, groups, layers, Some(window_slots), decode_rows)
+        let structured = conveyor::Structured::new(backend, selected, host, groups, layers, Some(window_slots), decode_rows)
             .expect("the layers keep the bank's lending");
         let blocks = size_pool_blocks_for_structured(&structured, self.allocations)
             .expect("the layers size valid bank blocks");
