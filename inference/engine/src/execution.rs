@@ -3033,7 +3033,6 @@ struct ImportedTarget {
     constants_claim: Held,
     request_slot: Claim,
     drafter_reserve: Option<Held>,
-    head_upload_reserve: Option<Held>,
     recorded_graphs_reserve: Option<Held>,
     site_requests: Vec<Option<magnitude_executor::assessment::SiteRequest>>,
     head_enabled: bool,
@@ -3148,10 +3147,16 @@ fn allocate_target_resources(
         .map_err(|error| internal(error.to_string()))
 }
 
-/// Post-import Phase B1b drafter reservation, bank sizing, growth claim, and
-/// bank open when the target was imported without its bank (`floor_demand`
-/// present). Extracted out of [`import_target`] to keep both functions below
-/// the workspace 64 KiB `large_stack_frames` stack frame limit.
+/// Post-import Phase B1b drafter reservation, floor bank claim, and bank open
+/// when the target was imported without its bank (`floor_demand` present).
+/// Extracted out of [`import_target`] to keep both functions below the
+/// workspace 64 KiB `large_stack_frames` stack frame limit.
+///
+/// Transient `head_upload_peak_bytes` is NOT held across `claim_bank_growth`:
+/// `assemble_domain` imports the drafter head while the bank is still locked
+/// at `bank.floor()` (`BankPhase::Loading`) and immediately releases the
+/// transient upload window before `seal_load` -> `settle_bank_after_startup`
+/// grows elastic slots past floor.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn open_target_bank_after_import(
@@ -3171,13 +3176,13 @@ fn open_target_bank_after_import(
     head_enabled: bool,
     primes_drafter: bool,
     remaining_target_device_weights: u64,
-) -> Result<(ExecutionPlan, ExecutionPlanDraft, Option<Held>, Option<Held>), LoadError> {
+) -> Result<(ExecutionPlan, ExecutionPlanDraft, Option<Held>), LoadError> {
     // Refresh `startup.reading` once after `release_upload()` so
-    // `drafter_reserve`, `head_upload_reserve`, and `claim_bank_growth` all
-    // observe live post-import device and host headroom. Reserve the drafter
-    // and `head_upload_peak_bytes` (Phase B1b) BEFORE sizing elastic bank /
-    // host-tier slots so neither tier can starve `domain.bind_head()` and
-    // neither coexists with `target_upload_peak_bytes` (Phase B1a).
+    // `drafter_reserve` and `claim_bank_growth` observe live post-import
+    // device and host headroom. Reserve only the resident drafter footprint
+    // (`drafter_reserve`) BEFORE opening the bank at floor; transient
+    // `head_upload_peak_bytes` is claimed and immediately released in
+    // `assemble_domain` before elastic bank growth (`settle_bank_after_startup`).
     startup.reading = startup.reader.settled_read(&startup.ledgers);
     let drafter_reserve = reserve_drafter(
         startup,
@@ -3188,17 +3193,6 @@ fn open_target_bank_after_import(
         primes_drafter,
         remaining_target_device_weights,
     )?;
-    let mut head_upload_reserve = None;
-    if head_enabled {
-        let head_peak = execution_plan.load().head_upload_peak_bytes();
-        if head_peak > 0 {
-            head_upload_reserve = Some(startup.claim_as(
-                "the drafter head upload",
-                CommittedKind::Upload,
-                ClaimDemand { device: head_peak, staged: head_peak, ..ClaimDemand::default() },
-            )?);
-        }
-    }
     let (sized_plan, sized_planned, mut bank_growth) =
         startup.claim_bank_growth(execution_plan, planned, floor_demand, defer_bank_floor)?;
     residency
@@ -3211,7 +3205,7 @@ fn open_target_bank_after_import(
             .map_err(|error| import_refused(&error, device, &startup.ledgers))
     })?;
     startup.recorded.record(bank_growth);
-    Ok((sized_plan, sized_planned, drafter_reserve, head_upload_reserve))
+    Ok((sized_plan, sized_planned, drafter_reserve))
 }
 
 /// target import claimed, then the target imported at what its claim admits.
@@ -3474,10 +3468,9 @@ fn import_target(
     // the drafter's resident weights, binding constants, and priming boundary
     // never overlap with target import staging.
     let mut drafter_reserve = None;
-    let mut head_upload_reserve = None;
     if let Some(floor_demand) = floor_demand {
         let remaining_target_weights = planned_target_device_weights.saturating_sub(floor_demand.device);
-        let (sized_plan, sized_planned, drafter, head_upload) = open_target_bank_after_import(
+        let (sized_plan, sized_planned, drafter) = open_target_bank_after_import(
             &mut startup,
             &device,
             &plan,
@@ -3498,7 +3491,6 @@ fn import_target(
         execution_plan = sized_plan;
         planned = sized_planned;
         drafter_reserve = drafter;
-        head_upload_reserve = head_upload;
     } else if execution_plan.load().expert_bank().is_some() {
         drafter_reserve = reserve_drafter(
             &mut startup,
@@ -3557,7 +3549,6 @@ fn import_target(
         constants_claim,
         request_slot,
         drafter_reserve,
-        head_upload_reserve,
         recorded_graphs_reserve,
         site_requests,
         head_enabled,
@@ -3574,7 +3565,7 @@ fn assemble_domain(
     progress: &Rc<dyn Fn(LoadProgress)>,
 ) -> Result<Box<NativeDomain>, LoadError> {
     let ImportedTarget {
-        startup,
+        mut startup,
         execution_plan,
         resident,
         planned,
@@ -3592,7 +3583,6 @@ fn assemble_domain(
         constants_claim,
         request_slot,
         drafter_reserve,
-        head_upload_reserve,
         recorded_graphs_reserve,
         site_requests,
         head_enabled,
@@ -3605,14 +3595,17 @@ fn assemble_domain(
         .then(|| ComponentLoader::head(residency, definition.clone(), package.clone()))
         .transpose()
         .map_err(|error| internal(error.to_string()))?;
-    // On whole-resident loads (`target.bank.is_none()`), there is no bank that
-    // could grow into `request_slot`. Pre-import the head weights while
-    // `request_slot` and `drafter_reserve` are temporarily released so the
-    // transient `head_upload_peak_bytes` staging buffer (~472 MB on Qwen3.8+MTP)
-    // never coexists with `request_slot` (~472 MB) on unified Metal `HostRam`,
-    // then immediately re-claim `request_slot` before constructing the domain.
-    let (drafter_reserve, request_slot) = match (execution_plan.load().expert_bank().is_none(), head_loader.as_ref()) {
-        (true, Some(loader)) => {
+    // Phase B1b: before `ExecutorDomain` exists and while any streamed expert
+    // bank is still locked at `bank.floor()` (`BankPhase::Loading`, before
+    // `seal_load` -> `settle_bank_after_startup` / `begin_host_backing`),
+    // pre-import the drafter head while `drafter_reserve` and `request_slot`
+    // are temporarily released. No bank can grow into `request_slot` during
+    // this synchronous startup phase, `head_upload_peak_bytes` is claimed and
+    // immediately released by `loader.import` (`release_upload()`), and
+    // `request_slot` is immediately re-claimed before constructing the domain.
+    let (drafter_reserve, request_slot) = match head_loader.as_ref() {
+        Some(loader) => {
+            startup.reading = startup.reader.settled_read(&startup.ledgers);
             let slot_bytes = request_slot.bytes();
             startup.ledgers.changes().change(|_| {
                 drop(drafter_reserve);
@@ -3648,6 +3641,11 @@ fn assemble_domain(
                     .map_err(|error| import_refused(&error, &device, &startup.ledgers))
             });
             import_result?;
+            device.release_formation_cache();
+            let trimmed = seismic::return_freed_pages();
+            if trimmed > 0 {
+                tracing::info!("returned {trimmed} freed host bytes after head import");
+            }
             let reclaimed_slot = startup
                 .ledgers
                 .changes()
@@ -3663,7 +3661,7 @@ fn assemble_domain(
                 .map_err(|short| refused("one request's opening", short, &startup.ledgers))?;
             (None, reclaimed_slot)
         }
-        _ => (drafter_reserve, request_slot),
+        None => (drafter_reserve, request_slot),
     };
     let vision_loader = definition
         .vision
@@ -3727,6 +3725,14 @@ fn assemble_domain(
         } else {
             0
         };
+        let head_binding_headroom = if head_enabled {
+            programs
+                .drafter_graphs()
+                .and_then(|dg| dg.binding_constant_bytes().ok())
+                .unwrap_or(0)
+        } else {
+            0
+        };
         if let Some(bank) = execution_plan.load().expert_bank().filter(|b| b.may_hold_homes()) {
             // An elastic bank whose ceiling holds every expert settles to whole
             // residency at short contexts and shrinks toward `floor()` only if
@@ -3751,16 +3757,19 @@ fn assemble_domain(
                 .map_or(prefill_floor_elastic, |d| d.device.max(prefill_floor_elastic));
             let short_context_reserve = bank_to_ceiling
                 .saturating_add(prefill_whole_elastic)
-                .saturating_add(vision_headroom);
+                .saturating_add(vision_headroom)
+                .saturating_add(head_binding_headroom);
             let full_context_reserve = elastic_kv
                 .saturating_sub(bank_reclaimable)
                 .saturating_add(prefill_floor_elastic)
-                .saturating_add(vision_headroom);
+                .saturating_add(vision_headroom)
+                .saturating_add(head_binding_headroom);
             short_context_reserve.max(full_context_reserve)
         } else {
             elastic_kv
                 .saturating_add(prefill_floor_elastic)
                 .saturating_add(vision_headroom)
+                .saturating_add(head_binding_headroom)
         }
     };
     resources.enable_decode_copies_if_headroom(&device, reserved_serving_device_bytes);
@@ -3782,21 +3791,17 @@ fn assemble_domain(
     .map_err(|error| domain_refused(error, &startup.ledgers))?;
     report_load_phase("state and domain allocation", &mut phase_started);
     report_load_memory("domain allocated", &device);
-    // Release the pre-claimed drafter, head-upload, and recorded-graphs
-    // reserves into the ledger. Binding the head here (Phase B1b, after
-    // `release_upload()` and before host-tier backing or serving KV growth)
-    // guarantees `head_upload_peak_bytes` never coexists with
-    // `target_upload_peak_bytes`, elastic bank growth, or serving
-    // `state_slab_bytes`.
+    // Release any remaining pre-claimed drafter reserve into the ledger.
+    // Head weights were already pre-imported (and `head_upload_peak_bytes`
+    // released) while the bank was locked at `bank.floor()` above, so
+    // `domain.bind_head()` only binds the head graphs and constants before
+    // `seal_load` -> `settle_bank_after_startup` grows elastic bank slots.
     if let Some(reserve) = drafter_reserve {
-        startup.ledgers.changes().change(|_| drop(reserve));
-    }
-    if let Some(reserve) = head_upload_reserve {
         startup.ledgers.changes().change(|_| drop(reserve));
     }
     if head_enabled {
         // Absorb one-time `open_target_bank` / driver / graph host RSS into
-        // `others` before `bind_head()` claims `head_upload_peak_bytes`.
+        // `others` before `bind_head()` claims head binding constants.
         domain.settle_startup_memory();
         retry_on_startup_capacity(
             &mut domain,
@@ -3804,11 +3809,6 @@ fn assemble_domain(
             |domain, cap| relieve_startup_capacity(domain, cap),
         )
         .map_err(|error| domain_refused(error, &startup.ledgers))?;
-        device.release_formation_cache();
-        let trimmed = seismic::return_freed_pages();
-        if trimmed > 0 {
-            tracing::info!("returned {trimmed} freed host bytes after head import");
-        }
     }
     if let Some(reserve) = recorded_graphs_reserve {
         startup.ledgers.changes().change(|_| drop(reserve));
