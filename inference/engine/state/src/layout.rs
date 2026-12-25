@@ -276,6 +276,20 @@ impl ModelStateLayout {
         target_codec: KvCodec,
         tape_rows: usize,
     ) -> Result<Self, String> {
+        Self::derive_with_drafter_codec(decoder, drafter, target_codec, KvCodec::Dense, tape_rows)
+    }
+
+    /// Derive the state layout using `target_codec` for decoder attention layers
+    /// and `drafter_codec` for drafter attention layers (causal MTP heads match
+    /// `target_codec` to avoid paying 2.7× dense BF16 KV cache at long context,
+    /// while fixed-window block drafters keep `KvCodec::Dense`).
+    pub fn derive_with_drafter_codec(
+        decoder: &Decoder,
+        drafter: &[&Block],
+        target_codec: KvCodec,
+        drafter_codec: KvCodec,
+        tape_rows: usize,
+    ) -> Result<Self, String> {
         let activation = activation_dtype(decoder.activation_dtype);
         let mut target_history = HistoryDomains::default();
         let mut target_banks = Vec::new();
@@ -314,9 +328,10 @@ impl ModelStateLayout {
         let mut head_history = HistoryDomains::default();
         for (index, block) in drafter.iter().enumerate() {
             match block_state(block, decoder.hidden)?.as_slice() {
-                // Drafter history stays dense whatever the target codec: the
-                // drafters' attention reads dense planes only. A drafter
-                // keeps every source's own state, its indexer's too.
+                // Drafter history uses `drafter_codec` (`target_codec` for causal
+                // MTP heads that keep full-context history, `KvCodec::Dense` for
+                // separate fixed-window drafters). A drafter keeps every source's
+                // own state, its indexer's too.
                 [Stateful::Attention(attention)] => {
                     if attention
                         .history
@@ -328,7 +343,7 @@ impl ModelStateLayout {
                     head_history.attention(
                         layer(index)?,
                         attention,
-                        KvCodec::Dense,
+                        drafter_codec,
                         activation,
                         Owner::Head,
                     )?

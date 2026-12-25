@@ -7492,11 +7492,32 @@ async fn explore_model_drafter_withholding_updates_body() {
         ModelAssessment::Fits { memory, .. } => memory[0].required_bytes,
         other => panic!("expected drafted high fit: {other:?}"),
     };
+    let mtp_high = match probe
+        ._candidates
+        .assess_with_context(
+            &target,
+            None,
+            magnitude_engine::options::ModelMethod::Auto,
+            ContextChoice::Fixed { tokens: high_rung },
+        )
+        .await
+        .expect("mtp high")
+        .profile
+    {
+        ModelAssessment::Fits { memory, .. } => memory[0].required_bytes,
+        other => panic!("expected mtp high fit: {other:?}"),
+    };
     probe._candidates.shutdown();
 
+    // Choose a budget where both curated DFlash and embedded MTP exceed budget at `high_rung`
+    // while `plain_high` and `drafted_32k` fit.
     let lower = drafted_32k.max(plain_high);
-    assert!(lower < drafted_high);
-    let budget = lower + (drafted_high - lower) / 2;
+    let upper = drafted_high.min(mtp_high);
+    assert!(
+        lower < upper,
+        "expected lower={lower} < upper={upper} (32K={drafted_32k}, plain={plain_high}, dflash={drafted_high}, mtp={mtp_high})"
+    );
+    let budget = lower + (upper - lower) / 2;
 
     let fixture = live_fixture_from(
         LocalModelsConfiguration::default(),

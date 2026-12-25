@@ -3343,6 +3343,11 @@ pub trait PackageRemover: Send + Sync + 'static {
 pub trait ModelAssessments: Send + Sync + 'static {
     fn snapshot(&self) -> BoxFuture<'_, Result<ModelAssessmentsSnapshot, InventoryError>>;
     fn watch(&self) -> BoxStream<'static, ModelAssessmentsInvalidation>;
+    /// Whether `model_id` is currently being revalidated in the background while retaining
+    /// its previous assessment result in the snapshot for display continuity.
+    fn is_revalidating(&self, _model_id: &ModelId) -> bool {
+        false
+    }
 }
 
 pub trait ModelDownloads: Send + Sync + 'static {

@@ -1959,6 +1959,10 @@ impl ModelAssessments for SwappableRuntime {
             |revision| ModelAssessmentsInvalidation { revision },
         )
     }
+
+    fn is_revalidating(&self, model_id: &ModelId) -> bool {
+        self.active().assessments.is_revalidating(model_id)
+    }
 }
 
 impl ModelDownloads for SwappableRuntime {

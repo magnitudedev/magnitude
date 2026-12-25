@@ -987,12 +987,12 @@ impl ExecutionPlanDraft {
         }
         // On a streamed MoE bank, target verify launches are bounded by
         // `decode_rows` (`<= VERIFY_ROWS = 16`). Keeping `max_drafting_slots`
-        // at 16–32 for a block drafter (DFlash/DSpark) inflates the shared
-        // readout workspace (`slots * proposals * vocab`) and recorded draft
-        // graphs by ~160–240 MB, stealing resident expert slots for concurrent
+        // at 16–32 for any drafter (DFlash/DSpark or chained MTP) inflates the
+        // shared readout workspace (`slots * proposals * vocab`) and sealed
+        // drafter graphs (up to 531 MB of host/UMA heap on MTP) for concurrent
         // draft batches that a streamed bank can never verify at once. Cap to
         // `STREAMED_BLOCK_DRAFTING_SLOTS_CAP` while preserving full proposal width.
-        if matches!(self.policy.method, crate::PlannedMethod::DFlash { .. })
+        if self.policy.method.drafts()
             && self.policy.limits.max_drafting_slots > STREAMED_BLOCK_DRAFTING_SLOTS_CAP
         {
             let capped = self.with_drafting_slots_cap(STREAMED_BLOCK_DRAFTING_SLOTS_CAP);
@@ -1495,7 +1495,7 @@ impl ExecutionPlanDraft {
                 changed = true;
             }
         }
-        if matches!(draft.policy.method, crate::PlannedMethod::DFlash { .. })
+        if draft.policy.method.drafts()
             && draft.policy.limits.max_drafting_slots > STREAMED_BLOCK_DRAFTING_SLOTS_CAP
         {
             draft = draft.with_drafting_slots_cap(STREAMED_BLOCK_DRAFTING_SLOTS_CAP);
@@ -2483,6 +2483,56 @@ impl ExecutionPlanDraft {
                 available: budget.max_allocation_bytes,
                 single_allocation: true,
             }));
+        }
+        // Reject an infeasible bank floor immediately before running pass-ladder
+        // search, boundary-site pruning, or `settle_bank_at`: otherwise
+        // `floor_room` saturates to 0 and `fits_within = floor_bytes` exceeds
+        // budget, causing `fit_bank_pass_candidates` to falsely "fit" an
+        // over-budget pass=1 candidate on every relaxation rung. Only allow
+        // proceeding when an optional `DraftOutput` shortlist could cover the
+        // deficit once elided.
+        let floor_fit = budget.fit(
+            mandatory.device.topology(),
+            mandatory.device.executor(),
+            floor_charge,
+        )?;
+        if let crate::AssessmentFitVerdict::DoesNotFit {
+            limiting,
+            deficit_bytes,
+        } = floor_fit.verdict
+        {
+            let shortlist_bytes = if whole.load().has_draft_shortlist() {
+                whole
+                    .load()
+                    .draft_shortlist_bytes()
+                    .map_err(PlanError::ResourcePlanning)?
+            } else {
+                0
+            };
+            if shortlist_bytes < deficit_bytes.get() {
+                let domain = floor_fit
+                    .domains
+                    .iter()
+                    .find(|d| d.domain == limiting);
+                let resource = match domain.map(|d| d.role) {
+                    Some(crate::platform::DomainRole::Staging) => crate::ResourceKind::HostStaging,
+                    _ => crate::ResourceKind::DeviceMemory,
+                };
+                let (required, available) = domain.map_or(
+                    (
+                        budget.available().saturating_add(deficit_bytes.get()),
+                        budget.available(),
+                    ),
+                    |d| (d.required_bytes, d.capacity_bytes),
+                );
+                return Ok(Err(NoBank::Short {
+                    resource,
+                    deficit_bytes,
+                    required,
+                    available,
+                    single_allocation: false,
+                }));
+            }
         }
         let prices = super::prices::measured(match prices {
             Priced::Measured(prices) => prices.of_bank(whole, definition)?,
@@ -12221,6 +12271,61 @@ mod tests {
         assert!(
             matches!(roomy_placed, Placed::Whole(_)),
             "ample headroom beyond resident + cushion ({resident_total} + {cushion}) must still admit Whole cleanly",
+        );
+    }
+
+    #[test]
+    fn of11_causal_mtp_uses_target_kv_codec_and_caps_streamed_drafting_slots() {
+        let mut definition = crate::planning::fixtures::with_mtp_head(
+            crate::planning::fixtures::fixture_definition(),
+        );
+        definition.decoder.context_limit = 65_536;
+        let manifest = crate::planning::fixtures::fixture_manifest(&definition);
+        let mtp = PlannedMethod::Mtp {
+            greedy_proposals: 3,
+            sampled_proposals: 3,
+            widths: crate::DraftWidths::Adaptive,
+        };
+        let mut limits = crate::planning::fixtures::LIMITS;
+        limits.max_drafting_slots = 16;
+        let load = ModelLoadPlan::derive(
+            &manifest,
+            &definition,
+            ComponentSelection { head: true, vision: false },
+            seismic::Layout::Rows16,
+            mtp,
+            limits,
+        )
+        .unwrap();
+        // 1. Causal MTP head KV layout must match target's AffineK8V4 codec rather than Dense BF16.
+        let state = crate::ResourcePlanner::state_plan(
+            &definition,
+            &load,
+            mtp,
+            KvCodec::AffineK8V4,
+            limits,
+            crate::ResourceCapacity {
+                domain_bytes: 4 * 1024 * 1024 * 1024,
+                tensor_operations: crate::TensorOperations::Absent,
+                allocations: seismic::NativeAllocations::EXACT,
+            },
+        )
+        .unwrap();
+        let (_, _, head_history, _, _, _) = state.into_layout_parts();
+        let head_comp = &head_history[0].components()[0];
+        assert_eq!(
+            head_comp.codec.encoding(),
+            magnitude_state::HistoryEncoding::Affine,
+            "O4-1/O2-1: causal MTP head attention must use target AffineK8V4 KV codec, got {:?}",
+            head_comp.codec
+        );
+        // 2. Program plan's Head attention slot must also use AffineK8V4.
+        let programs = load.program_plan(&definition, KvCodec::AffineK8V4).unwrap();
+        let head_slot = programs.head().unwrap().blocks()[0];
+        assert_eq!(
+            head_slot.attention.history.encoding(),
+            magnitude_state::HistoryEncoding::Affine,
+            "causal MTP head program plan must use AffineK8V4 attention codec"
         );
     }
 }

@@ -338,22 +338,33 @@ impl ModelInstances {
             return Ok(hidden_serving_target(target, drafter_choice, context_choice));
         }
         let Some(assessments) = self.assessments.get() else {
-            return Ok(target);
+            let context_choice = self
+                .environment
+                .model_variants
+                .model_context_choice(&target.model_id);
+            return Ok(hidden_serving_target(target, drafter_choice, context_choice));
         };
         let mut changes = assessments.watch();
         let deadline = tokio::time::Instant::now() + ASSESSMENT_WAIT;
         loop {
+            let (current_target, current_drafter_choice) = self.target_for(model_id.clone())?;
             let expected_choice = self
                 .environment
                 .model_variants
-                .model_context_choice(&target.model_id);
-            let snapshot = assessments.snapshot().await?;
-            match served_profile(
-                &snapshot,
-                &target.model_id,
-                &target.configuration.profile,
-                expected_choice,
-            ) {
+                .model_context_choice(&current_target.model_id);
+            let outcome = if assessments.is_revalidating(&current_target.model_id) {
+                ServedProfile::Assessing
+            } else {
+                let snapshot = assessments.snapshot().await?;
+                served_profile_for_bundle(
+                    &snapshot,
+                    &current_target.model_id,
+                    &current_target.configuration.profile,
+                    expected_choice,
+                    Some(&current_target.configuration.bundle),
+                )
+            };
+            match outcome {
                 ServedProfile::Served(profile) => {
                     // Re-read the serving configuration after assessment settles so any
                     // automatic drafter shedding/restoration for `expected_choice` that landed
@@ -420,7 +431,13 @@ impl ModelInstances {
                     ));
                 }
                 ServedProfile::Refused(refusal) => return Err(refusal),
-                ServedProfile::Unassessed => return Ok(target),
+                ServedProfile::Unassessed => {
+                    return Ok(hidden_serving_target(
+                        current_target,
+                        current_drafter_choice,
+                        expected_choice,
+                    ));
+                }
                 ServedProfile::Assessing => {}
             }
             match tokio::time::timeout_at(deadline, changes.next()).await {
@@ -428,7 +445,7 @@ impl ModelInstances {
                 Ok(None) | Err(_) => {
                     return Err(InventoryError::NotReady(format!(
                         "{} is still being assessed for this computer",
-                        target.model_id
+                        current_target.model_id
                     )));
                 }
             }
@@ -862,11 +879,38 @@ pub(super) enum ServedProfile {
     Unassessed,
 }
 
+fn assessment_drafter_matches(
+    verdict: &magnitude_service_contracts::models::DrafterVerdict,
+    bundle: &ServableModelBundle,
+) -> bool {
+    use magnitude_service_contracts::models::DrafterVerdict;
+    match bundle {
+        ServableModelBundle::Standalone { .. } => matches!(verdict, DrafterVerdict::None),
+        ServableModelBundle::SpeculativeDecoding { method, .. } => match verdict {
+            DrafterVerdict::Bound {
+                method: assessed, ..
+            } => assessed == method,
+            DrafterVerdict::Rejected { .. } => true,
+            DrafterVerdict::None => false,
+        },
+    }
+}
+
 pub(super) fn served_profile(
     snapshot: &ModelAssessmentsSnapshot,
     model_id: &ModelId,
     profile: &ServingProfile,
     expected_choice: ContextChoice,
+) -> ServedProfile {
+    served_profile_for_bundle(snapshot, model_id, profile, expected_choice, None)
+}
+
+pub(super) fn served_profile_for_bundle(
+    snapshot: &ModelAssessmentsSnapshot,
+    model_id: &ModelId,
+    profile: &ServingProfile,
+    expected_choice: ContextChoice,
+    expected_bundle: Option<&ServableModelBundle>,
 ) -> ServedProfile {
     let entries = match &snapshot.models {
         ModelAssessmentDomainSnapshot::Available { entries, .. } => entries.as_slice(),
@@ -881,6 +925,7 @@ pub(super) fn served_profile(
         }
         _ => false,
     });
+    let mut stale_drafter = false;
     let assessed = entries
         .iter()
         .filter_map(|entry| match &entry.state {
@@ -896,8 +941,17 @@ pub(super) fn served_profile(
             ModelAssessment::Fits {
                 profile: assessed,
                 served,
+                drafter,
                 ..
-            } if assessed == profile => Some(ServedProfile::Served(served.clone())),
+            } if assessed == profile => {
+                if let Some(bundle) = expected_bundle
+                    && !assessment_drafter_matches(drafter, bundle)
+                {
+                    stale_drafter = true;
+                    return None;
+                }
+                Some(ServedProfile::Served(served.clone()))
+            }
             ModelAssessment::DoesNotFit {
                 profile: assessed,
                 shortfall,
@@ -907,6 +961,12 @@ pub(super) fn served_profile(
                 tight_fit_context,
                 ..
             } if assessed == profile => {
+                if let Some(bundle) = expected_bundle
+                    && !assessment_drafter_matches(drafter, bundle)
+                {
+                    stale_drafter = true;
+                    return None;
+                }
                 if expected_choice.is_auto()
                     && let Some(tight) = tight_fit_context
                 {
@@ -968,13 +1028,14 @@ pub(super) fn served_profile(
             })),
             _ => None,
         });
-    // Without a verdict for the profile (and expected context choice), the load waits while any of
-    // the model's assessments is still to come (none listed yet, one assessing, or one still
-    // carrying a stale context choice while revalidating); once all have ended without one, it
-    // has none to wait for.
+    // Without a verdict for the profile (and expected context choice / drafter), the load waits
+    // while any of the model's assessments is still to come (none listed yet, one assessing, or
+    // one still carrying a stale context choice or drafter verdict while revalidating); once all
+    // have ended without one, it has none to wait for.
     match assessed {
         Some(served) => served,
         None if stale_choice
+            || stale_drafter
             || entries.is_empty()
             || entries
                 .iter()
@@ -1062,7 +1123,18 @@ fn residency_target(
         } else {
             servable_model_bundle_key_for_bundle(&configuration.bundle)
         };
-        let base = serving_configuration_fingerprint(&bundle_key, &configuration.profile);
+        // When context is Auto, exclude the resolved context length from the
+        // compatibility key so live headroom step-downs and background
+        // assessment refinishes reuse the ready instance instead of triggering
+        // a spurious Replacement reload. Explicit Fixed context keeps the
+        // exact context length in the key so user context changes still
+        // replace immediately.
+        let pinned_profile = if auto_context {
+            ServingProfile { context_length: 0 }
+        } else {
+            configuration.profile.clone()
+        };
+        let base = serving_configuration_fingerprint(&bundle_key, &pinned_profile);
         let drafter_tag = if auto_drafter { "da" } else { "de" };
         let context_tag = if auto_context { "ca" } else { "ce" };
         format!("{drafter_tag}:{context_tag}:{base}")
@@ -2414,7 +2486,9 @@ impl EngineResidency {
                         // stepping down Auto context rungs keeping Auto drafter, and shedding
                         // Auto drafter to Standalone only after 32K) until a candidate loads or
                         // the finite ladder is exhausted (#620).
+                        const MAX_MID_LOAD_MEMORY_RETRIES: usize = 4;
                         let mut min_fallback_idx: usize = 0;
+                        let mut mid_load_retries: usize = 0;
                         let mut active_sequence = sequence;
                         let (worker, connection) = loop {
                             let attempt = driver
@@ -2434,9 +2508,28 @@ impl EngineResidency {
                                     failed_worker,
                                     retry_sequence,
                                 )) => {
-                                    // Drop the failed worker handle before sampling live memory so
-                                    // the OS finishes reclaiming its pages.
-                                    drop(failed_worker);
+                                    // Prove the failed worker has exited and released its GPU/RAM
+                                    // allocations before sampling live memory or spawning a retry
+                                    // worker; dropping the local Arc alone is insufficient because
+                                    // `LoadingResidency` also retains a handle until completion.
+                                    if let Some(worker) = failed_worker {
+                                        let _ = magnitude_service_utils::blocking::run(move || {
+                                            worker.retire_failed()
+                                        })
+                                        .await;
+                                    }
+                                    mid_load_retries += 1;
+                                    if mid_load_retries > MAX_MID_LOAD_MEMORY_RETRIES {
+                                        tracing::warn!(
+                                            retries = MAX_MID_LOAD_MEMORY_RETRIES,
+                                            "mid-load insufficient memory retries exhausted; failing cleanly"
+                                        );
+                                        return Err(PricedFailure::Load(
+                                            error,
+                                            None,
+                                            retry_sequence,
+                                        ));
+                                    }
                                     let was_whole = effective_preview.form
                                         == magnitude_executor::PlanForm::Whole;
                                     let streamed_retry = if was_whole {
@@ -4144,17 +4237,31 @@ mod tests {
         assert_ne!(auto_plain.stable_auto_key, auto_drafter_fixed_ctx.stable_auto_key);
         assert!(!auto_drafted.matches(&auto_drafter_fixed_ctx));
 
-        // Static context profile change or target package change invalidates stable_auto_key.
+        // Under Auto context, a resolved context shift (32K -> 64K) keeps matching the ready
+        // instance (preventing spurious Replacement reloads when background assessment refinishes
+        // or live headroom shifts), whereas under Fixed context a context change invalidates
+        // `stable_auto_key` immediately. Target package changes always invalidate it.
         let auto_64k = residency_target(
+            id.clone(),
+            ModelServingConfiguration {
+                profile: profile_64k.clone(),
+                ..standalone.clone()
+            },
+            DrafterChoice::Auto,
+            ContextChoice::Auto,
+        );
+        assert!(auto_plain.matches(&auto_64k));
+
+        let auto_drafter_fixed_64k = residency_target(
             id.clone(),
             ModelServingConfiguration {
                 profile: profile_64k,
                 ..standalone
             },
             DrafterChoice::Auto,
-            ContextChoice::Auto,
+            ContextChoice::Fixed { tokens: 65_536 },
         );
-        assert!(!auto_plain.matches(&auto_64k));
+        assert!(!auto_drafter_fixed_ctx.matches(&auto_drafter_fixed_64k));
 
         let auto_v2 = residency_target(
             id,
@@ -4166,6 +4273,122 @@ mod tests {
             ContextChoice::Auto,
         );
         assert!(!auto_plain.matches(&auto_v2));
+    }
+
+    #[test]
+    fn of11_served_profile_waits_on_stale_drafter_verdict() {
+        use magnitude_service_contracts::models::{
+            DrafterVerdict, SpeculativeDraftSource, SpeculativeMethod,
+        };
+        let id = model_id(MODEL);
+        let standalone = ServableModelBundle::Standalone {
+            package: test_package("target-v1"),
+        };
+        let mtp = ServableModelBundle::SpeculativeDecoding {
+            target: test_package("target-v1"),
+            draft_source: SpeculativeDraftSource::Embedded,
+            method: SpeculativeMethod::Mtp,
+        };
+        let dflash = ServableModelBundle::SpeculativeDecoding {
+            target: test_package("target-v1"),
+            draft_source: SpeculativeDraftSource::Separate {
+                draft: test_package("draft-v1"),
+            },
+            method: SpeculativeMethod::DFlash2,
+        };
+        let snapshot_with_drafter = |drafter: DrafterVerdict, served_ctx: u32| {
+            let mut assessment = fits(CEILING.context_length, served_ctx);
+            assessment["drafter"] = serde_json::to_value(drafter).expect("serialize drafter");
+            snapshot(MODEL, assessment)
+        };
+        // Stale Standalone verdict (DrafterVerdict::None) must NOT be accepted for MTP bundle.
+        let stale_none = snapshot_with_drafter(DrafterVerdict::None, 65_536);
+        assert!(matches!(
+            served_profile_for_bundle(&stale_none, &id, &CEILING, ContextChoice::Auto, Some(&mtp)),
+            ServedProfile::Assessing
+        ));
+        // Stale DFlash2 verdict must NOT be accepted for MTP or Standalone bundles.
+        let stale_dflash = snapshot_with_drafter(
+            DrafterVerdict::Bound {
+                method: SpeculativeMethod::DFlash2,
+                memory_bytes: 1_000_000,
+            },
+            131_072,
+        );
+        assert!(matches!(
+            served_profile_for_bundle(&stale_dflash, &id, &CEILING, ContextChoice::Auto, Some(&mtp)),
+            ServedProfile::Assessing
+        ));
+        assert!(matches!(
+            served_profile_for_bundle(
+                &stale_dflash,
+                &id,
+                &CEILING,
+                ContextChoice::Auto,
+                Some(&standalone)
+            ),
+            ServedProfile::Assessing
+        ));
+        // Matching MTP verdict is accepted immediately.
+        let fresh_mtp = snapshot_with_drafter(
+            DrafterVerdict::Bound {
+                method: SpeculativeMethod::Mtp,
+                memory_bytes: 1_000_000,
+            },
+            65_536,
+        );
+        assert!(matches!(
+            served_profile_for_bundle(&fresh_mtp, &id, &CEILING, ContextChoice::Auto, Some(&mtp)),
+            ServedProfile::Served(ServingProfile {
+                context_length: 65_536
+            })
+        ));
+        // Matching DFlash2 verdict is accepted for DFlash2 bundle.
+        assert!(matches!(
+            served_profile_for_bundle(
+                &stale_dflash,
+                &id,
+                &CEILING,
+                ContextChoice::Auto,
+                Some(&dflash)
+            ),
+            ServedProfile::Served(ServingProfile {
+                context_length: 131_072
+            })
+        ));
+    }
+
+    #[test]
+    fn of11_auto_context_change_must_not_trigger_replacement() {
+        let id = model_id(MODEL);
+        let target = test_package("target-v1");
+        let draft = test_package("draft-v1");
+        let cfg_192k = ModelServingConfiguration {
+            bundle: ServableModelBundle::SpeculativeDecoding {
+                target: target.clone(),
+                draft_source: magnitude_service_contracts::models::SpeculativeDraftSource::Separate {
+                    draft: draft.clone(),
+                },
+                method: magnitude_service_contracts::models::SpeculativeMethod::DFlash2,
+            },
+            profile: ServingProfile { context_length: 196_608 },
+        };
+        let cfg_128k = ModelServingConfiguration {
+            profile: ServingProfile { context_length: 131_072 },
+            ..cfg_192k.clone()
+        };
+        let explicit_ref = DrafterChoice::Reference {
+            reference: magnitude_service_contracts::models::DrafterReference::Embedded,
+        };
+        // Both targets have ContextChoice::Auto and identical user-pinned drafter:
+        // a background refinish/revalidation changing Auto served context from 192K to 128K
+        // must NOT cause ready.matches(incoming) == false (spurious Replacement reload).
+        let loaded = residency_target(id.clone(), cfg_192k, explicit_ref.clone(), ContextChoice::Auto);
+        let incoming = residency_target(id, cfg_128k, explicit_ref, ContextChoice::Auto);
+        assert!(
+            loaded.matches(&incoming),
+            "O2 BUG-3: Auto context change (192K -> 128K) must keep matching ready instance without Replacement"
+        );
     }
 
     #[test]

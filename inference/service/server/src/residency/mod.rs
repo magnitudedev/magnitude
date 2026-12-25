@@ -187,6 +187,7 @@ impl ResolvedResidencyTarget {
         target_matches(
             &self.model_id,
             &self.configuration_key,
+            &self.configuration_key,
             self.stable_auto_key.as_deref(),
             other,
         )
@@ -195,6 +196,7 @@ impl ResolvedResidencyTarget {
 
 fn target_matches(
     model_id: &ModelId,
+    requested_configuration_key: &str,
     configuration_key: &str,
     stable_auto_key: Option<&str>,
     other: &ResolvedResidencyTarget,
@@ -203,6 +205,11 @@ fn target_matches(
         return false;
     }
     if configuration_key == other.configuration_key {
+        return true;
+    }
+    if requested_configuration_key == other.configuration_key
+        && stable_auto_key == other.stable_auto_key.as_deref()
+    {
         return true;
     }
     stable_auto_key.is_some() && stable_auto_key == other.stable_auto_key.as_deref()
@@ -291,6 +298,10 @@ struct LoadingResidency<R> {
     details: Option<ModelLoadDetails>,
     instance: ModelInstance,
     configuration: ModelServingConfiguration,
+    /// Configuration key originally requested when this load began, kept across
+    /// live load adaptations (e.g. projector shedding) so subsequent requests for
+    /// the same requested target reuse the instance rather than replacing it.
+    requested_configuration_key: String,
     configuration_key: String,
     stable_auto_key: Option<String>,
     operation: tokio::task::JoinHandle<()>,
@@ -304,6 +315,7 @@ impl<R> LoadingResidency<R> {
     fn matches(&self, target: &ResolvedResidencyTarget) -> bool {
         target_matches(
             &self.instance.model_id,
+            &self.requested_configuration_key,
             &self.configuration_key,
             self.stable_auto_key.as_deref(),
             target,
@@ -313,6 +325,7 @@ impl<R> LoadingResidency<R> {
 
 struct ReadyResidency<R> {
     instance: ModelInstance,
+    requested_configuration_key: String,
     configuration_key: String,
     stable_auto_key: Option<String>,
     resources: ResidentResources<R>,
@@ -324,6 +337,7 @@ impl<R> ReadyResidency<R> {
     fn matches(&self, target: &ResolvedResidencyTarget) -> bool {
         target_matches(
             &self.instance.model_id,
+            &self.requested_configuration_key,
             &self.configuration_key,
             self.stable_auto_key.as_deref(),
             target,
@@ -1508,6 +1522,7 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
             details: None,
             instance,
             configuration: first.target.configuration.clone(),
+            requested_configuration_key: first.target.configuration_key.clone(),
             configuration_key: first.target.configuration_key.clone(),
             stable_auto_key: first.target.stable_auto_key.clone(),
             operation,
@@ -1885,6 +1900,7 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
                 };
                 let mut ready = ReadyResidency {
                     instance,
+                    requested_configuration_key: loading.requested_configuration_key,
                     configuration_key: loading.configuration_key,
                     stable_auto_key: loading.stable_auto_key,
                     resources: ResidentResources {
@@ -4457,6 +4473,90 @@ mod tests {
         assert_ne!(replacement_id, instance_id);
         client.stop(replacement_id).await.expect("cleanup stop");
         let _ = explicit.await;
+        actor.abort();
+    }
+
+    #[tokio::test]
+    async fn of11_live_adapted_explicit_fixed_target_reuses_ready_instance() {
+        let (client, mut loads, _, actor) = test_residency(false);
+        // Explicit drafter + Fixed context (`stable_auto_key = None`) with projector.
+        let warm = tokio::spawn({
+            let client = client.clone();
+            async move {
+                client
+                    .acquire(
+                        test_target_with_key("model-a", "explicit-fixed-with-projector"),
+                        ResidencyAcquisition::Warm,
+                    )
+                    .await
+            }
+        });
+        let (instance_id, _) = loads.recv().await.expect("cold load started");
+
+        // Live load adaptation sheds projector while keeping `stable_auto_key = None`.
+        client
+            .notifier()
+            .send(ResidencyNotification::LoadConfigurationUpdated {
+                instance_id: instance_id.clone(),
+                configuration: Box::new(test_configuration("model-a")),
+                configuration_key: "explicit-fixed-text-only".to_owned(),
+                stable_auto_key: None,
+            });
+
+        let worker = Arc::new(TestResidencyWorker::default());
+        client.load_completion().finish(
+            instance_id.clone(),
+            Ok(PreparedResidency {
+                package_ids: vec![ModelPackageId("pkg-model-a".to_owned())],
+                allocation: allocation(1),
+                device: test_device(),
+                devices: Vec::new(),
+                mesh: None,
+                worker,
+                resident: "model-a".to_owned(),
+            }),
+        );
+        let ResidencyGrant::Ready(ready) = warm.await.unwrap().expect("warm load ready") else {
+            panic!("expected ready instance");
+        };
+        assert_eq!(ready.id, instance_id);
+
+        // Next inference request still asks for the original requested configuration key:
+        // it must reuse the live-adapted ready instance with zero Replacement.
+        let ResidencyGrant::Lease(lease) = client
+            .acquire(
+                test_target_with_key("model-a", "explicit-fixed-with-projector"),
+                ResidencyAcquisition::Inference { progress: None },
+            )
+            .await
+            .expect("first inference reuses live-adapted instance")
+        else {
+            panic!("expected lease");
+        };
+        assert_eq!(lease.instance_id(), &instance_id);
+        assert!(loads.try_recv().is_err());
+        drop(lease);
+        tokio::task::yield_now().await;
+
+        // A genuinely different explicit configuration still triggers Replacement immediately.
+        let changed = tokio::spawn({
+            let client = client.clone();
+            async move {
+                client
+                    .acquire(
+                        test_target_with_key("model-a", "explicit-fixed-different-drafter"),
+                        ResidencyAcquisition::Inference { progress: None },
+                    )
+                    .await
+            }
+        });
+        let (replacement_id, _) = loads
+            .recv()
+            .await
+            .expect("changed explicit target triggers Replacement");
+        assert_ne!(replacement_id, instance_id);
+        client.stop(replacement_id).await.expect("cleanup stop");
+        let _ = changed.await;
         actor.abort();
     }
 

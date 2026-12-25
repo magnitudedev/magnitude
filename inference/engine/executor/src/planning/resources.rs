@@ -2846,6 +2846,25 @@ impl HistoryRows {
     }
 }
 
+/// The KV codec a model's drafter history uses: causal prediction heads
+/// (embedded MTP) run full-context causal attention over their own KV history
+/// with the same attention path as target decoder layers, so they share the
+/// target `codec` (avoiding a ~3x BF16 history surcharge at long contexts).
+/// Separate draft models (DFlash/DSpark) keep dense KV.
+pub(crate) fn drafter_kv_codec(definition: &ModelDefinition, codec: KvCodec) -> KvCodec {
+    match &definition.head {
+        Some(head)
+            if matches!(
+                crate::operators::head_form(head, &definition.decoder),
+                Ok(crate::operators::HeadForm::Causal)
+            ) =>
+        {
+            codec
+        }
+        _ => KvCodec::Dense,
+    }
+}
+
 /// The state layout of a load of `definition` planned as `load`, `method`
 /// and `codec`: its drafter's history where the load holds a head.
 fn state_layout(
@@ -2859,7 +2878,13 @@ fn state_layout(
     } else {
         Vec::new()
     };
-    ModelStateLayout::derive(&definition.decoder, &drafter, codec, method.draft_rows())
+    ModelStateLayout::derive_with_drafter_codec(
+        &definition.decoder,
+        &drafter,
+        codec,
+        drafter_kv_codec(definition, codec),
+        method.draft_rows(),
+    )
 }
 
 /// The context a load's state stores hold for a request.
