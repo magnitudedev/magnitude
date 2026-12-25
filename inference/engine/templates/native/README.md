@@ -313,6 +313,22 @@ empty/small inputs remain tightly bounded at 2M, capability probes stay pinned a
 per-loop environment map copies, per-item `std::function` closures, and eager 9-key `loop` object
 allocations unless `loop` is read.
 
+Patch 0057 adds a shared `common_chat_peg_builder::stray_reasoning_close` combinator
+(`gbnf(optional(space() + literal(trimmed) + space()), "")`) and threads it across all
+thinking-capable parsers (`chat-auto-parser-generator.cpp`, `qwen3-coder.cpp`, `ergo.cpp`,
+`ministral3.cpp`, `lfm2.cpp`, `minicpm5.cpp`, `deepseek.cpp`, `gemma4.cpp`, `minimax-m3.cpp`,
+`kimi-k2.cpp`) so that when `enable_thinking` is explicitly `false` (and not continuing an
+existing message), an optional stray leading closing tag (such as `</think>`, `[/THINK]`,
+`<ctrl2>`, `</mm:think>`, `<channel|>`, or a template-specific tag like `<|end_of_thought|>`)
+is cleanly consumed without leaking into `content` or `reasoning`, while remaining monotonic
+across byte-by-byte streaming, emitting nothing in GBNF, and preserving normal leading
+whitespace, mid-content literal mentions, and `enable_thinking: true` reasoning extraction.
+It also includes `has_continuation` in `parser_cache_key` (`parsers.cpp`), detects bare
+closing tags (such as Laguna's `<assistant></think>`) as `reasoning_closed_in_prefix` in the
+generic autoparser, matches `data.generation_prompt` literally in `ministral3.cpp` when
+`reasoning_closed_in_prefix` is set, and adds `reasoning_closed_in_prefix` handling to
+`minicpm5.cpp` and `gemma4.cpp`.
+
 To refresh the extraction, use the provenance record and patch series in a maintainer workflow,
 then check in the resulting patched sources. Source preparation is deliberately not part of a
 consumer build.

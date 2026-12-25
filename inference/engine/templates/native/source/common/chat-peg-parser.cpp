@@ -911,6 +911,14 @@ common_peg_parser common_chat_peg_builder::optspace(const std::string & tag) {
     return parser;
 }
 
+common_peg_parser common_chat_peg_builder::stray_reasoning_close(const std::string & close_tag) {
+    const std::string_view trimmed = trim_trailing_space(trim_leading_space(close_tag));
+    if (trimmed.empty()) {
+        return eps();
+    }
+    return gbnf(optional(space() + literal(std::string(trimmed)) + space()), "");
+}
+
 common_peg_parser common_chat_peg_builder::standard_json_tools(
                                                        const std::string &              section_start,
                                                        const std::string &              section_end,

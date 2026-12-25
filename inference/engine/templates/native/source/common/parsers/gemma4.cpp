@@ -434,9 +434,20 @@ common_chat_params common_chat_params_init_gemma4(const common_chat_template &  
     auto extract_reasoning   = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
     auto callable            = has_tool_calls;
 
-    common_chat_apply_cached_parser(tmpl, inputs, "", data, [&](common_chat_params & data) {
+    const bool reasoning_disabled = inputs.enable_thinking.has_value() && !*inputs.enable_thinking;
+    const bool reasoning_closed_in_prefix =
+        reasoning_disabled && !inputs.has_continuation() &&
+        string_ends_with(data.generation_prompt, "<|channel>thought\n<channel|>");
+    const std::string parser_key = reasoning_closed_in_prefix ? data.generation_prompt : "";
+
+    common_chat_apply_cached_parser(tmpl, inputs, parser_key, data, [&](common_chat_params & data) {
     auto parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
-        auto start = p.rule("start", p.optional(p.literal("<|turn>model\n")));
+        auto start = reasoning_closed_in_prefix
+            ? p.rule("start", p.literal(data.generation_prompt))
+            : p.rule("start", p.optional(p.literal("<|turn>model\n")));
+        if (reasoning_closed_in_prefix && extract_reasoning) {
+            start = start + p.stray_reasoning_close("<channel|>");
+        }
 
         // The tool grammar ends the text before the calls at the first call
         // opener, inside a thought or not, so with callable tools a call

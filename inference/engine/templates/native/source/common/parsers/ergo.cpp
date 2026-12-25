@@ -76,6 +76,9 @@ common_chat_params common_chat_params_init_ergo(const common_chat_template &    
     common_chat_apply_cached_parser(tmpl, inputs, parser_key, data, [&](common_chat_params & data) {
         auto parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
             auto generation_prompt = p.literal(parser_prefix);
+            if (reasoning_closed_in_prefix && extract_reasoning) {
+                generation_prompt = generation_prompt + p.stray_reasoning_close(THINK_END);
+            }
             auto end_turn          = p.optional(p.literal(TURN_END) | p.literal(EOS)) + p.end();
 
             auto wrap_with_reasoning = [&](const common_peg_parser & body, bool allow_unclosed) {

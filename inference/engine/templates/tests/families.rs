@@ -1911,3 +1911,465 @@ fn mistral_v15_model_settings_reasoning_effort_tools_json_schema_and_images() {
     assert_eq!(parsed.reasoning, "");
     assert_eq!(parsed.content, "Hello!");
 }
+
+/// When `enable_thinking` is explicitly `false` (closing reasoning in the
+/// generation prompt), models frequently still emit a stray leading closing
+/// tag (e.g. `</think>`, `[/THINK]`, `<ctrl2>`, `<channel|>`, or a custom
+/// `<|end_of_thought|>`). Every affected parser must cleanly consume an
+/// optional leading stray closing tag (with optional surrounding whitespace)
+/// across whole, chunked, and byte-by-byte streaming without:
+/// - leaking the stray tag into `content` or `reasoning`,
+/// - retracting published output on partial prefixes (`</th` -> `e`),
+/// - stripping leading whitespace from normal replies with no stray tag,
+/// - stripping mid-content literal mentions of the closing tag, or
+/// - altering normal `enable_thinking: true` reasoning extraction.
+#[test]
+fn disabled_thinking_consumes_stray_leading_close_tag_across_parsers() {
+    const QWEN3: &str = include_str!("assets/Qwen-Qwen3-0.6B.jinja");
+    const QWEN35: &str = include_str!("assets/Qwen3.5-4B.jinja");
+    const DEEPSEEK: &str = include_str!("assets/DeepSeek-V3.2.jinja");
+    const DEEPSEEK41: &str =
+        include_str!("../../../conversion/src/magnitude_conversion/deepseek41.jinja");
+    const KIMI_K2: &str = include_str!("assets/Kimi-K2-Thinking.jinja");
+    const MINIMAX_M3: &str = include_str!("assets/synthetic-minimax-m3.jinja");
+    const MISTRAL_V15: &str = include_str!("assets/mistralai-NemoChonk.jinja");
+    const MINISTRAL3: &str = include_str!("assets/synthetic-ministral3.jinja");
+
+    const CUSTOM_END_THOUGHT_AUTOPARSER: &str = r#"{%- for m in messages -%}
+{%- if m.role == 'user' -%}<|user|>{{ m.content }}
+{%- elif m.role == 'assistant' -%}<|assistant|>{%- if m.reasoning_content is defined -%}<|thought|>{{ m.reasoning_content }}<|end_of_thought|>{%- else -%}<|thought|><|end_of_thought|>{%- endif -%}{{ m.content or '' }}
+{%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}<|assistant|><|thought|>{%- if enable_thinking is defined and enable_thinking is false -%}<|end_of_thought|>{%- endif -%}{%- endif -%}"#;
+
+    const TOGGLE_LFM2: &str = r#"{%- if tools -%}<|im_start|>system
+<|tool_list_start|>[{{ tools | map('tojson') | join(', ') }}]<|tool_list_end|><|im_end|>
+{%- endif -%}
+{%- for m in messages -%}<|im_start|>{{ m.role }}
+{{ m.content or '' }}<|im_end|>
+{%- endfor -%}
+{%- if add_generation_prompt -%}<|im_start|>assistant
+{% if enable_thinking is defined and enable_thinking is false -%}<think></think>{%- else -%}<think>{%- endif -%}{%- endif -%}"#;
+
+    let parse_chunks = |prepared: &magnitude_templates::PreparedRequest,
+                        chunks: &[&str]|
+     -> Result<Transcript, magnitude_templates::Error> {
+        let mut stream = prepared.stream(1 << 16)?;
+        let mut events = Vec::new();
+        for chunk in chunks {
+            events.extend(stream.feed(chunk.as_bytes())?);
+        }
+        events.extend(stream.finish(TerminalCause::Natural)?);
+        let mut transcript = Transcript::default();
+        for event in events {
+            match event {
+                Event::Content { text } => transcript.content.push_str(&text),
+                Event::Reasoning { text } => transcript.reasoning.push_str(&text),
+                Event::ToolStart { name, .. } => transcript.calls.push((name, String::new())),
+                Event::ToolArguments { index, text } => {
+                    transcript.calls[index as usize].1.push_str(&text)
+                }
+                Event::ToolComplete { .. } | Event::Finish { .. } => {}
+            }
+        }
+        Ok(transcript)
+    };
+
+    let chat_req = |enable_thinking: bool| {
+        let mut req = Request::new(
+            vec![json!({"role": "user", "content": "Say hello."})],
+            1_700_000_000,
+        );
+        req.template_arguments
+            .insert("enable_thinking".into(), json!(enable_thinking));
+        req
+    };
+
+    struct ParserCase {
+        name: &'static str,
+        source: &'static str,
+        special: (&'static str, &'static str),
+        close_tag: &'static str,
+        suffix: &'static str,
+        enabled_output: &'static str,
+        check_mid_content: bool,
+    }
+
+    let cases = [
+        ParserCase {
+            name: "qwen3-coder (Qwen3.5)",
+            source: QWEN35,
+            special: ("<|im_start|>", "<|im_end|>"),
+            close_tag: "</think>",
+            suffix: "",
+            enabled_output: "Plan.</think>\n\nHello.",
+            check_mid_content: true,
+        },
+        ParserCase {
+            name: "qwen3-coder (LFM3)",
+            source: LFM3,
+            special: ("<|startoftext|>", "<|im_end|>"),
+            close_tag: "</think>",
+            suffix: "",
+            enabled_output: "Plan.</think>Hello.",
+            check_mid_content: true,
+        },
+        ParserCase {
+            name: "autoparser (Qwen3)",
+            source: QWEN3,
+            special: ("<|im_start|>", "<|im_end|>"),
+            close_tag: "</think>",
+            suffix: "",
+            enabled_output: "<think>\nPlan.</think>\n\nHello.",
+            check_mid_content: true,
+        },
+        ParserCase {
+            name: "autoparser (Laguna bare close)",
+            source: LAGUNA,
+            special: ("〈|EOS|〉", "〈|EOS|〉"),
+            close_tag: "</think>",
+            suffix: "",
+            enabled_output: "Plan.</think>Hello.",
+            check_mid_content: true,
+        },
+        ParserCase {
+            name: "autoparser (custom <|end_of_thought|>)",
+            source: CUSTOM_END_THOUGHT_AUTOPARSER,
+            special: ("", ""),
+            close_tag: "<|end_of_thought|>",
+            suffix: "",
+            enabled_output: "Plan.<|end_of_thought|>Hello.",
+            check_mid_content: true,
+        },
+        ParserCase {
+            name: "ergo",
+            source: ERGO,
+            special: ("<bos>", "<ctrl100>"),
+            close_tag: "<ctrl2>",
+            suffix: "<ctrl100>",
+            enabled_output: "Plan.<ctrl2>Hello.<ctrl100>",
+            check_mid_content: true,
+        },
+        ParserCase {
+            name: "ministral3 (NemoChonk)",
+            source: MISTRAL_V15,
+            special: ("<s>", "</s>"),
+            close_tag: "[/THINK]",
+            suffix: "",
+            enabled_output: "[THINK]Plan.[/THINK]Hello.",
+            check_mid_content: true,
+        },
+        ParserCase {
+            name: "ministral3 (synthetic)",
+            source: MINISTRAL3,
+            special: ("<s>", "</s>"),
+            close_tag: "[/THINK]",
+            suffix: "",
+            enabled_output: "[THINK]Plan.[/THINK]Hello.",
+            check_mid_content: true,
+        },
+        ParserCase {
+            name: "lfm2",
+            source: TOGGLE_LFM2,
+            special: ("<|startoftext|>", "<|im_end|>"),
+            close_tag: "</think>",
+            suffix: "",
+            enabled_output: "Plan.</think>Hello.",
+            check_mid_content: true,
+        },
+        ParserCase {
+            name: "minicpm5",
+            source: MINICPM5,
+            special: ("<s>", "</s>"),
+            close_tag: "</think>",
+            suffix: "",
+            enabled_output: "Plan.</think>\n\nHello.",
+            check_mid_content: true,
+        },
+        ParserCase {
+            name: "deepseek v3.2",
+            source: DEEPSEEK,
+            special: ("<｜begin▁of▁sentence｜>", "<｜end▁of▁sentence｜>"),
+            close_tag: "</think>",
+            suffix: "",
+            enabled_output: "Plan.</think>Hello.",
+            check_mid_content: true,
+        },
+        ParserCase {
+            name: "deepseek v4.1",
+            source: DEEPSEEK41,
+            special: ("<｜begin▁of▁sentence｜>", "<｜end▁of▁sentence｜>"),
+            close_tag: "</think>",
+            suffix: "",
+            enabled_output: "Plan.</think>Hello.",
+            check_mid_content: true,
+        },
+        ParserCase {
+            name: "gemma4",
+            source: GEMMA4,
+            special: ("<bos>", "<eos>"),
+            close_tag: "<channel|>",
+            suffix: "",
+            enabled_output: "<|channel>thought\nPlan.<channel|>Hello.",
+            // Gemma 4 intentionally stops content at any unmatched `<channel|>`.
+            check_mid_content: false,
+        },
+        ParserCase {
+            name: "minimax-m3",
+            source: MINIMAX_M3,
+            special: ("]~!b[", "[e~["),
+            close_tag: "</mm:think>",
+            suffix: "",
+            enabled_output: "<mm:think>Plan.</mm:think>Hello.",
+            check_mid_content: true,
+        },
+        ParserCase {
+            name: "kimi-k2",
+            source: KIMI_K2,
+            special: ("[BOS]", "[EOS]"),
+            close_tag: "</think>",
+            suffix: "",
+            enabled_output: "<think>Plan.</think>Hello.",
+            check_mid_content: true,
+        },
+    ];
+
+    for case in &cases {
+        let template = Template::new(case.source, &special(case.special.0, case.special.1))
+            .unwrap_or_else(|e| panic!("{}: template init failed: {e}", case.name));
+        let disabled = template
+            .prepare(&chat_req(false))
+            .unwrap_or_else(|e| panic!("{}: prepare(false) failed: {e}", case.name));
+        let tag = case.close_tag;
+        let sfx = case.suffix;
+
+        // 1. Leading stray closing tag variants: bare, trailing newlines, leading newline, both.
+        for variant in [
+            format!("{tag}Hello.{sfx}"),
+            format!("{tag}\n\nHello.{sfx}"),
+            format!("\n{tag}Hello.{sfx}"),
+            format!("  \n{tag}\n\nHello.{sfx}"),
+        ] {
+            let parsed_bytes = parse(&disabled, &variant)
+                .unwrap_or_else(|e| panic!("{}: byte-parse({variant:?}) failed: {e}", case.name));
+            assert_eq!(
+                parsed_bytes,
+                Transcript {
+                    content: "Hello.".into(),
+                    ..Default::default()
+                },
+                "{}: byte-parse({variant:?})",
+                case.name
+            );
+            let parsed_whole = parse_chunks(&disabled, &[variant.as_str()])
+                .unwrap_or_else(|e| panic!("{}: whole-parse({variant:?}) failed: {e}", case.name));
+            assert_eq!(parsed_whole, parsed_bytes, "{}: whole vs byte", case.name);
+        }
+
+        // 2. Chunked streaming across the closing tag boundary (e.g. "</th" + "ink>" + "\nHello.").
+        let split = tag.len() / 2;
+        let (head, tail) = tag.split_at(split);
+        let tail_hello = format!("Hello.{sfx}");
+        let chunked = parse_chunks(&disabled, &[head, tail, "\n", &tail_hello])
+            .unwrap_or_else(|e| panic!("{}: chunked stray parse failed: {e}", case.name));
+        assert_eq!(
+            chunked,
+            Transcript {
+                content: "Hello.".into(),
+                ..Default::default()
+            },
+            "{}: chunked stray parse",
+            case.name
+        );
+
+        // 3. Normal output with no stray tag, including leading whitespace and false-positive prefix.
+        let normal = format!("Hello world.{sfx}");
+        assert_eq!(
+            parse(&disabled, &normal).unwrap(),
+            Transcript {
+                content: "Hello world.".into(),
+                ..Default::default()
+            },
+            "{}: normal output",
+            case.name
+        );
+
+        let spaced = format!("  Hello.{sfx}");
+        assert_eq!(
+            parse(&disabled, &spaced).unwrap(),
+            Transcript {
+                content: "  Hello.".into(),
+                ..Default::default()
+            },
+            "{}: leading whitespace preserved without stray tag",
+            case.name
+        );
+
+        let false_pos = format!("{head}X end.{sfx}");
+        let expected_fp = format!("{head}X end.");
+        assert_eq!(
+            parse(&disabled, &false_pos).unwrap(),
+            Transcript {
+                content: expected_fp.clone(),
+                ..Default::default()
+            },
+            "{}: false-positive prefix preserved monotonically",
+            case.name
+        );
+        let fp_tail = format!("X end.{sfx}");
+        assert_eq!(
+            parse_chunks(&disabled, &["\n", head, &fp_tail]).unwrap(),
+            Transcript {
+                content: format!("\n{expected_fp}"),
+                ..Default::default()
+            },
+            "{}: leading whitespace + false-positive prefix preserved",
+            case.name
+        );
+
+        // 4. Mid-content literal mention MUST NOT be stripped.
+        if case.check_mid_content {
+            let mid = format!("The token {tag} closes reasoning.{sfx}");
+            let expected_mid = format!("The token {tag} closes reasoning.");
+            assert_eq!(
+                parse(&disabled, &mid).unwrap(),
+                Transcript {
+                    content: expected_mid.clone(),
+                    ..Default::default()
+                },
+                "{}: mid-content closing tag must not be stripped",
+                case.name
+            );
+            let leading_and_mid = format!("{tag}\n{mid}");
+            assert_eq!(
+                parse(&disabled, &leading_and_mid).unwrap(),
+                Transcript {
+                    content: expected_mid,
+                    ..Default::default()
+                },
+                "{}: leading stray stripped while mid-content preserved",
+                case.name
+            );
+        }
+
+        // 5. `enable_thinking: true` preserves normal reasoning extraction.
+        let enabled = template
+            .prepare(&chat_req(true))
+            .unwrap_or_else(|e| panic!("{}: prepare(true) failed: {e}", case.name));
+        let parsed_enabled = parse(&enabled, case.enabled_output)
+            .unwrap_or_else(|e| panic!("{}: enabled parse failed: {e}", case.name));
+        assert_eq!(
+            parsed_enabled,
+            Transcript {
+                reasoning: "Plan.".into(),
+                content: "Hello.".into(),
+                ..Default::default()
+            },
+            "{}: enable_thinking=true reasoning extraction",
+            case.name
+        );
+    }
+
+    // 6. Stray closing tag before JSON schema and tool calls when thinking is disabled.
+    let schema = json!({
+        "type": "object",
+        "properties": {"answer": {"type": "integer"}},
+        "required": ["answer"]
+    });
+
+    // Qwen3-Coder (LFM3): stray `</think>` before JSON schema and tool calls.
+    let lfm3 = Template::new(LFM3, &special("<|startoftext|>", "<|im_end|>")).unwrap();
+    let mut lfm3_schema_req = chat_req(false);
+    lfm3_schema_req.json_schema = Some(schema.clone());
+    let lfm3_schema = lfm3.prepare(&lfm3_schema_req).unwrap();
+    assert_eq!(
+        parse(&lfm3_schema, "</think>\n{\"answer\": 4}").unwrap(),
+        Transcript {
+            content: "{\"answer\": 4}".into(),
+            ..Default::default()
+        }
+    );
+    let mut lfm3_tool_req = request(false);
+    lfm3_tool_req
+        .template_arguments
+        .insert("enable_thinking".into(), json!(false));
+    let lfm3_tool = lfm3.prepare(&lfm3_tool_req).unwrap();
+    assert_eq!(
+        parse(
+            &lfm3_tool,
+            "</think>\n<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n<parameter=note>\nclear\n</parameter>\n</function>\n</tool_call>"
+        )
+        .unwrap(),
+        Transcript {
+            calls: vec![(
+                "get_weather".into(),
+                "{\"city\":\"Paris\",\"note\":\"clear\"}".into(),
+            )],
+            ..Default::default()
+        }
+    );
+
+    // Ministral 3 (NemoChonk): stray `[/THINK]` before JSON schema and tool calls.
+    let mistral = Template::new(MISTRAL_V15, &special("<s>", "</s>")).unwrap();
+    let mut mistral_schema_req = chat_req(false);
+    mistral_schema_req.json_schema = Some(schema.clone());
+    let mistral_schema = mistral.prepare(&mistral_schema_req).unwrap();
+    assert_eq!(
+        parse(&mistral_schema, "[/THINK]\n{\"answer\": 42}").unwrap(),
+        Transcript {
+            content: "{\"answer\": 42}".into(),
+            ..Default::default()
+        }
+    );
+    let mut mistral_tool_req = request(false);
+    mistral_tool_req
+        .template_arguments
+        .insert("enable_thinking".into(), json!(false));
+    let mistral_tool = mistral.prepare(&mistral_tool_req).unwrap();
+    assert_eq!(
+        parse(
+            &mistral_tool,
+            "[/THINK]\n[TOOL_CALLS]get_weather[ARGS]{\"city\":\"Paris\",\"note\":\"ok\"}"
+        )
+        .unwrap(),
+        Transcript {
+            calls: vec![(
+                "get_weather".into(),
+                "{\"city\":\"Paris\",\"note\":\"ok\"}".into(),
+            )],
+            ..Default::default()
+        }
+    );
+
+    // LFM2: stray `</think>` before JSON schema and tool calls.
+    let lfm2 = Template::new(TOGGLE_LFM2, &Default::default()).unwrap();
+    let mut lfm2_schema_req = chat_req(false);
+    lfm2_schema_req.json_schema = Some(schema);
+    let lfm2_schema = lfm2.prepare(&lfm2_schema_req).unwrap();
+    assert_eq!(
+        parse(&lfm2_schema, "</think>\n{\"answer\": 7}").unwrap(),
+        Transcript {
+            content: "{\"answer\": 7}".into(),
+            ..Default::default()
+        }
+    );
+    let mut lfm2_tool_req = request(false);
+    lfm2_tool_req
+        .template_arguments
+        .insert("enable_thinking".into(), json!(false));
+    let lfm2_tool = lfm2.prepare(&lfm2_tool_req).unwrap();
+    assert_eq!(
+        parse(
+            &lfm2_tool,
+            "</think>\n<|tool_call_start|>[get_weather(city=\"Paris\", note=\"ok\")]<|tool_call_end|>"
+        )
+        .unwrap(),
+        Transcript {
+            calls: vec![(
+                "get_weather".into(),
+                "{\"city\":\"Paris\",\"note\":\"ok\"}".into(),
+            )],
+            ..Default::default()
+        }
+    );
+}

@@ -52,13 +52,26 @@ common_chat_params common_chat_params_init_minicpm5(const common_chat_template &
         data.prompt += data.generation_prompt;
     }
 
-    common_chat_apply_cached_parser(tmpl, inputs, "", data, [&](common_chat_params & data) {
+    const bool reasoning_disabled = inputs.enable_thinking.has_value() && !*inputs.enable_thinking;
+    const auto think_pos = data.generation_prompt.rfind("<think>");
+    const bool reasoning_closed_in_prefix =
+        reasoning_disabled && !inputs.has_continuation() &&
+        think_pos != std::string::npos &&
+        data.generation_prompt.find("</think>", think_pos + 7) != std::string::npos;
+    const bool parse_reasoning = extract_reasoning && !reasoning_closed_in_prefix;
+    const std::string parser_prefix = reasoning_closed_in_prefix ? data.generation_prompt : "<|im_start|>assistant\n";
+    const std::string parser_key    = reasoning_closed_in_prefix ? data.generation_prompt : "";
+
+    common_chat_apply_cached_parser(tmpl, inputs, parser_key, data, [&](common_chat_params & data) {
     auto parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
-        auto generation_prompt = p.literal("<|im_start|>assistant\n");
+        auto generation_prompt = p.literal(parser_prefix);
+        if (reasoning_closed_in_prefix && extract_reasoning) {
+            generation_prompt = generation_prompt + p.stray_reasoning_close("</think>");
+        }
 
         auto reasoning      = p.eps();
         auto reasoning_text = p.eps();
-        if (extract_reasoning) {
+        if (parse_reasoning) {
             reasoning_text = p.reasoning(p.until("</think>"));
             reasoning      = p.optional(p.rule("reasoning-block", ("<think>" << (reasoning_text + "</think>")) + p.space()));
         }
@@ -133,7 +146,7 @@ common_chat_params common_chat_params_init_minicpm5(const common_chat_template &
 
             auto content = p.text_before_calls(p.rule("content-text", p.content(p.until("<function"))), inputs.tool_choice);
             auto preamble = reasoning + content;
-            if (extract_reasoning && !require_tools) {
+            if (parse_reasoning && !require_tools) {
                 // Text beginning with <think> reads as reasoning whenever it can, so
                 // content that no reasoning precedes never begins with it.
                 preamble = p.gbnf(preamble, "(reasoning-block content-text | " + MINICPM5_UNTHOUGHT_TEXT + ")");
@@ -157,7 +170,7 @@ common_chat_params common_chat_params_init_minicpm5(const common_chat_template &
             parser.build_grammar(builder, data.grammar_lazy);
             if (has_tool_calls) {
                 unopened_text_grammar(builder, MINICPM5_RAW_VALUE, "<![CDATA[", "</param>", true);
-                if (!has_response_format && extract_reasoning && !require_tools) {
+                if (!has_response_format && parse_reasoning && !require_tools) {
                     unopened_text_grammar(builder, MINICPM5_UNTHOUGHT_TEXT, "<think>", "<function", false);
                 }
             }

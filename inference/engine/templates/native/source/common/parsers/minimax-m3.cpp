@@ -87,7 +87,11 @@ common_chat_params common_chat_params_init_minimax_m3(const common_chat_template
 
             // A turn without reasoning is prefixed with a bare </mm:think>, written either by the
             // generation prompt (thinking_mode = "disabled") or by the model itself.
-            reasoning = p.optional(p.choice({ block, p.literal(THINK_END) }));
+            if (!thinking && !inputs.has_continuation()) {
+                reasoning = p.optional(block) + p.stray_reasoning_close(THINK_END);
+            } else {
+                reasoning = p.optional(p.choice({ block, p.literal(THINK_END) }));
+            }
         }
 
         auto response_format = p.eps();

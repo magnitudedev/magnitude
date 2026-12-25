@@ -52,6 +52,8 @@ common_chat_params common_chat_params_init_kimi_k2(const common_chat_template & 
         data.prompt += data.generation_prompt;
     }
 
+    const bool reasoning_disabled = inputs.enable_thinking.has_value() && !*inputs.enable_thinking;
+
     common_chat_apply_cached_parser(tmpl, inputs, "", data, [&](common_chat_params & data) {
     auto parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
         // Kimi K2 Thinking format:
@@ -73,6 +75,9 @@ common_chat_params common_chat_params_init_kimi_k2(const common_chat_template & 
             p.until_one_of({ THINK_END, "<|tool_calls_section_begin|>", "<|tool_call_begin|>" })) +
             p.optional(p.literal(THINK_END))) : p.eps();
         auto generation_prompt = p.literal(GEN_PROMPT);
+        if (reasoning_disabled && !inputs.has_continuation() && extract_reasoning) {
+            generation_prompt = generation_prompt + p.stray_reasoning_close(THINK_END);
+        }
 
 
         auto response_format = p.eps();
