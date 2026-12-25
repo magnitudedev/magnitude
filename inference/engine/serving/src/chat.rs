@@ -1326,19 +1326,26 @@ fn canonical_tool_calls(calls: Vec<ChatToolCallRequest>) -> Result<Vec<ToolCall>
                     call.id
                 )));
             }
-            let arguments = serde_json::from_str::<Map<String, JsonValue>>(&call.function.arguments)
-                .map_err(|error| {
-                    ApiError::invalid(format!(
-                        "assistant tool-call arguments must be a JSON object: {error}"
-                    ))
-                })?;
             Ok(ToolCall {
                 id: call.id,
                 name: call.function.name,
-                arguments,
+                arguments: replayed_arguments(&call.function.arguments),
             })
         })
         .collect()
+}
+
+/// A replayed call's arguments as the object templates render. The model wrote
+/// the text, so it need not be one: a stream publishes the partial arguments of
+/// a call the output limit cut off, and refusing them would fail every later
+/// request of that conversation. Other text is kept whole under one key, so the
+/// model still reads what it wrote.
+pub(crate) fn replayed_arguments(text: &str) -> Map<String, JsonValue> {
+    if text.trim().is_empty() {
+        return Map::new();
+    }
+    serde_json::from_str(text)
+        .unwrap_or_else(|_| Map::from_iter([("INVALID_JSON".to_owned(), text.into())]))
 }
 
 fn text_content(content: ChatContentRequest, allow_refusal: bool) -> Result<String, ApiError> {

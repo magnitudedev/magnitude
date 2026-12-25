@@ -1673,12 +1673,7 @@ fn context(
                     ..
                 })) = items.get(index)
                 {
-                    let arguments =
-                        serde_json::from_str::<Map<String, Value>>(arguments).map_err(|error| {
-                            ApiError::invalid(format!(
-                                "function_call arguments must be a JSON object: {error}",
-                            ))
-                        })?;
+                    let arguments = crate::chat::replayed_arguments(arguments);
                     crate::chat::require_non_empty(call_id, "function_call call_id")?;
                     crate::chat::require_non_empty(name, "function_call name")?;
                     if !call_ids.insert(call_id.as_str()) {
