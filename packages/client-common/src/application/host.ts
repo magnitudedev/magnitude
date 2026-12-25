@@ -1,6 +1,6 @@
 import { Context, Schema, type Effect, type Option, type Stream } from "effect"
 import type { AppearancePreference, ApplicationSnapshot } from "@magnitudedev/sdk/desktop-host"
-import type { HostAction, ModelTrayPresentation, QuitFailureDecision } from "./contracts"
+import type { HostAction, HostNotification, ModelTrayPresentation, QuitFailureDecision } from "./contracts"
 
 export class ApplicationHostFailed extends Schema.TaggedError<ApplicationHostFailed>()("ApplicationHostFailed", {
   message: Schema.String,
@@ -30,6 +30,7 @@ export interface HostShell {
   readonly resolveQuitFailure: (decision: QuitFailureDecision) => Effect.Effect<void, ApplicationHostFailed>
   readonly retryService: Effect.Effect<void, ApplicationHostFailed>
   readonly chooseOpenPath: (request: HostOpenPathRequest) => Effect.Effect<Option.Option<string>, ApplicationHostFailed>
+  readonly showNotification: (notification: HostNotification) => Effect.Effect<void, ApplicationHostFailed>
   /** The desktop owner's own view of the service and tray, available even when ACN is down. */
   readonly application: Stream.Stream<ApplicationSnapshot, ApplicationHostFailed>
 }

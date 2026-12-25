@@ -1,6 +1,6 @@
 import { DateTime, Effect, Either, HashMap, HashSet, Option } from "effect"
 import type { ProjectionReader, ProjectionReadError, Transaction } from "@magnitudedev/event-engine"
-import type { AgentEvent, UserPart } from "@magnitudedev/acn-protocol/schemas/agent-event"
+import type { AgentEvent, MaxToolCallsPerTurn, UserPart } from "@magnitudedev/acn-protocol/schemas/agent-event"
 import { generateTurnId, type MessageId, type TurnId } from "@magnitudedev/acn-protocol/schemas/identifier"
 import type { WithdrawnMessage } from "@magnitudedev/acn-protocol/schemas/session"
 import { currentTitle, exists, Session, type SessionState } from "./projections/session"
@@ -36,6 +36,7 @@ export type Rejection = "no_such_message" | "not_pending" | "title_changed"
 export interface SendInput {
   readonly messageId: MessageId
   readonly parts: ReadonlyArray<UserPart>
+  readonly maxToolCalls?: MaxToolCallsPerTurn
   readonly onAccept?: Effect.Effect<void>
 }
 
@@ -57,6 +58,7 @@ export const send = (input: SendInput): Command<never, boolean> => (read) => Eff
     _tag: "turn_started",
     time,
     turnId,
+    maxToolCalls: input.maxToolCalls !== undefined ? Option.some(input.maxToolCalls) : Option.none(),
   }))
   if (!exists(current.session)) {
     return accept([{ _tag: "session_started", time }, message, yield* turnStarted], true)

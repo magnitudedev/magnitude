@@ -38,7 +38,7 @@ import {
   type ToolOutputPage,
   type WithdrawnMessage,
 } from "@magnitudedev/acn-protocol/schemas/session"
-import { emptySessionConfig, type SessionConfig, SessionView, type SessionPage, type SessionSummary } from "@magnitudedev/acn-protocol/schemas/transcript"
+import { DEFAULT_MAX_TOOL_CALLS_PER_TURN, emptySessionConfig, type SessionConfig, SessionView, type SessionPage, type SessionSummary } from "@magnitudedev/acn-protocol/schemas/transcript"
 import { committedSessionRecord, isSessionStoreError, SessionStore, type SessionRecord, type SessionStoreError } from "@magnitudedev/storage"
 import { compilePatchMap, patchStream } from "@magnitudedev/utils/patch"
 import { AttachmentRejected, materializeMessage } from "./attachments"
@@ -57,7 +57,7 @@ import { Step } from "./projections/step"
 import { runningTurn, Turn } from "./projections/turn"
 import { Transcript } from "./projections/transcript"
 import { estimatedPromptTokens, Window } from "./projections/window"
-import { AgentSkills, type BackoffWake, CurrentSession, InferenceObserver, type StepConfig } from "./services"
+import { AgentSettings, AgentSkills, type BackoffWake, CurrentSession, InferenceObserver, type StepConfig } from "./services"
 import { machineShell, renderToolDefinitions } from "./tools"
 import { resolvePath } from "./tools/paths"
 import { TurnWorker } from "./worker"
@@ -329,6 +329,11 @@ export const SessionsLive = Layer.scoped(
     const inference = yield* AgentInference
     const observer = yield* InferenceObserver
     const skills = yield* AgentSkills
+    const agentSettings = yield* Effect.serviceOption(AgentSettings)
+    const resolveMaxToolCalls = Option.match(agentSettings, {
+      onNone: () => Effect.succeed(DEFAULT_MAX_TOOL_CALLS_PER_TURN),
+      onSome: (s) => s.maxToolCallsPerTurn,
+    })
     const listObserver = yield* SessionListObserver
     const fs = yield* FileSystem
     const path = yield* Path
@@ -420,6 +425,7 @@ export const SessionsLive = Layer.scoped(
           Effect.provideService(AgentInference, inference),
           Effect.provideService(InferenceObserver, observer),
           Effect.provideService(AgentSkills, skills),
+          Option.isSome(agentSettings) ? Effect.provideService(AgentSettings, agentSettings.value) : (effect) => effect,
           Effect.provide(platform),
         )
 
@@ -557,6 +563,7 @@ export const SessionsLive = Layer.scoped(
         }).pipe(Effect.provide(platform))
 
         const params = toGenerationParams(request.reasoningEffort, request.settings)
+        const maxToolCalls = yield* resolveMaxToolCalls
         // Serialize only acceptance with preference edits so a slow send never overwrites
         // permissions (`mode`) or `cwd` on an existing session.
         return yield* instance.acceptance.withPermits(1)(Effect.gen(function* () {
@@ -574,7 +581,7 @@ export const SessionsLive = Layer.scoped(
             cwd: creating ? Option.some(workingDirectory) : prefs.cwd,
           }
           const accepted = yield* decide(instance, request.sessionId, instance.facade.mutations.run(Commands.send({
-            messageId: request.messageId, parts: materialized.parts,
+            messageId: request.messageId, parts: materialized.parts, maxToolCalls,
             onAccept: Ref.set(instance.pendingSend, Option.some({
               step: { model: request.model, params, capabilities }, preferences: config,
             })),

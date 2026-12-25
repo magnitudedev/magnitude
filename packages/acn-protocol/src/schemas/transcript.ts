@@ -1,7 +1,16 @@
 import { Schema } from "effect"
 import { ResponseReasoningEffort, LivePhase, ResponseTimings, ResponseUsage } from "./model-call"
 import { optional, tagged } from "./codec"
-import { AgentMode, CompactionOutcome, StepOutcome, ToolCallOutcome, UserPart } from "./agent-event"
+import {
+  AgentMode,
+  CompactionOutcome,
+  DEFAULT_MAX_TOOL_CALLS_PER_TURN,
+  MAX_TOOL_CALLS_PER_TURN,
+  MaxToolCallsPerTurn,
+  StepOutcome,
+  ToolCallOutcome,
+  UserPart,
+} from "./agent-event"
 import { CompactionId, MessageId, SessionId, StepId, ToolCallId, TurnId } from "./identifier"
 import { DirectoryPathSchema } from "./paths"
 import { ServingModelId } from "./serving-usage"
@@ -12,8 +21,7 @@ import { ServingModelId } from "./serving-usage"
 
 const Millis = Schema.NonNegative
 
-/** The most tool calls one turn takes before it pauses for the user. */
-export const MAX_TOOL_CALLS_PER_TURN = 100
+export { DEFAULT_MAX_TOOL_CALLS_PER_TURN, MAX_TOOL_CALLS_PER_TURN, MaxToolCallsPerTurn }
 
 export const TimeSpan = Schema.Struct({ started: Millis, ended: Millis })
 export type TimeSpan = typeof TimeSpan.Type
@@ -79,6 +87,7 @@ export const NoticeEntry = tagged("notice", {
   time: Millis,
   turnId: TurnId,
   kind: Schema.Literal("stopped", "closed", "tool_limit", "failed", "compaction_failed"),
+  toolCallLimit: optional(Schema.Int.pipe(Schema.positive())),
 })
 export type NoticeEntry = typeof NoticeEntry.Type
 

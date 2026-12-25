@@ -20,7 +20,7 @@ import {
   type StepId,
   type TurnId,
 } from "@magnitudedev/acn-protocol/schemas/identifier"
-import { MAX_TOOL_CALLS_PER_TURN } from "@magnitudedev/acn-protocol/schemas/transcript"
+import { DEFAULT_MAX_TOOL_CALLS_PER_TURN } from "@magnitudedev/acn-protocol/schemas/transcript"
 import { type SessionStoreError } from "@magnitudedev/storage"
 import { observedCapabilities, type AgentModelCapabilities } from "./capabilities"
 import { ActivityAmbient, AgentEngine, DeliveryNeeded, StepRequested, ToolCallReady } from "./engine"
@@ -41,7 +41,7 @@ import {
 import { COMPACTION_INSTRUCTION, environmentMessage, type HostContext, skillsDiffNote, SYSTEM_PROMPT } from "./prompt"
 import { Session } from "./projections/session"
 import { Step, unendedCalls, type StepCall } from "./projections/step"
-import { runningTurn, Turn } from "./projections/turn"
+import { runningTurn, toolCallLimitHit, Turn } from "./projections/turn"
 import {
   estimatedPromptTokens,
   fitForSummary,
@@ -54,6 +54,7 @@ import {
 } from "./projections/window"
 import { buildRequest } from "./request"
 import {
+  AgentSettings,
   AgentSkills,
   CurrentSession,
   type EphemeralSkillsState,
@@ -651,18 +652,29 @@ export const TurnWorker = AgentEngine.Worker.define({
   handlers: (on) => [
     // Messages sent while a turn ended by itself are answered in a new turn (atomic under acceptance lock).
     on.signal(DeliveryNeeded, ({ transact }) =>
-      transact(({ read }) =>
-        Effect.gen(function* () {
-          const state = yield* read.get(Turn)
-          if (Option.isSome(runningTurn(state)) || state.pending.length === 0) {
-            return { events: [], result: undefined }
-          }
-          return {
-            events: [{ _tag: "turn_started", time: yield* now, turnId: yield* generateTurnId }],
-            result: undefined,
-          }
-        }),
-      ),
+      Effect.gen(function* () {
+        const settings = yield* Effect.serviceOption(AgentSettings)
+        const maxToolCalls = Option.isSome(settings)
+          ? yield* settings.value.maxToolCallsPerTurn
+          : DEFAULT_MAX_TOOL_CALLS_PER_TURN
+        yield* transact(({ read }) =>
+          Effect.gen(function* () {
+            const state = yield* read.get(Turn)
+            if (Option.isSome(runningTurn(state)) || state.pending.length === 0) {
+              return { events: [], result: undefined }
+            }
+            return {
+              events: [{
+                _tag: "turn_started",
+                time: yield* now,
+                turnId: yield* generateTurnId,
+                maxToolCalls: Option.some(maxToolCalls),
+              }],
+              result: undefined,
+            }
+          }),
+        )
+      }),
     ),
 
     // Runs optional retry backoff, optional pre-step compaction, and the step's model call.
@@ -873,7 +885,7 @@ export const TurnWorker = AgentEngine.Worker.define({
               const time = yield* now
               const turnState = yield* txRead.get(Turn)
               const running = runningTurn(turnState)
-              const atCap = Option.exists(running, (t) => t.toolCalls >= MAX_TOOL_CALLS_PER_TURN)
+              const limitHit = Option.flatMap(running, toolCallLimitHit)
               const hasPending = turnState.pending.length > 0
               const events: AgentEvent[] = [
                 stepEndedEvent(
@@ -884,10 +896,20 @@ export const TurnWorker = AgentEngine.Worker.define({
                 ),
               ]
               if (Option.isSome(running) && running.value.turnId === turnId) {
-                if (atCap) {
-                  events.push({ _tag: "turn_ended", time, turnId, outcome: { _tag: "completed", limit: Option.some("tool_calls") } })
+                if (Option.isSome(limitHit)) {
+                  events.push({
+                    _tag: "turn_ended",
+                    time,
+                    turnId,
+                    outcome: { _tag: "completed", limit: Option.some("tool_calls"), toolCallLimit: limitHit },
+                  })
                 } else if (!hasPending) {
-                  events.push({ _tag: "turn_ended", time, turnId, outcome: { _tag: "completed", limit: Option.none() } })
+                  events.push({
+                    _tag: "turn_ended",
+                    time,
+                    turnId,
+                    outcome: { _tag: "completed", limit: Option.none(), toolCallLimit: Option.none() },
+                  })
                 }
               }
               return { events, result: undefined }
@@ -978,10 +1000,15 @@ export const TurnWorker = AgentEngine.Worker.define({
             ]
             if (remaining.length === 0 && Option.isSome(stepState.step) && stepState.step.value.stepId === stepId) {
               const running = runningTurn(turnState)
-              const atCap = Option.exists(running, (t) => t.toolCalls >= MAX_TOOL_CALLS_PER_TURN)
+              const limitHit = Option.flatMap(running, toolCallLimitHit)
               events.push(stepEndedEvent(time, stepId, { _tag: "completed", finishReason: "tool_calls" }, stepReport))
-              if (atCap && Option.isSome(running) && running.value.turnId === turnId) {
-                events.push({ _tag: "turn_ended", time, turnId, outcome: { _tag: "completed", limit: Option.some("tool_calls") } })
+              if (Option.isSome(limitHit) && Option.isSome(running) && running.value.turnId === turnId) {
+                events.push({
+                  _tag: "turn_ended",
+                  time,
+                  turnId,
+                  outcome: { _tag: "completed", limit: Option.some("tool_calls"), toolCallLimit: limitHit },
+                })
               }
               return { events, result: true }
             }

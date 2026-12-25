@@ -1,8 +1,9 @@
 import { renderToStaticMarkup } from "react-dom/server"
 import { Option } from "effect"
 import { describe, expect, it } from "vitest"
-import { StepId, type LiveState } from "@magnitudedev/sdk"
+import { StepId, TurnId, type LiveState, type NoticeEntry } from "@magnitudedev/sdk"
 import { idleLive } from "@magnitudedev/client-common"
+import { newToolLimitNotices, toolLimitPauseNotification } from "./chat"
 import { TurnActivityStatus } from "./chat/activity"
 
 const withPhase = (phase: NonNullable<Option.Option.Value<LiveState["phase"]>>["phase"], progress?: NonNullable<Option.Option.Value<LiveState["phase"]>>["progress"]): LiveState => ({
@@ -42,5 +43,31 @@ describe("Turn activity status", () => {
   it("shows nothing while generating tokens", () => {
     const html = renderToStaticMarkup(<TurnActivityStatus live={withPhase({ _tag: "generating" })} now={1000} started={0} />)
     expect(html).toBe("")
+  })
+})
+
+describe("tool-call limit pause desktop notification", () => {
+  const notice = (turnId: string, limit?: number): NoticeEntry => ({
+    _tag: "notice",
+    time: 1000,
+    turnId: TurnId.make(turnId),
+    kind: "tool_limit",
+    toolCallLimit: Option.fromNullable(limit),
+  })
+
+  it("identifies only newly observed tool_limit notices and formats the pause notification", () => {
+    const seen = new Set<string>([TurnId.make("t1")])
+    const entries = [notice("t1", 100), notice("t2", 250)]
+    const fresh = newToolLimitNotices(seen, entries)
+    expect(fresh).toHaveLength(1)
+    expect(fresh[0]!.turnId).toBe(TurnId.make("t2"))
+    expect(toolLimitPauseNotification("Fix parser", fresh[0]!)).toEqual({
+      title: "Agent paused",
+      body: "Fix parser: Paused after 250 tool calls. Send a message to continue.",
+    })
+    expect(toolLimitPauseNotification("   ", notice("t3"))).toEqual({
+      title: "Agent paused",
+      body: "Paused after 100 tool calls. Send a message to continue.",
+    })
   })
 })

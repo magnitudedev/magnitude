@@ -1,4 +1,4 @@
-import { AgentMode } from '@magnitudedev/acn-protocol/schemas/agent-event'
+import { AgentMode, MaxToolCallsPerTurn } from '@magnitudedev/acn-protocol/schemas/agent-event'
 import { Option, Schema } from 'effect'
 import { CustomModelsConfigSchema } from './custom-models'
 
@@ -189,6 +189,8 @@ export const MagnitudeConfigSchema = Schema.Struct({
   inference: SerializableOptional(InferenceConfigSchema),
   models: SerializableOptional(CustomModelsConfigSchema),
   defaultChatMode: SerializableOptional(AgentMode),
+  // Maximum tool calls per agent turn before pausing for the user; null disables the limit, absent means 100.
+  maxToolCallsPerTurn: SerializableOptional(MaxToolCallsPerTurn),
   chatModelDefaults: SerializableOptional(ChatModelDefaultsConfigSchema),
   onboarding: SerializableOptional(Schema.Literal("Pending", "Completed")),
   recentMentions: SerializableOptional(Schema.Array(Schema.String)),

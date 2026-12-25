@@ -26,7 +26,7 @@ import { slate } from "@magnitudedev/client-common"
 import { DESKTOP_APP_ORIGIN, handleAppProtocol, resolveRendererDir } from "./app-protocol"
 import { developmentRelaunchExitCode, rendererServedByDevServer } from "./development-relaunch"
 import { relaunchLinuxPackage } from "./linux-relaunch"
-import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, nativeTheme, net, powerMonitor, session, shell, Tray } from "electron"
+import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, nativeTheme, net, Notification, powerMonitor, session, shell, Tray } from "electron"
 import { join, resolve, dirname } from "node:path"
 import { homedir, tmpdir } from "node:os"
 import { isPathInsideDirectory } from "@magnitudedev/storage"
@@ -52,6 +52,7 @@ import { HostError, InferenceHostRpcs, ModelTrayPresentation, type HostNotice, t
 import type { QuitFailureDecision } from "@magnitudedev/client-common/application/contracts"
 import { makeElectronRpcServerLayer } from "./electron-rpc"
 import { chooseOpenPath } from "./open-dialog"
+import { showDesktopNotification } from "./notification"
 import { resolveHarnessEnvironment } from "@magnitudedev/harness-connections"
 import { guardedCommandLayer } from "@magnitudedev/utils/guarded-command"
 import { MAGNITUDE_VERSION } from "@magnitudedev/version"
@@ -523,6 +524,11 @@ const program = Effect.scoped(Effect.gen(function* () {
     ResolveQuitFailure: ({ decision }) => Ref.getAndSet(pendingQuitDecision, Option.none()).pipe(
       Effect.flatMap(Option.match({ onNone: () => Effect.void, onSome: pending => Deferred.succeed(pending, decision) })), Effect.as({})),
     ChooseOpenPath: chooseOpenPath(options => dialog.showOpenDialog(window!, options)),
+    ShowNotification: showDesktopNotification({
+      isSupported: () => Notification.isSupported(),
+      create: options => new Notification(options),
+      onClick: () => run(show("chat")),
+    }),
   })
   yield* RpcServer.layer(InferenceHostRpcs).pipe(Layer.provide(handlers), Layer.provide(makeElectronRpcServerLayer(ipcMain)), Layer.build)
   const childProcessGone = (_event: Electron.Event, details: Electron.Details) => {
