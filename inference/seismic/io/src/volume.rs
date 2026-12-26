@@ -160,6 +160,20 @@ mod platform {
     }
 }
 
+#[cfg(not(any(unix, windows)))]
+mod platform {
+    use super::VolumeSpace;
+    use std::path::Path;
+
+    pub(super) fn space(_path: &Path) -> std::io::Result<VolumeSpace> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+
+    pub(super) fn fat(_path: &Path) -> std::io::Result<bool> {
+        Ok(false)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
