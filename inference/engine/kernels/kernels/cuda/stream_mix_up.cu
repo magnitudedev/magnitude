@@ -44,16 +44,19 @@ using Epi = projection::scaling<(SEISMIC_DIM_US != 0), (SEISMIC_DIM_US > 1), fal
 #define MIX_UP_EPILOGUE_STRIDE SEISMIC_RESULT_0_STRIDE_0
 #endif
 
+#define MIX_UP_MIX                                                                                                   \
+    BaseEpi{MIX_UP_EPILOGUE_OUT,                                                                                     \
+            MIX_UP_EPILOGUE_STRIDE,                                                                                  \
+            reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_HIDDEN)), SEISMIC_HIDDEN_STRIDE_0,            \
+            reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_INVERSE)), SEISMIC_INVERSE_STRIDE_0,          \
+            SEISMIC_PTR(SEISMIC_BUFFER_NORM), SEISMIC_DIM_H, (float)SEISMIC_DIM_S}
+#define MIX_UP_SCALE                                                                                                 \
+    projection::dense_scale_ref<(SEISMIC_DIM_US > 1)>(SEISMIC_PTR(SEISMIC_BUFFER_UP_SCALE), SEISMIC_DIM_US,          \
+                                                      SEISMIC_UP_SCALE_STRIDE_0)
+
 #define PROJECTION_EPILOGUE(g)                                                                                       \
     projection::scaling<(SEISMIC_DIM_US != 0), (SEISMIC_DIM_US > 1), false>::wrap(                                   \
-        BaseEpi{MIX_UP_EPILOGUE_OUT,                                                                                 \
-                MIX_UP_EPILOGUE_STRIDE,                                                                              \
-                reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_HIDDEN)), SEISMIC_HIDDEN_STRIDE_0,        \
-                reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_INVERSE)), SEISMIC_INVERSE_STRIDE_0,      \
-                SEISMIC_PTR(SEISMIC_BUFFER_NORM), SEISMIC_DIM_H, (float)SEISMIC_DIM_S},                              \
-        projection::dense_scale_ref<(SEISMIC_DIM_US > 1)>(                                                           \
-            SEISMIC_PTR(SEISMIC_BUFFER_UP_SCALE), SEISMIC_DIM_US, SEISMIC_UP_SCALE_STRIDE_0),                        \
-        projection::ScaleRef<false>{1.0f})
+        MIX_UP_MIX, MIX_UP_SCALE, projection::ScaleRef<false>{1.0f})
 
 #if defined(SEISMIC_FORMING_STREAM_MIX_UP_COLLAPSED) || defined(SEISMIC_FORMING_STREAM_MIX_UP_COLLAPSED16)
 template <int NB>
@@ -255,7 +258,93 @@ __global__ void stream_mix_up_collapsed16(SEISMIC_KERNEL_PARAMS) {
 }
 #endif
 
+#if defined(SEISMIC_FORMING_STREAM_MIX_UP_COLLAPSED_GEMM) || defined(SEISMIC_FORMING_STREAM_MIX_UP_COLLAPSED_GEMM_SMALL)
+constexpr projection::u64 COLLAPSED_WIDTH = 128 / SEISMIC_DIM_S;
+static_assert(COLLAPSED_WIDTH % 16 == 0 && SEISMIC_DIM_H % COLLAPSED_WIDTH == 0, "a stream's columns are whole tiles");
+
+struct CollapsedUp : packets::W0 {
+    __device__ __forceinline__ explicit CollapsedUp(const packets::W0 &up) : packets::W0(up) {}
+    __device__ static __forceinline__ projection::u64 stored_tile(projection::u64 tile) {
+        constexpr projection::u64 TILES = COLLAPSED_WIDTH / 16;
+        return tile % 8 / TILES * (SEISMIC_DIM_H / 16) + tile / 8 * TILES + tile % TILES;
+    }
+    __device__ __forceinline__ const projection::u8 *chunk_source(projection::u64 tile, projection::u64 kblock,
+                                                                  projection::u32 chunk) const {
+        return packets::W0::chunk_source(stored_tile(tile), kblock, chunk);
+    }
+    __device__ __forceinline__ const projection::u8 *tile_base(projection::u64 tile) const {
+        return packets::W0::tile_base(stored_tile(tile));
+    }
+};
+
+struct Collapse {
+    BaseEpi mix;
+    projection::ScaleRef<(SEISMIC_DIM_US > 1)> scale;
+    element::Out<element::F32> out;
+    projection::u64 stride;
+    using CoalescedF32Stage = void;
+    template <int THREADS>
+    __device__ __forceinline__ void drain_f32_coalesced(const float *projected, projection::u32 pitch,
+                                                        projection::u64 m0, projection::u64 n0, projection::u32 rows,
+                                                        projection::u32) const {
+        constexpr projection::u32 SPANS = COLLAPSED_WIDTH / 4;
+        for (projection::u32 at = threadIdx.x; at < rows * SPANS; at += THREADS) {
+            const projection::u64 m = m0 + at / SPANS;
+            const projection::u64 column = n0 / SEISMIC_DIM_S + at % SPANS * 4;
+            float sum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+            for (projection::u32 s = 0; s < (projection::u32)SEISMIC_DIM_S; ++s) {
+                const projection::u64 n = s * (projection::u64)SEISMIC_DIM_H + column;
+                const float inverse = mix.inverse[m * mix.inverse_stride + s];
+                const float *gates = projected + at / SPANS * pitch + s * COLLAPSED_WIDTH + at % SPANS * 4;
+                float x[4], norm[4];
+                element::span<element::F32, 4, false>(reinterpret_cast<const projection::u8 *>(mix.x),
+                                                      m * mix.x_stride + n, x);
+                element::span<ELEMENT_OF(SEISMIC_NORM), 4, true>(mix.norm, n, norm);
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float gate = SEISMIC_DIM_US != 0 ? gates[i] * scale.at(n + i) : gates[i];
+                    sum[i] += mix.eval_lane(gate, x[i], inverse, norm[i]);
+                }
+            }
+            out.put_span<4>(m * stride + column, sum);
+        }
+    }
+};
+
+#define MIX_UP_COLLAPSED_GEMM(SHAPE)                                                                                 \
+    do {                                                                                                             \
+        using Shape_ = projection::GemmActiveShape<SHAPE, CollapsedUp, projection::NoWeight, PROJECTION_S8,          \
+                                                   PROJECTION_OPERANDS>;                                             \
+        constexpr bool STAGED = projection::op::staged_rows<Pro, PROJECTION_S8, PROJECTION_OPERANDS>();              \
+        extern __shared__ uint4 dynamic_shared[];                                                                    \
+        seismic_dependency_start();                                                                                  \
+        projection::gemm_run<Shape_, PROJECTION_S8, PROJECTION_GEMM_ENTRIES, PROJECTION_OPERANDS, (K64 != 0u)>(      \
+            reinterpret_cast<projection::u8 *>(dynamic_shared), STAGED ? PROJECTION_STAGING : PROJECTION_PLACE(0u),  \
+            STAGED ? PROJECTION_K : PROJECTION_PLACE_STRIDE, PROJECTION_GROUPS, (unsigned)PROJECTION_M,              \
+            PROJECTION_K, projection::gemm_column<Shape_>(), PROJECTION_N,                                           \
+            CollapsedUp{KERNEL_W0_AT(SEISMIC_PTR(SEISMIC_BUFFER_UP_WEIGHT))}, projection::NoWeight{},                \
+            Collapse{MIX_UP_MIX, MIX_UP_SCALE, SEISMIC_RESULT_0_OUT, SEISMIC_RESULT_0_STRIDE_0});                    \
+    } while (0)
+#endif
+
+#ifdef SEISMIC_FORMING_STREAM_MIX_UP_COLLAPSED_GEMM_SMALL
+template <unsigned INT8, unsigned K64, unsigned OPERAND, unsigned SPLIT>
+__global__ void stream_mix_up_collapsed_gemm_small(SEISMIC_KERNEL_PARAMS) {
+    MIX_UP_COLLAPSED_GEMM(projection::SmallGemm);
+}
+#endif
+
+#ifdef SEISMIC_FORMING_STREAM_MIX_UP_COLLAPSED_GEMM
+template <unsigned INT8, unsigned K64, unsigned OPERAND, unsigned SPLIT, unsigned ROTATE, unsigned RESIDENT_BLOCKS>
+__launch_bounds__(256, RESIDENT_BLOCKS) __global__ void stream_mix_up_collapsed_gemm(SEISMIC_KERNEL_PARAMS) {
+    using Shape = projection::LargeGemm<ROTATE, RESIDENT_BLOCKS>;
+    MIX_UP_COLLAPSED_GEMM(Shape);
+}
+#endif
+
 #ifdef SEISMIC_FORMING_STREAM_MIX_UP_COLLAPSE
+template <unsigned SPLIT>
 __global__ void stream_mix_up_collapse(SEISMIC_KERNEL_PARAMS) {
     seismic_dependency_start();
     const projection::u64 s = SEISMIC_DIM_S;
