@@ -2170,9 +2170,17 @@ impl<F: ProgramFamily> Service<F> {
                 user_branch,
             ),
         };
+        let reuse = if generation.supports_prefix_checkpoints() {
+            reuse
+        } else {
+            PrefixReuse::Transient
+        };
         let prefix_cache = matches!(reuse, PrefixReuse::Reusable { .. });
+        if !prefix_cache {
+            cache_points.clear();
+        }
         if let Some(point) = user_branch {
-            if !cache_points.contains(&point) {
+            if prefix_cache && !cache_points.contains(&point) {
                 cache_points.push(point);
             }
         }
