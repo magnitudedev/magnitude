@@ -9,6 +9,7 @@ use crate::{
     operators::{
         BlockKeeps, paired_block,
         routed::split::{Extents, OnceStage, RunStage, SplitValues, Stage},
+        streams::{LowRankGeometry, StreamsGeometry},
     },
     programs::graph::RowForm,
 };
@@ -91,12 +92,25 @@ impl StageAxes {
 /// history row tiles, whether it scores, its stage, and its stage-specific
 /// structural tag: a pass's rows (`Passes::lengths`) for `OnceStage::Pass`,
 /// or a tiled sparse indexer's chunk count (`> 1`, else `0`) for `Stage::Run`.
-pub(super) type Topology = (RowForm, bool, bool, Stage, u64);
+pub(super) type Topology = (RowForm, bool, bool, Stage, StageTag);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(super) struct StageTag {
+    pub(super) rows: u64,
+    pub(super) indexer: u64,
+    pub(super) streams: u64,
+}
+
+impl StageTag {
+    fn pass(rows: u64) -> Self {
+        Self { rows, ..Self::default() }
+    }
+}
 
 pub(super) fn class_topology((class, stage): StagedClass) -> Topology {
     let (rows, _, _, listed, scored) = class;
-    let pass = if stage == Stage::Once(OnceStage::Pass) { rows } else { 0 };
-    (RowForm::of(rows), listed > 0, scored > 0, stage, pass)
+    let tag = if stage == Stage::Once(OnceStage::Pass) { StageTag::pass(rows) } else { StageTag::default() };
+    (RowForm::of(rows), listed > 0, scored > 0, stage, tag)
 }
 
 /// Per-block sparse-indexer row-tiling geometry, sharing
@@ -1259,6 +1273,7 @@ pub(super) struct FamilyOutline {
     /// (`Self::untapped`), which a decode launch's pins hold beside its
     /// tapped ones.
     pub(super) untapped_rows: u64,
+    pub(super) streams: Option<LowRankGeometry>,
 }
 
 impl FamilyOutline {
@@ -1309,7 +1324,11 @@ impl FamilyOutline {
             limits.chain_capacity.get() > 1,
         )?;
         let shapes = block_graph_shapes(load, geometry, state, &tapped, &carries, residual, &served)?;
+        let streams = StreamsGeometry::of(geometry)
+            .map_err(|error| error.to_string())?
+            .and_then(|streams| streams.low_rank());
         Ok(Self {
+            streams,
             backend,
             row_classes,
             largest_rows,
@@ -1340,10 +1359,18 @@ impl FamilyOutline {
 
     /// Structural tile tag (`0` when untiled, `chunks > 1` when row-tiled) for
     /// `block` at `(rows, scored, stage)`.
-    pub(super) fn tile_tag(&self, block: usize, rows: u64, scored: bool, stage: Stage) -> u64 {
-        self.shapes[block]
-            .tiling()
-            .map_or(0, |tiling| tiling.tile_tag(rows, scored, stage))
+    pub(super) fn tile_tag(&self, block: usize, rows: u64, scored: bool, stage: Stage) -> StageTag {
+        let mixes = matches!(
+            stage,
+            Stage::Run(RunStage::Whole | RunStage::Resident | RunStage::Front)
+        );
+        StageTag {
+            rows: 0,
+            indexer: self.shapes[block]
+                .tiling()
+                .map_or(0, |tiling| tiling.tile_tag(rows, scored, stage)),
+            streams: self.streams.filter(|_| mixes).map_or(0, |streams| streams.band_tag(rows)),
+        }
     }
 
     /// Block-aware topology key (matching `class_topology` for untiled and
@@ -1352,8 +1379,8 @@ impl FamilyOutline {
     pub(super) fn block_topology(&self, block: usize, (class, stage): StagedClass) -> Topology {
         let (rows, _, _, listed, scored) = class;
         let tag = match stage {
-            Stage::Once(OnceStage::Pass) => rows,
-            Stage::Once(OnceStage::Fill) => 0,
+            Stage::Once(OnceStage::Pass) => StageTag::pass(rows),
+            Stage::Once(OnceStage::Fill) => StageTag::default(),
             Stage::Run(_) => self.tile_tag(block, rows, scored > 0, stage),
         };
         (RowForm::of(rows), listed > 0, scored > 0, stage, tag)

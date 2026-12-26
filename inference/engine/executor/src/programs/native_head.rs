@@ -1580,6 +1580,7 @@ fn head_pass<'a, G: GraphDraft + 'a>(
             rows.clone(),
             epsilon,
             true,
+            None,
             weights,
             constants,
         )?),
@@ -1643,6 +1644,7 @@ fn head_pass<'a, G: GraphDraft + 'a>(
             rows.clone(),
             epsilon,
             true,
+            None,
             weights,
             constants,
         )?),
@@ -1678,6 +1680,7 @@ fn head_pass<'a, G: GraphDraft + 'a>(
                 rows.clone(),
                 epsilon,
                 false,
+                None,
                 weights,
                 constants,
             )?
@@ -2410,6 +2413,8 @@ struct HeadGroupKey {
     /// Structural sparse-indexer row-tile tag for chained passes (`pass > 0`,
     /// `rows == slots`), `None` when `steps <= 1`.
     slot_indexer_tile: Option<u64>,
+    entry_stream_bands: u64,
+    slot_stream_bands: Option<u64>,
 }
 
 impl HeadGroupKey {
@@ -2428,6 +2433,7 @@ impl HeadGroupKey {
                 0
             }
         };
+        let band_tag = |rows: u64| split.streams.map_or(0, |streams| streams.band_tag(rows));
         Self {
             front: passes.front,
             steps,
@@ -2442,6 +2448,8 @@ impl HeadGroupKey {
             certified: steps > 0 && split.plans.certifies(slots),
             slot_form: (steps > 1).then(|| RowForm::of(slots)),
             slot_indexer_tile: (steps > 1).then(|| tile_tag(slots)),
+            entry_stream_bands: band_tag(class.entry_rows),
+            slot_stream_bands: (steps > 1).then(|| band_tag(slots)),
         }
     }
 }

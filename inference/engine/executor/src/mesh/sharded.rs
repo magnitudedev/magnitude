@@ -1758,6 +1758,7 @@ fn build_sharded_hc_site(
                 rows,
                 seismic::Argument::from(epsilon),
                 true,
+                None,
                 weights,
                 consts,
             )
@@ -8983,6 +8984,7 @@ impl ShardedRank {
                 rows,
                 seismic::Argument::from(exit_eps),
                 false,
+                None,
                 &mut w_ports,
                 &mut consts,
             )

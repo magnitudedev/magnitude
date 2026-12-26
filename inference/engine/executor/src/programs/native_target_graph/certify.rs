@@ -3,7 +3,7 @@ use super::{
     block::{BlockGraphInputs, certify_block_group, probe_block_axes},
     classes::{
         BlockListings, BlockServed, ClassAxes, FamilyOutline, Holder, Passes, PickedRead, ServedForm,
-        StageAxes, Topology,
+        StageAxes, StageTag, Topology,
         block_listings,
         block_listings_and_controls, block_sealed_stages, block_served,
         block_stages, block_upload_regions, chained_once_runs, class_topology, decode_launch,
@@ -1281,7 +1281,7 @@ fn collect_run_tasks(
                     continue;
                 }
                 for &stage in stages.iter().filter(|&&stage| (stage == RunStage::Combine) == group) {
-                    let mut by_tile: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+                    let mut by_tile: BTreeMap<StageTag, Vec<u64>> = BTreeMap::new();
                     for &rows in regime_rows {
                         let tag = ctx.outline.tile_tag(index, rows, scored, Stage::Run(stage));
                         by_tile.entry(tag).or_default().push(rows);
@@ -1595,8 +1595,8 @@ impl<L: Certified + Send + Sync> FamilyLayouts<L> {
             decode_form: RowForm,
             stage: RunStage,
         ) -> Option<&'a CertifiedBlockGraph<L>> {
-            let scored = (decode_form, false, true, Stage::Run(stage), 0);
-            let plain = (decode_form, false, false, Stage::Run(stage), 0);
+            let scored = (decode_form, false, true, Stage::Run(stage), StageTag::default());
+            let plain = (decode_form, false, false, Stage::Run(stage), StageTag::default());
             launches
                 .get(&scored)
                 .or_else(|| groups.get(&scored))
@@ -2108,11 +2108,11 @@ impl<L: Certified + Send + Sync> FamilyLayouts<L> {
         for (_, _, _, launches, groups) in &distinct_block_pairs {
             for (&topology, (graph, included)) in launches.iter().chain(groups.iter()) {
                 let mut storage = graph.layout.storage_bytes();
-                let is_multi_pass = topology.3 == Stage::Once(OnceStage::Pass) && topology.4 > passes.region;
+                let is_multi_pass = topology.3 == Stage::Once(OnceStage::Pass) && topology.4.rows > passes.region;
                 let is_prefill = !topology.0.is_decode() || matches!(topology.3, Stage::Once(_));
                 if is_multi_pass {
                     pass_workspaces
-                        .entry(topology.4)
+                        .entry(topology.4.rows)
                         .and_modify(|ws| *ws = (*ws).max(storage.workspace))
                         .or_insert(storage.workspace);
                     storage.workspace = 0;
@@ -3566,12 +3566,12 @@ mod cache_scope_tests {
             )
             .unwrap();
             assert_eq!(
-                outline_small.tile_tag(0, 512, false, Stage::Run(RunStage::Whole)),
+                outline_small.tile_tag(0, 512, false, Stage::Run(RunStage::Whole)).indexer,
                 0,
                 "{form:?}: 32K must be untiled (tile_tag = 0)"
             );
             assert!(
-                outline_large.tile_tag(0, 512, false, Stage::Run(RunStage::Whole)) >= 2,
+                outline_large.tile_tag(0, 512, false, Stage::Run(RunStage::Whole)).indexer >= 2,
                 "{form:?}: 262K must cross INDEXER_SCORE_TILE_BUDGET_BYTES (tile_tag >= 2)"
             );
             assert_ne!(
