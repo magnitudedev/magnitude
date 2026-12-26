@@ -26,6 +26,7 @@ const servableModelsSignature = (local: LocalModelsState) =>
     if (serving._tag !== "Assessed" || serving.assessment._tag !== "Fits") return []
     return [{
       modelId: model.modelId,
+      origin: model.origin,
       contextLength: serving.assessment.served.contextLength,
       capabilities: serving.capabilities,
       displayName: model.presentation.displayName,

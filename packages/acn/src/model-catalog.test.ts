@@ -152,4 +152,61 @@ describe("model catalog changes", () => {
     expect(published.afterExplore).not.toContain(Models.listServableModels._tag)
     expect(published.afterInstalled.filter((op) => op === Models.listServableModels._tag)).toHaveLength(1)
   })
+
+  it("invalidates ListServableModels when a servable model's origin changes", async () => {
+    const baseModel = {
+      modelId: "local:custom-model",
+      origin: Option.some({ _tag: "Found", source: { _tag: "Folder", path: "/models/a" } }),
+      presentation: { displayName: "Custom Model", variantLabel: "Q4_K_M" },
+      acquisitionState: {
+        _tag: "Installed",
+        installation: { _tag: "Resolved", installedBytes: 1_000, primaryPath: "/models/a/custom.gguf", ownership: "External" },
+        residencyState: { _tag: "NotLoaded" },
+      },
+      servingState: {
+        _tag: "Assessed",
+        capabilities: { vision: false, tools: true, structuredOutput: true, reasoning: { supported: false, efforts: [], defaultEffort: Option.none() } },
+        assessment: { _tag: "Fits", profile: { contextLength: 32_768 }, served: { contextLength: 32_768 } },
+      },
+    } as unknown as LocalModel
+    const movedOriginModel = {
+      ...baseModel,
+      origin: Option.some({ _tag: "Found", source: { _tag: "Ollama" } }),
+    } as unknown as LocalModel
+
+    const events = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      const stateRef = yield* SubscriptionRef.make(local({ models: [baseModel] }))
+      const localChanges = yield* PubSub.unbounded<void>()
+      const published = yield* Ref.make<readonly string[]>([])
+      const layer = ModelCatalogLive.pipe(Layer.provide(Layer.mergeAll(
+        Layer.succeed(LocalProviderOfferings, LocalProviderOfferings.of({
+          ready: Effect.succeed(true),
+          list: Effect.succeed([]),
+          changes: Stream.never,
+          catalog: Effect.succeed([]),
+          catalogChanges: Stream.never,
+          resolve: () => Effect.die("unused"),
+        })),
+        Layer.succeed(LocalModels, LocalModels.of({
+          state: SubscriptionRef.get(stateRef),
+          changes: Stream.fromPubSub(localChanges),
+          states: stateRef.changes,
+          refresh: Effect.void,
+        })),
+        Layer.succeed(AcnChanges, AcnChanges.of({
+          publish: (change) => Ref.update(published, (all) => [...all, change.operation]),
+          stream: Stream.never,
+        })),
+      )))
+      yield* Layer.build(layer)
+      yield* Effect.sleep("20 millis")
+
+      // Origin change updates owned_by/description in ListServableModels.
+      yield* SubscriptionRef.set(stateRef, local({ models: [movedOriginModel] }))
+      yield* Effect.sleep("20 millis")
+      return yield* Ref.get(published)
+    })))
+
+    expect(events.filter((op) => op === Models.listServableModels._tag)).toHaveLength(1)
+  })
 })
