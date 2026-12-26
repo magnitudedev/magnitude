@@ -1,8 +1,17 @@
 import { readFileSync } from "node:fs"
+import { mkdtemp, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { Effect, Option } from "effect"
+import { BunContext } from "@effect/platform-bun"
+import type { RawMessageUpload } from "@magnitudedev/acn-protocol/schemas/attachments"
+import { ToolCallId } from "@magnitudedev/acn-protocol/schemas/identifier"
+import { Effect, Either, Option } from "effect"
 import { describe, expect, it } from "vitest"
+import { materializeMessage } from "../src/attachments"
+import { saveImage } from "../src/images"
 import { documentText, isDocument } from "../src/tools/documents"
+import { readTool } from "../src/tools/read"
+import { machineShell } from "../src/tools/shell-select"
 
 const FILES = join(import.meta.dirname, "fixtures/documents")
 
@@ -139,5 +148,62 @@ describe("document text", () => {
       const text = await Effect.runPromise(documentText(name, new Uint8Array(readFileSync(join(FILES, name)))))
       expect(Option.isNone(text)).toBe(true)
     }
+  })
+})
+
+describe("reading a chat attachment from where it was saved", () => {
+  const PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+
+  const readPath = (root: string, path: string) => Effect.runPromise(Effect.either(readTool.execute({ path }, {
+    callId: ToolCallId.make("call"),
+    workingDirectory: root,
+    homeDirectory: root,
+    sessionDirectory: root,
+    limitBytes: 50 * 1024,
+    shell: machineShell(),
+    skills: [],
+    saveImage: (image) => saveImage(root, image).pipe(Effect.provide(BunContext.layer)),
+    reportOutput: () => Effect.void,
+  })).pipe(Effect.provide(BunContext.layer)))
+
+  const readAttached = async (upload: RawMessageUpload) => {
+    const root = await mkdtemp(join(tmpdir(), "magnitude-attached-"))
+    const { createdBlobIds } = await Effect.runPromise(
+      materializeMessage({ sessionDirectory: root, homeDirectory: root, text: "", uploads: [upload], mentions: [] })
+        .pipe(Effect.provide(BunContext.layer)),
+    )
+    return Either.getOrThrow(await readPath(root, join(root, "blobs", createdBlobIds[0]!)))
+  }
+
+  it("reads documents as their text", async () => {
+    for (const [name, text] of [
+      ["quarterly-report.pdf", "Annual sales review"],
+      ["contract.docx", "Either party may end this agreement"],
+      ["q3-review.pptx", "Q3 Review"],
+      ["garden-budget.xlsx", "--- Sheet: Summary ---"],
+    ] as const) {
+      const { content, details } = await readAttached({
+        type: "raw_file", filename: name, mediaType: "application/octet-stream", data: readFileSync(join(FILES, name)).toString("base64"),
+      })
+      expect(Option.getOrThrow(details)).toMatchObject({ _tag: "file_read", kind: "document" })
+      expect(content[0]).toMatchObject({ _tag: "text", text: expect.stringContaining(text) })
+    }
+  })
+
+  it("shows an image", async () => {
+    const { content } = await readAttached({ type: "raw_image_file", filename: "dot.png", mediaType: "image/png", data: PNG, width: 1, height: 1 })
+    expect(content[0]).toMatchObject({ _tag: "file", file: { mediaType: "image/png" } })
+  })
+
+  it("still reads text that starts like an image as text, and refuses other archives", async () => {
+    const root = await mkdtemp(join(tmpdir(), "magnitude-attached-"))
+    await writeFile(join(root, "notes"), "GIF files are banned here")
+    const notes = Either.getOrThrow(await readPath(root, join(root, "notes")))
+    expect(notes.content[0]).toMatchObject({ text: "1: GIF files are banned here" })
+
+    const zip = Buffer.from(readFileSync(join(FILES, "contract.docx")).toString("latin1").replaceAll("[Content_Types].xml", "[Content_Typos].xml"), "latin1")
+    await writeFile(join(root, "archive"), zip)
+    const archive = await readPath(root, join(root, "archive"))
+    expect(Either.isLeft(archive) && archive.left.message).toBe(`${join(root, "archive")} is a binary file.`)
   })
 })
