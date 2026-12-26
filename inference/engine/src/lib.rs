@@ -10,24 +10,33 @@
     )
 )]
 
-pub mod assessment;
-pub mod census;
+macro_rules! cfg_executor {
+    ($($item:item)*) => {
+        $(#[cfg(feature = "executor")] $item)*
+    };
+}
+
 pub mod chat;
-pub mod composition;
 pub mod error;
-mod execution;
-pub use execution::{
-    build_native_domain, load_mesh_domain, load_native_domain, load_sharded_mesh_executor,
-    request_load_points, search_sharded_mesh, LoadAttempt, MeshLoadedDomain, MeshRuntime,
-};
 pub mod families;
-pub mod fingerprint;
-pub mod generation;
 pub mod host;
-pub mod inputs;
-pub mod invocation;
-pub mod options;
-pub mod planning;
-pub mod preview;
 pub mod telemetry;
-pub mod worker;
+
+cfg_executor! {
+    pub mod assessment;
+    pub mod census;
+    pub mod composition;
+    mod execution;
+    pub use execution::{
+        build_native_domain, load_mesh_domain, load_native_domain, load_sharded_mesh_executor,
+        request_load_points, search_sharded_mesh, LoadAttempt, MeshLoadedDomain, MeshRuntime,
+    };
+    pub mod fingerprint;
+    pub mod generation;
+    pub mod inputs;
+    pub mod invocation;
+    pub mod options;
+    pub mod planning;
+    pub mod preview;
+    pub mod worker;
+}

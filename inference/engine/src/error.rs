@@ -4,16 +4,19 @@
 //! classified into the distinctions a host must act on. Every value here is
 //! serializable, so a cause and its retry meaning survive the worker boundary.
 
-use magnitude_executor::platform::{
-    DeviceRequest, MemoryPolicyError, PlatformError, SelectionError,
-};
-use magnitude_executor::{CatalogError, CatalogFailure, GraphError, PlanError};
 pub use magnitude_artifacts::{UnsupportedReason, WeightTypeCount};
 use magnitude_family_contracts::FamilyError;
-use seismic::ResolveError as SeismicResolveError;
-use seismic::StoreIdentity;
 use serde::{Deserialize, Serialize};
 use std::fmt;
+
+#[cfg(feature = "executor")]
+use {
+    magnitude_executor::platform::{
+        DeviceRequest, MemoryPolicyError, PlatformError, SelectionError,
+    },
+    magnitude_executor::{CatalogError, CatalogFailure, GraphError, PlanError},
+    seismic::{ResolveError as SeismicResolveError, StoreIdentity},
+};
 
 /// Why a loaded model stopped serving.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -160,6 +163,7 @@ impl fmt::Display for UnsupportedModel {
 }
 
 /// A device request that no longer resolves to exactly one usable device.
+#[cfg(feature = "executor")]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DeviceSelectionError {
     /// No usable device matches the request; `evidence` lists why each
@@ -170,6 +174,7 @@ pub enum DeviceSelectionError {
     },
 }
 
+#[cfg(feature = "executor")]
 impl fmt::Display for DeviceSelectionError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -182,6 +187,7 @@ impl fmt::Display for DeviceSelectionError {
     }
 }
 
+#[cfg(feature = "executor")]
 impl From<SelectionError> for DeviceSelectionError {
     fn from(error: SelectionError) -> Self {
         match error {
@@ -192,6 +198,7 @@ impl From<SelectionError> for DeviceSelectionError {
     }
 }
 
+#[cfg(feature = "executor")]
 impl From<SeismicResolveError> for DeviceSelectionError {
     fn from(error: SeismicResolveError) -> Self {
         match error {
@@ -250,12 +257,14 @@ impl std::error::Error for ResolveError {}
 /// A weight bound (a cap or a device room) below what the load's weights need with its expert bank at its floor: a bound
 /// the caller set that no machine meets and no wait clears, so it is never retried, unlike a
 /// memory shortage.
+#[cfg(feature = "executor")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WeightBoundBelowWeights {
     pub bound: magnitude_executor::WeightBound,
     pub needed: u64,
 }
 
+#[cfg(feature = "executor")]
 impl fmt::Display for WeightBoundBelowWeights {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
@@ -266,9 +275,11 @@ impl fmt::Display for WeightBoundBelowWeights {
     }
 }
 
+#[cfg(feature = "executor")]
 pub use magnitude_executor::assessment::PendingPrices;
 
 /// `ResolvedEngineConfiguration::preview`: read-only planning.
+#[cfg(feature = "executor")]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum PreviewError {
     Unsupported(UnsupportedModel),
@@ -294,6 +305,7 @@ pub enum PreviewError {
     Internal { reason: String },
 }
 
+#[cfg(feature = "executor")]
 impl fmt::Display for PreviewError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -315,6 +327,7 @@ impl fmt::Display for PreviewError {
     }
 }
 
+#[cfg(feature = "executor")]
 impl From<PreviewError> for LoadError {
     fn from(error: PreviewError) -> Self {
         match error {
@@ -338,10 +351,12 @@ impl From<PreviewError> for LoadError {
     }
 }
 
+#[cfg(feature = "executor")]
 impl std::error::Error for PreviewError {}
 
 /// Constructing a ready engine: worker startup, device resolution, planning,
 /// program preparation, allocation and weight import.
+#[cfg(feature = "executor")]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum LoadError {
     Artifact(ArtifactError),
@@ -373,6 +388,7 @@ pub enum LoadError {
     Internal { reason: String },
 }
 
+#[cfg(feature = "executor")]
 impl LoadError {
     pub fn retryable(&self) -> bool {
         matches!(
@@ -386,6 +402,7 @@ impl LoadError {
     }
 }
 
+#[cfg(feature = "executor")]
 impl fmt::Display for LoadError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -413,8 +430,10 @@ impl fmt::Display for LoadError {
     }
 }
 
+#[cfg(feature = "executor")]
 impl std::error::Error for LoadError {}
 
+#[cfg(feature = "executor")]
 impl From<ResolveError> for LoadError {
     fn from(error: ResolveError) -> Self {
         match error {
@@ -474,6 +493,7 @@ impl RequestError {
         )
     }
 
+    #[cfg(feature = "executor")]
     pub(crate) fn internal(reason: impl Into<String>) -> Self {
         Self::Internal {
             reason: reason.into(),
@@ -513,6 +533,7 @@ impl fmt::Display for RequestError {
 
 impl std::error::Error for RequestError {}
 
+#[cfg(feature = "executor")]
 impl From<magnitude_scheduler::owner::AdmissionError> for RequestError {
     fn from(error: magnitude_scheduler::owner::AdmissionError) -> Self {
         use magnitude_scheduler::{owner::AdmissionError, publication::ModelUnloadCause};
@@ -527,6 +548,7 @@ impl From<magnitude_scheduler::owner::AdmissionError> for RequestError {
     }
 }
 
+#[cfg(feature = "executor")]
 impl From<magnitude_scheduler::publication::RequestError> for RequestError {
     fn from(error: magnitude_scheduler::publication::RequestError) -> Self {
         use magnitude_executor::DeviceError;
@@ -596,6 +618,7 @@ impl From<magnitude_scheduler::publication::RequestError> for RequestError {
 /// Why an execution owner stopped: the classified failure it terminated
 /// every live request with. A device failure keeps its meaning (as it does
 /// for those requests); anything else is an engine invariant.
+#[cfg(feature = "executor")]
 impl From<&magnitude_scheduler::publication::RequestError> for UnloadCause {
     fn from(error: &magnitude_scheduler::publication::RequestError) -> Self {
         use magnitude_executor::DeviceError;
@@ -617,6 +640,7 @@ impl From<&magnitude_scheduler::publication::RequestError> for UnloadCause {
 /// The persistent store identity where `executor` places its device-only
 /// allocations (`StoreIdentity::DeviceMemory` on discrete GPUs,
 /// `StoreIdentity::HostRam` on unified/CPU executors).
+#[cfg(feature = "executor")]
 pub(crate) fn device_allocation_store(
     topology: &seismic::DeviceTopology,
     executor: &seismic::Executor,
@@ -633,6 +657,7 @@ pub(crate) fn device_allocation_store(
 /// `(topology, executor)`: preserves the exact limiting store identity
 /// (`StoreIdentity::HostRam` for host staging / unified memory, or
 /// `StoreIdentity::DeviceMemory` for discrete GPU VRAM).
+#[cfg(feature = "executor")]
 pub(crate) fn classify_plan_on(
     error: PlanError,
     topology: &seismic::DeviceTopology,
@@ -649,10 +674,12 @@ pub(crate) fn classify_plan_on(
 /// of the material on this execution path: a form, operator, scale or
 /// layout the backend's planner does not execute. The others are arithmetic
 /// or resource failures of the engine itself.
+#[cfg(feature = "executor")]
 pub(crate) fn classify_plan(error: PlanError, backend: seismic::BackendName) -> PlanOutcome {
     classify_plan_for(error, backend, StoreIdentity::HostRam)
 }
 
+#[cfg(feature = "executor")]
 pub(crate) fn classify_plan_for(
     error: PlanError,
     backend: seismic::BackendName,
@@ -712,6 +739,7 @@ pub(crate) fn classify_plan_for(
 /// A graph construction failure: a kernel call outside its kernel's domain
 /// is a property of the model on this backend; any other failure is an
 /// engine defect.
+#[cfg(feature = "executor")]
 pub(crate) fn classify_graph(error: GraphError) -> PlanOutcome {
     match error {
         GraphError::KernelDomain(violation) => PlanOutcome::Unsupported(kernel_domain(
@@ -726,6 +754,7 @@ pub(crate) fn classify_graph(error: GraphError) -> PlanOutcome {
 
 /// A program preparation failure: the load-side twin of [`classify_graph`],
 /// classifying a kernel call outside its kernel's domain as the same value.
+#[cfg(feature = "executor")]
 pub(crate) fn classify_catalog(error: CatalogError) -> PlanOutcome {
     match error.failure {
         CatalogFailure::KernelDomain {
@@ -749,6 +778,7 @@ pub(crate) fn classify_catalog(error: CatalogError) -> PlanOutcome {
 
 /// A kernel call of the model's program with statics or bound elements outside
 /// the kernel's domain on the backend: no configuration executes them.
+#[cfg(feature = "executor")]
 fn kernel_domain(
     backend: &str,
     entry: &str,
@@ -765,6 +795,7 @@ fn kernel_domain(
     UnsupportedModel::reason(reason, detail)
 }
 
+#[cfg(feature = "executor")]
 pub(crate) enum PlanOutcome {
     Unsupported(UnsupportedModel),
     /// The live memory budget cannot hold the planned form in `store`.
@@ -781,6 +812,7 @@ pub(crate) enum PlanOutcome {
 }
 
 /// Classify a platform failure during device selection or opening.
+#[cfg(feature = "executor")]
 pub(crate) enum PlatformOutcome {
     Device(DeviceSelectionError),
     MemoryObservationUnavailable(String),
@@ -789,6 +821,7 @@ pub(crate) enum PlatformOutcome {
     Internal(String),
 }
 
+#[cfg(feature = "executor")]
 pub(crate) fn classify_platform(error: PlatformError) -> PlatformOutcome {
     match error {
         PlatformError::Selection(error) => PlatformOutcome::Device(error.into()),
@@ -814,6 +847,7 @@ pub(crate) fn classify_platform(error: PlatformError) -> PlatformOutcome {
     }
 }
 
+#[cfg(feature = "executor")]
 impl From<PlatformOutcome> for PreviewError {
     fn from(outcome: PlatformOutcome) -> Self {
         match outcome {
@@ -829,6 +863,7 @@ impl From<PlatformOutcome> for PreviewError {
     }
 }
 
+#[cfg(feature = "executor")]
 impl From<PlatformOutcome> for LoadError {
     fn from(outcome: PlatformOutcome) -> Self {
         match outcome {
@@ -843,6 +878,7 @@ impl From<PlatformOutcome> for LoadError {
     }
 }
 
+#[cfg(feature = "executor")]
 impl From<PlanOutcome> for PreviewError {
     fn from(outcome: PlanOutcome) -> Self {
         match outcome {
@@ -861,6 +897,7 @@ impl From<PlanOutcome> for PreviewError {
     }
 }
 
+#[cfg(feature = "executor")]
 impl From<PlanOutcome> for LoadError {
     fn from(outcome: PlanOutcome) -> Self {
         match outcome {
@@ -881,7 +918,7 @@ impl From<PlanOutcome> for LoadError {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "executor"))]
 mod tests {
     use super::*;
     use magnitude_executor::{DeviceError, InvariantError};

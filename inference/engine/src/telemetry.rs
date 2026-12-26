@@ -8,12 +8,20 @@
 //! provider installed the global tracer is a no-op, so telemetry never breaks
 //! execution; export failures are ignored.
 
-use magnitude_chat::conformance::{Conformance, Enforcement};
-use opentelemetry::global;
-use opentelemetry::trace::{Span, SpanKind, Tracer};
-use opentelemetry::KeyValue;
-use opentelemetry_otlp::WithExportConfig;
-use opentelemetry_sdk::trace::SdkTracerProvider;
+macro_rules! cfg_telemetry {
+    ($($item:item)*) => {
+        $(#[cfg(feature = "telemetry")] $item)*
+    };
+}
+
+cfg_telemetry! {
+    use magnitude_chat::conformance::{Conformance, Enforcement};
+    use opentelemetry::global;
+    use opentelemetry::trace::{Span, SpanKind, Tracer};
+    use opentelemetry::KeyValue;
+    use opentelemetry_otlp::WithExportConfig;
+    use opentelemetry_sdk::trace::SdkTracerProvider;
+}
 
 /// The level `RUST_LOG` sets, `info` where it is unset or empty: every
 /// Magnitude process's log filter. A `RUST_LOG` that is no filter is refused.
@@ -45,6 +53,24 @@ pub fn log_to_stderr() -> Result<(), String> {
 /// The default OTLP-HTTP traces endpoint (the local Motel collector).
 pub const DEFAULT_TRACES_ENDPOINT: &str = "http://127.0.0.1:27686/v1/traces";
 
+#[cfg(not(feature = "telemetry"))]
+mod noop {
+    use magnitude_chat::conformance::Conformance;
+
+    pub struct Telemetry;
+    impl Telemetry {
+        pub fn open(_endpoint: &str) -> Self { Self }
+        pub fn flush(&self) {}
+    }
+    pub fn span_grammar(_report: &magnitude_grammar::CompileReport) {}
+    pub fn span_relaxations(_relaxations: &[magnitude_chat::Relaxation]) {}
+    pub fn span_nonconforming_output(_subject: &str, _conformance: &Conformance) {}
+    pub fn span_import(_weight: &str, _encoding: &str, _elements: u64, _seconds: f64) {}
+}
+#[cfg(not(feature = "telemetry"))]
+pub use noop::*;
+
+cfg_telemetry! {
 const SERVICE: &str = "magnitude-engine";
 
 /// The installed global telemetry: flush on shutdown.
@@ -227,4 +253,5 @@ pub fn span_import(weight: &str, encoding: &str, elements: u64, seconds: f64) {
         ])
         .start(&tracer);
     span.end();
+}
 }

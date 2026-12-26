@@ -6,7 +6,9 @@ use axum::extract::rejection::JsonRejection;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use magnitude_chat::{ChatError, output::JournalError};
-use magnitude_engine::error::{LoadError, RequestError, UnloadCause};
+#[cfg(feature = "executor")]
+use magnitude_engine::error::LoadError;
+use magnitude_engine::error::{RequestError, UnloadCause};
 use serde::Serialize;
 use std::sync::atomic::{AtomicU64, Ordering};
 use utoipa::ToSchema;
@@ -59,6 +61,7 @@ pub enum ServingError {
     /// The engine refused or ended the request.
     Request(RequestError),
     /// Loading the model for this request failed.
+    #[cfg(feature = "executor")]
     Load(LoadError),
     /// The model could not be bound.
     Model(ModelUnavailable),
@@ -73,6 +76,7 @@ impl std::fmt::Display for ServingError {
             Self::InvalidRequest(message) | Self::Internal(message) => formatter.write_str(message),
             Self::Chat(error) => error.fmt(formatter),
             Self::Request(error) => error.fmt(formatter),
+            #[cfg(feature = "executor")]
             Self::Load(error) => error.fmt(formatter),
             Self::Model(error) => match error {
                 ModelUnavailable::InvalidModel(message)
@@ -276,6 +280,7 @@ impl From<ServingError> for ApiError {
                 (StatusCode::BAD_REQUEST, INVALID, "invalid_request", false)
             }
             ServingError::Request(error) => request_class(error),
+            #[cfg(feature = "executor")]
             ServingError::Load(error) => load_class(error),
             ServingError::Model(error) => model_class(error),
             ServingError::Output(_) => {
@@ -361,6 +366,7 @@ fn request_class(error: &RequestError) -> Class {
 pub const WEIGHT_BOUND_BELOW_WEIGHTS: &str = "weight_bound_below_weights";
 
 /// Load failures surfaced to a request that triggered the load.
+#[cfg(feature = "executor")]
 fn load_class(error: &LoadError) -> Class {
     match error {
         LoadError::Unsupported(_) => (StatusCode::CONFLICT, MODEL, "unsupported_model", false),

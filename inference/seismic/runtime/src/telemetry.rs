@@ -6,7 +6,7 @@
 use opentelemetry::global::{self, BoxedSpan, BoxedTracer};
 use opentelemetry::metrics::{Counter, Histogram};
 use opentelemetry::trace::{Span, SpanKind, Tracer};
-use opentelemetry::KeyValue;
+pub(crate) use opentelemetry::KeyValue;
 use std::sync::OnceLock;
 use std::time::Instant;
 

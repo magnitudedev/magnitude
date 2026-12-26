@@ -6,10 +6,14 @@ license.workspace = true
 
 [dependencies]
 magnitude-artifacts = { path = "../artifacts" }
-magnitude-cost-model = { path = "../cost-model" }
-magnitude-executor = { path = "../executor" }
+magnitude-cost-model = { path = "../cost-model", optional = true }
+magnitude-executor = { path = "../executor", optional = true }
 serde.workspace = true
 tracing.workspace = true
+
+[features]
+default = ["executor"]
+executor = ["dep:magnitude-cost-model", "dep:magnitude-executor"]
 
 [dev-dependencies]
 seismic-measure = { path = "../../seismic/measure" }

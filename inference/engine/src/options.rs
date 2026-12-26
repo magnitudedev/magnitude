@@ -4,13 +4,13 @@
 //! a validated family definition. The resulting execution manifest is the only value
 //! transported into the numerical worker.
 
-use magnitude_artifacts::{Package, PackageIdentity, PackageManifest};
+use magnitude_artifacts::{PackageIdentity, PackageManifest};
 use magnitude_chat::generation::MethodPolicy;
 use magnitude_executor::{
     ExecutionPath, MAX_DRAFT_PROPOSALS, ResourcePlan, TuningSettings,
     platform::{DeviceRequest, ReleaseRate},
 };
-use magnitude_family_contracts::{DraftVariant, HeadHistory, ModelDefinition, ModelFamily};
+use magnitude_family_contracts::{DraftVariant, HeadHistory, ModelDefinition};
 use magnitude_generation::{DFlash, Method, Mtp, Plain};
 pub use magnitude_generation::{DraftBudget, DraftPolicy};
 
@@ -18,10 +18,7 @@ use crate::census::AllocationCensus;
 use magnitude_scheduler::ServiceLimits;
 use magnitude_state::KvCodec;
 use serde::{Deserialize, Serialize};
-use std::{
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::{path::PathBuf, sync::Arc};
 
 /// The standalone engine's service limits. Loading and metadata-only
 /// assessment use the same token and time-share policy.
@@ -40,61 +37,7 @@ pub fn standard_service_limits() -> ServiceLimits {
 /// serves one conversation, so its speed is that conversation's.
 pub const PROFILE_SEQUENCES: u32 = 1;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ProjectorSelection {
-    Discover,
-    Disabled,
-    Explicit(PathBuf),
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PackageOptions {
-    /// Target GGUF file(s) in shard order: one file for an unsplit GGUF or a
-    /// standard-named split's first shard, or every shard explicitly.
-    pub target_shards: Vec<PathBuf>,
-    pub projector: ProjectorSelection,
-    /// A separate draft model (DFlash, DSpark) for the target.
-    pub draft: Option<PathBuf>,
-}
-
-impl PackageOptions {
-    pub fn single(
-        target: PathBuf,
-        projector: ProjectorSelection,
-        draft: Option<PathBuf>,
-    ) -> Self {
-        Self {
-            target_shards: vec![target],
-            projector,
-            draft,
-        }
-    }
-
-    pub fn target(&self) -> &Path {
-        self.target_shards
-            .first()
-            .map(PathBuf::as_path)
-            .unwrap_or_else(|| Path::new(""))
-    }
-
-    pub fn open(&self) -> Result<Package, magnitude_artifacts::Error> {
-        let package = match &self.projector {
-            ProjectorSelection::Discover => {
-                Package::open_target_shards_discovering_projector(&self.target_shards)
-            }
-            ProjectorSelection::Disabled => {
-                Package::open_target_shards(&self.target_shards, None)
-            }
-            ProjectorSelection::Explicit(projector) => {
-                Package::open_target_shards(&self.target_shards, Some(projector))
-            }
-        }?;
-        match &self.draft {
-            Some(draft) => package.with_draft(draft),
-            None => Ok(package),
-        }
-    }
-}
+pub use crate::host::{InputModalities, PackageOptions, ProjectorSelection};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub enum ModelMethod {
@@ -989,21 +932,6 @@ impl ResourcePlanSummary {
 }
 
 /// The inputs a model accepts besides text.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct InputModalities {
-    /// Images: the definition has a vision component and its family renders
-    /// images in the chat template.
-    pub image: bool,
-}
-
-impl InputModalities {
-    pub fn of(family: &dyn ModelFamily, definition: &ModelDefinition) -> Self {
-        Self {
-            image: definition.vision.is_some() && family.media_placeholder(definition).is_some(),
-        }
-    }
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ReadyInfo {
     pub package: PackageIdentity,

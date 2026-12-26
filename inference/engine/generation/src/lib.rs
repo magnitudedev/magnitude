@@ -1,56 +1,68 @@
 //! Family-neutral request-local progress. The executor prepares numerical rows;
 //! generation accepts them independently after shared physical completion.
-mod acceptance;
+macro_rules! cfg_executor {
+    ($($item:item)*) => {
+        $(#[cfg(feature = "executor")] $item)*
+    };
+}
+
 mod controls;
-mod decode_pass_plan;
-mod dflash;
-mod draft_budget;
-mod draft_control;
-mod draft_transition;
-mod front;
-mod method;
-mod mtp;
-mod plain;
-mod round;
-mod shaping;
-mod suffix;
-pub use acceptance::accept_prefix;
 pub use controls::{EndOfGeneration, ReasoningBudget};
-pub use decode_pass_plan::{
-    AcceptanceProfile, BatchPlanCandidate, BranchPrediction, ComputePricing, DecodePassPlan,
-    DecodePassScorer, DraftBudgetPlan, DrafterSpec, FrontCreditModel, HorizonLimits,
-    PassCommitment, PassCostModel, PassId, PassOutcome, PassOutcomeTracker, PassPricing,
-    PassShape, PredictionJudgment, PredictionRole, RowMissPricing, SealedBatch, TargetTimingKey,
-    seal_batch_plans,
-};
-pub use dflash::DFlash;
-pub use draft_budget::{DraftBudget, DraftPolicy};
-pub use draft_control::{
-    DraftController, DraftDecision, DraftLoad, DraftOutlook, DraftRegimeId, DraftRuntimeStats,
-    DraftSummary, RoundChoice, TargetRegimeId, TimedLaunch, share_rows,
-};
-pub use draft_transition::{
-    CATCH_UP_ROWS, DraftHeadCall, DraftHistory, DraftRoundState, DraftTargetTransition,
-};
-pub use magnitude_artifacts::{BoundaryRule, InputLayout, InputSpan, PromptCoordinates};
-pub use magnitude_executor::{
-    Demand, FeatureReader, FeatureRef, FrontGrant, LaunchDuration, Operation, Priming, RequestId, Sampling,
-    SelectSpec, Shaping, TokenId, WorkKind,
-};
-use magnitude_executor::{AheadVerdict, ChainEntry, Guess, GuessKind, PhysicalDecision, Rows, StreamedVerifyPrior, TwoRowDecode};
-pub use method::{
-    CheckpointCompatibility, DevicePriming, DraftCheckpoint, FrontEntry, Method, MethodCheckpoint,
-    MethodCheckpointError, MethodChoice, MethodEffects, MethodRequirements, MethodState, Propose,
-    Verification,
-};
-pub use mtp::{drafted_chain, Mtp};
-pub use plain::Plain;
-pub use round::{MethodUpdate, RoundAcceptance, RoundForward, RoundState};
-pub use shaping::{selection_history, verification_selects, HISTORY_WIDTH};
-use std::{
-    collections::{BTreeSet, VecDeque},
-    sync::{Arc, Mutex},
-};
+pub use magnitude_artifacts::{BoundaryRule, InputLayout, InputSpan, PromptCoordinates, TokenId};
+use std::sync::Arc;
+
+cfg_executor! {
+    mod acceptance;
+    mod decode_pass_plan;
+    mod dflash;
+    mod draft_budget;
+    mod draft_control;
+    mod draft_transition;
+    mod front;
+    mod method;
+    mod mtp;
+    mod plain;
+    mod round;
+    mod shaping;
+    mod suffix;
+
+    pub use acceptance::accept_prefix;
+    pub use decode_pass_plan::{
+        AcceptanceProfile, BatchPlanCandidate, BranchPrediction, ComputePricing, DecodePassPlan,
+        DecodePassScorer, DraftBudgetPlan, DrafterSpec, FrontCreditModel, HorizonLimits,
+        PassCommitment, PassCostModel, PassId, PassOutcome, PassOutcomeTracker, PassPricing,
+        PassShape, PredictionJudgment, PredictionRole, RowMissPricing, SealedBatch,
+        TargetTimingKey, seal_batch_plans,
+    };
+    pub use dflash::DFlash;
+    pub use draft_budget::{DraftBudget, DraftPolicy};
+    pub use draft_control::{
+        DraftController, DraftDecision, DraftLoad, DraftOutlook, DraftRegimeId, DraftRuntimeStats,
+        DraftSummary, RoundChoice, TargetRegimeId, TimedLaunch, share_rows,
+    };
+    pub use draft_transition::{
+        CATCH_UP_ROWS, DraftHeadCall, DraftHistory, DraftRoundState, DraftTargetTransition,
+    };
+    pub use magnitude_executor::{
+        Demand, FeatureReader, FeatureRef, FrontGrant, LaunchDuration, Operation, Priming,
+        RequestId, Sampling, SelectSpec, Shaping, WorkKind,
+    };
+    use magnitude_executor::{
+        AheadVerdict, ChainEntry, Guess, GuessKind, PhysicalDecision, Rows, StreamedVerifyPrior,
+        TwoRowDecode,
+    };
+    pub use method::{
+        CheckpointCompatibility, DevicePriming, DraftCheckpoint, FrontEntry, Method,
+        MethodCheckpoint, MethodCheckpointError, MethodChoice, MethodEffects, MethodRequirements,
+        MethodState, Propose, Verification,
+    };
+    pub use mtp::{drafted_chain, Mtp};
+    pub use plain::Plain;
+    pub use round::{MethodUpdate, RoundAcceptance, RoundForward, RoundState};
+    pub use shaping::{selection_history, verification_selects, HISTORY_WIDTH};
+    use std::collections::{BTreeSet, VecDeque};
+    use std::sync::Mutex;
+}
 
 /// Whether another request may reuse a generation's intermediate prefixes,
 /// and with whom.
@@ -64,6 +76,7 @@ pub enum PrefixReuse {
 }
 
 /// Live runtime pricing observed from the executor domain for this generation.
+#[cfg(feature = "executor")]
 #[derive(Default)]
 struct ObservedPricing {
     streamed_prior: Option<StreamedVerifyPrior>,
@@ -150,6 +163,7 @@ pub struct DetailedUsage {
     pub draft_n: usize,
     pub draft_n_accepted: usize,
 }
+#[cfg(feature = "executor")]
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Options {
     pub max_tokens: usize,
@@ -171,6 +185,7 @@ pub struct Options {
 
 /// Device-free request intent. This is the only generation value allowed to
 /// cross into the numerical worker; live method state is created there.
+#[cfg(feature = "executor")]
 pub struct GenerationSeed {
     prompt: Vec<TokenId>,
     layout: InputLayout,
@@ -179,6 +194,7 @@ pub struct GenerationSeed {
     constraint: Option<Box<dyn Constraint>>,
 }
 
+#[cfg(feature = "executor")]
 impl GenerationSeed {
     pub fn new(
         prompt: Vec<TokenId>,
@@ -270,6 +286,7 @@ pub struct OutputToken {
 /// The outcome of starting the next round. Method (drafter) work starts no
 /// target round, so the generation comes back with it; callers start again
 /// after reconciling that work.
+#[cfg(feature = "executor")]
 pub enum RoundStart {
     Target(StartedRound),
     Method(Generation, Vec<Operation>),
@@ -279,6 +296,7 @@ pub enum RoundStart {
 /// proposes. `Generation::start_round` builds its round from this plan and
 /// `Generation::publication_bound` bounds the round's publication from it, so
 /// the two cannot disagree about the round's inputs.
+#[cfg(feature = "executor")]
 enum RoundPlan {
     /// Replay of numerical rows through `end` held before eviction.
     Replay { end: usize },
@@ -290,6 +308,7 @@ enum RoundPlan {
     Propose { limit: usize },
 }
 
+#[cfg(feature = "executor")]
 enum NextRound {
     Target(RoundState),
     Method(Vec<Operation>),
@@ -298,6 +317,7 @@ enum NextRound {
 /// Every fallible logical change is performed against private state before
 /// physical reconciliation. Dropping this value leaves the started round
 /// untouched, including its generation's method state.
+#[cfg(feature = "executor")]
 pub struct PreparedGenerationTransition {
     request: RequestId,
     decision: PhysicalDecision,
@@ -306,6 +326,7 @@ pub struct PreparedGenerationTransition {
 
 /// What a prepared round transition commits into its generation, once the
 /// executor reconciled its decision.
+#[cfg(feature = "executor")]
 struct GenerationCommit {
     expected_resident_position: usize,
     expected_generated_len: usize,
@@ -327,6 +348,7 @@ struct GenerationCommit {
 }
 
 /// A method operation's outcome consumed against private method state.
+#[cfg(feature = "executor")]
 pub struct PreparedMethodTransition {
     request: RequestId,
     expected_resident_position: usize,
@@ -340,6 +362,7 @@ pub struct PreparedMethodTransition {
     two_row: Option<TwoRowDecode>,
 }
 
+#[cfg(feature = "executor")]
 impl PreparedMethodTransition {
     /// The sole decision generation sends back to the executor for a head
     /// transaction: its entry rows to commit, guessing nothing.
@@ -351,6 +374,7 @@ impl PreparedMethodTransition {
     }
 }
 
+#[cfg(feature = "executor")]
 impl PreparedGenerationTransition {
     /// The sole decision generation sends back to the executor: the target
     /// rows to commit and how the round's guessed rows fared
@@ -366,6 +390,7 @@ impl PreparedGenerationTransition {
     }
 }
 
+#[cfg(feature = "executor")]
 pub struct Generation {
     prompt: Vec<TokenId>,
     layout: InputLayout,
@@ -420,11 +445,13 @@ pub struct Generation {
 /// round's reconciled transition commits, or until eviction, cancellation or
 /// failure discards the round. Operations that require no round in progress
 /// exist only on `Generation`.
+#[cfg(feature = "executor")]
 pub struct StartedRound {
     generation: Generation,
     round: RoundState,
 }
 
+#[cfg(feature = "executor")]
 impl Generation {
     pub fn new(
         prompt: Vec<TokenId>,
@@ -2238,6 +2265,7 @@ impl Generation {
     }
 }
 
+#[cfg(feature = "executor")]
 impl StartedRound {
     /// The generation as it was when the round started.
     pub fn generation(&self) -> &Generation {
@@ -2373,6 +2401,7 @@ impl StartedRound {
     }
 }
 
+#[cfg(feature = "executor")]
 fn validate_input(
     prompt: &[TokenId],
     layout: &InputLayout,
@@ -2402,7 +2431,7 @@ fn validate_input(
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "executor"))]
 mod thread_boundary {
     use super::GenerationSeed;
 
@@ -2414,6 +2443,7 @@ mod thread_boundary {
     }
 }
 
+#[cfg(feature = "executor")]
 fn method_matches_choice(choice: MethodChoice, method: &dyn Method) -> bool {
     let requirements = method.requires();
     match (choice, method.capability()) {
@@ -2452,7 +2482,7 @@ fn method_matches_choice(choice: MethodChoice, method: &dyn Method) -> bool {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "executor"))]
 mod method_choice_tests {
     use super::*;
 
@@ -2555,7 +2585,7 @@ mod method_choice_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "executor"))]
 mod seal_front_pass_real_pricing_tests {
     use super::*;
     use magnitude_executor::StreamedVerifyPrior;
