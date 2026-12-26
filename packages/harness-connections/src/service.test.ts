@@ -2056,6 +2056,69 @@ describe("HarnessConnection model-set behavior", () => {
     }).pipe(Effect.provide([BunContext.layer, FetchHttpClient.layer, BunSqliteDriverLayer]))))
   })
 
+  it.each([
+    ["with a model", Option.some(model), "openai-compatible"],
+    ["without a model", Option.none(), "openai-compatible"],
+    ["with a model while another provider is in use", Option.some(model), "user-provider"],
+  ])("restores a user's own Cline OpenAI-compatible provider after connecting %s", async (_, selected, lastUsedProvider) => {
+    await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "magnitude-harness-cline-own-provider-" })
+      const paths = fixturePaths(root)
+      const providers = {
+        version: 1,
+        modes: {},
+        providers: {
+          "user-provider": { settings: { provider: "user-provider" } },
+          "openai-compatible": {
+            settings: {
+              provider: "openai-compatible",
+              apiKey: "user-key",
+              // Ends like Magnitude's own address, as some hosted services do.
+              baseUrl: "https://llm.example.com/inference/v1",
+              model: "user/model",
+            },
+            tokenSource: "manual",
+          },
+        },
+        lastUsedProvider,
+      }
+      const catalog = { version: 1, providers: { "openai-compatible": { models: { "user/model": { id: "user/model" } } } } }
+      yield* writeFixtures({
+        [paths.clineProviders]: stringifyJson(providers),
+        [paths.clineModels]: stringifyJson(catalog),
+      })
+      const service = yield* installedService(paths)
+      const harness = HarnessIdSchema.make("cline")
+
+      yield* service.connect(harness, { model: selected })
+      // A second connect must not record Magnitude's own entry as the one to restore.
+      yield* service.connect(harness, { model: selected })
+      yield* service.disconnect(harness)
+
+      expect(readJson(yield* fs.readFileString(paths.clineProviders))).toEqual(providers)
+      expect(readJson(yield* fs.readFileString(paths.clineModels))).toEqual(catalog)
+    }).pipe(Effect.provide([BunContext.layer, FetchHttpClient.layer, BunSqliteDriverLayer]))))
+  })
+
+  it("does not restore Magnitude's own earlier Cline provider", async () => {
+    await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "magnitude-harness-cline-moved-" })
+      const paths = fixturePaths(root)
+      const harness = HarnessIdSchema.make("cline")
+      const before = yield* installedService(paths, models, "http://127.0.0.1:20200")
+      yield* before.connect(harness, { model: Option.none() })
+
+      const after = yield* installedService(paths)
+      yield* after.connect(harness, { model: Option.none() })
+      yield* after.disconnect(harness)
+
+      expect(readJson(yield* fs.readFileString(paths.clineProviders))).toEqual({ version: 1, modes: {}, providers: {} })
+      expect(readJson(yield* fs.readFileString(paths.clineModels))).toEqual({ version: 1, providers: {} })
+    }).pipe(Effect.provide([BunContext.layer, FetchHttpClient.layer, BunSqliteDriverLayer]))))
+  })
+
   it("removes Cline's isolated provider and model catalog even after edits", async () => {
     await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem

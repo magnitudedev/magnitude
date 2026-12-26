@@ -192,6 +192,13 @@ export const clineModelRegistryEntry = (models: HarnessConnectionSpec["models"])
   models: clineModelCatalog(models),
 })
 
+/**
+ * Whether an `openai-compatible` entry was written by Magnitude. The placeholder key is checked
+ * because Magnitude's address can change, and other services also serve `/inference/v1`.
+ */
+const isMagnitudeProvider = (entry: unknown, baseUrl: string): boolean =>
+  valueAt(entry, ["settings", "apiKey"]) === LOCAL_TOKEN || valueAt(entry, ["settings", "baseUrl"]) === baseUrl
+
 export const makeClineConnector = (paths: HarnessConnectionPaths, baseUrl = OPENAI_BASE_URL) => defineConnector({
   id: "cline",
   name: "Cline",
@@ -228,29 +235,43 @@ export const makeClineConnector = (paths: HarnessConnectionPaths, baseUrl = OPEN
     if (Option.isSome(spec.model)) changes.push([["lastUsedProvider"], "openai-compatible"])
     yield* writeIfChanged(paths.clineProviders, source, updateJsonc(source, changes))
     const modelsSource = yield* readOr(paths.clineModels, "{}\n")
+    const existingModels = valueAt(jsonObject(modelsSource), ["providers", "openai-compatible"])
     yield* writeIfChanged(paths.clineModels, modelsSource, updateJsonc(modelsSource, [
       [["version"], 1],
       [["providers", "openai-compatible"], clineModelRegistryEntry(spec.models)],
     ]))
-    return Option.map(spec.model, () => ({
-      model: qualifiedModelSelection(previousProvider, previousModel),
-    }))
+    const replaced = existing !== undefined && !isMagnitudeProvider(existing, baseUrl)
+    if (Option.isNone(spec.model) && !replaced) return Option.none()
+    const model = qualifiedModelSelection(previousProvider, previousModel)
+    return Option.some({
+      model,
+      ...(Option.isNone(model) && typeof previousProvider === "string" ? { provider: previousProvider } : {}),
+      ...(replaced
+        ? { cline: { provider: existing, ...(existingModels === undefined ? {} : { models: existingModels }) } }
+        : {}),
+    })
   }),
   disconnect: (spec) => Effect.gen(function* () {
     const source = yield* readOr(paths.clineProviders, "{}\n")
     const value = jsonObject(source)
     const currentProvider = valueAt(value, ["lastUsedProvider"])
     const currentBaseUrl = valueAt(value, ["providers", "openai-compatible", "settings", "baseUrl"])
-    const withoutProvider = removeJsoncPaths(source, [["providers", "openai-compatible"]])
-    const restore = Option.flatMap(spec.restore, ({ model }) =>
-      Option.flatMap(model, (selection) => Option.fromNullable(splitQualifiedModelSelection(selection))))
+    const replaced = Option.flatMap(spec.restore, ({ cline }) => Option.fromNullable(cline))
+    const restoreEntry = (contents: string, entry: unknown) => entry === undefined
+      ? removeJsoncPaths(contents, [["providers", "openai-compatible"]])
+      : updateJsonc(contents, [[["providers", "openai-compatible"], entry]])
+    const withoutProvider = restoreEntry(source, Option.getOrUndefined(replaced)?.provider)
+    const previousProvider = Option.flatMap(spec.restore, ({ model, provider }) => Option.orElse(
+      Option.flatMap(model, (selection) => Option.fromNullable(splitQualifiedModelSelection(selection)?.provider)),
+      () => Option.fromNullable(provider),
+    ))
     const next = currentProvider === "openai-compatible" && currentBaseUrl === baseUrl && Option.isSome(spec.restore)
       ? updateJsonc(withoutProvider, [[
-          ["lastUsedProvider"], Option.match(restore, { onNone: () => undefined, onSome: ({ provider }) => provider }),
+          ["lastUsedProvider"], Option.getOrUndefined(previousProvider),
         ]])
       : withoutProvider
     yield* writeIfChanged(paths.clineProviders, source, next)
     const modelsSource = yield* readOr(paths.clineModels, "{}\n")
-    yield* writeIfChanged(paths.clineModels, modelsSource, removeJsoncPaths(modelsSource, [["providers", "openai-compatible"]]))
+    yield* writeIfChanged(paths.clineModels, modelsSource, restoreEntry(modelsSource, Option.getOrUndefined(replaced)?.models))
   }),
 })
