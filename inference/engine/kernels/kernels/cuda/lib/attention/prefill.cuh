@@ -454,7 +454,7 @@ struct PrefillRows {
     static constexpr bool MULTI_TILE = MULTI;
     static constexpr int H_TILE = HEAD_TILE;
     static constexpr int TILE_QT = ROWS / H_TILE;
-    static constexpr int MIN_TILES = DECODE ? ((H_TILE < G || !MULTI) ? 4 : 2) : 16;
+    static constexpr int MIN_TILES = DECODE ? 2 : 16;
     static_assert(G % H_TILE == 0 && TILE_QT >= 1, "head tile divides G and fits a block");
     const u8 *queries;
     const u8 *keys;

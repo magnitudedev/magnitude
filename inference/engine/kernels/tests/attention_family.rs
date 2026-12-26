@@ -4085,6 +4085,11 @@ fn check_verify_widths(
                             expected.2.clone(),
                         );
                         check(&format!("{label} rows {block:?}"), &actual, &rows, case);
+                        let bits = |values: &[f32]| values.iter().map(|value| value.to_bits()).collect::<Vec<_>>();
+                        assert!(
+                            bits(&actual.0) == bits(&widest.0[block.start * row..block.end * row]),
+                            "{label} rows {block:?}: bits differ from the same rows at width {VERIFY_ROWS}"
+                        );
                     }
                 }));
                 if outcome.is_err() {

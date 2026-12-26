@@ -2172,7 +2172,7 @@ fn verify_rows_attend_their_history_at_every_width() {
                         let kernel = decode_kernel(&device, geometry, &config);
                         // Each launch against the widest block's host model
                         // (its rows `rows`), its appended vectors among the
-                        // widest block's; the planes it leaves.
+                        // widest block's; the planes and the bits it leaves.
                         let run = |encoded: &Encoded, label: &str, rows: std::ops::Range<usize>| {
                             let mut bound =
                                 Bound::new_with_slab_rows(&device, encoded, slab_rows, false);
@@ -2185,9 +2185,11 @@ fn verify_rows_attend_their_history_at_every_width() {
                                 expected.1.clone(),
                             );
                             check(label, &widest, &gated, &bound, &block);
-                            bound.planes()
+                            let bits = bf16_values(&gated).iter().map(|value| value.to_bits()).collect::<Vec<_>>();
+                            (bound.planes(), bits)
                         };
-                        let planes = run(&widest, &format!("{label} width {VERIFY_ROWS}"), 0..VERIFY_ROWS);
+                        let (planes, widest_bits) =
+                            run(&widest, &format!("{label} width {VERIFY_ROWS}"), 0..VERIFY_ROWS);
                         for block in verify_blocks() {
                             let mut case = Case::new(
                                 geometry,
@@ -2207,7 +2209,11 @@ fn verify_rows_attend_their_history_at_every_width() {
                                 case,
                                 planes: planes.clone(),
                             };
-                            run(&narrow, &format!("{label} rows {block:?}"), block.clone());
+                            let (_, bits) = run(&narrow, &format!("{label} rows {block:?}"), block.clone());
+                            assert!(
+                                bits == widest_bits[block.start * row..block.end * row],
+                                "{label} rows {block:?}: bits differ from the same rows at width {VERIFY_ROWS}"
+                            );
                         }
                     }));
                     if outcome.is_err() {

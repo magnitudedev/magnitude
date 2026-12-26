@@ -83,11 +83,10 @@ fn standard_library_round_trips_byte_identically() {
 fn launches_chosen_by_rows_up_to_a_draft_verification_are_row_classes() {
     use seismic_lang::checked::NativeSpecialization;
     use seismic_lang::registry::BackendName;
-    let verify = magnitude_kernels::constants::VERIFY_ROWS;
-    // The widest verify body on every backend is 8 rows (Metal's
-    // PROJECTION_FOR_SEVERAL_ROWS, Vulkan's PROJECTION_GEMV_MAX_M): a wider
-    // verification has no class there. The bodies assert the same bound.
-    assert!(verify <= 8, "VERIFY_ROWS {verify} exceeds the 8 rows the verify bodies serve");
+    let rows_of = |backend: BackendName| match backend {
+        BackendName::Metal | BackendName::Vulkan => magnitude_kernels::constants::PROJECTION_GEMV_MAX_M,
+        _ => magnitude_kernels::constants::VERIFY_ROWS,
+    };
     let module = decode_checked_bundle(magnitude_kernels::bundle_bytes())
         .expect("the embedded kernel bundle decodes");
     let (mut classes, mut offenders) = (0, Vec::new());
@@ -96,6 +95,7 @@ fn launches_chosen_by_rows_up_to_a_draft_verification_are_row_classes() {
             let Some(native) = module.native_implementation(entry.id, backend) else {
                 continue;
             };
+            let verify = rows_of(backend);
             let row_launches = declared::row_launches(native);
             classes += declared::row_classes(native).len();
             for largest in [false, true] {

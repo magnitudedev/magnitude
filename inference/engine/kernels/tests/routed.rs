@@ -2762,16 +2762,12 @@ fn decode_specialization<E: seismic::Entry>(
         .unwrap();
     let statics = single_stream_statics(&implementation.statics, statics);
     // The per-choice decode expansion, for an entry with a gathered form
-    // the mapping does not name (`GATHERED`, `MATRIX`, `GATHER_TPW`, `GATHER_KSPLIT`).
+    // the mapping does not name (`GATHERED`, `MATRIX`, `GATHER_TPW`).
     let gather_tpw = mapping
         .iter()
         .find(|(name, _)| *name == "TPW")
         .map_or(1, |(_, value)| *value);
-    let gather_ksplit = mapping
-        .iter()
-        .find(|(name, _)| *name == "KSPLIT")
-        .map_or(1, |(_, value)| *value);
-    let forms = [("GATHERED", 0), ("MATRIX", 0), ("GATHER_TPW", gather_tpw), ("GATHER_KSPLIT", gather_ksplit)]
+    let forms = [("GATHERED", 0), ("MATRIX", 0), ("GATHER_TPW", gather_tpw)]
         .into_iter()
         .filter(|(name, _)| {
         implementation.params.iter().any(|parameter| parameter.name == *name)

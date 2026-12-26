@@ -8,7 +8,7 @@
 #define ATTENTION_QUERY_GROUP SEISMIC_DIM_G
 #define ATTENTION_INTERLEAVED SEISMIC_DIM_I
 #define ATTENTION_SEPARATE SEISMIC_DIM_U
-// attention_decode (M <= 8): split-KV decode attention.
+// attention_decode (M <= VERIFY_ROWS): split-KV decode attention.
 //
 // L1 `attention_decode_partial`, one block per (kv head, partition, row
 // tile). A row's tokens (its visible spans in order, then its fresh span)
@@ -231,13 +231,9 @@ extern "C" __global__ void __launch_bounds__(WARPS * 32)
 
 
 extern "C" __global__ void __launch_bounds__(attention::W) attention_decode_merge(SEISMIC_KERNEL_PARAMS) {
-    constexpr int Q_TILE =
-        SEISMIC_TUNE_MATRIX ? ((SEISMIC_TUNE_WARPS * 16 / SEISMIC_DIM_G) > 0 ? (SEISMIC_TUNE_WARPS * 16 / SEISMIC_DIM_G) : 1) : 1;
-    const int row_slices = static_cast<int>((SEISMIC_DIM_M + Q_TILE - 1) / Q_TILE);
-    const int active_parts = (SEISMIC_TUNE_PARTS + row_slices - 1) / row_slices;
     attention::decode_gate<SEISMIC_TUNE_PARTS>(
         ATTENTION_INPUTS(),
         reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PARTIALS)),
         reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_STATISTICS)),
-        SEISMIC_RESULT_0_OUT, blockIdx.x, blockIdx.y, threadIdx.x, active_parts);
+        SEISMIC_RESULT_0_OUT, blockIdx.x, blockIdx.y, threadIdx.x);
 }
