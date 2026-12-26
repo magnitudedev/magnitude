@@ -2831,6 +2831,43 @@ async fn responses_conclude_items_in_output_order() {
     assert_eq!(Value::Array(stream.concluded.await.unwrap()), output);
 }
 
+/// Codex abandons a stream after five minutes without an event. Prefill sends
+/// none of its own, and a compaction sends none until it finishes.
+#[tokio::test(start_paused = true)]
+async fn a_silent_response_stream_keeps_reporting_in_progress() {
+    for input in [
+        json!("hi"),
+        json!([{ "role": "user", "content": "hi" }, { "type": "compaction_trigger" }]),
+    ] {
+        let mut script = Script::text("partial");
+        script.hang = true;
+        let request = serde_json::from_value(
+            json!({ "model": "test-model", "input": input, "stream": true }),
+        )
+        .expect("request must decode");
+        let mut stream = responses::start_response_stream(
+            Serving::new(Arc::new(Scripted::new(script))),
+            &axum::http::HeaderMap::new(),
+            request,
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{}", error.body.message));
+        let started = tokio::time::Instant::now();
+        let mut reports = 0;
+        while started.elapsed() < std::time::Duration::from_secs(600) {
+            let event = tokio::time::timeout(
+                std::time::Duration::from_secs(300),
+                stream.events.recv(),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("the stream went silent for five minutes: {input}"))
+            .expect("the stream stays open");
+            reports += usize::from(event["type"] == "response.in_progress");
+        }
+        assert!(reports > 2, "{reports}");
+    }
+}
+
 #[tokio::test]
 async fn a_failed_response_concludes_nothing() {
     let mut script = Script::text("partial");
