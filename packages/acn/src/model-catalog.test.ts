@@ -1,7 +1,8 @@
-import { Effect, Layer, Option, PubSub, Ref, Stream } from "effect"
+import { Effect, Layer, Option, PubSub, Ref, Stream, SubscriptionRef } from "effect"
 import { describe, expect, it } from "vitest"
 import {
   Models,
+  type LocalModel,
   type LocalModelsState,
 } from "@magnitudedev/acn-protocol"
 import { AcnChanges, type AcnChangesApi } from "./changes"
@@ -76,5 +77,79 @@ describe("model catalog changes", () => {
     })))
     expect(operations).toContain(Models.listModelLocations._tag)
     expect(operations).toContain(Models.getCatalog._tag)
+    expect(operations).not.toContain(Models.listServableModels._tag)
+  })
+
+  it("invalidates ListServableModels only when servable local models change, not on Explore assessment ticks", async () => {
+    const installedFits = {
+      modelId: "hf:publisher/installed/model.gguf",
+      presentation: { displayName: "Installed Model", variantLabel: "Q4_K_M" },
+      acquisitionState: {
+        _tag: "Installed",
+        installation: { _tag: "Resolved", installedBytes: 1_000, primaryPath: "/models/installed.gguf", ownership: "Magnitude" },
+        residencyState: { _tag: "NotLoaded" },
+      },
+      servingState: {
+        _tag: "Assessed",
+        capabilities: { vision: false, tools: true, structuredOutput: true, reasoning: { supported: false, efforts: [], defaultEffort: Option.none() } },
+        assessment: { _tag: "Fits", profile: { contextLength: 32_768 }, served: { contextLength: 32_768 } },
+      },
+    } as unknown as LocalModel
+    const uninstalledAssessing = {
+      modelId: "hf:publisher/explore/model.gguf",
+      presentation: { displayName: "Explore Model", variantLabel: "Q4_K_M" },
+      acquisitionState: { _tag: "NotInstalled" },
+      servingState: { _tag: "Assessing" },
+    } as unknown as LocalModel
+    const uninstalledAssessed = {
+      ...uninstalledAssessing,
+      servingState: installedFits.servingState,
+    } as unknown as LocalModel
+
+    const published = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      const stateRef = yield* SubscriptionRef.make(local({ models: [uninstalledAssessing] }))
+      const localChanges = yield* PubSub.unbounded<void>()
+      const events = yield* Ref.make<readonly string[]>([])
+      const layer = ModelCatalogLive.pipe(Layer.provide(Layer.mergeAll(
+        Layer.succeed(LocalProviderOfferings, LocalProviderOfferings.of({
+          ready: Effect.succeed(true),
+          list: Effect.succeed([]),
+          changes: Stream.never,
+          catalog: Effect.succeed([]),
+          catalogChanges: Stream.never,
+          resolve: () => Effect.die("unused"),
+        })),
+        Layer.succeed(LocalModels, LocalModels.of({
+          state: SubscriptionRef.get(stateRef),
+          changes: Stream.fromPubSub(localChanges),
+          states: stateRef.changes,
+          refresh: Effect.void,
+        })),
+        Layer.succeed(AcnChanges, AcnChanges.of({
+          publish: (change) => Ref.update(events, (all) => [...all, change.operation]),
+          stream: Stream.never,
+        })),
+      )))
+      yield* Layer.build(layer)
+      yield* Effect.sleep("20 millis")
+
+      // Explore model finishes assessing: GetCatalog updates, ListServableModels must NOT fire.
+      yield* SubscriptionRef.set(stateRef, local({ models: [uninstalledAssessed] }))
+      yield* PubSub.publish(localChanges, undefined)
+      yield* Effect.sleep("20 millis")
+      const afterExplore = yield* Ref.get(events)
+
+      // Installed model settles as Fits: ListServableModels MUST fire once.
+      yield* SubscriptionRef.set(stateRef, local({ models: [uninstalledAssessed, installedFits] }))
+      yield* PubSub.publish(localChanges, undefined)
+      yield* Effect.sleep("20 millis")
+      const afterInstalled = yield* Ref.get(events)
+
+      return { afterExplore, afterInstalled }
+    })))
+
+    expect(published.afterExplore).toContain(Models.getCatalog._tag)
+    expect(published.afterExplore).not.toContain(Models.listServableModels._tag)
+    expect(published.afterInstalled.filter((op) => op === Models.listServableModels._tag)).toHaveLength(1)
   })
 })

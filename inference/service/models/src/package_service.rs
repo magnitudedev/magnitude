@@ -955,6 +955,82 @@ impl ManagedModelStore {
     }
 
     #[must_use]
+    pub fn read_catalog_facts(&self, evidence: &str) -> Option<crate::cache::CachedCatalogFacts> {
+        self.cache.read_catalog_facts(evidence)
+    }
+
+    pub fn write_catalog_facts(&self, evidence: &str, facts: &crate::cache::CachedCatalogFacts) {
+        self.cache.write_catalog_facts(evidence, facts);
+    }
+
+    #[must_use]
+    pub fn read_local_model_enrichment(
+        &self,
+        evidence: &str,
+    ) -> Option<crate::cache::CachedLocalModelEnrichment> {
+        self.cache.read_local_model_enrichment(evidence)
+    }
+
+    pub fn write_local_model_enrichment(
+        &self,
+        evidence: &str,
+        enrichment: &crate::cache::CachedLocalModelEnrichment,
+    ) {
+        self.cache.write_local_model_enrichment(evidence, enrichment);
+    }
+
+    #[must_use]
+    pub fn read_explore_drafter_fit(
+        &self,
+        evidence: &str,
+    ) -> Option<crate::cache::CachedExploreDrafterFit> {
+        self.cache.read_explore_drafter_fit(evidence)
+    }
+
+    pub fn write_explore_drafter_fit(
+        &self,
+        evidence: &str,
+        fit: &crate::cache::CachedExploreDrafterFit,
+    ) {
+        self.cache.write_explore_drafter_fit(evidence, fit);
+    }
+
+    /// Content digest of all currently valid installed packages, used to key derived caches
+    /// whose output depends on which drafter/model files are present on this computer.
+    #[must_use]
+    pub fn installed_packages_digest(&self) -> String {
+        let mut hasher = Sha256::new();
+        if let Ok(snapshot) = self.installed_packages.read() {
+            for (entry_id, record) in &snapshot.records {
+                if !matches!(record.installed.validation, PackageValidation::Valid) {
+                    continue;
+                }
+                hasher.update(entry_id.0.as_bytes());
+                hasher.update(b"\0");
+                hasher.update(record.installed.package.id.0.as_bytes());
+                hasher.update(b"\0");
+                if let Some(primary) = &record.primary {
+                    hasher.update(primary.header_digest.as_bytes());
+                }
+                hasher.update(b"\0");
+                for file in &record.installed.package.files {
+                    hasher.update(file.sha256.as_bytes());
+                    hasher.update(b":");
+                    hasher.update(file.size_bytes.to_le_bytes());
+                    hasher.update(b"\0");
+                }
+                hasher.update(record.model.content_id.0.as_bytes());
+                hasher.update(b"\0");
+                if let Ok(location) = serde_json::to_string(&record.model.location) {
+                    hasher.update(location.as_bytes());
+                }
+                hasher.update(b"\0");
+            }
+        }
+        format!("{:x}", hasher.finalize())
+    }
+
+    #[must_use]
     pub fn read_search_recommendation(
         &self,
         evidence: &str,

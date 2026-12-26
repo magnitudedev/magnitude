@@ -300,12 +300,13 @@ impl PreparedStructure {
             let downloads = model_downloads.clone();
             async move { downloads.resume_requested_downloads().await }
         });
-        let assessments = ManagedModelAssessments::start(
+        let assessments = ManagedModelAssessments::start_with_hydrator(
             assessor,
             model_services.explore.clone(),
             model_services.local.clone(),
             measurement.clone(),
             host,
+            Some(candidates.clone()),
         );
         if config.bounds == LoadBounds::default() {
             instances.attach_assessments(assessments.clone());

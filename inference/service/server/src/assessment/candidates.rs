@@ -46,7 +46,8 @@ use magnitude_service_models::candidate_files::{
 use magnitude_service_models::developers::DeveloperEvidence;
 use magnitude_service_models::lineage::{CatalogLineage, CatalogLineageMatch};
 use magnitude_service_models::{
-    CachedModelAssessment, CachedModelPresentation, CatalogFingerprints, CustomModelEnrichment,
+    CachedCatalogFacts, CachedExploreDrafterFit, CachedLocalModelEnrichment, CachedModelAssessment,
+    CachedModelPresentation, CatalogFingerprints, CustomModelEnrichment,
     CustomModelEnrichmentResult, CustomModelFacts, DrafterContent, ManagedModelStore,
     ModelAcquisition, ModelDomainResolver, ModelShape, RecommendedVersions,
     ServableModelBundleKey, WeightSample, refresh_hugging_face_repository,
@@ -76,6 +77,12 @@ const MAX_SEARCH_RECOMMENDATION_VERSIONS: usize = 8;
 const SEARCH_RECOMMENDATION_SOFT_BUDGET: std::time::Duration = std::time::Duration::from_secs(18);
 /// Versions the disk-cached repository search recommendation format.
 const SEARCH_RECOMMENDATION_CACHE_VERSION: &str = "search-recommendation.v1";
+/// Versions the disk-cached release-catalog representative fingerprint table.
+const CATALOG_FACTS_CACHE_VERSION: &str = "catalog-facts.v1";
+/// Versions the disk-cached local (`Reach::Local`) enrichment result format.
+const LOCAL_ENRICHMENT_CACHE_VERSION: &str = "local-enrichment.v1";
+/// Versions the disk-cached Explore model drafter-withholding decision format.
+const EXPLORE_DRAFTER_FIT_CACHE_VERSION: &str = "explore-drafter-fit.v1";
 const MAX_LOCAL_SCAN_DEPTH: usize = 2;
 /// Drafters "in this folder" are the folder's own files, never a subfolder's.
 const DRAFTER_SCAN_DEPTH: usize = 1;
@@ -918,6 +925,7 @@ impl CustomModelEnrichment for CandidateEnrichment {
 pub struct ManagedModelCandidates {
     assessor: Arc<ModelAssessor>,
     lineage: Arc<CatalogLineage>,
+    catalog_digest: String,
     architectures: RecognizedArchitectures,
     local: Arc<dyn LocalModels>,
     catalog_facts: tokio::sync::OnceCell<CatalogFacts>,
@@ -927,6 +935,24 @@ pub struct ManagedModelCandidates {
     weight_samples: std::sync::RwLock<super::BoundedMap<String, Option<WeightSample>>>,
     enrichment_tasks: std::sync::Mutex<Vec<magnitude_service_utils::owner::Owner>>,
     host: super::HostDevice,
+}
+
+fn compute_catalog_digest(assessor: &ModelAssessor, lineage: &CatalogLineage) -> String {
+    let mut hasher = Sha256::new();
+    for (file_sha, header_digest) in assessor.release_catalog().file_header_digests() {
+        hasher.update(file_sha.as_bytes());
+        hasher.update(b"=");
+        hasher.update(header_digest.as_bytes());
+        hasher.update(b"\n");
+    }
+    for model in &lineage.catalog().models {
+        hasher.update(model.model_id.as_str().as_bytes());
+        hasher.update(b"\0");
+        let bundle_key = servable_model_bundle_key_for_bundle(&model.configuration.bundle);
+        hasher.update(bundle_key.0.as_bytes());
+        hasher.update(b"\n");
+    }
+    format!("{:x}", hasher.finalize())
 }
 
 /// The engine's recognized architectures, which search and file classification use.
@@ -945,9 +971,11 @@ impl ManagedModelCandidates {
         local: Arc<dyn LocalModels>,
         host: super::HostDevice,
     ) -> Arc<Self> {
+        let catalog_digest = compute_catalog_digest(&assessor, &lineage);
         Arc::new(Self {
             assessor,
             lineage,
+            catalog_digest,
             architectures,
             local,
             catalog_facts: tokio::sync::OnceCell::new(),
@@ -1107,6 +1135,22 @@ impl ManagedModelCandidates {
     /// with it, so the model is served plain, and loads when it fits plain or is refused with its
     /// own shortfall. Runtime adaptive draft control decides whether drafting pays off on real
     /// traffic.
+    fn explore_drafter_fit_evidence(
+        &self,
+        environment_id: &AssessmentEnvironmentId,
+        model_id: &ModelId,
+        context_choice: ContextChoice,
+    ) -> String {
+        serde_json::to_string(&(
+            EXPLORE_DRAFTER_FIT_CACHE_VERSION,
+            &environment_id.0,
+            model_id.as_str(),
+            context_choice,
+            &self.catalog_digest,
+        ))
+        .expect("explore drafter fit cache evidence is serializable")
+    }
+
     fn explore_drafter_withheld_in<'a>(
         &'a self,
         environment: &'a Arc<AssessmentEnvironment>,
@@ -1119,8 +1163,22 @@ impl ManagedModelCandidates {
                 .variant(model_id)
                 .ok_or_else(|| InventoryError::NotFound(model_id.as_str().to_owned()))?;
             let bundle = &matched.model.configuration.bundle;
-            let (target, drafter) = self.catalog_bundle_materials(bundle).await?;
             let context_choice = self.assessor.model_context_choice(model_id);
+            let evidence =
+                self.explore_drafter_fit_evidence(&environment.id, model_id, context_choice);
+            {
+                let models = Arc::clone(self.models());
+                let key = evidence.clone();
+                if let Some(cached) =
+                    magnitude_service_utils::blocking::run(move || {
+                        models.read_explore_drafter_fit(&key)
+                    })
+                    .await
+                {
+                    return Ok(cached.withheld_reason);
+                }
+            }
+            let (target, drafter) = self.catalog_bundle_materials(bundle).await?;
             let withheld = match bundle {
                 ServableModelBundle::SpeculativeDecoding { method, .. } => {
                     let drafted = self
@@ -1144,6 +1202,16 @@ impl ManagedModelCandidates {
                 }
                 ServableModelBundle::Standalone { .. } => None,
             };
+            {
+                let models = Arc::clone(self.models());
+                let fit = CachedExploreDrafterFit {
+                    withheld_reason: withheld,
+                };
+                magnitude_service_utils::blocking::run(move || {
+                    models.write_explore_drafter_fit(&evidence, &fit);
+                })
+                .await;
+            }
             Ok(withheld)
         })
     }
@@ -1183,6 +1251,195 @@ impl ManagedModelCandidates {
         .await
     }
 
+    async fn local_enrichment_evidence(
+        &self,
+        environment: &AssessmentEnvironment,
+        model_id: &ModelId,
+        target: &DrafterTarget,
+        context_choice: ContextChoice,
+        chosen_drafter: Option<&DrafterReference>,
+    ) -> String {
+        let snapshot_digest = target.snapshot.as_ref().map(|snapshot| {
+            let mut files = snapshot
+                .gguf_files
+                .iter()
+                .map(|file| {
+                    (
+                        path_string(&file.path),
+                        file.size_bytes,
+                        sha256_of(file).map(str::to_owned),
+                    )
+                })
+                .collect::<Vec<_>>();
+            files.sort();
+            (
+                snapshot.repository.clone(),
+                snapshot.commit.clone(),
+                snapshot.license.clone(),
+                files,
+            )
+        });
+        let downloaded_from_digest = target.downloaded_from.as_ref().map(|snapshot| {
+            let mut files = snapshot
+                .gguf_files
+                .iter()
+                .map(|file| {
+                    let cached_classification = self
+                        .models()
+                        .cached_hugging_face_classification(
+                            &snapshot.repository,
+                            &snapshot.commit,
+                            file,
+                            &self.architectures,
+                        )
+                        .map(|(digest, _)| digest);
+                    (
+                        path_string(&file.path),
+                        file.size_bytes,
+                        sha256_of(file).map(str::to_owned),
+                        cached_classification,
+                    )
+                })
+                .collect::<Vec<_>>();
+            files.sort();
+            (
+                snapshot.repository.clone(),
+                snapshot.commit.clone(),
+                snapshot.license.clone(),
+                files,
+            )
+        });
+        let folder_inputs = target
+            .folders
+            .iter()
+            .map(|folder| (folder.path.clone(), folder.prefix.clone()))
+            .collect::<Vec<_>>();
+        let chosen_local_path = chosen_drafter.and_then(|reference| match reference {
+            DrafterReference::Local { path } => Some(path.clone()),
+            _ => None,
+        });
+        let (folders_digest, chosen_file_digest) = if folder_inputs.is_empty()
+            && chosen_local_path.is_none()
+        {
+            (Vec::new(), None)
+        } else {
+            magnitude_service_utils::blocking::run(move || {
+                let folders = folder_inputs
+                    .into_iter()
+                    .map(|(path, prefix)| {
+                        let mut entries = Vec::new();
+                        if let Ok(read_dir) = std::fs::read_dir(&path) {
+                            for entry in read_dir.flatten() {
+                                let name = entry.file_name();
+                                let Some(name_str) = name.to_str() else {
+                                    continue;
+                                };
+                                if !name_str.to_ascii_lowercase().ends_with(".gguf") {
+                                    continue;
+                                }
+                                if prefix
+                                    .as_deref()
+                                    .is_some_and(|prefix| !name_str.starts_with(prefix))
+                                {
+                                    continue;
+                                }
+                                if let Ok(meta) = entry.metadata()
+                                    && meta.is_file()
+                                {
+                                    let modified = meta
+                                        .modified()
+                                        .ok()
+                                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                                        .map(|d| (d.as_secs(), d.subsec_nanos()));
+                                    entries.push((name_str.to_owned(), meta.len(), modified));
+                                }
+                            }
+                        }
+                        entries.sort();
+                        (path_string(&path), prefix, entries)
+                    })
+                    .collect::<Vec<_>>();
+                let chosen_file = chosen_local_path.map(|path| {
+                    let meta = std::fs::metadata(&path).ok().map(|meta| {
+                        let modified = meta
+                            .modified()
+                            .ok()
+                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                            .map(|d| (d.as_secs(), d.subsec_nanos()));
+                        (meta.len(), modified)
+                    });
+                    (path_string(&path), meta)
+                });
+                (folders, chosen_file)
+            })
+            .await
+        };
+        let installed_digest = self.models().installed_packages_digest();
+        serde_json::to_string(&(
+            LOCAL_ENRICHMENT_CACHE_VERSION,
+            &environment.id.0,
+            model_id.as_str(),
+            &target.material.identity,
+            target.catalog.as_ref().map(ModelId::as_str),
+            &target.repository,
+            target.primary.as_ref().map(|p| path_string(p)),
+            &target.lineage,
+            snapshot_digest,
+            downloaded_from_digest,
+            folders_digest,
+            context_choice,
+            chosen_drafter,
+            chosen_file_digest,
+            installed_digest,
+            &self.catalog_digest,
+        ))
+        .expect("local enrichment cache evidence is serializable")
+    }
+
+    fn collect_drafter_contents(
+        &self,
+        result: &CustomModelEnrichmentResult,
+    ) -> Vec<(DrafterReference, DrafterContent)> {
+        let mut seen = BTreeSet::new();
+        let mut contents = Vec::new();
+        for reference in result
+            .drafters
+            .iter()
+            .map(|candidate| &candidate.reference)
+            .chain(
+                result
+                    .curated_drafters
+                    .iter()
+                    .map(|(reference, _)| reference),
+            )
+            .chain(result.chosen.iter().map(|candidate| &candidate.reference))
+        {
+            let key = reference_key(reference);
+            if seen.insert(key)
+                && let Some(content) = self.enrichment.drafter_content(reference)
+            {
+                contents.push((reference.clone(), content));
+            }
+        }
+        contents
+    }
+
+    async fn read_cached_local_enrichment(
+        &self,
+        environment: &AssessmentEnvironment,
+        model_id: &ModelId,
+        context_choice: ContextChoice,
+    ) -> Option<CachedLocalModelEnrichment> {
+        let target = self.model_target(model_id, Reach::Local).await.ok()?;
+        let chosen = self.chosen_drafter(model_id).await;
+        let evidence = self
+            .local_enrichment_evidence(environment, model_id, &target, context_choice, chosen.as_ref())
+            .await;
+        let models = Arc::clone(self.models());
+        magnitude_service_utils::blocking::run(move || models.read_local_model_enrichment(&evidence))
+            .await
+    }
+
     /// A local model's lineage hint and recommended drafter, assessed consistently in
     /// `environment` from what `reach` reads.
     async fn enrich_model_in(
@@ -1193,6 +1450,35 @@ impl ManagedModelCandidates {
         priority: AssessmentPriority,
     ) -> Result<CustomModelEnrichmentResult, InventoryError> {
         let target = self.model_target(model_id, reach).await?;
+        let context_choice = self.assessor.model_context_choice(model_id);
+        let chosen_ref = self.chosen_drafter(model_id).await;
+        let local_cache_evidence = if reach == Reach::Local {
+            let evidence = self
+                .local_enrichment_evidence(
+                    environment,
+                    model_id,
+                    &target,
+                    context_choice,
+                    chosen_ref.as_ref(),
+                )
+                .await;
+            let models = Arc::clone(self.models());
+            let key = evidence.clone();
+            if let Some(cached) =
+                magnitude_service_utils::blocking::run(move || {
+                    models.read_local_model_enrichment(&key)
+                })
+                .await
+            {
+                for (reference, content) in cached.drafter_contents {
+                    self.enrichment.record_drafter_content(&reference, content);
+                }
+                return Ok(cached.result);
+            }
+            Some(evidence)
+        } else {
+            None
+        };
         let plain = self
             .assess_in_with_context_priority(
                 environment,
@@ -1228,7 +1514,6 @@ impl ManagedModelCandidates {
             .snapshot
             .as_ref()
             .and_then(|snapshot| snapshot.license.clone());
-        let context_choice = self.assessor.model_context_choice(model_id);
         let all_candidates = self
             .drafter_list_in(
                 environment,
@@ -1257,7 +1542,7 @@ impl ManagedModelCandidates {
             })
             .flatten();
         let drafters = automatic(all_candidates.clone());
-        let chosen = match self.chosen_drafter(model_id).await {
+        let chosen = match chosen_ref {
             Some(reference) => {
                 if reach == Reach::Hub {
                     self.learn_drafter_content(&reference).await;
@@ -1284,14 +1569,26 @@ impl ManagedModelCandidates {
             }
             None => None,
         };
-        Ok(CustomModelEnrichmentResult {
+        let result = CustomModelEnrichmentResult {
             variant_of,
             drafters,
             curated_drafters,
             chosen,
             drafter_withheld_reason,
             license,
-        })
+        };
+        if let Some(evidence) = local_cache_evidence {
+            let cached = CachedLocalModelEnrichment {
+                drafter_contents: self.collect_drafter_contents(&result),
+                result: result.clone(),
+            };
+            let models = Arc::clone(self.models());
+            magnitude_service_utils::blocking::run(move || {
+                models.write_local_model_enrichment(&evidence, &cached);
+            })
+            .await;
+        }
+        Ok(result)
     }
 
     /// The engine's verdict on a drafter file the model's configuration chooses, when automatic
@@ -1353,10 +1650,6 @@ impl ManagedModelCandidates {
             .enrichment_tasks
             .lock()
             .expect("enrichment tasks lock poisoned");
-        let warmed = Arc::clone(self);
-        tasks.push(magnitude_service_utils::owner::spawn("the catalog's facts", async move {
-            warmed.catalog_facts().await;
-        }));
         resolver.set_custom_model_enrichment(self.enrichment.clone());
         let _ = self.resolver.set(Arc::clone(&resolver));
         let explore_fits = Arc::clone(self);
@@ -1521,6 +1814,120 @@ impl ManagedModelCandidates {
     }
 }
 
+impl super::LocalEnrichmentHydrator for ManagedModelCandidates {
+    fn hydrate_cached_enrichment<'a>(
+        &'a self,
+        environment: &'a Arc<AssessmentEnvironment>,
+        local_model_ids: &'a [ModelId],
+        explore_model_ids: &'a [ModelId],
+    ) -> BoxFuture<'a, bool> {
+        Box::pin(async move {
+            let mut changed = false;
+            let env_id = &environment.id;
+            let measured = !matches!(
+                environment.setup.measurements,
+                magnitude_engine::assessment::Measurements::Pending(_)
+            );
+            if !explore_model_ids.is_empty() {
+                let lookups = explore_model_ids
+                    .iter()
+                    .filter_map(|model_id| {
+                        let context_choice = self.assessor.model_context_choice(model_id);
+                        if self
+                            .enrichment
+                            .has_explore_drafter_fit(model_id, env_id, context_choice)
+                        {
+                            return None;
+                        }
+                        let evidence =
+                            self.explore_drafter_fit_evidence(env_id, model_id, context_choice);
+                        Some((model_id.clone(), context_choice, evidence))
+                    })
+                    .collect::<Vec<_>>();
+                if !lookups.is_empty() {
+                    let models = Arc::clone(self.models());
+                    let hydrated = magnitude_service_utils::blocking::run(move || {
+                        lookups
+                            .into_iter()
+                            .filter_map(|(model_id, context_choice, evidence)| {
+                                let cached = models.read_explore_drafter_fit(&evidence)?;
+                                Some((model_id, context_choice, cached.withheld_reason))
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .await;
+                    for (model_id, context_choice, withheld) in hydrated {
+                        if self.enrichment.record_explore_drafter_withheld(
+                            model_id,
+                            env_id.clone(),
+                            context_choice,
+                            withheld,
+                        ) {
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if !local_model_ids.is_empty()
+                && let Some(resolver) = self.resolver.get()
+                && let Ok(revision) = resolver.custom_model_inputs_revision()
+            {
+                let concurrency = self.assessor.background_concurrency().max(2);
+                let mut stream = futures_util::stream::iter(local_model_ids.iter().cloned())
+                    .map(|model_id| async move {
+                        let configuration = self
+                            .assessor
+                            .configuration_for(&ModelAssessmentSubject {
+                                model_id: model_id.clone(),
+                            })
+                            .ok()?;
+                        let target_id = bundle_target(&configuration.bundle).id.0.clone();
+                        let context_choice = self.assessor.model_context_choice(&model_id);
+                        let key = (model_id.clone(), target_id);
+                        if self.enrichment.is_current_in(
+                            &key,
+                            revision,
+                            env_id,
+                            context_choice,
+                            measured,
+                            Reach::Local,
+                        ) {
+                            return None;
+                        }
+                        let cached = self
+                            .read_cached_local_enrichment(environment, &model_id, context_choice)
+                            .await?;
+                        Some((key, context_choice, cached))
+                    })
+                    .buffer_unordered(concurrency);
+                while let Some(item) = stream.next().await {
+                    let Some((key, context_choice, cached)) = item else {
+                        continue;
+                    };
+                    for (reference, content) in cached.drafter_contents {
+                        self.enrichment.record_drafter_content(&reference, content);
+                    }
+                    if self.enrichment.record_in(
+                        key,
+                        revision,
+                        env_id.clone(),
+                        context_choice,
+                        measured,
+                        Reach::Local,
+                        cached.result,
+                    ) {
+                        changed = true;
+                    }
+                }
+            }
+            if changed && let Some(resolver) = self.resolver.get() {
+                resolver.custom_model_enrichment_changed();
+            }
+            changed
+        })
+    }
+}
+
 impl crate::residency::controller::AutoDrafterSettler for ManagedModelCandidates {
     fn settle_auto_drafter<'a>(
         &'a self,
@@ -1629,38 +2036,63 @@ impl ManagedModelCandidates {
                 })
                 .collect::<Vec<_>>();
             pending.sort_by_key(|(known, _)| *known);
-            for (_, key) in pending {
+            let priority = match reach {
+                Reach::Local => AssessmentPriority::LocalModels,
+                Reach::Hub => AssessmentPriority::BackgroundCatalog,
+            };
+            let concurrency = match reach {
+                Reach::Local => self.assessor.background_concurrency(),
+                Reach::Hub => 1,
+            };
+            let runnable = pending
+                .into_iter()
+                .filter_map(|(_, key)| {
+                    let context_choice = self.assessor.model_context_choice(&key.0);
+                    if enrichment.is_current_in(
+                        &key,
+                        revision,
+                        &env_id,
+                        context_choice,
+                        measured,
+                        reach,
+                    ) || failed
+                        .get(&key)
+                        .is_some_and(|entry| entry.cooling_down(revision, &env_id))
+                    {
+                        return None;
+                    }
+                    Some((key, context_choice))
+                })
+                .collect::<Vec<_>>();
+            let env_ref = &environment;
+            let env_id_ref = &env_id;
+            let mut results = futures_util::stream::iter(runnable)
+                .map(|(key, context_choice)| async move {
+                    if resolver.custom_model_inputs_revision().ok() != Some(revision)
+                        || self.assessor.environment().id != *env_id_ref
+                    {
+                        return None;
+                    }
+                    let _permit = self.assessor.acquire_background_permit(priority).await;
+                    if resolver.custom_model_inputs_revision().ok() != Some(revision)
+                        || self.assessor.environment().id != *env_id_ref
+                    {
+                        return None;
+                    }
+                    let result = self
+                        .enrich_model_in(env_ref, &key.0, reach, priority)
+                        .await;
+                    Some((key, context_choice, result))
+                })
+                .buffer_unordered(concurrency);
+            while let Some(item) = results.next().await {
                 if resolver.custom_model_inputs_revision().ok() != Some(revision)
                     || self.assessor.environment().id != env_id
                 {
                     break;
                 }
-                let context_choice = self.assessor.model_context_choice(&key.0);
-                if enrichment.is_current_in(
-                    &key,
-                    revision,
-                    &env_id,
-                    context_choice,
-                    measured,
-                    reach,
-                ) || failed
-                    .get(&key)
-                    .is_some_and(|entry| entry.cooling_down(revision, &env_id))
-                {
-                    continue;
-                }
-                let result = {
-                    let _permit = self
-                        .assessor
-                        .acquire_background_permit(AssessmentPriority::BackgroundCatalog)
-                        .await;
-                    self.enrich_model_in(
-                        &environment,
-                        &key.0,
-                        reach,
-                        AssessmentPriority::BackgroundCatalog,
-                    )
-                    .await
+                let Some((key, context_choice, result)) = item else {
+                    break;
                 };
                 match result {
                     Ok(result) => {
@@ -3963,11 +4395,48 @@ impl ManagedModelCandidates {
 
     // Catalog matching ----------------------------------------------------------------------
 
-    /// Each catalog model's shape fingerprint, computed once and concurrently from the release
-    /// header bundle, and its target's weight sample from the same bundle.
+    fn catalog_facts_evidence(&self) -> String {
+        serde_json::to_string(&(
+            CATALOG_FACTS_CACHE_VERSION,
+            magnitude_engine::worker::protocol::EngineBuild::current().0,
+            &self.catalog_digest,
+        ))
+        .expect("catalog facts cache evidence is serializable")
+    }
+
+    /// Each catalog model's shape fingerprint, loaded from [`ModelCache`] when present or computed
+    /// once and concurrently from the release header bundle, and its target's weight sample from
+    /// the same bundle.
     async fn catalog_facts(&self) -> &CatalogFacts {
         self.catalog_facts
             .get_or_init(|| async {
+                let release = self.assessor.release_catalog();
+                let weight_samples = self
+                    .lineage
+                    .representatives()
+                    .filter_map(|candidate| {
+                        let bundle = servable_model_bundle_key_for_bundle(
+                            &candidate.model.configuration.bundle,
+                        );
+                        Some((candidate.model_id, release.target_weight_sample(&bundle)?.clone()))
+                    })
+                    .collect();
+                let evidence = self.catalog_facts_evidence();
+                {
+                    let models = Arc::clone(self.models());
+                    let key = evidence.clone();
+                    if let Some(cached) =
+                        magnitude_service_utils::blocking::run(move || {
+                            models.read_catalog_facts(&key)
+                        })
+                        .await
+                    {
+                        return CatalogFacts {
+                            fingerprints: cached.fingerprints,
+                            weight_samples,
+                        };
+                    }
+                }
                 let representatives = self.lineage.representatives().collect::<Vec<_>>();
                 let facts = futures_util::stream::iter(representatives.into_iter().map(|candidate| async move {
                     let model_id = candidate.model_id;
@@ -4032,23 +4501,26 @@ impl ManagedModelCandidates {
                 .filter_map(std::future::ready)
                 .collect::<Vec<_>>()
                 .await;
-                let mut catalog = CatalogFacts::default();
+                let mut fingerprints = Vec::new();
                 for (model_id, fingerprint) in facts {
                     if let Some(fingerprint) = fingerprint {
-                        catalog.fingerprints.push((model_id, fingerprint));
+                        fingerprints.push((model_id, fingerprint));
                     }
                 }
-                let release = self.assessor.release_catalog();
-                catalog.weight_samples = self
-                    .lineage
-                    .representatives()
-                    .filter_map(|candidate| {
-                        let bundle =
-                            servable_model_bundle_key_for_bundle(&candidate.model.configuration.bundle);
-                        Some((candidate.model_id, release.target_weight_sample(&bundle)?.clone()))
+                {
+                    let models = Arc::clone(self.models());
+                    let cached = CachedCatalogFacts {
+                        fingerprints: fingerprints.clone(),
+                    };
+                    magnitude_service_utils::blocking::run(move || {
+                        models.write_catalog_facts(&evidence, &cached);
                     })
-                    .collect();
-                catalog
+                    .await;
+                }
+                CatalogFacts {
+                    fingerprints,
+                    weight_samples,
+                }
             })
             .await
     }

@@ -66,13 +66,20 @@ pub struct CustomModelFacts<'a> {
 /// engine binds and admits, in the order automatic choice takes them, the first being the
 /// recommended one), any curated drafters it matches, why its recommended drafter was withheld on
 /// this machine (if withheld), and the drafter file its configuration chooses by reference.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CustomModelEnrichmentResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub variant_of: Option<ModelId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub drafters: Vec<DrafterCandidate>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub curated_drafters: Vec<(DrafterReference, SpeculativeMethod)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chosen: Option<DrafterCandidate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drafter_withheld_reason: Option<DrafterWithheldReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub license: Option<String>,
 }
 
@@ -157,9 +164,12 @@ pub trait CustomModelEnrichment: Send + Sync + 'static {
 /// The bytes of a drafter's GGUF: the digest of its header and its size, and its Hub SHA-256 when
 /// known. A file with these bytes in any location, another app's included, is that drafter, used
 /// where it is.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DrafterContent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub header_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
     pub size_bytes: u64,
 }

@@ -112,22 +112,25 @@ pub struct AssessmentOutcome {
 
 const MAX_PREPARATION_CACHE_ENTRIES: usize = 256;
 
-/// Strict 4-tier priority ordering for model assessment and preparation CPU work.
+/// Strict 5-tier priority ordering for model assessment and preparation CPU work.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum AssessmentPriority {
     /// Live Explore/Search, card expand/hover, ListContextRungs, ListDrafterCandidates, model load.
     Interactive = 0,
-    /// Ready local models + top-ECI global & top-3 US catalog ladders + their drafter fits.
-    CatalogFrontier = 1,
-    /// Remaining lower-ECI catalog ladders, tail refinish, custom enrichment.
-    BackgroundCatalog = 2,
+    /// Installed ready local models (enrichment + assessment); directly gates Chat & `/v1/models`.
+    LocalModels = 1,
+    /// Top-ECI global & top-3 US uninstalled Explore ladders + their drafter fits.
+    CatalogFrontier = 2,
+    /// Remaining lower-ECI catalog ladders, tail refinish, Hub enrichment.
+    BackgroundCatalog = 3,
     /// Concurrency-1 background Popular HF warming; yields to all higher tiers.
-    IdleDrip = 3,
+    IdleDrip = 4,
 }
 
 impl AssessmentPriority {
-    const TIERS: [Self; 4] = [
+    const TIERS: [Self; 5] = [
         Self::Interactive,
+        Self::LocalModels,
         Self::CatalogFrontier,
         Self::BackgroundCatalog,
         Self::IdleDrip,
@@ -143,7 +146,7 @@ struct SchedulerState {
     active_total: usize,
     active_background: usize,
     active_idle_drip: usize,
-    waiters: [std::collections::VecDeque<tokio::sync::oneshot::Sender<SchedulerPermit>>; 4],
+    waiters: [std::collections::VecDeque<tokio::sync::oneshot::Sender<SchedulerPermit>>; 5],
 }
 
 impl SchedulerState {
@@ -173,7 +176,9 @@ impl SchedulerState {
         }
         match priority {
             AssessmentPriority::Interactive => true,
-            AssessmentPriority::CatalogFrontier | AssessmentPriority::BackgroundCatalog => {
+            AssessmentPriority::LocalModels
+            | AssessmentPriority::CatalogFrontier
+            | AssessmentPriority::BackgroundCatalog => {
                 self.active_background < background_concurrency
             }
             AssessmentPriority::IdleDrip => {
@@ -203,9 +208,10 @@ impl SchedulerState {
     }
 }
 
-/// Single-owner 4-tier priority scheduler for assessment work:
-/// - Background tiers (`CatalogFrontier`, `BackgroundCatalog`, `IdleDrip`) never exceed
-///   `background_concurrency`.
+/// Single-owner 5-tier priority scheduler for assessment work:
+/// - Background tiers (`LocalModels`, `CatalogFrontier`, `BackgroundCatalog`, `IdleDrip`) never
+///   exceed `background_concurrency`, with installed `LocalModels` strictly ahead of uninstalled
+///   `CatalogFrontier` / `BackgroundCatalog` work.
 /// - `Interactive` strictly dequeues ahead of lower tiers and may use up to `total_cap`
 ///   (`(background_concurrency + 1).min(quota)`), giving live user requests a reserved fast lane
 ///   even when `background_concurrency == 1`.
@@ -2139,6 +2145,13 @@ mod tests {
             o_frontier.lock().unwrap().push("frontier".to_owned());
         });
 
+        let s_local = Arc::clone(&scheduler);
+        let o_local = Arc::clone(&order);
+        let local_handle = tokio::spawn(async move {
+            let _permit = s_local.acquire(AssessmentPriority::LocalModels).await;
+            o_local.lock().unwrap().push("local".to_owned());
+        });
+
         let s_interactive = Arc::clone(&scheduler);
         let o_interactive = Arc::clone(&order);
         let interactive_handle = tokio::spawn(async move {
@@ -2151,15 +2164,17 @@ mod tests {
         drop(holder);
 
         interactive_handle.await.unwrap();
+        local_handle.await.unwrap();
         frontier_handle.await.unwrap();
         for handle in bg_handles {
             handle.await.unwrap();
         }
 
         let recorded = order.lock().unwrap();
-        assert_eq!(recorded.len(), 62);
+        assert_eq!(recorded.len(), 63);
         assert_eq!(recorded[0], "interactive");
-        assert_eq!(recorded[1], "frontier");
+        assert_eq!(recorded[1], "local");
+        assert_eq!(recorded[2], "frontier");
         assert_eq!(scheduler.active_counts(), (0, 0, 0));
     }
 

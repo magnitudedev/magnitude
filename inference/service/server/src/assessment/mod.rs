@@ -267,7 +267,7 @@ struct ScheduledWork {
 }
 
 /// Every model to assess in strict priority order: ready local models first
-/// (`CatalogFrontier`), then not-yet-installed Explore models ordered by descending ECI with top
+/// (`LocalModels`), then not-yet-installed Explore models ordered by descending ECI with top
 /// global and top-3 US ladders promoted into `CatalogFrontier`.
 fn model_candidates(
     local_models: Vec<LocalModel>,
@@ -290,7 +290,7 @@ fn model_candidates(
                     },
                     profile: ready.profile,
                     schedule: CatalogScheduleKey {
-                        priority: AssessmentPriority::CatalogFrontier,
+                        priority: AssessmentPriority::LocalModels,
                         order_rank,
                         batch_group: "__local__".to_owned(),
                     },
@@ -709,10 +709,23 @@ struct AppliedAssessmentOutcome {
     dropped_models: Vec<(ModelId, DomainModelFailure)>,
 }
 
+/// Hydrates disk-cached enrichment decisions (`Reach::Local` drafter fit and Explore drafter
+/// withholding) into the in-memory enrichment map before [`ManagedModelAssessments`] builds its
+/// snapshot, preventing `Assessing` bounces on warm restarts.
+pub trait LocalEnrichmentHydrator: Send + Sync + 'static {
+    fn hydrate_cached_enrichment<'a>(
+        &'a self,
+        environment: &'a Arc<AssessmentEnvironment>,
+        local_model_ids: &'a [ModelId],
+        explore_model_ids: &'a [ModelId],
+    ) -> BoxFuture<'a, bool>;
+}
+
 pub struct ManagedModelAssessments {
     assessor: Arc<ModelAssessor>,
     explore: Arc<dyn ExploreCatalog>,
     local: Arc<dyn LocalModels>,
+    enrichment_hydrator: Option<Arc<dyn LocalEnrichmentHydrator>>,
     current: std::sync::RwLock<AssessmentPoolCurrent>,
     changes: tokio::sync::watch::Sender<u64>,
     active: Mutex<ActiveAssessments>,
@@ -901,6 +914,17 @@ impl ManagedModelAssessments {
         measurement: tokio::sync::watch::Receiver<MeasurementStatus>,
         host: HostDevice,
     ) -> Arc<Self> {
+        Self::start_with_hydrator(assessor, explore, local, measurement, host, None)
+    }
+
+    pub fn start_with_hydrator(
+        assessor: Arc<ModelAssessor>,
+        explore: Arc<dyn ExploreCatalog>,
+        local: Arc<dyn LocalModels>,
+        measurement: tokio::sync::watch::Receiver<MeasurementStatus>,
+        host: HostDevice,
+        enrichment_hydrator: Option<Arc<dyn LocalEnrichmentHydrator>>,
+    ) -> Arc<Self> {
         let (changes, _) = tokio::sync::watch::channel(0);
         let environment_id = assessor.environment().id.clone();
         let state = measurement.borrow().state.clone();
@@ -908,6 +932,7 @@ impl ManagedModelAssessments {
             assessor,
             explore,
             local,
+            enrichment_hydrator,
             current: std::sync::RwLock::new(AssessmentPoolCurrent {
                 snapshot: ModelAssessmentsSnapshot {
                     revision: 0,
@@ -1088,17 +1113,85 @@ impl ManagedModelAssessments {
             return Ok(());
         }
         let explore = self.explore.explore().await?;
-        let dropped = self
-            .current
-            .read()
-            .expect("assessment state lock poisoned")
-            .dropped_keys();
-        let targets = model_candidates(local.models, local.hidden, explore.models)
+        if let Some(hydrator) = &self.enrichment_hydrator {
+            let environment = self.assessor.environment();
+            let pending_local = local
+                .models
+                .iter()
+                .filter(|model| matches!(model.state, LocalModelState::Ready { .. }))
+                .filter(|model| {
+                    self.assessor.awaits_drafter_fit(&ModelAssessmentSubject {
+                        model_id: model.model_id.clone(),
+                    })
+                })
+                .map(|model| model.model_id.clone())
+                .collect::<Vec<_>>();
+            let pending_explore = explore
+                .models
+                .iter()
+                .filter(|model| {
+                    self.assessor
+                        .awaits_explore_drafter_fit(&ModelAssessmentSubject {
+                            model_id: model.id.clone(),
+                        })
+                })
+                .map(|model| model.id.clone())
+                .collect::<Vec<_>>();
+            if !pending_local.is_empty() || !pending_explore.is_empty() {
+                hydrator
+                    .hydrate_cached_enrichment(&environment, &pending_local, &pending_explore)
+                    .await;
+            }
+        }
+        let (dropped, retained) = {
+            let current = self
+                .current
+                .read()
+                .expect("assessment state lock poisoned");
+            (current.dropped_keys(), current.retained_terminal_states())
+        };
+        let mut targets = model_candidates(local.models, local.hidden, explore.models)
             .into_iter()
             .map(|candidate| self.target_entry(candidate, &dropped))
             .collect::<Vec<_>>();
+        let cache_lookups = targets
+            .iter()
+            .enumerate()
+            .filter_map(|(index, target)| {
+                if !matches!(target.entry.state, ModelAssessmentEntryState::Assessing) {
+                    return None;
+                }
+                if retained.contains_key(&(target.key.clone(), target.drafter_withheld_reason)) {
+                    return None;
+                }
+                let work = target.work.as_ref()?;
+                Some((index, work.key.0.clone()))
+            })
+            .collect::<Vec<_>>();
+        if !cache_lookups.is_empty() {
+            let models = Arc::clone(self.assessor.models());
+            let hydrated = magnitude_service_utils::blocking::run(move || {
+                cache_lookups
+                    .into_iter()
+                    .filter_map(|(index, evidence)| {
+                        let cached = models.read_model_assessment(&evidence)?;
+                        Some((index, cached))
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .await;
+            for (index, cached) in hydrated {
+                let target = &mut targets[index];
+                target.entry.state = assessed_state(
+                    &cached,
+                    target.drafter_withheld_reason,
+                    target.context_choice,
+                );
+            }
+        }
         let work = targets
             .iter()
+            .filter(|target| matches!(target.entry.state, ModelAssessmentEntryState::Assessing))
             .filter_map(|target| {
                 Some(ScheduledWork {
                     work: target.work.clone()?,
@@ -2427,7 +2520,7 @@ mod tests {
             ],
         )
         .into_iter()
-        .map(|spec| (spec.subject, spec.profile))
+        .map(|spec| (spec.subject, spec.profile, spec.schedule.priority))
         .collect();
 
         assert_eq!(
@@ -2440,6 +2533,7 @@ mod tests {
                     ServingProfile {
                         context_length: 16_384,
                     },
+                    AssessmentPriority::LocalModels,
                 ),
                 (
                     ModelAssessmentSubject {
@@ -2448,9 +2542,11 @@ mod tests {
                     ServingProfile {
                         context_length: 32_768,
                     },
+                    AssessmentPriority::CatalogFrontier,
                 ),
             ]
         );
+        assert!(AssessmentPriority::LocalModels < AssessmentPriority::CatalogFrontier);
     }
 
     #[test]

@@ -45,7 +45,8 @@ mod weight_lineage;
 mod windows_watch;
 
 pub use cache::{
-    CachedModelAssessment, CachedModelPresentation, ModelCache, ModelCacheWorkspace, ModelIndexKind,
+    CachedCatalogFacts, CachedExploreDrafterFit, CachedLocalModelEnrichment, CachedModelAssessment,
+    CachedModelPresentation, ModelCache, ModelCacheWorkspace, ModelIndexKind,
 };
 pub use catalog::{
     CatalogBaseId, CatalogDiagnostic, CatalogLockAdvance, CatalogQuant, CatalogVariantId,
