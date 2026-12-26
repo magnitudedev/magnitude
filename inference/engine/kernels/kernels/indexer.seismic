@@ -193,10 +193,7 @@ native indexer_score for metal from "metal/indexer_score.metal":
 # else one key at a time); shapes whose full prepared heads + warp key buffers
 # exceed `device.shared_bytes_per_group` tile H in power-of-two chunks fitting
 # `device.shared_bytes_per_group`. At most 8 heads of at most 128 columns
-# (NARROW, Qwen4's 4 of 128) take one form at every row count, a warp per
-# (32 scores, row) with the heads spread over its lanes: 8 rows and RUNS runs
-# of 32 scores a block, 8 runs past VERIFY_ROWS and as many as keep the warps
-# busy up to it.
+# (NARROW, Qwen4's 4 of 128) take one form at every row count.
 native indexer_score for cuda from "cuda/indexer_score.cu":
     static (H, P, S, NQ, HW, RA, RT)
     let NARROW = (1 - min(1, H / 9)) * (1 - min(1, (2 * P + S) / 129))
@@ -205,7 +202,7 @@ native indexer_score for cuda from "cuda/indexer_score.cu":
     launch indexer_score_narrow when NARROW == 1:
         threadgroups (ceil_div(N, 32 * RUNS), ceil_div(M, 8), 1)
         threads_per_threadgroup (256, 1, 1)
-        shared_bytes (8 * (2 * P + S) * 4)
+        shared_bytes (min(M, 8) * H * (2 * P + S) * 4)
     launch indexer_score when NARROW == 0 and (M == 1 or M > VERIFY_ROWS):
         threadgroups (ceil_div(N, 256), M, 1)
         threads_per_threadgroup (256, 1, 1)

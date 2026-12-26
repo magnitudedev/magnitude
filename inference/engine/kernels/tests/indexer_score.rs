@@ -58,6 +58,26 @@ impl Case {
         })
     }
 
+    fn prefix_lists(rows: usize, n: usize, h: usize, deepseek: bool, seed: u64) -> Self {
+        Self::listing_with_shape(rows, n, h, 32, 64, deepseek, seed, |row| {
+            scattered_spans(n - 7 * (rows - 1 - row), seed * 31)
+        })
+    }
+
+    fn one_row(&self, row: usize) -> Self {
+        let heads = self.h * self.w();
+        Self {
+            rows: 1,
+            query: self.query[row * heads..][..heads].to_vec(),
+            query_norm: self.query_norm.clone(),
+            head_weights: self.head_weights[row * self.h..][..self.h].to_vec(),
+            positions: vec![self.positions[row]],
+            lists: vec![self.lists[row].clone()],
+            keys: self.keys.clone(),
+            ..*self
+        }
+    }
+
     /// Rows listing a candidate pool's shape: hundreds of short spans,
     /// empty ones among them, so a simdgroup's ordinals start inside a span
     /// and cover several, and a row's spans fill many 32-span chunks.
@@ -356,6 +376,27 @@ fn indexer_scores_of_narrow_heads_equal_the_reference_scores() {
     }
     check(&Case::with_shape(5, 90, 3, 16, 0, false, 41), "w32 h3");
     check(&Case::with_shape(21, 300, 8, 32, 64, true, 42), "weighted h8");
+    for (h, weighted, seed) in [(4, false, 43), (3, true, 44), (8, true, 45)] {
+        check(&Case::prefix_lists(45, 1300, h, weighted, seed), &format!("prefix lists h{h}"));
+    }
+}
+
+#[test]
+fn narrow_head_scores_do_not_depend_on_the_rows_scored_beside_them() {
+    use seismic::BackendName;
+    for (h, weighted, seed) in [(4, false, 46), (8, true, 47)] {
+        let case = Case::prefix_lists(45, 700, h, weighted, seed);
+        let entry = indexer_score::native_entry_with(indexer_score::Elements { A: Element::bf16() });
+        for device in offering(&entry).into_iter().filter(|device| device.backend() == BackendName::Cuda) {
+            let together = native_if_admitted(&device, &case, true).unwrap();
+            for row in [0, 7, 21, 44] {
+                let alone = native_if_admitted(&device, &case.one_row(row), true).unwrap();
+                let beside = &together[row * case.n..][..case.n];
+                let bits = |scores: &[f32]| scores.iter().map(|score| score.to_bits()).collect::<Vec<_>>();
+                assert_eq!(bits(beside), bits(&alone), "h{h} row {row}");
+            }
+        }
+    }
 }
 
 /// Rows listing a candidate pool's shape (hundreds of short spans, empty
