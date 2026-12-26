@@ -5175,6 +5175,246 @@ fn vulkan_elastic_and_rht256_wave64_llpc_hazards() {
     );
 }
 
+/// Offline SPIR-V formation and AMD LLPC hazard audit for Windows RDNA 3 / 3.5
+/// (`AMD_PROPRIETARY`, Wave32, `VK_KHR_cooperative_matrix`, `inline_calls = false`,
+/// `merge_maximal_reconvergence_returns = true`, e.g. Radeon 860M in Issue #901)
+/// across Qwen4-35B-A3B-Magnitude EQ3 + DFlash2-EQ4 cooperative-matrix Elastic
+/// (`el4p3@rows16`, `el4p4@rows16`) + RHT256 kernels (`PROJECTION_COOPMAT_GEMV8`
+/// and `routed_output_shared_combine_mat`).
+#[test]
+fn vulkan_rdna3_coopmat_elastic_eq3_llpc_hazards() {
+    use seismic::coverage::{form_requests_on, Configuration, Formation, Forming, Target, Verdict};
+    use std::collections::HashSet;
+
+    const W32_AMD_RDNA3_LLPC: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
+        subgroup_lanes: 32,
+        float16: true,
+        matrix: true,
+        matrix_hardware: true,
+        wide_accumulators: false,
+        mixed_dot: false,
+        rounding_rte_32: true,
+        denorm_preserve_32: true,
+        subgroup_uniform_control_flow: true,
+        maximal_reconvergence: true,
+        merge_maximal_reconvergence_returns: true,
+        inline_calls: false,
+        ..seismic_vulkan::FormationTarget::FLOOR
+    };
+
+    struct Rdna3CoopMatVerifier;
+
+    impl Forming for Rdna3CoopMatVerifier {
+        fn form(&self, formation: Formation<'_>) -> Verdict {
+            let Target::Vulkan(facts) = formation.target else {
+                return Verdict::Failed("expected Vulkan target".into());
+            };
+            const OP_NAME: u32 = 5;
+            const OP_ENTRY_POINT: u32 = 15;
+            const OP_TYPE_BOOL: u32 = 20;
+            const OP_TYPE_ARRAY: u32 = 28;
+            const OP_TYPE_STRUCT: u32 = 30;
+            const OP_TYPE_POINTER: u32 = 32;
+            const OP_CONSTANT: u32 = 43;
+            const OP_FUNCTION: u32 = 54;
+            const OP_FUNCTION_END: u32 = 56;
+            const OP_VARIABLE: u32 = 59;
+            const OP_ACCESS_CHAIN: u32 = 65;
+            const OP_IN_BOUNDS_ACCESS_CHAIN: u32 = 66;
+            const OP_CONTROL_BARRIER: u32 = 224;
+            const STORAGE_WORKGROUP: u32 = 4;
+            const STORAGE_FUNCTION: u32 = 7;
+
+            for entry in &formation.program.entries {
+                let words = match seismic_vulkan::formation::form(
+                    &formation.program.text,
+                    entry,
+                    facts.environment(),
+                ) {
+                    Ok(w) => w,
+                    Err(e) => {
+                        return Verdict::Failed(format!(
+                            "[W32_AMD_RDNA3_LLPC] {} failed to form: {e}",
+                            entry.symbol
+                        ));
+                    }
+                };
+                if let Err(e) = seismic_vulkan::formation::validate(&words) {
+                    return Verdict::Failed(format!(
+                        "[W32_AMD_RDNA3_LLPC] {} failed spirv-val: {e}",
+                        entry.symbol
+                    ));
+                }
+                if words.len() > 95_000 {
+                    return Verdict::Failed(format!(
+                        "[W32_AMD_RDNA3_LLPC] {} SPIR-V words {} > 95000",
+                        entry.symbol,
+                        words.len()
+                    ));
+                }
+
+                let mut names: std::collections::HashMap<u32, String> = std::collections::HashMap::new();
+                let mut entry_ids: HashSet<u32> = HashSet::new();
+                let mut bool_types: HashSet<u32> = HashSet::new();
+                let mut array_types: HashSet<u32> = HashSet::new();
+                let mut fn_array_ptr_types: HashSet<u32> = HashSet::new();
+                let mut fn_array_vars: HashSet<u32> = HashSet::new();
+                let mut const_ids: HashSet<u32> = HashSet::new();
+                let mut wg_vars = 0usize;
+                let mut bool_structs = 0usize;
+                let mut dyn_arr = 0usize;
+                let mut helper_barriers = 0usize;
+                let mut helper_subgroups = 0usize;
+                let mut in_entry = false;
+
+                let mut i = 5usize;
+                while i < words.len() {
+                    let word0 = words[i];
+                    let op = word0 & 0xffff;
+                    let len = (word0 >> 16) as usize;
+                    if len == 0 || i + len > words.len() {
+                        break;
+                    }
+                    let inst = &words[i..i + len];
+                    match op {
+                        OP_NAME if len >= 3 => {
+                            let bytes: Vec<u8> = inst[2..]
+                                .iter()
+                                .flat_map(|w| w.to_le_bytes())
+                                .take_while(|&b| b != 0)
+                                .collect();
+                            if let Ok(name) = String::from_utf8(bytes) {
+                                names.insert(inst[1], name);
+                            }
+                        }
+                        OP_ENTRY_POINT if len >= 3 => {
+                            entry_ids.insert(inst[2]);
+                        }
+                        OP_TYPE_BOOL if len >= 2 => {
+                            bool_types.insert(inst[1]);
+                        }
+                        OP_TYPE_ARRAY if len >= 3 => {
+                            array_types.insert(inst[1]);
+                        }
+                        OP_TYPE_STRUCT if len >= 3 => {
+                            if inst[2..].iter().any(|m| bool_types.contains(m)) {
+                                bool_structs += 1;
+                            }
+                        }
+                        OP_TYPE_POINTER if len >= 4 => {
+                            if inst[2] == STORAGE_FUNCTION && array_types.contains(&inst[3]) {
+                                fn_array_ptr_types.insert(inst[1]);
+                            }
+                        }
+                        OP_CONSTANT if len >= 3 => {
+                            const_ids.insert(inst[2]);
+                        }
+                        OP_FUNCTION if len >= 3 => {
+                            let fid = inst[2];
+                            in_entry = entry_ids.contains(&fid)
+                                || names
+                                    .get(&fid)
+                                    .is_some_and(|n| n.starts_with(&format!("{}(", entry.symbol)));
+                        }
+                        OP_FUNCTION_END => {
+                            in_entry = false;
+                        }
+                        OP_VARIABLE if len >= 4 => {
+                            if inst[3] == STORAGE_WORKGROUP {
+                                wg_vars += 1;
+                            }
+                            if inst[3] == STORAGE_FUNCTION && fn_array_ptr_types.contains(&inst[1]) {
+                                fn_array_vars.insert(inst[2]);
+                            }
+                        }
+                        OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN if len >= 5 => {
+                            if fn_array_vars.contains(&inst[3]) && !const_ids.contains(&inst[4]) {
+                                dyn_arr += 1;
+                            }
+                        }
+                        OP_CONTROL_BARRIER if !in_entry => {
+                            helper_barriers += 1;
+                        }
+                        op if (333..=365).contains(&op) && !in_entry => {
+                            helper_subgroups += 1;
+                        }
+                        _ => {}
+                    }
+                    i += len;
+                }
+
+                // Cooperative-matrix kernels alias up to 4 explicit Workgroup views
+                // (`f16`, `f32`, `u32`, `uvec4`) for `coopMatLoad`/`coopMatStore`.
+                if bool_structs > 0 || wg_vars > 4 || dyn_arr > 0 || helper_barriers > 0 || helper_subgroups > 0 {
+                    return Verdict::Failed(format!(
+                        "[W32_AMD_RDNA3_LLPC] {} LLPC hazard: bool_structs={bool_structs} wg_vars={wg_vars} dyn_arr={dyn_arr} h_bar={helper_barriers} h_sg={helper_subgroups}",
+                        entry.symbol
+                    ));
+                }
+            }
+            Verdict::Formed
+        }
+    }
+
+    let module = magnitude_kernels::module().unwrap();
+    let toolchain = Toolchain::open(BackendName::Vulkan).expect("Vulkan forms on every host");
+    let bf16 = Element::bf16();
+    let eq3 = Element::named("el4p3@rows16").unwrap();
+    let eq4 = Element::named("el4p4@rows16").unwrap();
+
+    let requests = vec![
+        request(
+            "project_rows",
+            &[("A", bf16), ("W", eq3), ("Y", bf16)],
+            &[("G", 1), ("K", 2048), ("N", 2048), ("WS", 0)],
+        ),
+        request(
+            "routed_output",
+            &[("A", bf16), ("EDW", eq3), ("SDW", eq4), ("NW", bf16)],
+            &[
+                ("H", 2048), ("SN", 1), ("IN", 0), ("K", 8), ("F", 512), ("S", 512),
+                ("DS", 0), ("DR", 0), ("SDS", 0), ("RHT", 1), ("SRHT", 1),
+            ],
+        ),
+        request(
+            "routed_combine",
+            &[("A", bf16), ("SGW", eq4), ("SUW", eq4), ("SDW", eq4)],
+            &[
+                ("H", 2048), ("SN", 1), ("IN", 0), ("K", 8), ("S", 512),
+                ("SGS", 0), ("SUS", 0), ("SDS", 0), ("SRHT", 1), ("SRHTD", 1),
+            ],
+        ),
+        request(
+            "gated_delta_project",
+            &[("A", bf16), ("NW", bf16), ("QW", eq3), ("GW", eq3), ("AW", bf16), ("BW", bf16)],
+            &[
+                ("H", 2048), ("PT", 1), ("NM", 2048), ("NK", 16), ("NV", 32), ("W", 128),
+                ("QS", 0), ("ZS", 0), ("RHT", 1), ("RHT_MASK", 5),
+            ],
+        ),
+    ];
+
+    let configs = [Configuration::Vulkan(W32_AMD_RDNA3_LLPC)];
+    let results = form_requests_on(
+        &module,
+        &toolchain,
+        &Rdna3CoopMatVerifier,
+        &requests,
+        &configs,
+        &Progress::default(),
+    );
+    let failed: Vec<_> = requests
+        .iter()
+        .zip(results)
+        .filter_map(|(r, res)| res.err().map(|e| format!("{r}: {e:?}")))
+        .collect();
+    assert!(
+        failed.is_empty(),
+        "RDNA3 coopmat Elastic EQ3 LLPC audit failed:\n{}",
+        failed.join("\n")
+    );
+}
+
 /// Regression for Issue #688: every Vulkan kernel executed by Gemma 4 12B
 /// (window + full attention with default affine `k8v4` and dense KV codecs,
 /// `NV = 1` unweighted value norm, `RawKey` `V = 0`, `embedding_rows`,

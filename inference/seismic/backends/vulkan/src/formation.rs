@@ -85,6 +85,24 @@ fn toolchain(error: impl std::fmt::Display) -> NativeCompilationError {
     NativeCompilationError::ToolchainFailure(error.to_string())
 }
 
+/// Map a Vulkan driver error from pipeline or shader creation, recording
+/// logical-device loss and detaching the cached pre-TDR `VkInstance` whenever
+/// the driver returns `VK_ERROR_DEVICE_LOST` so callers see `device.is_lost()`
+/// and classify the failure as `DeviceLost` instead of a toolchain bug
+/// (Issue #901).
+fn pipeline_vk_error(
+    inner: &crate::device::Inner,
+    error: vk::Result,
+    message: String,
+) -> NativeCompilationError {
+    if error == vk::Result::ERROR_DEVICE_LOST {
+        let _ = inner.lose(seismic_compiler::errors::ExecutionError::DeviceLost(
+            message.clone(),
+        ));
+    }
+    toolchain(message)
+}
+
 fn malformed(error: seal::MalformedModule) -> NativeCompilationError {
     NativeCompilationError::MalformedToolchainOutput(error.0)
 }
@@ -2161,7 +2179,13 @@ impl DirectModule {
                         )
                     },
                 )
-                .map_err(|error| toolchain(format!("vkGetPipelineCacheData failed: {error}")))
+                .map_err(|error| {
+                    pipeline_vk_error(
+                        &device.inner,
+                        error,
+                        format!("vkGetPipelineCacheData failed: {error}"),
+                    )
+                })
             },
         )?
         .expect("a creation that may compile never reports that it would have to");
@@ -2227,7 +2251,13 @@ impl DirectModule {
                 None,
             )
         }
-        .map_err(|error| toolchain(format!("vkCreatePipelineCache failed: {error}")))?;
+        .map_err(|error| {
+            pipeline_vk_error(
+                &device.inner,
+                error,
+                format!("vkCreatePipelineCache failed: {error}"),
+            )
+        })?;
         let created = module.create(cache, entries, flags, required_subgroup_size, bind_fma_khr).and_then(|served| {
             served
                 .then(|| after(vulkan, cache))
@@ -2284,10 +2314,11 @@ impl DirectModule {
             device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(words), None)
         }
         .map_err(|error| {
-            toolchain(format!(
-                "vkCreateShaderModule of `{}` failed: {error}",
-                entry.symbol
-            ))
+            pipeline_vk_error(
+                inner,
+                error,
+                format!("vkCreateShaderModule of `{}` failed: {error}", entry.symbol),
+            )
         })?;
         let values = threads.iter().chain(&entry.constants).collect::<Vec<_>>();
         let entries = (0..values.len() as u32)
@@ -2346,10 +2377,14 @@ impl DirectModule {
         match created {
             Ok(pipelines) if pipelines[0] != vk::Pipeline::null() => Ok(Some(pipelines[0])),
             Ok(_) | Err((_, vk::Result::PIPELINE_COMPILE_REQUIRED)) => Ok(None),
-            Err((_, error)) => Err(toolchain(format!(
-                "vkCreateComputePipelines of `{}` failed: {error}",
-                entry.symbol
-            ))),
+            Err((_, error)) => Err(pipeline_vk_error(
+                inner,
+                error,
+                format!(
+                    "vkCreateComputePipelines of `{}` failed: {error}",
+                    entry.symbol
+                ),
+            )),
         }
     }
 
@@ -2391,7 +2426,13 @@ impl DirectModule {
         let Some(executables) = &self.device.inner.executables else {
             return Ok(Vec::new());
         };
-        let failed = |error| toolchain(format!("pipeline executable statistics: {error}"));
+        let failed = |error| {
+            pipeline_vk_error(
+                &self.device.inner,
+                error,
+                format!("pipeline executable statistics: {error}"),
+            )
+        };
         let text = |raw: Result<&std::ffi::CStr, _>| {
             raw.expect("the driver null-terminates a pipeline executable's text").to_string_lossy().into_owned()
         };

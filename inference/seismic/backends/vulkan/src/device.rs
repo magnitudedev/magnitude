@@ -81,6 +81,9 @@ fn memory_call_with_reading<T>(
     fallback: fn(String) -> ExecutionError,
 ) -> Result<T, ExecutionError> {
     result.map_err(|error| {
+        if error == vk::Result::ERROR_DEVICE_LOST {
+            memory.invalidate_instance();
+        }
         tracing::debug!(
             call = what,
             vk_result = ?error,
@@ -1840,7 +1843,11 @@ impl Device {
         let (range, carved) = self
             .inner
             .memory
-            .allocate_for(&self.inner.device, &pool, bytes, alignment, &self.opened.stores, entry)?;
+            .allocate_for(&self.inner.device, &pool, bytes, alignment, &self.opened.stores, entry)
+            .map_err(|error| match error {
+                ExecutionError::DeviceLost(_) => self.inner.lose(error),
+                other => other,
+            })?;
         Ok(Buffer::new(self.inner.clone(), range, Some(carved)))
     }
 
@@ -1866,7 +1873,14 @@ impl Device {
         entry: &Arc<dyn Entry>,
         fill: seismic_memory::SlabFill,
     ) -> Result<Buffer, ExecutionError> {
-        let range = self.inner.memory.block_kinds(&self.inner.device, kinds, bytes, entry)?;
+        let range = self
+            .inner
+            .memory
+            .block_kinds(&self.inner.device, kinds, bytes, entry)
+            .map_err(|error| match error {
+                ExecutionError::DeviceLost(_) => self.inner.lose(error),
+                other => other,
+            })?;
         // Freed by its drop where zeroing fails.
         let buffer = Buffer::new(self.inner.clone(), range, None);
         if fill == seismic_memory::SlabFill::Zeroed {

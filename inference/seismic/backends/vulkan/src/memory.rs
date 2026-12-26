@@ -43,8 +43,20 @@ const MINIMUM_ALIGNMENT: u64 = 256;
 /// guaranteed `maxMemoryAllocationCount` floor (4096) so granule pools pack
 /// slabs into multi-granule blocks instead of creating tens of thousands of
 /// individual `VkDeviceMemory` + `vkMapMemory` + BDA objects that exhaust
-/// WDDM/driver per-process handle limits or Linux `vm.max_map_count`.
+/// driver per-process handle limits or Linux `vm.max_map_count`.
 const TARGET_MEMORY_OBJECTS: u64 = 4096;
+/// Stricter simultaneous `VkDeviceMemory` object budget on Windows WDDM
+/// (`is_wddm == true`), where every `VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT`
+/// block is registered in `dxgmms2.sys`'s global per-device residency list and
+/// validated/paged on queue submissions. Keeping WDDM granule pools packed to
+/// ~200–512 blocks avoids 1,900+ object WDDM residency/paging storms,
+/// premature `VK_ERROR_OUT_OF_DEVICE_MEMORY`, `LiveKernelEvent 141` TDR
+/// timeouts, and `dxgmms2.sys` `0xD1` crashes on Windows AMD APUs (Issue #901).
+const WDDM_TARGET_MEMORY_OBJECTS: u64 = 512;
+/// Minimum soft cap for Windows WDDM `least_object` scaling on small GPUs so
+/// `device_heaps / (WDDM_TARGET_MEMORY_OBJECTS / 2)` never collapses below
+/// 16 MiB while keeping tight 8 GiB discrete VRAM pools bounded at 32 MiB.
+const WDDM_TARGET_LEAST_FLOOR: u64 = 16 << 20;
 
 /// The stores of the embedder's ledger a device's memory lies in, which it
 /// is opened with: each memory type's (kind's), and host RAM's, which
@@ -720,15 +732,26 @@ fn heap_bytes(layout: &crate::MemoryLayout) -> Result<u64, String> {
         .ok_or_else(|| "the device's heaps' bytes overflow".to_owned())
 }
 
+/// The bytes of `layout`'s usable `device_heaps` together, used to bound
+/// Windows WDDM's soft packing cap without inflating small discrete VRAM
+/// pools from a large host shared heap.
+fn device_heap_bytes(layout: &crate::MemoryLayout, device_heaps: &[u32]) -> u64 {
+    device_heaps
+        .iter()
+        .copied()
+        .filter(|&heap| layout.heap_usable(heap as usize))
+        .fold(0u64, |sum, heap| sum.saturating_add(layout.heaps[heap as usize].bytes))
+}
+
 /// The least bytes of each memory object of the device `info` describes:
 /// at least its heaps over `maxMemoryAllocationCount` (so the hardware/API
 /// limit is respected by construction) and at least its heaps over
-/// [`TARGET_MEMORY_OBJECTS`] capped by [`FIRST_BLOCK_BYTES`] and the device's
-/// block cap (so drivers advertising `u32::MAX` such as AMDVLK, RADV, and ANV
-/// still pack granule pools into multi-granule blocks rather than creating
-/// tens of thousands of individual `VkDeviceMemory` objects). What discovery
-/// reports (`seismic_topology::VulkanReport::least_object`) and the device's
-/// blocks are at least.
+/// [`TARGET_MEMORY_OBJECTS`] (or [`WDDM_TARGET_MEMORY_OBJECTS`] on Windows
+/// WDDM, Issue #901) capped by [`FIRST_BLOCK_BYTES`] and the device's block
+/// cap so granule pools pack slabs into multi-granule blocks rather than
+/// creating thousands of individual `VkDeviceMemory` BDA objects. What
+/// discovery reports (`seismic_topology::VulkanReport::least_object`) and the
+/// device's blocks are at least.
 pub(crate) fn least_object(info: &crate::DeviceInfo) -> Result<u64, String> {
     let object_limit = info.limits.max_memory_allocations;
     if object_limit == 0 {
@@ -736,17 +759,41 @@ pub(crate) fn least_object(info: &crate::DeviceInfo) -> Result<u64, String> {
     }
     let heaps = heap_bytes(&info.memory)?;
     let block_cap = info.limits.max_allocation_bytes.min(BLOCK_CAP_BYTES);
-    Ok(least_object_bytes(heaps, object_limit, block_cap))
+    let is_wddm = info.device_type != crate::DeviceType::Cpu && info.luid.is_some();
+    let device_bytes = device_heap_bytes(&info.memory, &info.allocation.device_heaps);
+    Ok(least_object_bytes(heaps, object_limit, block_cap, is_wddm, device_bytes))
 }
 
 /// Pure calculation for [`least_object`]: respects both the device's declared
-/// `object_limit` (`heaps / object_limit`) and the practical
-/// [`TARGET_MEMORY_OBJECTS`] budget (`(heaps / 4096).min(64 MiB).min(block_cap)`).
-fn least_object_bytes(heaps: u64, object_limit: u64, block_cap: u64) -> u64 {
+/// `object_limit` (`heaps / object_limit`) and the practical simultaneous
+/// object budget (`(heaps / 4096).min(64 MiB)` off WDDM, or
+/// `(heaps / 512).min(wddm_cap)` on Windows WDDM where `wddm_cap` tracks
+/// `device_heaps_bytes / 256` clamped to `[16 MiB, 64 MiB]`), bounded by
+/// `block_cap`.
+fn least_object_bytes(
+    heaps: u64,
+    object_limit: u64,
+    block_cap: u64,
+    is_wddm: bool,
+    device_heaps_bytes: u64,
+) -> u64 {
     let hard_least = heaps.div_ceil(object_limit);
+    let (target_objects, soft_cap) = if is_wddm {
+        let cap = if device_heaps_bytes > 0 {
+            device_heaps_bytes
+                .div_ceil(WDDM_TARGET_MEMORY_OBJECTS / 2)
+                .max(WDDM_TARGET_LEAST_FLOOR)
+                .min(FIRST_BLOCK_BYTES)
+        } else {
+            FIRST_BLOCK_BYTES
+        };
+        (WDDM_TARGET_MEMORY_OBJECTS, cap)
+    } else {
+        (TARGET_MEMORY_OBJECTS, FIRST_BLOCK_BYTES)
+    };
     let target_least = heaps
-        .div_ceil(TARGET_MEMORY_OBJECTS)
-        .min(FIRST_BLOCK_BYTES)
+        .div_ceil(target_objects)
+        .min(soft_cap)
         .min(block_cap);
     hard_least.max(target_least)
 }
@@ -968,6 +1015,13 @@ impl Memory {
         self.object_limit
     }
 
+    /// Detach the cached `VkInstance` if a Vulkan memory call observed
+    /// `VK_ERROR_DEVICE_LOST` so subsequent opens never reuse a pre-TDR
+    /// poisoned instance.
+    pub(crate) fn invalidate_instance(&self) {
+        crate::instance::invalidate(&self.instance);
+    }
+
     /// Reconcile the driver's memory ([`DriverMemory`]): read the blocks and
     /// the heaps' usage with no block in transition ([`Self::unheld`]), and
     /// settle its charge on `driver` to the driver's part of the usage
@@ -1029,6 +1083,7 @@ impl Memory {
             &snap.heap_held,
             submit_reserve,
             self.is_unified_multi_heap(),
+            self.is_wddm,
             self.device_local_bytes(),
             self.least_object,
             snap.drm_pool,
@@ -1647,6 +1702,7 @@ impl Memory {
         };
         let (room, _) = unified_non_device_local_room(
             self.is_unified_multi_heap(),
+            self.is_wddm,
             self.layout.heaps[heap_index].bytes,
             budgets[heap_index],
             heap_held[heap_index],
@@ -2518,8 +2574,13 @@ fn driver_settle_inputs(
 ///   (`max(heap_budget / 32, base)` clamped to `[64 MiB, 512 MiB]`, `<= heap_budget / 4`),
 ///   preventing small-carveout APUs from collapsing their GTT submit reserve
 ///   to ~22 MiB and starving Linux `amdgpu` TTM / display compositors (#612).
+/// - Windows WDDM multi-heap unified APUs (`is_wddm && unified_multi_heap`):
+///   also floors at `wddm_non_local_reserve(effective_budget).min(effective_budget / 4)`
+///   so Windows Shared GPU Memory preserves the same WDDM VidMm paging and
+///   submission margin as discrete WDDM shared apertures (Issue #901).
 fn unified_non_device_local_submit_reserve(
     unified_multi_heap: bool,
+    is_wddm: bool,
     heap_size: u64,
     reported_budget: u64,
     device_local_bytes: u64,
@@ -2534,11 +2595,17 @@ fn unified_non_device_local_submit_reserve(
     } else {
         heap_size
     };
-    base_submit_reserve.max(seismic_topology::unified_multi_heap_device_local_reserve(
+    let mut reserve = base_submit_reserve.max(seismic_topology::unified_multi_heap_device_local_reserve(
         effective_budget,
         device_local_bytes,
         least_object,
-    ))
+    ));
+    if is_wddm {
+        let wddm_reserve = seismic_topology::wddm_non_local_reserve(effective_budget)
+            .min(effective_budget / 4);
+        reserve = reserve.max(wddm_reserve);
+    }
+    reserve
 }
 
 /// Live headroom on a Linux `amdgpu` APU's non-device-local (`HOST_CACHED` /
@@ -2554,6 +2621,7 @@ fn drm_non_device_local_room(
 ) -> NonDeviceLocalRoom {
     let gtt_reserve = unified_non_device_local_submit_reserve(
         true,
+        false,
         drm.gtt_total,
         drm.gtt_total,
         device_local_bytes,
@@ -2584,6 +2652,7 @@ fn drm_non_device_local_room(
 #[allow(clippy::too_many_arguments)]
 fn unified_non_device_local_room(
     unified_multi_heap: bool,
+    is_wddm: bool,
     heap_size: u64,
     reported: crate::HeapBudget,
     tracked: u64,
@@ -2609,6 +2678,7 @@ fn unified_non_device_local_room(
     }
     let submit_reserve = unified_non_device_local_submit_reserve(
         unified_multi_heap,
+        is_wddm,
         heap_size,
         reported.budget,
         device_local_bytes,
@@ -2832,6 +2902,7 @@ fn reconcile_heaps_headroom(
     heap_held: &[u64],
     submit_reserve: u64,
     unified_multi_heap: bool,
+    is_wddm: bool,
     device_local_bytes: u64,
     least_object: u64,
     drm_pool: Option<DrmPoolSample>,
@@ -2881,6 +2952,7 @@ fn reconcile_heaps_headroom(
         }
         let (room, backed_by_sibling_dl) = unified_non_device_local_room(
             unified_multi_heap,
+            is_wddm,
             heaps[idx].bytes,
             budgets[idx],
             heap_held[idx],
@@ -3924,7 +3996,13 @@ mod tests {
         // on AMDVLK advertising maxMemoryAllocationCount = u32::MAX.
         // Previously collapsed to 13 bytes -> 24,576 individual VkDeviceMemory objects.
         let radeon_780m_heaps = 52 * GB;
-        let least = least_object_bytes(radeon_780m_heaps, u64::from(u32::MAX), BLOCK_CAP_BYTES);
+        let least = least_object_bytes(
+            radeon_780m_heaps,
+            u64::from(u32::MAX),
+            BLOCK_CAP_BYTES,
+            false,
+            radeon_780m_heaps,
+        );
         assert_eq!(least, radeon_780m_heaps.div_ceil(TARGET_MEMORY_OBJECTS));
         assert!(least > 12 * MIB && least < 14 * MIB, "least={least}");
 
@@ -3948,35 +4026,80 @@ mod tests {
         // NVIDIA (maxMemoryAllocationCount = 4096) keeps exact heaps / 4096,
         // including on >256 GiB hosts where hard_least > FIRST_BLOCK_BYTES.
         assert_eq!(
-            least_object_bytes(118 * GIB, 4096, BLOCK_CAP_BYTES),
+            least_object_bytes(118 * GIB, 4096, BLOCK_CAP_BYTES, false, 118 * GIB),
             (118 * GIB).div_ceil(4096)
         );
         assert_eq!(
-            least_object_bytes(512 * GIB, 4096, BLOCK_CAP_BYTES),
+            least_object_bytes(512 * GIB, 4096, BLOCK_CAP_BYTES, false, 512 * GIB),
             128 * MIB
         );
 
         // Huge host (1 TiB heaps) with u32::MAX caps target_least at FIRST_BLOCK_BYTES (64 MiB)
         // so device open never fails `least_object > block_cap` or bloats absent/tables.
         assert_eq!(
-            least_object_bytes(1024 * GIB, u64::from(u32::MAX), BLOCK_CAP_BYTES),
+            least_object_bytes(1024 * GIB, u64::from(u32::MAX), BLOCK_CAP_BYTES, false, 1024 * GIB),
             FIRST_BLOCK_BYTES
         );
 
         // Small max_allocation_bytes caps target_least at block_cap.
         assert_eq!(
-            least_object_bytes(512 * GIB, u64::from(u32::MAX), 32 * MIB),
+            least_object_bytes(512 * GIB, u64::from(u32::MAX), 32 * MIB, false, 512 * GIB),
             32 * MIB
         );
 
-        // Small GPU (8 GiB heaps, u32::MAX) scales cleanly to 2 MiB.
+        // Small GPU (8 GiB heaps, u32::MAX) scales cleanly to 2 MiB off WDDM.
         assert_eq!(
-            least_object_bytes(8 * GIB, u64::from(u32::MAX), BLOCK_CAP_BYTES),
+            least_object_bytes(8 * GIB, u64::from(u32::MAX), BLOCK_CAP_BYTES, false, 8 * GIB),
             2 * MIB
         );
 
         // Genuinely tiny hardware object_limit still exceeds block_cap so Memory::new rejects it.
-        assert!(least_object_bytes(256 * GIB, 100, BLOCK_CAP_BYTES) > BLOCK_CAP_BYTES);
+        assert!(least_object_bytes(256 * GIB, 100, BLOCK_CAP_BYTES, false, 256 * GIB) > BLOCK_CAP_BYTES);
+
+        // Issue #901: Windows WDDM Radeon 860M (32 GB RAM, ~20 GiB usable heaps)
+        // loading Qwen4-35B-A3B EQ3 (1,294,336-byte expert granule, 40 layers x 191 slots
+        // = 7,640 granules): previously heaps / 4096 = ~5 MiB (4 granules/block) spawned
+        // ~1,910 separate BDA VkDeviceMemory objects in dxgmms2.sys's global residency list.
+        // With WDDM_TARGET_MEMORY_OBJECTS = 512, least_object = 40 MiB packs 33 granules
+        // per block -> ~232 objects (>8x fewer WDDM BDA allocations).
+        let radeon_860m_heaps = 20 * GIB;
+        let wddm_least = least_object_bytes(
+            radeon_860m_heaps,
+            u64::from(u32::MAX),
+            BLOCK_CAP_BYTES,
+            true,
+            radeon_860m_heaps,
+        );
+        assert_eq!(wddm_least, 40 * MIB);
+        let eq3_granule = 1_294_336u64;
+        let eq3_block = seismic_memory::pool::block_bytes(seismic_memory::pool::BlockSizing {
+            granule: eq3_granule,
+            allocations: seismic_topology::NativeAllocations {
+                least: wddm_least,
+                granularity: 1,
+                max_allocation: u64::MAX,
+            },
+        })
+        .unwrap();
+        let eq3_blocks = (191u64 * 40).div_ceil(eq3_block.granules(eq3_granule));
+        assert!(
+            eq3_blocks < 300,
+            "Windows WDDM 860M Qwen4 EQ3 bank must pack under 300 VkDeviceMemory objects (got {eq3_blocks})"
+        );
+
+        // Tight 8 GiB discrete WDDM GPU on a 64 GB RAM host (8 GiB device_heaps + 32 GiB
+        // shared = 40 GiB total heaps) caps WDDM soft packing at 8 GiB / 256 = 32 MiB
+        // so small discrete VRAM absent/tail overhead stays bounded.
+        assert_eq!(
+            least_object_bytes(40 * GIB, u64::from(u32::MAX), BLOCK_CAP_BYTES, true, 8 * GIB),
+            32 * MIB
+        );
+
+        // 128 GiB WDDM Strix Halo caps at FIRST_BLOCK_BYTES (64 MiB).
+        assert_eq!(
+            least_object_bytes(112 * GIB, u64::from(u32::MAX), BLOCK_CAP_BYTES, true, 112 * GIB),
+            FIRST_BLOCK_BYTES
+        );
     }
 
     #[test]
@@ -4515,13 +4638,14 @@ mod tests {
         assert_eq!(submit_reserve, 256 * MIB);
         let h0_reserve = unified_non_device_local_submit_reserve(
             true,
+            true,
             heap0_size,
             heap0_budget,
             heap1_size,
             least_object,
             submit_reserve,
         );
-        assert_eq!(h0_reserve, 512 * MIB);
+        assert_eq!(h0_reserve, 1024 * MIB);
         let dl_reserve_full = seismic_topology::unified_multi_heap_device_local_reserve(
             heap1_budget,
             heap1_size,
@@ -4559,6 +4683,7 @@ mod tests {
             &[heap0_usage, heap1_usage],
             submit_reserve,
             true,
+            true,
             heap1_size,
             least_object,
             None,
@@ -4588,6 +4713,7 @@ mod tests {
             ],
             &[heap0_ten_free, heap1_at_ceiling],
             submit_reserve,
+            true,
             true,
             heap1_size,
             least_object,
@@ -4622,6 +4748,7 @@ mod tests {
                 heap1_budget - dl_reserve_full - sliver,
             ],
             submit_reserve,
+            true,
             true,
             heap1_size,
             least_object,
@@ -4706,6 +4833,7 @@ mod tests {
             &held,
             submit_reserve,
             true,
+            false,
             heap1_size,
             least_object,
             None,
@@ -4730,6 +4858,7 @@ mod tests {
         );
         let h0_reserve = unified_non_device_local_submit_reserve(
             true,
+            false,
             heap0_size,
             heap0_size,
             heap1_size,
@@ -4769,6 +4898,7 @@ mod tests {
             &[h0_used, packed_99_88],
             submit_reserve,
             true,
+            false,
             heap1_size,
             least_object,
             None,
@@ -4807,6 +4937,7 @@ mod tests {
             &[h0_used, h1_used],
             submit_reserve,
             true,
+            false,
             heap1_size,
             least_object,
             None,
@@ -4870,6 +5001,7 @@ mod tests {
             &held,
             base_submit,
             true,
+            false,
             drm_cap,
             least_object,
             Some(drm_sample),
@@ -4917,6 +5049,7 @@ mod tests {
         assert_eq!(tiny_base_submit, 34 * MIB, "legacy formula collapses to 34 MiB on 512 MiB VRAM");
         let gtt_reserve = unified_non_device_local_submit_reserve(
             true,
+            false,
             gtt_size,
             gtt_size,
             small_vram,
@@ -4933,6 +5066,7 @@ mod tests {
         assert_eq!(
             unified_non_device_local_submit_reserve(
                 false,
+                false,
                 gtt_size,
                 gtt_size,
                 small_vram,
@@ -4940,6 +5074,27 @@ mod tests {
                 tiny_base_submit,
             ),
             tiny_base_submit
+        );
+        // Issue #901: Windows WDDM unified APU (`is_wddm = true`) keeps full
+        // `wddm_non_local_reserve` (budget / 16 clamped to [256 MiB, 1024 MiB],
+        // bounded by budget / 4) on shared heap 0 instead of Linux's budget / 32.
+        let win_860m_h0_budget: u64 = 5_467_789_824;
+        let win_860m_reserve = unified_non_device_local_submit_reserve(
+            true,
+            true,
+            16 * GIB,
+            win_860m_h0_budget,
+            4 * GIB,
+            40 * MIB,
+            seismic_topology::vulkan_non_device_local_submit_reserve(4 * GIB, 40 * MIB),
+        );
+        assert_eq!(
+            win_860m_reserve,
+            seismic_topology::wddm_non_local_reserve(win_860m_h0_budget)
+        );
+        assert!(
+            win_860m_reserve >= 325 * MIB,
+            "Windows WDDM 860M shared heap 0 must reserve full wddm_non_local_reserve (~326 MiB), got {win_860m_reserve}"
         );
     }
 
@@ -5080,6 +5235,7 @@ mod tests {
         };
         let (h0_room, backed_by_dl) = unified_non_device_local_room(
             true,
+            false,
             heap0_size,
             budgets[0],
             heap0_tracked,
@@ -5106,6 +5262,7 @@ mod tests {
             &held,
             base_submit,
             true,
+            false,
             heap1_size,
             least_object,
             Some(drm),
@@ -5136,6 +5293,7 @@ mod tests {
         };
         let (tight_h0, _) = unified_non_device_local_room(
             true,
+            false,
             heap0_size,
             budgets[0],
             heap0_tracked,
@@ -5162,6 +5320,7 @@ mod tests {
         assert!(dl_avail > 19 * GIB);
         let (fb_h0, fb_backed_by_dl) = unified_non_device_local_room(
             true,
+            false,
             heap0_size,
             budgets[0],
             heap0_tracked,
@@ -5184,6 +5343,7 @@ mod tests {
             &held,
             base_submit,
             true,
+            false,
             heap1_size,
             least_object,
             None,
@@ -5202,6 +5362,7 @@ mod tests {
         // When sibling heap[1] IS exhausted (dl_avail == 0), fallback refuses heap[0] too.
         let (empty_fb, empty_backed) = unified_non_device_local_room(
             true,
+            false,
             heap0_size,
             budgets[0],
             heap0_tracked,
@@ -5270,6 +5431,7 @@ mod tests {
             &held,
             base_submit,
             true,
+            false,
             heap1_size,
             least_object,
             Some(drm_idle),
