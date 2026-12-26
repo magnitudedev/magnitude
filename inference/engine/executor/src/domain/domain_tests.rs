@@ -7125,3 +7125,69 @@ fn discrete_streamed_draft_embedding_component_idles_into_cache_without_shortfal
     drop(domain);
     let _ = std::fs::remove_dir_all(&directory);
 }
+
+#[test]
+fn grant_state_growth_shortfall_reports_request_state_for_peer_preemption() {
+    use crate::memory::ledger::Relief;
+
+    let mut definition = super::fixtures::tiny_definition();
+    definition.decoder.context_limit = 1024;
+    let (mut domain, mut bindings) = super::fixtures::fixture_with_state_block_granules(
+        definition,
+        super::fixtures::limits(256, 2, false),
+        crate::platform::DeviceRequest::Backend(seismic::BackendName::Cpu),
+        4,
+    );
+    let history = domain.target_store.sole_history_domain().unwrap();
+    let slab_rows = domain.target_store.committed_rows(history).max(1);
+    let slabs_per_block =
+        (domain.state_pool().block_bytes() / domain.state_pool().granule().max(1)).max(1) as usize;
+
+    let req1 = RequestId(961);
+    let req2 = RequestId(962);
+    open(&mut domain, &mut bindings, req1);
+    open(&mut domain, &mut bindings, req2);
+
+    // Drain every cache entry and set live physical free bytes to 0 so the next
+    // state block growth in `grant_state_growth` refuses with `Short`.
+    let ledger = domain.resources.ledgers().device().clone();
+    ledger.reclaim_kinds(
+        u64::MAX,
+        crate::memory::ledger::ReliefBoundary::Idle,
+        |_| true,
+    );
+    let est = ledger.estimate();
+    let total = est.budget().max(est.allocated());
+    let at = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    ledger.read(
+        ledger.sampled(at),
+        crate::memory::supply::Reading::device(total, 0, NO_LAG),
+    );
+    assert_eq!(ledger.estimate().free(), 0);
+
+    // Request growth past block 0 (`(slabs_per_block + 2) * slab_rows`) forces a new block.
+    let demand = vec![RowDemand {
+        domain: history,
+        rows: (slabs_per_block + 2) * slab_rows,
+    }];
+    let err = domain
+        .grant_state_growth(&mut bindings, false, &demand, &[], 0)
+        .expect_err("zero physical free room must refuse state block growth");
+    let DomainError::Capacity(capacity) = err else {
+        panic!("expected DomainError::Capacity, got {err:?}");
+    };
+    assert_eq!(
+        capacity.resource,
+        ResourceKind::RequestState,
+        "grant_state_growth must report ResourceKind::RequestState so scheduler withdraws/preempts round peers (got {capacity:?})"
+    );
+    let evictable = std::collections::BTreeSet::from([req2]);
+    let plan = domain
+        .plan_relief(capacity.resource, 1, Relief::CacheAndRequests(&evictable))
+        .expect("RequestState relief must plan preemption of concurrent peer req2");
+    assert!(
+        plan.preempt().contains(&req2),
+        "expected relief plan to preempt req2, got {:?}",
+        plan.preempt()
+    );
+}

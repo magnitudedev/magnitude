@@ -1021,7 +1021,11 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     if choice == GrowthChoice::Preferred {
                         break;
                     }
-                    return Err(DomainError::short(short, self.resources.ledgers()));
+                    // State growth draws on request-slot/request-state room (`Frees::RequestState`),
+                    // so capacity refusals must report `ResourceKind::RequestState` so the scheduler
+                    // withdraws and preempts competing round members instead of deadlocking on
+                    // `WaitsOn::Memory` under tight VRAM (e.g. sharded hybrid VLM concurrent bursts).
+                    return Err(DomainError::request_short(short));
                 }
                 let (after_h, after_r) =
                     store_growth_alloc_bytes(bindings.store(head), granularity, demands, queued, banks, choice)?;
@@ -1045,7 +1049,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                             self.state_slabs
                                 .reserve(&keeping.claims(), ledger, history_alloc, recurrent_alloc)
                         })
-                        .map_err(|short| DomainError::short(short, self.resources.ledgers()))?;
+                        .map_err(DomainError::request_short)?;
                 }
             }
             let store = bindings.store(head);
@@ -1063,7 +1067,15 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 {
                     continue;
                 }
-                Err(error) => return Err(error.into()),
+                Err(error) => {
+                    let mut domain_error = DomainError::from(error);
+                    if let DomainError::Capacity(ref mut capacity) = domain_error {
+                        if capacity.resource == ResourceKind::DeviceMemory {
+                            capacity.resource = ResourceKind::RequestState;
+                        }
+                    }
+                    return Err(domain_error);
+                }
             }
         }
         unreachable!("minimum state growth either succeeds or returns a deficit")
