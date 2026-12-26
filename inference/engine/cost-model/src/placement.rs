@@ -3930,6 +3930,31 @@ fn rebalance_unit_counts_for_vram(
     shifted
 }
 
+/// Rebalance indivisible units first against reserve-buffered budgets
+/// (`buffered_vram`) so discrete driver safety reserves are preserved whenever
+/// aggregate headroom allows. If any rank still exceeds its raw
+/// `vram_avail[r]` (for example under asymmetric per-GPU reserves when total
+/// usage fits in raw VRAM but exceeds `sum(buffered_vram)`), fall back to
+/// rebalancing against raw `vram_avail` so a valid resident placement is not
+/// falsely rejected.
+fn rebalance_unit_counts_with_reserve_fallback(
+    counts: &mut [u64],
+    unit_bytes: u64,
+    fixed_bytes: &[u64],
+    buffered_vram: &[u64],
+    vram_avail: &[u64],
+) -> bool {
+    let before = counts.to_vec();
+    let _ = rebalance_unit_counts_for_vram(counts, unit_bytes, fixed_bytes, buffered_vram);
+    let any_raw_overflow = (0..counts.len()).any(|r| {
+        fixed_bytes[r].saturating_add(counts[r].saturating_mul(unit_bytes)) > vram_avail[r]
+    });
+    if any_raw_overflow && buffered_vram != vram_avail {
+        let _ = rebalance_unit_counts_for_vram(counts, unit_bytes, fixed_bytes, vram_avail);
+    }
+    counts != before.as_slice()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn evaluate_candidate_with_modes(
     input: &PlacementInput,
@@ -4358,7 +4383,13 @@ fn evaluate_candidate_with_modes(
                     })
                     .collect();
                 let mut counts: Vec<u64> = ranges.iter().map(|r| r.len()).collect();
-                if rebalance_unit_counts_for_vram(&mut counts, expert_unit, &fixed, &buffered_vram) {
+                if rebalance_unit_counts_with_reserve_fallback(
+                    &mut counts,
+                    expert_unit,
+                    &fixed,
+                    &buffered_vram,
+                    &vram_avail,
+                ) {
                     *ranges = counts_to_ranges(&counts);
                     true
                 } else {
@@ -4393,7 +4424,13 @@ fn evaluate_candidate_with_modes(
                     .collect();
                 let mut blocks: Vec<u64> =
                     static_ffn_ranges.iter().map(|r| r.len() / k_align).collect();
-                if rebalance_unit_counts_for_vram(&mut blocks, block_bytes, &fixed, &buffered_vram) {
+                if rebalance_unit_counts_with_reserve_fallback(
+                    &mut blocks,
+                    block_bytes,
+                    &fixed,
+                    &buffered_vram,
+                    &vram_avail,
+                ) {
                     let col_counts: Vec<u64> = blocks.iter().map(|&b| b * k_align).collect();
                     static_ffn_ranges = counts_to_ranges(&col_counts);
                     static_ffn_cuts = static_ffn_ranges[..p - 1].iter().map(|r| r.end).collect();
@@ -4450,8 +4487,13 @@ fn evaluate_candidate_with_modes(
                         })
                         .collect();
                     let mut blocks: Vec<u64> = ranges.iter().map(|r| r.len() / k_align).collect();
-                    if rebalance_unit_counts_for_vram(&mut blocks, block_bytes, &fixed, &buffered_vram)
-                    {
+                    if rebalance_unit_counts_with_reserve_fallback(
+                        &mut blocks,
+                        block_bytes,
+                        &fixed,
+                        &buffered_vram,
+                        &vram_avail,
+                    ) {
                         let col_counts: Vec<u64> = blocks.iter().map(|&b| b * k_align).collect();
                         *ranges = counts_to_ranges(&col_counts);
                         true
@@ -9786,5 +9828,55 @@ mod tests {
             "#903 (64K + drafter=none): 12 GB 4070 SUPER must keep >= 384 MiB CUDA safety reserve (got {} MiB)",
             r1_4070_spare_plain / MIB
         );
+    }
+
+    /// Tight resident fit with asymmetric per-GPU safety reserves (8 GiB GPU with
+    /// 256 MiB reserve + 24 GiB GPU with 1024 MiB reserve): total mandatory usage
+    /// fits cleanly inside raw `vram_avail` (32 GiB) but exceeds `sum(buffered_vram)`
+    /// (30.75 GiB). Equalizing deficits against `buffered_vram` alone leaves the
+    /// smaller-reserve 8 GiB GPU overflowing raw `vram_avail[0]` while the 24 GiB
+    /// GPU still has raw spare; Stage-2 must fall back to raw `vram_avail` so the
+    /// valid resident plan is NOT falsely rejected.
+    #[test]
+    fn stage2_rebalance_falls_back_to_raw_vram_under_asymmetric_reserves_tight_fit() {
+        const MIB: u64 = 1024 * 1024;
+        let gpu_8g = DeviceCapability::measured(448e9, 25e12, 8_192 * MIB, 10e-6)
+            .with_rank0_vram_available(8_192 * MIB)
+            .with_elastic_bank_reserve(256 * MIB);
+        let gpu_24g = DeviceCapability::measured(448e9, 25e12, 24_576 * MIB, 10e-6)
+            .with_rank0_vram_available(24_576 * MIB)
+            .with_elastic_bank_reserve(1_024 * MIB);
+
+        let mut model = ModelGeometry::dense(2048, 0, 2, 16, 40, 64_000, 0.5625, 256);
+        model.head_dim = Some(128);
+        model.moe_shared_intermediate = 512;
+        let mut moe = MoeGeometry::resident(256, 8, 2048, 512, 0.5625);
+        // 40 layers * 256 experts * 3_150_000 B ~= 30.04 GiB routed experts.
+        // Plus replicated/shared/attn/KV ~= 31.3 GiB total (fits 32 GiB raw, > 30.75 GiB buffered).
+        moe.expert_bytes = 3_150_000;
+        moe.allow_streamed_experts = false;
+        model.moe = Some(moe);
+
+        let plan = solve_placement(&PlacementInput::two_device(
+            [gpu_8g, gpu_24g],
+            host_staged_link(),
+            model,
+            512 * MIB,
+            WorkloadPrior::interactive(512),
+        ))
+        .expect("tight resident fit under asymmetric reserves must fall back to raw vram_avail instead of rejecting");
+
+        assert_eq!(plan.active_devices.len(), 2);
+        assert!(!plan.streamed_experts);
+        for (rank, &dev) in plan.active_devices.iter().enumerate() {
+            let cap = if dev == 0 { 8_192 * MIB } else { 24_576 * MIB };
+            let used = plan.device_weight_bytes[rank] + plan.device_kv_bytes[rank];
+            assert!(
+                used <= cap,
+                "rank {rank} (dev {dev}) must fit raw vram_avail: used={} MiB, cap={} MiB",
+                used / MIB,
+                cap / MIB
+            );
+        }
     }
 }
