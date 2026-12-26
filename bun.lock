@@ -515,6 +515,7 @@
   "patchedDependencies": {
     "@betteroffice/docx@0.5.1": "patches/@betteroffice%2Fdocx@0.5.1.patch",
     "@effect-atom/atom@0.5.3": "patches/@effect-atom%2Fatom@0.5.3.patch",
+    "@effect/platform-node-shared@0.60.0": "patches/@effect%2Fplatform-node-shared@0.60.0.patch",
     "@betteroffice/pptx@0.5.1": "patches/@betteroffice%2Fpptx@0.5.1.patch",
     "@betteroffice/xlsx@0.5.1": "patches/@betteroffice%2Fxlsx@0.5.1.patch",
     "@changesets/assemble-release-plan@6.0.10": "patches/@changesets%2Fassemble-release-plan@6.0.10.patch",
