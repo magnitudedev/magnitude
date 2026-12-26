@@ -1,5 +1,23 @@
 # @magnitudedev/cli
 
+## 0.3.54
+
+### Patch Changes
+
+- [#880](https://github.com/magnitudedev/magnitude/pull/880) [`d53afac`](https://github.com/magnitudedev/magnitude/commit/d53afacc4f5524b947470070d9aef066bb648d96) Thanks [@hexwander](https://github.com/hexwander)! - Detect managed Pi installations in Connections when Pi is missing from PATH.
+
+- [#845](https://github.com/magnitudedev/magnitude/pull/845) [`925eff1`](https://github.com/magnitudedev/magnitude/commit/925eff1aacc8fccba6ba483bba42bdb707b74b58) Thanks [@devesh1011](https://github.com/devesh1011)! - Keep ignored files and hidden folders out of the agent's glob and grep results when the pattern is a wildcard such as `**/*` ([#844](https://github.com/magnitudedev/magnitude/issues/844))
+
+- [`9cba165`](https://github.com/magnitudedev/magnitude/commit/9cba1652cd8ab25dd9922fbf3600fb8710663d8e) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - - Resolve shared-shard Hugging Face repositories (such as `magnitudedev/Qwen4-35B-A3B-Magnitude`) in Explore search and direct URL paste, keep `qwen4` search focused on Qwen4 instead of `4B` models, keep fitting catalog models visible in search when disk space is low, and surface disk-space shortfall notes below Magnitude Picks.
+
+  - Fix Windows AMD RDNA1 Vulkan `sampling distribution is nonfinite` errors on short prefills (`M=2..16`) and concurrent requests by replacing `routed_output`'s in-launch arrival join with the vectorized combine dispatch ([#716](https://github.com/magnitudedev/magnitude/issues/716), [#863](https://github.com/magnitudedev/magnitude/issues/863), [#864](https://github.com/magnitudedev/magnitude/issues/864)).
+  - Add Linux AMD APU DRM sysfs VRAM/GTT pool accounting and Linux 7.x `GPUReclaim` clean-cache credit to prevent memory refusals and `amdgpu_vm_validate` crashes ([#893](https://github.com/magnitudedev/magnitude/issues/893), [#865](https://github.com/magnitudedev/magnitude/issues/865)).
+  - Load Windows system GPU libraries (`vulkan-1.dll`, `nvcuda.dll`, `nvml.dll`) strictly from `System32` and harden default DLL search directories to prevent `0xC0000005` crashes from foreign DLLs on `PATH` ([#862](https://github.com/magnitudedev/magnitude/issues/862)).
+  - Rebalance multi-GPU VRAM headroom, asymmetric Rank-0 promotion, and host-tier reclaim across heterogeneous and asymmetric multi-GPU setups ([#854](https://github.com/magnitudedev/magnitude/issues/854), [#868](https://github.com/magnitudedev/magnitude/issues/868), [#877](https://github.com/magnitudedev/magnitude/issues/877)).
+  - Bound tool-schema grammar scratch memory and JSON-schema intersection budgets to prevent runaway auxiliary-process OOM on tool-enabled requests ([#892](https://github.com/magnitudedev/magnitude/issues/892)).
+
+- [#884](https://github.com/magnitudedev/magnitude/pull/884) [`5048a38`](https://github.com/magnitudedev/magnitude/commit/5048a3875414ae62fc23342bc6fa923921dd1bcd) Thanks [@AdzerKI](https://github.com/AdzerKI)! - Tune the prefill kernels of the launch size a model actually loads with, so an expert-streaming model no longer runs them on defaults after every start.
+
 ## 0.3.53
 
 ### Patch Changes
