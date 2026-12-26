@@ -4245,6 +4245,28 @@ impl ManagedModelCandidates {
         match &candidate.source {
             CandidateSource::HuggingFace { repository, commit } => {
                 let snapshot = self.snapshot(repository.as_str(), commit).await?;
+                let shards = if shards
+                    .iter()
+                    .all(|path| snapshot.gguf_files.iter().any(|file| file.path == *path))
+                {
+                    shards
+                } else if snapshot.gguf_files.iter().any(|file| file.path == primary)
+                    && (shards.len() == 1
+                        || shards
+                            .iter()
+                            .map(|path| path_string(path))
+                            .collect::<Vec<_>>()
+                            == magnitude_service_models::candidate_files::split_set(&path_string(
+                                &primary,
+                            )))
+                {
+                    // Callers that only knew the primary shard or a stem-guessed `split_set`
+                    // (e.g. a NotInstalled shared-shard model whose later shard lives in `ngram/`)
+                    // delegate to the single shard-resolution authority on the pinned snapshot.
+                    Box::pin(self.models().resolve_snapshot_shards(&snapshot, &primary)).await?
+                } else {
+                    shards
+                };
                 let projector = candidate
                     .projector
                     .as_ref()

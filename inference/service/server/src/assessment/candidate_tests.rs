@@ -8336,3 +8336,59 @@ async fn background_host_assessment_blocked_by_residency_never_deadlocks_interac
     })
     .await;
 }
+
+#[tokio::test]
+async fn candidate_target_resolves_shared_shard_split_when_caller_passes_naive_split_set() {
+    let mut full = llama(7, Encoding::Q8_0);
+    let total = full.tensors.len() as u32;
+    let last = full.tensors.pop().expect("at least one tensor for shard 2");
+    let mut shard1 = full;
+    shard1.set("split.no", Meta::U32(0));
+    shard1.set("split.count", Meta::U32(2));
+    shard1.set("split.tensors.count", Meta::U32(total));
+    let mut shard2 = Gguf::default();
+    shard2.set("split.no", Meta::U32(1));
+    shard2.set("split.count", Meta::U32(2));
+    shard2.set("split.tensors.count", Meta::U32(total));
+    shard2.tensors.push(last);
+
+    let repo = "magnitudedev/Shared-Shard-Test";
+    let rev = commit('d');
+    let extra = BTreeMap::from([(
+        repo.to_owned(),
+        StubRepository {
+            commit: rev.clone(),
+            files: vec![
+                StubFile::new("EQ4/Model-EQ4-00001-of-00002.gguf", &shard1),
+                StubFile::new("ngram/Model-ngram-IQ4_NL.gguf", &shard2),
+            ],
+            card_base_models: Vec::new(),
+        },
+    )]);
+    let fixture = fixture_with(Vec::new(), LocalModelsConfiguration::default(), false, extra).await;
+
+    // A caller that only knew the primary shard or its naive `split_set` guess (e.g. a NotInstalled
+    // shared-shard Added model) must resolve through `resolve_snapshot_shards` instead of failing
+    // with 422 `integrity_failed: preview GGUF EQ4/Model-EQ4-00002-of-00002.gguf does not exist`.
+    let response = fixture
+        .candidates
+        .drafters(DrafterCandidatesRequest::Candidate {
+            candidate: ModelCandidate {
+                source: CandidateSource::HuggingFace {
+                    repository: HuggingFaceRepositoryId::new(repo).unwrap(),
+                    commit: rev,
+                },
+                target: vec![
+                    "EQ4/Model-EQ4-00001-of-00002.gguf".to_owned(),
+                    "EQ4/Model-EQ4-00002-of-00002.gguf".to_owned(),
+                ],
+                projector: None,
+                drafter: None,
+                context: ContextChoice::Auto,
+            },
+            other: None,
+        })
+        .await
+        .expect("shared-shard candidate drafters must resolve real ngram shard");
+    let _ = response;
+}
