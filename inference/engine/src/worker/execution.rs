@@ -36,11 +36,12 @@ use std::time::{Duration, Instant};
 
 /// Upper bound on waiting for an in-flight step to retire during graceful
 /// worker drain (`Event::Close` or memory-pressure unload). Normal decode
-/// steps finish in <50 ms; heavy multi-second prefills cut cleanly at 2 s plus
-/// single-layer Metal exit quiescence (~200 ms) = ~2.2 s total, strictly below
-/// `controller::GRACEFUL_EXIT` (8 s) so the worker announces `Unloaded` cleanly
-/// instead of timing out as `worker_unresponsive` and getting `SIGKILL`ed.
-const DRAIN_TIMEOUT: Duration = Duration::from_millis(2000);
+/// steps finish in <50 ms; slow GPU steps and heavy multi-second prefills cut
+/// cleanly at 2 s plus durable settling and exit quiescence, strictly below
+/// both `controller::INTERRUPTED_ANSWER` (3 s) and `controller::GRACEFUL_EXIT`
+/// (8 s) so the worker announces `Unloaded` cleanly instead of timing out as
+/// `worker_unresponsive` and getting `SIGKILL`ed (Issue #724).
+pub const DRAIN_TIMEOUT: Duration = Duration::from_millis(2000);
 
 /// Flush every durable effect of the load before `WorkerMessage::Unloaded` is
 /// announced: both thread-local executor durability (`magnitude_executor::settle`)

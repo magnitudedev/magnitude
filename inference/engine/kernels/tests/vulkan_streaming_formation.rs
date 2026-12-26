@@ -6613,3 +6613,231 @@ fn vulkan_routed_output_uses_dispatch_barrier_combine_without_arrival_join() {
         .collect();
     assert!(failed.is_empty(), "formation audit failed:\n{}", failed.join("\n"));
 }
+
+/// Issue #724: Mesa ANV (`INTEL_OPEN_SOURCE_MESA`), Mesa RADV, and Qualcomm
+/// Adreno compile Vulkan shaders with `inline_calls = true`. Verify that
+/// `vision_linear`, `vision_norm`, `vision_patch_stem`, `attention_decode_k8v4`,
+/// and `dense_expand` stay compact under `inline_calls = true` (both plain and
+/// cooperative-matrix paths), pass `spirv-val` cleanly across `inline_calls` /
+/// `merge_maximal_reconvergence_returns` modes, and contain zero
+/// `OpFunctionCall` instructions when `inline_calls = true`.
+#[test]
+fn issue_724_inline_calls_spirv_word_budget_and_validation() {
+    use seismic::coverage::{form_requests_on, Configuration, Formation, Forming, Target, Verdict};
+    use std::sync::Mutex;
+
+    let report: Mutex<Vec<(String, String, usize)>> = Mutex::new(Vec::new());
+
+    struct Measure<'a> {
+        report: &'a Mutex<Vec<(String, String, usize)>>,
+    }
+
+    impl Forming for Measure<'_> {
+        fn form(&self, formation: Formation<'_>) -> Verdict {
+            let Target::Vulkan(base) = formation.target else {
+                return Verdict::Failed("expected Vulkan target".into());
+            };
+            let mut mesa_anv = base;
+            mesa_anv.maximal_reconvergence = true;
+            mesa_anv.merge_maximal_reconvergence_returns = false;
+            mesa_anv.inline_calls = true;
+
+            let mut amd_llpc = base;
+            amd_llpc.maximal_reconvergence = true;
+            amd_llpc.merge_maximal_reconvergence_returns = true;
+            amd_llpc.inline_calls = false;
+
+            let mut adreno = base;
+            adreno.maximal_reconvergence = true;
+            adreno.merge_maximal_reconvergence_returns = true;
+            adreno.inline_calls = true;
+
+            const OP_FUNCTION_CALL: u32 = 57;
+            for (label, target) in [
+                ("MESA_ANV_INLINE", mesa_anv),
+                ("AMD_LLPC", amd_llpc),
+                ("ADRENO_MERGED_INLINE", adreno),
+            ] {
+                for entry in &formation.program.entries {
+                    let module = match seismic_vulkan::formation::form(
+                        &formation.program.text,
+                        entry,
+                        target.environment(),
+                    ) {
+                        Ok(module) => module,
+                        Err(error) => {
+                            return Verdict::Failed(format!("[{label}] {}: {error}", entry.symbol));
+                        }
+                    };
+                    if let Err(error) = seismic_vulkan::formation::validate(&module) {
+                        return Verdict::Failed(format!(
+                            "[{label}] {} failed spirv-val: {error}",
+                            entry.symbol
+                        ));
+                    }
+                    if target.inline_calls {
+                        let mut at = 5usize;
+                        let mut calls = 0usize;
+                        while at < module.len() {
+                            let words = (module[at] >> 16) as usize;
+                            let opcode = module[at] & 0xffff;
+                            if opcode == OP_FUNCTION_CALL {
+                                calls += 1;
+                            }
+                            at += words;
+                        }
+                        if calls != 0 {
+                            return Verdict::Failed(format!(
+                                "[{label}] {} still has {calls} OpFunctionCall instructions with inline_calls=true",
+                                entry.symbol
+                            ));
+                        }
+                    }
+                    if label == "MESA_ANV_INLINE" {
+                        let mode = if base.matrix { "matrix" } else { "plain" };
+                        self.report.lock().unwrap().push((
+                            mode.to_string(),
+                            entry.symbol.clone(),
+                            module.len(),
+                        ));
+                    }
+                }
+            }
+            Verdict::Formed
+        }
+    }
+
+    let module = magnitude_kernels::module().unwrap();
+    let toolchain = Toolchain::open(BackendName::Vulkan).unwrap();
+    let bf16 = Element::bf16();
+    let f16 = Element::f16();
+    let f32_el = Element::f32();
+    let iq3 = Element::named("iq3xxs@rows16").unwrap();
+
+    let plain_requests = vec![
+        request(
+            "vision_linear",
+            &[("A", bf16), ("W", f16), ("B", f32_el), ("Y", bf16)],
+            &[("N", 2560), ("K", 1280), ("NB", 1), ("NR", 0), ("NG", 0), ("NC", 0)],
+        ),
+        request(
+            "vision_linear",
+            &[("A", bf16), ("W", f16), ("B", f32_el), ("Y", f32_el)],
+            &[("N", 1280), ("K", 2560), ("NB", 1), ("NR", 1), ("NG", 0), ("NC", 0)],
+        ),
+        request(
+            "vision_norm",
+            &[("NWE", f32_el), ("NBE", f32_el), ("Y", bf16)],
+            &[("G", 1), ("H", 1280), ("NW", 1), ("NB", 1), ("NO", 0)],
+        ),
+        request(
+            "vision_patch_stem",
+            &[("W0", f16), ("W1", f16), ("B", f32_el), ("PE", f32_el)],
+            &[("C", 3), ("S", 1), ("P", 14), ("H", 1280), ("NB", 1), ("NT", 1)],
+        ),
+        request(
+            "dense_expand",
+            &[("NW", bf16), ("GW", iq3), ("UW", iq3), ("A", bf16)],
+            &[("H", 4096), ("PT", 1), ("NM", 4096), ("F", 11008), ("GS", 0), ("US", 0), ("LB", 0)],
+        ),
+        request(
+            "attention_decode_k8v4",
+            &[("A", bf16)],
+            &[
+                ("KV", 8),
+                ("G", 4),
+                ("P", 64),
+                ("S", 0),
+                ("I", 0),
+                ("U", 0),
+                ("F", 1),
+                ("NQ", 1),
+                ("N", 1),
+                ("NV", 0),
+                ("KC", 32),
+                ("KP", 8),
+                ("VC", 16),
+                ("VP", 8),
+                ("SK", 0),
+                ("RA", 0),
+                ("RT", 0),
+                ("RO", 0),
+                ("VK", 0),
+            ],
+        ),
+    ];
+
+    let plain_cfg = seismic_vulkan::FormationTarget {
+        subgroup_lanes: 32,
+        float16: true,
+        matrix: false,
+        matrix_hardware: false,
+        wide_accumulators: true,
+        mixed_dot: false,
+        rounding_rte_32: true,
+        denorm_preserve_32: true,
+        subgroup_uniform_control_flow: true,
+        maximal_reconvergence: true,
+        merge_maximal_reconvergence_returns: false,
+        inline_calls: true,
+        ..seismic_vulkan::FormationTarget::FLOOR
+    };
+    let matrix_cfg = seismic_vulkan::FormationTarget {
+        matrix: true,
+        matrix_hardware: true,
+        ..plain_cfg
+    };
+
+    let verifier = Measure { report: &report };
+    let plain_results = form_requests_on(
+        &module,
+        &toolchain,
+        &verifier,
+        &plain_requests,
+        &[Configuration::Vulkan(plain_cfg)],
+        &Progress::default(),
+    );
+    let failed: Vec<_> = plain_requests
+        .iter()
+        .zip(plain_results)
+        .filter_map(|(r, res)| res.err().map(|e| format!("{r}: {e:?}")))
+        .collect();
+    assert!(failed.is_empty(), "plain formation audit failed:\n{}", failed.join("\n"));
+
+    // Also verify the cooperative-matrix path of `vision_linear` and `vision_patch_stem`.
+    let matrix_requests = vec![plain_requests[0].clone(), plain_requests[3].clone()];
+    let matrix_results = form_requests_on(
+        &module,
+        &toolchain,
+        &verifier,
+        &matrix_requests,
+        &[Configuration::Vulkan(matrix_cfg)],
+        &Progress::default(),
+    );
+    let matrix_failed: Vec<_> = matrix_requests
+        .iter()
+        .zip(matrix_results)
+        .filter_map(|(r, res)| res.err().map(|e| format!("{r}: {e:?}")))
+        .collect();
+    assert!(matrix_failed.is_empty(), "matrix formation audit failed:\n{}", matrix_failed.join("\n"));
+
+    // Regression upper bounds under `inline_calls = true` (previously:
+    // vision_linear ~236k, vision_norm ~216k, vision_patch_stem_last ~236k,
+    // dense_expand_gemm ~241k, attention_decode_k8v4_partial ~308k).
+    let entries = report.lock().unwrap();
+    for (mode, sym, words) in entries.iter() {
+        eprintln!("[ISSUE_724_SPIRV] {mode}::{sym} = {words} words");
+        let limit = match sym.as_str() {
+            "vision_linear" => 65_000,
+            "vision_norm" => 45_000,
+            "vision_patch_stem_last" | "vision_patch_stem_first" => 65_000,
+            "dense_expand_gemm" => 75_000,
+            "attention_decode_k8v4_partial" => 120_000,
+            _ => 95_000,
+        };
+        assert!(
+            *words <= limit,
+            "[{mode}] {sym} regressed to {words} SPIR-V words (budget <= {limit})"
+        );
+    }
+}

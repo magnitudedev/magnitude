@@ -22,6 +22,7 @@ mod session;
 pub mod transport;
 
 pub use binding::GenerationBinding;
+pub use execution::DRAIN_TIMEOUT;
 pub use client::{
     connect_worker, EngineClient, EngineRequest, RequestEvent, RequestOptions, WorkerConnection,
 };

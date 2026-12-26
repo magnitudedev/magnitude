@@ -63,8 +63,15 @@ use crate::worker_process::WorkerLauncher;
 
 /// How long a released worker has to answer its shutdown (`Unloaded`) before it is killed.
 pub(crate) const GRACEFUL_EXIT: std::time::Duration = std::time::Duration::from_secs(8);
-/// The same pre-answer bound for an explicit stop, which must end active execution promptly.
-const INTERRUPTED_ANSWER: std::time::Duration = std::time::Duration::from_millis(500);
+/// Pre-answer settling/quiescence margin above [`magnitude_engine::worker::DRAIN_TIMEOUT`] for an
+/// explicit stop.
+const INTERRUPTED_SETTLE_MARGIN: std::time::Duration = std::time::Duration::from_secs(1);
+/// The same pre-answer bound for an explicit stop: strictly above the worker's own
+/// [`magnitude_engine::worker::DRAIN_TIMEOUT`] (2 s) so a healthy slow GPU step (e.g. >500 ms
+/// decode/prefill on an integrated GPU, Issue #724) finishes or hits clean worker drain instead of
+/// being `SIGKILL`ed as `worker_unresponsive`, while staying well below [`GRACEFUL_EXIT`].
+const INTERRUPTED_ANSWER: std::time::Duration =
+    magnitude_engine::worker::DRAIN_TIMEOUT.saturating_add(INTERRUPTED_SETTLE_MARGIN);
 /// How long a worker that has already answered `Unloaded` (so every durable effect is settled and
 /// only OS process exit / kernel GPU BO teardown remains) has to exit before being force-killed.
 /// Independent of `interrupted`, because a `SIGKILL` cannot accelerate kernel `exit_group` /
@@ -3726,6 +3733,44 @@ mod tests {
         assert_eq!(worker.terminate_calls.load(Ordering::Acquire), 0);
     }
 
+    /// Issue #724: explicit `UserStop` (`interrupt_immediately = true`) must allow
+    /// `INTERRUPTED_ANSWER` strictly above `magnitude_engine::worker::DRAIN_TIMEOUT`
+    /// (and below `GRACEFUL_EXIT`) so a worker finishing a healthy slow GPU step
+    /// (e.g. >500 ms decode/prefill on an integrated GPU) drains and answers
+    /// `Unloaded` cleanly instead of getting `SIGKILL`ed as `worker_unresponsive`.
+    #[tokio::test(start_paused = true)]
+    async fn release_worker_process_interrupted_allows_slow_step_drain_before_kill() {
+        assert!(
+            INTERRUPTED_ANSWER > magnitude_engine::worker::DRAIN_TIMEOUT,
+            "INTERRUPTED_ANSWER ({INTERRUPTED_ANSWER:?}) must exceed worker DRAIN_TIMEOUT ({:?})",
+            magnitude_engine::worker::DRAIN_TIMEOUT
+        );
+        assert!(
+            INTERRUPTED_ANSWER < GRACEFUL_EXIT,
+            "INTERRUPTED_ANSWER ({INTERRUPTED_ANSWER:?}) must remain below GRACEFUL_EXIT ({GRACEFUL_EXIT:?})"
+        );
+
+        let worker = Arc::new(HangingShutdownWorker::new(false));
+        let (_tx, mut rx) = tokio::sync::watch::channel(true);
+        let worker_bg = Arc::clone(&worker);
+        tokio::spawn(async move {
+            // Simulate a healthy slow 1.2 s GPU step finishing before `DRAIN_TIMEOUT` (2 s).
+            tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+            worker_bg.answered.store(true, Ordering::Release);
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            worker_bg.exited.store(true, Ordering::Release);
+        });
+        release_worker_process(worker.as_ref(), true, &mut rx)
+            .await
+            .expect("slow-step worker should drain cleanly on UserStop");
+        assert_eq!(worker.shutdown_calls.load(Ordering::Acquire), 1);
+        assert_eq!(
+            worker.terminate_calls.load(Ordering::Acquire),
+            0,
+            "healthy slow-step worker must not be SIGKILLed during UserStop drain"
+        );
+    }
+
     /// Issue #696 (Bug 2C): for a lost worker whose IPC connection is already
     /// closed (without `Unloaded`), `release_worker_process` must skip
     /// `shutdown()` and skip the 500 ms `INTERRUPTED_ANSWER` wait, terminating
@@ -3745,7 +3790,8 @@ mod tests {
         assert_eq!(lost_worker.terminate_calls.load(Ordering::Acquire), 1);
         assert!(
             start.elapsed() < std::time::Duration::from_millis(50),
-            "lost worker must not sleep INTERRUPTED_ANSWER (500ms), elapsed {:?}",
+            "lost worker must not sleep INTERRUPTED_ANSWER ({:?}), elapsed {:?}",
+            INTERRUPTED_ANSWER,
             start.elapsed()
         );
 

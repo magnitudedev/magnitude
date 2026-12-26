@@ -43,36 +43,52 @@
 #define VISION_INF uintBitsToFloat(0x7f800000u)
 
 // ---------------------------------------------------------------------------
-// Scalar functions.
+// Scalar activation. All transcendental activations share a single
+// `precise_exp` call so `inline_calls = true` drivers (Mesa ANV/RADV, Adreno)
+// never multiply `precise_exp` across every activation branch (Issue #724).
 
-float vision_gelu_tanh(float value) {
-    const float argument = 0.7978845608028654 * (value + 0.044715 * value * value * value);
-    const float hyperbolic = seismic_div_rn(2.0, 1.0 + precise_exp(-2.0 * argument)) - 1.0;
-    return 0.5 * value * (1.0 + hyperbolic);
-}
-
-// erf (the complementary form's Chebyshev fit, Numerical Recipes `erfcc`,
-// |error| < 1.2e-7).
-float vision_erf(float x) {
-    const float z = abs(x);
-    const float t = seismic_div_rn(1.0, 1.0 + 0.5 * z);
-    const float r = t * precise_exp(-z * z - 1.26551223 + t * (1.00002368 + t * (0.37409196
-        + t * (0.09678418 + t * (-0.18628806 + t * (0.27886807 + t * (-1.13520398 + t * (1.48851587
-        + t * (-0.82215223 + t * 0.17087277)))))))));
-    return x >= 0.0 ? 1.0 - r : r - 1.0;
-}
-
-float vision_gelu_erf(float value) {
-    return 0.5 * value * (1.0 + vision_erf(value * 0.7071067811865476));
-}
-
-float vision_gelu_quick(float value) {
-    return seismic_div_rn(value, 1.0 + precise_exp(-1.702 * value));
+float vision_activate(int code, float value) {
+    if (code == 4) {
+        const float positive = max(value, 0.0);
+        return positive * positive;
+    }
+    float z = 0.0;
+    float t = 0.0;
+    float exp_arg;
+    if (code == 1) {
+        const float argument = 0.7978845608028654 * (value + 0.044715 * value * value * value);
+        exp_arg = -2.0 * argument;
+    } else if (code == 2) {
+        // erf (the complementary form's Chebyshev fit, Numerical Recipes `erfcc`,
+        // |error| < 1.2e-7).
+        z = abs(value * 0.7071067811865476);
+        t = seismic_div_rn(1.0, 1.0 + 0.5 * z);
+        exp_arg = -z * z - 1.26551223 + t * (1.00002368 + t * (0.37409196
+            + t * (0.09678418 + t * (-0.18628806 + t * (0.27886807 + t * (-1.13520398 + t * (1.48851587
+            + t * (-0.82215223 + t * 0.17087277))))))));
+    } else if (code == 3) {
+        exp_arg = -1.702 * value;
+    } else {
+        exp_arg = -value;
+    }
+    const float e = precise_exp(exp_arg);
+    if (code == 1) {
+        const float hyperbolic = seismic_div_rn(2.0, 1.0 + e) - 1.0;
+        return 0.5 * value * (1.0 + hyperbolic);
+    }
+    if (code == 2) {
+        const float r = t * e;
+        const float erf_val = (value * 0.7071067811865476) >= 0.0 ? 1.0 - r : r - 1.0;
+        return 0.5 * value * (1.0 + erf_val);
+    }
+    return seismic_div_rn(value, 1.0 + e);
 }
 
 // ---------------------------------------------------------------------------
-// GEMM epilogues. `vision_put(out, m, n, acc)` receives the F32 product of
-// output (m, n).
+// GEMM epilogues (kept separate for Linear vs Stem so neither shader pulls in
+// the other's loads or activations, and driven by a non-unrolled pair loop in
+// `VISION_GEMM_EACH_PAIR` so `inline_calls = true` drivers never duplicate the
+// epilogue 16x across the 32 x 32 sub-tile; Issue #724).
 //   Linear  the projection is acc, plus bias[n] when `biased`, clamped to
 //           [minimum, maximum] when `clamped`; with `activation` nonzero
 //           y = Y(act(projection)); with a gate (A rows, 0: none)
@@ -82,65 +98,33 @@ float vision_gelu_quick(float value) {
 //           F32, with blended the four table corners times their
 //           coefficients summed in order (zero without a table)
 
-#define VISION_LINEAR 0
-#define VISION_STEM 1
-
-struct vision_epilogue {
-    int kind;
-    int act;                // Linear: ELEMENT_* of A
-    int activation;         // Linear: 0, 1 tanh GELU, 2 erf GELU, 3 quick GELU, 4 squared ReLU
+struct vision_linear_out {
+    int act;                // ELEMENT_* of A
+    int activation;         // 0, 1 tanh GELU, 2 erf GELU, 3 quick GELU, 4 squared ReLU, 5 SiLU
     Out y;
     uint64_t y0;            // row stride of y, in elements
-    uint biased;
     uint64_t bias;
     int bias_kind;
-    uint has_residual;
-    uint64_t residual;      // Linear: F32 rows; Stem: the F32 partial
+    uint64_t residual;      // F32 rows
     uint64_t residual0;     // their row stride, in elements
-    uint has_gate;          // Linear
-    uint64_t gate;          // Linear: A rows
+    uint64_t gate;          // A rows
     uint64_t gate0;         // their row stride, in elements
-    uint clamped;           // Linear
     float minimum;
     float maximum;
-    uint64_t table;         // Stem: the position table [L, columns], or 0
-    int table_kind;
-    uint64_t indices;       // Stem: [M, 4] i32
-    uint64_t coefficients;  // Stem: [M, 4] F32
 };
 
-vision_epilogue vision_linear_epilogue(const int act, int activation, Out y, uint64_t y0,
-    bool biased, uint64_t bias, const int bias_kind, bool has_residual, uint64_t residual, uint64_t residual0,
-    bool has_gate, uint64_t gate, uint64_t gate0, bool clamped, float minimum, float maximum) {
-    return vision_epilogue(VISION_LINEAR, act, activation, y, y0, biased ? 1u : 0u, bias, bias_kind,
-        has_residual ? 1u : 0u, residual, residual0, has_gate ? 1u : 0u, gate, gate0, clamped ? 1u : 0u, minimum,
-        maximum, 0ul, ELEMENT_F32, 0ul, 0ul);
-}
-
-vision_epilogue vision_stem(Out y, uint64_t y0, bool biased, uint64_t bias, const int bias_kind,
-    uint64_t partial, uint64_t columns, uint64_t table, const int table_kind, uint64_t indices,
-    uint64_t coefficients) {
-    return vision_epilogue(VISION_STEM, ELEMENT_F32, 0, y, y0, biased ? 1u : 0u, bias, bias_kind,
-        partial != 0ul ? 1u : 0u, partial, columns, 0u, 0ul, 0ul, 0u, 0.0, 0.0, table, table_kind, indices,
-        coefficients);
-}
-
-float vision_relu_squared(float value) {
-    const float positive = max(value, 0.0);
-    return positive * positive;
-}
-
-float vision_silu(float value) {
-    return seismic_div_rn(value, 1.0 + precise_exp(-value));
-}
-
-float vision_activate(int code, float value) {
-    return code == 1 ? vision_gelu_tanh(value)
-         : code == 2 ? vision_gelu_erf(value)
-         : code == 3 ? vision_gelu_quick(value)
-         : code == 4 ? vision_relu_squared(value)
-                     : vision_silu(value);
-}
+struct vision_stem_out {
+    Out y;
+    uint64_t y0;            // row stride of y, in elements
+    uint64_t bias;
+    int bias_kind;
+    uint64_t partial;       // F32 partial
+    uint64_t columns;       // row stride of partial and table, in elements
+    uint64_t table;         // position table [L, columns], or 0
+    int table_kind;
+    uint64_t indices;       // [M, 4] i32
+    uint64_t coefficients;  // [M, 4] F32
+};
 
 vec2 vision_load2(const int kind, uint64_t base, uint64_t index) {
     if (kind == ELEMENT_F32) {
@@ -185,92 +169,205 @@ vec4 vision_load_vec4(uint64_t address) {
         element_f32_at(address + 8ul), element_f32_at(address + 12ul));
 }
 
-void vision_put(vision_epilogue out_, uint m, uint n, float value) {
+// Publish one or two adjacent columns (`paired == true` writes `(n, n + 1)`,
+// `paired == false` writes `n` alone) of a `vision_linear` tile using a single
+// activation site so `inline_calls = true` keeps only one `vision_activate`.
+void vision_linear_store(vision_linear_out out_, const bool biased, const bool has_residual,
+    const bool has_gate, const bool clamped, uint m, uint n, bool paired, float first, float second) {
     const uint64_t at = uint64_t(m) * out_.y0 + n;
-    if (out_.kind == VISION_LINEAR) {
-        float projected = value;
-        if (out_.biased != 0u)
-            projected = value + element_at(out_.bias_kind, out_.bias, n);
-        if (out_.clamped != 0u)
-            projected = min(max(projected, out_.minimum), out_.maximum);
-        float published = projected;
-        if (out_.activation != 0)
-            published = vision_activate(out_.activation, projected);
-        else if (out_.has_gate != 0u)
-            published = projected
-                * element_at(out_.act, out_.gate, uint64_t(m) * out_.gate0 + n);
-        else if (out_.has_residual != 0u)
-            published = element_f32_at(out_.residual + (uint64_t(m) * out_.residual0 + n) * 4ul) + projected;
-        out_put(out_.y, at, published);
-    } else {
-        float projected = value;
-        if (out_.has_residual != 0u)
-            projected = element_f32_at(out_.residual + (uint64_t(m) * out_.residual0 + n) * 4ul) + value;
-        if (out_.biased != 0u)
-            projected = projected + element_at(out_.bias_kind, out_.bias, n);
-        float blended = 0.0;
-        if (out_.table != 0ul) {
-            const ivec4 idx = vision_load_ivec4(out_.indices + uint64_t(m) * 16ul);
-            const vec4 coef = vision_load_vec4(out_.coefficients + uint64_t(m) * 16ul);
-            [[unroll]] for (uint i = 0u; i < 4u; ++i)
-                blended += element_at(out_.table_kind, out_.table, uint64_t(idx[i]) * out_.residual0 + n) * coef[i];
-        }
-        out_put(out_.y, at, projected + blended);
+    vec2 projected = vec2(first, second);
+    if (biased) {
+        if (paired)
+            projected = projected + vision_load2(out_.bias_kind, out_.bias, uint64_t(n));
+        else
+            projected.x = projected.x + element_at(out_.bias_kind, out_.bias, n);
     }
+    if (clamped)
+        projected = min(max(projected, vec2(out_.minimum)), vec2(out_.maximum));
+    vec2 published = projected;
+    if (out_.activation != 0) {
+        const uint count = paired ? 2u : 1u;
+        for (uint e = 0u; e < count; ++e) {
+            const float val = e == 0u ? projected.x : projected.y;
+            const float act = vision_activate(out_.activation, val);
+            if (e == 0u)
+                published.x = act;
+            else
+                published.y = act;
+        }
+    } else if (has_gate) {
+        const uint64_t g_at = uint64_t(m) * out_.gate0 + n;
+        if (paired)
+            published = projected * vision_load2(out_.act, out_.gate, g_at);
+        else
+            published.x = projected.x * element_at(out_.act, out_.gate, g_at);
+    } else if (has_residual) {
+        const uint64_t r_at = uint64_t(m) * out_.residual0 + n;
+        if (paired)
+            published = vision_load2(ELEMENT_F32, out_.residual, r_at) + projected;
+        else
+            published.x = element_f32_at(out_.residual + r_at * 4ul) + projected.x;
+    }
+    if (paired)
+        out_put2(out_.y, at, published.x, published.y);
+    else
+        out_put(out_.y, at, published.x);
 }
 
-void vision_put2(vision_epilogue out_, uint m, uint n, float first, float second) {
+// Publish one or two adjacent columns of a `vision_patch_stem` tile.
+void vision_stem_store(vision_stem_out out_, const bool biased, const bool has_partial,
+    const bool has_table, uint m, uint n, bool paired, float first, float second) {
     const uint64_t at = uint64_t(m) * out_.y0 + n;
-    if (out_.kind == VISION_LINEAR) {
-        vec2 projected = vec2(first, second);
-        if (out_.biased != 0u)
+    vec2 projected = vec2(first, second);
+    if (has_partial) {
+        const uint64_t r_at = uint64_t(m) * out_.columns + n;
+        if (paired)
+            projected = vision_load2(ELEMENT_F32, out_.partial, r_at) + projected;
+        else
+            projected.x = element_f32_at(out_.partial + r_at * 4ul) + projected.x;
+    }
+    if (biased) {
+        if (paired)
             projected = projected + vision_load2(out_.bias_kind, out_.bias, uint64_t(n));
-        if (out_.clamped != 0u)
-            projected = min(max(projected, vec2(out_.minimum)), vec2(out_.maximum));
-        vec2 published = projected;
-        if (out_.activation != 0) {
-            published.x = vision_activate(out_.activation, projected.x);
-            published.y = vision_activate(out_.activation, projected.y);
-        } else if (out_.has_gate != 0u) {
-            published = projected * vision_load2(out_.act, out_.gate, uint64_t(m) * out_.gate0 + n);
-        } else if (out_.has_residual != 0u) {
-            published = vision_load2(ELEMENT_F32, out_.residual, uint64_t(m) * out_.residual0 + n) + projected;
-        }
-        out_put2(out_.y, at, published.x, published.y);
-    } else {
-        vec2 projected = vec2(first, second);
-        if (out_.has_residual != 0u)
-            projected = vision_load2(ELEMENT_F32, out_.residual, uint64_t(m) * out_.residual0 + n) + projected;
-        if (out_.biased != 0u)
-            projected = projected + vision_load2(out_.bias_kind, out_.bias, uint64_t(n));
-        vec2 blended = vec2(0.0);
-        if (out_.table != 0ul) {
-            const ivec4 idx = vision_load_ivec4(out_.indices + uint64_t(m) * 16ul);
-            const vec4 coef = vision_load_vec4(out_.coefficients + uint64_t(m) * 16ul);
-            [[unroll]] for (uint i = 0u; i < 4u; ++i) {
-                const vec2 t = vision_load2(out_.table_kind, out_.table, uint64_t(idx[i]) * out_.residual0 + n);
-                blended.x += t.x * coef[i];
-                blended.y += t.y * coef[i];
+        else
+            projected.x = projected.x + element_at(out_.bias_kind, out_.bias, n);
+    }
+    vec2 blended = vec2(0.0);
+    if (has_table) {
+        const ivec4 idx = vision_load_ivec4(out_.indices + uint64_t(m) * 16ul);
+        const vec4 coef = vision_load_vec4(out_.coefficients + uint64_t(m) * 16ul);
+        for (uint i = 0u; i < 4u; ++i) {
+            const int row_i = i == 0u ? idx.x : i == 1u ? idx.y : i == 2u ? idx.z : idx.w;
+            const float c_i = i == 0u ? coef.x : i == 1u ? coef.y : i == 2u ? coef.z : coef.w;
+            const uint64_t t_at = uint64_t(row_i) * out_.columns + n;
+            if (paired) {
+                const vec2 t = vision_load2(out_.table_kind, out_.table, t_at);
+                blended += t * c_i;
+            } else {
+                blended.x += element_at(out_.table_kind, out_.table, t_at) * c_i;
             }
         }
-        out_put2(out_.y, at, projected.x + blended.x, projected.y + blended.y);
     }
+    if (paired)
+        out_put2(out_.y, at, projected.x + blended.x, projected.y + blended.y);
+    else
+        out_put(out_.y, at, projected.x + blended.x);
 }
 
-// One 64 x 64 GEMM tile of a vision projection: output rows tm_index * 64 ..,
+// Non-unrolled pair traversal over the 32 x 32 sub-tile accumulators
+// (`PROJECTION_GEMM_WM == 32`, `PROJECTION_GEMM_WN == 32`): every accumulator
+// array access stays strictly constant-indexed (no dynamic register-file or
+// cooperative-matrix indexing), while the epilogue body is emitted once rather
+// than 16x (Issue #724).
+#if SEISMIC_HAS_MATRIX
+#define VISION_GEMM_EACH_PAIR(C_VAR, ROW_VAR, COL_VAR, BODY) \
+    do { \
+        const uint _vg_scratch = 256u * SEISMIC_SUBGROUP; \
+        const uint _vg_row0 = projection_gemm_row0(); \
+        const uint _vg_col0 = projection_gemm_column0(); \
+        const uint _vg_fn = PROJECTION_WN / 16u; \
+        for (uint _vg_f = 0u; _vg_f < PROJECTION_GEMM_ACCUMULATORS; ++_vg_f) { \
+            subgroupBarrier(); \
+            if (_vg_f == 0u) \
+                coopMatStore(projection_gemm_c[0], seismic_shared_f32, _vg_scratch, 16u, \
+                    gl_CooperativeMatrixLayoutRowMajor); \
+            else if (_vg_f == 1u) \
+                coopMatStore(projection_gemm_c[1], seismic_shared_f32, _vg_scratch, 16u, \
+                    gl_CooperativeMatrixLayoutRowMajor); \
+            else if (_vg_f == 2u) \
+                coopMatStore(projection_gemm_c[2], seismic_shared_f32, _vg_scratch, 16u, \
+                    gl_CooperativeMatrixLayoutRowMajor); \
+            else \
+                coopMatStore(projection_gemm_c[3], seismic_shared_f32, _vg_scratch, 16u, \
+                    gl_CooperativeMatrixLayoutRowMajor); \
+            subgroupMemoryBarrierShared(); \
+            subgroupBarrier(); \
+            const float _vg_scale = (_vg_f / _vg_fn) == 0u \
+                ? projection_gemm_scale[0] : projection_gemm_scale[1]; \
+            const uint _vg_fi = _vg_f / _vg_fn; \
+            const uint _vg_fj = _vg_f % _vg_fn; \
+            for (uint _vg_p = 0u; _vg_p < 4u; ++_vg_p) { \
+                const uint _vg_pair = 4u * SEISMIC_LANE + _vg_p; \
+                const vec2 C_VAR = _vg_scale \
+                    * vec2(seismic_shared_f32[_vg_scratch + 2u * _vg_pair], \
+                           seismic_shared_f32[_vg_scratch + 2u * _vg_pair + 1u]); \
+                const uint ROW_VAR = _vg_row0 + 16u * _vg_fi + _vg_pair / 8u; \
+                const uint COL_VAR = _vg_col0 + 16u * _vg_fj + 2u * (_vg_pair % 8u); \
+                BODY \
+            } \
+        } \
+    } while (false)
+#else
+vec2 vision_plain_pair(uint q) {
+    const uint s_idx = q >> 2u;
+    const float sc = s_idx == 0u ? projection_gemm_scale[0]
+                   : s_idx == 1u ? projection_gemm_scale[1]
+                   : s_idx == 2u ? projection_gemm_scale[2]
+                                 : projection_gemm_scale[3];
+    vec2 raw;
+    switch (q) {
+        case 0u: raw = vec2(projection_gemm_c[0], projection_gemm_c[1]); break;
+        case 1u: raw = vec2(projection_gemm_c[2], projection_gemm_c[3]); break;
+        case 2u: raw = vec2(projection_gemm_c[4], projection_gemm_c[5]); break;
+        case 3u: raw = vec2(projection_gemm_c[6], projection_gemm_c[7]); break;
+        case 4u: raw = vec2(projection_gemm_c[8], projection_gemm_c[9]); break;
+        case 5u: raw = vec2(projection_gemm_c[10], projection_gemm_c[11]); break;
+        case 6u: raw = vec2(projection_gemm_c[12], projection_gemm_c[13]); break;
+        case 7u: raw = vec2(projection_gemm_c[14], projection_gemm_c[15]); break;
+        case 8u: raw = vec2(projection_gemm_c[16], projection_gemm_c[17]); break;
+        case 9u: raw = vec2(projection_gemm_c[18], projection_gemm_c[19]); break;
+        case 10u: raw = vec2(projection_gemm_c[20], projection_gemm_c[21]); break;
+        case 11u: raw = vec2(projection_gemm_c[22], projection_gemm_c[23]); break;
+        case 12u: raw = vec2(projection_gemm_c[24], projection_gemm_c[25]); break;
+        case 13u: raw = vec2(projection_gemm_c[26], projection_gemm_c[27]); break;
+        case 14u: raw = vec2(projection_gemm_c[28], projection_gemm_c[29]); break;
+        default: raw = vec2(projection_gemm_c[30], projection_gemm_c[31]); break;
+    }
+    return sc * raw;
+}
+#define VISION_GEMM_EACH_PAIR(C_VAR, ROW_VAR, COL_VAR, BODY) \
+    do { \
+        const uint _vg_lane = SEISMIC_LANE; \
+        const uint _vg_row0 = projection_gemm_row0(); \
+        const uint _vg_col0 = projection_gemm_column0(); \
+        for (uint _vg_q = 0u; _vg_q < PROJECTION_GEMM_PAIRS; ++_vg_q) { \
+            const vec2 C_VAR = vision_plain_pair(_vg_q); \
+            const uint ROW_VAR = _vg_row0 + (_vg_lane / 4u) + 8u * (_vg_q / 4u); \
+            const uint COL_VAR = _vg_col0 + 2u * (_vg_lane % 4u) + 8u * (_vg_q % 4u); \
+            BODY \
+        } \
+    } while (false)
+#endif
+
+// One 64 x 64 GEMM tile of `vision_linear`: output rows tm_index * 64 ..,
 // weight rows tn_index * 64 .. of `w` (N = rows, K = k).
-void vision_gemm(const int wk, projection_prologue in_, vision_epilogue out_, projection_weights w, uint m_rows,
-    uint rows, uint k, uint tm_index, uint tn_index) {
+void vision_linear_gemm(const int wk, projection_prologue in_, vision_linear_out out_,
+    const bool biased, const bool has_residual, const bool has_gate, const bool clamped,
+    projection_weights w, uint m_rows, uint rows, uint k, uint tm_index, uint tn_index) {
     const uint first = tn_index * VISION_TILE_N;
     projection_gemm_accumulate(wk, wk, false, in_, w, w, first, rows, tm_index * VISION_TILE_M, m_rows, k, 0u,
         (k + PROJECTION_GEMM_K - 1u) / PROJECTION_GEMM_K, m_rows);
-    PROJECTION_GEMM_EACH_PAIR(c, pr, pc, {
+    VISION_GEMM_EACH_PAIR(c, pr, pc, {
         const uint m = tm_index * VISION_TILE_M + pr;
         const uint n = first + pc;
-        if (m < m_rows && n + 1u < rows)
-            vision_put2(out_, m, n, c.x, c.y);
-        else if (m < m_rows && n < rows)
-            vision_put(out_, m, n, c.x);
+        if (m < m_rows && n < rows)
+            vision_linear_store(out_, biased, has_residual, has_gate, clamped, m, n, n + 1u < rows, c.x, c.y);
+    });
+}
+
+// One 64 x 64 GEMM tile of `vision_patch_stem`: output rows tm_index * 64 ..,
+// weight rows tn_index * 64 .. of `w` (N = rows, K = k).
+void vision_stem_gemm(const int wk, projection_prologue in_, vision_stem_out out_,
+    const bool biased, const bool has_partial, const bool has_table,
+    projection_weights w, uint m_rows, uint rows, uint k, uint tm_index, uint tn_index) {
+    const uint first = tn_index * VISION_TILE_N;
+    projection_gemm_accumulate(wk, wk, false, in_, w, w, first, rows, tm_index * VISION_TILE_M, m_rows, k, 0u,
+        (k + PROJECTION_GEMM_K - 1u) / PROJECTION_GEMM_K, m_rows);
+    VISION_GEMM_EACH_PAIR(c, pr, pc, {
+        const uint m = tm_index * VISION_TILE_M + pr;
+        const uint n = first + pc;
+        if (m < m_rows && n < rows)
+            vision_stem_store(out_, biased, has_partial, has_table, m, n, n + 1u < rows, c.x, c.y);
     });
 }
 
@@ -291,10 +388,14 @@ void vision_norm_publish4(Out out_, uint64_t stride, const bool weighted, uint64
     yv.z = norm_apply(xv.z - mean, inverse, weighted, wv.z, biased, bv.z);
     yv.w = norm_apply(xv.w - mean, inverse, weighted, wv.w, biased, bv.w);
     if (activation != 0) {
-        yv.x = vision_activate(activation, yv.x);
-        yv.y = vision_activate(activation, yv.y);
-        yv.z = vision_activate(activation, yv.z);
-        yv.w = vision_activate(activation, yv.w);
+        for (uint c = 0u; c < 4u; ++c) {
+            const float val = c == 0u ? yv.x : c == 1u ? yv.y : c == 2u ? yv.z : yv.w;
+            const float act = vision_activate(activation, val);
+            if (c == 0u) yv.x = act;
+            else if (c == 1u) yv.y = act;
+            else if (c == 2u) yv.z = act;
+            else yv.w = act;
+        }
     }
     if (stride == 1ul) {
         out_put2(out_, uint64_t(i), yv.x, yv.y);
@@ -377,15 +478,13 @@ void vision_row_norm(uint64_t x, Out out_, uint64_t stride, const bool weighted,
             squares = norm_square(cv.w, squares);
         }
         const float inverse = norm_inverse(reduce_group_sum(squares, 0u), width, epsilon);
-        [[unroll]] for (uint slot = 0u; slot < 2u; ++slot) {
-            const uint v = tid + slot * gl_WorkGroupSize.x;
-            if (v < vecs)
-                vision_norm_publish4(out_, stride, weighted, weight, weight_kind, biased, bias, bias_kind,
-                    v * 4u, cached[slot], mean, inverse, activation);
-        }
-        for (uint v = tid + 2u * gl_WorkGroupSize.x; v < vecs; v += gl_WorkGroupSize.x)
+        for (uint v = tid, slot = 0u; v < vecs; v += gl_WorkGroupSize.x, ++slot) {
+            const vec4 xv = slot == 0u ? cached[0]
+                          : slot == 1u ? cached[1]
+                                       : element_vec4_at(x + uint64_t(v) * 16ul);
             vision_norm_publish4(out_, stride, weighted, weight, weight_kind, biased, bias, bias_kind,
-                v * 4u, element_vec4_at(x + uint64_t(v) * 16ul), mean, inverse, activation);
+                v * 4u, xv, mean, inverse, activation);
+        }
         return;
     }
 
@@ -423,15 +522,19 @@ void vision_row_norm(uint64_t x, Out out_, uint64_t stride, const bool weighted,
     seismic_strided_from(uint, i, 8u * gl_WorkGroupSize.x, tid, width, gl_WorkGroupSize.x)
         squares = norm_square(element_f32_at(x + uint64_t(i) * 4ul) - mean, squares);
     const float inverse = norm_inverse(reduce_group_sum(squares, 0u), width, epsilon);
-    [[unroll]] for (uint slot = 0u; slot < 8u; ++slot) {
-        const uint i = tid + slot * gl_WorkGroupSize.x;
-        if (i < width)
-            vision_norm_publish1(out_, stride, weighted, weight, weight_kind, biased, bias, bias_kind,
-                i, cached[slot], mean, inverse, activation);
-    }
-    for (uint i = tid + 8u * gl_WorkGroupSize.x; i < width; i += gl_WorkGroupSize.x)
+    for (uint i = tid, slot = 0u; i < width; i += gl_WorkGroupSize.x, ++slot) {
+        const float xv = slot == 0u ? cached[0]
+                       : slot == 1u ? cached[1]
+                       : slot == 2u ? cached[2]
+                       : slot == 3u ? cached[3]
+                       : slot == 4u ? cached[4]
+                       : slot == 5u ? cached[5]
+                       : slot == 6u ? cached[6]
+                       : slot == 7u ? cached[7]
+                                    : element_f32_at(x + uint64_t(i) * 4ul);
         vision_norm_publish1(out_, stride, weighted, weight, weight_kind, biased, bias, bias_kind,
-            i, element_f32_at(x + uint64_t(i) * 4ul), mean, inverse, activation);
+            i, xv, mean, inverse, activation);
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -1300,19 +1300,58 @@ fn shipped(
     };
     let mut stripped = false;
     let merge_for_inline = inline_calls && (merges_returns || has_called_early_return_helper(&shipped)?);
-    if merge_for_inline {
+    if merge_for_inline || inline_calls {
+        // 1. Inline helper calls (merging early returns first when required).
+        let mut inline_passes = Vec::with_capacity(4);
+        if merge_for_inline {
+            inline_passes.push(spirv_tools::opt::Passes::DeadBranchElim);
+            inline_passes.push(spirv_tools::opt::Passes::MergeReturn);
+        }
+        inline_passes.push(spirv_tools::opt::Passes::InlineExhaustive);
+        inline_passes.push(spirv_tools::opt::Passes::EliminateDeadFunctions);
+        shipped = optimized(&shipped, &inline_passes)?;
+
+        // 2. Promote read-only `OpAccessChain` loads of `Function`-scope struct
+        // locals (e.g. `projection_prologue`, `projection_weights`, `Out`,
+        // `vision_linear_out`) to `OpLoad` + `OpCompositeExtract` so
+        // `SSARewrite` + `InsertExtractElim` + `ConditionalConstantPropagation`
+        // + `DeadBranchElim` fold unreachable format/feature branches away even
+        // though spirv-tools' `LocalAccessChainConvert` / `AggressiveDCE`
+        // extension allowlists skip modules declaring
+        // `SPV_KHR_maximal_reconvergence` or
+        // `SPV_KHR_workgroup_memory_explicit_layout` (Issue #724).
+        shipped = promote_function_struct_access_chains(&shipped).map_err(malformed)?;
+        shipped = optimized(
+            &shipped,
+            &[
+                spirv_tools::opt::Passes::PrivateToLocal,
+                spirv_tools::opt::Passes::SSARewrite,
+                spirv_tools::opt::Passes::InsertExtractElim,
+            ],
+        )?;
+        shipped = fold_constant_int_bool_branches(&shipped).map_err(malformed)?;
         shipped = optimized(
             &shipped,
             &[
                 spirv_tools::opt::Passes::DeadBranchElim,
-                spirv_tools::opt::Passes::MergeReturn,
-                spirv_tools::opt::Passes::InlineExhaustive,
-                spirv_tools::opt::Passes::EliminateDeadFunctions,
-                spirv_tools::opt::Passes::DeadBranchElim,
-                spirv_tools::opt::Passes::AggressiveDCE,
+                spirv_tools::opt::Passes::CFGCleanup,
+                spirv_tools::opt::Passes::BlockMerge,
+            ],
+        )?;
+
+        // 3. Reclaim write-only `Function`-scope `OpVariable`s, their dead
+        // `OpStore`s, and dead pure SSA chains left behind by `SSARewrite`
+        // (without touching `Workgroup` variables, keeping aliased explicit-
+        // layout shared blocks 100% intact), then prune dead globals/constants
+        // and compact IDs.
+        shipped = eliminate_dead_function_locals(&shipped).map_err(malformed)?;
+        shipped = optimized(
+            &shipped,
+            &[
                 spirv_tools::opt::Passes::RemoveUnusedInterfaceVariables,
                 spirv_tools::opt::Passes::DeadVariableElimination,
                 spirv_tools::opt::Passes::EliminateDeadConstant,
+                spirv_tools::opt::Passes::CompactIds,
             ],
         )?;
         stripped = true;
@@ -1323,20 +1362,6 @@ fn shipped(
                 spirv_tools::opt::Passes::DeadBranchElim,
                 spirv_tools::opt::Passes::MergeReturn,
                 spirv_tools::opt::Passes::EliminateDeadFunctions,
-                spirv_tools::opt::Passes::AggressiveDCE,
-                spirv_tools::opt::Passes::RemoveUnusedInterfaceVariables,
-                spirv_tools::opt::Passes::DeadVariableElimination,
-                spirv_tools::opt::Passes::EliminateDeadConstant,
-            ],
-        )?;
-        stripped = true;
-    } else if inline_calls {
-        shipped = optimized(
-            &shipped,
-            &[
-                spirv_tools::opt::Passes::InlineExhaustive,
-                spirv_tools::opt::Passes::EliminateDeadFunctions,
-                spirv_tools::opt::Passes::DeadBranchElim,
                 spirv_tools::opt::Passes::AggressiveDCE,
                 spirv_tools::opt::Passes::RemoveUnusedInterfaceVariables,
                 spirv_tools::opt::Passes::DeadVariableElimination,
@@ -1364,6 +1389,842 @@ fn shipped(
         validate(&shipped).map_err(NativeCompilationError::MalformedToolchainOutput)?;
     }
     Ok(shipped)
+}
+
+/// Rewrite read-only constant-index `OpAccessChain` loads of `Function`-scope
+/// `OpTypeStruct` variables into `OpLoad` + `OpCompositeExtract` so
+/// `spirv-opt`'s `SSARewrite` + `InsertExtractElim` +
+/// `ConditionalConstantPropagation` + `DeadBranchElim` can promote inlined
+/// struct parameters (`projection_prologue`, `projection_weights`, `Out`,
+/// `vision_linear_out`, etc.) and fold compile-time constant branches even
+/// when `LocalAccessChainConvertPass`'s extension allowlist skips the module
+/// (Issue #724).
+fn promote_function_struct_access_chains(module: &[u32]) -> Result<Vec<u32>, seal::MalformedModule> {
+    const OP_NAME: u32 = 5;
+    const OP_MEMBER_NAME: u32 = 6;
+    const OP_TYPE_INT: u32 = 21;
+    const OP_TYPE_STRUCT: u32 = 30;
+    const OP_TYPE_POINTER: u32 = 32;
+    const OP_CONSTANT: u32 = 43;
+    const OP_VARIABLE: u32 = 59;
+    const OP_LOAD: u32 = 61;
+    const OP_ACCESS_CHAIN: u32 = 65;
+    const OP_IN_BOUNDS_ACCESS_CHAIN: u32 = 66;
+    const OP_DECORATE: u32 = 71;
+    const OP_MEMBER_DECORATE: u32 = 72;
+    const OP_COMPOSITE_EXTRACT: u32 = 81;
+    const OP_DECORATE_ID: u32 = 332;
+    const OP_DECORATE_STRING: u32 = 5632;
+    const OP_MEMBER_DECORATE_STRING: u32 = 5633;
+    const STORAGE_FUNCTION: u32 = 7;
+
+    let instructions = seal::instructions(module)?;
+    let words_of = |i: &seal::Instruction| &module[i.start..i.start + i.words];
+
+    let mut int32_types = std::collections::HashSet::<u32>::new();
+    let mut struct_types = std::collections::HashSet::<u32>::new();
+    let mut func_ptr_pointee = HashMap::<u32, u32>::new();
+    let mut u32_constants = HashMap::<u32, u32>::new();
+    // Map `Function` struct variable ID -> struct type ID.
+    let mut func_struct_vars = HashMap::<u32, u32>::new();
+
+    for i in &instructions {
+        let w = words_of(i);
+        match i.opcode {
+            OP_TYPE_INT if w.len() >= 4 && w[2] == 32 => {
+                int32_types.insert(w[1]);
+            }
+            OP_TYPE_STRUCT if w.len() >= 2 => {
+                struct_types.insert(w[1]);
+            }
+            OP_TYPE_POINTER if w.len() >= 4 && w[2] == STORAGE_FUNCTION => {
+                func_ptr_pointee.insert(w[1], w[3]);
+            }
+            OP_CONSTANT if w.len() == 4 && int32_types.contains(&w[1]) => {
+                u32_constants.insert(w[2], w[3]);
+            }
+            OP_VARIABLE if w.len() >= 4 && w[3] == STORAGE_FUNCTION => {
+                if let Some(&pointee) = func_ptr_pointee.get(&w[1]) {
+                    if struct_types.contains(&pointee) {
+                        func_struct_vars.insert(w[2], pointee);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if func_struct_vars.is_empty() {
+        return Ok(module.to_vec());
+    }
+
+    // Candidate access chains: `ac_id -> (base_var_id, struct_ty_id, literal_indices)`.
+    let mut candidates = HashMap::<u32, (u32, u32, Vec<u32>)>::new();
+    for i in &instructions {
+        if i.opcode != OP_ACCESS_CHAIN && i.opcode != OP_IN_BOUNDS_ACCESS_CHAIN {
+            continue;
+        }
+        let w = words_of(i);
+        if w.len() < 5 {
+            continue;
+        }
+        let Some(&struct_ty) = func_struct_vars.get(&w[3]) else {
+            continue;
+        };
+        let mut indices = Vec::with_capacity(w.len() - 4);
+        let mut all_const = true;
+        for &idx_id in &w[4..] {
+            if let Some(&val) = u32_constants.get(&idx_id) {
+                indices.push(val);
+            } else {
+                all_const = false;
+                break;
+            }
+        }
+        if all_const {
+            candidates.insert(w[2], (w[3], struct_ty, indices));
+        }
+    }
+    if candidates.is_empty() {
+        return Ok(module.to_vec());
+    }
+
+    // Disqualify any candidate access chain used by anything other than a plain
+    // 4-word `OpLoad`, AND disqualify any base struct variable that has ANY use
+    // other than whole-struct `OpStore` / `OpLoad` or an eligible read-only
+    // candidate access chain. This guarantees every write to a promoted struct
+    // variable is a whole-struct `OpStore` visible to `SSARewrite` (so mutable
+    // field-stored structs like `seismic_walk` are never touched).
+    let is_annotation_or_name = |op: u32| {
+        matches!(
+            op,
+            OP_NAME
+                | OP_MEMBER_NAME
+                | OP_DECORATE
+                | OP_MEMBER_DECORATE
+                | OP_DECORATE_ID
+                | OP_DECORATE_STRING
+                | OP_MEMBER_DECORATE_STRING
+        )
+    };
+    let mut disqualified_ac = std::collections::HashSet::<u32>::new();
+    let mut disqualified_vars = std::collections::HashSet::<u32>::new();
+    let mut store_counts = HashMap::<u32, usize>::new();
+    let mut has_load = std::collections::HashSet::<u32>::new();
+    for i in &instructions {
+        if is_annotation_or_name(i.opcode) {
+            continue;
+        }
+        let w = words_of(i);
+        // Whole-struct variable declaration itself is allowed.
+        if i.opcode == OP_VARIABLE && w.len() >= 4 && w[3] == STORAGE_FUNCTION && func_struct_vars.contains_key(&w[2]) {
+            continue;
+        }
+        // Whole-struct store `OpStore %var %val` (3 words, no memory operands).
+        if i.opcode == 62 && w.len() == 3 && func_struct_vars.contains_key(&w[1]) {
+            *store_counts.entry(w[1]).or_insert(0) += 1;
+            // If `%val` is itself a tracked var/ac, fall through and disqualify it.
+            if func_struct_vars.contains_key(&w[2]) {
+                disqualified_vars.insert(w[2]);
+            }
+            if candidates.contains_key(&w[2]) {
+                disqualified_ac.insert(w[2]);
+            }
+            continue;
+        }
+        // Whole-struct load `OpLoad %ty %id %var` (4 words).
+        if i.opcode == OP_LOAD && w.len() == 4 && func_struct_vars.contains_key(&w[3]) {
+            continue;
+        }
+        // Candidate access chain definition `OpAccessChain %ty %ac %var %c0..`.
+        if (i.opcode == OP_ACCESS_CHAIN || i.opcode == OP_IN_BOUNDS_ACCESS_CHAIN)
+            && w.len() >= 5
+            && candidates.contains_key(&w[2])
+        {
+            continue;
+        }
+        // Plain load through a candidate access chain `OpLoad %ty %id %ac`.
+        if i.opcode == OP_LOAD && w.len() == 4 && candidates.contains_key(&w[3]) {
+            has_load.insert(w[3]);
+            continue;
+        }
+        // Any other use of a candidate access chain or base struct variable disqualifies it.
+        for &word in &w[1..] {
+            if let Some(&(base_var, _, _)) = candidates.get(&word) {
+                disqualified_ac.insert(word);
+                disqualified_vars.insert(base_var);
+            }
+            if func_struct_vars.contains_key(&word) {
+                disqualified_vars.insert(word);
+            }
+        }
+    }
+    candidates.retain(|id, (base_var, _, _)| {
+        !disqualified_ac.contains(id)
+            && !disqualified_vars.contains(base_var)
+            && store_counts.get(base_var).copied() == Some(1)
+            && has_load.contains(id)
+    });
+    if candidates.is_empty() {
+        return Ok(module.to_vec());
+    }
+
+    let mut next_id = module[3];
+    let mut out = Vec::with_capacity(module.len() + candidates.len() * 6);
+    out.extend_from_slice(&module[..5]);
+    for i in &instructions {
+        let w = words_of(i);
+        if is_annotation_or_name(i.opcode) && w.len() >= 2 && candidates.contains_key(&w[1]) {
+            continue;
+        }
+        if (i.opcode == OP_ACCESS_CHAIN || i.opcode == OP_IN_BOUNDS_ACCESS_CHAIN)
+            && w.len() >= 3
+            && candidates.contains_key(&w[2])
+        {
+            continue;
+        }
+        if i.opcode == OP_LOAD && w.len() == 4 {
+            if let Some((base_var, struct_ty, indices)) = candidates.get(&w[3]) {
+                let whole_id = next_id;
+                next_id += 1;
+                // `%whole_id = OpLoad %struct_ty %base_var`
+                out.push((4u32 << 16) | OP_LOAD);
+                out.push(*struct_ty);
+                out.push(whole_id);
+                out.push(*base_var);
+                // `%load_id = OpCompositeExtract %field_ty %whole_id c0 ...`
+                let ext_words = (4 + indices.len()) as u32;
+                out.push((ext_words << 16) | OP_COMPOSITE_EXTRACT);
+                out.push(w[1]);
+                out.push(w[2]);
+                out.push(whole_id);
+                out.extend_from_slice(indices);
+                continue;
+            }
+        }
+        out.extend_from_slice(w);
+    }
+    out[3] = next_id;
+    Ok(out)
+}
+
+/// Fold pure integer/boolean constant expressions and substitute known
+/// `OpConstantTrue` / `OpConstantFalse` into `OpBranchConditional` conditions
+/// so `DeadBranchElim` can prune unreachable format/feature branches after
+/// `InlineExhaustive` + `SSARewrite` without touching any floating-point
+/// instruction or triggering `spirv-opt`'s `CCPPass` unsettled-value assert on
+/// struct extracts (Issue #724).
+fn fold_constant_int_bool_branches(module: &[u32]) -> Result<Vec<u32>, seal::MalformedModule> {
+    const OP_TYPE_BOOL: u32 = 20;
+    const OP_TYPE_INT: u32 = 21;
+    const OP_CONSTANT_TRUE: u32 = 41;
+    const OP_CONSTANT_FALSE: u32 = 42;
+    const OP_CONSTANT: u32 = 43;
+    const OP_CONSTANT_NULL: u32 = 46;
+    const OP_COMPOSITE_CONSTRUCT: u32 = 80;
+    const OP_COMPOSITE_EXTRACT: u32 = 81;
+    const OP_COPY_OBJECT: u32 = 83;
+    const OP_UCONVERT: u32 = 113;
+    const OP_SCONVERT: u32 = 114;
+    const OP_BITCAST: u32 = 124;
+    const OP_IADD: u32 = 128;
+    const OP_ISUB: u32 = 130;
+    const OP_IMUL: u32 = 132;
+    const OP_LOGICAL_EQUAL: u32 = 164;
+    const OP_LOGICAL_NOT_EQUAL: u32 = 165;
+    const OP_LOGICAL_OR: u32 = 166;
+    const OP_LOGICAL_AND: u32 = 167;
+    const OP_LOGICAL_NOT: u32 = 168;
+    const OP_SELECT: u32 = 169;
+    const OP_IEQUAL: u32 = 170;
+    const OP_INOT_EQUAL: u32 = 171;
+    const OP_UGT: u32 = 172;
+    const OP_SGT: u32 = 173;
+    const OP_UGE: u32 = 174;
+    const OP_SGE: u32 = 175;
+    const OP_ULT: u32 = 176;
+    const OP_SLT: u32 = 177;
+    const OP_ULE: u32 = 178;
+    const OP_SLE: u32 = 179;
+    const OP_BITWISE_OR: u32 = 197;
+    const OP_BITWISE_XOR: u32 = 198;
+    const OP_BITWISE_AND: u32 = 199;
+    const OP_BRANCH_CONDITIONAL: u32 = 250;
+
+    let instructions = seal::instructions(module)?;
+    let words_of = |i: &seal::Instruction| &module[i.start..i.start + i.words];
+
+    let mut bool_ty: Option<u32> = None;
+    let mut true_id: Option<u32> = None;
+    let mut false_id: Option<u32> = None;
+    // `int_types[ty] = width` (32 or 64)
+    let mut int_types = HashMap::<u32, u32>::new();
+    // `(bits, width)` where `bits` is masked to `width` bits
+    let mut const_int = HashMap::<u32, (u64, u32)>::new();
+    let mut const_bool = HashMap::<u32, bool>::new();
+    let mut composites = HashMap::<u32, Vec<u32>>::new();
+
+    for i in &instructions {
+        let w = words_of(i);
+        match i.opcode {
+            OP_TYPE_BOOL if w.len() >= 2 => bool_ty = Some(w[1]),
+            OP_TYPE_INT if w.len() >= 4 && (w[2] == 32 || w[2] == 64) => {
+                int_types.insert(w[1], w[2]);
+            }
+            OP_CONSTANT_TRUE if w.len() >= 3 => {
+                true_id = Some(w[2]);
+                const_bool.insert(w[2], true);
+            }
+            OP_CONSTANT_FALSE if w.len() >= 3 => {
+                false_id = Some(w[2]);
+                const_bool.insert(w[2], false);
+            }
+            OP_CONSTANT if w.len() >= 4 => {
+                if let Some(&width) = int_types.get(&w[1]) {
+                    let val = if width == 64 && w.len() >= 5 {
+                        u64::from(w[3]) | (u64::from(w[4]) << 32)
+                    } else {
+                        u64::from(w[3])
+                    };
+                    const_int.insert(w[2], (val, width));
+                }
+            }
+            OP_CONSTANT_NULL if w.len() >= 3 => {
+                if Some(w[1]) == bool_ty {
+                    const_bool.insert(w[2], false);
+                } else if let Some(&width) = int_types.get(&w[1]) {
+                    const_int.insert(w[2], (0, width));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let as_signed = |val: u64, width: u32| -> i64 {
+        if width == 32 {
+            (val as u32 as i32) as i64
+        } else {
+            val as i64
+        }
+    };
+    let mask_width = |val: u64, width: u32| -> u64 {
+        if width == 32 {
+            val & 0xffff_ffff
+        } else {
+            val
+        }
+    };
+
+    // Propagate through pure SSA ops (up to 4 iterations for nested extracts/selects).
+    for _ in 0..4 {
+        let mut changed = false;
+        for i in &instructions {
+            let w = words_of(i);
+            match i.opcode {
+                OP_COMPOSITE_CONSTRUCT if w.len() >= 4 => {
+                    if !composites.contains_key(&w[2]) {
+                        composites.insert(w[2], w[3..].to_vec());
+                        changed = true;
+                    }
+                }
+                OP_COPY_OBJECT if w.len() >= 4 => {
+                    if let Some(&v) = const_int.get(&w[3]) {
+                        if const_int.insert(w[2], v).is_none() {
+                            changed = true;
+                        }
+                    } else if let Some(&b) = const_bool.get(&w[3]) {
+                        if const_bool.insert(w[2], b).is_none() {
+                            changed = true;
+                        }
+                    } else if let Some(elems) = composites.get(&w[3]).cloned() {
+                        if composites.insert(w[2], elems).is_none() {
+                            changed = true;
+                        }
+                    }
+                }
+                OP_COMPOSITE_EXTRACT if w.len() >= 5 => {
+                    let mut cur = w[3];
+                    let mut ok = true;
+                    for &idx in &w[4..] {
+                        if let Some(elems) = composites.get(&cur) {
+                            if let Some(&next) = elems.get(idx as usize) {
+                                cur = next;
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok {
+                        if let Some(&v) = const_int.get(&cur) {
+                            if const_int.insert(w[2], v).is_none() {
+                                changed = true;
+                            }
+                        } else if let Some(&b) = const_bool.get(&cur) {
+                            if const_bool.insert(w[2], b).is_none() {
+                                changed = true;
+                            }
+                        } else if let Some(elems) = composites.get(&cur).cloned() {
+                            if composites.insert(w[2], elems).is_none() {
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                OP_UCONVERT | OP_BITCAST if w.len() >= 4 => {
+                    if let (Some(&dst_w), Some(&(val, _))) = (int_types.get(&w[1]), const_int.get(&w[3])) {
+                        if const_int.insert(w[2], (mask_width(val, dst_w), dst_w)).is_none() {
+                            changed = true;
+                        }
+                    }
+                }
+                OP_SCONVERT if w.len() >= 4 => {
+                    if let (Some(&dst_w), Some(&(val, src_w))) = (int_types.get(&w[1]), const_int.get(&w[3])) {
+                        let s = as_signed(val, src_w) as u64;
+                        if const_int.insert(w[2], (mask_width(s, dst_w), dst_w)).is_none() {
+                            changed = true;
+                        }
+                    }
+                }
+                OP_IADD | OP_ISUB | OP_IMUL | OP_BITWISE_OR | OP_BITWISE_XOR | OP_BITWISE_AND
+                    if w.len() >= 5 =>
+                {
+                    if let (Some(&(a, wa)), Some(&(b, _))) = (const_int.get(&w[3]), const_int.get(&w[4])) {
+                        let res = match i.opcode {
+                            OP_IADD => a.wrapping_add(b),
+                            OP_ISUB => a.wrapping_sub(b),
+                            OP_IMUL => a.wrapping_mul(b),
+                            OP_BITWISE_OR => a | b,
+                            OP_BITWISE_XOR => a ^ b,
+                            OP_BITWISE_AND => a & b,
+                            _ => unreachable!(),
+                        };
+                        if const_int.insert(w[2], (mask_width(res, wa), wa)).is_none() {
+                            changed = true;
+                        }
+                    }
+                }
+                OP_IEQUAL | OP_INOT_EQUAL | OP_UGT | OP_SGT | OP_UGE | OP_SGE | OP_ULT | OP_SLT
+                | OP_ULE | OP_SLE
+                    if w.len() >= 5 =>
+                {
+                    if let (Some(&(a, wa)), Some(&(b, wb))) = (const_int.get(&w[3]), const_int.get(&w[4])) {
+                        if wa == wb {
+                            let res = match i.opcode {
+                                OP_IEQUAL => a == b,
+                                OP_INOT_EQUAL => a != b,
+                                OP_UGT => a > b,
+                                OP_SGT => as_signed(a, wa) > as_signed(b, wb),
+                                OP_UGE => a >= b,
+                                OP_SGE => as_signed(a, wa) >= as_signed(b, wb),
+                                OP_ULT => a < b,
+                                OP_SLT => as_signed(a, wa) < as_signed(b, wb),
+                                OP_ULE => a <= b,
+                                OP_SLE => as_signed(a, wa) <= as_signed(b, wb),
+                                _ => unreachable!(),
+                            };
+                            if const_bool.insert(w[2], res).is_none() {
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                OP_LOGICAL_NOT if w.len() >= 4 => {
+                    if let Some(&b) = const_bool.get(&w[3]) {
+                        if const_bool.insert(w[2], !b).is_none() {
+                            changed = true;
+                        }
+                    }
+                }
+                OP_LOGICAL_EQUAL | OP_LOGICAL_NOT_EQUAL if w.len() >= 5 => {
+                    if let (Some(&a), Some(&b)) = (const_bool.get(&w[3]), const_bool.get(&w[4])) {
+                        let res = if i.opcode == OP_LOGICAL_EQUAL { a == b } else { a != b };
+                        if const_bool.insert(w[2], res).is_none() {
+                            changed = true;
+                        }
+                    }
+                }
+                OP_LOGICAL_AND if w.len() >= 5 => {
+                    let res = match (const_bool.get(&w[3]), const_bool.get(&w[4])) {
+                        (Some(&false), _) | (_, Some(&false)) => Some(false),
+                        (Some(&true), Some(&true)) => Some(true),
+                        _ => None,
+                    };
+                    if let Some(res) = res {
+                        if const_bool.insert(w[2], res).is_none() {
+                            changed = true;
+                        }
+                    }
+                }
+                OP_LOGICAL_OR if w.len() >= 5 => {
+                    let res = match (const_bool.get(&w[3]), const_bool.get(&w[4])) {
+                        (Some(&true), _) | (_, Some(&true)) => Some(true),
+                        (Some(&false), Some(&false)) => Some(false),
+                        _ => None,
+                    };
+                    if let Some(res) = res {
+                        if const_bool.insert(w[2], res).is_none() {
+                            changed = true;
+                        }
+                    }
+                }
+                OP_SELECT if w.len() >= 6 => {
+                    if let Some(&cond) = const_bool.get(&w[3]) {
+                        let chosen = if cond { w[4] } else { w[5] };
+                        if let Some(&v) = const_int.get(&chosen) {
+                            if const_int.insert(w[2], v).is_none() {
+                                changed = true;
+                            }
+                        } else if let Some(&b) = const_bool.get(&chosen) {
+                            if const_bool.insert(w[2], b).is_none() {
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let mut out = module.to_vec();
+    let mut folded_any = false;
+    for i in &instructions {
+        if i.opcode == OP_BRANCH_CONDITIONAL && i.words >= 4 {
+            let cond = module[i.start + 1];
+            if let Some(&val) = const_bool.get(&cond) {
+                let replacement = if val { true_id } else { false_id };
+                if let Some(rep) = replacement {
+                    if rep != cond {
+                        out[i.start + 1] = rep;
+                        folded_any = true;
+                    }
+                }
+            }
+        }
+    }
+    if !folded_any {
+        return Ok(module.to_vec());
+    }
+    Ok(out)
+}
+
+/// Remove write-only `Function`-scope `OpVariable`s, their dead `OpStore`s and
+/// `OpAccessChain`s, and zero-use pure SSA instructions left behind after
+/// `InlineExhaustive` + `SSARewrite` (Issue #724).
+///
+/// Unlike `spirv-opt`'s `AggressiveDCEPass`, this pass works on modules using
+/// `SPV_KHR_maximal_reconvergence` and `SPV_KHR_workgroup_memory_explicit_layout`
+/// while strictly leaving `Workgroup`, `Private`, `PhysicalStorageBuffer`,
+/// barriers, atomics, and subgroup operations untouched.
+fn eliminate_dead_function_locals(module: &[u32]) -> Result<Vec<u32>, seal::MalformedModule> {
+    const OP_NAME: u32 = 5;
+    const OP_MEMBER_NAME: u32 = 6;
+    const OP_EXT_INST_IMPORT: u32 = 11;
+    const OP_EXT_INST: u32 = 12;
+    const OP_FUNCTION: u32 = 54;
+    const OP_FUNCTION_END: u32 = 56;
+    const OP_VARIABLE: u32 = 59;
+    const OP_LOAD: u32 = 61;
+    const OP_STORE: u32 = 62;
+    const OP_ACCESS_CHAIN: u32 = 65;
+    const OP_IN_BOUNDS_ACCESS_CHAIN: u32 = 66;
+    const OP_DECORATE: u32 = 71;
+    const OP_MEMBER_DECORATE: u32 = 72;
+    const OP_COPY_OBJECT: u32 = 83;
+    const OP_DECORATE_ID: u32 = 332;
+    const OP_DECORATE_STRING: u32 = 5632;
+    const OP_MEMBER_DECORATE_STRING: u32 = 5633;
+    const OP_FMA_KHR: u32 = 4427;
+    const STORAGE_FUNCTION: u32 = 7;
+
+    let instructions = seal::instructions(module)?;
+    let words_of = |i: &seal::Instruction| &module[i.start..i.start + i.words];
+
+    // Identify `GLSL.std.450` ext-inst import ID (all GLSL.std.450 ops are pure).
+    let mut glsl_std_450 = std::collections::HashSet::<u32>::new();
+    for i in &instructions {
+        if i.opcode == OP_EXT_INST_IMPORT {
+            let w = words_of(i);
+            if w.len() >= 3 {
+                let bytes: Vec<u8> = w[2..]
+                    .iter()
+                    .flat_map(|word| word.to_le_bytes())
+                    .take_while(|&b| b != 0)
+                    .collect();
+                if bytes == b"GLSL.std.450" {
+                    glsl_std_450.insert(w[1]);
+                }
+            }
+        }
+    }
+
+    let is_annotation_or_name = |op: u32| {
+        matches!(
+            op,
+            OP_NAME
+                | OP_MEMBER_NAME
+                | OP_DECORATE
+                | OP_MEMBER_DECORATE
+                | OP_DECORATE_ID
+                | OP_DECORATE_STRING
+                | OP_MEMBER_DECORATE_STRING
+        )
+    };
+
+    // Strict allowlist of pure side-effect-free SPIR-V opcodes inside a function.
+    let is_pure_ssa = |op: u32, w: &[u32], func_ptrs: &std::collections::HashSet<u32>| -> bool {
+        match op {
+            // Pure GLSL.std.450 math intrinsics (Fma, Exp, Sqrt, Pack/Unpack, etc.)
+            OP_EXT_INST => w.len() >= 4 && glsl_std_450.contains(&w[3]),
+            // Loads from Function-scope variables/access-chains only (never Workgroup/PSB)
+            OP_LOAD => w.len() == 4 && func_ptrs.contains(&w[3]),
+            // Access chains / copies / composite / vector / conversion / arithmetic / bitwise / logic / cmp / phi / undef
+            44 | 65 | 66 | 77..=83 | 109..=199 | 245 | OP_FMA_KHR => true,
+            _ => false,
+        }
+    };
+
+    // Collect indices of instructions inside function bodies.
+    let mut in_func = vec![false; instructions.len()];
+    let mut inside = false;
+    for (idx, i) in instructions.iter().enumerate() {
+        if i.opcode == OP_FUNCTION {
+            inside = true;
+            continue;
+        }
+        if i.opcode == OP_FUNCTION_END {
+            inside = false;
+            continue;
+        }
+        if inside {
+            in_func[idx] = true;
+        }
+    }
+
+    let mut dead = vec![false; instructions.len()];
+    let mut dead_ids = std::collections::HashSet::<u32>::new();
+
+    // Fixed-point loop: alternate write-only Function-var elimination and pure
+    // zero-use SSA DCE. Usually converges in 3-6 iterations.
+    loop {
+        let mut changed = false;
+
+        // 1. Track all live Function-scope variables and derived pointers.
+        let mut ptr_root = HashMap::<u32, u32>::new();
+        let mut func_vars = std::collections::HashSet::<u32>::new();
+        for (idx, i) in instructions.iter().enumerate() {
+            if dead[idx] || !in_func[idx] {
+                continue;
+            }
+            let w = words_of(i);
+            if i.opcode == OP_VARIABLE && w.len() >= 4 && w[3] == STORAGE_FUNCTION {
+                func_vars.insert(w[2]);
+                ptr_root.insert(w[2], w[2]);
+            }
+        }
+        loop {
+            let mut grew = false;
+            for (idx, i) in instructions.iter().enumerate() {
+                if dead[idx] || !in_func[idx] {
+                    continue;
+                }
+                let w = words_of(i);
+                if matches!(i.opcode, OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN | OP_COPY_OBJECT)
+                    && w.len() >= 4
+                {
+                    if let Some(&root) = ptr_root.get(&w[3]) {
+                        if ptr_root.insert(w[2], root).is_none() {
+                            grew = true;
+                        }
+                    }
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+
+        // Mark any Function variable whose address (or derived pointer) is read
+        // or escapes (anything other than OpStore's target operand or deriving
+        // another pointer).
+        let mut read_roots = std::collections::HashSet::<u32>::new();
+        for (idx, i) in instructions.iter().enumerate() {
+            if dead[idx] || is_annotation_or_name(i.opcode) {
+                continue;
+            }
+            let w = words_of(i);
+            match i.opcode {
+                OP_VARIABLE if w.len() >= 4 && w[3] == STORAGE_FUNCTION => {
+                    if w.len() >= 5 {
+                        if let Some(&root) = ptr_root.get(&w[4]) {
+                            read_roots.insert(root);
+                        }
+                    }
+                }
+                OP_STORE if w.len() >= 3 => {
+                    // Operand 1 (`w[1]`) is the target pointer; operand 2 (`w[2]`)
+                    // is the value being stored (a pointer value would escape).
+                    if let Some(&root) = ptr_root.get(&w[2]) {
+                        read_roots.insert(root);
+                    }
+                }
+                OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN | OP_COPY_OBJECT if w.len() >= 4 => {
+                    // Base pointer (`w[3]`) is tracked in `ptr_root`; any other
+                    // operand referencing a pointer marks it read.
+                    for &word in &w[4..] {
+                        if let Some(&root) = ptr_root.get(&word) {
+                            read_roots.insert(root);
+                        }
+                    }
+                }
+                _ => {
+                    // Conservative scan of operands (skip result type/id where present).
+                    let op_start = if w.len() >= 3 && !matches!(i.opcode, 246..=255 | 224 | 225 | 62..=64) {
+                        3
+                    } else {
+                        1
+                    };
+                    for &word in &w[op_start.min(w.len())..] {
+                        if let Some(&root) = ptr_root.get(&word) {
+                            read_roots.insert(root);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Kill unread Function variables, their derived pointers, and stores to them.
+        if func_vars.len() > read_roots.len() {
+            for (idx, i) in instructions.iter().enumerate() {
+                if dead[idx] || !in_func[idx] {
+                    continue;
+                }
+                let w = words_of(i);
+                let kill = match i.opcode {
+                    OP_VARIABLE if w.len() >= 4 && w[3] == STORAGE_FUNCTION => {
+                        !read_roots.contains(&w[2])
+                    }
+                    OP_STORE if w.len() >= 3 => {
+                        ptr_root.get(&w[1]).is_some_and(|root| !read_roots.contains(root))
+                    }
+                    OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN | OP_COPY_OBJECT if w.len() >= 4 => {
+                        ptr_root.get(&w[2]).is_some_and(|root| !read_roots.contains(root))
+                    }
+                    _ => false,
+                };
+                if kill {
+                    dead[idx] = true;
+                    if i.opcode != OP_STORE && w.len() >= 3 {
+                        dead_ids.insert(w[2]);
+                    }
+                    changed = true;
+                }
+            }
+        }
+
+        // 2. Pure zero-use SSA DCE inside functions.
+        let func_ptrs: std::collections::HashSet<u32> = ptr_root.keys().copied().collect();
+        let mut pure_defs = HashMap::<u32, usize>::new();
+        for (idx, i) in instructions.iter().enumerate() {
+            if dead[idx] || !in_func[idx] {
+                continue;
+            }
+            let w = words_of(i);
+            if w.len() >= 3 && is_pure_ssa(i.opcode, w, &func_ptrs) {
+                pure_defs.insert(w[2], idx);
+            }
+        }
+        let mut used = std::collections::HashSet::<u32>::new();
+        for (idx, i) in instructions.iter().enumerate() {
+            if dead[idx] || is_annotation_or_name(i.opcode) {
+                continue;
+            }
+            let w = words_of(i);
+            // Skip non-ID instructions (extensions, capabilities, source, constants).
+            if matches!(i.opcode, 2..=11 | 14..=17 | 43 | 46 | 50 | 317 | 330 | 331) {
+                continue;
+            }
+            // Start scanning operands after the instruction's own result ID so a
+            // definition never marks itself used.
+            let start = match i.opcode {
+                // No result ID: OpStore, OpCopyMemory*, OpControlBarrier, OpMemoryBarrier,
+                // OpAtomicStore, branch/switch/return/selection/loop merge, coopMatStore.
+                62..=64 | 224 | 225 | 228 | 246 | 247 | 249..=255 | 4458 => 1,
+                // OpExtInst: w[1]=ty, w[2]=id, w[3]=set, w[4]=opcode_lit, w[5..]=arg IDs.
+                OP_EXT_INST => 5,
+                // OpCompositeExtract: w[1]=ty, w[2]=id, w[3]=composite_id, w[4..]=literal indices.
+                81 => {
+                    if w.len() >= 4 && pure_defs.contains_key(&w[3]) {
+                        used.insert(w[3]);
+                    }
+                    continue;
+                }
+                // OpCompositeInsert: w[1]=ty, w[2]=id, w[3]=obj, w[4]=comp, w[5..]=literal indices.
+                82 => {
+                    if w.len() >= 4 && pure_defs.contains_key(&w[3]) {
+                        used.insert(w[3]);
+                    }
+                    if w.len() >= 5 && pure_defs.contains_key(&w[4]) {
+                        used.insert(w[4]);
+                    }
+                    continue;
+                }
+                // OpVectorShuffle: w[1]=ty, w[2]=id, w[3]=v1, w[4]=v2, w[5..]=literal comps.
+                79 => {
+                    if w.len() >= 4 && pure_defs.contains_key(&w[3]) {
+                        used.insert(w[3]);
+                    }
+                    if w.len() >= 5 && pure_defs.contains_key(&w[4]) {
+                        used.insert(w[4]);
+                    }
+                    continue;
+                }
+                // OpLabel has only w[1]=id.
+                248 => continue,
+                _ => 3,
+            };
+            for &word in &w[start.min(w.len())..] {
+                if pure_defs.contains_key(&word) {
+                    used.insert(word);
+                }
+            }
+        }
+        for (id, idx) in pure_defs {
+            if !used.contains(&id) {
+                dead[idx] = true;
+                dead_ids.insert(id);
+                changed = true;
+            }
+        }
+
+        if !changed {
+            break;
+        }
+    }
+
+    if dead_ids.is_empty() && !dead.iter().any(|&d| d) {
+        return Ok(module.to_vec());
+    }
+
+    let mut out = Vec::with_capacity(module.len());
+    out.extend_from_slice(&module[..5]);
+    for (idx, i) in instructions.iter().enumerate() {
+        if dead[idx] {
+            continue;
+        }
+        let w = words_of(i);
+        if is_annotation_or_name(i.opcode) && w.len() >= 2 && dead_ids.contains(&w[1]) {
+            continue;
+        }
+        out.extend_from_slice(w);
+    }
+    Ok(out)
 }
 
 /// Eliminate `WorkgroupMemoryExplicitLayoutKHR` from shipped SPIR-V whenever
@@ -3895,5 +4756,92 @@ void main() {{ SEISMIC_KERNEL(); }}
         )
         .expect("aliased two-shared shader forms");
         assert_eq!(inspect(&two), (2, 2, true, true));
+    }
+
+    /// Issue #724: under `inline_calls = true` with
+    /// `SPV_KHR_maximal_reconvergence` and aliased
+    /// `SPV_KHR_workgroup_memory_explicit_layout` blocks, post-inline struct
+    /// access-chain promotion + integer/bool constant folding + dead Function
+    /// local elimination must:
+    /// 1. Fold dead branches gated on constant struct fields (eliminating the
+    ///    dead branch's sentinel constant),
+    /// 2. Reclaim dead `Function`-scope variables/stores left by `SSARewrite`,
+    /// 3. Preserve aliased `Workgroup` stores (never deleting cross-block shared
+    ///    writes), and
+    /// 4. Preserve mutable field-stored structs and pass `spirv-val`.
+    #[test]
+    fn inline_calls_folds_struct_constants_reclaims_dead_locals_and_preserves_aliased_shared() {
+        const OP_CONSTANT: u32 = 43;
+        const OP_FUNCTION_CALL: u32 = 57;
+        const OP_VARIABLE: u32 = 59;
+        const STORAGE_WORKGROUP: u32 = 4;
+        const STORAGE_FUNCTION: u32 = 7;
+        const DEAD_SENTINEL: u32 = 0x5A5A_1234;
+
+        let glsl = "\
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shared_memory_block : require
+#extension GL_KHR_shader_subgroup_basic : require
+layout(local_size_x = 32) in;
+layout(push_constant, scalar) uniform push_t { uint64_t dst; uint n; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer out_u32_t { uint v; };
+shared aliased_u32_t { uint sh_u32[32]; };
+shared aliased_f32_t { float sh_f32[32]; };
+struct cfg_t { int mode; uint64_t dst; };
+struct walk_t { uint idx; uint acc; };
+void helper(cfg_t c, uint tid) {
+    walk_t w = walk_t(tid, 0u);
+    for (uint i = 0u; i < 4u; ++i) {
+        w.acc += w.idx;
+        w.idx += 1u;
+    }
+    uint val = w.acc;
+    if (c.mode == 1) {
+        val ^= 0x5A5A1234u;
+    }
+    sh_u32[tid] = floatBitsToUint(float(val));
+    barrier();
+    out_u32_t(c.dst + uint64_t(tid) * 4ul).v = floatBitsToUint(sh_f32[tid ^ 1u]);
+}
+void main() {
+    const cfg_t c = cfg_t(0, dst);
+    helper(c, gl_LocalInvocationIndex);
+}
+";
+        let env = crate::seal::Environment {
+            maximal_reconvergence: true,
+            inline_calls: true,
+            ..ENVIRONMENT
+        };
+        let module = compile(glsl, "main", env).expect("inline_calls shader forms");
+        validate(&module).expect("formed module passes spirv-val");
+
+        let insns = seal::instructions(&module).unwrap();
+        let calls = insns.iter().filter(|i| i.opcode == OP_FUNCTION_CALL).count();
+        assert_eq!(calls, 0, "all helper calls must be inlined");
+        let has_dead_sentinel = insns
+            .iter()
+            .any(|i| i.opcode == OP_CONSTANT && i.words == 4 && module[i.start + 3] == DEAD_SENTINEL);
+        assert!(
+            !has_dead_sentinel,
+            "dead struct-constant branch sentinel 0x{DEAD_SENTINEL:08x} must be folded and pruned"
+        );
+        let wg_vars = insns
+            .iter()
+            .filter(|i| i.opcode == OP_VARIABLE && i.words >= 4 && module[i.start + 3] == STORAGE_WORKGROUP)
+            .count();
+        assert_eq!(wg_vars, 2, "both aliased Workgroup blocks must be preserved");
+        let fn_vars = insns
+            .iter()
+            .filter(|i| i.opcode == OP_VARIABLE && i.words >= 4 && module[i.start + 3] == STORAGE_FUNCTION)
+            .count();
+        assert!(
+            fn_vars <= 4,
+            "dead Function variables must be reclaimed, found {fn_vars}"
+        );
     }
 }

@@ -97,19 +97,21 @@ void vision_patch_stem_first() {
 void vision_patch_stem_last() {
     const uint h = uint(SEISMIC_DIM_H);
     const bool two = SEISMIC_DIM_S == 1;
-    const vision_epilogue out_ = vision_stem(SEISMIC_RESULT_0_OUT, SEISMIC_RESULT_0_STRIDE_0,
-        SEISMIC_DIM_NB == 1, SEISMIC_PTR(SEISMIC_BUFFER_BIAS), BIAS_KIND,
+    const bool biased = SEISMIC_DIM_NB == 1;
+    const bool has_table = SEISMIC_DIM_NT == 1;
+    const vision_stem_out out_ = vision_stem_out(SEISMIC_RESULT_0_OUT, SEISMIC_RESULT_0_STRIDE_0,
+        biased ? SEISMIC_PTR(SEISMIC_BUFFER_BIAS) : 0ul, BIAS_KIND,
         two ? SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PARTIAL) : 0ul, uint64_t(h),
-        SEISMIC_DIM_NT == 1 ? SEISMIC_PTR(SEISMIC_BUFFER_TABLE) : 0ul,
+        has_table ? SEISMIC_PTR(SEISMIC_BUFFER_TABLE) : 0ul,
         TABLE_KIND, SEISMIC_PTR(SEISMIC_BUFFER_INDICES), SEISMIC_PTR(SEISMIC_BUFFER_COEFFICIENTS));
     if (two) {
         const projection_weights w = vision_weights(SEISMIC_PTR(SEISMIC_BUFFER_NEXT_FRAME_WEIGHT),
             PACKETS_W1_STACKED_ROWS, STEM_K);
-        vision_gemm(PACKETS_W1, stem_frame(1u), out_, w, uint(SEISMIC_DIM_M), h, STEM_K, gl_WorkGroupID.y,
-            gl_WorkGroupID.x);
+        vision_stem_gemm(PACKETS_W1, stem_frame(1u), out_, biased, true, has_table,
+            w, uint(SEISMIC_DIM_M), h, STEM_K, gl_WorkGroupID.y, gl_WorkGroupID.x);
     } else {
         const projection_weights w = vision_weights(SEISMIC_PTR(SEISMIC_BUFFER_FRAME_WEIGHT), PACKETS_W0_ROWS, STEM_K);
-        vision_gemm(PACKETS_W0, stem_frame(0u), out_, w, uint(SEISMIC_DIM_M), h, STEM_K, gl_WorkGroupID.y,
-            gl_WorkGroupID.x);
+        vision_stem_gemm(PACKETS_W0, stem_frame(0u), out_, biased, false, has_table,
+            w, uint(SEISMIC_DIM_M), h, STEM_K, gl_WorkGroupID.y, gl_WorkGroupID.x);
     }
 }

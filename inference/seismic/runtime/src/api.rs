@@ -6,63 +6,77 @@ use seismic_compiler::errors::{ExecutionError, InvocationError};
 use seismic_lang::registry::BackendName;
 use std::fmt;
 
+/// Upper bound on concurrent Vulkan pipeline-compilation workers.
+///
+/// Vulkan driver backends (Mesa ANV `brw_fs`, Mesa RADV ACO/LLVM, AMD LLPC)
+/// can allocate multi-gigabyte compiler scratch and saturate host CPU cores
+/// per concurrent `vkCreateComputePipelines` call, freezing interactive
+/// laptops during first-load shader formation (Issue #724). Capping Vulkan
+/// concurrency at 4 workers preserves parallel shader formation while bounding
+/// peak compiler RAM and preserving desktop CPU headroom.
+const VULKAN_MAX_FORMATION_WORKERS: usize = 4;
+
 /// Maximum concurrent program-formation workers safe for `backend` given
 /// `host_threads` and live OS-managed host RAM availability
 /// (`os_available_bytes`).
 ///
-/// Vulkan (`glslang` + `spirv-tools` + driver LLPC LLVM pipeline compilation)
-/// and CUDA (`nvrtc` / `ptxas`) hold substantial host RAM per concurrent
-/// compile thread. On high-core-count machines with tight OS-visible RAM (such
-/// as asymmetric BIOS-split Windows APUs with 32 threads and 32 GiB OS RAM),
-/// running all `host_threads` compilers simultaneously exhausts OS RAM and
-/// aborts the process. Reserving `min(os_available / 4, 4 GiB)` for the OS and
-/// sizing each concurrent compiler at 2 GiB (Vulkan) or 1 GiB (CUDA) prevents
-/// host OOM while preserving full parallelism when OS RAM is ample.
+/// Vulkan (`glslang` + `spirv-tools` + driver pipeline compilation) and CUDA
+/// (`nvrtc` / `ptxas`) hold substantial host RAM per concurrent compile
+/// thread. On high-core-count machines with tight OS-visible RAM (such as
+/// asymmetric BIOS-split Windows APUs with 32 threads and 32 GiB OS RAM) or
+/// heavy Mesa ANV/RADV drivers (Issue #724), running too many compilers
+/// simultaneously exhausts OS RAM or locks up the desktop. Reserving
+/// `min(os_available / 4, 4 GiB)` for the OS, sizing each concurrent compiler
+/// at 3 GiB (Vulkan, capped at [`VULKAN_MAX_FORMATION_WORKERS`]) or 1 GiB
+/// (CUDA), prevents host OOM and desktop stalls while keeping Metal and CPU
+/// unchanged.
 pub fn formation_worker_count(
     host_threads: usize,
     os_available_bytes: u64,
     backend: BackendName,
 ) -> usize {
     let host_threads = host_threads.max(1);
-    let per_worker = match backend {
-        BackendName::Vulkan => 2 << 30,
-        BackendName::Cuda => 1 << 30,
+    let (per_worker, max_workers) = match backend {
+        BackendName::Vulkan => (3 << 30, VULKAN_MAX_FORMATION_WORKERS),
+        BackendName::Cuda => (1 << 30, host_threads),
         BackendName::Metal | BackendName::Cpu => return host_threads,
     };
     let os_reserve = (os_available_bytes / 4).min(4 << 30);
     let usable = os_available_bytes.saturating_sub(os_reserve);
     let affordable = usize::try_from(usable / per_worker).unwrap_or(usize::MAX);
-    affordable.clamp(1, host_threads)
+    affordable.clamp(1, host_threads.min(max_workers))
 }
 
 #[cfg(test)]
 mod formation_worker_tests {
     use super::*;
 
-    /// Issue #568: high-core-count machines with tight OS-visible RAM (e.g.
-    /// 32-thread Strix Halo with 96 GiB BIOS VRAM and 32 GiB Windows OS RAM)
-    /// must bound concurrent Vulkan/CUDA shader compilers by live OS RAM while
-    /// keeping full parallelism when OS RAM is ample and leaving Metal/CPU
-    /// unchanged.
+    /// Issues #568 and #724: high-core-count machines with tight OS-visible RAM
+    /// or heavy Vulkan driver compilers (Mesa ANV/RADV, AMD LLPC) must bound
+    /// concurrent Vulkan/CUDA shader compilers by live OS RAM (and cap Vulkan
+    /// at `VULKAN_MAX_FORMATION_WORKERS`) while leaving Metal/CPU unchanged.
     #[test]
     fn formation_worker_count_bounds_vulkan_and_cuda_by_os_ram() {
         const GIB: u64 = 1 << 30;
-        // 32-thread Strix Halo 96/32 with 20 GiB free OS RAM:
-        // reserve 4 GiB -> 16 GiB usable -> 8 Vulkan compilers, 16 CUDA compilers.
-        assert_eq!(formation_worker_count(32, 20 * GIB, BackendName::Vulkan), 8);
+        // 32-thread laptop/APU with 20 GiB free OS RAM:
+        // reserve 4 GiB -> 16 GiB usable -> 4 Vulkan compilers (capped), 16 CUDA compilers.
+        assert_eq!(formation_worker_count(32, 20 * GIB, BackendName::Vulkan), 4);
         assert_eq!(formation_worker_count(32, 20 * GIB, BackendName::Cuda), 16);
 
-        // Tight 8 GiB free OS RAM: reserve 2 GiB -> 6 GiB usable -> 3 Vulkan, 6 CUDA.
-        assert_eq!(formation_worker_count(32, 8 * GIB, BackendName::Vulkan), 3);
+        // Tight 8 GiB free OS RAM: reserve 2 GiB -> 6 GiB usable -> 2 Vulkan, 6 CUDA.
+        assert_eq!(formation_worker_count(32, 8 * GIB, BackendName::Vulkan), 2);
         assert_eq!(formation_worker_count(32, 8 * GIB, BackendName::Cuda), 6);
 
         // Critical 2 GiB free OS RAM: floors at 1.
         assert_eq!(formation_worker_count(32, 2 * GIB, BackendName::Vulkan), 1);
         assert_eq!(formation_worker_count(32, 2 * GIB, BackendName::Cuda), 1);
 
-        // Ample 96 GiB free OS RAM: full 32 threads preserved.
-        assert_eq!(formation_worker_count(32, 96 * GIB, BackendName::Vulkan), 32);
+        // Ample 96 GiB free OS RAM: Vulkan stays bounded at 4; CUDA keeps all 32.
+        assert_eq!(formation_worker_count(32, 96 * GIB, BackendName::Vulkan), 4);
         assert_eq!(formation_worker_count(32, 96 * GIB, BackendName::Cuda), 32);
+
+        // Small core count below Vulkan cap respects host_threads.
+        assert_eq!(formation_worker_count(2, 96 * GIB, BackendName::Vulkan), 2);
 
         // Metal and CPU are unaffected by the Vulkan/CUDA compiler cap.
         assert_eq!(formation_worker_count(32, 8 * GIB, BackendName::Metal), 32);
