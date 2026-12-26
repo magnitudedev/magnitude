@@ -1,0 +1,78 @@
+diff --git a/dist/cjs/internal/commandExecutor.js b/dist/cjs/internal/commandExecutor.js
+index 4ba67b41eff47b03f6af854bf2c651cd46793b61..002edc454a3456fa2bd06bf6cbb1d230a6165481 100644
+--- a/dist/cjs/internal/commandExecutor.js
++++ b/dist/cjs/internal/commandExecutor.js
+@@ -30,6 +30,17 @@ const toPlatformError = (method, error, command) => {
+   }, "");
+   return (0, _error.handleErrnoException)("Command", method)(error, [flattened]);
+ };
++// When a process exits, Node discards piped output that nothing is listening for, so listen from the moment it starts.
++const holdOutput = handle => {
++  for (const stream of [handle.stdout, handle.stderr]) stream?.on("readable", _Function.constUndefined);
++};
++// Output nobody read is discarded, as Node would have done; a reader still attached keeps its stream.
++const releaseOutput = handle => {
++  for (const stream of [handle.stdout, handle.stderr]) {
++    stream?.off("readable", _Function.constUndefined);
++    if (stream?.listenerCount("readable") === 0) stream.resume();
++  }
++};
+ const ProcessProto = {
+   [CommandExecutor.ProcessTypeId]: CommandExecutor.ProcessTypeId,
+   ...Inspectable.BaseProto,
+@@ -55,6 +66,7 @@ const runCommand = fileSystem => command => {
+             },
+             detached: process.platform !== "win32"
+           });
++          holdOutput(handle);
+           handle.on("error", err => {
+             resume(Effect.fail(toPlatformError("spawn", err, command)));
+           });
+@@ -99,7 +111,7 @@ const runCommand = fileSystem => command => {
+             }
+             return Effect.void;
+           });
+-        }))), Effect.map(([handle, exitCodeDeferred]) => {
++        }).pipe(Effect.ensuring(Effect.sync(() => releaseOutput(handle)))))), Effect.map(([handle, exitCodeDeferred]) => {
+           let stdin = Sink.drain;
+           if (handle.stdin !== null) {
+             stdin = (0, _sink.fromWritable)(() => handle.stdin, err => toPlatformError("toWritable", toError(err), command));
+diff --git a/dist/esm/internal/commandExecutor.js b/dist/esm/internal/commandExecutor.js
+index 0b60da66c81ca7b6d40f31d1f33b26d6d76a277e..2e3b1d9a4552a2b0a8bc88dec245b126613e29d5 100644
+--- a/dist/esm/internal/commandExecutor.js
++++ b/dist/esm/internal/commandExecutor.js
+@@ -23,6 +23,17 @@ const toPlatformError = (method, error, command) => {
+   }, "");
+   return handleErrnoException("Command", method)(error, [flattened]);
+ };
++// When a process exits, Node discards piped output that nothing is listening for, so listen from the moment it starts.
++const holdOutput = handle => {
++  for (const stream of [handle.stdout, handle.stderr]) stream?.on("readable", constUndefined);
++};
++// Output nobody read is discarded, as Node would have done; a reader still attached keeps its stream.
++const releaseOutput = handle => {
++  for (const stream of [handle.stdout, handle.stderr]) {
++    stream?.off("readable", constUndefined);
++    if (stream?.listenerCount("readable") === 0) stream.resume();
++  }
++};
+ const ProcessProto = {
+   [CommandExecutor.ProcessTypeId]: CommandExecutor.ProcessTypeId,
+   ...Inspectable.BaseProto,
+@@ -48,6 +59,7 @@ const runCommand = fileSystem => command => {
+             },
+             detached: process.platform !== "win32"
+           });
++          holdOutput(handle);
+           handle.on("error", err => {
+             resume(Effect.fail(toPlatformError("spawn", err, command)));
+           });
+@@ -92,7 +104,7 @@ const runCommand = fileSystem => command => {
+             }
+             return Effect.void;
+           });
+-        }))), Effect.map(([handle, exitCodeDeferred]) => {
++        }).pipe(Effect.ensuring(Effect.sync(() => releaseOutput(handle)))))), Effect.map(([handle, exitCodeDeferred]) => {
+           let stdin = Sink.drain;
+           if (handle.stdin !== null) {
+             stdin = fromWritable(() => handle.stdin, err => toPlatformError("toWritable", toError(err), command));

@@ -1,8 +1,9 @@
 import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, stat, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
+import { CommandExecutor, makeExecutor } from "@effect/platform/CommandExecutor"
 import { BunContext } from "@effect/platform-bun"
-import { Effect, Either, Option } from "effect"
+import { Effect, Either, Layer, Option } from "effect"
 import { describe, expect, it } from "vitest"
 import type { ContentBlock } from "@magnitudedev/acn-protocol/schemas/agent-event"
 import { BlobId, ToolCallId } from "@magnitudedev/acn-protocol/schemas/identifier"
@@ -442,6 +443,27 @@ describe.runIf(process.platform === "win32")("shell on Windows", () => {
     await new Promise((resolve) => setTimeout(resolve, 1000))
     expect(() => process.kill(pid, 0)).toThrow()
   }, 30_000)
+})
+
+describe("searches on a busy machine", () => {
+  const readAfterExit = Layer.effect(CommandExecutor, Effect.map(CommandExecutor, (executor) =>
+    makeExecutor((command) => executor.start(command).pipe(
+      Effect.tap((process) => process.exitCode.pipe(Effect.zipRight(Effect.sleep("50 millis")))),
+    )))).pipe(Layer.provideMerge(BunContext.layer))
+
+  const runLate = <I>(tool: Tool<I>, input: I, root: string) =>
+    Effect.runPromise(Effect.either(tool.execute(input, context(root))).pipe(Effect.provide(readAfterExit)))
+
+  it("keeps matches and errors when ripgrep exits before its output is read", async () => {
+    const root = await mkdtemp(join(tmpdir(), "magnitude-tools-"))
+    await writeFile(join(root, "notes.txt"), "needle\n")
+    const matches = await runLate(grepTool, { pattern: "needle" }, root)
+    expect(Either.isRight(matches) && bodyText(matches.right)).toBe(`${join(root, "notes.txt")}:1: needle`)
+    const found = await runLate(globTool, { pattern: "*.txt" }, root)
+    expect(Either.isRight(found) && bodyText(found.right)).toBe(join(root, "notes.txt"))
+    const bad = await runLate(grepTool, { pattern: "foo(" }, root)
+    expect(Either.isLeft(bad) && failText(bad.left)).toContain("unclosed group")
+  })
 })
 
 describe("output cuts and centralized capper", () => {
