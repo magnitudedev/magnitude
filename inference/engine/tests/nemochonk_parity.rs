@@ -1674,7 +1674,7 @@ fn nemochonk_2gpu_auto_mesh_e2e() {
                         .expect("ReadyEngine::new");
                     Ok((engine, handle))
                 }
-                Ok(LoadAttempt::Unprepared) => {
+                Ok(LoadAttempt::Unprepared { .. }) => {
                     let _ = handle.join();
                     panic!("connect_worker unexpectedly returned Unprepared with ServeDefaults");
                 }

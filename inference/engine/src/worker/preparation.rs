@@ -24,6 +24,7 @@ use crate::error::{LoadError, PreviewError};
 use crate::execution::LoadAttempt;
 use crate::options::ExecutionManifest;
 use magnitude_executor::{UnpreparedUnits, pinned_tuning};
+use magnitude_scheduler::PrefillAllowance;
 use magnitude_service_utils::worker_ipc::{
     SpawnedWorkerChild, WorkerChildProcess, WorkerDiagnostics, clone_command, spawn_worker_child,
 };
@@ -266,10 +267,15 @@ where
     if pinned_tuning::tunes_nothing() {
         return Ok((serve_defaults(&mut load)?, Preparation::Unneeded));
     }
-    if let LoadAttempt::Loaded(loaded) = load(UnpreparedUnits::Report)? {
-        return Ok((*loaded, Preparation::Unneeded));
+    let planned_prefill_rows = match load(UnpreparedUnits::Report)? {
+        LoadAttempt::Loaded(loaded) => return Ok((*loaded, Preparation::Unneeded)),
+        LoadAttempt::Unprepared { planned_prefill_rows } => planned_prefill_rows,
+    };
+    let mut searched = manifest.clone();
+    if let Some(rows) = planned_prefill_rows {
+        searched.service.prefill = PrefillAllowance::Explicit(rows);
     }
-    let preparation = prepare(manifest, start_prepare, prepare_progress)?;
+    let preparation = prepare(&searched, start_prepare, prepare_progress)?;
     Ok((serve_defaults(&mut load)?, preparation))
 }
 
@@ -334,7 +340,7 @@ fn serve_defaults<L>(
 ) -> Result<L, LoadError> {
     match load(UnpreparedUnits::ServeDefaults)? {
         LoadAttempt::Loaded(loaded) => Ok(*loaded),
-        LoadAttempt::Unprepared => Err(LoadError::Internal {
+        LoadAttempt::Unprepared { .. } => Err(LoadError::Internal {
             reason: "a load serving canonical defaults stopped unprepared".into(),
         }),
     }
@@ -513,7 +519,7 @@ mod tests {
             Ok(match (unprepared, missing.get()) {
                 (UnpreparedUnits::Report, true) => {
                     events.borrow_mut().push("load reported unprepared");
-                    LoadAttempt::Unprepared
+                    LoadAttempt::Unprepared { planned_prefill_rows: None }
                 }
                 (UnpreparedUnits::Report, false) => {
                     events.borrow_mut().push("load (reporting) loaded");
@@ -594,6 +600,55 @@ mod tests {
                 "load (defaults) loaded"
             ]
         );
+    }
+
+    #[test]
+    fn a_prepare_searches_the_prefill_rows_the_unprepared_load_planned() {
+        let manifest = manifest(Some("kernels".into()));
+        for (planned_prefill_rows, searched) in [
+            (Some(1024), PrefillAllowance::Explicit(1024)),
+            (Some(512), PrefillAllowance::Explicit(512)),
+            (None, manifest.service.prefill),
+        ] {
+            let (asked, received) = std::sync::mpsc::channel();
+            let (loaded, preparation) = load_prepared(
+                &manifest,
+                |unprepared| {
+                    Ok(match unprepared {
+                        UnpreparedUnits::Report => LoadAttempt::Unprepared { planned_prefill_rows },
+                        UnpreparedUnits::ServeDefaults => LoadAttempt::Loaded(Box::new(())),
+                    })
+                },
+                move || {
+                    let (host_end, worker_end) = channel_pair();
+                    std::thread::spawn(move || {
+                        let (mut receiver, mut sender) = worker_end.split();
+                        let Ok(Some(HostMessage::Hello { .. })) = receiver.receive() else {
+                            panic!("the host greets first");
+                        };
+                        let Ok(Some(HostMessage::Prepare { manifest })) = receiver.receive() else {
+                            panic!("the host asks this worker for a Prepare");
+                        };
+                        asked.send(manifest.service.prefill).unwrap();
+                        sender
+                            .send(WorkerMessage::Hello {
+                                build: EngineBuild::current(),
+                            })
+                            .unwrap();
+                        sender.send(WorkerMessage::Prepared).unwrap();
+                    });
+                    Ok(WorkerProcess {
+                        transport: host_end,
+                        retire: |_| Ok(WorkerEnd::Unobserved),
+                    })
+                },
+                |_| {},
+            )
+            .unwrap();
+            assert_eq!(loaded, ());
+            assert!(matches!(preparation, Preparation::Prepared));
+            assert_eq!(received.recv().unwrap(), searched);
+        }
     }
 
     /// A Prepare that fails, is killed, or cannot be started never fails the

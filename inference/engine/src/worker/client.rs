@@ -492,7 +492,7 @@ impl State {
             | WorkerMessage::LoadProgress { .. }
             | WorkerMessage::Ready { .. }
             | WorkerMessage::Prepared
-            | WorkerMessage::Unprepared
+            | WorkerMessage::Unprepared { .. }
             | WorkerMessage::LoadFailed { .. } => return Err("load message after readiness".into()),
             WorkerMessage::Attempting { .. }
             | WorkerMessage::Probed
@@ -728,7 +728,9 @@ pub fn connect_worker(
         match receive(&mut receiver, ended, lost)? {
             WorkerMessage::LoadProgress { progress: current } => progress(current),
             WorkerMessage::Ready { ready } => break ready,
-            WorkerMessage::Unprepared => return Ok(LoadAttempt::Unprepared),
+            WorkerMessage::Unprepared { planned_prefill_rows } => {
+                return Ok(LoadAttempt::Unprepared { planned_prefill_rows })
+            }
             WorkerMessage::LoadFailed { error } => return Err(error),
             _ => return Err(lost(Lost::broke("unexpected message during load"))),
         }
