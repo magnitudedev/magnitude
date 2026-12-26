@@ -921,9 +921,11 @@ projection dense for vulkan:
         SUB_N in [32, 64] default 32,
         form STAGE in [0, 1] default 0,
         form DECODE in [0, 1] default greatest where DECODE == 0 or any(W, axis(W, CODES) == 8 and axis(W, CODE_HIGH_BITS) > 0),
+        arithmetic form DP4A in [0, 1] default 0 reference 0,
         arithmetic SPLIT in [1, 2, 4] default greatest where SPLIT == 1 or (SPLIT == 2 and ORDERED_ANY == 0 and GATHERED == 0 and any(W, axis(W, CODES) == 8) and K >= 2048 and G * tiles(W, ceil_div(N, 128)) < device.units) for single)
     where dense_bytes(A) == 2
     where (LANES != 8 or TRELLIS_ANY == 1)
+    where (DP4A == 0 or (ORDERED_ANY == 0 and device.matrix == 0 and device.signed_dot == 1))
     where (ROWS != 4 or each(W, axis(W, CODES) != 8))
     where (STAGE == 0 or LANES < 32)
     where (ORDERED_ANY == 0 or SIMDGROUPS <= 16)

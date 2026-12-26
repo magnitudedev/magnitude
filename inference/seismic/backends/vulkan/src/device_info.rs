@@ -881,6 +881,7 @@ struct Queried {
     /// shape (`matrix_shapes`).
     cooperative_matrix_f16_16x16x16: bool,
     integer_dot_product_4x8_mixed_signedness_accelerated: bool,
+    integer_dot_product_4x8_signed_accelerated: bool,
     shader_buffer_float32_atomic_add: bool,
     shader_shared_int64_atomics: bool,
     shader_denorm_preserve_float32: bool,
@@ -948,6 +949,9 @@ impl seismic_lang::device::vulkan::Queries for Queried {
     }
     fn integer_dot_product_4x8_mixed_signedness_accelerated(&self) -> Option<bool> {
         Some(self.integer_dot_product_4x8_mixed_signedness_accelerated)
+    }
+    fn integer_dot_product_4x8_signed_accelerated(&self) -> Option<bool> {
+        Some(self.integer_dot_product_4x8_signed_accelerated)
     }
     fn shader_buffer_float32_atomic_add(&self) -> Option<bool> {
         Some(self.shader_buffer_float32_atomic_add)
@@ -1202,6 +1206,7 @@ pub(crate) fn describe(
     );
     let on = |value: vk::Bool32| value == vk::TRUE;
     let mixed_dot = on(v13.integer_dot_product4x8_bit_packed_mixed_signedness_accelerated);
+    let signed_dot = on(v13.integer_dot_product4x8_bit_packed_signed_accelerated);
     let amd_compute_units = has_amd_cores
         .then(|| {
             u64::from(amd_cores.shader_engine_count)
@@ -1249,6 +1254,7 @@ pub(crate) fn describe(
         cooperative_matrix: usable_cooperative_matrix,
         cooperative_matrix_f16_16x16x16: usable_cooperative_matrix && matrix_shapes(instance, physical),
         integer_dot_product_4x8_mixed_signedness_accelerated: mixed_dot,
+        integer_dot_product_4x8_signed_accelerated: signed_dot,
         shader_buffer_float32_atomic_add: on(atomic_float.shader_buffer_float32_atomic_add),
         shader_shared_int64_atomics: on(f12.shader_shared_int64_atomics),
         shader_denorm_preserve_float32: on(v12.shader_denorm_preserve_float32),
@@ -1640,6 +1646,7 @@ mod tests {
             cooperative_matrix: usable,
             cooperative_matrix_f16_16x16x16: usable,
             integer_dot_product_4x8_mixed_signedness_accelerated: false,
+            integer_dot_product_4x8_signed_accelerated: false,
             shader_buffer_float32_atomic_add: true,
             shader_shared_int64_atomics: true,
             shader_denorm_preserve_float32: true,
@@ -1687,6 +1694,7 @@ mod tests {
             cooperative_matrix: true,
             cooperative_matrix_f16_16x16x16: true,
             integer_dot_product_4x8_mixed_signedness_accelerated: true,
+            integer_dot_product_4x8_signed_accelerated: true,
             shader_buffer_float32_atomic_add: true,
             shader_shared_int64_atomics: true,
             shader_denorm_preserve_float32: true,
@@ -1815,6 +1823,7 @@ mod tests {
             cooperative_matrix: false,
             cooperative_matrix_f16_16x16x16: false,
             integer_dot_product_4x8_mixed_signedness_accelerated: false,
+            integer_dot_product_4x8_signed_accelerated: false,
             shader_buffer_float32_atomic_add: false,
             shader_shared_int64_atomics: true,
             shader_denorm_preserve_float32: true,
@@ -1878,6 +1887,7 @@ mod tests {
             cooperative_matrix: true,
             cooperative_matrix_f16_16x16x16: true,
             integer_dot_product_4x8_mixed_signedness_accelerated: true,
+            integer_dot_product_4x8_signed_accelerated: true,
             shader_buffer_float32_atomic_add: true,
             shader_shared_int64_atomics: true,
             shader_denorm_preserve_float32: true,
@@ -2208,6 +2218,7 @@ mod tests {
             cooperative_matrix: false,
             cooperative_matrix_f16_16x16x16: false,
             integer_dot_product_4x8_mixed_signedness_accelerated: false,
+            integer_dot_product_4x8_signed_accelerated: false,
             shader_buffer_float32_atomic_add: false,
             shader_shared_int64_atomics: false,
             shader_denorm_preserve_float32: true,
