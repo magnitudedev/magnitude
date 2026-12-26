@@ -3,6 +3,7 @@ import { Path } from "@effect/platform/Path"
 import { Effect, Option, Schema } from "effect"
 import { imageMediaTypeFromFilename } from "@magnitudedev/acn-protocol/schemas/attachments"
 import type { ContentBlock } from "@magnitudedev/acn-protocol/schemas/agent-event"
+import { imageInfo } from "../images"
 import { documentText, isDocument } from "./documents"
 import { accentTwin, nearMisses, resolvePath } from "./paths"
 import { defineTool, failure, fileBlock, success, textBlock, type ToolContext } from "./tool"
@@ -40,7 +41,7 @@ export const readTool = defineTool({
   description: () => [
     "Read a file or list a folder on the user's computer.",
     "Files come back with numbered lines (`N: text`), at most 2000 lines at a time; continue a long file with `offset`.",
-    "Images (png, jpg, webp, gif) come back as images you can see.",
+    "Images (png, jpg, webp) come back as images you can see.",
     "PDFs, Word documents (docx), PowerPoint presentations (pptx) and Excel workbooks (xlsx) come back as their text: pages, slides with their notes, sheets as tables with every formula and its result.",
     "A folder comes back as its entries, folders ending in `/`.",
     "Use glob to find files by name and grep to search their contents; read is for a path you know.",
@@ -95,9 +96,9 @@ const readFound = (target: string, info: File.Info, input: typeof ReadInput.Type
       return yield* Effect.fail(failure(`${target} is ${Math.round(Number(info.size) / 1024 / 1024)} MB, too large to read whole.`))
     }
 
-    const mediaType = imageMediaTypeFromFilename(target)
-    if (mediaType !== null) {
-      const bytes = yield* fs.readFile(target).pipe(Effect.mapError(() => failure(`${target} could not be read.`)))
+    const bytes = yield* fs.readFile(target).pipe(Effect.mapError(() => failure(`${target} could not be read.`)))
+    const hasNul = bytes.subarray(0, 8192).includes(0)
+    if (imageMediaTypeFromFilename(target) !== null || (hasNul && Option.isSome(imageInfo(bytes)))) {
       const image = yield* context.saveImage({ name: path.basename(target), bytes })
       return success([fileBlock(image)], {
         _tag: "file_read",
@@ -109,10 +110,9 @@ const readFound = (target: string, info: File.Info, input: typeof ReadInput.Type
       })
     }
 
-    const bytes = yield* fs.readFile(target).pipe(Effect.mapError(() => failure(`${target} could not be read.`)))
     const document = yield* documentText(target, bytes)
     const utf16 = (bytes[0] === 0xff && bytes[1] === 0xfe) || (bytes[0] === 0xfe && bytes[1] === 0xff)
-    if (Option.isNone(document) && !utf16 && bytes.subarray(0, 8192).includes(0)) {
+    if (Option.isNone(document) && !utf16 && hasNul) {
       return yield* Effect.fail(isDocument(target)
         ? failure(`${target} could not be opened as a document.`)
         : failure(`${target} is a binary file.`))

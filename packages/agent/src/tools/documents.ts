@@ -208,8 +208,36 @@ const READERS: Record<string, (bytes: Uint8Array) => Effect.Effect<DocumentText,
   xlsm: sheetsText,
 }
 
-/** Whether a file is a document whose text can be read: PDF, Word, PowerPoint or Excel. */
+/** Whether a file's name says it is a document whose text can be read: PDF, Word, PowerPoint or Excel. */
 export const isDocument = (path: string) => extensionOf(path) in READERS
+
+const OFFICE_FOLDERS = { "word/": "docx", "ppt/": "pptx", "xl/": "xlsx" } as const
+
+/** The names of a ZIP archive's entries, from its central directory. */
+const zipEntryNames = (bytes: Uint8Array): ReadonlyArray<string> => {
+  const buffer = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  const end = buffer.lastIndexOf("PK\x05\x06", undefined, "latin1")
+  if (end === -1 || end + 22 > buffer.length) return []
+  const names: Array<string> = []
+  let at = buffer.readUInt32LE(end + 16)
+  for (let left = buffer.readUInt16LE(end + 10); left > 0; left -= 1) {
+    if (at + 46 > buffer.length || buffer.readUInt32LE(at) !== 0x02014b50) return []
+    const nameLength = buffer.readUInt16LE(at + 28)
+    names.push(buffer.toString("utf8", at + 46, at + 46 + nameLength))
+    at += 46 + nameLength + buffer.readUInt16LE(at + 30) + buffer.readUInt16LE(at + 32)
+  }
+  return names
+}
+
+/** The reader for a document whose name has no document extension, such as a chat attachment saved under its ID. */
+const formatOfContent = (bytes: Uint8Array): string | undefined => {
+  const signature = Buffer.from(bytes.subarray(0, 5)).toString("latin1")
+  if (signature === "%PDF-") return "pdf"
+  if (!signature.startsWith("PK\x03\x04")) return undefined
+  const names = zipEntryNames(bytes)
+  if (!names.includes("[Content_Types].xml")) return undefined
+  return Object.entries(OFFICE_FOLDERS).find(([folder]) => names.some((name) => name.startsWith(folder)))?.[1]
+}
 
 /**
  * The last few documents read, by their bytes: the agent reads a long document a page at a time, and
@@ -218,13 +246,14 @@ export const isDocument = (path: string) => extensionOf(path) in READERS
 const recent: Array<{ readonly key: string; readonly text: DocumentText }> = []
 const RECENT_DOCUMENTS = 4
 
-const contentKey = (path: string, bytes: Uint8Array) => `${extensionOf(path)}:${bytes.length}:${createHash("sha1").update(bytes).digest("base64url")}`
+const contentKey = (format: string, bytes: Uint8Array) => `${format}:${bytes.length}:${createHash("sha1").update(bytes).digest("base64url")}`
 
 /** The text of a document, or none when it is not one or cannot be parsed. */
 export const documentText = (path: string, bytes: Uint8Array): Effect.Effect<Option.Option<DocumentText>> => {
-  const reader = READERS[extensionOf(path)]
-  if (reader === undefined) return Effect.succeedNone
-  const key = contentKey(path, bytes)
+  const format = isDocument(path) ? extensionOf(path) : formatOfContent(bytes)
+  const reader = format === undefined ? undefined : READERS[format]
+  if (format === undefined || reader === undefined) return Effect.succeedNone
+  const key = contentKey(format, bytes)
   const cached = recent.find((entry) => entry.key === key)
   if (cached !== undefined) return Effect.succeedSome(cached.text)
   return reader(bytes).pipe(
