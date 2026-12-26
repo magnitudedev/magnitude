@@ -459,10 +459,61 @@ fn prepared(device: &Device, graph: driver::Graph) -> Result<driver::GraphExec, 
     Ok(exec)
 }
 
+/// Conservative upper bound for a CUDA device whose per-process graph-pool
+/// slope cannot be isolated (e.g. Linux unified-memory CUDA without NVML such
+/// as Jetson Orin), preserving the device's actual allocation `granule`.
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+const fn unmeasured_with_granule(granule: u64) -> GraphCost {
+    match UNMEASURED {
+        GraphCost::Pooled { graph, launch, .. } => GraphCost::Pooled {
+            graph,
+            launch,
+            granule,
+        },
+        other => other,
+    }
+}
+
+/// How [`Holdings::of`] observes a device's graph-pool memory growth.
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HoldingsBasis {
+    /// Per-process NVML GPU memory (Linux with NVML + visible PID).
+    ProcessNvml,
+    /// `cuMemGetInfo` (`total - free`): per-process WDDM budget on Windows, or
+    /// discrete VRAM on Linux when NVML per-process accounting is unavailable.
+    DeviceMemoryInfo,
+    /// Non-Windows unified-memory CUDA (`memory_is_host`) without per-process
+    /// NVML (for example Jetson/Tegra or a container PID namespace on GB10):
+    /// `cuMemGetInfo` reflects whole-system host RAM, which moves with OS page
+    /// cache and every process on the machine and cannot isolate graph slopes.
+    UnobservableHostMemory,
+}
+
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+const fn choose_holdings_basis(
+    is_windows: bool,
+    memory_is_host: bool,
+    has_nvml_process_bytes: bool,
+) -> HoldingsBasis {
+    if is_windows {
+        HoldingsBasis::DeviceMemoryInfo
+    } else if has_nvml_process_bytes {
+        HoldingsBasis::ProcessNvml
+    } else if memory_is_host {
+        HoldingsBasis::UnobservableHostMemory
+    } else {
+        HoldingsBasis::DeviceMemoryInfo
+    }
+}
+
 /// What the device holds that a slope reads: this process's memory on it as
-/// NVML counts it, or, where NVML counts no process, everything it holds.
-/// Windows reads no NVML: under WDDM the device's reading is this process's
-/// own budget.
+/// NVML counts it, or, where NVML counts no process on a discrete/WDDM device,
+/// everything it holds. Windows reads no NVML: under WDDM the device's reading
+/// is this process's own budget. On non-Windows unified-memory devices without
+/// per-process NVML (`HoldingsBasis::UnobservableHostMemory`), [`Self::of`]
+/// returns `Ok(None)` so [`measure`] never runs its calibration loop against
+/// whole-system host RAM.
 enum Holdings {
     #[cfg(not(target_os = "windows"))]
     Process(crate::nvml::NvmlDevice, u32),
@@ -471,17 +522,22 @@ enum Holdings {
 
 impl Holdings {
     #[cfg(target_os = "windows")]
-    fn of(_device: &Device) -> Result<Self, ExecutionError> {
-        Ok(Self::Device)
+    fn of(_device: &Device) -> Result<Option<Self>, ExecutionError> {
+        Ok(Some(Self::Device))
     }
 
     #[cfg(not(target_os = "windows"))]
-    fn of(device: &Device) -> Result<Self, ExecutionError> {
+    fn of(device: &Device) -> Result<Option<Self>, ExecutionError> {
         let uuid = crate::profile::describe(device.ordinal()).map_err(failure)?.uuid;
         let pid = std::process::id();
-        Ok(match crate::nvml::NvmlDevice::open(uuid) {
-            Some(nvml) if nvml.process_bytes(pid).is_ok() => Self::Process(nvml, pid),
-            _ => Self::Device,
+        let nvml = crate::nvml::NvmlDevice::open(uuid).filter(|nvml| nvml.process_bytes(pid).is_ok());
+        Ok(match choose_holdings_basis(false, device.memory_is_host(), nvml.is_some()) {
+            HoldingsBasis::ProcessNvml => Some(Self::Process(
+                nvml.expect("HoldingsBasis::ProcessNvml requires an open NVML device"),
+                pid,
+            )),
+            HoldingsBasis::DeviceMemoryInfo => Some(Self::Device),
+            HoldingsBasis::UnobservableHostMemory => None,
         })
     }
 
@@ -497,6 +553,15 @@ impl Holdings {
 fn measure(device: &Device, programs: &CudaPtxPrograms) -> Result<GraphCost, ExecutionError> {
     let context = device.context();
     let granule = driver::allocation_granularity(context).map_err(failure)?;
+    let Some(holdings) = Holdings::of(device)? else {
+        let bound = unmeasured_with_granule(granule);
+        tracing::warn!(
+            ordinal = device.ordinal(),
+            ?bound,
+            "NVML per-process memory is unavailable on unified-memory CUDA; using conservative graph-cost bound"
+        );
+        return Ok(bound);
+    };
     let (source, entry) = KERNEL;
     let entry = ProgramEntry::named(entry);
     let source = ProgramSource {
@@ -509,7 +574,6 @@ fn measure(device: &Device, programs: &CudaPtxPrograms) -> Result<GraphCost, Exe
     let mut word = [0u8; 8];
     let mut parameters = [word.as_mut_ptr().cast::<c_void>()];
     let launch = node(function, &mut parameters);
-    let holdings = Holdings::of(device)?;
     let held = || holdings.read(device);
     let mut kept = Vec::new();
     // What each graph of `count` nodes takes, a slope over as many as span
@@ -661,7 +725,9 @@ mod tests {
         // the driver would hand these; kept while it measures, so it takes
         // fresh memory too. Read as the calibration reads: the process's own
         // holdings, which no other process's work moves.
-        let holdings = Holdings::of(&device).unwrap();
+        let Some(holdings) = Holdings::of(&device).unwrap() else {
+            return;
+        };
         let before = holdings.read(&device).unwrap();
         let _instantiated = graphs.into_iter().map(|graph| prepared(&device, graph).unwrap()).collect::<Vec<_>>();
         let taken = holdings.read(&device).unwrap() - before;
@@ -1212,6 +1278,54 @@ mod tests {
             log: "transient".into(),
         };
         assert!(matches!(classify_jit_error(busy_jit), GraphSupportError::Busy(_)));
+    }
+
+    /// Issue #900: on non-Windows unified-memory CUDA without per-process NVML
+    /// (Jetson Orin / Tegra, or GB10 inside a container PID namespace), graph
+    /// holdings are unobservable through whole-system `cuMemGetInfo`, so
+    /// measurement returns `unmeasured_with_granule(granule)` instead of
+    /// failing or allocating graphs against host RAM noise.
+    #[test]
+    fn holdings_basis_marks_nvml_absent_linux_unified_cuda_unobservable() {
+        // Jetson Orin (Linux, unified, no NVML) -> unobservable, never DeviceMemoryInfo.
+        assert_eq!(
+            choose_holdings_basis(false, true, false),
+            HoldingsBasis::UnobservableHostMemory
+        );
+        // GB10 (Linux, unified, NVML visible) -> per-process NVML.
+        assert_eq!(
+            choose_holdings_basis(false, true, true),
+            HoldingsBasis::ProcessNvml
+        );
+        // Discrete Linux CUDA with NVML -> per-process NVML.
+        assert_eq!(
+            choose_holdings_basis(false, false, true),
+            HoldingsBasis::ProcessNvml
+        );
+        // Discrete Linux CUDA without NVML (e.g. container PID ns) -> discrete VRAM info.
+        assert_eq!(
+            choose_holdings_basis(false, false, false),
+            HoldingsBasis::DeviceMemoryInfo
+        );
+        // Windows WDDM (discrete or unified) -> per-process WDDM cuMemGetInfo.
+        assert_eq!(
+            choose_holdings_basis(true, false, false),
+            HoldingsBasis::DeviceMemoryInfo
+        );
+        assert_eq!(
+            choose_holdings_basis(true, true, false),
+            HoldingsBasis::DeviceMemoryInfo
+        );
+
+        assert_eq!(
+            unmeasured_with_granule(4 << 20),
+            GraphCost::Pooled {
+                graph: 256 << 10,
+                launch: 16 << 10,
+                granule: 4 << 20,
+            }
+        );
+        assert_eq!(unmeasured_with_granule(2 << 20), UNMEASURED);
     }
 
     /// On a live CUDA device, the graph-support probe completes cleanly end to

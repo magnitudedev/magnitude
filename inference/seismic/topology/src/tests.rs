@@ -9,7 +9,8 @@ use crate::fixtures::{
     rtx3090_granting, rtx3090_host, rtx3090_most_granted, rtx3090_uuid, rtx3090_volume,
     rtx3090_vulkan, rtx_spark_n1x_windows, ryzen_7530u_windows, ryzen_igpu_and_rtx4070, show,
     strix_halo_linux, strix_halo_windows, topology, uuid, volume, vulkan, windows_host,
-    A10_8Q_CUDA_USABLE, A10_8Q_VULKAN_HEAP, ARROW_LAKE_LINUX_HEAP, ARROW_LAKE_LINUX_UUID, GB,
+    A10_8Q_CUDA_USABLE, A10_8Q_VULKAN_HEAP, ARROW_LAKE_LINUX_HEAP, ARROW_LAKE_LINUX_UUID,
+    CUDA_DEVICE_GRANULARITY, GB,
     GB10_CUDA_TOTAL, GB10_HOST, GB10_UUID, GB10_VULKAN_HEAP, LUNAR_LAKE_HEAP,
     LUNAR_LAKE_MAX_ALLOCATION, LUNAR_LAKE_UUID, LUNAR_LAKE_WINDOWS_DEDICATED,
     LUNAR_LAKE_WINDOWS_HEAP, LUNAR_LAKE_WINDOWS_LUID, M4_PRO_REGISTRY, M4_PRO_WORKING_SET,
@@ -21,12 +22,12 @@ use crate::fixtures::{
     STRIX_HALO_WINDOWS_UUID,
 };
 use crate::model::{
-    Availability, CacheSize, DeviceMemory, DeviceTopology, Grant, GrantKind, GrantSource,
-    PhysicalIdentity, Reported, ReportedBy, StoreId, StoreKind,
+    Availability, CacheSize, DeviceMemory, DeviceTopology, ExecutorKind, Grant, GrantKind,
+    GrantSource, PhysicalIdentity, Reported, ReportedBy, StoreId, StoreKind,
 };
 use crate::placement::Contract;
 use crate::processors::HostNode;
-use crate::reports::Reports;
+use crate::reports::{CudaMemory, CudaReport, Reports};
 use crate::selector::ExecutorSelector;
 use crate::system::{FormFactor, HardwareIdentity, SystemIdentity};
 use seismic_lang::registry::BackendName;
@@ -212,6 +213,62 @@ fn gb10_places_every_executor_on_host_ram() {
                     ReportedBy::VulkanHeaps,
                     GrantKind::HostBudget,
                 )
+            )]
+        );
+    }
+    assert!(topology.transfer_paths().is_empty());
+}
+
+/// Issue #900 (NVIDIA Jetson Orin Nano Super 8 GB, ARM64 Linux, CUDA 13.2):
+/// an integrated Tegra CUDA GPU (`integrated: true`, `CudaMemory::Host`, no
+/// dedicated carve-out) places every contract on `StoreKind::HostRam` under
+/// `GrantKind::HostLimit` (`CudaTotalMemory`), has no separate `DeviceMemory`
+/// store (`vramBytes: null` = Unified), and shares the exact same unified-memory
+/// topology contract as Linux GB10 without requiring NVML.
+#[test]
+fn jetson_orin_nano_8gb_places_integrated_cuda_on_host_ram() {
+    const ORIN_HOST: u64 = 7_989_010_432;
+    const ORIN_UUID: [u8; 16] = [
+        0x09, 0x00, 0x87, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x09,
+        0x00,
+    ];
+    let mut reports = linux_host(ORIN_HOST);
+    reports.cpu_model = "ARM Cortex-A78AE".into();
+    reports.cuda.push(CudaReport {
+        uuid: ORIN_UUID,
+        luid: None,
+        name: "Orin".into(),
+        driver: "cuda driver 13.2".into(),
+        admission: Ok(()),
+        total: ORIN_HOST,
+        max_allocation: ORIN_HOST,
+        allocation_granularity: CUDA_DEVICE_GRANULARITY,
+        integrated: true,
+        prefers_direct_prefill: false,
+        l2: Some(2 << 20),
+        host_node: HostNode::Any,
+        memory: CudaMemory::Host,
+        kinds: gb10().cuda.remove(0).kinds,
+        properties: None,
+        peers: Vec::new(),
+    });
+    let topology = topology(&reports);
+    assert_consistent(&topology);
+    assert_eq!(topology.stores().len(), 1);
+    assert!(matches!(topology.stores()[0].kind(), StoreKind::HostRam));
+    let gpu = PhysicalIdentity::Uuid(ORIN_UUID);
+    let cuda = executor(&topology, BackendName::Cuda, &gpu);
+    assert_eq!(cuda.kind(), ExecutorKind::IntegratedGpu);
+    assert_eq!(cuda.availability(), &Availability::Available);
+    assert!(topology.shared_ranges_lie_in_device_memory(cuda));
+    assert!(topology.upload_covers_device_memory(cuda));
+    assert!(!crate::mirrors_upload_to_device(&topology, cuda));
+    for kind in Contract::ALL {
+        assert_eq!(
+            placement(&topology, cuda, kind),
+            [(
+                StoreKind::HostRam,
+                grant(ORIN_HOST, ReportedBy::CudaTotalMemory, GrantKind::HostLimit)
             )]
         );
     }

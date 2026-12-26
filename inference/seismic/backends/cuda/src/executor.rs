@@ -432,7 +432,8 @@ impl Device {
         let stream = Stream::new(&context).map_err(opening_error)?;
         let fill = Stream::new(&context).map_err(opening_error)?;
         let blocks = Arc::new(Blocks::new(context.clone(), stores.device.own()).map_err(opening_error)?);
-        if let Some(memory) = counted_driver_memory(context.ordinal() as u32).map_err(unavailable)? {
+        let descriptor = crate::profile::describe(context.ordinal() as u32)?;
+        if let Some(memory) = counted_driver_memory(&descriptor) {
             assert!(
                 context.driver_memory.set(memory).is_ok(),
                 "a context's driver memory is counted once, at its opening"
@@ -446,7 +447,6 @@ impl Device {
         ));
         let events = Arc::new(EventPool::new(&context).map_err(opening_error)?);
         let launch_limits = crate::profile::DeviceLaunchLimits::query(&context.driver, context.ordinal())?;
-        let descriptor = crate::profile::describe(context.ordinal() as u32)?;
         let memory_is_host = descriptor.memory_is_host();
         let prefers_direct_prefill = descriptor.prefers_direct_prefill();
         let luid = descriptor.luid;
@@ -1449,33 +1449,64 @@ pub(crate) fn allocation_error(
         }
     }
 }
-/// Where device `ordinal`'s memory is the host's, its driver's memory of
-/// this process, counted in the process's footprint while held: what its
-/// context holds, read from NVML once, and every allocation made on it.
-/// Windows reports no footprint at all.
+/// Resolve the initial per-context driver memory baseline for a unified-memory
+/// non-Windows CUDA device from NVML's per-process count: uses NVML's exact
+/// reading when available, and falls back to `0` (with a diagnostic warning
+/// message) when NVML is unavailable or cannot observe this process (for
+/// example Jetson/Tegra SoCs without NVML, or a container PID namespace where
+/// NVML does not list our PID). Subsequent allocations on the context
+/// (`cuMemAlloc`, managed/host-node blocks, modules, stack growth, and graph
+/// pools) are still tracked verbatim in `DriverMemory`.
+#[cfg(any(not(target_os = "windows"), test))]
+fn resolve_context_driver_memory(
+    nvml: Result<u64, crate::nvml::ProcessMemoryError>,
+) -> (u64, Option<String>) {
+    match nvml {
+        Ok(bytes) => (bytes, None),
+        Err(error) => (
+            0,
+            Some(format!(
+                "{error}; tracking CUDA driver allocations without NVML context baseline"
+            )),
+        ),
+    }
+}
+
+/// Where `descriptor`'s memory is the host's, its driver's memory of this
+/// process, counted in the process's footprint while held: what its context
+/// holds (read from NVML once when available, else `0`), and every allocation
+/// made on it. Windows reports no footprint at all.
 #[cfg(not(target_os = "windows"))]
 fn counted_driver_memory(
-    ordinal: u32,
-) -> Result<Option<Arc<seismic_native_target::process::DriverMemory>>, ExecutionError> {
-    let descriptor = crate::profile::describe(ordinal)
-        .map_err(|error| ExecutionError::SubmissionFailed(error.to_string()))?;
+    descriptor: &crate::DeviceDescriptor,
+) -> Option<Arc<seismic_native_target::process::DriverMemory>> {
     if !descriptor.memory_is_host() {
-        return Ok(None);
+        return None;
     }
-    seismic_native_target::process::count_driver_memory(u128::from_le_bytes(descriptor.uuid), || {
-        crate::nvml::context_bytes(descriptor.uuid)
-    })
-    .map(Some)
-    .map_err(|error| {
-        ExecutionError::SubmissionFailed(format!("the context's driver memory is unread: {error}"))
-    })
+    let ordinal = descriptor.ordinal;
+    let uuid = descriptor.uuid;
+    let Ok(memory) = seismic_native_target::process::count_driver_memory(
+        u128::from_le_bytes(uuid),
+        || -> Result<u64, std::convert::Infallible> {
+            let (bytes, fallback) = resolve_context_driver_memory(crate::nvml::context_bytes(uuid));
+            if let Some(reason) = fallback {
+                tracing::warn!(
+                    ordinal,
+                    reason = %reason,
+                    "CUDA unified-memory context baseline unavailable from NVML"
+                );
+            }
+            Ok(bytes)
+        },
+    );
+    Some(memory)
 }
 
 #[cfg(target_os = "windows")]
 fn counted_driver_memory(
-    _ordinal: u32,
-) -> Result<Option<Arc<seismic_native_target::process::DriverMemory>>, ExecutionError> {
-    Ok(None)
+    _descriptor: &crate::DeviceDescriptor,
+) -> Option<Arc<seismic_native_target::process::DriverMemory>> {
+    None
 }
 
 /// Opening the device failed on `error`: busy where the driver is out of
@@ -1904,5 +1935,54 @@ mod tests {
         });
         assert!(matches!(lost, Err(ExecutionError::DeviceLost(_))));
         assert!(!nvml_called, "NVML fallback must not run on fatal DeviceLost");
+    }
+
+    /// Issue #900 (NVIDIA Jetson Orin / NVML-absent unified-memory CUDA):
+    /// when NVML cannot report the context's baseline bytes (`Unavailable` on
+    /// Tegra, `Unlisted` in a container PID namespace, `Unsupported`, etc.),
+    /// `resolve_context_driver_memory` falls back to a `0` baseline with a
+    /// diagnostic reason instead of failing device open, while still preserving
+    /// exact NVML counts when available (e.g. GB10) and continuing to track
+    /// subsequent driver allocations in `DriverMemory`.
+    #[test]
+    fn resolve_context_driver_memory_falls_back_when_nvml_unavailable() {
+        use super::resolve_context_driver_memory;
+        use crate::nvml::ProcessMemoryError;
+
+        // GB10 / bare-metal Linux with NVML: exact baseline, no warning.
+        assert_eq!(resolve_context_driver_memory(Ok(262 << 20)), (262 << 20, None));
+
+        // Jetson Orin (no NVML), container PID namespace, or unsupported query:
+        // zero context baseline + diagnostic warning, never an error.
+        for error in [
+            ProcessMemoryError::Unavailable,
+            ProcessMemoryError::Unsupported,
+            ProcessMemoryError::Query(3),
+            ProcessMemoryError::Unlisted { pid: 42 },
+            ProcessMemoryError::Unreported { pid: 42 },
+        ] {
+            let expected_fragment = error.to_string();
+            let (bytes, warning) = resolve_context_driver_memory(Err(error));
+            assert_eq!(bytes, 0);
+            let warning = warning.expect("missing NVML context baseline must emit diagnostic");
+            assert!(
+                warning.contains(&expected_fragment),
+                "warning `{warning}` should include `{expected_fragment}`"
+            );
+        }
+
+        // Installing DriverMemory with a 0 baseline still tracks allocations verbatim.
+        let key = u128::from_le_bytes(*b"jetson-orin-900!");
+        let Ok(account) = seismic_native_target::process::count_driver_memory(
+            key,
+            || -> Result<u64, std::convert::Infallible> {
+                Ok(resolve_context_driver_memory(Err(ProcessMemoryError::Unavailable)).0)
+            },
+        );
+        assert_eq!(account.held_bytes(), 0);
+        account.allocated(64 << 20);
+        assert_eq!(account.held_bytes(), 64 << 20);
+        account.freed(64 << 20);
+        assert_eq!(account.held_bytes(), 0);
     }
 }

@@ -1744,6 +1744,8 @@ const MEM_ATTACH_GLOBAL: c_uint = 1;
 const MEM_ADVISE_SET_PREFERRED_LOCATION: c_int = 3;
 /// `CU_MEM_ADVISE_SET_ACCESSED_BY`.
 const MEM_ADVISE_SET_ACCESSED_BY: c_int = 5;
+/// `CUDA_ERROR_INVALID_VALUE`.
+const INVALID_VALUE: c_int = 1;
 /// `CUDA_ERROR_NOT_SUPPORTED`.
 const NOT_SUPPORTED: c_int = 801;
 
@@ -1868,13 +1870,28 @@ impl Drop for Managed {
 /// node (`CU_MEM_LOCATION_TYPE_HOST_NUMA`, CUDA 12.2).
 const HOST_NUMA_DRIVER: c_int = 12020;
 
+/// Classify whether probing `MemoryLocation::host_for_device` +
+/// `cuMemGetAllocationGranularity` confirms `CU_MEM_LOCATION_TYPE_HOST_NUMA`
+/// VMM support. `CUDA_ERROR_NOT_SUPPORTED` (801) and `CUDA_ERROR_INVALID_VALUE`
+/// (1) mean the platform/driver (such as Jetson/Tegra) does not support
+/// host-NUMA VMM allocations and should fall back to `RegisteredBlock`; other
+/// driver errors propagate.
+fn classify_host_numa_probe(probe: Result<u64, DriverError>) -> Result<bool, DriverError> {
+    match probe {
+        Ok(granule) => Ok(granule > 0),
+        Err(error) if matches!(error.code, NOT_SUPPORTED | INVALID_VALUE) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 /// Whether `context`'s device supports `cuMemCreate` physical allocations on
 /// its host NUMA node (`HostNodeBlock`), which a unified-memory CUDA host
 /// (Grace Blackwell GB10) reads at full device bandwidth (`242 GB/s` vs
 /// `160 GB/s` for `cuMemHostRegister`).
 pub(crate) fn can_create_host_node(context: &Context) -> Result<bool, DriverError> {
     let driver = &context.driver;
-    if driver.address_reserve.is_none()
+    if driver.memory_granularity.is_none()
+        || driver.address_reserve.is_none()
         || driver.address_free.is_none()
         || driver.physical_create.is_none()
         || driver.physical_release.is_none()
@@ -1885,7 +1902,13 @@ pub(crate) fn can_create_host_node(context: &Context) -> Result<bool, DriverErro
     {
         return Ok(false);
     }
-    Ok(driver.version()? >= HOST_NUMA_DRIVER)
+    if driver.version()? < HOST_NUMA_DRIVER {
+        return Ok(false);
+    }
+    classify_host_numa_probe(
+        MemoryLocation::host_for_device(driver, context.ordinal())
+            .and_then(|location| granularity(driver, location)),
+    )
 }
 
 /// One host-NUMA physical allocation (`cuMemCreate` at
@@ -3874,6 +3897,20 @@ mod tests {
         assert_eq!(device_memory_granularity(false, || panic!("a device without virtual memory is never queried")).unwrap(), LINEAR_PAGE);
         assert_eq!(device_memory_granularity(true, || Ok(4 << 20)).unwrap(), 4 << 20);
         assert_eq!(device_memory_granularity(true, refused).unwrap_err().code, 801);
+    }
+
+    #[test]
+    fn host_numa_probe_rejects_unsupported_platforms_and_propagates_fatal_errors() {
+        let err = |code| DriverError {
+            operation: "allocation granularity",
+            code,
+            description: "driver error".into(),
+        };
+        assert_eq!(classify_host_numa_probe(Ok(2 << 20)), Ok(true));
+        assert_eq!(classify_host_numa_probe(Ok(0)), Ok(false));
+        assert_eq!(classify_host_numa_probe(Err(err(NOT_SUPPORTED))), Ok(false));
+        assert_eq!(classify_host_numa_probe(Err(err(INVALID_VALUE))), Ok(false));
+        assert_eq!(classify_host_numa_probe(Err(err(700))).unwrap_err().code, 700);
     }
 
     #[test]
