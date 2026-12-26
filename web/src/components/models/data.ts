@@ -83,7 +83,7 @@ const activeDevicesLabel = (model: LocalModel): string | null => {
 
 /** One quant as this machine would run it, from its assessment. */
 export const quantView = (
-  quant: { readonly key: string; readonly name: string; readonly repository: string | null; readonly sizeBytes: number; readonly downloadBytes: number; readonly drafterBytes?: number; readonly drafterTarget?: DrafterTarget; readonly customContext?: number | null },
+  quant: { readonly key: string; readonly name: string; readonly repository: string | null; readonly sizeBytes: number; readonly downloadBytes: number; readonly drafterBytes?: number; readonly drafterTarget?: DrafterTarget; readonly customContext?: number | null; readonly onThisComputer?: string | null },
   assessment: LocalModelAssessment | null,
   memory: ServingMemory,
   measuring = false,
@@ -119,6 +119,7 @@ export const quantView = (
     placement: fits ? tiersOf(fits, memory) : [],
     ...(mesh && mesh.gpuCount > 1 ? { gpuCount: mesh.gpuCount, gpuSplits } : {}),
     ...(mesh?.singleGpuReason ? { singleGpuReason: mesh.singleGpuReason } : {}),
+    ...(quant.onThisComputer ? { onThisComputer: quant.onThisComputer } : {}),
     servedContext: fits?.served.contextLength ?? null,
     customContext: quant.customContext ?? null,
     tightFitContext,

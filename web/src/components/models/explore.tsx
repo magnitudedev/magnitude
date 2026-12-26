@@ -317,6 +317,7 @@ const useRepositoryQuants = (memory: ServingMemory) => function useOpened(
         repository,
         sizeBytes: version.sizeBytes,
         downloadBytes: version.downloadBytes,
+        onThisComputer: Option.getOrNull(version.onThisComputer),
         drafterTarget: {
           _tag: "Candidate",
           source,
@@ -532,12 +533,13 @@ export function useDownload(
   const byId = new Map<string, LocalModel>(Result.isSuccess(local) ? local.value.models.map(model => [model.modelId, model]) : [])
   const hiddenById = new Map<string, LocalModel>(Result.isSuccess(local) ? local.value.hidden.map(model => [model.modelId, model]) : [])
   return (model: OfferedModel, quant: QuantView) => {
-    const existing = byId.get(quant.key)
+    const existing = byId.get(quant.key) ?? (quant.onThisComputer ? byId.get(quant.onThisComputer) : undefined)
     const transfer = existing ? transferOf(existing) : undefined
     if (transfer) return <Button disabled><CircleNotchIcon className="motion-safe:animate-spin" />{transferLabel(transfer).text}</Button>
     if (existing && onThisComputer(existing)) return <Button disabled variant="outline"><CheckIcon />Downloaded</Button>
-    const hidden = hiddenById.get(quant.key)
+    const hidden = hiddenById.get(quant.key) ?? (quant.onThisComputer ? hiddenById.get(quant.onThisComputer) : undefined)
     if (hidden && onThisComputer(hidden)) return <Button variant="outline" onClick={() => unhide(hidden.modelId)}><EyeIcon />Show in Your models</Button>
+    if (quant.onThisComputer) return <Button disabled variant="outline"><CheckIcon />Downloaded</Button>
     const choice = effectiveContextChoice(quant, contextSelections)
     const downloadable = quant.fits || (choice._tag === "Fixed" && quant.tightFitContext != null)
     const context = choice._tag === "Fixed" ? Option.some(choice) : Option.none<ContextChoice>()

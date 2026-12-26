@@ -55,6 +55,8 @@ export interface QuantView {
   readonly gpuSplits?: readonly GpuSplitSlice[]
   /** Plain-English reason when the solver keeps a model on 1 GPU on a multi-GPU machine. */
   readonly singleGpuReason?: string | null
+  /** Local model ID when an inspected quant's exact bytes are already on this computer (even under a catalog or local ID). */
+  readonly onThisComputer?: string | null
 }
 
 export type GpuInterconnect = "nvlink" | "pcie_p2p" | "pcie"

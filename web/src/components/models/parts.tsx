@@ -322,7 +322,7 @@ export function visibleLadderRungs(
   const pinned = new Set<number>([center])
   const selectedIndex = selected === null ? -1 : quants.findIndex(quant => quant.key === selected)
   if (selectedIndex !== -1) pinned.add(selectedIndex)
-  quants.forEach((quant, index) => { if (owned.has(quant.key)) pinned.add(index) })
+  quants.forEach((quant, index) => { if (owned.has(quant.key) || Boolean(quant.onThisComputer)) pinned.add(index) })
   for (const mustKeep of pinned) {
     if (picked.has(mustKeep)) continue
     let drop: number | null = null
@@ -363,7 +363,7 @@ export function QuantLadder({ quants, selected, recommended, owned, limit, onSel
       return <button key={quant.key} type="button" disabled={!selectable} onClick={() => onSelect(quant.key)} title={quant.quality ?? undefined}
         className={cn("flex min-w-0 flex-col items-start rounded-lg border px-3 py-2.5 text-left", (!selectable && !quant.measuring) && "opacity-40", active ? "border-blue-600 bg-blue-50/60 ring-1 ring-blue-600/30 dark:border-blue-400 dark:bg-slate-800" : "border-slate-200 bg-white hover:border-slate-300 dark:border-slate-750 dark:bg-slate-850")}>
         <span className="flex w-full items-center justify-between gap-1 whitespace-nowrap text-[13px] font-medium"><span>{bitWidthLabel(quant.bits) ?? quant.name}</span>
-          {owned.has(quant.key) ? <Badge>Downloaded</Badge> : recommended === quant.key && <Badge tone="blue">Best</Badge>}</span>
+          {owned.has(quant.key) || Boolean(quant.onThisComputer) ? <Badge>Downloaded</Badge> : recommended === quant.key && <Badge tone="blue">Best</Badge>}</span>
         <span className="w-full truncate text-[11px] text-slate-500">{quantSource(quant)}</span>
         {tightOnly ? (
           <span className="w-full truncate text-[11px] text-slate-500">Fits at {formatContext(quant.tightFitContext!.tokens)}</span>
@@ -397,7 +397,7 @@ export function QuantList({ quants, selected, recommended, owned, onSelect }: {
         <span className={cn("font-medium", active && "text-blue-700 dark:text-blue-400")}>{bits ?? "—"}</span>
         <span className="flex min-w-0 items-center gap-1 text-xs text-slate-500"><span className="truncate">{source}</span>{quant.repository && <RepositoryIconLink repository={quant.repository} />}</span>
         <span>
-          {owned.has(quant.key) ? <Badge>Downloaded</Badge>
+          {owned.has(quant.key) || Boolean(quant.onThisComputer) ? <Badge>Downloaded</Badge>
             : recommended === quant.key ? <Badge tone="blue">Best</Badge>
             : tightOnly && <Badge>{formatContext(quant.tightFitContext!.tokens)} context</Badge>}
         </span>

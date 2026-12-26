@@ -287,4 +287,25 @@ describe("visibleLadderRungs", () => {
     expect(unassessedHtml).toContain("Not assessed")
     expect(unassessedHtml).not.toContain("Doesn’t fit")
   })
+
+  it("marks an inspected quant with onThisComputer as Downloaded even when owned uses a catalog or local ID", () => {
+    const inspectedAlreadyHere: QuantView = {
+      ...quant,
+      key: "hf:magnitudedev/Qwen4-35B-A3B-Magnitude/EQ2/Qwen4-35B-A3B-EQ2-00001-of-00002.gguf",
+      name: "EQ2",
+      bits: 2,
+      downloadBytes: 0,
+      onThisComputer: "qwen4-35b-a3b:gguf:eq2",
+    }
+    const html = renderToStaticMarkup(
+      <QuantList
+        quants={[inspectedAlreadyHere]}
+        selected={inspectedAlreadyHere.key}
+        recommended={inspectedAlreadyHere.key}
+        owned={new Set(["qwen4-35b-a3b:gguf:eq2"])}
+        onSelect={() => {}}
+      />,
+    )
+    expect(html).toContain("Downloaded")
+  })
 })
