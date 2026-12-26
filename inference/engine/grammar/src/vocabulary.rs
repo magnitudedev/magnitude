@@ -288,6 +288,21 @@ impl Vocabulary {
         Ok(vocab)
     }
 
+    #[cfg(test)]
+    pub(crate) fn new_with_row_limit(
+        table: Arc<dyn TokenTable>,
+        projection: usize,
+        limits: CacheLimits,
+        max_items_in_row: usize,
+    ) -> Result<Self, GrammarError> {
+        let mut vocab = Self::new(table, projection, limits)?;
+        let slices = slicer_regexes();
+        let mut compiled = Self::compile(&vocab.table, vocab.projection, Some(&slices))?;
+        compiled.factory.limits_mut().max_items_in_row = max_items_in_row;
+        vocab.compiled = Some(compiled);
+        Ok(vocab)
+    }
+
     pub fn projection(&self) -> usize {
         self.projection
     }

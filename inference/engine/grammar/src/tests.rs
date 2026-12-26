@@ -1220,3 +1220,199 @@ fn literal_del_control_character_compiles_and_matches_exactly() {
     let report = check_language(gbnf, &["a\x7fb"], &["ab", "a b", "a\\u007Fb"]);
     assert_eq!(report.character_lexemes, 0);
 }
+
+#[test]
+fn loop_factored_right_oriented_rendering_bounds_earley_row_items() {
+    // Models the structural shape of Muse-Glimmer-1.5 (#897): a multi-branch
+    // root with optional trailing parallel tool calls and tools whose schemas
+    // contain chains of optional recursive JSON object fields. Under pure
+    // left-oriented rendering, row 0 predicts every edge in `r0` simultaneously
+    // and overflows llguidance's 2,000-item row limit; with loop-factored
+    // right-oriented rendering and optional-tail sharing, row items stay tiny.
+    let mut gbnf = String::from(
+        r#"start ::= "<|start|>assistant"
+analysis ::= " to=self<|message|>" until-eom "<|eom|>"
+until-eom ::= | "<" u1 | [^<] until-eom
+u1 ::= | "<" u1 | "|" u2 | [^<|] until-eom
+u2 ::= | "<" u1 | "e" u3 | [^<e] until-eom
+u3 ::= | "<" u1 | "o" u4 | [^<o] until-eom
+u4 ::= | "<" u1 | "m" u5 | [^<m] until-eom
+u5 ::= | "<" u1 | "|" u6 | [^<|] until-eom
+u6 ::= | "<" u1 | [^<>] until-eom
+final ::= " to=user"? "<|message|>" until-eom
+root ::= (start analysis)* start (tool-call | final ("<|eom|>" start tool-call)?)
+tool-call ::= (tool-0 | tool-1) ("<|eom|>" start (tool-0 | tool-1))*
+tool-0 ::= " to=big<|message|><call>" (arg-0 | arg-1)* "</call>"
+tool-1 ::= " to=grid<|message|><call>" grid-schema "</call>"
+arg-0 ::= "<p=a>" big-obj "</p>"
+arg-1 ::= "<p=b>" string "</p>"
+"#,
+    );
+    // 14 optional object properties in `big-obj` (creates a dense optional DAG
+    // of calls to recursive `object`).
+    gbnf.push_str("big-obj ::= \"{\"");
+    for i in 0..14 {
+        gbnf.push_str(&format!(" (\"k{i}:\" object \",\")?"));
+    }
+    gbnf.push_str(" \"}\"\n");
+    // Nested bounded repetition (`{0,2}` x `{1,3}`) with optional `object` calls,
+    // matching `ask_user`'s questions/options schema.
+    gbnf.push_str(
+        r#"grid-schema ::= "[" grid-item ("," grid-item){0,2} "]"
+grid-item ::= "{" opt-item ("," opt-item){1,3} "}"
+opt-item ::= "{" "l:" string ("," "p:" object)? "}"
+object ::= "{" (string ":" value ("," string ":" value)*)? "}"
+value ::= object | string | "1"
+string ::= "\"" [a-z0-9_]* "\""
+"#,
+    );
+
+    let compiled = compile(&gbnf).unwrap();
+    assert_eq!(compiled.report.character_lexemes, 0, "{:?}", compiled.report);
+    assert_eq!(compiled.report.exhausted_questions, 0, "{:?}", compiled.report);
+
+    // Must bind and advance through every branch under a tight 128-item row limit
+    // (16x below llguidance's default 2,000-item limit).
+    let mut strict_vocab = Vocabulary::new_with_row_limit(
+        ByteTable::new(),
+        264,
+        CacheLimits {
+            entries: 0,
+            bytes: 0,
+        },
+        128,
+    )
+    .unwrap();
+    let prefix = tokens("<|start|>assistant");
+    let valid_completions = [
+        " to=user<|message|>hello",
+        " to=self<|message|>plan<|eom|><|start|>assistant to=big<|message|><call><p=a>{k0:{\"x\":1},k13:{},}</p></call>",
+        " to=grid<|message|><call>[{{l:\"a\",p:{\"k\":1}},{l:\"b\"}}]</call>",
+        " to=user<|message|>hi<|eom|><|start|>assistant to=big<|message|><call><p=b>\"ok\"</p></call><|eom|><|start|>assistant to=grid<|message|><call>[{{l:\"a\"},{l:\"b\",p:{}}}]</call>",
+    ];
+    for completion in valid_completions {
+        let mut state = strict_vocab
+            .bind(&compiled.grammar, &prefix)
+            .unwrap_or_else(|e| panic!("strict bind failed for {completion:?}: {e}"));
+        let mut input = tokens(completion);
+        input.push(TokenId(256));
+        for tok in input {
+            state = state
+                .advance(&[tok])
+                .unwrap_or_else(|e| panic!("strict advance failed on {completion:?}: {e}"));
+        }
+    }
+
+    // Also verify bit-exact equivalence with the character-level oracle.
+    let mut oracle_vocab = vocabulary();
+    let oracle = compile_characters(&gbnf).unwrap();
+    for sample in [
+        "<|start|>assistant to=user<|message|>ok",
+        "<|start|>assistant to=big<|message|><call><p=a>{k0:{},k13:{\"a\":\"b\"},}</p></call>",
+        "<|start|>assistant to=grid<|message|><call>[{{l:\"a\"},{l:\"b\",p:{\"x\":1}}}]</call>",
+    ] {
+        assert!(accepts(&mut oracle_vocab, &compiled.grammar, sample));
+        assert!(accepts(&mut oracle_vocab, &oracle, sample));
+        assert_eq!(
+            masks(&mut oracle_vocab, &compiled.grammar, sample),
+            masks(&mut oracle_vocab, &oracle, sample),
+            "mask mismatch on {sample:?}"
+        );
+    }
+    assert!(!accepts(
+        &mut oracle_vocab,
+        &compiled.grammar,
+        "<|start|>assistant to=unknown<|message|><call></call>"
+    ));
+}
+
+#[test]
+fn left_recursive_factored_loops_stay_bounded_over_long_repetitions() {
+    // 2,500 iterations exceed llguidance's default 2,000-item row limit if a
+    // loop is rendered right-recursively. Left-recursive loop factoring keeps
+    // Earley row items O(1) across arbitrarily many iterations.
+    let gbnf = r#"root ::= array
+array ::= "[" (value ("," value)*)? "]"
+value ::= array | "1"
+"#;
+    let compiled = compile(gbnf).unwrap();
+    assert_eq!(compiled.report.character_lexemes, 0);
+
+    let mut strict_vocab = Vocabulary::new_with_row_limit(
+        ByteTable::new(),
+        264,
+        CacheLimits {
+            entries: 0,
+            bytes: 0,
+        },
+        64,
+    )
+    .unwrap();
+    let mut long_array = String::with_capacity(5002);
+    long_array.push('[');
+    for i in 0..2500 {
+        if i > 0 {
+            long_array.push(',');
+        }
+        long_array.push('1');
+    }
+    long_array.push(']');
+
+    let mut state = strict_vocab.bind(&compiled.grammar, &[]).unwrap();
+    let mut input = tokens(&long_array);
+    input.push(TokenId(256));
+    // Advance in chunks to verify every intermediate row and the closing `]`
+    // row stay below 64 items.
+    for chunk in input.chunks(64) {
+        state = state
+            .advance(chunk)
+            .unwrap_or_else(|e| panic!("long left-recursive loop failed: {e}"));
+    }
+}
+
+#[test]
+fn irreducible_multi_entry_scc_renders_exact_language() {
+    // Hand-crafted Earley rule with a 2-entry, 2-exit irreducible cycle
+    // (0 -> 2, 0 -> 3, 2 <-> 3, 2 -> 1, 3 -> 1) exercising the left-oriented
+    // fallback in `lark::render`.
+    let mut terms = terminal::Terms::new();
+    let a = terms.literal("a");
+    let b = terms.literal("b");
+    let c = terms.literal("c");
+    let d = terms.literal("d");
+    let e = terms.literal("e");
+    let f = terms.literal("f");
+    let lex = |from, to, term| lexeme::Edge {
+        from,
+        to,
+        kind: lexeme::EdgeKind::Lexeme {
+            lexeme: term,
+            region: term,
+        },
+    };
+    let plan = lexeme::Plan::from_rules_for_test(vec![lexeme::Earley {
+        boundaries: 4,
+        edges: vec![
+            lex(0, 2, a),
+            lex(0, 3, b),
+            lex(2, 3, c),
+            lex(3, 2, d),
+            lex(2, 1, e),
+            lex(3, 1, f),
+        ],
+    }]);
+    let rendered = lark::render(&plan, &terms);
+    let grammar = Grammar {
+        lark: rendered.lark,
+    };
+    let mut vocab = vocabulary();
+    for valid in ["ae", "bf", "acf", "bde", "acde", "bdcf", "acdcde"] {
+        assert!(accepts(&mut vocab, &grammar, valid), "should accept {valid}");
+    }
+    for invalid in ["", "a", "b", "af", "be", "ace", "bdf", "acdf"] {
+        assert!(
+            !accepts(&mut vocab, &grammar, invalid),
+            "should reject {invalid}"
+        );
+    }
+}
