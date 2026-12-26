@@ -1,5 +1,6 @@
+import { Option } from "effect"
 import type { DrafterNotUsable, ModelAcquisitionFailure, ModelLocationKind, ModelVersionNotRunnable, UnsupportedReason } from "@magnitudedev/sdk"
-import { formatMemorySize, formatStorageSize } from "../utils/format-bytes"
+import { formatContext, formatMemorySize, formatStorageSize } from "../utils/format-bytes"
 import { huggingFaceAccessMessage } from "../hugging-face/account"
 
 export const modelDownloadFailureMessage = (failure: ModelAcquisitionFailure): string => {
@@ -111,10 +112,16 @@ export const drafterNotUsableMessage = ({ reasons }: Pick<DrafterNotUsable, "rea
     : `This drafter can't be used with this model: ${unsupportedReasonMessages(reasons).join("; ")}.`
 
 /** Why a version was refused before anything downloaded. */
-export const modelVersionNotRunnableMessage = ({ version, verdict }: Pick<ModelVersionNotRunnable, "version" | "verdict">): string =>
-  verdict._tag === "Unsupported"
-    ? `Magnitude can't run ${version}: ${unsupportedReasonMessages(verdict.reasons).join("; ")}.`
-    : `${version} needs ${formatMemorySize(verdict.deficitBytes, { rounding: "up" })} more memory than this computer can provide.`
+export const modelVersionNotRunnableMessage = ({ version, verdict }: Pick<ModelVersionNotRunnable, "version" | "verdict">): string => {
+  if (verdict._tag === "Unsupported") {
+    return `Magnitude can't run ${version}: ${unsupportedReasonMessages(verdict.reasons).join("; ")}.`
+  }
+  const base = `${version} needs ${formatMemorySize(verdict.deficitBytes, { rounding: "up" })} more memory than this computer can provide.`
+  return Option.match(verdict.tightFitContextTokens, {
+    onNone: () => base,
+    onSome: (tokens) => `${base} Fits at ${formatContext(tokens)} context.`,
+  })
+}
 
 const joinWithAnd = (values: ReadonlyArray<string>): string =>
   values.length <= 2 ? values.join(" and ") : `${values.slice(0, -1).join(", ")}, and ${values.at(-1)}`

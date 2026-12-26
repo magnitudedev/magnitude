@@ -599,6 +599,7 @@ impl ChunkedSplitValues {
                 weights: self.crossing.weights.view_layer(&layer.crossing.weights)?,
                 normalized: self.crossing.normalized.view_layer(&layer.crossing.normalized)?,
                 coefficient: optional(&self.crossing.coefficient, &layer.crossing.coefficient)?,
+                shared_normalized: layer.crossing.shared_normalized,
                 join: optional(&self.crossing.join, &layer.crossing.join)?,
                 pre: optional(&self.crossing.pre, &layer.crossing.pre)?,
             },

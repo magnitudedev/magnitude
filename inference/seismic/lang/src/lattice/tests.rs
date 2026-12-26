@@ -90,6 +90,7 @@ impl Oracle {
             PlaneEncoding::Grid(grid) => {
                 Oracle::table((0..1u32 << grid.entry_bits()).map(|raw| plane_value(encoding, raw)))
             }
+            PlaneEncoding::Trellis(_) => Oracle::F32,
             PlaneEncoding::FloatCode { format } => {
                 Oracle::table((0..1u32 << format.bits()).map(|raw| plane_value(encoding, raw)))
             }
@@ -146,7 +147,7 @@ fn plane_value(encoding: &PlaneEncoding, raw: u32) -> f64 {
             CodeInterpretation::Table(codebook) => f64::from(codebook.values[raw as usize]),
         },
         // An entry of vector codes is no one value: it is its raw bits.
-        PlaneEncoding::Grid(_) => f64::from(raw),
+        PlaneEncoding::Grid(_) | PlaneEncoding::Trellis(_) => f64::from(raw),
         // Its scale code, negated where its top bit is set.
         PlaneEncoding::SignedLocal {
             scale_bits,
@@ -170,9 +171,15 @@ fn plane_value(encoding: &PlaneEncoding, raw: u32) -> f64 {
     }
 }
 
-/// Whether a plane holds vector codes, whose entries never move.
-fn vector_codes(encoding: &PlaneEncoding) -> bool {
-    matches!(encoding, PlaneEncoding::Grid(_))
+/// Whether a plane holds vector codes or trellis state, whose entries never move.
+fn vector_codes(name: &str, encoding: &PlaneEncoding) -> bool {
+    matches!(
+        name,
+        "trellis_init" | "trellis_residual" | "trellis_residual_scale"
+    ) || matches!(
+        encoding,
+        PlaneEncoding::Grid(_) | PlaneEncoding::Trellis(_)
+    )
 }
 
 /// The first plane whose entries step by decoded value: the code plane, or
@@ -181,7 +188,7 @@ fn stepping_code_plane(packet: &PackedPacketLayout) -> usize {
     packet
         .planes
         .iter()
-        .position(|plane| !vector_codes(&plane.encoding))
+        .position(|plane| !vector_codes(plane.name, &plane.encoding))
         .expect("a packed representation has a stepping plane")
 }
 
@@ -667,7 +674,7 @@ fn every_registry_level_table_matches_the_plane_encoding() {
             let Some(Steps::Levels(steps)) = Steps::of(&plane.encoding) else {
                 assert!(
                     matches!(plane.encoding, PlaneEncoding::Dense(_))
-                        || (vector_codes(&plane.encoding)
+                        || (vector_codes(plane.name, &plane.encoding)
                             && matches!(Steps::of(&plane.encoding), Some(Steps::Fixed)))
                 );
                 continue;
@@ -822,7 +829,7 @@ fn entry_roles(recipe: &DecodeRecipe) -> Vec<Vec<QuantizedComponent>> {
         .planes()
         .iter()
         .map(|schema| {
-            let fields = if vector_codes(&schema.encoding) {
+            let fields = if vector_codes(schema.field.name(), &schema.encoding) {
                 0
             } else {
                 schema.fields
@@ -940,7 +947,7 @@ fn perturb_and_examine(
             read_bits(&after_packets, bit, schema.entry_bits),
         );
         let context = format!("`{name}` plane `{}` cell {cell} entry {entry}", schema.name);
-        if vector_codes(&schema.encoding) {
+        if vector_codes(schema.name, &schema.encoding) {
             assert_eq!(raw_after, raw_before, "{context}: a vector code moved");
             write_bits(&mut expected_packets, bit, schema.entry_bits, raw_after);
             observed[plane].values += 1;
@@ -1032,7 +1039,8 @@ fn assert_mixed_moves_are_adjacent(stored: &Stored, packets: &[u8], decoded: &[V
         }
         PlaneEncoding::Dense(_)
         | PlaneEncoding::FloatCode { .. }
-        | PlaneEncoding::Grid(_) => true,
+        | PlaneEncoding::Grid(_)
+        | PlaneEncoding::Trellis(_) => true,
     };
     assert!(
         code.up > 0 && code.down > 0 && (code.interior > 0 || !interior),

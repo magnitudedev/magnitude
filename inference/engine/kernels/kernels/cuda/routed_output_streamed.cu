@@ -16,6 +16,10 @@
 #include "lib/routed/output_sum.cuh"
 #include "lib/routed/output.cuh"
 
+#ifdef SEISMIC_FORMING_ROUTED_OUTPUT_STREAMED_RHT_STAGE
+__global__ void routed_output_streamed_rht_stage(SEISMIC_KERNEL_PARAMS) { ROUTED_OUTPUT_RHT_STAGE_BODY }
+#endif
+
 #ifdef SEISMIC_FORMING_ROUTED_OUTPUT_STREAMED_STAGE
 __global__ void routed_output_streamed_stage(SEISMIC_KERNEL_PARAMS) { ROUTED_OUTPUT_STAGE_BODY }
 #endif

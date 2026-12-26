@@ -24,8 +24,8 @@
 #     whose selecting lanes resolve their hits and write the routing record
 #     from their registers.
 native routed_route_streamed for metal from "metal/routed_route_streamed.metal":
-    static (H, PT, NM, E, K, S, ES, TM)
-    where H % 32 == 0 and E <= 1024 and K <= 32
+    static (H, PT, NM, E, K, S, ES, TM, SGS, SUS, SRHT)
+    where H % 32 == 0 and E <= 1024 and K <= 32 and (SRHT == 0 or (operands(SGW) == 0 and operands(SUW) == 0))
     project dense segmented (router, shared_router, (shared_gate, shared_up)) rows rms publishes (result 0) ordered (router, shared_router)
     scratch logits bytes (M * (E + 1) * 4)
     scratch arrivals bytes (4) sync
@@ -50,7 +50,7 @@ native routed_site_request for metal from "metal/routed_site_request.metal":
 # Metal: `routed_down`'s launch over its projection (`lib/routed/down.h`),
 # each channel's thread then publishing its choices' projections.
 native routed_down_project for metal from "metal/routed_down_project.metal":
-    static (H, K, F)
+    static (H, K, F, DS, DR)
     records (expert_down, tier_down)
     project routed summed (expert_down)
 
@@ -66,9 +66,16 @@ native routed_down_sited for metal from "metal/routed_down_sited.metal":
 # Metal: `routed_output`'s launch over its projections
 # (`lib/routed/output.h`), each channel's thread then publishing them.
 native routed_output_project for metal from "metal/routed_output_project.metal":
-    static (H, K, F, S)
+    static (H, K, F, S, DS, DR, SDS, RHT, SRHT)
     records (expert_down, tier_down)
+    where (RHT == 0 or operands(EDW) == 0) and (SRHT == 0 or operands(SDW) == 0)
     project routed summed (expert_down) shared (shared_down)
+    scratch rht_expert_operands bytes (M * K * F * 2) when RHT != 0
+    scratch rht_shared_operands bytes (M * S * 2) when SRHT != 0
+    launch routed_output_project_rht_stage before summed when (RHT != 0 or SRHT != 0) and (GATHERED == 0 or M < 2 or M > VERIFY_ROWS):
+        staging
+        threadgroups (ceil_div(min(1, RHT) * M * K * (F / 256) + min(1, SRHT) * M * (S / 256), 8), 1, 1)
+        threads_per_threadgroup (256, 1, 1)
 
 # Metal: a thread a channel of a row (`lib/routed/output_sum.h`), waiting
 # as `routed_down_sited`'s.

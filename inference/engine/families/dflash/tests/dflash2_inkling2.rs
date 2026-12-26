@@ -54,9 +54,9 @@ fn tensor(name: &str, shape: &[u64]) -> TensorDescriptor {
 
 fn synthetic_target_48(hidden: u64, vocab: u64) -> ModelDefinition {
     let layers = 48u64;
-    let heads = 18u64;
-    let kv_heads = 2u64;
     let head_dim = 128u64;
+    let heads = hidden / head_dim;
+    let kv_heads = 2u64;
     let inter = 6912u64;
     let metadata = vec![
         kv_str("general.architecture", "llama"),
@@ -258,4 +258,192 @@ fn inkling2_mini_dflash2_softcap_mode_defaults_and_validates() {
         bind(Some("during_correction")),
         Err(Error::Metadata { key, .. }) if key == "dflash.selector_softcap_mode"
     ));
+}
+
+fn elastic_dflash2_directory(
+    hidden: u64,
+    inter: u64,
+    heads: u64,
+    kv_heads: u64,
+    head_dim: u64,
+    input_basis: Option<&str>,
+    trellis_encoding: Encoding,
+    trellis_on_codebook: bool,
+) -> Directory {
+    let layers = 2u64;
+    let vocab = 8192u64;
+    let conv_kernel = 2u64;
+    let conv_group = 16u64;
+    let conv_proj_rows = 2 * conv_kernel * (hidden / conv_group);
+    let rank = 256u64;
+    let top_k = 16u64;
+    let target_layers = vec![1u64, 2, 3, 4, 5];
+
+    let mut metadata = vec![
+        kv_str("general.architecture", "dflash"),
+        kv_u32("dflash.block_count", layers as u32),
+        kv_u32("dflash.context_length", 32_768),
+        kv_u32("dflash.embedding_length", hidden as u32),
+        kv_u32("dflash.feed_forward_length", inter as u32),
+        kv_u32("dflash.attention.head_count", heads as u32),
+        kv_u32("dflash.attention.head_count_kv", kv_heads as u32),
+        kv_u32("dflash.attention.key_length", head_dim as u32),
+        kv_u32("dflash.attention.value_length", head_dim as u32),
+        kv_f32("dflash.attention.layer_norm_rms_epsilon", 1e-6),
+        kv_bool("dflash.attention.causal", false),
+        kv_u32("dflash.rope.dimension_count", head_dim as u32),
+        kv_f32("dflash.rope.freq_base", 10_000.0),
+        kv_u32("dflash.block_size", 16),
+        Metadata {
+            name: "dflash.target_layers".into(),
+            value: Value::Array(target_layers.clone().into()),
+        },
+        kv_u32("dflash.vocab_size", vocab as u32),
+        kv_u32("dflash.conv_kernel_size", conv_kernel as u32),
+        kv_u32("dflash.conv_group_size", conv_group as u32),
+        kv_u32("dflash.selector_rank", rank as u32),
+        kv_u32("dflash.selector_top_k", top_k as u32),
+        kv_u32("tokenizer.ggml.mask_token_id", 8000),
+    ];
+    if let Some(basis) = input_basis {
+        metadata.push(kv_u32("magnitude.input_basis.version", 1));
+        metadata.push(kv_str("magnitude.input_basis.kind", basis));
+    }
+
+    let typed = |name: &str, shape: &[u64], encoding: Encoding| TensorDescriptor {
+        name: name.into(),
+        shape: shape.to_vec(),
+        encoding,
+        offset: 0,
+        nbytes: 0,
+    };
+    let codebook_enc = if trellis_on_codebook {
+        trellis_encoding
+    } else {
+        Encoding::Iq4Nl
+    };
+    let mut tensors = vec![
+        typed("fc.weight", &[hidden, target_layers.len() as u64 * hidden], trellis_encoding),
+        tensor("enc.output_norm.weight", &[hidden]),
+        tensor("output_norm.weight", &[hidden]),
+        typed("selector_hidden.weight", &[rank, hidden], Encoding::Q8_0),
+        typed("selector_predecessor.weight", &[vocab, rank], codebook_enc),
+        typed("selector_successor.weight", &[vocab, rank], Encoding::Iq4Nl),
+    ];
+    for i in 0..layers {
+        tensors.extend([
+            tensor(&format!("blk.{i}.attn_norm.weight"), &[hidden]),
+            tensor(&format!("blk.{i}.ffn_norm.weight"), &[hidden]),
+            typed(&format!("blk.{i}.attn_q.weight"), &[heads * head_dim, hidden], trellis_encoding),
+            typed(&format!("blk.{i}.attn_k.weight"), &[kv_heads * head_dim, hidden], trellis_encoding),
+            typed(&format!("blk.{i}.attn_v.weight"), &[kv_heads * head_dim, hidden], trellis_encoding),
+            typed(&format!("blk.{i}.attn_output.weight"), &[hidden, heads * head_dim], trellis_encoding),
+            tensor(&format!("blk.{i}.attn_q_norm.weight"), &[head_dim]),
+            tensor(&format!("blk.{i}.attn_k_norm.weight"), &[head_dim]),
+            typed(&format!("blk.{i}.ffn_gate.weight"), &[inter, hidden], trellis_encoding),
+            typed(&format!("blk.{i}.ffn_up.weight"), &[inter, hidden], trellis_encoding),
+            typed(&format!("blk.{i}.ffn_down.weight"), &[hidden, inter], trellis_encoding),
+            tensor(&format!("blk.{i}.attn_conv_base"), &[2, conv_kernel, hidden]),
+            typed(&format!("blk.{i}.attn_conv_proj.weight"), &[conv_proj_rows, hidden], Encoding::BF16),
+            tensor(&format!("blk.{i}.ffn_conv_base"), &[2, conv_kernel, hidden]),
+            typed(&format!("blk.{i}.ffn_conv_proj.weight"), &[conv_proj_rows, hidden], Encoding::BF16),
+        ]);
+    }
+    Directory {
+        version: 3,
+        byte_order: ByteOrder::Little,
+        alignment: 32,
+        data_offset: 0,
+        metadata,
+        tensors,
+    }
+}
+
+#[test]
+fn dflash2_rht256_accepts_trellis_backbone_with_unrotated_selector_and_conv_proj() {
+    use magnitude_family_contracts::InputBasis;
+
+    let target = synthetic_target_48(2048, 8192);
+    for encoding in [Encoding::Elastic4, Encoding::Elastic6] {
+        let dir = elastic_dflash2_directory(
+            2048,
+            6144,
+            16,
+            4,
+            128,
+            Some("rht256"),
+            encoding,
+            false,
+        );
+        let draft = inspect(&dir, &target, &|layer| {
+            LlamaFamily.layer_entry(&target, layer)
+        })
+        .unwrap_or_else(|e| panic!("Elastic DFlash2 ({encoding:?}) with rht256 failed: {e}"));
+        assert_eq!(draft.input_basis, Some(InputBasis::Rht256 { seed: 0x5248_5432 }));
+        assert_eq!(draft.method.variant(), DraftVariant::DFlash2);
+    }
+}
+
+#[test]
+fn dflash2_rht256_legality_rejects_missing_basis_unaligned_k_and_non_matrix_trellis() {
+    // 1. Trellis backbone without `magnitude.input_basis` must be rejected.
+    let target = synthetic_target_48(2048, 8192);
+    let missing_basis = elastic_dflash2_directory(
+        2048,
+        6144,
+        16,
+        4,
+        128,
+        None,
+        Encoding::Elastic4,
+        false,
+    );
+    let err = inspect(&missing_basis, &target, &|layer| {
+        LlamaFamily.layer_entry(&target, layer)
+    })
+    .expect_err("trellis weights without magnitude.input_basis must fail");
+    assert!(
+        err.to_string().contains("input_basis"),
+        "expected input_basis error, got: {err}"
+    );
+
+    // 2. Trellis weight with K % 256 != 0 (inter = 384) must be rejected.
+    let unaligned_k = elastic_dflash2_directory(
+        2048,
+        384,
+        16,
+        4,
+        128,
+        Some("rht256"),
+        Encoding::Elastic4,
+        false,
+    );
+    let err = inspect(&unaligned_k, &target, &|layer| {
+        LlamaFamily.layer_entry(&target, layer)
+    })
+    .expect_err("trellis weight with K % 256 != 0 must fail");
+    assert!(
+        err.to_string().contains("256"),
+        "expected K % 256 error, got: {err}"
+    );
+
+    // 3. Trellis encoding on a selector codebook (non-projection) must be rejected.
+    let trellis_codebook = elastic_dflash2_directory(
+        2048,
+        6144,
+        16,
+        4,
+        128,
+        Some("rht256"),
+        Encoding::Elastic4,
+        true,
+    );
+    let err = inspect(&trellis_codebook, &target, &|layer| {
+        LlamaFamily.layer_entry(&target, layer)
+    })
+    .expect_err("trellis encoding on selector_predecessor codebook must fail");
+    assert!(
+        err.to_string().contains("selector_predecessor.weight"),
+        "expected selector_predecessor error, got: {err}"
+    );
 }

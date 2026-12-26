@@ -262,6 +262,7 @@ pub fn inspect_components(
                 softcap,
                 unpadded_vocabulary: None,
             },
+            input_basis: None,
         },
         head: None,
         vision: projector

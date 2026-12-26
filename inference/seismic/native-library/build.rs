@@ -26,7 +26,7 @@
 //! tables only where its includer reads them (`Dialect::guarded`), each
 //! under `SEISMIC_TABLES_READ_<TABLE>(ID)`, which the includer defines.
 
-use magnitude_ggml::tables::{CODEBOOKS, GRIDS, GridPoints};
+use magnitude_ggml::tables::{CODEBOOKS, ELASTIC_E2M1_GRID, GRIDS, GridPoints};
 use seismic_lang::external_tables::RepackTable;
 use seismic_lang::native_name::native_macro;
 use seismic_lang::producer_decl;
@@ -490,7 +490,7 @@ fn producers_header(backend: &str, decl: &producer_decl::Declaration, device: &s
         "// Seismic native library ({backend}): the producer predicates, rendered from\n\
          // `{backend}/producers.decl` by seismic/lang/build.rs.\n\nnamespace producers {{\n\
          {constant} {uint} DIRECT = 0u, PLANE_UNSIGNED = 1u, PLANE = 2u, CARRIED = 3u, PLANE_OFFSET = 4u;\n\
-         {constant} {uint} UNSIGNED = 0u, TWOS = 1u, OFFSET = 2u, ODD = 3u, TABLE = 4u, GRID = 5u, E4M3 = 6u;\n\n"
+         {constant} {uint} UNSIGNED = 0u, TWOS = 1u, OFFSET = 2u, ODD = 3u, TABLE = 4u, GRID = 5u, E4M3 = 6u, TRELLIS = 7u;\n\n"
     );
     for producer in &decl.producers {
         let body = any(producer.patterns.iter().map(&codes).collect());
@@ -555,7 +555,7 @@ fn producers_header(backend: &str, decl: &producer_decl::Declaration, device: &s
 /// the operand-recipe query `PACKETS_OPERAND_RECIPE(P)` of an element at
 /// prefix `P` (0 rounded, 1 NVFP4 amax/6, 2 NVFP4 four-over-six MAE, 3 MXFP8).
 fn producers_glsl(decl: &producer_decl::Declaration) -> String {
-    const KINDS: [&str; 7] = ["UNSIGNED", "TWOS", "OFFSET", "ODD", "TABLE", "GRID", "E4M3"];
+    const KINDS: [&str; 8] = ["UNSIGNED", "TWOS", "OFFSET", "ODD", "TABLE", "GRID", "E4M3", "TRELLIS"];
     let axis = |name: producer_decl::Axis| format!("AXES(SEISMIC_AXIS_{})", name.name());
     let constant = |domain: producer_decl::Domain, name: &str| format!("SEISMIC_{}_{name}", domain.name());
     let mut text = "// Seismic native library (Vulkan): the producer predicates, rendered from\n\
@@ -686,6 +686,13 @@ fn main() {
                 text += &(dialect.sixteen)(index + 1, codebook.name, values, table_zero);
             }
             text += "\n";
+        }
+        if dialect.file == "tables.cuh" {
+            let e2m1: Vec<String> = ELASTIC_E2M1_GRID.iter().map(|v| format!("0x{v:04x}u")).collect();
+            let mut table = "namespace grids { __device__ const unsigned short elastic_e2m1[1024] = {\n".to_owned();
+            body(&mut table, &e2m1);
+            table += "}; }\n\n";
+            text += &table;
         }
         text += dialect.end;
         std::fs::write(out.join(dialect.file), text).expect("tables header");

@@ -6,7 +6,7 @@
 mod declared;
 
 use magnitude_kernels::cpu_library::cpu::lib::core::rht;
-use magnitude_kernels::{block_fwht_256, constants, routed_experts_up, routed_group};
+use magnitude_kernels::{block_fwht_256, constants, routed_experts, routed_experts_up, routed_group};
 use seismic_lang::{registry, types::DType};
 
 const GOLDEN_SEED: u64 = 0x517C_C1B7_2722_0A95;
@@ -417,7 +417,7 @@ fn routed_experts_up_rht256_parity_cpu_and_gpu() {
 
         let map = i32_tensor(&device, &[0, constants::MAP_WORDS], &[]);
         let step = i32_tensor(&device, &[0], &[]);
-        let no_scale = tensor(&device, DType::F32, &[0], &[]);
+        let no_scale = tensor(&device, DType::F32, &[0, 0], &[]);
         let chunk_div = i32_tensor(&device, &[0, 1], &[]);
 
         let run_case = |norm_vals: &[f32], up_vals: &[f32], down_vals: &[f32], rht_on: bool| {
@@ -433,6 +433,9 @@ fn routed_experts_up_rht256_parity_cpu_and_gpu() {
                     .with_static("H", h as u64)
                     .with_static("F", f as u64)
                     .with_static("US", 0)
+                    .with_static("UR", 0)
+                    .with_static("DS", 0)
+                    .with_static("DR", 0)
                     .with_static("RHT", u64::from(rht_on));
                 if device.backend() == seismic::BackendName::Metal {
                     s = s.with_static("T", tile as u64);
@@ -464,6 +467,7 @@ fn routed_experts_up_rht256_parity_cpu_and_gpu() {
                         records_up: &up_t,
                         records_down: &down_t,
                         up_scale: &no_scale,
+                        down_scale: &no_scale,
                         activation: 2, // ReLU^2
                         chunk_div: &chunk_div,
                         rht: &rht_t,
@@ -556,7 +560,7 @@ fn routed_experts_up_rht256_large_grid_exceeds_65535_blocks_x_tile() {
         let used = i32_tensor(&device, &[1], &[used_blocks as i32]);
         let map = i32_tensor(&device, &[0, constants::MAP_WORDS], &[]);
         let step = i32_tensor(&device, &[0], &[]);
-        let no_scale = tensor(&device, DType::F32, &[0], &[]);
+        let no_scale = tensor(&device, DType::F32, &[0, 0], &[]);
 
         let cds: &[u64] = if device.backend() == seismic::BackendName::Cuda {
             &[1, 2]
@@ -581,6 +585,9 @@ fn routed_experts_up_rht256_large_grid_exceeds_65535_blocks_x_tile() {
                         .with_static("H", h as u64)
                         .with_static("F", f as u64)
                         .with_static("US", 0)
+                        .with_static("UR", 0)
+                        .with_static("DS", 0)
+                        .with_static("DR", 0)
                         .with_static("RHT", u64::from(rht_on));
                     if device.backend() == seismic::BackendName::Metal {
                         s = s.with_static("T", tile as u64);
@@ -612,6 +619,7 @@ fn routed_experts_up_rht256_large_grid_exceeds_65535_blocks_x_tile() {
                             records_up: &up_t,
                             records_down: &down_t,
                             up_scale: &no_scale,
+                            down_scale: &no_scale,
                             activation: 2, // ReLU^2
                             chunk_div: &chunk_div,
                             rht: &rht_t,
@@ -780,5 +788,352 @@ fn streamed_split_hit_miss_poisoned_hits_zero_double_transform() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn wht256_role_and_layer_sentinel_match_pure_hadamard_cpu_and_gpu() {
+    // Pure WHT256 (D = +1, zero SplitMix64 sign flips) is triggered by either
+    // `role == ROLE_WHT256` or `layer == LAYER_WHT256`, and is strictly self-inverse.
+    let rows = 3usize;
+    let width = 512usize;
+    let x = pattern(rows * width, 9001);
+
+    // Pure Sylvester H_256 / 16 reference without any sign flips.
+    let pure_wht = |input: &[f32]| -> Vec<f32> {
+        let mut out = input.to_vec();
+        for r in 0..rows {
+            for b in 0..(width / 256) {
+                let slice = &mut out[r * width + b * 256..r * width + (b + 1) * 256];
+                let mut h = 1usize;
+                while h < 256 {
+                    let mut i = 0usize;
+                    while i < 256 {
+                        for j in 0..h {
+                            let u = slice[i + j];
+                            let v = slice[i + j + h];
+                            slice[i + j] = u + v;
+                            slice[i + j + h] = u - v;
+                        }
+                        i += h * 2;
+                    }
+                    h <<= 1;
+                }
+                for v in slice.iter_mut() {
+                    *v *= 1.0 / 16.0;
+                }
+            }
+        }
+        out
+    };
+
+    let expected_f32 = pure_wht(&x);
+    let roundtrip = pure_wht(&expected_f32);
+    for (i, (&orig, &rt)) in x.iter().zip(&roundtrip).enumerate() {
+        assert!((orig - rt).abs() < 1e-6, "WHT256 self-inverse mismatch at {i}: {orig} vs {rt}");
+    }
+
+    for device in seismic_native_tests::every_device() {
+        for (label, layer, role) in [
+            ("ROLE_WHT256", 7u32, rht::ROLE_WHT256),
+            ("LAYER_WHT256", rht::LAYER_WHT256, rht::ROLE_DOWN),
+        ] {
+            let actual = run_fwht(&device, DType::F32, rows, width, &x, GOLDEN_SEED, layer, role, 0);
+            for (i, (&got, &want)) in actual.iter().zip(&expected_f32).enumerate() {
+                assert_eq!(
+                    got.to_bits(),
+                    want.to_bits(),
+                    "WHT256 {label} F32 bit mismatch at {i} on {:?}: got {got}, want {want}",
+                    device.backend()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn routed_experts_gated_wht256_and_rht256_parity_cpu_and_gpu() {
+    // End-to-end SwiGLU gated MoE (`routed_experts`) parity under both RHT256
+    // (`rht_layer = 3`) and WHT256 (`rht_layer = LAYER_WHT256`):
+    //   gate_up(X @ Q, W_gate @ Q, W_up @ Q) == gate_up(X, W_gate, W_up)
+    //   down(act @ Q_down, W_down @ Q_down)  == down(act, W_down)
+    let m = 4usize;
+    let h = 256usize;
+    let f = 256usize;
+    let e = 4usize;
+    let k = 2usize;
+    let tile = 32usize;
+    let blocks = e + (m * k).div_ceil(tile);
+
+    let x = pattern(m * h, 9201);
+    let w_gate: Vec<f32> = pattern(e * f * h, 9202).into_iter().map(|v| v * 0.08).collect();
+    let w_up: Vec<f32> = pattern(e * f * h, 9203).into_iter().map(|v| v * 0.08).collect();
+    let w_down: Vec<f32> = pattern(e * h * f, 9204).into_iter().map(|v| v * 0.08).collect();
+    let routes: Vec<i32> = vec![0, 2, 1, 3, 2, 0, 3, 1];
+
+    for device in seismic_native_tests::every_device() {
+        let charges = seismic::Charges::tally(&device);
+        let bf16 = seismic::Element::bf16();
+
+        let group_entry = routed_group::native_entry();
+        let group_spec = if device.backend() == seismic::BackendName::Cpu {
+            seismic::NativeSpecialization::new()
+        } else {
+            let mut s = seismic::NativeSpecialization::new()
+                .with_static("E", e as u64)
+                .with_static("K", k as u64);
+            if device.backend() == seismic::BackendName::Metal {
+                s = s.with_static("T", tile as u64);
+            }
+            s
+        };
+        let group_kernel = declared::prepared(&device, &group_entry, &group_spec).unwrap();
+        let first = i32_tensor(&device, &[1], &[0]);
+        let rows_t = i32_tensor(&device, &[1], &[m as i32]);
+        let routes_t = i32_tensor(&device, &[m as u64, k as u64], &routes);
+        let mut counts = i32_tensor(&device, &[e as u64], &vec![0; e]);
+        let mut order = i32_tensor(&device, &[blocks as u64, tile as u64], &vec![-1; blocks * tile]);
+        let mut inverse = i32_tensor(&device, &[m as u64, k as u64], &vec![0; m * k]);
+        let mut block_experts = i32_tensor(&device, &[blocks as u64], &vec![0; blocks]);
+        let mut used = i32_tensor(&device, &[1], &[0]);
+        group_kernel
+            .call(
+                &charges,
+                routed_group::Args {
+                    first: &first,
+                    rows: &rows_t,
+                    routes: &routes_t,
+                    counts: &mut counts,
+                    order: &mut order,
+                    inverse: &mut inverse,
+                    blocks: &mut block_experts,
+                    used: &mut used,
+                },
+            )
+            .unwrap();
+
+        let map = i32_tensor(&device, &[0, constants::MAP_WORDS], &[]);
+        let step = i32_tensor(&device, &[0], &[]);
+        let no_scale = tensor(&device, DType::F32, &[0, 0], &[]);
+        let no_limit = i32_tensor(&device, &[0, 0], &[]);
+        let chunk_div = i32_tensor(&device, &[0, 1], &[]);
+
+        let run_case = |norm_vals: &[f32],
+                        gate_vals: &[f32],
+                        up_vals: &[f32],
+                        down_vals: &[f32],
+                        rht_on: bool,
+                        rht_seed: u64,
+                        rht_layer: u32| {
+            let entry = routed_experts::native_entry_with(routed_experts::Elements {
+                A: bf16,
+                EGW: bf16,
+                EUW: bf16,
+                EDW: bf16,
+            });
+            let spec = if device.backend() == seismic::BackendName::Cpu {
+                seismic::NativeSpecialization::new()
+            } else {
+                let mut s = seismic::NativeSpecialization::new()
+                    .with_static("H", h as u64)
+                    .with_static("F", f as u64)
+                    .with_static("GS", 0)
+                    .with_static("GR", 0)
+                    .with_static("US", 0)
+                    .with_static("UR", 0)
+                    .with_static("DS", 0)
+                    .with_static("DR", 0)
+                    .with_static("LB", 0)
+                    .with_static("RHT", u64::from(rht_on));
+                if device.backend() == seismic::BackendName::Metal {
+                    s = s.with_static("T", tile as u64);
+                }
+                if device.backend() == seismic::BackendName::Cuda {
+                    s = s.with_static("CD", 1);
+                }
+                s
+            };
+            let kernel = declared::prepared(&device, &entry, &spec).unwrap();
+            let norm_t = tensor(&device, DType::BF16, &[m as u64, h as u64], norm_vals);
+            let gate_t = tensor(&device, DType::BF16, &[e as u64, f as u64, h as u64], gate_vals);
+            let up_t = tensor(&device, DType::BF16, &[e as u64, f as u64, h as u64], up_vals);
+            let down_t = tensor(&device, DType::BF16, &[e as u64, h as u64, f as u64], down_vals);
+            let rht_t = i32_tensor(&device, &[0, u64::from(rht_on)], &[]);
+            let out = kernel
+                .call(
+                    &charges,
+                    routed_experts::Args {
+                        first: &first,
+                        rows: &rows_t,
+                        normalized: &norm_t,
+                        order: &order,
+                        blocks: &block_experts,
+                        used: &used,
+                        expert_gate: &gate_t,
+                        expert_up: &up_t,
+                        expert_down: &down_t,
+                        map: &map,
+                        step: &step,
+                        records_gate: &gate_t,
+                        records_up: &up_t,
+                        records_down: &down_t,
+                        gate_scale: &no_scale,
+                        up_scale: &no_scale,
+                        down_scale: &no_scale,
+                        activation: 0, // SiLU (SwiGLU)
+                        glu_limit: &no_limit,
+                        chunk_div: &chunk_div,
+                        rht: &rht_t,
+                        rht_seed,
+                        rht_layer,
+                    },
+                )
+                .unwrap()
+                .value;
+            read_floats(DType::BF16, &out)
+        };
+
+        let canon = run_case(&x, &w_gate, &w_up, &w_down, false, 0, 0);
+        let used_blocks = i32::from_le_bytes(used.read_to_host().unwrap()[..4].try_into().unwrap()) as usize;
+        let order_host: Vec<i32> = order
+            .read_to_host()
+            .unwrap()
+            .chunks_exact(4)
+            .map(|b| i32::from_le_bytes(b.try_into().unwrap()))
+            .collect();
+
+        for (label, seed, layer, up_role, down_role) in [
+            ("RHT256", GOLDEN_SEED, 3u32, rht::ROLE_UP, rht::ROLE_DOWN),
+            ("RHT256_FIXED", rht::RHT256_FIXED_SEED, 3u32, rht::ROLE_UP, rht::ROLE_DOWN),
+            ("WHT256", 0u64, rht::LAYER_WHT256, rht::ROLE_WHT256, rht::ROLE_WHT256),
+        ] {
+            let x_rot = run_fwht(&device, DType::BF16, m, h, &x, seed, layer, up_role, 0);
+            let w_gate_rot = cpu_ref_fwht(DType::BF16, e * f, h, &w_gate, seed, layer, up_role, 0);
+            let w_up_rot = cpu_ref_fwht(DType::BF16, e * f, h, &w_up, seed, layer, up_role, 0);
+            let w_down_rot = cpu_ref_fwht(DType::BF16, e * h, f, &w_down, seed, layer, down_role, 0);
+            let rotated = run_case(&x_rot, &w_gate_rot, &w_up_rot, &w_down_rot, true, seed, layer);
+
+            let mut sq_err = 0.0f64;
+            let mut sq_ref = 0.0f64;
+            for b in 0..used_blocks {
+                for t in 0..tile {
+                    if order_host[b * tile + t] >= 0 {
+                        let base = (b * tile + t) * h;
+                        for c in 0..h {
+                            let a = f64::from(rotated[base + c]);
+                            let r = f64::from(canon[base + c]);
+                            sq_err += (a - r).powi(2);
+                            sq_ref += r.powi(2);
+                        }
+                    }
+                }
+            }
+            let rel_l2 = (sq_err / sq_ref.max(1e-12)).sqrt();
+            assert!(
+                rel_l2 < 2.5e-2,
+                "routed_experts gated {label} parity failed on {:?}: rel_l2={rel_l2}",
+                device.backend()
+            );
+        }
+    }
+}
+
+/// Bit-for-bit parity and orthogonality for the universal fixed 256-bit `RHT256`
+/// sign mask (`seed = 0x52485432`, `RHT256_NEG_MASK`) across all backends, plus
+/// invariance across layer/role/block_offset and preservation of `WHT256` (`D = +1`).
+#[test]
+fn universal_fixed_rht256_bit_for_bit_and_orthogonality_all_backends() {
+    // Exhaustively verify all 256 bits against canonical ggml RHT256_NEG_MASK.
+    assert_eq!(rht::RHT256_FIXED_SEED, magnitude_ggml::RHT256_FIXED_SEED);
+    assert_eq!(rht::RHT256_NEG_MASK, magnitude_ggml::RHT256_NEG_MASK);
+    for lane in 0u8..=255 {
+        let word = magnitude_ggml::RHT256_NEG_MASK[(lane >> 5) as usize];
+        let expected = ((word >> (lane & 31)) & 1) != 0;
+        assert_eq!(rht::fixed_lane_negated(lane), expected, "lane {lane}");
+        assert_eq!(
+            rht::sign(rht::RHT256_FIXED_SEED, 7, rht::ROLE_UP, 13, lane),
+            if expected { -1.0 } else { 1.0 },
+            "sign by fixed seed lane {lane}"
+        );
+        assert_eq!(
+            rht::sign(0, 0, rht::ROLE_RHT256_FIXED, 0, lane),
+            if expected { -1.0 } else { 1.0 },
+            "sign by fixed role lane {lane}"
+        );
+        assert_eq!(
+            rht::sign(0, rht::LAYER_RHT256_FIXED, 0, 0, lane),
+            if expected { -1.0 } else { 1.0 },
+            "sign by fixed layer lane {lane}"
+        );
+        // WHT256 (D = +1) remains untouched.
+        assert_eq!(rht::sign(0, rht::LAYER_WHT256, rht::ROLE_WHT256, 0, lane), 1.0);
+    }
+
+    let rows = 3usize;
+    let width = 512usize;
+    let x: Vec<f32> = (0..rows * width)
+        .map(|i| (((i * 37 + 11) % 199) as f32 - 99.0) * 0.03125)
+        .collect();
+    let w: Vec<f32> = (0..rows * width)
+        .map(|i| (((i * 53 + 17) % 197) as f32 - 98.0) * 0.03125)
+        .collect();
+
+    for device in seismic_native_tests::every_device() {
+        // 1. Bit-for-bit parity vs CPU reference across F32, BF16, F16.
+        for dtype in [DType::F32, DType::BF16, DType::F16] {
+            let expected = cpu_ref_fwht(dtype, rows, width, &x, rht::RHT256_FIXED_SEED, 0, rht::ROLE_UP, 0);
+            for &(label, seed, layer, role, block_offset) in &[
+                ("seed", rht::RHT256_FIXED_SEED, 0u32, rht::ROLE_UP, 0u32),
+                ("seed_other_layer_role_offset", rht::RHT256_FIXED_SEED, 41u32, rht::ROLE_DOWN, 19u32),
+                ("role_flag", 0u64, 5u32, rht::ROLE_RHT256_FIXED, 7u32),
+                ("layer_flag", 0u64, rht::LAYER_RHT256_FIXED, rht::ROLE_UP, 3u32),
+            ] {
+                let actual = run_fwht(&device, dtype, rows, width, &x, seed, layer, role, block_offset);
+                assert_eq!(
+                    actual.len(),
+                    expected.len(),
+                    "{:?} {dtype:?} {label} length mismatch",
+                    device.backend()
+                );
+                for (i, (&a, &b)) in actual.iter().zip(&expected).enumerate() {
+                    assert_eq!(
+                        a.to_bits(),
+                        b.to_bits(),
+                        "{:?} {dtype:?} {label} mismatch at {i}: got {a} ({:#010x}) vs {b} ({:#010x})",
+                        device.backend(),
+                        a.to_bits(),
+                        b.to_bits()
+                    );
+                }
+            }
+        }
+
+        // 2. Exact orthogonality: dot(RHT256(x), RHT256(w)) == dot(x, w) per row.
+        let x_rot = run_fwht(&device, DType::F32, rows, width, &x, rht::RHT256_FIXED_SEED, 0, rht::ROLE_UP, 0);
+        let w_rot = run_fwht(&device, DType::F32, rows, width, &w, rht::RHT256_FIXED_SEED, 0, rht::ROLE_UP, 0);
+        for r in 0..rows {
+            let dot_orig: f64 = x[r * width..(r + 1) * width]
+                .iter()
+                .zip(&w[r * width..(r + 1) * width])
+                .map(|(&a, &b)| f64::from(a) * f64::from(b))
+                .sum();
+            let dot_rot: f64 = x_rot[r * width..(r + 1) * width]
+                .iter()
+                .zip(&w_rot[r * width..(r + 1) * width])
+                .map(|(&a, &b)| f64::from(a) * f64::from(b))
+                .sum();
+            let rel = (dot_rot - dot_orig).abs() / dot_orig.abs().max(1e-6);
+            assert!(
+                rel < 1e-5,
+                "{:?} fixed RHT256 orthogonality failed row {r}: orig={dot_orig} rot={dot_rot} rel={rel}",
+                device.backend()
+            );
+        }
+
+        // 3. WHT256 (D = +1) stays bit-identical to its reference and distinct from fixed RHT256.
+        let wht_got = run_fwht(&device, DType::F32, rows, width, &x, 0, rht::LAYER_WHT256, rht::ROLE_WHT256, 0);
+        let wht_ref = cpu_ref_fwht(DType::F32, rows, width, &x, 0, rht::LAYER_WHT256, rht::ROLE_WHT256, 0);
+        assert_eq!(wht_got, wht_ref, "{:?} WHT256 mismatch", device.backend());
+        assert_ne!(wht_got, x_rot, "{:?} fixed RHT256 must differ from WHT256", device.backend());
     }
 }

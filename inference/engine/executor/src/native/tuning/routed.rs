@@ -13,7 +13,7 @@
 //! Route and group write their tables through `&mut` parameters; each
 //! argument set owns those tables as case state.
 
-use super::cases::scale_extent;
+use super::cases::{down_epilogue_scale, down_route_scale_extent, scale_extent, scale_rows};
 use super::{
     CaseState, EntryTuning, ModelInputs, PointShape, RoutedWork, TuningInputs, TuningLimits,
     UnitWork, experts_text, row_points, served_row_points, served_row_points_up_to,
@@ -286,7 +286,7 @@ impl EntryTuning for RoutedRouteTuning {
             ("K", shape.selected),
             ("PT", parts),
             ("NM", norm),
-            ("ES", scale_extent(inputs, &self.scopes, WeightKind::ExpertDown)?),
+            ("ES", down_route_scale_extent(inputs, &self.scopes)?),
         ])
     }
 
@@ -346,7 +346,7 @@ impl EntryTuning for RoutedRouteTuning {
                     epsilon: self.epsilon,
                     normalize,
                     expert_scale: inputs
-                        .unit_scale(inputs.scale_extent(scope, WeightKind::ExpertDown)?)?,
+                        .unit_scale(inputs.down_route_scale_extent(scope)?)?,
                 })
             })
             .collect()
@@ -382,12 +382,16 @@ pub(crate) struct RoutedRouteSharedTuning {
     pub route: RoutedRouteTuning,
     pub shared_gate: Element,
     pub shared_up: Element,
+    pub shared_rht: u64,
 }
 
 pub(crate) struct RoutedRouteSharedCase {
     route: RoutedRouteCase,
     shared_gate: Tensor,
     shared_up: Tensor,
+    shared_gate_scale: Tensor,
+    shared_up_scale: Tensor,
+    srht: Tensor,
 }
 
 impl EntryTuning for RoutedRouteSharedTuning {
@@ -412,6 +416,14 @@ impl EntryTuning for RoutedRouteSharedTuning {
     fn statics(&self, inputs: &ModelInputs<'_>) -> Result<Vec<(&'static str, u64)>, String> {
         let shape = self.route.shape;
         let (parts, norm) = inputs.input_form(&self.route.scopes, shape.hidden)?;
+        let (sgs, sus) = if shape.shared == 0 {
+            (0, 0)
+        } else {
+            (
+                scale_extent(inputs, &self.route.scopes, WeightKind::SharedGate)?,
+                scale_extent(inputs, &self.route.scopes, WeightKind::SharedUp)?,
+            )
+        };
         Ok(vec![
             ("H", shape.hidden),
             ("E", shape.experts),
@@ -419,7 +431,10 @@ impl EntryTuning for RoutedRouteSharedTuning {
             ("S", shape.shared),
             ("PT", parts),
             ("NM", norm),
-            ("ES", scale_extent(inputs, &self.route.scopes, WeightKind::ExpertDown)?),
+            ("ES", down_route_scale_extent(inputs, &self.route.scopes)?),
+            ("SGS", sgs),
+            ("SUS", sus),
+            ("SRHT", self.shared_rht),
         ])
     }
 
@@ -457,21 +472,28 @@ impl EntryTuning for RoutedRouteSharedTuning {
             .into_iter()
             .zip(scopes)
             .map(|(route, scope)| {
-                let (shared_gate, shared_up) = if shape.shared == 0 {
+                let (shared_gate, shared_up, sgs, sus) = if shape.shared == 0 {
                     (
                         inputs.scratch(self.shared_gate, &[0, shape.hidden])?,
                         inputs.scratch(self.shared_up, &[0, shape.hidden])?,
+                        0,
+                        0,
                     )
                 } else {
                     (
                         inputs.weight(scope, WeightKind::SharedGate)?,
                         inputs.weight(scope, WeightKind::SharedUp)?,
+                        inputs.scale_extent(scope, WeightKind::SharedGate)?,
+                        inputs.scale_extent(scope, WeightKind::SharedUp)?,
                     )
                 };
                 Ok(RoutedRouteSharedCase {
                     route,
                     shared_gate,
                     shared_up,
+                    shared_gate_scale: inputs.unit_scale(sgs)?,
+                    shared_up_scale: inputs.unit_scale(sus)?,
+                    srht: inputs.i32s(&[0, self.shared_rht], &[])?,
                 })
             })
             .collect()
@@ -491,6 +513,9 @@ impl EntryTuning for RoutedRouteSharedTuning {
             eps: route.epsilon,
             normalize: route.normalize,
             expert_scale: &route.expert_scale,
+            shared_gate_scale: &case.shared_gate_scale,
+            shared_up_scale: &case.shared_up_scale,
+            srht: &case.srht,
         }
     }
 
@@ -730,6 +755,9 @@ impl EntryTuning for RoutedRouteStreamedTuning {
             eps: route.epsilon,
             normalize: route.normalize,
             expert_scale: &route.expert_scale,
+            shared_gate_scale: &shared.shared_gate_scale,
+            shared_up_scale: &shared.shared_up_scale,
+            srht: &shared.srht,
             map: &bank.map,
             tier: &bank.tier,
             policy: &bank.policy,
@@ -865,6 +893,7 @@ impl EntryTuning for RoutedGroupTuning {
 pub(super) struct ExpansionScales {
     pub(super) gate: Tensor,
     pub(super) up: Tensor,
+    pub(super) down: Tensor,
 }
 
 impl ExpansionScales {
@@ -873,28 +902,54 @@ impl ExpansionScales {
         scope: WeightScope,
         gated: bool,
     ) -> Result<Self, BuildError> {
-        let gate = match gated {
-            true => inputs.scale_extent(scope, WeightKind::ExpertGate)?,
-            false => 0,
+        let (gs, gr) = match gated {
+            true => (
+                inputs.scale_extent(scope, WeightKind::ExpertGate)?,
+                inputs.scale_rows(scope, WeightKind::ExpertGate)?,
+            ),
+            false => (0, 0),
         };
+        let (us, ur) = (
+            inputs.scale_extent(scope, WeightKind::ExpertUp)?,
+            inputs.scale_rows(scope, WeightKind::ExpertUp)?,
+        );
+        let (ds, dr) = inputs.down_epilogue_scale(scope)?;
         Ok(Self {
-            gate: inputs.unit_scale(gate)?,
-            up: inputs.unit_scale(inputs.scale_extent(scope, WeightKind::ExpertUp)?)?,
+            gate: inputs.unit_scale_2d(gs, gr)?,
+            up: inputs.unit_scale_2d(us, ur)?,
+            down: inputs.unit_scale_2d(ds, dr)?,
         })
     }
 
-    /// The statics of the gate and up scales `scopes` share: GS (gated
-    /// experts only) and US.
+    /// The statics of the gate and up scales `scopes` share: GS, GR (gated
+    /// experts only), US, and UR.
     pub(super) fn statics(
         inputs: &ModelInputs<'_>,
         scopes: &[WeightScope],
         gated: bool,
     ) -> Result<Vec<(&'static str, u64)>, String> {
-        let up = ("US", scale_extent(inputs, scopes, WeightKind::ExpertUp)?);
+        let up = [
+            ("US", scale_extent(inputs, scopes, WeightKind::ExpertUp)?),
+            ("UR", scale_rows(inputs, scopes, WeightKind::ExpertUp)?),
+        ];
         Ok(match gated {
-            true => vec![("GS", scale_extent(inputs, scopes, WeightKind::ExpertGate)?), up],
-            false => vec![up],
+            true => vec![
+                ("GS", scale_extent(inputs, scopes, WeightKind::ExpertGate)?),
+                ("GR", scale_rows(inputs, scopes, WeightKind::ExpertGate)?),
+                up[0],
+                up[1],
+            ],
+            false => up.to_vec(),
         })
+    }
+
+    /// The statics of `ExpertDown`'s epilogue 2D scale (`DS`, `DR`).
+    pub(super) fn down_statics(
+        inputs: &ModelInputs<'_>,
+        scopes: &[WeightScope],
+    ) -> Result<[(&'static str, u64); 2], String> {
+        let (ds, dr) = down_epilogue_scale(inputs, scopes)?;
+        Ok([("DS", ds), ("DR", dr)])
     }
 }
 
@@ -948,6 +1003,8 @@ pub(crate) struct RoutedExpandTuning {
     /// ([`super::decode_experts`]): the bank's slots where the load serves
     /// them.
     pub experts: u64,
+    pub expert_rht: u64,
+    pub shared_rht: u64,
 }
 
 pub(crate) struct RoutedExpandCase {
@@ -959,6 +1016,10 @@ pub(crate) struct RoutedExpandCase {
     shared_up: Tensor,
     /// The experts' gate and up scales.
     scales: ExpansionScales,
+    shared_gate_scale: Tensor,
+    shared_up_scale: Tensor,
+    rht: Tensor,
+    srht: Tensor,
 }
 
 impl RoutedExpandTuning {
@@ -1000,8 +1061,13 @@ impl EntryTuning for RoutedExpandTuning {
             ("K", shape.selected),
             ("F", shape.features),
             ("S", shape.shared),
+            ("SGS", scale_extent(inputs, &self.scopes, WeightKind::SharedGate)?),
+            ("SUS", scale_extent(inputs, &self.scopes, WeightKind::SharedUp)?),
+            ("RHT", self.expert_rht),
+            ("SRHT", self.shared_rht),
         ];
         statics.extend(ExpansionScales::statics(inputs, &self.scopes, true)?);
+        statics.extend(ExpansionScales::down_statics(inputs, &self.scopes)?);
         Ok(statics)
     }
 
@@ -1044,6 +1110,10 @@ impl EntryTuning for RoutedExpandTuning {
                     shared_gate: inputs.weight(scope, WeightKind::SharedGate)?,
                     shared_up: inputs.weight(scope, WeightKind::SharedUp)?,
                     scales: ExpansionScales::at(inputs, scope, true)?,
+                    shared_gate_scale: inputs.unit_scale(inputs.scale_extent(scope, WeightKind::SharedGate)?)?,
+                    shared_up_scale: inputs.unit_scale(inputs.scale_extent(scope, WeightKind::SharedUp)?)?,
+                    rht: inputs.i32s(&[0, self.expert_rht], &[])?,
+                    srht: inputs.i32s(&[0, self.shared_rht], &[])?,
                 })
             })
             .collect()
@@ -1059,6 +1129,10 @@ impl EntryTuning for RoutedExpandTuning {
             shared_up: &case.shared_up,
             gate_scale: &case.scales.gate,
             up_scale: &case.scales.up,
+            shared_gate_scale: &case.shared_gate_scale,
+            shared_up_scale: &case.shared_up_scale,
+            rht: &case.rht,
+            srht: &case.srht,
         }
     }
 
@@ -1089,6 +1163,7 @@ pub(crate) struct RoutedChoicesTuning {
     /// The experts its launches read their stacks at
     /// ([`super::decode_experts`]).
     pub experts: u64,
+    pub expert_rht: u64,
 }
 
 pub(crate) struct RoutedChoicesCase {
@@ -1104,6 +1179,7 @@ pub(crate) struct RoutedChoicesCase {
     scales: ExpansionScales,
     /// No clamp: the host port `[0, LB]` at LB = 0.
     glu_limit: Tensor,
+    rht: Tensor,
 }
 
 impl EntryTuning for RoutedChoicesTuning {
@@ -1131,8 +1207,10 @@ impl EntryTuning for RoutedChoicesTuning {
             ("K", shape.selected),
             ("F", shape.features),
             ("LB", GluLimit::word(None)),
+            ("RHT", self.expert_rht),
         ];
         statics.extend(ExpansionScales::statics(inputs, &self.scopes, true)?);
+        statics.extend(ExpansionScales::down_statics(inputs, &self.scopes)?);
         Ok(statics)
     }
 
@@ -1179,6 +1257,7 @@ impl EntryTuning for RoutedChoicesTuning {
                     expert_up,
                     scales: ExpansionScales::at(inputs, scope, true)?,
                     glu_limit: inputs.i32s(&[0, GluLimit::word(None)], &[])?,
+                    rht: inputs.i32s(&[0, self.expert_rht], &[])?,
                 })
             })
             .collect()
@@ -1198,6 +1277,7 @@ impl EntryTuning for RoutedChoicesTuning {
             gate_scale: &case.scales.gate,
             up_scale: &case.scales.up,
             glu_limit: &case.glu_limit,
+            rht: &case.rht,
         }
     }
 
@@ -1236,6 +1316,8 @@ pub(crate) struct RoutedOutputTuning {
     /// The experts its launches read their stack at
     /// ([`super::decode_experts`]).
     pub experts: u64,
+    pub expert_rht: u64,
+    pub shared_rht: u64,
 }
 
 pub(crate) struct RoutedOutputCase {
@@ -1250,9 +1332,13 @@ pub(crate) struct RoutedOutputCase {
     coefficient: Tensor,
     expert_down: Tensor,
     tier_down: Tensor,
+    down_scale: Tensor,
     shared_down: Tensor,
     /// No operand norm: a tuned call forms no operand for another.
     operand_norm: Tensor,
+    shared_down_scale: Tensor,
+    rht: Tensor,
+    srht: Tensor,
 }
 
 impl RoutedOutputTuning {
@@ -1287,6 +1373,8 @@ impl EntryTuning for RoutedOutputTuning {
     fn statics(&self, inputs: &ModelInputs<'_>) -> Result<Vec<(&'static str, u64)>, String> {
         let shape = self.shape;
         let (streams, inject) = inputs.join(&self.scopes)?;
+        let (ds, dr) = down_epilogue_scale(inputs, &self.scopes)?;
+        let sds = scale_extent(inputs, &self.scopes, WeightKind::SharedDown)?;
         Ok(vec![
             ("H", shape.hidden),
             ("K", shape.selected),
@@ -1294,6 +1382,11 @@ impl EntryTuning for RoutedOutputTuning {
             ("S", shape.shared),
             ("SN", streams),
             ("IN", inject),
+            ("DS", ds),
+            ("DR", dr),
+            ("SDS", sds),
+            ("RHT", self.expert_rht),
+            ("SRHT", self.shared_rht),
         ])
     }
 
@@ -1348,9 +1441,16 @@ impl EntryTuning for RoutedOutputTuning {
                     scores: scores(inputs, rows, shape, seed + 4)?,
                     coefficient: inputs.activation(Element::f32(), &[rows], seed + 5)?,
                     tier_down: no_tier(&expert_down)?,
+                    down_scale: {
+                        let (ds, dr) = inputs.down_epilogue_scale(scope)?;
+                        inputs.unit_scale_2d(ds, dr)?
+                    },
                     expert_down,
                     shared_down: inputs.weight(scope, WeightKind::SharedDown)?,
                     operand_norm: inputs.activation(self.norm, &[0], seed + 7)?,
+                    shared_down_scale: inputs.unit_scale(inputs.scale_extent(scope, WeightKind::SharedDown)?)?,
+                    rht: inputs.i32s(&[0, self.expert_rht], &[])?,
+                    srht: inputs.i32s(&[0, self.shared_rht], &[])?,
                 })
             })
             .collect()
@@ -1368,9 +1468,13 @@ impl EntryTuning for RoutedOutputTuning {
             coefficient: &case.coefficient,
             expert_down: &case.expert_down,
             tier_down: &case.tier_down,
+            down_scale: &case.down_scale,
             shared_down: &case.shared_down,
             operand_norm: &case.operand_norm,
             operand_epsilon: 0.0,
+            shared_down_scale: &case.shared_down_scale,
+            rht: &case.rht,
+            srht: &case.srht,
         }
     }
 
@@ -1463,7 +1567,11 @@ impl EntryTuning for RoutedOutputProjectTuning {
             sources: &output.sources,
             expert_down: &output.expert_down,
             tier_down: &output.tier_down,
+            down_scale: &output.down_scale,
             shared_down: &output.shared_down,
+            shared_down_scale: &output.shared_down_scale,
+            rht: &output.rht,
+            srht: &output.srht,
         }
     }
 
@@ -1562,7 +1670,11 @@ impl EntryTuning for RoutedOutputStreamedTuning {
             coefficient: &case.base.coefficient,
             expert_down: &case.base.expert_down,
             tier_down: &case.base.tier_down,
+            down_scale: &case.base.down_scale,
             shared_down: &case.base.shared_down,
+            shared_down_scale: &case.base.shared_down_scale,
+            rht: &case.base.rht,
+            srht: &case.base.srht,
             step: &case.step,
             site: case.site.tensor_mut(),
             site_output: &case.site_output,
@@ -1691,6 +1803,7 @@ impl<R: ResidentGateUp> EntryTuning for RoutedGateUpPartTuning<R> {
             gate_scale,
             up_scale,
             glu_limit,
+            rht,
         } = R::args(gate_up);
         routed_gate_up_part::Args {
             normalized,
@@ -1704,6 +1817,7 @@ impl<R: ResidentGateUp> EntryTuning for RoutedGateUpPartTuning<R> {
             gate_scale,
             up_scale,
             glu_limit,
+            rht,
             routing,
             step,
             late: 0,
@@ -1731,6 +1845,7 @@ pub(crate) struct RoutedExpertsTuning {
     pub shape: RoutedShape,
     pub scopes: Vec<WeightScope>,
     pub chunk_div: u64,
+    pub input_basis: bool,
 }
 
 pub(crate) struct RoutedExpertsCase {
@@ -1749,6 +1864,8 @@ pub(crate) struct RoutedExpertsCase {
     glu_limit: Tensor,
     /// Chunk divisor host port `[0, CD]`.
     chunk_div: Tensor,
+    /// RHT host port `[0, RHT]`.
+    rht: Tensor,
 }
 
 impl RoutedExpertsTuning {
@@ -1787,8 +1904,10 @@ impl EntryTuning for RoutedExpertsTuning {
             ("T", TILE_ROWS),
             ("LB", GluLimit::word(None)),
             ("CD", self.chunk_div.max(1)),
+            ("RHT", u64::from(self.input_basis)),
         ];
         statics.extend(ExpansionScales::statics(inputs, &self.scopes, true)?);
+        statics.extend(ExpansionScales::down_statics(inputs, &self.scopes)?);
         Ok(statics)
     }
 
@@ -1838,6 +1957,7 @@ impl EntryTuning for RoutedExpertsTuning {
                     scales: ExpansionScales::at(inputs, scope, true)?,
                     glu_limit: inputs.i32s(&[0, GluLimit::word(None)], &[])?,
                     chunk_div: inputs.i32s(&[0, self.chunk_div.max(1)], &[])?,
+                    rht: inputs.i32s(&[0, u64::from(self.input_basis)], &[])?,
                 })
             })
             .collect()
@@ -1862,8 +1982,12 @@ impl EntryTuning for RoutedExpertsTuning {
             activation: 0,
             gate_scale: &case.scales.gate,
             up_scale: &case.scales.up,
+            down_scale: &case.scales.down,
             glu_limit: &case.glu_limit,
             chunk_div: &case.chunk_div,
+            rht: &case.rht,
+            rht_seed: 0,
+            rht_layer: 0,
         }
     }
 
@@ -1880,6 +2004,8 @@ pub(crate) struct RoutedCombineTuning {
     pub activation: Element,
     pub shape: RoutedShape,
     pub scopes: Vec<WeightScope>,
+    pub shared_rht_up: u64,
+    pub shared_rht_down: u64,
 }
 
 pub(crate) struct RoutedCombineCase {
@@ -1893,6 +2019,11 @@ pub(crate) struct RoutedCombineCase {
     shared_gate: Tensor,
     shared_up: Tensor,
     shared_down: Tensor,
+    shared_gate_scale: Tensor,
+    shared_up_scale: Tensor,
+    shared_down_scale: Tensor,
+    srht: Tensor,
+    srht_down: Tensor,
 }
 
 impl RoutedCombineTuning {
@@ -1933,6 +2064,11 @@ impl EntryTuning for RoutedCombineTuning {
             ("S", shape.shared),
             ("SN", streams),
             ("IN", inject),
+            ("SGS", scale_extent(inputs, &self.scopes, WeightKind::SharedGate)?),
+            ("SUS", scale_extent(inputs, &self.scopes, WeightKind::SharedUp)?),
+            ("SDS", scale_extent(inputs, &self.scopes, WeightKind::SharedDown)?),
+            ("SRHT", self.shared_rht_up),
+            ("SRHTD", self.shared_rht_down),
         ])
     }
 
@@ -2009,6 +2145,11 @@ impl EntryTuning for RoutedCombineTuning {
                     shared_gate: inputs.weight(scope, WeightKind::SharedGate)?,
                     shared_up: inputs.weight(scope, WeightKind::SharedUp)?,
                     shared_down: inputs.weight(scope, WeightKind::SharedDown)?,
+                    shared_gate_scale: inputs.unit_scale(inputs.scale_extent(scope, WeightKind::SharedGate)?)?,
+                    shared_up_scale: inputs.unit_scale(inputs.scale_extent(scope, WeightKind::SharedUp)?)?,
+                    shared_down_scale: inputs.unit_scale(inputs.scale_extent(scope, WeightKind::SharedDown)?)?,
+                    srht: inputs.i32s(&[0, self.shared_rht_up], &[])?,
+                    srht_down: inputs.i32s(&[0, self.shared_rht_down], &[])?,
                 })
             })
             .collect()
@@ -2026,6 +2167,11 @@ impl EntryTuning for RoutedCombineTuning {
             shared_gate: &case.shared_gate,
             shared_up: &case.shared_up,
             shared_down: &case.shared_down,
+            shared_gate_scale: &case.shared_gate_scale,
+            shared_up_scale: &case.shared_up_scale,
+            shared_down_scale: &case.shared_down_scale,
+            srht: &case.srht,
+            srht_down: &case.srht_down,
         }
     }
 

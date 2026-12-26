@@ -224,6 +224,15 @@
 // (`packets_bias`).
 #define PACKETS_DETAIL_BIASED(AXES) (AXES(SEISMIC_AXIS_COEFF_BIAS) != 0 || AXES(SEISMIC_AXIS_CODES) == SEISMIC_CODES_OFFSET)
 #define PACKETS_ANY_BIASED PACKETS_DETAIL_SOME(PACKETS_DETAIL_BIASED)
+#define PACKETS_ANY_TRELLIS PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODES, SEISMIC_CODES_TRELLIS)
+#define PACKETS_ANY_TRELLIS_RESIDUAL (PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODE_HIGH_BITS, 2) || PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODE_HIGH_BITS, 4))
+#define PACKETS_DETAIL_TRELLIS_OR_DENSE(AXES) (AXES(SEISMIC_AXIS_FORM) != SEISMIC_FORM_ROWS \
+    || AXES(SEISMIC_AXIS_CODES) == SEISMIC_CODES_TRELLIS)
+#define PACKETS_ALL_TRELLIS_OR_DENSE (PACKETS_ANY_TRELLIS && PACKETS_DETAIL_ALL(PACKETS_DETAIL_TRELLIS_OR_DENSE))
+#define PACKETS_ALL_TRELLIS (PACKETS_ALL_TRELLIS_OR_DENSE && !PACKETS_DETAIL_ANY_DENSE)
+#define PACKETS_MIXED_TRELLIS_DENSE (PACKETS_ALL_TRELLIS_OR_DENSE && PACKETS_DETAIL_ANY_DENSE)
+#define PACKETS_IS_TRELLIS(kind) (PACKETS_DETAIL_AXIS((kind), SEISMIC_AXIS_CODES) == SEISMIC_CODES_TRELLIS)
+#define PACKETS_TRELLIS_PLANES(kind) uint(PACKETS_DETAIL_AXIS((kind), SEISMIC_AXIS_CODE_LOW_BITS))
 // Whether any bound weight slot takes operand recipe `R` (1, 2 or 3). Unbound
 // slots expand via `SEISMIC_AXES_NONE` to 0, so no `defined()` is needed inside
 // `#if PACKETS_ANY_OPERAND_RECIPE(R)`.
@@ -235,6 +244,8 @@
     || PACKETS_DETAIL_W5_AXES(SEISMIC_AXIS_OPERAND_RECIPE) == (R) \
     || PACKETS_DETAIL_W6_AXES(SEISMIC_AXIS_OPERAND_RECIPE) == (R) \
     || PACKETS_DETAIL_W7_AXES(SEISMIC_AXIS_OPERAND_RECIPE) == (R))
+#define PACKETS_ANY_OPERANDS (PACKETS_ANY_OPERAND_RECIPE(1) || PACKETS_ANY_OPERAND_RECIPE(2) \
+    || PACKETS_ANY_OPERAND_RECIPE(3))
 
 // Staged tables. A grid code's points and a codebook code's values are read
 // at an index each lane forms from its own codes: from the device's tables
@@ -260,7 +271,8 @@
 // and its words (`GRIDS_WORDS_<ID>`, `CODEBOOKS_WORDS_<ID>`; the id of the
 // table a slot does not read is 0, of no words).
 #define PACKETS_DETAIL_TABLE_KEY(AXES) ((AXES(SEISMIC_AXIS_FORM) == SEISMIC_FORM_ROWS \
-    && AXES(SEISMIC_AXIS_CODES) == SEISMIC_CODES_GRID) * AXES(SEISMIC_AXIS_CODES_GRID) \
+    && (AXES(SEISMIC_AXIS_CODES) == SEISMIC_CODES_GRID || AXES(SEISMIC_AXIS_CODES) == SEISMIC_CODES_TRELLIS)) \
+    * AXES(SEISMIC_AXIS_CODES_GRID) \
     + (AXES(SEISMIC_AXIS_FORM) == SEISMIC_FORM_ROWS && AXES(SEISMIC_AXIS_CODES) == SEISMIC_CODES_TABLE) \
     * (64 + AXES(SEISMIC_AXIS_CODES_TABLE)))
 #define PACKETS_DETAIL_TABLE_WORDS_OF(AXES) (PACKETS_DETAIL_CAT(GRIDS_WORDS_, AXES(SEISMIC_AXIS_CODES_GRID)) \
@@ -421,10 +433,15 @@
 // ones), an eight-lane grid's point `i` and a codebook's value `i`: staged
 // where the launch staged the tables, in place otherwise.
 #if defined(PACKETS_STAGING)
-const bool packets_detail_held = (SEISMIC_SHARED_U32 & 1u) == 1u;
+const bool packets_detail_held = ((SEISMIC_SHARED_U32 & 1u) == 1u) && (SEISMIC_SHARED_U32 > PACKETS_DETAIL_TABLE_WORDS);
 bool packets_detail_staged = false;
 #define PACKETS_DETAIL_TABLES_AT (SEISMIC_SHARED_U32 - 1u - PACKETS_DETAIL_TABLE_WORDS)
 #define PACKETS_DETAIL_TABLE_WORD(AXES, PLACE, i) (packets_detail_staged ? seismic_shared_u32[PACKETS_DETAIL_TABLES_AT + (PLACE) + (i)] \
+    : PACKETS_DETAIL_CAT(GRIDS_TABLE_, AXES(SEISMIC_AXIS_CODES_GRID))[i])
+// Specialization-constant table lookup for Trellis (every Trellis launch with
+// PACKETS_CONFIG_STAGED_TABLES calls packets_stage_tables() before decoding,
+// so folding on packets_detail_held eliminates the per-lookup runtime branch).
+#define PACKETS_DETAIL_TRELLIS_WORD(AXES, PLACE, i) (packets_detail_held ? seismic_shared_u32[PACKETS_DETAIL_TABLES_AT + (PLACE) + (i)] \
     : PACKETS_DETAIL_CAT(GRIDS_TABLE_, AXES(SEISMIC_AXIS_CODES_GRID))[i])
 #define PACKETS_DETAIL_TABLE_POINT8(AXES, PLACE, i) (packets_detail_staged \
     ? uvec2(seismic_shared_u32[PACKETS_DETAIL_TABLES_AT + (PLACE) + 2u * (i)], \
@@ -439,6 +456,7 @@ bool packets_detail_staged = false;
 #define packets_reserved_words() (packets_detail_held ? PACKETS_DETAIL_TABLE_WORDS + 1u : 0u)
 #else
 #define PACKETS_DETAIL_TABLE_WORD(AXES, PLACE, i) PACKETS_DETAIL_CAT(GRIDS_TABLE_, AXES(SEISMIC_AXIS_CODES_GRID))[i]
+#define PACKETS_DETAIL_TRELLIS_WORD(AXES, PLACE, i) PACKETS_DETAIL_CAT(GRIDS_TABLE_, AXES(SEISMIC_AXIS_CODES_GRID))[i]
 #define PACKETS_DETAIL_TABLE_POINT8(AXES, PLACE, i) PACKETS_DETAIL_CAT(GRIDS_TABLE_, AXES(SEISMIC_AXIS_CODES_GRID))[i]
 #define PACKETS_DETAIL_TABLE_VALUE(AXES, PLACE, i) PACKETS_DETAIL_CAT(CODEBOOKS_TABLE_, AXES(SEISMIC_AXIS_CODES_TABLE))[i]
 #endif
@@ -453,9 +471,10 @@ bool packets_detail_staged = false;
 // `WorkgroupMemoryExplicitLayoutKHR` block on Windows `AMD_PROPRIETARY` LLPC
 // (#500, #716).
 #define PACKETS_DETAIL_STAGE_GRID8(AXES, PLACE) \
-    for (uint _pst_i = SEISMIC_THREAD; _pst_i < PACKETS_DETAIL_TABLE_WORDS_OF(AXES); _pst_i += _pst_threads) \
-        seismic_shared_u32[PACKETS_DETAIL_TABLES_AT + (PLACE) + _pst_i] = \
-            PACKETS_DETAIL_CAT(GRIDS_TABLE_, AXES(SEISMIC_AXIS_CODES_GRID))[_pst_i >> 1u][_pst_i & 1u];
+    for (uint _pst_i = SEISMIC_THREAD; _pst_i < PACKETS_DETAIL_TABLE_WORDS_OF(AXES); _pst_i += _pst_threads) { \
+        const uvec2 _pst_pt = PACKETS_DETAIL_CAT(GRIDS_TABLE_, AXES(SEISMIC_AXIS_CODES_GRID))[_pst_i >> 1u]; \
+        seismic_shared_u32[PACKETS_DETAIL_TABLES_AT + (PLACE) + _pst_i] = (_pst_i & 1u) == 0u ? _pst_pt.x : _pst_pt.y; \
+    }
 #define PACKETS_DETAIL_STAGE_GRID4(AXES, PLACE) \
     for (uint _pst_i = SEISMIC_THREAD; _pst_i < PACKETS_DETAIL_TABLE_WORDS_OF(AXES); _pst_i += _pst_threads) \
         seismic_shared_u32[PACKETS_DETAIL_TABLES_AT + (PLACE) + _pst_i] = PACKETS_DETAIL_CAT(GRIDS_TABLE_, AXES(SEISMIC_AXIS_CODES_GRID))[_pst_i];
@@ -564,8 +583,9 @@ bool packets_detail_staged = false;
 #endif
 
 // A kind's form, and whether it is dense or has a bias term.
+#define PACKETS_IS_DENSE(KIND) (PACKETS_DETAIL_AXIS((KIND), SEISMIC_AXIS_FORM) == SEISMIC_FORM_DENSE)
 bool packets_detail_dense(const int kind) {
-    return PACKETS_DETAIL_AXIS(kind, SEISMIC_AXIS_FORM) == SEISMIC_FORM_DENSE;
+    return PACKETS_IS_DENSE(kind);
 }
 
 bool packets_biased(const int kind) { return PACKETS_DETAIL_OF(kind, PACKETS_DETAIL_BIASED); }
@@ -626,6 +646,13 @@ struct packets_packet {
 #endif
 #if PACKETS_DETAIL_SOME(PACKETS_DETAIL_HIGH_PLANE)
     uvec2 high;      // the high plane's codes: one bit in .x, two in .xy; the grid entries' rest in .x
+#endif
+#if PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODES, SEISMIC_CODES_TRELLIS)
+    uvec4 trellis_carry; // Elastic trellis 10-bit carry-in state per plane
+#if PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODE_HIGH_BITS, 2) || PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODE_HIGH_BITS, 4)
+    uvec4 trellis_res;   // Zero-LUT Chunk 1 residual codes (`el6`/`el8`: 16 B 4-bit in .xyzw)
+    float trellis_rel_scale; // Relative residual scale `UE4M3(s_lo_rel) / 16`
+#endif
 #endif
     float scale0;    // the scales of the packet's (one or two) coefficient groups
 #if PACKETS_DETAIL_SOME(PACKETS_DETAIL_TWO_SCALES)
@@ -889,9 +916,9 @@ vec4 packets_detail_interpret(const int kind, uint bytes, const bool centred, co
 
 // Component select on a Function-storage `uvec4` without dynamic `OpAccessChain`
 // (Windows `AMD_PROPRIETARY` LLPC under `inline_calls = false`, Issue #716).
-uint packets_detail_uvec4_at(uvec4 v, uint i) {
-    return i == 0u ? v.x : (i == 1u ? v.y : (i == 2u ? v.z : v.w));
-}
+// Expanded as a macro so 4-bit (`Q4_0`/`Q4_K`) and 24-bit grid (`IQ3_XXS`)
+// packet decoding pays zero extra call-depth overhead under `inline_calls = false`.
+#define PACKETS_DETAIL_UVEC4_AT(V, I) ((I) == 0u ? (V).x : ((I) == 1u ? (V).y : ((I) == 2u ? (V).z : (V).w)))
 
 #if PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODES, SEISMIC_CODES_GRID)
 // The whole bytes (`LOW` bits) of entry `step` of a packet's four.
@@ -903,8 +930,9 @@ uint packets_detail_grid_entry(const int kind, uvec4 entries, uint step) {
 #if PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODE_LOW_BITS, 24)
     if (PACKETS_DETAIL_AXIS(kind, SEISMIC_AXIS_CODE_LOW_BITS) == 24) {
         const uint word = (3u * step) >> 2, shift = (24u * step) & 31u;
-        const uint spill = shift > 8u ? packets_detail_uvec4_at(entries, word + 1u) << (32u - shift) : 0u;
-        return ((packets_detail_uvec4_at(entries, word) >> shift) | spill) & 0xffffffu;
+        const uint next_word = word + 1u;
+        const uint spill = shift > 8u ? PACKETS_DETAIL_UVEC4_AT(entries, next_word) << (32u - shift) : 0u;
+        return ((PACKETS_DETAIL_UVEC4_AT(entries, word) >> shift) | spill) & 0xffffffu;
     }
 #endif
     return ((step < 2u ? entries.x : entries.y) >> (16u * (step & 1u))) & 0xffffu;
@@ -1052,6 +1080,151 @@ void packets_detail_grid_codes(uvec2 point, uint signs,
 }
 #endif
 
+#if PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODES, SEISMIC_CODES_TRELLIS)
+// Every Trellis slot shares the single `ELASTIC_OFF8` table, so all Trellis
+// slots share one compile-time staged offset and axes descriptor.
+#if PACKETS_DETAIL_SLOT(PACKETS_DETAIL_W0_AXES, SEISMIC_AXIS_CODES, SEISMIC_CODES_TRELLIS)
+#define PACKETS_DETAIL_TRELLIS_PLACE PACKETS_DETAIL_PLACE_0
+#define PACKETS_DETAIL_TRELLIS_AXES PACKETS_DETAIL_W0_AXES
+#elif PACKETS_DETAIL_SLOT(PACKETS_DETAIL_W1_AXES, SEISMIC_AXIS_CODES, SEISMIC_CODES_TRELLIS)
+#define PACKETS_DETAIL_TRELLIS_PLACE PACKETS_DETAIL_PLACE_1
+#define PACKETS_DETAIL_TRELLIS_AXES PACKETS_DETAIL_W1_AXES
+#elif PACKETS_DETAIL_SLOT(PACKETS_DETAIL_W2_AXES, SEISMIC_AXIS_CODES, SEISMIC_CODES_TRELLIS)
+#define PACKETS_DETAIL_TRELLIS_PLACE PACKETS_DETAIL_PLACE_2
+#define PACKETS_DETAIL_TRELLIS_AXES PACKETS_DETAIL_W2_AXES
+#elif PACKETS_DETAIL_SLOT(PACKETS_DETAIL_W3_AXES, SEISMIC_AXIS_CODES, SEISMIC_CODES_TRELLIS)
+#define PACKETS_DETAIL_TRELLIS_PLACE PACKETS_DETAIL_PLACE_3
+#define PACKETS_DETAIL_TRELLIS_AXES PACKETS_DETAIL_W3_AXES
+#elif PACKETS_DETAIL_SLOT(PACKETS_DETAIL_W4_AXES, SEISMIC_AXIS_CODES, SEISMIC_CODES_TRELLIS)
+#define PACKETS_DETAIL_TRELLIS_PLACE PACKETS_DETAIL_PLACE_4
+#define PACKETS_DETAIL_TRELLIS_AXES PACKETS_DETAIL_W4_AXES
+#elif PACKETS_DETAIL_SLOT(PACKETS_DETAIL_W5_AXES, SEISMIC_AXIS_CODES, SEISMIC_CODES_TRELLIS)
+#define PACKETS_DETAIL_TRELLIS_PLACE PACKETS_DETAIL_PLACE_5
+#define PACKETS_DETAIL_TRELLIS_AXES PACKETS_DETAIL_W5_AXES
+#elif PACKETS_DETAIL_SLOT(PACKETS_DETAIL_W6_AXES, SEISMIC_AXIS_CODES, SEISMIC_CODES_TRELLIS)
+#define PACKETS_DETAIL_TRELLIS_PLACE PACKETS_DETAIL_PLACE_6
+#define PACKETS_DETAIL_TRELLIS_AXES PACKETS_DETAIL_W6_AXES
+#else
+#define PACKETS_DETAIL_TRELLIS_PLACE PACKETS_DETAIL_PLACE_7
+#define PACKETS_DETAIL_TRELLIS_AXES PACKETS_DETAIL_W7_AXES
+#endif
+
+#define PACKETS_DETAIL_TRELLIS_LUT_LDS(IDX) \
+    PACKETS_DETAIL_TRELLIS_WORD(PACKETS_DETAIL_TRELLIS_AXES, PACKETS_DETAIL_TRELLIS_PLACE, (IDX))
+#define PACKETS_DETAIL_TRELLIS_LUT_GLOBAL(IDX) \
+    PACKETS_DETAIL_CAT(GRIDS_TABLE_, PACKETS_DETAIL_TRELLIS_AXES(SEISMIC_AXIS_CODES_GRID))[(IDX)]
+
+// Plane-width-specialized Trellis guards: only emit the `CODE_LOW_BITS` arms
+// present in the pipeline's bound weight slots so SPIR-V stays compact.
+#define PACKETS_ANY_TRELLIS_PLANES_1 PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODE_LOW_BITS, 1)
+#define PACKETS_ANY_TRELLIS_PLANES_2 PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODE_LOW_BITS, 2)
+#define PACKETS_ANY_TRELLIS_PLANES_3 PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODE_LOW_BITS, 3)
+#define PACKETS_ANY_TRELLIS_PLANES_4 PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODE_LOW_BITS, 4)
+
+#define PACKETS_DETAIL_TRELLIS_PLANE(W_VAL, C_VAL, LUT_FN, ACC_VAR, IS_FIRST) \
+    do { \
+        const uint _ptp_raw = (((C_VAL) << _ptq_csh) | ((W_VAL) >> _ptq_sh)) & 0x3fffu; \
+        const uint _ptp_b = LUT_FN(_ptp_raw & 0x3ffu); \
+        const uint _ptp_s = ((_ptp_raw >> 10u) * 0x00204081u) & 0x01010101u; \
+        const uint _ptp_m = (_ptp_s << 8u) - _ptp_s; \
+        const uint _ptp_pk = (_ptp_b & ~_ptp_m) | ((0x10101010u - _ptp_b) & _ptp_m); \
+        ACC_VAR = (IS_FIRST) ? _ptp_pk : (((ACC_VAR) << 1u) + _ptp_pk); \
+    } while (false)
+
+#if PACKETS_ANY_TRELLIS_PLANES_2 || PACKETS_ANY_TRELLIS_PLANES_3 || PACKETS_ANY_TRELLIS_PLANES_4
+#define PACKETS_DETAIL_TRELLIS_PLANE_1(PL, LOW_V, CARRY_V, ACC_V) \
+    if ((PL) >= 2u) { PACKETS_DETAIL_TRELLIS_PLANE((LOW_V).y, (CARRY_V).y, PACKETS_DETAIL_TRELLIS_LUT_LDS, ACC_V, false); }
+#else
+#define PACKETS_DETAIL_TRELLIS_PLANE_1(PL, LOW_V, CARRY_V, ACC_V)
+#endif
+#if PACKETS_ANY_TRELLIS_PLANES_3 || PACKETS_ANY_TRELLIS_PLANES_4
+#define PACKETS_DETAIL_TRELLIS_PLANE_2(PL, LOW_V, CARRY_V, ACC_V) \
+    if ((PL) >= 3u) { PACKETS_DETAIL_TRELLIS_PLANE((LOW_V).z, (CARRY_V).z, PACKETS_DETAIL_TRELLIS_LUT_LDS, ACC_V, false); }
+#else
+#define PACKETS_DETAIL_TRELLIS_PLANE_2(PL, LOW_V, CARRY_V, ACC_V)
+#endif
+#if PACKETS_ANY_TRELLIS_PLANES_4
+#define PACKETS_DETAIL_TRELLIS_PLANE_3(PL, LOW_V, CARRY_V, ACC_V) \
+    if ((PL) >= 4u) { PACKETS_DETAIL_TRELLIS_PLANE((LOW_V).w, (CARRY_V).w, PACKETS_DETAIL_TRELLIS_LUT_LDS, ACC_V, false); }
+#else
+#define PACKETS_DETAIL_TRELLIS_PLANE_3(PL, LOW_V, CARRY_V, ACC_V)
+#endif
+
+// Entry-inlined branchless dual-pipe Trellis quad decode: unrolls planes
+// 0..PLANES-1 over direct `.x/.y/.z/.w` components (zero `UVEC4_AT` mux, zero
+// loop CFG, branchless carry shift `min(14u, 4u + 4u * q)`) and splits LUT
+// traffic across LDS (even planes 0, 2) and readonly L1/TEX SSBO (odd planes
+// 1, 3) to halve SMEM bank-conflict latency.
+#define PACKETS_DETAIL_TRELLIS_QUAD_INLINE(PLANES_VAR, LOW_VAR, CARRY_VAR, Q_EXPR, OUT_ACC) \
+    do { \
+        const uint _ptq_q = (Q_EXPR); \
+        const uint _ptq_sh = 28u - 4u * _ptq_q; \
+        const uint _ptq_csh = min(14u, 4u + 4u * _ptq_q); \
+        uint _ptq_acc = 0u; \
+        PACKETS_DETAIL_TRELLIS_PLANE((LOW_VAR).x, (CARRY_VAR).x, PACKETS_DETAIL_TRELLIS_LUT_LDS, _ptq_acc, true); \
+        PACKETS_DETAIL_TRELLIS_PLANE_1((PLANES_VAR), (LOW_VAR), (CARRY_VAR), _ptq_acc) \
+        PACKETS_DETAIL_TRELLIS_PLANE_2((PLANES_VAR), (LOW_VAR), (CARRY_VAR), _ptq_acc) \
+        PACKETS_DETAIL_TRELLIS_PLANE_3((PLANES_VAR), (LOW_VAR), (CARRY_VAR), _ptq_acc) \
+        (OUT_ACC) = _ptq_acc; \
+    } while (false)
+
+#if PACKETS_ANY_TRELLIS_RESIDUAL && !defined(PACKETS_CONFIG_TRELLIS_COARSE)
+#define PACKETS_DETAIL_TRELLIS_RES_INLINE(KIND_VAR, PKT_VAR, STEP_VAR, EVEN_VAR, ODD_VAR) \
+    do { \
+        const uint _ptr_rb = uint(PACKETS_DETAIL_AXIS((KIND_VAR), SEISMIC_AXIS_CODE_HIGH_BITS)); \
+        if (false) {} \
+        PACKETS_DETAIL_TRELLIS_RES_2B(_ptr_rb, PKT_VAR, STEP_VAR, EVEN_VAR, ODD_VAR) \
+        PACKETS_DETAIL_TRELLIS_RES_4B(_ptr_rb, PKT_VAR, STEP_VAR, EVEN_VAR, ODD_VAR) \
+    } while (false)
+#if PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODE_HIGH_BITS, 2)
+#define PACKETS_DETAIL_TRELLIS_RES_2B(RB_VAR, PKT_VAR, STEP_VAR, EVEN_VAR, ODD_VAR) \
+        else if ((RB_VAR) == 2u) { \
+            const uint _ptr_r16 = (PACKETS_DETAIL_UVEC4_AT((PKT_VAR).trellis_res, (STEP_VAR) >> 1u) >> (16u * ((STEP_VAR) & 1u))) & 0xffffu; \
+            const vec4 _ptr_eq = uintBitsToFloat((((uvec4(_ptr_r16 << 1u) >> uvec4(0u, 4u, 8u, 12u)) & 6u) | 0x4b000000u)) - 8388611.0; \
+            const vec4 _ptr_oq = uintBitsToFloat((((uvec4(_ptr_r16) >> uvec4(1u, 5u, 9u, 13u)) & 6u) | 0x4b000000u)) - 8388611.0; \
+            (EVEN_VAR) = fma(_ptr_eq, vec4((PKT_VAR).trellis_rel_scale), (EVEN_VAR)); \
+            (ODD_VAR) = fma(_ptr_oq, vec4((PKT_VAR).trellis_rel_scale), (ODD_VAR)); \
+        }
+#else
+#define PACKETS_DETAIL_TRELLIS_RES_2B(RB_VAR, PKT_VAR, STEP_VAR, EVEN_VAR, ODD_VAR)
+#endif
+#if PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODE_HIGH_BITS, 4)
+#define PACKETS_DETAIL_TRELLIS_RES_4B(RB_VAR, PKT_VAR, STEP_VAR, EVEN_VAR, ODD_VAR) \
+        else if ((RB_VAR) == 4u) { \
+            const uint _ptr_r32 = PACKETS_DETAIL_UVEC4_AT((PKT_VAR).trellis_res, (STEP_VAR)); \
+            const uint _ptr_eb = (_ptr_r32 & 0x0f0f0f0fu) << 1u; \
+            const uint _ptr_ob = ((_ptr_r32 >> 4u) & 0x0f0f0f0fu) << 1u; \
+            const vec4 _ptr_eq = uintBitsToFloat((((uvec4(_ptr_eb) >> uvec4(0u, 8u, 16u, 24u)) & 0x1eu) | 0x4b000000u)) - 8388623.0; \
+            const vec4 _ptr_oq = uintBitsToFloat((((uvec4(_ptr_ob) >> uvec4(0u, 8u, 16u, 24u)) & 0x1eu) | 0x4b000000u)) - 8388623.0; \
+            (EVEN_VAR) = fma(_ptr_eq, vec4((PKT_VAR).trellis_rel_scale), (EVEN_VAR)); \
+            (ODD_VAR) = fma(_ptr_oq, vec4((PKT_VAR).trellis_rel_scale), (ODD_VAR)); \
+        }
+#else
+#define PACKETS_DETAIL_TRELLIS_RES_4B(RB_VAR, PKT_VAR, STEP_VAR, EVEN_VAR, ODD_VAR)
+#endif
+#else
+#define PACKETS_DETAIL_TRELLIS_RES_INLINE(KIND_VAR, PKT_VAR, STEP_VAR, EVEN_VAR, ODD_VAR) do {} while (false)
+#endif
+
+// Entry-inlined 8-element Trellis code decode for sub-step `STEP_VAR` (0..3).
+#define PACKETS_TRELLIS_CODES_INLINE(KIND_VAR, PKT_VAR, STEP_VAR, EVEN_OUT, ODD_OUT) \
+    do { \
+        const uint _ptc_pl = PACKETS_TRELLIS_PLANES(KIND_VAR); \
+        const float _ptc_off = float(8388608 + PACKETS_DETAIL_AXIS((KIND_VAR), SEISMIC_AXIS_CODES_OFFSET)); \
+        uint _ptc_q0 = 0u, _ptc_q1 = 0u; \
+        for (uint _ptc_qi = 0u; _ptc_qi < 2u; ++_ptc_qi) { \
+            uint _ptc_q; \
+            PACKETS_DETAIL_TRELLIS_QUAD_INLINE(_ptc_pl, (PKT_VAR).low, (PKT_VAR).trellis_carry, 2u * (STEP_VAR) + _ptc_qi, _ptc_q); \
+            if (_ptc_qi == 0u) _ptc_q0 = _ptc_q; else _ptc_q1 = _ptc_q; \
+        } \
+        const vec4 _ptc_lo = uintBitsToFloat(((uvec4(_ptc_q0) >> uvec4(0u, 8u, 16u, 24u)) & 0xffu) | 0x4b000000u) - _ptc_off; \
+        const vec4 _ptc_hi = uintBitsToFloat(((uvec4(_ptc_q1) >> uvec4(0u, 8u, 16u, 24u)) & 0xffu) | 0x4b000000u) - _ptc_off; \
+        (EVEN_OUT) = vec4(_ptc_lo.x, _ptc_lo.z, _ptc_hi.x, _ptc_hi.z); \
+        (ODD_OUT) = vec4(_ptc_lo.y, _ptc_lo.w, _ptc_hi.y, _ptc_hi.w); \
+        PACKETS_DETAIL_TRELLIS_RES_INLINE((KIND_VAR), (PKT_VAR), (STEP_VAR), (EVEN_OUT), (ODD_OUT)); \
+    } while (false)
+#endif
+
 // ---------------------------------------------------------------------------
 // Coefficients. Direct: a scale (and a bias) per GROUP values, stored per
 // storage group as its scales, then its biases. Hierarchical: per GROUP
@@ -1150,6 +1323,10 @@ float packets_detail_local_value(const int kind, uint code, uint bits) {
 // an add of a value's own split bit fields (`(p & ~7) + (p & 7)`, as an
 // address or a value) in the GEMV, while `p` itself, or the fields joined
 // with `|`, compile.
+// Exact 2^e for a compile-time representation exponent e in [-126, 127]
+// (avoids `OpExtInst Ldexp` across Vulkan drivers).
+#define PACKETS_DETAIL_POW2(E) uintBitsToFloat(uint(127 + (E)) << 23u)
+
 void packets_detail_coefficients(const int kind, uint64_t row, packets_rows16 geometry, uint p, inout packets_packet packet) {
     const int coeff = PACKETS_DETAIL_AXIS(kind, SEISMIC_AXIS_COEFF), scale = PACKETS_DETAIL_AXIS(kind, SEISMIC_AXIS_COEFF_SCALE);
     // A minimum: a direct group's stored bias, or a hierarchical group's
@@ -1167,7 +1344,7 @@ void packets_detail_coefficients(const int kind, uint64_t row, packets_rows16 ge
         if (groups == 2u && !minimum) {
             // The packet's two scales are adjacent: one load.
             const vec2 stored = packets_detail_scale_pair_at(scale, row + geometry.supers + uint64_t(first * bytes));
-            const vec2 scales = code_exponent != 0 ? ldexp(stored, ivec2(code_exponent)) : stored;
+            const vec2 scales = code_exponent != 0 ? stored * PACKETS_DETAIL_POW2(code_exponent) : stored;
             packet.scale0 = scales.x;
             packet.scale1 = scales.y;
             return;
@@ -1179,7 +1356,7 @@ void packets_detail_coefficients(const int kind, uint64_t row, packets_rows16 ge
                 // coefficient group).
                 const uint64_t at = row + geometry.supers + uint64_t(first + g) * (minimum ? 2u * bytes : bytes);
                 const float stored = packets_detail_scale_at(scale, at);
-                packets_detail_set_group(packet, g, code_exponent != 0 ? ldexp(stored, code_exponent) : stored, minimum,
+                packets_detail_set_group(packet, g, code_exponent != 0 ? stored * PACKETS_DETAIL_POW2(code_exponent) : stored, minimum,
                     minimum ? packets_detail_scale_at(scale, at + uint64_t(bytes)) : 0.0);
             }
         }
@@ -1194,9 +1371,9 @@ void packets_detail_coefficients(const int kind, uint64_t row, packets_rows16 ge
         const int exponent = PACKETS_DETAIL_AXIS(kind, SEISMIC_AXIS_COEFF_EXPONENT);
         // The scale factor and the minimum factor after it, one load.
         const vec2 stored = minimum ? packets_detail_scale_pair_at(scale, factors) : vec2(packets_detail_scale_at(scale, factors), 0.0);
-        const float factor = exponent + code_exponent != 0 ? ldexp(stored.x, exponent + code_exponent) : stored.x;
+        const float factor = exponent + code_exponent != 0 ? stored.x * PACKETS_DETAIL_POW2(exponent + code_exponent) : stored.x;
         const float minimum_factor = minimum ? float(PACKETS_DETAIL_AXIS(kind, SEISMIC_AXIS_COEFF_BIAS_SIGN))
-            * (exponent != 0 ? ldexp(stored.y, exponent) : stored.y) : 0.0;
+            * (exponent != 0 ? stored.y * PACKETS_DETAIL_POW2(exponent) : stored.y) : 0.0;
         // The packet's local field: per group a local code, then its minimum
         // code, LOCAL_BITS each; a local code's low LOCAL_SCALE_BITS bits are
         // its scale code.
@@ -1247,7 +1424,7 @@ void packets_detail_coefficients(const int kind, uint64_t row, packets_rows16 ge
                     const uint code = (field >> (g * width)) & mask;
                     const float local = packets_detail_local_value(kind, code & scale_mask, scale_bits);
                     const float group_scale = factor * local;
-                    const float term = ldexp(stored.x * local, signed_exponent);
+                    const float term = (stored.x * local) * PACKETS_DETAIL_POW2(signed_exponent);
                     packets_detail_set_group(packet, g, group_scale, true, (code >> scale_bits) != 0u ? -term : term);
                 }
             }
@@ -1264,9 +1441,164 @@ void packets_detail_coefficients(const int kind, uint64_t row, packets_rows16 ge
 #endif
 }
 
+#if PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODES, SEISMIC_CODES_TRELLIS)
+#if PACKETS_DETAIL_ANY_PACKED
+#if PACKETS_ANY_TRELLIS_RESIDUAL
+#if !defined(PACKETS_CONFIG_TRELLIS_COARSE) && PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODE_HIGH_BITS, 2)
+#define PACKETS_DETAIL_TRELLIS_RES_LOAD_2B(RB_VAR, ROW_VAR, GEOM_VAR, P_VAR, PKT_OUT) \
+        else if ((RB_VAR) == 2u) { (PKT_OUT).trellis_res.xy = element_uvec2_at((ROW_VAR) + (GEOM_VAR).high + 8ul * (P_VAR)); }
+#else
+#define PACKETS_DETAIL_TRELLIS_RES_LOAD_2B(RB_VAR, ROW_VAR, GEOM_VAR, P_VAR, PKT_OUT)
+#endif
+#if !defined(PACKETS_CONFIG_TRELLIS_COARSE) && PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODE_HIGH_BITS, 4)
+#define PACKETS_DETAIL_TRELLIS_RES_LOAD_4B(RB_VAR, ROW_VAR, GEOM_VAR, P_VAR, PKT_OUT) \
+        else if ((RB_VAR) == 4u) { (PKT_OUT).trellis_res = element_uvec4_at((ROW_VAR) + (GEOM_VAR).high + 16ul * (P_VAR)); }
+#else
+#define PACKETS_DETAIL_TRELLIS_RES_LOAD_4B(RB_VAR, ROW_VAR, GEOM_VAR, P_VAR, PKT_OUT)
+#endif
+#if defined(PACKETS_CONFIG_TRELLIS_COARSE)
+#define PACKETS_DETAIL_TRELLIS_REL_SCALE(TWO_VAR) 0.0
+#else
+#define PACKETS_DETAIL_TRELLIS_REL_SCALE(TWO_VAR) (packets_detail_ue4m3((TWO_VAR) >> 8u) * 0.0625)
+#endif
+#define PACKETS_DETAIL_TRELLIS_LOAD_TAIL(KIND_VAR, ROW_VAR, GEOM_VAR, P_VAR, SKIP_SCALE_VAR, PKT_OUT) \
+    do { \
+        const uint _pltt_rb = uint(PACKETS_DETAIL_AXIS((KIND_VAR), SEISMIC_AXIS_CODE_HIGH_BITS)); \
+        (PKT_OUT).trellis_res = uvec4(0u); \
+        (PKT_OUT).trellis_rel_scale = 0.0; \
+        if (false) {} \
+        PACKETS_DETAIL_TRELLIS_RES_LOAD_2B(_pltt_rb, ROW_VAR, GEOM_VAR, P_VAR, PKT_OUT) \
+        PACKETS_DETAIL_TRELLIS_RES_LOAD_4B(_pltt_rb, ROW_VAR, GEOM_VAR, P_VAR, PKT_OUT) \
+        if (!(SKIP_SCALE_VAR)) { \
+            if (_pltt_rb != 0u) { \
+                const uint _pltt_two = element_u16_at((ROW_VAR) + (GEOM_VAR).supers + 2ul * ((P_VAR) >> 3u)); \
+                (PKT_OUT).scale0 = packets_detail_ue4m3(_pltt_two & 0xffu); \
+                (PKT_OUT).trellis_rel_scale = PACKETS_DETAIL_TRELLIS_REL_SCALE(_pltt_two); \
+            } else { \
+                packets_detail_coefficients((KIND_VAR), (ROW_VAR), (GEOM_VAR), (P_VAR), (PKT_OUT)); \
+            } \
+        } \
+    } while (false)
+#else
+#define PACKETS_DETAIL_TRELLIS_LOAD_TAIL(KIND_VAR, ROW_VAR, GEOM_VAR, P_VAR, SKIP_SCALE_VAR, PKT_OUT) \
+    do { \
+        if (!(SKIP_SCALE_VAR)) { \
+            packets_detail_coefficients((KIND_VAR), (ROW_VAR), (GEOM_VAR), (P_VAR), (PKT_OUT)); \
+        } \
+    } while (false)
+#endif
+
+// Plane-width-specialized Trellis loads (using `PACKETS_ANY_TRELLIS_PLANES_*` above).
+#if PACKETS_ANY_TRELLIS_PLANES_1
+#define PACKETS_DETAIL_TRELLIS_LD_1(PL, ADDR, DST, MASK) else if ((PL) == 1u) { (DST).x = element_u32_at(ADDR) & (MASK); }
+#else
+#define PACKETS_DETAIL_TRELLIS_LD_1(PL, ADDR, DST, MASK)
+#endif
+#if PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODE_LOW_BITS, 2)
+#define PACKETS_DETAIL_TRELLIS_LD_2(PL, ADDR, DST, MASK) else if ((PL) == 2u) { (DST).xy = element_uvec2_at(ADDR) & (MASK); }
+#else
+#define PACKETS_DETAIL_TRELLIS_LD_2(PL, ADDR, DST, MASK)
+#endif
+#if PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODE_LOW_BITS, 3)
+#define PACKETS_DETAIL_TRELLIS_LD_3(PL, ADDR, DST, MASK) else if ((PL) == 3u) { (DST).x = element_u32_at(ADDR) & (MASK); (DST).y = element_u32_at((ADDR) + 4ul) & (MASK); (DST).z = element_u32_at((ADDR) + 8ul) & (MASK); }
+#else
+#define PACKETS_DETAIL_TRELLIS_LD_3(PL, ADDR, DST, MASK)
+#endif
+#if PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODE_LOW_BITS, 4)
+#define PACKETS_DETAIL_TRELLIS_LD_4(PL, ADDR, DST, MASK) else if ((PL) == 4u) { (DST) = element_uvec4_at(ADDR) & (MASK); }
+#else
+#define PACKETS_DETAIL_TRELLIS_LD_4(PL, ADDR, DST, MASK)
+#endif
+
+// Entry-inlined Trellis packet load (zero `OpFunctionCall` and zero 100-byte
+// by-value `packets_packet` return copy under `inline_calls = false`).
+#define PACKETS_LOAD_TRELLIS_INLINE(KIND_VAR, ROW_EXPR, GEOM_EXPR, P_EXPR, SKIP_CARRY_EXPR, SKIP_SCALE_EXPR, PKT_OUT) \
+    do { \
+        const int _plt_kind = (KIND_VAR); \
+        const uint64_t _plt_row = (ROW_EXPR); \
+        const packets_rows16 _plt_geom = (GEOM_EXPR); \
+        const uint _plt_p = (P_EXPR); \
+        const bool _plt_skip_c = (SKIP_CARRY_EXPR), _plt_skip_s = (SKIP_SCALE_EXPR); \
+        (PKT_OUT).low = uvec4(0u); \
+        (PKT_OUT).trellis_carry = uvec4(0u); \
+        (PKT_OUT).scale0 = 0.0; \
+        const uint _plt_pl = uint(PACKETS_DETAIL_AXIS(_plt_kind, SEISMIC_AXIS_CODE_LOW_BITS)); \
+        const uint64_t _plt_codes = _plt_row + _plt_geom.codes + uint64_t(4u * _plt_pl) * _plt_p; \
+        if (false) {} \
+        PACKETS_DETAIL_TRELLIS_LD_1(_plt_pl, _plt_codes, (PKT_OUT).low, 0xffffffffu) \
+        PACKETS_DETAIL_TRELLIS_LD_2(_plt_pl, _plt_codes, (PKT_OUT).low, 0xffffffffu) \
+        PACKETS_DETAIL_TRELLIS_LD_3(_plt_pl, _plt_codes, (PKT_OUT).low, 0xffffffffu) \
+        PACKETS_DETAIL_TRELLIS_LD_4(_plt_pl, _plt_codes, (PKT_OUT).low, 0xffffffffu) \
+        if ((_plt_p & 7u) == 0u) { \
+            const uint _plt_ib = (10u * _plt_pl + 7u) / 8u; \
+            const uint64_t _plt_ia = _plt_row + _plt_geom.scales + uint64_t((_plt_p >> 3u) * _plt_ib); \
+            uint _plt_lo32 = 0u, _plt_hi32 = 0u; \
+            for (uint _plt_i = 0u; _plt_i < _plt_ib; ++_plt_i) { \
+                const uint _plt_bv = element_u8_at(_plt_ia + uint64_t(_plt_i)); \
+                if (_plt_i < 4u) _plt_lo32 |= _plt_bv << (8u * _plt_i); \
+                else _plt_hi32 = _plt_bv; \
+            } \
+            (PKT_OUT).trellis_carry = uvec4( \
+                _plt_lo32 & 0x3ffu, \
+                (_plt_lo32 >> 10u) & 0x3ffu, \
+                (_plt_lo32 >> 20u) & 0x3ffu, \
+                ((_plt_lo32 >> 30u) | (_plt_hi32 << 2u)) & 0x3ffu); \
+        } else if (!_plt_skip_c) { \
+            const uint64_t _plt_prev = _plt_codes - uint64_t(4u * _plt_pl); \
+            if (false) {} \
+            PACKETS_DETAIL_TRELLIS_LD_1(_plt_pl, _plt_prev, (PKT_OUT).trellis_carry, 0x3ffu) \
+            PACKETS_DETAIL_TRELLIS_LD_2(_plt_pl, _plt_prev, (PKT_OUT).trellis_carry, 0x3ffu) \
+            PACKETS_DETAIL_TRELLIS_LD_3(_plt_pl, _plt_prev, (PKT_OUT).trellis_carry, 0x3ffu) \
+            PACKETS_DETAIL_TRELLIS_LD_4(_plt_pl, _plt_prev, (PKT_OUT).trellis_carry, 0x3ffu) \
+        } \
+        PACKETS_DETAIL_TRELLIS_LOAD_TAIL(_plt_kind, _plt_row, _plt_geom, _plt_p, _plt_skip_s, PKT_OUT); \
+    } while (false)
+#endif
+
+// Trellis packet load; GEMV lane groups pass `skip_prev_carry = true` when
+// lane `sub - 1` supplies `trellis_carry` via `subgroupShuffleUp` and
+// `skip_scale = true` when lane `sub & ~7u` broadcasts superblock scales via
+// `seismic_shuffle` in the entry macro (eliminating redundant global `prev`
+// packet and superblock scale loads for 7 of 8 packets).
+packets_packet packets_load_trellis(const int kind, uint64_t row, packets_rows16 geometry, uint p,
+    const bool skip_prev_carry, const bool skip_scale) {
+    packets_packet packet;
+#if PACKETS_DETAIL_ANY_PACKED
+#if PACKETS_DETAIL_SOME(PACKETS_DETAIL_SECOND_WORD)
+    packet.second = uvec4(0u);
+#endif
+#if PACKETS_DETAIL_SOME(PACKETS_DETAIL_HIGH_PLANE)
+    packet.high = uvec2(0u);
+#endif
+#if PACKETS_DETAIL_SOME(PACKETS_DETAIL_TWO_SCALES)
+    packet.scale1 = 0.0;
+#endif
+#if PACKETS_DETAIL_SOME(PACKETS_DETAIL_STORED_BIAS)
+    packet.bias0 = 0.0;
+#endif
+#if PACKETS_DETAIL_SOME(PACKETS_DETAIL_TWO_BIASES)
+    packet.bias1 = 0.0;
+#endif
+#endif
+#if PACKETS_DETAIL_ANY_DENSE
+    packet.values = 0ul;
+    packet.valid = 0u;
+    packet.aligned = 0u;
+#endif
+#if PACKETS_DETAIL_ANY_PACKED
+    PACKETS_LOAD_TRELLIS_INLINE(kind, row, geometry, p, skip_prev_carry, skip_scale, packet);
+#endif
+    return packet;
+}
+#endif
+
 // Packet `p` of the row at `row`; `k` is the row length (dense packets may be
 // partial; packed kinds ignore it).
 packets_packet packets_load(const int kind, uint64_t row, packets_rows16 geometry, uint p, uint k) {
+#if PACKETS_DETAIL_ANY_PACKED && PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODES, SEISMIC_CODES_TRELLIS)
+    if (PACKETS_DETAIL_AXIS(kind, SEISMIC_AXIS_CODES) == SEISMIC_CODES_TRELLIS)
+        return packets_load_trellis(kind, row, geometry, p, false, false);
+#endif
     packets_packet packet;
 #if PACKETS_DETAIL_ANY_PACKED
     packet.low = uvec4(0u);
@@ -1275,6 +1607,13 @@ packets_packet packets_load(const int kind, uint64_t row, packets_rows16 geometr
 #endif
 #if PACKETS_DETAIL_SOME(PACKETS_DETAIL_HIGH_PLANE)
     packet.high = uvec2(0u);
+#endif
+#if PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODES, SEISMIC_CODES_TRELLIS)
+    packet.trellis_carry = uvec4(0u);
+#if PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODE_HIGH_BITS, 2) || PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODE_HIGH_BITS, 4)
+    packet.trellis_res = uvec4(0u);
+    packet.trellis_rel_scale = 0.0;
+#endif
 #endif
     packet.scale0 = 0.0;
 #if PACKETS_DETAIL_SOME(PACKETS_DETAIL_TWO_SCALES)
@@ -1377,6 +1716,102 @@ packets_packet packets_load(const int kind, uint64_t row, packets_rows16 geometr
     return packet;
 }
 
+// Fast entry-inlined 8-element load for 16-byte-aligned dense weight rows
+// (e.g. `F32` router weights in `projection_ordered_gemv`), bypassing
+// `packets_load` + `packets_exact_values` function calls under `inline_calls = false`.
+#if PACKETS_DETAIL_ANY_DENSE
+#define PACKETS_LOAD_DENSE_INLINE(KIND_VAR, ROW_BASE_EXPR, GEOM_EXPR, ABS_P_EXPR, K_EXPR, PKT_OUT) \
+    do { \
+        const int _pld_dt = PACKETS_DETAIL_AXIS((KIND_VAR), SEISMIC_AXIS_DTYPE); \
+        const uint _pld_p = (ABS_P_EXPR); \
+        (PKT_OUT).values = (ROW_BASE_EXPR) + (GEOM_EXPR).codes + uint64_t(_pld_p) * 32ul * ELEMENT_BYTES(_pld_dt); \
+        (PKT_OUT).valid = min(32u, (K_EXPR) - 32u * _pld_p); \
+        (PKT_OUT).aligned = ((PKT_OUT).values & 15ul) == 0ul ? 1u : 0u; \
+    } while (false)
+
+#define PACKETS_DENSE_CODES_INLINE(KIND_VAR, PKT_VAR, STEP_EXPR, EVEN_OUT, ODD_OUT) \
+    do { \
+        const int _pdc_dt = PACKETS_DETAIL_AXIS((KIND_VAR), SEISMIC_AXIS_DTYPE); \
+        const uint _pdc_first = 8u * (STEP_EXPR); \
+        if (_pdc_first + 8u <= (PKT_VAR).valid && (PKT_VAR).aligned != 0u) { \
+            if (_pdc_dt == ELEMENT_F32) { \
+                const vec4 _pdc_v0 = uintBitsToFloat(element_uvec4_at((PKT_VAR).values + uint64_t(_pdc_first) * 4ul)); \
+                const vec4 _pdc_v1 = uintBitsToFloat(element_uvec4_at((PKT_VAR).values + uint64_t(_pdc_first + 4u) * 4ul)); \
+                (EVEN_OUT) = vec4(_pdc_v0.x, _pdc_v0.z, _pdc_v1.x, _pdc_v1.z); \
+                (ODD_OUT) = vec4(_pdc_v0.y, _pdc_v0.w, _pdc_v1.y, _pdc_v1.w); \
+            } else { \
+                const uvec4 _pdc_raw = element_uvec4_at((PKT_VAR).values + uint64_t(_pdc_first) * 2ul); \
+                if (_pdc_dt == ELEMENT_BF16) { \
+                    (EVEN_OUT) = uintBitsToFloat(_pdc_raw << 16u); \
+                    (ODD_OUT) = uintBitsToFloat(_pdc_raw & 0xffff0000u); \
+                } else { \
+                    const vec2 _pdc_a = seismic_unpack_f16x2(_pdc_raw.x), _pdc_b = seismic_unpack_f16x2(_pdc_raw.y); \
+                    const vec2 _pdc_c = seismic_unpack_f16x2(_pdc_raw.z), _pdc_d = seismic_unpack_f16x2(_pdc_raw.w); \
+                    (EVEN_OUT) = vec4(_pdc_a.x, _pdc_b.x, _pdc_c.x, _pdc_d.x); \
+                    (ODD_OUT) = vec4(_pdc_a.y, _pdc_b.y, _pdc_c.y, _pdc_d.y); \
+                } \
+            } \
+        } else { \
+            (EVEN_OUT) = vec4( \
+                packets_detail_dense_element((KIND_VAR), (PKT_VAR), _pdc_first + 0u), \
+                packets_detail_dense_element((KIND_VAR), (PKT_VAR), _pdc_first + 2u), \
+                packets_detail_dense_element((KIND_VAR), (PKT_VAR), _pdc_first + 4u), \
+                packets_detail_dense_element((KIND_VAR), (PKT_VAR), _pdc_first + 6u)); \
+            (ODD_OUT) = vec4( \
+                packets_detail_dense_element((KIND_VAR), (PKT_VAR), _pdc_first + 1u), \
+                packets_detail_dense_element((KIND_VAR), (PKT_VAR), _pdc_first + 3u), \
+                packets_detail_dense_element((KIND_VAR), (PKT_VAR), _pdc_first + 5u), \
+                packets_detail_dense_element((KIND_VAR), (PKT_VAR), _pdc_first + 7u)); \
+        } \
+    } while (false)
+
+// Zero-call contiguous 8-element dense load directly into `(W0..W7)` for
+// `projection_ordered_gemv` (`f32`/`bf16`/`f16`, zero `OpFunctionCall`s and
+// zero `packets_packet` struct overhead under `inline_calls = false`).
+#define PACKETS_DENSE_LOAD8_CONTIGUOUS(KIND_VAR, ROW_EXPR, GEOM_EXPR, COL_EXPR, K_EXPR, \
+    W0, W1, W2, W3, W4, W5, W6, W7) \
+    do { \
+        const uint _pdl_col = (COL_EXPR), _pdl_k = (K_EXPR); \
+        const int _pdl_dt = PACKETS_DETAIL_AXIS((KIND_VAR), SEISMIC_AXIS_DTYPE); \
+        const uint64_t _pdl_base = (ROW_EXPR) + (GEOM_EXPR).codes; \
+        const uint64_t _pdl_addr = _pdl_base + uint64_t(_pdl_col) * uint64_t(ELEMENT_BYTES(_pdl_dt)); \
+        if (_pdl_col + 8u <= _pdl_k && (_pdl_addr & 15ul) == 0ul) { \
+            if (_pdl_dt == ELEMENT_F32) { \
+                const vec4 _pdl_a = element_vec4_at(_pdl_addr); \
+                const vec4 _pdl_b = element_vec4_at(_pdl_addr + 16ul); \
+                (W0) = _pdl_a.x; (W1) = _pdl_a.y; (W2) = _pdl_a.z; (W3) = _pdl_a.w; \
+                (W4) = _pdl_b.x; (W5) = _pdl_b.y; (W6) = _pdl_b.z; (W7) = _pdl_b.w; \
+            } else if (_pdl_dt == ELEMENT_BF16) { \
+                const uvec4 _pdl_u = element_uvec4_at(_pdl_addr); \
+                const vec4 _pdl_e = uintBitsToFloat(_pdl_u << 16u); \
+                const vec4 _pdl_o = uintBitsToFloat(_pdl_u & 0xffff0000u); \
+                (W0) = _pdl_e.x; (W1) = _pdl_o.x; (W2) = _pdl_e.y; (W3) = _pdl_o.y; \
+                (W4) = _pdl_e.z; (W5) = _pdl_o.z; (W6) = _pdl_e.w; (W7) = _pdl_o.w; \
+            } else { \
+                const uvec4 _pdl_u = element_uvec4_at(_pdl_addr); \
+                const vec2 _pdl_p0 = seismic_unpack_f16x2(_pdl_u.x); \
+                const vec2 _pdl_p1 = seismic_unpack_f16x2(_pdl_u.y); \
+                const vec2 _pdl_p2 = seismic_unpack_f16x2(_pdl_u.z); \
+                const vec2 _pdl_p3 = seismic_unpack_f16x2(_pdl_u.w); \
+                (W0) = _pdl_p0.x; (W1) = _pdl_p0.y; (W2) = _pdl_p1.x; (W3) = _pdl_p1.y; \
+                (W4) = _pdl_p2.x; (W5) = _pdl_p2.y; (W6) = _pdl_p3.x; (W7) = _pdl_p3.y; \
+            } \
+        } else { \
+            (W0) = (_pdl_col + 0u < _pdl_k) ? element_at(_pdl_dt, _pdl_base, uint64_t(_pdl_col + 0u)) : 0.0; \
+            (W1) = (_pdl_col + 1u < _pdl_k) ? element_at(_pdl_dt, _pdl_base, uint64_t(_pdl_col + 1u)) : 0.0; \
+            (W2) = (_pdl_col + 2u < _pdl_k) ? element_at(_pdl_dt, _pdl_base, uint64_t(_pdl_col + 2u)) : 0.0; \
+            (W3) = (_pdl_col + 3u < _pdl_k) ? element_at(_pdl_dt, _pdl_base, uint64_t(_pdl_col + 3u)) : 0.0; \
+            (W4) = (_pdl_col + 4u < _pdl_k) ? element_at(_pdl_dt, _pdl_base, uint64_t(_pdl_col + 4u)) : 0.0; \
+            (W5) = (_pdl_col + 5u < _pdl_k) ? element_at(_pdl_dt, _pdl_base, uint64_t(_pdl_col + 5u)) : 0.0; \
+            (W6) = (_pdl_col + 6u < _pdl_k) ? element_at(_pdl_dt, _pdl_base, uint64_t(_pdl_col + 6u)) : 0.0; \
+            (W7) = (_pdl_col + 7u < _pdl_k) ? element_at(_pdl_dt, _pdl_base, uint64_t(_pdl_col + 7u)) : 0.0; \
+        } \
+    } while (false)
+#else
+#define PACKETS_DENSE_LOAD8_CONTIGUOUS(KIND_VAR, ROW_EXPR, GEOM_EXPR, COL_EXPR, K_EXPR, \
+    W0, W1, W2, W3, W4, W5, W6, W7) do {} while (false)
+#endif
+
 // Element `i` of a dense packet (zero past the row).
 float packets_detail_dense_element(const int kind, packets_packet packet, uint i) {
 #if PACKETS_DETAIL_ANY_DENSE
@@ -1433,6 +1868,12 @@ void packets_detail_decode(const int kind, packets_packet packet, uint step, con
     }
 #endif
 #if PACKETS_DETAIL_ANY_PACKED
+#if PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODES, SEISMIC_CODES_TRELLIS)
+    if (PACKETS_DETAIL_AXIS(kind, SEISMIC_AXIS_CODES) == SEISMIC_CODES_TRELLIS) {
+        PACKETS_TRELLIS_CODES_INLINE(kind, packet, step, even, odd);
+        return;
+    }
+#endif
 #if PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODES, SEISMIC_CODES_GRID)
     if (PACKETS_DETAIL_AXIS(kind, SEISMIC_AXIS_CODES) == SEISMIC_CODES_GRID) {
         const uint entry = PACKETS_DETAIL_GRID_WHOLE_ENTRY(kind, packet, step);
@@ -1487,7 +1928,7 @@ void packets_detail_decode(const int kind, packets_packet packet, uint step, con
     }
 #endif
     // 4-bit codes and their high bits.
-    const uint word = packets_detail_uvec4_at(packet.low, step);
+    const uint word = PACKETS_DETAIL_UVEC4_AT(packet.low, step);
     uint he = 0u, ho = 0u;
 #if PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODE_HIGH_BITS, 1)
     if (PACKETS_DETAIL_AXIS(kind, SEISMIC_AXIS_CODE_HIGH_BITS) == 1)
@@ -1509,10 +1950,13 @@ void packets_codes(const int kind, packets_packet packet, uint step, const bool 
     packets_detail_decode(kind, packet, step, false, arithmetic, even, odd);
 }
 
+// Whether any bound weight slot uses 1-bit sign codes (`packets_signs`).
+#define PACKETS_ANY_SIGNS (PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODE_LOW_BITS, 1) && PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODES, SEISMIC_CODES_ODD))
+
 // Whether `kind`'s codes are signs: one bit each, odd codes 2 (c - 1) + 1,
 // -1 or +1.
 bool packets_signs(const int kind) {
-#if PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODE_LOW_BITS, 1) && PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODES, SEISMIC_CODES_ODD)
+#if PACKETS_ANY_SIGNS
     return PACKETS_DETAIL_AXIS(kind, SEISMIC_AXIS_FORM) == SEISMIC_FORM_ROWS
         && PACKETS_DETAIL_AXIS(kind, SEISMIC_AXIS_CODE_LOW_BITS) == 1 && PACKETS_DETAIL_AXIS(kind, SEISMIC_AXIS_CODE_HIGH_BITS) == 0
         && PACKETS_DETAIL_AXIS(kind, SEISMIC_AXIS_CODES) == SEISMIC_CODES_ODD

@@ -538,7 +538,7 @@ template <> struct Planes<4, 2, true> {
     };
     template <class W>
     __device__ static __forceinline__ Super fetch_superblock(const W &w, u64 tile, u64 superblock, u64, u32 lane) {
-        Super super;
+        Super super{};
 #pragma unroll
         for (int q = 0; q < 4; ++q)
             super.low[q] =
@@ -1032,6 +1032,27 @@ template <class P> struct IsGridPlanes {
 template <class G> struct IsGridPlanes<GridPlanes<G>> {
     static constexpr bool value = true;
 };
+template <int PLANES, u32 GRID, int RES_BITS = 0, int FACTOR_RES_BITS = RES_BITS> struct TrellisPlanes;
+template <class P> struct IsTrellisPlanes {
+    static constexpr bool value = false;
+};
+template <int PLANES, u32 GRID, int RES_BITS, int FACTOR_RES_BITS>
+struct IsTrellisPlanes<TrellisPlanes<PLANES, GRID, RES_BITS, FACTOR_RES_BITS>> {
+    static constexpr bool value = true;
+};
+template <class P> struct TrellisResBits {
+    static constexpr int value = 0;
+};
+template <int PLANES, u32 GRID, int RES_BITS, int FACTOR_RES_BITS>
+struct TrellisResBits<TrellisPlanes<PLANES, GRID, RES_BITS, FACTOR_RES_BITS>> {
+    static constexpr int value = RES_BITS;
+};
+template <class P, bool IS_TRELLIS = IsTrellisPlanes<P>::value> struct GemmCarryOf {
+    struct type {};
+};
+template <class P> struct GemmCarryOf<P, true> {
+    typedef typename P::GemmCarry type;
+};
 // The int8 GEMV's superblock of planes P whose whole superblock is S: grid
 // planes' lane entries where they hold less (`GridPlanes::LANE_FETCH`,
 // `LaneSuper`), else S.
@@ -1054,7 +1075,9 @@ template <class G, class S> struct LaneSuperOf<GridPlanes<G>, S> {
 // 4-10% and IQ2_S 6-8% slower (magnitude grids, groups of 16; IQ2_S spilling
 // 104 stack bytes, not 24), IQ1_M 3-6% faster (a delta grid, groups of 16).
 template <class P, int GROUP> __host__ __device__ constexpr bool s8_gemm_entries() {
-    if constexpr (IsGridPlanes<P>::value)
+    if constexpr (IsTrellisPlanes<P>::value)
+        return true;
+    else if constexpr (IsGridPlanes<P>::value)
         return GROUP >= 32 || !P::codes::magnitudes();
     else
         return false;
@@ -1062,7 +1085,7 @@ template <class P, int GROUP> __host__ __device__ constexpr bool s8_gemm_entries
 
 template <class P, class Src> struct SlotsOf {
     template <class Raw> __device__ static __forceinline__ void read(const Raw &raw, int step, u32 &low, u32 &high) {
-        if constexpr (IsGridPlanes<P>::value)
+        if constexpr (IsGridPlanes<P>::value || IsTrellisPlanes<P>::value)
             P::template slots<Src>(raw, step, low, high);
         else
             P::slots(raw, step, low, high);
@@ -1080,7 +1103,7 @@ template <u32 OFFSET> struct Linear : OffsetCode<(int)OFFSET> {
         for (int i = 0; i < 4; ++i)
             a[i] = O::template codes<OFFSET>(P::pair(raw, step, i));
     }
-    template <class P> __device__ static __forceinline__ S8Pair s8(const typename P::Raw &raw, int step) {
+    template <class P, class Src = GlobalPoints> __device__ static __forceinline__ S8Pair s8(const typename P::Raw &raw, int step) {
         const S8Pair pair = P::s8(raw, step);
         if constexpr (OFFSET != 0)
             return S8Pair{s8_less<OFFSET>(pair.row_g), s8_less<OFFSET>(pair.row_g8)};
@@ -1100,7 +1123,7 @@ template <u32 K> struct Odd : OddCode<(int)K> {
         for (int i = 0; i < 4; ++i)
             a[i] = O::template codes<2 * K>((P::pair(raw, step, i) << 1) | 0x00010001u);
     }
-    template <class P> __device__ static __forceinline__ S8Pair s8(const typename P::Raw &raw, int step) {
+    template <class P, class Src = GlobalPoints> __device__ static __forceinline__ S8Pair s8(const typename P::Raw &raw, int step) {
         const S8Pair pair = P::s8(raw, step);
         const S8Pair odd{(pair.row_g << 1) | 0x01010101u, (pair.row_g8 << 1) | 0x01010101u};
         if constexpr (K != 0)
@@ -1116,13 +1139,17 @@ struct Twos : TwosCode<8> {
     template <int BITS> static constexpr bool READS = BITS == 8;
     template <class O, class P, class Src = GlobalPoints>
     __device__ static __forceinline__ void decode(const typename P::Raw &raw, int step, u32 (&a)[4]) {
+        if constexpr (IsTrellisPlanes<P>::value) {
+            P::template decode_operands<O, Src>(raw, step, a);
+        } else {
+            u32 low, high;
+            SlotsOf<P, Src>::read(raw, step, low, high);
+            slot_operands<O>(low, high, a);
+        }
+    }
+    template <class P, class Src = GlobalPoints> __device__ static __forceinline__ S8Pair s8(const typename P::Raw &raw, int step) {
         u32 low, high;
         SlotsOf<P, Src>::read(raw, step, low, high);
-        slot_operands<O>(low, high, a);
-    }
-    template <class P> __device__ static __forceinline__ S8Pair s8(const typename P::Raw &raw, int step) {
-        u32 low, high;
-        SlotsOf<P, GlobalPoints>::read(raw, step, low, high);
         return slot_s8(low, high);
     }
 };
@@ -1139,7 +1166,7 @@ template <u32 ID> struct Table {
     __device__ static __forceinline__ void decode(const typename P::Raw &raw, int step, u32 (&a)[4]) {
         decode_word<O>(P::nibbles(raw, step), a);
     }
-    template <class P> __device__ static __forceinline__ S8Pair s8(const typename P::Raw &raw, int step) {
+    template <class P, class Src = GlobalPoints> __device__ static __forceinline__ S8Pair s8(const typename P::Raw &raw, int step) {
         return B::s8(P::nibbles(raw, step));
     }
 };
@@ -1213,9 +1240,9 @@ template <class C, bool BIAS> __device__ __forceinline__ float coded_value(u32 c
 // with `compute(current, sb)`) and `unpack` (warp shuffles at consume time,
 // once per superblock).
 template <int ROW_BYTES> struct TileFactors {
-    static_assert(ROW_BYTES >= 2 && ROW_BYTES % 2 == 0, "tile factors are whole half words per row");
+    static_assert(ROW_BYTES >= 2, "tile factors are at least two bytes per row");
     static constexpr int ROW_WORDS = (ROW_BYTES + 3) / 4;
-    static constexpr int QUAD_WORDS = ROW_BYTES / 2;
+    static constexpr int QUAD_WORDS = (2 * ROW_BYTES + 3) / 4;
     static constexpr int TILE_WORDS = 4 * ROW_BYTES;
     static constexpr int PASSES = (TILE_WORDS + 31) / 32;
     static constexpr int RAW_WORDS = ROW_BYTES == 32 ? 4 : ROW_BYTES == 16 ? 2 : ROW_BYTES == 8 ? 1 : PASSES;
@@ -1245,6 +1272,28 @@ template <int ROW_BYTES> struct TileFactors {
     }
 
     __device__ static __forceinline__ void unpack(const Raw &raw, u32 lane, u32 (&out)[2][ROW_WORDS]) {
+        if constexpr (ROW_BYTES % 2 != 0) {
+            // Odd ROW_BYTES (e.g. 3 or 5 for Elastic trellis TileFactors):
+            // 16 * ROW_BYTES is a multiple of 16, TILE_WORDS = 4 * ROW_BYTES <= 32.
+            static_assert(PASSES == 1, "odd TileFactors rows fit in one warp pass");
+            const u32 g = lane / 4;
+            const u32 off0 = g * (u32)(2 * ROW_BYTES);
+            const u32 off1 = off0 + (u32)ROW_BYTES;
+            const u32 w0 = off0 >> 2, b0 = (off0 & 3u) * 8u;
+            const u32 w1 = off1 >> 2, b1 = (off1 & 3u) * 8u;
+#pragma unroll
+            for (int w = 0; w < ROW_WORDS; ++w) {
+                const u32 lo0 = seismic_shfl_idx_u32(raw.v[0], w0 + (u32)w);
+                const u32 hi0 = seismic_shfl_idx_u32(raw.v[0],
+                    (w0 + (u32)w + 1u) < (u32)TILE_WORDS ? (w0 + (u32)w + 1u) : (u32)(TILE_WORDS - 1));
+                out[0][w] = __funnelshift_r(lo0, hi0, b0);
+                const u32 lo1 = seismic_shfl_idx_u32(raw.v[0], w1 + (u32)w);
+                const u32 hi1 = seismic_shfl_idx_u32(raw.v[0],
+                    (w1 + (u32)w + 1u) < (u32)TILE_WORDS ? (w1 + (u32)w + 1u) : (u32)(TILE_WORDS - 1));
+                out[1][w] = __funnelshift_r(lo1, hi1, b1);
+            }
+            return;
+        }
         u32 q[QUAD_WORDS];
         if constexpr (ROW_BYTES == 32) {
             const u32 quad = lane & ~3u;
@@ -1487,6 +1536,131 @@ template <class S, int GROUP_, bool BIAS_, int STORAGE, int CODE_EXPONENT> struc
         const u32 rb = sb_row_bytes(w.supers_bytes, kblock / KBLOCKS);
         const u32 phase = (record_factor_place(r) * rb) & 3u;
         decode_at(words, phase + scale_offset(group_of(kblock % KBLOCKS, group)), scale, bias);
+    }
+};
+
+// Elastic trellis direct superblock coefficients: in `mma16`, `TileFactors`
+// packs `[trellis_init: INIT_BYTES | S_hi: 1B (| S_lo_rel: 1B)]`
+// (`ROW_BYTES = 3, 4, 5, 6` for `el4p1..4`, `5` for `el6`, `7` for `el8`).
+// When `HAS_RESIDUAL` is true, `bias` carries `S_lo = (S_hi / 16) * UE4M3(S_lo_rel)`.
+template <class S, int PLANES, bool HAS_RESIDUAL = false> struct TrellisDirect {
+    static_assert(PLANES >= 1 && PLANES <= 4, "Elastic trellis has 1 to 4 planes");
+    static_assert(S::BYTES == 1, "Elastic trellis block scale is 1-byte UE4M3");
+    static constexpr int INIT_BYTES = (10 * PLANES + 7) / 8;
+    static constexpr int ROW_BYTES = INIT_BYTES + S::BYTES + (HAS_RESIDUAL ? 1 : 0);
+    static constexpr int GROUP = 256;
+    static constexpr int SUPER = 256;
+    static constexpr int KBLOCKS = 4;
+    static constexpr int GROUPS = 1;
+    static constexpr bool BIAS = false;
+    static constexpr bool WHOLE = true;
+    static constexpr bool DIRECT_OPERAND_SCALE = false;
+    static constexpr int BLOCK_BYTES = ROW_BYTES;
+    static constexpr int BLOCK_WORDS = (ROW_BYTES + 3) / 4;
+    template <class W> __device__ static __forceinline__ const u8 *sb_base(const W &w, u64 tile, u64 sb) {
+        return w.base + tile * 16 * w.stride + w.supers * 16 + sb * 16 * ROW_BYTES;
+    }
+    __device__ static __forceinline__ void at(const u8 *, const u8 *supers, u64 g, float &scale, float &bias) {
+        if constexpr (HAS_RESIDUAL) {
+            scale = S::read(supers + 2 * g);
+            bias = scale * 0.0625f * S::read(supers + 2 * g + 1);
+        } else {
+            scale = S::read(supers + g);
+            bias = 0.0f;
+        }
+    }
+    template <class W>
+    __device__ static __forceinline__ void coefficient(const W &w, u64 row, u64 kblock, int, float &scale, float &bias) {
+        const u8 *row_sb = sb_base(w, row / 16, kblock / KBLOCKS) + record_factor_place((u32)(row % 16)) * ROW_BYTES;
+        scale = S::read(row_sb + INIT_BYTES);
+        bias = HAS_RESIDUAL ? (scale * 0.0625f * S::read(row_sb + INIT_BYTES + 1)) : 0.0f;
+    }
+    __device__ static __forceinline__ void decode(const u32 *words, int, float &scale, float &bias) {
+        scale = S::decode(words[INIT_BYTES / 4] >> (8 * (INIT_BYTES % 4)));
+        if constexpr (HAS_RESIDUAL) {
+            constexpr int REL_OFF = INIT_BYTES + 1;
+            bias = scale * 0.0625f * S::decode(words[REL_OFF / 4] >> (8 * (REL_OFF % 4)));
+        } else {
+            bias = 0.0f;
+        }
+    }
+    struct Block {
+        u32 words[2][BLOCK_WORDS];
+    };
+    __device__ static __forceinline__ u32 ld_nc_guarded_u32(const void *global) {
+        u32 value;
+        asm volatile("ld.global.nc.u32 %0, [%1];" : "=r"(value) : "l"(global));
+        return value;
+    }
+    __device__ static __forceinline__ void load_row(const u8 *sb_ptr, u32 off, u32 (&words)[BLOCK_WORDS]) {
+        const u32 aligned = off & ~3u;
+        const u32 rem = off & 3u;
+        const u32 w0 = seismic_ld_nc_u32(sb_ptr + aligned);
+        if constexpr (ROW_BYTES == 4) {
+            words[0] = w0;
+        } else if constexpr (BLOCK_WORDS == 1) {
+            if (rem + (u32)ROW_BYTES <= 4u)
+                words[0] = w0 >> (8u * rem);
+            else
+                words[0] = __funnelshift_r(w0, ld_nc_guarded_u32(sb_ptr + aligned + 4u), 8u * rem);
+        } else {
+            const u32 w1 = seismic_ld_nc_u32(sb_ptr + aligned + 4u);
+            const u32 sh = 8u * rem;
+            words[0] = rem == 0u ? w0 : __funnelshift_r(w0, w1, sh);
+            if (rem + (u32)ROW_BYTES <= 8u)
+                words[1] = w1 >> sh;
+            else
+                words[1] = __funnelshift_r(w1, ld_nc_guarded_u32(sb_ptr + aligned + 8u), sh);
+        }
+    }
+    typedef typename TileFactors<ROW_BYTES>::Raw SuperBlock;
+    template <class W>
+    __device__ static __forceinline__ SuperBlock block(const W &w, u64 tile, u64 superblock, u32 lane) {
+        return TileFactors<ROW_BYTES>::fetch(sb_base(w, tile, superblock), lane);
+    }
+    template <class W>
+    __device__ static __forceinline__ Block unpack_block(const W &, const SuperBlock &raw, u64, u64, u32 lane) {
+        Block blk;
+        TileFactors<ROW_BYTES>::unpack(raw, lane, blk.words);
+        return blk;
+    }
+    template <class W> __device__ static __forceinline__ Block block_rows(const W &w, u64 a, u64 b, u64 superblock) {
+        Block blk;
+        load_row(sb_base(w, a / 16, superblock), record_factor_place((u32)(a % 16)) * (u32)ROW_BYTES, blk.words[0]);
+        load_row(sb_base(w, b / 16, superblock), record_factor_place((u32)(b % 16)) * (u32)ROW_BYTES, blk.words[1]);
+        return blk;
+    }
+    template <class W>
+    __device__ static __forceinline__ void coefficients(const W &, const Block &block, int, Coefficients<1> &c) {
+#pragma unroll
+        for (int r = 0; r < 2; ++r)
+            decode(block.words[r], 0, c.scale[r][0], c.bias[r][0]);
+    }
+    // Stage the full aligned `[trellis_init | S_hi (| S_lo_rel)]` record into
+    // SMEM once per superblock so both `staged_coefficient` and Trellis GEMM
+    // `q == 0` `carry0` read from SMEM with zero global loads (`ROW_BYTES == 4`
+    // fits in 1 u32, `ROW_BYTES <= 6` fits in 2 u32 = same 8 B `RECORD` slot,
+    // `ROW_BYTES == 7` uses 3 u32).
+    static constexpr int SUPER_WORDS = (ROW_BYTES == 4) ? 1 : ((ROW_BYTES <= 6) ? 2 : 3);
+    template <class W> __device__ static __forceinline__ const u8 *super_word(const W &w, u64 row, u64 superblock, int word) {
+        const u32 off = record_factor_place((u32)(row % 16)) * (u32)ROW_BYTES;
+        const u32 aligned = off & ~3u;
+        const u32 byte_off = aligned + 4u * (u32)word;
+        const u32 limit = 16u * (u32)ROW_BYTES - 4u;
+        return sb_base(w, row / 16, superblock) + (byte_off <= limit ? byte_off : limit);
+    }
+    __host__ __device__ static constexpr int word_kblock(int) { return 0; }
+    template <class W>
+    __device__ static __forceinline__ void staged_coefficient(const W &, const u32 *words, u32 r, u64, int,
+                                                              float &scale, float &bias) {
+        const u32 s_off = ((record_factor_place(r) * (u32)ROW_BYTES) & 3u) + (u32)INIT_BYTES;
+        scale = S::decode(words[s_off >> 2] >> (8u * (s_off & 3u)));
+        if constexpr (HAS_RESIDUAL) {
+            const u32 rel_off = s_off + 1u;
+            bias = scale * 0.0625f * S::decode(words[rel_off >> 2] >> (8u * (rel_off & 3u)));
+        } else {
+            bias = 0.0f;
+        }
     }
 };
 
@@ -1832,12 +2006,19 @@ struct Packed : Rows, Select<K::BIAS, None, typename OrderOf<P, K::GROUP>::type>
     typedef typename P::Super Super;
     typedef typename K::Block Block;
     typedef typename K::SuperBlock SuperBlock;
+    typedef typename GemmCarryOf<P>::type GemmCarry;
 
     __device__ __forceinline__ Raw fetch(u64 tile, u64 kblock, u32 lane) const { return P::fetch(*this, tile, kblock, lane); }
     __device__ __forceinline__ Super fetch_superblock(u64 tile, u64 superblock, u64 kblocks, u32 lane) const {
         return P::fetch_superblock(*this, tile, superblock, kblocks, lane);
     }
     __device__ __forceinline__ Raw raw(const Super &super, int q, u32 lane) const { return P::raw(super, q, lane); }
+    __device__ __forceinline__ Raw raw(const Super &super, const Block &blk, int q, u32 lane) const {
+        if constexpr (IsTrellisPlanes<P>::value)
+            return P::raw(super, blk, q, lane);
+        else
+            return P::raw(super, q, lane);
+    }
     // The INT8 GEMV's superblock (`projection::S8Superblock`): under grid
     // planes of multi-byte entries each lane's own entries
     // (`GridPlanes::LaneSuper`), else whole.
@@ -1854,6 +2035,14 @@ struct Packed : Rows, Select<K::BIAS, None, typename OrderOf<P, K::GROUP>::type>
         else
             return raw(super, q, lane);
     }
+    __device__ __forceinline__ auto s8_raw(const S8Super &super, const Block &blk, int q, u32 lane) const {
+        if constexpr (!Same<S8Super, Super>::value)
+            return super.raw[q];
+        else if constexpr (IsTrellisPlanes<P>::value)
+            return P::s8_raw(super, blk, q, lane);
+        else
+            return raw(super, q, lane);
+    }
     template <class O, class Src = GlobalPoints>
     __device__ __forceinline__ void decode(const Raw &raw, int step, u32 (&a)[4]) const {
         C::template decode<O, P, Src>(raw, step, a);
@@ -1865,8 +2054,53 @@ struct Packed : Rows, Select<K::BIAS, None, typename OrderOf<P, K::GROUP>::type>
     // and the int8 GEMM in the order its rows were staged in, which follows
     // S8_GEMM_ENTRIES. From a whole k-block (`Raw`), or in entry order the
     // lane's own entries (`S8Super`).
-    static constexpr bool S8_ENTRIES = IsGridPlanes<P>::value;
+    static constexpr bool S8_ENTRIES = IsGridPlanes<P>::value || IsTrellisPlanes<P>::value;
     static constexpr bool S8_GEMM_ENTRIES = s8_gemm_entries<P, GROUP>();
+    template <class T, class = void> struct TrellisKPayloadOf {
+        struct type {};
+    };
+    template <class T> struct TrellisKPayloadOf<T, decltype(void(sizeof(typename T::KPayload)))> {
+        typedef typename T::KPayload type;
+    };
+    template <class T, class = void> struct TrellisKCarryOf {
+        struct type {};
+    };
+    template <class T> struct TrellisKCarryOf<T, decltype(void(sizeof(typename T::KCarry)))> {
+        typedef typename T::KCarry type;
+    };
+    typedef typename TrellisKPayloadOf<P>::type KPayload;
+    typedef typename TrellisKCarryOf<P>::type KCarry;
+    __device__ __forceinline__ KPayload fetch_kblock(u64 tile, u64 kblock, u32 lane) const {
+        if constexpr (IsTrellisPlanes<P>::value)
+            return P::fetch_kblock(*this, tile, kblock, lane);
+        else
+            return KPayload{};
+    }
+    __device__ __forceinline__ Raw raw_from_kpayload(const KPayload &cur, const KCarry &prev, const Block &blk,
+                                                     int q, u32 lane) const {
+        if constexpr (IsTrellisPlanes<P>::value)
+            return P::raw_from_kpayload(cur, prev, blk, q, lane);
+        else
+            return Raw{};
+    }
+    __device__ static __forceinline__ KCarry kcarry_from_kpayload(const KPayload &cur) {
+        if constexpr (IsTrellisPlanes<P>::value)
+            return P::kcarry_from_kpayload(cur);
+        else
+            return KCarry{};
+    }
+    static constexpr bool TRELLIS_SHARED = IsTrellisPlanes<P>::value;
+    static constexpr bool HAS_RESIDUAL = TrellisResBits<P>::value != 0;
+    template <class O>
+    __device__ __forceinline__ void decode_residual(const Raw &raw, int step, u32 (&a)[4]) const {
+        if constexpr (HAS_RESIDUAL)
+            P::template decode_residual<O>(raw, step, a);
+    }
+    template <class R>
+    __device__ __forceinline__ void s8_residual_half(const R &raw, int h, u32 (&a)[4]) const {
+        if constexpr (HAS_RESIDUAL)
+            P::s8_residual_half(raw, h, a);
+    }
     template <class Src = GlobalPoints, bool ENTRIES = S8_ENTRIES, class R>
     __device__ __forceinline__ void s8_half(const R &raw, int h, u32 (&a)[4]) const {
         static_assert(!ENTRIES || S8_ENTRIES, "only grid planes' int8 codes take entry order");
@@ -1875,7 +2109,7 @@ struct Packed : Rows, Select<K::BIAS, None, typename OrderOf<P, K::GROUP>::type>
             P::template s8_half<Src>(raw, h, a);
         } else {
             static_assert(Same<R, Raw>::value, "slot order reads whole k-blocks");
-            const S8Pair first = C::template s8<P>(raw, 2 * h), second = C::template s8<P>(raw, 2 * h + 1);
+            const S8Pair first = C::template s8<P, Src>(raw, 2 * h), second = C::template s8<P, Src>(raw, 2 * h + 1);
             a[0] = first.row_g, a[1] = first.row_g8, a[2] = second.row_g, a[3] = second.row_g8;
         }
     }
@@ -1933,7 +2167,13 @@ struct Packed : Rows, Select<K::BIAS, None, typename OrderOf<P, K::GROUP>::type>
     }
     __device__ __forceinline__ u32 code(const Raw &raw, int step, u32 slot) const { return P::code(raw, step, slot); }
     __device__ static __forceinline__ float apply(u32 code, float scale, float bias) {
-        return coded_value<C, BIAS>(code, scale, bias);
+        if constexpr (HAS_RESIDUAL) {
+            const float hi = (float)(int)(signed char)(code & 0xFFu);
+            const float lo = (float)(int)(signed char)((code >> 8) & 0xFFu);
+            return seismic_fma_rn(bias, lo, scale * hi);
+        } else {
+            return coded_value<C, BIAS>(code, scale, bias);
+        }
     }
     static constexpr int CHUNKS = P::CHUNKS;
     static constexpr int CHUNK_BYTES = P::CHUNK_BYTES;
@@ -1949,6 +2189,13 @@ struct Packed : Rows, Select<K::BIAS, None, typename OrderOf<P, K::GROUP>::type>
         const u32 hi_g8 = staged[(4 * g + 2 * sub + 1) * 16 + (2 * half + 1) * 4 + t];
         return (lo_g & 0xFu) | ((lo_g8 & 0xFu) << 4) | ((hi_g & 0xFu) << 8) | ((hi_g8 & 0xFu) << 12) |
                ((lo_g >> 4) << 16) | ((lo_g8 >> 4) << 20) | ((hi_g >> 4) << 24) | ((hi_g8 >> 4) << 28);
+    }
+    template <bool ENTRIES = true>
+    __device__ __forceinline__ Raw from_shared_trellis(const u8 *staged, const u8 *records, int record_stride,
+                                                       u32 row0, u64 tile, u64 kblock, bool use_prev_carry,
+                                                       GemmCarry &prev_carry, u32 lane, int half = -1) const {
+        return P::template from_shared_trellis<ENTRIES>(*this, staged, records, record_stride, row0, tile, kblock,
+                                                        use_prev_carry, prev_carry, lane, half);
     }
     __device__ __forceinline__ Raw from_shared(const u8 *staged, u32 lane) const {
         if constexpr (NVFP4_OPERANDS) {
@@ -2454,7 +2701,7 @@ template <class G> struct GridPlanes {
     };
     template <class W>
     __device__ static __forceinline__ Super fetch_superblock(const W &w, u64 tile, u64 superblock, u64, u32 lane) {
-        Super super;
+        Super super{};
 #pragma unroll
         for (int q = 0; q < 4; ++q)
             super.raw[q] = fetch(w, tile, 4 * superblock + q, lane);
@@ -2810,6 +3057,903 @@ template <class G> struct GridPlanes {
             }
         }
     };
+};
+
+template <int N> struct TrellisResWords {
+    u32 res[N];
+};
+template <> struct TrellisResWords<0> {};
+
+template <bool HAS_RES> struct TrellisSuperResPtr {
+    const u8 *res_sb;
+};
+template <> struct TrellisSuperResPtr<false> {};
+
+// Elastic Matryoshka SignSwap trellis code planes (`Packed<TrellisPlanes<P, GRID>,
+// Twos, TrellisDirect<UE4M3Scale, P>>`): each 64-weight k-block holds 2 packets
+// (`2 * PLANES` LE u32 words = `8 * PLANES` B/row; `16 * 8 * PLANES = 128 * PLANES`
+// B per 16-row tile = `8 * PLANES` 16-byte chunks). `GridOf` automatically stages
+// the 4 KiB `LUT1024_OFF8` table into `__shared__` via `BlockPoints`.
+template <int PLANES, u32 GRID_, int RES_BITS_, int FACTOR_RES_BITS_> struct TrellisPlanes {
+    static_assert(PLANES >= 1 && PLANES <= 4, "Elastic trellis has 1 to 4 planes");
+    static_assert(RES_BITS_ == 0 || RES_BITS_ == 2 || RES_BITS_ == 4, "Elastic residual is 0, 2, or 4 bits");
+    static_assert(FACTOR_RES_BITS_ == 0 || FACTOR_RES_BITS_ == 2 || FACTOR_RES_BITS_ == 4,
+                  "Elastic factor residual is 0, 2, or 4 bits");
+    struct codes {
+        struct points {
+            static constexpr u32 GRID = GRID_;
+            static constexpr int LANES = 4;
+        };
+        __host__ __device__ static constexpr bool magnitudes() { return false; }
+    };
+    static constexpr int BITS = 8;
+    static constexpr int RES_BITS = RES_BITS_;
+    static constexpr int INIT_BYTES = (10 * PLANES + 7) / 8;
+    static constexpr int ROW_BYTES = INIT_BYTES + 1 + (FACTOR_RES_BITS_ != 0 ? 1 : 0);
+    static constexpr int OFFSET = 8 * ((1 << PLANES) - 1);
+    static constexpr int KBLOCK_BYTES = 8 * PLANES;
+    static constexpr int RES_KBLOCK_BYTES = 8 * RES_BITS_;
+    // Per-lane residual register words in `RowData`: each lane of a 4-lane quad
+    // consumes only 1/4 of a k-block's residual bytes (8 B = 2 u32 for 4-bit
+    // `el6`/`el8`, 4 B = 1 u32 for 2-bit, 0 B via EBO for `el4p1..4`).
+    static constexpr int RES_LANE_WORDS = RES_BITS_ == 2 ? 1 : (RES_BITS_ == 4 ? 2 : 0);
+    static constexpr int LOW_CHUNKS = (16 * KBLOCK_BYTES) / 16;
+    static constexpr int CHUNKS = (16 * (KBLOCK_BYTES + RES_KBLOCK_BYTES)) / 16;
+    static constexpr int CHUNK_BYTES = 16;
+
+    // One row's k-block: 2 packets (`w[0]` = cols 0..31, `w[1]` = cols 32..63),
+    // packet 0's 10-bit carry-in per plane, and only this lane's zero-LUT
+    // residual words (0 B for `el4p1..4`, 8 B for `el6`/`el8`).
+    struct RowData : TrellisResWords<RES_LANE_WORDS> {
+        u32 w[2][PLANES];
+        u32 carry0[PLANES];
+    };
+    struct Raw {
+        RowData g;
+        RowData g8;
+        u32 t;
+    };
+    static constexpr int INIT_SUPER_WORDS = PLANES == 1 ? 1 : (PLANES <= 3 ? 2 : 3);
+    struct GemmCarry {
+        u32 words[INIT_SUPER_WORDS];
+    };
+    // Residual planes carry no cross-k-block state, and `trellis_init` is
+    // already unpacked per-lane by `TileFactors` (`TrellisDirect::Block`), so
+    // `Super` holds only the 2 packets of code planes plus an 8-byte superblock
+    // residual pointer (0 B via EBO when `RES_BITS == 0`):
+    // `el4p1=16 B, el4p2=32 B, el4p3=48 B, el4p4=64 B, el6=40 B, el8=72 B`.
+    // Per-k-block register payload for zero-shuffle `TrellisKBlockPipe`:
+    // holds only the 2 packets of code planes plus raw residual words (0 B via
+    // EBO for `el4p1..4`, 8 B/row for `el6`/`el8`), with `carry0` carried across
+    // k-blocks in `KCarry` (zero global `load_carry0`, zero `SHFL.IDX` for `w`
+    // and `carry0`, and 100% double-buffered residual loads for `el6`/`el8`).
+    struct KRow : TrellisResWords<RES_LANE_WORDS> {
+        u32 w[2][PLANES];
+    };
+    struct KPayload {
+        KRow g;
+        KRow g8;
+    };
+    // Reuse packed `GemmCarry` (1 u32 for p=1, 2 u32 for p=2..3, 3 u32 for p=4)
+    // instead of unpacked 2*PLANES u32 (-5 regs/stream, -10 regs paired/TPW=2).
+    typedef GemmCarry KCarry;
+    struct Super : TrellisSuperResPtr<RES_BITS_ != 0> {
+        u32 wg[2][PLANES];
+        u32 wg8[2][PLANES];
+    };
+
+    __device__ static __forceinline__ u32 pack_byte_t(u32 w0, u32 w1, u32 w2, u32 w3, u32 t) {
+        const u32 sel = 0x0040u + 0x0011u * t;
+        return prmt(prmt(w0, w1, sel), prmt(w2, w3, sel), 0x5410u);
+    }
+
+    __device__ static __forceinline__ u32 pack_nib_t(u32 w0, u32 w1, u32 w2, u32 w3, u32 t) {
+        const u32 sh0 = 4u * t;
+        auto byte_of = [sh0](u32 w) -> u32 {
+            const u32 s = w >> sh0;
+            return (s & 0xFu) | ((s >> 12) & 0xF0u);
+        };
+        return byte_of(w0) | (byte_of(w1) << 8) | (byte_of(w2) << 16) | (byte_of(w3) << 24);
+    }
+
+    // 4x4 byte-transpose each 16-byte half of a 32-byte 4-bit residual k-block
+    // across a 4-lane quad in 3 warp shuffles + 4 prmts so lane `t` gets
+    // `res0 = [B(0+t), B(4+t), B(8+t), B(12+t)]`, `res1 = [B(16+t), ..., B(28+t)]`.
+    __device__ static __forceinline__ void res4_transpose_warp(u32 vx, u32 vy, u32 t, u32 &res0, u32 &res1) {
+        const u32 p0 = prmt(vx, vy, 0x5140u);
+        const u32 p1 = prmt(vx, vy, 0x7362u);
+        const u32 q0 = __shfl_xor_sync(0xffffffffu, p0, 1);
+        const u32 q1 = __shfl_xor_sync(0xffffffffu, p1, 1);
+        const u32 odd = t & 1u;
+        const u32 sel = odd ? 0x7632u : 0x5410u;
+        const u32 u0 = prmt(odd ? q0 : p0, odd ? p0 : q0, sel);
+        const u32 u1 = prmt(odd ? q1 : p1, odd ? p1 : q1, sel);
+        const u32 hi = t & 2u;
+        const u32 got = __shfl_xor_sync(0xffffffffu, hi ? u0 : u1, 2);
+        res0 = hi ? got : u0;
+        res1 = hi ? u1 : got;
+    }
+
+    __device__ static __forceinline__ void load_res4_slot_warp(const u8 *row_base, u32 t, u32 &res0, u32 &res1) {
+        const uint2 v = seismic_ld_nc_na_v2(row_base + 8u * t);
+        res4_transpose_warp(v.x, v.y, t, res0, res1);
+    }
+
+    // Non-speculatable read-only global loads for guarded Trellis boundary
+    // reads (`load_init_bits`, `load_carry0`): `volatile` prevents NVVM/PTXAS
+    // from treating inline asm loads as `readnone` and hoisting them past
+    // `(kblock & 3) == 0` or `rem + INIT_BYTES <= 4` guards without changing
+    // `seismic_ld_nc_*` for any non-Trellis kernel.
+    __device__ static __forceinline__ u32 ld_nc_guarded_u32(const void *global) {
+        u32 value;
+        asm volatile("ld.global.nc.u32 %0, [%1];" : "=r"(value) : "l"(global));
+        return value;
+    }
+    __device__ static __forceinline__ uint2 ld_nc_guarded_v2(const void *global) {
+        uint2 value;
+        asm volatile("ld.global.nc.v2.u32 {%0, %1}, [%2];" : "=r"(value.x), "=r"(value.y) : "l"(global));
+        return value;
+    }
+    __device__ static __forceinline__ uint4 ld_nc_guarded_v4(const void *global) {
+        uint4 value;
+        asm volatile("ld.global.nc.v4.u32 {%0, %1, %2, %3}, [%4];"
+                     : "=r"(value.x), "=r"(value.y), "=r"(value.z), "=r"(value.w)
+                     : "l"(global));
+        return value;
+    }
+
+    template <class W>
+    __device__ static __forceinline__ u64 load_init_bits(const W &w, u64 tile, u64 sb, u32 r) {
+        const u8 *sb_ptr = w.base + tile * 16 * w.stride + w.supers * 16 + sb * 16 * ROW_BYTES;
+        const u32 off = record_factor_place(r) * (u32)ROW_BYTES;
+        if constexpr (PLANES == 2 && ROW_BYTES == 4) {
+            // ROW_BYTES == 4: 4-byte aligned, single read-only u32 load.
+            return (u64)ld_nc_guarded_u32(sb_ptr + off);
+        } else {
+            // `sb_ptr` is 16-byte aligned and `16 * ROW_BYTES` is a multiple of 16,
+            // so up to two 4-byte-aligned reads covering `[off, off + INIT_BYTES)`
+            // are always strictly in-bounds (`INIT_BYTES <= 5`).
+            const u32 aligned = off & ~3u;
+            const u32 rem = off & 3u;
+            const u32 w0 = ld_nc_guarded_u32(sb_ptr + aligned);
+            if constexpr (INIT_BYTES <= 4) {
+                if (rem + (u32)INIT_BYTES <= 4u)
+                    return (u64)(w0 >> (8u * rem));
+            }
+            const u32 w1 = ld_nc_guarded_u32(sb_ptr + aligned + 4u);
+            return ((u64)w0 | ((u64)w1 << 32)) >> (8u * rem);
+        }
+    }
+
+    template <class W>
+    __device__ static __forceinline__ void load_init_row(const W &w, u64 tile, u64 sb, u32 r, u32 (&carry)[PLANES]) {
+        const u64 bits = load_init_bits(w, tile, sb, r);
+#pragma unroll
+        for (int k = 0; k < PLANES; ++k)
+            carry[k] = (u32)((bits >> (10 * k)) & 0x3FFull);
+    }
+
+    template <class W>
+    __device__ static __forceinline__ void load_carry0(const W &w, u64 tile, u64 kblock, u32 r, u32 (&carry)[PLANES]) {
+        if ((kblock & 3ull) == 0ull) {
+            load_init_row(w, tile, kblock >> 2, r, carry);
+        } else {
+            const u8 *prev = w.low.chunk(w.base, w.stride, tile, ((kblock - 1ull) * 16 + r) * KBLOCK_BYTES + 4 * PLANES);
+            if constexpr (PLANES == 1) {
+                carry[0] = ld_nc_guarded_u32(prev) & 0x3FFu;
+            } else if constexpr (PLANES == 2) {
+                const uint2 v = ld_nc_guarded_v2(prev);
+                carry[0] = v.x & 0x3FFu;
+                carry[1] = v.y & 0x3FFu;
+            } else if constexpr (PLANES == 4) {
+                const uint4 v = ld_nc_guarded_v4(prev);
+                carry[0] = v.x & 0x3FFu;
+                carry[1] = v.y & 0x3FFu;
+                carry[2] = v.z & 0x3FFu;
+                carry[3] = v.w & 0x3FFu;
+            } else {
+#pragma unroll
+                for (int k = 0; k < PLANES; ++k)
+                    carry[k] = ld_nc_guarded_u32(prev + 4 * k) & 0x3FFu;
+            }
+        }
+    }
+
+    template <class W>
+    __device__ static __forceinline__ void load_row_words(const W &w, u64 tile, u64 kblock, u32 r,
+                                                          u32 (&words)[2][PLANES]) {
+        const u8 *at = w.low.chunk(w.base, w.stride, tile, (kblock * 16 + r) * KBLOCK_BYTES);
+        if constexpr (PLANES == 1) {
+            const uint2 v = seismic_ld_nc_na_v2(at);
+            words[0][0] = v.x;
+            words[1][0] = v.y;
+        } else if constexpr (PLANES == 2) {
+            const uint4 v = seismic_ld_nc_na_v4(at);
+            words[0][0] = v.x;
+            words[0][1] = v.y;
+            words[1][0] = v.z;
+            words[1][1] = v.w;
+        } else if constexpr (PLANES == 3) {
+            const uint2 v0 = seismic_ld_nc_na_v2(at);
+            const uint2 v1 = seismic_ld_nc_na_v2(at + 8);
+            const uint2 v2 = seismic_ld_nc_na_v2(at + 16);
+            words[0][0] = v0.x;
+            words[0][1] = v0.y;
+            words[0][2] = v1.x;
+            words[1][0] = v1.y;
+            words[1][1] = v2.x;
+            words[1][2] = v2.y;
+        } else {
+            const uint4 v0 = seismic_ld_nc_na_v4(at);
+            const uint4 v1 = seismic_ld_nc_na_v4(at + 16);
+            words[0][0] = v0.x;
+            words[0][1] = v0.y;
+            words[0][2] = v0.z;
+            words[0][3] = v0.w;
+            words[1][0] = v1.x;
+            words[1][1] = v1.y;
+            words[1][2] = v1.z;
+            words[1][3] = v1.w;
+        }
+    }
+
+    template <class W>
+    __device__ static __forceinline__ void load_row_res_slot(const W &w, u64 tile, u64 kblock, u32 r, u32 t,
+                                                             RowData &row) {
+        if constexpr (RES_BITS_ == 2) {
+            const u8 *at = w.high.chunk(w.base, w.stride, tile, (kblock * 16 + r) * 16);
+            const uint4 v = seismic_ld_nc_na_v4(at);
+            row.res[0] = pack_nib_t(v.x, v.y, v.z, v.w, t);
+        } else if constexpr (RES_BITS_ == 4) {
+            const u8 *at = w.high.chunk(w.base, w.stride, tile, (kblock * 16 + r) * 32);
+            const uint4 v0 = seismic_ld_nc_na_v4(at);
+            const uint4 v1 = seismic_ld_nc_na_v4(at + 16);
+            row.res[0] = pack_byte_t(v0.x, v0.y, v0.z, v0.w, t);
+            row.res[1] = pack_byte_t(v1.x, v1.y, v1.z, v1.w, t);
+        }
+    }
+
+    template <class W>
+    __device__ static __forceinline__ Raw fetch_rows(const W &w, u64 a, u64 b, u64 kblock, u32 t) {
+        Raw raw;
+        load_row_words(w, a / 16, kblock, (u32)(a % 16), raw.g.w);
+        load_carry0(w, a / 16, kblock, (u32)(a % 16), raw.g.carry0);
+        load_row_res_slot(w, a / 16, kblock, (u32)(a % 16), t, raw.g);
+        load_row_words(w, b / 16, kblock, (u32)(b % 16), raw.g8.w);
+        load_carry0(w, b / 16, kblock, (u32)(b % 16), raw.g8.carry0);
+        load_row_res_slot(w, b / 16, kblock, (u32)(b % 16), t, raw.g8);
+        raw.t = t;
+        return raw;
+    }
+
+    template <class W> __device__ static __forceinline__ Raw fetch(const W &w, u64 tile, u64 kblock, u32 lane) {
+        return fetch_rows(w, tile * 16 + lane / 4, tile * 16 + lane / 4 + 8, kblock, lane % 4);
+    }
+
+    template <class W>
+    __device__ static __forceinline__ Super fetch_superblock(const W &w, u64 tile, u64 superblock, u64 kblocks,
+                                                             u32 lane) {
+        Super super{};
+        const u32 r = lane >> 2, t = lane & 3u;
+        load_row_words(w, tile, 4 * superblock + (u64)t, r, super.wg);
+        load_row_words(w, tile, 4 * superblock + (u64)t, r + 8u, super.wg8);
+        if constexpr (RES_BITS_ != 0) {
+            const u8 *res_sb = w.base + tile * 16 * w.stride + w.high.offset * 16 +
+                               superblock * (u64)(4 * 16 * RES_KBLOCK_BYTES);
+            super.res_sb = res_sb;
+            // Prefetch all residual lines of this superblock into L2 while the
+            // previous superblock computes (0 registers, preserves L1-hot LUT).
+            constexpr u32 RES_LINES = (4 * 16 * RES_KBLOCK_BYTES) / 128;
+            constexpr u32 LINES_PER_KB = (16 * RES_KBLOCK_BYTES) / 128;
+            if (lane < RES_LINES && (4 * superblock + (u64)(lane / LINES_PER_KB)) < kblocks)
+                seismic_prefetch_l2(res_sb + (u64)lane * 128ull);
+        }
+        return super;
+    }
+
+    template <bool ENTRIES, class Block>
+    __device__ static __forceinline__ Raw raw_from_super(const Super &super, const Block &blk, int q, u32 lane) {
+        const u32 r = lane >> 2;
+        const u32 base = lane & ~3u;
+        const u32 t = lane & 3u;
+        const u32 src = base + (u32)q;
+        Raw out;
+#pragma unroll
+        for (int h = 0; h < 2; ++h)
+#pragma unroll
+            for (int k = 0; k < PLANES; ++k) {
+                out.g.w[h][k] = __shfl_sync(0xffffffffu, super.wg[h][k], src);
+                out.g8.w[h][k] = __shfl_sync(0xffffffffu, super.wg8[h][k], src);
+            }
+        if constexpr (RES_BITS_ == 2) {
+            const u8 *kb_res = super.res_sb + (u64)q * (16ull * 16ull);
+            const u32 vg = seismic_ld_nc_na_u32(kb_res + (u64)r * 16ull + (u64)(4u * t));
+            const u32 vg8 = seismic_ld_nc_na_u32(kb_res + (u64)(r + 8u) * 16ull + (u64)(4u * t));
+            if constexpr (ENTRIES) {
+                const u32 sh = 16u * (t & 1u);
+                const u32 gl = __shfl_sync(0xffffffffu, vg, base + (t >> 1)) >> sh;
+                const u32 gh = __shfl_sync(0xffffffffu, vg, base + 2u + (t >> 1)) >> sh;
+                const u32 g8l = __shfl_sync(0xffffffffu, vg8, base + (t >> 1)) >> sh;
+                const u32 g8h = __shfl_sync(0xffffffffu, vg8, base + 2u + (t >> 1)) >> sh;
+                out.g.res[0] = (gl & 0xFFFFu) | ((gh & 0xFFFFu) << 16);
+                out.g8.res[0] = (g8l & 0xFFFFu) | ((g8h & 0xFFFFu) << 16);
+            } else {
+                const u32 g0 = __shfl_sync(0xffffffffu, vg, base + 0u);
+                const u32 g1 = __shfl_sync(0xffffffffu, vg, base + 1u);
+                const u32 g2 = __shfl_sync(0xffffffffu, vg, base + 2u);
+                const u32 g3 = __shfl_sync(0xffffffffu, vg, base + 3u);
+                out.g.res[0] = pack_nib_t(g0, g1, g2, g3, t);
+                const u32 g80 = __shfl_sync(0xffffffffu, vg8, base + 0u);
+                const u32 g81 = __shfl_sync(0xffffffffu, vg8, base + 1u);
+                const u32 g82 = __shfl_sync(0xffffffffu, vg8, base + 2u);
+                const u32 g83 = __shfl_sync(0xffffffffu, vg8, base + 3u);
+                out.g8.res[0] = pack_nib_t(g80, g81, g82, g83, t);
+            }
+        } else if constexpr (RES_BITS_ == 4) {
+            const u8 *kb_res = super.res_sb + (u64)q * (16ull * 32ull);
+            const u8 *pg = kb_res + (u64)r * 32ull;
+            const u8 *pg8 = kb_res + (u64)(r + 8u) * 32ull;
+            if constexpr (ENTRIES) {
+                const uint2 lg = seismic_ld_nc_na_v2(pg + 8u * t);
+                const uint2 lg8 = seismic_ld_nc_na_v2(pg8 + 8u * t);
+                const u32 lo_src = base + (t >> 1);
+                const u32 hi_src = base + 2u + (t >> 1);
+                const u32 odd = t & 1u;
+                const u32 gx0 = __shfl_sync(0xffffffffu, lg.x, lo_src);
+                const u32 gy0 = __shfl_sync(0xffffffffu, lg.y, lo_src);
+                const u32 gx1 = __shfl_sync(0xffffffffu, lg.x, hi_src);
+                const u32 gy1 = __shfl_sync(0xffffffffu, lg.y, hi_src);
+                const u32 g8x0 = __shfl_sync(0xffffffffu, lg8.x, lo_src);
+                const u32 g8y0 = __shfl_sync(0xffffffffu, lg8.y, lo_src);
+                const u32 g8x1 = __shfl_sync(0xffffffffu, lg8.x, hi_src);
+                const u32 g8y1 = __shfl_sync(0xffffffffu, lg8.y, hi_src);
+                out.g.res[0] = odd ? gy0 : gx0;
+                out.g.res[1] = odd ? gy1 : gx1;
+                out.g8.res[0] = odd ? g8y0 : g8x0;
+                out.g8.res[1] = odd ? g8y1 : g8x1;
+            } else {
+                load_res4_slot_warp(pg, t, out.g.res[0], out.g.res[1]);
+                load_res4_slot_warp(pg8, t, out.g8.res[0], out.g8.res[1]);
+            }
+        }
+        if (q == 0) {
+            // `TileFactors::unpack` already delivered row `g` and `g+8`
+            // `[trellis_init | S_hi ...]` into every lane's `blk.words`: zero
+            // shuffles and zero duplicate global loads on `q == 0`.
+            u64 bg = (u64)blk.words[0][0];
+            u64 bg8 = (u64)blk.words[1][0];
+            if constexpr (PLANES == 4) {
+                bg |= (u64)blk.words[0][1] << 32;
+                bg8 |= (u64)blk.words[1][1] << 32;
+            }
+#pragma unroll
+            for (int k = 0; k < PLANES; ++k) {
+                out.g.carry0[k] = (u32)((bg >> (10 * k)) & 0x3FFull);
+                out.g8.carry0[k] = (u32)((bg8 >> (10 * k)) & 0x3FFull);
+            }
+        } else {
+            const u32 csrc = base + (u32)(q - 1);
+#pragma unroll
+            for (int k = 0; k < PLANES; ++k) {
+                out.g.carry0[k] = __shfl_sync(0xffffffffu, super.wg[1][k] & 0x3FFu, csrc);
+                out.g8.carry0[k] = __shfl_sync(0xffffffffu, super.wg8[1][k] & 0x3FFu, csrc);
+            }
+        }
+        out.t = t;
+        return out;
+    }
+
+    // Async per-k-block fetch for `TrellisKBlockPipe` (100% coalesced L1-broadcast
+    // loads, zero shuffles so `next` loads overlap completely with `current` compute).
+    template <class W>
+    __device__ static __forceinline__ KPayload fetch_kblock(const W &w, u64 tile, u64 kblock, u32 lane) {
+        KPayload p;
+        const u32 r = lane >> 2, t = lane & 3u;
+        load_row_words(w, tile, kblock, r, p.g.w);
+        load_row_words(w, tile, kblock, r + 8u, p.g8.w);
+        if constexpr (RES_BITS_ == 2) {
+            const u8 *kb_res = w.high.chunk(w.base, w.stride, tile, kblock * (16ull * 16ull));
+            p.g.res[0] = seismic_ld_nc_na_u32(kb_res + (u64)r * 16ull + (u64)(4u * t));
+            p.g8.res[0] = seismic_ld_nc_na_u32(kb_res + (u64)(r + 8u) * 16ull + (u64)(4u * t));
+        } else if constexpr (RES_BITS_ == 4) {
+            const u8 *kb_res = w.high.chunk(w.base, w.stride, tile, kblock * (16ull * 32ull));
+            const uint2 lg = seismic_ld_nc_na_v2(kb_res + (u64)r * 32ull + (u64)(8u * t));
+            const uint2 lg8 = seismic_ld_nc_na_v2(kb_res + (u64)(r + 8u) * 32ull + (u64)(8u * t));
+            p.g.res[0] = lg.x;
+            p.g.res[1] = lg.y;
+            p.g8.res[0] = lg8.x;
+            p.g8.res[1] = lg8.y;
+        }
+        return p;
+    }
+
+    __device__ static __forceinline__ KCarry kcarry_from_kpayload(const KPayload &cur) {
+        KCarry c;
+        pack_gemm_carry(cur.g.w[1], cur.g8.w[1], c);
+        return c;
+    }
+
+    // Consume-time assembly of `Raw` from `KPayload`: zero shuffles for code
+    // planes and `carry0`; for `el6`/`el8`, transposes already-loaded residual
+    // words while `next`'s global loads are in flight.
+    template <class Block>
+    __device__ static __forceinline__ Raw raw_from_kpayload(const KPayload &cur, const KCarry &prev, const Block &blk,
+                                                            int q, u32 lane) {
+        const u32 base = lane & ~3u;
+        const u32 t = lane & 3u;
+        Raw out;
+#pragma unroll
+        for (int h = 0; h < 2; ++h)
+#pragma unroll
+            for (int k = 0; k < PLANES; ++k) {
+                out.g.w[h][k] = cur.g.w[h][k];
+                out.g8.w[h][k] = cur.g8.w[h][k];
+            }
+        if (q == 0) {
+            u64 bg = (u64)blk.words[0][0];
+            u64 bg8 = (u64)blk.words[1][0];
+            if constexpr (PLANES == 4) {
+                bg |= (u64)blk.words[0][1] << 32;
+                bg8 |= (u64)blk.words[1][1] << 32;
+            }
+#pragma unroll
+            for (int k = 0; k < PLANES; ++k) {
+                out.g.carry0[k] = (u32)((bg >> (10 * k)) & 0x3FFull);
+                out.g8.carry0[k] = (u32)((bg8 >> (10 * k)) & 0x3FFull);
+            }
+        } else {
+            unpack_gemm_carry(prev, out.g.carry0, out.g8.carry0);
+        }
+        if constexpr (RES_BITS_ == 2) {
+            const u32 g0 = __shfl_sync(0xffffffffu, cur.g.res[0], base + 0u);
+            const u32 g1 = __shfl_sync(0xffffffffu, cur.g.res[0], base + 1u);
+            const u32 g2 = __shfl_sync(0xffffffffu, cur.g.res[0], base + 2u);
+            const u32 g3 = __shfl_sync(0xffffffffu, cur.g.res[0], base + 3u);
+            out.g.res[0] = pack_nib_t(g0, g1, g2, g3, t);
+            const u32 g80 = __shfl_sync(0xffffffffu, cur.g8.res[0], base + 0u);
+            const u32 g81 = __shfl_sync(0xffffffffu, cur.g8.res[0], base + 1u);
+            const u32 g82 = __shfl_sync(0xffffffffu, cur.g8.res[0], base + 2u);
+            const u32 g83 = __shfl_sync(0xffffffffu, cur.g8.res[0], base + 3u);
+            out.g8.res[0] = pack_nib_t(g80, g81, g82, g83, t);
+        } else if constexpr (RES_BITS_ == 4) {
+            res4_transpose_warp(cur.g.res[0], cur.g.res[1], t, out.g.res[0], out.g.res[1]);
+            res4_transpose_warp(cur.g8.res[0], cur.g8.res[1], t, out.g8.res[0], out.g8.res[1]);
+        }
+        out.t = t;
+        return out;
+    }
+
+    template <class Block>
+    __device__ static __forceinline__ Raw raw(const Super &super, const Block &blk, int q, u32 lane) {
+        return raw_from_super<false>(super, blk, q, lane);
+    }
+
+    template <class Block>
+    __device__ static __forceinline__ Raw s8_raw(const Super &super, const Block &blk, int q, u32 lane) {
+        return raw_from_super<true>(super, blk, q, lane);
+    }
+
+    // Decode 4 consecutive weights (quad q in 0..7) of packet `h` (0 or 1) into
+    // 4 unsigned bytes in `[0 .. 2 * OFFSET]` (`value + OFFSET`) via borrow-free
+    // `0x10101010u - b` and carry-free `(acc << 1) + pk`.
+    // Step-specialized quad decode for `step = 0..3` (`h = step >> 1`): on odd
+    // steps (`q in 4..7`, `shift in {12, 8, 4, 0}`), all 14 bits lie inside
+    // `w[h][k]` so `carry0` (step 1) and `w[0]` (step 3) are dead and
+    // `__funnelshift_r` reduces to a single right-shift.
+    template <class Src = GlobalPoints>
+    __device__ static __forceinline__ u32 quad_off_step(const RowData &row, int step, int q) {
+        const int h = step >> 1;
+        const u32 shift = 28u - 4u * (u32)q;
+        u32 acc = 0u;
+#pragma unroll
+        for (int k = 0; k < PLANES; ++k) {
+            const u32 raw = (step & 1) != 0
+                                ? (row.w[h][k] >> shift)
+                                : __funnelshift_r(row.w[h][k], h == 0 ? row.carry0[k] : row.w[0][k], shift);
+            u32 sgn;
+            asm("bfe.u32 %0, %1, 10, 4;" : "=r"(sgn) : "r"(raw));
+            const u32 b = Src::template word<GRID_>(raw & 0x3FFu);
+            const u32 m = sign_bytes(sgn);
+            const u32 pk = (b & ~m) | ((0x10101010u - b) & m);
+            acc = k == 0 ? pk : ((acc << 1) + pk);
+        }
+        return acc;
+    }
+
+    template <class Src = GlobalPoints>
+    __device__ static __forceinline__ u32 quad_off(const RowData &row, int h, int q) {
+        return quad_off_step<Src>(row, h << 1, q);
+    }
+
+    // Signed int8 bytes via `(quad_off + PAD) ^ 0x80808080u`.
+    template <class Src = GlobalPoints>
+    __device__ static __forceinline__ u32 quad_s8_step(const RowData &row, int step, int q) {
+        constexpr u32 PAD = (u32)(128 - OFFSET) * 0x01010101u;
+        return (quad_off_step<Src>(row, step, q) + PAD) ^ 0x80808080u;
+    }
+    template <class Src = GlobalPoints>
+    __device__ static __forceinline__ u32 quad_s8(const RowData &row, int h, int q) {
+        return quad_s8_step<Src>(row, h << 1, q);
+    }
+
+    // Blackwell p=1 W4A4 helper: 4 packed OCP E2M1 nibbles (16 bits) from the
+    // 2 KiB `grids::elastic_e2m1` table + 1 XOR of the 4 sign bits.
+    __device__ static __forceinline__ u32 e2m1_quad(u32 w, u32 carry, int q) {
+        const u32 raw = __funnelshift_r(w, carry, 28 - 4 * q) & 0x3FFFu;
+        const u32 sgn = raw >> 10;
+        const u32 sign_mask = ((sgn & 1u) << 3) | ((sgn & 2u) << 6) | ((sgn & 4u) << 9) | ((sgn & 8u) << 12);
+        return (u32)grids::elastic_e2m1[raw & 0x3FFu] ^ sign_mask;
+    }
+
+    // Entry-order int8 MMA registers of k-block half h (packet h, cols 32h..32h+31):
+    // lane t owns cols [8t..8t+7] = quads 2t and 2t+1 of rows g and g+8.
+    template <class Src = GlobalPoints>
+    __device__ static __forceinline__ void s8_half(const Raw &raw, int h, u32 (&a)[4]) {
+        const int q0 = 2 * (int)raw.t;
+        a[0] = quad_s8<Src>(raw.g, h, q0);
+        a[1] = quad_s8<Src>(raw.g8, h, q0);
+        a[2] = quad_s8<Src>(raw.g, h, q0 + 1);
+        a[3] = quad_s8<Src>(raw.g8, h, q0 + 1);
+    }
+
+    // Slot-order signed bytes for FP16/BF16 GEMV (`decode`) and `code()`.
+    // Adjacent lanes `(t & ~1, t | 1)` share the same two quads (`q0 = 2*e_base + q_off`
+    // and `q1 = q0 + 2`): even lane decodes `q0`, odd lane decodes `q1`, and two
+    // `__shfl_xor_sync(..., 1)` exchange the unused halves, halving LUT lookups and ALU.
+    template <class Src = GlobalPoints>
+    __device__ static __forceinline__ void slots(const Raw &raw, int step, u32 &low, u32 &high) {
+        const int h = step >> 1;
+        const int e_base = 2 * (step & 1);
+        const int q_off = (int)(raw.t >> 1);
+        const u32 odd = raw.t & 1u;
+        const int my_q = 2 * (e_base + (int)odd) + q_off;
+        const u32 mine_g = quad_s8<Src>(raw.g, h, my_q);
+        const u32 mine_g8 = quad_s8<Src>(raw.g8, h, my_q);
+        const u32 other_g = __shfl_xor_sync(0xffffffffu, mine_g, 1);
+        const u32 other_g8 = __shfl_xor_sync(0xffffffffu, mine_g8, 1);
+        const u32 g0 = (odd ? (other_g >> 16) : (mine_g & 0xFFFFu));
+        const u32 g1 = (odd ? (mine_g >> 16) : (other_g & 0xFFFFu));
+        const u32 g8_0 = (odd ? (other_g8 >> 16) : (mine_g8 & 0xFFFFu));
+        const u32 g8_1 = (odd ? (mine_g8 >> 16) : (other_g8 & 0xFFFFu));
+        const u32 x = g0 | (g8_0 << 16), y = g1 | (g8_1 << 16);
+        low = prmt(x, y, 0x6420u);
+        high = prmt(x, y, 0x7531u);
+    }
+
+    // Direct FP16/BF16 A-fragment operand decode for GEMV: shares the adjacent-lane
+    // `__shfl_xor_sync(..., 1)` quad exchange of `slots`, eliminates `slots`' two
+    // interleave `prmt`s, and for `PLANES <= 3` or `OpF16` decodes directly from
+    // unsigned `quad_off` via `O::codes<OFFSET>` (skipping `PAD ^ 0x80` and
+    // sign-extension ALU).
+    template <class O, class Src = GlobalPoints>
+    __device__ static __forceinline__ void decode_operands(const Raw &raw, int step, u32 (&a)[4]) {
+        const int e_base = 2 * (step & 1);
+        const int q_off = (int)(raw.t >> 1);
+        const u32 odd = raw.t & 1u;
+        const int my_q = 2 * (e_base + (int)odd) + q_off;
+        constexpr bool DIRECT_OFF = (PLANES <= 3) || Same<O, OpF16>::value;
+        const u32 mine_g = DIRECT_OFF ? quad_off_step<Src>(raw.g, step, my_q) : quad_s8_step<Src>(raw.g, step, my_q);
+        const u32 mine_g8 = DIRECT_OFF ? quad_off_step<Src>(raw.g8, step, my_q) : quad_s8_step<Src>(raw.g8, step, my_q);
+        const u32 other_g = __shfl_xor_sync(0xffffffffu, mine_g, 1);
+        const u32 other_g8 = __shfl_xor_sync(0xffffffffu, mine_g8, 1);
+        const u32 sel = odd ? 0x4342u : 0x4140u;
+        const u32 p0 = prmt(odd ? other_g : mine_g, 0u, sel);
+        const u32 p1 = prmt(odd ? other_g8 : mine_g8, 0u, sel);
+        const u32 p2 = prmt(odd ? mine_g : other_g, 0u, sel);
+        const u32 p3 = prmt(odd ? mine_g8 : other_g8, 0u, sel);
+        if constexpr (DIRECT_OFF) {
+            a[0] = O::template codes<(u32)OFFSET>(p0);
+            a[1] = O::template codes<(u32)OFFSET>(p1);
+            a[2] = O::template codes<(u32)OFFSET>(p2);
+            a[3] = O::template codes<(u32)OFFSET>(p3);
+        } else {
+            auto bf16_s8_pair = [](u32 pair) -> u32 {
+                const u32 biased = (pair & 0x007F007Fu) | 0x43004300u;
+                const u32 negative = (pair & 0x00800080u) | 0xC300C300u;
+                u32 value;
+                asm("fma.rn.bf16x2 %0, %1, %2, %3;" : "=r"(value) : "r"(biased), "r"(0x3F803F80u), "r"(negative));
+                return value;
+            };
+            a[0] = bf16_s8_pair(p0);
+            a[1] = bf16_s8_pair(p1);
+            a[2] = bf16_s8_pair(p2);
+            a[3] = bf16_s8_pair(p3);
+        }
+    }
+
+    // Entry-order zero-LUT residual int8 MMA registers of k-block half h (cols 32h..32h+31):
+    // borrow-free SWAR `2*c - 3` (2-bit) or `2*c - 15` (4-bit `el6`/`el8`), 0 LUTs, 0 shuffles.
+    __device__ static __forceinline__ void s8_residual_half(const Raw &raw, int h, u32 (&a)[4]) {
+        if constexpr (RES_BITS_ == 2) {
+            auto expand2 = [](u32 v8) -> u32 {
+                const u32 bytes =
+                    (v8 & 3u) | (((v8 >> 2) & 3u) << 8) | (((v8 >> 4) & 3u) << 16) | (((v8 >> 6) & 3u) << 24);
+                return ((bytes << 1) + 0x7D7D7D7Du) ^ 0x80808080u;
+            };
+            const u32 wg = (raw.g.res[0] >> (16 * h)) & 0xFFFFu;
+            const u32 wg8 = (raw.g8.res[0] >> (16 * h)) & 0xFFFFu;
+            a[0] = expand2(wg & 0xFFu);
+            a[1] = expand2(wg8 & 0xFFu);
+            a[2] = expand2(wg >> 8);
+            a[3] = expand2(wg8 >> 8);
+        } else if constexpr (RES_BITS_ == 4) {
+            auto expand4 = [](u32 v16) -> u32 {
+                const u32 bytes = (v16 & 0xFu) | (((v16 >> 4) & 0xFu) << 8) | (((v16 >> 8) & 0xFu) << 16) |
+                                  (((v16 >> 12) & 0xFu) << 24);
+                return ((bytes << 1) + 0x71717171u) ^ 0x80808080u;
+            };
+            const u32 wg = raw.g.res[h];
+            const u32 wg8 = raw.g8.res[h];
+            a[0] = expand4(wg & 0xFFFFu);
+            a[1] = expand4(wg8 & 0xFFFFu);
+            a[2] = expand4(wg >> 16);
+            a[3] = expand4(wg8 >> 16);
+        } else {
+            a[0] = a[1] = a[2] = a[3] = 0u;
+        }
+    }
+
+    // Zero-LUT residual FP16/BF16 A-fragment operand decode for GEMV/GEMM:
+    // lane `t` owns cols `[16*step + 2*t, +1]` (a[0]/a[1]) and `[16*step + 2*t + 8, +9]` (a[2]/a[3]).
+    template <class O>
+    __device__ static __forceinline__ void decode_residual(const Raw &raw, int step, u32 (&a)[4]) {
+        if constexpr (RES_BITS_ == 2) {
+            auto dec = [](u32 nib) -> u32 {
+                const u32 c0 = nib & 3u;
+                const u32 c1 = (nib >> 2) & 3u;
+                return O::template codes<4u>(((c0 << 1) | 1u) | (((c1 << 1) | 1u) << 16));
+            };
+            const u32 wg = (raw.g.res[0] >> (8 * step)) & 0xFFu;
+            const u32 wg8 = (raw.g8.res[0] >> (8 * step)) & 0xFFu;
+            a[0] = dec(wg & 0xFu);
+            a[1] = dec(wg8 & 0xFu);
+            a[2] = dec(wg >> 4);
+            a[3] = dec(wg8 >> 4);
+        } else if constexpr (RES_BITS_ == 4) {
+            auto dec = [](u32 byte) -> u32 {
+                const u32 c0 = byte & 0xFu;
+                const u32 c1 = (byte >> 4) & 0xFu;
+                return O::template codes<16u>(((c0 << 1) | 1u) | (((c1 << 1) | 1u) << 16));
+            };
+            const u32 wg = (raw.g.res[step >> 1] >> (16 * (step & 1))) & 0xFFFFu;
+            const u32 wg8 = (raw.g8.res[step >> 1] >> (16 * (step & 1))) & 0xFFFFu;
+            a[0] = dec(wg & 0xFFu);
+            a[1] = dec(wg8 & 0xFFu);
+            a[2] = dec(wg >> 8);
+            a[3] = dec(wg8 >> 8);
+        }
+    }
+
+    template <class Src = GlobalPoints>
+    __device__ static __forceinline__ u32 code(const Raw &raw, int step, u32 slot) {
+        const int h = step >> 1;
+        const int e_base = 2 * (step & 1);
+        const int q_off = (int)(raw.t >> 1);
+        const u32 lane_shift = 16u * (raw.t & 1u);
+        const u32 g0 = (quad_s8<Src>(raw.g, h, 2 * e_base + q_off) >> lane_shift) & 0xFFFFu;
+        const u32 g8_0 = (quad_s8<Src>(raw.g8, h, 2 * e_base + q_off) >> lane_shift) & 0xFFFFu;
+        const u32 g1 = (quad_s8<Src>(raw.g, h, 2 * (e_base + 1) + q_off) >> lane_shift) & 0xFFFFu;
+        const u32 g8_1 = (quad_s8<Src>(raw.g8, h, 2 * (e_base + 1) + q_off) >> lane_shift) & 0xFFFFu;
+        const u32 x = g0 | (g8_0 << 16), y = g1 | (g8_1 << 16);
+        const u32 hi_byte = slot_code(prmt(x, y, 0x6420u), prmt(x, y, 0x7531u), slot);
+        if constexpr (RES_BITS_ == 2) {
+            auto s8_pair = [](u32 nib) -> u32 {
+                const u32 b0 = (((nib & 3u) << 1) + 0x7Du) ^ 0x80u;
+                const u32 b1 = ((((nib >> 2) & 3u) << 1) + 0x7Du) ^ 0x80u;
+                return (b0 & 0xFFu) | ((b1 & 0xFFu) << 8);
+            };
+            const u32 wg = (raw.g.res[0] >> (8 * step)) & 0xFFu;
+            const u32 wg8 = (raw.g8.res[0] >> (8 * step)) & 0xFFu;
+            const u32 rx = s8_pair(wg & 0xFu) | (s8_pair(wg8 & 0xFu) << 16);
+            const u32 ry = s8_pair(wg >> 4) | (s8_pair(wg8 >> 4) << 16);
+            const u32 lo_byte = slot_code(prmt(rx, ry, 0x6420u), prmt(rx, ry, 0x7531u), slot);
+            return (hi_byte & 0xFFu) | ((lo_byte & 0xFFu) << 8);
+        } else if constexpr (RES_BITS_ == 4) {
+            auto s8_pair = [](u32 byte) -> u32 {
+                const u32 b0 = (((byte & 0xFu) << 1) + 0x71u) ^ 0x80u;
+                const u32 b1 = ((((byte >> 4) & 0xFu) << 1) + 0x71u) ^ 0x80u;
+                return (b0 & 0xFFu) | ((b1 & 0xFFu) << 8);
+            };
+            const u32 wg = (raw.g.res[step >> 1] >> (16 * (step & 1))) & 0xFFFFu;
+            const u32 wg8 = (raw.g8.res[step >> 1] >> (16 * (step & 1))) & 0xFFFFu;
+            const u32 rx = s8_pair(wg & 0xFFu) | (s8_pair(wg8 & 0xFFu) << 16);
+            const u32 ry = s8_pair(wg >> 8) | (s8_pair(wg8 >> 8) << 16);
+            const u32 lo_byte = slot_code(prmt(rx, ry, 0x6420u), prmt(rx, ry, 0x7531u), slot);
+            return (hi_byte & 0xFFu) | ((lo_byte & 0xFFu) << 8);
+        } else {
+            return hi_byte;
+        }
+    }
+
+    template <class W>
+    __device__ static __forceinline__ const u8 *chunk_source(const W &w, u64 tile, u64 kblock, u32 chunk) {
+        if constexpr (RES_BITS_ != 0) {
+            if (chunk >= (u32)LOW_CHUNKS)
+                return w.high.chunk(w.base, w.stride, tile,
+                                    kblock * (16 * RES_KBLOCK_BYTES) + (chunk - (u32)LOW_CHUNKS) * 16);
+        }
+        return w.low.chunk(w.base, w.stride, tile, kblock * (16 * KBLOCK_BYTES) + chunk * 16);
+    }
+
+    __device__ static __forceinline__ Raw from_shared(const u8 *, u32) {
+        return Raw{};
+    }
+
+    __device__ static __forceinline__ void load_init_from_record(const u32 *words, u32 r, u32 (&carry)[PLANES]) {
+        const u32 rem = (record_factor_place(r) * (u32)ROW_BYTES) & 3u;
+        u64 bits;
+        if constexpr (PLANES == 2 && ROW_BYTES == 4) {
+            bits = (u64)words[0];
+        } else {
+            bits = ((u64)words[0] | ((u64)words[1] << 32)) >> (8u * rem);
+        }
+#pragma unroll
+        for (int k = 0; k < PLANES; ++k)
+            carry[k] = (u32)((bits >> (10 * k)) & 0x3FFull);
+    }
+
+    __device__ static __forceinline__ void pack_gemm_carry(const u32 (&wg1)[PLANES], const u32 (&wg81)[PLANES],
+                                                           GemmCarry &out) {
+        if constexpr (PLANES == 1) {
+            out.words[0] = (wg1[0] & 0x3FFu) | ((wg81[0] & 0x3FFu) << 10);
+        } else if constexpr (PLANES <= 3) {
+            u32 cg = 0u, cg8 = 0u;
+#pragma unroll
+            for (int k = 0; k < PLANES; ++k) {
+                cg |= (wg1[k] & 0x3FFu) << (10 * k);
+                cg8 |= (wg81[k] & 0x3FFu) << (10 * k);
+            }
+            out.words[0] = cg;
+            out.words[1] = cg8;
+        } else {
+            u64 bg = 0ull, bg8 = 0ull;
+#pragma unroll
+            for (int k = 0; k < PLANES; ++k) {
+                bg |= (u64)(wg1[k] & 0x3FFu) << (10 * k);
+                bg8 |= (u64)(wg81[k] & 0x3FFu) << (10 * k);
+            }
+            out.words[0] = (u32)bg;
+            out.words[1] = (u32)bg8;
+            out.words[2] = ((u32)(bg >> 32) & 0xFFu) | (((u32)(bg8 >> 32) & 0xFFu) << 8);
+        }
+    }
+
+    __device__ static __forceinline__ void unpack_gemm_carry(const GemmCarry &in, u32 (&cg)[PLANES],
+                                                             u32 (&cg8)[PLANES]) {
+        if constexpr (PLANES == 1) {
+            cg[0] = in.words[0] & 0x3FFu;
+            cg8[0] = (in.words[0] >> 10) & 0x3FFu;
+        } else if constexpr (PLANES <= 3) {
+#pragma unroll
+            for (int k = 0; k < PLANES; ++k) {
+                cg[k] = (in.words[0] >> (10 * k)) & 0x3FFu;
+                cg8[k] = (in.words[1] >> (10 * k)) & 0x3FFu;
+            }
+        } else {
+            const u64 bg = (u64)in.words[0] | ((u64)(in.words[2] & 0xFFu) << 32);
+            const u64 bg8 = (u64)in.words[1] | ((u64)((in.words[2] >> 8) & 0xFFu) << 32);
+#pragma unroll
+            for (int k = 0; k < PLANES; ++k) {
+                cg[k] = (u32)((bg >> (10 * k)) & 0x3FFull);
+                cg8[k] = (u32)((bg8 >> (10 * k)) & 0x3FFull);
+            }
+        }
+    }
+
+    template <bool ENTRIES = true, class W>
+    __device__ static __forceinline__ Raw from_shared_trellis(const W &w, const u8 *staged, const u8 *records,
+                                                              int record_stride, u32 row0, u64 tile, u64 kblock,
+                                                              bool use_prev_carry, GemmCarry &prev_carry, u32 lane,
+                                                              int half = -1) {
+        const u32 r = lane >> 2, t = lane & 3u;
+        Raw raw{};
+        const u8 *pg = staged + r * KBLOCK_BYTES;
+        const u8 *pg8 = staged + (r + 8u) * KBLOCK_BYTES;
+        if constexpr (PLANES == 1) {
+            const uint2 vg = *reinterpret_cast<const uint2 *>(pg);
+            const uint2 vg8 = *reinterpret_cast<const uint2 *>(pg8);
+            raw.g.w[0][0] = vg.x;
+            raw.g.w[1][0] = vg.y;
+            raw.g8.w[0][0] = vg8.x;
+            raw.g8.w[1][0] = vg8.y;
+        } else if constexpr (PLANES == 2) {
+            const uint4 vg = *reinterpret_cast<const uint4 *>(pg);
+            const uint4 vg8 = *reinterpret_cast<const uint4 *>(pg8);
+            raw.g.w[0][0] = vg.x; raw.g.w[0][1] = vg.y; raw.g.w[1][0] = vg.z; raw.g.w[1][1] = vg.w;
+            raw.g8.w[0][0] = vg8.x; raw.g8.w[0][1] = vg8.y; raw.g8.w[1][0] = vg8.z; raw.g8.w[1][1] = vg8.w;
+        } else if constexpr (PLANES == 4) {
+            const uint4 vg0 = *reinterpret_cast<const uint4 *>(pg);
+            const uint4 vg1 = *reinterpret_cast<const uint4 *>(pg + 16);
+            const uint4 vg80 = *reinterpret_cast<const uint4 *>(pg8);
+            const uint4 vg81 = *reinterpret_cast<const uint4 *>(pg8 + 16);
+            raw.g.w[0][0] = vg0.x; raw.g.w[0][1] = vg0.y; raw.g.w[0][2] = vg0.z; raw.g.w[0][3] = vg0.w;
+            raw.g.w[1][0] = vg1.x; raw.g.w[1][1] = vg1.y; raw.g.w[1][2] = vg1.z; raw.g.w[1][3] = vg1.w;
+            raw.g8.w[0][0] = vg80.x; raw.g8.w[0][1] = vg80.y; raw.g8.w[0][2] = vg80.z; raw.g8.w[0][3] = vg80.w;
+            raw.g8.w[1][0] = vg81.x; raw.g8.w[1][1] = vg81.y; raw.g8.w[1][2] = vg81.z; raw.g8.w[1][3] = vg81.w;
+        } else {
+            const u32 *sg = reinterpret_cast<const u32 *>(pg);
+            const u32 *sg8 = reinterpret_cast<const u32 *>(pg8);
+#pragma unroll
+            for (int h = 0; h < 2; ++h)
+#pragma unroll
+                for (int k = 0; k < PLANES; ++k) {
+                    raw.g.w[h][k] = sg[h * PLANES + k];
+                    raw.g8.w[h][k] = sg8[h * PLANES + k];
+                }
+        }
+        // Packet 1 (`half == 1`) carries from `w[0][k] & 0x3FF` in SMEM, never
+        // `carry0`; and in entry-order INT8 (`s8_half`), lanes `t >= 2` read
+        // quads `4..7` which never depend on `carry0`.
+        // On `q == 0` read `trellis_init` from the staged SMEM superblock record;
+        // on `q > 0` reuse `prev_carry` carried in warp registers from k-block
+        // `kb - 1` (falling back to global `load_carry0` only on the first
+        // k-block of a misaligned split-K slice).
+        if (half != 1 && (!ENTRIES || t < 2u)) {
+            if ((kblock & 3ull) == 0ull) {
+                load_init_from_record(
+                    reinterpret_cast<const u32 *>(records + (row0 + r) * (u32)record_stride), r, raw.g.carry0);
+                load_init_from_record(
+                    reinterpret_cast<const u32 *>(records + (row0 + r + 8u) * (u32)record_stride), r + 8u,
+                    raw.g8.carry0);
+            } else if (use_prev_carry) {
+                unpack_gemm_carry(prev_carry, raw.g.carry0, raw.g8.carry0);
+            } else {
+                load_carry0(w, tile, kblock, r, raw.g.carry0);
+                load_carry0(w, tile, kblock, r + 8u, raw.g8.carry0);
+            }
+        }
+        if (half != 0 && (!ENTRIES || t < 2u))
+            pack_gemm_carry(raw.g.w[1], raw.g8.w[1], prev_carry);
+        if constexpr (RES_BITS_ != 0) {
+            const u8 *res_base = staged + 16 * KBLOCK_BYTES;
+            const u8 *rg = res_base + r * RES_KBLOCK_BYTES;
+            const u8 *rg8 = res_base + (r + 8u) * RES_KBLOCK_BYTES;
+            if constexpr (RES_BITS_ == 2) {
+                const uint4 vg = *reinterpret_cast<const uint4 *>(rg);
+                const uint4 vg8 = *reinterpret_cast<const uint4 *>(rg8);
+                if constexpr (ENTRIES) {
+                    const u32 sh = 16u * (t & 1u);
+                    const u32 gl = (t < 2u ? vg.x : vg.y) >> sh;
+                    const u32 gh = (t < 2u ? vg.z : vg.w) >> sh;
+                    const u32 g8l = (t < 2u ? vg8.x : vg8.y) >> sh;
+                    const u32 g8h = (t < 2u ? vg8.z : vg8.w) >> sh;
+                    raw.g.res[0] = (gl & 0xFFFFu) | ((gh & 0xFFFFu) << 16);
+                    raw.g8.res[0] = (g8l & 0xFFFFu) | ((g8h & 0xFFFFu) << 16);
+                } else {
+                    raw.g.res[0] = pack_nib_t(vg.x, vg.y, vg.z, vg.w, t);
+                    raw.g8.res[0] = pack_nib_t(vg8.x, vg8.y, vg8.z, vg8.w, t);
+                }
+            } else {
+                if constexpr (ENTRIES) {
+                    const u32 *srg = reinterpret_cast<const u32 *>(rg);
+                    const u32 *srg8 = reinterpret_cast<const u32 *>(rg8);
+                    if (half != 1) {
+                        raw.g.res[0] = srg[t];
+                        raw.g8.res[0] = srg8[t];
+                    }
+                    if (half != 0) {
+                        raw.g.res[1] = srg[4u + t];
+                        raw.g8.res[1] = srg8[4u + t];
+                    }
+                } else {
+                    if (half != 1) {
+                        const uint4 vg0 = *reinterpret_cast<const uint4 *>(rg);
+                        const uint4 vg80 = *reinterpret_cast<const uint4 *>(rg8);
+                        raw.g.res[0] = pack_byte_t(vg0.x, vg0.y, vg0.z, vg0.w, t);
+                        raw.g8.res[0] = pack_byte_t(vg80.x, vg80.y, vg80.z, vg80.w, t);
+                    }
+                    if (half != 0) {
+                        const uint4 vg1 = *reinterpret_cast<const uint4 *>(rg + 16);
+                        const uint4 vg81 = *reinterpret_cast<const uint4 *>(rg8 + 16);
+                        raw.g.res[1] = pack_byte_t(vg1.x, vg1.y, vg1.z, vg1.w, t);
+                        raw.g8.res[1] = pack_byte_t(vg81.x, vg81.y, vg81.z, vg81.w, t);
+                    }
+                }
+            }
+        }
+        raw.t = t;
+        return raw;
+    }
 };
 
 // Carried hierarchical coefficients K (`CarriedHier`) of grid code planes P
@@ -3277,6 +4421,8 @@ template <class G, class K> struct Records {
     // as `s8_gemm_entries` derives it.
     static constexpr bool S8_ENTRIES = true;
     static constexpr bool S8_GEMM_ENTRIES = s8_gemm_entries<GridPlanes<G>, GROUP>();
+    static constexpr bool TRELLIS_SHARED = false;
+    static constexpr bool HAS_RESIDUAL = false;
     template <class Src = GlobalPoints, bool ENTRIES = S8_ENTRIES>
     __device__ __forceinline__ void s8_half(const Raw &raw, int h, u32 (&a)[4]) const {
         if constexpr (ENTRIES) {
@@ -3559,6 +4705,8 @@ template <class E> struct Dense {
     static constexpr bool DENSE = true;
     static constexpr bool SCALED_GEMM = false;
     static constexpr bool S8_GEMM_ENTRIES = true;
+    static constexpr bool TRELLIS_SHARED = false;
+    static constexpr bool HAS_RESIDUAL = false;
     static constexpr int WORDS = E::bytes / 2; // 32-bit words per fragment register
     // Fragment register i of k16 step s: elements (2 per register) in words
     // w[s][i][0..WORDS).
@@ -3762,30 +4910,38 @@ struct BiasOf<SEISMIC_BIAS_KIND_SIGNED, SIGN, SIGNED_EXPONENT, SCALE_BITS> {
     typedef SignedBias<SIGNED_EXPONENT, SCALE_BITS> type;
 };
 
-template <u32 COEFF, u32 SCALE, u32 BIAS, int BIAS_SIGN, u32 GROUP, u32 STORAGE, u32 FACTOR_GROUP, int EXPONENT,
-          int CODE_EXPONENT, u32 LOCAL_BITS, u32 LOCAL_SCALE_BITS, u32 LOCAL, int LOCAL_OFFSET, u32 CARRIED,
-          int SIGNED_EXPONENT>
+template <u32 COEFF, u32 CODES, u32 LOW, u32 HIGH, u32 SCALE, u32 BIAS, int BIAS_SIGN, u32 GROUP, u32 STORAGE,
+          u32 FACTOR_GROUP, int EXPONENT, int CODE_EXPONENT, u32 LOCAL_BITS, u32 LOCAL_SCALE_BITS, u32 LOCAL,
+          int LOCAL_OFFSET, u32 CARRIED, int SIGNED_EXPONENT>
 struct CoefficientsOf;
-template <u32 SCALE, u32 BIAS, int BIAS_SIGN, u32 GROUP, u32 STORAGE, u32 FACTOR_GROUP, int EXPONENT,
-          int CODE_EXPONENT, u32 LOCAL_BITS, u32 LOCAL_SCALE_BITS, u32 LOCAL, int LOCAL_OFFSET, u32 CARRIED,
-          int SIGNED_EXPONENT>
-struct CoefficientsOf<SEISMIC_COEFF_DIRECT, SCALE, BIAS, BIAS_SIGN, GROUP, STORAGE, FACTOR_GROUP, EXPONENT,
-                      CODE_EXPONENT, LOCAL_BITS, LOCAL_SCALE_BITS, LOCAL, LOCAL_OFFSET, CARRIED,
+template <u32 CODES, u32 LOW, u32 HIGH, u32 SCALE, u32 BIAS, int BIAS_SIGN, u32 GROUP, u32 STORAGE, u32 FACTOR_GROUP,
+          int EXPONENT, int CODE_EXPONENT, u32 LOCAL_BITS, u32 LOCAL_SCALE_BITS, u32 LOCAL, int LOCAL_OFFSET,
+          u32 CARRIED, int SIGNED_EXPONENT>
+struct CoefficientsOf<SEISMIC_COEFF_DIRECT, CODES, LOW, HIGH, SCALE, BIAS, BIAS_SIGN, GROUP, STORAGE, FACTOR_GROUP,
+                      EXPONENT, CODE_EXPONENT, LOCAL_BITS, LOCAL_SCALE_BITS, LOCAL, LOCAL_OFFSET, CARRIED,
                       SIGNED_EXPONENT> {
     typedef Direct<typename ScaleOf<SCALE>::type, (int)GROUP, BIAS == SEISMIC_BIAS_KIND_MINIMUM, (int)STORAGE,
                    CODE_EXPONENT>
         type;
+};
+template <u32 LOW, u32 HIGH, u32 SCALE, u32 BIAS, int BIAS_SIGN, u32 GROUP, u32 STORAGE, u32 FACTOR_GROUP, int EXPONENT,
+          int CODE_EXPONENT, u32 LOCAL_BITS, u32 LOCAL_SCALE_BITS, u32 LOCAL, int LOCAL_OFFSET, u32 CARRIED,
+          int SIGNED_EXPONENT>
+struct CoefficientsOf<SEISMIC_COEFF_DIRECT, SEISMIC_CODES_TRELLIS, LOW, HIGH, SCALE, BIAS, BIAS_SIGN, GROUP, STORAGE,
+                      FACTOR_GROUP, EXPONENT, CODE_EXPONENT, LOCAL_BITS, LOCAL_SCALE_BITS, LOCAL, LOCAL_OFFSET, CARRIED,
+                      SIGNED_EXPONENT> {
+    typedef TrellisDirect<typename ScaleOf<SCALE>::type, (int)LOW, HIGH != 0u> type;
 };
 // Hierarchical coefficients' factors are per factor group; their
 // local codes are in the scales plane (`Hier`) or, where CARRIED is not 0,
 // at entry bit CARRIED of grid entries (`CarriedHier`); a scale code is
 // LOCAL_SCALE_BITS of a local code's LOCAL_BITS (under a signed bias, all
 // but its sign bit).
-template <u32 SCALE, u32 BIAS, int BIAS_SIGN, u32 GROUP, u32 STORAGE, u32 FACTOR_GROUP, int EXPONENT,
-          int CODE_EXPONENT, u32 LOCAL_BITS, u32 LOCAL_SCALE_BITS, u32 LOCAL, int LOCAL_OFFSET, u32 CARRIED,
-          int SIGNED_EXPONENT>
-struct CoefficientsOf<SEISMIC_COEFF_HIER, SCALE, BIAS, BIAS_SIGN, GROUP, STORAGE, FACTOR_GROUP, EXPONENT,
-                      CODE_EXPONENT, LOCAL_BITS, LOCAL_SCALE_BITS, LOCAL, LOCAL_OFFSET, CARRIED,
+template <u32 CODES, u32 LOW, u32 HIGH, u32 SCALE, u32 BIAS, int BIAS_SIGN, u32 GROUP, u32 STORAGE, u32 FACTOR_GROUP,
+          int EXPONENT, int CODE_EXPONENT, u32 LOCAL_BITS, u32 LOCAL_SCALE_BITS, u32 LOCAL, int LOCAL_OFFSET,
+          u32 CARRIED, int SIGNED_EXPONENT>
+struct CoefficientsOf<SEISMIC_COEFF_HIER, CODES, LOW, HIGH, SCALE, BIAS, BIAS_SIGN, GROUP, STORAGE, FACTOR_GROUP,
+                      EXPONENT, CODE_EXPONENT, LOCAL_BITS, LOCAL_SCALE_BITS, LOCAL, LOCAL_OFFSET, CARRIED,
                       SIGNED_EXPONENT> {
     typedef typename ScaleOf<SCALE>::type FS;
     typedef typename BiasOf<BIAS, BIAS_SIGN, SIGNED_EXPONENT, LOCAL_SCALE_BITS>::type B;
@@ -3832,6 +4988,20 @@ struct Decoder<SEISMIC_CODES_GRID, LOW, HIGH, OFFSET, TABLE, GRID, INDEX_BITS, L
     typedef GridPlanes<Codes> P;
     typedef typename Select<IsCarried<K>::value && !RECORDS, CarriedPlanes<K, P>, K>::type PK;
     typedef typename Select<RECORDS, Records<Codes, K>, Packed<P, Twos, PK, FOLD, 0, LOCAL>>::type type;
+};
+template <u32 LOW, u32 HIGH, int OFFSET, u32 TABLE, u32 GRID, u32 INDEX_BITS, u32 LANES, u32 SIGNS, u32 DELTA,
+          u32 DELTA_EXPONENT, u32 SIGN_BIT, u32 SIGN_BITS, u32 DELTA_BIT, class K, bool RECORDS, int OPERAND_RECIPE,
+          bool FOLD, int LOCAL, bool S8_ENTRIES>
+struct Decoder<SEISMIC_CODES_TRELLIS, LOW, HIGH, OFFSET, TABLE, GRID, INDEX_BITS, LANES, SIGNS, DELTA, DELTA_EXPONENT,
+               SIGN_BIT, SIGN_BITS, DELTA_BIT, K, RECORDS, OPERAND_RECIPE, FOLD, LOCAL, S8_ENTRIES> {
+    static_assert(!RECORDS, "trellis codes are not records");
+    static_assert(HIGH == 0 || HIGH == 2 || HIGH == 4, "trellis residual is 0, 2, or 4 bits");
+    static_assert(S8_ENTRIES, "trellis codes' int8 codes are in entry order (`TrellisPlanes::s8_half`)");
+#ifdef PACKETS_CONFIG_TRELLIS_COARSE
+    typedef Packed<TrellisPlanes<(int)LOW, GRID, 0, (int)HIGH>, Twos, K, FOLD, OPERAND_RECIPE, LOCAL> type;
+#else
+    typedef Packed<TrellisPlanes<(int)LOW, GRID, (int)HIGH>, Twos, K, FOLD, OPERAND_RECIPE, LOCAL> type;
+#endif
 };
 
 // The grid whose points weights W decode (`GridPlanes`, `Records`), 0 for
@@ -4055,7 +5225,9 @@ __device__ __forceinline__ void row_packet8(const W &w, u64 row, u64 rows, u64 p
 // A packed element's coefficients component (`packets::Direct`,
 // `packets::Hier`) for a tensor prefix `P`, in any row layout.
 #define PACKETS_COEFFICIENTS(P)                                                                          \
-    packets::detail::CoefficientsOf<ELEMENT_CAT(P, _COEFF), ELEMENT_CAT(P, _COEFF_SCALE), ELEMENT_CAT(P, _COEFF_BIAS),  \
+    packets::detail::CoefficientsOf<ELEMENT_CAT(P, _COEFF), ELEMENT_CAT(P, _CODES), ELEMENT_CAT(P, _CODE_LOW_BITS),     \
+                            ELEMENT_CAT(P, _CODE_HIGH_BITS),                                                            \
+                            ELEMENT_CAT(P, _COEFF_SCALE), ELEMENT_CAT(P, _COEFF_BIAS),                          \
                             ELEMENT_CAT(P, _COEFF_BIAS_SIGN), ELEMENT_CAT(P, _COEFF_GROUP),                    \
                             ELEMENT_CAT(P, _LOGICAL_GROUP), ELEMENT_CAT(P, _COEFF_FACTOR_GROUP),               \
                             ELEMENT_CAT(P, _COEFF_EXPONENT),                                                   \

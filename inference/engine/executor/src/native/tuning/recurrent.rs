@@ -69,10 +69,15 @@ impl RecurrentShape {
     fn projection_statics(
         &self,
         inputs: &ModelInputs<'_>,
+        pre_normed: bool,
     ) -> Result<Vec<(&'static str, u64)>, String> {
         let (_, hidden) =
             projection_shape(inputs, &self.scopes, WeightKind::RecurrentQueryKeyValue)?;
-        let (parts, norm) = inputs.input_form(&self.scopes, hidden)?;
+        let (parts, norm) = if pre_normed {
+            (1, 0)
+        } else {
+            inputs.input_form(&self.scopes, hidden)?
+        };
         Ok(vec![
             ("H", hidden),
             ("NK", self.key_heads),
@@ -135,6 +140,10 @@ pub(crate) struct RecurrentProjectTuning {
     pub activation: Element,
     pub shape: RecurrentShape,
     pub epsilon: f32,
+    /// True when pre-normalized and rotated ahead of `gated_delta_project` (`PT = 1, NM = 0`).
+    pub pre_normed: bool,
+    /// Static `(RHT, RHT_MASK)` fused into `gated_delta_project*` (`(0, 0)` = none).
+    pub rht: (u64, u64),
 }
 
 pub(crate) struct RecurrentProjectCase {
@@ -145,8 +154,11 @@ pub(crate) struct RecurrentProjectCase {
     alpha: Tensor,
     beta: Tensor,
     epsilon: f32,
+    qkv_scale: Tensor,
+    gate_scale: Tensor,
     qkv_bound: Tensor,
     gate_bound: Tensor,
+    rht: Tensor,
 }
 
 impl RecurrentProjectTuning {
@@ -184,7 +196,15 @@ impl EntryTuning for RecurrentProjectTuning {
 
     fn statics(&self, inputs: &ModelInputs<'_>) -> Result<Vec<(&'static str, u64)>, String> {
         let scopes = &self.shape.scopes;
-        let mut statics = self.shape.projection_statics(inputs)?;
+        let mut statics = self.shape.projection_statics(inputs, self.pre_normed)?;
+        statics.extend(scale_statics(
+            inputs,
+            scopes,
+            &[
+                ("QS", Some(WeightKind::RecurrentQueryKeyValue)),
+                ("ZS", Some(WeightKind::RecurrentGate)),
+            ],
+        )?);
         statics.extend(packing_statics(
             inputs,
             scopes,
@@ -193,6 +213,7 @@ impl EntryTuning for RecurrentProjectTuning {
                 ("ZB", Some(WeightKind::RecurrentGate)),
             ],
         )?);
+        statics.extend([("RHT", self.rht.0), ("RHT_MASK", self.rht.1)]);
         Ok(statics)
     }
 
@@ -226,7 +247,11 @@ impl EntryTuning for RecurrentProjectTuning {
             .map(|(index, scope)| {
                 let qkv = inputs.weight(scope, WeightKind::RecurrentQueryKeyValue)?;
                 let hidden = qkv.extents()[1];
-                let (parts, norm) = inputs.input_form(&self.shape.scopes, hidden)?;
+                let (parts, norm) = if self.pre_normed {
+                    (1, 0)
+                } else {
+                    inputs.input_form(&self.shape.scopes, hidden)?
+                };
                 Ok(RecurrentProjectCase {
                     hidden: inputs.activation(
                         Element::f32(),
@@ -237,8 +262,17 @@ impl EntryTuning for RecurrentProjectTuning {
                     gate: inputs.weight(scope, WeightKind::RecurrentGate)?,
                     alpha: inputs.weight(scope, WeightKind::RecurrentAlpha)?,
                     beta: inputs.weight(scope, WeightKind::RecurrentBeta)?,
+                    qkv_scale: inputs.unit_scale(inputs.scale_extent(scope, WeightKind::RecurrentQueryKeyValue)?)?,
+                    gate_scale: inputs.unit_scale(inputs.scale_extent(scope, WeightKind::RecurrentGate)?)?,
                     qkv_bound: inputs.bound(scope, WeightKind::RecurrentQueryKeyValue)?,
                     gate_bound: inputs.bound(scope, WeightKind::RecurrentGate)?,
+                    rht: Tensor::from_host(
+                        inputs.charges,
+                        Element::i32(),
+                        &[0, self.rht.0, self.rht.1],
+                        &[],
+                    )
+                    .map_err(|error| error.to_string())?,
                     qkv,
                     epsilon: self.epsilon,
                 })
@@ -255,8 +289,11 @@ impl EntryTuning for RecurrentProjectTuning {
             alpha_weight: &case.alpha,
             beta_weight: &case.beta,
             epsilon: case.epsilon,
+            qkv_scale: &case.qkv_scale,
+            gate_scale: &case.gate_scale,
             qkv_bound: &case.qkv_bound,
             gate_bound: &case.gate_bound,
+            rht: &case.rht,
         }
     }
 
@@ -270,6 +307,8 @@ pub(crate) struct RecurrentOutputTuning {
     pub output: Element,
     pub activation: Element,
     pub shape: RecurrentShape,
+    /// Static `RHT` mode fused into `attention_output` (`0` = none).
+    pub rht: u64,
 }
 
 pub(crate) struct RecurrentOutputCase {
@@ -279,6 +318,7 @@ pub(crate) struct RecurrentOutputCase {
     output: Tensor,
     scale: Tensor,
     bound: Tensor,
+    rht: Tensor,
 }
 
 impl RecurrentOutputTuning {
@@ -325,6 +365,7 @@ impl EntryTuning for RecurrentOutputTuning {
             &self.shape.scopes,
             &[("OB", Some(WeightKind::RecurrentOutput))],
         )?);
+        statics.push(("RHT", self.rht));
         Ok(statics)
     }
 
@@ -369,6 +410,8 @@ impl EntryTuning for RecurrentOutputTuning {
                     scale: inputs
                         .unit_scale(inputs.scale_extent(scope, WeightKind::RecurrentOutput)?)?,
                     bound: inputs.bound(scope, WeightKind::RecurrentOutput)?,
+                    rht: Tensor::from_host(inputs.charges, Element::i32(), &[0, self.rht], &[])
+                        .map_err(|error| error.to_string())?,
                     output,
                 })
             })
@@ -384,6 +427,7 @@ impl EntryTuning for RecurrentOutputTuning {
             unrounded: 0,
             output_scale: &case.scale,
             output_bound: &case.bound,
+            rht: &case.rht,
         }
     }
 
@@ -710,8 +754,18 @@ impl EntryTuning for RecurrentProjectConvolvedTuning {
     }
 
     fn statics(&self, inputs: &ModelInputs<'_>) -> Result<Vec<(&'static str, u64)>, String> {
-        let mut statics = self.0.shape.projection_statics(inputs)?;
+        let scopes = &self.0.shape.scopes;
+        let mut statics = self.0.shape.projection_statics(inputs, self.0.pre_normed)?;
         statics.push(("C", self.0.shape.convolution_width));
+        statics.extend(scale_statics(
+            inputs,
+            scopes,
+            &[
+                ("QS", Some(WeightKind::RecurrentQueryKeyValue)),
+                ("ZS", Some(WeightKind::RecurrentGate)),
+            ],
+        )?);
+        statics.extend([("RHT", self.0.rht.0), ("RHT_MASK", self.0.rht.1)]);
         Ok(statics)
     }
 
@@ -762,6 +816,9 @@ impl EntryTuning for RecurrentProjectConvolvedTuning {
             following_bank: &case.tables.following_bank,
             window: case.window.tensor_mut(),
             epsilon: case.project.epsilon,
+            qkv_scale: &case.project.qkv_scale,
+            gate_scale: &case.project.gate_scale,
+            rht: &case.project.rht,
             slab_banks: case.slab_banks,
         }
     }
@@ -943,6 +1000,7 @@ pub(crate) struct KimiProjectCase {
     empty: Tensor,
     scales: [Tensor; 4],
     bounds: [Tensor; 6],
+    rht: Tensor,
     epsilon: f32,
 }
 
@@ -1025,6 +1083,7 @@ impl EntryTuning for KimiProjectTuning {
                 ("IKB", None),
             ],
         )?);
+        statics.push(("RHT", 0));
         Ok(statics)
     }
 
@@ -1089,6 +1148,8 @@ impl EntryTuning for KimiProjectTuning {
                             None,
                         ],
                     )?,
+                    rht: Tensor::from_host(inputs.charges, Element::i32(), &[0, 0], &[])
+                        .map_err(|error| error.to_string())?,
                     epsilon: self.epsilon,
                 })
             })
@@ -1117,6 +1178,7 @@ impl EntryTuning for KimiProjectTuning {
             value_bound: &case.bounds[3],
             indexer_query_bound: &case.bounds[4],
             indexer_key_bound: &case.bounds[5],
+            rht: &case.rht,
         }
     }
 

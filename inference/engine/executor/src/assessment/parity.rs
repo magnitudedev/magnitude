@@ -1038,7 +1038,7 @@ fn device_dependent_contracts_build_assessment_graphs_without_device_dependent_e
             backend,
             Some(dev),
             &[("A", bf16), ("DW", bf16)],
-            &[("M", 32), ("O", 32), ("H", 2048), ("F", 5632), ("DS", 0), ("DB", 0)],
+            &[("M", 32), ("O", 32), ("H", 2048), ("SN", 1), ("IN", 0), ("F", 5632), ("DS", 0), ("DB", 0)],
         )
         .unwrap_or_else(|e| panic!("dense_output default_params on {backend:?}: {e:?}"));
 
@@ -1046,7 +1046,11 @@ fn device_dependent_contracts_build_assessment_graphs_without_device_dependent_e
             backend,
             Some(dev),
             &[("A", bf16), ("EGW", bf16), ("EUW", bf16), ("SGW", bf16), ("SUW", bf16)],
-            &[("M", 16), ("H", 2048), ("E", 64), ("K", 8), ("F", 1536), ("S", 0), ("GS", 0), ("US", 0)],
+            &[
+                ("M", 16), ("H", 2048), ("E", 64), ("K", 8), ("F", 1536), ("S", 0),
+                ("GS", 0), ("GR", 0), ("US", 0), ("UR", 0),
+                ("SGS", 0), ("SUS", 0), ("RHT", 0), ("SRHT", 0),
+            ],
         )
         .unwrap_or_else(|e| panic!("routed_expand default_params on {backend:?}: {e:?}"));
 
@@ -1935,7 +1939,8 @@ fn wddm_non_local_ceiling_accurately_sizes_host_tier_disk_spill_and_decode_speed
         "Case B: 32 GiB WDDM NON_LOCAL cap (15 GiB) must spill Q8_0 experts to disk"
     );
 
-    // Case C1 (negative control): Linux CUDA RTX 4060 8 GiB VRAM + 16 GiB RAM -> ungranted 16 GiB HostRam, 0 disk spill
+    // Case C1 (negative control): Linux CUDA RTX 4060 8 GiB VRAM + 16 GiB RAM ->
+    // no WDDM 50% cap, preserves only the 2 GiB OS working-set reserve (14 GiB HostRam, #822), 0 disk spill
     let linux_4060_16g = build_cuda_topology(8, 16, None);
     let case_c1 = evaluate(
         "CaseC1_Linux_4060_8G_16G_256K_IQ2S",
@@ -1944,7 +1949,7 @@ fn wddm_non_local_ceiling_accurately_sizes_host_tier_disk_spill_and_decode_speed
         262_144,
         &linux_4060_16g,
     );
-    assert_eq!(case_c1.host_budget, 16 * GIB);
+    assert_eq!(case_c1.host_budget, 14 * GIB);
     assert_eq!(case_c1.disk_bytes, 0, "Linux CUDA must not be nerfed by WDDM 50% cap");
     assert!(
         case_c1.tps_ctx > case_a_256k.tps_ctx,

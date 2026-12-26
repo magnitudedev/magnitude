@@ -101,4 +101,21 @@ describe("drafter naming", () => {
       label: "Trained for Qwen3.5 4B",
     }))
   })
+
+  it("preserves withheldReason when a bound drafter candidate does not fit", () => {
+    const product = productDrafterCandidate({
+      category: "CuratedDrafter",
+      reference: curatedReference,
+      name: "Magnitude DFlash for Qwen3.5 4B",
+      label: "Trained for Qwen3.5 4B",
+      lineage: "Lineage",
+      method: Option.some({ _tag: "DFlash" }),
+      automatic: false,
+      onThisComputer: false,
+      sizeBytes: 900_000_000,
+      verdict: { _tag: "Bound", method: { _tag: "DFlash" }, memoryBytes: 900_000_000 },
+      withheldReason: Option.some("DoesNotFit"),
+    } as never, explore)
+    expect(Option.map(product, ({ withheldReason }) => withheldReason)).toEqual(Option.some("DoesNotFit"))
+  })
 })

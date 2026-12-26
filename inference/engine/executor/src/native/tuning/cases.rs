@@ -27,8 +27,10 @@ pub(crate) fn projection_shape(
 ) -> Result<(u64, u64), String> {
     let mut shape = None;
     for &scope in scopes {
-        let [rows, columns] = inputs.weight_shape(scope, kind)?[..] else {
-            return Err(format!("{kind:?} of {scope:?} is not a matrix"));
+        let (rows, columns) = match inputs.weight_shape(scope, kind)?[..] {
+            [rows, columns] => (rows, columns),
+            [columns] if kind == WeightKind::SharedRouter => (1, columns),
+            _ => return Err(format!("{kind:?} of {scope:?} is not a matrix")),
         };
         match shape {
             None => shape = Some((rows, columns)),
@@ -61,6 +63,61 @@ pub(crate) fn scale_extent(
         [] => Err("a tuning case needs at least one layer".into()),
         _ => Err(format!(
             "layers sharing one specialization disagree on {kind:?}'s scale: {extents:?}"
+        )),
+    }
+}
+
+pub(crate) fn scale_rows(
+    inputs: &ModelInputs<'_>,
+    scopes: &[WeightScope],
+    kind: WeightKind,
+) -> Result<u64, String> {
+    let mut rows = scopes
+        .iter()
+        .map(|&scope| inputs.scale_rows(scope, kind))
+        .collect::<Result<Vec<_>, _>>()?;
+    rows.dedup();
+    match rows[..] {
+        [r] => Ok(r),
+        [] => Err("a tuning case needs at least one layer".into()),
+        _ => Err(format!(
+            "layers sharing one specialization disagree on {kind:?}'s scale rows: {rows:?}"
+        )),
+    }
+}
+
+pub(crate) fn down_route_scale_extent(
+    inputs: &ModelInputs<'_>,
+    scopes: &[WeightScope],
+) -> Result<u64, String> {
+    let mut extents = scopes
+        .iter()
+        .map(|&scope| inputs.down_route_scale_extent(scope))
+        .collect::<Result<Vec<_>, _>>()?;
+    extents.dedup();
+    match extents[..] {
+        [extent] => Ok(extent),
+        [] => Err("a tuning case needs at least one layer".into()),
+        _ => Err(format!(
+            "layers sharing one specialization disagree on ExpertDown route scale: {extents:?}"
+        )),
+    }
+}
+
+pub(crate) fn down_epilogue_scale(
+    inputs: &ModelInputs<'_>,
+    scopes: &[WeightScope],
+) -> Result<(u64, u64), String> {
+    let mut dims = scopes
+        .iter()
+        .map(|&scope| inputs.down_epilogue_scale(scope))
+        .collect::<Result<Vec<_>, _>>()?;
+    dims.dedup();
+    match dims[..] {
+        [d] => Ok(d),
+        [] => Err("a tuning case needs at least one layer".into()),
+        _ => Err(format!(
+            "layers sharing one specialization disagree on ExpertDown epilogue scale: {dims:?}"
         )),
     }
 }
@@ -412,6 +469,9 @@ pub(crate) struct DenseOutputTuning {
     pub activation: Element,
     pub down_kind: WeightKind,
     pub scopes: Vec<WeightScope>,
+    /// Per-row inject extent (`IN`) for non-`DenseDown` callers (1 for
+    /// sigmoid-gated shared expert, 0 otherwise).
+    pub inject_width: u64,
 }
 
 pub(crate) struct DenseOutputCase {
@@ -454,7 +514,7 @@ impl EntryTuning for DenseOutputTuning {
         let (streams, inject) = if self.down_kind == WeightKind::DenseDown {
             inputs.join(&self.scopes)?
         } else {
-            (1, 0)
+            (1, self.inject_width)
         };
         let mut statics = vec![
             ("H", hidden),
@@ -487,7 +547,7 @@ impl EntryTuning for DenseOutputTuning {
         let (streams, inject_width) = if self.down_kind == WeightKind::DenseDown {
             inputs.join(&self.scopes)?
         } else {
-            (1, 0)
+            (1, self.inject_width)
         };
         TuningInputs::rotation_scopes(&self.scopes, point)
             .into_iter()

@@ -387,9 +387,15 @@ impl Begun {
     }
 
     /// The point past every layer of every one of its steps.
+    ///
+    /// Uses the group's actual last step (`group + self.steps - 1`) rather than
+    /// `Step::MAX` so `Point` comparisons still order after every real layer of
+    /// `piece` (`layer == usize::MAX`) while `HostRecords::progress()` preserves
+    /// the completed step sequence for `is_future_read` protection of upcoming
+    /// read-aheads and `refill_cache` invalidation.
     fn after(&self, group: Step) -> Point {
         let piece = self.pieces.last().expect("a group runs a piece").piece;
-        Point { piece, layer: usize::MAX, sequence: Step::MAX, group }
+        Point { piece, layer: usize::MAX, sequence: group + self.steps.saturating_sub(1), group }
     }
 
     /// Whether the group's steps are scratch-served.

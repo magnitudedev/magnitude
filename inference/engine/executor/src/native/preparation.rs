@@ -65,13 +65,16 @@ use magnitude_kernels::{
     corrector_factors, corrector_features, corrector_nodes, corrector_path, corrector_rows,
     draft_convolve_input, draft_convolve_residual, draft_convolve_residual_norm, draft_gated_rows,
     draft_select_chain, draft_top_k, feature_copy,
-    feature_rows, gated_post_norm_residual, import_dense, indexer_keys, indexer_score, moe_tail,
+    feature_rows, gated_delta_splice_ab, gated_post_norm_residual, glu_rows, import_dense,
+    indexer_keys, indexer_score, moe_tail,
     ngram_add, ngram_gate,
-    ngram_inject, ngram_rows, pool_rows, rows_topk, select_unit_segments, unit_reads,
+    ngram_inject, ngram_rows, pool_rows, rows_topk, scale_inject, select_unit_segments, unit_reads,
     packing_bound,
     per_layer_inputs, place_logits_rows, post_norm_residual, repack_weight, repeat_rows,
     routed_down_norm_combine, routed_expert_norm,
-    select_compact_rows, selection_notice, shortlist_token_rows, guess_chain, stored_rows, stream_collapse, stream_join, stream_mix_sinkhorn, stream_read_static, tap_rows,
+    select_compact_rows, selection_notice, shortlist_token_rows, guess_chain, stored_rows,
+    stream_collapse, stream_group_rms, stream_join, stream_mix_activate, stream_mix_sinkhorn,
+    stream_mix_up_collapse, stream_read_static, tap_rows,
     token_confidence, widen_rows,
 };
 use seismic::KernelRequest;
@@ -1437,6 +1440,7 @@ impl<'a> Preparation<'a> {
                     activation: b.activation,
                     epsilon: self.epsilon,
                     rows: Some(self.vocabulary),
+                    rht: b.fused_rht(),
                 })?;
                 let selected = self.projection(SelectedRowsTuning {
                     norm: b.norm,
@@ -1445,8 +1449,44 @@ impl<'a> Preparation<'a> {
                     epsilon: self.epsilon,
                     rows: Some(self.vocabulary),
                 })?;
-                head.zip(selected)
-                    .map(|(head, selected)| ReadoutHeadKernels::Packed { head, selected })
+                let rht = match b.input_basis.filter(|_| b.needs_external_rht()) {
+                    Some(_) => {
+                        let rht_k = fixed!(
+                            self.spec,
+                            block_fwht_256,
+                            format!("A={}", b.activation.name()),
+                            block_fwht_256::Elements { A: b.activation }
+                        );
+                        let softcap = self
+                            .tuning
+                            .model()
+                            .definition
+                            .decoder
+                            .exit
+                            .softcap
+                            .map_or(0.0, |c| c as f32);
+                        let project = self.projection(PreparedProjectionTuning {
+                            scope: WeightScope::Target,
+                            kind: WeightKind::Output,
+                            weight,
+                            activation: b.activation,
+                            rows: Some(self.vocabulary),
+                            columns: Some(self.vocabulary),
+                            indexed: false,
+                            softcap,
+                            rht: 0,
+                            coarse: 0,
+                        })?;
+                        match (rht_k, project) {
+                            (Some(r), Some(p)) => Some(Some((r, p))),
+                            _ => None,
+                        }
+                    }
+                    None => Some(None),
+                };
+                head.zip(selected).zip(rht).map(|((head, selected), rht)| {
+                    ReadoutHeadKernels::Packed { head, selected, rht }
+                })
             }
         };
         let qualified = self.qualified_readout(
@@ -1469,10 +1509,10 @@ impl<'a> Preparation<'a> {
         )?;
         let head = match (head, qualified) {
             (
-                Some(ReadoutHeadKernels::Packed { head, selected }),
+                Some(ReadoutHeadKernels::Packed { head, selected, rht }),
                 Some(ProjectionKernels::Qualified { progressive, .. }),
             ) => Some(ReadoutHeadKernels::Qualified {
-                packed: Box::new(ReadoutHeadKernels::Packed { head, selected }),
+                packed: Box::new(ReadoutHeadKernels::Packed { head, selected, rht }),
                 progressive,
             }),
             (head, _) => head,
@@ -1517,6 +1557,16 @@ impl<'a> Preparation<'a> {
                 )?
                 .map(Some),
         };
+        let fusion_rht = match taps.input_basis {
+            None => Some(None),
+            Some(_) => fixed!(
+                self.spec,
+                block_fwht_256,
+                format!("A={}", activation.name()),
+                block_fwht_256::Elements { A: activation }
+            )
+            .map(Some),
+        };
         let fusion = self.projection(ProjectRowsTuning::single(
             taps.fusion,
             activation,
@@ -1531,12 +1581,13 @@ impl<'a> Preparation<'a> {
             bindings,
             feature_rows::Elements { A: activation }
         );
-        if let (Some(tap), Some(collapse), Some(fusion), Some(features)) =
-            (tap, collapse, fusion, features)
+        if let (Some(tap), Some(collapse), Some(fusion_rht), Some(fusion), Some(features)) =
+            (tap, collapse, fusion_rht, fusion, features)
         {
             self.target.taps = Some(TapKernels {
                 tap,
                 collapse,
+                fusion_rht,
                 fusion,
                 features,
             });
@@ -1864,7 +1915,8 @@ impl<'a> Preparation<'a> {
                     activation,
                     shape: shape.unit(),
                     input: binding.output_input(),
-                    scopes,
+                    scopes: scopes.clone(),
+                    rht: binding.fused_rht_out(),
                 })?
                 .map(SublayerOutput::Residual),
             SublayerTail::PostNorm { norm, .. } => self
@@ -1873,7 +1925,7 @@ impl<'a> Preparation<'a> {
                     output,
                     activation,
                     norm,
-                    scopes,
+                    scopes.clone(),
                 )?
                 .map(SublayerOutput::PostNorm),
             SublayerTail::GatedPostNorm { norm, gate } => self
@@ -1883,11 +1935,109 @@ impl<'a> Preparation<'a> {
                     activation,
                     norm,
                     gate,
-                    scopes,
+                    scopes.clone(),
                 )?
                 .map(SublayerOutput::GatedPostNorm),
         };
-        Ok(match (project, history, output, grouped, absorbed, selection, low_rank_query, picked) {
+        let rht = match binding.input_basis.filter(|_| binding.uses_rht()) {
+            None => Some(None),
+            Some(basis) => {
+                let rht_in = binding.rht_in();
+                let rht_out = binding.rht_out();
+                let rht_ik = binding.rht_indexer_key();
+                let rht_iq = binding.rht_indexer_query();
+                let fused_in = binding.fused_rht_in();
+                let fused_out = binding.fused_rht_out();
+                let fused_ik = binding.fused_rht_ik();
+                let fused_iq = binding.fused_rht_iq();
+                let ext_in = binding.needs_external_rht_in();
+                let ext_out = binding.needs_external_rht_out();
+                let ext_ik = binding.needs_external_rht_ik();
+                let ext_iq = binding.needs_external_rht_iq();
+                let iq_pre_norm = binding
+                    .selection
+                    .is_some_and(|sel| sel.indexer.pre_norm.is_some());
+                let need_shared_rot = ext_in || ext_ik || (ext_iq && !iq_pre_norm);
+                let need_pre_norm = need_shared_rot && !binding.plain_input;
+                let need_rht_f32 =
+                    (need_shared_rot && binding.plain_input) || (ext_iq && iq_pre_norm);
+                let need_rht_act = ext_out || need_pre_norm;
+                let rht_f32 = if need_rht_f32 {
+                    fixed!(
+                        self.spec,
+                        block_fwht_256,
+                        "A=f32",
+                        block_fwht_256::Elements { A: Element::f32() }
+                    )
+                    .map(Some)
+                } else {
+                    Some(None)
+                };
+                let rht_act = if need_rht_act {
+                    fixed!(
+                        self.spec,
+                        block_fwht_256,
+                        format!("A={}", activation.name()),
+                        block_fwht_256::Elements { A: activation }
+                    )
+                    .map(Some)
+                } else {
+                    Some(None)
+                };
+                let pre_norm = if need_pre_norm {
+                    let hidden = shape.widths.hidden;
+                    let feat = fixed!(
+                        self.spec,
+                        readout_features_rows,
+                        format!("D={hidden},NW={},A={}", binding.norm.name(), activation.name()),
+                        readout_features_rows::Elements {
+                            NW: binding.norm,
+                            A: activation,
+                        },
+                        statics &[("D", hidden), ("PT", 1), ("NM", hidden)]
+                    );
+                    let widen = fixed!(
+                        self.spec,
+                        widen_rows,
+                        format!("A={}", activation.name()),
+                        widen_rows::Elements { A: activation }
+                    );
+                    feat.zip(widen).map(Some)
+                } else {
+                    Some(None)
+                };
+                match (rht_f32, rht_act, pre_norm) {
+                    (Some(rht_f32), Some(rht_act), Some(pre_norm)) => {
+                        Some(Some(AttentionRhtKernels {
+                            basis,
+                            rht_in,
+                            rht_out,
+                            rht_ik,
+                            rht_iq,
+                            fused_in,
+                            fused_out,
+                            fused_ik,
+                            fused_iq,
+                            rht_f32,
+                            rht_act,
+                            pre_norm,
+                        }))
+                    }
+                    _ => None,
+                }
+            }
+        };
+        Ok(match (
+            project,
+            history,
+            output,
+            grouped,
+            absorbed,
+            selection,
+            low_rank_query,
+            picked,
+            rht,
+        ) {
             (
                 Some(project),
                 Some(history),
@@ -1897,19 +2047,19 @@ impl<'a> Preparation<'a> {
                 Some(selection),
                 Some(low_rank_query),
                 Some(picked),
-            ) => {
-                Some(AttentionKernels {
-                    codec: binding.history,
-                    project,
-                    history,
-                    output,
-                    grouped,
-                    absorbed,
-                    selection,
-                    low_rank_query,
-                    picked,
-                })
-            }
+                Some(rht),
+            ) => Some(AttentionKernels {
+                codec: binding.history,
+                project,
+                history,
+                output,
+                grouped,
+                absorbed,
+                selection,
+                low_rank_query,
+                picked,
+                rht,
+            }),
             _ => None,
         })
     }
@@ -1938,6 +2088,7 @@ impl<'a> Preparation<'a> {
                 input,
                 scopes: scopes.to_vec(),
                 epsilon: this.epsilon,
+                rht: 0,
             })
         };
         let hidden = PooledProjectInput::Hidden { hidden: shape.widths.hidden };
@@ -2046,13 +2197,14 @@ impl<'a> Preparation<'a> {
         let shape = binding.shape;
         let activation = binding.activation;
         let pairs = shape.widths.rotary_pairs;
-        let project = |this: &mut Self, elements, kind, input| {
+        let project = |this: &mut Self, elements, kind, input, rht| {
             this.projection(PooledProjectTuning {
                 elements,
                 segments: [Some(kind), None],
                 input,
                 scopes: scopes.to_vec(),
                 epsilon: this.epsilon,
+                rht,
             })
         };
         let hidden = PooledProjectInput::Hidden { hidden: shape.widths.hidden };
@@ -2097,7 +2249,7 @@ impl<'a> Preparation<'a> {
                 self,
                 query_elements,
                 WeightKind::IndexerQuery,
-                if elements.pre_norm.is_some() {
+                if elements.pre_norm.is_some() || binding.needs_external_rht_iq() {
                     PooledProjectInput::Plain { width: pre_norm_width }
                 } else {
                     match elements.query_rank {
@@ -2105,12 +2257,13 @@ impl<'a> Preparation<'a> {
                         Some(rank) => PooledProjectInput::QueryRank { rank },
                     }
                 },
+                binding.fused_rht_iq(),
             )?
             .map(Some),
         };
         let weights_project = match elements.weights_project {
             None => Some(None),
-            Some(elements) => project(self, elements, WeightKind::IndexerHeadWeights, hidden)?.map(Some),
+            Some(elements) => project(self, elements, WeightKind::IndexerHeadWeights, hidden, 0)?.map(Some),
         };
         let score = fixed!(
             self.spec,
@@ -2182,18 +2335,24 @@ impl<'a> Preparation<'a> {
         let project = if fuse_key {
             Some(None)
         } else {
+            let ext_ik = binding.needs_external_rht_ik();
             self.projection(PooledProjectTuning {
                 elements: crate::operators::attention::pooled::tokens_project(
                     activation,
-                    binding.norm,
+                    if ext_ik { Element::f32() } else { binding.norm },
                     keys.projection,
                     keys.gate,
                     Pooling::Grouped,
                 ),
                 segments: [Some(WeightKind::IndexerKey), keys.gate.map(|_| WeightKind::IndexerKeyGate)],
-                input: PooledProjectInput::Hidden { hidden: shape.widths.hidden },
+                input: if ext_ik {
+                    PooledProjectInput::Plain { width: shape.widths.hidden }
+                } else {
+                    PooledProjectInput::Hidden { hidden: shape.widths.hidden }
+                },
                 scopes: scopes.to_vec(),
                 epsilon: self.epsilon,
+                rht: binding.fused_rht_ik(),
             })?
             .map(Some)
         };
@@ -2434,9 +2593,137 @@ impl<'a> Preparation<'a> {
         let output = self.projection(RecurrentOutputTuning {
             output: b.output,
             activation: b.activation,
-            shape,
+            shape: shape.clone(),
+            rht: b.fused_rht_out(),
         })?;
-        Ok(form.zip(output).map(|(form, output)| RecurrentKernels { form, output }))
+        let rht = match b.input_basis.filter(|_| b.uses_rht()) {
+            None => Some(None),
+            Some(basis) => {
+                let rht_qkv_gate = b.rht_qkv_gate();
+                let rht_out = b.rht_out();
+                let fused_in = b.fused_rht_in();
+                let fused_out = b.fused_rht_out();
+                let ext_in = b.needs_external_rht_in();
+                let ext_out = b.needs_external_rht_out();
+                let need_pre_norm = ext_in && !b.plain_input;
+                let need_rht_f32 = ext_in && b.plain_input;
+                let need_rht_act = ext_out || need_pre_norm;
+                let rht_f32 = if need_rht_f32 {
+                    fixed!(
+                        self.spec,
+                        block_fwht_256,
+                        "A=f32",
+                        block_fwht_256::Elements { A: Element::f32() }
+                    )
+                    .map(Some)
+                } else {
+                    Some(None)
+                };
+                let rht_act = if need_rht_act {
+                    fixed!(
+                        self.spec,
+                        block_fwht_256,
+                        format!("A={}", b.activation.name()),
+                        block_fwht_256::Elements { A: b.activation }
+                    )
+                    .map(Some)
+                } else {
+                    Some(None)
+                };
+                let pre_norm = if need_pre_norm {
+                    let hidden = self.hidden;
+                    let feat = fixed!(
+                        self.spec,
+                        readout_features_rows,
+                        format!("D={hidden},NW={},A={}", b.norm.name(), b.activation.name()),
+                        readout_features_rows::Elements {
+                            NW: b.norm,
+                            A: b.activation,
+                        },
+                        statics &[("D", hidden), ("PT", 1), ("NM", hidden)]
+                    );
+                    let widen = fixed!(
+                        self.spec,
+                        widen_rows,
+                        format!("A={}", b.activation.name()),
+                        widen_rows::Elements { A: b.activation }
+                    );
+                    feat.zip(widen).map(Some)
+                } else {
+                    Some(None)
+                };
+                let splice_ab = if b.needs_external_splice_ab() {
+                    let hidden = self.hidden;
+                    let (nw, nm) = if b.plain_input {
+                        (Element::f32(), 0)
+                    } else {
+                        (b.norm, hidden)
+                    };
+                    let unrot_narrow = fixed!(
+                        self.spec,
+                        readout_features_rows,
+                        format!("D={hidden},NW={},A={}", nw.name(), b.activation.name()),
+                        readout_features_rows::Elements {
+                            NW: nw,
+                            A: b.activation,
+                        },
+                        statics &[("D", hidden), ("PT", 1), ("NM", nm)]
+                    );
+                    let ab_project = self.projection(ProjectSegmentsTuning {
+                        weights: [b.alpha, b.beta, b.alpha, b.alpha],
+                        activation: b.activation,
+                        output: b.activation,
+                        callers: vec![ProjectSegmentsCaller {
+                            kinds: [
+                                Some(WeightKind::RecurrentAlpha),
+                                Some(WeightKind::RecurrentBeta),
+                                None,
+                                None,
+                            ],
+                            scopes: shape.scopes.clone(),
+                        }],
+                    })?;
+                    let splice = fixed!(
+                        self.spec,
+                        gated_delta_splice_ab,
+                        format!("A={}", b.activation.name()),
+                        gated_delta_splice_ab::Elements { A: b.activation }
+                    );
+                    match (unrot_narrow, ab_project, splice) {
+                        (Some(unrot_narrow), Some(ab_project), Some(splice)) => {
+                            Some(Some(RecurrentSpliceAbKernels {
+                                unrot_narrow,
+                                ab_project,
+                                splice,
+                            }))
+                        }
+                        _ => None,
+                    }
+                } else {
+                    Some(None)
+                };
+                match (rht_f32, rht_act, pre_norm, splice_ab) {
+                    (Some(rht_f32), Some(rht_act), Some(pre_norm), Some(splice_ab)) => {
+                        Some(Some(RecurrentRhtKernels {
+                            basis,
+                            rht_qkv_gate,
+                            rht_out,
+                            fused_in,
+                            fused_out,
+                            rht_f32,
+                            rht_act,
+                            pre_norm,
+                            splice_ab,
+                        }))
+                    }
+                    _ => None,
+                }
+            }
+        };
+        Ok(match (form, output, rht) {
+            (Some(form), Some(output), Some(rht)) => Some(RecurrentKernels { form, output, rht }),
+            _ => None,
+        })
     }
 
     /// A Gated DeltaNet layer's projection and state entries.
@@ -2462,6 +2749,8 @@ impl<'a> Preparation<'a> {
             activation: b.activation,
             shape: shape.clone(),
             epsilon,
+            pre_normed: b.needs_external_rht_in() && !b.plain_input,
+            rht: b.fused_rht_in(),
         };
         let step = match form {
             StepForm::Step => self
@@ -2517,6 +2806,8 @@ impl<'a> Preparation<'a> {
             activation: b.activation,
             shape: shape.clone(),
             epsilon,
+            pre_normed: false,
+            rht: (0, 0),
         };
         let dp_state = DeltaProductState { state, decay_min };
         let step = match form {
@@ -2618,6 +2909,8 @@ impl<'a> Preparation<'a> {
             tail,
             // The tunings read their scale ports' extents from the plan.
             scales: _,
+            plain_input,
+            input_basis: _,
         } = binding;
         let hidden = self.hidden;
         let expand = match gate {
@@ -2660,18 +2953,89 @@ impl<'a> Preparation<'a> {
                     down,
                     activation,
                     down_kind: WeightKind::DenseDown,
-                    scopes,
+                    scopes: scopes.clone(),
+                    inject_width: 0,
                 })?
                 .map(SublayerOutput::Residual),
             SublayerTail::PostNorm { norm, .. } => self
-                .post_norm(WeightKind::DenseDown, down, activation, norm, scopes)?
+                .post_norm(WeightKind::DenseDown, down, activation, norm, scopes.clone())?
                 .map(SublayerOutput::PostNorm),
             SublayerTail::GatedPostNorm { norm, gate } => self
-                .gated_post_norm(WeightKind::DenseDown, down, activation, norm, gate, scopes)?
+                .gated_post_norm(WeightKind::DenseDown, down, activation, norm, gate, scopes.clone())?
                 .map(SublayerOutput::GatedPostNorm),
         };
-        Ok(match (expand, output) {
-            (Some(expand), Some(output)) => Some(DenseKernels { expand, output }),
+        let rht = match binding.input_basis.filter(|_| binding.uses_rht()) {
+            None => Some(None),
+            Some(basis) => {
+                let rht_up = binding.rht_up();
+                let rht_down = binding.rht_down();
+                let rht_k = fixed!(
+                    self.spec,
+                    block_fwht_256,
+                    format!("A={}", activation.name()),
+                    block_fwht_256::Elements { A: activation }
+                );
+                let pre_norm = if rht_up {
+                    let (nw, nm) = if plain_input {
+                        (Element::f32(), 0)
+                    } else {
+                        (norm, hidden)
+                    };
+                    fixed!(
+                        self.spec,
+                        readout_features_rows,
+                        format!("D={hidden},NW={},A={}", nw.name(), activation.name()),
+                        readout_features_rows::Elements {
+                            NW: nw,
+                            A: activation,
+                        },
+                        statics &[("D", hidden), ("PT", 1), ("NM", nm)]
+                    )
+                    .map(Some)
+                } else {
+                    Some(None)
+                };
+                let gated_up = match (rht_up, gate) {
+                    (true, Some(gate_el)) => {
+                        let seg = self.projection(ProjectSegmentsTuning {
+                            weights: [gate_el, up, gate_el, gate_el],
+                            activation,
+                            output: activation,
+                            callers: vec![ProjectSegmentsCaller {
+                                kinds: [
+                                    Some(WeightKind::DenseGate),
+                                    Some(WeightKind::DenseUp),
+                                    None,
+                                    None,
+                                ],
+                                scopes,
+                            }],
+                        })?;
+                        let glu = fixed!(
+                            self.spec,
+                            glu_rows,
+                            format!("A={}", activation.name()),
+                            glu_rows::Elements { A: activation }
+                        );
+                        seg.zip(glu).map(Some)
+                    }
+                    _ => Some(None),
+                };
+                match (rht_k, pre_norm, gated_up) {
+                    (Some(rht), Some(pre_norm), Some(gated_up)) => Some(Some(DenseRhtKernels {
+                        basis,
+                        rht_up,
+                        rht_down,
+                        rht,
+                        pre_norm,
+                        gated_up,
+                    })),
+                    _ => None,
+                }
+            }
+        };
+        Ok(match (expand, output, rht) {
+            (Some(expand), Some(output), Some(rht)) => Some(DenseKernels { expand, output, rht }),
             _ => None,
         })
     }
@@ -2777,17 +3141,34 @@ impl<'a> Preparation<'a> {
                 )?
                 .map(NGramOutputKernel::Inject),
         };
-        Ok(match (rows, stored, key, value, gate, output) {
-            (Some(rows), Some(stored), Some(key), Some(value), Some(gate), Some(output)) => {
-                Some(NGramKernels {
-                    rows,
-                    stored,
-                    key,
-                    value,
-                    gate,
-                    output,
-                })
-            }
+        let rht = match binding.input_basis {
+            Some(_) => fixed!(
+                self.spec,
+                block_fwht_256,
+                format!("A={}", binding.activation.name()),
+                block_fwht_256::Elements { A: binding.activation }
+            )
+            .map(Some),
+            None => Some(None),
+        };
+        Ok(match (rows, stored, rht, key, value, gate, output) {
+            (
+                Some(rows),
+                Some(stored),
+                Some(rht),
+                Some(key),
+                Some(value),
+                Some(gate),
+                Some(output),
+            ) => Some(NGramKernels {
+                rows,
+                stored,
+                rht,
+                key,
+                value,
+                gate,
+                output,
+            }),
             _ => None,
         })
     }
@@ -2937,11 +3318,77 @@ impl<'a> Preparation<'a> {
             if prepared.down.contains_key(&binding) {
                 continue;
             }
-            let kernel = self.projection(StreamMixDownTuning {
-                binding,
-                scopes,
-                epsilon: self.epsilon,
-            })?;
+            let kernel = match binding.fused_rht {
+                Some(rht_mode) => self
+                    .projection(StreamMixDownTuning {
+                        binding,
+                        scopes,
+                        epsilon: self.epsilon,
+                    })?
+                    .map(|kernel| MixDownKernel::Fused { kernel, rht_mode }),
+                None => {
+                    let basis = binding
+                        .input_basis
+                        .expect("unfused stream_mix_down requires an input basis");
+                    let rms = fixed!(
+                        self.spec,
+                        stream_group_rms,
+                        format!("NW={},A={}", binding.norm.name(), binding.activation.name()),
+                        stream_group_rms::Elements {
+                            NW: binding.norm,
+                            A: binding.activation,
+                        }
+                    );
+                    let rht = fixed!(
+                        self.spec,
+                        block_fwht_256,
+                        format!("A={}", binding.activation.name()),
+                        block_fwht_256::Elements { A: binding.activation }
+                    );
+                    let down = self.projection(ProjectRowsTuning::single(
+                        binding.down,
+                        binding.activation,
+                        WeightKind::HyperConnectionDown,
+                        1,
+                        Element::f32(),
+                        scopes.clone(),
+                    ))?;
+                    let inject = match binding.inject {
+                        Some(el) => self
+                            .projection(ProjectRowsTuning::single(
+                                el,
+                                binding.activation,
+                                WeightKind::HyperConnectionInject,
+                                1,
+                                Element::f32(),
+                                scopes,
+                            ))?
+                            .map(Some),
+                        None => Some(None),
+                    };
+                    let activate = fixed!(
+                        self.spec,
+                        stream_mix_activate,
+                        format!("A={}", binding.activation.name()),
+                        stream_mix_activate::Elements { A: binding.activation }
+                    );
+                    match (rms, rht, down, inject, activate) {
+                        (Some(rms), Some(rht), Some(down), Some(inject), Some(activate)) => {
+                            Some(MixDownKernel::Rotated {
+                                basis,
+                                down_rht: binding.down_rht(),
+                                inject_rht: binding.inject_rht(),
+                                rms,
+                                rht,
+                                down,
+                                inject,
+                                activate,
+                            })
+                        }
+                        _ => None,
+                    }
+                }
+            };
             if let Some(kernel) = kernel {
                 prepared.down.insert(binding, kernel);
             }
@@ -2951,7 +3398,45 @@ impl<'a> Preparation<'a> {
             if prepared.up.contains_key(&binding) {
                 continue;
             }
-            let kernel = self.projection(StreamMixUpTuning { binding, scopes })?;
+            let kernel = match binding.fused_rht {
+                Some(rht_mode) => self
+                    .projection(StreamMixUpTuning { binding, scopes })?
+                    .map(|kernel| MixUpKernel::Fused { kernel, rht_mode }),
+                None => {
+                    let basis = binding
+                        .input_basis
+                        .expect("unfused stream_mix_up requires an input basis");
+                    let rht = fixed!(
+                        self.spec,
+                        block_fwht_256,
+                        format!("A={}", binding.activation.name()),
+                        block_fwht_256::Elements { A: binding.activation }
+                    );
+                    let up = self.projection(ProjectRowsTuning::single(
+                        binding.up,
+                        binding.activation,
+                        WeightKind::HyperConnectionUp,
+                        1,
+                        Element::f32(),
+                        scopes,
+                    ))?;
+                    let collapse = fixed!(
+                        self.spec,
+                        stream_mix_up_collapse,
+                        format!("NW={}", binding.norm.name()),
+                        stream_mix_up_collapse::Elements { NW: binding.norm }
+                    );
+                    match (rht, up, collapse) {
+                        (Some(rht), Some(up), Some(collapse)) => Some(MixUpKernel::Rotated {
+                            basis,
+                            rht,
+                            up,
+                            collapse,
+                        }),
+                        _ => None,
+                    }
+                }
+            };
             if let Some(kernel) = kernel {
                 prepared.up.insert(binding, kernel);
             }
@@ -3976,6 +4461,7 @@ impl<'a> Preparation<'a> {
                     route: route_tuning,
                     shared_gate: activation,
                     shared_up: activation,
+                    shared_rht: 0,
                 },
             );
             select
@@ -4061,7 +4547,7 @@ impl<'a> Preparation<'a> {
                             limit: expansion.limit,
                             scopes: scopes.clone(),
                             epsilon,
-                            pre_normed: false,
+                            pre_normed: binding.plain_input,
                         })?
                         .map(DenseExpansionKernel::Gated),
                     None => self
@@ -4090,6 +4576,7 @@ impl<'a> Preparation<'a> {
                             activation,
                             down_kind: WeightKind::SharedDown,
                             scopes: scopes.clone(),
+                            inject_width: u64::from(shape.shared_gate),
                         })?
                         .map(SublayerOutput::Residual),
                 };
@@ -4121,6 +4608,7 @@ impl<'a> Preparation<'a> {
                     activation,
                     down_kind: WeightKind::LatentUp,
                     scopes: scopes.clone(),
+                    inject_width: 0,
                 })?;
                 Some(project.zip(output))
             }
@@ -4185,7 +4673,7 @@ impl<'a> Preparation<'a> {
             }
             None => None,
         };
-        let rht = if binding.shape.input_basis {
+        let rht = if binding.shape.input_basis || binding.shared_uses_rht() {
             Some(fixed!(
                 self.spec,
                 block_fwht_256,
@@ -4194,6 +4682,107 @@ impl<'a> Preparation<'a> {
             ))
         } else {
             None
+        };
+        let shared_rht = match binding
+            .shared_input_basis
+            .filter(|_| binding.shared_uses_rht())
+        {
+            None => Some(None),
+            Some(basis) => {
+                let rht_up = binding.shared_rht_up();
+                let rht_down = binding.shared_rht_down();
+                let (nw, nm) = if binding.plain_input {
+                    (Element::f32(), 0)
+                } else {
+                    (binding.norm, shape.hidden)
+                };
+                let pre_norm = fixed!(
+                    self.spec,
+                    readout_features_rows,
+                    format!("D={},NW={},A={}", shape.hidden, nw.name(), activation.name()),
+                    readout_features_rows::Elements {
+                        NW: nw,
+                        A: activation,
+                    },
+                    statics &[("D", shape.hidden), ("PT", 1), ("NM", nm)]
+                );
+                let gated_up = match (rht_up, binding.shared) {
+                    (true, Some((Some(gate_el), up_el, _))) => {
+                        let seg = self.projection(ProjectSegmentsTuning {
+                            weights: [gate_el, up_el, gate_el, gate_el],
+                            activation,
+                            output: activation,
+                            callers: vec![ProjectSegmentsCaller {
+                                kinds: [
+                                    Some(WeightKind::SharedGate),
+                                    Some(WeightKind::SharedUp),
+                                    None,
+                                    None,
+                                ],
+                                scopes: scopes.clone(),
+                            }],
+                        })?;
+                        let glu = fixed!(
+                            self.spec,
+                            glu_rows,
+                            format!("A={}", activation.name()),
+                            glu_rows::Elements { A: activation }
+                        );
+                        seg.zip(glu).map(Some)
+                    }
+                    _ => Some(None),
+                };
+                match (pre_norm, gated_up) {
+                    (Some(pre_norm), Some(gated_up)) => Some(Some(SharedRhtKernels {
+                        basis,
+                        rht_up,
+                        rht_down,
+                        pre_norm,
+                        gated_up,
+                    })),
+                    _ => None,
+                }
+            }
+        };
+        let shared_gate = if shape.shared_gate {
+            let (nw, nm) = if binding.plain_input {
+                (Element::f32(), 0)
+            } else {
+                (binding.norm, shape.hidden)
+            };
+            let pre_norm = fixed!(
+                self.spec,
+                readout_features_rows,
+                format!("D={},NW={},A={}", shape.hidden, nw.name(), activation.name()),
+                readout_features_rows::Elements {
+                    NW: nw,
+                    A: activation,
+                },
+                statics &[("D", shape.hidden), ("PT", 1), ("NM", nm)]
+            );
+            let project = self.projection(ProjectRowsTuning::single(
+                Element::f32(),
+                activation,
+                WeightKind::SharedRouter,
+                1,
+                Element::f32(),
+                scopes.clone(),
+            ))?;
+            let si = self
+                .spec
+                .fixed("S=1", &[("S", 1)], scale_inject::native_entry())?;
+            pre_norm
+                .zip(project)
+                .zip(si)
+                .map(|((pre_norm, project), scale_inject)| {
+                    Some(SharedGateKernels {
+                        pre_norm,
+                        project,
+                        scale_inject,
+                    })
+                })
+        } else {
+            Some(None)
         };
         let tail = match binding.tail {
             SublayerTail::Residual => None,
@@ -4244,6 +4833,14 @@ impl<'a> Preparation<'a> {
                     Some(None) => return Ok(None),
                     None => None,
                 };
+                let shared_rht = match shared_rht {
+                    Some(shared_rht) => shared_rht,
+                    None => return Ok(None),
+                };
+                let shared_gate = match shared_gate {
+                    Some(shared_gate) => shared_gate,
+                    None => return Ok(None),
+                };
                 let tail = match tail {
                     Some(Some(tail)) => Some(tail),
                     Some(None) => return Ok(None),
@@ -4260,6 +4857,8 @@ impl<'a> Preparation<'a> {
                     latent_norm,
                     expert_norm,
                     rht,
+                    shared_rht,
+                    shared_gate,
                     tail,
                 })
             }
@@ -4720,6 +5319,8 @@ impl<'a> Preparation<'a> {
                         shape: local_shape,
                         scopes: scopes.clone(),
                         experts: up_experts,
+                        expert_rht: b.expert_rht,
+                        shared_rht: b.shared_rht_up,
                     },
                 )?
                 .map(RoutedDecodeKernels::Expand),
@@ -4728,6 +5329,7 @@ impl<'a> Preparation<'a> {
                     route: route_tuning,
                     shared_gate: b.shared_gate,
                     shared_up: b.shared_up,
+                    shared_rht: b.shared_rht_up,
                 };
                 let route = self.served_projection(DECODE_SERVED, shared_route.clone())?;
                 self.resident_routes.insert(b, shared_route);
@@ -4738,6 +5340,7 @@ impl<'a> Preparation<'a> {
                     shape: local_shape,
                     scopes: scopes.clone(),
                     experts: up_experts,
+                    expert_rht: b.expert_rht,
                 };
                 let choices = self.served_projection(DECODE_SERVED, resident_choices.clone())?;
                 self.resident_choices.insert(b, resident_choices);
@@ -4754,11 +5357,21 @@ impl<'a> Preparation<'a> {
             shape: local_shape,
             scopes: scopes.clone(),
             experts: down_experts,
+            expert_rht: b.expert_rht,
+            shared_rht: b.shared_rht_down,
         };
         let output = self.served_projection(DECODE_SERVED, resident_output.clone())?;
         self.resident_outputs.insert(b, resident_output);
+        // On `DecodeForm::Expand` (CPU), static RHT fuses directly into
+        // `routed_expand`; only custom-seed bases (`input_basis && expert_rht == 0`)
+        // fall back to the grouped path at decode row counts.
+        let grouped_served = if form == DecodeForm::Expand && b.input_basis && b.expert_rht == 0 {
+            1..u64::MAX
+        } else {
+            GROUPED_SERVED
+        };
         let experts = self.served_pass_projection(
-            GROUPED_SERVED,
+            grouped_served.clone(),
             &scopes,
             RoutedExpertsTuning {
                 expert_gate: b.expert_gate,
@@ -4768,10 +5381,11 @@ impl<'a> Preparation<'a> {
                 shape: local_shape,
                 scopes: scopes.clone(),
                 chunk_div: self.tuning.model().load.pass_chunk_div(),
+                input_basis: b.input_basis,
             },
         )?;
         let combine = self.served_projection(
-            GROUPED_SERVED,
+            grouped_served,
             RoutedCombineTuning {
                 shared_gate: b.shared_gate,
                 shared_up: b.shared_up,
@@ -4779,8 +5393,20 @@ impl<'a> Preparation<'a> {
                 activation: b.activation,
                 shape: local_shape,
                 scopes,
+                shared_rht_up: b.shared_rht_up,
+                shared_rht_down: b.shared_rht_down,
             },
         )?;
+        let rht = if b.input_basis {
+            Some(fixed!(
+                self.spec,
+                block_fwht_256,
+                format!("A={}", b.activation.name()),
+                block_fwht_256::Elements { A: b.activation }
+            ))
+        } else {
+            None
+        };
         Ok(match (route, decode, output, group, experts, combine) {
             (
                 Some(route),
@@ -4789,17 +5415,143 @@ impl<'a> Preparation<'a> {
                 Some(group),
                 Some(experts),
                 Some(combine),
-            ) => Some(RoutedKernels {
-                route,
-                decode,
-                output,
-                operand_norm: b.norm,
-                group,
-                experts,
-                combine,
-            }),
+            ) => {
+                let rht = match rht {
+                    Some(Some(rht)) => Some(rht),
+                    Some(None) => return Ok(None),
+                    None => None,
+                };
+                Some(RoutedKernels {
+                    route,
+                    decode,
+                    output,
+                    operand_norm: b.norm,
+                    group,
+                    experts,
+                    combine,
+                    rht,
+                })
+            }
             _ => None,
         })
+    }
+
+    #[inline(never)]
+    fn head_readout(
+        &mut self,
+        head_index: usize,
+        b: crate::HeadBinding,
+        bindings: &str,
+        head_readout_served: &Range<u64>,
+    ) -> Result<
+        (
+            Option<NativeKernel<readout_features_rows::Entry>>,
+            Option<ProjectionKernels>,
+            Option<super::ShortlistReadoutKernels>,
+            Option<Option<NativeKernel<block_fwht_256::Entry>>>,
+        ),
+        CatalogFailure,
+    > {
+        let features = self.readout_features(
+            head_scope(head_index),
+            bindings,
+            b.output_norm,
+            b.activation,
+        )?;
+        let shortlist_columns = b.shortlist.map(|_| crate::shortlist::SHORTLIST_K);
+        let logits = self.with_served_rows(head_readout_served.clone(), |this| {
+            match b.projection {
+                ReadoutHead::Packed { weight, .. } | ReadoutHead::Qualified { weight, .. } => this
+                    .projection(PreparedProjectionTuning {
+                        scope: WeightScope::Target,
+                        kind: WeightKind::Output,
+                        weight,
+                        activation: b.activation,
+                        rows: None,
+                        columns: shortlist_columns,
+                        indexed: shortlist_columns.is_some(),
+                        softcap: 0.0,
+                        rht: b.fused_projection_rht(),
+                        coarse: 0,
+                    })
+                    .map(|kernels| kernels.map(ProjectionKernels::PreparedPacked)),
+            }
+        })?;
+        let qualified = if shortlist_columns.is_none() {
+            self.qualified_readout(
+                WeightScope::Target,
+                head_scope(head_index),
+                b.output_norm,
+                b.activation,
+                self.drafter_vocabulary,
+                true,
+                selected_row_classes(self.selection_limits.map_or(0, |limits| {
+                    limits.max_launch_slots.min(limits.max_launch_rows)
+                })),
+                logits.clone(),
+            )?
+        } else {
+            None
+        };
+        let logits = qualified.or(logits);
+        let shortlist = match b.shortlist {
+            Some(shortlist_plan) => {
+                let (coarse_scope, coarse_kind) = if shortlist_plan.is_in_place() {
+                    (WeightScope::Target, WeightKind::Output)
+                } else {
+                    (head_scope(head_index), WeightKind::DraftOutput)
+                };
+                let coarse = self.with_served_rows(head_readout_served.clone(), |this| {
+                    this.projection(PreparedProjectionTuning {
+                        scope: coarse_scope,
+                        kind: coarse_kind,
+                        weight: shortlist_plan.coarse_element(),
+                        activation: b.activation,
+                        rows: None,
+                        columns: None,
+                        indexed: false,
+                        softcap: 0.0,
+                        rht: b.fused_projection_rht(),
+                        coarse: shortlist_plan.coarse_mode(),
+                    })
+                })?;
+                let selection = fixed!(self.spec, draft_top_k, "head shortlist");
+                let rows = fixed!(self.spec, shortlist_token_rows, "head shortlist");
+                let compact_select = fixed!(self.spec, select_compact_rows, "head shortlist");
+                let placement = fixed!(self.spec, place_logits_rows, "head shortlist");
+                match (coarse, selection, rows, compact_select, placement) {
+                    (
+                        Some(coarse),
+                        Some(selection),
+                        Some(rows),
+                        Some(compact_select),
+                        Some(placement),
+                    ) => Some(super::ShortlistReadoutKernels {
+                        coarse,
+                        selection,
+                        rows,
+                        compact_select,
+                        placement,
+                    }),
+                    _ => None,
+                }
+            }
+            None => None,
+        };
+        let projection_rht = match b
+            .projection_input_basis
+            .filter(|_| b.needs_external_projection_rht())
+        {
+            Some(_) => fixed!(
+                self.spec,
+                block_fwht_256,
+                format!("A={}", b.activation.name()),
+                block_fwht_256::Elements { A: b.activation }
+            )
+            .map(Some),
+            None => Some(None),
+        };
+        Ok((features, logits, shortlist, projection_rht))
     }
 
     fn head(&mut self, head_plan: &HeadProgramPlan) -> Result<(), CatalogFailure> {
@@ -4933,84 +5685,8 @@ impl<'a> Preparation<'a> {
                 }
                 self.tuning.set_invocations(calls, false);
             }
-            let features = self.readout_features(
-                head_scope(head_index),
-                &bindings,
-                b.output_norm,
-                b.activation,
-            )?;
-            let shortlist_columns = b.shortlist.map(|_| crate::shortlist::SHORTLIST_K);
-            let logits = self.with_served_rows(head_readout_served.clone(), |this| {
-                match b.projection {
-                    ReadoutHead::Packed { weight, .. } | ReadoutHead::Qualified { weight, .. } => {
-                        this.projection(PreparedProjectionTuning {
-                            scope: WeightScope::Target,
-                            kind: WeightKind::Output,
-                            weight,
-                            activation: b.activation,
-                            rows: None,
-                            columns: shortlist_columns,
-                            indexed: shortlist_columns.is_some(),
-                            softcap: 0.0,
-                        })
-                        .map(|kernels| kernels.map(ProjectionKernels::PreparedPacked))
-                    }
-                }
-            })?;
-            let qualified = if shortlist_columns.is_none() {
-                self.qualified_readout(
-                    WeightScope::Target,
-                    head_scope(head_index),
-                    b.output_norm,
-                    b.activation,
-                    self.drafter_vocabulary,
-                    true,
-                    selected_row_classes(self.selection_limits.map_or(0, |limits| {
-                        limits.max_launch_slots.min(limits.max_launch_rows)
-                    })),
-                    logits.clone(),
-                )?
-            } else {
-                None
-            };
-            let logits = qualified.or(logits);
-            let shortlist = match b.shortlist {
-                Some(coarse_weight) => {
-                    let coarse = self.with_served_rows(head_readout_served.clone(), |this| {
-                        this.projection(PreparedProjectionTuning {
-                            scope: head_scope(head_index),
-                            kind: WeightKind::DraftOutput,
-                            weight: coarse_weight,
-                            activation: b.activation,
-                            rows: None,
-                            columns: None,
-                            indexed: false,
-                            softcap: 0.0,
-                        })
-                    })?;
-                    let selection = fixed!(self.spec, draft_top_k, "head shortlist");
-                    let rows = fixed!(self.spec, shortlist_token_rows, "head shortlist");
-                    let compact_select = fixed!(self.spec, select_compact_rows, "head shortlist");
-                    let placement = fixed!(self.spec, place_logits_rows, "head shortlist");
-                    match (coarse, selection, rows, compact_select, placement) {
-                        (
-                            Some(coarse),
-                            Some(selection),
-                            Some(rows),
-                            Some(compact_select),
-                            Some(placement),
-                        ) => Some(super::ShortlistReadoutKernels {
-                            coarse,
-                            selection,
-                            rows,
-                            compact_select,
-                            placement,
-                        }),
-                        _ => None,
-                    }
-                }
-                None => None,
-            };
+            let (features, logits, shortlist, projection_rht) =
+                self.head_readout(head_index, b, &bindings, &head_readout_served)?;
             let head = self.head_kernels();
             if let (
                 Some(input),
@@ -5018,6 +5694,7 @@ impl<'a> Preparation<'a> {
                 Some(priming_project),
                 Some(feed_forward),
                 Some(features),
+                Some(projection_rht),
                 Some(logits),
             ) = (
                 input,
@@ -5025,10 +5702,14 @@ impl<'a> Preparation<'a> {
                 priming_project,
                 feed_forward,
                 features,
+                projection_rht,
                 logits,
             ) {
                 if let Some(shortlist) = shortlist {
                     head.shortlist.insert(b, shortlist);
+                }
+                if let Some(rht) = projection_rht {
+                    head.projection_rht.insert(b, rht);
                 }
                 if let Some(streams) = stream_kernels {
                     head.streams.insert(b, streams);
@@ -5143,6 +5824,8 @@ impl<'a> Preparation<'a> {
                     columns: compact_columns,
                     indexed: head.clustered.is_some(),
                     softcap: 0.0,
+                    rht: 0,
+                    coarse: 0,
                 })?
                 .map(ProjectionKernels::PreparedPacked),
         };
@@ -5177,6 +5860,8 @@ impl<'a> Preparation<'a> {
                     columns: None,
                     indexed: false,
                     softcap: 0.0,
+                    rht: 0,
+                    coarse: 0,
                 })?;
                 let selection = fixed!(self.spec, draft_top_k, "");
                 let rows = fixed!(self.spec, cluster_token_rows, "");
@@ -5382,8 +6067,28 @@ impl<'a> Preparation<'a> {
             )?,
             None => None,
         };
+        let fused_projection_rht = draft_plan
+            .projection_input_basis()
+            .and_then(|b| b.static_rht_mode())
+            .unwrap_or(0);
+        let needs_external_projection_rht =
+            draft_plan.projection_input_basis().is_some() && fused_projection_rht == 0;
+        let projection_rht = match draft_plan
+            .projection_input_basis()
+            .filter(|_| needs_external_projection_rht)
+        {
+            Some(_) => fixed!(
+                self.spec,
+                block_fwht_256,
+                format!("A={}", draft_plan.activation().name()),
+                block_fwht_256::Elements {
+                    A: draft_plan.activation()
+                }
+            ),
+            None => None,
+        };
         let (head, shortlist_features, shortlist) = match draft_plan.shortlist() {
-            Some(coarse_weight) => {
+            Some(shortlist_plan) => {
                 let shortlist_features = self.readout_features(
                     WeightScope::Draft,
                     &format!(
@@ -5407,20 +6112,29 @@ impl<'a> Preparation<'a> {
                                 columns: Some(crate::shortlist::SHORTLIST_K),
                                 indexed: true,
                                 softcap: 0.0,
+                                rht: fused_projection_rht,
+                                coarse: 0,
                             })
                             .map(|kernels| kernels.map(ProjectionKernels::PreparedPacked)),
                     }
                 })?;
+                let (coarse_scope, coarse_kind) = if shortlist_plan.is_in_place() {
+                    (draft_plan.projection_scope(), WeightKind::Output)
+                } else {
+                    (WeightScope::Draft, WeightKind::DraftOutput)
+                };
                 let coarse = self.with_served_rows(readout_served.clone(), |this| {
                     this.projection(PreparedProjectionTuning {
-                        scope: WeightScope::Draft,
-                        kind: WeightKind::DraftOutput,
-                        weight: coarse_weight,
+                        scope: coarse_scope,
+                        kind: coarse_kind,
+                        weight: shortlist_plan.coarse_element(),
                         activation: draft_plan.activation(),
                         rows: Some(this.drafter_vocabulary),
                         columns: None,
                         indexed: false,
                         softcap: 0.0,
+                        rht: fused_projection_rht,
+                        coarse: shortlist_plan.coarse_mode(),
                     })
                 })?;
                 let selection = fixed!(self.spec, draft_top_k, "draft shortlist");
@@ -5445,6 +6159,38 @@ impl<'a> Preparation<'a> {
                 };
                 (head, shortlist_features, shortlist)
             }
+            None if needs_external_projection_rht => {
+                let shortlist_features = self.readout_features(
+                    WeightScope::Draft,
+                    &format!(
+                        "draft rht readout NW={} A={}",
+                        draft_plan.output_norm().name(),
+                        draft_plan.activation().name()
+                    ),
+                    draft_plan.output_norm(),
+                    draft_plan.activation(),
+                )?;
+                let head = self.with_served_rows(readout_served.clone(), |this| {
+                    match draft_plan.projection() {
+                        ReadoutHead::Packed { weight, .. }
+                        | ReadoutHead::Qualified { weight, .. } => this
+                            .projection(PreparedProjectionTuning {
+                                scope: draft_plan.projection_scope(),
+                                kind: WeightKind::Output,
+                                weight,
+                                activation: draft_plan.activation(),
+                                rows: Some(this.drafter_vocabulary),
+                                columns: Some(this.drafter_vocabulary),
+                                indexed: false,
+                                softcap: 0.0,
+                                rht: 0,
+                                coarse: 0,
+                            })
+                            .map(|kernels| kernels.map(ProjectionKernels::PreparedPacked)),
+                    }
+                })?;
+                (head, shortlist_features, None)
+            }
             None => {
                 let head = self.with_served_rows(readout_served.clone(), |this| {
                     match draft_plan.projection() {
@@ -5458,6 +6204,7 @@ impl<'a> Preparation<'a> {
                                 activation: draft_plan.activation(),
                                 epsilon: this.epsilon,
                                 rows: Some(this.drafter_vocabulary),
+                                rht: fused_projection_rht,
                             })
                             .map(|kernels| kernels.map(ProjectionKernels::RawPacked)),
                     }
@@ -5526,6 +6273,7 @@ impl<'a> Preparation<'a> {
                         activation,
                         down_kind: markov.projection_kind,
                         scopes: vec![WeightScope::Draft],
+                        inject_width: 0,
                     })
                 })?;
                 match (embedding, projection) {
@@ -5543,6 +6291,7 @@ impl<'a> Preparation<'a> {
         draft.entry_norm = entry_norm;
         draft.head = head;
         draft.shortlist_features = shortlist_features;
+        draft.projection_rht = projection_rht;
         draft.shortlist = shortlist;
         draft.shape = shape;
         draft.sample = sample;
@@ -5677,7 +6426,7 @@ impl<'a> Preparation<'a> {
             }
             let mut expand_groups: Vec<((Element, Element), u64, Vec<WeightScope>)> = Vec::new();
             for (index, layer) in convolutions.layers.iter().enumerate() {
-                if layer.gate.element == layer.up.element {
+                if layer.uses_fused_expand(convolutions.input_basis) {
                     let key = (layer.gate.element, layer.up.element);
                     let features = match plan.blocks().get(index).map(|l| l.feed_forward) {
                         Some(FeedForwardProgramSlot::Dense(dense)) => dense.features,
@@ -5728,11 +6477,22 @@ impl<'a> Preparation<'a> {
                 bindings,
                 draft_gated_rows::Elements { A: activation }
             );
+            let rht = match convolutions.input_basis {
+                None => Some(None),
+                Some(_) => fixed!(
+                    self.spec,
+                    block_fwht_256,
+                    format!("A={}", activation.name()),
+                    block_fwht_256::Elements { A: activation }
+                )
+                .map(Some),
+            };
             self.draft_kernels().convolved = match (
                 convolve_input,
                 convolve_input_f32,
                 convolve_residual,
                 gated,
+                rht,
                 all_residual_norms,
                 all_expands,
             ) {
@@ -5741,6 +6501,7 @@ impl<'a> Preparation<'a> {
                     Some(convolve_input_f32),
                     Some(convolve_residual),
                     Some(gated),
+                    Some(rht),
                     true,
                     true,
                 ) => Some(ConvolvedKernels {
@@ -5750,6 +6511,7 @@ impl<'a> Preparation<'a> {
                     convolve_residual_norm,
                     expand,
                     gated,
+                    rht,
                 }),
                 _ => None,
             };
@@ -5772,12 +6534,23 @@ impl<'a> Preparation<'a> {
                     A: activation,
                 }),
             )?;
-            self.draft_kernels().selector = match (top_k, chain, successor) {
-                (Some(top_k), Some(chain), Some(successor)) => {
+            let rht = match selector.input_basis {
+                None => Some(None),
+                Some(_) => fixed!(
+                    self.spec,
+                    block_fwht_256,
+                    format!("A={}", activation.name()),
+                    block_fwht_256::Elements { A: activation }
+                )
+                .map(Some),
+            };
+            self.draft_kernels().selector = match (top_k, chain, successor, rht) {
+                (Some(top_k), Some(chain), Some(successor), Some(rht)) => {
                     Some(SelectorKernels {
                         top_k,
                         successor,
                         chain,
+                        rht,
                     })
                 }
                 _ => None,

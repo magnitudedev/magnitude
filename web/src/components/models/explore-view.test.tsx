@@ -608,8 +608,8 @@ describe("Explore cold-cache Picks priority gating", () => {
   const unsettledRecommendations: RecommendationsView = {
     ready: true,
     benchmark: {
-      title: "Benchmarking your hardware",
-      subtitle: "Ranking models for your machine · 3 / 24",
+      title: "Ranking models for your machine",
+      subtitle: "3 of 24 models assessed",
       percent: 13,
       fraction: 3 / 24,
       failed: false,
@@ -634,9 +634,49 @@ describe("Explore cold-cache Picks priority gating", () => {
     expect(searchCalls).toEqual([])
     expect(checkCalls).toEqual([])
     expect(inspectCalls).toEqual([])
+    expect(html).toContain("Ranking models for your machine")
+    expect(html).toContain("3 of 24 models assessed")
+    expect(html).toContain("13%")
     expect(html).toContain("Popular on Hugging Face")
-    expect(html).toContain("Loading…")
+    expect(html).toContain("Waiting for picks…")
     expect(html).toMatch(/<button[^>]*disabled=""[^>]*data-testid="explore-sort"/)
+  })
+
+  it("renders benchmark progress overlay over Picks and hides 0% while warming up", () => {
+    const { renderExplore } = makeExploreHarness()
+    const warming = renderExplore("", {
+      ready: true,
+      benchmark: {
+        title: "Benchmarking your hardware",
+        subtitle: "Testing baseline compute",
+        percent: 0,
+        fraction: 0,
+        failed: false,
+      },
+      offered: [],
+      roomShortfall: null,
+      families: [],
+    })
+    expect(warming).toContain("Benchmarking your hardware")
+    expect(warming).toContain("Testing baseline compute")
+    expect(warming).not.toContain(">0%<")
+    expect(warming).toContain("Waiting for hardware benchmark…")
+
+    const measuring = renderExplore("", {
+      ready: true,
+      benchmark: {
+        title: "Benchmarking your hardware",
+        subtitle: "Testing token generation speed",
+        percent: 42,
+        fraction: 0.42,
+        failed: false,
+      },
+      offered: [],
+      roomShortfall: null,
+      families: [],
+    })
+    expect(measuring).toContain("42%")
+    expect(measuring).toContain("Testing token generation speed")
   })
 
   it("still runs explicit foreground Search immediately while Magnitude Picks are settling", () => {
@@ -657,5 +697,21 @@ describe("Explore cold-cache Picks priority gating", () => {
     expect([...new Set(inspectCalls.map(call => call.reference))]).toEqual(["unsloth/gemma-4-12B-GGUF@deadbeef"])
     expect(html).toContain("Popular on Hugging Face")
     expect(html).toContain("Gemma 4 12B")
+  })
+
+  it("shows roomShortfall disk note below Idle Magnitude Picks once settled", () => {
+    const { renderExplore } = makeExploreHarness()
+    const html = renderExplore("", {
+      ...settledRecommendations,
+      roomShortfall: {
+        base: "qwen4-35b-a3b" as never,
+        name: "Qwen4 35B-A3B",
+        rung: "qwen4-35b-a3b:gguf:eq1" as never,
+        missingBytes: 3_600_000_000,
+      },
+    })
+
+    expect(html).toContain("Qwen4 35B-A3B would be the top pick here")
+    expect(html).toContain("more free disk space")
   })
 })

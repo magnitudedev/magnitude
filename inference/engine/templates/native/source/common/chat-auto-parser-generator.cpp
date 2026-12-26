@@ -205,14 +205,19 @@ common_peg_arena autoparser::build_parser(const generation_params &         inpu
 
         const std::string reasoning_start = trim_whitespace(reasoning.start);
         const std::string reasoning_end   = trim_whitespace(reasoning.end);
+        const bool reasoning_disabled = inputs.enable_thinking.has_value() && !*inputs.enable_thinking;
         const bool reasoning_closed_in_prefix =
-            inputs.enable_thinking.has_value() && !*inputs.enable_thinking &&
+            reasoning_disabled && !inputs.has_continuation() &&
             reasoning.mode != reasoning_mode::NONE &&
-            !reasoning_start.empty() && !reasoning_end.empty() &&
+            !reasoning_end.empty() &&
             [&]() {
-                const auto pos = generation_prompt.rfind(reasoning_start);
-                return pos != std::string::npos &&
-                       generation_prompt.find(reasoning_end, pos + reasoning_start.size()) != std::string::npos;
+                if (!reasoning_start.empty()) {
+                    const auto pos = generation_prompt.rfind(reasoning_start);
+                    if (pos != std::string::npos) {
+                        return generation_prompt.find(reasoning_end, pos + reasoning_start.size()) != std::string::npos;
+                    }
+                }
+                return generation_prompt.find(reasoning_end) != std::string::npos;
             }();
 
         ctx.extracting_reasoning = extract_reasoning && reasoning.mode != reasoning_mode::NONE && !reasoning_closed_in_prefix;
@@ -281,11 +286,16 @@ common_peg_arena autoparser::build_parser(const generation_params &         inpu
             parser = content.build_parser(ctx);
         }
         const std::string prefix_delimiter = reasoning_closed_in_prefix ? std::string() : reasoning_start;
+        auto prefix = p.prefix(generation_prompt, prefix_delimiter);
+        if (reasoning_disabled && !inputs.has_continuation() && extract_reasoning &&
+            !ctx.reasoning_opened && reasoning.mode != reasoning_mode::NONE && !reasoning_end.empty()) {
+            prefix = prefix + p.stray_reasoning_close(reasoning_end);
+        }
         // Tool turns join directly with `+`: inserting `space` before a choice between
         // reasoning and `unthought-content` would let whitespace-prefixed openers read two ways.
         return (pure_content || is_tool_turn)
-            ? p.prefix(generation_prompt, prefix_delimiter) + parser
-            : p.prefix(generation_prompt, prefix_delimiter) << parser;
+            ? prefix + parser
+            : prefix << parser;
     });
 }
 

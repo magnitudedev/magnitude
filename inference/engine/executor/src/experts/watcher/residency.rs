@@ -1128,6 +1128,13 @@ impl Residency {
     pub(super) fn refill_tier(&mut self) -> bool {
         let steps = &self.shared.steps;
         let directory = &mut self.core.directory;
+        // While a `Placer::Bank` prompt group operates under a compact partial
+        // lease, keep resident `Host::Kept` hits intact so reserve refills
+        // never evict later layers' hits and force unnecessary mid-group lease
+        // extensions; still retire any already-past graces.
+        if self.core.extents.placer == crate::planning::Placer::Bank && self.scratch.has_compact_lease() {
+            return directory.retire_graces(self.prefetch.reached(), steps);
+        }
         if !directory.refill_short() {
             return false;
         }

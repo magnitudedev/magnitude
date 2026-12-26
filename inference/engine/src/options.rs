@@ -1374,6 +1374,7 @@ pub(crate) mod tests {
                     softcap: None,
                     unpadded_vocabulary: None,
                 },
+                input_basis: None,
             },
             head,
             vision: None,
@@ -1624,6 +1625,7 @@ pub(crate) mod tests {
                 block_size: 4,
                 mask: DraftMask::Token(TokenId(7)),
                 layout: BlockLayout::MaskSlots,
+                input_basis: None,
             }),
             ..definition(true)
         }

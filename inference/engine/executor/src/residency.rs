@@ -2565,7 +2565,9 @@ fn slice_scale_bytes(
         return Ok(values.repeat(extent));
     }
     let start = match *slice {
-        crate::mesh::AxisSlice::Leading { start, len } if scale.extent == len => {
+        crate::mesh::AxisSlice::Leading { start, len }
+            if !scale.folded_per_expert && scale.extent == len =>
+        {
             usize::try_from(start)
                 .map_err(|_| invalid("scale slice start exceeds the host address range"))?
         }
@@ -2590,10 +2592,102 @@ fn slice_scale_bytes(
     Ok(values[byte_start..byte_end].to_vec())
 }
 
+/// Fuse optional per-matrix F32 scales (`tensor_scales`: `extent` F32s, or
+/// `None` for 1.0) with stored F16 per-row scales (`row_values`: `[stored_m, stored_rows]`
+/// or `[stored_rows]`) into resident F32 bytes `[extent, rows]`, applying
+/// `AxisSlice::Leading`, `scale.row_offset`, and `AxisSlice::Rows`/`MultiRows`.
+fn fuse_row_scale_bytes(
+    tensor_scales: Option<&[u8]>,
+    row_values: &[u8],
+    scale: &crate::WeightScalePlan,
+    slice: &crate::mesh::AxisSlice,
+) -> Result<Vec<u8>, WeightImportError> {
+    let extent = usize::try_from(scale.extent)
+        .map_err(|_| invalid("row scale extent exceeds the host address range"))?;
+    let rows = usize::try_from(scale.rows)
+        .map_err(|_| invalid("row scale rows exceeds the host address range"))?;
+    let stored_rows = usize::try_from(scale.stored_rows)
+        .map_err(|_| invalid("row scale stored_rows exceeds the host address range"))?;
+    let row_offset = usize::try_from(scale.row_offset)
+        .map_err(|_| invalid("row scale row_offset exceeds the host address range"))?;
+    let matrix_start = match *slice {
+        crate::mesh::AxisSlice::Leading { start, len }
+            if !scale.folded_per_expert && scale.extent == len =>
+        {
+            usize::try_from(start)
+                .map_err(|_| invalid("row scale matrix start exceeds the host address range"))?
+        }
+        _ => 0,
+    };
+    let row_ranges: Vec<(usize, usize)> = match slice {
+        crate::mesh::AxisSlice::Rows { start, len } => {
+            let s = usize::try_from(*start)
+                .map_err(|_| invalid("row scale slice start overflow"))?;
+            let l = usize::try_from(*len)
+                .map_err(|_| invalid("row scale slice len overflow"))?;
+            vec![(row_offset + s, l)]
+        }
+        crate::mesh::AxisSlice::MultiRows(ranges) => ranges
+            .iter()
+            .map(|&(start, len)| {
+                let s = usize::try_from(start)
+                    .map_err(|_| invalid("row scale multi-row start overflow"))?;
+                let l = usize::try_from(len)
+                    .map_err(|_| invalid("row scale multi-row len overflow"))?;
+                Ok((row_offset + s, l))
+            })
+            .collect::<Result<Vec<_>, WeightImportError>>()?,
+        _ => vec![(row_offset, rows)],
+    };
+    let mut out = Vec::with_capacity(
+        extent
+            .checked_mul(rows)
+            .and_then(|n| n.checked_mul(size_of::<f32>()))
+            .ok_or_else(|| invalid("row scale output size overflow"))?,
+    );
+    for m in 0..extent {
+        let t_scale = match tensor_scales {
+            Some(bytes) => {
+                let off = m * size_of::<f32>();
+                f32::from_le_bytes(bytes[off..off + 4].try_into().expect("four bytes"))
+            }
+            None => 1.0f32,
+        };
+        let src_matrix = matrix_start
+            .checked_add(m)
+            .ok_or_else(|| invalid("row scale matrix index overflow"))?;
+        let matrix_row_base = src_matrix
+            .checked_mul(stored_rows)
+            .ok_or_else(|| invalid("row scale matrix base overflow"))?;
+        for &(r_start, r_len) in &row_ranges {
+            let elem_start = matrix_row_base
+                .checked_add(r_start)
+                .ok_or_else(|| invalid("row scale elem start overflow"))?;
+            let byte_start = elem_start
+                .checked_mul(size_of::<u16>())
+                .ok_or_else(|| invalid("row scale byte start overflow"))?;
+            let byte_end = elem_start
+                .checked_add(r_len)
+                .and_then(|end| end.checked_mul(size_of::<u16>()))
+                .ok_or_else(|| invalid("row scale byte end overflow"))?;
+            if byte_end > row_values.len() {
+                return Err(invalid(format!(
+                    "per-row scale {:?} slice exceeds stored bytes",
+                    scale.row_tensor
+                )));
+            }
+            for pair in row_values[byte_start..byte_end].chunks_exact(2) {
+                let r = seismic::f16_to_f32(u16::from_le_bytes([pair[0], pair[1]]));
+                out.extend_from_slice(&(t_scale * r).to_le_bytes());
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// A weight's resident second-level scale (`WeightPlan::scale`) on `device`:
-/// its stored F32 values, one per matrix (a stored single value repeated per
-/// matrix of a stack), uploaded as they are. A banked expert stack's is its
-/// bank's.
+/// its stored F32 values (and/or F16 per-row values fused in F32), uploaded in
+/// `scale.resident_shape()`. A banked expert stack's is its bank's.
 pub(crate) fn import_scale(
     charges: &seismic::Charges,
     artifact: &GgufArtifact,
@@ -2608,22 +2702,58 @@ pub(crate) fn import_scale_sliced(
     scale: &crate::WeightScalePlan,
     slice: &crate::mesh::AxisSlice,
 ) -> Result<Tensor, WeightImportError> {
-    let descriptor = WeightDescriptor::stored(scale.tensor.as_str(), [scale.stored]);
-    let Stored::Dense { tensor: stored, .. } = Stored::from_gguf(artifact, &descriptor)? else {
-        return Err(invalid(format!(
-            "second-level scale {:?} is not stored dense",
-            scale.tensor
-        )));
+    let tensor_bytes = if let Some(ref tensor_name) = scale.tensor {
+        let descriptor = WeightDescriptor::stored(tensor_name.as_str(), [scale.stored]);
+        let Stored::Dense { tensor: stored, .. } = Stored::from_gguf(artifact, &descriptor)? else {
+            return Err(invalid(format!(
+                "second-level scale {:?} is not stored dense",
+                tensor_name
+            )));
+        };
+        if stored.dtype != DType::F32 || stored.shape != [scale.stored] {
+            return Err(invalid(format!(
+                "second-level scale {:?} differs from the admitted WeightPlan",
+                tensor_name
+            )));
+        }
+        let values = stored.read()?;
+        Some(slice_scale_bytes(&values, scale, slice)?)
+    } else {
+        None
     };
-    if stored.dtype != DType::F32 || stored.shape != [scale.stored] {
-        return Err(invalid(format!(
-            "second-level scale {:?} differs from the admitted WeightPlan",
-            scale.tensor
-        )));
-    }
-    let values = stored.read()?;
-    let bytes = slice_scale_bytes(&values, scale, slice)?;
-    Tensor::from_host(charges, Element::f32(), &[scale.extent], &bytes)
+    let bytes = if let Some(ref row_name) = scale.row_tensor {
+        let stored_shape: Vec<u64> = if scale.stacked {
+            // Leading slice may narrow `scale.extent`; recover full stored stack extent from header.
+            let header = artifact
+                .directory()
+                .tensors
+                .iter()
+                .find(|t| t.name == *row_name)
+                .ok_or_else(|| invalid(format!("per-row scale {row_name:?} absent from artifact")))?;
+            header.shape.clone()
+        } else {
+            vec![scale.stored_rows]
+        };
+        let descriptor = WeightDescriptor::stored(row_name.as_str(), stored_shape.clone());
+        let Stored::Dense { tensor: stored, .. } = Stored::from_gguf(artifact, &descriptor)? else {
+            return Err(invalid(format!(
+                "per-row scale {:?} is not stored dense",
+                row_name
+            )));
+        };
+        if stored.dtype != DType::F16 || stored.shape != stored_shape {
+            return Err(invalid(format!(
+                "per-row scale {:?} differs from the admitted WeightPlan",
+                row_name
+            )));
+        }
+        let row_values = stored.read()?;
+        fuse_row_scale_bytes(tensor_bytes.as_deref(), &row_values, scale, slice)?
+    } else {
+        tensor_bytes.ok_or_else(|| invalid("WeightScalePlan names neither tensor nor row_tensor"))?
+    };
+    let shape = scale.resident_shape();
+    Tensor::from_host(charges, Element::f32(), &shape, &bytes)
         .map_err(|error| WeightImportError::allocating(seismic::Contract::DeviceOnly, &error))
 }
 
@@ -3512,9 +3642,15 @@ mod tests {
                 "different scale",
                 WeightPlan {
                     scale: Some(crate::planning::WeightScalePlan {
-                        tensor: "ngram.scale".into(),
+                        tensor: Some("ngram.scale".into()),
                         stored: 1,
+                        row_tensor: None,
+                        stored_rows: 0,
+                        row_offset: 0,
+                        stacked: false,
+                        folded_per_expert: false,
                         extent: 1,
+                        rows: 1,
                         resident_bytes: 4,
                     }),
                     ..base_plan.clone()
@@ -3685,9 +3821,15 @@ mod tests {
             source_bytes: full_bytes,
             resident_bytes: full_bytes,
             scale: Some(WeightScalePlan {
-                tensor: "blk.0.ffn_up_exps.scale".into(),
+                tensor: Some("blk.0.ffn_up_exps.scale".into()),
                 stored: 4,
+                row_tensor: None,
+                stored_rows: 0,
+                row_offset: 0,
+                stacked: true,
+                folded_per_expert: false,
                 extent: 4,
+                rows: 1,
                 resident_bytes: 4 * size_of::<f32>() as u64,
             }),
             bound: 0,
@@ -3715,14 +3857,15 @@ mod tests {
             .collect();
         assert_eq!(decoded, vec![3.0, 4.0]);
 
-        // `WeightKind::ExpertDown` scale (`expert_scale`) is folded at router
-        // selection before E-split route filtering, so `Leading` slice preserves
-        // full `[global_E]` scale extent and reads `[0..global_E)`.
-        let mut down_plan = full_plan;
+        // Folded scalar `WeightKind::ExpertDown` scale (`folded_per_expert = true`)
+        // is folded at router selection before E-split route filtering, so
+        // `Leading` slice preserves full `[global_E]` scale extent and reads `[0..global_E)`.
+        let mut down_plan = full_plan.clone();
         down_plan.role.kind = WeightKind::ExpertDown;
+        down_plan.scale.as_mut().unwrap().folded_per_expert = true;
         let sliced_down = down_plan
-            .sliced(slice, magnitude_artifacts::gguf::Encoding::F16, None)
-            .expect("Leading slice on ExpertDown");
+            .sliced(slice.clone(), magnitude_artifacts::gguf::Encoding::F16, None)
+            .expect("Leading slice on folded scalar ExpertDown");
         let down_scale = sliced_down.scale.as_ref().expect("ExpertDown scale preserved");
         assert_eq!(down_scale.stored, 4);
         assert_eq!(down_scale.extent, 4);
@@ -3734,6 +3877,26 @@ mod tests {
             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .collect();
         assert_eq!(down_decoded, vec![1.0, 2.0, 3.0, 4.0]);
+
+        // Per-row `WeightKind::ExpertDown` scale (Elastic: `row_tensor.is_some()`,
+        // `folded_per_expert = false`) is applied in the `down` epilogue rather
+        // than folded at router selection, so `Leading` slice narrows its extent.
+        let mut row_down_plan = full_plan;
+        row_down_plan.role.kind = WeightKind::ExpertDown;
+        let row_scale = row_down_plan.scale.as_mut().unwrap();
+        row_scale.row_tensor = Some("blk.0.ffn_down_exps.row_scale".into());
+        row_scale.stored_rows = 64;
+        row_scale.rows = 64;
+        row_scale.folded_per_expert = false;
+        row_scale.resident_bytes = 4 * 64 * size_of::<f32>() as u64;
+        let sliced_row_down = row_down_plan
+            .sliced(slice, magnitude_artifacts::gguf::Encoding::F16, None)
+            .expect("Leading slice on per-row ExpertDown");
+        let sliced_row_scale = sliced_row_down.scale.as_ref().expect("per-row ExpertDown scale preserved");
+        assert_eq!(sliced_row_scale.stored, 4);
+        assert_eq!(sliced_row_scale.extent, 2);
+        assert_eq!(sliced_row_scale.rows, 64);
+        assert_eq!(sliced_row_scale.resident_bytes, 2 * 64 * size_of::<f32>() as u64);
     }
 
     /// `filled_import` maps ledger capacity refusals into typed
@@ -3849,5 +4012,89 @@ mod tests {
         drop(staged);
         drop(resident_tensor);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fuse_row_scale_preserves_subnormal_tscale_and_slices() {
+        // Elastic V2/V3 tscale * 2^-p can easily be ~1e-5 (below FP16 normal
+        // min 6.1e-5); fusing tscale (F32) * f32(row_scale_f16) into resident
+        // F32 must preserve exact F32 precision across full, row-offset
+        // (fused gate/up split), and leading (EP expert shard) slices.
+        let tscales = [1.25e-5_f32, 3.75e-5, 2.5e-4, 7.5e-6];
+        let tscale_bytes: Vec<u8> = tscales.iter().flat_map(|v| v.to_le_bytes()).collect();
+        // 4 experts x 6 stored rows (e.g. gate[0..3] + up[3..6]), exact F16 encodings.
+        let f16_lut: [u16; 6] = [0x3800, 0x3A00, 0x3C00, 0x3D00, 0x3E00, 0x4000]; // 0.5, 0.75, 1.0, 1.25, 1.5, 2.0
+        let mut row_bytes = Vec::new();
+        for e in 0..4usize {
+            for r in 0..6usize {
+                row_bytes.extend_from_slice(&f16_lut[(e + r) % 6].to_le_bytes());
+            }
+        }
+
+        // Case 1: Fused `up` half (rows 3..6 of 6) across all 4 experts.
+        let up_plan = crate::WeightScalePlan {
+            tensor: Some("blk.0.ffn_gate_up_exps.scale".into()),
+            row_tensor: Some("blk.0.ffn_gate_up_exps.row_scale".into()),
+            stacked: true,
+            folded_per_expert: false,
+            stored: 4,
+            extent: 4,
+            rows: 3,
+            stored_rows: 6,
+            row_offset: 3,
+            resident_bytes: 4 * 3 * 4,
+        };
+        let fused = fuse_row_scale_bytes(
+            Some(&tscale_bytes),
+            &row_bytes,
+            &up_plan,
+            &crate::mesh::AxisSlice::Full,
+        )
+        .unwrap();
+        let vals: Vec<f32> = fused
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(vals.len(), 12);
+        for e in 0..4usize {
+            for r in 0..3usize {
+                let want = tscales[e] * seismic::f16_to_f32(f16_lut[(e + 3 + r) % 6]);
+                assert_eq!(vals[e * 3 + r].to_bits(), want.to_bits(), "up half e={e} r={r}");
+            }
+        }
+
+        // Case 2: EP shard Leading { start: 1, len: 2 } over rows 0..3 (`gate` half).
+        let shard_slice = crate::mesh::AxisSlice::Leading { start: 1, len: 2 };
+        let gate_plan = crate::WeightScalePlan {
+            tensor: Some("blk.0.ffn_gate_up_exps.scale".into()),
+            row_tensor: Some("blk.0.ffn_gate_up_exps.row_scale".into()),
+            stacked: true,
+            folded_per_expert: false,
+            stored: 4,
+            extent: 2,
+            rows: 3,
+            stored_rows: 6,
+            row_offset: 0,
+            resident_bytes: 2 * 3 * 4,
+        };
+        let sliced_tscale = slice_scale_bytes(&tscale_bytes, &gate_plan, &shard_slice).unwrap();
+        let fused_shard =
+            fuse_row_scale_bytes(Some(&sliced_tscale), &row_bytes, &gate_plan, &shard_slice).unwrap();
+        let shard_vals: Vec<f32> = fused_shard
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(shard_vals.len(), 6);
+        for local_e in 0..2usize {
+            let global_e = 1 + local_e;
+            for r in 0..3usize {
+                let want = tscales[global_e] * seismic::f16_to_f32(f16_lut[(global_e + r) % 6]);
+                assert_eq!(
+                    shard_vals[local_e * 3 + r].to_bits(),
+                    want.to_bits(),
+                    "shard local_e={local_e} r={r}"
+                );
+            }
+        }
     }
 }

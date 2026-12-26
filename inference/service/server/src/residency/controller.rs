@@ -338,7 +338,11 @@ impl ModelInstances {
             return Ok(hidden_serving_target(target, drafter_choice, context_choice));
         }
         let Some(assessments) = self.assessments.get() else {
-            return Ok(target);
+            let context_choice = self
+                .environment
+                .model_variants
+                .model_context_choice(&target.model_id);
+            return Ok(hidden_serving_target(target, drafter_choice, context_choice));
         };
         let mut changes = assessments.watch();
         let deadline = tokio::time::Instant::now() + ASSESSMENT_WAIT;
@@ -378,7 +382,13 @@ impl ModelInstances {
                     ));
                 }
                 ServedProfile::Refused(refusal) => return Err(refusal),
-                ServedProfile::Unassessed => return Ok(target),
+                ServedProfile::Unassessed => {
+                    return Ok(hidden_serving_target(
+                        target,
+                        drafter_choice,
+                        expected_choice,
+                    ));
+                }
                 ServedProfile::Assessing => {}
             }
             match tokio::time::timeout_at(deadline, changes.next()).await {
@@ -465,7 +475,6 @@ impl ModelInstances {
                 &drafter_choice,
                 context_choice,
                 None,
-                false,
             )
             .await
             .map_err(|error| {
@@ -853,14 +862,43 @@ pub(super) fn served_profile(
                 profile: assessed,
                 shortfall,
                 deficit_bytes,
+                drafter,
+                tight_fit_context,
                 ..
-            } if assessed == profile => Some(ServedProfile::Refused(InventoryError::DoesNotFit(
-                format!(
-                    "{model_id} needs {} more memory than this computer can provide, even for a {} context",
-                    memory_size(*deficit_bytes),
-                    context_size(shortfall.context_length)
-                ),
-            ))),
+            } if assessed == profile => {
+                let has_drafter = matches!(
+                    drafter,
+                    magnitude_service_contracts::models::DrafterVerdict::Bound { .. }
+                );
+                let message = match expected_choice {
+                    ContextChoice::Auto => format!(
+                        "{model_id} needs {} more memory than this computer can provide, even for a {} context",
+                        memory_size(*deficit_bytes),
+                        context_size(shortfall.context_length)
+                    ),
+                    ContextChoice::Fixed { .. } => {
+                        let base = format!(
+                            "{model_id} needs {} more memory than this computer can provide for a {} context",
+                            memory_size(*deficit_bytes),
+                            context_size(shortfall.context_length)
+                        );
+                        match (tight_fit_context, has_drafter) {
+                            (Some(tight), true) => format!(
+                                "{base} (fits at {} or try disabling the drafter)",
+                                context_size(tight.tokens)
+                            ),
+                            (Some(tight), false) => {
+                                format!("{base} (fits at {})", context_size(tight.tokens))
+                            }
+                            (None, true) => format!(
+                                "{base} — try reducing the context length or disabling the drafter"
+                            ),
+                            (None, false) => format!("{base} — try reducing the context length"),
+                        }
+                    }
+                };
+                Some(ServedProfile::Refused(InventoryError::DoesNotFit(message)))
+            }
             ModelAssessment::Unsupported {
                 profile: assessed, reasons, detail,
             } if assessed.as_ref().is_none_or(|assessed| assessed == profile) => Some(ServedProfile::Refused(InventoryError::ModelUnsupported {
@@ -963,7 +1001,18 @@ fn residency_target(
         } else {
             servable_model_bundle_key_for_bundle(&configuration.bundle)
         };
-        let base = serving_configuration_fingerprint(&bundle_key, &configuration.profile);
+        // When context is Auto, exclude the resolved context length from the
+        // compatibility key so live headroom step-downs and background
+        // assessment refinements reuse the ready instance instead of triggering
+        // a spurious Replacement reload. Explicit Fixed context keeps the
+        // exact context length in the key so user context changes still
+        // replace immediately.
+        let pinned_profile = if auto_context {
+            ServingProfile { context_length: 0 }
+        } else {
+            configuration.profile.clone()
+        };
+        let base = serving_configuration_fingerprint(&bundle_key, &pinned_profile);
         let drafter_tag = if auto_drafter { "da" } else { "de" };
         let context_tag = if auto_context { "ca" } else { "ce" };
         format!("{drafter_tag}:{context_tag}:{base}")
@@ -1037,21 +1086,16 @@ struct LivePreviewResolution {
     adapted: bool,
 }
 
-async fn preview_with_optional_streamed(
+async fn preview_streamed_only(
     catalog: &Arc<Devices>,
     resolved: &Arc<ResolvedConfiguration>,
-    force_streamed: bool,
 ) -> Result<LoadPreview, PreviewError> {
-    let preview = preview(catalog, resolved).await?;
-    if force_streamed && preview.form == magnitude_executor::PlanForm::Whole {
-        let catalog = Arc::clone(catalog);
-        let manifest = resolved
-            .manifest
-            .clone()
-            .with_plan_form(magnitude_executor::PlanForm::Streamed);
-        return magnitude_service_utils::blocking::run(move || manifest.preview(&catalog)).await;
-    }
-    Ok(preview)
+    let catalog = Arc::clone(catalog);
+    let manifest = resolved
+        .manifest
+        .clone()
+        .with_plan_form(magnitude_executor::PlanForm::Streamed);
+    magnitude_service_utils::blocking::run(move || manifest.preview(&catalog)).await
 }
 
 /// Search `live_fallback_configurations(initial_configuration, drafter_choice, context_choice)`
@@ -1103,7 +1147,7 @@ async fn first_live_fallback(
 }
 
 /// Single-owner live preview resolver shared by `preview_load`, cold-load pre-flight,
-/// measured auto-drafter refresh, and mid-load `InsufficientMemory` recovery (#620).
+/// and measured auto-drafter refresh (#620).
 async fn resolve_live_preview(
     environment: &ResidencyEnvironment,
     initial_configuration: &ModelServingConfiguration,
@@ -1111,15 +1155,10 @@ async fn resolve_live_preview(
     drafter_choice: &DrafterChoice,
     context_choice: ContextChoice,
     last_release: Option<tokio::time::Instant>,
-    force_streamed_initial: bool,
 ) -> Result<LivePreviewResolution, PreviewError> {
     let first_attempt = preview_with_settle(last_release, || {
         seismic::reset_host_sample_history();
-        preview_with_optional_streamed(
-            &environment.catalog,
-            &initial_resolved.configuration,
-            force_streamed_initial,
-        )
+        preview(&environment.catalog, &initial_resolved.configuration)
     })
     .await;
     let first_error = match first_attempt {
@@ -1128,7 +1167,7 @@ async fn resolve_live_preview(
                 configuration: initial_configuration.clone(),
                 resolved: initial_resolved,
                 preview,
-                adapted: force_streamed_initial,
+                adapted: false,
             });
         }
         Err(error @ PreviewError::InsufficientMemory { .. }) => error,
@@ -1635,6 +1674,7 @@ async fn release_worker_process(
 }
 
 struct RefreshedAutoTarget {
+    root_configuration: ModelServingConfiguration,
     target: ResolvedResidencyTarget,
     resolved: Arc<HeldConfiguration>,
     preview: LoadPreview,
@@ -1652,7 +1692,6 @@ impl EngineResidency {
         initial_resolved: Arc<HeldConfiguration>,
         drafter_choice: &DrafterChoice,
         context_choice: ContextChoice,
-        force_streamed_initial: bool,
     ) -> Result<LivePreviewResolution, PreviewError> {
         let last_release = *self.last_release.lock().expect("last release");
         resolve_live_preview(
@@ -1662,7 +1701,6 @@ impl EngineResidency {
             drafter_choice,
             context_choice,
             last_release,
-            force_streamed_initial,
         )
         .await
     }
@@ -1689,6 +1727,7 @@ impl EngineResidency {
         self.progress(&load_instance, ModelLoadStage::Preparing, Some(&plan));
         let preparation = self.preparations.load(preparation_key, plan.device.clone());
         let driver = self.clone();
+        let runtime = tokio::runtime::Handle::current();
         magnitude_service_utils::blocking::run(move || {
             let progression = RefCell::new(LoadProgression::default());
             let notifier = driver.client.notifier();
@@ -1735,7 +1774,19 @@ impl EngineResidency {
                         .connect(manifest.clone(), unprepared, &report)
                         .map_err(|(_, error)| error)
                 },
-                || spawn().map(SpawnedWorker::into_process),
+                || {
+                    let quiet = runtime.block_on(driver.environment.device.quiet_for_tuning());
+                    let process = spawn()?.into_process();
+                    let retire = process.retire;
+                    Ok(magnitude_engine::worker::WorkerProcess {
+                        transport: process.transport,
+                        retire: move |report| {
+                            let outcome = retire(report);
+                            drop(quiet);
+                            outcome
+                        },
+                    })
+                },
                 |progress: LoadProgress| {
                     preparation.borrow_mut().report(progress.clone());
                     report(progress);
@@ -1827,7 +1878,9 @@ impl EngineResidency {
     fn refresh_auto_target_if_measured<'a>(
         &'a self,
         model_id: &'a ModelId,
+        root_configuration: &'a ModelServingConfiguration,
         current_configuration: &'a ModelServingConfiguration,
+        initial_live_shed_drafter: bool,
     ) -> BoxFuture<'a, RefreshAutoResult> {
         Box::pin(async move {
         let (Some(assessor), Some(settler)) =
@@ -1894,8 +1947,14 @@ impl EngineResidency {
             return Ok(None);
         };
 
-        if servable_model_bundle_key_for_bundle(&fresh_config.bundle)
-            == servable_model_bundle_key_for_bundle(&current_configuration.bundle)
+        let fresh_key = servable_model_bundle_key_for_bundle(&fresh_config.bundle);
+        if fresh_key == servable_model_bundle_key_for_bundle(&root_configuration.bundle)
+            || fresh_key == servable_model_bundle_key_for_bundle(&current_configuration.bundle)
+            || (initial_live_shed_drafter
+                && matches!(
+                    fresh_config.bundle,
+                    ServableModelBundle::SpeculativeDecoding { .. }
+                ))
         {
             if caches_populated {
                 assessor.release_caches();
@@ -1958,7 +2017,6 @@ impl EngineResidency {
                 fresh_resolved,
                 &DrafterChoice::Auto,
                 context_choice,
-                false,
             )
             .await
         {
@@ -1988,6 +2046,7 @@ impl EngineResidency {
             stable_auto_key: static_updated_target.stable_auto_key,
         };
         Ok(Some(Box::new(RefreshedAutoTarget {
+            root_configuration: updated_config,
             target: updated_target,
             resolved: live.resolved,
             preview: live.preview,
@@ -2030,7 +2089,6 @@ impl EngineResidency {
                         Arc::clone(&resolved),
                         &drafter_choice,
                         context_choice,
-                        false,
                     )
                 },
                 || {
@@ -2098,6 +2156,15 @@ impl EngineResidency {
                                 },
                             );
                         }
+                        let initial_live_shed_drafter = initial_live.adapted
+                            && matches!(
+                                ladder_root.bundle,
+                                ServableModelBundle::SpeculativeDecoding { .. }
+                            )
+                            && matches!(
+                                initial_live.configuration.bundle,
+                                ServableModelBundle::Standalone { .. }
+                            );
                         let (
                             mut effective_configuration,
                             mut effective_resolved,
@@ -2106,12 +2173,15 @@ impl EngineResidency {
                             match driver
                                 .refresh_auto_target_if_measured(
                                     &model_id,
+                                    &ladder_root,
                                     &initial_live.configuration,
+                                    initial_live_shed_drafter,
                                 )
                                 .await
                             {
                                 Ok(Some(refreshed)) => {
                                     let RefreshedAutoTarget {
+                                        root_configuration: refreshed_root,
                                         target: updated_target,
                                         resolved: fresh_resolved,
                                         preview: fresh_preview,
@@ -2121,7 +2191,7 @@ impl EngineResidency {
                                         "refreshed automatic drafter target after standing measurements settled"
                                     );
                                     active_stable_auto_key = updated_target.stable_auto_key.clone();
-                                    ladder_root = updated_target.configuration.clone();
+                                    ladder_root = refreshed_root;
                                     driver.client.notifier().send(
                                         ResidencyNotification::LoadConfigurationUpdated {
                                             instance_id: load_instance.clone(),
@@ -2185,45 +2255,60 @@ impl EngineResidency {
                                     failed_worker,
                                     retry_sequence,
                                 )) => {
-                                    // Drop the failed worker handle before sampling live memory so
-                                    // the OS finishes reclaiming its pages.
-                                    drop(failed_worker);
+                                    // Prove the failed worker has exited and released its GPU/RAM
+                                    // allocations before sampling live memory or spawning a retry
+                                    // worker; dropping the local Arc alone is insufficient because
+                                    // `LoadingResidency` also retains a handle until completion.
+                                    if let Some(worker) = failed_worker {
+                                        let _ = magnitude_service_utils::blocking::run(move || {
+                                            worker.retire_failed()
+                                        })
+                                        .await;
+                                    }
                                     let was_whole = effective_preview.form
                                         == magnitude_executor::PlanForm::Whole;
-                                    let next_target = if was_whole {
-                                        resolve_live_preview(
-                                            &driver.environment,
-                                            &effective_configuration,
-                                            Arc::clone(&effective_resolved),
-                                            &drafter_choice,
-                                            context_choice,
-                                            None,
-                                            true,
+                                    let streamed_retry = if was_whole {
+                                        seismic::reset_host_sample_history();
+                                        preview_streamed_only(
+                                            &driver.environment.catalog,
+                                            &effective_resolved.configuration,
                                         )
                                         .await
                                         .ok()
+                                        .map(|streamed_preview| LivePreviewResolution {
+                                            configuration: effective_configuration.clone(),
+                                            resolved: Arc::clone(&effective_resolved),
+                                            preview: streamed_preview,
+                                            adapted: true,
+                                        })
                                     } else {
-                                        let ladder = live_fallback_configurations(
-                                            &ladder_root,
-                                            &drafter_choice,
-                                            context_choice,
-                                        );
-                                        if let Some(pos) = ladder
-                                            .iter()
-                                            .position(|c| *c == effective_configuration)
-                                        {
-                                            min_fallback_idx = min_fallback_idx.max(pos + 1);
+                                        None
+                                    };
+                                    let next_target = match streamed_retry {
+                                        Some(streamed) => Some(streamed),
+                                        None => {
+                                            let ladder = live_fallback_configurations(
+                                                &ladder_root,
+                                                &drafter_choice,
+                                                context_choice,
+                                            );
+                                            if let Some(pos) = ladder
+                                                .iter()
+                                                .position(|c| *c == effective_configuration)
+                                            {
+                                                min_fallback_idx = min_fallback_idx.max(pos + 1);
+                                            }
+                                            first_live_fallback(
+                                                &driver.environment,
+                                                &ladder_root,
+                                                &drafter_choice,
+                                                context_choice,
+                                                min_fallback_idx,
+                                            )
+                                            .await
+                                            .ok()
+                                            .flatten()
                                         }
-                                        first_live_fallback(
-                                            &driver.environment,
-                                            &ladder_root,
-                                            &drafter_choice,
-                                            context_choice,
-                                            min_fallback_idx,
-                                        )
-                                        .await
-                                        .ok()
-                                        .flatten()
                                     };
                                     match next_target {
                                         Some(recovered)
@@ -3887,17 +3972,31 @@ mod tests {
         assert_ne!(auto_plain.stable_auto_key, auto_drafter_fixed_ctx.stable_auto_key);
         assert!(!auto_drafted.matches(&auto_drafter_fixed_ctx));
 
-        // Static context profile change or target package change invalidates stable_auto_key.
+        // Under Auto context, a resolved context shift (32K -> 64K) keeps matching the ready
+        // instance (preventing spurious Replacement reloads when background assessment refines
+        // context or live headroom shifts), whereas under Fixed context a context change
+        // invalidates `stable_auto_key` immediately. Target package changes always invalidate it.
         let auto_64k = residency_target(
+            id.clone(),
+            ModelServingConfiguration {
+                profile: profile_64k.clone(),
+                ..standalone.clone()
+            },
+            DrafterChoice::Auto,
+            ContextChoice::Auto,
+        );
+        assert!(auto_plain.matches(&auto_64k));
+
+        let auto_drafter_fixed_64k = residency_target(
             id.clone(),
             ModelServingConfiguration {
                 profile: profile_64k,
                 ..standalone
             },
             DrafterChoice::Auto,
-            ContextChoice::Auto,
+            ContextChoice::Fixed { tokens: 65_536 },
         );
-        assert!(!auto_plain.matches(&auto_64k));
+        assert!(!auto_drafter_fixed_ctx.matches(&auto_drafter_fixed_64k));
 
         let auto_v2 = residency_target(
             id,
@@ -3909,6 +4008,84 @@ mod tests {
             ContextChoice::Auto,
         );
         assert!(!auto_plain.matches(&auto_v2));
+    }
+
+    #[test]
+    fn auto_context_refinement_preserves_stable_auto_key_without_replacement() {
+        let id = model_id(MODEL);
+        let target = test_package("target-v1");
+        let draft = test_package("draft-v1");
+        let cfg_192k = ModelServingConfiguration {
+            bundle: ServableModelBundle::SpeculativeDecoding {
+                target: target.clone(),
+                draft_source: magnitude_service_contracts::models::SpeculativeDraftSource::Separate {
+                    draft: draft.clone(),
+                },
+                method: magnitude_service_contracts::models::SpeculativeMethod::DFlash2,
+            },
+            profile: ServingProfile {
+                context_length: 196_608,
+            },
+        };
+        let cfg_128k = ModelServingConfiguration {
+            profile: ServingProfile {
+                context_length: 131_072,
+            },
+            ..cfg_192k.clone()
+        };
+        let explicit_ref = DrafterChoice::Reference {
+            reference: magnitude_service_contracts::models::DrafterReference::Embedded,
+        };
+        let loaded = residency_target(id.clone(), cfg_192k, explicit_ref.clone(), ContextChoice::Auto);
+        let incoming = residency_target(id.clone(), cfg_128k.clone(), explicit_ref.clone(), ContextChoice::Auto);
+        assert!(
+            loaded.matches(&incoming),
+            "Auto context refinement (192K -> 128K) must match the ready instance without Replacement"
+        );
+
+        let fixed_128k = residency_target(
+            id,
+            cfg_128k,
+            explicit_ref,
+            ContextChoice::Fixed { tokens: 131_072 },
+        );
+        assert!(
+            !loaded.matches(&fixed_128k),
+            "switching from Auto context to Fixed context must replace"
+        );
+    }
+
+    #[test]
+    fn hidden_serving_target_honors_fixed_context_clamped_to_ceiling() {
+        let id = model_id(MODEL);
+        let ceiling = ModelServingConfiguration {
+            bundle: ServableModelBundle::Standalone {
+                package: test_package("target-v1"),
+            },
+            profile: ServingProfile {
+                context_length: 131_072,
+            },
+        };
+        let auto_target = residency_target(
+            id.clone(),
+            ceiling.clone(),
+            DrafterChoice::Auto,
+            ContextChoice::Auto,
+        );
+        let fixed_64k = hidden_serving_target(
+            auto_target.clone(),
+            DrafterChoice::Auto,
+            ContextChoice::Fixed { tokens: 65_536 },
+        );
+        assert_eq!(fixed_64k.configuration.profile.context_length, 65_536);
+        assert!(!auto_target.matches(&fixed_64k));
+
+        let fixed_over_ceiling = hidden_serving_target(
+            auto_target,
+            DrafterChoice::Auto,
+            ContextChoice::Fixed { tokens: 262_144 },
+        );
+        assert_eq!(fixed_over_ceiling.configuration.profile.context_length, 131_072);
     }
 
     #[test]
@@ -4140,5 +4317,236 @@ mod tests {
 
         let named_empty = format_model_not_found(Some("local-model"), None, &[], false);
         assert!(named_empty.contains("Model 'local-model' not found: no models are loaded or available for inference."));
+    }
+
+    #[test]
+    fn served_profile_fixed_context_shortfall_cites_tight_fit_and_avoids_minimum_floor_wording() {
+        let fixed_1m = ContextChoice::Fixed { tokens: 1_048_576 };
+        let fixed_snapshot = snapshot_in(
+            MODEL,
+            serde_json::json!({
+                "_tag": "Assessed",
+                "contextChoice": { "_tag": "Fixed", "tokens": 1_048_576 },
+                "capabilities": {
+                    "vision": false, "tools": true, "structuredOutput": true,
+                    "reasoning": { "supported": false, "efforts": [] },
+                },
+                "templateFingerprint": "template",
+                "profiles": [{
+                    "_tag": "DoesNotFit",
+                    "profile": { "contextLength": 1_048_576 },
+                    "shortfall": { "contextLength": 1_048_576 },
+                    "assessmentId": "assessment",
+                    "memory": [],
+                    "limitingResource": "gpu",
+                    "deficitBytes": 858_680_000,
+                    "projector": { "_tag": "None" },
+                    "drafter": { "_tag": "None" },
+                    "tightFitContext": { "tokens": 524_288 }
+                }],
+            }),
+        );
+        let ServedProfile::Refused(InventoryError::DoesNotFit(fixed_msg)) = served_profile(
+            &fixed_snapshot,
+            &model_id(MODEL),
+            &ServingProfile {
+                context_length: 1_048_576,
+            },
+            fixed_1m,
+        ) else {
+            panic!("fixed 1M DoesNotFit must refuse");
+        };
+        assert!(
+            !fixed_msg.contains("even for a 1024K context"),
+            "fixed-context refusal must not say 'even for a 1024K context': {fixed_msg}"
+        );
+        assert!(
+            fixed_msg.contains("for a 1024K context (fits at 512K)"),
+            "fixed-context refusal should cite fitting 512K tightFitContext: {fixed_msg}"
+        );
+
+        let fixed_with_drafter = snapshot_in(
+            MODEL,
+            serde_json::json!({
+                "_tag": "Assessed",
+                "contextChoice": { "_tag": "Fixed", "tokens": 1_048_576 },
+                "capabilities": {
+                    "vision": false, "tools": true, "structuredOutput": true,
+                    "reasoning": { "supported": false, "efforts": [] },
+                },
+                "templateFingerprint": "template",
+                "profiles": [{
+                    "_tag": "DoesNotFit",
+                    "profile": { "contextLength": 1_048_576 },
+                    "shortfall": { "contextLength": 1_048_576 },
+                    "assessmentId": "assessment",
+                    "memory": [],
+                    "limitingResource": "gpu",
+                    "deficitBytes": 858_680_000,
+                    "projector": { "_tag": "None" },
+                    "drafter": { "_tag": "Bound", "method": { "_tag": "DFlash2" }, "memoryBytes": 1_000_000 },
+                    "tightFitContext": { "tokens": 524_288 }
+                }],
+            }),
+        );
+        let ServedProfile::Refused(InventoryError::DoesNotFit(drafter_msg)) = served_profile(
+            &fixed_with_drafter,
+            &model_id(MODEL),
+            &ServingProfile {
+                context_length: 1_048_576,
+            },
+            fixed_1m,
+        ) else {
+            panic!("fixed 1M DoesNotFit with drafter must refuse");
+        };
+        assert!(
+            drafter_msg.contains("fits at 512K or try disabling the drafter"),
+            "fixed-context refusal with drafter should mention both options: {drafter_msg}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn dense_preview_streamed_only_returns_unsupported_so_ladder_fallback_proceeds() {
+        use magnitude_service_contracts::models::{
+            LocalModelsConfiguration, ModelRoot, ModelRootKind,
+        };
+        use magnitude_service_models::{
+            InventoryConfig, ManagedModelStore, ModelDomainResolver, RecommendableModelCatalog,
+        };
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let models_folder = temp.path().join("user-models");
+        std::fs::create_dir_all(&models_folder).expect("create user-models");
+        let model_path = models_folder.join("dense-llama-Q8_0.gguf");
+        crate::assessment::candidates::hub_tests::write_test_dense_llama(&model_path);
+
+        let mut config = InventoryConfig::with_roots(
+            temp.path().join("store"),
+            temp.path().join("cache"),
+        )
+        .expect("inventory config");
+        config.local_models = LocalModelsConfiguration {
+            roots: vec![ModelRoot {
+                kind: ModelRootKind::Folder,
+                path: models_folder,
+                enabled: true,
+            }],
+            ..LocalModelsConfiguration::default()
+        };
+        let store = Arc::new(
+            ManagedModelStore::open(
+                config,
+                Arc::new(|_| Ok::<u64, std::convert::Infallible>(u64::MAX)),
+            )
+            .await
+            .expect("open store"),
+        );
+        store.ensure_model_inventory().await.expect("scan inventory");
+        let catalog = RecommendableModelCatalog {
+            models: Vec::new(),
+            diagnostics: Vec::new(),
+        };
+        let resolver = ModelDomainResolver::new(Arc::clone(&store), catalog);
+        let local = resolver.local_models_snapshot().expect("local snapshot");
+        let model_id = local.models[0].model_id.clone();
+        let mut initial_config = resolver
+            .serving_configuration(&model_id)
+            .expect("serving config");
+        initial_config.profile.context_length = 65_536;
+
+        let kernels_dir = temp.path().join("kernels");
+        let configurations = Arc::new(ResolvedConfigurations::new(
+            Arc::clone(&store),
+            kernels_dir.clone(),
+            magnitude_executor::platform::ReleaseRate::of_machine(None),
+            crate::assessment::environment::ServingDevice::of(seismic::ExecutorSelector::HostCpu),
+            Default::default(),
+        ));
+        let initial_resolved = Arc::new(
+            configurations
+                .resolve(&initial_config)
+                .await
+                .expect("resolve dense model"),
+        );
+        let catalog_devices = Arc::new(Devices::discover(&[]).expect("discover devices"));
+        let structure = magnitude_engine::assessment::AssessmentStructure::discover(
+            &catalog_devices,
+            magnitude_executor::platform::DeviceRequest::Backend(seismic::BackendName::Cpu),
+            None,
+            magnitude_executor::platform::ReleaseRate::of_machine(None),
+            crate::assessment::environment::serving_policy(),
+            magnitude_engine::options::standard_service_limits(),
+        )
+        .expect("cpu structure");
+        {
+            use magnitude_executor::assessment::{ExecutorCosts, StoredCosts};
+            use seismic::measure::{Record, RecordStore, Timing};
+            let records = magnitude_executor::KernelCache::measurement_records(&kernels_dir);
+            let cpu_exec = &structure.selected.info;
+            while let StoredCosts::Missing(key) = ExecutorCosts::stored(
+                &catalog_devices.topology(),
+                cpu_exec,
+                &records,
+            )
+            .expect("stored costs")
+            {
+                RecordStore::store(
+                    &records,
+                    &key,
+                    &Record::Measured(Timing {
+                        median: 1e-3,
+                        interval: None,
+                        samples: 1,
+                    }),
+                )
+                .expect("store fixed cost");
+            }
+        }
+        let setup = magnitude_engine::assessment::AssessmentSetup {
+            structure: Arc::new(structure),
+            measurements: magnitude_engine::assessment::Measurements::Pending(
+                magnitude_executor::assessment::PendingPrices::standing(
+                    magnitude_executor::assessment::PointRequest::Costs(
+                        magnitude_executor::assessment::CostWalk::Required,
+                    ),
+                ),
+            ),
+        };
+        let (_tx, measurement) = tokio::sync::watch::channel(MeasurementStatus::stored(setup));
+        let environment = ResidencyEnvironment {
+            models: store,
+            model_variants: resolver,
+            configurations,
+            assessor: None,
+            catalog: Arc::clone(&catalog_devices),
+            idle_timeout: Arc::new(std::sync::RwLock::new(None)),
+            launcher: WorkerLauncher::current().expect("worker launcher"),
+            device: DeviceLock::default(),
+            measurement,
+            instance_id_namespace: "dense-streamed-test".to_owned(),
+        };
+
+        // Dense Llama cannot run PlanForm::Streamed (`PlanError::Unstreamed` -> `PreviewError::Unsupported`).
+        // `preview_streamed_only(...).await.ok()` yields `None`, so mid-load recovery cleanly falls
+        // through to `first_live_fallback` anchored on `ladder_root`.
+        let streamed_err = preview_streamed_only(&catalog_devices, &initial_resolved.configuration)
+            .await
+            .expect_err("dense model must not support PlanForm::Streamed");
+        assert!(
+            matches!(streamed_err, PreviewError::Unsupported(_)),
+            "expected PreviewError::Unsupported, got {streamed_err:?}"
+        );
+        let fallback = first_live_fallback(
+            &environment,
+            &initial_config,
+            &DrafterChoice::Auto,
+            ContextChoice::Auto,
+            0,
+        )
+        .await
+        .expect("ladder fallback succeeds")
+        .expect("expected a lower context rung");
+        assert!(fallback.adapted);
+        assert!(fallback.configuration.profile.context_length < 65_536);
     }
 }

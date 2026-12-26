@@ -14,7 +14,7 @@
 //! waiting. Allowed sets are therefore kept per calling context rather than
 //! merged across every caller of a rule.
 use crate::{
-    language::Regexes,
+    language::{Question, Regexes},
     lexeme::{EdgeKind, LexemeEdge, Plan},
     terminal::{intersects, union, Bytes, TermId, Terms},
 };
@@ -23,6 +23,14 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 /// Calling contexts kept apart per rule; beyond this they are merged, which
 /// only over-approximates what is allowed together.
 const CONTEXTS: usize = 1024;
+/// Global bitset-byte budget across all rules' `after` (and `site_continuations`)
+/// context lists in `analyze()`. Past this, the largest uncollapsed context list
+/// is folded into a single sound union set so peak memory stays bounded even on
+/// grammars with thousands of rules, sites, and occurrences.
+const MAX_CONTEXT_BYTES: usize = 16 * 1024 * 1024;
+/// Global bitset-byte budget across `Analysis::allowed` in `analyze()`. Past
+/// this, remaining exiting positions collapse to their single sound union set.
+const MAX_ALLOWED_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum pairwise combinations expanded from two context lists before
 /// collapsing both sides to their sound union `union(left) ∪ union(right)`.
 const PAIR_PRODUCT_LIMIT: usize = 64;
@@ -137,9 +145,26 @@ impl Contexts {
             set_union(&mut merged, existing);
         }
         self.known.clear();
+        self.known.shrink_to_fit();
         self.sets = vec![merged];
         self.collapsed = true;
         true
+    }
+
+    /// Permanently collapse this rule's contexts into one sound union set,
+    /// freeing `known` and returning how many sets were eliminated.
+    fn collapse(&mut self) -> usize {
+        if self.collapsed || self.sets.len() <= 1 {
+            self.known = HashSet::new();
+            self.collapsed = !self.sets.is_empty();
+            return 0;
+        }
+        let freed = self.sets.len() - 1;
+        let merged = union_all(&self.sets);
+        self.known = HashSet::new();
+        self.sets = vec![merged];
+        self.collapsed = true;
+        freed
     }
 
     /// Add every pairwise union from `left × right`, collapsing both sides into
@@ -689,6 +714,7 @@ fn analyze(plan: &Plan, terms: &Terms, together: &Together) -> Analysis {
             by_callee
         })
         .collect();
+    drop(predicted);
     let has_call: Vec<bool> = predicted_by_callee
         .iter()
         .map(|by_callee| !by_callee.is_empty())
@@ -751,13 +777,21 @@ fn analyze(plan: &Plan, terms: &Terms, together: &Together) -> Analysis {
             }
         }
     }
+    drop(predicted_by_callee);
 
     // What may follow each rule's completion, one set per calling context.
     // Track which rules changed on the previous iteration so unchanged callers
-    // are not re-propagated across all sites.
+    // are not re-propagated across all sites. Enforce a global bitset budget
+    // across `after` and `site_continuations` so large plans degrade soundly
+    // instead of growing unboundedly.
+    let set_bytes = (empty.len() * std::mem::size_of::<u64>()).max(1);
+    let max_after_sets = (MAX_CONTEXT_BYTES / (set_bytes * 2)).max(plan.rules.len().max(1));
+    let max_site_sets = (MAX_CONTEXT_BYTES / set_bytes).max(sites.len().max(1));
     let mut after: Vec<Contexts> = vec![Contexts::default(); plan.rules.len()];
     after[0].add(empty.clone());
+    let mut after_sets = 1usize;
     let mut site_continuations: Vec<Vec<Set>> = vec![Vec::new(); sites.len()];
+    let mut site_sets = 0usize;
     let site_base: Vec<Set> = sites
         .iter()
         .map(|site| {
@@ -776,13 +810,25 @@ fn analyze(plan: &Plan, terms: &Terms, together: &Together) -> Analysis {
             if !first_pass && (!exits[site.to] || !dirty_rule[site.caller]) {
                 continue;
             }
+            site_sets -= site_continuations[idx].len();
             let base = &site_base[idx];
             site_continuations[idx] = if exits[site.to] {
-                if set_is_empty(base) {
-                    after[site.caller].sets.clone()
+                let caller_sets = &after[site.caller].sets;
+                if caller_sets.is_empty() {
+                    Vec::new()
+                } else if caller_sets.len() > 1
+                    && site_sets.saturating_add(caller_sets.len()) > max_site_sets
+                {
+                    let merged = union_all(caller_sets);
+                    vec![if set_is_empty(base) {
+                        merged
+                    } else {
+                        set_or(base, &merged)
+                    }]
+                } else if set_is_empty(base) {
+                    caller_sets.clone()
                 } else {
-                    after[site.caller]
-                        .sets
+                    caller_sets
                         .iter()
                         .map(|context| set_or(base, context))
                         .collect::<Vec<_>>()
@@ -790,17 +836,41 @@ fn analyze(plan: &Plan, terms: &Terms, together: &Together) -> Analysis {
             } else {
                 vec![base.clone()]
             };
+            site_sets += site_continuations[idx].len();
             site_changed[idx] = true;
         }
         let mut next_dirty = vec![false; plan.rules.len()];
         let mut changed = false;
+        let enforce_after_budget = |after: &mut [Contexts],
+                                    after_sets: &mut usize,
+                                    next_dirty: &mut [bool],
+                                    changed: &mut bool| {
+            while *after_sets > max_after_sets {
+                let Some((largest, _)) = after
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, ctx)| !ctx.collapsed && ctx.sets.len() > 1)
+                    .max_by_key(|(_, ctx)| ctx.sets.len())
+                else {
+                    break;
+                };
+                let freed = after[largest].collapse();
+                *after_sets = after_sets.saturating_sub(freed);
+                next_dirty[largest] = true;
+                *changed = true;
+            }
+        };
         for (idx, site) in sites.iter().enumerate() {
             if !site_changed[idx] {
                 continue;
             }
             let mut rule_changed = false;
             for context in &site_continuations[idx] {
+                let before = after[site.callee].sets.len();
                 rule_changed |= after[site.callee].add(context.clone());
+                let now = after[site.callee].sets.len();
+                after_sets = (after_sets + now).saturating_sub(before);
+                enforce_after_budget(&mut after, &mut after_sets, &mut next_dirty, &mut changed);
             }
             if rule_changed {
                 next_dirty[site.callee] = true;
@@ -838,13 +908,31 @@ fn analyze(plan: &Plan, terms: &Terms, together: &Together) -> Analysis {
                             any = true;
                         }
                         if any {
+                            let before = after[callee].sets.len();
                             rule_changed |= after[callee].add(merged);
+                            let now = after[callee].sets.len();
+                            after_sets = (after_sets + now).saturating_sub(before);
+                            enforce_after_budget(
+                                &mut after,
+                                &mut after_sets,
+                                &mut next_dirty,
+                                &mut changed,
+                            );
                         }
                     } else {
                         for &(a, b) in pairs {
                             if site_changed[a] || site_changed[b] {
+                                let before = after[callee].sets.len();
                                 rule_changed |= after[callee]
                                     .add_product(&site_continuations[a], &site_continuations[b]);
+                                let now = after[callee].sets.len();
+                                after_sets = (after_sets + now).saturating_sub(before);
+                                enforce_after_budget(
+                                    &mut after,
+                                    &mut after_sets,
+                                    &mut next_dirty,
+                                    &mut changed,
+                                );
                             }
                         }
                     }
@@ -865,7 +953,16 @@ fn analyze(plan: &Plan, terms: &Terms, together: &Together) -> Analysis {
                                 set_union(&mut merged, set);
                             }
                         }
+                        let before = after[callee].sets.len();
                         rule_changed |= after[callee].add(merged);
+                        let now = after[callee].sets.len();
+                        after_sets = (after_sets + now).saturating_sub(before);
+                        enforce_after_budget(
+                            &mut after,
+                            &mut after_sets,
+                            &mut next_dirty,
+                            &mut changed,
+                        );
                     }
                 }
             }
@@ -880,36 +977,55 @@ fn analyze(plan: &Plan, terms: &Terms, together: &Together) -> Analysis {
             break;
         }
     }
+    drop(shared);
+    drop(site_continuations);
+    drop(site_base);
+    drop(sites);
+    for ctx in &mut after {
+        ctx.known = HashSet::new();
+    }
 
+    let max_allowed_sets = (MAX_ALLOWED_BYTES / set_bytes).max(positions.max(1));
+    let mut allowed_sets_total = 0usize;
     let allowed = (0..positions)
         .map(|p| {
-            if !exits[p] {
-                return vec![local[p].clone()];
-            }
-            let contexts = &after[rule_of[p]].sets;
-            if contexts.is_empty() {
-                return vec![local[p].clone()];
-            }
-            if set_is_empty(&local[p]) {
-                return contexts.clone();
-            }
-            if contexts.len() <= PAIR_PRODUCT_LIMIT {
-                let mut merged = Contexts::default();
-                for context in contexts {
-                    merged.add(set_or(&local[p], context));
-                }
-                merged.sets
+            let sets = if !exits[p] {
+                vec![local[p].clone()]
             } else {
-                let mut sets = Vec::with_capacity(contexts.len());
-                let mut seen = HashSet::with_capacity(contexts.len());
-                for context in contexts {
-                    let set = set_or(&local[p], context);
-                    if seen.insert(set.clone()) {
-                        sets.push(set);
+                let contexts = &after[rule_of[p]].sets;
+                if contexts.is_empty() {
+                    vec![local[p].clone()]
+                } else if contexts.len() > 1
+                    && allowed_sets_total.saturating_add(contexts.len()) > max_allowed_sets
+                {
+                    let merged = union_all(contexts);
+                    vec![if set_is_empty(&local[p]) {
+                        merged
+                    } else {
+                        set_or(&local[p], &merged)
+                    }]
+                } else if set_is_empty(&local[p]) {
+                    contexts.clone()
+                } else if contexts.len() <= PAIR_PRODUCT_LIMIT {
+                    let mut merged = Contexts::default();
+                    for context in contexts {
+                        merged.add(set_or(&local[p], context));
                     }
+                    merged.sets
+                } else {
+                    let mut sets = Vec::with_capacity(contexts.len());
+                    let mut seen = HashSet::with_capacity(contexts.len());
+                    for context in contexts {
+                        let set = set_or(&local[p], context);
+                        if seen.insert(set.clone()) {
+                            sets.push(set);
+                        }
+                    }
+                    sets
                 }
-                sets
-            }
+            };
+            allowed_sets_total += sets.len();
+            sets
         })
         .collect::<Vec<Vec<Set>>>();
     let set_first_bytes = |set: &Set| {
@@ -1007,8 +1123,7 @@ fn simultaneity_with_limit(
         // Which lexemes of each set share text with another of the set.
         // Skip building regex questions once the derivative budget is exhausted.
         if !regexes.exhausted() {
-            let mut pending: Vec<(TermId, Vec<TermId>)> = Vec::new();
-            let mut seen = HashSet::new();
+            let mut pending: BTreeSet<(TermId, Vec<TermId>)> = BTreeSet::new();
             for &idx in &batch {
                 let unique_lexemes: Vec<TermId> = set_iter(&pool.sets[idx])
                     .map(lexeme)
@@ -1025,17 +1140,21 @@ fn simultaneity_with_limit(
                                 && !overlaps.contains_key(&ordered(a, b))
                         })
                         .collect::<Vec<_>>();
-                    if !others.is_empty() && seen.insert((a, others.clone())) {
-                        pending.push((a, others));
+                    if !others.is_empty() {
+                        pending.insert((a, others));
                     }
                 }
             }
             if !pending.is_empty() {
+                let pending: Vec<(TermId, Vec<TermId>)> = pending.into_iter().collect();
                 let questions = pending
                     .iter()
-                    .map(|(a, others)| regexes.shared(terms, *a, others))
+                    .map(|(a, others)| Question::Shared {
+                        a: *a,
+                        others: others.as_slice(),
+                    })
                     .collect::<Vec<_>>();
-                let answers = regexes.nonempty(&questions);
+                let answers = regexes.ask(terms, &questions);
                 // Resolve positive unions pair by pair while budget remains.
                 let mut pairs = Vec::new();
                 let mut queued = HashSet::new();
@@ -1055,12 +1174,18 @@ fn simultaneity_with_limit(
                     }
                 }
                 if !pairs.is_empty() && !regexes.exhausted() {
+                    let singles: Vec<[TermId; 1]> = pairs.iter().map(|&(_, b)| [b]).collect();
                     let questions = pairs
                         .iter()
-                        .map(|&(a, b)| regexes.shared(terms, a, &[b]))
+                        .zip(&singles)
+                        .map(|(&(a, _), b)| Question::Shared { a, others: b })
                         .collect::<Vec<_>>();
-                    for (key, answer) in pairs.into_iter().zip(regexes.nonempty(&questions)) {
-                        overlaps.insert(key, answer);
+                    let answers = regexes.ask(terms, &questions);
+                    let exhausted = regexes.exhausted();
+                    for (key, answer) in pairs.into_iter().zip(answers) {
+                        if !answer || !exhausted {
+                            overlaps.insert(key, answer);
+                        }
                     }
                 }
             }
@@ -1197,8 +1322,7 @@ fn conflicts(
     // over a byte that may follow `a`. Skip building questions once the
     // derivative budget is exhausted.
     if !regexes.exhausted() {
-        let mut pending: Vec<(TermId, Bytes, Vec<TermId>)> = Vec::new();
-        let mut seen = HashSet::new();
+        let mut pending: BTreeSet<(TermId, Bytes, Vec<TermId>)> = BTreeSet::new();
         for set in &sets {
             let mut ended: BTreeSet<(TermId, Bytes)> = BTreeSet::new();
             let mut continued_all: BTreeSet<TermId> = BTreeSet::new();
@@ -1223,17 +1347,22 @@ fn conflicts(
                             && !overruns.contains_key(&(a, b, follow))
                     })
                     .collect::<Vec<_>>();
-                if !continued.is_empty() && seen.insert((a, follow, continued.clone())) {
-                    pending.push((a, follow, continued));
+                if !continued.is_empty() {
+                    pending.insert((a, follow, continued));
                 }
             }
         }
         if !pending.is_empty() {
+            let pending: Vec<(TermId, Bytes, Vec<TermId>)> = pending.into_iter().collect();
             let questions = pending
                 .iter()
-                .map(|(a, follow, continued)| regexes.overrun(terms, *a, follow, continued))
+                .map(|(a, follow, continued)| Question::Overrun {
+                    ended: *a,
+                    follow: *follow,
+                    continued: continued.as_slice(),
+                })
                 .collect::<Vec<_>>();
-            let answers = regexes.nonempty(&questions);
+            let answers = regexes.ask(terms, &questions);
             let mut pairs = Vec::new();
             let mut queued = HashSet::new();
             for ((a, follow, continued), positive) in pending.into_iter().zip(answers) {
@@ -1252,12 +1381,22 @@ fn conflicts(
                 }
             }
             if !pairs.is_empty() && !regexes.exhausted() {
+                let singles: Vec<[TermId; 1]> = pairs.iter().map(|&(_, b, _)| [b]).collect();
                 let questions = pairs
                     .iter()
-                    .map(|(a, b, follow)| regexes.overrun(terms, *a, follow, &[*b]))
+                    .zip(&singles)
+                    .map(|(&(a, _, follow), b)| Question::Overrun {
+                        ended: a,
+                        follow,
+                        continued: b,
+                    })
                     .collect::<Vec<_>>();
-                for (key, answer) in pairs.into_iter().zip(regexes.nonempty(&questions)) {
-                    overruns.insert(key, answer);
+                let answers = regexes.ask(terms, &questions);
+                let exhausted = regexes.exhausted();
+                for (key, answer) in pairs.into_iter().zip(answers) {
+                    if !answer || !exhausted {
+                        overruns.insert(key, answer);
+                    }
                 }
             }
         }
@@ -1509,5 +1648,77 @@ nest ::= "(" nest ")" | "x"
             regexes.questions, 0,
             "short-circuiting at fuel == 0 must skip building/evaluating regex questions"
         );
+    }
+
+    /// One-shot `Shared` and `Overrun` queries must be built in the bounded
+    /// scratch `ExprSet` rather than interned permanently into `Regexes::builder`,
+    /// so base `ExprSet` bytes stay flat across arbitrarily many queries.
+    #[test]
+    fn queries_do_not_grow_base_builder_exprset() {
+        let mut terms = Terms::new();
+        let lits: Vec<TermId> = (0..32)
+            .map(|i| terms.literal(&format!("token_{i:02}_abc")))
+            .collect();
+        let mut regexes = Regexes::new();
+
+        // Prime `self.builder` with all `TermId`s via one question referencing
+        // every terminal.
+        let prime = vec![Question::Shared {
+            a: lits[0],
+            others: &lits[1..],
+        }];
+        let _ = regexes.ask(&terms, &prime);
+        let base_bytes = regexes.builder_bytes();
+
+        // Ask hundreds of distinct `Shared` and `Overrun` queries; base builder
+        // must not grow by a single byte.
+        let follow = [u64::MAX; 4];
+        let mut queries = Vec::new();
+        for i in 0..lits.len() {
+            for j in (i + 1)..lits.len() {
+                queries.push(Question::Shared {
+                    a: lits[i],
+                    others: &lits[j..=j],
+                });
+                queries.push(Question::Overrun {
+                    ended: lits[i],
+                    follow,
+                    continued: &lits[j..=j],
+                });
+            }
+        }
+        let answers = regexes.ask(&terms, &queries);
+        assert_eq!(answers.len(), queries.len());
+        assert_eq!(
+            regexes.builder_bytes(),
+            base_bytes,
+            "query ASTs must live only in the scratch ExprSet, never grow self.builder"
+        );
+    }
+
+    /// `Contexts::collapse()` permanently folds all contexts into one sound
+    /// union set covering every previously inserted context and frees `known`.
+    #[test]
+    fn contexts_collapse_preserves_soundness_and_frees_known() {
+        let total = 128;
+        let mut contexts = Contexts::default();
+        let mut inserted = Vec::new();
+        for bit in 0..64 {
+            let mut s = set_new(total);
+            set_insert(&mut s, bit);
+            assert!(contexts.add(s.clone()));
+            inserted.push(s);
+        }
+        assert_eq!(contexts.sets.len(), 64);
+        assert_eq!(contexts.known.len(), 64);
+
+        let freed = contexts.collapse();
+        assert_eq!(freed, 63);
+        assert!(contexts.collapsed);
+        assert_eq!(contexts.sets.len(), 1);
+        assert!(contexts.known.is_empty());
+        for s in &inserted {
+            assert!(subset(s, &contexts.sets[0]));
+        }
     }
 }

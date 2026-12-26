@@ -77,21 +77,101 @@ export function computeSliderBounds(
   return { totalGb, minGb, maxGb, stepGb, autoMaxGb, tightHeadroomGb }
 }
 
-interface DraftState {
+export interface MemoryLimitsDraftState {
+  readonly gpuSelectionMode: "automatic" | "custom"
   readonly enabledGpuDeviceIds: readonly string[]
   /** Keyed by domainId (`null` means Automatic). */
   readonly maxBytesByDomain: Readonly<Record<string, number | null>>
   readonly resetAll?: boolean
 }
 
-const draftSignature = (draft: DraftState): string =>
+const sameDeviceIdSet = (a: readonly string[], b: readonly string[]): boolean =>
+  JSON.stringify([...a].sort()) === JSON.stringify([...b].sort())
+
+const draftSignature = (draft: MemoryLimitsDraftState): string =>
   JSON.stringify({
+    gpuSelectionMode: draft.gpuSelectionMode,
     enabledGpuDeviceIds: [...draft.enabledGpuDeviceIds].sort(),
     maxBytesByDomain: Object.fromEntries(
       Object.entries(draft.maxBytesByDomain).sort(([a], [b]) => a.localeCompare(b)),
     ),
     resetAll: Boolean(draft.resetAll),
   })
+
+export function toggleGpuInDraft(
+  prev: MemoryLimitsDraftState,
+  appliedDraft: MemoryLimitsDraftState,
+  gpuDeviceId: string,
+  nextEnabled: boolean,
+): MemoryLimitsDraftState {
+  const nextIds = nextEnabled
+    ? [...new Set([...prev.enabledGpuDeviceIds, gpuDeviceId])]
+    : prev.enabledGpuDeviceIds.filter(id => id !== gpuDeviceId)
+  if (nextIds.length === 0) return prev
+  const matchesAppliedAuto = appliedDraft.gpuSelectionMode === "automatic"
+    && sameDeviceIdSet(nextIds, appliedDraft.enabledGpuDeviceIds)
+  return {
+    ...prev,
+    gpuSelectionMode: matchesAppliedAuto ? "automatic" : "custom",
+    enabledGpuDeviceIds: nextIds,
+    resetAll: false,
+  }
+}
+
+export function resetDraftToAuto(
+  metas: readonly ResolvedDomainMeta[],
+  appliedDraft: MemoryLimitsDraftState,
+  allGpuDeviceIds: readonly string[],
+): MemoryLimitsDraftState {
+  const resetMax: Record<string, number | null> = {}
+  for (const meta of metas) {
+    resetMax[meta.domainId] = null
+  }
+  return {
+    gpuSelectionMode: "automatic",
+    enabledGpuDeviceIds: appliedDraft.gpuSelectionMode === "automatic"
+      ? [...appliedDraft.enabledGpuDeviceIds]
+      : [...allGpuDeviceIds],
+    maxBytesByDomain: resetMax,
+    resetAll: true,
+  }
+}
+
+export interface MemoryLimitsApplyPlan {
+  readonly gpuDevices?: { readonly mode: "automatic" | "custom"; readonly deviceIds: string[] }
+  readonly memoryLimits?: MemoryLimitsSettings
+}
+
+export function planMemoryLimitsApply(
+  draft: MemoryLimitsDraftState,
+  appliedDraft: MemoryLimitsDraftState,
+  metas: readonly ResolvedDomainMeta[],
+  currentLimits: MemoryLimitsSettings,
+): MemoryLimitsApplyPlan {
+  const severalGpus = metas.filter(m => m.kind === "PhysicalDevice").length > 1
+  const gpuSelectionDirty = severalGpus && (
+    draft.gpuSelectionMode !== appliedDraft.gpuSelectionMode
+    || !sameDeviceIdSet(draft.enabledGpuDeviceIds, appliedDraft.enabledGpuDeviceIds)
+  )
+  const limitsDirty = JSON.stringify(draft.maxBytesByDomain) !== JSON.stringify(appliedDraft.maxBytesByDomain)
+
+  const gpuDevices = (gpuSelectionDirty || (Boolean(draft.resetAll) && appliedDraft.gpuSelectionMode !== "automatic"))
+    ? draft.gpuSelectionMode === "automatic"
+      ? { mode: "automatic" as const, deviceIds: [] }
+      : { mode: "custom" as const, deviceIds: [...draft.enabledGpuDeviceIds] }
+    : undefined
+
+  const memoryLimits = (limitsDirty || Boolean(draft.resetAll))
+    ? draft.resetAll
+      ? {}
+      : buildMemoryLimitsPayload(metas, currentLimits, draft.maxBytesByDomain)
+    : undefined
+
+  return {
+    ...(gpuDevices !== undefined ? { gpuDevices } : {}),
+    ...(memoryLimits !== undefined ? { memoryLimits } : {}),
+  }
+}
 
 interface ResolvedDomainMeta {
   readonly domainId: string
@@ -299,7 +379,8 @@ export function useMachineMemoryLimits(
     [hardware, loadedLimits],
   )
 
-  const appliedDraft: DraftState = useMemo(() => {
+  const appliedGpuSelectionMode: "automatic" | "custom" = hardware?.deviceSelectionMode ?? "automatic"
+  const appliedDraft: MemoryLimitsDraftState = useMemo(() => {
     const enabledGpuDeviceIds = metas
       .filter(m => m.kind === "PhysicalDevice" && m.appliedActive && m.gpuDeviceId)
       .map(m => m.gpuDeviceId!)
@@ -307,11 +388,11 @@ export function useMachineMemoryLimits(
     for (const meta of metas) {
       maxBytesByDomain[meta.domainId] = meta.appliedMaxBytes
     }
-    return { enabledGpuDeviceIds, maxBytesByDomain }
-  }, [metas])
+    return { gpuSelectionMode: appliedGpuSelectionMode, enabledGpuDeviceIds, maxBytesByDomain }
+  }, [metas, appliedGpuSelectionMode])
 
   const appliedKey = useMemo(() => draftSignature(appliedDraft), [appliedDraft])
-  const [draft, setDraft] = useState<DraftState>(appliedDraft)
+  const [draft, setDraft] = useState<MemoryLimitsDraftState>(appliedDraft)
   const [justSaved, setJustSaved] = useState(false)
 
   useEffect(() => {
@@ -388,17 +469,15 @@ export function useMachineMemoryLimits(
   })
 
   const isDirty = draftSignature(draft) !== appliedKey
-  const gpuSelectionDirty = severalGpus
-    && JSON.stringify([...draft.enabledGpuDeviceIds].sort()) !== JSON.stringify([...appliedDraft.enabledGpuDeviceIds].sort())
-  const limitsDirty = JSON.stringify(draft.maxBytesByDomain) !== JSON.stringify(appliedDraft.maxBytesByDomain)
 
   const hasAppliedReserve = !draft.resetAll && metas.some(m => m.appliedReserveBytes !== null && m.appliedReserveBytes > 0)
-  const customized = (severalGpus && activeGpuMetas.length < gpuMetas.length)
+  const gpuSelectionCustomized = severalGpus && draft.gpuSelectionMode === "custom"
+  const customized = gpuSelectionCustomized
     || domains.some(d => d.active && d.isCustom)
     || hasAppliedReserve
 
   const customParts: string[] = []
-  if (severalGpus && activeGpuMetas.length < gpuMetas.length) {
+  if (gpuSelectionCustomized) {
     customParts.push(`${activeGpuMetas.length} of ${gpuMetas.length} GPUs`)
   }
   for (const d of domains) {
@@ -439,13 +518,7 @@ export function useMachineMemoryLimits(
     onToggleGpu: (gpuDeviceId, nextEnabled) => {
       if (pending) return
       setJustSaved(false)
-      setDraft(prev => {
-        const nextIds = nextEnabled
-          ? [...new Set([...prev.enabledGpuDeviceIds, gpuDeviceId])]
-          : prev.enabledGpuDeviceIds.filter(id => id !== gpuDeviceId)
-        if (nextIds.length === 0) return prev
-        return { ...prev, enabledGpuDeviceIds: nextIds }
-      })
+      setDraft(prev => toggleGpuInDraft(prev, appliedDraft, gpuDeviceId, nextEnabled))
     },
     onChangeMaxGb: (domainId, nextGb) => {
       if (pending) return
@@ -462,15 +535,7 @@ export function useMachineMemoryLimits(
     onResetToAuto: () => {
       if (pending) return
       setJustSaved(false)
-      const resetMax: Record<string, number | null> = {}
-      for (const meta of metas) {
-        resetMax[meta.domainId] = null
-      }
-      setDraft({
-        enabledGpuDeviceIds: allGpuDeviceIds,
-        maxBytesByDomain: resetMax,
-        resetAll: true,
-      })
+      setDraft(resetDraftToAuto(metas, appliedDraft, allGpuDeviceIds))
     },
     onCancelDraft: () => {
       if (pending) return
@@ -478,20 +543,12 @@ export function useMachineMemoryLimits(
     },
     onApply: () => {
       if (pending || !isDirty) return
-      const resetEverything = !customized
-      if (gpuSelectionDirty) {
-        const allEnabled = draft.enabledGpuDeviceIds.length === allGpuDeviceIds.length
-        setGpuDevices(
-          allEnabled
-            ? { mode: "automatic", deviceIds: [] }
-            : { mode: "custom", deviceIds: [...draft.enabledGpuDeviceIds] },
-        )
+      const plan = planMemoryLimitsApply(draft, appliedDraft, metas, currentLimits)
+      if (plan.gpuDevices !== undefined) {
+        setGpuDevices(plan.gpuDevices)
       }
-      if (limitsDirty || resetEverything || draft.resetAll) {
-        const payload = resetEverything || draft.resetAll
-          ? {}
-          : buildMemoryLimitsPayload(metas, currentLimits, draft.maxBytesByDomain)
-        setMemoryLimits(payload)
+      if (plan.memoryLimits !== undefined) {
+        setMemoryLimits(plan.memoryLimits)
       }
       setJustSaved(true)
     },

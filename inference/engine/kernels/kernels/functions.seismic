@@ -126,18 +126,51 @@ fn output_gate(z: f32, function: i32) -> f32:
         value = 1.0 / (1.0 + exp(-z))
     return value
 
-# A weight's second-level scale (NVFP4 `.scale`) on F32 projections, then
-# published in U: result = x * scale[0] for a present port (S = 1), x
-# unscaled for an absent one (S = 0). Every entry that reads packed weights
-# takes one such port per weight (`<weight>_scale`, per tensor [S] or per
-# expert [S, E]), applied to the accumulator before any epilogue.
-fn scale_rows[M, N, S](x: &tensor[M, N] f32, scale: &tensor[S] f32, result: &mut tensor[M, N] U) where S >= 0 and S <= 1:
-    let mut factor = f32(1.0)
-    if S == 1:
-        factor = scale[0]
+# A weight's second-level scale (`<stem>.scale` and/or `<stem>.row_scale`) on
+# F32 projections, then published in U: result[m, n] = x[m, n] * factor where
+# factor is 1.0 (S = 0), scale[0] (S = 1), or scale[n] (S = N). Every entry
+# that reads packed weights takes one such port per weight (`<weight>_scale`,
+# per tensor/row [S] or per expert [E, R]), applied strictly in the epilogue.
+fn scale_rows[M, N, S](x: &tensor[M, N] f32, scale: &tensor[S] f32, result: &mut tensor[M, N] U) where S >= 0 and (S <= 1 or S == N):
     parallel for rows in 0..M:
         parallel for cols in 0..N:
+            let mut factor = f32(1.0)
+            if S == 1:
+                factor = scale[0]
+            if S > 1:
+                factor = scale[cols]
             result[rows, cols] = x[rows, cols] * factor
+
+# Static 256-lane block-diagonal basis rotation for projection prologues:
+# mode == 0 leaves `dst` equal to `src`; mode == 1 applies the universal fixed
+# `RHT256_NEG_MASK` (`RHT_FIXED_SEED`); mode == 2 applies pure `WHT256` (`D = +1`).
+fn apply_static_rht[M, W](src: &tensor[M, W] A, dst: &mut tensor[M, W] A, mode: i32):
+    parallel for row in 0..M:
+        parallel for col in 0..W:
+            dst[row, col] = src[row, col]
+    if mode != 0:
+        let seed = u64(RHT_FIXED_SEED)
+        let mut role = u32(RHT_ROLE_RHT256_FIXED)
+        if mode == 2:
+            role = u32(RHT_ROLE_WHT256)
+        for row in 0..M:
+            for block in 0..W / 256:
+                let mut buf = tensor[256] f32
+                for lane in 0..256:
+                    buf[lane] = f32(src[row, block * 256 + lane]) * rht_sign(seed, u32(0), role, u32(block), u32(lane))
+                for stage in 0..8:
+                    let stride = 1 << stage
+                    for p in 0..128:
+                        let low = p % stride
+                        let base = (p - low) * 2 + low
+                        let partner = base + stride
+                        if base >= 0 and base < 256 and partner >= 0 and partner < 256:
+                            let a = buf[base]
+                            let b = buf[partner]
+                            buf[base] = a + b
+                            buf[partner] = a - b
+                for lane in 0..256:
+                    dst[row, block * 256 + lane] = buf[lane] * f32(0.0625)
 
 # The output-head transform. Bounds transform their two endpoints with this
 # same monotone operation; exact survivors publish it before token selection.
@@ -234,18 +267,21 @@ fn select_experts[M, E, K, MB](logits: &tensor[M, E] f32, bias: &tensor[E] f32,
 # normalized when `normalize` is set and scaled by `expert_scale` when
 # ES > 0, the shared gate's coefficient, and the shared expert's SiLU `glu`;
 # `keys` each row's ranked probability of every expert (`rank_choices`).
-fn route_shared[M, H, PT, NM, E, K, S, ES](residual: &tensor[M, PT * H] f32,
+fn route_shared[M, H, PT, NM, E, K, S, ES, SGS, SUS](residual: &tensor[M, PT * H] f32,
     norm: &tensor[NM] NW, router: &tensor[E, H] RW, shared_router: &tensor[H] SRW,
     shared_gate: &tensor[S, H] SGW, shared_up: &tensor[S, H] SUW,
     eps: f32, normalize: i32, expert_scale: &tensor[ES] f32,
+    shared_gate_scale: &tensor[SGS] f32, shared_up_scale: &tensor[SUS] f32, srht_mode: i32,
     routes: &mut tensor[M, K] i32, scores: &mut tensor[M, K] f32,
     normalized: &mut tensor[M, H] A, coefficient: &mut tensor[M] f32,
     shared_product: &mut tensor[M, S] A, keys: &mut tensor[M, E] f32)
-    where NM >= 0 and ((NM == H and PT == 1) or (NM == 0 and PT >= 1)) and S >= 0 and ES >= 0 and (ES == 0 or ES == E) and operands(RW) == 0 and operands(SRW) == 0 and operands(SGW) == operands(SUW):
+    where NM >= 0 and ((NM == H and PT == 1) or (NM == 0 and PT >= 1)) and S >= 0 and ES >= 0 and (ES == 0 or ES == E) and SGS >= 0 and (SGS <= 1 or SGS == S) and SUS >= 0 and (SUS <= 1 or SUS == S) and operands(RW) == 0 and operands(SRW) == 0 and operands(SGW) == operands(SUW):
     let mut logits = tensor[M, E] f32
     let mut gates = tensor[M, S] A
     let mut ups = tensor[M, S] A
+    let mut shared_rotated = tensor[M, H] A
     form_input(residual, norm, normalized, eps)
+    apply_static_rht(normalized, shared_rotated, srht_mode)
     linear(normalized, router, logits)
     rank_choices(logits, routes, scores, keys)
     for row in 0..M:
@@ -261,15 +297,25 @@ fn route_shared[M, H, PT, NM, E, K, S, ES](residual: &tensor[M, PT * H] f32,
         if S > 0:
             let mut gate_row = tensor[H] f32
             let mut up_row = tensor[H] f32
-            operand_row(normalized[row], operands(shared_gate), gate_row)
-            operand_row(normalized[row], operands(shared_up), up_row)
+            operand_row(shared_rotated[row], operands(shared_gate), gate_row)
+            operand_row(shared_rotated[row], operands(shared_up), up_row)
             for feature in 0..S:
+                let mut gate_factor = f32(1.0)
+                let mut up_factor = f32(1.0)
+                if SGS == 1:
+                    gate_factor = shared_gate_scale[0]
+                if SGS > 1:
+                    gate_factor = shared_gate_scale[feature]
+                if SUS == 1:
+                    up_factor = shared_up_scale[0]
+                if SUS > 1:
+                    up_factor = shared_up_scale[feature]
                 let mut gate = f32(0.0)
                 let mut up = f32(0.0)
                 for source in 0..H:
                     gate = fma(gate_row[source], f32(shared_gate[feature, source]), gate)
                     up = fma(up_row[source], f32(shared_up[feature, source]), up)
-                gates[row, feature] = gate
-                ups[row, feature] = up
+                gates[row, feature] = gate * gate_factor
+                ups[row, feature] = up * up_factor
     if S > 0:
         glu(gates, ups, shared_product, 0, inf)

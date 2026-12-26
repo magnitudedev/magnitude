@@ -49,6 +49,7 @@
 pub mod api;
 pub use backends::unmeasured_graph_cost;
 pub use seismic_cuda::{BatchOpKind, DirectExternalOp};
+pub use seismic_native_target::library::harden_process_dll_search;
 
 /// Quiesce any active GPU command queues before terminating the process via
 /// `libc::_exit`. On macOS, closes every Metal hold queue and drains every

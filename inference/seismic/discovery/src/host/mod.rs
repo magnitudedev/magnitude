@@ -295,6 +295,17 @@ pub struct HostSample {
     /// process-global PSI delta state.
     pub psi_stall_us: Option<PsiStallUs>,
     pub lag: Lag,
+    /// OS/cgroup safety floor already subtracted from [`Supply::free_beyond_target`]
+    /// (never deducted from [`Self::total`]):
+    /// - Linux: binding cgroup's `oom_floor` (or `0` for soft `memory.high` /
+    ///   `RLIMIT_AS`), or bare-metal/NUMA `max(zone_floor, oom_floor(total, swap_disabled))`.
+    /// - macOS: `free_target` bytes (`vm.vm_page_free_target` floored by the OS reserve).
+    /// - Windows: `windows_floor` (or binding job's floor).
+    ///
+    /// Combined with [`Self::user_reserve`] via [`Self::os_reserve_applied`] so
+    /// downstream pinned host-tier reserves never double-reserve headroom
+    /// already withheld here.
+    pub applied_floor: u64,
     /// Extra bytes beyond the OS/cgroup floor deducted from [`Self::total`] and
     /// [`Supply::free_beyond_target`] by configured `MemoryLimits::host.reserve_bytes`.
     /// `0` when automatic or already covered by the OS/cgroup floor.
@@ -310,6 +321,20 @@ pub struct HostSample {
     pub commit_headroom: Option<u64>,
 }
 
+impl HostSample {
+    /// Total OS/cgroup safety floor and explicit user reserve already deducted
+    /// from [`Supply::free_beyond_target`]: `applied_floor + user_reserve`.
+    pub const fn os_reserve_applied(&self) -> u64 {
+        self.applied_floor.saturating_add(self.user_reserve)
+    }
+
+    /// Physical/binding-scope host total before deducting [`Self::user_reserve`]:
+    /// `total + user_reserve`.
+    pub const fn raw_total(&self) -> u64 {
+        self.total.saturating_add(self.user_reserve)
+    }
+}
+
 /// What the OS can give a taker without writing anyone's dirty data, in
 /// bytes, in its three parts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -320,7 +345,8 @@ pub struct Supply {
     /// shows whole, above the floor or below it: macOS
     /// `vm.page_free_count + vm.page_purgeable_count` less
     /// `vm.vm_page_free_target` (with a small multi-GB reserve floor);
-    /// Linux `MemFree` less the zones' low watermarks (`/proc/zoneinfo`);
+    /// Linux `MemFree` less `max(zone_low, oom_floor)` (`/proc/zoneinfo` and
+    /// [`limits::oom_floor`]);
     /// Windows `Free & Zero` less Windows' host safety floor. In a binding
     /// limit, the limit less its usage.
     pub free_beyond_target: i64,

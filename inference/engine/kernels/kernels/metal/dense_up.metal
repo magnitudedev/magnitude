@@ -44,10 +44,11 @@ typedef projection::operands<OPERAND_RECIPE> Operands;
         SEISMIC_RESIDUAL_STRIDE_0, SEISMIC_RESIDUAL_STRIDE_1, norm, SEISMIC_NORM_STRIDE_0, \
         as_type<float>(uint(SEISMIC_PARAM_EPS)), k, {out_rows}};                        \
     const projection::Plain<activation_element, projection::AllRows> in{normalized, k, 1, k, {}}; \
-    const auto out = projection::scaling<(SEISMIC_DIM_US != 0)>::wrap(                  \
+    const auto out = projection::scaling<(SEISMIC_DIM_US != 0), (SEISMIC_DIM_US > 1), false>::wrap( \
         projection::Activated<activation_element>{element::Out<activation_element>(result_cells), SEISMIC_RESULT_0_STRIDE_0, \
             SEISMIC_RESULT_0_STRIDE_1, int(SEISMIC_PARAM_ACTIVATION)},                  \
-        projection::scale_factor(up_scale, SEISMIC_DIM_US, 0, 0), 1.0f);                \
+        projection::dense_scale_ref<(SEISMIC_DIM_US > 1)>(up_scale, SEISMIC_DIM_US, SEISMIC_UP_SCALE_STRIDE_0), \
+        projection::ScaleRef<false>{1.0f});                                             \
     projection::Weights<packets::W0> w{{up_weight, KERNEL_W0_LAYOUT(k), k}}
 
 // The GEMV's rows: the norm applied as they stage, from their sums of

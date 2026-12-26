@@ -7,6 +7,7 @@
 // The projection's decoding launches stage their weights' tables (`packets.glsl`).
 #define PACKETS_CONFIG_STAGED_TABLES 1
 #include "lib/core/activation.glsl"
+#define PROJECTION_EPILOGUE_LOGITS
 #include "lib/projection/projection.glsl"
 
 #if ELEMENT_KIND(SEISMIC_ELEMENT_A) != ELEMENT_BF16 && ELEMENT_KIND(SEISMIC_ELEMENT_A) != ELEMENT_F16
@@ -54,6 +55,8 @@ projection_weights projected_weight(uint g) {
         SEISMIC_PTR(SEISMIC_BUFFER_SELECTED), 1ul, 0u);
 }
 
+// GATHERED == 1 in readout.seismic -> dense.seismic GEMV8_MAT == 0.
+#define PROJECTION_NO_COOPMAT_GEMV8 1
 #include "lib/projection/operator.glsl"
 
 // The `dense` projection's launches (`lib/projection/operator.glsl`).

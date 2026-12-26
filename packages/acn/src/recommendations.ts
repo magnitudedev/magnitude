@@ -92,7 +92,7 @@ const rung = (
 const reaches = (rung: Rung, tokensPerSecond: number): boolean =>
   Option.exists(rung.speed, (speed) => speed >= tokensPerSecond)
 
-const isTwoBit = (name: string): boolean => /(?:^|[-_])I?Q2(?:$|[-_])/i.test(name)
+const isTwoBit = (name: string): boolean => /(?:^|[-_])(?:IQ|TQ|EQ|Q)2(?:$|[-_])/i.test(name)
 const isNativeFp4 = (name: string): boolean => /(?:^|[-_])(?:NVFP4|MXFP4)(?:$|[-_])/i.test(name)
 const isGsqRcoRepository = (repository: string): boolean => {
   const lower = repository.toLowerCase()

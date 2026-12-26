@@ -6,10 +6,13 @@ import { homedir, networkInterfaces } from "node:os"
 import { dirname, isAbsolute, join, normalize, parse, resolve } from "node:path"
 import {
   Configuration,
+  DEFAULT_MAX_TOOL_CALLS_PER_TURN,
   DirectoryPathSchema,
   emptySessionConfig,
   type AgentMode,
   Files,
+  type MaxToolCallsPerTurn,
+  type MaxToolCallsPerTurnSettings,
   Models,
   ServerSettingsFailed,
   type DirectoryListing,
@@ -80,6 +83,8 @@ export interface ServerSettingsApi {
   readonly machine: Effect.Effect<ServerMachine>
   readonly defaultChatMode: Effect.Effect<AgentMode, ServerSettingsFailed>
   readonly setDefaultChatMode: (mode: AgentMode) => Effect.Effect<void, ServerSettingsFailed>
+  readonly maxToolCallsPerTurn: Effect.Effect<MaxToolCallsPerTurnSettings, ServerSettingsFailed>
+  readonly setMaxToolCallsPerTurn: (maxToolCallsPerTurn: MaxToolCallsPerTurn) => Effect.Effect<MaxToolCallsPerTurnSettings, ServerSettingsFailed>
   readonly onboarding: Effect.Effect<OnboardingSettings, ServerSettingsFailed>
   readonly completeOnboarding: Effect.Effect<void, ServerSettingsFailed>
   readonly recentMentions: Effect.Effect<ReadonlyArray<string>, ServerSettingsFailed>
@@ -114,6 +119,16 @@ export const servedAddresses = (active: NetworkAccess, interfaces: ReadonlyArray
   !active.enabled ? []
     : active.bind === ALL_INTERFACES_BIND ? interfaces.map(entry => entry.address)
     : isLoopbackAddress(active.bind) ? [] : [active.bind]
+
+/** Reads `maxToolCallsPerTurn` from `config.json`, returning `DEFAULT_MAX_TOOL_CALLS_PER_TURN` when absent. */
+export const readMaxToolCallsPerTurn = (configFile: string) =>
+  readStructuredFile(configFile, MagnitudeConfigSchema.pick("maxToolCallsPerTurn")).pipe(
+    Effect.map((result): MaxToolCallsPerTurn =>
+      result._tag === "Present"
+        ? Option.getOrElse(result.value.maxToolCallsPerTurn, () => DEFAULT_MAX_TOOL_CALLS_PER_TURN)
+        : DEFAULT_MAX_TOOL_CALLS_PER_TURN,
+    ),
+  )
 
 export const ServerSettingsLive = Layer.effect(ServerSettings, Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem
@@ -523,6 +538,25 @@ export const ServerSettingsLive = Layer.effect(ServerSettings, Effect.gen(functi
       Effect.mapError(() => new ServerSettingsFailed({ message: "Couldn’t save default permissions. Check access to config.json." })),
       Effect.zipRight(poke(Configuration.getDefaultChatMode._tag)),
     ),
+    maxToolCallsPerTurn: readMaxToolCallsPerTurn(storage.paths.configFile).pipe(
+      Effect.provideService(FileSystem.FileSystem, fs),
+      Effect.map((maxToolCallsPerTurn): MaxToolCallsPerTurnSettings => ({ maxToolCallsPerTurn })),
+      Effect.mapError(() => new ServerSettingsFailed({
+        message: "The saved tool-call limit could not be read. Using 100 tool calls per turn.",
+      })),
+    ),
+    setMaxToolCallsPerTurn: (maxToolCallsPerTurn) => Effect.gen(function* () {
+      yield* writes.withPermits(1)(config.update((current) => ({
+        ...current,
+        maxToolCallsPerTurn: Option.some(maxToolCallsPerTurn),
+      }))).pipe(
+        Effect.mapError(() => new ServerSettingsFailed({
+          message: "The tool-call limit could not be saved. Check access to the Magnitude configuration and try again.",
+        })),
+      )
+      yield* poke(Configuration.getMaxToolCallsPerTurn._tag)
+      return { maxToolCallsPerTurn } satisfies MaxToolCallsPerTurnSettings
+    }),
     onboarding: readOnboarding,
     completeOnboarding: writes.withPermits(1)(config.update(current => ({ ...current, onboarding: Option.some("Completed" as const) }))).pipe(
       Effect.mapError(() => new ServerSettingsFailed({ message: "Onboarding could not be saved. Check access to the Magnitude configuration and try again." })),

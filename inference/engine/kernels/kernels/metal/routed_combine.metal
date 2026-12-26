@@ -25,6 +25,17 @@
 // Threads of an L3 threadgroup (8 columns each).
 constant constexpr uint combine_threads = 256;
 
+#ifdef SEISMIC_BUFFER_SCRATCH_RHT_STAGED
+#define COMBINE_RHT_STAGED_PARAM device uchar *rht_staged [[buffer(SEISMIC_BUFFER_SCRATCH_RHT_STAGED)]],
+#else
+#define COMBINE_RHT_STAGED_PARAM
+#endif
+#if defined(SEISMIC_BUFFER_SCRATCH_RHT_STAGED) && (SEISMIC_STATIC_SRHT != 0)
+#define COMBINE_EXPAND_IN routed::activation(rht_staged, k, 1, k)
+#else
+#define COMBINE_EXPAND_IN routed::activation(normalized, SEISMIC_NORMALIZED_STRIDE_0, SEISMIC_NORMALIZED_STRIDE_1, k)
+#endif
+
 #define COMBINE_ARGUMENTS                                                                                       \
     device const float *residual [[buffer(SEISMIC_BUFFER_RESIDUAL)]],                                           \
     device const float *inject [[buffer(SEISMIC_BUFFER_INJECT)]],                                               \
@@ -36,21 +47,31 @@ constant constexpr uint combine_threads = 256;
     device const uchar *shared_gate [[buffer(SEISMIC_BUFFER_SHARED_GATE)]],                                     \
     device const uchar *shared_up [[buffer(SEISMIC_BUFFER_SHARED_UP)]],                                         \
     device const uchar *shared_down [[buffer(SEISMIC_BUFFER_SHARED_DOWN)]],                                     \
+    device const float *shared_gate_scale [[buffer(SEISMIC_BUFFER_SHARED_GATE_SCALE)]],                         \
+    device const float *shared_up_scale [[buffer(SEISMIC_BUFFER_SHARED_UP_SCALE)]],                             \
+    device const float *shared_down_scale [[buffer(SEISMIC_BUFFER_SHARED_DOWN_SCALE)]],                         \
     SEISMIC_RESULT_0_PARAM(value_cells),                                                                        \
     device uchar *shared_product [[buffer(SEISMIC_BUFFER_SCRATCH_PRODUCT)]],                                    \
     device uchar *shared_output [[buffer(SEISMIC_BUFFER_SCRATCH_SHARED_OUTPUT)]],                               \
     device uchar *operand [[buffer(SEISMIC_BUFFER_SCRATCH_OPERAND)]],                                           \
     device uchar *tables [[buffer(SEISMIC_BUFFER_SCRATCH_TABLES)]],                                             \
+    COMBINE_RHT_STAGED_PARAM                                                                                    \
     constant ulong *seismic_words [[buffer(SEISMIC_BUFFER_WORDS)]]
 
 // The expansion: every row against the shared gate and up weights, into
 // the products.
 #define COMBINE_EXPANSION                                                                                       \
     const uint m = uint(SEISMIC_DIM_M), n = uint(SEISMIC_DIM_S), k = uint(SEISMIC_DIM_H);                       \
-    const auto in = routed::activation(normalized, SEISMIC_NORMALIZED_STRIDE_0, SEISMIC_NORMALIZED_STRIDE_1, k);  \
+    const auto in = COMBINE_EXPAND_IN;                                                                          \
     const auto gate = routed::weights<packets::W1>(shared_gate, KERNEL_W1_LAYOUT(SEISMIC_DIM_H), 0, k);         \
     const auto up = routed::weights<packets::W2>(shared_up, KERNEL_W2_LAYOUT(SEISMIC_DIM_H), 0, k);             \
-    const projection::SiluMul<routed::Act> out{element::out_over_scratch<routed::Act>(shared_product), SEISMIC_DIM_S, 1}
+    const auto out = projection::scaling<(SEISMIC_DIM_SGS + SEISMIC_DIM_SUS != 0), (SEISMIC_DIM_SGS > 1),       \
+        (SEISMIC_DIM_SUS > 1)>::wrap(                                                                           \
+        projection::SiluMul<routed::Act>{element::out_over_scratch<routed::Act>(shared_product), SEISMIC_DIM_S, 1}, \
+        projection::dense_scale_ref<(SEISMIC_DIM_SGS > 1)>(shared_gate_scale, SEISMIC_DIM_SGS,                  \
+            SEISMIC_SHARED_GATE_SCALE_STRIDE_0),                                                                \
+        projection::dense_scale_ref<(SEISMIC_DIM_SUS > 1)>(shared_up_scale, SEISMIC_DIM_SUS,                    \
+            SEISMIC_SHARED_UP_SCALE_STRIDE_0))
 
 // The down: the products against the shared down weights, into
 // `shared_output`.
@@ -58,7 +79,33 @@ constant constexpr uint combine_threads = 256;
     const uint m = uint(SEISMIC_DIM_M), n = uint(SEISMIC_DIM_H), k = uint(SEISMIC_DIM_S);                       \
     const auto in = routed::activation(shared_product, SEISMIC_DIM_S, 1, k);                                    \
     const auto down = routed::weights<packets::W0>(shared_down, KERNEL_W0_LAYOUT(SEISMIC_DIM_S), 0, k);         \
-    const projection::Store<routed::Act> out{element::out_over_scratch<routed::Act>(shared_output), SEISMIC_DIM_H, 1, 0}
+    const auto out = projection::scaling<(SEISMIC_DIM_SDS != 0), (SEISMIC_DIM_SDS > 1), false>::wrap(           \
+        projection::Store<routed::Act>{element::out_over_scratch<routed::Act>(shared_output), SEISMIC_DIM_H, 1, 0}, \
+        projection::dense_scale_ref<(SEISMIC_DIM_SDS > 1)>(shared_down_scale, SEISMIC_DIM_SDS,                  \
+            SEISMIC_SHARED_DOWN_SCALE_STRIDE_0),                                                                \
+        projection::ScaleRef<false>{1.0f})
+
+#ifdef SEISMIC_FORMING_ROUTED_COMBINE_RHT_STAGE
+kernel void routed_combine_rht_stage(COMBINE_ARGUMENTS,
+    uint row [[threadgroup_position_in_grid]],
+    uint thread_index [[thread_index_in_threadgroup]]) {
+    const uint k = uint(SEISMIC_DIM_H);
+    const auto raw = routed::activation(normalized, SEISMIC_NORMALIZED_STRIDE_0, SEISMIC_NORMALIZED_STRIDE_1, k);
+    projection::device_normalize_with<256, projection::RowOrder<routed::Act>>(
+        projection::with_rht<uint(SEISMIC_STATIC_SRHT)>(raw), row, 0u, 0.0f, rht_staged, k, thread_index);
+}
+#endif
+
+#ifdef SEISMIC_FORMING_ROUTED_COMBINE_RHT_PRODUCT
+kernel void routed_combine_rht_product(COMBINE_ARGUMENTS,
+    uint row [[threadgroup_position_in_grid]],
+    uint thread_index [[thread_index_in_threadgroup]]) {
+    const uint k = uint(SEISMIC_DIM_S);
+    const auto raw = routed::activation(shared_product, k, 1, k);
+    projection::device_normalize_with<256, projection::RowOrder<routed::Act>>(
+        projection::with_rht<uint(SEISMIC_STATIC_SRHTD)>(raw), row, 0u, 0.0f, shared_product, k, thread_index);
+}
+#endif
 
 // The forms' scratch (`routed.h`): the GEMM's operand over every row
 // (128-row padded), with the table of weight `weight` (packets W) of the
@@ -135,7 +182,7 @@ kernel void routed_combine_int8_coefficients(COMBINE_ARGUMENTS, PROJECTION_ITEM_
 kernel void routed_combine_int8(COMBINE_ARGUMENTS, PROJECTION_TILE_ARGUMENTS) {
     constexpr bool PATH = projection::int8_path<packets::W1, packets::W2>();
     threadgroup float exchange[PATH ? 2 * 32 * 32 : 1];
-    threadgroup float4 shared_words[PATH ? 1 : projection::gemm_tile<64, 64>::bytes / 16];
+    threadgroup float4 shared_words[PATH ? 1 : projection::gemm_tile<64, 64>::shared_bytes / 16];
     threadgroup uchar *shared = reinterpret_cast<threadgroup uchar *>(shared_words);
     COMBINE_EXPANSION;
     projection::gemm_int8_paired<packets::W1, packets::W2, PATH, 64>(in, out, gate, up, COMBINE_INT8(2, 0),
@@ -247,7 +294,7 @@ kernel void routed_combine_down_int8_coefficients(COMBINE_ARGUMENTS, PROJECTION_
 template <uint INT8_TILE>
 kernel void routed_combine_down_int8(COMBINE_ARGUMENTS, PROJECTION_TILE_ARGUMENTS) {
     constexpr bool PATH = projection::int8_path<packets::W0>();
-    threadgroup float4 shared_words[PATH ? 1 : projection::gemm_tile<64, 64>::bytes / 16];
+    threadgroup float4 shared_words[PATH ? 1 : projection::gemm_tile<64, 64>::shared_bytes / 16];
     threadgroup uchar *shared = reinterpret_cast<threadgroup uchar *>(shared_words);
     COMBINE_DOWN;
     projection::gemm_int8<packets::W0, INT8_TILE, PATH>(in, out, down, COMBINE_INT8(1, 0), m, n, k, tile.x, tile.y,

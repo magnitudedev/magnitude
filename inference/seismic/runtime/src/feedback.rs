@@ -635,6 +635,7 @@ fn packed_input(
                     }
                     registry::PlaneEncoding::Packed { .. }
                     | registry::PlaneEncoding::Grid(_)
+                    | registry::PlaneEncoding::Trellis(_)
                     | registry::PlaneEncoding::SignedLocal { .. }
                     | registry::PlaneEncoding::FloatCode { .. } => {
                         for byte in storage {

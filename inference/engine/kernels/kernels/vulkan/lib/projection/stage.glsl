@@ -67,12 +67,13 @@ struct projection_prologue {
     float eps;
     uint parts;         // Summed: the parts of a row, `columns` wide each
     int operands;       // PROJECTION_OPERANDS_*: how the GEMV staging and the stage launches form the rows
+    int rht;            // Static 256-lane basis mode: 0 none, 1 fixed RHT256_NEG_MASK, 2 pure WHT256
 };
 
 projection_prologue projection_plain(const int act, Stored x, uint64_t stride0, uint64_t stride1, uint columns,
     uint64_t rows) {
     return projection_prologue(PROJECTION_PLAIN, act, x, stride0, stride1, columns, rows, 1ul, 0ul, 0ul,
-        ELEMENT_F32, 0.0, 1u, PROJECTION_OPERANDS_ROUNDED);
+        ELEMENT_F32, 0.0, 1u, PROJECTION_OPERANDS_ROUNDED, 0);
 }
 
 projection_prologue projection_plain(const int act, uint64_t x, uint64_t stride0, uint64_t stride1, uint columns,
@@ -83,7 +84,7 @@ projection_prologue projection_plain(const int act, uint64_t x, uint64_t stride0
 projection_prologue projection_rms(const int act, uint64_t x, uint64_t stride0, uint64_t stride1, uint64_t norm,
     uint64_t norm_stride, const int norm_kind, float eps, uint columns, uint64_t rows) {
     return projection_prologue(PROJECTION_RMS, act, stored_at_buffer(ELEMENT_F32, x), stride0, stride1, columns, rows,
-        1ul, norm, norm_stride, norm_kind, eps, 1u, PROJECTION_OPERANDS_ROUNDED);
+        1ul, norm, norm_stride, norm_kind, eps, 1u, PROJECTION_OPERANDS_ROUNDED, 0);
 }
 
 // The sum in part order of the `parts` parts of an F32 row, a hyper-connection
@@ -92,7 +93,7 @@ projection_prologue projection_rms(const int act, uint64_t x, uint64_t stride0, 
 projection_prologue projection_summed(const int act, uint64_t x, uint64_t stride0, uint64_t stride1, uint columns,
     uint64_t rows, uint parts) {
     return projection_prologue(PROJECTION_SUMMED, act, stored_at_buffer(ELEMENT_F32, x), stride0, stride1, columns,
-        rows, 1ul, 0ul, 0ul, ELEMENT_F32, 0.0, parts, PROJECTION_OPERANDS_ROUNDED);
+        rows, 1ul, 0ul, 0ul, ELEMENT_F32, 0.0, parts, PROJECTION_OPERANDS_ROUNDED, 0);
 }
 
 // An entry's input prologue (`form_input`) by its norm's extent `norm_extent`:
@@ -109,7 +110,7 @@ projection_prologue projection_input(const int act, uint64_t x, uint64_t stride0
 projection_prologue projection_grouped(const int act, Stored x, uint64_t stride0, uint64_t stride1, uint columns,
     uint64_t order, uint64_t order_stride) {
     return projection_prologue(PROJECTION_GROUPED, act, x, stride0, stride1, columns, order, order_stride, 0ul,
-        0ul, ELEMENT_F32, 0.0, 1u, PROJECTION_OPERANDS_ROUNDED);
+        0ul, ELEMENT_F32, 0.0, 1u, PROJECTION_OPERANDS_ROUNDED, 0);
 }
 
 projection_prologue projection_grouped(const int act, uint64_t x, uint64_t stride0, uint64_t stride1, uint columns,
@@ -123,6 +124,11 @@ projection_prologue projection_grouped(const int act, uint64_t x, uint64_t strid
 // so a GEMM over NVFP4 weights reads the rows a stage launch formed.
 projection_prologue projection_operands(projection_prologue in_, const int operands) {
     in_.operands = operands;
+    return in_;
+}
+
+projection_prologue projection_rht(projection_prologue in_, const int rht) {
+    in_.rht = rht;
     return in_;
 }
 
@@ -342,13 +348,13 @@ void projection_operand_load8(projection_prologue in_, uint m, uint k, float inv
 projection_prologue projection_ordered_rms(const int act, uint64_t x, uint64_t stride0, uint64_t stride1,
     uint64_t norm, uint64_t norm_stride, const int norm_kind, float eps, uint columns, uint64_t rows) {
     return projection_prologue(PROJECTION_ORDERED_RMS, act, stored_at_buffer(ELEMENT_F32, x), stride0, stride1, columns,
-        rows, 1ul, norm, norm_stride, norm_kind, eps, 1u, PROJECTION_OPERANDS_ROUNDED);
+        rows, 1ul, norm, norm_stride, norm_kind, eps, 1u, PROJECTION_OPERANDS_ROUNDED, 0);
 }
 
 projection_prologue projection_ordered_summed(const int act, uint64_t x, uint64_t stride0, uint64_t stride1,
     uint columns, uint64_t rows, uint parts) {
     return projection_prologue(PROJECTION_ORDERED_SUMMED, act, stored_at_buffer(ELEMENT_F32, x), stride0, stride1,
-        columns, rows, 1ul, 0ul, 0ul, ELEMENT_F32, 0.0, parts, PROJECTION_OPERANDS_ROUNDED);
+        columns, rows, 1ul, 0ul, 0ul, ELEMENT_F32, 0.0, parts, PROJECTION_OPERANDS_ROUNDED, 0);
 }
 
 projection_prologue projection_ordered_input(const int act, uint64_t x, uint64_t stride0, uint64_t stride1,
@@ -453,7 +459,8 @@ float projection_ordered_row_sq_sum(projection_prologue in_, uint row_index, uin
         const bool _poi_has_scratch = (HAS_SCRATCH); \
         const uint _poi_scratch_off = (SCRATCH_OFF); \
         const uint _poi_tid = SEISMIC_THREAD, _poi_threads = SEISMIC_SUBGROUPS * 32u; \
-        if (_poi_in.kind == PROJECTION_ORDERED_SUMMED) { \
+        if (_poi_in.kind == PROJECTION_PLAIN) { \
+        } else if (_poi_in.kind == PROJECTION_ORDERED_SUMMED) { \
             for (uint _poi_r = _poi_tid; _poi_r < _poi_m_rows; _poi_r += _poi_threads) \
                 PROJECTION_SH_F32_STORE(_poi_inv_off + _poi_r * _poi_inv_stride, 1.0); \
             barrier(); \
@@ -510,6 +517,8 @@ float projection_ordered_row_sq_sum(projection_prologue in_, uint row_index, uin
     } while (false)
 
 float projection_ordered_at(projection_prologue in_, uint m, uint c, float inv) {
+    if (in_.kind == PROJECTION_PLAIN)
+        return stored_at(in_.x, uint64_t(projection_row(in_.rows, m)) * in_.x0 + uint64_t(c) * in_.x1);
     if (in_.kind == PROJECTION_ORDERED_SUMMED)
         return element_round(in_.act, projection_summed_at(in_, m, c));
     const uint64_t row = uint64_t(projection_row(in_.rows, m)) * in_.x0;

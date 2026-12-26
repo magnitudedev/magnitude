@@ -751,6 +751,10 @@ pub fn measure_observed(
     attempting: &mut dyn FnMut(&PointKey) -> Attempt,
     visit: &mut Visit<'_>,
 ) -> Result<Measurement, ExecutorCostsError> {
+    // Keep decoded kernel bundles pinned for the whole measurement run (including
+    // background kernel formation and consecutive Required/Convert/Whole walks)
+    // instead of evicting and re-decoding the ~120 MB bundle between steps.
+    let _planning = seismic::PlanningSession::begin();
     let device = &charges.device();
     let (topology, executor) = (device.topology(), device.info());
     let requests = requests.ordered().collect::<Vec<_>>();

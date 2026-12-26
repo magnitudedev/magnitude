@@ -206,7 +206,7 @@ describe("crash recovery invariants", () => {
     const persisted: AgentEvent[] = [
       { _tag: "session_started", time: t },
       { _tag: "message_sent", time: t, messageId: MessageId.make("m1"), parts: [{ _tag: "text", text: "go" }] },
-      { _tag: "turn_started", time: t, turnId: TurnId.make("t1") },
+      { _tag: "turn_started", time: t, turnId: TurnId.make("t1"), maxToolCalls: Option.none() },
       { _tag: "compaction_started", time: t, compactionId: CompactionId.make("cmp1") },
       { _tag: "step_started", mode: "full", time: t, stepId: StepId.make("s1"), turnId: TurnId.make("t1"), model: ServingModelId.make("m"), params: emptyParams },
       { _tag: "step_tool_call", time: t, stepId: StepId.make("s1"), callId: ToolCallId.make("c1"), name: "shell", input: "{}" },
@@ -234,7 +234,7 @@ describe("crash recovery invariants", () => {
     const persisted: AgentEvent[] = [
       { _tag: "session_started", time: t },
       { _tag: "message_sent", time: t, messageId: MessageId.make("m1"), parts: [{ _tag: "text", text: "first" }] },
-      { _tag: "turn_started", time: t, turnId: TurnId.make("t1") },
+      { _tag: "turn_started", time: t, turnId: TurnId.make("t1"), maxToolCalls: Option.none() },
       { _tag: "step_started", mode: "full", time: t, stepId: StepId.make("s1"), turnId: TurnId.make("t1"), model: ServingModelId.make("m"), params: emptyParams },
       { _tag: "message_sent", time: t, messageId: MessageId.make("m2"), parts: [{ _tag: "text", text: "queued before crash" }] },
     ]

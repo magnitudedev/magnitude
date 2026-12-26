@@ -383,7 +383,7 @@ describe("ChatPage startup loading state", () => {
         transcript: {
           entries: [
             ...baseView.view.transcript.entries,
-            { _tag: "notice", time: 250, turnId: TurnId.make("turn-1"), kind: "closed" },
+            { _tag: "notice", time: 250, turnId: TurnId.make("turn-1"), kind: "closed", toolCallLimit: Option.none() },
           ],
           pending: queued,
         },

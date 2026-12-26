@@ -565,4 +565,25 @@ describe("memory limits", () => {
     const afterReset = JSON.parse(readFileSync(join(dataDir, "config.json"), "utf8"))
     expect("memoryLimits" in afterReset).toBe(false)
   })
+
+  it("reads default 100 and persists custom or unlimited maxToolCallsPerTurn to config.json", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "magnitude-tool-limit-settings-"))
+    const layer = layerFor(dataDir)
+    const initial = await Effect.runPromise(Effect.scoped(
+      Effect.flatMap(ServerSettings, s => s.maxToolCallsPerTurn).pipe(Effect.provide(layer)),
+    ))
+    expect(initial).toEqual({ maxToolCallsPerTurn: 100 })
+
+    const updated = await Effect.runPromise(Effect.scoped(
+      Effect.flatMap(ServerSettings, s => s.setMaxToolCallsPerTurn(250)).pipe(Effect.provide(layer)),
+    ))
+    expect(updated).toEqual({ maxToolCallsPerTurn: 250 })
+    expect(JSON.parse(readFileSync(join(dataDir, "config.json"), "utf8")).maxToolCallsPerTurn).toBe(250)
+
+    const unlimited = await Effect.runPromise(Effect.scoped(
+      Effect.flatMap(ServerSettings, s => s.setMaxToolCallsPerTurn(null)).pipe(Effect.provide(layer)),
+    ))
+    expect(unlimited).toEqual({ maxToolCallsPerTurn: null })
+    expect(JSON.parse(readFileSync(join(dataDir, "config.json"), "utf8")).maxToolCallsPerTurn).toBeNull()
+  })
 })

@@ -139,6 +139,7 @@ pub fn routed(weight: &mut BindWeight, form: RoutedForm) -> Result<RoutedFfn, Fa
             down: weight("ffn_down_shexp.weight", &[hidden, shared])?,
             gate: SharedExpertGate::None,
             output_norm: None,
+            input_basis: None,
         }),
     };
     Ok(RoutedFfn {

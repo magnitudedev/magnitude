@@ -43,6 +43,10 @@ const GetDefaultChatMode = query(Rpcs.getDefaultChatMode, (client) => client.con
 const SetDefaultChatMode = mutation(Rpcs.setDefaultChatMode, (client) => client.configuration.setDefaultChatMode, {
   synchronize: () => QueryClient.invalidate(GetDefaultChatMode.match({})),
 });
+const GetMaxToolCallsPerTurn = query(Rpcs.getMaxToolCallsPerTurn, (client) => client.configuration.getMaxToolCallsPerTurn);
+const SetMaxToolCallsPerTurn = mutation(Rpcs.setMaxToolCallsPerTurn, (client) => client.configuration.setMaxToolCallsPerTurn, {
+  synchronize: () => QueryClient.invalidate(GetMaxToolCallsPerTurn.match({})),
+});
 const GetOnboarding = query(Rpcs.getOnboarding, (client) => client.configuration.getOnboarding);
 const CompleteOnboarding = mutation(Rpcs.completeOnboarding, (client) => client.configuration.completeOnboarding, {
   synchronize: () => QueryClient.invalidate(GetOnboarding.match({})),
@@ -64,6 +68,8 @@ export const Configuration = Group.make({
   GetServerMachine,
   GetDefaultChatMode,
   SetDefaultChatMode,
+  GetMaxToolCallsPerTurn,
+  SetMaxToolCallsPerTurn,
   GetOnboarding,
   CompleteOnboarding,
 });

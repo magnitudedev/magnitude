@@ -4,7 +4,7 @@
 //! (`unsafe` as it is), returning its result code; an optional call returns
 //! none where the driver lacks it.
 
-use libloading::Library;
+use seismic_native_target::library::LoadedLibrary;
 use std::ffi::{c_int, c_uchar, c_uint, c_void};
 
 type Handle = *mut c_void;
@@ -48,8 +48,8 @@ pub(crate) struct Enqueue {
 impl Enqueue {
     /// The enqueue calls of `library` (the loaded driver), its optional
     /// ones where it has them.
-    pub(crate) fn load(library: &Library) -> Result<Self, String> {
-        unsafe fn required<T: Copy>(library: &Library, symbol: &str) -> Result<T, String> {
+    pub(crate) fn load(library: &LoadedLibrary) -> Result<Self, String> {
+        unsafe fn required<T: Copy>(library: &LoadedLibrary, symbol: &str) -> Result<T, String> {
             unsafe {
                 library
                     .get::<T>(format!("{symbol}\0").as_bytes())
@@ -57,7 +57,7 @@ impl Enqueue {
                     .map_err(|error| format!("CUDA driver symbol {symbol}: {error}"))
             }
         }
-        unsafe fn optional<T: Copy>(library: &Library, symbol: &str) -> Option<T> {
+        unsafe fn optional<T: Copy>(library: &LoadedLibrary, symbol: &str) -> Option<T> {
             unsafe { library.get::<T>(format!("{symbol}\0").as_bytes()).ok().map(|symbol| *symbol) }
         }
         unsafe {

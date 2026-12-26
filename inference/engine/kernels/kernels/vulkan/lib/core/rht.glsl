@@ -25,51 +25,94 @@ float rht_lane_sign(uint64_t h1, uint block_idx, uint lane_idx) {
     return (h2 & 1ul) == 0ul ? 1.0 : -1.0;
 }
 
+uint rht_fixed_mask_word(uint idx) {
+    if (idx == 0u) return 0x20BC34D8u;
+    if (idx == 1u) return 0xF2B42B43u;
+    if (idx == 2u) return 0x7C172A2Eu;
+    if (idx == 3u) return 0x06F6B8B3u;
+    if (idx == 4u) return 0x927E0481u;
+    if (idx == 5u) return 0xA67BA805u;
+    if (idx == 6u) return 0x2A8A92A0u;
+    return 0x363BB1DBu;
+}
+
 // 32 lanes within a subgroup (works identically on 32-lane and 64-lane subgroups
 // because mask in {1, 2, 4, 8, 16} stays within each aligned 32-lane half).
-void rht_fwht_256_warp(inout float v[8], uint64_t seed, uint layer, uint role_id, uint block_idx, uint lane) {
-    const uint64_t h1 = rht_block_hash_prefix(seed, layer, role_id, block_idx);
-    const uint base = lane * 8u;
-    [[unroll]] for (uint j = 0u; j < 8u; ++j) {
-        v[j] *= rht_lane_sign(h1, block_idx, base + j);
-    }
+// Expanded as inline macros over `(vec4 even, vec4 odd)` so `subgroupShuffleXor`
+// stays in the entry function under `inline_calls = false` (AMD LLPC) and no
+// `float[8]` local array is materialized.
+#define RHT_DETAIL_BUTTERFLY_STAGE(EVEN_VAR, ODD_VAR, LANE_VAR, MASK) \
+    do { \
+        const bool _rht_up = (((LANE_VAR) & (MASK)) != 0u); \
+        const vec4 _rht_oe = subgroupShuffleXor((EVEN_VAR), (MASK)); \
+        const vec4 _rht_oo = subgroupShuffleXor((ODD_VAR), (MASK)); \
+        (EVEN_VAR) = _rht_up ? (_rht_oe - (EVEN_VAR)) : ((EVEN_VAR) + _rht_oe); \
+        (ODD_VAR) = _rht_up ? (_rht_oo - (ODD_VAR)) : ((ODD_VAR) + _rht_oo); \
+    } while (false)
 
-    // Stage 0 (stride 1)
-    [[unroll]] for (uint j = 0u; j < 8u; j += 2u) {
-        const float a = v[j];
-        const float b = v[j + 1u];
-        v[j] = a + b;
-        v[j + 1u] = a - b;
-    }
-    // Stage 1 (stride 2)
-    [[unroll]] for (uint g = 0u; g < 8u; g += 4u) {
-        [[unroll]] for (uint j = 0u; j < 2u; ++j) {
-            const float a = v[g + j];
-            const float b = v[g + j + 2u];
-            v[g + j] = a + b;
-            v[g + j + 2u] = a - b;
-        }
-    }
-    // Stage 2 (stride 4)
-    [[unroll]] for (uint j = 0u; j < 4u; ++j) {
-        const float a = v[j];
-        const float b = v[j + 4u];
-        v[j] = a + b;
-        v[j + 4u] = a - b;
-    }
+#define RHT_DETAIL_FWHT_256_BODY(EVEN_VAR, ODD_VAR, LANE_VAR) \
+    do { \
+        const vec4 _rht_s0_e = (EVEN_VAR) + (ODD_VAR); \
+        const vec4 _rht_s0_o = (EVEN_VAR) - (ODD_VAR); \
+        const vec4 _rht_s1_e = vec4( \
+            _rht_s0_e.x + _rht_s0_e.y, _rht_s0_e.x - _rht_s0_e.y, \
+            _rht_s0_e.z + _rht_s0_e.w, _rht_s0_e.z - _rht_s0_e.w); \
+        const vec4 _rht_s1_o = vec4( \
+            _rht_s0_o.x + _rht_s0_o.y, _rht_s0_o.x - _rht_s0_o.y, \
+            _rht_s0_o.z + _rht_s0_o.w, _rht_s0_o.z - _rht_s0_o.w); \
+        (EVEN_VAR) = vec4(_rht_s1_e.xy + _rht_s1_e.zw, _rht_s1_e.xy - _rht_s1_e.zw); \
+        (ODD_VAR) = vec4(_rht_s1_o.xy + _rht_s1_o.zw, _rht_s1_o.xy - _rht_s1_o.zw); \
+        RHT_DETAIL_BUTTERFLY_STAGE(EVEN_VAR, ODD_VAR, LANE_VAR, 1u); \
+        RHT_DETAIL_BUTTERFLY_STAGE(EVEN_VAR, ODD_VAR, LANE_VAR, 2u); \
+        RHT_DETAIL_BUTTERFLY_STAGE(EVEN_VAR, ODD_VAR, LANE_VAR, 4u); \
+        RHT_DETAIL_BUTTERFLY_STAGE(EVEN_VAR, ODD_VAR, LANE_VAR, 8u); \
+        RHT_DETAIL_BUTTERFLY_STAGE(EVEN_VAR, ODD_VAR, LANE_VAR, 16u); \
+        (EVEN_VAR) *= 0.0625; \
+        (ODD_VAR) *= 0.0625; \
+    } while (false)
 
-    // Stages 3..7 (strides 8, 16, 32, 64, 128) via subgroup XOR shuffles
-    [[unroll]] for (uint mask = 1u; mask < 32u; mask <<= 1u) {
-        const bool upper = (lane & mask) != 0u;
-        [[unroll]] for (uint j = 0u; j < 8u; ++j) {
-            const float other = subgroupShuffleXor(v[j], mask);
-            v[j] = upper ? (other - v[j]) : (v[j] + other);
-        }
-    }
+#define RHT_FWHT_256_WARP(EVEN_VAR, ODD_VAR, SEED_ARG, LAYER_ARG, ROLE_ARG, BLOCK_ARG, LANE_ARG) \
+    do { \
+        const uint64_t _rht_seed = (SEED_ARG); \
+        const uint _rht_layer = (LAYER_ARG); \
+        const uint _rht_role = (ROLE_ARG); \
+        const uint _rht_blk = (BLOCK_ARG); \
+        const uint _rht_lane = (LANE_ARG); \
+        if (_rht_role == 2u || _rht_layer == 0xFFFFFFFFu) { \
+        } else if (_rht_role == 3u || _rht_layer == 0xFFFFFFFEu || _rht_seed == 0x52485432ul) { \
+            const uint _rht_bm = (rht_fixed_mask_word(_rht_lane >> 2u) >> ((_rht_lane & 3u) << 3u)) & 0xFFu; \
+            (EVEN_VAR) = uintBitsToFloat(floatBitsToUint(EVEN_VAR) ^ (((uvec4(_rht_bm) >> uvec4(0u, 2u, 4u, 6u)) & 1u) << 31u)); \
+            (ODD_VAR) = uintBitsToFloat(floatBitsToUint(ODD_VAR) ^ (((uvec4(_rht_bm) >> uvec4(1u, 3u, 5u, 7u)) & 1u) << 31u)); \
+        } else { \
+            const uint64_t _rht_h1 = rht_block_hash_prefix(_rht_seed, _rht_layer, _rht_role, _rht_blk); \
+            const uint _rht_base = _rht_lane * 8u; \
+            (EVEN_VAR) *= vec4( \
+                rht_lane_sign(_rht_h1, _rht_blk, _rht_base + 0u), \
+                rht_lane_sign(_rht_h1, _rht_blk, _rht_base + 2u), \
+                rht_lane_sign(_rht_h1, _rht_blk, _rht_base + 4u), \
+                rht_lane_sign(_rht_h1, _rht_blk, _rht_base + 6u)); \
+            (ODD_VAR) *= vec4( \
+                rht_lane_sign(_rht_h1, _rht_blk, _rht_base + 1u), \
+                rht_lane_sign(_rht_h1, _rht_blk, _rht_base + 3u), \
+                rht_lane_sign(_rht_h1, _rht_blk, _rht_base + 5u), \
+                rht_lane_sign(_rht_h1, _rht_blk, _rht_base + 7u)); \
+        } \
+        RHT_DETAIL_FWHT_256_BODY(EVEN_VAR, ODD_VAR, _rht_lane); \
+    } while (false)
 
-    [[unroll]] for (uint j = 0u; j < 8u; ++j) {
-        v[j] *= 0.0625;
-    }
-}
+// Static basis mode (`0`: identity, `1`: fixed RHT256_NEG_MASK, `2`: pure WHT256).
+#define RHT_FWHT_256_WARP_MODE(EVEN_VAR, ODD_VAR, MODE_ARG, LANE_ARG) \
+    do { \
+        const int _rht_mode = (MODE_ARG); \
+        if (_rht_mode != 0) { \
+            const uint _rht_lane = (LANE_ARG); \
+            if (_rht_mode == 1) { \
+                const uint _rht_bm = (rht_fixed_mask_word(_rht_lane >> 2u) >> ((_rht_lane & 3u) << 3u)) & 0xFFu; \
+                (EVEN_VAR) = uintBitsToFloat(floatBitsToUint(EVEN_VAR) ^ (((uvec4(_rht_bm) >> uvec4(0u, 2u, 4u, 6u)) & 1u) << 31u)); \
+                (ODD_VAR) = uintBitsToFloat(floatBitsToUint(ODD_VAR) ^ (((uvec4(_rht_bm) >> uvec4(1u, 3u, 5u, 7u)) & 1u) << 31u)); \
+            } \
+            RHT_DETAIL_FWHT_256_BODY(EVEN_VAR, ODD_VAR, _rht_lane); \
+        } \
+    } while (false)
 
 #endif

@@ -111,6 +111,7 @@ mod m5_estimate_derivation_tests {
             pressure: None,
             psi_stall_us: None,
             lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
+            applied_floor: 0,
             user_reserve: 0,
             user_cap: None,
             commit_headroom: None,
@@ -199,6 +200,7 @@ mod m5_estimate_derivation_tests {
             pressure: Some(seismic::PressureLevel::Normal),
             psi_stall_us: None,
             lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
+            applied_floor: 0,
             user_reserve: 0,
             user_cap: Some(90 * GIB),
             commit_headroom: Some(commit),
@@ -307,6 +309,7 @@ mod m5_estimate_derivation_tests {
             counted: seismic::Counted { at: now, lag: Duration::ZERO },
             psi_stall_us: None,
             lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
+            applied_floor: 0,
             user_reserve: 0,
             user_cap: None,
             commit_headroom: None,
@@ -495,6 +498,7 @@ mod m5_estimate_derivation_tests {
             pressure: Some(pressure),
             psi_stall_us: None,
             lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
+            applied_floor: 0,
             user_reserve: 0,
             user_cap,
             commit_headroom: None,
@@ -537,6 +541,124 @@ mod m5_estimate_derivation_tests {
         assert!(
             dev_est.allows_uma_slab_fault(&warn, BATCH),
             "non-UMA store must not pause on host sample"
+        );
+    }
+
+    /// Regression for issue #822: `Estimate::live_pinned_headroom` and
+    /// `live_pinned_headroom_with_reserved` on a 125 GiB Linux host:
+    /// - preserve `remaining_pinned_os_reserve(sample)` (`6 GiB` remaining on top of
+    ///   `2 GiB` `applied_floor` = `8 GiB` total OS working-set headroom);
+    /// - avoid double-counting explicit `--ram-reserve 24GB` (`applied_floor = 2 GiB`,
+    ///   `user_reserve = 22 GiB` -> `remaining_pinned_os_reserve == 0`);
+    /// - deduct live swap growth `newly_evicted = sample.evicted_anon - read.evicted_anon`;
+    /// - deduct `competing_unbacked` ledger commitments while crediting
+    ///   `self_reserved_unbacked` and yielding pageable `CacheKind::Table`.
+    #[test]
+    fn live_pinned_headroom_preserves_os_reserve_and_deducts_swap_and_competing_unbacked() {
+        use crate::memory::ledger::{CacheKind, Ledgers, LoadShape, PoolClass, Reclaim};
+        use std::num::NonZeroU64;
+        use std::sync::Arc;
+
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        const TOTAL: u64 = 125 * GIB;
+        const FLOOR: u64 = 2 * GIB;
+        const BAND: u64 = 128 * MIB;
+        const BLOCK: u64 = 256 * MIB;
+
+        let t0 = Instant::now();
+        let mk_sample = |at: Instant,
+                         free: u64,
+                         evicted_anon: u64,
+                         applied_floor: u64,
+                         user_reserve: u64| seismic::HostSample {
+            at,
+            page_bytes: 4096,
+            total: TOTAL - user_reserve,
+            supply: seismic::Supply {
+                free_beyond_target: (free - applied_floor - user_reserve) as i64,
+                clean_cache: 0,
+                cold_reclaimable: 0,
+            },
+            reclaim_band: BAND,
+            counted: seismic::Counted { at, lag: Duration::ZERO },
+            cold: seismic::ColdPages::default(),
+            evicted_anon,
+            swap_used: evicted_anon,
+            own_reclaimed: None,
+            wired: None,
+            harm: None,
+            pressure: Some(seismic::PressureLevel::Normal),
+            psi_stall_us: None,
+            lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
+            applied_floor,
+            user_reserve,
+            user_cap: None,
+            commit_headroom: None,
+        };
+
+        let scope = Ledgers::new();
+        let host = scope.ledger(seismic::StoreIdentity::HostRam, Arc::new(LoadShape { stores: Vec::new() }));
+        let _pool = host.pool_block(PoolClass::PRIMARY_RECORDS, NonZeroU64::new(BLOCK).unwrap());
+
+        // Baseline: 125 GiB Linux host with 100 GiB physical free, 2 GiB oom_floor, 1 GiB prior swap.
+        let s0 = mk_sample(t0, 100 * GIB, GIB, FLOOR, 0);
+        let est0 = host.read(host.sampled(t0), Reading::host(&s0));
+        // 8 GiB OS working set - 2 GiB floor = 6 GiB remaining pinned OS reserve.
+        let expected_pinned_reserve = 6 * GIB + BAND + BLOCK;
+        assert_eq!(est0.pinned_reserve(), expected_pinned_reserve);
+        assert_eq!(
+            est0.live_pinned_headroom(&s0),
+            (100 * GIB - FLOOR) - expected_pinned_reserve,
+            "automatic 125 GiB pinned headroom must leave 8 GiB + band + block untouched"
+        );
+
+        // 1. Live swap growth (+2 GiB evicted_anon) is subtracted 1:1 from live_pinned_headroom.
+        let s_swapped = mk_sample(t0 + Duration::from_secs(1), 100 * GIB, 3 * GIB, FLOOR, 0);
+        assert_eq!(
+            est0.live_pinned_headroom(&s_swapped),
+            (100 * GIB - FLOOR) - expected_pinned_reserve - 2 * GIB,
+            "live newly_evicted swap growth must be subtracted 1:1"
+        );
+
+        // 2. Competing unbacked commitments (e.g. a 3 GiB upload/load claim) reduce
+        //    live_pinned_headroom 1:1, while yielding unbacked pageable `CacheKind::Table`
+        //    (4 GiB, like HostOverflow) and `self_reserved_unbacked` (5 GiB) are credited
+        //    without starving host backing.
+        let _competing = host
+            .change(|keeping| {
+                host.claim_at(
+                    &keeping.claims(),
+                    None,
+                    crate::memory::ledger::CommittedKind::Upload,
+                    3 * GIB,
+                )
+            })
+            .expect("competing unbacked upload claim fits");
+        let _table = host
+            .cache(CacheKind::Table, 4 * GIB, Reclaim::Unbacked)
+            .expect("pageable HostOverflow Table claim fits");
+        let _self_bank = host
+            .cache(CacheKind::Bank, 5 * GIB, Reclaim::Unbacked)
+            .expect("self host-tier growth claim fits");
+        let est1 = host.estimate();
+        assert_eq!(
+            est1.live_pinned_headroom_with_reserved(&s_swapped, 5 * GIB),
+            (100 * GIB - FLOOR) - expected_pinned_reserve - 2 * GIB - 3 * GIB,
+            "must deduct competing_unbacked (3 GiB) + newly_evicted (2 GiB) while crediting HostOverflow Table (4 GiB) and self_reserved (5 GiB)"
+        );
+        // Without crediting `self_reserved_unbacked`, all 8 GiB of unbacked non-Table claims count.
+        assert_eq!(
+            est1.live_pinned_headroom(&s_swapped),
+            (100 * GIB - FLOOR) - expected_pinned_reserve - 2 * GIB - 8 * GIB
+        );
+
+        // 3. Explicit `--ram-reserve 24GB` (2 GiB floor + 22 GiB user_reserve): zero double-count.
+        let s_reserved = mk_sample(t0 + Duration::from_secs(2), 100 * GIB, GIB, FLOOR, 22 * GIB);
+        assert_eq!(
+            est0.live_pinned_headroom(&s_reserved),
+            (100 * GIB - 24 * GIB) - (BAND + BLOCK),
+            "--ram-reserve 24GB must leave exact 24 GiB + band + block untouched with zero double-count"
         );
     }
 }
@@ -632,6 +754,9 @@ pub(super) struct Read {
     /// OS/container reserve that unreclaimable pinned host allocations must
     /// leave untouched (`Reading::pinned_reserve(unit)`): 0 on device stores.
     pinned_reserve: u64,
+    /// Structural static usable capacity for pinned host staging
+    /// (`Reading::pinned_capacity`).
+    pinned_capacity: u64,
     /// Elastic-cache-only headroom reserved below `budget()` (`Reading::cache_reserve`,
     /// e.g. discrete CUDA primary-context headroom or Linux/Windows UMA
     /// compaction floor); 0 on plain host stores and wired-ceiling Metal.
@@ -1491,9 +1616,16 @@ impl Estimate {
         self.read.pinned_reserve
     }
 
-    /// OS active reclaim band (`pinned_reserve - unit`): 0 on device stores.
+    /// Structural static usable capacity for pinned host staging
+    /// (`static_os_ram_usable`), excluding OS working-set headroom without
+    /// double-counting explicit `--ram-reserve`.
+    pub fn pinned_capacity(&self) -> u64 {
+        self.read.pinned_capacity
+    }
+
+    /// OS active reclaim band (`StoreReservePolicy::reclaim_band`): 0 on device stores.
     pub fn reclaim_band(&self) -> u64 {
-        self.read.pinned_reserve.saturating_sub(self.read.unit)
+        self.read.policy.reclaim_band()
     }
 
     /// What the process may hold in the store for unreclaimable pinned host
@@ -1549,10 +1681,36 @@ impl Estimate {
 
     /// Live pinned-host headroom for a fresh `sample` taken during background
     /// host-tier growth, preserving this store's OS/container reserve
-    /// (`scarcity_threshold(sample.reclaim_band, unit, 0)`), `guarantee`
-    /// (others' rise), and any standing boundary `cap`.
+    /// (`pinned_os_reserve + reclaim_band + unit`), `guarantee` (others' rise),
+    /// competing unbacked ledger commitments, live anonymous swap growth
+    /// (`sample.evicted_anon - self.read.evicted_anon`), and any standing
+    /// boundary `cap` / `user_cap`.
     pub fn live_pinned_headroom(&self, sample: &seismic::HostSample) -> u64 {
-        StoreReservePolicy::host(sample.reclaim_band, u64::MAX).live_incremental_headroom(
+        self.live_pinned_headroom_with_reserved(sample, 0)
+    }
+
+    /// Like [`Self::live_pinned_headroom`], crediting `self_reserved_unbacked`
+    /// bytes already pre-claimed on the ledger for THIS in-progress growth so
+    /// the growth does not double-count itself while still deducting all
+    /// competing unrelated unbacked commitments (loads, uploads, reservations).
+    pub fn live_pinned_headroom_with_reserved(
+        &self,
+        sample: &seismic::HostSample,
+        self_reserved_unbacked: u64,
+    ) -> u64 {
+        // On a discrete GPU's `HostRam` ledger, `CacheKind::Table` holds
+        // pageable `HostOverflow` which yields synchronously to pinned
+        // `HostTier` (`Ledger::backing_pinned`) and is demand-allocated lazily
+        // (showing in OS `immediate_supply` as soon as pages fault in). Do not
+        // let unallocated yielding `HostOverflow` reserve starve pinned
+        // `HostTier` backing; all other unbacked ledger commitments are deducted.
+        let competing_unbacked = self
+            .held_now()
+            .saturating_sub(self.cache_of(CacheKind::Table))
+            .saturating_sub(self.allocated)
+            .saturating_sub(self_reserved_unbacked);
+        let newly_evicted = sample.evicted_anon.saturating_sub(self.read.evicted_anon);
+        StoreReservePolicy::host_for_sample(sample, u64::MAX).live_incremental_headroom(
             LiveIncrementalInput {
                 immediate_supply: Reading::host(sample).immediate_supply(),
                 pressure: sample.pressure,
@@ -1561,9 +1719,9 @@ impl Estimate {
                 rise: self.guarantee(),
                 allocated: self.allocated,
                 credited: self.read.credited,
-                competing_unbacked: 0,
+                competing_unbacked,
                 extra_demand: 0,
-                newly_evicted: 0,
+                newly_evicted,
                 wired_room: None,
                 grant: None,
                 cap: self.cap(),
@@ -1711,7 +1869,7 @@ impl Estimate {
         let policy = StoreReservePolicy {
             kind: StoreReserveKind::UnwiredUnified {
                 cache_reserve: self.read.cache_reserve,
-                reclaim_band: self.read.pinned_reserve.saturating_sub(self.read.unit),
+                reclaim_band: self.read.policy.reclaim_band(),
             },
             max_allocation_bytes: u64::MAX,
         };
@@ -2699,6 +2857,7 @@ impl State {
             immediate_supply,
             os_immediate_supply: reading.os_immediate_supply(),
             pinned_reserve,
+            pinned_capacity: reading.pinned_capacity(),
             cache_reserve,
             policy,
             unit,

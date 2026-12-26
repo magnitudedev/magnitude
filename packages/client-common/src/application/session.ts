@@ -10,10 +10,10 @@ import { formatModelLoadPercentage, formatModelLoadStage, formatModelMemory, isM
 import { ApplicationHost, ApplicationHostFailed } from "./host"
 import { ApplicationRouter } from "./router"
 import { landingPage, readyToChat } from "./landing"
-import type { AddModelRequest, HostNotice, QuitFailureDecision } from "./contracts"
+import type { AddModelRequest, HostNotice, HostNotification, QuitFailureDecision } from "./contracts"
 import { ModelTrayPresentation, ModelTrayStatus } from "./contracts"
 
-export { AddModelRequest, ApplicationPage, type MainPage, HostAction, HostNotice, QuitFailureDecision, ModelTrayPresentation, ModelTrayStatus } from "./contracts"
+export { AddModelRequest, ApplicationPage, type MainPage, HostAction, HostNotice, HostNotification, QuitFailureDecision, ModelTrayPresentation, ModelTrayStatus } from "./contracts"
 
 export const activeLocalModel = (models: LocalModelsState) => {
   for (const model of models.models) {
@@ -191,6 +191,20 @@ const makeApplicationSession = Effect.gen(function* () {
   const retryService = Atom.fn((_: void) => Option.match(host.shell, { onNone: () => Effect.fail(unavailable), onSome: shell => shell.retryService }))
 
 
+  const notifyDesktop = (notification: HostNotification): Effect.Effect<void> =>
+    Option.match(host.shell, {
+      onSome: shell => shell.showNotification(notification).pipe(
+        Effect.catchAll(error => Effect.logWarning("Desktop notification could not be shown", error.message)),
+      ),
+      onNone: () => Effect.sync(() => {
+        try {
+          if (typeof Notification !== "undefined" && Notification.permission === "granted") {
+            new Notification(notification.title, { body: notification.body })
+          }
+        } catch { /* Notifications are best-effort in browsers. */ }
+      }),
+    })
+
   const application = Atom.keepAlive(Atom.make(Option.match(host.shell, { onNone: () => Stream.fail(unavailable), onSome: shell => shell.application })))
 
   return {
@@ -213,6 +227,7 @@ const makeApplicationSession = Effect.gen(function* () {
     saveAppearance: (preference: AppearancePreference) => host.appearance.save(preference),
     clientWindow: host.window,
     openPathDialog: Option.map(host.shell, shell => shell.chooseOpenPath),
+    notifyDesktop,
     application,
   }
 })

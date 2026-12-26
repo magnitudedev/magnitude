@@ -89,6 +89,7 @@ fn block(
     geometry: &Geometry,
     tensors: &mut Tensors,
     prefix: &str,
+    layer: u32,
     kind: MixerKind,
     intermediate: u64,
 ) -> Result<Block, Error> {
@@ -103,10 +104,10 @@ fn block(
             geometry.gated_delta(tensors, prefix, GateFunction::Silu)?,
         )),
     };
+    let feed_forward = geometry.feed_forward(tensors, prefix, layer, intermediate)?;
     let mut weight = |name: &str, shape: &[u64]| -> Result<WeightDescriptor, Error> {
         Ok(tensors.bind(&format!("{prefix}{name}"), shape)?)
     };
-    let feed_forward = geometry.feed_forward(&mut weight, intermediate)?;
     let hidden = geometry.hidden;
     Ok(Block {
         sublayers: vec![
@@ -169,7 +170,7 @@ pub fn inspect_components(
         .enumerate()
         .map(|(i, kind)| {
             let p = format!("blk.{i}.");
-            block(&geometry, &mut tensors, &p, *kind, geometry.intermediate)
+            block(&geometry, &mut tensors, &p, i as u32, *kind, geometry.intermediate)
         })
         .collect::<Result<Vec<_>, _>>()?;
     let head = if !stores_prediction_blocks(directory, layer_count, speculative) {
@@ -182,6 +183,7 @@ pub fn inspect_components(
                 &geometry,
                 &mut tensors,
                 &p,
+                (layer_count + offset) as u32,
                 MixerKind::Attention,
                 geometry.intermediate,
             )?;
@@ -251,6 +253,7 @@ pub fn inspect_components(
                 softcap: None,
                 unpadded_vocabulary: None,
             },
+            input_basis: geometry.input_basis.map(|b| b.to_contract()),
         },
         head,
         vision,

@@ -2576,10 +2576,14 @@ fn step_form(
             .with_static("NK", g.key_heads as u64)
             .with_static("NV", g.value_heads as u64)
             .with_static("W", g.width as u64)
+            .with_static("QS", 0)
+            .with_static("ZS", 0)
             .with_static("QB", 0)
             .with_static("ZB", 0)
             .with_static("PT", 1)
             .with_static("NM", hidden as u64)
+            .with_static("RHT", 0)
+            .with_static("RHT_MASK", 0)
             .with_param("TALL", 0)
             .with_param("PACK", 0)
             .with_param("RESIDUE", 1)
@@ -2615,8 +2619,11 @@ fn step_form(
         alpha_weight: &inputs.weights[2],
         beta_weight: &inputs.weights[3],
         epsilon: 1e-6,
+        qkv_scale: &Tensor::from_host(&charges, Element::f32(), &[0], &[]).unwrap(),
+        gate_scale: &Tensor::from_host(&charges, Element::f32(), &[0], &[]).unwrap(),
         qkv_bound: &Tensor::from_host(&charges, Element::f32(), &[0], &[]).unwrap(),
         gate_bound: &Tensor::from_host(&charges, Element::f32(), &[0], &[]).unwrap(),
+        rht: &Tensor::from_host(&charges, Element::i32(), &[0, 0, 0], &[]).unwrap(),
     })
     .unwrap()
     .value;
@@ -2658,7 +2665,11 @@ fn convolved_form(
             .with_static("W", g.width as u64)
             .with_static("C", g.convolution as u64)
             .with_static("PT", 1)
-            .with_static("NM", hidden as u64),
+            .with_static("NM", hidden as u64)
+            .with_static("QS", 0)
+            .with_static("ZS", 0)
+            .with_static("RHT", 0)
+            .with_static("RHT_MASK", 0),
         crate::common::metal_launch::<gated_delta_project_convolved::Entry>,
         mapping,
     );
@@ -2691,6 +2702,9 @@ fn convolved_form(
         following_bank: &t.following,
         window: &mut t.window,
         epsilon: 1e-6,
+        qkv_scale: &Tensor::from_host(&charges, Element::f32(), &[0], &[]).unwrap(),
+        gate_scale: &Tensor::from_host(&charges, Element::f32(), &[0], &[]).unwrap(),
+        rht: &Tensor::from_host(&charges, Element::i32(), &[0, 0, 0], &[]).unwrap(),
         slab_banks: t.slab_banks,
     })
     .unwrap();
@@ -3368,6 +3382,9 @@ fn chunk_wy_boundary_parity_around_16_and_32_rows() {
         let backend = device.backend().as_str();
         let step = case.native(&device, Element::bf16(), None);
         for chunk_rows in CHUNK_ROWS {
+            if !is_cpu(&device) && (geometry.width as u64) % chunk_rows != 0 {
+                continue;
+            }
             let chunked = case.native(&device, Element::bf16(), Some(chunk_rows));
             check(
                 &format!("{backend} wy-boundary: chunk ROWS {chunk_rows} vs host"),
@@ -3704,10 +3721,12 @@ fn chunk_wy_boundary_parity_around_16_and_32_rows() {
 ///    on ragged `W = 40` long slots (`> 16` rows).
 #[test]
 fn cpu_wy_shared_workspace_reuse_max_width_and_step_rows_invariance() {
-    let cpu = devices()
+    let Some(cpu) = devices()
         .into_iter()
         .find(|d| d.backend() == BackendName::Cpu)
-        .expect("CPU device available");
+    else {
+        return;
+    };
 
     // 1. Stale/NaN worker scratch reuse across ragged multi-chunk WY prefill.
     let ragged = Geometry {

@@ -35,7 +35,7 @@ fn dense_expand[M, O, H, PT, NM, F, GS, US, GB, UB, LB](residual: &tensor[M, PT 
     gate_weight: &tensor[F, H] GW, up_weight: &tensor[F, H] UW,
     out_rows: &tensor[O] i32, eps: f32, activation: i32,
     gate_scale: &tensor[GS] f32, up_scale: &tensor[US] f32, gate_bound: &tensor[GB] f32,
-    up_bound: &tensor[UB] f32, glu_limit: &host tensor[0, LB] i32) -> tensor[O, F] A where NM >= 0 and ((NM == H and PT == 1) or (NM == 0 and PT >= 1)) and LB >= 0 and GS >= 0 and US >= 0 and GS <= 1 and US <= 1 and GB >= 0 and UB >= 0 and (GB == 0 or H % GB == 0) and (UB == 0 or H % UB == 0) and operands(GW) == operands(UW):
+    up_bound: &tensor[UB] f32, glu_limit: &host tensor[0, LB] i32) -> tensor[O, F] A where NM >= 0 and ((NM == H and PT == 1) or (NM == 0 and PT >= 1)) and LB >= 0 and GS >= 0 and (GS <= 1 or GS == F) and US >= 0 and (US <= 1 or US == F) and GB >= 0 and UB >= 0 and (GB == 0 or H % GB == 0) and (UB == 0 or H % UB == 0) and operands(GW) == operands(UW):
     let mut selected = tensor[O, PT * H] f32
     parallel for row in 0..O:
         parallel for col in 0..PT * H:
@@ -59,7 +59,6 @@ fn dense_expand[M, O, H, PT, NM, F, GS, US, GB, UB, LB](residual: &tensor[M, PT 
 
 native dense_expand for metal from "metal/dense_expand.metal":
     static (H, PT, NM, F, GS, US, GB, UB, LB)
-    where GS <= 1 and US <= 1
     scratch normalized bytes ((O + TALL * (ceil_div(O, 64) * 64 - O)) * H * 2) when O > PROJECTION_GEMV_MAX_M or O >= MATRIX_FROM
     project dense paired (gate_weight, up_weight)
     launch dense_expand_normalize before gemv when (O > PROJECTION_GEMV_MAX_M or O >= MATRIX_FROM) and (O <= 64 or TALL == 0 or INT8 == 1 or PACK == 1):
@@ -76,12 +75,10 @@ native dense_expand for metal from "metal/dense_expand.metal":
 # into scratch past 8 rows.
 native dense_expand for vulkan from "vulkan/dense_expand.comp":
     static (H, PT, NM, F, GS, US, LB)
-    where GS <= 1 and US <= 1
     project dense paired (gate_weight, up_weight) rows rms
 
 native dense_expand for cuda from "cuda/dense_expand.cu":
     static (H, PT, NM, F, GS, US, LB)
-    where GS <= 1 and US <= 1
     project dense paired (gate_weight, up_weight) rows rms
 
 # CPU: the CPU projection library (`cpu/lib/projection/projection.rs`). The
@@ -92,7 +89,6 @@ native dense_expand for cuda from "cuda/dense_expand.cu":
 # component.
 native dense_expand for cpu from "cpu/dense_expand.rs":
     static (GS, US)
-    where GS <= 1 and US <= 1
     project quantized tiled (GW, UW) over (O, H) operand (residual at (out_rows) normed (norm, eps))
     launch dense_expand_rows:
         threadgroups (ceil_div(F, min(128, ROWS + (ROWS / 2) * BF16_TILES)), 1, 1)
@@ -102,7 +98,7 @@ native dense_expand for cpu from "cpu/dense_expand.rs":
 fn dense_output[M, O, H, SN, IN, F, DS, DB](residual: &tensor[M, SN * H] f32, inject: &tensor[O, IN] f32,
     product: &tensor[O, F] A, down_weight: &tensor[H, F] DW,
     out_rows: &tensor[O] i32, down_scale: &tensor[DS] f32,
-    down_bound: &tensor[DB] f32) -> tensor[O, SN * H] f32 where IN >= 0 and ((IN == 0 and SN == 1) or (IN == SN and SN >= 1) or (IN == SN + SN * SN and SN >= 1)) and DS >= 0 and DS <= 1 and DB >= 0 and (DB == 0 or F % DB == 0):
+    down_bound: &tensor[DB] f32) -> tensor[O, SN * H] f32 where IN >= 0 and ((IN == 0 and SN == 1) or (IN == SN and SN >= 1) or (IN == SN + SN * SN and SN >= 1)) and DS >= 0 and (DS <= 1 or DS == H) and DB >= 0 and (DB == 0 or F % DB == 0):
     let mut down_sum = tensor[O, H] f32
     let mut projected = tensor[O, H] A
     let mut selected = tensor[O, SN * H] f32
@@ -117,7 +113,6 @@ fn dense_output[M, O, H, SN, IN, F, DS, DB](residual: &tensor[M, SN * H] f32, in
 
 native dense_output for metal from "metal/dense_output.metal":
     static (H, SN, IN, F, DS, DB)
-    where DS <= 1
     project dense single (down_weight)
     scratch staged bytes (O * F * 2) when (O > PROJECTION_GEMV_MAX_M or O >= MATRIX_FROM) and ((operands(DW) == 1 or operands(DW) == 2) or operands(DW) == 3)
     launch dense_output_stage before batch when (O > PROJECTION_GEMV_MAX_M or O >= MATRIX_FROM) and ((operands(DW) == 1 or operands(DW) == 2) or operands(DW) == 3):
@@ -129,17 +124,14 @@ native dense_output for metal from "metal/dense_output.metal":
 # place, its GEMM splitting K SPLIT ways.
 native dense_output for vulkan from "vulkan/dense_output.comp":
     static (H, SN, IN, F, DS)
-    where DS <= 1
     project dense single (down_weight)
 
 native dense_output for cuda from "cuda/dense_output.cu":
     static (H, SN, IN, F, DS)
-    where DS <= 1
     project dense single (down_weight)
 
 native dense_output for cpu from "cpu/dense_output.rs":
     static (DS)
-    where DS <= 1
     project quantized tiled (DW) over (O, F) operand (product)
     launch dense_output_rows:
         threadgroups (ceil_div(H, min(ROWS, 32 + 96 * min(1, O / 16))), 1, 1)
@@ -150,7 +142,7 @@ native dense_output for cpu from "cpu/dense_output.rs":
 # product A(act(A(up))) (`activation`: 2 ReLU²).
 fn dense_up[M, O, H, F, US](residual: &tensor[M, H] f32, norm: &tensor[H] NW,
     up_weight: &tensor[F, H] UW, out_rows: &tensor[O] i32, eps: f32,
-    activation: i32, up_scale: &tensor[US] f32) -> tensor[O, F] A where US >= 0 and US <= 1:
+    activation: i32, up_scale: &tensor[US] f32) -> tensor[O, F] A where US >= 0 and (US <= 1 or US == F):
     let mut selected = tensor[O, H] f32
     parallel for row in 0..O:
         parallel for col in 0..H:
@@ -173,7 +165,6 @@ fn dense_up[M, O, H, F, US](residual: &tensor[M, H] f32, norm: &tensor[H] NW,
 # (SIMDGROUPS 16, ROWS 1, LANES 16).
 native dense_up for metal from "metal/dense_up.metal":
     static (H, F, US)
-    where US <= 1
     project dense single (up_weight)
     scratch normalized bytes (O * H * 2) when O > PROJECTION_GEMV_MAX_M or O >= MATRIX_FROM
     launch dense_up_normalize before batch when O > PROJECTION_GEMV_MAX_M or O >= MATRIX_FROM:
@@ -183,20 +174,47 @@ native dense_up for metal from "metal/dense_up.metal":
 
 native dense_up for vulkan from "vulkan/dense_up.comp":
     static (H, F, US)
-    where US <= 1
     project dense single (up_weight) rows rms
 
 # `dense_expand`'s bands with one weight stream.
 native dense_up for cuda from "cuda/dense_up.cu":
     static (H, F, US)
-    where US <= 1
     project dense single (up_weight) rows rms
     restate arithmetic SPLIT in [2, 1] default 1
 
 native dense_up for cpu from "cpu/dense_up.rs":
     static (US)
-    where US <= 1
     project quantized tiled (UW) over (O, H) operand (residual at (out_rows) normed (norm, eps))
     launch dense_up_rows:
         threadgroups (ceil_div(F, ROWS), 1, 1)
+        threads_per_threadgroup (1, 1, 1)
+
+
+# Pointwise gated activation `glu(gate, up)` (functions.seismic) over two
+# `[M, F]` activation tensors, used when `gate`/`up` are produced by
+# `project_segments` over an `RHT256`-rotated input.
+fn glu_rows[M, F](gate: &tensor[M, F] A, up: &tensor[M, F] A, activation: i32,
+    limit: f32) -> tensor[M, F] A:
+    let mut product = tensor[M, F] A
+    glu(gate, up, product, activation, limit)
+    return product
+
+native glu_rows for metal from "metal/glu_rows.metal":
+    launch glu_rows:
+        threadgroups (ceil_div(M * F, 256), 1, 1)
+        threads_per_threadgroup (256, 1, 1)
+
+native glu_rows for cuda from "cuda/glu_rows.cu":
+    launch glu_rows:
+        threadgroups (ceil_div(M * F, 256), 1, 1)
+        threads_per_threadgroup (256, 1, 1)
+
+native glu_rows for vulkan from "vulkan/glu_rows.comp":
+    launch glu_rows:
+        threadgroups (ceil_div(M * F, 256), 1, 1)
+        threads_per_threadgroup (256, 1, 1)
+
+native glu_rows for cpu from "cpu/glu_rows.rs":
+    launch glu_rows:
+        threadgroups (M, 1, 1)
         threads_per_threadgroup (1, 1, 1)

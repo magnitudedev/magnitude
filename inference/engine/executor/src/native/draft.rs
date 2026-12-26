@@ -7,11 +7,11 @@ use magnitude_family_contracts::{
     AffinePart, CorrectorSite, CorrectorWeight, SublayerIndex, WeightKind, WeightScope,
 };
 use magnitude_kernels::{
-    corrector_attention, corrector_factors, corrector_features, corrector_nodes, corrector_path,
-    corrector_rows, dense_expand, dense_output, draft_convolve_input, draft_convolve_residual,
-    draft_convolve_residual_norm, draft_gated_rows, draft_select_chain, draft_top_k,
-    embedding_rows, post_norm_residual, project_rows, project_segments, readout_features_rows,
-    repeat_rows, sample_rows, shape_rows, widen_rows,
+    block_fwht_256, corrector_attention, corrector_factors, corrector_features, corrector_nodes,
+    corrector_path, corrector_rows, dense_expand, dense_output, draft_convolve_input,
+    draft_convolve_residual, draft_convolve_residual_norm, draft_gated_rows, draft_select_chain,
+    draft_top_k, embedding_rows, post_norm_residual, project_rows, project_segments,
+    readout_features_rows, repeat_rows, sample_rows, shape_rows, widen_rows,
 };
 use seismic::{Element, NativeKernel};
 use std::collections::HashMap;
@@ -37,9 +37,12 @@ pub struct DraftKernels {
     /// The output norm and the target's vocabulary projection of the
     /// proposing rows.
     pub(super) head: Option<super::ProjectionKernels>,
-    /// Output-norm feature extraction and 2-bit shortlist readout kernels when
-    /// shortlist drafting is planned for this separate draft.
+    /// Output-norm feature extraction (`readout_features_rows`) used by
+    /// shortlist drafting or online `RHT256`/`WHT256` vocabulary projection.
     pub(super) shortlist_features: Option<NativeKernel<readout_features_rows::Entry>>,
+    /// Block-256 Walsh-Hadamard transform applied ahead of a rotated target
+    /// vocabulary projection (`DraftProgramPlan::projection_input_basis`).
+    pub(super) projection_rht: Option<NativeKernel<block_fwht_256::Entry>>,
     pub(super) shortlist: Option<super::ShortlistReadoutKernels>,
     /// Token selection over the readout vocabulary.
     pub(super) shape: Option<NativeKernel<shape_rows::Entry>>,
@@ -90,6 +93,9 @@ pub struct ConvolvedKernels {
     pub convolve_residual_norm: HashMap<Element, NativeKernel<draft_convolve_residual_norm::Entry>>,
     pub expand: HashMap<(Element, Element), RangedKernels<dense_expand::Entry>>,
     pub gated: NativeKernel<draft_gated_rows::Entry>,
+    /// Block-256 Walsh-Hadamard transform applied ahead of rotated trellis
+    /// projections in convolved draft layers.
+    pub rht: Option<NativeKernel<block_fwht_256::Entry>>,
 }
 
 /// DFlash2's candidate path: the top-k, the successor codebook gather (at the
@@ -99,6 +105,9 @@ pub struct SelectorKernels {
     pub top_k: NativeKernel<draft_top_k::Entry>,
     pub successor: NativeKernel<embedding_rows::Entry>,
     pub chain: NativeKernel<draft_select_chain::Entry>,
+    /// Block-256 Walsh-Hadamard transform applied ahead of a rotated trellis
+    /// `selector_hidden.weight` projection.
+    pub rht: Option<NativeKernel<block_fwht_256::Entry>>,
 }
 
 /// A `corrector_rows` specialization: its row width, residual rows and
@@ -155,12 +164,13 @@ pub enum ConvolvedQkvKernels {
     },
 }
 
-/// Gate/Up projections of a convolved draft layer: fused 2-way
-/// `project_segments` when both share one weight element, else separate
-/// `project_rows`.
+/// Gate/Up projections of a convolved draft layer: fused `dense_expand` when
+/// homogeneous and unrotated, fused 2-way `project_segments` (+ `draft_gated_rows`)
+/// when homogeneous and trellis-rotated, else separate `project_rows`.
 #[derive(Clone, Debug)]
 pub enum ConvolvedGateUpKernels {
     Expanded(RangedKernels<dense_expand::Entry>),
+    Segmented(RangedKernels<project_segments::Entry>),
     Separate {
         gate: RangedKernels<project_rows::Entry>,
         up: RangedKernels<project_rows::Entry>,
@@ -194,6 +204,7 @@ pub struct AttestedConvolved {
     pub convolve_input_f32: NativeKernel<draft_convolve_input::Entry>,
     pub convolve_residual: NativeKernel<draft_convolve_residual::Entry>,
     pub gated: NativeKernel<draft_gated_rows::Entry>,
+    pub rht: Option<NativeKernel<block_fwht_256::Entry>>,
 }
 
 /// DFlash2's candidate path resolved: the output norm of the proposing rows
@@ -202,6 +213,7 @@ pub struct AttestedConvolved {
 pub struct AttestedSelector {
     pub features: NativeKernel<readout_features_rows::Entry>,
     pub hidden: RangedKernels<project_rows::Entry>,
+    pub rht: Option<NativeKernel<block_fwht_256::Entry>>,
     pub top_k: NativeKernel<draft_top_k::Entry>,
     pub successor: NativeKernel<embedding_rows::Entry>,
     pub chain: NativeKernel<draft_select_chain::Entry>,
@@ -315,7 +327,7 @@ impl DraftKernels {
                         value: self.projection(WeightKind::Value, layer.value, activation)?,
                     }
                 };
-                let gate_up = if layer.gate.element == layer.up.element {
+                let gate_up = if layer.uses_fused_expand(binding.input_basis) {
                     let expand = kernels
                         .expand
                         .get(&(layer.gate.element, layer.up.element))
@@ -328,6 +340,13 @@ impl DraftKernels {
                             )
                         })?;
                     ConvolvedGateUpKernels::Expanded(expand)
+                } else if layer.uses_segmented_gate_up(binding.input_basis) {
+                    let e = layer.gate.element;
+                    ConvolvedGateUpKernels::Segmented(self.segment(
+                        [Some(WeightKind::DenseGate), Some(WeightKind::DenseUp), None, None],
+                        [e, e, e, e],
+                        activation,
+                    )?)
                 } else {
                     ConvolvedGateUpKernels::Separate {
                         gate: self.projection(WeightKind::DenseGate, layer.gate, activation)?,
@@ -382,12 +401,22 @@ impl DraftKernels {
                 })
             })
             .collect::<Result<Vec<_>, String>>()?;
+        let rht = binding
+            .input_basis
+            .map(|_| {
+                kernels
+                    .rht
+                    .clone()
+                    .ok_or_else(|| "convolved block_fwht_256".to_owned())
+            })
+            .transpose()?;
         Ok(AttestedConvolved {
             layers,
             convolve_input: kernels.convolve_input.clone(),
             convolve_input_f32: kernels.convolve_input_f32.clone(),
             convolve_residual: kernels.convolve_residual.clone(),
             gated: kernels.gated.clone(),
+            rht,
         })
     }
 
@@ -398,6 +427,15 @@ impl DraftKernels {
         binding: crate::SelectorBinding,
     ) -> Result<AttestedSelector, String> {
         let kernels = self.selector.as_ref().ok_or("selector draft stages")?;
+        let rht = binding
+            .input_basis
+            .map(|_| {
+                kernels
+                    .rht
+                    .clone()
+                    .ok_or_else(|| "selector block_fwht_256".to_owned())
+            })
+            .transpose()?;
         Ok(AttestedSelector {
             features: self.norm(plan.output_norm(), plan.hidden())?,
             hidden: self.projection(
@@ -405,9 +443,11 @@ impl DraftKernels {
                 ScalableWeight {
                     element: binding.hidden,
                     scale: 0,
+                    scale_rows: 0,
                 },
                 plan.activation(),
             )?,
+            rht,
             top_k: kernels.top_k.clone(),
             successor: kernels.successor.clone(),
             chain: kernels.chain.clone(),
@@ -612,7 +652,15 @@ pub(crate) fn stage_entries(
                 f32,
                 feed_forward,
             );
-            if layer.gate.element != layer.up.element {
+            if layer.uses_segmented_gate_up(convolutions.input_basis) {
+                let e = layer.gate.element;
+                add_segment(
+                    [Some(WeightKind::DenseGate), Some(WeightKind::DenseUp), None, None],
+                    [e, e, e, e],
+                    activation,
+                    feed_forward,
+                );
+            } else if !layer.uses_fused_expand(convolutions.input_basis) {
                 add(WeightKind::DenseGate, layer.gate, activation, feed_forward);
                 add(WeightKind::DenseUp, layer.up, activation, feed_forward);
             }
@@ -626,6 +674,7 @@ pub(crate) fn stage_entries(
             ScalableWeight {
                 element: selector.hidden,
                 scale: 0,
+                scale_rows: 0,
             },
             activation,
             WeightScope::Draft,

@@ -100,6 +100,7 @@ const bundledCodexCatalog = {
 
 const fixturePaths = (root: string): HarnessConnectionPaths => ({
   manifest: `${root}/magnitude/harness-connections.json`,
+  piExecutables: [],
   piModels: `${root}/pi/models.json`,
   piSettings: `${root}/pi/settings.json`,
   opencode: `${root}/opencode/opencode.json`,
@@ -1509,6 +1510,70 @@ describe("HarnessConnection model-set behavior", () => {
       expect(readJson(yield* fs.readFileString(paths.clineProviders))).toEqual(readJson(initial[paths.clineProviders]!))
       expect(readJson(yield* fs.readFileString(paths.clineModels))).toEqual(readJson(initial[paths.clineModels]!))
       expect((readJson(yield* fs.readFileString(paths.manifest)) as { connections: unknown[] }).connections).toEqual([])
+    }).pipe(Effect.provide([BunContext.layer, FetchHttpClient.layer, BunSqliteDriverLayer]))))
+  })
+
+  it.each([
+    ["with a model", Option.some(model)],
+    ["without a model", Option.none()],
+  ])("restores a user's own Claude Code base URL after connecting %s", async (_, selected) => {
+    await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "magnitude-claude-base-url-" })
+      const paths = fixturePaths(root)
+      const settings = {
+        model: "opus",
+        env: { ANTHROPIC_BASE_URL: "https://gateway.example.com", ANTHROPIC_AUTH_TOKEN: "user-token" },
+      }
+      yield* writeFixtures({ ...initialFiles(paths), [paths.claude]: stringifyJson(settings) })
+      const service = yield* installedService(paths)
+      const harness = HarnessIdSchema.make("claude-code")
+
+      yield* service.connect(harness, { model: selected })
+      // A second connect must not record Magnitude's own URL as the one to restore.
+      yield* service.connect(harness, { model: selected })
+      yield* service.disconnect(harness)
+
+      expect(readJson(yield* fs.readFileString(paths.claude))).toEqual(settings)
+    }).pipe(Effect.provide([BunContext.layer, FetchHttpClient.layer, BunSqliteDriverLayer]))))
+  })
+
+  it("does not restore Magnitude's own earlier address as a Claude Code base URL", async () => {
+    await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "magnitude-claude-moved-" })
+      const paths = fixturePaths(root)
+      yield* writeFixtures(initialFiles(paths))
+      const harness = HarnessIdSchema.make("claude-code")
+      const before = yield* installedService(paths, models, "http://127.0.0.1:20200")
+      yield* before.connect(harness, { model: Option.none() })
+
+      const after = yield* installedService(paths)
+      yield* after.connect(harness, { model: Option.none() })
+      yield* after.disconnect(harness)
+
+      expect(readJson(yield* fs.readFileString(paths.claude)))
+        .toEqual(readJson(initialFiles(paths)[paths.claude]!))
+    }).pipe(Effect.provide([BunContext.layer, FetchHttpClient.layer, BunSqliteDriverLayer]))))
+  })
+
+  it("leaves a Claude Code base URL the user set while connected", async () => {
+    await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "magnitude-claude-changed-" })
+      const paths = fixturePaths(root)
+      yield* writeFixtures({
+        ...initialFiles(paths),
+        [paths.claude]: stringifyJson({ env: { ANTHROPIC_BASE_URL: "https://old.example.com" } }),
+      })
+      const service = yield* installedService(paths)
+      const harness = HarnessIdSchema.make("claude-code")
+      yield* service.connect(harness, { model: Option.none() })
+      yield* fs.writeFileString(paths.claude, stringifyJson({ env: { ANTHROPIC_BASE_URL: "https://new.example.com" } }))
+      yield* service.disconnect(harness)
+
+      expect(readJson(yield* fs.readFileString(paths.claude)))
+        .toEqual({ env: { ANTHROPIC_BASE_URL: "https://new.example.com" } })
     }).pipe(Effect.provide([BunContext.layer, FetchHttpClient.layer, BunSqliteDriverLayer]))))
   })
 

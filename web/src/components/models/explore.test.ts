@@ -479,9 +479,51 @@ describe("matchingRecommendations", () => {
     expect(matchingRecommendations("llama", offered, new Set())).toEqual([])
   })
 
+  it("does not falsely match parameter-count 4B models when searching qwen4", () => {
+    const qwen4 = makeOffered("qwen4-35b-a3b", "Qwen4 35B-A3B", "Alibaba", "magnitudedev/Qwen4-35B-A3B-Magnitude")
+    const withQwen4 = [qwen4, ...offered]
+    expect(matchingRecommendations("qwen4", withQwen4, new Set()).map(entry => entry.model.key)).toEqual(["qwen4-35b-a3b"])
+    expect(matchingRecommendations("qwen 4b", withQwen4, new Set()).map(entry => entry.model.key)).toEqual(["qwen3.5-4b"])
+    expect(matchingRecommendations("qwen3.5 4b", withQwen4, new Set()).map(entry => entry.model.key)).toEqual(["qwen3.5-4b"])
+  })
+
+  it("still pins fitting catalog models during search when low free disk space leaves chosen empty", () => {
+    const lowDiskQwen4: OfferedRecommendation = {
+      recommendation: {
+        base: "qwen4-35b-a3b",
+        name: "Qwen4 35B-A3B",
+        developer: { lab: "alibaba", name: "Alibaba", country: "CN" },
+        chosen: Option.none(),
+        rungs: ["qwen4-35b-a3b:gguf:eq1"],
+        meetsTarget: false,
+      } as unknown as OfferedRecommendation["recommendation"],
+      model: {
+        key: "qwen4-35b-a3b",
+        catalog: true,
+        name: "Qwen4 35B-A3B",
+        recommended: null,
+        quants: [{
+          key: "qwen4-35b-a3b:gguf:eq1",
+          bits: 1,
+          name: "EQ1",
+          repository: "magnitudedev/Qwen4-35B-A3B-Magnitude",
+          fits: true,
+          missingDiskBytes: 3_600_000_000,
+        }],
+      } as unknown as OfferedModel,
+    }
+    const byName = matchingRecommendations("qwen4", [lowDiskQwen4, ...offered], new Set())
+    expect(byName.map(entry => entry.model.key)).toEqual(["qwen4-35b-a3b"])
+    expect(byName[0]!.note).toContain("more free disk")
+    const byUrl = matchingRecommendations("https://huggingface.co/magnitudedev/Qwen4-35B-A3B-Magnitude", [lowDiskQwen4, ...offered], new Set())
+    expect(byUrl.map(entry => entry.model.key)).toEqual(["qwen4-35b-a3b"])
+  })
+
   it("matches pasted Hugging Face repository references and URLs", () => {
     expect(matchingRecommendations("https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF", offered, new Set()).map(entry => entry.model.key)).toEqual(["lfm3-1.7b"])
-    expect(matchingRecommendations("unsloth/gemma-4-12b-it-qat-gguf", offered, new Set()).map(entry => entry.model.key)).toEqual(["gemma-4-12b-it-qat"])
+    expect(matchingRecommendations("hf.co/LiquidAI/LFM3-1.7B-GGUF", offered, new Set()).map(entry => entry.model.key)).toEqual(["lfm3-1.7b"])
+    expect(matchingRecommendations("hf:LiquidAI/LFM3-1.7B-GGUF:Q4_0", offered, new Set()).map(entry => entry.model.key)).toEqual(["lfm3-1.7b"])
+    expect(matchingRecommendations("unsloth/gemma-4-12b-it-qat-gguf@main", offered, new Set()).map(entry => entry.model.key)).toEqual(["gemma-4-12b-it-qat"])
   })
 
   it("caps pinned results at three, notes already-owned quants, and deduplicates an explicit first offered model", () => {

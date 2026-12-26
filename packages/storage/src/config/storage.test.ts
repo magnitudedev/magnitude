@@ -115,4 +115,23 @@ describe("authored configuration boundary", () => {
       expect((await load()).modelIdleTimeoutMinutes).toEqual(Option.none())
     }
   })
+
+  it("decodes maxToolCallsPerTurn and recovers from invalid values", async () => {
+    const paths = makeGlobalStoragePaths(root)
+    const load = () => Effect.runPromise(Effect.gen(function* () {
+      const config = yield* makeConfigStorage()
+      return yield* config.load()
+    }).pipe(Effect.provide(dependencies())))
+
+    await Bun.write(paths.configFile, JSON.stringify({ maxToolCallsPerTurn: 250 }))
+    expect((await load()).maxToolCallsPerTurn).toEqual(Option.some(250))
+
+    await Bun.write(paths.configFile, JSON.stringify({ maxToolCallsPerTurn: null }))
+    expect((await load()).maxToolCallsPerTurn).toEqual(Option.some(null))
+
+    for (const invalid of [0, -5, 1.5, 100_001, "unlimited"]) {
+      await Bun.write(paths.configFile, JSON.stringify({ maxToolCallsPerTurn: invalid }))
+      expect((await load()).maxToolCallsPerTurn).toEqual(Option.none())
+    }
+  })
 })

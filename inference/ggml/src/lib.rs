@@ -6,6 +6,18 @@ use serde::{Deserialize, Serialize};
 
 pub mod tables;
 
+/// Canonical fixed seed (`"RHT2"`) selecting the universal 256-bit `RHT256`
+/// diagonal sign mask (`RHT256_NEG_MASK`) shared across all layers and roles.
+pub const RHT256_FIXED_SEED: u64 = 0x5248_5432;
+
+/// Universal fixed 256-bit `RHT256` negate mask (8 little-endian `u32` words):
+/// bit `i % 32` of word `i / 32` equals `1` iff element `i % 256` flips its
+/// IEEE-754 sign bit (`^ 0x8000_0000`) before the first WHT256 butterfly stage.
+pub const RHT256_NEG_MASK: [u32; 8] = [
+    0x20BC_34D8, 0xF2B4_2B43, 0x7C17_2A2E, 0x06F6_B8B3,
+    0x927E_0481, 0xA67B_A805, 0x2A8A_92A0, 0x363B_B1DB,
+];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[repr(u32)]
 pub enum Encoding {
@@ -57,11 +69,28 @@ pub enum Encoding {
     /// OCP E4M3, one byte a value with no block scale; a weight's scales, when it has them,
     /// are a tensor of their own.
     F8E4M3 = 43,
+    /// Elastic Matryoshka SignSwap trellis (`L=10, K=4, V=4`, `8:4:2:1` binary planes,
+    /// 1 UE4M3 scale + packed 10-bit init states + `p * 32` B MSB-first nibble planes per 256w).
+    /// Tensor type IDs live in the private `10100 + bits` namespace (`10105`/`10107` reserved
+    /// for `EQ5`/`EQ7`).
+    Elastic1 = 10101,
+    Elastic2 = 10102,
+    Elastic3 = 10103,
+    Elastic4 = 10104,
+    /// Residual Elastic zero-LUT Chunk 1 per 256w:
+    /// - `Elastic6` (`197 B`, 6.156 bpw): `Elastic2` Chunk 0 (`68 B`, 2 LUTs) + 1 B relative
+    ///   UE4M3 scale `S_lo = (S_hi / 16) * UE4M3(bytes[68])` + 128 B packed 4-bit symmetric
+    ///   mid-riser residual `q_lo = 2*c - 15` (`bytes[69..197]`).
+    /// - `Elastic8` (`263 B`, 8.219 bpw): `Elastic4` Chunk 0 (`134 B`, 4 LUTs) + 1 B relative
+    ///   UE4M3 scale `S_lo = (S_hi / 16) * UE4M3(bytes[134])` + 128 B packed 4-bit symmetric
+    ///   mid-riser residual `q_lo = 2*c - 15` (`bytes[135..263]`).
+    Elastic6 = 10106,
+    Elastic8 = 10108,
 }
 
 impl Encoding {
     /// Every encoding, in ggml id order.
-    pub const ALL: [Self; 36] = [
+    pub const ALL: [Self; 42] = [
         Self::F32,
         Self::F16,
         Self::Q4_0,
@@ -98,7 +127,26 @@ impl Encoding {
         Self::Q1_0,
         Self::Q2_0,
         Self::F8E4M3,
+        Self::Elastic1,
+        Self::Elastic2,
+        Self::Elastic3,
+        Self::Elastic4,
+        Self::Elastic6,
+        Self::Elastic8,
     ];
+
+    /// Whether `self` is an Elastic trellis weight encoding (`EQ1..EQ8`).
+    pub const fn is_elastic(self) -> bool {
+        matches!(
+            self,
+            Self::Elastic1
+                | Self::Elastic2
+                | Self::Elastic3
+                | Self::Elastic4
+                | Self::Elastic6
+                | Self::Elastic8
+        )
+    }
 
     /// The encoding of ggml type id `id`; `None` for an id no GGUF file may
     /// store.
@@ -145,6 +193,12 @@ impl Encoding {
             Self::Q1_0 => "Q1_0",
             Self::Q2_0 => "Q2_0",
             Self::F8E4M3 => "F8_E4M3",
+            Self::Elastic1 => "EQ1",
+            Self::Elastic2 => "EQ2",
+            Self::Elastic3 => "EQ3",
+            Self::Elastic4 => "EQ4",
+            Self::Elastic6 => "EQ6",
+            Self::Elastic8 => "EQ8",
         }
     }
 
@@ -184,7 +238,13 @@ impl Encoding {
             | Self::Iq1M
             | Self::Iq4Xs
             | Self::Tq1_0
-            | Self::Tq2_0 => 256,
+            | Self::Tq2_0
+            | Self::Elastic1
+            | Self::Elastic2
+            | Self::Elastic3
+            | Self::Elastic4
+            | Self::Elastic6
+            | Self::Elastic8 => 256,
         }
     }
 
@@ -201,20 +261,26 @@ impl Encoding {
             Self::Q8_0 => 34,
             Self::Q8_1 => 36,
             Self::Mxfp4 => 17,
+            Self::Elastic1 => 35,
             Self::Nvfp4 => 36,
             Self::Iq1S => 50,
             Self::Tq1_0 => 54,
             Self::Iq1M => 56,
             Self::Iq2Xxs | Self::Tq2_0 => 66,
+            Self::Elastic2 => 68,
             Self::Iq2Xs => 74,
             Self::Iq2S => 82,
             Self::Q2K => 84,
             Self::Iq3Xxs => 98,
+            Self::Elastic3 => 101,
             Self::Q3K | Self::Iq3S => 110,
+            Self::Elastic4 => 134,
             Self::Iq4Xs => 136,
             Self::Q4K => 144,
             Self::Q5K => 176,
+            Self::Elastic6 => 197,
             Self::Q6K => 210,
+            Self::Elastic8 => 263,
             Self::Q8K => 292,
         }
     }

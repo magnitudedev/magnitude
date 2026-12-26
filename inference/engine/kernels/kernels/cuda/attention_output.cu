@@ -10,7 +10,8 @@ SEISMIC_PROGRAMMATIC_DEPENDENCY
 // The gated head rows, read in place unless the output weight takes them as
 // NVFP4 operands, which the GEMV forms at M = 1 and the stage launch above.
 using Raw = projection::Plain<ELEMENT_OF(SEISMIC_ELEMENT_A), projection::AllRows>;
-using Pro = projection::Operands<projection::OperandRecipe<packets::W0_OPERAND_RECIPE>::RECIPE, Raw>;
+using BasePro = projection::Operands<projection::OperandRecipe<packets::W0_OPERAND_RECIPE>::RECIPE, Raw>;
+using Pro = projection::WithRht<SEISMIC_STATIC_RHT, BasePro>;
 // The residual join: the residual add, or (hyper-connection streams) the
 // scatter of the projection into each stream (mixed by the comb when the
 // inject row carries one), after the weight's second-level scale where it
@@ -18,7 +19,7 @@ using Pro = projection::Operands<projection::OperandRecipe<packets::W0_OPERAND_R
 using Round = projection::ConditionalRound<projection::Act>;
 using Output = projection::OutputOf<projection::Act, projection::AllRows, SEISMIC_DIM_SN, (SEISMIC_DIM_IN != 0),
                                     (SEISMIC_DIM_IN > SEISMIC_DIM_SN), Round>;
-using Scaling = projection::scaling<(SEISMIC_DIM_OS != 0)>;
+using Scaling = projection::scaling<(SEISMIC_DIM_OS != 0), (SEISMIC_DIM_OS > 1), false>;
 
 #define PROJECTION_G 1
 #define PROJECTION_M SEISMIC_DIM_M
@@ -28,10 +29,31 @@ using Scaling = projection::scaling<(SEISMIC_DIM_OS != 0)>;
 #define PROJECTION_WB projection::NoWeight
 #define PROJECTION_WEIGHT_TYPES projection::op::Types<packets::W0>
 #define PROJECTION_INT8 PACKETS_FORM_INT8(KERNEL_W0)
-#define PROJECTION_ROWS(g) Pro{Raw{SEISMIC_PTR(SEISMIC_BUFFER_GATED), SEISMIC_GATED_STRIDE_0, projection::AllRows{}}}
+#define PROJECTION_ROWS(g)                                                                                          \
+    projection::with_rht<SEISMIC_STATIC_RHT>(                                                                       \
+        BasePro{Raw{SEISMIC_PTR(SEISMIC_BUFFER_GATED), SEISMIC_GATED_STRIDE_0, projection::AllRows{}}})
 #define PROJECTION_PLACE(g) SEISMIC_PTR(SEISMIC_BUFFER_GATED)
 #define PROJECTION_PLACE_STRIDE SEISMIC_GATED_STRIDE_0
+#if SEISMIC_STATIC_RHT != 0 && defined(SEISMIC_BUFFER_SCRATCH_RHT_STAGED)
+#if defined(SEISMIC_FORMING_ATTENTION_OUTPUT_GEMV) || defined(SEISMIC_FORMING_ATTENTION_OUTPUT_GEMV16)
+#define PROJECTION_STAGING SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_RHT_STAGED)
+#elif defined(SEISMIC_FORMING_ATTENTION_OUTPUT_GEMM) || defined(SEISMIC_FORMING_ATTENTION_OUTPUT_GEMM_SMALL)
+#ifdef SEISMIC_BUFFER_SCRATCH_STAGED
+#define PROJECTION_STAGING                                                                                          \
+    (PROJECTION_S8 ? SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_STAGED) : SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_RHT_STAGED))
+#else
+#define PROJECTION_STAGING SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_RHT_STAGED)
+#endif
+#elif defined(SEISMIC_BUFFER_SCRATCH_STAGED)
 #define PROJECTION_STAGING SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_STAGED)
+#else
+#define PROJECTION_STAGING nullptr
+#endif
+#elif defined(SEISMIC_BUFFER_SCRATCH_STAGED)
+#define PROJECTION_STAGING SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_STAGED)
+#else
+#define PROJECTION_STAGING nullptr
+#endif
 #define PROJECTION_GROUPS SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_GROUPS)
 #define PROJECTION_PARTIALS(g, parts) reinterpret_cast<float *>(SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PARTIALS))
 #define PROJECTION_WEIGHTS(g) KERNEL_W0_AT(SEISMIC_PTR(SEISMIC_BUFFER_OUTPUT_WEIGHT)), projection::NoWeight{}
@@ -41,7 +63,24 @@ using Scaling = projection::scaling<(SEISMIC_DIM_OS != 0)>;
                      projection::AllRows{}, SEISMIC_RESULT_0_OUT,     \
                      SEISMIC_RESULT_0_STRIDE_0, reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_INJECT)), \
                      SEISMIC_INJECT_STRIDE_0, SEISMIC_DIM_D, Round{SEISMIC_PARAM_UNROUNDED != 0}),               \
-        projection::scale_factor(SEISMIC_PTR(SEISMIC_BUFFER_OUTPUT_SCALE), SEISMIC_DIM_OS, 0, 0), 1.0f)
+        projection::dense_scale_ref<(SEISMIC_DIM_OS > 1)>(                                                          \
+            SEISMIC_PTR(SEISMIC_BUFFER_OUTPUT_SCALE), SEISMIC_DIM_OS, SEISMIC_OUTPUT_SCALE_STRIDE_0),               \
+        projection::ScaleRef<false>{1.0f})
+
+#ifdef SEISMIC_FORMING_ATTENTION_OUTPUT_RHT_STAGE
+template <unsigned INT8, unsigned OPERAND>
+__global__ void attention_output_rht_stage(SEISMIC_KERNEL_PARAMS) {
+    seismic_dependency_start();
+    if (PROJECTION_M > projection::GEMV_ROWS) {
+        using Storage = typename projection::op::OperandsOf<OPERAND, PROJECTION_WEIGHT_TYPES>::type::Storage;
+        projection::form_row<Storage>(
+            PROJECTION_ROWS(0u), blockIdx.x, PROJECTION_K, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_RHT_STAGED));
+    } else {
+        projection::form_row(PROJECTION_ROWS(0u), blockIdx.x, PROJECTION_K,
+                             SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_RHT_STAGED));
+    }
+}
+#endif
 
 #ifdef SEISMIC_FORMING_ATTENTION_OUTPUT_STAGE
 template <unsigned INT8, unsigned K64, unsigned OPERAND>

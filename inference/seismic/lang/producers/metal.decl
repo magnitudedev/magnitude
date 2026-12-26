@@ -26,6 +26,7 @@ codes=odd planes=1.0 enter=pairs
 codes=unsigned|offset|twos planes=8.0 enter=bytes
 codes=table planes=4.0 enter=bytes:128
 codes=grid values=i8 enter=pairs
+codes=trellis planes=1.0|2.0|3.0|4.0 enter=bytes:128
 
 # The forms that take lane codes with the local codes of the scales plane;
 # PACK also with those its grid entries carry (`packing_factors`).
@@ -48,3 +49,4 @@ codes=offset planes=2.1 locals=plane:offset
 codes=unsigned|offset planes=2.0|4.0 locals=direct
 codes=table planes=4.0 locals=direct
 codes=twos planes=8.0 locals=direct
+codes=trellis planes=1.0|2.0|3.0|4.0 locals=direct

@@ -425,11 +425,15 @@ void shape_histogram_clear(uint bins) {
 uint64_t shape_top_p_target(float top_p, uint64_t total) {
     if (top_p <= 0.0 || total == 0ul)
         return 0ul;
-    int exponent;
-    const float fraction = frexp(top_p, exponent);
-    // Below 2^24: a 32-bit conversion, as formation admits no float
-    // converted to a 64-bit integer.
-    const uint64_t m = uint64_t(uint(ldexp(fraction, 24)));
+    // Exact IEEE-754 mantissa/exponent split without `OpExtInst Frexp`/`Ldexp`:
+    // subnormal `top_p` has `exponent <= -126` (`shift >= 150 >= 128`), so
+    // `ceil(top_p * total) == 1`.
+    const uint bits = floatBitsToUint(top_p);
+    const int biased = int((bits >> 23u) & 0xffu);
+    if (biased == 0)
+        return 1ul;
+    const int exponent = biased - 126;
+    const uint64_t m = uint64_t((bits & 0x7fffffu) | 0x800000u);
     const int shift = 24 - exponent;
     const uint64_t low_part = m * (total & 0xffffffffUL);
     const uint64_t mid = m * (total >> 32);

@@ -1,4 +1,5 @@
 import { Effect, Option } from "effect"
+import { isExecutableFile } from "../executable"
 import type { HarnessConnectionPaths } from "../paths"
 import { CHAT_COMPLETIONS_API, LOCAL_TOKEN, OPENAI_BASE_URL, defineConnector, magnitudeSelection, readOr, qualifiedModelSelection, removeJsoncPaths, splitQualifiedModelSelection, updateJsonc, writeIfChanged } from "../shared"
 import type { HarnessCompanionPackage, HarnessConnectionSpec } from "../contract"
@@ -50,6 +51,10 @@ export const makePiConnector = (
   id: "pi",
   name: "Pi",
   executable: "pi",
+  fallbackInstallation: () => {
+    const executable = paths.piExecutables.find(candidate => isExecutableFile(candidate))
+    return executable === undefined ? undefined : { executable, probeVersion: true }
+  },
   skillInstallationTarget: "shared-agents",
   skillRequired: true,
   ...(options.companion ? { companion: options.companion } : options.packageSource ? { companion: makePiCompanion(paths, options.packageSource) } : {}),

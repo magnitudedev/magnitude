@@ -1,7 +1,7 @@
 import { Array as Arr, Option, Schema } from "effect"
 import { Projection, type SignalEmitter } from "@magnitudedev/event-engine"
 import { MessageId, StepId, TurnId } from "@magnitudedev/acn-protocol/schemas/identifier"
-import { MAX_TOOL_CALLS_PER_TURN } from "@magnitudedev/acn-protocol/schemas/transcript"
+import { DEFAULT_MAX_TOOL_CALLS_PER_TURN, MaxToolCallsPerTurn } from "@magnitudedev/acn-protocol/schemas/transcript"
 import { AgentEngine, DeliveryNeeded, StepRequested, TurnIdle } from "../engine"
 import { exceedsContext, MAX_CONSECUTIVE_FAILURES, retryable, retryDelayMs } from "../policy"
 
@@ -10,6 +10,7 @@ const Running = Schema.TaggedStruct("running", {
   step: Schema.Option(StepId),
   stepCalls: Schema.Number,
   toolCalls: Schema.Number,
+  toolCallLimit: MaxToolCallsPerTurn,
   failures: Schema.Number,
 })
 type Running = typeof Running.Type
@@ -25,6 +26,12 @@ const idle = { _tag: "idle" } as const
 /** The running turn, if one runs. */
 export const runningTurn = (state: TurnState): Option.Option<Running> =>
   state.turn._tag === "running" ? Option.some(state.turn) : Option.none()
+
+/** Returns the configured tool-call cap if this running turn has reached it, or `None` otherwise. */
+export const toolCallLimitHit = (turn: Running): Option.Option<number> =>
+  turn.toolCallLimit !== null && turn.toolCalls >= turn.toolCallLimit
+    ? Option.some(turn.toolCallLimit)
+    : Option.none()
 
 /**
  * Pure durable turn lifecycle projection (zero ambients, zero I/O).
@@ -64,6 +71,7 @@ export const Turn = AgentEngine.Projection.singleton({
             step: Option.none(),
             stepCalls: 0,
             toolCalls: 0,
+            toolCallLimit: Option.getOrElse(event.maxToolCalls, () => DEFAULT_MAX_TOOL_CALLS_PER_TURN),
             failures: 0,
           },
           0,
@@ -112,7 +120,7 @@ export const Turn = AgentEngine.Projection.singleton({
                 return Projection.set<TurnState>({ ...state, turn: { ...ended, failures } })
               }
               case "completed": {
-                if (turn.toolCalls >= MAX_TOOL_CALLS_PER_TURN) {
+                if (Option.isSome(toolCallLimitHit(turn))) {
                   // Tool-call cap reached: TurnWorker immediately emits `turn_ended { completed { limit: "tool_calls" } }`.
                   return Projection.set<TurnState>({ ...state, turn: { ...ended, failures: 0 } })
                 }

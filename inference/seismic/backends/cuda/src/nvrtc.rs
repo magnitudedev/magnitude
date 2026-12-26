@@ -22,7 +22,7 @@
 //! directory first, so NVRTC never resolves them through the dynamic loader's
 //! ambient search.
 
-use libloading::Library;
+use seismic_native_target::library::LoadedLibrary;
 use seismic_native_target::ToolchainUnavailable;
 use std::ffi::{c_char, c_int, CStr, CString};
 use std::path::{Path, PathBuf};
@@ -104,8 +104,8 @@ struct Nvrtc {
     /// `(major, minor)` as reported by the loaded library.
     release: (u32, u32),
     /// Keeps the builtins bound for NVRTC's by-name open.
-    _builtins: Library,
-    _library: Library,
+    _builtins: LoadedLibrary,
+    _library: LoadedLibrary,
 }
 
 // Function pointers into libraries kept alive by the same value. NVRTC
@@ -211,7 +211,7 @@ fn validate_release(
     Ok((major, minor))
 }
 
-fn open(directory: &Path, library: &str) -> Result<(PathBuf, Library), ToolchainUnavailable> {
+fn open(directory: &Path, library: &str) -> Result<(PathBuf, LoadedLibrary), ToolchainUnavailable> {
     let path = directory.join(library);
     if !path.is_file() {
         return Err(ToolchainUnavailable::Missing {
@@ -219,14 +219,17 @@ fn open(directory: &Path, library: &str) -> Result<(PathBuf, Library), Toolchain
             directory: directory.to_path_buf(),
         });
     }
-    // Both libraries are NVIDIA's documented redistributable C ABI.
-    let loaded =
-        unsafe { Library::new(&path) }.map_err(|error| ToolchainUnavailable::Unusable {
+    // Both libraries are NVIDIA's documented redistributable C ABI. On Windows,
+    // `open_from_directory` pins dependency search to `directory`, AppDir, and
+    // System32 (`LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS`).
+    let loaded = unsafe { LoadedLibrary::open_from_directory(directory, library) }.map_err(|error| {
+        ToolchainUnavailable::Unusable {
             library: library.to_owned(),
             path: path.clone(),
             reason: error.to_string(),
-        })?;
-    Ok((path, loaded))
+        }
+    })?;
+    Ok((loaded.path().to_path_buf(), loaded))
 }
 
 fn load_from(source: &NvrtcSource) -> Result<Nvrtc, ToolchainUnavailable> {

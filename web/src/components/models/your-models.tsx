@@ -1,6 +1,6 @@
 import { Fragment, useEffect, useRef, useState, type ReactNode } from "react"
 import { ArrowRightIcon, CaretDownIcon, CaretRightIcon, ChatCircleIcon, CheckIcon, CubeIcon, DotsThreeIcon, EyeIcon, EyeSlashIcon, FolderOpenIcon, FunnelSimpleIcon, MagnifyingGlassIcon, PlusIcon, TrashIcon, WarningCircleIcon } from "@phosphor-icons/react"
-import { filterAndSortModels, formatContext, formatStorageSize, type LocalModelSort, type ModelMetrics } from "@magnitudedev/client-common"
+import { filterAndSortModels, formatContext, formatStorageSize, PENDING_DRAFTER_LABEL, type LocalModelSort, type ModelMetrics } from "@magnitudedev/client-common"
 import { Button } from "../ui/button"
 import { Input } from "../ui/input"
 import { Dialog, DialogContent, DialogTitle } from "../ui/dialog"
@@ -24,6 +24,9 @@ export interface OwnedModel {
   readonly location: string | null
   readonly found: boolean
   readonly drafter: { readonly method: string; readonly sizeBytes: number | null; readonly attached: boolean } | null
+  readonly drafterPending?: boolean
+  readonly drafterWithheldNote?: string | null
+  readonly drafterBlocksFit?: boolean
   readonly drafterChoosable: boolean
   readonly searchText: string
   readonly unsupported: string | null
@@ -179,13 +182,19 @@ function QuantLine({ model }: { model: OwnedModel }) {
 }
 
 /** What opening a model shows: how it runs here, then where it came from and what goes with it. */
-function Details({ model, onDrafter, onContext, onQuickContext }: {
+function Details({ model, onDrafter, onDisableDrafter, onContext, onQuickContext }: {
   model: OwnedModel
   onDrafter: () => void
+  onDisableDrafter?: () => void
   onContext?: () => void
   onQuickContext?: (tokens: number) => void
 }) {
   const tightFit = !model.quant.fits ? model.quant.tightFitContext : null
+  const pinnedDrafterDoesNotFit = !model.quant.fits
+    && !model.quant.measuring
+    && model.quant.assessmentStatus === "DoesNotFit"
+    && tightFit == null
+    && model.drafterBlocksFit === true
   const contextLabel = model.quant.customContext != null
     ? <span className="inline-flex items-center gap-1.5 text-slate-700 dark:text-slate-300">
         <span className="rounded border border-slate-300 px-1.5 text-[11px] font-medium tabular-nums text-slate-600 dark:border-slate-600 dark:text-slate-300">
@@ -231,11 +240,17 @@ function Details({ model, onDrafter, onContext, onQuickContext }: {
         {onContext && <Button size="xs" variant="ghost" onClick={event => { event.stopPropagation(); onContext() }}>Change…</Button>}
       </span>
     )] as const] : []),
-    ["Drafter", <span className="flex items-center gap-2">
-      {model.drafter === null ? <span className="text-slate-500">None</span>
-        : model.drafter.attached ? <span className="rounded border border-slate-300 px-1.5 text-[11px] font-medium text-slate-600 dark:border-slate-600 dark:text-slate-300">{model.drafter.method}{model.drafter.sizeBytes !== null && ` · ${formatStorageSize(model.drafter.sizeBytes)}`}</span>
-        : model.drafterChoosable && <Button size="xs" variant="outline" onClick={event => { event.stopPropagation(); onDrafter() }}><PlusIcon />Add {model.drafter.method} drafter{model.drafter.sizeBytes !== null && ` · ${formatStorageSize(model.drafter.sizeBytes)}`}</Button>}
-      {model.drafterChoosable && (model.drafter === null || model.drafter.attached) && <Button size="xs" variant="ghost" onClick={event => { event.stopPropagation(); onDrafter() }}>{model.drafter === null ? "Choose…" : "Change…"}</Button>}
+    ["Drafter", <span className="flex flex-wrap items-center gap-2">
+      {model.drafter !== null
+        ? model.drafter.attached
+          ? <span className="rounded border border-slate-300 px-1.5 text-[11px] font-medium text-slate-600 dark:border-slate-600 dark:text-slate-300">{model.drafter.method}{model.drafter.sizeBytes !== null && model.drafter.sizeBytes > 0 && ` · ${formatStorageSize(model.drafter.sizeBytes)}`}</span>
+          : model.drafterChoosable && <Button size="xs" variant="outline" onClick={event => { event.stopPropagation(); onDrafter() }}><PlusIcon />Add {model.drafter.method} drafter{model.drafter.sizeBytes !== null && model.drafter.sizeBytes > 0 && ` · ${formatStorageSize(model.drafter.sizeBytes)}`}</Button>
+        : model.drafterPending
+          ? <span className="text-slate-500">{PENDING_DRAFTER_LABEL}</span>
+          : model.drafterWithheldNote
+            ? <span className="text-slate-500">{model.drafterWithheldNote}</span>
+            : <span className="text-slate-500">None</span>}
+      {model.drafterChoosable && (model.drafter === null || model.drafter.attached) && !model.drafterPending && <Button size="xs" variant="ghost" onClick={event => { event.stopPropagation(); onDrafter() }}>{model.drafter === null ? "Choose…" : "Change…"}</Button>}
     </span>],
     ...(model.failure ? [["Last failure", <span className="block min-w-0 flex-1"><span className={model.failure.severity === "info" ? "text-slate-600 dark:text-slate-400" : "text-red-600 dark:text-red-400"}>{model.failure.summary}</span>{model.failure.detail && <FailureDetails text={model.failure.detail} />}</span>] as const] : []),
     ...(model.developer ? [["Developer", <span className="text-slate-700 dark:text-slate-300">{model.developer}{model.license && <span className="text-slate-500"> · {model.license}</span>}</span>] as const] : []),
@@ -244,13 +259,22 @@ function Details({ model, onDrafter, onContext, onQuickContext }: {
     {model.quant.fits ? <PlacementBar quant={model.quant} />
       : model.unsupported !== null ? <p className="text-xs text-slate-500">{model.unsupported}</p>
       : model.assessmentFailure !== null ? <p className="text-xs text-red-600 dark:text-red-400">{model.assessmentFailure}</p>
+      : pinnedDrafterDoesNotFit ? (
+        <div className="inline-flex flex-wrap items-center gap-2 rounded-md border border-orange-200 bg-orange-200/10 px-2.5 py-1.5 text-xs dark:border-orange-700/50 dark:bg-orange-700/10">
+          <WarningCircleIcon aria-hidden="true" className="size-3.5 shrink-0 text-orange-600 dark:text-orange-400" />
+          <span className="text-slate-800 dark:text-slate-200">Doesn’t fit with this drafter.</span>
+          <Button size="xs" variant="outline" onClick={event => { event.stopPropagation(); (onDisableDrafter ?? onDrafter)() }}>
+            Turn off drafter
+          </Button>
+        </div>
+      )
       : <p className="text-xs text-slate-500">{model.quant.measuring
           ? "Measuring how it runs on your machine…"
           : model.quant.assessmentStatus === "Unassessed"
             ? "Not assessed yet."
             : model.quant.assessmentStatus === "Unsupported"
               ? "Unsupported on this computer."
-              : tightFit ? "Doesn’t fit at 32K context." : "Doesn’t fit on this computer"}</p>}
+              : tightFit ? `Doesn’t fit at ${formatContext(model.quant.customContext ?? 32_768)} context.` : "Doesn’t fit on this computer"}</p>}
     <dl className="grid grid-cols-[80px_minmax(0,1fr)] items-center gap-x-4 gap-y-2 text-xs">
       {rows.map(([label, value]) => <Fragment key={label}><dt className="text-slate-500">{label}</dt><dd className="flex min-w-0 items-center">{value}</dd></Fragment>)}
     </dl>
@@ -356,13 +380,14 @@ export function ExploreKickoutCard({ onExplore }: { onExplore: () => void }) {
  * The user's visible models: one row each, opened in place, with search and filters for this list only. It is shown
  * only while some model is visible, so "No models match." means the search or filters left none.
  */
-export function YourModels({ models, action, onChatSettings, hasChatSettings, onExploreQuants, onHide, onRemove, onDrafter, onContext, onQuickContext, onOpenFolders, defaultOpen = null }: {
+export function YourModels({ models, action, onChatSettings, hasChatSettings, onExploreQuants, onHide, onRemove, onDrafter, onDisableDrafter, onContext, onQuickContext, onOpenFolders, defaultOpen = null }: {
   models: readonly OwnedModel[]; action: (model: OwnedModel) => ReactNode; onExploreQuants: (model: OwnedModel) => void
   /** Opens a model's chat settings; offered only where hasChatSettings says chat can use the model. */
   onChatSettings?: (model: OwnedModel) => void
   hasChatSettings?: (model: OwnedModel) => boolean
   onHide?: (model: OwnedModel) => void
   onRemove: (model: OwnedModel) => void; onDrafter: (model: OwnedModel) => void
+  onDisableDrafter?: (model: OwnedModel) => void
   onContext?: (model: OwnedModel) => void
   onQuickContext?: (model: OwnedModel, tokens: number) => void
   onOpenFolders?: () => void
@@ -421,7 +446,7 @@ export function YourModels({ models, action, onChatSettings, hasChatSettings, on
               onRemove={() => onRemove(model)}
             />
           </div>
-          {isOpen && <div className="px-4 pb-5 pl-[60px] pr-16"><Details model={model} onDrafter={() => onDrafter(model)} onContext={onContext ? () => onContext(model) : undefined} onQuickContext={onQuickContext ? (tokens) => onQuickContext(model, tokens) : undefined} /></div>}
+          {isOpen && <div className="px-4 pb-5 pl-[60px] pr-16"><Details model={model} onDrafter={() => onDrafter(model)} onDisableDrafter={onDisableDrafter ? () => onDisableDrafter(model) : undefined} onContext={onContext ? () => onContext(model) : undefined} onQuickContext={onQuickContext ? (tokens) => onQuickContext(model, tokens) : undefined} /></div>}
         </div>
       })}
     </div>

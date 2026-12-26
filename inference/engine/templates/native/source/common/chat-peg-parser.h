@@ -130,6 +130,12 @@ class common_chat_peg_builder : public common_peg_parser_builder {
     // Return a parser that parses all elements of tag, but leading and trailing spaces are optional
     common_peg_parser optspace(const std::string & tag);
 
+    // Consume an optional leading stray reasoning-closing tag (with optional
+    // surrounding whitespace) when reasoning was already disabled/closed before
+    // generation. Emits nothing in GBNF so constrained generation never invites
+    // a stray tag and never introduces whitespace/content ambiguity.
+    common_peg_parser stray_reasoning_close(const std::string & close_tag);
+
     // Legacy-compatible helper for building standard JSON tool calls
     // Used by tests and manual parsers
     // name_key/args_key: JSON key names for function name and arguments

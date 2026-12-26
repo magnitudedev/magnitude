@@ -249,20 +249,18 @@ impl Cgroups {
 }
 
 /// OOM-safety reserve below a hard Linux memory ceiling (a cgroup's
-/// `memory.max` / `hierarchical_memory_limit`, or a swapless host's
-/// `MemTotal` when `SwapTotal == 0`): unlike a swap-backed host where kswapd
-/// can page out anonymous spikes, a hard cgroup limit or a swapless host has
-/// no anonymous escape valve and OOM-kills immediately on overrun. Soft
+/// `memory.max` / `hierarchical_memory_limit`, bare-metal host `MemTotal`, or
+/// NUMA `cpuset.mems` node `MemTotal`): `clean_cache` credits 100% of
+/// `Active(file)`, so hot mapped executables, kernel PTE/slab allocations, and
+/// uncharged serving/driver RSS are protected uniformly by this floor. Soft
 /// `memory.high` is a kernel reclaim/throttle watermark that never invokes
 /// the OOM killer, so it does not subtract this floor.
 ///
-/// Reserves `min(limit / 12, 2 GiB)` when a cgroup can spill anonymous
-/// bursts to swap, and `min(limit / 12, 4 GiB)` when swap is explicitly
-/// disabled (`memory.swap.max == 0` in cgroup v2, `memsw == limit` in cgroup
-/// v1, or `SwapTotal == 0` on the host), where uncharged serving/driver RSS,
-/// kernel PTE/slab allocations, and mapped executable fault-ins cannot page
-/// out and otherwise thrash `file_mapped` until OOM-kill. Reserves `0` on
-/// tiny synthetic limits (`< 64 MiB`).
+/// Reserves `min(limit / 12, 2 GiB)` when swap is enabled, and
+/// `min(limit / 12, 4 GiB)` when swap is explicitly disabled
+/// (`memory.swap.max == 0` in cgroup v2, `memsw == limit` in cgroup v1, or
+/// `SwapTotal == 0` on the host), where anonymous spikes have no escape valve.
+/// Reserves `0` on tiny synthetic limits (`< 64 MiB`).
 pub(super) fn oom_floor(limit_bytes: u64, swap_disabled: bool) -> u64 {
     const MIB: u64 = 1 << 20;
     const GIB: u64 = 1 << 30;
@@ -472,14 +470,21 @@ fn allowed_nodes(sys: &impl Sys, status: &str) -> Option<Limit> {
             .filter_map(|line| line.splitn(3, ' ').nth(2))
             .collect::<Vec<_>>()
             .join("\n");
-        total += kib_field(&meminfo, "MemTotal:")?;
-        free += kib_field(&meminfo, "MemFree:")?;
+        let node_total = kib_field(&meminfo, "MemTotal:")?;
+        let node_free = kib_field(&meminfo, "MemFree:")?;
+        total += node_total;
+        free += node_free;
         cache += clean_cache(
             ["Active(file):", "Inactive(file):", "Dirty:", "Writeback:"]
                 .map(|name| kib_field(&meminfo, name)),
         );
-        misc_reclaimable = misc_reclaimable
-            .saturating_add(super::memory::kernel_misc_reclaimable(Some(&meminfo)));
+        misc_reclaimable = misc_reclaimable.saturating_add(
+            super::memory::bounded_kernel_misc_reclaimable(
+                node_total,
+                node_free.min(node_total),
+                Some(&meminfo),
+            ),
+        );
     }
     let (zone_floor, _, cma_total, cma_free) = super::memory::nodes_info(sys, &nodes, total);
     let cma_total = cma_total.max(cma_free);
@@ -494,11 +499,7 @@ fn allowed_nodes(sys: &impl Sys, status: &str) -> Option<Limit> {
         .text(Path::new("/proc/meminfo"))
         .and_then(|meminfo| kib_field(&meminfo, "SwapTotal:"))
         == Some(0);
-    let floor = if swap_disabled {
-        zone_floor.max(oom_floor(total, true))
-    } else {
-        zone_floor
-    };
+    let floor = zone_floor.max(oom_floor(total, swap_disabled));
     Some(Limit {
         kind: ProcessLimitKind::AllowedNodes { nodes },
         limit_bytes: total,

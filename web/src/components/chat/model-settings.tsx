@@ -24,6 +24,7 @@ import { ModelSettingsPicker } from "./model-settings-picker"
 import { chatModelsPending, useChatModels } from "./served-models"
 import { ChatModelSettingsSkeleton } from "./skeletons"
 import { errorText } from "./shared"
+import { ToolCallLimitRow } from "./tool-call-limit"
 
 const SAVE_DELAY_MS = 400
 
@@ -43,7 +44,7 @@ function customFields(settings: SessionRequestSettings, model: InferenceModel) {
  */
 export const chatSettingsTarget = Atom.keepAlive(Atom.make<string | null>(null))
 
-function DefaultPermissions() {
+function ChatGeneralSettings() {
   const { Configuration } = useAgentClient()
   const current = useAtomValue(Configuration.GetDefaultChatMode({})).result
   const save = useAtomSet(Configuration.SetDefaultChatMode)
@@ -59,6 +60,7 @@ function DefaultPermissions() {
           <SelectContent>{permissionOptions.map(({ value, label }) => <SelectItem key={value} value={value}>{label}</SelectItem>)}</SelectContent>
         </Select>
       )} />
+    <ToolCallLimitRow />
   </SettingsGroup>
 }
 
@@ -66,7 +68,7 @@ type ChatSettingsProps = { onOpenModels?: () => void; initialModel?: string }
 
 export function ChatModelSettings(props: ChatSettingsProps) {
   return <>
-    <DefaultPermissions />
+    <ChatGeneralSettings />
     <PerModelSettings {...props} />
   </>
 }

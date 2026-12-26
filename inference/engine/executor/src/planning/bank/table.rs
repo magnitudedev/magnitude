@@ -170,7 +170,7 @@ pub(super) fn stored_rows(descriptor: &magnitude_family_contracts::WeightDescrip
     let mut grid_row_tile: Option<u64> = None;
     for transform in &descriptor.transforms {
         match transform {
-            ImportTransform::ScaleByTensor { .. } => {}
+            ImportTransform::ScaleByTensor { .. } | ImportTransform::ScaleByRow { .. } => {}
             ImportTransform::ScaleBlocks { tile, .. } => grid_row_tile = Some(tile[0]),
             ImportTransform::Rows(range) => {
                 start = range.start;

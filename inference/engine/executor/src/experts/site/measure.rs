@@ -29,11 +29,17 @@ pub(crate) fn measure_cpu_site(charges: &seismic::Charges, form: &crate::assessm
         SiteRecords::new(views, rows, columns, record.resident)
     };
     let tensors = SiteTensors { gate: form.record.gate.map(records).transpose()?, up: records(form.record.up)?, down: records(form.record.down)? };
-    let shape = super::SiteShape::of(form, form.input_basis.then_some((0, 0)))?;
+    let shape = super::SiteShape::of(
+        form,
+        form.input_basis.then_some((
+            magnitude_kernels::cpu_library::cpu::lib::core::rht::RHT256_FIXED_SEED,
+            0,
+        )),
+    )?;
     let output_norm = shape
         .expert_output_norm
         .map(|_| vec![1.0f32; shape.experts * shape.hidden].into());
-    let scales = SiteScales { gate: None, up: None, output_norm };
+    let scales = SiteScales { gate: None, up: None, down: None, output_norm };
     let owned = || super::SiteLayer::owned(charges, tensors.clone(), scales.clone(), shape);
     let machine = super::Machine::discover(&charges.device(), 0.)?;
     let request = (shape.choices.min(tensors.up.count()), 1);

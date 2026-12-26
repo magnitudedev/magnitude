@@ -254,7 +254,7 @@ static value test_compare_fn(const func_args & args) {
     return mk_val<value_bool>(value_compare(args.get_pos(0), args.get_pos(1), op));
 }
 
-static value from_json(const common_json & j, bool mark_input, int depth = 0);
+static value from_json(const common_json & j, bool mark_input, int depth = 0, size_t * node_count = nullptr);
 
 // The value an item is compared by in `sort`, `unique`, `min`, `max` and `dictsort`, as Jinja's
 // `make_attrgetter(..., postprocess=ignore_case)`: the item's `attribute` (an index of an array or a
@@ -766,10 +766,7 @@ const func_builtins & global_builtins() {
             if (count > args.ctx.state->max_collection_size) {
                 throw raised_exception("range() size exceeds limit (" + std::to_string(args.ctx.state->max_collection_size) + ")");
             }
-            if (count > args.ctx.state->max_steps || args.ctx.state->steps > args.ctx.state->max_steps - count) {
-                throw std::runtime_error("template execution exceeded step limit (" + std::to_string(args.ctx.state->max_steps) + ")");
-            }
-            args.ctx.state->steps += static_cast<size_t>(count);
+            args.ctx.state->check_step(static_cast<size_t>(count));
             out->val_arr.reserve(static_cast<size_t>(count));
             int64_t curr = start;
             for (uint64_t k = 0; k < count; ++k) {
@@ -2294,9 +2291,12 @@ const func_builtins & value_undefined_t::get_builtins() const {
 //////////////////////////////////
 
 
-static value from_json(const common_json & j, bool mark_input, int depth) {
+static value from_json(const common_json & j, bool mark_input, int depth, size_t * node_count) {
     if (depth > JINJA_RECURSIVE_LIMIT) {
         throw std::runtime_error("from_json: maximum recursion depth exceeded");
+    }
+    if (node_count) {
+        ++(*node_count);
     }
     if (j.is_null()) {
         return mk_val<value_none>();
@@ -2315,13 +2315,13 @@ static value from_json(const common_json & j, bool mark_input, int depth) {
     } else if (j.is_array()) {
         auto arr = mk_val<value_array>();
         for (const auto & item : j) {
-            arr->push_back(from_json(item, mark_input, depth + 1));
+            arr->push_back(from_json(item, mark_input, depth + 1, node_count));
         }
         return arr;
     } else if (j.is_object()) {
         auto obj = mk_val<value_object>();
         for (auto it = j.begin(); it != j.end(); ++it) {
-            obj->insert(it.key(), from_json(it.value(), mark_input, depth + 1));
+            obj->insert(it.key(), from_json(it.value(), mark_input, depth + 1, node_count));
         }
         return obj;
     } else {
@@ -2403,10 +2403,16 @@ void global_from_json(context & ctx, const common_json & json_obj, bool mark_inp
     if (json_obj.is_null() || !json_obj.is_object()) {
         throw std::runtime_error("global_from_json: input JSON value must be an object");
     }
+    size_t max_array_len = 0;
+    size_t total_nodes = 0;
     for (auto it = json_obj.begin(); it != json_obj.end(); ++it) {
         JJ_DEBUG("global_from_json: setting key '%s'", it.key().c_str());
-        ctx.set_val(it.key(), from_json(it.value(), mark_input));
+        if (it.value().is_array() && it.value().size() > max_array_len) {
+            max_array_len = it.value().size();
+        }
+        ctx.set_val(it.key(), from_json(it.value(), mark_input, 0, &total_nodes));
     }
+    ctx.state->scale_step_budget(max_array_len, total_nodes);
 }
 
 // a float as Python's repr() and str() write it: the shortest digits that read back as the same value

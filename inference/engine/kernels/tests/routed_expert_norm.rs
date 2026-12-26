@@ -234,7 +234,12 @@ fn native_resident_flight0_down_project_expert_norm_sited_pipeline() {
         let mut proj_spec = seismic::NativeSpecialization::new();
         let mut sited_spec = seismic::NativeSpecialization::new();
         if !is_cpu {
-            proj_spec = proj_spec.with_static("H", h).with_static("K", k).with_static("F", f);
+            proj_spec = proj_spec
+                .with_static("H", h)
+                .with_static("K", k)
+                .with_static("F", f)
+                .with_static("DS", 0)
+                .with_static("DR", 0);
             sited_spec = sited_spec.with_static("H", h).with_static("K", k);
         }
 
@@ -271,6 +276,7 @@ fn native_resident_flight0_down_project_expert_norm_sited_pipeline() {
         let sources = seismic::Tensor::zeros(&charges, i32_el, &[0, m, k]).unwrap();
         let expert_down = tensor(&device, DType::BF16, &[e, h, f], &down_vals);
         let tier_down = seismic::Tensor::zeros(&charges, bf16, &[0, h, f]).unwrap();
+        let down_scale = tensor(&device, DType::F32, &[0, 0], &[]);
         // FLIGHT = 0, P = 0: empty routing table, zero step.
         let empty_routing = seismic::Tensor::zeros(&charges, i32_el, &[0, constants::ROUTING_WORDS(0)]).unwrap();
         let step = seismic::Tensor::zeros(&charges, i32_el, &[constants::STEP_WORDS]).unwrap();
@@ -283,6 +289,7 @@ fn native_resident_flight0_down_project_expert_norm_sited_pipeline() {
                 sources: &sources,
                 expert_down: &expert_down,
                 tier_down: &tier_down,
+                down_scale: &down_scale,
                 routing: &empty_routing,
                 step: &step,
                 mode: 0,
@@ -1126,6 +1133,9 @@ fn native_routed_experts_up_mxfp4_relu_squared_large_activation_stays_finite() {
                 .with_static("F", f)
                 .with_static("T", tile)
                 .with_static("US", 0)
+                .with_static("UR", 0)
+                .with_static("DS", 0)
+                .with_static("DR", 0)
                 .with_static("CD", 1)
                 .with_static("RHT", 0);
         }
@@ -1199,7 +1209,8 @@ fn native_routed_experts_up_mxfp4_relu_squared_large_activation_stays_finite() {
         let expert_down = make_mxfp4(e, h, f, 117, 0x606_0002);
         let empty_map = i32_tensor(&device, &[0, constants::MAP_WORDS], &[]);
         let empty_step = i32_tensor(&device, &[0], &[]);
-        let up_scale = tensor(&device, DType::F32, &[0], &[]);
+        let up_scale = tensor(&device, DType::F32, &[0, 0], &[]);
+        let down_scale = tensor(&device, DType::F32, &[0, 0], &[]);
         let chunk_div = i32_tensor(&device, &[0, 1], &[]);
         let rht = i32_tensor(&device, &[0, 0], &[]);
 
@@ -1218,6 +1229,7 @@ fn native_routed_experts_up_mxfp4_relu_squared_large_activation_stays_finite() {
                 records_up: &expert_up,
                 records_down: &expert_down,
                 up_scale: &up_scale,
+                down_scale: &down_scale,
                 activation: 2, // ReluSquared
                 chunk_div: &chunk_div,
                 rht: &rht,

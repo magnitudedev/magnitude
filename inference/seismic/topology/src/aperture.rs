@@ -207,6 +207,46 @@ pub const fn discrete_host_aperture_usable(
     ))
 }
 
+/// Multiplier applied to aggregate non-local WDDM aperture consumption per
+/// pinned host byte when `shared_host_ranks` concurrent ranks share one
+/// process:
+/// - Windows WDDM (`is_wddm == true`, `shared_host_ranks > 1`): pinned host
+///   allocations under multi-adapter UVA (CUDA/Vulkan) are charged against
+///   every active WDDM adapter's non-local segment (`P`-way accounting), so
+///   each pinned byte consumes `P` bytes of aggregate WDDM non-local budget
+///   (#714).
+/// - Single-rank or non-WDDM (Linux Vulkan GTT): `1`.
+pub const fn wddm_shared_aperture_multiplier(is_wddm: bool, shared_host_ranks: usize) -> u64 {
+    if is_wddm && shared_host_ranks > 1 {
+        shared_host_ranks as u64
+    } else {
+        1
+    }
+}
+
+/// Per-rank usable share of a discrete host-RAM aperture across
+/// `shared_host_ranks` concurrent ranks in one process:
+/// - `shared_host_ranks <= 1`: full `usable`.
+/// - Non-WDDM (Linux Vulkan GTT): `usable / P` so aggregate pinned host
+///   storage across `P` ranks stays within `usable`.
+/// - Windows WDDM (`is_wddm == true`, `P >= 2`): `usable / (P * P)` so
+///   aggregate pinned host storage across `P` ranks stays within `usable / P`,
+///   and `P`-way WDDM non-local accounting across all `P` adapters stays within
+///   `usable` (leaving remaining free `HostRam` for pageable `HostOverflow`,
+///   which consumes zero WDDM non-local aperture, #714).
+pub const fn shared_discrete_host_aperture_share(
+    is_wddm: bool,
+    usable: u64,
+    shared_host_ranks: usize,
+) -> u64 {
+    if shared_host_ranks <= 1 {
+        return usable;
+    }
+    let p = shared_host_ranks as u64;
+    let denom = p.saturating_mul(wddm_shared_aperture_multiplier(is_wddm, shared_host_ranks));
+    usable / denom
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -327,5 +367,38 @@ mod tests {
             assert!(r_lo <= r_hi, "reserve monotone across {lo} -> {hi}");
             assert!(lo - r_lo <= hi - r_hi, "usable monotone across {lo} -> {hi}");
         }
+    }
+
+    #[test]
+    fn shared_discrete_host_aperture_share_accounts_for_wddm_multi_rank_replication() {
+        let usable = discrete_host_aperture_usable(true, 32 * GIB, 12 * GIB, None);
+        assert_eq!(usable, 31 * GIB);
+
+        // Single rank (P = 1) is unchanged on both WDDM and non-WDDM.
+        assert_eq!(wddm_shared_aperture_multiplier(true, 1), 1);
+        assert_eq!(wddm_shared_aperture_multiplier(false, 1), 1);
+        assert_eq!(shared_discrete_host_aperture_share(true, usable, 1), usable);
+        assert_eq!(shared_discrete_host_aperture_share(false, usable, 1), usable);
+
+        // Non-WDDM (Linux Vulkan GTT) splits 1/P across P = 2 ranks.
+        assert_eq!(wddm_shared_aperture_multiplier(false, 2), 1);
+        assert_eq!(
+            shared_discrete_host_aperture_share(false, usable, 2),
+            usable / 2
+        );
+
+        // Windows WDDM (2x RTX 3060 on 64 GiB RAM, #714) splits 1/(P*P) so
+        // total pinned across 2 ranks (2 * share <= usable / 2) times 2-way
+        // WDDM adapter accounting stays within `usable` (31 GiB).
+        assert_eq!(wddm_shared_aperture_multiplier(true, 2), 2);
+        let per_rank = shared_discrete_host_aperture_share(true, usable, 2);
+        assert_eq!(per_rank, usable / 4);
+        assert!(per_rank * 2 * 2 <= usable);
+
+        // P = 4 WDDM ranks stay within `usable` under 4-way accounting.
+        assert_eq!(wddm_shared_aperture_multiplier(true, 4), 4);
+        let per_rank_4 = shared_discrete_host_aperture_share(true, usable, 4);
+        assert_eq!(per_rank_4, usable / 16);
+        assert!(per_rank_4 * 4 * 4 <= usable);
     }
 }

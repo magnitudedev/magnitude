@@ -23,6 +23,7 @@ codes=offset planes=1.0|1.1|1.2|2.0|2.1|2.2|4.0|4.1|4.2
 codes=twos|e4m3 planes=8.0
 codes=table planes=4.0|2.2
 codes=grid planes=8.0|8.2|8.4|16.0|16.2|16.4|24.0|24.2|24.4
+codes=trellis planes=1.0|2.0|3.0|4.0|2.4|4.4
 # A product operand takes an offset code's offset off as the exact bias
 # -(offset scale) (`packets_values`): the offset is a power of two of at
 # most 128 without a coefficient bias, and a code less it a signed byte.

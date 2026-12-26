@@ -303,6 +303,39 @@ escapes ASCII DEL (`0x7F`) in double-quoted GBNF literals and catches `unsupport
 to return `std::nullopt` rather than throwing out of Gemma 4 grammar construction, and `foreach_function`
 returns early when `tools` is not a JSON array instead of indexing a non-array JSON value.
 
+Patch 0056 scales the Jinja execution step budget (`exec_state::scale_step_budget`) from the
+2,000,000 base limit up to a 100,000,000 hard ceiling based on input array length and total JSON
+nodes via `global_from_json` (#873, #878), so templates with quadratic message/tool scans (Muse
+Glimmer 1.5, Inkling 2, DeepSeek V3.2, Gemma 4) render long agent tool-call histories cleanly while
+empty/small inputs remain tightly bounded at 2M, capability probes stay pinned at 200K via
+`set_fixed_max_steps`, and runaway loops still hit the safety ceiling cleanly. It also routes
+`range()` through `exec_state::check_step` and streamlines `for_statement::execute_impl` to avoid
+per-loop environment map copies, per-item `std::function` closures, and eager 9-key `loop` object
+allocations unless `loop` is read.
+
+Patch 0057 adds a shared `common_chat_peg_builder::stray_reasoning_close` combinator
+(`gbnf(optional(space() + literal(trimmed) + space()), "")`) and threads it across all
+thinking-capable parsers (`chat-auto-parser-generator.cpp`, `qwen3-coder.cpp`, `ergo.cpp`,
+`ministral3.cpp`, `lfm2.cpp`, `minicpm5.cpp`, `deepseek.cpp`, `gemma4.cpp`, `minimax-m3.cpp`,
+`kimi-k2.cpp`) so that when `enable_thinking` is explicitly `false` (and not continuing an
+existing message), an optional stray leading closing tag (such as `</think>`, `[/THINK]`,
+`<ctrl2>`, `</mm:think>`, `<channel|>`, or a template-specific tag like `<|end_of_thought|>`)
+is cleanly consumed without leaking into `content` or `reasoning`, while remaining monotonic
+across byte-by-byte streaming, emitting nothing in GBNF, and preserving normal leading
+whitespace, mid-content literal mentions, and `enable_thinking: true` reasoning extraction.
+It also includes `has_continuation` in `parser_cache_key` (`parsers.cpp`), detects bare
+closing tags (such as Laguna's `<assistant></think>`) as `reasoning_closed_in_prefix` in the
+generic autoparser, matches `data.generation_prompt` literally in `ministral3.cpp` when
+`reasoning_closed_in_prefix` is set, and adds `reasoning_closed_in_prefix` handling to
+`minicpm5.cpp` and `gemma4.cpp`.
+
+Patch 0058 bounds cumulative non-trivial `common_chat_schema_builder::intersect` work in
+`common/json-schema.cpp` (`MAX_INTERSECT_STEPS = 1024`, `MAX_INTERSECT_BRANCHES = 64`) and
+guards `anyOf` distribution before cloning children past the budget (#892). Pathological
+`allOf` × `anyOf` products and diamond `$ref` DAGs record an `allOf` `REASON_UNENFORCED`
+relaxation and soundly keep one side (a superset of the intersection) instead of expanding
+exponentially in memory or emitting multi-megabyte GBNFs.
+
 To refresh the extraction, use the provenance record and patch series in a maintainer workflow,
 then check in the resulting patched sources. Source preparation is deliberately not part of a
 consumer build.

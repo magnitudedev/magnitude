@@ -297,7 +297,8 @@ int wmain(void) {
     ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl_buf, SDDL_REVISION_1, &users_dir, NULL), "builtin-users descriptor");
   require(ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)", SDDL_REVISION_1, &no_user_dir, NULL),
     "missing-user descriptor");
-  require(swprintf(sddl_buf, 512, L"D:P(D;OICI;FW;;;WD)(A;OICI;FA;;;%ls)", user_sid_text) > 0 &&
+  // Deny only FILE_ADD_FILE (0x2). FW also denies SYNCHRONIZE, so the directory would not open and its ACEs would not be checked.
+  require(swprintf(sddl_buf, 512, L"D:P(D;OICI;0x2;;;WD)(A;OICI;FA;;;%ls)", user_sid_text) > 0 &&
     ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl_buf, SDDL_REVISION_1, &deny_dir, NULL), "deny-ace descriptor");
   require(swprintf(sddl_buf, 512, L"D:P(A;OICI;FR;;;%ls)(A;OICI;FA;;;SY)", user_sid_text) > 0 &&
     ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl_buf, SDDL_REVISION_1, &readonly_dir, NULL), "readonly-user descriptor");

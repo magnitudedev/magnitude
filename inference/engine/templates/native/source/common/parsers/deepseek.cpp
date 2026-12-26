@@ -251,10 +251,13 @@ common_chat_params common_chat_params_init_deepseek_v3_2(const common_chat_templ
         } else if (extract_reasoning) {
             // Thinking disabled but reasoning extraction requested: the generation prompt
             // contains an empty <think></think> pair (V3.2) or a bare </think> (V4) that
-            // must still be consumed.
+            // must still be consumed, followed by an optional stray </think> from the model.
             reasoning = is_v4
                 ? p.optional(p.literal(THINK_END))
                 : p.optional(p.rule("reasoning-block", p.literal(THINK_START) + p.until(THINK_END) + p.literal(THINK_END)));
+            if (!inputs.has_continuation()) {
+                reasoning = reasoning + p.stray_reasoning_close(THINK_END);
+            }
         }
 
         if (has_response_format && !require_tools) {

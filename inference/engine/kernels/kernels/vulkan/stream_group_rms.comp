@@ -1,0 +1,37 @@
+// stream_group_rms (contract and portable body in streams.seismic):
+// one workgroup per (row, stream) normalizes stream `s` into `[M, S * H] A`
+// and publishes its inverse RMS to `[M, S] f32`.
+#define KERNEL_A SEISMIC_ELEMENT_A
+#include "lib/core/activation.glsl"
+#include "lib/core/reduce.glsl"
+
+#define GROUP_RMS_NORM ELEMENT_OF(SEISMIC_NORM)
+
+void stream_group_rms() {
+    const uint item = gl_WorkGroupID.x;
+    const uint s = uint(SEISMIC_DIM_S);
+    const uint h = uint(SEISMIC_DIM_H);
+    const uint64_t row = uint64_t(item / s);
+    const uint64_t stream = uint64_t(item % s);
+    const uint64_t src = SEISMIC_PTR(SEISMIC_BUFFER_HIDDEN)
+        + (row * SEISMIC_HIDDEN_STRIDE_0 + stream * SEISMIC_HIDDEN_STRIDE_1) * 4ul;
+    const uint64_t w_ptr = SEISMIC_PTR(SEISMIC_BUFFER_NORM)
+        + stream * SEISMIC_NORM_STRIDE_0 * ELEMENT_BYTES(GROUP_RMS_NORM);
+    float squares = 0.0;
+    seismic_strided(uint64_t, i, SEISMIC_THREAD, uint64_t(h), gl_WorkGroupSize.x) {
+        const float v = element_f32_at(src + i * SEISMIC_HIDDEN_STRIDE_2 * 4ul);
+        squares = seismic_fma_rn(v, v, squares);
+    }
+    float total_sq;
+    REDUCE_GROUP_SUM_INLINE(squares, 0u, total_sq);
+    const float inv = inversesqrt(seismic_div_rn(total_sq, float(h)) + element_word_f32(SEISMIC_PARAM_EPSILON));
+    if (SEISMIC_THREAD == 0u)
+        out_put(SEISMIC_RESULT_1_OUT, row * SEISMIC_RESULT_1_STRIDE_0 + stream * SEISMIC_RESULT_1_STRIDE_1, inv);
+    const Out dst = out_offset(SEISMIC_RESULT_0_OUT,
+        row * SEISMIC_RESULT_0_STRIDE_0 + stream * uint64_t(h) * SEISMIC_RESULT_0_STRIDE_1);
+    for (uint i = gl_LocalInvocationIndex; i < h; i += gl_WorkGroupSize.x) {
+        const float v = element_f32_at(src + uint64_t(i) * SEISMIC_HIDDEN_STRIDE_2 * 4ul);
+        const float w = element_at(GROUP_RMS_NORM, w_ptr, uint64_t(i) * SEISMIC_NORM_STRIDE_1);
+        out_put(dst, uint64_t(i) * SEISMIC_RESULT_0_STRIDE_1, v * inv * w);
+    }
+}

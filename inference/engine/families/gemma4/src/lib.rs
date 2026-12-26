@@ -424,6 +424,7 @@ pub fn inspect_components(
                 softcap: Some(softcap),
                 unpadded_vocabulary: None,
             },
+            input_basis: None,
         },
         head: None,
         vision,

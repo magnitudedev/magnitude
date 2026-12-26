@@ -1,3 +1,4 @@
+import type { ReactNode } from "react"
 import { StarIcon } from "@phosphor-icons/react"
 import { Skeleton } from "../ui/skeleton"
 import { LoadingRegion, SkeletonLine } from "../page-skeletons"
@@ -92,7 +93,11 @@ export function ModelsSkeleton({ startingService = false, stoppingService = fals
   </div>
 }
 
-export function PicksLoading() {
+export function PicksLoading({
+  overlay,
+}: {
+  overlay?: ReactNode
+} = {}) {
   return (
       <section aria-label="Magnitude Picks" className="picks-skeleton">
         <div>
@@ -101,22 +106,27 @@ export function PicksLoading() {
             Magnitude Picks
           </span>
         </div>
-        <LoadingRegion label="Choosing models for your machine">
-          {[0, 1, 2].map((i) => (
-            <div key={i}>
-              <div>
-                <Skeleton />
-                <span>
+        <div className="relative">
+          <div className={overlay ? "opacity-45" : undefined}>
+            <LoadingRegion label="Choosing models for your machine">
+              {[0, 1, 2].map((i) => (
+                <div key={i}>
+                  <div>
+                    <Skeleton />
+                    <span>
+                      <Skeleton />
+                      <Skeleton />
+                    </span>
+                  </div>
                   <Skeleton />
                   <Skeleton />
-                </span>
-              </div>
-              <Skeleton />
-              <Skeleton />
-              <Skeleton />
-            </div>
-          ))}
-        </LoadingRegion>
+                  <Skeleton />
+                </div>
+              ))}
+            </LoadingRegion>
+          </div>
+          {overlay}
+        </div>
       </section>
   )
 }

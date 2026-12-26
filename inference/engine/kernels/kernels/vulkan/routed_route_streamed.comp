@@ -1,12 +1,19 @@
 // Expert streaming's decode routing (`routed_route_streamed`) on the `dense`
 // projection operator, segmented over `(router, shared_router, (shared_gate, shared_up))`,
 // followed by selection and resolve.
+#if SEISMIC_STATIC_SGS + SEISMIC_STATIC_SUS != 0
+#define PROJECTION_SCALED
+#endif
 #define KERNEL_A SEISMIC_ELEMENT_A
 #define KERNEL_W0 SEISMIC_ROUTER
 #define KERNEL_W1 SEISMIC_SHARED_ROUTER
 #define KERNEL_W2 SEISMIC_SHARED_GATE
 #define KERNEL_W3 SEISMIC_SHARED_UP
+#if SEISMIC_STATIC_SRHT != 0
+#define PROJECTION_HAS_STATIC_RHT 1
+#endif
 #include "lib/core/activation.glsl"
+#define PROJECTION_EPILOGUE_SILU_MUL
 #include "lib/projection/projection.glsl"
 #include "lib/routed/streamed.glsl"
 #include "../streaming/site.hpp"
@@ -33,7 +40,9 @@ projection_prologue projected_rows(uint g) {
 }
 
 projection_prologue routed_segment_input(const uint s) {
-    return s == 2u ? projection_operands(projected_input(0u), SHARED_OPERANDS) : projected_input(0u);
+    return s == 2u
+        ? projection_rht(projection_operands(projected_input(0u), SHARED_OPERANDS), SEISMIC_STATIC_SRHT)
+        : projected_input(0u);
 }
 
 #define PROJECTION_M uint(SEISMIC_DIM_M)
@@ -55,7 +64,10 @@ projection_prologue routed_segment_input(const uint s) {
 #define PROJECTION_WEIGHT2 projection_weights(SEISMIC_PTR(SEISMIC_BUFFER_SHARED_GATE), PACKETS_W2_ROWS, ROUTE_H, 0ul, 1ul, 0u)
 #define PROJECTION_OUTPUT0 projection_store(out_over_scratch(ELEMENT_F32, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_LOGITS)), SEISMIC_DIM_E + 1ul, 1ul, 0ul)
 #define PROJECTION_OUTPUT1 projection_store(out_over_scratch(ELEMENT_F32, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_LOGITS)), SEISMIC_DIM_E + 1ul, 1ul, SEISMIC_DIM_E)
-#define PROJECTION_OUTPUT2 projection_silu_mul(ACTIVATION_A, SEISMIC_RESULT_2_OUT, SEISMIC_RESULT_2_STRIDE_0, SEISMIC_RESULT_2_STRIDE_1)
+#define PROJECTION_OUTPUT2 projection_scaled_dense( \
+    projection_silu_mul(ACTIVATION_A, SEISMIC_RESULT_2_OUT, SEISMIC_RESULT_2_STRIDE_0, SEISMIC_RESULT_2_STRIDE_1), \
+    SEISMIC_PTR(SEISMIC_BUFFER_SHARED_GATE_SCALE), SEISMIC_DIM_SGS, SEISMIC_SHARED_GATE_SCALE_STRIDE_0, 0ul, \
+    SEISMIC_PTR(SEISMIC_BUFFER_SHARED_UP_SCALE), SEISMIC_DIM_SUS, SEISMIC_SHARED_UP_SCALE_STRIDE_0, 0ul)
 #include "lib/projection/ordered.glsl"
 
 void routed_route_streamed_ordered_gemv1() { projection_segmented_ordered_gemv_mixed(1u, SEISMIC_TUNE_ROWS, SEISMIC_TUNE_LANES); }
@@ -75,16 +87,12 @@ void routed_route_streamed_ordered_gemv8() { projection_segmented_ordered_gemv_m
         ROUTED_RESOLVE((WHOLE), out_stored(SEISMIC_OUT_SCORES, 0ul), SEISMIC_SCORES_STRIDE_0, SEISMIC_SCORES_STRIDE_1); \
         if (SEISMIC_DIM_SF > 0ul) { \
             streaming_device_barrier(); \
+            streaming_acquire_fence(); \
             const uint _rrf_choices = uint(SEISMIC_DIM_M) * uint(SEISMIC_DIM_K); \
-            if (SEISMIC_THREAD == 0u) { \
-                const bool _rrf_publish = \
-                    (SEISMIC_PARAM_SITED == 2 || streaming_device_load(SEISMIC_PTR(SEISMIC_BUFFER_LAND_GRID)) == 0) \
-                    && streaming_site_any(SEISMIC_PTR(SEISMIC_BUFFER_SOURCES), SEISMIC_SOURCES_STRIDE_0, \
-                        SEISMIC_SOURCES_STRIDE_1, SEISMIC_SOURCES_STRIDE_2, _rrf_choices); \
-                seismic_shared_i32[0] = _rrf_publish ? 1 : 0; \
-            } \
-            streaming_barrier(); \
-            const bool _rrf_has_site = seismic_shared_i32[0] != 0; \
+            const bool _rrf_has_site = \
+                (SEISMIC_PARAM_SITED == 2 || streaming_device_load(SEISMIC_PTR(SEISMIC_BUFFER_LAND_GRID)) == 0) \
+                && streaming_site_any(SEISMIC_PTR(SEISMIC_BUFFER_SOURCES), SEISMIC_SOURCES_STRIDE_0, \
+                    SEISMIC_SOURCES_STRIDE_1, SEISMIC_SOURCES_STRIDE_2, _rrf_choices); \
             const uint64_t _rrf_q = streaming_step(SEISMIC_PTR(SEISMIC_BUFFER_STEP), SEISMIC_STEP_STRIDE_0); \
             const uint64_t _rrf_slot = streaming_modulo(_rrf_q, SEISMIC_DIM_SF); \
             if (_rrf_has_site) { \

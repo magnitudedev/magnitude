@@ -3951,7 +3951,7 @@ fn memory_probe_answer_emits_memory_read_trace_for_every_answered_generation() {
 
     let (domain, _bindings) = fixture(None);
     let seen = Arc::new(Mutex::new(Vec::new()));
-    tracing::subscriber::with_default(Capture(seen.clone()), || {
+    crate::test_support::with_test_tracing_subscriber(Capture(seen.clone()), || {
         let probe = domain.memory_probe();
         assert!(probe.read(None, false));
         drop(probe.answer(
@@ -6962,4 +6962,232 @@ fn open_group_concludes_queued_successor_and_frees_running_steps() {
     let _ = domain.close_group();
     domain.close(r2).unwrap();
     domain.close(r1).unwrap();
+}
+
+/// Regression for #879: a separate drafter whose own embedding table is
+/// streamed (`Holding::Streamed` -> `DeviceTable`, whose directory, landing
+/// staging, and notice live in `Contract::Shared` host-mapped memory on
+/// discrete GPUs) must claim its `ClaimDemand` across both device and host
+/// stores rather than flattening `device + shared` into a device-only claim.
+/// Otherwise `ExecutorDomain::idle_optional()` panics in `Claim::into_cache`
+/// (`claims.rs:605`) with the exact `shared` byte shortfall on the device claim.
+#[test]
+fn discrete_streamed_draft_embedding_component_idles_into_cache_without_shortfall() {
+    use crate::domain::fixtures::loaded;
+    use crate::memory::ledger::CacheKind;
+    use crate::PlannedMethod;
+    use magnitude_artifacts::{
+        Package,
+        gguf::{Encoding, TensorDescriptor},
+    };
+    use magnitude_family_contracts::{
+        BlockAttention, BlockLayout, DraftDefinition, DraftEmbedding, DraftFusion, DraftMask,
+        DraftMethod, ResidualForm, RmsNorm, TapPoint, TokenId, WeightDescriptor,
+    };
+    use magnitude_state::KvCodec;
+    use seismic::BackendName;
+
+    let catalog = seismic::Devices::discover(&[]).expect("devices are discovered");
+    let backend = if crate::test_support::available(&catalog, BackendName::Cuda) {
+        BackendName::Cuda
+    } else {
+        BackendName::Cpu
+    };
+
+    let vocab = crate::streamed_table::STREAMED_TABLE_ROWS + 256;
+    let mut definition = crate::planning::fixtures::fixture_definition();
+    let hidden = definition.decoder.hidden;
+    definition.decoder.vocabulary = vocab;
+    definition.decoder.entry.embedding.shape = vec![vocab, hidden];
+    definition.decoder.exit.output.shape = vec![vocab, hidden];
+    let norm = |name: &str| RmsNorm {
+        weight: WeightDescriptor::stored(name, &[hidden]),
+        epsilon: 1e-6,
+    };
+    definition.draft = Some(DraftDefinition {
+        method: DraftMethod::DFlash,
+        convolutions: None,
+        taps: vec![TapPoint::Exit],
+        fusion: DraftFusion::Linear {
+            projection: WeightDescriptor::stored("draft_fusion", &[hidden, hidden]),
+            norm: norm("draft_fusion_norm"),
+        },
+        context_projections: None,
+        embedding: DraftEmbedding::Own(WeightDescriptor::stored(
+            "draft_token_embd",
+            &[vocab, hidden],
+        )),
+        output: None,
+        embedding_scale: 1.0,
+        residual: ResidualForm::Single,
+        blocks: definition.decoder.blocks.clone(),
+        block_attention: vec![BlockAttention::Bidirectional],
+        output_norm: norm("draft_output_norm"),
+        logit_softcap: Some(0.1),
+        block_size: 2,
+        mask: DraftMask::Token(TokenId(0)),
+        layout: BlockLayout::MaskSlots,
+        input_basis: None,
+    });
+    definition.validate().unwrap();
+
+    let target_manifest = crate::planning::fixtures::fixture_manifest(&definition);
+    let draft = definition.draft.as_ref().unwrap();
+    let mut draft_offset = 0u64;
+    let draft_tensors: Vec<TensorDescriptor> = crate::operators::draft::fusion_weights(draft)
+        .into_iter()
+        .chain(crate::operators::draft::draft_weights(draft).unwrap())
+        .map(|(_, descriptor)| {
+            let nbytes = descriptor.shape.iter().product::<u64>() * 2;
+            let tensor = TensorDescriptor {
+                name: descriptor.name.clone(),
+                shape: descriptor.shape.clone(),
+                encoding: Encoding::F16,
+                offset: draft_offset,
+                nbytes,
+            };
+            draft_offset += nbytes;
+            tensor
+        })
+        .collect();
+
+    let directory = std::env::temp_dir().join(format!(
+        "magnitude-streamed-draft-idle-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&directory).unwrap();
+    let target_path = directory.join("target.gguf");
+    let draft_path = directory.join("draft.gguf");
+    loaded::write_gguf_tensors(&target_manifest.target.tensors, &target_path, &|_| None);
+    loaded::write_gguf_tensors(&draft_tensors, &draft_path, &|_| None);
+
+    let package = Arc::new(
+        Package::open_without_projector(&target_path)
+            .unwrap()
+            .with_draft(&draft_path)
+            .unwrap(),
+    );
+    definition.artifact_identity = package.manifest().identity;
+    let definition = Rc::new(definition);
+
+    let method = PlannedMethod::DFlash {
+        proposals: 1,
+        widths: crate::DraftWidths::Adaptive,
+    };
+    let (mut domain, _bindings, _, _) = loaded::load_read(&loaded::LoadRequest {
+        catalog: &catalog,
+        definition: &definition,
+        package: &package,
+        backend,
+        limits: loaded::limits(4, false, 1, 0),
+        banked: loaded::Banked::Resident,
+        method,
+        codec: KvCodec::Dense,
+        machine: loaded::Machine::Live,
+        pass: None,
+    });
+
+    let head_demand = domain.execution.load().weight_demands().unwrap()[1];
+    assert!(head_demand.device > 0, "streamed draft has device weights");
+    assert!(
+        head_demand.shared > 0,
+        "streamed draft embedding must place DeviceTable directory/landing/notice in shared memory"
+    );
+
+    domain.bind_component(ReservationLane::Head).unwrap();
+    // Before the fix, on discrete GPUs (`has_separate_host()`), `import_component`
+    // over-claimed `head_demand.shared` on the device ledger while `DeviceTable`
+    // allocated those bytes on the host ledger, panicking here in `Claim::into_cache`.
+    domain.idle_optional();
+
+    let ledgers = domain.resources.ledgers().clone();
+    if ledgers.has_separate_host() {
+        assert!(
+            ledgers.host().estimate().cache_of(CacheKind::Drafter) >= head_demand.shared,
+            "idle drafter host cache must hold at least its shared DeviceTable bytes ({} >= {})",
+            ledgers.host().estimate().cache_of(CacheKind::Drafter),
+            head_demand.shared,
+        );
+    }
+    assert!(
+        ledgers.device().estimate().cache_of(CacheKind::Drafter) >= head_demand.device,
+        "idle drafter device cache must hold at least its device weight bytes"
+    );
+
+    domain.unload_component(OptionalComponent::Drafter, ());
+    assert_eq!(ledgers.device().estimate().cache_of(CacheKind::Drafter), 0);
+    assert_eq!(ledgers.host().estimate().cache_of(CacheKind::Drafter), 0);
+
+    drop(domain);
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn grant_state_growth_shortfall_reports_request_state_for_peer_preemption() {
+    use crate::memory::ledger::Relief;
+
+    let mut definition = super::fixtures::tiny_definition();
+    definition.decoder.context_limit = 1024;
+    let (mut domain, mut bindings) = super::fixtures::fixture_with_state_block_granules(
+        definition,
+        super::fixtures::limits(256, 2, false),
+        crate::platform::DeviceRequest::Backend(seismic::BackendName::Cpu),
+        4,
+    );
+    let history = domain.target_store.sole_history_domain().unwrap();
+    let slab_rows = domain.target_store.committed_rows(history).max(1);
+    let slabs_per_block =
+        (domain.state_pool().block_bytes() / domain.state_pool().granule().max(1)).max(1) as usize;
+
+    let req1 = RequestId(961);
+    let req2 = RequestId(962);
+    open(&mut domain, &mut bindings, req1);
+    open(&mut domain, &mut bindings, req2);
+
+    // Drain every cache entry and set live physical free bytes to 0 so the next
+    // state block growth in `grant_state_growth` refuses with `Short`.
+    let ledger = domain.resources.ledgers().device().clone();
+    ledger.reclaim_kinds(
+        u64::MAX,
+        crate::memory::ledger::ReliefBoundary::Idle,
+        |_| true,
+    );
+    let est = ledger.estimate();
+    let total = est.budget().max(est.allocated());
+    let at = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    ledger.read(
+        ledger.sampled(at),
+        crate::memory::supply::Reading::device(total, 0, NO_LAG),
+    );
+    assert_eq!(ledger.estimate().free(), 0);
+
+    // Request growth past block 0 (`(slabs_per_block + 2) * slab_rows`) forces a new block.
+    let demand = vec![RowDemand {
+        domain: history,
+        rows: (slabs_per_block + 2) * slab_rows,
+    }];
+    let err = domain
+        .grant_state_growth(&mut bindings, false, &demand, &[], 0)
+        .expect_err("zero physical free room must refuse state block growth");
+    let DomainError::Capacity(capacity) = err else {
+        panic!("expected DomainError::Capacity, got {err:?}");
+    };
+    assert_eq!(
+        capacity.resource,
+        ResourceKind::RequestState,
+        "grant_state_growth must report ResourceKind::RequestState so scheduler withdraws/preempts round peers (got {capacity:?})"
+    );
+    let evictable = std::collections::BTreeSet::from([req2]);
+    let plan = domain
+        .plan_relief(capacity.resource, 1, Relief::CacheAndRequests(&evictable))
+        .expect("RequestState relief must plan preemption of concurrent peer req2");
+    assert!(
+        plan.preempt().contains(&req2),
+        "expected relief plan to preempt req2, got {:?}",
+        plan.preempt()
+    );
 }

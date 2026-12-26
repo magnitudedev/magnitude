@@ -56,6 +56,7 @@
 // from this schedule; a row count does not grant activation quantization.
 #include "../core/activation.cuh"
 #include "../core/functions.cuh"
+#include "../core/rht.cuh"
 #include <seismic/activation.cuh>
 #include <seismic/packets.cuh>
 #include "../core/reduce.cuh"
@@ -501,6 +502,7 @@ struct NoWeight {
     static constexpr int GROUP = 16;
     static constexpr int GROUPS = 4;
     static constexpr bool BIAS = false;
+    static constexpr bool HAS_RESIDUAL = false;
     static constexpr bool DENSE = false;
     static constexpr int CHUNKS = 0;
     static constexpr int CHUNK_BYTES = 16;
@@ -509,8 +511,15 @@ struct NoWeight {
     typedef Raw EntryRaw;
     struct Block {};
     struct Super {};
+    struct KPayload {};
+    struct KCarry {};
     __device__ __forceinline__ Super fetch_superblock(u64, u64, u64, u32) const { return Super{}; }
     __device__ __forceinline__ Raw fetch(u64, u64, u32) const { return Raw{}; }
+    __device__ __forceinline__ KPayload fetch_kblock(u64, u64, u32) const { return KPayload{}; }
+    __device__ __forceinline__ Raw raw_from_kpayload(const KPayload &, const KCarry &, const Block &, int, u32) const {
+        return Raw{};
+    }
+    __device__ static __forceinline__ KCarry kcarry_from_kpayload(const KPayload &) { return KCarry{}; }
     template <class W> __device__ static __forceinline__ EntryRaw fetch_entries(const W &, u64, u64, u32) {
         return EntryRaw{};
     }
@@ -701,6 +710,49 @@ template <class O, class... Ws> struct OpPointsOf {
     typedef packets::op_points_of<O, Ws...> type;
 };
 template <class O, class... Ws> struct OpPointsOf<O, Types<Ws...>> : OpPointsOf<O, Ws...> {};
+// Elastic Trellis weight traits (`TrellisPlanes` via `Packed` / `Window` / `Gathered`).
+template <class W, class = void> struct IsTrellisWeight {
+    static constexpr bool value = false;
+};
+template <class W> struct IsTrellisWeight<W, decltype((void)W::TRELLIS_SHARED)> {
+    static constexpr bool value = W::TRELLIS_SHARED;
+};
+template <class List> struct TrellisWeightsOf {
+    static constexpr bool any = false;
+};
+template <class... Ws> struct TrellisWeightsOf<Types<Ws...>> {
+    static constexpr bool any = (IsTrellisWeight<Ws>::value || ...);
+};
+template <class W, class = void> struct TrellisHasResidual {
+    static constexpr bool value = false;
+};
+template <class W> struct TrellisHasResidual<W, decltype((void)W::HAS_RESIDUAL)> {
+    static constexpr bool value = W::HAS_RESIDUAL;
+};
+template <class W, class = void> struct IsGathered {
+    static constexpr bool value = false;
+};
+template <class W> struct IsGathered<W, decltype((void)W::IS_GATHERED)> {
+    static constexpr bool value = W::IS_GATHERED;
+};
+template <class W, class = void> struct TrellisKPayloadOf {
+    struct type {};
+};
+template <class W> struct TrellisKPayloadOf<W, decltype(void(sizeof(typename W::KPayload)))> {
+    typedef typename W::KPayload type;
+};
+template <class W, class = void> struct TrellisKCarryOf {
+    struct type {};
+};
+template <class W> struct TrellisKCarryOf<W, decltype(void(sizeof(typename W::KCarry)))> {
+    typedef typename W::KCarry type;
+};
+template <class W, bool IS_TRELLIS = IsTrellisWeight<W>::value> struct GemmCarryOf {
+    struct type {};
+};
+template <class W> struct GemmCarryOf<W, true> {
+    typedef typename W::GemmCarry type;
+};
 // Fill the block's copy of each distinct grid weights Ws read, and
 // synchronize the block, where any reads one (`packets::stage_points`;
 // block-collective).
@@ -915,23 +967,32 @@ __device__ __forceinline__ void gemv_accumulate(float (&acc)[NB][4], const typen
 #pragma unroll
     for (int group = 0; group < W::GROUPS; ++group) {
         float p[NB][4];
+        float p_lo[NB][4];
 #pragma unroll
         for (int nb = 0; nb < NB; ++nb) {
             if (nb > 0 && 8u * (u32)nb >= M)
                 continue;
 #pragma unroll
-            for (int e = 0; e < 4; ++e)
+            for (int e = 0; e < 4; ++e) {
                 p[nb][e] = 0.0f;
+                if constexpr (W::HAS_RESIDUAL)
+                    p_lo[nb][e] = 0.0f;
+            }
         }
 #pragma unroll
         for (int j = 0; j < STEPS; ++j) {
             u32 a[4];
             w.template decode<Op, Src>(raw, group * STEPS + j, a);
+            u32 a_lo[4];
+            if constexpr (W::HAS_RESIDUAL)
+                w.template decode_residual<Op>(raw, group * STEPS + j, a_lo);
 #pragma unroll
             for (int nb = 0; nb < NB; ++nb) {
                 if (nb > 0 && 8u * (u32)nb >= M)
                     continue;
                 Op::mma(p[nb], a, b[nb][group * STEPS + j]);
+                if constexpr (W::HAS_RESIDUAL)
+                    Op::mma(p_lo[nb], a_lo, b[nb][group * STEPS + j]);
             }
         }
         // p[nb]: (row g, col 2t), (row g, col 2t+1), (row g+8, col 2t), (row g+8, col 2t+1).
@@ -940,8 +1001,11 @@ __device__ __forceinline__ void gemv_accumulate(float (&acc)[NB][4], const typen
             if (nb > 0 && 8u * (u32)nb >= M)
                 continue;
 #pragma unroll
-            for (int e = 0; e < 4; ++e)
+            for (int e = 0; e < 4; ++e) {
                 acc[nb][e] = seismic_fma_rn(c.scale[e / 2][group], p[nb][e], acc[nb][e]);
+                if constexpr (W::HAS_RESIDUAL)
+                    acc[nb][e] = seismic_fma_rn(c.bias[e / 2][group], p_lo[nb][e], acc[nb][e]);
+            }
             if constexpr (W::BIAS) {
 #pragma unroll
                 for (int e = 0; e < 4; ++e)
@@ -982,6 +1046,9 @@ __device__ __forceinline__ void gemv_accumulate_s8(float (&acc)[NB][4], const R 
     const u32 t = threadIdx.x % 4;
     u32 a[4];
     w.template s8_half<Src>(raw, h, a);
+    u32 a_lo[4];
+    if constexpr (W::HAS_RESIDUAL)
+        w.s8_residual_half(raw, h, a_lo);
     auto fold = [&](float(&value)[4], const int (&p)[4], const int (&sum)[4], int group, const float2 (&xs)[2]) {
 #pragma unroll
         for (int e = 0; e < 4; ++e) {
@@ -989,7 +1056,9 @@ __device__ __forceinline__ void gemv_accumulate_s8(float (&acc)[NB][4], const R 
             if (ONE && col == 1)
                 continue;
             value[e] = seismic_fma_rn(c.scale[r][group], xs[col].x * gemm_s8_product(p[e]), value[e]);
-            if constexpr (W::BIAS && W::GROUP < 32)
+            if constexpr (W::HAS_RESIDUAL)
+                value[e] = seismic_fma_rn(c.bias[r][group], xs[col].x * gemm_s8_product(sum[e]), value[e]);
+            else if constexpr (W::BIAS && W::GROUP < 32)
                 value[e] = seismic_fma_rn(-c.bias[r][group], xs[col].x * gemm_s8_product(sum[e]), value[e]);
             else if constexpr (W::BIAS)
                 value[e] = seismic_fma_rn(-c.bias[r][group], xs[col].y, value[e]);
@@ -1001,7 +1070,13 @@ __device__ __forceinline__ void gemv_accumulate_s8(float (&acc)[NB][4], const R 
         for (int nb = 0; nb < NB; ++nb) {
             int p[4] = {GEMM_S8_BIAS, GEMM_S8_BIAS, GEMM_S8_BIAS, GEMM_S8_BIAS};
             seismic_mma_m16n8k32_s8(p, a, b[nb]);
-            fold(acc[nb], p, none, 32 * h / W::GROUP, x[nb]);
+            if constexpr (W::HAS_RESIDUAL) {
+                int p_lo[4] = {GEMM_S8_BIAS, GEMM_S8_BIAS, GEMM_S8_BIAS, GEMM_S8_BIAS};
+                seismic_mma_m16n8k32_s8(p_lo, a_lo, b[nb]);
+                fold(acc[nb], p, p_lo, 32 * h / W::GROUP, x[nb]);
+            } else {
+                fold(acc[nb], p, none, 32 * h / W::GROUP, x[nb]);
+            }
         }
     } else {
 #pragma unroll
@@ -1058,13 +1133,22 @@ template <class W> struct GemvRecords<W, decltype((void)W::GEMV_RECORDS)> {
 // The INT8 GEMV's superblocks of weights W (`W::S8Super`, `fetch_s8_superblock`:
 // a packed weight's lanes hold only the codes they multiply), else its whole
 // superblocks.
+template <class W>
+__device__ __forceinline__ typename W::Raw gemv_super_raw(const W &w, const typename W::Super &super,
+                                                          const typename W::Block &blk, int q, u32 lane) {
+    if constexpr (IsTrellisWeight<W>::value)
+        return w.raw(super, blk, q, lane);
+    else
+        return w.raw(super, q, lane);
+}
 template <class W, class = void> struct S8Superblock {
     typedef typename W::Super type;
     __device__ static __forceinline__ type fetch(const W &w, u64 tile, u64 superblock, u64 kblocks, u32 lane) {
         return w.fetch_superblock(tile, superblock, kblocks, lane);
     }
-    __device__ static __forceinline__ auto raw(const W &w, const type &super, int q, u32 lane) {
-        return w.raw(super, q, lane);
+    __device__ static __forceinline__ auto raw(const W &w, const type &super, const typename W::Block &blk, int q,
+                                               u32 lane) {
+        return gemv_super_raw(w, super, blk, q, lane);
     }
 };
 template <class W> struct S8Superblock<W, decltype(void(sizeof(typename W::S8Super)))> {
@@ -1072,8 +1156,12 @@ template <class W> struct S8Superblock<W, decltype(void(sizeof(typename W::S8Sup
     __device__ static __forceinline__ type fetch(const W &w, u64 tile, u64 superblock, u64 kblocks, u32 lane) {
         return w.fetch_s8_superblock(tile, superblock, kblocks, lane);
     }
-    __device__ static __forceinline__ auto raw(const W &w, const type &super, int q, u32 lane) {
-        return w.s8_raw(super, q, lane);
+    __device__ static __forceinline__ auto raw(const W &w, const type &super, const typename W::Block &blk, int q,
+                                               u32 lane) {
+        if constexpr (IsTrellisWeight<W>::value)
+            return w.s8_raw(super, blk, q, lane);
+        else
+            return w.s8_raw(super, q, lane);
     }
 };
 // Deferred unpack of tile-packed coefficient blocks: `block()` issues ONLY
@@ -1095,8 +1183,7 @@ template <class W> struct BlockPipe<W, decltype(void(sizeof(typename W::SuperBlo
 
 // The weights of a GEMV whose decoders read grid points from the block's
 // source (`GemvShared::points`): none where the pair runs `gemv_records_group`
-// (16-bit rows of records weights, which read the records' own table), else
-// both.
+// (16-bit rows of records weights, which read the records' own table), else both.
 template <bool S8, class WA, class WB> struct GemvPointReaders {
     typedef typename element::Select<!S8 && GemvRecords<WA>::value &&
                                          (Same<WB, NoWeight>::value || Same<WA, WB>::value),
@@ -1255,6 +1342,24 @@ template <class WA, class WB, int TPW> struct GemvKStage {
     typename WB::Raw rb[TPW];
 };
 
+template <class WA, class WB, int TPW> struct TrellisGemvKStage {
+    typename TrellisKPayloadOf<WA>::type ra[TPW];
+    typename TrellisKPayloadOf<WB>::type rb[TPW];
+};
+
+template <class WA, int TPW> struct TrellisGemvKStage<WA, NoWeight, TPW> {
+    typename TrellisKPayloadOf<WA>::type ra[TPW];
+};
+
+template <class WA, class WB, int TPW> struct TrellisGemvKCarry {
+    typename TrellisKCarryOf<WA>::type ca[TPW];
+    typename TrellisKCarryOf<WB>::type cb[TPW];
+};
+
+template <class WA, int TPW> struct TrellisGemvKCarry<WA, NoWeight, TPW> {
+    typename TrellisKCarryOf<WA>::type ca[TPW];
+};
+
 template <class WA, class WB, int TPW, bool S8 = false, int NB = 1>
 __host__ __device__ constexpr GemvStageMode gemv_stage_mode() {
     constexpr bool PAIR = !Same<WB, NoWeight>::value;
@@ -1377,16 +1482,36 @@ __device__ __forceinline__ void gemv_mma_group(const Ready &ready, u32 M, u64 kb
     typedef GemvStage<WA, WB, TPW, S8> Stage;
     typedef typename Stage::SuperA SuperA;
     typedef typename Stage::SuperB SuperB;
-    static constexpr GemvStageMode STAGE_MODE = gemv_stage_mode<WA, WB, TPW, S8, NB>();
-    static constexpr bool KBLOCK_PIPE = STAGE_MODE == GemvStageMode::KBlockPipe;
-    static constexpr bool DOUBLE_SUPER = STAGE_MODE == GemvStageMode::DoubleSuper;
     typedef GemvKStage<WA, WB, TPW> KStage;
+    typedef TrellisGemvKStage<WA, WB, TPW> TrellisKStage;
+    typedef TrellisGemvKCarry<WA, WB, TPW> TrellisKCarryStage;
+    // Wide paired multi-superblock Trellis (`el4p3`/`el4p4` `routed_gate_up`,
+    // `KStage > 96 B` with `KSPLIT < 8`) and unpaired 2-plane residual-free
+    // Trellis (`el4p2` / `el6 COARSE=1` `readout_project_rows`, `KStage == 32 B`)
+    // stay on `DoubleSuper` (4x fewer `LDG.128`, 4x deeper superblock burst);
+    // all other Trellis shapes (`el4p1`, `el4p3`/`el4p4` unpaired, `el6`, `el8`)
+    // use zero-shuffle `TrellisKBlockPipe`.
+    static constexpr bool TRELLIS_WIDE_PAIRED_SUPER =
+        PAIR && (KSPLIT < 8) && (sizeof(TrellisKStage) > GEMV_PAIRED_KBLOCK_LIMIT);
+    static constexpr bool TRELLIS_COARSE_DOUBLE_SUPER =
+        !PAIR && !TrellisHasResidual<WA>::value && (sizeof(TrellisKStage) == 32ull);
+    static constexpr bool TRELLIS_KBLOCK_PIPE =
+        !S8 && !IsGathered<WA>::value && !IsGathered<WB>::value &&
+        IsTrellisWeight<WA>::value && (Same<WB, NoWeight>::value || IsTrellisWeight<WB>::value) &&
+        !TRELLIS_WIDE_PAIRED_SUPER && !TRELLIS_COARSE_DOUBLE_SUPER;
+    static constexpr GemvStageMode STAGE_MODE = gemv_stage_mode<WA, WB, TPW, S8, NB>();
+    static constexpr bool KBLOCK_PIPE = !TRELLIS_KBLOCK_PIPE && (STAGE_MODE == GemvStageMode::KBlockPipe);
+    static constexpr bool DOUBLE_SUPER = STAGE_MODE == GemvStageMode::DoubleSuper;
     struct BlockStage {
         typename BlockPipe<WA>::SuperBlock ba[TPW];
         typename BlockPipe<WB>::SuperBlock bb[TPW];
     };
     struct EmptyStage {};
     static constexpr bool DOUBLE_KBLOCK = sizeof(KStage) <= GEMV_DOUBLE_STAGE_LIMIT;
+    static constexpr bool TRELLIS_STAGGER =
+        TRELLIS_KBLOCK_PIPE && (sizeof(TrellisKStage) > GEMV_PAIRED_KBLOCK_LIMIT) &&
+        ((PAIR && TPW == 1) || (!PAIR && TPW == 2));
+    static constexpr bool DOUBLE_TRELLIS_K = !TRELLIS_STAGGER && sizeof(TrellisKStage) <= GEMV_DOUBLE_STAGE_LIMIT;
     auto load = [&](Stage &stage, u64 sb) {
 #pragma unroll
         for (int i = 0; i < TPW; ++i) {
@@ -1420,6 +1545,30 @@ __device__ __forceinline__ void gemv_mma_group(const Ready &ready, u32 M, u64 kb
                 ks.rb[i] = GemvKblockFetch<WB>::template fetch<PERMUTED>(wb, tile0 + i, kblock, lane);
         }
     };
+    auto load_trellis_kblock = [&](TrellisKStage &ks, u64 kblock) {
+        if constexpr (TRELLIS_KBLOCK_PIPE) {
+#pragma unroll
+            for (int i = 0; i < TPW; ++i) {
+                if (tile0 + i >= tiles)
+                    continue;
+                ks.ra[i] = wa.fetch_kblock(tile0 + i, kblock, lane);
+                if constexpr (PAIR)
+                    ks.rb[i] = wb.fetch_kblock(tile0 + i, kblock, lane);
+            }
+        }
+    };
+    auto save_trellis_carry = [&](TrellisKCarryStage &carry, const TrellisKStage &ks) {
+        if constexpr (TRELLIS_KBLOCK_PIPE) {
+#pragma unroll
+            for (int i = 0; i < TPW; ++i) {
+                if (tile0 + i >= tiles)
+                    continue;
+                carry.ca[i] = WA::kcarry_from_kpayload(ks.ra[i]);
+                if constexpr (PAIR)
+                    carry.cb[i] = WB::kcarry_from_kpayload(ks.rb[i]);
+            }
+        }
+    };
     auto load_blocks = [&](BlockStage &bs, u64 sb) {
 #pragma unroll
         for (int i = 0; i < TPW; ++i) {
@@ -1447,9 +1596,17 @@ __device__ __forceinline__ void gemv_mma_group(const Ready &ready, u32 M, u64 kb
                                : (begin < end ? (4 * end < kblocks ? 4 * end : kblocks) : kblock_begin);
     const u64 sb_begin = SPLIT_KBLOCKS ? (kblock_begin / 4) : begin;
     const u64 sb_end = SPLIT_KBLOCKS ? (kblock_begin < kblock_end ? (kblock_end + 3) / 4 : sb_begin) : end;
-    typename element::Select<KBLOCK_PIPE, KStage, Stage>::type current;
-    typename element::Select<KBLOCK_PIPE, BlockStage, EmptyStage>::type blocks;
-    if constexpr (KBLOCK_PIPE) {
+    typedef typename element::Select<
+        TRELLIS_KBLOCK_PIPE, TrellisKStage,
+        typename element::Select<KBLOCK_PIPE, KStage, Stage>::type>::type SrcStage;
+    SrcStage current;
+    typename element::Select<TRELLIS_KBLOCK_PIPE || KBLOCK_PIPE, BlockStage, EmptyStage>::type blocks;
+    if constexpr (TRELLIS_KBLOCK_PIPE) {
+        if (sb_begin < sb_end) {
+            load_trellis_kblock(current, 4 * sb_begin);
+            load_blocks(blocks, sb_begin);
+        }
+    } else if constexpr (KBLOCK_PIPE) {
         if (kblock_begin < kblock_end) {
             load_kblock(current, kblock_begin);
             load_blocks(blocks, kblock_begin / 4);
@@ -1490,15 +1647,9 @@ __device__ __forceinline__ void gemv_mma_group(const Ready &ready, u32 M, u64 kb
     // fragments and groups, once for every tile, then each tile's weights'
     // halves (`gemv_accumulate_s8`); over 16-bit rows, each k-block's B
     // fragments and group sums, then each tile's (`gemv_accumulate`).
-    typedef typename element::Select<
-        S8, decltype(S8Superblock<WA>::raw(wa, *static_cast<const typename S8Superblock<WA>::type *>(nullptr), 0, 0u)),
-        typename WA::Raw>::type RawA;
-    typedef typename element::Select<
-        S8, decltype(S8Superblock<WB>::raw(wb, *static_cast<const typename S8Superblock<WB>::type *>(nullptr), 0, 0u)),
-        typename WB::Raw>::type RawB;
-    auto compute_kblock = [&](const RawA (&ra_tile)[TPW], const RawB (&rb_tile)[TPW],
+    auto compute_kblock = [&](SrcStage &src, TrellisKCarryStage &prev_carry,
                               const typename WA::Block (&ba)[TPW], const typename WB::Block (&bb)[TPW], u64 kblock,
-                              int q) {
+                              int q, bool has_next) {
         if constexpr (S8) {
             u32 b[2][NB][2];
             float2 x[2][NB][2];
@@ -1522,17 +1673,35 @@ __device__ __forceinline__ void gemv_mma_group(const Ready &ready, u32 M, u64 kb
             for (int i = 0; i < TPW; ++i) {
                 if (tile0 + i >= tiles)
                     continue;
-                Coefficients<WA::GROUPS> ca;
-                wa.coefficients(ba[i], q, ca);
-#pragma unroll
-                for (int h = 0; h < 2; ++h)
-                    gemv_accumulate_s8<NB, S8_ONE, Src>(acc[0][i], ra_tile[i], wa, ca, h, b[h], x[h]);
-                if constexpr (PAIR) {
-                    Coefficients<WB::GROUPS> cb;
-                    wb.coefficients(bb[i], q, cb);
+                if constexpr (KBLOCK_PIPE) {
+                    Coefficients<WA::GROUPS> ca;
+                    wa.coefficients(ba[i], q, ca);
 #pragma unroll
                     for (int h = 0; h < 2; ++h)
-                        gemv_accumulate_s8<NB, S8_ONE, Src>(acc[1][i], rb_tile[i], wb, cb, h, b[h], x[h]);
+                        gemv_accumulate_s8<NB, S8_ONE, Src>(acc[0][i], src.ra[i], wa, ca, h, b[h], x[h]);
+                } else {
+                    const auto ra = S8Superblock<WA>::raw(wa, src.ra[i], ba[i], q, lane);
+                    Coefficients<WA::GROUPS> ca;
+                    wa.coefficients(ba[i], q, ca);
+#pragma unroll
+                    for (int h = 0; h < 2; ++h)
+                        gemv_accumulate_s8<NB, S8_ONE, Src>(acc[0][i], ra, wa, ca, h, b[h], x[h]);
+                }
+                if constexpr (PAIR) {
+                    if constexpr (KBLOCK_PIPE) {
+                        Coefficients<WB::GROUPS> cb;
+                        wb.coefficients(bb[i], q, cb);
+#pragma unroll
+                        for (int h = 0; h < 2; ++h)
+                            gemv_accumulate_s8<NB, S8_ONE, Src>(acc[1][i], src.rb[i], wb, cb, h, b[h], x[h]);
+                    } else {
+                        const auto rb = S8Superblock<WB>::raw(wb, src.rb[i], bb[i], q, lane);
+                        Coefficients<WB::GROUPS> cb;
+                        wb.coefficients(bb[i], q, cb);
+#pragma unroll
+                        for (int h = 0; h < 2; ++h)
+                            gemv_accumulate_s8<NB, S8_ONE, Src>(acc[1][i], rb, wb, cb, h, b[h], x[h]);
+                    }
                 }
             }
         } else if constexpr (HW_FP4_MMA) {
@@ -1562,9 +1731,17 @@ __device__ __forceinline__ void gemv_mma_group(const Ready &ready, u32 M, u64 kb
 #pragma unroll
             for (int i = 0; i < TPW; ++i)
                 if (tile0 + i < tiles) {
-                    gemv_issue_fp4<NB>(acc[0][i], ra_tile[i], ba[i], b, sb_row, M, t, q);
-                    if constexpr (PAIR)
-                        gemv_issue_fp4<NB>(acc[1][i], rb_tile[i], bb[i], b, sb_row, M, t, q);
+                    if constexpr (KBLOCK_PIPE) {
+                        gemv_issue_fp4<NB>(acc[0][i], src.ra[i], ba[i], b, sb_row, M, t, q);
+                        if constexpr (PAIR)
+                            gemv_issue_fp4<NB>(acc[1][i], src.rb[i], bb[i], b, sb_row, M, t, q);
+                    } else {
+                        gemv_issue_fp4<NB>(acc[0][i], gemv_super_raw(wa, src.ra[i], ba[i], q, lane), ba[i], b, sb_row,
+                                           M, t, q);
+                        if constexpr (PAIR)
+                            gemv_issue_fp4<NB>(acc[1][i], gemv_super_raw(wb, src.rb[i], bb[i], q, lane), bb[i], b,
+                                               sb_row, M, t, q);
+                    }
                 }
 #endif
         } else {
@@ -1639,18 +1816,118 @@ __device__ __forceinline__ void gemv_mma_group(const Ready &ready, u32 M, u64 kb
                 gemv_sums(b, sums, M);
                 gemv_sums(b, sums_b, M);
             }
-#pragma unroll
-            for (int i = 0; i < TPW; ++i)
-                if (tile0 + i < tiles) {
-                    gemv_accumulate<NB, Src>(acc[0][i], ra_tile[i], wa, ba[i], q, b, sums, M);
-                    if constexpr (PAIR && OWN_B)
-                        gemv_accumulate<NB, Src>(acc[1][i], rb_tile[i], wb, bb[i], q, b, sums_b, M);
-                    else if constexpr (PAIR)
-                        gemv_accumulate<NB, Src>(acc[1][i], rb_tile[i], wb, bb[i], q, b, sums, M);
+            if constexpr (TRELLIS_STAGGER && PAIR && TPW == 1) {
+                if (tile0 < tiles) {
+                    gemv_accumulate<NB, Src>(
+                        acc[0][0], wa.raw_from_kpayload(src.ra[0], prev_carry.ca[0], ba[0], q, lane), wa, ba[0], q, b,
+                        sums, M);
+                    if (q < 3)
+                        prev_carry.ca[0] = WA::kcarry_from_kpayload(src.ra[0]);
+                    if (has_next)
+                        src.ra[0] = wa.fetch_kblock(tile0, kblock + 1, lane);
+                    if constexpr (OWN_B)
+                        gemv_accumulate<NB, Src>(
+                            acc[1][0], wb.raw_from_kpayload(src.rb[0], prev_carry.cb[0], bb[0], q, lane), wb, bb[0], q,
+                            b, sums_b, M);
+                    else
+                        gemv_accumulate<NB, Src>(
+                            acc[1][0], wb.raw_from_kpayload(src.rb[0], prev_carry.cb[0], bb[0], q, lane), wb, bb[0], q,
+                            b, sums, M);
+                    if (q < 3)
+                        prev_carry.cb[0] = WB::kcarry_from_kpayload(src.rb[0]);
+                    if (has_next)
+                        src.rb[0] = wb.fetch_kblock(tile0, kblock + 1, lane);
                 }
+            } else if constexpr (TRELLIS_STAGGER && !PAIR && TPW == 2) {
+#pragma unroll
+                for (int i = 0; i < 2; ++i)
+                    if (tile0 + i < tiles) {
+                        gemv_accumulate<NB, Src>(
+                            acc[0][i], wa.raw_from_kpayload(src.ra[i], prev_carry.ca[i], ba[i], q, lane), wa, ba[i], q,
+                            b, sums, M);
+                        if (q < 3)
+                            prev_carry.ca[i] = WA::kcarry_from_kpayload(src.ra[i]);
+                        if (has_next)
+                            src.ra[i] = wa.fetch_kblock(tile0 + i, kblock + 1, lane);
+                    }
+            } else {
+#pragma unroll
+                for (int i = 0; i < TPW; ++i)
+                    if (tile0 + i < tiles) {
+                        if constexpr (TRELLIS_KBLOCK_PIPE) {
+                            gemv_accumulate<NB, Src>(
+                                acc[0][i], wa.raw_from_kpayload(src.ra[i], prev_carry.ca[i], ba[i], q, lane), wa, ba[i],
+                                q, b, sums, M);
+                            if constexpr (PAIR && OWN_B)
+                                gemv_accumulate<NB, Src>(
+                                    acc[1][i], wb.raw_from_kpayload(src.rb[i], prev_carry.cb[i], bb[i], q, lane), wb,
+                                    bb[i], q, b, sums_b, M);
+                            else if constexpr (PAIR)
+                                gemv_accumulate<NB, Src>(
+                                    acc[1][i], wb.raw_from_kpayload(src.rb[i], prev_carry.cb[i], bb[i], q, lane), wb,
+                                    bb[i], q, b, sums, M);
+                        } else if constexpr (KBLOCK_PIPE) {
+                            gemv_accumulate<NB, Src>(acc[0][i], src.ra[i], wa, ba[i], q, b, sums, M);
+                            if constexpr (PAIR && OWN_B)
+                                gemv_accumulate<NB, Src>(acc[1][i], src.rb[i], wb, bb[i], q, b, sums_b, M);
+                            else if constexpr (PAIR)
+                                gemv_accumulate<NB, Src>(acc[1][i], src.rb[i], wb, bb[i], q, b, sums, M);
+                        } else {
+                            gemv_accumulate<NB, Src>(acc[0][i], gemv_super_raw(wa, src.ra[i], ba[i], q, lane), wa,
+                                                     ba[i], q, b, sums, M);
+                            if constexpr (PAIR && OWN_B)
+                                gemv_accumulate<NB, Src>(acc[1][i], gemv_super_raw(wb, src.rb[i], bb[i], q, lane), wb,
+                                                         bb[i], q, b, sums_b, M);
+                            else if constexpr (PAIR)
+                                gemv_accumulate<NB, Src>(acc[1][i], gemv_super_raw(wb, src.rb[i], bb[i], q, lane), wb,
+                                                         bb[i], q, b, sums, M);
+                        }
+                    }
+            }
         }
     };
-    if constexpr (KBLOCK_PIPE) {
+    TrellisKCarryStage no_carry{};
+    if constexpr (TRELLIS_KBLOCK_PIPE) {
+        typename WA::Block uba[TPW];
+        typename WB::Block ubb[TPW];
+        TrellisKCarryStage prev_carry{};
+        for (u64 sb = sb_begin; sb < sb_end; ++sb) {
+            unpack_gemv_blocks<TPW, PAIR>(wa, wb, blocks, uba, ubb, sb, tile0, tiles, lane);
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const u64 kblock = 4 * sb + (u64)q;
+                if (kblock >= kblocks)
+                    break;
+                const bool has_next = (kblock + 1 < kblocks) && ((q < 3) || (sb + 1 < sb_end));
+                if constexpr (TRELLIS_STAGGER) {
+                    compute_kblock(current, prev_carry, uba, ubb, kblock, q, has_next);
+                    if (has_next && q == 3)
+                        load_blocks(blocks, sb + 1);
+                } else if constexpr (DOUBLE_TRELLIS_K) {
+                    TrellisKStage next{};
+                    if (has_next) {
+                        load_trellis_kblock(next, kblock + 1);
+                        if (q == 3)
+                            load_blocks(blocks, sb + 1);
+                    }
+                    compute_kblock(current, prev_carry, uba, ubb, kblock, q, false);
+                    if (q < 3)
+                        save_trellis_carry(prev_carry, current);
+                    if (has_next)
+                        current = next;
+                } else {
+                    compute_kblock(current, prev_carry, uba, ubb, kblock, q, false);
+                    if (q < 3)
+                        save_trellis_carry(prev_carry, current);
+                    if (has_next) {
+                        load_trellis_kblock(current, kblock + 1);
+                        if (q == 3)
+                            load_blocks(blocks, sb + 1);
+                    }
+                }
+            }
+        }
+    } else if constexpr (KBLOCK_PIPE) {
         typename WA::Block uba[TPW];
         typename WB::Block ubb[TPW];
         if (kblock_begin < kblock_end) {
@@ -1664,12 +1941,12 @@ __device__ __forceinline__ void gemv_mma_group(const Ready &ready, u32 M, u64 kb
                         if (q == 3)
                             load_blocks(blocks, superblock + 1);
                     }
-                    compute_kblock(current.ra, current.rb, uba, ubb, kblock, q);
+                    compute_kblock(current, no_carry, uba, ubb, kblock, q, false);
                     current = next;
                     if (has_next && q == 3)
                         unpack_gemv_blocks<TPW, PAIR>(wa, wb, blocks, uba, ubb, superblock + 1, tile0, tiles, lane);
                 } else {
-                    compute_kblock(current.ra, current.rb, uba, ubb, kblock, q);
+                    compute_kblock(current, no_carry, uba, ubb, kblock, q, false);
                     if (has_next) {
                         load_kblock(current, kblock + 1);
                         if (q == 3) {
@@ -1712,7 +1989,7 @@ __device__ __forceinline__ void gemv_mma_group(const Ready &ready, u32 M, u64 kb
             }
         }
     } else {
-        auto compute = [&](const Stage &stage, u64 sb) {
+        auto compute = [&](Stage &stage, u64 sb) {
             typename WA::Block uba[TPW];
             typename WB::Block ubb[TPW];
             unpack_gemv_blocks<TPW, PAIR>(wa, wb, stage, uba, ubb, sb, tile0, tiles, lane);
@@ -1727,23 +2004,7 @@ __device__ __forceinline__ void gemv_mma_group(const Ready &ready, u32 M, u64 kb
                 }
                 if (kblock >= kblocks)
                     break;
-                RawA ra_tile[TPW];
-                RawB rb_tile[TPW];
-#pragma unroll
-                for (int i = 0; i < TPW; ++i) {
-                    if (tile0 + i >= tiles)
-                        continue;
-                    if constexpr (S8) {
-                        ra_tile[i] = S8Superblock<WA>::raw(wa, stage.ra[i], q, lane);
-                        if constexpr (PAIR)
-                            rb_tile[i] = S8Superblock<WB>::raw(wb, stage.rb[i], q, lane);
-                    } else {
-                        ra_tile[i] = wa.raw(stage.ra[i], q, lane);
-                        if constexpr (PAIR)
-                            rb_tile[i] = wb.raw(stage.rb[i], q, lane);
-                    }
-                }
-                compute_kblock(ra_tile, rb_tile, uba, ubb, kblock, q);
+                compute_kblock(stage, no_carry, uba, ubb, kblock, q, false);
             }
         };
         for (u64 sb = sb_begin; sb < sb_end; ++sb) {
@@ -2316,6 +2577,9 @@ template <class W> struct Window : W {
                                                                            u32 lane) const {
         return W::fetch_superblock_permuted(tile, first + superblock, 4 * first + kblocks, lane);
     }
+    __device__ __forceinline__ typename TrellisKPayloadOf<W>::type fetch_kblock(u64 tile, u64 kblock, u32 lane) const {
+        return W::fetch_kblock(tile, 4 * first + kblock, lane);
+    }
     typedef typename BlockPipe<W>::SuperBlock SuperBlock;
     __device__ __forceinline__ SuperBlock block(u64 tile, u64 superblock, u32 lane) const {
         return W::block(tile, first + superblock, lane);
@@ -2347,6 +2611,7 @@ template <class W> struct GemvKblockFetch<Window<W>> {
 // own, an eighth of the whole tile a GEMV of the stored tile reads for it.
 // Coefficients are read per row, never staged per tile (`GEMV_STAGED`).
 template <class W> struct Gathered : W {
+    static constexpr bool IS_GATHERED = true;
     const int *table;
     u64 table_stride;
     u64 count;
@@ -2383,6 +2648,9 @@ template <class W> struct Gathered : W {
         return super;
     }
     __device__ __forceinline__ typename W::Raw raw(const Super &super, int q, u32) const { return super.raw[q]; }
+    __device__ __forceinline__ typename W::Raw raw(const Super &super, const typename W::Block &, int q, u32) const {
+        return super.raw[q];
+    }
     typedef typename W::Block SuperBlock;
     __device__ __forceinline__ typename W::Block block(u64 tile, u64 superblock, u32 lane) const {
         return W::block_rows(row_g(tile, lane), row_g8(tile, lane), superblock);
@@ -2505,10 +2773,29 @@ struct GemvResidency {
     // CTAs on 170 SMs).
     static constexpr bool ENTRIES_WAVE3 = !SEGMENTED && Same<WB, NoWeight>::value && !S8 && !RECORDS
         && GemvEntries<WA>::value && RESIDENCY == 2 && BARRIER_LIMIT >= 3;
-    static constexpr u64 CAP = ENTRIES_WAVE3 ? 3 : (u64)RESIDENCY;
+    // Single unpaired 4-warp Trellis GEMV (`WARPS == 4`, `KSPLIT == 4`, e.g.
+    // `attention_output` 2048x4096) uses 128 threads/CTA and fits up to 4
+    // CTAs/SM (<=128 regs/thread), collapsing 128-CTA grids into 1 wave on GB10.
+    static constexpr bool TRELLIS_WARPS4 = !SEGMENTED && Same<WB, NoWeight>::value && !S8 && !RECORDS
+        && IsTrellisWeight<WA>::value && Shape::WARPS == 4 && RESIDENCY == 2 && BARRIER_LIMIT >= 4;
+    // Narrow 2-warp Trellis GEMV (`WARPS == 2`, `KSPLIT == 2`, e.g. `stream_mix_down`
+    // 272-CTA `PART_SUB=4` grid): 64 threads/CTA fits up to 6 CTAs/SM (12 warps/SM,
+    // 168 regs/thread), turning 272 CTAs on 48 SMs (GB10) and 82 SMs (3090) into
+    // 1 wave with 3x higher latency-hiding occupancy than `RESIDENCY == 2`.
+    static constexpr bool TRELLIS_WARPS2 = Same<WB, NoWeight>::value && !S8 && !RECORDS
+        && IsTrellisWeight<WA>::value && Shape::WARPS == 2 && RESIDENCY == 2 && BARRIER_LIMIT >= 6;
+    // Narrow residual-free 8-warp Trellis GEMV (`el4p1`/`el4p2`/`el6 COARSE=1`,
+    // `KStage <= 32 B`, e.g. `readout_project_rows` `COARSE=1`) fits 3 CTAs/SM
+    // (24 warps/SM, <=85 regs/thread), raising in-flight bytes/SM to 24 KiB.
+    static constexpr bool TRELLIS_WAVE3 = !SEGMENTED && Same<WB, NoWeight>::value && !S8 && !RECORDS
+        && IsTrellisWeight<WA>::value && !TrellisHasResidual<WA>::value
+        && (sizeof(TrellisGemvKStage<WA, WB, Shape::TPW>) <= 32ull)
+        && Shape::WARPS == 8 && RESIDENCY == 2 && BARRIER_LIMIT >= 3;
+    static constexpr u64 CAP =
+        TRELLIS_WARPS2 ? 6 : (TRELLIS_WARPS4 ? 4 : ((ENTRIES_WAVE3 || TRELLIS_WAVE3) ? 3 : (u64)RESIDENCY));
     __host__ __device__ static constexpr u64 wave() {
         const u64 per = (GRID + SEISMIC_MULTIPROCESSORS - 1) / SEISMIC_MULTIPROCESSORS;
-        return per < 1 ? 1 : per > MOST ? MOST : per;
+        return per < 1 ? 1 : per > (TRELLIS_WARPS2 ? 6 : MOST) ? (TRELLIS_WARPS2 ? 6 : MOST) : per;
     }
     static constexpr int value =
         GRID == 0
@@ -2589,7 +2876,7 @@ template <class W, bool S8> __host__ __device__ constexpr bool staged_multiplier
 // Words of each group's decoded coefficients: a scale, and its bias or its
 // local multiplier.
 template <class W, bool S8> __host__ __device__ constexpr int coefficient_words() {
-    return W::BIAS || staged_multiplier<W, S8>() ? 2 : 1;
+    return W::BIAS || W::HAS_RESIDUAL || staged_multiplier<W, S8>() ? 2 : 1;
 }
 
 template <class W, bool DENSE = W::DENSE> struct IsDense16 {
@@ -2623,6 +2910,7 @@ template <class W0, class W1> struct ConcatDense16 {
     static constexpr int GROUP = 0;
     static constexpr bool LOCAL = false;
     static constexpr bool BIAS = false;
+    static constexpr bool HAS_RESIDUAL = false;
     using Elem = typename W0::Elem;
     template <class Operand> __device__ static __forceinline__ void decode_staged(u32 (&r)[4]) {
         W0::template decode_staged<Operand>(r);
@@ -2828,8 +3116,10 @@ constexpr u32 SPLIT = 2;
 // lane across both row halves) and transposes them in-warp with shfl_xor,
 // replacing 16 strided 4-byte loads (50% sector utilization) with 4 full-sector
 // loads.
-template <bool ENTRIES = false, class W>
-__device__ __forceinline__ typename W::Raw gemm_raw(const W &w, const u8 *staged_tile, u64 tile, u64 kblock, u32 lane) {
+template <bool ENTRIES = false, class W, class Carry>
+__device__ __forceinline__ typename W::Raw gemm_raw(const W &w, const u8 *staged_tile, const u8 *records,
+                                                    int record_stride, u32 row0, u64 tile, u64 tiles, u64 kblock,
+                                                    bool use_prev_carry, Carry &prev_carry, u32 lane, int half = -1) {
     if constexpr (W::DENSE) {
         if constexpr (W::WORDS == 1) {
             if (w.col_stride == 1) {
@@ -2908,7 +3198,13 @@ __device__ __forceinline__ typename W::Raw gemm_raw(const W &w, const u8 *staged
         }
         return w.fetch(tile, kblock, lane);
     } else {
-        return w.from_shared(staged_tile, lane);
+        if constexpr (W::TRELLIS_SHARED)
+            return tile < tiles ? w.template from_shared_trellis<ENTRIES>(staged_tile, records, record_stride, row0,
+                                                                          tile, kblock, use_prev_carry, prev_carry,
+                                                                          lane, half)
+                                : typename W::Raw{};
+        else
+            return w.from_shared(staged_tile, lane);
     }
 }
 
@@ -2987,9 +3283,8 @@ template <class W, int STRIDE, int SPAN, int TILE, int RECORD, int STAGE> struct
                 const bool valid = tile_ok && 4 * superblock + W::word_kblock(word) < ktotal;
                 W tile_w = w;
                 tile_w.base = tile_ok ? w.tile_base(tile) : w.base;
-                cp_async_4_zfill(records + row * RECORD + word * 4,
-                                 tile_w.super_word(valid ? row % 16 : 0, valid ? superblock : 0, valid ? word : 0),
-                                 valid ? 4u : 0u);
+                const u8 *src_p = tile_w.super_word(valid ? row % 16 : 0, valid ? superblock : 0, valid ? word : 0);
+                cp_async_4_zfill(records + row * RECORD + word * 4, src_p, valid ? 4u : 0u);
             }
         }
     }
@@ -3025,6 +3320,8 @@ __device__ __forceinline__ void gemm_decode_coefficients(const W &w, const u8 *r
             area[item * WORDS] = scale;
             if constexpr (W::BIAS)
                 area[item * WORDS + 1] = -bias;
+            else if constexpr (W::HAS_RESIDUAL)
+                area[item * WORDS + 1] = bias;
         }
     }
     __syncwarp();
@@ -3034,7 +3331,7 @@ __device__ __forceinline__ void gemm_decode_coefficients(const W &w, const u8 *r
 // GEMM's (S8) of weights whose local codes multiply their codes, (factor, 0).
 template <class W, bool S8 = false>
 __device__ __forceinline__ float2 gemm_coefficient(const float *area, u32 row, int group) {
-    if constexpr (W::BIAS)
+    if constexpr (W::BIAS || W::HAS_RESIDUAL)
         return reinterpret_cast<const float2 *>(area)[row * W::GROUPS + group];
     else if constexpr (staged_multiplier<W, S8>())
         return make_float2(reinterpret_cast<const float2 *>(area)[row * W::GROUPS + group].x, 0.0f);
@@ -3070,31 +3367,58 @@ __device__ __forceinline__ void epilogue_pair(const Epi &epi, u32 m, u64 n, floa
     epi(m, n + 1, a1, b1);
 }
 
-// A weight's second-level scale (NVFP4 `.scale`, per tensor or per expert)
-// on the F32 accumulator, before the wrapped epilogue: `first` scales the
-// projection (a paired epilogue's first stream), `second` the second
-// stream. Entries wrap their epilogue only when a scale port is present
-// (static extent 1; `scaling`), so an unscaled entry compiles as before.
-template <class Epi> struct Scaled {
+// Scale reference for a weight's second-level scale (`.scale` and/or `.row_scale`):
+// `PER_ROW == false` carries one F32 scalar per tensor/expert; `PER_ROW == true`
+// carries a device F32 row-scale slice `[N]` (already fused with any `.scale` at
+// load time) indexed by output column `n`.
+template <bool PER_ROW> struct ScaleRef;
+template <> struct ScaleRef<false> {
+    float value;
+    __device__ __forceinline__ float at(u64) const { return value; }
+};
+template <> struct ScaleRef<true> {
+    const float *ptr;
+    u64 stride;
+    __device__ __forceinline__ float at(u64 n) const { return ptr[n * stride]; }
+};
+
+// A weight's second-level scale (`.scale` and/or `.row_scale`) on the F32
+// accumulator, before the wrapped epilogue: `first` scales the projection (a
+// paired epilogue's first stream), `second` the second stream. Entries wrap
+// their epilogue only when a scale port is present (`scaling`), so an unscaled
+// entry compiles as before.
+template <class Epi, bool FIRST_ROW = false, bool SECOND_ROW = false> struct Scaled {
     Epi epi;
-    float first, second;
+    ScaleRef<FIRST_ROW> first;
+    ScaleRef<SECOND_ROW> second;
     __device__ __forceinline__ void operator()(u32 m, u64 n, float a, float b) const {
-        epi(m, n, a * first, b * second);
+        epi(m, n, a * first.at(n), b * second.at(n));
     }
     __device__ __forceinline__ void pair(u32 m, u64 n, float a0, float a1, float b0, float b1) const {
-        epilogue_pair(epi, m, n, a0 * first, a1 * first, b0 * second, b1 * second, 0);
+        epilogue_pair(epi, m, n, a0 * first.at(n), a1 * first.at(n + 1), b0 * second.at(n), b1 * second.at(n + 1), 0);
     }
 };
 
-template <bool SCALED> struct scaling;
-template <> struct scaling<false> {
+template <bool SCALED, bool FIRST_ROW = false, bool SECOND_ROW = false> struct scaling;
+template <bool FIRST_ROW, bool SECOND_ROW> struct scaling<false, FIRST_ROW, SECOND_ROW> {
     template <class Epi> using type = Epi;
     template <class Epi> __device__ __forceinline__ static Epi wrap(const Epi &epi, float, float) { return epi; }
+    template <class Epi>
+    __device__ __forceinline__ static Epi wrap(const Epi &epi, ScaleRef<FIRST_ROW>, ScaleRef<SECOND_ROW>) {
+        return epi;
+    }
 };
-template <> struct scaling<true> {
-    template <class Epi> using type = Scaled<Epi>;
-    template <class Epi> __device__ __forceinline__ static Scaled<Epi> wrap(const Epi &epi, float first, float second) {
-        return Scaled<Epi>{epi, first, second};
+template <bool FIRST_ROW, bool SECOND_ROW> struct scaling<true, FIRST_ROW, SECOND_ROW> {
+    template <class Epi> using type = Scaled<Epi, FIRST_ROW, SECOND_ROW>;
+    template <class Epi>
+    __device__ __forceinline__ static Scaled<Epi, false, false> wrap(const Epi &epi, float first, float second) {
+        return Scaled<Epi, false, false>{epi, ScaleRef<false>{first}, ScaleRef<false>{second}};
+    }
+    template <class Epi>
+    __device__ __forceinline__ static Scaled<Epi, FIRST_ROW, SECOND_ROW> wrap(const Epi &epi,
+                                                                              ScaleRef<FIRST_ROW> first,
+                                                                              ScaleRef<SECOND_ROW> second) {
+        return Scaled<Epi, FIRST_ROW, SECOND_ROW>{epi, first, second};
     }
 };
 
@@ -3103,6 +3427,27 @@ template <> struct scaling<true> {
 // (static `extent` 0: the port is never read).
 __device__ __forceinline__ float scale_factor(const u8 *scale, u64 extent, u64 stride, u64 index) {
     return extent == 0 ? 1.0f : reinterpret_cast<const float *>(scale)[index * stride];
+}
+
+// A 2D routed scale port `[S, R]` at expert `index`: per-row slice when
+// `PER_ROW` (`R > 1`), else per-expert scalar (or 1 when `extent == 0`).
+template <bool PER_ROW>
+__device__ __forceinline__ ScaleRef<PER_ROW> scale_ref(const u8 *scale, u64 extent, u64 stride0, u64 index,
+                                                       u64 stride1) {
+    if constexpr (PER_ROW)
+        return ScaleRef<true>{reinterpret_cast<const float *>(scale) + index * stride0, stride1};
+    else
+        return ScaleRef<false>{extent == 0 ? 1.0f : reinterpret_cast<const float *>(scale)[index * stride0]};
+}
+
+// A 1D dense scale port `[WS]` starting at row `first`: per-row slice when
+// `PER_ROW` (`WS > 1`), else per-tensor scalar (or 1 when `extent == 0`).
+template <bool PER_ROW>
+__device__ __forceinline__ ScaleRef<PER_ROW> dense_scale_ref(const u8 *scale, u64 extent, u64 stride0, u64 first = 0) {
+    if constexpr (PER_ROW)
+        return ScaleRef<true>{reinterpret_cast<const float *>(scale) + first * stride0, stride0};
+    else
+        return ScaleRef<false>{extent == 0 ? 1.0f : reinterpret_cast<const float *>(scale)[0]};
 }
 
 template <bool C, class T = void> struct EnableIf {};
@@ -3121,7 +3466,7 @@ template <class Epi, class = void> struct HasEvalCoalesced {
     static constexpr bool value = false;
 };
 template <class Epi>
-struct HasEvalCoalesced<Epi, decltype(void(static_cast<const Epi *>(nullptr)->eval_coalesced(0.0f, 0.0f)))> {
+struct HasEvalCoalesced<Epi, decltype(void(static_cast<const Epi *>(nullptr)->eval_coalesced(0ull, 0.0f, 0.0f)))> {
     static constexpr bool value = true;
 };
 
@@ -3140,9 +3485,9 @@ template <class Epi>
 struct CoalescedRowEpi<Epi, decltype(void(sizeof(typename Epi::CoalescedStageElement)))> {
     using E = typename Epi::CoalescedStageElement;
     static constexpr bool SUPPORTED = (E::bytes == 2);
-    __device__ static __forceinline__ float eval(const Epi &epi, float a, float b) {
+    __device__ static __forceinline__ float eval(const Epi &epi, u64 n, float a, float b) {
         if constexpr (HasEvalCoalesced<Epi>::value)
-            return epi.eval_coalesced(a, b);
+            return epi.eval_coalesced(n, a, b);
         else
             return a;
     }
@@ -3161,8 +3506,8 @@ template <class E, bool ENTRIES, bool GROUP64, class InnerEpi> struct FusedS8Epi
     float2 *groups;
     u64 row_base;
     u64 width;
-    __device__ __forceinline__ float eval_coalesced(float a, float b) const {
-        return CoalescedEpi<InnerEpi>::eval(inner, a, b);
+    __device__ __forceinline__ float eval_coalesced(u64 n, float a, float b) const {
+        return CoalescedEpi<InnerEpi>::eval(inner, n, a, b);
     }
     template <int BM, int THREADS>
     __device__ __forceinline__ void drain_coalesced(const u8 *s_out, u64 m0, u64 n0, u32 block_live_rows,
@@ -3234,19 +3579,21 @@ struct CoalescedEpiImpl<Epi, decltype(void(sizeof(typename Epi::TargetElement)))
     using E = typename Epi::TargetElement;
     static constexpr bool SUPPORTED = (E::bytes == 2);
     __device__ static __forceinline__ bool is_aligned16(const Epi &epi) { return epi.is_aligned16(); }
-    __device__ static __forceinline__ float eval(const Epi &epi, float a, float b) { return epi.eval(a, b); }
+    __device__ static __forceinline__ float eval(const Epi &epi, u64, float a, float b) { return epi.eval(a, b); }
     __device__ static __forceinline__ element::Out<E> row_out(const Epi &epi, u32 m) { return epi.row_out(m); }
 };
-template <class Epi>
-struct CoalescedEpiImpl<Scaled<Epi>, typename EnableIf<CoalescedEpi<Epi>::SUPPORTED>::type> {
+template <class Epi, bool FIRST_ROW, bool SECOND_ROW>
+struct CoalescedEpiImpl<Scaled<Epi, FIRST_ROW, SECOND_ROW>, typename EnableIf<CoalescedEpi<Epi>::SUPPORTED>::type> {
     using Inner = CoalescedEpi<Epi>;
     using E = typename Inner::E;
     static constexpr bool SUPPORTED = true;
-    __device__ static __forceinline__ bool is_aligned16(const Scaled<Epi> &s) { return Inner::is_aligned16(s.epi); }
-    __device__ static __forceinline__ float eval(const Scaled<Epi> &s, float a, float b) {
-        return Inner::eval(s.epi, a * s.first, b * s.second);
+    __device__ static __forceinline__ bool is_aligned16(const Scaled<Epi, FIRST_ROW, SECOND_ROW> &s) {
+        return Inner::is_aligned16(s.epi);
     }
-    __device__ static __forceinline__ element::Out<E> row_out(const Scaled<Epi> &s, u32 m) {
+    __device__ static __forceinline__ float eval(const Scaled<Epi, FIRST_ROW, SECOND_ROW> &s, u64 n, float a, float b) {
+        return Inner::eval(s.epi, n, a * s.first.at(n), b * s.second.at(n));
+    }
+    __device__ static __forceinline__ element::Out<E> row_out(const Scaled<Epi, FIRST_ROW, SECOND_ROW> &s, u32 m) {
         return Inner::row_out(s.epi, m);
     }
 };
@@ -3349,18 +3696,18 @@ struct RowAmax {
     }
 };
 
-template <class Epi> struct EpilogueRound<Scaled<Epi>> {
+template <class Epi, bool FIRST_ROW, bool SECOND_ROW> struct EpilogueRound<Scaled<Epi, FIRST_ROW, SECOND_ROW>> {
     static constexpr bool CONDITIONAL = EpilogueRound<Epi>::CONDITIONAL;
-    __device__ static __forceinline__ bool is_unrounded(const Scaled<Epi> &s) {
+    __device__ static __forceinline__ bool is_unrounded(const Scaled<Epi, FIRST_ROW, SECOND_ROW> &s) {
         return EpilogueRound<Epi>::is_unrounded(s.epi);
     }
-    __device__ static __forceinline__ auto static_rounded(const Scaled<Epi> &s) {
+    __device__ static __forceinline__ auto static_rounded(const Scaled<Epi, FIRST_ROW, SECOND_ROW> &s) {
         auto inner = EpilogueRound<Epi>::static_rounded(s.epi);
-        return Scaled<decltype(inner)>{inner, s.first, s.second};
+        return Scaled<decltype(inner), FIRST_ROW, SECOND_ROW>{inner, s.first, s.second};
     }
-    __device__ static __forceinline__ auto unrounded(const Scaled<Epi> &s) {
+    __device__ static __forceinline__ auto unrounded(const Scaled<Epi, FIRST_ROW, SECOND_ROW> &s) {
         auto inner = EpilogueRound<Epi>::unrounded(s.epi);
-        return Scaled<decltype(inner)>{inner, s.first, s.second};
+        return Scaled<decltype(inner), FIRST_ROW, SECOND_ROW>{inner, s.first, s.second};
     }
 };
 
@@ -3514,9 +3861,10 @@ __device__ __forceinline__ void gemm_stage_tile_coalesced(u8 *s_out, const float
                             a1 = __fmul_rn(a1, row_g);
                             b1 = __fmul_rn(b1, row_g);
                         }
-                        *reinterpret_cast<u32 *>(s_out + smem_off) = E::pack2(eval(a0, b0), eval(a1, b1));
+                        *reinterpret_cast<u32 *>(s_out + smem_off) =
+                            E::pack2(eval(local_n, a0, b0), eval(local_n + 1u, a1, b1));
                     } else {
-                        *reinterpret_cast<u16 *>(s_out + smem_off) = E::store(eval(a0, b0));
+                        *reinterpret_cast<u16 *>(s_out + smem_off) = E::store(eval(local_n, a0, b0));
                     }
                 }
             }
@@ -3543,7 +3891,7 @@ __device__ __forceinline__ void gemm_publish_coalesced(u8 *s_out, const float *s
 
     gemm_stage_tile_coalesced<Shape, HAS_ROW_GLOBAL, E>(
         s_out, s_row_global, acc, block_live_rows, live_cols,
-        [&](float a, float b) { return Trait::eval(epi, a, b); });
+        [&](u32 local_n, float a, float b) { return Trait::eval(epi, n0 + local_n, a, b); });
     __syncthreads();
 
     constexpr u32 ROWS_PER_STEP = Shape::THREADS / 16;
@@ -3601,7 +3949,7 @@ __device__ __forceinline__ void gemm_publish_row_coalesced(u8 *s_out, const floa
 
     gemm_stage_tile_coalesced<Shape, HAS_ROW_GLOBAL, E>(
         s_out, s_row_global, acc, block_live_rows, live_cols,
-        [&](float a, float b) { return CoalescedRowEpi<Epi>::eval(epi, a, b); });
+        [&](u32 local_n, float a, float b) { return CoalescedRowEpi<Epi>::eval(epi, n0 + local_n, a, b); });
     __syncthreads();
     epi.template drain_coalesced<Shape::BM, Shape::THREADS>(s_out, m0, n0, block_live_rows, live_cols);
 }
@@ -3780,6 +4128,47 @@ __device__ __forceinline__ void gemm_tile_half(float acc[Shape::MI][2][4], const
     using Operand = typename Operands::Operand;
     const u32 g = (threadIdx.x % 32) / 4;
     constexpr int STEPS = W::GROUP / 16;
+    if constexpr (W::HAS_RESIDUAL) {
+        const u32 t = threadIdx.x % 4;
+        u32 r_hi[2][4], r_lo[2][4];
+#pragma unroll
+        for (int local = 0; local < 2; ++local) {
+            w.template decode<Operand>(raw, 2 * half + local, r_hi[local]);
+            w.template decode_residual<Operand>(raw, 2 * half + local, r_lo[local]);
+        }
+        float2 k[2][2];
+#pragma unroll
+        for (int h = 0; h < 2; ++h)
+#pragma unroll
+            for (int c = 0; c < 2; ++c)
+                k[h][c] = gemm_coefficient<W>(coefficients, j_tile * 16 + h * 8 + 2 * t + c, 0);
+#pragma unroll
+        for (int mi = 0; mi < Shape::MI; ++mi) {
+            if (mi > 0 && (u32)mi >= live_tiles)
+                continue;
+            float p_hi[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
+            float p_lo[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
+#pragma unroll
+            for (int local = 0; local < 2; ++local) {
+                const u32 b0_hi[2] = {r_hi[local][0], r_hi[local][2]};
+                const u32 b1_hi[2] = {r_hi[local][1], r_hi[local][3]};
+                const u32 b0_lo[2] = {r_lo[local][0], r_lo[local][2]};
+                const u32 b1_lo[2] = {r_lo[local][1], r_lo[local][3]};
+                Operand::mma(p_hi[0], a[local][mi], b0_hi);
+                Operand::mma(p_hi[1], a[local][mi], b1_hi);
+                Operand::mma(p_lo[0], a[local][mi], b0_lo);
+                Operand::mma(p_lo[1], a[local][mi], b1_lo);
+            }
+#pragma unroll
+            for (int h = 0; h < 2; ++h)
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    acc[mi][h][e] = seismic_fma_rn(k[h][e % 2].x, p_hi[h][e], acc[mi][h][e]);
+                    acc[mi][h][e] = seismic_fma_rn(k[h][e % 2].y, p_lo[h][e], acc[mi][h][e]);
+                }
+        }
+        return;
+    }
     if constexpr (W::SCALED_GEMM && Operands::EXACT_CODES) {
         const u32 t = threadIdx.x % 4;
         const u32 ones[2] = {Operand::ONES, Operand::ONES};
@@ -3987,8 +4376,14 @@ template <class Shape, class WA, class WB, bool S8, bool FP4 = false, bool MXFP8
     __device__ __forceinline__ const u8 *codes(int s, int stream, int tile) const {
         return shared + s * STAGE + ROWS + (stream == 0 ? tile * TILE_A : 8 * TILE_A + tile * TILE_B);
     }
+    // Prevent SM120 ptxas from mis-optimizing double-buffer record slot selection
+    // across lanes inside split-K loops when staged_coefficient has constant phase.
     __device__ __forceinline__ const u8 *records(u64 kb, int stream) const {
-        return shared + RECORDS + (kb / 4) % 2 * BUFFER + (stream == 0 ? 0 : 128 * RECORD_A);
+        u32 k32 = static_cast<u32>(kb);
+        asm("" : "+r"(k32));
+        u32 off = (u32)RECORDS + (((k32 >> 2) & 1u) ? (u32)BUFFER : 0u) + (u32)(stream == 0 ? 0 : 128 * RECORD_A);
+        asm("" : "+r"(off));
+        return shared + off;
     }
     __device__ __forceinline__ float *area(u32 warp, int stream) const {
         return reinterpret_cast<float *>(
@@ -4011,7 +4406,8 @@ template <class Shape, class WA, class WB, bool S8, bool FP4 = false, bool MXFP8
             for (u64 d = 0; d < count; ++d) {
                 if (index + d != 0 && (kb + d) % 4 != 0)
                     continue;
-                u8 *buffer = weights.shared + RECORDS + (kb + d) / 4 % 2 * BUFFER;
+                const u32 slot = (static_cast<u32>(kb + d) >> 2) & 1u;
+                u8 *buffer = weights.shared + (u32)RECORDS + (slot ? (u32)BUFFER : 0u);
                 a.records(weights.wa, weights.tile0, weights.tiles, buffer, (kb + d) / 4, weights.ktotal);
                 if constexpr (PAIR)
                     b.records(weights.wb, weights.tile0, weights.tiles, buffer + 128 * RECORD_A, (kb + d) / 4,
@@ -4183,6 +4579,21 @@ __device__ __forceinline__ void gemm_decode_half(u32 (&b)[2][4], const W &w, con
             r[2] = Operand::scale(r[2], scales_low);
             r[1] = Operand::scale(r[1], scales_high);
             r[3] = Operand::scale(r[3], scales_high);
+        } else if constexpr (W::HAS_RESIDUAL) {
+            u32 r_lo[4];
+            w.template decode_residual<Operand>(raw_half, step, r_lo);
+            const float2 low = gemm_coefficient<W>(coefficients, j_tile * 16 + g, 0);
+            const float2 high = gemm_coefficient<W>(coefficients, j_tile * 16 + g + 8, 0);
+            auto combine = [](u32 hi_pair, u32 lo_pair, float2 coeff) -> u32 {
+                const float2 hv = Operand::unpack(hi_pair);
+                const float2 lv = Operand::unpack(lo_pair);
+                return Operand::pack(seismic_fma_rn(coeff.y, lv.x, coeff.x * hv.x),
+                                     seismic_fma_rn(coeff.y, lv.y, coeff.x * hv.y));
+            };
+            r[0] = combine(r[0], r_lo[0], low);
+            r[2] = combine(r[2], r_lo[2], low);
+            r[1] = combine(r[1], r_lo[1], high);
+            r[3] = combine(r[3], r_lo[3], high);
         } else if constexpr (!W::DENSE) {
             const float2 low = gemm_coefficient<W>(coefficients, j_tile * 16 + g, step / STEPS);
             const float2 high = gemm_coefficient<W>(coefficients, j_tile * 16 + g + 8, step / STEPS);
@@ -4233,9 +4644,10 @@ __device__ __forceinline__ u32 bf16x2_to_f16x2(u32 pair) {
 #endif
 }
 
-template <class Shape, class Operands = SemanticGemmOperands, class Weights>
+template <class Shape, class Operands = SemanticGemmOperands, class Weights, class CarryA, class CarryB>
 __device__ __forceinline__ void gemm_multiply(float (&acc)[2][Shape::NJ][Shape::MI][2][4], const Weights &weights,
-                                              int stage, u64 index, u32 warp, u32 lane, u32 live_tiles) {
+                                              int stage, u64 index, u32 warp, u32 lane, u32 live_tiles,
+                                              CarryA (&carry_a)[Shape::NJ], CarryB (&carry_b)[Shape::NJ]) {
     static_assert(!Weights::STAGE_DENSE, "staged dense GEMM dispatches directly to gemm_multiply_dense_step");
     constexpr int PITCH = Shape::template A_PITCH<false, false, false, Weights::STAGE_DENSE>;
     constexpr int MI = Shape::MI;
@@ -4245,6 +4657,7 @@ __device__ __forceinline__ void gemm_multiply(float (&acc)[2][Shape::NJ][Shape::
     const u32 wn = warp / Shape::WM;
     const u8 *base = weights.stage(stage);
     const u64 kb = weights.kbegin + index;
+    const bool use_prev_carry = index > 0ull;
     weights.decode(stage, index, warp, wn * NJ * 16);
     const float *coefficients_a = weights.area(warp, 0);
     const float *coefficients_b = weights.area(warp, 1);
@@ -4256,10 +4669,13 @@ __device__ __forceinline__ void gemm_multiply(float (&acc)[2][Shape::NJ][Shape::
         typename decltype(weights.wb)::Raw raw_b[NJ];
 #pragma unroll
         for (int j = 0; j < NJ; ++j) {
+            const u32 row0 = (wn * NJ + j) * 16;
             const u64 tile = weights.tile0 + wn * NJ + j;
-            raw_a[j] = gemm_raw(weights.wa, weights.codes(stage, 0, wn * NJ + j), tile, kb, lane);
+            raw_a[j] = gemm_raw(weights.wa, weights.codes(stage, 0, wn * NJ + j), weights.records(kb, 0),
+                                Weights::RECORD_A, row0, tile, weights.tiles, kb, use_prev_carry, carry_a[j], lane);
             if constexpr (Weights::PAIR)
-                raw_b[j] = gemm_raw(weights.wb, weights.codes(stage, 1, wn * NJ + j), tile, kb, lane);
+                raw_b[j] = gemm_raw(weights.wb, weights.codes(stage, 1, wn * NJ + j), weights.records(kb, 1),
+                                    Weights::RECORD_B, row0, tile, weights.tiles, kb, use_prev_carry, carry_b[j], lane);
         }
 #pragma unroll
         for (int half = 0; half < 2; ++half) {
@@ -4300,18 +4716,23 @@ __device__ __forceinline__ void gemm_multiply(float (&acc)[2][Shape::NJ][Shape::
     constexpr bool USE_F16_ACC = gemm_use_f16_acc<Operands>();
     constexpr bool HALF_FP4_A = packets::nvfp4_operands<decltype(weights.wa)>::value;
     constexpr bool HALF_FP4_B = Weights::PAIR && packets::nvfp4_operands<decltype(weights.wb)>::value;
-    typename element::Select<HALF_FP4_A, u32, typename decltype(weights.wa)::Raw>::type raw_a[NJ];
-    typename element::Select<HALF_FP4_B, u32, typename decltype(weights.wb)::Raw>::type raw_b[NJ];
+    constexpr bool HALF_TRELLIS_A = IsTrellisWeight<decltype(weights.wa)>::value;
+    constexpr bool HALF_TRELLIS_B = Weights::PAIR && IsTrellisWeight<decltype(weights.wb)>::value;
+    typename element::Select<HALF_FP4_A || HALF_TRELLIS_A, u32, typename decltype(weights.wa)::Raw>::type raw_a[NJ];
+    typename element::Select<HALF_FP4_B || HALF_TRELLIS_B, u32, typename decltype(weights.wb)::Raw>::type raw_b[NJ];
 #pragma unroll
     for (int j = 0; j < NJ; ++j) {
+        const u32 row0 = (wn * NJ + j) * 16;
         const u64 tile = weights.tile0 + wn * NJ + j;
-        if constexpr (!HALF_FP4_A)
-            raw_a[j] = gemm_raw(weights.wa, weights.codes(stage, 0, wn * NJ + j), tile, kb, lane);
+        if constexpr (!HALF_FP4_A && !HALF_TRELLIS_A)
+            raw_a[j] = gemm_raw(weights.wa, weights.codes(stage, 0, wn * NJ + j), weights.records(kb, 0),
+                                Weights::RECORD_A, row0, tile, weights.tiles, kb, use_prev_carry, carry_a[j], lane);
         else
             raw_a[j] = 0u;
         if constexpr (Weights::PAIR) {
-            if constexpr (!HALF_FP4_B)
-                raw_b[j] = gemm_raw(weights.wb, weights.codes(stage, 1, wn * NJ + j), tile, kb, lane);
+            if constexpr (!HALF_FP4_B && !HALF_TRELLIS_B)
+                raw_b[j] = gemm_raw(weights.wb, weights.codes(stage, 1, wn * NJ + j), weights.records(kb, 1),
+                                    Weights::RECORD_B, row0, tile, weights.tiles, kb, use_prev_carry, carry_b[j], lane);
             else
                 raw_b[j] = 0u;
         }
@@ -4323,11 +4744,18 @@ __device__ __forceinline__ void gemm_multiply(float (&acc)[2][Shape::NJ][Shape::
 #pragma unroll
         for (int j = 0; j < NJ; ++j) {
             const u32 row0 = (wn * NJ + j) * 16;
+            const u64 tile = weights.tile0 + wn * NJ + j;
             if constexpr (HALF_FP4_A) {
                 const uint2 fp4_a =
                     decltype(weights.wa)::fp4_half_words(weights.codes(stage, 0, wn * NJ + j), lane, half);
                 gemm_decode_half<Operands, Weights::RECORD_A>(
                     ba[j], weights.wa, fp4_a, coefficients_a, weights.records(kb, 0), row0, kb, j, half);
+            } else if constexpr (HALF_TRELLIS_A) {
+                const auto trellis_a = gemm_raw<false>(weights.wa, weights.codes(stage, 0, wn * NJ + j),
+                                                       weights.records(kb, 0), Weights::RECORD_A, row0, tile,
+                                                       weights.tiles, kb, use_prev_carry, carry_a[j], lane, half);
+                gemm_decode_half<Operands, Weights::RECORD_A>(
+                    ba[j], weights.wa, trellis_a, coefficients_a, weights.records(kb, 0), row0, kb, j, half);
             } else {
                 gemm_decode_half<Operands, Weights::RECORD_A>(
                     ba[j], weights.wa, raw_a[j], coefficients_a, weights.records(kb, 0), row0, kb, j, half);
@@ -4338,6 +4766,12 @@ __device__ __forceinline__ void gemm_multiply(float (&acc)[2][Shape::NJ][Shape::
                         decltype(weights.wb)::fp4_half_words(weights.codes(stage, 1, wn * NJ + j), lane, half);
                     gemm_decode_half<Operands, Weights::RECORD_B>(
                         bb[j], weights.wb, fp4_b, coefficients_b, weights.records(kb, 1), row0, kb, j, half);
+                } else if constexpr (HALF_TRELLIS_B) {
+                    const auto trellis_b = gemm_raw<false>(weights.wb, weights.codes(stage, 1, wn * NJ + j),
+                                                           weights.records(kb, 1), Weights::RECORD_B, row0, tile,
+                                                           weights.tiles, kb, use_prev_carry, carry_b[j], lane, half);
+                    gemm_decode_half<Operands, Weights::RECORD_B>(
+                        bb[j], weights.wb, trellis_b, coefficients_b, weights.records(kb, 1), row0, kb, j, half);
                 } else {
                     gemm_decode_half<Operands, Weights::RECORD_B>(
                         bb[j], weights.wb, raw_b[j], coefficients_b, weights.records(kb, 1), row0, kb, j, half);
@@ -4981,6 +5415,8 @@ __device__ __forceinline__ void gemm_segment(u8 *shared, const Rows &source, u32
                 dense_hacc[j][mi][1][1] = 0u;
             }
     }
+    typename GemmCarryOf<WA>::type carry_a[NJ];
+    typename GemmCarryOf<WB>::type carry_b[NJ];
     auto multiply = [&](float (&acc)[2][NJ][MI][2][4], int stage, u64 index) {
         if constexpr (Operands::FP4)
             gemm_multiply_fp4<Shape>(acc, weights, stage, index, warp, lane, live_tiles);
@@ -4991,7 +5427,7 @@ __device__ __forceinline__ void gemm_segment(u8 *shared, const Rows &source, u32
             if constexpr (DENSE_F16_ACC)
                 gemm_widen_dense_f16_acc<Shape>(acc, dense_hacc, live_tiles);
         } else
-            gemm_multiply<Shape, Operands>(acc, weights, stage, index, warp, lane, live_tiles);
+            gemm_multiply<Shape, Operands>(acc, weights, stage, index, warp, lane, live_tiles, carry_a, carry_b);
     };
     // `index` counts k-blocks of this share.
     const auto copies = weights.template loader<LOADERS, Shape::SPAN>(loader);
@@ -5246,6 +5682,9 @@ __device__ __forceinline__ void gemm_tile_s8_half(float acc[Shape::MI][2][4], co
         // row g + 8 low, row g high, row g + 8 high}.
         u32 r[4];
         w.template s8_half<packets::points_of<>, ENTRIES>(raw, h, r);
+        u32 r_lo[4];
+        if constexpr (W::HAS_RESIDUAL)
+            w.s8_residual_half(raw, h, r_lo);
         if constexpr (LOCAL) {
             // Each register times its row's local code of the group it holds.
             const u32 row = j_tile * 16 + lane / 4;
@@ -5266,6 +5705,21 @@ __device__ __forceinline__ void gemm_tile_s8_half(float acc[Shape::MI][2][4], co
                     k[half][c] = gemm_coefficient<W, true>(coefficients, j_tile * 16 + half * 8 + 2 * t + c, group);
             const u32 b0[2] = {r[0], r[2]};
             const u32 b1[2] = {r[1], r[3]};
+            const u32 b0_lo[2] = {W::HAS_RESIDUAL ? r_lo[0] : 0u, W::HAS_RESIDUAL ? r_lo[2] : 0u};
+            const u32 b1_lo[2] = {W::HAS_RESIDUAL ? r_lo[1] : 0u, W::HAS_RESIDUAL ? r_lo[3] : 0u};
+            auto fold_residual = [&](int mi, const int (&p_lo)[2][4], const float2 (&xm)[2]) {
+                if constexpr (W::HAS_RESIDUAL) {
+#pragma unroll
+                    for (int half = 0; half < 2; ++half)
+#pragma unroll
+                        for (int c = 0; c < 2; ++c)
+#pragma unroll
+                            for (int r_idx = 0; r_idx < 2; ++r_idx) {
+                                float &value = acc[mi][half][2 * r_idx + c];
+                                value = seismic_fma_rn(k[half][c].y, xm[r_idx].x * gemm_s8_product(p_lo[half][2 * r_idx + c]), value);
+                            }
+                }
+            };
             if constexpr (STREAM_A) {
                 // Software-pipelined double-buffered streaming of activation
                 // fragments + group scales (12 live regs vs 64, hiding ldmatrix latency).
@@ -5285,6 +5739,15 @@ __device__ __forceinline__ void gemm_tile_s8_half(float acc[Shape::MI][2][4], co
                     seismic_mma_m16n8k32_s8(p[0], a_buf[mi & 1], b0);
                     seismic_mma_m16n8k32_s8(p[1], a_buf[mi & 1], b1);
                     fold_tile(mi, p, k, x_buf[mi & 1], 0);
+                    if constexpr (W::HAS_RESIDUAL) {
+                        int p_lo[2][4];
+#pragma unroll
+                        for (int e = 0; e < 4; ++e)
+                            p_lo[0][e] = p_lo[1][e] = GEMM_S8_BIAS;
+                        seismic_mma_m16n8k32_s8(p_lo[0], a_buf[mi & 1], b0_lo);
+                        seismic_mma_m16n8k32_s8(p_lo[1], a_buf[mi & 1], b1_lo);
+                        fold_residual(mi, p_lo, x_buf[mi & 1]);
+                    }
                 }
             } else {
 #pragma unroll
@@ -5298,6 +5761,15 @@ __device__ __forceinline__ void gemm_tile_s8_half(float acc[Shape::MI][2][4], co
                     seismic_mma_m16n8k32_s8(p[0], a[mi], b0);
                     seismic_mma_m16n8k32_s8(p[1], a[mi], b1);
                     fold_tile(mi, p, k, x[mi], 0);
+                    if constexpr (W::HAS_RESIDUAL) {
+                        int p_lo[2][4];
+#pragma unroll
+                        for (int e = 0; e < 4; ++e)
+                            p_lo[0][e] = p_lo[1][e] = GEMM_S8_BIAS;
+                        seismic_mma_m16n8k32_s8(p_lo[0], a[mi], b0_lo);
+                        seismic_mma_m16n8k32_s8(p_lo[1], a[mi], b1_lo);
+                        fold_residual(mi, p_lo, x[mi]);
+                    }
                 }
             }
         } else {
@@ -5391,6 +5863,11 @@ __device__ __forceinline__ void gemm_tile_s8_k64(float acc_a[Shape::MI][2][4], f
     u32 ra0[4], ra1[4];
     wa.template s8_half<packets::points_of<>, ENTRIES>(raw_a, 0, ra0);
     wa.template s8_half<packets::points_of<>, ENTRIES>(raw_a, 1, ra1);
+    u32 ra0_lo[4], ra1_lo[4];
+    if constexpr (WA::HAS_RESIDUAL) {
+        wa.s8_residual_half(raw_a, 0, ra0_lo);
+        wa.s8_residual_half(raw_a, 1, ra1_lo);
+    }
     if constexpr (staged_multiplier<WA, true>()) {
         const u32 row = j_tile * 16 + g;
 #pragma unroll
@@ -5413,10 +5890,15 @@ __device__ __forceinline__ void gemm_tile_s8_k64(float acc_a[Shape::MI][2][4], f
             ka[half][c] = gemm_coefficient<WA, true>(coefficients_a, j_tile * 16 + half * 8 + 2 * t + c, 0);
 
     u32 rb0[4], rb1[4];
+    u32 rb0_lo[4], rb1_lo[4];
     float2 kb[2][2];
     if constexpr (PAIR) {
         wb.template s8_half<packets::points_of<>, ENTRIES>(raw_b, 0, rb0);
         wb.template s8_half<packets::points_of<>, ENTRIES>(raw_b, 1, rb1);
+        if constexpr (WB::HAS_RESIDUAL) {
+            wb.s8_residual_half(raw_b, 0, rb0_lo);
+            wb.s8_residual_half(raw_b, 1, rb1_lo);
+        }
         if constexpr (staged_multiplier<WB, true>()) {
             const u32 row = j_tile * 16 + g;
 #pragma unroll
@@ -5468,6 +5950,29 @@ __device__ __forceinline__ void gemm_tile_s8_k64(float acc_a[Shape::MI][2][4], f
                         if constexpr (WA::BIAS)
                             value = seismic_fma_rn(ka[half][c].y, x_sum[r], value);
                     }
+            if constexpr (WA::HAS_RESIDUAL) {
+                const u32 ba0_l0[2] = {ra0_lo[0], ra0_lo[2]};
+                const u32 ba1_l0[2] = {ra0_lo[1], ra0_lo[3]};
+                const u32 ba0_l1[2] = {ra1_lo[0], ra1_lo[2]};
+                const u32 ba1_l1[2] = {ra1_lo[1], ra1_lo[3]};
+                int p_lo[2][4];
+#pragma unroll
+                for (int e = 0; e < 4; ++e)
+                    p_lo[0][e] = p_lo[1][e] = GEMM_S8_BIAS;
+                seismic_mma_m16n8k32_s8(p_lo[0], a0, ba0_l0);
+                seismic_mma_m16n8k32_s8(p_lo[1], a0, ba1_l0);
+                seismic_mma_m16n8k32_s8(p_lo[0], a1, ba0_l1);
+                seismic_mma_m16n8k32_s8(p_lo[1], a1, ba1_l1);
+#pragma unroll
+                for (int half = 0; half < 2; ++half)
+#pragma unroll
+                    for (int c = 0; c < 2; ++c)
+#pragma unroll
+                        for (int r = 0; r < 2; ++r) {
+                            float &value = acc_a[mi][half][2 * r + c];
+                            value = seismic_fma_rn(ka[half][c].y, x[r].x * gemm_s8_product(p_lo[half][2 * r + c]), value);
+                        }
+            }
         }
         if constexpr (PAIR) {
             const u32 bb0_h0[2] = {rb0[0], rb0[2]};
@@ -5493,6 +5998,29 @@ __device__ __forceinline__ void gemm_tile_s8_k64(float acc_a[Shape::MI][2][4], f
                         if constexpr (WB::BIAS)
                             value = seismic_fma_rn(kb[half][c].y, x_sum[r], value);
                     }
+            if constexpr (WB::HAS_RESIDUAL) {
+                const u32 bb0_l0[2] = {rb0_lo[0], rb0_lo[2]};
+                const u32 bb1_l0[2] = {rb0_lo[1], rb0_lo[3]};
+                const u32 bb0_l1[2] = {rb1_lo[0], rb1_lo[2]};
+                const u32 bb1_l1[2] = {rb1_lo[1], rb1_lo[3]};
+                int p_lo[2][4];
+#pragma unroll
+                for (int e = 0; e < 4; ++e)
+                    p_lo[0][e] = p_lo[1][e] = GEMM_S8_BIAS;
+                seismic_mma_m16n8k32_s8(p_lo[0], a0, bb0_l0);
+                seismic_mma_m16n8k32_s8(p_lo[1], a0, bb1_l0);
+                seismic_mma_m16n8k32_s8(p_lo[0], a1, bb0_l1);
+                seismic_mma_m16n8k32_s8(p_lo[1], a1, bb1_l1);
+#pragma unroll
+                for (int half = 0; half < 2; ++half)
+#pragma unroll
+                    for (int c = 0; c < 2; ++c)
+#pragma unroll
+                        for (int r = 0; r < 2; ++r) {
+                            float &value = acc_b[mi][half][2 * r + c];
+                            value = seismic_fma_rn(kb[half][c].y, x[r].x * gemm_s8_product(p_lo[half][2 * r + c]), value);
+                        }
+            }
         }
     }
 }
@@ -5595,6 +6123,8 @@ __device__ __forceinline__ void gemm_segment_s8(u8 *shared, const Rows &source, 
                     for (int e = 0; e < 4; ++e)
                         acc[s][j][mi][h][e] = 0.0f;
 
+    typename GemmCarryOf<WA>::type carry_a[NJ];
+    typename GemmCarryOf<WB>::type carry_b[NJ];
 #pragma unroll
     for (int s = 0; s < Shape::STAGES - 1; ++s) {
         if ((u64)s < kblocks)
@@ -5612,21 +6142,36 @@ __device__ __forceinline__ void gemm_segment_s8(u8 *shared, const Rows &source, 
             continue;
         const int stage = (int)(kb % Shape::STAGES);
         const u8 *base = weights.stage(stage);
+        const u64 global_kb = kbegin + kb;
+        const bool use_prev_carry = kb > 0ull;
         weights.decode(stage, kb, warp, wn * NJ * 16);
-        typename WA::Raw raw_a[NJ];
-        typename WB::Raw raw_b[NJ];
-#pragma unroll
-        for (int j = 0; j < NJ; ++j) {
-            const int tile_local = wn * NJ + j;
-            const u64 tile = tile0 + tile_local;
-            raw_a[j] = gemm_raw<ENTRIES>(wa, weights.codes(stage, 0, tile_local), tile, kbegin + kb, lane);
-            if constexpr (PAIR)
-                raw_b[j] = gemm_raw<ENTRIES>(wb, weights.codes(stage, 1, tile_local), tile, kbegin + kb, lane);
-        }
         const float2 *staged_groups = reinterpret_cast<const float2 *>(base + Shape::BM * PITCH);
         constexpr bool K64_FOLD = Rows::group64() && s8_group64<true, WA, WB>();
         constexpr bool STREAM_A =
             (NJ == 1 && !PAIR && (WA::DENSE || WA::GROUP >= 32 || staged_multiplier<WA, true>()));
+        // On-demand SMEM load per (j, h) for Trellis weights so paired multi-plane
+        // tiles (e.g. el4p3/el4p4 routed_experts) do not keep `2 * NJ` `Raw` structs
+        // live across the MI MMA loop (~75 fewer registers, 0 local spills).
+        constexpr bool HALF_TRELLIS_A = IsTrellisWeight<WA>::value;
+        constexpr bool HALF_TRELLIS_B = PAIR && IsTrellisWeight<WB>::value;
+        typename element::Select<HALF_TRELLIS_A && !K64_FOLD, u32, typename WA::Raw>::type raw_a[NJ];
+        typename element::Select<HALF_TRELLIS_B && !K64_FOLD, u32, typename WB::Raw>::type raw_b[NJ];
+        if constexpr (K64_FOLD || !HALF_TRELLIS_A || (PAIR && !HALF_TRELLIS_B)) {
+#pragma unroll
+            for (int j = 0; j < NJ; ++j) {
+                const int tile_local = wn * NJ + j;
+                const u32 row0 = (u32)tile_local * 16u;
+                const u64 tile = tile0 + tile_local;
+                if constexpr (K64_FOLD || !HALF_TRELLIS_A)
+                    raw_a[j] = gemm_raw<ENTRIES>(wa, weights.codes(stage, 0, tile_local),
+                                                 weights.records(global_kb, 0), Weights::RECORD_A, row0, tile,
+                                                 weights.tiles, global_kb, use_prev_carry, carry_a[j], lane);
+                if constexpr (PAIR && (K64_FOLD || !HALF_TRELLIS_B))
+                    raw_b[j] = gemm_raw<ENTRIES>(wb, weights.codes(stage, 1, tile_local),
+                                                 weights.records(global_kb, 1), Weights::RECORD_B, row0, tile,
+                                                 weights.tiles, global_kb, use_prev_carry, carry_b[j], lane);
+            }
+        }
         if constexpr (K64_FOLD) {
 #pragma unroll
             for (int j = 0; j < NJ; ++j)
@@ -5638,9 +6183,21 @@ __device__ __forceinline__ void gemm_segment_s8(u8 *shared, const Rows &source, 
             // `gemm_tile_s8_half` instead of holding `a[MI][4]` + `groups[MI][2]`
             // (64 live registers) across the half.
 #pragma unroll
-            for (int h = 0; h < 2; ++h)
-                gemm_tile_s8_half<Shape, ENTRIES, true>(acc[0][0], wa, raw_a[0], coefficients_a, 0, h, nullptr, nullptr,
-                                                        nullptr, live_tiles, base, staged_groups, wm);
+            for (int h = 0; h < 2; ++h) {
+                if constexpr (HALF_TRELLIS_A) {
+                    const int tile_local = wn * NJ;
+                    const u32 row0 = (u32)tile_local * 16u;
+                    const auto ta = gemm_raw<ENTRIES>(wa, weights.codes(stage, 0, tile_local),
+                                                      weights.records(global_kb, 0), Weights::RECORD_A, row0,
+                                                      tile0 + tile_local, weights.tiles, global_kb, use_prev_carry,
+                                                      carry_a[0], lane, h);
+                    gemm_tile_s8_half<Shape, ENTRIES, true>(acc[0][0], wa, ta, coefficients_a, 0, h, nullptr, nullptr,
+                                                            nullptr, live_tiles, base, staged_groups, wm);
+                } else {
+                    gemm_tile_s8_half<Shape, ENTRIES, true>(acc[0][0], wa, raw_a[0], coefficients_a, 0, h, nullptr,
+                                                            nullptr, nullptr, live_tiles, base, staged_groups, wm);
+                }
+            }
         } else {
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
@@ -5661,11 +6218,32 @@ __device__ __forceinline__ void gemm_segment_s8(u8 *shared, const Rows &source, 
                     gemm_s8_sums_half<Shape, ENTRIES>(sums, a, groups, live_tiles);
 #pragma unroll
                 for (int j = 0; j < NJ; ++j) {
-                    gemm_tile_s8_half<Shape, ENTRIES, false>(acc[0][j], wa, raw_a[j], coefficients_a, j, h, a, groups,
-                                                             sums, live_tiles);
-                    if constexpr (PAIR)
-                        gemm_tile_s8_half<Shape, ENTRIES, false>(acc[1][j], wb, raw_b[j], coefficients_b, j, h, a,
+                    const int tile_local = wn * NJ + j;
+                    const u32 row0 = (u32)tile_local * 16u;
+                    const u64 tile = tile0 + tile_local;
+                    if constexpr (HALF_TRELLIS_A) {
+                        const auto ta = gemm_raw<ENTRIES>(wa, weights.codes(stage, 0, tile_local),
+                                                          weights.records(global_kb, 0), Weights::RECORD_A, row0, tile,
+                                                          weights.tiles, global_kb, use_prev_carry, carry_a[j], lane, h);
+                        gemm_tile_s8_half<Shape, ENTRIES, false>(acc[0][j], wa, ta, coefficients_a, j, h, a, groups,
+                                                                 sums, live_tiles);
+                    } else {
+                        gemm_tile_s8_half<Shape, ENTRIES, false>(acc[0][j], wa, raw_a[j], coefficients_a, j, h, a,
                                                                  groups, sums, live_tiles);
+                    }
+                    if constexpr (PAIR) {
+                        if constexpr (HALF_TRELLIS_B) {
+                            const auto tb = gemm_raw<ENTRIES>(wb, weights.codes(stage, 1, tile_local),
+                                                              weights.records(global_kb, 1), Weights::RECORD_B, row0,
+                                                              tile, weights.tiles, global_kb, use_prev_carry,
+                                                              carry_b[j], lane, h);
+                            gemm_tile_s8_half<Shape, ENTRIES, false>(acc[1][j], wb, tb, coefficients_b, j, h, a, groups,
+                                                                     sums, live_tiles);
+                        } else {
+                            gemm_tile_s8_half<Shape, ENTRIES, false>(acc[1][j], wb, raw_b[j], coefficients_b, j, h, a,
+                                                                     groups, sums, live_tiles);
+                        }
+                    }
                 }
             }
         }
@@ -5767,6 +6345,26 @@ __device__ __forceinline__ void stage_projection_row(const Pro &pro, u32 m, u32 
     }
 }
 
+// Single-pass dual staging for mixed-RHT segmented projections: stages both
+// rotated (`staged` / `groups`) and unrotated (`unrotated`) operands from one
+// pass over `pro`.
+template <int RHT_MODE, bool S8, bool GEMM_ENTRIES, class Operands, bool MIXED_S8 = false, bool GROUP64 = false,
+          class Pro>
+__device__ __forceinline__ void stage_projection_row_dual(const Pro &pro, u32 m, u32 rows, u64 K, u8 *staged,
+                                                          u8 *unrotated, void *groups) {
+    static_assert(!S8 || Same<Operands, SemanticGemmOperands>::value,
+                  "activation quantization and coefficient conversion are distinct policies");
+    if (rows <= GEMV_ROWS) {
+        form_row_dual<RHT_MODE>(pro, m, K, staged, unrotated);
+    } else if constexpr (S8) {
+        stage_row_s8_and_dual_act<RHT_MODE, GEMM_ENTRIES, typename Operands::Storage, GROUP64>(
+            pro, m, K, MIXED_S8 ? staged : nullptr, unrotated,
+            MIXED_S8 ? (staged + (u64)rows * K * 2) : staged, reinterpret_cast<float2 *>(groups));
+    } else {
+        form_row_dual<RHT_MODE, typename Operands::Storage>(pro, m, K, staged, unrotated);
+    }
+}
+
 // The rows a GEMV block of more than one row reads: a prologue read in place
 // is its own source; any other prologue's rows are the staging launch's A
 // rows. A one-row block reads its `shared_row` instead.
@@ -5808,6 +6406,8 @@ template <class W> __host__ __device__ constexpr u64 shared_row_weight_table_res
         return 0ull;
     else if constexpr (GemvRecords<W>::value)
         return 8192ull;
+    else if constexpr (IsTrellisWeight<W>::value)
+        return 4096ull;
     else if constexpr (S8OrderOf<W>::value == 1)
         return 16384ull;
     else

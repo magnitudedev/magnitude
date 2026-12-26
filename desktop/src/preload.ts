@@ -1,4 +1,4 @@
-import { HostAction, ModelTrayPresentation } from "@magnitudedev/client-common/application/contracts"
+import { HostAction, HostNotification, ModelTrayPresentation } from "@magnitudedev/client-common/application/contracts"
 import { contextBridge, ipcRenderer } from "electron"
 import { RpcClient } from "@effect/rpc"
 import { Cause, Context, Effect, Exit, Fiber, Layer, ManagedRuntime, Option, Schema, Stream } from "effect"
@@ -41,5 +41,6 @@ const api: DesktopApi = {
   retry: () => command(client => client.Retry({})),
   resolveQuitFailure: decision => command(client => client.ResolveQuitFailure({ decision })),
   chooseOpenPath: request => query(client => client.ChooseOpenPath(Schema.decodeUnknownSync(OpenPathRequest)(request))).then(Schema.encodeSync(OpenPathResult)),
+  showNotification: request => command(client => client.ShowNotification(Schema.decodeUnknownSync(HostNotification)(request))),
 }
 contextBridge.exposeInMainWorld("__magnitudeDesktop", api)

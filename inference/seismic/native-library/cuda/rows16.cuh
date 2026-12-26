@@ -153,6 +153,58 @@ struct Decoder<SEISMIC_CODES_GRID, LOW, HIGH, OFFSET, TABLE, GRID, INDEX_BITS, L
                  K>
         type;
 };
+template <int PLANES, int RES_BITS, u32 GRID, class K> struct Trellis : Planes {
+    static constexpr int INIT_BYTES = (10 * PLANES + 7) / 8;
+    static constexpr int OFFSET = 8 * ((1 << PLANES) - 1);
+    __device__ __forceinline__ float value(u64 index, u64 i) const {
+        const u8 *row = base + index * stride;
+        const u64 p = i >> 5;
+        const u64 sb = p >> 3;
+        const u32 within = (u32)(i & 31u);
+        const int q = (int)(within >> 2);
+        const u32 lane = within & 3u;
+        const u8 *pkt = row + codes + p * (u64)(4 * PLANES);
+        u64 init_bits = 0ull;
+        if ((p & 7ull) == 0ull) {
+            const u8 *init_at = row + scales + sb * (u64)INIT_BYTES;
+#pragma unroll
+            for (int b = 0; b < INIT_BYTES; ++b)
+                init_bits |= (u64)u8_at(init_at + b) << (8 * b);
+        }
+        u32 acc = 0u;
+#pragma unroll
+        for (int k = 0; k < PLANES; ++k) {
+            const u32 w = *reinterpret_cast<const u32 *>(pkt + 4 * k);
+            const u32 carry = (p & 7ull) == 0ull
+                ? (u32)((init_bits >> (10 * k)) & 0x3FFull)
+                : (*reinterpret_cast<const u32 *>(pkt - 4 * PLANES + 4 * k) & 0x3FFu);
+            const u32 raw = __funnelshift_r(w, carry, 28 - 4 * q) & 0x3FFFu;
+            const u32 b = packets::detail::GlobalPoints::word<GRID>(raw & 0x3FFu);
+            const u32 neg_b = 0x10101010u - b;
+            const u32 byte = (((raw >> (10u + lane)) & 1u) != 0u ? neg_b : b) >> (8u * lane);
+            acc = (acc << 1) + (byte & 0xFFu);
+        }
+        float scale, bias;
+        K::at(row + scales, row + supers, sb, scale, bias);
+        float out = scale * (float)((int)acc - OFFSET);
+        if constexpr (RES_BITS == 2) {
+            const u32 byte = u8_at(row + high + p * 8ull + (within >> 2));
+            const int c = (int)((byte >> (2u * (within & 3u))) & 3u);
+            out = fmaf(bias, (float)(2 * c - 3), out);
+        } else if constexpr (RES_BITS == 4) {
+            const u32 byte = u8_at(row + high + p * 16ull + (within >> 1));
+            const int c = (int)((byte >> (4u * (within & 1u))) & 0xFu);
+            out = fmaf(bias, (float)(2 * c - 15), out);
+        }
+        return out;
+    }
+};
+template <u32 LOW, u32 HIGH, int OFFSET, u32 TABLE, u32 GRID, u32 INDEX_BITS, u32 LANES, u32 SIGNS, u32 DELTA,
+          u32 DELTA_EXPONENT, u32 SIGN_BIT, u32 SIGN_BITS, u32 DELTA_BIT, class K>
+struct Decoder<SEISMIC_CODES_TRELLIS, LOW, HIGH, OFFSET, TABLE, GRID, INDEX_BITS, LANES, SIGNS, DELTA, DELTA_EXPONENT,
+               SIGN_BIT, SIGN_BITS, DELTA_BIT, K> {
+    typedef Trellis<(int)LOW, (int)HIGH, GRID, K> type;
+};
 
 } // namespace detail
 

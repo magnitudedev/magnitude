@@ -430,41 +430,39 @@
       },
       "sources": [
         {
-          "repository": "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+          "repository": "magnitudedev/Qwen4-35B-A3B-Magnitude",
           "variants": [
             {
-              "variantId": "gguf:iq2",
-              "format": "IQ2_S",
-              "path": "Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf",
-              "variantLabel": "IQ2",
-              "quantizationAware": false
+              "variantId": "gguf:eq1",
+              "format": "EQ1",
+              "path": "EQ1/Qwen4-35B-A3B-EQ1-00001-of-00002.gguf",
+              "variantLabel": "EQ1",
+              "quantizationAware": true
             },
             {
-              "variantId": "gguf:iq3",
-              "format": "IQ3_XXS",
-              "path": "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
-              "variantLabel": "IQ3",
-              "quantizationAware": false
+              "variantId": "gguf:eq2",
+              "format": "EQ2",
+              "path": "EQ2/Qwen4-35B-A3B-EQ2-00001-of-00002.gguf",
+              "variantLabel": "EQ2",
+              "quantizationAware": true
+            },
+            {
+              "variantId": "gguf:eq3",
+              "format": "EQ3",
+              "path": "EQ3/Qwen4-35B-A3B-EQ3-00001-of-00002.gguf",
+              "variantLabel": "EQ3",
+              "quantizationAware": true
+            },
+            {
+              "variantId": "gguf:eq4",
+              "format": "EQ4",
+              "path": "EQ4/Qwen4-35B-A3B-EQ4-00001-of-00002.gguf",
+              "variantLabel": "EQ4",
+              "quantizationAware": true
             }
           ],
           "sharedShards": [
-            "ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf"
-          ],
-          "projector": {
-            "path": "mmproj-Qwen4-35B-A3B-BF16.gguf"
-          },
-          "license": "apache-2.0"
-        },
-        {
-          "repository": "magnitudedev/Qwen4-35B-A3B-GGUF",
-          "variants": [
-            {
-              "variantId": "gguf:nvfp4",
-              "format": "NVFP4",
-              "path": "NVFP4/Qwen4-35B-A3B-NVFP4-00001-of-00002.gguf",
-              "variantLabel": "NVFP4",
-              "quantizationAware": false
-            }
+            "ngram/Qwen4-35B-A3B-ngram-IQ4_NL.gguf"
           ],
           "projector": {
             "path": "mmproj-BF16.gguf"
@@ -474,12 +472,6 @@
         {
           "repository": "unsloth/Qwen4-35B-A3B-GGUF",
           "variants": [
-            {
-              "variantId": "gguf:q6",
-              "format": "UD-Q6_K_XL",
-              "variantLabel": "Q6",
-              "quantizationAware": false
-            },
             {
               "variantId": "gguf:q8",
               "format": "UD-Q8_K_XL",
@@ -497,8 +489,8 @@
         "method": "dflash2",
         "draft": {
           "type": "file",
-          "repository": "magnitudedev/Qwen4-35B-A3B-GGUF",
-          "path": "Qwen4-35B-A3B-DFlash2-BF16.gguf"
+          "repository": "magnitudedev/Qwen4-35B-A3B-Magnitude",
+          "path": "Qwen4-35B-A3B-DFlash2-EQ4.gguf"
         }
       },
       "intelligence": {

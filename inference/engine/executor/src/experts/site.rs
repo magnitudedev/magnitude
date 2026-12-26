@@ -167,24 +167,110 @@ impl SiteTensors {
     }
 }
 
-/// A layer's per-expert second-level scales (NVFP4 `.scale`) of its gate
-/// and its up, each where its stack has one (none: the stack is unscaled,
-/// as the device's `gate_scale`/`up_scale` of extent 0), indexed by an
-/// entry's expert (`REQUEST_EXPERT`): one a layer's expert, which
-/// [`SiteLayer::over`] admits.
+/// One stack's second-level scales for a CPU site layer: per-expert scalar
+/// (`[E]`) or per-row (`[E, rows]`, pre-fused with any `.scale` in F32).
+#[derive(Clone)]
+pub(crate) enum SiteScale {
+    PerExpert(Arc<[f32]>),
+    PerRow { values: Arc<[f32]>, rows: usize },
+}
+
+impl SiteScale {
+    fn validate(&self, stack: &str, experts: usize, expected_rows: usize) -> Result<(), String> {
+        match self {
+            Self::PerExpert(values) if values.len() != experts => {
+                Err(format!("{} {stack} scales of a layer of {experts} experts", values.len()))
+            }
+            Self::PerRow { values, rows } if *rows != expected_rows || values.len() != experts * expected_rows => {
+                Err(format!(
+                    "{} {stack} row scales (rows={rows}) of a layer of {experts} experts x {expected_rows} rows",
+                    values.len()
+                ))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn for_expert(&self, expert: usize) -> ExpertScale {
+        match self {
+            Self::PerExpert(values) => ExpertScale::Scalar(values[expert]),
+            Self::PerRow { values, rows } => ExpertScale::Rows {
+                values: Arc::clone(values),
+                offset: expert * *rows,
+            },
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn scalar_of(&self, expert: usize) -> f32 {
+        match self {
+            Self::PerExpert(values) => values[expert],
+            Self::PerRow { values, rows } => values[expert * *rows],
+        }
+    }
+}
+
+#[derive(Clone)]
+enum ExpertScale {
+    One,
+    Scalar(f32),
+    Rows { values: Arc<[f32]>, offset: usize },
+}
+
+impl ExpertScale {
+    #[inline(always)]
+    fn at(&self, row: usize) -> f32 {
+        match self {
+            Self::One => 1.0,
+            Self::Scalar(s) => *s,
+            Self::Rows { values, offset } => values[*offset + row],
+        }
+    }
+
+    #[inline(always)]
+    fn apply_rows(&self, start: usize, width: usize, dots: &mut [f32]) {
+        match self {
+            Self::One => {}
+            Self::Scalar(s) => {
+                for v in dots.iter_mut() {
+                    *v *= *s;
+                }
+            }
+            Self::Rows { values, offset } => {
+                let row_scales = &values[*offset + start..*offset + start + width];
+                for chunk in dots.chunks_exact_mut(width) {
+                    for (v, &s) in chunk.iter_mut().zip(row_scales) {
+                        *v *= s;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A layer's second-level scales of its gate, up, and (when per-row, not folded
+/// into router weights) down stacks, each where its stack has one, indexed by
+/// an entry's expert (`REQUEST_EXPERT`): admitted by [`SiteLayer::over`].
 #[derive(Clone)]
 pub(crate) struct SiteScales {
-    pub gate: Option<Arc<[f32]>>,
-    pub up: Option<Arc<[f32]>>,
+    pub gate: Option<SiteScale>,
+    pub up: Option<SiteScale>,
+    pub down: Option<SiteScale>,
     /// Per-expert output RMSNorm weights `[E, H]` as F32, present iff
     /// [`SiteShape::expert_output_norm`] is `Some`.
     pub output_norm: Option<Arc<[f32]>>,
 }
 
 impl SiteScales {
-    /// The gate's and the up's scale of `expert`, a layer's expert.
-    fn of(&self, expert: usize) -> (f32, f32) {
-        let scale = |scales: &Option<Arc<[f32]>>| scales.as_ref().map_or(1.0, |scales| scales[expert]);
+    /// The gate's, up's, and down's scales of `expert`, a layer's expert.
+    fn of(&self, expert: usize) -> (ExpertScale, ExpertScale, ExpertScale) {
+        let scale = |scales: &Option<SiteScale>| scales.as_ref().map_or(ExpertScale::One, |s| s.for_expert(expert));
+        (scale(&self.gate), scale(&self.up), scale(&self.down))
+    }
+
+    #[cfg(test)]
+    fn scalar_pair(&self, expert: usize) -> (f32, f32) {
+        let scale = |scales: &Option<SiteScale>| scales.as_ref().map_or(1.0, |s| s.scalar_of(expert));
         (scale(&self.gate), scale(&self.up))
     }
 }
@@ -333,9 +419,13 @@ impl SiteLayer {
         pulse: &crate::experts::exchange::Pulse,
     ) -> Result<Self, String> {
         let SiteStorage { table, rows, output } = storage;
-        for (stack, scales) in [("gate", &scales.gate), ("up", &scales.up)] {
-            if let Some(scales) = scales.as_ref().filter(|scales| scales.len() != shape.experts) {
-                return Err(format!("{} {stack} scales of a layer of {} experts", scales.len(), shape.experts));
+        for (stack, expected_rows, scale) in [
+            ("gate", shape.features, &scales.gate),
+            ("up", shape.features, &scales.up),
+            ("down", shape.hidden, &scales.down),
+        ] {
+            if let Some(scale) = scale {
+                scale.validate(stack, shape.experts, expected_rows)?;
             }
         }
         match (shape.expert_output_norm, &scales.output_norm) {
@@ -500,7 +590,12 @@ impl SiteLayer {
         }
         let entries = self
             .entries(step)
-            .map(|Requested { row, weight, expert, .. }| Entry { row, weight, expert, scales: self.scales.of(expert) })
+            .map(|Requested { row, weight, expert, .. }| Entry {
+                row,
+                weight,
+                expert,
+                scales: self.scales.scalar_pair(expert),
+            })
             .collect();
         let len = self.shape.rows * self.shape.hidden;
         // SAFETY: the slot was answered, and the device writes its rows only
@@ -532,18 +627,23 @@ impl SiteLayer {
         for &Requested { record, expert, .. } in &work.requested {
             match work.experts.iter_mut().find(|named| (named.record, named.expert) == (record, expert)) {
                 Some(named) => named.rows += 1,
-                None => work.experts.push(Expert {
-                    record,
-                    expert,
-                    scales: self.scales.of(expert),
-                    gate: tensors.gate.as_ref().map(|records| records.weights(record)),
-                    up: tensors.up.weights(record),
-                    down: tensors.down.weights(record),
-                    at: 0,
-                    rows: 1,
-                    x_tiles_at: None,
-                    down_tiles_at: None,
-                }),
+                None => {
+                    let (gate_scale, up_scale, down_scale) = self.scales.of(expert);
+                    work.experts.push(Expert {
+                        record,
+                        expert,
+                        gate_scale,
+                        up_scale,
+                        down_scale,
+                        gate: tensors.gate.as_ref().map(|records| records.weights(record)),
+                        up: tensors.up.weights(record),
+                        down: tensors.down.weights(record),
+                        at: 0,
+                        rows: 1,
+                        x_tiles_at: None,
+                        down_tiles_at: None,
+                    });
+                }
             }
         }
         drop(tensors);
@@ -747,8 +847,10 @@ struct Expert {
     record: usize,
     /// The layer's expert it is, whose scales it applies.
     expert: usize,
-    /// Its gate's and up's second-level scales.
-    scales: (f32, f32),
+    /// Its gate's, up's, and down's second-level scales.
+    gate_scale: ExpertScale,
+    up_scale: ExpertScale,
+    down_scale: ExpertScale,
     gate: Option<HeldWeights>,
     up: HeldWeights,
     down: HeldWeights,
@@ -1167,8 +1269,9 @@ impl Work {
         let shape = self.shape;
         let hidden_blocks = quant::blocks(shape.hidden);
         let feat_blocks = quant::blocks(shape.features);
-        let total_groups = self.experts.len() * shape.features.div_ceil(quant::Q8_GROUP);
-        self.no_k_split = self.shape.input_basis.is_none() && total_groups >= 2 * self.workers;
+        let unit_width = if shape.input_basis.is_some() { quant::Q8_BLOCK } else { quant::Q8_GROUP };
+        let total_units = self.experts.len() * shape.features.div_ceil(unit_width);
+        self.no_k_split = total_units >= 2 * self.workers;
 
         let x_len = rows * shape.hidden;
         if self.x.len() < x_len {
@@ -1436,7 +1539,7 @@ impl Work {
                     if expert.gate.is_some() {
                         out.copy_from_slice(&scratch.a[row * width..(row + 1) * width]);
                     }
-                    self.activate(expert, out, up);
+                    self.activate(expert, range.start, out, up);
                 }
             }
             // Its partial tiles, at most its first and its last.
@@ -1473,8 +1576,10 @@ impl Work {
     }
 
     /// Whole-group expand path (`self.no_k_split`): assigns contiguous runs of
-    /// `(expert, Q8_GROUP)` to each worker, projects gate/up over full K,
-    /// activates, and quantizes directly into `q_tiles` / `quantized` (or
+    /// `(expert, unit)` to each worker — `Q8_GROUP` (32) when unrotated, or
+    /// complete `Q8_BLOCK` (`rht::BLOCK_SIZE` = 256) when `input_basis` is
+    /// active — projects gate/up over full K, activates, applies `rht256` in
+    /// L1 when active, and quantizes directly into `q_tiles` / `quantized` (or
     /// writes `products` for unquantized down weights), eliminating `partials`
     /// and the `JOIN` barrier.
     ///
@@ -1484,22 +1589,27 @@ impl Work {
         let (features, hidden) = (self.shape.features, self.shape.hidden);
         let hidden_blocks = quant::blocks(hidden);
         let feat_blocks = quant::blocks(features);
-        let groups_per_expert = features.div_ceil(quant::Q8_GROUP);
-        let total_groups = self.experts.len() * groups_per_expert;
-        let units = share(worker, self.workers, total_groups);
+        let unit_width = if self.shape.input_basis.is_some() { quant::Q8_BLOCK } else { quant::Q8_GROUP };
+        let groups_per_unit = unit_width / quant::Q8_GROUP;
+        let units_per_expert = features.div_ceil(unit_width);
+        let total_units = self.experts.len() * units_per_expert;
+        let units = share(worker, self.workers, total_units);
         if units.is_empty() {
             return;
         }
         // SAFETY: unit `worker` of EXPAND is claimed by this thread alone.
         let scratch = unsafe { &mut *self.scratch[worker].get() };
-        let first_expert = units.start / groups_per_expert;
-        let last_expert = (units.end - 1) / groups_per_expert;
+        let first_expert = units.start / units_per_expert;
+        let last_expert = (units.end - 1) / units_per_expert;
+        let total_feat_groups = features.div_ceil(quant::Q8_GROUP);
         for index in first_expert..=last_expert {
             let expert = &self.experts[index];
-            let base = index * groups_per_expert;
-            let g_start = units.start.max(base) - base;
-            let g_end = units.end.min(base + groups_per_expert) - base;
-            let range = g_start * quant::Q8_GROUP..(g_end * quant::Q8_GROUP).min(features);
+            let base = index * units_per_expert;
+            let u_start = units.start.max(base) - base;
+            let u_end = units.end.min(base + units_per_expert) - base;
+            let g_start = u_start * groups_per_unit;
+            let g_end = (u_end * groups_per_unit).min(total_feat_groups);
+            let range = u_start * unit_width..(u_end * unit_width).min(features);
             let width = range.len();
             let count = expert.rows;
             let len = count * width;
@@ -1529,21 +1639,23 @@ impl Work {
                 projection::project_arithmetic(&expert.up, range.start, values, Some(q8), &mut scratch.b[..len]);
             }
             let down_quantized = expert.down.quantized();
-            let (_, up_scale) = expert.scales;
             for row in 0..count {
                 let slice = row * width..(row + 1) * width;
-                let activated: &[f32] = if expert.gate.is_some() {
+                let activated: &mut [f32] = if expert.gate.is_some() {
                     let gate = &mut scratch.a[slice.clone()];
                     let up = &scratch.b[slice];
-                    self.activate(expert, gate, up);
+                    self.activate(expert, range.start, gate, up);
                     gate
                 } else {
                     let up = &mut scratch.b[slice];
-                    for value in up.iter_mut() {
-                        *value = functions::activate(self.shape.function, up_scale * *value);
+                    for (i, value) in up.iter_mut().enumerate() {
+                        *value = functions::activate(self.shape.function, expert.up_scale.at(range.start + i) * *value);
                     }
                     up
                 };
+                if let Some((seed, layer)) = self.shape.input_basis {
+                    rht::transform_row_f32(activated, seed, layer, rht::ROLE_DOWN, u_start as u32);
+                }
                 if !down_quantized {
                     // SAFETY: these feature groups of the expert's rows are this worker's alone.
                     let out = unsafe { writable(&self.products[(expert.at + row) * features + range.start..][..width]) };
@@ -1577,18 +1689,18 @@ impl Work {
 
     /// `out` (the gate's sums, where gated) and `up` activated in place: the
     /// gated `glu` of the scaled sums, or the up-only activation.
-    fn activate(&self, expert: &Expert, out: &mut [f32], up: &[f32]) {
-        let (gate_scale, up_scale) = expert.scales;
+    fn activate(&self, expert: &Expert, feature_start: usize, out: &mut [f32], up: &[f32]) {
         match &expert.gate {
             Some(_) => {
                 let glu = gated(self.shape.function, self.shape.limit);
-                for (value, up) in out.iter_mut().zip(up) {
-                    *value = glu(gate_scale * *value, up_scale * up);
+                for (i, (value, up)) in out.iter_mut().zip(up).enumerate() {
+                    let f = feature_start + i;
+                    *value = glu(expert.gate_scale.at(f) * *value, expert.up_scale.at(f) * up);
                 }
             }
             None => {
-                for (value, up) in out.iter_mut().zip(up) {
-                    *value = functions::activate(self.shape.function, up_scale * up);
+                for (i, (value, up)) in out.iter_mut().zip(up).enumerate() {
+                    *value = functions::activate(self.shape.function, expert.up_scale.at(feature_start + i) * up);
                 }
             }
         }
@@ -1646,7 +1758,7 @@ impl Work {
                     if expert.gate.is_some() {
                         out.copy_from_slice(&gate[..width]);
                     }
-                    self.activate(expert, out, &up[..width]);
+                    self.activate(expert, rows.start, out, &up[..width]);
                 }
             }
             if let Some((seed, layer)) = self.shape.input_basis {
@@ -1693,6 +1805,8 @@ impl Work {
             });
             projection::project_arithmetic(&expert.down, channel_start, products, quantized, dots);
         }
+        let width = dots.len() / expert.rows;
+        expert.down_scale.apply_rows(channel_start, width, dots);
     }
 
     /// Stage four, share `worker`'s channels ([`share`], whole tiles): the

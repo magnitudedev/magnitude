@@ -50,7 +50,8 @@ pub(super) const COUNTER_PATHS: [&str; 4] = [
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct PagefilePolicy {
     /// Normalized file path (e.g. `C:\pagefile.sys`), or `None` for the
-    /// automatic wildcard `?\pagefile.sys` entry resolved via `ExistingPageFiles`.
+    /// automatic wildcard (`?:\pagefile.sys` / `?\pagefile.sys`) entry
+    /// resolved via `ExistingPageFiles`.
     pub(super) path: Option<String>,
     /// Explicit maximum size in bytes (`max_mb * 1 MiB`), or `None` for
     /// system-managed sizing (`0 0` or automatic wildcard).
@@ -111,7 +112,7 @@ pub(super) fn volume_root(path: &str) -> Option<String> {
 }
 
 /// Parse one `REG_MULTI_SZ` string from Windows `PagingFiles`
-/// (`<path> [<min_mb> <max_mb>]`, or automatic wildcard `?\pagefile.sys`).
+/// (`<path> [<min_mb> <max_mb>]`, or automatic wildcard `?:\pagefile.sys` / `?\pagefile.sys`).
 pub(super) fn parse_pagefile_policy(entry: &str) -> Option<PagefilePolicy> {
     let trimmed = entry.trim();
     if trimmed.is_empty() {
@@ -138,7 +139,11 @@ pub(super) fn parse_pagefile_policy(entry: &str) -> Option<PagefilePolicy> {
     if normalized.is_empty() {
         return None;
     }
-    if normalized.starts_with(r"?\") || normalized.starts_with("?/") {
+    if normalized.starts_with(r"?:\")
+        || normalized.starts_with("?:/")
+        || normalized.starts_with(r"?\")
+        || normalized.starts_with("?/")
+    {
         Some(PagefilePolicy {
             path: None,
             max_bytes: None,
@@ -517,6 +522,7 @@ pub(crate) fn sample_with_limits(sys: &impl Sys, limit: &StoreMemoryLimit) -> Ho
             release: Duration::ZERO,
             growth: Duration::ZERO,
         },
+        applied_floor,
         user_reserve,
         user_cap,
         commit_headroom: Some(

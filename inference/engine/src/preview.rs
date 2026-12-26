@@ -79,7 +79,7 @@ impl ExecutionManifest {
                     crate::options::DeviceSelection::AutoMesh { .. }
                 );
                 let group_links =
-                    if crate::planning::sharded_mesh_unsupported_output_form(&manifest.definition)
+                    if crate::planning::sharded_mesh_unsupported_feature(&manifest.definition)
                         .is_some()
                     {
                         std::collections::BTreeMap::new()

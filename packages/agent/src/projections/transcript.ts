@@ -163,18 +163,27 @@ export const Transcript = AgentEngine.Projection.singleton({
       }),
     ),
     on.event("turn_ended", ({ event, state }) => {
-      const notice = (kind: "stopped" | "closed" | "tool_limit" | "failed" | "compaction_failed"): TranscriptEntry => ({
+      const notice = (
+        kind: "stopped" | "closed" | "tool_limit" | "failed" | "compaction_failed",
+        toolCallLimit: Option.Option<number> = Option.none(),
+      ): TranscriptEntry => ({
         _tag: "notice",
         time: ms(event.time),
         turnId: event.turnId,
         kind,
+        toolCallLimit,
       })
       switch (event.outcome._tag) {
-        case "completed":
+        case "completed": {
+          const { toolCallLimit } = event.outcome
           return Option.match(event.outcome.limit, {
             onNone: () => Projection.keep,
-            onSome: () => Projection.set<TranscriptState>({ ...state, entries: [...state.entries, notice("tool_limit")] }),
+            onSome: () => Projection.set<TranscriptState>({
+              ...state,
+              entries: [...state.entries, notice("tool_limit", toolCallLimit)],
+            }),
           })
+        }
         case "failed":
           return Projection.set<TranscriptState>({
             ...state,

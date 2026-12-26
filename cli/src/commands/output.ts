@@ -1,12 +1,20 @@
 import { Cause, Data, Effect, Option, Schema, type ParseResult } from "effect"
 import stringWidth from "string-width"
-import { drafterNotUsableMessage, modelVersionNotRunnableMessage } from "@magnitudedev/client-common"
+import { drafterNotUsableMessage, formatContextArgument, modelVersionNotRunnableMessage } from "@magnitudedev/client-common"
 import { DrafterNotUsable, HuggingFaceAccessRequired, ModelVersionNotRunnable } from "@magnitudedev/sdk"
 import { huggingFaceAccessText } from "./hugging-face-access"
 
 /** A failure's product message; refusals the service states as facts are worded here, as on the desktop. */
 const messageOf = (error: unknown): string => {
-  if (error instanceof ModelVersionNotRunnable) return modelVersionNotRunnableMessage(error)
+  if (error instanceof ModelVersionNotRunnable) {
+    const message = modelVersionNotRunnableMessage(error)
+    return error.verdict._tag === "DoesNotFit"
+      ? Option.match(error.verdict.tightFitContextTokens, {
+          onNone: () => message,
+          onSome: (tokens) => `${message} Try: --context ${formatContextArgument(tokens)}`,
+        })
+      : message
+  }
   if (error instanceof DrafterNotUsable) return drafterNotUsableMessage(error)
   if (error instanceof HuggingFaceAccessRequired) return huggingFaceAccessText(error.access, Option.some(error.repository))
   if (typeof error === "object" && error !== null) {

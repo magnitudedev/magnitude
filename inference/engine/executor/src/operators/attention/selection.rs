@@ -29,10 +29,10 @@ use crate::programs::native_constants::GraphConstant;
 use crate::programs::native_target_graph::WeightOperands;
 use crate::planning::RoundingArguments;
 use magnitude_kernels::{
-    attention_project, candidate_blocks, candidate_rows, indexer_keys, indexer_score, rows_topk,
-    vision_norm,
+    attention_project, block_fwht_256, candidate_blocks, candidate_rows, indexer_keys,
+    indexer_score, rows_topk, vision_norm,
 };
-use magnitude_family_contracts::IndexerInput;
+use magnitude_family_contracts::{IndexerInput, InputBasis};
 use seismic::{Argument, Dim, Element, NativePort, WorkflowTensor, WorkflowTensorView};
 
 /// The elements an indexer's projections are specialized at, the one
@@ -78,7 +78,7 @@ impl IndexerElements {
         let pre_norm = indexer
             .pre_norm
             .map(|(weight, bias)| (query_norm, weight, bias));
-        let query_project_norm = if pre_norm.is_some() {
+        let query_project_norm = if pre_norm.is_some() || binding.needs_external_rht_iq() {
             Element::f32()
         } else {
             query_norm
@@ -220,6 +220,11 @@ pub(crate) struct IndexerInputs<'v, 'a, G: GraphDraft + 'a> {
     pub query: Projection<'v>,
     /// Optional `(weight, bias)` for `IndexerQuery::pre_norm`.
     pub query_pre_norm: Option<(&'v WorkflowTensor, &'v WorkflowTensor)>,
+    /// Optional F32 `block_fwht_256` rotation applied after `query_pre_norm` when
+    /// `IndexerQuery` is a trellis weight with `pre_norm` and non-static basis.
+    pub query_rht: Option<(G::Binding<'a, block_fwht_256::Entry>, InputBasis)>,
+    /// Static `RHT` mode fused directly into unfused `IndexerQuery` `attention_project` (`0` = none).
+    pub query_fused_rht: u64,
     /// Pre-projected query rows `[rows, heads * width]` in A when fused into
     /// the main 6-segment `attention_project`.
     pub preprojected_query: Option<WorkflowTensor>,
@@ -494,7 +499,7 @@ pub(crate) fn prepare_score<'s, 'v, 'a, G: GraphDraft + 'a>(
     match (indexed.key_norm, &inputs.write) {
         (Some(key_epsilon), Some(write)) => {
             let rounding = RoundingArguments::of(indexed.key_rounding)?;
-            let key = project(graph, write.project, rows, width.clone(), &write.latent, &write.key, constants)?;
+            let key = project(graph, write.project, rows, width.clone(), &write.latent, &write.key, 0, constants)?;
             graph.enqueue(
                 write.write,
                 &[
@@ -607,6 +612,23 @@ pub(crate) fn prepare_score<'s, 'v, 'a, G: GraphDraft + 'a>(
                             },
                         )?
                         .value;
+                    let pre_normed = match inputs.query_rht {
+                        Some((rht_f32, basis)) => {
+                            let (seed, layer, role) = basis.dense_fwht_args();
+                            let flat = pre_normed.reshape(&[rows.clone(), in_width.clone()]);
+                            crate::operators::routed::graph::apply_rht_2d(
+                                graph,
+                                rht_f32,
+                                &flat,
+                                rows,
+                                in_width,
+                                seed.into(),
+                                layer.into(),
+                                role,
+                            )?
+                        }
+                        None => pre_normed,
+                    };
                     let empty_norm = GraphConstant::empty_of(
                         graph,
                         Element::f32(),
@@ -631,11 +653,21 @@ pub(crate) fn prepare_score<'s, 'v, 'a, G: GraphDraft + 'a>(
                             norm: &empty_norm_view,
                             epsilon: Argument::from(0.0_f32),
                         },
+                        inputs.query_fused_rht,
                         constants,
                     )?
                 }
                 (None, None, None) => {
-                    project(graph, entry, rows, heads * width, &inputs.query_input, &inputs.query, constants)?
+                    project(
+                        graph,
+                        entry,
+                        rows,
+                        heads * width,
+                        &inputs.query_input,
+                        &inputs.query,
+                        inputs.query_fused_rht,
+                        constants,
+                    )?
                 }
                 _ => return Err("an indexer's query pre_norm entries and weights disagree".into()),
             }
@@ -645,7 +677,7 @@ pub(crate) fn prepare_score<'s, 'v, 'a, G: GraphDraft + 'a>(
     let has_head_weights = inputs.head_weights.is_some();
     let head_weights = match (&inputs.head_weights, entries.weights_project) {
         (Some((input, projection)), Some(entry)) => {
-            project(graph, entry, rows, heads.clone(), input, projection, constants)?
+            project(graph, entry, rows, heads.clone(), input, projection, 0, constants)?
                 .reshape(&[rows.clone(), heads.clone()])
         }
         (None, None) => query
@@ -868,10 +900,12 @@ fn project<'a, G: GraphDraft + 'a>(
     out: Dim,
     input: &ProjectionInput<'_>,
     projection: &Projection<'_>,
+    rht_mode: u64,
     constants: &mut Vec<GraphConstant>,
 ) -> Result<WorkflowTensor, GraphError> {
     let empty = projection.weight.slice_leading(0, 0);
     let absent = GraphConstant::absent(graph, constants)?.tensor().clone();
+    let rht_tag = GraphConstant::empty_of(graph, Element::i32(), &[0, rht_mode], constants)?;
     let operands = projection.operands;
     Ok(graph
         .enqueue(
@@ -880,6 +914,7 @@ fn project<'a, G: GraphDraft + 'a>(
                 query_projection_dimensions(rows.clone(), input.width.clone(), out).as_slice(),
                 query_operand_dimensions(operands).as_slice(),
                 &input.form.dimensions(input.width.clone()),
+                &[("RHT", Dim::from(rht_mode))],
             ]
             .concat(),
             attention_project::WorkflowArgs {
@@ -903,6 +938,7 @@ fn project<'a, G: GraphDraft + 'a>(
                 value_bound: (&absent).into(),
                 indexer_query_bound: (&absent).into(),
                 indexer_key_bound: (&absent).into(),
+                rht: (&rht_tag).into(),
             },
         )?
         .r0)

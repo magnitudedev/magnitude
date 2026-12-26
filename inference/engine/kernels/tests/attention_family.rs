@@ -1885,7 +1885,7 @@ fn check_cpu_decode_to_output_fusion(
             |name| match name {
                 "Q" => heads as u64,
                 "W" => w as u64,
-                "OS" => 0,
+                "OS" | "RHT" => 0,
                 _ => panic!("unexpected static {name}"),
             },
             &[("INT8", int8)],
@@ -1945,6 +1945,7 @@ fn check_cpu_decode_to_output_fusion(
             })
             .unwrap()
             .value;
+        let no_rht = Tensor::from_host(charges, Element::i32(), &[0, 0], &[]).unwrap();
         let alone = output
             .call(charges, attention_output::Args {
                 hidden: &hidden,
@@ -1954,6 +1955,7 @@ fn check_cpu_decode_to_output_fusion(
                 unrounded: 0,
                 output_scale: &absent,
                 output_bound: &absent,
+                rht: &no_rht,
             })
             .unwrap()
             .value;
@@ -1987,6 +1989,7 @@ fn check_cpu_decode_to_output_fusion(
             &inject,
             output_weight,
             &absent,
+            &no_rht,
         ];
         let mut ports = inputs.map(&mut port);
         let stored = [
@@ -2019,6 +2022,7 @@ fn check_cpu_decode_to_output_fusion(
             inject_port,
             output_weight_port,
             absent_port,
+            no_rht_port,
         ] = &mut ports;
         let attended_in_graph = graph
             .enqueue(
@@ -2068,6 +2072,7 @@ fn check_cpu_decode_to_output_fusion(
                     unrounded: 0.into(),
                     output_scale: absent_port.tensor().into(),
                     output_bound: absent_port.tensor().into(),
+                    rht: no_rht_port.tensor().into(),
                 },
             )
             .unwrap()

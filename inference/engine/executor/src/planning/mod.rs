@@ -23,7 +23,7 @@ mod weights;
 pub use assessment::{
     AssessmentFit, AssessmentFitVerdict, AssessmentGraphResourceBounds, AssessmentHeaderBounds,
     AssessmentMemoryBounds, AssessmentMemoryCharge, AssessmentMemoryTerms, CONVERSATION_CHECKPOINTS,
-    VisionGraphRuntimeBounds,
+    MeshRankOverhead, VisionGraphRuntimeBounds,
     ComponentDemands, DeviceProcessBytes, HostProcessBytes, SealedGraphHostBytes, StoreDemands, TargetGraphBounds, UndraftedBounds, VisionGraphBounds, bank_growth_device_claim_bytes, device_claim_bytes_for_allocations, measurement_process_bytes,
 };
 pub(crate) use assessment::{deferred_bank_bytes, deferred_bank_bytes_of_bank, fit_depth};
@@ -54,7 +54,7 @@ pub use execution_plan::{
 };
 pub use programs::{
     BankedFeedForward, ConvolutionBinding, ConvolvedLayerBinding, CorrectorBinding, CorrectorLayerBinding,
-    DraftBlockBinding, DraftProgramPlan, DrafterProgramPlan, FeedForwardProgramSlot, HeadProgramPlan,
+    DraftBlockBinding, DraftProgramPlan, DraftShortlist, DrafterProgramPlan, FeedForwardProgramSlot, HeadProgramPlan,
     ImportProgramSlot, MarkovBinding, MixerProgramSlot, ProgramPlan, SelectorBinding,
     SharedHeadProgramPlan, StateProgramPlan, TapProgramPlan, TargetBlockProgramSlot,
     TargetProgramPlan, VisionProgramPlan,

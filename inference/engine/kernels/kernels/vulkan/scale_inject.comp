@@ -1,0 +1,20 @@
+// scale_inject (contract and portable body in streams.seismic).
+#include <seismic/element.glsl>
+
+void scale_inject() {
+    const uint idx = gl_WorkGroupID.x * gl_WorkGroupSize.x + gl_LocalInvocationIndex;
+    const uint s = uint(SEISMIC_DIM_S);
+    if (idx >= uint(SEISMIC_DIM_M) * s)
+        return;
+    const uint64_t row = uint64_t(idx / s);
+    const uint64_t stream = uint64_t(idx % s);
+    const float l = element_f32_at(SEISMIC_PTR(SEISMIC_BUFFER_LOGIT) + row * SEISMIC_LOGIT_STRIDE_0 * 4ul);
+    const float gate = seismic_div_rn(1.0, 1.0 + exp(-l));
+    float value = gate;
+    if (int(SEISMIC_PARAM_USE_INJECT) != 0) {
+        const float inj = element_f32_at(SEISMIC_PTR(SEISMIC_BUFFER_INJECT)
+            + (row * SEISMIC_INJECT_STRIDE_0 + stream * SEISMIC_INJECT_STRIDE_1) * 4ul);
+        value = inj * gate;
+    }
+    out_put(SEISMIC_RESULT_0_OUT, row * SEISMIC_RESULT_0_STRIDE_0 + stream * SEISMIC_RESULT_0_STRIDE_1, value);
+}

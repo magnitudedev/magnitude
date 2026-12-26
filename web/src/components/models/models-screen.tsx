@@ -3,7 +3,7 @@ import { Option } from "effect"
 import { Result, useAtomSet } from "@effect-atom/atom-react"
 import { ArrowRightIcon, CircleNotchIcon, FolderOpenIcon, InfoIcon, PlayIcon, StopIcon } from "@phosphor-icons/react"
 import type { LocalModel } from "@magnitudedev/sdk"
-import { deriveHardwareRoles, modelDownloadFailureMessage, modelFailureLabel, useLocalInferenceHardware, useLocalModelCommandStatuses, useLocalModelMutations, useLocalModels } from "@magnitudedev/client-common"
+import { deriveHardwareRoles, formatContext, modelDownloadFailureMessage, modelFailureLabel, useLocalInferenceHardware, useLocalModelCommandStatuses, useLocalModelMutations, useLocalModels } from "@magnitudedev/client-common"
 import { Button } from "../ui/button"
 import { ActionTooltip, TooltipProvider } from "../ui/tooltip"
 import { ErrorNotice } from "../error-notice"
@@ -38,12 +38,14 @@ function Status({ tone = "muted", busy = false, title, children }: { tone?: "mut
 export function modelRowAction(
   view: OwnedModel,
   model: LocalModel,
-  { loadPending, onLoad, onStop, onCancel, onRetryInstall }: {
+  { loadPending, onLoad, onStop, onCancel, onRetryInstall, onQuickContext, onDisableDrafter }: {
     readonly loadPending: boolean
     readonly onLoad: () => void
     readonly onStop: () => void
     readonly onCancel: () => void
     readonly onRetryInstall: () => void
+    readonly onQuickContext?: (tokens: number) => void
+    readonly onDisableDrafter?: () => void
   },
 ): ReactNode {
   const state = model.acquisitionState
@@ -99,7 +101,24 @@ export function modelRowAction(
       />
     </Status>
   }
-  if (!view.quant.fits) return <Status busy={view.quant.measuring}>{fitLabel(view.quant)}</Status>
+  if (!view.quant.fits) {
+    if (!view.quant.measuring && view.quant.assessmentStatus === "DoesNotFit") {
+      if (view.quant.tightFitContext != null) {
+        const tokens = view.quant.tightFitContext.tokens
+        return <span className="flex items-center gap-2">
+          <Status>Fits at {formatContext(tokens)}</Status>
+          {onQuickContext && <Button size="sm" variant="outline" onClick={() => onQuickContext(tokens)}>Use {formatContext(tokens)}</Button>}
+        </span>
+      }
+      if (view.drafterBlocksFit === true) {
+        return <span className="flex items-center gap-2">
+          <Status tone="warning">Doesn’t fit with drafter</Status>
+          {onDisableDrafter && <Button size="sm" variant="outline" onClick={onDisableDrafter}>Turn off drafter</Button>}
+        </span>
+      }
+    }
+    return <Status busy={view.quant.measuring}>{fitLabel(view.quant)}</Status>
+  }
   if (loadPending) return <Status busy>Loading…</Status>
   if (residency?._tag === "Failed" || view.failure !== null) {
     const label = view.failure?.label ?? (residency?._tag === "Failed" ? modelFailureLabel(residency.failure) : "Couldn’t load")
@@ -175,6 +194,8 @@ export function ModelsScreen({ onExplore, onOpenFolders, empty }: {
       onStop: () => mutations.stop(),
       onCancel: () => mutations.cancel(model.modelId),
       onRetryInstall: () => mutations.install(model.modelId),
+      onQuickContext: tokens => mutations.setContext(model.modelId, { _tag: "Fixed", tokens }),
+      onDisableDrafter: () => mutations.setDrafter(model.modelId, { _tag: "None" }),
     })
   }
   const hide = (view: OwnedModel) => {
@@ -228,6 +249,10 @@ export function ModelsScreen({ onExplore, onOpenFolders, empty }: {
   return <div>
     <OwnedModels list={owned.length === 0 ? null : <YourModels models={owned} action={action}
         onExploreQuants={view => onExplore(quantSearch(view))} onHide={hide} onRemove={remove} onDrafter={setPicking}
+        onDisableDrafter={view => {
+          const model = byId.get(view.modelId)
+          if (model) mutations.setDrafter(model.modelId, { _tag: "None" })
+        }}
         onChatSettings={view => { setChatSettingsTarget(view.modelId); navigate("settings") }}
         hasChatSettings={view => chatModels.has(view.modelId)}
         onContext={setPickingContext}

@@ -139,6 +139,9 @@ impl Repr {
     const fn gguf(encoding: Encoding) -> Repr {
         Repr::Gguf(Format::rounded(encoding))
     }
+    const fn is_elastic(self) -> bool {
+        matches!(self, Repr::Gguf(format) if format.encoding.is_elastic())
+    }
     /// The weight of `format`: host-built where a host builder writes its
     /// storage, else imported.
     fn of(format: Format) -> Repr {
@@ -258,6 +261,26 @@ fn absent_bound(device: &Device) -> Tensor {
 /// An absent accumulator-scale port (static extent 0).
 fn no_scale(device: &Device) -> Tensor {
     f32_tensor(device, &[0], &[])
+}
+
+/// A static-RHT tag port (`[0, RHT]` i32).
+fn rht_tag(device: &Device, mode: usize) -> Tensor {
+    i32_tensor(device, &[0, mode], &[])
+}
+
+/// A masked static-RHT tag port (`[0, RHT, RHT_MASK]` i32).
+fn rht_masked_tag(device: &Device, mode: usize, mask: usize) -> Tensor {
+    i32_tensor(device, &[0, mode, mask], &[])
+}
+
+/// An absent static-RHT tag (`RHT = 0`).
+fn no_rht(device: &Device) -> Tensor {
+    rht_tag(device, 0)
+}
+
+/// An absent masked static-RHT tag (`RHT = 0, RHT_MASK = 0`).
+fn no_rht_masked(device: &Device) -> Tensor {
+    rht_masked_tag(device, 0, 0)
 }
 
 impl Weight {
@@ -793,6 +816,15 @@ fn mappings_for(device: &Device, mappings: &[Mapping]) -> Vec<Mapping> {
         .collect()
 }
 
+/// [`mappings_for`] filtering out Vulkan `ROWS == 4` for Elastic trellis weights
+/// (`el4p*`/`el6`/`el8`), which `dense.seismic` rejects (`axis(W, CODES) == 8`).
+fn mappings_for_repr(device: &Device, mappings: &[Mapping], repr: Repr) -> Vec<Mapping> {
+    mappings_for(device, mappings)
+        .into_iter()
+        .filter(|m| !(device.backend() == BackendName::Vulkan && repr.is_elastic() && m.rows == 4))
+        .collect()
+}
+
 /// The static dimensions of an entry on `device`: CPU implementations have
 /// none.
 fn statics_on(device: &Device, statics: &[(&str, usize)]) -> NativeSpecialization {
@@ -1042,8 +1074,9 @@ fn attention_output_specialization_on(
     statics: &[(&str, usize)],
     mapping: Mapping,
 ) -> NativeSpecialization {
-    // The weight's scale port: absent unless `statics` names it.
+    // The weight's scale port and static RHT mode: absent unless `statics` names them.
     let scale = static_or_absent(statics, "OS");
+    let rht = static_or_absent(statics, "RHT");
     // The CPU form's statics: the gated heads and width.
     if is_cpu(device) {
         return statics
@@ -1052,11 +1085,13 @@ fn attention_output_specialization_on(
             .fold(specialization_on(device, statics, mapping), |spec, (name, value)| {
                 spec.with_static(*name, *value as u64)
             })
-            .with_static("OS", scale);
+            .with_static("OS", scale)
+            .with_static("RHT", rht);
     }
     let specialization =
         scoped_projection_specialization_on::<attention_output::Entry>(device, statics, mapping, true)
-            .with_static("OS", scale);
+            .with_static("OS", scale)
+            .with_static("RHT", rht);
     let specialization = with_absent_bounds(device, specialization, &["OB"]);
     let specialization = joined(device, specialization);
     with_single_projection::<attention_output::Entry>(device, specialization, mapping)
@@ -1077,7 +1112,8 @@ fn segmented_projection_specialization_on<E: seismic::Entry>(
         statics,
         mapping,
         false,
-    );
+    )
+    .with_static("RHT", static_or_absent(statics, "RHT"));
     let specialization = with_absent_bounds(device, specialization, bounds);
     let specialization = formed(device, specialization, row_width(statics));
     let specialization = with_projection_forms::<E>(device, specialization, mapping);
@@ -1088,6 +1124,24 @@ fn segmented_projection_specialization_on<E: seismic::Entry>(
     } else {
         specialization
     }
+}
+
+/// The specialization of `gated_delta_project` on `device`: the segmented
+/// projection's plus `QS`, `ZS`, and `RHT_MASK`.
+fn gated_delta_project_specialization_on(
+    device: &Device,
+    statics: &[(&str, usize)],
+    mapping: Mapping,
+) -> NativeSpecialization {
+    segmented_projection_specialization_on::<gated_delta_project::Entry>(
+        device,
+        statics,
+        mapping,
+        RECURRENT_PROJECT_BOUNDS,
+    )
+    .with_static("QS", static_or_absent(statics, "QS"))
+    .with_static("ZS", static_or_absent(statics, "ZS"))
+    .with_static("RHT_MASK", static_or_absent(statics, "RHT_MASK"))
 }
 
 /// The specialization of `attention_project` on `device`: the segmented
@@ -1110,7 +1164,8 @@ fn attention_project_specialization_on(
     if is_cpu(device) {
         return scaled(
             specialization_on(device, statics, mapping)
-                .with_static("D", row_width(statics) as u64),
+                .with_static("D", row_width(statics) as u64)
+                .with_static("RHT", static_or_absent(statics, "RHT")),
         );
     }
     scaled(segmented_projection_specialization_on::<attention_project::Entry>(
@@ -1124,7 +1179,7 @@ fn attention_project_specialization_on(
 /// The segments' packing bounds of `attention_project` and
 /// `gated_delta_project`.
 const ATTENTION_PROJECT_BOUNDS: &[&str] = &["QB", "GB", "KB", "VB", "IQB", "IKB"];
-const RECURRENT_PROJECT_BOUNDS: &[&str] = &["QB", "ZB"];
+const RECURRENT_PROJECT_BOUNDS: &[&str] = &["QS", "ZS", "QB", "ZB"];
 
 /// The value `statics` gives the scale port static `name`, else 0 (absent).
 fn static_or_absent(statics: &[(&str, usize)], name: &str) -> u64 {
@@ -1269,7 +1324,8 @@ fn readout_head_specialization_on(
 ) -> NativeSpecialization {
     with_single_projection::<readout_head_rows::Entry>(
         device,
-        readout_projection_specialization_on::<readout_head_rows::Entry>(device, statics, mapping, true),
+        readout_projection_specialization_on::<readout_head_rows::Entry>(device, statics, mapping, true)
+            .with_static("RHT", static_or_absent(statics, "RHT")),
         mapping,
     )
 }
@@ -1284,11 +1340,11 @@ fn readout_project_specialization_on(
     (v, d): (usize, usize),
     mapping: Mapping,
 ) -> NativeSpecialization {
-    let statics = [("V", v), ("D", d), ("S", v), ("I", 0), ("WS", 0)];
+    let statics = [("V", v), ("D", d), ("S", v), ("I", 0), ("WS", 0), ("RHT", 0), ("COARSE", 0)];
     if is_cpu(device) {
         return statics
             .iter()
-            .filter(|(name, _)| matches!(*name, "I" | "WS"))
+            .filter(|(name, _)| matches!(*name, "I" | "WS" | "RHT" | "COARSE"))
             .fold(NativeSpecialization::new(), |spec, (name, value)| spec.with_static(*name, *value as u64))
             .with_param("INT8", 0);
     }
@@ -1403,12 +1459,13 @@ fn cuda_projecting_entries_check_to_their_projections_launches() {
     /// The paired and segmented variants do not split.
     const WHOLE: [&str; 5] = ["stage", "gemv", "gemv16", "gemm_small", "gemm"];
     const SINGLE: [&str; 6] = ["stage", "gemv", "gemv16", "gemm_small", "gemm", "finalize"];
+    const SINGLE_RHT: [&str; 7] = ["stage", "rht_stage", "gemv", "gemv16", "gemm_small", "gemm", "finalize"];
     let module = crate::common::kernels();
     let cases: [(&str, &[&str]); 10] = [
         ("dense_expand", &WHOLE),
         ("dense_output", &SINGLE),
         ("dense_up", &SINGLE),
-        ("attention_output", &SINGLE),
+        ("attention_output", &SINGLE_RHT),
         ("project_rows", &SINGLE),
         ("readout_head_rows", &SINGLE),
         ("per_layer_gate", &SINGLE),
@@ -2254,6 +2311,7 @@ fn metal_attention_project_matrix_gemv_matches_the_batched_rows() {
                         value_bound: &absent_bound(&device),
                         indexer_query_bound: &absent_bound(&device),
                         indexer_key_bound: &absent_bound(&device),
+                        rht: &no_rht(&device),
                     })
                     .unwrap();
                     [read_act(act, &out.r0), read_act(act, &out.r2), read_act(act, &out.r3)]
@@ -2365,6 +2423,7 @@ fn metal_tall_segmented_projections_are_bit_identical_to_the_staged_tiles() {
                 value_bound: &absent_bound(&device),
                 indexer_query_bound: &absent_bound(&device),
                 indexer_key_bound: &absent_bound(&device),
+                rht: &no_rht(&device),
             })
             .unwrap();
             [
@@ -2399,6 +2458,7 @@ fn metal_tall_segmented_projections_are_bit_identical_to_the_staged_tiles() {
                 unrounded: 0,
                 output_scale: &no_scale(&device),
                 output_bound: &absent_bound(&device),
+                rht: &no_rht(&device),
             })
             .unwrap()
             .value;
@@ -2415,11 +2475,10 @@ fn metal_tall_segmented_projections_are_bit_identical_to_the_staged_tiles() {
                     BW: recurrent_reprs[3].resident(&device),
                     A: act.element(),
                 }),
-                &segmented_projection_specialization_on::<gated_delta_project::Entry>(
+                &gated_delta_project_specialization_on(
                     &device,
                     &[("H", d), ("NK", nk), ("NV", nv), ("W", head_width)],
                     mapping,
-                    RECURRENT_PROJECT_BOUNDS,
                 ),
             )
             .unwrap()
@@ -2431,8 +2490,11 @@ fn metal_tall_segmented_projections_are_bit_identical_to_the_staged_tiles() {
                 alpha_weight: &recurrent_weights[2].tensor(&device),
                 beta_weight: &recurrent_weights[3].tensor(&device),
                 epsilon: 1e-6,
+                qkv_scale: &no_scale(&device),
+                gate_scale: &no_scale(&device),
                 qkv_bound: &absent_bound(&device),
                 gate_bound: &absent_bound(&device),
+                rht: &no_rht_masked(&device),
             })
             .unwrap()
             .value;
@@ -3502,6 +3564,7 @@ fn metal_packed_recurrent_and_attention_projections_agree_with_the_staged_tiles(
                     value_bound: &absent_bound(&device),
                     indexer_query_bound: &absent_bound(&device),
                     indexer_key_bound: &absent_bound(&device),
+                    rht: &no_rht(&device),
                 })
                 .unwrap();
                 [
@@ -3547,6 +3610,7 @@ fn metal_packed_recurrent_and_attention_projections_agree_with_the_staged_tiles(
                     unrounded: 0,
                     output_scale: &no_scale(&device),
                     output_bound: &bound,
+                    rht: &no_rht(&device),
                 })
                 .unwrap()
                 .value;
@@ -3559,7 +3623,7 @@ fn metal_packed_recurrent_and_attention_projections_agree_with_the_staged_tiles(
                     .collect::<Vec<_>>()
             };
             let recurrent = |pack: Option<Pack>| {
-                let specialization = segmented_projection_specialization_on::<gated_delta_project::Entry>(
+                let specialization = gated_delta_project_specialization_on(
                     &device,
                     &[("H", d), ("NK", nk), ("NV", nv), ("W", head_width)],
                     if pack.is_some() {
@@ -3567,7 +3631,6 @@ fn metal_packed_recurrent_and_attention_projections_agree_with_the_staged_tiles(
                     } else {
                         staged
                     },
-                    RECURRENT_PROJECT_BOUNDS,
                 );
                 let out = declared::prepared(
                     &device,
@@ -3586,8 +3649,11 @@ fn metal_packed_recurrent_and_attention_projections_agree_with_the_staged_tiles(
                     alpha_weight: &recurrent_weights[2].tensor(&device),
                     beta_weight: &recurrent_weights[3].tensor(&device),
                     epsilon: 1e-6,
+                    qkv_scale: &no_scale(&device),
+                    gate_scale: &no_scale(&device),
                     qkv_bound: &absent_bound(&device),
                     gate_bound: &absent_bound(&device),
+                    rht: &no_rht_masked(&device),
                 })
                 .unwrap()
                 .value;
@@ -3764,6 +3830,7 @@ fn metal_packed_attention_project_agrees_with_the_staged_tiles_over_low_bit_weig
                     value_bound: &absent_bound(&device),
                     indexer_query_bound: &absent_bound(&device),
                     indexer_key_bound: &absent_bound(&device),
+                    rht: &no_rht(&device),
                 })
                 .unwrap();
                 [read_act(act, &out.r0), read_act(act, &out.r2), read_act(act, &out.r3)]
@@ -5100,7 +5167,7 @@ fn dense_output_matches_its_portable_body_and_the_host_reference_on(device: &Dev
             ],
         );
         let oracle = result(&outcome, 0);
-        for mapping in mappings_for(device, &MAPPINGS) {
+        for mapping in mappings_for_repr(device, &MAPPINGS, repr) {
             let (_, bound) = dense_output_reference(device.backend(), act, &down, &residual, &product, &out_rows);
             let native = dense_output_native(
                 &device, act, &down, &residual, rows, &product, &out_rows, mapping,
@@ -5125,7 +5192,7 @@ fn dense_output_matches_its_portable_body_and_the_host_reference_on(device: &Dev
         let product = (0..rows * f)
             .map(|_| act.round(rng.symmetric()))
             .collect::<Vec<_>>();
-        for mapping in mappings_for(device, &MAPPINGS) {
+        for mapping in mappings_for_repr(device, &MAPPINGS, repr) {
             let (expected, bound) = dense_output_reference(
                 device.backend(), act, &down, &residual, &product, &out_rows,
             );
@@ -5423,11 +5490,10 @@ fn recurrent_project_cases_on(device: &Device, cases: Cases) {
             (expected, bound)
         };
         let native = |hidden: &[f32], rows: usize, mapping: Mapping| {
-            let specialization = segmented_projection_specialization_on::<gated_delta_project::Entry>(
+            let specialization = gated_delta_project_specialization_on(
                 device,
                 &[("H", h), ("NK", nk), ("NV", nv), ("W", w)],
                 mapping,
-                RECURRENT_PROJECT_BOUNDS,
             );
             // A mapping that names the matrix GEMV's parts takes it where
             // a segment admits it (the others' batched rows beside it).
@@ -5469,8 +5535,11 @@ fn recurrent_project_cases_on(device: &Device, cases: Cases) {
                     alpha_weight: &weights[2].tensor(&device),
                     beta_weight: &weights[3].tensor(&device),
                     epsilon: 1e-6,
+                    qkv_scale: &no_scale(&device),
+                    gate_scale: &no_scale(&device),
                     qkv_bound: &absent_bound(&device),
                     gate_bound: &absent_bound(&device),
+                    rht: &no_rht_masked(&device),
                 })
                 .unwrap()
                 .value;
@@ -5508,9 +5577,12 @@ fn recurrent_project_cases_on(device: &Device, cases: Cases) {
                     Input::Data(weights[2].oracle()),
                     Input::Data(weights[3].oracle()),
                     Input::F32(1e-6),
-                    // No packing bounds.
+                    // No scales, no packing bounds, no RHT.
                     floats(&[0], &[]),
                     floats(&[0], &[]),
+                    floats(&[0], &[]),
+                    floats(&[0], &[]),
+                    ints(&[0, 0, 0], &[]),
                 ],
             );
             let oracle = result(&outcome, 0);
@@ -5637,6 +5709,7 @@ fn recurrent_output_cases_on(device: &Device, scoped: bool) {
                         unrounded: 0,
                         output_scale: &no_scale(&device),
                         output_bound: &absent_bound(&device),
+                        rht: &no_rht(&device),
                     })
                     .unwrap()
                     .value;
@@ -5655,9 +5728,10 @@ fn recurrent_output_cases_on(device: &Device, scoped: bool) {
                         activations(act, &[rows, nv, w], &gated),
                         Input::Data(out_weight.oracle()),
                         Input::I32(0),
-                        // No scale, no packing bound.
+                        // No scale, no packing bound, no RHT.
                         floats(&[0], &[]),
                         floats(&[0], &[]),
+                        ints(&[0, 0], &[]),
                     ],
                 );
                 let oracle = result(&outcome, 0);
@@ -5859,6 +5933,7 @@ fn attention_projections_match_their_portable_bodies_and_the_host_reference_on(
                     value_bound: &absent_bound(&device),
                     indexer_query_bound: &absent_bound(device),
                     indexer_key_bound: &absent_bound(device),
+                    rht: &no_rht(device),
                 })
                 .unwrap();
             [
@@ -5922,7 +5997,7 @@ fn attention_projections_match_their_portable_bodies_and_the_host_reference_on(
                     activations(Act::Bf16, &[0, d], &[]),
                     Input::F32(1e-6),
                     Input::I32(0),
-                    // No scales, no packing bounds.
+                    // No scales, no packing bounds, no RHT.
                     floats(&[0], &[]),
                     floats(&[0], &[]),
                     floats(&[0], &[]),
@@ -5933,6 +6008,7 @@ fn attention_projections_match_their_portable_bodies_and_the_host_reference_on(
                     floats(&[0], &[]),
                     floats(&[0], &[]),
                     floats(&[0], &[]),
+                    ints(&[0, 0], &[]),
                 ],
             );
             for mapping in mappings_for(device, &MAPPINGS) {
@@ -6023,6 +6099,7 @@ fn attention_projections_match_their_portable_bodies_and_the_host_reference_on(
                         unrounded: 0,
                         output_scale: &no_scale(&device),
                         output_bound: &absent_bound(&device),
+                        rht: &no_rht(&device),
                     })
                     .unwrap()
                     .value;
@@ -6062,9 +6139,10 @@ fn attention_projections_match_their_portable_bodies_and_the_host_reference_on(
                             activations(act, &[rows, q, w], &gated),
                             Input::Data(out_weight.oracle()),
                             Input::I32(0),
-                            // No scale, no packing bound.
+                            // No scale, no packing bound, no RHT.
                             floats(&[0], &[]),
                             floats(&[0], &[]),
+                            ints(&[0, 0], &[]),
                         ],
                     );
                     let oracle = result(&outcome, 0);
@@ -6215,6 +6293,7 @@ fn scaled_projections_on(device: &Device) {
                 value_bound: &absent_bound(device),
                 indexer_query_bound: &absent_bound(device),
                 indexer_key_bound: &absent_bound(device),
+                rht: &no_rht(device),
             })
             .unwrap();
             [&out.r0, &out.r1, &out.r2, &out.r3].map(|segment| read_act(act, segment))
@@ -6253,6 +6332,7 @@ fn scaled_projections_on(device: &Device) {
                     unrounded: 0,
                     output_scale: &f32_tensor(device, &[1], &[SCALE]),
                     output_bound: &absent_bound(device),
+                    rht: &no_rht(device),
                 })
                 .unwrap()
                 .value;
@@ -6333,9 +6413,10 @@ fn scaled_projections_on(device: &Device) {
                 Input::Data(weight(repr, 0, d, 0, 1.0).oracle()),
             ])
             .chain([Input::F32(1e-6), Input::I32(0)])
-            // Every segment's scale; no bound.
+            // Every segment's scale; no bound, no RHT.
             .chain(SCALES.map(|scale| floats(&[1], &[scale])))
             .chain((0..6).map(|_| floats(&[0], &[])))
+            .chain([ints(&[0, 0], &[])])
             .collect(),
         );
         let outputted = interpret(
@@ -6349,8 +6430,9 @@ fn scaled_projections_on(device: &Device) {
                 Input::Data(output.oracle()),
                 Input::I32(0),
                 floats(&[1], &[SCALE]),
-                // No packing bound.
+                // No packing bound, no RHT.
                 floats(&[0], &[]),
+                ints(&[0, 0], &[]),
             ],
         );
         let project_reference_at = project_reference(&hidden, rows);
@@ -6621,6 +6703,8 @@ fn head_logits_match_the_host(
                         .unwrap(),
                     weight_scale: &Tensor::zeros(&charges, Element::f32(), &[0]).unwrap(),
                     softcap: 0.0,
+                    rht: &no_rht(device),
+                    coarse: &no_rht(device),
                 })
                 .unwrap()
                 .value;
@@ -6775,6 +6859,7 @@ fn readout_entries_match_their_portable_bodies_and_the_host_reference_on(
                     epsilon: 1e-6,
                     softcap: cap,
                     weight_scale: &f32_tensor(device, &[scale_extent], &scale_values),
+                    rht: &no_rht(device),
                 })
                 .unwrap()
                 .value;
@@ -6836,6 +6921,7 @@ fn readout_entries_match_their_portable_bodies_and_the_host_reference_on(
                 head_inputs.push(Input::F32(1e-6));
                 head_inputs.push(Input::F32(cap));
                 head_inputs.push(floats(&[scale_extent], &scale_values));
+                head_inputs.push(ints(&[0, 0], &[]));
                 let oracle = result(
                     &interpret(&module, "readout_head_rows", &bindings, head_inputs),
                     0,
@@ -7285,6 +7371,7 @@ fn mxfp8_attention_output_decode_row_at_deepseek_v41_wo_b_times() {
     let output_weight = weight.tensor(&device);
     let scale = no_scale(&device);
     let bound = absent_bound(&device);
+    let rht = no_rht(&device);
     let point = seismic::TuningPoint {
         label: "m1".into(),
         weight: 1.0,
@@ -7299,11 +7386,12 @@ fn mxfp8_attention_output_decode_row_at_deepseek_v41_wo_b_times() {
             unrounded: 0,
             output_scale: &scale,
             output_bound: &bound,
+            rht: &rht,
         }],
         initialize: None,
         written: Default::default(),
     };
-    let statics = [("D", d), ("SN", 1), ("IN", 0), ("Q", q), ("W", w), ("OS", 0), ("OB", 0)]
+    let statics = [("D", d), ("SN", 1), ("IN", 0), ("Q", q), ("W", w), ("OS", 0), ("OB", 0), ("RHT", 0)]
         .into_iter()
         .fold(NativeSpecialization::new(), |spec, (name, value)| {
             spec.with_static(name, value as u64)
@@ -7437,6 +7525,7 @@ fn query_key_project(
             value_bound: &absent_bound(device),
             indexer_query_bound: &absent_bound(device),
             indexer_key_bound: &absent_bound(device),
+            rht: &no_rht(device),
         })
         .unwrap();
     (out.r0, read_act(act, &out.r2))
@@ -7923,7 +8012,7 @@ fn metal_convolved_matrix_columns_match_host() {
                     &device,
                     statics_on(
                         &device,
-                        &[("H", h), ("NK", nk), ("NV", nv), ("W", w), ("C", c)],
+                        &[("H", h), ("NK", nk), ("NV", nv), ("W", w), ("C", c), ("QS", 0), ("ZS", 0), ("RHT", 0), ("RHT_MASK", 0)],
                     ),
                     h,
                 )
@@ -7977,6 +8066,9 @@ fn metal_convolved_matrix_columns_match_host() {
                     following_bank: &following,
                     window: &mut window,
                     epsilon: 1e-6,
+                    qkv_scale: &no_scale(&device),
+                    gate_scale: &no_scale(&device),
+                    rht: &no_rht_masked(&device),
                     slab_banks: 2,
                 })
                 .unwrap();
@@ -8114,6 +8206,7 @@ fn metal_absent_query_projection_preserves_key_value() {
                     value_bound: &absent_bound(&device),
                     indexer_query_bound: &absent_bound(&device),
                     indexer_key_bound: &absent_bound(&device),
+                    rht: &no_rht(&device),
                 })
                 .unwrap();
             (
@@ -8188,6 +8281,7 @@ fn metal_attention_output_matrix_matches_host() {
                             unrounded: 0,
                             output_scale: &no_scale(&device),
                             output_bound: &absent_bound(&device),
+                            rht: &no_rht(&device),
                         })
                         .unwrap()
                         .value;
@@ -8358,6 +8452,7 @@ fn metal_normalize_prepass_matches_small_row_tree() {
             epsilon: 1e-6,
             softcap: 0.0,
             weight_scale: &f32_tensor(&device, &[0], &[]),
+            rht: &no_rht(&device),
         })
         .unwrap()
         .value;
@@ -8824,6 +8919,7 @@ fn attention_project_six_segments_matches_portable_body() {
                 floats(&[0], &[]),
                 floats(&[0], &[]),
                 floats(&[0], &[]),
+                ints(&[0, 0], &[]),
             ],
         );
         check("portable Q", BackendName::Cpu, *rows, &result(&portable, 0), &refs[0], 2e-2);
@@ -8856,6 +8952,7 @@ fn attention_project_six_segments_matches_portable_body() {
                 ("VB", 0),
                 ("IQB", 0),
                 ("IKB", 0),
+                ("RHT", 0),
             ] {
                 s = s.with_static(name, value);
             }
@@ -8911,6 +9008,7 @@ fn attention_project_six_segments_matches_portable_body() {
                     value_bound: &absent_bound(&device),
                     indexer_query_bound: &absent_bound(&device),
                     indexer_key_bound: &absent_bound(&device),
+                    rht: &no_rht(&device),
                 })
                 .unwrap();
             let b = device.backend();
@@ -8994,7 +9092,8 @@ fn metal_packed_attention_project_six_segments_with_indexer_bounds() {
         .with_static("KB", kb as u64)
         .with_static("VB", vb as u64)
         .with_static("IQB", iqb as u64)
-        .with_static("IKB", ikb as u64);
+        .with_static("IKB", ikb as u64)
+        .with_static("RHT", 0);
         let spec = match pack {
             Some(pack) => with_pack::<attention_project::Entry>(spec, pack),
             None => spec,
@@ -9022,6 +9121,7 @@ fn metal_packed_attention_project_six_segments_with_indexer_bounds() {
                 value_bound: &vb_t,
                 indexer_query_bound: &iqb_t,
                 indexer_key_bound: &ikb_t,
+                rht: &no_rht(&device),
             })
             .unwrap();
         [
@@ -9812,8 +9912,12 @@ fn metal_segmented_int8_default_resolves_and_matches_reference() {
         .with_static("NK", nk as u64)
         .with_static("NV", nv as u64)
         .with_static("W", w_dim as u64)
+        .with_static("QS", 0)
+        .with_static("ZS", 0)
         .with_static("QB", 0)
-        .with_static("ZB", 0);
+        .with_static("ZB", 0)
+        .with_static("RHT", 0)
+        .with_static("RHT_MASK", 0);
     let gdp_default = declared::prepared(&device, &gdp_entry, &gdp_base).unwrap();
     assert_eq!(gdp_default.specialization().param("INT8"), Some(expected_int8), "gated_delta_project INT8 default");
     let gdp_ref = declared::prepared(&device, &gdp_entry, &gdp_base.clone().with_param("INT8", 0)).unwrap();
@@ -9833,8 +9937,11 @@ fn metal_segmented_int8_default_resolves_and_matches_reference() {
                     alpha_weight: &alpha_t,
                     beta_weight: &beta_t,
                     epsilon: 1e-6,
+                    qkv_scale: &no_scale(&device),
+                    gate_scale: &no_scale(&device),
                     qkv_bound: &absent_bound(&device),
                     gate_bound: &absent_bound(&device),
+                    rht: &no_rht_masked(&device),
                 })
                 .unwrap()
                 .value,
@@ -9885,7 +9992,8 @@ fn metal_segmented_int8_default_resolves_and_matches_reference() {
         .with_static("KB", 0)
         .with_static("VB", 0)
         .with_static("IQB", 0)
-        .with_static("IKB", 0);
+        .with_static("IKB", 0)
+        .with_static("RHT", 0);
     let ap_default = declared::prepared(&device, &ap_entry, &ap_base).unwrap();
     assert_eq!(ap_default.specialization().param("INT8"), Some(expected_int8), "attention_project INT8 default");
     let ap_ref = declared::prepared(&device, &ap_entry, &ap_base.clone().with_param("INT8", 0)).unwrap();
@@ -9913,6 +10021,7 @@ fn metal_segmented_int8_default_resolves_and_matches_reference() {
                     value_bound: &absent_bound(&device),
                     indexer_query_bound: &absent_bound(&device),
                     indexer_key_bound: &absent_bound(&device),
+                    rht: &no_rht(&device),
                 })
                 .unwrap();
             [read_act(Act::Bf16, &out.r0), read_act(Act::Bf16, &out.r1), read_act(Act::Bf16, &out.r2), read_act(Act::Bf16, &out.r3)]
@@ -10240,4 +10349,728 @@ fn metal_gemm_tall_mxfp4_above_f16_range_stays_finite() {
         }
     }
     assert!(ran_tall, "must execute TALL=1 MXFP4 path on Metal GPU");
+}
+
+/// Static block-256 Walsh-Hadamard transform on a single row (`mode = 1` applies
+/// `RHT256_NEG_MASK`, `mode = 2` is pure `WHT256`), rounding each transformed
+/// element back to `act`.
+fn static_rht_row(act: Act, input: &[f32], mode: usize) -> Vec<f32> {
+    if mode == 0 {
+        return input.to_vec();
+    }
+    let mut out = vec![0.0f32; input.len()];
+    for (blk, chunk) in input.chunks_exact(256).enumerate() {
+        let mut buf = [0.0f32; 256];
+        for l in 0..256 {
+            let neg = mode == 1 && ((magnitude_ggml::RHT256_NEG_MASK[l >> 5] >> (l & 31)) & 1) != 0;
+            buf[l] = if neg { -chunk[l] } else { chunk[l] };
+        }
+        let mut stride = 1usize;
+        while stride < 256 {
+            let mut base = 0usize;
+            while base < 256 {
+                for j in 0..stride {
+                    let a = buf[base + j];
+                    let b = buf[base + j + stride];
+                    buf[base + j] = a + b;
+                    buf[base + j + stride] = a - b;
+                }
+                base += stride * 2;
+            }
+            stride *= 2;
+        }
+        for l in 0..256 {
+            out[blk * 256 + l] = act.round(buf[l] * 0.0625);
+        }
+    }
+    out
+}
+
+/// Fused static `RHT` (`1`: universal fixed `RHT256_NEG_MASK`, `2`: pure `WHT256`)
+/// across all six dense projection entries (`gated_delta_project`,
+/// `gated_delta_project_convolved`, `attention_output`, `attention_project`,
+/// `readout_head_rows`, `readout_project_rows`) matches the portable Seismic
+/// oracle and host reference across decode and prefill row classes (`1, 2, 5, 17, 70`)
+/// on every available backend (GPU + CPU).
+#[test]
+fn dense_projections_fused_static_rht_parity() {
+    use magnitude_kernels::gated_delta_project_convolved;
+
+    let module = crate::common::kernels();
+    let act = Act::Bf16;
+    let d = 256usize;
+    let norm = norm_values(d, 401);
+    let mapping = gemm_mapping(64, 64, 1);
+
+    let check_close = |label: &str, got: &[f32], want: &[f32], rel_tol: f64, abs_tol: f64| {
+        assert_eq!(got.len(), want.len(), "{label}: length mismatch");
+        let (rel, worst) = relative_difference(
+            &want.iter().map(|&v| f64::from(v)).collect::<Vec<_>>(),
+            &got.iter().map(|&v| f64::from(v)).collect::<Vec<_>>(),
+        );
+        assert!(
+            rel <= rel_tol || worst <= abs_tol,
+            "{label}: rel={rel:.3e} (tol {rel_tol:.1e}), worst={worst:.3e} (tol {abs_tol:.1e})"
+        );
+    };
+
+    // Shared weights (K = 256, divisible by 256 for RHT256).
+    let (nk, nv, gw) = (1usize, 2usize, 32usize);
+    let gdp_rows = [(2 * nk + nv) * gw, nv * gw, nv, nv];
+    let gdp_reprs = [Repr::Q4k, Repr::Q6k, Repr::Bf16, Repr::Bf16];
+    let gdp_weights: [Weight; 4] = std::array::from_fn(|i| {
+        weight(gdp_reprs[i], gdp_rows[i], d, 410 + i as u64, 0.5)
+    });
+    let gdp_total: usize = gdp_rows.iter().sum();
+
+    let (aq, ag, ak, av, aiq, aik) = (64usize, 64usize, 32usize, 32usize, 32usize, 32usize);
+    let ap_rows = [aq, ag, ak, av, aiq, aik];
+    let ap_reprs = [Repr::Q4k, Repr::Q6k, Repr::Q8, Repr::Q8, Repr::Bf16, Repr::Bf16];
+    let ap_weights: [Weight; 6] = std::array::from_fn(|i| {
+        weight(ap_reprs[i], ap_rows[i], d, 420 + i as u64, 0.5)
+    });
+
+    let (ao_d, ao_q, ao_w) = (128usize, 4usize, 64usize);
+    let ao_k = ao_q * ao_w;
+    let ao_weight = weight(Repr::Q4k, ao_d, ao_k, 430, 0.5);
+
+    let vocab = 128usize;
+    let head_weight = weight(Repr::Q6k, vocab, d, 440, 0.5);
+
+    for device in devices() {
+        let charges = seismic::Charges::tally(&device);
+        let norm_t = bf16_norm(&device, &norm);
+
+        let gdp_t: [Tensor; 4] = std::array::from_fn(|i| gdp_weights[i].tensor(&device));
+        let ap_t: [Tensor; 6] = std::array::from_fn(|i| ap_weights[i].tensor(&device));
+        let ao_t = ao_weight.tensor(&device);
+        let head_t = head_weight.tensor(&device);
+
+        for rht_mode in [1usize, 2usize] {
+            let rht_t = rht_tag(&device, rht_mode);
+
+            // 1. gated_delta_project (mixed mask = 3: qkv+gate rotated, alpha+beta unrotated;
+            //    and full mask = 15: all four rotated).
+            for rht_mask in [3usize, 15usize] {
+                let rht_m_t = rht_masked_tag(&device, rht_mode, rht_mask);
+                let spec = gated_delta_project_specialization_on(
+                    &device,
+                    &[
+                        ("H", d),
+                        ("NK", nk),
+                        ("NV", nv),
+                        ("W", gw),
+                        ("RHT", rht_mode),
+                        ("RHT_MASK", rht_mask),
+                    ],
+                    mapping,
+                );
+                let spec = with_matrix::<gated_delta_project::Entry>(
+                    &device,
+                    spec,
+                    &[
+                        ("NW", Element::bf16()),
+                        ("QW", gdp_reprs[0].resident(&device)),
+                        ("GW", gdp_reprs[1].resident(&device)),
+                        ("AW", gdp_reprs[2].resident(&device)),
+                        ("BW", gdp_reprs[3].resident(&device)),
+                        ("A", act.element()),
+                    ],
+                );
+                let kernel = declared::prepared(
+                    &device,
+                    &gated_delta_project::native_entry_with(gated_delta_project::Elements {
+                        NW: Element::bf16(),
+                        QW: gdp_reprs[0].resident(&device),
+                        GW: gdp_reprs[1].resident(&device),
+                        AW: gdp_reprs[2].resident(&device),
+                        BW: gdp_reprs[3].resident(&device),
+                        A: act.element(),
+                    }),
+                    &spec,
+                )
+                .unwrap();
+
+                for &rows in &[1usize, 2, 5, 17, 70] {
+                    let mut rng = Rng::new(450 + rows as u64 + rht_mode as u64 * 10 + rht_mask as u64);
+                    let hidden: Vec<f32> = (0..rows * d).map(|_| rng.symmetric() * 2.0).collect();
+                    let out = kernel
+                        .call(&charges, gated_delta_project::Args {
+                            hidden: &f32_tensor(&device, &[rows, d], &hidden),
+                            input_norm: &norm_t,
+                            qkv_weight: &gdp_t[0],
+                            gate_weight: &gdp_t[1],
+                            alpha_weight: &gdp_t[2],
+                            beta_weight: &gdp_t[3],
+                            epsilon: 1e-6,
+                            qkv_scale: &no_scale(&device),
+                            gate_scale: &no_scale(&device),
+                            qkv_bound: &absent_bound(&device),
+                            gate_bound: &absent_bound(&device),
+                            rht: &rht_m_t,
+                        })
+                        .unwrap()
+                        .value;
+                    let got = read_act(act, &out);
+
+                    let mut expected = Vec::with_capacity(rows * gdp_total);
+                    for r in 0..rows {
+                        let (normed, _) = rms_row(device.backend(), act, &hidden[r * d..(r + 1) * d], &norm, 1e-6);
+                        let rotated = static_rht_row(act, &normed, rht_mode);
+                        for seg in 0..4 {
+                            let x = if ((rht_mask >> seg) & 1) != 0 { &rotated } else { &normed };
+                            let x_op = gdp_weights[seg].operand_rows(x);
+                            for n in 0..gdp_rows[seg] {
+                                let (acc, _) = dot(&x_op, gdp_weights[seg].row(n));
+                                expected.push(act.round(acc));
+                            }
+                        }
+                    }
+                    let label = format!("{:?} gated_delta_project RHT={rht_mode} MASK={rht_mask} M={rows}", device.backend());
+                    check_close(&label, &got, &expected, 2e-2, 2e-2);
+
+                    if rows == 1 && is_cpu(&device) {
+                        let outcome = interpret(
+                            &module,
+                            "gated_delta_project",
+                            &[
+                                ("NW", registry::dense(DType::BF16)),
+                                ("QW", gdp_reprs[0].storage()),
+                                ("GW", gdp_reprs[1].storage()),
+                                ("AW", gdp_reprs[2].storage()),
+                                ("BW", gdp_reprs[3].storage()),
+                                ("A", registry::dense(DType::BF16)),
+                            ],
+                            vec![
+                                floats(&[rows, d], &hidden),
+                                activations(Act::Bf16, &[d], &norm),
+                                Input::Data(gdp_weights[0].oracle()),
+                                Input::Data(gdp_weights[1].oracle()),
+                                Input::Data(gdp_weights[2].oracle()),
+                                Input::Data(gdp_weights[3].oracle()),
+                                Input::F32(1e-6),
+                                floats(&[0], &[]),
+                                floats(&[0], &[]),
+                                floats(&[0], &[]),
+                                floats(&[0], &[]),
+                                ints(&[0, rht_mode, rht_mask], &[]),
+                            ],
+                        );
+                        check_close(&format!("{label} portable"), &got, &result(&outcome, 0), 2e-2, 2e-2);
+                    }
+                }
+            }
+
+            // 2. gated_delta_project_convolved (Metal decode, RHT_MASK = 3).
+            if device.backend() == BackendName::Metal {
+                let c = 4usize;
+                let channels = gdp_rows[0];
+                let window_rows = c - 1 + 5;
+                let banks = 2usize;
+                let conv = uniform_values(channels * c, 460, 0.5);
+                let launch = common::metal_launch::<gated_delta_project_convolved::Entry>;
+                let mut spec = formed(
+                    &device,
+                    statics_on(
+                        &device,
+                        &[
+                            ("H", d),
+                            ("NK", nk),
+                            ("NV", nv),
+                            ("W", gw),
+                            ("C", c),
+                            ("QS", 0),
+                            ("ZS", 0),
+                            ("RHT", rht_mode),
+                            ("RHT_MASK", 3),
+                        ],
+                    ),
+                    d,
+                )
+                .with_param("LANES", 16)
+                .with_param("TILED", 0)
+                .with_launch_param(launch("batch"), "BATCH_SIMDGROUPS", 8)
+                .with_launch_param(launch("batch"), "BATCH_ROWS", 2)
+                .with_launch_param(launch("batch"), "BATCH_PARTS", 2);
+                for gemv in ["gemv", "gemv_rows", "gemv_pair"] {
+                    spec = spec
+                        .with_launch_param(launch(gemv), "SIMDGROUPS", 8)
+                        .with_launch_param(launch(gemv), "ROWS", 2);
+                }
+                let spec = with_matrix::<gated_delta_project_convolved::Entry>(
+                    &device,
+                    spec,
+                    &[
+                        ("NW", act.element()),
+                        ("QW", gdp_reprs[0].resident(&device)),
+                        ("GW", gdp_reprs[1].resident(&device)),
+                        ("AW", gdp_reprs[2].resident(&device)),
+                        ("BW", gdp_reprs[3].resident(&device)),
+                        ("A", act.element()),
+                    ],
+                );
+                let kernel = declared::prepared(
+                    &device,
+                    &gated_delta_project_convolved::native_entry_with(gated_delta_project_convolved::Elements {
+                        NW: act.element(),
+                        QW: gdp_reprs[0].resident(&device),
+                        GW: gdp_reprs[1].resident(&device),
+                        AW: gdp_reprs[2].resident(&device),
+                        BW: gdp_reprs[3].resident(&device),
+                        A: act.element(),
+                    }),
+                    &spec,
+                )
+                .unwrap();
+                let rht_m_t = rht_masked_tag(&device, rht_mode, 3);
+                for &rows in &[1usize, 2, 5] {
+                    let mut rng = Rng::new(470 + rows as u64 + rht_mode as u64 * 10);
+                    let hidden: Vec<f32> = (0..rows * d).map(|_| rng.symmetric() * 2.0).collect();
+                    let slabs = crate::common::slab_tensor(
+                        &device,
+                        2,
+                        banks as u64,
+                        &[seismic::SlabRegion {
+                            element: act.element(),
+                            row_shape: vec![window_rows as u64, channels as u64],
+                        }],
+                    );
+                    slabs.add_slab(seismic::SlabFill::Zeroed).unwrap();
+                    let mut window = slabs.logical_region(0).unwrap();
+                    let out = kernel
+                        .call(&charges, gated_delta_project_convolved::Args {
+                            hidden: &f32_tensor(&device, &[rows, d], &hidden),
+                            input_norm: &norm_t,
+                            qkv_weight: &gdp_t[0],
+                            gate_weight: &gdp_t[1],
+                            alpha_weight: &gdp_t[2],
+                            beta_weight: &gdp_t[3],
+                            convolution: &f32_tensor(&device, &[channels, c], &conv),
+                            segments: &i32_tensor(&device, &[2, 2], &[0, rows as i32, rows as i32, rows as i32]),
+                            stop: &i32_tensor(&device, &[1], &[0]),
+                            previous_bank: &i32_tensor(&device, &[1], &[0]),
+                            previous_tape: &i32_tensor(&device, &[1], &[0]),
+                            following_bank: &i32_tensor(&device, &[1], &[1]),
+                            window: &mut window,
+                            epsilon: 1e-6,
+                            qkv_scale: &no_scale(&device),
+                            gate_scale: &no_scale(&device),
+                            rht: &rht_m_t,
+                            slab_banks: 2,
+                        })
+                        .unwrap();
+                    let got = read_act(act, &out.r0);
+                    let mut expected = Vec::with_capacity(rows * gdp_total);
+                    for r in 0..rows {
+                        let (normed, _) = rms_row(device.backend(), act, &hidden[r * d..(r + 1) * d], &norm, 1e-6);
+                        let rotated = static_rht_row(act, &normed, rht_mode);
+                        for seg in 0..4 {
+                            let x = if seg < 2 { &rotated } else { &normed };
+                            let x_op = gdp_weights[seg].operand_rows(x);
+                            for n in 0..gdp_rows[seg] {
+                                let (acc, _) = dot(&x_op, gdp_weights[seg].row(n));
+                                expected.push(act.round(acc));
+                            }
+                        }
+                    }
+                    check_close(
+                        &format!("Metal gated_delta_project_convolved RHT={rht_mode} M={rows}"),
+                        &got,
+                        &expected,
+                        2e-2,
+                        2e-2,
+                    );
+                }
+            }
+
+            // 3. attention_output.
+            {
+                let spec = with_matrix::<attention_output::Entry>(
+                    &device,
+                    attention_output_specialization_on(
+                        &device,
+                        &[("D", ao_d), ("Q", ao_q), ("W", ao_w), ("RHT", rht_mode)],
+                        mapping,
+                    ),
+                    &[("OW", ao_weight.repr.resident(&device)), ("A", act.element())],
+                );
+                let kernel = declared::prepared(
+                    &device,
+                    &attention_output::native_entry_with(attention_output::Elements {
+                        OW: ao_weight.repr.resident(&device),
+                        A: act.element(),
+                    }),
+                    &spec,
+                )
+                .unwrap();
+                for &rows in &[1usize, 2, 5, 17, 70] {
+                    let mut rng = Rng::new(480 + rows as u64 + rht_mode as u64 * 10);
+                    let hidden: Vec<f32> = (0..rows * ao_d).map(|_| rng.symmetric()).collect();
+                    let gated: Vec<f32> = (0..rows * ao_k).map(|_| act.round(rng.symmetric())).collect();
+                    let out = kernel
+                        .call(&charges, attention_output::Args {
+                            hidden: &f32_tensor(&device, &[rows, ao_d], &hidden),
+                            inject: &no_inject(&device, rows as u64),
+                            gated: &act_tensor(&device, act, &[rows, ao_q, ao_w], &gated),
+                            output_weight: &ao_t,
+                            unrounded: 0,
+                            output_scale: &no_scale(&device),
+                            output_bound: &absent_bound(&device),
+                            rht: &rht_t,
+                        })
+                        .unwrap()
+                        .value;
+                    let got = read_f32(&out);
+                    let mut expected = Vec::with_capacity(rows * ao_d);
+                    for r in 0..rows {
+                        let rotated = static_rht_row(act, &gated[r * ao_k..(r + 1) * ao_k], rht_mode);
+                        let x_op = ao_weight.operand_rows(&rotated);
+                        for n in 0..ao_d {
+                            let (acc, _) = dot(&x_op, ao_weight.row(n));
+                            let (_, value) = residual_output(act, acc, hidden[r * ao_d + n]);
+                            expected.push(value);
+                        }
+                    }
+                    let label = format!("{:?} attention_output RHT={rht_mode} M={rows}", device.backend());
+                    check_close(&label, &got, &expected, 2e-2, 2e-2);
+                    if rows == 1 && is_cpu(&device) {
+                        let outcome = interpret(
+                            &module,
+                            "attention_output",
+                            &[("OW", ao_weight.repr.storage()), ("A", registry::dense(DType::BF16))],
+                            vec![
+                                floats(&[rows, ao_d], &hidden),
+                                floats(&[rows, 0], &[]),
+                                activations(act, &[rows, ao_q, ao_w], &gated),
+                                Input::Data(ao_weight.oracle()),
+                                Input::I32(0),
+                                floats(&[0], &[]),
+                                floats(&[0], &[]),
+                                ints(&[0, rht_mode], &[]),
+                            ],
+                        );
+                        check_close(&format!("{label} portable"), &got, &result(&outcome, 0), 2e-2, 2e-2);
+                    }
+                }
+            }
+
+            // 4. attention_project (6 segments, project_mode = 0 and 1).
+            {
+                let spec = attention_project_specialization_on(
+                    &device,
+                    &[
+                        ("D", d),
+                        ("Q", aq),
+                        ("GR", ag),
+                        ("K", ak),
+                        ("V", av),
+                        ("IQ", aiq),
+                        ("IK", aik),
+                        ("RHT", rht_mode),
+                    ],
+                    mapping,
+                );
+                let spec = with_matrix::<attention_project::Entry>(
+                    &device,
+                    spec,
+                    &[
+                        ("NW", Element::bf16()),
+                        ("QW", ap_reprs[0].resident(&device)),
+                        ("GW", ap_reprs[1].resident(&device)),
+                        ("KW", ap_reprs[2].resident(&device)),
+                        ("VW", ap_reprs[3].resident(&device)),
+                        ("IQW", ap_reprs[4].resident(&device)),
+                        ("IKW", ap_reprs[5].resident(&device)),
+                        ("A", act.element()),
+                        ("Y", act.element()),
+                        ("IY", Element::f32()),
+                    ],
+                );
+                let kernel = declared::prepared(
+                    &device,
+                    &attention_project::native_entry_with(attention_project::Elements {
+                        NW: Element::bf16(),
+                        QW: ap_reprs[0].resident(&device),
+                        GW: ap_reprs[1].resident(&device),
+                        KW: ap_reprs[2].resident(&device),
+                        VW: ap_reprs[3].resident(&device),
+                        IQW: ap_reprs[4].resident(&device),
+                        IKW: ap_reprs[5].resident(&device),
+                        A: act.element(),
+                        Y: act.element(),
+                        IY: Element::f32(),
+                    }),
+                    &spec,
+                )
+                .unwrap();
+                for &rows in &[1usize, 2, 5, 17, 70] {
+                    let mut rng = Rng::new(490 + rows as u64 + rht_mode as u64 * 10);
+                    let hidden: Vec<f32> = (0..rows * d).map(|_| rng.symmetric() * 2.0).collect();
+                    let out = kernel
+                        .call(&charges, attention_project::Args {
+                            hidden: &f32_tensor(&device, &[rows, d], &hidden),
+                            input_norm: &norm_t,
+                            query_weight: &ap_t[0],
+                            gate_weight: &ap_t[1],
+                            key_weight: &ap_t[2],
+                            value_weight: &ap_t[3],
+                            indexer_query_weight: &ap_t[4],
+                            indexer_key_weight: &ap_t[5],
+                            epsilon: 1e-6,
+                            project_mode: 0,
+                            query_scale: &no_scale(&device),
+                            gate_scale: &no_scale(&device),
+                            key_scale: &no_scale(&device),
+                            value_scale: &no_scale(&device),
+                            query_bound: &absent_bound(&device),
+                            gate_bound: &absent_bound(&device),
+                            key_bound: &absent_bound(&device),
+                            value_bound: &absent_bound(&device),
+                            indexer_query_bound: &absent_bound(&device),
+                            indexer_key_bound: &absent_bound(&device),
+                            rht: &rht_t,
+                        })
+                        .unwrap();
+                    let got_segs = [
+                        read_act(act, &out.r0),
+                        read_act(act, &out.r1),
+                        read_act(act, &out.r2),
+                        read_act(act, &out.r3),
+                        read_act(act, &out.r4),
+                        read_f32(&out.r5),
+                    ];
+                    let mut expected: [Vec<f32>; 6] = std::array::from_fn(|_| Vec::new());
+                    for r in 0..rows {
+                        let (normed, _) = rms_row(device.backend(), act, &hidden[r * d..(r + 1) * d], &norm, 1e-6);
+                        let rotated = static_rht_row(act, &normed, rht_mode);
+                        for seg in 0..6 {
+                            let x_op = ap_weights[seg].operand_rows(&rotated);
+                            for n in 0..ap_rows[seg] {
+                                let (acc, _) = dot(&x_op, ap_weights[seg].row(n));
+                                expected[seg].push(if seg == 5 { acc } else { act.round(acc) });
+                            }
+                        }
+                    }
+                    for seg in 0..6 {
+                        let label = format!("{:?} attention_project seg {seg} RHT={rht_mode} M={rows}", device.backend());
+                        check_close(&label, &got_segs[seg], &expected[seg], 2e-2, 2e-2);
+                    }
+                    if rows == 1 && is_cpu(&device) {
+                        let outcome = interpret(
+                            &module,
+                            "attention_project",
+                            &[
+                                ("NW", registry::dense(DType::BF16)),
+                                ("QW", ap_reprs[0].storage()),
+                                ("GW", ap_reprs[1].storage()),
+                                ("KW", ap_reprs[2].storage()),
+                                ("VW", ap_reprs[3].storage()),
+                                ("IQW", ap_reprs[4].storage()),
+                                ("IKW", ap_reprs[5].storage()),
+                                ("A", registry::dense(DType::BF16)),
+                                ("Y", registry::dense(DType::BF16)),
+                                ("IY", registry::dense(DType::F32)),
+                            ],
+                            vec![
+                                floats(&[rows, d], &hidden),
+                                activations(Act::Bf16, &[d], &norm),
+                                Input::Data(ap_weights[0].oracle()),
+                                Input::Data(ap_weights[1].oracle()),
+                                Input::Data(ap_weights[2].oracle()),
+                                Input::Data(ap_weights[3].oracle()),
+                                Input::Data(ap_weights[4].oracle()),
+                                Input::Data(ap_weights[5].oracle()),
+                                Input::F32(1e-6),
+                                Input::I32(0),
+                                floats(&[0], &[]),
+                                floats(&[0], &[]),
+                                floats(&[0], &[]),
+                                floats(&[0], &[]),
+                                floats(&[0], &[]),
+                                floats(&[0], &[]),
+                                floats(&[0], &[]),
+                                floats(&[0], &[]),
+                                floats(&[0], &[]),
+                                floats(&[0], &[]),
+                                ints(&[0, rht_mode], &[]),
+                            ],
+                        );
+                        for seg in 0..6 {
+                            check_close(
+                                &format!("portable attention_project seg {seg} RHT={rht_mode}"),
+                                &got_segs[seg],
+                                &result(&outcome, seg),
+                                2e-2,
+                                2e-2,
+                            );
+                        }
+                    }
+                }
+            }
+
+            // 5. readout_head_rows.
+            {
+                let spec = readout_head_specialization_on(
+                    &device,
+                    &[("V", vocab), ("D", d), ("WS", 0), ("RHT", rht_mode)],
+                    mapping,
+                );
+                let spec = if is_cpu(&device) {
+                    spec.with_static("WS", 0)
+                } else {
+                    spec
+                };
+                let spec = with_matrix::<readout_head_rows::Entry>(
+                    &device,
+                    spec,
+                    &[("NW", Element::bf16()), ("OW", head_weight.repr.resident(&device)), ("A", act.element())],
+                );
+                let kernel = declared::prepared(
+                    &device,
+                    &readout_head_rows::native_entry_with(readout_head_rows::Elements {
+                        NW: Element::bf16(),
+                        OW: head_weight.repr.resident(&device),
+                        A: act.element(),
+                    }),
+                    &spec,
+                )
+                .unwrap();
+                for &outputs in &[1usize, 2, 5, 17, 70] {
+                    let rows = outputs + 1;
+                    let mut rng = Rng::new(500 + outputs as u64 + rht_mode as u64 * 10);
+                    let hidden: Vec<f32> = (0..rows * d).map(|_| rng.symmetric() * 2.0).collect();
+                    let out_rows: Vec<i32> = (0..outputs).map(|i| ((i * 3 + 1) % rows) as i32).collect();
+                    let out = kernel
+                        .call(&charges, readout_head_rows::Args {
+                            hidden: &f32_tensor(&device, &[rows, d], &hidden),
+                            norm: &norm_t,
+                            weight: &head_t,
+                            out_rows: &i32_tensor(&device, &[outputs], &out_rows),
+                            epsilon: 1e-6,
+                            softcap: 0.0,
+                            weight_scale: &no_scale(&device),
+                            rht: &rht_t,
+                        })
+                        .unwrap()
+                        .value;
+                    let got = read_f32(&out);
+                    let mut expected = Vec::with_capacity(outputs * vocab);
+                    for &src in &out_rows {
+                        let s = src as usize;
+                        let (normed, _) = rms_row(device.backend(), act, &hidden[s * d..(s + 1) * d], &norm, 1e-6);
+                        let rotated = static_rht_row(act, &normed, rht_mode);
+                        let x_op = head_weight.operand_rows(&rotated);
+                        for n in 0..vocab {
+                            let (acc, _) = dot(&x_op, head_weight.row(n));
+                            expected.push(acc);
+                        }
+                    }
+                    let label = format!("{:?} readout_head_rows RHT={rht_mode} O={outputs}", device.backend());
+                    check_close(&label, &got, &expected, 2e-2, 2e-2);
+                    if outputs == 1 && is_cpu(&device) {
+                        let outcome = interpret(
+                            &module,
+                            "readout_head_rows",
+                            &[
+                                ("NW", registry::dense(DType::BF16)),
+                                ("OW", head_weight.repr.storage()),
+                                ("A", registry::dense(DType::BF16)),
+                            ],
+                            vec![
+                                floats(&[rows, d], &hidden),
+                                activations(Act::Bf16, &[d], &norm),
+                                Input::Data(head_weight.oracle()),
+                                ints(&[outputs], &out_rows),
+                                Input::F32(1e-6),
+                                Input::F32(0.0),
+                                floats(&[0], &[]),
+                                ints(&[0, rht_mode], &[]),
+                            ],
+                        );
+                        check_close(&format!("{label} portable"), &got, &result(&outcome, 0), 2e-2, 2e-2);
+                    }
+                }
+            }
+
+            // 6. readout_project_rows (I = 0 full vocab AND I = 1 shortlist).
+            for &(indexed, s_cols) in &[(0usize, vocab), (1usize, 32usize)] {
+                let statics = [
+                    ("V", vocab),
+                    ("D", d),
+                    ("S", s_cols),
+                    ("I", indexed),
+                    ("WS", 0),
+                    ("RHT", rht_mode),
+                    ("COARSE", 0),
+                ];
+                let spec = if is_cpu(&device) {
+                    statics
+                        .iter()
+                        .filter(|(name, _)| matches!(*name, "I" | "WS" | "RHT" | "COARSE"))
+                        .fold(NativeSpecialization::new(), |spec, (name, value)| spec.with_static(*name, *value as u64))
+                        .with_param("INT8", 0)
+                } else {
+                    scoped_projection_specialization_on::<readout_project_rows::Entry>(
+                        &device,
+                        &statics,
+                        mapping,
+                        false,
+                    )
+                };
+                let kernel = declared::prepared(
+                    &device,
+                    &readout_project_rows::native_entry_with(readout_project_rows::Elements {
+                        A: act.element(),
+                        OW: head_weight.repr.resident(&device),
+                    }),
+                    &spec,
+                )
+                .unwrap();
+                for &rows in &[1usize, 2, 5, 17, 70] {
+                    let mut rng = Rng::new(510 + rows as u64 + rht_mode as u64 * 10 + indexed as u64);
+                    let features: Vec<f32> = (0..rows * d).map(|_| act.round(rng.symmetric())).collect();
+                    let token_rows_vals: Vec<i32> = if indexed == 1 {
+                        (0..rows * s_cols).map(|i| ((i * 19 + 7) % vocab) as i32).collect()
+                    } else {
+                        Vec::new()
+                    };
+                    let token_rows = i32_tensor(&device, &[rows, indexed, s_cols], &token_rows_vals);
+                    let out = kernel
+                        .call(&charges, readout_project_rows::Args {
+                            features: &act_tensor(&device, act, &[rows, d], &features),
+                            weight: &head_t,
+                            token_rows: &token_rows,
+                            weight_scale: &no_scale(&device),
+                            softcap: 0.0,
+                            rht: &rht_t,
+                            coarse: &no_rht(&device),
+                        })
+                        .unwrap()
+                        .value;
+                    let got = read_f32(&out);
+                    let mut expected = Vec::with_capacity(rows * s_cols);
+                    for r in 0..rows {
+                        let rotated = static_rht_row(act, &features[r * d..(r + 1) * d], rht_mode);
+                        let x_op = head_weight.operand_rows(&rotated);
+                        for col in 0..s_cols {
+                            let row_idx = if indexed == 1 {
+                                token_rows_vals[r * s_cols + col] as usize
+                            } else {
+                                col
+                            };
+                            let (acc, _) = dot(&x_op, head_weight.row(row_idx));
+                            expected.push(acc);
+                        }
+                    }
+                    check_close(
+                        &format!("{:?} readout_project_rows I={indexed} RHT={rht_mode} M={rows}", device.backend()),
+                        &got,
+                        &expected,
+                        2e-2,
+                        2e-2,
+                    );
+                }
+            }
+        }
+    }
 }

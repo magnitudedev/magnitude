@@ -105,21 +105,7 @@ pub(crate) fn sample_with_limits(sys: &impl Sys, limit: &StoreMemoryLimit) -> Ho
     let misc_reclaimable = if virtualized_meminfo {
         0
     } else {
-        // `NR_KERNEL_MISC_RECLAIMABLE` (`KReclaimable - SReclaimable`) occupies
-        // non-LRU, non-slab kernel pages disjoint from free, LRU, and slab
-        // buckets inside `MemTotal`. Bounding by `total - accounted_elsewhere`
-        // preserves bare-metal pools (NVIDIA `EnableSystemMemoryPools`, DRM/TTM,
-        // ZFS ARC) while rejecting host-wide `KReclaimable` leaked into a
-        // container `/proc/meminfo` even when `/proc/self/mountinfo` is absent.
-        let accounted_elsewhere = raw_free
-            .saturating_add(field("Active(file):").unwrap_or(0))
-            .saturating_add(field("Inactive(file):").unwrap_or(0))
-            .saturating_add(field("Active(anon):").unwrap_or(0))
-            .saturating_add(field("Inactive(anon):").unwrap_or(0))
-            .saturating_add(field("Unevictable:").unwrap_or(0))
-            .saturating_add(field("SReclaimable:").unwrap_or(0))
-            .saturating_add(field("SUnreclaim:").unwrap_or(0));
-        kernel_misc_reclaimable(meminfo.as_deref()).min(total.saturating_sub(accounted_elsewhere))
+        bounded_kernel_misc_reclaimable(total, raw_free, meminfo.as_deref())
     };
     // Reclaimable cache occupies non-free pages within `total`: capping at
     // `total - raw_free` guarantees `supply.total() <= total` by construction
@@ -128,14 +114,14 @@ pub(crate) fn sample_with_limits(sys: &impl Sys, limit: &StoreMemoryLimit) -> Ho
         .saturating_sub(cma_used)
         .saturating_add(misc_reclaimable)
         .min(total.saturating_sub(raw_free));
-    // When host swap is explicitly disabled (`SwapTotal: 0 kB`), kswapd has no
-    // anonymous escape valve once clean file cache drains: reserve the same
-    // swapless OOM-safety floor as a swapless cgroup (`min(total / 12, 4 GiB)`).
-    let floor = if swap_disabled {
-        zone_floor.max(limits::oom_floor(total, true))
-    } else {
-        zone_floor
-    };
+    // Protect hot mapped executables (`sshd`, `systemd`, `libcuda.so`), kernel
+    // slab/PTEs, and uncharged serving/driver RSS uniformly across bare-metal
+    // hosts and hard cgroups (`min(total / 12, 2 GiB)` when swap-enabled,
+    // `min(total / 12, 4 GiB)` when swapless), since `clean_cache` credits 100%
+    // of `Active(file)` (#822). `applied_floor` flows into `apply_host_user_limit`
+    // and `HostSample::applied_floor`, so explicit `--ram-reserve` never
+    // double-counts it.
+    let floor = zone_floor.max(limits::oom_floor(total, swap_disabled));
     let free_beyond_target = beyond(free, floor);
     let immediate = u64::try_from(free_beyond_target.max(0))
         .unwrap_or(0)
@@ -240,6 +226,7 @@ pub(crate) fn sample_with_limits(sys: &impl Sys, limit: &StoreMemoryLimit) -> Ho
                 _ => Duration::ZERO,
             },
         },
+        applied_floor,
         user_reserve,
         user_cap,
         commit_headroom: None,
@@ -291,7 +278,8 @@ fn stat_interval(sys: &impl Sys) -> Duration {
 /// `high`, so `high − low` is the active reclaim band above `low`. Read from
 /// `/proc/zoneinfo` in pages of `page` bytes; where missing or zero, the
 /// kernel's own formula from `total` ([`watermark_formula`]) with zero CMA.
-fn reclaim_watermarks_and_cma(sys: &impl Sys, total: u64, page: u64) -> (u64, u64, u64, u64) {
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn reclaim_watermarks_and_cma(sys: &impl Sys, total: u64, page: u64) -> (u64, u64, u64, u64) {
     resolve(
         &[((), &|| {
             let zoneinfo = sys.text(Path::new("/proc/zoneinfo"))?;
@@ -690,19 +678,50 @@ fn is_meminfo_virtualized(mountinfo: Option<&str>) -> bool {
     })
 }
 
-/// Shrinker-reclaimable non-slab kernel pools (`NR_KERNEL_MISC_RECLAIMABLE`),
-/// in bytes: `KReclaimable − SReclaimable` from `/proc/meminfo` (Linux 4.20+).
+/// Shrinker-reclaimable non-slab kernel pools from `/proc/meminfo` (or per-node
+/// `/sys/devices/system/node/nodeN/meminfo`), bounded against disjoint buckets
+/// inside `total` so container-leaked or buggy counters never overlap active
+/// allocations or push `supply > total`:
 ///
-/// Linux accounts shrinker-backed driver and filesystem page pools here —
-/// notably NVIDIA's `EnableSystemMemoryPools` (Vulkan/CUDA pinned host page
-/// pool after model unload), DRM/TTM pools, and ZFS ARC — and counts them in
-/// `MemAvailable`. Unlike movable file page cache, these are non-CMA kernel
-/// allocations (`GFP_KERNEL` / `alloc_pages`), so `cma_used` is excluded only
-/// from file cache before adding them.
-pub(super) fn kernel_misc_reclaimable(meminfo: Option<&str>) -> u64 {
-    meminfo_field(meminfo, "KReclaimable:")
-        .unwrap_or(0)
-        .saturating_sub(meminfo_field(meminfo, "SReclaimable:").unwrap_or(0))
+/// 1. `NR_KERNEL_MISC_RECLAIMABLE` (`KReclaimable − SReclaimable`, Linux 4.20+):
+///    shrinker-backed driver and filesystem page pools (NVIDIA
+///    `EnableSystemMemoryPools`, older DRM/TTM pools, ZFS ARC). Bounded by
+///    `total − (raw_free + LRU + slab)`.
+/// 2. `NR_GPU_RECLAIM` (`GPUReclaim:`, Linux 7.x+): TTM shrinkable GPU page
+///    pool holding freed GTT pages for fast reuse (disjoint from `MemFree`,
+///    LRU, slab, `KReclaimable`, and `GPUActive`, and excluded from kernel
+///    `MemAvailable`; Issue #893). Bounded further by `GPUActive:` so active
+///    GPU allocations are never overlapped even on kernels with DMA pool
+///    accounting bugs.
+///
+/// Unlike movable file page cache, these are non-CMA kernel allocations
+/// (`GFP_KERNEL` / `alloc_pages`), so `cma_used` is excluded only from file
+/// cache before adding them.
+pub(super) fn bounded_kernel_misc_reclaimable(
+    total: u64,
+    raw_free: u64,
+    meminfo: Option<&str>,
+) -> u64 {
+    let field = |name: &str| meminfo_field(meminfo, name).unwrap_or(0);
+    let non_gpu_accounted = raw_free
+        .saturating_add(field("Active(file):"))
+        .saturating_add(field("Inactive(file):"))
+        .saturating_add(field("Active(anon):"))
+        .saturating_add(field("Inactive(anon):"))
+        .saturating_add(field("Unevictable:"))
+        .saturating_add(field("SReclaimable:"))
+        .saturating_add(field("SUnreclaim:"));
+    let kernel_misc = field("KReclaimable:")
+        .saturating_sub(field("SReclaimable:"))
+        .min(total.saturating_sub(non_gpu_accounted));
+    let gpu_reclaim = field("GPUReclaim:").min(
+        total.saturating_sub(
+            non_gpu_accounted
+                .saturating_add(kernel_misc)
+                .saturating_add(field("GPUActive:")),
+        ),
+    );
+    kernel_misc.saturating_add(gpu_reclaim)
 }
 
 /// The field `name` of a `/proc/meminfo` text, none where the text or the

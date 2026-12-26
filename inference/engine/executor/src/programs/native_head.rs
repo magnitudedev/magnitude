@@ -74,7 +74,8 @@ use crate::{
 };
 use magnitude_batching::{HistoryTables, TargetBatchUpload, row_class};
 use magnitude_family_contracts::{
-    ActivationDType, Decoder, ProgressivePlane, SublayerIndex, WeightKind, WeightRole, WeightScope,
+    ActivationDType, Decoder, InputBasis, ProgressivePlane, SublayerIndex, WeightKind, WeightRole,
+    WeightScope,
 };
 use magnitude_kernels::feature_rows;
 use magnitude_kernels::constants::{
@@ -82,10 +83,9 @@ use magnitude_kernels::constants::{
     VERIFY_ROWS,
 };
 use magnitude_kernels::{
-    attention_project, draft_rows, draft_top_k, feature_copy, guess_chain, place_logits_rows,
-    readout_features_rows, readout_project_rows, sample_rows, select_compact_rows, shape_rows,
-    shortlist_token_rows,
-    token_confidence,
+    attention_project, block_fwht_256, draft_rows, draft_top_k, feature_copy, guess_chain,
+    place_logits_rows, readout_features_rows, readout_project_rows, sample_rows,
+    select_compact_rows, shape_rows, shortlist_token_rows, token_confidence,
 };
 use magnitude_state::LayerRef;
 use seismic::{
@@ -418,6 +418,7 @@ struct HeadGraphEntries<'a, G: GraphDraft + 'a> {
     feed_forward: HeadFeedForwardEntries<'a, G>,
     bank: Option<BankGraphEntries<'a, G>>,
     features: G::Binding<'a, readout_features_rows::Entry>,
+    projection_rht: Option<G::Binding<'a, block_fwht_256::Entry>>,
     logits: readout::ProjectionEntries<'a, G>,
     shortlist: Option<ShortlistEntries<'a, G>>,
     shape: G::Binding<'a, shape_rows::Entry>,
@@ -477,6 +478,7 @@ impl<'a> HeadGraphEntries<'a, NativeGraph> {
                 .as_deref()
                 .map(|bank| BankGraphEntries::for_backend(bank, backend)),
             features: &block.features,
+            projection_rht: block.projection_rht.as_ref(),
             logits: readout::ProjectionEntries::prepared(&block.logits),
             shortlist: block.shortlist.as_ref().map(|shortlist| ShortlistEntries {
                 coarse: &shortlist.coarse,
@@ -505,6 +507,7 @@ struct CheckedHeadEntries {
     feed_forward: CheckedHeadFeedForwardEntries,
     bank: Option<CheckedBankEntries>,
     features: [(&'static str, Element); 2],
+    projection_rht: Option<[(&'static str, Element); 1]>,
     logits: readout::CheckedProjectionEntries,
     shortlist: Option<[(&'static str, Element); 2]>,
     selection: [(&'static str, Element); 0],
@@ -558,6 +561,9 @@ impl CheckedHeadEntries {
                 .map(|(slot, bank)| CheckedBankEntries::new(slot, bank, backend))
                 .transpose()?,
             features: [("NW", binding.output_norm), ("A", binding.activation)],
+            projection_rht: binding
+                .needs_external_projection_rht()
+                .then_some([("A", binding.activation)]),
             logits: readout::CheckedProjectionEntries::new(
                 binding.projection,
                 binding.output_norm,
@@ -566,7 +572,7 @@ impl CheckedHeadEntries {
             ),
             shortlist: binding
                 .shortlist
-                .map(|coarse| [("OW", coarse), ("A", binding.activation)]),
+                .map(|shortlist| [("OW", shortlist.coarse_element()), ("A", binding.activation)]),
             selection: [],
             fronts: load.chains_front(),
         })
@@ -594,6 +600,7 @@ impl CheckedHeadEntries {
             },
             bank: self.bank.as_ref().map(CheckedBankEntries::entries::<G>),
             features: G::bind(&self.features),
+            projection_rht: self.projection_rht.as_ref().map(|rht| G::bind(&rht[..])),
             logits: self.logits.entries(),
             shortlist: self.shortlist.as_ref().map(|coarse| ShortlistEntries {
                 coarse: G::bind_ranged(coarse),
@@ -730,10 +737,13 @@ struct HeadDrafting {
     steps: std::num::NonZeroU64,
     /// The projection as its scope is stored.
     projection: readout::StoredHead,
+    /// Active input basis when the shared target vocabulary projection is a
+    /// trellis weight.
+    projection_input_basis: Option<InputBasis>,
     /// Whether its passes select through the certified levels.
     certified: bool,
-    /// Whether its passes run narrow coarse-to-exact shortlist readout.
-    shortlist: bool,
+    /// Coarse-to-exact shortlist readout strategy (`Separate` or `InPlaceElastic`).
+    shortlist: Option<crate::DraftShortlist>,
 }
 
 /// A head's feed-forward as its builder branches on it.
@@ -890,7 +900,8 @@ struct HeadSplit<'h> {
     feed_forward: (HeadFeedForward<f64>, HeadFeedForwardNumbers<u64>),
     /// The target projection as the head's drafting passes read it.
     plans: readout::HeadPlans<'h>,
-    shortlist: bool,
+    projection_input_basis: Option<InputBasis>,
+    shortlist: Option<crate::DraftShortlist>,
     weights: GraphWeights<u64>,
 }
 
@@ -899,7 +910,7 @@ impl<'h> HeadSplit<'h> {
         load: &'h ModelLoadPlan,
         geometry: &Decoder,
         head: CausalHeadBlock<'h>,
-        feed_forward: FeedForwardProgramSlot,
+        binding: HeadBinding,
         bank: Option<&CheckedBankEntries>,
     ) -> Result<Self, GraphError> {
         let hidden = geometry.hidden;
@@ -929,7 +940,7 @@ impl<'h> HeadSplit<'h> {
             }),
             None => LayerBank::<NativeGraphMetadata>::Held,
         };
-        let feed_forward = match feed_forward {
+        let feed_forward = match binding.feed_forward {
             FeedForwardProgramSlot::Dense(_) => {
                 let Some(crate::operators::FeedForward::Dense(dense)) =
                     paired.feed_forward.map(|sublayer| sublayer.op)
@@ -939,11 +950,19 @@ impl<'h> HeadSplit<'h> {
                 let (expansion, numbers) = dense_split(load, feed_forward_scope, &dense.up)?;
                 (HeadFeedForward::Dense(expansion), HeadFeedForwardNumbers::Dense(numbers))
             }
-            FeedForwardProgramSlot::Routed(binding) => {
+            FeedForwardProgramSlot::Routed(_) => {
+                let Some(crate::operators::FeedForward::Routed(operator)) =
+                    paired.feed_forward.map(|sublayer| sublayer.op)
+                else {
+                    return Err("draft head routed entries without a routed feed-forward".into());
+                };
                 let (topology, shape) = routed::split::<NativeGraphMetadata>(
                     load,
                     feed_forward_scope,
-                    routed::RoutedSource::Binding(&binding),
+                    routed::RoutedSource::Operator {
+                        routed: operator,
+                        hidden,
+                    },
                     &layer_bank,
                 )?;
                 (HeadFeedForward::Routed(topology), HeadFeedForwardNumbers::Routed(shape))
@@ -971,6 +990,15 @@ impl<'h> HeadSplit<'h> {
                 return Err("draft head parallel feed-forward form".into());
             }
         };
+        let plans = readout::HeadPlans::for_recipe(
+            load,
+            WeightScope::Target,
+            WeightScope::HeadBlock(0),
+            true,
+        )?;
+        let projection_input_basis = geometry.input_basis.filter(|_| {
+            matches!(plans.selected(), readout::StoredHead::Packed { weight, .. } if weight.is_trellis())
+        });
         Ok(Self {
             attention,
             attention_shape,
@@ -983,13 +1011,9 @@ impl<'h> HeadSplit<'h> {
             vocabulary: geometry.vocabulary,
             streams,
             feed_forward,
-            plans: readout::HeadPlans::for_recipe(load, WeightScope::Target, WeightScope::HeadBlock(0), true)?,
-            shortlist: load
-                .weight_by_role(WeightRole {
-                    scope: WeightScope::HeadBlock(0),
-                    kind: WeightKind::DraftOutput,
-                })
-                .is_some(),
+            plans,
+            projection_input_basis,
+            shortlist: binding.shortlist,
             weights: GraphWeights::of_draft(load, head_reads)?,
         })
     }
@@ -1017,6 +1041,7 @@ impl<'h> HeadSplit<'h> {
         let drafting = std::num::NonZeroU64::new(class.steps()).map(|steps| HeadDrafting {
             steps,
             projection: self.plans.selected(),
+            projection_input_basis: self.projection_input_basis,
             certified: self.plans.certifies(class.slots()),
             shortlist: self.shortlist,
         });
@@ -1165,28 +1190,30 @@ fn head_graph_draft<'a, G: GraphDraft + 'a>(
             drafting.projection.ports(&mut graph, drafting.certified, &mut readout::PlannedPorts(planned))
         })
         .transpose()?;
-    let shortlist_projection = if topology.drafting.is_some_and(|drafting| drafting.shortlist) {
-        let role = WeightRole {
-            scope: head,
-            kind: WeightKind::DraftOutput,
-        };
-        let port = crate::programs::native_target_graph::weight_port(
-            &mut graph,
-            planned,
-            role,
-            crate::programs::native_target_graph::WeightPart::Values,
-            &mut weights,
-        )?;
-        let empty_scale = GraphConstant::f32(&mut graph, &[])?;
-        let scale = empty_scale.port().clone();
-        constants.push(empty_scale);
-        Some(readout::ProjectionPorts::Packed {
-            weight: port,
-            scale,
-            scale_extent: Dim::from(0),
-        })
-    } else {
-        None
+    let shortlist_projection = match topology.drafting.and_then(|drafting| drafting.shortlist) {
+        Some(crate::DraftShortlist::Separate(_)) => {
+            let role = WeightRole {
+                scope: head,
+                kind: WeightKind::DraftOutput,
+            };
+            let port = crate::programs::native_target_graph::weight_port(
+                &mut graph,
+                planned,
+                role,
+                crate::programs::native_target_graph::WeightPart::Values,
+                &mut weights,
+            )?;
+            let empty_scale = GraphConstant::f32(&mut graph, &[])?;
+            let scale = empty_scale.port().clone();
+            constants.push(empty_scale);
+            Some(readout::ProjectionPorts::Packed {
+                weight: port,
+                scale,
+                scale_extent: Dim::from(0),
+            })
+        }
+        Some(crate::DraftShortlist::InPlaceElastic(_)) => projection.clone(),
+        None => None,
     };
 
     let entry_dims = [
@@ -1554,6 +1581,7 @@ fn head_pass<'a, G: GraphDraft + 'a>(
             epsilon,
             true,
             weights,
+            constants,
         )?),
         (None, None) => None,
         _ => return Err("head streams entries disagree with its residual form".into()),
@@ -1616,6 +1644,7 @@ fn head_pass<'a, G: GraphDraft + 'a>(
             epsilon,
             true,
             weights,
+            constants,
         )?),
         _ => None,
     };
@@ -1650,6 +1679,7 @@ fn head_pass<'a, G: GraphDraft + 'a>(
                 epsilon,
                 false,
                 weights,
+                constants,
             )?
             .partials
         }
@@ -1909,7 +1939,7 @@ fn head_feed_forward<'a, G: GraphDraft + 'a>(
             };
             crate::operators::dense_ffn::graph::dense(
                 graph,
-                DenseGraphEntries { expand: entries.expand, output: TailEntries::Residual(output) },
+                DenseGraphEntries { expand: entries.expand, output: TailEntries::Residual(output), rht: entries.rht },
                 *expansion,
                 dense_numbers,
                 planned,
@@ -1950,6 +1980,7 @@ fn head_feed_forward<'a, G: GraphDraft + 'a>(
                     group: entries.group,
                     experts: entries.experts,
                     combine: entries.combine,
+                    rht: entries.rht,
                 },
                 layer_bank,
                 routed_topology,
@@ -2033,19 +2064,54 @@ fn pass_selection<'a, G: GraphDraft + 'a>(
     let (entries, numbers) = (context.entries, context.numbers);
     let (slots, hidden, vocabulary) = (&numbers.slots, &numbers.hidden, &numbers.vocabulary);
     let projection_entries = entries.logits.borrowed();
+    let projection_input_basis = context
+        .topology
+        .drafting
+        .and_then(|drafting| drafting.projection_input_basis);
+    let fused_projection_rht = projection_input_basis
+        .and_then(|basis| basis.static_rht_mode())
+        .unwrap_or(0);
+    let rotated_features = match (
+        projection_input_basis.filter(|_| fused_projection_rht == 0),
+        entries.projection_rht,
+    ) {
+        (Some(basis), Some(rht_entry)) => {
+            let (seed, layer, role) = basis.dense_fwht_args();
+            Some(crate::operators::routed::graph::apply_rht_2d(
+                graph,
+                rht_entry,
+                features,
+                slots,
+                hidden,
+                seed.into(),
+                layer.into(),
+                role,
+            )?)
+        }
+        (None, None) => None,
+        _ => return Err("head projection rht entries disagree with projection input basis".into()),
+    };
+    let projection_features = rotated_features.as_ref().unwrap_or(features);
     let readout::Readout {
         mut logits,
         certified,
     } = if let (Some(shortlist_entries), Some(shortlist_ports)) =
         (&entries.shortlist, context.shortlist)
     {
+        let coarse_mode = context
+            .topology
+            .drafting
+            .and_then(|drafting| drafting.shortlist)
+            .map_or(0, crate::DraftShortlist::coarse_mode);
         let coarse_logits = readout::project_readout(
             graph,
             readout::ProjectionEntries::PreparedPacked(shortlist_entries.coarse),
             shortlist_ports,
             readout::ReadoutInput::PreparedFeatures {
-                features,
+                features: projection_features,
                 canonical_rows: None,
+                rht_mode: fused_projection_rht,
+                coarse_mode,
             },
             readout::ProjectionGeometry {
                 rows: rows.clone(),
@@ -2093,8 +2159,10 @@ fn pass_selection<'a, G: GraphDraft + 'a>(
             projection_entries,
             projection,
             readout::ReadoutInput::PreparedFeatures {
-                features,
+                features: projection_features,
                 canonical_rows: Some(&token_rows),
+                rht_mode: fused_projection_rht,
+                coarse_mode: 0,
             },
             readout::ProjectionGeometry {
                 rows: rows.clone(),
@@ -2190,8 +2258,10 @@ fn pass_selection<'a, G: GraphDraft + 'a>(
         let input = match projection {
             readout::ProjectionPorts::Packed { .. } => {
                 readout::ReadoutInput::PreparedFeatures {
-                    features,
+                    features: projection_features,
                     canonical_rows: None,
+                    rht_mode: fused_projection_rht,
+                    coarse_mode: 0,
                 }
             }
             readout::ProjectionPorts::Progressive { .. } => readout::ReadoutInput::RawRms {
@@ -2200,6 +2270,7 @@ fn pass_selection<'a, G: GraphDraft + 'a>(
                 form: context.form,
                 out_rows: pass_rows,
                 epsilon: context.epsilon,
+                rht_mode: 0,
             },
         };
         readout::project_readout(
@@ -2443,7 +2514,7 @@ impl HeadFamilyComposition {
         GraphError,
     > {
         let entries = CheckedHeadEntries::new(binding, backend, load)?;
-        let split = HeadSplit::of(load, geometry, head, binding.feed_forward, entries.bank.as_ref())?;
+        let split = HeadSplit::of(load, geometry, head, binding, entries.bank.as_ref())?;
         let groups = partition_head_groups(classes, &split)?;
         crate::assessment::stage_timer::record_stage(|t| {
             t.native_head_groups += groups.len() as u64;
@@ -2523,7 +2594,7 @@ pub(crate) fn certify_head_family<L: Certified>(
     classes: &[HeadGraphClass],
 ) -> Result<(CheckedGraphResources, BTreeMap<HeadGraphClass, L>), GraphError> {
     let entries = CheckedHeadEntries::new(binding, backend, load)?;
-    let split = HeadSplit::of(load, geometry, head, binding.feed_forward, entries.bank.as_ref())?;
+    let split = HeadSplit::of(load, geometry, head, binding, entries.bank.as_ref())?;
     let groups = partition_head_groups(classes, &split)?;
     crate::assessment::stage_timer::record_stage(|t| t.native_head_groups += groups.len() as u64);
     let mut family = CheckedGraphFamilyResources::new();
@@ -2555,7 +2626,7 @@ pub(crate) fn verify_head_family_certificates(
 ) -> Result<(), GraphError> {
     let (_, layouts) = certify_head_family::<NativeGraphLayout>(backend, load, geometry, head, binding, classes)?;
     let checked = CheckedHeadEntries::new(binding, backend, load)?;
-    let split = HeadSplit::of(load, geometry, head, binding.feed_forward, checked.bank.as_ref())?;
+    let split = HeadSplit::of(load, geometry, head, binding, checked.bank.as_ref())?;
     for &class in classes {
         let (form, numbers) = split.class(class)?;
         let exact = head_graph_draft(
@@ -2626,7 +2697,7 @@ impl PreparedHeadGraphs {
             .map(|(slot, bank)| CheckedBankEntries::new(slot, bank, target_device.backend()))
             .transpose()
             .map_err(invalid)?;
-        let split = HeadSplit::of(load, geometry, head, binding.feed_forward, checked_bank.as_ref())
+        let split = HeadSplit::of(load, geometry, head, binding, checked_bank.as_ref())
             .map_err(|error| invalid(error.to_string()))?;
         let mut prepared = BTreeMap::new();
         for class in classes {
@@ -3849,7 +3920,7 @@ mod composition_tests {
             &load,
             &definition.decoder,
             head_block,
-            binding.feed_forward,
+            binding,
             checked.bank.as_ref(),
         )
         .unwrap();
@@ -4140,7 +4211,7 @@ mod composition_tests {
                 &load,
                 &definition.decoder,
                 head_block,
-                binding.feed_forward,
+                binding,
                 checked.bank.as_ref(),
             )
             .unwrap();
@@ -4249,7 +4320,7 @@ mod composition_tests {
             &load,
             &definition.decoder,
             head_block,
-            binding.feed_forward,
+            binding,
             checked.bank.as_ref(),
         )
         .unwrap();
@@ -4275,5 +4346,107 @@ mod composition_tests {
             &chained_classes,
         )
         .unwrap_or_else(|error| panic!("chained slot-tiling certificate failed: {error}"));
+    }
+
+    /// `HeadBinding` is the sole authority for a causal head's shortlist:
+    /// 1. When `unpadded_vocabulary < MIN_VOCABULARY <= vocabulary` (padded
+    ///    vocabulary crosses the shortlist threshold while active vocabulary
+    ///    does not), `HeadBinding.shortlist` and `HeadSplit.shortlist` agree on
+    ///    `None`.
+    /// 2. When `active_vocabulary() >= MIN_VOCABULARY` with an `el6` target
+    ///    output, only head block 0 activates `InPlaceElastic`, `HeadSplit`
+    ///    inherits it identically, and subsequent head blocks keep `None`.
+    #[test]
+    fn in_place_elastic_shortlist_agrees_between_head_binding_and_head_split() {
+        use magnitude_artifacts::gguf::Encoding;
+
+        let hidden = 256u64;
+        let padded_vocab = crate::shortlist::MIN_VOCABULARY;
+        let unpadded_vocab = padded_vocab / 2;
+
+        let build = |unpadded: Option<u64>, extra_head_block: bool| {
+            let mut definition = crate::planning::fixtures::with_mtp_head(
+                crate::planning::fixtures::fixture_definition_of(hidden),
+            );
+            definition.decoder.vocabulary = padded_vocab;
+            definition.decoder.entry.embedding.shape = vec![padded_vocab, hidden];
+            definition.decoder.exit.output.shape = vec![padded_vocab, hidden];
+            definition.decoder.exit.unpadded_vocabulary = unpadded;
+            if extra_head_block {
+                let head = definition.head.as_mut().unwrap();
+                let second = head.blocks[0].clone();
+                head.blocks.push(second);
+            }
+
+            let mut manifest = crate::planning::fixtures::fixture_manifest(&definition);
+            let mut offset = 0u64;
+            for tensor in &mut manifest.target.tensors {
+                if tensor.name == definition.decoder.exit.output.name {
+                    let elems: u64 = tensor.shape.iter().product();
+                    tensor.encoding = Encoding::Elastic6;
+                    tensor.nbytes = (elems / 256) * 197;
+                }
+                tensor.offset = offset;
+                offset += tensor.nbytes;
+            }
+            let backend = BackendName::Cpu;
+            let layout = crate::resident_layout(crate::ExecutionPath::Native, backend);
+            let method = crate::PlannedMethod::Mtp {
+                greedy_proposals: 2,
+                sampled_proposals: 2,
+                widths: crate::DraftWidths::Adaptive,
+            };
+            let load = ModelLoadPlan::derive(
+                &manifest,
+                &definition,
+                crate::ComponentSelection { head: true, vision: false },
+                layout,
+                method,
+                crate::planning::fixtures::LIMITS,
+            )
+            .unwrap();
+            let plan = load
+                .program_plan(&definition, magnitude_state::KvCodec::Dense)
+                .unwrap();
+            let head = definition.head.clone().unwrap();
+            let head_block = CausalHeadBlock::of(&head, &head.blocks[0]).unwrap();
+            let head_plan = plan.head().unwrap();
+            let binding0 = head_plan.blocks()[0];
+            let checked = CheckedHeadEntries::new(binding0, backend, &load).unwrap();
+            let split = HeadSplit::of(
+                &load,
+                &definition.decoder,
+                head_block,
+                binding0,
+                checked.bank.as_ref(),
+            )
+            .unwrap();
+            (
+                head_plan.blocks().iter().map(|b| b.shortlist).collect::<Vec<_>>(),
+                split.shortlist,
+            )
+        };
+
+        // Case 1: unpadded (2048) < MIN_VOCABULARY (4096) <= padded (4096).
+        let (bindings_unpadded, split_unpadded) = build(Some(unpadded_vocab), false);
+        assert_eq!(bindings_unpadded, vec![None]);
+        assert_eq!(split_unpadded, None);
+
+        // Case 2: active vocabulary == 4096 with 2 causal head blocks.
+        let (bindings_full, split_full) = build(None, true);
+        assert_eq!(bindings_full.len(), 2);
+        assert!(
+            matches!(bindings_full[0], Some(crate::DraftShortlist::InPlaceElastic(_))),
+            "head block 0 must activate InPlaceElastic, got {:?}",
+            bindings_full[0]
+        );
+        assert_eq!(
+            split_full, bindings_full[0],
+            "HeadSplit must inherit HeadBinding.shortlist identically"
+        );
+        assert_eq!(
+            bindings_full[1], None,
+            "head blocks after index 0 must not attach an in-place shortlist"
+        );
     }
 }

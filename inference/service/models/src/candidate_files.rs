@@ -476,8 +476,9 @@ pub fn partition_ggufs(files: &[CandidateGguf]) -> PartitionedGgufs {
 ///   models.
 /// - For each incomplete stem-matched set, every missing slot `k` (`1..=total`) is matched against
 ///   the unique unstemmed later shard in the set's directory, else nearest ancestor directory,
-///   else descendant directories, whose header declares `split.no == k - 1`, `split.count == total`,
-///   and matching `split.tensors.count` when both declare it.
+///   else descendant directories, else sibling subtrees under its immediate parent directory
+///   (depth 1 up, strictly authenticated by matching `split.tensors.count`), whose header declares
+///   `split.no == k - 1`, `split.count == total`, and matching `split.tensors.count`.
 /// - Incomplete or ambiguous sets are dropped rather than guessed.
 #[must_use]
 pub fn resolve_split_groups(
@@ -625,7 +626,59 @@ fn match_stray_shard<'a>(
         })
         .map(|(file, _)| file)
         .collect::<Vec<_>>();
-    (descendants.len() == 1).then(|| descendants[0])
+    if !descendants.is_empty() {
+        return (descendants.len() == 1).then(|| descendants[0]);
+    }
+    // Tier (4): sibling subtrees under immediate parent `parent.parent()` ONLY (depth 1 up),
+    // strictly authenticated by matching `split.tensors.count` on both sides so unrelated models
+    // in neighboring directories can never cross-match.
+    let expected = expected_tensors?;
+    let sibling_root = parent.parent()?;
+    if sibling_root.is_absolute() && sibling_root.parent().is_none() {
+        return None;
+    }
+    let siblings = stray
+        .iter()
+        .filter(|(file, meta)| {
+            meta.tensors_count == Some(expected)
+                && matches_split_slot(meta, slot, total, Some(expected))
+                && file.path.parent().is_some_and(|dir| {
+                    dir != parent
+                        && dir != sibling_root
+                        && !dir.starts_with(parent)
+                        && dir.starts_with(sibling_root)
+                })
+        })
+        .map(|(file, _)| file)
+        .collect::<Vec<_>>();
+    (siblings.len() == 1).then(|| siblings[0])
+}
+
+/// Resolve complete local GGUF groups from `files`, reading GGUF split headers on disk (resolving
+/// relative candidate paths against `base`) so incomplete split sets complete from shared later
+/// shards and unstemmed later shards (`split.no > 0`) are never listed as standalone models.
+#[must_use]
+pub fn resolve_local_split_groups(base: &Path, files: &[CandidateGguf]) -> Vec<GgufGroup> {
+    let partitioned = partition_ggufs(files);
+    if partitioned.incomplete_splits.is_empty() && partitioned.unstemmed.is_empty() {
+        return resolve_split_groups(partitioned, &BTreeMap::new());
+    }
+    let mut split_headers = BTreeMap::new();
+    for file in &partitioned.unstemmed {
+        let split = local_directory(&base.join(&file.path))
+            .ok()
+            .and_then(|directory| SplitMetadata::of(&directory));
+        split_headers.insert(file.path.clone(), split);
+    }
+    for incomplete in &partitioned.incomplete_splits {
+        if let Some(probe) = incomplete.probe_shard() {
+            let split = local_directory(&base.join(&probe.path))
+                .ok()
+                .and_then(|directory| SplitMetadata::of(&directory));
+            split_headers.insert(probe.path.clone(), split);
+        }
+    }
+    resolve_split_groups(partitioned, &split_headers)
 }
 
 /// Group GGUFs into complete files by filename stem alone (used only where headers have not been
@@ -681,12 +734,12 @@ pub fn split_set(path: &str) -> Vec<String> {
         .collect()
 }
 
-/// The bit width a quantization label names: 4 for `UD-Q4_K_XL` or `IQ4_XS`, 16 for `BF16`.
+/// The bit width a quantization label names: 4 for `UD-Q4_K_XL`, `IQ4_XS` or `EQ4`, 16 for `BF16`.
 fn label_bits(label: &str) -> Option<u32> {
     let label = label.to_ascii_uppercase();
     let label = label.strip_prefix("UD-").unwrap_or(&label);
     let digits = |rest: &str| rest.chars().take_while(char::is_ascii_digit).collect::<String>().parse().ok();
-    ["IQ", "TQ", "Q"]
+    ["IQ", "TQ", "EQ", "Q"]
         .iter()
         .find_map(|prefix| label.strip_prefix(prefix).and_then(digits))
         .or_else(|| ["BF", "FP", "F", "MXFP", "NVFP"].iter().find_map(|prefix| label.strip_prefix(prefix).and_then(digits)))
@@ -762,17 +815,49 @@ fn is_quantization_token(token: &str) -> bool {
     let rest = token
         .strip_prefix("IQ")
         .or_else(|| token.strip_prefix("TQ"))
+        .or_else(|| token.strip_prefix("EQ"))
         .or_else(|| token.strip_prefix('Q'));
     let Some(rest) = rest else {
         return false;
     };
-    // One digit of bits: `Q4_0`, `IQ2_XXS`; `q40` is no quantization name.
+    // One digit of bits: `Q4_0`, `IQ2_XXS`, `EQ4`; `q40` is no quantization name.
     let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
     digits == 1
         && rest[digits..]
             .split('_')
             .all(|part| part.bytes().all(|byte| byte.is_ascii_alphanumeric()))
         && (rest.len() == digits || rest.as_bytes()[digits] == b'_')
+}
+
+/// Whether `name` is a standalone quantization directory name (such as `EQ4`, `Q4_K_M`,
+/// `UD-IQ3_XXS`, `BF16`, or `MXFP4_MOE`) used by Hugging Face GGUF repositories to organize
+/// per-quantization shards below a shared repository root.
+#[must_use]
+pub fn is_quantization_dir_name(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    let token = upper.strip_prefix("UD-").unwrap_or(&upper);
+    is_quantization_token(token)
+}
+
+/// When a local model's primary file lives in a quantization subdirectory (such as `EQ4/` or
+/// `UD-IQ3_XXS/`) or its split shards already span its immediate parent directory (such as
+/// `EQ4/shard1` + `ngram/shard2`), returns that immediate parent directory (`parent.parent()`),
+/// never climbing higher or returning a filesystem root.
+#[must_use]
+pub fn folder_model_repo_root<'a>(primary: &'a Path, shards: &[PathBuf]) -> Option<&'a Path> {
+    let parent = primary.parent()?;
+    let repo_dir = parent.parent()?;
+    if repo_dir.is_absolute() && repo_dir.parent().is_none() {
+        return None;
+    }
+    let in_quant_dir = parent
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(is_quantization_dir_name);
+    let spans_repo_dir = shards
+        .iter()
+        .any(|shard| shard.parent() != Some(parent) && shard.starts_with(repo_dir));
+    (in_quant_dir || spans_repo_dir).then_some(repo_dir)
 }
 
 /// A display name from a repository or folder name: separators become spaces and a trailing
@@ -1501,6 +1586,70 @@ mod tests {
         );
     }
 
+    #[test]
+    fn elastic_filenames_extract_version_labels_bit_widths_and_strip_from_display_names() {
+        for (label, bits) in [
+            ("EQ1", 1),
+            ("EQ2", 2),
+            ("EQ3", 3),
+            ("EQ4", 4),
+            ("EQ6", 6),
+            ("EQ8", 8),
+            ("UD-EQ4", 4),
+            ("EQ2_RHT256", 2),
+        ] {
+            assert_eq!(label_bits(label), Some(bits), "{label}");
+        }
+        assert!(is_quantization_token("EQ4"));
+        assert!(is_quantization_token("EQ2_RHT256"));
+        assert!(!is_quantization_token("EQ40"));
+        assert!(!is_quantization_token("RHT256"));
+        assert!(!is_quantization_token("REQ4"));
+
+        assert_eq!(
+            version_label(Path::new("Qwen3-8B-EQ4.gguf"), Some("EQ4")),
+            "EQ4"
+        );
+        assert_eq!(
+            version_label(Path::new("Qwen3-8B-EQ4.gguf"), None),
+            "EQ4"
+        );
+        assert_eq!(
+            version_label(Path::new("Model-EQ2_RHT256.gguf"), Some("EQ2")),
+            "EQ2_RHT256"
+        );
+        assert_eq!(
+            version_label(Path::new("Qwen4-35B-A3B-EQ6.gguf"), Some("EQ6")),
+            "EQ6"
+        );
+        assert_eq!(
+            version_label(Path::new("Qwen4-35B-A3B-UD-EQ4.gguf"), Some("EQ4")),
+            "UD-EQ4"
+        );
+        assert_eq!(
+            version_label(Path::new("renamed-EQ4.gguf"), Some("EQ8")),
+            "EQ8",
+            "mismatched filename bit width yields to header quantization"
+        );
+
+        assert_eq!(
+            model_presentation(Path::new("Qwen3-8B-EQ4.gguf"), None, None, &[], Some("EQ4")),
+            ("Qwen3 8B".to_owned(), Some("EQ4".to_owned()))
+        );
+        assert_eq!(
+            model_presentation(Path::new("Model-EQ2_RHT256.gguf"), None, None, &[], Some("EQ2")),
+            ("Model".to_owned(), Some("EQ2_RHT256".to_owned()))
+        );
+        assert_eq!(
+            model_presentation(Path::new("Qwen4-35B-A3B-EQ6.gguf"), None, None, &[], Some("EQ6")),
+            ("Qwen4 35B A3B".to_owned(), Some("EQ6".to_owned()))
+        );
+        assert_eq!(
+            model_presentation(Path::new("Qwen4-35B-A3B-UD-EQ4.gguf"), None, None, &[], Some("EQ4")),
+            ("Qwen4 35B A3B".to_owned(), Some("UD-EQ4".to_owned()))
+        );
+    }
+
     /// QA (windows, round 4): `LFM2.5-230M-Q8_0.gguf` from LiquidAI/LFM2.5-230M-GGUF names a
     /// source commit as its `general.name`, and was shown as that hash. A digest is no name, so the
     /// file names the model.
@@ -1740,6 +1889,125 @@ mod tests {
             complete_split_with_declared(incomplete, &[ngram_q8, ngram_bf16], &[], &headers)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn header_resolver_matches_sibling_subtree_shared_shard_and_rejects_unauthenticated_or_distant() {
+        let eq1 = gguf("EQ1/Qwen4-35B-A3B-EQ1-00001-of-00002.gguf", 7);
+        let eq2 = gguf("EQ2/Qwen4-35B-A3B-EQ2-00001-of-00002.gguf", 9);
+        let eq3 = gguf("EQ3/Qwen4-35B-A3B-EQ3-00001-of-00002.gguf", 11);
+        let eq4 = gguf("EQ4/Qwen4-35B-A3B-EQ4-00001-of-00002.gguf", 13);
+        let ngram = gguf("ngram/Qwen4-35B-A3B-ngram-IQ4_NL.gguf", 12);
+        let mmproj = gguf("mmproj-BF16.gguf", 1);
+
+        let shard0 = SplitMetadata {
+            index: 0,
+            count: 2,
+            tensors_count: Some(1962),
+        };
+        let shard1 = SplitMetadata {
+            index: 1,
+            count: 2,
+            tensors_count: Some(1962),
+        };
+
+        // 1. All EQ1..EQ4 variants match the unique sibling ngram shard under the same parent.
+        let files = vec![
+            eq1.clone(),
+            eq2.clone(),
+            eq3.clone(),
+            eq4.clone(),
+            ngram.clone(),
+            mmproj.clone(),
+        ];
+        let mut headers = BTreeMap::new();
+        for primary in [&eq1, &eq2, &eq3, &eq4] {
+            headers.insert(primary.path.clone(), Some(shard0));
+        }
+        headers.insert(ngram.path.clone(), Some(shard1));
+        headers.insert(mmproj.path.clone(), None);
+
+        let resolved = resolve_split_groups(partition_ggufs(&files), &headers);
+        assert_eq!(resolved.len(), 5); // 4 completed 2-shard models + 1 mmproj (ngram NOT standalone)
+        for primary in [&eq1, &eq2, &eq3, &eq4] {
+            let group = resolved
+                .iter()
+                .find(|group| group.primary().path == primary.path)
+                .expect("sibling ngram shard completes variant");
+            assert_eq!(group.files.len(), 2);
+            assert_eq!(group.files[1].path, ngram.path);
+        }
+        assert!(resolved.iter().all(|group| group.primary().path != ngram.path));
+
+        // 2. Negative control: mismatched split.tensors.count MUST NOT match.
+        let mut mismatched_headers = headers.clone();
+        mismatched_headers.insert(
+            ngram.path.clone(),
+            Some(SplitMetadata {
+                index: 1,
+                count: 2,
+                tensors_count: Some(912),
+            }),
+        );
+        let mismatched = resolve_split_groups(partition_ggufs(&files), &mismatched_headers);
+        assert_eq!(mismatched.len(), 1);
+        assert_eq!(mismatched[0].primary().path, mmproj.path);
+
+        // 3. Negative control: missing split.tensors.count on primary OR sibling MUST NOT match.
+        let mut untagged_primary_headers = headers.clone();
+        untagged_primary_headers.insert(
+            eq1.path.clone(),
+            Some(SplitMetadata {
+                index: 0,
+                count: 2,
+                tensors_count: None,
+            }),
+        );
+        let untagged_primary =
+            resolve_split_groups(partition_ggufs(&[eq1.clone(), ngram.clone()]), &untagged_primary_headers);
+        assert!(untagged_primary.is_empty());
+
+        let mut untagged_sibling_headers = headers.clone();
+        untagged_sibling_headers.insert(
+            ngram.path.clone(),
+            Some(SplitMetadata {
+                index: 1,
+                count: 2,
+                tensors_count: None,
+            }),
+        );
+        let untagged_sibling =
+            resolve_split_groups(partition_ggufs(&[eq1.clone(), ngram.clone()]), &untagged_sibling_headers);
+        assert!(untagged_sibling.is_empty());
+
+        // 4. Negative control: ambiguous 2 sibling shards claiming slot 2 MUST NOT match.
+        let ngram_bf16 = gguf("ngram/Qwen4-35B-A3B-ngram-BF16.gguf", 40);
+        let ambiguous_files = vec![eq1.clone(), ngram.clone(), ngram_bf16.clone()];
+        let mut ambiguous_headers = headers.clone();
+        ambiguous_headers.insert(ngram_bf16.path.clone(), Some(shard1));
+        let ambiguous = resolve_split_groups(partition_ggufs(&ambiguous_files), &ambiguous_headers);
+        assert!(ambiguous.is_empty());
+
+        // 5. Negative control: cousin directory 2 levels up (model-a/EQ4 vs model-b/ngram) MUST NOT match.
+        let model_a_eq4 = gguf("model-a/EQ4/Qwen4-35B-A3B-EQ4-00001-of-00002.gguf", 13);
+        let model_b_ngram = gguf("model-b/ngram/Qwen4-35B-A3B-ngram-IQ4_NL.gguf", 12);
+        let mut cousin_headers = BTreeMap::new();
+        cousin_headers.insert(model_a_eq4.path.clone(), Some(shard0));
+        cousin_headers.insert(model_b_ngram.path.clone(), Some(shard1));
+        let cousin =
+            resolve_split_groups(partition_ggufs(&[model_a_eq4, model_b_ngram]), &cousin_headers);
+        assert!(cousin.is_empty());
+
+        // 6. Precedence: ancestor/same-dir shard wins over sibling subtree shard.
+        let root_ngram = gguf("Qwen4-35B-A3B-ngram-Root.gguf", 12);
+        let mut prec_headers = headers.clone();
+        prec_headers.insert(root_ngram.path.clone(), Some(shard1));
+        let prec = resolve_split_groups(
+            partition_ggufs(&[eq1.clone(), root_ngram.clone(), ngram.clone()]),
+            &prec_headers,
+        );
+        assert_eq!(prec.len(), 1);
+        assert_eq!(prec[0].files[1].path, root_ngram.path);
     }
 
     #[test]

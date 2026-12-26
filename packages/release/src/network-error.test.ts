@@ -57,6 +57,23 @@ describe("classifyNetworkError", () => {
     })
   })
 
+  it.each([
+    ["ERR_CERT_AUTHORITY_INVALID", "tls"], ["ERR_CERT_DATE_INVALID", "tls"],
+    ["ERR_PROXY_AUTH_UNSUPPORTED", "proxy-auth"], ["ERR_UNEXPECTED_PROXY_AUTH", "proxy-auth"],
+    ["ERR_PROXY_CONNECTION_FAILED", "proxy"], ["ERR_TUNNEL_CONNECTION_FAILED", "proxy"], ["ERR_PROXY_CERTIFICATE_INVALID", "proxy"],
+    ["ERR_NAME_NOT_RESOLVED", "dns"], ["ERR_DNS_TIMED_OUT", "dns"],
+    ["ERR_INTERNET_DISCONNECTED", "network"], ["ERR_CONNECTION_RESET", "network"],
+  ])("classifies Electron's net::%s as %s", (code, category) => {
+    const classified = classifyNetworkError({ message: "Transport error", cause: new Error(`net::${code}`) })
+    expect(classified.category).toBe(category)
+    expect(classified.retryImmediately).toBe(category !== "tls" && category !== "proxy-auth")
+  })
+
+  it("leaves URL queries out of fallback error messages", () => {
+    expect(classifyNetworkError(new Error("Transport error (GET https://example.com/file?signature=abc&expires=1)")).detail)
+      .toBe("request failed (Transport error (GET https://example.com/file))")
+  })
+
   it("redacts embedded credentials in fallback error messages", () => {
     const error = new Error("failed connecting via http://alice:s3cr3t@proxy.corp:8080")
     const classified = classifyNetworkError(error)

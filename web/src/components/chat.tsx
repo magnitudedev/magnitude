@@ -6,12 +6,14 @@ import {
   InvalidSessionRequest,
   RequestedTurnSettings,
   ServingModelId,
+  type NoticeEntry,
   type PendingMessage,
   configPatch,
   type SessionConfig,
   type SessionConfigChange,
   type SessionId,
   type StoredFile,
+  type TranscriptEntry,
   type UserEntry,
   type UserPart,
   type WithdrawnMessage,
@@ -47,13 +49,32 @@ import { ModelPicker, type PickerModel } from "./chat/model-picker"
 import { SessionFolderPicker } from "./chat/session-folder-picker"
 import { chatModelsPending, useChatModels } from "./chat/served-models"
 import { ChatSkeleton, ChatTranscriptSkeleton } from "./chat/skeletons"
-import { Transcript } from "./chat/transcript"
+import { noticeText, Transcript } from "./chat/transcript"
 import { activeSessionCwd, closeAttachmentsOf, HOME, skillFile, syncBlankTabsRoot, useOpenInPanel, usePanel } from "./panel/state"
-import { useNavigate, useServerHomeDirectory, useServerPlatform } from "../session"
+import { useNavigate, useServerHomeDirectory, useServerPlatform, useSession } from "../session"
 import type { ServiceObservation } from "../service-view"
 
 /** A new conversation's opening message, shown while its watch opens so the user's message never flashes away. */
 const openingMessage = Atom.keepAlive(Atom.make<{ readonly sessionId: SessionId; readonly entry: UserEntry } | null>(null))
+
+/** Formats the desktop notification shown when an agent turn pauses at the configured tool-call cap. */
+export const toolLimitPauseNotification = (sessionTitle: string, entry: NoticeEntry) => {
+  const summary = noticeText(entry)
+  const title = sessionTitle.trim()
+  return {
+    title: "Agent paused",
+    body: title.length > 0 ? `${title}: ${summary}` : summary,
+  }
+}
+
+/** Returns any newly observed `tool_limit` notice entries not present in `seenTurnIds`. */
+export const newToolLimitNotices = (
+  seenTurnIds: ReadonlySet<string>,
+  entries: ReadonlyArray<TranscriptEntry>,
+): ReadonlyArray<NoticeEntry> =>
+  entries.filter((entry): entry is NoticeEntry =>
+    entry._tag === "notice" && entry.kind === "tool_limit" && !seenTurnIds.has(entry.turnId),
+  )
 
 export function ChatPage({ observation }: { observation?: ServiceObservation }) {
   const id = useAtomValue(selectedSession)
@@ -85,6 +106,7 @@ function ChatView({
   modelsSettled: { current: boolean }
 }) {
   const client = useAgentClient()
+  const session = useSession()
   const registry = useContext(RegistryContext)
   const navigate = useNavigate()
   const homeDirectory = useServerHomeDirectory()
@@ -130,6 +152,23 @@ function ChatView({
   const removed = (state?._tag === "removed")
     || (Result.isFailure(watched) && Option.exists(Cause.failureOption(watched.cause), (error) => error._tag === "SessionNotFound"))
   const running = view?.session.running ?? false
+  const seenToolLimits = useRef<Set<string> | null>(null)
+  useEffect(() => {
+    if (!view) return
+    if (seenToolLimits.current === null) {
+      seenToolLimits.current = new Set(
+        view.transcript.entries
+          .filter((entry): entry is NoticeEntry => entry._tag === "notice" && entry.kind === "tool_limit")
+          .map((entry) => entry.turnId),
+      )
+      return
+    }
+    const fresh = newToolLimitNotices(seenToolLimits.current, view.transcript.entries)
+    if (fresh.length === 0) return
+    for (const entry of fresh) seenToolLimits.current.add(entry.turnId)
+    const latest = fresh.at(-1)!
+    Effect.runFork(session.notifyDesktop(toolLimitPauseNotification(view.session.title, latest)))
+  }, [session, view])
 
   const { result: modelResult, local, models, preferred, resolveModelId, localFor, nameOf, contextFor } = useChatModels()
   const savedResult = useAtomValue(client.Session.ListModelDefaults({})).result

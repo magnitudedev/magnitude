@@ -10,6 +10,7 @@ import {
   LightningIcon,
   MagnifyingGlassIcon,
   StarIcon,
+  WarningCircleIcon,
   XIcon,
 } from "@phosphor-icons/react"
 import { huggingFaceRepositoryUrl } from "@magnitudedev/sdk"
@@ -53,6 +54,7 @@ import {
 } from "./sort-filter"
 import { OfferedModelsSkeleton, PicksLoading } from "./skeletons"
 import { ExpandingModel, type OfferedModel } from "./expanding-model"
+import { RANKING_MODELS_TITLE, type HardwareBenchmarkView } from "./benchmark"
 import type { Recommendation } from "./recommendations"
 import type { QuantView } from "./view"
 
@@ -78,9 +80,11 @@ export const familySearchQuery = (models: string): string => {
 export const runnableSummary = (families: readonly RunnableFamily[]) =>
   `Magnitude runs models built on ${families.filter(family => !family.comingSoon).map(family => family.models).join(", ")}, including their finetunes.`
 
-/** The quant displayed on a collapsed Explore card: its recommended quant, else the first available quant. */
+/** The quant displayed on a collapsed Explore card: its recommended quant, else the first fitting quant, else the first quant. */
 export const recommendedQuantOf = (model: OfferedModel): QuantView | undefined =>
-  model.quants.find(quant => quant.key === model.recommended) ?? model.quants[0]
+  model.quants.find(quant => quant.key === model.recommended)
+  ?? model.quants.find(quant => quant.fits || quant.tightFitContext != null)
+  ?? model.quants[0]
 
 /** Comparable fit, estimated speed, and size metrics for an offered Explore model. */
 export const offeredModelMetrics = (model: OfferedModel): ModelMetrics | null => {
@@ -370,7 +374,14 @@ export type PopularHuggingFaceState =
     }
 
 export type ExploreResults =
-  | { readonly _tag: "Idle"; readonly picks?: readonly Recommendation[]; readonly loadingPicks?: boolean; readonly popular?: PopularHuggingFaceState }
+  | {
+      readonly _tag: "Idle"
+      readonly picks?: readonly Recommendation[]
+      readonly loadingPicks?: boolean
+      readonly benchmark?: HardwareBenchmarkView | null
+      readonly roomNote?: string | null
+      readonly popular?: PopularHuggingFaceState
+    }
   | { readonly _tag: "Searching"; readonly picks?: readonly Recommendation[] }
   | {
       readonly _tag: "Results"
@@ -627,6 +638,7 @@ function PickLabMark({ lab, downloaded }: { lab: ModelLab | undefined; downloade
 /** 3-card Magnitude Picks grid with rank badges, prominent quant, dedicated speed/drafter band, aligned interactive placement bar, and in-place expansion. */
 function MagnitudePicksSection({
   picks,
+  roomNote,
   owned,
   expandedKey,
   onTogglePick,
@@ -642,6 +654,7 @@ function MagnitudePicksSection({
   notices,
 }: {
   picks: readonly Recommendation[]
+  roomNote?: string | null | undefined
   owned: ReadonlySet<string>
   expandedKey: string | null
   onTogglePick: (key: string) => void
@@ -656,7 +669,7 @@ function MagnitudePicksSection({
   contexts?: ((model: OfferedModel, quant: QuantView) => ReactNode) | undefined
   notices?: ((model: OfferedModel, quant: QuantView) => ReactNode) | undefined
 }) {
-  if (picks.length === 0) return null
+  if (picks.length === 0 && !roomNote) return null
   const activePick = expandedKey ? picks.find(entry => entry.model.key === expandedKey)?.model ?? null : null
   const gridCols = picks.length === 1 ? "grid-cols-1" : picks.length === 2 ? "grid-cols-1 md:grid-cols-2" : "grid-cols-1 md:grid-cols-3"
 
@@ -671,7 +684,7 @@ function MagnitudePicksSection({
 
       <div className={cn("grid gap-3", gridCols)}>
         {picks.map(({ model }, index) => {
-          const best = model.quants.find(quant => quant.key === model.recommended) ?? model.quants[0]
+          const best = recommendedQuantOf(model)
           if (!best) return null
           const isExpanded = expandedKey === model.key
           const bits = bitWidthLabel(best.bits)
@@ -750,6 +763,12 @@ function MagnitudePicksSection({
           contexts={contexts}
           notices={notices}
         />
+      )}
+      {roomNote && (
+        <p className="mt-2.5 flex items-center gap-2 px-1 text-xs text-slate-500 dark:text-slate-400">
+          <InfoIcon aria-hidden="true" className="size-3.5 shrink-0" />
+          {roomNote}
+        </p>
       )}
     </section>
   )
@@ -878,6 +897,59 @@ const POPULAR_TABS: readonly { readonly id: PopularHuggingFaceTab; readonly labe
   { id: "uncensored", label: "Uncensored" },
   { id: "finetunes", label: "Finetunes" },
 ]
+
+/** Hardware benchmark & model-ranking progress centered inside the dimmed Magnitude Picks skeleton grid (zero layout shift). */
+function ExploreBenchmarkOverlay({ benchmark }: { benchmark: HardwareBenchmarkView }) {
+  const showDeterminate = benchmark.fraction !== null && benchmark.fraction > 0
+  const width = showDeterminate ? `${Math.max(0.04, benchmark.fraction!) * 100}%` : null
+  const icon = benchmark.failed
+    ? <WarningCircleIcon aria-hidden="true" className="size-4 shrink-0 text-orange-600 dark:text-orange-400" />
+    : <CircleNotchIcon aria-hidden="true" className="size-4 shrink-0 text-blue-600 motion-safe:animate-spin dark:text-blue-400" />
+
+  return (
+    <div
+      role="status"
+      aria-live="polite"
+      className="pointer-events-none absolute inset-0 flex items-center justify-center p-4"
+    >
+      <div
+        className={cn(
+          "w-full max-w-sm rounded-xl border bg-white/95 px-4 py-3.5 shadow-sm backdrop-blur-xs dark:bg-slate-850/95",
+          benchmark.failed
+            ? "border-orange-300/80 dark:border-orange-500/40"
+            : "border-slate-200 dark:border-slate-700",
+        )}
+      >
+        <div className="flex items-center justify-between gap-3 text-[13px]">
+          <span className="flex min-w-0 items-center gap-2 font-medium text-slate-900 dark:text-slate-100">
+            {icon}
+            <span className="truncate">{benchmark.title}</span>
+          </span>
+          {showDeterminate && benchmark.percent !== null && (
+            <span className="shrink-0 text-xs tabular-nums text-slate-500 dark:text-slate-400">{benchmark.percent}%</span>
+          )}
+        </div>
+        <p className="mt-1 truncate pl-6 text-xs text-slate-500 dark:text-slate-400">{benchmark.subtitle}</p>
+        {width !== null ? (
+          <div aria-hidden="true" className="mt-2.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-200/80 dark:bg-slate-750/90">
+            <div className="h-full rounded-full bg-blue-600 transition-[width] duration-300 dark:bg-blue-400" style={{ width }} />
+          </div>
+        ) : !benchmark.failed ? (
+          <div aria-hidden="true" className="mt-2.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-200/80 dark:bg-slate-750/90">
+            <div className="h-full w-1/3 rounded-full bg-blue-600/70 motion-safe:animate-pulse dark:bg-blue-400/70" />
+          </div>
+        ) : null}
+      </div>
+    </div>
+  )
+}
+
+const popularWaitingLabel = (benchmark: HardwareBenchmarkView | null | undefined): string => {
+  if (!benchmark || benchmark.failed) return "Loading…"
+  if (benchmark.title === RANKING_MODELS_TITLE) return "Waiting for picks…"
+  if (benchmark.percent === null) return "Waiting for hardware check…"
+  return "Waiting for hardware benchmark…"
+}
 
 /** Explore tab of the unified Models hub: Search + Supported families dropdown, 2-section Idle (Magnitude Picks + Popular on HF), or live search results. */
 export function ExploreView({
@@ -1069,6 +1141,8 @@ export function ExploreView({
     )
   }
 
+  const idleBenchmark = results._tag === "Idle" ? (results.benchmark ?? null) : null
+
   const renderPopularSection = (popular: PopularHuggingFaceState | undefined) => {
     if (!popular) {
       return <ExploreIdle withPicks={picks.length > 0} />
@@ -1082,7 +1156,7 @@ export function ExploreView({
     const popularBusy = popular._tag === "Ready" && (popular.more?._tag === "Loading" || popular.more?._tag === "Checking")
     const popularBackfilling = popular._tag === "Ready" && (popularBusy || willAutoBackfill(visiblePopular.length, popular.more))
     const inlineStatusLabel = popular._tag === "Loading"
-      ? "Loading…"
+      ? popularWaitingLabel(idleBenchmark)
       : popular._tag === "Ready" && readyRows.length === 0 && popular.checking
         ? "Checking…"
         : null
@@ -1207,7 +1281,7 @@ export function ExploreView({
             No runnable models found in this category right now. Try searching Hugging Face above.
           </p>
         )}
-      </section>
+    </section>
     )
   }
 
@@ -1216,11 +1290,12 @@ export function ExploreView({
       <>
         {results.loadingPicks ? (
           <div className="mb-7">
-            <PicksLoading />
+            <PicksLoading overlay={idleBenchmark ? <ExploreBenchmarkOverlay benchmark={idleBenchmark} /> : undefined} />
           </div>
         ) : (
           <MagnitudePicksSection
             picks={picks}
+            roomNote={results.roomNote}
             owned={owned}
             expandedKey={expandedPick}
             onTogglePick={togglePick}

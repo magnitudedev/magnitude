@@ -6,7 +6,7 @@
 //! the fused cases' synthetic tables. The shared expert and latent
 //! projections are the dense cases over their own weight kinds.
 
-use super::cases::scale_extent;
+use super::cases::{down_epilogue_scale, down_route_scale_extent};
 use super::routed::{
     BankOperands, ExpansionScales, GroupedTables, MERGED_PASS_FROM, ResidentGateUp, RoutedShape,
     bank_sources, bank_statics, decode_points, group, grouped_pass_points, grouped_points,
@@ -93,7 +93,7 @@ impl EntryTuning for RoutedSelectTuning {
     fn statics(&self, inputs: &ModelInputs<'_>) -> Result<Vec<(&'static str, u64)>, String> {
         let shape = self.binding.shape;
         let [_, statics @ ..] = shape.select_dimensions(0);
-        let down = scale_extent(inputs, &self.scopes, WeightKind::ExpertDown)?;
+        let down = down_route_scale_extent(inputs, &self.scopes)?;
         Ok([
             statics.as_slice(),
             &[
@@ -176,7 +176,7 @@ impl EntryTuning for RoutedSelectTuning {
                     expert_scale: if shape.expert_scale {
                         inputs.weight(scope, WeightKind::ExpertScale)?
                     } else {
-                        inputs.unit_scale(inputs.scale_extent(scope, WeightKind::ExpertDown)?)?
+                        inputs.unit_scale(inputs.down_route_scale_extent(scope)?)?
                     },
                     routes: inputs.state(routes, 0..rows)?,
                     weights: inputs.state(weights, 0..rows)?,
@@ -371,6 +371,7 @@ pub(crate) struct RoutedExpandDecodeCase {
     activation: i32,
     /// The gated experts' clamp as `routed_gate_up`'s host port `[0, LB]`.
     glu_limit: Tensor,
+    rht: Tensor,
 }
 
 
@@ -409,6 +410,7 @@ impl RoutedExpandDecodeTuning {
                     scales: ExpansionScales::at(inputs, scope, shape.experts_expansion.gated)?,
                     activation: shape.experts_expansion.activation,
                     glu_limit: inputs.i32s(&[0, crate::operators::glu_limit_word(shape.experts_expansion.limit)], &[])?,
+                    rht: inputs.i32s(&[0, 0], &[])?,
                 })
             })
             .collect()
@@ -463,7 +465,11 @@ impl EntryTuning for RoutedGateUpTuning {
 
     fn statics(&self, inputs: &ModelInputs<'_>) -> Result<Vec<(&'static str, u64)>, String> {
         let limit = crate::operators::glu_limit_word(self.0.binding.shape.experts_expansion.limit);
-        Ok([self.0.statics(inputs)?, vec![("LB", limit)]].concat())
+        Ok([
+            self.0.statics(inputs)?,
+            vec![("LB", limit), ("RHT", 0)],
+        ]
+        .concat())
     }
 
     fn routed_work(&self) -> Option<RoutedWork> {
@@ -509,6 +515,7 @@ impl EntryTuning for RoutedGateUpTuning {
             gate_scale: &case.scales.gate,
             up_scale: &case.scales.up,
             glu_limit: &case.glu_limit,
+            rht: &case.rht,
         }
     }
 
@@ -732,6 +739,7 @@ pub(crate) struct RoutedDownCase {
     weights: Tensor,
     expert_down: Tensor,
     tier_down: Tensor,
+    down_scale: Tensor,
     policy: Tensor,
 }
 
@@ -754,10 +762,13 @@ impl EntryTuning for RoutedDownTuning {
         )
     }
 
-    fn statics(&self, _: &ModelInputs<'_>) -> Result<Vec<(&'static str, u64)>, String> {
+    fn statics(&self, inputs: &ModelInputs<'_>) -> Result<Vec<(&'static str, u64)>, String> {
         let [_, mut statics @ ..] = self.binding.shape.expert_dimensions(0);
         statics[1] = ("E", self.experts);
-        Ok(statics.to_vec())
+        let (ds, dr) = down_epilogue_scale(inputs, &self.scopes)?;
+        let mut out = statics.to_vec();
+        out.extend([("DS", ds), ("DR", dr)]);
+        Ok(out)
     }
 
     fn routed_work(&self) -> Option<RoutedWork> {
@@ -816,6 +827,10 @@ impl EntryTuning for RoutedDownTuning {
                         seed + 3,
                     )?,
                     tier_down: no_tier(&expert_down)?,
+                    down_scale: {
+                        let (ds, dr) = inputs.down_epilogue_scale(scope)?;
+                        inputs.unit_scale_2d(ds, dr)?
+                    },
                     expert_down,
                     policy: inputs.i32s(
                         &[magnitude_kernels::constants::POLICY_WORDS],
@@ -835,6 +850,7 @@ impl EntryTuning for RoutedDownTuning {
             weights: &case.weights,
             expert_down: &case.expert_down,
             tier_down: &case.tier_down,
+            down_scale: &case.down_scale,
             policy: &case.policy,
         }
     }
@@ -943,6 +959,7 @@ impl EntryTuning for RoutedDownProjectTuning {
             sources: &case.down.sources,
             expert_down: &case.down.expert_down,
             tier_down: &case.down.tier_down,
+            down_scale: &case.down.down_scale,
             routing: &case.routing,
             step: &case.step,
             mode: 0,
@@ -1044,6 +1061,7 @@ impl RoutedExpertTilesTuning {
             &self.scopes,
             shape.experts_expansion.gated,
         )?);
+        statics.extend(ExpansionScales::down_statics(inputs, &self.scopes)?);
         Ok(statics)
     }
 
@@ -1088,7 +1106,11 @@ impl EntryTuning for RoutedGatedTilesTuning {
 
     fn statics(&self, inputs: &ModelInputs<'_>) -> Result<Vec<(&'static str, u64)>, String> {
         let limit = crate::operators::glu_limit_word(self.0.binding.shape.experts_expansion.limit);
-        Ok([self.0.statics(inputs)?, vec![("LB", limit)]].concat())
+        Ok([
+            self.0.statics(inputs)?,
+            vec![("LB", limit), ("RHT", u64::from(self.0.binding.shape.input_basis))],
+        ]
+        .concat())
     }
 
     fn routed_work(&self) -> Option<RoutedWork> {
@@ -1142,8 +1164,12 @@ impl EntryTuning for RoutedGatedTilesTuning {
             activation: case.activation,
             gate_scale: &case.scales.gate,
             up_scale: &case.scales.up,
+            down_scale: &case.scales.down,
             glu_limit: &case.glu_limit,
             chunk_div: &case.chunk_div,
+            rht: &case.rht,
+            rht_seed: case.rht_seed,
+            rht_layer: case.rht_layer,
         }
     }
 
@@ -1222,6 +1248,7 @@ impl EntryTuning for RoutedUpTilesTuning {
             records_up: &case.expert_up,
             records_down: &case.expert_down,
             up_scale: &case.scales.up,
+            down_scale: &case.scales.down,
             activation: case.activation,
             chunk_div: &case.chunk_div,
             rht: &case.rht,

@@ -1082,6 +1082,7 @@ pub(super) fn shape_key(
 pub(super) fn binding(
     attention: &Attention,
     output: &OutputForm,
+    plain_input: bool,
     hidden: u64,
     context: u64,
     lookup: impl Fn(WeightKind) -> Result<Element, PlanError>,
@@ -1089,6 +1090,7 @@ pub(super) fn binding(
     activation: Element,
     history: KvCodec,
     site: Option<DecoderSite<'_>>,
+    input_basis: Option<magnitude_family_contracts::InputBasis>,
 ) -> Result<AttentionBinding, PlanError> {
     let shape = shape(hidden, attention, site)?;
     // Every projection binds its second-level scale at its accumulator-scale
@@ -1126,6 +1128,7 @@ pub(super) fn binding(
                 ))
             })
             .transpose()?;
+        let query = scalable(WeightKind::IndexerQuery)?;
         Ok::<_, PlanError>(IndexerBinding {
             input: indexer.query.input,
             pre_norm,
@@ -1133,7 +1136,8 @@ pub(super) fn binding(
             width: indexer.width,
             top: indexer.top,
             query_norm: u64::from(matches!(indexer.query.norm, HeadNorm::Rms(_))),
-            query: projection(WeightKind::IndexerQuery)?,
+            query: query.element,
+            query_scaled: query.scale != 0,
             head_weights: match indexer.head_weights {
                 HeadWeights::Uniform => None,
                 HeadWeights::Projected(_) => Some(projection(WeightKind::IndexerHeadWeights)?),
@@ -1175,10 +1179,12 @@ pub(super) fn binding(
                 Pool::SoftmaxGated { .. } => Some(projection(WeightKind::IndexerKeyGate)?),
                 Pool::Mean | Pool::Identity => None,
             };
+            let key_proj = scalable(WeightKind::IndexerKey)?;
             Ok::<_, PlanError>(SelectionBinding {
                 shape: read_shape(read, context),
                 keys: SelectionKeysBinding {
-                    projection: projection(WeightKind::IndexerKey)?,
+                    projection: key_proj.element,
+                    projection_scaled: key_proj.scale != 0,
                     gate,
                     place: matches!(read.keys.pool, Pool::SoftmaxGated { position: Some(_), .. }),
                     norm: lookup(WeightKind::IndexerKeyNorm)?,
@@ -1220,6 +1226,80 @@ pub(super) fn binding(
             })
         })
         .transpose()?;
+    let output_element = projection(WeightKind::AttentionOutput)?;
+    let query_seg = low_rank_query.map_or(query, |lr| lr.down);
+    let grouped = grouped_output(attention)
+        .map(|shape| {
+            Ok::<_, PlanError>(GroupedOutputBinding {
+                shape,
+                element: projection(WeightKind::AttentionOutputGrouped)?,
+            })
+        })
+        .transpose()?;
+    if input_basis.is_some() {
+        let unrotated_mla_or_indexer_trellis = (low_rank_query.is_some() && query.is_trellis())
+            || absorbed.is_some_and(|a| a.element.is_trellis())
+            || grouped.is_some_and(|g| g.element.is_trellis())
+            || selection.is_some_and(|sel| {
+                sel.indexer.head_weights.is_some_and(|e| e.is_trellis())
+                    || (!matches!(sel.indexer.input, IndexerInput::Hidden)
+                        && sel.indexer.query.is_trellis())
+            })
+            || match picked {
+                Some(PickedBinding::Own(p)) => {
+                    p.projection.is_trellis()
+                        || p.gate.is_some_and(|e| e.is_trellis())
+                        || p.key.is_trellis()
+                        || p.indexer.query.is_trellis()
+                        || p.indexer.head_weights.is_some_and(|e| e.is_trellis())
+                }
+                Some(PickedBinding::Reindex { indexer, .. }) => {
+                    indexer.query.is_trellis()
+                        || indexer.head_weights.is_some_and(|e| e.is_trellis())
+                }
+                Some(PickedBinding::Reused) | None => false,
+            };
+        if unrotated_mla_or_indexer_trellis {
+            return Err(PlanError::Unsupported(
+                "MLA low-rank, absorbed, grouped, or unrotated indexer/pooled trellis projection with input basis",
+            ));
+        }
+    }
+    let any_trellis = query_seg.is_trellis()
+        || gate.separate().is_some_and(|e| e.is_trellis())
+        || key_value.key().is_some_and(|e| e.is_trellis())
+        || key_value.value().is_some_and(|e| e.is_trellis())
+        || output_element.is_trellis()
+        || selection.is_some_and(|sel| {
+            sel.keys.projection.is_trellis()
+                || sel.keys.gate.is_some_and(|e| e.is_trellis())
+                || sel.indexer.query.is_trellis()
+        });
+    let input_basis = input_basis.filter(|_| any_trellis);
+    if input_basis.is_some() {
+        let any_main_trellis = query_seg.is_trellis()
+            || gate.separate().is_some_and(|e| e.is_trellis())
+            || key_value.key().is_some_and(|e| e.is_trellis())
+            || key_value.value().is_some_and(|e| e.is_trellis());
+        let all_main_trellis = query_seg.is_trellis()
+            && gate.separate().is_none_or(|e| e.is_trellis())
+            && key_value.key().is_none_or(|e| e.is_trellis())
+            && key_value.value().is_none_or(|e| e.is_trellis());
+        if any_main_trellis && !all_main_trellis {
+            return Err(PlanError::Unsupported(
+                "mixed trellis and non-trellis attention Q/G/K/V segments with input basis",
+            ));
+        }
+        if let Some(sel) = selection {
+            if let Some(key_gate) = sel.keys.gate {
+                if sel.keys.projection.is_trellis() != key_gate.is_trellis() {
+                    return Err(PlanError::Unsupported(
+                        "mixed trellis and non-trellis attention indexer key and pool gate with input basis",
+                    ));
+                }
+            }
+        }
+    }
     Ok(AttentionBinding {
         shape: AttentionShape {
             form: AttentionForm {
@@ -1241,20 +1321,15 @@ pub(super) fn binding(
         norm: lookup(WeightKind::InputNorm)?,
         query,
         low_rank_query,
-        output: projection(WeightKind::AttentionOutput)?,
+        output: output_element,
         activation,
         history,
         tail: tail(output, &lookup)?,
         selection,
-        grouped: grouped_output(attention)
-            .map(|shape| {
-                Ok::<_, PlanError>(GroupedOutputBinding {
-                    shape,
-                    element: projection(WeightKind::AttentionOutputGrouped)?,
-                })
-            })
-            .transpose()?,
+        grouped,
         picked,
+        plain_input,
+        input_basis,
     })
 }
 
@@ -1530,6 +1605,7 @@ pub(crate) mod tests {
                         unpadded_vocabulary: None,
                         softcap: None,
                     },
+                    input_basis: None,
                 },
                 head: None,
                 vision: None,

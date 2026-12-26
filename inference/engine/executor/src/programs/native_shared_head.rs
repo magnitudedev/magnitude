@@ -792,6 +792,8 @@ fn shared_head_graph<'a, G: GraphDraft + 'a>(
                 readout::ReadoutInput::PreparedFeatures {
                     features: &features,
                     canonical_rows: None,
+                    rht_mode: 0,
+                    coarse_mode: 0,
                 },
                 readout::ProjectionGeometry {
                     rows: slots.clone(),
@@ -853,6 +855,8 @@ fn shared_head_graph<'a, G: GraphDraft + 'a>(
                 readout::ReadoutInput::PreparedFeatures {
                     features: &features,
                     canonical_rows: Some(&token_rows),
+                    rht_mode: 0,
+                    coarse_mode: 0,
                 },
                 readout::ProjectionGeometry {
                     rows: slots.clone(),
@@ -890,6 +894,8 @@ fn shared_head_graph<'a, G: GraphDraft + 'a>(
                         readout::ReadoutInput::PreparedFeatures {
                             features: &features,
                             canonical_rows: None,
+                            rht_mode: 0,
+                            coarse_mode: 0,
                         }
                     }
                     readout::ProjectionPorts::Progressive { .. } => readout::ReadoutInput::RawRms {
@@ -898,6 +904,7 @@ fn shared_head_graph<'a, G: GraphDraft + 'a>(
                         form: InputForm::SINGLE,
                         out_rows: out_rows.port().tensor(),
                         epsilon,
+                        rht_mode: 0,
                     },
                 },
                 readout::ProjectionGeometry {

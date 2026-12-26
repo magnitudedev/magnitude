@@ -77,6 +77,7 @@ struct ArrivedProjections4 {
         device const float *weights [[buffer(SEISMIC_BUFFER_WEIGHTS)]],                                           \
         device const ulong *expert_down [[buffer(SEISMIC_BUFFER_EXPERT_DOWN)]],                                   \
         device const ulong *tier_down [[buffer(SEISMIC_BUFFER_TIER_DOWN)]],                                       \
+        device const float *down_scale [[buffer(SEISMIC_BUFFER_DOWN_SCALE)]],                                     \
         SEISMIC_RESULT_0_PARAM(value_cells),                                                                      \
         constant ulong *seismic_words [[buffer(SEISMIC_BUFFER_WORDS)]],                                           \
         uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],                   \
@@ -91,8 +92,8 @@ struct ArrivedProjections4 {
     const ulong m = group.y;                                                                                      \
     const uint first = group.x * TILE;                                                                            \
     const element::Out<ELEMENT_OF(SEISMIC_RESULT_0)> value(value_cells);                                          \
-    routed::down_project<ROWS, LANES>(product, routes, sources, expert_down, tier_down, m, first, sg, lane,       \
-        projected[sg], seismic_words);                                                                            \
+    routed::down_project<ROWS, LANES>(product, routes, sources, expert_down, tier_down, down_scale, m, first, sg, \
+        lane, projected[sg], seismic_words);                                                                      \
     threadgroup_barrier(mem_flags::mem_threadgroup);                                                              \
     const uint c = tid * 4u;                                                                                      \
     if (c >= TILE)                                                                                                \
@@ -134,8 +135,8 @@ struct ArrivedProjections4 {
     threadgroup uint last;                                                                                        \
     const uint first = group.x * GROUP_TILE;                                                                      \
     const element::Out<ELEMENT_OF(SEISMIC_RESULT_0)> value(value_cells);                                          \
-    routed::down_project_gathered<ROWS, LANES, ONE, MATRIX>(product, worklist, expert_down, tier_down, group.x,   \
-        group.y, first, tid, sg, lane, tg, SHARED, published, seismic_words);                                     \
+    routed::down_project_gathered<ROWS, LANES, ONE, MATRIX>(product, worklist, expert_down,                       \
+        tier_down, down_scale, group.x, group.y, first, tid, sg, lane, tg, SHARED, published, seismic_words);     \
     if (!arrive::last(arrivals + group.x, worklist->count, &last, tid))                                           \
         return;                                                                                                   \
     for (uint item = tid; item < uint(SEISMIC_DIM_M) * QUADS; item += 32u * SG_COUNT) {                           \

@@ -21,6 +21,8 @@ it("says plainly that the inference engine couldn't be downloaded, from where, a
     .toBe("Magnitude couldn't download its inference engine (HTTP 404 from releases.magnitude.dev). This release isn't available for download. Update Magnitude, or try again later.")
   expect(explain(new ReleaseAcquisitionError({ stage: "download", message: "release endpoint returned HTTP 403", transient: false })).message)
     .toBe("Magnitude couldn't download its inference engine (HTTP 403 from releases.magnitude.dev). The release host refused the download. Try again later.")
+  expect(explain(new ReleaseAcquisitionError({ stage: "download", message: "artifact endpoint returned HTTP 404", transient: false })).message)
+    .toBe("Magnitude couldn't download its inference engine (HTTP 404 from releases.magnitude.dev). This release isn't available for download. Update Magnitude, or try again later.")
   expect(explain(new ReleaseAcquisitionError({ stage: "download", message: "release request failed", transient: true })).message)
     .toBe("Magnitude couldn't download its inference engine (request failed from releases.magnitude.dev). Check your internet connection.")
   expect(explain(new ReleaseAcquisitionError({ stage: "download", message: "release endpoint returned HTTP 404", transient: false })).permanent).toBe(true)

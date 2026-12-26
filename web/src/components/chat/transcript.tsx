@@ -1,6 +1,6 @@
 import { memo, useEffect, useState } from "react"
 import { Effect, Option } from "effect"
-import type { LiveState, NoticeEntry, SessionId, StoredFile, TranscriptEntry, UserPart } from "@magnitudedev/sdk"
+import { DEFAULT_MAX_TOOL_CALLS_PER_TURN, type LiveState, type NoticeEntry, type SessionId, type StoredFile, type TranscriptEntry, type UserPart } from "@magnitudedev/sdk"
 import { activitySummary, duration, thoughtLabel, thoughtMs, timeline, toolLine, turnMetrics, type BlockItem, type TimelineItem } from "@magnitudedev/client-common"
 import {
   BrainIcon,
@@ -239,14 +239,16 @@ function TurnEnd({ item, ended, notify }: { item: Extract<TimelineItem, { _tag: 
   )
 }
 
-const noticeText = (kind: NoticeEntry["kind"]) => {
-  switch (kind) {
+export const noticeText = (entry: NoticeEntry): string => {
+  switch (entry.kind) {
     case "stopped":
       return "Stopped"
     case "closed":
       return "Stopped when Magnitude closed. Send a message to continue."
-    case "tool_limit":
-      return "Paused after 100 tool calls. Send a message to continue."
+    case "tool_limit": {
+      const limit = Option.getOrElse(entry.toolCallLimit, () => DEFAULT_MAX_TOOL_CALLS_PER_TURN)
+      return `Paused after ${limit} tool ${limit === 1 ? "call" : "calls"}. Send a message to continue.`
+    }
     case "failed":
       return "The model could not finish this turn."
     case "compaction_failed":
@@ -302,7 +304,7 @@ export const Transcript = memo(function Transcript({
             return <TurnStatus key={item.key} live={live} started={item.started} />
           }
           case "notice":
-            return <p key={item.key} className="chat-notice" data-kind={item.entry.kind}>{noticeText(item.entry.kind)}</p>
+            return <p key={item.key} className="chat-notice" data-kind={item.entry.kind}>{noticeText(item.entry)}</p>
           case "failure":
             return (
               <div key={item.key} role="alert" className="chat-notice" data-kind="failed">

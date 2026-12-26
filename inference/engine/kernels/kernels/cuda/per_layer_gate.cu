@@ -6,8 +6,13 @@
 #include "lib/projection/operator.cuh"
 
 
-// The staged rows, read in place by every form.
-using Pro = projection::Plain<ELEMENT_OF(SEISMIC_ELEMENT_A), projection::AllRows>;
+// The strided F32 hidden rows wrapped in the gate weight's operand recipe:
+// `Strided::STAGED == true`, so `stage` forms the rows into `PROJECTION_STAGING`
+// (packed NVFP4 rows when `FP4_MMA && nvfp4_rows`), M=1 GEMV forms its shared row
+// (`PackedSharedRow` / `SharedRow`), M=2..16 GEMV reads `PROJECTION_STAGING` via
+// `GemvSourceOf<true, Pro>` (`PackedPlain` / `Plain`), and GEMM reads `PROJECTION_STAGING`.
+using Raw = projection::Strided<element::F32, projection::AllRows>;
+using Pro = projection::Operands<projection::OperandRecipe<packets::W0_OPERAND_RECIPE>::RECIPE, Raw>;
 using Epi = projection::ActivatedMul<ELEMENT_OF(SEISMIC_ELEMENT_A)>;
 
 #define PROJECTION_M SEISMIC_DIM_M
@@ -18,7 +23,11 @@ using Epi = projection::ActivatedMul<ELEMENT_OF(SEISMIC_ELEMENT_A)>;
 #define PROJECTION_WB projection::NoWeight
 #define PROJECTION_WEIGHT_TYPES projection::op::Types<packets::W0>
 #define PROJECTION_INT8 PACKETS_FORM_INT8(KERNEL_W0)
-#define PROJECTION_ROWS(g) Pro{PROJECTION_STAGING, SEISMIC_DIM_D, projection::AllRows{}}
+#define PROJECTION_ROWS(g)                                                                                   \
+    Pro {                                                                                                    \
+        Raw { SEISMIC_PTR(SEISMIC_BUFFER_HIDDEN), SEISMIC_HIDDEN_STRIDE_0, SEISMIC_HIDDEN_STRIDE_1,          \
+              projection::AllRows{} }                                                                        \
+    }
 #define PROJECTION_PLACE(g) PROJECTION_STAGING
 #define PROJECTION_PLACE_STRIDE SEISMIC_DIM_D
 #define PROJECTION_STAGING SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_STAGED)
@@ -38,10 +47,7 @@ using Epi = projection::ActivatedMul<ELEMENT_OF(SEISMIC_ELEMENT_A)>;
 #ifdef SEISMIC_FORMING_PER_LAYER_GATE_STAGE
 template <unsigned INT8, unsigned K64, unsigned OPERAND>
 __global__ void per_layer_gate_stage(SEISMIC_KERNEL_PARAMS) {
-    using Raw = projection::Strided<element::F32, projection::AllRows>;
-    const projection::Operands<projection::OperandRecipe<packets::W0_OPERAND_RECIPE>::RECIPE, Raw> source{
-        Raw{SEISMIC_PTR(SEISMIC_BUFFER_HIDDEN), SEISMIC_HIDDEN_STRIDE_0, SEISMIC_HIDDEN_STRIDE_1, projection::AllRows{}}};
-    PROJECTION_STAGE_OF(source);
+    PROJECTION_STAGE;
 }
 #endif
 

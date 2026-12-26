@@ -6,8 +6,40 @@
 // normalized row, times the segment weight's second-level scale where it has
 // one, and published to its result in A.
 
-use lib::core::activation;
+use lib::core::{activation, functions, rht};
 use lib::projection::projection;
+
+#[inline(always)]
+fn attention_project_rht<L: Isa, E: Elements>(
+    _l: L,
+    cx: &Context<'_, E>,
+    group: [u64; 3],
+    _shared: &mut [u8],
+) {
+    let (m, d) = (cx.dim_m() as usize, cx.dim_d() as usize);
+    let row = group[0] as usize;
+    // SAFETY: `form` (or the hidden producer's `emits`) wrote `scratch_rows`
+    // before this launch, and each work item owns its own row in `rht_rows`
+    // and `rht_quantized`.
+    let src = unsafe { cx.scratch_rows().slice::<f32>(4 * row * d, d) };
+    let dst = unsafe { cx.scratch_rht_rows().slice_mut::<f32>(4 * row * d, d) };
+    dst.copy_from_slice(src);
+    rht::transform_row_mode_published::<E::A>(dst, cx.dim_rht() as u32);
+    if cx.param_int8() == 1 {
+        let tiles = projection::tiled(
+            m,
+            &[
+                &cx.arg_query_weight(),
+                &cx.arg_gate_weight(),
+                &cx.arg_key_weight(),
+                &cx.arg_value_weight(),
+                &cx.arg_indexer_query_weight(),
+                &cx.arg_indexer_key_weight(),
+            ],
+        );
+        unsafe { projection::quantize_columns(dst, row, m, 0, d, tiles, cx.scratch_rht_quantized(), 0) };
+    }
+}
 
 #[inline(always)]
 fn attention_project_rows<L: Isa, E: Elements>(
@@ -35,14 +67,21 @@ fn attention_project_rows<L: Isa, E: Elements>(
         cx.arg_indexer_query_weight(),
         cx.arg_indexer_key_weight(),
     ][segment];
-    // The segment weight's second-level scale, 1 where its port is absent.
-    let scale = match segment {
-        0 if cx.dim_qs() != 0 => cx.arg_query_scale().get([0]),
-        1 if cx.dim_gs() != 0 => cx.arg_gate_scale().get([0]),
-        2 if cx.dim_ks() != 0 => cx.arg_key_scale().get([0]),
-        3 if cx.dim_vs() != 0 => cx.arg_value_scale().get([0]),
-        _ => 1.0,
+    // The segment weight's second-level scale (scalar or per-row), 1 where absent.
+    let scale_extent = match segment {
+        0 => cx.dim_qs(),
+        1 => cx.dim_gs(),
+        2 => cx.dim_ks(),
+        3 => cx.dim_vs(),
+        _ => 0,
     };
+    let scale_at = |r: usize| match segment {
+        0 => cx.arg_query_scale().get([r]),
+        1 => cx.arg_gate_scale().get([r]),
+        2 => cx.arg_key_scale().get([r]),
+        _ => cx.arg_value_scale().get([r]),
+    };
+    let scale = functions::dense_scale(scale_extent, scale_at);
     if segment < 2 && cx.arg_project_mode() != 0 {
         let result = [cx.result_0(), cx.result_1()][segment];
         const ZERO: [f32; projection::MAX_ROWS] = [0.0; projection::MAX_ROWS];
@@ -55,11 +94,17 @@ fn attention_project_rows<L: Isa, E: Elements>(
         }
         return;
     }
-    // SAFETY: the form launch (or the hidden rows' producer) wrote every row before this launch.
-    let normalized = unsafe { cx.scratch_rows().slice::<f32>(0, m * d) };
+    // SAFETY: the form launch (or the hidden rows' producer) wrote every row before this launch,
+    // and `attention_project_rht` wrote `scratch_rht_rows` / `scratch_rht_quantized` when RHT != 0.
+    let normalized = if cx.dim_rht() != 0 {
+        unsafe { cx.scratch_rht_rows().slice::<f32>(0, m * d) }
+    } else {
+        unsafe { cx.scratch_rows().slice::<f32>(0, m * d) }
+    };
     let quantized = (cx.param_int8() == 1).then(|| unsafe {
+        let buf = if cx.dim_rht() != 0 { cx.scratch_rht_quantized() } else { cx.scratch_quantized() };
         projection::quantized(
-            cx.scratch_quantized(),
+            buf,
             0,
             m,
             d,
@@ -84,8 +129,8 @@ fn attention_project_rows<L: Isa, E: Elements>(
         |row, projected| {
             let mut scaled = [0.0f32; projection::MAX_ROWS];
             let scaled = &mut scaled[..projected.len()];
-            for (target, value) in scaled.iter_mut().zip(projected) {
-                *target = scale * value;
+            for (i, (target, value)) in scaled.iter_mut().zip(projected).enumerate() {
+                *target = scale.at(rows.start + i) * value;
             }
             // SAFETY: each work item writes its own columns of every row of its segment's result.
             if segment == 5 {

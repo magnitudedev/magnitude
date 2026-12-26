@@ -325,14 +325,98 @@ __device__ __forceinline__ void gemv_inblock(Shared &shared, const u8 *raw_src, 
     projection::gemv_segment_ready<Shape>(shared, ready, count, K / 64, group, N, w0, w1, epi);
 }
 
-// Run a gathered segment GEMV either by packing rows in-block (`INBLOCK`) or
-// by reading pre-staged `GatheredRows` from `staged_src`.
-template <class Shape, bool INBLOCK, int RECIPE, bool WAIT_DEP, class Shared, class W0, class W1, class Epi>
+// Compile-time eligibility for in-block warp-parallel RHT256 staging in
+// gathered M = 2..8 Trellis `summed` decode (`routed_output*`, 8 * max(F,S) * 2
+// <= INBLOCK_SMEM_LIMIT, e.g. 8 KiB for Qwen4 F=S=512).
+template <class W0, class W1> __host__ __device__ constexpr bool gathered_inblock_rht(u64 F, u64 S) {
+    if constexpr (projection::IsTrellisWeight<W0>::value && projection::IsTrellisWeight<W1>::value) {
+        constexpr u64 group_limit =
+            SEISMIC_DEVICE_SHARED_BYTES_PER_GROUP < 49152ull ? SEISMIC_DEVICE_SHARED_BYTES_PER_GROUP : 49152ull;
+        constexpr u64 limit = group_limit > 4096ull ? group_limit - 4096ull : 0ull;
+        const u64 max_k = F > S ? F : S;
+        return 8ull * max_k * 2ull <= limit;
+    } else {
+        return false;
+    }
+}
+
+// Warp-parallel in-block RHT256 staging of `count <= max_rows` activation rows
+// from `src` at element offsets `offset_of(r)` into dynamic shared memory,
+// returning `Plain<Act, AllRows>` over SMEM.
+template <int RHT_MODE, class RowOffset>
+__device__ __forceinline__ projection::Plain<projection::Act, projection::AllRows>
+rht_inblock_rows(const u8 *src, RowOffset offset_of, u32 count, u32 max_rows, u64 K) {
+    if (count > max_rows)
+        __trap();
+    projection::require_dynamic_shared((u64)max_rows * K * 2ull);
+    extern __shared__ uint4 dynamic_shared[];
+    u8 *const buf = reinterpret_cast<u8 *>(dynamic_shared);
+    if constexpr (RHT_MODE != 0) {
+        if (K % 256ull != 0ull)
+            __trap();
+        using Raw = projection::Plain<projection::Act, projection::AllRows>;
+        const u32 warp = threadIdx.x >> 5;
+        const u32 lane = threadIdx.x & 31u;
+        const u32 warps = blockDim.x >> 5;
+        const u64 blocks = K / 256ull;
+        const u64 total_blocks = (u64)count * blocks;
+        for (u64 rb = warp; rb < total_blocks; rb += warps) {
+            const u32 r = (u32)(rb / blocks);
+            const u64 blk = (rb % blocks) * 256ull;
+            const u64 col = blk + (u64)lane * 8ull;
+            const Raw row{src + offset_of(r) * 2ull, 0ull, projection::AllRows{}};
+            float vals[8];
+            if (row.can_vec4(0u)) {
+                float lo4[4], hi4[4];
+                row.value4(nullptr, 0u, col, lo4);
+                row.value4(nullptr, 0u, col + 4ull, hi4);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    vals[j] = lo4[j];
+                    vals[j + 4] = hi4[j];
+                }
+            } else {
+#pragma unroll
+                for (int j = 0; j < 8; ++j)
+                    vals[j] = row.value(nullptr, 0u, col + (u64)j);
+            }
+            rht::fwht_256_warp_mode<RHT_MODE>(vals, lane);
+            float out_lo[4] = {vals[0], vals[1], vals[2], vals[3]};
+            float out_hi[4] = {vals[4], vals[5], vals[6], vals[7]};
+            const element::Out<projection::Act> dst =
+                element::out_over_scratch<projection::Act>(buf + (u64)r * K * 2ull);
+            dst.template put_span<4>(col, out_lo);
+            dst.template put_span<4>(col + 4ull, out_hi);
+        }
+        __syncthreads();
+    }
+    return projection::Plain<projection::Act, projection::AllRows>{buf, K, projection::AllRows{}};
+}
+
+template <class Shape, int RHT_MODE, bool WAIT_DEP, class Shared, class RowOffset, class W0, class W1, class Epi>
+__device__ __forceinline__ void gemv_inblock_rht(Shared &shared, const u8 *raw_src, RowOffset offset_of, u32 count,
+                                                 u32 max_rows, u64 K, u64 group, u64 N, W0 w0, W1 w1, const Epi &epi) {
+    const auto ready = [&]() {
+        if constexpr (WAIT_DEP)
+            seismic_dependency_start();
+        return rht_inblock_rows<RHT_MODE>(raw_src, offset_of, count, max_rows, K);
+    };
+    projection::gemv_segment_ready<Shape>(shared, ready, count, K / 64, group, N, w0, w1, epi);
+}
+
+// Run a gathered segment GEMV either by packing rows in-block (`INBLOCK`),
+// rotating rows in-block (`RHT_INBLOCK`), or reading pre-staged `GatheredRows`.
+template <class Shape, bool INBLOCK, int RECIPE, bool WAIT_DEP, int RHT_MODE = 0, bool RHT_INBLOCK = false,
+          class Shared, class W0, class W1, class Epi>
 __device__ __forceinline__ void gemv_gathered_or_inblock(Shared &shared, const Gathered &table, const u8 *raw_src,
                                                            const u8 *staged_src, u32 max_rows, u64 K, u64 group,
                                                            u64 N, W0 w0, W1 w1, const Epi &epi) {
     if constexpr (INBLOCK) {
         gemv_inblock<Shape, RECIPE, WAIT_DEP>(
+            shared, raw_src, [&](unsigned r) { return table.rows[r]; }, table.count, max_rows, K, group, N, w0, w1,
+            epi);
+    } else if constexpr (RHT_INBLOCK && RHT_MODE != 0) {
+        gemv_inblock_rht<Shape, RHT_MODE, WAIT_DEP>(
             shared, raw_src, [&](unsigned r) { return table.rows[r]; }, table.count, max_rows, K, group, N, w0, w1,
             epi);
     } else {
@@ -384,7 +468,12 @@ __host__ __device__ constexpr bool routed_w4a16_fits_2cta() {
 
 template <u32 BM, class WA, class WB = projection::NoWeight>
 __host__ __device__ constexpr bool routed_s8_fits_2cta() {
-    if constexpr (BM <= 64u && SEISMIC_DEVICE_SHARED_BYTES_PER_GROUP >= 98304) {
+    // Multi-plane paired Trellis (el4p3/el4p4) exceeds the 128-reg/thread cap
+    // of 2-CTA BM=64 residency and spills 48-128 B/thread; keep it at 1 CTA/SM.
+    constexpr bool WIDE_PAIRED_TRELLIS =
+        projection::IsTrellisWeight<WA>::value && !element::Same<WB, projection::NoWeight>::value &&
+        sizeof(typename WA::Super) > 48ull;
+    if constexpr (BM <= 64u && SEISMIC_DEVICE_SHARED_BYTES_PER_GROUP >= 98304 && !WIDE_PAIRED_TRELLIS) {
         constexpr int STAGES = routed_stages<BM, true, WA, WB>();
         return RoutedShapeOf<BM, 1, STAGES>::template LAYOUT_BYTES<WA, WB, true, false, false> <= 49152;
     } else
@@ -722,6 +811,79 @@ __device__ __forceinline__ void expert_grids(const u8 *rows, const u8 *used_ptr,
         const u64 q_rows = span * tile_rows;
         const u64 q_blocks = Q_WARP ? (q_rows + 7) / 8 : q_rows;
         write_grid(quantize, q_blocks, 1, 1);
+    }
+}
+
+template <class Act, bool ENTRIES, bool GROUP64, class Rotate>
+__device__ __forceinline__ void rht_quantize_row_s8_warp(const projection::u8 *row_ptr, projection::u32 row,
+                                                         projection::u64 width, projection::u8 *codes_out,
+                                                         float2 *groups_out, Rotate rotate) {
+    const unsigned int lane = threadIdx.x & 31u;
+    const unsigned int q = lane >> 2;
+    const unsigned int t = lane & 3u;
+    const unsigned int q_base = lane & ~3u;
+    const projection::u64 blocks = width / 256ull;
+    for (projection::u64 fb = 0ull; fb < blocks; ++fb) {
+        const projection::u64 col = fb * 256ull + static_cast<projection::u64>(lane) * 8ull;
+        float v[8], lo[4], hi[4];
+        element::span<Act, 4, false>(row_ptr, col, lo);
+        element::span<Act, 4, false>(row_ptr, col + 4ull, hi);
+#pragma unroll
+        for (unsigned int j = 0u; j < 4u; ++j) {
+            v[j] = lo[j];
+            v[j + 4u] = hi[j];
+        }
+        rotate(v, fb, lane);
+        float maximum = 0.0f;
+#pragma unroll
+        for (unsigned int j = 0u; j < 8u; ++j) {
+            v[j] = Act::load(Act::store(v[j]));
+            maximum = packets::peak_with(maximum, v[j]);
+        }
+        maximum = packets::peak_with(maximum, __shfl_xor_sync(0xffffffffu, maximum, 1));
+        maximum = packets::peak_with(maximum, __shfl_xor_sync(0xffffffffu, maximum, 2));
+        if constexpr (GROUP64)
+            maximum = packets::peak_with(maximum, __shfl_xor_sync(0xffffffffu, maximum, 4));
+        const float d = packets::int8_scale_of(maximum);
+        int sum8 = 0;
+        projection::u32 w0 = 0u, w1 = 0u;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int c0 = packets::int8_code_of(v[j], d);
+            const int c1 = packets::int8_code_of(v[j + 4], d);
+            sum8 += c0 + c1;
+            w0 |= (static_cast<projection::u32>(c0) & 0xFFu) << (8 * j);
+            w1 |= (static_cast<projection::u32>(c1) & 0xFFu) << (8 * j);
+        }
+        int total = sum8;
+        total += __shfl_xor_sync(0xffffffffu, total, 1);
+        total += __shfl_xor_sync(0xffffffffu, total, 2);
+        const projection::u64 g_idx = fb * 8ull + static_cast<projection::u64>(q);
+        projection::u32 *dst =
+            reinterpret_cast<projection::u32 *>(codes_out + static_cast<projection::u64>(row) * width + g_idx * 32ull);
+        if constexpr (ENTRIES) {
+            dst[t] = w0;
+            dst[4u + t] = w1;
+        } else {
+            const projection::u32 a0 = __shfl_sync(0xffffffffu, w0, q_base + 0u);
+            const projection::u32 a1 = __shfl_sync(0xffffffffu, w1, q_base + 0u);
+            const projection::u32 b0 = __shfl_sync(0xffffffffu, w0, q_base + 1u);
+            const projection::u32 b1 = __shfl_sync(0xffffffffu, w1, q_base + 1u);
+            const projection::u32 c0 = __shfl_sync(0xffffffffu, w0, q_base + 2u);
+            const projection::u32 c1 = __shfl_sync(0xffffffffu, w1, q_base + 2u);
+            const projection::u32 d0 = __shfl_sync(0xffffffffu, w0, q_base + 3u);
+            const projection::u32 d1 = __shfl_sync(0xffffffffu, w1, q_base + 3u);
+            const projection::u32 sh = 16u * (t & 1u);
+            const projection::u32 x0 = (t & 2u) ? a1 : a0;
+            const projection::u32 y0 = (t & 2u) ? b1 : b0;
+            const projection::u32 x1 = (t & 2u) ? c1 : c0;
+            const projection::u32 y1 = (t & 2u) ? d1 : d0;
+            dst[t] = ((x0 >> sh) & 0xFFFFu) | (((y0 >> sh) & 0xFFFFu) << 16);
+            dst[4u + t] = ((x1 >> sh) & 0xFFFFu) | (((y1 >> sh) & 0xFFFFu) << 16);
+        }
+        if (t == 0u)
+            groups_out[static_cast<projection::u64>(row) * (width / 32ull) + g_idx] =
+                make_float2(d, d * static_cast<float>(total));
     }
 }
 

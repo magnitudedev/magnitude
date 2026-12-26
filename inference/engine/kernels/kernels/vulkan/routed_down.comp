@@ -10,11 +10,13 @@
 #define ROUTED_PROJECTED_INDEX(m, k, n) (((m) * SEISMIC_DIM_K + (k)) * SEISMIC_DIM_H + (n))
 #define ROUTED_PROJECTED_PUT(m, k, n, value) \
     out_put(out_over_scratch(ROUTED_PROJECTED_KIND, ROUTED_PROJECTED_BASE), ROUTED_PROJECTED_INDEX(m, k, n), value)
+#define PACKETS_CONFIG_STAGED_TABLES 1
 #define KERNEL_A SEISMIC_ELEMENT_A
 #include "lib/routed/down.glsl"
 #include "lib/routed/down_sum.glsl"
 
 void routed_down_summed() {
+    packets_stage_tables();
     const uint tile = gl_WorkGroupID.x;
     const uint64_t m = gl_WorkGroupID.y;
     const uint my_r = SEISMIC_LANE % DOWN_LANES;
@@ -36,7 +38,7 @@ void routed_down_summed() {
 }
 
 void routed_down_gather() { ROUTED_DOWN_GATHER_WORKLIST(); }
-void routed_down_gathered2() { ROUTED_DOWN_GATHERED_BOUNDED(2u); }
-void routed_down_gathered4() { ROUTED_DOWN_GATHERED_BOUNDED(4u); }
-void routed_down_gathered8() { ROUTED_DOWN_GATHERED_BOUNDED(8u); }
+void routed_down_gathered2() { packets_stage_tables(); ROUTED_DOWN_GATHERED_BOUNDED(2u); }
+void routed_down_gathered4() { packets_stage_tables(); ROUTED_DOWN_GATHERED_BOUNDED(4u); }
+void routed_down_gathered8() { packets_stage_tables(); ROUTED_DOWN_GATHERED_BOUNDED(8u); }
 void routed_down_combine() { ROUTED_DOWN_SUM_CHANNEL(false, 0ul); }

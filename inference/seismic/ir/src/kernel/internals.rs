@@ -1606,6 +1606,15 @@ impl<'a, B: PhysicalDialect> PortableBuilder<'a, B> {
             "semantic components use logical packed views"
         );
         let place = self.checked_place(tensor.place);
+        if !component.requires_packed()
+            && matches!(
+                registry::representation_info(place.representation).kind,
+                registry::RepresentationKind::Dense(_)
+            )
+        {
+            let value = self.read(tensor.place, &indices);
+            return self.cast(value, ValueType::Scalar(component.dtype()));
+        }
         super::representation::read_component(self, place, &indices, Some(component))
     }
     pub fn tensor_write(

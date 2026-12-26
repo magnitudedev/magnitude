@@ -43,9 +43,10 @@ projection_weights project_segments_weight(uint64_t base, packets_rows16 geometr
     return projection_weights(base, geometry, PROJECT_K, 0ul, 1ul, 0u);
 }
 
-projection_epilogue project_segments_out(Out out_ptr, uint64_t s0, uint64_t s1, uint64_t scale_ptr, uint64_t ws) {
-    return projection_scaled(projection_store(out_ptr, s0, s1, 0ul),
-        projection_scale_factor(scale_ptr, ws, 0ul, 0ul), 1.0);
+projection_epilogue project_segments_out(Out out_ptr, uint64_t s0, uint64_t s1, uint64_t scale_ptr, uint64_t ws,
+    uint64_t scale_stride) {
+    return projection_scaled_dense(projection_store(out_ptr, s0, s1, 0ul),
+        scale_ptr, ws, scale_stride, 0ul, 0ul, 0ul, 0ul, 0ul);
 }
 
 #define PROJECTION_M uint(SEISMIC_DIM_M)
@@ -59,10 +60,10 @@ projection_epilogue project_segments_out(Out out_ptr, uint64_t s0, uint64_t s1, 
 #define PROJECTION_WEIGHT1 project_segments_weight(SEISMIC_PTR(SEISMIC_BUFFER_W1), PACKETS_W1_ROWS)
 #define PROJECTION_WEIGHT2 project_segments_weight(SEISMIC_PTR(SEISMIC_BUFFER_W2), PACKETS_W2_ROWS)
 #define PROJECTION_WEIGHT3 project_segments_weight(SEISMIC_PTR(SEISMIC_BUFFER_W3), PACKETS_W3_ROWS)
-#define PROJECTION_OUTPUT0 project_segments_out(SEISMIC_RESULT_0_OUT, SEISMIC_RESULT_0_STRIDE_0, SEISMIC_RESULT_0_STRIDE_1, SEISMIC_PTR(SEISMIC_BUFFER_W0_SCALE), SEISMIC_DIM_WS0)
-#define PROJECTION_OUTPUT1 project_segments_out(SEISMIC_RESULT_1_OUT, SEISMIC_RESULT_1_STRIDE_0, SEISMIC_RESULT_1_STRIDE_1, SEISMIC_PTR(SEISMIC_BUFFER_W1_SCALE), SEISMIC_DIM_WS1)
-#define PROJECTION_OUTPUT2 project_segments_out(SEISMIC_RESULT_2_OUT, SEISMIC_RESULT_2_STRIDE_0, SEISMIC_RESULT_2_STRIDE_1, SEISMIC_PTR(SEISMIC_BUFFER_W2_SCALE), SEISMIC_DIM_WS2)
-#define PROJECTION_OUTPUT3 project_segments_out(SEISMIC_RESULT_3_OUT, SEISMIC_RESULT_3_STRIDE_0, SEISMIC_RESULT_3_STRIDE_1, SEISMIC_PTR(SEISMIC_BUFFER_W3_SCALE), SEISMIC_DIM_WS3)
+#define PROJECTION_OUTPUT0 project_segments_out(SEISMIC_RESULT_0_OUT, SEISMIC_RESULT_0_STRIDE_0, SEISMIC_RESULT_0_STRIDE_1, SEISMIC_PTR(SEISMIC_BUFFER_W0_SCALE), SEISMIC_DIM_WS0, SEISMIC_W0_SCALE_STRIDE_0)
+#define PROJECTION_OUTPUT1 project_segments_out(SEISMIC_RESULT_1_OUT, SEISMIC_RESULT_1_STRIDE_0, SEISMIC_RESULT_1_STRIDE_1, SEISMIC_PTR(SEISMIC_BUFFER_W1_SCALE), SEISMIC_DIM_WS1, SEISMIC_W1_SCALE_STRIDE_0)
+#define PROJECTION_OUTPUT2 project_segments_out(SEISMIC_RESULT_2_OUT, SEISMIC_RESULT_2_STRIDE_0, SEISMIC_RESULT_2_STRIDE_1, SEISMIC_PTR(SEISMIC_BUFFER_W2_SCALE), SEISMIC_DIM_WS2, SEISMIC_W2_SCALE_STRIDE_0)
+#define PROJECTION_OUTPUT3 project_segments_out(SEISMIC_RESULT_3_OUT, SEISMIC_RESULT_3_STRIDE_0, SEISMIC_RESULT_3_STRIDE_1, SEISMIC_PTR(SEISMIC_BUFFER_W3_SCALE), SEISMIC_DIM_WS3, SEISMIC_W3_SCALE_STRIDE_0)
 
 #include "lib/projection/operator.glsl"
 

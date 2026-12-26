@@ -1,4 +1,4 @@
-import { Schema } from "effect"
+import { Option, Schema } from "effect"
 import { Millis, optional, tagged, versioned } from "./codec"
 import { BlobId, CompactionId, MessageId, StepId, ToolCallId, TurnId } from "./identifier"
 import { ServingModelId } from "./serving-usage"
@@ -12,6 +12,14 @@ import { ToolDetails } from "./tool-display"
 const finite = Schema.Number.pipe(Schema.finite())
 const integer = Schema.Number.pipe(Schema.int())
 const envelope = { time: Millis }
+
+/** Default maximum tool calls one turn takes before it pauses for the user. */
+export const DEFAULT_MAX_TOOL_CALLS_PER_TURN = 100
+/** Default maximum tool calls per turn (retained alias for compatibility). */
+export const MAX_TOOL_CALLS_PER_TURN = DEFAULT_MAX_TOOL_CALLS_PER_TURN
+/** Maximum tool calls per turn before pausing for the user (`null` disables the limit). */
+export const MaxToolCallsPerTurn = Schema.NullOr(Schema.Int.pipe(Schema.between(1, 100_000)))
+export type MaxToolCallsPerTurn = typeof MaxToolCallsPerTurn.Type
 
 export const LineRange = Schema.Struct({ start: Schema.Int, end: Schema.Int })
 export type LineRange = typeof LineRange.Type
@@ -85,9 +93,18 @@ export const GenerationParams = Schema.Struct({
 })
 export type GenerationParams = typeof GenerationParams.Type
 
+const TurnOutcomeV1 = Schema.Union(
+  tagged("completed", { limit: optional(Schema.Literal("tool_calls")) }),
+  tagged("failed", { reason: Schema.Literal("step_failed", "compaction_failed") }),
+  tagged("interrupted", { by: Schema.Literal("user", "shutdown") }),
+)
+
 /** Unified outcome vocabulary for turn completion. */
 export const TurnOutcome = Schema.Union(
-  tagged("completed", { limit: optional(Schema.Literal("tool_calls")) }),
+  tagged("completed", {
+    limit: optional(Schema.Literal("tool_calls")),
+    toolCallLimit: optional(Schema.Int.pipe(Schema.positive())),
+  }),
   tagged("failed", { reason: Schema.Literal("step_failed", "compaction_failed") }),
   tagged("interrupted", { by: Schema.Literal("user", "shutdown") }),
 )
@@ -163,11 +180,45 @@ export type MessageWithdrawn = typeof MessageWithdrawn.Type
 
 // --- Turn (2) ---
 
-export const TurnStarted = tagged("turn_started", { ...envelope, turnId: TurnId })
+export const TurnStarted = tagged("turn_started", {
+  ...envelope,
+  turnId: TurnId,
+  maxToolCalls: optional(MaxToolCallsPerTurn),
+})
 export type TurnStarted = typeof TurnStarted.Type
 
 export const TurnEnded = tagged("turn_ended", { ...envelope, turnId: TurnId, outcome: TurnOutcome })
 export type TurnEnded = typeof TurnEnded.Type
+
+const TurnStartedV1 = Schema.transform(
+  tagged("turn_started", { ...envelope, turnId: TurnId }),
+  Schema.typeSchema(TurnStarted),
+  {
+    strict: true,
+    decode: (event) => ({ ...event, maxToolCalls: Option.none() }),
+    encode: ({ maxToolCalls: _unused, ...event }) => event,
+  },
+)
+
+const TurnEndedV1 = Schema.transform(
+  tagged("turn_ended", { ...envelope, turnId: TurnId, outcome: TurnOutcomeV1 }),
+  Schema.typeSchema(TurnEnded),
+  {
+    strict: true,
+    decode: (event): TurnEnded => ({
+      ...event,
+      outcome: event.outcome._tag === "completed"
+        ? { ...event.outcome, toolCallLimit: Option.none() }
+        : event.outcome,
+    }),
+    encode: (event) => ({
+      ...event,
+      outcome: event.outcome._tag === "completed"
+        ? { _tag: "completed" as const, limit: event.outcome.limit }
+        : event.outcome,
+    }),
+  },
+)
 
 // --- Step (4) ---
 
@@ -264,8 +315,8 @@ export const StoredAgentEventVersions: { readonly [Type in AgentEvent["_tag"]]: 
   session_renamed: 1,
   message_sent: 1,
   message_withdrawn: 1,
-  turn_started: 1,
-  turn_ended: 1,
+  turn_started: 2,
+  turn_ended: 2,
   step_started: 1,
   step_output: 1,
   step_tool_call: 1,
@@ -283,8 +334,14 @@ export const StoredAgentEvents: {
   session_renamed: versioned({ version: StoredAgentEventVersions.session_renamed, schema: SessionRenamed }),
   message_sent: versioned({ version: StoredAgentEventVersions.message_sent, schema: MessageSent }),
   message_withdrawn: versioned({ version: StoredAgentEventVersions.message_withdrawn, schema: MessageWithdrawn }),
-  turn_started: versioned({ version: StoredAgentEventVersions.turn_started, schema: TurnStarted }),
-  turn_ended: versioned({ version: StoredAgentEventVersions.turn_ended, schema: TurnEnded }),
+  turn_started: versioned(
+    { version: StoredAgentEventVersions.turn_started, schema: TurnStarted },
+    [{ version: 1, schema: TurnStartedV1 }],
+  ),
+  turn_ended: versioned(
+    { version: StoredAgentEventVersions.turn_ended, schema: TurnEnded },
+    [{ version: 1, schema: TurnEndedV1 }],
+  ),
   step_started: versioned({ version: StoredAgentEventVersions.step_started, schema: StepStarted }),
   step_output: versioned({ version: StoredAgentEventVersions.step_output, schema: StepOutput }),
   step_tool_call: versioned({ version: StoredAgentEventVersions.step_tool_call, schema: StepToolCall }),

@@ -414,6 +414,7 @@ impl Geometry {
                     )?,
                     gate: SharedExpertGate::None,
                     output_norm: None,
+                    input_basis: None,
                 })
             })
             .transpose()?;
@@ -652,6 +653,7 @@ pub fn inspect_components(
             softcap: None,
             unpadded_vocabulary: None,
         },
+        input_basis: None,
     };
     let inputs = InputSemantics { coordinate_axes: 1 };
 

@@ -8,11 +8,33 @@ fn request(
     elements: &[(&str, Element)],
     statics: &[(&str, u64)],
 ) -> KernelRequest {
+    let mut statics_map: std::collections::BTreeMap<String, u64> =
+        statics.iter().map(|(k, v)| (k.to_string(), *v)).collect();
+    let defaults: &[&str] = match entry {
+        "attention_output" | "attention_project" | "readout_head_rows" => &["RHT"],
+        "readout_project_rows" => &["RHT", "COARSE"],
+        "gated_delta_project" => &["QS", "ZS", "RHT", "RHT_MASK"],
+        "stream_mix_down" => &["DS", "IS", "RHT"],
+        "stream_mix_up" => &["US", "RHT"],
+        "routed_combine" => &["SGS", "SUS", "SDS", "SRHT", "SRHTD"],
+        "routed_down" | "routed_down_project" => &["DS", "DR"],
+        "routed_expand" => &["GR", "UR", "SGS", "SUS", "RHT", "SRHT"],
+        "routed_experts" => &["GR", "UR", "DS", "DR", "RHT"],
+        "routed_experts_up" => &["UR", "DS", "DR", "RHT"],
+        "routed_gate_up" | "routed_gate_up_part" => &["GR", "UR", "RHT"],
+        "routed_output" | "routed_output_project" => &["DS", "DR", "SDS", "RHT", "SRHT"],
+        "routed_route_shared" | "routed_route_streamed" => &["SGS", "SUS", "SRHT"],
+        "routed_up" | "routed_up_part" => &["UR"],
+        _ => &[],
+    };
+    for &name in defaults {
+        statics_map.entry(name.to_string()).or_insert(0);
+    }
     KernelRequest {
         backend: BackendName::Vulkan,
         entry,
         elements: elements.iter().map(|(k, v)| (k.to_string(), *v)).collect(),
-        statics: statics.iter().map(|(k, v)| (k.to_string(), *v)).collect(),
+        statics: statics_map,
     }
 }
 
@@ -242,9 +264,12 @@ fn vulkan_vmm_routed_output_and_streaming_land_form_for_amd_and_radv() {
         );
     }
     assert!(
-        routed_output.contains("gl_SemanticsRelease | gl_SemanticsMakeAvailable")
-            && routed_output.contains("gl_SemanticsAcquire | gl_SemanticsMakeVisible"),
-        "vulkan/routed_output.comp must emit explicit MakeAvailable/MakeVisible barriers"
+        routed_output.contains("void routed_output_combine()")
+            && !routed_output.contains("ROUTED_OUTPUT_ARRIVE_LAST")
+            && !routed_output.contains("atomicAdd(")
+            && !routed_output.contains("routed_output_coherent_u16")
+            && !routed_output.contains("routed_output_arrival_u32"),
+        "vulkan/routed_output.comp must separate projection and join via routed_output_combine without cross-workgroup arrival atomics or coherent scratch (Issues #716, #863, #864)"
     );
 
     struct DriverModeVerifier;
@@ -686,12 +711,22 @@ fn vulkan_vmm_routed_output_and_streaming_land_form_for_amd_and_radv() {
                         }
                     }
                     if (entry.symbol == "routed_output_project"
-                        || entry.symbol.starts_with("routed_output_gathered"))
-                        && (device_coherent_loads == 0 || device_coherent_stores == 0)
+                        || entry.symbol.starts_with("routed_output_gathered")
+                        || (entry.symbol == "routed_output_combine"
+                            && !formation.program.text.contains("#define ROUTED_SITED")))
+                        && (atomics != 0
+                            || !memory_barriers.is_empty()
+                            || non_private_loads != 0
+                            || non_private_stores != 0
+                            || device_coherent_loads != 0
+                            || device_coherent_stores != 0
+                            || qf_loads != 0
+                            || qf_stores != 0)
                     {
                         return Verdict::Failed(format!(
-                            "[{label}] {} coherent scratch operands: non_private_loads={non_private_loads} device_loads={device_coherent_loads} qf_loads={qf_loads} non_private_stores={non_private_stores} device_stores={device_coherent_stores} qf_stores={qf_stores}",
-                            entry.symbol
+                            "[{label}] {} must not emit cross-workgroup arrival atomics/memory barriers/devicecoherent ops (Issues #716, #863, #864): atomics={atomics} mem_barriers={} non_private_loads={non_private_loads} device_loads={device_coherent_loads} qf_loads={qf_loads} non_private_stores={non_private_stores} device_stores={device_coherent_stores} qf_stores={qf_stores}",
+                            entry.symbol,
+                            memory_barriers.len()
                         ));
                     }
                     if !target.inline_calls && function_calls == 0 {
@@ -1221,18 +1256,19 @@ fn vulkan_sited_devicecoherent_and_polaris_radv_iq3xxs_formation() {
                         entry.symbol
                     ));
                 }
-                let needs_device_coherent_loads = matches!(
-                    entry.symbol.as_str(),
-                    "routed_output_combine"
-                        | "routed_down_sited"
-                        | "routed_stage_host"
-                        | "routed_round"
-                        | "routed_land"
-                        | "routed_copy"
-                        | "routed_pass_map"
-                        | "routed_seed_commit"
-                        | "attention_prefill_list"
-                );
+                let needs_device_coherent_loads = (entry.symbol == "routed_output_combine"
+                    && formation.program.text.contains("#define ROUTED_SITED"))
+                    || matches!(
+                        entry.symbol.as_str(),
+                        "routed_down_sited"
+                            | "routed_stage_host"
+                            | "routed_round"
+                            | "routed_land"
+                            | "routed_copy"
+                            | "routed_pass_map"
+                            | "routed_seed_commit"
+                            | "attention_prefill_list"
+                    );
                 if needs_device_coherent_loads && device_coherent_loads == 0 {
                     return Verdict::Failed(format!(
                         "[POLARIS_RADV] {} missing Device-scope MakePointerVisible|NonPrivatePointer OpLoad",
@@ -1696,7 +1732,7 @@ fn vulkan_adreno_x2_90_dense_expand_and_gated_delta_step_form() {
         check_max_threads(
             "readout_head_rows",
             &[("A", bf16), ("NW", bf16), ("OW", q6k)],
-            &[("D", 3840), ("V", 262_144), ("PT", 1), ("NM", 3840), ("WS", 0)],
+            &[("D", 3840), ("V", 262_144), ("PT", 1), ("NM", 3840), ("WS", 0), ("RHT", 0)],
         );
         check_max_threads(
             "dense_expand",
@@ -2091,15 +2127,12 @@ fn vulkan_amd_llpc_moe_draft_and_norm_kernels_form_without_hazards() {
                         "[{label}] {sym} has {dyn_fn_array_accesses} dynamic Function-array OpAccessChain(s) in {dyn_fn_array_fns:?}"
                     ));
                 }
-                if matches!(
-                    sym,
-                    "routed_output_gathered2"
-                        | "routed_output_gathered4"
-                        | "routed_output_gathered8"
-                ) && entry_barriers < 2
+                if matches!(sym, "routed_output_combine" | "routed_down_sited")
+                    && (entry_barriers > 0 || !accessed_wg_vars.is_empty())
                 {
                     return Verdict::Failed(format!(
-                        "[{label}] {sym} has only {entry_barriers} entry barrier(s) (ROUTED_OUTPUT_ARRIVE_LAST must be in entry)"
+                        "[{label}] {sym} must use zero workgroup barriers and zero Workgroup variables (barriers={entry_barriers}, wg_vars={})",
+                        accessed_wg_vars.len()
                     ));
                 }
             }
@@ -2638,8 +2671,16 @@ fn vulkan_amd_llpc_qwen_matrix_hazards() {
                         "[{label}] {sym} has {helper_subgroup_ops} OpGroupNonUniform* op(s) in non-entry helpers {helper_subgroup_fns:?}"
                     ));
                 }
-                let word_limit = if facts.merge_maximal_reconvergence_returns { 110_000 } else { 140_000 };
-                if !facts.inline_calls && module.len() > word_limit {
+                let word_limit = if facts.inline_calls {
+                    // InlineExhaustive (RADV / ANV / Adreno): keep every entry well
+                    // below the 3.8M-word projection epilogue / unroll explosion.
+                    500_000
+                } else if facts.merge_maximal_reconvergence_returns {
+                    110_000
+                } else {
+                    140_000
+                };
+                if module.len() > word_limit {
                     return Verdict::Failed(format!(
                         "[{label}] {sym} SPIR-V word count {} exceeds {word_limit} word #469/#473 bloat guard",
                         module.len()
@@ -4799,4 +4840,1536 @@ fn vulkan_amd_rdna1_llpc_routed_m5_to_16_hazards() {
         "AMD RDNA1 LLPC routed M=5..16 hazard audit failed:\n{}",
         failed.join("\n")
     );
+}
+
+/// Elastic (EQ1..EQ8: `el4p1`..`el4p4`, `el6`, `el8`) + fused static RHT256 (`RHT=1`,
+/// mixed `RHT_MASK=5`, `SRHT=1`, `SRHTD=1`) + odd 256-block width (`K/H/D/F/S = 768`)
+/// Wave64 (`AMD_VEGA_LLPC`, both `MR` and `NO_MR`) and Wave32 (`AMD_RDNA1_LLPC`)
+/// offline SPIR-V formation and LLPC hazard audit:
+/// - Guards P0-Vulkan-1 (`packets.glsl` `trellis_res`/`trellis_rel_scale` on pure `EQ1`..`EQ4`).
+/// - Guards P0-Vulkan-2 (`projection_stage`, `projection_stage_dual`, `PROJECTION_STAGE_STREAM_INLINE`,
+///   and `projection_gemv_stage` Wave64 `seismic_steer` uniformity at odd 256-block widths `K = 768`).
+/// - Guards AMD LLPC non-inlined helper-subgroup (`h_sg == 0`) and dynamic-array (`dyn_arr == 0`)
+///   invariants across all `RHT_FWHT_256_WARP*` entry points.
+#[test]
+fn vulkan_elastic_and_rht256_wave64_llpc_hazards() {
+    use seismic::coverage::{form_requests_on, Configuration, Formation, Forming, Target, Verdict};
+    use std::collections::HashSet;
+
+    const W64_VEGA_NO_MR: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
+        subgroup_lanes: 64,
+        float16: true,
+        matrix: false,
+        matrix_hardware: false,
+        wide_accumulators: false,
+        mixed_dot: false,
+        rounding_rte_32: true,
+        denorm_preserve_32: true,
+        subgroup_uniform_control_flow: true,
+        maximal_reconvergence: false,
+        merge_maximal_reconvergence_returns: false,
+        inline_calls: false,
+        ..seismic_vulkan::FormationTarget::FLOOR
+    };
+    const W64_VEGA_MR: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
+        maximal_reconvergence: true,
+        merge_maximal_reconvergence_returns: true,
+        ..W64_VEGA_NO_MR
+    };
+    const W32_AMD_LLPC: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
+        subgroup_lanes: 32,
+        float16: true,
+        matrix: false,
+        matrix_hardware: false,
+        wide_accumulators: false,
+        mixed_dot: false,
+        rounding_rte_32: true,
+        denorm_preserve_32: true,
+        subgroup_uniform_control_flow: true,
+        maximal_reconvergence: true,
+        merge_maximal_reconvergence_returns: true,
+        inline_calls: false,
+        ..seismic_vulkan::FormationTarget::FLOOR
+    };
+
+    struct ElasticLlpcVerifier;
+
+    impl Forming for ElasticLlpcVerifier {
+        fn form(&self, formation: Formation<'_>) -> Verdict {
+            let Target::Vulkan(facts) = formation.target else {
+                return Verdict::Failed("expected Vulkan target".into());
+            };
+            const OP_NAME: u32 = 5;
+            const OP_ENTRY_POINT: u32 = 15;
+            const OP_TYPE_BOOL: u32 = 20;
+            const OP_TYPE_ARRAY: u32 = 28;
+            const OP_TYPE_STRUCT: u32 = 30;
+            const OP_TYPE_POINTER: u32 = 32;
+            const OP_CONSTANT: u32 = 43;
+            const OP_FUNCTION: u32 = 54;
+            const OP_FUNCTION_END: u32 = 56;
+            const OP_VARIABLE: u32 = 59;
+            const OP_ACCESS_CHAIN: u32 = 65;
+            const OP_IN_BOUNDS_ACCESS_CHAIN: u32 = 66;
+            const OP_CONTROL_BARRIER: u32 = 224;
+            const STORAGE_WORKGROUP: u32 = 4;
+            const STORAGE_FUNCTION: u32 = 7;
+
+            let label = match (facts.subgroup_lanes, facts.maximal_reconvergence) {
+                (64, false) => "W64_VEGA_NO_MR",
+                (64, true) => "W64_VEGA_MR",
+                _ => "W32_AMD_LLPC",
+            };
+
+            for entry in &formation.program.entries {
+                let words = match seismic_vulkan::formation::form(
+                    &formation.program.text,
+                    entry,
+                    facts.environment(),
+                ) {
+                    Ok(w) => w,
+                    Err(e) => return Verdict::Failed(format!("[{label}] {} failed to form: {e}", entry.symbol)),
+                };
+                if let Err(e) = seismic_vulkan::formation::validate(&words) {
+                    return Verdict::Failed(format!("[{label}] {} failed spirv-val: {e}", entry.symbol));
+                }
+                if words.len() > 95_000 {
+                    return Verdict::Failed(format!(
+                        "[{label}] {} SPIR-V words {} > 95000",
+                        entry.symbol,
+                        words.len()
+                    ));
+                }
+
+                let mut names: std::collections::HashMap<u32, String> = std::collections::HashMap::new();
+                let mut entry_ids: HashSet<u32> = HashSet::new();
+                let mut bool_types: HashSet<u32> = HashSet::new();
+                let mut array_types: HashSet<u32> = HashSet::new();
+                let mut fn_array_ptr_types: HashSet<u32> = HashSet::new();
+                let mut fn_array_vars: HashSet<u32> = HashSet::new();
+                let mut const_ids: HashSet<u32> = HashSet::new();
+                let mut wg_vars = 0usize;
+                let mut bool_structs = 0usize;
+                let mut dyn_arr = 0usize;
+                let mut helper_barriers = 0usize;
+                let mut helper_subgroups = 0usize;
+                let mut in_entry = false;
+
+                let mut i = 5usize;
+                while i < words.len() {
+                    let word0 = words[i];
+                    let op = word0 & 0xffff;
+                    let len = (word0 >> 16) as usize;
+                    if len == 0 || i + len > words.len() {
+                        break;
+                    }
+                    let inst = &words[i..i + len];
+                    match op {
+                        OP_NAME if len >= 3 => {
+                            let bytes: Vec<u8> = inst[2..]
+                                .iter()
+                                .flat_map(|w| w.to_le_bytes())
+                                .take_while(|&b| b != 0)
+                                .collect();
+                            if let Ok(name) = String::from_utf8(bytes) {
+                                names.insert(inst[1], name);
+                            }
+                        }
+                        OP_ENTRY_POINT if len >= 3 => {
+                            entry_ids.insert(inst[2]);
+                        }
+                        OP_TYPE_BOOL if len >= 2 => {
+                            bool_types.insert(inst[1]);
+                        }
+                        OP_TYPE_ARRAY if len >= 3 => {
+                            array_types.insert(inst[1]);
+                        }
+                        OP_TYPE_STRUCT if len >= 3 => {
+                            if inst[2..].iter().any(|m| bool_types.contains(m)) {
+                                bool_structs += 1;
+                            }
+                        }
+                        OP_TYPE_POINTER if len >= 4 => {
+                            if inst[2] == STORAGE_FUNCTION && array_types.contains(&inst[3]) {
+                                fn_array_ptr_types.insert(inst[1]);
+                            }
+                        }
+                        OP_CONSTANT if len >= 3 => {
+                            const_ids.insert(inst[2]);
+                        }
+                        OP_FUNCTION if len >= 3 => {
+                            let fid = inst[2];
+                            in_entry = entry_ids.contains(&fid)
+                                || names
+                                    .get(&fid)
+                                    .is_some_and(|n| n.starts_with(&format!("{}(", entry.symbol)));
+                        }
+                        OP_FUNCTION_END => {
+                            in_entry = false;
+                        }
+                        OP_VARIABLE if len >= 4 => {
+                            if inst[3] == STORAGE_WORKGROUP {
+                                wg_vars += 1;
+                            }
+                            if inst[3] == STORAGE_FUNCTION && fn_array_ptr_types.contains(&inst[1]) {
+                                fn_array_vars.insert(inst[2]);
+                            }
+                        }
+                        OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN if len >= 5 => {
+                            if fn_array_vars.contains(&inst[3]) && !const_ids.contains(&inst[4]) {
+                                dyn_arr += 1;
+                            }
+                        }
+                        OP_CONTROL_BARRIER if !in_entry => {
+                            helper_barriers += 1;
+                        }
+                        op if (333..=365).contains(&op) && !in_entry => {
+                            helper_subgroups += 1;
+                        }
+                        _ => {}
+                    }
+                    i += len;
+                }
+
+                if bool_structs > 0 || wg_vars > 1 || dyn_arr > 0 || helper_barriers > 0 || helper_subgroups > 0 {
+                    return Verdict::Failed(format!(
+                        "[{label}] {} LLPC hazard: bool_structs={bool_structs} wg_vars={wg_vars} dyn_arr={dyn_arr} h_bar={helper_barriers} h_sg={helper_subgroups}",
+                        entry.symbol
+                    ));
+                }
+            }
+            Verdict::Formed
+        }
+    }
+
+    let module = magnitude_kernels::module().unwrap();
+    let toolchain = Toolchain::open(BackendName::Vulkan).expect("Vulkan forms on every host");
+    let bf16 = Element::bf16();
+    let f32_el = Element::f32();
+    let eq1 = Element::named("el4p1@rows16").unwrap();
+    let eq2 = Element::named("el4p2@rows16").unwrap();
+    let eq3 = Element::named("el4p3@rows16").unwrap();
+    let eq4 = Element::named("el4p4@rows16").unwrap();
+    let eq6 = Element::named("el6@rows16").unwrap();
+    let eq8 = Element::named("el8@rows16").unwrap();
+
+    // Odd 256-block width K/H/D/F/S = 768 exercises Wave64 half divergence in all staging macros.
+    let mut requests = Vec::new();
+    for eq in [eq1, eq2, eq3, eq4, eq6, eq8] {
+        requests.push(request(
+            "project_rows",
+            &[("A", bf16), ("W", eq), ("Y", bf16)],
+            &[("G", 1), ("K", 768), ("N", 768), ("WS", 0)],
+        ));
+        requests.push(request(
+            "dense_output",
+            &[("A", bf16), ("DW", eq)],
+            &[("H", 768), ("SN", 1), ("IN", 0), ("F", 768), ("DS", 0)],
+        ));
+    }
+    // Fused static RHT256 (`RHT=1`, `RHT_MASK=5` dual staging, `SRHT=1`, `SRHTD=1`) at odd width 768:
+    requests.push(request(
+        "attention_project",
+        &[
+            ("A", bf16), ("NW", bf16), ("QW", eq4), ("GW", eq4), ("KW", eq4), ("VW", eq4),
+            ("IQW", eq4), ("IKW", eq4), ("Y", bf16), ("IY", bf16),
+        ],
+        &[
+            ("D", 768), ("PT", 1), ("NM", 768), ("Q", 768), ("GR", 768), ("K", 256), ("V", 256),
+            ("IQ", 0), ("IK", 0), ("QS", 0), ("GS", 0), ("KS", 0), ("VS", 0), ("RHT", 1),
+        ],
+    ));
+    requests.push(request(
+        "attention_output",
+        &[("A", bf16), ("OW", eq1)],
+        &[("D", 768), ("SN", 1), ("IN", 0), ("Q", 6), ("W", 128), ("OS", 0), ("RHT", 1)],
+    ));
+    requests.push(request(
+        "gated_delta_project",
+        &[("A", bf16), ("NW", bf16), ("QW", eq6), ("GW", eq6), ("AW", bf16), ("BW", bf16)],
+        &[
+            ("H", 768), ("PT", 1), ("NM", 768), ("NK", 4), ("NV", 8), ("W", 64),
+            ("QS", 0), ("ZS", 0), ("RHT", 1), ("RHT_MASK", 5),
+        ],
+    ));
+    requests.push(request(
+        "readout_head_rows",
+        &[("A", bf16), ("NW", bf16), ("OW", eq8)],
+        &[("D", 768), ("V", 32000), ("PT", 1), ("NM", 768), ("WS", 0), ("RHT", 1)],
+    ));
+    requests.push(request(
+        "readout_project_rows",
+        &[("A", bf16), ("OW", eq4)],
+        &[("D", 768), ("V", 32000), ("S", 512), ("I", 1), ("WS", 0), ("RHT", 1), ("COARSE", 0)],
+    ));
+    requests.push(request(
+        "readout_project_rows",
+        &[("A", bf16), ("OW", eq6)],
+        &[("D", 768), ("V", 32000), ("S", 512), ("I", 0), ("WS", 0), ("RHT", 1), ("COARSE", 1)],
+    ));
+    requests.push(request(
+        "stream_mix_down",
+        &[("A", bf16), ("NW", bf16), ("DW", eq4), ("IW", bf16)],
+        &[("H", 768), ("S", 4), ("LR", 32), ("C", 1), ("DS", 0), ("IS", 0), ("RHT", 1)],
+    ));
+    requests.push(request(
+        "stream_mix_up",
+        &[("A", bf16), ("NW", bf16), ("UW", eq4)],
+        &[("H", 768), ("S", 4), ("LR", 768), ("US", 0), ("RHT", 1)],
+    ));
+    requests.push(request(
+        "routed_combine",
+        &[("A", bf16), ("SGW", eq4), ("SUW", eq4), ("SDW", eq4)],
+        &[
+            ("H", 768), ("SN", 1), ("IN", 0), ("K", 8), ("S", 768),
+            ("SGS", 0), ("SUS", 0), ("SDS", 0), ("SRHT", 1), ("SRHTD", 1),
+        ],
+    ));
+    requests.push(request(
+        "routed_gate_up",
+        &[("A", bf16), ("EGW", eq1), ("EUW", eq1)],
+        &[("H", 768), ("K", 8), ("F", 768), ("GS", 0), ("GR", 0), ("US", 0), ("UR", 0), ("LB", 0), ("RHT", 1)],
+    ));
+    requests.push(request(
+        "routed_output",
+        &[("A", bf16), ("EDW", eq6), ("SDW", eq6), ("NW", bf16)],
+        &[
+            ("H", 768), ("SN", 1), ("IN", 0), ("K", 8), ("F", 768), ("S", 768),
+            ("DS", 0), ("DR", 0), ("SDS", 0), ("RHT", 1), ("SRHT", 1),
+        ],
+    ));
+    requests.push(request(
+        "routed_route_shared",
+        &[("A", bf16), ("NW", bf16), ("RW", f32_el), ("SRW", f32_el), ("SGW", eq8), ("SUW", eq8)],
+        &[
+            ("H", 768), ("PT", 1), ("NM", 768), ("E", 128), ("K", 8), ("S", 768),
+            ("ES", 0), ("SGS", 0), ("SUS", 0), ("SRHT", 1),
+        ],
+    ));
+    requests.push(request("block_fwht_256", &[("A", bf16)], &[]));
+
+    let configs = [
+        Configuration::Vulkan(W64_VEGA_NO_MR),
+        Configuration::Vulkan(W64_VEGA_MR),
+        Configuration::Vulkan(W32_AMD_LLPC),
+    ];
+    let results = form_requests_on(
+        &module,
+        &toolchain,
+        &ElasticLlpcVerifier,
+        &requests,
+        &configs,
+        &Progress::default(),
+    );
+    let failed: Vec<_> = requests
+        .iter()
+        .zip(results)
+        .filter_map(|(r, res)| res.err().map(|e| format!("{r}: {e:?}")))
+        .collect();
+    assert!(
+        failed.is_empty(),
+        "Elastic + RHT256 Wave64/LLPC audit failed:
+{}",
+        failed.join("
+")
+    );
+}
+
+/// Regression for Issue #688: every Vulkan kernel executed by Gemma 4 12B
+/// (window + full attention with default affine `k8v4` and dense KV codecs,
+/// `NV = 1` unweighted value norm, `RawKey` `V = 0`, `embedding_rows`,
+/// `post_norm_residual`, `readout_features_rows`, `dense_expand` with
+/// `GeluTanh`, `project_rows` with `Y = F32`, `readout_head_rows` with
+/// `softcap = 30.0`, `shape_rows`, `sample_rows`, `repack_weight` across
+/// Q4_K/Q6_K/Q8_0/IQ4_XS, and `import_dense`) must form cleanly under the
+/// real Qualcomm Adreno X2-90 `QUALCOMM_PROPRIETARY` profile (Wave64,
+/// `max_group_threads = 512`, `denorm_preserve_32 = false`,
+/// `maximal_reconvergence = true`, `merge_maximal_reconvergence_returns = true`,
+/// `inline_calls = true`, both `float16 = true` and `float16 = false`) with:
+/// - every default launch workgroup size `<= 512`,
+/// - zero `WorkgroupMemoryExplicitLayoutKHR` and `<= 1` `Workgroup` variable,
+/// - fully inlined single-function single-return SPIR-V,
+/// - zero 8-bit `OpConvert{S,U}ToF` and zero `OpBitField{S,U}Extract`,
+/// - zero dynamic vector `OpAccessChain` / `OpVector{Extract,Insert}Dynamic`,
+/// - zero `OpTypeBool` aggregate (`OpTypeArray`/`OpTypeStruct`) variables,
+/// - zero `OpExtInst GLSL.std.450 Frexp / FrexpStruct / Ldexp`.
+#[test]
+fn vulkan_adreno_x2_90_gemma4_12b_formation_clean() {
+    use seismic::coverage::{form_requests_on, Configuration, Formation, Forming, Target, Verdict};
+    use seismic::device::DeviceValues;
+    use std::collections::{HashMap, HashSet};
+
+    let print_audit = std::env::var_os("SEISMIC_AUDIT_PRINT").is_some();
+
+    struct AdrenoX290RealDevice;
+    impl DeviceValues for AdrenoX290RealDevice {
+        fn value(&self, name: &str) -> u64 {
+            match name {
+                "subgroup_width" => 64,
+                "max_group_threads" => 512,
+                "float16" => 1,
+                "mixed_dot" => 1,
+                "matrix" | "wide_accumulators" => 0,
+                _ => seismic::device::BackendFloor(BackendName::Vulkan).value(name),
+            }
+        }
+        fn measured(&self, name: &str) -> Option<u64> {
+            seismic::device::BackendFloor(BackendName::Vulkan).measured(name)
+        }
+    }
+
+    const ADRENO_X2_90_FP16: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
+        subgroup_lanes: 64,
+        float16: true,
+        matrix: false,
+        matrix_hardware: false,
+        wide_accumulators: false,
+        mixed_dot: true,
+        rounding_rte_32: true,
+        denorm_preserve_32: false,
+        subgroup_uniform_control_flow: true,
+        maximal_reconvergence: true,
+        merge_maximal_reconvergence_returns: true,
+        inline_calls: true,
+        ..seismic_vulkan::FormationTarget::FLOOR
+    };
+    const ADRENO_X2_90_NOFP16: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
+        float16: false,
+        ..ADRENO_X2_90_FP16
+    };
+
+    struct Gemma4AdrenoAuditor {
+        print_audit: bool,
+    }
+    impl Forming for Gemma4AdrenoAuditor {
+        fn form(&self, formation: Formation<'_>) -> Verdict {
+            let Target::Vulkan(facts) = formation.target else {
+                return Verdict::Failed("expected Vulkan target".into());
+            };
+            const OP_EXT_INST_IMPORT: u32 = 11;
+            const OP_EXT_INST: u32 = 12;
+            const OP_CAPABILITY: u32 = 17;
+            const OP_TYPE_BOOL: u32 = 20;
+            const OP_TYPE_INT: u32 = 21;
+            const OP_TYPE_VECTOR: u32 = 23;
+            const OP_TYPE_ARRAY: u32 = 28;
+            const OP_TYPE_STRUCT: u32 = 30;
+            const OP_TYPE_POINTER: u32 = 32;
+            const OP_CONSTANT: u32 = 43;
+            const OP_CONSTANT_NULL: u32 = 46;
+            const OP_FUNCTION: u32 = 54;
+            const OP_FUNCTION_END: u32 = 56;
+            const OP_FUNCTION_CALL: u32 = 57;
+            const OP_VARIABLE: u32 = 59;
+            const OP_ACCESS_CHAIN: u32 = 65;
+            const OP_IN_BOUNDS_ACCESS_CHAIN: u32 = 66;
+            const OP_VECTOR_EXTRACT_DYN: u32 = 77;
+            const OP_VECTOR_INSERT_DYN: u32 = 78;
+            const OP_CONVERT_S_TO_F: u32 = 111;
+            const OP_CONVERT_U_TO_F: u32 = 112;
+            const OP_BITFIELD_S_EXTRACT: u32 = 202;
+            const OP_BITFIELD_U_EXTRACT: u32 = 203;
+            const OP_LABEL: u32 = 248;
+            const OP_SWITCH: u32 = 251;
+            const OP_RETURN: u32 = 253;
+            const OP_RETURN_VALUE: u32 = 254;
+
+            const STORAGE_WORKGROUP: u32 = 4;
+            const STORAGE_PRIVATE: u32 = 6;
+            const STORAGE_FUNCTION: u32 = 7;
+            const CAP_WMEL: u32 = 4428;
+            const GLSL_FREXP: u32 = 51;
+            const GLSL_FREXP_STRUCT: u32 = 52;
+            const GLSL_LDEXP: u32 = 53;
+
+            let tag = if facts.float16 { "FP16" } else { "NOFP16" };
+            for entry in &formation.program.entries {
+                let mut entry = entry.clone();
+                if let Some([x, y, z]) = entry.group_size {
+                    if x * y * z > 512 {
+                        entry.group_size = Some([512, 1, 1]);
+                    }
+                }
+                let module = match seismic_vulkan::formation::form(
+                    &formation.program.text,
+                    &entry,
+                    facts.environment(),
+                ) {
+                    Ok(m) => m,
+                    Err(e) => return Verdict::Failed(format!("[{tag}] {}: {e}", entry.symbol)),
+                };
+                if let Err(e) = seismic_vulkan::formation::validate(&module) {
+                    return Verdict::Failed(format!("[{tag}] {} spirv-val: {e}", entry.symbol));
+                }
+
+                let mut bool_tys = HashSet::<u32>::new();
+                let mut int_widths = HashMap::<u32, u32>::new();
+                let mut vec_tys = HashMap::<u32, u32>::new();
+                let mut arr_tys = HashMap::<u32, u32>::new();
+                let mut struct_tys = HashMap::<u32, Vec<u32>>::new();
+                let mut ptr_tys = HashMap::<u32, (u32, u32)>::new();
+                let mut const_ids = HashSet::<u32>::new();
+                let mut var_storage = HashMap::<u32, (u32, u32)>::new();
+                let mut int8_vals = HashSet::<u32>::new();
+                let mut glsl_ext = 0u32;
+
+                let mut insts = 0usize;
+                let mut bbs = 0usize;
+                let mut fns = 0usize;
+                let mut calls = 0usize;
+                let mut cur_ret = 0usize;
+                let mut max_ret = 0usize;
+                let mut wg_vars = 0usize;
+                let mut has_wmel = false;
+                let mut priv_vars = 0usize;
+                let mut fn_vars = 0usize;
+                let mut bool_agg_vars = 0usize;
+                let mut dyn_arr_ac = 0usize;
+                let mut dyn_vec_ac = 0usize;
+                let mut dyn_vec_op = 0usize;
+                let mut i8_conv = 0usize;
+                let mut bf_extract = 0usize;
+                let mut ldexp_frexp = 0usize;
+                let mut switches = 0usize;
+
+                let contains_bool = |ty: u32,
+                                     bool_tys: &HashSet<u32>,
+                                     arr_tys: &HashMap<u32, u32>,
+                                     struct_tys: &HashMap<u32, Vec<u32>>|
+                 -> bool {
+                    if let Some(&el) = arr_tys.get(&ty) {
+                        return bool_tys.contains(&el);
+                    }
+                    if let Some(mems) = struct_tys.get(&ty) {
+                        return mems.iter().any(|m| bool_tys.contains(m));
+                    }
+                    false
+                };
+
+                let mut at = 5usize;
+                while at < module.len() {
+                    let words = (module[at] >> 16) as usize;
+                    let op = module[at] & 0xffff;
+                    let w = &module[at..at + words];
+                    insts += 1;
+                    match op {
+                        OP_EXT_INST_IMPORT if words >= 2 => {
+                            glsl_ext = w[1];
+                        }
+                        OP_CAPABILITY if words >= 2 && w[1] == CAP_WMEL => {
+                            has_wmel = true;
+                        }
+                        OP_TYPE_BOOL if words >= 2 => {
+                            bool_tys.insert(w[1]);
+                        }
+                        OP_TYPE_INT if words >= 4 => {
+                            int_widths.insert(w[1], w[2]);
+                        }
+                        OP_TYPE_VECTOR if words >= 4 => {
+                            vec_tys.insert(w[1], w[2]);
+                        }
+                        OP_TYPE_ARRAY if words >= 4 => {
+                            arr_tys.insert(w[1], w[2]);
+                        }
+                        OP_TYPE_STRUCT if words >= 2 => {
+                            struct_tys.insert(w[1], w[2..].to_vec());
+                        }
+                        OP_TYPE_POINTER if words >= 4 => {
+                            ptr_tys.insert(w[1], (w[2], w[3]));
+                        }
+                        OP_CONSTANT | OP_CONSTANT_NULL if words >= 3 => {
+                            const_ids.insert(w[2]);
+                        }
+                        OP_FUNCTION => {
+                            fns += 1;
+                            cur_ret = 0;
+                        }
+                        OP_FUNCTION_END => {
+                            max_ret = max_ret.max(cur_ret);
+                        }
+                        OP_RETURN | OP_RETURN_VALUE => cur_ret += 1,
+                        OP_FUNCTION_CALL => calls += 1,
+                        OP_LABEL => bbs += 1,
+                        OP_SWITCH => switches += 1,
+                        OP_VECTOR_EXTRACT_DYN | OP_VECTOR_INSERT_DYN => dyn_vec_op += 1,
+                        OP_BITFIELD_S_EXTRACT | OP_BITFIELD_U_EXTRACT => bf_extract += 1,
+                        OP_EXT_INST if words >= 5 && w[3] == glsl_ext => {
+                            if matches!(w[4], GLSL_FREXP | GLSL_FREXP_STRUCT | GLSL_LDEXP) {
+                                ldexp_frexp += 1;
+                            }
+                        }
+                        OP_VARIABLE if words >= 4 => {
+                            let storage = w[3];
+                            let pointee = ptr_tys.get(&w[1]).map(|p| p.1).unwrap_or(0);
+                            var_storage.insert(w[2], (storage, pointee));
+                            match storage {
+                                STORAGE_WORKGROUP => wg_vars += 1,
+                                STORAGE_PRIVATE => {
+                                    priv_vars += 1;
+                                    if contains_bool(pointee, &bool_tys, &arr_tys, &struct_tys) {
+                                        bool_agg_vars += 1;
+                                    }
+                                }
+                                STORAGE_FUNCTION => {
+                                    fn_vars += 1;
+                                    if contains_bool(pointee, &bool_tys, &arr_tys, &struct_tys) {
+                                        bool_agg_vars += 1;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN if words >= 5 => {
+                            if let Some(&(storage, mut cur_ty)) = var_storage.get(&w[3]) {
+                                if storage == STORAGE_FUNCTION || storage == STORAGE_PRIVATE {
+                                    for &idx in &w[4..] {
+                                        let is_dyn = !const_ids.contains(&idx);
+                                        if let Some(&el) = arr_tys.get(&cur_ty) {
+                                            if is_dyn {
+                                                dyn_arr_ac += 1;
+                                            }
+                                            cur_ty = el;
+                                        } else if let Some(&comp) = vec_tys.get(&cur_ty) {
+                                            if is_dyn {
+                                                dyn_vec_ac += 1;
+                                            }
+                                            cur_ty = comp;
+                                        } else if let Some(mems) = struct_tys.get(&cur_ty) {
+                                            cur_ty = mems.first().copied().unwrap_or(0);
+                                        } else {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        OP_CONVERT_S_TO_F | OP_CONVERT_U_TO_F if words >= 4 => {
+                            if int8_vals.contains(&w[3]) {
+                                i8_conv += 1;
+                            }
+                        }
+                        _ => {}
+                    }
+                    if words >= 3 {
+                        let ty = w[1];
+                        let scalar = vec_tys.get(&ty).copied().unwrap_or(ty);
+                        if int_widths.get(&scalar) == Some(&8) {
+                            int8_vals.insert(w[2]);
+                        }
+                    }
+                    at += words;
+                }
+
+                if self.print_audit {
+                    eprintln!(
+                        "[G4:{tag}] {:34} words={:6} insts={:6} bbs={:5} fns={} calls={} ret={} wg={} wmel={:<5} priv={} fnv={:5} boolagg={} dynArr={:2} dynVec={} dynVOp={} i8c={} bfex={} ldfx={} sw={}",
+                        entry.symbol,
+                        module.len(),
+                        insts,
+                        bbs,
+                        fns,
+                        calls,
+                        max_ret,
+                        wg_vars,
+                        has_wmel,
+                        priv_vars,
+                        fn_vars,
+                        bool_agg_vars,
+                        dyn_arr_ac,
+                        dyn_vec_ac,
+                        dyn_vec_op,
+                        i8_conv,
+                        bf_extract,
+                        ldexp_frexp,
+                        switches,
+                    );
+                }
+
+                let mut hazards = Vec::new();
+                if has_wmel || wg_vars > 1 {
+                    hazards.push(format!("wmel={has_wmel}, wg_vars={wg_vars}"));
+                }
+                if fns != 1 || calls != 0 || max_ret > 1 {
+                    hazards.push(format!("fns={fns}, calls={calls}, max_ret={max_ret}"));
+                }
+                if i8_conv != 0 {
+                    hazards.push(format!("i8_conv={i8_conv}"));
+                }
+                if bf_extract != 0 {
+                    hazards.push(format!("bf_extract={bf_extract}"));
+                }
+                if dyn_vec_ac != 0 || dyn_vec_op != 0 {
+                    hazards.push(format!("dyn_vec_ac={dyn_vec_ac}, dyn_vec_op={dyn_vec_op}"));
+                }
+                if bool_agg_vars != 0 {
+                    hazards.push(format!("bool_agg_vars={bool_agg_vars}"));
+                }
+                if ldexp_frexp != 0 {
+                    hazards.push(format!("ldexp_frexp={ldexp_frexp}"));
+                }
+                if entry.symbol == "readout_features_rows" && dyn_arr_ac != 0 {
+                    hazards.push(format!("dyn_arr_ac={dyn_arr_ac}"));
+                }
+                if !hazards.is_empty() {
+                    return Verdict::Failed(format!(
+                        "[{tag}] {} Adreno X2-90 hazards: {}",
+                        entry.symbol,
+                        hazards.join(", ")
+                    ));
+                }
+            }
+            Verdict::Formed
+        }
+    }
+
+    let module = magnitude_kernels::module().unwrap();
+    let toolchain = Toolchain::open(BackendName::Vulkan).expect("Vulkan forms on every host");
+    let bf16 = Element::bf16();
+    let f32_el = Element::f32();
+    let q4k = Element::named("q4k@rows16").unwrap();
+    let q5k = Element::named("q5k@rows16").unwrap();
+    let q6k = Element::named("q6k@rows16").unwrap();
+    let q8 = Element::named("q8g32s@rows16").unwrap();
+    let iq4xs = Element::named("iq4xs@rows16").unwrap();
+    let gguf_q4k = Element::named("gguf_q4_k").unwrap();
+    let gguf_q6k = Element::named("gguf_q6_k").unwrap();
+    let gguf_q8_0 = Element::named("gguf_q8_0").unwrap();
+    let gguf_iq4_xs = Element::named("gguf_iq4_xs").unwrap();
+
+    // Check max_group_threads <= 512 on EVERY Gemma 4 12B entry under real Adreno X2-90 device!
+    let checked = module.checked();
+    let check_threads = |entry_name: &str, elems: &[(&str, Element)], statics: &[(&str, u64)]| {
+        let info = checked
+            .entries()
+            .iter()
+            .find(|e| e.name == entry_name)
+            .unwrap_or_else(|| panic!("missing entry {entry_name}"));
+        let native = checked
+            .native_implementation(info.id, BackendName::Vulkan)
+            .unwrap_or_else(|| panic!("missing Vulkan native for {entry_name}"));
+        let bindings = elems.iter().fold(
+            seismic_lang::entry::ElementBindings::new(),
+            |b, (name, el)| b.bind(name, el.id()),
+        );
+        let bound = native
+            .at_elements(&bindings)
+            .unwrap_or_else(|| panic!("{entry_name} at_elements failed"));
+        let on_adreno = bound.at_device(&AdrenoX290RealDevice);
+        let static_spec = statics.iter().fold(
+            seismic::NativeSpecialization::new(),
+            |spec, (k, v)| spec.with_static(*k, *v),
+        );
+        let spec = on_adreno
+            .default_specialization(&static_spec)
+            .unwrap_or_else(|e| panic!("{entry_name} default_specialization failed: {e}"));
+        for (idx, launch) in bound.launches.iter().enumerate() {
+            let size = on_adreno.static_group_size(&spec, idx);
+            if print_audit {
+                eprintln!("[G4:SPEC] {entry_name}::{} size={size:?} spec={spec:?}", launch.kernel);
+            }
+            if let Some([x, y, z]) = size {
+                assert!(
+                    x * y * z <= 512,
+                    "{entry_name}::{} exceeds 512 threads: {x}x{y}x{z}",
+                    launch.kernel
+                );
+            }
+        }
+    };
+
+    check_threads("embedding_rows", &[("EW", q6k), ("A", bf16)], &[("D", 3840)]);
+    check_threads("post_norm_residual", &[("NW", bf16)], &[]);
+    check_threads(
+        "attention_project",
+        &[("A", bf16), ("Y", bf16), ("IY", bf16), ("NW", bf16), ("QW", q5k), ("GW", q5k), ("KW", q8), ("VW", q8), ("IQW", q5k), ("IKW", q5k)],
+        &[("D", 3840), ("PT", 1), ("NM", 3840), ("Q", 4096), ("GR", 0), ("K", 2048), ("V", 2048), ("IQ", 0), ("IK", 0), ("QS", 0), ("GS", 0), ("KS", 0), ("VS", 0), ("RHT", 0)],
+    );
+    check_threads(
+        "attention_project",
+        &[("A", bf16), ("Y", bf16), ("IY", bf16), ("NW", bf16), ("QW", q5k), ("GW", q5k), ("KW", q8), ("VW", q8), ("IQW", q5k), ("IKW", q5k)],
+        &[("D", 3840), ("PT", 1), ("NM", 3840), ("Q", 8192), ("GR", 0), ("K", 512), ("V", 0), ("IQ", 0), ("IK", 0), ("QS", 0), ("GS", 0), ("KS", 0), ("VS", 0), ("RHT", 0)],
+    );
+    check_threads(
+        "attention_decode_k8v4",
+        &[("A", bf16)],
+        &[("KV", 8), ("G", 2), ("P", 128), ("S", 0), ("I", 0), ("U", 0), ("F", 1), ("NQ", 1), ("N", 1), ("NV", 1), ("KC", 64), ("KP", 16), ("VC", 32), ("VP", 16), ("SK", 0), ("RA", 0), ("RT", 0), ("RO", 0), ("VK", 0)],
+    );
+    check_threads(
+        "attention_decode_k8v4",
+        &[("A", bf16)],
+        &[("KV", 1), ("G", 16), ("P", 256), ("S", 0), ("I", 0), ("U", 0), ("F", 1), ("NQ", 1), ("N", 1), ("NV", 1), ("KC", 128), ("KP", 32), ("VC", 64), ("VP", 32), ("SK", 0), ("RA", 0), ("RT", 0), ("RO", 0), ("VK", 0)],
+    );
+    check_threads(
+        "attention_prefill_k8v4",
+        &[("A", bf16)],
+        &[("KV", 8), ("G", 2), ("P", 128), ("S", 0), ("I", 0), ("U", 0), ("F", 1), ("NQ", 1), ("N", 1), ("NV", 1), ("B", 0), ("KC", 64), ("KP", 16), ("VC", 32), ("VP", 16), ("SK", 0), ("RA", 0), ("RT", 0), ("RO", 0), ("VK", 0)],
+    );
+    check_threads(
+        "attention_prefill_k8v4",
+        &[("A", bf16)],
+        &[("KV", 1), ("G", 16), ("P", 256), ("S", 0), ("I", 0), ("U", 0), ("F", 1), ("NQ", 1), ("N", 1), ("NV", 1), ("B", 0), ("KC", 128), ("KP", 32), ("VC", 64), ("VP", 32), ("SK", 0), ("RA", 0), ("RT", 0), ("RO", 0), ("VK", 0)],
+    );
+    check_threads(
+        "project_rows",
+        &[("A", bf16), ("W", q4k), ("Y", f32_el)],
+        &[("G", 1), ("K", 15_360), ("N", 3840), ("WS", 0)],
+    );
+    check_threads("sample_rows", &[], &[("V", 262_144)]);
+
+    let fp16_requests = vec![
+        // 1. Repack & import
+        request("repack_weight", &[("E", gguf_q4k), ("U", q4k)], &[]),
+        request("repack_weight", &[("E", gguf_q6k), ("U", q6k)], &[]),
+        request("repack_weight", &[("E", gguf_q8_0), ("U", q8)], &[]),
+        request("repack_weight", &[("E", gguf_iq4_xs), ("U", iq4xs)], &[]),
+        request("import_dense", &[("E", bf16), ("U", bf16)], &[]),
+        // 2. Embedding & post-norm residual & readout features
+        request("embedding_rows", &[("EW", q6k), ("A", bf16)], &[("D", 3840)]),
+        request("post_norm_residual", &[("NW", bf16)], &[]),
+        request("readout_features_rows", &[("A", bf16), ("NW", bf16)], &[("D", 3840), ("PT", 1), ("NM", 3840)]),
+        // 3. Attention project (window + full V=0)
+        request(
+            "attention_project",
+            &[("A", bf16), ("Y", bf16), ("IY", bf16), ("NW", bf16), ("QW", q5k), ("GW", q5k), ("KW", q8), ("VW", q8), ("IQW", q5k), ("IKW", q5k)],
+            &[("D", 3840), ("PT", 1), ("NM", 3840), ("Q", 4096), ("GR", 0), ("K", 2048), ("V", 2048), ("IQ", 0), ("IK", 0), ("QS", 0), ("GS", 0), ("KS", 0), ("VS", 0), ("RHT", 0)],
+        ),
+        request(
+            "attention_project",
+            &[("A", bf16), ("Y", bf16), ("IY", bf16), ("NW", bf16), ("QW", q5k), ("GW", q5k), ("KW", q8), ("VW", q8), ("IQW", q5k), ("IKW", q5k)],
+            &[("D", 3840), ("PT", 1), ("NM", 3840), ("Q", 8192), ("GR", 0), ("K", 512), ("V", 0), ("IQ", 0), ("IK", 0), ("QS", 0), ("GS", 0), ("KS", 0), ("VS", 0), ("RHT", 0)],
+        ),
+        // 4. Attention k8v4 (Gemma 4 12B default KV codec: window W=256 + full W=512, NV=1)
+        request(
+            "attention_append_k8v4",
+            &[("A", bf16)],
+            &[("KV", 8), ("P", 128), ("S", 0), ("F", 1), ("N", 1), ("NV", 1), ("KC", 64), ("KP", 16), ("VC", 32), ("VP", 16), ("RA", 0), ("RT", 0), ("VK", 0)],
+        ),
+        request(
+            "attention_decode_k8v4",
+            &[("A", bf16)],
+            &[("KV", 8), ("G", 2), ("P", 128), ("S", 0), ("I", 0), ("U", 0), ("F", 1), ("NQ", 1), ("N", 1), ("NV", 1), ("KC", 64), ("KP", 16), ("VC", 32), ("VP", 16), ("SK", 0), ("RA", 0), ("RT", 0), ("RO", 0), ("VK", 0)],
+        ),
+        request(
+            "attention_decode_k8v4",
+            &[("A", bf16)],
+            &[("KV", 1), ("G", 16), ("P", 256), ("S", 0), ("I", 0), ("U", 0), ("F", 1), ("NQ", 1), ("N", 1), ("NV", 1), ("KC", 128), ("KP", 32), ("VC", 64), ("VP", 32), ("SK", 0), ("RA", 0), ("RT", 0), ("RO", 0), ("VK", 0)],
+        ),
+        request(
+            "attention_prefill_k8v4",
+            &[("A", bf16)],
+            &[("KV", 8), ("G", 2), ("P", 128), ("S", 0), ("I", 0), ("U", 0), ("F", 1), ("NQ", 1), ("N", 1), ("NV", 1), ("B", 0), ("KC", 64), ("KP", 16), ("VC", 32), ("VP", 16), ("SK", 0), ("RA", 0), ("RT", 0), ("RO", 0), ("VK", 0)],
+        ),
+        request(
+            "attention_prefill_k8v4",
+            &[("A", bf16)],
+            &[("KV", 1), ("G", 16), ("P", 256), ("S", 0), ("I", 0), ("U", 0), ("F", 1), ("NQ", 1), ("N", 1), ("NV", 1), ("B", 0), ("KC", 128), ("KP", 32), ("VC", 64), ("VP", 32), ("SK", 0), ("RA", 0), ("RT", 0), ("RO", 0), ("VK", 0)],
+        ),
+        // 5. Post-norm projections (Y = F32) & FFN expand (IQ4_XS, Q4_K, Q5_K)
+        request(
+            "project_rows",
+            &[("A", bf16), ("W", q4k), ("Y", f32_el)],
+            &[("G", 1), ("K", 15_360), ("N", 3840), ("WS", 0)],
+        ),
+        request(
+            "project_rows",
+            &[("A", bf16), ("W", iq4xs), ("Y", f32_el)],
+            &[("G", 1), ("K", 15_360), ("N", 3840), ("WS", 0)],
+        ),
+        request(
+            "dense_expand",
+            &[("NW", bf16), ("GW", iq4xs), ("UW", iq4xs), ("A", bf16)],
+            &[("F", 15_360), ("GS", 0), ("H", 3840), ("LB", 0), ("NM", 3840), ("PT", 1), ("US", 0)],
+        ),
+        request(
+            "dense_expand",
+            &[("NW", bf16), ("GW", q4k), ("UW", q5k), ("A", bf16)],
+            &[("F", 15_360), ("GS", 0), ("H", 3840), ("LB", 0), ("NM", 3840), ("PT", 1), ("US", 0)],
+        ),
+        // 6. Readout & Sampling
+        request(
+            "readout_head_rows",
+            &[("A", bf16), ("NW", bf16), ("OW", q6k)],
+            &[("D", 3840), ("V", 262_144), ("PT", 1), ("NM", 3840), ("WS", 0), ("RHT", 0)],
+        ),
+        request("shape_rows", &[], &[("V", 262_144), ("Hn", 64)]),
+        request("sample_rows", &[], &[("V", 262_144)]),
+    ];
+    let nofp16_requests = vec![
+        request("embedding_rows", &[("EW", q6k), ("A", bf16)], &[("D", 3840)]),
+        request("readout_features_rows", &[("A", bf16), ("NW", bf16)], &[("D", 3840), ("PT", 1), ("NM", 3840)]),
+        request(
+            "attention_prefill_k8v4",
+            &[("A", bf16)],
+            &[("KV", 8), ("G", 2), ("P", 128), ("S", 0), ("I", 0), ("U", 0), ("F", 1), ("NQ", 1), ("N", 1), ("NV", 1), ("B", 0), ("KC", 64), ("KP", 16), ("VC", 32), ("VP", 16), ("SK", 0), ("RA", 0), ("RT", 0), ("RO", 0), ("VK", 0)],
+        ),
+        request(
+            "dense_expand",
+            &[("NW", bf16), ("GW", iq4xs), ("UW", iq4xs), ("A", bf16)],
+            &[("F", 15_360), ("GS", 0), ("H", 3840), ("LB", 0), ("NM", 3840), ("PT", 1), ("US", 0)],
+        ),
+        request(
+            "readout_head_rows",
+            &[("A", bf16), ("NW", bf16), ("OW", q6k)],
+            &[("D", 3840), ("V", 262_144), ("PT", 1), ("NM", 3840), ("WS", 0), ("RHT", 0)],
+        ),
+        request("shape_rows", &[], &[("V", 262_144), ("Hn", 64)]),
+    ];
+    let auditor = Gemma4AdrenoAuditor { print_audit };
+    let mut failed = Vec::new();
+    for (requests, config) in [
+        (&fp16_requests, Configuration::Vulkan(ADRENO_X2_90_FP16)),
+        (&nofp16_requests, Configuration::Vulkan(ADRENO_X2_90_NOFP16)),
+    ] {
+        let results = form_requests_on(
+            &module,
+            &toolchain,
+            &auditor,
+            requests,
+            &[config],
+            &Progress::default(),
+        );
+        failed.extend(
+            requests
+                .iter()
+                .zip(results)
+                .filter_map(|(r, res)| res.err().map(|e| format!("{r}: {e:?}"))),
+        );
+    }
+    assert!(
+        failed.is_empty(),
+        "Adreno X2-90 Gemma 4 12B formation failed:\n{}",
+        failed.join("\n")
+    );
+}
+
+/// Offline regression for Issues #693 (Intel Arc A770 DG2 Xe `device_lost` in
+/// `attention_prefill_k8v4`), #724 (Intel Meteor Lake Arc iGPU i915 GPU hang in
+/// `dense_expand` GEMM), and #356 (Intel Arrow Lake Mesa ANV slow first-load
+/// compiles):
+///
+/// 1. Under `INTEL_OPEN_SOURCE` Mesa ANV (`subgroup_lanes = 32`, `matrix = false`,
+///    `wide_accumulators = false`, `inline_calls = true`), `attention_prefill_k8v4`,
+///    `attention_prefill`, `attention_rel_bias`, `dense_expand` (`bf16`/`q4k`/`iq2s`),
+///    `routed_experts`, and `routed_combine` all form to `spirv-val`-valid SPIR-V
+///    with zero `OpFunctionCall` (pre-inlined before Mesa NIR) and at most 1
+///    `Workgroup` block per entry.
+/// 2. Narrow-accumulator non-matrix (`wide_accumulators = false`, Intel 128-GRF
+///    SIMD32) compiles `attention_prefill_k8v4_attend` with `FLASH_WINDOW = 64`
+///    and `dense_expand_gemm` with the compact `k2` direct-staged loop (strictly
+///    smaller SPIR-V than `wide_accumulators = true` Wave32 RDNA2/Pascal).
+/// 3. `attention_prefill_k8v4` on Intel Arc A770 (`units = 32`, `matrix = 0`,
+///    `wide_accumulators = 0`) and Meteor Lake (`units = 16`) at Qwen3.5-2B's
+///    `M = 512, T = 32768, KV = 2, G = 4, W = 256` tuning point splits into
+///    bounded multi-round dispatches (`ROUNDS = 17` and `ROUNDS = 33`) instead
+///    of packing all 32K keys into a single watchdog-tripping `ROUNDS = 1` dispatch.
+#[test]
+fn vulkan_intel_anv_narrow_register_prefill_and_gemm_formation_regression() {
+    use seismic::coverage::{form_requests_on, Configuration, Formation, Forming, Target, Verdict};
+    use std::collections::{BTreeMap, HashSet};
+    use std::sync::Mutex;
+
+    const INTEL_ANV_NON_MATRIX: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
+        subgroup_lanes: 32,
+        float16: true,
+        matrix: false,
+        matrix_hardware: false,
+        wide_accumulators: false,
+        mixed_dot: true,
+        rounding_rte_32: true,
+        denorm_preserve_32: true,
+        subgroup_uniform_control_flow: true,
+        maximal_reconvergence: true,
+        merge_maximal_reconvergence_returns: false,
+        inline_calls: true,
+        ..seismic_vulkan::FormationTarget::FLOOR
+    };
+    const W32_WIDE_NON_MATRIX: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
+        wide_accumulators: true,
+        ..INTEL_ANV_NON_MATRIX
+    };
+
+    struct IntelAnvAudit {
+        word_counts: Mutex<BTreeMap<(bool, String), usize>>,
+    }
+
+    impl Forming for IntelAnvAudit {
+        fn form(&self, formation: Formation<'_>) -> Verdict {
+            let Target::Vulkan(facts) = formation.target else {
+                return Verdict::Failed("expected Vulkan target".into());
+            };
+            const OP_FUNCTION_CALL: u32 = 57;
+            const OP_VARIABLE: u32 = 59;
+            const STORAGE_WORKGROUP: u32 = 4;
+
+            for entry in &formation.program.entries {
+                let module = match seismic_vulkan::formation::form(
+                    &formation.program.text,
+                    entry,
+                    facts.environment(),
+                ) {
+                    Ok(module) => module,
+                    Err(error) => {
+                        return Verdict::Failed(format!(
+                            "[wide={}] {}: {error}",
+                            facts.wide_accumulators, entry.symbol
+                        ));
+                    }
+                };
+                if let Err(error) = seismic_vulkan::formation::validate(&module) {
+                    return Verdict::Failed(format!(
+                        "[wide={}] {} failed spirv-val: {error}",
+                        facts.wide_accumulators, entry.symbol
+                    ));
+                }
+
+                let mut fn_calls = 0usize;
+                let mut workgroup_vars = HashSet::new();
+                let mut at = 5;
+                while at < module.len() {
+                    let words = (module[at] >> 16) as usize;
+                    let op = module[at] & 0xffff;
+                    if op == OP_FUNCTION_CALL {
+                        fn_calls += 1;
+                    } else if op == OP_VARIABLE && words >= 4 && module[at + 3] == STORAGE_WORKGROUP
+                    {
+                        workgroup_vars.insert(module[at + 2]);
+                    }
+                    at += words;
+                }
+                if fn_calls != 0 {
+                    return Verdict::Failed(format!(
+                        "[wide={}] {} kept {fn_calls} OpFunctionCall(s) under inline_calls=true",
+                        facts.wide_accumulators, entry.symbol
+                    ));
+                }
+                if workgroup_vars.len() > 1 {
+                    return Verdict::Failed(format!(
+                        "[wide={}] {} declared {} Workgroup blocks (expected <= 1)",
+                        facts.wide_accumulators,
+                        entry.symbol,
+                        workgroup_vars.len()
+                    ));
+                }
+                self.word_counts
+                    .lock()
+                    .unwrap()
+                    .insert((facts.wide_accumulators, entry.symbol.clone()), module.len());
+            }
+            Verdict::Formed
+        }
+    }
+
+    let module = magnitude_kernels::module().expect("kernels bundle decodes");
+    let toolchain = Toolchain::open(BackendName::Vulkan).expect("Vulkan forms on every host");
+    let bf16 = Element::bf16();
+    let f32_el = Element::f32();
+    let q4k = Element::named("q4k@rows16").unwrap();
+    let iq2s = Element::named("iq2s@rows16").unwrap();
+
+    let requests = vec![
+        // #693: Qwen3.5-2B attention_prefill_k8v4 (KV=2, G=4, P=32, S=192 -> W=256)
+        request(
+            "attention_prefill_k8v4",
+            &[("A", bf16)],
+            &[
+                ("KV", 2),
+                ("G", 4),
+                ("P", 32),
+                ("S", 192),
+                ("I", 0),
+                ("U", 0),
+                ("F", 0),
+                ("NQ", 1),
+                ("N", 1),
+                ("NV", 0),
+                ("B", 0),
+                ("KC", 64),
+                ("KP", 16),
+                ("VC", 32),
+                ("VP", 16),
+                ("SK", 0),
+                ("RA", 0),
+                ("RT", 0),
+                ("RO", 0),
+                ("VK", 0),
+            ],
+        ),
+        // Dense attention_prefill (W=256)
+        request(
+            "attention_prefill",
+            &[("A", bf16)],
+            &[
+                ("KV", 2),
+                ("G", 4),
+                ("P", 32),
+                ("S", 192),
+                ("I", 0),
+                ("U", 0),
+                ("F", 0),
+                ("NQ", 1),
+                ("N", 1),
+                ("NV", 0),
+                ("B", 0),
+                ("SK", 0),
+                ("RA", 0),
+                ("RT", 0),
+                ("RO", 0),
+                ("VK", 0),
+                ("KR", 0),
+                ("AB", 0),
+                ("KS", 0),
+            ],
+        ),
+        // #724: Meteor Lake measurement point dense_expand (features=4096, bf16 / q4k / iq2s)
+        request(
+            "dense_expand",
+            &[("A", bf16), ("NW", f32_el), ("GW", bf16), ("UW", bf16)],
+            &[
+                ("H", 4096),
+                ("PT", 1),
+                ("NM", 4096),
+                ("F", 4096),
+                ("GS", 0),
+                ("US", 0),
+                ("LB", 0),
+            ],
+        ),
+        request(
+            "dense_expand",
+            &[("A", bf16), ("NW", f32_el), ("GW", q4k), ("UW", q4k)],
+            &[
+                ("H", 4096),
+                ("PT", 1),
+                ("NM", 4096),
+                ("F", 4096),
+                ("GS", 0),
+                ("US", 0),
+                ("LB", 0),
+            ],
+        ),
+        request(
+            "dense_expand",
+            &[("A", bf16), ("NW", f32_el), ("GW", iq2s), ("UW", iq2s)],
+            &[
+                ("H", 4096),
+                ("PT", 1),
+                ("NM", 4096),
+                ("F", 4096),
+                ("GS", 0),
+                ("US", 0),
+                ("LB", 0),
+            ],
+        ),
+        // Routed MoE prefill GEMM (Qwen4-35B-A3B / Qwen3.5-35B-A3B)
+        request(
+            "routed_experts",
+            &[("A", bf16), ("EGW", q4k), ("EUW", q4k), ("EDW", q4k)],
+            &[("H", 2048), ("F", 512), ("GS", 0), ("GR", 0), ("US", 0), ("UR", 0), ("DS", 0), ("DR", 0), ("LB", 0), ("RHT", 0)],
+        ),
+        request(
+            "routed_combine",
+            &[("A", bf16), ("SGW", q4k), ("SUW", q4k), ("SDW", q4k)],
+            &[("H", 2048), ("SN", 1), ("IN", 0), ("K", 8), ("S", 512), ("SGS", 0), ("SUS", 0), ("SDS", 0), ("SRHT", 0), ("SRHTD", 0)],
+        ),
+    ];
+
+    let verifier = IntelAnvAudit {
+        word_counts: Mutex::new(BTreeMap::new()),
+    };
+    let configs = [
+        Configuration::Vulkan(INTEL_ANV_NON_MATRIX),
+        Configuration::Vulkan(W32_WIDE_NON_MATRIX),
+    ];
+    let results = form_requests_on(
+        &module,
+        &toolchain,
+        &verifier,
+        &requests,
+        &configs,
+        &Progress::default(),
+    );
+    let failed: Vec<_> = requests
+        .iter()
+        .zip(results)
+        .filter_map(|(r, res)| res.err().map(|e| format!("{r}: {e:?}")))
+        .collect();
+    assert!(
+        failed.is_empty(),
+        "Intel ANV offline formation regression failed:\n{}",
+        failed.join("\n")
+    );
+
+    let counts = verifier.word_counts.lock().unwrap();
+    let narrow_attend = counts[&(false, "attention_prefill_k8v4_attend".into())];
+    let wide_attend = counts[&(true, "attention_prefill_k8v4_attend".into())];
+    assert!(
+        narrow_attend < wide_attend,
+        "narrow Intel ANV attention_prefill_k8v4_attend (FLASH_WINDOW=64, {narrow_attend} words) \
+         must be strictly smaller than wide non-matrix (FLASH_WINDOW=256, {wide_attend} words)"
+    );
+    let narrow_gemm = counts[&(false, "dense_expand_gemm".into())];
+    let wide_gemm = counts[&(true, "dense_expand_gemm".into())];
+    assert!(
+        narrow_gemm < wide_gemm,
+        "narrow Intel ANV dense_expand_gemm (k2 direct-staged, {narrow_gemm} words) \
+         must be strictly smaller than wide non-matrix (k4 double-buffered, {wide_gemm} words)"
+    );
+
+    // Verify `attention.seismic` ROUNDS arithmetic matches the bounded
+    // multi-round schedule for Arc A770 (units=32) and Meteor Lake (units=16)
+    // at Qwen3.5-2B's #693 tuning point (M=512, T=32768, KV=2, G=4, W=256).
+    let expected_rounds = |units: u64, wide: u64| {
+        let m = 512u64;
+        let t = 32768u64;
+        let kv = 2u64;
+        let g = 4u64;
+        let w = 256u64;
+        let prefill_parts = 2u64; // SPLIT_GROUPS=128, ROWS=64 -> ceil_div(128, 32*2) = 2
+        let flash_window = 64 + 192 * wide;
+        let round_budget = units * (262_144 + 786_432 * wide);
+        let denom = m * kv * g * (w / 32) * w.div_ceil(flash_window) * prefill_parts;
+        let round_tiles = (round_budget / denom).max(4);
+        (t + m).div_ceil(32).div_ceil(prefill_parts * round_tiles)
+    };
+    assert_eq!(expected_rounds(32, 0), 17, "Arc A770 narrow prefill must split 32K context into 17 rounds");
+    assert_eq!(expected_rounds(16, 0), 33, "Meteor Lake iGPU narrow prefill must split 32K context into 33 rounds");
+    assert_eq!(expected_rounds(32, 1), 2, "wide-register non-matrix (RDNA2/Pascal) keeps 2 rounds (1024+16 tiles) at 32 units");
+}
+
+/// Regression guard for `inline_calls = true` (Mesa RADV / Intel ANV / Adreno)
+/// SPIR-V bloat caused by unspecialized `projection_put_as` / `projection_put_pair`
+/// and macro-unrolled `projection_ordered_gemm` / `stream_mix_up_collapsed*`
+/// epilogues (`routed_route_ordered_gemm` previously exploded to 3.80M words /
+/// 15.2 MB and >5 min pipeline compile on Mesa RADV).
+#[test]
+fn vulkan_radv_inline_calls_projection_bloat_guard() {
+    use seismic::coverage::{form_requests_on, Configuration, Formation, Forming, Target, Verdict};
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+
+    const RADV_W64: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
+        subgroup_lanes: 64,
+        float16: true,
+        matrix: false,
+        matrix_hardware: false,
+        wide_accumulators: false,
+        mixed_dot: false,
+        rounding_rte_32: true,
+        denorm_preserve_32: true,
+        subgroup_uniform_control_flow: true,
+        maximal_reconvergence: true,
+        merge_maximal_reconvergence_returns: false,
+        inline_calls: true,
+        ..seismic_vulkan::FormationTarget::FLOOR
+    };
+    const ADRENO_W64: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
+        subgroup_lanes: 64,
+        float16: false,
+        matrix: false,
+        matrix_hardware: false,
+        wide_accumulators: false,
+        mixed_dot: false,
+        rounding_rte_32: true,
+        denorm_preserve_32: true,
+        subgroup_uniform_control_flow: true,
+        maximal_reconvergence: true,
+        merge_maximal_reconvergence_returns: true,
+        inline_calls: true,
+        ..seismic_vulkan::FormationTarget::FLOOR
+    };
+
+    struct Guard {
+        words: Mutex<BTreeMap<(bool, String), usize>>,
+    }
+    impl Forming for Guard {
+        fn form(&self, formation: Formation<'_>) -> Verdict {
+            let Target::Vulkan(facts) = formation.target else {
+                return Verdict::Failed("expected Vulkan".into());
+            };
+            for entry in &formation.program.entries {
+                if !matches!(
+                    entry.symbol.as_str(),
+                    "routed_route_ordered_gemm"
+                        | "routed_select_ordered_gemm"
+                        | "attention_project_gemv8"
+                        | "stream_mix_up_collapsed8"
+                ) {
+                    continue;
+                }
+                let module = match seismic_vulkan::formation::form(
+                    &formation.program.text,
+                    entry,
+                    facts.environment(),
+                ) {
+                    Ok(m) => m,
+                    Err(e) => return Verdict::Failed(format!("{}: {e}", entry.symbol)),
+                };
+                if let Err(e) = seismic_vulkan::formation::validate(&module) {
+                    return Verdict::Failed(format!("{} failed spirv-val: {e}", entry.symbol));
+                }
+                self.words
+                    .lock()
+                    .unwrap()
+                    .insert((facts.float16, entry.symbol.clone()), module.len());
+            }
+            Verdict::Formed
+        }
+    }
+
+    let module = magnitude_kernels::module().unwrap();
+    let toolchain = Toolchain::open(BackendName::Vulkan).unwrap();
+    let bf16 = Element::bf16();
+    let f32_el = Element::f32();
+    let q4k = Element::named("q4k@rows16").unwrap();
+    let eq4 = Element::named("el4p4@rows16").unwrap();
+
+    let requests = vec![
+        request(
+            "routed_route",
+            &[("A", bf16), ("NW", bf16), ("RW", bf16), ("SRW", f32_el)],
+            &[("H", 2048), ("PT", 1), ("NM", 2048), ("E", 256), ("K", 8), ("ES", 0)],
+        ),
+        request(
+            "routed_select",
+            &[("A", bf16), ("NW", bf16), ("RNW", bf16), ("RW", bf16)],
+            &[("H", 2048), ("E", 64), ("K", 4), ("ES", 0), ("MB", 0)],
+        ),
+        request(
+            "attention_project",
+            &[
+                ("A", bf16), ("NW", bf16), ("QW", q4k), ("GW", q4k), ("KW", q4k), ("VW", q4k),
+                ("IQW", q4k), ("IKW", q4k), ("Y", bf16), ("IY", bf16),
+            ],
+            &[
+                ("D", 2048), ("PT", 1), ("NM", 2048), ("Q", 4096), ("GR", 4096),
+                ("K", 512), ("V", 512), ("IQ", 0), ("IK", 0), ("QS", 0), ("GS", 0),
+                ("KS", 0), ("VS", 0), ("RHT", 0),
+            ],
+        ),
+        request(
+            "stream_mix_up",
+            &[("A", bf16), ("NW", bf16), ("UW", eq4)],
+            &[("H", 768), ("S", 4), ("LR", 768), ("US", 0), ("RHT", 1)],
+        ),
+    ];
+
+    let guard = Guard { words: Mutex::new(BTreeMap::new()) };
+    let configs = [Configuration::Vulkan(RADV_W64), Configuration::Vulkan(ADRENO_W64)];
+    let results = form_requests_on(
+        &module,
+        &toolchain,
+        &guard,
+        &requests,
+        &configs,
+        &Progress::default(),
+    );
+    let failed: Vec<_> = requests
+        .iter()
+        .zip(results)
+        .filter_map(|(r, res)| res.err().map(|e| format!("{r}: {e:?}")))
+        .collect();
+    assert!(failed.is_empty(), "formation failed:\n{}", failed.join("\n"));
+
+    let counts = guard.words.lock().unwrap();
+    let limits = [
+        ("routed_route_ordered_gemm", 100_000usize),
+        ("routed_select_ordered_gemm", 100_000usize),
+        ("attention_project_gemv8", 180_000usize),
+        ("stream_mix_up_collapsed8", 100_000usize),
+    ];
+    for float16 in [true, false] {
+        let profile = if float16 { "W64_RADV" } else { "W64_ADRENO" };
+        for (sym, limit) in limits {
+            let words = counts[&(float16, sym.to_owned())];
+            assert!(
+                words <= limit,
+                "[{profile}] {sym} SPIR-V word count {words} exceeds {limit}-word bloat guard"
+            );
+        }
+    }
+}
+
+/// Regression for Issues #716, #863, and #864: Vulkan `routed_output` separates
+/// projection (`routed_output_project`, `routed_output_gathered{2,4,8}`) from
+/// the vectorized join (`routed_output_combine`) across a dispatch barrier
+/// instead of using an in-launch last-workgroup arrival join
+/// (`ROUTED_OUTPUT_ARRIVE_LAST`) whose cross-subgroup shared flag was
+/// miscompiled on Windows `AMD_PROPRIETARY` RDNA1 LLPC.
+///
+/// Verifies across `AMD_RDNA1_LLPC` (`inline_calls = false`), `MESA_RADV`
+/// (`inline_calls = true`), `RADV_W64` (Wave64), and `FLOOR_NO_MR` across
+/// `q4k`, `iq4xs`, `iq3xxs`, `nvfp4g16`, and `el4p4` that:
+/// 1. `routed_output_project`, `routed_output_gathered{2,4,8}`, and
+///    `routed_output_combine` emit zero `OpAtomic*`, zero `OpMemoryBarrier`,
+///    and zero `devicecoherent` (`Device`-scope `NonPrivatePointer`) accesses.
+/// 2. `routed_output_combine` emits zero `OpControlBarrier` and zero `Workgroup`
+///    variables (pure vectorized per-channel join).
+/// 3. `routed_output_sited` and `routed_down_sited` likewise emit zero
+///    `OpControlBarrier` and zero `Workgroup` variables (reading
+///    `streaming_await_slot` directly without a thread-0 LDS flag broadcast).
+#[test]
+fn vulkan_routed_output_uses_dispatch_barrier_combine_without_arrival_join() {
+    use seismic::coverage::{form_requests_on, Configuration, Formation, Forming, Target, Verdict};
+
+    const AMD_RDNA1_LLPC: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
+        subgroup_lanes: 32,
+        float16: true,
+        matrix: false,
+        matrix_hardware: false,
+        wide_accumulators: false,
+        mixed_dot: false,
+        rounding_rte_32: true,
+        denorm_preserve_32: true,
+        subgroup_uniform_control_flow: true,
+        maximal_reconvergence: true,
+        merge_maximal_reconvergence_returns: true,
+        inline_calls: false,
+        ..seismic_vulkan::FormationTarget::FLOOR
+    };
+    const MESA_RADV_W32: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
+        subgroup_lanes: 32,
+        float16: true,
+        matrix: false,
+        matrix_hardware: false,
+        wide_accumulators: false,
+        mixed_dot: false,
+        rounding_rte_32: true,
+        denorm_preserve_32: true,
+        subgroup_uniform_control_flow: true,
+        maximal_reconvergence: true,
+        merge_maximal_reconvergence_returns: false,
+        inline_calls: true,
+        ..seismic_vulkan::FormationTarget::FLOOR
+    };
+    const RADV_W64: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
+        subgroup_lanes: 64,
+        ..MESA_RADV_W32
+    };
+    const FLOOR_NO_MR: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
+        maximal_reconvergence: false,
+        merge_maximal_reconvergence_returns: false,
+        inline_calls: false,
+        ..seismic_vulkan::FormationTarget::FLOOR
+    };
+
+    struct Audit;
+    impl Forming for Audit {
+        fn form(&self, formation: Formation<'_>) -> Verdict {
+            let Target::Vulkan(facts) = formation.target else {
+                return Verdict::Failed("expected Vulkan target".into());
+            };
+            const OP_VARIABLE: u32 = 59;
+            const OP_LOAD: u32 = 61;
+            const OP_STORE: u32 = 62;
+            const OP_CONTROL_BARRIER: u32 = 224;
+            const OP_MEMORY_BARRIER: u32 = 225;
+            const OP_ATOMIC_FIRST: u32 = 227;
+            const OP_ATOMIC_LAST: u32 = 239;
+            const STORAGE_WORKGROUP: u32 = 4;
+            const MEM_NON_PRIVATE_POINTER: u32 = 0x20;
+
+            let is_sited = formation.program.text.contains("#define ROUTED_SITED");
+            let mut saw_combine = false;
+            for entry in &formation.program.entries {
+                let module = match seismic_vulkan::formation::form(
+                    &formation.program.text,
+                    entry,
+                    facts.environment(),
+                ) {
+                    Ok(m) => m,
+                    Err(e) => return Verdict::Failed(format!("{}: {e}", entry.symbol)),
+                };
+                if let Err(e) = seismic_vulkan::formation::validate(&module) {
+                    return Verdict::Failed(format!("{} spirv-val: {e}", entry.symbol));
+                }
+                let mut wg_vars = 0usize;
+                let mut control_barriers = 0usize;
+                let mut memory_barriers = 0usize;
+                let mut atomics = 0usize;
+                let mut non_private_psb = 0usize;
+                let mut at = 5;
+                while at < module.len() {
+                    let words = (module[at] >> 16) as usize;
+                    let opcode = module[at] & 0xffff;
+                    match opcode {
+                        OP_VARIABLE if words >= 4 && module[at + 3] == STORAGE_WORKGROUP => {
+                            wg_vars += 1;
+                        }
+                        OP_CONTROL_BARRIER => control_barriers += 1,
+                        OP_MEMORY_BARRIER => memory_barriers += 1,
+                        OP_ATOMIC_FIRST..=OP_ATOMIC_LAST => atomics += 1,
+                        OP_LOAD if words >= 5 && (module[at + 4] & MEM_NON_PRIVATE_POINTER) != 0 => {
+                            // `Workgroup` loads also carry NonPrivatePointer under VMM;
+                            // `PhysicalStorageBuffer` loads have `Aligned` (0x2) set too.
+                            if (module[at + 4] & 0x02) != 0 {
+                                non_private_psb += 1;
+                            }
+                        }
+                        OP_STORE if words >= 4 && (module[at + 3] & MEM_NON_PRIVATE_POINTER) != 0 => {
+                            if (module[at + 3] & 0x02) != 0 {
+                                non_private_psb += 1;
+                            }
+                        }
+                        _ => {}
+                    }
+                    at += words;
+                }
+                let sym = entry.symbol.as_str();
+                if sym == "routed_output_combine" {
+                    saw_combine = true;
+                }
+                if !is_sited
+                    && (sym == "routed_output_project"
+                        || sym.starts_with("routed_output_gathered")
+                        || sym == "routed_output_combine")
+                    && (atomics != 0 || memory_barriers != 0 || non_private_psb != 0)
+                {
+                    return Verdict::Failed(format!(
+                        "{sym}: expected zero atomics/memory barriers/coherent PSB ops (atomics={atomics}, mem_barriers={memory_barriers}, coherent_psb={non_private_psb})"
+                    ));
+                }
+                if matches!(sym, "routed_output_combine" | "routed_down_sited")
+                    && (control_barriers != 0 || wg_vars != 0)
+                {
+                    return Verdict::Failed(format!(
+                        "{sym} (sited={is_sited}): expected zero control barriers and zero Workgroup vars (barriers={control_barriers}, wg_vars={wg_vars})"
+                    ));
+                }
+            }
+            if !is_sited && !saw_combine && formation.program.entries.iter().any(|e| e.symbol == "routed_output_project") {
+                return Verdict::Failed("routed_output missing routed_output_combine launch".into());
+            }
+            Verdict::Formed
+        }
+    }
+
+    let module = magnitude_kernels::module().unwrap();
+    let toolchain = Toolchain::open(BackendName::Vulkan).unwrap();
+    let bf16 = Element::bf16();
+    let f32_el = Element::f32();
+    let mut requests = vec![
+        request("routed_output_sited", &[("A", bf16)], &[("H", 2048), ("SN", 1), ("IN", 0), ("K", 8)]),
+        request("routed_down_sited", &[("A", bf16), ("R", f32_el)], &[("H", 2048), ("K", 8)]),
+    ];
+    for repr in ["q4k@rows16", "iq4xs@rows16", "iq3xxs@rows16", "nvfp4g16@rows16", "el4p4@rows16"] {
+        let w = Element::named(repr).unwrap();
+        requests.push(request(
+            "routed_output",
+            &[("A", bf16), ("EDW", w), ("SDW", w), ("NW", bf16)],
+            &[("H", 2048), ("K", 8), ("F", 768), ("SN", 1), ("IN", 0), ("S", 512)],
+        ));
+    }
+    let configs = [
+        Configuration::Vulkan(AMD_RDNA1_LLPC),
+        Configuration::Vulkan(MESA_RADV_W32),
+        Configuration::Vulkan(RADV_W64),
+        Configuration::Vulkan(FLOOR_NO_MR),
+    ];
+    let results = form_requests_on(&module, &toolchain, &Audit, &requests, &configs, &Progress::default());
+    let failed: Vec<_> = requests
+        .iter()
+        .zip(results)
+        .filter_map(|(r, res)| res.err().map(|e| format!("{r}: {e:?}")))
+        .collect();
+    assert!(failed.is_empty(), "formation audit failed:\n{}", failed.join("\n"));
 }

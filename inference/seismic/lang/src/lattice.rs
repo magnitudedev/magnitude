@@ -305,7 +305,7 @@ impl Steps {
         match encoding {
             PlaneEncoding::Dense(dtype) => Steps::float(*dtype),
             // A vector code's entry codes several values at once.
-            PlaneEncoding::Grid(_) => Some(Steps::Fixed),
+            PlaneEncoding::Grid(_) | PlaneEncoding::Trellis(_) => Some(Steps::Fixed),
             PlaneEncoding::Packed {
                 bits,
                 interpretation,
@@ -615,10 +615,17 @@ impl Lattice {
                 .iter()
                 .enumerate()
                 .map(|(ordinal, plane)| {
-                    let steps = Steps::of(&plane.encoding).ok_or(LatticeError::Plane {
-                        representation: info.representation,
-                        plane: plane.name,
-                    })?;
+                    let steps = if matches!(
+                        plane.name,
+                        "trellis_init" | "trellis_residual" | "trellis_residual_scale"
+                    ) {
+                        Steps::Fixed
+                    } else {
+                        Steps::of(&plane.encoding).ok_or(LatticeError::Plane {
+                            representation: info.representation,
+                            plane: plane.name,
+                        })?
+                    };
                     let whole = Run {
                         first: 0,
                         bits: plane.entry_bits,
@@ -656,6 +663,8 @@ impl Lattice {
                                         Some(Run { first: shift, bits })
                                     }
                                     RowPlaneContent::Grids { .. }
+                                    | RowPlaneContent::Trellis { .. }
+                                    | RowPlaneContent::TrellisResidual { .. }
                                     | RowPlaneContent::GridHigh { .. }
                                     | RowPlaneContent::Groups { .. }
                                     | RowPlaneContent::TileFactors { .. }

@@ -17,14 +17,20 @@ import { unsupportedReasonMessages } from "./failure-messages"
 export const drafterCandidateLabel = (candidate: DrafterCandidate, recommended: boolean): string =>
   recommended ? `Recommended · ${candidate.label}` : candidate.label
 
-/** A drafter can be chosen only when the engine binds it. */
-export const drafterCandidateSelectable = (candidate: DrafterCandidate): boolean => candidate.verdict._tag === "Bound"
+/** A drafter can be chosen only when the engine binds it and it fits with this model. */
+export const drafterCandidateSelectable = (candidate: DrafterCandidate): boolean =>
+  candidate.verdict._tag === "Bound" && candidate.withheldReason !== "DoesNotFit"
 
 /** Why a drafter can't be chosen; an untested one says so in its label instead. */
-export const drafterCandidateWarning = (candidate: DrafterCandidate): Option.Option<string> =>
-  candidate.verdict._tag === "Rejected"
-    ? Option.some(unsupportedReasonMessages(candidate.verdict.reasons).join(". "))
-    : Option.none()
+export const drafterCandidateWarning = (candidate: DrafterCandidate): Option.Option<string> => {
+  if (candidate.verdict._tag === "Rejected") {
+    return Option.some(unsupportedReasonMessages(candidate.verdict.reasons).join(". "))
+  }
+  if (candidate.withheldReason === "DoesNotFit") {
+    return Option.some("Doesn’t fit at current context — needs smaller context or more memory")
+  }
+  return Option.none()
+}
 
 /** The download a drafter choice adds, or nothing when its files are already here. */
 export const drafterCandidateDownloadBytes = (candidate: DrafterCandidate): number =>
@@ -73,10 +79,12 @@ export const customModelDrafterOffer = (
 ): Option.Option<{ readonly label: string; readonly candidate: DrafterCandidate }> => {
   if (model.drafterChoice._tag === "None") return Option.none()
   if (Option.isSome(model.drafter) && model.drafterChoice._tag === "Reference") return Option.none()
-  const offered = Option.filter(model.recommendedDrafter, (candidate) => Option.match(model.drafter, {
-    onNone: () => true,
-    onSome: (attached) => !candidate.onThisComputer && !Equal.equals(Data.struct(attached.reference), Data.struct(candidate.reference)),
-  }))
+  const offered = Option.filter(model.recommendedDrafter, (candidate) =>
+    drafterCandidateSelectable(candidate) && Option.match(model.drafter, {
+      onNone: () => true,
+      onSome: (attached) => !candidate.onThisComputer && !Equal.equals(Data.struct(attached.reference), Data.struct(candidate.reference)),
+    }),
+  )
   return Option.map(offered, (candidate) => {
     const bytes = drafterCandidateDownloadBytes(candidate)
     return {

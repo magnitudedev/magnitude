@@ -140,6 +140,8 @@ export const AcnBoundaryLive = AcnRpcGroup.toLayer(Effect.gen(function* () {
       GetServerMachine: () => observeRpcDefects("GetServerMachine", serverSettings.machine),
       GetDefaultChatMode: () => observeRpcDefects("GetDefaultChatMode", serverSettings.defaultChatMode),
       SetDefaultChatMode: ({ mode }) => observeRpcDefects("SetDefaultChatMode", serverSettings.setDefaultChatMode(mode).pipe(Effect.as({}))),
+      GetMaxToolCallsPerTurn: () => observeRpcDefects("GetMaxToolCallsPerTurn", serverSettings.maxToolCallsPerTurn),
+      SetMaxToolCallsPerTurn: ({ maxToolCallsPerTurn }) => observeRpcDefects("SetMaxToolCallsPerTurn", serverSettings.setMaxToolCallsPerTurn(maxToolCallsPerTurn)),
       GetOnboarding: () => observeRpcDefects("GetOnboarding", serverSettings.onboarding),
       CompleteOnboarding: () => observeRpcDefects("CompleteOnboarding", serverSettings.completeOnboarding.pipe(Effect.as({}))),
 

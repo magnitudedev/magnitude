@@ -155,6 +155,7 @@ interface Recorded {
   readonly acknowledged: string[]
   readonly removedFiles: string[]
   readonly drafterRequests: unknown[]
+  readonly contextRequests: unknown[]
   pushes: number
   prunes: number
 }
@@ -197,7 +198,7 @@ const harness = (options: {
   readonly removeFilesFailure?: unknown
 } = {}) => {
   const recorded: Recorded = {
-    started: [], cancelled: [], acknowledged: [], removedFiles: [], drafterRequests: [], pushes: 0, prunes: 0,
+    started: [], cancelled: [], acknowledged: [], removedFiles: [], drafterRequests: [], contextRequests: [], pushes: 0, prunes: 0,
   }
   const downloadList = Effect.runSync(SubscriptionRef.make<readonly ModelDownload[]>(options.downloads ?? []))
   const sourceModels = (options.customModels ?? [nativeCustomModel()]).map(customSource)
@@ -275,21 +276,24 @@ const harness = (options: {
       return options.draftersFor?.(request as { readonly other: Option.Option<string> })
         ?? Effect.succeed(listed(options.drafters ?? [nativeCandidate()]))
     }) as never,
-    contexts: () => options.contextsFor?.() ?? Effect.succeed(options.contexts ?? Schema.decodeUnknownSync(NativeContextCandidatesResponse)({
-      nativeLimit: 131_072,
-      autoRung: 131_072,
-      rungs: [{
-        tokens: 131_072,
-        isNative: true,
-        fits: true,
-        memoryBytes: 8 * 1024 ** 3,
-        placement: { deviceBytes: 8 * 1024 ** 3, hostBytes: 0, diskBytes: 0, lookupDiskBytes: 0 },
-        residency: {
-          _tag: "Resident",
-          performance: { _tag: "Estimated", samples: [{ contextTokens: 131_072, estimatedTokensPerSecond: 40 }] },
-        },
-      }],
-    })),
+    contexts: (request) => Effect.suspend(() => {
+      recorded.contextRequests.push(request)
+      return options.contextsFor?.() ?? Effect.succeed(options.contexts ?? Schema.decodeUnknownSync(NativeContextCandidatesResponse)({
+        nativeLimit: 131_072,
+        autoRung: 131_072,
+        rungs: [{
+          tokens: 131_072,
+          isNative: true,
+          fits: true,
+          memoryBytes: 8 * 1024 ** 3,
+          placement: { deviceBytes: 8 * 1024 ** 3, hostBytes: 0, diskBytes: 0, lookupDiskBytes: 0 },
+          residency: {
+            _tag: "Resident",
+            performance: { _tag: "Estimated", samples: [{ contextTokens: 131_072, estimatedTokensPerSecond: 40 }] },
+          },
+        }],
+      }))
+    }),
     assess: () => Effect.die("unused"),
   }
   const layer = Effect.gen(function* () {
@@ -2282,6 +2286,129 @@ describe("context candidates", () => {
       message: `${foundId} is still being assessed for this computer. Try again once assessment finishes.`,
       retryable: true,
     })
+  })
+})
+
+describe("candidate projector, drafter, and context threading (O9-S2)", () => {
+  const projectorFile = { path: "mmproj-F16.gguf", sizeBytes: 670_000_000 }
+  const candidateDrafter = { reference: drafterReference, method: { _tag: "DFlash" as const } }
+  const fixed16k = { _tag: "Fixed" as const, tokens: 16_384 }
+
+  it("threads projector, drafter, and context from Candidate targets into listDrafterCandidates and listContextRungs", async () => {
+    const { run, recorded } = harness()
+    const target = {
+      _tag: "Candidate" as const,
+      source: { _tag: "HuggingFace" as const, repository, commit: "c0ffee" },
+      files: ["model-Q4_K_M.gguf"] as [string, ...string[]],
+      projector: projectorFile,
+      drafter: candidateDrafter,
+      context: fixed16k,
+    }
+    await run((commands) => commands.listDrafterCandidates(target, Option.none()))
+    await run((commands) => commands.listContextRungs(target))
+
+    expect(recorded.drafterRequests.at(-1)).toMatchObject({
+      _tag: "Candidate",
+      candidate: {
+        projector: Option.some(projectorFile),
+        drafter: Option.some({ reference: drafterReference, method: { _tag: "DFlash" } }),
+        context: Option.some(fixed16k),
+      },
+    })
+    expect(recorded.contextRequests.at(-1)).toMatchObject({
+      _tag: "Candidate",
+      candidate: {
+        projector: Option.some(projectorFile),
+        drafter: Option.some({ reference: drafterReference, method: { _tag: "DFlash" } }),
+        context: Option.some(fixed16k),
+      },
+    })
+  })
+
+  it("threads projector, active drafter, and context for NotInstalled Added models into listDrafterCandidates and listContextRungs", async () => {
+    const { run, recorded } = harness({
+      config: customModelsConfig({ contexts: { [addedId]: 16_384 } }),
+      customModels: [nativeCustomModel({
+        modelId: addedId,
+        origin: { _tag: "Added", repository: "owner/model-GGUF", commit: "c0ffee" },
+        files: [{ path: "model-Q4_K_M.gguf", sizeBytes: 1_000 }],
+        projector: projectorFile,
+        drafter: { method: { _tag: "DFlash" }, reference: drafterReference, state: { _tag: "NotInstalled" }, updateAvailable: false },
+        contextChoice: fixed16k,
+        state: { _tag: "NotInstalled" },
+      })],
+    })
+    await run((commands) => commands.listDrafterCandidates({ _tag: "Model", modelId: addedId }, Option.none()))
+    await run((commands) => commands.listContextRungs({ _tag: "Model", modelId: addedId }))
+
+    expect(recorded.drafterRequests.at(-1)).toMatchObject({
+      _tag: "Candidate",
+      candidate: {
+        projector: Option.some(projectorFile),
+        drafter: Option.some({ reference: drafterReference, method: { _tag: "DFlash" } }),
+        context: Option.some(fixed16k),
+      },
+    })
+    expect(recorded.contextRequests.at(-1)).toMatchObject({
+      _tag: "Candidate",
+      candidate: {
+        projector: Option.some(projectorFile),
+        drafter: Option.some({ reference: drafterReference, method: { _tag: "DFlash" } }),
+        context: Option.some(fixed16k),
+      },
+    })
+  })
+
+  it("threads inspection projector and fixed context inside addHuggingFaceModel", async () => {
+    const withProjector = Schema.decodeUnknownSync(CandidateInspection)({
+      ...Schema.encodeSync(CandidateInspection)(inspection()),
+      projector: projectorFile,
+    })
+    const fitsAt16k = Schema.decodeUnknownSync(NativeContextCandidatesResponse)({
+      nativeLimit: 131_072,
+      autoRung: 131_072,
+      rungs: [{
+        tokens: 16_384,
+        isNative: false,
+        fits: true,
+        memoryBytes: 6 * 1024 ** 3,
+        placement: { deviceBytes: 6 * 1024 ** 3, hostBytes: 0, diskBytes: 0, lookupDiskBytes: 0 },
+        residency: {
+          _tag: "Resident",
+          performance: { _tag: "Estimated", samples: [{ contextTokens: 16_384, estimatedTokensPerSecond: 50 }] },
+        },
+      }],
+    })
+    const { run, recorded } = harness({
+      config: customModelsConfig({ added: {} }),
+      inspect: withProjector,
+      contexts: fitsAt16k,
+    })
+    await run((commands) => commands.addHuggingFaceModel({
+      repository,
+      revision: Option.none(),
+      version: Option.some("Q4_K_M"),
+      drafter: { _tag: "Auto" },
+      context: Option.some(fixed16k),
+      force: false,
+    }))
+    expect(recorded.contextRequests.at(-1)).toMatchObject({
+      _tag: "Candidate",
+      candidate: { projector: Option.some(projectorFile) },
+    })
+    expect(recorded.drafterRequests.at(-1)).toMatchObject({
+      _tag: "Candidate",
+      candidate: { projector: Option.some(projectorFile), context: Option.some(fixed16k) },
+    })
+  })
+
+  it("reports withheldReason when setModelDrafter(Auto) withholds a compatible drafter for DoesNotFit", async () => {
+    const { run } = harness({
+      drafters: [nativeCandidate({ automatic: false, withheldReason: "DoesNotFit" })],
+    })
+    const result = await run((commands) => commands.setModelDrafter(foundId, { _tag: "Auto" }))
+    expect(result.drafter).toEqual(Option.none())
+    expect(result.withheldReason).toBe("DoesNotFit")
   })
 })
 

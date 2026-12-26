@@ -578,6 +578,20 @@ fn job_commit_limit_ignores_pagefile_expansion() {
 #[test]
 fn pagefile_policy_parsing_and_expansion_room() {
     assert_eq!(
+        parse_pagefile_policy(r"?:\pagefile.sys"),
+        Some(PagefilePolicy {
+            path: None,
+            max_bytes: None,
+        })
+    );
+    assert_eq!(
+        parse_pagefile_policy(r"?:\pagefile.sys 0 0"),
+        Some(PagefilePolicy {
+            path: None,
+            max_bytes: None,
+        })
+    );
+    assert_eq!(
         parse_pagefile_policy(r"?\pagefile.sys"),
         Some(PagefilePolicy {
             path: None,
@@ -616,24 +630,47 @@ fn pagefile_policy_parsing_and_expansion_room() {
         0
     );
 
-    // 2. Wildcard `?\pagefile.sys` on 1 TiB C: drive (200 GiB free), 48 GiB RAM,
+    // 2. Wildcard `?:\pagefile.sys` (Windows 10/11 default automatic pagefile)
+    // and legacy `?\pagefile.sys` on 1 TiB C: drive (200 GiB free), 48 GiB RAM,
     // current pagefile 20 GiB -> system cap = min(144 GiB, 1024/8 = 128 GiB) = 128 GiB
     // -> room = 108 GiB.
-    let auto_room = compute_pagefile_expansion_room(
-        48 * GB,
-        &[r"?\pagefile.sys".into()],
+    for wildcard in [r"?:\pagefile.sys", r"?\pagefile.sys"] {
+        let auto_room = compute_pagefile_expansion_room(
+            48 * GB,
+            &[wildcard.into()],
+            &[r"\??\C:\pagefile.sys".into()],
+            |path, root| {
+                assert_eq!(path, r"C:\pagefile.sys");
+                assert_eq!(root, r"C:\");
+                Some(PagefileVolumeState {
+                    current_bytes: 20 * GB,
+                    volume_free_bytes: 200 * GB,
+                    volume_total_bytes: 1024 * GB,
+                })
+            },
+        );
+        assert_eq!(auto_room, 108 * GB, "wildcard {wildcard}");
+    }
+
+    // 2b. Windows 11 Strix Halo asymmetric BIOS split (96 GiB BIOS VRAM +
+    // 32 GiB OS RAM) with default `?:\pagefile.sys` currently at 4 GiB on a
+    // 1 TiB NVMe (200 GiB free): system cap = min(3 * 32 GiB = 96 GiB, 128 GiB)
+    // = 96 GiB -> 92 GiB expansion room (#568).
+    let strix_halo_room = compute_pagefile_expansion_room(
+        32 * GB,
+        &[r"?:\pagefile.sys".into()],
         &[r"\??\C:\pagefile.sys".into()],
         |path, root| {
             assert_eq!(path, r"C:\pagefile.sys");
             assert_eq!(root, r"C:\");
             Some(PagefileVolumeState {
-                current_bytes: 20 * GB,
+                current_bytes: 4 * GB,
                 volume_free_bytes: 200 * GB,
                 volume_total_bytes: 1024 * GB,
             })
         },
     );
-    assert_eq!(auto_room, 108 * GB);
+    assert_eq!(strix_halo_room, 92 * GB);
 
     // 3. Explicit `D:\pagefile.sys 0 0` on 360 GiB D: (293 GiB free), 110 GiB RAM,
     // current 16 GiB -> system cap = min(330 GiB, 360/8 = 45 GiB) = 45 GiB -> room = 29 GiB.

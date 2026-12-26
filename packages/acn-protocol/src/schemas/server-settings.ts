@@ -1,4 +1,5 @@
 import { Schema } from "effect"
+import { MaxToolCallsPerTurn } from "./agent-event"
 import { DirectoryPathSchema } from "./paths"
 
 const optional = <A, I, R>(schema: Schema.Schema<A, I, R>) => Schema.optionalWith(schema, { as: "Option", exact: true })
@@ -109,6 +110,16 @@ export const ModelIdleTimeoutChange = Schema.Struct({
   minutes: ModelIdleTimeoutMinutes,
 })
 export type ModelIdleTimeoutChange = typeof ModelIdleTimeoutChange.Type
+
+export const MaxToolCallsPerTurnSettings = Schema.Struct({
+  maxToolCallsPerTurn: MaxToolCallsPerTurn,
+})
+export type MaxToolCallsPerTurnSettings = typeof MaxToolCallsPerTurnSettings.Type
+
+export const MaxToolCallsPerTurnChange = Schema.Struct({
+  maxToolCallsPerTurn: MaxToolCallsPerTurn,
+})
+export type MaxToolCallsPerTurnChange = typeof MaxToolCallsPerTurnChange.Type
 
 const NonNegativeSafeInt = Schema.Number.pipe(
   Schema.int(),

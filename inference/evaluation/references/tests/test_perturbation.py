@@ -144,3 +144,37 @@ def test_tabulated_moves_equal_the_definition() -> None:
                    E2M1)
     expected = np.concatenate((scales[..., None], nibbles[..., :16] | (nibbles[..., 16:] << np.uint8(4))), axis=-1)
     assert np.array_equal(moved, expected.reshape(data.shape))
+
+
+def test_q8_0_iq4_nl_and_elastic_perturbations_stay_valid_and_move_expected_rate() -> None:
+    """Q8_0, IQ4_NL, ELASTIC_1..4, and ELASTIC_6/8 perturbations preserve valid stored encodings."""
+    from magnitude_references.gguf import ELASTIC_SPECS, ElasticType
+
+    rng = np.random.default_rng(11)
+    rows = np.arange(64, dtype=np.int64)
+    p = Perturbation(7)
+
+    # Q8_0: 34B per 32w
+    q8 = rng.integers(0, 256, (64, 4 * 34), dtype=np.uint8)
+    q8_m = p.stored("token_embd.weight", Q.Q8_0, 128, q8, rows)
+    assert q8_m.shape == q8.shape and not np.array_equal(q8_m, q8)
+
+    # IQ4_NL: 18B per 32w
+    iq4 = rng.integers(0, 256, (64, 4 * 18), dtype=np.uint8)
+    iq4_m = p.stored("per_layer_token_embd.weight", Q.IQ4_NL, 128, iq4, rows)
+    assert iq4_m.shape == iq4.shape and not np.array_equal(iq4_m, iq4)
+
+    # ELASTIC_1..4 & ELASTIC_6/8: scales stay valid UE4M3 (<= 0x7E) and trellis bitstream bytes stay untouched
+    for etype, (planes, res_bits, _, bbytes) in ELASTIC_SPECS.items():
+        raw = rng.integers(0, 256, (64, 2, bbytes), dtype=np.uint8)
+        raw[..., 0] = rng.integers(0, 0x7F, (64, 2), dtype=np.uint8)
+        init_bytes = (10 * planes + 7) // 8
+        chunk0 = 1 + init_bytes + 32 * planes
+        if res_bits > 0:
+            raw[..., chunk0] = rng.integers(0, 0x7F, (64, 2), dtype=np.uint8)
+        moved = p.stored(f"t.{etype.name}.weight", etype, 512, raw.reshape(64, -1), rows).reshape(raw.shape)
+        assert (moved[..., 0] <= 0x7E).all()
+        assert np.array_equal(moved[..., 1:chunk0], raw[..., 1:chunk0])
+        assert not np.array_equal(moved, raw)
+        if res_bits > 0:
+            assert (moved[..., chunk0] <= 0x7E).all()

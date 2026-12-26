@@ -132,9 +132,19 @@
 projection routed for metal:
     let CHOICE_GROUPS = ceil_div(most(W, N), SIMDGROUPS * ROWS * 32 / LANES) for choice
     let GATHERED_MATRIX_GROUPS = ceil_div(most(W, N), SIMDGROUPS * 8) for choice
-    let CHOICE_SHARED = min(ceil_div(WIDTH, 32) * (1 + SHARED * (min(M, 2) - 1 + 2 * min(M / 3, 1) + 4 * min(M / 5, 1))), 448) * 64 for choice
-    let GATHERED_ONE_SHARED = min(ceil_div(WIDTH, 32), 448) * 64 for choice
-    let GATHERED_SHARED = min(ceil_div(WIDTH, 32) * (min(M, 2) + 2 * min(M / 3, 1) + 4 * min(M / 5, 1)), 256) * 64 for choice
+    let TRELLIS_ROUTED = min(1, sum(W, min(1, axis(W, CODES) / 8))) for choice | summed
+    let TRELLIS_HIGH_PLANES = min(1, sum(W, min(1, axis(W, CODES) / 8) * min(1, row_bytes(W, codes, 32) / 8))) for choice | summed
+    let ALL_TRELLIS_REG = (1 - SHARED) * device.tensor_ops * (1 - min(1, sum(W, 1 - min(1, axis(W, CODES) / 8)))) * (1 - min(1, sum(W, min(1, WIDTH % 32)))) for choice
+    let ALL_TRELLIS_REG = SHARED * device.tensor_ops * (1 - min(1, sum(W, 1 - min(1, axis(W, CODES) / 8)))) * (1 - min(1, sum(W, min(1, WIDTH % 32)))) for summed
+    let CHOICE_MATRIX_SHARED = (1 - ALL_TRELLIS_REG * (1 - min(1, SIMDGROUPS / 9))) * 15488 + ALL_TRELLIS_REG * (1 - min(1, SIMDGROUPS / 9)) * (4352 + TRELLIS_HIGH_PLANES * 4096) for choice
+    let SUMMED_TILE_8 = min(1, (ROWS * 32 / LANES) / 8) * (1 - min(1, (ROWS * 32 / LANES) / 9)) for summed
+    let SUMMED_TILE_16 = min(1, (ROWS * 32 / LANES) / 16) * (1 - min(1, (ROWS * 32 / LANES) / 17)) for summed
+    let SUMMED_REG_2SG = ALL_TRELLIS_REG * SUMMED_TILE_8 for summed
+    let SUMMED_MATRIX_THREADS = 128 - 64 * SUMMED_REG_2SG for summed
+    let SUMMED_MATRIX_SHARED = (1 - ALL_TRELLIS_REG * (SUMMED_TILE_16 + SUMMED_TILE_8)) * 15488 + ALL_TRELLIS_REG * (SUMMED_TILE_16 + SUMMED_TILE_8) * (4352 + TRELLIS_HIGH_PLANES * 4096) for summed
+    let CHOICE_SHARED = max(min(ceil_div(WIDTH, 32) * (1 + SHARED * (min(M, 2) - 1 + 2 * min(M / 3, 1) + 4 * min(M / 5, 1))), 448) * 64, TRELLIS_ROUTED * SIMDGROUPS * 256) + TRELLIS_HIGH_PLANES * 4096 for choice
+    let GATHERED_ONE_SHARED = max(min(ceil_div(WIDTH, 32), 448) * 64, TRELLIS_ROUTED * SIMDGROUPS * 256) + TRELLIS_HIGH_PLANES * 4096 for choice
+    let GATHERED_SHARED = max(min(ceil_div(WIDTH, 32) * (min(M, 2) + 2 * min(M / 3, 1) + 4 * min(M / 5, 1)), 256) * 64, TRELLIS_ROUTED * SIMDGROUPS * 256) + TRELLIS_HIGH_PLANES * 4096 for choice
     let SUMMED_GROUPS = ceil_div(most(W, N), ROWS * 32 / LANES) for summed
     let GATHERED_SUMMED_GROUPS = ceil_div(most(W, N), 4 * ROWS * 32 / LANES) for summed
     let SUMMED_PACKETS = ceil_div(most(W, WIDTH), 32) for summed
@@ -155,22 +165,24 @@ projection routed for metal:
     let USED_EXPERTS = STACKED * min(max(E, X), B) + 1 - STACKED for grouped
     let ORDINAL_BYTES = STACKED * ceil_div(B, 4) * 32 for grouped
     let WIDE_ROUTED = min(1, sum(W, FIRST * ((1 - packed(W)) + (1 - min(1, row_bytes(W, codes, 32))) + row_bytes(W, codes, 32) / 13))) for choice | summed
-    params (SIMDGROUPS in [2, 4, 8, 16] default greatest where SIMDGROUPS <= 8 + 8 * PER_ROW and SIMDGROUPS * 32 <= device.max_group_threads and (SIMDGROUPS == 2 or ceil_div(most(W, N), SIMDGROUPS * 2) * (K + SHARED) >= 2 * device.units) for choice,
-        ROWS in [1, 2, 4] default greatest where ROWS == 1 or (ROWS == 2 and WIDE_ROUTED == 0) for choice,
-        arithmetic LANES in [16, 32] default 16 for choice, form GATHERED in [0, 1] default greatest where GATHERED == 0 or WIDE_ROUTED == 1 for choice,
-        arithmetic form MATRIX in [0, 1] default greatest where MATRIX == 0 or (GATHERED == 1 and PER_ROW == 0) reference 0 for choice,
-        ROWS in [2, 1, 4, 8] default 2 for summed, arithmetic LANES in [8, 16, 32, 4] default greatest where LANES == 8 or (LANES == 16 and SUMMED_STAGE > 32 and (SHARED == 0 or SUMMED_PACKETS <= 64)) reference 8 for summed,
-        form GATHERED in [0, 1] default greatest where GATHERED == 0 or WIDE_ROUTED == 1 for summed,
-        arithmetic form MATRIX in [0, 1] default greatest where MATRIX == 0 or (GATHERED == 1 and most(W, row_bytes(W, codes, 32)) > 20 and (ROWS * 32 / LANES == 8 or ROWS * 32 / LANES == 16)) reference 0 for summed,
-        form TALL in [0, 1] default greatest where TALL == 0 or (device.tensor_ops == 0 and (STACKED == 0 or (T % 32 == 0 and WIDTH % 128 == 0 and WIDTH < 1048576 and N % (64 / SERVED) == 0 and each(W, FIRST == 0 or (form(W, PACK) == 1 and form(W, PACK_RESIDUE) == 0 and (form(W, PACK_FOLDS) == 1 or row_bytes(W, codes, 32) >= 16))) and sum(W, FIRST * form(W, PACK_FOLDS)) == SERVED * most(W, FIRST * form(W, PACK_FOLDS)) and sum(W, FIRST * form(W, PACK_RESIDUE)) % SERVED == 0 and sum(W, FIRST * form(W, PACK_SUMS)) % SERVED == 0))) or (device.tensor_ops == 1 and (STACKED == 1 or SERVED == 2) and (STACKED == 0 or T % 32 == 0) and WIDTH % 32 == 0 and N % (64 / SERVED) == 0 and each(W, FIRST == 0 or form(W, INT8) == 1)) for grouped,
-        arithmetic form INT8 in [0, 1] default greatest where INT8 == 0 or (device.tensor_ops == 1 and TALL == 1 and (STACKED == 1 or SERVED == 2) and WIDTH % 32 == 0 and N % (64 / SERVED) == 0 and each(W, FIRST == 0 or form(W, INT8) == 1)) reference 0 for grouped,
-        arithmetic form PACK in [0, 1] default greatest where PACK == 0 or (device.tensor_ops == 0 and TALL == 1 and INT8 == 0 and WIDTH % 128 == 0 and WIDTH < 1048576 and N % (64 / SERVED) == 0 and each(W, FIRST == 0 or (form(W, PACK) == 1 and form(W, PACK_RESIDUE) == 0 and (form(W, PACK_FOLDS) == 1 or row_bytes(W, codes, 32) >= 16))) and sum(W, FIRST * form(W, PACK_FOLDS)) == SERVED * most(W, FIRST * form(W, PACK_FOLDS)) and sum(W, FIRST * form(W, PACK_RESIDUE)) % SERVED == 0 and sum(W, FIRST * form(W, PACK_SUMS)) % SERVED == 0) reference 0 for grouped,
-        form DOWN_TALL in [0, 1] default greatest where DOWN_TALL == 0 or (device.tensor_ops == 0 and (STACKED == 0 or (T % 32 == 0 and each(W, FIRST == 1 or (WIDTH % 128 == 0 and WIDTH < 1048576 and N % 64 == 0 and form(W, PACK) == 1 and form(W, PACK_RESIDUE) == 0 and (form(W, PACK_FOLDS) == 1 or row_bytes(W, codes, 32) >= 16)))))) or (device.tensor_ops == 1 and (STACKED == 0 or T % 32 == 0) and each(W, FIRST == 1 or (WIDTH % 32 == 0 and N % 64 == 0 and form(W, INT8) == 1))) for grouped,
-        arithmetic form DOWN_INT8 in [0, 1] default greatest where DOWN_INT8 == 0 or (device.tensor_ops == 1 and DOWN_TALL == 1 and each(W, FIRST == 1 or (WIDTH % 32 == 0 and N % 64 == 0 and form(W, INT8) == 1))) reference 0 for grouped,
-        arithmetic form DOWN_PACK in [0, 1] default greatest where DOWN_PACK == 0 or (device.tensor_ops == 0 and DOWN_TALL == 1 and DOWN_INT8 == 0 and each(W, FIRST == 1 or (WIDTH % 128 == 0 and WIDTH < 1048576 and N % 64 == 0 and form(W, PACK) == 1 and form(W, PACK_RESIDUE) == 0 and (form(W, PACK_FOLDS) == 1 or row_bytes(W, codes, 32) >= 16)))) reference 0 for grouped,
+    params (SIMDGROUPS in [2, 4, 8, 16] default greatest where ((TRELLIS_ROUTED == 1 and SIMDGROUPS <= 4) or (TRELLIS_ROUTED == 0 and SIMDGROUPS <= 8 + 8 * PER_ROW)) and SIMDGROUPS * 32 <= device.max_group_threads and (SIMDGROUPS == 2 or ceil_div(most(W, N), SIMDGROUPS * 2) * (K + SHARED) >= 2 * device.units) for choice,
+        ROWS in [1, 2, 4] default greatest where ROWS == 1 or (ROWS == 2 and WIDE_ROUTED == 0 and TRELLIS_ROUTED == 0) for choice,
+        arithmetic LANES in [8, 16, 32] default least where (LANES == 8 and TRELLIS_ROUTED == 1 and WIDTH >= 256) or LANES == 16 for choice, form GATHERED in [0, 1] default greatest where GATHERED == 0 or WIDE_ROUTED == 1 or TRELLIS_ROUTED == 1 for choice,
+        arithmetic form MATRIX in [0, 1] default greatest where MATRIX == 0 or (GATHERED == 1 and PER_ROW == 0 and (TRELLIS_ROUTED == 0 or (device.tensor_ops == 1 and WIDTH % 32 == 0))) reference 0 for choice,
+        ROWS in [2, 1, 4, 8] default greatest where (ROWS == 1 and any(W, axis(W, CODES) == 8)) or (ROWS == 2 and (each(W, axis(W, CODES) != 8) or (each(W, axis(W, CODES) != 8 or row_bytes(W, codes, 32) < 12) and SUMMED_STAGE <= 32))) for summed,
+        arithmetic LANES in [8, 16, 32, 4] default greatest where (LANES == 4 and any(W, axis(W, CODES) == 8 and row_bytes(W, codes, 32) >= 12)) or (LANES == 8 and each(W, axis(W, CODES) != 8 or row_bytes(W, codes, 32) < 12)) or (LANES == 16 and each(W, axis(W, CODES) != 8) and SUMMED_STAGE > 32 and (SHARED == 0 or SUMMED_PACKETS <= 64)) reference 8 for summed,
+        form GATHERED in [0, 1] default greatest where GATHERED == 0 or WIDE_ROUTED == 1 or TRELLIS_ROUTED == 1 for summed,
+        arithmetic form MATRIX in [0, 1] default greatest where MATRIX == 0 or (GATHERED == 1 and (most(W, row_bytes(W, codes, 32)) > 20 or (TRELLIS_ROUTED == 1 and device.tensor_ops == 1 and most(W, WIDTH) % 32 == 0)) and (ROWS * 32 / LANES == 8 or ROWS * 32 / LANES == 16)) reference 0 for summed,
+        form TALL in [0, 1] default greatest where TALL == 0 or (each(W, FIRST == 0 or axis(W, CODES) != 8) and ((device.tensor_ops == 0 and (STACKED == 0 or (T % 32 == 0 and WIDTH % 128 == 0 and WIDTH < 1048576 and N % (64 / SERVED) == 0 and each(W, FIRST == 0 or (form(W, PACK) == 1 and form(W, PACK_RESIDUE) == 0 and (form(W, PACK_FOLDS) == 1 or row_bytes(W, codes, 32) >= 16))) and sum(W, FIRST * form(W, PACK_FOLDS)) == SERVED * most(W, FIRST * form(W, PACK_FOLDS)) and sum(W, FIRST * form(W, PACK_RESIDUE)) % SERVED == 0 and sum(W, FIRST * form(W, PACK_SUMS)) % SERVED == 0))) or (device.tensor_ops == 1 and (STACKED == 1 or SERVED == 2) and (STACKED == 0 or T % 32 == 0) and WIDTH % 32 == 0 and N % (64 / SERVED) == 0 and each(W, FIRST == 0 or form(W, INT8) == 1)))) for grouped,
+        arithmetic form INT8 in [0, 1] default greatest where INT8 == 0 or (device.tensor_ops == 1 and TALL == 1 and (STACKED == 1 or SERVED == 2) and WIDTH % 32 == 0 and N % (64 / SERVED) == 0 and each(W, FIRST == 0 or (axis(W, CODES) != 8 and form(W, INT8) == 1))) reference 0 for grouped,
+        arithmetic form PACK in [0, 1] default greatest where PACK == 0 or (device.tensor_ops == 0 and TALL == 1 and INT8 == 0 and WIDTH % 128 == 0 and WIDTH < 1048576 and N % (64 / SERVED) == 0 and each(W, FIRST == 0 or (axis(W, CODES) != 8 and form(W, PACK) == 1 and form(W, PACK_RESIDUE) == 0 and (form(W, PACK_FOLDS) == 1 or row_bytes(W, codes, 32) >= 16))) and sum(W, FIRST * form(W, PACK_FOLDS)) == SERVED * most(W, FIRST * form(W, PACK_FOLDS)) and sum(W, FIRST * form(W, PACK_RESIDUE)) % SERVED == 0 and sum(W, FIRST * form(W, PACK_SUMS)) % SERVED == 0) reference 0 for grouped,
+        form DOWN_TALL in [0, 1] default greatest where DOWN_TALL == 0 or (each(W, FIRST == 1 or axis(W, CODES) != 8) and ((device.tensor_ops == 0 and (STACKED == 0 or (T % 32 == 0 and each(W, FIRST == 1 or (WIDTH % 128 == 0 and WIDTH < 1048576 and N % 64 == 0 and form(W, PACK) == 1 and form(W, PACK_RESIDUE) == 0 and (form(W, PACK_FOLDS) == 1 or row_bytes(W, codes, 32) >= 16)))))) or (device.tensor_ops == 1 and (STACKED == 0 or T % 32 == 0) and each(W, FIRST == 1 or (WIDTH % 32 == 0 and N % 64 == 0 and form(W, INT8) == 1))))) for grouped,
+        arithmetic form DOWN_INT8 in [0, 1] default greatest where DOWN_INT8 == 0 or (device.tensor_ops == 1 and DOWN_TALL == 1 and each(W, FIRST == 1 or (axis(W, CODES) != 8 and WIDTH % 32 == 0 and N % 64 == 0 and form(W, INT8) == 1))) reference 0 for grouped,
+        arithmetic form DOWN_PACK in [0, 1] default greatest where DOWN_PACK == 0 or (device.tensor_ops == 0 and DOWN_TALL == 1 and DOWN_INT8 == 0 and each(W, FIRST == 1 or (axis(W, CODES) != 8 and WIDTH % 128 == 0 and WIDTH < 1048576 and N % 64 == 0 and form(W, PACK) == 1 and form(W, PACK_RESIDUE) == 0 and (form(W, PACK_FOLDS) == 1 or row_bytes(W, codes, 32) >= 16)))) reference 0 for grouped,
         TILE_M in [32, 64, 128] default greatest where TILE_M == 32 or (device.tensor_ops == 1 and TILE_M == 64 and (STACKED == 0 or TALL == 0 or DOWN_TALL == 0)) for grouped,
         TILE_N in [128, 64] default least where TILE_N == 128 or ((TALL == 0 or DOWN_TALL == 0) and ((device.tensor_ops == 1 and STACKED == 1) or ((device.tensor_ops == 0 or STACKED == 0) and ceil_div(most(W, N), 128) < device.units))) for grouped)
     where (MATRIX == 0 or (GATHERED == 1 and PER_ROW == 0)) for choice
+    where LANES != 8 or (TRELLIS_ROUTED == 1 and WIDTH >= 256) for choice
     where K + SHARED <= device.max_group_threads / device.subgroup_width for summed
     where ROWS * ceil_div(SUMMED_PACKETS - (1 - min(1, LANES / 16) + (min(1, LANES / 16) - LANES / 32) * SUMMED_STAGES_16) * (SUMMED_PACKETS - SUMMED_STAGE), LANES) <= 8 for summed
     where GATHERED == 0 or LANES <= 16 for summed
@@ -180,11 +192,11 @@ projection routed for metal:
     where (TALL == 0 or WIDTH % 128 == 0 or TALL_K == 64) for grouped
     where (DOWN_TALL == 0 or (each(W, FIRST == 1 or WIDTH % 64 == 0 or DOWN_INT8 == 1) and (STACKED == 0 or T % 32 == 0))) for grouped
     where (DOWN_TALL == 0 or each(W, FIRST == 1 or WIDTH % 128 == 0) or DOWN_TALL_K == 64) for grouped
-    where (INT8 == 0 or (device.tensor_ops == 1 and TALL == 1 and (STACKED == 1 or SERVED == 2) and WIDTH % 32 == 0 and N % (64 / SERVED) == 0 and each(W, FIRST == 0 or form(W, INT8) == 1))) for grouped
-    where (DOWN_INT8 == 0 or (device.tensor_ops == 1 and DOWN_TALL == 1 and each(W, FIRST == 1 or (WIDTH % 32 == 0 and N % 64 == 0 and form(W, INT8) == 1)))) for grouped
+    where (INT8 == 0 or (device.tensor_ops == 1 and TALL == 1 and (STACKED == 1 or SERVED == 2) and WIDTH % 32 == 0 and N % (64 / SERVED) == 0 and each(W, FIRST == 0 or (axis(W, CODES) != 8 and form(W, INT8) == 1)))) for grouped
+    where (DOWN_INT8 == 0 or (device.tensor_ops == 1 and DOWN_TALL == 1 and each(W, FIRST == 1 or (axis(W, CODES) != 8 and WIDTH % 32 == 0 and N % 64 == 0 and form(W, INT8) == 1)))) for grouped
     where (DOWN_INT8 == 1 or STACKED == 1 or INT8_TILE == 128) for grouped
-    where (PACK == 0 or (TALL == 1 and INT8 == 0 and WIDTH % 128 == 0 and WIDTH < 1048576 and N % (64 / SERVED) == 0 and each(W, FIRST == 0 or form(W, PACK) == 1) and sum(W, FIRST * form(W, PACK_FOLDS)) == SERVED * most(W, FIRST * form(W, PACK_FOLDS)) and sum(W, FIRST * form(W, PACK_RESIDUE)) % SERVED == 0 and sum(W, FIRST * form(W, PACK_SUMS)) % SERVED == 0)) for grouped
-    where (DOWN_PACK == 0 or (DOWN_TALL == 1 and DOWN_INT8 == 0 and each(W, FIRST == 1 or (WIDTH % 128 == 0 and WIDTH < 1048576 and N % 64 == 0 and form(W, PACK) == 1)))) for grouped
+    where (PACK == 0 or (TALL == 1 and INT8 == 0 and WIDTH % 128 == 0 and WIDTH < 1048576 and N % (64 / SERVED) == 0 and each(W, FIRST == 0 or (axis(W, CODES) != 8 and form(W, PACK) == 1)) and sum(W, FIRST * form(W, PACK_FOLDS)) == SERVED * most(W, FIRST * form(W, PACK_FOLDS)) and sum(W, FIRST * form(W, PACK_RESIDUE)) % SERVED == 0 and sum(W, FIRST * form(W, PACK_SUMS)) % SERVED == 0)) for grouped
+    where (DOWN_PACK == 0 or (DOWN_TALL == 1 and DOWN_INT8 == 0 and each(W, FIRST == 1 or (axis(W, CODES) != 8 and WIDTH % 128 == 0 and WIDTH < 1048576 and N % 64 == 0 and form(W, PACK) == 1)))) for grouped
     where (PACK == 1 or ((STACKED == 1 or PACK_TOKENS == 4) and WEIGHTS_AHEAD == 0)) for grouped
     where (DOWN_PACK == 1 or ((STACKED == 1 or DOWN_PACK_TOKENS == 4) and DOWN_WEIGHTS_AHEAD == 0)) for grouped
     where (PACK == 0 or ((STACKED == 1 or TALL_M == 128) and TALL_K == 64 and STAGERS == 2)) for grouped
@@ -224,7 +236,7 @@ projection routed for metal:
     launch gather for choice when GATHERED == 1 and M >= 2 and M <= VERIFY_ROWS and PER_ROW == 0:
         reads (SIMDGROUPS, ROWS, LANES, MATRIX)
         threadgroups (1, 1, 1)
-        threads_per_threadgroup (32, 1, 1)
+        threads_per_threadgroup (32 + 224 * TRELLIS_ROUTED * (1 - SHARED), 1, 1)
     launch gathered_one for choice when GATHERED == 1 and M >= 2 and M <= VERIFY_ROWS and PER_ROW == 0 and (RECORDS == 0 or SHARED == 1 or XS > 0):
         reads (ROWS, LANES)
         threadgroups (CHOICE_GROUPS, M * K, 1)
@@ -238,13 +250,13 @@ projection routed for metal:
         grid (gather_one_grid)
         threads_per_threadgroup (32 * SIMDGROUPS, 1, 1)
         shared_bytes (GATHERED_ONE_SHARED)
-    launch gathered for choice when GATHERED == 1 and M >= 2 and M <= VERIFY_ROWS and PER_ROW == 0 and (RECORDS == 0 or SHARED == 1 or XS > 0):
+    launch gathered for choice when GATHERED == 1 and (MATRIX == 0 or ALL_TRELLIS_REG == 0) and M >= 2 and M <= VERIFY_ROWS and PER_ROW == 0 and (RECORDS == 0 or SHARED == 1 or XS > 0):
         reads (ROWS, LANES)
         threadgroups (CHOICE_GROUPS, M * K + SHARED, 1)
         grid (gather_grid)
         threads_per_threadgroup (32 * SIMDGROUPS, 1, 1)
         shared_bytes (GATHERED_SHARED)
-    launch gathered_resident for choice when GATHERED == 1 and M >= 2 and M <= VERIFY_ROWS and RECORDS == 1 and SHARED == 0 and XS == 0:
+    launch gathered_resident for choice when GATHERED == 1 and (MATRIX == 0 or ALL_TRELLIS_REG == 0) and M >= 2 and M <= VERIFY_ROWS and RECORDS == 1 and SHARED == 0 and XS == 0:
         reads (ROWS, LANES)
         records (W)
         threadgroups (CHOICE_GROUPS, M * K + SHARED, 1)
@@ -256,14 +268,14 @@ projection routed for metal:
         threadgroups (GATHERED_MATRIX_GROUPS, M * K + SHARED, 1)
         grid (gather_matrix_grid)
         threads_per_threadgroup (32 * SIMDGROUPS, 1, 1)
-        shared_bytes (15488)
+        shared_bytes (CHOICE_MATRIX_SHARED)
     launch gathered_matrix_resident for choice when GATHERED == 1 and MATRIX == 1 and M >= 2 and M <= VERIFY_ROWS and RECORDS == 1 and SHARED == 0 and XS == 0:
         reads (ROWS, LANES)
         records (W)
         threadgroups (GATHERED_MATRIX_GROUPS, M * K + SHARED, 1)
         grid (gather_matrix_grid)
         threads_per_threadgroup (32 * SIMDGROUPS, 1, 1)
-        shared_bytes (15488)
+        shared_bytes (CHOICE_MATRIX_SHARED)
     launch summed for summed when (GATHERED == 0 or M == 1 or M > VERIFY_ROWS) and XS > 0 and WHOLE == 0:
         reads (ROWS, LANES)
         threadgroups (SUMMED_GROUPS, M, 1)
@@ -286,7 +298,7 @@ projection routed for metal:
     launch gather for summed when GATHERED == 1 and M >= 2 and M <= VERIFY_ROWS:
         reads (ROWS, LANES, MATRIX)
         threadgroups (1, 1, 1)
-        threads_per_threadgroup (32, 1, 1)
+        threads_per_threadgroup (32 + 224 * TRELLIS_ROUTED * SHARED, 1, 1)
     launch gathered_one for summed when GATHERED == 1 and M >= 2 and M <= VERIFY_ROWS and XS > 0 and WHOLE == 0:
         reads (ROWS, LANES)
         threadgroups (GATHERED_SUMMED_GROUPS, M * K, 1)
@@ -310,24 +322,24 @@ projection routed for metal:
         threadgroups (GATHERED_SUMMED_GROUPS, M * K, 1)
         grid (gather_one_grid)
         threads_per_threadgroup (128, 1, 1)
-    launch gathered for summed when GATHERED == 1 and M >= 2 and M <= VERIFY_ROWS and XS > 0 and WHOLE == 0:
+    launch gathered for summed when GATHERED == 1 and (MATRIX == 0 or ALL_TRELLIS_REG * (SUMMED_TILE_16 + SUMMED_TILE_8) == 0) and M >= 2 and M <= VERIFY_ROWS and XS > 0 and WHOLE == 0:
         reads (ROWS, LANES)
         threadgroups (GATHERED_SUMMED_GROUPS, M * K + SHARED, 1)
         grid (gather_grid)
         threads_per_threadgroup (128, 1, 1)
-    launch gathered for summed when GATHERED == 1 and M >= 2 and M <= VERIFY_ROWS and XS > 0 and WHOLE == 1:
+    launch gathered for summed when GATHERED == 1 and (MATRIX == 0 or ALL_TRELLIS_REG * (SUMMED_TILE_16 + SUMMED_TILE_8) == 0) and M >= 2 and M <= VERIFY_ROWS and XS > 0 and WHOLE == 1:
         reads (ROWS, LANES)
         threadgroups (GATHERED_SUMMED_GROUPS, M * K + SHARED, 1)
         grid (gather_grid)
         unless (policy[POLICY_WHOLE])
         threads_per_threadgroup (128, 1, 1)
-    launch gathered_whole for summed when GATHERED == 1 and M >= 2 and M <= VERIFY_ROWS and XS > 0 and WHOLE == 1:
+    launch gathered_whole for summed when GATHERED == 1 and (MATRIX == 0 or ALL_TRELLIS_REG * (SUMMED_TILE_16 + SUMMED_TILE_8) == 0) and M >= 2 and M <= VERIFY_ROWS and XS > 0 and WHOLE == 1:
         reads (ROWS, LANES)
         threadgroups (GATHERED_SUMMED_GROUPS, M * K + SHARED, 1)
         grid (gather_grid)
         if (policy[POLICY_WHOLE])
         threads_per_threadgroup (128, 1, 1)
-    launch gathered_resident for summed when GATHERED == 1 and M >= 2 and M <= VERIFY_ROWS and XS == 0:
+    launch gathered_resident for summed when GATHERED == 1 and (MATRIX == 0 or ALL_TRELLIS_REG * (SUMMED_TILE_16 + SUMMED_TILE_8) == 0) and M >= 2 and M <= VERIFY_ROWS and XS == 0:
         reads (ROWS, LANES)
         records (W)
         threadgroups (GATHERED_SUMMED_GROUPS, M * K + SHARED, 1)
@@ -337,29 +349,29 @@ projection routed for metal:
         reads (ROWS, LANES)
         threadgroups (GATHERED_SUMMED_GROUPS, M * K + SHARED, 1)
         grid (gather_matrix_grid)
-        threads_per_threadgroup (128, 1, 1)
-        shared_bytes (15488)
+        threads_per_threadgroup (SUMMED_MATRIX_THREADS, 1, 1)
+        shared_bytes (SUMMED_MATRIX_SHARED)
     launch gathered_matrix for summed when GATHERED == 1 and MATRIX == 1 and M >= 2 and M <= VERIFY_ROWS and XS > 0 and WHOLE == 1:
         reads (ROWS, LANES)
         threadgroups (GATHERED_SUMMED_GROUPS, M * K + SHARED, 1)
         grid (gather_matrix_grid)
         unless (policy[POLICY_WHOLE])
-        threads_per_threadgroup (128, 1, 1)
-        shared_bytes (15488)
+        threads_per_threadgroup (SUMMED_MATRIX_THREADS, 1, 1)
+        shared_bytes (SUMMED_MATRIX_SHARED)
     launch gathered_matrix_whole for summed when GATHERED == 1 and MATRIX == 1 and M >= 2 and M <= VERIFY_ROWS and XS > 0 and WHOLE == 1:
         reads (ROWS, LANES)
         threadgroups (GATHERED_SUMMED_GROUPS, M * K + SHARED, 1)
         grid (gather_matrix_grid)
         if (policy[POLICY_WHOLE])
-        threads_per_threadgroup (128, 1, 1)
-        shared_bytes (15488)
+        threads_per_threadgroup (SUMMED_MATRIX_THREADS, 1, 1)
+        shared_bytes (SUMMED_MATRIX_SHARED)
     launch gathered_matrix_resident for summed when GATHERED == 1 and MATRIX == 1 and M >= 2 and M <= VERIFY_ROWS and XS == 0:
         reads (ROWS, LANES)
         records (W)
         threadgroups (GATHERED_SUMMED_GROUPS, M * K + SHARED, 1)
         grid (gather_matrix_grid)
-        threads_per_threadgroup (128, 1, 1)
-        shared_bytes (15488)
+        threads_per_threadgroup (SUMMED_MATRIX_THREADS, 1, 1)
+        shared_bytes (SUMMED_MATRIX_SHARED)
     launch grids for grouped when STACKED == 1:
         reads (TILE_M, TILE_N, TALL, INT8, PACK, DOWN_INT8, DOWN_PACK)
         threadgroups (1, 1, 1)
@@ -525,14 +537,25 @@ projection routed for metal:
 # stage, each GEMM's rows in its weights' order (`packets::s8_gemm_entries`),
 # so a row's projection is the one the dense int8 GEMM (unsplit) gives it by
 # its expert's weights.
+# One-row CUDA `shared_row` reserve pricing shared by `projection routed for cuda`
+# and every routed entry's RHT staging predicates; matches
+# `projection::shared_row_fits` in `cuda/lib/projection/projection.cuh`.
+const SHARED_ROW_BASE_RESERVE = 9216
+const SHARED_ROW_MIN_GROUP_BYTES = 49152
+const SHARED_ROW_RECORD_BYTES = 8192
+const SHARED_ROW_TRELLIS_BYTES = 4096
+const SHARED_ROW_S8_BYTES = 16384
+const SHARED_ROW_NEEDED(WIDTH, TABLE_RESERVE) = WIDTH * SHARED_ROW_PAIR_BYTES / 2 + SHARED_ROW_BASE_RESERVE + TABLE_RESERVE
+
 projection routed for cuda:
     let DECODE_GROUPS = ceil_div(ceil_div(ceil_div(most(W, N), 16), TPW), 4 / KSPLIT) for choice | summed
     let GATHER_GROUPS = ceil_div(ceil_div(ceil_div(most(W, N), 16), GATHER_TPW), 4 / GATHER_KSPLIT) for choice | summed
+    let SUMMED_ALL_TRELLIS = 1 - min(1, sum(W, 1 - min(1, axis(W, CODES) / 8))) for summed
     let INBLOCK_SMEM_LIMIT = max(1, min(device.shared_bytes_per_group, 49152) - 4096) for choice | summed
-    let SHARED_ROW_TABLE_RESERVE = sum(W, form(W, GEMV_RECORDS) * 8192 + (1 - form(W, GEMV_RECORDS)) * form(W, S8_ENTRIES) * 16384) for choice | summed
-    let SHARED_ROW_RESERVE = 8192 + 1024 + SHARED_ROW_TABLE_RESERVE for choice | summed
-    let SHARED_ROW_FITS_ALWAYS = 1 - min(1, (most(W, WIDTH) * SHARED_ROW_PAIR_BYTES / 2 + SHARED_ROW_RESERVE) / 49153) for choice | summed
-    let SHARED_ROW_FITS = 1 - min(1, (most(W, WIDTH) * SHARED_ROW_PAIR_BYTES / 2 + SHARED_ROW_RESERVE) / (device.shared_bytes_per_group + 1)) for choice | summed
+    let SUMMED_RHT_INBLOCK_SHARED = SUMMED_ALL_TRELLIS * (1 - min(1, most(W, operands(W)))) * (1 - min(1, (8 * most(W, WIDTH) * 2) / (INBLOCK_SMEM_LIMIT + 1))) * M * most(W, WIDTH) * 2 for summed
+    let SHARED_ROW_TABLE_RESERVE = sum(W, form(W, GEMV_RECORDS) * SHARED_ROW_RECORD_BYTES + (1 - form(W, GEMV_RECORDS)) * (min(1, axis(W, CODES) / 8) * SHARED_ROW_TRELLIS_BYTES + (1 - min(1, axis(W, CODES) / 8)) * form(W, S8_ENTRIES) * SHARED_ROW_S8_BYTES)) for choice | summed
+    let SHARED_ROW_FITS_ALWAYS = 1 - min(1, SHARED_ROW_NEEDED(most(W, WIDTH), SHARED_ROW_TABLE_RESERVE) / (SHARED_ROW_MIN_GROUP_BYTES + 1)) for choice | summed
+    let SHARED_ROW_FITS = 1 - min(1, SHARED_ROW_NEEDED(most(W, WIDTH), SHARED_ROW_TABLE_RESERVE) / (device.shared_bytes_per_group + 1)) for choice | summed
     let CHOICE_OP_BYTES = ceil_div(most(W, WIDTH) / 2 + most(W, WIDTH) / 16 + 4, 16) * 16 for choice
     let CHOICE_NVFP4 = device.fp4_mma * (1 - min(1, sum(W, min(1, operands(W) / 3)))) * min(1, sum(W, min(1, operands(W)) - min(1, operands(W) / 3))) * (1 - min(1, (8 * CHOICE_OP_BYTES) / (INBLOCK_SMEM_LIMIT + 1))) for choice
     let SUMMED_INBLOCK_SHARED = most(W, device.fp4_mma * (min(1, operands(W)) - min(1, operands(W) / 3)) * (1 - min(1, (8 * ceil_div(WIDTH / 2 + WIDTH / 16 + 4, 16) * 16) / (INBLOCK_SMEM_LIMIT + 1))) * M * ceil_div(WIDTH / 2 + WIDTH / 16 + 4, 16) * 16) for summed
@@ -541,8 +564,8 @@ projection routed for cuda:
     let HALF_SM_SHARED = device.shared_bytes_per_unit / 2 for grouped
     let EXPAND_CODES = sum(W, FIRST * (128 * row_bytes(W, codes, 64) + (2 - SERVED) * min(1, dense_bytes(W)) * (1 - min(1, dense_bytes(W) / 4)) * 128 * 128)) for grouped
     let DOWN_CODES = sum(W, (1 - FIRST) * (128 * row_bytes(W, codes, 64) + min(1, dense_bytes(W)) * (1 - min(1, dense_bytes(W) / 4)) * 128 * 128)) for grouped
-    let EXPAND_RECORDS = sum(W, FIRST * 256 * 8 * ceil_div(row_bytes(W, coefficients, 256), 8)) for grouped
-    let DOWN_RECORDS = sum(W, (1 - FIRST) * 256 * 8 * ceil_div(row_bytes(W, coefficients, 256), 8)) for grouped
+    let EXPAND_RECORDS = sum(W, FIRST * 256 * 8 * (ceil_div(row_bytes(W, coefficients, 256), 8) + min(1, axis(W, CODES) / 8) * min(1, axis(W, CODE_LOW_BITS) / 4) * min(1, axis(W, CODE_HIGH_BITS)))) for grouped
+    let DOWN_RECORDS = sum(W, (1 - FIRST) * 256 * 8 * (ceil_div(row_bytes(W, coefficients, 256), 8) + min(1, axis(W, CODES) / 8) * min(1, axis(W, CODE_LOW_BITS) / 4) * min(1, axis(W, CODE_HIGH_BITS)))) for grouped
     let EXPAND_COEF = SERVED * COEF_ROWS * most(W, FIRST * packed(W) * (1 - packed(W) * (1 - INT8) * (1 - form(W, GEMM_FOLD)) * (2 - axis(W, COEFF)) * (1 - min(1, axis(W, COEFF_BIAS))) * (1 - min(1, axis(W, COEFF_GROUP) / 17)) * (1 - min(1, row_bytes(W, codes, 64) / 33))) * 16 * ceil_div(4 * (64 / max(1, min(axis(W, COEFF_GROUP), 64))) * (2 - (2 - axis(W, COEFF)) * (1 - min(1, axis(W, COEFF_BIAS)))), 16)) for grouped
     let DOWN_COEF = COEF_ROWS * most(W, (1 - FIRST) * packed(W) * (1 - packed(W) * (1 - INT8) * (1 - form(W, GEMM_FOLD)) * (2 - axis(W, COEFF)) * (1 - min(1, axis(W, COEFF_BIAS))) * (1 - min(1, axis(W, COEFF_GROUP) / 17)) * (1 - min(1, row_bytes(W, codes, 64) / 33))) * 16 * ceil_div(4 * (64 / max(1, min(axis(W, COEFF_GROUP), 64))) * (2 - (2 - axis(W, COEFF)) * (1 - min(1, axis(W, COEFF_BIAS)))), 16)) for grouped
     let S8_EXPAND_3 = (1 - min(1, BM / 65)) * min(1, BM / 64) * STACKED * INT8 * (2 - SERVED) * min(1, device.shared_bytes_per_group / 98304) * (1 - min(1, (3 * (64 * A_ROW + EXPAND_CODES) + EXPAND_RECORDS + EXPAND_COEF) / 49153)) for grouped
@@ -566,14 +589,14 @@ projection routed for cuda:
     let TILE_BLOCKS = STACKED * B + (1 - STACKED) for grouped
     let PRODUCT_ROWS = STACKED * B * T + (1 - STACKED) * M for grouped
     params (TPW in [1, 2] default 1 for choice | summed,
-        arithmetic KSPLIT in [1, 2, 4] default least where (KSPLIT == 1 and (most(W, WIDTH) / (64 * 2) < 8 or (most(W, WIDTH) < 4096 and ceil_div(ceil_div(most(W, N), 16), 4) * (K + SHARED) >= 2 * device.units))) or (KSPLIT == 2 and (most(W, WIDTH) / (64 * 4) < 8 or ceil_div(ceil_div(most(W, N), 16), 4 / 2) * (K + SHARED) >= 2 * device.units)) or KSPLIT == 4 for choice,
+        arithmetic KSPLIT in [1, 2, 4] default least where (KSPLIT == 1 and (most(W, WIDTH) / (64 * 2) < 8 or (most(W, WIDTH) < 4096 and ceil_div(ceil_div(most(W, N), 16), 4) * (K + SHARED) >= 2 * device.units))) or (KSPLIT == 2 and (most(W, WIDTH) / (64 * 4) < 8 or ceil_div(ceil_div(most(W, N), 16), 4 / 2) * (K + SHARED) >= (2 + 2 * min(1, sum(W, min(1, axis(W, CODES) / 8))) * min(1, most(W, WIDTH) / 2048)) * device.units)) or KSPLIT == 4 for choice,
         arithmetic KSPLIT in [1, 2, 4] default least where (KSPLIT == 1 and (most(W, WIDTH) / (64 * 2) < 8 or ceil_div(ceil_div(most(W, N), 16), 4) * (K + SHARED) >= 2 * device.units)) or (KSPLIT == 2 and (most(W, WIDTH) / (64 * 4) < 8 or ceil_div(ceil_div(most(W, N), 16), 4 / 2) * (K + SHARED) >= 2 * device.units)) or KSPLIT == 4 for summed,
         # Match single-row `KSPLIT`'s `2 * device.units` occupancy bar: gathered
         # multi-row CTAs (`NB >= 1`) are heavier in registers than single-row
         # decode CTAs, so demanding `4 * device.units` needlessly forces
         # `GATHER_KSPLIT = 2` (halving N per CTA and adding SMEM K-reduction,
         # 2-4x slower on high-SM GPUs) when 2+ waves already saturate the SMs.
-        arithmetic GATHER_KSPLIT in [1, 2, 4] default least where (GATHER_KSPLIT == 1 and (most(W, WIDTH) / (64 * 2) < 8 or ceil_div(ceil_div(most(W, N), 16), 4) * 6 * (K + SHARED) >= 2 * device.units)) or (GATHER_KSPLIT == 2 and (most(W, WIDTH) / (64 * 4) < 8 or ceil_div(ceil_div(most(W, N), 16), 4 / 2) * 6 * (K + SHARED) >= 2 * device.units)) or GATHER_KSPLIT == 4 for choice | summed,
+        arithmetic GATHER_KSPLIT in [1, 2, 4] default least where (GATHER_KSPLIT == 1 and (most(W, WIDTH) / (64 * 2) < 8 or ceil_div(ceil_div(most(W, N), 16), 4) * 6 * (K + SHARED) >= (2 + 2 * min(1, device.units / 129) * min(1, sum(W, min(1, axis(W, CODES) / 8) * (1 - min(1, axis(W, CODE_LOW_BITS) / 3)))) * min(1, most(W, WIDTH) / 2048)) * device.units)) or (GATHER_KSPLIT == 2 and (most(W, WIDTH) / (64 * 4) < 8 or ceil_div(ceil_div(most(W, N), 16), 4 / 2) * 6 * (K + SHARED) >= 2 * device.units)) or GATHER_KSPLIT == 4 for choice | summed,
         GATHER_TPW in [1, 2] default 1 for choice | summed,
         form GATHERED in [0, 1] default 1 for choice,
         # On SM120/SM121 (`device.fp4_mma == 1`), stacked direct-operand-scale
@@ -587,7 +610,7 @@ projection routed for cuda:
         arithmetic INT8 in [0, 1] default greatest where INT8 == 0 or (dense_bytes(A) == 2 and each(W, form(W, INT8) == 1) and (device.fp4_mma == 0 or STACKED == 0 or any(W, form(W, GEMM_FOLD) == 1 or axis(W, COEFF) != 1 or axis(W, COEFF_BIAS) != 0 or axis(W, COEFF_GROUP) > 16 or row_bytes(W, codes, 64) > 32))) reference 0 for grouped,
         arithmetic K64 in [0, 1] default greatest where K64 == 0 or (INT8 == 1 and ((STACKED == 1 and each(W, axis(W, COEFF_GROUP) >= 64)) or (STACKED == 0 and any(W, axis(W, COEFF_GROUP) >= 64 or form(W, INT8_LOCAL) == 1)))) reference 0 for grouped,
         arithmetic OPERAND in [0, 1] default greatest where OPERAND == 0 or (OPERAND == 1 and NVFP4_DOWN_ACTIVE == 1) for grouped,
-        BM in [64, 128, 32] default greatest where (STACKED == 1 and (BM == 32 or BM == 64 or (BM == 128 and MXFP8_EXPAND == 1 and device.units > 64 and EXPAND_SHARED_128 <= device.shared_bytes_per_group))) or (STACKED == 0 and ((BM == 32 and ceil_div(WIDTH, 128) * 8 < device.units) or (BM == 64 and ceil_div(WIDTH, 128) * 8 >= device.units))) for grouped,
+        BM in [64, 128, 32] default greatest where (STACKED == 1 and (BM == 32 or BM == 64 or (BM == 128 and ((MXFP8_EXPAND == 1 and device.units > 64) or any(W, axis(W, CODES) == 8)) and EXPAND_SHARED_128 <= device.shared_bytes_per_group and DOWN_SHARED_128 <= device.shared_bytes_per_group))) or (STACKED == 0 and ((BM == 32 and ceil_div(WIDTH, 128) * 8 < device.units) or (BM == 64 and ceil_div(WIDTH, 128) * 8 >= device.units))) for grouped,
         DOWN_BM in [64, 128, 32] default greatest where DOWN_BM == BM or (STACKED == 1 and BM == 64 and DOWN_BM == 128 and NVFP4_DOWN_ACTIVE == 1 and DOWN_SHARED_128 + 1024 <= HALF_SM_SHARED) for grouped,
         arithmetic SPLIT in [1, 2, 4] default least where (STACKED == 1 and SPLIT == 1) or (STACKED == 0 and ((SPLIT == 1 and (WIDTH < 512 or ceil_div(N, 128) * 8 >= device.units)) or (SPLIT == 2 and (WIDTH < 2048 or ceil_div(N, 128) * 8 * 2 >= device.units)) or SPLIT == 4)) for grouped)
     where each(W, WIDTH % 64 == 0)
@@ -596,7 +619,10 @@ projection routed for cuda:
     where (SPLIT == 1 or (STACKED == 0 and WIDTH >= SPLIT * 256)) for grouped
     where EXPAND_SHARED <= device.shared_bytes_per_group for grouped
     where DOWN_SHARED <= device.shared_bytes_per_group for grouped
-    where (OPERAND == 0 or INT8 == 0) for grouped
+    # Elastic/Trellis weights (`axis(W, CODES) == 8`) carry UE4M3 block scales up to
+    # 448 with deferred per-row/tensor scales and codes up to ±120, which overflow
+    # FP16 operands and FP16 MMA accumulators (`OPERAND == 1`); forbid `OPERAND == 1`.
+    where (OPERAND == 0 or (INT8 == 0 and each(W, axis(W, CODES) != 8))) for grouped
     where (INT8 == 0 or (dense_bytes(A) == 2 and each(W, form(W, INT8) == 1))) for grouped
     where (K64 == 0 or (INT8 == 1 and ((STACKED == 1 and each(W, axis(W, COEFF_GROUP) >= 64)) or (STACKED == 0 and any(W, axis(W, COEFF_GROUP) >= 64 or form(W, INT8_LOCAL) == 1))))) for grouped
     scratch operands bytes (M * WIDTH * 2) when (SHARED == 1 or SHARED_ROW_FITS_ALWAYS == 0 or (GATHERED == 1 and M >= 2 and M <= VERIFY_ROWS and PER_ROW == 0)) and any(W, (operands(W) == 1 or operands(W) == 2) or operands(W) == 3) for choice
@@ -656,7 +682,7 @@ projection routed for cuda:
         reads (GATHER_KSPLIT, GATHER_TPW)
         threadgroups (GATHER_GROUPS, M * K + SHARED, 1)
         threads_per_threadgroup (128, 1, 1)
-        shared_bytes (SUMMED_INBLOCK_SHARED)
+        shared_bytes (max(SUMMED_INBLOCK_SHARED, SUMMED_RHT_INBLOCK_SHARED))
     launch gathered16 for summed when M > 8 and M <= VERIFY_ROWS:
         reads (GATHER_KSPLIT, GATHER_TPW)
         alike (gathered)
@@ -801,28 +827,90 @@ projection routed for cuda:
 # Vulkan device reads a host write across a submission boundary.
 projection routed for vulkan:
     let CHOICE_GROUPS = ceil_div(most(W, N), SIMDGROUPS * ROWS * 32 / LANES) for choice
+    let CHOICE_TRELLIS_ANY = min(1, sum(W, min(1, axis(W, CODES) / 8))) for choice
+    let CHOICE_UNBIASED_ALL = 1 - min(1, sum(W, 1 - max(min(1, dense_bytes(W)), min(1, axis(W, CODES) / 8)))) for choice
+    let CHOICE_PKT = 72 - 8 * CHOICE_UNBIASED_ALL * CHOICE_TRELLIS_ANY for choice
     let CHOICE_GLOBALS = min(1, sum(W, min(1, operands(W)) * (1 - operands(W) / 3))) for choice
-    let CHOICE_SHARED = 256 + 32 * CHOICE_GLOBALS + min(8 * ceil_div(WIDTH, 32), 288) * 72 for choice
+    let CHOICE_HEAD = 256 + 32 * CHOICE_GLOBALS for choice
+    let CHOICE_W_PKTS = ceil_div(WIDTH, 32) for choice
+    let CHOICE_CAP_12 = 128 * CHOICE_TRELLIS_ANY + 288 * (1 - CHOICE_TRELLIS_ANY) for choice
+    let CHOICE_CAP_48 = (256 - 128 * (1 - min(1, LANES / 16))) * CHOICE_TRELLIS_ANY + 288 * (1 - CHOICE_TRELLIS_ANY) for choice
+    let CHOICE_STAGING_1 = (CHOICE_TRELLIS_ANY * min(CHOICE_W_PKTS, CHOICE_CAP_12) + (1 - CHOICE_TRELLIS_ANY) * min(8 * CHOICE_W_PKTS, 288)) * CHOICE_PKT for choice
+    let CHOICE_STAGING_2 = (CHOICE_TRELLIS_ANY * min(2 * CHOICE_W_PKTS, CHOICE_CAP_12) + (1 - CHOICE_TRELLIS_ANY) * min(8 * CHOICE_W_PKTS, 288)) * CHOICE_PKT for choice
+    let CHOICE_STAGING_4 = (CHOICE_TRELLIS_ANY * min(4 * CHOICE_W_PKTS, CHOICE_CAP_48) + (1 - CHOICE_TRELLIS_ANY) * min(8 * CHOICE_W_PKTS, 288)) * CHOICE_PKT for choice
+    let CHOICE_STAGING_8 = (CHOICE_TRELLIS_ANY * min(8 * CHOICE_W_PKTS, CHOICE_CAP_48) + (1 - CHOICE_TRELLIS_ANY) * min(8 * CHOICE_W_PKTS, 288)) * CHOICE_PKT for choice
+    let CHOICE_TABLE_SUM = sum(W, (1 - min(1, axis(W, CODES) / 8)) * form(W, TABLE)) + most(W, min(1, axis(W, CODES) / 8) * form(W, TABLE)) for choice
+    let CHOICE_TABLE_REGION = min(1, CHOICE_TABLE_SUM) * (8 * ceil_div(CHOICE_TABLE_SUM, 8) + 4) for choice
+    let CHOICE_ROOM = max(device.shared_bytes_per_group, CHOICE_HEAD + CHOICE_TABLE_REGION + 16) - CHOICE_HEAD - CHOICE_TABLE_REGION - 16 for choice
+    let CHOICE_REGION_1 = 8 * ceil_div(CHOICE_HEAD + CHOICE_STAGING_1, 8) for choice
+    let CHOICE_FIT_1 = min(CHOICE_STAGING_1, CHOICE_PKT * (CHOICE_ROOM / CHOICE_PKT)) for choice
+    let CHOICE_FITS_1 = min(1, CHOICE_TABLE_SUM) * min(1, CHOICE_FIT_1 / min(CHOICE_STAGING_1, LANES * CHOICE_PKT)) for choice
+    let CHOICE_HELD_1 = CHOICE_FITS_1 * (8 * ceil_div(CHOICE_HEAD + CHOICE_FIT_1, 8) + CHOICE_TABLE_REGION) + (1 - CHOICE_FITS_1) * CHOICE_REGION_1 for choice
+    let CHOICE_REGION_2 = 8 * ceil_div(CHOICE_HEAD + CHOICE_STAGING_2, 8) for choice
+    let CHOICE_FIT_2 = min(CHOICE_STAGING_2, CHOICE_PKT * (CHOICE_ROOM / CHOICE_PKT)) for choice
+    let CHOICE_FITS_2 = min(1, CHOICE_TABLE_SUM) * min(1, CHOICE_FIT_2 / min(CHOICE_STAGING_2, 2 * LANES * CHOICE_PKT)) for choice
+    let CHOICE_HELD_2 = CHOICE_FITS_2 * (8 * ceil_div(CHOICE_HEAD + CHOICE_FIT_2, 8) + CHOICE_TABLE_REGION) + (1 - CHOICE_FITS_2) * CHOICE_REGION_2 for choice
+    let CHOICE_REGION_4 = 8 * ceil_div(CHOICE_HEAD + CHOICE_STAGING_4, 8) for choice
+    let CHOICE_FIT_4 = min(CHOICE_STAGING_4, CHOICE_PKT * (CHOICE_ROOM / CHOICE_PKT)) for choice
+    let CHOICE_FITS_4 = min(1, CHOICE_TABLE_SUM) * min(1, CHOICE_FIT_4 / min(CHOICE_STAGING_4, 4 * LANES * CHOICE_PKT)) for choice
+    let CHOICE_HELD_4 = CHOICE_FITS_4 * (8 * ceil_div(CHOICE_HEAD + CHOICE_FIT_4, 8) + CHOICE_TABLE_REGION) + (1 - CHOICE_FITS_4) * CHOICE_REGION_4 for choice
+    let CHOICE_REGION_8 = 8 * ceil_div(CHOICE_HEAD + CHOICE_STAGING_8, 8) for choice
+    let CHOICE_FIT_8 = min(CHOICE_STAGING_8, CHOICE_PKT * (CHOICE_ROOM / CHOICE_PKT)) for choice
+    let CHOICE_FITS_8 = min(1, CHOICE_TABLE_SUM) * min(1, CHOICE_FIT_8 / min(CHOICE_STAGING_8, 8 * LANES * CHOICE_PKT)) for choice
+    let CHOICE_HELD_8 = CHOICE_FITS_8 * (8 * ceil_div(CHOICE_HEAD + CHOICE_FIT_8, 8) + CHOICE_TABLE_REGION) + (1 - CHOICE_FITS_8) * CHOICE_REGION_8 for choice
     let SUMMED_GROUPS = ceil_div(most(W, N), SIMDGROUPS * ROWS * 32 / LANES) for summed
+    let SUMMED_TRELLIS_ANY = min(1, sum(W, min(1, axis(W, CODES) / 8))) for summed
+    let SUMMED_UNBIASED_ALL = 1 - min(1, sum(W, 1 - max(min(1, dense_bytes(W)), min(1, axis(W, CODES) / 8)))) for summed
+    let SUMMED_PKT = 72 - 8 * SUMMED_UNBIASED_ALL * SUMMED_TRELLIS_ANY for summed
     let SUMMED_GLOBALS = min(1, sum(W, min(1, operands(W)) * (1 - operands(W) / 3))) for summed
-    let SUMMED_SHARED = 256 + 32 * SUMMED_GLOBALS + min(ceil_div(most(W, WIDTH), 32), 288) * 72 for summed
-    let GATHERED_SUMMED_SHARED = 256 + 32 * SUMMED_GLOBALS + min(8 * ceil_div(most(W, WIDTH), 32), 288) * 72 for summed
+    let SUMMED_HEAD = 256 + 32 * SUMMED_GLOBALS for summed
+    let SUMMED_W_PKTS = ceil_div(most(W, WIDTH), 32) for summed
+    let SUMMED_CAP_12 = 128 * SUMMED_TRELLIS_ANY + 288 * (1 - SUMMED_TRELLIS_ANY) for summed
+    let SUMMED_CAP_48 = (256 - 128 * (1 - min(1, LANES / 16))) * SUMMED_TRELLIS_ANY + 288 * (1 - SUMMED_TRELLIS_ANY) for summed
+    let SUMMED_STAGING = min(SUMMED_W_PKTS, SUMMED_CAP_12) * SUMMED_PKT for summed
+    let SUMMED_SHARED = SUMMED_HEAD + SUMMED_STAGING for summed
+    let GATHERED_SUMMED_STAGING_2 = (SUMMED_TRELLIS_ANY * min(2 * SUMMED_W_PKTS, SUMMED_CAP_12) + (1 - SUMMED_TRELLIS_ANY) * min(8 * SUMMED_W_PKTS, 288)) * SUMMED_PKT for summed
+    let GATHERED_SUMMED_STAGING_4 = (SUMMED_TRELLIS_ANY * min(4 * SUMMED_W_PKTS, SUMMED_CAP_48) + (1 - SUMMED_TRELLIS_ANY) * min(8 * SUMMED_W_PKTS, 288)) * SUMMED_PKT for summed
+    let GATHERED_SUMMED_STAGING_8 = (SUMMED_TRELLIS_ANY * min(8 * SUMMED_W_PKTS, SUMMED_CAP_48) + (1 - SUMMED_TRELLIS_ANY) * min(8 * SUMMED_W_PKTS, 288)) * SUMMED_PKT for summed
+    let SUMMED_TABLE_SUM = sum(W, (1 - min(1, axis(W, CODES) / 8)) * form(W, TABLE)) + most(W, min(1, axis(W, CODES) / 8) * form(W, TABLE)) for summed
+    let SUMMED_TABLE_REGION = min(1, SUMMED_TABLE_SUM) * (8 * ceil_div(SUMMED_TABLE_SUM, 8) + 4) for summed
+    let SUMMED_REGION = 8 * ceil_div(SUMMED_SHARED, 8) for summed
+    let SUMMED_ROOM = max(device.shared_bytes_per_group, SUMMED_HEAD + SUMMED_TABLE_REGION + 16) - SUMMED_HEAD - SUMMED_TABLE_REGION - 16 for summed
+    let SUMMED_FIT = min(SUMMED_STAGING, SUMMED_PKT * (SUMMED_ROOM / SUMMED_PKT)) for summed
+    let SUMMED_FITS = min(1, SUMMED_TABLE_SUM) * min(1, SUMMED_FIT / min(SUMMED_STAGING, LANES * SUMMED_PKT)) for summed
+    let SUMMED_HELD = SUMMED_FITS * (8 * ceil_div(SUMMED_HEAD + SUMMED_FIT, 8) + SUMMED_TABLE_REGION) + (1 - SUMMED_FITS) * SUMMED_REGION for summed
+    let GATHERED_SUMMED_REGION_2 = 8 * ceil_div(SUMMED_HEAD + GATHERED_SUMMED_STAGING_2, 8) for summed
+    let GATHERED_SUMMED_FIT_2 = min(GATHERED_SUMMED_STAGING_2, SUMMED_PKT * (SUMMED_ROOM / SUMMED_PKT)) for summed
+    let GATHERED_SUMMED_FITS_2 = min(1, SUMMED_TABLE_SUM) * min(1, GATHERED_SUMMED_FIT_2 / min(GATHERED_SUMMED_STAGING_2, 2 * LANES * SUMMED_PKT)) for summed
+    let GATHERED_SUMMED_HELD_2 = GATHERED_SUMMED_FITS_2 * (8 * ceil_div(SUMMED_HEAD + GATHERED_SUMMED_FIT_2, 8) + SUMMED_TABLE_REGION) + (1 - GATHERED_SUMMED_FITS_2) * GATHERED_SUMMED_REGION_2 for summed
+    let GATHERED_SUMMED_REGION_4 = 8 * ceil_div(SUMMED_HEAD + GATHERED_SUMMED_STAGING_4, 8) for summed
+    let GATHERED_SUMMED_FIT_4 = min(GATHERED_SUMMED_STAGING_4, SUMMED_PKT * (SUMMED_ROOM / SUMMED_PKT)) for summed
+    let GATHERED_SUMMED_FITS_4 = min(1, SUMMED_TABLE_SUM) * min(1, GATHERED_SUMMED_FIT_4 / min(GATHERED_SUMMED_STAGING_4, 4 * LANES * SUMMED_PKT)) for summed
+    let GATHERED_SUMMED_HELD_4 = GATHERED_SUMMED_FITS_4 * (8 * ceil_div(SUMMED_HEAD + GATHERED_SUMMED_FIT_4, 8) + SUMMED_TABLE_REGION) + (1 - GATHERED_SUMMED_FITS_4) * GATHERED_SUMMED_REGION_4 for summed
+    let GATHERED_SUMMED_REGION_8 = 8 * ceil_div(SUMMED_HEAD + GATHERED_SUMMED_STAGING_8, 8) for summed
+    let GATHERED_SUMMED_FIT_8 = min(GATHERED_SUMMED_STAGING_8, SUMMED_PKT * (SUMMED_ROOM / SUMMED_PKT)) for summed
+    let GATHERED_SUMMED_FITS_8 = min(1, SUMMED_TABLE_SUM) * min(1, GATHERED_SUMMED_FIT_8 / min(GATHERED_SUMMED_STAGING_8, 8 * LANES * SUMMED_PKT)) for summed
+    let GATHERED_SUMMED_HELD_8 = GATHERED_SUMMED_FITS_8 * (8 * ceil_div(SUMMED_HEAD + GATHERED_SUMMED_FIT_8, 8) + SUMMED_TABLE_REGION) + (1 - GATHERED_SUMMED_FITS_8) * GATHERED_SUMMED_REGION_8 for summed
     let ROW_TILES = STACKED * B * ceil_div(T, TILE_M) + (1 - STACKED) * ceil_div(M, TILE_M) for grouped
     let GEMM_THREADS = TILE_M * TILE_N * 32 / (SUB_M * SUB_N) for grouped
     let GEMM_WIDE_K = min(1, device.shared_bytes_per_group / ((TILE_M + TILE_N) * 144)) for grouped
     let GEMM_REGION = (TILE_M + TILE_N) * (80 + 64 * GEMM_WIDE_K) for grouped
-    let TABLE_SUM = sum(W, form(W, TABLE)) for grouped
+    let TABLE_SUM = sum(W, (1 - min(1, axis(W, CODES) / 8)) * form(W, TABLE)) + most(W, min(1, axis(W, CODES) / 8) * form(W, TABLE)) for grouped
     let TABLE_REGION = min(1, TABLE_SUM) * (8 * ceil_div(TABLE_SUM, 8) + 4) for grouped
     let GEMM_HELD = GEMM_REGION + TABLE_REGION * (1 - min(1, 16 * ceil_div(GEMM_REGION + TABLE_REGION, 16) / (device.shared_bytes_per_group + 1))) for grouped
-    params (SIMDGROUPS in [2, 4, 8] default greatest where SIMDGROUPS * 32 <= device.max_group_threads and (SIMDGROUPS == 2 or ceil_div(most(W, N), SIMDGROUPS) * (K + SHARED) >= 2 * device.units) for choice | summed,
-        ROWS in [1, 2, 4] default 1 for choice | summed,
+    params (SIMDGROUPS in [2, 4, 8] default greatest where SIMDGROUPS * 32 <= device.max_group_threads and (SIMDGROUPS == 2 or (CHOICE_TRELLIS_ANY == 0 and ceil_div(most(W, N), SIMDGROUPS) * (K + SHARED) >= 2 * device.units) or (CHOICE_TRELLIS_ANY == 1 and ceil_div(most(W, N), SIMDGROUPS * 4) * (K + SHARED) >= 2 * device.units)) for choice,
+        SIMDGROUPS in [2, 4, 8] default greatest where SIMDGROUPS * 32 <= device.max_group_threads and (SIMDGROUPS == 2 or (SUMMED_TRELLIS_ANY == 0 and ceil_div(most(W, N), SIMDGROUPS) * (K + SHARED) >= 2 * device.units) or (SUMMED_TRELLIS_ANY == 1 and ceil_div(most(W, N), SIMDGROUPS * 8) * (K + SHARED) >= 2 * device.units)) for summed,
+        ROWS in [1, 2, 4] default 1 for choice,
+        ROWS in [1, 2, 4] default greatest where ROWS == 1 or (ROWS == 2 and SUMMED_TRELLIS_ANY == 1 and ceil_div(most(W, N), 64) * (K + SHARED) >= 2 * device.units) or (ROWS == 4 and SUMMED_TRELLIS_ANY == 1 and ceil_div(most(W, N), 128) * (K + SHARED) >= 2 * device.units) for summed,
         form GATHERED in [0, 1] default 1 for choice | summed,
-        arithmetic LANES in [16, 32] default 16 for choice,
+        arithmetic LANES in [8, 16, 32] default least where LANES == 16 or (LANES == 8 and CHOICE_TRELLIS_ANY == 1 and WIDTH >= 256) for choice,
         arithmetic LANES in [8, 16, 32] default least where LANES == 32 or most(W, WIDTH) / (32 * LANES) <= 4 reference 32 for summed,
         TILE_M in [32, 64, 128] default 32 for grouped, TILE_N in [128, 64] default 128 for grouped,
         SUB_N in [32, 64] default 32 for grouped,
         SUB_M in [16, 32, 64] default least where SUB_M >= 32 or (device.matrix == 1 and TILE_M * TILE_N * 32 / (SUB_M * SUB_N) <= min(512, device.max_group_threads) and TILE_M * TILE_N * 1024 / (SUB_M * SUB_N) <= GEMM_REGION) for grouped)
     where SIMDGROUPS * 32 <= device.max_group_threads for choice | summed
+    where (LANES != 8 or CHOICE_TRELLIS_ANY == 1) for choice
+    where (ROWS != 4 or each(W, axis(W, CODES) != 8)) for choice
     where SUB_M <= TILE_M and SUB_N <= TILE_N for grouped
     where SUB_M >= 32 or device.matrix == 1 for grouped
     # Every workgroup holds whole 64-lane hardware subgroups (Vulkan contract)
@@ -846,22 +934,22 @@ projection routed for vulkan:
     launch choice for choice when (GATHERED == 0 or M <= 1 or M > VERIFY_ROWS or PER_ROW == 1) and (SHARED == 0 or M <= 1):
         threadgroups (CHOICE_GROUPS, M * K + SHARED, 1)
         threads_per_threadgroup (32 * SIMDGROUPS, 1, 1)
-        shared_bytes (CHOICE_SHARED)
+        shared_bytes (CHOICE_HELD_1)
     launch choice2 for choice when (GATHERED == 0 or PER_ROW == 1) and SHARED == 1 and M == 2:
         alike (choice)
         threadgroups (CHOICE_GROUPS, M * K + SHARED, 1)
         threads_per_threadgroup (32 * SIMDGROUPS, 1, 1)
-        shared_bytes (CHOICE_SHARED)
+        shared_bytes (CHOICE_HELD_2)
     launch choice4 for choice when (GATHERED == 0 or PER_ROW == 1) and SHARED == 1 and M >= 3 and M <= 4:
         alike (choice)
         threadgroups (CHOICE_GROUPS, M * K + SHARED, 1)
         threads_per_threadgroup (32 * SIMDGROUPS, 1, 1)
-        shared_bytes (CHOICE_SHARED)
+        shared_bytes (CHOICE_HELD_4)
     launch choice8 for choice when (GATHERED == 0 or M > VERIFY_ROWS or PER_ROW == 1) and SHARED == 1 and M >= 5:
         alike (choice)
         threadgroups (CHOICE_GROUPS, M * K + SHARED, 1)
         threads_per_threadgroup (32 * SIMDGROUPS, 1, 1)
-        shared_bytes (CHOICE_SHARED)
+        shared_bytes (CHOICE_HELD_8)
     launch gather for choice when GATHERED == 1 and M >= 2 and M <= VERIFY_ROWS and PER_ROW == 0:
         threadgroups (1, 1, 1)
         threads_per_threadgroup (64, 1, 1)
@@ -870,27 +958,27 @@ projection routed for vulkan:
         threadgroups (CHOICE_GROUPS, M * K + SHARED, 1)
         grid (gather_grid)
         threads_per_threadgroup (32 * SIMDGROUPS, 1, 1)
-        shared_bytes (CHOICE_SHARED)
+        shared_bytes (CHOICE_HELD_2)
     launch gathered4 for choice when GATHERED == 1 and PER_ROW == 0 and M >= 3 and M <= 4:
         alike (gathered2)
         threadgroups (CHOICE_GROUPS, M * K + SHARED, 1)
         grid (gather_grid)
         threads_per_threadgroup (32 * SIMDGROUPS, 1, 1)
-        shared_bytes (CHOICE_SHARED)
+        shared_bytes (CHOICE_HELD_4)
     launch gathered8 for choice when GATHERED == 1 and PER_ROW == 0 and M >= 5 and M <= VERIFY_ROWS:
         alike (gathered2)
         threadgroups (CHOICE_GROUPS, M * K + SHARED, 1)
         grid (gather_grid)
         threads_per_threadgroup (32 * SIMDGROUPS, 1, 1)
-        shared_bytes (CHOICE_SHARED)
+        shared_bytes (CHOICE_HELD_8)
     launch summed for summed when SHARED == 0 and (GATHERED == 0 or M <= 1 or M > VERIFY_ROWS):
         threadgroups (SUMMED_GROUPS, M, 1)
         threads_per_threadgroup (32 * SIMDGROUPS, 1, 1)
-        shared_bytes (SUMMED_SHARED)
+        shared_bytes (SUMMED_HELD)
     launch project for summed when SHARED == 1 and (GATHERED == 0 or M <= 1 or M > VERIFY_ROWS):
         threadgroups (SUMMED_GROUPS, M * (K + 1), 1)
         threads_per_threadgroup (32 * SIMDGROUPS, 1, 1)
-        shared_bytes (SUMMED_SHARED)
+        shared_bytes (SUMMED_HELD)
     launch gather for summed when GATHERED == 1 and M >= 2 and M <= VERIFY_ROWS:
         threadgroups (1, 1, 1)
         threads_per_threadgroup (64, 1, 1)
@@ -899,19 +987,19 @@ projection routed for vulkan:
         threadgroups (SUMMED_GROUPS, M * K + SHARED, 1)
         grid (gather_grid)
         threads_per_threadgroup (32 * SIMDGROUPS, 1, 1)
-        shared_bytes (GATHERED_SUMMED_SHARED)
+        shared_bytes (GATHERED_SUMMED_HELD_2)
     launch gathered4 for summed when GATHERED == 1 and M >= 3 and M <= 4:
         alike (gathered2)
         threadgroups (SUMMED_GROUPS, M * K + SHARED, 1)
         grid (gather_grid)
         threads_per_threadgroup (32 * SIMDGROUPS, 1, 1)
-        shared_bytes (GATHERED_SUMMED_SHARED)
+        shared_bytes (GATHERED_SUMMED_HELD_4)
     launch gathered8 for summed when GATHERED == 1 and M >= 5 and M <= VERIFY_ROWS:
         alike (gathered2)
         threadgroups (SUMMED_GROUPS, M * K + SHARED, 1)
         grid (gather_grid)
         threads_per_threadgroup (32 * SIMDGROUPS, 1, 1)
-        shared_bytes (GATHERED_SUMMED_SHARED)
+        shared_bytes (GATHERED_SUMMED_HELD_8)
     launch grids for grouped when STACKED == 1:
         threadgroups (1, 1, 1)
         threads_per_threadgroup (64, 1, 1)
@@ -1022,40 +1110,50 @@ native routed_route for cpu from "cpu/routed_route.rs":
 
 # Decode routing with the shared expert's expansion (M <= VERIFY_ROWS): `routed_route`,
 # then the shared half of `routed_expand` over the normalized rows.
-fn routed_route_shared[M, H, PT, NM, E, K, S, ES](residual: &tensor[M, PT * H] f32,
+fn routed_route_shared[M, H, PT, NM, E, K, S, ES, SGS, SUS, SRHT](residual: &tensor[M, PT * H] f32,
     norm: &tensor[NM] NW, router: &tensor[E, H] RW, shared_router: &tensor[H] SRW,
     shared_gate: &tensor[S, H] SGW, shared_up: &tensor[S, H] SUW,
     routes: &mut tensor[M, K] i32, scores: &mut tensor[M, K] f32,
-    eps: f32, normalize: i32, expert_scale: &tensor[ES] f32)
+    eps: f32, normalize: i32, expert_scale: &tensor[ES] f32,
+    shared_gate_scale: &tensor[SGS] f32, shared_up_scale: &tensor[SUS] f32,
+    srht: &host tensor[0, SRHT] i32)
     -> (tensor[M, H] A, tensor[M] f32, tensor[M, S] A)
-    where NM >= 0 and ((NM == H and PT == 1) or (NM == 0 and PT >= 1)) and S >= 0 and ES >= 0 and (ES == 0 or ES == E) and operands(RW) == 0 and operands(SRW) == 0 and operands(SGW) == operands(SUW) and M <= VERIFY_ROWS:
+    where NM >= 0 and ((NM == H and PT == 1) or (NM == 0 and PT >= 1)) and S >= 0 and ES >= 0 and (ES == 0 or ES == E) and SGS >= 0 and (SGS <= 1 or SGS == S) and SUS >= 0 and (SUS <= 1 or SUS == S) and SRHT >= 0 and (SRHT == 0 or (SRHT <= 2 and H >= 256 and H % 256 == 0)) and operands(RW) == 0 and operands(SRW) == 0 and operands(SGW) == operands(SUW) and M <= VERIFY_ROWS:
     let mut normalized = tensor[M, H] A
     let mut coefficient = tensor[M] f32
     let mut shared_product = tensor[M, S] A
     let mut keys = tensor[M, E] f32
     route_shared(residual, norm, router, shared_router, shared_gate, shared_up, eps,
-        normalize, expert_scale, routes, scores, normalized, coefficient, shared_product, keys)
+        normalize, expert_scale, shared_gate_scale, shared_up_scale, i32(SRHT),
+        routes, scores, normalized, coefficient, shared_product, keys)
     return (normalized, coefficient, shared_product)
 
 native routed_route_shared for metal from "metal/routed_route_shared.metal":
-    static (H, PT, NM, E, K, S, ES)
-    where H % 32 == 0 and E <= device.max_group_threads
+    static (H, PT, NM, E, K, S, ES, SGS, SUS, SRHT)
+    where H % 32 == 0 and E <= device.max_group_threads and (SRHT == 0 or (operands(SGW) == 0 and operands(SUW) == 0))
     project dense segmented (router, shared_router, (shared_gate, shared_up)) rows rms publishes (result 0) ordered (router, shared_router)
     scratch logits bytes (M * (E + 1) * 4)
     scratch arrivals bytes (4) sync
 
 native routed_route_shared for cuda from "cuda/routed_route_shared.cu":
-    static (H, PT, NM, E, K, S, ES)
-    where H % 64 == 0 and E <= device.max_group_threads
+    static (H, PT, NM, E, K, S, ES, SGS, SUS, SRHT)
+    where H % 64 == 0 and E <= device.max_group_threads and (SRHT == 0 or (operands(SGW) == 0 and operands(SUW) == 0))
     project dense segmented (router, shared_router, (shared_gate, shared_up)) rows rms publishes (result 0) ordered (router, shared_router)
     scratch logits bytes (M * (E + 1) * 4)
     scratch arrivals bytes (4) sync
 
 native routed_route_shared for vulkan from "vulkan/routed_route_shared.comp":
-    static (H, PT, NM, E, K, S, ES)
-    where H % 32 == 0 and E <= device.max_group_threads
+    static (H, PT, NM, E, K, S, ES, SGS, SUS, SRHT)
+    let RRS_TRELLIS = max(max(min(1, axis(RW, CODES) / 8), min(1, axis(SRW, CODES) / 8)), max(min(1, axis(SGW, CODES) / 8), min(1, axis(SUW, CODES) / 8)))
+    where H % 32 == 0 and E <= device.max_group_threads and (SRHT == 0 or (operands(SGW) == 0 and operands(SUW) == 0))
     project dense segmented (router, shared_router, (shared_gate, shared_up)) rows rms publishes (result 0) ordered (router, shared_router)
     scratch logits bytes (M * (E + 1) * 4)
+    scratch rht_staged bytes (M * H * 2) when RRS_TRELLIS == 1 and SRHT != 0
+    launch routed_route_shared_stage before ordered_gemv1 when RRS_TRELLIS == 1:
+        staging
+        threadgroups (M, 1, 1)
+        threads_per_threadgroup (256, 1, 1)
+        shared_bytes (2064)
     launch routed_route_select:
         threadgroups (ceil_div(M, 8), 1, 1)
         threads_per_threadgroup (256, 1, 1)
@@ -1064,37 +1162,49 @@ native routed_route_shared for vulkan from "vulkan/routed_route_shared.comp":
 # Decode expansion (M <= VERIFY_ROWS): each choice's expert gate/up and the shared
 # expert's gate/up, each the SiLU `glu`; the choices' accumulators carry
 # their experts' `gate_scale` and `up_scale`.
-fn routed_expand[M, H, E, K, F, S, GS, US](normalized: &tensor[M, H] A,
+fn routed_expand[M, H, E, K, F, S, GS, GR, US, UR, SGS, SUS, RHT, SRHT](normalized: &tensor[M, H] A,
     routes: &tensor[M, K] i32, expert_gate: &tensor[E, F, H] EGW,
     expert_up: &tensor[E, F, H] EUW, shared_gate: &tensor[S, H] SGW,
-    shared_up: &tensor[S, H] SUW, gate_scale: &tensor[GS] f32,
-    up_scale: &tensor[US] f32) -> (tensor[M, K, F] A, tensor[M, S] A)
-    where GS >= 0 and US >= 0 and operands(EGW) == operands(EUW) and operands(SGW) == operands(SUW):
+    shared_up: &tensor[S, H] SUW, gate_scale: &tensor[GS, GR] f32,
+    up_scale: &tensor[US, UR] f32, shared_gate_scale: &tensor[SGS] f32,
+    shared_up_scale: &tensor[SUS] f32, rht: &host tensor[0, RHT] i32,
+    srht: &host tensor[0, SRHT] i32) -> (tensor[M, K, F] A, tensor[M, S] A)
+    where ((GS == 0 and GR == 0) or (GS > 0 and (GR == 1 or GR == F))) and ((US == 0 and UR == 0) or (US > 0 and (UR == 1 or UR == F))) and SGS >= 0 and (SGS <= 1 or SGS == S) and SUS >= 0 and (SUS <= 1 or SUS == S) and RHT >= 0 and (RHT == 0 or (RHT <= 2 and H >= 256 and H % 256 == 0)) and SRHT >= 0 and (SRHT == 0 or (SRHT <= 2 and H >= 256 and H % 256 == 0)) and operands(EGW) == operands(EUW) and operands(SGW) == operands(SUW):
     let mut expert_product = tensor[M, K, F] A
     let mut shared_product = tensor[M, S] A
     let mut shared_gates = tensor[M, S] A
     let mut shared_ups = tensor[M, S] A
+    let mut expert_rotated = tensor[M, H] A
+    let mut shared_rotated = tensor[M, H] A
     let mut gate_rows = tensor[M, H] f32
     let mut up_rows = tensor[M, H] f32
     let mut shared_gate_rows = tensor[M, H] f32
     let mut shared_up_rows = tensor[M, H] f32
-    operand_rows(normalized, operands(expert_gate), gate_rows)
-    operand_rows(normalized, operands(expert_up), up_rows)
-    operand_rows(normalized, operands(shared_gate), shared_gate_rows)
-    operand_rows(normalized, operands(shared_up), shared_up_rows)
+    apply_static_rht(normalized, expert_rotated, i32(RHT))
+    apply_static_rht(normalized, shared_rotated, i32(SRHT))
+    operand_rows(expert_rotated, operands(expert_gate), gate_rows)
+    operand_rows(expert_rotated, operands(expert_up), up_rows)
+    operand_rows(shared_rotated, operands(shared_gate), shared_gate_rows)
+    operand_rows(shared_rotated, operands(shared_up), shared_up_rows)
     for row in 0..M:
         for choice in 0..K:
             let expert = routes[row, choice]
-            let mut gate_factor = f32(1.0)
-            let mut up_factor = f32(1.0)
-            if GS > 0:
-                gate_factor = gate_scale[expert]
-            if US > 0:
-                up_factor = up_scale[expert]
             let mut gate = tensor[1, F] A
             let mut up = tensor[1, F] A
             let mut product = tensor[1, F] A
             for feature in 0..F:
+                let mut gate_factor = f32(1.0)
+                let mut up_factor = f32(1.0)
+                if GS > 0:
+                    if GR > 1:
+                        gate_factor = gate_scale[expert, feature]
+                    if GR == 1:
+                        gate_factor = gate_scale[expert, 0]
+                if US > 0:
+                    if UR > 1:
+                        up_factor = up_scale[expert, feature]
+                    if UR == 1:
+                        up_factor = up_scale[expert, 0]
                 let mut g = f32(0.0)
                 let mut u = f32(0.0)
                 for source in 0..H:
@@ -1106,13 +1216,23 @@ fn routed_expand[M, H, E, K, F, S, GS, US](normalized: &tensor[M, H] A,
             for feature in 0..F:
                 expert_product[row, choice, feature] = product[0, feature]
         for feature in 0..S:
+            let mut s_gate_factor = f32(1.0)
+            let mut s_up_factor = f32(1.0)
+            if SGS == 1:
+                s_gate_factor = shared_gate_scale[0]
+            if SGS > 1:
+                s_gate_factor = shared_gate_scale[feature]
+            if SUS == 1:
+                s_up_factor = shared_up_scale[0]
+            if SUS > 1:
+                s_up_factor = shared_up_scale[feature]
             let mut gate = f32(0.0)
             let mut up = f32(0.0)
             for source in 0..H:
                 gate = fma(shared_gate_rows[row, source], f32(shared_gate[feature, source]), gate)
                 up = fma(shared_up_rows[row, source], f32(shared_up[feature, source]), up)
-            shared_gates[row, feature] = gate
-            shared_ups[row, feature] = up
+            shared_gates[row, feature] = gate * s_gate_factor
+            shared_ups[row, feature] = up * s_up_factor
     glu(shared_gates, shared_ups, shared_product, 0, inf)
     return (expert_product, shared_product)
 
@@ -1123,8 +1243,9 @@ fn routed_expand[M, H, E, K, F, S, GS, US](normalized: &tensor[M, H] A,
 # backend's reads its expert stacks as record ports: the expand form decodes
 # a held layer's stacks and a whole bank's home records alike.
 native routed_expand for metal from "metal/routed_expand.metal":
-    static (H, K, F, S, GS, US)
+    static (H, K, F, S, GS, GR, US, UR, SGS, SUS, RHT, SRHT)
     records (expert_gate, expert_up)
+    where (RHT == 0 or (operands(EGW) == 0 and operands(EUW) == 0)) and (SRHT == 0 or (operands(SGW) == 0 and operands(SUW) == 0))
     project routed choice (expert_gate, expert_up) shared (shared_gate, shared_up)
 
 # CUDA: the swap-AB GEMV (TPW tiles per warp group; KSPLIT splits K across
@@ -1136,17 +1257,31 @@ native routed_expand for metal from "metal/routed_expand.metal":
 # one row runs the per-choice launch with `shared_row`. (Metal: the rows16
 # GEMV.)
 native routed_expand for cuda from "cuda/routed_expand.cu":
-    static (H, K, F, S, GS, US)
+    static (H, K, F, S, GS, GR, US, UR, SGS, SUS, RHT, SRHT)
     records (expert_gate, expert_up)
+    where (RHT == 0 or (operands(EGW) == 0 and operands(EUW) == 0)) and (SRHT == 0 or (operands(SGW) == 0 and operands(SUW) == 0))
     project routed choice (expert_gate, expert_up) shared (shared_gate, shared_up)
+    scratch rht_expert_operands bytes (M * H * 2) when RHT != 0
+    scratch rht_shared_operands bytes (M * H * 2) when SRHT != 0
+    launch routed_expand_rht_stage before stage when RHT != 0 or SRHT != 0:
+        staging
+        threadgroups (M, 1, 1)
+        threads_per_threadgroup (256, 1, 1)
 
 # Vulkan: the Metal form, per choice or gathered (as `routed_gate_up`'s);
 # decode lane groups are whole subgroups. One launch per activation-row
 # bound of the shared expert's GEMV (see `dense_expand`).
 native routed_expand for vulkan from "vulkan/routed_expand.comp":
-    static (H, K, F, S, GS, US)
+    static (H, K, F, S, GS, GR, US, UR, SGS, SUS, RHT, SRHT)
     records (expert_gate, expert_up)
+    where (RHT == 0 or (operands(EGW) == 0 and operands(EUW) == 0)) and (SRHT == 0 or (operands(SGW) == 0 and operands(SUW) == 0))
     project routed choice (expert_gate, expert_up) shared (shared_gate, shared_up)
+    scratch rht_expert_operands bytes (M * H * 2) when RHT != 0
+    scratch rht_shared_operands bytes (M * H * 2) when SRHT != 0
+    launch routed_expand_rht_stage before choice when RHT != 0 or SRHT != 0:
+        staging
+        threadgroups (M, 1, 1)
+        threads_per_threadgroup (256, 1, 1)
 
 # CPU: the normalized rows are the projection's operand, formed once as F32
 # rows (NVFP4 operands where every expert takes them; where only one expert
@@ -1155,8 +1290,18 @@ native routed_expand for vulkan from "vulkan/routed_expand.comp":
 # expands ROWS features of choice y < M * K, or of the shared expert
 # (y = M * K) for every row. The products' operands go to `routed_output`.
 native routed_expand for cpu from "cpu/routed_expand.rs":
+    static (SGS, SUS, RHT, SRHT)
     records (expert_gate, expert_up)
+    where (RHT == 0 or (operands(EGW) == 0 and operands(EUW) == 0)) and (SRHT == 0 or (operands(SGW) == 0 and operands(SUW) == 0))
     project quantized rows (EGW, EUW, SGW, SUW) over (M, H) operand (normalized) emits (result 0 over (M * K, F), result 1 over (M, S))
+    scratch rht_expert_rows bytes (M * H * 4) when RHT != 0
+    scratch rht_expert_q8 bytes (M * ceil_div(H, 256) * 320) when RHT != 0 and INT8 == 1
+    scratch rht_shared_rows bytes (M * H * 4) when SRHT != 0
+    scratch rht_shared_q8 bytes (M * ceil_div(H, 256) * 320) when SRHT != 0 and INT8 == 1
+    launch routed_expand_rht when RHT != 0 or SRHT != 0:
+        staging
+        threadgroups (M, 1, 1)
+        threads_per_threadgroup (1, 1, 1)
     launch routed_expand_rows:
         threadgroups (ceil_div(max(F, S), ROWS), M * K + 1, 1)
         threads_per_threadgroup (1, 1, 1)
@@ -1170,32 +1315,45 @@ native routed_expand for cpu from "cpu/routed_expand.rs":
 # (`NO = 0`: none): no result reads them; a CPU graph whose consumer forms
 # its operand under the same norm takes that operand from this call's
 # epilogue (`emits (.. normed (..))`).
-fn routed_output[M, H, SN, IN, E, K, F, S, XS, TR, NO](residual: &tensor[M, SN * H] f32,
+fn routed_output[M, H, SN, IN, E, K, F, S, DS, DR, XS, TR, NO, SDS, RHT, SRHT](residual: &tensor[M, SN * H] f32,
     inject: &tensor[M, IN] f32,
     expert_product: &tensor[M, K, F] A, shared_product: &tensor[M, S] A,
     routes: &tensor[M, K] i32, sources: &tensor[XS, M, K] i32, scores: &tensor[M, K] f32,
     coefficient: &tensor[M] f32, expert_down: &tensor[E, H, F] EDW,
     tier_down: &tensor[TR, H, F] EDW, shared_down: &tensor[H, S] SDW,
-    operand_norm: &tensor[NO] NW, operand_epsilon: f32) -> tensor[M, SN * H] f32
-    where IN >= 0 and ((IN == 0 and SN == 1) or (IN == SN and SN >= 1)) and XS >= 0 and (XS == 0 or XS == SOURCE_ROWS) and TR >= 0 and (TR == 0 or XS > 0) and NO >= 0 and (NO == 0 or (NO == H and SN == 1)):
+    down_scale: &tensor[DS, DR] f32,
+    operand_norm: &tensor[NO] NW, operand_epsilon: f32,
+    shared_down_scale: &tensor[SDS] f32,
+    rht: &host tensor[0, RHT] i32, srht: &host tensor[0, SRHT] i32) -> tensor[M, SN * H] f32
+    where IN >= 0 and ((IN == 0 and SN == 1) or (IN == SN and SN >= 1)) and ((DS == 0 and DR == 0) or (DS > 0 and (DR == 1 or DR == H))) and XS >= 0 and (XS == 0 or XS == SOURCE_ROWS) and TR >= 0 and (TR == 0 or XS > 0) and NO >= 0 and (NO == 0 or (NO == H and SN == 1)) and SDS >= 0 and (SDS <= 1 or SDS == H) and RHT >= 0 and (RHT == 0 or (RHT <= 2 and F >= 256 and F % 256 == 0)) and SRHT >= 0 and (SRHT == 0 or (SRHT <= 2 and S >= 256 and S % 256 == 0)):
     let mut value = tensor[M, SN * H] f32
     let mut published = tensor[M, K + 1, H] A
     decode_output_published(expert_product, shared_product, routes, sources, expert_down, tier_down, shared_down,
-        published)
+        down_scale, shared_down_scale, i32(RHT), i32(SRHT), published)
     let unanswered = tensor[0, VERIFY_ROWS, H] f32
     decode_output_join(residual, inject, published, scores, coefficient, unanswered, 0, false, value)
     return value
 
 # The fused form's published projections: each choice's down projection in
 # A (`decode_down`) at rows [0, K), the shared expert's at row K.
-fn decode_output_published[M, H, E, K, F, S, XS, TR](expert_product: &tensor[M, K, F] A,
+fn decode_output_published[M, H, E, K, F, S, DS, DR, XS, TR, SDS](expert_product: &tensor[M, K, F] A,
     shared_product: &tensor[M, S] A, routes: &tensor[M, K] i32, sources: &tensor[XS, M, K] i32,
     expert_down: &tensor[E, H, F] EDW, tier_down: &tensor[TR, H, F] EDW, shared_down: &tensor[H, S] SDW,
-    published: &mut tensor[M, K + 1, H] A) where XS >= 0 and (XS == 0 or XS == SOURCE_ROWS) and TR >= 0:
+    down_scale: &tensor[DS, DR] f32, shared_down_scale: &tensor[SDS] f32,
+    rht_mode: i32, srht_mode: i32,
+    published: &mut tensor[M, K + 1, H] A) where ((DS == 0 and DR == 0) or (DS > 0 and (DR == 1 or DR == H))) and XS >= 0 and (XS == 0 or XS == SOURCE_ROWS) and TR >= 0 and SDS >= 0 and (SDS <= 1 or SDS == H):
     let mut rounded = tensor[M, K, H] A
+    let mut shared_rotated = tensor[M, S] A
+    let mut shared_sum = tensor[M, H] f32
+    let mut shared_scaled = tensor[M, H] f32
     let mut shared = tensor[M, H] A
-    linear(shared_product, shared_down, shared)
-    decode_down(expert_product, routes, sources, expert_down, tier_down, rounded)
+    apply_static_rht(shared_product, shared_rotated, srht_mode)
+    linear(shared_rotated, shared_down, shared_sum)
+    scale_rows(shared_sum, shared_down_scale, shared_scaled)
+    for row in 0..M:
+        for column in 0..H:
+            shared[row, column] = shared_scaled[row, column]
+    decode_down(expert_product, routes, sources, expert_down, tier_down, down_scale, rht_mode, rounded)
     for row in 0..M:
         for column in 0..H:
             for choice in 0..K:
@@ -1243,11 +1401,18 @@ fn decode_output_join[M, H, SN, IN, K, SF, R](residual: &tensor[M, SN * H] f32,
 # the last threadgroup of a tile to arrive joins them. (CUDA: the mma16
 # swap-AB GEMV per choice in slot order.)
 native routed_output for metal from "metal/routed_output.metal":
-    static (H, SN, IN, K, F, S)
+    static (H, SN, IN, K, F, S, DS, DR, SDS, RHT, SRHT)
     records (expert_down, tier_down)
+    where (RHT == 0 or operands(EDW) == 0) and (SRHT == 0 or operands(SDW) == 0)
     project routed summed (expert_down) shared (shared_down)
     scratch published bytes (M * (K + 1) * H * 2) when GATHERED == 1 and M >= 2 and M <= VERIFY_ROWS
     scratch arrivals bytes (ceil_div(H, 4 * ROWS * 32 / LANES) * 4) sync when GATHERED == 1 and M >= 2 and M <= VERIFY_ROWS
+    scratch rht_expert_operands bytes (M * K * F * 2) when RHT != 0
+    scratch rht_shared_operands bytes (M * S * 2) when SRHT != 0
+    launch routed_output_rht_stage before summed when (RHT != 0 or SRHT != 0) and (GATHERED == 0 or M < 2 or M > VERIFY_ROWS):
+        staging
+        threadgroups (ceil_div(min(1, RHT) * M * K * (F / 256) + min(1, SRHT) * M * (S / 256), 8), 1, 1)
+        threads_per_threadgroup (256, 1, 1)
 
 # CUDA: the swap-AB GEMV (TPW, KSPLIT as in the expansion), the choices and
 # the shared expert in separate blocks publishing A-rounded channels per
@@ -1258,24 +1423,64 @@ native routed_output for metal from "metal/routed_output.metal":
 # the side-by-side form.) A tier-served choice's blocks read its tier record
 # in place, over the link.
 native routed_output for cuda from "cuda/routed_output.cu":
-    static (H, SN, IN, K, F, S)
+    static (H, SN, IN, K, F, S, DS, DR, SDS, RHT, SRHT)
     records (expert_down, tier_down)
+    let R0 = form(EDW, GEMV_RECORDS)
+    let T0 = min(1, axis(EDW, CODES) / 8)
+    let R1 = form(SDW, GEMV_RECORDS)
+    let T1 = min(1, axis(SDW, CODES) / 8)
+    let SHARED_ROW_BYTES = SHARED_ROW_NEEDED(max(F, S), R0 * SHARED_ROW_RECORD_BYTES + (1 - R0) * (T0 * SHARED_ROW_TRELLIS_BYTES + (1 - T0) * form(EDW, S8_ENTRIES) * SHARED_ROW_S8_BYTES) + R1 * SHARED_ROW_RECORD_BYTES + (1 - R1) * (T1 * SHARED_ROW_TRELLIS_BYTES + (1 - T1) * form(SDW, S8_ENTRIES) * SHARED_ROW_S8_BYTES))
+    let RHT_INBLOCK = T0 * T1 * (1 - min(1, (8 * max(F, S) * 2) / (max(1, min(device.shared_bytes_per_group, 49152) - 4096) + 1)))
+    where (RHT == 0 or operands(EDW) == 0) and (SRHT == 0 or operands(SDW) == 0)
     project routed summed (expert_down) shared (shared_down)
     scratch published bytes (M * (K + 1) * H * 2)
     scratch arrivals bytes (M * ceil_div(H, 16) * 4) sync
+    scratch rht_expert_operands bytes (M * K * F * 2) when RHT != 0 and (M >= 2 and M <= VERIFY_ROWS or SHARED_ROW_BYTES > SHARED_ROW_MIN_GROUP_BYTES)
+    scratch rht_shared_operands bytes (M * S * 2) when SRHT != 0 and (M >= 2 and M <= VERIFY_ROWS or SHARED_ROW_BYTES > SHARED_ROW_MIN_GROUP_BYTES)
+    launch routed_output_rht_stage before stage when (RHT != 0 or SRHT != 0) and ((M >= 2 and M <= VERIFY_ROWS and (M > 8 or RHT_INBLOCK == 0)) or SHARED_ROW_BYTES > device.shared_bytes_per_group):
+        staging
+        threadgroups (ceil_div(min(1, RHT) * M * K * (F / 256) + min(1, SRHT) * M * (S / 256), 8), 1, 1)
+        threads_per_threadgroup (256, 1, 1)
 
 # Vulkan: project the expert choices and shared expert in parallel workgroups
-# into `projected`, the last workgroup of each channel tile to arrive
-# (`arrivals`) joining their A-rounded outputs in choice order
-# (`lib/routed/output_sum.glsl`). A lane group of LANES lanes owns ROWS
-# channels; LANES sets the summation order (so it is arithmetic). A
-# tier-served choice's workgroups read its tier record in place, over the link.
+# into `projected`, then join their A-rounded outputs in choice order across a
+# dispatch barrier (`routed_output_combine`, or fused with the shared expert in
+# `routed_output_shared_combine*` for all-Trellis gathered M = 2..VERIFY_ROWS).
+# A lane group of LANES lanes owns ROWS channels; LANES sets the summation
+# order (so it is arithmetic). A tier-served choice's workgroups read its tier
+# record in place, over the link.
 native routed_output for vulkan from "vulkan/routed_output.comp":
-    static (H, SN, IN, K, F, S)
+    static (H, SN, IN, K, F, S, DS, DR, SDS, RHT, SRHT)
     records (expert_down, tier_down)
+    let RO_TRELLIS = min(1, axis(EDW, CODES) / 8) * min(1, axis(SDW, CODES) / 8)
+    let RO_SH_TABLE = form(SDW, TABLE)
+    let RO_SH_TABLE_REGION = min(1, RO_SH_TABLE) * (8 * ceil_div(RO_SH_TABLE, 8) + 4)
+    let RO_SH_STAGING = min(ceil_div(S, 32) * 8, 256) * 64
+    let RO_SH_REGION = 8 * ceil_div(256 + RO_SH_STAGING, 8)
+    let RO_SH_HELD = RO_SH_REGION + RO_SH_TABLE_REGION * (1 - min(1, 16 * ceil_div(RO_SH_REGION + RO_SH_TABLE_REGION, 16) / (device.shared_bytes_per_group + 1)))
+    let RO_SH_CM8_REGION = (16 + 64) * 272
+    let RO_SH_CM8_HELD = RO_SH_CM8_REGION + RO_SH_TABLE_REGION * (1 - min(1, 16 * ceil_div(RO_SH_CM8_REGION + RO_SH_TABLE_REGION, 16) / (device.shared_bytes_per_group + 1)))
+    let RO_SH_MAT = device.matrix * (1 - min(1, RO_SH_CM8_REGION / (device.shared_bytes_per_group + 1)))
+    where (RHT == 0 or operands(EDW) == 0) and (SRHT == 0 or operands(SDW) == 0)
     project routed summed (expert_down) shared (shared_down)
     scratch projected bytes (M * (K + 1) * H * 2)
-    scratch arrivals bytes (M * ceil_div(H, SIMDGROUPS * ROWS * 32 / LANES) * 4) sync
+    scratch rht_expert_operands bytes (M * K * F * 2) when RHT != 0
+    scratch rht_shared_operands bytes (M * S * 2) when SRHT != 0
+    launch routed_output_rht_stage before summed when RHT != 0 or SRHT != 0:
+        staging
+        threadgroups (ceil_div(min(1, RHT) * M * K * (F / 256) + min(1, SRHT) * M * (S / 256), 8), 1, 1)
+        threads_per_threadgroup (256, 1, 1)
+    launch routed_output_combine when RO_TRELLIS == 0 or GATHERED == 0 or M <= 1 or M > VERIFY_ROWS:
+        threadgroups (ceil_div(H, 1024), M, 1)
+        threads_per_threadgroup (256, 1, 1)
+    launch routed_output_shared_combine_mat when RO_TRELLIS == 1 and GATHERED == 1 and M >= 5 and M <= VERIFY_ROWS and RO_SH_MAT == 1:
+        threadgroups (ceil_div(H, 64), 1, 1)
+        threads_per_threadgroup (128, 1, 1)
+        shared_bytes (RO_SH_CM8_HELD)
+    launch routed_output_shared_combine when RO_TRELLIS == 1 and GATHERED == 1 and M >= 2 and M <= VERIFY_ROWS and (M < 5 or RO_SH_MAT == 0):
+        threadgroups (ceil_div(H, 32), 1, 1)
+        threads_per_threadgroup (128, 1, 1)
+        shared_bytes (RO_SH_HELD)
 
 # CPU: the products are the projection's operands, each formed once as F32
 # rows (NVFP4 operands where its down weight takes them) and their Q8 blocks
@@ -1285,8 +1490,18 @@ native routed_output for vulkan from "vulkan/routed_output.comp":
 # emits the next projection's operand under `operand_norm` (its norm
 # decoded into the item's `shared_bytes`).
 native routed_output for cpu from "cpu/routed_output.rs":
+    static (SDS, RHT, SRHT)
     records (expert_down, tier_down)
+    where (RHT == 0 or operands(EDW) == 0) and (SRHT == 0 or operands(SDW) == 0)
     project quantized rows (EDW over (M * K, F), SDW over (M, S)) operand (expert_product, shared_product) emits (result 0 over (M, H) normed (operand_norm, operand_epsilon))
+    scratch rht_edw_rows bytes (M * K * F * 4) when RHT != 0
+    scratch rht_edw_q8 bytes (M * K * ceil_div(F, 256) * 320) when RHT != 0 and INT8 == 1
+    scratch rht_sdw_rows bytes (M * S * 4) when SRHT != 0
+    scratch rht_sdw_q8 bytes (M * ceil_div(S, 256) * 320) when SRHT != 0 and INT8 == 1
+    launch routed_output_rht when RHT != 0 or SRHT != 0:
+        staging
+        threadgroups (M * (K + 1), 1, 1)
+        threads_per_threadgroup (1, 1, 1)
     launch routed_output_rows:
         threadgroups (ceil_div(H, ROWS), M, 1)
         threads_per_threadgroup (1, 1, 1)
@@ -1422,18 +1637,20 @@ native routed_group for cpu from "cpu/routed_group.rs":
 # `up_scale[e]` wherever it lives. Rows of blocks past `used` and padding
 # rows carry no contract; the combine reads only the positions `inverse`
 # names.
-fn routed_experts[M, H, E, F, B, T, GS, US, X, QS, R, LB, CD](first: &tensor[1] i32, rows: &tensor[1] i32,
+fn routed_experts[M, H, E, F, B, T, GS, GR, US, UR, DS, DR, X, QS, R, LB, CD, RHT](first: &tensor[1] i32, rows: &tensor[1] i32,
     normalized: &tensor[M, H] A, order: &tensor[B, T] i32, blocks: &tensor[B] i32,
     used: &tensor[1] i32, expert_gate: &tensor[E, F, H] EGW, expert_up: &tensor[E, F, H] EUW,
     expert_down: &tensor[E, H, F] EDW, map: &tensor[X, MAP_WORDS] i32, step: &tensor[QS] i32,
     records_gate: &tensor[R, F, H] EGW, records_up: &tensor[R, F, H] EUW,
-    records_down: &tensor[R, H, F] EDW, activation: i32, gate_scale: &tensor[GS] f32,
-    up_scale: &tensor[US] f32, glu_limit: &host tensor[0, LB] i32, chunk_div: &host tensor[0, CD] i32) -> tensor[B, T, H] A
-    where CD >= 1 and LB >= 0 and GS >= 0 and US >= 0 and operands(EGW) == operands(EUW) and E > 0 and X >= 0 and QS >= 0 and ((X == 0 and QS == 0) or (X >= E and QS == STEP_WORDS)):
+    records_down: &tensor[R, H, F] EDW, activation: i32, gate_scale: &tensor[GS, GR] f32,
+    up_scale: &tensor[US, UR] f32, down_scale: &tensor[DS, DR] f32, glu_limit: &host tensor[0, LB] i32, chunk_div: &host tensor[0, CD] i32,
+    rht: &host tensor[0, RHT] i32, rht_seed: u64, rht_layer: u32) -> tensor[B, T, H] A
+    where CD >= 1 and LB >= 0 and ((GS == 0 and GR == 0) or (GS > 0 and (GR == 1 or GR == F))) and ((US == 0 and UR == 0) or (US > 0 and (UR == 1 or UR == F))) and ((DS == 0 and DR == 0) or (DS > 0 and (DR == 1 or DR == H))) and (RHT == 0 or (RHT == 1 and F >= 256 and F % 256 == 0)) and operands(EGW) == operands(EUW) and E > 0 and X >= 0 and QS >= 0 and ((X == 0 and QS == 0) or (X >= E and QS == STEP_WORDS)):
     let mut output = tensor[B, T, H] A
     let mut gate = tensor[1, F] A
     let mut up = tensor[1, F] A
     let mut product = tensor[1, F] A
+    let mut rht_product = tensor[1, F] A
     let mut gate_rows = tensor[M, H] f32
     let mut up_rows = tensor[M, H] f32
     let mut down_row = tensor[F] f32
@@ -1450,13 +1667,19 @@ fn routed_experts[M, H, E, F, B, T, GS, US, X, QS, R, LB, CD](first: &tensor[1] 
                 if X > 0 and QS == STEP_WORDS:
                     slot = held(map, expert, (u64(u32(step[STEP_HIGH])) << u64(32)) | u64(u32(step[STEP_LOW])))
                 if slot != i32(-1):
-                    let mut gate_factor = f32(1.0)
-                    let mut up_factor = f32(1.0)
-                    if GS > 0:
-                        gate_factor = gate_scale[expert]
-                    if US > 0:
-                        up_factor = up_scale[expert]
                     for feature in 0..F:
+                        let mut gate_factor = f32(1.0)
+                        let mut up_factor = f32(1.0)
+                        if GS > 0:
+                            if GR > 1:
+                                gate_factor = gate_scale[expert, feature]
+                            if GR == 1:
+                                gate_factor = gate_scale[expert, 0]
+                        if US > 0:
+                            if UR > 1:
+                                up_factor = up_scale[expert, feature]
+                            if UR == 1:
+                                up_factor = up_scale[expert, 0]
                         let mut g = f32(0.0)
                         let mut u = f32(0.0)
                         for source in 0..H:
@@ -1472,15 +1695,42 @@ fn routed_experts[M, H, E, F, B, T, GS, US, X, QS, R, LB, CD](first: &tensor[1] 
                     if LB > 0:
                         limit = bitcast_f32(u32(LB))
                     glu(gate, up, product, activation, limit)
-                    operand_row(product[0], operands(expert_down), down_row)
+                    for feature in 0..F:
+                        rht_product[0, feature] = product[0, feature]
+                    if RHT != 0:
+                        let f_blocks = F / 256
+                        for fb in 0..f_blocks:
+                            let mut buf = tensor[256] f32
+                            for l in 0..256:
+                                buf[l] = f32(product[0, fb * 256 + l]) * rht_sign(rht_seed, rht_layer, u32(RHT_ROLE_DOWN), u32(fb), u32(l))
+                            for stage in 0..8:
+                                let stride = 1 << stage
+                                for p in 0..128:
+                                    let low = p % stride
+                                    let base = (p - low) * 2 + low
+                                    let partner = base + stride
+                                    if base >= 0 and base < 256 and partner >= 0 and partner < 256:
+                                        let a = buf[base]
+                                        let b = buf[partner]
+                                        buf[base] = a + b
+                                        buf[partner] = a - b
+                            for l in 0..256:
+                                rht_product[0, fb * 256 + l] = buf[l] * f32(0.0625)
+                    operand_row(rht_product[0], operands(expert_down), down_row)
                     for column in 0..H:
+                        let mut down_factor = f32(1.0)
+                        if DS > 0:
+                            if DR > 1:
+                                down_factor = down_scale[expert, column]
+                            if DR == 1:
+                                down_factor = down_scale[expert, 0]
                         let mut projected = f32(0.0)
                         for feature in 0..F:
                             if slot >= 0:
                                 projected = fma(down_row[feature], f32(records_down[slot, column, feature]), projected)
                             else:
                                 projected = fma(down_row[feature], f32(expert_down[-2 - slot, column, feature]), projected)
-                        output[block, lane, column] = projected
+                        output[block, lane, column] = projected * down_factor
     return output
 
 # Every backend: a first one-thread launch writes the other launches' grids
@@ -1493,25 +1743,74 @@ fn routed_experts[M, H, E, F, B, T, GS, US, X, QS, R, LB, CD](first: &tensor[1] 
 # grouped projection over whole blocks (T static: its tiles take T % 32 == 0).
 # (CUDA: fixed 128 x 128 mma.sync tiles, 2 cp.async stages.)
 native routed_experts for metal from "metal/routed_experts.metal":
-    static (H, F, T, GS, US, LB)
+    static (H, F, T, GS, GR, US, UR, DS, DR, LB, RHT)
     records (expert_gate, expert_up, expert_down, records_gate, records_up, records_down)
     project routed grouped (expert_gate, expert_up) down (expert_down)
+    launch routed_experts_rht before quantize when RHT == 1:
+        threadgroups (F / 256, B, T)
+        threads_per_threadgroup (32, 1, 1)
 
 # CUDA: 128-row x 128-column coalesced block tiles over mma16 weights. (Metal:
 # tunable simdgroup-matrix tiles.)
 native routed_experts for cuda from "cuda/routed_experts.cu":
-    static (H, F, GS, US, LB, CD)
+    static (H, F, GS, GR, US, UR, DS, DR, LB, CD, RHT)
     records (expert_gate, expert_up, expert_down, records_gate, records_up, records_down)
     project routed grouped (expert_gate, expert_up) down (expert_down)
+    scratch rht_product bytes (ceil_div(B, CD) * T * F * 2) when RHT == 1 and INT8 == 1
+    launch routed_experts_rht before quantize when RHT == 1 and INT8 == 0:
+        reads (INT8, OPERAND)
+        threadgroups (ceil_div(T * (F / 256), 8), ceil_div(B, CD), 1)
+        threads_per_threadgroup (256, 1, 1)
+    launch routed_experts_rht_quantize before down when RHT == 1 and INT8 == 1:
+        reads (INT8, K64, OPERAND)
+        threadgroups (ceil_div(ceil_div(B, CD) * T, 8), 1, 1)
+        grid (quantize_grid)
+        threads_per_threadgroup (256, 1, 1)
+    launch routed_experts_rht1 before quantize1 when RHT == 1 and INT8 == 0 and CD >= 2:
+        reads (INT8, OPERAND)
+        alike (routed_experts_rht)
+        threadgroups (ceil_div(T * (F / 256), 8), ceil_div(B, CD), 1)
+        threads_per_threadgroup (256, 1, 1)
+    launch routed_experts_rht_quantize1 before down1 when RHT == 1 and INT8 == 1 and CD >= 2:
+        reads (INT8, K64, OPERAND)
+        alike (routed_experts_rht_quantize)
+        threadgroups (ceil_div(ceil_div(B, CD) * T, 8), 1, 1)
+        grid (quantize_grid)
+        threads_per_threadgroup (256, 1, 1)
+    launch routed_experts_rht2 before quantize2 when RHT == 1 and INT8 == 0 and CD >= 3:
+        reads (INT8, OPERAND)
+        alike (routed_experts_rht)
+        threadgroups (ceil_div(T * (F / 256), 8), ceil_div(B, CD), 1)
+        threads_per_threadgroup (256, 1, 1)
+    launch routed_experts_rht_quantize2 before down2 when RHT == 1 and INT8 == 1 and CD >= 3:
+        reads (INT8, K64, OPERAND)
+        alike (routed_experts_rht_quantize)
+        threadgroups (ceil_div(ceil_div(B, CD) * T, 8), 1, 1)
+        grid (quantize_grid)
+        threads_per_threadgroup (256, 1, 1)
+    launch routed_experts_rht3 before quantize3 when RHT == 1 and INT8 == 0 and CD >= 4:
+        reads (INT8, OPERAND)
+        alike (routed_experts_rht)
+        threadgroups (ceil_div(T * (F / 256), 8), ceil_div(B, CD), 1)
+        threads_per_threadgroup (256, 1, 1)
+    launch routed_experts_rht_quantize3 before down3 when RHT == 1 and INT8 == 1 and CD >= 4:
+        reads (INT8, K64, OPERAND)
+        alike (routed_experts_rht_quantize)
+        threadgroups (ceil_div(ceil_div(B, CD) * T, 8), 1, 1)
+        grid (quantize_grid)
+        threads_per_threadgroup (256, 1, 1)
 
 # Vulkan: the Metal form on the projection library's GEMM (paired gate/up
 # tiles, then the down tiles; over NVFP4 weights the stage launch forms the
 # normalized rows' operands, the quantize launch the products' in place).
 native routed_experts for vulkan from "vulkan/routed_experts.comp":
-    static (H, F, GS, US, LB)
+    static (H, F, GS, GR, US, UR, DS, DR, LB, RHT)
     records (expert_gate, expert_up, expert_down, records_gate, records_up, records_down)
     project routed grouped (expert_gate, expert_up) down (expert_down)
     restate TILE_M in [32, 64, 128] default 64
+    launch routed_experts_rht before quantize when RHT == 1:
+        threadgroups (ceil_div(F / 256, 2), B, T)
+        threads_per_threadgroup (64, 1, 1)
 
 # CPU: the grouped window of the normalized rows is the projection's operand,
 # formed once by the operator's `form` launch; work item (x, b) owns ROWS
@@ -1548,33 +1847,56 @@ native routed_experts for cpu from "cpu/routed_experts.rs":
 # The shared expert over every row (the SiLU `glu` of gate/up, then down), and
 # the grouped expert outputs unpermuted in slot order: publishes
 # residual + selected + round_A(shared) * coefficient.
-fn routed_combine[M, H, SN, IN, K, B, T, S](residual: &tensor[M, SN * H] f32,
+fn routed_combine[M, H, SN, IN, K, B, T, S, SGS, SUS, SDS, SRHT, SRHTD](residual: &tensor[M, SN * H] f32,
     inject: &tensor[M, IN] f32,
     expert_output: &tensor[B, T, H] A, inverse: &tensor[M, K] i32,
     scores: &tensor[M, K] f32, normalized: &tensor[M, H] A,
     coefficient: &tensor[M] f32, shared_gate: &tensor[S, H] SGW,
-    shared_up: &tensor[S, H] SUW, shared_down: &tensor[H, S] SDW)
-    -> tensor[M, SN * H] f32 where IN >= 0 and ((IN == 0 and SN == 1) or (IN == SN and SN >= 1)) and operands(SGW) == 0 and operands(SUW) == 0 and operands(SDW) == 0:
+    shared_up: &tensor[S, H] SUW, shared_down: &tensor[H, S] SDW,
+    shared_gate_scale: &tensor[SGS] f32, shared_up_scale: &tensor[SUS] f32,
+    shared_down_scale: &tensor[SDS] f32, srht: &host tensor[0, SRHT] i32,
+    srht_down: &host tensor[0, SRHTD] i32)
+    -> tensor[M, SN * H] f32 where IN >= 0 and ((IN == 0 and SN == 1) or (IN == SN and SN >= 1)) and SGS >= 0 and (SGS <= 1 or SGS == S) and SUS >= 0 and (SUS <= 1 or SUS == S) and SDS >= 0 and (SDS <= 1 or SDS == H) and SRHT >= 0 and (SRHT == 0 or (SRHT <= 2 and H >= 256 and H % 256 == 0)) and SRHTD >= 0 and (SRHTD == 0 or (SRHTD <= 2 and S >= 256 and S % 256 == 0)) and operands(SGW) == 0 and operands(SUW) == 0 and operands(SDW) == 0:
     let mut shared_product = tensor[M, S] A
+    let mut shared_product_rotated = tensor[M, S] A
     let mut shared_gates = tensor[M, S] A
     let mut shared_ups = tensor[M, S] A
+    let mut shared_sum = tensor[M, H] f32
+    let mut shared_scaled = tensor[M, H] f32
     let mut shared = tensor[M, H] A
     let mut value = tensor[M, SN * H] f32
+    let mut normalized_rotated = tensor[M, H] A
     let mut gate_rows = tensor[M, H] f32
     let mut up_rows = tensor[M, H] f32
-    operand_rows(normalized, operands(shared_gate), gate_rows)
-    operand_rows(normalized, operands(shared_up), up_rows)
+    apply_static_rht(normalized, normalized_rotated, i32(SRHT))
+    operand_rows(normalized_rotated, operands(shared_gate), gate_rows)
+    operand_rows(normalized_rotated, operands(shared_up), up_rows)
     for row in 0..M:
         for feature in 0..S:
+            let mut gate_factor = f32(1.0)
+            let mut up_factor = f32(1.0)
+            if SGS == 1:
+                gate_factor = shared_gate_scale[0]
+            if SGS > 1:
+                gate_factor = shared_gate_scale[feature]
+            if SUS == 1:
+                up_factor = shared_up_scale[0]
+            if SUS > 1:
+                up_factor = shared_up_scale[feature]
             let mut gate = f32(0.0)
             let mut up = f32(0.0)
             for source in 0..H:
                 gate = fma(gate_rows[row, source], f32(shared_gate[feature, source]), gate)
                 up = fma(up_rows[row, source], f32(shared_up[feature, source]), up)
-            shared_gates[row, feature] = gate
-            shared_ups[row, feature] = up
+            shared_gates[row, feature] = gate * gate_factor
+            shared_ups[row, feature] = up * up_factor
     glu(shared_gates, shared_ups, shared_product, 0, inf)
-    linear(shared_product, shared_down, shared)
+    apply_static_rht(shared_product, shared_product_rotated, i32(SRHTD))
+    linear(shared_product_rotated, shared_down, shared_sum)
+    scale_rows(shared_sum, shared_down_scale, shared_scaled)
+    for row in 0..M:
+        for column in 0..H:
+            shared[row, column] = shared_scaled[row, column]
     for row in 0..M:
         for column in 0..H:
             let mut selected = f32(0.0)
@@ -1597,11 +1919,19 @@ fn routed_combine[M, H, SN, IN, K, B, T, S](residual: &tensor[M, SN * H] f32,
 # unpermuting pass (3 launches). (CUDA: the down GEMM's epilogue unpermutes,
 # 2 launches.)
 native routed_combine for metal from "metal/routed_combine.metal":
-    static (H, SN, IN, K, S)
+    static (H, SN, IN, K, S, SGS, SUS, SDS, SRHT, SRHTD)
     project routed grouped (shared_gate, shared_up) down (shared_down)
     restate TILE_M in [64, 128, 32] default 64
     restate TILE_N in [64, 128] default 64
     scratch shared_output bytes (M * H * 2)
+    scratch rht_staged bytes (M * H * 2) when SRHT != 0
+    launch routed_combine_rht_stage before expand when SRHT != 0:
+        staging
+        threadgroups (M, 1, 1)
+        threads_per_threadgroup (256, 1, 1)
+    launch routed_combine_rht_product before down when SRHTD != 0:
+        threadgroups (M, 1, 1)
+        threads_per_threadgroup (256, 1, 1)
     launch routed_combine:
         threadgroups (ceil_div(H, 2048), M, 1)
         threads_per_threadgroup (256, 1, 1)
@@ -1609,16 +1939,38 @@ native routed_combine for metal from "metal/routed_combine.metal":
 # CUDA: the shared gate/up GEMM, then the shared down GEMM whose epilogue
 # unpermutes the grouped expert outputs (2 launches). (Metal: 3 launches.)
 native routed_combine for cuda from "cuda/routed_combine.cu":
-    static (H, SN, IN, K, S)
+    static (H, SN, IN, K, S, SGS, SUS, SDS, SRHT, SRHTD)
+    where (OPERAND == 0 and (INT8 == 0 or (axis(SGW, CODES) == 8 and axis(SUW, CODES) == 8 and axis(SDW, CODES) == 8))) or (SRHT == 0 and SRHTD == 0)
     project routed grouped (shared_gate, shared_up) down (shared_down)
+    scratch rht_staged bytes (M * H * 2) when SRHT != 0 and INT8 == 0
+    scratch rht_product bytes (M * S * 2) when SRHTD != 0 and INT8 == 1 and SPLIT == 1
+    launch routed_combine_rht_stage before stage when SRHT != 0 and INT8 == 0:
+        staging
+        threadgroups (M, 1, 1)
+        threads_per_threadgroup (256, 1, 1)
+    launch routed_combine_rht_product before down when SRHTD != 0 and INT8 == 0:
+        threadgroups (ceil_div(M, 8), 1, 1)
+        threads_per_threadgroup (256, 1, 1)
+    launch routed_combine_rht_quantize before down when SRHTD != 0 and INT8 == 1 and SPLIT == 1:
+        reads (INT8, K64, OPERAND)
+        threadgroups (ceil_div(M, 8), 1, 1)
+        threads_per_threadgroup (256, 1, 1)
 
 # Vulkan: the Metal form (3 launches): the shared expert's paired GEMM, its
 # down GEMM, then the unpermuting combine.
 native routed_combine for vulkan from "vulkan/routed_combine.comp":
-    static (H, SN, IN, K, S)
+    static (H, SN, IN, K, S, SGS, SUS, SDS, SRHT, SRHTD)
     project routed grouped (shared_gate, shared_up) down (shared_down)
     restate TILE_M in [128, 64, 32] default 64
     scratch shared_output bytes (M * H * 2)
+    scratch rht_staged bytes (M * H * 2) when SRHT != 0
+    launch routed_combine_rht_stage before expand when SRHT != 0:
+        staging
+        threadgroups (M, 1, 1)
+        threads_per_threadgroup (256, 1, 1)
+    launch routed_combine_rht_product before down when SRHTD != 0:
+        threadgroups (ceil_div(M, 8), 1, 1)
+        threads_per_threadgroup (256, 1, 1)
     launch routed_combine:
         threadgroups (ceil_div(H, 2048), M, 1)
         threads_per_threadgroup (256, 1, 1)
@@ -1631,10 +1983,20 @@ native routed_combine for vulkan from "vulkan/routed_combine.comp":
 # output channels per work item: the shared down projection and the
 # unpermuting combine.
 native routed_combine for cpu from "cpu/routed_combine.rs":
+    static (SGS, SUS, SDS, SRHT, SRHTD)
     project quantized rows (SGW, SUW, SDW over (M, S)) over (M, H) operand (normalized, emitted)
     scratch product_arrivals bytes (M * 4) sync
+    scratch rht_rows bytes (M * H * 4) when SRHT != 0
+    scratch rht_q8 bytes (M * ceil_div(H, 256) * 320) when SRHT != 0 and INT8 == 1
+    launch routed_combine_rht when SRHT != 0:
+        staging
+        threadgroups (M, 1, 1)
+        threads_per_threadgroup (1, 1, 1)
     launch routed_combine_shared:
         threadgroups (ceil_div(S, ROWS), 1, 1)
+        threads_per_threadgroup (1, 1, 1)
+    launch routed_combine_rht_product when SRHTD != 0:
+        threadgroups (M, 1, 1)
         threads_per_threadgroup (1, 1, 1)
     launch routed_combine:
         threadgroups (ceil_div(H, ROWS), 1, 1)
@@ -1803,16 +2165,19 @@ fn decode_source[XS, M, K](sources: &tensor[XS, M, K] i32, row: i32, choice: i32
 # clamped as `routed_experts` is, at LB; the scales the choice's expert's), its weights read where `decode_source`
 # names: a bank record of `expert_*`, or a record of the host tier's
 # `tier_*` (TR of them, 0 without a tier).
-fn routed_gate_up[M, H, E, K, F, GS, US, XS, TR, LB](normalized: &tensor[M, H] A,
+fn routed_gate_up[M, H, E, K, F, GS, GR, US, UR, XS, TR, LB, RHT](normalized: &tensor[M, H] A,
     routes: &tensor[M, K] i32, sources: &tensor[XS, M, K] i32, expert_gate: &tensor[E, F, H] EGW,
     expert_up: &tensor[E, F, H] EUW, tier_gate: &tensor[TR, F, H] EGW, tier_up: &tensor[TR, F, H] EUW,
-    activation: i32, gate_scale: &tensor[GS] f32, up_scale: &tensor[US] f32, glu_limit: &host tensor[0, LB] i32) -> tensor[M, K, F] A
-    where LB >= 0 and GS >= 0 and US >= 0 and XS >= 0 and (XS == 0 or XS == SOURCE_ROWS) and TR >= 0 and (TR == 0 or XS > 0) and operands(EGW) == operands(EUW):
+    activation: i32, gate_scale: &tensor[GS, GR] f32, up_scale: &tensor[US, UR] f32, glu_limit: &host tensor[0, LB] i32,
+    rht: &host tensor[0, RHT] i32) -> tensor[M, K, F] A
+    where LB >= 0 and ((GS == 0 and GR == 0) or (GS > 0 and (GR == 1 or GR == F))) and ((US == 0 and UR == 0) or (US > 0 and (UR == 1 or UR == F))) and XS >= 0 and (XS == 0 or XS == SOURCE_ROWS) and TR >= 0 and (TR == 0 or XS > 0) and RHT >= 0 and (RHT == 0 or (RHT <= 2 and H >= 256 and H % 256 == 0)) and operands(EGW) == operands(EUW):
     let mut product = tensor[M, K, F] A
+    let mut rotated = tensor[M, H] A
     let mut gate_rows = tensor[M, H] f32
     let mut up_rows = tensor[M, H] f32
-    operand_rows(normalized, operands(expert_gate), gate_rows)
-    operand_rows(normalized, operands(expert_up), up_rows)
+    apply_static_rht(normalized, rotated, i32(RHT))
+    operand_rows(rotated, operands(expert_gate), gate_rows)
+    operand_rows(rotated, operands(expert_up), up_rows)
     let mut limit = f32(inf)
     if LB > 0:
         limit = bitcast_f32(u32(LB))
@@ -1830,24 +2195,30 @@ fn routed_gate_up[M, H, E, K, F, GS, US, XS, TR, LB](normalized: &tensor[M, H] A
 # A decode choice's `routed_gate_up` product into `gated`, of operand row
 # `row` and expert `expert`: zero for record -1 (`decode_source`), else the
 # `glu` of its gate and up projections, read from `record`.
-fn gate_up_choice[M, H, E, F, GS, US, TR](gate_rows: &tensor[M, H] f32, up_rows: &tensor[M, H] f32,
+fn gate_up_choice[M, H, E, F, GS, GR, US, UR, TR](gate_rows: &tensor[M, H] f32, up_rows: &tensor[M, H] f32,
     expert_gate: &tensor[E, F, H] EGW, expert_up: &tensor[E, F, H] EUW, tier_gate: &tensor[TR, F, H] EGW,
-    tier_up: &tensor[TR, F, H] EUW, activation: i32, gate_scale: &tensor[GS] f32, up_scale: &tensor[US] f32,
+    tier_up: &tensor[TR, F, H] EUW, activation: i32, gate_scale: &tensor[GS, GR] f32, up_scale: &tensor[US, UR] f32,
     limit: f32, row: i32, expert: i32, record: i32, gated: &mut tensor[1, F] A)
-    where GS >= 0 and US >= 0 and TR >= 0:
+    where ((GS == 0 and GR == 0) or (GS > 0 and (GR == 1 or GR == F))) and ((US == 0 and UR == 0) or (US > 0 and (UR == 1 or UR == F))) and TR >= 0:
     if record == -1:
         for feature in 0..F:
             gated[0, feature] = 0.0
     else:
-        let mut gate_factor = f32(1.0)
-        let mut up_factor = f32(1.0)
-        if GS > 0:
-            gate_factor = gate_scale[expert]
-        if US > 0:
-            up_factor = up_scale[expert]
         let mut gate = tensor[1, F] A
         let mut up = tensor[1, F] A
         for feature in 0..F:
+            let mut gate_factor = f32(1.0)
+            let mut up_factor = f32(1.0)
+            if GS > 0:
+                if GR > 1:
+                    gate_factor = gate_scale[expert, feature]
+                if GR == 1:
+                    gate_factor = gate_scale[expert, 0]
+            if US > 0:
+                if UR > 1:
+                    up_factor = up_scale[expert, feature]
+                if UR == 1:
+                    up_factor = up_scale[expert, 0]
             let mut g = f32(0.0)
             let mut u = f32(0.0)
             for source in 0..H:
@@ -1877,17 +2248,20 @@ fn gate_up_choice[M, H, E, F, GS, US, TR](gate_rows: &tensor[M, H] f32, up_rows:
 # untouched. A layer whose group resolves every choice at its route
 # (`POLICY_RESOLVED`) has no late choice: its graph encodes no late pass
 # (`StreamedLayer::gate_up`).
-fn routed_gate_up_part[M, H, E, K, F, GS, US, TR, LB, FLIGHT, P](normalized: &tensor[M, H] A,
+fn routed_gate_up_part[M, H, E, K, F, GS, GR, US, UR, TR, LB, FLIGHT, P, RHT](normalized: &tensor[M, H] A,
     routes: &tensor[M, K] i32, sources: &tensor[SOURCE_ROWS, M, K] i32, expert_gate: &tensor[E, F, H] EGW,
     expert_up: &tensor[E, F, H] EUW, tier_gate: &tensor[TR, F, H] EGW, tier_up: &tensor[TR, F, H] EUW,
-    activation: i32, gate_scale: &tensor[GS] f32, up_scale: &tensor[US] f32, glu_limit: &host tensor[0, LB] i32,
+    activation: i32, gate_scale: &tensor[GS, GR] f32, up_scale: &tensor[US, UR] f32, glu_limit: &host tensor[0, LB] i32,
     routing: &tensor[FLIGHT, ROUTING_WORDS(P)] i32, step: &tensor[STEP_WORDS] i32, late: i32,
+    rht: &host tensor[0, RHT] i32,
     product: &mut tensor[M, K, F] A)
-    where LB >= 0 and GS >= 0 and US >= 0 and TR >= 0 and operands(EGW) == operands(EUW) and FLIGHT > 0 and FLIGHT < 65536 and P >= M * K and M <= VERIFY_ROWS:
+    where LB >= 0 and ((GS == 0 and GR == 0) or (GS > 0 and (GR == 1 or GR == F))) and ((US == 0 and UR == 0) or (US > 0 and (UR == 1 or UR == F))) and TR >= 0 and RHT >= 0 and (RHT == 0 or (RHT <= 2 and H >= 256 and H % 256 == 0)) and operands(EGW) == operands(EUW) and FLIGHT > 0 and FLIGHT < 65536 and P >= M * K and M <= VERIFY_ROWS:
+    let mut rotated = tensor[M, H] A
     let mut gate_rows = tensor[M, H] f32
     let mut up_rows = tensor[M, H] f32
-    operand_rows(normalized, operands(expert_gate), gate_rows)
-    operand_rows(normalized, operands(expert_up), up_rows)
+    apply_static_rht(normalized, rotated, i32(RHT))
+    operand_rows(rotated, operands(expert_gate), gate_rows)
+    operand_rows(rotated, operands(expert_up), up_rows)
     let mut limit = f32(inf)
     if LB > 0:
         limit = bitcast_f32(u32(LB))
@@ -1914,20 +2288,23 @@ fn routed_gate_up_part[M, H, E, K, F, GS, US, TR, LB, FLIGHT, P](normalized: &te
                     product[row, choice, feature] = gated[0, feature]
 
 
-fn up_choice[M, H, E, F, US, TR](up_rows: &tensor[M, H] f32, expert_up: &tensor[E, F, H] EUW,
-    tier_up: &tensor[TR, F, H] EUW, up_scale: &tensor[US] f32, activation: i32,
+fn up_choice[M, H, E, F, US, UR, TR](up_rows: &tensor[M, H] f32, expert_up: &tensor[E, F, H] EUW,
+    tier_up: &tensor[TR, F, H] EUW, up_scale: &tensor[US, UR] f32, activation: i32,
     row: i32, expert: i32, record: i32, out: &mut tensor[1, F] A)
-    where US >= 0 and TR >= 0:
+    where ((US == 0 and UR == 0) or (US > 0 and (UR == 1 or UR == F))) and TR >= 0:
     if record == -1:
         for feature in 0..F:
             out[0, feature] = 0.0
     else:
-        let mut up_factor = f32(1.0)
-        if US > 0:
-            up_factor = up_scale[expert]
         let mut up = tensor[1, F] A
         let mut activated = tensor[1, F] A
         for feature in 0..F:
+            let mut up_factor = f32(1.0)
+            if US > 0:
+                if UR > 1:
+                    up_factor = up_scale[expert, feature]
+                if UR == 1:
+                    up_factor = up_scale[expert, 0]
             let mut u = f32(0.0)
             for source in 0..H:
                 if record >= 0:
@@ -1943,10 +2320,10 @@ fn up_choice[M, H, E, F, US, TR](up_rows: &tensor[M, H] f32, expert_up: &tensor[
 # Decode expansion (M <= VERIFY_ROWS), up-only experts: per choice,
 # A(act(A(us * up))) (`activation`: 2 ReLU²; `us` the choice's expert's
 # `up_scale`), its weights read where `decode_source` names.
-fn routed_up[M, H, E, K, F, US, XS, TR](normalized: &tensor[M, H] A,
+fn routed_up[M, H, E, K, F, US, UR, XS, TR](normalized: &tensor[M, H] A,
     routes: &tensor[M, K] i32, sources: &tensor[XS, M, K] i32, expert_up: &tensor[E, F, H] EUW,
-    tier_up: &tensor[TR, F, H] EUW, up_scale: &tensor[US] f32, activation: i32) -> tensor[M, K, F] A
-    where US >= 0 and XS >= 0 and (XS == 0 or XS == SOURCE_ROWS) and TR >= 0 and (TR == 0 or XS > 0):
+    tier_up: &tensor[TR, F, H] EUW, up_scale: &tensor[US, UR] f32, activation: i32) -> tensor[M, K, F] A
+    where ((US == 0 and UR == 0) or (US > 0 and (UR == 1 or UR == F))) and XS >= 0 and (XS == 0 or XS == SOURCE_ROWS) and TR >= 0 and (TR == 0 or XS > 0):
     let mut product = tensor[M, K, F] A
     let mut up_rows = tensor[M, H] f32
     operand_rows(normalized, operands(expert_up), up_rows)
@@ -1964,12 +2341,12 @@ fn routed_up[M, H, E, K, F, US, XS, TR](normalized: &tensor[M, H] A,
 # Streamed plain-expansion counterpart to `routed_gate_up_part`: writes selected
 # choices into `product` according to `late` (0: all, 1: left-absent and now
 # sourced, 2: bank-resident hits, 3: all sourced).
-fn routed_up_part[M, H, E, K, F, US, TR, FLIGHT, P](normalized: &tensor[M, H] A,
+fn routed_up_part[M, H, E, K, F, US, UR, TR, FLIGHT, P](normalized: &tensor[M, H] A,
     routes: &tensor[M, K] i32, sources: &tensor[SOURCE_ROWS, M, K] i32, expert_up: &tensor[E, F, H] EUW,
-    tier_up: &tensor[TR, F, H] EUW, up_scale: &tensor[US] f32, activation: i32,
+    tier_up: &tensor[TR, F, H] EUW, up_scale: &tensor[US, UR] f32, activation: i32,
     routing: &tensor[FLIGHT, ROUTING_WORDS(P)] i32, step: &tensor[STEP_WORDS] i32, late: i32,
     product: &mut tensor[M, K, F] A)
-    where US >= 0 and TR >= 0 and FLIGHT > 0 and FLIGHT < 65536 and P >= M * K and M <= VERIFY_ROWS:
+    where ((US == 0 and UR == 0) or (US > 0 and (UR == 1 or UR == F))) and TR >= 0 and FLIGHT > 0 and FLIGHT < 65536 and P >= M * K and M <= VERIFY_ROWS:
     let mut up_rows = tensor[M, H] f32
     operand_rows(normalized, operands(expert_up), up_rows)
     let slot = flight_slot[FLIGHT = FLIGHT](step_sequence(step))
@@ -1995,22 +2372,35 @@ fn routed_up_part[M, H, E, K, F, US, TR, FLIGHT, P](normalized: &tensor[M, H] A,
 # A decode step's down projection of each choice (`routed_output`,
 # `routed_down`): its weights read where `decode_source` names, published
 # in A, zero for a choice with no record.
-fn decode_down[M, E, K, F, H, XS, TR](product: &tensor[M, K, F] A, routes: &tensor[M, K] i32,
+fn decode_down[M, E, K, F, H, DS, DR, XS, TR](product: &tensor[M, K, F] A, routes: &tensor[M, K] i32,
     sources: &tensor[XS, M, K] i32, expert_down: &tensor[E, H, F] EDW, tier_down: &tensor[TR, H, F] EDW,
-    published: &mut tensor[M, K, H] A) where XS >= 0 and (XS == 0 or XS == SOURCE_ROWS) and TR >= 0:
+    down_scale: &tensor[DS, DR] f32, rht_mode: i32,
+    published: &mut tensor[M, K, H] A) where ((DS == 0 and DR == 0) or (DS > 0 and (DR == 1 or DR == H))) and XS >= 0 and (XS == 0 or XS == SOURCE_ROWS) and TR >= 0:
     for row in 0..M:
         for choice in 0..K:
-            let record = decode_source(sources, i32(row), i32(choice), routes[row, choice])
+            let expert = routes[row, choice]
+            let record = decode_source(sources, i32(row), i32(choice), expert)
+            let mut slice_in = tensor[1, F] A
+            let mut slice_rot = tensor[1, F] A
+            for feature in 0..F:
+                slice_in[0, feature] = product[row, choice, feature]
+            apply_static_rht(slice_in, slice_rot, rht_mode)
             let mut down_row = tensor[F] f32
-            operand_row(product[row, choice], operands(expert_down), down_row)
+            operand_row(slice_rot[0], operands(expert_down), down_row)
             for column in 0..H:
+                let mut down_factor = f32(1.0)
+                if DS > 0 and record != -1:
+                    if DR > 1:
+                        down_factor = down_scale[expert, column]
+                    if DR == 1:
+                        down_factor = down_scale[expert, 0]
                 let mut projected = f32(0.0)
                 for feature in 0..F:
                     if record >= 0:
                         projected = fma(down_row[feature], f32(expert_down[record, column, feature]), projected)
                     if record <= -2:
                         projected = fma(down_row[feature], f32(tier_down[-2 - record, column, feature]), projected)
-                published[row, choice, column] = projected
+                published[row, choice, column] = projected * down_factor
 
 
 # Decode output (M <= VERIFY_ROWS): each choice's down projection, published in A,
@@ -2022,14 +2412,15 @@ fn decode_down[M, E, K, F, H, XS, TR](product: &tensor[M, K, F] A, routes: &tens
 # `decode_source` names.
 # `policy` is a streamed layer's words, by which a backend may launch a form
 # of a whole layer; a resident layer's are zero and read by none.
-fn routed_down[M, H, E, K, F, XS, TR](base: &tensor[M, H] f32,
+fn routed_down[M, H, E, K, F, DS, DR, XS, TR](base: &tensor[M, H] f32,
     product: &tensor[M, K, F] A, routes: &tensor[M, K] i32, sources: &tensor[XS, M, K] i32,
     weights: &tensor[M, K] f32, expert_down: &tensor[E, H, F] EDW, tier_down: &tensor[TR, H, F] EDW,
+    down_scale: &tensor[DS, DR] f32,
     policy: &tensor[POLICY_WORDS] i32) -> tensor[M, H] R
-    where XS >= 0 and (XS == 0 or XS == SOURCE_ROWS) and TR >= 0 and (TR == 0 or XS > 0):
+    where ((DS == 0 and DR == 0) or (DS > 0 and (DR == 1 or DR == H))) and XS >= 0 and (XS == 0 or XS == SOURCE_ROWS) and TR >= 0 and (TR == 0 or XS > 0):
     let mut value = tensor[M, H] R
     let mut published = tensor[M, K, H] A
-    decode_down(product, routes, sources, expert_down, tier_down, published)
+    decode_down(product, routes, sources, expert_down, tier_down, down_scale, 0, published)
     let unanswered = tensor[0, VERIFY_ROWS, H] f32
     decode_join(base, published, weights, unanswered, 0, false, value)
     return value
@@ -2065,15 +2456,15 @@ fn decode_selected[M, K, KP, H, SF, RS](weights: &tensor[M, K] f32, published: &
 # Prefill, up-only experts: per used block, A(act(A(us * up))) then the down
 # projection (`routed_experts` is the gated form, and states the grids, the
 # weights' places and the scales; `us` the block's expert's `up_scale`).
-fn routed_experts_up[M, H, E, F, B, T, US, X, QS, R, CD, RHT](first: &tensor[1] i32, rows: &tensor[1] i32,
+fn routed_experts_up[M, H, E, F, B, T, US, UR, DS, DR, X, QS, R, CD, RHT](first: &tensor[1] i32, rows: &tensor[1] i32,
     normalized: &tensor[M, H] A, order: &tensor[B, T] i32, blocks: &tensor[B] i32,
     used: &tensor[1] i32, expert_up: &tensor[E, F, H] EUW, expert_down: &tensor[E, H, F] EDW,
     map: &tensor[X, MAP_WORDS] i32, step: &tensor[QS] i32, records_up: &tensor[R, F, H] EUW,
-    records_down: &tensor[R, H, F] EDW, up_scale: &tensor[US] f32, activation: i32,
+    records_down: &tensor[R, H, F] EDW, up_scale: &tensor[US, UR] f32, down_scale: &tensor[DS, DR] f32, activation: i32,
     chunk_div: &host tensor[0, CD] i32, rht: &host tensor[0, RHT] i32,
     rht_seed: u64, rht_layer: u32)
     -> tensor[B, T, H] A
-    where CD >= 1 and (RHT == 0 or (RHT == 1 and F >= 256 and F % 256 == 0)) and US >= 0 and E > 0 and X >= 0 and QS >= 0 and ((X == 0 and QS == 0) or (X >= E and QS == STEP_WORDS)):
+    where CD >= 1 and (RHT == 0 or (RHT == 1 and F >= 256 and F % 256 == 0)) and ((US == 0 and UR == 0) or (US > 0 and (UR == 1 or UR == F))) and ((DS == 0 and DR == 0) or (DS > 0 and (DR == 1 or DR == H))) and E > 0 and X >= 0 and QS >= 0 and ((X == 0 and QS == 0) or (X >= E and QS == STEP_WORDS)):
     let mut output = tensor[B, T, H] A
     let mut up = tensor[1, F] A
     let mut activated = tensor[1, F] A
@@ -2092,10 +2483,13 @@ fn routed_experts_up[M, H, E, F, B, T, US, X, QS, R, CD, RHT](first: &tensor[1] 
                 if X > 0 and QS == STEP_WORDS:
                     slot = held(map, expert, (u64(u32(step[STEP_HIGH])) << u64(32)) | u64(u32(step[STEP_LOW])))
                 if slot != i32(-1):
-                    let mut up_factor = f32(1.0)
-                    if US > 0:
-                        up_factor = up_scale[expert]
                     for feature in 0..F:
+                        let mut up_factor = f32(1.0)
+                        if US > 0:
+                            if UR > 1:
+                                up_factor = up_scale[expert, feature]
+                            if UR == 1:
+                                up_factor = up_scale[expert, 0]
                         let mut u = f32(0.0)
                         for source in 0..H:
                             if slot >= 0:
@@ -2127,13 +2521,19 @@ fn routed_experts_up[M, H, E, F, B, T, US, X, QS, R, CD, RHT](first: &tensor[1] 
                                 rht_activated[0, fb * 256 + l] = buf[l] * f32(0.0625)
                     operand_row(rht_activated[0], operands(expert_down), down_row)
                     for column in 0..H:
+                        let mut down_factor = f32(1.0)
+                        if DS > 0:
+                            if DR > 1:
+                                down_factor = down_scale[expert, column]
+                            if DR == 1:
+                                down_factor = down_scale[expert, 0]
                         let mut projected = f32(0.0)
                         for feature in 0..F:
                             if slot >= 0:
                                 projected = fma(down_row[feature], f32(records_down[slot, column, feature]), projected)
                             else:
                                 projected = fma(down_row[feature], f32(expert_down[-2 - slot, column, feature]), projected)
-                        output[block, lane, column] = projected
+                        output[block, lane, column] = projected * down_factor
     return output
 
 
@@ -2173,74 +2573,122 @@ fn routed_scatter[M, H, K, B, T](base: &tensor[M, H] f32,
 # chose 8 x 16 for its Q4_K and Q5_K experts (at their best; the old 2 x 32
 # default ran 1.38x and 1.89x).
 native routed_gate_up for metal from "metal/routed_gate_up.metal":
-    static (H, K, F, GS, US, LB)
+    static (H, K, F, GS, GR, US, UR, LB, RHT)
     records (expert_gate, expert_up, tier_gate, tier_up)
+    where RHT == 0 or (operands(EGW) == 0 and operands(EUW) == 0)
     project routed choice (expert_gate, expert_up)
+    scratch rht_operands bytes (M * H * 2) when RHT != 0
+    launch routed_gate_up_rht_stage before choice when RHT != 0 and (GATHERED == 0 or M < 2 or M > VERIFY_ROWS):
+        staging
+        threadgroups (M, 1, 1)
+        threads_per_threadgroup (256, 1, 1)
 
 # Metal: `routed_gate_up_part` projects in `routed_gate_up`'s streamed forms
 # (`project routed choice`), tuned following the resident gate/up, as the early
 # or the late pass of one shared body (`metal/lib/routed/gate_up.h`).
 native routed_gate_up_part for metal from "metal/routed_gate_up_part.metal":
-    static (H, K, F, GS, US, LB)
+    static (H, K, F, GS, GR, US, UR, LB, RHT)
     records (expert_gate, expert_up, tier_gate, tier_up)
+    where RHT == 0 or (operands(EGW) == 0 and operands(EUW) == 0)
     project routed choice (expert_gate, expert_up)
+    scratch rht_operands bytes (M * H * 2) when RHT != 0
+    launch routed_gate_up_part_rht_stage before choice when RHT != 0 and (GATHERED == 0 or M < 2 or M > VERIFY_ROWS):
+        staging
+        threadgroups (M, 1, 1)
+        threads_per_threadgroup (256, 1, 1)
 
 native routed_gate_up for cuda from "cuda/routed_gate_up.cu":
-    static (H, K, F, GS, US, LB)
+    static (H, K, F, GS, GR, US, UR, LB, RHT)
     records (expert_gate, expert_up, tier_gate, tier_up)
+    let R0 = form(EGW, GEMV_RECORDS)
+    let T0 = min(1, axis(EGW, CODES) / 8)
+    let R1 = form(EUW, GEMV_RECORDS)
+    let T1 = min(1, axis(EUW, CODES) / 8)
+    let SHARED_ROW_BYTES = SHARED_ROW_NEEDED(H, R0 * SHARED_ROW_RECORD_BYTES + (1 - R0) * (T0 * SHARED_ROW_TRELLIS_BYTES + (1 - T0) * form(EGW, S8_ENTRIES) * SHARED_ROW_S8_BYTES) + R1 * SHARED_ROW_RECORD_BYTES + (1 - R1) * (T1 * SHARED_ROW_TRELLIS_BYTES + (1 - T1) * form(EUW, S8_ENTRIES) * SHARED_ROW_S8_BYTES))
+    where RHT == 0 or (operands(EGW) == 0 and operands(EUW) == 0)
     project routed choice (expert_gate, expert_up)
+    scratch rht_operands bytes (M * H * 2) when RHT != 0 and ((GATHERED == 1 and M >= 2 and M <= VERIFY_ROWS) or SHARED_ROW_BYTES > SHARED_ROW_MIN_GROUP_BYTES)
+    launch routed_gate_up_rht_stage before stage when RHT != 0 and ((GATHERED == 1 and M >= 2 and M <= VERIFY_ROWS) or SHARED_ROW_BYTES > device.shared_bytes_per_group):
+        staging
+        threadgroups (M, 1, 1)
+        threads_per_threadgroup (256, 1, 1)
 
 # CUDA: `routed_gate_up`'s forms over the in/out `product` of the early and late passes.
 native routed_gate_up_part for cuda from "cuda/routed_gate_up_part.cu":
-    static (H, K, F, GS, US, LB)
+    static (H, K, F, GS, GR, US, UR, LB, RHT)
     records (expert_gate, expert_up, tier_gate, tier_up)
+    let R0 = form(EGW, GEMV_RECORDS)
+    let T0 = min(1, axis(EGW, CODES) / 8)
+    let R1 = form(EUW, GEMV_RECORDS)
+    let T1 = min(1, axis(EUW, CODES) / 8)
+    let SHARED_ROW_BYTES = SHARED_ROW_NEEDED(H, R0 * SHARED_ROW_RECORD_BYTES + (1 - R0) * (T0 * SHARED_ROW_TRELLIS_BYTES + (1 - T0) * form(EGW, S8_ENTRIES) * SHARED_ROW_S8_BYTES) + R1 * SHARED_ROW_RECORD_BYTES + (1 - R1) * (T1 * SHARED_ROW_TRELLIS_BYTES + (1 - T1) * form(EUW, S8_ENTRIES) * SHARED_ROW_S8_BYTES))
+    where RHT == 0 or (operands(EGW) == 0 and operands(EUW) == 0)
     project routed choice (expert_gate, expert_up)
+    scratch rht_operands bytes (M * H * 2) when RHT != 0 and ((GATHERED == 1 and M >= 2 and M <= VERIFY_ROWS) or SHARED_ROW_BYTES > SHARED_ROW_MIN_GROUP_BYTES)
+    launch routed_gate_up_part_rht_stage before stage when RHT != 0 and ((GATHERED == 1 and M >= 2 and M <= VERIFY_ROWS) or SHARED_ROW_BYTES > device.shared_bytes_per_group):
+        staging
+        threadgroups (M, 1, 1)
+        threads_per_threadgroup (256, 1, 1)
 
 native routed_gate_up for vulkan from "vulkan/routed_gate_up.comp":
-    static (H, K, F, GS, US, LB)
+    static (H, K, F, GS, GR, US, UR, LB, RHT)
     records (expert_gate, expert_up, tier_gate, tier_up)
+    where RHT == 0 or (operands(EGW) == 0 and operands(EUW) == 0)
     project routed choice (expert_gate, expert_up)
+    scratch rht_operands bytes (M * H * 2) when RHT != 0
+    launch routed_gate_up_rht_stage before choice when RHT != 0:
+        staging
+        threadgroups (M, 1, 1)
+        threads_per_threadgroup (256, 1, 1)
 
 # Vulkan: `routed_gate_up`'s forms over the in/out `product` of the early and late passes.
 native routed_gate_up_part for vulkan from "vulkan/routed_gate_up_part.comp":
-    static (H, K, F, GS, US, LB)
+    static (H, K, F, GS, GR, US, UR, LB, RHT)
     records (expert_gate, expert_up, tier_gate, tier_up)
+    where RHT == 0 or (operands(EGW) == 0 and operands(EUW) == 0)
     project routed choice (expert_gate, expert_up)
+    scratch rht_operands bytes (M * H * 2) when RHT != 0
+    launch routed_gate_up_part_rht_stage before choice when RHT != 0:
+        staging
+        threadgroups (M, 1, 1)
+        threads_per_threadgroup (256, 1, 1)
 
 native routed_gate_up for cpu from "cpu/routed_gate_up.rs":
+    static (RHT)
     records (expert_gate, expert_up, tier_gate, tier_up)
-    project quantized rows (EGW, EUW) over (M, H) operand (normalized)
+    where RHT == 0 or (operands(EGW) == 0 and operands(EUW) == 0)
+    project quantized rows (EGW, EUW) over (M, H) operand (values (routed_gate_up_input))
     launch routed_gate_up_rows:
         threadgroups (ceil_div(F, ROWS), M * K, 1)
         threads_per_threadgroup (1, 1, 1)
 
 native routed_up for metal from "metal/routed_up.metal":
-    static (H, K, F, US)
+    static (H, K, F, US, UR)
     records (expert_up, tier_up)
     project routed choice (expert_up)
 
 native routed_up_part for metal from "metal/routed_up_part.metal":
-    static (H, K, F, US)
+    static (H, K, F, US, UR)
     records (expert_up, tier_up)
     project routed choice (expert_up)
 
 native routed_up for cuda from "cuda/routed_up.cu":
-    static (H, K, F, US)
+    static (H, K, F, US, UR)
     records (expert_up, tier_up)
     project routed choice (expert_up)
 
 native routed_up_part for cuda from "cuda/routed_up_part.cu":
-    static (H, K, F, US)
+    static (H, K, F, US, UR)
     records (expert_up, tier_up)
     project routed choice (expert_up)
 
 native routed_up for vulkan from "vulkan/routed_up.comp":
-    static (H, K, F, US)
+    static (H, K, F, US, UR)
     records (expert_up, tier_up)
     project routed choice (expert_up)
 
 native routed_up_part for vulkan from "vulkan/routed_up_part.comp":
-    static (H, K, F, US)
+    static (H, K, F, US, UR)
     records (expert_up, tier_up)
     project routed choice (expert_up)
 
@@ -2261,7 +2709,7 @@ native routed_up for cpu from "cpu/routed_up.rs":
 # a call only where its defaults (ROWS 2 LANES 16) hold, so a call they
 # cannot serve is outside its domain.
 native routed_down for metal from "metal/routed_down.metal":
-    static (H, K, F)
+    static (H, K, F, DS, DR)
     records (expert_down, tier_down)
     project routed summed (expert_down)
     scratch published bytes (M * K * H * 2) when GATHERED == 1 and M >= 2 and M <= VERIFY_ROWS
@@ -2271,7 +2719,7 @@ native routed_down for metal from "metal/routed_down.metal":
 # `published`; the last block of a channel tile to arrive (`arrivals`)
 # combines them in slot order and adds the sum to `base`.
 native routed_down for cuda from "cuda/routed_down.cu":
-    static (H, K, F)
+    static (H, K, F, DS, DR)
     records (expert_down, tier_down)
     project routed summed (expert_down)
     scratch published bytes (M * K * H * 2)
@@ -2281,7 +2729,7 @@ native routed_down for cuda from "cuda/routed_down.cu":
 # (`lib/routed/down.glsl`, `down_sum.glsl`). A tier-served choice reads its
 # tier record in place, over the link.
 native routed_down for vulkan from "vulkan/routed_down.comp":
-    static (H, K, F)
+    static (H, K, F, DS, DR)
     records (expert_down, tier_down)
     project routed summed (expert_down)
     scratch projected bytes (M * K * H * 2) when GATHERED == 1 and M >= 2 and M <= VERIFY_ROWS
@@ -2302,7 +2750,7 @@ native routed_down for cpu from "cpu/routed_down.rs":
 # weight (Metal TILE_M x TILE_N simdgroup-matrix tiles; CUDA 128 x 128
 # coalesced mma.sync tiles; Vulkan the Metal form; CPU ROWS features per work item).
 native routed_experts_up for metal from "metal/routed_experts_up.metal":
-    static (H, F, T, US, RHT)
+    static (H, F, T, US, UR, DS, DR, RHT)
     records (expert_up, expert_down, records_up, records_down)
     project routed grouped (expert_up) down (expert_down)
     launch routed_experts_up_rht before quantize when RHT == 1:
@@ -2310,7 +2758,7 @@ native routed_experts_up for metal from "metal/routed_experts_up.metal":
         threads_per_threadgroup (32, 1, 1)
 
 native routed_experts_up for cuda from "cuda/routed_experts_up.cu":
-    static (H, F, US, CD, RHT)
+    static (H, F, US, UR, DS, DR, CD, RHT)
     records (expert_up, expert_down, records_up, records_down)
     project routed grouped (expert_up) down (expert_down)
     scratch rht_product bytes (ceil_div(B, CD) * T * F * 2) when RHT == 1 and INT8 == 1
@@ -2358,7 +2806,7 @@ native routed_experts_up for cuda from "cuda/routed_experts_up.cu":
         threads_per_threadgroup (256, 1, 1)
 
 native routed_experts_up for vulkan from "vulkan/routed_experts_up.comp":
-    static (H, F, US, RHT)
+    static (H, F, US, UR, DS, DR, RHT)
     records (expert_up, expert_down, records_up, records_down)
     project routed grouped (expert_up) down (expert_down)
     restate TILE_M in [32, 64, 128] default 64
@@ -2945,7 +3393,7 @@ fn assign[M, K](routes: &tensor[M, K] i32, policy: &tensor[POLICY_WORDS] i32, ro
 # Its host answers the step's slot of the layer's `file` table as it lands
 # the absent experts (`routed_land` awaits it), and reads the experts
 # its front rows skip from the layer's front ring `front` (`resolve`).
-fn routed_route_streamed[M, H, PT, NM, E, K, S, ES, FW, FLIGHT, RING, P, GM, TM, SF, SR](residual: &tensor[M, PT * H] f32,
+fn routed_route_streamed[M, H, PT, NM, E, K, S, ES, FW, FLIGHT, RING, P, GM, TM, SF, SR, SGS, SUS, SRHT](residual: &tensor[M, PT * H] f32,
     norm: &tensor[NM] NW, router: &tensor[E, H] RW, shared_router: &tensor[H] SRW,
     shared_gate: &tensor[S, H] SGW, shared_up: &tensor[S, H] SUW,
     routes: &mut tensor[M, K] i32, scores: &mut tensor[M, K] f32,
@@ -2955,15 +3403,18 @@ fn routed_route_streamed[M, H, PT, NM, E, K, S, ES, FW, FLIGHT, RING, P, GM, TM,
     file: &mut tensor[FLIGHT, FW] i32, sources: &mut tensor[SOURCE_ROWS, M, K] i32,
     routing: &mut tensor[FLIGHT, ROUTING_WORDS(P)] i32, keys: &mut tensor[FLIGHT, VERIFY_ROWS, E] i32,
     front: &mut tensor[RING] i32, land_grid: &mut tensor[3] i32, land_groups: i32,
-    site: &mut tensor[SF, SR] i32, site_rows: &mut tensor[SF, VERIFY_ROWS, H] f32)
+    site: &mut tensor[SF, SR] i32, site_rows: &mut tensor[SF, VERIFY_ROWS, H] f32,
+    shared_gate_scale: &tensor[SGS] f32, shared_up_scale: &tensor[SUS] f32,
+    srht: &host tensor[0, SRHT] i32)
     -> (tensor[M, H] A, tensor[M] f32, tensor[M, S] A)
-    where NM >= 0 and ((NM == H and PT == 1) or (NM == 0 and PT >= 1)) and S >= 0 and ES >= 0 and (ES == 0 or ES == E) and operands(RW) == 0 and operands(SRW) == 0 and operands(SGW) == operands(SUW) and M <= VERIFY_ROWS and FW >= FILE_ENTRY(P) and FW % 2 == 0 and FLIGHT > 0 and FLIGHT < 65536 and P >= M * K and GM >= E and TM >= 0 and (TM == 0 or TM == E) and RING >= HINT_ENTRY(M * K) and SF >= 0 and SF < 65536 and ((SF == 0 and SR == 0) or (SF > 0 and SR >= SITE_ENTRY(M * K) and SR % 2 == 0)):
+    where NM >= 0 and ((NM == H and PT == 1) or (NM == 0 and PT >= 1)) and S >= 0 and ES >= 0 and (ES == 0 or ES == E) and SGS >= 0 and (SGS <= 1 or SGS == S) and SUS >= 0 and (SUS <= 1 or SUS == S) and SRHT >= 0 and (SRHT == 0 or (SRHT <= 2 and H >= 256 and H % 256 == 0)) and operands(RW) == 0 and operands(SRW) == 0 and operands(SGW) == operands(SUW) and M <= VERIFY_ROWS and FW >= FILE_ENTRY(P) and FW % 2 == 0 and FLIGHT > 0 and FLIGHT < 65536 and P >= M * K and GM >= E and TM >= 0 and (TM == 0 or TM == E) and RING >= HINT_ENTRY(M * K) and SF >= 0 and SF < 65536 and ((SF == 0 and SR == 0) or (SF > 0 and SR >= SITE_ENTRY(M * K) and SR % 2 == 0)):
     let mut normalized = tensor[M, H] A
     let mut coefficient = tensor[M] f32
     let mut shared_product = tensor[M, S] A
     let mut ranked = tensor[M, E] f32
     route_shared(residual, norm, router, shared_router, shared_gate, shared_up, eps,
-        normalize, expert_scale, routes, scores, normalized, coefficient, shared_product, ranked)
+        normalize, expert_scale, shared_gate_scale, shared_up_scale, i32(SRHT),
+        routes, scores, normalized, coefficient, shared_product, ranked)
     resolve[P = P, E = E](routes, scores, ranked, map, tier, policy, sited, step, file, routing, keys, sources,
         front, land_grid, land_groups)
     if SF > 0 and SR >= SITE_ENTRY(M * K) and SR % 2 == 0 and (sited == 2 or land_grid[0] == 0):
@@ -3070,17 +3521,19 @@ fn any_sited[XS, M, K](sources: &tensor[XS, M, K] i32) -> bool where XS >= 0:
 #   (`routing[slot, ROUTING_SOURCE(P, row * K + choice)] == -1`) that the
 #   landing has since sourced (`record != -1`), leaving every other choice
 #   untouched in `published`.
-fn routed_down_project[M, H, E, K, F, XS, TR, FLIGHT, P](product: &tensor[M, K, F] A, routes: &tensor[M, K] i32,
+fn routed_down_project[M, H, E, K, F, DS, DR, XS, TR, FLIGHT, P](product: &tensor[M, K, F] A, routes: &tensor[M, K] i32,
     sources: &tensor[XS, M, K] i32, expert_down: &tensor[E, H, F] EDW,
-    tier_down: &tensor[TR, H, F] EDW, routing: &tensor[FLIGHT, ROUTING_WORDS(P)] i32,
+    tier_down: &tensor[TR, H, F] EDW, down_scale: &tensor[DS, DR] f32,
+    routing: &tensor[FLIGHT, ROUTING_WORDS(P)] i32,
     step: &tensor[STEP_WORDS] i32, mode: i32, published: &mut tensor[M, K, H] A)
-    where XS >= 0 and TR >= 0 and FLIGHT >= 0 and FLIGHT < 65536 and P >= 0 and (FLIGHT == 0 or P >= M * K) and M <= VERIFY_ROWS:
+    where ((DS == 0 and DR == 0) or (DS > 0 and (DR == 1 or DR == H))) and XS >= 0 and TR >= 0 and FLIGHT >= 0 and FLIGHT < 65536 and P >= 0 and (FLIGHT == 0 or P >= M * K) and M <= VERIFY_ROWS:
     let mut slot = i32(0)
     if FLIGHT > 0:
         slot = flight_slot[FLIGHT = FLIGHT](step_sequence(step))
     for row in 0..M:
         for choice in 0..K:
-            let record = decode_source(sources, i32(row), i32(choice), routes[row, choice])
+            let expert = routes[row, choice]
+            let record = decode_source(sources, i32(row), i32(choice), expert)
             let mut active = true
             if mode == 2:
                 active = record != -1
@@ -3093,6 +3546,12 @@ fn routed_down_project[M, H, E, K, F, XS, TR, FLIGHT, P](product: &tensor[M, K, 
                 let mut down_row = tensor[F] f32
                 operand_row(product[row, choice], operands(expert_down), down_row)
                 for column in 0..H:
+                    let mut down_factor = f32(1.0)
+                    if DS > 0 and (mode != 1 or record >= 0) and record != -1:
+                        if DR > 1:
+                            down_factor = down_scale[expert, column]
+                        if DR == 1:
+                            down_factor = down_scale[expert, 0]
                     let mut projected = f32(0.0)
                     if mode != 1 or record >= 0:
                         for feature in 0..F:
@@ -3100,7 +3559,7 @@ fn routed_down_project[M, H, E, K, F, XS, TR, FLIGHT, P](product: &tensor[M, K, 
                                 projected = fma(down_row[feature], f32(expert_down[record, column, feature]), projected)
                             if record <= -2:
                                 projected = fma(down_row[feature], f32(tier_down[-2 - record, column, feature]), projected)
-                    published[row, choice, column] = projected
+                    published[row, choice, column] = projected * down_factor
 
 fn routed_down_sited[M, H, K, XS, FLIGHT, SW](base: &tensor[M, H] f32,
     published: &tensor[M, K, H] A, sources: &tensor[XS, M, K] i32, weights: &tensor[M, K] f32,
@@ -3264,14 +3723,16 @@ native routed_down_norm_combine for cpu from "cpu/routed_down_norm_combine.rs":
 # choice's projection and the shared expert's (row K) in A
 # (`decode_output_published`), without a wait; `routed_output_sited` waits
 # for the CPU's answer and joins (`decode_output_join`).
-fn routed_output_project[M, H, E, K, F, S, TR](expert_product: &tensor[M, K, F] A,
+fn routed_output_project[M, H, E, K, F, S, DS, DR, TR, SDS, RHT, SRHT](expert_product: &tensor[M, K, F] A,
     shared_product: &tensor[M, S] A, routes: &tensor[M, K] i32, sources: &tensor[SOURCE_ROWS, M, K] i32,
     expert_down: &tensor[E, H, F] EDW, tier_down: &tensor[TR, H, F] EDW,
-    shared_down: &tensor[H, S] SDW) -> tensor[M, K + 1, H] A
-    where TR >= 0 and M <= VERIFY_ROWS:
+    shared_down: &tensor[H, S] SDW, down_scale: &tensor[DS, DR] f32,
+    shared_down_scale: &tensor[SDS] f32,
+    rht: &host tensor[0, RHT] i32, srht: &host tensor[0, SRHT] i32) -> tensor[M, K + 1, H] A
+    where ((DS == 0 and DR == 0) or (DS > 0 and (DR == 1 or DR == H))) and TR >= 0 and SDS >= 0 and (SDS <= 1 or SDS == H) and RHT >= 0 and (RHT == 0 or (RHT <= 2 and F >= 256 and F % 256 == 0)) and SRHT >= 0 and (SRHT == 0 or (SRHT <= 2 and S >= 256 and S % 256 == 0)) and M <= VERIFY_ROWS:
     let mut published = tensor[M, K + 1, H] A
     decode_output_published(expert_product, shared_product, routes, sources, expert_down, tier_down, shared_down,
-        published)
+        down_scale, shared_down_scale, i32(RHT), i32(SRHT), published)
     return published
 
 fn routed_output_sited[M, H, SN, IN, K, FLIGHT, SW](residual: &tensor[M, SN * H] f32,
@@ -3292,19 +3753,22 @@ fn routed_output_sited[M, H, SN, IN, K, FLIGHT, SW](residual: &tensor[M, SN * H]
 # into scratch, and in each channel tile's last-arriving block the wait for
 # the CPU's answer (no wait when no choice is the CPU's) and the join
 # (`decode_output_join`).
-fn routed_output_streamed[M, H, SN, IN, E, K, F, S, TR, FLIGHT, SW](residual: &tensor[M, SN * H] f32,
+fn routed_output_streamed[M, H, SN, IN, E, K, F, S, DS, DR, TR, FLIGHT, SW, SDS, RHT, SRHT](residual: &tensor[M, SN * H] f32,
     inject: &tensor[M, IN] f32,
     expert_product: &tensor[M, K, F] A, shared_product: &tensor[M, S] A,
     routes: &tensor[M, K] i32, sources: &tensor[SOURCE_ROWS, M, K] i32, scores: &tensor[M, K] f32,
     coefficient: &tensor[M] f32, expert_down: &tensor[E, H, F] EDW,
     tier_down: &tensor[TR, H, F] EDW, shared_down: &tensor[H, S] SDW,
+    down_scale: &tensor[DS, DR] f32,
     step: &tensor[STEP_WORDS] i32, site: &await mut tensor[FLIGHT, SW] i32,
-    site_output: &await tensor[FLIGHT, VERIFY_ROWS, H] f32) -> tensor[M, SN * H] f32
-    where IN >= 0 and ((IN == 0 and SN == 1) or (IN == SN and SN >= 1)) and TR >= 0 and FLIGHT > 0 and FLIGHT < 65536 and M <= VERIFY_ROWS and SW % 2 == 0 and SW >= SLOT_PAYLOAD:
+    site_output: &await tensor[FLIGHT, VERIFY_ROWS, H] f32,
+    shared_down_scale: &tensor[SDS] f32,
+    rht: &host tensor[0, RHT] i32, srht: &host tensor[0, SRHT] i32) -> tensor[M, SN * H] f32
+    where IN >= 0 and ((IN == 0 and SN == 1) or (IN == SN and SN >= 1)) and ((DS == 0 and DR == 0) or (DS > 0 and (DR == 1 or DR == H))) and TR >= 0 and SDS >= 0 and (SDS <= 1 or SDS == H) and RHT >= 0 and (RHT == 0 or (RHT <= 2 and F >= 256 and F % 256 == 0)) and SRHT >= 0 and (SRHT == 0 or (SRHT <= 2 and S >= 256 and S % 256 == 0)) and FLIGHT > 0 and FLIGHT < 65536 and M <= VERIFY_ROWS and SW % 2 == 0 and SW >= SLOT_PAYLOAD:
     let mut value = tensor[M, SN * H] f32
     let mut published = tensor[M, K + 1, H] A
     decode_output_published(expert_product, shared_product, routes, sources, expert_down, tier_down, shared_down,
-        published)
+        down_scale, shared_down_scale, i32(RHT), i32(SRHT), published)
     let q = step_sequence(step)
     let slot = flight_slot[FLIGHT = FLIGHT](q)
     decode_output_join(residual, inject, published, scores, coefficient, site_output, slot,
@@ -3884,6 +4348,11 @@ native routed_own_sources for cpu from "cpu/routed_own_sources.rs":
 const RHT_BLOCK_SIZE = 256
 const RHT_ROLE_UP = 0
 const RHT_ROLE_DOWN = 1
+const RHT_ROLE_WHT256 = 2
+const RHT_ROLE_RHT256_FIXED = 3
+const RHT_LAYER_WHT256 = 4294967295
+const RHT_LAYER_RHT256_FIXED = 4294967294
+const RHT_FIXED_SEED = 1380471858
 
 fn rht_splitmix64(x: u64) -> u64:
     let a = x + u64(0x9E3779B97F4A7C15)
@@ -3891,15 +4360,41 @@ fn rht_splitmix64(x: u64) -> u64:
     let c = (b ^ (b >> u64(27))) * u64(0x94D049BB133111EB)
     return c ^ (c >> u64(31))
 
+fn rht_fixed_mask_word(word_idx: u32) -> u32:
+    let mut w = u32(0x20BC34D8)
+    if word_idx == u32(1):
+        w = u32(0xF2B42B43)
+    if word_idx == u32(2):
+        w = u32(0x7C172A2E)
+    if word_idx == u32(3):
+        w = u32(0x06F6B8B3)
+    if word_idx == u32(4):
+        w = u32(0x927E0481)
+    if word_idx == u32(5):
+        w = u32(0xA67BA805)
+    if word_idx == u32(6):
+        w = u32(0x2A8A92A0)
+    if word_idx == u32(7):
+        w = u32(0x363BB1DB)
+    return w
+
 fn rht_sign(seed: u64, layer: u32, role: u32, block_idx: u32, lane: u32) -> f32:
-    let h0 = rht_splitmix64(seed)
-    let w1 = u64(layer) | ((u64(role) & u64(0xFF)) << u64(32)) | ((u64(block_idx) & u64(0xFFFFFF)) << u64(40))
-    let h1 = rht_splitmix64(h0 ^ w1)
-    let w2 = ((u64(block_idx) >> u64(24)) & u64(0xFF)) | ((u64(lane) & u64(0xFF)) << u64(8))
-    let h2 = rht_splitmix64(h1 ^ w2)
-    let mut s = f32(-1.0)
-    if (h2 & u64(1)) == u64(0):
+    let mut s = f32(1.0)
+    if role == u32(RHT_ROLE_WHT256) or layer == u32(RHT_LAYER_WHT256):
         s = f32(1.0)
+    else:
+        if role == u32(RHT_ROLE_RHT256_FIXED) or layer == u32(RHT_LAYER_RHT256_FIXED) or seed == u64(RHT_FIXED_SEED):
+            let w = rht_fixed_mask_word((lane >> u32(5)) & u32(7))
+            if ((w >> (lane & u32(31))) & u32(1)) != u32(0):
+                s = f32(-1.0)
+        else:
+            let h0 = rht_splitmix64(seed)
+            let w1 = u64(layer) | ((u64(role) & u64(0xFF)) << u64(32)) | ((u64(block_idx) & u64(0xFFFFFF)) << u64(40))
+            let h1 = rht_splitmix64(h0 ^ w1)
+            let w2 = ((u64(block_idx) >> u64(24)) & u64(0xFF)) | ((u64(lane) & u64(0xFF)) << u64(8))
+            let h2 = rht_splitmix64(h1 ^ w2)
+            if (h2 & u64(1)) != u64(0):
+                s = f32(-1.0)
     return s
 
 # Exact 256-lane block-diagonal randomized Walsh-Hadamard transform (`rht256`):

@@ -613,8 +613,11 @@ impl<'p> StepSubmitter<'p> {
     /// (`seismic::NativeQueue::Fill`): the device orders it after the
     /// submitted work it must follow by what it touches, and later work
     /// after it likewise, so its moves and parks hold only what reads what
-    /// it writes. Where they share the compute queue it begins the next
-    /// compute sequence, as any run.
+    /// it writes. On Metal, flush again right after queuing the fill so
+    /// host-spinning `routed_round` kernels run in their own dedicated
+    /// `MTLCommandBuffer` and never share a `MTLDispatchType::Concurrent`
+    /// compute encoder or command-buffer lifetime with `Pass(L)`,
+    /// `Combine(L)`, or `Front(L+1)` / `Readout`.
     fn fill(
         &mut self,
         ready: seismic::ReadyNativeGraphRun<'_>,
@@ -622,7 +625,11 @@ impl<'p> StepSubmitter<'p> {
     ) -> Result<(), SubmitError> {
         self.flush()?;
         if self.device.backend() != seismic::BackendName::Cuda {
-            return self.queue(ready, register).map(drop);
+            self.queue(ready, register)?;
+            if self.device.backend() == seismic::BackendName::Metal {
+                self.flush()?;
+            }
+            return Ok(());
         }
         let mut sequence = self.device.native_sequence(NativeQueue::Fill);
         let outputs = ready.queue(&mut sequence).map_err(SubmitError::from_call)?;

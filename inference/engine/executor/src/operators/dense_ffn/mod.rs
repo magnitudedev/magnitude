@@ -83,6 +83,8 @@ pub(super) fn shape_key(dense: &DenseFfn) -> String {
 pub(super) fn binding(
     dense: &DenseFfn,
     output: &OutputForm,
+    plain_input: bool,
+    input_basis: Option<magnitude_family_contracts::InputBasis>,
     lookup: impl Fn(WeightKind) -> Result<Element, PlanError>,
     scalable: impl Fn(WeightKind) -> Result<ScalableWeight, PlanError>,
     activation: Element,
@@ -97,6 +99,25 @@ pub(super) fn binding(
         scalable(WeightKind::DenseUp)?,
         scalable(WeightKind::DenseDown)?,
     );
+    let any_trellis = gate.is_some_and(|g| g.element.is_trellis())
+        || up.element.is_trellis()
+        || down.element.is_trellis();
+    let effective_basis = input_basis.filter(|_| any_trellis);
+    if effective_basis.is_some() {
+        match gate {
+            Some(g) if g.element.is_trellis() != up.element.is_trellis() => {
+                return Err(PlanError::Unsupported(
+                    "mixed trellis and non-trellis dense FFN gate/up with input basis",
+                ));
+            }
+            None if up.element.is_trellis() => {
+                return Err(PlanError::Unsupported(
+                    "plain dense FFN up projection with trellis weight and input basis",
+                ));
+            }
+            _ => {}
+        }
+    }
     Ok(DenseBinding {
         features: dense.intermediate,
         function: activation_code_for(&dense.up),
@@ -112,5 +133,81 @@ pub(super) fn binding(
             up: up.scale,
             down: down.scale,
         },
+        plain_input,
+        input_basis: effective_basis,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use magnitude_family_contracts::{InputBasis, WeightDescriptor};
+
+    fn weight_desc(name: &str, shape: [u64; 2]) -> WeightDescriptor {
+        WeightDescriptor {
+            name: name.to_owned(),
+            shape: shape.to_vec(),
+            transforms: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn plain_dense_ffn_rejects_trellis_up_with_input_basis_but_allows_trellis_down_only() {
+        let dense = DenseFfn {
+            intermediate: 512,
+            up: FeedForwardUp::Plain {
+                up: weight_desc("blk.0.ffn_up.weight", [512, 256]),
+                activation: ActivationFunction::ReluSquared,
+                limit: None,
+            },
+            down: weight_desc("blk.0.ffn_down.weight", [256, 512]),
+        };
+        let bf16 = Element::dense(seismic::DType::BF16);
+        let f32_el = Element::f32();
+        let el4 = Element::named("el4p4@rows16").expect("el4p4@rows16");
+        let basis = Some(InputBasis::Wht256);
+
+        let err = binding(
+            &dense,
+            &OutputForm::Residual,
+            false,
+            basis,
+            |_| Ok(f32_el),
+            |kind| {
+                Ok(ScalableWeight {
+                    element: match kind {
+                        WeightKind::DenseUp => el4,
+                        _ => bf16,
+                    },
+                    scale: 0,
+                    scale_rows: 0,
+                })
+            },
+            bf16,
+        )
+        .unwrap_err();
+        assert!(matches!(err, PlanError::Unsupported(_)));
+
+        let ok = binding(
+            &dense,
+            &OutputForm::Residual,
+            false,
+            basis,
+            |_| Ok(f32_el),
+            |kind| {
+                Ok(ScalableWeight {
+                    element: match kind {
+                        WeightKind::DenseDown => el4,
+                        _ => bf16,
+                    },
+                    scale: 0,
+                    scale_rows: 0,
+                })
+            },
+            bf16,
+        )
+        .expect("plain dense FFN with non-trellis up and trellis down rotates down cleanly");
+        assert!(!ok.rht_up());
+        assert!(ok.rht_down());
+    }
 }

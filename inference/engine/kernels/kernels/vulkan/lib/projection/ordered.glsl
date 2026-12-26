@@ -111,16 +111,64 @@
 #endif
 
 #if PROJECTION_ANY_UNORD_PAIRED
+#if SEISMIC_PROJECTION_SEGMENTS > 0 && SEISMIC_SEGMENT_ORDERED_0 == 0 && SEISMIC_SEGMENT_WEIGHTS_0 == 2
+#define PROJECTION_ORD_P0 1
+#else
+#define PROJECTION_ORD_P0 0
+#endif
+#if SEISMIC_PROJECTION_SEGMENTS > 1 && SEISMIC_SEGMENT_ORDERED_1 == 0 && SEISMIC_SEGMENT_WEIGHTS_1 == 2
+#define PROJECTION_ORD_P1 1
+#else
+#define PROJECTION_ORD_P1 0
+#endif
+#if SEISMIC_PROJECTION_SEGMENTS > 2 && SEISMIC_SEGMENT_ORDERED_2 == 0 && SEISMIC_SEGMENT_WEIGHTS_2 == 2
+#define PROJECTION_ORD_P2 1
+#else
+#define PROJECTION_ORD_P2 0
+#endif
+#if SEISMIC_PROJECTION_SEGMENTS > 3 && SEISMIC_SEGMENT_ORDERED_3 == 0 && SEISMIC_SEGMENT_WEIGHTS_3 == 2
+#define PROJECTION_ORD_P3 1
+#else
+#define PROJECTION_ORD_P3 0
+#endif
+#define PROJECTION_ORDERED_PAIRED_COUNT (PROJECTION_ORD_P0 + PROJECTION_ORD_P1 + PROJECTION_ORD_P2 + PROJECTION_ORD_P3)
+#if PROJECTION_ORD_P0
+#define PROJECTION_ORDERED_FIRST_PAIRED_KIND PROJECTION_KIND0
+#define PROJECTION_ORDERED_FIRST_PARTNER_KIND PROJECTION_PARTNER_KIND0
+#elif PROJECTION_ORD_P1
+#define PROJECTION_ORDERED_FIRST_PAIRED_KIND PROJECTION_KIND1
+#define PROJECTION_ORDERED_FIRST_PARTNER_KIND PROJECTION_PARTNER_KIND1
+#elif PROJECTION_ORD_P2
+#define PROJECTION_ORDERED_FIRST_PAIRED_KIND PROJECTION_KIND2
+#define PROJECTION_ORDERED_FIRST_PARTNER_KIND PROJECTION_PARTNER_KIND2
+#elif PROJECTION_ORD_P3
+#define PROJECTION_ORDERED_FIRST_PAIRED_KIND PROJECTION_KIND3
+#define PROJECTION_ORDERED_FIRST_PARTNER_KIND PROJECTION_PARTNER_KIND3
+#else
+#define PROJECTION_ORDERED_FIRST_PAIRED_KIND PROJECTION_KIND0
+#define PROJECTION_ORDERED_FIRST_PARTNER_KIND PROJECTION_KIND0
+#endif
+#if PROJECTION_ORDERED_PAIRED_COUNT == 1
 #define PROJECTION_ORDERED_SEG_SET_PAIRED(s)                                                            \
             } else if (PROJECTION_PAIRED##s) {                                                          \
                 _posgm_unord_paired = true;                                                             \
-                _posgm_kind = PROJECTION_KIND##s;                                                       \
+                _posgm_in = PROJECTION_SEGMENT_INPUT(s);                                                \
+                _posgm_out = PROJECTION_OUTPUT##s;                                                      \
+                _posgm_w = PROJECTION_WEIGHT##s;                                                        \
+                _posgm_partner = PROJECTION_PARTNER##s;                                                 \
+                _posgm_rows = uint(PROJECTION_N##s);
+#else
+#define PROJECTION_ORDERED_SEG_SET_PAIRED(s)                                                            \
+            } else if (PROJECTION_PAIRED##s) {                                                          \
+                _posgm_unord_paired = true;                                                             \
+                _posgm_paired_kind = PROJECTION_KIND##s;                                                \
                 _posgm_partner_kind = PROJECTION_PARTNER_KIND##s;                                       \
                 _posgm_in = PROJECTION_SEGMENT_INPUT(s);                                                \
                 _posgm_out = PROJECTION_OUTPUT##s;                                                      \
                 _posgm_w = PROJECTION_WEIGHT##s;                                                        \
                 _posgm_partner = PROJECTION_PARTNER##s;                                                 \
                 _posgm_rows = uint(PROJECTION_N##s);
+#endif
 #else
 #define PROJECTION_ORDERED_SEG_SET_PAIRED(s)
 #endif
@@ -129,7 +177,7 @@
 #define PROJECTION_ORDERED_SEG_SET_UNORD(s)                                                             \
             } else {                                                                                    \
                 _posgm_unord_found = true;                                                              \
-                _posgm_kind = PROJECTION_KIND##s;                                                       \
+                _posgm_unord_kind = PROJECTION_KIND##s;                                                 \
                 _posgm_in = PROJECTION_SEGMENT_INPUT(s);                                                \
                 _posgm_out = PROJECTION_OUTPUT##s;                                                      \
                 _posgm_w = PROJECTION_WEIGHT##s;                                                        \
@@ -156,7 +204,7 @@
         }                                                                                               \
     }
 
-#define PROJECTION_ORDERED_SEG_RUN_UNORD(PAIRED_LIT, MAXM_ARG, ROWS_ARG, LANES_ARG)                     \
+#define PROJECTION_ORDERED_SEG_RUN_UNORD(KIND_EXPR, PARTNER_EXPR, PAIRED_LIT, MAXM_ARG, ROWS_ARG, LANES_ARG) \
     for (uint _posgm_rb = 0u; _posgm_rb < _posgm_m; _posgm_rb += (MAXM_ARG)) {                          \
         const uint _posgm_sm = min((MAXM_ARG), _posgm_m - _posgm_rb);                                   \
         projection_prologue _posgm_si = _posgm_in;                                                      \
@@ -166,7 +214,7 @@
             _posgm_so.y = out_offset(_posgm_so.y, uint64_t(_posgm_rb) * _posgm_so.y0);                  \
             _posgm_so.y_f32 = out_offset(_posgm_so.y_f32, uint64_t(_posgm_rb) * _posgm_so.y0);          \
         }                                                                                               \
-        projection_gemv(_posgm_kind, (PAIRED_LIT) ? _posgm_partner_kind : _posgm_kind, (PAIRED_LIT),    \
+        projection_gemv((KIND_EXPR), (PARTNER_EXPR), (PAIRED_LIT),                                      \
             (ROWS_ARG), (LANES_ARG), (MAXM_ARG), SEISMIC_TUNE_STAGE == 1,                               \
             SEISMIC_TUNE_DECODE == 1, PROJECTION_NORM, _posgm_si, _posgm_so,                            \
             _posgm_w, (PAIRED_LIT) ? _posgm_partner : _posgm_w, _posgm_sm, _posgm_rows,                 \
@@ -176,14 +224,54 @@
     }
 
 #if PROJECTION_ANY_ORDERED
+#if SEISMIC_PROJECTION_SEGMENTS > 0 && SEISMIC_SEGMENT_ORDERED_0 != 0
+#define PROJECTION_ORD_D0 (PACKETS_IS_DENSE(PROJECTION_KIND0))
+#else
+#define PROJECTION_ORD_D0 true
+#endif
+#if SEISMIC_PROJECTION_SEGMENTS > 1 && SEISMIC_SEGMENT_ORDERED_1 != 0
+#define PROJECTION_ORD_D1 (PACKETS_IS_DENSE(PROJECTION_KIND1))
+#else
+#define PROJECTION_ORD_D1 true
+#endif
+#if SEISMIC_PROJECTION_SEGMENTS > 2 && SEISMIC_SEGMENT_ORDERED_2 != 0
+#define PROJECTION_ORD_D2 (PACKETS_IS_DENSE(PROJECTION_KIND2))
+#else
+#define PROJECTION_ORD_D2 true
+#endif
+#if SEISMIC_PROJECTION_SEGMENTS > 3 && SEISMIC_SEGMENT_ORDERED_3 != 0
+#define PROJECTION_ORD_D3 (PACKETS_IS_DENSE(PROJECTION_KIND3))
+#else
+#define PROJECTION_ORD_D3 true
+#endif
+#define PROJECTION_ORDERED_ALL_DENSE (PROJECTION_ORD_D0 && PROJECTION_ORD_D1 && PROJECTION_ORD_D2 && PROJECTION_ORD_D3)
 #define PROJECTION_ORDERED_SEG_DECL_ORD() bool _posgm_ord_found = false;
 #define PROJECTION_ORDERED_SEG_RUN_ORD(MAXM_ARG)                                                        \
         if (_posgm_ord_found) {                                                                         \
-            projection_ordered_gemv(_posgm_kind, PROJECTION_ORDERED_PUBLISH,                            \
-                ((MAXM_ARG) == 8u ? uint(SEISMIC_CONST_VERIFY_ROWS) : (MAXM_ARG)),                      \
-                _posgm_in, _posgm_out, _posgm_w,                                                        \
-                PROJECTION_ORDERED_PUB_OUT, PROJECTION_ORDERED_PUB_S0, PROJECTION_ORDERED_PUB_S1,       \
-                gl_WorkGroupID.x == 0u, _posgm_m, _posgm_rows, PROJECTION_K, _posgm_tile);              \
+            if (!(PROJECTION_ORDERED_PUBLISH)) {                                                        \
+                for (uint _posgm_rb = 0u; _posgm_rb < _posgm_m; _posgm_rb += (MAXM_ARG)) {              \
+                    const uint _posgm_sm = min((MAXM_ARG), _posgm_m - _posgm_rb);                       \
+                    projection_prologue _posgm_si = _posgm_in;                                          \
+                    projection_epilogue _posgm_so = _posgm_out;                                         \
+                    if (_posgm_rb != 0u) {                                                              \
+                        _posgm_si.x = stored_offset(_posgm_si.x, uint64_t(_posgm_rb) * _posgm_si.x0);   \
+                        _posgm_so.y = out_offset(_posgm_so.y, uint64_t(_posgm_rb) * _posgm_so.y0);      \
+                        _posgm_so.y_f32 = out_offset(_posgm_so.y_f32, uint64_t(_posgm_rb) * _posgm_so.y0); \
+                    }                                                                                   \
+                    projection_ordered_gemv_ex(_posgm_kind, false, (MAXM_ARG),                          \
+                        PROJECTION_ORDERED_ALL_DENSE, _posgm_si, _posgm_so, _posgm_w,                   \
+                        PROJECTION_ORDERED_PUB_OUT, PROJECTION_ORDERED_PUB_S0, PROJECTION_ORDERED_PUB_S1,\
+                        false, _posgm_sm, _posgm_rows, PROJECTION_K, _posgm_tile);                      \
+                    if (_posgm_rb + (MAXM_ARG) < _posgm_m)                                              \
+                        barrier();                                                                      \
+                }                                                                                       \
+            } else {                                                                                    \
+                projection_ordered_gemv_ex(_posgm_kind, PROJECTION_ORDERED_PUBLISH,                     \
+                    ((MAXM_ARG) == 8u ? uint(SEISMIC_CONST_VERIFY_ROWS) : (MAXM_ARG)),                  \
+                    PROJECTION_ORDERED_ALL_DENSE, _posgm_in, _posgm_out, _posgm_w,                      \
+                    PROJECTION_ORDERED_PUB_OUT, PROJECTION_ORDERED_PUB_S0, PROJECTION_ORDERED_PUB_S1,   \
+                    gl_WorkGroupID.x == 0u, _posgm_m, _posgm_rows, PROJECTION_K, _posgm_tile);          \
+            }                                                                                           \
         }
 #else
 #define PROJECTION_ORDERED_SEG_DECL_ORD()
@@ -191,10 +279,12 @@
 #endif
 
 #if PROJECTION_ANY_UNORD_UNPAIRED
-#define PROJECTION_ORDERED_SEG_DECL_UNORD() bool _posgm_unord_found = false;
+#define PROJECTION_ORDERED_SEG_DECL_UNORD()                                                             \
+        bool _posgm_unord_found = false;                                                                \
+        int _posgm_unord_kind = PROJECTION_KIND0;
 #define PROJECTION_ORDERED_SEG_RUN_UNORD_UNPAIRED(MAXM_ARG, ROWS_ARG, LANES_ARG)                        \
         if (_posgm_unord_found) {                                                                       \
-            PROJECTION_ORDERED_SEG_RUN_UNORD(false, MAXM_ARG, ROWS_ARG, LANES_ARG)                      \
+            PROJECTION_ORDERED_SEG_RUN_UNORD(_posgm_unord_kind, _posgm_unord_kind, false, MAXM_ARG, ROWS_ARG, LANES_ARG) \
         }
 #else
 #define PROJECTION_ORDERED_SEG_DECL_UNORD()
@@ -202,12 +292,21 @@
 #endif
 
 #if PROJECTION_ANY_UNORD_PAIRED
+#if PROJECTION_ORDERED_PAIRED_COUNT == 1
 #define PROJECTION_ORDERED_SEG_DECL_PAIRED()                                                            \
         bool _posgm_unord_paired = false;                                                               \
-        int _posgm_partner_kind = PROJECTION_KIND0;                                                     \
         projection_weights _posgm_partner;
 #define PROJECTION_ORDERED_SEG_RUN_PAIRED(MAXM_ARG, ROWS_ARG, LANES_ARG)                                \
-        if (_posgm_unord_paired) { PROJECTION_ORDERED_SEG_RUN_UNORD(true, MAXM_ARG, ROWS_ARG, LANES_ARG) }
+        if (_posgm_unord_paired) { PROJECTION_ORDERED_SEG_RUN_UNORD(PROJECTION_ORDERED_FIRST_PAIRED_KIND, PROJECTION_ORDERED_FIRST_PARTNER_KIND, true, MAXM_ARG, ROWS_ARG, LANES_ARG) }
+#else
+#define PROJECTION_ORDERED_SEG_DECL_PAIRED()                                                            \
+        bool _posgm_unord_paired = false;                                                               \
+        int _posgm_paired_kind = PROJECTION_ORDERED_FIRST_PAIRED_KIND;                                  \
+        int _posgm_partner_kind = PROJECTION_ORDERED_FIRST_PARTNER_KIND;                                \
+        projection_weights _posgm_partner;
+#define PROJECTION_ORDERED_SEG_RUN_PAIRED(MAXM_ARG, ROWS_ARG, LANES_ARG)                                \
+        if (_posgm_unord_paired) { PROJECTION_ORDERED_SEG_RUN_UNORD(_posgm_paired_kind, _posgm_partner_kind, true, MAXM_ARG, ROWS_ARG, LANES_ARG) }
+#endif
 #else
 #define PROJECTION_ORDERED_SEG_DECL_PAIRED()
 #define PROJECTION_ORDERED_SEG_RUN_PAIRED(MAXM_ARG, ROWS_ARG, LANES_ARG)

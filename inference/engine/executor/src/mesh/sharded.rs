@@ -166,13 +166,6 @@ pub fn sharded_mesh_unsupported_feature(definition: &ModelDefinition) -> Option<
     None
 }
 
-/// Alias for the single-owner [`sharded_mesh_unsupported_feature`] gate so all
-/// assessment, planning, preview, and execution callers enforce identical
-/// eligibility rules.
-pub fn sharded_mesh_unsupported_output_form(definition: &ModelDefinition) -> Option<&'static str> {
-    sharded_mesh_unsupported_feature(definition)
-}
-
 fn shard_operator(
     op: &mut Operator,
     scope_key: crate::mesh::AttentionScopeKey,
@@ -1766,6 +1759,7 @@ fn build_sharded_hc_site(
                 seismic::Argument::from(epsilon),
                 true,
                 weights,
+                consts,
             )
             .map_err(|e| format!("low-rank mix_site: {e}"))?;
             let join_values = site
@@ -5185,6 +5179,23 @@ fn pick_head_kernel(
         }
         crate::native::ReadoutHeadKernels::Qualified { packed, .. } => {
             pick_head_kernel(packed, out_rows)
+        }
+    }
+}
+
+fn pick_head_rht_kernels(
+    head: &crate::native::ReadoutHeadKernels,
+    out_rows: u64,
+) -> Option<(
+    &seismic::NativeKernel<magnitude_kernels::block_fwht_256::Entry>,
+    &seismic::NativeKernel<magnitude_kernels::readout_project_rows::Entry>,
+)> {
+    match head {
+        crate::native::ReadoutHeadKernels::Packed { rht, .. } => rht
+            .as_ref()
+            .map(|(rht, project)| (rht, <NativeGraph as GraphDraft>::pick(project, &Dim::from(out_rows)))),
+        crate::native::ReadoutHeadKernels::Qualified { packed, .. } => {
+            pick_head_rht_kernels(packed, out_rows)
         }
     }
 }
@@ -8973,6 +8984,7 @@ impl ShardedRank {
                 seismic::Argument::from(exit_eps),
                 false,
                 &mut w_ports,
+                &mut consts,
             )
             .map_err(|e| format!("hc low-rank exit mix_site: {e}"))?
             .partials
@@ -11910,6 +11922,19 @@ impl ShardedRank {
                                 .map(|w| w.resident)
                                 .ok_or(crate::PlanError::Unsupported("missing ngram weight"))
                         },
+                        |kind| {
+                            self.load_plan
+                                .weight_by_role(WeightRole {
+                                    scope: ng_scope,
+                                    kind,
+                                })
+                                .map(|w| crate::ScalableWeight {
+                                    element: w.resident,
+                                    scale: w.scale_extent(),
+                                    scale_rows: w.scale_rows(),
+                                })
+                                .ok_or(crate::PlanError::Unsupported("missing ngram weight"))
+                        },
                         self.load_plan
                             .weight_by_role(WeightRole {
                                 scope: ng_scope,
@@ -12305,13 +12330,19 @@ impl ShardedRank {
         let r_weight_port =
             GraphDraft::port(&mut r_graph, out_plan.resident, &[&v_dim, &hidden_dim])
                 .map_err(|e| e.to_string())?;
-        let scale_extent = Dim::from(out_plan.scale.as_ref().map_or(0, |s| s.extent));
+        let scale_len = out_plan.scale.as_ref().map_or(0, |s| {
+            if s.is_per_row() {
+                self.vocab_len
+            } else {
+                s.port_extent()
+            }
+        });
+        let scale_extent = Dim::from(scale_len);
         let r_scale_port = GraphDraft::port(&mut r_graph, Element::f32(), &[&scale_extent])
             .map_err(|e| e.to_string())?;
 
         let exit_form = InputForm::exit(decoder);
         let [parts, normalized] = exit_form.dimensions(hidden_dim);
-        let head_entry = pick_head_kernel(&attested.readout.head, out_rows);
         let eps = match &decoder.exit.norm {
             magnitude_family_contracts::ExitNorm::Rms(rms) => rms.epsilon as f32,
             magnitude_family_contracts::ExitNorm::Layer(layer) => layer.epsilon as f32,
@@ -12325,31 +12356,128 @@ impl ShardedRank {
             }
         };
         let softcap = decoder.exit.softcap.unwrap_or(0.0) as f32;
-        let dims = [
-            ("M", rows_dim),
-            ("O", out_rows_dim),
-            ("V", v_dim),
-            ("D", hidden_dim),
-            parts,
-            normalized,
-            ("WS", scale_extent),
-        ];
-        let r_logits = GraphDraft::enqueue(
-            &mut r_graph,
-            head_entry,
-            &dims,
-            readout_head_rows::WorkflowArgs {
-                hidden: r_hidden_port.tensor().into(),
-                norm: r_norm_port.tensor().into(),
-                weight: r_weight_port.tensor().into(),
-                out_rows: r_out_rows_port.tensor().into(),
-                weight_scale: r_scale_port.tensor().into(),
-                epsilon: seismic::Argument::from(eps),
-                softcap: seismic::Argument::from(softcap),
-            },
-        )
-        .map_err(|e| format!("readout enqueue: {e}"))?
-        .value;
+        let rht_basis = decoder
+            .input_basis
+            .filter(|_| out_plan.resident.is_trellis());
+        let fused_rht = rht_basis.and_then(|b| b.static_rht_mode()).unwrap_or(0);
+        let (r_logits, empty_token_rows_port, r_rht_port) = if let Some(basis) =
+            rht_basis.filter(|_| fused_rht == 0)
+        {
+            let (rht_entry, project_entry) = pick_head_rht_kernels(&attested.readout.head, out_rows)
+                .ok_or("sharded readout missing RHT kernels for trellis output.weight")?;
+            let feat_dims = [
+                ("M", rows_dim.clone()),
+                ("O", out_rows_dim.clone()),
+                ("D", hidden_dim.clone()),
+                parts,
+                normalized,
+            ];
+            let hidden_3d = r_hidden_port.tensor().reshape(&[
+                rows_dim.clone(),
+                Dim::from(exit_form.parts),
+                hidden_dim.clone(),
+            ]);
+            let feat = GraphDraft::enqueue(
+                &mut r_graph,
+                &attested.readout.features,
+                &feat_dims,
+                magnitude_kernels::readout_features_rows::WorkflowArgs {
+                    hidden: (&hidden_3d).into(),
+                    norm: r_norm_port.tensor().into(),
+                    out_rows: r_out_rows_port.tensor().into(),
+                    epsilon: seismic::Argument::from(eps),
+                },
+            )
+            .map_err(|e| format!("sharded readout features enqueue: {e}"))?
+            .value;
+            let (seed, layer, role) = basis.dense_fwht_args();
+            let feat_rot = crate::operators::routed::graph::apply_rht_2d(
+                &mut r_graph,
+                rht_entry,
+                &feat,
+                &out_rows_dim,
+                &hidden_dim,
+                seed.into(),
+                layer.into(),
+                role,
+            )
+            .map_err(|e| format!("sharded readout block_fwht_256 enqueue: {e}"))?;
+            let r_token_rows_port = GraphDraft::port(
+                &mut r_graph,
+                Element::i32(),
+                &[&out_rows_dim, &Dim::from(0u64), &v_dim],
+            )
+            .map_err(|e| e.to_string())?;
+            let r_rht_port = GraphDraft::port(
+                &mut r_graph,
+                Element::i32(),
+                &[&Dim::from(0u64), &Dim::from(0u64)],
+            )
+            .map_err(|e| e.to_string())?;
+            let proj_dims = [
+                ("O", out_rows_dim),
+                ("V", v_dim.clone()),
+                ("D", hidden_dim),
+                ("S", v_dim),
+                ("I", Dim::from(0u64)),
+                ("WS", scale_extent),
+                ("RHT", Dim::from(0u64)),
+                ("COARSE", Dim::from(0u64)),
+            ];
+            let logits = GraphDraft::enqueue(
+                &mut r_graph,
+                project_entry,
+                &proj_dims,
+                magnitude_kernels::readout_project_rows::WorkflowArgs {
+                    features: (&feat_rot).into(),
+                    weight: r_weight_port.tensor().into(),
+                    token_rows: r_token_rows_port.tensor().into(),
+                    weight_scale: r_scale_port.tensor().into(),
+                    softcap: seismic::Argument::from(softcap),
+                    rht: r_rht_port.tensor().into(),
+                    coarse: r_rht_port.tensor().into(),
+                },
+            )
+            .map_err(|e| format!("sharded readout_project_rows enqueue: {e}"))?
+            .value;
+            (logits, Some(r_token_rows_port), (r_rht_port, 0u64))
+        } else {
+            let head_entry = pick_head_kernel(&attested.readout.head, out_rows);
+            let r_rht_port = GraphDraft::port(
+                &mut r_graph,
+                Element::i32(),
+                &[&Dim::from(0u64), &Dim::from(fused_rht)],
+            )
+            .map_err(|e| e.to_string())?;
+            let dims = [
+                ("M", rows_dim),
+                ("O", out_rows_dim),
+                ("V", v_dim),
+                ("D", hidden_dim),
+                parts,
+                normalized,
+                ("WS", scale_extent),
+                ("RHT", Dim::from(fused_rht)),
+            ];
+            let logits = GraphDraft::enqueue(
+                &mut r_graph,
+                head_entry,
+                &dims,
+                readout_head_rows::WorkflowArgs {
+                    hidden: r_hidden_port.tensor().into(),
+                    norm: r_norm_port.tensor().into(),
+                    weight: r_weight_port.tensor().into(),
+                    out_rows: r_out_rows_port.tensor().into(),
+                    weight_scale: r_scale_port.tensor().into(),
+                    epsilon: seismic::Argument::from(eps),
+                    softcap: seismic::Argument::from(softcap),
+                    rht: r_rht_port.tensor().into(),
+                },
+            )
+            .map_err(|e| format!("readout enqueue: {e}"))?
+            .value;
+            (logits, None, (r_rht_port, fused_rht))
+        };
         r_graph.export(&r_logits).map_err(|e| e.to_string())?;
         let r_plan =
             seal_plan_with_mode(r_graph, submission).map_err(|e| format!("seal readout: {e}"))?;
@@ -12369,10 +12497,28 @@ impl ShardedRank {
         } else {
             out_weight.tensor().clone()
         };
+        let rht_tag_tensor = Tensor::from_host(
+            graph_charges,
+            Element::i32(),
+            &[0, r_rht_port.1],
+            &[],
+        )
+        .map_err(|e| e.to_string())?;
         let mut r_fixed: Vec<(&NativePort, Tensor)> = vec![
             (&r_weight_port, weight_tensor),
             (&r_out_rows_port, out_row_buf.clone()),
+            (&r_rht_port.0, rht_tag_tensor),
         ];
+        if let Some(ref token_rows_port) = empty_token_rows_port {
+            let empty_rows = Tensor::from_host(
+                graph_charges,
+                Element::i32(),
+                &[out_rows, 0, self.vocab_len],
+                &[],
+            )
+            .map_err(|e| e.to_string())?;
+            r_fixed.push((token_rows_port, empty_rows));
+        }
         if let Some(norm_w) = &self.resident.output_norm {
             r_fixed.push((&r_norm_port, norm_w.tensor().clone()));
         } else {
@@ -12381,7 +12527,23 @@ impl ShardedRank {
             r_fixed.push((&r_norm_port, empty));
         }
         if let Some(scale_t) = out_weight.scale() {
-            r_fixed.push((&r_scale_port, scale_t.clone()));
+            let bound_scale = if self.slice_output_weight_view
+                && out_plan.scale.as_ref().is_some_and(|s| s.is_per_row())
+            {
+                scale_t
+                    .slice_leading(self.vocab_start, self.vocab_start + self.vocab_len)
+                    .map_err(|e| {
+                        format!(
+                            "rank {} slice_leading readout scale [{}..{}): {e}",
+                            self.rank,
+                            self.vocab_start,
+                            self.vocab_start + self.vocab_len
+                        )
+                    })?
+            } else {
+                scale_t.clone()
+            };
+            r_fixed.push((&r_scale_port, bound_scale));
         } else {
             let empty =
                 Tensor::zeros(graph_charges, Element::f32(), &[0]).map_err(|e| e.to_string())?;
@@ -12635,6 +12797,32 @@ impl ShardedRank {
                         .map_err(|e| e.to_string())?;
                     let b_port = GraphDraft::port(&mut g, Element::f32(), &[&bound_extent])
                         .map_err(|e| e.to_string())?;
+                    let fusion_source = match (
+                        self.load_plan.draft_fusion_input_basis(),
+                        taps_attested.fusion_rht.as_ref(),
+                    ) {
+                        (Some(basis), Some(rht_entry)) => {
+                            let (seed, layer, role) = basis.dense_fwht_args();
+                            crate::operators::routed::graph::apply_rht_2d(
+                                &mut g,
+                                rht_entry,
+                                src_port.tensor(),
+                                &rows_dim,
+                                &width_dim,
+                                seed.into(),
+                                layer.into(),
+                                role,
+                            )
+                            .map_err(|e| format!("enqueue linear draft fusion rht: {e}"))?
+                        }
+                        (None, None) => src_port.tensor().clone(),
+                        _ => {
+                            return Err(
+                                "sharded linear draft fusion rht kernel disagrees with input basis"
+                                    .into(),
+                            );
+                        }
+                    };
                     let fusion_entry =
                         <NativeGraph as GraphDraft>::pick(&taps_attested.fusion, &rows_dim);
                     let dims = [
@@ -12650,7 +12838,7 @@ impl ShardedRank {
                         fusion_entry,
                         &dims,
                         magnitude_kernels::project_rows::WorkflowArgs {
-                            source: src_port.tensor().into(),
+                            source: (&fusion_source).into(),
                             weight: w_port.tensor().into(),
                             weight_scale: s_port.tensor().into(),
                             weight_bound: b_port.tensor().into(),
@@ -16341,7 +16529,14 @@ impl ShardedMeshExecutor {
                     std::time::Instant::now,
                     || catalog.device_status(&rank.device),
                 ) {
-                    let _ = ledgers.read_after(&rank.device, &sample, true);
+                    if let Some(error) = ledgers.try_read_after(&rank.device, &sample, true).device_error {
+                        tracing::warn!(
+                            rank = rank.rank,
+                            device = %rank.device.info().selector(),
+                            error = %error,
+                            "multi-GPU rank device memory observation failed before host backing; continuing with updated HostRam sample"
+                        );
+                    }
                 }
             }
         }
@@ -16602,14 +16797,69 @@ impl ShardedMeshExecutor {
     /// authority, installing a brief per-rank growth backoff so background
     /// bank polling does not immediately re-expand into the freed VRAM before
     /// the caller's retrying allocation completes.
-    fn reclaim_streamed_banks_for(&mut self, need_bytes: u64) -> u64 {
+    /// Returns `(total_reclaimed_bytes, any_banked_rank_at_floor)`.
+    fn reclaim_streamed_banks_for(&mut self, need_bytes: u64) -> (u64, bool) {
+        if !self.has_any_streamed_bank || self.quarantined || need_bytes == 0 {
+            return (0, false);
+        }
+        let mut total_reclaimed = 0u64;
+        let mut any_bank_at_floor = false;
+        for rank_idx in 0..self.ranks.len() {
+            if self.ranks.get(rank_idx).is_none_or(|r| r.bank.is_none()) {
+                continue;
+            }
+            let reclaimed = self.reclaim_streamed_bank_on_rank(rank_idx, need_bytes);
+            if reclaimed == 0 {
+                any_bank_at_floor = true;
+            }
+            total_reclaimed = total_reclaimed.saturating_add(reclaimed);
+        }
+        (total_reclaimed, any_bank_at_floor)
+    }
+
+    /// Synchronously reclaim evictable host-tier caches (`HostOverflow` first
+    /// via `CacheKind::Table`, then pinned `HostTier` via `BankReclaimer`)
+    /// across ranks when VRAM banks are already at floor or WDDM shared
+    /// non-local / Windows commit pressure blocks device allocations (#714).
+    /// Installs a per-rank growth backoff and returns freed OS pages so the
+    /// retrying allocation sees the recovered commit/WDDM headroom immediately.
+    fn reclaim_streamed_host_tiers_for(&mut self, need_bytes: u64) -> u64 {
         if !self.has_any_streamed_bank || self.quarantined || need_bytes == 0 {
             return 0;
         }
         let mut total_reclaimed = 0u64;
         for rank_idx in 0..self.ranks.len() {
-            total_reclaimed =
-                total_reclaimed.saturating_add(self.reclaim_streamed_bank_on_rank(rank_idx, need_bytes));
+            let Some(rank) = self.ranks.get(rank_idx) else {
+                continue;
+            };
+            let Some(bank) = &rank.bank else {
+                continue;
+            };
+            if !bank.has_planned_host_tier() {
+                continue;
+            }
+            let reclaimed = rank
+                .resident
+                .ledgers
+                .host()
+                .reclaim(need_bytes, crate::memory::ledger::ReliefBoundary::Idle);
+            if reclaimed > 0 {
+                let backoff_until = std::time::Instant::now() + std::time::Duration::from_secs(8);
+                if let Some(slot) = self.rank_growth_backoff.get_mut(rank_idx) {
+                    *slot = Some((backoff_until, 1));
+                }
+                tracing::info!(
+                    rank = rank_idx,
+                    need = need_bytes,
+                    reclaimed,
+                    host_slots = bank.host_slots(),
+                    "multi-GPU rank synchronously reclaimed streamed expert host tier for WDDM/commit relief"
+                );
+                total_reclaimed = total_reclaimed.saturating_add(reclaimed);
+            }
+        }
+        if total_reclaimed > 0 {
+            let _ = seismic::return_freed_pages();
         }
         total_reclaimed
     }
@@ -16677,15 +16927,35 @@ impl ShardedMeshExecutor {
             return 0;
         };
         let freed_idle = self.reclaim_idle_caches_in_scope(scope.rank, scope.keep_class);
-        let freed_bank = if self.has_any_streamed_bank {
+        let (freed_bank, any_bank_at_floor) = if self.has_any_streamed_bank {
             match scope.rank {
-                Some(r) => self.reclaim_streamed_bank_on_rank(r, need),
+                Some(r) => {
+                    let reclaimed = self.reclaim_streamed_bank_on_rank(r, need);
+                    (reclaimed, reclaimed == 0)
+                }
                 None => self.reclaim_streamed_banks_for(need),
             }
         } else {
-            0
+            (0, false)
         };
-        freed_idle.saturating_add(freed_bank)
+        let freed_vram = freed_idle.saturating_add(freed_bank);
+        if freed_vram > 0 {
+            // If a prior retry already reclaimed VRAM yet at least one banked
+            // rank is already at VRAM floor (e.g. asymmetric 8+12 GiB under
+            // WDDM shared-aperture / commit pressure, #868), also shed host-tier
+            // caches immediately rather than draining healthy peer VRAM banks
+            // to zero first.
+            if attempt >= 1 && any_bank_at_floor {
+                return freed_vram.saturating_add(self.reclaim_streamed_host_tiers_for(need));
+            }
+            return freed_vram;
+        }
+        // When VRAM caches and expert banks are already at floor (e.g. 18 slots
+        // on 2x RTX 3060 under WDDM shared/commit pressure, #714), synchronously
+        // shed host-tier caches (`HostOverflow` + pinned `HostTier`) across
+        // ranks so WDDM non-local / Windows commit headroom recovers instead of
+        // permanently returning 503.
+        self.reclaim_streamed_host_tiers_for(need)
     }
 
     /// Execute `op` with progressive synchronous VRAM reclaim on recoverable
@@ -16750,7 +17020,10 @@ impl ShardedMeshExecutor {
         }
         let mut returned = self.reclaim_idle_caches_in_scope(None, None);
         if self.has_any_streamed_bank {
-            returned = returned.saturating_add(self.reclaim_streamed_banks_for(256 << 20));
+            returned = returned.saturating_add(self.reclaim_streamed_banks_for(256 << 20).0);
+            if returned == 0 {
+                returned = returned.saturating_add(self.reclaim_streamed_host_tiers_for(256 << 20));
+            }
             let _ = self.poll_streamed_banks_inner(&|| crate::CompletionWake::new(|| {}), false);
         }
         returned
@@ -16772,10 +17045,21 @@ impl ShardedMeshExecutor {
     }
 
     /// Cached discovery catalog for live per-rank device status reads without
-    /// re-enumerating hardware on every poll.
+    /// re-enumerating hardware on every poll, preserving the opened devices'
+    /// configured [`seismic::MemoryLimits`] so per-GPU VRAM caps remain enforced
+    /// across `settle_streamed_banks` and `poll_streamed_banks`.
     fn cached_catalog(&self) -> Option<&Arc<seismic::Devices>> {
         self.devices_catalog
-            .get_or_init(|| seismic::Devices::discover(&[]).ok().map(Arc::new))
+            .get_or_init(|| {
+                let limits = self
+                    .ranks
+                    .first()
+                    .map(|r| (**r.device.memory_limits()).clone())
+                    .unwrap_or_default();
+                seismic::Devices::discover_with_limits(&[], limits)
+                    .ok()
+                    .map(Arc::new)
+            })
             .as_ref()
     }
 
@@ -29694,7 +29978,9 @@ mod tests {
             OW: Element::f32(),
             A: Element::f32(),
         });
-        let statics = seismic::NativeSpecialization::new().with_static("WS", 0);
+        let statics = seismic::NativeSpecialization::new()
+            .with_static("WS", 0)
+            .with_static("RHT", 0);
         let spec = entry
             .default_specialization(&device, &statics)
             .expect("default_specialization")
@@ -29719,6 +30005,8 @@ mod tests {
                 .map_err(|e| e.to_string())?;
             let scale_p = GraphDraft::port(&mut g, Element::f32(), &[&scale_dim])
                 .map_err(|e| e.to_string())?;
+            let rht_p = GraphDraft::port(&mut g, Element::i32(), &[&Dim::from(0u64), &Dim::from(0u64)])
+                .map_err(|e| e.to_string())?;
             let dims = [
                 ("M", rows_dim),
                 ("O", Dim::from(1u64)),
@@ -29727,6 +30015,7 @@ mod tests {
                 ("PT", Dim::from(1u64)),
                 ("NM", Dim::from(hidden)),
                 ("WS", scale_dim),
+                ("RHT", Dim::from(0u64)),
             ];
             let logits = GraphDraft::enqueue(
                 &mut g,
@@ -29740,13 +30029,14 @@ mod tests {
                     weight_scale: scale_p.tensor().into(),
                     epsilon: seismic::Argument::from(1e-5f32),
                     softcap: seismic::Argument::from(0.0f32),
+                    rht: rht_p.tensor().into(),
                 },
             )
             .map_err(|e| e.to_string())?
             .value;
             g.export(&logits).map_err(|e| e.to_string())?;
             let plan = g.seal().map_err(|e| e.to_string())?;
-            Ok((plan, hidden_p, norm_p, weight_p, out_rows_p, scale_p, logits))
+            Ok((plan, hidden_p, norm_p, weight_p, out_rows_p, scale_p, rht_p, logits))
         };
 
         let mut full_weight = Tensor::zeros(&charges, Element::f32(), &[full_vocab, hidden]).unwrap();
@@ -29773,9 +30063,10 @@ mod tests {
         let mut out_rows_t = Tensor::zeros(&charges, Element::i32(), &[1]).unwrap();
         out_rows_t.write_from_host(&0i32.to_le_bytes()).unwrap();
         let empty_scale = Tensor::zeros(&charges, Element::f32(), &[0]).unwrap();
+        let empty_rht = Tensor::from_host(&charges, Element::i32(), &[0, 0], &[]).unwrap();
 
         let run_readout = |v_rows: u64, weight_view: &Tensor| -> Vec<f32> {
-            let (plan, hidden_p, norm_p, weight_p, out_rows_p, scale_p, logits_ref) =
+            let (plan, hidden_p, norm_p, weight_p, out_rows_p, scale_p, rht_p, logits_ref) =
                 build_readout_graph(v_rows).expect("seal readout graph");
             let bound = plan
                 .bind_static(
@@ -29785,6 +30076,7 @@ mod tests {
                         (&norm_p, &norm_t),
                         (&out_rows_p, &out_rows_t),
                         (&scale_p, &empty_scale),
+                        (&rht_p, &empty_rht),
                     ],
                 )
                 .expect("bind static readout");
@@ -30014,6 +30306,7 @@ mod tests {
             let form = SplitForm {
                 activation: Element::bf16(),
                 fused,
+                shared_normalized: false,
                 join_width: 0,
                 pre_width: 0,
             };
@@ -31190,6 +31483,7 @@ mod tests {
                     SharedExpertGate::None
                 },
                 output_norm: None,
+                input_basis: None,
             });
         }
         def.validate().expect("test routed MoE definition valid");
@@ -32853,7 +33147,8 @@ mod tests {
                         let all_scales = scales
                             .get(&wp.role.kind)
                             .unwrap_or_else(|| panic!("missing test scales for {:?}", wp.role.kind));
-                        let scale_extent = scale_plan.fixed();
+                        let scale_shape: Vec<u64> = scale_plan.iter().map(Dim::fixed).collect();
+                        let scale_extent = scale_shape[0];
                         let slice_vals = match (wp.role.kind, owned_range) {
                             (WeightKind::ExpertGate | WeightKind::ExpertUp, Some((start, end))) => {
                                 assert_eq!(
@@ -32876,7 +33171,7 @@ mod tests {
                         let scale_t = encode_tensor(
                             &charges,
                             Element::f32(),
-                            &[scale_extent],
+                            &scale_shape,
                             slice_vals,
                         );
                         fixed_owned.push((np.clone(), scale_t));
@@ -33189,6 +33484,9 @@ mod tests {
         let mut definition =
             test_routed_moe_definition(experts, selected, hidden, inter, Some(true));
         definition.decoder.context_limit = 256;
+        if rank0_fronts_target {
+            definition = crate::planning::fixtures::with_mtp_head(definition);
+        }
         let vocab = definition.decoder.vocabulary;
         let (directory, base_def, base_package) = fixture_valued(
             test_name,
@@ -33502,7 +33800,8 @@ mod tests {
         for (rank, device) in devices.iter().enumerate() {
             let sharded_def = shard_model_definition(&definition, &shard_plan, rank)
                 .expect("shard_model_definition");
-            let rank_method = if rank == 0 && rank0_fronts_target {
+            let rank_has_head = rank == 0 && rank0_fronts_target;
+            let rank_method = if rank_has_head {
                 PlannedMethod::Mtp {
                     greedy_proposals: 2,
                     sampled_proposals: 2,
@@ -33511,12 +33810,16 @@ mod tests {
             } else {
                 PlannedMethod::Plain
             };
+            let mut rank_prep_def = (*definition).clone();
+            if !rank_has_head {
+                rank_prep_def.head = None;
+            }
             let base_draft = ExecutionPlanner::prepare(
                 &selected_dev,
                 &pkg_manifest,
-                &definition,
+                &rank_prep_def,
                 ComponentSelection {
-                    head: false,
+                    head: rank_has_head,
                     vision: false,
                 },
                 ExecutionPath::Native,
@@ -33525,12 +33828,6 @@ mod tests {
                 default_sharded_limits_for_method(max_rows, rank_method),
             )
             .expect("prepare base draft");
-            if rank == 0 && rank0_fronts_target {
-                assert!(
-                    base_draft.load().fronts_target(),
-                    "MTP rank 0 streamed load plan must set fronts_target() so StepInputs.guesses is emitted"
-                );
-            }
             let whole = base_draft
                 .load()
                 .clone()
@@ -33556,7 +33853,13 @@ mod tests {
             let sharded_load = banked_load
                 .sliced_for_rank(&shard_plan, rank, &resolve_encoding)
                 .expect("sliced_for_rank");
-            staged.push((rank, device.clone(), base_draft, sharded_def, sharded_load));
+            if rank_has_head {
+                assert!(
+                    sharded_load.fronts_target(),
+                    "MTP rank 0 streamed load plan must set fronts_target() so StepInputs.guesses is emitted"
+                );
+            }
+            staged.push((rank, device.clone(), base_draft, sharded_def, sharded_load, rank_method));
         }
 
         let output_role = WeightRole {
@@ -33565,7 +33868,7 @@ mod tests {
         };
         let output_plans: Vec<&crate::WeightPlan> = staged
             .iter()
-            .map(|(_, _, _, _, load)| {
+            .map(|(_, _, _, _, load, _)| {
                 load.weights()
                     .find(|w| w.role == output_role)
                     .expect("output weight plan")
@@ -33582,18 +33885,32 @@ mod tests {
         let numerical_profile = crate::ResolvedNumericalProfile::standard();
         let ledgers_scope = crate::memory::ledger::Ledgers::new();
         let mut rank_inits = Vec::with_capacity(2);
-        for ((rank, device, base_draft, sharded_def, sharded_load), readout_vocab) in
+        for ((rank, device, base_draft, sharded_def, sharded_load, rank_method), readout_vocab) in
             staged.into_iter().zip(readout_vocabs)
         {
-            let state_plan =
-                plan_sharded_state(&sharded_def, &sharded_load, KvCodec::Dense, max_rows, 1u64 << 30)
-                    .expect("plan_sharded_state");
+            let state_plan = plan_sharded_state_with_method(
+                &sharded_def,
+                &sharded_load,
+                rank_method,
+                KvCodec::Dense,
+                max_rows,
+                1u64 << 30,
+            )
+            .expect("plan_sharded_state");
+            let load_for_draft = if rank == 0 && rank0_fronts_target {
+                sharded_load.clone().with_target_readout_vocabulary(readout_vocab.vocab_len)
+            } else {
+                sharded_load.clone()
+            };
             let draft = base_draft
-                .with_sharded_load(&sharded_def, sharded_load.clone())
+                .with_sharded_load(&sharded_def, load_for_draft)
                 .expect("with_sharded_load");
             let charges = Charges::tally(&device);
-            let prepare_def =
-                definition_for_readout_prepare(&sharded_def, readout_vocab).expect("prepare_def");
+            let prepare_def = if rank == 0 && rank0_fronts_target {
+                sharded_def.clone()
+            } else {
+                definition_for_readout_prepare(&sharded_def, readout_vocab).expect("prepare_def")
+            };
             let attested = AttestedPrograms::prepare_draft(
                 &draft,
                 &charges,
@@ -37869,6 +38186,7 @@ mod tests {
                 block_size: 2,
                 mask: DraftMask::Token(TokenId(0)),
                 layout: BlockLayout::MaskSlots,
+                input_basis: None,
             });
             definition.validate().expect("definition with DFlash validates");
         };
@@ -38477,5 +38795,290 @@ mod tests {
         attach_dflash(&mut sinkhorn, sinkhorn_taps);
         let sinkhorn_manifest = fixture_manifest(&sinkhorn);
         run_case("sinkhorn-dflash-taps", sinkhorn, sinkhorn_manifest, false);
+    }
+
+    #[test]
+    fn sharded_executor_preserves_memory_limits_in_cached_catalog() {
+        use crate::fixtures::{tiny_definition, tiny_manifest};
+        use crate::memory::ledger::{CommittedKind, DeviceLedgers, Ledgers, LoadShape};
+        use crate::memory::ClaimDemand;
+        use crate::{
+            AttestedPrograms, ComponentSelection, DeviceReader, ExecutionPath, ExecutionPlanner,
+            LoadPools, MachineReading, NumericalProfile, PlannedMethod, ResidencyStore,
+            ResourceDomainId, ResourcePlanner, TuningContext, TuningSettings, UnpreparedUnits,
+            UnreportedTuning,
+        };
+        use magnitude_cost_model::{
+            solve_placement, DeviceCapability, InterconnectKind, LinkCurve, ModelGeometry,
+            PlacementInput, WorkloadPrior,
+        };
+        use magnitude_state::KvCodec;
+
+        const GIB: u64 = 1 << 30;
+        let mut limits = seismic::MemoryLimits::default();
+        limits.vram = seismic::StoreMemoryLimit {
+            max_bytes: Some(12 * GIB),
+            reserve_bytes: None,
+        };
+        limits.host = seismic::StoreMemoryLimit {
+            max_bytes: Some(32 * GIB),
+            reserve_bytes: None,
+        };
+        let catalog = Rc::new(
+            seismic::Devices::discover_with_limits(&[], limits.clone())
+                .expect("discover with limits"),
+        );
+        let dev0 = catalog.open_backend(seismic::BackendName::Cpu).expect("cpu 0");
+        let dev1 = catalog.open_backend(seismic::BackendName::Cpu).expect("cpu 1");
+        assert_eq!(**dev0.memory_limits(), limits);
+
+        let def = tiny_definition();
+        let manifest = tiny_manifest(&def);
+        let gguf_path = std::env::temp_dir().join(format!(
+            "magnitude-sharded-cached-catalog-limits-{}.gguf",
+            std::process::id()
+        ));
+        {
+            let mut header = Vec::new();
+            header.extend_from_slice(b"GGUF");
+            header.extend_from_slice(&3u32.to_le_bytes());
+            header.extend_from_slice(&(manifest.target.tensors.len() as u64).to_le_bytes());
+            header.extend_from_slice(&0u64.to_le_bytes());
+            let mut payload_len = 0usize;
+            for tensor in &manifest.target.tensors {
+                payload_len = payload_len.div_ceil(32) * 32;
+                header.extend_from_slice(&(tensor.name.len() as u64).to_le_bytes());
+                header.extend_from_slice(tensor.name.as_bytes());
+                header.extend_from_slice(&(tensor.shape.len() as u32).to_le_bytes());
+                for extent in tensor.shape.iter().rev() {
+                    header.extend_from_slice(&extent.to_le_bytes());
+                }
+                header.extend_from_slice(&(tensor.encoding as u32).to_le_bytes());
+                header.extend_from_slice(&(payload_len as u64).to_le_bytes());
+                payload_len += usize::try_from(tensor.nbytes).unwrap();
+            }
+            header.resize(header.len().div_ceil(32) * 32 + payload_len, 0);
+            std::fs::write(&gguf_path, header).unwrap();
+        }
+        let package = Arc::new(
+            magnitude_artifacts::Package::open_without_projector(&gguf_path).expect("open gguf"),
+        );
+        let mut def = def;
+        def.artifact_identity = package.manifest().identity;
+        let manifest = package.manifest().clone();
+
+        let cap = DeviceCapability::measured(100e9, 10e12, 8 * GIB, 10e-6);
+        let link = LinkCurve::single_regime(InterconnectKind::HostStaged, 1e-6, 100e9, 0.0);
+        let geom = ModelGeometry::dense(
+            def.decoder.hidden,
+            128,
+            1,
+            2,
+            def.decoder.blocks.len() as u64,
+            def.decoder.vocabulary,
+            2.0,
+            1,
+        );
+        let mut placement = solve_placement(&PlacementInput::two_device(
+            [cap.clone(), cap],
+            link,
+            geom,
+            16 << 20,
+            WorkloadPrior::default(),
+        ))
+        .expect("placement");
+        placement.active_devices = vec![0, 1];
+        placement.decode_active_devices = vec![0, 1];
+        placement.prefill_active_devices = vec![0, 1];
+        placement.full_model_overlap_funded = false;
+
+        let mut shard_plan =
+            crate::mesh::MeshShardPlan::from_definition_with_k_align(&def, &placement, 1, 1, 1)
+                .expect("shard_plan");
+        let max_rows = 32u64;
+        let limits_res = crate::mesh::default_sharded_limits_for_method(max_rows, PlannedMethod::Plain);
+        let numerical_profile = NumericalProfile::standard().resolve().unwrap();
+        let selected = crate::platform::select_device(
+            &catalog,
+            ExecutionPath::Native,
+            crate::platform::DeviceRequest::Backend(seismic::BackendName::Cpu),
+            &crate::platform::ReleaseRate::of_machine(None),
+        )
+        .expect("select cpu");
+        let base_draft = ExecutionPlanner::prepare(
+            &selected,
+            &manifest,
+            &def,
+            ComponentSelection { head: false, vision: false },
+            ExecutionPath::Native,
+            PlannedMethod::Plain,
+            KvCodec::Dense,
+            limits_res,
+        )
+        .expect("prepare");
+        let target_artifact = package.target();
+        let resolve_encoding = |w: &crate::WeightPlan| -> Result<
+            (magnitude_artifacts::gguf::Encoding, Option<seismic::Grid>),
+            crate::PlanError,
+        > {
+            let info = target_artifact
+                .tensor(&w.descriptor.name)
+                .map_err(|e| crate::PlanError::ResourcePlanning(e.to_string()))?;
+            Ok((info.encoding, None))
+        };
+        let mut sharded_loads = Vec::new();
+        for rank in 0..2 {
+            sharded_loads.push(
+                base_draft
+                    .load()
+                    .sliced_for_rank(&shard_plan, rank, &resolve_encoding)
+                    .expect("slice"),
+            );
+        }
+        let output_role = magnitude_family_contracts::WeightRole {
+            scope: magnitude_family_contracts::WeightScope::Target,
+            kind: magnitude_family_contracts::WeightKind::Output,
+        };
+        let output_refs: Vec<&crate::WeightPlan> = sharded_loads
+            .iter()
+            .map(|l| l.weights().find(|w| w.role == output_role).unwrap())
+            .collect();
+        let (_, readout_vocabs) = crate::resolve_readout_vocab(&mut shard_plan, &output_refs, |r, s, e| {
+            output_refs[r].resident.can_slice_leading(&output_refs[r].shape, s, e)
+        })
+        .expect("readout_vocab");
+
+        let ledgers_scope = Ledgers::new();
+        let devices = vec![dev0.clone(), dev1.clone()];
+        let device_group = crate::mesh::DeviceGroup::from_devices(devices.clone()).expect("group");
+        let mut rank_inits = Vec::new();
+        for (rank, ((device, sharded_load), readout_vocab)) in devices
+            .into_iter()
+            .zip(sharded_loads)
+            .zip(readout_vocabs)
+            .enumerate()
+        {
+            let sharded_def =
+                crate::mesh::shard_model_definition(&def, &shard_plan, rank).expect("shard_def");
+            let state_plan = crate::mesh::plan_sharded_state_with_method(
+                &sharded_def,
+                &sharded_load,
+                PlannedMethod::Plain,
+                KvCodec::Dense,
+                max_rows,
+                16 << 20,
+            )
+            .expect("state_plan");
+            let load_for_prepare = sharded_load
+                .clone()
+                .with_target_readout_vocabulary(readout_vocab.vocab_len);
+            let draft = base_draft
+                .clone()
+                .with_sharded_load(&sharded_def, load_for_prepare)
+                .expect("with_sharded_load");
+            let charges = seismic::Charges::tally(&device);
+            let attested = AttestedPrograms::prepare_draft(
+                &draft,
+                &charges,
+                TuningContext {
+                    definition: &sharded_def,
+                    weights: package.as_ref(),
+                    observer: &UnreportedTuning,
+                    cache: None,
+                    numerical_profile: &numerical_profile,
+                    settings: TuningSettings::STANDARD,
+                },
+                UnpreparedUnits::ServeDefaults,
+            )
+            .expect("prepare_draft");
+            let resources = ResourcePlanner::plan_sharded(state_plan.clone()).expect("plan_sharded");
+            let execution_plan = draft.admit(resources).expect("admit");
+            let attested_rc = Rc::new(attested);
+            let reader = DeviceReader::open(
+                Rc::new(MachineReading::new(Rc::clone(&catalog))),
+                crate::platform::ReleaseRate::of_machine(None),
+                Rc::new(device.clone()),
+            )
+            .expect("DeviceReader");
+            let (ledgers, reading) = reader.read_opened(DeviceLedgers::open_in_rank(
+                &ledgers_scope,
+                &device,
+                Arc::new(LoadShape::of(&execution_plan)),
+                rank as u32,
+            ));
+            let _owner = ledgers.changes().own();
+            let pools =
+                LoadPools::open_at(&device, &ledgers, Some(&reading), &execution_plan).expect("pools");
+            let domain_id = ResourceDomainId::new(format!("cached-catalog-rank-{rank}")).unwrap();
+            let host_tables = ledgers
+                .changes()
+                .back(|claiming| {
+                    ledgers.claim_at(
+                        &claiming,
+                        &reading,
+                        &device,
+                        CommittedKind::Component,
+                        ClaimDemand::default(),
+                    )
+                })
+                .expect("host_tables");
+            let weight_demand = execution_plan.load().weight_demands().unwrap()[0];
+            let mut weights = ledgers
+                .changes()
+                .back(|claiming| {
+                    ledgers.claim_at(
+                        &claiming,
+                        &reading,
+                        &device,
+                        CommittedKind::Component,
+                        weight_demand,
+                    )
+                })
+                .expect("claim weights");
+            let mut store = ResidencyStore::for_target_without_bank(
+                Rc::new(device.clone()),
+                Rc::clone(&attested_rc),
+                execution_plan,
+                domain_id,
+                &ledgers,
+                pools,
+            )
+            .expect("ResidencyStore");
+            let resident = weights
+                .allocate(&device, |weight_charges| {
+                    store.load_target_without_bank_for_owned_experts(
+                        weight_charges,
+                        &sharded_def,
+                        package.as_ref(),
+                        &host_tables,
+                        Box::new(|_, _| {}),
+                        None,
+                    )
+                })
+                .expect("load_target");
+            rank_inits.push(ShardedRankInit {
+                rank,
+                device,
+                definition: sharded_def,
+                load_plan: sharded_load,
+                resident,
+                attested: attested_rc,
+                state_plan,
+                readout_vocab,
+                vision: None,
+                drafter: None,
+            });
+        }
+        let exec = ShardedMeshExecutor::load(device_group, shard_plan, rank_inits, max_rows as usize)
+            .expect("ShardedMeshExecutor::load");
+        let cached = exec
+            .cached_catalog()
+            .expect("cached_catalog must initialize");
+        let _ = std::fs::remove_file(&gguf_path);
+        assert_eq!(
+            **cached.memory_limits(),
+            limits,
+            "ShardedMeshExecutor::cached_catalog() must preserve opened device MemoryLimits"
+        );
     }
 }

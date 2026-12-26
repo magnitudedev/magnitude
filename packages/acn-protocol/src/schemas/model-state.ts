@@ -1232,6 +1232,9 @@ export type DrafterCandidateCategory = typeof DrafterCandidateCategorySchema.Typ
 export const DrafterLineageSchema = Schema.Literal("Exact", "Lineage", "Fingerprint", "None")
 export type DrafterLineage = typeof DrafterLineageSchema.Type
 
+export const DrafterWithheldReasonSchema = Schema.Literal("DoesNotFit")
+export type DrafterWithheldReason = typeof DrafterWithheldReasonSchema.Type
+
 export const DrafterCandidateSchema = Schema.Struct({
   category: DrafterCandidateCategorySchema,
   reference: DrafterReferenceSchema,
@@ -1243,6 +1246,7 @@ export const DrafterCandidateSchema = Schema.Struct({
   automatic: Schema.Boolean,
   onThisComputer: Schema.Boolean,
   method: Schema.optionalWith(SpeculativeMethodSchema, { as: "Option", exact: true }),
+  withheldReason: Schema.optional(DrafterWithheldReasonSchema),
 })
 export type DrafterCandidate = typeof DrafterCandidateSchema.Type
 
@@ -1321,9 +1325,6 @@ export type AttachedDrafter = typeof AttachedDrafterSchema.Type
 /** Which part of a model a targeted download fetches. */
 export const LocalModelPartSchema = Schema.Literal("Projector", "Drafter", "Update")
 export type LocalModelPart = typeof LocalModelPartSchema.Type
-
-export const DrafterWithheldReasonSchema = Schema.Literal("DoesNotFit")
-export type DrafterWithheldReason = typeof DrafterWithheldReasonSchema.Type
 
 /**
  * The single unified local model entity across Explore recommendations, added Hugging Face models,
@@ -1579,12 +1580,22 @@ export const CandidateInspectionUpdateSchema = Schema.Union(
 )
 export type CandidateInspectionUpdate = typeof CandidateInspectionUpdateSchema.Type
 
+/** A drafter bundled with a candidate target so context-rung previews account for its memory. */
+export const CandidateDrafterSchema = Schema.Struct({
+  reference: DrafterReferenceSchema,
+  method: SpeculativeMethodSchema,
+})
+export type CandidateDrafter = typeof CandidateDrafterSchema.Type
+
 /** What a drafter list is for: an existing model, or a candidate's chosen files. */
 export const DrafterTargetSchema = Schema.Union(
   Schema.TaggedStruct("Model", { modelId: ModelIdSchema }),
   Schema.TaggedStruct("Candidate", {
     source: CandidateSourceSchema,
     files: Schema.NonEmptyArray(NonEmptyString),
+    projector: Schema.optional(CandidateFileSchema),
+    drafter: Schema.optional(CandidateDrafterSchema),
+    context: Schema.optional(ContextChoiceSchema),
   }),
 )
 export type DrafterTarget = typeof DrafterTargetSchema.Type

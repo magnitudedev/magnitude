@@ -49,6 +49,16 @@ describe("unsupported reasons in the UI", () => {
       version: "Q8_0",
       verdict: { _tag: "DoesNotFit", deficitBytes: 6 * 1024 ** 3 + 1, tightFitContextTokens: Option.none() },
     }))).toBe("Q8_0 needs 6.5 GB more memory than this computer can provide.")
+    expect(modelVersionNotRunnableMessage(new ModelVersionNotRunnable({
+      reference: "owner/model-GGUF:Q4_K_M",
+      version: "Q4_K_M",
+      verdict: { _tag: "DoesNotFit", deficitBytes: 2 * 1024 ** 3, tightFitContextTokens: Option.some(16_384) },
+    }))).toBe("Q4_K_M needs 2.2 GB more memory than this computer can provide. Fits at 16K context.")
+    expect(modelVersionNotRunnableMessage(new ModelVersionNotRunnable({
+      reference: "owner/model-GGUF:Q4_K_M",
+      version: "Q4_K_M",
+      verdict: { _tag: "DoesNotFit", deficitBytes: 2 * 1024 ** 3, tightFitContextTokens: Option.some(131_000) },
+    }))).toBe("Q4_K_M needs 2.2 GB more memory than this computer can provide. Fits at 131K context.")
   })
 
   it("explains a refused drafter in the client's words, never the engine's detail", () => {
@@ -266,6 +276,17 @@ describe("drafter presentation", () => {
     expect(customModelDrafterOffer(makeFoundModel({
       drafterChoice: { _tag: "None" },
       recommendedDrafter: Option.some(candidate({})),
+    }))).toEqual(Option.none())
+  })
+
+  it("blocks and warns when a bound drafter is withheld for DoesNotFit", () => {
+    const unfitting = candidate({ automatic: false, withheldReason: "DoesNotFit" })
+    expect(drafterCandidateSelectable(unfitting)).toBe(false)
+    expect(drafterCandidateWarning(unfitting)).toEqual(
+      Option.some("Doesn’t fit at current context — needs smaller context or more memory"),
+    )
+    expect(customModelDrafterOffer(makeFoundModel({
+      recommendedDrafter: Option.some(unfitting),
     }))).toEqual(Option.none())
   })
 })

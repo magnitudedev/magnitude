@@ -14,9 +14,62 @@
 // operand-recipe rows, which that projection's form launch would otherwise
 // form.
 
-use lib::core::activation;
+use lib::core::{activation, functions, rht};
 use lib::projection::projection;
 use lib::routed::routed;
+
+#[inline(always)]
+fn routed_output_rht<L: Isa, E: Elements>(
+    _l: L,
+    cx: &Context<'_, E>,
+    group: [u64; 3],
+    _shared: &mut [u8],
+) {
+    let (m, k, f, s) = (
+        cx.dim_m() as usize,
+        cx.dim_k() as usize,
+        cx.dim_f() as usize,
+        cx.dim_s() as usize,
+    );
+    let idx = group[0] as usize;
+    if idx < m * k {
+        if cx.dim_rht() != 0 {
+            let (row, slot) = (idx / k, idx % k);
+            let blocks = seismic::cpu::quant::blocks(f);
+            // SAFETY: each work item owns its choice row of `rht_edw_rows` / `rht_edw_q8`.
+            let dst = unsafe { cx.scratch_rht_edw_rows().slice_mut::<f32>(4 * idx * f, f) };
+            projection::stage::<E::A>(cx.arg_expert_product().row([row, slot, 0]), dst);
+            rht::transform_row_mode_published::<E::A>(dst, cx.dim_rht() as u32);
+            if cx.param_int8() == 1 {
+                let q8 = unsafe {
+                    cx.scratch_rht_edw_q8().slice_mut::<seismic::cpu::quant::Q8Block>(
+                        idx * blocks * core::mem::size_of::<seismic::cpu::quant::Q8Block>(),
+                        blocks,
+                    )
+                };
+                seismic::cpu::quant::quantize(dst, q8);
+            }
+            seismic::cpu::quant::nvfp4::apply_recipe(cx.arg_expert_down().operand_recipe(), dst);
+        }
+    } else if cx.dim_srht() != 0 {
+        let row = idx - m * k;
+        let blocks = seismic::cpu::quant::blocks(s);
+        // SAFETY: each work item owns its row of `rht_sdw_rows` / `rht_sdw_q8`.
+        let dst = unsafe { cx.scratch_rht_sdw_rows().slice_mut::<f32>(4 * row * s, s) };
+        projection::stage::<E::A>(cx.arg_shared_product().row([row, 0]), dst);
+        rht::transform_row_mode_published::<E::A>(dst, cx.dim_srht() as u32);
+        if cx.param_int8() == 1 {
+            let q8 = unsafe {
+                cx.scratch_rht_sdw_q8().slice_mut::<seismic::cpu::quant::Q8Block>(
+                    row * blocks * core::mem::size_of::<seismic::cpu::quant::Q8Block>(),
+                    blocks,
+                )
+            };
+            seismic::cpu::quant::quantize(dst, q8);
+        }
+        seismic::cpu::quant::nvfp4::apply_recipe(cx.arg_shared_down().operand_recipe(), dst);
+    }
+}
 
 #[inline(always)]
 fn routed_output_rows<L: Isa, E: Elements>(
@@ -33,29 +86,51 @@ fn routed_output_rows<L: Isa, E: Elements>(
     let (f, s) = (cx.dim_f() as usize, cx.dim_s() as usize);
     let row = group[1] as usize;
     let columns = projection::item_rows(group[0], cx.param_rows(), h);
-    // SAFETY: the form launch (or the products' producer) wrote every row before this launch.
-    let (expert, shared) = unsafe {
-        (
-            cx.scratch_edw_rows().slice::<f32>(0, m * k * f),
-            cx.scratch_sdw_rows().slice::<f32>(0, m * s),
-        )
+    // SAFETY: the form launch (or `routed_output_rht` / the products' producer) wrote every row before this launch.
+    let expert = if cx.dim_rht() != 0 {
+        unsafe { cx.scratch_rht_edw_rows().slice::<f32>(0, m * k * f) }
+    } else {
+        unsafe { cx.scratch_edw_rows().slice::<f32>(0, m * k * f) }
+    };
+    let shared = if cx.dim_srht() != 0 {
+        unsafe { cx.scratch_rht_sdw_rows().slice::<f32>(0, m * s) }
+    } else {
+        unsafe { cx.scratch_sdw_rows().slice::<f32>(0, m * s) }
     };
     let (expert_blocks, shared_blocks) = (
         seismic::cpu::quant::blocks(f),
         seismic::cpu::quant::blocks(s),
     );
-    let expert_q8 = (cx.param_int8() == 1).then(|| unsafe {
-        cx.scratch_edw_quantized()
-            .slice::<seismic::cpu::quant::Q8Block>(0, m * k * expert_blocks)
+    let expert_q8 = (cx.param_int8() == 1).then(|| {
+        if cx.dim_rht() != 0 {
+            unsafe {
+                cx.scratch_rht_edw_q8()
+                    .slice::<seismic::cpu::quant::Q8Block>(0, m * k * expert_blocks)
+            }
+        } else {
+            unsafe {
+                cx.scratch_edw_quantized()
+                    .slice::<seismic::cpu::quant::Q8Block>(0, m * k * expert_blocks)
+            }
+        }
     });
-    let shared_q8 = (cx.param_int8() == 1).then(|| unsafe {
-        cx.scratch_sdw_quantized()
-            .slice::<seismic::cpu::quant::Q8Block>(0, m * shared_blocks)
+    let shared_q8 = (cx.param_int8() == 1).then(|| {
+        if cx.dim_srht() != 0 {
+            unsafe {
+                cx.scratch_rht_sdw_q8()
+                    .slice::<seismic::cpu::quant::Q8Block>(0, m * shared_blocks)
+            }
+        } else {
+            unsafe {
+                cx.scratch_sdw_quantized()
+                    .slice::<seismic::cpu::quant::Q8Block>(0, m * shared_blocks)
+            }
+        }
     });
-    let (routes, scores, down) = (cx.arg_routes(), cx.arg_scores(), cx.arg_expert_down());
+    let (routes, scores, down, down_scale) =
+        (cx.arg_routes(), cx.arg_scores(), cx.arg_expert_down(), cx.arg_down_scale());
     let tier = cx.arg_tier_down();
     let sources = cx.arg_sources();
-    let record = |slot: usize| routed::decode_source(cx.dim_xs(), || sources.get([0, row, slot]), routes.get([row, slot]));
     let mut selected = [0.0f32; projection::MAX_ROWS];
     let mut projected = [0.0f32; projection::MAX_ROWS];
     let (selected, projected) = (
@@ -64,13 +139,16 @@ fn routed_output_rows<L: Isa, E: Elements>(
     );
     for slot in 0..k {
         let choice = row * k + slot;
+        let expert_id = routes.get([row, slot]);
         // A choice its slot map names no record for reads none: a zero
         // projection.
-        match record(slot) {
+        match routed::decode_source(cx.dim_xs(), || sources.get([0, row, slot]), expert_id) {
             Some(place) => {
                 let down = place.of(&down, &tier);
                 let q8 = expert_q8.map(|q8| &q8[choice * expert_blocks..(choice + 1) * expert_blocks]);
                 projection::project_arithmetic(&down, columns.start, &expert[choice * f..(choice + 1) * f], q8, projected);
+                routed::expert_scale(cx.dim_ds(), cx.dim_dr(), |e, r| down_scale.get([e, r]), expert_id)
+                    .apply(columns.start, projected);
             }
             None => projected.fill(0.0),
         }
@@ -87,6 +165,9 @@ fn routed_output_rows<L: Isa, E: Elements>(
         q8,
         projected,
     );
+    let shared_down_scale = cx.arg_shared_down_scale();
+    functions::dense_scale(cx.dim_sds(), |idx| shared_down_scale.get([idx]))
+        .apply(columns.start, projected);
     let coefficient = cx.arg_coefficient().get([row]);
     let (h, streams, injected) = (cx.dim_h() as usize, cx.dim_sn() as usize, cx.dim_in() != 0);
     for stream in 0..streams {

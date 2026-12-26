@@ -143,14 +143,39 @@ pub(crate) fn admit_transforms(
                     descriptor.name
                 ));
             }
+            ImportTransform::ScaleByRow { tensor }
+                if descriptor
+                    .transforms
+                    .iter()
+                    .filter(|other| {
+                        matches!(
+                            other,
+                            ImportTransform::Flatten
+                                | ImportTransform::ScaleByRow { .. }
+                                | ImportTransform::ScaleBlocks { .. }
+                                | ImportTransform::PermuteRows { .. }
+                        )
+                    })
+                    .count()
+                    > 1 =>
+            {
+                return Err(format!(
+                    "{:?}: companion row scale tensor {tensor:?} cannot combine with Flatten, \
+                     ScaleBlocks, PermuteRows, or another ScaleByRow",
+                    descriptor.name
+                ));
+            }
             // A second-level scale multiplies each stored matrix of a stack;
             // merged, a stack of several has no matrices left to scale.
             ImportTransform::MergeLeadingAxes
                 if stored.iter().rev().skip(2).product::<u64>() > 1
-                    && descriptor
-                        .transforms
-                        .iter()
-                        .any(|other| matches!(other, ImportTransform::ScaleByTensor { .. })) =>
+                    && descriptor.transforms.iter().any(|other| {
+                        matches!(
+                            other,
+                            ImportTransform::ScaleByTensor { .. }
+                                | ImportTransform::ScaleByRow { .. }
+                        )
+                    }) =>
             {
                 return Err(format!(
                     "{:?}: a stack of matrices scaled one by one cannot merge into one matrix",
@@ -407,7 +432,7 @@ pub(crate) fn apply(
                 }
             }
             // Resident beside the weight, not applied to its bytes.
-            ImportTransform::ScaleByTensor { .. } => {}
+            ImportTransform::ScaleByTensor { .. } | ImportTransform::ScaleByRow { .. } => {}
             ImportTransform::Progressive { .. } => {
                 return Err(format!(
                     "{:?}: a progressive plane is placed by `upload_bytes`",
@@ -619,11 +644,12 @@ pub(crate) fn upload_bytes_into(
         return crate::shortlist::quantize_q8_0_into(plan.source, shape, &bytes, dst);
     }
     if plan.upload != plan.source
-        && plan
-            .descriptor
-            .transforms
-            .iter()
-            .all(|t| matches!(t, ImportTransform::ScaleByTensor { .. }))
+        && plan.descriptor.transforms.iter().all(|t| {
+            matches!(
+                t,
+                ImportTransform::ScaleByTensor { .. } | ImportTransform::ScaleByRow { .. }
+            )
+        })
     {
         return dequantize_into(plan.source, &plan.descriptor.shape, &bytes, dst);
     }
@@ -964,6 +990,31 @@ pub(crate) fn scale_tensor(descriptor: &WeightDescriptor) -> Option<&str> {
             ImportTransform::ScaleByTensor { tensor, .. } => Some(tensor.as_str()),
             _ => None,
         })
+}
+
+/// The stored tensor holding `descriptor`'s per-row F16 epilogue scale, when
+/// it has one (at most one, [`admit`]).
+pub(crate) fn row_scale_tensor(descriptor: &WeightDescriptor) -> Option<&str> {
+    descriptor
+        .transforms
+        .iter()
+        .find_map(|transform| match transform {
+            ImportTransform::ScaleByRow { tensor } => Some(tensor.as_str()),
+            _ => None,
+        })
+}
+
+/// The starting row offset produced by any `ImportTransform::Rows` slices on
+/// `descriptor` (for slicing a companion `ScaleByRow` tensor in lockstep).
+pub(crate) fn row_scale_offset(descriptor: &WeightDescriptor) -> u64 {
+    descriptor
+        .transforms
+        .iter()
+        .filter_map(|transform| match transform {
+            ImportTransform::Rows(range) => Some(range.start),
+            _ => None,
+        })
+        .sum()
 }
 
 /// The activations `descriptor`'s products take: its companion scale's

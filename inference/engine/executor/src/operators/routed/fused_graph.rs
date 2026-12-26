@@ -32,11 +32,11 @@ use crate::{
     native::{RoutedDecodeKernels, RoutedKernels},
 };
 use magnitude_family_contracts::{
-    RouteNormalization, RoutedFfn, WeightKind, WeightRole, WeightScope,
+    RouteNormalization, RoutedFfn, RoutedInputBasis, WeightKind, WeightRole, WeightScope,
 };
 use magnitude_kernels::{
-    routed_combine, routed_expand, routed_experts, routed_gate_up, routed_group, routed_output,
-    routed_route, routed_route_shared,
+    block_fwht_256, routed_combine, routed_expand, routed_experts, routed_gate_up, routed_group,
+    routed_output, routed_route, routed_route_shared,
 };
 #[cfg(test)]
 use seismic::NativeGraphMetadata;
@@ -57,6 +57,7 @@ fn choices_args<'t>(
     [gate, up]: [impl Into<seismic::WorkflowTensorRef<'t>>; 2],
     [gate_scale, up_scale]: [&'t WeightScale; 2],
     glu_limit: &'t seismic::WorkflowTensorView,
+    rht: &'t seismic::WorkflowTensorView,
 ) -> routed_gate_up::WorkflowArgs<'t> {
     routed_gate_up::WorkflowArgs {
         normalized: normalized.into(),
@@ -70,6 +71,7 @@ fn choices_args<'t>(
         gate_scale: (&gate_scale.tensor).into(),
         up_scale: (&up_scale.tensor).into(),
         glu_limit: glu_limit.into(),
+        rht: rht.into(),
     }
 }
 
@@ -118,6 +120,7 @@ pub(crate) struct RoutedGraphEntries<'a, G: GraphDraft + 'a> {
     pub group: G::Binding<'a, routed_group::Entry>,
     pub experts: G::Ranged<'a, routed_experts::Entry>,
     pub combine: G::Ranged<'a, routed_combine::Entry>,
+    pub rht: Option<G::Binding<'a, block_fwht_256::Entry>>,
 }
 
 impl<'a, G: GraphDraft + 'a> Copy for RoutedGraphEntries<'a, G> {}
@@ -158,6 +161,7 @@ impl<'a> From<&'a RoutedKernels> for RoutedGraphEntries<'a, NativeGraph> {
             group: &kernels.group,
             experts: &kernels.experts,
             combine: &kernels.combine,
+            rht: kernels.rht.as_ref(),
         }
     }
 }
@@ -170,6 +174,7 @@ pub(crate) struct CheckedRoutedEntries {
     group: [(&'static str, Element); 0],
     experts: [(&'static str, Element); 4],
     combine: [(&'static str, Element); 4],
+    rht: Option<[(&'static str, Element); 1]>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -234,6 +239,7 @@ impl CheckedRoutedEntries {
                 ("SDW", binding.shared_down),
                 ("A", binding.activation),
             ],
+            rht: binding.input_basis.then_some([("A", binding.activation)]),
         })
     }
 
@@ -256,6 +262,7 @@ impl CheckedRoutedEntries {
             group: G::bind(&self.group),
             experts: G::bind_ranged(&self.experts),
             combine: G::bind_ranged(&self.combine),
+            rht: self.rht.as_ref().map(|rht| G::bind(rht)),
         }
     }
 }
@@ -279,6 +286,10 @@ pub(crate) struct OperandOut<'c, F> {
 pub(crate) struct RoutedTopology {
     pub bank: BankForm,
     pub chunk_div: u64,
+    pub input_basis: bool,
+    pub expert_rht: u64,
+    pub shared_rht_up: u64,
+    pub shared_rht_down: u64,
 }
 
 /// The numbers the routed entries are specialized to: the residual's
@@ -293,6 +304,8 @@ pub(crate) struct ExpertShape<D = Dim> {
     pub intermediate: D,
     pub shared_intermediate: D,
     pub normalize: D,
+    pub rht_seed: D,
+    pub rht_layer: D,
     pub bank: Option<BankNumbers<D>>,
 }
 
@@ -306,6 +319,8 @@ impl<D> Numbers<D> for ExpertShape<D> {
             intermediate: f(self.intermediate),
             shared_intermediate: f(self.shared_intermediate),
             normalize: f(self.normalize),
+            rht_seed: f(self.rht_seed),
+            rht_layer: f(self.rht_layer),
             bank: self.bank.map(|bank| bank.map(&mut *f)),
         }
     }
@@ -318,11 +333,10 @@ impl ExpertShape {
     }
 }
 
-/// What a fused routed layer's numbers are read from: a program's binding,
-/// or an admitted operator over a `hidden`-wide residual (`operators::admit`
-/// guarantees its shared expert).
+/// What a fused routed layer's numbers are read from: an admitted operator
+/// over a `hidden`-wide residual (`operators::admit` guarantees its shared
+/// expert).
 pub(crate) enum RoutedSource<'r> {
-    Binding(&'r RoutedBinding),
     Operator { routed: &'r RoutedFfn, hidden: u64 },
 }
 
@@ -335,31 +349,76 @@ pub(crate) fn split<G: GraphDraft>(
     bank: &LayerBank<'_, '_, G>,
 ) -> Result<(RoutedTopology, ExpertShape<u64>), GraphError> {
     let (bank, numbers) = super::streamed::split(load, scope, bank)?;
-    let shape = match source {
-        RoutedSource::Binding(binding) => ExpertShape {
-            hidden: binding.hidden,
-            count: binding.experts,
-            selected: binding.selected,
-            intermediate: binding.features,
-            shared_intermediate: binding.shared,
-            normalize: u64::from(binding.normalize_selected),
-            bank: numbers,
-        },
-        RoutedSource::Operator { routed, hidden } => ExpertShape {
-            hidden,
-            count: routed.experts,
-            selected: routed.selected,
-            intermediate: routed.intermediate,
-            shared_intermediate: routed
-                .shared
-                .as_ref()
-                .ok_or("routed feed-forward without shared expert")?
-                .intermediate,
-            normalize: u64::from(routed.router.normalization == RouteNormalization::Sum),
-            bank: numbers,
-        },
+    let RoutedSource::Operator { routed, hidden } = source;
+    let (rht_seed, rht_layer) = match routed.input_basis {
+        Some(RoutedInputBasis::Rht256 { seed, layer }) => (seed, u64::from(layer)),
+        Some(RoutedInputBasis::Wht256) => (0, magnitude_kernels::constants::RHT_LAYER_WHT256),
+        None => (0, 0),
     };
-    Ok((RoutedTopology { bank, chunk_div: load.pass_chunk_div() }, shape))
+    let input_basis = routed.input_basis.is_some();
+    let expert_rht = super::fused_expert_rht(routed, hidden);
+    let shared_el = |kind| {
+        load.weight_by_role(WeightRole { scope, kind })
+            .map(|plan| plan.resident)
+            .ok_or_else(|| GraphError::from(format!("routed layer lacks planned {kind:?}")))
+    };
+    let (shared_rht_up, shared_rht_down) = super::fused_shared_rht_modes(
+        routed,
+        hidden,
+        shared_el(WeightKind::SharedGate)?,
+        shared_el(WeightKind::SharedUp)?,
+        shared_el(WeightKind::SharedDown)?,
+    )
+    .map_err(|error| GraphError::from(error.to_string()))?;
+    let shape = ExpertShape {
+        hidden,
+        count: routed.experts,
+        selected: routed.selected,
+        intermediate: routed.intermediate,
+        shared_intermediate: routed
+            .shared
+            .as_ref()
+            .ok_or("routed feed-forward without shared expert")?
+            .intermediate,
+        normalize: u64::from(routed.router.normalization == RouteNormalization::Sum),
+        rht_seed,
+        rht_layer,
+        bank: numbers,
+    };
+    Ok((
+        RoutedTopology {
+            bank,
+            chunk_div: load.pass_chunk_div(),
+            input_basis,
+            expert_rht,
+            shared_rht_up,
+            shared_rht_down,
+        },
+        shape,
+    ))
+}
+
+type FusedRht<'a, G> = (
+    <G as GraphDraft>::Binding<'a, block_fwht_256::Entry>,
+    Argument<u64>,
+    Argument<u32>,
+);
+
+/// Resolve the optional `(entry, seed, layer)` triple for fused-path input-basis rotation.
+fn rht_params<'a, G: GraphDraft + 'a>(
+    rht: Option<G::Binding<'a, block_fwht_256::Entry>>,
+    input_basis: bool,
+    shape: &ExpertShape,
+) -> Result<Option<FusedRht<'a, G>>, GraphError> {
+    match (rht, input_basis) {
+        (Some(entry), true) => {
+            let seed = crate::operators::scalar::<u64>(&shape.rht_seed, "rht256 seed")?;
+            let layer = crate::operators::scalar::<u32>(&shape.rht_layer, "rht256 layer")?;
+            Ok(Some((entry, seed, layer)))
+        }
+        (None, false) => Ok(None),
+        _ => Err("rht256 kernel entries disagree with fused input basis topology".into()),
+    }
 }
 
 /// Whether a `rows`-row class runs the decode form.
@@ -442,7 +501,7 @@ impl RouteWeights {
             norm,
             router: weight(graph, planned, scope, WeightKind::Router, weights)?,
             shared_router: weight(graph, planned, scope, WeightKind::SharedRouter, weights)?,
-            expert_scale: WeightScale::per_expert(
+            expert_scale: WeightScale::down_for_route(
                 graph,
                 planned,
                 WeightRole { scope, kind: WeightKind::ExpertDown },
@@ -508,6 +567,7 @@ struct ExpertWeights {
     stacks: [NativePort; 3],
     gate_scale: WeightScale,
     up_scale: WeightScale,
+    down_scale: WeightScale,
 }
 
 impl ExpertWeights {
@@ -532,6 +592,7 @@ impl ExpertWeights {
             stacks,
             gate_scale: WeightScale::per_expert(graph, planned, role(WeightKind::ExpertGate), weights, constants)?,
             up_scale: WeightScale::per_expert(graph, planned, role(WeightKind::ExpertUp), weights, constants)?,
+            down_scale: WeightScale::down_for_epilogue(graph, planned, role(WeightKind::ExpertDown), weights, constants)?,
         })
     }
 
@@ -622,7 +683,9 @@ pub(crate) fn routed_with_probe<'a, G: GraphDraft + 'a>(
 ) -> Result<(WorkflowTensor, Option<StepInputs>), GraphError> {
     let part = bank.stacks();
     let mut streamed = StreamedLayer::of(planned, &topology.bank, shape.bank.as_ref(), scope, bank)?;
-    let decode = decodes(rows);
+    let decode = decodes(rows)
+        && !((topology.input_basis && topology.expert_rht == 0)
+            && matches!(handle.decode, RoutedDecodeEntries::Expand(_)));
     if operand.is_some()
         && (!decode || matches!(split, Some(Split::Front(_) | Split::Combine(..))))
     {
@@ -666,9 +729,21 @@ pub(crate) fn routed_with_probe<'a, G: GraphDraft + 'a>(
         // A back after its merge set's pass: its rows combined from the
         // pass's.
         (Some(Split::Combine(back, blocks)), _) if !decode => {
-            let shared = shared_weights(graph, planned, scope, weights)?;
+            let shared = SharedWeights::of(graph, planned, scope, weights, constants)?;
             let combined = Combined::of(&back.crossing)?;
-            let output = combine(graph, &handle, &shared, &back.pass(blocks), combined, residual, join, rows, shape, constants)?;
+            let output = combine(
+                graph,
+                &handle,
+                &shared,
+                &back.pass(blocks),
+                combined,
+                residual,
+                join,
+                rows,
+                shape,
+                (topology.shared_rht_up, topology.shared_rht_down),
+                constants,
+            )?;
             return Ok((output, None));
         }
         _ => return Err("a routed layer's graph disagrees with how its experts are served".into()),
@@ -677,7 +752,9 @@ pub(crate) fn routed_with_probe<'a, G: GraphDraft + 'a>(
         stacks: [mut gate_records, mut up_records, mut down_records],
         gate_scale,
         up_scale,
+        down_scale,
     } = ExpertWeights::of(graph, planned, scope, weights, constants, part)?;
+    let shared_weights_loaded = SharedWeights::of(graph, planned, scope, weights, constants)?;
     let [streams, injected] = join.dimensions();
     let output_dims = [
         ("M", rows.clone()),
@@ -694,6 +771,11 @@ pub(crate) fn routed_with_probe<'a, G: GraphDraft + 'a>(
             Some(_) => shape.hidden.clone(),
             None => Dim::from(0),
         }),
+        ("DS", down_scale.extent.clone()),
+        ("DR", down_scale.rows.clone()),
+        ("SDS", shared_weights_loaded.down_scale.extent.clone()),
+        ("RHT", Dim::from(topology.expert_rht)),
+        ("SRHT", Dim::from(topology.shared_rht_down)),
     ];
 
     if decode {
@@ -706,7 +788,14 @@ pub(crate) fn routed_with_probe<'a, G: GraphDraft + 'a>(
             shared_router,
             expert_scale,
         } = &route;
-        let [shared_gate, shared_up, shared_down] = shared_weights(graph, planned, scope, weights)?;
+        let SharedWeights {
+            gate: shared_gate,
+            up: shared_up,
+            down: shared_down,
+            gate_scale: shared_gate_scale,
+            up_scale: shared_up_scale,
+            down_scale: shared_down_scale,
+        } = &shared_weights_loaded;
         let experts_dims = [
             ("M", rows.clone()),
             ("H", shape.hidden.clone()),
@@ -715,7 +804,13 @@ pub(crate) fn routed_with_probe<'a, G: GraphDraft + 'a>(
             ("F", shape.intermediate.clone()),
             ("S", shape.shared_intermediate.clone()),
             ("GS", gate_scale.extent.clone()),
+            ("GR", gate_scale.rows.clone()),
             ("US", up_scale.extent.clone()),
+            ("UR", up_scale.rows.clone()),
+            ("SGS", shared_gate_scale.extent.clone()),
+            ("SUS", shared_up_scale.extent.clone()),
+            ("RHT", Dim::from(topology.expert_rht)),
+            ("SRHT", Dim::from(topology.shared_rht_up)),
         ];
         if streamed.is_some() && probe.is_some_and(|p| p.force_routes || p.force_scores) {
             return Err("streamed routed decode does not support forced router probe".into());
@@ -741,12 +836,26 @@ pub(crate) fn routed_with_probe<'a, G: GraphDraft + 'a>(
             };
             DecodeReads::resident(graph, rows, &shape.selected, stacks, constants)
         };
+        let expert_rht_tag = crate::operators::rht_mode(routes.tensor(), topology.expert_rht);
+        let shared_rht_up_tag = crate::operators::rht_mode(routes.tensor(), topology.shared_rht_up);
+        let shared_rht_down_tag = crate::operators::rht_mode(routes.tensor(), topology.shared_rht_down);
+        // External `block_fwht_256` at decode runs only for custom-seed bases
+        // (`input_basis && expert_rht == 0`); static `RHT256`/`WHT256` fuses
+        // directly into the decode kernels with zero extra launches.
+        let external_decode_rht = if topology.expert_rht == 0 {
+            rht_params::<G>(handle.rht, topology.input_basis, shape)?
+        } else {
+            None
+        };
         let (expert_product, shared_product, coefficient, decode_routes, reads, experts, sequence, sited) = match handle
             .decode
         {
             RoutedDecodeEntries::Expand(expand) => {
                 if owned.is_some() {
                     return Err("ExpertOwned fused decode requires SharedRoute backend".into());
+                }
+                if external_decode_rht.is_some() {
+                    return Err("fused decode with custom input_basis requires SharedRoute backend".into());
                 }
                 super::streamed::expand_form(streamed.is_some())?;
                 let (expert_gate, expert_up) =
@@ -769,10 +878,14 @@ pub(crate) fn routed_with_probe<'a, G: GraphDraft + 'a>(
                         routes: (&effective_routes).into(),
                         expert_gate: (&expert_gate).into(),
                         expert_up: (&expert_up).into(),
-                        shared_gate: (&shared_gate).into(),
-                        shared_up: (&shared_up).into(),
+                        shared_gate: shared_gate.into(),
+                        shared_up: shared_up.into(),
                         gate_scale: (&gate_scale.tensor).into(),
                         up_scale: (&up_scale.tensor).into(),
+                        shared_gate_scale: (&shared_gate_scale.tensor).into(),
+                        shared_up_scale: (&shared_up_scale.tensor).into(),
+                        rht: (&expert_rht_tag).into(),
+                        srht: (&shared_rht_up_tag).into(),
                     },
                 )?;
                 let reads = resident(graph, constants)?;
@@ -793,8 +906,11 @@ pub(crate) fn routed_with_probe<'a, G: GraphDraft + 'a>(
                             ("K", shape.selected.clone()),
                             ("F", shape.intermediate.clone()),
                             ("GS", gate_scale.extent.clone()),
+                            ("GR", gate_scale.rows.clone()),
                             ("US", up_scale.extent.clone()),
+                            ("UR", up_scale.rows.clone()),
                             ("LB", Dim::from(magnitude_family_contracts::GluLimit::word(None))),
+                            ("RHT", Dim::from(topology.expert_rht)),
                         ]
                         .as_slice(),
                         &reads.dimensions(),
@@ -823,19 +939,25 @@ pub(crate) fn routed_with_probe<'a, G: GraphDraft + 'a>(
                                     parts.clone(),
                                     norm_extent.clone(),
                                     ("ES", expert_scale.extent.clone()),
+                                    ("SGS", shared_gate_scale.extent.clone()),
+                                    ("SUS", shared_up_scale.extent.clone()),
+                                    ("SRHT", Dim::from(topology.shared_rht_up)),
                                 ],
                                 routed_route_shared::WorkflowArgs {
                                     residual: input.rows.into(),
                                     norm: norm.into(),
                                     router: router.into(),
                                     shared_router: shared_router.into(),
-                                    shared_gate: (&shared_gate).into(),
-                                    shared_up: (&shared_up).into(),
+                                    shared_gate: shared_gate.into(),
+                                    shared_up: shared_up.into(),
                                     routes: routes.tensor_mut().into(),
                                     scores: scores.tensor_mut().into(),
                                     eps: epsilon.into(),
                                     normalize,
                                     expert_scale: (&expert_scale.tensor).into(),
+                                    shared_gate_scale: (&shared_gate_scale.tensor).into(),
+                                    shared_up_scale: (&shared_up_scale.tensor).into(),
+                                    srht: (&shared_rht_up_tag).into(),
                                 },
                             )?;
                             let reads = resident(graph, constants)?;
@@ -849,18 +971,33 @@ pub(crate) fn routed_with_probe<'a, G: GraphDraft + 'a>(
                             } else {
                                 (effective_routes.clone(), shape.count.clone())
                             };
+                            let rotated_norm = match external_decode_rht {
+                                Some((rht_entry, seed, layer)) => Some(super::graph::apply_rht_2d(
+                                    graph,
+                                    rht_entry,
+                                    &routed.r0,
+                                    rows,
+                                    &shape.hidden,
+                                    seed,
+                                    layer,
+                                    magnitude_kernels::constants::RHT_ROLE_UP as u32,
+                                )?),
+                                None => None,
+                            };
+                            let gate_up_norm = rotated_norm.as_ref().unwrap_or(&routed.r0);
                             let product = graph
                                 .enqueue(
                                     G::pick(gate_up, rows),
                                     &gate_up_dimensions(&reads, &experts),
                                     choices_args(
-                                        &routed.r0,
+                                        gate_up_norm,
                                         &gate_up_routes,
                                         &reads,
                                         tier_gate(&reads)?,
                                         [gate_records.tensor(), up_records.tensor()],
                                         [&gate_scale, &up_scale],
                                         &glu_limit,
+                                        &expert_rht_tag,
                                     ),
                                 )?
                                 .value;
@@ -903,6 +1040,9 @@ pub(crate) fn routed_with_probe<'a, G: GraphDraft + 'a>(
                                 parts.clone(),
                                 norm_extent.clone(),
                                 ("ES", expert_scale.extent.clone()),
+                                ("SGS", shared_gate_scale.extent.clone()),
+                                ("SUS", shared_up_scale.extent.clone()),
+                                ("SRHT", Dim::from(topology.shared_rht_up)),
                                 ("FW", bank.file_width.clone()),
                                 ("FLIGHT", bank.flight.clone()),
                                 ("RING", bank.ring_words.clone()),
@@ -946,13 +1086,16 @@ pub(crate) fn routed_with_probe<'a, G: GraphDraft + 'a>(
                                         norm: norm.into(),
                                         router: router.into(),
                                         shared_router: shared_router.into(),
-                                        shared_gate: (&shared_gate).into(),
-                                        shared_up: (&shared_up).into(),
+                                        shared_gate: shared_gate.into(),
+                                        shared_up: shared_up.into(),
                                         routes: routes.tensor_mut().into(),
                                         scores: scores.tensor_mut().into(),
                                         eps: epsilon.into(),
                                         normalize,
                                         expert_scale: (&expert_scale.tensor).into(),
+                                        shared_gate_scale: (&shared_gate_scale.tensor).into(),
+                                        shared_up_scale: (&shared_up_scale.tensor).into(),
+                                        srht: (&shared_rht_up_tag).into(),
                                         map: ports.map.tensor().into(),
                                         tier: (&tier.map).into(),
                                         policy: ports.policy.tensor().into(),
@@ -1022,17 +1165,32 @@ pub(crate) fn routed_with_probe<'a, G: GraphDraft + 'a>(
                                     direct_tier,
                                     constants,
                                 )?;
+                                let rotated_norm = match external_decode_rht {
+                                    Some((rht_entry, seed, layer)) => Some(super::graph::apply_rht_2d(
+                                        graph,
+                                        rht_entry,
+                                        &routed.r0,
+                                        rows,
+                                        &shape.hidden,
+                                        seed,
+                                        layer,
+                                        magnitude_kernels::constants::RHT_ROLE_UP as u32,
+                                    )?),
+                                    None => None,
+                                };
+                                let gate_up_norm = rotated_norm.as_ref().unwrap_or(&routed.r0);
                                 let hits_late = if direct_tier { 3 } else { 2 };
                                 let product = layer.gate_up_part_mode(
                                     graph,
                                     choices_args(
-                                        &routed.r0,
+                                        gate_up_norm,
                                         routes.tensor(),
                                         &front_reads,
                                         front_gate_tier,
                                         [&expert_gate_hits, &expert_up_hits],
                                         [&gate_scale, &up_scale],
                                         &glu_limit,
+                                        &expert_rht_tag,
                                     ),
                                     &front_dims,
                                     rows,
@@ -1078,13 +1236,14 @@ pub(crate) fn routed_with_probe<'a, G: GraphDraft + 'a>(
                                 let product = layer.gate_up_part_mode_under(
                                     graph,
                                     choices_args(
-                                        &routed.r0,
+                                        gate_up_norm,
                                         routes.tensor(),
                                         &file_reads,
                                         file_gate_tier,
                                         [&expert_gate, &expert_up],
                                         [&gate_scale, &up_scale],
                                         &glu_limit,
+                                        &expert_rht_tag,
                                     ),
                                     &back_dims,
                                     rows,
@@ -1117,13 +1276,16 @@ pub(crate) fn routed_with_probe<'a, G: GraphDraft + 'a>(
                                     norm: norm.into(),
                                     router: router.into(),
                                     shared_router: shared_router.into(),
-                                    shared_gate: (&shared_gate).into(),
-                                    shared_up: (&shared_up).into(),
+                                    shared_gate: shared_gate.into(),
+                                    shared_up: shared_up.into(),
                                     routes: routes.tensor_mut().into(),
                                     scores: scores.tensor_mut().into(),
                                     eps: epsilon.into(),
                                     normalize,
                                     expert_scale: (&expert_scale.tensor).into(),
+                                    shared_gate_scale: (&shared_gate_scale.tensor).into(),
+                                    shared_up_scale: (&shared_up_scale.tensor).into(),
+                                    srht: (&shared_rht_up_tag).into(),
                                     map: ports.map.tensor().into(),
                                     tier: (&tier.map).into(),
                                     policy: ports.policy.tensor().into(),
@@ -1155,15 +1317,30 @@ pub(crate) fn routed_with_probe<'a, G: GraphDraft + 'a>(
                             let dimensions = gate_up_dimensions(&reads, &experts);
                             let (expert_gate, expert_up) = (gate_records.tensor().clone(), up_records.tensor().clone());
                             let gate_tier = tier_gate(&reads)?;
+                            let rotated_norm = match external_decode_rht {
+                                Some((rht_entry, seed, layer)) => Some(super::graph::apply_rht_2d(
+                                    graph,
+                                    rht_entry,
+                                    &routed.r0,
+                                    rows,
+                                    &shape.hidden,
+                                    seed,
+                                    layer,
+                                    magnitude_kernels::constants::RHT_ROLE_UP as u32,
+                                )?),
+                                None => None,
+                            };
+                            let gate_up_norm = rotated_norm.as_ref().unwrap_or(&routed.r0);
                             let args = || {
                                 choices_args(
-                                    &routed.r0,
+                                    gate_up_norm,
                                     routes.tensor(),
                                     &reads,
                                     gate_tier,
                                     [&expert_gate, &expert_up],
                                     [&gate_scale, &up_scale],
                                     &glu_limit,
+                                    &expert_rht_tag,
                                 )
                             };
                             let mut step = RoutedStep { ports, locals, routing };
@@ -1184,6 +1361,20 @@ pub(crate) fn routed_with_probe<'a, G: GraphDraft + 'a>(
                     };
                 (expert_product, shared, coefficient, decode_routes, reads, experts, sequence, sited)
             }
+        };
+        let expert_product = match external_decode_rht {
+            Some((rht_entry, seed, layer)) => super::graph::apply_rht_3d(
+                graph,
+                rht_entry,
+                &expert_product,
+                rows,
+                &shape.selected,
+                &shape.intermediate,
+                seed,
+                layer,
+                magnitude_kernels::constants::RHT_ROLE_DOWN as u32,
+            )?,
+            None => expert_product.slice_leading(0, *rows),
         };
         let routes_tensor = decode_routes;
         let scores_tensor = effective_scores;
@@ -1218,7 +1409,14 @@ pub(crate) fn routed_with_probe<'a, G: GraphDraft + 'a>(
                 layer.park_site(graph);
                 let inline_dims = [
                     &dimensions[0..8],
-                    &[dimensions[9].clone()],
+                    &[
+                        dimensions[9].clone(),
+                        ("DS", down_scale.extent.clone()),
+                        ("DR", down_scale.rows.clone()),
+                        ("SDS", shared_down_scale.extent.clone()),
+                        ("RHT", Dim::from(topology.expert_rht)),
+                        ("SRHT", Dim::from(topology.shared_rht_down)),
+                    ],
                     site_dimensions.as_slice(),
                 ]
                 .concat();
@@ -1237,7 +1435,11 @@ pub(crate) fn routed_with_probe<'a, G: GraphDraft + 'a>(
                             coefficient: (&coefficient).into(),
                             expert_down: down_records.tensor().into(),
                             tier_down: (&reads.tier.down).into(),
-                            shared_down: (&shared_down).into(),
+                            down_scale: (&down_scale.tensor).into(),
+                            shared_down: shared_down.into(),
+                            shared_down_scale: (&shared_down_scale.tensor).into(),
+                            rht: (&expert_rht_tag).into(),
+                            srht: (&shared_rht_down_tag).into(),
                             step: step.tensor().into(),
                             site: site.table.tensor_mut().into(),
                             site_output: site.output.tensor().into(),
@@ -1258,9 +1460,13 @@ pub(crate) fn routed_with_probe<'a, G: GraphDraft + 'a>(
                     coefficient: (&coefficient).into(),
                     expert_down: down_records.tensor().into(),
                     tier_down: (&reads.tier.down).into(),
-                    shared_down: (&shared_down).into(),
+                    down_scale: (&down_scale.tensor).into(),
+                    shared_down: shared_down.into(),
                     operand_norm: (&operand_norm).into(),
                     operand_epsilon: 0.0.into(),
+                    shared_down_scale: (&shared_down_scale.tensor).into(),
+                    rht: (&expert_rht_tag).into(),
+                    srht: (&shared_rht_down_tag).into(),
                 };
                 let policy = policy.expect("split sited combine binds Policy");
                 let whole = magnitude_kernels::constants::POLICY_WHOLE;
@@ -1278,7 +1484,11 @@ pub(crate) fn routed_with_probe<'a, G: GraphDraft + 'a>(
                             sources: (&reads.sources).into(),
                             expert_down: down_records.tensor().into(),
                             tier_down: (&reads.tier.down).into(),
-                            shared_down: (&shared_down).into(),
+                            down_scale: (&down_scale.tensor).into(),
+                            shared_down: shared_down.into(),
+                            shared_down_scale: (&shared_down_scale.tensor).into(),
+                            rht: (&expert_rht_tag).into(),
+                            srht: (&shared_rht_down_tag).into(),
                         },
                         &policy,
                         whole,
@@ -1332,9 +1542,13 @@ pub(crate) fn routed_with_probe<'a, G: GraphDraft + 'a>(
                             coefficient: (&coefficient).into(),
                             expert_down: down_records.tensor().into(),
                             tier_down: (&reads.tier.down).into(),
-                            shared_down: (&shared_down).into(),
+                            down_scale: (&down_scale.tensor).into(),
+                            shared_down: shared_down.into(),
                             operand_norm: (&operand_norm).into(),
                             operand_epsilon: operand_epsilon.into(),
+                            shared_down_scale: (&shared_down_scale.tensor).into(),
+                            rht: (&expert_rht_tag).into(),
+                            srht: (&shared_rht_down_tag).into(),
                         },
                     )?
                     .value
@@ -1348,7 +1562,6 @@ pub(crate) fn routed_with_probe<'a, G: GraphDraft + 'a>(
 
     let route = RouteWeights::of(graph, planned, scope, weights, constants, input)?;
     let choices = route.choices(input, rows, shape);
-    let [shared_gate, shared_up, shared_down] = shared_weights(graph, planned, scope, weights)?;
     let mut routes = graph.local_for(handle.route, "routes", &choices)?;
     let mut scores = graph.local_for(handle.route, "scores", &choices)?;
     let (effective_routes, effective_scores) = super::apply_routed_probe(
@@ -1367,8 +1580,8 @@ pub(crate) fn routed_with_probe<'a, G: GraphDraft + 'a>(
         stacks: [gate_records, up_records, down_records],
         gate_scale,
         up_scale,
+        down_scale,
     };
-    let shared = [shared_gate, shared_up, shared_down];
     let (group_routes, group_experts) = if let Some(own) = owned {
         let local_routes = own.filter_routes(graph, rows, &shape.selected, &effective_routes)?;
         let group_experts = if own.rebase { Dim::from(own.end - own.start) } else { shape.count.clone() };
@@ -1384,10 +1597,22 @@ pub(crate) fn routed_with_probe<'a, G: GraphDraft + 'a>(
         rows,
         [&group_experts, &shape.selected],
         constants,
-        |graph, grouped| expand(graph, handle.experts, &experts, grouped, shape, topology.chunk_div),
+        |graph, grouped| expand(graph, handle.experts, handle.rht, &experts, grouped, shape, topology.chunk_div, topology.input_basis),
     )?;
     let combined = Combined { scores: &effective_scores, normalized: &normalized, coefficient: &coefficient };
-    let output = combine(graph, &handle, &shared, &pass, combined, residual, join, rows, shape, constants)?;
+    let output = combine(
+        graph,
+        &handle,
+        &shared_weights_loaded,
+        &pass,
+        combined,
+        residual,
+        join,
+        rows,
+        shape,
+        (topology.shared_rht_up, topology.shared_rht_down),
+        constants,
+    )?;
     Ok((output, None))
 }
 
@@ -1427,7 +1652,7 @@ pub(crate) fn group_pass<'a, G: GraphDraft + 'a>(
         rows,
         [&shape.count, &shape.selected],
         constants,
-        |graph, grouped| expand(graph, handle.experts, &experts, grouped, shape, topology.chunk_div),
+        |graph, grouped| expand(graph, handle.experts, handle.rht, &experts, grouped, shape, topology.chunk_div, topology.input_basis),
     )
 }
 
@@ -1451,33 +1676,76 @@ impl<'t> Combined<'t> {
     }
 }
 
-/// A fused layer's shared expert's gate, up and down.
-fn shared_weights<G: GraphDraft>(
-    graph: &mut G,
-    planned: &(impl PlannedWeights + ?Sized),
-    scope: WeightScope,
-    weights: &mut Vec<(WeightPort, NativePort)>,
-) -> Result<[WorkflowTensor; 3], GraphError> {
-    let mut shared = |kind| weight(graph, planned, scope, kind, weights);
-    Ok([shared(WeightKind::SharedGate)?, shared(WeightKind::SharedUp)?, shared(WeightKind::SharedDown)?])
+/// A fused layer's shared expert weights and optional per-tensor / per-row
+/// accumulator scales.
+struct SharedWeights {
+    gate: WorkflowTensor,
+    up: WorkflowTensor,
+    down: WorkflowTensor,
+    gate_scale: WeightScale,
+    up_scale: WeightScale,
+    down_scale: WeightScale,
+}
+
+impl SharedWeights {
+    fn of<G: GraphDraft>(
+        graph: &mut G,
+        planned: &(impl PlannedWeights + ?Sized),
+        scope: WeightScope,
+        weights: &mut Vec<(WeightPort, NativePort)>,
+        constants: &mut Vec<GraphConstant>,
+    ) -> Result<Self, GraphError> {
+        let role = |kind| WeightRole { scope, kind };
+        Ok(Self {
+            gate: weight(graph, planned, scope, WeightKind::SharedGate, weights)?,
+            up: weight(graph, planned, scope, WeightKind::SharedUp, weights)?,
+            down: weight(graph, planned, scope, WeightKind::SharedDown, weights)?,
+            gate_scale: WeightScale::planned(graph, planned, role(WeightKind::SharedGate), weights, constants)?,
+            up_scale: WeightScale::planned(graph, planned, role(WeightKind::SharedUp), weights, constants)?,
+            down_scale: WeightScale::planned(graph, planned, role(WeightKind::SharedDown), weights, constants)?,
+        })
+    }
 }
 
 /// A fused layer's experts (`routed_experts`, gated) over a grouping
 /// (`grouped`), with `experts`' scales.
+#[allow(clippy::too_many_arguments)]
 fn expand<'a, G: GraphDraft + 'a>(
     graph: &mut G,
     entry: G::Ranged<'a, routed_experts::Entry>,
+    rht: Option<G::Binding<'a, block_fwht_256::Entry>>,
     experts: &ExpertWeights,
     grouped: Grouped<'_, [WorkflowTensor; 3]>,
     shape: &ExpertShape,
     chunk_div: u64,
+    input_basis: bool,
 ) -> Result<WorkflowTensor, GraphError> {
-    let ExpertWeights { gate_scale, up_scale, .. } = experts;
+    let ExpertWeights { gate_scale, up_scale, down_scale, .. } = experts;
     let Grouped { rows, blocks, first, rows_read, input, order, block_experts, used, reads, output_into: _ } = grouped;
     let [expert_gate, expert_up, expert_down] = &reads.stacks;
     let [records_gate, records_up, records_down] = &reads.records;
     let [mapped, step_words] = reads.map_dimensions();
     let chunk_div = chunk_div.max(1);
+    let (rotated_input, rht_enabled, rht_seed, rht_layer) =
+        match rht_params::<G>(rht, input_basis, shape)? {
+            Some((rht_entry, seed, layer)) => (
+                Some(super::graph::apply_rht_2d(
+                    graph,
+                    rht_entry,
+                    input,
+                    rows,
+                    &shape.hidden,
+                    seed,
+                    layer,
+                    magnitude_kernels::constants::RHT_ROLE_UP as u32,
+                )?),
+                true,
+                seed,
+                layer,
+            ),
+            None => (None, false, 0u64.into(), 0u32.into()),
+        };
+    let normalized_for_up = rotated_input.as_ref().unwrap_or(input);
     let dimensions = [
         ("M", rows.clone()),
         ("H", shape.hidden.clone()),
@@ -1486,9 +1754,14 @@ fn expand<'a, G: GraphDraft + 'a>(
         ("B", blocks),
         ("T", Dim::from(TILE_ROWS)),
         ("GS", gate_scale.extent.clone()),
+        ("GR", gate_scale.rows.clone()),
         ("US", up_scale.extent.clone()),
+        ("UR", up_scale.rows.clone()),
+        ("DS", down_scale.extent.clone()),
+        ("DR", down_scale.rows.clone()),
         ("LB", Dim::from(magnitude_family_contracts::GluLimit::word(None))),
         ("CD", Dim::from(chunk_div)),
+        ("RHT", Dim::from(u64::from(rht_enabled))),
         mapped,
         step_words,
         ("R", reads.count.clone()),
@@ -1500,7 +1773,7 @@ fn expand<'a, G: GraphDraft + 'a>(
             routed_experts::WorkflowArgs {
                 first: first.into(),
                 rows: rows_read.into(),
-                normalized: input.into(),
+                normalized: normalized_for_up.into(),
                 order: order.into(),
                 blocks: block_experts.into(),
                 used: used.into(),
@@ -1515,9 +1788,13 @@ fn expand<'a, G: GraphDraft + 'a>(
                 activation: (super::FUSED_ACTIVATION).into(),
                 gate_scale: (&gate_scale.tensor).into(),
                 up_scale: (&up_scale.tensor).into(),
+                down_scale: (&down_scale.tensor).into(),
                 // The fused form's experts are unclamped (`is_fused`).
                 glu_limit: (&crate::operators::glu_limit(first, None)).into(),
                 chunk_div: (&crate::operators::chunk_div(first, chunk_div)).into(),
+                rht: (&crate::operators::rht_flag(first, rht_enabled)).into(),
+                rht_seed,
+                rht_layer,
             },
         )?
         .value)
@@ -1530,16 +1807,16 @@ fn expand<'a, G: GraphDraft + 'a>(
 fn combine<'a, G: GraphDraft + 'a>(
     graph: &mut G,
     handle: &RoutedGraphEntries<'a, G>,
-    shared: &[WorkflowTensor; 3],
+    shared: &SharedWeights,
     pass: &ExpertsPass,
     combined: Combined<'_>,
     residual: &WorkflowTensor,
     join: &Join,
     rows: &Dim,
     shape: &ExpertShape,
+    (shared_rht_up, shared_rht_down): (u64, u64),
     constants: &mut Vec<GraphConstant>,
 ) -> Result<WorkflowTensor, GraphError> {
-    let [shared_gate, shared_up, shared_down] = shared;
     let [streams, injected] = join.dimensions();
     let dimensions = [
         ("M", rows.clone()),
@@ -1550,8 +1827,15 @@ fn combine<'a, G: GraphDraft + 'a>(
         ("S", shape.shared_intermediate.clone()),
         streams,
         injected,
+        ("SGS", shared.gate_scale.extent.clone()),
+        ("SUS", shared.up_scale.extent.clone()),
+        ("SDS", shared.down_scale.extent.clone()),
+        ("SRHT", Dim::from(shared_rht_up)),
+        ("SRHTD", Dim::from(shared_rht_down)),
     ];
     let inject = join.inject(graph, rows, constants)?;
+    let srht = crate::operators::rht_mode(&pass.inverse, shared_rht_up);
+    let srht_down = crate::operators::rht_mode(&pass.inverse, shared_rht_down);
     Ok(graph
         .enqueue(
             G::pick(handle.combine, rows),
@@ -1564,9 +1848,14 @@ fn combine<'a, G: GraphDraft + 'a>(
                 scores: combined.scores.into(),
                 normalized: combined.normalized.into(),
                 coefficient: combined.coefficient.into(),
-                shared_gate: shared_gate.into(),
-                shared_up: shared_up.into(),
-                shared_down: shared_down.into(),
+                shared_gate: (&shared.gate).into(),
+                shared_up: (&shared.up).into(),
+                shared_down: (&shared.down).into(),
+                shared_gate_scale: (&shared.gate_scale.tensor).into(),
+                shared_up_scale: (&shared.up_scale.tensor).into(),
+                shared_down_scale: (&shared.down_scale.tensor).into(),
+                srht: (&srht).into(),
+                srht_down: (&srht_down).into(),
             },
         )?
         .value)
@@ -1601,7 +1890,10 @@ mod tests {
         let expert_down = port(weight, &[e, h, f]);
         let shared_down = port(weight, &[h, s]);
         let tier_down = port(weight, &[0, h, f]);
+        let down_scale = port(Element::f32(), &[0, 0]);
         let operand_norm = port(Element::f32(), &[0]);
+        let shared_down_scale = port(Element::f32(), &[0]);
+        let rht = crate::operators::rht_mode(&routes, 0);
         let Err(error) = GraphDraft::enqueue::<routed_output::Entry>(
             &mut graph,
             &elements,
@@ -1614,9 +1906,14 @@ mod tests {
                 ("S", s),
                 ("SN", 1),
                 ("IN", 0),
+                ("DS", 0),
+                ("DR", 0),
                 ("XS", 0),
                 ("TR", 0),
                 ("NO", 0),
+                ("SDS", 0),
+                ("RHT", 0),
+                ("SRHT", 0),
             ],
             routed_output::WorkflowArgs {
                 residual: (&residual).into(),
@@ -1629,9 +1926,13 @@ mod tests {
                 coefficient: (&coefficient).into(),
                 expert_down: (&expert_down).into(),
                 tier_down: (&tier_down).into(),
+                down_scale: (&down_scale).into(),
                 shared_down: (&shared_down).into(),
                 operand_norm: (&operand_norm).into(),
                 operand_epsilon: 0.0f32.into(),
+                shared_down_scale: (&shared_down_scale).into(),
+                rht: (&rht).into(),
+                srht: (&rht).into(),
             },
         ) else {
             panic!("an out-of-domain call enqueued");
@@ -1643,7 +1944,19 @@ mod tests {
         assert_eq!(violation.backend, BackendName::Metal);
         assert_eq!(
             violation.statics,
-            [("F", f), ("H", h), ("IN", 0), ("K", k), ("S", s), ("SN", 1)]
+            [
+                ("DR", 0),
+                ("DS", 0),
+                ("F", f),
+                ("H", h),
+                ("IN", 0),
+                ("K", k),
+                ("RHT", 0),
+                ("S", s),
+                ("SDS", 0),
+                ("SN", 1),
+                ("SRHT", 0),
+            ]
                 .map(|(name, value)| (name.to_owned(), value))
                 .to_vec()
         );

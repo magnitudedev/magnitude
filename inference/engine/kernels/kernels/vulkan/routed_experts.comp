@@ -17,7 +17,7 @@
 #if SEISMIC_STATIC_LB != 0
 #define PROJECTION_GLU_LIMIT SEISMIC_STATIC_LB
 #endif
-#if SEISMIC_STATIC_GS + SEISMIC_STATIC_US != 0
+#if SEISMIC_STATIC_GS + SEISMIC_STATIC_US + SEISMIC_STATIC_DS != 0
 #define PROJECTION_SCALED
 #endif
 // The grouped projection's GEMMs stage their weights' tables (`packets.glsl`).
@@ -27,7 +27,9 @@
 #define KERNEL_W1 SEISMIC_EXPERT_UP
 #define KERNEL_W2 SEISMIC_EXPERT_DOWN
 #include "lib/core/activation.glsl"
+#include "lib/core/rht.glsl"
 #include "lib/streaming/control.glsl"
+#define PROJECTION_EPILOGUE_GLU
 #include "lib/routed/routed.glsl"
 
 #if ELEMENT_KIND(SEISMIC_ELEMENT_A) != ELEMENT_BF16 && ELEMENT_KIND(SEISMIC_ELEMENT_A) != ELEMENT_F16
@@ -88,6 +90,40 @@ void routed_experts_stage() {
         SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_STAGED), uint(SEISMIC_DIM_H));
 }
 
+void routed_experts_rht() {
+    const uint thread = SEISMIC_THREAD;
+    const uint half_id = thread >> 5u;
+    const uint lane = thread & 31u;
+    const uint f_block = gl_WorkGroupID.x * 2u + half_id;
+    const uint n_f_blocks = uint(SEISMIC_DIM_F) >> 8u;
+    const bool live = f_block < n_f_blocks;
+    const uint64_t block = uint64_t(gl_WorkGroupID.y);
+    const uint64_t tile_row = uint64_t(gl_WorkGroupID.z);
+    const uint64_t item = block * SEISMIC_DIM_T + tile_row;
+    const int used_blocks = element_i32_at(SEISMIC_PTR(SEISMIC_BUFFER_USED));
+    if (used_blocks <= 0 || block >= uint64_t(used_blocks))
+        return;
+    const uint64_t order_addr = SEISMIC_PTR(SEISMIC_BUFFER_ORDER)
+        + (block * SEISMIC_ORDER_STRIDE_0 + tile_row * SEISMIC_ORDER_STRIDE_1) * 4ul;
+    if (element_i32_at(order_addr) < 0)
+        return;
+    const int expert = element_i32_at(SEISMIC_PTR(SEISMIC_BUFFER_BLOCKS) + block * SEISMIC_BLOCKS_STRIDE_0 * 4ul);
+    if (EXPERTS_SLOT(expert) == -1)
+        return;
+    const uint64_t col = uint64_t(f_block) * 256ul + uint64_t(lane) * 8ul;
+    const uint64_t row_base = SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PRODUCT)
+        + item * SEISMIC_DIM_F * uint64_t(ELEMENT_BYTES(ROUTED_ACT));
+    vec4 even = vec4(0.0), odd = vec4(0.0);
+    if (live)
+        element_load8(ROUTED_ACT, row_base, col, even, odd);
+    RHT_FWHT_256_WARP(even, odd, SEISMIC_PARAM_RHT_SEED, uint(SEISMIC_PARAM_RHT_LAYER), 1u, f_block, lane);
+    if (live) {
+        const Out out_ = out_offset(out_over_scratch(ROUTED_ACT, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PRODUCT)),
+            item * SEISMIC_DIM_F);
+        out_put8(out_, col, even, odd);
+    }
+}
+
 void routed_experts_quantize() {
     const uint64_t block = uint64_t(gl_WorkGroupID.y);
     const uint64_t tile_row = uint64_t(gl_WorkGroupID.x);
@@ -124,13 +160,13 @@ void routed_experts_expand() {
         SEISMIC_PTR(SEISMIC_BUFFER_EXPERT_GATE)), slab_source(slot), PACKETS_W0_STACKED_ROWS, hidden);
     const projection_weights up = routed_expert_matrix(slab_experts(SEISMIC_PTR(SEISMIC_BUFFER_RECORDS_UP),
         SEISMIC_PTR(SEISMIC_BUFFER_EXPERT_UP)), slab_source(slot), PACKETS_W1_STACKED_ROWS, hidden);
-    const projection_epilogue out_ = projection_scaled(projection_glu(ROUTED_ACT,
+    const projection_epilogue out_ = projection_scaled_routed(projection_glu(ROUTED_ACT,
             out_offset(out_over_scratch(ROUTED_ACT, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PRODUCT)), block * tile_rows * SEISMIC_DIM_F),
             SEISMIC_DIM_F, 1ul, int(SEISMIC_PARAM_ACTIVATION)),
-        projection_scale_factor(SEISMIC_PTR(SEISMIC_BUFFER_GATE_SCALE), SEISMIC_DIM_GS, SEISMIC_GATE_SCALE_STRIDE_0,
-            uint64_t(expert)),
-        projection_scale_factor(SEISMIC_PTR(SEISMIC_BUFFER_UP_SCALE), SEISMIC_DIM_US, SEISMIC_UP_SCALE_STRIDE_0,
-            uint64_t(expert)));
+        SEISMIC_PTR(SEISMIC_BUFFER_GATE_SCALE), SEISMIC_DIM_GS, SEISMIC_GATE_SCALE_STRIDE_0, SEISMIC_DIM_GR,
+        SEISMIC_GATE_SCALE_STRIDE_1, uint64_t(expert),
+        SEISMIC_PTR(SEISMIC_BUFFER_UP_SCALE), SEISMIC_DIM_US, SEISMIC_UP_SCALE_STRIDE_0, SEISMIC_DIM_UR,
+        SEISMIC_UP_SCALE_STRIDE_1, uint64_t(expert));
     const uint64_t last_order = SEISMIC_PTR(SEISMIC_BUFFER_ORDER)
         + (block + uint64_t(span_blocks - 1u)) * SEISMIC_ORDER_STRIDE_0 * 4ul;
     const uint live = (span_blocks - 1u) * uint(tile_rows)
@@ -158,9 +194,12 @@ void routed_experts_down() {
         features, 0ul);
     const projection_weights down = routed_expert_matrix(slab_experts(SEISMIC_PTR(SEISMIC_BUFFER_RECORDS_DOWN),
         SEISMIC_PTR(SEISMIC_BUFFER_EXPERT_DOWN)), slab_source(slot), PACKETS_W2_STACKED_ROWS, features);
-    const projection_epilogue out_ = projection_store(
-        out_offset(SEISMIC_RESULT_0_OUT, block * SEISMIC_RESULT_0_STRIDE_0), SEISMIC_RESULT_0_STRIDE_1,
-        SEISMIC_RESULT_0_STRIDE_2, 0ul);
+    const projection_epilogue out_ = projection_scaled_routed(projection_store(
+            out_offset(SEISMIC_RESULT_0_OUT, block * SEISMIC_RESULT_0_STRIDE_0), SEISMIC_RESULT_0_STRIDE_1,
+            SEISMIC_RESULT_0_STRIDE_2, 0ul),
+        SEISMIC_PTR(SEISMIC_BUFFER_DOWN_SCALE), SEISMIC_DIM_DS, SEISMIC_DOWN_SCALE_STRIDE_0, SEISMIC_DIM_DR,
+        SEISMIC_DOWN_SCALE_STRIDE_1, uint64_t(expert),
+        0ul, 0ul, 0ul, 0ul, 0ul, 0ul);
     const uint64_t last_order = SEISMIC_PTR(SEISMIC_BUFFER_ORDER)
         + (block + uint64_t(span_blocks - 1u)) * SEISMIC_ORDER_STRIDE_0 * 4ul;
     const uint live = (span_blocks - 1u) * uint(tile_rows)

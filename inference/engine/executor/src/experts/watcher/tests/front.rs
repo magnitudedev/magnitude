@@ -86,16 +86,26 @@ fn a_landed_front_read_outlasts_every_older_kept_record() {
     harness.route_at(&step, 0, &[]);
     harness.route_at(&step, 1, &[]);
     step.complete().unwrap();
+    harness.retired();
+    harness.tier_ready();
+    assert!(
+        harness.in_tier(1, 5).is_some(),
+        "the skip must stay protected across step retirement before next begins"
+    );
     let lacking = (0..EXPERTS).filter(|&expert| harness.in_tier(0, expert).is_none()).take(WORDS.choices as usize).collect::<Vec<_>>();
     assert!(!lacking.is_empty(), "{lacking:?}");
     let next = harness.step();
     harness.request_at(&next, 0, &lacking);
-    harness.tier_ready();
+    // Wait for `refill_tier` to unmap victims into `Host::Graced` without
+    // demanding `graced() == 0` while `next` is still live before layer 1
+    // (layer-1 graces cannot retire until `next` passes layer 1).
+    eventually("the refill never completed", || !residency::lock(&harness.watcher.state).core.directory.refill_short());
     let unmapped = older.iter().filter(|&&(layer, expert)| harness.in_tier(layer, expert).is_none()).count();
     assert!(unmapped > 0, "the refill unmapped nothing older: {older:?}");
     assert!(harness.in_tier(1, 5).is_some(), "the skip was unmapped before {} older records still kept", older.len() - unmapped);
     harness.route_at(&next, 1, &[5]);
     next.complete().unwrap();
+    harness.tier_ready();
 }
 
 /// A front row's names resolve against the exact row of the step they were
@@ -355,6 +365,7 @@ fn front_rows_read_ahead_launches_in_draft_window_and_want_adopts_once() {
     harness.route_at(&pass_p, 0, &[]);
     harness.route_at(&pass_p, 1, &[]);
     pass_p.complete().unwrap();
+    harness.retired();
 
     // Publish a FrontRows-only name for `When::Pass { request: 1, pass: 2 }`
     // and open `Told::DraftWindow`.

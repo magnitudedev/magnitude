@@ -22,7 +22,8 @@ pub(crate) mod graph;
 use crate::error::PlanError;
 use crate::operators::ExitMix;
 use magnitude_family_contracts::{
-    Decoder, ExitNorm, HyperConnectionMixing, ResidualForm, SinkhornInput, WeightKind, WeightScope,
+    Decoder, ExitNorm, HyperConnectionMixing, InputBasis, ResidualForm, SinkhornInput, WeightKind,
+    WeightScope,
 };
 use seismic::Element;
 
@@ -521,6 +522,7 @@ pub struct StreamsBinding {
     pub feed_forward: Option<InjectingSite>,
     pub exit: Option<MixSite>,
     pub activation: Element,
+    pub input_basis: Option<InputBasis>,
 }
 
 /// `stream_mix_down`'s elements at a site: its norm and down weights, its
@@ -533,6 +535,11 @@ pub struct MixDownBinding {
     pub down: Element,
     pub inject: Option<Element>,
     pub activation: Element,
+    /// Active input basis when either `down` or `inject` is a trellis weight.
+    pub input_basis: Option<InputBasis>,
+    /// Static `RHT` mode (`0`, `1`, `2`) when this site runs fused `stream_mix_down`;
+    /// `None` when it must fall back to the split `stream_group_rms -> block_fwht_256 -> project_rows` path.
+    pub fused_rht: Option<u64>,
 }
 
 impl MixDownBinding {
@@ -544,6 +551,21 @@ impl MixDownBinding {
     pub fn inject_element(self) -> Element {
         self.inject.unwrap_or(self.down)
     }
+
+    /// Whether `down` consumes `input_basis`-rotated activations.
+    pub fn down_rht(self) -> bool {
+        self.input_basis.is_some() && self.down.is_trellis()
+    }
+
+    /// Whether `inject` consumes `input_basis`-rotated activations.
+    pub fn inject_rht(self) -> bool {
+        self.input_basis.is_some() && self.inject.is_some_and(|e| e.is_trellis())
+    }
+
+    /// Whether this mix site runs the split RMS + `block_fwht_256` + `project_rows` path.
+    pub fn uses_rht(self) -> bool {
+        self.down_rht() || self.inject_rht()
+    }
 }
 
 /// `stream_mix_up`'s elements at a site: its up weights, its norm and the
@@ -553,6 +575,18 @@ pub struct MixUpBinding {
     pub up: Element,
     pub norm: Element,
     pub activation: Element,
+    /// Active input basis when `up` is a trellis weight.
+    pub input_basis: Option<InputBasis>,
+    /// Static `RHT` mode (`0`, `1`, `2`) when this site runs fused `stream_mix_up`;
+    /// `None` when it must fall back to split `block_fwht_256 -> project_rows -> stream_mix_up_collapse`.
+    pub fused_rht: Option<u64>,
+}
+
+impl MixUpBinding {
+    /// Whether this mix site's up projection runs `block_fwht_256 -> project_rows -> stream_mix_up_collapse`.
+    pub fn uses_rht(self) -> bool {
+        self.input_basis.is_some() && self.up.is_trellis()
+    }
 }
 
 /// The entry bindings of one mix site.
@@ -576,18 +610,48 @@ impl StreamsBinding {
     /// The entry bindings of each of its sites.
     pub fn entries(&self) -> Sites<SiteEntryBindings> {
         let activation = self.activation;
-        let entries = |site: MixSite, inject| SiteEntryBindings {
-            down: MixDownBinding {
-                norm: site.norm,
-                down: site.down,
-                inject,
-                activation,
-            },
-            up: MixUpBinding {
-                up: site.up,
-                norm: site.norm,
-                activation,
-            },
+        let basis = self.input_basis;
+        let hidden = self.geometry.hidden;
+        let rank = self.geometry.rank;
+        let entries = |site: MixSite, inject: Option<Element>| {
+            let down_rht = basis.is_some() && site.down.is_trellis();
+            let inject_rht = basis.is_some() && inject.is_some_and(|e| e.is_trellis());
+            let down_fused_rht = if !down_rht && !inject_rht {
+                Some(0)
+            } else if down_rht
+                && (inject.is_none() || inject_rht)
+                && hidden >= 256
+                && hidden % 256 == 0
+            {
+                basis.and_then(InputBasis::static_rht_mode)
+            } else {
+                None
+            };
+            let up_rht = basis.is_some() && site.up.is_trellis();
+            let up_fused_rht = if !up_rht {
+                Some(0)
+            } else if rank >= 256 && rank % 256 == 0 {
+                basis.and_then(InputBasis::static_rht_mode)
+            } else {
+                None
+            };
+            SiteEntryBindings {
+                down: MixDownBinding {
+                    norm: site.norm,
+                    down: site.down,
+                    inject,
+                    activation,
+                    input_basis: basis.filter(|_| down_rht || inject_rht),
+                    fused_rht: down_fused_rht,
+                },
+                up: MixUpBinding {
+                    up: site.up,
+                    norm: site.norm,
+                    activation,
+                    input_basis: basis.filter(|_| up_rht),
+                    fused_rht: up_fused_rht,
+                },
+            }
         };
         let injecting = |site: InjectingSite| entries(site.site, Some(site.inject));
         Sites {
@@ -608,27 +672,40 @@ pub(crate) fn binding(
     feed_forward: Option<WeightScope>,
     exit: Option<WeightScope>,
     lookup: impl Fn(WeightScope, WeightKind) -> Result<Element, PlanError>,
+    scalable: impl Fn(WeightScope, WeightKind) -> Result<crate::ScalableWeight, PlanError>,
     activation: Element,
+    input_basis: Option<InputBasis>,
 ) -> Result<StreamsBinding, PlanError> {
     let site = |scope| -> Result<MixSite, PlanError> {
         Ok(MixSite {
             norm: lookup(scope, WeightKind::HyperConnectionNorm)?,
-            down: lookup(scope, WeightKind::HyperConnectionDown)?,
-            up: lookup(scope, WeightKind::HyperConnectionUp)?,
+            down: scalable(scope, WeightKind::HyperConnectionDown)?.element,
+            up: scalable(scope, WeightKind::HyperConnectionUp)?.element,
         })
     };
     let injecting = |scope| -> Result<InjectingSite, PlanError> {
         Ok(InjectingSite {
             site: site(scope)?,
-            inject: lookup(scope, WeightKind::HyperConnectionInject)?,
+            inject: scalable(scope, WeightKind::HyperConnectionInject)?.element,
         })
     };
+    let mixer = injecting(mixer)?;
+    let feed_forward = feed_forward.map(injecting).transpose()?;
+    let exit = exit.map(site).transpose()?;
+    let any_trellis = mixer.site.down.is_trellis()
+        || mixer.site.up.is_trellis()
+        || mixer.inject.is_trellis()
+        || feed_forward.is_some_and(|s| {
+            s.site.down.is_trellis() || s.site.up.is_trellis() || s.inject.is_trellis()
+        })
+        || exit.is_some_and(|s| s.down.is_trellis() || s.up.is_trellis());
     Ok(StreamsBinding {
         geometry,
-        mixer: injecting(mixer)?,
-        feed_forward: feed_forward.map(injecting).transpose()?,
-        exit: exit.map(site).transpose()?,
+        mixer,
+        feed_forward,
+        exit,
         activation,
+        input_basis: input_basis.filter(|_| any_trellis),
     })
 }
 

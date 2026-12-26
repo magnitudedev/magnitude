@@ -16,11 +16,11 @@ use crate::formation::{self, DirectModule};
 use crate::memory::Buffer;
 use crate::seal::Environment;
 use seismic_lang::device::ProbeResult;
-use seismic_native_target::{ProgramEntry, StatisticValue};
+use seismic_native_target::{ProgramEntry, ProgramStatistic, StatisticValue};
 
 /// The revision of these probes: their kernels and expected results. It
 /// keys their stored results, so a change runs them again.
-pub const REVISION: u32 = 10;
+pub const REVISION: u32 = 11;
 
 /// What every probe kernel declares: the floor's extensions it uses and the
 /// argument block.
@@ -67,6 +67,7 @@ const WIDE_EXTENSIONS: &str = "#extension GL_EXT_shared_memory_block : require\n
 pub fn run(device: &Device, name: &str) -> Result<ProbeResult<u64>, String> {
     match name {
         "rte_32_division" => rte_32_division(device),
+        "denorm_preserve_32" => denorm_preserve_32(device),
         "float16_arithmetic" => float16_arithmetic(device),
         "logical_subgroup_ops" => logical_subgroup_ops(device),
         "shader_fma_32" => shader_fma_32(device),
@@ -219,6 +220,233 @@ fn rte_32_division(device: &Device) -> Result<ProbeResult<u64>, String> {
     if mismatches > 0 {
         eprintln!("rte_32_division: {mismatches} of {COUNT} pairs rounded otherwise than declared");
     }
+    Ok(ProbeResult::Answer(u64::from(mismatches == 0)))
+}
+
+fn denorm_preserve_32_source() -> String {
+    format!(
+        "#version 460\n#define PROBE_VULKAN_MEMORY_MODEL 1\n#extension GL_KHR_memory_scope_semantics : require\n{HEAD}{}",
+        include_str!("probe/denorm_preserve_32.glsl")
+    )
+}
+
+/// Execute `probe/denorm_preserve_32.glsl` on an already-compiled
+/// `DirectModule` and verify both workgroup-uniform (SGPR) and lane-varying
+/// (VGPR) `inversesqrt`/`log2`/`sqrt`/`1/x` accuracy plus exact fp32 subnormal
+/// preservation across all 64 invocations (#717, #749, #757).
+fn execute_denorm_preserve_32_check(
+    device: &Device,
+    module: &DirectModule,
+) -> Result<(usize, Option<String>), String> {
+    const THREADS: usize = 64;
+    const UNIFORM_COUNT: usize = 4;
+
+    // 4 workgroup-uniform positive inputs staged through shared memory across
+    // `barrier()`: exact RMSNorm `fma(total_sq, 0.00390625, 1e-6)` value,
+    // `2.0`, `0.0625`, and subnormal `2^-130`.
+    let uniform_in: [f32; UNIFORM_COUNT] = [
+        1349.7432_f32.mul_add(0.00390625, 1e-6),
+        2.0,
+        0.0625,
+        f32::from_bits(1u32 << 19), // 2^-130 (fp32 subnormal)
+    ];
+
+    let mut lane_in: Vec<f32> = vec![
+        1349.7432_f32.mul_add(0.00390625, 1e-6),
+        2.0,
+        4.0,
+        0.25,
+        0.5,
+        1.0,
+        16.0,
+        100.0,
+        1e-6,
+        1e-20,
+        1e-30,
+        2.0_f32.powi(-120),
+        f32::MIN_POSITIVE,
+        1e20,
+        1e30,
+        std::f32::consts::PI,
+        f32::from_bits(1u32 << 22), // 2^-127
+        f32::from_bits(1u32 << 21), // 2^-128
+        f32::from_bits(1u32 << 19), // 2^-130
+        f32::from_bits(1u32 << 14), // 2^-135
+        f32::from_bits(1u32 << 9),  // 2^-140
+        f32::from_bits(1u32 << 4),  // 2^-145
+        f32::from_bits(1u32 << 1),  // 2^-148
+        f32::from_bits(1u32),       // 2^-149 (smallest positive fp32 subnormal)
+    ];
+    let mut rng = Operands(0x243f_6a88_85a3_08d3);
+    while lane_in.len() < THREADS {
+        let w = rng.next();
+        let exp = (127 - 40 + ((w >> 32) as u32 % 81)) << 23;
+        let mant = (w as u32) & 0x007f_ffff;
+        lane_in.push(f32::from_bits(exp | mant));
+    }
+
+    // Exact subnormal arithmetic triples (a, b, c) where `fma(a, b, c)`,
+    // `a + c`, and `a * b` are all exact and non-zero subnormals (zero
+    // rounding ambiguity, so flushing subnormals to zero always mismatches).
+    let mut denorm_in = Vec::with_capacity(THREADS * 3);
+    for tid in 0..THREADS {
+        let (a, b, c) = if tid < 32 {
+            let sign = if tid % 2 == 1 { 0x8000_0000u32 } else { 0u32 };
+            let a = f32::from_bits(sign | (1u32 + (tid as u32) * 19));
+            let c = f32::from_bits(3u32 + (tid as u32) * 7);
+            (a, 1.0f32, c)
+        } else {
+            let idx = (tid - 32) as u32;
+            let sign = if tid % 2 == 1 { 0x8000_0000u32 } else { 0u32 };
+            // Smallest normals with even mantissa LSB so `a * 0.5` is an exact subnormal.
+            let a = f32::from_bits(sign | 0x0080_0000u32 | (idx << 12));
+            (a, 0.5f32, 0.0f32)
+        };
+        denorm_in.extend_from_slice(&[a, b, c]);
+    }
+
+    let to_bytes = |xs: &[f32]| -> Vec<u8> {
+        xs.iter().flat_map(|v| v.to_bits().to_le_bytes()).collect()
+    };
+    let in_lane_buf = upload(device, &to_bytes(&lane_in), 0)?;
+    let in_uniform_buf = upload(device, &to_bytes(&uniform_in), 0)?;
+    let in_denorm_buf = upload(device, &to_bytes(&denorm_in), 0)?;
+    let out_lane_buf = upload(device, &[], THREADS * 7 * 4)?;
+    let out_uniform_buf = upload(device, &[], THREADS * UNIFORM_COUNT * 4 * 4)?;
+
+    dispatch(
+        device,
+        module,
+        &[
+            (&in_lane_buf, 0),
+            (&in_uniform_buf, 0),
+            (&in_denorm_buf, 0),
+            (&out_lane_buf, 0),
+            (&out_uniform_buf, 0),
+        ],
+        &[],
+        1,
+    )?;
+
+    let read_u32s = |buf: &Buffer, count: usize| -> Result<Vec<u32>, String> {
+        let raw = download(device, buf, 0, count * 4)?;
+        Ok(raw
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect())
+    };
+    let out_lane = read_u32s(&out_lane_buf, THREADS * 7)?;
+    let out_uniform = read_u32s(&out_uniform_buf, THREADS * UNIFORM_COUNT * 4)?;
+
+    let mut mismatches = 0usize;
+    let mut first_mismatch: Option<String> = None;
+    let mut report = |msg: String| {
+        if first_mismatch.is_none() {
+            first_mismatch = Some(msg.clone());
+        }
+        if mismatches < 8 {
+            eprintln!("denorm_preserve_32: {msg}");
+        }
+        mismatches += 1;
+    };
+
+    let check_approx = |report: &mut dyn FnMut(String), label: &str, got_bits: u32, want: f64| {
+        let got = f32::from_bits(got_bits);
+        let want_f32 = want as f32;
+        if want_f32.is_infinite() {
+            if !(got.is_infinite() && got.is_sign_positive() == want_f32.is_sign_positive()) {
+                report(format!("{label}: got {got:e} (0x{got_bits:08x}), expected {want_f32:e}"));
+            }
+            return;
+        }
+        let tol = 1e-4 * want.abs().max(1.0);
+        if !got.is_finite() || (f64::from(got) - want).abs() > tol {
+            report(format!("{label}: got {got:e} (0x{got_bits:08x}), expected {want:e}"));
+        }
+    };
+
+    for tid in 0..THREADS {
+        let u_base = tid * UNIFORM_COUNT * 4;
+        for (k, &u) in uniform_in.iter().enumerate() {
+            let ud = f64::from(u);
+            check_approx(&mut report, &format!("uniform[{k}] tid={tid} rsq({u:e})"), out_uniform[u_base + k * 4], 1.0 / ud.sqrt());
+            check_approx(&mut report, &format!("uniform[{k}] tid={tid} log2({u:e})"), out_uniform[u_base + k * 4 + 1], ud.log2());
+            check_approx(&mut report, &format!("uniform[{k}] tid={tid} sqrt({u:e})"), out_uniform[u_base + k * 4 + 2], ud.sqrt());
+            check_approx(&mut report, &format!("uniform[{k}] tid={tid} rcp({u:e})"), out_uniform[u_base + k * 4 + 3], 1.0 / ud);
+        }
+
+        let x = lane_in[tid];
+        let xd = f64::from(x);
+        let l_base = tid * 7;
+        check_approx(&mut report, &format!("lane[{tid}] rsq({x:e})"), out_lane[l_base], 1.0 / xd.sqrt());
+        check_approx(&mut report, &format!("lane[{tid}] log2({x:e})"), out_lane[l_base + 1], xd.log2());
+        check_approx(&mut report, &format!("lane[{tid}] sqrt({x:e})"), out_lane[l_base + 2], xd.sqrt());
+        check_approx(&mut report, &format!("lane[{tid}] rcp({x:e})"), out_lane[l_base + 3], 1.0 / xd);
+
+        let (a, b, c) = (denorm_in[tid * 3], denorm_in[tid * 3 + 1], denorm_in[tid * 3 + 2]);
+        for (op, got_bits, want) in [
+            ("fma", out_lane[l_base + 4], a.mul_add(b, c)),
+            ("add", out_lane[l_base + 5], a + c),
+            ("mul", out_lane[l_base + 6], a * b),
+        ] {
+            if !f32_bits_match(got_bits, want.to_bits()) {
+                report(format!(
+                    "denorm[{tid}] {op}: got 0x{got_bits:08x} ({:e}), expected 0x{:08x} ({want:e})",
+                    f32::from_bits(got_bits),
+                    want.to_bits()
+                ));
+            }
+        }
+    }
+
+    if mismatches > 0 {
+        eprintln!("denorm_preserve_32: {mismatches} mismatches");
+    }
+    Ok((mismatches, first_mismatch))
+}
+
+/// `denorm_preserve_32`: verifies that `OpExecutionMode DenormPreserve 32`
+/// (`shaderDenormPreserveFloat32`) compiles, preserves fp32 subnormals, and
+/// computes accurate uniform (SGPR) and lane-varying (VGPR) `inversesqrt`,
+/// `log2`, `sqrt`, and `1.0 / x` on hardware (#717, #749, #757).
+///
+/// Mesa RADV/ACO < 26.2.5 on AMD GFX6-9 (Polaris, Vega, Renoir, Barcelo,
+/// Cezanne) miscompiles `emit_scaled_op` under `DenormPreserve 32` (illegal
+/// VOP3 `v_cndmask_b32` with two SGPR operands), silently corrupting RMSNorm
+/// `inversesqrt` and `log2`/`sqrt`/`1/x`. When this probe fails,
+/// `properties.denorm_preserve_32` stays false and formation omits
+/// `DenormPreserve 32`, matching NVIDIA Vulkan / Metal and avoiding the
+/// miscompile while allowing Mesa 26.2.5+ to re-enable it automatically.
+fn denorm_preserve_32(device: &Device) -> Result<ProbeResult<u64>, String> {
+    if !device.info().queried_denorm_preserve_float32() {
+        return Ok(ProbeResult::Unanswerable(
+            "the device does not report shaderDenormPreserveFloat32".into(),
+        ));
+    }
+    let entry = ProgramEntry {
+        symbol: "main".into(),
+        group_size: Some([64, 1, 1]),
+        constants: Vec::new(),
+    };
+    let environment = Environment {
+        float16: false,
+        rounding_rte_32: false,
+        denorm_preserve_32: true,
+        maximal_reconvergence: false,
+        merge_maximal_reconvergence_returns: false,
+        ..device.formation().environment()
+    };
+    let source = denorm_preserve_32_source();
+    let words = formation::form(&source, &entry, environment)
+        .unwrap_or_else(|error| panic!("denorm_preserve_32 probe does not form on the host: {error}"));
+    let module = match DirectModule::compile(device, &[(&words[..], &entry)]) {
+        Ok((module, _)) => module,
+        Err(reason) => {
+            eprintln!("denorm_preserve_32 does not compile: {reason}");
+            return Ok(ProbeResult::Answer(0));
+        }
+    };
+    let (mismatches, _) = execute_denorm_preserve_32_check(device, &module)?;
     Ok(ProbeResult::Answer(u64::from(mismatches == 0)))
 }
 
@@ -1436,15 +1664,16 @@ fn compute_numerics_gemv_source(lanes: u32) -> String {
 
 /// `compute_numerics`: floor-gating end-to-end compute probe verifying the
 /// mandatory Vulkan compute stack (#pragma use_vulkan_memory_model, explicit
-/// byte-address 8/16/32/128-bit BDA loads/stores, single-block
-/// `GL_EXT_shared_memory_block` specialized via `constant_id`, branchless
-/// software FP16/BF16, GGUF Q4_0 repack, RMSNorm, and Wave32/Wave64 subgroup
-/// GEMV reductions) without requiring optional `float16`, `OpFmaKHR`, or
-/// `maximal_reconvergence` (#688, #749, #757).
+/// byte-address 8/16/32/128-bit BDA loads/stores, plain spec-constant
+/// `shared uint[]`, branchless software FP16/BF16, GGUF Q4_0 repack, RMSNorm,
+/// and Wave32/Wave64 subgroup GEMV reductions) without requiring optional
+/// `float16`, `DenormPreserve 32`, `OpFmaKHR`, or `maximal_reconvergence`
+/// (#688, #717, #749, #757).
 fn compute_numerics(device: &Device) -> Result<ProbeResult<u64>, String> {
     let lanes = device.formation().subgroup_lanes;
     let environment = Environment {
         float16: false,
+        denorm_preserve_32: false,
         maximal_reconvergence: false,
         merge_maximal_reconvergence_returns: false,
         ..device.formation().environment()
@@ -1592,29 +1821,146 @@ fn cooperative_matrix_f16(device: &Device) -> Result<ProbeResult<u64>, String> {
     }
 }
 
-fn wide_accumulators(device: &Device) -> Result<ProbeResult<u64>, String> {
-    let target = device.formation();
-    if !(device.info().queried_cooperative_matrix() && device.info().queried_float16() && target.subgroup_lanes == crate::SUBGROUP_WIDTH) {
-        return Ok(ProbeResult::Unanswerable(
-            "the cooperative-matrix path needs the f16 16x16x16 shape, fp16 arithmetic and 32-lane subgroups".into(),
-        ));
+/// Minimum per-lane live fp32 accumulators that must fit without spilling on a
+/// 32-lane non-matrix device to enable wide accumulators (`FLASH_WINDOW = 256`
+/// and double-buffered plain GEMM).
+const SCALAR_WIDE_ACCUMULATOR_LIVE: u32 = 128;
+
+/// Workgroup size for the scalar wide-accumulator register-spill probe (4
+/// subgroups of 32 lanes, matching `attention_prefill_attend` at `ROWS = 64`).
+const SCALAR_WIDE_ACCUMULATOR_THREADS: u32 = 128;
+
+fn statistic_u64(value: &StatisticValue) -> Option<u64> {
+    match *value {
+        StatisticValue::Uint(v) => Some(v),
+        StatisticValue::Int(v) => u64::try_from(v).ok(),
+        _ => None,
     }
-    match check_coopmat_attention(device, 64)? {
-        Ok(true) => {}
-        Ok(false) => return Ok(ProbeResult::Unanswerable("the 4-fragment control is wrong: the probe does not hold here".into())),
-        Err(reason) => return Ok(ProbeResult::Unanswerable(format!("the 4-fragment control: {reason}"))),
-    }
-    let mut wide = true;
-    for width in [128, 256] {
-        match check_coopmat_attention(device, width)? {
-            Ok(held) => wide &= held,
-            Err(reason) => {
-                eprintln!("wide_accumulators: {reason}");
-                wide = false;
+}
+
+/// Decide from `VK_KHR_pipeline_executable_properties` statistics of the
+/// `LIVE = 128`, `threads = 128` scalar register probe whether a 32-lane
+/// non-matrix device holds 128 live fp32 accumulators per lane without scratch
+/// spilling:
+/// - Any nonzero spill/fill/scratch/local-memory statistic (`"Spill Count"`,
+///   `"Fill Count"`, `"Scratch Memory Size"` on Mesa ANV; `"Spilled VGPRs"`,
+///   `"Spilled SGPRs"`, `"Scratch Size"` on Mesa RADV; `"ScratchMemorySize"` on
+///   AMDVLK/LLPC) proves spilling -> `Some(false)`.
+/// - A per-lane scalar register count statistic (`"Register Count"` on NVIDIA,
+///   `"VGPRs"` on RADV, `"NumUsedVgprs"` on LLPC) below 128 proves the thread
+///   cannot hold 128 live floats in registers -> `Some(false)`. Note that
+///   Intel's `"GRFs"` reports whole-EU GRF count rather than per-lane registers
+///   and is intentionally excluded from the per-lane check.
+/// - Zero spills across reported spill/scratch statistics (with per-lane
+///   registers >= 128 if reported), or per-lane registers >= 128 with no
+///   nonzero spill/scratch stat -> `Some(true)`.
+/// - Unrecognized or empty statistics -> `None` (safe default `false`).
+fn scalar_wide_accumulators_from_statistics(statistics: &[ProgramStatistic]) -> Option<bool> {
+    let mut saw_spill_stat = false;
+    let mut saw_sufficient_per_lane_regs = false;
+    for stat in statistics {
+        let Some(value) = statistic_u64(&stat.value) else {
+            continue;
+        };
+        let lower = stat.name.to_ascii_lowercase();
+        let is_spill_or_scratch = lower.contains("spill")
+            || lower.contains("fill count")
+            || lower.contains("scratch")
+            || lower.contains("local memory")
+            || lower.contains("stack size");
+        if is_spill_or_scratch {
+            saw_spill_stat = true;
+            if value > 0 {
+                return Some(false);
             }
+            continue;
+        }
+        let is_per_lane_regs = matches!(
+            stat.name.as_str(),
+            "Register Count" | "VGPRs" | "NumUsedVgprs"
+        );
+        if is_per_lane_regs {
+            if value < u64::from(SCALAR_WIDE_ACCUMULATOR_LIVE) {
+                return Some(false);
+            }
+            saw_sufficient_per_lane_regs = true;
         }
     }
-    Ok(ProbeResult::Answer(u64::from(wide)))
+    if saw_spill_stat || saw_sufficient_per_lane_regs {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+/// Probe whether a 32-lane non-matrix device holds 128 live fp32 accumulators
+/// per lane at 128 threads/workgroup without register spilling (#693, #724).
+fn scalar_wide_accumulators(device: &Device) -> ProbeResult<u64> {
+    if !device.info().pipeline_statistics {
+        return ProbeResult::Unanswerable(
+            "the device reports no pipeline executable statistics".into(),
+        );
+    }
+    let module = match form(
+        device,
+        &format!("#define LIVE {SCALAR_WIDE_ACCUMULATOR_LIVE}u\n"),
+        "",
+        include_str!("probe/registers.glsl"),
+        device.formation().environment(),
+        SCALAR_WIDE_ACCUMULATOR_THREADS,
+        true,
+    ) {
+        Ok(module) => module,
+        Err(reason) => {
+            eprintln!("wide_accumulators (scalar 128 live): does not form: {reason}");
+            return ProbeResult::Answer(0);
+        }
+    };
+    let stats = module.statistics(0);
+    match scalar_wide_accumulators_from_statistics(stats) {
+        Some(holds) => {
+            eprintln!("wide_accumulators (scalar 128 live): holds={holds} (stats={stats:?})");
+            ProbeResult::Answer(u64::from(holds))
+        }
+        None => ProbeResult::Unanswerable(
+            "the scalar 128-live kernel reported no spill or per-lane register statistics".into(),
+        ),
+    }
+}
+
+fn wide_accumulators(device: &Device) -> Result<ProbeResult<u64>, String> {
+    let target = device.formation();
+    if device.info().queried_cooperative_matrix()
+        && device.info().queried_float16()
+        && target.subgroup_lanes == crate::SUBGROUP_WIDTH
+    {
+        match check_coopmat_attention(device, 64)? {
+            Ok(true) => {}
+            Ok(false) => {
+                return Ok(ProbeResult::Unanswerable(
+                    "the 4-fragment control is wrong: the probe does not hold here".into(),
+                ));
+            }
+            Err(reason) => {
+                return Ok(ProbeResult::Unanswerable(format!("the 4-fragment control: {reason}")));
+            }
+        }
+        let mut wide = true;
+        for width in [128, 256] {
+            match check_coopmat_attention(device, width)? {
+                Ok(held) => wide &= held,
+                Err(reason) => {
+                    eprintln!("wide_accumulators: {reason}");
+                    wide = false;
+                }
+            }
+        }
+        return Ok(ProbeResult::Answer(u64::from(wide)));
+    }
+    if target.subgroup_lanes != crate::SUBGROUP_WIDTH {
+        return Ok(ProbeResult::Answer(0));
+    }
+    Ok(scalar_wide_accumulators(device))
 }
 
 /// The "Register Count" a register-heavy kernel of `threads` per workgroup
@@ -2375,6 +2721,147 @@ mod capability_probe_tests {
     }
 
     #[test]
+    fn denorm_preserve_32_probe_emits_execution_mode_and_passes_on_hardware() {
+        const OP_CAPABILITY: u32 = 17;
+        const OP_EXECUTION_MODE: u32 = 16;
+        const OP_PTR_ACCESS_CHAIN: u32 = 67;
+        const CAP_DENORM_PRESERVE: u32 = 4464;
+        const MODE_DENORM_PRESERVE: u32 = 4459;
+        const CAP_WORKGROUP_EXPLICIT_LAYOUT: u32 = 4428;
+
+        let entry = ProgramEntry {
+            symbol: "main".into(),
+            group_size: Some([64, 1, 1]),
+            constants: Vec::new(),
+        };
+        let source = denorm_preserve_32_source();
+        for inline_calls in [false, true] {
+            let env = Environment {
+                float16: false,
+                rounding_rte_32: false,
+                denorm_preserve_32: true,
+                subgroup_uniform_control_flow: false,
+                maximal_reconvergence: false,
+                merge_maximal_reconvergence_returns: false,
+                inline_calls,
+            };
+            let words = formation::form(&source, &entry, env).expect("denorm_preserve_32 forms");
+            formation::validate(&words).expect("denorm_preserve_32 passes spirv-val");
+            assert!(!has_float16_spirv(&words), "denorm_preserve_32 must not require Float16");
+            let mut has_cap = false;
+            let mut has_mode_32 = false;
+            let mut has_wmel = false;
+            let mut ptr_access_chains = 0usize;
+            let mut idx = 5usize;
+            while idx < words.len() {
+                let count = (words[idx] >> 16) as usize;
+                let opcode = words[idx] & 0xffff;
+                match opcode {
+                    OP_CAPABILITY if count >= 2 && words[idx + 1] == CAP_DENORM_PRESERVE => has_cap = true,
+                    OP_CAPABILITY if count >= 2 && words[idx + 1] == CAP_WORKGROUP_EXPLICIT_LAYOUT => has_wmel = true,
+                    OP_EXECUTION_MODE if count >= 4 && words[idx + 2] == MODE_DENORM_PRESERVE && words[idx + 3] == 32 => {
+                        has_mode_32 = true;
+                    }
+                    OP_PTR_ACCESS_CHAIN => ptr_access_chains += 1,
+                    _ => {}
+                }
+                idx += count;
+            }
+            assert!(
+                has_cap && has_mode_32,
+                "denorm_preserve_32 (inline={inline_calls}) must declare OpCapability DenormPreserve and OpExecutionMode DenormPreserve 32"
+            );
+            assert!(
+                !has_wmel && ptr_access_chains == 0,
+                "denorm_preserve_32 (inline={inline_calls}) must use plain shared uint[] and explicit BDA"
+            );
+        }
+
+        for description in crate::test_devices() {
+            let device = Device::open_isolated(
+                description.info.uuid,
+                crate::unbounded_stores(&description.info),
+                &Probed::default(),
+            )
+            .expect("a device meeting the floor opens");
+            // Unprobed device defaults to safe denorm_preserve_32 = false.
+            assert!(
+                !device.formation().denorm_preserve_32,
+                "unprobed device {} must default to denorm_preserve_32 = false",
+                description.info.name
+            );
+            let result = run(&device, "denorm_preserve_32").expect("denorm_preserve_32 runs");
+            if description.info.queried_denorm_preserve_float32() {
+                assert!(
+                    matches!(result, ProbeResult::Answer(0 | 1)),
+                    "denorm_preserve_32 must return Answer(0 | 1) on {}, got {result:?}",
+                    description.info.name
+                );
+                // Recording Answer(0) degrades gracefully (denorm_preserve_32 = false)
+                // without refusing the device, matching how broken drivers (such as
+                // Mesa RADV/ACO < 26.2.5 emit_scaled_op miscompiles) stay usable.
+                let mut failed = Probed::default();
+                failed.record("denorm_preserve_32", ProbeResult::Answer(0)).unwrap();
+                let degraded = Device::open_isolated(
+                    description.info.uuid,
+                    crate::unbounded_stores(&description.info),
+                    &failed,
+                )
+                .expect("failed denorm_preserve_32 probe must not refuse opening");
+                assert!(
+                    !degraded.formation().denorm_preserve_32,
+                    "failed denorm_preserve_32 probe must keep denorm_preserve_32 = false on {}",
+                    description.info.name
+                );
+
+                let mut passed = Probed::default();
+                passed.record("denorm_preserve_32", ProbeResult::Answer(1)).unwrap();
+                let enabled = Device::open_isolated(
+                    description.info.uuid,
+                    crate::unbounded_stores(&description.info),
+                    &passed,
+                )
+                .expect("passed denorm_preserve_32 probe opens");
+                assert!(
+                    enabled.formation().denorm_preserve_32,
+                    "passed denorm_preserve_32 probe must enable denorm_preserve_32 = true on {}",
+                    description.info.name
+                );
+
+                // If the driver passes Wave32, also verify Wave64 when [32, 64] is supported.
+                let (min_sg, max_sg) = description.info.queried_subgroup_size_bounds();
+                if result == ProbeResult::Answer(1)
+                    && device.formation().subgroup_lanes == 32
+                    && min_sg <= 64
+                    && max_sg >= 64
+                {
+                    let env = Environment {
+                        float16: false,
+                        rounding_rte_32: false,
+                        denorm_preserve_32: true,
+                        maximal_reconvergence: false,
+                        merge_maximal_reconvergence_returns: false,
+                        ..device.formation().environment()
+                    };
+                    let words = formation::form(&source, &entry, env).expect("Wave64 denorm_preserve_32 forms");
+                    let (module, _) =
+                        DirectModule::compile_with_subgroup_size(&device, &[(&words[..], &entry)], Some(64))
+                            .expect("Wave64 denorm_preserve_32 compiles");
+                    let (mismatches, first) = execute_denorm_preserve_32_check(&device, &module)
+                        .expect("Wave64 denorm_preserve_32 dispatches");
+                    assert_eq!(
+                        mismatches, 0,
+                        "Wave64 denorm_preserve_32 must pass on {} ({first:?})",
+                        description.info.name
+                    );
+                }
+            } else {
+                assert!(matches!(result, ProbeResult::Unanswerable(_)));
+            }
+        }
+    }
+
+    #[test]
     fn shader_fma_32_probe_emits_op_fma_khr_and_passes_on_hardware() {
         const OP_FMA_KHR: u32 = 4427;
         const CAPABILITY_FMA_KHR: u32 = 6030;
@@ -2547,13 +3034,15 @@ mod capability_probe_tests {
         const CAP_GROUP_NON_UNIFORM: u32 = 61;
         const CAP_WORKGROUP_EXPLICIT_LAYOUT: u32 = 4428;
         const CAP_WORKGROUP_EXPLICIT_LAYOUT_16BIT: u32 = 4430;
+        const CAP_DENORM_PRESERVE: u32 = 4464;
         const STORAGE_WORKGROUP: u32 = 4;
         const ADDRESSING_PSB64: u32 = 5348;
         const MEMORY_MODEL_VULKAN: u32 = 3;
 
-        // Probe REVISION must be >= 10 to invalidate cached 0.3.47 revision-9
-        // compute_numerics repack failures on Qualcomm Adreno X2-90 (#688).
-        const { assert!(REVISION >= 10) };
+        // Probe REVISION must be >= 11 to invalidate cached revision-10
+        // compute_numerics failures caused by unprobed DenormPreserve 32 on
+        // Linux RADV/ACO GFX6-9 (#717, #749, #757).
+        const { assert!(REVISION >= 11) };
 
         let entry = ProgramEntry {
             symbol: "main".into(),
@@ -2615,6 +3104,7 @@ mod capability_probe_tests {
                     let mut has_vmm = false;
                     let mut has_wmel_cap = false;
                     let mut has_wmel_ext = false;
+                    let mut has_denorm_preserve = false;
                     let mut has_group_non_uniform = false;
                     let mut signed_int8_types = 0usize;
                     let mut struct_types = std::collections::HashSet::new();
@@ -2643,6 +3133,7 @@ mod capability_probe_tests {
                             }
                             OP_CAPABILITY if count >= 2 => match words[idx + 1] {
                                 CAP_GROUP_NON_UNIFORM => has_group_non_uniform = true,
+                                CAP_DENORM_PRESERVE => has_denorm_preserve = true,
                                 CAP_WORKGROUP_EXPLICIT_LAYOUT | CAP_WORKGROUP_EXPLICIT_LAYOUT_16BIT => {
                                     has_wmel_cap = true;
                                 }
@@ -2690,6 +3181,10 @@ mod capability_probe_tests {
                         idx += count;
                     }
                     assert!(has_vmm, "compute_numerics {label} must use OpMemoryModel PhysicalStorageBuffer64 Vulkan");
+                    assert!(
+                        !has_denorm_preserve,
+                        "compute_numerics {label} (lanes={lanes}, env={env_name}) must not declare OpCapability DenormPreserve (#717, #749, #757)"
+                    );
                     assert!(
                         !has_wmel_cap && !has_wmel_ext && workgroup_struct_vars == 0,
                         "compute_numerics {label} (lanes={lanes}, env={env_name}) must use plain shared uint[] without WorkgroupMemoryExplicitLayoutKHR or Workgroup OpTypeStruct (#688)"
@@ -2758,6 +3253,7 @@ mod capability_probe_tests {
             if device.formation().subgroup_lanes == 32 && min_sg <= 64 && max_sg >= 64 {
                 let env = Environment {
                     float16: false,
+                    denorm_preserve_32: false,
                     maximal_reconvergence: false,
                     merge_maximal_reconvergence_returns: false,
                     ..device.formation().environment()
@@ -2817,6 +3313,133 @@ mod capability_probe_tests {
                 ),
                 "unexpected error for detailed compute_numerics failure: {detailed_err:?}"
             );
+        }
+    }
+
+    #[test]
+    fn scalar_wide_accumulators_probe_distinguishes_intel_grf_spills_from_wide_register_gpus() {
+        const { assert!(REVISION >= 11) };
+
+        let stat = |name: &str, v: u64| ProgramStatistic {
+            name: name.into(),
+            description: String::new(),
+            value: StatisticValue::Uint(v),
+        };
+
+        // Intel Mesa ANV (128-GRF or 256-GRF SIMD32): spills 128 live floats -> false.
+        assert_eq!(
+            scalar_wide_accumulators_from_statistics(&[
+                stat("Instruction Count", 2400),
+                stat("GRFs", 128),
+                stat("Spill Count", 64),
+                stat("Fill Count", 128),
+                stat("Scratch Memory Size", 1024),
+            ]),
+            Some(false),
+            "Intel ANV 128-GRF spilling must disable wide_accumulators"
+        );
+        assert_eq!(
+            scalar_wide_accumulators_from_statistics(&[
+                stat("GRFs", 256),
+                stat("Spill Count", 12),
+                stat("Fill Count", 24),
+                stat("Scratch Memory Size", 512),
+            ]),
+            Some(false),
+            "Intel ANV 256-GRF Large-GRF spilling must disable wide_accumulators"
+        );
+
+        // AMD Mesa RADV (RDNA2 Wave32, 256 VGPRs/lane): zero spills -> true.
+        assert_eq!(
+            scalar_wide_accumulators_from_statistics(&[
+                stat("SGPRs", 32),
+                stat("VGPRs", 144),
+                stat("Spilled SGPRs", 0),
+                stat("Spilled VGPRs", 0),
+                stat("Scratch Size", 0),
+            ]),
+            Some(true),
+            "AMD RADV RDNA2 Wave32 with 0 spills must enable wide_accumulators"
+        );
+        // AMD Mesa RADV spilling -> false.
+        assert_eq!(
+            scalar_wide_accumulators_from_statistics(&[
+                stat("VGPRs", 256),
+                stat("Spilled VGPRs", 8),
+                stat("Scratch Size", 1024),
+            ]),
+            Some(false)
+        );
+
+        // Windows AMDVLK / LLPC (RDNA2 Wave32): zero scratch + >=128 VGPRs -> true.
+        assert_eq!(
+            scalar_wide_accumulators_from_statistics(&[
+                stat("NumUsedVgprs", 144),
+                stat("NumUsedSgprs", 32),
+                stat("ScratchMemorySize", 0),
+            ]),
+            Some(true)
+        );
+
+        // NVIDIA proprietary (Pascal sm_61, 255 regs/thread): Register Count >= 128 -> true.
+        assert_eq!(
+            scalar_wide_accumulators_from_statistics(&[
+                stat("Binary Size", 8192),
+                stat("Register Count", 136),
+            ]),
+            Some(true),
+            "NVIDIA Pascal with >=128 registers and no spills must enable wide_accumulators"
+        );
+        // Hypothetical narrow register file reporting < 128 regs/lane -> false.
+        assert_eq!(
+            scalar_wide_accumulators_from_statistics(&[stat("Register Count", 64)]),
+            Some(false)
+        );
+
+        // Unrecognized/empty stats (e.g. only GRFs or Binary Size) -> None (safe default false).
+        assert_eq!(
+            scalar_wide_accumulators_from_statistics(&[
+                stat("Binary Size", 8192),
+                stat("GRFs", 256),
+            ]),
+            None,
+            "GRFs must not be mistaken for per-lane scalar registers"
+        );
+
+        // Verify the scalar 128-live register probe forms cleanly offline across
+        // floor and Mesa ANV (`inline_calls = true`) environments.
+        let source = format!(
+            "#version 460\n#define LIVE {SCALAR_WIDE_ACCUMULATOR_LIVE}u\n{HEAD}{}",
+            include_str!("probe/registers.glsl")
+        );
+        let entry = ProgramEntry {
+            symbol: "main".into(),
+            group_size: Some([SCALAR_WIDE_ACCUMULATOR_THREADS, 1, 1]),
+            constants: Vec::new(),
+        };
+        for env in [
+            Environment {
+                float16: false,
+                rounding_rte_32: true,
+                denorm_preserve_32: false,
+                subgroup_uniform_control_flow: false,
+                maximal_reconvergence: false,
+                merge_maximal_reconvergence_returns: false,
+                inline_calls: false,
+            },
+            Environment {
+                float16: true,
+                rounding_rte_32: true,
+                denorm_preserve_32: true,
+                subgroup_uniform_control_flow: true,
+                maximal_reconvergence: true,
+                merge_maximal_reconvergence_returns: false,
+                inline_calls: true,
+            },
+        ] {
+            let words = formation::form(&source, &entry, env)
+                .expect("scalar 128-live wide_accumulators probe forms cleanly");
+            formation::validate(&words).expect("scalar 128-live probe passes spirv-val");
         }
     }
 }

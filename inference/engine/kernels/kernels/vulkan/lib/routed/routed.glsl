@@ -124,7 +124,7 @@ void routed_store_work_item(uint64_t entry_at, uint idx, uint m, uint k, uint sl
         const uint64_t _rbw_worklist = (WORKLIST);                                                                     \
         const uint64_t _rbw_gather_grid = (GATHER_GRID);                                                               \
         const uint _rbw_total = _rbw_rows * _rbw_slots;                                                                \
-        const uint _rbw_tid = gl_LocalInvocationIndex;                                                                 \
+        const uint _rbw_tid = SEISMIC_THREAD;                                                                          \
         if (_rbw_total <= 256u) {                                                                                      \
             for (uint _rbw_c = _rbw_tid; _rbw_c < _rbw_total; _rbw_c += gl_WorkGroupSize.x) {                          \
                 const int _rbw_ex = routed_choice_expert(_rbw_routes, _rbw_routes0, _rbw_routes1, _rbw_slots, _rbw_c); \
@@ -151,7 +151,27 @@ void routed_store_work_item(uint64_t entry_at, uint idx, uint m, uint k, uint sl
                 seismic_shared_i32[512u + _rbw_c] = _rbw_first ? 1 : 0;                                                \
             }                                                                                                          \
             barrier();                                                                                                 \
-            if (_rbw_tid == 0u) {                                                                                      \
+            if (_rbw_total <= 64u) {                                                                                   \
+                const uint _rbw_flag = (_rbw_tid < _rbw_total) ? uint(seismic_shared_i32[512u + _rbw_tid]) : 0u;       \
+                uint _rbw_incl = _rbw_flag;                                                                            \
+                [[unroll]] for (uint _rbw_off = 1u; _rbw_off < 32u; _rbw_off <<= 1u) {                                 \
+                    const uint _rbw_prev = subgroupShuffleUp(_rbw_incl, _rbw_off);                                     \
+                    if (SEISMIC_LANE >= _rbw_off)                                                                      \
+                        _rbw_incl += _rbw_prev;                                                                        \
+                }                                                                                                      \
+                if (SEISMIC_SUBGROUP == 0u && SEISMIC_LANE == 31u)                                                     \
+                    seismic_shared_i32[1020] = int(_rbw_incl);                                                         \
+                barrier();                                                                                             \
+                const uint _rbw_sg0 = uint(seismic_shared_i32[1020]);                                                  \
+                if (SEISMIC_SUBGROUP == 1u)                                                                            \
+                    _rbw_incl += _rbw_sg0;                                                                             \
+                if (_rbw_tid < _rbw_total)                                                                             \
+                    seismic_shared_i32[512u + _rbw_tid] = _rbw_flag != 0u ? int(_rbw_incl - 1u) : -1;                  \
+                if (SEISMIC_SUBGROUP == 1u && SEISMIC_LANE == 31u) {                                                   \
+                    element_i32_put(_rbw_worklist, int(_rbw_incl));                                                    \
+                    routed_write_grid(_rbw_gather_grid, _rbw_x_groups, _rbw_incl + _rbw_extra_y);                      \
+                }                                                                                                      \
+            } else if (_rbw_tid == 0u) {                                                                               \
                 uint _rbw_unique = 0u;                                                                                 \
                 for (uint _rbw_c = 0u; _rbw_c < _rbw_total; ++_rbw_c) {                                                \
                     const int _rbw_flag = seismic_shared_i32[512u + _rbw_c];                                           \

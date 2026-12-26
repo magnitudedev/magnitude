@@ -27,7 +27,10 @@ const drafterSize = (candidate: DrafterCandidate): string => candidate.reference
 
 export const drafterVerdictLabel = (candidate: DrafterCandidate): string => {
   switch (candidate.verdict._tag) {
-    case "Bound": return `Works · ${formatSpeculativeMethod(candidate.verdict.method)}`
+    case "Bound":
+      return candidate.withheldReason === "DoesNotFit"
+        ? `Doesn't fit · ${formatSpeculativeMethod(candidate.verdict.method)}`
+        : `Works · ${formatSpeculativeMethod(candidate.verdict.method)}`
     case "Rejected": return `Can't be used: ${unsupportedReasonMessages(candidate.verdict.reasons).join(". ")}`
     case "None": return "Not checked"
   }

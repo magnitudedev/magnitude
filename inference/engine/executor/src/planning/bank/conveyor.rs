@@ -141,6 +141,8 @@ pub(super) struct Lending {
 /// its structure's.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Structured {
+    backend: seismic::BackendName,
+    graph_cost: seismic::GraphCost,
     selected: u64,
     host: HostTier,
     groups: Vec<BankGroup>,
@@ -162,11 +164,15 @@ pub(super) struct Structured {
 
 impl Structured {
     /// The structure of `groups` over `layers`, `selected` experts a row,
-    /// beside `host`, with its scratch bounded to `window_slots` (defaulting
-    /// to `widest`), its lending ([`BankStructure::lending`]) and each group's
-    /// record slab granule ([`ExpertBankPlan::granules`]); or why its lending
-    /// or a granule cannot be made.
+    /// on `backend` with `graph_cost` beside `host`, with its scratch bounded
+    /// to `window_slots` (defaulting to `widest`), its lending
+    /// ([`BankStructure::lending`]) and each group's record slab granule
+    /// ([`ExpertBankPlan::granules`]); or why its lending or a granule cannot
+    /// be made.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
+        backend: seismic::BackendName,
+        graph_cost: seismic::GraphCost,
         selected: u64,
         host: HostTier,
         groups: Vec<BankGroup>,
@@ -177,7 +183,7 @@ impl Structured {
         let widest = layers.widest().get();
         let window_slots = window_slots.unwrap_or(widest);
         let decode_rows = decode_rows.clamp(1, magnitude_kernels::constants::VERIFY_ROWS);
-        let structure = BankStructure { groups: &groups, layers: &layers, selected, host, window_slots, decode_rows };
+        let structure = BankStructure { graph_cost, groups: &groups, layers: &layers, selected, host, window_slots, decode_rows };
         let round = structure.round_records();
         if window_slots < round || window_slots > widest {
             return Err(format!("scratch window slots {window_slots} must lie in {round}..={widest}"));
@@ -202,7 +208,15 @@ impl Structured {
             .max_by_key(|&(_, &g)| g)
             .expect("a bank holds a group")
             .0;
-        Ok(Self { selected, host, groups, layers, window_slots, decode_rows, lending, granules, group_pool, table_pool })
+        Ok(Self { backend, graph_cost, selected, host, groups, layers, window_slots, decode_rows, lending, granules, group_pool, table_pool })
+    }
+
+    pub(super) fn backend(&self) -> seismic::BackendName {
+        self.backend
+    }
+
+    pub(super) fn graph_cost(&self) -> seismic::GraphCost {
+        self.graph_cost
     }
 
     /// [`ExpertBankPlan::granules`].
@@ -250,6 +264,7 @@ impl Structured {
 /// slots (`W`), none of which changes once the plan is made.
 #[derive(Clone, Copy)]
 pub(super) struct BankStructure<'a> {
+    pub(super) graph_cost: seismic::GraphCost,
     pub(super) groups: &'a [BankGroup],
     pub(super) layers: &'a BankLayers,
     pub(super) selected: u64,
@@ -263,6 +278,7 @@ impl ExpertBankPlan {
     pub(super) fn structure(&self) -> BankStructure<'_> {
         let structured = &self.structured;
         BankStructure {
+            graph_cost: structured.graph_cost,
             groups: &structured.groups,
             layers: &structured.layers,
             selected: structured.selected,
@@ -320,13 +336,14 @@ impl ExpertBankPlan {
     /// What its device gives it ([`BankSubstrate`]).
     pub fn substrate(&self) -> super::BankSubstrate {
         super::BankSubstrate {
-            backend: self.backend,
+            backend: self.structured.backend,
             allocations: self.allocations,
             host: self.structured.host,
             has_side_queue: self.has_side_queue,
             wddm: self.wddm,
             site_workers: self.site_workers,
             mapped_bank: self.mapped_bank,
+            graph_cost: self.structured.graph_cost,
         }
     }
 
@@ -608,9 +625,60 @@ impl BankStructure<'_> {
         self.layers.widest().get()
     }
 
+    /// Bytes of one expert record in the lender group (sum of resident record
+    /// bytes across the group's routed tensors, floored at `1`).
+    fn lender_record_bytes(self) -> u64 {
+        self.groups[self.lender_group()]
+            .record
+            .into_iter()
+            .filter_map(|tensor| tensor.record_bytes().ok())
+            .fold(0u64, u64::saturating_add)
+            .max(1)
+    }
+
     /// [`ExpertBankPlan::round_records`].
+    ///
+    /// On backends with chunked recorded-graph argument storage
+    /// (`seismic::GraphCost::Chunked { chunk, .. }` with `chunk > 0`), each
+    /// convert round adds `2 * chunk` bytes per streamed routed layer across
+    /// `L` layers (`windows * window_rounds ≈ widest / R` total rounds per
+    /// layer), while `round_records = R` adds `(1 + is_unified) * R * record_bytes`
+    /// to the minimum scratch window and conveyor buffer floor. Minimizing
+    /// `f(R) = 2 * L * chunk * (widest / R) + (1 + is_unified) * R * record_bytes`
+    /// gives the closed-form optimum:
+    /// `R* = ceil(sqrt(2 * L * chunk * widest / ((1 + is_unified) * record_bytes)))`,
+    /// completely independent of `decode_rows` (preserving `plain_floor <=
+    /// drafted_floor` monotonicity while keeping `W_min` small on wide-expert
+    /// models with large `record_bytes`).
+    ///
+    /// On non-chunked backends (`GraphCost::None`, `GraphCost::Pooled`), keeps
+    /// `decode_set(selected, widest, decode_rows).div_ceil(2)`.
+    ///
+    /// Both paths clamp to `[widest.div_ceil(u8::MAX), widest]` and `>= 1`,
+    /// guaranteeing `window_rounds <= u8::MAX` so `BankPart::RoundList` u8
+    /// indexing can never overflow.
     pub(super) fn round_records(self) -> u64 {
-        decode_set(self.selected, self.widest(), self.decode_rows).div_ceil(2)
+        let widest = self.widest();
+        let u8_floor = widest.div_ceil(u64::from(u8::MAX)).max(1);
+        match self.graph_cost {
+            seismic::GraphCost::Chunked { chunk, .. } if chunk > 0 => {
+                let layers = u128::from(self.layers.len() as u64);
+                let is_unified = u128::from(matches!(self.host, HostTier::Unified(_)));
+                let record_bytes = u128::from(self.lender_record_bytes());
+                let numerator = 2u128
+                    .saturating_mul(layers)
+                    .saturating_mul(u128::from(chunk))
+                    .saturating_mul(u128::from(widest));
+                let denominator = (1 + is_unified).saturating_mul(record_bytes).max(1);
+                let ratio = numerator.div_ceil(denominator);
+                let root = ratio.isqrt();
+                let optimal = if root * root < ratio { root + 1 } else { root };
+                u64::try_from(optimal).unwrap_or(widest).clamp(u8_floor, widest)
+            }
+            _ => decode_set(self.selected, widest, self.decode_rows)
+                .div_ceil(2)
+                .clamp(u8_floor, widest),
+        }
     }
 
     /// [`ExpertBankPlan::form`].

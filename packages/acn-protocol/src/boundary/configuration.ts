@@ -6,6 +6,8 @@ import {
   DirectoryListing,
   GpuDevicesChange,
   GpuDevicesSettings,
+  MaxToolCallsPerTurnChange,
+  MaxToolCallsPerTurnSettings,
   MemoryLimitsChange,
   MemoryLimitsSettings,
   ModelIdleTimeoutChange,
@@ -73,6 +75,19 @@ const GetDefaultChatMode = Rpc.make("GetDefaultChatMode", {
 const SetDefaultChatMode = Rpc.make("SetDefaultChatMode", {
   payload: Schema.Struct({ mode: AgentMode }),
   success: Schema.Struct({}),
+  error: ServerSettingsFailed,
+}).pipe(atMostOnce)
+
+const GetMaxToolCallsPerTurn = Rpc.make("GetMaxToolCallsPerTurn", {
+  payload: Schema.Struct({}),
+  success: MaxToolCallsPerTurnSettings,
+  error: ServerSettingsFailed,
+}).pipe(replaySafe)
+
+/** Updates how many tool calls an agent turn runs before pausing for the user (`null` = unlimited). */
+const SetMaxToolCallsPerTurn = Rpc.make("SetMaxToolCallsPerTurn", {
+  payload: MaxToolCallsPerTurnChange,
+  success: MaxToolCallsPerTurnSettings,
   error: ServerSettingsFailed,
 }).pipe(atMostOnce)
 
@@ -144,6 +159,8 @@ export const Configuration = {
   getServerMachine: GetServerMachine,
   getDefaultChatMode: GetDefaultChatMode,
   setDefaultChatMode: SetDefaultChatMode,
+  getMaxToolCallsPerTurn: GetMaxToolCallsPerTurn,
+  setMaxToolCallsPerTurn: SetMaxToolCallsPerTurn,
   getOnboarding: GetOnboarding,
   completeOnboarding: CompleteOnboarding,
 }

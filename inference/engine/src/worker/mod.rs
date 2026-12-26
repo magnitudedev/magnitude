@@ -320,7 +320,10 @@ fn serve(
         }
         // Nothing of the model was placed, and everything the attempt
         // opened was dropped before this answer.
-        Ok(LoadAttempt::Unprepared) => match outbound.lock().unwrap().send(WorkerMessage::Unprepared)
+        Ok(LoadAttempt::Unprepared { planned_prefill_rows }) => match outbound
+            .lock()
+            .unwrap()
+            .send(WorkerMessage::Unprepared { planned_prefill_rows })
         {
             Ok(()) => WorkerExit::Unprepared,
             Err(transport) => WorkerExit::TransportFailed(transport.to_string()),
@@ -454,7 +457,7 @@ fn load_mesh_worker(
     wakes: WorkerWakeHandle<UnloadCause>,
     owner_census: Arc<execution::CensusWatch>,
     owner_statuses: Arc<execution::StatusTable>,
-) -> Result<Option<(Box<dyn Driven<Stopped = UnloadCause>>, ExecutionReady)>, LoadError> {
+) -> Result<LoadAttempt<(Box<dyn Driven<Stopped = UnloadCause>>, ExecutionReady)>, LoadError> {
     let loaded = match crate::execution::load_mesh_domain_in(
         catalog,
         manifest,
@@ -463,7 +466,9 @@ fn load_mesh_worker(
         std::collections::BTreeMap::new(),
     )? {
         LoadAttempt::Loaded(loaded) => *loaded,
-        LoadAttempt::Unprepared => return Ok(None),
+        LoadAttempt::Unprepared { planned_prefill_rows } => {
+            return Ok(LoadAttempt::Unprepared { planned_prefill_rows })
+        }
     };
     match loaded.runtime {
         crate::execution::MeshRuntime::Single {
@@ -476,12 +481,12 @@ fn load_mesh_worker(
                 loaded.candidate_count,
                 &loaded.placement,
                 loaded.interconnect,
-                crate::planning::sharded_mesh_unsupported_output_form(&manifest.definition),
+                crate::planning::sharded_mesh_unsupported_feature(&manifest.definition),
             );
             let pricing = loaded
                 .pricing
                 .ok_or_else(|| internal("single-device mesh load missing pricing"))?;
-            Ok(Some(build_single_execution_owner(
+            Ok(LoadAttempt::Loaded(Box::new(build_single_execution_owner(
                 manifest,
                 domain,
                 *bindings,
@@ -494,7 +499,7 @@ fn load_mesh_worker(
                 wakes,
                 owner_census,
                 owner_statuses,
-            )?))
+            )?)))
         }
         crate::execution::MeshRuntime::Sharded(sharded) => {
             let prepared_method = sharded.drafter_method();
@@ -582,10 +587,10 @@ fn load_mesh_worker(
                 owner_statuses,
             )
             .with_pricings(loaded.sharded_pricings);
-            Ok(Some((
+            Ok(LoadAttempt::Loaded(Box::new((
                 Box::new(owner) as Box<dyn Driven<Stopped = UnloadCause>>,
                 ready,
-            )))
+            ))))
         }
     }
 }
@@ -600,7 +605,7 @@ fn load(
 ) -> Result<LoadAttempt<(Loaded, ReadyInfo)>, LoadError> {
     /// Why the worker's two halves stopped constructing.
     enum Stopped {
-        Unprepared,
+        Unprepared { planned_prefill_rows: Option<usize> },
         Failed(LoadError),
     }
     impl From<LoadError> for Stopped {
@@ -611,7 +616,7 @@ fn load(
     impl std::fmt::Display for Stopped {
         fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             match self {
-                Self::Unprepared => formatter.write_str("the load stopped unprepared"),
+                Self::Unprepared { .. } => formatter.write_str("the load stopped unprepared"),
                 Self::Failed(error) => error.fmt(formatter),
             }
         }
@@ -656,8 +661,10 @@ fn load(
                         owner_census,
                         owner_statuses,
                     )? {
-                        Some(loaded) => Ok(loaded),
-                        None => Err(Stopped::Unprepared),
+                        LoadAttempt::Loaded(loaded) => Ok(*loaded),
+                        LoadAttempt::Unprepared { planned_prefill_rows } => {
+                            Err(Stopped::Unprepared { planned_prefill_rows })
+                        }
                     };
                 }
                 devs.into_iter().next()
@@ -689,7 +696,9 @@ fn load(
             )?,
         } {
             LoadAttempt::Loaded(built) => *built,
-            LoadAttempt::Unprepared => return Err(Stopped::Unprepared),
+            LoadAttempt::Unprepared { planned_prefill_rows } => {
+                return Err(Stopped::Unprepared { planned_prefill_rows })
+            }
         };
         Ok(build_single_execution_owner(
             &manifest,
@@ -748,9 +757,10 @@ fn load(
         (binding, chat),
     ) = match Worker::spawn_ready_with(factory, usize::MAX, host) {
         Ok(spawned) => spawned,
-        Err(SpawnError::Factory(Stopped::Unprepared) | SpawnError::Host(Stopped::Unprepared)) => {
-            return Ok(LoadAttempt::Unprepared)
-        }
+        Err(
+            SpawnError::Factory(Stopped::Unprepared { planned_prefill_rows })
+            | SpawnError::Host(Stopped::Unprepared { planned_prefill_rows }),
+        ) => return Ok(LoadAttempt::Unprepared { planned_prefill_rows }),
         Err(
             SpawnError::Factory(Stopped::Failed(error)) | SpawnError::Host(Stopped::Failed(error)),
         ) => return Err(error),

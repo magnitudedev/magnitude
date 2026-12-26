@@ -534,3 +534,162 @@ fn memory_and_cpu_exhaustion_payloads_are_bounded() {
     )
     .is_err());
 }
+
+fn long_tool_call_request(calls: usize) -> magnitude_templates::Request {
+    let mut messages = vec![serde_json::json!({
+        "role": "user",
+        "content": "Run a sequence of diagnostic shell commands."
+    })];
+    for i in 1..=calls {
+        let tc_id = format!("call_bash_{i:04}");
+        messages.push(serde_json::json!({
+            "role": "assistant",
+            "content": null,
+            "tool_calls": [{
+                "id": tc_id,
+                "type": "function",
+                "function": {
+                    "name": "bash",
+                    "arguments": serde_json::json!({
+                        "command": format!("echo step_{i}"),
+                        "cwd": "/tmp"
+                    }).to_string()
+                }
+            }]
+        }));
+        messages.push(serde_json::json!({
+            "role": "tool",
+            "tool_call_id": tc_id,
+            "content": format!("step_{i}\n")
+        }));
+    }
+    let mut req = magnitude_templates::Request::new(messages, 946684800);
+    req.tools = vec![serde_json::json!({
+        "type": "function",
+        "function": {
+            "name": "bash",
+            "description": "Execute a shell command",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "command": {"type": "string"},
+                    "cwd": {"type": "string"}
+                },
+                "required": ["command"]
+            }
+        }
+    })];
+    req
+}
+
+#[test]
+fn long_tool_call_histories_render_without_hitting_step_limit() {
+    let special: magnitude_templates::SpecialTokens = [("bos_token", "<s>"), ("eos_token", "</s>")]
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .into();
+
+    // Muse-Glimmer-1.5 scans all messages and tool_calls per unnamed tool response (O(N^2)):
+    // verify 200, 400, and 600 sequential tool calls render cleanly.
+    let muse = Template::new(include_str!("assets/Muse-Glimmer-1.5-30B.jinja"), &special).unwrap();
+    for calls in [200, 400, 600] {
+        let req = long_tool_call_request(calls);
+        let prepared = muse
+            .prepare(&req)
+            .unwrap_or_else(|e| panic!("Muse-Glimmer-1.5 failed at {calls} tool calls: {e}"));
+        assert!(
+            prepared.description().prompt.contains(&format!("step_{calls}")),
+            "rendered prompt missing final tool result at {calls} calls"
+        );
+    }
+
+    // Other templates with quadratic message scans (Inkling 2, DeepSeek V3.2, Gemma 4)
+    // must also handle long tool-call transcripts cleanly.
+    let req_250 = long_tool_call_request(250);
+    for (name, source) in [
+        ("Inkling-2-Mini", include_str!("assets/Inkling-2-Mini.jinja")),
+        ("DeepSeek-V3.2", include_str!("assets/DeepSeek-V3.2.jinja")),
+        ("Gemma-4", include_str!("assets/gemma-4-12B-it.jinja")),
+    ] {
+        let tmpl = Template::new(source, &special).unwrap();
+        let prepared = tmpl
+            .prepare(&req_250)
+            .unwrap_or_else(|e| panic!("{name} failed at 250 tool calls: {e}"));
+        assert!(
+            prepared.description().prompt.contains("step_250"),
+            "{name} prompt missing final tool result"
+        );
+    }
+}
+
+#[test]
+fn runaway_loops_still_hit_step_ceiling_even_with_large_inputs() {
+    let tmpl = Template::new(
+        "{% for i in range(5000) %}{% for j in range(5000) %}{% endfor %}{% endfor %}",
+        &Default::default(),
+    )
+    .unwrap();
+
+    // Small/empty context trips at the base 2M step limit.
+    let err_small = tmpl.render(&Default::default(), 0).unwrap_err();
+    assert!(
+        err_small.message.contains("step limit (2000000)"),
+        "unexpected error for empty context: {}",
+        err_small.message
+    );
+
+    // Large context scales up to the 100M hard ceiling, still terminating cleanly.
+    let mut big_ctx = serde_json::Map::new();
+    big_ctx.insert(
+        "messages".into(),
+        serde_json::Value::Array(
+            (0..2000)
+                .map(|i| serde_json::json!({"role": "user", "content": format!("m{i}")}))
+                .collect(),
+        ),
+    );
+    let err_big = tmpl.render(&big_ctx, 0).unwrap_err();
+    assert!(
+        err_big.message.contains("step limit (100000000)"),
+        "unexpected error for large context: {}",
+        err_big.message
+    );
+}
+
+#[test]
+fn loop_scope_and_lazy_loop_variable_preserve_jinja_semantics() {
+    // Nested loops preserve outer loop metadata and loop variables after inner loops exit,
+    // including when an inner loop shadows `loop` or rebinds an outer variable.
+    assert_eq!(
+        render(
+            "{% set x = 'outer' %}\
+             {% for x in [1, 2] %}\
+               {{ loop.index }}:{{ x }}[\
+               {% for loop in ['a', 'b'] %}{{ loop }}{% endfor %}|\
+               {% for x in [9] %}{{ loop.first }}:{{ x }}{% endfor %}\
+               ]:{{ loop.last }}:{{ x }};\
+             {% endfor %}\
+             after={{ x }}"
+        ),
+        "1:1[ab|True:9]:False:1;2:2[ab|True:9]:True:2;after=outer"
+    );
+
+    // Shadowing `loop` with `{% set loop = ... %}` only affects the current iteration.
+    assert_eq!(
+        render(
+            "{% for x in [1, 2] %}\
+               {% if x == 1 %}{% set loop = 'custom' %}{{ loop }}{% else %}{{ loop.index }}{% endif %},\
+             {% endfor %}"
+        ),
+        "custom,2,"
+    );
+
+    // Macros and `{% call %}` blocks see the active loop object when invoked inside a loop.
+    assert_eq!(
+        render(
+            "{% macro show() %}{{ loop.index }}/{{ loop.length }}{% endmacro %}\
+             {% macro wrap() %}[{{ caller() }}]{% endmacro %}\
+             {% for x in ['a', 'b'] %}{{ show() }}{% call wrap() %}{{ loop.index0 }}{% endcall %};{% endfor %}"
+        ),
+        "1/2[0];2/2[1];"
+    );
+}

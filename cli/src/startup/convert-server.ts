@@ -46,12 +46,14 @@ const moveData = (owner: { readonly uid: number; readonly gid: number }) => Effe
   }
 })
 
+const clearInstallation = step("Could not clear an unfinished installation", () => rm(INSTALLATION, { recursive: true, force: true }))
+
 /** The package's own files, laid out as a CLI-only installation owned by the account, made current atomically. */
 const installCli = (owner: { readonly uid: number; readonly gid: number }) => Effect.gen(function* () {
   const version = join(INSTALLATION, CLI_VERSION)
   const staging = join(INSTALLATION, `.staging-${CLI_VERSION}`)
+  yield* clearInstallation
   yield* step("Could not create the installation", () => mkdir(INSTALLATION, { recursive: true, mode: 0o755 }))
-  yield* step("Could not clear the staging folder", () => rm(staging, { recursive: true, force: true }))
   yield* step("Could not create the staging folder", () => mkdir(staging, { mode: 0o755 }))
   for (const [source, target, required] of PAYLOAD) {
     const from = join(PACKAGE_RESOURCES, source)
@@ -63,7 +65,6 @@ const installCli = (owner: { readonly uid: number; readonly gid: number }) => Ef
     yield* step(`Could not set the mode of ${target}`, () => chmod(join(staging, target), target.endsWith(".json") || target === "LICENSE" ? 0o644 : 0o755))
   }
   yield* chownTree(staging, owner)
-  yield* step("Could not replace the version folder", () => rm(version, { recursive: true, force: true }))
   yield* step("Could not move the installation into place", () => rename(staging, version))
   const pointer = join(INSTALLATION, `.current-${process.pid}`)
   yield* step("Could not link the current version", () => rm(pointer, { force: true }).then(() => symlink(CLI_VERSION, pointer)))
@@ -77,7 +78,7 @@ const installCli = (owner: { readonly uid: number; readonly gid: number }) => Ef
   }
   yield* chownTree(join(PROFILE, "bin"), owner)
   yield* step("Could not own the installation", () => chown(INSTALLATION, owner.uid, owner.gid))
-})
+}).pipe(Effect.onError(() => Effect.ignore(clearInstallation)))
 
 const wrapper = `#!/bin/sh
 # Written by the Magnitude desktop package: runs the Magnitude server's command as its account.
@@ -115,8 +116,9 @@ const retireDesktopPackage = Effect.gen(function* () {
 /**
  * Converts a server set up before the CLI-only install into a CLI-only installation under the same account,
  * keeping its configuration, network key and port. It runs as root before each start of the converted unit
- * and does nothing once converted. The marker goes last, so a conversion that stops anywhere is completed by
- * the next start; until then the CLI-only `serve` refuses to run.
+ * and does nothing once converted. The marker goes once the server is converted, so a conversion that stops
+ * anywhere before that is completed by the next start; until then the CLI-only `serve` refuses to run. The
+ * desktop package is retired after that, because removing it removes this conversion.
  */
 export const convertServer = Effect.gen(function* () {
   if (!(yield* isLegacyServerMarked(process.platform))) return
@@ -124,10 +126,10 @@ export const convertServer = Effect.gen(function* () {
   const owner = yield* account
   yield* moveData(owner)
   yield* installCli(owner)
-  const desktop = yield* retireDesktopPackage
   yield* step("Could not remove the old update permission", () => rm(LEGACY_SERVER_SUDOERS, { force: true }))
   yield* step("Could not remove the server marker", () => rm(LEGACY_SERVER_MARKER, { force: true }))
   yield* step("Could not remove the server folder", () => rm("/etc/magnitude", { recursive: true, force: true }))
+  const desktop = yield* retireDesktopPackage
   yield* Effect.sync(() => process.stdout.write(`Converted the Magnitude server into a CLI-only install at ${INSTALLATION} (version ${CLI_VERSION}); `
     + `its data is now in ${PROFILE}, and the desktop package is ${desktop}.\n`))
 }).pipe(Effect.provide(BunContext.layer))

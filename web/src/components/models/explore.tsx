@@ -11,10 +11,10 @@ import { downloadContents, transferLabel, methodName, onThisComputer, quantView,
 import { AUTO_CONTEXT, LiveContextSection } from "./context-picker"
 import { AUTO_DRAFTER, DrafterSection, drafterChoice, useDrafters, type DrafterSelection } from "./drafter-picker"
 import type { QuantView } from "./view"
+import { WithheldCatalogDrafter } from "./parts"
 import type { OfferedModel } from "./expanding-model"
 import { ExploreView, type ExploreHuggingFaceAccess, type ExploreMore, type ExploreResults, type ExploreRow, type PopularHuggingFaceState, type PopularHuggingFaceTab, type UnsupportedSearchResult } from "./explore-view"
 import {
-  downloadableRecommendations,
   recommendationsSettled,
   recommendedForYourMachine,
   type OfferedRecommendation,
@@ -304,9 +304,32 @@ const useRepositoryQuants = (memory: ServingMemory) => function useOpened(
   }
   const repository = inspectCatalogRepo ? catalogRepo! : model.key
   const source = inspected.value.source
-  const quants = inspected.value.versions.map(version => quantView(
-    { key: version.modelId, name: version.label, repository, sizeBytes: version.sizeBytes, downloadBytes: version.downloadBytes, drafterTarget: { _tag: "Candidate", source, files: version.files } },
-    Option.getOrNull(version.assessment), memory)).sort((left, right) => left.sizeBytes - right.sizeBytes)
+  const projector = Option.getOrUndefined(inspected.value.projector)
+  const quants = inspected.value.versions.map(version => {
+    const versionDrafter = Option.getOrUndefined(Option.flatMap(version.drafter, (candidate) =>
+      candidate.verdict._tag === "Bound" && candidate.automatic
+        ? Option.some({ reference: candidate.reference, method: candidate.verdict.method })
+        : Option.none()))
+    return quantView(
+      {
+        key: version.modelId,
+        name: version.label,
+        repository,
+        sizeBytes: version.sizeBytes,
+        downloadBytes: version.downloadBytes,
+        onThisComputer: Option.getOrNull(version.onThisComputer),
+        drafterTarget: {
+          _tag: "Candidate",
+          source,
+          files: version.files,
+          ...(projector ? { projector } : {}),
+          ...(versionDrafter ? { drafter: versionDrafter } : {}),
+        },
+      },
+      Option.getOrNull(version.assessment),
+      memory,
+    )
+  }).sort((left, right) => left.sizeBytes - right.sizeBytes)
   if (quants.length === 0) return model
   const best = inspected.value.versions.find(version => version.recommended)
   const drafter = Option.getOrNull(Option.flatMap(Option.fromNullable(best), version => version.drafter))
@@ -337,12 +360,16 @@ export const exploreFirst = (repository: string, offered: readonly { readonly mo
 /** Maximum curated Magnitude Picks pinned above Hugging Face search results. */
 const MAX_MATCHING_PICKS = 3
 
-/** Splits text into lowercase search tokens, separating punctuation and letter↔digit boundaries (`qwen3.8` → `["qwen", "3.8"]`). */
+/**
+ * Splits text into lowercase search tokens, separating punctuation and letter↔digit boundaries
+ * (`qwen3.8` → `["qwen", "3.8"]`) while keeping parameter-size `b` suffixes attached (`4b`, `35b`)
+ * so queries like `qwen4` do not falsely match `Qwen3.5 4B`.
+ */
 const searchTokens = (text: string): readonly string[] =>
   text
     .toLowerCase()
     .replace(/([a-z])(\d)/g, "$1 $2")
-    .replace(/(\d)([a-z])/g, "$1 $2")
+    .replace(/(\d)(?!b(?:[^a-z0-9]|$))([a-z])/g, "$1 $2")
     .split(/[^a-z0-9.]+/)
     .map(token => token.replace(/^\.+|\.+$/g, ""))
     .filter(Boolean)
@@ -358,12 +385,18 @@ const tokenMatches = (queryToken: string, haystackToken: string): boolean => {
 const queryRepository = (query: string): string | null => {
   const cleaned = query
     .trim()
-    .replace(/^https?:\/\/(?:www\.)?huggingface\.co\//i, "")
+    .replace(/^hf:/i, "")
+    .replace(/^https?:\/\/(?:www\.)?(?:huggingface\.co|hf\.co)\//i, "")
+    .replace(/^(?:www\.)?(?:huggingface\.co|hf\.co)\//i, "")
     .replace(/[?#].*$/, "")
     .replace(/\/+$/, "")
-  const parts = cleaned.split("/")
+  const [withoutQuant] = cleaned.split(":")
+  if (!withoutQuant) return null
+  const parts = withoutQuant.split("/")
   if (parts.length < 2 || !parts[0] || !parts[1] || /\s/.test(parts[0]) || /\s/.test(parts[1])) return null
-  return `${parts[0]}/${parts[1]}`.toLowerCase()
+  const [repoName] = parts[1].split("@")
+  if (!repoName) return null
+  return `${parts[0]}/${repoName}`.toLowerCase()
 }
 
 const ownedNoteFor = (model: OfferedModel, owned: ReadonlySet<string>): string | undefined => {
@@ -371,9 +404,23 @@ const ownedNoteFor = (model: OfferedModel, owned: ReadonlySet<string>): string |
   return have ? (have.bits > 0 ? `You have the ${have.bits}-bit quant` : `You have ${have.name}`) : undefined
 }
 
+const diskShortfallNoteFor = (entry: OfferedRecommendation): string | undefined => {
+  if (Option.isSome(entry.recommendation.chosen)) return undefined
+  const smallestFitting = entry.model.quants.find(quant =>
+    Boolean(quant.fits || quant.tightFitContext != null) && quant.missingDiskBytes > 0,
+  )
+  return smallestFitting ? `Needs ${formatStorageSize(smallestFitting.missingDiskBytes)} more free disk` : undefined
+}
+
+const runnableInSearch = (entry: OfferedRecommendation): boolean =>
+  Option.isSome(entry.recommendation.chosen)
+  || entry.model.quants.some(quant => Boolean(quant.fits || quant.tightFitContext != null))
+
 /**
  * Curated recommendations that run on this machine and match `query`, ranked in recommendation order to pin above
- * Hugging Face search results. Also keeps an explicit `first` offered model leading without duplicates.
+ * Hugging Face search results (including models that fit in memory but need more free disk space, since Hugging Face
+ * search omits curated repositories on text queries). Also keeps an explicit `first` offered model leading without
+ * duplicates.
  */
 export const matchingRecommendations = (
   query: string,
@@ -392,9 +439,9 @@ export const matchingRecommendations = (
   const repo = queryRepository(trimmed)
   const queryTerms = repo === null ? searchTokens(trimmed) : []
   if (repo === null && queryTerms.length === 0) return picks
-  for (const entry of downloadableRecommendations(offered)) {
+  for (const entry of offered) {
     if (picks.length >= MAX_MATCHING_PICKS) break
-    if (seen.has(entry.model.key)) continue
+    if (seen.has(entry.model.key) || !runnableInSearch(entry)) continue
     const matches = repo !== null
       ? entry.model.quants.some(quant => quant.repository?.toLowerCase() === repo)
       : (() => {
@@ -402,7 +449,7 @@ export const matchingRecommendations = (
           return queryTerms.every(term => haystack.some(candidate => tokenMatches(term, candidate)))
         })()
     if (!matches) continue
-    picks.push({ model: entry.model, note: ownedNoteFor(entry.model, owned) })
+    picks.push({ model: entry.model, note: ownedNoteFor(entry.model, owned) ?? diskShortfallNoteFor(entry) })
     seen.add(entry.model.key)
   }
   return picks
@@ -461,11 +508,14 @@ function HuggingFaceDownloadWithDrafter({ quant, target, repository, selection, 
 }
 
 /** A Hugging Face quant's Download: its files and projector, plus the drafter chosen for it once inspected. */
-function HuggingFaceDownload({ quant, repository, selection, downloadable, start }: {
-  quant: QuantView; repository: HuggingFaceRepositoryId; selection: DrafterSelection; downloadable: boolean; start: (drafter: DrafterChoice) => void
+function HuggingFaceDownload({ quant, repository, selection, context, downloadable, start }: {
+  quant: QuantView; repository: HuggingFaceRepositoryId; selection: DrafterSelection; context: ContextChoice; downloadable: boolean; start: (drafter: DrafterChoice) => void
 }) {
   if (quant.drafterTarget !== null) {
-    return <HuggingFaceDownloadWithDrafter quant={quant} target={quant.drafterTarget} repository={repository} selection={selection} downloadable={downloadable} start={start} />
+    const target = quant.drafterTarget._tag === "Candidate" && context._tag === "Fixed"
+      ? { ...quant.drafterTarget, context }
+      : quant.drafterTarget
+    return <HuggingFaceDownloadWithDrafter quant={quant} target={target} repository={repository} selection={selection} downloadable={downloadable} start={start} />
   }
   return <DownloadButton key={`${repository}:${quant.key}`} size={quant.downloadBytes} contents={downloadContents({ drafter: null }, quant)} disabled={!downloadable}
     start={() => start({ _tag: "Auto" })} />
@@ -483,19 +533,20 @@ export function useDownload(
   const byId = new Map<string, LocalModel>(Result.isSuccess(local) ? local.value.models.map(model => [model.modelId, model]) : [])
   const hiddenById = new Map<string, LocalModel>(Result.isSuccess(local) ? local.value.hidden.map(model => [model.modelId, model]) : [])
   return (model: OfferedModel, quant: QuantView) => {
-    const existing = byId.get(quant.key)
+    const existing = byId.get(quant.key) ?? (quant.onThisComputer ? byId.get(quant.onThisComputer) : undefined)
     const transfer = existing ? transferOf(existing) : undefined
     if (transfer) return <Button disabled><CircleNotchIcon className="motion-safe:animate-spin" />{transferLabel(transfer).text}</Button>
     if (existing && onThisComputer(existing)) return <Button disabled variant="outline"><CheckIcon />Downloaded</Button>
-    const hidden = hiddenById.get(quant.key)
+    const hidden = hiddenById.get(quant.key) ?? (quant.onThisComputer ? hiddenById.get(quant.onThisComputer) : undefined)
     if (hidden && onThisComputer(hidden)) return <Button variant="outline" onClick={() => unhide(hidden.modelId)}><EyeIcon />Show in Your models</Button>
+    if (quant.onThisComputer) return <Button disabled variant="outline"><CheckIcon />Downloaded</Button>
     const choice = effectiveContextChoice(quant, contextSelections)
     const downloadable = quant.fits || (choice._tag === "Fixed" && quant.tightFitContext != null)
     const context = choice._tag === "Fixed" ? Option.some(choice) : Option.none<ContextChoice>()
     if (model.catalog) return <DownloadButton key={quant.key} size={quant.downloadBytes} contents={downloadContents({ drafter: null }, quant)} disabled={!downloadable || quant.missingDiskBytes > 0} start={() => install(quant.key as HuggingFaceFormModelId, context)} />
     if (quant.repository === null) return null
     const repository = quant.repository as HuggingFaceRepositoryId
-    return <HuggingFaceDownload key={quant.key} quant={quant} repository={repository} selection={selections[quant.key] ?? AUTO_DRAFTER} downloadable={downloadable}
+    return <HuggingFaceDownload key={quant.key} quant={quant} repository={repository} selection={selections[quant.key] ?? AUTO_DRAFTER} context={choice} downloadable={downloadable}
       start={drafter => add({ repository, revision: Option.none(), version: Option.some(quant.name), drafter, context, force: false })} />
   }
 }
@@ -509,31 +560,58 @@ function CatalogDrafter({ drafter }: { drafter: NonNullable<OfferedModel["drafte
   </span>
 }
 
-/**
- * The drafter beside an opened model's download: a Hugging Face quant's choice once its repository is inspected, a
- * catalog quant's own drafter, or nothing for a catalog quant without one.
- */
-const drafterFor = (selections: Readonly<Record<string, DrafterSelection>>, select: (key: string, selection: DrafterSelection) => void) =>
-  (model: OfferedModel, quant: QuantView) => model.catalog
-    ? model.drafter && quant.drafterBytes > 0 ? <CatalogDrafter drafter={model.drafter} /> : null
-    : quant.drafterTarget
-      ? <DrafterSection key={quant.key} target={quant.drafterTarget} selection={selections[quant.key] ?? AUTO_DRAFTER} onSelect={selection => select(quant.key, selection)} />
-      : model.checking
-        ? <span role="status" className="flex items-center gap-1.5 text-xs text-slate-500"><CircleNotchIcon aria-hidden="true" className="size-3.5 motion-safe:animate-spin" />Finding a drafter…</span>
-        : null
+const drafterFor = (
+  selections: Readonly<Record<string, DrafterSelection>>,
+  contextSelections: Readonly<Record<string, ContextChoice>>,
+  select: (key: string, selection: DrafterSelection) => void,
+) =>
+  (model: OfferedModel, quant: QuantView) => {
+    if (model.catalog) {
+      if (model.drafter && quant.drafterBytes > 0) return <CatalogDrafter drafter={model.drafter} />
+      if (model.drafter && quant.drafterWithheld) return <WithheldCatalogDrafter method={model.drafter.method} fits={quant.fits} note={quant.drafterWithheldNote} />
+      return null
+    }
+    if (quant.drafterTarget) {
+      const choice = effectiveContextChoice(quant, contextSelections)
+      const target = quant.drafterTarget._tag === "Candidate" && choice._tag === "Fixed"
+        ? { ...quant.drafterTarget, context: choice }
+        : quant.drafterTarget
+      return <DrafterSection key={quant.key} target={target} selection={selections[quant.key] ?? AUTO_DRAFTER} onSelect={selection => select(quant.key, selection)} />
+    }
+    return model.checking
+      ? <span role="status" className="flex items-center gap-1.5 text-xs text-slate-500"><CircleNotchIcon aria-hidden="true" className="size-3.5 motion-safe:animate-spin" />Finding a drafter…</span>
+      : null
+  }
 
 /** Context selector beside Drafter in an opened Explore card. */
 const contextFor = (
   memory: ServingMemory,
   selections: Readonly<Record<string, ContextChoice>>,
+  drafterSelections: Readonly<Record<string, DrafterSelection>>,
   select: (key: string, choice: ContextChoice) => void,
 ) => (model: OfferedModel, quant: QuantView) => {
   if (!quant.fits && quant.tightFitContext == null) return null
   const choice = effectiveContextChoice(quant, selections)
-  const target = model.catalog
+  const baseTarget = model.catalog
     ? ({ _tag: "Model", modelId: quant.key as HuggingFaceFormModelId } as const)
     : quant.drafterTarget
-  if (!target) return null
+  if (!baseTarget) return null
+  let target = baseTarget
+  if (baseTarget._tag === "Candidate") {
+    const drafterSelection = drafterSelections[quant.key] ?? AUTO_DRAFTER
+    if (drafterSelection._tag === "None") {
+      const { drafter: _, ...withoutDrafter } = baseTarget
+      target = withoutDrafter
+    } else if (drafterSelection._tag === "Candidate" && drafterSelection.candidate.verdict._tag === "Bound") {
+      target = {
+        ...baseTarget,
+        drafter: {
+          reference: drafterSelection.candidate.reference,
+          method: drafterSelection.candidate.verdict.method,
+        },
+      }
+    }
+  }
   return (
     <LiveContextSection
       key={quant.key}
@@ -1080,8 +1158,8 @@ export function Explore(props: ExploreProps) {
   const [selections, setSelections] = useState<Readonly<Record<string, DrafterSelection>>>({})
   const [contextSelections, setContextSelections] = useState<Readonly<Record<string, ContextChoice>>>({})
   const download = useDownload(selections, contextSelections)
-  const drafters = drafterFor(selections, (key, selection) => setSelections(current => ({ ...current, [key]: selection })))
-  const contexts = contextFor(props.memory, contextSelections, (key, choice) => setContextSelections(current => ({ ...current, [key]: choice })))
+  const drafters = drafterFor(selections, contextSelections, (key, selection) => setSelections(current => ({ ...current, [key]: selection })))
+  const contexts = contextFor(props.memory, contextSelections, selections, (key, choice) => setContextSelections(current => ({ ...current, [key]: choice })))
   const notices = noticeFor(contextSelections)
   const idlePicks = useMemo(
     () => recommendedForYourMachine(props.recommendations.offered, props.owned),
@@ -1091,8 +1169,19 @@ export function Explore(props: ExploreProps) {
     () => trimmed === "" ? [] : matchingRecommendations(trimmed, props.recommendations.offered, props.owned, props.first),
     [trimmed, props.recommendations.offered, props.owned, props.first],
   )
+  const picksSettled = recommendationsSettled(props.recommendations)
+  const roomNote = props.recommendations.roomShortfall && picksSettled
+    ? `${props.recommendations.roomShortfall.name} would be the top pick here with ${formatStorageSize(props.recommendations.roomShortfall.missingBytes)} more free disk space.`
+    : null
   const results: ExploreResults = trimmed === ""
-    ? { _tag: "Idle", picks: idlePicks, loadingPicks: !recommendationsSettled(props.recommendations), popular: popularStateOf(popularSearched) }
+    ? {
+        _tag: "Idle",
+        picks: idlePicks,
+        loadingPicks: !picksSettled,
+        benchmark: props.recommendations.benchmark,
+        roomNote,
+        popular: popularStateOf(popularSearched),
+      }
     : tooLong ? { _tag: "Failed", picks: matchedPicks, message: "This search is longer than Hugging Face accepts. Shorten it." }
     : trimmed !== settled ? { _tag: "Searching", picks: matchedPicks }
     : { ...searched, picks: matchedPicks }

@@ -255,10 +255,18 @@ impl AttentionFixture {
             ATTENTION,
             label,
         )?;
-        let input = rows.input(charges, 1, hidden, ATTENTION, label)?;
+        let project_rows = if binding.needs_external_rht_in() && !binding.plain_input {
+            SublayerRows {
+                form: crate::operators::InputForm::PLAIN,
+                ..rows
+            }
+        } else {
+            rows
+        };
+        let input = project_rows.input(charges, 1, hidden, ATTENTION, label)?;
         let inject = rows.inject(charges, 1, "attention_output", label)?;
         let zeros = |element, extents: &[u64]| semantic_zeros(charges, element, extents, ATTENTION, label);
-        let input_norm = rows.norm(charges, binding.norm, hidden, ATTENTION, label)?;
+        let input_norm = project_rows.norm(charges, binding.norm, hidden, ATTENTION, label)?;
         let query = zeros(binding.query_segment(), &[binding.query_segment_rows(), hidden])?;
         let gate = zeros(binding.gate_segment(), &[shape.gate_rows(), hidden])?;
         let key = zeros(binding.key_segment(), &[shape.key_rows(), hidden])?;
@@ -396,6 +404,13 @@ fn project_attention(
     )?;
     let kernel = kernels.project.first();
     let scale = |name| unit_scale(charges, kernel, name, ATTENTION, label);
+    let rht_in = semantic_i32(
+        charges,
+        &[0, binding.fused_rht_in()],
+        &[],
+        "attention_project",
+        label,
+    )?;
     let projected = kernel
         .call(charges, attention_project::Args {
             hidden: &fixture.input,
@@ -418,6 +433,7 @@ fn project_attention(
             value_bound: &any_row_bound(charges, kernel, "VB", ATTENTION, label)?,
             indexer_query_bound: &any_row_bound(charges, kernel, "IQB", ATTENTION, label)?,
             indexer_key_bound: &any_row_bound(charges, kernel, "IKB", ATTENTION, label)?,
+            rht: &rht_in,
         })
         .map_err(|e| qualification_dynamic("attention_project", label, e))?;
     let per_head = |tensor: &Tensor, extents: &[u64]| {
@@ -483,6 +499,7 @@ fn project_low_rank_query(
     let kernel = kernels.project.first();
     let scale = |name| unit_scale(charges, kernel, name, ATTENTION, label);
     let bound = |name| any_row_bound(charges, kernel, name, ATTENTION, label);
+    let no_rht = semantic_i32(charges, &[0, 0], &[], "attention_project", label)?;
     Ok(kernel
         .call(charges, attention_project::Args {
             hidden: &qr,
@@ -505,6 +522,7 @@ fn project_low_rank_query(
             value_bound: &bound("VB")?,
             indexer_query_bound: &bound("IQB")?,
             indexer_key_bound: &bound("IKB")?,
+            rht: &no_rht,
         })
         .map_err(|e| qualification_dynamic("attention_project", label, e))?
         .r0)
@@ -914,6 +932,13 @@ fn qualify_attention_output(
     let result = match (&kernels.output, binding.tail) {
         (SublayerOutput::Residual(output_kernel), SublayerTail::Residual) => {
             let output_kernel = output_kernel.first();
+            let rht_out = semantic_i32(
+                charges,
+                &[0, binding.fused_rht_out()],
+                &[],
+                "attention_output",
+                label,
+            )?;
             output_kernel
                 .call(charges, attention_output::Args {
                     hidden: &fixture.residual,
@@ -923,6 +948,7 @@ fn qualify_attention_output(
                     unrounded: 0,
                     output_scale: &unit_scale(charges, output_kernel, "OS", ATTENTION, label)?,
                     output_bound: &any_row_bound(charges, output_kernel, "OB", ATTENTION, label)?,
+                    rht: &rht_out,
                 })
                 .map_err(|e| qualification_dynamic("attention_output", label, e))?
                 .value
@@ -1186,6 +1212,34 @@ pub(super) fn unit_scale<E: seismic::Entry>(
 ) -> Result<Tensor, CatalogFailure> {
     let extent = kernel.specialization().static_value(name).unwrap_or(0);
     semantic_ones(charges, Element::f32(), &[extent], entry, bindings)
+}
+
+/// A unit 2D routed accumulator scale `[S, R]` for `kernel`'s scale port
+/// whose statics are `s_name` and `r_name` (`[0, 0]` where absent).
+pub(super) fn unit_scale_2d<E: seismic::Entry>(
+    charges: &seismic::Charges,
+    kernel: &NativeKernel<E>,
+    s_name: &str,
+    r_name: &str,
+    entry: &'static str,
+    bindings: &str,
+) -> Result<Tensor, CatalogFailure> {
+    let s = kernel.specialization().static_value(s_name).unwrap_or(0);
+    let r = kernel.specialization().static_value(r_name).unwrap_or(0);
+    semantic_ones(charges, Element::f32(), &[s, r], entry, bindings)
+}
+
+/// A zero-row host marker `[0, mode]` for `kernel`'s static RHT mode port
+/// (`RHT` / `SRHT`, `0` where absent).
+pub(super) fn rht_mode_tag<E: seismic::Entry>(
+    charges: &seismic::Charges,
+    kernel: &NativeKernel<E>,
+    name: &str,
+    entry: &'static str,
+    bindings: &str,
+) -> Result<Tensor, CatalogFailure> {
+    let mode = kernel.specialization().static_value(name).unwrap_or(0);
+    semantic_zeros(charges, Element::i32(), &[0, mode], entry, bindings)
 }
 
 pub(super) fn semantic_f32(
@@ -1453,6 +1507,11 @@ fn pattern_source(representation: &str) -> Option<(Element, Vec<u8>)> {
         // Grid point 0 (every magnitude 1), no signs, scale codes 0 (odd
         // scale 1) and d = 1.
         "iq3s" => unit_packet(size, &[(0, &[0x00, 0x3c])]),
+        // UE4M3 block scale 0x38 (1.0), zero initial state and words (fixed
+        // point s = 0 -> [1, 8, -1, 4] * (2^planes - 1)), zero residual scale.
+        "el4p1" | "el4p2" | "el4p3" | "el4p4" | "el6" | "el8" => {
+            unit_packet(size, &[(0, &[0x38])])
+        }
         _ => return None,
     };
     Some((source, packet))
@@ -1683,11 +1742,20 @@ mod tests {
                 let extents = [3, columns(source)];
                 let bytes = pattern_bytes(element, source, &packet, &extents).unwrap();
                 let values = element.decode_host(&extents, &bytes).unwrap();
-                assert!(
-                    values.iter().all(|value| *value == 1.0),
-                    "{} {layout:?}",
-                    element.name()
-                );
+                if element.is_trellis() {
+                    assert!(
+                        values.iter().all(|value| value.is_finite())
+                            && values.iter().sum::<f64>() > 0.0,
+                        "{} {layout:?}",
+                        element.name()
+                    );
+                } else {
+                    assert!(
+                        values.iter().all(|value| *value == 1.0),
+                        "{} {layout:?}",
+                        element.name()
+                    );
+                }
             }
         }
     }

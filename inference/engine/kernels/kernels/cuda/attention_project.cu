@@ -14,28 +14,34 @@
 SEISMIC_PROGRAMMATIC_DEPENDENCY
 
 using Raw = projection::Input<ELEMENT_OF(SEISMIC_INPUT_NORM), projection::AllRows, SEISMIC_DIM_NM, SEISMIC_DIM_PT>;
-using Pro = projection::Operands<
+using BasePro = projection::Operands<
     projection::OperandRecipe<packets::W0_OPERAND_RECIPE, packets::W1_OPERAND_RECIPE, packets::W2_OPERAND_RECIPE,
                               packets::W3_OPERAND_RECIPE, packets::W4_OPERAND_RECIPE, packets::W5_OPERAND_RECIPE>::RECIPE,
     Raw>;
+using Pro = projection::WithRht<SEISMIC_STATIC_RHT, BasePro>;
 // A segment's result, after its weight's second-level scale where any
 // segment has a scale port (an absent port's factor is 1), published in Y
 // (segments 0..4) or IY (segment 5, indexer key).
 using Store = projection::Store<ELEMENT_OF(SEISMIC_ELEMENT_Y)>;
 using StoreIK = projection::Store<ELEMENT_OF(SEISMIC_ELEMENT_IY)>;
-using Scaling = projection::scaling<(SEISMIC_DIM_QS != 0 || SEISMIC_DIM_GS != 0 || SEISMIC_DIM_KS != 0 ||
-                                     SEISMIC_DIM_VS != 0)>;
-using Out = Scaling::type<Store>;
+using Out0 = projection::scaling<(SEISMIC_DIM_QS != 0), (SEISMIC_DIM_QS > 1), false>::type<Store>;
+using Out1 = projection::scaling<(SEISMIC_DIM_GS != 0), (SEISMIC_DIM_GS > 1), false>::type<Store>;
+using Out2 = projection::scaling<(SEISMIC_DIM_KS != 0), (SEISMIC_DIM_KS > 1), false>::type<Store>;
+using Out3 = projection::scaling<(SEISMIC_DIM_VS != 0), (SEISMIC_DIM_VS > 1), false>::type<Store>;
+using Out4 = projection::Store<ELEMENT_OF(SEISMIC_ELEMENT_Y)>;
+using Out5 = projection::Store<ELEMENT_OF(SEISMIC_ELEMENT_IY)>;
 
 // The six segments: rows, weights and results in segment order.
 #define SEGMENT_ROWS SEISMIC_DIM_Q, SEISMIC_DIM_GR, SEISMIC_DIM_K, SEISMIC_DIM_V, SEISMIC_DIM_IQ, SEISMIC_DIM_IK
 using Segments = projection::op::SegmentSet<
     1, projection::op::Types<packets::W0, packets::W1, packets::W2, packets::W3, packets::W4, packets::W5>,
-    projection::op::Types<Out, Out, Out, Out, Store, StoreIK>, projection::op::empty_mask(SEGMENT_ROWS)>;
+    projection::op::Types<Out0, Out1, Out2, Out3, Out4, Out5>, projection::op::empty_mask(SEGMENT_ROWS)>;
 
-#define SEGMENT_OUT(STORE, RESULT, STRIDE, SCALE, EXTENT)                                                 \
-    Scaling::wrap(STORE{RESULT, STRIDE, 0}, projection::scale_factor(SEISMIC_PTR(SCALE), EXTENT, 0, 0),   \
-                  1.0f)
+#define SEGMENT_OUT(STORE, RESULT, STRIDE, SCALE, EXTENT, SCALE_STRIDE)                                   \
+    projection::scaling<(EXTENT != 0), (EXTENT > 1), false>::wrap(                                        \
+        STORE{RESULT, STRIDE, 0},                                                                         \
+        projection::dense_scale_ref<(EXTENT > 1)>(SEISMIC_PTR(SCALE), EXTENT, SCALE_STRIDE),              \
+        projection::ScaleRef<false>{1.0f})
 
 #define PROJECTION_M SEISMIC_DIM_M
 #define PROJECTION_K SEISMIC_DIM_D
@@ -47,13 +53,13 @@ using Segments = projection::op::SegmentSet<
         SEISMIC_DIM_IQ == 0 || PACKETS_FORM_INT8(KERNEL_W4), SEISMIC_DIM_IK == 0 || PACKETS_FORM_INT8(KERNEL_W5)
 #define PROJECTION_WEIGHT_TYPES Segments::Weights
 #define PROJECTION_ROWS(g)                                                                                \
-    Pro {                                                                                                 \
+    projection::with_rht<SEISMIC_STATIC_RHT>(BasePro {                                                    \
         Raw {                                                                                             \
             reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_HIDDEN)), SEISMIC_HIDDEN_STRIDE_0,  \
                 SEISMIC_PTR(SEISMIC_BUFFER_INPUT_NORM), __uint_as_float((unsigned)SEISMIC_PARAM_EPSILON),  \
                 SEISMIC_DIM_D, projection::AllRows{}                                                      \
         }                                                                                                 \
-    }
+    })
 #define PROJECTION_STAGING SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_STAGED)
 #define PROJECTION_GROUPS SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_GROUPS)
 #define PROJECTION_SEGMENTS                                                                               \
@@ -66,15 +72,15 @@ using Segments = projection::op::SegmentSet<
              KERNEL_W4_AT(SEISMIC_PTR(SEISMIC_BUFFER_INDEXER_QUERY_WEIGHT)),                               \
              KERNEL_W5_AT(SEISMIC_PTR(SEISMIC_BUFFER_INDEXER_KEY_WEIGHT))},                                \
         {SEGMENT_OUT(Store, SEISMIC_RESULT_0_OUT, SEISMIC_RESULT_0_STRIDE_0, SEISMIC_BUFFER_QUERY_SCALE,   \
-                     SEISMIC_DIM_QS),                                                                      \
+                     SEISMIC_DIM_QS, SEISMIC_QUERY_SCALE_STRIDE_0),                                        \
          SEGMENT_OUT(Store, SEISMIC_RESULT_1_OUT, SEISMIC_RESULT_1_STRIDE_0, SEISMIC_BUFFER_GATE_SCALE,    \
-                     SEISMIC_DIM_GS),                                                                      \
+                     SEISMIC_DIM_GS, SEISMIC_GATE_SCALE_STRIDE_0),                                         \
          SEGMENT_OUT(Store, SEISMIC_RESULT_2_OUT, SEISMIC_RESULT_2_STRIDE_0, SEISMIC_BUFFER_KEY_SCALE,     \
-                     SEISMIC_DIM_KS),                                                                      \
+                     SEISMIC_DIM_KS, SEISMIC_KEY_SCALE_STRIDE_0),                                          \
          SEGMENT_OUT(Store, SEISMIC_RESULT_3_OUT, SEISMIC_RESULT_3_STRIDE_0, SEISMIC_BUFFER_VALUE_SCALE,   \
-                     SEISMIC_DIM_VS),                                                                      \
-         Store{SEISMIC_RESULT_4_OUT, SEISMIC_RESULT_4_STRIDE_0, 0},                                        \
-         StoreIK{SEISMIC_RESULT_5_OUT, SEISMIC_RESULT_5_STRIDE_0, 0}}                                      \
+                     SEISMIC_DIM_VS, SEISMIC_VALUE_SCALE_STRIDE_0),                                        \
+         Store{SEISMIC_RESULT_4_OUT, SEISMIC_RESULT_4_STRIDE_0},                                           \
+         StoreIK{SEISMIC_RESULT_5_OUT, SEISMIC_RESULT_5_STRIDE_0}}                                         \
     }
 
 #ifdef SEISMIC_FORMING_ATTENTION_PROJECT_STAGE

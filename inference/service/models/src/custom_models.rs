@@ -1727,6 +1727,49 @@ impl ModelContext<'_> {
                     architecture: None,
                 })
             });
+        let pending_files = explore_match
+            .map(|definition| {
+                let target = match &definition.configuration.bundle {
+                    ServableModelBundle::Standalone { package } => package,
+                    ServableModelBundle::SpeculativeDecoding { target, .. } => target,
+                };
+                let mut weight_files = target
+                    .files
+                    .iter()
+                    .filter(|file| file.role == ModelFileRole::Weights)
+                    .collect::<Vec<_>>();
+                weight_files.sort_by(|left, right| {
+                    let left_shard = target.shard_index(&left.id);
+                    let right_shard = target.shard_index(&right.id);
+                    (
+                        left_shard != Some(1),
+                        left_shard.unwrap_or(u32::MAX),
+                        left.path.as_path(),
+                    )
+                        .cmp(&(
+                            right_shard != Some(1),
+                            right_shard.unwrap_or(u32::MAX),
+                            right.path.as_path(),
+                        ))
+                });
+                weight_files
+                    .into_iter()
+                    .map(|file| LocalModelFile {
+                        path: file.path.clone(),
+                        size_bytes: 0,
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .filter(|files| !files.is_empty())
+            .unwrap_or_else(|| {
+                crate::candidate_files::split_set(added.path.as_str())
+                    .into_iter()
+                    .map(|path| LocalModelFile {
+                        path: PathBuf::from(path),
+                        size_bytes: 0,
+                    })
+                    .collect()
+            });
         Some(ProjectedModel {
             locations: Vec::new(),
             lineage_repository: Some(added.repository.as_str().to_owned()),
@@ -1746,13 +1789,7 @@ impl ModelContext<'_> {
                     .unwrap_or(variant_label),
                 variant_of,
                 developer,
-                files: crate::candidate_files::split_set(added.path.as_str())
-                    .into_iter()
-                    .map(|path| LocalModelFile {
-                        path: PathBuf::from(path),
-                        size_bytes: 0,
-                    })
-                    .collect(),
+                files: pending_files,
                 size_bytes: 0,
                 projector: None,
                 drafter_pending: drafter.is_none() && choice != DrafterChoice::None,

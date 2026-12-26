@@ -809,3 +809,130 @@ fn bank_mid_group_claim_scratch_does_not_mark_live_kept_records_overwritable() {
             && state.core.directory.host(lender).claimed() == 0
     });
 }
+
+/// Issues #807 / #847 regression:
+/// 1. During an active `Placer::Bank` compact partial lease, `Residency::refill_tier()`
+///    must NOT evict `Host::Kept` residents from later layers (which would force
+///    mid-group `claim_scratch` to extend into unleased `0..lent` records and
+///    stall behind `LeaseBarrier`).
+/// 2. On `!tier_copy_dma` (Metal), `Scratch::finish()` must increment
+///    `served_windows` so `describe()` reports `served 1/1` (not misleading
+///    `served 0/1`) and `describe_tables()` reports per-layer `rounds=req/ans`.
+#[test]
+fn bank_compact_lease_skips_refill_eviction_and_reports_served_windows_and_rounds() {
+    use crate::experts::conveyor::LentPool;
+
+    let lent = EXPERTS + ROUND_RECORDS as usize; // 10
+    let conveying = Conveying {
+        conveyed: ROUND_RECORDS,
+        lent,
+        bytes: RECORD,
+        scratch: true,
+    };
+    let tier = 10 + STAGING;
+    let harness = lending_windowed_passes_with_stacks_and_transport(
+        "bank-compact-refill-served",
+        EXPERTS,
+        u64::from(tier + lent as u32),
+        3,
+        3,
+        STAGING,
+        conveying,
+        tier,
+        Placer::Bank,
+        false,
+        0,
+        false,
+        EXPERTS,
+        1,
+        None,
+    );
+    {
+        let mut state = residency::lock(&harness.watcher.state);
+        state.scratch.conveyor.carrier.lending.pools = (0..3)
+            .map(|_| LentPool {
+                record: RECORD,
+                offset: EXPERTS as u64 * RECORD,
+                conveyor: RECORD,
+            })
+            .collect();
+        state.scratch.conveyor.carrier.lending.scratch = (0..3)
+            .map(|_| LentPool {
+                record: RECORD,
+                offset: 0,
+                conveyor: RECORD,
+            })
+            .collect();
+    }
+
+    let l0_keep: Vec<usize> = (0..EXPERTS).filter(|&e| e != 5).collect();
+    let all: Vec<usize> = (0..EXPERTS).collect();
+    for &(layer, list) in &[(0usize, &l0_keep), (1, &all), (2, &all)] {
+        for chunk in list.chunks(2) {
+            let s = harness.step();
+            for l in 0..3 {
+                if l == layer {
+                    harness.request_at(&s, l, chunk);
+                } else {
+                    harness.route_at(&s, l, &[]);
+                }
+            }
+            s.complete().unwrap();
+        }
+    }
+    eventually("23 of 24 experts resident before compact prompt", || {
+        (0..3usize)
+            .map(|l| (0..EXPERTS).filter(|&e| harness.layers[l].0.held(e).is_some()).count())
+            .sum::<usize>()
+            == 23
+    });
+
+    let prompt = harness.prompt_step();
+    harness.publish(&prompt, 0, &all);
+    let _ = harness.rounds_checked_compact(&prompt, 0);
+
+    {
+        let mut state = residency::lock(&harness.watcher.state);
+        assert!(
+            state.scratch.has_compact_lease(),
+            "small miss on Placer::Bank must activate a compact partial lease"
+        );
+        let lender = state.scratch.conveyor.lending().group;
+        let kept_before = (0..tier)
+            .filter(|&r| state.core.directory.host_kept_at(lender, r).is_some())
+            .count();
+        assert!(
+            state.core.directory.refill_short(),
+            "test setup must have refill_short() == true so refill_tier() would otherwise evict"
+        );
+        // Even if `refill_tier()` runs mid-group (e.g. triggered by a cut-in
+        // decode step), it must not evict `Host::Kept` residents during an
+        // active compact lease on `Placer::Bank`.
+        let _ = state.refill_tier();
+        let kept_after = (0..tier)
+            .filter(|&r| state.core.directory.host_kept_at(lender, r).is_some())
+            .count();
+        assert_eq!(
+            kept_after, kept_before,
+            "refill_tier must preserve Host::Kept hits while Placer::Bank compact lease is active"
+        );
+
+        let desc = state.scratch.describe();
+        assert!(
+            desc.contains("layer 0: taken 1, served 1/1"),
+            "finished non-DMA window must report served 1/1 in describe(), got: {desc}"
+        );
+        let tables = state.scratch.describe_tables(&state.core);
+        assert!(
+            tables.contains("layer 0:") && tables.contains("rounds="),
+            "describe_tables must report per-layer round counters, got: {tables}"
+        );
+    }
+
+    // Remaining layers must complete without mid-group extension deadlock.
+    for layer in 1..3 {
+        harness.publish(&prompt, layer, &all);
+        let _ = harness.rounds_checked_compact(&prompt, layer);
+    }
+    prompt.complete().unwrap();
+}

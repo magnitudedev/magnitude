@@ -118,16 +118,22 @@ native draft_rows for cpu from "cpu/draft_rows.rs":
 # are already normalized (K1 projection without a prologue).
 # A vocabulary projection of semantic, already-rounded feature rows. I=0
 # uses implicit canonical rows; I=1 gathers independent canonical rows for
-# each feature row. Both publish the same scaled/capped projection recipe.
-fn readout_project_rows[O, V, D, S, I, WS](features: &tensor[O, D] A,
+# each feature row. COARSE=1 projects only the Chunk-0 base planes of a
+# residual Elastic weight (`el6` -> `P0+P1`, `el8` -> `P0..P3`) in-place
+# without reading `codes_hi`, for zero-VRAM shortlist drafting. Both publish
+# the same scaled/capped projection recipe.
+fn readout_project_rows[O, V, D, S, I, WS, RHT, COARSE](features: &tensor[O, D] A,
     weight: &tensor[V, D] OW, token_rows: &tensor[O, I, S] i32,
-    weight_scale: &tensor[WS] f32, softcap: f32) -> tensor[O, S] f32
-    where S >= 1 and S <= V and I >= 0 and I <= 1 and WS >= 0 and WS <= 1:
+    weight_scale: &tensor[WS] f32, softcap: f32, rht: &host tensor[0, RHT] i32,
+    coarse: &host tensor[0, COARSE] i32) -> tensor[O, S] f32
+    where S >= 1 and S <= V and I >= 0 and I <= 1 and WS >= 0 and (WS <= 1 or WS == V) and RHT >= 0 and (RHT == 0 or (RHT <= 2 and D >= 256 and D % 256 == 0)) and COARSE >= 0 and (COARSE == 0 or (COARSE == 1 and I == 0)):
     # The feature rows are dense activations: staging them in A, as the
     # weight's operand rows (an exact copy unless the weight is NVFP4),
     # states that domain, which the CUDA forms' A staging requires.
+    let mut rotated = tensor[O, D] A
+    apply_static_rht(features, rotated, i32(RHT))
     let mut rows = tensor[O, D] A
-    operand_rows(features, operands(weight), rows)
+    operand_rows(rotated, operands(weight), rows)
     let mut logits = tensor[O, S] f32
     parallel for row in 0..O:
         parallel for col in 0..S:
@@ -137,9 +143,16 @@ fn readout_project_rows[O, V, D, S, I, WS](features: &tensor[O, D] A,
             if token < 0 or token >= i32(V):
                 logits[row, col] = -inf
             else:
-                let mut value = reduce(f32(rows[row]) * f32(weight[token]), 0, sum)
+                let mut value = f32(0.0)
+                if COARSE == 1:
+                    for k in 0..D:
+                        value = value + f32(rows[row, k]) * quantized_coarse_value(weight, token, k)
+                else:
+                    value = reduce(f32(rows[row]) * f32(weight[token]), 0, sum)
                 if WS == 1:
                     value = value * weight_scale[0]
+                if WS > 1:
+                    value = value * weight_scale[token]
                 logits[row, col] = cap_logit(value, softcap)
     return logits
 
@@ -150,10 +163,11 @@ fn readout_project_rows[O, V, D, S, I, WS](features: &tensor[O, D] A,
 # each feature row an expert over the S rows it selects, at the GEMV mapping
 # the readout ran before.
 native readout_project_rows for metal from "metal/readout_project_rows.metal":
-    static (V, D, S, I, WS)
+    static (V, D, S, I, WS, RHT, COARSE)
+    where (RHT == 0 or operands(OW) == 0) and (COARSE == 0 or (axis(OW, CODES) == 8 and axis(OW, CODE_HIGH_BITS) > 0))
     project dense single (weight) gathered token_rows
-    scratch staged bytes (O * D * 2) when I == 0 and (O > PROJECTION_GEMV_MAX_M or O >= MATRIX_FROM) and ((operands(OW) == 1 or operands(OW) == 2) or operands(OW) == 3)
-    launch readout_project_rows_stage before batch when I == 0 and (O > PROJECTION_GEMV_MAX_M or O >= MATRIX_FROM) and ((operands(OW) == 1 or operands(OW) == 2) or operands(OW) == 3):
+    scratch staged bytes (O * D * 2) when I == 0 and (O > PROJECTION_GEMV_MAX_M or O >= MATRIX_FROM) and (RHT != 0 or operands(OW) == 1 or operands(OW) == 2 or operands(OW) == 3)
+    launch readout_project_rows_stage before batch when I == 0 and (O > PROJECTION_GEMV_MAX_M or O >= MATRIX_FROM) and (RHT != 0 or operands(OW) == 1 or operands(OW) == 2 or operands(OW) == 3):
         staging
         threadgroups (O, 1, 1)
         threads_per_threadgroup (256, 1, 1)
@@ -164,22 +178,41 @@ native readout_project_rows for metal from "metal/readout_project_rows.metal":
 # expert over the S rows it selects, read in 16-row tiles of the selection
 # (`projection::Gathered`).
 native readout_project_rows for cuda from "cuda/readout_project_rows.cu":
-    static (V, D, S, I, WS)
+    static (V, D, S, I, WS, RHT, COARSE)
+    let RHT_SHARED_RESERVE = 9216 + form(OW, GEMV_RECORDS) * 8192 + (1 - form(OW, GEMV_RECORDS)) * form(OW, S8_ENTRIES) * (16384 - 12288 * min(1, axis(OW, CODES) / 8))
+    where (RHT == 0 or operands(OW) == 0) and (COARSE == 0 or (axis(OW, CODES) == 8 and axis(OW, CODE_HIGH_BITS) > 0))
     project dense single (weight) gathered token_rows
     restate arithmetic SPLIT in [1, 2] default 1
+    scratch rht_staged bytes (O * D * 2) when RHT != 0 and (I > 0 or O <= 16 or INT8 == 0)
+    launch readout_project_rows_rht_stage before gemv when RHT != 0 and ((I == 0 and (O > 1 or D * SHARED_ROW_PAIR_BYTES / 2 + RHT_SHARED_RESERVE > device.shared_bytes_per_group) and (O <= 16 or INT8 == 0)) or (I > 0 and D * SHARED_ROW_PAIR_BYTES / 2 + RHT_SHARED_RESERVE > device.shared_bytes_per_group)):
+        reads (INT8, OPERAND)
+        staging
+        threadgroups (O, 1, 1)
+        threads_per_threadgroup (256, 1, 1)
 
 # Vulkan: as Metal, where I is 0 the `dense` projection (single) over the
 # feature rows and the weight's first S rows, where I is 1 the routed
 # `choice` (`gather_choice`). Every GEMV grid stays within the 65535-group
 # floor.
 native readout_project_rows for vulkan from "vulkan/readout_project_rows.comp":
-    static (V, D, S, I, WS)
-    where (I > 0 or ceil_div(S, SIMDGROUPS * ROWS * 32 / LANES) <= device.max_grid_x) and (I == 0 or ceil_div(S, GATHER_SIMDGROUPS * GATHER_ROWS * 32 / GATHER_LANES) <= device.max_grid_x)
+    static (V, D, S, I, WS, RHT, COARSE)
+    where (I > 0 or ceil_div(S, SIMDGROUPS * ROWS * 32 / LANES) <= device.max_grid_x) and (I == 0 or ceil_div(S, GATHER_SIMDGROUPS * GATHER_ROWS * 32 / GATHER_LANES) <= device.max_grid_x) and (RHT == 0 or operands(OW) == 0) and (COARSE == 0 or (axis(OW, CODES) == 8 and axis(OW, CODE_HIGH_BITS) > 0))
+    scratch rht_staged bytes (O * D * 2) when I == 0 and RHT != 0 and (O > PROJECTION_GEMV_MAX_M or (O >= 5 and axis(OW, CODES) == 8 and S < 65536))
     project dense single (weight) gathered token_rows
+    launch readout_project_rows_rht_stage before gemv8 when I == 0 and RHT != 0 and (O > PROJECTION_GEMV_MAX_M or (O >= 5 and device.matrix == 1 and axis(OW, CODES) == 8 and S < 65536)):
+        staging
+        threadgroups (O, 1, 1)
+        threads_per_threadgroup (256, 1, 1)
 
 native readout_project_rows for cpu from "cpu/readout_project_rows.rs":
-    static (WS, I)
+    static (WS, I, RHT, COARSE)
+    where (RHT == 0 or operands(OW) == 0) and (COARSE == 0 or (axis(OW, CODES) == 8 and axis(OW, CODE_HIGH_BITS) > 0))
     project quantized tiled (OW) over (O, D) operand (features tiles (I == 0))
+    scratch rht_rows bytes (O * D * 4) when RHT != 0
+    scratch rht_quantized bytes (max(ceil_div(O, Q8_ROWS) * Q8_ROWS * Q8_BYTES * ceil_div(D, Q8_VALUES), BF16_TILES * min(1, O / 16) * ceil_div(O, 16) * ceil_div(D, 32) * 1024)) when RHT != 0 and INT8 == 1
+    launch readout_project_rows_rht when RHT != 0:
+        threadgroups (O, 1, 1)
+        threads_per_threadgroup (1, 1, 1)
     launch readout_project_rows_rows:
         threadgroups (ceil_div(S, ROWS), 1, 1)
         threads_per_threadgroup (1, 1, 1)

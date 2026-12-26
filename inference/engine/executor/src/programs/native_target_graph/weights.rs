@@ -52,9 +52,10 @@ pub(crate) struct WeightView<D = Dim> {
     /// Its resident shape: a streamed table's slots', a banked stack's
     /// group's records'.
     pub shape: Vec<D>,
-    /// Its second-level scale's resident extent `S` (`WeightScalePlan`), of
-    /// a weight with one: 1 for a matrix, its matrices for a stack.
-    pub scale: Option<D>,
+    /// Its second-level scale's resident shape (`WeightScalePlan::resident_shape`),
+    /// of a weight with one: `[1]` or `[N]` for a matrix, `[E]` for a router-folded
+    /// `ExpertDown` scalar scale, `[E, 1]` or `[E, N]` for a 2D routed scale.
+    pub scale: Option<Vec<D>>,
     /// Its packing bound's extent `B`, of a weight with one.
     pub bound: Option<D>,
     /// The shape `[R, F]` of a streamed table's directory; `[0, 1]` of a
@@ -95,7 +96,7 @@ impl WeightView<u64> {
             holding,
             progressive: plan.progressive_depth(),
             shape: plan.shape.clone(),
-            scale: plan.scale.as_ref().map(|scale| scale.extent),
+            scale: plan.scale.as_ref().map(crate::planning::WeightScalePlan::resident_shape),
             bound: (plan.bound != 0).then_some(plan.bound),
             directory: plan.directory_shape(),
             home,
@@ -113,7 +114,7 @@ impl<D> Numbers<D> for WeightView<D> {
             holding: self.holding,
             progressive: self.progressive,
             shape: self.shape.map(&mut *f),
-            scale: self.scale.map(&mut *f),
+            scale: self.scale.map(|shape| shape.map(&mut *f)),
             bound: self.bound.map(&mut *f),
             directory: self.directory.map(&mut *f),
             home: self.home.map(&mut *f),
@@ -513,7 +514,7 @@ pub(crate) fn weight_port<G: GraphDraft>(
     let port = match part {
         WeightPart::Values => graph.weight_port(view.resident, &view.shape),
         WeightPart::Scale => match view.scale {
-            Some(extent) => graph.port(Element::f32(), &[extent]),
+            Some(shape) => graph.port(Element::f32(), &shape),
             None => return Err(format!("planned weight {role:?} has no second-level scale").into()),
         },
         WeightPart::Bound => match view.bound {
@@ -984,17 +985,18 @@ pub(crate) struct ScaledWeight {
 }
 
 /// A weight's second-level scale as an entry's accumulator-scale port binds
-/// it (`[S] f32`): its resident scale and the S values it holds (1 per
-/// tensor), or the graph's absent operand at S = 0 where the weight has
-/// none (`GraphConstant::absent`: never read).
+/// it: 1D `[extent]` for dense/router-folded scales, or 2D `[extent, rows]`
+/// for routed expert scale ports (`rows` is `0` absent, `1` per-expert scalar,
+/// `N` per-row).
 #[derive(Clone)]
 pub(crate) struct WeightScale {
     pub tensor: WorkflowTensor,
     pub extent: Dim,
+    pub rows: Dim,
 }
 
 impl WeightScale {
-    /// The second-level scale of the planned weight of `role`.
+    /// The second-level scale of the planned dense weight of `role` (`[WS]`).
     pub(crate) fn planned<G: GraphDraft>(
         graph: &mut G,
         weights: &(impl PlannedWeights + ?Sized),
@@ -1005,13 +1007,13 @@ impl WeightScale {
         let (port, extent) = weight_scale_port(graph, weights, role, ports, constants)?;
         Ok(Self {
             tensor: port.tensor().clone(),
+            rows: extent.clone(),
             extent,
         })
     }
 
-    /// The per-expert second-level scales of the stacked expert weight of
-    /// `role` (a routed entry's per-expert scale port: E values), or the
-    /// absent operand where it has none.
+    /// The 2D routed scale of the stacked expert weight of `role` (`[S, R]`),
+    /// or the rank-2 absent operand `[0, 0]` where it has none.
     pub(crate) fn per_expert<G: GraphDraft>(
         graph: &mut G,
         weights: &(impl PlannedWeights + ?Sized),
@@ -1020,17 +1022,65 @@ impl WeightScale {
         constants: &mut Vec<GraphConstant>,
     ) -> Result<Self, GraphError> {
         match weights.weight(role)?.scale {
-            None => Self::absent(graph, constants),
-            Some(extent) => Ok(Self {
-                tensor: weight_port(graph, weights, role, WeightPart::Scale, ports)?
-                    .tensor()
-                    .clone(),
-                extent,
-            }),
+            None => Self::absent_2d(graph, constants),
+            Some(shape) => match shape.as_slice() {
+                [extent, rows] => Ok(Self {
+                    tensor: weight_port(graph, weights, role, WeightPart::Scale, ports)?
+                        .tensor()
+                        .clone(),
+                    extent: extent.clone(),
+                    rows: rows.clone(),
+                }),
+                _ => Err(format!("{role:?} has a rank-{} scale at a 2D routed scale port", shape.len()).into()),
+            },
         }
     }
 
-    /// No scale: the graph's absent operand.
+    /// An `ExpertDown` scale for the router's 1D `[ES]` port: bound only when
+    /// resident as rank-1 `[E]` (per-expert scalar folded into router weights);
+    /// returns absent `[0]` when unscaled or when resident as rank-2 `[E, H]`.
+    pub(crate) fn down_for_route<G: GraphDraft>(
+        graph: &mut G,
+        weights: &(impl PlannedWeights + ?Sized),
+        role: WeightRole,
+        ports: &mut Vec<(WeightPort, NativePort)>,
+        constants: &mut Vec<GraphConstant>,
+    ) -> Result<Self, GraphError> {
+        match weights.weight(role)?.scale {
+            Some(shape) if shape.len() == 1 => Ok(Self {
+                tensor: weight_port(graph, weights, role, WeightPart::Scale, ports)?
+                    .tensor()
+                    .clone(),
+                extent: shape[0].clone(),
+                rows: Dim::from(1),
+            }),
+            _ => Self::absent(graph, constants),
+        }
+    }
+
+    /// An `ExpertDown` scale for the down projection's 2D `[DS, DR]` port:
+    /// bound only when resident as rank-2 `[E, H]` (per-row, not folded into
+    /// router weights); returns absent `[0, 0]` when unscaled or router-folded.
+    pub(crate) fn down_for_epilogue<G: GraphDraft>(
+        graph: &mut G,
+        weights: &(impl PlannedWeights + ?Sized),
+        role: WeightRole,
+        ports: &mut Vec<(WeightPort, NativePort)>,
+        constants: &mut Vec<GraphConstant>,
+    ) -> Result<Self, GraphError> {
+        match weights.weight(role)?.scale {
+            Some(shape) if shape.len() == 2 => Ok(Self {
+                tensor: weight_port(graph, weights, role, WeightPart::Scale, ports)?
+                    .tensor()
+                    .clone(),
+                extent: shape[0].clone(),
+                rows: shape[1].clone(),
+            }),
+            _ => Self::absent_2d(graph, constants),
+        }
+    }
+
+    /// No 1D scale: the graph's absent `[0]` operand.
     pub(crate) fn absent<G: GraphDraft>(
         graph: &mut G,
         constants: &mut Vec<GraphConstant>,
@@ -1038,6 +1088,19 @@ impl WeightScale {
         Ok(Self {
             tensor: GraphConstant::absent(graph, constants)?.tensor().clone(),
             extent: Dim::from(0),
+            rows: Dim::from(0),
+        })
+    }
+
+    /// No 2D scale: the graph's absent `[0, 0]` operand.
+    pub(crate) fn absent_2d<G: GraphDraft>(
+        graph: &mut G,
+        constants: &mut Vec<GraphConstant>,
+    ) -> Result<Self, GraphError> {
+        Ok(Self {
+            tensor: GraphConstant::absent_2d(graph, constants)?.tensor().clone(),
+            extent: Dim::from(0),
+            rows: Dim::from(0),
         })
     }
 }
@@ -1201,7 +1264,8 @@ pub(crate) fn scaled_weight_ports<G: GraphDraft>(
     Ok((weight, scale, extent))
 }
 
-/// Register the accumulator-scale operand, including its absent lifetime.
+/// Register the 1D dense accumulator-scale operand (`[0]`, `[1]`, or `[N]`),
+/// including its absent lifetime.
 pub(crate) fn weight_scale_port<G: GraphDraft>(
     graph: &mut G,
     weights: &(impl PlannedWeights + ?Sized),
@@ -1211,8 +1275,10 @@ pub(crate) fn weight_scale_port<G: GraphDraft>(
 ) -> Result<(NativePort, Dim), GraphError> {
     match weights.weight(role)?.scale {
         None => Ok((GraphConstant::absent(graph, constants)?, Dim::from(0))),
-        Some(extent) if extent.equals(1) => Ok((weight_port(graph, weights, role, WeightPart::Scale, ports)?, extent)),
-        Some(_) => Err(format!("{role:?} has a per-matrix scale at a per-tensor port").into()),
+        Some(shape) => match shape.as_slice() {
+            [extent] => Ok((weight_port(graph, weights, role, WeightPart::Scale, ports)?, extent.clone())),
+            _ => Err(format!("{role:?} has a rank-{} scale at a 1D scale port", shape.len()).into()),
+        },
     }
 }
 

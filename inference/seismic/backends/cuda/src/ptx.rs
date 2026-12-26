@@ -1888,6 +1888,7 @@ impl<'a> Emitter<'a> {
             }
             PlaneEncoding::Packed { .. }
             | PlaneEncoding::Grid(_)
+            | PlaneEncoding::Trellis(_)
             | PlaneEncoding::SignedLocal { .. } => {
                 self.packed_field(&base, &entry, plane.entry_bits)
             }
@@ -3699,6 +3700,15 @@ impl DecodeDomain for PtxDecode<'_, '_> {
         grid: &'static GridCodes,
     ) -> Result<String, Self::Error> {
         Ok(self.emitter.grid_code(raw, lane, grid))
+    }
+
+    fn interpret_trellis_code(
+        &mut self,
+        _words_plane: &seismic_lang::registry::PlaneSchema,
+        _init_plane: &seismic_lang::registry::PlaneSchema,
+        _trellis: &'static seismic_lang::registry::TrellisCodes,
+    ) -> Result<String, Self::Error> {
+        panic!("trellis packet decode runs through native row layouts")
     }
 
     fn decode_float_code(

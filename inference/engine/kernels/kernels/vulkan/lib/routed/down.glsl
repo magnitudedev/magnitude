@@ -28,6 +28,27 @@
 // columns), so fewer than a subgroup keep every lane loading.
 #define DOWN_LANES SEISMIC_TUNE_LANES
 
+float routed_down_scale_at(uint64_t expert, uint n) {
+#if SEISMIC_STATIC_DS != 0
+    if (SEISMIC_DIM_DR > 1ul) {
+        return element_f32_at(SEISMIC_PTR(SEISMIC_BUFFER_DOWN_SCALE)
+            + (expert * SEISMIC_DOWN_SCALE_STRIDE_0 + uint64_t(n) * SEISMIC_DOWN_SCALE_STRIDE_1) * 4ul);
+    }
+    return element_f32_at(SEISMIC_PTR(SEISMIC_BUFFER_DOWN_SCALE) + expert * SEISMIC_DOWN_SCALE_STRIDE_0 * 4ul);
+#else
+    return 1.0;
+#endif
+}
+
+void routed_down_scale_acc0(inout projection_gemv_acc acc, uint64_t expert, uint first, uint hidden) {
+#if SEISMIC_STATIC_DS != 0
+    if (0u < DOWN_R && first + 0u < hidden) acc.lo0.x *= routed_down_scale_at(expert, first + 0u);
+    if (1u < DOWN_R && first + 1u < hidden) acc.lo1.x *= routed_down_scale_at(expert, first + 1u);
+    if (2u < DOWN_R && first + 2u < hidden) acc.lo2.x *= routed_down_scale_at(expert, first + 2u);
+    if (3u < DOWN_R && first + 3u < hidden) acc.lo3.x *= routed_down_scale_at(expert, first + 3u);
+#endif
+}
+
 // Choice (m, k)'s projection sums of workgroup tile `tile` into `TOTALS_ACC`
 // (`projection_gemv_acc`): zero where the device computes nothing of it.
 // Expanded via macro so `barrier()` and subgroup ops stay in the entry
@@ -39,10 +60,11 @@
         const uint _rdc_hidden = uint(SEISMIC_DIM_H); \
         const uint _rdc_bytes = ELEMENT_BYTES(ROUTED_ACT); \
         projection_gemv_acc _rdc_unused; \
+        const int _rdc_expert = element_i32_at(SEISMIC_PTR(SEISMIC_BUFFER_ROUTES) \
+            + (_rdc_m * SEISMIC_ROUTES_STRIDE_0 + _rdc_k * SEISMIC_ROUTES_STRIDE_1) * 4ul); \
         const slab_source _rdc_src = routed_decode_source(SEISMIC_PTR(SEISMIC_BUFFER_SOURCES), ROUTED_SOURCE_ROWS, \
             SEISMIC_SOURCES_STRIDE_0, SEISMIC_SOURCES_STRIDE_1, SEISMIC_SOURCES_STRIDE_2, _rdc_m, _rdc_k, \
-            element_i32_at(SEISMIC_PTR(SEISMIC_BUFFER_ROUTES) \
-                + (_rdc_m * SEISMIC_ROUTES_STRIDE_0 + _rdc_k * SEISMIC_ROUTES_STRIDE_1) * 4ul)); \
+            _rdc_expert); \
         if (slab_source_none(_rdc_src)) { \
             TOTALS_ACC = projection_gemv_acc_zero(); \
         } else { \
@@ -54,6 +76,8 @@
                 SEISMIC_PTR(SEISMIC_BUFFER_TIER_DOWN)), _rdc_src, PACKETS_W0_STACKED_ROWS, uint(SEISMIC_DIM_F)); \
             projection_gemv_sums(PACKETS_W0, PACKETS_W0, false, DOWN_R, DOWN_LANES, 1u, false, false, PROJECTION_NORM_NONE, \
                 _rdc_x, _rdc_down, _rdc_down, 1u, _rdc_hidden, uint(SEISMIC_DIM_F), _rdc_tile, TOTALS_ACC, _rdc_unused); \
+            routed_down_scale_acc0(TOTALS_ACC, uint64_t(_rdc_expert), \
+                projection_gemv_first_row(DOWN_R, DOWN_LANES, _rdc_tile), _rdc_hidden); \
         } \
     } while (false)
 
@@ -124,6 +148,7 @@
             if (_dpr_n < hidden && SEISMIC_LANE % DOWN_LANES == (R)) {                                                 \
                 float _dpr_v;                                                                                          \
                 PROJECTION_GEMV_ACC_GET(totals, (R), (I), _dpr_v);                                                     \
+                _dpr_v *= routed_down_scale_at(uint64_t(entry.expert), _dpr_n);                                        \
                 ROUTED_PROJECTED_PUT((M_VAL), (K_VAL), uint64_t(_dpr_n), _dpr_v);                                      \
             }                                                                                                          \
         }                                                                                                              \

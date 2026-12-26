@@ -612,6 +612,139 @@ struct Entries<3> {
     }
 };
 
+// Elastic Matryoshka SignSwap trellis code planes: PLANES (1..4) binary-weighted
+// L=10, K=4, V=4 trellis streams per 256-value superblock (8 packets of 32
+// values, PLANES LE u32 words per packet = 4 * PLANES bytes/packet in `codes`,
+// and ceil(10 * PLANES / 8) bytes of packed 10-bit initial states per superblock
+// in `scales`).
+template <uint PLANES, uint RES_BITS>
+struct TrellisWords {
+    uint w[PLANES];
+    uint carry[PLANES];
+    uint res[RES_BITS];
+    float rel_scale;
+};
+template <uint PLANES>
+struct TrellisWords<PLANES, 0u> {
+    uint w[PLANES];
+    uint carry[PLANES];
+};
+
+template <uint PLANES, uint RES_BITS = 0u>
+struct TrellisPlanes {
+    static_assert(PLANES >= 1u && PLANES <= 4u, "Elastic trellis has 1 to 4 planes");
+    static_assert(RES_BITS == 0u || RES_BITS == 2u || RES_BITS == 4u, "Elastic residual is 0, 2, or 4 bits");
+    static constant constexpr uint planes = PLANES;
+    static constant constexpr uint res_bits = RES_BITS;
+    static constant constexpr uint init_bytes = (10u * PLANES + 7u) / 8u;
+    static constant constexpr uint unit_bytes = 4u * PLANES;
+    static constant constexpr uint res_unit_bytes = 4u * RES_BITS;
+    typedef TrellisWords<PLANES, RES_BITS> words;
+    static void load_res(weight_bytes row, Rows16 layout, uint p, thread words &out) {
+        if constexpr (RES_BITS == 2u) {
+            const uint2 r = *slab::as<uint2>(layout.at(row, layout.high, 8ul, p));
+            out.res[0] = r.x;
+            out.res[1] = r.y;
+        } else if constexpr (RES_BITS == 4u) {
+            const uint4 r = *slab::as<uint4>(layout.at(row, layout.high, 16ul, p));
+            out.res[0] = r.x;
+            out.res[1] = r.y;
+            out.res[2] = r.z;
+            out.res[3] = r.w;
+        }
+    }
+    static float read_rel_scale(weight_bytes row, Rows16 layout, uint p) {
+        if constexpr (RES_BITS > 0u) {
+            const uchar raw = layout.super_at(row, ulong(p >> 3) * 2ul + 1ul)[0] & 0x7fu;
+            const uint e = uint(raw) >> 3, m = uint(raw) & 7u;
+            const float normal = as_type<float>(((e + 116u) << 23) | (m << 20));
+            return raw == 0x7fu ? as_type<float>(0x7fc00000u) : e == 0u ? float(m) * (1.0f / 8192.0f) : normal;
+        } else {
+            return 0.0f;
+        }
+    }
+    static void load_init(weight_bytes at, thread uint (&carry)[PLANES]) {
+        ulong bits = 0ul;
+        if constexpr (PLANES == 1u) {
+            // init_bytes == 2: 2-byte aligned, single ushort load.
+            bits = ulong(*slab::as<ushort>(at));
+        } else {
+            _Pragma("clang loop unroll(full)")
+            for (uint i = 0; i < init_bytes; ++i)
+                bits |= ulong(at[i]) << (8u * i);
+        }
+        _Pragma("clang loop unroll(full)")
+        for (uint k = 0; k < PLANES; ++k)
+            carry[k] = uint((bits >> (10u * k)) & 0x3fful);
+    }
+    static void load_words(weight_bytes at, thread uint (&w)[PLANES]) {
+        if constexpr (PLANES == 1u) {
+            w[0] = *slab::as<uint>(at);
+        } else if constexpr (PLANES == 2u) {
+            const uint2 v = *slab::as<uint2>(at);
+            w[0] = v.x;
+            w[1] = v.y;
+        } else if constexpr (PLANES == 4u) {
+            const uint4 v = *slab::as<uint4>(at);
+            w[0] = v.x;
+            w[1] = v.y;
+            w[2] = v.z;
+            w[3] = v.w;
+        } else {
+            _Pragma("clang loop unroll(full)")
+            for (uint k = 0; k < PLANES; ++k)
+                w[k] = *slab::as<uint>(at + ulong(4u * k));
+        }
+    }
+    static void load_prev_carry(weight_bytes prev, thread uint (&carry)[PLANES]) {
+        uint pw[PLANES];
+        load_words(prev, pw);
+        _Pragma("clang loop unroll(full)")
+        for (uint k = 0; k < PLANES; ++k)
+            carry[k] = pw[k] & 0x3ffu;
+    }
+    // Load packet `p` of a row owned cooperatively by a `LANES`-wide lane group
+    // (`sub = lane % LANES`, consecutive lanes owning consecutive packets):
+    // shares `carry` from `lane - 1` via `simd_shuffle_up` whenever `sub != 0`
+    // and `(p & 7u) != 0u`, halving global weight loads.
+    static words load_simd(weight_bytes row, Rows16 layout, uint p, uint sub) {
+        words out;
+        load_words(layout.at(row, layout.codes, ulong(unit_bytes), p), out.w);
+        uint up[PLANES];
+        _Pragma("clang loop unroll(full)")
+        for (uint k = 0; k < PLANES; ++k)
+            up[k] = metal::simd_shuffle_up(out.w[k], 1) & 0x3ffu;
+        if ((p & 7u) == 0u) {
+            load_init(layout.scale_at(row, ulong(p >> 3) * ulong(init_bytes)), out.carry);
+        } else if (sub != 0u) {
+            _Pragma("clang loop unroll(full)")
+            for (uint k = 0; k < PLANES; ++k)
+                out.carry[k] = up[k];
+        } else {
+            load_prev_carry(layout.at(row, layout.codes, ulong(unit_bytes), p - 1u), out.carry);
+        }
+        if constexpr (RES_BITS > 0u) {
+            load_res(row, layout, p, out);
+            out.rel_scale = read_rel_scale(row, layout, p);
+        }
+        return out;
+    }
+    static words load(weight_bytes row, Rows16 layout, uint p) {
+        words out;
+        load_words(layout.at(row, layout.codes, ulong(unit_bytes), p), out.w);
+        if ((p & 7u) == 0u) {
+            load_init(layout.scale_at(row, ulong(p >> 3) * ulong(init_bytes)), out.carry);
+        } else {
+            load_prev_carry(layout.at(row, layout.codes, ulong(unit_bytes), p - 1u), out.carry);
+        }
+        if constexpr (RES_BITS > 0u) {
+            load_res(row, layout, p, out);
+            out.rel_scale = read_rel_scale(row, layout, p);
+        }
+        return out;
+    }
+};
+
 // Interpretations of codes: a step's codes (`codes`) and the exact values of
 // two (`pair`), with the code of value zero (`zero`, 0 where codes are their
 // values). A linear code is its bytes with MASK flipped (two's complement
@@ -879,6 +1012,343 @@ struct Grid {
     }
 };
 
+// Elastic Matryoshka SignSwap trellis interpretation: borrow-free
+// `0x10101010u - b` sign-swap over the 4 KiB pre-hashed `LUT1024_OFF8` table
+// (`grids::table<GRID>::points()`) and carry-free `(acc << 1) + pk` binary
+// shift-add across PLANES planes (`offset = 8 * ((1 << PLANES) - 1)`).
+template <uint PLANES, uint GRID, uint RES_BITS = 0u>
+struct Trellis {
+    static_assert(PLANES >= 1u && PLANES <= 4u, "Elastic trellis has 1 to 4 planes");
+    static_assert(RES_BITS == 0u || RES_BITS == 2u || RES_BITS == 4u, "Elastic residual is 0, 2, or 4 bits");
+    static constant constexpr uint planes = PLANES;
+    static constant constexpr uint res_bits = RES_BITS;
+    static constant constexpr uint grid = GRID;
+    static constant constexpr int offset = 8 * ((1 << PLANES) - 1);
+    static constant constexpr int zero = 0;
+    // Decode 4 consecutive weights of quad q (0..7) into 4 unsigned bytes in
+    // `[0 .. 2 * offset]` (`value + offset`), using zero-imul register bit-spread
+    // (avoiding both 0.30x-rate 32-bit `imul` and divergent constant-memory
+    // `sign_bytes[16]` serialization on Apple GPUs), borrow-free
+    // `0x10101010u - b`, and carry-free `(acc << 1) + pk`.
+    // Decode 4 consecutive weights of quad q (0..7) into 4 unsigned bytes in
+    // `[0 .. 2 * offset]` (`value + offset`), keeping all 4 weights packed in
+    // one 32-bit SWAR register across `PLANES` planes (`(acc << 1) + pk`),
+    // using zero-imul register bit-spread so the `constant` L1 gather port is
+    // never contended when `lut` is staged in 32-bank threadgroup memory.
+    template <typename LutPtr>
+    static uint quad_off_from(LutPtr lut, thread const uint (&w)[PLANES], thread const uint (&carry)[PLANES], uint q) {
+        uint acc = 0u;
+        _Pragma("clang loop unroll(full)")
+        for (uint k = 0; k < PLANES; ++k) {
+            uint idx, s;
+            if (q >= 3u) {
+                idx = metal::extract_bits(w[k], 28u - 4u * q, 10u);
+                s = metal::extract_bits(w[k], 38u - 4u * q, 4u);
+            } else if (q == 0u) {
+                idx = ((carry[k] << 4u) | (w[k] >> 28u)) & 0x3ffu;
+                s = carry[k] >> 6u;
+            } else if (q == 1u) {
+                idx = ((carry[k] << 8u) | (w[k] >> 24u)) & 0x3ffu;
+                s = (carry[k] >> 2u) & 0xfu;
+            } else {
+                const uint raw = (carry[k] << 12u) | (w[k] >> 20u);
+                idx = raw & 0x3ffu;
+                s = (raw >> 10u) & 0xfu;
+            }
+            const uint b = lut[idx];
+            s |= s << 14;
+            s = (s | (s << 7)) & 0x01010101u;
+            const uint pk = (b ^ ((s << 5) - s)) - ((s << 4) - s);
+            acc = k == 0u ? pk : ((acc << 1) + pk);
+        }
+        return acc;
+    }
+    // Branchless runtime-quarter (`quarter in 0..3`, decoding quads `2*quarter`
+    // and `2*quarter + 1`) SWAR decode for `TrellisCoop`: avoids the 4-way
+    // divergent `q < 3` branch.
+    template <typename LutPtr>
+    static void quarter_off_from(LutPtr lut, thread const uint (&w)[PLANES], thread const uint (&carry)[PLANES],
+        uint quarter, thread uint &q0, thread uint &q1) {
+        const uint rshift0 = 28u - 8u * quarter;
+        const uint rshift1 = 24u - 8u * quarter;
+        const bool q_zero = (quarter == 0u);
+        uint acc0 = 0u, acc1 = 0u;
+        _Pragma("clang loop unroll(full)")
+        for (uint k = 0; k < PLANES; ++k) {
+            const uint raw0 = uint(as_type<ulong>(uint2(w[k], carry[k])) >> rshift0);
+            const uint b0 = lut[raw0 & 0x3ffu];
+            uint s0 = (raw0 >> 10u) & 0xfu;
+            s0 |= s0 << 14;
+            s0 = (s0 | (s0 << 7)) & 0x01010101u;
+            const uint pk0 = (b0 ^ ((s0 << 5) - s0)) - ((s0 << 4) - s0);
+            acc0 = k == 0u ? pk0 : ((acc0 << 1) + pk0);
+
+            const uint raw1 = (q_zero ? (carry[k] << 8u) : 0u) | (w[k] >> rshift1);
+            const uint b1 = lut[raw1 & 0x3ffu];
+            uint s1 = (raw1 >> 10u) & 0xfu;
+            s1 |= s1 << 14;
+            s1 = (s1 | (s1 << 7)) & 0x01010101u;
+            const uint pk1 = (b1 ^ ((s1 << 5) - s1)) - ((s1 << 4) - s1);
+            acc1 = k == 0u ? pk1 : ((acc1 << 1) + pk1);
+        }
+        q0 = acc0;
+        q1 = acc1;
+    }
+    // Branchless dual-quad decode for `TrellisReg16x32`: decodes quad `q`
+    // (`0..3`, using `carry`) and quad `q + 4` (`4..7`, no carry needed) into
+    // `h_lo` and `h_hi`, adding packed residuals `res_pair` (quad `q` in low
+    // half, quad `q + 4` in high half). Supports `B = bfloat` (exact integers
+    // for residual-free `el4p1`, enabling homogeneous `bfloat x bfloat`
+    // Metal 4 NAX) and `B = half` (all formats including `el4p2..4`/`el6`/`el8`).
+    template <typename B = half>
+    static void finish_quad_pair(uint acc_lo, uint acc_hi, uint res_pair, float rel_scale,
+        thread vec<B, 4> &h_lo, thread vec<B, 4> &h_hi) {
+        if constexpr (metal::is_same<B, bfloat>::value) {
+            static_assert(RES_BITS == 0u && PLANES <= 3u,
+                "bfloat4 Trellis decode is for exact single-op residual-free planes <= 3");
+            const bfloat boff = bfloat(128 + offset);
+            const bfloat2 ev0 = as_type<bfloat2>((acc_lo & 0x00ff00ffu) | 0x43004300u) - bfloat2(boff);
+            const bfloat2 od0 = as_type<bfloat2>(((acc_lo >> 8) & 0x00ff00ffu) | 0x43004300u) - bfloat2(boff);
+            const bfloat2 ev1 = as_type<bfloat2>((acc_hi & 0x00ff00ffu) | 0x43004300u) - bfloat2(boff);
+            const bfloat2 od1 = as_type<bfloat2>(((acc_hi >> 8) & 0x00ff00ffu) | 0x43004300u) - bfloat2(boff);
+            h_lo = bfloat4(ev0.x, od0.x, ev0.y, od0.y);
+            h_hi = bfloat4(ev1.x, od1.x, ev1.y, od1.y);
+            return;
+        } else {
+            const half off = half(1024 + offset);
+            const half2 ev0 = as_type<half2>((acc_lo & 0x00ff00ffu) | 0x64006400u) - half2(off);
+            const half2 od0 = as_type<half2>(((acc_lo >> 8) & 0x00ff00ffu) | 0x64006400u) - half2(off);
+            const half2 ev1 = as_type<half2>((acc_hi & 0x00ff00ffu) | 0x64006400u) - half2(off);
+            const half2 od1 = as_type<half2>(((acc_hi >> 8) & 0x00ff00ffu) | 0x64006400u) - half2(off);
+            h_lo = half4(ev0.x, od0.x, ev0.y, od0.y);
+            h_hi = half4(ev1.x, od1.x, ev1.y, od1.y);
+            if constexpr (RES_BITS == 4u) {
+                const half rs = half(rel_scale);
+                const uint ev_b = (res_pair & 0x0f0f0f0fu) << 1;
+                const uint od_b = ((res_pair >> 4) & 0x0f0f0f0fu) << 1;
+                const half2 re0 = as_type<half2>((ev_b & 0x00ff00ffu) | 0x64006400u) - half2(1039.0h);
+                const half2 re1 = as_type<half2>(((ev_b >> 8) & 0x00ff00ffu) | 0x64006400u) - half2(1039.0h);
+                const half2 ro0 = as_type<half2>((od_b & 0x00ff00ffu) | 0x64006400u) - half2(1039.0h);
+                const half2 ro1 = as_type<half2>(((od_b >> 8) & 0x00ff00ffu) | 0x64006400u) - half2(1039.0h);
+                h_lo = metal::fma(half4(re0.x, ro0.x, re1.x, ro1.x), rs, h_lo);
+                h_hi = metal::fma(half4(re0.y, ro0.y, re1.y, ro1.y), rs, h_hi);
+            } else if constexpr (RES_BITS == 2u) {
+                const half rs = half(rel_scale);
+                const uint r16 = res_pair & 0xffffu;
+                const half2 re0 = as_type<half2>((((r16 << 1) & 0x0006u) | ((r16 << 13) & 0x00060000u)) | 0x64006400u) - half2(1027.0h);
+                const half2 re1 = as_type<half2>((((r16 >> 7) & 0x0006u) | ((r16 << 5) & 0x00060000u)) | 0x64006400u) - half2(1027.0h);
+                const half2 ro0 = as_type<half2>((((r16 >> 1) & 0x0006u) | ((r16 << 11) & 0x00060000u)) | 0x64006400u) - half2(1027.0h);
+                const half2 ro1 = as_type<half2>((((r16 >> 9) & 0x0006u) | ((r16 << 3) & 0x00060000u)) | 0x64006400u) - half2(1027.0h);
+                h_lo = metal::fma(half4(re0.x, ro0.x, re1.x, ro1.x), rs, h_lo);
+                h_hi = metal::fma(half4(re0.y, ro0.y, re1.y, ro1.y), rs, h_hi);
+            }
+        }
+    }
+    template <typename B = half, typename LutPtr>
+    static void quad_pair_vec4(LutPtr lut, thread const uint (&w)[PLANES], thread const uint (&carry)[PLANES],
+        uint q, uint res_pair, float rel_scale, thread vec<B, 4> &h_lo, thread vec<B, 4> &h_hi) {
+        constant uint *const_lut = grids::table<GRID>::points();
+        const uint rshift_lo = 28u - 4u * q;
+        const uint rshift_hi = 12u - 4u * q;
+        uint acc_lo = 0u, acc_hi = 0u;
+        if constexpr (PLANES <= 3u) {
+            uint sacc_lo = 0u, sacc_hi = 0u;
+            _Pragma("clang loop unroll(full)")
+            for (uint k = 0; k < PLANES; ++k) {
+                const uint raw_lo = uint(as_type<ulong>(uint2(w[k], carry[k])) >> rshift_lo);
+                const uint b_lo = lut[raw_lo & 0x3ffu];
+                uint s_lo = (raw_lo >> 10u) & 0xfu;
+                s_lo |= s_lo << 14;
+                s_lo = (s_lo | (s_lo << 7)) & 0x01010101u;
+                const uint pk_lo = b_lo ^ ((s_lo << 5) - s_lo);
+                acc_lo = k == 0u ? pk_lo : ((acc_lo << 1) + pk_lo);
+                sacc_lo = k == 0u ? s_lo : ((sacc_lo << 1) + s_lo);
+
+                const uint raw_hi = w[k] >> rshift_hi;
+                const uint b_hi = const_lut[raw_hi & 0x3ffu];
+                uint s_hi = (raw_hi >> 10u) & 0xfu;
+                s_hi |= s_hi << 14;
+                s_hi = (s_hi | (s_hi << 7)) & 0x01010101u;
+                const uint pk_hi = b_hi ^ ((s_hi << 5) - s_hi);
+                acc_hi = k == 0u ? pk_hi : ((acc_hi << 1) + pk_hi);
+                sacc_hi = k == 0u ? s_hi : ((sacc_hi << 1) + s_hi);
+            }
+            acc_lo -= (sacc_lo << 4) - sacc_lo;
+            acc_hi -= (sacc_hi << 4) - sacc_hi;
+        } else {
+            _Pragma("clang loop unroll(full)")
+            for (uint k = 0; k < PLANES; ++k) {
+                const uint raw_lo = uint(as_type<ulong>(uint2(w[k], carry[k])) >> rshift_lo);
+                const uint b_lo = lut[raw_lo & 0x3ffu];
+                uint s_lo = (raw_lo >> 10u) & 0xfu;
+                s_lo |= s_lo << 14;
+                s_lo = (s_lo | (s_lo << 7)) & 0x01010101u;
+                const uint pk_lo = (b_lo ^ ((s_lo << 5) - s_lo)) - ((s_lo << 4) - s_lo);
+                acc_lo = k == 0u ? pk_lo : ((acc_lo << 1) + pk_lo);
+
+                const uint raw_hi = w[k] >> rshift_hi;
+                const uint b_hi = const_lut[raw_hi & 0x3ffu];
+                uint s_hi = (raw_hi >> 10u) & 0xfu;
+                s_hi |= s_hi << 14;
+                s_hi = (s_hi | (s_hi << 7)) & 0x01010101u;
+                const uint pk_hi = (b_hi ^ ((s_hi << 5) - s_hi)) - ((s_hi << 4) - s_hi);
+                acc_hi = k == 0u ? pk_hi : ((acc_hi << 1) + pk_hi);
+            }
+        }
+        finish_quad_pair<B>(acc_lo, acc_hi, res_pair, rel_scale, h_lo, h_hi);
+    }
+    template <typename LutPtr>
+    static void quad_pair_half4(LutPtr lut, thread const uint (&w)[PLANES], thread const uint (&carry)[PLANES],
+        uint q, uint res_pair, float rel_scale, thread half4 &h_lo, thread half4 &h_hi) {
+        quad_pair_vec4<half>(lut, w, carry, q, res_pair, rel_scale, h_lo, h_hi);
+    }
+    static uint quad_off(thread const uint (&w)[PLANES], thread const uint (&carry)[PLANES], uint q) {
+        return quad_off_from(grids::table<GRID>::points(), w, carry, q);
+    }
+    template <typename P>
+    static void add_residual(thread const typename P::words &w, uint step, thread float4 &even, thread float4 &odd) {
+        if constexpr (RES_BITS == 2u) {
+            const uint r16 = (w.res[step >> 1] >> (16u * (step & 1u))) & 0xffffu;
+            const float2 e0 = code_pair(((r16 << 1) & 0x0006u) | ((r16 << 13) & 0x00060000u), 1027.0h);
+            const float2 e1 = code_pair(((r16 >> 7) & 0x0006u) | ((r16 << 5) & 0x00060000u), 1027.0h);
+            const float2 o0 = code_pair(((r16 >> 1) & 0x0006u) | ((r16 << 11) & 0x00060000u), 1027.0h);
+            const float2 o1 = code_pair(((r16 >> 9) & 0x0006u) | ((r16 << 3) & 0x00060000u), 1027.0h);
+            even = metal::fma(float4(e0, e1), w.rel_scale, even);
+            odd = metal::fma(float4(o0, o1), w.rel_scale, odd);
+        } else if constexpr (RES_BITS == 4u) {
+            const uint r32 = w.res[step];
+            const float4 ev = byte_floats((r32 & 0x0f0f0f0fu) << 1, 1039.0h);
+            const float4 od = byte_floats(((r32 >> 4) & 0x0f0f0f0fu) << 1, 1039.0h);
+            even = metal::fma(ev, w.rel_scale, even);
+            odd = metal::fma(od, w.rel_scale, odd);
+        }
+    }
+    template <typename LutPtr>
+    static void codes_half4_step(LutPtr lut, thread const uint (&w)[PLANES], thread const uint (&carry)[PLANES],
+        uint step, uint res_step, float rel_scale, thread half4 &lo, thread half4 &hi) {
+        const half off = half(1024 + offset);
+        const uint q0 = quad_off_from(lut, w, carry, 2u * step);
+        const uint q1 = quad_off_from(lut, w, carry, 2u * step + 1u);
+        const half2 l0 = as_type<half2>((q0 & 0x00ff00ffu) | 0x64006400u) - half2(off);
+        const half2 l1 = as_type<half2>(((q0 >> 8) & 0x00ff00ffu) | 0x64006400u) - half2(off);
+        const half2 h0 = as_type<half2>((q1 & 0x00ff00ffu) | 0x64006400u) - half2(off);
+        const half2 h1 = as_type<half2>(((q1 >> 8) & 0x00ff00ffu) | 0x64006400u) - half2(off);
+        lo = half4(l0.x, l1.x, l0.y, l1.y);
+        hi = half4(h0.x, h1.x, h0.y, h1.y);
+        if constexpr (RES_BITS == 4u) {
+            const uint ev_b = (res_step & 0x0f0f0f0fu) << 1;
+            const uint od_b = ((res_step >> 4) & 0x0f0f0f0fu) << 1;
+            const half2 re0 = as_type<half2>((ev_b & 0x00ff00ffu) | 0x64006400u) - half2(1039.0h);
+            const half2 re1 = as_type<half2>(((ev_b >> 8) & 0x00ff00ffu) | 0x64006400u) - half2(1039.0h);
+            const half2 ro0 = as_type<half2>((od_b & 0x00ff00ffu) | 0x64006400u) - half2(1039.0h);
+            const half2 ro1 = as_type<half2>(((od_b >> 8) & 0x00ff00ffu) | 0x64006400u) - half2(1039.0h);
+            const half rs = half(rel_scale);
+            lo = metal::fma(half4(re0.x, ro0.x, re1.x, ro1.x), rs, lo);
+            hi = metal::fma(half4(re0.y, ro0.y, re1.y, ro1.y), rs, hi);
+        } else if constexpr (RES_BITS == 2u) {
+            const uint r16 = res_step & 0xffffu;
+            const half2 re0 = as_type<half2>((((r16 << 1) & 0x0006u) | ((r16 << 13) & 0x00060000u)) | 0x64006400u) - half2(1027.0h);
+            const half2 re1 = as_type<half2>((((r16 >> 7) & 0x0006u) | ((r16 << 5) & 0x00060000u)) | 0x64006400u) - half2(1027.0h);
+            const half2 ro0 = as_type<half2>((((r16 >> 1) & 0x0006u) | ((r16 << 11) & 0x00060000u)) | 0x64006400u) - half2(1027.0h);
+            const half2 ro1 = as_type<half2>((((r16 >> 9) & 0x0006u) | ((r16 << 3) & 0x00060000u)) | 0x64006400u) - half2(1027.0h);
+            const half rs = half(rel_scale);
+            lo = metal::fma(half4(re0.x, ro0.x, re0.y, ro0.y), rs, lo);
+            hi = metal::fma(half4(re1.x, ro1.x, re1.y, ro1.y), rs, hi);
+        }
+    }
+    template <typename LutPtr, typename P>
+    static void codes_half4_from(LutPtr lut, thread const typename P::words &w, uint step,
+        thread half4 &lo, thread half4 &hi) {
+        uint res_step = 0u;
+        float rel_scale = 0.0f;
+        if constexpr (RES_BITS == 4u) {
+            res_step = w.res[step];
+            rel_scale = w.rel_scale;
+        } else if constexpr (RES_BITS == 2u) {
+            res_step = (w.res[step >> 1] >> (16u * (step & 1u))) & 0xffffu;
+            rel_scale = w.rel_scale;
+        }
+        codes_half4_step(lut, w.w, w.carry, step, res_step, rel_scale, lo, hi);
+    }
+    template <typename P>
+    static void codes_half4(thread const typename P::words &w, uint step, thread half4 &lo, thread half4 &hi) {
+        codes_half4_from<constant uint *, P>(grids::table<GRID>::points(), w, step, lo, hi);
+    }
+    template <typename B, typename LutPtr>
+    static void codes_quarter(LutPtr lut, thread const uint (&w)[PLANES], thread const uint (&carry)[PLANES],
+        uint quarter, uint res_step, float rel_scale, thread vec<B, 4> &lo, thread vec<B, 4> &hi) {
+        const half off = half(1024 + offset);
+        uint q0, q1;
+        quarter_off_from(lut, w, carry, quarter, q0, q1);
+        const half2 l0 = as_type<half2>((q0 & 0x00ff00ffu) | 0x64006400u) - half2(off);
+        const half2 l1 = as_type<half2>(((q0 >> 8) & 0x00ff00ffu) | 0x64006400u) - half2(off);
+        const half2 h0 = as_type<half2>((q1 & 0x00ff00ffu) | 0x64006400u) - half2(off);
+        const half2 h1 = as_type<half2>(((q1 >> 8) & 0x00ff00ffu) | 0x64006400u) - half2(off);
+        if constexpr (metal::is_same<B, bfloat>::value) {
+            static_assert(RES_BITS == 0u, "bfloat4 Trellis decode is for exact integer residual-free planes");
+            lo = bfloat4(bfloat(l0.x), bfloat(l1.x), bfloat(l0.y), bfloat(l1.y));
+            hi = bfloat4(bfloat(h0.x), bfloat(h1.x), bfloat(h0.y), bfloat(h1.y));
+        } else {
+            half4 hlo = half4(l0.x, l1.x, l0.y, l1.y);
+            half4 hhi = half4(h0.x, h1.x, h0.y, h1.y);
+            if constexpr (RES_BITS == 4u) {
+                const uint ev_b = (res_step & 0x0f0f0f0fu) << 1;
+                const uint od_b = ((res_step >> 4) & 0x0f0f0f0fu) << 1;
+                const half2 re0 = as_type<half2>((ev_b & 0x00ff00ffu) | 0x64006400u) - half2(1039.0h);
+                const half2 re1 = as_type<half2>(((ev_b >> 8) & 0x00ff00ffu) | 0x64006400u) - half2(1039.0h);
+                const half2 ro0 = as_type<half2>((od_b & 0x00ff00ffu) | 0x64006400u) - half2(1039.0h);
+                const half2 ro1 = as_type<half2>(((od_b >> 8) & 0x00ff00ffu) | 0x64006400u) - half2(1039.0h);
+                const half rs = half(rel_scale);
+                hlo = metal::fma(half4(re0.x, ro0.x, re1.x, ro1.x), rs, hlo);
+                hhi = metal::fma(half4(re0.y, ro0.y, re1.y, ro1.y), rs, hhi);
+            } else if constexpr (RES_BITS == 2u) {
+                const uint r16 = res_step & 0xffffu;
+                const half2 re0 = as_type<half2>((((r16 << 1) & 0x0006u) | ((r16 << 13) & 0x00060000u)) | 0x64006400u) - half2(1027.0h);
+                const half2 re1 = as_type<half2>((((r16 >> 7) & 0x0006u) | ((r16 << 5) & 0x00060000u)) | 0x64006400u) - half2(1027.0h);
+                const half2 ro0 = as_type<half2>((((r16 >> 1) & 0x0006u) | ((r16 << 11) & 0x00060000u)) | 0x64006400u) - half2(1027.0h);
+                const half2 ro1 = as_type<half2>((((r16 >> 9) & 0x0006u) | ((r16 << 3) & 0x00060000u)) | 0x64006400u) - half2(1027.0h);
+                const half rs = half(rel_scale);
+                hlo = metal::fma(half4(re0.x, ro0.x, re0.y, ro0.y), rs, hlo);
+                hhi = metal::fma(half4(re1.x, ro1.x, re1.y, ro1.y), rs, hhi);
+            }
+            lo = hlo;
+            hi = hhi;
+        }
+    }
+    template <typename LutPtr, typename P>
+    static void codes_from(LutPtr lut, thread const typename P::words &w, uint step, thread float4 &even, thread float4 &odd) {
+        const half off = half(1024 + offset);
+        const float4 lo = byte_floats(quad_off_from(lut, w.w, w.carry, 2u * step), off);
+        const float4 hi = byte_floats(quad_off_from(grids::table<GRID>::points(), w.w, w.carry, 2u * step + 1u), off);
+        even = float4(lo.x, lo.z, hi.x, hi.z);
+        odd = float4(lo.y, lo.w, hi.y, hi.w);
+        add_residual<P>(w, step, even, odd);
+    }
+    template <typename P>
+    static void codes(thread const typename P::words &w, uint step, thread float4 &even, thread float4 &odd) {
+        codes_from<constant uint *, P>(grids::table<GRID>::points(), w, step, even, odd);
+    }
+    template <typename LutPtr, typename P>
+    static float2 pair_from(LutPtr lut, thread const typename P::words &w, uint step, uint j) {
+        const uint word = quad_off_from(lut, w.w, w.carry, 2u * step + (j >> 1)) >> (16u * (j & 1u));
+        float2 out = code_pair((word & 0xffu) | ((word & 0xff00u) << 8), half(1024 + offset));
+        if constexpr (RES_BITS == 2u) {
+            const uint r4 = (w.res[step >> 1] >> (16u * (step & 1u) + 4u * j)) & 0xfu;
+            const float2 q = code_pair(((r4 << 1) & 0x6u) | ((r4 << 15) & 0x60000u), 1027.0h);
+            out = metal::fma(q, w.rel_scale, out);
+        } else if constexpr (RES_BITS == 4u) {
+            const uint r8 = (w.res[step] >> (8u * j)) & 0xffu;
+            const float2 q = code_pair(((r8 << 1) & 0x1eu) | ((r8 << 13) & 0x1e0000u), 1039.0h);
+            out = metal::fma(q, w.rel_scale, out);
+        }
+        return out;
+    }
+    template <typename P>
+    static float2 pair(thread const typename P::words &w, uint step, uint j) {
+        return pair_from<constant uint *, P>(grids::table<GRID>::points(), w, step, j);
+    }
+};
+
 // Stored scales: `bytes` a scale; `read` one scale's value, `read2` two
 // consecutive ones.
 struct F16Scale {
@@ -933,6 +1403,16 @@ struct UE4M3Scale {
     }
 };
 
+// 2-byte supers entry `[S_hi_u8, S_lo_rel_u8]` for `el6`/`el8`: `bytes = 2`
+// strides superblocks by 2 bytes while reading `S_hi` at byte 0.
+struct UE4M3PairScale {
+    static constant constexpr uint bytes = 2;
+    template <int X = 0>
+    static float read(weight_bytes at) { return UE4M3Scale::read<X>(at); }
+    template <int X = 0>
+    static float2 read2(weight_bytes at) { return float2(UE4M3Scale::read<X>(at), UE4M3Scale::read<X>(at + 2)); }
+};
+
 // Scale encoding S's stored scales times 2^X (an exact power of two): one
 // multiply, or none where S builds a value's bits (`UE4M3Scale`).
 template <typename S, int X>
@@ -944,6 +1424,11 @@ template <int X>
 struct ScalesTimes<UE4M3Scale, X> {
     static float read(weight_bytes at) { return UE4M3Scale::read<X>(at); }
     static float2 read2(weight_bytes at) { return UE4M3Scale::read2<X>(at); }
+};
+template <int X>
+struct ScalesTimes<UE4M3PairScale, X> {
+    static float read(weight_bytes at) { return UE4M3PairScale::read<X>(at); }
+    static float2 read2(weight_bytes at) { return UE4M3PairScale::read2<X>(at); }
 };
 
 // The BITS-bit codes at bits 0 and BITS of `field` as a code pair: the
@@ -1558,6 +2043,16 @@ struct exact_superblock_traits<Packet<P, C,
     F>> {
     static constant constexpr bool enabled = F::matrix_runs_halves();
 };
+// Elastic trellis formats (`el4p1..4`, `el6`, `el8`) share one UE4M3 scale
+// across all 8 packets (256 columns) with unscaled centered codes fitting in
+// `half` (exact integers up to ±120 for `el4p1..4`, 11-bit mantissa for
+// `el6`/`el8`), so `gemm_accumulate_exact` accumulates all 8 steps in NAX
+// hardware before folding the F32 superblock scale once per 256 columns.
+template <uint PLANES, uint RES_BITS, uint GRID, typename S, typename F>
+struct exact_superblock_traits<Packet<detail::TrellisPlanes<PLANES, RES_BITS>,
+    detail::Trellis<PLANES, GRID, RES_BITS>, detail::Direct<S, 256u, false, 256u, 0>, F>> {
+    static constant constexpr bool enabled = true;
+};
 
 namespace detail {
 template <typename C>
@@ -1620,7 +2115,8 @@ struct SuperblockPacket<Packet<P, C,
         out.super_factor = st.super_factor;
         return out;
     }
-    static void store_half4(thread const superblock_packet &sp, uint step, thread half4 &lo, thread half4 &hi) {
+    static void store_half4(thread const superblock_packet &sp, uint step, thread half4 &lo, thread half4 &hi,
+        threadgroup const uint * = nullptr) {
         if constexpr (detail::is_unsigned_magnitude_grid<C>::value) {
             half4 c_lo, c_hi;
             C::signed_halves(P::entry(sp.codes, step), c_lo, c_hi);
@@ -1635,6 +2131,58 @@ struct SuperblockPacket<Packet<P, C,
             lo = half4(half(even.x), half(odd.x), half(even.y), half(odd.y));
             hi = half4(half(even.z), half(odd.z), half(even.w), half(odd.w));
         }
+    }
+};
+
+template <uint PLANES, uint RES_BITS, uint GRID, typename S, typename F>
+struct SuperblockPacket<Packet<detail::TrellisPlanes<PLANES, RES_BITS>, detail::Trellis<PLANES, GRID, RES_BITS>,
+    detail::Direct<S, 256u, false, 256u, 0>, F>> {
+    typedef detail::TrellisPlanes<PLANES, RES_BITS> P;
+    typedef detail::Trellis<PLANES, GRID, RES_BITS> C;
+    typedef Packet<P, C, detail::Direct<S, 256u, false, 256u, 0>, F> W;
+    struct superblock_packet {
+        typename P::words codes;
+        float super_factor;
+    };
+    struct run_state {
+        uint carry[PLANES];
+        float super_factor;
+        float rel_scale;
+    };
+    static run_state start(thread const Located &at, uint p) {
+        run_state st;
+        if constexpr (RES_BITS > 0u) {
+            const uint two = uint(*slab::as<ushort>(at.geometry.super_at(at.row, ulong(p >> 3) * 2ul)));
+            st.super_factor = detail::UE4M3Scale::value<0>(two & 0xffu);
+            st.rel_scale = detail::UE4M3Scale::value<-4>(two >> 8);
+        } else {
+            st.super_factor = S::template read<0>(at.geometry.super_at(at.row, ulong(p >> 3) * ulong(S::bytes)));
+            st.rel_scale = 0.0f;
+        }
+        if ((p & 7u) == 0u) {
+            P::load_init(at.geometry.scale_at(at.row, ulong(p >> 3) * ulong(P::init_bytes)), st.carry);
+        } else {
+            P::load_prev_carry(at.geometry.at(at.row, at.geometry.codes, ulong(P::unit_bytes), p - 1u), st.carry);
+        }
+        return st;
+    }
+    static superblock_packet load(thread const Located &at, uint p, thread run_state &st) {
+        superblock_packet out;
+        P::load_words(at.geometry.at(at.row, at.geometry.codes, ulong(P::unit_bytes), p), out.codes.w);
+        _Pragma("clang loop unroll(full)")
+        for (uint j = 0; j < PLANES; ++j) {
+            out.codes.carry[j] = st.carry[j];
+            st.carry[j] = out.codes.w[j] & 0x3ffu;
+        }
+        if constexpr (RES_BITS > 0u) {
+            P::load_res(at.row, at.geometry, p, out.codes);
+            out.codes.rel_scale = st.rel_scale;
+        }
+        out.super_factor = st.super_factor;
+        return out;
+    }
+    static void store_half4(thread const superblock_packet &sp, uint step, thread half4 &lo, thread half4 &hi) {
+        C::template codes_half4<P>(sp.codes, step, lo, hi);
     }
 };
 
@@ -1736,6 +2284,56 @@ struct Block<Packet<P, C,
         typename W::packet k;
         k.codes = P::load(row, layout, p);
         k.coefficients = K::template take<P>(run, k.codes);
+        return k;
+    }
+};
+
+// Elastic trellis superblock run: holds `carry_in[PLANES]` and the superblock's
+// UE4M3 scale (plus `rel_scale` for `el6`/`el8`) in registers across all 8 packets
+// of a 256-weight superblock, eliminating redundant init/prev-word/scale loads.
+template <uint PLANES, uint RES_BITS, uint GRID, typename S, typename F>
+struct Block<Packet<detail::TrellisPlanes<PLANES, RES_BITS>, detail::Trellis<PLANES, GRID, RES_BITS>,
+    detail::Direct<S, 256u, false, 256u, 0>, F>> {
+    typedef detail::TrellisPlanes<PLANES, RES_BITS> P;
+    typedef detail::Trellis<PLANES, GRID, RES_BITS> C;
+    typedef detail::Direct<S, 256u, false, 256u, 0> K;
+    typedef Packet<P, C, K, F> W;
+    static constant constexpr uint packets = 8u;
+    struct state {
+        uint carry[PLANES];
+        float scale;
+        float rel_scale;
+    };
+    static state load(weight_bytes row, Rows16 layout, uint p) {
+        state st;
+        if constexpr (RES_BITS > 0u) {
+            const uint two = uint(*slab::as<ushort>(layout.super_at(row, ulong(p >> 3) * 2ul)));
+            st.scale = detail::UE4M3Scale::value<0>(two & 0xffu);
+            st.rel_scale = detail::UE4M3Scale::value<-4>(two >> 8);
+        } else {
+            st.scale = S::template read<0>(layout.super_at(row, ulong(p >> 3) * ulong(S::bytes)));
+            st.rel_scale = 0.0f;
+        }
+        if ((p & 7u) == 0u) {
+            P::load_init(layout.scale_at(row, ulong(p >> 3) * ulong(P::init_bytes)), st.carry);
+        } else {
+            P::load_prev_carry(layout.at(row, layout.codes, ulong(P::unit_bytes), p - 1u), st.carry);
+        }
+        return st;
+    }
+    static typename W::packet packet(weight_bytes row, Rows16 layout, uint p, uint, thread state &st) {
+        typename W::packet k;
+        P::load_words(layout.at(row, layout.codes, ulong(P::unit_bytes), p), k.codes.w);
+        _Pragma("clang loop unroll(full)")
+        for (uint j = 0; j < PLANES; ++j) {
+            k.codes.carry[j] = st.carry[j];
+            st.carry[j] = k.codes.w[j] & 0x3ffu;
+        }
+        if constexpr (RES_BITS > 0u) {
+            P::load_res(row, layout, p, k.codes);
+            k.codes.rel_scale = st.rel_scale;
+        }
+        k.coefficients = K::coefficients::make(float2(st.scale, 0.0f), float2(0.0f));
         return k;
     }
 };
@@ -1949,6 +2547,530 @@ struct HalfPacket<Packet<detail::Planes<8, 0>, detail::E4M3Codes,
     }
 };
 
+// Elastic trellis identification & SIMD-cooperative loader: on Apple GPUs
+// (M1-M5), reading the 4 KiB `LUT1024_OFF8` table directly from `constant`
+// memory (resident in the 192 KiB L1 cache) matches or beats staging a 4 KiB
+// copy into threadgroup memory while eliminating TGEM bank conflicts,
+// per-threadgroup copy+barrier overhead, and 4 KiB occupancy loss.
+// `trellis_grid<W>::value` identifies Trellis decoders (non-zero grid id; 0
+// for non-trellis weights).
+template <typename W>
+struct trellis_grid {
+    static constant constexpr uint value = 0u;
+};
+template <uint PLANES, uint RES_BITS, uint GRID, typename K, typename F>
+struct trellis_grid<Packet<detail::TrellisPlanes<PLANES, RES_BITS>, detail::Trellis<PLANES, GRID, RES_BITS>, K, F>> {
+    static constant constexpr uint value = GRID;
+};
+template <typename W>
+struct trellis_planes {
+    static constant constexpr uint value = 0u;
+};
+template <uint PLANES, uint RES_BITS, uint GRID, typename K, typename F>
+struct trellis_planes<Packet<detail::TrellisPlanes<PLANES, RES_BITS>, detail::Trellis<PLANES, GRID, RES_BITS>, K, F>> {
+    static constant constexpr uint value = PLANES;
+};
+template <typename W>
+struct trellis_res_bits {
+    static constant constexpr uint value = 0u;
+};
+template <uint PLANES, uint RES_BITS, uint GRID, typename K, typename F>
+struct trellis_res_bits<Packet<detail::TrellisPlanes<PLANES, RES_BITS>, detail::Trellis<PLANES, GRID, RES_BITS>, K, F>> {
+    static constant constexpr uint value = RES_BITS;
+};
+// Stage the 4 KiB `LUT1024_OFF8` table into 32-bank threadgroup memory for
+// multi-plane Trellis decoders (`PLANES >= 2`: 16-32 random LUT gathers per
+// packet saturate Apple GPU L1 constant-cache random gather bandwidth).
+template <typename W>
+inline void trellis_stage_lut(threadgroup uint *dst, uint tid, uint threads) {
+    constexpr uint GRID = trellis_grid<W>::value;
+    if constexpr (GRID != 0u) {
+        constant uint4 *src4 = reinterpret_cast<constant uint4 *>(detail::grids::table<GRID>::points());
+        threadgroup uint4 *dst4 = reinterpret_cast<threadgroup uint4 *>(dst);
+        for (uint i = tid; i < 256u; i += threads)
+            dst4[i] = src4[i];
+    }
+}
+// Residual-free 1-plane Elastic trellis (`el4p1`) decodes via single-op
+// `0x43004300u - boff` directly into `bfloat` (exact integers in ±16),
+// enabling homogeneous `bfloat x bfloat` Metal 4 NAX. Multi-plane formats
+// (`el4p2..4`, `el6`, `el8`) stay on native dual-rate `half2` SWAR (`half x
+// bfloat` NAX is full-rate on M5; Apple M5 has no native `bfloat2` ALU).
+template <typename W>
+struct trellis_bf16_exact {
+    static constant constexpr bool value = false;
+};
+template <uint PLANES, uint GRID, typename K, typename F>
+struct trellis_bf16_exact<Packet<detail::TrellisPlanes<PLANES, 0u>, detail::Trellis<PLANES, GRID, 0u>, K, F>> {
+    static constant constexpr bool value = (PLANES == 1u);
+};
+template <typename W>
+struct TrellisDecoder {
+    static typename W::packet load_simd(weight_bytes row, Rows16 layout, uint p, uint k_dim, uint) {
+        return detail::Loader<W>::load(row, layout, p, k_dim);
+    }
+    static void codes_tgem(thread const typename W::packet &k, uint step, threadgroup const uint *,
+        thread float4 &even, thread float4 &odd) {
+        W::codes(k, step, even, odd);
+    }
+};
+template <uint PLANES, uint RES_BITS, uint GRID, typename K, typename F>
+struct TrellisDecoder<Packet<detail::TrellisPlanes<PLANES, RES_BITS>, detail::Trellis<PLANES, GRID, RES_BITS>, K, F>> {
+    typedef detail::TrellisPlanes<PLANES, RES_BITS> P;
+    typedef detail::Trellis<PLANES, GRID, RES_BITS> C;
+    typedef Packet<P, C, K, F> W;
+    static typename W::packet load_simd(weight_bytes row, Rows16 layout, uint p, uint, uint sub) {
+        typename W::packet pkt;
+        pkt.codes = P::load_simd(row, layout, p, sub);
+        pkt.coefficients = K::template load<P>(row, layout, p, pkt.codes);
+        return pkt;
+    }
+    static void codes_tgem(thread const typename W::packet &k, uint step, threadgroup const uint *lut,
+        thread float4 &even, thread float4 &odd) {
+        C::template codes_from<threadgroup const uint *, P>(lut, k.codes, step, even, odd);
+    }
+};
+
+// Cooperative 4-lane Trellis loader for `gemv_batch_tensor`: each of the 4
+// lanes (`quarter = lane % 4`) owning one weight row loads at most ONE plane
+// word `w[quarter]` (4x fewer global loads) and its own 8-element residual
+// slice (zero shuffle for residuals), keeping only 3-5 registers per packet
+// instead of full `PLANES` arrays, then exchanges planes within the 4-lane
+// group via `simd_shuffle` during staging.
+template <typename W>
+struct TrellisCoop {
+    struct state {};
+    struct packet {};
+};
+template <uint PLANES, uint RES_BITS, uint GRID, typename S, typename F>
+struct TrellisCoop<Packet<detail::TrellisPlanes<PLANES, RES_BITS>, detail::Trellis<PLANES, GRID, RES_BITS>,
+    detail::Direct<S, 256u, false, 256u, 0>, F>> {
+    typedef detail::TrellisPlanes<PLANES, RES_BITS> P;
+    typedef detail::Trellis<PLANES, GRID, RES_BITS> C;
+    struct state {
+        uint carry;
+        float scale;
+        float rel_scale;
+    };
+    struct packet {
+        uint w;
+        uint carry;
+        uint res;
+        float scale;
+        float rel_scale;
+    };
+    static packet load(thread const Located &at, uint p, uint quarter, bool fresh, thread state &st) {
+        if (fresh || (p & 7u) == 0u) {
+            if constexpr (RES_BITS > 0u) {
+                const uint two = uint(*slab::as<ushort>(at.geometry.super_at(at.row, ulong(p >> 3) * 2ul)));
+                st.scale = detail::UE4M3Scale::value<0>(two & 0xffu);
+                st.rel_scale = detail::UE4M3Scale::value<-4>(two >> 8);
+            } else {
+                st.scale = 0.0f;
+                if (quarter == 0u)
+                    st.scale = S::template read<0>(at.geometry.super_at(at.row, ulong(p >> 3) * ulong(S::bytes)));
+                st.rel_scale = 0.0f;
+            }
+            if (quarter < PLANES) {
+                if ((p & 7u) == 0u) {
+                    const weight_bytes init_ptr = at.geometry.scale_at(at.row, ulong(p >> 3) * ulong(P::init_bytes));
+                    st.carry = ((uint(init_ptr[quarter]) | (uint(init_ptr[quarter + 1u]) << 8)) >> (2u * quarter))
+                        & 0x3ffu;
+                } else {
+                    const weight_bytes prev_ptr = at.geometry.at(at.row, at.geometry.codes, ulong(P::unit_bytes), p - 1u);
+                    st.carry = (*slab::as<uint>(prev_ptr + ulong(4u * quarter))) & 0x3ffu;
+                }
+            }
+        }
+        packet pkt;
+        if (quarter < PLANES) {
+            pkt.w = *slab::as<uint>(at.geometry.at(at.row, at.geometry.codes, ulong(P::unit_bytes), p)
+                + ulong(4u * quarter));
+            pkt.carry = st.carry;
+            st.carry = pkt.w & 0x3ffu;
+        } else {
+            pkt.w = 0u;
+            pkt.carry = 0u;
+        }
+        if constexpr (RES_BITS == 2u) {
+            pkt.res = uint(*slab::as<ushort>(at.geometry.at(at.row, at.geometry.high, 8ul, p) + ulong(2u * quarter)));
+        } else if constexpr (RES_BITS == 4u) {
+            pkt.res = *slab::as<uint>(at.geometry.at(at.row, at.geometry.high, 16ul, p) + ulong(4u * quarter));
+        } else {
+            pkt.res = 0u;
+        }
+        pkt.scale = st.scale;
+        pkt.rel_scale = st.rel_scale;
+        return pkt;
+    }
+    template <typename B>
+    static void codes_vec4(thread const packet &pkt, uint lane, uint quarter,
+        thread vec<B, 4> &lo, thread vec<B, 4> &hi) {
+        const uint base = lane & ~3u;
+        uint w_all[PLANES], c_all[PLANES];
+        _Pragma("clang loop unroll(full)")
+        for (uint k = 0; k < PLANES; ++k) {
+            w_all[k] = metal::simd_shuffle(pkt.w, ushort(base + k));
+            c_all[k] = metal::simd_shuffle(pkt.carry, ushort(base + k));
+        }
+        C::template codes_quarter<B>(detail::grids::table<GRID>::points(), w_all, c_all, quarter,
+            pkt.res, pkt.rel_scale, lo, hi);
+    }
+};
+
+// Direct-to-register 16x32 cooperative Trellis decoder for Metal 4 NAX
+// `matmul2d(16, 8, 32, false, true, false)` with register `left` operand
+// (zero weight TGEM staging, zero `simdgroup_barrier`s in the K-loop, 1x
+// coalesced L1 loads with zero duplicate reads, and minimal packet registers).
+// Lane mapping matches Apple NAX 16x32 left operand (`int8_lane`):
+//   r = ((lane >> 1) & 3) + ((lane >> 4) & 1) * 4   (weight rows r, r + 8)
+//   q = (lane & 1) + ((lane >> 3) & 1) * 2          (quads q and q + 4)
+// Lanes with `q < 2` load row `r` (`q & 1` splitting planes/residuals in half);
+// lanes with `q >= 2` load row `r + 8`. `xor 1` reconstructs the full plane set
+// for each lane's row, each lane decodes quads `(q, q+4)` and `(q^2, (q^2)+4)`
+// of its row, and `xor 8` exchanges just the two `half4` pairs (4 uints)
+// regardless of plane count or residual width.
+template <typename W>
+struct TrellisReg16x32;
+
+template <uint PLANES, uint RES_BITS, uint GRID, typename S, typename F>
+struct TrellisReg16x32<Packet<detail::TrellisPlanes<PLANES, RES_BITS>, detail::Trellis<PLANES, GRID, RES_BITS>,
+    detail::Direct<S, 256u, false, 256u, 0>, F>> {
+    typedef detail::TrellisPlanes<PLANES, RES_BITS> P;
+    typedef detail::Trellis<PLANES, GRID, RES_BITS> C;
+    typedef detail::Direct<S, 256u, false, 256u, 0> K;
+    typedef Packet<P, C, K, F> W;
+    struct state {
+        uint c0;
+        uint c1;
+        float scale;
+        float rel_scale;
+    };
+    struct packet {
+        uint w0;
+        uint w1;
+        uint c0;
+        uint c1;
+        uint2 res;
+        float scale;
+        float rel_scale;
+    };
+    static uint read_init_carry(weight_bytes init_ptr, uint plane) {
+        return ((uint(init_ptr[plane]) | (uint(init_ptr[plane + 1u]) << 8)) >> (2u * plane)) & 0x3ffu;
+    }
+    static packet load(thread const Located &at0, thread const Located &at1, uint p, uint q, bool fresh,
+        thread state &st) {
+        if constexpr (PLANES == 1u && RES_BITS == 0u) {
+            // 1-plane 4B packet (`el4p1`): 8 rows fit in 32B (1/4 cache line),
+            // so loading both `r` and `r+8` directly eliminates all 6 shuffles
+            // per packet with negligible L1 load pressure and only 4 regs/pkt.
+            if (fresh || (p & 7u) == 0u) {
+                st.scale = S::template read<0>(at0.geometry.super_at(at0.row, ulong(p >> 3) * ulong(S::bytes)));
+                st.rel_scale = S::template read<0>(at1.geometry.super_at(at1.row, ulong(p >> 3) * ulong(S::bytes)));
+                if ((p & 7u) == 0u) {
+                    st.c0 = read_init_carry(at0.geometry.scale_at(at0.row, ulong(p >> 3) * ulong(P::init_bytes)), 0u);
+                    st.c1 = read_init_carry(at1.geometry.scale_at(at1.row, ulong(p >> 3) * ulong(P::init_bytes)), 0u);
+                } else {
+                    st.c0 = (*slab::as<uint>(at0.geometry.at(at0.row, at0.geometry.codes, ulong(P::unit_bytes), p - 1u))) & 0x3ffu;
+                    st.c1 = (*slab::as<uint>(at1.geometry.at(at1.row, at1.geometry.codes, ulong(P::unit_bytes), p - 1u))) & 0x3ffu;
+                }
+            }
+            packet pkt;
+            pkt.w0 = *slab::as<uint>(at0.geometry.at(at0.row, at0.geometry.codes, ulong(P::unit_bytes), p));
+            pkt.w1 = *slab::as<uint>(at1.geometry.at(at1.row, at1.geometry.codes, ulong(P::unit_bytes), p));
+            pkt.c0 = st.c0;
+            pkt.c1 = st.c1;
+            st.c0 = pkt.w0 & 0x3ffu;
+            st.c1 = pkt.w1 & 0x3ffu;
+            pkt.res = uint2(0u);
+            pkt.scale = st.scale;
+            pkt.rel_scale = st.rel_scale;
+            return pkt;
+        }
+        const Located at_mine = (q < 2u) ? at0 : at1;
+        const uint q_lo = q & 1u;
+        if (fresh || (p & 7u) == 0u) {
+            st.scale = 0.0f;
+            st.rel_scale = 0.0f;
+            if (q_lo == 0u) {
+                if constexpr (RES_BITS > 0u) {
+                    const uint two = uint(*slab::as<ushort>(at_mine.geometry.super_at(at_mine.row, ulong(p >> 3) * 2ul)));
+                    st.scale = detail::UE4M3Scale::value<0>(two & 0xffu);
+                    st.rel_scale = detail::UE4M3Scale::value<-4>(two >> 8);
+                } else {
+                    st.scale = S::template read<0>(at_mine.geometry.super_at(at_mine.row, ulong(p >> 3) * ulong(S::bytes)));
+                }
+            }
+            st.c0 = 0u;
+            st.c1 = 0u;
+            if ((p & 7u) == 0u) {
+                const weight_bytes init_ptr = at_mine.geometry.scale_at(at_mine.row, ulong(p >> 3) * ulong(P::init_bytes));
+                if constexpr (PLANES == 1u) {
+                    if (q_lo == 0u)
+                        st.c0 = read_init_carry(init_ptr, 0u);
+                } else if constexpr (PLANES == 2u) {
+                    st.c0 = read_init_carry(init_ptr, q_lo);
+                } else if constexpr (PLANES == 3u) {
+                    if (q_lo == 0u) {
+                        st.c0 = read_init_carry(init_ptr, 0u);
+                        st.c1 = read_init_carry(init_ptr, 1u);
+                    } else {
+                        st.c0 = read_init_carry(init_ptr, 2u);
+                    }
+                } else {
+                    st.c0 = read_init_carry(init_ptr, 2u * q_lo);
+                    st.c1 = read_init_carry(init_ptr, 2u * q_lo + 1u);
+                }
+            } else {
+                const weight_bytes prev_ptr = at_mine.geometry.at(at_mine.row, at_mine.geometry.codes, ulong(P::unit_bytes), p - 1u);
+                if constexpr (PLANES == 1u) {
+                    if (q_lo == 0u)
+                        st.c0 = (*slab::as<uint>(prev_ptr)) & 0x3ffu;
+                } else if constexpr (PLANES == 2u) {
+                    st.c0 = (*slab::as<uint>(prev_ptr + ulong(4u * q_lo))) & 0x3ffu;
+                } else if constexpr (PLANES == 3u) {
+                    if (q_lo == 0u) {
+                        st.c0 = (*slab::as<uint>(prev_ptr)) & 0x3ffu;
+                        st.c1 = (*slab::as<uint>(prev_ptr + 4ul)) & 0x3ffu;
+                    } else {
+                        st.c0 = (*slab::as<uint>(prev_ptr + 8ul)) & 0x3ffu;
+                    }
+                } else {
+                    const uint2 pv = *slab::as<uint2>(prev_ptr + ulong(8u * q_lo));
+                    st.c0 = pv.x & 0x3ffu;
+                    st.c1 = pv.y & 0x3ffu;
+                }
+            }
+        }
+        packet pkt;
+        pkt.w0 = 0u;
+        pkt.w1 = 0u;
+        pkt.c0 = st.c0;
+        pkt.c1 = st.c1;
+        const weight_bytes base = at_mine.geometry.at(at_mine.row, at_mine.geometry.codes, ulong(P::unit_bytes), p);
+        if constexpr (PLANES == 1u) {
+            if (q_lo == 0u) {
+                pkt.w0 = *slab::as<uint>(base);
+                st.c0 = pkt.w0 & 0x3ffu;
+            }
+        } else if constexpr (PLANES == 2u) {
+            pkt.w0 = *slab::as<uint>(base + ulong(4u * q_lo));
+            st.c0 = pkt.w0 & 0x3ffu;
+        } else if constexpr (PLANES == 3u) {
+            if (q_lo == 0u) {
+                pkt.w0 = *slab::as<uint>(base);
+                pkt.w1 = *slab::as<uint>(base + 4ul);
+                st.c0 = pkt.w0 & 0x3ffu;
+                st.c1 = pkt.w1 & 0x3ffu;
+            } else {
+                pkt.w0 = *slab::as<uint>(base + 8ul);
+                st.c0 = pkt.w0 & 0x3ffu;
+            }
+        } else {
+            const uint2 v = *slab::as<uint2>(base + ulong(8u * q_lo));
+            pkt.w0 = v.x;
+            pkt.w1 = v.y;
+            st.c0 = pkt.w0 & 0x3ffu;
+            st.c1 = pkt.w1 & 0x3ffu;
+        }
+        if constexpr (RES_BITS == 4u) {
+            const weight_bytes hp = at_mine.geometry.at(at_mine.row, at_mine.geometry.high, 16ul, p);
+            pkt.res = *slab::as<uint2>(hp + ulong(8u * q_lo));
+        } else if constexpr (RES_BITS == 2u) {
+            const weight_bytes hp = at_mine.geometry.at(at_mine.row, at_mine.geometry.high, 8ul, p);
+            pkt.res = uint2(*slab::as<uint>(hp + ulong(4u * q_lo)), 0u);
+        } else {
+            pkt.res = uint2(0u);
+        }
+        pkt.scale = st.scale;
+        pkt.rel_scale = st.rel_scale;
+        return pkt;
+    }
+    static void scales(thread const packet &pkt, uint q, thread float &s0, thread float &s1) {
+        if constexpr (PLANES == 1u && RES_BITS == 0u) {
+            s0 = pkt.scale;
+            s1 = pkt.rel_scale;
+            return;
+        }
+        const uint q_lo = q & 1u;
+        const float s_partner = metal::simd_shuffle_xor(pkt.scale, 1u);
+        const float s_mine = (q_lo == 0u) ? pkt.scale : s_partner;
+        const float s_other = metal::simd_shuffle_xor(s_mine, 8u);
+        s0 = (q < 2u) ? s_mine : s_other;
+        s1 = (q < 2u) ? s_other : s_mine;
+    }
+    template <typename B = half, typename LutPtr>
+    static void decode_rows_from(LutPtr lut, thread const packet &pkt, uint q,
+        thread vec<B, 4> &r0_lo, thread vec<B, 4> &r0_hi, thread vec<B, 4> &r1_lo, thread vec<B, 4> &r1_hi) {
+        if constexpr (PLANES == 1u && RES_BITS == 0u) {
+            uint w0_a[1] = {pkt.w0}, c0_a[1] = {pkt.c0};
+            uint w1_a[1] = {pkt.w1}, c1_a[1] = {pkt.c1};
+            C::template quad_pair_vec4<B>(lut, w0_a, c0_a, q, 0u, 0.0f, r0_lo, r0_hi);
+            C::template quad_pair_vec4<B>(lut, w1_a, c1_a, q, 0u, 0.0f, r1_lo, r1_hi);
+            return;
+        }
+        const uint q_lo = q & 1u;
+        const uint ow0 = metal::simd_shuffle_xor(pkt.w0, 1u);
+        const uint oc0 = metal::simd_shuffle_xor(pkt.c0, 1u);
+        uint w[PLANES], c[PLANES];
+        if constexpr (PLANES == 1u) {
+            w[0] = (q_lo == 0u) ? pkt.w0 : ow0;
+            c[0] = (q_lo == 0u) ? pkt.c0 : oc0;
+        } else if constexpr (PLANES == 2u) {
+            w[0] = (q_lo == 0u) ? pkt.w0 : ow0;
+            w[1] = (q_lo == 0u) ? ow0 : pkt.w0;
+            c[0] = (q_lo == 0u) ? pkt.c0 : oc0;
+            c[1] = (q_lo == 0u) ? oc0 : pkt.c0;
+        } else if constexpr (PLANES == 3u) {
+            const uint ow1 = metal::simd_shuffle_xor(pkt.w1, 1u);
+            const uint oc1 = metal::simd_shuffle_xor(pkt.c1, 1u);
+            w[0] = (q_lo == 0u) ? pkt.w0 : ow0;
+            w[1] = (q_lo == 0u) ? pkt.w1 : ow1;
+            w[2] = (q_lo == 0u) ? ow0 : pkt.w0;
+            c[0] = (q_lo == 0u) ? pkt.c0 : oc0;
+            c[1] = (q_lo == 0u) ? pkt.c1 : oc1;
+            c[2] = (q_lo == 0u) ? oc0 : pkt.c0;
+        } else {
+            const uint ow1 = metal::simd_shuffle_xor(pkt.w1, 1u);
+            const uint oc1 = metal::simd_shuffle_xor(pkt.c1, 1u);
+            w[0] = (q_lo == 0u) ? pkt.w0 : ow0;
+            w[1] = (q_lo == 0u) ? pkt.w1 : ow1;
+            w[2] = (q_lo == 0u) ? ow0 : pkt.w0;
+            w[3] = (q_lo == 0u) ? ow1 : pkt.w1;
+            c[0] = (q_lo == 0u) ? pkt.c0 : oc0;
+            c[1] = (q_lo == 0u) ? pkt.c1 : oc1;
+            c[2] = (q_lo == 0u) ? oc0 : pkt.c0;
+            c[3] = (q_lo == 0u) ? oc1 : pkt.c1;
+        }
+        uint res_own = 0u, res_other = 0u;
+        float rel_s = 0.0f;
+        const uint other_q = q ^ 2u;
+        if constexpr (RES_BITS > 0u) {
+            const float rel_partner = metal::simd_shuffle_xor(pkt.rel_scale, 1u);
+            rel_s = (q_lo == 0u) ? pkt.rel_scale : rel_partner;
+        }
+        if constexpr (RES_BITS == 4u) {
+            const uint ores0 = metal::simd_shuffle_xor(pkt.res.x, 1u);
+            const uint ores1 = metal::simd_shuffle_xor(pkt.res.y, 1u);
+            const uint2 r_lo = (q_lo == 0u) ? pkt.res : uint2(ores0, ores1);
+            const uint2 r_hi = (q_lo == 0u) ? uint2(ores0, ores1) : pkt.res;
+            const uint shift = (q & 1u) * 16u;
+            const uint own_lo16 = (((q & 2u) != 0u ? r_lo.y : r_lo.x) >> shift) & 0xffffu;
+            const uint own_hi16 = (((q & 2u) != 0u ? r_hi.y : r_hi.x) >> shift) & 0xffffu;
+            const uint oth_lo16 = (((other_q & 2u) != 0u ? r_lo.y : r_lo.x) >> shift) & 0xffffu;
+            const uint oth_hi16 = (((other_q & 2u) != 0u ? r_hi.y : r_hi.x) >> shift) & 0xffffu;
+            res_own = own_lo16 | (own_hi16 << 16u);
+            res_other = oth_lo16 | (oth_hi16 << 16u);
+        } else if constexpr (RES_BITS == 2u) {
+            const uint ores0 = metal::simd_shuffle_xor(pkt.res.x, 1u);
+            const uint r_lo = (q_lo == 0u) ? pkt.res.x : ores0;
+            const uint r_hi = (q_lo == 0u) ? ores0 : pkt.res.x;
+            res_own = ((r_lo >> (8u * q)) & 0xffu) | (((r_hi >> (8u * q)) & 0xffu) << 8u);
+            res_other = ((r_lo >> (8u * other_q)) & 0xffu) | (((r_hi >> (8u * other_q)) & 0xffu) << 8u);
+        }
+        vec<B, 4> own_lo, own_hi, give_lo, give_hi;
+        C::template quad_pair_vec4<B>(lut, w, c, q, res_own, rel_s, own_lo, own_hi);
+        C::template quad_pair_vec4<B>(lut, w, c, other_q, res_other, rel_s, give_lo, give_hi);
+        const uint2 gl = as_type<uint2>(give_lo), gh = as_type<uint2>(give_hi);
+        const vec<B, 4> recv_lo = as_type<vec<B, 4>>(uint2(metal::simd_shuffle_xor(gl.x, 8u), metal::simd_shuffle_xor(gl.y, 8u)));
+        const vec<B, 4> recv_hi = as_type<vec<B, 4>>(uint2(metal::simd_shuffle_xor(gh.x, 8u), metal::simd_shuffle_xor(gh.y, 8u)));
+        r0_lo = (q < 2u) ? own_lo : recv_lo;
+        r0_hi = (q < 2u) ? own_hi : recv_hi;
+        r1_lo = (q < 2u) ? recv_lo : own_lo;
+        r1_hi = (q < 2u) ? recv_hi : own_hi;
+    }
+    template <typename B = half>
+    static void decode_rows(thread const packet &pkt, uint q,
+        thread vec<B, 4> &r0_lo, thread vec<B, 4> &r0_hi, thread vec<B, 4> &r1_lo, thread vec<B, 4> &r1_hi) {
+        decode_rows_from<B>(detail::grids::table<GRID>::points(), pkt, q, r0_lo, r0_hi, r1_lo, r1_hi);
+    }
+    template <typename B = half>
+    static void decode_rows_tgem(thread const packet &pkt, uint q, threadgroup const uint *lut,
+        thread vec<B, 4> &r0_lo, thread vec<B, 4> &r0_hi, thread vec<B, 4> &r1_lo, thread vec<B, 4> &r1_hi) {
+        decode_rows_from<B>(lut, pkt, q, r0_lo, r0_hi, r1_lo, r1_hi);
+    }
+};
+
+// Direct zero-shuffle 16x32 specialization for residual-free 2-plane Trellis
+// (`el4p2` and `el6` under `PACKETS_CONFIG_TRELLIS_COARSE 1`): 16 rows x 8B
+// (`uint2`) is one 128B cache line, so loading both `at0` and `at1` directly
+// eliminates all 6 `simd_shuffle_xor`s per packet and both scale shuffles per
+// superblock while keeping only 10 registers per packet.
+template <uint GRID, typename S, typename F>
+struct TrellisReg16x32<Packet<detail::TrellisPlanes<2u, 0u>, detail::Trellis<2u, GRID, 0u>,
+    detail::Direct<S, 256u, false, 256u, 0>, F>> {
+    typedef detail::TrellisPlanes<2u, 0u> P;
+    typedef detail::Trellis<2u, GRID, 0u> C;
+    typedef detail::Direct<S, 256u, false, 256u, 0> K;
+    typedef Packet<P, C, K, F> W;
+    struct state {
+        uint2 c0;
+        uint2 c1;
+        float s0;
+        float s1;
+    };
+    struct packet {
+        uint2 w0;
+        uint2 w1;
+        uint2 c0;
+        uint2 c1;
+        float s0;
+        float s1;
+    };
+    static uint2 read_init_carry2(weight_bytes init_ptr) {
+        const uint b0 = uint(init_ptr[0]);
+        const uint b1 = uint(init_ptr[1]);
+        const uint b2 = uint(init_ptr[2]);
+        return uint2((b0 | (b1 << 8)) & 0x3ffu, ((b1 | (b2 << 8)) >> 2u) & 0x3ffu);
+    }
+    static packet load(thread const Located &at0, thread const Located &at1, uint p, uint, bool fresh,
+        thread state &st) {
+        if (fresh || (p & 7u) == 0u) {
+            st.s0 = S::template read<0>(at0.geometry.super_at(at0.row, ulong(p >> 3) * ulong(S::bytes)));
+            st.s1 = S::template read<0>(at1.geometry.super_at(at1.row, ulong(p >> 3) * ulong(S::bytes)));
+            if ((p & 7u) == 0u) {
+                st.c0 = read_init_carry2(at0.geometry.scale_at(at0.row, ulong(p >> 3) * ulong(P::init_bytes)));
+                st.c1 = read_init_carry2(at1.geometry.scale_at(at1.row, ulong(p >> 3) * ulong(P::init_bytes)));
+            } else {
+                st.c0 = (*slab::as<uint2>(at0.geometry.at(at0.row, at0.geometry.codes, ulong(P::unit_bytes), p - 1u))) & 0x3ffu;
+                st.c1 = (*slab::as<uint2>(at1.geometry.at(at1.row, at1.geometry.codes, ulong(P::unit_bytes), p - 1u))) & 0x3ffu;
+            }
+        }
+        packet pkt;
+        pkt.w0 = *slab::as<uint2>(at0.geometry.at(at0.row, at0.geometry.codes, ulong(P::unit_bytes), p));
+        pkt.w1 = *slab::as<uint2>(at1.geometry.at(at1.row, at1.geometry.codes, ulong(P::unit_bytes), p));
+        pkt.c0 = st.c0;
+        pkt.c1 = st.c1;
+        st.c0 = pkt.w0 & 0x3ffu;
+        st.c1 = pkt.w1 & 0x3ffu;
+        pkt.s0 = st.s0;
+        pkt.s1 = st.s1;
+        return pkt;
+    }
+    static void scales(thread const packet &pkt, uint, thread float &s0, thread float &s1) {
+        s0 = pkt.s0;
+        s1 = pkt.s1;
+    }
+    template <typename B = half, typename LutPtr>
+    static void decode_rows_from(LutPtr lut, thread const packet &pkt, uint q,
+        thread vec<B, 4> &r0_lo, thread vec<B, 4> &r0_hi, thread vec<B, 4> &r1_lo, thread vec<B, 4> &r1_hi) {
+        uint w0_a[2] = {pkt.w0.x, pkt.w0.y}, c0_a[2] = {pkt.c0.x, pkt.c0.y};
+        uint w1_a[2] = {pkt.w1.x, pkt.w1.y}, c1_a[2] = {pkt.c1.x, pkt.c1.y};
+        C::template quad_pair_vec4<B>(lut, w0_a, c0_a, q, 0u, 0.0f, r0_lo, r0_hi);
+        C::template quad_pair_vec4<B>(lut, w1_a, c1_a, q, 0u, 0.0f, r1_lo, r1_hi);
+    }
+    template <typename B = half>
+    static void decode_rows(thread const packet &pkt, uint q,
+        thread vec<B, 4> &r0_lo, thread vec<B, 4> &r0_hi, thread vec<B, 4> &r1_lo, thread vec<B, 4> &r1_hi) {
+        decode_rows_from<B>(detail::grids::table<GRID>::points(), pkt, q, r0_lo, r0_hi, r1_lo, r1_hi);
+    }
+    template <typename B = half>
+    static void decode_rows_tgem(thread const packet &pkt, uint q, threadgroup const uint *lut,
+        thread vec<B, 4> &r0_lo, thread vec<B, 4> &r0_hi, thread vec<B, 4> &r1_lo, thread vec<B, 4> &r1_hi) {
+        decode_rows_from<B>(lut, pkt, q, r0_lo, r0_hi, r1_lo, r1_hi);
+    }
+};
+
 // The rows of one weight tensor of decoder W (`k` logical values a row) in
 // the bound weights' space: its bytes (`base`) and geometry (`layout`, a
 // slot's `KERNEL_Wn_LAYOUT(k)`), addressed by stored row. A kernel maps its
@@ -1983,6 +3105,9 @@ struct Matrix {
     typename W::packet packet(thread const located &at, uint p) const {
         return detail::Loader<W>::load(at.row, at.geometry, p, k);
     }
+    typename W::packet packet_simd(thread const located &at, uint p, uint sub) const {
+        return TrellisDecoder<W>::load_simd(at.row, at.geometry, p, k, sub);
+    }
     typename Block<W>::state run(thread const located &at, uint p) const {
         return Block<W>::load(at.row, at.geometry, p);
     }
@@ -1994,6 +3119,9 @@ struct Matrix {
     }
     uint high_at(thread const located &at, uint bytes, uint unit) const {
         return uint(at.geometry.at(at.row, layout.high, bytes, unit) - base);
+    }
+    uint scales_at(thread const located &at) const {
+        return uint(at.geometry.scale_at(at.row, 0ul) - base);
     }
 };
 
@@ -2012,55 +3140,75 @@ template <uint LOW, uint HIGH>
 struct PlanesOf<SEISMIC_CODES_GRID, LOW, HIGH> {
     typedef Entries<LOW / 8u, HIGH> type;
 };
+template <uint LOW, uint HIGH>
+struct PlanesOf<SEISMIC_CODES_TRELLIS, LOW, HIGH> {
+    static_assert(HIGH == 0u || HIGH == 2u || HIGH == 4u, "Elastic trellis residual is 0, 2, or 4 bits");
+#ifdef PACKETS_CONFIG_TRELLIS_COARSE
+    typedef TrellisPlanes<LOW, 0u> type;
+#else
+    typedef TrellisPlanes<LOW, HIGH> type;
+#endif
+};
 
-// The interpretation of BITS-bit codes (a grid's with its signs and delta).
-template <uint CODES, uint BITS, int OFFSET, uint TABLE, uint GRID, uint INDEX_BITS, uint LANES, uint SIGNS,
+// The interpretation of LOW/HIGH-bit codes (a grid's with its signs and delta;
+// trellis takes LOW as LUT planes and HIGH as zero-LUT residual bits).
+template <uint CODES, uint LOW, uint HIGH, int OFFSET, uint TABLE, uint GRID, uint INDEX_BITS, uint LANES, uint SIGNS,
     bool DELTA, uint DELTA_EXPONENT, uint SIGN_BIT, uint SIGN_BITS, uint DELTA_BIT>
 struct InterpretationOf;
-template <uint BITS, int OFFSET, uint TABLE, uint GRID, uint INDEX_BITS, uint LANES, uint SIGNS, bool DELTA,
+template <uint LOW, uint HIGH, int OFFSET, uint TABLE, uint GRID, uint INDEX_BITS, uint LANES, uint SIGNS, bool DELTA,
     uint DELTA_EXPONENT, uint SIGN_BIT, uint SIGN_BITS, uint DELTA_BIT>
-struct InterpretationOf<SEISMIC_CODES_UNSIGNED, BITS, OFFSET, TABLE, GRID, INDEX_BITS, LANES, SIGNS, DELTA,
+struct InterpretationOf<SEISMIC_CODES_UNSIGNED, LOW, HIGH, OFFSET, TABLE, GRID, INDEX_BITS, LANES, SIGNS, DELTA,
     DELTA_EXPONENT, SIGN_BIT, SIGN_BITS, DELTA_BIT> {
     typedef Unsigned type;
 };
-template <uint BITS, int OFFSET, uint TABLE, uint GRID, uint INDEX_BITS, uint LANES, uint SIGNS, bool DELTA,
+template <uint LOW, uint HIGH, int OFFSET, uint TABLE, uint GRID, uint INDEX_BITS, uint LANES, uint SIGNS, bool DELTA,
     uint DELTA_EXPONENT, uint SIGN_BIT, uint SIGN_BITS, uint DELTA_BIT>
-struct InterpretationOf<SEISMIC_CODES_OFFSET, BITS, OFFSET, TABLE, GRID, INDEX_BITS, LANES, SIGNS, DELTA,
+struct InterpretationOf<SEISMIC_CODES_OFFSET, LOW, HIGH, OFFSET, TABLE, GRID, INDEX_BITS, LANES, SIGNS, DELTA,
     DELTA_EXPONENT, SIGN_BIT, SIGN_BITS, DELTA_BIT> {
     typedef Offset<OFFSET> type;
 };
-template <uint BITS, int OFFSET, uint TABLE, uint GRID, uint INDEX_BITS, uint LANES, uint SIGNS, bool DELTA,
+template <uint LOW, uint HIGH, int OFFSET, uint TABLE, uint GRID, uint INDEX_BITS, uint LANES, uint SIGNS, bool DELTA,
     uint DELTA_EXPONENT, uint SIGN_BIT, uint SIGN_BITS, uint DELTA_BIT>
-struct InterpretationOf<SEISMIC_CODES_ODD, BITS, OFFSET, TABLE, GRID, INDEX_BITS, LANES, SIGNS, DELTA,
+struct InterpretationOf<SEISMIC_CODES_ODD, LOW, HIGH, OFFSET, TABLE, GRID, INDEX_BITS, LANES, SIGNS, DELTA,
     DELTA_EXPONENT, SIGN_BIT, SIGN_BITS, DELTA_BIT> {
     typedef OddCodes<OFFSET> type;
 };
-template <uint BITS, int OFFSET, uint TABLE, uint GRID, uint INDEX_BITS, uint LANES, uint SIGNS, bool DELTA,
+template <uint LOW, uint HIGH, int OFFSET, uint TABLE, uint GRID, uint INDEX_BITS, uint LANES, uint SIGNS, bool DELTA,
     uint DELTA_EXPONENT, uint SIGN_BIT, uint SIGN_BITS, uint DELTA_BIT>
-struct InterpretationOf<SEISMIC_CODES_TWOS, BITS, OFFSET, TABLE, GRID, INDEX_BITS, LANES, SIGNS, DELTA,
+struct InterpretationOf<SEISMIC_CODES_TWOS, LOW, HIGH, OFFSET, TABLE, GRID, INDEX_BITS, LANES, SIGNS, DELTA,
     DELTA_EXPONENT, SIGN_BIT, SIGN_BITS, DELTA_BIT> {
-    static_assert(BITS == 8, "two's complement codes are bytes");
+    static_assert(LOW + HIGH == 8, "two's complement codes are bytes");
     typedef Twos type;
 };
-template <uint BITS, int OFFSET, uint TABLE, uint GRID, uint INDEX_BITS, uint LANES, uint SIGNS, bool DELTA,
+template <uint LOW, uint HIGH, int OFFSET, uint TABLE, uint GRID, uint INDEX_BITS, uint LANES, uint SIGNS, bool DELTA,
     uint DELTA_EXPONENT, uint SIGN_BIT, uint SIGN_BITS, uint DELTA_BIT>
-struct InterpretationOf<SEISMIC_CODES_TABLE, BITS, OFFSET, TABLE, GRID, INDEX_BITS, LANES, SIGNS, DELTA,
+struct InterpretationOf<SEISMIC_CODES_TABLE, LOW, HIGH, OFFSET, TABLE, GRID, INDEX_BITS, LANES, SIGNS, DELTA,
     DELTA_EXPONENT, SIGN_BIT, SIGN_BITS, DELTA_BIT> {
-    static_assert(BITS == 4, "codebook codes are nibbles");
+    static_assert(LOW + HIGH == 4, "codebook codes are nibbles");
     typedef Table<TABLE> type;
 };
-template <uint BITS, int OFFSET, uint TABLE, uint GRID, uint INDEX_BITS, uint LANES, uint SIGNS, bool DELTA,
+template <uint LOW, uint HIGH, int OFFSET, uint TABLE, uint GRID, uint INDEX_BITS, uint LANES, uint SIGNS, bool DELTA,
     uint DELTA_EXPONENT, uint SIGN_BIT, uint SIGN_BITS, uint DELTA_BIT>
-struct InterpretationOf<SEISMIC_CODES_E4M3, BITS, OFFSET, TABLE, GRID, INDEX_BITS, LANES, SIGNS, DELTA,
+struct InterpretationOf<SEISMIC_CODES_E4M3, LOW, HIGH, OFFSET, TABLE, GRID, INDEX_BITS, LANES, SIGNS, DELTA,
     DELTA_EXPONENT, SIGN_BIT, SIGN_BITS, DELTA_BIT> {
-    static_assert(BITS == 8, "E4M3 codes are bytes");
+    static_assert(LOW + HIGH == 8, "E4M3 codes are bytes");
     typedef E4M3Codes type;
 };
-template <uint BITS, int OFFSET, uint TABLE, uint GRID, uint INDEX_BITS, uint LANES, uint SIGNS, bool DELTA,
+template <uint LOW, uint HIGH, int OFFSET, uint TABLE, uint GRID, uint INDEX_BITS, uint LANES, uint SIGNS, bool DELTA,
     uint DELTA_EXPONENT, uint SIGN_BIT, uint SIGN_BITS, uint DELTA_BIT>
-struct InterpretationOf<SEISMIC_CODES_GRID, BITS, OFFSET, TABLE, GRID, INDEX_BITS, LANES, SIGNS, DELTA,
+struct InterpretationOf<SEISMIC_CODES_GRID, LOW, HIGH, OFFSET, TABLE, GRID, INDEX_BITS, LANES, SIGNS, DELTA,
     DELTA_EXPONENT, SIGN_BIT, SIGN_BITS, DELTA_BIT> {
     typedef Grid<GRID, INDEX_BITS, LANES, SIGNS, DELTA, DELTA_EXPONENT, SIGN_BIT, SIGN_BITS, DELTA_BIT> type;
+};
+template <uint LOW, uint HIGH, int OFFSET, uint TABLE, uint GRID, uint INDEX_BITS, uint LANES, uint SIGNS, bool DELTA,
+    uint DELTA_EXPONENT, uint SIGN_BIT, uint SIGN_BITS, uint DELTA_BIT>
+struct InterpretationOf<SEISMIC_CODES_TRELLIS, LOW, HIGH, OFFSET, TABLE, GRID, INDEX_BITS, LANES, SIGNS, DELTA,
+    DELTA_EXPONENT, SIGN_BIT, SIGN_BITS, DELTA_BIT> {
+#ifdef PACKETS_CONFIG_TRELLIS_COARSE
+    typedef Trellis<LOW, GRID, 0u> type;
+#else
+    typedef Trellis<LOW, GRID, HIGH> type;
+#endif
 };
 
 template <uint SCALE>
@@ -2084,22 +3232,24 @@ template <uint BITS, int OFFSET> struct LocalOf<SEISMIC_CODES_ODD, BITS, OFFSET>
 // (`SEISMIC_BIAS_KIND_*`, 0 for none): a minimum of sign BIAS_SIGN, or a
 // signed bias of exponent SIGNED_EXPONENT; a scale code is LOCAL_SCALE_BITS
 // of a local code's LOCAL_BITS (under a signed bias, all but its sign bit).
-template <uint COEFF, uint CODES, uint SCALE, uint BIAS, int BIAS_SIGN, uint GROUP, uint STORAGE, uint FACTOR_GROUP,
+template <uint COEFF, uint CODES, uint HIGH, uint SCALE, uint BIAS, int BIAS_SIGN, uint GROUP, uint STORAGE,
+    uint FACTOR_GROUP, int EXPONENT, int CODE_EXPONENT, uint LOCAL_BITS, uint LOCAL_SCALE_BITS, uint LOCAL,
+    int LOCAL_OFFSET, uint CARRIED_BIT, int SIGNED_EXPONENT>
+struct CoefficientsOf;
+template <uint CODES, uint HIGH, uint SCALE, uint BIAS, int BIAS_SIGN, uint GROUP, uint STORAGE, uint FACTOR_GROUP,
     int EXPONENT, int CODE_EXPONENT, uint LOCAL_BITS, uint LOCAL_SCALE_BITS, uint LOCAL, int LOCAL_OFFSET,
     uint CARRIED_BIT, int SIGNED_EXPONENT>
-struct CoefficientsOf;
-template <uint CODES, uint SCALE, uint BIAS, int BIAS_SIGN, uint GROUP, uint STORAGE, uint FACTOR_GROUP, int EXPONENT,
-    int CODE_EXPONENT, uint LOCAL_BITS, uint LOCAL_SCALE_BITS, uint LOCAL, int LOCAL_OFFSET, uint CARRIED_BIT,
-    int SIGNED_EXPONENT>
-struct CoefficientsOf<SEISMIC_COEFF_DIRECT, CODES, SCALE, BIAS, BIAS_SIGN, GROUP, STORAGE, FACTOR_GROUP, EXPONENT,
-    CODE_EXPONENT, LOCAL_BITS, LOCAL_SCALE_BITS, LOCAL, LOCAL_OFFSET, CARRIED_BIT, SIGNED_EXPONENT> {
-    typedef Direct<typename ScaleOf<SCALE>::type, GROUP, BIAS == SEISMIC_BIAS_KIND_MINIMUM, STORAGE, CODE_EXPONENT> type;
+struct CoefficientsOf<SEISMIC_COEFF_DIRECT, CODES, HIGH, SCALE, BIAS, BIAS_SIGN, GROUP, STORAGE, FACTOR_GROUP,
+    EXPONENT, CODE_EXPONENT, LOCAL_BITS, LOCAL_SCALE_BITS, LOCAL, LOCAL_OFFSET, CARRIED_BIT, SIGNED_EXPONENT> {
+    typedef metal::conditional_t<CODES == SEISMIC_CODES_TRELLIS && HIGH != 0u,
+        UE4M3PairScale, typename ScaleOf<SCALE>::type> ScaleType;
+    typedef Direct<ScaleType, GROUP, BIAS == SEISMIC_BIAS_KIND_MINIMUM, STORAGE, CODE_EXPONENT> type;
 };
-template <uint CODES, uint SCALE, uint BIAS, int BIAS_SIGN, uint GROUP, uint STORAGE, uint FACTOR_GROUP, int EXPONENT,
-    int CODE_EXPONENT, uint LOCAL_BITS, uint LOCAL_SCALE_BITS, uint LOCAL, int LOCAL_OFFSET, uint CARRIED_BIT,
-    int SIGNED_EXPONENT>
-struct CoefficientsOf<SEISMIC_COEFF_HIER, CODES, SCALE, BIAS, BIAS_SIGN, GROUP, STORAGE, FACTOR_GROUP, EXPONENT,
-    CODE_EXPONENT, LOCAL_BITS, LOCAL_SCALE_BITS, LOCAL, LOCAL_OFFSET, CARRIED_BIT, SIGNED_EXPONENT> {
+template <uint CODES, uint HIGH, uint SCALE, uint BIAS, int BIAS_SIGN, uint GROUP, uint STORAGE, uint FACTOR_GROUP,
+    int EXPONENT, int CODE_EXPONENT, uint LOCAL_BITS, uint LOCAL_SCALE_BITS, uint LOCAL, int LOCAL_OFFSET,
+    uint CARRIED_BIT, int SIGNED_EXPONENT>
+struct CoefficientsOf<SEISMIC_COEFF_HIER, CODES, HIGH, SCALE, BIAS, BIAS_SIGN, GROUP, STORAGE, FACTOR_GROUP,
+    EXPONENT, CODE_EXPONENT, LOCAL_BITS, LOCAL_SCALE_BITS, LOCAL, LOCAL_OFFSET, CARRIED_BIT, SIGNED_EXPONENT> {
     static_assert(CARRIED_BIT == 0 || CODES == SEISMIC_CODES_GRID, "grid entries carry scale codes");
     typedef Hier<typename ScaleOf<SCALE>::type, FACTOR_GROUP, EXPONENT, CODE_EXPONENT, LOCAL_BITS,
         typename LocalOf<LOCAL, LOCAL_SCALE_BITS, LOCAL_OFFSET>::type,
@@ -2119,12 +3269,12 @@ struct CoefficientsOf<SEISMIC_COEFF_HIER, CODES, SCALE, BIAS, BIAS_SIGN, GROUP, 
 #define PACKETS_DECODER(P)                                                                                      \
     packets::Packet<                                                                                            \
         packets::detail::PlanesOf<ELEMENT_CAT(P, _CODES), ELEMENT_CAT(P, _CODE_LOW_BITS), ELEMENT_CAT(P, _CODE_HIGH_BITS)>::type, \
-        packets::detail::InterpretationOf<ELEMENT_CAT(P, _CODES), ELEMENT_CAT(P, _CODE_LOW_BITS) + ELEMENT_CAT(P, _CODE_HIGH_BITS), \
+        packets::detail::InterpretationOf<ELEMENT_CAT(P, _CODES), ELEMENT_CAT(P, _CODE_LOW_BITS), ELEMENT_CAT(P, _CODE_HIGH_BITS), \
             ELEMENT_CAT(P, _CODES_OFFSET), ELEMENT_CAT(P, _CODES_TABLE), ELEMENT_CAT(P, _CODES_GRID), ELEMENT_CAT(P, _CODES_GRID_INDEX_BITS), ELEMENT_CAT(P, _CODES_GRID_LANES), \
             ELEMENT_CAT(P, _CODES_GRID_SIGNS), ELEMENT_CAT(P, _CODES_GRID_DELTA) != 0,                          \
             ELEMENT_CAT(P, _CODES_GRID_DELTA_EXPONENT), ELEMENT_CAT(P, _CODES_GRID_SIGN_BIT),                   \
             ELEMENT_CAT(P, _CODES_GRID_SIGN_BITS), ELEMENT_CAT(P, _CODES_GRID_DELTA_BIT)>::type,                                                       \
-        packets::detail::CoefficientsOf<ELEMENT_CAT(P, _COEFF), ELEMENT_CAT(P, _CODES), ELEMENT_CAT(P, _COEFF_SCALE),         \
+        packets::detail::CoefficientsOf<ELEMENT_CAT(P, _COEFF), ELEMENT_CAT(P, _CODES), ELEMENT_CAT(P, _CODE_HIGH_BITS), ELEMENT_CAT(P, _COEFF_SCALE), \
             ELEMENT_CAT(P, _COEFF_BIAS), ELEMENT_CAT(P, _COEFF_BIAS_SIGN), ELEMENT_CAT(P, _COEFF_GROUP),            \
             ELEMENT_CAT(P, _LOGICAL_GROUP),                                                                     \
             ELEMENT_CAT(P, _COEFF_FACTOR_GROUP), ELEMENT_CAT(P, _COEFF_EXPONENT), ELEMENT_CAT(P, _CODES_EXPONENT),     \

@@ -75,6 +75,8 @@ export const HarnessRestoreSchema = Schema.Struct({
   model: Schema.optionalWith(Schema.String, { as: "Option", exact: true }),
   /** The previous provider when it was selected without a model; otherwise `model` names it. */
   provider: Schema.optionalWith(Schema.String, { exact: true }),
+  /** The user's own API endpoint that the connection replaced. */
+  baseUrl: Schema.optionalWith(Schema.String, { exact: true }),
   /** The user's own Cline `openai-compatible` entries, which the connection replaced. */
   cline: Schema.optionalWith(Schema.Struct({
     provider: Schema.Unknown,

@@ -26,6 +26,7 @@ struct parser_cache_key {
     common_reasoning_format reasoning_format    = COMMON_REASONING_FORMAT_NONE;
     std::optional<bool>     enable_thinking     = std::nullopt;
     bool                    parallel_tool_calls = false;
+    bool                    has_continuation    = false;
     size_t                  hash                = 0;
 
     bool operator==(const parser_cache_key & other) const {
@@ -34,6 +35,7 @@ struct parser_cache_key {
                reasoning_format == other.reasoning_format &&
                enable_thinking == other.enable_thinking &&
                parallel_tool_calls == other.parallel_tool_calls &&
+               has_continuation == other.has_continuation &&
                generation_prompt == other.generation_prompt &&
                json_schema == other.json_schema &&
                tools == other.tools;
@@ -65,6 +67,7 @@ parser_cache_key make_parser_cache_key(
     key.reasoning_format    = inputs.reasoning_format;
     key.enable_thinking     = inputs.enable_thinking;
     key.parallel_tool_calls = inputs.parallel_tool_calls;
+    key.has_continuation    = inputs.has_continuation();
 
     size_t h = std::hash<std::string>{}(key.tools);
     h = hash_combine(h, std::hash<std::string>{}(key.json_schema));
@@ -73,6 +76,7 @@ parser_cache_key make_parser_cache_key(
     h = hash_combine(h, std::hash<int>{}(static_cast<int>(key.reasoning_format)));
     h = hash_combine(h, std::hash<int>{}(key.enable_thinking.has_value() ? (*key.enable_thinking ? 2 : 1) : 0));
     h = hash_combine(h, std::hash<bool>{}(key.parallel_tool_calls));
+    h = hash_combine(h, std::hash<bool>{}(key.has_continuation));
     key.hash = h;
     return key;
 }

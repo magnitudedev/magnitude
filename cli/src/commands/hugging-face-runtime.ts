@@ -398,7 +398,7 @@ const selectedVersionVerdict = (inspection: CandidateInspection, version: Candid
           })
           return Option.match(assessment.tightFitContext, {
             onNone: () => `${refusal} Download it anyway with: ${acquireCommand(inspectedRepository(inspection), version, true)}`,
-            onSome: ({ tokens }) => `${refusal} Fits at ${formatContext(tokens)} context: magnitude models pull ${inspectedRepository(inspection)}:${version.label} --context ${formatContextArgument(tokens)}`,
+            onSome: ({ tokens }) => `${refusal} Download with: magnitude models pull ${inspectedRepository(inspection)}:${version.label} --context ${formatContextArgument(tokens)}`,
           })
         }
         case "Unsupported":
@@ -516,7 +516,14 @@ export const inspectionJson = jsonDocument(InspectionJsonSchema, ({ inspection, 
 const candidateDrafterTarget = (
   inspection: CandidateInspection,
   version: CandidateVersion,
-): DrafterTarget => ({ _tag: "Candidate", source: inspection.source, files: version.files })
+  context: Option.Option<ContextChoice> = Option.none(),
+): DrafterTarget => ({
+  _tag: "Candidate",
+  source: inspection.source,
+  files: version.files,
+  ...(Option.isSome(inspection.projector) ? { projector: inspection.projector.value } : {}),
+  ...(Option.isSome(context) && context.value._tag === "Fixed" ? { context: context.value } : {}),
+})
 
 const listCandidateDrafters = (client: CliModelsClient, inspection: CandidateInspection) =>
   Option.match(Option.filter(chosenVersion(inspection), isRunnable), {
@@ -689,7 +696,7 @@ const versionRefusal = (error: ModelVersionNotRunnable): ModelCommandError => ne
   message: error.verdict._tag === "DoesNotFit"
     ? Option.match(error.verdict.tightFitContextTokens, {
         onNone: () => `${modelVersionNotRunnableMessage(error)} Download it anyway with: magnitude models pull ${error.reference} --force`,
-        onSome: (tokens) => `${modelVersionNotRunnableMessage(error)} Fits at ${formatContext(tokens)} context: magnitude models pull ${error.reference} --context ${formatContextArgument(tokens)}`,
+        onSome: (tokens) => `${modelVersionNotRunnableMessage(error)} Download with: magnitude models pull ${error.reference} --context ${formatContextArgument(tokens)}`,
       })
     : modelVersionNotRunnableMessage(error),
 })
@@ -730,7 +737,7 @@ const addHuggingFaceModel = (
     repository: inspection.source.repository,
     revision: Option.some(inspection.source.commit),
     version: Option.some(version.label),
-    drafter: yield* resolveDrafterChoice(client, candidateDrafterTarget(inspection, version), drafter),
+    drafter: yield* resolveDrafterChoice(client, candidateDrafterTarget(inspection, version, context), drafter),
     context,
     force,
   })

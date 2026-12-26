@@ -1,7 +1,7 @@
 import { Fragment, type ReactNode } from "react"
 import { CircleNotchIcon, StarIcon } from "@phosphor-icons/react"
 import type { ModelLab } from "../model-logo"
-import { ContextText, DownloadsCount, ModelCardShell, PlacementBar, QuantLadder, QuantList, RepositoryLink, bitWidthLabel, quantSource } from "./parts"
+import { ContextText, DownloadsCount, ModelCardShell, PlacementBar, QuantLadder, QuantList, RepositoryLink, WithheldCatalogDrafter, bitWidthLabel, quantSource } from "./parts"
 import type { QuantView } from "./view"
 
 /** A model offered for download: its quant ladder, the rung chosen for this machine, and what it pairs with. */
@@ -40,7 +40,10 @@ export function ExpandingModel({ model, note, featured = false, expanded, onTogg
   context?: ((quant: QuantView) => ReactNode) | undefined
   footer?: (quant: QuantView) => ReactNode
 }) {
-  const current = model.quants.find(quant => quant.key === quantChoice) ?? model.quants.find(quant => quant.key === model.recommended) ?? model.quants[0]
+  const current = model.quants.find(quant => quant.key === quantChoice)
+    ?? model.quants.find(quant => quant.key === model.recommended)
+    ?? model.quants.find(quant => quant.fits || quant.tightFitContext != null)
+    ?? model.quants[0]
   if (!current) return null
   const totalQuants = model.quantCount ?? model.quants.length
   const multiQuantRepo = !model.catalog && totalQuants > 1
@@ -83,6 +86,11 @@ export function ExpandingModel({ model, note, featured = false, expanded, onTogg
   const badge = featured
     ? <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border border-blue-200 bg-blue-50 px-2 py-0.5 text-[11px] font-medium leading-4 text-blue-700 dark:border-blue-500/35 dark:bg-blue-900/35 dark:text-blue-300"><StarIcon weight="fill" aria-hidden="true" className="size-3 shrink-0" />Magnitude Pick</span>
     : undefined
+  const drafterNode = drafter?.(current) ?? (
+    model.catalog && model.drafter && current.drafterWithheld
+      ? <WithheldCatalogDrafter method={model.drafter.method} fits={current.fits} note={current.drafterWithheldNote} />
+      : null
+  )
   return <ModelCardShell lab={model.lab} title={model.name} badge={badge} note={note} quant={current} sizeLabel={sizeLabel}
     disclosure={model.catalog && !featured ? "check" : "chevron"} featured={featured} active={expanded} onSelect={onToggle} detail={detail}>
     {expanded && <div className="border-t border-slate-200 bg-slate-50/60 px-4 py-4 dark:border-slate-750 dark:bg-slate-900/40">
@@ -94,8 +102,8 @@ export function ExpandingModel({ model, note, featured = false, expanded, onTogg
       {notice && <div className="mt-3 empty:hidden">{notice(current)}</div>}
       {current.fits && <div className="mt-4"><PlacementBar quant={current} /></div>}
       {/* Each slot under its own key: a drafter, context, and download all keyed by their quant would otherwise collide. */}
-      {(drafter || context || footer) && <div className="mt-4 flex flex-wrap items-center gap-x-5 gap-y-3">
-        <Fragment key="drafter">{drafter?.(current)}</Fragment>
+      {(drafterNode || context || footer) && <div className="mt-4 flex flex-wrap items-center gap-x-5 gap-y-3">
+        <Fragment key="drafter">{drafterNode}</Fragment>
         <Fragment key="context">{context?.(current)}</Fragment>
         {footer && <div key="footer" className="ml-auto">{footer(current)}</div>}
       </div>}

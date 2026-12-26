@@ -73,12 +73,13 @@ pub struct FormationTarget {
     /// `merge_maximal_reconvergence_returns` or a called helper has an early
     /// return so `InlineExhaustive` can inline it without hitting its
     /// `PrettyPrint` warning path): set globally on `vk::DriverId::MESA_RADV`
-    /// (where Mesa 23.x's `nir_inline_functions` / `nir_opt_copy_prop_vars`
-    /// exhibits exponential compile time and multi-gigabyte memory blowup on
-    /// deeply nested SPIR-V call graphs) and `vk::DriverId::QUALCOMM_PROPRIETARY`
-    /// (where Adreno QGLC hits an internal assertion error in
-    /// `vkCreateComputePipelines` on un-inlined array-passing call chains,
-    /// Issue #688).
+    /// and `vk::DriverId::INTEL_OPEN_SOURCE_MESA` (Mesa ANV, which shares Mesa's
+    /// `spirv_to_nir` / `nir_inline_functions` / `nir_opt_copy_prop_vars`
+    /// frontend where deeply nested SPIR-V call graphs exhibit multi-minute
+    /// first-load compile blowups, Issues #356/#724) and
+    /// `vk::DriverId::QUALCOMM_PROPRIETARY` (where Adreno QGLC hits an internal
+    /// assertion error in `vkCreateComputePipelines` on un-inlined
+    /// array-passing call chains, Issue #688).
     /// Must stay false globally on `vk::DriverId::AMD_PROPRIETARY` (Windows
     /// consumer Adrenalin `amdvlk64.dll` LLPC segfaults in
     /// `vkCreateComputePipelines` on general kernels run through
@@ -696,6 +697,12 @@ impl DeviceInfo {
         self.queried.shader_fma
     }
 
+    /// Whether the device reports `shaderDenormPreserveFloat32`, before the
+    /// `denorm_preserve_32` runtime correctness probe has run.
+    pub(crate) fn queried_denorm_preserve_float32(&self) -> bool {
+        self.queried.shader_denorm_preserve_float32
+    }
+
     /// Whether the device reports `VK_KHR_shader_maximal_reconvergence`,
     /// before the `maximal_reconvergence` runtime correctness probe has run.
     pub(crate) fn queried_maximal_reconvergence(&self) -> bool {
@@ -713,6 +720,7 @@ impl DeviceInfo {
     pub fn formation(&self, properties: &Properties) -> FormationTarget {
         let merge_returns = self.prefers_merged_maximal_reconvergence_returns();
         let inline_calls = self.driver_id == vk::DriverId::MESA_RADV.as_raw()
+            || self.driver_id == vk::DriverId::INTEL_OPEN_SOURCE_MESA.as_raw()
             || self.driver_id == vk::DriverId::QUALCOMM_PROPRIETARY.as_raw();
         let target = FormationTarget::of(properties, self.matrix_path, merge_returns, inline_calls);
         assert!(
@@ -1740,6 +1748,14 @@ mod tests {
         assert!(radv.inline_calls, "MESA_RADV must keep global inline_calls enabled");
         assert!(radv.identity().contains("inline_calls=true"));
 
+        let anv = device_for(vk::DriverId::INTEL_OPEN_SOURCE_MESA).formation(&properties);
+        assert!(!anv.merge_maximal_reconvergence_returns);
+        assert!(
+            anv.inline_calls,
+            "INTEL_OPEN_SOURCE_MESA (Mesa ANV) must enable global inline_calls (Issues #356/#724)"
+        );
+        assert!(anv.identity().contains("inline_calls=true"));
+
         let nvidia = device_for(vk::DriverId::NVIDIA_PROPRIETARY).formation(&properties);
         assert!(!nvidia.merge_maximal_reconvergence_returns);
         assert!(!nvidia.inline_calls);
@@ -1807,28 +1823,39 @@ mod tests {
             shader_maximal_reconvergence: true,
         };
 
-        // Unrun probes take safe values: both fma_32 and maximal_reconvergence are false.
+        // Unrun probes take safe values: denorm_preserve_32, fma_32, and
+        // maximal_reconvergence are false.
         let unprobed = seismic_lang::device::vulkan::describe(&queried, &Probed::default()).unwrap();
+        assert!(!unprobed.denorm_preserve_32.holds());
         assert!(!unprobed.fma_32.holds());
         assert!(!unprobed.maximal_reconvergence.holds());
+        assert!(!FormationTarget::of(&unprobed, false, false, true).denorm_preserve_32);
 
         // Failed probes degrade gracefully without disabling the device.
         let mut failed = Probed::default();
+        failed.record("denorm_preserve_32", ProbeResult::Answer(0)).unwrap();
         failed.record("shader_fma_32", ProbeResult::Answer(0)).unwrap();
         failed.record("maximal_reconvergence", ProbeResult::Answer(0)).unwrap();
         let failed_props = seismic_lang::device::vulkan::describe(&queried, &failed).unwrap();
+        assert!(!failed_props.denorm_preserve_32.holds());
         assert!(!failed_props.fma_32.holds());
         assert!(!failed_props.maximal_reconvergence.holds());
-        assert!(!FormationTarget::of(&failed_props, false, false, true).maximal_reconvergence);
+        let failed_target = FormationTarget::of(&failed_props, false, false, true);
+        assert!(!failed_target.denorm_preserve_32);
+        assert!(!failed_target.maximal_reconvergence);
 
-        // Passing probes enable both optional extensions when queried.
+        // Passing probes enable all optional execution modes/extensions when queried.
         let mut passed = Probed::default();
+        passed.record("denorm_preserve_32", ProbeResult::Answer(1)).unwrap();
         passed.record("shader_fma_32", ProbeResult::Answer(1)).unwrap();
         passed.record("maximal_reconvergence", ProbeResult::Answer(1)).unwrap();
         let passed_props = seismic_lang::device::vulkan::describe(&queried, &passed).unwrap();
+        assert!(passed_props.denorm_preserve_32.holds());
         assert!(passed_props.fma_32.holds());
         assert!(passed_props.maximal_reconvergence.holds());
-        assert!(FormationTarget::of(&passed_props, false, false, true).maximal_reconvergence);
+        let passed_target = FormationTarget::of(&passed_props, false, false, true);
+        assert!(passed_target.denorm_preserve_32);
+        assert!(passed_target.maximal_reconvergence);
     }
 
     #[test]

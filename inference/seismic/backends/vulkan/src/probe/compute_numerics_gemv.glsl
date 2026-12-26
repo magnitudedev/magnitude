@@ -5,7 +5,8 @@
 // `unpackHalf2x16`, both butterfly `subgroupShuffleXor` and logical
 // `seismic_subgroup_add` reductions, and explicit byte-address f32/bf16/u8 BDA
 // stores) on 32-lane and 64-lane hardware without requiring `float16`,
-// `OpFmaKHR`, or `maximal_reconvergence` (#688, #749, #757).
+// `DenormPreserve 32`, `OpFmaKHR`, or `maximal_reconvergence` (#688, #717,
+// #749, #757).
 //
 // Strictly matches Seismic's hardened Vulkan kernel contract (#688, #716, #717, #757):
 // - single plain `shared uint shared_u32[PROBE_SHARED_U32]` Workgroup array

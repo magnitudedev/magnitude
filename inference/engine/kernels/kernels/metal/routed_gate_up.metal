@@ -40,6 +40,7 @@
     device const float *gate_scale [[buffer(SEISMIC_BUFFER_GATE_SCALE)]],   \
     device const float *up_scale [[buffer(SEISMIC_BUFFER_UP_SCALE)]],       \
     SEISMIC_RESULT_0_PARAM(product_cells),                                  \
+    ROUTED_GATE_UP_RHT_PARAM                                                \
     constant ulong *seismic_words [[buffer(SEISMIC_BUFFER_WORDS)]],         \
     threadgroup uchar *shared [[threadgroup(0)]],                           \
     uint2 group [[threadgroup_position_in_grid]],                           \
@@ -47,6 +48,16 @@
     uint sg [[simdgroup_index_in_threadgroup]],                             \
     uint lane [[thread_index_in_simdgroup]]
 
+#ifdef SEISMIC_FORMING_ROUTED_GATE_UP_RHT_STAGE
+kernel void routed_gate_up_rht_stage(
+    device const uchar *normalized [[buffer(SEISMIC_BUFFER_NORMALIZED)]],
+    device uchar *rht_operands [[buffer(SEISMIC_BUFFER_SCRATCH_RHT_OPERANDS)]],
+    constant ulong *seismic_words [[buffer(SEISMIC_BUFFER_WORDS)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint thread_index [[thread_index_in_threadgroup]]) {
+    ROUTED_GATE_UP_RHT_STAGE_BODY
+}
+#endif
 #ifdef SEISMIC_FORMING_ROUTED_GATE_UP_CHOICE
 template <uint ROWS, uint LANES>
 kernel void routed_gate_up_choice(ROUTED_GATE_UP_PORTS) {
@@ -63,13 +74,17 @@ kernel void routed_gate_up_resident(ROUTED_GATE_UP_PORTS) {
 #ifdef SEISMIC_FORMING_ROUTED_GATE_UP_GATHER
 template <uint ROWS, uint LANES, uint MATRIX>
 kernel void routed_gate_up_gather(
+    device const uchar *normalized [[buffer(SEISMIC_BUFFER_NORMALIZED)]],
     device const int *routes [[buffer(SEISMIC_BUFFER_ROUTES)]],
     device const int *sources [[buffer(SEISMIC_BUFFER_SOURCES)]],
+    ROUTED_GATE_UP_RHT_MUT_PARAM
     device routed::Worklist *worklist [[buffer(SEISMIC_BUFFER_SCRATCH_WORKLIST)]],
     device int *gather_grid [[buffer(SEISMIC_BUFFER_SCRATCH_GATHER_GRID)]],
     device int *gather_one_grid [[buffer(SEISMIC_BUFFER_SCRATCH_GATHER_ONE_GRID)]],
     device int *gather_matrix_grid [[buffer(SEISMIC_BUFFER_SCRATCH_GATHER_MATRIX_GRID)]],
     constant ulong *seismic_words [[buffer(SEISMIC_BUFFER_WORDS)]],
+    uint simdgroups [[simdgroups_per_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
     ROUTED_GATE_UP_GATHER_BODY
 }
@@ -92,7 +107,7 @@ kernel void routed_gate_up_gathered_one_resident(
 }
 #endif
 #ifdef SEISMIC_FORMING_ROUTED_GATE_UP_GATHERED
-template <uint ROWS, uint LANES>
+template <uint ROWS, uint LANES, uint MATRIX>
 kernel void routed_gate_up_gathered(
     ROUTED_GATE_UP_PORTS,
     device const routed::Worklist *worklist [[buffer(SEISMIC_BUFFER_SCRATCH_WORKLIST)]]) {
@@ -101,7 +116,7 @@ kernel void routed_gate_up_gathered(
 #endif
 #ifdef SEISMIC_FORMING_ROUTED_GATE_UP_GATHERED_RESIDENT
 // A resident layer's (XS 0), its records read with plain loads.
-template <uint ROWS, uint LANES>
+template <uint ROWS, uint LANES, uint MATRIX>
 kernel void routed_gate_up_gathered_resident(
     ROUTED_GATE_UP_PORTS,
     device const routed::Worklist *worklist [[buffer(SEISMIC_BUFFER_SCRATCH_WORKLIST)]]) {

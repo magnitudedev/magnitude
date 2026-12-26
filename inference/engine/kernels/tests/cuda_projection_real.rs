@@ -663,7 +663,11 @@ fn real_26b_grouped_physical_f16_operands() {
                 .with_static("H", h as u64)
                 .with_static("F", f as u64)
                 .with_static("GS", 0)
+                .with_static("GR", 0)
                 .with_static("US", 0)
+                .with_static("UR", 0)
+                .with_static("DS", 0)
+                .with_static("DR", 0)
                 .with_static("LB", 0)
                 .with_static("CD", 1)
                 .with_param("INT8", 0)
@@ -672,7 +676,7 @@ fn real_26b_grouped_physical_f16_operands() {
         .unwrap()
     };
     // The GGUF's experts are unscaled: the scale ports are absent.
-    let unscaled = Tensor::zeros(&charges, Element::f32(), &[0]).unwrap();
+    let unscaled = Tensor::zeros(&charges, Element::f32(), &[0, 0]).unwrap();
     // Every block used, over every row; no map.
     let (rows, used) = (i32_tensor(&device, &[1], &[m as i32]), i32_tensor(&device, &[1], &[e as i32]));
     let (map, step) = (
@@ -702,6 +706,10 @@ fn real_26b_grouped_physical_f16_operands() {
         chunk_div: &chunk_div,
         gate_scale: &unscaled,
         up_scale: &unscaled,
+        down_scale: &unscaled,
+        rht: &no_limit,
+        rht_seed: 0,
+        rht_layer: 0,
     };
     let baseline = form(0);
     let physical = form(1);

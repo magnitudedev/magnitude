@@ -212,6 +212,32 @@ describe("the transcript's activity rows and footer", () => {
     expect(stopped).not.toContain("Couldn&#x27;t summarize")
     expect(failed).toContain("Couldn&#x27;t summarize the earlier conversation")
   })
+
+  it("renders tool-limit pause notices with the configured limit and falls back to 100 for legacy entries", () => {
+    const custom250 = render([
+      user("u1", 0),
+      { _tag: "notice", time: 1, turnId: "t1" as never, kind: "tool_limit", toolCallLimit: Option.some(250) },
+    ])
+    expect(custom250).toContain("Paused after 250 tool calls. Send a message to continue.")
+
+    const custom5 = render([
+      user("u1", 0),
+      { _tag: "notice", time: 1, turnId: "t1" as never, kind: "tool_limit", toolCallLimit: Option.some(5) },
+    ])
+    expect(custom5).toContain("Paused after 5 tool calls. Send a message to continue.")
+
+    const singular = render([
+      user("u1", 0),
+      { _tag: "notice", time: 1, turnId: "t1" as never, kind: "tool_limit", toolCallLimit: Option.some(1) },
+    ])
+    expect(singular).toContain("Paused after 1 tool call. Send a message to continue.")
+
+    const legacy = render([
+      user("u1", 0),
+      { _tag: "notice", time: 1, turnId: "t1" as never, kind: "tool_limit", toolCallLimit: Option.none() },
+    ])
+    expect(legacy).toContain("Paused after 100 tool calls. Send a message to continue.")
+  })
 })
 
 describe("ToolLineRow preserves every recorded block, saved spill, interrupted/failed output, and multi-file change (Findings 2 & 6)", () => {

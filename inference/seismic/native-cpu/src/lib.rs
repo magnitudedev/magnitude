@@ -215,6 +215,9 @@ fn measure_relative_element_time(target: RepresentationId, reference: Representa
 #[derive(Clone, Copy, Debug)]
 pub struct WeightOperand {
     kernels: &'static WeightKernels,
+    /// Pre-resolved residual-free Chunk-0 kernels (`el6` -> `el4p2`, `el8` ->
+    /// `el4p4`), populated once when constructing the operand.
+    coarse_kernels: Option<&'static WeightKernels>,
     storage: &'static registry::RepresentationInfo,
     operand_recipe: registry::OperandRecipe,
     quantized: bool,
@@ -226,8 +229,27 @@ impl WeightOperand {
     pub fn of(tier: Tier, element: RepresentationId) -> Option<Self> {
         let info = registry::representation_info(element);
         let storage = registry::representation_info(registry::storage_of(element));
+        let kernels = components::resolve(tier, storage.id)?;
+        let coarse_kernels = match info.representation {
+            "el6" => Some("el4p2"),
+            "el8" => Some("el4p4"),
+            _ => None,
+        }
+        .map(|base_repr| {
+            let base = registry::representations()
+                .iter()
+                .find(|cand| {
+                    cand.representation == base_repr
+                        && cand.layout == info.layout
+                        && cand.operands == info.operands
+                })
+                .expect("base trellis representation for coarse view");
+            components::resolve(tier, registry::storage_of(base.id))
+                .expect("base trellis component on active CPU tier")
+        });
         Some(Self {
-            kernels: components::resolve(tier, storage.id)?,
+            kernels,
+            coarse_kernels,
             storage: info,
             operand_recipe: info.operands,
             quantized: seismic_lang::forms::cpu_int8_of(element),
@@ -257,6 +279,7 @@ pub struct Weights<'a> {
     k: usize,
     geometry: RowGeometry,
     kernels: &'static WeightKernels,
+    coarse_kernels: Option<&'static WeightKernels>,
     operand_recipe: registry::OperandRecipe,
     quantized: bool,
     /// The storage the components read.
@@ -295,11 +318,28 @@ impl<'a> Weights<'a> {
             geometry: RowGeometry::of(operand.storage, k, dense_stride)
                 .with_base(base, rows.max(1)),
             kernels: operand.kernels,
+            coarse_kernels: operand.coarse_kernels,
             operand_recipe: operand.operand_recipe,
             quantized: operand.quantized,
             storage: operand.storage,
             life: std::marker::PhantomData,
         }
+    }
+
+    /// Zero-VRAM coarse Chunk-0 view of a residual Trellis weight (`el6` -> `el4p2`,
+    /// `el8` -> `el4p4`): keeps the exact stored `RowGeometry` (including 2-byte
+    /// `Supers` stride and `TileFactors` `scales_bytes`) while swapping the
+    /// pre-resolved component kernels to the residual-free base planes
+    /// (`RES_BITS = 0`), reading zero bytes of `RowPlaneRole::High`.
+    #[inline(always)]
+    pub fn trellis_coarse(&self) -> Self {
+        let kernels = self.coarse_kernels.unwrap_or_else(|| {
+            panic!(
+                "trellis_coarse requires a residual Trellis representation (`el6`/`el8`), got `{}`",
+                self.storage.representation
+            )
+        });
+        Self { kernels, ..*self }
     }
 
     /// The operand's columns `columns` widened to whole storage groups (a
@@ -402,6 +442,7 @@ impl<'a> Weights<'a> {
         );
         let operand = WeightOperand {
             kernels: self.kernels,
+            coarse_kernels: self.coarse_kernels,
             storage: self.storage,
             operand_recipe: self.operand_recipe,
             quantized: self.quantized,
@@ -587,6 +628,13 @@ impl<'a> Weights<'a> {
     /// ([`Weights::tile_q8`]): packed integer codes.
     pub fn tiled(&self) -> bool {
         self.quantized && self.kernels.tiled()
+    }
+
+    /// Whether these weights use an Elastic Trellis representation
+    /// (`el4p1..4`, `el6`, `el8`).
+    #[inline(always)]
+    pub fn is_trellis(&self) -> bool {
+        self.kernels.is_trellis()
     }
 
     /// `out[a n + r] = (row first + r) · activation a` for `n = out.len() /

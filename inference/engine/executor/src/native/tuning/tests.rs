@@ -384,6 +384,8 @@ fn draft_readout_tuning_preserves_the_complete_artifact_vocabulary() {
         softcap: 0.0,
         weight: Element::f16(),
         activation: Element::bf16(),
+        rht: 0,
+        coarse: 0,
     };
     let separate = readout::HeadRowsTuning {
         projection_scope: magnitude_family_contracts::WeightScope::Target,
@@ -393,6 +395,7 @@ fn draft_readout_tuning_preserves_the_complete_artifact_vocabulary() {
         activation: Element::bf16(),
         epsilon: 1e-6,
         rows: None,
+        rht: 0,
     };
     for statics in [
         mtp.statics(&inputs).unwrap(),
@@ -3044,6 +3047,7 @@ fn the_count_forms_nothing_and_a_weight_without_its_import_entry_is_a_typed_fail
                 sublayer: 1,
             },
         )],
+        inject_width: 0,
     };
     // A real case opens under the engine's standard caller profile.
     let standard = super::precision::NumericalProfile::standard()
@@ -3712,6 +3716,7 @@ fn publish_refuses_invalid_terminal_choices_without_poisoning_cache() {
                 sublayer: 1,
             },
         )],
+        inject_width: 0,
     };
     let implementation = offered(&case, &device).unwrap();
     let statics = implementation
@@ -4256,6 +4261,7 @@ fn cpu_projection_default_form_follows_the_tier_integer_dots() {
                 sublayer: 1,
             },
         )],
+        inject_width: 0,
     };
     let int8 = |case: &DenseOutputTuning| {
         offered(case, &device)
@@ -4487,6 +4493,7 @@ fn a_streamed_load_searches_every_streamed_case_on_the_device() {
                     down: descriptor(&name("ffn_down_shexp"), &[hidden, features]),
                     gate: SharedExpertGate::Sigmoid(descriptor(&name("ffn_gate_inp_shexp"), &[hidden])),
                     output_norm: None,
+                    input_basis: None,
                 }),
             }))
         };
@@ -5699,7 +5706,7 @@ fn expert_owned_routed_kernels_separate_global_and_local_experts() {
     const SELECTED: u64 = 8;
     const HIDDEN: u64 = 128;
     const FEATURES: u64 = 64;
-    const SHARED: u64 = 64;
+    const SHARED: u64 = 0;
 
     let definition = routed_fixture_definition(FixtureRoutedShape {
         layers: 1,
@@ -5756,6 +5763,11 @@ fn expert_owned_routed_kernels_separate_global_and_local_experts() {
         shared_down: bf16,
         activation: bf16,
         scales: ExpertScales::default(),
+        shared_scales: [0; 3],
+        input_basis: false,
+        expert_rht: 0,
+        shared_rht_up: 0,
+        shared_rht_down: 0,
     };
     let route_shape = RoutedShape::of(&fused_binding);
     let local_shape = RoutedShape::local_of(&fused_binding);
@@ -5772,6 +5784,7 @@ fn expert_owned_routed_kernels_separate_global_and_local_experts() {
         route: route.clone(),
         shared_gate: bf16,
         shared_up: bf16,
+        shared_rht: 0,
     };
     let fused_group = RoutedGroupTuning {
         shape: local_shape,
@@ -5784,6 +5797,7 @@ fn expert_owned_routed_kernels_separate_global_and_local_experts() {
         shape: local_shape,
         scopes: scopes.clone(),
         experts: LOCAL_EXPERTS,
+        expert_rht: 0,
     };
     let fused_output = RoutedOutputTuning {
         expert_down: bf16,
@@ -5793,6 +5807,8 @@ fn expert_owned_routed_kernels_separate_global_and_local_experts() {
         shape: local_shape,
         scopes: scopes.clone(),
         experts: LOCAL_EXPERTS,
+        expert_rht: 0,
+        shared_rht: 0,
     };
     let fused_experts = RoutedExpertsTuning {
         expert_gate: bf16,
@@ -5802,6 +5818,7 @@ fn expert_owned_routed_kernels_separate_global_and_local_experts() {
         shape: local_shape,
         scopes: scopes.clone(),
         chunk_div: 1,
+        input_basis: false,
     };
 
     assert_eq!(stat_e(&route.statics(&inputs).unwrap()), Some(GLOBAL_EXPERTS));
@@ -5829,6 +5846,7 @@ fn expert_owned_routed_kernels_separate_global_and_local_experts() {
                 limit: None,
             },
             shared: None,
+            shared_gate: false,
             score: 0,
             normalization: 1,
             normalization_epsilon: 0,
@@ -5854,6 +5872,7 @@ fn expert_owned_routed_kernels_separate_global_and_local_experts() {
         latent: None,
         latent_norm: None,
         shared: None,
+        shared_input_basis: None,
         shared_output_norm: None,
         expert_output_norm: None,
         tail: crate::SublayerTail::Residual,
@@ -5904,6 +5923,122 @@ fn expert_owned_routed_kernels_separate_global_and_local_experts() {
     assert!(!gate_up.bindings().contains(",E="));
     assert!(!up.bindings().contains(",E="));
     assert!(!down.bindings().contains(",E="));
+}
+
+#[test]
+fn routed_gated_tiles_tuning_emits_rht_static_from_input_basis() {
+    use crate::planning::fixtures::{RoutedShape as FixtureRoutedShape, routed_fixture_definition};
+    use crate::{Expansion, GeneralRoutedBinding, GeneralRoutedScales, GeneralRoutedShape};
+    use super::general_routed::{
+        RoutedExpertTilesTuning, RoutedGatedTilesTuning, RoutedUpTilesTuning,
+    };
+
+    const GLOBAL_EXPERTS: u64 = 16;
+    const LOCAL_EXPERTS: u64 = 8;
+    const SELECTED: u64 = 2;
+    const HIDDEN: u64 = 256;
+    const FEATURES: u64 = 256;
+
+    let definition = routed_fixture_definition(FixtureRoutedShape {
+        layers: 1,
+        experts: GLOBAL_EXPERTS,
+        selected: SELECTED,
+        hidden: HIDDEN,
+        intermediate: FEATURES,
+    });
+    let manifest = fixture_manifest(&definition);
+    let load = ModelLoadPlan::derive(
+        &manifest,
+        &definition,
+        ComponentSelection {
+            head: false,
+            vision: false,
+        },
+        crate::resident_layout(crate::ExecutionPath::Native, BackendName::Cuda),
+        crate::PlannedMethod::Plain,
+        crate::planning::fixtures::LIMITS,
+    )
+    .unwrap();
+    let inputs = ModelInputs {
+        definition: &definition,
+        limits: LIMITS,
+        load: &load,
+    };
+    let scopes = vec![WeightScope::TargetSublayer(
+        magnitude_family_contracts::SublayerIndex {
+            block: 0,
+            sublayer: 1,
+        },
+    )];
+    let bf16 = Element::bf16();
+    let stat_rht = |statics: &[(&str, u64)]| {
+        statics.iter().find(|(name, _)| *name == "RHT").map(|(_, value)| *value)
+    };
+
+    let make_binding = |input_basis: bool| GeneralRoutedBinding {
+        shape: GeneralRoutedShape {
+            hidden: HIDDEN,
+            experts: GLOBAL_EXPERTS,
+            local_experts: LOCAL_EXPERTS,
+            selected: SELECTED,
+            intermediate: FEATURES,
+            expert_hidden: HIDDEN,
+            latent: false,
+            experts_expansion: Expansion {
+                gated: true,
+                activation: 0,
+                limit: None,
+            },
+            shared: None,
+            shared_gate: false,
+            score: 0,
+            normalization: 1,
+            normalization_epsilon: 0,
+            scale: 1.0_f32.to_bits(),
+            bias: false,
+            media_bias: false,
+            expert_scale: false,
+            router_norm: false,
+            latent_norm_epsilon: None,
+            shortcut_norm_epsilon: None,
+            shared_output_norm_epsilon: None,
+            expert_output_norm_epsilon: None,
+            input_basis,
+        },
+        norm: bf16,
+        plain_input: false,
+        router_norm: bf16,
+        router: bf16,
+        expert_gate: Some(bf16),
+        expert_up: bf16,
+        expert_down: bf16,
+        latent: None,
+        latent_norm: None,
+        shortcut_norm: None,
+        shared: None,
+        shared_input_basis: None,
+        shared_output_norm: None,
+        expert_output_norm: None,
+        tail: crate::SublayerTail::Residual,
+        activation: bf16,
+        scales: GeneralRoutedScales::default(),
+    };
+
+    let plain_tiles = RoutedExpertTilesTuning {
+        binding: make_binding(false),
+        scopes: scopes.clone(),
+        chunk_div: 1,
+    };
+    assert_eq!(stat_rht(&RoutedGatedTilesTuning(plain_tiles.clone()).statics(&inputs).unwrap()), Some(0));
+    assert_eq!(stat_rht(&RoutedUpTilesTuning(plain_tiles).statics(&inputs).unwrap()), Some(0));
+
+    let rht_tiles = RoutedExpertTilesTuning {
+        binding: make_binding(true),
+        scopes,
+        chunk_div: 1,
+    };
+    assert_eq!(stat_rht(&RoutedGatedTilesTuning(rht_tiles.clone()).statics(&inputs).unwrap()), Some(1));
+    assert_eq!(stat_rht(&RoutedUpTilesTuning(rht_tiles).statics(&inputs).unwrap()), Some(1));
 }
 
 /// Regression for Wave-1 budget starvation vs Wave-2 `recount()` starvation:

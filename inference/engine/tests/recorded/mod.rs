@@ -86,6 +86,7 @@ fn recorded_setup(
         pressure: Some(seismic::PressureLevel::Normal),
         psi_stall_us: None,
         lag: seismic::Lag { release: at_once, growth: at_once },
+        applied_floor: 0,
         user_reserve: 0,
         user_cap: None,
         commit_headroom: None,

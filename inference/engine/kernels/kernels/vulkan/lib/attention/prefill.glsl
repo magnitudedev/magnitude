@@ -148,8 +148,10 @@ uint64_t prefill_padded(uint64_t rows) { return seismic_quotient(rows + PREFILL_
 uint prefill_round_tiles(uint parts) {
 #if SEISMIC_HAS_MATRIX
     const uint64_t per_unit = 2097152ul;
-#else
+#elif SEISMIC_HAS_WIDE_ACCUMULATORS
     const uint64_t per_unit = 1048576ul;
+#else
+    const uint64_t per_unit = 262144ul;
 #endif
     const uint64_t budget = uint64_t(SEISMIC_DEVICE_UNITS) * per_unit;
     const uint64_t passes = uint64_t((ATTENTION_W + PREFILL_WINDOW - 1u) / PREFILL_WINDOW);
@@ -234,10 +236,11 @@ void prefill_advance(prefill_scratch scratch_planes) {
             int _pp_exp;                                                     \
             PREFILL_QUERY_EXPONENT_INLINE(_pp_x, _pp_exp);                   \
             if (_pp_is_q) {                                                  \
+                const float _pp_inv = staging_pow2(-_pp_exp);                \
                 for (uint _pp_i = 0u; _pp_i < ATTENTION_E; ++_pp_i)          \
-                    element_put(ELEMENT_F16, _pp_queries, _pp_at + _pp_i, ldexp(attn_lv_get(_pp_x, _pp_i), -_pp_exp)); \
+                    element_put(ELEMENT_F16, _pp_queries, _pp_at + _pp_i, attn_lv_get(_pp_x, _pp_i) * _pp_inv); \
                 if (_pp_lane == 0u)                                          \
-                    element_f32_put(_pp_sp.query_factors + _pp_qrow * 4ul, ldexp(1.0, _pp_exp)); \
+                    element_f32_put(_pp_sp.query_factors + _pp_qrow * 4ul, staging_pow2(_pp_exp)); \
             }                                                                \
         }                                                                    \
         if (ATTENTION_FRESH) {                                               \
@@ -1069,10 +1072,10 @@ void prefill_mask_picks_lv(inout flash_lane16 s, uint64_t pick_row, uint64_t tok
             }                                                                 \
             int _pau_exp;                                                     \
             PREFILL_QUERY_EXPONENT_INLINE(_pau_x, _pau_exp);                  \
-            attn_lv_ldexp(_pau_x, -_pau_exp);                                 \
+            attn_lv_scale(_pau_x, staging_pow2(-_pau_exp));                   \
             PREFILL_PUT_ROW_LV_INLINE(QUERIES_OUT, (W_V) + 8u, _pau_i, 0u, (W_V), SEISMIC_LANE, _pau_x, _pau_held); \
             if (_pau_held && SEISMIC_LANE == 0u)                              \
-                ATTENTION_SH_F32_STORE(QFACTORS_OUT + _pau_i, ldexp(1.0, _pau_exp)); \
+                ATTENTION_SH_F32_STORE(QFACTORS_OUT + _pau_i, staging_pow2(_pau_exp)); \
         }                                                                     \
         if (ATTENTION_FRESH) {                                                \
             if ((PART_V) == 0u) {                                             \

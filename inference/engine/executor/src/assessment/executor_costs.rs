@@ -203,29 +203,46 @@ pub(super) fn chain_element(backend: seismic::BackendName) -> Option<Element> {
 /// activation dtype's (bf16, which also prices the bytes no weight format
 /// holds: rows, state and uploads) and the chain's ([`CHAIN_FORMAT`]) are
 /// among them.
-fn measured_formats(backend: seismic::BackendName) -> Vec<Element> {
-    resident_elements(resident_layout(ExecutionPath::Native, backend))
-        .into_iter()
-        .filter(|&format| {
-            seismic::generated::native_implementation_at::<dense_expand::Entry>(
-                backend,
-                &[
-                    ("NW", Element::f32()),
-                    ("GW", format),
-                    ("UW", format),
-                    ("A", Element::bf16()),
-                ],
-            )
-            .expect("dense_expand checked module resolves")
-            .is_some_and(|implementation| {
-                implementation
-                    .constraint
-                    .as_ref()
-                    .and_then(|constraint| constraint.decided(&|_| None, &|_| None))
-                    != Some(false)
+fn measured_formats(backend: seismic::BackendName) -> &'static [Element] {
+    static CPU: std::sync::OnceLock<Vec<Element>> = std::sync::OnceLock::new();
+    static METAL: std::sync::OnceLock<Vec<Element>> = std::sync::OnceLock::new();
+    static CUDA: std::sync::OnceLock<Vec<Element>> = std::sync::OnceLock::new();
+    static VULKAN: std::sync::OnceLock<Vec<Element>> = std::sync::OnceLock::new();
+    let slot = match backend {
+        seismic::BackendName::Cpu => &CPU,
+        seismic::BackendName::Metal => &METAL,
+        seismic::BackendName::Cuda => &CUDA,
+        seismic::BackendName::Vulkan => &VULKAN,
+    };
+    slot.get_or_init(|| {
+        // Pin `dense_expand`'s bundle for the whole scan so all ~40–50 resident
+        // formats share one decode instead of re-decoding the ~120 MB bundle per
+        // format when called outside a `PlanningSession`.
+        let _planning = seismic::PlanningSession::begin();
+        resident_elements(resident_layout(ExecutionPath::Native, backend))
+            .into_iter()
+            .filter(|&format| {
+                seismic::generated::native_implementation_at::<dense_expand::Entry>(
+                    backend,
+                    &[
+                        ("NW", Element::f32()),
+                        ("GW", format),
+                        ("UW", format),
+                        ("A", Element::bf16()),
+                    ],
+                )
+                .expect("dense_expand checked module resolves")
+                .is_some_and(|implementation| {
+                    implementation
+                        .constraint
+                        .as_ref()
+                        .and_then(|constraint| constraint.decided(&|_| None, &|_| None))
+                        != Some(false)
+                })
             })
-        })
-        .collect()
+            .collect()
+    })
+    .as_slice()
 }
 
 /// The history layouts whose decode attention is measured: every codec
@@ -751,7 +768,8 @@ impl ExecutorCosts {
     /// ([`measured_formats`]): priced where an estimate reads them.
     pub fn derived(&self, backend: seismic::BackendName) -> Vec<Derived> {
         let others = measured_formats(backend)
-            .into_iter()
+            .iter()
+            .copied()
             .filter(|format| *format != Element::bf16())
             .collect::<Vec<_>>();
         let device = &self.placements.device;
@@ -1531,7 +1549,7 @@ impl ProgramSet {
             backend,
             tensor_ops,
             Sizes::of(executor),
-            &measured_formats(backend),
+            measured_formats(backend),
             chain,
             largest,
             converts,
@@ -4354,7 +4372,7 @@ fn walk<T: Times>(
     // rather than re-running SHA-256 + deserialization on every point.
     let _planning = seismic::PlanningSession::begin();
     let backend = executor.backend();
-    let formats = &measured_formats(backend);
+    let formats = measured_formats(backend);
     let largest = executor.limits().max_allocation.bytes();
     let chain = chain_element(backend).ok_or_else(|| {
         Stop::Failed(ExecutorCostsError::new(format!(
@@ -4463,7 +4481,7 @@ fn walk<T: Times>(
 pub(super) fn walk_points(topology: &DeviceTopology, executor: &Executor, part: CostWalk) -> Result<usize, ExecutorCostsError> {
     let (routes, _) = Route::all(topology, executor)?;
     let routes = routes.iter().collect::<Vec<_>>();
-    let steps = plan(&routes, &measured_formats(executor.backend()));
+    let steps = plan(&routes, measured_formats(executor.backend()));
     Ok(1 + steps[..part.through(&steps)].iter().map(|step| step.points()).sum::<usize>())
 }
 
@@ -6125,7 +6143,7 @@ mod tests {
             backend,
             false,
             Sizes::for_kind(backend, seismic::ExecutorKind::Cpu),
-            &measured_formats(backend),
+            measured_formats(backend),
             chain,
             1 << 34,
             &[],
@@ -6299,7 +6317,7 @@ mod tests {
                     backend,
                     false,
                     Sizes::for_kind(backend, kind),
-                    &measured_formats(backend),
+                    measured_formats(backend),
                     chain_element(backend).unwrap(),
                     1 << 34,
                     &[],
@@ -6334,7 +6352,7 @@ mod tests {
                 backend,
                 false,
                 Sizes::for_kind(backend, seismic::ExecutorKind::DiscreteGpu),
-                &measured_formats(backend),
+                measured_formats(backend),
                 chain,
                 1 << 34,
                 &[],
@@ -6490,7 +6508,7 @@ mod tests {
                 )
                 .unwrap()
                 .unwrap(),
-                &[("D", 2048), ("PT", 1), ("NM", 2048), ("Q", 2048), ("GR", 0), ("K", 512), ("V", 512), ("IQ", 0), ("IK", 0), ("QS", s), ("GS", 0), ("KS", s), ("VS", s)],
+                &[("D", 2048), ("PT", 1), ("NM", 2048), ("Q", 2048), ("GR", 0), ("K", 512), ("V", 512), ("IQ", 0), ("IK", 0), ("QS", s), ("GS", 0), ("KS", s), ("VS", s), ("RHT", 0)],
             );
             check(
                 "attention_output",
@@ -6500,7 +6518,7 @@ mod tests {
                 )
                 .unwrap()
                 .unwrap(),
-                &[("D", 2048), ("SN", 1), ("IN", 0), ("Q", 16), ("W", 128), ("OS", s)],
+                &[("D", 2048), ("SN", 1), ("IN", 0), ("Q", 16), ("W", 128), ("OS", s), ("RHT", 0)],
             );
             check(
                 "routed_up",
@@ -6510,7 +6528,7 @@ mod tests {
                 )
                 .unwrap()
                 .unwrap(),
-                &[("H", 2048), ("K", 8), ("F", 512), ("US", s)],
+                &[("H", 2048), ("K", 8), ("F", 512), ("US", s), ("UR", s)],
             );
             check(
                 "routed_down",
@@ -6520,7 +6538,7 @@ mod tests {
                 )
                 .unwrap()
                 .unwrap(),
-                &[("H", 2048), ("K", 8), ("F", 512)],
+                &[("H", 2048), ("K", 8), ("F", 512), ("DS", s), ("DR", s)],
             );
             check(
                 "routed_experts_up",
@@ -6530,7 +6548,7 @@ mod tests {
                 )
                 .unwrap()
                 .unwrap(),
-                &[("H", 2048), ("F", 512), ("US", s), ("RHT", 1)],
+                &[("H", 2048), ("F", 512), ("US", s), ("UR", s), ("DS", s), ("DR", s), ("RHT", 1)],
             );
         }
     }
@@ -6790,6 +6808,14 @@ mod tests {
         let _ = ExecutorCosts::stored(&topology, &executor, &store).unwrap();
         assert!(store.checked.load(Ordering::SeqCst));
         let weak = store.weak_module.lock().unwrap().take().unwrap();
+        // `seismic::PlanningSession` shares a process-wide refcounted wave across
+        // concurrent tests in the same binary; wait briefly for any overlapping
+        // sibling test's planning wave to finish before asserting release (a real
+        // leak in `ExecutorCosts::stored` keeps the wave pinned indefinitely).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while weak.upgrade().is_some() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         assert!(
             weak.upgrade().is_none(),
             "ExecutorCosts::stored must release its PlanningSession pin on return"
@@ -7129,7 +7155,7 @@ mod tests {
             backend,
             executor.forms_tensor_operations(),
             Sizes::of(executor),
-            &measured_formats(backend),
+            measured_formats(backend),
             chain,
             executor.limits().max_allocation.bytes(),
             &converts,

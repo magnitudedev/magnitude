@@ -855,6 +855,7 @@ impl Geometry {
                 down: layer.weight("ffn_down_shexp.weight", &[hidden, shared_width])?,
                 gate: SharedExpertGate::None,
                 output_norm: None,
+                input_basis: None,
             })
         } else {
             None
@@ -1030,6 +1031,7 @@ pub fn inspect_components(
                 softcap: None,
                 unpadded_vocabulary: None,
             },
+            input_basis: None,
         },
         head,
         vision,

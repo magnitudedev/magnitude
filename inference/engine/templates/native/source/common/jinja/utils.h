@@ -12,7 +12,8 @@ namespace jinja {
 #define JINJA_RECURSIVE_LIMIT 128
 #endif
 
-static constexpr size_t JINJA_DEFAULT_MAX_STEPS           = 2000000;           // 2M AST evals / loop steps
+static constexpr size_t JINJA_DEFAULT_MAX_STEPS           = 2000000;           // 2M base AST evals / loop steps
+static constexpr size_t JINJA_MAX_STEPS_CEILING           = 100000000;         // 100M hard ceiling for long conversations
 static constexpr size_t JINJA_DEFAULT_MAX_OUTPUT_BYTES    = 64 * 1024 * 1024;  // 64 MiB
 static constexpr size_t JINJA_DEFAULT_MAX_COLLECTION_SIZE = 1000000;           // 1M items per collection op
 static constexpr int    JINJA_MAX_JSON_INDENT             = 128;               // max spaces per JSON indent level

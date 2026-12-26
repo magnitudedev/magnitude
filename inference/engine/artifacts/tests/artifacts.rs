@@ -390,6 +390,12 @@ fn audited_encoding_ids_and_block_geometry_match_pinned_ggml() {
         (Encoding::Q1_0, 41, 128, 18),
         (Encoding::Q2_0, 42, 64, 18),
         (Encoding::F8E4M3, 43, 1, 1),
+        (Encoding::Elastic1, 10101, 256, 35),
+        (Encoding::Elastic2, 10102, 256, 68),
+        (Encoding::Elastic3, 10103, 256, 101),
+        (Encoding::Elastic4, 10104, 256, 134),
+        (Encoding::Elastic6, 10106, 256, 197),
+        (Encoding::Elastic8, 10108, 256, 263),
     ];
     assert_eq!(
         cases.map(|(encoding, ..)| encoding),
@@ -418,7 +424,7 @@ fn audited_encoding_ids_and_block_geometry_match_pinned_ggml() {
 /// it is named with its tensor count, and the rest of the directory is still read.
 #[test]
 fn removed_or_unknown_encoding_ids_are_reported_with_the_rest_of_the_directory() {
-    for type_id in [4, 5, 31, 32, 33, 36, 37, 38, 44, 200, u32::MAX] {
+    for type_id in [4, 5, 31, 32, 33, 36, 37, 38, 44, 48, 50, 200, 10105, 10107, u32::MAX] {
         let error = gguf::read_directory(&mut Cursor::new(container(
             false,
             &[("weight", vec![32], type_id, 0), ("norm", vec![32], 0, 32)],

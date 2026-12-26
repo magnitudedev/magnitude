@@ -99,11 +99,16 @@ common_chat_params common_chat_params_init_ministral_3(const common_chat_templat
         data.prompt            += "[THINK][/THINK]";
     }
     const bool parse_reasoning = extract_reasoning && !reasoning_closed_in_prefix;
-    const std::string parser_key = reasoning_closed_in_prefix ? "[THINK][/THINK]" : "";
+    const std::string parser_key = reasoning_closed_in_prefix ? data.generation_prompt : "";
 
     common_chat_apply_cached_parser(tmpl, inputs, parser_key, data, [&](common_chat_params & data) {
     auto parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
-        auto generation_prompt = p.eps();
+        auto generation_prompt = reasoning_closed_in_prefix
+            ? p.literal(data.generation_prompt)
+            : p.eps();
+        if (reasoning_closed_in_prefix && extract_reasoning) {
+            generation_prompt = generation_prompt + p.stray_reasoning_close("[/THINK]");
+        }
         auto reasoning_text    = p.eps();
         auto reasoning         = p.eps();
         if (parse_reasoning) {
@@ -126,7 +131,7 @@ common_chat_params common_chat_params_init_ministral_3(const common_chat_templat
 
         // Standalone response format parser
         if (has_response_format && !has_tool_calls) {
-            return generation_prompt + reasoning + response_format + p.end();
+            return generation_prompt + reasoning + (parse_reasoning ? p.eps() : p.space()) + response_format + p.end();
         }
 
         // Tool call parser (optionally composed with response_format under AUTO)
@@ -145,7 +150,7 @@ common_chat_params common_chat_params_init_ministral_3(const common_chat_templat
             auto max_calls  = inputs.parallel_tool_calls ? -1 : 1;
             if (has_response_format && !require_tools) {
                 auto required_calls = p.trigger_rule("tool-call", p.repeat("[TOOL_CALLS]" + tool_choice, 1, max_calls));
-                return generation_prompt + reasoning + (required_calls | response_format) + p.end();
+                return generation_prompt + reasoning + (parse_reasoning ? p.eps() : p.space()) + (required_calls | response_format) + p.end();
             }
 
             auto min_calls  = require_tools ? 1 : 0;
@@ -166,6 +171,9 @@ common_chat_params common_chat_params_init_ministral_3(const common_chat_templat
 
         // Content only parser
         include_grammar = false;
+        if (reasoning_closed_in_prefix) {
+            return generation_prompt + p.content(p.rest()) + p.end();
+        }
         return generation_prompt + (reasoning << p.content(p.rest()));
     });
 

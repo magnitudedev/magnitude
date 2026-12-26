@@ -88,7 +88,7 @@ describe("timeline", () => {
       ...step("s1", "t1", [], []),
       end: Option.some({ time: 10, outcome: { _tag: "failed", failure: { type: "model_unavailable", message: "worker lost during load", retryable: true } }, usage: Option.none(), timings: Option.none() }),
     }
-    const items = timeline([user("u1", "go"), failed, { _tag: "notice", time: 11, turnId: "t1" as never, kind: "failed" }], live, false)
+    const items = timeline([user("u1", "go"), failed, { _tag: "notice", time: 11, turnId: "t1" as never, kind: "failed", toolCallLimit: Option.none() }], live, false)
     expect(items.map((item) => item._tag)).toEqual(["user", "failure", "turn_end"])
     const failure = items[1]!
     expect(failure._tag === "failure" && [failure.headline, failure.detail]).toEqual(["The model couldn’t load.", "worker lost during load"])

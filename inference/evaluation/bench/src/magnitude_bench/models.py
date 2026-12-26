@@ -197,21 +197,98 @@ def registry_manifest(reference: str) -> Path:
     return store / "manifests" / OLLAMA_REGISTRY / namespace / name / tag
 
 
+_GGUF_SCALARS: dict[int, tuple[str, int]] = {
+    0: ("<B", 1),   # UINT8
+    1: ("<b", 1),   # INT8
+    2: ("<H", 2),   # UINT16
+    3: ("<h", 2),   # INT16
+    4: ("<I", 4),   # UINT32
+    5: ("<i", 4),   # INT32
+    6: ("<f", 4),   # FLOAT32
+    7: ("<?", 1),   # BOOL
+    10: ("<Q", 8),  # UINT64
+    11: ("<q", 8),  # INT64
+    12: ("<d", 8),  # FLOAT64
+}
+_GGUF_STRING = 8
+_GGUF_ARRAY = 9
+
+
+def _read_gguf_metadata(path: Path) -> dict[str, object]:
+    """Read GGUF header key-value metadata without parsing tensor descriptors.
+
+    Reading only the KV section avoids coupling metadata inspection to upstream
+    ``gguf``'s ``GGMLQuantizationType`` enum (so Magnitude-native tensor types
+    such as ``ELASTIC_1..8`` load cleanly) and skips tensor tables and arrays.
+    """
+    import struct
+
+    def read_exact(f, n: int) -> bytes:
+        buf = f.read(n)
+        if len(buf) != n:
+            raise ValueError(f"truncated GGUF header in {path}")
+        return buf
+
+    def read_u64(f) -> int:
+        return struct.unpack("<Q", read_exact(f, 8))[0]
+
+    def read_str(f) -> str:
+        n = read_u64(f)
+        return read_exact(f, n).decode("utf-8")
+
+    def skip_value(f, vtype: int) -> None:
+        if vtype in _GGUF_SCALARS:
+            f.seek(_GGUF_SCALARS[vtype][1], os.SEEK_CUR)
+        elif vtype == _GGUF_STRING:
+            n = read_u64(f)
+            f.seek(n, os.SEEK_CUR)
+        elif vtype == _GGUF_ARRAY:
+            elem_type = struct.unpack("<I", read_exact(f, 4))[0]
+            count = read_u64(f)
+            if elem_type in _GGUF_SCALARS:
+                f.seek(count * _GGUF_SCALARS[elem_type][1], os.SEEK_CUR)
+            else:
+                for _ in range(count):
+                    skip_value(f, elem_type)
+        else:
+            raise ValueError(f"unknown GGUF metadata value type {vtype}")
+
+    def read_value(f, vtype: int) -> object:
+        if vtype in _GGUF_SCALARS:
+            fmt, size = _GGUF_SCALARS[vtype]
+            return struct.unpack(fmt, read_exact(f, size))[0]
+        if vtype == _GGUF_STRING:
+            return read_str(f)
+        skip_value(f, vtype)
+        return None
+
+    with path.open("rb") as f:
+        if read_exact(f, 4) != b"GGUF":
+            raise ValueError(f"not a GGUF file: {path}")
+        version = struct.unpack("<I", read_exact(f, 4))[0]
+        if version < 2:
+            raise ValueError(f"unsupported GGUF version {version} in {path}")
+        _tensor_count = read_u64(f)
+        kv_count = read_u64(f)
+        meta: dict[str, object] = {}
+        for _ in range(kv_count):
+            key = read_str(f)
+            vtype = struct.unpack("<I", read_exact(f, 4))[0]
+            if vtype == _GGUF_ARRAY:
+                skip_value(f, vtype)
+            else:
+                meta[key] = read_value(f, vtype)
+    return meta
+
+
 def gguf_description(path: Path) -> tuple[int, dict]:
     """Declared context limit and identifying metadata of a GGUF file."""
-    from gguf import GGUFReader
-
-    reader = GGUFReader(str(path), "r")
-
-    def value(name):
-        field = reader.get_field(name)
-        return field.contents() if field else None
-
-    architecture = value("general.architecture")
-    context = value(f"{architecture}.context_length")
-    if not isinstance(context, int) or context <= 0:
+    meta = _read_gguf_metadata(path)
+    architecture = meta.get("general.architecture")
+    context = meta.get(f"{architecture}.context_length") if isinstance(architecture, str) else None
+    if not isinstance(context, int) or isinstance(context, bool) or context <= 0:
         raise ValueError("GGUF has no declared context limit")
-    return context, {"architecture": architecture, "file_type": value("general.file_type")}
+    return context, {"architecture": architecture, "file_type": meta.get("general.file_type")}
 
 
 def prepare_registry(target: Target) -> Artifact:

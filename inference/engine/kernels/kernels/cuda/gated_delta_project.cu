@@ -6,6 +6,13 @@
 #define KERNEL_W1 SEISMIC_GATE_WEIGHT
 #define KERNEL_W2 SEISMIC_ALPHA_WEIGHT
 #define KERNEL_W3 SEISMIC_BETA_WEIGHT
+#define PROJECTION_RHT_MODE SEISMIC_STATIC_RHT
+#define PROJECTION_RHT_MASK SEISMIC_STATIC_RHT_MASK
+#ifdef SEISMIC_BUFFER_SCRATCH_UNROTATED
+#define PROJECTION_UNROTATED SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_UNROTATED)
+#else
+#define PROJECTION_UNROTATED nullptr
+#endif
 #include "lib/projection/operator.cuh"
 
 SEISMIC_PROGRAMMATIC_DEPENDENCY
@@ -16,16 +23,23 @@ using Pro = projection::Operands<
                               packets::W3_OPERAND_RECIPE>::RECIPE,
     Raw>;
 using Store = projection::Store<ELEMENT_OF(SEISMIC_ELEMENT_A)>;
+using Out0 = projection::scaling<(SEISMIC_DIM_QS != 0), (SEISMIC_DIM_QS > 1), false>::type<Store>;
+using Out1 = projection::scaling<(SEISMIC_DIM_ZS != 0), (SEISMIC_DIM_ZS > 1), false>::type<Store>;
 
 #define QKV_ROWS ((2 * SEISMIC_DIM_NK + SEISMIC_DIM_NV) * SEISMIC_DIM_W)
 #define Z_ROWS (SEISMIC_DIM_NV * SEISMIC_DIM_W)
 #define GATE_ROWS SEISMIC_DIM_NV
 #define OUT(offset) Store{SEISMIC_RESULT_0_OUT, SEISMIC_RESULT_0_STRIDE_0, (offset)}
+#define SCALED_OUT(offset, SCALE, EXTENT, SCALE_STRIDE)                                                   \
+    projection::scaling<(EXTENT != 0), (EXTENT > 1), false>::wrap(                                        \
+        OUT(offset),                                                                                      \
+        projection::dense_scale_ref<(EXTENT > 1)>(SEISMIC_PTR(SCALE), EXTENT, SCALE_STRIDE),              \
+        projection::ScaleRef<false>{1.0f})
 
 // The four segments: rows, weights and results in segment order.
 #define SEGMENT_ROWS QKV_ROWS, Z_ROWS, GATE_ROWS, GATE_ROWS
 using Segments = projection::op::SegmentSet<0, projection::op::Types<packets::W0, packets::W1, packets::W2, packets::W3>,
-                                            projection::op::Types<Store, Store, Store, Store>,
+                                            projection::op::Types<Out0, Out1, Store, Store>,
                                             projection::op::empty_mask(SEGMENT_ROWS)>;
 
 #define PROJECTION_M SEISMIC_DIM_M
@@ -52,13 +66,21 @@ using Segments = projection::op::SegmentSet<0, projection::op::Types<packets::W0
              KERNEL_W1_AT(SEISMIC_PTR(SEISMIC_BUFFER_GATE_WEIGHT)),                                        \
              KERNEL_W2_AT(SEISMIC_PTR(SEISMIC_BUFFER_ALPHA_WEIGHT)),                                       \
              KERNEL_W3_AT(SEISMIC_PTR(SEISMIC_BUFFER_BETA_WEIGHT))},                                       \
-        {OUT(0), OUT(QKV_ROWS), OUT(QKV_ROWS + Z_ROWS), OUT(QKV_ROWS + Z_ROWS + GATE_ROWS)}               \
+        {SCALED_OUT(0, SEISMIC_BUFFER_QKV_SCALE, SEISMIC_DIM_QS, SEISMIC_QKV_SCALE_STRIDE_0),              \
+         SCALED_OUT(QKV_ROWS, SEISMIC_BUFFER_GATE_SCALE, SEISMIC_DIM_ZS, SEISMIC_GATE_SCALE_STRIDE_0),     \
+         OUT(QKV_ROWS + Z_ROWS), OUT(QKV_ROWS + Z_ROWS + GATE_ROWS)}                                       \
     }
 
 #ifdef SEISMIC_FORMING_GATED_DELTA_PROJECT_STAGE
 template <unsigned INT8, unsigned K64, unsigned OPERAND>
 __global__ void gated_delta_project_stage(SEISMIC_KERNEL_PARAMS) {
+#if SEISMIC_STATIC_RHT != 0 && SEISMIC_STATIC_RHT_MASK < 15
+    PROJECTION_STAGE_DUAL(SEISMIC_STATIC_RHT);
+#elif SEISMIC_STATIC_RHT != 0
+    PROJECTION_STAGE_OF(projection::with_rht<SEISMIC_STATIC_RHT>(PROJECTION_ROWS(0u)));
+#else
     PROJECTION_STAGE;
+#endif
 }
 #endif
 

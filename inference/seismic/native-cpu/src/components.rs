@@ -14,7 +14,7 @@ use crate::isa::Tier;
 use crate::quant::{Q8Block, Q8Tile};
 use crate::weights::{
     self, Placement, codes, scales, Carried, Delta, DenseRows, Direct, E4m3, FloatRows, Format, Grid, Hier,
-    Minimum, NoDelta, PackedRows, Planes, RowGeometry, Scales, SignedBias, Unbiased,
+    Minimum, NoDelta, PackedRows, Planes, RowGeometry, Scales, SignedBias, Trellis, Unbiased,
 };
 use seismic_lang::ids::RepresentationId;
 #[cfg(test)]
@@ -44,6 +44,7 @@ type SpanFn = unsafe fn(*const u8, &RowGeometry, usize, *const Q8Block, usize, u
 #[derive(Clone, Copy)]
 pub struct WeightKernels {
     pub tier: Tier,
+    is_trellis: bool,
     decode: DecodeFn,
     decode_b_panel_i8_256: DecodeBPanelI8_256Fn,
     /// One instance per entry of [`ROW_BLOCKS`].
@@ -211,6 +212,12 @@ impl WeightKernels {
     /// blocks ([`ROW_BLOCKS`]) a call, for every count of activation rows.
     pub fn spans(&self, geometry: &RowGeometry) -> bool {
         self.span(geometry, 1).is_some()
+    }
+
+    /// Whether the element is an Elastic Trellis representation (`el4p1..4`, `el6`, `el8`).
+    #[inline(always)]
+    pub fn is_trellis(&self) -> bool {
+        self.is_trellis
     }
 
     /// Whether the element has the tile form ([`Self::tile_q8`]).
@@ -421,6 +428,7 @@ macro_rules! tier_components {
             const fn kernels<W: Format>() -> WeightKernels {
                 WeightKernels {
                     tier: Tier::$tier,
+                    is_trellis: W::IS_TRELLIS,
                     decode: decode::<W>,
                     decode_b_panel_i8_256: decode_b_panel_i8_256::<W>,
                     dot: [dot::<W, 1>, dot::<W, 2>, dot::<W, 4>, dot::<W, 8>, dot::<W, 16>],
@@ -1593,6 +1601,238 @@ mod tests {
         for (i, value) in out.iter().enumerate() {
             let bits = u16::from_le_bytes([data[2 * i], data[2 * i + 1]]);
             assert_eq!(value.to_bits(), crate::element::bf16_to_f32(bits).to_bits());
+        }
+    }
+
+    #[test]
+    #[ignore = "measurement: CPU Elastic Trellis floor benchmark across M=1,4,8,32, COARSE=1, decode_row, and multi-core DRAM"]
+    fn trellis_floor_bench() {
+        use crate::quant::{blocks, interleave, quantize, tiles, Q8Block, Q8Tile};
+        let tier = Tier::detected().unwrap();
+        let k = 4096usize;
+        let n_single = 4096usize;
+        let x_f32 = Placed::of(
+            &bytes(5, k * 32)
+                .iter()
+                .map(|byte| (*byte as f32 - 128.0) / 100.0)
+                .collect::<Vec<_>>(),
+        );
+        let blks = blocks(k);
+        let mut xq_all = vec![Q8Block::ZERO; 32 * blks];
+        for m in 0..32 {
+            quantize(&x_f32[m * k..(m + 1) * k], &mut xq_all[m * blks..(m + 1) * blks]);
+        }
+        let mut t8 = vec![Q8Tile::ZERO; tiles(8, blks)];
+        interleave(&xq_all[..8 * blks], 8, blks, &mut t8);
+        let mut t32 = vec![Q8Tile::ZERO; tiles(32, blks)];
+        interleave(&xq_all[..32 * blks], 32, blks, &mut t32);
+
+        eprintln!("=== SINGLE-CORE {tier:?} (N={n_single}, K={k}) ===");
+        eprintln!(
+            "{:>14} {:>7} | {:>9} {:>7} | {:>9} | {:>9} | {:>9} | {:>9}",
+            "repr", "B/256", "M1 dot", "GB/s", "M4 dot", "M8 tile", "M32 tile", "decode"
+        );
+        for repr in [
+            "q4k@rows8",
+            "iq4xs@rows8",
+            "el4p1@rows8",
+            "el4p2@rows8",
+            "el4p3@rows8",
+            "el4p4@rows8",
+            "el6@rows8",
+            "el8@rows8",
+        ] {
+            let (data, geometry) = self::rows(repr, n_single, k, 9);
+            let kernels = kernels_of(tier, repr);
+            let b_per_256 = geometry.stride / (k / 256);
+
+            let mut out1 = vec![0.0f32; n_single];
+            let mut best_m1 = f64::INFINITY;
+            for _ in 0..5 {
+                let t0 = std::time::Instant::now();
+                for first in (0..n_single).step_by(8) {
+                    unsafe {
+                        kernels.dot_q8(
+                            data.as_ptr().add(first * geometry.stride),
+                            &geometry,
+                            &xq_all[..blks],
+                            k,
+                            &mut out1[first..first + 8],
+                        );
+                    }
+                }
+                std::hint::black_box(&out1);
+                best_m1 = best_m1.min(t0.elapsed().as_secs_f64());
+            }
+
+            let mut out4 = vec![0.0f32; 4 * 8];
+            let mut best_m4 = f64::INFINITY;
+            for _ in 0..5 {
+                let t0 = std::time::Instant::now();
+                for first in (0..n_single).step_by(8) {
+                    unsafe {
+                        kernels.dot_q8(
+                            data.as_ptr().add(first * geometry.stride),
+                            &geometry,
+                            &xq_all[..4 * blks],
+                            k,
+                            &mut out4,
+                        );
+                    }
+                    std::hint::black_box(&out4);
+                }
+                best_m4 = best_m4.min(t0.elapsed().as_secs_f64());
+            }
+
+            let mut out8 = vec![0.0f32; 8 * n_single];
+            let mut best_m8 = f64::INFINITY;
+            for _ in 0..4 {
+                let t0 = std::time::Instant::now();
+                unsafe { kernels.tile_q8(data.as_ptr(), &geometry, n_single, &t8, 8, k, &mut out8) };
+                std::hint::black_box(&out8);
+                best_m8 = best_m8.min(t0.elapsed().as_secs_f64());
+            }
+
+            let mut out32 = vec![0.0f32; 32 * n_single];
+            let mut best_m32 = f64::INFINITY;
+            for _ in 0..3 {
+                let t0 = std::time::Instant::now();
+                unsafe { kernels.tile_q8(data.as_ptr(), &geometry, n_single, &t32, 32, k, &mut out32) };
+                std::hint::black_box(&out32);
+                best_m32 = best_m32.min(t0.elapsed().as_secs_f64());
+            }
+
+            let mut dec = vec![0.0f32; k];
+            let mut best_dec = f64::INFINITY;
+            for _ in 0..4 {
+                let t0 = std::time::Instant::now();
+                for r in 0..n_single {
+                    unsafe {
+                        kernels.decode(data.as_ptr().add(r * geometry.stride), &geometry, k, &mut dec);
+                    }
+                    std::hint::black_box(&dec);
+                }
+                best_dec = best_dec.min(t0.elapsed().as_secs_f64());
+            }
+
+            let gw = |m: usize, s: f64| (m * n_single * k) as f64 / s / 1e9;
+            let gb_m1 = (n_single * geometry.stride) as f64 / best_m1 / 1e9;
+            eprintln!(
+                "{repr:>14} {:>7} | {:>6.2} Gw {:>6.2} | {:>6.2} Gw | {:>6.2} Gw | {:>6.2} Gw | {:>6.2} Gw",
+                b_per_256,
+                gw(1, best_m1),
+                gb_m1,
+                gw(4, best_m4),
+                gw(8, best_m8),
+                gw(32, best_m32),
+                gw(1, best_dec),
+            );
+        }
+
+        // COARSE=1 progressive readout check (el6 -> el4p2, el8 -> el4p4)
+        eprintln!("=== COARSE=1 PROGRESSIVE DRAFT READOUT (N={n_single}, K={k}) ===");
+        for repr in ["el6@rows8", "el8@rows8"] {
+            let (data, _geometry) = self::rows(repr, n_single, k, 9);
+            let id = registry::representation(repr).unwrap();
+            let op = crate::WeightOperand::of(tier, id).unwrap();
+            let w_full = unsafe { crate::Weights::from_raw(data.as_ptr(), n_single, k, 0, op) };
+            let w_coarse = w_full.trellis_coarse();
+            let mut out = vec![0.0f32; n_single];
+            let mut best_full = f64::INFINITY;
+            let mut best_coarse = f64::INFINITY;
+            for _ in 0..5 {
+                let t0 = std::time::Instant::now();
+                w_full.dot_q8_tiles(0, &xq_all[..blks], &mut out);
+                std::hint::black_box(&out);
+                best_full = best_full.min(t0.elapsed().as_secs_f64());
+
+                let t1 = std::time::Instant::now();
+                w_coarse.dot_q8_tiles(0, &xq_all[..blks], &mut out);
+                std::hint::black_box(&out);
+                best_coarse = best_coarse.min(t1.elapsed().as_secs_f64());
+            }
+            eprintln!(
+                "{repr:>14}: full {:>6.2} Gw/s vs COARSE=1 {:>6.2} Gw/s ({:.2}x)",
+                (n_single * k) as f64 / best_full / 1e9,
+                (n_single * k) as f64 / best_coarse / 1e9,
+                best_full / best_coarse
+            );
+        }
+
+        // Multi-core cold-DRAM throughput (12 threads, 32768 x 4096 = 134M weights)
+        let threads = std::thread::available_parallelism().map_or(8, |n| n.get()).min(12);
+        let n_mc = 32768usize;
+        eprintln!("=== MULTI-CORE ({threads} threads, N={n_mc}, K={k}) COLD-DRAM ===");
+        for repr in ["q4k@rows8", "el4p1@rows8", "el4p2@rows8", "el4p4@rows8", "el6@rows8", "el8@rows8"] {
+            let (data, geometry) = self::rows(repr, n_mc, k, 13);
+            let kernels = kernels_of(tier, repr);
+            let bytes_total = n_mc * geometry.stride;
+            let base_ptr = data.as_ptr() as usize;
+            let xq_m1 = &xq_all[..blks];
+            let mut best_m1 = f64::INFINITY;
+            for _ in 0..3 {
+                let t0 = std::time::Instant::now();
+                std::thread::scope(|s| {
+                    let per = (n_mc / threads) & !7;
+                    for tid in 0..threads {
+                        let start = tid * per;
+                        let end = if tid + 1 == threads { n_mc } else { start + per };
+                        s.spawn(move || {
+                            let mut out = vec![0.0f32; 8];
+                            for first in (start..end).step_by(8) {
+                                unsafe {
+                                    kernels.dot_q8(
+                                        (base_ptr + first * geometry.stride) as *const u8,
+                                        &geometry,
+                                        xq_m1,
+                                        k,
+                                        &mut out,
+                                    );
+                                }
+                                std::hint::black_box(&out);
+                            }
+                        });
+                    }
+                });
+                best_m1 = best_m1.min(t0.elapsed().as_secs_f64());
+            }
+            let mut best_m8 = f64::INFINITY;
+            for _ in 0..3 {
+                let t0 = std::time::Instant::now();
+                std::thread::scope(|s| {
+                    let per = (n_mc / threads) & !7;
+                    for tid in 0..threads {
+                        let start = tid * per;
+                        let end = if tid + 1 == threads { n_mc } else { start + per };
+                        let count = end - start;
+                        let t8_ref = &t8;
+                        s.spawn(move || {
+                            let mut out = vec![0.0f32; 8 * count];
+                            unsafe {
+                                kernels.tile_q8(
+                                    (base_ptr + start * geometry.stride) as *const u8,
+                                    &geometry,
+                                    count,
+                                    t8_ref,
+                                    8,
+                                    k,
+                                    &mut out,
+                                );
+                            }
+                            std::hint::black_box(&out);
+                        });
+                    }
+                });
+                best_m8 = best_m8.min(t0.elapsed().as_secs_f64());
+            }
+            eprintln!(
+                "{repr:>14} ({:>5.1} MB): M=1 {:>6.1} Gw/s ({:>6.1} GB/s) | M=8 {:>6.1} Gw/s ({:>6.1} GB/s eff)",
+                bytes_total as f64 / 1e6,
+                (n_mc * k) as f64 / best_m1 / 1e9,
+                bytes_total as f64 / best_m1 / 1e9,
+                (8 * n_mc * k) as f64 / best_m8 / 1e9,
+                bytes_total as f64 / best_m8 / 1e9,
+            );
         }
     }
 }

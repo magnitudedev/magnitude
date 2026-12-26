@@ -10,8 +10,11 @@ bit for bit (tests/test_gguf.py).
 """
 from __future__ import annotations
 
+import base64
 from collections.abc import Sequence
 from dataclasses import dataclass
+from enum import IntEnum
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -19,11 +22,65 @@ import struct
 import time
 import urllib.error
 import urllib.request
+import zlib
 
 import numba
 import numpy as np
 from gguf.constants import GGML_QUANT_SIZES, GGMLQuantizationType, GGUFValueType
 from gguf.quants import MXFP4, dequantize as ggml_dequantize
+
+
+class ElasticType(IntEnum):
+    """Magnitude-native Elastic (Matryoshka SignSwap trellis) GGML tensor type IDs (`10100 + bits`)."""
+    EQ1 = 10101
+    EQ2 = 10102
+    EQ3 = 10103
+    EQ4 = 10104
+    EQ6 = 10106
+    EQ8 = 10108
+    # Legacy aliases accepted by `tensor_type_from_name` / existing callers; canonical `.name` is `EQ*`.
+    ELASTIC_1 = 10101
+    ELASTIC_2 = 10102
+    ELASTIC_3 = 10103
+    ELASTIC_4 = 10104
+    ELASTIC_6 = 10106
+    ELASTIC_8 = 10108
+
+
+TensorType = GGMLQuantizationType | ElasticType
+
+# (planes, residual_bits, block_elements, block_bytes) for Magnitude Elastic formats.
+ELASTIC_SPECS: dict[ElasticType, tuple[int, int, int, int]] = {
+    ElasticType.EQ1: (1, 0, 256, 35),
+    ElasticType.EQ2: (2, 0, 256, 68),
+    ElasticType.EQ3: (3, 0, 256, 101),
+    ElasticType.EQ4: (4, 0, 256, 134),
+    ElasticType.EQ6: (2, 4, 256, 197),
+    ElasticType.EQ8: (4, 4, 256, 263),
+}
+
+
+def is_elastic(kind: TensorType) -> bool:
+    return isinstance(kind, ElasticType)
+
+
+def parse_tensor_type(raw_id: int) -> TensorType:
+    if raw_id in ElasticType._value2member_map_:
+        return ElasticType(raw_id)
+    return GGMLQuantizationType(raw_id)
+
+
+def tensor_type_from_name(name: str) -> TensorType:
+    if name in ElasticType.__members__:
+        return ElasticType[name]
+    return GGMLQuantizationType[name]
+
+
+def quant_size(kind: TensorType) -> tuple[int, int]:
+    if isinstance(kind, ElasticType):
+        _, _, block, size = ELASTIC_SPECS[kind]
+        return block, size
+    return GGML_QUANT_SIZES[kind]
 
 RETRIES = 6  # transient network failures on long range reads (backoff 1, 2, 4, 8, 16 s)
 ALIGNMENT_KEY = "general.alignment"
@@ -59,12 +116,12 @@ class Value:
 class TensorInfo:
     name: str
     shape: tuple[int, ...]  # GGUF order: ne[0] (innermost, row length) first
-    type: GGMLQuantizationType
+    type: TensorType
     offset: int  # relative to the file's data section
 
     @property
     def nbytes(self) -> int:
-        block, size = GGML_QUANT_SIZES[self.type]
+        block, size = quant_size(self.type)
         if self.shape[0] % block:
             raise ValueError(f"{self.name}: row length {self.shape[0]} is not a multiple of {self.type.name} blocks")
         return int(np.prod(self.shape[1:], dtype=np.int64)) * self.shape[0] // block * size
@@ -92,7 +149,7 @@ class Header:
 
     @staticmethod
     def from_json(record: dict) -> "Header":
-        tensors = {t["name"]: TensorInfo(t["name"], tuple(t["shape"]), GGMLQuantizationType[t["type"]], t["offset"])
+        tensors = {t["name"]: TensorInfo(t["name"], tuple(t["shape"]), tensor_type_from_name(t["type"]), t["offset"])
                    for t in record["tensors"]}
         metadata = {key: Value.from_json(value) for key, value in record["metadata"].items()}
         return Header(metadata, tensors, record["data_offset"])
@@ -150,7 +207,7 @@ def parse_header(data: bytes) -> Header:
         name = cursor.string()
         dims = cursor.unpack("I")
         shape = tuple(cursor.unpack("Q") for _ in range(dims))
-        tensors[name] = TensorInfo(name, shape, GGMLQuantizationType(cursor.unpack("I")), cursor.unpack("Q"))
+        tensors[name] = TensorInfo(name, shape, parse_tensor_type(cursor.unpack("I")), cursor.unpack("Q"))
     alignment = metadata[ALIGNMENT_KEY].value if ALIGNMENT_KEY in metadata else DEFAULT_ALIGNMENT
     data_offset = -(-cursor.offset // alignment) * alignment
     return Header(metadata, tensors, data_offset)
@@ -356,19 +413,118 @@ def bf16_bits(codes: np.ndarray, out: np.ndarray) -> None:
         out[i] = np.uint32(codes[i]) << np.uint32(16)
 
 
+_ELASTIC_BASE_SHA256 = "11addebafab3ab56ee741bcc6d556fca1f5e151b0a99b3b30431527cbd065b25"
+_ELASTIC_BASE_ZLIB_B64 = (
+    "eNollUmOLDkMQzXBiPuf9S8KgoZ+yl5UZQwOmSIpWr+NChkxf901taIqXanrZrqbXS6ynebdbyJXLTxLp1dYfMtt"
+    "bpnq325wp5VW6jMrU72jK0GFtRCTYUWbGeX9BR9vjvSIbjdfqRofTngsu1LITLz4t9I+XiDg0iRrD0rNUKTtbeuq"
+    "vpxvxL1WqVixpjJ3K8/deEjtZmvhU+qEudo8n8/H/hkQ1wfMLwArNKIurZm736fVQ4k25XHZHojyqTGJ6OKLMmo/"
+    "sQcO5+FI0Rk3v8Zeg2Se+OqDkkiffaJPO0C+2nQik8tGXDsAfPkAeuJa+VghmuqVm3dJ/x9gPOzZBu1nS3TTVtOz"
+    "ABw0spOwCK2ilMyQ2KxroILmDZItkOmj5f07zmwUwWc+ewOs019vv4l4VwJ6784SmqijiSZbKIyAApCyQNvjL9mT"
+    "vkcoPVWNSUT4c3/gYgvY5S2qThZGcBinKQiFEZyH7jxFEzHLtgiHSzR91xwes9oZV6UOnuhC0/OW8RKORKcwMF/B"
+    "Ji6QZFsP8BwdgaeRUGGcdhFy84+mAm9s8uOLlSn/IRNI6MVgR32rQQG+fDxeqNtpnO4eUzQXcO6nzZ8u9PlugSlA"
+    "CnkK886AbAkqTVRrvb1xwr1IROGm/fp1NIt+TQlo5ecG6HXOWZQ9jxu068HgoMGqeFuFOdH4e7AOFuMtE0m/dmA+"
+    "BMJb7x53VoLk0V2DbW+msNJNugpTeX7EtVs3styU04k3WiFQ7OmpGgeNHRkJTGOYoubvFHUeJ8TfV7TPluVMO9a9"
+    "2dOU+LD9zl+zK53T6EMGcMLNkwsMOIBtgPecRgfx8uH5ojrThRE0llGKYzz5wOZj9LxwRl5ZDMLrX9RcaKE5il+g"
+    "MQhne/IDI7Zj0hEBNqDVcHedPtE6N+hx3EWwGuv2T15IibPSkUpUXXQ9XtA1fNwYDFrBhb4AM6BvXnGcYCJixjss"
+    "UjEFCKPJR8QmhjxZRTE7SpiEcyq5Izn20T57XFIJOTV+okMDW2Efdqnt78ZRrnE4JHw0L7SHSTvfMqg3zFiVpbeC"
+    "zGOWf1EIR9gJu0hCPfaSAc+NvjCVLY4E2AuShYk+m2HUueC2woXr9Qt6I6m2/5CADRv+cDQZeAcAAYRcQqRzd42T"
+    "XiK/mNrLFjLY+kbj0VTY+Qcvvp74PwPkcSagMg9ab0Yv1t6bJBVyf+nejwPJmA+/wejv4p9whVa4uvYT3NH5fsfP"
+    "H6ll9OB8s0QHaYWl5tLqhu+PjcnUupzIOwWIjYfb0cPvuLJi0PFQRaLVje1NdOp7/DaHqB8dOInIY4LWPzq+k+XO"
+    "jm1mLA4fNCMHIc9xSsjhbw5iQxRkPi79ErowVSIWPrjovBOXq4IAsDiE1B/L5melowH4HIpifYfhLzo597ikfJIt"
+    "ZzW5aGHLDh7ufzV+lf0="
+)
+
+
+def _elastic_base_table() -> np.ndarray:
+    raw = zlib.decompress(base64.b64decode(_ELASTIC_BASE_ZLIB_B64))
+    assert hashlib.sha256(raw).hexdigest() == _ELASTIC_BASE_SHA256
+    return np.ascontiguousarray(np.clip(np.frombuffer(raw, dtype=np.int8).reshape(512, 4), -8, 8).astype(np.int32))
+
+
+def _ue4m3_table() -> np.ndarray:
+    table = np.empty(256, dtype=np.float32)
+    for raw in range(256):
+        b = raw & 0x7F
+        if b == 0x7F:
+            table[raw] = np.float32(np.nan)
+        else:
+            e = (b >> 3) & 0xF
+            m = b & 0x7
+            table[raw] = np.float32(m * (2.0 ** -9)) if e == 0 else np.float32((1.0 + m / 8.0) * (2.0 ** (e - 7)))
+    return table
+
+
+ELASTIC_BASE_TABLE = _elastic_base_table()
+UE4M3_VALUES = _ue4m3_table()
+
+
+@numba.njit(nogil=True, cache=True)
+def elastic_values(blocks: np.ndarray, planes: int, residual_bits: int, base_table: np.ndarray,
+                   ue4m3_table: np.ndarray, out: np.ndarray) -> None:
+    """Decode Magnitude Elastic1..4/6/8 blocks [n, block_bytes] into float32 [n, 256]."""
+    init_bytes = (10 * planes + 7) // 8
+    words_off = 1 + init_bytes
+    chunk0_bytes = words_off + 32 * planes
+    for b in range(blocks.shape[0]):
+        scale = ue4m3_table[blocks[b, 0]]
+        init_bits = np.uint64(0)
+        for ib in range(init_bytes):
+            init_bits |= np.uint64(blocks[b, 1 + ib]) << np.uint64(8 * ib)
+        acc = np.zeros(256, dtype=np.int32)
+        for k in range(planes):
+            carry = (init_bits >> np.uint64(10 * k)) & np.uint64(0x3FF)
+            base_off = words_off + k * 32
+            for g in range(8):
+                o = base_off + 4 * g
+                w = (np.uint64(blocks[b, o])
+                     | (np.uint64(blocks[b, o + 1]) << np.uint64(8))
+                     | (np.uint64(blocks[b, o + 2]) << np.uint64(16))
+                     | (np.uint64(blocks[b, o + 3]) << np.uint64(24)))
+                stream = (carry << np.uint64(32)) | w
+                for q in range(8):
+                    raw = (stream >> np.uint64(28 - 4 * q)) & np.uint64(0x3FFF)
+                    sgn = raw >> np.uint64(10)
+                    low = raw & np.uint64(0x3FF)
+                    h = ((low * np.uint64(0x9E3779B1)) & np.uint64(0xFFFFFFFF)) >> np.uint64(21)
+                    perm = (h >> np.uint64(9)) & np.uint64(3)
+                    idx = h & np.uint64(511)
+                    dst = 32 * g + 4 * q
+                    for j in range(4):
+                        v = base_table[idx, j ^ int(perm)]
+                        u = -v if ((sgn >> np.uint64(j)) & np.uint64(1)) else v
+                        acc[dst + j] = (acc[dst + j] << 1) + u
+                carry = w & np.uint64(0x3FF)
+        if residual_bits == 0:
+            for i in range(256):
+                out[b, i] = np.float32(acc[i]) * scale
+        elif residual_bits == 4:
+            rel_scale = ue4m3_table[blocks[b, chunk0_bytes]] * np.float32(0.0625)
+            res_off = chunk0_bytes + 1
+            for r in range(128):
+                byte = int(blocks[b, res_off + r])
+                q0 = 2 * (byte & 0xF) - 15
+                q1 = 2 * ((byte >> 4) & 0xF) - 15
+                out[b, 2 * r] = (np.float32(acc[2 * r]) + rel_scale * np.float32(q0)) * scale
+                out[b, 2 * r + 1] = (np.float32(acc[2 * r + 1]) + rel_scale * np.float32(q1)) * scale
+
+
 def dequantize(info: TensorInfo, raw: np.ndarray, out: np.ndarray | None = None) -> np.ndarray:
     """The float32 values (NumPy order) of `info`'s bytes `raw`, written into `out` (C-contiguous, as many
     elements) when given, else into a new array; always an array of their own, never a view of the file."""
     if len(raw) != info.nbytes:
         raise ValueError(f"{info.name}: {len(raw)} bytes, expected {info.nbytes}")
-    block, size = GGML_QUANT_SIZES[info.type]
+    block, size = quant_size(info.type)
     rows = np.asarray(raw, dtype=np.uint8).reshape(-1, info.shape[0] // block * size)
     count = int(np.prod(info.shape, dtype=np.int64))
     if out is not None and (out.dtype != np.float32 or out.size != count or not out.flags.c_contiguous):
         raise ValueError(f"{info.name}: out must be C-contiguous float32 of {count} elements, not {out.dtype} "
                          f"{out.shape}")
     values = np.empty(count, dtype=np.float32) if out is None else out.reshape(-1)
-    if info.type == GGMLQuantizationType.MXFP4:
+    if isinstance(info.type, ElasticType):
+        planes, residual_bits, _, _ = ELASTIC_SPECS[info.type]
+        elastic_values(rows.reshape(-1, size), planes, residual_bits, ELASTIC_BASE_TABLE, UE4M3_VALUES,
+                       values.reshape(-1, block))
+    elif info.type == GGMLQuantizationType.MXFP4:
         dequantize_mxfp4(rows.reshape(-1, size), values.reshape(-1, MXFP4.block_size))
     elif info.type == GGMLQuantizationType.F8_E4M3:
         byte_values(rows.reshape(-1), F8_E4M3_VALUES, values)
@@ -431,7 +587,7 @@ class Writer:
         self.order: list[TensorInfo] = []
         self.offset = 0
 
-    def declare(self, name: str, shape: tuple[int, ...], kind: GGMLQuantizationType) -> None:
+    def declare(self, name: str, shape: tuple[int, ...], kind: TensorType) -> None:
         """`shape` in GGUF order (ne[0] first)."""
         info = TensorInfo(name, tuple(shape), kind, self.offset)
         self.order.append(info)

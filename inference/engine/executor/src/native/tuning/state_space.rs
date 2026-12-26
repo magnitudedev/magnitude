@@ -52,6 +52,7 @@ pub(crate) struct StateSpaceProjectCase {
     bound: Tensor,
     /// The absent operand of every other segment's scale and bound.
     absent: Tensor,
+    rht: Tensor,
 }
 
 impl StateSpaceProjectTuning {
@@ -124,6 +125,7 @@ impl EntryTuning for StateSpaceProjectTuning {
             ],
         )?);
         statics.extend(InputForm::SINGLE.dimensions(shape.hidden));
+        statics.push(("RHT", 0));
         Ok(statics)
     }
 
@@ -169,6 +171,8 @@ impl EntryTuning for StateSpaceProjectTuning {
                     )?,
                     bound: inputs.bound(scope, WeightKind::StateSpaceProjection)?,
                     absent: inputs.unit_scale(0)?,
+                    rht: Tensor::from_host(inputs.charges, Element::i32(), &[0, 0], &[])
+                        .map_err(|error| error.to_string())?,
                 })
             })
             .collect()
@@ -196,6 +200,7 @@ impl EntryTuning for StateSpaceProjectTuning {
             value_bound: &case.absent,
             indexer_query_bound: &case.absent,
             indexer_key_bound: &case.absent,
+            rht: &case.rht,
         }
     }
 
@@ -216,6 +221,7 @@ pub(crate) struct StateSpaceOutputCase {
     output: Tensor,
     scale: Tensor,
     bound: Tensor,
+    rht: Tensor,
 }
 
 impl EntryTuning for StateSpaceOutputTuning {
@@ -252,6 +258,7 @@ impl EntryTuning for StateSpaceOutputTuning {
             &self.scopes,
             &[("OB", Some(WeightKind::RecurrentOutput))],
         )?);
+        statics.push(("RHT", 0));
         Ok(statics)
     }
 
@@ -296,6 +303,8 @@ impl EntryTuning for StateSpaceOutputTuning {
                     scale: inputs
                         .unit_scale(inputs.scale_extent(scope, WeightKind::RecurrentOutput)?)?,
                     bound: inputs.bound(scope, WeightKind::RecurrentOutput)?,
+                    rht: Tensor::from_host(inputs.charges, Element::i32(), &[0, 0], &[])
+                        .map_err(|error| error.to_string())?,
                 })
             })
             .collect()
@@ -310,6 +319,7 @@ impl EntryTuning for StateSpaceOutputTuning {
             unrounded: 0,
             output_scale: &case.scale,
             output_bound: &case.bound,
+            rht: &case.rht,
         }
     }
 

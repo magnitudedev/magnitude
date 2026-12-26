@@ -1,8 +1,11 @@
+import { FileSystem } from "@effect/platform"
 import { Effect, Layer } from "effect"
-import { AgentSkills, InferenceObserver, SessionListObserver } from "@magnitudedev/agent"
-import { Session } from "@magnitudedev/acn-protocol"
+import { AgentSettings, AgentSkills, InferenceObserver, SessionListObserver } from "@magnitudedev/agent"
+import { DEFAULT_MAX_TOOL_CALLS_PER_TURN, Session } from "@magnitudedev/acn-protocol"
+import { makeGlobalStorage } from "@magnitudedev/storage"
 import { AcnChanges } from "./changes"
 import { InferenceActivity } from "./inference-activity"
+import { readMaxToolCallsPerTurn } from "./server-settings"
 import { ServingUsage, ServingUsageRecord } from "./serving-usage"
 import { SkillCatalog } from "./skills/service"
 
@@ -40,3 +43,17 @@ export const AgentSkillsLive = Layer.effect(
   AgentSkills,
   Effect.map(SkillCatalog, (catalog) => AgentSkills.of({ offered: catalog.offered })),
 )
+
+export const AgentSettingsLive = (dataDir: string) =>
+  Layer.effect(
+    AgentSettings,
+    Effect.map(FileSystem.FileSystem, (fs) => {
+      const { configFile } = makeGlobalStorage({ root: dataDir }).paths
+      return AgentSettings.of({
+        maxToolCallsPerTurn: readMaxToolCallsPerTurn(configFile).pipe(
+          Effect.provideService(FileSystem.FileSystem, fs),
+          Effect.orElseSucceed(() => DEFAULT_MAX_TOOL_CALLS_PER_TURN),
+        ),
+      })
+    }),
+  )

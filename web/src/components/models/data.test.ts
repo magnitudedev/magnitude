@@ -134,3 +134,41 @@ describe("quantView assessmentStatus", () => {
     expect(fits.fits).toBe(true)
   })
 })
+
+describe("ownedModel drafter honesty (O9-S4)", () => {
+  it("surfaces drafterWithheldNote when a model's automatic drafter is withheld", () => {
+    const base = makeSetupModel(true)
+    const withheld: LocalModel = { ...base, drafter: Option.none(), drafterWithheld: true, drafterWithheldReason: "DoesNotFit" }
+    const view = ownedModel(withheld, "Device")
+    expect(view.drafter).toBeNull()
+    expect(view.drafterWithheldNote).toBe("Off - this model fits this computer only without it")
+  })
+
+  it("reports drafterPending instead of silent None while drafter resolution is pending", () => {
+    const base = makeSetupModel(true)
+    const pending: LocalModel = { ...base, drafter: Option.none(), drafterPending: true }
+    const view = ownedModel(pending, "Device")
+    expect(view.drafter).toBeNull()
+    expect(view.drafterPending).toBe(true)
+  })
+
+  it("never reports explore.drafter as attached when model.drafter is None", () => {
+    const base = makeSetupModel(true)
+    const withExploreDrafter: LocalModel = {
+      ...base,
+      drafter: Option.none(),
+      explore: Option.map(base.explore, (explore) => ({
+        ...explore,
+        drafter: Option.some({
+          method: { _tag: "DFlash2" as const },
+          repository: "magnitudedev/Setup-DFlash2-GGUF" as never,
+          commit: "abc",
+          path: "dflash2.gguf" as never,
+          sizeBytes: 900_000_000,
+        }),
+      })),
+    }
+    const view = ownedModel(withExploreDrafter, "Device")
+    expect(view.drafter).toEqual({ method: "DFlash 2", sizeBytes: 900_000_000, attached: false })
+  })
+})

@@ -42,6 +42,8 @@ typedef projection::operands<OPERAND_RECIPE> Operands;
     device half *factors [[buffer(SEISMIC_BUFFER_SCRATCH_FACTORS)]],                    \
     device float *operand_scales [[buffer(SEISMIC_BUFFER_SCRATCH_OPERAND_SCALES)]],     \
     device float *scales [[buffer(SEISMIC_BUFFER_SCRATCH_SCALES)]],                     \
+    device const float *down_scale [[buffer(SEISMIC_BUFFER_DOWN_SCALE)]],               \
+    device const float *inject_scale [[buffer(SEISMIC_BUFFER_INJECT_SCALE)]],           \
     constant ulong *seismic_words [[buffer(SEISMIC_BUFFER_WORDS)]]
 
 // The segments down | inject; K is S parts, the streams.
@@ -59,14 +61,28 @@ typedef projection::operands<OPERAND_RECIPE> Operands;
     const projection::Plain<activation_element, projection::AllRows> in{normalized, k, 1, k, {}}; \
     projection::Weights<packets::W0> w0{{down_weight, KERNEL_W0_LAYOUT(k), k}};         \
     projection::Weights<packets::W1> w1{{inject_weight, KERNEL_W1_LAYOUT(k), k}};       \
-    projection::MixLow<activation_element> out0{element::Out<activation_element>(low_cells), SEISMIC_RESULT_0_STRIDE_0, \
-        SEISMIC_RESULT_0_STRIDE_1, float(SEISMIC_DIM_S)};                               \
-    projection::MixInject out1{element::Out<element::F32>(inject_cells), SEISMIC_RESULT_1_STRIDE_0, \
-        SEISMIC_RESULT_1_STRIDE_1, float(SEISMIC_DIM_S)};                               \
+    const auto out0 = projection::scaling<(SEISMIC_DIM_DS != 0), (SEISMIC_DIM_DS > 1), false>::wrap( \
+        projection::MixLow<activation_element>{element::Out<activation_element>(low_cells), SEISMIC_RESULT_0_STRIDE_0, \
+            SEISMIC_RESULT_0_STRIDE_1, float(SEISMIC_DIM_S)},                           \
+        projection::dense_scale_ref<(SEISMIC_DIM_DS > 1)>(down_scale, SEISMIC_DIM_DS,   \
+            SEISMIC_DOWN_SCALE_STRIDE_0),                                               \
+        projection::ScaleRef<false>{1.0f});                                             \
+    const auto out1 = projection::scaling<(SEISMIC_DIM_IS != 0), (SEISMIC_DIM_IS > 1), false>::wrap( \
+        projection::MixInject{element::Out<element::F32>(inject_cells), SEISMIC_RESULT_1_STRIDE_0, \
+            SEISMIC_RESULT_1_STRIDE_1, float(SEISMIC_DIM_S)},                           \
+        projection::dense_scale_ref<(SEISMIC_DIM_IS > 1)>(inject_scale, SEISMIC_DIM_IS, \
+            SEISMIC_INJECT_SCALE_STRIDE_0),                                             \
+        projection::ScaleRef<false>{1.0f});                                             \
     const element::Out<element::F32> inverse(inverse_cells)
 
 // Stream `part`'s rows, normalized from its own square sums over the
-// threadgroup; its first row tile publishes its inverses.
+// threadgroup (or read from `normalized` when `stage` already normalized and
+// rotated them ahead of `batch`); its first row tile publishes its inverses.
+#if defined(SEISMIC_FORMING_STREAM_MIX_DOWN_BATCH) && SEISMIC_STATIC_RHT != 0
+#define PROJECTION_PART_INPUT(rows_var, part, first)                                    \
+    const projection::Plain<activation_element, projection::AllRows> rows_var{          \
+        normalized + ulong(part) * ulong(width) * 2ul, k, 1, width, {}}
+#else
 #define PROJECTION_PART_INPUT(rows_var, part, first)                                    \
     const ulong part_first = ulong(part) * uint(SEISMIC_DIM_H);                         \
     const projection::GroupRms<activation_element, norm_element, projection::AllRows> stream{   \
@@ -80,7 +96,8 @@ typedef projection::operands<OPERAND_RECIPE> Operands;
         projection::publish_inverses(stream, m, squares, inverse.offset(ulong(part) * SEISMIC_RESULT_2_STRIDE_1), \
             SEISMIC_RESULT_2_STRIDE_0, SEISMIC_RESULT_2_STRIDE_1, sg * 32 + lane, simdgroups * 32); \
     }                                                                                   \
-    const auto rows_var = projection::shared_norm(stream, squares)
+    const auto rows_var = projection::with_rht<uint(SEISMIC_STATIC_RHT)>(projection::shared_norm(stream, squares))
+#endif
 #define PROJECTION_GEMV_INPUT(rows_var)
 #define PROJECTION_FRAGMENTS normalized
 #define PROJECTION_ZEROED(s) false
@@ -97,12 +114,14 @@ typedef projection::operands<OPERAND_RECIPE> Operands;
 // `normalized` (in row order, or in the tall GEMM's order past 64 rows)
 // and publishes its inverse.
 #ifdef SEISMIC_FORMING_STREAM_MIX_DOWN_STAGE
+template <uint MATRIX_FROM>
 kernel void stream_mix_down_stage(PROJECTION_ARGUMENTS,
     uint item [[threadgroup_position_in_grid]],
     uint thread_index [[thread_index_in_threadgroup]]) {
     PROJECTION_NORMALIZE_SHARED(norms);
     PROJECTION_OPERANDS;
-    const float value = projection::device_normalize<256>(raw, item, normalized, k, norms, thread_index);
+    const float value = projection::device_normalize<256>(
+        projection::with_rht<uint(SEISMIC_STATIC_RHT)>(raw), item, normalized, k, norms, thread_index);
     if (thread_index == 0)
         inverse.put(ulong(item / uint(SEISMIC_DIM_S)) * SEISMIC_RESULT_2_STRIDE_0
             + ulong(item % uint(SEISMIC_DIM_S)) * SEISMIC_RESULT_2_STRIDE_1, value);
@@ -115,7 +134,7 @@ kernel void stream_mix_down_stage_tall(PROJECTION_ARGUMENTS,
     PROJECTION_NORMALIZE_SHARED(norms);
     PROJECTION_OPERANDS;
     const float value = projection::device_normalize<256, projection::TallOrder<activation_element>>(
-        raw, item, normalized, k, norms, thread_index);
+        projection::with_rht<uint(SEISMIC_STATIC_RHT)>(raw), item, normalized, k, norms, thread_index);
     if (thread_index == 0)
         inverse.put(ulong(item / uint(SEISMIC_DIM_S)) * SEISMIC_RESULT_2_STRIDE_0
             + ulong(item % uint(SEISMIC_DIM_S)) * SEISMIC_RESULT_2_STRIDE_1, value);

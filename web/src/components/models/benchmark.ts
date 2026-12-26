@@ -2,6 +2,7 @@ import { Option } from "effect"
 import type { MachineMeasurement, MachineMeasurementPhase } from "@magnitudedev/sdk"
 
 export const HARDWARE_BENCHMARK_TITLE = "Benchmarking your hardware"
+export const RANKING_MODELS_TITLE = "Ranking models for your machine"
 
 const phaseSubtitle: Record<MachineMeasurementPhase, string> = {
   Baseline: "Testing baseline compute",
@@ -76,10 +77,10 @@ export const hardwareBenchmarkView = (
       const measured = hasCounts ? Math.min(ranking.rungs, Math.max(0, ranking.measured)) : 0
       const fraction = hasCounts ? measured / ranking.rungs : 1
       return {
-        title: HARDWARE_BENCHMARK_TITLE,
+        title: RANKING_MODELS_TITLE,
         subtitle: hasCounts
-          ? `Ranking models for your machine · ${measured} / ${ranking.rungs}`
-          : "Ranking models for your machine",
+          ? `${measured} of ${ranking.rungs} models assessed`
+          : "Picking the best models for your machine",
         percent: Math.round(fraction * 100),
         fraction,
         failed: false,

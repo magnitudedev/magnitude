@@ -115,6 +115,15 @@ impl registry::DecodeDomain for Decode<'_, '_, '_> {
             .total_recipe(reference::grid_code_recipe(grid), &[*raw, *lane])
     }
 
+    fn interpret_trellis_code(
+        &mut self,
+        _words_plane: &registry::PlaneSchema,
+        _init_plane: &registry::PlaneSchema,
+        _trellis: &'static registry::TrellisCodes,
+    ) -> Result<Term> {
+        Err("trellis packet decode relation is not supported")
+    }
+
     fn decode_float_code(&mut self, raw: &Term, format: registry::FloatCodeFormat) -> Result<Term> {
         self.analysis
             .total_recipe(reference::float_code_recipe(format), &[*raw])

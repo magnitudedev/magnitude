@@ -29,7 +29,8 @@ pub use seismic_lang::precision::{Finite, Limit, PrecisionPolicy, SpecialPolicy,
 pub use seismic_native_cpu::repack::ScaledCodeRows;
 pub use seismic_runtime::native::graph::DagNode;
 pub use seismic_runtime::{
-    quiesce_for_process_exit, BatchOpKind, DeviceLocalHeadroom, DirectExternalOp, HostTierHeadroom,
+    harden_process_dll_search, quiesce_for_process_exit, BatchOpKind, DeviceLocalHeadroom,
+    DirectExternalOp, HostTierHeadroom,
 };
 /// Numerical comparison helpers used by validation frontends, and the one
 /// selector of the backends a test runs on.
@@ -502,8 +503,9 @@ pub use seismic_runtime::native::{
 };
 pub use seismic_topology::{
     discrete_host_aperture_reserve, discrete_host_aperture_usable, mirrors_upload_to_device,
-    unified_multi_heap_device_local_reserve, vulkan_non_device_local_submit_reserve,
-    wddm_non_local_headroom, wddm_non_local_reserve, wddm_non_local_room, AccessPath,
+    shared_discrete_host_aperture_share, unified_multi_heap_device_local_reserve,
+    vulkan_non_device_local_submit_reserve, wddm_non_local_headroom, wddm_non_local_reserve,
+    wddm_non_local_room, wddm_shared_aperture_multiplier, AccessPath,
     AccessPathId, AllocationLimit, Availability, CacheSize,
     Contract, DeviceMemory, DeviceTopology, Diagnostic, DiagnosticSource, DrmMemory, Executor,
     ExecutorId, ExecutorKind, ExecutorSelector, Grant, GrantKind, Host, HostReads, Identity,
@@ -1200,6 +1202,15 @@ impl Element {
     pub fn name(&self) -> &'static str {
         seismic_lang::registry::representation_info(self.0).name
     }
+    /// Whether this element uses Trellis/Elastic quantization (`el1..el8`).
+    pub fn is_trellis(&self) -> bool {
+        seismic_lang::registry::representation_info(self.0).is_trellis()
+    }
+    /// Whether this element is a residual Trellis format (`el6`, `el8`) whose
+    /// base trellis planes can be projected in-place without reading `codes_hi`.
+    pub fn has_trellis_residual(&self) -> bool {
+        seismic_lang::registry::representation_info(self.0).has_trellis_residual()
+    }
     /// Closed-form relative RMS rounding noise of this element's stored
     /// values (`RepresentationInfo::relative_rounding_noise`).
     pub fn relative_rounding_noise(&self) -> Option<f64> {
@@ -1279,9 +1290,14 @@ impl Element {
         let DecodeComponent::Temporary(code) = recipe.component(QuantizedComponent::Code)? else {
             return None;
         };
-        let grid = recipe.steps().iter().any(
-            |step| matches!(step, DecodeStep::InterpretGridCode { into, .. } if *into == code),
-        );
+        let grid = recipe.steps().iter().any(|step| {
+            matches!(
+                step,
+                DecodeStep::InterpretGridCode { into, .. }
+                    | DecodeStep::InterpretTrellisCode { into, .. }
+                    if *into == code
+            )
+        });
         if grid {
             return None;
         }

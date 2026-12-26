@@ -1,6 +1,6 @@
 import { BunSqliteDriverLayer } from "@magnitudedev/storage/sqlite/bun"
 import { AgentInferenceLive, Sessions, SessionsLive } from "@magnitudedev/agent"
-import { AgentInferenceObserverLive, AgentSessionListObserverLive, AgentSkillsLive } from "./agent-host"
+import { AgentInferenceObserverLive, AgentSessionListObserverLive, AgentSettingsLive, AgentSkillsLive } from "./agent-host"
 import { skillCatalogLayer } from "./skills/service"
 import { ModelDefaultsStoreLive } from "./model-defaults"
 import {
@@ -322,7 +322,7 @@ const AcnServicesLayer = (dataDir: string) => {
   const withUsage = Layer.provideMerge(Layer.merge(ServingUsageLive, InferenceActivityLive), localServices)
   const withSkills = Layer.provideMerge(skillCatalogLayer(dataDir), withUsage)
   const withInference = Layer.provideMerge(
-    Layer.mergeAll(AgentInferenceLive, AgentInferenceObserverLive, AgentSessionListObserverLive, AgentSkillsLive),
+    Layer.mergeAll(AgentInferenceLive, AgentInferenceObserverLive, AgentSessionListObserverLive, AgentSkillsLive, AgentSettingsLive(dataDir)),
     withSkills,
   )
   const withSessions = Layer.provideMerge(

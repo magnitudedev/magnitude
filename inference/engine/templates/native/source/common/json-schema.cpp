@@ -255,11 +255,19 @@ size_t utf8_length(const std::string & text) {
 enum class admission { yes, no, unknown };
 
 class common_chat_schema_builder {
+    // Bound cumulative schema intersections (`allOf` × `anyOf` distribution and
+    // diamond `$ref` expansion) so a small schema cannot grow exponentially in
+    // memory or emit a multi-megabyte GBNF; past either budget, remaining
+    // intersections relax soundly to one side (a superset).
+    static constexpr size_t                         MAX_INTERSECT_STEPS    = 1024;
+    static constexpr size_t                         MAX_INTERSECT_BRANCHES = 64;
     const json &                                    root_;
     common_chat_schema_document &                   doc_;
     // Targets by reference; null while the target is being built.
     std::map<std::string, common_chat_schema_ptr>   refs_;
     std::set<relaxation>                            relaxations_;
+    size_t                                          intersect_steps_    = 0;
+    size_t                                          intersect_branches_ = 0;
 
     void relax(const std::string & path, const std::string & keyword, relaxation::reason_kind reason) {
         relaxations_.insert({ path, keyword, reason });
@@ -906,6 +914,10 @@ class common_chat_schema_builder {
         if (b->kind() == K::KIND_NEVER) {
             return b;
         }
+        if (++intersect_steps_ > MAX_INTERSECT_STEPS) {
+            relax(path, "allOf", relaxation::REASON_UNENFORCED);
+            return a;
+        }
         for (auto * side : { &a, &b }) {
             if ((*side)->kind() == K::KIND_REF) {
                 auto &       other  = side == &a ? b : a;
@@ -920,9 +932,16 @@ class common_chat_schema_builder {
         }
         for (auto * side : { &a, &b }) {
             if ((*side)->kind() == K::KIND_ANY_OF) {
-                auto & other  = side == &a ? b : a;
-                auto   result = make<common_chat_schema_any_of>((*side)->path);
-                for (auto & child : static_cast<common_chat_schema_any_of &>(**side).children) {
+                auto & other    = side == &a ? b : a;
+                auto & children = static_cast<common_chat_schema_any_of &>(**side).children;
+                if (intersect_branches_ + children.size() > MAX_INTERSECT_BRANCHES ||
+                    intersect_steps_ + children.size() > MAX_INTERSECT_STEPS) {
+                    relax(path, "allOf", relaxation::REASON_UNENFORCED);
+                    return a;
+                }
+                intersect_branches_ += children.size();
+                auto result = make<common_chat_schema_any_of>((*side)->path);
+                for (auto & child : children) {
                     result->children.push_back(intersect(std::move(child), other->clone(), path));
                 }
                 return result;

@@ -221,6 +221,21 @@ pub(crate) fn glu_limit_word(limit: Option<GluLimit>) -> u64 {
     }
 }
 
+/// The `limit: f32` scalar passed to `glu_rows`: `+inf` when unclamped, the
+/// clamp cap for `GluLimit::Clamp`, or the packed BF16 cap bits for `Softcap`.
+pub(crate) fn glu_limit_f32(limit: Option<GluLimit>) -> f32 {
+    match limit {
+        None => f32::INFINITY,
+        Some(GluLimit::Clamp(cap)) => f64::from(cap) as f32,
+        Some(GluLimit::Softcap { gate_cap, up_cap }) => {
+            f32::from_bits(magnitude_kernels::situ_limit_word(
+                f64::from(gate_cap) as f32,
+                f64::from(up_cap) as f32,
+            ) as u32)
+        }
+    }
+}
+
 /// A gated expansion's `LB` static dimension and bound `glu_limit` host port,
 /// derived from one single [`glu_limit_word`] so specialization and the bound
 /// argument extent cannot diverge.
@@ -276,6 +291,16 @@ pub(crate) fn rht_flag(
     enabled: bool,
 ) -> seismic::WorkflowTensorView {
     table.slice_leading(0, 0).reshape(&[0, u64::from(enabled)])
+}
+
+/// A zero-row host marker carrying static basis mode (`0`: identity,
+/// `1`: fixed `RHT256_NEG_MASK`, `2`: pure `WHT256`) as its trailing static
+/// dimension.
+pub(crate) fn rht_mode(
+    table: &seismic::WorkflowTensor,
+    mode: u64,
+) -> seismic::WorkflowTensorView {
+    table.slice_leading(0, 0).reshape(&[0, mode])
 }
 
 /// How a sublayer's consumer entry forms its input row (`form_input`):
@@ -1561,6 +1586,7 @@ pub(crate) fn attention_slot(
     activation: Element,
     history: magnitude_state::KvCodec,
     context: Option<u64>,
+    input_basis: Option<magnitude_family_contracts::InputBasis>,
 ) -> Result<crate::AttentionBinding, PlanError> {
     let Mixer::Attention(operator) = paired.mixer else {
         return Err(PlanError::Unsupported(
@@ -1574,9 +1600,11 @@ pub(crate) fn attention_slot(
         return Err(PlanError::Unsupported("a separate draft's selected attention"));
     }
     let lookup = |kind| paired.mixer_input.lookup(kind, &lookup);
+    let plain_input = matches!(paired.mixer_input, SublayerSource::Mix(_));
     attention::binding(
         operator,
         paired.mixer_output,
+        plain_input,
         hidden,
         context.unwrap_or(0),
         lookup,
@@ -1584,6 +1612,7 @@ pub(crate) fn attention_slot(
         activation,
         history,
         None,
+        input_basis,
     )
 }
 
@@ -1601,7 +1630,15 @@ pub(crate) fn dense_slot(
             "a draft feed-forward other than dense",
         ));
     };
-    dense_ffn::binding(operator, sublayer.output, lookup, scalable, activation)
+    dense_ffn::binding(
+        operator,
+        sublayer.output,
+        matches!(sublayer.input, Some(SublayerSource::Mix(_))),
+        None,
+        lookup,
+        scalable,
+        activation,
+    )
 }
 
 /// Whether a planned block slot binds the operators of `paired`.
@@ -1653,10 +1690,13 @@ pub(crate) fn mixer_slot(
 ) -> Result<crate::MixerProgramSlot, PlanError> {
     use crate::MixerProgramSlot as Slot;
     let lookup = |kind| paired.mixer_input.lookup(kind, &lookup);
+    let plain_input = matches!(paired.mixer_input, SublayerSource::Mix(_));
+    let input_basis = site.and_then(|s| s.decoder.input_basis);
     Ok(match paired.mixer {
         Mixer::Attention(operator) => Slot::Attention(attention::binding(
             operator,
             paired.mixer_output,
+            plain_input,
             hidden,
             context,
             lookup,
@@ -1664,17 +1704,29 @@ pub(crate) fn mixer_slot(
             activation,
             history,
             site,
+            input_basis,
         )?),
-        Mixer::GatedDelta(operator) => {
-            Slot::Recurrent(gated_delta::binding(operator, lookup, &scalable, activation)?)
-        }
-        Mixer::StateSpace(operator) => {
-            Slot::StateSpace(state_space::binding(operator, hidden, lookup, scalable, activation)?)
-        }
+        Mixer::GatedDelta(operator) => Slot::Recurrent(gated_delta::binding(
+            operator,
+            plain_input,
+            input_basis,
+            lookup,
+            &scalable,
+            activation,
+        )?),
+        Mixer::StateSpace(operator) => Slot::StateSpace(state_space::binding(
+            operator,
+            hidden,
+            input_basis,
+            lookup,
+            scalable,
+            activation,
+        )?),
         Mixer::ShortConv(operator) => Slot::ShortConv(short_conv::binding(
             operator,
             paired.mixer_output,
             hidden,
+            input_basis,
             lookup,
             &scalable,
             activation,
@@ -1693,6 +1745,7 @@ pub(crate) fn feed_forward_slot(
     scalable: impl Fn(WeightScope, WeightKind) -> Result<crate::ScalableWeight, PlanError>,
     activation: Element,
     vision: bool,
+    input_basis: Option<magnitude_family_contracts::InputBasis>,
 ) -> Result<crate::FeedForwardProgramSlot, PlanError> {
     use crate::FeedForwardProgramSlot as Slot;
     let local = |kind| match sublayer.input {
@@ -1700,10 +1753,13 @@ pub(crate) fn feed_forward_slot(
         None => lookup(scope, kind),
     };
     let local_scalable = |kind| scalable(scope, kind);
+    let plain_input = matches!(sublayer.input, Some(SublayerSource::Mix(_)));
     Ok(match sublayer.op {
         FeedForward::Dense(operator) => Slot::Dense(dense_ffn::binding(
             operator,
             sublayer.output,
+            plain_input,
+            input_basis,
             local,
             local_scalable,
             activation,
@@ -1714,7 +1770,7 @@ pub(crate) fn feed_forward_slot(
         FeedForward::GeneralRouted(operator) => Slot::GeneralRouted(routed::binding(
             operator,
             sublayer.output,
-            matches!(sublayer.input, Some(SublayerSource::Mix(_))),
+            plain_input,
             hidden,
             local,
             local_scalable,
