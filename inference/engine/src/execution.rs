@@ -1491,13 +1491,14 @@ fn load_sharded_rank(
     // which is only present on rank 0.
     let target_method = admitted_sharded_drafter_method(manifest).1;
     let state_plan = Box::new(
-        magnitude_executor::mesh::plan_sharded_state_with_method(
+        magnitude_executor::mesh::plan_sharded_state_with_method_and_allocations(
             &sharded_def,
             &sharded_load,
             target_method,
             manifest.model.kv_codec,
             max_rows,
             kv_budget_bytes,
+            device.native_allocations(),
         )
         .map_err(internal)?,
     );

@@ -1820,6 +1820,14 @@ fn evaluate_mesh_summary_for_fit(
     if let Some(disjoint_aux) = mesh_oh.rank0_auxiliary_weight_bytes {
         model.rank0_auxiliary_weight_bytes = disjoint_aux;
     }
+    let head_kv = execution
+        .primary()
+        .structure
+        .head_state_bytes_at_context(u64::from(fit.fit_context_tokens))
+        .unwrap_or(0)
+        .min(fit.breakdown.context_bytes);
+    let shardable_kv = fit.breakdown.context_bytes.saturating_sub(head_kv);
+    model.rank0_unsharded_kv_bytes = head_kv;
     let input = crate::planning::build_placement_input(crate::planning::PlacementInputParams {
         selected: &structure.devices,
         budget: &budget,
@@ -1830,7 +1838,7 @@ fn evaluate_mesh_summary_for_fit(
         per_rank_costs: &cost_refs,
         group_links: links,
         model,
-        target_kv_budget_bytes: fit.breakdown.context_bytes,
+        target_kv_budget_bytes: shardable_kv,
         prefill_tokens: structure.service.prefill_tokens() as u64,
         min_streamed_bank_bytes: None,
     });

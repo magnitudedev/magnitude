@@ -3354,6 +3354,15 @@ impl ShardedDrafterRuntime {
         self.method
     }
 
+    /// The Rank-0 KV history pool backing this drafter's `head_store`.
+    /// Shared with Rank 0's target `StateStore` (matching `P = 1`
+    /// `DeviceLedgers::open_state_pools_at`) so target and head history slabs
+    /// share one pool block and one absent granule instead of opening two
+    /// separate device pools.
+    pub fn history_pool(&self) -> Pool {
+        self.head_bindings.pool().clone()
+    }
+
     /// Maximum entry rows accepted per single `Operation::Head` launch on this
     /// drafter (used to bound deferred prefill priming flushes).
     pub fn max_entry_rows(&self) -> usize {
@@ -5000,26 +5009,41 @@ fn build_state_store_from_plan(
     device: &Device,
     store_plan: &crate::StateStorePlan,
 ) -> Result<magnitude_state::StoreBindings, String> {
+    build_state_store_from_plan_with_history_pool(device, store_plan, None)
+}
+
+fn build_state_store_from_plan_with_history_pool(
+    device: &Device,
+    store_plan: &crate::StateStorePlan,
+    shared_history_pool: Option<Pool>,
+) -> Result<magnitude_state::StoreBindings, String> {
     let charges = Charges::tally(device);
     let pool_charges = PoolCharges::one(&charges);
     let allocations = device.native_allocations();
     // Single-owner materialization of `store_plan`: open each pool at the
     // planned granule and the device's native block size (matching `P = 1`
-    // `DeviceLedgers::open_state_pools_at`), then delegate `StateStore::new`
-    // and full allocation-trace verification to `StateStorePlan::allocate`.
+    // `DeviceLedgers::open_state_pools_at`), or reuse Rank 0's already-opened
+    // drafter history pool when granules match so `target_state` and
+    // `head_state` share one history pool block and one absent granule, then
+    // delegate `StateStore::new` and full allocation-trace verification to
+    // `StateStorePlan::allocate`.
     // Because `store_plan` owns `context_rows`, `max_advance`, `history`
     // (including `Shared` at 0 logical rows), `domains`, and `granule`,
     // `page_bytes <= granule`, `slab_rows`, and `history.rows` match by
     // construction across every domain kind and KV codec.
     let granule = store_plan.granule;
-    let history_block = seismic::block_bytes(seismic::BlockSizing {
-        granule,
-        allocations,
-    })
-    .map_err(|e| format!("size KV pool block: {e:?}"))?;
-    let history_pool =
-        Pool::open(&pool_charges, Contract::DeviceOnly, granule, history_block.bytes)
-            .map_err(|e| format!("open KV pool: {e}"))?;
+    let history_pool = match shared_history_pool {
+        Some(pool) if pool.granule() == granule => pool,
+        _ => {
+            let history_block = seismic::block_bytes(seismic::BlockSizing {
+                granule,
+                allocations,
+            })
+            .map_err(|e| format!("size KV pool block: {e:?}"))?;
+            Pool::open(&pool_charges, Contract::DeviceOnly, granule, history_block.bytes)
+                .map_err(|e| format!("open KV pool: {e}"))?
+        }
+    };
     let recurrent_pool = match store_plan.recurrent_granule {
         Some(rec_granule) => {
             let rec_block = seismic::block_bytes(seismic::BlockSizing {
@@ -5162,11 +5186,24 @@ fn clamp_sharded_rank_history_rows(rank_inits: &mut [ShardedRankInit]) -> Result
     clamp_state_plan_history_rows(plans)
 }
 
+fn build_state_store_for_rank_with_history_pool(
+    device: &Device,
+    state_plan: &StateResourcePlan,
+    shared_history_pool: Option<Pool>,
+) -> Result<magnitude_state::StoreBindings, String> {
+    build_state_store_from_plan_with_history_pool(
+        device,
+        state_plan.target_state(),
+        shared_history_pool,
+    )
+}
+
+#[cfg(test)]
 fn build_state_store_for_rank(
     device: &Device,
     state_plan: &StateResourcePlan,
 ) -> Result<magnitude_state::StoreBindings, String> {
-    build_state_store_from_plan(device, state_plan.target_state())
+    build_state_store_for_rank_with_history_pool(device, state_plan, None)
 }
 
 fn pick_head_kernel(
@@ -13861,7 +13898,12 @@ fn load_sharded_ranks(
     for init in rank_inits {
         let init = Box::new(init);
         let readout_vocab = init.readout_vocab;
-        let bindings = build_state_store_for_rank(&init.device, &init.state_plan)?;
+        let shared_history_pool = init.drafter.as_ref().map(ShardedDrafterRuntime::history_pool);
+        let bindings = build_state_store_for_rank_with_history_pool(
+            &init.device,
+            &init.state_plan,
+            shared_history_pool,
+        )?;
         store_bindings.push(bindings);
         ranks.push(ShardedRank::load(init, shard_plan, readout_vocab, target_method)?);
     }
@@ -28646,11 +28688,34 @@ pub fn plan_sharded_state_with_method(
     max_rows: u64,
     domain_bytes: u64,
 ) -> Result<StateResourcePlan, String> {
+    plan_sharded_state_with_method_and_allocations(
+        sharded_def,
+        sharded_load,
+        method,
+        kv_codec,
+        max_rows,
+        domain_bytes,
+        seismic::NativeAllocations::EXACT,
+    )
+}
+
+/// Like [`plan_sharded_state_with_method`], using the rank device's real
+/// [`seismic::NativeAllocations`] so `startup_state_bytes` and pool block
+/// sizing match `build_state_store_from_plan` by construction.
+pub fn plan_sharded_state_with_method_and_allocations(
+    sharded_def: &ModelDefinition,
+    sharded_load: &ModelLoadPlan,
+    method: PlannedMethod,
+    kv_codec: KvCodec,
+    max_rows: u64,
+    domain_bytes: u64,
+    allocations: seismic::NativeAllocations,
+) -> Result<StateResourcePlan, String> {
     let chain_capacity = sharded_load
         .expert_bank()
         .filter(|b| !b.whole() && b.places > 1)
         .map_or(1, |b| b.pass.get().max(2));
-    plan_sharded_state_with_method_and_chain(
+    plan_sharded_state_with_method_and_chain_and_allocations(
         sharded_def,
         sharded_load,
         method,
@@ -28658,6 +28723,7 @@ pub fn plan_sharded_state_with_method(
         max_rows,
         domain_bytes,
         chain_capacity,
+        allocations,
     )
 }
 
@@ -28672,6 +28738,29 @@ pub fn plan_sharded_state_with_method_and_chain(
     domain_bytes: u64,
     chain_capacity: usize,
 ) -> Result<StateResourcePlan, String> {
+    plan_sharded_state_with_method_and_chain_and_allocations(
+        sharded_def,
+        sharded_load,
+        method,
+        kv_codec,
+        max_rows,
+        domain_bytes,
+        chain_capacity,
+        seismic::NativeAllocations::EXACT,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_sharded_state_with_method_and_chain_and_allocations(
+    sharded_def: &ModelDefinition,
+    sharded_load: &ModelLoadPlan,
+    method: PlannedMethod,
+    kv_codec: KvCodec,
+    max_rows: u64,
+    domain_bytes: u64,
+    chain_capacity: usize,
+    allocations: seismic::NativeAllocations,
+) -> Result<StateResourcePlan, String> {
     ResourcePlanner::state_plan(
         sharded_def,
         sharded_load,
@@ -28681,7 +28770,7 @@ pub fn plan_sharded_state_with_method_and_chain(
         ResourceCapacity {
             domain_bytes,
             tensor_operations: crate::TensorOperations::Absent,
-            allocations: seismic::NativeAllocations::EXACT,
+            allocations,
         },
     )
     .map_err(|e| format!("plan sharded state: {e}"))
@@ -36516,6 +36605,123 @@ mod tests {
                 .expect("rank 0 drafter head StateStore");
             let _head_seq = head_bindings.create().expect("create drafter head seq");
         }
+    }
+
+    /// Issue #903 regression:
+    /// 1. `plan_sharded_state_with_method_and_allocations` must honor the real
+    ///    device `NativeAllocations` block geometry (rather than `EXACT`) so
+    ///    `startup_state_bytes()` reflects real CUDA pool blocks and absent granules.
+    /// 2. `build_state_store_for_rank_with_history_pool` must reuse Rank 0's
+    ///    drafter `history_pool` when granules match so target and head KV
+    ///    stores share one pool block and one absent granule (matching `P = 1`),
+    ///    instead of allocating a duplicate KV pool block on Rank 0.
+    #[test]
+    fn issue_903_rank0_drafter_and_target_share_history_pool_and_honor_device_allocations() {
+        let mut base = crate::planning::fixtures::glm_slice_fixture_definition();
+        base.decoder.context_limit = 65_536;
+        let def_r0 = crate::planning::fixtures::with_mtp_head(base);
+        let man_r0 = crate::planning::fixtures::fixture_manifest(&def_r0);
+        let max_rows = 256u64;
+        let method = PlannedMethod::Mtp {
+            greedy_proposals: 3,
+            sampled_proposals: 3,
+            widths: crate::DraftWidths::Adaptive,
+        };
+        let load_r0 = ModelLoadPlan::derive(
+            &man_r0,
+            &def_r0,
+            crate::ComponentSelection {
+                head: true,
+                vision: false,
+            },
+            crate::resident_layout(crate::ExecutionPath::Native, seismic::BackendName::Cpu),
+            method,
+            default_sharded_limits_for_method(max_rows, method),
+        )
+        .expect("derive rank 0 MTP load plan");
+
+        let cuda_like_allocs = seismic::NativeAllocations {
+            least: 2 << 20,
+            granularity: 2 << 20,
+            max_allocation: 1 << 30,
+        };
+        let plan_exact = plan_sharded_state_with_method(
+            &def_r0,
+            &load_r0,
+            method,
+            KvCodec::Dense,
+            max_rows,
+            2 << 30,
+        )
+        .expect("plan with EXACT allocations");
+        let plan_cuda = plan_sharded_state_with_method_and_allocations(
+            &def_r0,
+            &load_r0,
+            method,
+            KvCodec::Dense,
+            max_rows,
+            2 << 30,
+            cuda_like_allocs,
+        )
+        .expect("plan with CUDA-like allocations");
+        assert!(
+            plan_cuda.target_state().block.bytes >= plan_exact.target_state().block.bytes,
+            "real device allocations block ({}) must be >= EXACT block ({})",
+            plan_cuda.target_state().block.bytes,
+            plan_exact.target_state().block.bytes
+        );
+        assert!(
+            plan_cuda.startup_state_bytes().unwrap() > plan_exact.startup_state_bytes().unwrap(),
+            "real device allocations startup_state_bytes ({}) must reflect block/absent rounding over EXACT ({})",
+            plan_cuda.startup_state_bytes().unwrap(),
+            plan_exact.startup_state_bytes().unwrap()
+        );
+
+        let catalog = seismic::Devices::discover(&[]).expect("discover devices");
+        let dev0 = crate::test_support::open_backend(&catalog, seismic::BackendName::Cpu)
+            .expect("open CPU rank 0");
+        let plan_dev = plan_sharded_state_with_method_and_allocations(
+            &def_r0,
+            &load_r0,
+            method,
+            KvCodec::Dense,
+            max_rows,
+            2 << 30,
+            dev0.native_allocations(),
+        )
+        .expect("plan with device native_allocations");
+        let head_plan = plan_dev.head_state().expect("rank 0 head_state");
+        assert_eq!(head_plan.granule, plan_dev.target_state().granule);
+
+        // Shared history pool path (as `load_sharded_ranks` does on Rank 0):
+        // head and target stores share one `Pool` instance and one `held_bytes` block.
+        let head_bindings =
+            build_state_store_from_plan(&dev0, head_plan).expect("head StateStore");
+        let shared_pool = head_bindings.pool().clone();
+        let target_bindings = build_state_store_for_rank_with_history_pool(
+            &dev0,
+            &plan_dev,
+            Some(shared_pool.clone()),
+        )
+        .expect("target StateStore sharing drafter history pool");
+        let shared_held = target_bindings.pool().held_bytes();
+
+        // Separate pools path (old buggy behavior): two distinct pools hold
+        // strictly more combined bytes (duplicate absent granule + duplicate block).
+        let separate_head =
+            build_state_store_from_plan(&dev0, head_plan).expect("separate head StateStore");
+        let separate_target = build_state_store_for_rank(&dev0, &plan_dev)
+            .expect("separate target StateStore");
+        let separate_held =
+            separate_head.pool().held_bytes() + separate_target.pool().held_bytes();
+        assert!(
+            shared_held < separate_held,
+            "sharing Rank 0's history_pool ({shared_held} B) must save memory vs two separate pools ({separate_held} B)"
+        );
+
+        // Both stores sharing the pool can create live sequences cleanly.
+        let _head_seq = head_bindings.create().expect("create head seq");
+        let _target_seq = target_bindings.create().expect("create target seq");
     }
 
     /// Regression test (BUG-058): hybrid GatedDelta + DFlash2/MTP across P>=2
