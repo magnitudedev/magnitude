@@ -1,6 +1,7 @@
 import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, stat, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
-import { dirname, join } from "node:path"
+import { delimiter, dirname, join } from "node:path"
+import * as Command from "@effect/platform/Command"
 import { CommandExecutor, makeExecutor } from "@effect/platform/CommandExecutor"
 import { BunContext } from "@effect/platform-bun"
 import { Effect, Either, Layer, Option } from "effect"
@@ -463,6 +464,29 @@ describe("searches on a busy machine", () => {
     expect(Either.isRight(found) && bodyText(found.right)).toBe(join(root, "notes.txt"))
     const bad = await runLate(grepTool, { pattern: "foo(" }, root)
     expect(Either.isLeft(bad) && failText(bad.left)).toContain("unclosed group")
+  })
+
+  it("only runs taskkill on a process that is still running", async () => {
+    const root = await mkdtemp(join(tmpdir(), "magnitude-tools-"))
+    const log = join(root, "taskkill.log")
+    await writeFile(join(root, "taskkill"), `#!/bin/sh\necho "$2" >> '${log}'\n`, { mode: 0o755 })
+    await writeFile(join(root, "taskkill.cmd"), `@echo %2>> "${log}"\r\n`)
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!
+    const path = process.env.PATH
+    const start = (script: string) => Command.start(Command.make(process.execPath, "-e", script))
+    try {
+      Object.defineProperty(process, "platform", { ...platform, value: "win32" })
+      process.env.PATH = `${root}${delimiter}${path}`
+      const running = await Effect.runPromise(Effect.gen(function* () {
+        const code = yield* Effect.scoped(Effect.flatMap(start("process.exit(2)"), (exited) => exited.exitCode))
+        expect(code).toBe(2)
+        return yield* Effect.scoped(Effect.map(start("setTimeout(() => {}, 1000)"), (process) => process.pid))
+      }).pipe(Effect.provide(BunContext.layer)))
+      expect((await readFile(log, "utf8")).split(/\s+/).filter(Boolean)).toEqual([String(running)])
+    } finally {
+      Object.defineProperty(process, "platform", platform)
+      process.env.PATH = path
+    }
   })
 })
 
