@@ -606,6 +606,7 @@ impl InProcessJobs {
         &self,
         executor: &seismic::Executor,
     ) -> Result<magnitude_executor::assessment::Outstanding, String> {
+        let _planning = seismic::PlanningSession::begin();
         let records = KernelCache::measurement_records(&self.request.kernels);
         let costs = StoredCosts::outstanding_of(&ExecutorCosts::stored(&self.topology, executor, &records));
         #[cfg(feature = "machine-line")]
@@ -688,6 +689,7 @@ pub fn measure_in_process(
     requests: &[magnitude_executor::assessment::PointRequest],
 ) -> Result<(), String> {
     use magnitude_executor::assessment::{ExecutorCosts, PointRequest};
+    let _planning = seismic::PlanningSession::begin();
     let device = charges.device();
     let (topology, info) = (device.topology(), device.info());
     let has_costs = requests.iter().any(|request| matches!(request, PointRequest::Costs(_)));
@@ -984,6 +986,9 @@ fn measure_job(request: &MeasureRequest, report: &mut dyn FnMut(MeasureEvent), r
         Err(failure) => return MeasureEnd { failures: vec![failure], held: None },
     };
     report(MeasureEvent::Opened);
+    // Pin decoded kernel bundles across stored-cost retracing, request discovery,
+    // and the full measurement walk so the bundle is decoded once per job.
+    let _planning = seismic::PlanningSession::begin();
     // The job's time runs from its device's opening, as its host's does:
     // discovering the machine, probing and opening it take none of it.
     let deadlines = requests::JobDeadlines::new(std::time::Instant::now(), request.time);

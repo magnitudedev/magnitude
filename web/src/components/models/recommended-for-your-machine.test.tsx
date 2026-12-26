@@ -75,9 +75,15 @@ describe("Recommended for your machine", () => {
     expect(hardwareBenchmarkView({ _tag: "Measuring", progress: Option.some({ completed: 50, total: 100, phase: "TokenGeneration" }) }, false)?.subtitle).toBe("Testing token generation speed")
     expect(hardwareBenchmarkView({ _tag: "Measuring", progress: Option.some({ completed: 80, total: 100, phase: "PromptProcessing" }) }, false)?.subtitle).toBe("Testing prompt processing speed")
     expect(hardwareBenchmarkView({ _tag: "Measuring", progress: Option.some({ completed: 95, total: 100, phase: "LongContextAttention" }) }, false)?.subtitle).toBe("Testing long-context attention")
-    expect(hardwareBenchmarkView({ _tag: "Measured" }, false)).toMatchObject({ subtitle: "Ranking models for your machine", percent: 100, fraction: 1 })
+    expect(hardwareBenchmarkView({ _tag: "Measured" }, false)).toMatchObject({
+      title: "Ranking models for your machine",
+      subtitle: "Picking the best models for your machine",
+      percent: 100,
+      fraction: 1,
+    })
     expect(hardwareBenchmarkView({ _tag: "Measured" }, false, true, { measured: 18, rungs: 73 })).toMatchObject({
-      subtitle: "Ranking models for your machine · 18 / 73",
+      title: "Ranking models for your machine",
+      subtitle: "18 of 73 models assessed",
       percent: 25,
       fraction: 18 / 73,
       failed: false,

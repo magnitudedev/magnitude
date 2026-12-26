@@ -1174,7 +1174,14 @@ export function Explore(props: ExploreProps) {
     ? `${props.recommendations.roomShortfall.name} would be the top pick here with ${formatStorageSize(props.recommendations.roomShortfall.missingBytes)} more free disk space.`
     : null
   const results: ExploreResults = trimmed === ""
-    ? { _tag: "Idle", picks: idlePicks, loadingPicks: !picksSettled, roomNote, popular: popularStateOf(popularSearched) }
+    ? {
+        _tag: "Idle",
+        picks: idlePicks,
+        loadingPicks: !picksSettled,
+        benchmark: props.recommendations.benchmark,
+        roomNote,
+        popular: popularStateOf(popularSearched),
+      }
     : tooLong ? { _tag: "Failed", picks: matchedPicks, message: "This search is longer than Hugging Face accepts. Shorten it." }
     : trimmed !== settled ? { _tag: "Searching", picks: matchedPicks }
     : { ...searched, picks: matchedPicks }
