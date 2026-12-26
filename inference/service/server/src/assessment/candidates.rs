@@ -1327,35 +1327,7 @@ impl ManagedModelCandidates {
                 let folders = folder_inputs
                     .into_iter()
                     .map(|(path, prefix)| {
-                        let mut entries = Vec::new();
-                        if let Ok(read_dir) = std::fs::read_dir(&path) {
-                            for entry in read_dir.flatten() {
-                                let name = entry.file_name();
-                                let Some(name_str) = name.to_str() else {
-                                    continue;
-                                };
-                                if !name_str.to_ascii_lowercase().ends_with(".gguf") {
-                                    continue;
-                                }
-                                if prefix
-                                    .as_deref()
-                                    .is_some_and(|prefix| !name_str.starts_with(prefix))
-                                {
-                                    continue;
-                                }
-                                if let Ok(meta) = entry.metadata()
-                                    && meta.is_file()
-                                {
-                                    let modified = meta
-                                        .modified()
-                                        .ok()
-                                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                                        .map(|d| (d.as_secs(), d.subsec_nanos()));
-                                    entries.push((name_str.to_owned(), meta.len(), modified));
-                                }
-                            }
-                        }
-                        entries.sort();
+                        let entries = local_enrichment_folder_entries(&path, prefix.as_deref());
                         (path_string(&path), prefix, entries)
                     })
                     .collect::<Vec<_>>();
@@ -7116,6 +7088,63 @@ fn header_digest(store: &ManagedModelStore, path: &Path) -> Option<String> {
         .map(|gguf| gguf.inspection.header_digest)
 }
 
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+struct LocalEnrichmentFolderEntry {
+    name: String,
+    len: u64,
+    modified: Option<(u64, u32)>,
+    link_target: Option<String>,
+}
+
+/// Digest entries for `.gguf` files in a local folder matching `scan_ggufs`:
+/// skips dotfiles and follows symlinks (`std::fs::metadata`) so symlinked
+/// Hugging Face snapshot entries (`snapshots/<rev>/*.gguf -> ../../blobs/<sha>`)
+/// participate in `local_enrichment_evidence` invalidation.
+fn local_enrichment_folder_entries(
+    path: &Path,
+    prefix: Option<&str>,
+) -> Vec<LocalEnrichmentFolderEntry> {
+    let mut entries = Vec::new();
+    if let Ok(read_dir) = std::fs::read_dir(path) {
+        for entry in read_dir.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if name_str.starts_with('.') {
+                continue;
+            }
+            if !name_str.to_ascii_lowercase().ends_with(".gguf") {
+                continue;
+            }
+            if prefix.is_some_and(|prefix| !name_str.starts_with(prefix)) {
+                continue;
+            }
+            let entry_path = entry.path();
+            if let Ok(meta) = std::fs::metadata(&entry_path)
+                && meta.is_file()
+            {
+                let modified = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| (d.as_secs(), d.subsec_nanos()));
+                let link_target = std::fs::read_link(&entry_path)
+                    .ok()
+                    .map(|target| path_string(&target));
+                entries.push(LocalEnrichmentFolderEntry {
+                    name: name_str.to_owned(),
+                    len: meta.len(),
+                    modified,
+                    link_target,
+                });
+            }
+        }
+    }
+    entries.sort();
+    entries
+}
+
 /// GGUF files under `root`, named by the paths the user sees: a symlinked file (a Hugging Face
 /// cache snapshot entry, or any link) is listed under its own name and read through the link.
 fn scan_ggufs(root: &Path, depth: usize) -> Vec<CandidateGguf> {
@@ -9486,5 +9515,47 @@ mod tests {
         assert_eq!(stored.target_id, new_target.1);
         assert_eq!(stored.reach, Reach::Local);
         assert_eq!(stored.result, local_result);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_enrichment_folder_entries_follow_symlinks_and_skip_dotfiles() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let blobs = dir.path().join("blobs");
+        let snapshot = dir.path().join("snapshot");
+        std::fs::create_dir_all(&blobs).expect("create blobs");
+        std::fs::create_dir_all(&snapshot).expect("create snapshot");
+
+        let blob_a = blobs.join("sha-a");
+        let blob_b = blobs.join("sha-b");
+        std::fs::write(&blob_a, b"draft-v1").expect("write blob a");
+        std::fs::write(&blob_b, b"draft-v2-longer").expect("write blob b");
+
+        // Dotfile must be ignored (matching `scan_ggufs`).
+        std::fs::write(snapshot.join(".hidden-draft.gguf"), b"hidden").expect("write hidden");
+        let base = local_enrichment_folder_entries(&snapshot, None);
+        assert!(base.is_empty(), "dotfiles must be skipped: {base:?}");
+
+        // Adding a symlinked `.gguf` drafter changes the folder digest.
+        let link = snapshot.join("drafter.gguf");
+        std::os::unix::fs::symlink(&blob_a, &link).expect("symlink blob a");
+        let with_a = local_enrichment_folder_entries(&snapshot, None);
+        assert_eq!(with_a.len(), 1);
+        assert_eq!(with_a[0].name, "drafter.gguf");
+        assert_eq!(with_a[0].len, 8);
+        assert_ne!(with_a, base);
+
+        // Retargeting the symlink to another blob changes the folder digest.
+        std::fs::remove_file(&link).expect("remove old symlink");
+        std::os::unix::fs::symlink(&blob_b, &link).expect("symlink blob b");
+        let with_b = local_enrichment_folder_entries(&snapshot, None);
+        assert_eq!(with_b.len(), 1);
+        assert_eq!(with_b[0].len, 15);
+        assert_ne!(with_b, with_a);
+
+        // Removing the symlink changes the folder digest back to empty.
+        std::fs::remove_file(&link).expect("remove symlink");
+        let after_remove = local_enrichment_folder_entries(&snapshot, None);
+        assert_eq!(after_remove, base);
     }
 }
