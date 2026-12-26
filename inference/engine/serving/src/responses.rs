@@ -45,8 +45,8 @@ use crate::error::{ApiError, ApiErrorBody, ErrorResponse, ServingError};
 use crate::sampling::{SamplingRequest, sampling};
 use crate::source::{GenerationEvent, GenerationStream, LoadProgress, ModelLoadProgress};
 use crate::{
-    Serving, include_progress, is_shutdown, media, or_shutdown, shutdown_triggered, unix_timestamp,
-    until_shutdown, wire, with_request_id,
+    STREAM_KEEPALIVE_INTERVAL, Serving, include_progress, is_shutdown, media, or_shutdown,
+    shutdown_triggered, unix_timestamp, until_shutdown, wire, with_request_id,
 };
 
 pub use schema::{
@@ -730,6 +730,7 @@ pub(crate) struct StreamProjector {
     tool_calls: Vec<ProjectedToolCall>,
     projection: ResponseProjection,
     concluded: oneshot::Sender<Vec<Value>>,
+    last_sent: tokio::time::Instant,
 }
 
 /// The stream consumer is gone; the generation is dropped (cancelled).
@@ -757,6 +758,7 @@ impl StreamProjector {
             tool_calls: Vec::new(),
             projection,
             concluded,
+            last_sent: tokio::time::Instant::now(),
         }
     }
 
@@ -789,15 +791,21 @@ impl StreamProjector {
     }
 
     async fn send(
-        &self,
+        &mut self,
         event_type: &'static str,
         mut data: Map<String, Value>,
     ) -> Result<(), Disconnected> {
         data.insert("type".into(), Value::String(event_type.into()));
-        self.sender.send(data).await.map_err(|_| Disconnected)
+        self.sender.send(data).await.map_err(|_| Disconnected)?;
+        self.last_sent = tokio::time::Instant::now();
+        Ok(())
     }
 
-    async fn created(&self) -> Result<(), Disconnected> {
+    async fn silent(&self) {
+        tokio::time::sleep_until(self.last_sent + STREAM_KEEPALIVE_INTERVAL).await;
+    }
+
+    async fn created(&mut self) -> Result<(), Disconnected> {
         self.send(
             "response.created",
             json_object! { "response": self.base("in_progress", Value::Array(Vec::new())) },
@@ -805,7 +813,7 @@ impl StreamProjector {
         .await
     }
 
-    async fn in_progress(&self) -> Result<(), Disconnected> {
+    async fn in_progress(&mut self) -> Result<(), Disconnected> {
         self.send(
             "response.in_progress",
             json_object! { "response": self.base("in_progress", Value::Array(Vec::new())) },
@@ -813,7 +821,7 @@ impl StreamProjector {
         .await
     }
 
-    async fn progress(&self, progress: Progress) -> Result<(), Disconnected> {
+    async fn progress(&mut self, progress: Progress) -> Result<(), Disconnected> {
         self.send(
             "response.magnitude_progress",
             json_object! { "response_id": self.id, "progress": progress_value(progress) },
@@ -1156,7 +1164,7 @@ impl StreamProjector {
         Ok(())
     }
 
-    async fn fail(&self, error: &ApiErrorBody) {
+    async fn fail(&mut self, error: &ApiErrorBody) {
         let mut response = self.base("failed", Value::Array(Vec::new()));
         response["error"] = serde_json::to_value(error).expect("error body serializes");
         let _ = self
@@ -2025,7 +2033,7 @@ pub(crate) async fn start_response_stream(
     )
     .await?
     .map_err(|error| ApiError::from(error).with_param("model"))?;
-    let projector = StreamProjector::new(
+    let mut projector = StreamProjector::new(
         id.clone(),
         created_at,
         bound.model,
@@ -2063,6 +2071,12 @@ async fn project(
             None => tokio::select! {
                 biased;
                 () = shutdown_triggered(&mut shutdown) => return,
+                () = projector.silent() => {
+                    if projector.in_progress().await.is_err() {
+                        return;
+                    }
+                    continue;
+                }
                 event = stream.next() => event,
                 () = projector.sender.closed() => return,
             },

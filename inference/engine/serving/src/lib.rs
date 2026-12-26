@@ -27,7 +27,16 @@ mod tests;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Maximum silence between protocol events on a committed stream.
+///
+/// Transport-level SSE comments (`:\n\n`) are discarded by OpenAI and
+/// Anthropic SDK parsers and WebSockets have no SSE layer, so clients with
+/// application-level chunk watchdogs (such as Codex at 300 s or Hermes at
+/// 900 s) drop a long prefill or compaction unless a valid protocol event
+/// arrives periodically.
+pub(crate) const STREAM_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
 
 use axum::Router;
 use axum::body::Body;

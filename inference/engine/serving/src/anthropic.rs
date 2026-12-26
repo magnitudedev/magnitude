@@ -30,7 +30,10 @@ use crate::chat::{ReasoningEffortRequest, admitted, collect, ended_without_outco
 use crate::error::{ApiError, ServingError, insert_retry_after};
 use crate::sampling::{SamplingRequest, sampling};
 use crate::source::{GenerationEvent, GenerationStream};
-use crate::{Serving, media, or_shutdown, shutdown_triggered, until_shutdown, wire};
+use crate::{
+    STREAM_KEEPALIVE_INTERVAL, Serving, media, or_shutdown, shutdown_triggered, until_shutdown,
+    wire,
+};
 
 const LOCAL_THINKING_SIGNATURE: &str = "magnitude-local-v1";
 
@@ -954,6 +957,7 @@ enum StreamEvent {
         usage: UsageResponse,
     },
     MessageStop,
+    Ping,
     Error {
         error: StreamError,
         request_id: String,
@@ -1026,18 +1030,29 @@ struct StreamProjector {
     started: usize,
     /// Started blocks not yet stopped, with their indices, in index order.
     open: Vec<(usize, OpenBlock)>,
+    last_sent: tokio::time::Instant,
 }
 
 impl StreamProjector {
-    async fn send(&self, event: &'static str, value: &StreamEvent) -> Result<(), Disconnected> {
+    async fn send(&mut self, event: &'static str, value: &StreamEvent) -> Result<(), Disconnected> {
         let data = serde_json::to_string(value).expect("stream events serialize");
         self.sender
             .send(Ok(Event::default().event(event).data(data)))
             .await
-            .map_err(|_| Disconnected)
+            .map_err(|_| Disconnected)?;
+        self.last_sent = tokio::time::Instant::now();
+        Ok(())
     }
 
-    async fn start(&self, input_tokens: u64) -> Result<(), Disconnected> {
+    async fn silent(&self) {
+        tokio::time::sleep_until(self.last_sent + STREAM_KEEPALIVE_INTERVAL).await;
+    }
+
+    async fn ping(&mut self) -> Result<(), Disconnected> {
+        self.send("ping", &StreamEvent::Ping).await
+    }
+
+    async fn start(&mut self, input_tokens: u64) -> Result<(), Disconnected> {
         self.send(
             "message_start",
             &StreamEvent::MessageStart {
@@ -1119,7 +1134,7 @@ impl StreamProjector {
         .await
     }
 
-    async fn delta(&self, index: usize, delta: StreamDelta) -> Result<(), Disconnected> {
+    async fn delta(&mut self, index: usize, delta: StreamDelta) -> Result<(), Disconnected> {
         self.send(
             "content_block_delta",
             &StreamEvent::ContentBlockDelta { index, delta },
@@ -1225,7 +1240,7 @@ impl StreamProjector {
         self.send("message_stop", &StreamEvent::MessageStop).await
     }
 
-    async fn fail(&self, error: ServingError) {
+    async fn fail(&mut self, error: ServingError) {
         let error = ApiError::from(error);
         let _ = self
             .send(
@@ -1262,6 +1277,12 @@ async fn project(
         let event = tokio::select! {
             biased;
             () = shutdown_triggered(&mut shutdown) => return,
+            () = projector.silent() => {
+                if projector.ping().await.is_err() {
+                    return;
+                }
+                continue;
+            }
             event = stream.next() => event,
             () = projector.sender.closed() => return,
         };
@@ -1475,13 +1496,14 @@ async fn messages(
         .await?
         .map_err(ApiError::from)?;
     let (sender, receiver) = mpsc::channel::<Result<Event, Infallible>>(32);
-    let projector = StreamProjector {
+    let mut projector = StreamProjector {
         id,
         model: response_model,
         request_id,
         sender,
         started: 0,
         open: Vec::new(),
+        last_sent: tokio::time::Instant::now(),
     };
     let sse_shutdown = state.shutdown();
     let task_shutdown = state.shutdown();

@@ -39,8 +39,8 @@ use crate::source::{
 };
 use magnitude_engine::chat::AppliedTemplate;
 use crate::{
-    Serving, include_progress, media, or_shutdown, shutdown_triggered, unix_timestamp,
-    until_shutdown, wire, with_request_id,
+    STREAM_KEEPALIVE_INTERVAL, Serving, include_progress, media, or_shutdown, shutdown_triggered,
+    unix_timestamp, until_shutdown, wire, with_request_id,
 };
 
 fn deserialize_bool_or_false<'de, D>(deserializer: D) -> Result<bool, D::Error>
@@ -1917,12 +1917,20 @@ async fn stream_chat(
 ) {
     let Frame { id, created, model } = frame;
     let mut pending = before.into_iter();
+    let mut last_sent = tokio::time::Instant::now();
     loop {
         let event = match pending.next() {
             Some(event) => Some(event),
             None => tokio::select! {
                 biased;
                 () = shutdown_triggered(&mut shutdown) => return,
+                () = tokio::time::sleep_until(last_sent + STREAM_KEEPALIVE_INTERVAL) => {
+                    if !emit_chunk(&sender, chunk(&id, created, &model)).await {
+                        return;
+                    }
+                    last_sent = tokio::time::Instant::now();
+                    continue;
+                }
                 event = stream.next() => event,
                 () = sender.closed() => return,
             },
@@ -2011,6 +2019,7 @@ async fn stream_chat(
         if !emit_chunk(&sender, chunk).await {
             return;
         }
+        last_sent = tokio::time::Instant::now();
     }
 }
 

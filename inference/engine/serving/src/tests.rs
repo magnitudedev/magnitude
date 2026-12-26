@@ -33,7 +33,10 @@ use crate::source::{
     BoundInvocation, GenerationEvent, GenerationStream, HostChat, LoadProgress, ModelInvocation,
     ModelLoadProgress, ModelLoadStage, ModelLookup, ServedModels,
 };
-use crate::{MAX_CONCURRENT_INFERENCE_REQUESTS, Serving, anthropic, responses, router};
+use crate::{
+    MAX_CONCURRENT_INFERENCE_REQUESTS, STREAM_KEEPALIVE_INTERVAL, Serving, anthropic, responses,
+    router,
+};
 
 // ---------------------------------------------------------------------------
 // Scripted model source
@@ -46,6 +49,9 @@ struct Script {
     output: Vec<(OutputEvent, Option<TimingSnapshot>)>,
     /// `None` completes normally; `Some` fails after the scripted output.
     failure: Option<ServingError>,
+    /// Simulated prefill duration after admission, ticking `Progress::Prefill`
+    /// every 200 ms just like `chat::session` before the first output token.
+    prefill_duration: Duration,
     /// Holds the stream open after output until the consumer goes away.
     hang: bool,
     /// Leading prompt tokens the completion reports as restored from cache.
@@ -69,6 +75,7 @@ impl Script {
             progress: Vec::new(),
             output,
             failure: None,
+            prefill_duration: Duration::ZERO,
             hang: false,
             cached_input_tokens: 0,
             termination: None,
@@ -180,6 +187,26 @@ impl ModelInvocation for ScriptedInvocation {
             };
             if !send(GenerationEvent::Admitted { prompt_tokens }).await {
                 return;
+            }
+            if !script.prefill_duration.is_zero() {
+                let tick = Duration::from_millis(200);
+                let prefill_start = tokio::time::Instant::now();
+                let mut step = 0_u64;
+                while prefill_start.elapsed() < script.prefill_duration {
+                    tokio::time::sleep(tick).await;
+                    step += 1;
+                    let completed_tokens = step.min(prompt_tokens.saturating_sub(1));
+                    if !send(GenerationEvent::Progress(Progress::Prefill {
+                        completed_tokens,
+                        total_tokens: prompt_tokens,
+                        cached_tokens: 0,
+                    }))
+                    .await
+                    {
+                        observed.cancelled.store(true, Ordering::Release);
+                        return;
+                    }
+                }
             }
             if !matches!(script.output.first(), Some((OutputEvent::Started, _)))
                 && !send(GenerationEvent::Output {
@@ -2829,6 +2856,195 @@ async fn responses_conclude_items_in_output_order() {
     );
     assert_eq!(output[0]["type"], "function_call");
     assert_eq!(Value::Array(stream.concluded.await.unwrap()), output);
+}
+
+/// Long cold prefills (> 900 s) emit ignored internal `Progress::Prefill` ticks
+/// every 200 ms while producing no tokens. Standard OpenAI Chat Completions
+/// clients ignore SSE comments (`:\n\n`) and time out (e.g. Hermes at 900 s)
+/// unless valid `chat.completion.chunk` data frames arrive periodically.
+#[tokio::test(start_paused = true)]
+async fn a_silent_chat_stream_keeps_emitting_keepalive_chunks_past_900s() {
+    let mut script = Script::text("hello");
+    script.admission = Ok(100_000);
+    script.prefill_duration = Duration::from_secs(960);
+
+    let response = app(Scripted::new(script))
+        .oneshot(
+            Request::post("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(minimal_request().to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let mut body = response.into_body();
+    let mut buffer = String::new();
+    let mut last_data_at = tokio::time::Instant::now();
+    let mut keepalives = 0_usize;
+    let mut chunks = Vec::new();
+    let mut saw_done = false;
+
+    while let Some(frame) = body.frame().await {
+        let bytes = frame.unwrap().into_data().unwrap();
+        buffer.push_str(std::str::from_utf8(&bytes).unwrap());
+        while let Some(newline) = buffer.find('\n') {
+            let line = buffer[..newline].trim_end_matches('\r').to_owned();
+            buffer.drain(..=newline);
+            let Some(payload) = line.strip_prefix("data: ") else {
+                continue;
+            };
+            let gap = last_data_at.elapsed();
+            assert!(
+                gap <= STREAM_KEEPALIVE_INTERVAL + Duration::from_secs(1),
+                "chat stream emitted no data chunk for {gap:?}"
+            );
+            last_data_at = tokio::time::Instant::now();
+            if payload == "[DONE]" {
+                saw_done = true;
+                continue;
+            }
+            let chunk: Value = serde_json::from_str(payload).unwrap();
+            assert_eq!(chunk["object"], "chat.completion.chunk");
+            if chunk["choices"] == json!([]) {
+                assert!(chunk.get("progress").is_none());
+                assert!(chunk.get("usage").is_none());
+                assert!(chunk.get("timings").is_none());
+                keepalives += 1;
+            }
+            chunks.push(chunk);
+        }
+    }
+
+    assert!(saw_done);
+    assert!(
+        keepalives >= 30,
+        "expected periodic keepalive chunks across 960 s prefill, got {keepalives}"
+    );
+    let content_chunks: Vec<&Value> = chunks
+        .iter()
+        .filter(|chunk| chunk["choices"] != json!([]))
+        .collect();
+    assert_eq!(content_chunks[0]["choices"][0]["delta"]["role"], "assistant");
+    assert_eq!(content_chunks[1]["choices"][0]["delta"]["content"], "hello");
+    assert_eq!(content_chunks[2]["choices"][0]["finish_reason"], "stop");
+}
+
+/// Long cold prefills on Anthropic Messages emit standard `event: ping`
+/// keepalives even while internal `Progress::Prefill` events tick every 200 ms.
+#[tokio::test(start_paused = true)]
+async fn a_silent_anthropic_stream_keeps_emitting_ping_events_past_900s() {
+    let mut script = Script::text("hello");
+    script.admission = Ok(100_000);
+    script.prefill_duration = Duration::from_secs(960);
+
+    let request = json!({
+        "model": "test-model",
+        "max_tokens": 32,
+        "stream": true,
+        "messages": [{ "role": "user", "content": "hi" }]
+    });
+    let response = app(Scripted::new(script))
+        .oneshot(
+            Request::post("/anthropic/v1/messages")
+                .header("content-type", "application/json")
+                .header("anthropic-version", "2023-06-01")
+                .body(Body::from(request.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let mut body = response.into_body();
+    let mut buffer = String::new();
+    let mut last_event_name: Option<String> = None;
+    let mut last_data_at = tokio::time::Instant::now();
+    let mut pings = 0_usize;
+    let mut events = Vec::new();
+
+    while let Some(frame) = body.frame().await {
+        let bytes = frame.unwrap().into_data().unwrap();
+        buffer.push_str(std::str::from_utf8(&bytes).unwrap());
+        while let Some(newline) = buffer.find('\n') {
+            let line = buffer[..newline].trim_end_matches('\r').to_owned();
+            buffer.drain(..=newline);
+            if let Some(name) = line.strip_prefix("event: ") {
+                last_event_name = Some(name.to_owned());
+                continue;
+            }
+            let Some(payload) = line.strip_prefix("data: ") else {
+                continue;
+            };
+            let gap = last_data_at.elapsed();
+            assert!(
+                gap <= STREAM_KEEPALIVE_INTERVAL + Duration::from_secs(1),
+                "anthropic stream emitted no data event for {gap:?}"
+            );
+            last_data_at = tokio::time::Instant::now();
+            let event: Value = serde_json::from_str(payload).unwrap();
+            if event["type"] == "ping" {
+                assert_eq!(last_event_name.as_deref(), Some("ping"));
+                pings += 1;
+            }
+            events.push(event);
+        }
+    }
+
+    assert!(
+        pings >= 30,
+        "expected periodic Anthropic ping events across 960 s prefill, got {pings}"
+    );
+    assert_eq!(events.first().unwrap()["type"], "message_start");
+    assert_eq!(events.last().unwrap()["type"], "message_stop");
+    assert!(events.iter().any(|event| {
+        event["type"] == "content_block_delta" && event["delta"]["text"] == "hello"
+    }));
+}
+
+/// Clients such as Codex abandon a Responses stream (SSE or WebSocket) after
+/// minutes without a protocol event. Long prefills with ignored internal
+/// progress ticks and silent compactions must both keep reporting
+/// `response.in_progress` with monotonic sequence numbers.
+#[tokio::test(start_paused = true)]
+async fn a_silent_response_stream_keeps_reporting_in_progress() {
+    for input in [
+        json!("hi"),
+        json!([{ "role": "user", "content": "hi" }, { "type": "compaction_trigger" }]),
+    ] {
+        let mut script = Script::text("partial");
+        script.admission = Ok(100_000);
+        script.prefill_duration = Duration::from_secs(960);
+        script.hang = true;
+        let request = serde_json::from_value(
+            json!({ "model": "test-model", "input": input, "stream": true }),
+        )
+        .expect("request must decode");
+        let mut stream = responses::start_response_stream(
+            Serving::new(Arc::new(Scripted::new(script))),
+            &axum::http::HeaderMap::new(),
+            request,
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{}", error.body.message));
+        let started = tokio::time::Instant::now();
+        let mut reports = 0_usize;
+        let mut expected_sequence = 0_u64;
+        while started.elapsed() < Duration::from_secs(960) {
+            let event = tokio::time::timeout(
+                STREAM_KEEPALIVE_INTERVAL + Duration::from_secs(1),
+                stream.events.recv(),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("the stream went silent past keepalive interval: {input}"))
+            .expect("the stream stays open");
+            assert_eq!(event["sequence_number"], json!(expected_sequence));
+            expected_sequence += 1;
+            reports += usize::from(event["type"] == "response.in_progress");
+        }
+        assert!(reports >= 30, "expected >= 30 in_progress reports, got {reports}");
+    }
 }
 
 #[tokio::test]
