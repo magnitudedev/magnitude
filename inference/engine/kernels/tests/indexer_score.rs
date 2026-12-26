@@ -349,6 +349,15 @@ fn indexer_scores_equal_the_reference_scores() {
     check(&Case::new(1, 65_536, true, 4), "deepseek decode 64k");
 }
 
+#[test]
+fn indexer_scores_of_narrow_heads_equal_the_reference_scores() {
+    for rows in [1, 3, 8, 16, 21] {
+        check(&Case::with_shape(rows, 611, 4, 32, 64, false, 20 + rows as u64), &format!("qwen4 m{rows}"));
+    }
+    check(&Case::with_shape(5, 90, 3, 16, 0, false, 41), "w32 h3");
+    check(&Case::with_shape(21, 300, 8, 32, 64, true, 42), "weighted h8");
+}
+
 /// Rows listing a candidate pool's shape (hundreds of short spans, empty
 /// ones among them) score as the reference: each simdgroup's scan of the
 /// spans 32 at a time finds every ordinal's row however the spans fall.

@@ -97,6 +97,49 @@ static_assert(ROW_SINGLE_TILE || (32 % ROW_HEAD_TILE == 0), "ROW_HEAD_TILE must 
 
 typedef ROTARY_ENTRY_LAYOUT(W) query_layout;
 
+struct QueryHeads {
+    const element::u8 *query;
+    u64 first, head_stride, column_stride;
+    const float *norm;
+    u64 norm_stride;
+    float epsilon;
+    rounding::Rounding trained;
+    rotary::table table;
+
+    __device__ __forceinline__ void prepare(int head, float *prepared_head, int lane) const {
+        float x[E];
+#pragma unroll
+        for (int i = 0; i < E; ++i)
+            x[i] = element::at<Act>(query, first + static_cast<u64>(head) * head_stride +
+                                               static_cast<u64>(lane * E + i) * column_stride);
+        if constexpr (SEISMIC_DIM_NQ != 0) {
+            head::rms_norm(x, norm, norm_stride, epsilon, lane);
+            rounding::hold_lanes<Act>(x, trained);
+        }
+        query_layout::rotate(x, table, prepared_head, lane);
+        rounding::hold_lanes<Act>(x, trained);
+        rounding::round_lanes<E>(x, trained);
+#pragma unroll
+        for (int i = 0; i < E; ++i) prepared_head[lane * E + i] = x[i];
+    }
+};
+
+#define SCORE_QUERY_HEADS(row)                                                                                       \
+    score::QueryHeads {                                                                                              \
+        SEISMIC_PTR(SEISMIC_BUFFER_QUERY), (row) * SEISMIC_QUERY_STRIDE_0, SEISMIC_QUERY_STRIDE_1,                   \
+            SEISMIC_QUERY_STRIDE_2, reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_QUERY_NORM)),         \
+            SEISMIC_QUERY_NORM_STRIDE_1, element::word_f32(SEISMIC_PARAM_EPSILON),                                   \
+            rounding::of(SEISMIC_PARAM_BLOCK, SEISMIC_PARAM_ELEMENT, SEISMIC_PARAM_ROUNDING_SCALE,                   \
+                         SEISMIC_PARAM_AMAX_FLOOR),                                                                  \
+            ROTARY_ENTRY_TABLE(reinterpret_cast<const int *>(SEISMIC_PTR(SEISMIC_BUFFER_COORDINATES)) +              \
+                                   (row) * SEISMIC_COORDINATES_STRIDE_0,                                             \
+                               SEISMIC_COORDINATES_STRIDE_1)                                                         \
+    }
+
+constexpr int SPREAD_HEADS = H <= 4 ? 4 : 8;
+constexpr int SPREAD_LANES = 32 / SPREAD_HEADS;
+constexpr int SPREAD_COLUMNS = W / SPREAD_LANES;
+
 } // namespace score
 
 extern "C" __global__ void indexer_score(SEISMIC_KERNEL_PARAMS) {
@@ -131,34 +174,7 @@ extern "C" __global__ void indexer_score(SEISMIC_KERNEL_PARAMS) {
         return;
     }
 
-    const float epsilon = element::word_f32(SEISMIC_PARAM_EPSILON);
-    const rounding::Rounding trained =
-        rounding::of(SEISMIC_PARAM_BLOCK, SEISMIC_PARAM_ELEMENT, SEISMIC_PARAM_ROUNDING_SCALE, SEISMIC_PARAM_AMAX_FLOOR);
-    const rotary::table table = ROTARY_ENTRY_TABLE(
-        reinterpret_cast<const int *>(SEISMIC_PTR(SEISMIC_BUFFER_COORDINATES)) + row * SEISMIC_COORDINATES_STRIDE_0,
-        SEISMIC_COORDINATES_STRIDE_1);
-    const element::u8 *query = SEISMIC_PTR(SEISMIC_BUFFER_QUERY);
-
-    auto prepare_head = [&](int head, float *prepared_head) {
-        float x[E];
-#pragma unroll
-        for (int i = 0; i < E; ++i)
-            x[i] = element::at<Act>(query, row * SEISMIC_QUERY_STRIDE_0 + static_cast<u64>(head) * SEISMIC_QUERY_STRIDE_1 +
-                                               static_cast<u64>(lane * E + i) * SEISMIC_QUERY_STRIDE_2);
-        // A rounded query is rounded from its norm and rotation held in A.
-        if constexpr (SEISMIC_DIM_NQ != 0) {
-            head::rms_norm(x, reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_QUERY_NORM)),
-                           SEISMIC_QUERY_NORM_STRIDE_1, epsilon, lane);
-            rounding::hold_lanes<Act>(x, trained);
-        }
-        // The head's own shared row is its rotation's exchange until it holds
-        // the prepared head.
-        query_layout::rotate(x, table, prepared_head, lane);
-        rounding::hold_lanes<Act>(x, trained);
-        rounding::round_lanes<E>(x, trained);
-#pragma unroll
-        for (int i = 0; i < E; ++i) prepared_head[lane * E + i] = x[i];
-    };
+    const QueryHeads queries = SCORE_QUERY_HEADS(row);
 
     const u64 warp_base = static_cast<u64>(blockIdx.x) * 256 + static_cast<u64>(warp) * 32;
     const int warp_keys = warp_base < listed ? static_cast<int>(listed - warp_base < 32 ? listed - warp_base : 32) : 0;
@@ -167,7 +183,7 @@ extern "C" __global__ void indexer_score(SEISMIC_KERNEL_PARAMS) {
     float *k_warp = k_buf + warp * W;
 
     if constexpr (SINGLE_TILE) {
-        for (int head = warp; head < H; head += 8) prepare_head(head, prepared + head * Q_STRIDE);
+        for (int head = warp; head < H; head += 8) queries.prepare(head, prepared + head * Q_STRIDE, lane);
         __syncthreads();
 
         // Load each lane's head weight(s) directly into registers.
@@ -300,7 +316,7 @@ extern "C" __global__ void indexer_score(SEISMIC_KERNEL_PARAMS) {
 
         for (int h0 = 0; h0 < H; h0 += HEAD_TILE) {
             const int tile_heads = (H - h0) < HEAD_TILE ? (H - h0) : HEAD_TILE;
-            for (int lh = warp; lh < tile_heads; lh += 8) prepare_head(h0 + lh, prepared + lh * Q_STRIDE);
+            for (int lh = warp; lh < tile_heads; lh += 8) queries.prepare(h0 + lh, prepared + lh * Q_STRIDE, lane);
             __syncthreads();
 
             const int head = h0 + local_head;
@@ -370,11 +386,7 @@ extern "C" __global__ void indexer_score_rows(SEISMIC_KERNEL_PARAMS) {
     const u64 bound_stride = SEISMIC_SPANS_STRIDE_2;
     const u64 out_stride = SEISMIC_RESULT_0_STRIDE_1;
     const float neg_inf = -__int_as_float(0x7f800000);
-    const float epsilon = element::word_f32(SEISMIC_PARAM_EPSILON);
     const float scale = element::word_f32(SEISMIC_PARAM_SCALE);
-    const rounding::Rounding trained =
-        rounding::of(SEISMIC_PARAM_BLOCK, SEISMIC_PARAM_ELEMENT, SEISMIC_PARAM_ROUNDING_SCALE, SEISMIC_PARAM_AMAX_FLOOR);
-    const element::u8 *query = SEISMIC_PTR(SEISMIC_BUFFER_QUERY);
     const u32 *keys = reinterpret_cast<const u32 *>(SEISMIC_PTR(SEISMIC_BUFFER_KEYS));
 
     const int *row_spans = reinterpret_cast<const int *>(SEISMIC_PTR(SEISMIC_BUFFER_SPANS)) + row * SEISMIC_SPANS_STRIDE_0;
@@ -400,30 +412,10 @@ extern "C" __global__ void indexer_score_rows(SEISMIC_KERNEL_PARAMS) {
         }
     }
 
-    const rotary::table table = ROTARY_ENTRY_TABLE(
-        reinterpret_cast<const int *>(SEISMIC_PTR(SEISMIC_BUFFER_COORDINATES)) + row * SEISMIC_COORDINATES_STRIDE_0,
-        SEISMIC_COORDINATES_STRIDE_1);
-
-    auto prepare_head = [&](int head, float *prepared_head) {
-        float x[E];
-#pragma unroll
-        for (int i = 0; i < E; ++i)
-            x[i] = element::at<Act>(query, row * SEISMIC_QUERY_STRIDE_0 + static_cast<u64>(head) * SEISMIC_QUERY_STRIDE_1 +
-                                               static_cast<u64>(lane * E + i) * SEISMIC_QUERY_STRIDE_2);
-        if constexpr (SEISMIC_DIM_NQ != 0) {
-            head::rms_norm(x, reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_QUERY_NORM)),
-                           SEISMIC_QUERY_NORM_STRIDE_1, epsilon, lane);
-            rounding::hold_lanes<Act>(x, trained);
-        }
-        query_layout::rotate(x, table, prepared_head, lane);
-        rounding::hold_lanes<Act>(x, trained);
-        rounding::round_lanes<E>(x, trained);
-#pragma unroll
-        for (int i = 0; i < E; ++i) prepared_head[lane * E + i] = x[i];
-    };
+    const QueryHeads queries = SCORE_QUERY_HEADS(row);
 
     if constexpr (ROW_REG_Q) {
-        for (int head = warp; head < H; head += 8) prepare_head(head, prepared + head * Q_STRIDE);
+        for (int head = warp; head < H; head += 8) queries.prepare(head, prepared + head * Q_STRIDE, lane);
         __syncthreads();
 
         // Each warp owns 4 heads; 8 sub-lanes split each head's W columns
@@ -490,7 +482,7 @@ extern "C" __global__ void indexer_score_rows(SEISMIC_KERNEL_PARAMS) {
             }
         }
     } else if constexpr (ROW_SINGLE_TILE) {
-        for (int head = warp; head < H; head += 8) prepare_head(head, prepared + head * Q_STRIDE);
+        for (int head = warp; head < H; head += 8) queries.prepare(head, prepared + head * Q_STRIDE, lane);
         __syncthreads();
 
         float w[HEADS_PER_LANE];
@@ -568,7 +560,7 @@ extern "C" __global__ void indexer_score_rows(SEISMIC_KERNEL_PARAMS) {
 
         for (int h0 = 0; h0 < H; h0 += ROW_HEAD_TILE) {
             const int tile_heads = (H - h0) < ROW_HEAD_TILE ? (H - h0) : ROW_HEAD_TILE;
-            for (int lh = warp; lh < tile_heads; lh += 8) prepare_head(h0 + lh, prepared + lh * Q_STRIDE);
+            for (int lh = warp; lh < tile_heads; lh += 8) queries.prepare(h0 + lh, prepared + lh * Q_STRIDE, lane);
             __syncthreads();
 
             const int head = h0 + local_head;
@@ -632,5 +624,102 @@ extern "C" __global__ void indexer_score_rows(SEISMIC_KERNEL_PARAMS) {
                 }
             }
         }
+    }
+}
+
+extern "C" __global__ void indexer_score_narrow(SEISMIC_KERNEL_PARAMS) {
+    using namespace score;
+    extern __shared__ float smem[];
+
+    const u64 m = SEISMIC_DIM_M;
+    const u64 n = SEISMIC_DIM_N;
+    const int warp = threadIdx.x / 32;
+    const int lane = threadIdx.x % 32;
+    const int head = lane / SPREAD_LANES;
+    const int column = lane % SPREAD_LANES * SPREAD_COLUMNS;
+    const u64 first_row = static_cast<u64>(blockIdx.y) * 8;
+    const int rows = m - first_row < 8 ? static_cast<int>(m - first_row) : 8;
+    const int runs = m > SEISMIC_CONST_VERIFY_ROWS ? 8 : m < 8 ? 8 / static_cast<int>(m) : 1;
+    const u32 *keys = reinterpret_cast<const u32 *>(SEISMIC_PTR(SEISMIC_BUFFER_KEYS));
+    const float scale = element::word_f32(SEISMIC_PARAM_SCALE);
+    float *prepared_head = smem + warp * W;
+
+    int held = -1;
+    float4 q[SPREAD_COLUMNS / 4];
+    float weight = 1.0f;
+    for (int share = warp; share < rows * runs; share += 8) {
+        const u64 row = first_row + share % rows;
+        const u64 first = (static_cast<u64>(blockIdx.x) * runs + share / rows) * 32;
+        int at = -1;
+        u64 listed = indexer::warp_span_row(
+            reinterpret_cast<const int *>(SEISMIC_PTR(SEISMIC_BUFFER_SPANS)) + row * SEISMIC_SPANS_STRIDE_0, SEISMIC_DIM_R,
+            SEISMIC_SPANS_STRIDE_1, SEISMIC_SPANS_STRIDE_2, first + lane, lane, at);
+        listed = listed < n ? listed : n;
+        const int run_keys = first < listed ? static_cast<int>(listed - first < 32 ? listed - first : 32) : 0;
+
+        if (run_keys > 0 && held != share % rows) {
+            held = share % rows;
+            const QueryHeads queries = SCORE_QUERY_HEADS(row);
+            for (int next = 0; next < H; ++next) {
+                queries.prepare(next, prepared_head, lane);
+                __syncwarp();
+                if (head == next) {
+#pragma unroll
+                    for (int c = 0; c < SPREAD_COLUMNS / 4; ++c)
+                        q[c] = reinterpret_cast<const float4 *>(prepared_head + column)[c];
+                }
+                __syncwarp();
+            }
+            if constexpr (SEISMIC_DIM_HW != 0) {
+                if (head < H)
+                    weight = element::at<Act>(SEISMIC_PTR(SEISMIC_BUFFER_HEAD_WEIGHTS),
+                                              row * SEISMIC_HEAD_WEIGHTS_STRIDE_0 +
+                                                  static_cast<u64>(head) * SEISMIC_HEAD_WEIGHTS_STRIDE_1);
+            }
+        }
+
+        const u64 key = lane < run_keys ? reinterpret_cast<u64>(slab::row(keys, static_cast<u64>(at),
+                                                                          SEISMIC_PARAM_SLAB_ROWS, W * sizeof(float)))
+                                        : 0ull;
+        float score = -__int_as_float(0x7f800000);
+        for (int j = 0; j < run_keys; j += 2) {
+            const u64 key0 = __shfl_sync(0xffffffffu, key, j);
+            const u64 key1 = __shfl_sync(0xffffffffu, key, j + 1 < run_keys ? j + 1 : j);
+            float dot0 = 0.0f, dot1 = 0.0f;
+            if (head < H) {
+                const float4 *k0 = reinterpret_cast<const float4 *>(reinterpret_cast<const float *>(key0) + column);
+                const float4 *k1 = reinterpret_cast<const float4 *>(reinterpret_cast<const float *>(key1) + column);
+                float4 a[SPREAD_COLUMNS / 4], b[SPREAD_COLUMNS / 4];
+#pragma unroll
+                for (int c = 0; c < SPREAD_COLUMNS / 4; ++c) {
+                    a[c] = k0[c];
+                    b[c] = k1[c];
+                }
+#pragma unroll
+                for (int c = 0; c < SPREAD_COLUMNS / 4; ++c) {
+                    dot0 = __fmaf_rn(q[c].x, a[c].x, dot0);
+                    dot0 = __fmaf_rn(q[c].y, a[c].y, dot0);
+                    dot0 = __fmaf_rn(q[c].z, a[c].z, dot0);
+                    dot0 = __fmaf_rn(q[c].w, a[c].w, dot0);
+                    dot1 = __fmaf_rn(q[c].x, b[c].x, dot1);
+                    dot1 = __fmaf_rn(q[c].y, b[c].y, dot1);
+                    dot1 = __fmaf_rn(q[c].z, b[c].z, dot1);
+                    dot1 = __fmaf_rn(q[c].w, b[c].w, dot1);
+                }
+            }
+            const bool odd = lane % 2 != 0;
+            float total = (odd ? dot1 : dot0) + __shfl_xor_sync(0xffffffffu, odd ? dot0 : dot1, 1);
+#pragma unroll
+            for (int offset = 2; offset < SPREAD_LANES; offset <<= 1)
+                total += __shfl_xor_sync(0xffffffffu, total, offset);
+            total = head < H ? fmaxf(total, 0.0f) * weight : 0.0f;
+#pragma unroll
+            for (int offset = SPREAD_LANES; offset < 32; offset <<= 1)
+                total += __shfl_xor_sync(0xffffffffu, total, offset);
+            if (lane / 2 == j / 2 && lane < run_keys) score = scale * total;
+        }
+        if (first + lane < n)
+            SEISMIC_RESULT_0_OUT.offset(row * SEISMIC_RESULT_0_STRIDE_0)
+                .put((first + lane) * SEISMIC_RESULT_0_STRIDE_1, score);
     }
 }
