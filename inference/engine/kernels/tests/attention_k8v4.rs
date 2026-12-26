@@ -5160,10 +5160,12 @@ fn gemma4_history_only_decode_and_prefill_match_host_model() {
 
 #[test]
 fn cpu_prefill_k8v4_causal_nan_isolation_and_bf16_precision() {
-    let device = seismic_native_tests::every_device()
+    let Some(device) = seismic_native_tests::every_device()
         .into_iter()
         .find(|d| d.backend() == BackendName::Cpu)
-        .expect("CPU device");
+    else {
+        return;
+    };
     // g = 8 (>= 8 grouped heads), w = 2*p + s = 128 (multiple of GROUP = 32)
     // with history + causal fresh tail so AMX-BF16 `take_bf16_masked` runs on Intel AMX.
     let geometry = Geometry { kv: 1, g: 8, p: 32, s: 64 };

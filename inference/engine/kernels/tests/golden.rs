@@ -26,16 +26,23 @@
 //! library) and `all`.
 
 use magnitude_ggml::Encoding;
-use seismic::dynamic::{Function, Module, Scalar, SignatureType, Tensor, TensorAccess, Value};
-use seismic::{BackendName, Device, Element, Layout, NativeSpecialization};
-use seismic_lang::checked::{CheckedModule, NativeImplementation};
+use seismic::dynamic::{
+    Error, Function, Module, Scalar, SignatureType, Tensor, TensorAccess, Value,
+};
+use seismic::{
+    BackendName, Device, Element, Layout, NativeSpecialization, SlabFill, SlabRegion, SlabTensor,
+};
+use seismic_lang::checked::{CheckedModule, NativeImplementation, NativeSpecializationError};
+use seismic_lang::entry::ElementBindings;
 use seismic_lang::registry::{bf16_round, f16_bits};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
+mod common;
 mod gguf_formats;
 
 use gguf_formats::{Format, Rng};
@@ -302,7 +309,18 @@ enum Arg {
         shape: Vec<u64>,
         bytes: Vec<u8>,
     },
+    Region {
+        banks: Rc<Banks>,
+        region: usize,
+    },
     Scalar(Scalar),
+}
+
+const SLAB_BANKS: u64 = 2;
+
+struct Banks {
+    count: u64,
+    regions: Vec<(SlabRegion, Vec<u8>)>,
 }
 
 /// One call shape.
@@ -349,8 +367,38 @@ impl Ctx {
             bytes: dense_bytes(element, values),
         }
     }
+    fn slabs(&self, banks: &Banks) -> SlabTensor {
+        let regions = banks
+            .regions
+            .iter()
+            .map(|(region, _)| region.clone())
+            .collect::<Vec<_>>();
+        let slabs = common::slab_tensor(&self.device, SLAB_BANKS, banks.count, &regions);
+        for start in (0..banks.count).step_by(SLAB_BANKS as usize) {
+            slabs.add_slab(SlabFill::Zeroed).unwrap();
+            let end = banks.count.min(start + SLAB_BANKS);
+            for (region, (_, bytes)) in banks.regions.iter().enumerate() {
+                let bank_bytes = bytes.len() / banks.count as usize;
+                slabs
+                    .region_rows(region, start, end - start)
+                    .unwrap()
+                    .write_from_host(&bytes[start as usize * bank_bytes..end as usize * bank_bytes])
+                    .unwrap();
+            }
+        }
+        slabs
+    }
     fn ints(&self, shape: &[u64], values: &[i32]) -> Arg {
         Arg::Shared(self.tensor(Element::i32(), shape, &i32_bytes(values)))
+    }
+    fn absent<const RANK: usize>(&self) -> Arg {
+        self.dense(f32e(), &[0; RANK], &[])
+    }
+    fn no_port(&self) -> Arg {
+        self.ints(&[0, 0], &[])
+    }
+    fn no_inject(&self, rows: usize) -> Arg {
+        self.dense(f32e(), &[rows as u64, 0], &[])
     }
     fn resident(&self, format: Format) -> Element {
         format.element(self.layout())
@@ -519,6 +567,11 @@ fn dense_expand(ctx: &Ctx) -> Vec<Variant> {
                         f32s(1e-6),
                         // SiLU: the Qwen feed-forward.
                         i32s(0),
+                        ctx.absent::<1>(),
+                        ctx.absent::<1>(),
+                        ctx.absent::<1>(),
+                        ctx.absent::<1>(),
+                        ctx.no_port(),
                     ],
                 })
                 .collect();
@@ -554,6 +607,7 @@ fn dense_output(ctx: &Ctx) -> Vec<Variant> {
                             &[m as u64, HIDDEN as u64],
                             &activations(&mut rng, m, HIDDEN, 1.0),
                         ),
+                        ctx.no_inject(o),
                         ctx.dense(
                             a,
                             &[o as u64, FFN as u64],
@@ -561,6 +615,8 @@ fn dense_output(ctx: &Ctx) -> Vec<Variant> {
                         ),
                         Arg::Shared(down.clone()),
                         ctx.ints(&[o as u64], &out_rows(m, o)),
+                        ctx.absent::<1>(),
+                        ctx.absent::<1>(),
                     ],
                 })
                 .collect();
@@ -615,6 +671,17 @@ fn attention_project(ctx: &Ctx) -> Vec<Variant> {
                         Arg::Shared(gate.clone()),
                         f32s(1e-6),
                         i32s(0),
+                        ctx.absent::<1>(),
+                        ctx.absent::<1>(),
+                        ctx.absent::<1>(),
+                        ctx.absent::<1>(),
+                        ctx.absent::<1>(),
+                        ctx.absent::<1>(),
+                        ctx.absent::<1>(),
+                        ctx.absent::<1>(),
+                        ctx.absent::<1>(),
+                        ctx.absent::<1>(),
+                        ctx.no_port(),
                     ],
                 })
                 .collect();
@@ -665,12 +732,17 @@ fn attention_output(ctx: &Ctx) -> Vec<Variant> {
                             &[m as u64, HIDDEN as u64],
                             &activations(&mut rng, m, HIDDEN, 1.0),
                         ),
+                        ctx.no_inject(m),
                         ctx.dense(
                             a,
                             &[m as u64, q as u64, HEAD as u64],
                             &activations(&mut rng, m, q * HEAD, 0.5),
                         ),
                         Arg::Shared(weight.clone()),
+                        i32s(0),
+                        ctx.absent::<1>(),
+                        ctx.absent::<1>(),
+                        ctx.no_port(),
                     ],
                 })
                 .collect();
@@ -729,6 +801,11 @@ fn recurrent_project(ctx: &Ctx) -> Vec<Variant> {
                         Arg::Shared(alpha.clone()),
                         Arg::Shared(beta.clone()),
                         f32s(1e-6),
+                        ctx.absent::<1>(),
+                        ctx.absent::<1>(),
+                        ctx.absent::<1>(),
+                        ctx.absent::<1>(),
+                        ctx.ints(&[0, 0, 0], &[]),
                     ],
                 })
                 .collect();
@@ -768,12 +845,17 @@ fn recurrent_output(ctx: &Ctx) -> Vec<Variant> {
                             &[m as u64, HIDDEN as u64],
                             &activations(&mut rng, m, HIDDEN, 1.0),
                         ),
+                        ctx.no_inject(m),
                         ctx.dense(
                             a,
                             &[m as u64, VALUE_HEADS as u64, STATE as u64],
                             &activations(&mut rng, m, VALUE_HEADS * STATE, 1.0),
                         ),
                         Arg::Shared(weight.clone()),
+                        i32s(0),
+                        ctx.absent::<1>(),
+                        ctx.absent::<1>(),
+                        ctx.no_port(),
                     ],
                 })
                 .collect();
@@ -851,6 +933,27 @@ fn recurrent_case(
     }
     segments.extend([rows as i32, rows as i32]);
     let b = slots.len() as u64;
+    let region = |element, row_shape: &[usize], values: &[f32]| {
+        (
+            SlabRegion {
+                element,
+                row_shape: row_shape.iter().map(|&extent| extent as u64).collect(),
+            },
+            dense_bytes(element, values),
+        )
+    };
+    let banks = Rc::new(Banks {
+        count: banks as u64,
+        regions: vec![
+            region(a, &[CONVOLUTION - 1 + TAPE, channels], &window),
+            region(f32e(), &[VALUE_HEADS, STATE, STATE], &delta),
+            region(f32e(), &[TAPE, tape_row], &tape),
+        ],
+    });
+    let bank_region = |region| Arg::Region {
+        banks: banks.clone(),
+        region,
+    };
     let gguf = ctx.gguf();
     let convolution = gguf.f32s("blk.0.ssm_conv1d.weight");
     Case {
@@ -879,25 +982,14 @@ fn recurrent_case(
                 &[b],
                 &slots.iter().map(|s| s.following as i32).collect::<Vec<_>>(),
             ),
-            ctx.dense_mut(
-                a,
-                &[
-                    banks as u64,
-                    (CONVOLUTION - 1 + TAPE) as u64,
-                    channels as u64,
-                ],
-                &window,
-            ),
-            ctx.dense_mut(
-                f32e(),
-                &[banks as u64, VALUE_HEADS as u64, STATE as u64, STATE as u64],
-                &delta,
-            ),
-            ctx.dense_mut(f32e(), &[banks as u64, TAPE as u64, tape_row as u64], &tape),
+            bank_region(0),
+            bank_region(1),
+            bank_region(2),
             f32s(1e-6 * STATE as f32),
             f32s(1e-6),
             Arg::Scalar(Scalar::Bool(grouped)),
-            Arg::Scalar(Scalar::U32(banks as u32)),
+            i32s(0),
+            Arg::Scalar(Scalar::U32(SLAB_BANKS as u32)),
         ],
     }
 }
@@ -1047,6 +1139,8 @@ fn head_rows(ctx: &Ctx) -> Vec<Variant> {
                         f32s(1e-6),
                         // No softcap: the Qwen head.
                         f32s(0.0),
+                        ctx.absent::<1>(),
+                        ctx.no_port(),
                     ],
                 })
                 .collect();
@@ -1129,13 +1223,22 @@ fn readout_project_rows(ctx: &Ctx) -> Vec<Variant> {
                             &activations(&mut rng, o, HIDDEN, 1.0),
                         ),
                         Arg::Shared(weight.clone()),
+                        ctx.ints(&[o as u64, 0, VOCABULARY_SLICE as u64], &[]),
+                        ctx.absent::<1>(),
+                        f32s(0.0),
+                        ctx.no_port(),
+                        ctx.no_port(),
                     ],
                 })
                 .collect();
             Variant {
                 label: label.into(),
                 elements: vec![("OW", dense.unwrap_or_else(|| ctx.resident(wf))), ("A", a)],
-                statics: vec![("V", VOCABULARY_SLICE as u64), ("D", HIDDEN as u64)],
+                statics: vec![
+                    ("V", VOCABULARY_SLICE as u64),
+                    ("D", HIDDEN as u64),
+                    ("S", VOCABULARY_SLICE as u64),
+                ],
                 every_configuration: every,
                 cases,
             }
@@ -1199,7 +1302,7 @@ fn draft_rows(ctx: &Ctx) -> Vec<Variant> {
                 ("HN", norm_element),
                 ("CW", element(combine_format)),
             ],
-            statics: vec![],
+            statics: vec![("D", HIDDEN as u64)],
             every_configuration: true,
             cases,
         }
@@ -1262,6 +1365,7 @@ const ROUTED_CHOICES: usize = 8;
 const ROUTED_FFN: usize = 512;
 const ROUTED_SHARED: usize = 512;
 const ROUTED_TILE: usize = 32;
+const MAP_WORDS: u64 = 6;
 
 /// Distinct experts per row, skewed so some experts fill several tiles.
 fn routes(rows: usize, experts: usize, seed: u64) -> Vec<i32> {
@@ -1368,6 +1472,7 @@ fn routed_route(ctx: &Ctx) -> Vec<Variant> {
                         ),
                         f32s(1e-6),
                         i32s(normalize),
+                        ctx.absent::<1>(),
                     ],
                 }
             })
@@ -1449,6 +1554,12 @@ fn routed_expand(ctx: &Ctx) -> Vec<Variant> {
                         Arg::Shared(weights.tensors[1].clone()),
                         Arg::Shared(weights.tensors[3].clone()),
                         Arg::Shared(weights.tensors[4].clone()),
+                        ctx.absent::<2>(),
+                        ctx.absent::<2>(),
+                        ctx.absent::<1>(),
+                        ctx.absent::<1>(),
+                        ctx.no_port(),
+                        ctx.no_port(),
                     ],
                 })
                 .collect();
@@ -1493,8 +1604,7 @@ fn routed_output(ctx: &Ctx) -> Vec<Variant> {
                                 &[m as u64, ROUTED_HIDDEN as u64],
                                 &activations(&mut rng, m, ROUTED_HIDDEN, 1.0),
                             ),
-                            // No inject: the single residual stream (`IN` 0).
-                            ctx.dense(f32e(), &[m as u64, 0], &[]),
+                            ctx.no_inject(m),
                             ctx.dense(
                                 a,
                                 &[m as u64, k as u64, ROUTED_FFN as u64],
@@ -1521,6 +1631,12 @@ fn routed_output(ctx: &Ctx) -> Vec<Variant> {
                             // No host tier (`TR` 0): a view of none of the down records.
                             Arg::Shared(ctx.tensor(weights.elements[2], &[0, ROUTED_HIDDEN as u64, ROUTED_FFN as u64], &[])),
                             Arg::Shared(weights.tensors[5].clone()),
+                            ctx.absent::<2>(),
+                            ctx.absent::<1>(),
+                            f32s(0.0),
+                            ctx.absent::<1>(),
+                            ctx.no_port(),
+                            ctx.no_port(),
                         ],
                     }
                 })
@@ -1528,7 +1644,7 @@ fn routed_output(ctx: &Ctx) -> Vec<Variant> {
             let el = weights.elements;
             Variant {
                 label: label.into(),
-                elements: vec![("EDW", el[2]), ("SDW", el[5]), ("A", a)],
+                elements: vec![("EDW", el[2]), ("SDW", el[5]), ("NW", f32e()), ("A", a)],
                 statics: vec![
                     ("H", ROUTED_HIDDEN as u64),
                     ("K", ROUTED_CHOICES as u64),
@@ -1632,14 +1748,23 @@ fn routed_experts(ctx: &Ctx) -> Vec<Variant> {
                             Arg::Shared(weights.tensors[0].clone()),
                             Arg::Shared(weights.tensors[1].clone()),
                             Arg::Shared(weights.tensors[2].clone()),
-                            // No slot map: the stacks also bind as the
-                            // records, never read.
+                            // No slot map and no step: the stacks also bind
+                            // as the records, never read.
+                            ctx.ints(&[0, MAP_WORDS], &[]),
                             ctx.ints(&[0], &[]),
                             Arg::Shared(weights.tensors[0].clone()),
                             Arg::Shared(weights.tensors[1].clone()),
                             Arg::Shared(weights.tensors[2].clone()),
                             // SiLU: the Qwen experts.
                             i32s(0),
+                            ctx.absent::<2>(),
+                            ctx.absent::<2>(),
+                            ctx.absent::<2>(),
+                            ctx.no_port(),
+                            ctx.ints(&[0, 1], &[]),
+                            ctx.no_port(),
+                            Arg::Scalar(Scalar::U64(0)),
+                            Arg::Scalar(Scalar::U32(0)),
                         ],
                     }
                 })
@@ -1648,7 +1773,12 @@ fn routed_experts(ctx: &Ctx) -> Vec<Variant> {
             Variant {
                 label: label.into(),
                 elements: vec![("EGW", el[0]), ("EUW", el[1]), ("EDW", el[2]), ("A", a)],
-                statics: vec![("H", ROUTED_HIDDEN as u64), ("F", ROUTED_FFN as u64)],
+                statics: vec![
+                    ("H", ROUTED_HIDDEN as u64),
+                    ("F", ROUTED_FFN as u64),
+                    ("T", ROUTED_TILE as u64),
+                    ("CD", 1),
+                ],
                 every_configuration: every,
                 cases,
             }
@@ -1678,6 +1808,7 @@ fn routed_combine(ctx: &Ctx) -> Vec<Variant> {
                                 &[m as u64, ROUTED_HIDDEN as u64],
                                 &activations(&mut rng, m, ROUTED_HIDDEN, 1.0),
                             ),
+                            ctx.no_inject(m),
                             ctx.dense(
                                 a,
                                 &[b as u64, ROUTED_TILE as u64, ROUTED_HIDDEN as u64],
@@ -1698,6 +1829,11 @@ fn routed_combine(ctx: &Ctx) -> Vec<Variant> {
                             Arg::Shared(weights.tensors[3].clone()),
                             Arg::Shared(weights.tensors[4].clone()),
                             Arg::Shared(weights.tensors[5].clone()),
+                            ctx.absent::<1>(),
+                            ctx.absent::<1>(),
+                            ctx.absent::<1>(),
+                            ctx.no_port(),
+                            ctx.no_port(),
                         ],
                     }
                 })
@@ -2025,10 +2161,14 @@ fn vision_stem(ctx: &Ctx) -> Vec<Variant> {
                             &uniform(&mut rng, h * l, -0.5, 0.5),
                         ),
                         ctx.ints(
-                            &[m as u64, 4],
+                            &[1, m as u64, 4],
                             &(0..m * 4).map(|i| (i * 5 % l) as i32).collect::<Vec<_>>(),
                         ),
-                        ctx.dense(f32e(), &[m as u64, 4], &uniform(&mut rng, m * 4, 0.0, 0.5)),
+                        ctx.dense(
+                            f32e(),
+                            &[1, m as u64, 4],
+                            &uniform(&mut rng, m * 4, 0.0, 0.5),
+                        ),
                     ],
                 })
                 .collect();
@@ -2040,7 +2180,9 @@ fn vision_stem(ctx: &Ctx) -> Vec<Variant> {
                     ("S", 1),
                     ("P", p as u64),
                     ("H", h as u64),
+                    ("L", l as u64),
                     ("NB", 1),
+                    ("NT", 1),
                 ],
                 every_configuration: true,
                 cases,
@@ -2209,7 +2351,8 @@ fn vision_attention(ctx: &Ctx) -> Vec<Variant> {
                 label: label.into(),
                 elements: vec![("A", a)],
                 statics: vec![
-                    ("H", heads as u64),
+                    ("KV", heads as u64),
+                    ("G", 1),
                     ("P", p as u64),
                     ("NQ", 0),
                     ("NV", 0),
@@ -2482,21 +2625,23 @@ fn parameters(native: &NativeImplementation) -> Vec<Parameter> {
 /// configurations. Inadmissible configurations (`where`) are dropped.
 fn configurations(
     native: &NativeImplementation,
+    device: &Device,
     statics: &[(&str, u64)],
     seed: &str,
 ) -> Vec<Vec<(String, u64)>> {
     let params = &parameters(native);
     let total = params.iter().map(|p| p.values.len()).product::<usize>();
-    // The declaration's default at the statics, the one device-free
-    // default, each parameter's value in `parameters`' order.
+    let offered = native.at_device(device.properties());
+    // The default the opened device offers at the statics, each parameter's
+    // value in `parameters`' order.
     let at = statics
         .iter()
         .fold(NativeSpecialization::new(), |at, (name, value)| at.with_static(*name, *value));
-    let defaults = native
-        .default_specialization_without_device(&at)
-        .expect("a golden declaration's defaults read no device property")
-        .expect("the case's statics admit a default");
-    let defaults = &defaults;
+    let defaults = &match offered.default_specialization(&at) {
+        Ok(defaults) => defaults,
+        Err(NativeSpecializationError::Inadmissible) => return Vec::new(),
+        Err(error) => panic!("{seed}: no default at {statics:?}: {error:?}"),
+    };
     let valued = |value: Option<u64>| value.expect("a default values every parameter");
     let default = native
         .params
@@ -2572,10 +2717,7 @@ fn configurations(
                 .collect::<Vec<_>>()
         })
         .filter(
-            |config| match native
-                .at_device(&seismic::device::BackendFloor(native.backend))
-                .validate(&specialization(statics, config))
-            {
+            |config| match offered.validate(&specialization(statics, config)) {
                 Ok(_) => true,
                 Err(error) => {
                     if std::env::var_os("GOLDEN_VERBOSE").is_some() {
@@ -2644,7 +2786,11 @@ fn run(
     ctx: &Ctx,
     kernel: &seismic::dynamic::Kernel,
     case: &Case,
-) -> Result<Vec<(String, String)>, String> {
+) -> Result<Vec<(String, String)>, Error> {
+    let slabs = case.args.iter().find_map(|arg| match arg {
+        Arg::Region { banks, .. } => Some(ctx.slabs(banks)),
+        _ => None,
+    });
     let args = case
         .args
         .iter()
@@ -2655,10 +2801,16 @@ fn run(
                 shape,
                 bytes,
             } => Value::Tensor(ctx.tensor(*element, shape, bytes)),
+            Arg::Region { region, .. } => {
+                let slabs = slabs.as_ref().expect("a region's store");
+                Value::Tensor(slabs.logical_region(*region).unwrap().into())
+            }
             Arg::Scalar(scalar) => Value::Scalar(scalar.clone()),
         })
         .collect::<Vec<_>>();
-    let result = kernel.call(&args).map_err(|e| format!("ERR {}", e.kind))?;
+    let parameters = kernel.function().parameters().len();
+    assert_eq!(args.len(), parameters, "{}: arguments", case.label);
+    let result = kernel.call(&args)?;
     let mut out = Vec::new();
     outputs(kernel.function(), &args, result, &mut out);
     Ok(out
@@ -2733,20 +2885,47 @@ fn run_entry(
         // A variant names the statics of either backend's declaration. The
         // golden entries run over the single residual stream: those of the
         // streams' join (`SN` 1, `IN` 0) and input form (`PT` 1, `NM` the
-        // row width, `D` or `H`) that the declaration names.
+        // row width, `D` or `H`) that the declaration names. A static named
+        // by neither is the dimension of an operand the cases leave absent.
         let width = variant
             .statics
             .iter()
             .find(|(name, _)| *name == "D" || *name == "H")
             .map_or(0, |(_, value)| *value);
-        let statics = variant
+        let named = variant
             .statics
             .iter()
             .copied()
             .chain([("SN", 1), ("IN", 0), ("PT", 1), ("NM", width)])
-            .filter(|(name, _)| native.statics.iter().any(|s| s == name))
             .collect::<Vec<_>>();
-        let mut configs = configurations(native, &statics, spec.id);
+        let statics = native
+            .statics
+            .iter()
+            .map(|name| {
+                let value = named
+                    .iter()
+                    .find(|(known, _)| known == name)
+                    .map_or(0, |(_, value)| *value);
+                (name.as_str(), value)
+            })
+            .collect::<Vec<_>>();
+        let elements = variant
+            .elements
+            .iter()
+            .map(|(n, e)| (n.to_string(), *e))
+            .collect::<BTreeMap<_, _>>();
+        let bindings = elements
+            .iter()
+            .fold(ElementBindings::new(), |bindings, (name, element)| {
+                bindings.bind(name, element.id())
+            });
+        let formed = native
+            .at_elements(&bindings)
+            .expect("the variant's elements form the implementation");
+        let mut configs = configurations(&formed, &ctx.device, &statics, spec.id);
+        if configs.is_empty() {
+            println!("{}|{}: {:?} admits no configuration", spec.id, variant.label, ctx.backend);
+        }
         if !variant.every_configuration {
             configs.truncate(3);
         }
@@ -2757,11 +2936,6 @@ fn run_entry(
                 .take(range.end - range.start)
                 .collect();
         }
-        let elements = variant
-            .elements
-            .iter()
-            .map(|(n, e)| (n.to_string(), *e))
-            .collect::<BTreeMap<_, _>>();
         for config in &configs {
             let config_label = config
                 .iter()
@@ -2817,9 +2991,9 @@ fn run_entry(
                     }
                     Err(error) => {
                         if std::env::var_os("GOLDEN_VERBOSE").is_some() {
-                            println!("{}: {key}: {error}", spec.id);
+                            println!("{}: {key}: {}", spec.id, error.message);
                         }
-                        lines.insert(format!("{key}|call"), error);
+                        lines.insert(format!("{key}|call"), format!("ERR {}", error.kind));
                     }
                 }
             }
