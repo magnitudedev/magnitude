@@ -1674,3 +1674,146 @@ fn v1_swapless_container_credits_active_file_and_reserves_swapless_floor() {
     );
     assert_eq!(from_ancestor.reclaimable_bytes, expected_clean);
 }
+
+/// Regression for issue #893 (Linux 7.x `/proc/meminfo` `GPUReclaim:`):
+/// When `ttm.page_pool_size` is large on a Linux 7.x AMD APU, freed GPU/GTT
+/// pages stay parked in the kernel's shrinkable TTM page pool (`GPUReclaim`),
+/// which the kernel does not include in `MemAvailable` or `KReclaimable`.
+///
+/// Verifies:
+/// 1. Exact #893 Linux 7.3.6 `/proc/meminfo` (`62.1 GiB` RAM, `30.2 GiB` free,
+///    `0.4 GiB` `GPUActive`, `22.45 GiB` `GPUReclaim`): `GPUReclaim` counts as
+///    `clean_cache` outside CMA so `others` stays ~4–6 GiB instead of ~32.8 GiB.
+/// 2. Runaway/buggy `GPUReclaim` is bounded by `total - accounted_elsewhere - GPUActive`,
+///    never overlapping active GPU allocations or pushing `supply > total`.
+/// 3. Container-virtualized `/proc/meminfo` (`fuse.lxcfs`) excludes host-wide
+///    `GPUReclaim`, while per-node NUMA `allowed_nodes` credits node-local `GPUReclaim`.
+#[test]
+fn linux_7x_gpu_reclaim_counts_as_clean_cache_and_stays_disjoint_from_gpu_active_and_lxcfs() {
+    // Case 1: Exact #893 snapshot on Linux 7.3.6 (Ryzen 7 5825U, 64 GB RAM).
+    let machine = Machine::new("linux-7x-gpu-reclaim-893");
+    machine.file(
+        "/proc/meminfo",
+        "MemTotal:       65163628 kB\n\
+         MemFree:        31631816 kB\n\
+         MemAvailable:   33225688 kB\n\
+         Active(file):     800000 kB\n\
+         Inactive(file):   900000 kB\n\
+         Active(anon):    4000000 kB\n\
+         Inactive(anon):   639152 kB\n\
+         Dirty:              1024 kB\n\
+         Writeback:             0 kB\n\
+         SReclaimable:     350000 kB\n\
+         SUnreclaim:       450000 kB\n\
+         KReclaimable:     400000 kB\n\
+         GPUActive:        456664 kB\n\
+         GPUReclaim:     23538036 kB\n\
+         SwapTotal:       8388604 kB\n\
+         SwapFree:        8388604 kB\n",
+    );
+    let s = sample(&*machine);
+    let file_clean = (800_000u64 + 900_000 - 1_024) * 1024;
+    let misc = (400_000u64 - 350_000) * 1024;
+    let gpu_reclaim = 23_538_036u64 * 1024;
+    assert_eq!(
+        s.supply.clean_cache,
+        file_clean + misc + gpu_reclaim,
+        "GPUReclaim must be credited alongside file_clean and KReclaimable - SReclaimable"
+    );
+    let total = 65_163_628u64 * 1024;
+    let immediate = u64::try_from(s.supply.free_beyond_target.max(0)).unwrap() + s.supply.clean_cache;
+    let used = total.saturating_sub(immediate);
+    assert!(
+        used < 10 * GB,
+        "with 22.45 GiB GPUReclaim credited, non-reclaimable used ({used}) must stay under 10 GiB (not ~32.8 GB)"
+    );
+    assert!(s.supply.total() <= s.total);
+
+    // Case 2: Buggy/runaway `GPUReclaim` (e.g. drm_need_swiotlb accounting drift)
+    // must be bounded by `total - (free + LRU + slab + kernel_misc + GPUActive)`
+    // so active GPU allocations (`GPUActive = 20 GiB`) are never overlapped.
+    let buggy = Machine::new("linux-7x-gpu-reclaim-runaway");
+    buggy.file(
+        "/proc/meminfo",
+        "MemTotal:       65163628 kB\n\
+         MemFree:        25000000 kB\n\
+         Active(file):     500000 kB\n\
+         Inactive(file):   500000 kB\n\
+         Active(anon):    4000000 kB\n\
+         Inactive(anon):        0 kB\n\
+         Dirty:                 0 kB\n\
+         Writeback:             0 kB\n\
+         SReclaimable:     500000 kB\n\
+         SUnreclaim:       500000 kB\n\
+         KReclaimable:     500000 kB\n\
+         GPUActive:      20971520 kB\n\
+         GPUReclaim:     40000000 kB\n",
+    );
+    let s_buggy = sample(&*buggy);
+    let max_unaccounted = (65_163_628u64
+        - (25_000_000 + 500_000 + 500_000 + 4_000_000 + 500_000 + 500_000 + 20_971_520))
+        * 1024;
+    let file_buggy = 1_000_000u64 * 1024;
+    assert_eq!(
+        s_buggy.supply.clean_cache,
+        file_buggy + max_unaccounted,
+        "runaway GPUReclaim must be capped at unaccounted RAM excluding GPUActive"
+    );
+    assert!(s_buggy.supply.total() <= s_buggy.total);
+
+    // Case 3: Virtualized `/proc/meminfo` (`fuse.lxcfs`) excludes host-wide `GPUReclaim`.
+    let lxc = Machine::new("linux-7x-gpu-reclaim-lxcfs");
+    lxc.file(
+        "/proc/self/mountinfo",
+        "88 21 0:42 /proc/meminfo /proc/meminfo rw,nosuid,nodev,relatime - fuse.lxcfs lxcfs rw\n",
+    );
+    lxc.file(
+        "/proc/meminfo",
+        "MemTotal:       33554432 kB\n\
+         MemFree:        20000000 kB\n\
+         Active(file):     500000 kB\n\
+         Inactive(file):   500000 kB\n\
+         Dirty:                 0 kB\n\
+         Writeback:             0 kB\n\
+         GPUReclaim:     23538036 kB\n",
+    );
+    let s_lxc = sample(&*lxc);
+    assert_eq!(
+        s_lxc.supply.clean_cache,
+        1_000_000u64 * 1024,
+        "fuse.lxcfs container must exclude host-wide GPUReclaim"
+    );
+    assert!(s_lxc.supply.total() <= s_lxc.total);
+
+    // Case 4: NUMA `allowed_nodes` credits per-node `GPUReclaim` bounded by node `GPUActive`.
+    let numa = Machine::new("linux-7x-gpu-reclaim-numa");
+    numa.file("/proc/self/status", "Mems_allowed_list:\t0\n");
+    numa.file("/sys/devices/system/node/has_memory", "0-1\n");
+    numa.file(
+        "/proc/zoneinfo",
+        "Node 0, zone   Normal\n        low      1000\n        high     1500\n",
+    );
+    numa.file(
+        "/sys/devices/system/node/node0/meminfo",
+        "Node 0 MemTotal:       33554432 kB\n\
+         Node 0 MemFree:        10000000 kB\n\
+         Node 0 Active(file):     500000 kB\n\
+         Node 0 Inactive(file):   500000 kB\n\
+         Node 0 Active(anon):    2000000 kB\n\
+         Node 0 Inactive(anon):        0 kB\n\
+         Node 0 Dirty:                 0 kB\n\
+         Node 0 Writeback:             0 kB\n\
+         Node 0 SReclaimable:     200000 kB\n\
+         Node 0 SUnreclaim:       200000 kB\n\
+         Node 0 KReclaimable:     200000 kB\n\
+         Node 0 GPUActive:       1000000 kB\n\
+         Node 0 GPUReclaim:     15000000 kB\n",
+    );
+    let node_limits = limits(&*numa);
+    assert_eq!(node_limits.len(), 1);
+    assert_eq!(
+        node_limits[0].reclaimable_bytes,
+        (1_000_000u64 + 15_000_000) * 1024,
+        "NUMA allowed_nodes must credit per-node GPUReclaim"
+    );
+}

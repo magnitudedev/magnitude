@@ -470,14 +470,21 @@ fn allowed_nodes(sys: &impl Sys, status: &str) -> Option<Limit> {
             .filter_map(|line| line.splitn(3, ' ').nth(2))
             .collect::<Vec<_>>()
             .join("\n");
-        total += kib_field(&meminfo, "MemTotal:")?;
-        free += kib_field(&meminfo, "MemFree:")?;
+        let node_total = kib_field(&meminfo, "MemTotal:")?;
+        let node_free = kib_field(&meminfo, "MemFree:")?;
+        total += node_total;
+        free += node_free;
         cache += clean_cache(
             ["Active(file):", "Inactive(file):", "Dirty:", "Writeback:"]
                 .map(|name| kib_field(&meminfo, name)),
         );
-        misc_reclaimable = misc_reclaimable
-            .saturating_add(super::memory::kernel_misc_reclaimable(Some(&meminfo)));
+        misc_reclaimable = misc_reclaimable.saturating_add(
+            super::memory::bounded_kernel_misc_reclaimable(
+                node_total,
+                node_free.min(node_total),
+                Some(&meminfo),
+            ),
+        );
     }
     let (zone_floor, _, cma_total, cma_free) = super::memory::nodes_info(sys, &nodes, total);
     let cma_total = cma_total.max(cma_free);

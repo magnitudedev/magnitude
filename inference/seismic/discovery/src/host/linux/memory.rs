@@ -105,21 +105,7 @@ pub(crate) fn sample_with_limits(sys: &impl Sys, limit: &StoreMemoryLimit) -> Ho
     let misc_reclaimable = if virtualized_meminfo {
         0
     } else {
-        // `NR_KERNEL_MISC_RECLAIMABLE` (`KReclaimable - SReclaimable`) occupies
-        // non-LRU, non-slab kernel pages disjoint from free, LRU, and slab
-        // buckets inside `MemTotal`. Bounding by `total - accounted_elsewhere`
-        // preserves bare-metal pools (NVIDIA `EnableSystemMemoryPools`, DRM/TTM,
-        // ZFS ARC) while rejecting host-wide `KReclaimable` leaked into a
-        // container `/proc/meminfo` even when `/proc/self/mountinfo` is absent.
-        let accounted_elsewhere = raw_free
-            .saturating_add(field("Active(file):").unwrap_or(0))
-            .saturating_add(field("Inactive(file):").unwrap_or(0))
-            .saturating_add(field("Active(anon):").unwrap_or(0))
-            .saturating_add(field("Inactive(anon):").unwrap_or(0))
-            .saturating_add(field("Unevictable:").unwrap_or(0))
-            .saturating_add(field("SReclaimable:").unwrap_or(0))
-            .saturating_add(field("SUnreclaim:").unwrap_or(0));
-        kernel_misc_reclaimable(meminfo.as_deref()).min(total.saturating_sub(accounted_elsewhere))
+        bounded_kernel_misc_reclaimable(total, raw_free, meminfo.as_deref())
     };
     // Reclaimable cache occupies non-free pages within `total`: capping at
     // `total - raw_free` guarantees `supply.total() <= total` by construction
@@ -692,19 +678,50 @@ fn is_meminfo_virtualized(mountinfo: Option<&str>) -> bool {
     })
 }
 
-/// Shrinker-reclaimable non-slab kernel pools (`NR_KERNEL_MISC_RECLAIMABLE`),
-/// in bytes: `KReclaimable − SReclaimable` from `/proc/meminfo` (Linux 4.20+).
+/// Shrinker-reclaimable non-slab kernel pools from `/proc/meminfo` (or per-node
+/// `/sys/devices/system/node/nodeN/meminfo`), bounded against disjoint buckets
+/// inside `total` so container-leaked or buggy counters never overlap active
+/// allocations or push `supply > total`:
 ///
-/// Linux accounts shrinker-backed driver and filesystem page pools here —
-/// notably NVIDIA's `EnableSystemMemoryPools` (Vulkan/CUDA pinned host page
-/// pool after model unload), DRM/TTM pools, and ZFS ARC — and counts them in
-/// `MemAvailable`. Unlike movable file page cache, these are non-CMA kernel
-/// allocations (`GFP_KERNEL` / `alloc_pages`), so `cma_used` is excluded only
-/// from file cache before adding them.
-pub(super) fn kernel_misc_reclaimable(meminfo: Option<&str>) -> u64 {
-    meminfo_field(meminfo, "KReclaimable:")
-        .unwrap_or(0)
-        .saturating_sub(meminfo_field(meminfo, "SReclaimable:").unwrap_or(0))
+/// 1. `NR_KERNEL_MISC_RECLAIMABLE` (`KReclaimable − SReclaimable`, Linux 4.20+):
+///    shrinker-backed driver and filesystem page pools (NVIDIA
+///    `EnableSystemMemoryPools`, older DRM/TTM pools, ZFS ARC). Bounded by
+///    `total − (raw_free + LRU + slab)`.
+/// 2. `NR_GPU_RECLAIM` (`GPUReclaim:`, Linux 7.x+): TTM shrinkable GPU page
+///    pool holding freed GTT pages for fast reuse (disjoint from `MemFree`,
+///    LRU, slab, `KReclaimable`, and `GPUActive`, and excluded from kernel
+///    `MemAvailable`; Issue #893). Bounded further by `GPUActive:` so active
+///    GPU allocations are never overlapped even on kernels with DMA pool
+///    accounting bugs.
+///
+/// Unlike movable file page cache, these are non-CMA kernel allocations
+/// (`GFP_KERNEL` / `alloc_pages`), so `cma_used` is excluded only from file
+/// cache before adding them.
+pub(super) fn bounded_kernel_misc_reclaimable(
+    total: u64,
+    raw_free: u64,
+    meminfo: Option<&str>,
+) -> u64 {
+    let field = |name: &str| meminfo_field(meminfo, name).unwrap_or(0);
+    let non_gpu_accounted = raw_free
+        .saturating_add(field("Active(file):"))
+        .saturating_add(field("Inactive(file):"))
+        .saturating_add(field("Active(anon):"))
+        .saturating_add(field("Inactive(anon):"))
+        .saturating_add(field("Unevictable:"))
+        .saturating_add(field("SReclaimable:"))
+        .saturating_add(field("SUnreclaim:"));
+    let kernel_misc = field("KReclaimable:")
+        .saturating_sub(field("SReclaimable:"))
+        .min(total.saturating_sub(non_gpu_accounted));
+    let gpu_reclaim = field("GPUReclaim:").min(
+        total.saturating_sub(
+            non_gpu_accounted
+                .saturating_add(kernel_misc)
+                .saturating_add(field("GPUActive:")),
+        ),
+    );
+    kernel_misc.saturating_add(gpu_reclaim)
 }
 
 /// The field `name` of a `/proc/meminfo` text, none where the text or the
