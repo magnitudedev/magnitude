@@ -8194,3 +8194,145 @@ async fn hub_enrichment_failure_does_not_contaminate_local_fit_state() {
     })
     .await;
 }
+
+/// Regression test for the CPU-only load hang where background enrichment
+/// (`AssessmentPriority::BackgroundCatalog`) acquired `self.gates.lock(evidence)` before
+/// awaiting `self.host.share(priority)` (`DeviceLock::share_for_background_host`), while an
+/// interactive load (`EngineResidency::load` -> `refresh_auto_target_if_measured` ->
+/// `settle_model_enrichment` -> `enrich_model_in(..., Interactive)`) held residency's
+/// `DeviceShare` and awaited the same `self.gates.lock(evidence)` — causing an AB-BA deadlock
+/// until the request timed out.
+#[tokio::test(flavor = "multi_thread")]
+async fn background_host_assessment_blocked_by_residency_never_deadlocks_interactive_enrichment() {
+    Box::pin(async {
+        use magnitude_service_contracts::models::{ModelRoot, ModelRootKind};
+
+        let directory = tempfile::tempdir().expect("tempdir");
+        let hf_cache = directory.path().join("hf-cache");
+        let repo_root = hf_cache.join("models--community--Llama-Finetune-GGUF");
+        let blob_path = repo_root.join("blobs").join("b".repeat(64));
+        write_complete(&blob_path, &llama(7, Encoding::Q8_0));
+        let snapshot_dir = repo_root.join("snapshots").join(commit('d'));
+        std::fs::create_dir_all(&snapshot_dir).expect("snapshot dir");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&blob_path, snapshot_dir.join("llama-Q8_0.gguf"))
+            .expect("symlink");
+        #[cfg(not(unix))]
+        write_complete(&snapshot_dir.join("llama-Q8_0.gguf"), &llama(7, Encoding::Q8_0));
+
+        let mut config = InventoryConfig::with_roots(
+            directory.path().join("models"),
+            directory.path().join("cache"),
+        )
+        .expect("inventory config");
+        config.local_models = LocalModelsConfiguration {
+            roots: vec![ModelRoot {
+                kind: ModelRootKind::HuggingFaceCache,
+                path: hf_cache,
+                enabled: true,
+            }],
+            ..LocalModelsConfiguration::default()
+        };
+        config.architectures = super::engine_architectures();
+        let models = Arc::new(
+            ManagedModelStore::open(
+                config,
+                Arc::new(|_| Ok::<u64, std::convert::Infallible>(u64::MAX)),
+            )
+            .await
+            .expect("open store"),
+        );
+        models.ensure_model_inventory().await.expect("scan");
+        let catalog = RecommendableModelCatalog {
+            models: Vec::new(),
+            diagnostics: Vec::new(),
+        };
+        let lineage = CatalogLineage::new(Arc::clone(&models), catalog.clone());
+        let resolver = ModelDomainResolver::new(Arc::clone(&models), catalog.clone());
+        let downloads = Arc::new(
+            magnitude_service_models::ManagedModelDownloads::open(Arc::clone(&models))
+                .await
+                .expect("downloads"),
+        );
+        let services = magnitude_service_models::managed_model_services(
+            resolver.clone(),
+            downloads,
+            Arc::new(NoModelEffects),
+            Arc::new(NoModelEffects),
+        )
+        .expect("services");
+        let release = Arc::new(ReleaseCatalog::without_material(catalog).expect("release"));
+        let env = cpu_environment();
+        let assessor = Arc::new(ModelAssessor::new(
+            Arc::clone(&models),
+            resolver.clone(),
+            release,
+            Arc::clone(&env),
+        ));
+        let device = crate::device_lock::DeviceLock::default();
+        let candidates = Arc::new(ManagedModelCandidates::new(
+            Arc::clone(&assessor),
+            lineage,
+            super::engine_architectures(),
+            services.local.clone(),
+            crate::assessment::HostDevice::new(&device, true),
+        ));
+        let _ = candidates.resolver.set(resolver.clone());
+        let model_id = services.local.list_local().await.expect("list").models[0]
+            .model_id
+            .clone();
+
+        // Simulate `EngineResidency::load` holding a residency `DeviceShare` (non-idle)
+        // right after `preview()` (`the load's experts are placed`) and before
+        // `refresh_auto_target_if_measured()`.
+        let residency_share = device.try_share().expect("residency share");
+
+        // Concurrent background enrichment for the same model must yield to the loading
+        // residency share without holding `self.gates.lock(evidence)`.
+        let bg_candidates = Arc::clone(&candidates);
+        let bg_env = Arc::clone(&env);
+        let bg_model_id = model_id.clone();
+        let bg_task = tokio::spawn(async move {
+            bg_candidates
+                .enrich_model_in(
+                    &bg_env,
+                    &bg_model_id,
+                    super::Reach::Local,
+                    crate::assessment::assessor::AssessmentPriority::BackgroundCatalog,
+                )
+                .await
+        });
+
+        // Give the background task time to reach `HostDevice::share(BackgroundCatalog)`.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(
+            !bg_task.is_finished(),
+            "background host enrichment must wait while residency holds an active loading share"
+        );
+
+        // Interactive enrichment called from `EngineResidency::load` while holding
+        // `residency_share` must complete promptly rather than deadlocking on `self.gates`.
+        let interactive = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            candidates.enrich_model_in(
+                &env,
+                &model_id,
+                super::Reach::Local,
+                crate::assessment::assessor::AssessmentPriority::Interactive,
+            ),
+        )
+        .await
+        .expect("interactive enrichment deadlocked against background host share")
+        .expect("interactive enrichment succeeded");
+        let _ = interactive;
+
+        // Releasing residency unblocks the waiting background task, which hits the cache.
+        drop(residency_share);
+        tokio::time::timeout(std::time::Duration::from_secs(5), bg_task)
+            .await
+            .expect("background enrichment did not resume after residency released")
+            .expect("background task join")
+            .expect("background enrichment succeeded");
+    })
+    .await;
+}

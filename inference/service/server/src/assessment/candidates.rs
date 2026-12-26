@@ -2043,6 +2043,24 @@ impl ManagedModelCandidates {
             if let Some(cached) = self.read_cached_assessment(&evidence).await {
                 return Ok(cached);
             }
+            // Acquire the host CPU share before the per-evidence gate (matching
+            // `ManagedModelAssessments::run_attempt` -> `ModelAssessor::work_gates`).
+            // Non-interactive callers yield to active residency loads/serving inside
+            // `DeviceLock::share_for_background_host`; holding `self.gates` across that
+            // wait deadlocks an interactive load (`EngineResidency::load` ->
+            // `refresh_auto_target_if_measured` -> `settle_model_enrichment`) that holds
+            // residency's `DeviceShare` and awaits the same evidence gate.
+            let _share = self.host.share(priority).await;
+            if is_cancelled() {
+                return Err(InventoryError::ModelOperation {
+                    code: "assessment_cancelled".to_owned(),
+                    message: "model assessment cancelled".to_owned(),
+                    retryable: true,
+                });
+            }
+            if let Some(cached) = self.read_cached_assessment(&evidence).await {
+                return Ok(cached);
+            }
             let _admitted = self.gates.lock(evidence.clone()).await;
             if is_cancelled() {
                 return Err(InventoryError::ModelOperation {
@@ -2054,7 +2072,6 @@ impl ManagedModelCandidates {
             if let Some(cached) = self.read_cached_assessment(&evidence).await {
                 return Ok(cached);
             }
-            let _share = self.host.share(priority).await;
             let (prepared, fallback_context) = self
                 .prepare_material_cancellable(
                     environment,
