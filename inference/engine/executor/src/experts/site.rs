@@ -15,7 +15,8 @@
 //!   last taken, parses it into a [`Work`] and issues it into the slot's
 //!   [`Cell`], announced by one word the other workers poll: its entries
 //!   grouped by expert (tier record and expert), each an [`Expert`] with
-//!   every row that names it. A request of no entries has no stage work: it
+//!   every row that names it, in tier record order: a row's experts are
+//!   summed in that order whatever the other rows name. A request of no entries has no stage work: it
 //!   is answered at once, every row zero, so the handshake it measures
 //!   ([`measure`]) is the notice and the answer alone. A request's work is
 //!   four stages, each of units cut into the pool's shares, which any
@@ -342,6 +343,10 @@ impl SiteShape {
     pub(crate) fn slot(&self, step: u64) -> usize {
         (step % self.table.slots()) as usize
     }
+
+    fn expand_unit(&self) -> usize {
+        if self.input_basis.is_some() { quant::Q8_BLOCK } else { quant::Q8_GROUP }
+    }
 }
 
 /// A gated expansion's product of its scaled F32 gate and up sums under
@@ -647,6 +652,7 @@ impl SiteLayer {
             }
         }
         drop(tensors);
+        work.experts.sort_unstable_by_key(|expert| (expert.record, expert.expert));
         let mut named = 0;
         for expert in &mut work.experts {
             expert.at = named;
@@ -1157,7 +1163,9 @@ struct Work {
     /// Tiled quantized products for experts with `Expert::down_tiles_at.is_some()`.
     q_tiles: Vec<UnsafeCell<Q8Tile>>,
     /// Whether `expand` assigns whole `Q8_GROUP`s across `(expert, group)`
-    /// without K-splitting, activating and quantizing inline and skipping `JOIN`.
+    /// without K-splitting, activating and quantizing inline and skipping `JOIN`:
+    /// fixed by the layer's shape and the pool alone, so a row's sums never
+    /// depend on the experts the other rows name.
     no_k_split: bool,
     /// Reusable per-worker scratch buffers for the `expand`, `project`, and
     /// `norm_combine` stages (each worker index is claimed by at most one
@@ -1252,7 +1260,7 @@ impl Work {
             partials: Vec::new(),
             quantized: Vec::new(),
             q_tiles: Vec::new(),
-            no_k_split: false,
+            no_k_split: shape.choices * shape.features.div_ceil(shape.expand_unit()) >= 2 * workers,
             scratch: (0..workers).map(|_| UnsafeCell::default()).collect(),
             output_norm,
             down_out: Vec::new(),
@@ -1269,9 +1277,6 @@ impl Work {
         let shape = self.shape;
         let hidden_blocks = quant::blocks(shape.hidden);
         let feat_blocks = quant::blocks(shape.features);
-        let unit_width = if shape.input_basis.is_some() { quant::Q8_BLOCK } else { quant::Q8_GROUP };
-        let total_units = self.experts.len() * shape.features.div_ceil(unit_width);
-        self.no_k_split = total_units >= 2 * self.workers;
 
         let x_len = rows * shape.hidden;
         if self.x.len() < x_len {
@@ -1483,7 +1488,8 @@ impl Work {
     /// Stage two, share `worker`'s units of every expert: either whole
     /// `Q8_GROUP`s across `(expert, group)` with inline activation and
     /// quantization (`no_k_split`, skipping `JOIN`), or K-split units per
-    /// expert ([`expands`]) when `total_groups < 2 * workers`.
+    /// expert ([`expands`]) when the groups of a row's experts are fewer than
+    /// twice the workers.
     ///
     /// # Safety
     /// The gather stage is finished.
@@ -1589,7 +1595,7 @@ impl Work {
         let (features, hidden) = (self.shape.features, self.shape.hidden);
         let hidden_blocks = quant::blocks(hidden);
         let feat_blocks = quant::blocks(features);
-        let unit_width = if self.shape.input_basis.is_some() { quant::Q8_BLOCK } else { quant::Q8_GROUP };
+        let unit_width = self.shape.expand_unit();
         let groups_per_unit = unit_width / quant::Q8_GROUP;
         let units_per_expert = features.div_ceil(unit_width);
         let total_units = self.experts.len() * units_per_expert;
