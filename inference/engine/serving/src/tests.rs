@@ -827,8 +827,7 @@ fn responses_normalizes_permitted_empty_content_without_placeholder_text() {
     assert!(request.input.conversation.system().is_none());
     assert!(user(&request, 0).is_empty());
     assert!(assistant(&request, 1).text.is_none());
-    assert!(assistant(&request, 1).tool_calls.is_empty());
-    assert!(assistant(&request, 2).tool_calls[0].result.is_empty());
+    assert!(assistant(&request, 1).tool_calls[0].result.is_empty());
 }
 
 #[test]
@@ -949,11 +948,76 @@ fn responses_output_items_replay_as_input() {
     input.push(json!({ "type": "function_call_output", "call_id": "call_1", "output": "result" }));
     input.push(json!({ "role": "user", "content": "continue" }));
     let request = responses_request(json!({ "model": "test-model", "input": input })).unwrap();
-    assert_eq!(request.input.conversation.entries().len(), 3);
-    assert_eq!(
-        assistant(&request, 0).reasoning.as_deref(),
-        Some("brief thought")
-    );
+    assert_eq!(request.input.conversation.entries().len(), 2);
+    let turn = assistant(&request, 0);
+    assert_eq!(turn.reasoning.as_deref(), Some("brief thought"));
+    assert_eq!(turn.text.as_deref(), Some("calling a tool"));
+    assert_eq!(turn.tool_calls.len(), 1);
+}
+
+// Responses splits one model response into reasoning, message and call items.
+// Rendered as separate assistant turns, they once moved the calls out of the
+// turn that made them, so the history differed from what was generated.
+#[test]
+fn responses_items_of_one_model_response_are_one_assistant_turn() {
+    let chat = chat_request(json!({
+        "model": "test-model",
+        "messages": [
+            { "role": "user", "content": "fix the test" },
+            {
+                "role": "assistant",
+                "reasoning_content": "look first",
+                "content": "I'll read the file.",
+                "tool_calls": [
+                    { "id": "call_1", "type": "function",
+                      "function": { "name": "read", "arguments": "{\"path\":\"a\"}" } },
+                    { "id": "call_2", "type": "function",
+                      "function": { "name": "read", "arguments": "{\"path\":\"b\"}" } }
+                ]
+            },
+            { "role": "tool", "tool_call_id": "call_1", "content": "A" },
+            { "role": "tool", "tool_call_id": "call_2", "content": "B" },
+            { "role": "assistant", "reasoning_content": "done", "content": "Fixed." },
+            { "role": "user", "content": "thanks" }
+        ]
+    }))
+    .unwrap();
+    let responses = responses_request(json!({
+        "model": "test-model",
+        "input": [
+            { "role": "user", "content": "fix the test" },
+            { "type": "reasoning", "summary": [{ "type": "summary_text", "text": "look first" }] },
+            { "type": "message", "role": "assistant",
+              "content": [{ "type": "output_text", "text": "I'll read the file." }] },
+            { "type": "function_call", "call_id": "call_1", "name": "read", "arguments": "{\"path\":\"a\"}" },
+            { "type": "function_call", "call_id": "call_2", "name": "read", "arguments": "{\"path\":\"b\"}" },
+            { "type": "function_call_output", "call_id": "call_1", "output": "A" },
+            { "type": "function_call_output", "call_id": "call_2", "output": "B" },
+            { "type": "reasoning", "summary": [{ "type": "summary_text", "text": "done" }] },
+            { "type": "message", "role": "assistant",
+              "content": [{ "type": "output_text", "text": "Fixed." }] },
+            { "role": "user", "content": "thanks" }
+        ]
+    }))
+    .unwrap();
+    assert_eq!(chat.input, responses.input);
+
+    // Reasoning or a second message begins the next response.
+    let separate = responses_request(json!({
+        "model": "test-model",
+        "input": [
+            { "role": "user", "content": "go" },
+            { "role": "assistant", "content": "one" },
+            { "role": "assistant", "content": "two" },
+            { "type": "reasoning", "summary": [{ "type": "summary_text", "text": "three" }] },
+            { "type": "function_call", "call_id": "call_1", "name": "read", "arguments": "{}" },
+            { "type": "function_call_output", "call_id": "call_1", "output": "A" }
+        ]
+    }))
+    .unwrap();
+    assert_eq!(separate.input.conversation.entries().len(), 4);
+    assert!(assistant(&separate, 2).tool_calls.is_empty());
+    assert_eq!(assistant(&separate, 3).reasoning.as_deref(), Some("three"));
 }
 
 // Codex re-serializes our reasoning item with explicit nulls for the fields
