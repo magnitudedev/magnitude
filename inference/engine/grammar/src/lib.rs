@@ -17,6 +17,7 @@ mod gbnf;
 mod language;
 mod lark;
 mod lexeme;
+mod markers;
 mod network;
 mod terminal;
 mod vocabulary;

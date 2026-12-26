@@ -72,6 +72,16 @@ fn operands(term: &Term) -> Vec<TermId> {
     }
 }
 
+pub(crate) fn literals(lark: &str) -> impl Iterator<Item = String> + '_ {
+    lark.lines()
+        .filter(|line| line.starts_with('T'))
+        .filter_map(|line| line.split_once(": "))
+        .filter(|(_, definition)| definition.starts_with('"'))
+        .map(|(_, definition)| {
+            serde_json::from_str(definition).expect("a literal terminal is one JSON string")
+        })
+}
+
 pub(crate) struct Rendered {
     pub lark: String,
     pub terminals: usize,

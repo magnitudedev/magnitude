@@ -657,6 +657,11 @@ impl magnitude_grammar::TokenTable for ByteBpeTokenizer {
     fn stop_tokens(&self) -> &BTreeSet<TokenId> {
         &self.stop_tokens
     }
+    fn is_special(&self, token: TokenId) -> bool {
+        self.kinds
+            .get(token.0 as usize)
+            .is_some_and(|kind| matches!(kind, PieceKind::Control | PieceKind::UserDefined))
+    }
     fn encode(&self, text: &str) -> Result<Vec<TokenId>, String> {
         ByteBpeTokenizer::encode(self, text, SpecialTokens::Recognize)
     }
