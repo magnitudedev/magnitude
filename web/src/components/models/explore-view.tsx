@@ -78,9 +78,11 @@ export const familySearchQuery = (models: string): string => {
 export const runnableSummary = (families: readonly RunnableFamily[]) =>
   `Magnitude runs models built on ${families.filter(family => !family.comingSoon).map(family => family.models).join(", ")}, including their finetunes.`
 
-/** The quant displayed on a collapsed Explore card: its recommended quant, else the first available quant. */
+/** The quant displayed on a collapsed Explore card: its recommended quant, else the first fitting quant, else the first quant. */
 export const recommendedQuantOf = (model: OfferedModel): QuantView | undefined =>
-  model.quants.find(quant => quant.key === model.recommended) ?? model.quants[0]
+  model.quants.find(quant => quant.key === model.recommended)
+  ?? model.quants.find(quant => quant.fits || quant.tightFitContext != null)
+  ?? model.quants[0]
 
 /** Comparable fit, estimated speed, and size metrics for an offered Explore model. */
 export const offeredModelMetrics = (model: OfferedModel): ModelMetrics | null => {
@@ -370,7 +372,7 @@ export type PopularHuggingFaceState =
     }
 
 export type ExploreResults =
-  | { readonly _tag: "Idle"; readonly picks?: readonly Recommendation[]; readonly loadingPicks?: boolean; readonly popular?: PopularHuggingFaceState }
+  | { readonly _tag: "Idle"; readonly picks?: readonly Recommendation[]; readonly loadingPicks?: boolean; readonly roomNote?: string | null; readonly popular?: PopularHuggingFaceState }
   | { readonly _tag: "Searching"; readonly picks?: readonly Recommendation[] }
   | {
       readonly _tag: "Results"
@@ -627,6 +629,7 @@ function PickLabMark({ lab, downloaded }: { lab: ModelLab | undefined; downloade
 /** 3-card Magnitude Picks grid with rank badges, prominent quant, dedicated speed/drafter band, aligned interactive placement bar, and in-place expansion. */
 function MagnitudePicksSection({
   picks,
+  roomNote,
   owned,
   expandedKey,
   onTogglePick,
@@ -642,6 +645,7 @@ function MagnitudePicksSection({
   notices,
 }: {
   picks: readonly Recommendation[]
+  roomNote?: string | null | undefined
   owned: ReadonlySet<string>
   expandedKey: string | null
   onTogglePick: (key: string) => void
@@ -656,7 +660,7 @@ function MagnitudePicksSection({
   contexts?: ((model: OfferedModel, quant: QuantView) => ReactNode) | undefined
   notices?: ((model: OfferedModel, quant: QuantView) => ReactNode) | undefined
 }) {
-  if (picks.length === 0) return null
+  if (picks.length === 0 && !roomNote) return null
   const activePick = expandedKey ? picks.find(entry => entry.model.key === expandedKey)?.model ?? null : null
   const gridCols = picks.length === 1 ? "grid-cols-1" : picks.length === 2 ? "grid-cols-1 md:grid-cols-2" : "grid-cols-1 md:grid-cols-3"
 
@@ -671,7 +675,7 @@ function MagnitudePicksSection({
 
       <div className={cn("grid gap-3", gridCols)}>
         {picks.map(({ model }, index) => {
-          const best = model.quants.find(quant => quant.key === model.recommended) ?? model.quants[0]
+          const best = recommendedQuantOf(model)
           if (!best) return null
           const isExpanded = expandedKey === model.key
           const bits = bitWidthLabel(best.bits)
@@ -750,6 +754,12 @@ function MagnitudePicksSection({
           contexts={contexts}
           notices={notices}
         />
+      )}
+      {roomNote && (
+        <p className="mt-2.5 flex items-center gap-2 px-1 text-xs text-slate-500 dark:text-slate-400">
+          <InfoIcon aria-hidden="true" className="size-3.5 shrink-0" />
+          {roomNote}
+        </p>
       )}
     </section>
   )
@@ -1207,7 +1217,7 @@ export function ExploreView({
             No runnable models found in this category right now. Try searching Hugging Face above.
           </p>
         )}
-      </section>
+    </section>
     )
   }
 
@@ -1221,6 +1231,7 @@ export function ExploreView({
         ) : (
           <MagnitudePicksSection
             picks={picks}
+            roomNote={results.roomNote}
             owned={owned}
             expandedKey={expandedPick}
             onTogglePick={togglePick}

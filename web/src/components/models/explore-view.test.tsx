@@ -658,4 +658,20 @@ describe("Explore cold-cache Picks priority gating", () => {
     expect(html).toContain("Popular on Hugging Face")
     expect(html).toContain("Gemma 4 12B")
   })
+
+  it("shows roomShortfall disk note below Idle Magnitude Picks once settled", () => {
+    const { renderExplore } = makeExploreHarness()
+    const html = renderExplore("", {
+      ...settledRecommendations,
+      roomShortfall: {
+        base: "qwen4-35b-a3b" as never,
+        name: "Qwen4 35B-A3B",
+        rung: "qwen4-35b-a3b:gguf:eq1" as never,
+        missingBytes: 3_600_000_000,
+      },
+    })
+
+    expect(html).toContain("Qwen4 35B-A3B would be the top pick here")
+    expect(html).toContain("more free disk space")
+  })
 })

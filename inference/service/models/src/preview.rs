@@ -5394,6 +5394,70 @@ mod tests {
         assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 5);
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn shared_shard_split_repositories_resolve_through_search_shape() {
+        use crate::test_gguf::Meta;
+        let eq_shard1 = crate::test_gguf::gguf_bytes(
+            &[
+                ("general.architecture", Meta::Str("qwen4exp")),
+                ("qwen4exp.block_count", Meta::U32(41)),
+                ("qwen4exp.nextn_predict_layers", Meta::U32(1)),
+                ("qwen4exp.embedding_length", Meta::U32(2048)),
+                ("qwen4exp.attention.head_count", Meta::U32(16)),
+                ("qwen4exp.attention.head_count_kv", Meta::U32(2)),
+                ("qwen4exp.attention.key_length", Meta::U32(256)),
+                ("qwen4exp.expert_count", Meta::U32(256)),
+            ],
+            &["token_embd.weight"],
+        );
+        let shared_ngram = crate::test_gguf::gguf_bytes(
+            &[
+                ("split.no", Meta::U32(1)),
+                ("split.count", Meta::U32(2)),
+                ("split.tensors.count", Meta::U32(1962)),
+            ],
+            &["per_layer_token_embd.weight"],
+        );
+        let dflash = crate::test_gguf::gguf_bytes(
+            &[("general.architecture", Meta::Str("dflash"))],
+            &["blk.0.attn_q.weight"],
+        );
+        let (endpoint, _, _) = serve_repositories(vec![
+            // Exact layout of `magnitudedev/Qwen4-35B-A3B-Magnitude`: Hub picks the root-level
+            // `dflash` drafter as repo architecture while EQ1-EQ4 shard 1 files pair with a
+            // shared unstemmed `ngram` shard 2.
+            StubRepository::new("magnitudedev/Qwen4-35B-A3B-Magnitude", Some("dflash"))
+                .file("EQ1/Qwen4-35B-A3B-EQ1-00001-of-00002.gguf", 6_902_563_872, Some(eq_shard1.clone()))
+                .file("EQ4/Qwen4-35B-A3B-EQ4-00001-of-00002.gguf", 19_798_070_304, Some(eq_shard1.clone()))
+                .file("ngram/Qwen4-35B-A3B-ngram-IQ4_NL.gguf", 11_520_258_240, Some(shared_ngram.clone()))
+                .file("Qwen4-35B-A3B-DFlash2-EQ4.gguf", 281_891_808, Some(dflash.clone()))
+                .file("mmproj-BF16.gguf", 902_822_368, Some(architecture_only("clip"))),
+            // Even when the shared continuation shard is larger than the only shard-1 model file
+            // (e.g. EQ1 6.9 GB + ngram 11.5 GB), search skips the continuation shard and reads EQ1.
+            StubRepository::new("magnitudedev/Qwen4-EQ1-Only", Some("dflash"))
+                .file("EQ1/Qwen4-35B-A3B-EQ1-00001-of-00002.gguf", 6_902_563_872, Some(eq_shard1))
+                .file("ngram/Qwen4-35B-A3B-ngram-IQ4_NL.gguf", 11_520_258_240, Some(shared_ngram))
+                .file("Qwen4-35B-A3B-DFlash2-EQ4.gguf", 281_891_808, Some(dflash)),
+        ]);
+        let (_temporary, store) = stub_store(endpoint).await;
+        let discovery = shape_discovery(&store, &["qwen4exp"], Vec::new());
+        let results = search_all(&discovery).await;
+        for repo in [
+            "magnitudedev/Qwen4-35B-A3B-Magnitude",
+            "magnitudedev/Qwen4-EQ1-Only",
+        ] {
+            let check = results
+                .get(repo)
+                .unwrap_or_else(|| panic!("{repo} must resolve as a model, not NotAModel"));
+            assert_eq!(check.architecture.as_deref(), Some("qwen4exp"), "{repo}");
+            assert!(
+                check.unsupported.is_empty(),
+                "{repo} must not be marked Unreadable: {:?}",
+                check.unsupported
+            );
+        }
+    }
+
     /// Without the Hub's `baseModels`, a result's base is the first base model its model file's
     /// header names, in the header's order, of a relation the header doesn't state.
     #[tokio::test(flavor = "multi_thread")]

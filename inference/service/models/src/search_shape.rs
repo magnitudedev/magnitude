@@ -35,7 +35,7 @@ use reqwest::header::RANGE;
 use serde::{Deserialize, Serialize};
 
 use crate::cache::ModelIndexKind;
-use crate::candidate_files::{CandidateGguf, RecognizedArchitectures, group_ggufs};
+use crate::candidate_files::{CandidateGguf, RecognizedArchitectures, SplitMetadata, partition_ggufs};
 use crate::inventory::ManagedModelStore;
 
 /// The bytes read from the start of a search result's GGUF.
@@ -47,7 +47,7 @@ pub const MAX_MODEL_FILE_READS: usize = 3;
 const MODEL_READ_TIMEOUT: Duration = Duration::from_secs(15);
 /// Versions the cached outcome: a change to how the model file is found or what is kept of it
 /// drops older entries.
-const CACHE_VERSION: &str = "model-file.v9";
+const CACHE_VERSION: &str = "model-file.v10";
 const TOKENS_KEY: &str = "tokenizer.ggml.tokens";
 
 /// Each catalog model's shape fingerprint, as its first variant's model ID, in catalog order.
@@ -318,8 +318,9 @@ fn single_file_kind(directory: &Directory, prefix: &[u8], architecture: &str) ->
 }
 
 /// How many versions a repository's GGUF paths offer: its complete GGUFs, split shards counted
-/// once, without projectors. Names alone cannot tell a drafter from a model, so this is
-/// approximate. `None` when it offers none.
+/// once (including shared-shard split sets whose first shard is paired with an unstemmed later
+/// shard such as a shared n-gram table), without projectors. Names alone cannot tell a drafter
+/// from a model, so this is approximate. `None` when it offers none.
 pub(crate) fn version_count<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Option<u32> {
     let files = paths
         .into_iter()
@@ -329,7 +330,22 @@ pub(crate) fn version_count<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Op
             size_bytes: 0,
         })
         .collect::<Vec<_>>();
-    u32::try_from(group_ggufs(&files).len())
+    let partitioned = partition_ggufs(&files);
+    let shared_incomplete = if partitioned.unstemmed.is_empty() {
+        0
+    } else {
+        partitioned
+            .incomplete_splits
+            .iter()
+            .filter(|set| set.present.contains_key(&1))
+            .count()
+    };
+    let unstemmed = if shared_incomplete > 0 {
+        partitioned.unstemmed.len().saturating_sub(1)
+    } else {
+        partitioned.unstemmed.len()
+    };
+    u32::try_from(partitioned.complete_splits.len() + shared_incomplete + unstemmed)
         .ok()
         .filter(|count| *count > 0)
 }
@@ -408,17 +424,64 @@ async fn read_repository_model(
             })
             .collect::<Vec<_>>()
     };
-    // `mmproj` names only order the reads: when every GGUF is so named, their headers decide.
-    let mut groups = group_ggufs(&files(false));
-    if groups.is_empty() {
-        groups = group_ggufs(&files(true));
+    struct SearchCandidate {
+        primary: CandidateGguf,
+        size_bytes: u64,
+        is_split: bool,
     }
-    groups.sort_by_key(|group| std::cmp::Reverse(group.size_bytes()));
+    let collect_candidates = |files: &[CandidateGguf]| -> Vec<SearchCandidate> {
+        let partitioned = partition_ggufs(files);
+        let mut candidates = Vec::new();
+        for group in &partitioned.complete_splits {
+            candidates.push(SearchCandidate {
+                primary: group.primary().clone(),
+                size_bytes: group.size_bytes(),
+                is_split: true,
+            });
+        }
+        // Shared-shard split sets (e.g. `EQ4/*-00001-of-00002.gguf` sharing an unstemmed
+        // `ngram/*.gguf` later shard) cannot be matched by stem alone; include their first shard
+        // whenever an unstemmed file is present so search reads the model header and lets full
+        // inspection strictly authenticate every split shard.
+        if !partitioned.unstemmed.is_empty() {
+            for set in &partitioned.incomplete_splits {
+                if let Some(first) = set.present.get(&1) {
+                    let present_bytes: u64 = set.present.values().map(|file| file.size_bytes).sum();
+                    candidates.push(SearchCandidate {
+                        primary: first.clone(),
+                        size_bytes: present_bytes,
+                        is_split: true,
+                    });
+                }
+            }
+        }
+        for file in partitioned.unstemmed {
+            let size_bytes = file.size_bytes;
+            candidates.push(SearchCandidate {
+                primary: file,
+                size_bytes,
+                is_split: false,
+            });
+        }
+        candidates.sort_by(|left, right| {
+            right
+                .size_bytes
+                .cmp(&left.size_bytes)
+                .then_with(|| right.is_split.cmp(&left.is_split))
+                .then_with(|| left.primary.path.cmp(&right.primary.path))
+        });
+        candidates
+    };
+    // `mmproj` names only order the reads: when every GGUF is so named, their headers decide.
+    let mut candidates = collect_candidates(&files(false));
+    if candidates.is_empty() {
+        candidates = collect_candidates(&files(true));
+    }
     let mut read_any = false;
     let mut drafters_only = true;
     let mut projectors_only = true;
-    for group in groups.iter().take(MAX_MODEL_FILE_READS) {
-        let primary = group.primary();
+    for candidate in candidates.iter().take(MAX_MODEL_FILE_READS) {
+        let primary = &candidate.primary;
         let prefix = Arc::new(
             models
                 .read_prefix(repository, commit, &primary.path)
@@ -426,6 +489,18 @@ async fn read_repository_model(
         );
         read_any = true;
         let metadata = prefix_metadata(&prefix).map(|(directory, _)| directory);
+        // An unstemmed continuation shard (`split.no > 0`, e.g. a shared n-gram table) is never a
+        // standalone model file; skip it so the shard-1 model file can decide the repository.
+        if !candidate.is_split
+            && metadata
+                .as_ref()
+                .and_then(SplitMetadata::of)
+                .is_some_and(|split| split.index > 0)
+        {
+            drafters_only = false;
+            projectors_only = false;
+            continue;
+        }
         let architecture = metadata.as_ref().and_then(|directory| {
             directory
                 .value("general.architecture")
@@ -445,7 +520,7 @@ async fn read_repository_model(
             {
                 FileKind::Drafter
             }
-            (Some(_), _) if group.files.len() > 1 => FileKind::Model,
+            (Some(_), _) if candidate.is_split => FileKind::Model,
             (Some(architecture), Some(directory)) => {
                 single_file_kind(directory, &prefix, architecture)
             }
@@ -472,7 +547,7 @@ async fn read_repository_model(
         // in the prefix, when it is a catalog model's, or when no catalog model is even of its
         // architecture, width and vocabulary; otherwise (no shape yet, or a near miss) the whole
         // header is read.
-        let single_file = group.files.len() == 1;
+        let single_file = !candidate.is_split;
         let prefix_shape = ModelShape::from_header_prefix(&prefix);
         let walked = walk(&prefix);
         let complete = matches!(walked, Ok(Walk::Complete(_)));
@@ -638,6 +713,26 @@ mod tests {
         .map(Path::new);
         assert_eq!(version_count(paths), Some(3));
         assert_eq!(version_count([Path::new("mmproj-F16.gguf")]), None);
+    }
+
+    #[test]
+    fn version_count_counts_shared_shard_split_sets() {
+        let elastic = [
+            "EQ1/Qwen4-35B-A3B-EQ1-00001-of-00002.gguf",
+            "EQ2/Qwen4-35B-A3B-EQ2-00001-of-00002.gguf",
+            "EQ3/Qwen4-35B-A3B-EQ3-00001-of-00002.gguf",
+            "EQ4/Qwen4-35B-A3B-EQ4-00001-of-00002.gguf",
+            "ngram/Qwen4-35B-A3B-ngram-IQ4_NL.gguf",
+            "mmproj-BF16.gguf",
+        ]
+        .map(Path::new);
+        assert_eq!(version_count(elastic), Some(4));
+
+        // An orphaned split shard with no unstemmed file to pair with still counts as none.
+        assert_eq!(
+            version_count([Path::new("EQ4/Qwen4-35B-A3B-EQ4-00001-of-00002.gguf")]),
+            None
+        );
     }
 
     /// The shape [`ModelShape::from_header_prefix`] reads from `bytes`.

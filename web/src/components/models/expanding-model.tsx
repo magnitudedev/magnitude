@@ -40,7 +40,10 @@ export function ExpandingModel({ model, note, featured = false, expanded, onTogg
   context?: ((quant: QuantView) => ReactNode) | undefined
   footer?: (quant: QuantView) => ReactNode
 }) {
-  const current = model.quants.find(quant => quant.key === quantChoice) ?? model.quants.find(quant => quant.key === model.recommended) ?? model.quants[0]
+  const current = model.quants.find(quant => quant.key === quantChoice)
+    ?? model.quants.find(quant => quant.key === model.recommended)
+    ?? model.quants.find(quant => quant.fits || quant.tightFitContext != null)
+    ?? model.quants[0]
   if (!current) return null
   const totalQuants = model.quantCount ?? model.quants.length
   const multiQuantRepo = !model.catalog && totalQuants > 1

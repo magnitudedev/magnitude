@@ -15,7 +15,6 @@ import { WithheldCatalogDrafter } from "./parts"
 import type { OfferedModel } from "./expanding-model"
 import { ExploreView, type ExploreHuggingFaceAccess, type ExploreMore, type ExploreResults, type ExploreRow, type PopularHuggingFaceState, type PopularHuggingFaceTab, type UnsupportedSearchResult } from "./explore-view"
 import {
-  downloadableRecommendations,
   recommendationsSettled,
   recommendedForYourMachine,
   type OfferedRecommendation,
@@ -360,12 +359,16 @@ export const exploreFirst = (repository: string, offered: readonly { readonly mo
 /** Maximum curated Magnitude Picks pinned above Hugging Face search results. */
 const MAX_MATCHING_PICKS = 3
 
-/** Splits text into lowercase search tokens, separating punctuation and letter↔digit boundaries (`qwen3.8` → `["qwen", "3.8"]`). */
+/**
+ * Splits text into lowercase search tokens, separating punctuation and letter↔digit boundaries
+ * (`qwen3.8` → `["qwen", "3.8"]`) while keeping parameter-size `b` suffixes attached (`4b`, `35b`)
+ * so queries like `qwen4` do not falsely match `Qwen3.5 4B`.
+ */
 const searchTokens = (text: string): readonly string[] =>
   text
     .toLowerCase()
     .replace(/([a-z])(\d)/g, "$1 $2")
-    .replace(/(\d)([a-z])/g, "$1 $2")
+    .replace(/(\d)(?!b(?:[^a-z0-9]|$))([a-z])/g, "$1 $2")
     .split(/[^a-z0-9.]+/)
     .map(token => token.replace(/^\.+|\.+$/g, ""))
     .filter(Boolean)
@@ -381,12 +384,18 @@ const tokenMatches = (queryToken: string, haystackToken: string): boolean => {
 const queryRepository = (query: string): string | null => {
   const cleaned = query
     .trim()
-    .replace(/^https?:\/\/(?:www\.)?huggingface\.co\//i, "")
+    .replace(/^hf:/i, "")
+    .replace(/^https?:\/\/(?:www\.)?(?:huggingface\.co|hf\.co)\//i, "")
+    .replace(/^(?:www\.)?(?:huggingface\.co|hf\.co)\//i, "")
     .replace(/[?#].*$/, "")
     .replace(/\/+$/, "")
-  const parts = cleaned.split("/")
+  const [withoutQuant] = cleaned.split(":")
+  if (!withoutQuant) return null
+  const parts = withoutQuant.split("/")
   if (parts.length < 2 || !parts[0] || !parts[1] || /\s/.test(parts[0]) || /\s/.test(parts[1])) return null
-  return `${parts[0]}/${parts[1]}`.toLowerCase()
+  const [repoName] = parts[1].split("@")
+  if (!repoName) return null
+  return `${parts[0]}/${repoName}`.toLowerCase()
 }
 
 const ownedNoteFor = (model: OfferedModel, owned: ReadonlySet<string>): string | undefined => {
@@ -394,9 +403,23 @@ const ownedNoteFor = (model: OfferedModel, owned: ReadonlySet<string>): string |
   return have ? (have.bits > 0 ? `You have the ${have.bits}-bit quant` : `You have ${have.name}`) : undefined
 }
 
+const diskShortfallNoteFor = (entry: OfferedRecommendation): string | undefined => {
+  if (Option.isSome(entry.recommendation.chosen)) return undefined
+  const smallestFitting = entry.model.quants.find(quant =>
+    Boolean(quant.fits || quant.tightFitContext != null) && quant.missingDiskBytes > 0,
+  )
+  return smallestFitting ? `Needs ${formatStorageSize(smallestFitting.missingDiskBytes)} more free disk` : undefined
+}
+
+const runnableInSearch = (entry: OfferedRecommendation): boolean =>
+  Option.isSome(entry.recommendation.chosen)
+  || entry.model.quants.some(quant => Boolean(quant.fits || quant.tightFitContext != null))
+
 /**
  * Curated recommendations that run on this machine and match `query`, ranked in recommendation order to pin above
- * Hugging Face search results. Also keeps an explicit `first` offered model leading without duplicates.
+ * Hugging Face search results (including models that fit in memory but need more free disk space, since Hugging Face
+ * search omits curated repositories on text queries). Also keeps an explicit `first` offered model leading without
+ * duplicates.
  */
 export const matchingRecommendations = (
   query: string,
@@ -415,9 +438,9 @@ export const matchingRecommendations = (
   const repo = queryRepository(trimmed)
   const queryTerms = repo === null ? searchTokens(trimmed) : []
   if (repo === null && queryTerms.length === 0) return picks
-  for (const entry of downloadableRecommendations(offered)) {
+  for (const entry of offered) {
     if (picks.length >= MAX_MATCHING_PICKS) break
-    if (seen.has(entry.model.key)) continue
+    if (seen.has(entry.model.key) || !runnableInSearch(entry)) continue
     const matches = repo !== null
       ? entry.model.quants.some(quant => quant.repository?.toLowerCase() === repo)
       : (() => {
@@ -425,7 +448,7 @@ export const matchingRecommendations = (
           return queryTerms.every(term => haystack.some(candidate => tokenMatches(term, candidate)))
         })()
     if (!matches) continue
-    picks.push({ model: entry.model, note: ownedNoteFor(entry.model, owned) })
+    picks.push({ model: entry.model, note: ownedNoteFor(entry.model, owned) ?? diskShortfallNoteFor(entry) })
     seen.add(entry.model.key)
   }
   return picks
@@ -1144,8 +1167,12 @@ export function Explore(props: ExploreProps) {
     () => trimmed === "" ? [] : matchingRecommendations(trimmed, props.recommendations.offered, props.owned, props.first),
     [trimmed, props.recommendations.offered, props.owned, props.first],
   )
+  const picksSettled = recommendationsSettled(props.recommendations)
+  const roomNote = props.recommendations.roomShortfall && picksSettled
+    ? `${props.recommendations.roomShortfall.name} would be the top pick here with ${formatStorageSize(props.recommendations.roomShortfall.missingBytes)} more free disk space.`
+    : null
   const results: ExploreResults = trimmed === ""
-    ? { _tag: "Idle", picks: idlePicks, loadingPicks: !recommendationsSettled(props.recommendations), popular: popularStateOf(popularSearched) }
+    ? { _tag: "Idle", picks: idlePicks, loadingPicks: !picksSettled, roomNote, popular: popularStateOf(popularSearched) }
     : tooLong ? { _tag: "Failed", picks: matchedPicks, message: "This search is longer than Hugging Face accepts. Shorten it." }
     : trimmed !== settled ? { _tag: "Searching", picks: matchedPicks }
     : { ...searched, picks: matchedPicks }
