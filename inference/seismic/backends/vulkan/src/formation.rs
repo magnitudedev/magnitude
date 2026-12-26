@@ -1314,12 +1314,22 @@ fn shipped(
         // 2. Promote read-only `OpAccessChain` loads of `Function`-scope struct
         // locals (e.g. `projection_prologue`, `projection_weights`, `Out`,
         // `vision_linear_out`) to `OpLoad` + `OpCompositeExtract` so
-        // `SSARewrite` + `InsertExtractElim` + `ConditionalConstantPropagation`
+        // `SSARewrite` + `InsertExtractElim` + `fold_constant_int_bool_branches`
         // + `DeadBranchElim` fold unreachable format/feature branches away even
         // though spirv-tools' `LocalAccessChainConvert` / `AggressiveDCE`
         // extension allowlists skip modules declaring
         // `SPV_KHR_maximal_reconvergence` or
         // `SPV_KHR_workgroup_memory_explicit_layout` (Issue #724).
+        //
+        // `spirv-tools`'s `Passes::InsertExtractElim` (`SimplificationPass`)
+        // buggily folds `OpUConvert`/`OpSConvert`/`OpFConvert` on constant
+        // operands into 8- or 16-bit `OpConstant`s without checking for
+        // `OpCapability Int8`/`Int16`/`Float16` (e.g. inlined
+        // `element_u8_put(addr, 0u)` in `repack_weight`), which `spirv-val`
+        // rejects with `Cannot form constants of 8- or 16-bit types`.
+        // `demote_limited_use_narrow_constants` immediately lowers any such
+        // illegal narrow constant back into a legal 32-bit `OpConstant` plus
+        // entry-block width conversion before the next validated pass.
         shipped = promote_function_struct_access_chains(&shipped).map_err(malformed)?;
         shipped = optimized(
             &shipped,
@@ -1329,6 +1339,7 @@ fn shipped(
                 spirv_tools::opt::Passes::InsertExtractElim,
             ],
         )?;
+        shipped = demote_limited_use_narrow_constants(&shipped).map_err(malformed)?;
         shipped = fold_constant_int_bool_branches(&shipped).map_err(malformed)?;
         shipped = optimized(
             &shipped,
@@ -1607,6 +1618,604 @@ fn promote_function_struct_access_chains(module: &[u32]) -> Result<Vec<u32>, sea
     Ok(out)
 }
 
+/// Convert an IEEE-754 binary16 bit pattern to an IEEE-754 binary32 bit pattern.
+fn f16_bits_to_f32_bits(bits: u16) -> u32 {
+    let sign = u32::from(bits >> 15) << 31;
+    let exp = u32::from((bits >> 10) & 0x1f);
+    let frac = u32::from(bits & 0x03ff);
+    if exp == 0 {
+        if frac == 0 {
+            sign
+        } else {
+            // Subnormal binary16 -> normal binary32.
+            let mut m = frac;
+            let mut e = 127u32 - 14;
+            while (m & 0x0400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            sign | (e << 23) | ((m & 0x03ff) << 13)
+        }
+    } else if exp == 0x1f {
+        // Inf or NaN.
+        sign | (0xffu32 << 23) | (frac << 13)
+    } else {
+        sign | ((exp + (127 - 15)) << 23) | (frac << 13)
+    }
+}
+
+/// Lower any 8- or 16-bit `OpConstant` / `OpConstantNull` / `OpConstantComposite`
+/// whose scalar type is restricted (missing `OpCapability Int8` / `Int16` /
+/// `Float16`) back into a legal 32-bit `OpConstant` plus a function-entry
+/// `OpUConvert` / `OpSConvert` / `OpFConvert`.
+///
+/// Works around the upstream `spirv-tools` `SimplificationPass`
+/// (`Passes::InsertExtractElim`) bug where `FoldScalarUConvert` /
+/// `FoldScalarSConvert` fold `OpUConvert %uchar %uint_0` into
+/// `OpConstant %uchar 0` without checking for `Int8`/`Int16` capabilities,
+/// causing `spirv-val` to fail with `Cannot form constants of 8- or 16-bit types`.
+fn demote_limited_use_narrow_constants(module: &[u32]) -> Result<Vec<u32>, seal::MalformedModule> {
+    const OP_NAME: u32 = 5;
+    const OP_MEMBER_NAME: u32 = 6;
+    const OP_CAPABILITY: u32 = 17;
+    const OP_TYPE_INT: u32 = 21;
+    const OP_TYPE_FLOAT: u32 = 22;
+    const OP_TYPE_VECTOR: u32 = 23;
+    const OP_CONSTANT: u32 = 43;
+    const OP_CONSTANT_COMPOSITE: u32 = 44;
+    const OP_CONSTANT_NULL: u32 = 46;
+    const OP_FUNCTION: u32 = 54;
+    const OP_FUNCTION_END: u32 = 56;
+    const OP_VARIABLE: u32 = 59;
+    const OP_DECORATE: u32 = 71;
+    const OP_MEMBER_DECORATE: u32 = 72;
+    const OP_UCONVERT: u32 = 113;
+    const OP_SCONVERT: u32 = 114;
+    const OP_FCONVERT: u32 = 115;
+    const OP_LABEL: u32 = 248;
+    const OP_DECORATE_ID: u32 = 332;
+    const OP_DECORATE_STRING: u32 = 5632;
+    const OP_MEMBER_DECORATE_STRING: u32 = 5633;
+    const CAP_FLOAT16: u32 = 9;
+    const CAP_INT16: u32 = 22;
+    const CAP_INT8: u32 = 39;
+    const STORAGE_FUNCTION: u32 = 7;
+
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+    enum WideKind {
+        U32,
+        I32,
+        F32,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+    enum NarrowScalar {
+        U8,
+        I8,
+        U16,
+        I16,
+        F16,
+    }
+
+    impl NarrowScalar {
+        fn wide_kind(self) -> WideKind {
+            match self {
+                Self::U8 | Self::U16 => WideKind::U32,
+                Self::I8 | Self::I16 => WideKind::I32,
+                Self::F16 => WideKind::F32,
+            }
+        }
+        fn convert_op(self) -> u32 {
+            match self {
+                Self::U8 | Self::U16 => OP_UCONVERT,
+                Self::I8 | Self::I16 => OP_SCONVERT,
+                Self::F16 => OP_FCONVERT,
+            }
+        }
+        fn widen_word(self, word: u32) -> u32 {
+            match self {
+                Self::U8 => word & 0xff,
+                Self::I8 => ((word as u8) as i8) as i32 as u32,
+                Self::U16 => word & 0xffff,
+                Self::I16 => ((word as u16) as i16) as i32 as u32,
+                Self::F16 => f16_bits_to_f32_bits(word as u16),
+            }
+        }
+    }
+
+    #[derive(Clone)]
+    enum NarrowConst {
+        Scalar {
+            narrow_ty: u32,
+            kind: NarrowScalar,
+            wide_word: u32,
+        },
+        VectorNull {
+            narrow_ty: u32,
+            kind: NarrowScalar,
+            count: u32,
+        },
+        VectorComposite {
+            narrow_ty: u32,
+            kind: NarrowScalar,
+            count: u32,
+            wide_words: Vec<u32>,
+        },
+    }
+
+    impl NarrowConst {
+        fn narrow_ty(&self) -> u32 {
+            match *self {
+                Self::Scalar { narrow_ty, .. }
+                | Self::VectorNull { narrow_ty, .. }
+                | Self::VectorComposite { narrow_ty, .. } => narrow_ty,
+            }
+        }
+        fn convert_op(&self) -> u32 {
+            match *self {
+                Self::Scalar { kind, .. }
+                | Self::VectorNull { kind, .. }
+                | Self::VectorComposite { kind, .. } => kind.convert_op(),
+            }
+        }
+    }
+
+    let instructions = seal::instructions(module)?;
+    let words_of = |i: &seal::Instruction| &module[i.start..i.start + i.words];
+
+    let mut has_i8 = false;
+    let mut has_i16 = false;
+    let mut has_f16 = false;
+    for i in &instructions {
+        if i.opcode == OP_CAPABILITY && i.words >= 2 {
+            match module[i.start + 1] {
+                CAP_INT8 => has_i8 = true,
+                CAP_INT16 => has_i16 = true,
+                CAP_FLOAT16 => has_f16 = true,
+                _ => {}
+            }
+        }
+    }
+    if has_i8 && has_i16 && has_f16 {
+        return Ok(module.to_vec());
+    }
+
+    let mut wide_scalar_tys = HashMap::<WideKind, u32>::new();
+    let mut wide_vec_tys = HashMap::<(WideKind, u32), u32>::new();
+    let mut narrow_scalars = HashMap::<u32, NarrowScalar>::new();
+    let mut narrow_vectors = HashMap::<u32, (NarrowScalar, u32)>::new();
+    let mut existing_wide_consts = HashMap::<(u32, u32), u32>::new();
+    let mut illegal_consts = HashMap::<u32, NarrowConst>::new();
+    let mut illegal_indices = std::collections::HashSet::<usize>::new();
+
+    for (idx, i) in instructions.iter().enumerate() {
+        let w = words_of(i);
+        match i.opcode {
+            OP_TYPE_INT if w.len() >= 4 => match (w[2], w[3]) {
+                (32, 0) => {
+                    wide_scalar_tys.entry(WideKind::U32).or_insert(w[1]);
+                }
+                (32, 1) => {
+                    wide_scalar_tys.entry(WideKind::I32).or_insert(w[1]);
+                }
+                (8, 0) if !has_i8 => {
+                    narrow_scalars.insert(w[1], NarrowScalar::U8);
+                }
+                (8, 1) if !has_i8 => {
+                    narrow_scalars.insert(w[1], NarrowScalar::I8);
+                }
+                (16, 0) if !has_i16 => {
+                    narrow_scalars.insert(w[1], NarrowScalar::U16);
+                }
+                (16, 1) if !has_i16 => {
+                    narrow_scalars.insert(w[1], NarrowScalar::I16);
+                }
+                _ => {}
+            },
+            OP_TYPE_FLOAT if w.len() >= 3 => match w[2] {
+                32 => {
+                    wide_scalar_tys.entry(WideKind::F32).or_insert(w[1]);
+                }
+                16 if !has_f16 => {
+                    narrow_scalars.insert(w[1], NarrowScalar::F16);
+                }
+                _ => {}
+            },
+            OP_TYPE_VECTOR if w.len() >= 4 => {
+                if let Some(&kind) = narrow_scalars.get(&w[2]) {
+                    narrow_vectors.insert(w[1], (kind, w[3]));
+                } else {
+                    for (&wk, &tid) in &wide_scalar_tys {
+                        if tid == w[2] {
+                            wide_vec_tys.entry((wk, w[3])).or_insert(w[1]);
+                        }
+                    }
+                }
+            }
+            OP_CONSTANT if w.len() == 4 => {
+                if let Some(&kind) = narrow_scalars.get(&w[1]) {
+                    illegal_consts.insert(
+                        w[2],
+                        NarrowConst::Scalar {
+                            narrow_ty: w[1],
+                            kind,
+                            wide_word: kind.widen_word(w[3]),
+                        },
+                    );
+                    illegal_indices.insert(idx);
+                } else if wide_scalar_tys.values().any(|&tid| tid == w[1]) {
+                    existing_wide_consts.entry((w[1], w[3])).or_insert(w[2]);
+                }
+            }
+            OP_CONSTANT_NULL if w.len() >= 3 => {
+                if let Some(&kind) = narrow_scalars.get(&w[1]) {
+                    illegal_consts.insert(
+                        w[2],
+                        NarrowConst::Scalar {
+                            narrow_ty: w[1],
+                            kind,
+                            wide_word: 0,
+                        },
+                    );
+                    illegal_indices.insert(idx);
+                } else if let Some(&(kind, count)) = narrow_vectors.get(&w[1]) {
+                    illegal_consts.insert(
+                        w[2],
+                        NarrowConst::VectorNull {
+                            narrow_ty: w[1],
+                            kind,
+                            count,
+                        },
+                    );
+                    illegal_indices.insert(idx);
+                }
+            }
+            OP_CONSTANT_COMPOSITE if w.len() >= 4 => {
+                if let Some(&(kind, count)) = narrow_vectors.get(&w[1]) {
+                    let mut wide_words = Vec::with_capacity(w.len() - 3);
+                    let mut all_scalar = true;
+                    for &cid in &w[3..] {
+                        if let Some(NarrowConst::Scalar { wide_word, .. }) = illegal_consts.get(&cid) {
+                            wide_words.push(*wide_word);
+                        } else {
+                            all_scalar = false;
+                            break;
+                        }
+                    }
+                    if all_scalar && wide_words.len() == count as usize {
+                        illegal_consts.insert(
+                            w[2],
+                            NarrowConst::VectorComposite {
+                                narrow_ty: w[1],
+                                kind,
+                                count,
+                                wide_words,
+                            },
+                        );
+                        illegal_indices.insert(idx);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if illegal_consts.is_empty() {
+        return Ok(module.to_vec());
+    }
+
+    fn visit_value_operands(opcode: u32, w: &[u32], mut f: impl FnMut(usize, u32)) {
+        const OP_LINE: u32 = 8;
+        const OP_EXT_INST: u32 = 12;
+        const OP_VARIABLE: u32 = 59;
+        const OP_LOAD: u32 = 61;
+        const OP_STORE: u32 = 62;
+        const OP_COPY_MEMORY: u32 = 63;
+        const OP_COPY_MEMORY_SIZED: u32 = 64;
+        const OP_VECTOR_SHUFFLE: u32 = 79;
+        const OP_COMPOSITE_EXTRACT: u32 = 81;
+        const OP_COMPOSITE_INSERT: u32 = 82;
+        const OP_IMAGE_WRITE: u32 = 99;
+        const OP_ATOMIC_STORE: u32 = 228;
+        const OP_PHI: u32 = 245;
+        const OP_LOOP_MERGE: u32 = 246;
+        const OP_SELECTION_MERGE: u32 = 247;
+        const OP_LABEL: u32 = 248;
+        const OP_BRANCH: u32 = 249;
+        const OP_BRANCH_CONDITIONAL: u32 = 250;
+        const OP_SWITCH: u32 = 251;
+        const OP_RETURN: u32 = 253;
+        const OP_RETURN_VALUE: u32 = 254;
+        const OP_UNREACHABLE: u32 = 255;
+        const OP_LIFETIME_START: u32 = 256;
+        const OP_LIFETIME_STOP: u32 = 257;
+        const OP_NO_LINE: u32 = 317;
+        const OP_ATOMIC_FLAG_CLEAR: u32 = 320;
+        const OP_COOP_MAT_LOAD_KHR: u32 = 4457;
+        const OP_COOP_MAT_STORE_KHR: u32 = 4458;
+        const OP_COOP_MAT_MUL_ADD_KHR: u32 = 4459;
+        match opcode {
+            OP_LINE | OP_NO_LINE | OP_VARIABLE | OP_LOOP_MERGE | OP_SELECTION_MERGE | OP_LABEL
+            | OP_BRANCH | OP_RETURN | OP_UNREACHABLE => {}
+            OP_EXT_INST => {
+                for (k, &word) in w.iter().enumerate().skip(5) {
+                    f(k, word);
+                }
+            }
+            OP_LOAD | OP_COMPOSITE_EXTRACT => {
+                if w.len() > 3 {
+                    f(3, w[3]);
+                }
+            }
+            OP_STORE | OP_COPY_MEMORY => {
+                if w.len() > 1 {
+                    f(1, w[1]);
+                }
+                if w.len() > 2 {
+                    f(2, w[2]);
+                }
+            }
+            OP_COPY_MEMORY_SIZED | OP_IMAGE_WRITE => {
+                for (k, &word) in w.iter().enumerate().take(4).skip(1) {
+                    f(k, word);
+                }
+            }
+            OP_VECTOR_SHUFFLE | OP_COMPOSITE_INSERT => {
+                if w.len() > 3 {
+                    f(3, w[3]);
+                }
+                if w.len() > 4 {
+                    f(4, w[4]);
+                }
+            }
+            OP_ATOMIC_STORE => {
+                if w.len() > 1 {
+                    f(1, w[1]);
+                }
+                if w.len() > 4 {
+                    f(4, w[4]);
+                }
+            }
+            OP_ATOMIC_FLAG_CLEAR | OP_BRANCH_CONDITIONAL | OP_SWITCH | OP_RETURN_VALUE
+            | OP_LIFETIME_START | OP_LIFETIME_STOP => {
+                if w.len() > 1 {
+                    f(1, w[1]);
+                }
+            }
+            OP_PHI => {
+                let mut k = 3;
+                while k < w.len() {
+                    f(k, w[k]);
+                    k += 2;
+                }
+            }
+            350..=361 => {
+                for (k, &word) in w.iter().enumerate().skip(5) {
+                    f(k, word);
+                }
+            }
+            OP_COOP_MAT_LOAD_KHR | OP_COOP_MAT_MUL_ADD_KHR => {
+                for (k, &word) in w.iter().enumerate().take(6).skip(3) {
+                    f(k, word);
+                }
+            }
+            OP_COOP_MAT_STORE_KHR => {
+                for (k, &word) in w.iter().enumerate().take(5).skip(1) {
+                    f(k, word);
+                }
+            }
+            _ => {
+                for (k, &word) in w.iter().enumerate().skip(3) {
+                    f(k, word);
+                }
+            }
+        }
+    }
+
+    // Identify each function's entry-block insertion point (right after the
+    // entry `OpLabel` and all leading `Function`-scope `OpVariable`s) and the
+    // illegal narrow constants referenced inside that function.
+    let mut fn_of = vec![None::<usize>; instructions.len()];
+    let mut fn_insert_before = Vec::<usize>::new();
+    let mut fn_uses = Vec::<Vec<u32>>::new();
+    let mut cur_fn: Option<usize> = None;
+    let mut in_entry_vars = false;
+    for (idx, i) in instructions.iter().enumerate() {
+        let w = words_of(i);
+        if i.opcode == OP_FUNCTION {
+            let f_idx = fn_insert_before.len();
+            fn_insert_before.push(usize::MAX);
+            fn_uses.push(Vec::new());
+            cur_fn = Some(f_idx);
+            in_entry_vars = false;
+            continue;
+        }
+        if i.opcode == OP_FUNCTION_END {
+            cur_fn = None;
+            in_entry_vars = false;
+            continue;
+        }
+        let Some(f_idx) = cur_fn else {
+            continue;
+        };
+        fn_of[idx] = Some(f_idx);
+        if i.opcode == OP_LABEL && fn_insert_before[f_idx] == usize::MAX {
+            in_entry_vars = true;
+            continue;
+        }
+        if in_entry_vars {
+            if i.opcode == OP_VARIABLE && w.len() >= 4 && w[3] == STORAGE_FUNCTION {
+                continue;
+            }
+            fn_insert_before[f_idx] = idx;
+            in_entry_vars = false;
+        }
+        visit_value_operands(i.opcode, w, |_, word| {
+            if illegal_consts.contains_key(&word) && !fn_uses[f_idx].contains(&word) {
+                fn_uses[f_idx].push(word);
+            }
+        });
+    }
+
+    // Synthesize any needed 32-bit types and constants before the first function,
+    // and allocate per-function conversion result IDs.
+    let mut next_id = module[3];
+    let mut new_globals = Vec::<Vec<u32>>::new();
+
+    // Materialize the 32-bit constant ID for each actually-used illegal narrow constant.
+    let mut wide_const_for_narrow = HashMap::<u32, u32>::new();
+    let mut fn_conversions = vec![HashMap::<u32, u32>::new(); fn_uses.len()];
+    let mut fn_conv_insns = vec![Vec::<[u32; 4]>::new(); fn_uses.len()];
+
+    // Pre-ensure any wide scalar/vector types needed by used narrow constants so
+    // types always precede constants in `new_globals`.
+    for uses in &fn_uses {
+        for &cid in uses {
+            let (wk, vec_count) = match &illegal_consts[&cid] {
+                NarrowConst::Scalar { kind, .. } => (kind.wide_kind(), None),
+                NarrowConst::VectorNull { kind, count, .. }
+                | NarrowConst::VectorComposite { kind, count, .. } => (kind.wide_kind(), Some(*count)),
+            };
+            let elem_ty = *wide_scalar_tys.entry(wk).or_insert_with(|| {
+                let tid = next_id;
+                next_id += 1;
+                match wk {
+                    WideKind::U32 => new_globals.push(vec![(4u32 << 16) | OP_TYPE_INT, tid, 32, 0]),
+                    WideKind::I32 => new_globals.push(vec![(4u32 << 16) | OP_TYPE_INT, tid, 32, 1]),
+                    WideKind::F32 => new_globals.push(vec![(3u32 << 16) | OP_TYPE_FLOAT, tid, 32]),
+                }
+                tid
+            });
+            if let Some(count) = vec_count {
+                wide_vec_tys.entry((wk, count)).or_insert_with(|| {
+                    let vty = next_id;
+                    next_id += 1;
+                    new_globals.push(vec![(4u32 << 16) | OP_TYPE_VECTOR, vty, elem_ty, count]);
+                    vty
+                });
+            }
+        }
+    }
+
+    for (f_idx, uses) in fn_uses.iter().enumerate() {
+        for &cid in uses {
+            let wide_cid = if let Some(&existing) = wide_const_for_narrow.get(&cid) {
+                existing
+            } else {
+                let nc = &illegal_consts[&cid];
+                let wcid = match nc {
+                    NarrowConst::Scalar { kind, wide_word, .. } => {
+                        let tid = wide_scalar_tys[&kind.wide_kind()];
+                        if let Some(&c) = existing_wide_consts.get(&(tid, *wide_word)) {
+                            c
+                        } else {
+                            let c = next_id;
+                            next_id += 1;
+                            existing_wide_consts.insert((tid, *wide_word), c);
+                            new_globals.push(vec![(4u32 << 16) | OP_CONSTANT, tid, c, *wide_word]);
+                            c
+                        }
+                    }
+                    NarrowConst::VectorNull { kind, count, .. } => {
+                        let vty = wide_vec_tys[&(kind.wide_kind(), *count)];
+                        let c = next_id;
+                        next_id += 1;
+                        new_globals.push(vec![(3u32 << 16) | OP_CONSTANT_NULL, vty, c]);
+                        c
+                    }
+                    NarrowConst::VectorComposite { kind, count, wide_words, .. } => {
+                        let elem_ty = wide_scalar_tys[&kind.wide_kind()];
+                        let vty = wide_vec_tys[&(kind.wide_kind(), *count)];
+                        let mut elem_cids = Vec::with_capacity(wide_words.len());
+                        for &w in wide_words {
+                            let ec = if let Some(&c) = existing_wide_consts.get(&(elem_ty, w)) {
+                                c
+                            } else {
+                                let c = next_id;
+                                next_id += 1;
+                                existing_wide_consts.insert((elem_ty, w), c);
+                                new_globals.push(vec![(4u32 << 16) | OP_CONSTANT, elem_ty, c, w]);
+                                c
+                            };
+                            elem_cids.push(ec);
+                        }
+                        let c = next_id;
+                        next_id += 1;
+                        let mut insn = Vec::with_capacity(3 + elem_cids.len());
+                        insn.push((((3 + elem_cids.len()) as u32) << 16) | OP_CONSTANT_COMPOSITE);
+                        insn.push(vty);
+                        insn.push(c);
+                        insn.extend_from_slice(&elem_cids);
+                        new_globals.push(insn);
+                        c
+                    }
+                };
+                wide_const_for_narrow.insert(cid, wcid);
+                wcid
+            };
+            let nc = &illegal_consts[&cid];
+            let conv_id = next_id;
+            next_id += 1;
+            fn_conversions[f_idx].insert(cid, conv_id);
+            fn_conv_insns[f_idx].push([(4u32 << 16) | nc.convert_op(), nc.narrow_ty(), conv_id, wide_cid]);
+        }
+    }
+
+    let is_annotation_or_name = |op: u32| {
+        matches!(
+            op,
+            OP_NAME
+                | OP_MEMBER_NAME
+                | OP_DECORATE
+                | OP_MEMBER_DECORATE
+                | OP_DECORATE_ID
+                | OP_DECORATE_STRING
+                | OP_MEMBER_DECORATE_STRING
+        )
+    };
+
+    let mut inserted_globals = false;
+    let mut out = Vec::with_capacity(module.len() + new_globals.len() * 4 + 16);
+    out.extend_from_slice(&module[..5]);
+    for (idx, i) in instructions.iter().enumerate() {
+        if illegal_indices.contains(&idx) {
+            continue;
+        }
+        let w = words_of(i);
+        if is_annotation_or_name(i.opcode) && w.len() >= 2 && illegal_consts.contains_key(&w[1]) {
+            continue;
+        }
+        if i.opcode == OP_FUNCTION && !inserted_globals {
+            for insn in &new_globals {
+                out.extend_from_slice(insn);
+            }
+            inserted_globals = true;
+        }
+        if let Some(f_idx) = fn_of[idx] {
+            if fn_insert_before[f_idx] == idx {
+                for conv in &fn_conv_insns[f_idx] {
+                    out.extend_from_slice(conv);
+                }
+            }
+            if !fn_conversions[f_idx].is_empty() {
+                let start = out.len();
+                out.extend_from_slice(w);
+                let dst = &mut out[start..start + w.len()];
+                let conv_map = &fn_conversions[f_idx];
+                visit_value_operands(i.opcode, w, |pos, word| {
+                    if let Some(&rep) = conv_map.get(&word) {
+                        dst[pos] = rep;
+                    }
+                });
+                continue;
+            }
+        }
+        out.extend_from_slice(w);
+    }
+    out[3] = next_id;
+    Ok(out)
+}
+
 /// Fold pure integer/boolean constant expressions and substitute known
 /// `OpConstantTrue` / `OpConstantFalse` into `OpBranchConditional` conditions
 /// so `DeadBranchElim` can prune unreachable format/feature branches after
@@ -1616,6 +2225,10 @@ fn promote_function_struct_access_chains(module: &[u32]) -> Result<Vec<u32>, sea
 fn fold_constant_int_bool_branches(module: &[u32]) -> Result<Vec<u32>, seal::MalformedModule> {
     const OP_TYPE_BOOL: u32 = 20;
     const OP_TYPE_INT: u32 = 21;
+    const OP_TYPE_VECTOR: u32 = 23;
+    const OP_TYPE_MATRIX: u32 = 24;
+    const OP_TYPE_ARRAY: u32 = 28;
+    const OP_TYPE_STRUCT: u32 = 30;
     const OP_CONSTANT_TRUE: u32 = 41;
     const OP_CONSTANT_FALSE: u32 = 42;
     const OP_CONSTANT: u32 = 43;
@@ -1658,6 +2271,8 @@ fn fold_constant_int_bool_branches(module: &[u32]) -> Result<Vec<u32>, seal::Mal
     let mut false_id: Option<u32> = None;
     // `int_types[ty] = width` (32 or 64)
     let mut int_types = HashMap::<u32, u32>::new();
+    let mut direct_composite_types = std::collections::HashSet::<u32>::new();
+    let mut vector_component_counts = HashMap::<u32, usize>::new();
     // `(bits, width)` where `bits` is masked to `width` bits
     let mut const_int = HashMap::<u32, (u64, u32)>::new();
     let mut const_bool = HashMap::<u32, bool>::new();
@@ -1669,6 +2284,12 @@ fn fold_constant_int_bool_branches(module: &[u32]) -> Result<Vec<u32>, seal::Mal
             OP_TYPE_BOOL if w.len() >= 2 => bool_ty = Some(w[1]),
             OP_TYPE_INT if w.len() >= 4 && (w[2] == 32 || w[2] == 64) => {
                 int_types.insert(w[1], w[2]);
+            }
+            OP_TYPE_VECTOR if w.len() >= 4 => {
+                vector_component_counts.insert(w[1], w[3] as usize);
+            }
+            OP_TYPE_MATRIX | OP_TYPE_ARRAY | OP_TYPE_STRUCT if w.len() >= 2 => {
+                direct_composite_types.insert(w[1]);
             }
             OP_CONSTANT_TRUE if w.len() >= 3 => {
                 true_id = Some(w[2]);
@@ -1721,7 +2342,13 @@ fn fold_constant_int_bool_branches(module: &[u32]) -> Result<Vec<u32>, seal::Mal
             let w = words_of(i);
             match i.opcode {
                 OP_COMPOSITE_CONSTRUCT if w.len() >= 4 => {
-                    if !composites.contains_key(&w[2]) {
+                    // Only track 1:1 composite constructors: structs, arrays,
+                    // matrices, or vectors whose constituent count equals the
+                    // vector's component count (never sub-vector constructors
+                    // like `ivec4(v2, 0, 1)` where operand index != lane index).
+                    let is_direct_composite = direct_composite_types.contains(&w[1])
+                        || vector_component_counts.get(&w[1]).copied() == Some(w.len() - 3);
+                    if is_direct_composite && !composites.contains_key(&w[2]) {
                         composites.insert(w[2], w[3..].to_vec());
                         changed = true;
                     }
@@ -1892,18 +2519,25 @@ fn fold_constant_int_bool_branches(module: &[u32]) -> Result<Vec<u32>, seal::Mal
         }
     }
 
-    let mut out = module.to_vec();
+    let mut need_true = false;
+    let mut need_false = false;
     let mut folded_any = false;
     for i in &instructions {
         if i.opcode == OP_BRANCH_CONDITIONAL && i.words >= 4 {
             let cond = module[i.start + 1];
             if let Some(&val) = const_bool.get(&cond) {
-                let replacement = if val { true_id } else { false_id };
-                if let Some(rep) = replacement {
-                    if rep != cond {
-                        out[i.start + 1] = rep;
+                if val {
+                    if true_id.is_none() && bool_ty.is_some() {
+                        need_true = true;
+                        folded_any = true;
+                    } else if true_id.is_some_and(|rep| rep != cond) {
                         folded_any = true;
                     }
+                } else if false_id.is_none() && bool_ty.is_some() {
+                    need_false = true;
+                    folded_any = true;
+                } else if false_id.is_some_and(|rep| rep != cond) {
+                    folded_any = true;
                 }
             }
         }
@@ -1911,6 +2545,46 @@ fn fold_constant_int_bool_branches(module: &[u32]) -> Result<Vec<u32>, seal::Mal
     if !folded_any {
         return Ok(module.to_vec());
     }
+
+    let mut next_id = module[3];
+    if need_true {
+        true_id = Some(next_id);
+        next_id += 1;
+    }
+    if need_false {
+        false_id = Some(next_id);
+        next_id += 1;
+    }
+
+    let mut out = Vec::with_capacity(module.len() + 6);
+    out.extend_from_slice(&module[..5]);
+    for i in &instructions {
+        let w = words_of(i);
+        if i.opcode == OP_BRANCH_CONDITIONAL && w.len() >= 4 {
+            let cond = w[1];
+            let rep = const_bool.get(&cond).and_then(|&val| if val { true_id } else { false_id });
+            if let Some(rep) = rep {
+                out.push(w[0]);
+                out.push(rep);
+                out.extend_from_slice(&w[2..]);
+                continue;
+            }
+        }
+        out.extend_from_slice(w);
+        if i.opcode == OP_TYPE_BOOL && w.len() >= 2 && Some(w[1]) == bool_ty {
+            if need_true {
+                out.push((3u32 << 16) | OP_CONSTANT_TRUE);
+                out.push(w[1]);
+                out.push(true_id.unwrap());
+            }
+            if need_false {
+                out.push((3u32 << 16) | OP_CONSTANT_FALSE);
+                out.push(w[1]);
+                out.push(false_id.unwrap());
+            }
+        }
+    }
+    out[3] = next_id;
     Ok(out)
 }
 
@@ -1923,6 +2597,7 @@ fn fold_constant_int_bool_branches(module: &[u32]) -> Result<Vec<u32>, seal::Mal
 /// while strictly leaving `Workgroup`, `Private`, `PhysicalStorageBuffer`,
 /// barriers, atomics, and subgroup operations untouched.
 fn eliminate_dead_function_locals(module: &[u32]) -> Result<Vec<u32>, seal::MalformedModule> {
+    const OP_UNDEF: u32 = 1;
     const OP_NAME: u32 = 5;
     const OP_MEMBER_NAME: u32 = 6;
     const OP_EXT_INST_IMPORT: u32 = 11;
@@ -1941,12 +2616,15 @@ fn eliminate_dead_function_locals(module: &[u32]) -> Result<Vec<u32>, seal::Malf
     const OP_DECORATE_STRING: u32 = 5632;
     const OP_MEMBER_DECORATE_STRING: u32 = 5633;
     const OP_FMA_KHR: u32 = 4427;
+    const GLSL_STD_450_MODF: u32 = 35;
+    const GLSL_STD_450_FREXP: u32 = 51;
     const STORAGE_FUNCTION: u32 = 7;
 
     let instructions = seal::instructions(module)?;
     let words_of = |i: &seal::Instruction| &module[i.start..i.start + i.words];
 
-    // Identify `GLSL.std.450` ext-inst import ID (all GLSL.std.450 ops are pure).
+    // Identify `GLSL.std.450` ext-inst import ID (all ops are pure except
+    // `Modf` and `Frexp`, which write through a pointer operand).
     let mut glsl_std_450 = std::collections::HashSet::<u32>::new();
     for i in &instructions {
         if i.opcode == OP_EXT_INST_IMPORT {
@@ -1980,12 +2658,18 @@ fn eliminate_dead_function_locals(module: &[u32]) -> Result<Vec<u32>, seal::Malf
     // Strict allowlist of pure side-effect-free SPIR-V opcodes inside a function.
     let is_pure_ssa = |op: u32, w: &[u32], func_ptrs: &std::collections::HashSet<u32>| -> bool {
         match op {
-            // Pure GLSL.std.450 math intrinsics (Fma, Exp, Sqrt, Pack/Unpack, etc.)
-            OP_EXT_INST => w.len() >= 4 && glsl_std_450.contains(&w[3]),
+            // Pure GLSL.std.450 math intrinsics (Fma, Exp, Sqrt, Pack/Unpack, etc.),
+            // excluding `Modf` (35) and `Frexp` (51) which store through a pointer.
+            OP_EXT_INST => {
+                w.len() >= 5
+                    && glsl_std_450.contains(&w[3])
+                    && !matches!(w[4], GLSL_STD_450_MODF | GLSL_STD_450_FREXP)
+            }
             // Loads from Function-scope variables/access-chains only (never Workgroup/PSB)
             OP_LOAD => w.len() == 4 && func_ptrs.contains(&w[3]),
-            // Access chains / copies / composite / vector / conversion / arithmetic / bitwise / logic / cmp / phi / undef
-            44 | 65 | 66 | 77..=83 | 109..=199 | 245 | OP_FMA_KHR => true,
+            // OpUndef, access chains / copies / composite / vector / conversion /
+            // arithmetic / bitwise / logic / cmp / phi / OpFmaKHR.
+            OP_UNDEF | 65 | 66 | 77..=83 | 109..=199 | 245 | OP_FMA_KHR => true,
             _ => false,
         }
     };
@@ -2084,11 +2768,13 @@ fn eliminate_dead_function_locals(module: &[u32]) -> Result<Vec<u32>, seal::Malf
                     }
                 }
                 _ => {
-                    // Conservative scan of operands (skip result type/id where present).
-                    let op_start = if w.len() >= 3 && !matches!(i.opcode, 246..=255 | 224 | 225 | 62..=64) {
-                        3
-                    } else {
-                        1
+                    // Conservative scan of operands (skip result type/id where present;
+                    // no-result-ID instructions start operands at w[1], OpExtInst at w[5]).
+                    let op_start = match i.opcode {
+                        62..=64 | 99 | 224 | 225 | 228 | 246 | 247 | 249..=255 | 320 | 4458 => 1,
+                        OP_EXT_INST => 5,
+                        _ if w.len() >= 3 => 3,
+                        _ => 1,
                     };
                     for &word in &w[op_start.min(w.len())..] {
                         if let Some(&root) = ptr_root.get(&word) {
@@ -2153,9 +2839,10 @@ fn eliminate_dead_function_locals(module: &[u32]) -> Result<Vec<u32>, seal::Malf
             // Start scanning operands after the instruction's own result ID so a
             // definition never marks itself used.
             let start = match i.opcode {
-                // No result ID: OpStore, OpCopyMemory*, OpControlBarrier, OpMemoryBarrier,
-                // OpAtomicStore, branch/switch/return/selection/loop merge, coopMatStore.
-                62..=64 | 224 | 225 | 228 | 246 | 247 | 249..=255 | 4458 => 1,
+                // No result ID: OpStore, OpCopyMemory*, OpImageWrite, OpControlBarrier,
+                // OpMemoryBarrier, OpAtomicStore, OpAtomicFlagClear, branch/switch/return/
+                // selection/loop merge, coopMatStore.
+                62..=64 | 99 | 224 | 225 | 228 | 246 | 247 | 249..=255 | 320 | 4458 => 1,
                 // OpExtInst: w[1]=ty, w[2]=id, w[3]=set, w[4]=opcode_lit, w[5..]=arg IDs.
                 OP_EXT_INST => 5,
                 // OpCompositeExtract: w[1]=ty, w[2]=id, w[3]=composite_id, w[4..]=literal indices.
@@ -4843,5 +5530,184 @@ void main() {
             fn_vars <= 4,
             "dead Function variables must be reclaimed, found {fn_vars}"
         );
+    }
+
+    #[test]
+    fn fold_constant_int_bool_branches_does_not_flatten_subvector_construct() {
+        const OP_CONSTANT: u32 = 43;
+        const THEN_SENTINEL: u32 = 0x5A5A_1234;
+        const ELSE_SENTINEL: u32 = 0x1357_2468;
+
+        // `ivec4(v2, 0, 1)` produces `OpCompositeConstruct %v4int %v2 %0 %1`
+        // (3 operands for a 4-component vector). Component index 1 (`.y`) is
+        // `v2.y` (runtime), NOT operand 1 (`0`). Both branches must survive!
+        let glsl = "\
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+layout(local_size_x = 32) in;
+layout(push_constant, scalar) uniform push_t { uint64_t src; uint64_t dst; };
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer in_ivec2_t { ivec2 v; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer out_u32_t { uint v; };
+void helper(ivec2 v2, uint64_t out_addr) {
+    ivec4 v4 = ivec4(v2, 0, 1);
+    uint res;
+    if (v4.y == 0) {
+        res = 0x5A5A1234u;
+    } else {
+        res = 0x13572468u;
+    }
+    out_u32_t(out_addr).v = res;
+}
+void main() {
+    uint tid = gl_LocalInvocationIndex;
+    ivec2 v2 = in_ivec2_t(src + uint64_t(tid) * 8ul).v;
+    helper(v2, dst + uint64_t(tid) * 4ul);
+}
+";
+        let env = crate::seal::Environment {
+            maximal_reconvergence: true,
+            inline_calls: true,
+            ..ENVIRONMENT
+        };
+        let module = compile(glsl, "main", env).expect("subvector construct shader forms");
+        validate(&module).expect("formed module passes spirv-val");
+
+        let insns = seal::instructions(&module).unwrap();
+        let has_then = insns
+            .iter()
+            .any(|i| i.opcode == OP_CONSTANT && i.words == 4 && module[i.start + 3] == THEN_SENTINEL);
+        let has_else = insns
+            .iter()
+            .any(|i| i.opcode == OP_CONSTANT && i.words == 4 && module[i.start + 3] == ELSE_SENTINEL);
+        assert!(
+            has_then && has_else,
+            "ivec4(runtime_v2, 0, 1).y must NOT be folded to 0 (has_then={has_then}, has_else={has_else})"
+        );
+    }
+
+    #[test]
+    fn eliminate_dead_function_locals_preserves_modf_and_frexp_side_effects() {
+        use spirv_tools::assembler::{Assembler, AssemblerOptions};
+
+        const OP_EXT_INST: u32 = 12;
+        const GLSL_STD_450_MODF: u32 = 35;
+        const GLSL_STD_450_FREXP: u32 = 51;
+
+        // Explicitly construct SPIR-V using GLSL.std.450 `Modf` (35) and `Frexp` (51)
+        // whose SSA return values are unused; their only live effects are writing
+        // through their Function-scope pointer operands (`%whole`, `%exp_out`).
+        let asm = "\
+               OpCapability Shader
+               OpCapability VulkanMemoryModel
+          %1 = OpExtInstImport \"GLSL.std.450\"
+               OpMemoryModel Logical Vulkan
+               OpEntryPoint GLCompute %main \"main\" %out_buf
+               OpExecutionMode %main LocalSize 1 1 1
+               OpDecorate %out_block Block
+               OpMemberDecorate %out_block 0 Offset 0
+               OpDecorate %out_buf DescriptorSet 0
+               OpDecorate %out_buf Binding 0
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+        %f32 = OpTypeFloat 32
+        %i32 = OpTypeInt 32 1
+  %out_block = OpTypeStruct %f32
+  %ptr_ssbo  = OpTypePointer StorageBuffer %out_block
+  %ptr_ssbo_f = OpTypePointer StorageBuffer %f32
+   %ptr_fn_f = OpTypePointer Function %f32
+   %ptr_fn_i = OpTypePointer Function %i32
+     %zero_i = OpConstant %i32 0
+        %val = OpConstant %f32 3.5
+    %out_buf = OpVariable %ptr_ssbo StorageBuffer
+       %main = OpFunction %void None %fn
+      %entry = OpLabel
+      %whole = OpVariable %ptr_fn_f Function
+    %exp_out = OpVariable %ptr_fn_i Function
+%unused_frac = OpExtInst %f32 %1 Modf %val %whole
+%unused_mant = OpExtInst %f32 %1 Frexp %val %exp_out
+       %w_ld = OpLoad %f32 %whole
+       %e_ld = OpLoad %i32 %exp_out
+       %e_f  = OpConvertSToF %f32 %e_ld
+        %sum = OpFAdd %f32 %w_ld %e_f
+    %out_ptr = OpAccessChain %ptr_ssbo_f %out_buf %zero_i
+               OpStore %out_ptr %sum
+               OpReturn
+               OpFunctionEnd
+";
+        let assembled = spirv_tools::assembler::create(Some(target()))
+            .assemble(asm, AssemblerOptions::default())
+            .expect("assemble Modf/Frexp module")
+            .as_words()
+            .to_vec();
+        validate(&assembled).expect("input module passes spirv-val");
+
+        let dced = eliminate_dead_function_locals(&assembled).expect("DCE succeeds");
+        validate(&dced).expect("DCE'd module passes spirv-val");
+
+        let insns = seal::instructions(&dced).unwrap();
+        let has_modf = insns
+            .iter()
+            .any(|i| i.opcode == OP_EXT_INST && i.words >= 5 && dced[i.start + 4] == GLSL_STD_450_MODF);
+        let has_frexp = insns
+            .iter()
+            .any(|i| i.opcode == OP_EXT_INST && i.words >= 5 && dced[i.start + 4] == GLSL_STD_450_FREXP);
+        assert!(
+            has_modf && has_frexp,
+            "Modf and Frexp out-parameter side effects must NOT be DCE'd (has_modf={has_modf}, has_frexp={has_frexp})"
+        );
+    }
+
+    /// Regression for v0.3.55 P0 RADV cold-compile blocker:
+    /// Inlining helpers that store compile-time constant 8-/16-bit values
+    /// (`uint8_t(0u)` / `uint16_t(0u)` as in `repack_detail_zero_bytes` ->
+    /// `element_u8_put`) under `StorageBuffer8BitAccess`/`StorageBuffer16BitAccess`
+    /// without `OpCapability Int8`/`Int16` must NOT fold `OpUConvert` into an
+    /// illegal 8-/16-bit `OpConstant` (`Cannot form constants of 8- or 16-bit types`).
+    #[test]
+    fn inline_calls_does_not_form_illegal_8bit_or_16bit_constants() {
+        const OP_FUNCTION_CALL: u32 = 57;
+        let glsl = "\
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_16bit_storage : require
+layout(local_size_x = 32) in;
+layout(push_constant, scalar) uniform push_t { uint64_t dst; uint count; };
+layout(buffer_reference, scalar, buffer_reference_align = 1) buffer wo_u8_t { uint8_t v; };
+layout(buffer_reference, scalar, buffer_reference_align = 2) buffer wo_u16_t { uint16_t v; };
+void put_u8(uint64_t addr, uint value) { wo_u8_t(addr).v = uint8_t(value); }
+void put_u16(uint64_t addr, uint value) { wo_u16_t(addr).v = uint16_t(value); }
+void zero_tail(uint64_t base, uint n) {
+    for (uint i = 0u; i < n; ++i) {
+        put_u8(base + uint64_t(i), 0u);
+        put_u16(base + 64ul + uint64_t(i) * 2ul, 0u);
+    }
+}
+void main() {
+    if (gl_LocalInvocationIndex == 0u) {
+        zero_tail(dst, count);
+    }
+}
+";
+        let env = crate::seal::Environment {
+            maximal_reconvergence: true,
+            inline_calls: true,
+            ..ENVIRONMENT
+        };
+        let module = compile(glsl, "main", env)
+            .expect("inline_calls must form 8-/16-bit constant stores without Int8/Int16 capability");
+        validate(&module).expect("formed module passes spirv-val");
+        let calls = seal::instructions(&module)
+            .unwrap()
+            .iter()
+            .filter(|i| i.opcode == OP_FUNCTION_CALL)
+            .count();
+        assert_eq!(calls, 0, "all helper calls must be inlined");
     }
 }

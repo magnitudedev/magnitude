@@ -6841,3 +6841,148 @@ fn issue_724_inline_calls_spirv_word_budget_and_validation() {
         );
     }
 }
+
+/// Regression check for v0.3.55 P0 RADV cold-compile blocker:
+/// Every registered GGUF -> `@rows16` `repack_weight` conversion (including
+/// `gguf_q8_0 -> q8g32s@rows16`, `gguf_q4_k -> q4k@rows16`, `gguf_q2_k`,
+/// `gguf_q3_k`, `gguf_q5_k`, `gguf_q6_k`, `gguf_elastic_1..8`, `gguf_iq*`,
+/// `gguf_mxfp4`, `gguf_nvfp4`, `gguf_f8_*`) plus `import_dense` (`f16`/`bf16`)
+/// must form cleanly under `MESA_ANV_INLINE` (`inline_calls = true`),
+/// `AMD_LLPC` (`merge_maximal_reconvergence_returns = true`), and
+/// `ADRENO_MERGED_INLINE` (both) without hitting spirv-tools
+/// `Cannot form constants of 8- or 16-bit types` or any `spirv-val` error.
+#[test]
+fn issue_724_repack_weight_all_formats_form_under_inline_calls() {
+    use seismic::coverage::{form_requests_on, Configuration, Formation, Forming, Target, Verdict};
+
+    struct InlineModesVerifier;
+    impl Forming for InlineModesVerifier {
+        fn form(&self, formation: Formation<'_>) -> Verdict {
+            let Target::Vulkan(base) = formation.target else {
+                return Verdict::Failed("expected Vulkan target".into());
+            };
+            let mut mesa_inline = base;
+            mesa_inline.maximal_reconvergence = true;
+            mesa_inline.merge_maximal_reconvergence_returns = false;
+            mesa_inline.inline_calls = true;
+
+            let mut amd_llpc = base;
+            amd_llpc.maximal_reconvergence = true;
+            amd_llpc.merge_maximal_reconvergence_returns = true;
+            amd_llpc.inline_calls = false;
+
+            let mut adreno_merged_inline = base;
+            adreno_merged_inline.maximal_reconvergence = true;
+            adreno_merged_inline.merge_maximal_reconvergence_returns = true;
+            adreno_merged_inline.inline_calls = true;
+
+            const OP_FUNCTION_CALL: u32 = 57;
+            for (label, target) in [
+                ("MESA_RADV_INLINE", mesa_inline),
+                ("AMD_LLPC", amd_llpc),
+                ("ADRENO_MERGED_INLINE", adreno_merged_inline),
+            ] {
+                for entry in &formation.program.entries {
+                    let module = match seismic_vulkan::formation::form(
+                        &formation.program.text,
+                        entry,
+                        target.environment(),
+                    ) {
+                        Ok(module) => module,
+                        Err(error) => {
+                            return Verdict::Failed(format!("[{label}] {}: {error}", entry.symbol));
+                        }
+                    };
+                    if let Err(error) = seismic_vulkan::formation::validate(&module) {
+                        return Verdict::Failed(format!(
+                            "[{label}] {} failed spirv-val: {error}",
+                            entry.symbol
+                        ));
+                    }
+                    if target.inline_calls {
+                        let mut at = 5usize;
+                        let mut calls = 0usize;
+                        while at < module.len() {
+                            let words = (module[at] >> 16) as usize;
+                            let opcode = module[at] & 0xffff;
+                            if opcode == OP_FUNCTION_CALL {
+                                calls += 1;
+                            }
+                            at += words;
+                        }
+                        if calls != 0 {
+                            return Verdict::Failed(format!(
+                                "[{label}] {} still has {calls} OpFunctionCall instructions with inline_calls=true",
+                                entry.symbol
+                            ));
+                        }
+                    }
+                }
+            }
+            Verdict::Formed
+        }
+    }
+
+    let module = magnitude_kernels::module().unwrap();
+    let toolchain = Toolchain::open(BackendName::Vulkan).unwrap();
+    let mut requests = Vec::new();
+    for conversion in seismic::cpu::repack::conversions() {
+        if !conversion.target().ends_with("@rows16") {
+            continue;
+        }
+        let source = Element::named(conversion.source()).unwrap();
+        let target = Element::named(conversion.target()).unwrap();
+        requests.push(request("repack_weight", &[("E", source), ("U", target)], &[]));
+    }
+    assert!(
+        requests.len() >= 20,
+        "expected >= 20 GGUF -> rows16 repack_weight conversions, found {}",
+        requests.len()
+    );
+    // Also cover f16/bf16 dense weight import.
+    for (src, dst) in [
+        (Element::f16(), Element::f16()),
+        (Element::bf16(), Element::bf16()),
+        (Element::f32(), Element::f16()),
+        (Element::f32(), Element::bf16()),
+    ] {
+        requests.push(request("import_dense", &[("E", src), ("U", dst)], &[]));
+    }
+
+    let cfg = seismic_vulkan::FormationTarget {
+        subgroup_lanes: 32,
+        float16: true,
+        matrix: false,
+        matrix_hardware: false,
+        wide_accumulators: true,
+        mixed_dot: false,
+        rounding_rte_32: true,
+        denorm_preserve_32: true,
+        subgroup_uniform_control_flow: true,
+        maximal_reconvergence: true,
+        merge_maximal_reconvergence_returns: false,
+        inline_calls: true,
+        ..seismic_vulkan::FormationTarget::FLOOR
+    };
+
+    let results = form_requests_on(
+        &module,
+        &toolchain,
+        &InlineModesVerifier,
+        &requests,
+        &[Configuration::Vulkan(cfg)],
+        &Progress::default(),
+    );
+    let failed: Vec<_> = requests
+        .iter()
+        .zip(results)
+        .filter_map(|(r, res)| res.err().map(|e| format!("{r}: {e:?}")))
+        .collect();
+    assert!(
+        failed.is_empty(),
+        "{} of {} repack/import requests failed:\n{}",
+        failed.len(),
+        requests.len(),
+        failed.join("\n")
+    );
+}
