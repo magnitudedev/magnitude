@@ -70,6 +70,13 @@ describe("searchMentions", () => {
     expect(await search(cwd, "[budget")).toEqual([])
   })
 
+  test("finds a match when ripgrep prints more warnings than a pipe holds", async () => {
+    const cwd = await makeCwd()
+    await writeFile(join(cwd, "budget.csv"), "")
+    await writeFile(join(cwd, ".ignore"), "[z-a]\n".repeat(20_000))
+    expect(await search(cwd, "budget")).toEqual(["budget.csv"])
+  })
+
   test("scopes recent mentions to cwd and relativizes absolute recent paths under cwd", async () => {
     const parent = await makeCwd()
     const projA = join(parent, "proj-a")
