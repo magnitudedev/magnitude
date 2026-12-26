@@ -1015,14 +1015,17 @@ __device__ __forceinline__ void gemv_accumulate(float (&acc)[NB][4], const typen
     }
 }
 
-// An s8 MMA product as F32, exactly: |p| <= 32 * 127 * 128 < 2^22, so
+// d * p of an s8 MMA product p, rounded once: |p| <= 32 * 127 * 128 < 2^22, so
 // p + 1.5 * 2^23 is an integer-valued float whose low mantissa bits are p.
 // The MMAs accumulate onto that bias (`GEMM_S8_BIAS`, their accumulator's
-// initial value), so one F32 subtraction alone replaces the quarter-rate
-// integer-to-float conversion, which bounded the int8 GEMM's fold at about
-// half the s8 MMA rate.
+// initial value), which replaces the quarter-rate integer-to-float conversion,
+// and d * (1.5 * 2^23) is exact for a group's 22-bit scale d
+// (`packets::int8_scale_of`), so one fused multiply-add takes the bias off
+// under the scale. The bias term is a row's own, shared by all its products.
 constexpr int GEMM_S8_BIAS = 0x4B400000;
-__device__ __forceinline__ float gemm_s8_product(int biased) { return __int_as_float(biased) - 12582912.0f; }
+__device__ __forceinline__ float gemm_s8_scaled(float d, int biased) {
+    return seismic_fma_rn(d, __int_as_float(biased), d * -12582912.0f);
+}
 
 // Half h of one k-block of an INT8 GEMV (`gemv_mma_group` over `S8Rows`) for
 // one tile: the swap-AB transpose of `gemm_tile_s8`. The weight's int8
@@ -1055,11 +1058,11 @@ __device__ __forceinline__ void gemv_accumulate_s8(float (&acc)[NB][4], const R 
             const int r = e / 2, col = e % 2;
             if (ONE && col == 1)
                 continue;
-            value[e] = seismic_fma_rn(c.scale[r][group], xs[col].x * gemm_s8_product(p[e]), value[e]);
+            value[e] = seismic_fma_rn(c.scale[r][group], gemm_s8_scaled(xs[col].x, p[e]), value[e]);
             if constexpr (W::HAS_RESIDUAL)
-                value[e] = seismic_fma_rn(c.bias[r][group], xs[col].x * gemm_s8_product(sum[e]), value[e]);
+                value[e] = seismic_fma_rn(c.bias[r][group], gemm_s8_scaled(xs[col].x, sum[e]), value[e]);
             else if constexpr (W::BIAS && W::GROUP < 32)
-                value[e] = seismic_fma_rn(-c.bias[r][group], xs[col].x * gemm_s8_product(sum[e]), value[e]);
+                value[e] = seismic_fma_rn(-c.bias[r][group], gemm_s8_scaled(xs[col].x, sum[e]), value[e]);
             else if constexpr (W::BIAS)
                 value[e] = seismic_fma_rn(-c.bias[r][group], xs[col].y, value[e]);
         }
@@ -5559,7 +5562,7 @@ __device__ __forceinline__ void gemm_s8_sums_half(float (&sums)[2][Shape::MI][2]
             }
 #pragma unroll
             for (int r = 0; r < 2; ++r)
-                sums[part][mi][r] = x[mi][r].x * gemm_s8_product(sum[2 * r]);
+                sums[part][mi][r] = gemm_s8_scaled(x[mi][r].x, sum[2 * r]);
         }
 }
 
@@ -5612,7 +5615,7 @@ __device__ __forceinline__ void gemm_tile_s8_half(float acc[Shape::MI][2][4], co
 #pragma unroll
                 for (int r = 0; r < 2; ++r) {
                     float &value = acc[mi][half][2 * r + c];
-                    value = seismic_fma_rn(k[half][c].x, xm[r].x * gemm_s8_product(p[half][2 * r + c]), value);
+                    value = seismic_fma_rn(k[half][c].x, gemm_s8_scaled(xm[r].x, p[half][2 * r + c]), value);
                     if constexpr (SUMS)
                         value = seismic_fma_rn(k[half][c].y, sums[part][mi][r], value);
                     else if constexpr (W::BIAS)
@@ -5716,7 +5719,7 @@ __device__ __forceinline__ void gemm_tile_s8_half(float acc[Shape::MI][2][4], co
 #pragma unroll
                             for (int r_idx = 0; r_idx < 2; ++r_idx) {
                                 float &value = acc[mi][half][2 * r_idx + c];
-                                value = seismic_fma_rn(k[half][c].y, xm[r_idx].x * gemm_s8_product(p_lo[half][2 * r_idx + c]), value);
+                                value = seismic_fma_rn(k[half][c].y, gemm_s8_scaled(xm[r_idx].x, p_lo[half][2 * r_idx + c]), value);
                             }
                 }
             };
@@ -5946,7 +5949,7 @@ __device__ __forceinline__ void gemm_tile_s8_k64(float acc_a[Shape::MI][2][4], f
 #pragma unroll
                     for (int r = 0; r < 2; ++r) {
                         float &value = acc_a[mi][half][2 * r + c];
-                        value = seismic_fma_rn(ka[half][c].x, x[r].x * gemm_s8_product(p[half][2 * r + c]), value);
+                        value = seismic_fma_rn(ka[half][c].x, gemm_s8_scaled(x[r].x, p[half][2 * r + c]), value);
                         if constexpr (WA::BIAS)
                             value = seismic_fma_rn(ka[half][c].y, x_sum[r], value);
                     }
@@ -5970,7 +5973,7 @@ __device__ __forceinline__ void gemm_tile_s8_k64(float acc_a[Shape::MI][2][4], f
 #pragma unroll
                         for (int r = 0; r < 2; ++r) {
                             float &value = acc_a[mi][half][2 * r + c];
-                            value = seismic_fma_rn(ka[half][c].y, x[r].x * gemm_s8_product(p_lo[half][2 * r + c]), value);
+                            value = seismic_fma_rn(ka[half][c].y, gemm_s8_scaled(x[r].x, p_lo[half][2 * r + c]), value);
                         }
             }
         }
@@ -5994,7 +5997,7 @@ __device__ __forceinline__ void gemm_tile_s8_k64(float acc_a[Shape::MI][2][4], f
 #pragma unroll
                     for (int r = 0; r < 2; ++r) {
                         float &value = acc_b[mi][half][2 * r + c];
-                        value = seismic_fma_rn(kb[half][c].x, x[r].x * gemm_s8_product(p[half][2 * r + c]), value);
+                        value = seismic_fma_rn(kb[half][c].x, gemm_s8_scaled(x[r].x, p[half][2 * r + c]), value);
                         if constexpr (WB::BIAS)
                             value = seismic_fma_rn(kb[half][c].y, x_sum[r], value);
                     }
@@ -6018,7 +6021,7 @@ __device__ __forceinline__ void gemm_tile_s8_k64(float acc_a[Shape::MI][2][4], f
 #pragma unroll
                         for (int r = 0; r < 2; ++r) {
                             float &value = acc_b[mi][half][2 * r + c];
-                            value = seismic_fma_rn(kb[half][c].y, x[r].x * gemm_s8_product(p_lo[half][2 * r + c]), value);
+                            value = seismic_fma_rn(kb[half][c].y, gemm_s8_scaled(x[r].x, p_lo[half][2 * r + c]), value);
                         }
             }
         }
