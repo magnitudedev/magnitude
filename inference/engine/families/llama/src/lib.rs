@@ -34,6 +34,9 @@ use std::{error, fmt};
 /// The family identity every definition this crate builds carries.
 pub const FAMILY_ID: &str = "llama";
 
+/// The architecture of Nanbeige 4.3: `llama` run `num_loops` times over the same weights.
+pub const NANBEIGE: &str = "nanbeige";
+
 /// A feature of a `llama` artifact outside the admitted set: an unknown
 /// key, an admitted key given per layer, rope scaling, a tensor no admitted
 /// role binds, or a head tied to the embedding.
@@ -234,18 +237,27 @@ pub fn inspect_components(
     projector: Option<&Directory>,
     identity: PackageIdentity,
 ) -> Result<ModelDefinition, Error> {
-    match directory
+    let architecture = match directory
         .value("general.architecture")
         .and_then(Value::string)
     {
-        Some(FAMILY_ID) => {}
+        Some(architecture @ (FAMILY_ID | NANBEIGE)) => architecture,
         architecture => return Err(Error::Architecture(architecture.map(str::to_owned))),
-    }
+    };
     if projector.is_some() {
         return Err(Error::Projector);
     }
-    let m = Metadata::new(directory, FAMILY_ID);
+    let m = Metadata::new(directory, architecture);
     m.reject_rope_scaling()?;
+    let loops = match architecture {
+        NANBEIGE => m.bounded_block_count("num_loops")?,
+        _ => 1,
+    };
+    // The decoder has no form for the output norm between loops.
+    if loops > 1 && !m.default_flag("skip_loop_final_norm", false)? {
+        let key = m.key("skip_loop_final_norm");
+        return Err(Error::Unadmitted(vec![Feature::UnknownMetadata(key)]));
+    }
     let block_count = m.bounded_block_count("block_count")?;
     let context_limit = m.integer("context_length")?;
     let hidden = m.integer("embedding_length")?;
@@ -385,7 +397,7 @@ pub fn inspect_components(
                 norm: None,
                 per_layer: None,
             },
-            blocks,
+            blocks: vec![blocks; loops as usize].concat(),
             exit: ExitForm {
                 norm: ExitNorm::Rms(rms(output_norm)),
                 output,
