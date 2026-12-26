@@ -5397,3 +5397,79 @@ fn device_overhead_bytes_from_phase_peaks_immune_to_disjoint_head_and_vision_wei
         "unified device_overhead_bytes must never clamp to 0 when has_head && has_vision"
     );
 }
+
+/// Issue #877 regression: `mesh_rank_overhead` derives disjoint Rank-0 optional
+/// component weights (`max(head, vision)` when head parks for vision on split
+/// discrete GPUs) and strips Rank-0-only `head`/`vision` overhead from peer
+/// ranks (`1..P`).
+#[test]
+fn mesh_rank_overhead_separates_disjoint_rank0_peaks_from_peer_ranks() {
+    const MIB: u64 = 1 << 20;
+    let cuda_topo = recorded::rtx3090();
+    let cuda_exec = executor(&cuda_topo, BackendName::Cuda);
+
+    let target_total = 15_000 * MIB;
+    let head_dev = 1_800 * MIB;
+    let vision_dev = 3_600 * MIB;
+    let head_consts = 16 * MIB;
+    let vision_consts = 24 * MIB;
+    let prepared_target = 1_200 * MIB;
+    let prepared_all = prepared_target + head_consts + vision_consts;
+    let vision_upload = 256 * MIB;
+    let state_slab = 1_024 * MIB;
+    let startup_state = 256 * MIB;
+
+    let components = ComponentDemands {
+        target: ClaimDemand { device: target_total, ..Default::default() },
+        head: ClaimDemand { device: head_dev, ..Default::default() },
+        vision: ClaimDemand { device: vision_dev, ..Default::default() },
+        head_binding_constants: head_consts,
+        vision_binding_constants: vision_consts,
+        head_parkable: true,
+    };
+    let bounds = AssessmentMemoryBounds {
+        graph_bytes: prepared_all - AttestedPrograms::DEVICE_BYTES,
+        graph_upload_bytes: 0,
+        recorded_graph_bytes: 0,
+        recorded_graph_upload_bytes: 0,
+        qualification_peak_bytes: 512 * MIB,
+        target_upload_peak_bytes: 200 * MIB,
+        target_staging_peak_bytes: 200 * MIB,
+        head_upload_peak_bytes: 300 * MIB,
+        component_upload_bytes: vision_upload,
+        vision_runtime_graph: VisionGraphRuntimeBounds::default(),
+        sealed_graph_host_bytes: SealedGraphHostBytes { at_most: 0, at_least: 0 },
+        bound_graph_host_bytes: 0,
+        drafter_graph_host_bytes: 0,
+        host_process: NO_HOST_PROCESS,
+        device_process: NO_DEVICE_PROCESS,
+    };
+    let charge = AssessmentMemoryCharge::compose_components(
+        components,
+        bounds,
+        state_slab,
+        startup_state,
+        0,
+        0,
+        crate::PassLaunches::FLOOR,
+    )
+    .unwrap();
+
+    let mesh_oh = charge.mesh_rank_overhead(&cuda_topo, cuda_exec).unwrap();
+    // On split discrete GPUs with parkable head, head and vision are disjoint:
+    // Rank 0 auxiliary weights must be max(head, vision), NEVER head + vision.
+    assert_eq!(mesh_oh.rank0_auxiliary_weight_bytes, Some(vision_dev));
+    assert_eq!(
+        mesh_oh.rank0_device_overhead_bytes,
+        prepared_target + vision_consts + vision_upload
+    );
+    // Peer ranks (1..P) never host head or vision, so their overhead is strictly
+    // smaller than Rank 0's vision-transient overhead.
+    assert!(
+        mesh_oh.peer_device_overhead_bytes < mesh_oh.rank0_device_overhead_bytes,
+        "peer overhead ({}) must exclude Rank-0 vision/head transients ({})",
+        mesh_oh.peer_device_overhead_bytes,
+        mesh_oh.rank0_device_overhead_bytes
+    );
+    assert_eq!(mesh_oh.peer_device_overhead_bytes, prepared_target);
+}

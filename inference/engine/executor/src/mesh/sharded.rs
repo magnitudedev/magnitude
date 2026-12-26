@@ -16797,16 +16797,24 @@ impl ShardedMeshExecutor {
     /// authority, installing a brief per-rank growth backoff so background
     /// bank polling does not immediately re-expand into the freed VRAM before
     /// the caller's retrying allocation completes.
-    fn reclaim_streamed_banks_for(&mut self, need_bytes: u64) -> u64 {
+    /// Returns `(total_reclaimed_bytes, any_banked_rank_at_floor)`.
+    fn reclaim_streamed_banks_for(&mut self, need_bytes: u64) -> (u64, bool) {
         if !self.has_any_streamed_bank || self.quarantined || need_bytes == 0 {
-            return 0;
+            return (0, false);
         }
         let mut total_reclaimed = 0u64;
+        let mut any_bank_at_floor = false;
         for rank_idx in 0..self.ranks.len() {
-            total_reclaimed =
-                total_reclaimed.saturating_add(self.reclaim_streamed_bank_on_rank(rank_idx, need_bytes));
+            if self.ranks.get(rank_idx).is_none_or(|r| r.bank.is_none()) {
+                continue;
+            }
+            let reclaimed = self.reclaim_streamed_bank_on_rank(rank_idx, need_bytes);
+            if reclaimed == 0 {
+                any_bank_at_floor = true;
+            }
+            total_reclaimed = total_reclaimed.saturating_add(reclaimed);
         }
-        total_reclaimed
+        (total_reclaimed, any_bank_at_floor)
     }
 
     /// Synchronously reclaim evictable host-tier caches (`HostOverflow` first
@@ -16919,16 +16927,27 @@ impl ShardedMeshExecutor {
             return 0;
         };
         let freed_idle = self.reclaim_idle_caches_in_scope(scope.rank, scope.keep_class);
-        let freed_bank = if self.has_any_streamed_bank {
+        let (freed_bank, any_bank_at_floor) = if self.has_any_streamed_bank {
             match scope.rank {
-                Some(r) => self.reclaim_streamed_bank_on_rank(r, need),
+                Some(r) => {
+                    let reclaimed = self.reclaim_streamed_bank_on_rank(r, need);
+                    (reclaimed, reclaimed == 0)
+                }
                 None => self.reclaim_streamed_banks_for(need),
             }
         } else {
-            0
+            (0, false)
         };
         let freed_vram = freed_idle.saturating_add(freed_bank);
         if freed_vram > 0 {
+            // If a prior retry already reclaimed VRAM yet at least one banked
+            // rank is already at VRAM floor (e.g. asymmetric 8+12 GiB under
+            // WDDM shared-aperture / commit pressure, #868), also shed host-tier
+            // caches immediately rather than draining healthy peer VRAM banks
+            // to zero first.
+            if attempt >= 1 && any_bank_at_floor {
+                return freed_vram.saturating_add(self.reclaim_streamed_host_tiers_for(need));
+            }
             return freed_vram;
         }
         // When VRAM caches and expert banks are already at floor (e.g. 18 slots
@@ -17001,7 +17020,7 @@ impl ShardedMeshExecutor {
         }
         let mut returned = self.reclaim_idle_caches_in_scope(None, None);
         if self.has_any_streamed_bank {
-            returned = returned.saturating_add(self.reclaim_streamed_banks_for(256 << 20));
+            returned = returned.saturating_add(self.reclaim_streamed_banks_for(256 << 20).0);
             if returned == 0 {
                 returned = returned.saturating_add(self.reclaim_streamed_host_tiers_for(256 << 20));
             }

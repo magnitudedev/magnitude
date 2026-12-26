@@ -1084,9 +1084,26 @@ impl StoreReservePolicy {
                 policy,
                 fixed_reserve,
             } => {
-                let elastic_bank_budget = clamp_cap(
-                    policy.safe_occupancy(input.total, input.others, input.budget, fixed_reserve),
-                );
+                let phys_safe =
+                    policy.safe_occupancy(input.total, input.others, input.budget, fixed_reserve);
+                let elastic_bank_budget = match input.user_cap {
+                    Some(cap) => {
+                        // A discrete user VRAM cap (`--vram-max` / per-GPU limit)
+                        // bounds total process VRAM, including untracked driver
+                        // and collective pools alongside ledger-tracked blocks.
+                        // Enforce the discrete elastic reserve below `cap` itself
+                        // rather than letting spare physical VRAM above `cap`
+                        // absorb it.
+                        let cap_safe = policy.safe_occupancy(
+                            cap.min(input.total),
+                            0,
+                            cap,
+                            fixed_reserve.min(cap / 4),
+                        );
+                        phys_safe.min(cap_safe)
+                    }
+                    None => phys_safe,
+                };
                 StoreHeadroom {
                     resident_budget,
                     elastic_bank_budget,
@@ -1178,10 +1195,19 @@ impl StoreReservePolicy {
                 let (live_budget, live_left) = input.discrete_live.unwrap_or((0, 0));
                 let safe = policy.safe_occupancy(input.total, input.others, live_budget, fixed_reserve);
                 let reserve = live_budget.saturating_sub(safe);
-                let live = live_left
+                let mut live = live_left
                     .saturating_sub(reserve)
                     .saturating_sub(input.rise)
                     .saturating_sub(demand);
+                if let Some(user_cap) = input.user_cap {
+                    let cap_safe = policy.safe_occupancy(
+                        user_cap.min(input.total),
+                        0,
+                        user_cap,
+                        fixed_reserve.min(user_cap / 4),
+                    );
+                    live = live.min(cap_safe.saturating_sub(used_and_demand));
+                }
                 apply_cap(live)
             }
         }
@@ -1508,5 +1534,50 @@ mod tests {
         assert_eq!(discrete_cuda_elastic_headroom(16 * GIB), 512 * MIB);
         assert_eq!(discrete_cuda_elastic_headroom(32 * GIB), 512 * MIB);
         assert_eq!(discrete_cuda_elastic_headroom(512 * MIB), 128 * MIB);
+    }
+
+    /// Setting a discrete `--vram-max` user cap below physical VRAM (e.g.
+    /// `12 GiB` or `8 GiB` on a `24 GiB` card) must still reserve discrete
+    /// elastic headroom below `user_cap` so untracked driver/collective pools
+    /// do not push total process VRAM past the configured cap.
+    #[test]
+    fn discrete_user_cap_applies_elastic_reserve_below_cap() {
+        let total = 24 * GIB;
+        let others = 400 * MIB;
+        let budget = total - others;
+        let fixed_reserve = discrete_cuda_elastic_headroom(total);
+
+        for cap in [12 * GIB, 8 * GIB] {
+            let input = StoreHeadroomInput {
+                total,
+                capacity: cap,
+                budget,
+                supply_budget: budget,
+                immediate_budget: budget,
+                others,
+                grant: None,
+                unit: 64 * MIB,
+                guarantee: 0,
+                cap: None,
+                user_cap: Some(cap),
+                pressure: None,
+                allow_critical_veto: true,
+            };
+            let h = StoreReservePolicy {
+                kind: StoreReserveKind::Discrete {
+                    policy: DiscreteCacheReservePolicy::Fixed,
+                    fixed_reserve,
+                },
+                max_allocation_bytes: total,
+            }
+            .compute(input);
+            assert_eq!(h.resident_budget, cap);
+            assert!(
+                h.elastic_bank_budget <= cap - fixed_reserve,
+                "discrete elastic_bank_budget ({}) under user_cap ({cap}) must reserve at least fixed_reserve ({fixed_reserve}) below cap",
+                h.elastic_bank_budget
+            );
+            assert_eq!(h.elastic_bank_hold_ceiling, h.elastic_bank_budget);
+        }
     }
 }

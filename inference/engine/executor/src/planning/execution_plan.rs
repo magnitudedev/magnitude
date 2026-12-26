@@ -4358,6 +4358,48 @@ impl<T> BankForm<T> {
         }
         Some(best)
     }
+
+    /// Like [`Self::minimum_floor_and_overhead`], returning the exact per-rank
+    /// disjoint [`crate::MeshRankOverhead`] for multi-GPU placement and
+    /// assessment (preventing Rank-0 `head`/`vision` double-counting and
+    /// peer-rank vision-transient inflation).
+    pub fn minimum_floor_and_mesh_overhead(
+        &self,
+        definition: &ModelDefinition,
+        context_limit: u64,
+        topology: &seismic::DeviceTopology,
+        executor: &seismic::Executor,
+        pricing: crate::platform::GraphPricing,
+    ) -> Option<(u64, crate::MeshRankOverhead)> {
+        let eval = |draft: &ExecutionPlanDraft,
+                    structure: &crate::assessment::StructuralCharge|
+         -> Option<(u64, crate::MeshRankOverhead)> {
+            let bank = draft.load().expert_bank()?;
+            let floor = bank.floor_allocation_bytes(topology, executor).ok()?;
+            let mesh_oh = structure
+                .charge_at_context_with_pricing(definition, context_limit, draft, pricing)
+                .ok()
+                .and_then(|charge| charge.mesh_rank_overhead(topology, executor).ok())?;
+            Some((floor, mesh_oh))
+        };
+        let mut best = eval(&self.form.draft, &self.form.structure)?;
+        let mut best_total = best.0.saturating_add(best.1.rank0_total_extra_bytes());
+        for win in &self.windowed {
+            let Ok(Some((rung, structure))) =
+                win.structure(&self.form.draft, self.experts, definition, &self.form.structure)
+            else {
+                continue;
+            };
+            if let Some(cand) = eval(&rung.draft, structure) {
+                let total = cand.0.saturating_add(cand.1.rank0_total_extra_bytes());
+                if total < best_total {
+                    best = cand;
+                    best_total = total;
+                }
+            }
+        }
+        Some(best)
+    }
 }
 
 impl<T> FloorForms<T> {

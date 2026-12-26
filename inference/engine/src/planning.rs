@@ -879,6 +879,36 @@ pub(crate) fn resolve_explicit_mesh_executors(
     Ok(resolved)
 }
 
+fn safe_mesh_cap_score(ex: &seismic::Executor) -> (u64, u64, u8) {
+    match ex.kind() {
+        seismic::ExecutorKind::DiscreteGpu | seismic::ExecutorKind::IntegratedGpu => {
+            auto_mesh_cap_score(ex)
+        }
+        _ => (0, 0, 0),
+    }
+}
+
+/// Sort `AutoMesh`-selected devices deterministically by discrete priority,
+/// capability score, effective stable VRAM descending, name, and stable
+/// physical identity (`#868`).
+pub(crate) fn sort_auto_mesh_selected(
+    topology: &seismic::DeviceTopology,
+    devices: &mut [SelectedDevice],
+) {
+    devices.sort_by(|a, b| {
+        let a_vram = MemoryBudget::of_selected_stable(a).map_or(0, |mb| mb.available());
+        let b_vram = MemoryBudget::of_selected_stable(b).map_or(0, |mb| mb.available());
+        (a.info.kind() != seismic::ExecutorKind::DiscreteGpu)
+            .cmp(&(b.info.kind() != seismic::ExecutorKind::DiscreteGpu))
+            .then_with(|| safe_mesh_cap_score(&b.info).cmp(&safe_mesh_cap_score(&a.info)))
+            .then_with(|| b_vram.cmp(&a_vram))
+            .then_with(|| a.info.name().cmp(b.info.name()))
+            .then_with(|| {
+                physical_tie_key(topology, &a.info).cmp(&physical_tie_key(topology, &b.info))
+            })
+    });
+}
+
 /// Select all participating devices for `selection` (`P >= 1`).
 pub fn select_mesh_devices_for(
     catalog: &Devices,
@@ -916,6 +946,7 @@ pub fn select_mesh_devices_for(
             for selector in selectors {
                 out.push(select_one(platform::DeviceRequest::Selector(selector))?);
             }
+            sort_auto_mesh_selected(&topology, &mut out);
             Ok(out)
         }
     }
@@ -2363,16 +2394,23 @@ fn resident_ep_fits_per_rank(
 pub(crate) struct PlacementInputParams<'a> {
     pub selected: &'a [SelectedDevice],
     pub budget: &'a magnitude_executor::MeshBudget,
-    /// Per-rank runtime/workspace/graph overhead bytes deducted from each rank's
-    /// `vram_available_bytes` before `solve_placement`.
+    /// Per-device peer (target-only) runtime/workspace/graph overhead bytes
+    /// deducted from each device's `vram_available_bytes` before `solve_placement`.
     pub per_rank_overhead: &'a [u64],
-    /// Optional per-rank banked runtime/workspace/graph overhead bytes for
-    /// bank-streamed MoE candidates. When `Some`, each rank's
+    /// Optional per-device Rank-0 runtime/workspace/graph overhead bytes (used
+    /// whenever a device serves as Rank 0 in `solve_placement`). When `None`,
+    /// Rank 0 uses `per_rank_overhead`.
+    pub per_rank_rank0_overhead: Option<&'a [u64]>,
+    /// Optional per-device peer banked runtime/workspace/graph overhead bytes
+    /// for bank-streamed MoE candidates. When `Some`, each device's
     /// [`magnitude_cost_model::DeviceCapability::streamed_vram_available_bytes`]
     /// is populated as `store.available.saturating_sub(banked_overhead[r])`,
     /// preserving exact per-rank budgets both when `banked_overhead > resident_overhead`
     /// and when `banked_overhead < resident_overhead`.
     pub per_rank_banked_overhead: Option<&'a [u64]>,
+    /// Optional per-device Rank-0 banked overhead bytes for bank-streamed MoE
+    /// candidates. When `None`, Rank 0 uses `per_rank_banked_overhead`.
+    pub per_rank_banked_rank0_overhead: Option<&'a [u64]>,
     /// Per-rank measured [`ExecutorCosts`] (peer `same_device_model` fallback is
     /// applied uniformly when an entry is `None`).
     pub per_rank_costs: &'a [Option<&'a magnitude_executor::assessment::ExecutorCosts>],
@@ -2424,9 +2462,22 @@ pub(crate) fn build_placement_input(
             let elastic_reserve = params.budget.rank_elastic_bank_reserve_bytes(idx);
             let mut cap = device_capability_for_device(dev, avail, costs)
                 .with_elastic_bank_reserve(elastic_reserve);
+            if let Some(rank0_overheads) = params.per_rank_rank0_overhead {
+                let rank0_oh = rank0_overheads.get(idx).copied().unwrap_or(overhead);
+                cap = cap.with_rank0_vram_available(store.available.saturating_sub(rank0_oh));
+            }
             if let Some(banked_overheads) = params.per_rank_banked_overhead {
                 let banked_oh = banked_overheads.get(idx).copied().unwrap_or(overhead);
                 cap = cap.with_streamed_vram_available(store.available.saturating_sub(banked_oh));
+                if let Some(banked_rank0_overheads) = params.per_rank_banked_rank0_overhead {
+                    let banked_r0_oh = banked_rank0_overheads
+                        .get(idx)
+                        .copied()
+                        .unwrap_or(banked_oh);
+                    cap = cap.with_streamed_rank0_vram_available(
+                        store.available.saturating_sub(banked_r0_oh),
+                    );
+                }
             }
             cap
         })
@@ -2446,12 +2497,42 @@ pub(crate) fn build_placement_input(
     }
 }
 
-fn device_overhead_from_structure(
+/// Single-owner memory budget mode shared across static multi-GPU assessment
+/// ([`MeshBudgetMode::Stable`]) and live multi-GPU execution planning
+/// ([`MeshBudgetMode::Live`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MeshBudgetMode {
+    /// Static structural capacity (`MemoryBudget::of_selected_stable`), used
+    /// by assessment and pre-load rank staging.
+    Stable,
+    /// Live available headroom (`MemoryBudget::of_selected_live`), used by
+    /// `plan_mesh_execution` at load time.
+    Live,
+}
+
+/// Derive per-rank [`MemoryBudget`]s and the aggregated [`MeshBudget`] for
+/// `selected` under the explicit [`MeshBudgetMode`].
+pub(crate) fn mesh_budgets_for(
+    selected: &[SelectedDevice],
+    mode: MeshBudgetMode,
+) -> Result<(Vec<MemoryBudget>, magnitude_executor::MeshBudget), PlanError> {
+    let per_rank: Vec<MemoryBudget> = selected
+        .iter()
+        .map(|dev| match mode {
+            MeshBudgetMode::Stable => MemoryBudget::of_selected_stable(dev),
+            MeshBudgetMode::Live => MemoryBudget::of_selected_live(dev),
+        })
+        .collect::<Result<_, _>>()?;
+    let mesh = magnitude_executor::MeshBudget::from_budgets(per_rank.clone())?;
+    Ok((per_rank, mesh))
+}
+
+fn mesh_rank_overhead_from_structure(
     definition: &magnitude_family_contracts::ModelDefinition,
     resident: &magnitude_executor::ExecutionPlanDraft,
     structure: &magnitude_executor::assessment::StructuralCharge,
     dev: &SelectedDevice,
-) -> u64 {
+) -> magnitude_executor::MeshRankOverhead {
     structure
         .charge_at_context_with_pricing(
             definition,
@@ -2462,33 +2543,43 @@ fn device_overhead_from_structure(
         .ok()
         .and_then(|charge| {
             charge
-                .device_overhead_bytes(&dev.reading.topology, &dev.info)
+                .mesh_rank_overhead(&dev.reading.topology, &dev.info)
                 .ok()
         })
-        .unwrap_or(0)
-}
-
-fn device_overhead_for_resident(
-    definition: &magnitude_family_contracts::ModelDefinition,
-    resident: &magnitude_executor::ExecutionPlanDraft,
-    dev: &SelectedDevice,
-) -> u64 {
-    magnitude_executor::assessment::StructuralCharge::of(definition, resident)
-        .ok()
-        .map_or(0, |structure| {
-            device_overhead_from_structure(definition, resident, &structure, dev)
+        .unwrap_or(magnitude_executor::MeshRankOverhead {
+            rank0_auxiliary_weight_bytes: None,
+            rank0_device_overhead_bytes: 0,
+            peer_device_overhead_bytes: 0,
         })
 }
 
-/// Derive the single-owner streamed `ExpertBank` floor VRAM charge and banked
-/// device runtime/workspace/graph overhead from [`ExecutionPlanDraft::floor_forms`]
-/// (matching `assessment.rs` without running a slow unsliced `plan_banked`
-/// search or failing on single-GPU VRAM shortage).
-fn streamed_bank_floor_and_overhead(
+fn mesh_rank_overhead_for_resident(
     definition: &magnitude_family_contracts::ModelDefinition,
     resident: &magnitude_executor::ExecutionPlanDraft,
     dev: &SelectedDevice,
-) -> Option<(u64, u64)> {
+) -> magnitude_executor::MeshRankOverhead {
+    magnitude_executor::assessment::StructuralCharge::of(definition, resident)
+        .ok()
+        .map_or(
+            magnitude_executor::MeshRankOverhead {
+                rank0_auxiliary_weight_bytes: None,
+                rank0_device_overhead_bytes: 0,
+                peer_device_overhead_bytes: 0,
+            },
+            |structure| mesh_rank_overhead_from_structure(definition, resident, &structure, dev),
+        )
+}
+
+/// Derive the single-owner streamed `ExpertBank` floor VRAM charge and disjoint
+/// per-rank [`magnitude_executor::MeshRankOverhead`] from
+/// [`ExecutionPlanDraft::floor_forms`] (matching `assessment.rs` without
+/// running a slow unsliced `plan_banked` search or failing on single-GPU VRAM
+/// shortage).
+fn streamed_bank_floor_and_mesh_overhead(
+    definition: &magnitude_family_contracts::ModelDefinition,
+    resident: &magnitude_executor::ExecutionPlanDraft,
+    dev: &SelectedDevice,
+) -> Option<(u64, magnitude_executor::MeshRankOverhead)> {
     let forms = resident
         .floor_forms(definition, None, |draft| {
             let structure =
@@ -2497,7 +2588,7 @@ fn streamed_bank_floor_and_overhead(
         })
         .ok()?;
     let bank_form = forms.bank()?;
-    bank_form.minimum_floor_and_overhead(
+    bank_form.minimum_floor_and_mesh_overhead(
         definition,
         definition.decoder.context_limit,
         &dev.reading.topology,
@@ -2565,13 +2656,8 @@ pub fn plan_mesh_execution<C: HeldCharge>(
     if sharded_mesh_unsupported_feature(&manifest.definition).is_some() {
         group_links.clear();
     }
-    let per_rank_budgets: Vec<MemoryBudget> = selected
-        .iter()
-        .map(MemoryBudget::of_selected_live)
-        .collect::<Result<_, _>>()
-        .map_err(ExecutionPlanningError::Plan)?;
-    let initial_budget = magnitude_executor::MeshBudget::from_budgets(per_rank_budgets.clone())
-        .map_err(ExecutionPlanningError::Plan)?;
+    let (per_rank_budgets, initial_budget) =
+        mesh_budgets_for(&selected, MeshBudgetMode::Live).map_err(ExecutionPlanningError::Plan)?;
 
     let primary_resident = plan_resident(manifest, &selected[0]).ok();
     let mut model = match primary_resident.as_ref() {
@@ -2605,13 +2691,20 @@ pub fn plan_mesh_execution<C: HeldCharge>(
     let shardable_kv_budget_bytes = target_kv_budget_bytes.saturating_sub(head_kv_bytes);
     model.rank0_unsharded_kv_bytes = head_kv_bytes;
 
-    let primary_overhead = match (primary_resident.as_ref(), primary_structure.as_ref()) {
+    let primary_mesh_oh = match (primary_resident.as_ref(), primary_structure.as_ref()) {
         (Some(resident), Some(structure)) => {
-            device_overhead_from_structure(&manifest.definition, resident, structure, &selected[0])
+            mesh_rank_overhead_from_structure(&manifest.definition, resident, structure, &selected[0])
         }
-        _ => 0,
+        _ => magnitude_executor::MeshRankOverhead {
+            rank0_auxiliary_weight_bytes: None,
+            rank0_device_overhead_bytes: 0,
+            peer_device_overhead_bytes: 0,
+        },
     };
-    let per_rank_overhead: Vec<u64> = selected
+    if let Some(disjoint_aux) = primary_mesh_oh.rank0_auxiliary_weight_bytes {
+        model.rank0_auxiliary_weight_bytes = disjoint_aux;
+    }
+    let per_rank_mesh_overhead: Vec<magnitude_executor::MeshRankOverhead> = selected
         .iter()
         .enumerate()
         .map(|(idx, dev)| {
@@ -2619,35 +2712,20 @@ pub fn plan_mesh_execution<C: HeldCharge>(
                 || (same_device_model(&dev.info, &selected[0].info)
                     && dev.graph_cost == selected[0].graph_cost)
             {
-                primary_overhead
+                primary_mesh_oh
             } else {
-                plan_resident(manifest, dev).ok().map_or(primary_overhead, |res| {
-                    device_overhead_for_resident(&manifest.definition, &res, dev)
-                })
+                plan_resident(manifest, dev)
+                    .ok()
+                    .map_or(primary_mesh_oh, |res| {
+                        mesh_rank_overhead_for_resident(&manifest.definition, &res, dev)
+                    })
             }
         })
         .collect();
-    // Authoritative residency attestation:
-    // - `PlanForm::Whole` forbids streaming (`allow_streamed_experts = false`).
-    // - `PlanForm::Streamed` forces streaming (`streamed_experts = true`),
-    //   propagating `PlanError::Pending` from stored measurements.
-    // - `PlanForm::None` on streaming-capable devices enables streamed MoE
-    //   admission (`allow_streamed_experts = true`) alongside resident
-    //   `ExpertOwned` competition so multi-GPU planning is monotone with `P = 1`
-    //   whenever routed experts exceed aggregate VRAM (while still preferring
-    //   resident `ExpertOwned` whenever it fits and wins on price).
-    // - When `weight_bound` is set without `PlanForm::Streamed`, exclude
-    //   resident-only `ExpertOwned` only if unsliced weights exceed `weight_bound`
-    //   AND per-rank sliced resident EP also fails to fit within per-rank weight
-    //   budgets.
-    // - Always derive exact `min_streamed_bank_bytes` and banked overhead from
-    //   single-owner `ExecutionPlanDraft::floor_forms` (matching `assessment.rs`)
-    //   so `solve_attention` and the feasibility gate see the true 63-layer
-    //   streamed floor without running slow unsliced `plan_banked` probes.
     let forced_whole = matches!(manifest.plan_form, Some(PlanForm::Whole));
     let forced_streamed = matches!(manifest.plan_form, Some(PlanForm::Streamed));
     let mut min_streamed_bank_bytes: Option<u64> = None;
-    let mut per_rank_banked_overhead = per_rank_overhead.clone();
+    let mut per_rank_banked_mesh_overhead = per_rank_mesh_overhead.clone();
     let mut has_banked_overhead = false;
     if model.moe.is_some() {
         let supports_streaming = !forced_whole
@@ -2691,7 +2769,7 @@ pub fn plan_mesh_execution<C: HeldCharge>(
         }
         if selected.len() >= 2 && (supports_streaming || forced_streamed) {
             let primary_banked = primary_resident.as_ref().and_then(|resident| {
-                streamed_bank_floor_and_overhead(&manifest.definition, resident, &selected[0])
+                streamed_bank_floor_and_mesh_overhead(&manifest.definition, resident, &selected[0])
             });
             if let Some((primary_floor, primary_banked_oh)) = primary_banked {
                 has_banked_overhead = true;
@@ -2706,17 +2784,18 @@ pub fn plan_mesh_execution<C: HeldCharge>(
                         plan_resident(manifest, dev)
                             .ok()
                             .and_then(|res| {
-                                streamed_bank_floor_and_overhead(&manifest.definition, &res, dev)
+                                streamed_bank_floor_and_mesh_overhead(
+                                    &manifest.definition,
+                                    &res,
+                                    dev,
+                                )
                             })
                             .unwrap_or((primary_floor, primary_banked_oh))
                     };
                     min_streamed_bank_bytes = Some(
                         min_streamed_bank_bytes.map_or(floor_b, |prev| prev.max(floor_b)),
                     );
-                    // Preserve the exact tightest windowed banked overhead per rank
-                    // (matching `assessment.rs::assess_mesh_pooled_fit`) without
-                    // clamping up to `per_rank_overhead[idx]` when `banked_oh < resident_oh`.
-                    per_rank_banked_overhead[idx] = banked_oh;
+                    per_rank_banked_mesh_overhead[idx] = banked_oh;
                 }
             }
         }
@@ -2756,16 +2835,40 @@ pub fn plan_mesh_execution<C: HeldCharge>(
             }
         }
     }
-    let placement_overhead = if model
+    let per_rank_peer_oh: Vec<u64> = per_rank_mesh_overhead
+        .iter()
+        .map(|oh| oh.peer_device_overhead_bytes)
+        .collect();
+    let per_rank_rank0_oh: Vec<u64> = per_rank_mesh_overhead
+        .iter()
+        .map(|oh| oh.rank0_device_overhead_bytes)
+        .collect();
+    let per_rank_banked_peer_oh: Vec<u64> = per_rank_banked_mesh_overhead
+        .iter()
+        .map(|oh| oh.peer_device_overhead_bytes)
+        .collect();
+    let per_rank_banked_rank0_oh: Vec<u64> = per_rank_banked_mesh_overhead
+        .iter()
+        .map(|oh| oh.rank0_device_overhead_bytes)
+        .collect();
+    let is_forced_streamed_moe = model
         .moe
         .as_ref()
-        .is_some_and(magnitude_cost_model::MoeGeometry::is_bank_streamed)
-    {
-        &per_rank_banked_overhead
+        .is_some_and(magnitude_cost_model::MoeGeometry::is_bank_streamed);
+    let placement_peer_overhead = if is_forced_streamed_moe {
+        &per_rank_banked_peer_oh
     } else {
-        &per_rank_overhead
+        &per_rank_peer_oh
     };
-    let placement_banked_overhead = has_banked_overhead.then_some(per_rank_banked_overhead.as_slice());
+    let placement_rank0_overhead = if is_forced_streamed_moe {
+        &per_rank_banked_rank0_oh
+    } else {
+        &per_rank_rank0_oh
+    };
+    let placement_banked_peer_overhead =
+        has_banked_overhead.then_some(per_rank_banked_peer_oh.as_slice());
+    let placement_banked_rank0_overhead =
+        has_banked_overhead.then_some(per_rank_banked_rank0_oh.as_slice());
     let per_device_costs: Vec<Option<std::sync::Arc<magnitude_executor::assessment::ExecutorCosts>>> =
         selected
             .iter()
@@ -2788,8 +2891,10 @@ pub fn plan_mesh_execution<C: HeldCharge>(
     let input = build_placement_input(PlacementInputParams {
         selected: &selected,
         budget: &initial_budget,
-        per_rank_overhead: placement_overhead,
-        per_rank_banked_overhead: placement_banked_overhead,
+        per_rank_overhead: placement_peer_overhead,
+        per_rank_rank0_overhead: Some(placement_rank0_overhead),
+        per_rank_banked_overhead: placement_banked_peer_overhead,
+        per_rank_banked_rank0_overhead: placement_banked_rank0_overhead,
         per_rank_costs: &per_rank_cost_refs,
         group_links,
         model,
@@ -2819,7 +2924,9 @@ pub fn plan_mesh_execution<C: HeldCharge>(
                 } else {
                     0
                 };
+                cap.rank0_vram_available_bytes = None;
                 cap.streamed_vram_available_bytes = None;
+                cap.streamed_rank0_vram_available_bytes = None;
             }
             magnitude_cost_model::solve_placement(&fallback_input).map_err(|e| {
                 ExecutionPlanningError::Plan(PlanError::ResourcePlanning(e.to_string()))
@@ -2887,8 +2994,8 @@ pub fn plan_mesh_execution<C: HeldCharge>(
                 multi_gpu_infeasible_error(
                     &placement_err,
                     &initial_budget,
-                    &per_rank_overhead,
-                    &per_rank_banked_overhead,
+                    &per_rank_mesh_overhead,
+                    &per_rank_banked_mesh_overhead,
                 )
             } else {
                 None
@@ -2898,8 +3005,8 @@ pub fn plan_mesh_execution<C: HeldCharge>(
                     &input,
                     target_kv_budget_bytes,
                     &initial_budget,
-                    &per_rank_overhead,
-                    &per_rank_banked_overhead,
+                    &per_rank_rank0_oh,
+                    &per_rank_banked_rank0_oh,
                     has_banked_overhead,
                 );
             if try_single {
@@ -2947,15 +3054,22 @@ pub fn plan_mesh_execution<C: HeldCharge>(
         .iter()
         .map(|&idx| per_rank_budgets[idx].clone())
         .collect();
-    let final_overhead = if placement.streamed_experts {
-        &per_rank_banked_overhead
+    let final_mesh_oh = if placement.streamed_experts {
+        &per_rank_banked_mesh_overhead
     } else {
-        &per_rank_overhead
+        &per_rank_mesh_overhead
     };
     let ordered_overheads: Vec<u64> = placement
         .active_devices
         .iter()
-        .map(|&idx| final_overhead[idx])
+        .enumerate()
+        .map(|(rank_pos, &idx)| {
+            if rank_pos == 0 {
+                final_mesh_oh[idx].rank0_device_overhead_bytes
+            } else {
+                final_mesh_oh[idx].peer_device_overhead_bytes
+            }
+        })
         .collect();
     let effective_min_streamed_bank_bytes = if placement.streamed_experts {
         min_streamed_bank_bytes.unwrap_or_else(|| {
@@ -2991,8 +3105,8 @@ pub fn plan_mesh_execution<C: HeldCharge>(
 fn multi_gpu_infeasible_error(
     placement_err: &magnitude_cost_model::PlacementError,
     initial_budget: &magnitude_executor::MeshBudget,
-    per_rank_overhead: &[u64],
-    per_rank_banked_overhead: &[u64],
+    per_rank_mesh_overhead: &[magnitude_executor::MeshRankOverhead],
+    per_rank_banked_mesh_overhead: &[magnitude_executor::MeshRankOverhead],
 ) -> Option<ExecutionPlanningError> {
     let magnitude_cost_model::PlacementError::Infeasible {
         shortage: Some(shortage),
@@ -3004,17 +3118,25 @@ fn multi_gpu_infeasible_error(
     if shortage.active_devices.len() < 2 {
         return None;
     }
-    let oh_for = |dev_idx: usize| -> u64 {
-        if shortage.streamed_experts {
-            per_rank_banked_overhead.get(dev_idx).copied().unwrap_or(0)
+    let oh_for = |rank_pos: usize, dev_idx: usize| -> u64 {
+        let table = if shortage.streamed_experts {
+            per_rank_banked_mesh_overhead
         } else {
-            per_rank_overhead.get(dev_idx).copied().unwrap_or(0)
-        }
+            per_rank_mesh_overhead
+        };
+        table.get(dev_idx).map_or(0, |oh| {
+            if rank_pos == 0 {
+                oh.rank0_device_overhead_bytes
+            } else {
+                oh.peer_device_overhead_bytes
+            }
+        })
     };
     let total_oh: u64 = shortage
         .active_devices
         .iter()
-        .map(|&dev_idx| oh_for(dev_idx))
+        .enumerate()
+        .map(|(rank_pos, &dev_idx)| oh_for(rank_pos, dev_idx))
         .fold(0u64, u64::saturating_add);
     let pooled_required = shortage.total_required_bytes.saturating_add(total_oh);
     let pooled_available: u64 = shortage
@@ -3025,7 +3147,12 @@ fn multi_gpu_infeasible_error(
     let (required, available) = if pooled_required > pooled_available {
         (pooled_required, pooled_available)
     } else {
-        let lim_oh = oh_for(shortage.limiting_device);
+        let lim_pos = shortage
+            .active_devices
+            .iter()
+            .position(|&d| d == shortage.limiting_device)
+            .unwrap_or(0);
+        let lim_oh = oh_for(lim_pos, shortage.limiting_device);
         let lim_req = shortage.limiting_rank_required_bytes.saturating_add(lim_oh);
         let lim_avail = initial_budget
             .devices
@@ -5242,7 +5369,8 @@ mod tests {
 
         let resident = plan_resident(&manifest, &selected[0]).unwrap();
         let geom = model_geometry_from_load(&definition, resident.load());
-        let overhead = device_overhead_for_resident(&definition, &resident, &selected[0]);
+        let overhead = mesh_rank_overhead_for_resident(&definition, &resident, &selected[0])
+            .rank0_device_overhead_bytes;
 
         for p in 1..=4usize {
             let per_rank: Vec<MemoryBudget> = selected[..p]
@@ -5258,7 +5386,9 @@ mod tests {
                 selected: &selected[..p],
                 budget: &mesh_budget,
                 per_rank_overhead: &overheads,
+                per_rank_rank0_overhead: None,
                 per_rank_banked_overhead: None,
+                per_rank_banked_rank0_overhead: None,
                 per_rank_costs: &no_costs,
                 group_links: std::collections::BTreeMap::new(),
                 model: geom.clone(),
@@ -5635,7 +5765,9 @@ mod tests {
             selected: &gpus,
             budget: &mesh_budget,
             per_rank_overhead: &[2 * GIB, 2 * GIB],
+            per_rank_rank0_overhead: None,
             per_rank_banked_overhead: Some(&[GIB, GIB]),
+            per_rank_banked_rank0_overhead: None,
             per_rank_costs: &no_costs,
             group_links: std::collections::BTreeMap::new(),
             model: geom,

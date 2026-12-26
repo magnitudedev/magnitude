@@ -1025,15 +1025,52 @@ fn stage_sharded_mesh_ranks(
         ));
     }
 
-    let rank_has_bank: Vec<bool> = pre_reconcile
+    let mut rank_has_bank: Vec<bool> = pre_reconcile
         .iter()
         .map(|(_, _, _, _, _, _, _, _, planned_load)| planned_load.expert_bank().is_some())
         .collect();
+    let any_banked = rank_has_bank.iter().any(|&b| b);
+    let all_banked = rank_has_bank.iter().all(|&b| b);
+    // If bounded/auto bank planning placed some ranks (e.g. rank 0 carrying
+    // drafter/vision) into a streamed `ExpertBank` while a lighter peer rank
+    // fit `Whole`, uniformly promote non-banked ranks to `PlanForm::Streamed`
+    // before reconciling `shard_plan` rather than failing on mixed ranks.
+    if needs_bank_planning
+        && any_banked
+        && !all_banked
+        && !matches!(manifest.plan_form, Some(magnitude_executor::PlanForm::Whole))
+    {
+        for (
+            idx,
+            (_, _, selected, rank_budget, _, resident_draft, planned_draft, sharded_def, planned_load),
+        ) in pre_reconcile.iter_mut().enumerate()
+        {
+            if !rank_has_bank[idx] {
+                let mut rank_manifest = manifest.clone();
+                rank_manifest.definition = (**sharded_def).clone();
+                rank_manifest.service.prefill =
+                    magnitude_scheduler::PrefillAllowance::Explicit(manifest.service.prefill_tokens());
+                let (charged, _) = crate::planning::plan_banked::<
+                    magnitude_executor::AssessmentMemoryCharge,
+                >(
+                    &rank_manifest,
+                    selected,
+                    (**resident_draft).clone(),
+                    Some(magnitude_executor::PlanForm::Streamed),
+                    rank_budget,
+                )
+                .map_err(|e| planning_load_error(e, selected))?;
+                let promoted = Box::new(charged.into_draft());
+                *planned_load = Box::new(promoted.load().clone());
+                *planned_draft = promoted;
+                rank_has_bank[idx] = planned_load.expert_bank().is_some();
+            }
+        }
+    }
     shard_plan
         .reconcile_streamed_bank(placement, &rank_has_bank)
         .map_err(internal)?;
 
-    let any_banked = rank_has_bank.iter().any(|&b| b);
     let mut staged_ranks = Vec::with_capacity(p);
     for (
         rank,
