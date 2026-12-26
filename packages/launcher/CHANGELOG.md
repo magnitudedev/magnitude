@@ -1,5 +1,39 @@
 # @magnitudedev/cli
 
+## 0.3.55
+
+### Patch Changes
+
+- [#842](https://github.com/magnitudedev/magnitude/pull/842) [`91b5f68`](https://github.com/magnitudedev/magnitude/commit/91b5f68b1595003e3aacad8a18eba72cbe13119d) Thanks [@prajyotdev530](https://github.com/prajyotdev530)! - Restore a custom Claude Code `ANTHROPIC_BASE_URL` on disconnect instead of removing it.
+
+- [#843](https://github.com/magnitudedev/magnitude/pull/843) [`443f25b`](https://github.com/magnitudedev/magnitude/commit/443f25b1e4022a700f51973f4103453556add212) Thanks [@prajyotdev530](https://github.com/prajyotdev530)! - Restore a user's own Cline OpenAI-compatible provider on disconnect instead of deleting it and its API key.
+
+- [`0e6ca7a`](https://github.com/magnitudedev/magnitude/commit/0e6ca7ae213a86ac61c755535f28069c105efd2e) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Eliminate the 27-second measurement bundle-decode stall on startup and show a live hardware benchmark and ranking overlay in Explore.
+
+- [`0e6ca7a`](https://github.com/magnitudedev/magnitude/commit/0e6ca7ae213a86ac61c755535f28069c105efd2e) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Prioritize local models ahead of catalog ladders, persist assessment caches across restarts, and scope servable model invalidation for faster Chat startup.
+
+- [`4956d61`](https://github.com/magnitudedev/magnitude/commit/4956d61abe4b8dd4a0b3e37ff1333a386815a7f9) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Eliminate Vulkan `inline_calls` SPIR-V compilation blowup on Mesa ANV, RADV, and Adreno (cutting `vision_linear` and `dense_expand_gemm` word counts by ~78–80%), bound concurrent Vulkan shader-compile workers to prevent multi-GB compiler RAM spikes, and reconcile `UserStop` drain timeouts so slow GPU steps stop cleanly without triggering `SIGKILL` ([#724](https://github.com/magnitudedev/magnitude/issues/724)).
+
+- [#839](https://github.com/magnitudedev/magnitude/pull/839) [`b53117a`](https://github.com/magnitudedev/magnitude/commit/b53117a542b20fa95d362c5aa6ddbf349ba1ff5e) Thanks [@devesh1011](https://github.com/devesh1011)! - Stop a Linux server that cannot be converted to the CLI-only install from retrying forever and filling the disk ([#777](https://github.com/magnitudedev/magnitude/issues/777))
+
+- [`6347d7d`](https://github.com/magnitudedev/magnitude/commit/6347d7dd3bd620997b56369a69377852313c65ef) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix tool-grammar binding failures on large or deeply nested tool schemas (such as Muse-Glimmer-1.5 hitting the 2000-item Earley row limit) with loop-factored right-oriented Lark rendering and Repeat tail sharing ([#897](https://github.com/magnitudedev/magnitude/issues/897)).
+
+- [`dc2541b`](https://github.com/magnitudedev/magnitude/commit/dc2541b4fcf7b2c167f7e6534760e282610e64a4) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Emit periodic protocol-level SSE keepalive frames every 30s during long prefills across OpenAI Chat Completions, Anthropic Messages, and OpenAI Responses endpoints so streaming clients do not drop idle connections before first token ([#898](https://github.com/magnitudedev/magnitude/issues/898), [#742](https://github.com/magnitudedev/magnitude/issues/742)).
+
+- [`258f53c`](https://github.com/magnitudedev/magnitude/commit/258f53ca0ccf6aaed8075e71166f0d7ac7a79cee) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix duplicate and leaking Linux tray icons on COSMIC and other StatusNotifierWatcher Wayland desktops by waiting for the Linux tray host check before creating the initial tray icon ([#899](https://github.com/magnitudedev/magnitude/issues/899)).
+
+- [`0fa55b9`](https://github.com/magnitudedev/magnitude/commit/0fa55b9a73bb54e052baf3d169601e7562e12085) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Support NVML-free unified-memory CUDA devices such as NVIDIA Jetson Orin by handling missing NVML gracefully, accounting for unified-memory graph costs without full-system OOM, and probing HOST_NUMA allocation granularity ([#900](https://github.com/magnitudedev/magnitude/issues/900)).
+
+- [`60aa474`](https://github.com/magnitudedev/magnitude/commit/60aa474f060e0366ff6c992a254bc952d18b6559) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Reduce Windows WDDM Vulkan `VkDeviceMemory` BDA object count on unified APUs and discrete GPUs, apply the WDDM shared-heap reserve to unified multi-heap APUs, and mark the device lost and invalidate the Vulkan instance on `VK_ERROR_DEVICE_LOST` during shader formation and allocation ([#901](https://github.com/magnitudedev/magnitude/issues/901)).
+
+- [`a990fda`](https://github.com/magnitudedev/magnitude/commit/a990fda6c44ad41d3d259b7fac2a0c47cc1da7cc) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix asymmetric multi-GPU CUDA OOMs with speculative drafters by tie-breaking equal-score Rank-0 and shared-owner placements by minimum spare VRAM, preserving discrete CUDA safety reserves during Stage-2 rebalancing, sharing Rank-0's history pool between drafter and target, honoring device allocation granularity in sharded state planning, and counting drafter KV in static multi-GPU fit ([#903](https://github.com/magnitudedev/magnitude/issues/903)).
+
+- [`53686ee`](https://github.com/magnitudedev/magnitude/commit/53686eec3b9a7e4fe2806c89706b1c7140ff00aa) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Report memory shortages on unified-host carve-out integrated GPUs (such as Windows Intel Arc, AMD APUs, and Adreno) as host RAM rather than discrete GPU VRAM ([#904](https://github.com/magnitudedev/magnitude/issues/904)).
+
+- [#910](https://github.com/magnitudedev/magnitude/pull/910) [`68dfd95`](https://github.com/magnitudedev/magnitude/commit/68dfd9546240c9db3e7433262a44cae68167fe87) Thanks [@devesh1011](https://github.com/devesh1011)! - Let the chat agent read PDF, Word, PowerPoint, Excel and image attachments again
+
+- [#848](https://github.com/magnitudedev/magnitude/pull/848) [`e33d8dc`](https://github.com/magnitudedev/magnitude/commit/e33d8dc43688cefbaf885db9d1cd79163c93b66e) Thanks [@devesh1011](https://github.com/devesh1011)! - Say why an app update check or download failed and what to do about it, and stop retrying a desktop update download whose TLS certificate is not trusted.
+
 ## 0.3.54
 
 ### Patch Changes
