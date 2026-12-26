@@ -6,11 +6,12 @@ use serde_json::{Map, Value};
 
 /// Semantic output in publication order. A stream starts once, then moves
 /// through reasoning, text and tool calls without returning to an earlier phase.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum OutputEvent {
     Started,
     ReasoningDelta(String),
     TextDelta(String),
+    Logprobs(TokenLogprobs),
     ToolCallStarted {
         index: usize,
         /// Unique across responses: see [`tool_call_id`].
@@ -24,6 +25,43 @@ pub enum OutputEvent {
     ToolCallFinished {
         index: usize,
     },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TokenLogprob {
+    pub bytes: Vec<u8>,
+    pub logprob: f32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TokenLogprobs {
+    pub selected: TokenLogprob,
+    pub top: Vec<TokenLogprob>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TextLogprobs {
+    pending: Vec<TokenLogprobs>,
+}
+
+impl TextLogprobs {
+    pub fn observe(&mut self, event: &OutputEvent) -> Vec<TokenLogprobs> {
+        match event {
+            OutputEvent::Started => Vec::new(),
+            OutputEvent::Logprobs(token) => {
+                self.pending.push(token.clone());
+                Vec::new()
+            }
+            OutputEvent::TextDelta(_) => std::mem::take(&mut self.pending),
+            OutputEvent::ReasoningDelta(_)
+            | OutputEvent::ToolCallStarted { .. }
+            | OutputEvent::ToolInputDelta { .. }
+            | OutputEvent::ToolCallFinished { .. } => {
+                self.pending.clear();
+                Vec::new()
+            }
+        }
+    }
 }
 
 /// A published tool call's identity. Clients key tool calls and results by
@@ -125,6 +163,8 @@ pub struct Output {
     pub reasoning: Option<String>,
     pub text: Option<String>,
     pub tool_calls: Vec<ToolCall>,
+    pub logprobs: Vec<TokenLogprobs>,
+    pub text_logprobs: Vec<TokenLogprobs>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -195,6 +235,9 @@ enum JournalState {
         reasoning: String,
         text: String,
         calls: Vec<ToolCallSlot>,
+        logprobs: Vec<TokenLogprobs>,
+        text_logprobs: Vec<TokenLogprobs>,
+        attribution: TextLogprobs,
     },
 }
 
@@ -214,9 +257,16 @@ impl OutputJournal {
                         reasoning: String::new(),
                         text: String::new(),
                         calls: Vec::new(),
+                        logprobs: Vec::new(),
+                        text_logprobs: Vec::new(),
+                        attribution: TextLogprobs::default(),
                     };
                 }
                 JournalState::Active { .. } => return Err(JournalError::DuplicateStart),
+            },
+            OutputEvent::Logprobs(token) => match &mut self.state {
+                JournalState::Active { logprobs, .. } => logprobs.push(token.clone()),
+                JournalState::Unstarted => return Err(JournalError::NotStarted),
             },
             OutputEvent::ReasoningDelta(delta) => {
                 let (reasoning, _, _) = self.advance(Phase::Reasoning)?;
@@ -264,6 +314,14 @@ impl OutputJournal {
                 });
             }
         }
+        if let JournalState::Active {
+            text_logprobs,
+            attribution,
+            ..
+        } = &mut self.state
+        {
+            text_logprobs.extend(attribution.observe(event));
+        }
         Ok(())
     }
 
@@ -276,6 +334,8 @@ impl OutputJournal {
             reasoning,
             text,
             calls,
+            logprobs,
+            text_logprobs,
             ..
         } = self.state
         else {
@@ -297,6 +357,8 @@ impl OutputJournal {
             reasoning: (!reasoning.is_empty()).then_some(reasoning),
             text: (!text.is_empty()).then_some(text),
             tool_calls,
+            logprobs,
+            text_logprobs,
         })
     }
 
@@ -309,6 +371,7 @@ impl OutputJournal {
             reasoning,
             text,
             calls,
+            ..
         } = &mut self.state
         else {
             return Err(JournalError::NotStarted);

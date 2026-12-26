@@ -986,7 +986,7 @@ fn parse_output(
     let tokens = tokenizer.encode(text, SpecialTokens::Recognize).unwrap();
     let mut events = Vec::new();
     for (index, token) in tokens.into_iter().enumerate() {
-        events.extend(stream.feed(&OutputToken { index, token }).unwrap());
+        events.extend(stream.feed(&OutputToken { index, token, logprobs: None }).unwrap());
     }
     events.extend(stream.finish(FinishReason::Stop).unwrap());
     let mut reasoning = String::new();

@@ -357,6 +357,7 @@ struct ExecutionReady {
     interconnect: Option<seismic::InterconnectKind>,
     single_gpu_reason: Option<String>,
     supports_vision: bool,
+    logprobs: bool,
     backend: seismic::BackendName,
     census: AllocationCensus,
 }
@@ -407,6 +408,7 @@ fn build_single_execution_owner(
         ));
     }
     let backend = domain.execution_backend();
+    let logprobs = domain.serves_logprobs();
     let service = resolved_service_limits(&manifest.service, &domain.execution_limits());
     let resources = ResourcePlanSummary::from_plan(&plan).map_err(internal)?;
     let owner = Owner::with_resource_plan(
@@ -431,6 +433,7 @@ fn build_single_execution_owner(
         interconnect,
         single_gpu_reason,
         supports_vision: true,
+        logprobs,
         backend,
         census,
     };
@@ -574,6 +577,7 @@ fn load_mesh_worker(
                 interconnect: loaded.interconnect,
                 single_gpu_reason: None,
                 supports_vision,
+                logprobs: false,
                 backend: loaded.backend,
                 census,
             };
@@ -784,6 +788,7 @@ fn load(
         split_percents: execution_ready.split_percents,
         interconnect: execution_ready.interconnect,
         single_gpu_reason: execution_ready.single_gpu_reason,
+        logprobs: execution_ready.logprobs,
         backend: execution_ready.backend,
         census: execution_ready.census,
     };

@@ -5169,6 +5169,9 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     pub fn execution_backend(&self) -> seismic::BackendName {
         self.execution.device().backend()
     }
+    pub fn serves_logprobs(&self) -> bool {
+        crate::programs::graph::readout::serves_logprobs(self.execution_backend(), self.execution_limits())
+    }
     pub fn resources(&self) -> &ResourceDomain {
         &self.domain
     }

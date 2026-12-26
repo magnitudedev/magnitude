@@ -6150,6 +6150,7 @@ mod termination_tests {
             },
             seed: 42,
             forced_quantum: 4,
+            logprobs: false,
             method,
             end_of_generation: EndOfGeneration::Stop,
             reasoning_budget: None,
@@ -6329,7 +6330,7 @@ mod pending_retention_tests {
         let Ok(RoundStart::Target(round)) = generation.start_round(RequestId(1), 4, FrontGrant::UpTo(0)) else {
             panic!("prompt round")
         };
-        let transition = round.prepare_round_transition(RequestId(1), &[magnitude_generation::TokenId(3)], Vec::new(), None, &mut NoFeatures).unwrap();
+        let transition = round.prepare_round_transition(RequestId(1), &[magnitude_generation::TokenId(3)], Vec::new(), Vec::new(), None, &mut NoFeatures).unwrap();
         let (mut generation, _) = round.commit(transition);
         generation.discard_output();
         assert_eq!(generation.finish_reason(), Some(FinishReason::Length));
@@ -6338,7 +6339,7 @@ mod pending_retention_tests {
         let parked = State::Parked(round, Work::new(vec![work]).unwrap(), Some(Wait { at: AvailabilityEpoch::default(), on: WaitsOn::Memory }));
         assert!(parked.settled().is_none());
         let State::Parked(round, _, _) = parked else { unreachable!() };
-        let transition = round.prepare_round_transition(RequestId(1), &[], Vec::new(), None, &mut NoFeatures).unwrap();
+        let transition = round.prepare_round_transition(RequestId(1), &[], Vec::new(), Vec::new(), None, &mut NoFeatures).unwrap();
         let (generation, _) = round.commit(transition);
         // These are exactly the old publication predicates: all are satisfied
         // before the priming continuation has become eligible to run.
@@ -6461,6 +6462,7 @@ mod claim_tests {
                 shaping: Shaping { temperature: 0.0, ..Default::default() },
                 seed: 0,
                 forced_quantum: 0,
+                logprobs: false,
                 method,
                 end_of_generation: EndOfGeneration::Stop,
                 reasoning_budget: None,
@@ -6548,6 +6550,7 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
                 shaping: Shaping { temperature: 0.0, ..Default::default() },
                 seed: 0,
                 forced_quantum: 0,
+                logprobs: false,
                 method: MethodChoice::Plain,
                 end_of_generation: EndOfGeneration::Stop,
                 reasoning_budget: None,
@@ -6934,6 +6937,7 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
                     shaping: Shaping { temperature: 0.0, ..Default::default() },
                     seed: 0,
                     forced_quantum: 0,
+                    logprobs: false,
                     method: MethodChoice::Mtp { proposals: 2 },
                     end_of_generation: EndOfGeneration::Stop,
                     reasoning_budget: None,
@@ -7067,6 +7071,7 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
                     shaping: Shaping { temperature: 0.0, ..Default::default() },
                     seed: 0,
                     forced_quantum: 0,
+                    logprobs: false,
                     method: MethodChoice::Mtp { proposals: 2 },
                     end_of_generation: EndOfGeneration::Stop,
                     reasoning_budget: None,
@@ -7098,6 +7103,7 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
                         shaping: Shaping { temperature: 0.0, ..Default::default() },
                         seed: 0,
                         forced_quantum: 0,
+                        logprobs: false,
                         method: MethodChoice::Plain,
                         end_of_generation: EndOfGeneration::Stop,
                         reasoning_budget: None,
@@ -7368,6 +7374,7 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
                 shaping: Shaping { temperature: 0.0, ..Default::default() },
                 seed: 0,
                 forced_quantum: 0,
+                logprobs: false,
                 method: MethodChoice::Plain,
                 end_of_generation: EndOfGeneration::Stop,
                 reasoning_budget: None,
@@ -7598,6 +7605,7 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
             shaping: Shaping { temperature: 0.0, ..Default::default() },
             seed: 0,
             forced_quantum: 0,
+            logprobs: false,
             method: MethodChoice::Plain,
             end_of_generation: EndOfGeneration::Stop,
             reasoning_budget: None,
@@ -7621,7 +7629,7 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
         let Ok(RoundStart::Target(round)) = generation.start_round(id, 4, FrontGrant::UpTo(0)) else {
             panic!("prompt target round");
         };
-        let transition = round.prepare_round_transition(id, &[stop], Vec::new(), None, &mut NoFeatures).unwrap();
+        let transition = round.prepare_round_transition(id, &[stop], Vec::new(), Vec::new(), None, &mut NoFeatures).unwrap();
         let (generation, _) = round.commit(transition);
         assert_eq!(generation.finish_reason(), Some(FinishReason::Stop));
         assert!(owes_reconciliation(&record, &generation), "post-stop request owes reconciliation");
@@ -7734,6 +7742,7 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
                 shaping: Shaping { temperature: 0.0, ..Default::default() },
                 seed: 0,
                 forced_quantum: 0,
+                logprobs: false,
                 method: MethodChoice::Plain,
                 end_of_generation: EndOfGeneration::Stop,
                 reasoning_budget: None,
@@ -7800,6 +7809,7 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
                 shaping: Shaping { temperature: 0.0, ..Default::default() },
                 seed: 0,
                 forced_quantum: 0,
+                logprobs: false,
                 method: MethodChoice::Plain,
                 end_of_generation: EndOfGeneration::Stop,
                 reasoning_budget: None,
@@ -7905,6 +7915,7 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
                 shaping: Shaping { temperature: 0.0, ..Default::default() },
                 seed: 0,
                 forced_quantum: 0,
+                logprobs: false,
                 method: MethodChoice::Plain,
                 end_of_generation: EndOfGeneration::Stop,
                 reasoning_budget: None,
@@ -8134,6 +8145,7 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
             shaping: Shaping { temperature: 0.0, ..Default::default() },
             seed: 0,
             forced_quantum: 0,
+            logprobs: false,
             method: MethodChoice::Plain,
             end_of_generation: EndOfGeneration::Stop,
             reasoning_budget: None,
@@ -8745,6 +8757,7 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
                 shaping: Shaping { temperature: 0.0, ..Default::default() },
                 seed: 0,
                 forced_quantum: 0,
+                logprobs: false,
                 method: MethodChoice::Plain,
                 end_of_generation: EndOfGeneration::Stop,
                 reasoning_budget: None,
@@ -9208,6 +9221,7 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
                 shaping: Shaping { temperature: 0.0, ..Default::default() },
                 seed: 0,
                 forced_quantum: 0,
+                logprobs: false,
                 method: MethodChoice::Plain,
                 end_of_generation: EndOfGeneration::Stop,
                 reasoning_budget: None,
@@ -9395,6 +9409,7 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
                 shaping: Shaping { temperature: 0.0, ..Default::default() },
                 seed: 0,
                 forced_quantum: 0,
+                logprobs: false,
                 method: MethodChoice::Plain,
                 end_of_generation: EndOfGeneration::Stop,
                 reasoning_budget: None,
@@ -9600,6 +9615,7 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
                 shaping: Shaping { temperature: 0.0, ..Default::default() },
                 seed: 0,
                 forced_quantum: 0,
+                logprobs: false,
                 method: MethodChoice::Plain,
                 end_of_generation: EndOfGeneration::Stop,
                 reasoning_budget: None,
@@ -9786,6 +9802,7 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
                 shaping: Shaping { temperature: 0.0, ..Default::default() },
                 seed: 0,
                 forced_quantum: 0,
+                logprobs: false,
                 method: MethodChoice::Plain,
                 end_of_generation: EndOfGeneration::Stop,
                 reasoning_budget: None,
@@ -10385,6 +10402,7 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
                     },
                     seed: 1,
                     forced_quantum: 0,
+                    logprobs: false,
                     method: MethodChoice::Plain,
                     end_of_generation: EndOfGeneration::Stop,
                     reasoning_budget: None,
@@ -11186,6 +11204,7 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
                 },
                 seed: 0,
                 forced_quantum: 0,
+                logprobs: false,
                 method: MethodChoice::Plain,
                 end_of_generation: EndOfGeneration::Stop,
                 reasoning_budget: None,
@@ -11525,6 +11544,7 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
                 shaping: Shaping { temperature: 0.0, ..Default::default() },
                 seed: 0,
                 forced_quantum: 0,
+                logprobs: false,
                 method: MethodChoice::Plain,
                 end_of_generation: EndOfGeneration::Stop,
                 reasoning_budget: None,
@@ -11886,6 +11906,7 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
             shaping: Shaping { temperature: 0.0, ..Default::default() },
             seed: 0,
             forced_quantum: 0,
+            logprobs: false,
             method: MethodChoice::Plain,
             end_of_generation: EndOfGeneration::Stop,
             reasoning_budget: None,
@@ -11963,7 +11984,7 @@ mod front_rows_tests {
     /// `round` committed with `samples`, its exact row's selection, and
     /// `chain`, the head launch behind it's.
     fn commit(id: RequestId, round: StartedRound, samples: &[TokenId], chain: Vec<Guess>) -> Generation {
-        let transition = round.prepare_round_transition(id, samples, chain, Some(features()), &mut NoFeatures).unwrap();
+        let transition = round.prepare_round_transition(id, samples, Vec::new(), chain, Some(features()), &mut NoFeatures).unwrap();
         round.commit(transition).0
     }
 
@@ -12355,7 +12376,7 @@ mod front_rows_tests {
         let Membership::Started(round) = built.members.remove(&deep).unwrap().state else {
             panic!("a decode round starts");
         };
-        let transition = round.prepare_round_transition(deep, &[TokenId(5), TokenId(9), TokenId(11)], Vec::new(), Some(features()), &mut Zeros).unwrap();
+        let transition = round.prepare_round_transition(deep, &[TokenId(5), TokenId(9), TokenId(11)], Vec::new(), Vec::new(), Some(features()), &mut Zeros).unwrap();
         let generation = round.commit(transition).0;
         assert_eq!(generation.generated(), [TokenId(3), TokenId(4), TokenId(5), TokenId(9)]);
         assert_eq!(generation.front_guess(), Some(GuessKind::Head), "it drafts its chain first");
@@ -12419,7 +12440,7 @@ mod front_rows_tests {
         };
         // Its first guess stood and its second fell: the pairs of 5 and 9
         // trail the head.
-        let transition = round.prepare_round_transition(trailing, &[TokenId(5), TokenId(9), TokenId(11)], Vec::new(), Some(features()), &mut Zeros).unwrap();
+        let transition = round.prepare_round_transition(trailing, &[TokenId(5), TokenId(9), TokenId(11)], Vec::new(), Vec::new(), Some(features()), &mut Zeros).unwrap();
         let generation = round.commit(transition).0;
         let reserved = reserve(vec![(trailing, generation), (other, with_chain(other, &[]))], 2);
         let fronts = FrontRows::of(reserved.iter().map(|(id, round)| (*id, round.front_guess())), 2, verifying_all).unwrap();

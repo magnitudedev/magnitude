@@ -132,6 +132,39 @@ __device__ __forceinline__ OnlineSoftmax group_online_softmax(OnlineSoftmax valu
     return OnlineSoftmax{maximum, total};
 }
 
+__device__ __forceinline__ OnlineSoftmax slice_online_softmax(const float *line, unsigned long long count,
+                                                              unsigned long long stride, unsigned long long part,
+                                                              unsigned long long parts) {
+    typedef unsigned long long u64;
+    const u64 span = (count + parts - 1) / parts;
+    const u64 begin = min(part * span, count), end = min(begin + span, count);
+    OnlineSoftmax state = OnlineSoftmax::empty();
+    const u64 length = end - begin;
+    const float *slice = line + begin;
+    if (stride == 1ull && (reinterpret_cast<u64>(slice) & 3ull) == 0ull) {
+        const u64 misalign = (reinterpret_cast<u64>(slice) & 15ull) >> 2;
+        const u64 head = misalign == 0ull ? 0ull : min(4ull - misalign, length);
+        if (threadIdx.x < head)
+            state.add(slice[threadIdx.x]);
+        const float *aligned = slice + head;
+        const u64 vec_count = (length - head) & ~3ull;
+        const u64 step4 = static_cast<u64>(blockDim.x) * 4ull;
+        for (u64 i = static_cast<u64>(threadIdx.x) * 4ull; i < vec_count; i += step4) {
+            const float4 v = *reinterpret_cast<const float4 *>(aligned + i);
+            state.add(v.x);
+            state.add(v.y);
+            state.add(v.z);
+            state.add(v.w);
+        }
+        for (u64 i = head + vec_count + threadIdx.x; i < length; i += blockDim.x)
+            state.add(slice[i]);
+    } else {
+        for (u64 i = begin + threadIdx.x; i < end; i += blockDim.x)
+            state.add(line[i * stride]);
+    }
+    return state;
+}
+
 // Maximum of one value per thread, each non-negative or NaN, NaN if any is
 // (a group's peak, `packets::peak_with`), as `group_max`: such values'
 // bits order as the values do with every NaN above +Inf, so integer maxima

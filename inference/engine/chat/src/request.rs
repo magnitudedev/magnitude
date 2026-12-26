@@ -485,6 +485,7 @@ pub struct GenerationControls {
     /// Tokens the request never selects, in addition to the tokenizer's own.
     pub suppressed_tokens: BTreeSet<magnitude_generation::TokenId>,
     pub prompt_cache: PromptCache,
+    pub logprobs: Option<usize>,
 }
 
 /// A generation request: the rendered input plus how to generate from it.

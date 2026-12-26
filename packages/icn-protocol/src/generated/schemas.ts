@@ -340,6 +340,10 @@ export type CandidateVersionProgressEncoded = S.Schema.Encoded<typeof CandidateV
 export const ChatCompletionChoice = S.Struct({
   finish_reason: S.String,
   index: S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)),
+  logprobs: S.optionalWith(
+    S.suspend((): S.Schema<ChoiceLogprobs, ChoiceLogprobsEncoded> => ChoiceLogprobs),
+    { exact: true, as: "Option" },
+  ),
   message: S.suspend((): S.Schema<ChatCompletionMessage, ChatCompletionMessageEncoded> => ChatCompletionMessage),
 })
 export type ChatCompletionChoice = S.Schema.Type<typeof ChatCompletionChoice>
@@ -437,6 +441,7 @@ export const ChatCompletionRequest = S.Struct({
     exact: true,
     as: "Option",
   }),
+  logprobs: S.optionalWith(S.Boolean, { exact: true, as: "Option" }),
   max_completion_tokens: S.optionalWith(S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)), {
     exact: true,
     as: "Option",
@@ -487,6 +492,7 @@ export const ChatCompletionRequest = S.Struct({
     as: "Option",
   }),
   top_k: S.optionalWith(S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)), { exact: true, as: "Option" }),
+  top_logprobs: S.optionalWith(S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)), { exact: true, as: "Option" }),
   top_p: S.optionalWith(S.Number, { exact: true, as: "Option" }),
 })
 export type ChatCompletionRequest = S.Schema.Type<typeof ChatCompletionRequest>
@@ -633,10 +639,20 @@ export const ChatToolRequest = S.Struct({
 export type ChatToolRequest = S.Schema.Type<typeof ChatToolRequest>
 export type ChatToolRequestEncoded = S.Schema.Encoded<typeof ChatToolRequest>
 
+export const ChoiceLogprobs = S.Struct({
+  content: S.Array(S.suspend((): S.Schema<TokenLogprobResponse, TokenLogprobResponseEncoded> => TokenLogprobResponse)),
+})
+export type ChoiceLogprobs = S.Schema.Type<typeof ChoiceLogprobs>
+export type ChoiceLogprobsEncoded = S.Schema.Encoded<typeof ChoiceLogprobs>
+
 export const ChunkChoice = S.Struct({
   delta: S.suspend((): S.Schema<ChunkDelta, ChunkDeltaEncoded> => ChunkDelta),
   finish_reason: S.optionalWith(S.String, { exact: true, as: "Option" }),
   index: S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)),
+  logprobs: S.optionalWith(
+    S.suspend((): S.Schema<ChoiceLogprobs, ChoiceLogprobsEncoded> => ChoiceLogprobs),
+    { exact: true, as: "Option" },
+  ),
 })
 export type ChunkChoice = S.Schema.Type<typeof ChunkChoice>
 export type ChunkChoiceEncoded = S.Schema.Encoded<typeof ChunkChoice>
@@ -3497,6 +3513,10 @@ export const ResponseCreateRequest = S.Struct({
     S.Union(S.Array(S.suspend((): S.Schema<ResponseTool, ResponseToolEncoded> => ResponseTool)), S.Null),
     { exact: true, as: "Option" },
   ),
+  top_logprobs: S.optionalWith(S.Union(S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)), S.Null), {
+    exact: true,
+    as: "Option",
+  }),
   top_p: S.optionalWith(S.Union(S.Number, S.Null), { exact: true, as: "Option" }),
   truncation: S.optionalWith(S.Union(S.String, S.Null), { exact: true, as: "Option" }),
 })
@@ -3699,6 +3719,10 @@ export type ResponseObjectEncoded = S.Schema.Encoded<typeof ResponseObject>
 export const ResponseOutputContent = S.extend(
   S.Struct({
     annotations: S.Array(JsonValue),
+    logprobs: S.optionalWith(
+      S.Array(S.suspend((): S.Schema<TokenLogprobResponse, TokenLogprobResponseEncoded> => TokenLogprobResponse)),
+      { exact: true, as: "Option" },
+    ),
     text: S.String,
     type: S.String,
   }),
@@ -4196,6 +4220,15 @@ export const Timings = S.Struct({
 export type Timings = S.Schema.Type<typeof Timings>
 export type TimingsEncoded = S.Schema.Encoded<typeof Timings>
 
+export const TokenLogprobResponse = S.Struct({
+  bytes: S.Array(S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0))),
+  logprob: S.Number,
+  token: S.String,
+  top_logprobs: S.Array(S.suspend((): S.Schema<TopLogprobResponse, TopLogprobResponseEncoded> => TopLogprobResponse)),
+})
+export type TokenLogprobResponse = S.Schema.Type<typeof TokenLogprobResponse>
+export type TokenLogprobResponseEncoded = S.Schema.Encoded<typeof TokenLogprobResponse>
+
 export const Tool = S.Union(
   S.suspend((): S.Schema<CustomTool, CustomToolEncoded> => CustomTool),
   S.extend(S.Struct({}), S.Record({ key: S.String, value: JsonValue })),
@@ -4242,6 +4275,14 @@ export const ToolResultContent = S.Union(
 )
 export type ToolResultContent = S.Schema.Type<typeof ToolResultContent>
 export type ToolResultContentEncoded = S.Schema.Encoded<typeof ToolResultContent>
+
+export const TopLogprobResponse = S.Struct({
+  bytes: S.Array(S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0))),
+  logprob: S.Number,
+  token: S.String,
+})
+export type TopLogprobResponse = S.Schema.Type<typeof TopLogprobResponse>
+export type TopLogprobResponseEncoded = S.Schema.Encoded<typeof TopLogprobResponse>
 
 export const UnrecognizedUnsupportedReason = S.extend(
   S.Struct({

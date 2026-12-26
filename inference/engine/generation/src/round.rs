@@ -2,7 +2,7 @@ use crate::{
     accept_prefix, verification_selects, Constraint, Demand, MethodRequirements, Sampling,
     SelectSpec, Shaping, TokenId, WorkKind,
 };
-use magnitude_executor::{AheadVerdict, ChainEntry, ConditioningRef, FrontRow, Guess, Operation, PhysicalDecision, Priming, RequestId, RowResult, Rows, Selected, TwoRowDecode};
+use magnitude_executor::{AheadVerdict, ChainEntry, ConditioningRef, FrontRow, Guess, Operation, PhysicalDecision, Priming, RequestId, RowResult, Rows, Selected, SelectionLogprobs, TwoRowDecode};
 use std::collections::BTreeSet;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -65,6 +65,20 @@ impl RoundForward {
             });
         }
         selected.into_iter().map(selected_token).collect()
+    }
+
+    pub fn selection_logprobs(&self, rows: &[RowResult]) -> Result<Vec<SelectionLogprobs>, String> {
+        if !self.demand.contains(Demand::LOGPROBS) {
+            return Ok(Vec::new());
+        }
+        rows.iter()
+            .filter(|row| row.selected.is_some())
+            .map(|row| {
+                row.logprobs
+                    .clone()
+                    .ok_or_else(|| "a selection demanding log-probabilities returned none".to_owned())
+            })
+            .collect()
     }
 }
 
@@ -306,6 +320,13 @@ impl RoundState {
 
     pub fn forward(&self) -> &RoundForward {
         &self.forward
+    }
+
+    pub fn with_logprobs(mut self, logprobs: bool) -> Self {
+        if logprobs && !self.forward.selects.is_empty() {
+            self.forward.demand = self.forward.demand | Demand::LOGPROBS;
+        }
+        self
     }
 
     /// Maximum tokens this round can accept after its target work completes.

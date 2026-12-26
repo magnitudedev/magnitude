@@ -146,6 +146,7 @@ fn generate(engine: &ReadyEngine, tokens: usize) -> Result<(Vec<TokenId>, Finish
         },
         seed: 0,
         forced_quantum: 0,
+        logprobs: false,
         method,
         end_of_generation: EndOfGeneration::Suppress,
         reasoning_budget: None,

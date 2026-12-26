@@ -4,6 +4,23 @@
 // `cuda/lib/core/reduce.cuh` and `vulkan/lib/core/reduce.glsl`.
 
 pub use seismic::cpu::reduce::{argmax, dot, max, sum, sum_squares};
+use seismic::cpu::reduce::{LANES, combine};
+
+#[inline(always)]
+pub fn sum_exp(values: &[f32], shift: f32) -> f32 {
+    let mut lanes = [0.0f32; LANES];
+    let chunks = values.chunks_exact(LANES);
+    let tail = chunks.remainder();
+    for chunk in chunks {
+        for lane in 0..LANES {
+            lanes[lane] += (chunk[lane] - shift).exp();
+        }
+    }
+    for (lane, &value) in tail.iter().enumerate() {
+        lanes[lane] += (value - shift).exp();
+    }
+    combine(lanes)
+}
 
 /// `1 / sqrt(sum(x^2) / len + epsilon)`: the RMS normalization factor of a
 /// row. The portable bodies sum the squares in any order.

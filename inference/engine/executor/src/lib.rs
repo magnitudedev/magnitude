@@ -167,7 +167,8 @@ pub use native::{
 pub use operation::{
     AheadVerdict, ChainEntry, CommittedClass, DraftForm, DraftShape, ExecutableKind, FeatureReader, FeatureRows, FeatureSpan, FrontKind, FrontRow, FrontRows, Guess, GuessKind, HeadFeatures,
     HeadPhase, Operation, OperationError, Outcome, Priming, RequestId,
-    ResourceDomainId, RowResult, Rows, Sampling, SelectSpec, Selected, Shaping, TokenId, WorkKind,
+    ResourceDomainId, RowResult, Rows, Sampling, SelectSpec, Selected, SelectionLogprobs, Shaping,
+    TOP_LOGPROBS, TokenId, WorkKind,
 };
 pub use two_row::{BuiltForm, CHAINED_ROWS, FrontGrant, FrontPass, TwoRowDecode, fronted_requests};
 pub use operators::routed::{

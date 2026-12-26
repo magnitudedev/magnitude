@@ -425,6 +425,7 @@ pub fn adapt(request: MessagesRequest) -> Result<AdaptedRequest, ApiError> {
                 reasoning_budget: adapted.reasoning_budget,
                 suppressed_tokens: BTreeSet::new(),
                 prompt_cache: PromptCache::Allowed { partition },
+                logprobs: None,
             },
         },
         stream: request.stream,
@@ -1129,7 +1130,7 @@ impl StreamProjector {
 
     async fn observe(&mut self, event: OutputEvent) -> Result<(), ProjectionError> {
         match event {
-            OutputEvent::Started => {}
+            OutputEvent::Started | OutputEvent::Logprobs(_) => {}
             OutputEvent::ToolCallFinished { index } => {
                 let position = self
                     .open_position(OpenBlock::ToolUse { tool_index: index })

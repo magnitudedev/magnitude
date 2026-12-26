@@ -23,7 +23,9 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use futures_util::{SinkExt, Stream, StreamExt};
 use futures_util::stream::SplitSink;
-use magnitude_chat::output::{Completion, Output, OutputEvent, Progress, Termination};
+use magnitude_chat::output::{
+    Completion, Output, OutputEvent, Progress, Termination, TextLogprobs, TokenLogprobs,
+};
 use magnitude_chat::request::{
     AssistantTurn, Conversation, Entry, GenerationControls, OutputFormat, PromptCache,
     ToolCall, ToolDefinition, ToolExchange, ToolResultPart, Tools, UserPart,
@@ -38,7 +40,8 @@ use utoipa::openapi::schema::AnyOfBuilder;
 use utoipa::{PartialSchema, ToSchema};
 
 use crate::chat::{
-    ChatCompletionProgress, ReasoningEffortRequest, admitted, collect, ended_without_outcome,
+    ChatCompletionProgress, ReasoningEffortRequest, TokenLogprobResponse, admitted, collect,
+    ended_without_outcome, logprob_entries,
     progress_value,
 };
 use crate::error::{ApiError, ApiErrorBody, ErrorResponse, ServingError};
@@ -65,6 +68,8 @@ pub use schema::{
 };
 
 const LOCAL_COMPACTION_PREFIX: &str = "mag_cmp_v1:";
+
+const INCLUDE_LOGPROBS: &str = "message.output_text.logprobs";
 
 const COMPACTION_SUMMARIZATION_PROMPT: &str = "\
 You are performing a context checkpoint compaction so the assistant can continue this session cleanly in a fresh context window. \
@@ -120,6 +125,7 @@ mod schema {
         pub store: Option<bool>,
         pub metadata: Option<Map<String, Value>>,
         pub include: Option<Vec<String>>,
+        pub top_logprobs: Option<u8>,
         pub client_metadata: Option<Map<String, Value>>,
         pub previous_response_id: Option<String>,
         pub prompt_cache_key: Option<String>,
@@ -215,6 +221,9 @@ mod schema {
         pub r#type: &'static str,
         pub text: String,
         pub annotations: Vec<Value>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[schema(nullable = false)]
+        pub logprobs: Option<Vec<TokenLogprobResponse>>,
     }
 
     #[derive(Debug, Serialize, ToSchema)]
@@ -522,20 +531,24 @@ pub(crate) fn message_item(
     id: String,
     status: &'static str,
     text: Option<String>,
+    logprobs: Option<Vec<TokenLogprobs>>,
 ) -> ResponseOutputItem {
     ResponseOutputItem::Message {
         id,
         status,
         role: "assistant",
         content: text
-            .map(|text| {
-                vec![ResponseOutputContent {
-                    r#type: "output_text",
-                    text,
-                    annotations: Vec::new(),
-                }]
-            })
+            .map(|text| vec![output_text(text, logprobs)])
             .unwrap_or_default(),
+    }
+}
+
+fn output_text(text: String, logprobs: Option<Vec<TokenLogprobs>>) -> ResponseOutputContent {
+    ResponseOutputContent {
+        r#type: "output_text",
+        text,
+        annotations: Vec::new(),
+        logprobs: logprobs.map(logprob_entries),
     }
 }
 
@@ -607,6 +620,7 @@ pub fn from_result(
                 format!("msg_{suffix}"),
                 "completed",
                 Some(text.clone()),
+                projection.logprobs.then(|| output.text_logprobs.clone()),
             ));
         }
         items.extend(output.tool_calls.iter().map(|call| {
@@ -680,6 +694,7 @@ pub struct ResponseProjection {
     truncation: String,
     metadata: Map<String, Value>,
     compaction: bool,
+    logprobs: bool,
 }
 
 macro_rules! json_object {
@@ -730,6 +745,8 @@ pub(crate) struct StreamProjector {
     tool_calls: Vec<ProjectedToolCall>,
     projection: ResponseProjection,
     concluded: oneshot::Sender<Vec<Value>>,
+    text_logprobs: TextLogprobs,
+    message_logprobs: Vec<TokenLogprobs>,
 }
 
 /// The stream consumer is gone; the generation is dropped (cancelled).
@@ -757,7 +774,20 @@ impl StreamProjector {
             tool_calls: Vec::new(),
             projection,
             concluded,
+            text_logprobs: TextLogprobs::default(),
+            message_logprobs: Vec::new(),
         }
+    }
+
+    fn with_logprobs(&self, mut data: Map<String, Value>, logprobs: &[TokenLogprobs]) -> Map<String, Value> {
+        if self.projection.logprobs {
+            data.insert(
+                "logprobs".into(),
+                serde_json::to_value(logprob_entries(logprobs.to_vec()))
+                    .expect("log-probabilities are serializable"),
+            );
+        }
+        data
     }
 
     pub(crate) fn set_model(&mut self, model: String) {
@@ -822,6 +852,7 @@ impl StreamProjector {
     }
 
     async fn observe(&mut self, event: OutputEvent) -> Result<(), ProjectionError> {
+        let delta_logprobs = self.text_logprobs.observe(&event);
         if self.projection.compaction {
             match event {
                 OutputEvent::ReasoningDelta(text) => match &mut self.reasoning {
@@ -845,12 +876,13 @@ impl StreamProjector {
                 OutputEvent::Started
                 | OutputEvent::ToolCallStarted { .. }
                 | OutputEvent::ToolInputDelta { .. }
-                | OutputEvent::ToolCallFinished { .. } => {}
+                | OutputEvent::ToolCallFinished { .. }
+                | OutputEvent::Logprobs(_) => {}
             }
             return Ok(());
         }
         match event {
-            OutputEvent::Started => {}
+            OutputEvent::Started | OutputEvent::Logprobs(_) => {}
             OutputEvent::ToolCallFinished { index } => {
                 self.tool_call_mut(index)?.status = ToolCallStatus::Completed;
             }
@@ -898,7 +930,7 @@ impl StreamProjector {
                             output_index,
                             text: text.clone(),
                         });
-                        let item = message_item(self.message_id.clone(), "in_progress", None);
+                        let item = message_item(self.message_id.clone(), "in_progress", None, None);
                         self.send(
                             "response.output_item.added",
                             json_object! { "output_index": output_index, "item": item },
@@ -910,27 +942,27 @@ impl StreamProjector {
                                 "item_id": self.message_id,
                                 "output_index": output_index,
                                 "content_index": 0,
-                                "part": ResponseOutputContent {
-                                    r#type: "output_text",
-                                    text: String::new(),
-                                    annotations: Vec::new(),
-                                },
+                                "part": output_text(
+                                    String::new(),
+                                    self.projection.logprobs.then(Vec::new),
+                                ),
                             },
                         )
                         .await?;
                         output_index
                     }
                 };
-                self.send(
-                    "response.output_text.delta",
+                let delta = self.with_logprobs(
                     json_object! {
                         "item_id": self.message_id,
                         "output_index": output_index,
                         "content_index": 0,
                         "delta": text,
                     },
-                )
-                .await?;
+                    &delta_logprobs,
+                );
+                self.message_logprobs.extend(delta_logprobs);
+                self.send("response.output_text.delta", delta).await?;
             }
             OutputEvent::ToolCallStarted { index, id, name } => {
                 let output_index = self.next_output_index();
@@ -1062,20 +1094,22 @@ impl StreamProjector {
                     (item, true)
                 }
                 ProjectedItem::Message { text } => {
-                    self.send(
-                        "response.output_text.done",
+                    let logprobs = std::mem::take(&mut self.message_logprobs);
+                    let done = self.with_logprobs(
                         json_object! {
                             "item_id": self.message_id,
                             "output_index": index,
                             "content_index": 0,
                             "text": text,
                         },
-                    )
-                    .await?;
+                        &logprobs,
+                    );
+                    self.send("response.output_text.done", done).await?;
                     let item = serde_json::to_value(message_item(
                         self.message_id.clone(),
                         "completed",
                         Some(text),
+                        self.projection.logprobs.then_some(logprobs),
                     ))
                     .expect("output item is serializable");
                     self.send(
@@ -1377,6 +1411,11 @@ pub fn adapt(request: ResponseCreateRequest) -> Result<AdaptedResponseRequest, A
         return Err(ApiError::invalid("automatic truncation is not supported"));
     }
     let partition = crate::chat::cache_salt(request.cache_salt)?;
+    let logprobs = crate::chat::requested_logprobs(
+        projection.logprobs,
+        request.top_logprobs,
+        INCLUDE_LOGPROBS,
+    )?;
     let (conversation, compaction) = context(request.instructions, request.input)?;
     projection.compaction = compaction;
     let mut definitions = Vec::new();
@@ -1481,6 +1520,7 @@ pub fn adapt(request: ResponseCreateRequest) -> Result<AdaptedResponseRequest, A
                 reasoning_budget: None,
                 suppressed_tokens: BTreeSet::new(),
                 prompt_cache: PromptCache::Allowed { partition },
+                logprobs,
             },
         },
         projection,
@@ -1559,7 +1599,17 @@ fn response_projection(request: &ResponseCreateRequest) -> ResponseProjection {
             .unwrap_or_else(|| "disabled".into()),
         metadata: request.metadata.clone().unwrap_or_default(),
         compaction: false,
+        logprobs: includes_logprobs(request),
     }
+}
+
+fn includes_logprobs(request: &ResponseCreateRequest) -> bool {
+    request
+        .include
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .any(|include| include == INCLUDE_LOGPROBS)
 }
 
 fn joined(parts: &mut Vec<String>) -> Option<String> {
@@ -2800,6 +2850,8 @@ mod websocket_tests {
             reasoning: Some("think".into()),
             text: Some("answer".into()),
             tool_calls: Vec::new(),
+            logprobs: Vec::new(),
+            text_logprobs: Vec::new(),
         };
         let completion = Completion {
             usage: TokenUsage::default(),
@@ -2868,6 +2920,8 @@ mod websocket_tests {
             reasoning: Some("thinking".into()),
             text: Some("Session summary: STAGE_NAME is ALPHA_42.".into()),
             tool_calls: Vec::new(),
+            logprobs: Vec::new(),
+            text_logprobs: Vec::new(),
         };
         let completion = Completion {
             usage: TokenUsage::default(),
@@ -2985,5 +3039,78 @@ mod websocket_tests {
         assert_eq!(next.input.len(), 2);
         assert_eq!(next.input[0]["type"], "compaction");
         assert_eq!(next.input[1]["role"], "user");
+    }
+
+    #[tokio::test]
+    async fn output_text_logprobs_cover_its_tokens_in_the_response_and_the_stream() {
+        use magnitude_chat::output::{GenerationTimings, OutputJournal, TokenLogprob, TokenUsage};
+
+        let token = |text: &str, logprob| TokenLogprobs {
+            selected: TokenLogprob { bytes: text.as_bytes().to_vec(), logprob },
+            top: vec![TokenLogprob { bytes: b"x".to_vec(), logprob: -3.0 }],
+        };
+        let events = [
+            OutputEvent::Started,
+            OutputEvent::Logprobs(token("think", -0.5)),
+            OutputEvent::ReasoningDelta("think".into()),
+            OutputEvent::Logprobs(token("an", -0.25)),
+            OutputEvent::TextDelta("an".into()),
+            OutputEvent::Logprobs(token("swer", -0.125)),
+            OutputEvent::TextDelta("swer".into()),
+        ];
+        let request: ResponseCreateRequest = serde_json::from_value(serde_json::json!({
+            "input": "hello",
+            "include": [INCLUDE_LOGPROBS],
+            "top_logprobs": 1,
+        }))
+        .unwrap();
+        let adapted = adapt(request).unwrap_or_else(|error| panic!("{}", error.body.message));
+        assert_eq!(adapted.request.controls.logprobs, Some(1));
+        let completion = Completion {
+            usage: TokenUsage::default(),
+            termination: Termination::Natural,
+            timings: GenerationTimings::default(),
+        };
+        let expected = serde_json::json!([
+            { "token": "an", "logprob": -0.25, "bytes": b"an", "top_logprobs": [{ "token": "x", "logprob": -3.0, "bytes": b"x" }] },
+            { "token": "swer", "logprob": -0.125, "bytes": b"swer", "top_logprobs": [{ "token": "x", "logprob": -3.0, "bytes": b"x" }] },
+        ]);
+
+        let mut journal = OutputJournal::default();
+        for event in &events {
+            journal.push(event).unwrap();
+        }
+        let output = journal.finish(&Termination::Natural).unwrap();
+        let response = from_result("resp_lp", 0, "local-model", &adapted.projection, &output, &completion);
+        let response = serde_json::to_value(&response.output).unwrap();
+        assert_eq!(response[1]["content"][0]["logprobs"], expected);
+
+        let (tx, rx) = mpsc::channel(32);
+        let (concluded_tx, concluded_rx) = oneshot::channel();
+        let mut projector = StreamProjector::new(
+            "resp_lp".into(),
+            0,
+            "local-model".into(),
+            tx,
+            adapted.projection.clone(),
+            concluded_tx,
+        );
+        for event in events {
+            assert!(projector.observe(event).await.is_ok());
+        }
+        assert!(projector.finish(&completion).await.is_ok());
+        assert_eq!(concluded_rx.await.unwrap()[1]["content"][0]["logprobs"], expected);
+        let mut stream = ResponseEvents::new(rx);
+        let mut deltas = Vec::new();
+        let mut done = None;
+        while let Some(event) = stream.recv().await {
+            match event["type"].as_str().unwrap() {
+                "response.output_text.delta" => deltas.extend(event["logprobs"].as_array().unwrap().clone()),
+                "response.output_text.done" => done = Some(event["logprobs"].clone()),
+                _ => {}
+            }
+        }
+        assert_eq!(Value::Array(deltas), expected);
+        assert_eq!(done, Some(expected));
     }
 }

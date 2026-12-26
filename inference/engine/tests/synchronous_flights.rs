@@ -92,6 +92,7 @@ fn each_run_reconciles_at_most_one_cpu_flight() {
             },
             seed: 0,
             forced_quantum: 0,
+            logprobs: false,
             method: MethodChoice::Plain,
             end_of_generation: EndOfGeneration::Suppress,
             reasoning_budget: None,
