@@ -4371,7 +4371,6 @@ version = "0.1.0"
 name = "seismic-cuda"
 version = "0.1.0"
 dependencies = [
- "libloading",
  "magnitude-source-identity",
  "seismic-compiler",
  "seismic-estimator",
@@ -4528,6 +4527,7 @@ dependencies = [
 name = "seismic-native-target"
 version = "0.1.0"
 dependencies = [
+ "libloading",
  "seismic-ir",
  "seismic-lang",
  "seismic-threads",

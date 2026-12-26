@@ -14,7 +14,7 @@
 //! ([`Context::enter`]); the context object itself may be shared between
 //! threads, which is why the handles below are `Send + Sync`.
 
-use libloading::Library;
+use seismic_native_target::library::LoadedLibrary;
 use std::collections::VecDeque;
 use std::ffi::{c_char, c_int, c_uchar, c_uint, c_void, CStr};
 use std::fmt;
@@ -185,7 +185,7 @@ macro_rules! driver {
             $(pub $optional: Option<$optional_ty>,)*
             /// The enqueue calls ([`crate::enqueue`]).
             pub enqueue: crate::enqueue::Enqueue,
-            _library: Library,
+            _library: LoadedLibrary,
         }
         impl Driver {
             fn load_library() -> Result<Self, String> {
@@ -197,13 +197,20 @@ macro_rules! driver {
                 for name in names {
                     // CUDA driver symbols have the documented C ABI. Keeping the
                     // library in `Driver` preserves every copied function pointer.
-                    let library = match unsafe { Library::new(name) } {
+                    // On Windows, `open_system` pins loading to
+                    // `%SystemRoot%\System32\nvcuda.dll` with
+                    // `LOAD_LIBRARY_SEARCH_SYSTEM32`.
+                    let library = match unsafe { LoadedLibrary::open_system(name) } {
                         Ok(library) => library,
                         Err(error) => {
                             errors.push(error.to_string());
                             continue;
                         }
                     };
+                    tracing::debug!(
+                        path = %library.path().display(),
+                        "loaded CUDA driver library"
+                    );
                     unsafe {
                         $(let $field: $ty = *library
                             .get(concat!($symbol, "\0").as_bytes())

@@ -29,7 +29,8 @@ pub use seismic_lang::precision::{Finite, Limit, PrecisionPolicy, SpecialPolicy,
 pub use seismic_native_cpu::repack::ScaledCodeRows;
 pub use seismic_runtime::native::graph::DagNode;
 pub use seismic_runtime::{
-    quiesce_for_process_exit, BatchOpKind, DeviceLocalHeadroom, DirectExternalOp, HostTierHeadroom,
+    harden_process_dll_search, quiesce_for_process_exit, BatchOpKind, DeviceLocalHeadroom,
+    DirectExternalOp, HostTierHeadroom,
 };
 /// Numerical comparison helpers used by validation frontends, and the one
 /// selector of the backends a test runs on.

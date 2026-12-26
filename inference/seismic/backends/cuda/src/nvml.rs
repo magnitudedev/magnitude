@@ -9,7 +9,7 @@
 //! device is found by its CUDA UUID, so CUDA and NVML enumeration order and
 //! `CUDA_VISIBLE_DEVICES` do not matter.
 
-use libloading::Library;
+use seismic_native_target::library::LoadedLibrary;
 use seismic_native_target::process::{ProcessFootprint, ProcessId};
 use std::ffi::{c_char, c_int, c_uint, c_void, CString};
 use std::sync::OnceLock;
@@ -78,7 +78,7 @@ struct Nvml {
     memory_info: unsafe extern "C" fn(DeviceHandle, *mut MemoryV2) -> Return,
     #[cfg_attr(target_os = "windows", allow(dead_code))]
     processes: Option<ProcessQueries>,
-    _library: Library,
+    _library: LoadedLibrary,
 }
 
 // NVML's function pointers and the loaded library are plain data; NVML is
@@ -99,7 +99,7 @@ impl Nvml {
             const NVML_LIBRARY: &str = "nvml.dll";
             #[cfg(not(target_os = "windows"))]
             const NVML_LIBRARY: &str = "libnvidia-ml.so.1";
-            let library = Library::new(NVML_LIBRARY).ok()?;
+            let library = LoadedLibrary::open_system(NVML_LIBRARY).ok()?;
             let init = *library
                 .get::<unsafe extern "C" fn() -> Return>(b"nvmlInit_v2\0")
                 .ok()?;

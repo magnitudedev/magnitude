@@ -9,6 +9,7 @@
 mod description;
 mod error;
 mod gate;
+pub mod library;
 mod native;
 pub mod process;
 mod program;
