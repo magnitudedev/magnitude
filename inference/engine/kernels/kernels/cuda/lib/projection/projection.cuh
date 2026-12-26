@@ -2927,12 +2927,15 @@ template <class W0, class W1> struct IsConcatDense16<ConcatDense16<W0, W1>> {
     static constexpr bool value = true;
 };
 
+constexpr u64 NARROW_GEMM_ROWS = 16;
+
 template <int BM_, int WM_, int WN_, int STAGES_, bool ORDERED_ = false, int ROTATE_ = 1, int SPAN_ = 1,
-          int DENSE_MODE_ = 0>
+          int DENSE_MODE_ = 0, int TILES_ = 8>
 struct GemmShape {
     static constexpr int BM = BM_;
     static constexpr int WM = WM_;
     static constexpr int WN = WN_;
+    static constexpr int TILES = TILES_;
     static constexpr int STAGES = STAGES_;
     static constexpr bool ORDERED = ORDERED_;
     static constexpr int DENSE_MODE = DENSE_MODE_;
@@ -2950,8 +2953,8 @@ struct GemmShape {
     static_assert(SPAN == 1 || (ROTATE == 1 && STAGES % SPAN == 0 && STAGES / SPAN >= 2),
                   "a spanned pipeline rotates whole spans through at least two span slots");
     static constexpr int MI = BM / WM / 16; // m16 tiles per warp
-    static constexpr int NJ = 8 / WN;       // weight tiles per warp
-    static_assert(MI * 16 * WM == BM && NJ * WN == 8, "warp tiling covers the block tile");
+    static constexpr int NJ = TILES / WN;   // weight tiles per warp
+    static_assert(MI * 16 * WM == BM && NJ * WN == TILES, "warp tiling covers the block tile");
     static_assert(STAGES >= 2 && STAGES <= 5, "a record buffer is reloaded only after its superblock's k-blocks");
     template <bool S8, bool FP4 = false, bool MXFP8 = false, bool SWIZZLE_A = false>
     static constexpr int A_PITCH = S8 ? 80 : (FP4 ? 48 : (MXFP8 ? 64 : (SWIZZLE_A ? 128 : 144)));
@@ -3094,14 +3097,24 @@ template <class Shape, class WA, class WB, bool S8, class Operands> struct GemmA
         GemmShape<DENSE_BM, 2, 4, DENSE_STAGES, Shape::ORDERED, Shape::ROTATE, Shape::SPAN>,
         typename SelectType<
             RETILE_FP4,
-            GemmShape<Shape::BM, Shape::WM, Shape::WN, FP4_STAGES, Shape::ORDERED, 1, FP4_SPAN>,
+            GemmShape<Shape::BM, Shape::WM, Shape::WN, FP4_STAGES, Shape::ORDERED, 1, FP4_SPAN, 0, Shape::TILES>,
             typename SelectType<
                 RETILE_MXFP8,
-                GemmShape<Shape::BM, Shape::WM, Shape::WN, MXFP8_STAGES, Shape::ORDERED, 1, 1>,
+                GemmShape<Shape::BM, Shape::WM, Shape::WN, MXFP8_STAGES, Shape::ORDERED, 1, 1, 0, Shape::TILES>,
                 Shape>::type>::type>::type;
 };
 template <class Shape, class WA, class WB, bool S8, class Operands>
 using GemmActiveShape = typename GemmActiveShapeHelper<Shape, WA, WB, S8, Operands>::type;
+template <class Shape, bool NARROW> struct NarrowGemmHelper {
+    using type = Shape;
+};
+template <class Shape> struct NarrowGemmHelper<Shape, true> {
+    static constexpr int WM = Shape::BM / 16 < Shape::WARPS ? Shape::BM / 16 : Shape::WARPS;
+    static constexpr int WN = Shape::WARPS / WM;
+    using type = GemmShape<Shape::BM, WM, WN, Shape::STAGES, Shape::ORDERED, Shape::ROTATE, Shape::SPAN,
+                           Shape::DENSE_MODE, WN>;
+};
+template <class Shape, bool NARROW> using NarrowGemm = typename NarrowGemmHelper<Shape, NARROW>::type;
 // Entries with few output columns split their GEMM over K into SPLIT shares
 // up to SPLIT_ROWS rows (the declarations' grid z `1 + min(1, 128 / rows)`,
 // partials scratch and finalize launch): their block columns alone leave most

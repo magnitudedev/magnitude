@@ -39,7 +39,8 @@ using InjectOut = projection::scaling<(SEISMIC_DIM_IS != 0), (SEISMIC_DIM_IS > 1
 #define SEGMENT_ROWS SEISMIC_DIM_LR, SEISMIC_DIM_C * SEISMIC_DIM_S
 using Segments = projection::op::SegmentSet<0, projection::op::Types<packets::W0, packets::W1>,
                                             projection::op::Types<LowOut, InjectOut>,
-                                            projection::op::empty_mask(SEGMENT_ROWS)>;
+                                            projection::op::empty_mask(SEGMENT_ROWS),
+                                            projection::op::narrow_mask(SEGMENT_ROWS)>;
 #define SEGMENTS                                                                                          \
     Segments {                                                                                            \
         {SEGMENT_ROWS},                                                                                   \

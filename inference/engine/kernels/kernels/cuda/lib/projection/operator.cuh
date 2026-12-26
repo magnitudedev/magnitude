@@ -256,6 +256,13 @@ template <class... Is> __host__ __device__ constexpr int empty_mask(Is... rows) 
         mask |= counts[i] == 0 ? 1 << i : 0;
     return mask;
 }
+template <class... Is> __host__ __device__ constexpr int narrow_mask(Is... rows) {
+    const u64 counts[] = {static_cast<u64>(rows)...};
+    int mask = 0;
+    for (int i = 0; i < static_cast<int>(sizeof...(Is)); ++i)
+        mask |= counts[i] <= projection::NARROW_GEMM_ROWS ? 1 << i : 0;
+    return mask;
+}
 
 #if SEISMIC_PROJECTION_SEGMENTS
 // The weights segment `segment` serves, as the declaration groups them
@@ -280,9 +287,9 @@ template <int I> struct SegmentIndex {
 // of `Ws` in segment order as the declaration groups them (`declared_served`),
 // and ZEROES: 1 where a call may zero segments 0 and 1, which share an epilogue
 // type, and EMPTY_: the segments with no rows (`empty_mask`; none by default).
-template <int ZEROES_, class Ws, class Os, int EMPTY_ = 0> struct SegmentSet;
-template <int ZEROES_, class... Ws, class... Os, int EMPTY_>
-struct SegmentSet<ZEROES_, Types<Ws...>, Types<Os...>, EMPTY_> {
+template <int ZEROES_, class Ws, class Os, int EMPTY_ = 0, int NARROW_ = 0> struct SegmentSet;
+template <int ZEROES_, class... Ws, class... Os, int EMPTY_, int NARROW_>
+struct SegmentSet<ZEROES_, Types<Ws...>, Types<Os...>, EMPTY_, NARROW_> {
     enum { COUNT = sizeof...(Os), ZEROES = ZEROES_ };
     static_assert(COUNT == SEISMIC_PROJECTION_SEGMENTS, "a segment set has an epilogue for each declared segment");
     static_assert(sizeof...(Ws) == declared_served(0) + declared_served(1) + declared_served(2) + declared_served(3) +
@@ -294,6 +301,7 @@ struct SegmentSet<ZEROES_, Types<Ws...>, Types<Os...>, EMPTY_> {
     // Whether segment `segment` has no rows, known when the kernel is formed:
     // its body is not compiled, as nothing can reach it.
     __host__ __device__ static constexpr bool empty(int segment) { return (EMPTY_ >> segment) & 1; }
+    __host__ __device__ static constexpr bool narrow(int segment) { return (NARROW_ >> segment) & 1; }
     Rows<COUNT> rows;
     Members<Ws...> w;
     Members<Os...> o;
@@ -616,14 +624,15 @@ __device__ __forceinline__ void gemm_segment_of(u8 *shared, const u8 *rows, u64 
     constexpr bool SEG_GROUP64 = SEG_S8 && GROUP64;
     const u8 *src = SEG_S8 ? s8_rows : ((MIXED_RHT && !SEG_ROT) ? unrotated : rows);
     const u64 stride = (SEG_S8 || (MIXED_RHT && !SEG_ROT)) ? K : row_stride;
+    using Tile = projection::NarrowGemm<Shape, Segments::narrow(I)>;
     if constexpr (Segments::served(I) == 2)
-        gemm_run<Shape, SEG_S8, SEG_ENTRIES, Operands, SEG_GROUP64>(shared, src, stride, groups, M, K, column,
-                                                                    s.rows[I], weight_of<A>(s), weight_of<A + 1>(s),
-                                                                    out_of<I>(s));
+        gemm_run<Tile, SEG_S8, SEG_ENTRIES, Operands, SEG_GROUP64>(shared, src, stride, groups, M, K, column,
+                                                                   s.rows[I], weight_of<A>(s), weight_of<A + 1>(s),
+                                                                   out_of<I>(s));
     else
-        gemm_run<Shape, SEG_S8, SEG_ENTRIES, Operands, SEG_GROUP64>(shared, src, stride, groups, M, K, column,
-                                                                    s.rows[I], weight_of<A>(s), NoWeight{},
-                                                                    out_of<I>(s));
+        gemm_run<Tile, SEG_S8, SEG_ENTRIES, Operands, SEG_GROUP64>(shared, src, stride, groups, M, K, column,
+                                                                   s.rows[I], weight_of<A>(s), NoWeight{},
+                                                                   out_of<I>(s));
 }
 
 template <int I, class Shape, bool S8, bool ENTRIES, class Operands, class Flags, bool GROUP64 = false,
@@ -703,9 +712,9 @@ __device__ __forceinline__ void gemm_segment_split_of(u8 *shared, const u8 *rows
                                                       u64 offset, u64 part, u64 parts) {
     static_assert(Segments::served(I) == 1, "split segmented GEMM segments are unpaired");
     constexpr int A = first_weight<Segments, I>();
-    gemm_run<Shape, S8, ENTRIES, Operands>(shared, rows, K, groups, M, K, column, s.rows[I], weight_of<A>(s),
-                                           NoWeight{}, PartialStore<1>{partials, M, total_cols, offset, part}, part,
-                                           parts);
+    gemm_run<projection::NarrowGemm<Shape, Segments::narrow(I)>, S8, ENTRIES, Operands>(
+        shared, rows, K, groups, M, K, column, s.rows[I], weight_of<A>(s), NoWeight{},
+        PartialStore<1>{partials, M, total_cols, offset, part}, part, parts);
 }
 
 template <int I, class Shape, bool S8, bool ENTRIES, class Operands, class Segments>
