@@ -2,31 +2,33 @@ import { createRequire } from "node:module"
 import { Data, Effect, Option } from "effect"
 import { MODEL_TRAY_PHASES, type ModelTrayStatus } from "@magnitudedev/client-common"
 
-class TrayStatusRowUnavailable extends Data.TaggedError("TrayStatusRowUnavailable")<{ readonly message: string }> {}
+class MacTrayUnavailable extends Data.TaggedError("MacTrayUnavailable")<{ readonly message: string }> {}
 
 /**
- * The tray menu's model line as a live native row, which only macOS provides: it keeps updating
- * while the menu is open. Elsewhere the line is the menu item's plain label.
+ * AppKit owns both native panels that can outlive the main window and the live tray status row.
  */
-export interface TrayStatusRow {
+export interface MacTray {
+  readonly setMainWindowOpen: (open: boolean) => void
   /** The next menu built carries the row at `index`. */
   readonly expect: (index: number) => void
   readonly present: (status: typeof ModelTrayStatus.Type) => void
 }
 
-interface TrayStatusBindings {
+interface MacTrayBindings {
+  readonly setMainWindowOpen: (open: boolean) => void
   readonly configureTrayStatus: (phases: ReadonlyArray<string>) => void
   readonly expectTrayStatus: (index: number) => void
   readonly updateTrayStatus: (model: string, phase: string, fraction: number | null, text: string | null) => void
 }
 
-/** The native row from the desktop tray addon; without it the tray keeps its plain label. */
-export const loadTrayStatusRow = (addonPath: string): Effect.Effect<Option.Option<TrayStatusRow>> =>
+/** Without the native addon the tray still has its ordinary Electron menu. */
+export const loadMacTray = (addonPath: string): Effect.Effect<Option.Option<MacTray>> =>
   process.platform !== "darwin" ? Effect.succeed(Option.none()) : Effect.try({
     try: () => {
-      const bindings = createRequire(import.meta.url)(addonPath) as TrayStatusBindings
+      const bindings = createRequire(import.meta.url)(addonPath) as MacTrayBindings
       bindings.configureTrayStatus(MODEL_TRAY_PHASES)
-      return Option.some<TrayStatusRow>({
+      return Option.some<MacTray>({
+        setMainWindowOpen: bindings.setMainWindowOpen,
         expect: index => bindings.expectTrayStatus(index),
         present: ({ model, phase, detail }) => {
           switch (detail._tag) {
@@ -37,6 +39,6 @@ export const loadTrayStatusRow = (addonPath: string): Effect.Effect<Option.Optio
         },
       })
     },
-    catch: error => new TrayStatusRowUnavailable({ message: String(error) }),
-  }).pipe(Effect.catchTag("TrayStatusRowUnavailable", error =>
-    Effect.logWarning(`The tray's live model row is unavailable: ${error.message}`).pipe(Effect.as(Option.none()))))
+    catch: error => new MacTrayUnavailable({ message: String(error) }),
+  }).pipe(Effect.catchTag("MacTrayUnavailable", error =>
+    Effect.logWarning(`The native macOS tray addon is unavailable: ${error.message}`).pipe(Effect.as(Option.none()))))

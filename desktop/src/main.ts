@@ -9,7 +9,7 @@ import { RunningFromDiskImage, runsFromDiskImage, startupFailureDetail } from ".
 import { nativeQuitFailureDecision, resolveQuitFailure } from "./quit-failure"
 import { buildApplicationMenu, buildContextMenu } from "./application-menu"
 import { buildTrayMenu, MODEL_STATUS_ITEM } from "./tray-menu"
-import { loadTrayStatusRow } from "./tray-status"
+import { loadMacTray } from "./tray-status"
 import { initializeLoginStartup, makeLoginStartup, WINDOWS_APPLICATION_ID } from "./login-startup"
 import { ApplicationUpdateFailed, ApplicationUpdateSource, makeApplicationUpdate, unavailableApplicationUpdate, readLinuxUpdateMetadata, makeUpdateIdentity, makeUpdateSchedule, makeLinuxUpdateSource, makeWindowsUpdateSource, hostedUpdateSource, startMacForegroundInstallation, macStartupUpdateOperation, MAC_INSTALL_PREPARED_UPDATE_ARG } from "@magnitudedev/daemon-management/application-update"
 import { PreparedUpdateInstaller, reconcilePreparedUpdate, recordStartupFailure, installPreparedUpdate, UpdateHardwareSource, updateHardwareFromService, type UpdateInstallationIntent } from "@magnitudedev/daemon-management/application-update"
@@ -73,7 +73,9 @@ if (process.platform === "win32" && app.isPackaged) {
 }
 const here = dirname(fileURLToPath(import.meta.url))
 const root = resolve(here, "../../..")
-const background = process.argv.includes("--background") || (process.platform === "darwin" && app.isPackaged && app.getLoginItemSettings({ type: "mainAppService" }).wasOpenedAtLogin)
+// Electron records the login AppleEvent just before ready. Only read launch intent after that.
+const launchedInBackground = () => process.argv.includes("--background") || (process.platform === "darwin" && app.isPackaged && app.getLoginItemSettings({ type: "mainAppService" }).wasOpenedAtLogin)
+if (process.platform === "darwin" && !app.isPackaged) app.setActivationPolicy("accessory")
 const installPreparedUpdateOnly = process.platform === "darwin" && app.isPackaged && process.argv.includes(MAC_INSTALL_PREPARED_UPDATE_ARG)
 const applicationRuntime: ApplicationRuntime = app.isPackaged
   ? { _tag: "Installed", resourcesDirectory: process.resourcesPath, layout: "Desktop" }
@@ -111,6 +113,7 @@ const program = Effect.scoped(Effect.gen(function* () {
   }
   const stateDir = yield* applicationStateDirectory({ platform: process.platform, dataDirectory: dataDir, override: Option.fromNullable(stateOverride) })
   yield* Effect.promise(() => app.whenReady())
+  const background = launchedInBackground()
   yield* Effect.sync(() => handleAppProtocol(resolveRendererDir(here)))
   const owner = yield* acquireApplicationOwner(stateDir, { _tag: "Desktop", intent: background ? "EnsureRunning" : "ShowWindow" })
   if (owner._tag === "Forwarded") { exiting = true; app.quit(); return }
@@ -283,7 +286,7 @@ const program = Effect.scoped(Effect.gen(function* () {
   powerMonitor.on("resume", resumeUpdates)
   yield* Effect.addFinalizer(() => Effect.sync(() => powerMonitor.removeListener("resume", resumeUpdates)))
 
-  const statusRow = yield* loadTrayStatusRow(app.isPackaged
+  const macTray = yield* loadMacTray(app.isPackaged
     ? join(process.resourcesPath, "tray-status.node")
     : join(root, `desktop/dist/native/${process.platform}-${process.arch}/tray-status.node`))
   const nativeTray = Layer.succeed(NativeTrayFactory, { create: Effect.acquireRelease(Effect.try({ try: () => {
@@ -305,11 +308,11 @@ const program = Effect.scoped(Effect.gen(function* () {
     // With the live model row the tray pops its menu up itself: Electron keeps running
     // JavaScript during a menu it pops up, so the row updates while the menu is open.
     let shown: { readonly template: TrayMenu, readonly menu: Menu } | undefined
-    if (Option.isSome(statusRow)) {
+    if (Option.isSome(macTray)) {
       const popUp = () => {
         if (!shown) return
         const index = shown.template.findIndex(item => item.id === MODEL_STATUS_ITEM)
-        if (index >= 0) statusRow.value.expect(index)
+        if (index >= 0) macTray.value.expect(index)
         result.popUpContextMenu(shown.menu)
       }
       result.on("click", popUp)
@@ -317,7 +320,7 @@ const program = Effect.scoped(Effect.gen(function* () {
     }
     const setMenu = (template: TrayMenu) => {
       const menu = Menu.buildFromTemplate([...template])
-      if (Option.isSome(statusRow)) shown = { template, menu }
+      if (Option.isSome(macTray)) shown = { template, menu }
       else result.setContextMenu(menu)
     }
     return { tray: result, syncTheme, setMenu }
@@ -346,6 +349,12 @@ const program = Effect.scoped(Effect.gen(function* () {
     })
     : nativeQuitFailureDecision(options => dialog.showMessageBox(options)))
   let wantsWindow = !background
+  const setMainWindowOpen = (open: boolean) => {
+    wantsWindow = open
+    if (process.platform !== "darwin") return
+    if (Option.isSome(macTray)) macTray.value.setMainWindowOpen(open)
+    else app.setActivationPolicy(open ? "regular" : "accessory")
+  }
   let createWindow!: () => BrowserWindow
   const loadRenderer = (target: BrowserWindow | undefined = window) => {
     if (!target || target.isDestroyed()) return Effect.void
@@ -364,7 +373,7 @@ const program = Effect.scoped(Effect.gen(function* () {
   })
   const show = (page?: Page) => Ref.get(state).pipe(Effect.flatMap(current => current?._tag === "Stopping" || current?._tag === "Stopped" ? Effect.void : Effect.gen(function* () {
     if (page !== undefined) yield* hostActions.request(page)
-    wantsWindow = true
+    setMainWindowOpen(true)
     const target = window
     if (!target) return
     const action = yield* rendererRecovery.open
@@ -397,7 +406,7 @@ const program = Effect.scoped(Effect.gen(function* () {
         Effect.catchAll(() => Effect.void),
       )),
     }))
-    if (Option.isSome(statusRow) && Option.isSome(presentation.status)) statusRow.value.present(presentation.status.value)
+    if (Option.isSome(macTray) && Option.isSome(presentation.status)) macTray.value.present(presentation.status.value)
   })
   yield* refreshTray
   yield* updates.changes.pipe(Stream.map(value => (value.transfer._tag === "Ready" || value.transfer._tag === "InstallationFailed")), Stream.changes,
@@ -553,7 +562,12 @@ const program = Effect.scoped(Effect.gen(function* () {
     }
     nativeTheme.on("updated", syncWindowAppearance)
     value.once("closed", () => nativeTheme.removeListener("updated", syncWindowAppearance))
-    value.on("close", event => { if (!exiting) { event.preventDefault(); value.hide() } })
+    value.on("close", event => {
+      if (exiting) return
+      event.preventDefault()
+      value.hide()
+      setMainWindowOpen(false)
+    })
     value.on("unresponsive", () => {
       if (exiting) return
       run(Effect.gen(function* () {
@@ -770,7 +784,7 @@ Effect.runPromiseExit(program.pipe(
     if (!canPresentErrors) { exiting = true; app.exit(1); return }
     const detail = startupFailureDetail(cause, process.platform === "darwin" && app.isPackaged && runsFromDiskImage(app.getPath("exe")))
     void app.whenReady().then(() => {
-      if (!background && !systemShutdownRequested) dialog.showErrorBox("Magnitude couldn’t continue", detail)
+      if (!launchedInBackground() && !systemShutdownRequested) dialog.showErrorBox("Magnitude couldn’t continue", detail)
       exiting = true
       app.exit(1)
     })
