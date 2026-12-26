@@ -2,10 +2,9 @@ import { Command } from "@effect/platform"
 import { Effect, Option, Schema } from "effect"
 import { join } from "node:path"
 import { isNewerVersion } from "@magnitudedev/release"
-import { LINUX_DESKTOP_PACKAGE_NAME } from "@magnitudedev/release/executables"
-import { linuxPackageArchitecture, linuxPackageVersion, pacmanPackageIdentity, type LinuxPackageFormat } from "@magnitudedev/release/linux-package"
+import type { LinuxPackageFormat } from "@magnitudedev/release/linux-package"
 import { PreparedUpdateStore } from "../desktop-native/prepared-update"
-import { linuxUpdateFailureReason, waitForPacmanLock } from "../desktop-native/linux-update-package"
+import { linuxUpdateFailureReason, verifyLinuxPackageIdentity, waitForPacmanLock } from "../desktop-native/linux-update-package"
 import { TerminalCommand } from "../desktop-native/terminal-command"
 import { ApplicationUpdateFailed, linuxDesktopDowngradeRefusal } from "./application-update"
 
@@ -37,23 +36,6 @@ const packageFormatOf = (archive: string): Option.Option<LinuxPackageFormat> =>
     : archive.endsWith(".pacman") ? Option.some("pacman")
     : Option.none()
 
-const verifyLinuxPackageIdentity = (archive: string, pkg: LinuxPackageFormat, expectedVersion: string) => Effect.gen(function* () {
-  if (process.arch !== "arm64" && process.arch !== "x64") return false
-  const query = pkg === "deb"
-    ? Command.make("/usr/bin/dpkg-deb", "--show", "--showformat=${Package}\t${Version}\t${Architecture}", archive)
-    : pkg === "rpm" ? Command.make("/usr/bin/rpm", "-qp", "--qf", "%{NAME}\t%{VERSION}-%{RELEASE}\t%{ARCH}", archive)
-    : Command.make("/usr/bin/bsdtar", "-xOf", archive, ".PKGINFO")
-  const output = yield* Command.string(query).pipe(Effect.timeout("15 seconds"))
-  const identity = (pkg === "pacman" ? pacmanPackageIdentity(output) : output).trim().split("\t")
-  const arch = linuxPackageArchitecture(pkg, process.arch)
-  const versionPrefix = `${linuxPackageVersion(pkg, expectedVersion)}-`
-  return identity.length === 3
-    && identity[0] === LINUX_DESKTOP_PACKAGE_NAME
-    && identity[2] === arch
-    && identity[1]!.startsWith(versionPrefix)
-    && /^[1-9][0-9]*$/.test(identity[1]!.slice(versionPrefix.length))
-})
-
 const downgradeCommandFor = (pkg: LinuxPackageFormat, archive: string): readonly string[] => {
   switch (pkg) {
     case "deb": return ["/usr/bin/env", "DEBIAN_FRONTEND=noninteractive", "NEEDRESTART_MODE=l", "/usr/bin/apt-get", "install", "--yes", "--no-remove", "--allow-downgrades", "-o", "DPkg::Lock::Timeout=300", "--", archive]
@@ -80,9 +62,12 @@ export const completeLinuxForegroundUpdate = (dataDirectory: string, invoker: Li
     }
     const pkg = packageFormatOf(archive)
     if (Option.isNone(pkg)) return yield* failed("verify")
-    const validIdentity = yield* verifyLinuxPackageIdentity(archive, pkg.value, release.version).pipe(
-      Effect.catchAll(() => Effect.succeed(false)),
-    )
+    const arch = process.arch
+    const validIdentity = (arch === "arm64" || arch === "x64")
+      && (yield* verifyLinuxPackageIdentity(archive, { package: pkg.value, arch }, release.version).pipe(
+        Effect.timeout("15 seconds"),
+        Effect.catchAll(() => Effect.succeed(false)),
+      ))
     if (!validIdentity) {
       const error = failed("verify")
       yield* store.recordFailure(release, "verify", error.message)

@@ -4,7 +4,7 @@ import { createHash, type KeyObject } from "node:crypto"
 import { existsSync } from "node:fs"
 import { join } from "node:path"
 import { LINUX_DESKTOP_PACKAGE_NAME } from "@magnitudedev/release/executables"
-import { linuxPackageArchitecture, linuxPackageVersion, pacmanPackageIdentity, type LinuxPackageFormat } from "@magnitudedev/release/linux-package"
+import { linuxPackageArchitecture, linuxPackageVersion, pacmanPackageIdentity, type LinuxPackageArch, type LinuxPackageFormat } from "@magnitudedev/release/linux-package"
 import { acceptsUpdateRelease, UpdateRelease, verifyUpdateRelease, type UpdateFailureReason } from "@magnitudedev/release/hosted-update"
 import { GuardedCommand } from "@magnitudedev/utils/guarded-command"
 
@@ -41,6 +41,23 @@ export const waitForPacmanLock = Effect.gen(function* () {
   yield* Effect.sync(() => existsSync(lock)).pipe(
     Effect.repeat({ while: held => held, times: lockTimeoutSeconds, schedule: Schedule.spaced("1 second") }))
 }).pipe(Effect.ignore)
+export const verifyLinuxPackageIdentity = (
+  archive: string,
+  target: { readonly package: LinuxPackageFormat; readonly arch: LinuxPackageArch },
+  version: string,
+) => Effect.gen(function* () {
+  const output = yield* Command.string(target.package === "deb"
+    ? Command.make("/usr/bin/dpkg-deb", "--show", "--showformat=${Package}\t${Version}\t${Architecture}", archive)
+    : target.package === "rpm" ? Command.make("/usr/bin/rpm", "-qp", "--qf", "%{NAME}\t%{VERSION}-%{RELEASE}\t%{ARCH}", archive)
+    : Command.make("/usr/bin/bsdtar", "-xOf", archive, ".PKGINFO"))
+  const identity = (target.package === "pacman" ? pacmanPackageIdentity(output) : output).trim().split("\t")
+  const versionPrefix = `${linuxPackageVersion(target.package, version)}-`
+  return identity.length === 3
+    && identity[0] === LINUX_DESKTOP_PACKAGE_NAME
+    && identity[2] === linuxPackageArchitecture(target.package, target.arch)
+    && identity[1]!.startsWith(versionPrefix)
+    && /^[1-9][0-9]*$/.test(identity[1]!.slice(versionPrefix.length))
+})
 export interface LinuxPackageInstaller {
   readonly install: (request: typeof LinuxPackageUpdate.Type) => Effect.Effect<void, LinuxPackageUpdateFailed>
 }
@@ -90,16 +107,9 @@ export const makeLinuxPackageInstaller = (options: {
     if (digest.digest("hex") !== release.sha256) {
       return yield* new LinuxPackageUpdateFailed({ reason: "verify", message: "The downloaded update failed publisher verification." })
     }
-    const query = target.package === "deb"
-      ? Command.make("/usr/bin/dpkg-deb", "--show", "--showformat=${Package}\t${Version}\t${Architecture}", archive)
-      : target.package === "rpm" ? Command.make("/usr/bin/rpm", "-qp", "--qf", "%{NAME}\t%{VERSION}-%{RELEASE}\t%{ARCH}", archive)
-      : Command.make("/usr/bin/bsdtar", "-xOf", archive, ".PKGINFO")
-    const output = yield* executor.string(query)
-    const identity = (target.package === "pacman" ? pacmanPackageIdentity(output) : output).trim().split("\t")
-    const arch = linuxPackageArchitecture(target.package, target.arch)
-    const versionPrefix = `${linuxPackageVersion(target.package, release.version)}-`
-    if (identity.length !== 3 || identity[0] !== LINUX_DESKTOP_PACKAGE_NAME || identity[2] !== arch
-      || !identity[1]!.startsWith(versionPrefix) || !/^[1-9][0-9]*$/.test(identity[1]!.slice(versionPrefix.length))) {
+    const validIdentity = yield* verifyLinuxPackageIdentity(archive, target, release.version).pipe(
+      Effect.provideService(CommandExecutor.CommandExecutor, executor))
+    if (!validIdentity) {
       return yield* new LinuxPackageUpdateFailed({ reason: "verify", message: "The package identity does not match the signed Magnitude release." })
     }
     const environment = Object.fromEntries(Object.entries(process.env).filter((entry): entry is [string, string] => entry[1] !== undefined))
