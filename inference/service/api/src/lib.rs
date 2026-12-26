@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::StatusCode;
@@ -417,7 +418,12 @@ pub fn app(state: AppState, serving: magnitude_serving::Serving) -> Router {
     }
     let mut protected = management.merge(magnitude_serving::router(serving));
     if let Some(capability) = state.authorization.clone() {
-        protected = protected.route_layer(middleware::from_fn_with_state(capability, authorize));
+        let authorize_state = AuthorizeState {
+            capability,
+            throttle: Arc::new(AuthThrottle::default()),
+        };
+        protected =
+            protected.route_layer(middleware::from_fn_with_state(authorize_state, authorize));
     }
     Router::new()
         .route("/health", get(health))
@@ -446,10 +452,87 @@ fn carries_capability(capability: &str, headers: &axum::http::HeaderMap) -> bool
             == 0
 }
 
-async fn authorize(State(capability): State<Arc<str>>, request: Request, next: Next) -> Response {
-    if carries_capability(&capability, request.headers()) {
+/// Consecutive bad-key attempts answered immediately before throttling begins, mirroring the
+/// ACN gateway's sign-in throttle (`packages/acn/src/remote-access.ts`): the first wait is 1 s,
+/// doubling per further failure to a 60 s cap. There is one capability key, so the counter is
+/// global rather than per-caller: every guess, from any address, is a guess at the same key.
+const AUTH_FREE_FAILURES: u32 = 5;
+const AUTH_FIRST_WAIT: Duration = Duration::from_secs(1);
+const AUTH_LONGEST_WAIT: Duration = Duration::from_secs(60);
+
+fn auth_failure_wait(failures: u32, previous: Duration) -> Duration {
+    if failures < AUTH_FREE_FAILURES {
+        Duration::ZERO
+    } else if previous.is_zero() {
+        AUTH_FIRST_WAIT
+    } else {
+        (previous * 2).min(AUTH_LONGEST_WAIT)
+    }
+}
+
+#[derive(Default)]
+struct AuthThrottle {
+    state: std::sync::Mutex<AuthThrottleState>,
+}
+
+#[derive(Default)]
+struct AuthThrottleState {
+    failures: u32,
+    wait: Duration,
+    allowed_at: Option<Instant>,
+}
+
+impl AuthThrottle {
+    fn lock(&self) -> std::sync::MutexGuard<'_, AuthThrottleState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn retry_after(&self) -> Option<Duration> {
+        let state = self.lock();
+        state
+            .allowed_at
+            .filter(|allowed_at| *allowed_at > Instant::now())
+            .map(|allowed_at| allowed_at - Instant::now())
+    }
+
+    fn record_failure(&self) {
+        let mut state = self.lock();
+        state.failures += 1;
+        state.wait = auth_failure_wait(state.failures, state.wait);
+        if !state.wait.is_zero() {
+            state.allowed_at = Some(Instant::now() + state.wait);
+        }
+    }
+
+    fn reset(&self) {
+        *self.lock() = AuthThrottleState::default();
+    }
+}
+
+#[derive(Clone)]
+struct AuthorizeState {
+    capability: Arc<str>,
+    throttle: Arc<AuthThrottle>,
+}
+
+async fn authorize(State(state): State<AuthorizeState>, request: Request, next: Next) -> Response {
+    if let Some(retry_after) = state.throttle.retry_after() {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            [(
+                axum::http::header::RETRY_AFTER,
+                retry_after.as_secs().max(1).to_string(),
+            )],
+        )
+            .into_response();
+    }
+    if carries_capability(&state.capability, request.headers()) {
+        state.throttle.reset();
         next.run(request).await
     } else {
+        state.throttle.record_failure();
         (
             StatusCode::UNAUTHORIZED,
             [(axum::http::header::WWW_AUTHENTICATE, "Bearer realm=\"magnitude\"")],
@@ -3137,6 +3220,53 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(protocol.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn auth_failure_waits_are_free_then_double_to_the_cap() {
+        let mut wait = Duration::ZERO;
+        for failures in 1..AUTH_FREE_FAILURES {
+            wait = auth_failure_wait(failures, wait);
+            assert_eq!(wait, Duration::ZERO, "{failures} failures");
+        }
+        for expected in [1, 2, 4, 8, 16, 32, 60, 60] {
+            wait = auth_failure_wait(AUTH_FREE_FAILURES, wait);
+            assert_eq!(wait, Duration::from_secs(expected));
+        }
+    }
+
+    #[tokio::test]
+    async fn repeated_bad_keys_are_throttled_until_the_correct_key_resets() {
+        let service = test_app(AppState::new().with_authorization("secret-token"));
+        let get = |key: Option<&str>| {
+            let mut request = Request::get("/openapi.json");
+            if let Some(key) = key {
+                request = request.header("authorization", format!("Bearer {key}"));
+            }
+            service
+                .clone()
+                .oneshot(request.body(Body::empty()).unwrap())
+        };
+        // Four bad keys pass the challenge unstalled; a good key still works.
+        for _ in 0..AUTH_FREE_FAILURES - 1 {
+            assert_eq!(get(Some("wrong")).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        }
+        assert_eq!(get(Some("secret-token")).await.unwrap().status(), StatusCode::OK);
+        // The success reset the counter: four more bad keys are still unstalled.
+        for _ in 0..AUTH_FREE_FAILURES - 1 {
+            assert_eq!(get(Some("wrong")).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        }
+        // The fifth consecutive failure opens the first wait window; further
+        // attempts, even with the correct key, are refused until it passes.
+        assert_eq!(get(Some("wrong")).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        let throttled = get(Some("secret-token")).await.unwrap();
+        assert_eq!(throttled.status(), StatusCode::TOO_MANY_REQUESTS);
+        let retry_after = throttled
+            .headers()
+            .get(axum::http::header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<u64>().ok());
+        assert!(retry_after.is_some_and(|seconds| seconds >= 1), "{retry_after:?}");
     }
 
     /// The body limit is the router's, not a handler's: a payload one byte past
