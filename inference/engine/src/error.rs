@@ -621,6 +621,9 @@ pub(crate) fn device_allocation_store(
     topology: &seismic::DeviceTopology,
     executor: &seismic::Executor,
 ) -> StoreIdentity {
+    if magnitude_executor::platform::is_unified_host(topology, executor) {
+        return StoreIdentity::HostRam;
+    }
     executor
         .paths(seismic::Contract::DeviceOnly)
         .first()
@@ -959,6 +962,81 @@ mod tests {
                     store: expected_store,
                     memory: expected,
                 }
+            );
+        }
+    }
+
+    /// Issue #904: unified-host GPUs with a DXGI/DRM dedicated carve-out on
+    /// `DeviceOnly` Path 0 (Windows Intel Arc iGPU 128 MiB compatibility
+    /// carve-out, Adreno X2-90, AMD APUs, RTX Spark N1X) must report
+    /// `StoreIdentity::HostRam` ("system memory") rather than
+    /// `StoreIdentity::DeviceMemory` ("GPU memory (VRAM)"), while discrete GPUs
+    /// continue reporting `StoreIdentity::DeviceMemory`.
+    #[test]
+    fn device_allocation_store_maps_unified_carveout_igpus_to_host_ram_and_keeps_discrete_vram() {
+        use seismic::fixtures::recorded;
+
+        let cap = || {
+            PlanError::Resource(magnitude_executor::CapacityError::new(
+                magnitude_executor::ResourceKind::DeviceMemory,
+                5_300_000_000,
+                4_300_000_000,
+            ))
+        };
+
+        for (name, topology, backend) in [
+            ("lunar_lake_windows", recorded::lunar_lake_windows(), seismic::BackendName::Vulkan),
+            ("adreno_x2_90_windows", seismic::fixtures::topology(&seismic::fixtures::adreno_x2_90_windows()), seismic::BackendName::Vulkan),
+            ("ryzen_7530u_windows", recorded::ryzen_7530u_windows(), seismic::BackendName::Vulkan),
+            ("radeon_780m_windows", recorded::radeon_780m_windows(), seismic::BackendName::Vulkan),
+            ("strix_halo_windows", recorded::strix_halo_windows(), seismic::BackendName::Vulkan),
+            ("rtx_spark_n1x_windows", recorded::rtx_spark_n1x_windows(), seismic::BackendName::Cuda),
+        ] {
+            let executor = topology
+                .executors()
+                .iter()
+                .find(|exec| exec.backend() == backend)
+                .unwrap_or_else(|| panic!("{name} has {backend:?} executor"));
+            assert_eq!(
+                device_allocation_store(&topology, executor),
+                StoreIdentity::HostRam,
+                "{name}: unified GPU with dedicated carve-out must report HostRam, not DeviceMemory"
+            );
+            assert!(
+                matches!(
+                    classify_plan_on(cap(), &topology, executor),
+                    PlanOutcome::InsufficientMemory {
+                        store: StoreIdentity::HostRam,
+                        memory: InsufficientMemory { required: 5_300_000_000, available: 4_300_000_000 },
+                    }
+                ),
+                "{name}: classify_plan_on must report HostRam on unified GPU shortage"
+            );
+        }
+
+        let discrete = recorded::rtx3090();
+        for backend in [seismic::BackendName::Cuda, seismic::BackendName::Vulkan] {
+            let executor = discrete
+                .executors()
+                .iter()
+                .find(|exec| exec.backend() == backend)
+                .unwrap_or_else(|| panic!("rtx3090 has {backend:?} executor"));
+            assert!(
+                matches!(
+                    device_allocation_store(&discrete, executor),
+                    StoreIdentity::DeviceMemory(_)
+                ),
+                "discrete rtx3090 {backend:?} must report DeviceMemory"
+            );
+            assert!(
+                matches!(
+                    classify_plan_on(cap(), &discrete, executor),
+                    PlanOutcome::InsufficientMemory {
+                        store: StoreIdentity::DeviceMemory(_),
+                        ..
+                    }
+                ),
+                "discrete rtx3090 {backend:?} classify_plan_on must preserve DeviceMemory"
             );
         }
     }

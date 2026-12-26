@@ -5294,7 +5294,7 @@ fn import_refused(error: &magnitude_executor::ResidencyError, device: &seismic::
                 .min(total_required.saturating_sub(required.saturating_sub(available)));
             LoadError::InsufficientMemory {
                 purpose: "target import".to_owned(),
-                store: ledger.store(),
+                store: shortage_store(ledger.store(), ledgers),
                 memory: InsufficientMemory {
                     required: total_required,
                     available: total_available,
@@ -5318,6 +5318,27 @@ fn ledger_for<'a>(
     }
 }
 
+/// Normalize a ledger's store identity for user-facing `InsufficientMemory`
+/// reporting: unified-host ledgers (including Windows iGPUs whose `DeviceOnly`
+/// Path 0 is a DXGI compatibility `DeviceMemory` carve-out) share host RAM and
+/// report `StoreIdentity::HostRam`, while discrete GPUs preserve their
+/// `StoreIdentity::DeviceMemory` (#904).
+fn shortage_store(store: seismic::StoreIdentity, ledgers: &DeviceLedgers) -> seismic::StoreIdentity {
+    normalize_shortage_store(store, !ledgers.has_separate_host(), &ledgers.device().store())
+}
+
+fn normalize_shortage_store(
+    store: seismic::StoreIdentity,
+    unified_host: bool,
+    device_store: &seismic::StoreIdentity,
+) -> seismic::StoreIdentity {
+    if unified_host && &store == device_store {
+        seismic::StoreIdentity::HostRam
+    } else {
+        store
+    }
+}
+
 /// A startup allocation `short` refused, for `purpose`.
 ///
 /// Reports the load's cumulative demand in `short.store` (already-held bytes
@@ -5336,7 +5357,7 @@ fn refused(purpose: &str, short: Short, ledgers: &DeviceLedgers) -> LoadError {
     let available = required.saturating_sub(short.over);
     LoadError::InsufficientMemory {
         purpose: purpose.to_owned(),
-        store: short.store,
+        store: shortage_store(short.store, ledgers),
         memory: InsufficientMemory { required, available },
     }
 }
@@ -7848,6 +7869,39 @@ mod tests {
             }
             other => panic!("expected LoadError::InsufficientMemory, got {other:?}"),
         }
+    }
+
+    /// Issue #904: unified-host shortage normalization maps carve-out
+    /// `DeviceMemory` identities (e.g. Windows Intel Arc iGPU Path 0) to
+    /// `StoreIdentity::HostRam` while preserving `DeviceMemory` on discrete GPUs
+    /// and `Volume` stores everywhere.
+    #[test]
+    fn shortage_store_normalizes_unified_carveout_to_host_ram_and_preserves_discrete_vram() {
+        let igpu = seismic::StoreIdentity::DeviceMemory(seismic::PhysicalIdentity::Uuid([0x12; 16]));
+        let vol = seismic::StoreIdentity::Volume(seismic::VolumeId {
+            device: 1,
+            uuid: Some("disk-0".to_owned()),
+        });
+        assert_eq!(
+            normalize_shortage_store(igpu.clone(), true, &igpu),
+            seismic::StoreIdentity::HostRam,
+            "unified carve-out device shortage must report HostRam"
+        );
+        assert_eq!(
+            normalize_shortage_store(vol.clone(), true, &igpu),
+            vol,
+            "volume shortage on unified host must remain Volume"
+        );
+        assert_eq!(
+            normalize_shortage_store(igpu.clone(), false, &igpu),
+            igpu,
+            "discrete GPU VRAM shortage must preserve DeviceMemory"
+        );
+        assert_eq!(
+            normalize_shortage_store(seismic::StoreIdentity::HostRam, false, &igpu),
+            seismic::StoreIdentity::HostRam,
+            "discrete GPU host-staging shortage must remain HostRam"
+        );
     }
 
     #[test]
