@@ -1443,11 +1443,12 @@ native routed_output for cuda from "cuda/routed_output.cu":
         threads_per_threadgroup (256, 1, 1)
 
 # Vulkan: project the expert choices and shared expert in parallel workgroups
-# into `projected`, the last workgroup of each channel tile to arrive
-# (`arrivals`) joining their A-rounded outputs in choice order
-# (`lib/routed/output_sum.glsl`). A lane group of LANES lanes owns ROWS
-# channels; LANES sets the summation order (so it is arithmetic). A
-# tier-served choice's workgroups read its tier record in place, over the link.
+# into `projected`, then join their A-rounded outputs in choice order across a
+# dispatch barrier (`routed_output_combine`, or fused with the shared expert in
+# `routed_output_shared_combine*` for all-Trellis gathered M = 2..VERIFY_ROWS).
+# A lane group of LANES lanes owns ROWS channels; LANES sets the summation
+# order (so it is arithmetic). A tier-served choice's workgroups read its tier
+# record in place, over the link.
 native routed_output for vulkan from "vulkan/routed_output.comp":
     static (H, SN, IN, K, F, S, DS, DR, SDS, RHT, SRHT)
     records (expert_down, tier_down)
@@ -1463,12 +1464,14 @@ native routed_output for vulkan from "vulkan/routed_output.comp":
     where (RHT == 0 or operands(EDW) == 0) and (SRHT == 0 or operands(SDW) == 0)
     project routed summed (expert_down) shared (shared_down)
     scratch projected bytes (M * (K + 1) * H * 2)
-    scratch arrivals bytes (M * ceil_div(H, SIMDGROUPS * ROWS * 32 / LANES) * 4) sync when RO_TRELLIS == 0 or GATHERED == 0 or M <= 1 or M > VERIFY_ROWS
     scratch rht_expert_operands bytes (M * K * F * 2) when RHT != 0
     scratch rht_shared_operands bytes (M * S * 2) when SRHT != 0
     launch routed_output_rht_stage before summed when RHT != 0 or SRHT != 0:
         staging
         threadgroups (ceil_div(min(1, RHT) * M * K * (F / 256) + min(1, SRHT) * M * (S / 256), 8), 1, 1)
+        threads_per_threadgroup (256, 1, 1)
+    launch routed_output_combine when RO_TRELLIS == 0 or GATHERED == 0 or M <= 1 or M > VERIFY_ROWS:
+        threadgroups (ceil_div(H, 1024), M, 1)
         threads_per_threadgroup (256, 1, 1)
     launch routed_output_shared_combine_mat when RO_TRELLIS == 1 and GATHERED == 1 and M >= 5 and M <= VERIFY_ROWS and RO_SH_MAT == 1:
         threadgroups (ceil_div(H, 64), 1, 1)

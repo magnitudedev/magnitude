@@ -4,17 +4,10 @@
 // (ROUTED_PROJECTED_KIND at ROUTED_PROJECTED_BASE, slot k of row m at
 // ROUTED_PROJECTED_INDEX(m, k, n), slot K the shared expert's).
 
-// One channel of slot k of row m from the includer's projected tensor:
-// coherent when joined within the same launch (`ROUTED_PROJECTED_COHERENT`),
-// plain across launches (`routed_output_sited`).
+// One channel of slot k of row m from the includer's projected tensor, read
+// across a dispatch barrier (`routed_output_combine` and `routed_output_sited`).
 float routed_output_projected1(const uint64_t m, const uint64_t k, const uint64_t n) {
-#ifdef ROUTED_PROJECTED_COHERENT
-    const uint16_t raw = routed_output_coherent_u16(
-        ROUTED_PROJECTED_BASE + ROUTED_PROJECTED_INDEX(m, k, n) * 2ul).v;
-    return (ROUTED_PROJECTED_KIND == ELEMENT_BF16) ? seismic_bf16_to_f32(raw) : seismic_f16_to_f32(raw);
-#else
     return element_at(ROUTED_PROJECTED_KIND, ROUTED_PROJECTED_BASE, ROUTED_PROJECTED_INDEX(m, k, n));
-#endif
 }
 
 // One channel `c` of row `m`: choices weighted in slot order, plus the CPU's

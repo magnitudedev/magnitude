@@ -264,9 +264,12 @@ fn vulkan_vmm_routed_output_and_streaming_land_form_for_amd_and_radv() {
         );
     }
     assert!(
-        routed_output.contains("gl_SemanticsRelease | gl_SemanticsMakeAvailable")
-            && routed_output.contains("gl_SemanticsAcquire | gl_SemanticsMakeVisible"),
-        "vulkan/routed_output.comp must emit explicit MakeAvailable/MakeVisible barriers"
+        routed_output.contains("void routed_output_combine()")
+            && !routed_output.contains("ROUTED_OUTPUT_ARRIVE_LAST")
+            && !routed_output.contains("atomicAdd(")
+            && !routed_output.contains("routed_output_coherent_u16")
+            && !routed_output.contains("routed_output_arrival_u32"),
+        "vulkan/routed_output.comp must separate projection and join via routed_output_combine without cross-workgroup arrival atomics or coherent scratch (Issues #716, #863, #864)"
     );
 
     struct DriverModeVerifier;
@@ -708,12 +711,22 @@ fn vulkan_vmm_routed_output_and_streaming_land_form_for_amd_and_radv() {
                         }
                     }
                     if (entry.symbol == "routed_output_project"
-                        || entry.symbol.starts_with("routed_output_gathered"))
-                        && (device_coherent_loads == 0 || device_coherent_stores == 0)
+                        || entry.symbol.starts_with("routed_output_gathered")
+                        || (entry.symbol == "routed_output_combine"
+                            && !formation.program.text.contains("#define ROUTED_SITED")))
+                        && (atomics != 0
+                            || !memory_barriers.is_empty()
+                            || non_private_loads != 0
+                            || non_private_stores != 0
+                            || device_coherent_loads != 0
+                            || device_coherent_stores != 0
+                            || qf_loads != 0
+                            || qf_stores != 0)
                     {
                         return Verdict::Failed(format!(
-                            "[{label}] {} coherent scratch operands: non_private_loads={non_private_loads} device_loads={device_coherent_loads} qf_loads={qf_loads} non_private_stores={non_private_stores} device_stores={device_coherent_stores} qf_stores={qf_stores}",
-                            entry.symbol
+                            "[{label}] {} must not emit cross-workgroup arrival atomics/memory barriers/devicecoherent ops (Issues #716, #863, #864): atomics={atomics} mem_barriers={} non_private_loads={non_private_loads} device_loads={device_coherent_loads} qf_loads={qf_loads} non_private_stores={non_private_stores} device_stores={device_coherent_stores} qf_stores={qf_stores}",
+                            entry.symbol,
+                            memory_barriers.len()
                         ));
                     }
                     if !target.inline_calls && function_calls == 0 {
@@ -1243,18 +1256,19 @@ fn vulkan_sited_devicecoherent_and_polaris_radv_iq3xxs_formation() {
                         entry.symbol
                     ));
                 }
-                let needs_device_coherent_loads = matches!(
-                    entry.symbol.as_str(),
-                    "routed_output_combine"
-                        | "routed_down_sited"
-                        | "routed_stage_host"
-                        | "routed_round"
-                        | "routed_land"
-                        | "routed_copy"
-                        | "routed_pass_map"
-                        | "routed_seed_commit"
-                        | "attention_prefill_list"
-                );
+                let needs_device_coherent_loads = (entry.symbol == "routed_output_combine"
+                    && formation.program.text.contains("#define ROUTED_SITED"))
+                    || matches!(
+                        entry.symbol.as_str(),
+                        "routed_down_sited"
+                            | "routed_stage_host"
+                            | "routed_round"
+                            | "routed_land"
+                            | "routed_copy"
+                            | "routed_pass_map"
+                            | "routed_seed_commit"
+                            | "attention_prefill_list"
+                    );
                 if needs_device_coherent_loads && device_coherent_loads == 0 {
                     return Verdict::Failed(format!(
                         "[POLARIS_RADV] {} missing Device-scope MakePointerVisible|NonPrivatePointer OpLoad",
@@ -2113,15 +2127,12 @@ fn vulkan_amd_llpc_moe_draft_and_norm_kernels_form_without_hazards() {
                         "[{label}] {sym} has {dyn_fn_array_accesses} dynamic Function-array OpAccessChain(s) in {dyn_fn_array_fns:?}"
                     ));
                 }
-                if matches!(
-                    sym,
-                    "routed_output_gathered2"
-                        | "routed_output_gathered4"
-                        | "routed_output_gathered8"
-                ) && entry_barriers < 2
+                if matches!(sym, "routed_output_combine" | "routed_down_sited")
+                    && (entry_barriers > 0 || !accessed_wg_vars.is_empty())
                 {
                     return Verdict::Failed(format!(
-                        "[{label}] {sym} has only {entry_barriers} entry barrier(s) (ROUTED_OUTPUT_ARRIVE_LAST must be in entry)"
+                        "[{label}] {sym} must use zero workgroup barriers and zero Workgroup variables (barriers={entry_barriers}, wg_vars={})",
+                        accessed_wg_vars.len()
                     ));
                 }
             }
@@ -6176,4 +6187,189 @@ fn vulkan_radv_inline_calls_projection_bloat_guard() {
             );
         }
     }
+}
+
+/// Regression for Issues #716, #863, and #864: Vulkan `routed_output` separates
+/// projection (`routed_output_project`, `routed_output_gathered{2,4,8}`) from
+/// the vectorized join (`routed_output_combine`) across a dispatch barrier
+/// instead of using an in-launch last-workgroup arrival join
+/// (`ROUTED_OUTPUT_ARRIVE_LAST`) whose cross-subgroup shared flag was
+/// miscompiled on Windows `AMD_PROPRIETARY` RDNA1 LLPC.
+///
+/// Verifies across `AMD_RDNA1_LLPC` (`inline_calls = false`), `MESA_RADV`
+/// (`inline_calls = true`), `RADV_W64` (Wave64), and `FLOOR_NO_MR` across
+/// `q4k`, `iq4xs`, `iq3xxs`, `nvfp4g16`, and `el4p4` that:
+/// 1. `routed_output_project`, `routed_output_gathered{2,4,8}`, and
+///    `routed_output_combine` emit zero `OpAtomic*`, zero `OpMemoryBarrier`,
+///    and zero `devicecoherent` (`Device`-scope `NonPrivatePointer`) accesses.
+/// 2. `routed_output_combine` emits zero `OpControlBarrier` and zero `Workgroup`
+///    variables (pure vectorized per-channel join).
+/// 3. `routed_output_sited` and `routed_down_sited` likewise emit zero
+///    `OpControlBarrier` and zero `Workgroup` variables (reading
+///    `streaming_await_slot` directly without a thread-0 LDS flag broadcast).
+#[test]
+fn vulkan_routed_output_uses_dispatch_barrier_combine_without_arrival_join() {
+    use seismic::coverage::{form_requests_on, Configuration, Formation, Forming, Target, Verdict};
+
+    const AMD_RDNA1_LLPC: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
+        subgroup_lanes: 32,
+        float16: true,
+        matrix: false,
+        matrix_hardware: false,
+        wide_accumulators: false,
+        mixed_dot: false,
+        rounding_rte_32: true,
+        denorm_preserve_32: true,
+        subgroup_uniform_control_flow: true,
+        maximal_reconvergence: true,
+        merge_maximal_reconvergence_returns: true,
+        inline_calls: false,
+        ..seismic_vulkan::FormationTarget::FLOOR
+    };
+    const MESA_RADV_W32: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
+        subgroup_lanes: 32,
+        float16: true,
+        matrix: false,
+        matrix_hardware: false,
+        wide_accumulators: false,
+        mixed_dot: false,
+        rounding_rte_32: true,
+        denorm_preserve_32: true,
+        subgroup_uniform_control_flow: true,
+        maximal_reconvergence: true,
+        merge_maximal_reconvergence_returns: false,
+        inline_calls: true,
+        ..seismic_vulkan::FormationTarget::FLOOR
+    };
+    const RADV_W64: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
+        subgroup_lanes: 64,
+        ..MESA_RADV_W32
+    };
+    const FLOOR_NO_MR: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
+        maximal_reconvergence: false,
+        merge_maximal_reconvergence_returns: false,
+        inline_calls: false,
+        ..seismic_vulkan::FormationTarget::FLOOR
+    };
+
+    struct Audit;
+    impl Forming for Audit {
+        fn form(&self, formation: Formation<'_>) -> Verdict {
+            let Target::Vulkan(facts) = formation.target else {
+                return Verdict::Failed("expected Vulkan target".into());
+            };
+            const OP_VARIABLE: u32 = 59;
+            const OP_LOAD: u32 = 61;
+            const OP_STORE: u32 = 62;
+            const OP_CONTROL_BARRIER: u32 = 224;
+            const OP_MEMORY_BARRIER: u32 = 225;
+            const OP_ATOMIC_FIRST: u32 = 227;
+            const OP_ATOMIC_LAST: u32 = 239;
+            const STORAGE_WORKGROUP: u32 = 4;
+            const MEM_NON_PRIVATE_POINTER: u32 = 0x20;
+
+            let is_sited = formation.program.text.contains("#define ROUTED_SITED");
+            let mut saw_combine = false;
+            for entry in &formation.program.entries {
+                let module = match seismic_vulkan::formation::form(
+                    &formation.program.text,
+                    entry,
+                    facts.environment(),
+                ) {
+                    Ok(m) => m,
+                    Err(e) => return Verdict::Failed(format!("{}: {e}", entry.symbol)),
+                };
+                if let Err(e) = seismic_vulkan::formation::validate(&module) {
+                    return Verdict::Failed(format!("{} spirv-val: {e}", entry.symbol));
+                }
+                let mut wg_vars = 0usize;
+                let mut control_barriers = 0usize;
+                let mut memory_barriers = 0usize;
+                let mut atomics = 0usize;
+                let mut non_private_psb = 0usize;
+                let mut at = 5;
+                while at < module.len() {
+                    let words = (module[at] >> 16) as usize;
+                    let opcode = module[at] & 0xffff;
+                    match opcode {
+                        OP_VARIABLE if words >= 4 && module[at + 3] == STORAGE_WORKGROUP => {
+                            wg_vars += 1;
+                        }
+                        OP_CONTROL_BARRIER => control_barriers += 1,
+                        OP_MEMORY_BARRIER => memory_barriers += 1,
+                        OP_ATOMIC_FIRST..=OP_ATOMIC_LAST => atomics += 1,
+                        OP_LOAD if words >= 5 && (module[at + 4] & MEM_NON_PRIVATE_POINTER) != 0 => {
+                            // `Workgroup` loads also carry NonPrivatePointer under VMM;
+                            // `PhysicalStorageBuffer` loads have `Aligned` (0x2) set too.
+                            if (module[at + 4] & 0x02) != 0 {
+                                non_private_psb += 1;
+                            }
+                        }
+                        OP_STORE if words >= 4 && (module[at + 3] & MEM_NON_PRIVATE_POINTER) != 0 => {
+                            if (module[at + 3] & 0x02) != 0 {
+                                non_private_psb += 1;
+                            }
+                        }
+                        _ => {}
+                    }
+                    at += words;
+                }
+                let sym = entry.symbol.as_str();
+                if sym == "routed_output_combine" {
+                    saw_combine = true;
+                }
+                if !is_sited
+                    && (sym == "routed_output_project"
+                        || sym.starts_with("routed_output_gathered")
+                        || sym == "routed_output_combine")
+                    && (atomics != 0 || memory_barriers != 0 || non_private_psb != 0)
+                {
+                    return Verdict::Failed(format!(
+                        "{sym}: expected zero atomics/memory barriers/coherent PSB ops (atomics={atomics}, mem_barriers={memory_barriers}, coherent_psb={non_private_psb})"
+                    ));
+                }
+                if matches!(sym, "routed_output_combine" | "routed_down_sited")
+                    && (control_barriers != 0 || wg_vars != 0)
+                {
+                    return Verdict::Failed(format!(
+                        "{sym} (sited={is_sited}): expected zero control barriers and zero Workgroup vars (barriers={control_barriers}, wg_vars={wg_vars})"
+                    ));
+                }
+            }
+            if !is_sited && !saw_combine && formation.program.entries.iter().any(|e| e.symbol == "routed_output_project") {
+                return Verdict::Failed("routed_output missing routed_output_combine launch".into());
+            }
+            Verdict::Formed
+        }
+    }
+
+    let module = magnitude_kernels::module().unwrap();
+    let toolchain = Toolchain::open(BackendName::Vulkan).unwrap();
+    let bf16 = Element::bf16();
+    let f32_el = Element::f32();
+    let mut requests = vec![
+        request("routed_output_sited", &[("A", bf16)], &[("H", 2048), ("SN", 1), ("IN", 0), ("K", 8)]),
+        request("routed_down_sited", &[("A", bf16), ("R", f32_el)], &[("H", 2048), ("K", 8)]),
+    ];
+    for repr in ["q4k@rows16", "iq4xs@rows16", "iq3xxs@rows16", "nvfp4g16@rows16", "el4p4@rows16"] {
+        let w = Element::named(repr).unwrap();
+        requests.push(request(
+            "routed_output",
+            &[("A", bf16), ("EDW", w), ("SDW", w), ("NW", bf16)],
+            &[("H", 2048), ("K", 8), ("F", 768), ("SN", 1), ("IN", 0), ("S", 512)],
+        ));
+    }
+    let configs = [
+        Configuration::Vulkan(AMD_RDNA1_LLPC),
+        Configuration::Vulkan(MESA_RADV_W32),
+        Configuration::Vulkan(RADV_W64),
+        Configuration::Vulkan(FLOOR_NO_MR),
+    ];
+    let results = form_requests_on(&module, &toolchain, &Audit, &requests, &configs, &Progress::default());
+    let failed: Vec<_> = requests
+        .iter()
+        .zip(results)
+        .filter_map(|(r, res)| res.err().map(|e| format!("{r}: {e:?}")))
+        .collect();
+    assert!(failed.is_empty(), "formation audit failed:\n{}", failed.join("\n"));
 }

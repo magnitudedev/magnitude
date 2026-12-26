@@ -87,16 +87,12 @@ void routed_route_streamed_ordered_gemv8() { projection_segmented_ordered_gemv_m
         ROUTED_RESOLVE((WHOLE), out_stored(SEISMIC_OUT_SCORES, 0ul), SEISMIC_SCORES_STRIDE_0, SEISMIC_SCORES_STRIDE_1); \
         if (SEISMIC_DIM_SF > 0ul) { \
             streaming_device_barrier(); \
+            streaming_acquire_fence(); \
             const uint _rrf_choices = uint(SEISMIC_DIM_M) * uint(SEISMIC_DIM_K); \
-            if (SEISMIC_THREAD == 0u) { \
-                const bool _rrf_publish = \
-                    (SEISMIC_PARAM_SITED == 2 || streaming_device_load(SEISMIC_PTR(SEISMIC_BUFFER_LAND_GRID)) == 0) \
-                    && streaming_site_any(SEISMIC_PTR(SEISMIC_BUFFER_SOURCES), SEISMIC_SOURCES_STRIDE_0, \
-                        SEISMIC_SOURCES_STRIDE_1, SEISMIC_SOURCES_STRIDE_2, _rrf_choices); \
-                seismic_shared_i32[0] = _rrf_publish ? 1 : 0; \
-            } \
-            streaming_barrier(); \
-            const bool _rrf_has_site = seismic_shared_i32[0] != 0; \
+            const bool _rrf_has_site = \
+                (SEISMIC_PARAM_SITED == 2 || streaming_device_load(SEISMIC_PTR(SEISMIC_BUFFER_LAND_GRID)) == 0) \
+                && streaming_site_any(SEISMIC_PTR(SEISMIC_BUFFER_SOURCES), SEISMIC_SOURCES_STRIDE_0, \
+                    SEISMIC_SOURCES_STRIDE_1, SEISMIC_SOURCES_STRIDE_2, _rrf_choices); \
             const uint64_t _rrf_q = streaming_step(SEISMIC_PTR(SEISMIC_BUFFER_STEP), SEISMIC_STEP_STRIDE_0); \
             const uint64_t _rrf_slot = streaming_modulo(_rrf_q, SEISMIC_DIM_SF); \
             if (_rrf_has_site) { \

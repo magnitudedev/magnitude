@@ -6,18 +6,16 @@
 #define ROUTED_SITED
 
 // Whether the CPU answered the step's request (its slot `slot`, `q` the
-// step): a choice of the step is the CPU's, and invocation 0 reads the
-// slot of the layer's site table (`streaming_await_slot`; the park before
-// the call opened once the slot was answered); the outcome reaches the
-// workgroup through its group memory. A step with no CPU choice reads
-// neither table. Every invocation calls it.
+// step): a choice of the step is the CPU's, and each invocation reads the
+// slot of the layer's site table (`streaming_await_slot`, a single non-spinning
+// `devicecoherent` load on boundary-parked Vulkan; no Workgroup LDS flag
+// broadcast or `barrier()` needed, avoiding cross-subgroup flag-visibility
+// hazards on Windows `AMD_PROPRIETARY` LLPC, Issues #716, #863, #864). A step
+// with no CPU choice reads neither table.
 #ifndef ROUTED_SOURCE_ROWS
 #define ROUTED_SOURCE_ROWS SEISMIC_CONST_SOURCE_ROWS
 #endif
 
-// Inlined via macro so `barrier()` and `seismic_shared_i32[0]` stay directly
-// inside the entry function body on drivers with `inline_calls = false`
-// (`AMD_PROPRIETARY` LLPC, Issues #500, #716).
 #define ROUTED_SITE_ANSWERED(q_expr, slot_expr, out_answered)                                                          \
     bool out_answered = false;                                                                                         \
     do {                                                                                                               \
@@ -27,12 +25,9 @@
             || !streaming_site_any(SEISMIC_PTR(SEISMIC_BUFFER_SOURCES), SEISMIC_SOURCES_STRIDE_0,                      \
                 SEISMIC_SOURCES_STRIDE_1, SEISMIC_SOURCES_STRIDE_2, uint(SEISMIC_DIM_M) * uint(SEISMIC_DIM_K)))        \
             break;                                                                                                     \
-        if (gl_LocalInvocationIndex == 0u)                                                                             \
-            seismic_shared_i32[0] = streaming_await_slot(                                                              \
-                SEISMIC_PTR(SEISMIC_BUFFER_SITE) + _rsa_slot * SEISMIC_SITE_STRIDE_0 * 4ul, SEISMIC_SITE_STRIDE_1,     \
-                _rsa_q) ? 1 : 0;                                                                                       \
-        barrier();                                                                                                     \
-        out_answered = seismic_shared_i32[0] != 0;                                                                     \
+        out_answered = streaming_await_slot(                                                                           \
+            SEISMIC_PTR(SEISMIC_BUFFER_SITE) + _rsa_slot * SEISMIC_SITE_STRIDE_0 * 4ul, SEISMIC_SITE_STRIDE_1,         \
+            _rsa_q);                                                                                                   \
         if (out_answered)                                                                                              \
             streaming_acquire_fence();                                                                                 \
     } while (false)

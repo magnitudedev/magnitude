@@ -34,10 +34,8 @@
 
 #if defined(ROUTED_OUTPUT_CAN_SPLIT_SHARED) && PACKETS_ALL_TRELLIS
 #define ROUTED_OUTPUT_SPLIT_SHARED 1
-#define ROUTED_GATHERED_PUT(m, k, n, value) ROUTED_PROJECTED_PUT_PLAIN(m, k, n, value)
 #else
 #define ROUTED_OUTPUT_SPLIT_SHARED 0
-#define ROUTED_GATHERED_PUT(m, k, n, value) ROUTED_PROJECTED_PUT(m, k, n, value)
 #endif
 
 
@@ -287,7 +285,7 @@ float routed_output_shared_down_scale_at(uint n) {
                     _opr_v *= routed_output_down_scale_at(_og_expert, _opr_n);                                         \
                 else                                                                                                   \
                     _opr_v *= routed_output_shared_down_scale_at(_opr_n);                                              \
-                ROUTED_GATHERED_PUT((M_VAL), (K_VAL), uint64_t(_opr_n), _opr_v);                                       \
+                ROUTED_PROJECTED_PUT((M_VAL), (K_VAL), uint64_t(_opr_n), _opr_v);                                      \
             }                                                                                                          \
         }                                                                                                              \
     } while (false)
@@ -341,7 +339,7 @@ float routed_output_shared_down_scale_at(uint n) {
                 [[unroll]] for (uint r = 0u; r < OUTPUT_R; ++r) {                                                      \
                     const uint n = first + r;                                                                          \
                     if (n < hidden && SEISMIC_LANE % OUTPUT_LANES == r)                                                \
-                        ROUTED_GATHERED_PUT(m, k, uint64_t(n), 0.0);                                                   \
+                        ROUTED_PROJECTED_PUT(m, k, uint64_t(n), 0.0);                                                  \
                 }                                                                                                      \
             }                                                                                                          \
             break;                                                                                                     \
