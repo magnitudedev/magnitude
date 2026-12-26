@@ -610,13 +610,7 @@ pub struct PrefixCache<S> {
     /// recomputed only on `push_entry`, `remove_entry`, and `evict_all`.
     checkpoints: [u64; 3],
     checkpoints_len: usize,
-    /// Bumped on every [`Self::push_entry`]. A path's best match
-    /// ([`Self::best`]) can only ever deepen through a new entry (removal
-    /// never adds a match), so a caller that re-polls [`Self::deepest`]
-    /// every round for a path whose inputs are otherwise unchanged (for
-    /// example a request parked on a peer's in-flight prefix) may skip the
-    /// rescan while this stays the same as its last, insufficient read.
-    insertion_epoch: u64,
+    growth_epoch: u64,
 }
 
 impl<S> PrefixCache<S> {
@@ -634,7 +628,7 @@ impl<S> PrefixCache<S> {
             entries: Vec::new(),
             checkpoints: [0; 3],
             checkpoints_len: 0,
-            insertion_epoch: 0,
+            growth_epoch: 0,
         }
     }
 
@@ -643,13 +637,17 @@ impl<S> PrefixCache<S> {
     }
 
     pub fn set_thresholds(&mut self, thresholds: PrefixThresholds) {
+        if thresholds.min_prefix_hit < self.thresholds.min_prefix_hit {
+            self.growth_epoch = self.growth_epoch.wrapping_add(1);
+        }
         self.thresholds = thresholds;
     }
 
-    /// See the field doc: changed since a prior read means an entry was
-    /// inserted meanwhile, so a path's best match may have deepened.
-    pub const fn insertion_epoch(&self) -> u64 {
-        self.insertion_epoch
+    /// For a fixed path and bound, [`Self::deepest`] can increase only when
+    /// a new entry survives retention or the minimum hit threshold falls.
+    /// A waiter can reuse a miss while this epoch is unchanged, never a hit.
+    pub(crate) const fn growth_epoch(&self) -> u64 {
+        self.growth_epoch
     }
 
     pub const fn max_entries(&self) -> usize {
@@ -874,6 +872,7 @@ impl<S> PrefixCache<S> {
                 return Ok(RetainOutcome::Skipped);
             }
         }
+        self.growth_epoch = self.growth_epoch.wrapping_add(1);
         Ok(RetainOutcome::Inserted(id))
     }
 
@@ -1178,7 +1177,6 @@ impl<S> PrefixCache<S> {
         }
         self.entries.push(entry);
         self.refresh_checkpoints();
-        self.insertion_epoch = self.insertion_epoch.wrapping_add(1);
     }
 
     /// Remove `self.entries[index]` and re-parent any remaining entry whose
@@ -1660,32 +1658,38 @@ mod tests {
         assert_eq!(below(&mut cache, 64), None);
     }
 
-    /// The scheduler skips re-scanning `deepest` for a parked request while
-    /// `insertion_epoch` is unchanged, which is sound only if a path's best
-    /// match can deepen exclusively through a new entry: refreshing an
-    /// existing entry must not move the epoch, and inserting one must.
     #[test]
-    fn insertion_epoch_moves_only_when_an_entry_is_inserted() {
+    fn growth_epoch_tracks_changes_that_can_deepen_a_match() {
         let mut cache = PrefixCache::new(capacity(8));
         let target = text(96, "artifact");
-        let epoch = cache.insertion_epoch();
+        let epoch = cache.growth_epoch();
         assert!(retain(&mut cache, &target, 64, rows(0..64)));
-        assert_ne!(cache.insertion_epoch(), epoch);
+        assert_ne!(cache.growth_epoch(), epoch);
         assert_eq!(cache.deepest(target.path(), usize::MAX), 64);
 
-        let epoch = cache.insertion_epoch();
+        let epoch = cache.growth_epoch();
         assert!(!retain(&mut cache, &target, 64, rows(0..64)));
-        assert_eq!(cache.insertion_epoch(), epoch);
+        assert_eq!(cache.growth_epoch(), epoch);
         assert_eq!(cache.deepest(target.path(), usize::MAX), 64);
 
         assert!(retain(&mut cache, &target, 80, rows(0..80)));
-        assert_ne!(cache.insertion_epoch(), epoch);
+        assert_ne!(cache.growth_epoch(), epoch);
         assert_eq!(cache.deepest(target.path(), usize::MAX), 80);
 
-        let epoch = cache.insertion_epoch();
+        let epoch = cache.growth_epoch();
         assert!(cache.evict_one(&BTreeSet::new()));
-        assert_eq!(cache.insertion_epoch(), epoch);
+        assert_eq!(cache.growth_epoch(), epoch);
         assert_eq!(cache.deepest(target.path(), usize::MAX), 64);
+
+        cache.set_thresholds(PrefixThresholds {
+            min_prefix_hit: 80,
+            ..cache.thresholds()
+        });
+        assert_eq!(cache.deepest(target.path(), usize::MAX), 0);
+        assert_eq!(cache.growth_epoch(), epoch);
+        cache.set_thresholds(PrefixThresholds::default());
+        assert_eq!(cache.deepest(target.path(), usize::MAX), 64);
+        assert_ne!(cache.growth_epoch(), epoch);
     }
 
     /// A finished turn's prefix covers its prompt and its reply; the next
@@ -2317,7 +2321,9 @@ mod tests {
         assert!(retain(&mut cache, &first, 64, rows(0..1)));
         let hit_id = lookup_any(&mut cache, &first).unwrap().id();
         cache.begin_submitted(hit_id).unwrap();
+        let epoch = cache.growth_epoch();
         assert!(!retain(&mut cache, &second, 64, rows(1..2)));
+        assert_eq!(cache.growth_epoch(), epoch);
         assert_eq!(cache.len(), 1);
         assert!(lookup_any(&mut cache, &second).is_none());
     }

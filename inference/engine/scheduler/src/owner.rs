@@ -663,10 +663,7 @@ enum WaitsOn {
 enum Stage {
     /// Not resident; a live peer (`producer`) is computing the prefix through
     /// `through`, and this request will resume from it. `checked_at` is the
-    /// prefix cache's [`PrefixCache::insertion_epoch`] as of the last round
-    /// that found `through` not yet cached: while it still reads the same,
-    /// no entry has been inserted and the cache cannot have deepened, so
-    /// [`Service::selectable_requests`] may skip re-scanning it.
+    /// [`PrefixCache::growth_epoch`] when the waiter last missed `through`.
     AwaitingPrefix {
         producer: RequestId,
         through: usize,
@@ -2225,7 +2222,7 @@ impl<F: ProgramFamily> Service<F> {
                     through,
                     // One epoch behind forces the first round to check for
                     // real, rather than assume the planner's snapshot holds.
-                    checked_at: self.prefix_cache.borrow().insertion_epoch().wrapping_sub(1),
+                    checked_at: self.prefix_cache.borrow().growth_epoch().wrapping_sub(1),
                 },
                 None => Stage::NonResident(None),
             };
@@ -3413,7 +3410,7 @@ impl<F: ProgramFamily> Service<F> {
     /// `self.requests`.
     fn selectable_requests(&mut self) -> BTreeSet<RequestId> {
         let epoch = self.epoch;
-        let insertion_epoch = self.prefix_cache.borrow().insertion_epoch();
+        let growth_epoch = self.prefix_cache.borrow().growth_epoch();
         let awaiting = self
             .requests
             .iter()
@@ -3426,42 +3423,40 @@ impl<F: ProgramFamily> Service<F> {
             .collect::<Vec<_>>();
         for (id, producer, through, checked_at) in awaiting {
             let waiter = self.requests[&id].state.generation();
-            // No entry was inserted since this request last missed at the
-            // same epoch: the cache cannot have deepened, so skip the rescan.
-            let cached = checked_at != insertion_epoch
+            // The waiter's path and resume bound are fixed while parked.
+            // A cached miss never exempts the producer from a liveness check.
+            let cached = checked_at != growth_epoch
                 && self
                     .prefix_cache
                     .borrow()
                     .deepest(PrefixPath::of(waiter), waiter.resume_bound())
                     >= through;
-            if cached {
-                if let State::Between(_, stage) = &mut self.requests.get_mut(&id).unwrap().state {
-                    *stage = Stage::NonResident(None);
-                }
-                continue;
-            }
-            if self
+            let next_producer = if cached {
+                None
+            } else if self
                 .requests
                 .get(&producer)
                 .is_some_and(|peer| self.is_prefix_producer(waiter, peer, through))
             {
-                if let State::Between(_, Stage::AwaitingPrefix { checked_at, .. }) =
-                    &mut self.requests.get_mut(&id).unwrap().state
-                {
-                    *checked_at = insertion_epoch;
+                if checked_at == growth_epoch {
+                    continue;
                 }
-                continue;
-            }
-            let replacement = self
-                .requests
-                .iter()
-                .find(|(&peer_id, peer)| {
-                    peer_id != id && self.is_prefix_producer(waiter, peer, through)
-                })
-                .map(|(&peer_id, _)| peer_id);
+                Some(producer)
+            } else {
+                self.requests
+                    .iter()
+                    .find(|(&peer_id, peer)| {
+                        peer_id != id && self.is_prefix_producer(waiter, peer, through)
+                    })
+                    .map(|(&peer_id, _)| peer_id)
+            };
             if let State::Between(_, stage) = &mut self.requests.get_mut(&id).unwrap().state {
-                *stage = match replacement {
-                    Some(producer) => Stage::AwaitingPrefix { producer, through, checked_at: insertion_epoch },
+                *stage = match next_producer {
+                    Some(producer) => Stage::AwaitingPrefix {
+                        producer,
+                        through,
+                        checked_at: growth_epoch,
+                    },
                     None => Stage::NonResident(None),
                 };
             }
@@ -7782,6 +7777,7 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
             .admit(make_gen(unrelated_tokens), PreparedModelInput::continuation_only(), PrefixRetention::Retain { cache_points: vec![THROUGH], user_branch: None, partition: None }, 4, 0)
             .unwrap();
         assert!(owner.service.requests[&unrelated].record.prefix.as_ref().unwrap().branches.contains(&THROUGH));
+        assert!(!owner.service.selectable_requests().contains(&waiter));
         owner.cancel(producer);
         owner.service.publish_ready().unwrap();
         assert!(!owner.service.requests.contains_key(&producer));
