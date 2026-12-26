@@ -3249,11 +3249,25 @@ export const OutputConfig = S.extend(
       S.suspend((): S.Schema<ReasoningEffortRequest, ReasoningEffortRequestEncoded> => ReasoningEffortRequest),
       { exact: true, as: "Option" },
     ),
+    format: S.optionalWith(
+      S.suspend((): S.Schema<OutputConfigFormat, OutputConfigFormatEncoded> => OutputConfigFormat),
+      { exact: true, as: "Option" },
+    ),
   }),
   S.Record({ key: S.String, value: JsonValue }),
 )
 export type OutputConfig = S.Schema.Type<typeof OutputConfig>
 export type OutputConfigEncoded = S.Schema.Encoded<typeof OutputConfig>
+
+export const OutputConfigFormat = S.extend(
+  S.Struct({
+    schema: S.extend(S.Struct({}), S.Record({ key: S.String, value: JsonValue })),
+    type: S.Literal("json_schema"),
+  }),
+  S.Record({ key: S.String, value: JsonValue }),
+)
+export type OutputConfigFormat = S.Schema.Type<typeof OutputConfigFormat>
+export type OutputConfigFormatEncoded = S.Schema.Encoded<typeof OutputConfigFormat>
 
 export const PerformanceEvidence = S.Struct({
   contextTokens: S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)),

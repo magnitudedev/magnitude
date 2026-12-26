@@ -37,8 +37,8 @@ const LOCAL_THINKING_SIGNATURE: &str = "magnitude-local-v1";
 pub use schema::{
     AnthropicToolChoice, Content, ContentBlock, CountTokensRequest, CountTokensResponse,
     CustomTool, CustomToolType, ErrorBody, ErrorEnvelope, ImageSource, Message, MessageResponse,
-    MessagesRequest, OutputConfig, ResponseContentBlock, Role, SystemBlock, SystemPrompt, Thinking,
-    ToolResultBlock, ToolResultContent, UsageResponse,
+    MessagesRequest, OutputConfig, OutputConfigFormat, ResponseContentBlock, Role, SystemBlock,
+    SystemPrompt, Thinking, ToolResultBlock, ToolResultContent, UsageResponse,
 };
 
 /// The Anthropic Messages wire types, in a module of their own for the lint
@@ -108,6 +108,14 @@ mod schema {
     pub struct OutputConfig {
         #[schema(nullable = false)]
         pub effort: Option<ReasoningEffortRequest>,
+        #[schema(nullable = false)]
+        pub format: Option<OutputConfigFormat>,
+    }
+
+    #[derive(Debug, Deserialize, ToSchema)]
+    #[serde(tag = "type", rename_all = "snake_case")]
+    pub enum OutputConfigFormat {
+        JsonSchema { schema: Map<String, Value> },
     }
 
     #[derive(Debug, Deserialize, ToSchema)]
@@ -503,11 +511,18 @@ fn adapt_input(request: CountTokensRequest) -> Result<AdaptedInput, ApiError> {
         Some(AnthropicToolChoice::None) => (ToolChoice::None, false),
     };
     let tools = Tools::new(definitions, choice, parallel).map_err(invalid)?;
-    let effort = request
+    let (effort, format) = request
         .output_config
-        .and_then(|config| config.effort)
-        .map(|effort| effort.normalize())
-        .transpose()?;
+        .map_or((None, None), |config| (config.effort, config.format));
+    let output = match format {
+        None => OutputFormat::Text,
+        // The protocol names no schema.
+        Some(OutputConfigFormat::JsonSchema { schema }) => OutputFormat::JsonSchema {
+            name: "output".into(),
+            schema: JsonSchema::new(schema).map_err(invalid)?,
+        },
+    };
+    let effort = effort.map(|effort| effort.normalize()).transpose()?;
     if effort == Some("none") {
         return Err(ApiError::invalid(
             "output_config.effort must select an enabled reasoning behavior",
@@ -539,7 +554,7 @@ fn adapt_input(request: CountTokensRequest) -> Result<AdaptedInput, ApiError> {
             conversation,
             tools,
             reasoning,
-            output: OutputFormat::Text,
+            output,
             template_arguments: Map::new(),
         },
         reasoning_budget: budget,
