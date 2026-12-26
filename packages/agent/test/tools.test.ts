@@ -1,6 +1,6 @@
 import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, stat, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 import { BunContext } from "@effect/platform-bun"
 import { Effect, Either, Option } from "effect"
 import { describe, expect, it } from "vitest"
@@ -246,6 +246,44 @@ describe("file tools", () => {
       expect(bodyText(found)).not.toContain("node_modules")
       expect(bodyText(found)).not.toContain(".git")
     }
+  })
+
+  it("skips ignored files and hidden folders for a wildcard, and finds an ignored file by its name", async () => {
+    const root = await mkdtemp(join(tmpdir(), "magnitude-tools-"))
+    await writeFile(join(root, ".ignore"), "# needle\nbuild/\ngenerated/\n*.local.json\n")
+    for (const file of ["src/Main.ts", "src/été.md", "src/[id].ts", "src/generated/api.ts", "build/main.ts", ".cache/main.ts", "app.local.json"]) {
+      await mkdir(join(root, dirname(file)), { recursive: true })
+      await writeFile(join(root, file), "needle\n")
+    }
+    const src = ["src/Main.ts", "src/[id].ts", "src/été.md"]
+    const all = [".ignore", ...src]
+    for (const [pattern, expected] of [
+      ["*", all],
+      ["**/*", all],
+      ["src/**", src],
+      ["{src,build}/**", src],
+      ["SRC/*.{ts,json}", ["src/Main.ts", "src/[id].ts"]],
+      ["src/\\[id*", ["src/[id].ts"]],
+      ["**/*É*", ["src/été.md"]],
+      ["*.json", []],
+      ["**/app.local.json", ["app.local.json"]],
+    ] as const) {
+      const listed = bodyText(await ok(globTool, { pattern }, root))
+      const searched = bodyText(await ok(grepTool, { pattern: "needle", include: pattern }, root)).replace(/:1: .*$/gm, "")
+      for (const text of [listed, searched]) {
+        expect(text.split("\n").filter(Boolean).sort(), pattern).toEqual(expected.map((file) => join(root, file)).sort())
+      }
+    }
+    for (const bad of [await run(globTool, { pattern: "src/*.[t" }, root), await run(grepTool, { pattern: "needle", include: "src/*.[t" }, root)]) {
+      expect(Either.isLeft(bad) && failText(bad.left)).toContain("unclosed character class")
+    }
+  })
+
+  it.runIf(process.platform !== "win32")("keeps the whole path of a match when the file name holds colons and digits", async () => {
+    const root = await mkdtemp(join(tmpdir(), "magnitude-tools-"))
+    await writeFile(join(root, "log 10:30:00.txt"), "start\nready\n")
+    const matches = await ok(grepTool, { pattern: "ready", include: "*.txt" }, root)
+    expect(bodyText(matches)).toBe(`${join(root, "log 10:30:00.txt")}:2: ready`)
   })
 
   it("finds files by name whatever their letter case, and hidden ones when the pattern names them", async () => {
