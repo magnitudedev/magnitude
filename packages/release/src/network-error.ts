@@ -1,4 +1,7 @@
-export type NetworkErrorCategory = "tls" | "proxy-auth" | "proxy" | "dns" | "network"
+import { Schema } from "effect"
+
+export const NetworkErrorCategory = Schema.Literal("tls", "proxy-auth", "proxy", "dns", "network")
+export type NetworkErrorCategory = typeof NetworkErrorCategory.Type
 
 export interface ClassifiedNetworkError {
   readonly category: NetworkErrorCategory
@@ -41,10 +44,14 @@ const CONNECTION_ERROR_CODES = new Set([
   "ECONNABORTED",
 ])
 
-/** Redacts any embedded `user:pass@` credentials before formatting transport diagnostics. */
+/** Electron's `net` reports Chromium's error only as the message `net::ERR_…`. */
+const CHROMIUM_ERROR_MESSAGE = /^net::(ERR_[A-Z0-9_]+)$/
+
+/** Redacts embedded `user:pass@` credentials and URL queries before formatting transport diagnostics. */
 const sanitizeDiagnostic = (raw: string): string =>
   raw
     .replace(/(\/\/)[^/@\s]+@/g, "$1***@")
+    .replace(/(https?:\/\/[^\s?#)]+)[?#][^\s)]*/g, "$1")
     .replace(/\s+/g, " ")
     .trim()
     .slice(0, 160)
@@ -68,14 +75,14 @@ const collectErrorChain = (error: unknown): readonly ErrorNode[] => {
         readonly cause?: unknown
         readonly error?: unknown
       }
-      const code = typeof record.code === "string" && record.code.trim().length > 0
-        ? record.code.trim()
-        : undefined
       const message = typeof record.message === "string" && record.message.trim().length > 0
         ? record.message.trim()
         : typeof record.description === "string" && record.description.trim().length > 0
           ? record.description.trim()
           : undefined
+      const code = typeof record.code === "string" && record.code.trim().length > 0
+        ? record.code.trim()
+        : message?.match(CHROMIUM_ERROR_MESSAGE)?.[1]
       if (code || message) nodes.push({ ...(code ? { code } : {}), ...(message ? { message } : {}) })
       current = record.cause ?? record.error
     } else if (typeof current === "string" && current.trim().length > 0) {
@@ -102,7 +109,7 @@ export const classifyNetworkError = (error: unknown): ClassifiedNetworkError => 
     const code = node.code
     const lower = (node.message ?? "").toLowerCase()
     if (
-      (code && (TLS_ERROR_CODES.has(code) || code.startsWith("ERR_TLS_") || code.startsWith("CERT_"))) ||
+      (code && (TLS_ERROR_CODES.has(code) || /^(ERR_TLS_|CERT_|ERR_CERT_)/.test(code))) ||
       /\b(self[- ]signed certificate|unable to verify the first certificate|unable to get local issuer certificate|certificate has expired|certificate is not yet valid|tls handshake|ssl certificate|unknown ca|untrusted root)\b/.test(lower)
     ) {
       const reason = code ?? (node.message ? sanitizeDiagnostic(node.message) : "untrusted certificate")
@@ -117,6 +124,7 @@ export const classifyNetworkError = (error: unknown): ClassifiedNetworkError => 
   for (const node of ordered) {
     const lower = (node.message ?? "").toLowerCase()
     if (
+      (node.code && /^ERR_(UNEXPECTED_)?PROXY_AUTH/.test(node.code)) ||
       lower.includes("proxy authentication required") ||
       lower.includes("proxy authorization required") ||
       /\b407\b.*proxy|proxy.*\b407\b/.test(lower)
@@ -134,6 +142,7 @@ export const classifyNetworkError = (error: unknown): ClassifiedNetworkError => 
     const lower = (node.message ?? "").toLowerCase()
     if (
       code === "ProxyConnectionRefused" ||
+      (code && /^ERR_(PROXY|MANDATORY_PROXY|TUNNEL|SOCKS)_/.test(code)) ||
       lower.includes("proxy connection") ||
       lower.includes("failed to connect to proxy") ||
       lower.includes("tunneling socket") ||
@@ -151,7 +160,7 @@ export const classifyNetworkError = (error: unknown): ClassifiedNetworkError => 
   for (const node of ordered) {
     const code = node.code
     const lower = (node.message ?? "").toLowerCase()
-    if ((code && DNS_ERROR_CODES.has(code)) || lower.includes("getaddrinfo")) {
+    if ((code && (DNS_ERROR_CODES.has(code) || /^ERR_(NAME|DNS)_/.test(code))) || lower.includes("getaddrinfo")) {
       return {
         category: "dns",
         detail: `DNS lookup failed (${code ?? "ENOTFOUND"})`,
@@ -194,4 +203,39 @@ export const classifyNetworkError = (error: unknown): ClassifiedNetworkError => 
     detail: "request failed",
     retryImmediately: true,
   }
+}
+
+const NETWORK_ERROR_ADVICE: Readonly<Record<NetworkErrorCategory, string>> = {
+  tls: "If you're on a corporate network, ensure your organization's root CA is trusted by the system or set NODE_EXTRA_CA_CERTS.",
+  "proxy-auth": "Your network proxy requires authentication. Check your system proxy credentials or HTTPS_PROXY settings.",
+  proxy: "Check your system proxy or HTTPS_PROXY settings.",
+  dns: "Check your internet connection, VPN, or proxy settings.",
+  network: "Check your internet connection.",
+}
+
+export interface RequestFailure {
+  readonly message: string
+  readonly transient: boolean
+  readonly category?: NetworkErrorCategory
+}
+
+/**
+ * Finishes a sentence about what could not be fetched with what went wrong, at which host, and
+ * what to do about that cause.
+ */
+export const explainRequestFailure = (
+  failure: RequestFailure,
+  url: string,
+  advice: string = failure.category !== undefined ? NETWORK_ERROR_ADVICE[failure.category]
+    : failure.transient ? NETWORK_ERROR_ADVICE.network
+    : "The release host refused the download. Try again later.",
+): string => {
+  const detail = failure.message.replace(/^(release|artifact|range \d+) (endpoint )?(returned (?=HTTP))?/, "")
+  const host = URL.canParse(url) ? ` from ${new URL(url).host}` : ""
+  return `(${detail}${host}). ${advice}`
+}
+
+export const explainNetworkError = (error: unknown, url: string): string => {
+  const { category, detail } = classifyNetworkError(error)
+  return explainRequestFailure({ message: detail, transient: true, category }, url)
 }

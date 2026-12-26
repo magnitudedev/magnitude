@@ -3,6 +3,7 @@ import {
   acquireRelease,
   currentHost,
   defaultArtifactDownloadPolicy,
+  explainRequestFailure,
   installArtifact,
   isCompleteInferenceArtifact,
   NodeArchiveExtractor,
@@ -22,6 +23,7 @@ import {
   isGithubReleaseAssetUrl,
   updateInstallerFilename,
   releaseTargetOf,
+  type HostedUpdateCheckFailed,
   type HostedUpdateConnection,
   type InstallationOffer,
 } from "@magnitudedev/release/hosted-update"
@@ -105,6 +107,16 @@ const prestageInferenceArtifact = (
     Effect.logWarning(`Could not pre-stage inference engine for Magnitude ${version}; startup will download it instead.`, error)),
 )
 
+const explainHostedUpdateFailure = (error: HostedUpdateCheckFailed, origin: string): string => {
+  switch (error.reason) {
+    case "network": return explainRequestFailure({ message: error.detail ?? "request failed", transient: true, category: error.category }, origin)
+    case "response": return explainRequestFailure({ message: error.status === undefined ? "unexpected response" : `HTTP ${error.status}`, transient: false }, origin,
+      error.status === 401 || error.status === 403 ? "Check that your computer's clock is right, and check your VPN or proxy settings." : "Try again later.")
+    case "publisher": return explainRequestFailure({ message: "unverified release", transient: false }, origin, "Try again later.")
+    case "request": return "(the request could not be prepared). Restart Magnitude, then try again."
+  }
+}
+
 /** All native installers consume the same authenticated, checksum-verified transfer. */
 export const hostedUpdateSource = (options: HostedUpdateSourceOptions, stage: ApplicationUpdateSource["stage"]) => Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem
@@ -151,9 +163,11 @@ export const hostedUpdateSource = (options: HostedUpdateSourceOptions, stage: Ap
   }).pipe(
     Effect.tapError(error => Effect.logWarning(`Update download failed for Magnitude ${release.version}.`, error)),
     Effect.mapError(error => new ApplicationUpdateFailed({
-      message: error._tag === "ArtifactDownloadError" && error.phase === "integrity"
-        ? `The download of Magnitude ${release.version} did not match its signed size and checksum, so it was not installed.`
-        : `Could not download Magnitude ${release.version}.`,
+      message: error._tag !== "ArtifactDownloadError" || error.phase === "filesystem"
+        ? `Could not save the download of Magnitude ${release.version}. Check that the disk has free space and that Magnitude can write to ${options.dataDirectory}.`
+        : error.phase === "integrity"
+          ? `The download of Magnitude ${release.version} did not match its signed size and checksum, so it was not installed.`
+          : `Could not download Magnitude ${release.version} ${explainRequestFailure(error, url)}`,
     })),
     Effect.provideService(FileSystem.FileSystem, fs),
     Effect.provideService(Path.Path, path),
@@ -174,12 +188,12 @@ export const hostedUpdateSource = (options: HostedUpdateSourceOptions, stage: Ap
       return candidate
     }).pipe(
       Effect.tapError(error => Effect.logWarning("Application update check failed.", error)),
-      Effect.mapError(() => new ApplicationUpdateFailed({ message: "Could not check for updates." })), Effect.provide(httpClientLayer),
+      Effect.mapError(error => new ApplicationUpdateFailed({ message: `Could not check for updates ${explainHostedUpdateFailure(error, options.origin)}` })), Effect.provide(httpClientLayer),
     ),
     download: (candidate, progress) => resolveHostedDownload({ ...options, release: candidate }).pipe(
       Effect.provide(httpClientLayer),
       Effect.tapError(error => Effect.logWarning(`Could not resolve download URL for Magnitude ${candidate.version}.`, error)),
-      Effect.mapError(() => new ApplicationUpdateFailed({ message: `Could not download Magnitude ${candidate.version}.` })),
+      Effect.mapError(error => new ApplicationUpdateFailed({ message: `Could not download Magnitude ${candidate.version} ${explainHostedUpdateFailure(error, options.origin)}` })),
       Effect.flatMap(url => downloadFromUrl(String(url), candidate, progress)),
     ),
     resolveVersion: version => Effect.gen(function* () {

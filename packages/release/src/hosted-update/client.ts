@@ -6,7 +6,7 @@ import { newUpdateNonce, updateQuery, type UpdateSigningFailed } from "./request
 import { UpdateRequest, UpdateRequestFields, type UpdateCheckReason, type UpdateHardware, type UpdateOutcome } from "./request"
 import { acceptsUpdateRelease, verifyUpdateRelease, UpdateRelease, releaseTargetOf } from "./release"
 import { releaseChannelOf } from "../client-update/release-channels"
-import { classifyNetworkError } from "../network-error"
+import { classifyNetworkError, NetworkErrorCategory } from "../network-error"
 
 export const UpdateClientMetadata = UpdateRequestFields.pipe(Schema.omit("protocol", "product", "channel", "ts", "nonce", "reason", "pinned", "outcome", "outcome_version", "outcome_reason", "outcome_from",
   "backend", "gpu_name", "gpu_kind", "gpu_memory_gb", "gpu_count", "gpu_unused_reason", "cpu_model", "cpu_cores", "memory_gb"))
@@ -20,7 +20,16 @@ export interface UpdateCheck {
 export class HostedUpdateCheckFailed extends Schema.TaggedError<HostedUpdateCheckFailed>()("HostedUpdateCheckFailed", {
   reason: Schema.Literal("request", "network", "response", "publisher"),
   status: Schema.optional(Schema.Number),
+  category: Schema.optional(NetworkErrorCategory),
+  detail: Schema.optional(Schema.String),
 }) {}
+
+const networkFailure = (error: unknown) => {
+  const { category, detail } = classifyNetworkError(error)
+  return new HostedUpdateCheckFailed({ reason: "network", category, detail })
+}
+const proxyAuthenticationRequired = () => networkFailure("proxy authentication required (HTTP 407)")
+const timedOut = () => new HostedUpdateCheckFailed({ reason: "network", category: "network", detail: "request timed out" })
 
 export interface HostedUpdateConnection {
   readonly origin: string
@@ -69,7 +78,7 @@ const signedRequest = (options: HostedUpdateConnection, path: string, check: Opt
         Effect.annotateLogs({ category: classified.category, host: url.host }),
       )
     }),
-    Effect.mapError(() => new HostedUpdateCheckFailed({ reason: "network" })),
+    Effect.mapError(networkFailure),
   )
   return { response, fields }
 })
@@ -82,18 +91,18 @@ export const checkHostedUpdate = (options: HostedUpdateConnection & {
   if (response.status === 204) return Option.none()
   if (response.status === 407) {
     yield* Effect.logWarning("Hosted update check failed: proxy authentication required (HTTP 407)")
-    return yield* new HostedUpdateCheckFailed({ reason: "network" })
+    return yield* proxyAuthenticationRequired()
   }
   if (response.status === 401 || response.status === 403) {
     yield* Effect.logWarning(`Hosted update check was rejected (HTTP ${response.status}): check the system clock (must be within 5 minutes) and VPN/proxy`)
     return yield* new HostedUpdateCheckFailed({ reason: "response", status: response.status })
   }
   if (response.status !== 200) return yield* new HostedUpdateCheckFailed({ reason: "response", status: response.status })
-  const bytes = yield* response.stream.pipe(Stream.runFoldEffect({ chunks: [] as Uint8Array[], size: 0 }, (state, chunk) => {
+  const bytes = yield* response.stream.pipe(Stream.mapError(networkFailure), Stream.runFoldEffect({ chunks: [] as Uint8Array[], size: 0 }, (state, chunk) => {
     const size = state.size + chunk.byteLength
     return size > 32 * 1024 ? new HostedUpdateCheckFailed({ reason: "response" })
       : Effect.succeed({ chunks: [...state.chunks, chunk], size })
-  }), Effect.mapError(() => new HostedUpdateCheckFailed({ reason: "response" })))
+  }))
   const json = yield* Effect.try({ try: () => new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(bytes.chunks)), catch: () => new HostedUpdateCheckFailed({ reason: "response" }) })
   const offer = yield* Schema.decodeUnknown(Schema.parseJson(UpdateRelease))(json, { onExcessProperty: "error" }).pipe(Effect.mapError(() => new HostedUpdateCheckFailed({ reason: "response" })))
   const target = yield* releaseTargetOf(fields).pipe(Effect.mapError(() => new HostedUpdateCheckFailed({ reason: "request" })))
@@ -102,7 +111,7 @@ export const checkHostedUpdate = (options: HostedUpdateConnection & {
   return Option.some(release)
 }).pipe(
   Effect.provideService(FetchHttpClient.RequestInit, { redirect: "manual" }),
-  Effect.timeoutFail({ duration: "10 seconds", onTimeout: () => new HostedUpdateCheckFailed({ reason: "network" }) }),
+  Effect.timeoutFail({ duration: "10 seconds", onTimeout: timedOut }),
 )
 
 /** Resolve once, then transfer bytes without forwarding installation credentials to storage. */
@@ -112,9 +121,10 @@ export const resolveHostedDownload = (options: HostedUpdateConnection & {
   const { response, fields } = yield* signedRequest(options, "/api/download", Option.none(), { release: options.release.version })
   if (response.status === 407) {
     yield* Effect.logWarning("Hosted update download resolution failed: proxy authentication required (HTTP 407)")
-    return yield* new HostedUpdateCheckFailed({ reason: "network" })
+    return yield* proxyAuthenticationRequired()
   }
-  if (!acceptsUpdateRelease(options.release, fields.version) || response.status !== 302) return yield* new HostedUpdateCheckFailed({ reason: "response" })
+  if (response.status !== 302) return yield* new HostedUpdateCheckFailed({ reason: "response", status: response.status })
+  if (!acceptsUpdateRelease(options.release, fields.version)) return yield* new HostedUpdateCheckFailed({ reason: "response" })
   return yield* Effect.try({ try: () => {
     const location = response.headers.location
     if (!location || !isGithubReleaseAssetUrl(location)) throw new Error("Unexpected artifact redirect")
@@ -122,5 +132,5 @@ export const resolveHostedDownload = (options: HostedUpdateConnection & {
   }, catch: () => new HostedUpdateCheckFailed({ reason: "response" }) })
 }).pipe(
   Effect.provideService(FetchHttpClient.RequestInit, { redirect: "manual" }),
-  Effect.timeoutFail({ duration: "10 seconds", onTimeout: () => new HostedUpdateCheckFailed({ reason: "network" }) }),
+  Effect.timeoutFail({ duration: "10 seconds", onTimeout: timedOut }),
 )
