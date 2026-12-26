@@ -329,6 +329,13 @@ generic autoparser, matches `data.generation_prompt` literally in `ministral3.cp
 `reasoning_closed_in_prefix` is set, and adds `reasoning_closed_in_prefix` handling to
 `minicpm5.cpp` and `gemma4.cpp`.
 
+Patch 0058 bounds cumulative non-trivial `common_chat_schema_builder::intersect` work in
+`common/json-schema.cpp` (`MAX_INTERSECT_STEPS = 1024`, `MAX_INTERSECT_BRANCHES = 64`) and
+guards `anyOf` distribution before cloning children past the budget (#892). Pathological
+`allOf` × `anyOf` products and diamond `$ref` DAGs record an `allOf` `REASON_UNENFORCED`
+relaxation and soundly keep one side (a superset of the intersection) instead of expanding
+exponentially in memory or emitting multi-megabyte GBNFs.
+
 To refresh the extraction, use the provenance record and patch series in a maintainer workflow,
 then check in the resulting patched sources. Source preparation is deliberately not part of a
 consumer build.

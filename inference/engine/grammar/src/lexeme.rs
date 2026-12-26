@@ -10,7 +10,7 @@
 //! paths between them are found by elimination by reference.
 use crate::{
     elimination,
-    language::Regexes,
+    language::{Question, Regexes},
     network::{Network, Node, RepeatId, RuleId},
     terminal::{intersects, is_regular, Allowance, Bytes, Class, Term, TermId, Terms, EMPTY},
 };
@@ -1045,9 +1045,13 @@ fn delimiting(
     }
     let questions = pending
         .iter()
-        .map(|(text, follow, siblings)| regexes.overrun(terms, *text, follow, siblings))
+        .map(|(text, follow, siblings)| Question::Overrun {
+            ended: *text,
+            follow: *follow,
+            continued: siblings,
+        })
         .collect::<Vec<_>>();
-    let answers = regexes.nonempty(&questions);
+    let answers = regexes.ask(terms, &questions);
     ended
         .into_iter()
         .filter(|&(index, _)| answers[index])
