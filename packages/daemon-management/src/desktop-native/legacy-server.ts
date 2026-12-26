@@ -21,6 +21,10 @@ export const isLegacyServerMarked = (platform: NodeJS.Platform) => platform !== 
  * The converted service: it serves the account's own profile through the CLI-only command, and first runs
  * the package's conversion as root (`+`), tolerating its absence once the package is removed (`-`).
  * `/usr/bin/env` keeps SELinux (Fedora) running it as an unconfined service.
+ *
+ * A marker still there after the conversion means it failed. Only the main process's exit status can keep systemd
+ * from restarting the unit, so the main process checks for it. The conversion has no time limit, because one that
+ * is cut short starts over.
  */
 export const legacyServerUnit = `# Written by the Magnitude desktop package to convert the Magnitude server into a CLI-only install.
 [Unit]
@@ -35,9 +39,11 @@ User=${LEGACY_SERVER_USER}
 Group=${LEGACY_SERVER_USER}
 Environment=HOME=${LEGACY_SERVER_HOME}
 ExecStartPre=+-/usr/bin/env /usr/lib/magnitude-desktop/resources/magnitude _convert-server
-ExecStart=/usr/bin/env ${LEGACY_SERVER_HOME}/.magnitude/bin/magnitude serve
+ExecStart=/usr/bin/env sh -c '[ ! -e ${LEGACY_SERVER_MARKER} ] || { echo "The Magnitude server could not be converted. Fix the error above, then run: sudo systemctl restart magnitude" >&2; exit 78; }; exec ${LEGACY_SERVER_HOME}/.magnitude/bin/magnitude serve'
 Restart=always
 RestartSec=10
+RestartPreventExitStatus=78 126
+TimeoutStartSec=infinity
 KillMode=control-group
 UMask=0007
 
