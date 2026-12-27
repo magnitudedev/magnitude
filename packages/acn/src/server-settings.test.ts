@@ -8,7 +8,14 @@ import { IcnClient, type IcnClientService } from "@magnitudedev/icn"
 import { LOOPBACK_ONLY, resolveNetworkAccess } from "@magnitudedev/storage"
 import { AcnChanges, AcnChangesLive } from "./changes"
 import { LocalInferenceHardware, type LocalInferenceHardwareApi } from "./local-inference-hardware"
-import { AcnHost, ServerSettings, ServerSettingsLive, networkAccessEquals, servedAddresses } from "./server-settings"
+import {
+  AcnHost,
+  ServerSettings,
+  ServerSettingsLive,
+  networkAccessEquals,
+  readAgentPromptSettings,
+  servedAddresses,
+} from "./server-settings"
 import type { ContainerInstallation } from "./container"
 
 const layerFor = (dataDir: string, activeNetwork = LOOPBACK_ONLY, container: Option.Option<ContainerInstallation> = Option.none()) => ServerSettingsLive.pipe(
@@ -585,5 +592,87 @@ describe("memory limits", () => {
     ))
     expect(unlimited).toEqual({ maxToolCallsPerTurn: null })
     expect(JSON.parse(readFileSync(join(dataDir, "config.json"), "utf8")).maxToolCallsPerTurn).toBeNull()
+  })
+})
+
+describe("chat instructions and base system prompt override", () => {
+  it("defaults to empty, saves trimmed instructions, omits on clear, and notifies clients", async () => {
+    const dataDir = fresh()
+    const configPath = join(dataDir, "config.json")
+
+    const initial = await run(dataDir, Effect.flatMap(ServerSettings, s => s.chatInstructions))
+    expect(initial).toEqual({ instructions: Option.none(), hasSystemPromptOverride: false })
+
+    const [saved, pokes] = await run(dataDir, Effect.gen(function* () {
+      const changes = yield* AcnChanges
+      const service = yield* ServerSettings
+      const received = yield* changes.stream.pipe(Stream.take(1), Stream.runCollect, Effect.fork)
+      yield* Effect.sleep("10 millis")
+      const next = yield* service.setChatInstructions(Option.some("  Always explain tradeoffs first.  \n"))
+      return [next, Chunk.toReadonlyArray(yield* received.await.pipe(Effect.flatten))] as const
+    }))
+    expect(saved).toEqual({
+      instructions: Option.some("Always explain tradeoffs first."),
+      hasSystemPromptOverride: false,
+    })
+    expect(pokes).toEqual([{ operation: "GetChatInstructions" }])
+    expect(JSON.parse(readFileSync(configPath, "utf8")).chatInstructions).toBe("Always explain tradeoffs first.")
+
+    // Whitespace-only clears and omits the key from config.json.
+    const cleared = await run(dataDir, Effect.flatMap(ServerSettings, s => s.setChatInstructions(Option.some("   \n  "))))
+    expect(cleared).toEqual({ instructions: Option.none(), hasSystemPromptOverride: false })
+    expect("chatInstructions" in JSON.parse(readFileSync(configPath, "utf8"))).toBe(false)
+  })
+
+  it("reports chatSystemPrompt override from config.json and preserves it when editing or clearing chatInstructions", async () => {
+    const dataDir = fresh()
+    const configPath = join(dataDir, "config.json")
+    writeFileSync(configPath, JSON.stringify({
+      chatSystemPrompt: "  You are a focused systems assistant.  ",
+      appearance: "dark",
+    }))
+
+    const readSettings = await run(dataDir, Effect.flatMap(ServerSettings, s => s.chatInstructions))
+    expect(readSettings).toEqual({ instructions: Option.none(), hasSystemPromptOverride: true })
+
+    const promptSettings = await Effect.runPromise(
+      readAgentPromptSettings(configPath).pipe(Effect.provide(BunContext.layer)),
+    )
+    expect(promptSettings).toEqual({
+      systemPrompt: Option.some("You are a focused systems assistant."),
+      instructions: Option.none(),
+    })
+
+    const saved = await run(dataDir, Effect.flatMap(ServerSettings, s => s.setChatInstructions(Option.some("Use bullet points."))))
+    expect(saved).toEqual({
+      instructions: Option.some("Use bullet points."),
+      hasSystemPromptOverride: true,
+    })
+    const diskAfterSave = JSON.parse(readFileSync(configPath, "utf8"))
+    expect(diskAfterSave.chatInstructions).toBe("Use bullet points.")
+    expect(diskAfterSave.chatSystemPrompt).toBe("  You are a focused systems assistant.  ")
+    expect(diskAfterSave.appearance).toBe("dark")
+
+    const cleared = await run(dataDir, Effect.flatMap(ServerSettings, s => s.setChatInstructions(Option.none())))
+    expect(cleared).toEqual({ instructions: Option.none(), hasSystemPromptOverride: true })
+    const diskAfterClear = JSON.parse(readFileSync(configPath, "utf8"))
+    expect("chatInstructions" in diskAfterClear).toBe(false)
+    expect(diskAfterClear.chatSystemPrompt).toBe("  You are a focused systems assistant.  ")
+  })
+
+  it("reads chatInstructions and chatSystemPrompt independently when one is invalid", async () => {
+    const dataDir = fresh()
+    const configPath = join(dataDir, "config.json")
+    writeFileSync(configPath, JSON.stringify({
+      chatInstructions: "Keep answers short.",
+      chatSystemPrompt: 12345,
+    }))
+    const prompt = await Effect.runPromise(
+      readAgentPromptSettings(configPath).pipe(Effect.provide(BunContext.layer)),
+    )
+    expect(prompt).toEqual({
+      systemPrompt: Option.none(),
+      instructions: Option.some("Keep answers short."),
+    })
   })
 })

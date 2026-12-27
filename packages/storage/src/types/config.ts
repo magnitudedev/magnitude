@@ -1,6 +1,20 @@
 import { AgentMode, MaxToolCallsPerTurn } from '@magnitudedev/acn-protocol/schemas/agent-event'
+import { ChatPromptText, MAX_CHAT_PROMPT_LENGTH } from '@magnitudedev/acn-protocol/schemas/server-settings'
 import { Option, Schema } from 'effect'
 import { CustomModelsConfigSchema } from './custom-models'
+
+export { MAX_CHAT_PROMPT_LENGTH }
+
+/**
+ * Normalizes a configured chat prompt (`chatInstructions` or `chatSystemPrompt`).
+ * Trims surrounding whitespace and returns `Option.none()` for empty or whitespace-only text
+ * so `config.json` omits the key when unset.
+ */
+export function normalizeChatPrompt(value: string | undefined | null): Option.Option<string> {
+  if (value === undefined || value === null) return Option.none()
+  const trimmed = value.trim()
+  return trimmed.length === 0 ? Option.none() : Option.some(trimmed)
+}
 
 const NullableOptional = <A, I, R>(schema: Schema.Schema<A, I, R>) =>
   Schema.optionalWith(Schema.NullishOr(schema), {
@@ -191,6 +205,10 @@ export const MagnitudeConfigSchema = Schema.Struct({
   defaultChatMode: SerializableOptional(AgentMode),
   // Maximum tool calls per agent turn before pausing for the user; null disables the limit, absent means 100.
   maxToolCallsPerTurn: SerializableOptional(MaxToolCallsPerTurn),
+  // Additive custom instructions appended to Magnitude's system prompt in Chat; absent means none.
+  chatInstructions: SerializableOptional(ChatPromptText),
+  // Full replacement for Magnitude's base system prompt in Chat (config.json only); absent uses built-in.
+  chatSystemPrompt: SerializableOptional(ChatPromptText),
   chatModelDefaults: SerializableOptional(ChatModelDefaultsConfigSchema),
   onboarding: SerializableOptional(Schema.Literal("Pending", "Completed")),
   recentMentions: SerializableOptional(Schema.Array(Schema.String)),

@@ -24,6 +24,7 @@ import { ModelSettingsPicker } from "./model-settings-picker"
 import { chatModelsPending, useChatModels } from "./served-models"
 import { ChatModelSettingsSkeleton } from "./skeletons"
 import { errorText } from "./shared"
+import { CustomInstructionsRow } from "./custom-instructions"
 import { ToolCallLimitRow } from "./tool-call-limit"
 
 const SAVE_DELAY_MS = 400
@@ -61,6 +62,7 @@ function ChatGeneralSettings() {
         </Select>
       )} />
     <ToolCallLimitRow />
+    <CustomInstructionsRow />
   </SettingsGroup>
 }
 

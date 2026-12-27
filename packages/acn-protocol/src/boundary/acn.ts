@@ -56,6 +56,8 @@ export const RemoteMagnitudeRpcs = {
     setDefaultChatMode: Configuration.setDefaultChatMode,
     getMaxToolCallsPerTurn: Configuration.getMaxToolCallsPerTurn,
     setMaxToolCallsPerTurn: Configuration.setMaxToolCallsPerTurn,
+    getChatInstructions: Configuration.getChatInstructions,
+    setChatInstructions: Configuration.setChatInstructions,
     getOnboarding: Configuration.getOnboarding,
     completeOnboarding: Configuration.completeOnboarding,
   },

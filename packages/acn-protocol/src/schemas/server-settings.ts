@@ -121,6 +121,23 @@ export const MaxToolCallsPerTurnChange = Schema.Struct({
 })
 export type MaxToolCallsPerTurnChange = typeof MaxToolCallsPerTurnChange.Type
 
+/** Maximum character length for `chatInstructions` and `chatSystemPrompt`. */
+export const MAX_CHAT_PROMPT_LENGTH = 65_536
+
+export const ChatPromptText = Schema.String.pipe(Schema.maxLength(MAX_CHAT_PROMPT_LENGTH))
+export type ChatPromptText = typeof ChatPromptText.Type
+
+export const ChatInstructionsSettings = Schema.Struct({
+  instructions: optional(ChatPromptText),
+  hasSystemPromptOverride: Schema.Boolean,
+})
+export type ChatInstructionsSettings = typeof ChatInstructionsSettings.Type
+
+export const ChatInstructionsChange = Schema.Struct({
+  instructions: optional(ChatPromptText),
+})
+export type ChatInstructionsChange = typeof ChatInstructionsChange.Type
+
 const NonNegativeSafeInt = Schema.Number.pipe(
   Schema.int(),
   Schema.nonNegative(),

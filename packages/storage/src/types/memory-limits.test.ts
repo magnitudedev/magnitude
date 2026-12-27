@@ -28,6 +28,8 @@ describe("memoryLimits config schema and helpers", () => {
       models: Option.none(),
       defaultChatMode: Option.none(),
       maxToolCallsPerTurn: Option.none(),
+      chatInstructions: Option.none(),
+      chatSystemPrompt: Option.none(),
       chatModelDefaults: Option.none(),
       onboarding: Option.none(),
       recentMentions: Option.none(),

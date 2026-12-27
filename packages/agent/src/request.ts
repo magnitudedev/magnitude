@@ -25,12 +25,12 @@ import {
   viewableImageInfo,
 } from "./images"
 import {
+  buildSystemPrompt,
+  EMPTY_AGENT_PROMPT_SETTINGS,
   environmentMessage,
   type HostContext,
-  PLAIN_SYSTEM_PROMPT,
   skillsNote,
   SUMMARY_PREAMBLE,
-  SYSTEM_PROMPT,
 } from "./prompt"
 import { modeAtCompactionCut, visibleEntries, type WindowEntry, type WindowState } from "./projections/window"
 import type { EphemeralSkillsState } from "./services"
@@ -51,6 +51,7 @@ const offeredTools = (rendered: string) =>
 export interface RequestInput {
   readonly host: HostContext
   readonly toolsJson: string
+  readonly systemPrompt?: string
   readonly model: ServingModelId
   readonly capabilities: AgentModelCapabilities
   readonly params: GenerationParams
@@ -590,7 +591,13 @@ export const buildRequest = (input: RequestInput): Effect.Effect<Native.ChatComp
     stream: true,
     timings_per_token: true,
     messages: wellFormed([
-      { role: "system", content: input.capabilities.tools ? SYSTEM_PROMPT : PLAIN_SYSTEM_PROMPT },
+      {
+        role: "system",
+        content: input.systemPrompt ?? buildSystemPrompt({
+          tools: input.capabilities.tools,
+          ...EMPTY_AGENT_PROMPT_SETTINGS,
+        }),
+      },
       { role: "user", content: environmentMessage(input.host) },
       ...summaryMessages,
       ...(input.capabilities.tools && Option.isSome(input.window.summary) && modeAtCompactionCut(input.window) === "read_only"

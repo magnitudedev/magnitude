@@ -4,7 +4,7 @@ import { expect, it } from "vitest"
 import { ChatSettingsFields, invalidChatFields, ModelContext } from "./settings"
 
 const settings = {
-  systemPrompt: "", temperature: Option.none(), maxOutputTokens: Option.none(), topP: Option.none(), topK: Option.none(), minP: Option.none(),
+  temperature: Option.none(), maxOutputTokens: Option.none(), topP: Option.none(), topK: Option.none(), minP: Option.none(),
   repetitionPenalty: Option.none(), presencePenalty: Option.none(), frequencyPenalty: Option.none(), seed: Option.none(), stop: [],
   model: Option.none(), reasoningEffort: Option.none(),
 }
