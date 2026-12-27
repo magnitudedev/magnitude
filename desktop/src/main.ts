@@ -6,7 +6,7 @@ import { makeRendererRecovery } from "./renderer-recovery"
 import { makeHostActions } from "./host-actions"
 import { UpdateSetupRefused, updateSetupReason } from "./update-setup"
 import { RunningFromDiskImage, runsFromDiskImage, startupFailureDetail } from "./startup-failure"
-import { nativeQuitFailureDecision, resolveQuitFailure } from "./quit-failure"
+import { nativeQuitFailureDecision, waitForDesktopQuit, type DesktopQuitIntent } from "./quit-failure"
 import { buildApplicationMenu, buildContextMenu } from "./application-menu"
 import { buildTrayMenu, MODEL_STATUS_ITEM } from "./tray-menu"
 import { loadTrayStatusRow } from "./tray-status"
@@ -151,7 +151,7 @@ const program = Effect.scoped(Effect.gen(function* () {
   yield* initializeLoginStartup(loginStartup, stateDir, isolatedProfile).pipe(Effect.provide(NodeContext.layer), Effect.catchAll(error => Effect.logWarning(error.message)))
   const rendererRecovery = yield* makeRendererRecovery
   const hostActions = yield* makeHostActions
-  const quit = yield* Queue.sliding<"Quit" | "RestartUpdate" | "Relaunch">(1)
+  const quit = yield* Queue.sliding<DesktopQuitIntent>(1)
   const state = yield* Ref.make<OwnedServiceState | null>(null)
   const unavailableModel = (label: string): typeof ModelTrayPresentation.Type => ({ label, status: Option.none(), canStop: false })
   const model = yield* Ref.make(unavailableModel("Model status unavailable"))
@@ -686,32 +686,26 @@ const program = Effect.scoped(Effect.gen(function* () {
     Effect.catchAll(error => Effect.logWarning("Could not install the magnitude command", error.message)),
     Effect.forkScoped,
   )
-  for (;;) {
-    const intent = yield* Queue.take(quit)
-    reopenAfterUpdate = BrowserWindow.getAllWindows().some(window => window.isVisible())
-    yield* updates.close
-    if (!systemShutdownRequested && (yield* service.state)._tag === "Ready") {
-      const reason = intent === "Quit" ? "Desktop" : intent === "RestartUpdate" ? "Update" : "Restart"
-      yield* recordResidentModelsBestEffort(endpoint, stateDir, reason).pipe(Effect.provide(NodeContext.layer))
-    }
-    const stopped = yield* service.shutdown.pipe(Effect.either)
-    if (stopped._tag === "Right") {
-      if (systemShutdownRequested || intent === "Quit") return "Quit" as const
-      if (intent === "RestartUpdate" && process.platform === "darwin") return "InstallMacUpdate" as const
-      if (intent === "Relaunch" || !restartPreparedUpdate) return "Relaunch" as const
-      const installation = yield* restartPreparedUpdate({ continuation: { _tag: "Desktop", showWindow: reopenAfterUpdate }, allowAuthorizationPrompt: true }).pipe(Effect.either)
-      if (installation._tag === "Left") yield* Effect.logError(installation.left.message)
-      return installation._tag === "Right" && installation.right === "Started" ? "RestartUpdate" as const : "Relaunch" as const
-    }
-    if (systemShutdownRequested) yield* Effect.logError(stopped.left.message)
-    else {
-      const retry = yield* resolveQuitFailure(stopped.left.message, {
-        decide: decideQuitFailure,
-        forceQuit: () => { exiting = true; app.exit(1) },
-      })
-      if (retry) yield* Queue.offer(quit, "Quit")
-    }
-  }
+  const intent = yield* waitForDesktopQuit(quit, {
+    beforeShutdown: intent => Effect.gen(function* () {
+      reopenAfterUpdate = BrowserWindow.getAllWindows().some(window => window.isVisible())
+      if (!systemShutdownRequested && (yield* service.state)._tag === "Ready") {
+        const reason = intent === "Quit" ? "Desktop" : intent === "RestartUpdate" ? "Update" : "Restart"
+        yield* recordResidentModelsBestEffort(endpoint, stateDir, reason).pipe(Effect.provide(NodeContext.layer))
+      }
+    }),
+    shutdown: service.shutdown,
+    closeUpdates: updates.close,
+    isSystemShutdown: () => systemShutdownRequested,
+    decide: decideQuitFailure,
+    forceQuit: () => { exiting = true; app.exit(1) },
+  })
+  if (systemShutdownRequested || intent === "Quit") return "Quit" as const
+  if (intent === "RestartUpdate" && process.platform === "darwin") return "InstallMacUpdate" as const
+  if (intent === "Relaunch" || !restartPreparedUpdate) return "Relaunch" as const
+  const installation = yield* restartPreparedUpdate({ continuation: { _tag: "Desktop", showWindow: reopenAfterUpdate }, allowAuthorizationPrompt: true }).pipe(Effect.either)
+  if (installation._tag === "Left") yield* Effect.logError(installation.left.message)
+  return installation._tag === "Right" && installation.right === "Started" ? "RestartUpdate" as const : "Relaunch" as const
 })).pipe(Effect.provide(nativeHostLayer(addonPath)), Effect.provideService(ProcessGroupController, ProcessGroupControllerLive))
 if (installPreparedUpdateOnly) {
   app.dock?.hide()
