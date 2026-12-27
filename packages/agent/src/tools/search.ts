@@ -60,13 +60,19 @@ const including = (pattern: string) => {
 }
 
 /**
- * A glob given as a full path (`/Users/sam/Documents/*.pdf` or `~/Documents/*.pdf`), which ripgrep would match
- * against nothing, as the folder before its first wildcard and the pattern under it.
+ * A glob given as a full path (`/Users/sam/Documents/*.pdf` or `~/Documents/*.pdf`) or from the folder up or down
+ * (`../notes/*.md` or `./src/*.ts`), which ripgrep would match against nothing, as the folder it starts from and the
+ * pattern under it.
  */
 const splitPattern = (pattern: string, folder: string | undefined, workingDirectory: string, homeDirectory: string) => Effect.gen(function* () {
   const path = yield* Path
   const trimmed = pattern.trim()
-  if (!path.isAbsolute(trimmed) && !trimmed.startsWith("~")) return { folder, pattern: trimmed }
+  if (!path.isAbsolute(trimmed) && !trimmed.startsWith("~")) {
+    const [, dots, rest] = /^((?:\.{1,2}\/+)+)(.+)$/.exec(trimmed) ?? []
+    if (dots === undefined || rest === undefined) return { folder, pattern: trimmed }
+    const from = yield* resolvePath(folder ?? workingDirectory, workingDirectory, homeDirectory)
+    return { folder: path.resolve(from, dots), pattern: rest }
+  }
   const absolute = yield* resolvePath(trimmed, workingDirectory, homeDirectory)
   const parts = absolute.split(/[\\/]/)
   const wild = parts.findIndex((part) => GLOB_CHARACTER.test(part))
@@ -141,7 +147,7 @@ export const grepTool = defineTool({
     const info = yield* fs.stat(target).pipe(Effect.mapError(() => failure(`${target} does not exist.`)))
     const path = yield* Path
     const isFolder = info.type === "Directory"
-    const include = input.include === undefined ? undefined : including(input.include.trim())
+    const include = input.include === undefined ? undefined : including(input.include.trim().replace(/^(?:\.\/+)+/, ""))
     const args = ["-n", "--with-filename", "--null", "--no-heading", "--color", "never", ...(include?.args ?? []), "-e", input.pattern, isFolder ? "." : target]
     const cwd = isFolder ? target : path.dirname(target)
     // A file given as the path is searched whatever `include` says. ripgrep ends a path with NUL, except in its warning about a binary file.
