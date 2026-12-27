@@ -1,18 +1,18 @@
 import { Registry } from "@effect-atom/atom-react"
-import { describe, expect, it } from "vitest"
+import { afterEach, describe, expect, it, vi } from "vitest"
 import { SessionId } from "@magnitudedev/sdk"
-import { draftSendable, preparingUploads, sessionDraft } from "@magnitudedev/client-common"
-import { attachFiles } from "./composer"
+import { draftSendable, emptyDraft, preparingUploads, sessionDraft } from "@magnitudedev/client-common"
+import { attachFiles, draftToSend, removePreparing } from "./composer"
 
 /** A file whose read ends when the test says so. */
-const slowFile = (name: string) => {
+const slowFile = (name: string, type = "text/plain") => {
   let finish!: () => void
   let fail!: () => void
   const read = new Promise<ArrayBuffer>((resolve, reject) => {
     finish = () => resolve(new Uint8Array([97]).buffer)
     fail = () => reject(new Error("read failed"))
   })
-  const file = new File(["a"], name, { type: "text/plain" })
+  const file = new File(["a"], name, { type })
   Object.defineProperty(file, "arrayBuffer", { value: () => read })
   return { file, finish, fail }
 }
@@ -32,6 +32,11 @@ const composer = () => {
     sendable: () => draftSendable(registry.get(sessionDraft(chat)), registry.get(preparingUploads(chat))),
   }
 }
+
+afterEach(() => {
+  vi.unstubAllGlobals()
+  vi.restoreAllMocks()
+})
 
 describe("attaching files to a message", () => {
   it("holds the message until every file is read, keeping what is typed meanwhile", async () => {
@@ -105,5 +110,53 @@ describe("attaching files to a message", () => {
     stuck.finish()
     await done
     expect(attached()).toEqual([])
+  })
+
+  it("does not bring back a file that joined when the one beside it is removed before the next render", async () => {
+    const { registry, attach, reading, attached, sendable } = composer()
+    const [quick, stuck] = [slowFile("quick.txt"), slowFile("network-drive.log")]
+    void attach(quick, stuck)
+    const rendered = registry.get(preparingUploads(chat))
+    quick.finish()
+    await expect.poll(attached).toEqual(["quick.txt"])
+    removePreparing(registry, chat, rendered[1]!)
+    expect(reading()).toEqual([])
+    expect(attached()).toEqual(["quick.txt"])
+    expect(sendable()).toBe(true)
+  })
+
+  it("frees the preview of an image that was removed while it was read, and keeps one that joins", async () => {
+    vi.stubGlobal("Image", class {
+      onload?: () => void
+      set src(_: string) { queueMicrotask(() => this.onload?.()) }
+    })
+    const created = vi.spyOn(URL, "createObjectURL").mockReturnValueOnce("blob:kept").mockReturnValueOnce("blob:removed")
+    const revoked = vi.spyOn(URL, "revokeObjectURL").mockReturnValue()
+    const { registry, attach, attached } = composer()
+    const [kept, removed] = [slowFile("kept.png", "image/png"), slowFile("removed.png", "image/png")]
+    const done = attach(kept, removed)
+    kept.finish()
+    await expect.poll(attached).toEqual(["kept.png"])
+    registry.set(preparingUploads(chat), [])
+    removed.finish()
+    await done
+    expect(attached()).toEqual(["kept.png"])
+    expect(created).toHaveBeenCalledTimes(2)
+    expect(revoked.mock.calls).toEqual([["blob:removed"]])
+  })
+
+  it("sends the draft as it is at that moment, not one from before a file was chosen or joined", async () => {
+    const { registry, attach, write } = composer()
+    write("Summarise")
+    expect(draftToSend(registry, chat)?.text).toBe("Summarise")
+    const log = slowFile("slow.log")
+    const done = attach(log)
+    expect(draftToSend(registry, chat)).toBeUndefined()
+    log.finish()
+    await done
+    expect(draftToSend(registry, chat)).toBe(registry.get(sessionDraft(chat)))
+    expect(draftToSend(registry, chat)?.uploads.map((upload) => upload.name)).toEqual(["slow.log"])
+    registry.set(sessionDraft(chat), emptyDraft)
+    expect(draftToSend(registry, chat)).toBeUndefined()
   })
 })

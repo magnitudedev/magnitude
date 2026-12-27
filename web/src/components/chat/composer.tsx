@@ -3,7 +3,7 @@ import { flushSync } from "react-dom"
 import { Option } from "effect"
 import { Atom, type Registry, Result, useAtomValue } from "@effect-atom/atom-react"
 import type { ContextUsage, MentionCandidate, PendingMessage, RawMentionOccurrence, RawMessageUpload, SessionId, Skill } from "@magnitudedev/sdk"
-import { type PendingUpload, type PreparingUpload, preparingUploads, type SessionDraft, sessionDraft, uploadProblem, useAgentClient } from "@magnitudedev/client-common"
+import { draftSendable, type PendingUpload, type PreparingUpload, preparingUploads, type SessionDraft, sessionDraft, uploadProblem, useAgentClient } from "@magnitudedev/client-common"
 import { ArrowLeftIcon, ArrowsInSimpleIcon, ArrowsOutSimpleIcon, ArrowUpIcon, CircleNotchIcon, FileIcon, FolderIcon, LightningIcon, MagnifyingGlassIcon, PaperPlaneRightIcon, PencilSimpleIcon, PlusIcon, SquareIcon } from "@phosphor-icons/react"
 import { Popover } from "@base-ui/react/popover"
 import { FolderPicker, choosePath, useNativeOpenPath } from "../folder-picker"
@@ -58,6 +58,10 @@ export const fileToUpload = async (file: File, pasted = false): Promise<PendingU
   return { key, name: file.name, upload: { type: "raw_file", data, filename: file.name, mediaType: file.type || "application/octet-stream" }, previewUrl: Option.none() }
 }
 
+/** Stops waiting for a file being read, which then does not join the draft. */
+export const removePreparing = (registry: Registry.Registry, id: SessionId | null, item: PreparingUpload) =>
+  registry.update(preparingUploads(id), (items) => items.filter((other) => other !== item))
+
 /**
  * Adds files to a conversation's draft. Each is listed as being read until it joins, so the message waits for it;
  * one the user removes meanwhile does not join.
@@ -79,7 +83,10 @@ export const attachFiles = async (registry: Registry.Registry, id: SessionId | n
   await Promise.all(reading.map(async ({ file, item }, index) => {
     // A dropped folder arrives as a File that cannot be read; the files beside it are still added.
     const upload = await fileToUpload(file, pasted).catch(() => undefined)
-    if (!registry.get(preparing).includes(item)) return
+    if (!registry.get(preparing).includes(item)) {
+      if (upload !== undefined && Option.isSome(upload.previewUrl)) URL.revokeObjectURL(upload.previewUrl.value)
+      return
+    }
     if (upload === undefined) notify(`${file.name} could not be added. To include a folder, use + and choose it.`)
     else {
       // Files chosen together keep the order they were chosen in, whichever is read first.
@@ -87,8 +94,14 @@ export const attachFiles = async (registry: Registry.Registry, id: SessionId | n
       const later = uploads.findIndex((other) => reading.slice(index + 1).some((next) => next.item.key === other.key))
       registry.set(draft, { ...registry.get(draft), uploads: uploads.toSpliced(later === -1 ? uploads.length : later, 0, { ...upload, key: item.key }) })
     }
-    registry.set(preparing, registry.get(preparing).filter((other) => other !== item))
+    removePreparing(registry, id, item)
   }))
+}
+
+/** The conversation's draft if it can be sent as it is now, which may be newer than what was last rendered. */
+export const draftToSend = (registry: Registry.Registry, id: SessionId | null): SessionDraft | undefined => {
+  const draft = registry.get(sessionDraft(id))
+  return draftSendable(draft, registry.get(preparingUploads(id))) ? draft : undefined
 }
 
 /** The `@query` the caret is in, if any: an @ at the start or after a space, then no spaces. */
@@ -193,7 +206,7 @@ export function Composer({
   draft,
   setDraft,
   preparing,
-  setPreparing,
+  onRemovePreparing,
   onAttach,
   pending,
   running,
@@ -215,9 +228,9 @@ export function Composer({
 }: {
   cwd: string
   draft: SessionDraft
-  setDraft: (next: SessionDraft) => void
+  setDraft: (next: SessionDraft | ((current: SessionDraft) => SessionDraft)) => void
   preparing: ReadonlyArray<PreparingUpload>
-  setPreparing: (next: ReadonlyArray<PreparingUpload>) => void
+  onRemovePreparing: (item: PreparingUpload) => void
   onAttach: (files: FileList | ReadonlyArray<File>, pasted: boolean) => void
   pending: ReadonlyArray<PendingMessage>
   running: boolean
@@ -257,9 +270,9 @@ export function Composer({
 
   // The new text is committed before the caret moves, in the same event, so nothing typed next lands where the
   // re-render would have left the caret.
-  const commitDraft = (next: SessionDraft, caret: number) => {
+  const commitDraft = (next: Pick<SessionDraft, "text" | "mentions">, caret: number) => {
     flushSync(() => {
-      setDraft(next)
+      setDraft((current) => ({ ...current, ...next }))
       setMention(undefined)
       setSkillQuery(undefined)
     })
@@ -276,7 +289,7 @@ export function Composer({
       occurrenceId: `${Date.now()}-${Math.random()}`,
       attachment: candidate.kind === "directory" ? { type: "mention_directory", path: candidate.path } : { type: "mention_file", path: candidate.path },
     })
-    commitDraft({ ...draft, text: inserted.text, mentions: [...shiftMentions(draft.text, inserted.text, draft.mentions), inserted.mention] }, inserted.caret)
+    commitDraft({ text: inserted.text, mentions: [...shiftMentions(draft.text, inserted.text, draft.mentions), inserted.mention] }, inserted.caret)
   }
 
   /** Completes a directory candidate as `@Folder/` and keeps the menu open to search inside it. */
@@ -288,7 +301,7 @@ export function Composer({
     const caret = mention.start + 1 + path.length
     const nextMentions = shiftMentions(draft.text, nextText, draft.mentions)
     flushSync(() => {
-      setDraft({ ...draft, text: nextText, mentions: nextMentions })
+      setDraft((current) => ({ ...current, text: nextText, mentions: nextMentions }))
       setMention({ start: mention.start, query: path })
       setHighlight(0)
     })
@@ -316,7 +329,7 @@ export function Composer({
       })
       text += inserted
     }
-    commitDraft({ ...draft, text: text + draft.text.slice(caret), mentions: [...mentionsAfterInsert(draft.mentions, caret, text.length - caret), ...occurrences] }, text.length)
+    commitDraft({ text: text + draft.text.slice(caret), mentions: [...mentionsAfterInsert(draft.mentions, caret, text.length - caret), ...occurrences] }, text.length)
   }
 
   // A skill picked after typing $ takes the place of what was typed; one picked from the + menu goes after the text.
@@ -325,7 +338,7 @@ export function Composer({
     const typed = skillQuery
     const base = typed === undefined ? appendPosition(draft.text) : { text: draft.text, at: typed.start }
     const inserted = insertMention(base.text, base.at, typed === undefined ? base.at : typed.start + 1 + typed.query.length, occurrence)
-    commitDraft({ ...draft, text: inserted.text, mentions: [...shiftMentions(draft.text, inserted.text, draft.mentions), inserted.mention] }, inserted.caret)
+    commitDraft({ text: inserted.text, mentions: [...shiftMentions(draft.text, inserted.text, draft.mentions), inserted.mention] }, inserted.caret)
   }
 
   // Auto-grow the textarea cleanly to fit content in normal mode, and fill the pane in expanded mode.
@@ -387,7 +400,7 @@ export function Composer({
         {(draft.uploads.length > 0 || draft.saved.length > 0 || preparing.length > 0) && (
           <div className="mb-2 flex flex-wrap gap-1.5">
             {draft.saved.map((file, index) => (
-              <SavedFileChip key={`saved-${file.id}-${index}`} file={file} onRemove={() => setDraft({ ...draft, saved: draft.saved.filter((_, i) => i !== index) })} />
+              <SavedFileChip key={`saved-${file.id}-${index}`} file={file} onRemove={() => setDraft((current) => ({ ...current, saved: current.saved.filter((_, i) => i !== index) }))} />
             ))}
             {draft.uploads.map((upload) => (
               <span key={upload.key} className="chat-chip">
@@ -398,7 +411,7 @@ export function Composer({
                   })}
                   <span className="truncate">{upload.name}</span>
                 </span>
-                <button type="button" aria-label={`Remove ${upload.name}`} className="chat-chip-remove" onClick={() => setDraft({ ...draft, uploads: draft.uploads.filter((item) => item.key !== upload.key) })}>×</button>
+                <button type="button" aria-label={`Remove ${upload.name}`} className="chat-chip-remove" onClick={() => setDraft((current) => ({ ...current, uploads: current.uploads.filter((item) => item.key !== upload.key) }))}>×</button>
               </span>
             ))}
             {preparing.map((item) => (
@@ -407,7 +420,7 @@ export function Composer({
                   <CircleNotchIcon aria-hidden="true" className="shrink-0 motion-safe:animate-spin" />
                   <span className="truncate">{item.name}</span>
                 </span>
-                <button type="button" aria-label={`Remove ${item.name}`} className="chat-chip-remove" onClick={() => setPreparing(preparing.filter((other) => other !== item))}>×</button>
+                <button type="button" aria-label={`Remove ${item.name}`} className="chat-chip-remove" onClick={() => onRemovePreparing(item)}>×</button>
               </span>
             ))}
           </div>
@@ -471,7 +484,8 @@ export function Composer({
             onChange={(event) => {
               const text = event.target.value
               const mentions = shiftMentions(draft.text, text, draft.mentions)
-              setDraft({ ...draft, text, mentions })
+              // A file may have joined the draft since this render.
+              setDraft((current) => ({ ...current, text, mentions }))
               setMention(mentionAt(text, event.target.selectionStart, mentions))
               setSkillQuery(skillQueryAt(text, event.target.selectionStart, mentions))
               setHighlight(0)
@@ -503,7 +517,7 @@ export function Composer({
                   event.preventDefault()
                   const text = draft.text.slice(0, hit.from) + draft.text.slice(hit.to)
                   const others = draft.mentions.filter((occurrence) => occurrence.occurrenceId !== hit.occurrence.occurrenceId)
-                  commitDraft({ ...draft, text, mentions: shiftMentions(draft.text, text, others) }, hit.from)
+                  commitDraft({ text, mentions: shiftMentions(draft.text, text, others) }, hit.from)
                   return
                 }
               }

@@ -32,6 +32,7 @@ import {
   selectedSession,
   sessionDraft,
   sessionRequestSettings,
+  type SessionDraft,
   sessionSend,
   type WatchedSession,
   useAgentClient,
@@ -44,7 +45,7 @@ import { SkeletonLine } from "./page-skeletons"
 import { errorText, none, number, value } from "./chat/shared"
 import { ChatTitle } from "./chat/chat-title"
 import { PermissionsPicker } from "./chat/permissions-picker"
-import { attachFiles, Composer } from "./chat/composer"
+import { attachFiles, Composer, draftToSend, removePreparing } from "./chat/composer"
 import { clearLastFolder, readLastFolder, saveLastFolder } from "./chat/folder"
 import { ModelPicker, type PickerModel } from "./chat/model-picker"
 import { SessionFolderPicker } from "./chat/session-folder-picker"
@@ -118,7 +119,6 @@ function ChatView({
   const draft = useAtomValue(draftAtom)
   const setDraft = useAtomSet(draftAtom)
   const preparing = useAtomValue(preparingUploads(id))
-  const setPreparing = useAtomSet(preparingUploads(id))
   const watch = id ? client.Session.WatchSession({ sessionId: id }) : unwatched
   const watched = useAtomValue(watch).result
   const state = Result.isSuccess(watched) ? watched.value : null
@@ -150,7 +150,7 @@ function ChatView({
   }, [id, view, cwd, setActiveCwd, updatePanel])
   const chooseFolder = (folder: string) => {
     saveLastFolder(folder)
-    setDraft({ ...draft, cwd: folder })
+    setDraft(current => ({ ...current, cwd: folder }))
   }
   const removed = (state?._tag === "removed")
     || (Result.isFailure(watched) && Option.exists(Cause.failureOption(watched.cause), (error) => error._tag === "SessionNotFound"))
@@ -247,7 +247,7 @@ function ChatView({
   const patch = (change: SessionConfigChange) => {
     if (changing) return
     if (id === null) {
-      setDraft({ ...draft, settings: { ...draft.settings, ...configPatch(change) } })
+      setDraft(current => ({ ...current, settings: { ...current.settings, ...configPatch(change) } }))
     } else if (view) {
       void saveConfig({ sessionId: id, change })
         .then(exit => { if (exit._tag === "Failure") failed(Result.fromExit(exit)) })
@@ -286,16 +286,19 @@ function ChatView({
     return () => observer.disconnect()
   }, [])
 
-  const visionBlocked = model !== undefined && !model.architecture.input_modalities.includes("image") && hasPendingImageUpload(draft.uploads)
-  const canSend = draftSendable(draft, preparing) && request !== null && !visionBlocked && !submitting && !sendState.waiting && (!id || !!view)
+  const visionBlocks = (candidate: SessionDraft) => model !== undefined && !model.architecture.input_modalities.includes("image") && hasPendingImageUpload(candidate.uploads)
+  const visionBlocked = visionBlocks(draft)
+  const ready = request !== null && !submitting && !sendState.waiting && (!id || !!view)
+  const canSend = ready && draftSendable(draft, preparing) && !visionBlocked
   const submit = async () => {
-    if (visionBlocked) {
+    // Files join the draft on their own, so what is checked and sent is the draft as it is now, not as last rendered.
+    if (visionBlocks(registry.get(draftAtom))) {
       setNotice("This model cannot view images. Choose a vision model or remove the attached image.")
       return
     }
-    if (!canSend || !request) return
+    const current = draftToSend(registry, id)
+    if (!ready || current === undefined) return
     const sessionId = id ?? Effect.runSync(generateSessionId)
-    const current = registry.get(draftAtom)
     const payload = Effect.runSync(sessionSend(sessionId, current, { ...request, mode, cwd }))
     if (id === null) saveLastFolder(cwd)
     follow.current = true
@@ -498,7 +501,7 @@ function ChatView({
               draft={draft}
               setDraft={setDraft}
               preparing={preparing}
-              setPreparing={setPreparing}
+              onRemovePreparing={(item) => removePreparing(registry, id, item)}
               onAttach={(files, pasted) => void attachFiles(registry, id, files, pasted, setNotice)}
               pending={view?.transcript.pending ?? []}
               running={running}
