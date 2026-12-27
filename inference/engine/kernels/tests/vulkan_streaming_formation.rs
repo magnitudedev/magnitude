@@ -335,12 +335,12 @@ fn vulkan_vmm_routed_output_and_streaming_land_form_for_amd_and_radv() {
             let mut amd_proprietary = base;
             amd_proprietary.maximal_reconvergence = true;
             amd_proprietary.merge_maximal_reconvergence_returns = true;
-            amd_proprietary.inline_calls = false;
+            amd_proprietary.inline_calls = seismic_vulkan::InlineCalls::None;
 
             let mut mesa_radv = base;
             mesa_radv.maximal_reconvergence = true;
             mesa_radv.merge_maximal_reconvergence_returns = false;
-            mesa_radv.inline_calls = true;
+            mesa_radv.inline_calls = seismic_vulkan::InlineCalls::InlineAndOptimize;
 
             for (label, target) in [
                 ("default", base),
@@ -729,7 +729,7 @@ fn vulkan_vmm_routed_output_and_streaming_land_form_for_amd_and_radv() {
                             memory_barriers.len()
                         ));
                     }
-                    if !target.inline_calls && function_calls == 0 {
+                    if !target.inline_calls.is_enabled() && function_calls == 0 {
                         return Verdict::Failed(format!(
                             "[{label}] {} unexpectedly ran InlineExhaustive when target.inline_calls is false",
                             entry.symbol
@@ -844,7 +844,7 @@ fn vulkan_vmm_vision_and_q3k_form_for_amd_proprietary() {
             let mut amd_proprietary = base;
             amd_proprietary.maximal_reconvergence = true;
             amd_proprietary.merge_maximal_reconvergence_returns = true;
-            amd_proprietary.inline_calls = false;
+            amd_proprietary.inline_calls = seismic_vulkan::InlineCalls::None;
 
             const OP_MEMORY_MODEL: u32 = 14;
             const OP_FUNCTION_CALL: u32 = 57;
@@ -1118,7 +1118,7 @@ fn vulkan_sited_devicecoherent_and_polaris_radv_iq3xxs_formation() {
         subgroup_uniform_control_flow: true,
         maximal_reconvergence: true,
         merge_maximal_reconvergence_returns: false,
-        inline_calls: true,
+        inline_calls: seismic_vulkan::InlineCalls::InlineAndOptimize,
         ..seismic_vulkan::FormationTarget::FLOOR
     };
 
@@ -1411,7 +1411,7 @@ fn vulkan_adreno_x2_90_dense_expand_and_gated_delta_step_form() {
         subgroup_uniform_control_flow: true,
         maximal_reconvergence: false,
         merge_maximal_reconvergence_returns: false,
-        inline_calls: true,
+        inline_calls: seismic_vulkan::InlineCalls::InlineOnly,
         ..seismic_vulkan::FormationTarget::FLOOR
     };
     const ADRENO_X2_90_WAVE64_MAX_RECONV: seismic_vulkan::FormationTarget =
@@ -1853,7 +1853,7 @@ fn vulkan_amd_llpc_moe_draft_and_norm_kernels_form_without_hazards() {
         subgroup_uniform_control_flow: true,
         maximal_reconvergence: true,
         merge_maximal_reconvergence_returns: true,
-        inline_calls: false,
+        inline_calls: seismic_vulkan::InlineCalls::None,
         ..seismic_vulkan::FormationTarget::FLOOR
     };
     const RADV_RENOIR_WAVE64: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
@@ -1868,13 +1868,13 @@ fn vulkan_amd_llpc_moe_draft_and_norm_kernels_form_without_hazards() {
         subgroup_uniform_control_flow: true,
         maximal_reconvergence: true,
         merge_maximal_reconvergence_returns: false,
-        inline_calls: true,
+        inline_calls: seismic_vulkan::InlineCalls::InlineAndOptimize,
         ..seismic_vulkan::FormationTarget::FLOOR
     };
     const FLOOR_NO_MR: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
         maximal_reconvergence: false,
         merge_maximal_reconvergence_returns: false,
-        inline_calls: false,
+        inline_calls: seismic_vulkan::InlineCalls::None,
         ..seismic_vulkan::FormationTarget::FLOOR
     };
 
@@ -2278,7 +2278,7 @@ fn vulkan_amd_llpc_qwen_matrix_hazards() {
         subgroup_uniform_control_flow: true,
         maximal_reconvergence: true,
         merge_maximal_reconvergence_returns: true,
-        inline_calls: false,
+        inline_calls: seismic_vulkan::InlineCalls::None,
         ..seismic_vulkan::FormationTarget::FLOOR
     };
     const RADV_RENOIR_WAVE64: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
@@ -2293,13 +2293,13 @@ fn vulkan_amd_llpc_qwen_matrix_hazards() {
         subgroup_uniform_control_flow: true,
         maximal_reconvergence: true,
         merge_maximal_reconvergence_returns: false,
-        inline_calls: true,
+        inline_calls: seismic_vulkan::InlineCalls::InlineAndOptimize,
         ..seismic_vulkan::FormationTarget::FLOOR
     };
     const FLOOR_NO_MR: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
         maximal_reconvergence: false,
         merge_maximal_reconvergence_returns: false,
-        inline_calls: false,
+        inline_calls: seismic_vulkan::InlineCalls::None,
         ..seismic_vulkan::FormationTarget::FLOOR
     };
     const W32_RDNA3_LLPC: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
@@ -2314,7 +2314,7 @@ fn vulkan_amd_llpc_qwen_matrix_hazards() {
         subgroup_uniform_control_flow: true,
         maximal_reconvergence: true,
         merge_maximal_reconvergence_returns: true,
-        inline_calls: false,
+        inline_calls: seismic_vulkan::InlineCalls::None,
         ..seismic_vulkan::FormationTarget::FLOOR
     };
     const W32_INTEL_XMX: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
@@ -2329,7 +2329,7 @@ fn vulkan_amd_llpc_qwen_matrix_hazards() {
         subgroup_uniform_control_flow: true,
         maximal_reconvergence: true,
         merge_maximal_reconvergence_returns: false,
-        inline_calls: false,
+        inline_calls: seismic_vulkan::InlineCalls::None,
         ..seismic_vulkan::FormationTarget::FLOOR
     };
     const NVIDIA_MATRIX: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
@@ -2344,7 +2344,7 @@ fn vulkan_amd_llpc_qwen_matrix_hazards() {
         subgroup_uniform_control_flow: true,
         maximal_reconvergence: true,
         merge_maximal_reconvergence_returns: false,
-        inline_calls: false,
+        inline_calls: seismic_vulkan::InlineCalls::None,
         ..seismic_vulkan::FormationTarget::FLOOR
     };
     const ADRENO_WAVE64: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
@@ -2359,7 +2359,7 @@ fn vulkan_amd_llpc_qwen_matrix_hazards() {
         subgroup_uniform_control_flow: true,
         maximal_reconvergence: true,
         merge_maximal_reconvergence_returns: true,
-        inline_calls: true,
+        inline_calls: seismic_vulkan::InlineCalls::InlineOnly,
         ..seismic_vulkan::FormationTarget::FLOOR
     };
 
@@ -2671,7 +2671,7 @@ fn vulkan_amd_llpc_qwen_matrix_hazards() {
                         "[{label}] {sym} has {helper_subgroup_ops} OpGroupNonUniform* op(s) in non-entry helpers {helper_subgroup_fns:?}"
                     ));
                 }
-                let word_limit = if facts.inline_calls {
+                let word_limit = if facts.inline_calls.is_enabled() {
                     // InlineExhaustive (RADV / ANV / Adreno): keep every entry well
                     // below the 3.8M-word projection epilogue / unroll explosion.
                     500_000
@@ -2977,7 +2977,7 @@ fn vulkan_wy_chunk_and_matrix_gemm_rdna3_llpc() {
         subgroup_uniform_control_flow: true,
         maximal_reconvergence: true,
         merge_maximal_reconvergence_returns: true,
-        inline_calls: false,
+        inline_calls: seismic_vulkan::InlineCalls::None,
         ..seismic_vulkan::FormationTarget::FLOOR
     };
     const W32_INTEL_XMX: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
@@ -3299,7 +3299,7 @@ fn vulkan_decode_matrix_small_no_maximal_reconvergence() {
         subgroup_uniform_control_flow: true,
         maximal_reconvergence: false,
         merge_maximal_reconvergence_returns: false,
-        inline_calls: false,
+        inline_calls: seismic_vulkan::InlineCalls::None,
         ..seismic_vulkan::FormationTarget::FLOOR
     };
     const NVIDIA_MATRIX_NO_MR: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
@@ -3417,7 +3417,7 @@ fn vulkan_no_bool_in_struct_under_non_inlined_spirv() {
         subgroup_uniform_control_flow: true,
         maximal_reconvergence: true,
         merge_maximal_reconvergence_returns: false,
-        inline_calls: false,
+        inline_calls: seismic_vulkan::InlineCalls::None,
         ..seismic_vulkan::FormationTarget::FLOOR
     };
 
@@ -3596,7 +3596,7 @@ fn vulkan_amd_llpc_nvfp4_and_staged_table_quants_hazards() {
         subgroup_uniform_control_flow: true,
         maximal_reconvergence: false,
         merge_maximal_reconvergence_returns: true,
-        inline_calls: false,
+        inline_calls: seismic_vulkan::InlineCalls::None,
         ..seismic_vulkan::FormationTarget::FLOOR
     };
     const W32_RDNA3_LLPC: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
@@ -3611,7 +3611,7 @@ fn vulkan_amd_llpc_nvfp4_and_staged_table_quants_hazards() {
         subgroup_uniform_control_flow: true,
         maximal_reconvergence: false,
         merge_maximal_reconvergence_returns: true,
-        inline_calls: false,
+        inline_calls: seismic_vulkan::InlineCalls::None,
         ..seismic_vulkan::FormationTarget::FLOOR
     };
     const RADV_RENOIR_WAVE64: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
@@ -3626,7 +3626,7 @@ fn vulkan_amd_llpc_nvfp4_and_staged_table_quants_hazards() {
         subgroup_uniform_control_flow: true,
         maximal_reconvergence: false,
         merge_maximal_reconvergence_returns: false,
-        inline_calls: true,
+        inline_calls: seismic_vulkan::InlineCalls::InlineOnly,
         ..seismic_vulkan::FormationTarget::FLOOR
     };
 
@@ -3935,7 +3935,7 @@ fn vulkan_amd_vega_wave64_llpc_routed_audit() {
         subgroup_uniform_control_flow: true,
         maximal_reconvergence: false,
         merge_maximal_reconvergence_returns: false,
-        inline_calls: false,
+        inline_calls: seismic_vulkan::InlineCalls::None,
         ..seismic_vulkan::FormationTarget::FLOOR
     };
     const AMD_VEGA_LLPC_MR: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
@@ -4520,7 +4520,7 @@ fn vulkan_amd_rdna1_llpc_routed_m5_to_16_hazards() {
         subgroup_uniform_control_flow: true,
         maximal_reconvergence: true,
         merge_maximal_reconvergence_returns: true,
-        inline_calls: false,
+        inline_calls: seismic_vulkan::InlineCalls::None,
         ..seismic_vulkan::FormationTarget::FLOOR
     };
 
@@ -4868,7 +4868,7 @@ fn vulkan_elastic_and_rht256_wave64_llpc_hazards() {
         subgroup_uniform_control_flow: true,
         maximal_reconvergence: false,
         merge_maximal_reconvergence_returns: false,
-        inline_calls: false,
+        inline_calls: seismic_vulkan::InlineCalls::None,
         ..seismic_vulkan::FormationTarget::FLOOR
     };
     const W64_VEGA_MR: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
@@ -4888,7 +4888,7 @@ fn vulkan_elastic_and_rht256_wave64_llpc_hazards() {
         subgroup_uniform_control_flow: true,
         maximal_reconvergence: true,
         merge_maximal_reconvergence_returns: true,
-        inline_calls: false,
+        inline_calls: seismic_vulkan::InlineCalls::None,
         ..seismic_vulkan::FormationTarget::FLOOR
     };
 
@@ -5198,7 +5198,7 @@ fn vulkan_rdna3_coopmat_elastic_eq3_llpc_hazards() {
         subgroup_uniform_control_flow: true,
         maximal_reconvergence: true,
         merge_maximal_reconvergence_returns: true,
-        inline_calls: false,
+        inline_calls: seismic_vulkan::InlineCalls::None,
         ..seismic_vulkan::FormationTarget::FLOOR
     };
 
@@ -5470,7 +5470,7 @@ fn vulkan_adreno_x2_90_gemma4_12b_formation_clean() {
         subgroup_uniform_control_flow: true,
         maximal_reconvergence: true,
         merge_maximal_reconvergence_returns: true,
-        inline_calls: true,
+        inline_calls: seismic_vulkan::InlineCalls::InlineOnly,
         ..seismic_vulkan::FormationTarget::FLOOR
     };
     const ADRENO_X2_90_NOFP16: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
@@ -5509,7 +5509,9 @@ fn vulkan_adreno_x2_90_gemma4_12b_formation_clean() {
             const OP_CONVERT_U_TO_F: u32 = 112;
             const OP_BITFIELD_S_EXTRACT: u32 = 202;
             const OP_BITFIELD_U_EXTRACT: u32 = 203;
+            const OP_LOOP_MERGE: u32 = 246;
             const OP_LABEL: u32 = 248;
+            const OP_BRANCH_CONDITIONAL: u32 = 250;
             const OP_SWITCH: u32 = 251;
             const OP_RETURN: u32 = 253;
             const OP_RETURN_VALUE: u32 = 254;
@@ -5557,6 +5559,7 @@ fn vulkan_adreno_x2_90_gemma4_12b_formation_clean() {
                 let mut bbs = 0usize;
                 let mut fns = 0usize;
                 let mut calls = 0usize;
+                let mut collapsed_loop_headers = 0usize;
                 let mut cur_ret = 0usize;
                 let mut max_ret = 0usize;
                 let mut wg_vars = 0usize;
@@ -5630,6 +5633,12 @@ fn vulkan_adreno_x2_90_gemma4_12b_formation_clean() {
                         OP_RETURN | OP_RETURN_VALUE => cur_ret += 1,
                         OP_FUNCTION_CALL => calls += 1,
                         OP_LABEL => bbs += 1,
+                        OP_LOOP_MERGE => {
+                            let next_at = at + words;
+                            if next_at < module.len() && (module[next_at] & 0xffff) == OP_BRANCH_CONDITIONAL {
+                                collapsed_loop_headers += 1;
+                            }
+                        }
                         OP_SWITCH => switches += 1,
                         OP_VECTOR_EXTRACT_DYN | OP_VECTOR_INSERT_DYN => dyn_vec_op += 1,
                         OP_BITFIELD_S_EXTRACT | OP_BITFIELD_U_EXTRACT => bf_extract += 1,
@@ -5729,8 +5738,10 @@ fn vulkan_adreno_x2_90_gemma4_12b_formation_clean() {
                 if has_wmel || wg_vars > 1 {
                     hazards.push(format!("wmel={has_wmel}, wg_vars={wg_vars}"));
                 }
-                if fns != 1 || calls != 0 || max_ret > 1 {
-                    hazards.push(format!("fns={fns}, calls={calls}, max_ret={max_ret}"));
+                if fns != 1 || calls != 0 || max_ret > 1 || collapsed_loop_headers != 0 {
+                    hazards.push(format!(
+                        "fns={fns}, calls={calls}, max_ret={max_ret}, collapsed_loops={collapsed_loop_headers}"
+                    ));
                 }
                 if i8_conv != 0 {
                     hazards.push(format!("i8_conv={i8_conv}"));
@@ -6020,7 +6031,7 @@ fn vulkan_intel_anv_narrow_register_prefill_and_gemm_formation_regression() {
         subgroup_uniform_control_flow: true,
         maximal_reconvergence: true,
         merge_maximal_reconvergence_returns: false,
-        inline_calls: true,
+        inline_calls: seismic_vulkan::InlineCalls::InlineAndOptimize,
         ..seismic_vulkan::FormationTarget::FLOOR
     };
     const W32_WIDE_NON_MATRIX: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
@@ -6299,7 +6310,7 @@ fn vulkan_radv_inline_calls_projection_bloat_guard() {
         subgroup_uniform_control_flow: true,
         maximal_reconvergence: true,
         merge_maximal_reconvergence_returns: false,
-        inline_calls: true,
+        inline_calls: seismic_vulkan::InlineCalls::InlineAndOptimize,
         ..seismic_vulkan::FormationTarget::FLOOR
     };
     const ADRENO_W64: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
@@ -6314,7 +6325,7 @@ fn vulkan_radv_inline_calls_projection_bloat_guard() {
         subgroup_uniform_control_flow: true,
         maximal_reconvergence: true,
         merge_maximal_reconvergence_returns: true,
-        inline_calls: true,
+        inline_calls: seismic_vulkan::InlineCalls::InlineOnly,
         ..seismic_vulkan::FormationTarget::FLOOR
     };
 
@@ -6463,7 +6474,7 @@ fn vulkan_routed_output_uses_dispatch_barrier_combine_without_arrival_join() {
         subgroup_uniform_control_flow: true,
         maximal_reconvergence: true,
         merge_maximal_reconvergence_returns: true,
-        inline_calls: false,
+        inline_calls: seismic_vulkan::InlineCalls::None,
         ..seismic_vulkan::FormationTarget::FLOOR
     };
     const MESA_RADV_W32: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
@@ -6478,7 +6489,7 @@ fn vulkan_routed_output_uses_dispatch_barrier_combine_without_arrival_join() {
         subgroup_uniform_control_flow: true,
         maximal_reconvergence: true,
         merge_maximal_reconvergence_returns: false,
-        inline_calls: true,
+        inline_calls: seismic_vulkan::InlineCalls::InlineAndOptimize,
         ..seismic_vulkan::FormationTarget::FLOOR
     };
     const RADV_W64: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
@@ -6488,7 +6499,7 @@ fn vulkan_routed_output_uses_dispatch_barrier_combine_without_arrival_join() {
     const FLOOR_NO_MR: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
         maximal_reconvergence: false,
         merge_maximal_reconvergence_returns: false,
-        inline_calls: false,
+        inline_calls: seismic_vulkan::InlineCalls::None,
         ..seismic_vulkan::FormationTarget::FLOOR
     };
 
@@ -6640,19 +6651,21 @@ fn issue_724_inline_calls_spirv_word_budget_and_validation() {
             let mut mesa_anv = base;
             mesa_anv.maximal_reconvergence = true;
             mesa_anv.merge_maximal_reconvergence_returns = false;
-            mesa_anv.inline_calls = true;
+            mesa_anv.inline_calls = seismic_vulkan::InlineCalls::InlineAndOptimize;
 
             let mut amd_llpc = base;
             amd_llpc.maximal_reconvergence = true;
             amd_llpc.merge_maximal_reconvergence_returns = true;
-            amd_llpc.inline_calls = false;
+            amd_llpc.inline_calls = seismic_vulkan::InlineCalls::None;
 
             let mut adreno = base;
             adreno.maximal_reconvergence = true;
             adreno.merge_maximal_reconvergence_returns = true;
-            adreno.inline_calls = true;
+            adreno.inline_calls = seismic_vulkan::InlineCalls::InlineOnly;
 
             const OP_FUNCTION_CALL: u32 = 57;
+            const OP_LOOP_MERGE: u32 = 246;
+            const OP_BRANCH_CONDITIONAL: u32 = 250;
             for (label, target) in [
                 ("MESA_ANV_INLINE", mesa_anv),
                 ("AMD_LLPC", amd_llpc),
@@ -6675,20 +6688,36 @@ fn issue_724_inline_calls_spirv_word_budget_and_validation() {
                             entry.symbol
                         ));
                     }
-                    if target.inline_calls {
+                    if target.inline_calls.is_enabled() {
                         let mut at = 5usize;
                         let mut calls = 0usize;
+                        let mut collapsed_loop_headers = 0usize;
                         while at < module.len() {
                             let words = (module[at] >> 16) as usize;
                             let opcode = module[at] & 0xffff;
                             if opcode == OP_FUNCTION_CALL {
                                 calls += 1;
+                            } else if opcode == OP_LOOP_MERGE {
+                                let next_at = at + words;
+                                if next_at < module.len()
+                                    && (module[next_at] & 0xffff) == OP_BRANCH_CONDITIONAL
+                                {
+                                    collapsed_loop_headers += 1;
+                                }
                             }
                             at += words;
                         }
                         if calls != 0 {
                             return Verdict::Failed(format!(
-                                "[{label}] {} still has {calls} OpFunctionCall instructions with inline_calls=true",
+                                "[{label}] {} still has {calls} OpFunctionCall instructions with inline_calls enabled",
+                                entry.symbol
+                            ));
+                        }
+                        if target.inline_calls == seismic_vulkan::InlineCalls::InlineOnly
+                            && collapsed_loop_headers != 0
+                        {
+                            return Verdict::Failed(format!(
+                                "[{label}] {} emitted {collapsed_loop_headers} collapsed OpLoopMerge header(s) under InlineOnly (#688)",
                                 entry.symbol
                             ));
                         }
@@ -6779,7 +6808,7 @@ fn issue_724_inline_calls_spirv_word_budget_and_validation() {
         subgroup_uniform_control_flow: true,
         maximal_reconvergence: true,
         merge_maximal_reconvergence_returns: false,
-        inline_calls: true,
+        inline_calls: seismic_vulkan::InlineCalls::InlineAndOptimize,
         ..seismic_vulkan::FormationTarget::FLOOR
     };
     let matrix_cfg = seismic_vulkan::FormationTarget {
@@ -6864,17 +6893,17 @@ fn issue_724_repack_weight_all_formats_form_under_inline_calls() {
             let mut mesa_inline = base;
             mesa_inline.maximal_reconvergence = true;
             mesa_inline.merge_maximal_reconvergence_returns = false;
-            mesa_inline.inline_calls = true;
+            mesa_inline.inline_calls = seismic_vulkan::InlineCalls::InlineAndOptimize;
 
             let mut amd_llpc = base;
             amd_llpc.maximal_reconvergence = true;
             amd_llpc.merge_maximal_reconvergence_returns = true;
-            amd_llpc.inline_calls = false;
+            amd_llpc.inline_calls = seismic_vulkan::InlineCalls::None;
 
             let mut adreno_merged_inline = base;
             adreno_merged_inline.maximal_reconvergence = true;
             adreno_merged_inline.merge_maximal_reconvergence_returns = true;
-            adreno_merged_inline.inline_calls = true;
+            adreno_merged_inline.inline_calls = seismic_vulkan::InlineCalls::InlineOnly;
 
             const OP_FUNCTION_CALL: u32 = 57;
             for (label, target) in [
@@ -6899,7 +6928,7 @@ fn issue_724_repack_weight_all_formats_form_under_inline_calls() {
                             entry.symbol
                         ));
                     }
-                    if target.inline_calls {
+                    if target.inline_calls.is_enabled() {
                         let mut at = 5usize;
                         let mut calls = 0usize;
                         while at < module.len() {
@@ -6961,7 +6990,7 @@ fn issue_724_repack_weight_all_formats_form_under_inline_calls() {
         subgroup_uniform_control_flow: true,
         maximal_reconvergence: true,
         merge_maximal_reconvergence_returns: false,
-        inline_calls: true,
+        inline_calls: seismic_vulkan::InlineCalls::InlineAndOptimize,
         ..seismic_vulkan::FormationTarget::FLOOR
     };
 
