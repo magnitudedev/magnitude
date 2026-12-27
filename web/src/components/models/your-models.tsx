@@ -10,6 +10,7 @@ import { ContextText, LabMark, PlacementBar, RepositoryLink, Speed, cardClass } 
 import { ActiveControlDot, formatSortSummary, LOCAL_SORT_OPTIONS, ModelSortMenu } from "./sort-filter"
 import type { QuantView } from "./view"
 import { FailureDetails } from "../failure-details"
+import type { NoticeContent } from "../error-notice"
 
 /** A model on this computer, with where it lives and what Magnitude could tell about its source. */
 export interface OwnedModel {
@@ -32,6 +33,8 @@ export interface OwnedModel {
   readonly unsupported: string | null
   readonly assessmentFailure: string | null
   readonly failure: { readonly label: string; readonly summary: string; readonly detail: string | null; readonly severity: "error" | "warning" | "info" } | null
+  readonly managementPending: boolean
+  readonly managementNotice: NoticeContent | undefined
   readonly downloadFailure: string | null
   /** Optional multi-GPU execution summary shown in expanded Details (e.g. "2 GPUs · 50% / 50% · PCIe"). */
   readonly activeDevices?: string | null
@@ -137,7 +140,7 @@ function DeleteModelDialog({ model, open, onOpenChange, onDelete }: {
       <p className="text-[13px] text-slate-600 dark:text-slate-400">This removes its {formatStorageSize(model.quant.sizeBytes)} of files from this computer.{model.unsupported === null && " You can download it again later."}</p>
       <div className="flex justify-end gap-2">
         <Button variant="ghost" onClick={() => onOpenChange(false)}>Cancel</Button>
-        <Button variant="destructive" onClick={() => { onOpenChange(false); onDelete() }}><TrashIcon />Delete</Button>
+        <Button variant="destructive" disabled={model.managementPending} onClick={() => { onOpenChange(false); onDelete() }}><TrashIcon />Delete</Button>
       </div>
     </DialogContent>
   </Dialog>
@@ -163,10 +166,10 @@ function ModelMenu({ model, onChatSettings, onExploreQuants, onHide, onRemove }:
     {open && <div className="absolute right-0 top-8 z-20 w-48 rounded-lg border border-slate-200 bg-white p-1 text-[13px] text-slate-800 shadow-lg dark:border-slate-750 dark:bg-slate-850 dark:text-slate-200">
       {onChatSettings && <button type="button" onClick={() => { setOpen(false); onChatSettings() }} className={item}><ChatCircleIcon className="size-3.5" />Chat settings</button>}
       <button type="button" onClick={() => { setOpen(false); onExploreQuants() }} className={item}><MagnifyingGlassIcon className="size-3.5" />Explore other quants</button>
-      <button type="button" onClick={() => { setOpen(false); onHide() }} className={item}><EyeSlashIcon className="size-3.5" />Hide model</button>
+      <button type="button" disabled={model.managementPending} onClick={() => { setOpen(false); onHide() }} className={cn(item, "disabled:opacity-50")}><EyeSlashIcon className="size-3.5" />Hide model</button>
       {!model.found && <>
         <div className="my-1 border-t border-slate-200 dark:border-slate-750" />
-        <button type="button" onClick={() => { setOpen(false); setConfirming(true) }} className={cn(item, "text-red-600 dark:text-red-400")}><TrashIcon className="size-3.5" />Delete…</button>
+        <button type="button" disabled={model.managementPending} onClick={() => { setOpen(false); setConfirming(true) }} className={cn(item, "text-red-600 disabled:opacity-50 dark:text-red-400")}><TrashIcon className="size-3.5" />Delete…</button>
       </>}
     </div>}
     {!model.found && <DeleteModelDialog model={model} open={confirming} onOpenChange={setConfirming} onDelete={onRemove} />}
@@ -297,6 +300,13 @@ export function Unrunnable({ files, title = "Doesn’t run in Magnitude yet" }: 
   </div>
 }
 
+function ModelManagementNotice({ notice }: { notice: NoticeContent | undefined }) {
+  if (!notice) return null
+  return <span role="alert" className="mt-0.5 block text-xs text-red-600 dark:text-red-400">
+    {notice.title}{notice.description ? `. ${notice.description}` : null}
+  </span>
+}
+
 function HiddenRow({ model, onUnhide, onDelete }: {
   model: OwnedModel
   onUnhide: (model: OwnedModel) => void
@@ -315,14 +325,15 @@ function HiddenRow({ model, onUnhide, onDelete }: {
         {model.quant.publisher ? `${model.quant.publisher} ` : ""}{model.quant.name}
         {model.found && model.location && <> · {model.location}</>}
       </span>
+      <ModelManagementNotice notice={model.managementNotice} />
     </span>
     {model.quant.sizeBytes > 0 && (
       <span className="shrink-0 text-right text-[13px] tabular-nums text-slate-500">{formatStorageSize(model.quant.sizeBytes)}</span>
     )}
     <span className="flex shrink-0 items-center gap-1.5">
-      <Button size="sm" variant="outline" onClick={() => onUnhide(model)}><EyeIcon />Show</Button>
+      <Button size="sm" variant="outline" disabled={model.managementPending} onClick={() => onUnhide(model)}><EyeIcon />Show</Button>
       {!model.found && onDelete && (
-        <Button size="icon-sm" variant="ghost" aria-label={`Delete ${model.name}`} title="Delete…" className="text-slate-400 hover:text-red-600 dark:hover:text-red-400" onClick={() => setConfirming(true)}>
+        <Button size="icon-sm" variant="ghost" disabled={model.managementPending} aria-label={`Delete ${model.name}`} title="Delete…" className="text-slate-400 hover:text-red-600 dark:hover:text-red-400" onClick={() => setConfirming(true)}>
           <TrashIcon className="size-3.5" />
         </Button>
       )}
@@ -433,6 +444,7 @@ export function YourModels({ models, action, onChatSettings, hasChatSettings, on
                 <QuantLine model={model} />
                 {model.downloadFailure && <span role="alert" className="mt-0.5 block text-xs text-red-600 dark:text-red-400">{model.downloadFailure}</span>}
                 {model.failure && <span role={model.failure.severity === "info" ? "status" : "alert"} className={cn("mt-0.5 block text-xs", model.failure.severity === "info" ? "text-slate-500" : "text-red-600 dark:text-red-400")}>{model.failure.summary}</span>}
+                <ModelManagementNotice notice={model.managementNotice} />
               </span>
               <span className="text-right text-[13px] tabular-nums text-slate-700 dark:text-slate-300">{formatStorageSize(model.quant.sizeBytes)}</span>
               <span className="text-right max-lg:hidden">{model.quant.fits && !model.quant.measuring && <Speed quant={model.quant} />}</span>

@@ -2,7 +2,7 @@ import { Option } from "effect"
 import { comparisonTokensPerSecond, localModelResidency, type DrafterTarget, type LocalModel, type LocalModelAssessment, type LocalModelDeveloper, type LocalModelFamily, type ModelResidency, type ModelTransferProgress, type RecommendedModel, type SpeculativeMethod, type UnsupportedLocalModel } from "@magnitudedev/sdk"
 import { describeModelLoadFailure, drafterCandidateSelectable, drafterWithheldNote, fitPlacementPhrase, modelDownloadFailureMessage, modelFailureLabel, formatStorageSize, ladderBitWidths, localModelQuantName, localModelSizeBytes, quantBitWidth, unsupportedReasonMessages, type LocalModelCommandStatus, type ServingMemory } from "@magnitudedev/client-common"
 import { labForDeveloper } from "../model-logo"
-import { modelCommandNotice } from "../model-error"
+import { modelCommandNotice, modelRemovalNotice } from "../model-error"
 import type { DiscoveredModel } from "./onboarding"
 import type { OfferedModel } from "./expanding-model"
 import type { RunnableFamily } from "./explore-view"
@@ -246,10 +246,20 @@ export const ownedModel = (
   model: LocalModel,
   memory: ServingMemory,
   commandStatus?: LocalModelCommandStatus,
+  section: "visible" | "hidden" = "visible",
 ): OwnedModel => {
   const developer = Option.getOrNull(developerOf(model))
   const assessment = assessmentOf(model)
   const quant = quantOf(model, memory)
+  const acquisition = model.acquisitionState
+  const managementPending = acquisition._tag === "Removing" || (commandStatus?.pendingOperations.some(
+    operation => operation === "remove" || operation === "hide" || operation === "unhide",
+  ) ?? false)
+  const visibilityOperation = section === "hidden" ? "unhide" : "hide"
+  const commandFailure = commandStatus?.failures.find(({ operation }) => operation === "remove" || operation === visibilityOperation)
+  const managementNotice = managementPending ? undefined
+    : acquisition._tag === "RemoveFailed" ? modelRemovalNotice(acquisition.failure)
+    : commandFailure ? modelCommandNotice(commandFailure) : undefined
   return {
     modelId: model.modelId,
     name: model.presentation.displayName,
@@ -270,6 +280,8 @@ export const ownedModel = (
     unsupported: unsupportedOf(assessment),
     assessmentFailure: model.servingState._tag === "Failed" ? (model.servingState.failure.message || "Couldn’t check how this model runs") : null,
     failure: failureOf(model, commandStatus),
+    managementPending,
+    managementNotice,
     downloadFailure: model.acquisitionState._tag === "InstallFailed" || model.acquisitionState._tag === "UpdateFailed" ? modelDownloadFailureMessage(model.acquisitionState.failure) : null,
     activeDevices: activeDevicesLabel(model),
   }
