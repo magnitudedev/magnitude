@@ -59,7 +59,7 @@ pub use catalog::{
 pub use catalog_acquisition::{AcquiredCatalogModel, AcquiredDrafter, AcquiredFile};
 pub use custom_models::{
     CustomModelEnrichment, CustomModelEnrichmentResult, CustomModelFacts, DrafterContent,
-    ManagedLocalModels,
+    ManagedLocalModels, ServingModelSnapshot,
 };
 pub use download_service::{ManagedModelDownloads, ModelAcquisition};
 pub use header_cache::HeaderSeed;

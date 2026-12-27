@@ -383,14 +383,18 @@ async fn prepare(
         let mut changes = assessments.watch();
         let deadline = tokio::time::Instant::now() + ASSESSMENT_WAIT;
         loop {
-            let mut configuration = environment.model_variants.serving_configuration(model_id)?;
-            let expected_choice = environment.model_variants.model_context_choice(model_id);
-            match served_profile_for_configuration(
-                assessments,
-                model_id,
-                &configuration,
-                expected_choice,
-            )? {
+            let (mut configuration, profile) = environment
+                .model_variants
+                .with_current_serving_model(model_id, |model| {
+                    served_profile_for_configuration(
+                        assessments,
+                        model_id,
+                        &model.configuration,
+                        model.context_choice,
+                    )
+                    .map(|profile| (model.configuration, profile))
+                })??;
+            match profile {
                 ServedProfile::Served(profile) => {
                     configuration.profile = profile;
                     break configuration;

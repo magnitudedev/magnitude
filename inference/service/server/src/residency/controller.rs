@@ -330,51 +330,58 @@ impl ModelInstances {
         &self,
         model_id: ModelId,
     ) -> Result<ResolvedResidencyTarget, InventoryError> {
-        let mut assessments = self.assessments.get().map(|pool| (pool, pool.watch()));
+        let assessments = self.assessments.get();
+        let mut changes = assessments.map(|pool| pool.watch());
         let deadline = tokio::time::Instant::now() + ASSESSMENT_WAIT;
         loop {
-            let (target, drafter_choice) = self.target_for(model_id.clone())?;
-            let expected_choice = self
+            let selected = self
                 .environment
                 .model_variants
-                .model_context_choice(&target.model_id);
-            // Hidden models and a service without assessments resolve directly, honoring any
-            // fixed context choice. They have no assessment to wait for.
-            let Some((pool, changes)) = assessments
-                .as_mut()
-                .filter(|_| !self.environment.model_variants.is_model_hidden(&model_id))
-            else {
-                return Ok(hidden_serving_target(target, drafter_choice, expected_choice));
-            };
-            match served_profile_for_configuration(
-                pool,
-                &model_id,
-                &target.configuration,
-                expected_choice,
-            )? {
-                ServedProfile::Served(profile) => {
-                    return Ok(residency_target(
-                        target.model_id,
-                        ModelServingConfiguration {
-                            profile,
-                            ..target.configuration
-                        },
-                        drafter_choice,
-                        expected_choice,
-                    ));
-                }
-                ServedProfile::Refused(refusal) => return Err(refusal),
-                ServedProfile::Unassessed => {
-                    return Ok(hidden_serving_target(target, drafter_choice, expected_choice));
-                }
-                ServedProfile::Assessing => {}
+                .with_current_serving_model(&model_id, |mut model| {
+                    // Hidden models and services without assessments honor any fixed choice directly.
+                    if let Some(pool) = assessments.filter(|_| !model.hidden) {
+                        match served_profile_for_configuration(
+                            pool,
+                            &model_id,
+                            &model.configuration,
+                            model.context_choice,
+                        )? {
+                            ServedProfile::Served(profile) => {
+                                model.configuration.profile = profile;
+                                return Ok(Some(residency_target(
+                                    model_id.clone(),
+                                    model.configuration,
+                                    model.drafter_choice,
+                                    model.context_choice,
+                                )));
+                            }
+                            ServedProfile::Refused(refusal) => return Err(refusal),
+                            ServedProfile::Unassessed => {}
+                            ServedProfile::Assessing => return Ok(None),
+                        }
+                    }
+                    let target = residency_target(
+                        model_id.clone(),
+                        model.configuration,
+                        model.drafter_choice.clone(),
+                        model.context_choice,
+                    );
+                    Ok(Some(hidden_serving_target(
+                        target,
+                        model.drafter_choice,
+                        model.context_choice,
+                    )))
+                })??;
+            if let Some(target) = selected {
+                return Ok(target);
             }
+            let changes = changes.as_mut().expect("an assessment is pending");
             match tokio::time::timeout_at(deadline, changes.next()).await {
                 Ok(Some(_)) => {}
                 Ok(None) | Err(_) => {
                     return Err(InventoryError::NotReady(format!(
                         "{} is still being assessed for this computer",
-                        target.model_id
+                        model_id
                     )));
                 }
             }
@@ -431,15 +438,6 @@ impl ModelInstances {
                 assessor.release_caches();
             }
             let target = self.serving_target(&model_id).await?;
-            let drafter_choice = self
-                .environment
-                .model_variants
-                .drafter_choice(&target.model_id)
-                .unwrap_or(DrafterChoice::Auto);
-            let context_choice = self
-                .environment
-                .model_variants
-                .model_context_choice(&target.model_id);
             let resolved = Arc::new(
                 self.environment
                     .configurations
@@ -450,8 +448,8 @@ impl ModelInstances {
                 &self.environment,
                 &target.configuration,
                 resolved,
-                &drafter_choice,
-                context_choice,
+                &target.drafter_choice,
+                target.context_choice,
                 None,
             )
             .await
@@ -487,28 +485,24 @@ impl ModelInstances {
             if !matches!(model.state, LocalModelState::Ready { .. }) {
                 continue;
             }
-            if let Some(assessments) = assessments {
-                if let Ok(configuration) = self
+            if let Some(assessments) = assessments
+                && self
                     .environment
                     .model_variants
-                    .serving_configuration(&model.model_id)
-                {
-                    let expected_choice = self
-                        .environment
-                        .model_variants
-                        .model_context_choice(&model.model_id);
-                    if matches!(
-                        served_profile_for_configuration(
-                            assessments,
-                            &model.model_id,
-                            &configuration,
-                            expected_choice,
-                        ),
-                        Ok(ServedProfile::Refused(_))
-                    ) {
-                        continue;
-                    }
-                }
+                    .with_current_serving_model(&model.model_id, |serving| {
+                        matches!(
+                            served_profile_for_configuration(
+                                assessments,
+                                &model.model_id,
+                                &serving.configuration,
+                                serving.context_choice,
+                            ),
+                            Ok(ServedProfile::Refused(_))
+                        )
+                    })
+                    .unwrap_or(false)
+            {
+                continue;
             }
             servable.push(model.model_id);
         }
@@ -628,7 +622,7 @@ impl ModelInstances {
 
     /// The model's host chat semantics for strict explicit-ID lookups (properties, template apply).
     pub async fn host(&self, model_id: &str) -> Result<Arc<HostArtifacts>, InventoryError> {
-        let (target, _) = self.target(model_id)?;
+        let target = self.target(model_id)?;
         Ok(Arc::clone(
             &self
                 .environment
@@ -646,7 +640,7 @@ impl ModelInstances {
         requested: Option<&str>,
     ) -> Result<Arc<HostArtifacts>, InferenceResolutionError> {
         let model_id = self.resolve_inference_model(requested).await?;
-        let (target, _) = self.target_for(model_id)?;
+        let target = self.target_for(model_id)?;
         Ok(Arc::clone(
             &self
                 .environment
@@ -657,10 +651,7 @@ impl ModelInstances {
         ))
     }
 
-    fn target(
-        &self,
-        model_id: &str,
-    ) -> Result<(ResolvedResidencyTarget, DrafterChoice), InventoryError> {
+    fn target(&self, model_id: &str) -> Result<ResolvedResidencyTarget, InventoryError> {
         let model_id = self
             .environment
             .model_variants
@@ -668,20 +659,17 @@ impl ModelInstances {
         self.target_for(model_id)
     }
 
-    fn target_for(
-        &self,
-        model_id: ModelId,
-    ) -> Result<(ResolvedResidencyTarget, DrafterChoice), InventoryError> {
-        let configuration = self.environment.model_variants.serving_configuration(&model_id)?;
-        let drafter_choice = self.environment.model_variants.drafter_choice(&model_id)?;
-        let context_choice = self
-            .environment
+    fn target_for(&self, model_id: ModelId) -> Result<ResolvedResidencyTarget, InventoryError> {
+        self.environment
             .model_variants
-            .model_context_choice(&model_id);
-        Ok((
-            residency_target(model_id, configuration, drafter_choice.clone(), context_choice),
-            drafter_choice,
-        ))
+            .with_current_serving_model(&model_id, |model| {
+                residency_target(
+                    model_id.clone(),
+                    model.configuration,
+                    model.drafter_choice,
+                    model.context_choice,
+                )
+            })
     }
 }
 
@@ -980,6 +968,8 @@ fn residency_target(
     ResolvedResidencyTarget {
         model_id,
         configuration,
+        drafter_choice,
+        context_choice,
         configuration_key,
         stable_auto_key,
     }
@@ -1840,6 +1830,7 @@ impl EngineResidency {
         model_id: &'a ModelId,
         root_configuration: &'a ModelServingConfiguration,
         current_configuration: &'a ModelServingConfiguration,
+        context_choice: ContextChoice,
         initial_live_shed_drafter: bool,
     ) -> BoxFuture<'a, RefreshAutoResult> {
         Box::pin(async move {
@@ -1885,27 +1876,23 @@ impl EngineResidency {
             }
         };
 
-        let fresh_choice = self
+        let Ok(fresh) = self
             .environment
             .model_variants
-            .drafter_choice(model_id)
-            .ok();
-        if fresh_choice != Some(DrafterChoice::Auto) {
-            if caches_populated {
-                assessor.release_caches();
-            }
-            return Ok(None);
-        }
-        let Ok(fresh_config) = self
-            .environment
-            .model_variants
-            .serving_configuration(model_id)
+            .with_current_serving_model(model_id, std::convert::identity)
         else {
             if caches_populated {
                 assessor.release_caches();
             }
             return Ok(None);
         };
+        if fresh.drafter_choice != DrafterChoice::Auto || fresh.context_choice != context_choice {
+            if caches_populated {
+                assessor.release_caches();
+            }
+            return Ok(None);
+        }
+        let fresh_config = fresh.configuration;
 
         let fresh_key = servable_model_bundle_key_for_bundle(&fresh_config.bundle);
         if fresh_key == servable_model_bundle_key_for_bundle(&root_configuration.bundle)
@@ -1924,7 +1911,6 @@ impl EngineResidency {
 
         let served_profile = if self.assessments.get().is_some() {
             caches_populated = true;
-            let context_choice = assessor.model_context_choice(model_id);
             match assessor
                 .assess(ModelAssessor::work_for(
                     &env,
@@ -1954,10 +1940,6 @@ impl EngineResidency {
             profile: served_profile,
             ..fresh_config
         };
-        let context_choice = self
-            .environment
-            .model_variants
-            .model_context_choice(model_id);
         let static_updated_target = residency_target(
             model_id.clone(),
             updated_config.clone(),
@@ -2002,6 +1984,8 @@ impl EngineResidency {
         let updated_target = ResolvedResidencyTarget {
             model_id: model_id.clone(),
             configuration: live.configuration,
+            drafter_choice: DrafterChoice::Auto,
+            context_choice,
             configuration_key: effective_configuration_key,
             stable_auto_key: static_updated_target.stable_auto_key,
         };
@@ -2032,13 +2016,8 @@ impl EngineResidency {
             let model_id = target.model_id;
             let configuration = target.configuration;
             let original_stable_auto_key = target.stable_auto_key;
-            let drafter_choice = environment
-                .model_variants
-                .drafter_choice(&model_id)
-                .unwrap_or(DrafterChoice::Auto);
-            let context_choice = environment
-                .model_variants
-                .model_context_choice(&model_id);
+            let drafter_choice = target.drafter_choice;
+            let context_choice = target.context_choice;
             let auto_drafter = drafter_choice == DrafterChoice::Auto;
             let resolved = Arc::new(environment.configurations.resolve(&configuration).await?);
 
@@ -2135,6 +2114,7 @@ impl EngineResidency {
                                     &model_id,
                                     &ladder_root,
                                     &initial_live.configuration,
+                                    context_choice,
                                     initial_live_shed_drafter,
                                 )
                                 .await
