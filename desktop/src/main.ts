@@ -689,13 +689,13 @@ const program = Effect.scoped(Effect.gen(function* () {
   for (;;) {
     const intent = yield* Queue.take(quit)
     reopenAfterUpdate = BrowserWindow.getAllWindows().some(window => window.isVisible())
-    yield* updates.close
     if (!systemShutdownRequested && (yield* service.state)._tag === "Ready") {
       const reason = intent === "Quit" ? "Desktop" : intent === "RestartUpdate" ? "Update" : "Restart"
       yield* recordResidentModelsBestEffort(endpoint, stateDir, reason).pipe(Effect.provide(NodeContext.layer))
     }
     const stopped = yield* service.shutdown.pipe(Effect.either)
     if (stopped._tag === "Right") {
+      yield* updates.close
       if (systemShutdownRequested || intent === "Quit") return "Quit" as const
       if (intent === "RestartUpdate" && process.platform === "darwin") return "InstallMacUpdate" as const
       if (intent === "Relaunch" || !restartPreparedUpdate) return "Relaunch" as const
@@ -709,7 +709,7 @@ const program = Effect.scoped(Effect.gen(function* () {
         decide: decideQuitFailure,
         forceQuit: () => { exiting = true; app.exit(1) },
       })
-      if (retry) yield* Queue.offer(quit, "Quit")
+      if (retry) yield* Queue.offer(quit, intent)
     }
   }
 })).pipe(Effect.provide(nativeHostLayer(addonPath)), Effect.provideService(ProcessGroupController, ProcessGroupControllerLive))
