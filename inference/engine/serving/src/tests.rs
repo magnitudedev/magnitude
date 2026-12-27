@@ -3558,6 +3558,86 @@ async fn responses_end_a_call_cut_off_by_the_output_limit_incomplete_in_both_mod
     );
 }
 
+// Replay closure for streams: clients resend a cut-off call with the partial
+// arguments they received.
+#[tokio::test]
+async fn a_streamed_call_cut_off_by_the_output_limit_replays_as_input() {
+    let expected = [
+        json!({}),
+        json!({ "INVALID_JSON": "{\"path\":\"story.txt\",\"content\":\"Once" }),
+    ];
+    let replayed = |request: &GenerationRequest, index: usize| {
+        assistant(request, index)
+            .tool_calls
+            .iter()
+            .map(|exchange| Value::Object(exchange.call.arguments.clone()))
+            .collect::<Vec<_>>()
+    };
+
+    let (status, body) = post_chat(Scripted::new(cut_off_tool_call()), minimal_request()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let mut arguments = [String::new(), String::new()];
+    for chunk in stream_json(&body) {
+        let call = &chunk["choices"][0]["delta"]["tool_calls"][0];
+        if let Some(fragment) = call["function"]["arguments"].as_str() {
+            arguments[call["index"].as_u64().unwrap() as usize].push_str(fragment);
+        }
+    }
+    let request = chat_request(json!({
+        "model": "test-model",
+        "messages": [
+            { "role": "user", "content": "hi" },
+            {
+                "role": "assistant",
+                "content": "writing",
+                "tool_calls": [
+                    { "id": "call-1", "type": "function",
+                      "function": { "name": "lookup", "arguments": arguments[0] } },
+                    { "id": "call-2", "type": "function",
+                      "function": { "name": "write_file", "arguments": arguments[1] } }
+                ]
+            },
+            { "role": "tool", "tool_call_id": "call-1", "content": "found" },
+            { "role": "tool", "tool_call_id": "call-2", "content": "arguments are not valid JSON" }
+        ]
+    }))
+    .unwrap_or_else(|error| panic!("{}", error.body.message));
+    assert_eq!(replayed(&request, 1), expected);
+
+    let mut stream = start_response(cut_off_tool_call()).await;
+    let mut input = Vec::new();
+    while let Some(event) = stream.events.recv().await {
+        if event["type"] == "response.output_item.done" {
+            input.push(event["item"].clone());
+        }
+    }
+    input.push(json!({ "type": "function_call_output", "call_id": "call-1", "output": "found" }));
+    input.push(json!({
+        "type": "function_call_output", "call_id": "call-2", "output": "arguments are not valid JSON"
+    }));
+    let request = responses_request(json!({ "model": "test-model", "input": input }))
+        .unwrap_or_else(|error| panic!("{}", error.body.message));
+    assert_eq!(replayed(&request, 1), expected);
+}
+
+#[test]
+fn replayed_arguments_are_always_an_object() {
+    for (text, expected) in [
+        ("{\"q\":\"x\"}", json!({ "q": "x" })),
+        ("", json!({})),
+        (" \n", json!({})),
+        ("{\"q\":", json!({ "INVALID_JSON": "{\"q\":" })),
+        ("[1]", json!({ "INVALID_JSON": "[1]" })),
+        ("null", json!({ "INVALID_JSON": "null" })),
+    ] {
+        assert_eq!(
+            Value::Object(crate::chat::replayed_arguments(text)),
+            expected,
+            "{text:?}"
+        );
+    }
+}
+
 /// A model source that resolves omitted or non-canonical model names to its canonical model ID
 /// for inference requests while keeping `ModelLookup::Exact` strict.
 struct ResolvingSource {
