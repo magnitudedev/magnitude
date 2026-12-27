@@ -5,14 +5,23 @@ import { createId } from "@magnitudedev/generate-id"
 // by log position and sessions by activity. Stored IDs are checked for structure only, so the
 // generator can change without invalidating stored events.
 
+// Reject ASCII control characters, path separators, and ':' (Windows drive-relative
+// paths such as `C:foo` and alternate data streams).
 const UNSAFE_PATH_SEGMENT_RE = /[\x00-\x1f\x7f/\\:]/
 
-/** A single filesystem path segment: non-empty, not `.` or `..`, and free of separators, colons, and control characters. */
+/**
+ * Whether `value` is a single, non-empty filesystem path segment with no
+ * directory separators, traversal markers (`.` or `..`), colons, or ASCII control characters.
+ */
+export const isSafePathSegment = (value: unknown): value is string =>
+  typeof value === "string"
+  && value.length > 0
+  && value !== "."
+  && value !== ".."
+  && !UNSAFE_PATH_SEGMENT_RE.test(value)
+
 const SafePathSegment = Schema.NonEmptyString.pipe(
-  Schema.filter(
-    (value) => value !== "." && value !== ".." && !UNSAFE_PATH_SEGMENT_RE.test(value),
-    { message: () => "must be a single safe path segment" },
-  ),
+  Schema.filter(isSafePathSegment, { message: () => "must be a single safe path segment" }),
 )
 
 export const SessionId = SafePathSegment.pipe(Schema.brand("SessionId"))

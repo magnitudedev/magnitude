@@ -1,6 +1,6 @@
 import { Effect, Schema } from "effect"
 import { describe, expect, it } from "vitest"
-import { BlobId, generateBlobId, generateMessageId, generateSessionId, MessageId, SessionId } from "./identifier"
+import { BlobId, generateBlobId, generateMessageId, generateSessionId, isSafePathSegment, MessageId, SessionId } from "./identifier"
 
 const UNSAFE_SEGMENTS = [
   "",
@@ -35,10 +35,12 @@ describe("identifiers", () => {
     expect(Schema.is(MessageId)("")).toBe(false)
     expect(Schema.is(SessionId)("session-1.v2")).toBe(true)
     expect(Schema.is(BlobId)("blob_1.v2")).toBe(true)
+    expect(isSafePathSegment("session-1.v2")).toBe(true)
   })
 
   it("rejects traversal and unsafe path segments for SessionId and BlobId", () => {
     for (const unsafe of UNSAFE_SEGMENTS) {
+      expect(isSafePathSegment(unsafe), `isSafePathSegment(${unsafe})`).toBe(false)
       expect(Schema.is(SessionId)(unsafe), `SessionId(${unsafe})`).toBe(false)
       expect(Schema.is(BlobId)(unsafe), `BlobId(${unsafe})`).toBe(false)
     }
