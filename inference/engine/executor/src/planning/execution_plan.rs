@@ -5768,9 +5768,10 @@ mod tests {
     ///   banks), with the seed beside them. Lookahead off still takes two
     ///   successors: a prompt's chunks chained across the load's places
     ///   alternate two banks (`OwnedChainedAdvance`), the second written by
-    ///   the chain's second chunk. Those 54 state granules pack into 27
-    ///   two-granule CUDA pool blocks (~3.57 GB), which no whole plan holds
-    ///   beside the weights, so the experts stream.
+    ///   the chain's second chunk. The 48 writable banks pack into 24
+    ///   two-granule blocks of the recurrent pool and the histories into five
+    ///   32-granule blocks of the history pool (~3.54 GB), which no whole
+    ///   plan holds beside the weights, so the experts stream.
     /// - The service loads one conversation (`standard_service_limits`),
     ///   lookahead on (`ModelPolicy::default`), here at 4,096, and holds the
     ///   experts whole.
@@ -5849,13 +5850,18 @@ mod tests {
         )
         .unwrap();
         let target_state = state.target_state();
-        assert_eq!(target_state.block.granules(target_state.granule), 2, "two 62.6 MiB state granules pack into 63 × 2 MiB on CUDA");
+        let (granule, block) = (target_state.recurrent_granule.unwrap(), target_state.recurrent_block.unwrap());
+        assert_eq!(block.granules(granule), 2, "two 62.6 MiB recurrent bank granules pack into 63 × 2 MiB on CUDA");
+        assert_eq!(target_state.block.granules(target_state.granule), 32, "32 history granules of 2.2 MiB fill 35 × 2 MiB on CUDA");
+        let pools = |banks: u64, history_blocks: u64| {
+            target_state.recurrent_slab_charge(banks * granule).unwrap()
+                + history_blocks * target_state.block.held
+                + target_state.table_bytes().unwrap()
+                + target_state.absent_bytes()
+        };
         assert_eq!(
             (charge.state_bytes, charge.startup_state_bytes),
-            (
-                target_state.slab_charge(54 * target_state.granule).unwrap() + target_state.table_bytes().unwrap() + target_state.block.absent,
-                target_state.slab_charge(4 * target_state.granule).unwrap() + target_state.table_bytes().unwrap() + target_state.block.absent,
-            ),
+            (pools(48, 5), pools(2, 1)),
             "the KL load's state at the harness's limits"
         );
         // The card at the least grant whose stable room is the cold load's.
@@ -5887,8 +5893,10 @@ mod tests {
         let planned = draft.device().clone();
         match draft.placed::<AssessmentMemoryCharge>(&definition, None, &memory_alone(), &super::MemoryBudget::of_stable(&planned).unwrap()).unwrap() {
             Placed::Whole(placed) => {
-                assert!(placed.draft.load().expert_bank().is_none_or(|bank| bank.whole()), "the served load holds every expert");
-                assert_eq!(placed.draft.policy.limits.chain_capacity.get(), 2, "the served whole load chains enough launches to saturate one 32-row tile per expert (256 experts / 8 selected / 512 rows = 2)");
+                let bank = placed.draft.load().expert_bank();
+                assert!(bank.is_none_or(|bank| bank.whole()), "the served load holds every expert");
+                let launches = bank.map_or(placed.draft.policy.limits.chain_capacity.get(), |bank| bank.pass.get());
+                assert_eq!(launches, 2, "the served whole load merges enough launches to saturate one 32-row tile per expert (256 experts / 8 selected / 512 rows = 2)");
             }
             Placed::Short(_) => panic!("the served load's one conversation holds the experts whole"),
         }
