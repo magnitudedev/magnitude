@@ -509,3 +509,22 @@ fn llama_operand_recipes_bind_legacy_marked_and_refuse_unresolved() {
         "expected unresolved operand recipe error naming the tensor, got: {err}"
     );
 }
+
+#[test]
+fn nanbeige_repeats_the_blocks_and_refuses_the_norm_between_loops() {
+    let llama = minicpm5();
+    let mut nanbeige = llama.clone();
+    for entry in &mut nanbeige.metadata {
+        entry.name = entry.name.replace("llama.", "nanbeige.");
+    }
+    let architecture = Value::Scalar(Scalar::String("nanbeige".into()));
+    set_metadata(&mut nanbeige, "general.architecture", architecture);
+    set_metadata(&mut nanbeige, "nanbeige.num_loops", Value::Scalar(Scalar::Unsigned(2)));
+    let norm = Feature::UnknownMetadata("nanbeige.skip_loop_final_norm".into());
+    assert_eq!(inspect(&nanbeige), Err(Error::Unadmitted(vec![norm])));
+
+    let skip = Value::Scalar(Scalar::Bool(true));
+    set_metadata(&mut nanbeige, "nanbeige.skip_loop_final_norm", skip);
+    let blocks = inspect(&llama).unwrap().decoder.blocks;
+    assert_eq!(inspect(&nanbeige).unwrap().decoder.blocks, [blocks.clone(), blocks].concat());
+}
