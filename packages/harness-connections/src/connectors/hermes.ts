@@ -262,12 +262,14 @@ export const makeHermesConnector = (paths: HarnessConnectionPaths, baseUrl = HER
     const changes: Array<readonly [ReadonlyArray<string>, unknown]> = [[
       ["providers", "magnitude"], hermesProviderConfig(spec.models, baseUrl),
     ]]
-    const restore = Option.map(spec.model, () => ({
-      model: qualifiedModelSelection(
-        valueAt(existing, ["model", "provider"]),
-        valueAt(existing, ["model", "default"]),
-      ),
-    }))
+    const restore = Option.map(spec.model, () => {
+      const provider = valueAt(existing, ["model", "provider"])
+      const model = qualifiedModelSelection(provider, valueAt(existing, ["model", "default"]))
+      return {
+        model,
+        ...(Option.isNone(model) && typeof provider === "string" && provider.length > 0 ? { provider } : {}),
+      }
+    })
     if (Option.isSome(spec.model)) {
       changes.push(
         [["model", "provider"], "custom:magnitude"],
@@ -301,10 +303,13 @@ export const makeHermesConnector = (paths: HarnessConnectionPaths, baseUrl = HER
     if (valueAt(current, ["model", "provider"]) !== "custom:magnitude" || Option.isNone(spec.restore)) {
       return writeIfChanged(paths.hermes, source, withoutProvider)
     }
-    const previous = Option.flatMap(spec.restore.value.model, (selection) =>
+    const { model, provider } = spec.restore.value
+    const previous = Option.flatMap(model, (selection) =>
       Option.fromNullable(splitQualifiedModelSelection(selection)))
     const restored = Option.match(previous, {
-      onNone: () => removeYamlPaths(withoutProvider, [["model", "provider"], ["model", "default"]]),
+      onNone: () => provider === undefined
+        ? removeYamlPaths(withoutProvider, [["model", "provider"], ["model", "default"]])
+        : updateYaml(removeYamlPaths(withoutProvider, [["model", "default"]]), [[["model", "provider"], provider]]),
       onSome: ({ provider, model }) => updateYaml(withoutProvider, [
         [["model", "provider"], provider],
         [["model", "default"], model],

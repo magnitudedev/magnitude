@@ -1414,6 +1414,28 @@ describe("HarnessConnection model-set behavior", () => {
     }).pipe(Effect.provide([BunContext.layer, FetchHttpClient.layer, BunSqliteDriverLayer]))))
   })
 
+  it.each([
+    ["pi", "piSettings", readJson, { theme: "dark", defaultProvider: "openrouter" }, { defaultProvider: "magnitude", defaultModel: model }],
+    ["hermes", "hermes", readYaml, { theme: "dark", model: { provider: "openrouter" } }, { model: { provider: "custom:magnitude", default: hermesLocalModelId(model) } }],
+  ] as const)("restores the provider without a default model on %s disconnect", async (id, configPath, readConfig, original, connected) => {
+    await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "magnitude-provider-only-" })
+      const paths = fixturePaths(root)
+      const file = paths[configPath]
+      yield* writeFixtures({ [file]: stringifyJson(original) })
+      const service = yield* installedService(paths)
+      const harness = HarnessIdSchema.make(id)
+
+      yield* service.connect(harness, { model: Option.some(model) })
+      expect(readConfig(yield* fs.readFileString(file))).toMatchObject(connected)
+      yield* service.sync(harness)
+      yield* service.disconnect(harness)
+
+      expect(readConfig(yield* fs.readFileString(file))).toEqual(original)
+    }).pipe(Effect.provide([BunContext.layer, FetchHttpClient.layer, BunSqliteDriverLayer]))))
+  })
+
   it("persists model selection and restores it on disconnect", async () => {
     await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem

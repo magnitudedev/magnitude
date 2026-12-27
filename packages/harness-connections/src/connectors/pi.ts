@@ -70,11 +70,11 @@ export const makePiConnector = (
     ]]))
     if (Option.isNone(spec.model)) return Option.none()
     const { text: settingsSource, settings } = yield* readPiSettings(paths.piSettings)
+    const provider = Option.getOrUndefined(settings.defaultProvider)
+    const model = qualifiedModelSelection(provider, Option.getOrUndefined(settings.defaultModel))
     const restore = {
-      model: qualifiedModelSelection(
-        Option.getOrUndefined(settings.defaultProvider),
-        Option.getOrUndefined(settings.defaultModel),
-      ),
+      model,
+      ...(Option.isNone(model) && provider ? { provider } : {}),
     }
     yield* writeIfChanged(paths.piSettings, settingsSource, updateJsonc(settingsSource, [
       [["defaultProvider"], "magnitude"],
@@ -85,11 +85,11 @@ export const makePiConnector = (
   disconnect: (spec) => Effect.gen(function* () {
     const { text: settingsSource, settings } = yield* readPiSettings(paths.piSettings)
     if (Option.contains(settings.defaultProvider, "magnitude") && Option.isSome(spec.restore)) {
-      const previous = Option.flatMap(spec.restore.value.model, (selection) =>
-        Option.fromNullable(splitQualifiedModelSelection(selection)))
+      const { model, provider } = spec.restore.value
+      const previous = Option.match(model, { onNone: () => undefined, onSome: splitQualifiedModelSelection })
       yield* writeIfChanged(paths.piSettings, settingsSource, updateJsonc(settingsSource, [
-        [["defaultProvider"], Option.match(previous, { onNone: () => undefined, onSome: ({ provider }) => provider })],
-        [["defaultModel"], Option.match(previous, { onNone: () => undefined, onSome: ({ model }) => model })],
+        [["defaultProvider"], previous?.provider ?? provider],
+        [["defaultModel"], previous?.model],
       ]))
     }
     const source = yield* readOr(paths.piModels, "{}\n")
