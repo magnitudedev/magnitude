@@ -1334,11 +1334,16 @@ fn shipped(
         // `demote_limited_use_narrow_constants` immediately lowers any such
         // illegal narrow constant back into a legal 32-bit `OpConstant` plus
         // entry-block width conversion before the next validated pass.
+        // `PrivateToLocal` is deliberately omitted from the shipped pipeline
+        // (unlike the unshipped `promoted()` analysis pass): demoting file-scope
+        // `Private` register-file arrays (e.g. `gemm.glsl`'s `projection_gemm_*`
+        // arrays) into `Function` locals in `main` leaves dynamic `Function`-
+        // array `OpAccessChain`s when loops are not unrolled, while `#724`'s
+        // dead-branch folding only needs `Function`-scope struct/scalar locals.
         shipped = promote_function_struct_access_chains(&shipped).map_err(malformed)?;
         shipped = optimized(
             &shipped,
             &[
-                spirv_tools::opt::Passes::PrivateToLocal,
                 spirv_tools::opt::Passes::SSARewrite,
                 spirv_tools::opt::Passes::InsertExtractElim,
             ],
@@ -5830,6 +5835,123 @@ void main() {
             "InlineAndOptimize ({} words) should remain smaller than InlineOnly ({} words)",
             mesa.len(),
             adreno.len()
+        );
+    }
+
+    /// `InlineCalls::InlineAndOptimize` must NOT run `PrivateToLocal` on the
+    /// shipped module: file-scope `Private` register-file arrays with dynamic
+    /// indexing (such as `gemm.glsl`'s `projection_gemm_*` arrays) must remain
+    /// `Private` rather than becoming `Function`-scope arrays with dynamic
+    /// `OpAccessChain`s, while `#724`'s constant struct-field dead-branch
+    /// folding still eliminates unreachable branches.
+    #[test]
+    fn inline_and_optimize_keeps_private_arrays_private_while_folding_dead_branches() {
+        const OP_TYPE_ARRAY: u32 = 28;
+        const OP_TYPE_POINTER: u32 = 32;
+        const OP_CONSTANT: u32 = 43;
+        const OP_FUNCTION_CALL: u32 = 57;
+        const OP_VARIABLE: u32 = 59;
+        const STORAGE_PRIVATE: u32 = 6;
+        const STORAGE_FUNCTION: u32 = 7;
+        const DEAD_SENTINEL: u32 = 0x5A5A_7788;
+
+        let glsl = "\
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+layout(local_size_x = 32) in;
+layout(push_constant, scalar) uniform push_t { uint64_t src; uint64_t dst; uint n; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer ro_u32_t { uint v; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer wo_u32_t { uint v; };
+uint priv_reg[8];
+struct cfg_t { uint mode; uint64_t dst; };
+void run_tile(cfg_t c, uint tid, uint count) {
+    for (uint i = 0u; i < count; ++i) {
+        priv_reg[i & 7u] = ro_u32_t(src + uint64_t(tid * 8u + i) * 4ul).v;
+    }
+    uint acc = priv_reg[(tid + count) & 7u];
+    if (c.mode == 1u) {
+        acc ^= 0x5A5A7788u;
+    }
+    wo_u32_t(c.dst + uint64_t(tid) * 4ul).v = acc;
+}
+void main() {
+    const cfg_t c = cfg_t(0u, dst);
+    run_tile(c, gl_LocalInvocationIndex, n);
+}
+";
+        let env = seal::Environment {
+            maximal_reconvergence: true,
+            inline_calls: seal::InlineCalls::InlineAndOptimize,
+            ..ENVIRONMENT
+        };
+        let module = compile(glsl, "main", env).expect("InlineAndOptimize shader forms");
+        validate(&module).expect("formed module passes spirv-val");
+
+        let insns = seal::instructions(&module).unwrap();
+        assert_eq!(
+            insns.iter().filter(|i| i.opcode == OP_FUNCTION_CALL).count(),
+            0,
+            "all helper calls must be inlined"
+        );
+        let has_dead_sentinel = insns
+            .iter()
+            .any(|i| i.opcode == OP_CONSTANT && i.words == 4 && module[i.start + 3] == DEAD_SENTINEL);
+        assert!(
+            !has_dead_sentinel,
+            "dead struct-constant branch sentinel 0x{DEAD_SENTINEL:08x} must still be folded"
+        );
+
+        let mut array_types = std::collections::HashSet::new();
+        let mut private_array_ptrs = std::collections::HashSet::new();
+        let mut function_array_ptrs = std::collections::HashSet::new();
+        for insn in &insns {
+            match insn.opcode {
+                OP_TYPE_ARRAY if insn.words >= 4 => {
+                    array_types.insert(module[insn.start + 1]);
+                }
+                OP_TYPE_POINTER if insn.words >= 4 => {
+                    let result_id = module[insn.start + 1];
+                    let storage = module[insn.start + 2];
+                    let pointee = module[insn.start + 3];
+                    if array_types.contains(&pointee) {
+                        if storage == STORAGE_PRIVATE {
+                            private_array_ptrs.insert(result_id);
+                        } else if storage == STORAGE_FUNCTION {
+                            function_array_ptrs.insert(result_id);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let private_array_vars = insns
+            .iter()
+            .filter(|i| {
+                i.opcode == OP_VARIABLE
+                    && i.words >= 4
+                    && module[i.start + 3] == STORAGE_PRIVATE
+                    && private_array_ptrs.contains(&module[i.start + 1])
+            })
+            .count();
+        let function_array_vars = insns
+            .iter()
+            .filter(|i| {
+                i.opcode == OP_VARIABLE
+                    && i.words >= 4
+                    && module[i.start + 3] == STORAGE_FUNCTION
+                    && function_array_ptrs.contains(&module[i.start + 1])
+            })
+            .count();
+        assert_eq!(
+            private_array_vars, 1,
+            "file-scope Private array must stay in Private storage class"
+        );
+        assert_eq!(
+            function_array_vars, 0,
+            "file-scope Private array must not be demoted to Function storage class"
         );
     }
 }

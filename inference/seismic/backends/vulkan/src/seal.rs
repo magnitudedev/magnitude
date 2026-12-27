@@ -57,8 +57,8 @@ pub enum InlineCalls {
     /// `gemv` probe with `VK_ERROR_UNKNOWN`.
     InlineOnly,
     /// Inline helper calls and run the post-inline SPIR-V bloat reduction
-    /// pipeline (`promote_function_struct_access_chains`, `PrivateToLocal`,
-    /// `SSARewrite`, `InsertExtractElim`, `demote_limited_use_narrow_constants`,
+    /// pipeline (`promote_function_struct_access_chains`, `SSARewrite`,
+    /// `InsertExtractElim`, `demote_limited_use_narrow_constants`,
     /// `fold_constant_int_bool_branches`, `DeadBranchElim`, `CFGCleanup`,
     /// `BlockMerge`, `eliminate_dead_function_locals`, dead variable/constant
     /// cleanup, and `CompactIds`).
