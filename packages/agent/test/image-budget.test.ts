@@ -431,4 +431,112 @@ describe("non-viewable and oversized image attachments", () => {
       await rm(root, { recursive: true, force: true })
     }
   })
+
+  it("filters ineligible images before MAX_IMAGES count budgeting so 16 valid plus 1 oversized keeps all 16 valid images", () => {
+    const sixteenValid = Array.from({ length: 16 }, (_, i) => imageFile(`valid-${i}`, 128, 128, 50_000))
+    const oversized = imageFile("oversized-17th", 128, 128, MAX_IMAGE_FILE_UPLOAD_BYTES + 1)
+
+    const dropped = droppedImageIds([...sixteenValid, oversized])
+    expect(dropped.has(oversized.id)).toBe(true)
+    for (const img of sixteenValid) {
+      expect(dropped.has(img.id), img.id).toBe(false)
+    }
+    expect(dropped.size).toBe(1)
+  })
+
+  it("rejects direct RPC raw_file attachments with supported image MIME labels but corrupt or non-viewable bytes before forwarding", async () => {
+    const root = await mkdtemp(join(tmpdir(), "magnitude-img-corrupt-rpc-"))
+    try {
+      const validPngs = await Effect.runPromise(
+        Effect.forEach(
+          Array.from({ length: 16 }, (_, i) => i),
+          (i) => writeBlobAtomically(root, {
+            bytes: syntheticPng(128, 128),
+            mediaType: "image/png",
+            name: `valid-${i}.png`,
+            width: 128,
+            height: 128,
+          }),
+        ).pipe(Effect.provide(BunContext.layer)),
+      )
+
+      // Direct RPC raw_file uploads claiming image/png with corrupt text bytes and GIF bytes
+      const materialized = await Effect.runPromise(
+        materializeMessage({
+          sessionDirectory: root,
+          homeDirectory: root,
+          text: "Check mislabeled RPC uploads",
+          mentions: [],
+          uploads: [
+            {
+              type: "raw_file",
+              filename: "corrupt.png",
+              mediaType: "image/png",
+              data: Buffer.from("not-a-valid-png-header").toString("base64"),
+            },
+            {
+              type: "raw_file",
+              filename: "disguised.png",
+              mediaType: "image/png",
+              data: Buffer.from(syntheticGif(320, 240)).toString("base64"),
+            },
+          ],
+        }).pipe(Effect.provide(BunContext.layer)),
+      )
+
+      // Also simulate a legacy/pre-existing StoredFile with populated dimensions but corrupt bytes on disk
+      const preExistingCorrupt = await Effect.runPromise(
+        writeBlobAtomically(root, {
+          bytes: new TextEncoder().encode("corrupt-bytes-with-stale-dims"),
+          mediaType: "image/jpeg",
+          name: "stale.jpg",
+          width: 100,
+          height: 100,
+        }).pipe(Effect.provide(BunContext.layer)),
+      )
+
+      const entries: Array<WindowEntry> = [
+        ...validPngs.slice(0, 15).map((file, i): WindowEntry => ({
+          _tag: "user",
+          messageId: MessageId.make(`v-${i}`),
+          parts: [{ _tag: "file", file }],
+        })),
+        { _tag: "user", messageId: MessageId.make("m-rpc"), parts: materialized.parts },
+        { _tag: "user", messageId: MessageId.make("m-stale"), parts: [{ _tag: "file", file: preExistingCorrupt }] },
+      ]
+
+      const req = await Effect.runPromise(
+        buildRequest({
+          host: { workingDirectory: root, os: "macOS", shell: "zsh", date: "2026-12-27" },
+          toolsJson: "[]",
+          model: ServingModelId.make("m"),
+          capabilities: { vision: true, tools: true, reasoning: false, contextLength: Option.some(131072) },
+          params: emptyParams,
+          window: baseWindow(entries),
+          sessionDirectory: root,
+          extra: [],
+          tools: true,
+        }).pipe(Effect.provide(BunContext.layer)),
+      )
+
+      const parts = req.messages.flatMap((msg) => (Array.isArray(msg.content) ? msg.content : []))
+      const imageUrls = parts.filter((part) => part.type === "image_url")
+      const texts = req.messages.map((msg) =>
+        typeof msg.content === "string"
+          ? msg.content
+          : Array.isArray(msg.content)
+          ? msg.content.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n")
+          : "",
+      ).join("\n")
+
+      // All 15 valid PNGs survive (neither corrupt nor disguised GIF evicted any valid image),
+      // and none of the corrupt/mislabeled files are forwarded as image_url.
+      expect(imageUrls).toHaveLength(15)
+      expect(imageUrls.every((part) => part.image_url.url.startsWith("data:image/png;base64,"))).toBe(true)
+      expect(texts).toContain("[Image left out because the file is not a valid viewable image (PNG, JPEG, or WebP).]")
+      expect(texts).not.toContain("Older image left out to save space")
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
 })

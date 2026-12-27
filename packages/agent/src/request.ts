@@ -19,10 +19,10 @@ import {
   estimatedPreparedImageBytes,
   exceedsDecodedImageCapacity,
   exceedsImageDimensions,
-  imageDimensions,
   isViewableImageMediaType,
   MAX_REQUEST_PREPARED_IMAGE_BYTES,
   UNKNOWN_IMAGE_PREPARED_BYTES,
+  viewableImageInfo,
 } from "./images"
 import {
   environmentMessage,
@@ -87,23 +87,31 @@ const undecodableImage = (image: StoredFile): boolean =>
       || exceedsDecodedImageCapacity(image.width.value, image.height.value)))
 
 /**
- * Selects the oldest images to omit by count (`MAX_IMAGES`), total raw byte budget (`MAX_REQUEST_IMAGE_BYTES`),
- * and total prepared pixel tensor budget (`MAX_REQUEST_PREPARED_IMAGE_BYTES`), while dropping any image that
- * alone exceeds engine per-image size, dimension, aspect-ratio, or decoded-pixel limits so a chat can never
- * wedge on an unviewable attachment. Always preserves at least the newest decodable image when it fits.
+ * Selects images to omit: filters out ineligible images first (exceeding per-image limits or failing
+ * header validation), then applies count (`MAX_IMAGES`), raw byte (`MAX_REQUEST_IMAGE_BYTES`), and
+ * prepared pixel tensor (`MAX_REQUEST_PREPARED_IMAGE_BYTES`) budgets only to the remaining eligible
+ * images so invalid attachments never evict valid ones. Always preserves at least the newest eligible
+ * image when it fits per-image limits.
  */
-export const droppedImageIds = (images: ReadonlyArray<StoredFile>): ReadonlySet<StoredFile["id"]> => {
-  let dropCount = droppedImages(images.length)
+export const droppedImageIds = (
+  images: ReadonlyArray<StoredFile>,
+  ineligibleIds?: ReadonlySet<StoredFile["id"]>,
+): ReadonlySet<StoredFile["id"]> => {
   const dropped = new Set<StoredFile["id"]>()
+  const eligible: Array<StoredFile> = []
+  for (const image of images) {
+    if (undecodableImage(image) || ineligibleIds?.has(image.id)) {
+      dropped.add(image.id)
+    } else {
+      eligible.push(image)
+    }
+  }
+  let dropCount = droppedImages(eligible.length)
   let totalBytes = 0
   let totalPreparedBytes = 0
   let keptCount = 0
-  for (let i = images.length - 1; i >= dropCount; i -= 1) {
-    const next = images[i]!
-    if (undecodableImage(next)) {
-      dropped.add(next.id)
-      continue
-    }
+  for (let i = eligible.length - 1; i >= dropCount; i -= 1) {
+    const next = eligible[i]!
     const preparedBytes = preparedBytesOf(next)
     const exceedsRaw = totalBytes + next.bytes > MAX_REQUEST_IMAGE_BYTES
     const exceedsPrepared = totalPreparedBytes + preparedBytes > MAX_REQUEST_PREPARED_IMAGE_BYTES
@@ -116,7 +124,7 @@ export const droppedImageIds = (images: ReadonlyArray<StoredFile>): ReadonlySet<
     keptCount += 1
   }
   for (let i = 0; i < dropCount; i += 1) {
-    dropped.add(images[i]!.id)
+    dropped.add(eligible[i]!.id)
   }
   return dropped
 }
@@ -278,6 +286,7 @@ export const buildRequest = (input: RequestInput): Effect.Effect<Native.ChatComp
   })
   const images = [...summaryImages, ...entries.flatMap(imagesOfEntry)]
   const prefetchedBlobs = new Map<StoredFile["id"], Uint8Array>()
+  const invalidImageIds = new Set<StoredFile["id"]>()
   const resolvedImages: ReadonlyArray<StoredFile> = input.capabilities.vision
     ? yield* Effect.forEach(images, (file) => {
         if (Option.isSome(file.width) && Option.isSome(file.height)) {
@@ -288,11 +297,17 @@ export const buildRequest = (input: RequestInput): Effect.Effect<Native.ChatComp
           Effect.option,
           Effect.map((maybeBytes) => {
             if (Option.isNone(maybeBytes)) return file
-            prefetchedBlobs.set(file.id, maybeBytes.value)
-            return Option.match(imageDimensions(maybeBytes.value), {
-              onNone: () => file,
-              onSome: ({ width, height }) => ({
+            const data = maybeBytes.value
+            prefetchedBlobs.set(file.id, data)
+            return Option.match(viewableImageInfo(data), {
+              onNone: () => {
+                invalidImageIds.add(file.id)
+                return { ...file, bytes: data.byteLength }
+              },
+              onSome: ({ mediaType, width, height }) => ({
                 ...file,
+                mediaType,
+                bytes: data.byteLength,
                 width: Option.some(width),
                 height: Option.some(height),
               }),
@@ -302,7 +317,7 @@ export const buildRequest = (input: RequestInput): Effect.Effect<Native.ChatComp
       })
     : images
   const resolvedById = new Map(resolvedImages.map((file) => [file.id, file]))
-  const dropped = droppedImageIds(resolvedImages)
+  const dropped = droppedImageIds(resolvedImages, invalidImageIds)
 
   const renderFile = (file: StoredFile): Effect.Effect<ReadonlyArray<Part>> => Effect.gen(function* () {
     const absPath = blobFilePath(path, input.sessionDirectory, file.id)
@@ -318,7 +333,9 @@ export const buildRequest = (input: RequestInput): Effect.Effect<Native.ChatComp
         return [{ type: "text", text: `${anchor}\n[This model cannot view images.]` }]
       }
       if (dropped.has(file.id)) {
-        const reason = undecodableImage(resolved)
+        const reason = invalidImageIds.has(file.id)
+          ? "[Image left out because the file is not a valid viewable image (PNG, JPEG, or WebP).]"
+          : undecodableImage(resolved)
           ? "[Image left out because it exceeds the model's image limits.]"
           : "[Older image left out to save space; read the file to see it again.]"
         return [{ type: "text", text: `${anchor}\n${reason}` }]
@@ -329,13 +346,25 @@ export const buildRequest = (input: RequestInput): Effect.Effect<Native.ChatComp
         : yield* fs.readFile(absPath).pipe(Effect.option)
       return Option.match(bytes, {
         onNone: (): ReadonlyArray<Part> => [{ type: "text", text: `${anchor}\n[The image file is missing.]` }],
-        onSome: (data): ReadonlyArray<Part> =>
-          data.byteLength === 0 || data.byteLength > MAX_IMAGE_FILE_UPLOAD_BYTES
-            ? [{ type: "text", text: `${anchor}\n[Image left out because it exceeds the model's image limits.]` }]
-            : [
-                { type: "text", text: anchor },
-                { type: "image_url", image_url: { url: `data:${file.mediaType};base64,${Buffer.from(data).toString("base64")}` } },
-              ],
+        onSome: (data): ReadonlyArray<Part> => {
+          if (data.byteLength === 0 || data.byteLength > MAX_IMAGE_FILE_UPLOAD_BYTES) {
+            return [{ type: "text", text: `${anchor}\n[Image left out because it exceeds the model's image limits.]` }]
+          }
+          const header = viewableImageInfo(data)
+          if (Option.isNone(header)) {
+            return [{ type: "text", text: `${anchor}\n[Image left out because the file is not a valid viewable image (PNG, JPEG, or WebP).]` }]
+          }
+          if (
+            exceedsImageDimensions(header.value.width, header.value.height)
+            || exceedsDecodedImageCapacity(header.value.width, header.value.height)
+          ) {
+            return [{ type: "text", text: `${anchor}\n[Image left out because it exceeds the model's image limits.]` }]
+          }
+          return [
+            { type: "text", text: anchor },
+            { type: "image_url", image_url: { url: `data:${header.value.mediaType};base64,${Buffer.from(data).toString("base64")}` } },
+          ]
+        },
       })
     }
 

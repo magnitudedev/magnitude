@@ -2,11 +2,16 @@ import { Effect, Option } from "effect"
 import {
   imageMediaTypeFromFilename,
   type ImageMediaType,
+  isViewableImageMediaType,
   MAX_IMAGE_FILE_UPLOAD_BYTES,
+  VIEWABLE_IMAGE_MEDIA_TYPES,
+  type ViewableImageMediaType,
 } from "@magnitudedev/acn-protocol/schemas/attachments"
 import type { StoredFile } from "@magnitudedev/acn-protocol/schemas/agent-event"
 import { writeBlobAtomically } from "./blobs"
 import { failure } from "./tools/tool"
+
+export { isViewableImageMediaType, VIEWABLE_IMAGE_MEDIA_TYPES, type ViewableImageMediaType }
 
 /** Matches `inference/engine/artifacts/src/media.rs` (`MAX_PREPARED_BYTES = 512 << 20`). */
 export const MAX_PREPARED_IMAGE_BYTES = 512 * 1024 * 1024
@@ -30,17 +35,6 @@ const PREPARED_IMAGE_CELL_ALIGN = 48
 const PREPARED_IMAGE_BYTES_PER_PIXEL = 3 * 2 * 4
 /** Worst-case decoded pixel buffer per pixel in `preprocessing.rs` (RGBA f32). */
 const MAX_DECODED_IMAGE_BYTES_PER_PIXEL = 16
-
-/** Image media types `magnitude-inference` decodes natively (`image` crate features). */
-export const VIEWABLE_IMAGE_MEDIA_TYPES: ReadonlySet<string> = new Set([
-  "image/png",
-  "image/jpeg",
-  "image/webp",
-])
-
-/** Whether `mediaType` is an image format `magnitude-inference` can decode as vision input. */
-export const isViewableImageMediaType = (mediaType: string): boolean =>
-  VIEWABLE_IMAGE_MEDIA_TYPES.has(mediaType)
 
 /** Matches `inference/engine/artifacts/src/preprocessing.rs` (`MAX_IMAGE_DIMENSION`, `ASPECT_LIMIT`). */
 const MAX_IMAGE_DIMENSION = 32_768
@@ -154,6 +148,12 @@ export const imageDimensions = (bytes: Uint8Array): Option.Option<{ readonly wid
 export const imageInfo = (bytes: Uint8Array): Option.Option<{ readonly mediaType: ImageMediaType; readonly width: number; readonly height: number }> =>
   Option.filter(parseImageHeader(bytes), (header): header is { readonly mediaType: ImageMediaType; readonly width: number; readonly height: number } =>
     header.mediaType !== "image/bmp",
+  )
+
+/** An image's sniffed header only when `magnitude-inference` can decode it (PNG, JPEG, or WebP). */
+export const viewableImageInfo = (bytes: Uint8Array): Option.Option<{ readonly mediaType: ViewableImageMediaType; readonly width: number; readonly height: number }> =>
+  Option.filter(imageInfo(bytes), (header): header is { readonly mediaType: ViewableImageMediaType; readonly width: number; readonly height: number } =>
+    isViewableImageMediaType(header.mediaType),
   )
 
 /** Validates and atomically saves image bytes into `sessions/<sessionId>/blobs/<id>`. */
