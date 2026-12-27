@@ -2,8 +2,8 @@ import { BunFileSystem, BunPath } from "@effect/platform-bun"
 import { Effect, Either, Layer, Option, Schema } from "effect"
 import { MagnitudeConfigSchema } from "../types/config"
 import { afterEach, beforeEach, describe, expect, it } from "vitest"
-import { mkdtemp, rm } from "node:fs/promises"
-import { join } from "node:path"
+import { mkdtemp, readdir, readlink, rm, symlink } from "node:fs/promises"
+import { dirname, join } from "node:path"
 import { tmpdir } from "node:os"
 import { makeGlobalStoragePaths } from "../paths"
 import { GlobalStorage } from "../services"
@@ -44,6 +44,22 @@ describe("authored configuration boundary", () => {
 
     expect(loaded.contextLimits).toEqual({ softCapRatio: 0.8, softCapMaxTokens: null })
     expect(loaded.appearance).toEqual(Option.some("dark"))
+  })
+
+  it("saves through a linked config file and keeps the link", async () => {
+    const paths = makeGlobalStoragePaths(root)
+    const dotfile = join(root, "dotfiles", "magnitude.json")
+    await Bun.write(dotfile, JSON.stringify({ appearance: "dark" }))
+    await symlink(dotfile, paths.configFile)
+
+    await Effect.runPromise(Effect.gen(function* () {
+      const config = yield* makeConfigStorage()
+      yield* config.setContextLimitPolicy({ softCapRatio: 0.8, softCapMaxTokens: null })
+    }).pipe(Effect.provide(dependencies())))
+
+    expect(await readlink(paths.configFile)).toBe(dotfile)
+    expect(await Bun.file(dotfile).json()).toMatchObject({ appearance: "dark", contextLimits: { softCapRatio: 0.8 } })
+    expect(await readdir(dirname(dotfile))).toEqual(["magnitude.json"])
   })
 
   it("preserves unrelated unknown authored fields during a current-field update", async () => {
