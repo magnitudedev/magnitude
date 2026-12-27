@@ -1175,6 +1175,26 @@ describe("HarnessConnection model-set behavior", () => {
     }).pipe(Effect.provide([BunContext.layer, FetchHttpClient.layer, BunSqliteDriverLayer]))))
   })
 
+  it("leaves the user's numbers in YAML configuration as written", async () => {
+    await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "magnitude-yaml-numbers-" })
+      const paths = fixturePaths(root)
+      const initial = initialFiles(paths)
+      const files = [paths.hermes, paths.ompModels, paths.ompSettings]
+      const numbers = "discord:\n  free_response_channels:\n    - 1412345678901234567\n  channel_prompts:\n    1412345678901234567: Be brief\n"
+        + "umask: 0027\ntimeout: 1e3\nratio: 0.10\n"
+      yield* writeFixtures({ ...initial, ...Object.fromEntries(files.map((file) => [file, `${initial[file]}${numbers}`])) })
+      const service = yield* installedService(paths)
+      const harnesses = [HarnessIdSchema.make("hermes"), HarnessIdSchema.make("oh-my-pi")]
+
+      for (const harness of harnesses) yield* service.connect(harness, { model: Option.some(model) })
+      for (const file of files) expect(yield* fs.readFileString(file), file).toContain(numbers)
+      for (const harness of harnesses) yield* service.disconnect(harness)
+      for (const file of files) expect(yield* fs.readFileString(file), file).toContain(numbers)
+    }).pipe(Effect.provide([BunContext.layer, FetchHttpClient.layer, BunSqliteDriverLayer]))))
+  })
+
   it("registers startup only when explicitly requested", async () => {
     let startupCalls = 0
     await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
