@@ -392,7 +392,7 @@ describe("file tools", () => {
 
     // Within budget: full 3,000-char line reaches caller intact, no cut marker, no truncation, no spill.
     const readRaw = await ok(readTool, { path: "long.txt" }, root)
-    const withinBudget = await Effect.runPromise(
+    const { content: withinBudget } = await Effect.runPromise(
       boundToolOutput(readRaw.content, { sessionDirectory: root, limitBytes: 10 * 1024, keep: "head" }).pipe(Effect.provide(BunContext.layer)),
     )
     expect(withinBudget).toHaveLength(1)
@@ -401,7 +401,7 @@ describe("file tools", () => {
     expect(withinBudget[0]!._tag === "text" && Option.isNone(withinBudget[0]!.saved)).toBe(true)
 
     // Over budget: shared capper marks preview truncated, omits baked cut prose, and saves exact full selected text to blobs/.
-    const overBudget = await Effect.runPromise(
+    const { content: overBudget } = await Effect.runPromise(
       boundToolOutput(readRaw.content, { sessionDirectory: root, limitBytes: 1_024, keep: "head" }).pipe(Effect.provide(BunContext.layer)),
     )
     expect(overBudget).toHaveLength(1)
@@ -421,7 +421,7 @@ describe("file tools", () => {
     await writeFile(join(root, "log.txt"), `${grepLine}\n`)
     const grepRaw = await ok(grepTool, { pattern: "needle", path: root }, root)
     expect(bodyText(grepRaw)).toContain(grepLine)
-    const grepBounded = await Effect.runPromise(
+    const { content: grepBounded } = await Effect.runPromise(
       boundToolOutput(grepRaw.content, { sessionDirectory: root, limitBytes: 256, keep: "head" }).pipe(Effect.provide(BunContext.layer)),
     )
     const grepBlock = grepBounded[0]!
@@ -458,6 +458,7 @@ describe("output cuts and centralized capper", () => {
     expect(head.partial).toBe(true)
     expect(head.text).not.toContain("[line cut]")
     expect(new TextEncoder().encode(head.text).length).toBeLessThanOrEqual(8 * 1024)
+    expect(cutText("start\nend", 5, "head")).toMatchObject({ text: "start", partial: false })
   })
 
   it("spills oversized text blocks to blobs/, leaves file blocks untouched, and preserves zero-budget text blocks in position", async () => {
@@ -477,7 +478,7 @@ describe("output cuts and centralized capper", () => {
     }
     const big1 = Array.from({ length: 100 }, (_, i) => `block1 line ${i} ${"a".repeat(60)}`).join("\n")
     const big2 = "second text block that gets zero remaining budget"
-    const bounded = await Effect.runPromise(
+    const { content: bounded } = await Effect.runPromise(
       boundToolOutput(
         [
           { _tag: "text", text: big1, saved: Option.none(), truncated: Option.none() },
@@ -504,7 +505,7 @@ describe("output cuts and centralized capper", () => {
     expect(bounded[2]?._tag).toBe("text")
 
     // Exact zero-budget test: first block consumes the entire budget
-    const exactZero = await Effect.runPromise(
+    const { content: exactZero } = await Effect.runPromise(
       boundToolOutput(
         [
           { _tag: "text", text: "a".repeat(100), saved: Option.none(), truncated: Option.none() },

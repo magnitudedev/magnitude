@@ -20,6 +20,7 @@ import {
   type StepId,
   type TurnId,
 } from "@magnitudedev/acn-protocol/schemas/identifier"
+import type { ToolDetails } from "@magnitudedev/acn-protocol/schemas/tool-display"
 import { DEFAULT_MAX_TOOL_CALLS_PER_TURN } from "@magnitudedev/acn-protocol/schemas/transcript"
 import { type SessionStoreError } from "@magnitudedev/storage"
 import { observedCapabilities, type AgentModelCapabilities } from "./capabilities"
@@ -304,6 +305,16 @@ const silent: CallHooks<never> = {
   interrupted: () => Effect.void,
 }
 
+/**
+ * A read's range as the lines its bounded result still holds. A line shown only in part is read again from its start,
+ * unless it is the only one: reading again from a line too long for a result would never get past it.
+ */
+const boundRange = (details: ToolDetails, wholeLines: number): ToolDetails =>
+  details._tag !== "file_read" ? details : {
+    ...details,
+    endLine: Option.zipWith(details.startLine, details.endLine, (start, end) => Math.min(end, start + Math.max(1, wholeLines) - 1)),
+  }
+
 /** Applies the centralized `boundToolOutput` capper across every tool outcome variant. */
 const boundOutcome = (
   outcome: ToolCallOutcome,
@@ -315,7 +326,11 @@ const boundOutcome = (
     case "completed":
       return Effect.map(
         boundToolOutput(outcome.content, { sessionDirectory, limitBytes, keep }),
-        (content): ToolCallOutcome => ({ ...outcome, content }),
+        ({ content, wholeLines }): ToolCallOutcome => ({
+          ...outcome,
+          content,
+          details: Option.map(outcome.details, (details) => boundRange(details, wholeLines)),
+        }),
       )
     case "failed":
       return Option.match(outcome.content, {
@@ -323,7 +338,7 @@ const boundOutcome = (
         onSome: (blocks) =>
           Effect.map(
             boundToolOutput(blocks, { sessionDirectory, limitBytes, keep }),
-            (content): ToolCallOutcome => ({ ...outcome, content: Option.some(content) }),
+            ({ content }): ToolCallOutcome => ({ ...outcome, content: Option.some(content) }),
           ),
       })
     case "interrupted":
@@ -332,7 +347,7 @@ const boundOutcome = (
         onSome: (blocks) =>
           Effect.map(
             boundToolOutput(blocks, { sessionDirectory, limitBytes, keep }),
-            (content): ToolCallOutcome => ({ ...outcome, content: Option.some(content) }),
+            ({ content }): ToolCallOutcome => ({ ...outcome, content: Option.some(content) }),
           ),
       })
   }
