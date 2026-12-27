@@ -2,7 +2,7 @@ import { renderToStaticMarkup } from "react-dom/server"
 import { Option } from "effect"
 import { describe, expect, it } from "vitest"
 import { LocalModelMutationFailed, type LocalModel } from "@magnitudedev/sdk"
-import type { LocalModelCommandStatus } from "@magnitudedev/client-common"
+import { localModelCommandStatus, type LocalModelCommandStatus } from "@magnitudedev/client-common"
 import { makeSetupModel, streamedReadyResidency } from "@magnitudedev/client-common/fixtures/model"
 import { modelLabs } from "../model-logo"
 import { ownedModel } from "./data"
@@ -55,6 +55,81 @@ describe("the user's models", () => {
     expect(html).toContain("4-bit")
     expect(html).toContain(">Show</button>")
     expect(html).toContain(`aria-label="Delete ${model.name}"`)
+  })
+
+  it.each([
+    ["visible", "remove", "Couldn’t remove the model"],
+    ["visible", "hide", "Couldn’t hide this model"],
+    ["hidden", "remove", "Couldn’t remove the model"],
+    ["hidden", "unhide", "Couldn’t show this model again"],
+  ] as const)("shows the failure on the %s row when %s is rejected", (section, operation, message) => {
+    const rejection = operation === "remove" ? Option.some(new LocalModelMutationFailed({
+      code: "local_model_remove_failed", message: "PRIVATE", retryable: true,
+    })) : Option.none()
+    const failed = ownedModel(baseModel, "Device", {
+      pending: false, pendingOperations: [], failures: [{ operation, rejection }],
+    }, section)
+    const html = renderToStaticMarkup(section === "hidden"
+      ? <OwnedModels list={null} empty={EMPTY} hidden={[failed]} unrunnable={[]} onUnhide={() => {}} onDeleteHidden={() => {}} hiddenDefaultOpen />
+      : <YourModels models={[failed]} action={() => null} onExploreQuants={() => {}} onRemove={() => {}} onDrafter={() => {}} />)
+    expect(html).toContain(failed.name)
+    expect(html).toContain('role="alert"')
+    expect(html).toContain(message)
+    expect(html).not.toContain("PRIVATE")
+  })
+
+  it.each([
+    ["visible", "hide", "Couldn’t hide this model"],
+    ["hidden", "unhide", "Couldn’t show this model again"],
+  ] as const)("keeps both errors when a %s model's visibility change fails after delete", (section, operation, message) => {
+    const modelId = baseModel.modelId
+    const removal = {
+      modelId, operation: "remove" as const, pending: false,
+      failure: Option.some({ operation: "remove" as const, rejection: Option.none() }),
+    }
+    const failed = { modelId, operation, pending: false, failure: Option.some({ operation, rejection: Option.none() }) }
+    const retry = { modelId, operation, pending: true, failure: Option.none() }
+    const render = (history: readonly (typeof failed | typeof retry)[], rowSection: "visible" | "hidden" = section) => {
+      const status = localModelCommandStatus(modelId, [[removal], history], Option.some(baseModel))
+      const row = ownedModel(baseModel, "Device", status, rowSection)
+      return renderToStaticMarkup(rowSection === "hidden"
+        ? <OwnedModels list={null} empty={EMPTY} hidden={[row]} unrunnable={[]} onUnhide={() => {}} onDeleteHidden={() => {}} hiddenDefaultOpen />
+        : <YourModels models={[row]} action={() => null} onExploreQuants={() => {}} onRemove={() => {}} onDrafter={() => {}} />)
+    }
+    const removeMessage = "Couldn’t remove the model"
+    const beforeVisibilityChange = render([])
+    expect(beforeVisibilityChange).toContain(removeMessage)
+    expect(beforeVisibilityChange).not.toContain(message)
+
+    const both = render([failed])
+    expect(both).toContain(removeMessage)
+    expect(both).toContain(message)
+
+    const pending = render([failed, retry])
+    expect(pending).toContain(removeMessage)
+    expect(pending).not.toContain(message)
+
+    const settled = render([failed, retry, { ...retry, pending: false }], section === "hidden" ? "visible" : "hidden")
+    expect(settled).toContain(removeMessage)
+    expect(settled).not.toContain(message)
+  })
+
+  it("reads a removal failure from the catalog and clears the notice while retrying", () => {
+    const installed = baseModel.acquisitionState
+    if (installed._tag !== "Installed") throw new Error("Expected an installed model")
+    const failed: LocalModel = { ...baseModel, acquisitionState: {
+      ...installed, _tag: "RemoveFailed", failure: {
+        code: "model_removal_retained_shared", message: "PRIVATE", retryable: false,
+      },
+    } }
+    expect(ownedModel(failed, "Device").managementNotices.map(notice => notice.title)).toEqual(["These model files are shared"])
+
+    const retrying = ownedModel(failed, "Device", { pending: true, pendingOperations: ["remove"], failures: [] }, "hidden")
+    const html = renderToStaticMarkup(<OwnedModels list={null} empty={EMPTY} hidden={[retrying]} unrunnable={[]}
+      onUnhide={() => {}} onDeleteHidden={() => {}} hiddenDefaultOpen />)
+    expect(html).toContain(retrying.name)
+    expect(html.match(/ disabled=""/g)).toHaveLength(2)
+    expect(html).not.toContain('role="alert"')
   })
 
   it("opens a model from its own button, with Load and More beside it rather than inside it", () => {
