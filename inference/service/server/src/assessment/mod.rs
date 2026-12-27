@@ -21,9 +21,9 @@ use magnitude_service_contracts::models::{
     LocalModelState, LocalModels, MeasurementState, ModelAssessmentDomainSnapshot,
     ModelAssessmentEntry, ModelAssessmentEntryState, ModelAssessmentSubject, ModelAssessments,
     ModelAssessmentsInvalidation, ModelAssessmentsSnapshot, ModelFailure as DomainModelFailure,
-    ModelId, ServingProfile,
+    ModelId, ModelServingConfiguration, ServingProfile,
 };
-use magnitude_service_models::CachedModelAssessment;
+use magnitude_service_models::{CachedModelAssessment, servable_model_bundle_key_for_bundle};
 
 use assessor::{
     AssessmentOutcome, AssessmentPriority, AssessmentWork, AssessmentWorkKey, ModelAssessor,
@@ -368,6 +368,34 @@ fn assessment_domain_entries(domain: &ModelAssessmentDomainSnapshot) -> &[ModelA
 }
 
 impl AssessmentPoolCurrent {
+    fn serving_state(
+        &self,
+        model_id: &ModelId,
+        configuration: &ModelServingConfiguration,
+    ) -> Option<&ModelAssessmentEntryState> {
+        let entry = assessment_domain_entries(&self.snapshot.models)
+            .iter()
+            .find(|entry| entry.subject.model_id() == model_id)?;
+        if self.revalidating.contains(&entry.subject) {
+            return None;
+        }
+        let work = self
+            .entry_keys
+            .get(&entry.subject)
+            .and_then(|key| self.works.get(key));
+        match work {
+            Some(work) => {
+                // Configuration changes are visible before the pool reconciles its entries.
+                // The bundle key includes the draft package, even for changes within one method.
+                (servable_model_bundle_key_for_bundle(&work.configuration.bundle)
+                    == servable_model_bundle_key_for_bundle(&configuration.bundle))
+                    .then_some(&entry.state)
+            }
+            None if matches!(entry.state, ModelAssessmentEntryState::Assessed { .. }) => None,
+            None => Some(&entry.state),
+        }
+    }
+
     fn retained_terminal_states(
         &self,
     ) -> std::collections::BTreeMap<
@@ -532,6 +560,7 @@ impl AssessmentPoolCurrent {
                 if let Some(next_key) = rekeyed.get(&*entry_key) {
                     *entry_key = next_key.clone();
                     entry.state = ModelAssessmentEntryState::Assessing;
+                    self.revalidating.remove(&entry.subject);
                 }
                 if let Some(outcome) = outcomes_by_key.get(&*entry_key)
                     && (matches!(entry.state, ModelAssessmentEntryState::Assessing)
@@ -1573,6 +1602,20 @@ impl ManagedModelAssessments {
             }
         }
     }
+
+    /// Read the verdict and its work identity together. A retained display verdict is never
+    /// returned as current serving evidence.
+    pub(crate) fn serving_state(
+        &self,
+        model_id: &ModelId,
+        configuration: &ModelServingConfiguration,
+    ) -> Result<Option<ModelAssessmentEntryState>, InventoryError> {
+        let current = self
+            .current
+            .read()
+            .map_err(|_| InventoryError::Internal("assessment state lock poisoned".to_owned()))?;
+        Ok(current.serving_state(model_id, configuration).cloned())
+    }
 }
 
 impl ModelAssessments for ManagedModelAssessments {
@@ -1663,30 +1706,34 @@ pub(crate) fn background_assessment_concurrency() -> usize {
 mod tests {
     use super::*;
     use magnitude_service_contracts::models::{
-        ModelAssessment, ModelPackageId, ModelServingConfiguration, ServableModelBundle,
+        ModelAssessment, ModelPackage, ModelPackageId, ModelServingConfiguration, ServableModelBundle,
     };
     use std::path::PathBuf;
+
+    fn test_package(model_id: &str) -> ModelPackage {
+        ModelPackage {
+            id: ModelPackageId(format!("package:{model_id}")),
+            source: magnitude_service_contracts::models::ModelPackageSource::Local {
+                path: PathBuf::from(format!("/test/{model_id}.gguf")),
+            },
+            files: Vec::new(),
+            relationships: Vec::new(),
+            properties: magnitude_service_contracts::models::ModelPackageProperties {
+                format: "gguf".to_owned(),
+                quantization: "f16".to_owned(),
+                quantization_name: "F16".to_owned(),
+                architecture: "test".to_owned(),
+                maximum_context_length: Some(8_192),
+                intrinsic_model_id: Some(model_id.to_owned()),
+                intrinsic_quality_id: None,
+            },
+        }
+    }
 
     fn test_configuration(model_id: &str) -> ModelServingConfiguration {
         ModelServingConfiguration {
             bundle: ServableModelBundle::Standalone {
-                package: magnitude_service_contracts::models::ModelPackage {
-                    id: ModelPackageId(format!("package:{model_id}")),
-                    source: magnitude_service_contracts::models::ModelPackageSource::Local {
-                        path: PathBuf::from(format!("/test/{model_id}.gguf")),
-                    },
-                    files: Vec::new(),
-                    relationships: Vec::new(),
-                    properties: magnitude_service_contracts::models::ModelPackageProperties {
-                        format: "gguf".to_owned(),
-                        quantization: "f16".to_owned(),
-                        quantization_name: "F16".to_owned(),
-                        architecture: "test".to_owned(),
-                        maximum_context_length: Some(8_192),
-                        intrinsic_model_id: Some(model_id.to_owned()),
-                        intrinsic_quality_id: None,
-                    },
-                },
+                package: test_package(model_id),
             },
             profile: magnitude_service_contracts::models::ServingProfile {
                 context_length: 8_192,
@@ -2091,6 +2138,113 @@ mod tests {
             current.entry_keys.get(&subject),
             Some(&AssessmentWorkKey("new".to_owned()))
         );
+    }
+
+    #[test]
+    fn served_profile_ignores_previous_bundle_before_and_during_revalidation() {
+        use magnitude_service_contracts::models::{
+            DrafterVerdict, ModelAssessmentId, ModelPerformance, ProjectorVerdict,
+            SpeculativeDraftSource, SpeculativeMethod,
+        };
+
+        let mut current = assessment_pool_current();
+        let subject = assessment_subject("drafter-switch");
+        let id = subject.model_id();
+        let standalone = test_configuration("target");
+        let drafted = |name| ModelServingConfiguration {
+            bundle: ServableModelBundle::SpeculativeDecoding {
+                target: test_package("target"),
+                draft_source: SpeculativeDraftSource::Separate {
+                    draft: test_package(name),
+                },
+                method: SpeculativeMethod::DFlash2,
+            },
+            profile: standalone.profile.clone(),
+        };
+        let first_drafter = drafted("draft-a");
+        let second_drafter = drafted("draft-b");
+        let environment = candidates::hub_tests::cpu_environment();
+        let target = |configuration: &ModelServingConfiguration| {
+            let work = ModelAssessor::work_for(
+                &environment,
+                configuration.clone(),
+                configuration.profile.clone(),
+                ContextChoice::Auto,
+            );
+            AssessmentTarget {
+                entry: ModelAssessmentEntry {
+                    subject: subject.clone(),
+                    state: ModelAssessmentEntryState::Assessing,
+                },
+                key: work.key.clone(),
+                work: Some(work),
+                drafter_withheld_reason: None,
+                context_choice: ContextChoice::Auto,
+                schedule: CatalogScheduleKey::default(),
+            }
+        };
+        let standalone_target = target(&standalone);
+        let drafted_target = target(&first_drafter);
+        let first_fit = fits(&subject, ModelPerformance::Pending);
+        let mut drafted_refusal = first_fit.clone();
+        drafted_refusal.profile = ModelAssessment::DoesNotFit {
+            profile: first_drafter.profile.clone(),
+            shortfall: first_drafter.profile.clone(),
+            assessment_id: ModelAssessmentId("draft-does-not-fit".to_owned()),
+            memory: Vec::new(),
+            limiting_resource: "memory".to_owned(),
+            deficit_bytes: 1,
+            projector: ProjectorVerdict::None,
+            drafter: DrafterVerdict::Bound {
+                method: SpeculativeMethod::DFlash2,
+                memory_bytes: 2,
+            },
+            tight_fit_context: None,
+        };
+
+        let standalone_key = standalone_target.key.clone();
+        current.replace_models(1, &[standalone_target]);
+        current.apply_outcome(&AssessmentOutcome {
+            key: standalone_key,
+            result: Ok(first_fit),
+        });
+        assert!(matches!(
+            current.serving_state(id, &standalone),
+            Some(ModelAssessmentEntryState::Assessed { profiles, .. })
+                if matches!(profiles.as_slice(), [ModelAssessment::Fits { .. }])
+        ));
+        assert!(current.serving_state(id, &first_drafter).is_none());
+
+        let drafted_key = drafted_target.key.clone();
+        current.replace_models(2, &[drafted_target]);
+        assert!(matches!(
+            &assessment_domain_entries(&current.snapshot.models)[0].state,
+            ModelAssessmentEntryState::Assessed { .. }
+        ));
+        assert!(current.serving_state(id, &first_drafter).is_none());
+        current.apply_outcome(&AssessmentOutcome {
+            key: drafted_key,
+            result: Ok(drafted_refusal),
+        });
+        assert!(matches!(
+            current.serving_state(id, &first_drafter),
+            Some(ModelAssessmentEntryState::Assessed { profiles, .. })
+                if matches!(profiles.as_slice(), [ModelAssessment::DoesNotFit { .. }])
+        ));
+        assert!(current.serving_state(id, &standalone).is_none());
+        assert!(current.serving_state(id, &second_drafter).is_none());
+        let second_target = target(&second_drafter);
+        let second_key = second_target.key.clone();
+        current.replace_models(3, &[second_target]);
+        assert!(current.serving_state(id, &second_drafter).is_none());
+        current.apply_outcome(&AssessmentOutcome {
+            key: second_key,
+            result: Err(assessment_failure()),
+        });
+        assert!(matches!(
+            current.serving_state(id, &second_drafter),
+            Some(ModelAssessmentEntryState::Dropped)
+        ));
     }
 
     #[test]

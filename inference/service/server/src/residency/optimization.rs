@@ -26,10 +26,11 @@ use tokio::sync::watch;
 
 use super::controller::{
     ASSESSMENT_WAIT, ResidencyEnvironment, ServedProfile, load_plan, preview, request_prices,
-    served_profile, settle_prices,
+    served_profile_for_configuration, settle_prices,
 };
 use super::worker::EngineWorker;
 use super::{ModelOperationFailure, ResidencyWorker as _};
+use crate::assessment::ManagedModelAssessments;
 use crate::device_lock::{DeviceHold, DeviceJob, DeviceLock};
 
 type Report = Arc<dyn Fn(ModelOptimizationProgress) + Send + Sync>;
@@ -346,7 +347,7 @@ impl Drop for PreparationGuard {
 /// model installed; one that did not finish is logged and left to the next load.
 pub(crate) async fn optimize(
     environment: &ResidencyEnvironment,
-    assessments: &OnceLock<Arc<dyn ModelAssessments>>,
+    assessments: &OnceLock<Arc<ManagedModelAssessments>>,
     jobs: &PreparationJobs,
     model_id: &ModelId,
     progress: Report,
@@ -373,34 +374,33 @@ enum Preparation {
 
 async fn prepare(
     environment: &ResidencyEnvironment,
-    assessments: &OnceLock<Arc<dyn ModelAssessments>>,
+    assessments: &OnceLock<Arc<ManagedModelAssessments>>,
     jobs: &PreparationJobs,
     model_id: &ModelId,
     progress: Report,
 ) -> Result<Preparation, ModelOperationFailure> {
-    let mut configuration = environment.model_variants.serving_configuration(model_id)?;
-    if let Some(assessments) = assessments.get() {
+    let configuration = if let Some(assessments) = assessments.get() {
         let mut changes = assessments.watch();
         let deadline = tokio::time::Instant::now() + ASSESSMENT_WAIT;
         loop {
+            let mut configuration = environment.model_variants.serving_configuration(model_id)?;
             let expected_choice = environment.model_variants.model_context_choice(model_id);
-            let snapshot = assessments.snapshot().await?;
-            match served_profile(&snapshot, model_id, &configuration.profile, expected_choice) {
+            match served_profile_for_configuration(
+                assessments,
+                model_id,
+                &configuration,
+                expected_choice,
+            )? {
                 ServedProfile::Served(profile) => {
-                    configuration = environment.model_variants.serving_configuration(model_id)?;
-                    if environment.model_variants.model_context_choice(model_id) != expected_choice
-                    {
-                        continue;
-                    }
                     configuration.profile = profile;
-                    break;
+                    break configuration;
                 }
                 ServedProfile::Refused(_) => {
                     return Ok(Preparation::Skipped(
                         "the model does not fit or is unsupported",
                     ));
                 }
-                ServedProfile::Unassessed => break,
+                ServedProfile::Unassessed => break configuration,
                 ServedProfile::Assessing => {}
             }
             match tokio::time::timeout_at(deadline, changes.next()).await {
@@ -410,7 +410,9 @@ async fn prepare(
                 }
             }
         }
-    }
+    } else {
+        environment.model_variants.serving_configuration(model_id)?
+    };
     let key = PreparationKey::new(
         servable_model_bundle_key_for_bundle(&configuration.bundle),
         configuration.profile.context_length,

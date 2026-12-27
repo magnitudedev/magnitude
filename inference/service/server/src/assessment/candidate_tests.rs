@@ -1041,7 +1041,7 @@ fn hugging_face_package<'a>(
     })
 }
 
-fn cpu_environment() -> Arc<AssessmentEnvironment> {
+pub(in crate::assessment) fn cpu_environment() -> Arc<AssessmentEnvironment> {
     let catalog = seismic::Devices::discover(&[]).expect("device catalog");
     let structure = magnitude_engine::assessment::AssessmentStructure::discover(
         &catalog,
