@@ -2,7 +2,7 @@ import { renderToStaticMarkup } from "react-dom/server"
 import { Option } from "effect"
 import { describe, expect, it } from "vitest"
 import { LocalModelMutationFailed, type LocalModel } from "@magnitudedev/sdk"
-import type { LocalModelCommandStatus } from "@magnitudedev/client-common"
+import { localModelCommandStatus, type LocalModelCommandStatus } from "@magnitudedev/client-common"
 import { makeSetupModel, streamedReadyResidency } from "@magnitudedev/client-common/fixtures/model"
 import { modelLabs } from "../model-logo"
 import { ownedModel } from "./data"
@@ -78,6 +78,42 @@ describe("the user's models", () => {
     expect(html).not.toContain("PRIVATE")
   })
 
+  it.each([
+    ["visible", "hide", "Couldn’t hide this model"],
+    ["hidden", "unhide", "Couldn’t show this model again"],
+  ] as const)("keeps both errors when a %s model's visibility change fails after delete", (section, operation, message) => {
+    const modelId = baseModel.modelId
+    const removal = {
+      modelId, operation: "remove" as const, pending: false,
+      failure: Option.some({ operation: "remove" as const, rejection: Option.none() }),
+    }
+    const failed = { modelId, operation, pending: false, failure: Option.some({ operation, rejection: Option.none() }) }
+    const retry = { modelId, operation, pending: true, failure: Option.none() }
+    const render = (history: readonly (typeof failed | typeof retry)[], rowSection: "visible" | "hidden" = section) => {
+      const status = localModelCommandStatus(modelId, [[removal], history], Option.some(baseModel))
+      const row = ownedModel(baseModel, "Device", status, rowSection)
+      return renderToStaticMarkup(rowSection === "hidden"
+        ? <OwnedModels list={null} empty={EMPTY} hidden={[row]} unrunnable={[]} onUnhide={() => {}} onDeleteHidden={() => {}} hiddenDefaultOpen />
+        : <YourModels models={[row]} action={() => null} onExploreQuants={() => {}} onRemove={() => {}} onDrafter={() => {}} />)
+    }
+    const removeMessage = "Couldn’t remove the model"
+    const beforeVisibilityChange = render([])
+    expect(beforeVisibilityChange).toContain(removeMessage)
+    expect(beforeVisibilityChange).not.toContain(message)
+
+    const both = render([failed])
+    expect(both).toContain(removeMessage)
+    expect(both).toContain(message)
+
+    const pending = render([failed, retry])
+    expect(pending).toContain(removeMessage)
+    expect(pending).not.toContain(message)
+
+    const settled = render([failed, retry, { ...retry, pending: false }], section === "hidden" ? "visible" : "hidden")
+    expect(settled).toContain(removeMessage)
+    expect(settled).not.toContain(message)
+  })
+
   it("reads a removal failure from the catalog and clears the notice while retrying", () => {
     const installed = baseModel.acquisitionState
     if (installed._tag !== "Installed") throw new Error("Expected an installed model")
@@ -86,7 +122,7 @@ describe("the user's models", () => {
         code: "model_removal_retained_shared", message: "PRIVATE", retryable: false,
       },
     } }
-    expect(ownedModel(failed, "Device").managementNotice?.title).toBe("These model files are shared")
+    expect(ownedModel(failed, "Device").managementNotices.map(notice => notice.title)).toEqual(["These model files are shared"])
 
     const retrying = ownedModel(failed, "Device", { pending: true, pendingOperations: ["remove"], failures: [] }, "hidden")
     const html = renderToStaticMarkup(<OwnedModels list={null} empty={EMPTY} hidden={[retrying]} unrunnable={[]}

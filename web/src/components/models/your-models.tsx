@@ -34,7 +34,7 @@ export interface OwnedModel {
   readonly assessmentFailure: string | null
   readonly failure: { readonly label: string; readonly summary: string; readonly detail: string | null; readonly severity: "error" | "warning" | "info" } | null
   readonly managementPending: boolean
-  readonly managementNotice: NoticeContent | undefined
+  readonly managementNotices: readonly NoticeContent[]
   readonly downloadFailure: string | null
   /** Optional multi-GPU execution summary shown in expanded Details (e.g. "2 GPUs · 50% / 50% · PCIe"). */
   readonly activeDevices?: string | null
@@ -300,11 +300,10 @@ export function Unrunnable({ files, title = "Doesn’t run in Magnitude yet" }: 
   </div>
 }
 
-function ModelManagementNotice({ notice }: { notice: NoticeContent | undefined }) {
-  if (!notice) return null
-  return <span role="alert" className="mt-0.5 block text-xs text-red-600 dark:text-red-400">
+function ModelManagementNotices({ notices }: { notices: readonly NoticeContent[] }) {
+  return notices.map(notice => <span key={notice.title} role="alert" className="mt-0.5 block text-xs text-red-600 dark:text-red-400">
     {notice.title}{notice.description ? `. ${notice.description}` : null}
-  </span>
+  </span>)
 }
 
 function HiddenRow({ model, onUnhide, onDelete }: {
@@ -325,7 +324,7 @@ function HiddenRow({ model, onUnhide, onDelete }: {
         {model.quant.publisher ? `${model.quant.publisher} ` : ""}{model.quant.name}
         {model.found && model.location && <> · {model.location}</>}
       </span>
-      <ModelManagementNotice notice={model.managementNotice} />
+      <ModelManagementNotices notices={model.managementNotices} />
     </span>
     {model.quant.sizeBytes > 0 && (
       <span className="shrink-0 text-right text-[13px] tabular-nums text-slate-500">{formatStorageSize(model.quant.sizeBytes)}</span>
@@ -444,7 +443,7 @@ export function YourModels({ models, action, onChatSettings, hasChatSettings, on
                 <QuantLine model={model} />
                 {model.downloadFailure && <span role="alert" className="mt-0.5 block text-xs text-red-600 dark:text-red-400">{model.downloadFailure}</span>}
                 {model.failure && <span role={model.failure.severity === "info" ? "status" : "alert"} className={cn("mt-0.5 block text-xs", model.failure.severity === "info" ? "text-slate-500" : "text-red-600 dark:text-red-400")}>{model.failure.summary}</span>}
-                <ModelManagementNotice notice={model.managementNotice} />
+                <ModelManagementNotices notices={model.managementNotices} />
               </span>
               <span className="text-right text-[13px] tabular-nums text-slate-700 dark:text-slate-300">{formatStorageSize(model.quant.sizeBytes)}</span>
               <span className="text-right max-lg:hidden">{model.quant.fits && !model.quant.measuring && <Speed quant={model.quant} />}</span>

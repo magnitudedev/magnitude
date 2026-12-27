@@ -252,14 +252,18 @@ export const ownedModel = (
   const assessment = assessmentOf(model)
   const quant = quantOf(model, memory)
   const acquisition = model.acquisitionState
-  const managementPending = acquisition._tag === "Removing" || (commandStatus?.pendingOperations.some(
-    operation => operation === "remove" || operation === "hide" || operation === "unhide",
+  const removalPending = acquisition._tag === "Removing" || (commandStatus?.pendingOperations.includes("remove") ?? false)
+  const managementPending = removalPending || (commandStatus?.pendingOperations.some(
+    operation => operation === "hide" || operation === "unhide",
   ) ?? false)
   const visibilityOperation = section === "hidden" ? "unhide" : "hide"
-  const commandFailure = commandStatus?.failures.find(({ operation }) => operation === "remove" || operation === visibilityOperation)
-  const managementNotice = managementPending ? undefined
+  const removalFailure = commandStatus?.failures.find(({ operation }) => operation === "remove")
+  const visibilityFailure = commandStatus?.failures.find(({ operation }) => operation === visibilityOperation)
+  const removalNotice = removalPending ? undefined
     : acquisition._tag === "RemoveFailed" ? modelRemovalNotice(acquisition.failure)
-    : commandFailure ? modelCommandNotice(commandFailure) : undefined
+    : removalFailure ? modelCommandNotice(removalFailure) : undefined
+  const visibilityNotice = visibilityFailure ? modelCommandNotice(visibilityFailure) : undefined
+  const managementNotices = [removalNotice, visibilityNotice].filter(notice => notice !== undefined)
   return {
     modelId: model.modelId,
     name: model.presentation.displayName,
@@ -281,7 +285,7 @@ export const ownedModel = (
     assessmentFailure: model.servingState._tag === "Failed" ? (model.servingState.failure.message || "Couldn’t check how this model runs") : null,
     failure: failureOf(model, commandStatus),
     managementPending,
-    managementNotice,
+    managementNotices,
     downloadFailure: model.acquisitionState._tag === "InstallFailed" || model.acquisitionState._tag === "UpdateFailed" ? modelDownloadFailureMessage(model.acquisitionState.failure) : null,
     activeDevices: activeDevicesLabel(model),
   }
