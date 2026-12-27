@@ -1930,7 +1930,6 @@ fn disabled_thinking_consumes_stray_leading_close_tag_across_parsers() {
     const DEEPSEEK: &str = include_str!("assets/DeepSeek-V3.2.jinja");
     const DEEPSEEK41: &str =
         include_str!("../../../conversion/src/magnitude_conversion/deepseek41.jinja");
-    const KIMI_K2: &str = include_str!("assets/Kimi-K2-Thinking.jinja");
     const MINIMAX_M3: &str = include_str!("assets/synthetic-minimax-m3.jinja");
     const MISTRAL_V15: &str = include_str!("assets/mistralai-NemoChonk.jinja");
     const MINISTRAL3: &str = include_str!("assets/synthetic-ministral3.jinja");
@@ -1950,6 +1949,13 @@ fn disabled_thinking_consumes_stray_leading_close_tag_across_parsers() {
 {%- endfor -%}
 {%- if add_generation_prompt -%}<|im_start|>assistant
 {% if enable_thinking is defined and enable_thinking is false -%}<think></think>{%- else -%}<think>{%- endif -%}{%- endif -%}"#;
+
+    const TOGGLE_KIMI_K2: &str = r#"{%- for m in messages -%}
+{%- if m.role == 'user' -%}<|im_user|>user<|im_middle|>{{ m.content or '' }}<|im_end|>
+{%- elif m.role == 'assistant' -%}<|im_assistant|>assistant<|im_middle|><think>{{ m.get('reasoning_content', '') }}</think>{{ m.content or '' }}{%- if m.get('tool_calls') -%}<|tool_calls_section_begin|>{%- for tc in m.tool_calls -%}<|tool_call_begin|>functions.{{ tc.function.name }}:{{ loop.index0 }}<|tool_call_argument_begin|>{{ tc.function.arguments | tojson }}<|tool_call_end|>{%- endfor -%}<|tool_calls_section_end|>{%- endif -%}<|im_end|>
+{%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}<|im_assistant|>assistant<|im_middle|>{%- if enable_thinking is defined and enable_thinking is false -%}<think></think>{%- endif -%}{%- endif -%}"#;
 
     let parse_chunks = |prepared: &magnitude_templates::PreparedRequest,
                         chunks: &[&str]|
@@ -2125,7 +2131,7 @@ fn disabled_thinking_consumes_stray_leading_close_tag_across_parsers() {
         },
         ParserCase {
             name: "kimi-k2",
-            source: KIMI_K2,
+            source: TOGGLE_KIMI_K2,
             special: ("[BOS]", "[EOS]"),
             close_tag: "</think>",
             suffix: "",
@@ -2344,7 +2350,7 @@ fn disabled_thinking_consumes_stray_leading_close_tag_across_parsers() {
     // LFM2: stray `</think>` before JSON schema and tool calls.
     let lfm2 = Template::new(TOGGLE_LFM2, &Default::default()).unwrap();
     let mut lfm2_schema_req = chat_req(false);
-    lfm2_schema_req.json_schema = Some(schema);
+    lfm2_schema_req.json_schema = Some(schema.clone());
     let lfm2_schema = lfm2.prepare(&lfm2_schema_req).unwrap();
     assert_eq!(
         parse(&lfm2_schema, "</think>\n{\"answer\": 7}").unwrap(),
@@ -2362,6 +2368,38 @@ fn disabled_thinking_consumes_stray_leading_close_tag_across_parsers() {
         parse(
             &lfm2_tool,
             "</think>\n<|tool_call_start|>[get_weather(city=\"Paris\", note=\"ok\")]<|tool_call_end|>"
+        )
+        .unwrap(),
+        Transcript {
+            calls: vec![(
+                "get_weather".into(),
+                "{\"city\":\"Paris\",\"note\":\"ok\"}".into(),
+            )],
+            ..Default::default()
+        }
+    );
+
+    // Kimi-K2: stray `</think>` before JSON schema and tool calls.
+    let kimi = Template::new(TOGGLE_KIMI_K2, &special("[BOS]", "[EOS]")).unwrap();
+    let mut kimi_schema_req = chat_req(false);
+    kimi_schema_req.json_schema = Some(schema);
+    let kimi_schema = kimi.prepare(&kimi_schema_req).unwrap();
+    assert_eq!(
+        parse(&kimi_schema, "</think>\n{\"answer\": 9}").unwrap(),
+        Transcript {
+            content: "{\"answer\": 9}".into(),
+            ..Default::default()
+        }
+    );
+    let mut kimi_tool_req = request(false);
+    kimi_tool_req
+        .template_arguments
+        .insert("enable_thinking".into(), json!(false));
+    let kimi_tool = kimi.prepare(&kimi_tool_req).unwrap();
+    assert_eq!(
+        parse(
+            &kimi_tool,
+            "</think>\n<|tool_calls_section_begin|><|tool_call_begin|>functions.get_weather:0<|tool_call_argument_begin|>{\"city\":\"Paris\",\"note\":\"ok\"}<|tool_call_end|><|tool_calls_section_end|>"
         )
         .unwrap(),
         Transcript {

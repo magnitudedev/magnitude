@@ -591,3 +591,67 @@ fn qwen4_exposes_none_low_high_xhigh_reasoning_efforts() {
         BTreeMap::from([("enable_thinking".into(), json!(false))])
     );
 }
+
+/// Templates that leave `<think>` to the model and ignore `enable_thinking`
+/// (never closing reasoning in the generation prefix) must not gain a synthetic
+/// `none` mode from stray-close-tag parsing across `lfm2`, `kimi-k2`,
+/// `qwen3-coder`, and generic `autoparser`.
+#[test]
+fn ignored_enable_thinking_never_hallucinates_none_mode() {
+    const FIXED_QWEN3_CODER: &str = r#"{%- for m in messages -%}
+{%- if m.role == 'assistant' -%}<|im_start|>assistant
+{%- if m.reasoning_content is defined -%}<think>{{ m.reasoning_content }}</think>{%- endif -%}{{ m.content or '' }}{%- if m.tool_calls -%}{% for tc in m.tool_calls %}<tool_call>
+<function={{ tc.function.name }}>
+{% for k, v in tc.function.arguments.items() %}<parameter={{ k }}>
+{{ v }}
+</parameter>
+{% endfor %}</function>
+</tool_call>{% endfor %}{%- endif -%}<|im_end|>
+{%- else -%}<|im_start|>{{ m.role }}
+{{ m.content or '' }}<|im_end|>
+{%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}<|im_start|>assistant
+{%- endif -%}"#;
+
+    const FIXED_AUTOPARSER: &str = r#"{%- for m in messages -%}
+{%- if m.role == 'assistant' -%}<|assistant|>{%- if m.reasoning_content is defined -%}<think>{{ m.reasoning_content }}</think>{%- endif -%}{{ m.content or '' }}<|end|>
+{%- else -%}<|{{ m.role }}|>{{ m.content or '' }}<|end|>
+{%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}<|assistant|>{%- endif -%}"#;
+
+    for (label, source) in [
+        (
+            "Kimi-K2-Thinking",
+            include_str!("../../templates/tests/assets/Kimi-K2-Thinking.jinja"),
+        ),
+        (
+            "LFM2.5-1.2B-Thinking",
+            include_str!("../../templates/tests/assets/LFM2.5-1.2B-Thinking.jinja"),
+        ),
+        ("fixed-qwen3-coder", FIXED_QWEN3_CODER),
+        ("fixed-autoparser", FIXED_AUTOPARSER),
+    ] {
+        let template = Template::new(source, &Default::default()).unwrap();
+        let pruned = inspect_reasoning(&template, source, &Default::default()).unwrap();
+        let unpruned = inspect_reasoning_unpruned(&template, &Default::default()).unwrap();
+        assert_eq!(pruned, unpruned, "{label}: pruned vs unpruned");
+        assert_eq!(
+            pruned
+                .mappings
+                .iter()
+                .map(|m| m.effort.as_str())
+                .collect::<Vec<_>>(),
+            ["high"],
+            "{label}: must remain fixed reasoning"
+        );
+        assert!(
+            matches!(
+                pruned.resolve(&ReasoningIntent::Disabled),
+                Err(ReasoningError::CannotDisable { .. })
+            ),
+            "{label}: cannot disable"
+        );
+    }
+}

@@ -336,6 +336,14 @@ guards `anyOf` distribution before cloning children past the budget (#892). Path
 relaxation and soundly keep one side (a superset of the intersection) instead of expanding
 exponentially in memory or emitting multi-megabyte GBNFs.
 
+Patch 0059 gates `stray_reasoning_close` strictly on `reasoning_closed_in_prefix && extract_reasoning`
+in `lfm2.cpp`, `kimi-k2.cpp`, `qwen3-coder.cpp`, and `chat-auto-parser-generator.cpp` (adding
+`reasoning_closed_in_prefix` / `parse_reasoning` handling to `kimi-k2.cpp` and removing the unused
+`thinking_opened` local in `lfm2.cpp`), matching `ergo.cpp`, `gemma4.cpp`, `minicpm5.cpp`, and
+`ministral3.cpp`. Templates that ignore `enable_thinking` and leave `<think>` to the model (such as
+`LFM2.5-1.2B-Thinking` and `Kimi-K2-Thinking`) no longer mutate the compiled parser on
+`enable_thinking: false` (#918).
+
 To refresh the extraction, use the provenance record and patch series in a maintainer workflow,
 then check in the resulting patched sources. Source preparation is deliberately not part of a
 consumer build.
