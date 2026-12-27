@@ -15,10 +15,10 @@ use magnitude_serving::source::ModelLoadDetails;
 
 use magnitude_service_contracts::InventoryError;
 use magnitude_service_contracts::models::{
-    MemoryShortage, MemoryShortageDomain, ModelId, ModelInstance, ModelInstanceAllocation, ModelInstanceFailure,
-    ModelInstanceId, ModelInstanceLifecycle, ModelInstancesInvalidation, ModelInstancesSnapshot,
-    ModelLoadDevice, ModelLoadPlan,
-    LoadedPackages, ModelLoadStage, ModelPackageId, ModelReleaseReason, ModelServingConfiguration,
+    ContextChoice, DrafterChoice, LoadedPackages, MemoryShortage, MemoryShortageDomain, ModelId,
+    ModelInstance, ModelInstanceAllocation, ModelInstanceFailure, ModelInstanceId,
+    ModelInstanceLifecycle, ModelInstancesInvalidation, ModelInstancesSnapshot, ModelLoadDevice,
+    ModelLoadPlan, ModelLoadStage, ModelPackageId, ModelReleaseReason, ModelServingConfiguration,
     ModelStoppingAllocation,
 };
 
@@ -169,6 +169,8 @@ impl<R> AcquisitionWaiter<R> {
 pub struct ResolvedResidencyTarget {
     pub model_id: ModelId,
     pub configuration: ModelServingConfiguration,
+    pub drafter_choice: DrafterChoice,
+    pub context_choice: ContextChoice,
     /// The serving configuration fingerprint: exact bundle identity and serving profile.
     pub configuration_key: String,
     /// When the model's drafter is selected automatically (`DrafterChoice::Auto`), the
@@ -1504,6 +1506,7 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
         };
         let warm = first.is_warm();
         Self::notify_progress(&first, &instance.lifecycle, None);
+        let target = first.target.clone();
         self.state = ResidencyState::Loading(LoadingResidency {
             details: None,
             instance,
@@ -1518,15 +1521,6 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
         });
         self.publish_current();
 
-        let target = match &self.state {
-            ResidencyState::Loading(loading) => ResolvedResidencyTarget {
-                model_id: loading.instance.model_id.clone(),
-                configuration: loading.configuration.clone(),
-                configuration_key: loading.configuration_key.clone(),
-                stable_auto_key: loading.stable_auto_key.clone(),
-            },
-            _ => unreachable!(),
-        };
         let mut retained = std::collections::VecDeque::new();
         while let Some(waiter) = self.queue.pop_front() {
             if waiter.reply.is_closed() {
@@ -2977,6 +2971,8 @@ mod tests {
                 .parse()
                 .expect("valid test model ID"),
             configuration: test_configuration(model_id),
+            drafter_choice: DrafterChoice::None,
+            context_choice: ContextChoice::Auto,
             configuration_key: configuration_key.to_owned(),
             stable_auto_key: None,
         }

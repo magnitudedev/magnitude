@@ -438,7 +438,7 @@ pub struct ManagedModelStore {
         Arc<tokio::sync::Mutex<BTreeMap<String, Arc<crate::download::DownloadOperation>>>>,
     pub(crate) download_slots: Arc<tokio::sync::Semaphore>,
     pub(crate) cache: ModelCache,
-    pub(crate) local_models: Arc<RwLock<LocalModelsConfiguration>>,
+    local_models: Arc<RwLock<Arc<LocalModelsConfiguration>>>,
     root_scans: Arc<std::sync::Mutex<RootScans>>,
     pub(crate) installed_packages: Arc<RwLock<InstalledPackageSnapshot>>,
     pub(crate) model_assessments:
@@ -719,7 +719,7 @@ impl ManagedModelStore {
             )
             .map_err(io_error)?;
             let legacy_package_aliases = crate::catalog::load_legacy_package_aliases(&config.root);
-            let local_models = Arc::new(RwLock::new(config.local_models.clone()));
+            let local_models = Arc::new(RwLock::new(Arc::new(config.local_models.clone())));
             let manager = Self {
                 volume: Arc::new(crate::download::VolumeWrites::new(download_space)),
                 download_slots: Arc::new(tokio::sync::Semaphore::new(config.max_concurrent_downloads)),
@@ -831,9 +831,17 @@ impl ManagedModelStore {
     pub(crate) fn local_models_configuration(
         &self,
     ) -> Result<LocalModelsConfiguration, InventoryError> {
+        self.local_models_configuration_snapshot()
+            .map(|configuration| (*configuration).clone())
+    }
+
+    /// The allocation's identity is the settings revision, visible before reconciliation finishes.
+    pub(crate) fn local_models_configuration_snapshot(
+        &self,
+    ) -> Result<Arc<LocalModelsConfiguration>, InventoryError> {
         self.local_models
             .read()
-            .map(|configuration| configuration.clone())
+            .map(|configuration| Arc::clone(&configuration))
             .map_err(|_| {
                 InventoryError::Internal("local-models configuration lock poisoned".to_owned())
             })
@@ -847,11 +855,12 @@ impl ManagedModelStore {
         configuration: LocalModelsConfiguration,
     ) -> Result<bool, InventoryError> {
         validate_local_models(&configuration)?;
+        let configuration = Arc::new(configuration);
         let (previous, roots) = {
             let mut current = self.local_models.write().map_err(|_| {
                 InventoryError::Internal("local-models configuration lock poisoned".to_owned())
             })?;
-            if *current == configuration {
+            if current.as_ref() == configuration.as_ref() {
                 return Ok(false);
             }
             let roots = configuration
@@ -861,7 +870,7 @@ impl ManagedModelStore {
                 .map(|root| stable_path(&root.path))
                 .collect::<BTreeSet<_>>();
             (
-                std::mem::replace(&mut *current, configuration.clone()),
+                std::mem::replace(&mut *current, Arc::clone(&configuration)),
                 roots,
             )
         };
@@ -869,8 +878,9 @@ impl ManagedModelStore {
             let mut current = self.local_models.write().map_err(|_| {
                 InventoryError::Internal("local-models configuration lock poisoned".to_owned())
             })?;
-            if *current == configuration {
-                *current = previous;
+            if Arc::ptr_eq(&current, &configuration) {
+                // Restoring the prior settings still publishes a new revision.
+                *current = Arc::new((*previous).clone());
             }
             return Err(error);
         }
