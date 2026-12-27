@@ -143,7 +143,6 @@ describe("Chat Markdown file links", () => {
     "C:\\Program Files (x86)\\App\\config.ini",
     "C:\\Users\\sam\\",
     "/Users/sam/Downloads/Report (1).pdf",
-    "/Users/sam/Report (1)",
   ])("opens %s, exactly as the model wrote it", (path) => {
     expect(render(`[file](${path})`)).toContain(`title="${path}"`)
     expect(render(`[file](<${path}>)`)).toContain(`title="${path}"`)
@@ -177,8 +176,89 @@ describe("Chat Markdown file links", () => {
     ["a fence in a list", "- Example\n\n  ```md\n  ", "\n  ```"],
     ["a longer fence around a fence", "````md\n```\n", "\n```\n````"],
     ["a fence that is still arriving", "```md\n", ""],
+    ["a longer fence that is still arriving", "````md\n```\nx\n```\n", ""],
+    ["an indented block", "Example:\n\n    ", "\n\nend"],
+    ["an indented block in a list", "- Example\n\n      ", ""],
+    ["code that wraps a line", "`a\n", "`"],
   ])("shows a link inside %s as written", (_, before, after) => {
-    const link = "[raw](C:\\my app\\.env)"
-    expect(text(render(before + link + after))).toContain(link)
+    for (const link of ["[raw](C:\\my app\\.env)", "[raw](C:\\a\\.b)", "[raw](/a/b c.pdf)"]) {
+      const html = render(before + link + after)
+      expect(text(html)).toContain(link)
+      expect(html).not.toContain("chat-file-link")
+    }
+  })
+
+  it.each([
+    ["a list item", "- ```md\n  x\n\n"],
+    ["a quote", "> ```md\n> x\n\n"],
+  ])("links a file after an unfinished fence that ended with %s", (_, before) => {
+    expect(render(`${before}See [r](/x/Report (1).pdf)`)).toContain('title="/x/Report (1).pdf"')
+  })
+
+  it.each(['"Title"', "'Title'", "(Title)"])("keeps the title %s out of the path", (title) => {
+    expect(render(`[x](/a/b.pdf ${title})`)).toContain('title="/a/b.pdf"')
+    expect(render(`[x](C:\\dir\\.env ${title})`)).toContain('title="C:\\dir\\.env"')
+    expect(render(`[x](<C:\\my dir\\.env> ${title})`)).toContain('title="C:\\my dir\\.env"')
+  })
+
+  it("keeps the formatting of a link's label, and links inside other blocks", () => {
+    const label = render("[**Q4** `raw` me@example.com](/a/Report (1).pdf)")
+    expect(label).toContain('title="/a/Report (1).pdf"')
+    expect(label).toContain("<strong>Q4</strong> <code>raw</code> me@example.com</button>")
+
+    const blocks = render("> 1. see\n>    [a](/a/b (1).pdf)\n\n# [b](C:\\p\\.b)\n\n| f |\n|---|\n| [c](/c/d (1).pdf) |\n\n*[d](/a_b/*x* (1).md)*")
+    for (const path of ["/a/b (1).pdf", "C:\\p\\.b", "/c/d (1).pdf", "/a_b/*x* (1).md"]) expect(blocks).toContain(`title="${path}"`)
+    expect(blocks).toContain("<table>")
+  })
+
+  it("tells apart two folders whose last backslash escapes the end of the link", () => {
+    const html = render("[a](C:\\a\\)\\_[b](C:\\b\\.c)")
+    expect(html).toContain('title="C:\\a\\"')
+    expect(html).toContain('title="C:\\b\\.c"')
+    expect(text(html)).toBe("a_b")
+  })
+
+  it("links the files of a document that starts with a byte order mark", () => {
+    const html = render("\uFEFF[a](/a/b (1).md) [b](C:\\p\\.env)")
+    expect(html).toContain('title="/a/b (1).md"')
+    expect(html).toContain('title="C:\\p\\.env"')
+  })
+
+  it("opens the exact Windows path of a reference link", () => {
+    expect(render("[env][e]\n\n[e]: C:\\proj\\.env 'Title'")).toContain('title="C:\\proj\\.env"')
+  })
+
+  it("decodes percent and character references in a path as markdown does", () => {
+    const html = render("[a](C:\\R%20D\\.a&amp;b) [b](/x/a&amp;b (1).txt) [c](file:///C:/My%20Docs/a (1).txt)")
+    expect(html).toContain('title="C:\\R D\\.a&amp;b"')
+    expect(html).toContain('title="/x/a&amp;b (1).txt"')
+    expect(html).toContain('title="C:/My Docs/a (1).txt"')
+  })
+
+  it.each([
+    ["an escaped bracket", "\\[x\\](/a b.pdf)", "[x](/a b.pdf)"],
+    ["no label", "x](/a b.pdf)", "x](/a b.pdf)"],
+    ["a target that is still arriving", "[x](/a/Report (1", "[x](/a/Report (1"],
+    ["a target that is not a file", "[x](javascript:a b (1))", "[x](javascript:a b (1))"],
+    ["a table cell that ends inside it", "| a | b |\n|---|---|\n| [x](/a | b c) |", "[x](/ab c)"],
+  ])("leaves text with %s as written", (_, content, shown) => {
+    const html = render(content)
+    expect(text(html).replaceAll("\n", "")).toContain(shown)
+    expect(html).not.toContain("chat-file-link")
+  })
+
+  it("leaves a link as it is when its label looks like a file link", () => {
+    const html = render("[see [a](/x y.pdf)](https://example.com/)")
+    expect(html).toContain('href="https://example.com/"')
+    expect(text(html)).toContain("see [a](/x y.pdf)")
+  })
+
+  it("stays fast on a long target that is still arriving", () => {
+    for (const part of [" ", "(", "a ", "\\"]) {
+      const start = performance.now()
+      const html = render(`[x](/x${part.repeat(50_000)}\n\n[r](/x/Report (1).pdf)`)
+      expect(html).toContain('title="/x/Report (1).pdf"')
+      expect(performance.now() - start).toBeLessThan(5_000)
+    }
   })
 })

@@ -3,6 +3,7 @@ import Markdown, { type Components, defaultUrlTransform } from "react-markdown"
 import remarkGfm from "remark-gfm"
 import { FileIcon } from "@phosphor-icons/react"
 import { ChatCodeBlock } from "./code-block"
+import { remarkFileLinks } from "./file-links"
 
 /** Whether a link target names a file on this computer rather than a web page. */
 export const filePathOf = (href: string | undefined): string | undefined => {
@@ -24,26 +25,6 @@ export const filePathOf = (href: string | undefined): string | undefined => {
   if (decoded.startsWith("/") || decoded.startsWith("~/") || /^[A-Za-z]:[\\/]/.test(decoded)) return decoded
   return undefined
 }
-
-/** Code, which stays as written: a fenced block (to the end of the text while its end is still to come), or a span within one line. */
-const CODE = /^(?:[ \t>*+-]|\d+[.)])*(`{3,}|~{3,}(?!~))[^`\n]*\n[\s\S]*?(?:^[ \t>]*\1[`~]*[ \t]*$|(?![\s\S]))|(?<![\\`])(`+)(?!`).*?(?<!`)\2(?!`)/
-const PATH = /(?:[^()\n<>"]|\([^()\n<>"]*\))*?/
-/** The target of a link to a local file, which may hold spaces and pairs of parentheses, and its title. */
-const FILE_TARGET = new RegExp(`\\]\\(<?((?:/|~/|file://)${PATH.source}(?<!\\\\)|[A-Za-z]:[\\\\/]${PATH.source})>?([ \\t]+"[^"\\n]*")?[ \\t]*\\)`)
-const CODE_OR_FILE_TARGET = new RegExp(`${CODE.source}|${FILE_TARGET.source}`, "gm")
-
-/**
- * Links to local files, such as `[report](/Users/sam/Report (1).pdf)`, written the way markdown accepts them
- * (`](</Users/sam/Report (1).pdf>)`), outside code. Models write a path as it is, but markdown ends a target at a
- * space and drops a backslash before punctuation, so `C:\proj\.env` would open `C:\proj.env`. A path that already
- * has doubled backslashes is escaped.
- */
-export const bracketFilePaths = (content: string) =>
-  content.replace(CODE_OR_FILE_TARGET, (match, _fence, _ticks, path: string | undefined, title = "") => {
-    if (path === undefined || !/[\s()\\]/.test(path)) return match
-    const literal = /^[A-Za-z]:\\/.test(path) && !path.includes("\\\\")
-    return `](<${literal ? path.replaceAll("\\", "\\\\") : path}>${title})`
-  })
 
 /** A link's target as written when it names a local file (a Windows path reads as a scheme), else markdown's safe default, which drops `javascript:` and the like. */
 const linkTarget = (url: string) => filePathOf(url) !== undefined ? url : defaultUrlTransform(url)
@@ -100,8 +81,8 @@ export const ChatMarkdown = memo(function ChatMarkdown({
   )
   return (
     <div className="chat-prose text-sm leading-6">
-      <Markdown remarkPlugins={[remarkGfm]} components={components} urlTransform={linkTarget}>
-        {bracketFilePaths(content)}
+      <Markdown remarkPlugins={[remarkGfm, remarkFileLinks]} components={components} urlTransform={linkTarget}>
+        {content}
       </Markdown>
     </div>
   )
