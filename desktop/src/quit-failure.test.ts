@@ -9,7 +9,7 @@ const failFirstShutdown = () => {
   return Effect.suspend(() => {
     if (attempted) return Effect.void
     attempted = true
-    return Effect.fail(new Error("Cleanup failed"))
+    return Effect.fail({ message: "Cleanup failed" })
   })
 }
 
