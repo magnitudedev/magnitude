@@ -58,13 +58,13 @@ describe("the user's models", () => {
   })
 
   it.each([
-    ["visible", "remove", "Wait for Magnitude to finish loading or stopping the model"],
+    ["visible", "remove", "Couldn’t remove the model"],
     ["visible", "hide", "Couldn’t hide this model"],
-    ["hidden", "remove", "Wait for Magnitude to finish loading or stopping the model"],
+    ["hidden", "remove", "Couldn’t remove the model"],
     ["hidden", "unhide", "Couldn’t show this model again"],
   ] as const)("shows the failure on the %s row when %s is rejected", (section, operation, message) => {
     const rejection = operation === "remove" ? Option.some(new LocalModelMutationFailed({
-      code: "model_removal_busy", message: "PRIVATE", retryable: true,
+      code: "local_model_remove_failed", message: "PRIVATE", retryable: true,
     })) : Option.none()
     const failed = ownedModel(baseModel, "Device", {
       pending: false, pendingOperations: [], failures: [{ operation, rejection }],
