@@ -684,7 +684,10 @@ export const makeFileMentionSearcherLayer = (
       }),
 
       writeFile: Effect.fn("acn.file-mention-searcher.write-file")(function* (cwd, request) {
-        const absolute = yield* fileSystem.resolveHostPath(cwd, request.path, { expandHome: true })
+        // A link is written through to the file it points at, as reading it does.
+        const absolute = yield* fileSystem.resolveHostPath(cwd, request.path, { expandHome: true }).pipe(
+          Effect.flatMap(fileSystem.followLinks),
+        )
         const parent = yield* fileSystem.normalizeDirectory(paths.dirname(absolute))
         const name = RelativePathSchema.make(paths.basename(absolute))
         const opened = yield* fileSystem.openDirectory(parent).pipe(
