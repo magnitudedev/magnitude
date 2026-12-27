@@ -1198,7 +1198,8 @@ const SPLIT_TENSORS: &str = "split.tensors.count";
 const MAX_SPLIT_SHARDS: u64 = 4096;
 
 /// This file's `(index, count)` within a split GGUF, or `None` when it is
-/// not split (no split metadata, or a count of one).
+/// not split (no split metadata, a count of one, or the count of zero that
+/// `gguf-split --merge` leaves in the whole file it writes).
 fn split_position(directory: &Directory) -> Result<Option<(u64, u64)>, SplitError> {
     let number = |key: &str| {
         directory
@@ -1211,7 +1212,7 @@ fn split_position(directory: &Directory) -> Result<Option<(u64, u64)>, SplitErro
             .transpose()
     };
     match (number(SPLIT_INDEX)?, number(SPLIT_COUNT)?) {
-        (None, None) | (Some(0), Some(1)) => Ok(None),
+        (None, None) | (Some(0), Some(0 | 1)) => Ok(None),
         (Some(index), Some(count)) if index < count => {
             if count > MAX_SPLIT_SHARDS {
                 return Err(SplitError::InconsistentMetadata(format!(
