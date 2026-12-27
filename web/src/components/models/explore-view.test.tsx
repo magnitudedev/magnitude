@@ -1,11 +1,13 @@
 import { renderToStaticMarkup } from "react-dom/server"
 import { describe, expect, it } from "vitest"
-import { Option } from "effect"
+import { Cause, Option } from "effect"
 import { Atom, RegistryProvider, Result } from "@effect-atom/atom-react"
 import { AgentClientProvider, type AgentClient } from "@magnitudedev/client-common"
-import type { HuggingFaceRepositoryCheck, HuggingFaceSearchResponse, HuggingFaceSearchResult } from "@magnitudedev/sdk"
+import { HuggingFaceAccessRequired, HuggingFaceRepositoryIdSchema, type HuggingFaceRepositoryCheck, type HuggingFaceSearchResponse, type HuggingFaceSearchResult } from "@magnitudedev/sdk"
 import { SessionProvider } from "../../session"
-import { Explore } from "./explore"
+import { candidateErrorNotice, type CandidateNotice } from "../candidate-errors"
+import { modelCommandNotice } from "../model-error"
+import { Explore, useDownload } from "./explore"
 import type { RecommendationsView } from "./recommendations"
 import {
   advanceFilterBackfill,
@@ -82,6 +84,37 @@ const makePick = (key: string, name: string, note?: string, overrides?: Partial<
 const nestsControls = (html: string) => /role="button"/.test(html) || /<button\b(?:(?!<\/button>).)*<(?:button|a)\b/s.test(html)
 
 describe("Explore models", () => {
+  it.each([true, false])("shows a failed download request with the Download button available (catalog=%s)", catalog => {
+    const { model } = makePick("example", "Example")
+    const quant = model.quants[0]!
+    const notice: CandidateNotice = catalog
+      ? { ...modelCommandNotice({ operation: "install", rejection: Option.none() }), retryable: true }
+      : candidateErrorNotice(new HuggingFaceAccessRequired({
+          repository: HuggingFaceRepositoryIdSchema.make("owner/model"), access: "AcceptTerms", message: "PRIVATE",
+        }))
+    const request = Atom.make(Result.failure(Cause.fail(notice)))
+    const client = {
+      runtime: { fn: () => request, atom: () => Atom.make(Result.initial()) },
+      Models: { AddHuggingFaceModel: Atom.make(Result.initial()) },
+      HuggingFace: {
+        GetHuggingFaceAccount: () => Atom.make({ result: Result.success({ _tag: "SignedOut" }) }),
+        StartHuggingFaceSignIn: Atom.make(Result.initial()),
+        StartHuggingFaceDeviceSignIn: Atom.make(Result.initial()),
+      },
+    } as unknown as AgentClient
+    const session = { clientWindow: Option.none() } as Parameters<typeof SessionProvider>[0]["session"]
+    const Download = () => useDownload({})({ ...model, catalog }, quant)
+    const html = renderToStaticMarkup(<RegistryProvider><AgentClientProvider tag={client}>
+      <SessionProvider session={session}><Download /></SessionProvider>
+    </AgentClientProvider></RegistryProvider>)
+    expect(html).toContain('role="alert"')
+    expect(html).toContain(notice.title)
+    expect(html).toContain("Download")
+    expect(html).not.toContain(' disabled=""')
+    expect(html).not.toContain("Starting…")
+    if (!catalog) expect(html).toContain('href="https://huggingface.co/owner/model"')
+  })
+
   it("falls back to the Hugging Face idle card when there are no picks or popular feed", () => {
     const html = render("", { _tag: "Idle" })
     expect(html).toContain("Search Hugging Face for any model, quant, or finetune — or paste a link")

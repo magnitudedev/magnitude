@@ -1,11 +1,13 @@
 import { useContext, useEffect, useMemo, useRef, useState } from "react"
-import { Equal, Option } from "effect"
-import { Atom, RegistryContext, Result, useAtomSet, useAtomValue } from "@effect-atom/atom-react"
+import { Cause, Effect, Equal, Option } from "effect"
+import { Atom, RegistryContext, Result, useAtom, useAtomSet, useAtomValue } from "@effect-atom/atom-react"
 import { CheckIcon, CircleNotchIcon, DownloadSimpleIcon, EyeIcon, LightningIcon } from "@phosphor-icons/react"
 import { HUGGING_FACE_SEARCH_QUERY_MAXIMUM_BYTES, repositoryDisplayName, type ContextChoice, type DrafterChoice, type HuggingFaceFormModelId, type HuggingFaceRepositoryCheck, type HuggingFaceRepositoryId, type HuggingFaceSearchResponse, type HuggingFaceSearchResult, type LocalModel, type LocalModelsState } from "@magnitudedev/sdk"
-import { SEARCH_BATCH_SIZE, activeLocalModel, deriveHardwareRoles, drafterCandidateDownloadBytes, formatContext, formatStorageSize, readSearchChecks, searchResultUnsupportedMessage, useAgentClient, useLocalInferenceHardware, useLocalModelMutations, useLocalModels, type AgentClient, type QuickSearchCheck, type SearchChecksProgress, type ServingMemory } from "@magnitudedev/client-common"
+import { SEARCH_BATCH_SIZE, LocalModels, activeLocalModel, deriveHardwareRoles, drafterCandidateDownloadBytes, formatContext, formatStorageSize, localModelCommandFailure, readSearchChecks, searchResultUnsupportedMessage, useAgentClient, useLocalInferenceHardware, useLocalModelMutations, useLocalModels, type AgentClient, type QuickSearchCheck, type SearchChecksProgress, type ServingMemory } from "@magnitudedev/client-common"
 import { Button } from "../ui/button"
-import { useHuggingFaceSignIn, visibleDeviceCode } from "../hugging-face"
+import { CandidateErrorNotice, useHuggingFaceSignIn, visibleDeviceCode } from "../hugging-face"
+import { candidateErrorNotice, type CandidateNotice } from "../candidate-errors"
+import { modelCommandNotice } from "../model-error"
 import { labForDeveloper } from "../model-logo"
 import { downloadContents, transferLabel, methodName, onThisComputer, quantView, transferOf } from "./data"
 import { AUTO_CONTEXT, LiveContextSection } from "./context-picker"
@@ -466,22 +468,24 @@ interface ExploreProps {
   readonly paused?: boolean
 }
 
-/**
- * A quant's Download, which says it is starting from the click until the service lists the download (this button is
- * then replaced); if nothing is listed within half a minute, the request failed and it offers Download again.
- */
-function DownloadButton({ size, contents, disabled, start }: { size: number; contents: string | null; disabled: boolean; start: () => void }) {
-  const [starting, setStarting] = useState(false)
-  useEffect(() => {
-    if (!starting) return
-    const timer = setTimeout(() => setStarting(false), 30_000)
-    return () => clearTimeout(timer)
-  }, [starting])
-  if (starting) return <Button disabled><CircleNotchIcon className="motion-safe:animate-spin" />Starting…</Button>
-  return <span className="flex items-center gap-3">
-    {contents && <span className="text-xs text-slate-500">{contents}</span>}
-    <Button disabled={disabled} onClick={() => { setStarting(true); start() }}><DownloadSimpleIcon />Download {formatStorageSize(size)}</Button>
-  </span>
+type DownloadRequest = Effect.Effect<unknown, CandidateNotice, LocalModels>
+
+/** Track this quant's request until it settles. The catalog supplies download progress once it starts. */
+function DownloadButton({ size, contents, disabled, start }: { size: number; contents: string | null; disabled: boolean; start: () => DownloadRequest }) {
+  const { runtime } = useAgentClient()
+  const request = useMemo(() => runtime.fn((effect: DownloadRequest) => effect), [runtime])
+  const [result, submit] = useAtom(request)
+  if (result.waiting) return <Button disabled><CircleNotchIcon className="motion-safe:animate-spin" />Starting…</Button>
+  const notice = Result.isFailure(result)
+    ? Option.getOrElse(Cause.failureOption(result.cause), () => candidateErrorNotice(undefined))
+    : undefined
+  return <div className="space-y-2">
+    {notice && <CandidateErrorNotice notice={notice} />}
+    <span className="flex flex-wrap items-center justify-end gap-3">
+      {contents && <span className="text-xs text-slate-500">{contents}</span>}
+      <Button disabled={disabled} onClick={() => submit(start())}><DownloadSimpleIcon />Download {formatStorageSize(size)}</Button>
+    </span>
+  </div>
 }
 
 /** Effective context selection for an Explore quant: tight-fit quants auto-preselect their largest fitting rung below 32K. */
@@ -499,7 +503,7 @@ export const effectiveContextChoice = (
 
 /** A Hugging Face quant's Download once its candidate target is known, adding the chosen drafter's download size. */
 function HuggingFaceDownloadWithDrafter({ quant, target, repository, selection, downloadable, start }: {
-  quant: QuantView; target: NonNullable<QuantView["drafterTarget"]>; repository: HuggingFaceRepositoryId; selection: DrafterSelection; downloadable: boolean; start: (drafter: DrafterChoice) => void
+  quant: QuantView; target: NonNullable<QuantView["drafterTarget"]>; repository: HuggingFaceRepositoryId; selection: DrafterSelection; downloadable: boolean; start: (drafter: DrafterChoice) => DownloadRequest
 }) {
   const { chosen } = useDrafters(target, selection)
   const drafterBytes = Option.match(chosen, { onNone: () => 0, onSome: drafterCandidateDownloadBytes })
@@ -509,7 +513,7 @@ function HuggingFaceDownloadWithDrafter({ quant, target, repository, selection, 
 
 /** A Hugging Face quant's Download: its files and projector, plus the drafter chosen for it once inspected. */
 function HuggingFaceDownload({ quant, repository, selection, context, downloadable, start }: {
-  quant: QuantView; repository: HuggingFaceRepositoryId; selection: DrafterSelection; context: ContextChoice; downloadable: boolean; start: (drafter: DrafterChoice) => void
+  quant: QuantView; repository: HuggingFaceRepositoryId; selection: DrafterSelection; context: ContextChoice; downloadable: boolean; start: (drafter: DrafterChoice) => DownloadRequest
 }) {
   if (quant.drafterTarget !== null) {
     const target = quant.drafterTarget._tag === "Candidate" && context._tag === "Fixed"
@@ -526,9 +530,7 @@ export function useDownload(
   selections: Readonly<Record<string, DrafterSelection>>,
   contextSelections: Readonly<Record<string, ContextChoice>> = {},
 ) {
-  const client = useAgentClient()
-  const add = useAtomSet(client.Models.AddHuggingFaceModel)
-  const { install, unhide } = useLocalModelMutations()
+  const { unhide } = useLocalModelMutations()
   const local = useLocalModels()
   const byId = new Map<string, LocalModel>(Result.isSuccess(local) ? local.value.models.map(model => [model.modelId, model]) : [])
   const hiddenById = new Map<string, LocalModel>(Result.isSuccess(local) ? local.value.hidden.map(model => [model.modelId, model]) : [])
@@ -543,11 +545,18 @@ export function useDownload(
     const choice = effectiveContextChoice(quant, contextSelections)
     const downloadable = quant.fits || (choice._tag === "Fixed" && quant.tightFitContext != null)
     const context = choice._tag === "Fixed" ? Option.some(choice) : Option.none<ContextChoice>()
-    if (model.catalog) return <DownloadButton key={quant.key} size={quant.downloadBytes} contents={downloadContents({ drafter: null }, quant)} disabled={!downloadable || quant.missingDiskBytes > 0} start={() => install(quant.key as HuggingFaceFormModelId, context)} />
+    if (model.catalog) return <DownloadButton key={quant.key} size={quant.downloadBytes} contents={downloadContents({ drafter: null }, quant)} disabled={!downloadable || quant.missingDiskBytes > 0}
+      start={() => LocalModels.pipe(
+        Effect.flatMap(models => models.install(quant.key as HuggingFaceFormModelId, context)),
+        Effect.mapError(error => ({ ...modelCommandNotice(localModelCommandFailure("install", Cause.fail(error))), retryable: true })),
+      )} />
     if (quant.repository === null) return null
     const repository = quant.repository as HuggingFaceRepositoryId
     return <HuggingFaceDownload key={quant.key} quant={quant} repository={repository} selection={selections[quant.key] ?? AUTO_DRAFTER} context={choice} downloadable={downloadable}
-      start={drafter => add({ repository, revision: Option.none(), version: Option.some(quant.name), drafter, context, force: false })} />
+      start={drafter => LocalModels.pipe(
+        Effect.flatMap(models => models.addFromHuggingFace({ repository, revision: Option.none(), version: Option.some(quant.name), drafter, context, force: false })),
+        Effect.mapError(candidateErrorNotice),
+      )} />
   }
 }
 
