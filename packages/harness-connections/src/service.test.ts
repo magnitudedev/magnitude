@@ -2101,6 +2101,51 @@ describe("HarnessConnection model-set behavior", () => {
     }).pipe(Effect.provide([BunContext.layer, FetchHttpClient.layer, BunSqliteDriverLayer]))))
   })
 
+  describe.each([
+    ["cline", "with a model", Option.some(model)],
+    ["cline", "without a model", Option.none()],
+    ["claude-code", "with a model", Option.some(model)],
+    ["claude-code", "without a model", Option.none()],
+  ] as const)("a user's own endpoint set in %s after connecting %s", (id, _, selected) => {
+    const harness = HarnessIdSchema.make(id)
+    const endpoint = "https://llm.example.com/v1"
+    const provider = { settings: { provider: "openai-compatible", apiKey: "user-key", baseUrl: endpoint }, tokenSource: "manual" }
+    const file = (paths: HarnessConnectionPaths) => id === "cline" ? paths.clineProviders : paths.claude
+    const field = id === "cline" ? ["providers", "openai-compatible"] : ["env", "ANTHROPIC_BASE_URL"]
+    const value = id === "cline" ? provider : endpoint
+
+    const connectThenEdit = Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem
+      const paths = fixturePaths(yield* fs.makeTempDirectoryScoped({ prefix: "magnitude-harness-taken-over-" }))
+      yield* (yield* installedService(paths, [models[0]])).connect(harness, { model: selected })
+      const edited = updateJsonc(yield* fs.readFileString(file(paths)), [[field, value]])
+      yield* fs.writeFileString(file(paths), edited)
+      // Another model is installed, so the connection is stale.
+      return { paths, edited, service: yield* installedService(paths, models) }
+    })
+
+    it("is left alone when the model list changes", async () => {
+      await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem
+        const { paths, edited, service } = yield* connectThenEdit
+        expect(yield* service.syncStaleConnections).toEqual([])
+        expect(yield* fs.readFileString(file(paths))).toBe(edited)
+      }).pipe(Effect.provide([BunContext.layer, FetchHttpClient.layer, BunSqliteDriverLayer]))))
+    })
+
+    it.each(["connect", "sync"] as const)("comes back on disconnect after another %s", async (operation) => {
+      await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem
+        const { paths, service } = yield* connectThenEdit
+        if (operation === "connect") yield* service.connect(harness, { model: selected })
+        else yield* service.sync(harness)
+        expect(jsonObject(yield* fs.readFileString(file(paths)))).not.toMatchObject({ [field[0]!]: { [field[1]!]: value } })
+        yield* service.disconnect(harness)
+        expect(jsonObject(yield* fs.readFileString(file(paths)))).toMatchObject({ [field[0]!]: { [field[1]!]: value } })
+      }).pipe(Effect.provide([BunContext.layer, FetchHttpClient.layer, BunSqliteDriverLayer]))))
+    })
+  })
+
   it("does not restore Magnitude's own earlier Cline provider", async () => {
     await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem

@@ -199,6 +199,9 @@ export const clineModelRegistryEntry = (models: HarnessConnectionSpec["models"])
 const isMagnitudeProvider = (entry: unknown, baseUrl: string): boolean =>
   valueAt(entry, ["settings", "apiKey"]) === LOCAL_TOKEN || valueAt(entry, ["settings", "baseUrl"]) === baseUrl
 
+const isUserProvider = (entry: unknown, baseUrl: string): boolean =>
+  entry !== undefined && !isMagnitudeProvider(entry, baseUrl)
+
 export const makeClineConnector = (paths: HarnessConnectionPaths, baseUrl = OPENAI_BASE_URL) => defineConnector({
   id: "cline",
   name: "Cline",
@@ -208,6 +211,8 @@ export const makeClineConnector = (paths: HarnessConnectionPaths, baseUrl = OPEN
   configurationFiles: [paths.clineProviders, paths.clineModels],
   selectedModel: readOr(paths.clineProviders, "{}\n").pipe(Effect.map((source) =>
     magnitudeSelection(valueAt(jsonObject(source), ["providers", "openai-compatible", "settings", "model"]), ""))),
+  takenOver: readOr(paths.clineProviders, "{}\n").pipe(Effect.map((source) =>
+    isUserProvider(valueAt(jsonObject(source), ["providers", "openai-compatible"]), baseUrl))),
   connect: (spec) => Effect.gen(function* () {
     const source = yield* readOr(paths.clineProviders, "{}\n")
     const value = jsonObject(source)
@@ -240,7 +245,7 @@ export const makeClineConnector = (paths: HarnessConnectionPaths, baseUrl = OPEN
       [["version"], 1],
       [["providers", "openai-compatible"], clineModelRegistryEntry(spec.models)],
     ]))
-    const replaced = existing !== undefined && !isMagnitudeProvider(existing, baseUrl)
+    const replaced = isUserProvider(existing, baseUrl)
     if (Option.isNone(spec.model) && !replaced) return Option.none()
     const model = qualifiedModelSelection(previousProvider, previousModel)
     return Option.some({

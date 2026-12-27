@@ -110,6 +110,12 @@ const declaredContextWindow = (models: ReadonlyArray<HarnessModel>, selected: Op
     ),
   }).pipe(Option.map(contextWindowValue))
 
+/** The user's own endpoint, if the settings name one. The same path at another origin is Magnitude at an earlier address. */
+const userBaseUrl = (settings: unknown, baseUrl: string): string | undefined => {
+  const current = valueAt(settings, ["env", "ANTHROPIC_BASE_URL"])
+  return typeof current === "string" && !current.endsWith(new URL(baseUrl).pathname) ? current : undefined
+}
+
 export const makeClaudeCodeConnector = (paths: HarnessConnectionPaths, baseUrl = ANTHROPIC_BASE_URL) => defineConnector({
   id: "claude-code",
   name: "Claude Code",
@@ -118,15 +124,13 @@ export const makeClaudeCodeConnector = (paths: HarnessConnectionPaths, baseUrl =
   configurationFiles: [paths.claude],
   selectedModel: readOr(paths.claude, "{}\n").pipe(Effect.map((source) =>
     magnitudeSelection(valueAt(jsonObject(source), ["model"]), LOCAL_ANTHROPIC_MODEL_PREFIX))),
+  takenOver: readOr(paths.claude, "{}\n").pipe(Effect.map((source) =>
+    userBaseUrl(jsonObject(source), baseUrl) !== undefined)),
   connect: (spec) => Effect.gen(function* () {
     const source = yield* readOr(paths.claude, "{}\n")
     const value = jsonObject(source)
     const previous = valueAt(value, ["model"])
-    const previousBaseUrl = valueAt(value, ["env", "ANTHROPIC_BASE_URL"])
-    // The same path at another origin is Magnitude at an earlier address, not the user's endpoint.
-    const replacedBaseUrl = typeof previousBaseUrl === "string" && !previousBaseUrl.endsWith(new URL(baseUrl).pathname)
-      ? previousBaseUrl
-      : undefined
+    const replacedBaseUrl = userBaseUrl(value, baseUrl)
     const loggedIn = yield* claudeCodeHasLogin(paths, value)
     const changes: Array<readonly [ReadonlyArray<string>, unknown]> = [
       [["env", "ANTHROPIC_BASE_URL"], baseUrl],
