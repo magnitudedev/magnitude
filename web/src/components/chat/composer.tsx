@@ -604,7 +604,10 @@ function AddMenu({ cwd, onSkill, onFiles, onFolder, onUpload, input }: { cwd: st
                   <button type="button" aria-label="Back" className="chat-skill-back" onClick={() => { setChoosingSkill(false); setQuery("") }}><ArrowLeftIcon /></button>
                   <MagnifyingGlassIcon aria-hidden="true" className="size-4 shrink-0 opacity-60" />
                   <input autoFocus type="search" aria-label="Search skills" placeholder="Search skills" value={query} onChange={(event) => setQuery(event.target.value)}
-                    onKeyDown={(event) => { if (event.key === "Enter" && shown[0] && !composingKey(event.nativeEvent.isComposing, event.keyCode)) { event.preventDefault(); onSkill(shown[0]); changeOpen(false) } }} />
+                    onKeyDown={(event) => {
+                      if (composingKey(event.nativeEvent.isComposing, event.keyCode)) { event.stopPropagation(); return }
+                      if (event.key === "Enter" && shown[0]) { event.preventDefault(); onSkill(shown[0]); changeOpen(false) }
+                    }} />
                 </div>
                 <div className="chat-popover-list" role="listbox" aria-label="Skills">
                   {shown.map((skill) => (
