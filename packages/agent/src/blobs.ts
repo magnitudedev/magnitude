@@ -3,6 +3,7 @@ import { Path } from "@effect/platform/Path"
 import { Effect, Exit, Option } from "effect"
 import type { StoredFile } from "@magnitudedev/acn-protocol/schemas/agent-event"
 import { type BlobId, generateBlobId } from "@magnitudedev/acn-protocol/schemas/identifier"
+import { joinContainedPath } from "@magnitudedev/storage"
 
 // Single owner of session-owned immutable files under `sessions/<sessionId>/blobs/<blobId>`.
 // All blobs are written atomically via `.tmp` + rename before any event references them.
@@ -13,7 +14,7 @@ export const blobsDirectory = (path: Path, sessionDirectory: string): string =>
   path.join(sessionDirectory, BLOBS_DIR)
 
 export const blobFilePath = (path: Path, sessionDirectory: string, id: BlobId): string =>
-  path.join(sessionDirectory, BLOBS_DIR, id)
+  joinContainedPath(blobsDirectory(path, sessionDirectory), id, "blobId")
 
 export interface WriteBlobInput {
   readonly bytes: Uint8Array

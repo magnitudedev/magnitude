@@ -5,7 +5,17 @@ import { createId } from "@magnitudedev/generate-id"
 // by log position and sessions by activity. Stored IDs are checked for structure only, so the
 // generator can change without invalidating stored events.
 
-export const SessionId = Schema.NonEmptyString.pipe(Schema.brand("SessionId"))
+const UNSAFE_PATH_SEGMENT_RE = /[\x00-\x1f\x7f/\\:]/
+
+/** A single filesystem path segment: non-empty, not `.` or `..`, and free of separators, colons, and control characters. */
+const SafePathSegment = Schema.NonEmptyString.pipe(
+  Schema.filter(
+    (value) => value !== "." && value !== ".." && !UNSAFE_PATH_SEGMENT_RE.test(value),
+    { message: () => "must be a single safe path segment" },
+  ),
+)
+
+export const SessionId = SafePathSegment.pipe(Schema.brand("SessionId"))
 export type SessionId = typeof SessionId.Type
 
 /** A user message or a response, since a response is an assistant message. */
@@ -25,7 +35,7 @@ export const CompactionId = Schema.NonEmptyString.pipe(Schema.brand("CompactionI
 export type CompactionId = typeof CompactionId.Type
 
 /** An opaque ID for a session-owned file in `sessions/<sessionId>/blobs/<blobId>`. */
-export const BlobId = Schema.NonEmptyString.pipe(Schema.brand("BlobId"))
+export const BlobId = SafePathSegment.pipe(Schema.brand("BlobId"))
 export type BlobId = typeof BlobId.Type
 
 export const generateSessionId: Effect.Effect<SessionId> = Effect.sync(() => SessionId.make(createId()))
