@@ -801,12 +801,167 @@ static void parse_class(const std::string & pattern, size_t & i, codepoint_range
     i++;
 }
 
+// Groups definitions into classes that share one rule: definitions with the same
+// grammar whose references lead to the same classes, also through a cycle.
+//
+// Definitions that refer to each other get their classes together, after everything
+// else they refer to (Tarjan's strongly connected components).
+class common_chat_definition_classes {
+  public:
+    using definition = const common_chat_schema *;
+
+    // A definition's grammar with its references numbered, and the definitions these name.
+    struct shape {
+        std::string             text;
+        std::vector<definition> refs;
+    };
+
+    explicit common_chat_definition_classes(std::function<shape(definition)> shape_of) : _shape_of(std::move(shape_of)) {}
+
+    size_t find(definition schema) {
+        if (_class_of.find(schema) == _class_of.end()) {
+            _visit(schema);
+        }
+        return _class_of.at(schema);
+    }
+
+  private:
+    using signature = std::pair<size_t, std::vector<size_t>>;  // a shape, and the class of each reference
+
+    struct pending {
+        definition              schema;
+        size_t                  shape;
+        std::vector<definition> refs;
+    };
+
+    std::function<shape(definition)>        _shape_of;
+    std::unordered_map<std::string, size_t> _shapes;
+    std::vector<std::vector<size_t>>        _shape_classes;
+    std::map<signature, size_t>             _classes;
+    std::vector<const signature *>          _signatures;  // by class
+    std::unordered_map<definition, size_t>  _class_of;
+    std::vector<pending>                    _pending;     // definitions without a class yet
+    std::unordered_map<definition, size_t>  _positions;   // in _pending
+
+    size_t _visit(definition schema) {
+        const size_t position  = _pending.size();
+        auto         described = _shape_of(schema);
+        const size_t shape_id  = _shapes.try_emplace(std::move(described.text), _shapes.size()).first->second;
+        _shape_classes.resize(_shapes.size());
+        _positions[schema] = position;
+        _pending.push_back({ schema, shape_id, std::move(described.refs) });
+
+        size_t lowest = position;
+        for (size_t i = 0; i < _pending[position].refs.size(); i++) {
+            const definition ref = _pending[position].refs[i];
+            if (_class_of.find(ref) == _class_of.end()) {
+                auto it = _positions.find(ref);
+                lowest  = std::min(lowest, it != _positions.end() ? it->second : _visit(ref));
+            }
+        }
+        if (lowest == position) {
+            if (!_match_cycle(position)) {
+                _add_classes(position);
+            }
+            _pending.resize(position);
+        }
+        return lowest;
+    }
+
+    // Gives the pending definitions from `first`, if they form a cycle, the classes of an
+    // equal one. All of them reach each other, so either all have a known class or none has.
+    bool _match_cycle(size_t first) {
+        size_t start  = first;
+        bool   cyclic = _pending.size() - first > 1;
+        for (size_t i = first; i < _pending.size(); i++) {
+            const auto & refs = _pending[i].refs;
+            cyclic = cyclic || std::find(refs.begin(), refs.end(), _pending[i].schema) != refs.end();
+            if (_shape_classes[_pending[i].shape].size() < _shape_classes[_pending[start].shape].size()) {
+                start = i;
+            }
+        }
+        if (!cyclic) {
+            return false;
+        }
+        for (size_t candidate : _shape_classes[_pending[start].shape]) {
+            // Assume the classes that following both sides in step leads to; one mismatch refutes them all.
+            std::unordered_map<definition, size_t> assumed = { { _pending[start].schema, candidate } };
+            std::vector<size_t>                    todo    = { start };
+            bool                                   equal   = true;
+            while (equal && !todo.empty()) {
+                const auto & current = _pending[todo.back()];
+                todo.pop_back();
+                const signature & known = *_signatures[assumed.at(current.schema)];
+                equal = known.first == current.shape;
+                for (size_t i = 0; equal && i < current.refs.size(); i++) {
+                    const definition ref = current.refs[i];
+                    auto             it  = _class_of.find(ref);
+                    if (it != _class_of.end()) {
+                        equal = it->second == known.second[i];
+                        continue;
+                    }
+                    const auto [entry, added] = assumed.try_emplace(ref, known.second[i]);
+                    equal = entry->second == known.second[i];
+                    if (added) {
+                        todo.push_back(_positions.at(ref));
+                    }
+                }
+            }
+            if (equal) {
+                _class_of.insert(assumed.begin(), assumed.end());
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Splits the pending definitions from `first` until those left together agree
+    // on their shape and on where each reference leads.
+    void _add_classes(size_t first) {
+        const size_t        known = _signatures.size();
+        std::vector<size_t> blocks;
+        for (size_t i = first; i < _pending.size(); i++) {
+            blocks.push_back(_pending[i].shape);
+        }
+        auto signature_of = [&](size_t i, size_t head) {
+            signature result = { head, {} };
+            for (definition ref : _pending[first + i].refs) {
+                auto it = _class_of.find(ref);
+                result.second.push_back(it != _class_of.end() ? it->second : known + blocks[_positions.at(ref) - first]);
+            }
+            return result;
+        };
+        for (size_t count = 0, previous = 0; count == 0 || count != previous;) {
+            std::map<signature, size_t> split;
+            std::vector<size_t>         next;
+            for (size_t i = 0; i < blocks.size(); i++) {
+                next.push_back(split.try_emplace(signature_of(i, blocks[i]), split.size()).first->second);
+            }
+            blocks   = std::move(next);
+            previous = count;
+            count    = split.size();
+        }
+        for (size_t i = 0; i < blocks.size(); i++) {
+            const size_t shape_id = _pending[first + i].shape;
+            const auto [entry, added] = _classes.try_emplace(signature_of(i, shape_id), known + blocks[i]);
+            if (added) {
+                _signatures.push_back(&entry->first);
+                _shape_classes[shape_id].push_back(entry->second);
+            }
+            _class_of[_pending[first + i].schema] = entry->second;
+        }
+    }
+};
+
 class common_chat_schema_converter {
 private:
     friend std::string build_grammar(const std::function<void(const common_grammar_builder &)> & cb);
     std::map<std::string, std::string> _rules;
-    // The rule of each referenced definition; empty while it is being written.
-    std::unordered_map<const common_chat_schema *, std::string> _ref_rules;
+    common_chat_definition_classes _definitions{ _shape_of };
+    // The rule of each class of definitions; empty while it is being written.
+    std::unordered_map<size_t, std::string> _ref_rules;
+    // Set while describing a definition's shape: the definitions its references name.
+    std::vector<const common_chat_schema *> * _shape_refs = nullptr;
     std::vector<std::string> _errors;
 
     template <typename T>
@@ -1197,6 +1352,15 @@ private:
         return out;
     }
 
+    static common_chat_definition_classes::shape _shape_of(const common_chat_schema * definition) {
+        common_chat_definition_classes::shape shape;
+        common_chat_schema_converter          converter;
+        converter._shape_refs = &shape.refs;
+        converter.visit(*definition, "ref");
+        shape.text = converter.format_grammar();
+        return shape;
+    }
+
     // A rule belongs to the definition a $ref names, not to the reference's text:
     // tools share the grammar, and each may define its own "#/$defs/Item".
     std::string _resolve_ref(const common_chat_schema_ref & schema) {
@@ -1204,13 +1368,16 @@ private:
             _errors.push_back("Unresolved $ref " + schema.ref);
             return "";
         }
+        if (_shape_refs) {
+            _shape_refs->push_back(schema.target);
+            return "$" + std::to_string(_shape_refs->size());
+        }
         auto it = schema.ref.find('#');
         const std::string base = "ref" + sanitize_rule_name(it != std::string::npos ? schema.ref.substr(it + 1) : schema.ref);
 
-        const auto [entry, first] = _ref_rules.try_emplace(schema.target);
+        const auto [entry, first] = _ref_rules.try_emplace(_definitions.find(schema.target));
         std::string & name = entry->second;
         if (first) {
-            // _add_rule reuses the rules of an equal definition.
             const std::string rule = visit(*schema.target, base);
             if (name.empty()) {
                 name = rule;

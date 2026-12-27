@@ -508,6 +508,26 @@ fn compositions_lower_exactly() {
                 r#"{"sky": "sun", "in": {"name": "x", "now": {"name": "y"}}}"#,
             ],
         ),
+        // Definitions that refer to each other alike and differ only in what they lead to.
+        (
+            json!({"$defs": {
+                       "A": {"type": "object", "properties": {"next": {"$ref": "#/$defs/B"}}},
+                       "B": {"type": "object", "properties": {"next": {"$ref": "#/$defs/A"}, "end": {"$ref": "#/$defs/One"}}},
+                       "C": {"type": "object", "properties": {"next": {"$ref": "#/$defs/D"}}},
+                       "D": {"type": "object", "properties": {"next": {"$ref": "#/$defs/C"}, "end": {"$ref": "#/$defs/Two"}}},
+                       "One": {"const": 1},
+                       "Two": {"const": 2}},
+                   "type": "object", "properties": {"a": {"$ref": "#/$defs/A"}, "c": {"$ref": "#/$defs/C"}}}),
+            vec![
+                r#"{"a": {"next": {"end": 1}}, "c": {"next": {"end": 2}}}"#,
+                r#"{"a": {"next": {"next": {"next": {"end": 1}}}}, "c": {"next": {"next": {"next": {"end": 2}}}}}"#,
+            ],
+            vec![
+                r#"{"a": {"next": {"end": 2}}}"#,
+                r#"{"c": {"next": {"end": 1}}}"#,
+                r#"{"c": {"next": {"next": {"next": {"end": 1}}}}}"#,
+            ],
+        ),
         // Integer multiples within bounds are listed.
         (
             json!({"type": "integer", "minimum": 0, "maximum": 20, "multipleOf": 5}),
