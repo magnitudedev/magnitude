@@ -31,6 +31,17 @@ const PREPARED_IMAGE_BYTES_PER_PIXEL = 3 * 2 * 4
 /** Worst-case decoded pixel buffer per pixel in `preprocessing.rs` (RGBA f32). */
 const MAX_DECODED_IMAGE_BYTES_PER_PIXEL = 16
 
+/** Image media types `magnitude-inference` decodes natively (`image` crate features). */
+export const VIEWABLE_IMAGE_MEDIA_TYPES: ReadonlySet<string> = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+])
+
+/** Whether `mediaType` is an image format `magnitude-inference` can decode as vision input. */
+export const isViewableImageMediaType = (mediaType: string): boolean =>
+  VIEWABLE_IMAGE_MEDIA_TYPES.has(mediaType)
+
 /** Matches `inference/engine/artifacts/src/preprocessing.rs` (`MAX_IMAGE_DIMENSION`, `ASPECT_LIMIT`). */
 const MAX_IMAGE_DIMENSION = 32_768
 const MAX_IMAGE_ASPECT_RATIO = 200
@@ -41,6 +52,14 @@ export const estimatedPreparedImageBytes = (width: number, height: number): numb
   const alignedHeight = Math.ceil(height / PREPARED_IMAGE_CELL_ALIGN) * PREPARED_IMAGE_CELL_ALIGN
   return alignedWidth * alignedHeight * PREPARED_IMAGE_BYTES_PER_PIXEL
 }
+
+/** Whether pixel dimensions exceed `preprocessing.rs` dimension or aspect-ratio limits. */
+export const exceedsImageDimensions = (width: number, height: number): boolean =>
+  width <= 0
+  || height <= 0
+  || width > MAX_IMAGE_DIMENSION
+  || height > MAX_IMAGE_DIMENSION
+  || Math.max(width, height) / Math.min(width, height) > MAX_IMAGE_ASPECT_RATIO
 
 /** Whether a single image's raw decoded pixel buffer exceeds `MAX_PREPARED_IMAGE_BYTES` in `preprocessing.rs`. */
 export const exceedsDecodedImageCapacity = (width: number, height: number): boolean =>
@@ -154,11 +173,7 @@ export const saveImage = (sessionDirectory: string, image: { readonly name?: str
   if (info.mediaType === "image/gif") {
     return yield* Effect.fail(failure(`${label} is a GIF, which local models cannot view. Attach PNG, JPEG, or WebP images.`))
   }
-  if (
-    info.width > MAX_IMAGE_DIMENSION ||
-    info.height > MAX_IMAGE_DIMENSION ||
-    Math.max(info.width, info.height) / Math.min(info.width, info.height) > MAX_IMAGE_ASPECT_RATIO
-  ) {
+  if (exceedsImageDimensions(info.width, info.height)) {
     return yield* Effect.fail(failure(`${label} has unsupported dimensions (${info.width}×${info.height}).`))
   }
   if (exceedsDecodedImageCapacity(info.width, info.height)) {
