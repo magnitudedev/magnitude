@@ -91,21 +91,12 @@ export const globTool = defineTool({
   ].join(" "),
   input: GlobInput,
   execute: (input, context) => Effect.gen(function* () {
-    const fs = yield* FileSystem
     const path = yield* Path
     const { folder: asked, pattern } = yield* splitPattern(input.pattern, input.path, context.workingDirectory, context.homeDirectory)
     const root = yield* folder(asked, context.workingDirectory, context.homeDirectory)
     const { args, matches } = including(pattern)
-    const { lines: found, unreadable } = yield* ripgrep(["--files", ...args], root, RESULT_LIMIT * 5, context.homeDirectory, matches)
-    const withTimes = yield* Effect.forEach(found, (relative) => {
-      const absolute = path.join(root, relative)
-      return fs.stat(absolute).pipe(
-        Effect.map((info) => ({ absolute, time: info.mtime._tag === "Some" ? info.mtime.value.getTime() : 0 })),
-        Effect.orElseSucceed(() => ({ absolute, time: 0 })),
-      )
-    }, { concurrency: 16 })
-    const sorted = withTimes.sort((left, right) => right.time - left.time).map(({ absolute }) => absolute)
-    const shown = sorted.slice(0, RESULT_LIMIT)
+    const { lines: found, unreadable } = yield* ripgrep(["--files", "--sortr", "modified", ...args], root, RESULT_LIMIT, context.homeDirectory, matches)
+    const shown = found.slice(0, RESULT_LIMIT).map((relative) => path.join(root, relative))
     const truncated = found.length > RESULT_LIMIT
     const content: ReadonlyArray<ContentBlock> = shown.length > 0
       ? [textBlock(shown.join("\n"))]

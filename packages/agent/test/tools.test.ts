@@ -1,4 +1,4 @@
-import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, stat, symlink, writeFile } from "node:fs/promises"
+import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, stat, symlink, utimes, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { delimiter, dirname, join } from "node:path"
 import * as Command from "@effect/platform/Command"
@@ -314,6 +314,16 @@ describe("file tools", () => {
       expect(Option.getOrUndefined(none.details)).toMatchObject({ _tag: "search", matches: 0 })
       expect(bodyText(none)).toBe(`${join(root, "locked")} (permission denied)`)
     }
+  })
+
+  it("lists the newest files first however many match", async () => {
+    const root = await mkdtemp(join(tmpdir(), "magnitude-tools-"))
+    const names = Array.from({ length: 1200 }, (_, index) => join(root, `folder-${index % 40}`, `${index}.pdf`))
+    await Promise.all(names.slice(0, 40).map((name) => mkdir(dirname(name), { recursive: true })))
+    await Promise.all(names.map((name, index) => writeFile(name, "").then(() => utimes(name, 1e9 + index, 1e9 + index))))
+    const found = await ok(globTool, { pattern: "**/*.pdf" }, root)
+    expect(bodyText(found).split("\n")).toEqual(names.slice(-100).reverse())
+    expect(Option.getOrUndefined(found.details)).toMatchObject({ _tag: "search", matches: 100, truncated: true })
   })
 
   it("grounds relative paths, glob, grep, and shell in workingDirectory while allowing explicit ~ and absolute paths outside it", async () => {
