@@ -121,12 +121,13 @@ describe("Explore models", () => {
         : Deferred.await(retry).pipe(Effect.as(success))
     })
     const getCatalog = vi.fn(() => Deferred.await(refresh)).mockReturnValueOnce(Effect.succeed(response(initial)))
-    const sdk = namespaceClient(MagnitudeRpcs, ((tag: string) => tag === "StreamChanges"
-      ? Stream.never
-      : Effect.dieMessage(`Unexpected test RPC: ${tag}`)) as Parameters<typeof namespaceClient<typeof MagnitudeRpcs, never>>[1])
+    const sdk = namespaceClient<typeof MagnitudeRpcs, never>(MagnitudeRpcs, (tag): never => {
+      throw new Error(`Unexpected test RPC: ${tag}`)
+    })
     const client = createAgentClient({
       ...sdk,
       connection: { ...sdk.connection, state: Effect.succeed({ _tag: "Idle" }), changes: Stream.empty, connect: Effect.void },
+      changes: { ...sdk.changes, streamChanges: () => Stream.never },
       huggingFace: { ...sdk.huggingFace, getHuggingFaceAccount: () => Effect.succeed({ _tag: "SignedOut", reason: Option.none() }) },
       models: {
         ...sdk.models,
