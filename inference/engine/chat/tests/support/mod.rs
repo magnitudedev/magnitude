@@ -32,10 +32,15 @@ pub fn byte_pieces() -> Vec<String> {
 /// Byte pieces 0..=255 and the control stop token `stop` 256: one token per
 /// byte.
 pub fn byte_tokenizer(stop: &str) -> Arc<ByteBpeTokenizer> {
+    marker_tokenizer(stop, &[])
+}
+
+pub fn marker_tokenizer(stop: &str, markers: &[&str]) -> Arc<ByteBpeTokenizer> {
     let mut pieces = byte_pieces();
     pieces.push(stop.into());
+    pieces.extend(markers.iter().map(|&marker| marker.to_owned()));
     let mut kinds = vec![PieceKind::Normal; 256];
-    kinds.push(PieceKind::Control);
+    kinds.resize(pieces.len(), PieceKind::Control);
     Arc::new(
         ByteBpeTokenizer::new(BpeConfig {
             artifact_identity: "fixture".into(),

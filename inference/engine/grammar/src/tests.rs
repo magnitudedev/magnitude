@@ -28,6 +28,9 @@ impl TokenTable for ByteTable {
     fn stop_tokens(&self) -> &BTreeSet<TokenId> {
         &self.stops
     }
+    fn is_special(&self, token: TokenId) -> bool {
+        self.stops.contains(&token)
+    }
     fn encode(&self, text: &str) -> Result<Vec<TokenId>, String> {
         Ok(text.bytes().map(|byte| TokenId(byte.into())).collect())
     }
@@ -559,6 +562,9 @@ fn vocabulary_rejects_out_of_range_stop_tokens() {
         fn stop_tokens(&self) -> &BTreeSet<TokenId> {
             &self.stops
         }
+        fn is_special(&self, token: TokenId) -> bool {
+            self.stops.contains(&token)
+        }
         fn encode(&self, text: &str) -> Result<Vec<TokenId>, String> {
             Ok(text.bytes().map(|byte| TokenId(byte.into())).collect())
         }
@@ -778,6 +784,7 @@ struct MultiTokenTable {
     bytes: Vec<Vec<u8>>,
     stops: BTreeSet<TokenId>,
     unusable: BTreeSet<u32>,
+    special: BTreeSet<TokenId>,
 }
 
 impl MultiTokenTable {
@@ -806,10 +813,17 @@ impl MultiTokenTable {
             b"bar[baz",
             b"a\"b\\c",
             b"12345",
+            b"<tool",
+            b"\n<",
+            b"}<",
         ];
         for extra in extras {
             bytes.push(extra.to_vec());
         }
+        let special = (256..bytes.len())
+            .filter(|&id| bytes[id].starts_with(b"<") && bytes[id].ends_with(b">"))
+            .map(|id| TokenId(id as u32))
+            .collect();
         // Add synthetic BPE-like word tokens to exercise trie slicing.
         for i in 0..2000u32 {
             bytes.push(format!(" w{i}").into_bytes());
@@ -825,11 +839,17 @@ impl MultiTokenTable {
             bytes,
             stops: BTreeSet::from([stop_id]),
             unusable,
+            special,
         })
     }
 
     fn stop_token(&self) -> TokenId {
         *self.stops.iter().next().unwrap()
+    }
+
+    fn token(&self, text: &str) -> TokenId {
+        let id = self.bytes.iter().position(|bytes| bytes == text.as_bytes());
+        TokenId(id.unwrap() as u32)
     }
 }
 
@@ -846,8 +866,85 @@ impl TokenTable for MultiTokenTable {
     fn stop_tokens(&self) -> &BTreeSet<TokenId> {
         &self.stops
     }
+    fn is_special(&self, token: TokenId) -> bool {
+        self.special.contains(&token)
+    }
     fn encode(&self, text: &str) -> Result<Vec<TokenId>, String> {
-        Ok(text.bytes().map(|b| TokenId(b.into())).collect())
+        let mut tokens = Vec::new();
+        let mut rest = text.as_bytes();
+        while let Some(&byte) = rest.first() {
+            let token = self
+                .special
+                .iter()
+                .copied()
+                .find(|token| rest.starts_with(&self.bytes[token.0 as usize]))
+                .unwrap_or(TokenId(byte.into()));
+            rest = &rest[self.bytes[token.0 as usize].len()..];
+            tokens.push(token);
+        }
+        Ok(tokens)
+    }
+}
+
+#[test]
+fn a_required_marker_is_written_by_its_own_token() {
+    let table = MultiTokenTable::new(false);
+    let limits = CacheLimits {
+        entries: 0,
+        bytes: 0,
+    };
+    let mut vocabulary = Vocabulary::new(table.clone(), table.len(), limits).unwrap();
+    for (gbnf, before, admitted, removed) in [
+        (
+            r#"root ::= ("<think>" [a-z]* "</think>")? "\n"? "<tool_call>" [a-z}]+ "</tool_call>""#,
+            "",
+            vec!["<think>", "<tool_call>", "\n"],
+            vec!["<", "<tool", "\n<"],
+        ),
+        (
+            r#"root ::= "<tool_call>" [a-z}]+ "</tool_call>""#,
+            "<tool_call>a",
+            vec!["</tool_call>", "}", "hello"],
+            vec!["<", "}<"],
+        ),
+        (
+            r#"root ::= [a-z]+ ("<tool_call>" | "<b>")"#,
+            "a",
+            vec!["<tool_call>", "<", "hello"],
+            vec![],
+        ),
+        (
+            r#"root ::= text "<tool_call>"
+text ::= | [^<] text | "<" [^t] text"#,
+            "a",
+            vec!["<tool_call>", "<", "\n<", "}<"],
+            vec![],
+        ),
+        (
+            r#"root ::= [a-z]+ ("<" | "<tool_call>")"#,
+            "a",
+            vec!["<tool_call>", "<"],
+            vec![],
+        ),
+    ] {
+        let grammar = compile(gbnf).unwrap().grammar;
+        let mut state = vocabulary.bind(&grammar, &[]).unwrap();
+        if !before.is_empty() {
+            state = state.advance(&table.encode(before).unwrap()).unwrap();
+        }
+        let mask = Constraint::mask(&state).unwrap();
+        for text in admitted {
+            assert!(
+                vocabulary::allowed(&mask, table.token(text)),
+                "{gbnf}: {text:?} left out"
+            );
+        }
+        for text in removed {
+            assert!(
+                !vocabulary::allowed(&mask, table.token(text)),
+                "{gbnf}: {text:?} admitted"
+            );
+        }
     }
 }
 
@@ -1055,6 +1152,9 @@ fn unconstrained_projection_returns_none_mask_in_preview() {
         }
         fn stop_tokens(&self) -> &BTreeSet<TokenId> {
             &self.stops
+        }
+        fn is_special(&self, token: TokenId) -> bool {
+            self.stops.contains(&token)
         }
         fn encode(&self, text: &str) -> Result<Vec<TokenId>, String> {
             Ok(text
