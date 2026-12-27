@@ -11,6 +11,36 @@ fn render(source: &str) -> String {
 }
 
 #[test]
+fn unary_minus_supports_negative_namespace_values_and_indices() {
+    assert_eq!(
+        render(
+            "{% set state = namespace(idx=-1) %}\
+             {{ state.idx }} {{ ['first', 'last'][-1] }} {{ 'abcdef'[-3:-1] }}"
+        ),
+        "-1 last de"
+    );
+}
+
+#[test]
+fn unary_minus_accepts_nemochonk_conditional_fallback() {
+    assert_eq!(
+        render(
+            "{% set ns = namespace(strip_idx=0) %}\
+             {% set ns.strip_idx = 3 if false else -1 %}{{ ns.strip_idx }}"
+        ),
+        "-1"
+    );
+}
+
+#[test]
+fn unary_minus_preserves_arithmetic_and_filter_precedence() {
+    assert_eq!(
+        render("{{ 8 - -2 }} {{ -2 * 3 + 1 }} {{ -(-2.5) }} {{ -2 | abs }}"),
+        "10 -5 2.5 2"
+    );
+}
+
+#[test]
 fn loop_controls_leave_the_innermost_loop() {
     assert_eq!(
         render(
