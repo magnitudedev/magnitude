@@ -137,89 +137,56 @@ struct QueryHeads {
     }
 
 constexpr int SPREAD_HEADS = H <= 4 ? 4 : 8;
-constexpr int PAIRS = 32 / SPREAD_HEADS;
-constexpr int KEY_BATCH = 4;
+constexpr int WARP_ROWS = 16 / SPREAD_HEADS;
+constexpr int BLOCK_ROWS = 8 * WARP_ROWS;
+constexpr int STAGE_KEYS = 32;
+constexpr int KEY_STRIDE = W + 8;
+constexpr int STAGE_VALUES = STAGE_KEYS * KEY_STRIDE;
+constexpr int STAGE_LOADS = STAGE_KEYS * W4 / 256;
+constexpr int FRAGMENTS = STAGE_KEYS / 8;
+constexpr int DEPTHS = W / 16;
 
-__device__ __forceinline__ void lane_columns(const float *vector, int lane, float (&x)[E]) {
-    if constexpr (E == 4) {
-        const float4 four = reinterpret_cast<const float4 *>(vector)[lane];
-        x[0] = four.x;
-        x[1] = four.y;
-        x[2] = four.z;
-        x[3] = four.w;
-    } else {
-#pragma unroll
-        for (int i = 0; i < E; ++i) x[i] = vector[lane * E + i];
-    }
-}
+struct KeyStages {
+    const u32 *keys;
+    u64 slab_rows;
+    indexer::AscendingRows rows;
+    u64 listed;
+    float4 ahead[STAGE_LOADS];
 
-template <int HALF = 16>
-__device__ __forceinline__ float transposed_warp_sums(float (&value)[32], int lane) {
-    const bool upper = (lane & HALF) != 0;
+    __device__ __forceinline__ void load(u64 first, int thread) {
 #pragma unroll
-    for (int i = 0; i < HALF; ++i) {
-        const float kept = upper ? value[i + HALF] : value[i];
-        const float sent = upper ? value[i] : value[i + HALF];
-        value[i] = kept + __shfl_xor_sync(0xffffffffu, sent, HALF);
-    }
-    if constexpr (HALF == 1) return value[0];
-    else return transposed_warp_sums<HALF / 2>(value, lane);
-}
-
-template <int ROWS>
-struct RowQueries {
-    static constexpr int KEYS = PAIRS / ROWS;
-    float q[ROWS][H][E];
-    float weight;
-
-    __device__ __forceinline__ void load(const float *prepared, const element::u8 *head_weights, u64 weight_first,
-                                         u64 row_stride, u64 head_stride, int lane) {
-#pragma unroll
-        for (int row = 0; row < ROWS; ++row) {
-#pragma unroll
-            for (int head = 0; head < H; ++head) lane_columns(prepared + (row * H + head) * W, lane, q[row][head]);
-        }
-        weight = 1.0f;
-        if constexpr (SEISMIC_DIM_HW != 0) {
-            const int head = lane % SPREAD_HEADS;
-            if (head < H)
-                weight = element::at<Act>(head_weights, weight_first +
-                                                            static_cast<u64>(lane / SPREAD_HEADS / KEYS) * row_stride +
-                                                            static_cast<u64>(head) * head_stride);
+        for (int i = 0; i < STAGE_LOADS; ++i) {
+            const int at = i * 256 + thread;
+            const u64 ordinal = first + at / W4;
+            ahead[i] = ordinal < listed
+                           ? reinterpret_cast<const float4 *>(slab::row(keys, static_cast<u64>(rows.row(ordinal)),
+                                                                        slab_rows, W * sizeof(float)))[at % W4]
+                           : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         }
     }
 
-    __device__ __forceinline__ float scores(const float (*k)[E], int lane) const {
-        float part[32];
+    __device__ __forceinline__ void store(unsigned short *stage, int thread) const {
 #pragma unroll
-        for (int slot = 0; slot < 32; ++slot) {
-            const int pair = slot / SPREAD_HEADS;
-            const int head = slot % SPREAD_HEADS;
-            part[slot] = 0.0f;
-            if (head < H) {
-#pragma unroll
-                for (int i = 0; i < E; ++i)
-                    part[slot] = __fmaf_rn(q[pair / KEYS][head][i], k[pair % KEYS][i], part[slot]);
-            }
+        for (int i = 0; i < STAGE_LOADS; ++i) {
+            const int at = i * 256 + thread;
+            *reinterpret_cast<uint2 *>(stage + at / W4 * KEY_STRIDE + at % W4 * 4) =
+                make_uint2(seismic_pack_bf16x2(ahead[i].x, ahead[i].y), seismic_pack_bf16x2(ahead[i].z, ahead[i].w));
         }
-        float score = fmaxf(transposed_warp_sums(part, lane), 0.0f) * weight;
-#pragma unroll
-        for (int offset = 1; offset < SPREAD_HEADS; offset <<= 1)
-            score += __shfl_xor_sync(0xffffffffu, score, offset);
-        return score;
     }
 };
 
-template <int COUNT>
-__device__ __forceinline__ bool key_columns(u64 key, int first, int lane, float (&k)[COUNT][E]) {
-    const u64 nearest = __shfl_sync(0xffffffffu, key, first);
-    if (nearest == 0) return false;
+__device__ __forceinline__ float spread_head_sum(const float (&acc)[FRAGMENTS][4], int column, float weight, int lane) {
+    const bool odd = (lane & 4) != 0, high = (lane & 8) != 0;
+    float pair[2];
 #pragma unroll
-    for (int i = 0; i < COUNT; ++i) {
-        const u64 own = __shfl_sync(0xffffffffu, key, first + i);
-        lane_columns(reinterpret_cast<const float *>(own != 0 ? own : nearest), lane, k[i]);
+    for (int i = 0; i < 2; ++i) {
+        const float even_keys = fmaxf(acc[2 * i][column], 0.0f) * weight;
+        const float odd_keys = fmaxf(acc[2 * i + 1][column], 0.0f) * weight;
+        pair[i] = (odd ? odd_keys : even_keys) + __shfl_xor_sync(0xffffffffu, odd ? even_keys : odd_keys, 4);
     }
-    return true;
+    float sum = (high ? pair[1] : pair[0]) + __shfl_xor_sync(0xffffffffu, high ? pair[0] : pair[1], 8);
+    if constexpr (SPREAD_HEADS == 8) sum += __shfl_xor_sync(0xffffffffu, sum, 16);
+    return sum;
 }
 
 } // namespace score
@@ -712,114 +679,137 @@ extern "C" __global__ void indexer_score_rows(SEISMIC_KERNEL_PARAMS) {
 extern "C" __global__ void indexer_score_narrow(SEISMIC_KERNEL_PARAMS) {
     using namespace score;
     if (H > 8 || W > 128) return;
-    extern __shared__ float smem[];
+    extern __shared__ __align__(16) unsigned short key_stages[];
 
     const u64 m = SEISMIC_DIM_M;
     const u64 n = SEISMIC_DIM_N;
-    const int warp = threadIdx.x / 32;
-    const int lane = threadIdx.x % 32;
-    const u64 first_row = static_cast<u64>(blockIdx.y) * 8;
-    const int rows = m - first_row < 8 ? static_cast<int>(m - first_row) : 8;
-    const int warp_keys = 4 * (m > SEISMIC_CONST_VERIFY_ROWS ? 8 : m < 8 ? 8 / static_cast<int>(m) : 1);
-    const u64 block_first = static_cast<u64>(blockIdx.x) * 8 * warp_keys;
-    const u64 first = block_first + warp * warp_keys;
-    const u32 *keys = reinterpret_cast<const u32 *>(SEISMIC_PTR(SEISMIC_BUFFER_KEYS));
-    const element::u8 *head_weights = SEISMIC_PTR(SEISMIC_BUFFER_HEAD_WEIGHTS);
+    const u64 r = SEISMIC_DIM_R;
+    const int thread = threadIdx.x;
+    const int warp = thread / 32;
+    const int lane = thread % 32;
+    const int fragment = lane / 4;
+    const int pair = lane % 4;
+    const u64 first_row = static_cast<u64>(blockIdx.y) * BLOCK_ROWS;
+    const int rows = m - first_row < BLOCK_ROWS ? static_cast<int>(m - first_row) : BLOCK_ROWS;
+    const int warp_first = warp * WARP_ROWS;
+    const u64 first_key = static_cast<u64>(blockIdx.x) * STAGE_KEYS;
+    const u64 stage_step = static_cast<u64>(gridDim.x) * STAGE_KEYS;
     const float scale = element::word_f32(SEISMIC_PARAM_SCALE);
     const float neg_inf = -__int_as_float(0x7f800000);
+    float *exchange = reinterpret_cast<float *>(key_stages + STAGE_VALUES) + warp * W;
+    unsigned *listed_rows = reinterpret_cast<unsigned *>(key_stages + 2 * STAGE_VALUES);
+    unsigned *warp_members = listed_rows + BLOCK_ROWS;
 
-    auto listed_keys = [&](int block_row, int &at) {
-        const u64 listed = indexer::warp_span_row(
-            reinterpret_cast<const int *>(SEISMIC_PTR(SEISMIC_BUFFER_SPANS)) + (first_row + block_row) * SEISMIC_SPANS_STRIDE_0,
-            SEISMIC_DIM_R, SEISMIC_SPANS_STRIDE_1, SEISMIC_SPANS_STRIDE_2, first + lane, lane, at);
-        if (lane >= warp_keys || first + lane >= n) at = -1;
-        return listed < n ? listed : n;
+    auto row_spans = [&](int row) {
+        return reinterpret_cast<const int *>(SEISMIC_PTR(SEISMIC_BUFFER_SPANS)) + (first_row + row) * SEISMIC_SPANS_STRIDE_0;
     };
-    auto run_length = [&](u64 listed) {
-        if (first >= listed) return 0;
-        return listed - first < static_cast<u64>(warp_keys) ? static_cast<int>(listed - first) : warp_keys;
-    };
-    auto key_address = [&](int at) {
-        return at < 0 ? 0ull
-                      : reinterpret_cast<u64>(
-                            slab::row(keys, static_cast<u64>(at), SEISMIC_PARAM_SLAB_ROWS, W * sizeof(float)));
-    };
-    auto put = [&](int block_row, int key, float score) {
-        if (first + key < n)
-            SEISMIC_RESULT_0_OUT.offset((first_row + block_row) * SEISMIC_RESULT_0_STRIDE_0)
-                .put((first + key) * SEISMIC_RESULT_0_STRIDE_1, score);
-    };
+    auto held_row = [&](int half) { return warp_first + (fragment + 8 * half) / SPREAD_HEADS; };
 
-    constexpr int TILES = 8 / PAIRS;
-    int plane[TILES], tile_keys[TILES];
-    bool shared[TILES];
-    unsigned active = 0;
+    unsigned q[DEPTHS][4];
+    float weight[2];
 #pragma unroll
-    for (int tile = 0; tile < TILES; ++tile) {
-        bool clash = false;
-        plane[tile] = -1;
-        tile_keys[tile] = 0;
-        for (int row = tile * PAIRS; row < rows && row < (tile + 1) * PAIRS; ++row) {
-            int at = -1;
-            const u64 listed = listed_keys(row, at);
-            if (listed > block_first) active |= 1u << row;
-            if (at >= 0) {
-                clash |= plane[tile] >= 0 && plane[tile] != at;
-                plane[tile] = at;
-            }
-            if (row % PAIRS == lane / SPREAD_HEADS) tile_keys[tile] = run_length(listed);
+    for (int half = 0; half < 2; ++half) {
+#pragma unroll
+        for (int depth = 0; depth < DEPTHS; ++depth) q[depth][half] = q[depth][half + 2] = 0;
+        const int head = fragment % SPREAD_HEADS;
+        weight[half] = head < H ? 1.0f : 0.0f;
+        if constexpr (SEISMIC_DIM_HW != 0) {
+            if (head < H && held_row(half) < rows)
+                weight[half] = element::at<Act>(SEISMIC_PTR(SEISMIC_BUFFER_HEAD_WEIGHTS),
+                                                (first_row + held_row(half)) * SEISMIC_HEAD_WEIGHTS_STRIDE_0 +
+                                                    static_cast<u64>(head) * SEISMIC_HEAD_WEIGHTS_STRIDE_1);
         }
-        shared[tile] = (tile + 1) * PAIRS <= rows && __all_sync(0xffffffffu, !clash);
+        for (int held = 0; held < 8; ++held) {
+            const int row = warp_first + (held + 8 * half) / SPREAD_HEADS;
+            if (held % SPREAD_HEADS >= H || row >= rows) continue;
+            const QueryHeads queries = SCORE_QUERY_HEADS(first_row + row);
+            queries.prepare(held % SPREAD_HEADS, exchange, lane);
+            __syncwarp();
+            if (held == fragment) {
+#pragma unroll
+                for (int depth = 0; depth < DEPTHS; ++depth) {
+#pragma unroll
+                    for (int eight = 0; eight < 2; ++eight) {
+                        const float2 two = *reinterpret_cast<const float2 *>(exchange + depth * 16 + eight * 8 + pair * 2);
+                        q[depth][half + 2 * eight] = seismic_pack_bf16x2(two.x, two.y);
+                    }
+                }
+            }
+            __syncwarp();
+        }
     }
-
-    for (int prepared = warp; prepared < rows * H; prepared += 8) {
-        const int row = prepared / H;
-        if ((active >> row & 1u) == 0) continue;
-        const QueryHeads queries = SCORE_QUERY_HEADS(first_row + row);
-        queries.prepare(prepared % H, smem + prepared * W, lane);
+    for (int row = warp_first; row < warp_first + WARP_ROWS && row < rows; ++row) {
+        const u64 listed = indexer::warp_listed(row_spans(row), r, SEISMIC_SPANS_STRIDE_1, SEISMIC_SPANS_STRIDE_2, lane);
+        if (lane == 0) listed_rows[row] = static_cast<unsigned>(listed < n ? listed : n);
     }
     __syncthreads();
 
+    unsigned remaining = 0xffffffffu >> (32 - rows);
+    while (remaining != 0) {
+        int leader = -1;
+        for (int row = 0; row < rows; ++row)
+            if ((remaining >> row & 1u) != 0 && (leader < 0 || listed_rows[row] > listed_rows[leader])) leader = row;
+        unsigned members = 0;
+        for (int row = warp_first; row < warp_first + WARP_ROWS && row < rows; ++row)
+            if ((remaining >> row & 1u) != 0 &&
+                indexer::warp_list_prefix(row_spans(row), row_spans(leader), r, SEISMIC_SPANS_STRIDE_1,
+                                          SEISMIC_SPANS_STRIDE_2, lane))
+                members |= 1u << row;
+        if (lane == 0) warp_members[warp] = members;
+        __syncthreads();
 #pragma unroll
-    for (int tile = 0; tile < TILES; ++tile) {
-        if (shared[tile]) {
-            RowQueries<PAIRS> queries;
-            queries.load(smem + tile * PAIRS * H * W, head_weights,
-                         (first_row + tile * PAIRS) * SEISMIC_HEAD_WEIGHTS_STRIDE_0, SEISMIC_HEAD_WEIGHTS_STRIDE_0,
-                         SEISMIC_HEAD_WEIGHTS_STRIDE_1, lane);
-            const u64 key = key_address(plane[tile]);
-            const int slot = lane % SPREAD_HEADS;
-            for (int j = 0; j < warp_keys; j += KEY_BATCH) {
-                float score = neg_inf;
-                float k[KEY_BATCH][E];
-                if (key_columns(key, j, lane, k)) {
+        for (int other = 0; other < 8; ++other) remaining &= ~warp_members[other];
+        __syncthreads();
+
+        KeyStages stages{reinterpret_cast<const u32 *>(SEISMIC_PTR(SEISMIC_BUFFER_KEYS)), SEISMIC_PARAM_SLAB_ROWS,
+                         indexer::AscendingRows(row_spans(leader), SEISMIC_SPANS_STRIDE_1, SEISMIC_SPANS_STRIDE_2),
+                         listed_rows[leader]};
+        u64 row_listed[2] = {0, 0};
 #pragma unroll
-                    for (int b = 0; b < KEY_BATCH; ++b) {
-                        const float total = queries.scores(k + b, lane);
-                        if (slot == b && j + b < tile_keys[tile]) score = scale * total;
+        for (int half = 0; half < 2; ++half)
+            if (held_row(half) < rows) row_listed[half] = listed_rows[held_row(half)];
+        int buffer = 0;
+        if (first_key < stages.listed) {
+            stages.load(first_key, thread);
+            stages.store(key_stages, thread);
+        }
+        __syncthreads();
+        for (u64 first = first_key; first < n; first += stage_step) {
+            const bool scored = first < stages.listed;
+            const bool more = first + stage_step < stages.listed;
+            float acc[FRAGMENTS][4];
+#pragma unroll
+            for (int n8 = 0; n8 < FRAGMENTS; ++n8) acc[n8][0] = acc[n8][1] = acc[n8][2] = acc[n8][3] = 0.0f;
+            if (more) stages.load(first + stage_step, thread);
+            if (scored && members != 0) {
+                const unsigned short *held = key_stages + buffer * STAGE_VALUES + fragment * KEY_STRIDE + pair * 2;
+#pragma unroll
+                for (int depth = 0; depth < DEPTHS; ++depth) {
+#pragma unroll
+                    for (int n8 = 0; n8 < FRAGMENTS; ++n8) {
+                        const unsigned short *key = held + n8 * 8 * KEY_STRIDE + depth * 16;
+                        const unsigned k[2] = {*reinterpret_cast<const unsigned *>(key),
+                                               *reinterpret_cast<const unsigned *>(key + 8)};
+                        seismic_mma_m16n8k16_bf16(acc[n8], q[depth], k);
                     }
                 }
-                if (slot < KEY_BATCH) put(tile * PAIRS + lane / SPREAD_HEADS, j + slot, score);
             }
-            continue;
-        }
-        for (int row = tile * PAIRS; row < rows && row < (tile + 1) * PAIRS; ++row) {
-            int at = -1;
-            const int row_keys = run_length(listed_keys(row, at));
-            RowQueries<1> queries;
-            if (row_keys > 0)
-                queries.load(smem + row * H * W, head_weights, (first_row + row) * SEISMIC_HEAD_WEIGHTS_STRIDE_0,
-                             SEISMIC_HEAD_WEIGHTS_STRIDE_0, SEISMIC_HEAD_WEIGHTS_STRIDE_1, lane);
-            const u64 key = key_address(at);
-            const int pair = lane / SPREAD_HEADS;
-            for (int j = 0; j < warp_keys; j += PAIRS) {
-                float score = neg_inf;
-                float k[PAIRS][E];
-                if (key_columns(key, j, lane, k)) {
-                    const float total = queries.scores(k, lane);
-                    if (j + pair < row_keys) score = scale * total;
+            if (more) stages.store(key_stages + (1 - buffer) * STAGE_VALUES, thread);
+            if (members != 0) {
+#pragma unroll
+                for (int column = 0; column < 4; ++column) {
+                    const float total = scored ? spread_head_sum(acc, column, weight[column / 2], lane) : 0.0f;
+                    const int row = held_row(column / 2);
+                    const u64 ordinal = first + fragment % 4 * 8 + pair * 2 + column % 2;
+                    if (fragment < 4 * (8 / SPREAD_HEADS) && (members >> row & 1u) != 0 && ordinal < n)
+                        SEISMIC_RESULT_0_OUT.offset((first_row + row) * SEISMIC_RESULT_0_STRIDE_0)
+                            .put(ordinal * SEISMIC_RESULT_0_STRIDE_1,
+                                 ordinal < row_listed[column / 2] ? scale * total : neg_inf);
                 }
-                if (lane % SPREAD_HEADS == 0 && j + pair < warp_keys) put(row, j + pair, score);
+            }
+            if (scored) {
+                __syncthreads();
+                buffer = 1 - buffer;
             }
         }
     }

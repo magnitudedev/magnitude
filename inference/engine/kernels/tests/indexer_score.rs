@@ -379,6 +379,10 @@ fn indexer_scores_of_narrow_heads_equal_the_reference_scores() {
     for (h, weighted, seed) in [(4, false, 43), (3, true, 44), (8, true, 45)] {
         check(&Case::prefix_lists(45, 1300, h, weighted, seed), &format!("prefix lists h{h}"));
     }
+    let requests = Case::listing_with_shape(45, 900, 4, 32, 64, false, 48, |row| {
+        scattered_spans(900 - 11 * row, 48 + row as u64 / 9)
+    });
+    check(&requests, "nine rows a request");
 }
 
 #[test]
