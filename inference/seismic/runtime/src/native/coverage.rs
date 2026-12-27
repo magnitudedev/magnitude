@@ -949,8 +949,8 @@ impl<'m> Subject<'m> {
             .expect("a subject's entry has a native implementation")
     }
 
-    /// [`NativeImplementation::search_statics`] of `implementation`, once per
-    /// `fixed`.
+    /// [`NativeImplementation::search_statics`] of `implementation` on the
+    /// backend's floor, once per `fixed`.
     fn statics(
         &self,
         implementation: &'m NativeImplementation,
@@ -968,8 +968,9 @@ impl<'m> Subject<'m> {
             .entry((Bound::of(implementation), key))
             .or_insert_with(|| {
                 implementation
+                    .at_device(&seismic_lang::device::BackendFloor(implementation.backend))
                     .search_statics(fixed)
-                    .expect("an implementation at bindings reads no element")
+                    .expect("an implementation at bindings on a device reads no element")
             })
             .clone()
     }

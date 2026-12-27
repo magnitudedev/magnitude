@@ -276,10 +276,11 @@ mod tests {
     /// under the declared defaults, a replay of a configuration recorded at
     /// other values, and a replay that recorded none of it. The pinned
     /// configuration keeps its statics alone. Each implementation is the
-    /// one tuning resolves, at its element bindings (a declaration whose
-    /// `where` reads its weights' forms, `form(QW, PACK)`, admits nothing
-    /// unbound), keyed at statics its own search admits, so the test
-    /// follows its declaration's statics.
+    /// one tuning resolves, at its element bindings on the Metal floor (a
+    /// declaration whose `where` reads its weights' forms, `form(QW, PACK)`,
+    /// or the device, `device.tensor_ops`, admits nothing unbound), keyed at
+    /// statics its own search admits, so the test follows its declaration's
+    /// statics.
     #[test]
     fn a_unit_fixed_at_a_parameter_resolves_under_every_pin() {
         // What a decision was, where it was not the one expected.
