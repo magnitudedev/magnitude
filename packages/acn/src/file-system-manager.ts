@@ -135,6 +135,8 @@ export interface FileSystemManager {
     path: string,
     options?: { readonly expandHome?: boolean },
   ) => Effect.Effect<AbsolutePath, InvalidDirectoryPath>
+  /** The path with every link followed, or the path as given when it cannot be resolved. */
+  readonly followLinks: (path: AbsolutePath) => Effect.Effect<AbsolutePath>
   readonly inspectDirectory: (path: DirectoryPath) => Effect.Effect<DirectoryInspection>
   readonly inspectPath: (path: AbsolutePath) => Effect.Effect<PathInspection>
   readonly openDirectory: (path: DirectoryPath) => Effect.Effect<
@@ -624,6 +626,10 @@ export const FileSystemManagerLive: Layer.Layer<
         )
       },
       resolveHostPath,
+      followLinks: (path) => fs.realPath(path).pipe(
+        Effect.flatMap(Schema.decodeUnknown(AbsolutePathSchema)),
+        Effect.orElseSucceed(() => path),
+      ),
       inspectDirectory,
       inspectPath,
       openDirectory: Effect.fn("acn.file-system-manager.open-directory")(function* (cwd) {
