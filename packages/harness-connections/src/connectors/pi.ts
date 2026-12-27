@@ -1,7 +1,19 @@
 import { Effect, Option } from "effect"
 import { isExecutableFile } from "../executable"
 import type { HarnessConnectionPaths } from "../paths"
-import { CHAT_COMPLETIONS_API, LOCAL_TOKEN, OPENAI_BASE_URL, defineConnector, magnitudeSelection, readOr, qualifiedModelSelection, removeJsoncPaths, splitQualifiedModelSelection, updateJsonc, writeIfChanged } from "../shared"
+import {
+  CHAT_COMPLETIONS_API,
+  LOCAL_TOKEN,
+  OPENAI_BASE_URL,
+  captureProviderSelection,
+  defineConnector,
+  magnitudeSelection,
+  readOr,
+  removeJsoncPaths,
+  restoreProviderSelection,
+  updateJsonc,
+  writeIfChanged,
+} from "../shared"
 import type { HarnessCompanionPackage, HarnessConnectionSpec } from "../contract"
 import { modelInput, modelMaxTokens, zeroCost } from "../model-fields"
 import { hasReasoning, projectReasoningControls } from "../reasoning"
@@ -72,11 +84,11 @@ export const makePiConnector = (
     ]]))
     if (Option.isNone(spec.model)) return Option.none()
     const { text: settingsSource, settings } = yield* readPiSettings(paths.piSettings)
-    const provider = Option.getOrUndefined(settings.defaultProvider)
-    const model = provider === PI_PROVIDER_ID
-      ? Option.none()
-      : qualifiedModelSelection(provider, Option.getOrUndefined(settings.defaultModel))
-    const restore = provider !== PI_PROVIDER_ID && Option.isNone(model) && provider ? { model, provider } : { model }
+    const restore = captureProviderSelection(
+      Option.getOrUndefined(settings.defaultProvider),
+      Option.getOrUndefined(settings.defaultModel),
+      PI_PROVIDER_ID,
+    )
     yield* writeIfChanged(paths.piSettings, settingsSource, updateJsonc(settingsSource, [
       [["defaultProvider"], PI_PROVIDER_ID],
       [["defaultModel"], spec.model.value],
@@ -86,12 +98,10 @@ export const makePiConnector = (
   disconnect: (spec) => Effect.gen(function* () {
     const { text: settingsSource, settings } = yield* readPiSettings(paths.piSettings)
     if (Option.contains(settings.defaultProvider, PI_PROVIDER_ID) && Option.isSome(spec.restore)) {
-      const { model, provider } = spec.restore.value
-      const previous = Option.match(model, { onNone: () => undefined, onSome: splitQualifiedModelSelection })
-      const previousProvider = previous?.provider ?? provider
+      const { provider, model } = restoreProviderSelection(spec.restore.value, PI_PROVIDER_ID)
       yield* writeIfChanged(paths.piSettings, settingsSource, updateJsonc(settingsSource, [
-        [["defaultProvider"], previousProvider === PI_PROVIDER_ID ? undefined : previousProvider],
-        [["defaultModel"], previousProvider === PI_PROVIDER_ID ? undefined : previous?.model],
+        [["defaultProvider"], provider],
+        [["defaultModel"], model],
       ]))
     }
     const source = yield* readOr(paths.piModels, "{}\n")

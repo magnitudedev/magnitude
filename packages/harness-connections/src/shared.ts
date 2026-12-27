@@ -15,7 +15,7 @@ import { parseDocument } from "yaml"
 import { writeFileAtomic } from "./configuration-file"
 import * as Command from "@effect/platform/Command"
 import { findExecutable, harnessCommand } from "./executable"
-import type { HarnessConnector } from "./contract"
+import type { HarnessConnector, HarnessRestore } from "./contract"
 
 export const OPENAI_BASE_URL = new URL("v1", MAGNITUDE_INFERENCE_BASE_URL).href.replace(/\/$/, "")
 export const CODEX_PROXY_BASE_URL = MAGNITUDE_CODEX_PROXY_BASE_URL.replace(/\/$/, "")
@@ -64,6 +64,14 @@ export const qualifiedModelSelection = (provider: unknown, model: unknown): Opti
     ? Option.some(`${provider}/${model}`)
     : Option.none()
 
+export const captureProviderSelection = (provider: unknown, model: unknown, ownedProvider: string): HarnessRestore => {
+  if (typeof provider !== "string" || provider.length === 0 || provider === ownedProvider) {
+    return { model: Option.none() }
+  }
+  const selection = qualifiedModelSelection(provider, model)
+  return Option.isNone(selection) ? { model: selection, provider } : { model: selection }
+}
+
 export const splitQualifiedModelSelection = (
   selection: string,
 ): { readonly provider: string; readonly model: string } | undefined => {
@@ -71,6 +79,15 @@ export const splitQualifiedModelSelection = (
   return separator <= 0 || separator === selection.length - 1
     ? undefined
     : { provider: selection.slice(0, separator), model: selection.slice(separator + 1) }
+}
+
+export const restoreProviderSelection = (
+  restore: HarnessRestore,
+  ownedProvider: string,
+): { readonly provider?: string; readonly model?: string } => {
+  const previous = Option.match(restore.model, { onNone: () => undefined, onSome: splitQualifiedModelSelection })
+  const provider = previous?.provider ?? restore.provider
+  return provider === undefined || provider === ownedProvider ? {} : previous ?? { provider }
 }
 
 export const tomlTopLevelValue = (source: string, key: string): unknown => {

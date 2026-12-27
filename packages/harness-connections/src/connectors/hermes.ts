@@ -9,14 +9,14 @@ import {
   HERMES_PROXY_BASE_URL,
   LOCAL_HERMES_MODEL_PREFIX,
   LOCAL_TOKEN,
+  captureProviderSelection,
   defineConnector,
   hermesLocalModelId,
   magnitudeSelection,
   readOr,
-  qualifiedModelSelection,
   removeOwnedYaml,
   removeYamlPaths,
-  splitQualifiedModelSelection,
+  restoreProviderSelection,
   updateYaml,
   valueAt,
   writeIfChanged,
@@ -264,15 +264,11 @@ export const makeHermesConnector = (paths: HarnessConnectionPaths, baseUrl = HER
     const changes: Array<readonly [ReadonlyArray<string>, unknown]> = [[
       ["providers", "magnitude"], hermesProviderConfig(spec.models, baseUrl),
     ]]
-    const restore = Option.map(spec.model, () => {
-      const provider = valueAt(existing, ["model", "provider"])
-      if (provider === HERMES_PROVIDER_ID) return { model: Option.none() }
-      const model = qualifiedModelSelection(provider, valueAt(existing, ["model", "default"]))
-      return {
-        model,
-        ...(Option.isNone(model) && typeof provider === "string" && provider.length > 0 ? { provider } : {}),
-      }
-    })
+    const restore = Option.map(spec.model, () => captureProviderSelection(
+      valueAt(existing, ["model", "provider"]),
+      valueAt(existing, ["model", "default"]),
+      HERMES_PROVIDER_ID,
+    ))
     if (Option.isSome(spec.model)) {
       changes.push(
         [["model", "provider"], HERMES_PROVIDER_ID],
@@ -306,16 +302,14 @@ export const makeHermesConnector = (paths: HarnessConnectionPaths, baseUrl = HER
     if (valueAt(current, ["model", "provider"]) !== HERMES_PROVIDER_ID || Option.isNone(spec.restore)) {
       return writeIfChanged(paths.hermes, source, withoutProvider)
     }
-    const { model, provider } = spec.restore.value
-    const previous = Option.match(model, { onNone: () => undefined, onSome: splitQualifiedModelSelection })
-    const previousProvider = previous?.provider ?? provider
-    const restored = previousProvider === undefined || previousProvider === HERMES_PROVIDER_ID
+    const { provider, model } = restoreProviderSelection(spec.restore.value, HERMES_PROVIDER_ID)
+    const restored = provider === undefined
       ? removeYamlPaths(withoutProvider, [["model", "provider"], ["model", "default"]])
-      : previous === undefined
-        ? updateYaml(removeYamlPaths(withoutProvider, [["model", "default"]]), [[["model", "provider"], previousProvider]])
+      : model === undefined
+        ? updateYaml(removeYamlPaths(withoutProvider, [["model", "default"]]), [[["model", "provider"], provider]])
         : updateYaml(withoutProvider, [
-            [["model", "provider"], previous.provider],
-            [["model", "default"], previous.model],
+            [["model", "provider"], provider],
+            [["model", "default"], model],
           ])
     return writeIfChanged(
       paths.hermes,
