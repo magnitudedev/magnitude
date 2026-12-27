@@ -25,6 +25,8 @@ import {
 import { parseDocument } from "yaml"
 import type { HarnessConnectionSpec } from "../contract"
 
+const HERMES_PROVIDER_ID = "custom:magnitude"
+
 // Local Hermes Desktop product display names from NousResearch/hermes-agent `apps/desktop/product-identity.cjs`
 // (excluding remote-only "Hermes Light", which carries no local agent or config).
 const HERMES_DESKTOP_PRODUCTS = [
@@ -248,7 +250,7 @@ export const makeHermesConnector = (paths: HarnessConnectionPaths, baseUrl = HER
   configurationFiles: [paths.hermes],
   selectedModel: readOr(paths.hermes, "{}\n").pipe(Effect.map((source) => {
     const document = parseDocument(source.trim() === "" ? "{}\n" : source).toJS()
-    if (valueAt(document, ["model", "provider"]) !== "custom:magnitude") return Option.none()
+    if (valueAt(document, ["model", "provider"]) !== HERMES_PROVIDER_ID) return Option.none()
     const raw = valueAt(document, ["model", "default"])
     return Option.orElse(
       magnitudeSelection(raw, LOCAL_HERMES_MODEL_PREFIX),
@@ -264,6 +266,7 @@ export const makeHermesConnector = (paths: HarnessConnectionPaths, baseUrl = HER
     ]]
     const restore = Option.map(spec.model, () => {
       const provider = valueAt(existing, ["model", "provider"])
+      if (provider === HERMES_PROVIDER_ID) return { model: Option.none() }
       const model = qualifiedModelSelection(provider, valueAt(existing, ["model", "default"]))
       return {
         model,
@@ -272,7 +275,7 @@ export const makeHermesConnector = (paths: HarnessConnectionPaths, baseUrl = HER
     })
     if (Option.isSome(spec.model)) {
       changes.push(
-        [["model", "provider"], "custom:magnitude"],
+        [["model", "provider"], HERMES_PROVIDER_ID],
         [["model", "default"], hermesLocalModelId(spec.model.value)],
       )
     }
@@ -300,21 +303,20 @@ export const makeHermesConnector = (paths: HarnessConnectionPaths, baseUrl = HER
       }
     }
     const withoutProvider = removeYamlPaths(withoutOverrides, [["providers", "magnitude"]])
-    if (valueAt(current, ["model", "provider"]) !== "custom:magnitude" || Option.isNone(spec.restore)) {
+    if (valueAt(current, ["model", "provider"]) !== HERMES_PROVIDER_ID || Option.isNone(spec.restore)) {
       return writeIfChanged(paths.hermes, source, withoutProvider)
     }
     const { model, provider } = spec.restore.value
-    const previous = Option.flatMap(model, (selection) =>
-      Option.fromNullable(splitQualifiedModelSelection(selection)))
-    const restored = Option.match(previous, {
-      onNone: () => provider === undefined
-        ? removeYamlPaths(withoutProvider, [["model", "provider"], ["model", "default"]])
-        : updateYaml(removeYamlPaths(withoutProvider, [["model", "default"]]), [[["model", "provider"], provider]]),
-      onSome: ({ provider, model }) => updateYaml(withoutProvider, [
-        [["model", "provider"], provider],
-        [["model", "default"], model],
-      ]),
-    })
+    const previous = Option.match(model, { onNone: () => undefined, onSome: splitQualifiedModelSelection })
+    const previousProvider = previous?.provider ?? provider
+    const restored = previousProvider === undefined || previousProvider === HERMES_PROVIDER_ID
+      ? removeYamlPaths(withoutProvider, [["model", "provider"], ["model", "default"]])
+      : previous === undefined
+        ? updateYaml(removeYamlPaths(withoutProvider, [["model", "default"]]), [[["model", "provider"], previousProvider]])
+        : updateYaml(withoutProvider, [
+            [["model", "provider"], previous.provider],
+            [["model", "default"], previous.model],
+          ])
     return writeIfChanged(
       paths.hermes,
       source,

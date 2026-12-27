@@ -1436,6 +1436,34 @@ describe("HarnessConnection model-set behavior", () => {
     }).pipe(Effect.provide([BunContext.layer, FetchHttpClient.layer, BunSqliteDriverLayer]))))
   })
 
+  it.each([
+    ["pi", "piSettings", readJson, "magnitude", { defaultProvider: "magnitude" }],
+    ["hermes", "hermes", readYaml, "custom:magnitude", { model: { provider: "custom:magnitude" } }],
+  ] as const)("does not restore Magnitude's own provider on %s disconnect", async (id, configPath, readConfig, provider, original) => {
+    await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "magnitude-own-provider-" })
+      const paths = fixturePaths(root)
+      const file = paths[configPath]
+      yield* writeFixtures({ [file]: stringifyJson({ theme: "dark", ...original }) })
+      const service = yield* installedService(paths)
+      const harness = HarnessIdSchema.make(id)
+
+      yield* service.connect(harness, { model: Option.some(model) })
+      const manifest = readJson(yield* fs.readFileString(paths.manifest)) as {
+        connections: Array<{ restore: { provider?: string } }>
+      }
+      expect(manifest.connections[0]?.restore).toEqual({})
+
+      // Recreate a receipt written before the guard was added.
+      manifest.connections[0]!.restore = { provider }
+      yield* fs.writeFileString(paths.manifest, stringifyJson(manifest))
+      yield* service.disconnect(harness)
+
+      expect(readConfig(yield* fs.readFileString(file))).toEqual({ theme: "dark" })
+    }).pipe(Effect.provide([BunContext.layer, FetchHttpClient.layer, BunSqliteDriverLayer]))))
+  })
+
   it("persists model selection and restores it on disconnect", async () => {
     await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem

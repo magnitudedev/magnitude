@@ -9,6 +9,8 @@ import { makePiCompanion } from "./pi-package"
 import { readPiSettings } from "./pi-settings"
 export { PI_COMPANION_EXTENSION_PATH, PI_COMPANION_PACKAGE_IDENTITY, makePiCompanion, piPackageExtensionEnabled } from "./pi-package"
 
+const PI_PROVIDER_ID = "magnitude"
+
 const PI_THINKING_SURFACE = {
   controls: ["off", "minimal", "low", "medium", "high", "xhigh", "max"],
   off: "off",
@@ -60,39 +62,39 @@ export const makePiConnector = (
   ...(options.companion ? { companion: options.companion } : options.packageSource ? { companion: makePiCompanion(paths, options.packageSource) } : {}),
   configurationFiles: [paths.piModels, paths.piSettings],
   selectedModel: readPiSettings(paths.piSettings).pipe(Effect.map(({ settings }) =>
-    Option.contains(settings.defaultProvider, "magnitude")
+    Option.contains(settings.defaultProvider, PI_PROVIDER_ID)
       ? magnitudeSelection(Option.getOrUndefined(settings.defaultModel), "")
       : Option.none())),
   connect: (spec) => Effect.gen(function* () {
     const source = yield* readOr(paths.piModels, "{}\n")
     yield* writeIfChanged(paths.piModels, source, updateJsonc(source, [[
-      ["providers", "magnitude"], piProviderConfig(spec.models, options.baseUrl),
+      ["providers", PI_PROVIDER_ID], piProviderConfig(spec.models, options.baseUrl),
     ]]))
     if (Option.isNone(spec.model)) return Option.none()
     const { text: settingsSource, settings } = yield* readPiSettings(paths.piSettings)
     const provider = Option.getOrUndefined(settings.defaultProvider)
-    const model = qualifiedModelSelection(provider, Option.getOrUndefined(settings.defaultModel))
-    const restore = {
-      model,
-      ...(Option.isNone(model) && provider ? { provider } : {}),
-    }
+    const model = provider === PI_PROVIDER_ID
+      ? Option.none()
+      : qualifiedModelSelection(provider, Option.getOrUndefined(settings.defaultModel))
+    const restore = provider !== PI_PROVIDER_ID && Option.isNone(model) && provider ? { model, provider } : { model }
     yield* writeIfChanged(paths.piSettings, settingsSource, updateJsonc(settingsSource, [
-      [["defaultProvider"], "magnitude"],
+      [["defaultProvider"], PI_PROVIDER_ID],
       [["defaultModel"], spec.model.value],
     ]))
     return Option.some(restore)
   }),
   disconnect: (spec) => Effect.gen(function* () {
     const { text: settingsSource, settings } = yield* readPiSettings(paths.piSettings)
-    if (Option.contains(settings.defaultProvider, "magnitude") && Option.isSome(spec.restore)) {
+    if (Option.contains(settings.defaultProvider, PI_PROVIDER_ID) && Option.isSome(spec.restore)) {
       const { model, provider } = spec.restore.value
       const previous = Option.match(model, { onNone: () => undefined, onSome: splitQualifiedModelSelection })
+      const previousProvider = previous?.provider ?? provider
       yield* writeIfChanged(paths.piSettings, settingsSource, updateJsonc(settingsSource, [
-        [["defaultProvider"], previous?.provider ?? provider],
-        [["defaultModel"], previous?.model],
+        [["defaultProvider"], previousProvider === PI_PROVIDER_ID ? undefined : previousProvider],
+        [["defaultModel"], previousProvider === PI_PROVIDER_ID ? undefined : previous?.model],
       ]))
     }
     const source = yield* readOr(paths.piModels, "{}\n")
-    yield* writeIfChanged(paths.piModels, source, removeJsoncPaths(source, [["providers", "magnitude"]]))
+    yield* writeIfChanged(paths.piModels, source, removeJsoncPaths(source, [["providers", PI_PROVIDER_ID]]))
   }),
 })
