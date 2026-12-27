@@ -37,6 +37,8 @@ pub const LOW_LATENCY_THRESHOLD_BYTES: usize = 128 * 1024;
 
 /// Cache-line stride (bytes) for per-rank epoch words (prevents false sharing).
 const EPOCH_WORD_STRIDE: usize = 64;
+/// Each seismic_argmax_f32 block writes one f32 score and one u32 local index.
+const ARGMAX_ROW_BYTES: usize = 8;
 
 /// Ping-pong sub-buffers per ring slot so multi-step graphs (`steps_per_graph > 1`)
 /// are race-free by construction without an extra barrier.
@@ -2247,8 +2249,7 @@ pub struct CudaCollectiveGroup {
     stream_prefill: [Option<PrefillStaging>; PING_PONG_SUBSLOTS],
     stream_prefill_done: Vec<[PeerEvent; PING_PONG_SUBSLOTS]>,
     stream_prefill_used: [bool; PING_PONG_SUBSLOTS],
-    /// Portable mapped 64B-aligned `(max_val: f32, local_idx: u32)` per-rank
-    /// staging for zero-DtoH device-side greedy readout.
+    /// Each rank owns one mapped cache line of (score, local index) pairs.
     argmax_stage: Option<PortableMapped>,
     argmax_stage_dev_ptrs: Vec<u64>,
     argmax_done_events: Vec<PeerEvent>,
@@ -4260,6 +4261,9 @@ impl CudaCollectiveGroup {
         Ok(())
     }
 
+    /// Number of greedy rows that fit in a rank's existing mapped cache line.
+    pub const MAX_ARGMAX_ROWS: usize = EPOCH_WORD_STRIDE / ARGMAX_ROW_BYTES;
+
     /// Enqueue 1-block device-side `argmax_f32` directly onto each participating
     /// rank's compute stream, writing `(max_val: f32, local_idx: u32)` into
     /// pinned host-mapped memory and recording `argmax_done_events[rank]`.
@@ -4274,6 +4278,28 @@ impl CudaCollectiveGroup {
         counts: &[usize],
         streams: &[*mut c_void],
     ) -> Result<(), CollectiveError> {
+        // SAFETY: the single-row contract is the rows=1 case.
+        unsafe { self.enqueue_argmax_rows_f32_on_streams(logit_ptrs, counts, 1, streams) }
+    }
+
+    /// Enqueue one block per row, recording one completion event per active rank.
+    ///
+    /// # Safety
+    /// Each present pointer must address `rows` contiguous rows of `counts[r]`
+    /// f32 logits on rank r. Its stream must belong to that context. Keep the
+    /// buffers live and staging exclusive until `wait_argmax_f32` completes.
+    pub unsafe fn enqueue_argmax_rows_f32_on_streams(
+        &self,
+        logit_ptrs: &[Option<u64>],
+        counts: &[usize],
+        rows: usize,
+        streams: &[*mut c_void],
+    ) -> Result<(), CollectiveError> {
+        if !(1..=Self::MAX_ARGMAX_ROWS).contains(&rows) {
+            return Err(CollectiveError::InvalidShape(format!(
+                "argmax row count {rows} outside 1..={}", Self::MAX_ARGMAX_ROWS
+            )));
+        }
         let ranks = self.ranks();
         if logit_ptrs.len() != ranks || counts.len() != ranks || streams.len() != ranks {
             return Err(CollectiveError::RankCountMismatch {
@@ -4303,7 +4329,7 @@ impl CudaCollectiveGroup {
             unsafe {
                 self.contexts[rank].launch_kernel(
                     &self.kernels[rank].argmax_f32,
-                    [1, 1, 1],
+                    [rows as u32, 1, 1],
                     [BLOCK_THREADS, 1, 1],
                     0,
                     stream,
@@ -4334,6 +4360,16 @@ impl CudaCollectiveGroup {
 
     /// Read `(max_val, local_idx)` from pinned host-mapped memory for `rank`.
     pub fn read_argmax_f32(&self, rank: usize) -> Result<(f32, u32), CollectiveError> {
+        self.read_argmax_row_f32(rank, 0)
+    }
+
+    /// Read a local winner after the corresponding rank's argmax has completed.
+    pub fn read_argmax_row_f32(&self, rank: usize, row: usize) -> Result<(f32, u32), CollectiveError> {
+        if row >= Self::MAX_ARGMAX_ROWS {
+            return Err(CollectiveError::InvalidShape(format!(
+                "argmax row {row} exceeds staging capacity"
+            )));
+        }
         if rank >= self.ranks() {
             return Err(CollectiveError::RankCountMismatch {
                 expected: self.ranks(),
@@ -4345,7 +4381,7 @@ impl CudaCollectiveGroup {
             .as_ref()
             .ok_or_else(|| CollectiveError::Backend("argmax staging unavailable".into()))?;
         unsafe {
-            let base = stage.host_ptr().add(rank * EPOCH_WORD_STRIDE);
+            let base = stage.host_ptr().add(rank * EPOCH_WORD_STRIDE + row * ARGMAX_ROW_BYTES);
             let val = std::ptr::read_volatile(base.cast::<f32>());
             let idx = std::ptr::read_volatile(base.add(4).cast::<u32>());
             Ok((val, idx))

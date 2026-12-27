@@ -93,7 +93,7 @@ use seismic::{
     NativeGraphSlot, NativePort, NativeQueue, NativeTimelinePort, Pool, PoolCharges, Table, Tensor,
     WorkflowTensor,
 };
-use seismic_collectives::{CollectiveDType, CollectiveWirePrecision, FailedRankDisposition};
+use seismic_collectives::{CollectiveDType, CollectiveWirePrecision, CudaCollectiveGroup, FailedRankDisposition};
 use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -18834,6 +18834,12 @@ impl ShardedMeshExecutor {
                 None
             };
 
+        // Use the same decision for launch and readback. Larger verification
+        // batches keep the host reduction instead of splitting the launch.
+        let argmax_streams = streams.as_deref().filter(|_| {
+            !collect_full_logits && out_rows <= CudaCollectiveGroup::MAX_ARGMAX_ROWS
+        });
+
         // Prepare the whole-step gate BEFORE enqueuing any async control
         // uploads so a quarantined slot fails immediately without touching any
         // GPU stream.
@@ -20135,20 +20141,21 @@ impl ShardedMeshExecutor {
                     &mut any_unfenced,
                 )?;
 
-                if !collect_full_logits && out_rows == 1 {
-                    if let Some(cuda_streams) = streams.as_deref() {
-                        unsafe {
-                            self.device_group
-                                .collectives()
-                                .enqueue_argmax_f32_on_streams(
-                                    &logit_ptrs,
-                                    &logit_counts,
-                                    cuda_streams,
-                                )
-                                .map_err(|e| format!("enqueue device argmax: {e}"))?;
-                        }
-                        argmax_enqueued = true;
+                if let Some(cuda_streams) = argmax_streams {
+                    let cuda = self.device_group.collectives().as_cuda().expect("CUDA streams");
+                    // SAFETY: Each active readout exports [out_rows, vocab_len]
+                    // contiguous f32 logits on its rank's compute stream. The
+                    // readout slots retain the tensors through the argmax fence.
+                    unsafe {
+                        cuda.enqueue_argmax_rows_f32_on_streams(
+                            &logit_ptrs,
+                            &logit_counts,
+                            out_rows,
+                            cuda_streams,
+                        )
+                        .map_err(|e| format!("enqueue device argmax: {e}"))?;
                     }
+                    argmax_enqueued = true;
                 }
                 Ok(logit_tensors)
             })();
@@ -20286,9 +20293,8 @@ impl ShardedMeshExecutor {
         // 8. Readout BEFORE committing KV state so any fallible host readout or
         //    output-slot recycling failure aborts `advance` and returns the
         //    unadvanced sequence (a retry can never double-append input tokens).
-        //    - `collect_full_logits == false`: read 8 bytes/rank from pinned mapped
-        //      argmax staging (zero DtoH, zero CPU exp/softmax), or read host-staged
-        //      logits on non-CUDA `HostStagedCrossBackend` groups.
+        //    - Greedy CUDA reads 8 mapped bytes per participating rank and row.
+        //      Other backends and oversized batches reduce full rows on the host.
         //    - `collect_full_logits == true`: full-logit DtoH + exact GlobalLogitReduction.
         let t4 = Instant::now();
         let captured_features: Result<Option<crate::FeatureRows>, String> = if capture_features {
@@ -20316,7 +20322,7 @@ impl ShardedMeshExecutor {
                 Option<Vec<Vec<f32>>>,
             ),
             String,
-        > = if out_rows > 1 {
+        > = if out_rows > 1 && argmax_streams.is_none() {
             (|| {
                 let mut rank_raw: Vec<Option<Vec<u8>>> = Vec::with_capacity(p);
                 for (r_idx, logit_opt) in logit_tensors.iter().enumerate() {
@@ -20404,29 +20410,32 @@ impl ShardedMeshExecutor {
             })()
         } else if !collect_full_logits {
             (|| {
+                let cuda = self.device_group.collectives().as_cuda();
+                let mut tokens = Vec::with_capacity(out_rows);
                 let mut shards = Vec::with_capacity(p);
-                for (r_idx, &active) in argmax_participated.iter().enumerate() {
-                    if !active {
-                        continue;
+                for row in 0..out_rows {
+                    shards.clear();
+                    for (rank, &active) in argmax_participated.iter().enumerate() {
+                        if !active {
+                            continue;
+                        }
+                        let (val, idx) = if let Some(cuda) = cuda {
+                            cuda.read_argmax_row_f32(rank, row)
+                                .map_err(|e| format!("rank {rank} read argmax row {row}: {e}"))?
+                        } else {
+                            // Multi-row host reductions were handled above.
+                            let logits = logit_tensors[rank].as_ref().ok_or_else(|| {
+                                format!("rank {rank} missing host-staged logit tensor")
+                            })?;
+                            let raw = logits.read_to_host()
+                                .map_err(|e| format!("rank {rank} read logits for argmax: {e}"))?;
+                            local_argmax_f32(&raw)
+                        };
+                        shards.push((rank, self.ranks[rank].vocab_start, val, idx));
                     }
-                    let (local_val, local_idx) = if streams.is_some() {
-                        self.device_group
-                            .collectives()
-                            .read_argmax_f32(r_idx)
-                            .map_err(|e| format!("rank {r_idx} read argmax: {e}"))?
-                    } else {
-                        let logit_t = logit_tensors[r_idx].as_ref().ok_or_else(|| {
-                            format!("rank {r_idx} missing host-staged logit tensor")
-                        })?;
-                        let raw_bytes = logit_t
-                            .read_to_host()
-                            .map_err(|e| format!("rank {r_idx} read logits for argmax: {e}"))?;
-                        local_argmax_f32(&raw_bytes)
-                    };
-                    shards.push((r_idx, self.ranks[r_idx].vocab_start, local_val, local_idx));
+                    tokens.push(reduce_shard_argmax(&shards)?);
                 }
-                let best_token = reduce_shard_argmax(&shards)?;
-                Ok((vec![best_token], None, None))
+                Ok((tokens, None, None))
             })()
         } else {
             (|| {
@@ -28957,6 +28966,92 @@ mod tests {
             1,
             "already-started worker 0 must be signaled and joined before returning None"
         );
+    }
+
+    #[test]
+    fn cuda_verify_argmax_matches_full_readback() {
+        let catalog = seismic::Devices::discover(&[]).unwrap();
+        let backend = seismic::BackendName::Cuda;
+        if !crate::test_support::available(&catalog, backend) {
+            return;
+        }
+        let devices: Vec<_> = catalog
+            .topology()
+            .executors()
+            .iter()
+            .filter(|e| e.backend() == backend && matches!(e.availability(), seismic::Availability::Available))
+            .take(2)
+            .map(|e| crate::test_support::open(&catalog, e.id()).unwrap())
+            .collect();
+        if devices.len() < 2 {
+            assert_ne!(std::env::var("MAGNITUDE_REQUIRE_MULTI_GPU").as_deref(), Ok("1"));
+            seismic::testing::record_selected_none(backend);
+            return;
+        }
+        let group = DeviceGroup::from_devices(devices).unwrap();
+        let cuda = group.collectives().as_cuda().unwrap();
+        let widths = [75_001, 74_999];
+        let mut tensors = Vec::new();
+        let mut streams = Vec::new();
+        for (rank, device) in group.devices().iter().enumerate() {
+            let width = widths[rank];
+            let mut logits = vec![f32::NEG_INFINITY; 8 * width];
+            // Tie across the shard boundary, then a tie across reduction lanes.
+            logits[if rank == 0 { width - 1 } else { 0 }] = 4.0;
+            logits[width + 1] = 2.0;
+            logits[width + 256] = 2.0;
+            logits[2 * width] = -0.0;
+            logits[2 * width + 1] = 0.0;
+            logits[3 * width + 255] = -1.0;
+            logits[4 * width] = 6.0;
+            logits[4 * width + 256] = f32::NAN;
+            // Row 5 is entirely -inf.
+            logits[6 * width + 3] = f32::INFINITY;
+            logits[7 * width + rank] = 9.0 + rank as f32;
+            let bytes: Vec<_> = logits.iter().flat_map(|x| x.to_le_bytes()).collect();
+            tensors.push(Tensor::from_host(
+                &Charges::tally(device), Element::f32(), &[8, width as u64], &bytes,
+            ).unwrap());
+            streams.push(device.cuda_compute_stream_raw().unwrap());
+        }
+        let ptrs: Vec<_> = tensors.iter().map(|t| Some(t.device_address())).collect();
+        let raw: Vec<_> = tensors.iter().map(|t| t.read_to_host().unwrap()).collect();
+        for rows in [1, 4, 8] {
+            // SAFETY: Each tensor has eight contiguous rows on its stream's device
+            // and stays live until the recorded events have completed.
+            unsafe {
+                cuda.enqueue_argmax_rows_f32_on_streams(&ptrs, &widths, rows, &streams)
+                    .unwrap();
+            }
+            cuda.wait_argmax_f32(&[true, true]).unwrap();
+            for row in 0..rows {
+                let mut shards = Vec::new();
+                for (rank, &start) in [0, widths[0] as u64].iter().enumerate() {
+                    let stride = widths[rank] * 4;
+                    let expected = local_argmax_f32(&raw[rank][row * stride..(row + 1) * stride]);
+                    let (val, idx) = cuda.read_argmax_row_f32(rank, row).unwrap();
+                    assert_eq!(idx, expected.1);
+                    assert!(val == expected.0 || (val.is_nan() && expected.0.is_nan()));
+                    shards.push((rank, start, val, idx));
+                }
+                let winner = reduce_shard_argmax(&shards);
+                match row {
+                    0 => assert_eq!(winner.unwrap(), 75_000),
+                    4..=6 => assert!(winner.is_err()),
+                    7 => assert_eq!(winner.unwrap(), 75_002),
+                    _ => assert!(winner.is_ok()),
+                }
+            }
+        }
+        let limit = CudaCollectiveGroup::MAX_ARGMAX_ROWS;
+        assert!(cuda.read_argmax_row_f32(0, limit).is_err());
+        for rows in [0, limit + 1] {
+            // SAFETY: No rank participates. Reject invalid dimensions before launch.
+            let result = unsafe {
+                cuda.enqueue_argmax_rows_f32_on_streams(&[None, None], &widths, rows, &streams)
+            };
+            assert!(matches!(result, Err(seismic_collectives::CollectiveError::InvalidShape(_))));
+        }
     }
 
     #[test]
