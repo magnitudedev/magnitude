@@ -393,16 +393,11 @@ enum RangeStart {
 
 fn is_class_shorthand_escape(pattern: &str, i: usize) -> bool {
     let bytes = pattern.as_bytes();
-    if bytes.get(i) != Some(&b'\\') {
-        return false;
-    }
-    match bytes.get(i + 1) {
-        Some(b'd' | b'D' | b'w' | b'W' | b's' | b'S') => true,
-        Some(b'p' | b'P') if bytes.get(i + 2) == Some(&b'{') => {
-            pattern[i + 3..].contains('}')
-        }
-        _ => false,
-    }
+    bytes.get(i) == Some(&b'\\')
+        && matches!(
+            bytes.get(i + 1),
+            Some(b'd' | b'D' | b'w' | b'W' | b's' | b'S')
+        )
 }
 
 fn copy_ecma_class(pattern: &str, start: usize, out: &mut String) -> usize {
@@ -891,7 +886,7 @@ mod tests {
     #[test]
     fn ecma_class_shorthand_hyphens_are_normalized_and_enforced() {
         // Common ECMA-262 patterns where `-` is adjacent to a character class shorthand
-        // (`\w`, `\d`, `\s`, `\S`, `\p{...}`) must compile AND enforce exact Annex B semantics.
+        // (`\w`, `\d`, `\s`, `\S`) must compile AND enforce exact Annex B semantics.
         let cases: &[(&str, &[&str], &[&str])] = &[
             (
                 r"^[\w-\.]+@([\w-]+\.)+[\w-]{2,4}$",
@@ -901,7 +896,9 @@ mod tests {
             (r"^[\w-\.]+$", &["foo-bar.baz_1"], &["foo!bar", "a b"]),
             (r"^[a-\w]+$", &["a-z_9"], &["!", " "]),
             (r"^[\d-a]+$", &["0-9a"], &["b", "z"]),
+            (r"^[a-\d]+$", &["a-5"], &["b", "."]),
             (r"^[0-\d]+$", &["0-5"], &["a", "."]),
+            (r"^[a-z-\d]+$", &["a", "m", "z", "-", "5"], &[".", "!"]),
             (r"^[\d-\s]+$", &["5- \t"], &["a", "!"]),
             // Annex B `ClassAtom - ClassAtom` consumes both atoms even on a class-escape union:
             // `[\d-a-f]` matches digits, `-`, `a`, `f` (NOT `c`).
@@ -912,9 +909,6 @@ mod tests {
             (r"^[a-\d--0]+$", &["a", "-", "5", ".", "/", "0"], &["!", "b"]),
             // `[a-c--\d]` parses `a-c` as range, then `--\d` as union (does NOT include `.`).
             (r"^[a-c--\d]+$", &["a", "b", "c", "-", "5"], &[".", "d"]),
-            // Unicode property class escapes next to `-`.
-            (r"^[\p{L}-a]+$", &["é", "-", "a"], &["5", "!"]),
-            (r"^[a-\p{L}]+$", &["a", "-", "é"], &["5", "!"]),
         ];
 
         for (pattern, accepted, rejected) in cases {
@@ -934,6 +928,15 @@ mod tests {
                     "pattern {pattern} must reject {value:?} (must not silently drop enforcement)"
                 );
             }
+        }
+
+        // `\p{...}` / `\P{...}` next to `-` is a syntax error in both `/u` and Annex B JS and
+        // must NOT be normalized into a valid pattern.
+        for invalid in [r"^[\p{L}-a]+$", r"^[a-\p{L}]+$"] {
+            assert!(
+                admit(json!({"type": "string", "pattern": invalid})).is_err(),
+                "invalid unicode property range must be rejected: {invalid}"
+            );
         }
 
         // Also enforced in `patternProperties` (must not be dropped as uncompilable).
