@@ -313,6 +313,8 @@ export const makeFileMentionSearcherLayer = (
           ".",
         ).pipe(Command.workingDirectory(cwd))
         const lines = yield* Effect.scoped(executor.start(command).pipe(
+          // Warnings nobody reads fill the pipe and block ripgrep.
+          Effect.tap((process) => Effect.forkScoped(Stream.runDrain(process.stderr))),
           Effect.flatMap((process) => process.stdout.pipe(
             Stream.decodeText(),
             Stream.splitLines,
