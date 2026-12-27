@@ -1,5 +1,5 @@
 import type { MessageBoxOptions, MessageBoxReturnValue } from "electron"
-import { Effect } from "effect"
+import { Effect, Queue } from "effect"
 import type { QuitFailureDecision } from "@magnitudedev/client-common/application/contracts"
 
 /** The native fallback, used only when no window exists to show the app's own dialog. */
@@ -25,3 +25,26 @@ export const resolveQuitFailure = (message: string, host: {
     : Effect.succeed(decision === "RetryQuit")),
   Effect.catchAll(error => Effect.logError(error).pipe(Effect.as(false))),
 )
+
+export type DesktopQuitIntent = "Quit" | "RestartUpdate" | "Relaunch"
+
+export const waitForDesktopQuit = (requests: Queue.Queue<DesktopQuitIntent>, host: {
+  readonly beforeShutdown: (intent: DesktopQuitIntent) => Effect.Effect<void>
+  readonly shutdown: Effect.Effect<void, { readonly message: string }>
+  readonly closeUpdates: Effect.Effect<void>
+  readonly isSystemShutdown: () => boolean
+  readonly decide: Effect.Effect<QuitFailureDecision, unknown>
+  readonly forceQuit: () => void
+}) => Effect.gen(function* () {
+  for (;;) {
+    const intent = yield* Queue.take(requests)
+    yield* host.beforeShutdown(intent)
+    const stopped = yield* host.shutdown.pipe(Effect.either)
+    if (stopped._tag === "Right") {
+      yield* host.closeUpdates
+      return intent
+    }
+    if (host.isSystemShutdown()) yield* Effect.logError(stopped.left.message)
+    else if (yield* resolveQuitFailure(stopped.left.message, host)) yield* Queue.offer(requests, intent)
+  }
+})
