@@ -1,12 +1,13 @@
 import { renderToStaticMarkup } from "react-dom/server"
-import { describe, expect, it } from "vitest"
-import { Cause, Option } from "effect"
-import { Atom, RegistryProvider, Result } from "@effect-atom/atom-react"
-import { AgentClientProvider, type AgentClient } from "@magnitudedev/client-common"
-import { HuggingFaceAccessRequired, HuggingFaceRepositoryIdSchema, type HuggingFaceRepositoryCheck, type HuggingFaceSearchResponse, type HuggingFaceSearchResult } from "@magnitudedev/sdk"
+import { act, create, type ReactTestRenderer } from "react-test-renderer"
+import { describe, expect, it, vi } from "vitest"
+import { Deferred, Effect, Option, Stream } from "effect"
+import { Atom, Registry, RegistryContext, RegistryProvider, Result } from "@effect-atom/atom-react"
+import { AgentClientProvider, createAgentClient, type AgentClient } from "@magnitudedev/client-common"
+import { makeSetupModel, providerModelId } from "@magnitudedev/client-common/fixtures/model"
+import { HuggingFaceAccessRequired, HuggingFaceRepositoryIdSchema, LocalModelMutationFailed, MagnitudeRpcs, namespaceClient, type HuggingFaceRepositoryCheck, type HuggingFaceSearchResponse, type HuggingFaceSearchResult, type LocalModel, type MagnitudeClient } from "@magnitudedev/sdk"
 import { SessionProvider } from "../../session"
-import { candidateErrorNotice, type CandidateNotice } from "../candidate-errors"
-import { modelCommandNotice } from "../model-error"
+import { Button } from "../ui/button"
 import { Explore, useDownload } from "./explore"
 import type { RecommendationsView } from "./recommendations"
 import {
@@ -84,35 +85,130 @@ const makePick = (key: string, name: string, note?: string, overrides?: Partial<
 const nestsControls = (html: string) => /role="button"/.test(html) || /<button\b(?:(?!<\/button>).)*<(?:button|a)\b/s.test(html)
 
 describe("Explore models", () => {
-  it.each([true, false])("shows a failed download request with the Download button available (catalog=%s)", catalog => {
+  it.each([true, false])("handles submission, rejection, retry and catalog handoff (catalog=%s)", async catalog => {
     const { model } = makePick("example", "Example")
-    const quant = model.quants[0]!
-    const notice: CandidateNotice = catalog
-      ? { ...modelCommandNotice({ operation: "install", rejection: Option.none() }), retryable: true }
-      : candidateErrorNotice(new HuggingFaceAccessRequired({
-          repository: HuggingFaceRepositoryIdSchema.make("owner/model"), access: "AcceptTerms", message: "PRIVATE",
-        }))
-    const request = Atom.make(Result.failure(Cause.fail(notice)))
-    const client = {
-      runtime: { fn: () => request, atom: () => Atom.make(Result.initial()) },
-      Models: { AddHuggingFaceModel: Atom.make(Result.initial()) },
-      HuggingFace: {
-        GetHuggingFaceAccount: () => Atom.make({ result: Result.success({ _tag: "SignedOut" }) }),
-        StartHuggingFaceSignIn: Atom.make(Result.initial()),
-        StartHuggingFaceDeviceSignIn: Atom.make(Result.initial()),
+    const repository = HuggingFaceRepositoryIdSchema.make("owner/Setup-Model-GGUF")
+    const quant = { ...model.quants[0]!, key: providerModelId, repository }
+    const other = { ...model.quants[1]!, repository }
+    const initial = makeSetupModel(false)
+    const installing: LocalModel = {
+      ...initial,
+      acquisitionState: {
+        _tag: "Installing",
+        progress: { stage: "downloading", completedBytes: 2, totalBytes: 5, bytesPerSecond: Option.none() },
       },
-    } as unknown as AgentClient
+    }
+    type Catalog = Effect.Effect.Success<ReturnType<MagnitudeClient["models"]["getCatalog"]>>
+    const response = (product: LocalModel): Catalog => ({
+      _tag: "Ready", providers: [], failures: [], unsupportedLocalModels: [], hiddenLocalModels: [],
+      localModelPreparation: {
+        discovery: { complete: true, modelsFound: 1 },
+        assessment: { complete: true, settledModels: 1, totalModels: 1 },
+        measurement: { _tag: "Measured" },
+      },
+      models: [{ _tag: "Local", product, offering: Option.none() }],
+    })
+    const first = Effect.runSync(Deferred.make<void>())
+    const retry = Effect.runSync(Deferred.make<void>())
+    const refresh = Effect.runSync(Deferred.make<Catalog>())
+    const failure = new LocalModelMutationFailed({ code: "download_start_failed", message: "PRIVATE", retryable: true })
+    const access = new HuggingFaceAccessRequired({ repository, access: "AcceptTerms", message: "PRIVATE" })
+    const submit = vi.fn((_: unknown) => undefined)
+    const request = <A, E,>(input: unknown, error: E, success: A) => Effect.suspend(() => {
+      submit(input)
+      return submit.mock.calls.length === 1
+        ? Deferred.await(first).pipe(Effect.zipRight(Effect.fail(error)))
+        : Deferred.await(retry).pipe(Effect.as(success))
+    })
+    const getCatalog = vi.fn(() => Deferred.await(refresh)).mockReturnValueOnce(Effect.succeed(response(initial)))
+    const sdk = namespaceClient(MagnitudeRpcs, ((tag: string) => tag === "StreamChanges"
+      ? Stream.never
+      : Effect.dieMessage(`Unexpected test RPC: ${tag}`)) as Parameters<typeof namespaceClient<typeof MagnitudeRpcs, never>>[1])
+    const client = createAgentClient({
+      ...sdk,
+      connection: { ...sdk.connection, state: Effect.succeed({ _tag: "Idle" }), changes: Stream.empty, connect: Effect.void },
+      huggingFace: { ...sdk.huggingFace, getHuggingFaceAccount: () => Effect.succeed({ _tag: "SignedOut", reason: Option.none() }) },
+      models: {
+        ...sdk.models,
+        getCatalog,
+        syncLocalModel: input => request(input, failure, { outcome: "Installing" as const }),
+        addHuggingFaceModel: input => request(input, access, {
+          modelId: providerModelId,
+          version: quant.name,
+          drafter: Option.none(),
+          outcome: "Started" as const,
+          drafterDownloadStarted: false,
+        }),
+        listDrafterCandidates: () => Effect.succeed({ candidates: [], entered: Option.none() }),
+      },
+    })
+    const expected = catalog ? { modelId: providerModelId, context: Option.none() } : {
+      repository, revision: Option.none(), version: Option.some(quant.name), drafter: { _tag: "Auto" },
+      context: Option.none(), force: false,
+    }
     const session = { clientWindow: Option.none() } as Parameters<typeof SessionProvider>[0]["session"]
-    const Download = () => useDownload({})({ ...model, catalog }, quant)
-    const html = renderToStaticMarkup(<RegistryProvider><AgentClientProvider tag={client}>
-      <SessionProvider session={session}><Download /></SessionProvider>
-    </AgentClientProvider></RegistryProvider>)
-    expect(html).toContain('role="alert"')
-    expect(html).toContain(notice.title)
-    expect(html).toContain("Download")
-    expect(html).not.toContain(' disabled=""')
-    expect(html).not.toContain("Starting…")
-    if (!catalog) expect(html).toContain('href="https://huggingface.co/owner/model"')
+    const Footer = ({ inspected }: { inspected: boolean }) => {
+      const download = useDownload({})
+      return <>
+        <div id="selected">{download({ ...model, catalog: catalog && !inspected }, inspected
+          ? { ...quant, drafterTarget: { _tag: "Model", modelId: providerModelId } }
+          : quant)}</div>
+        <div id="other">{download({ ...model, catalog }, other)}</div>
+      </>
+    }
+    const registry = Registry.make()
+    const view = (inspected: boolean) => <RegistryContext.Provider value={registry}>
+      <AgentClientProvider tag={client}><SessionProvider session={session}>
+        <Footer inspected={inspected} />
+      </SessionProvider></AgentClientProvider>
+    </RegistryContext.Provider>
+    const actEnvironment = globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }
+    const previousActEnvironment = actEnvironment.IS_REACT_ACT_ENVIRONMENT
+    actEnvironment.IS_REACT_ACT_ENVIRONMENT = true
+    let renderer!: ReactTestRenderer
+    const button = (id = "selected") => renderer.root.findByProps({ id }).findByType(Button).props
+    const rendered = () => JSON.stringify(renderer.toJSON())
+    try {
+      await act(async () => { renderer = create(view(false)) })
+      await vi.waitFor(() => expect(getCatalog).toHaveBeenCalledTimes(1))
+      expect(button().disabled).toBe(false)
+      await act(async () => button().onClick())
+      await vi.waitFor(() => expect(submit).toHaveBeenCalledExactlyOnceWith(expected))
+      expect(button().disabled).toBe(true)
+      expect(rendered()).toContain("Starting…")
+      expect(button("other").disabled).toBe(false)
+
+      await act(async () => renderer.update(view(true)))
+      expect(button().disabled).toBe(true)
+      await act(async () => { await Effect.runPromise(Deferred.succeed(first, undefined)) })
+      await vi.waitFor(() => expect(rendered()).toContain(catalog
+        ? "The download couldn’t start"
+        : "Accept this model’s terms on Hugging Face"))
+      expect(renderer.root.findByProps({ role: "alert" })).toBeDefined()
+      expect(rendered()).not.toContain("PRIVATE")
+      if (!catalog) expect(rendered()).toContain(`https://huggingface.co/${repository}`)
+      await act(async () => renderer.update(view(false)))
+      expect(renderer.root.findByProps({ role: "alert" })).toBeDefined()
+      expect(button().disabled).toBe(false)
+
+      await act(async () => button().onClick())
+      await vi.waitFor(() => expect(submit).toHaveBeenNthCalledWith(2, expected))
+      expect(rendered()).not.toContain('"role":"alert"')
+      expect(button().disabled).toBe(true)
+      await act(async () => { await Effect.runPromise(Deferred.succeed(retry, undefined)) })
+      await vi.waitFor(() => expect(getCatalog).toHaveBeenCalledTimes(2))
+      expect(rendered()).toContain("Starting…")
+      expect(button().disabled).toBe(true)
+
+      await act(async () => { await Effect.runPromise(Deferred.succeed(refresh, response(installing))) })
+      await vi.waitFor(() => expect(rendered()).toContain("Downloading 40%"))
+      expect(rendered()).not.toContain("Starting…")
+      expect(button().disabled).toBe(true)
+    } finally {
+      if (renderer) await act(async () => renderer.unmount())
+      registry.dispose()
+      actEnvironment.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment
+    }
   })
 
   it("falls back to the Hugging Face idle card when there are no picks or popular feed", () => {
