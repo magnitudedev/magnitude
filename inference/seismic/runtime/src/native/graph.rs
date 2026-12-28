@@ -10135,6 +10135,11 @@ impl NativeGraphCompletion {
     pub fn wait(self) -> Result<(), CallError> {
         self.submission.wait()
     }
+    /// Wait for the run and report both its outcome and whether all committed
+    /// device work is proven drained (quiesced).
+    pub fn wait_outcome(self) -> crate::api::CompletionOutcome {
+        self.submission.wait_outcome()
+    }
     /// The submission of the run (every run of a sequence), whose device
     /// time its trace reports ([`super::GraphPoint`]).
     pub(super) fn into_submission(self) -> NativeSubmission {

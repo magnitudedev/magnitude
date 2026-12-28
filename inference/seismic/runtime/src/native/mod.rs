@@ -4195,9 +4195,13 @@ impl NativeSubmission {
         matches!(&*self.route, RouteSubmission::Failed(_))
     }
 
-    /// Wait for completion and report the work's outcome.
-    pub(crate) fn wait(&self) -> Result<(), CallError> {
-        self.route.finish()?;
+    /// Wait for completion and report both the outcome and whether all
+    /// committed device work is proven drained (quiesced).
+    pub(crate) fn wait_outcome(&self) -> crate::api::CompletionOutcome {
+        match self.route.finish_outcome() {
+            crate::api::CompletionOutcome::Completed => {}
+            other => return other,
+        }
         // Work behind a gate its timeline's release opened read what the
         // host never put in place (`timeline`).
         if let Some(error) = self
@@ -4205,17 +4209,24 @@ impl NativeSubmission {
             .iter()
             .find_map(|(timeline, value)| timeline.released_unsignalled(*value))
         {
-            return Err(CallError::Execution(error));
+            return crate::api::CompletionOutcome::Undrained(CallError::Execution(error));
         }
         // A give-up is terminal: its word stays set, so every later launch
         // over the barrier gives up at once, and the device is lost to the
         // load, not a call to retry.
         if self.barriers.iter().any(ResidentBarrier::gave_up) {
-            return Err(CallError::Execution(ExecutionError::DeviceLost(
-                "a resident launch's threadgroups were not all on the device at once: its grid barrier gave up".into(),
-            )));
+            return crate::api::CompletionOutcome::Undrained(CallError::Execution(
+                ExecutionError::DeviceLost(
+                    "a resident launch's threadgroups were not all on the device at once: its grid barrier gave up".into(),
+                ),
+            ));
         }
-        Ok(())
+        crate::api::CompletionOutcome::Completed
+    }
+
+    /// Wait for completion and report the work's outcome.
+    pub(crate) fn wait(&self) -> Result<(), CallError> {
+        self.wait_outcome().into_result()
     }
 
     /// Device execution time of the completed submission.

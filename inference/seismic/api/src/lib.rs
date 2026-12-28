@@ -414,8 +414,8 @@ pub use seismic_native_cpu as cpu;
 pub use seismic_runtime::api::tensor::RecordPlacement;
 pub use seismic_runtime::api::HostRegion;
 pub use seismic_runtime::api::{
-    CallError, OutputError, RegionError, SharedWordError, TensorError, ViewChargeError,
-    WorkflowError,
+    CallError, CompletionOutcome, OutputError, RegionError, SharedWordError, TensorError,
+    ViewChargeError, WorkflowError,
 };
 
 /// The largest block a dedicated device's allocator takes from its driver
@@ -6040,6 +6040,9 @@ impl NativeGraphCompletion {
     }
     pub fn wait(self) -> Result<(), CallError> {
         self.inner.wait()
+    }
+    pub fn wait_outcome(self) -> CompletionOutcome {
+        self.inner.wait_outcome()
     }
 }
 

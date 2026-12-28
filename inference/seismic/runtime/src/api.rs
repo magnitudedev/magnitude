@@ -168,6 +168,42 @@ impl CallError {
     }
 }
 
+/// Outcome of waiting on a submitted native graph completion, separating
+/// whether all committed device work is proven drained (quiesced) from whether
+/// the submission itself succeeded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CompletionOutcome {
+    /// Every committed operation completed without error.
+    Completed,
+    /// Every committed operation is proven drained (quiesced) on the device,
+    /// and the submission itself failed or was transiently refused (for example
+    /// a partial-issue refusal whose committed prefix fenced cleanly, a Vulkan
+    /// submission whose prior work drained before `transient_refusals` reported
+    /// `DeviceRefused`, or a Metal command buffer that ended with
+    /// `OutOfMemory`).
+    DrainedWithError(CallError),
+    /// The device could not be proven drained (fence failure /
+    /// [`CallError::Unfenced`], [`ExecutionError::DeviceLost`], wait timeout,
+    /// or CUDA synchronize failure). Callers must treat in-flight device
+    /// resources as potentially live and poison affected tables.
+    Undrained(CallError),
+}
+
+impl CompletionOutcome {
+    /// Whether all committed device work is proven drained (quiesced).
+    pub fn is_drained(&self) -> bool {
+        !matches!(self, Self::Undrained(_))
+    }
+
+    /// Collapse into a plain `Result<(), CallError>`.
+    pub fn into_result(self) -> Result<(), CallError> {
+        match self {
+            Self::Completed => Ok(()),
+            Self::DrainedWithError(error) | Self::Undrained(error) => Err(error),
+        }
+    }
+}
+
 /// A caller-supplied native result does not match the checked entry contract.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OutputError {
