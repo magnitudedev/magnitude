@@ -1,0 +1,36 @@
+Parse unary minus in operand position. The NemoChonk template uses
+`... if condition else -1`, which the lexer may classify as subtraction.
+Reuse the existing numeric-negation evaluator and parser depth guard.
+
+diff --git a/common/jinja/parser.cpp b/common/jinja/parser.cpp
+index 8a4dd17..49615f6 100644
+--- a/common/jinja/parser.cpp
++++ b/common/jinja/parser.cpp
+@@ -516,7 +516,7 @@ private:
+
+     statement_ptr parse_filter_expression() {
+         chain_depth_guard cg(*this);
+-        auto operand = parse_call_member_expression();
++        auto operand = parse_numeric_negation_expression();
+         while (is(token::pipe)) {
+             cg.step();
+             size_t start_pos = current;
+@@ -528,6 +528,18 @@ private:
+         return operand;
+     }
+
++    statement_ptr parse_numeric_negation_expression() {
++        // The lexer can classify '-' after a keyword such as 'else' as binary.
++        // At the start of an operand it can only be a prefix operator.
++        if ((is(token::unary_operator) || is(token::additive_binary_operator)) && peek().value == "-") {
++            depth_guard dg(*this);
++            const size_t start_pos = current;
++            auto op = next();
++            return mk_stmt<unary_expression>(start_pos, op, parse_numeric_negation_expression());
++        }
++        return parse_call_member_expression();
++    }
++
+     statement_ptr parse_call_member_expression() {
+         // Handle member expressions recursively
+         auto member = parse_member_expression(parse_primary_expression());
