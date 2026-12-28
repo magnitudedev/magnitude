@@ -3127,10 +3127,23 @@ fn cpu_p2_speculative_verify_and_partial_rollback_matches_p1_reference() {
     // Step 2: Multi-row verify M = K + 1 = 4 (committed = 1, acceptable = 3)
     //         with collect_full_logits = true AND capture_features = true.
     let verify_i32: Vec<i32> = verify_tokens.iter().map(|&t| t as i32).collect();
+    // Sampling needs the scores and global winners, without the per-row
+    // top-64 and softmax statistics. Reuse this exact prefix after abort.
+    let (retry, scores) = mesh
+        .step_verify_with_conditioning(
+            seq, &verify_i32, None, None, 1, 3, 4,
+            sharded::LogitRequest::Scores, true, crate::operation::LaunchWork::Generation,
+        )
+        .map_err(|(_, e)| e)
+        .expect("P=2 score-only verify");
+    assert!(scores.reductions.is_none());
+    let seq = mesh.abort_verify(retry);
     let (advance, verify_out) = mesh
         .step_verify(seq, &verify_i32, None, 1, 3, true, true)
         .map_err(|(_, e)| e)
         .expect("P=2 step_verify M=4");
+    assert_eq!(scores.argmax_tokens, verify_out.argmax_tokens);
+    assert_eq!(scores.full_logits, verify_out.full_logits);
     assert_eq!(verify_out.argmax_tokens.len(), 4);
     let full_rows = verify_out.full_logits.expect("full verify logits");
     assert_eq!(full_rows.len(), 4);

@@ -1554,7 +1554,11 @@ impl ShardedExecutorOps for ShardedMeshExecutor {
             committed,
             acceptable,
             out_rows,
-            collect_full_logits,
+            if collect_full_logits {
+                magnitude_executor::mesh::sharded::LogitRequest::Scores
+            } else {
+                magnitude_executor::mesh::sharded::LogitRequest::Argmax
+            },
             capture_features,
             launch_work,
         )

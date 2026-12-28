@@ -624,6 +624,21 @@ pub struct MeshStepOutput {
     pub timing: MeshStepTiming,
 }
 
+/// A sampler consumes raw logits and applies its own filters. Diagnostics
+/// may additionally need the unfiltered top-64 and normalizer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum LogitRequest {
+    Argmax,
+    Scores,
+    Full,
+}
+
+impl From<bool> for LogitRequest {
+    fn from(collect_full_logits: bool) -> Self {
+        if collect_full_logits { Self::Full } else { Self::Argmax }
+    }
+}
+
 /// Output of one sharded multi-GPU speculative verification step (`M = K + 1`),
 /// returning per-row argmax/logits and optional Rank-0 target conditioning features.
 #[derive(Clone, Debug)]
@@ -631,10 +646,10 @@ pub struct MeshVerifyOutput {
     /// Exact global greedy argmax token ID for each output row (`len == out_rows`).
     pub argmax_tokens: Vec<u32>,
     /// Exact per-row online-softmax reductions across all ranks when
-    /// `collect_full_logits` was requested (`len == out_rows`).
+    /// `LogitRequest::Full` was requested (`len == out_rows`).
     pub reductions: Option<Vec<GlobalLogitReduction>>,
     /// Per-row full `[V]` logits assembled across ranks in order `0..P-1`
-    /// when `collect_full_logits` was requested (`len == out_rows`).
+    /// for `Scores` and `Full` requests (`len == out_rows`).
     pub full_logits: Option<Vec<Vec<f32>>>,
     /// Optional Rank-0 target conditioning features (`M` rows) captured when
     /// `capture_features` was requested.
@@ -18293,7 +18308,7 @@ impl ShardedMeshExecutor {
         committed: usize,
         acceptable: usize,
         out_rows: usize,
-        collect_full_logits: bool,
+        readout: impl Into<LogitRequest>,
         capture_features: bool,
         launch_work: crate::operation::LaunchWork,
     ) -> Result<(MeshVerifyAdvance, MeshVerifyOutput), (MeshSequenceState, String)> {
@@ -18320,7 +18335,7 @@ impl ShardedMeshExecutor {
             tokens,
             coords,
             conditioning,
-            collect_full_logits,
+            readout.into(),
             launch_work,
             StepAdvanceMode::Verify {
                 committed,
@@ -18402,7 +18417,7 @@ impl ShardedMeshExecutor {
             tokens,
             coords,
             conditioning,
-            collect_full_logits,
+            collect_full_logits.into(),
             launch_work,
             StepAdvanceMode::CommitAll,
         )? {
@@ -18420,10 +18435,11 @@ impl ShardedMeshExecutor {
         tokens: &[i32],
         coords: Option<&[[i32; 3]]>,
         conditioning: Option<&[ConditioningOverlay<'_>]>,
-        collect_full_logits: bool,
+        readout: LogitRequest,
         launch_work: crate::operation::LaunchWork,
         advance_mode: StepAdvanceMode,
     ) -> Result<StepInternalOutput, (MeshSequenceState, String)> {
+        let collect_full_logits = readout != LogitRequest::Argmax;
         let is_verify = matches!(advance_mode, StepAdvanceMode::Verify { .. });
         let (out_rows, capture_features) = match advance_mode {
             StepAdvanceMode::CommitAll => (1usize, false),
@@ -20339,7 +20355,7 @@ impl ShardedMeshExecutor {
                     }
                 }
                 let mut argmax_tokens = Vec::with_capacity(out_rows);
-                let mut reductions = collect_full_logits.then(|| Vec::with_capacity(out_rows));
+                let mut reductions = (readout == LogitRequest::Full).then(|| Vec::with_capacity(out_rows));
                 let mut full_rows = collect_full_logits.then(|| Vec::with_capacity(out_rows));
                 for row_idx in 0..out_rows {
                     if !collect_full_logits {
@@ -20361,6 +20377,30 @@ impl ShardedMeshExecutor {
                             ));
                         }
                         argmax_tokens.push(reduce_shard_argmax(&shards)?);
+                    } else if readout == LogitRequest::Scores {
+                        // Only the request's sampler uses these logits. Merge
+                        // and validate them once, without an extra softmax.
+                        let mut full = vec![0.0f32; self.vocab as usize];
+                        let mut best = (f32::NEG_INFINITY, u32::MAX);
+                        for (r_idx, raw) in rank_raw.iter().enumerate() {
+                            let Some(raw) = raw else { continue };
+                            let rank = &self.ranks[r_idx];
+                            let bytes = rank.vocab_len as usize * 4;
+                            let (value, local) = decode_rank_logits_into(
+                                r_idx, rank.vocab_start, rank.vocab_len,
+                                &raw[row_idx * bytes..][..bytes], &mut full,
+                            )?;
+                            let token = rank.vocab_start as u32 + local;
+                            // An individual shard may be all -inf on multi-row verify.
+                            if value.is_finite() && crate::mesh::readout::better_logit(value, token, best.0, best.1) {
+                                best = (value, token);
+                            }
+                        }
+                        if !best.0.is_finite() {
+                            return Err("GlobalLogitReduction produced no argmax token".into());
+                        }
+                        argmax_tokens.push(best.1);
+                        full_rows.as_mut().expect("scores requested").push(full);
                     } else {
                         let mut summaries = Vec::with_capacity(p);
                         let mut full = vec![0.0f32; self.vocab as usize];
