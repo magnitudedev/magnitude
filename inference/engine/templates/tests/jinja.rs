@@ -41,6 +41,17 @@ fn unary_minus_preserves_arithmetic_and_filter_precedence() {
 }
 
 #[test]
+fn unary_minus_negates_non_literal_operands() {
+    assert_eq!(
+        render(
+            "{% set x = 2 %}{% set a = {'b': 3} %}\
+             {{ -x | abs }} {{ -a.b }} {{ --1 }} {{ 1 - -x }} {{ not -1 }}"
+        ),
+        "2 -3 1 3 False"
+    );
+}
+
+#[test]
 fn loop_controls_leave_the_innermost_loop() {
     assert_eq!(
         render(

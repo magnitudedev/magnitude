@@ -353,6 +353,12 @@ subsequent range (such as `[\d-a-f]` or `[\w--f]`), and when a single atom is fo
 class shorthand escape (such as `[a-\d]` or `[0-\d]`), it emits both operands and literal `-` as
 union members instead of throwing `Unsupported`.
 
+Patch 0061 adds `parse_numeric_negation_expression` to `common/jinja/parser.cpp` so unary `-` is
+accepted at the start of any operand expression, including when the lexer classifies `-` after a
+keyword such as `else` or `not` as `additive_binary_operator` (as in NemoChonk's
+`... if condition else -1`) (#955). It reuses the existing `unary_expression` numeric negation
+evaluator and `depth_guard`.
+
 To refresh the extraction, use the provenance record and patch series in a maintainer workflow,
 then check in the resulting patched sources. Source preparation is deliberately not part of a
 consumer build.
