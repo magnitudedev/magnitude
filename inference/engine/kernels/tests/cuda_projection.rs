@@ -219,14 +219,18 @@ fn grouped_project_rows_match_host_model(format: Format) {
     let mut rng = Rng(29);
     let (groups, n, k) = (3usize, 48usize, 512usize);
     let weight = weight(&device, format, groups * n, k, &mut rng);
+    let entry = project_rows::native_entry_with(project_rows::Elements {
+        A: Element::bf16(),
+        W: format.resident(),
+        Y: Element::f32(),
+    });
+    let entry_for_params = entry.clone();
     let projection = Mapped::new(
-        project_rows::native_entry_with(project_rows::Elements {
-            A: Element::bf16(),
-            W: format.resident(),
-            Y: Element::f32(),
-        }),
-        move |_: &Device, mapping: Mapping| {
-            mapping.single_params(
+        entry,
+        move |device: &Device, mapping: Mapping| {
+            mapping.single_params_for(
+                device,
+                &entry_for_params,
                 NativeSpecialization::new()
                     .with_static("G", groups as u64)
                     .with_static("K", k as u64)

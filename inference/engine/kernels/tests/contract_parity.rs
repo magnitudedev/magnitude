@@ -2220,7 +2220,7 @@ fn cuda_shared_row_respects_device_smem_limit() {
 
     // 1. Ergo-DSpark-BF16 exact fc.weight shape: K=40960, N=8192, M=1 on RTX 5090 (101376 B)
     //    and on 48 KiB / 64 KiB GPUs: dynamic shared_bytes MUST be 0, and BF16 plain skips stage.
-    let ergo_dims = [("M", 1), ("G", 1), ("K", 40960), ("N", 8192), ("WS", 0), ("WB", 0)];
+    let ergo_dims = [("M", 1), ("G", 1), ("K", 40960), ("N", 8192), ("WS", 0), ("WB", 0), ("RHT", 0)];
     let bf16_elems = [("A", bf16), ("W", bf16), ("Y", bf16)];
     for (label, dev) in [("48k", &cuda_48k), ("64k", &cuda_64k), ("5090", &cuda_5090)] {
         let (launches, count) =
@@ -2236,8 +2236,8 @@ fn cuda_shared_row_respects_device_smem_limit() {
     // 2. Wide NVFP4 W4A4 weight (OPERANDS=1, unbiased -> 4 B/pair):
     //    K=40960 fits in shared_row (81920 + 9216 = 91136 <= 101376), while K=49152
     //    (98304 + 9216 = 107520 > 101376) emits stage + zero-SMEM gemv at M=1.
-    let nvfp4_40k_dims = [("M", 1), ("G", 1), ("K", 40960), ("N", 8192), ("WS", 1), ("WB", 0)];
-    let nvfp4_48k_dims = [("M", 1), ("G", 1), ("K", 49152), ("N", 8192), ("WS", 1), ("WB", 0)];
+    let nvfp4_40k_dims = [("M", 1), ("G", 1), ("K", 40960), ("N", 8192), ("WS", 1), ("WB", 0), ("RHT", 0)];
+    let nvfp4_48k_dims = [("M", 1), ("G", 1), ("K", 49152), ("N", 8192), ("WS", 1), ("WB", 0), ("RHT", 0)];
     let nvfp4_elems = [("A", bf16), ("W", nvfp4a4), ("Y", bf16)];
     let (launches_40k, count_40k) =
         inspect_launches::<magnitude_kernels::project_rows::Entry>(&cuda_5090, &nvfp4_elems, &nvfp4_40k_dims);
@@ -2257,7 +2257,7 @@ fn cuda_shared_row_respects_device_smem_limit() {
     // 3. Moderate K=16384 BF16 (unbiased plain -> 4 B/pair, capped by HALF_SM_SHARED=51200):
     //    fits on RTX 5090 (shared_row = 32768 B, total 41984 <= 51200), falls back to 0 on 48 KiB GPU
     //    (41984 > 24576). Biased q4g32 (5 B/pair) keeps 40960 B on RTX 5090.
-    let k16k_dims = [("M", 1), ("G", 1), ("K", 16384), ("N", 8192), ("WS", 0), ("WB", 0)];
+    let k16k_dims = [("M", 1), ("G", 1), ("K", 16384), ("N", 8192), ("WS", 0), ("WB", 0), ("RHT", 0)];
     let (l_5090, _) =
         inspect_launches::<magnitude_kernels::project_rows::Entry>(&cuda_5090, &bf16_elems, &k16k_dims);
     assert_eq!(l_5090, vec![("project_rows_gemv".to_owned(), 32768)]);
@@ -2272,7 +2272,7 @@ fn cuda_shared_row_respects_device_smem_limit() {
 
     // 4. Grid weight (iq1s, 16 KiB static table) at K=32768 on RTX 5090:
     //    65536 + 9216 + 16384 = 91136 > 51200 -> must fall back to 0 dynamic SMEM!
-    let k32k_dims = [("M", 1), ("G", 1), ("K", 32768), ("N", 8192), ("WS", 0), ("WB", 0)];
+    let k32k_dims = [("M", 1), ("G", 1), ("K", 32768), ("N", 8192), ("WS", 0), ("WB", 0), ("RHT", 0)];
     let iq1s_elems = [("A", bf16), ("W", iq1s), ("Y", bf16)];
     let (l_iq1s, _) =
         inspect_launches::<magnitude_kernels::project_rows::Entry>(&cuda_5090, &iq1s_elems, &k32k_dims);
@@ -2302,7 +2302,7 @@ fn cuda_shared_row_respects_device_smem_limit() {
     //    39936 + 9216 + 8192 = 57344 > 51200 (HALF_SM_SHARED) -> skips shared_row (0 dynamic SMEM)
     //    so multi-CTA SM occupancy is preserved instead of collapsing to 1 CTA/SM.
     let el4p4 = Element::stored("el4p4", seismic::Layout::Mma16).unwrap();
-    let glimmer_dims = [("M", 1), ("G", 1), ("K", 19968), ("N", 6656), ("WS", 0), ("WB", 0)];
+    let glimmer_dims = [("M", 1), ("G", 1), ("K", 19968), ("N", 6656), ("WS", 0), ("WB", 0), ("RHT", 0)];
     let glimmer_elems = [("A", bf16), ("W", el4p4), ("Y", bf16)];
     let (l_glimmer, glimmer_count) =
         inspect_launches::<magnitude_kernels::project_rows::Entry>(&cuda_5090, &glimmer_elems, &glimmer_dims);
@@ -2311,6 +2311,21 @@ fn cuda_shared_row_respects_device_smem_limit() {
         l_glimmer,
         vec![("project_rows_gemv".to_owned(), 0)],
         "project_rows el4p4 K=19968 M=1: skips shared_row to keep >=2 CTAs/SM"
+    );
+    let glimmer_rht_dims = [("M", 1), ("G", 1), ("K", 19968), ("N", 6656), ("WS", 0), ("WB", 0), ("RHT", 1)];
+    let (l_glimmer_rht, glimmer_rht_count) =
+        inspect_launches::<magnitude_kernels::project_rows::Entry>(&cuda_5090, &glimmer_elems, &glimmer_rht_dims);
+    assert_eq!(
+        glimmer_rht_count, 2,
+        "project_rows el4p4 K=19968 M=1 RHT=1: emits rht_stage when shared_row is skipped for HALF_SM_SHARED"
+    );
+    assert_eq!(
+        l_glimmer_rht,
+        vec![
+            ("project_rows_rht_stage".to_owned(), 0),
+            ("project_rows_gemv".to_owned(), 0),
+        ],
+        "project_rows el4p4 K=19968 M=1 RHT=1: rht_stage must precede zero-SMEM gemv"
     );
 
     // 7. Routed gather_choice (readout_project_rows I=1) at D=40960 on RTX 5090:
