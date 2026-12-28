@@ -515,6 +515,10 @@ fn pruned_and_unpruned_reasoning_inspection_are_identical() {
             include_str!("../../templates/tests/assets/synthetic-minimax-m3.jinja"),
         ),
         (
+            "mistralai-NemoChonk.jinja",
+            include_str!("../../templates/tests/assets/mistralai-NemoChonk.jinja"),
+        ),
+        (
             "synthetic-ministral3.jinja",
             include_str!("../../templates/tests/assets/synthetic-ministral3.jinja"),
         ),
@@ -592,6 +596,83 @@ fn qwen4_exposes_none_low_high_xhigh_reasoning_efforts() {
     );
     assert_eq!(
         profile.resolve(&ReasoningIntent::Disabled).unwrap().controls,
+        BTreeMap::from([("enable_thinking".into(), json!(false))])
+    );
+}
+
+/// Mistral v15 (NemoChonk) declares a closed `reasoning_effort` domain
+/// (`low`, `high`, `max`) in `[MODEL_SETTINGS]` with default `high` and does
+/// not support disabling reasoning (returning `CannotDisable`), while older
+/// Ministral 3 (`!is_v15`) keeps its `none` / `high` toggle.
+#[test]
+fn nemochonk_exposes_closed_efforts_and_cannot_disable() {
+    let source = include_str!("../../templates/tests/assets/mistralai-NemoChonk.jinja");
+    let template = Template::new(source, &Default::default()).unwrap();
+    let pruned = inspect_reasoning(&template, source, &Default::default()).unwrap();
+    let unpruned = inspect_reasoning_unpruned(&template, &Default::default()).unwrap();
+    assert_eq!(pruned, unpruned, "NemoChonk pruned vs unpruned diverged");
+
+    assert_eq!(
+        pruned
+            .mappings
+            .iter()
+            .map(|mapping| mapping.effort.as_str())
+            .collect::<Vec<_>>(),
+        ["low", "high", "max"]
+    );
+    assert_eq!(pruned.default_effort.as_deref(), Some("high"));
+    assert_eq!(pruned.effort_domain, EffortDomain::Closed);
+    assert_eq!(pruned.supports_reasoning_output, Some(true));
+
+    let expected_supported = vec!["low".to_string(), "high".to_string(), "max".to_string()];
+    for intent in [ReasoningIntent::Disabled, effort("none"), effort("off")] {
+        assert_eq!(
+            pruned.resolve(&intent),
+            Err(ReasoningError::CannotDisable {
+                supported: expected_supported.clone(),
+            }),
+            "{intent:?}"
+        );
+    }
+
+    let default = pruned.resolve(&ReasoningIntent::ModelDefault).unwrap();
+    assert_eq!(default.effort.as_deref(), Some("high"));
+    assert!(default.controls.is_empty());
+
+    let low = pruned.resolve(&effort("low")).unwrap();
+    assert_eq!(low.effort.as_deref(), Some("low"));
+    assert_eq!(
+        low.controls,
+        BTreeMap::from([("reasoning_effort".into(), json!("low"))])
+    );
+
+    let max = pruned.resolve(&effort("max")).unwrap();
+    assert_eq!(max.effort.as_deref(), Some("max"));
+    assert_eq!(
+        max.controls,
+        BTreeMap::from([("reasoning_effort".into(), json!("max"))])
+    );
+
+    // Unsupported intermediate effort rounds up to `high`.
+    assert_eq!(
+        pruned.resolve(&effort("medium")).unwrap().effort.as_deref(),
+        Some("high")
+    );
+
+    // Older Ministral 3 (`!is_v15`) keeps its `none` / `high` toggle.
+    let legacy = asset_profile(include_str!(
+        "../../templates/tests/assets/synthetic-ministral3.jinja"
+    ));
+    assert_eq!(
+        legacy
+            .mappings
+            .iter()
+            .map(|mapping| mapping.effort.as_str())
+            .collect::<Vec<_>>(),
+        ["none", "high"]
+    );
+    assert_eq!(
+        legacy.resolve(&ReasoningIntent::Disabled).unwrap().controls,
         BTreeMap::from([("enable_thinking".into(), json!(false))])
     );
 }

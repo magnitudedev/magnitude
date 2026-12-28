@@ -1890,26 +1890,54 @@ fn mistral_v15_model_settings_reasoning_effort_tools_json_schema_and_images() {
         "sentinel must bind strictly to the image slot, not earlier literal [IMG]: {collision_prompt}"
     );
 
-    // 5. Explicit `enable_thinking: false` closes an empty `[THINK][/THINK]` block in the
-    //    generation prefix and disables reasoning extraction (matching Patch 0039/0040).
-    let mut no_think_req = Request::new(
+    // 6. Mistral v15 (`is_v15`) does NOT synthesize a `[THINK][/THINK]` prefill or alter
+    //    the parser when `enable_thinking: false` is passed, whereas older Ministral 3
+    //    (`!is_v15`) retains its existing closed-prefix `[THINK][/THINK]` behavior.
+    let say_hello_req = Request::new(
         vec![json!({"role": "user", "content": "Say hello."})],
         1_700_000_000,
     );
+    let mut no_think_req = say_hello_req.clone();
     no_think_req
         .template_arguments
         .insert("enable_thinking".into(), json!(false));
-    let no_think_chat = template.prepare(&no_think_req).unwrap();
-    let no_think_desc = no_think_chat.description();
-    assert!(
-        no_think_desc.prompt.ends_with("[/INST][THINK][/THINK]"),
-        "expected closed empty reasoning prefix when enable_thinking=false: {}",
-        no_think_desc.prompt
+    let mut think_req = say_hello_req.clone();
+    think_req
+        .template_arguments
+        .insert("enable_thinking".into(), json!(true));
+    let v15_default_probe = template.prepare_probe(&say_hello_req).unwrap();
+    let v15_think_probe = template.prepare_probe(&think_req).unwrap();
+    let v15_no_think_probe = template.prepare_probe(&no_think_req).unwrap();
+    assert_eq!(v15_no_think_probe.prompt, v15_default_probe.prompt);
+    assert_eq!(v15_no_think_probe.prompt, v15_think_probe.prompt);
+    assert_eq!(
+        v15_no_think_probe.generation_prefix,
+        v15_default_probe.generation_prefix
     );
-    assert_eq!(no_think_desc.generation_prefix, "[THINK][/THINK]");
-    let parsed = parse(&no_think_chat, "Hello!").unwrap();
-    assert_eq!(parsed.reasoning, "");
-    assert_eq!(parsed.content, "Hello!");
+    assert_eq!(v15_no_think_probe.parser_hash, v15_default_probe.parser_hash);
+    assert!(
+        !v15_no_think_probe.prompt.ends_with("[THINK][/THINK]"),
+        "v15 must not synthesize [THINK][/THINK] prefix: {}",
+        v15_no_think_probe.prompt
+    );
+    let v15_no_think_chat = template.prepare(&no_think_req).unwrap();
+    let parsed_v15 = parse(&v15_no_think_chat, "[THINK]Plan.[/THINK]Hello.").unwrap();
+    assert_eq!(parsed_v15.reasoning, "Plan.");
+    assert_eq!(parsed_v15.content, "Hello.");
+
+    const MINISTRAL3: &str = include_str!("assets/synthetic-ministral3.jinja");
+    let ministral3 = Template::new(MINISTRAL3, &special("<s>", "</s>")).unwrap();
+    let legacy_no_think = ministral3.prepare(&no_think_req).unwrap();
+    let legacy_desc = legacy_no_think.description();
+    assert!(
+        legacy_desc.prompt.ends_with("[/INST][THINK][/THINK]"),
+        "older Ministral 3 (!is_v15) must still prefill [THINK][/THINK]: {}",
+        legacy_desc.prompt
+    );
+    assert_eq!(legacy_desc.generation_prefix, "[THINK][/THINK]");
+    let parsed_legacy = parse(&legacy_no_think, "Hello!").unwrap();
+    assert_eq!(parsed_legacy.reasoning, "");
+    assert_eq!(parsed_legacy.content, "Hello!");
 }
 
 /// When `enable_thinking` is explicitly `false` (closing reasoning in the
@@ -1931,7 +1959,6 @@ fn disabled_thinking_consumes_stray_leading_close_tag_across_parsers() {
     const DEEPSEEK41: &str =
         include_str!("../../../conversion/src/magnitude_conversion/deepseek41.jinja");
     const MINIMAX_M3: &str = include_str!("assets/synthetic-minimax-m3.jinja");
-    const MISTRAL_V15: &str = include_str!("assets/mistralai-NemoChonk.jinja");
     const MINISTRAL3: &str = include_str!("assets/synthetic-ministral3.jinja");
 
     const CUSTOM_END_THOUGHT_AUTOPARSER: &str = r#"{%- for m in messages -%}
@@ -2054,15 +2081,6 @@ fn disabled_thinking_consumes_stray_leading_close_tag_across_parsers() {
             close_tag: "<ctrl2>",
             suffix: "<ctrl100>",
             enabled_output: "Plan.<ctrl2>Hello.<ctrl100>",
-            check_mid_content: true,
-        },
-        ParserCase {
-            name: "ministral3 (NemoChonk)",
-            source: MISTRAL_V15,
-            special: ("<s>", "</s>"),
-            close_tag: "[/THINK]",
-            suffix: "",
-            enabled_output: "[THINK]Plan.[/THINK]Hello.",
             check_mid_content: true,
         },
         ParserCase {
@@ -2315,13 +2333,13 @@ fn disabled_thinking_consumes_stray_leading_close_tag_across_parsers() {
         }
     );
 
-    // Ministral 3 (NemoChonk): stray `[/THINK]` before JSON schema and tool calls.
-    let mistral = Template::new(MISTRAL_V15, &special("<s>", "</s>")).unwrap();
+    // Ministral 3 (!is_v15): stray `[/THINK]` before JSON schema and tool calls.
+    let mistral = Template::new(MINISTRAL3, &special("<s>", "</s>")).unwrap();
     let mut mistral_schema_req = chat_req(false);
     mistral_schema_req.json_schema = Some(schema.clone());
     let mistral_schema = mistral.prepare(&mistral_schema_req).unwrap();
     assert_eq!(
-        parse(&mistral_schema, "[/THINK]\n{\"answer\": 42}").unwrap(),
+        parse(&mistral_schema, "[/THINK]\n```json\n{\"answer\": 42}\n```").unwrap(),
         Transcript {
             content: "{\"answer\": 42}".into(),
             ..Default::default()

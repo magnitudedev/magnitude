@@ -359,6 +359,13 @@ keyword such as `else` or `not` as `additive_binary_operator` (as in NemoChonk's
 `... if condition else -1`) (#955). It reuses the existing `unary_expression` numeric negation
 evaluator and `depth_guard`.
 
+Patch 0062 gates synthetic `[THINK][/THINK]` prefix closing in `common/parsers/ministral3.cpp` on
+`!is_v15` so Mistral v15 (NemoChonk) templates — whose `[MODEL_SETTINGS]` block declares an explicit
+closed `reasoning_effort` domain (`low`, `high`, `max`) without a disabled mode — no longer
+synthesize a fake `enable_thinking: false` `[THINK][/THINK]` prefill or mutate the compiled parser
+when `enable_thinking` is false, while older Ministral 3 templates (`!is_v15`) keep their existing
+behavior.
+
 To refresh the extraction, use the provenance record and patch series in a maintainer workflow,
 then check in the resulting patched sources. Source preparation is deliberately not part of a
 consumer build.
