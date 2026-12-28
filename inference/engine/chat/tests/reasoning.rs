@@ -538,6 +538,34 @@ fn pruned_and_unpruned_reasoning_inspection_are_identical() {
     }
 }
 
+#[test]
+fn nemochonk_none_resolves_to_low_effort_without_an_assistant_prefix() {
+    let source = include_str!("../../templates/tests/assets/mistralai-NemoChonk.jinja");
+    let special = [
+        ("bos_token".into(), "<s>".into()),
+        ("eos_token".into(), "</s>".into()),
+    ]
+    .into();
+    let template = Template::new(source, &special).unwrap();
+    let profile = inspect_reasoning(&template, source, &Default::default()).unwrap();
+    assert_eq!(profile.default_effort.as_deref(), Some("high"));
+    let off = profile.resolve(&effort("none")).unwrap();
+    assert_eq!(off.controls.get("enable_thinking"), Some(&json!(false)));
+
+    let mut req = magnitude_templates::Request::new(
+        vec![json!({"role": "user", "content": "Say hello."})],
+        0,
+    );
+    req.template_arguments.extend(off.controls);
+    let prepared = template.prepare(&req).unwrap();
+    let prompt = &prepared.description().prompt;
+    let (_, settings) = prompt.split_once("[MODEL_SETTINGS]").unwrap();
+    let (settings, _) = settings.split_once("[/MODEL_SETTINGS]").unwrap();
+    let settings: serde_json::Value = serde_json::from_str(settings).unwrap();
+    assert_eq!(settings["reasoning_effort"], "low");
+    assert!(prompt.ends_with("[/INST]"), "{prompt}");
+}
+
 /// LFM3 1.7B exposes `none` (via `enable_thinking: false`, rendering
 /// `<think></think>`) alongside its default `high` reasoning mode.
 #[test]

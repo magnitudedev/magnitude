@@ -1721,6 +1721,58 @@ fn tools_and_json_schema_handle_thinking_modes_and_interrupted_thoughts() {
 }
 
 #[test]
+fn mistral_v15_disabled_thinking_uses_low_model_effort() {
+    let source = include_str!("assets/mistralai-NemoChonk.jinja");
+    let template = Template::new(source, &special("<s>", "</s>")).unwrap();
+    let mut req = Request::new(vec![json!({"role": "user", "content": "Say hello."})], 0);
+    req.template_arguments
+        .insert("enable_thinking".into(), json!(false));
+
+    let prepared = template.prepare(&req).unwrap();
+    let prompt = &prepared.description().prompt;
+    let (_, settings) = prompt.split_once("[MODEL_SETTINGS]").unwrap();
+    let (settings, _) = settings.split_once("[/MODEL_SETTINGS]").unwrap();
+    let settings: Value = serde_json::from_str(settings).unwrap();
+    assert_eq!(settings["reasoning_effort"], "low", "{prompt}");
+}
+
+#[test]
+fn mistral_v15_disabled_thinking_keeps_generated_thought_out_of_content() {
+    let source = include_str!("assets/mistralai-NemoChonk.jinja");
+    let template = Template::new(source, &special("<s>", "</s>")).unwrap();
+    let mut req = Request::new(vec![json!({"role": "user", "content": "Say hello."})], 0);
+    req.template_arguments
+        .insert("enable_thinking".into(), json!(false));
+    let prepared = template.prepare(&req).unwrap();
+    assert_eq!(
+        parse(&prepared, "[THINK]SYNTHETIC SENTINEL[/THINK]Hello!").unwrap(),
+        Transcript {
+            content: "Hello!".into(),
+            ..Default::default()
+        }
+    );
+    assert!(prepared.description().prompt.ends_with("[/INST]"));
+    assert_eq!(
+        parse(&prepared, "[THINK]Unclosed").unwrap(),
+        Transcript::default()
+    );
+
+    // Changing the setting must not reuse the disabled output parser.
+    req.template_arguments.remove("enable_thinking");
+    req.template_arguments
+        .insert("reasoning_effort".into(), json!("low"));
+    let enabled = template.prepare(&req).unwrap();
+    assert_eq!(
+        parse(&enabled, "[THINK]SYNTHETIC SENTINEL[/THINK]Hello!").unwrap(),
+        Transcript {
+            content: "Hello!".into(),
+            reasoning: "SYNTHETIC SENTINEL".into(),
+            ..Default::default()
+        }
+    );
+}
+
+#[test]
 fn mistral_v15_model_settings_reasoning_effort_tools_json_schema_and_images() {
     const MISTRAL_V15: &str = include_str!("assets/mistralai-NemoChonk.jinja");
     let template = Template::new(MISTRAL_V15, &special("<s>", "</s>")).unwrap();
@@ -1890,8 +1942,7 @@ fn mistral_v15_model_settings_reasoning_effort_tools_json_schema_and_images() {
         "sentinel must bind strictly to the image slot, not earlier literal [IMG]: {collision_prompt}"
     );
 
-    // 5. Explicit `enable_thinking: false` closes an empty `[THINK][/THINK]` block in the
-    //    generation prefix and disables reasoning extraction (matching Patch 0039/0040).
+    // 5. NemoChonk starts a normal assistant turn even at the lowest effort.
     let mut no_think_req = Request::new(
         vec![json!({"role": "user", "content": "Say hello."})],
         1_700_000_000,
@@ -1902,11 +1953,11 @@ fn mistral_v15_model_settings_reasoning_effort_tools_json_schema_and_images() {
     let no_think_chat = template.prepare(&no_think_req).unwrap();
     let no_think_desc = no_think_chat.description();
     assert!(
-        no_think_desc.prompt.ends_with("[/INST][THINK][/THINK]"),
-        "expected closed empty reasoning prefix when enable_thinking=false: {}",
+        no_think_desc.prompt.ends_with("[/INST]"),
+        "unexpected assistant prefix when enable_thinking=false: {}",
         no_think_desc.prompt
     );
-    assert_eq!(no_think_desc.generation_prefix, "[THINK][/THINK]");
+    assert!(no_think_desc.generation_prefix.is_empty());
     let parsed = parse(&no_think_chat, "Hello!").unwrap();
     assert_eq!(parsed.reasoning, "");
     assert_eq!(parsed.content, "Hello!");
@@ -2322,6 +2373,13 @@ fn disabled_thinking_consumes_stray_leading_close_tag_across_parsers() {
     let mistral_schema = mistral.prepare(&mistral_schema_req).unwrap();
     assert_eq!(
         parse(&mistral_schema, "[/THINK]\n{\"answer\": 42}").unwrap(),
+        Transcript {
+            content: "{\"answer\": 42}".into(),
+            ..Default::default()
+        }
+    );
+    assert_eq!(
+        parse(&mistral_schema, "[THINK]SYNTHETIC SENTINEL[/THINK]{\"answer\": 42}").unwrap(),
         Transcript {
             content: "{\"answer\": 42}".into(),
             ..Default::default()

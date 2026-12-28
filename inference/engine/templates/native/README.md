@@ -344,6 +344,11 @@ in `lfm2.cpp`, `kimi-k2.cpp`, `qwen3-coder.cpp`, and `chat-auto-parser-generator
 `LFM2.5-1.2B-Thinking` and `Kimi-K2-Thinking`) no longer mutate the compiled parser on
 `enable_thinking: false` (#918).
 
+Patch 0061 handles disabled reasoning on Mistral v15 (NemoChonk) as best-effort low effort and
+does not prefill an empty thinking block. The model can still generate thinking tokens; the parser
+consumes a leading, explicitly tagged thinking block without publishing it. Earlier Ministral
+templates keep their existing empty thinking prefix.
+
 To refresh the extraction, use the provenance record and patch series in a maintainer workflow,
 then check in the resulting patched sources. Source preparation is deliberately not part of a
 consumer build.
