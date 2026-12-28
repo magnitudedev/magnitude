@@ -16253,7 +16253,7 @@ fn cuda_dense_smem_staging_ragged_parity() {
                     for m in [17usize, 31, 32, 33, 63, 64, 65, 95, 96, 97, 127, 129] {
                         let src_t =
                             bf16_tensor(&device, &[m as u64, k], &pattern(m * k as usize, 703 + m as u32, 1.5));
-                        let empty_rht = Tensor::from_host(&charges, Element::i32(), &[0, 0], &[]).unwrap();
+                        let empty_rht = seismic::Tensor::from_host(&charges, seismic::Element::i32(), &[0, 0], &[]).unwrap();
                         let args = || project_rows::Args {
                             source: &src_t,
                             weight: &w_t,
@@ -21874,7 +21874,7 @@ fn dense_projections_operand_recipes_a4f_and_a8_parity() {
                     });
                     let statics = [("G", 1u64), ("K", k as u64), ("N", n as u64), ("WS", 0), ("WB", 0), ("RHT", 0)];
                     let kernel = declared::prepared(device, &entry, &specialize(&statics, &[])).unwrap();
-                    let empty_rht = Tensor::from_host(&charges, Element::i32(), &[0, 0], &[]).unwrap();
+                    let empty_rht = seismic::Tensor::from_host(&charges, seismic::Element::i32(), &[0, 0], &[]).unwrap();
                     let out = kernel
                         .call(
                             &charges,
@@ -23084,7 +23084,7 @@ fn elastic_1_to_4_per_row_and_tensor_scales_parity_all_backends() {
                     s
                 };
                 let pr_k = declared::prepared(&device, &pr_entry, &pr_spec).unwrap();
-                let empty_rht = seismic::Tensor::from_host(&charges, Element::i32(), &[0, 0], &[]).unwrap();
+                let empty_rht = seismic::Tensor::from_host(&charges, seismic::Element::i32(), &[0, 0], &[]).unwrap();
 
                 for m_dense in [1u64, 128u64] {
                     let mdu = m_dense as usize;
@@ -24105,7 +24105,7 @@ fn elastic_verify_rht_matrix_parity() {
                         sp
                     }
                 };
-                let empty_rht = seismic::Tensor::from_host(&charges, Element::i32(), &[0, 0], &[]).unwrap();
+                let empty_rht = seismic::Tensor::from_host(&charges, seismic::Element::i32(), &[0, 0], &[]).unwrap();
                 let dense_cases: Vec<(Option<u64>, &[u64])> = if device.backend() == BackendName::Metal {
                     vec![(None, &[1u64, 4, 8]), (Some(5), &[8u64])]
                 } else {
@@ -24309,7 +24309,7 @@ fn elastic_qwen4_verify_microbench() {
             let mut sp = seismic::NativeSpecialization::new().with_static("G", 1).with_static("K", dk).with_static("N", dn).with_static("WS", 0).with_static("RHT", 0);
             if device.backend() == BackendName::Metal { sp = sp.with_static("WB", 0); }
             let pr_k = declared::prepared(&device, &pr_entry, &sp).unwrap();
-            let empty_rht = seismic::Tensor::from_host(&charges, Element::i32(), &[0, 0], &[]).unwrap();
+            let empty_rht = seismic::Tensor::from_host(&charges, seismic::Element::i32(), &[0, 0], &[]).unwrap();
             for m in [1u64, 4u64, 6u64, 8u64] {
                 let x_t = bf16_tensor(&device, &[m, dk], &vec![0.25f32; (m * dk) as usize]);
                 let us = med_us(|i| {
