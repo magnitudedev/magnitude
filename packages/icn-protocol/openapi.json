@@ -10302,8 +10302,37 @@
         "properties": {
           "effort": {
             "$ref": "#/components/schemas/ReasoningEffortRequest"
+          },
+          "format": {
+            "$ref": "#/components/schemas/OutputConfigFormat"
           }
         }
+      },
+      "OutputConfigFormat": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "schema",
+              "type"
+            ],
+            "properties": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": {},
+                "propertyNames": {
+                  "type": "string"
+                }
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "json_schema"
+                ]
+              }
+            }
+          }
+        ]
       },
       "PerformanceEvidence": {
         "type": "object",
