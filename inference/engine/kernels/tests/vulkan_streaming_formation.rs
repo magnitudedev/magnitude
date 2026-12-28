@@ -1378,7 +1378,9 @@ fn vulkan_sited_devicecoherent_and_polaris_radv_iq3xxs_formation() {
 /// - zero `OpFunctionCall` instructions,
 /// - zero `OpCapability Float16`,
 /// - zero `WorkgroupMemoryExplicitLayoutKHR` on single-view/shared-free kernels,
-/// - at most one return per function when `maximal_reconvergence` is enabled.
+/// - at most one return per function when `maximal_reconvergence` is enabled,
+/// - zero vector-typed or non-`OpConstant`-mask `OpGroupNonUniformShuffleXor`
+///   instructions across every formed `dense_expand_gemv*` module.
 #[test]
 fn vulkan_adreno_x2_90_dense_expand_and_gated_delta_step_form() {
     use seismic::coverage::{form_requests_on, Configuration, Formation, Forming, Target, Verdict};
@@ -1436,6 +1438,7 @@ fn vulkan_adreno_x2_90_dense_expand_and_gated_delta_step_form() {
             const OP_TYPE_INT: u32 = 21;
             const OP_TYPE_VECTOR: u32 = 23;
             const OP_TYPE_FUNCTION: u32 = 33;
+            const OP_CONSTANT: u32 = 43;
             const OP_FUNCTION: u32 = 54;
             const OP_FUNCTION_END: u32 = 56;
             const OP_FUNCTION_CALL: u32 = 57;
@@ -1445,6 +1448,7 @@ fn vulkan_adreno_x2_90_dense_expand_and_gated_delta_step_form() {
             const OP_CONVERT_U_TO_F: u32 = 112;
             const OP_RETURN: u32 = 253;
             const OP_RETURN_VALUE: u32 = 254;
+            const OP_GROUP_NON_UNIFORM_SHUFFLE_XOR: u32 = 346;
             const DEC_ALIASED: u32 = 20;
             const STORAGE_WORKGROUP: u32 = 4;
             const CAP_FLOAT16: u32 = 9;
@@ -1493,6 +1497,11 @@ fn vulkan_adreno_x2_90_dense_expand_and_gated_delta_step_form() {
                 let mut aliased_ids = std::collections::HashSet::new();
                 let mut int8_types = std::collections::HashSet::new();
                 let mut int8_values = std::collections::HashSet::new();
+                let mut vector_types = std::collections::HashSet::new();
+                let mut constant_ids = std::collections::HashSet::new();
+                let mut shuffle_xor_total = 0usize;
+                let mut shuffle_xor_vec = 0usize;
+                let mut shuffle_xor_non_const_mask = 0usize;
                 let mut has_wmel = false;
                 while at < module.len() {
                     let words = (module[at] >> 16) as usize;
@@ -1512,8 +1521,14 @@ fn vulkan_adreno_x2_90_dense_expand_and_gated_delta_step_form() {
                         OP_TYPE_INT if words >= 4 && module[at + 2] == 8 => {
                             int8_types.insert(module[at + 1]);
                         }
-                        OP_TYPE_VECTOR if words >= 4 && int8_types.contains(&module[at + 2]) => {
-                            int8_types.insert(module[at + 1]);
+                        OP_TYPE_VECTOR if words >= 4 => {
+                            vector_types.insert(module[at + 1]);
+                            if int8_types.contains(&module[at + 2]) {
+                                int8_types.insert(module[at + 1]);
+                            }
+                        }
+                        OP_CONSTANT if words >= 3 => {
+                            constant_ids.insert(module[at + 2]);
                         }
                         OP_TYPE_FUNCTION => function_types += 1,
                         OP_FUNCTION => {
@@ -1528,6 +1543,15 @@ fn vulkan_adreno_x2_90_dense_expand_and_gated_delta_step_form() {
                         }
                         OP_VARIABLE if words >= 4 && module[at + 3] == STORAGE_WORKGROUP => {
                             workgroup_var_ids.push(module[at + 2]);
+                        }
+                        OP_GROUP_NON_UNIFORM_SHUFFLE_XOR if words >= 6 => {
+                            shuffle_xor_total += 1;
+                            if vector_types.contains(&module[at + 1]) {
+                                shuffle_xor_vec += 1;
+                            }
+                            if !constant_ids.contains(&module[at + 5]) {
+                                shuffle_xor_non_const_mask += 1;
+                            }
                         }
                         OP_CONVERT_S_TO_F | OP_CONVERT_U_TO_F
                             if words >= 4 && int8_values.contains(&module[at + 3]) =>
@@ -1547,7 +1571,7 @@ fn vulkan_adreno_x2_90_dense_expand_and_gated_delta_step_form() {
                 }
                 let workgroup_vars = workgroup_var_ids.len();
                 eprintln!(
-                    "[{label}] {}: words={} insts={} fns={} fn_types={} calls={} wg_vars={} wmel={} max_returns={}",
+                    "[{label}] {}: words={} insts={} fns={} fn_types={} calls={} wg_vars={} wmel={} max_returns={} shuf_xor={}(vec={},dyn={})",
                     entry.symbol,
                     module.len(),
                     inst_count,
@@ -1556,7 +1580,10 @@ fn vulkan_adreno_x2_90_dense_expand_and_gated_delta_step_form() {
                     function_calls,
                     workgroup_vars,
                     has_wmel,
-                    max_returns
+                    max_returns,
+                    shuffle_xor_total,
+                    shuffle_xor_vec,
+                    shuffle_xor_non_const_mask
                 );
                 if function_calls != 0 {
                     return Verdict::Failed(format!(
@@ -1592,6 +1619,26 @@ fn vulkan_adreno_x2_90_dense_expand_and_gated_delta_step_form() {
                         "[{label}] {} has {max_returns} returns in a function (expected <= 1 under merge_maximal_reconvergence_returns)",
                         entry.symbol
                     ));
+                }
+                if entry.symbol.starts_with("dense_expand_gemv") {
+                    if shuffle_xor_total == 0 {
+                        return Verdict::Failed(format!(
+                            "[{label}] {} expected scalar OpGroupNonUniformShuffleXor instructions, found 0",
+                            entry.symbol
+                        ));
+                    }
+                    if shuffle_xor_vec != 0 {
+                        return Verdict::Failed(format!(
+                            "[{label}] {} emitted {shuffle_xor_vec} vector OpGroupNonUniformShuffleXor instruction(s) (expected 0; #688)",
+                            entry.symbol
+                        ));
+                    }
+                    if shuffle_xor_non_const_mask != 0 {
+                        return Verdict::Failed(format!(
+                            "[{label}] {} emitted {shuffle_xor_non_const_mask} OpGroupNonUniformShuffleXor instruction(s) with non-OpConstant mask (expected 0; #688)",
+                            entry.symbol
+                        ));
+                    }
                 }
             }
             Verdict::Formed

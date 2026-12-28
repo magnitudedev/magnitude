@@ -1655,33 +1655,28 @@ vec2 projection_gemv_fma_f32_pair(projection_gemv_pair_codes c, uvec4 raw_e, uve
         } \
     } while (false)
 
-#define PROJECTION_GEMV_XOR_VEC4(V, M_OFF, MAXM, MASK) \
+// Scalar literal-mask subgroup butterfly over active components `0..MAXM` of
+// `V` (`REDUCE_LANES_SUM_INLINE`: masks `16u, 8u, 4u, 2u, 1u` gated by
+// `LANES >= 32u..2u`, since Seismic logical subgroups are always <= 32 lanes).
+// Keeps every `OpGroupNonUniformShuffleXor` scalar with a compile-time
+// `OpConstant` mask (avoiding vector/dynamic-mask shuffles that Qualcomm QGLC
+// miscompiles on Adreno X2-90, #688) and directly in the entry function under
+// `inline_calls = false` (AMD LLPC, #716) with zero runtime branches.
+#define PROJECTION_GEMV_REDUCE_VEC4(V, M_OFF, MAXM, LANES) \
     do { \
-        if ((M_OFF) + 3u < (MAXM)) { \
-            (V) += subgroupShuffleXor((V), (MASK)); \
-        } else if ((M_OFF) + 2u < (MAXM)) { \
-            (V).xyz += subgroupShuffleXor((V).xyz, (MASK)); \
-        } else if ((M_OFF) + 1u < (MAXM)) { \
-            (V).xy += subgroupShuffleXor((V).xy, (MASK)); \
-        } else if ((M_OFF) + 0u < (MAXM)) { \
-            (V).x += subgroupShuffleXor((V).x, (MASK)); \
-        } \
+        if ((M_OFF) + 0u < (MAXM)) { REDUCE_LANES_SUM_INLINE((V).x, (LANES), (V).x); } \
+        if ((M_OFF) + 1u < (MAXM)) { REDUCE_LANES_SUM_INLINE((V).y, (LANES), (V).y); } \
+        if ((M_OFF) + 2u < (MAXM)) { REDUCE_LANES_SUM_INLINE((V).z, (LANES), (V).z); } \
+        if ((M_OFF) + 3u < (MAXM)) { REDUCE_LANES_SUM_INLINE((V).w, (LANES), (V).w); } \
     } while (false)
 
 #define PROJECTION_GEMV_REDUCE_ROW(R_LIT, R_ROWS, MAXM, M_ROWS, LANES, PAIRED, LO1, HI1, LO2, HI2) \
     if ((R_LIT) < (R_ROWS)) { \
-        for (uint _pgr_mask = (LANES) >> 1u; _pgr_mask > 0u; _pgr_mask >>= 1u) { \
-            if ((MAXM) == 1u || (M_ROWS) == 1u) { \
-                (LO1).x += subgroupShuffleXor((LO1).x, _pgr_mask); \
-                if (PAIRED) { (LO2).x += subgroupShuffleXor((LO2).x, _pgr_mask); } \
-            } else { \
-                PROJECTION_GEMV_XOR_VEC4(LO1, 0u, MAXM, _pgr_mask); \
-                if ((MAXM) > 4u) { PROJECTION_GEMV_XOR_VEC4(HI1, 4u, MAXM, _pgr_mask); } \
-                if (PAIRED) { \
-                    PROJECTION_GEMV_XOR_VEC4(LO2, 0u, MAXM, _pgr_mask); \
-                    if ((MAXM) > 4u) { PROJECTION_GEMV_XOR_VEC4(HI2, 4u, MAXM, _pgr_mask); } \
-                } \
-            } \
+        PROJECTION_GEMV_REDUCE_VEC4(LO1, 0u, MAXM, LANES); \
+        if ((MAXM) > 4u) { PROJECTION_GEMV_REDUCE_VEC4(HI1, 4u, MAXM, LANES); } \
+        if (PAIRED) { \
+            PROJECTION_GEMV_REDUCE_VEC4(LO2, 0u, MAXM, LANES); \
+            if ((MAXM) > 4u) { PROJECTION_GEMV_REDUCE_VEC4(HI2, 4u, MAXM, LANES); } \
         } \
     }
 
