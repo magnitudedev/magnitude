@@ -3692,4 +3692,109 @@ mod elastic_bank_budget_tests {
             assert_eq!(stable.device.capacity, physical);
         }
     }
+
+    /// Regression for GitHub Issue #982:
+    /// On a 12 GiB Linux discrete CUDA GPU (`DiscreteCacheReservePolicy::Fixed`),
+    /// `--vram-reserve 1500M` and `--vram-reserve 3G` must keep the full 384 MiB
+    /// `elastic_bank_reserve_bytes()` below `device.available` in both static and
+    /// live status budgets (matching `Estimate::bank_budget()`).
+    #[test]
+    fn issue_982_linux_discrete_cuda_vram_reserve_preserves_384_mib_elastic_reserve() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        const VRAM_12G: u64 = 12 * GIB;
+        const EXPECTED_384M: u64 = 384 * MIB;
+
+        let mut reports = seismic::fixtures::rtx3090();
+        reports.vulkan.clear();
+        reports.cuda[0].luid = None;
+        reports.cuda[0].total = VRAM_12G;
+        reports.cuda[0].max_allocation = VRAM_12G;
+        reports.cuda[0].memory = seismic::fixtures::CudaMemory::Own { usable: Ok(VRAM_12G) };
+        let topology = seismic::fixtures::topology(&reports);
+        let cuda = topology
+            .executors()
+            .iter()
+            .find(|e| e.backend() == BackendName::Cuda)
+            .expect("12 GiB Linux CUDA executor");
+        assert!(!cuda.is_wddm());
+        let dev_path = cuda.paths(Contract::DeviceOnly)[0];
+
+        let now = std::time::Instant::now();
+        let make_host = |ram: u64| seismic::HostSample {
+            at: now,
+            page_bytes: 4096,
+            total: ram,
+            supply: seismic::Supply {
+                free_beyond_target: (ram - 2 * GIB) as i64,
+                clean_cache: 0,
+                cold_reclaimable: 0,
+            },
+            reclaim_band: 0,
+            counted: seismic::Counted { at: now, lag: std::time::Duration::ZERO },
+            cold: seismic::ColdPages::default(),
+            evicted_anon: 0,
+            swap_used: 0,
+            own_reclaimed: None,
+            wired: None,
+            harm: None,
+            pressure: None,
+            psi_stall_us: None,
+            lag: seismic::Lag {
+                release: std::time::Duration::ZERO,
+                growth: std::time::Duration::ZERO,
+            },
+            applied_floor: 0,
+            user_reserve: 0,
+            user_cap: None,
+            commit_headroom: None,
+        };
+
+        for reserve_bytes in [1500 * MIB, 3 * GIB] {
+            let mut memory_limits = seismic::MemoryLimits::default();
+            memory_limits.vram.reserve_bytes = Some(reserve_bytes);
+            let status = seismic::Status {
+                sample: seismic::Sample {
+                    taken: std::time::SystemTime::now(),
+                    host: make_host(32 * GIB),
+                    volumes: Vec::new(),
+                    executors: vec![cuda.id()],
+                    grants: Vec::new(),
+                    memory_limits,
+                },
+                runtime: seismic::RuntimeStatus {
+                    grants: vec![(
+                        dev_path,
+                        Ok(seismic::Reported::new(VRAM_12G, seismic::ReportedBy::CudaFree)),
+                    )],
+                },
+            };
+            let expected_usable = VRAM_12G - reserve_bytes;
+            let stable = MemoryBudget::stable(&topology, cuda, &status).unwrap();
+            assert_eq!(stable.device.available, expected_usable);
+            assert_eq!(
+                stable.elastic_bank_reserve_bytes(),
+                EXPECTED_384M,
+                "stable elastic_bank_reserve_bytes under --vram-reserve={} MiB must stay 384 MiB",
+                reserve_bytes / MIB
+            );
+            assert_eq!(
+                stable.for_elastic_bank().device.available,
+                expected_usable - EXPECTED_384M
+            );
+
+            let live = MemoryBudget::live_status(&topology, cuda, &status).unwrap();
+            assert_eq!(live.device.available, expected_usable);
+            assert_eq!(
+                live.elastic_bank_reserve_bytes(),
+                EXPECTED_384M,
+                "live_status elastic_bank_reserve_bytes under --vram-reserve={} MiB must stay 384 MiB",
+                reserve_bytes / MIB
+            );
+            assert_eq!(
+                live.for_elastic_bank().device.available,
+                expected_usable - EXPECTED_384M
+            );
+        }
+    }
 }

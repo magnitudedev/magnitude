@@ -213,6 +213,51 @@ impl DiscreteCacheReservePolicy {
         }
     }
 
+    /// Single-owner fixed elastic headroom reserve for discrete `Fixed`
+    /// executors (non-WDDM discrete CUDA). Returns `0` for `WddmLocal`,
+    /// `TtmSpill`, and non-CUDA `Fixed` backends.
+    ///
+    /// Never subtracts `reserve_bytes` from the elastic headroom:
+    /// `Reading::device_with_limits` and `Fit::placement` already shift `total`
+    /// and `free_beyond_target` by `reserve_bytes`, so `budget()` already
+    /// excludes `reserve_bytes`. Keeps the full capacity-derived elastic
+    /// cushion (`discrete_cuda_elastic_headroom(physical_vram)`), bounded only
+    /// by a quarter of usable VRAM after `reserve_bytes` (matching
+    /// `--vram-max`'s `fixed_reserve.min(cap / 4)` bound), so first-prefill
+    /// CUDA module/stack/driver spikes stay absorbed below `budget()` instead
+    /// of tripping `FloorShort` (#982).
+    pub fn fixed_elastic_reserve(
+        self,
+        executor: &Executor,
+        physical_vram: u64,
+        reserve_bytes: u64,
+    ) -> u64 {
+        match (self, executor.backend()) {
+            (Self::Fixed, BackendName::Cuda) => {
+                let usable = physical_vram.saturating_sub(reserve_bytes);
+                discrete_cuda_elastic_headroom(physical_vram).min(usable / 4)
+            }
+            _ => 0,
+        }
+    }
+
+    /// Single-owner elastic VRAM cache reserve attached to a live discrete
+    /// device grant (`DeviceGrant::Own`) for `(executor, capacity, used,
+    /// reserve_bytes)`.
+    pub fn own_cache_reserve(
+        self,
+        executor: &Executor,
+        capacity: u64,
+        used: u64,
+        reserve_bytes: u64,
+    ) -> u64 {
+        match self {
+            Self::TtmSpill => discrete_device_cache_reserve(capacity, used),
+            Self::WddmLocal => wddm_local_cache_reserve(capacity),
+            Self::Fixed => self.fixed_elastic_reserve(executor, capacity, reserve_bytes),
+        }
+    }
+
     /// Largest safe elastic-bank VRAM occupancy under this policy given
     /// physical store `total`, competing processes' usage `others`, this
     /// process's `process_budget`, and any measured `fixed_reserve`.
@@ -716,9 +761,10 @@ impl StoreReservePolicy {
     }
 
     /// Derive the device store's reserve policy and any OS-unmanaged dedicated
-    /// carve-out bytes, accounting for configured `device_limit` so discrete
-    /// CUDA's default fixed elastic headroom does not double-reserve on top of
-    /// an explicit user `reserve_bytes`.
+    /// carve-out bytes, accounting for configured `device_limit` so Windows
+    /// WDDM's static `os_reserve` does not double-reserve on top of an explicit
+    /// user `reserve_bytes`, while discrete CUDA's `fixed_reserve` keeps its
+    /// elastic cushion intact below the `reserve_bytes`-shifted budget (#982).
     pub fn from_executor_with_limits(
         topology: &DeviceTopology,
         executor: &Executor,
@@ -736,16 +782,12 @@ impl StoreReservePolicy {
                 .and_then(|id| topology.access_path(*id))
                 .and_then(|path| topology.store(path.store()))
                 .map_or(device_stable_bytes, |s| s.capacity().value);
-            let fixed_reserve = match (policy, executor.backend()) {
-                (DiscreteCacheReservePolicy::Fixed, BackendName::Cuda) => {
-                    discrete_cuda_elastic_headroom(physical_vram)
-                        .saturating_sub(device_limit.reserve_bytes.unwrap_or(0))
-                }
-                _ => 0,
-            };
+            let reserve_bytes = device_limit.reserve_bytes.unwrap_or(0);
+            let fixed_reserve = policy.fixed_elastic_reserve(executor, physical_vram, reserve_bytes);
             let os_reserve = match policy {
-                DiscreteCacheReservePolicy::WddmLocal => wddm_local_os_reserve(physical_vram)
-                    .saturating_sub(device_limit.reserve_bytes.unwrap_or(0)),
+                DiscreteCacheReservePolicy::WddmLocal => {
+                    wddm_local_os_reserve(physical_vram).saturating_sub(reserve_bytes)
+                }
                 DiscreteCacheReservePolicy::Fixed | DiscreteCacheReservePolicy::TtmSpill => 0,
             };
             return (

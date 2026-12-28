@@ -222,6 +222,47 @@ fn unloaded(cause: &UnloadCause) -> AdmissionError {
     }
 }
 
+/// The terminal error delivered to every live request and in-flight round
+/// member whenever execution transitions into `Draining` or `Stopped`.
+fn terminal_error(cause: &UnloadCause) -> RequestError {
+    match cause {
+        UnloadCause::MemoryPressure => RequestError::ModelUnloaded {
+            cause: ModelUnloadCause::MemoryPressure,
+        },
+        UnloadCause::Shutdown => RequestError::WorkerClosed,
+        UnloadCause::DeviceLost { reason } => {
+            RequestError::Device(magnitude_executor::DeviceError::Lost(reason.clone()))
+        }
+        UnloadCause::Internal { reason } => {
+            RequestError::Invariant(magnitude_executor::InvariantError {
+                context: "worker execution",
+                detail: reason.clone(),
+            })
+        }
+    }
+}
+
+impl<F: ProgramFamily> Execution<F> {
+    /// Transition into `Draining`, ensuring every live request and in-flight
+    /// round member has already received a terminal outcome before draining.
+    fn drain(mut owner: Owner<F>, cause: UnloadCause) -> Self {
+        owner.terminate_all(terminal_error(&cause));
+        Self::Draining(owner, cause, Instant::now())
+    }
+
+    /// Transition into `Stopped` while keeping `owner` parked for
+    /// `Worker::close`, ensuring no un-terminalized `PublicationSender` can
+    /// remain alive in `ended: Some(owner)` and deadlock `Session::progress()`
+    /// (#982).
+    fn stop(mut owner: Owner<F>, cause: UnloadCause) -> Self {
+        owner.terminate_all(terminal_error(&cause));
+        Self::Stopped {
+            cause,
+            ended: Some(owner),
+        }
+    }
+}
+
 impl<F: ProgramFamily> Driven for ExecutionOwner<F> {
     type Stopped = UnloadCause;
 
@@ -319,10 +360,7 @@ impl<F: ProgramFamily> Driven for ExecutionOwner<F> {
             },
             Event::Close => {
                 self.execution = match self.take() {
-                    Execution::Serving(mut owner) => {
-                        owner.terminate_all(RequestError::WorkerClosed);
-                        Execution::Draining(owner, UnloadCause::Shutdown, Instant::now())
-                    }
+                    Execution::Serving(owner) => Execution::drain(owner, UnloadCause::Shutdown),
                     draining @ Execution::Draining(..) => draining,
                     stopped @ Execution::Stopped { .. } => stopped,
                 }
@@ -336,7 +374,7 @@ impl<F: ProgramFamily> Driven for ExecutionOwner<F> {
             match self.take() {
                 Execution::Serving(owner) => match owner.run(now) {
                     Ok((owner, Ran { unload: true, .. })) => {
-                        self.execution = Execution::Draining(owner, UnloadCause::MemoryPressure, Instant::now());
+                        self.execution = Execution::drain(owner, UnloadCause::MemoryPressure);
                         self.sync_statuses();
                     }
                     Ok((owner, Ran { reread, .. })) => match self.count(&owner) {
@@ -346,10 +384,8 @@ impl<F: ProgramFamily> Driven for ExecutionOwner<F> {
                             return Ok(reread);
                         }
                         Err(reason) => {
-                            self.execution = Execution::Stopped {
-                                cause: UnloadCause::Internal { reason },
-                                ended: Some(owner),
-                            };
+                            self.execution =
+                                Execution::stop(owner, UnloadCause::Internal { reason });
                             self.statuses.clear();
                         }
                     },
@@ -363,7 +399,7 @@ impl<F: ProgramFamily> Driven for ExecutionOwner<F> {
                 },
                 Execution::Draining(owner, cause, started) => match owner.run(now) {
                     Ok((owner, Ran { in_flight: false, .. })) => {
-                        self.execution = Execution::Stopped { cause, ended: Some(owner) };
+                        self.execution = Execution::stop(owner, cause);
                         self.statuses.clear();
                     }
                     // A draining owner waits for its flight up to
@@ -378,7 +414,7 @@ impl<F: ProgramFamily> Driven for ExecutionOwner<F> {
                                 %cause,
                                 "worker drain timed out with in-flight work; stopping cleanly"
                             );
-                            self.execution = Execution::Stopped { cause, ended: Some(owner) };
+                            self.execution = Execution::stop(owner, cause);
                             self.statuses.clear();
                         } else {
                             let remaining = DRAIN_TIMEOUT.saturating_sub(elapsed);
@@ -7616,6 +7652,163 @@ mod tests {
         assert!(
             recorded.contains(&64),
             "prefill while a decode request is waiting must shrink to 1*64=64 tokens; got {recorded:?}"
+        );
+    }
+
+    /// Regression for GitHub Issue #982 (Bug B):
+    /// `Execution::drain` and `Execution::stop` must ALWAYS terminalize every
+    /// live request and in-flight round member before entering `Draining` or
+    /// parking `ended: Some(owner)` in `Stopped`, so even when a flight stalls
+    /// past `DRAIN_TIMEOUT` and `owner` remains parked at `queue.wait_release()`,
+    /// no un-failed `PublicationSender` can ever deadlock `Session::progress()`.
+    #[test]
+    fn issue_982_execution_owner_drain_and_stop_always_terminalize_in_flight_members() {
+        use magnitude_executor::fixtures::PendingControl;
+        use magnitude_family_contracts::PreparedModelInput;
+        use magnitude_generation::GenerationSeed;
+        use magnitude_scheduler::{prefix_cache::PrefixRetention, publication::Publication};
+        use std::task::{Context, Poll, Waker};
+
+        let limits = ServiceLimits {
+            prefill: magnitude_scheduler::PrefillAllowance::Explicit(2),
+            decode_tokens: 2,
+            decode_share: 0.5,
+            locality_seconds: 1.0,
+            conversations: std::num::NonZeroUsize::MIN,
+        };
+        let cache = tempfile::tempdir().unwrap();
+        let (pricing, _) = LoadPricing::fixture(
+            magnitude_executor::platform::DeviceRequest::Automatic,
+            false,
+            Some(cache.path().to_owned()),
+        );
+        let vocabulary = fixtures::tiny_definition().decoder.vocabulary as usize;
+        let make_gen = || {
+            use magnitude_executor::{Shaping, TokenId};
+            use magnitude_generation::{EndOfGeneration, InputLayout, MethodChoice, Options, Sampling};
+            let prompt = vec![TokenId(1), TokenId(2), TokenId(3), TokenId(4)];
+            let layout = InputLayout::new(prompt.len(), Vec::new()).unwrap();
+            let opts = Options {
+                vocabulary,
+                max_tokens: 2,
+                context_limit: 8,
+                output_capacity: 4,
+                sampling: Sampling::Greedy,
+                shaping: Shaping {
+                    temperature: 0.0,
+                    ..Shaping::default()
+                },
+                suppressed_tokens: BTreeSet::new(),
+                stop_tokens: BTreeSet::new(),
+                seed: 0,
+                forced_quantum: 0,
+                method: MethodChoice::Plain,
+                end_of_generation: EndOfGeneration::Stop,
+                reasoning_budget: None,
+            };
+            GenerationSeed::new(prompt, layout, opts, None)
+                .unwrap()
+                .into_generation(Arc::new(Plain))
+                .unwrap()
+        };
+
+        // 1. In-flight flight + `Execution::drain(_, MemoryPressure)` followed by
+        //    `DRAIN_TIMEOUT` -> `Execution::Stopped { ended: Some(owner) }`:
+        //    receiver must fail immediately with `ModelUnloaded(MemoryPressure)`
+        //    and close even while `execution` keeps `ended: Some(owner)` alive.
+        let control = PendingControl::default();
+        let (domain, bindings) = fixtures::fixture(Some(control));
+        let mut owner = Owner::new(domain, bindings, limits.clone(), Arc::new(Unwoken)).unwrap();
+        let (_req, mut rx) = owner
+            .admit(
+                make_gen(),
+                PreparedModelInput::continuation_only(),
+                PrefixRetention::Transient,
+                4,
+                0,
+            )
+            .unwrap();
+        let (owner, ran) = owner.run(1).expect("submit into InFlight");
+        assert!(ran.in_flight);
+
+        let mut execution = ExecutionOwner {
+            execution: Execution::drain(owner, UnloadCause::MemoryPressure),
+            method: Arc::new(Plain),
+            pricing,
+            census: Arc::default(),
+            last_census: None,
+            statuses: Arc::default(),
+        };
+        // Force `DRAIN_TIMEOUT` expiry by backdating `started`.
+        if let Execution::Draining(_, _, started) = &mut execution.execution {
+            *started = Instant::now() - DRAIN_TIMEOUT - Duration::from_secs(1);
+        }
+        let stopped = execution.run(2);
+        assert_eq!(stopped, Err(UnloadCause::MemoryPressure));
+        assert!(
+            matches!(
+                execution.execution,
+                Execution::Stopped {
+                    cause: UnloadCause::MemoryPressure,
+                    ended: Some(_),
+                }
+            ),
+            "timed-out drain parks ended: Some(owner) for Worker::close"
+        );
+
+        // While `execution` (and `ended: Some(owner)`) is STILL ALIVE, the
+        // receiver must ALREADY have observed `ModelUnloaded(MemoryPressure)`
+        // and stream EOF (`None`).
+        let mut cx = Context::from_waker(Waker::noop());
+        let msg = rx.poll_next(&mut cx);
+        assert!(
+            matches!(
+                msg,
+                Poll::Ready(Some(Publication::Failed(RequestError::ModelUnloaded {
+                    cause: ModelUnloadCause::MemoryPressure,
+                })))
+            ),
+            "expected ModelUnloaded(MemoryPressure) while ended owner is parked, got {msg:?}"
+        );
+        assert!(
+            matches!(rx.poll_next(&mut cx), Poll::Ready(None)),
+            "stream must close while ended owner is parked (no Session::progress deadlock)"
+        );
+
+        // 2. `Execution::stop(_, Internal)` (e.g. census count failure) must
+        //    likewise fail live/in-flight requests while parking `ended: Some(owner)`.
+        let control2 = PendingControl::default();
+        let (domain2, bindings2) = fixtures::fixture(Some(control2));
+        let mut owner2 = Owner::new(domain2, bindings2, limits, Arc::new(Unwoken)).unwrap();
+        let (_req2, mut rx2) = owner2
+            .admit(
+                make_gen(),
+                PreparedModelInput::continuation_only(),
+                PrefixRetention::Transient,
+                4,
+                0,
+            )
+            .unwrap();
+        let (owner2, ran2) = owner2.run(1).expect("submit into InFlight");
+        assert!(ran2.in_flight);
+
+        let _parked = Execution::stop(
+            owner2,
+            UnloadCause::Internal {
+                reason: "synthetic census failure".into(),
+            },
+        );
+        let msg2 = rx2.poll_next(&mut cx);
+        assert!(
+            matches!(
+                msg2,
+                Poll::Ready(Some(Publication::Failed(RequestError::Invariant(_))))
+            ),
+            "Execution::stop(Internal) must fail in-flight request with Invariant error, got {msg2:?}"
+        );
+        assert!(
+            matches!(rx2.poll_next(&mut cx), Poll::Ready(None)),
+            "stream must close immediately on Execution::stop(Internal)"
         );
     }
 }
