@@ -1991,10 +1991,10 @@ impl AttentionBinding {
         }
     }
 
-    /// Static `RHT` mode fused into residual `attention_output` (`0` = none).
+    /// Static `RHT` mode fused into `attention_output` (residual tail) or
+    /// `project_rows` (post-norm / gated post-norm tail) (`0` = none).
     pub fn fused_rht_out(&self) -> u64 {
         if self.rht_out()
-            && matches!(self.tail, SublayerTail::Residual)
             && self.output.operand_recipe() == seismic::OperandRecipe::Rounded
         {
             self.static_rht_mode().unwrap_or(0)
@@ -2343,7 +2343,49 @@ impl DenseBinding {
         self.input_basis.is_some() && self.down.is_trellis()
     }
 
-    /// Whether any projection in this dense FFN runs `block_fwht_256`.
+    /// Static basis rotation mode (`1` fixed `RHT256`, `2` pure `WHT256`) when
+    /// `input_basis` is a static mode that fuses directly into dense kernels.
+    pub fn static_rht_mode(&self) -> Option<u64> {
+        self.input_basis.and_then(|b| b.static_rht_mode())
+    }
+
+    /// Static `RHT` mode fused into gated `dense_expand` (`0` = none).
+    pub fn fused_rht_up(&self) -> u64 {
+        if self.rht_up()
+            && self
+                .gate
+                .is_some_and(|g| g.operand_recipe() == seismic::OperandRecipe::Rounded)
+            && self.up.operand_recipe() == seismic::OperandRecipe::Rounded
+        {
+            self.static_rht_mode().unwrap_or(0)
+        } else {
+            0
+        }
+    }
+
+    /// Static `RHT` mode fused into post-norm `project_rows` for `down` (`0` = none).
+    pub fn fused_rht_down(&self) -> u64 {
+        if self.rht_down()
+            && !matches!(self.tail, SublayerTail::Residual)
+            && self.down.operand_recipe() == seismic::OperandRecipe::Rounded
+        {
+            self.static_rht_mode().unwrap_or(0)
+        } else {
+            0
+        }
+    }
+
+    /// Whether `gate`/`up` require an external `block_fwht_256` launch.
+    pub fn needs_external_rht_up(&self) -> bool {
+        self.rht_up() && self.fused_rht_up() == 0
+    }
+
+    /// Whether `down` requires an external `block_fwht_256` launch.
+    pub fn needs_external_rht_down(&self) -> bool {
+        self.rht_down() && self.fused_rht_down() == 0
+    }
+
+    /// Whether any projection in this dense FFN uses online RHT (fused or external).
     pub fn uses_rht(&self) -> bool {
         self.rht_up() || self.rht_down()
     }

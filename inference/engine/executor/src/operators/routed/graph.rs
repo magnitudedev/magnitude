@@ -994,6 +994,7 @@ fn expert_input<'a, G: GraphDraft + 'a>(
         _ => return Err("latent entries disagree with its weights".into()),
     };
     let down = packed_weight(graph, planned, scope, WeightKind::LatentDown, weights, constants)?;
+    let no_rht = GraphConstant::empty_of(graph, Element::i32(), &[0, 0u64], constants)?;
     Ok(graph
         .enqueue(
             G::pick(entry, rows),
@@ -1004,12 +1005,14 @@ fn expert_input<'a, G: GraphDraft + 'a>(
                 ("N", shape.expert_hidden.clone()),
                 ("WS", down.operands.scale.extent.clone()),
                 ("WB", down.operands.bound.extent.clone()),
+                ("RHT", Dim::from(0u64)),
             ],
             project_rows::WorkflowArgs {
                 source: (&normalized).into(),
                 weight: (&down.weight).into(),
                 weight_scale: (&down.operands.scale.tensor).into(),
                 weight_bound: (&down.operands.bound.tensor).into(),
+                rht: (&no_rht).into(),
             },
         )?
         .value)
@@ -1243,6 +1246,7 @@ impl SumBase {
                                             ("GB", gate.operands.bound.extent.clone()),
                                             ("UB", up.operands.bound.extent.clone()),
                                             glu_limit.dim(),
+                                            ("RHT", Dim::from(0u64)),
                                         ],
                                     ]
                                     .concat(),
@@ -1259,6 +1263,7 @@ impl SumBase {
                                         gate_bound: (&gate.operands.bound.tensor).into(),
                                         up_bound: (&up.operands.bound.tensor).into(),
                                         glu_limit: glu_limit.port().into(),
+                                        rht: (&crate::operators::rht_mode(&table, 0)).into(),
                                     },
                                 )?
                                 .value
@@ -1318,6 +1323,8 @@ impl SumBase {
                                         sr.reshape(&[Dim::from(1u64), shape.hidden.clone()]);
                                     let absent =
                                         GraphConstant::absent(graph, constants)?.tensor().clone();
+                                    let no_rht =
+                                        GraphConstant::empty_of(graph, Element::i32(), &[0, 0u64], constants)?;
                                     let logit = graph
                                         .enqueue(
                                             G::pick(sg.project, rows),
@@ -1328,12 +1335,14 @@ impl SumBase {
                                                 ("N", Dim::from(1)),
                                                 ("WS", Dim::from(0)),
                                                 ("WB", Dim::from(0)),
+                                                ("RHT", Dim::from(0u64)),
                                             ],
                                             project_rows::WorkflowArgs {
                                                 source: (&a).into(),
                                                 weight: (&sr_2d).into(),
                                                 weight_scale: (&absent).into(),
                                                 weight_bound: (&absent).into(),
+                                                rht: (&no_rht).into(),
                                             },
                                         )?
                                         .value;
@@ -1415,6 +1424,7 @@ impl SumBase {
                             },
                             shared_eps.f32(),
                             1.0_f32.into(),
+                            0,
                         )?
                     }
                     _ => return Err("shared expert output entries disagree with its output norm".into()),

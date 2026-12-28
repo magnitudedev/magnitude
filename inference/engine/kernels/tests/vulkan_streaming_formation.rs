@@ -11,7 +11,7 @@ fn request(
     let mut statics_map: std::collections::BTreeMap<String, u64> =
         statics.iter().map(|(k, v)| (k.to_string(), *v)).collect();
     let defaults: &[&str] = match entry {
-        "attention_output" | "attention_project" | "readout_head_rows" => &["RHT"],
+        "attention_output" | "attention_project" | "dense_expand" | "project_rows" | "readout_head_rows" => &["RHT"],
         "readout_project_rows" => &["RHT", "COARSE"],
         "gated_delta_project" => &["QS", "ZS", "RHT", "RHT_MASK"],
         "stream_mix_down" => &["DS", "IS", "RHT"],
@@ -1651,6 +1651,7 @@ fn vulkan_adreno_x2_90_dense_expand_and_gated_delta_step_form() {
             ("US", 0),
             ("GB", 0),
             ("UB", 0),
+            ("RHT", 0),
         ];
         let dense_params = dense_expand::Entry::contract_default_params(
             BackendName::Vulkan,
@@ -1737,7 +1738,7 @@ fn vulkan_adreno_x2_90_dense_expand_and_gated_delta_step_form() {
         check_max_threads(
             "dense_expand",
             &[("NW", bf16), ("GW", q8), ("UW", q6k), ("A", bf16)],
-            &[("F", 15_360), ("GS", 0), ("H", 3840), ("LB", 0), ("NM", 3840), ("PT", 1), ("US", 0)],
+            &[("F", 15_360), ("GS", 0), ("H", 3840), ("LB", 0), ("NM", 3840), ("PT", 1), ("US", 0), ("RHT", 0)],
         );
         check_max_threads(
             "per_layer_inputs",
@@ -5872,7 +5873,7 @@ fn vulkan_adreno_x2_90_gemma4_12b_formation_clean() {
     check_threads(
         "project_rows",
         &[("A", bf16), ("W", q4k), ("Y", f32_el)],
-        &[("G", 1), ("K", 15_360), ("N", 3840), ("WS", 0)],
+        &[("G", 1), ("K", 15_360), ("N", 3840), ("WS", 0), ("RHT", 0)],
     );
     check_threads("sample_rows", &[], &[("V", 262_144)]);
 

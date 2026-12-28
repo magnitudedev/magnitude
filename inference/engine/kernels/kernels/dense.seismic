@@ -1151,14 +1151,15 @@ projection quantized for cpu:
 # weight rows, `weight[g * N : (g + 1) * N]`, into output columns
 # g * N .. (g + 1) * N (DeepSeek V4.1's grouped attention output). The
 # ungrouped projection is G = 1. One scale and bound cover the whole tensor.
-fn project_rows[M, G, K, N, WS, WB](source: &tensor[M, G * K] A, weight: &tensor[G * N, K] W,
-    weight_scale: &tensor[WS] f32, weight_bound: &tensor[WB] f32) -> tensor[M, G * N] Y
-    where G >= 1 and WS >= 0 and (WS <= 1 or WS == G * N) and WB >= 0 and (WB == 0 or K % WB == 0):
-    # The rows are dense activations: staging them in A (an exact copy)
-    # states that domain, which the CUDA forms' A staging requires.
+fn project_rows[M, G, K, N, WS, WB, RHT](source: &tensor[M, G * K] A, weight: &tensor[G * N, K] W,
+    weight_scale: &tensor[WS] f32, weight_bound: &tensor[WB] f32,
+    rht: &host tensor[0, RHT] i32) -> tensor[M, G * N] Y
+    where G >= 1 and WS >= 0 and (WS <= 1 or WS == G * N) and WB >= 0 and (WB == 0 or K % WB == 0) and RHT >= 0 and (RHT == 0 or (RHT <= 2 and G == 1 and K >= 256 and K % 256 == 0)):
+    # The rows are dense activations: staging them in A (an exact copy when
+    # RHT == 0, or rotated by static RHT256/WHT256 when RHT != 0) states that
+    # domain, which the CUDA forms' A staging requires.
     let mut rows = tensor[M, G * K] A
-    parallel for row in 0..M:
-        rows[row] = source[row]
+    apply_static_rht(source, rows, i32(RHT))
     let mut sum = tensor[M, G * N] f32
     let mut result = tensor[M, G * N] Y
     for group in 0..G:
@@ -1168,22 +1169,30 @@ fn project_rows[M, G, K, N, WS, WB](source: &tensor[M, G * K] A, weight: &tensor
     return result
 
 # Metal: the `dense` projection, single, over the source rows and the groups
-# of a grouped weight; the NVFP4 operands of a weight that takes them are the
-# entry's own prologue (`stage`, into `staged`, G = 1 only).
+# of a grouped weight; the NVFP4 or RHT operands are the entry's own prologue
+# (`stage`, into `staged`, G = 1 only).
 native project_rows for metal from "metal/project_rows.metal":
-    static (G, K, N, WS, WB)
+    static (G, K, N, WS, WB, RHT)
+    where RHT == 0 or operands(W) == 0
     project dense single (weight) groups G
-    scratch staged bytes (M * K * 2) when (M > PROJECTION_GEMV_MAX_M or M >= MATRIX_FROM) and ((operands(W) == 1 or operands(W) == 2) or operands(W) == 3)
-    launch project_rows_stage before batch when (M > PROJECTION_GEMV_MAX_M or M >= MATRIX_FROM) and ((operands(W) == 1 or operands(W) == 2) or operands(W) == 3):
+    scratch staged bytes (M * K * 2) when (M > PROJECTION_GEMV_MAX_M or M >= MATRIX_FROM) and (RHT != 0 or operands(W) == 1 or operands(W) == 2 or operands(W) == 3)
+    launch project_rows_stage before batch when (M > PROJECTION_GEMV_MAX_M or M >= MATRIX_FROM) and (RHT != 0 or operands(W) == 1 or operands(W) == 2 or operands(W) == 3):
         staging
         threadgroups (M, 1, 1)
         threads_per_threadgroup (256, 1, 1)
 
-# Vulkan: the `dense` projection (single) over the source rows and the groups
-# of a grouped weight, as on CUDA.
+# Vulkan: the `dense` projection (single) over the source rows (or pre-staged
+# through RHT256 into `rht_staged` when RHT != 0) and the groups of a grouped
+# weight, as on CUDA.
 native project_rows for vulkan from "vulkan/project_rows.comp":
-    static (G, K, N, WS)
+    static (G, K, N, WS, RHT)
+    where RHT == 0 or operands(W) == 0
+    scratch rht_staged bytes (M * K * 2) when RHT != 0
     project dense single (weight) groups G
+    launch project_rows_rht_stage before stage when RHT != 0:
+        staging
+        threadgroups (M, 1, 1)
+        threads_per_threadgroup (256, 1, 1)
 
 # `attention_output`'s bands (GEMV to 16 rows reading the rows in place, the
 # INT8 candidate on either matrix band, split-K to 128 rows) with a store
@@ -1193,18 +1202,32 @@ native project_rows for vulkan from "vulkan/project_rows.comp":
 # GEMV and finalize launches, z = g * split + part in the GEMMs), over the
 # group's source columns, weight rows and output columns, and its own G-th
 # of the split partials. A group's weight rows start on a whole 16-row tile
-# (N % 16 == 0). The staged forms (INT8, OPERAND, NVFP4 operands) stage the
-# whole source row and run only G = 1.
+# (N % 16 == 0). The staged forms (INT8, OPERAND, NVFP4 operands, RHT) stage
+# the whole source row and run only G = 1.
 native project_rows for cuda from "cuda/project_rows.cu":
-    static (G, K, N, WS)
+    static (G, K, N, WS, RHT)
+    let RHT_SHARED_RESERVE = 9216 + form(W, GEMV_RECORDS) * 8192 + (1 - form(W, GEMV_RECORDS)) * form(W, S8_ENTRIES) * (16384 - 12288 * min(1, axis(W, CODES) / 8))
+    where RHT == 0 or operands(W) == 0
     project dense single (weight) groups G
+    scratch rht_staged bytes (M * K * 2) when RHT != 0 and (M <= 16 or INT8 == 0)
+    launch project_rows_rht_stage before gemv when RHT != 0 and (M > 1 or K * SHARED_ROW_PAIR_BYTES / 2 + RHT_SHARED_RESERVE > device.shared_bytes_per_group) and (M <= 16 or INT8 == 0):
+        reads (INT8, OPERAND)
+        staging
+        threadgroups (M, 1, 1)
+        threads_per_threadgroup (256, 1, 1)
 
 # Groups: the operator's `form` launch forms each row's G runs of K as G
 # operand rows (group-major), and the row launch's work item (item, group)
 # projects the group's ROWS weight rows against its operand rows.
 native project_rows for cpu from "cpu/project_rows.rs":
-    static (WS)
+    static (WS, RHT)
+    where RHT == 0 or operands(W) == 0
     project quantized tiled (W) over (M, K) groups G operand (source)
+    scratch rht_rows bytes (M * K * 4) when RHT != 0
+    scratch rht_quantized bytes (max(ceil_div(M, Q8_ROWS) * Q8_ROWS * Q8_BYTES * ceil_div(K, Q8_VALUES), BF16_TILES * min(1, M / 16) * ceil_div(M, 16) * ceil_div(K, 32) * 1024)) when RHT != 0 and INT8 == 1
+    launch project_rows_rht when RHT != 0:
+        threadgroups (M, 1, 1)
+        threads_per_threadgroup (1, 1, 1)
     launch project_rows_rows:
         threadgroups (ceil_div(N, ROWS), G, 1)
         threads_per_threadgroup (1, 1, 1)

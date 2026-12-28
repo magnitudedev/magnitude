@@ -5470,6 +5470,7 @@ fn shared_project_rows_and_segments_qualify_all_callers_and_stack_real_weights()
             ProjectRowsCaller::single(WeightKind::DenseGate, vec![scope]),
             ProjectRowsCaller::single(WeightKind::DenseUp, vec![scope]),
         ],
+        rht: 0,
     };
     let mut row_cases = shared_rows
         .rotation(&mut inputs, &prefill_point)
@@ -5520,6 +5521,7 @@ fn shared_project_rows_and_segments_qualify_all_callers_and_stack_real_weights()
                 kinds: vec![WeightKind::DenseGate, WeightKind::DenseUp],
                 scopes: vec![scope],
             }],
+            rht: 0,
         };
         let mut stacked_cases = stacked_rows
             .rotation(&mut inputs, &prefill_point)

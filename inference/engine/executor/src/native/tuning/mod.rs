@@ -6511,6 +6511,7 @@ mod estimated_times_tests {
             scopes: Vec::new(),
             epsilon: 1e-6,
             pre_normed: false,
+            rht: 0,
         };
         let dense_up = cases::DenseUpTuning {
             hidden: 2304,
@@ -6684,6 +6685,7 @@ mod estimated_times_tests {
             scopes: Vec::new(),
             epsilon: 1e-6,
             pre_normed: false,
+            rht: 0,
         };
         // Simulate CPU specialization statics (`GS`, `US` only — no `H` or `F`).
         let cpu_statics = BTreeMap::from([("GS".into(), 0), ("US".into(), 0)]);

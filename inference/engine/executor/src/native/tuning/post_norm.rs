@@ -44,6 +44,8 @@ pub(crate) struct ProjectRowsTuning {
     pub output: Element,
     /// Every semantic caller class sharing this physical specialization.
     pub callers: Vec<ProjectRowsCaller>,
+    /// Static `RHT` mode fused into `project_rows` (`0` = none).
+    pub rht: u64,
 }
 
 pub(crate) struct ProjectRowsCase {
@@ -51,6 +53,7 @@ pub(crate) struct ProjectRowsCase {
     weight: Tensor,
     weight_scale: Tensor,
     weight_bound: Tensor,
+    rht: Tensor,
 }
 
 impl ProjectRowsTuning {
@@ -68,7 +71,13 @@ impl ProjectRowsTuning {
             groups,
             output,
             callers: vec![ProjectRowsCaller::single(kind, scopes)],
+            rht: 0,
         }
+    }
+
+    pub(crate) fn with_rht(mut self, rht: u64) -> Self {
+        self.rht = rht;
+        self
     }
 
     fn elements(&self) -> project_rows::Elements {
@@ -172,6 +181,7 @@ impl EntryTuning for ProjectRowsTuning {
             ("N", n),
             ("WS", ws),
             ("WB", wb),
+            ("RHT", self.rht),
         ])
     }
 
@@ -228,6 +238,7 @@ impl EntryTuning for ProjectRowsTuning {
                     weight,
                     weight_scale,
                     weight_bound,
+                    rht: inputs.i32s(&[0, self.rht], &[])?,
                 });
             }
         }
@@ -240,6 +251,7 @@ impl EntryTuning for ProjectRowsTuning {
             weight: &case.weight,
             weight_scale: &case.weight_scale,
             weight_bound: &case.weight_bound,
+            rht: &case.rht,
         }
     }
 
