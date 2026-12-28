@@ -1544,12 +1544,13 @@ pub fn admission(
         });
     match formed {
         Ok(_) => NativeAdmission::Admitted,
-        Err(Refusal::Specialization(NativeSpecializationError::Evaluation(NativeEvalError::Unbound(read)))) => {
-            NativeAdmission::Unchecked(format!(
-                "`{name}`: its `{}` declaration reads `{read}`, which only a device binds",
-                backend.as_str()
-            ))
-        }
+        Err(Refusal::Specialization(
+            NativeSpecializationError::Unbound(read)
+            | NativeSpecializationError::Evaluation(NativeEvalError::Unbound(read)),
+        )) => NativeAdmission::Unchecked(format!(
+            "`{name}`: its `{}` declaration reads `{read}`, which only a device binds",
+            backend.as_str()
+        )),
         Err(refusal) => NativeAdmission::Refused(refusal.message(&name, backend)),
     }
 }
