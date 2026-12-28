@@ -376,6 +376,17 @@ impl Limits {
     }
 }
 
+/// Practical per-pool `VkDeviceMemory` BDA object budget on Windows WDDM
+/// Vulkan (`is_wddm == true`), where every `VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT`
+/// block is registered in `dxgmms2.sys`'s global per-device residency list and
+/// validated/paged on queue submissions. Packing large finite-capacity pools
+/// (such as multi-thousand-granule expert banks) to at most ~288 blocks keeps
+/// total simultaneous WDDM BDA objects well under ~512 (#901) without inflating
+/// `NativeAllocations::least`, `absent` granules, small KV/state pools,
+/// `create_block` soft padding, or `vulkan_non_device_local_submit_reserve`
+/// (#961, #954).
+pub const WDDM_TARGET_POOL_OBJECTS: u64 = 288;
+
 /// How an executor's API makes its native allocations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NativeAllocations {
@@ -391,11 +402,20 @@ pub struct NativeAllocations {
     /// such as 4 GiB - 4 on Linux RADV or 2 GiB on Windows AMD); `u64::MAX`
     /// when unbounded.
     pub max_allocation: u64,
+    /// Soft per-pool block count budget for large finite-capacity granule
+    /// pools (`block_bytes_for_capacity(..., Some(cap))`), or `0` when
+    /// unbounded. Set to [`WDDM_TARGET_POOL_OBJECTS`] on Windows WDDM Vulkan.
+    pub target_pool_objects: u64,
 }
 
 impl NativeAllocations {
     /// An API that bounds no count, rounds nothing, and imposes no single-allocation cap.
-    pub const EXACT: Self = Self { least: 0, granularity: 1, max_allocation: u64::MAX };
+    pub const EXACT: Self = Self {
+        least: 0,
+        granularity: 1,
+        max_allocation: u64::MAX,
+        target_pool_objects: 0,
+    };
 }
 
 /// What bounds an executor's single allocation.

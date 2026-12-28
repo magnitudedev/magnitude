@@ -150,6 +150,14 @@ pub(super) struct State {
     /// The readings at which the wire count showed less than the process
     /// wires ([`Estimate::unwired_shortfall`]).
     pub(super) unwired_readings: u64,
+    /// Bytes of this process's own ledger-charged `in_use` allocations that
+    /// grew without a corresponding increase in OS `used = total - supply`
+    /// (e.g. lazy/unfaulted Linux RADV / `amdgpu` TTM GTT buffers allocated
+    /// during load before first GPU submission faults them into `GPUActive`),
+    /// tracked on non-exact-reclamation paged stores so faulting or freeing
+    /// those own pages is never misattributed as a competing-process `rise`
+    /// (`RiseShort`, #961). Always bounded by `in_use`.
+    pub(super) deferred_fault: u64,
     /// Reclamation strategy for every cache and pool entry, keyed by `EntryId`,
     /// set at entry creation and removed on [`Self::release`].
     pub(super) reclaim: HashMap<EntryId, super::admission::Reclaim>,

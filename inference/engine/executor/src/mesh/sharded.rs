@@ -36815,6 +36815,7 @@ mod tests {
             least: 2 << 20,
             granularity: 2 << 20,
             max_allocation: 1 << 30,
+            target_pool_objects: 0,
         };
         let plan_exact = plan_sharded_state_with_method(
             &def_r0,
