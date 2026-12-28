@@ -288,6 +288,7 @@ export interface StructuredFileWriteOptions {
   readonly parseOptions?: SchemaAST.ParseOptions;
 }
 
+/** Replace a file with one same-directory rename. A link is written through to the file it points at. */
 export const writeTextFileAtomic = (
   path: string,
   content: string,
@@ -295,10 +296,15 @@ export const writeTextFileAtomic = (
 ): Effect.Effect<void, PlatformError, FileSystem.FileSystem> =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
-    const directory = NodePath.dirname(path);
+    const target = yield* fs.realPath(path).pipe(
+      Effect.catchTag("SystemError", (error) =>
+        error.reason === "NotFound" ? Effect.succeed(path) : Effect.fail(error)
+      )
+    );
+    const directory = NodePath.dirname(target);
     const temporaryPath = NodePath.join(
       directory,
-      `.${NodePath.basename(path)}.${process.pid}.${randomUUID()}.tmp`
+      `.${NodePath.basename(target)}.${process.pid}.${randomUUID()}.tmp`
     );
     yield* fs.makeDirectory(directory, { recursive: true });
     yield* Effect.acquireUseRelease(
@@ -311,7 +317,7 @@ export const writeTextFileAtomic = (
             options?.mode === undefined ? undefined : { mode: options.mode }
           );
           if (options?.mode !== undefined) yield* fs.chmod(tmpPath, options.mode);
-          yield* fs.rename(tmpPath, path);
+          yield* fs.rename(tmpPath, target);
         }),
       (tmpPath) => fs.remove(tmpPath, { force: true }).pipe(Effect.catchAll(() => Effect.void))
     );
