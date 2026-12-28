@@ -309,7 +309,7 @@ fn compile_round_plan(
 
     let compiled = Arc::new(
         graph
-            .seal()
+            .seal_launched()
             .map_err(|err| format!("seal gpu prefill routed_round: {err}"))?,
     );
     let mut slots = Vec::with_capacity(CONVERTER_SLOTS);
@@ -647,7 +647,10 @@ impl CudaPrefillConverter {
                             }
                             let (_ticket, sync) = transfer
                                 .copy_synced(&items)
-                                .map_err(|err| format!("gpu prefill ce h2d: {err}"))?;
+                                .map_err(|err| {
+                                    enqueued |= !err.refused_before_issue();
+                                    format!("gpu prefill ce h2d: {err}")
+                                })?;
                             enqueued = true;
                             Some(sync)
                         } else {

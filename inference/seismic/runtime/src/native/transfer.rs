@@ -122,15 +122,18 @@ struct Queue {
 
 impl Queue {
     fn hold(&self, value: u64, work: Arc<dyn Any + Send + Sync>) {
+        self.release_ended();
+        self.held.lock().expect("transfer work lock is never poisoned").push_back((value, work));
+    }
+
+    fn release_ended(&self) {
         let ended = {
             let mut held = self.held.lock().expect("transfer work lock is never poisoned");
             let running = held
                 .iter()
                 .position(|(value, _)| matches!(self.completed(*value), Ok(false)))
                 .unwrap_or(held.len());
-            let ended = held.drain(..running).collect::<Vec<_>>();
-            held.push_back((value, work));
-            ended
+            held.drain(..running).collect::<Vec<_>>()
         };
         drop(ended);
     }
@@ -483,7 +486,9 @@ impl TimelineObserver for TransferSync {
             TransferSyncHandle::Cpu(Some(tl)) => tl.is_reached(point),
             TransferSyncHandle::Cpu(None) => Ok(true),
             TransferSyncHandle::Cuda { queue: Some(q), .. } => {
-                q.completed(point.value).map_err(|e| FenceError::Faulted(e.to_string()))
+                let reached = q.completed(point.value);
+                q.release_ended();
+                reached.map_err(|e| FenceError::Faulted(e.to_string()))
             }
             TransferSyncHandle::Cuda { event: Some(ev), queue: None } => {
                 ev.query().map_err(|e| FenceError::Faulted(e.to_string()))
@@ -523,7 +528,9 @@ impl TimelineObserver for TransferSync {
             TransferSyncHandle::Cpu(Some(tl)) => tl.wait(point, timeout),
             TransferSyncHandle::Cpu(None) => Ok(true),
             TransferSyncHandle::Cuda { queue: Some(q), .. } => {
-                q.wait(point.value, timeout).map_err(|e| FenceError::Faulted(e.to_string()))
+                let reached = q.wait(point.value, timeout);
+                q.release_ended();
+                reached.map_err(|e| FenceError::Faulted(e.to_string()))
             }
             TransferSyncHandle::Cuda { event: Some(ev), queue: None } => {
                 ev.synchronize().map_err(|e| FenceError::Faulted(e.to_string()))?;
@@ -719,8 +726,10 @@ impl TransferInner {
             )));
         };
         let value = self.next.load(Ordering::Relaxed);
-        self.queue.hold(value, work);
         let outcome = f(queue, value as u32, &wait_events, true);
+        if !matches!(outcome, Err(seismic_cuda::transfer::CopyError::RefusedBeforeIssue(_))) {
+            self.queue.hold(value, work);
+        }
         let cuda_event = match self.handle_cuda_copy_outcome(outcome, value, access) {
             Ok(event) => event,
             Err(err) => {
@@ -1134,7 +1143,9 @@ impl TransferInner {
     /// to device work begun after this returns true; why no batch can
     /// complete (a copy faulted, or the device is lost).
     pub fn completed(&self, value: u64) -> Result<bool, TransferError> {
-        self.queue.completed(value).map_err(TransferError::Execution)
+        let completed = self.queue.completed(value);
+        self.queue.release_ended();
+        completed.map_err(TransferError::Execution)
     }
 
     /// Wait at most `timeout` for the batch that took `value`; whether it
@@ -1142,7 +1153,9 @@ impl TransferInner {
     /// completes, whatever other queues of the device still run.
     pub fn wait(&self, value: u64, timeout: Duration) -> Result<bool, TransferError> {
         seismic_memory::assert_blocking_allocation_allowed("TransferInner::wait");
-        self.queue.wait(value, timeout).map_err(TransferError::Execution)
+        let completed = self.queue.wait(value, timeout);
+        self.queue.release_ended();
+        completed.map_err(TransferError::Execution)
     }
 }
 
@@ -1193,6 +1206,27 @@ mod tests {
         }
         assert_eq!(destination.read_to_host().unwrap(), [7, 8, 0, 0, 1, 2, 0, 0], "a refused batch wrote nothing");
         assert!(!transfer.completed(value + 1).unwrap(), "a refused batch takes no value");
+    }
+
+    #[test]
+    fn a_batch_seen_complete_releases_what_it_ran_with() {
+        let observers: [fn(&TransferInner, u64) -> bool; 2] = [
+            |transfer, value| transfer.completed(value).unwrap(),
+            |transfer, value| transfer.wait(value, Duration::ZERO).unwrap(),
+        ];
+        for observe in observers {
+            let transfer = TransferInner::new(&cpu()).unwrap();
+            let TransferKind::Cpu { done } = &transfer.queue.kind else { panic!("a CPU device's queue") };
+            let work = [Arc::new(1), Arc::new(2)];
+            for (value, work) in (1..).zip(&work) {
+                transfer.queue.hold(value, work.clone());
+            }
+            assert!(!observe(&transfer, 1));
+            assert_eq!(work.each_ref().map(Arc::strong_count), [2, 2], "running batches keep their work");
+            done.store(1, Ordering::Release);
+            assert!(observe(&transfer, 1));
+            assert_eq!(work.each_ref().map(Arc::strong_count), [1, 2], "the ended batch alone lets go");
+        }
     }
 
     #[test]

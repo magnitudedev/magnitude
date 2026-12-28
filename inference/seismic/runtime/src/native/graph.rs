@@ -8830,6 +8830,7 @@ impl NativeGraphSequence {
                 "a sequence on a transfer queue is runs of launches alone".into(),
             )));
         }
+        super::transfer::TransferInner::wait_adopted_tensors(&self.binding_leases)?;
         self.device
             .pending_slab_repairs
             .flush()
