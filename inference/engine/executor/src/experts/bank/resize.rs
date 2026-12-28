@@ -1366,13 +1366,6 @@ impl ExpertBank {
             });
         }
         if let Some((host, ceiling)) = self.host_tier() {
-            let host_block = self.plan.tier_block_bytes(BankTier::Host);
-            let sat = counts.host_saturation_at(at);
-            let bound = if self.host_backing() {
-                host
-            } else {
-                ceiling.min(sat)
-            };
             let shared_ranks = self.shared_host_ranks.load(Ordering::Acquire).max(1);
             targets.push(crate::experts::derived::HoldingTarget {
                 holding: BankHolding::Host,
@@ -1392,12 +1385,7 @@ impl ExpertBank {
                         excess: room.excess,
                     }
                 }),
-                shape: crate::experts::derived::BankShape::host(
-                    host_block,
-                    ceiling,
-                    bound,
-                    self.all_whole_published(),
-                ),
+                shape: self.host_shape(at, host, ceiling),
                 charge: Box::new(move |slots| counts.host_charge(slots)),
             });
         }
@@ -1557,12 +1545,23 @@ impl ExpertBank {
             }
         }
         if let Some((host, ceiling)) = self.host_tier() {
-            let sat = self.counts.host_saturation_at(self.slots()).min(ceiling);
-            if !self.all_whole_published() && !self.plan.whole_at(self.slots()) && host < sat {
+            if host < self.host_shape(self.slots(), host, ceiling).saturation_slots() {
                 return true;
             }
         }
         false
+    }
+
+    pub(super) fn host_shape(&self, at: u64, host: u64, ceiling: u64) -> crate::experts::derived::BankShape {
+        let block = self.plan.tier_block_bytes(BankTier::Host);
+        if self.host_backing() {
+            return crate::experts::derived::BankShape::new(block, 0, ceiling, host);
+        }
+        let lacked = match self.all_whole_published() {
+            true => 0,
+            false => self.counts.host_saturation_at(at),
+        };
+        crate::experts::derived::BankShape::host(block, ceiling, lacked, self.plan.host_slots)
     }
 
     /// Whether this bank has a linked host tier eligible for post-startup
@@ -1639,7 +1638,7 @@ impl ExpertBank {
             ));
         }
         if !self.has_planned_host_tier()
-            || self.all_whole_published()
+            || (self.plan.host_slots == 0 && self.all_whole_published())
             || self.host_backing_started.swap(true, Ordering::AcqRel)
         {
             return Ok(());

@@ -539,7 +539,7 @@ impl ElasticBank for ServedBank {
     /// host tier, then each table: within a store they share its room in
     /// that order. Each holding grows up to its structural ceiling as room
     /// allows (the host tier held still while its backing to its planned slots
-    /// runs, and none beside a whole device bank).
+    /// runs, and at those slots beside a whole device bank).
     fn targets(&self) -> Result<Vec<HoldingTarget<'_>>, DomainError> {
         let plan = &self.bank.plan;
         let counts = &self.bank.counts;
@@ -562,12 +562,6 @@ impl ElasticBank for ServedBank {
         }];
         if let Some((host, ceiling)) = self.bank.host_tier() {
             assert!(plan.tiered(), "invariant violated: a host tier beside a plan without its pool");
-            let host_block = plan.tier_block_bytes(BankTier::Host);
-            let sat = counts.host_saturation_at(at);
-            let bound = match self.bank.host_backing() {
-                true => host,
-                false => ceiling.min(sat),
-            };
             targets.push(HoldingTarget {
                 holding: BankHolding::Host,
                 tier: self.storage(BankHolding::Host)?,
@@ -575,12 +569,7 @@ impl ElasticBank for ServedBank {
                 owed: owed_for(BankHolding::Host, self.above_floor(BankHolding::Host, host)?),
                 prefill_reserve: plan.prefill_idle_host_bytes,
                 device_headroom: self.bank.device.host_tier_headroom(),
-                shape: BankShape::host(
-                    host_block,
-                    ceiling,
-                    bound,
-                    self.bank.all_whole_published(),
-                ),
+                shape: self.bank.host_shape(at, host, ceiling),
                 charge: Box::new(move |slots| counts.host_charge(slots)),
             });
         }
