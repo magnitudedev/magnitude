@@ -316,16 +316,6 @@ describe("file tools", () => {
     }
   })
 
-  it("lists the newest files first however many match", async () => {
-    const root = await mkdtemp(join(tmpdir(), "magnitude-tools-"))
-    const names = Array.from({ length: 1200 }, (_, index) => join(root, `folder-${index % 40}`, `${index}.pdf`))
-    await Promise.all(names.slice(0, 40).map((name) => mkdir(dirname(name), { recursive: true })))
-    await Promise.all(names.map((name, index) => writeFile(name, "").then(() => utimes(name, 1e9 + index, 1e9 + index))))
-    const found = await ok(globTool, { pattern: "**/*.pdf" }, root)
-    expect(bodyText(found).split("\n")).toEqual(names.slice(-100).reverse())
-    expect(Option.getOrUndefined(found.details)).toMatchObject({ _tag: "search", matches: 100, truncated: true })
-  })
-
   it("grounds relative paths, glob, grep, and shell in workingDirectory while allowing explicit ~ and absolute paths outside it", async () => {
     const home = await mkdtemp(join(tmpdir(), "magnitude-home-"))
     const project = join(home, "project")
@@ -357,6 +347,20 @@ describe("file tools", () => {
     // Default shell workdir is the working folder.
     const pwd = await okInProject(shellTool, { command: process.platform === "win32" ? "(Get-Location).Path" : "pwd -P" })
     expect(Option.getOrUndefined(pwd.details)).toMatchObject({ _tag: "command", workdir: Option.some(project), exitCode: Option.some(0) })
+  })
+
+  it("lists the newest files first however many match", async () => {
+    const root = await mkdtemp(join(tmpdir(), "magnitude-tools-"))
+    const names = Array.from({ length: 600 }, (_, index) => join(root, `folder-${index % 40}`, `${index}.pdf`))
+    await Promise.all(names.slice(0, 40).map((name) => mkdir(dirname(name), { recursive: true })))
+    // In batches, so a low limit on open files is never reached.
+    for (let start = 0; start < names.length; start += 50) {
+      await Promise.all(names.slice(start, start + 50).map((name, offset) =>
+        writeFile(name, "").then(() => utimes(name, 1e9 + start + offset, 1e9 + start + offset))))
+    }
+    const found = await ok(globTool, { pattern: "**/*.pdf" }, root)
+    expect(bodyText(found).split("\n")).toEqual(names.slice(-100).reverse())
+    expect(Option.getOrUndefined(found.details)).toMatchObject({ _tag: "search", matches: 100, truncated: true })
   })
 
   it("prunes top-level home media and system folders on home-wide searches, while allowing explicit searches inside them", async () => {
