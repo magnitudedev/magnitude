@@ -1035,6 +1035,8 @@ pub struct AssessmentHeaderBounds {
     pub component_upload_bytes: u64,
 }
 
+pub(crate) const SHORT_CONTEXT_TOKENS: u64 = 8192;
+
 /// The standard workload's charge in each memory role a load touches.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AssessmentMemoryCharge {
@@ -1078,6 +1080,7 @@ pub struct AssessmentMemoryCharge {
     /// Elastic `IdleClass` (`GraphSlots` + `prefill_arena` + merged-pass)
     /// demand for `held_pass` beyond the decode-only startup floor.
     pub idle_class_demand: ClaimDemand,
+    pub short_prompt_demand: ClaimDemand,
     /// The pass its certified family holds, within the arena's cap
     /// (`TargetGraphBounds::group_bytes`): the most places a prompt group's
     /// class claims as it opens (`ExecutorDomain::open_group`), part of no
@@ -2978,6 +2981,7 @@ impl AssessmentMemoryCharge {
             deferred_bank_bytes,
             binding_constant_allocations: Vec::new(),
             idle_class_demand: ClaimDemand::default(),
+            short_prompt_demand: ClaimDemand::default(),
             held_pass,
             largest_single_allocation_bytes: 0,
         })
@@ -2993,6 +2997,11 @@ impl AssessmentMemoryCharge {
 
     pub(crate) fn with_idle_class_demand(mut self, idle_class_demand: ClaimDemand) -> Self {
         self.idle_class_demand = idle_class_demand;
+        self
+    }
+
+    pub(crate) fn with_short_prompt_demand(mut self, short_prompt_demand: ClaimDemand) -> Self {
+        self.short_prompt_demand = short_prompt_demand;
         self
     }
 
@@ -3057,6 +3066,7 @@ impl AssessmentMemoryCharge {
             charge
                 .with_binding_constant_allocations(self.binding_constant_allocations)
                 .with_idle_class_demand(self.idle_class_demand)
+                .with_short_prompt_demand(self.short_prompt_demand)
                 .with_largest_single_allocation(largest_single)
         })
     }
@@ -3087,6 +3097,7 @@ impl AssessmentMemoryCharge {
             charge
                 .with_binding_constant_allocations(self.binding_constant_allocations)
                 .with_idle_class_demand(self.idle_class_demand)
+                .with_short_prompt_demand(self.short_prompt_demand)
                 .with_largest_single_allocation(self.largest_single_allocation_bytes)
         })
     }
@@ -3746,6 +3757,17 @@ impl AssessmentMemoryCharge {
             .saturating_sub(unallocated_kv)
             .checked_add(extra_bank_bytes)
             .ok_or_else(|| "short-context decode steady charge overflows".to_owned())
+    }
+
+    pub(crate) fn short_context_serving_bytes(
+        &self,
+        topology: &DeviceTopology,
+        executor: &Executor,
+    ) -> Result<u64, String> {
+        let prompt = StoreDemands::from_claim_demand(topology, executor, self.short_prompt_demand)?;
+        self.short_context_decode_steady_bytes(0, topology, executor)?
+            .checked_add(prompt.allocation_bytes())
+            .ok_or_else(|| "short-context serving charge overflows".to_owned())
     }
 
     /// Irreducible steady-state allocation-store bytes at zero elastic KV

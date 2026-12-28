@@ -355,23 +355,26 @@ fn promote_streamed_prefill<C: HeldCharge>(
     ) {
         return streamed;
     }
+    let refused = |rows: usize, reason: std::fmt::Arguments<'_>| {
+        tracing::info!("prompt launches stay at {current_rows} rows, not {rows}: {reason}");
+    };
     // An elastic bank that reaches `max_slots` beside a short context runs it
     // at full `RunStage::Resident` speed (zero streaming misses to amortize).
-    // A promotion keeps that; the arena of its wider launches is fitted beside
-    // the resident bank at run time, as for `promote_whole_prefill`.
-    let elastic_home = |plan: &ChargedDraft<C>| {
-        plan.draft()
-            .short_context_whole_headroom_bytes(plan.charge(), budget)
-            .is_some_and(|headroom| headroom > 0)
+    // A promotion keeps that beside the arena of its wider launches.
+    let short_slots =
+        |plan: &ChargedDraft<C>| plan.draft().short_context_slots(plan.charge(), budget);
+    let base_short_slots = match short_slots(&streamed) {
+        Ok(slots) => slots,
+        Err(error) => {
+            refused(PROMOTED_PREFILL_ROWS[2], format_args!("{error}"));
+            return streamed;
+        }
     };
-    let base_elastic_home = elastic_home(&streamed);
+    let base_elastic_home = !base_bank.whole() && base_short_slots == Some(base_bank.max_slots());
     let max_rows = if base_elastic_home && base_places >= 8 * STREAMED_PREFILL_MIN_PLACES {
         PROMOTED_PREFILL_ROWS[0]
     } else {
         streamed_prefill_max_rows(current_rows, base_places)
-    };
-    let refused = |rows: usize, reason: std::fmt::Arguments<'_>| {
-        tracing::info!("prompt launches stay at {current_rows} rows, not {rows}: {reason}");
     };
     if max_rows <= current_rows {
         refused(PROMOTED_PREFILL_ROWS[2], format_args!("{base_places} places chain a prompt"));
@@ -460,9 +463,23 @@ fn promote_streamed_prefill<C: HeldCharge>(
             );
             continue;
         }
-        if base_elastic_home && !elastic_home(&promoted_streamed) {
-            refused(rows, format_args!("a short context would not hold every expert"));
-            continue;
+        match short_slots(&promoted_streamed) {
+            Ok(slots) if slots >= base_short_slots => {}
+            Ok(slots) => {
+                refused(
+                    rows,
+                    format_args!(
+                        "a short prompt leaves the bank {} of {} slots",
+                        slots.unwrap_or(0),
+                        base_short_slots.unwrap_or(0),
+                    ),
+                );
+                continue;
+            }
+            Err(error) => {
+                refused(rows, format_args!("{error}"));
+                continue;
+            }
         }
         if let Err(error) = check_recording(&promoted_streamed) {
             refused(rows, format_args!("{error}"));
