@@ -350,10 +350,12 @@ export const Window = AgentEngine.Projection.singleton({
       const forcedCompaction = event.outcome._tag === "failed" && exceedsContext(event.outcome.failure)
       return Projection.set<WindowState>({ ...ended, forcedCompaction })
     }),
+    // A forced compaction ends with the turn that needed it, so the next message always gets a step.
     on.event("turn_ended", ({ event, state }) => {
-      if (event.outcome._tag !== "interrupted") return Projection.keep
+      const ended: WindowState = { ...state, forcedCompaction: false }
+      if (event.outcome._tag !== "interrupted") return Projection.set<WindowState>(ended)
       return Projection.set<WindowState>({
-        ...state,
+        ...ended,
         // User Stop withdraws pending messages; shutdown leaves pending messages intact.
         pending: event.outcome.by === "user" ? [] : state.pending,
         note: Option.some(event.outcome.by === "user" ? STOPPED_NOTE : SHUTDOWN_NOTE),
