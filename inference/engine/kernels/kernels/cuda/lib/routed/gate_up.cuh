@@ -97,7 +97,7 @@ constexpr bool CHOICE_RHT_STAGED = false;
         });                                                                                                     \
         return;                                                                                                 \
     }                                                                                                           \
-    projection::stage_points(Readers{});                                                                        \
+    routed::decode_stage_points(Readers{});                                                                        \
     const projection::u64 group = Shape::tile_group();                                                          \
     const auto epi = projection::scaling<(SEISMIC_DIM_GS + SEISMIC_DIM_US != 0), (SEISMIC_DIM_GR > 1),          \
                                          (SEISMIC_DIM_UR > 1)>::wrap(                                           \
@@ -158,7 +158,7 @@ constexpr bool CHOICE_RHT_STAGED = false;
             });                                                                                                 \
         return;                                                                                                 \
     }                                                                                                           \
-    projection::stage_points(Readers{});                                                                        \
+    routed::decode_stage_points(Readers{});                                                                        \
     const projection::u64 group = Shape::tile_group();                                                          \
     const auto epi = projection::scaling<(SEISMIC_DIM_GS + SEISMIC_DIM_US != 0), (SEISMIC_DIM_GR > 1),          \
                                          (SEISMIC_DIM_UR > 1)>::wrap(                                           \

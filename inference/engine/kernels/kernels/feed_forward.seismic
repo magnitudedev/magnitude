@@ -31,22 +31,25 @@
 # holds no values, and its extent LB is static on every GPU backend, which
 # compiles the clamp in only where LB > 0; the CPU reads LB at run time.
 
-fn dense_expand[M, O, H, PT, NM, F, GS, US, GB, UB, LB](residual: &tensor[M, PT * H] f32, norm: &tensor[NM] NW,
+fn dense_expand[M, O, H, PT, NM, F, GS, US, GB, UB, LB, RHT](residual: &tensor[M, PT * H] f32, norm: &tensor[NM] NW,
     gate_weight: &tensor[F, H] GW, up_weight: &tensor[F, H] UW,
     out_rows: &tensor[O] i32, eps: f32, activation: i32,
     gate_scale: &tensor[GS] f32, up_scale: &tensor[US] f32, gate_bound: &tensor[GB] f32,
-    up_bound: &tensor[UB] f32, glu_limit: &host tensor[0, LB] i32) -> tensor[O, F] A where NM >= 0 and ((NM == H and PT == 1) or (NM == 0 and PT >= 1)) and LB >= 0 and GS >= 0 and (GS <= 1 or GS == F) and US >= 0 and (US <= 1 or US == F) and GB >= 0 and UB >= 0 and (GB == 0 or H % GB == 0) and (UB == 0 or H % UB == 0) and operands(GW) == operands(UW):
+    up_bound: &tensor[UB] f32, glu_limit: &host tensor[0, LB] i32,
+    rht: &host tensor[0, RHT] i32) -> tensor[O, F] A where NM >= 0 and ((NM == H and PT == 1) or (NM == 0 and PT >= 1)) and LB >= 0 and GS >= 0 and (GS <= 1 or GS == F) and US >= 0 and (US <= 1 or US == F) and GB >= 0 and UB >= 0 and (GB == 0 or H % GB == 0) and (UB == 0 or H % UB == 0) and operands(GW) == operands(UW) and RHT >= 0 and (RHT == 0 or (RHT <= 2 and H >= 256 and H % 256 == 0)):
     let mut selected = tensor[O, PT * H] f32
     parallel for row in 0..O:
         parallel for col in 0..PT * H:
             selected[row, col] = residual[out_rows[row], col]
+    let mut norm_rows = tensor[O, H] A
     let mut normalized = tensor[O, H] A
     let mut gate_sum = tensor[O, F] f32
     let mut up_sum = tensor[O, F] f32
     let mut gate = tensor[O, F] A
     let mut up = tensor[O, F] A
     let mut product = tensor[O, F] A
-    form_input(selected, norm, normalized, eps)
+    form_input(selected, norm, norm_rows, eps)
+    apply_static_rht(norm_rows, normalized, i32(RHT))
     linear(normalized, gate_weight, gate_sum)
     linear(normalized, up_weight, up_sum)
     scale_rows(gate_sum, gate_scale, gate)
@@ -58,7 +61,8 @@ fn dense_expand[M, O, H, PT, NM, F, GS, US, GB, UB, LB](residual: &tensor[M, PT 
     return product
 
 native dense_expand for metal from "metal/dense_expand.metal":
-    static (H, PT, NM, F, GS, US, GB, UB, LB)
+    static (H, PT, NM, F, GS, US, GB, UB, LB, RHT)
+    where RHT == 0 or operands(GW) == 0
     scratch normalized bytes ((O + TALL * (ceil_div(O, 64) * 64 - O)) * H * 2) when O > PROJECTION_GEMV_MAX_M or O >= MATRIX_FROM
     project dense paired (gate_weight, up_weight)
     launch dense_expand_normalize before gemv when (O > PROJECTION_GEMV_MAX_M or O >= MATRIX_FROM) and (O <= 64 or TALL == 0 or INT8 == 1 or PACK == 1):
@@ -72,13 +76,15 @@ native dense_expand for metal from "metal/dense_expand.metal":
 
 # Vulkan: the `dense` projection (`dense.seismic`), paired, over the
 # normalized rows, which the GEMV forms in-workgroup and the stage launch
-# into scratch past 8 rows.
+# into scratch past 8 rows (or at every row count for Trellis weights).
 native dense_expand for vulkan from "vulkan/dense_expand.comp":
-    static (H, PT, NM, F, GS, US, LB)
+    static (H, PT, NM, F, GS, US, LB, RHT)
+    where RHT == 0 or operands(GW) == 0
     project dense paired (gate_weight, up_weight) rows rms
 
 native dense_expand for cuda from "cuda/dense_expand.cu":
-    static (H, PT, NM, F, GS, US, LB)
+    static (H, PT, NM, F, GS, US, LB, RHT)
+    where RHT == 0 or operands(GW) == 0
     project dense paired (gate_weight, up_weight) rows rms
 
 # CPU: the CPU projection library (`cpu/lib/projection/projection.rs`). The
@@ -88,8 +94,14 @@ native dense_expand for cuda from "cuda/dense_expand.cu":
 # against every operand row through the weight representation's dot
 # component.
 native dense_expand for cpu from "cpu/dense_expand.rs":
-    static (GS, US)
+    static (GS, US, RHT)
+    where RHT == 0 or operands(GW) == 0
     project quantized tiled (GW, UW) over (O, H) operand (residual at (out_rows) normed (norm, eps))
+    scratch rht_rows bytes (O * H * 4) when RHT != 0
+    scratch rht_quantized bytes (max(ceil_div(O, Q8_ROWS) * Q8_ROWS * Q8_BYTES * ceil_div(H, Q8_VALUES), BF16_TILES * min(1, O / 16) * ceil_div(O, 16) * ceil_div(H, 32) * 1024)) when RHT != 0 and INT8 == 1
+    launch dense_expand_rht when RHT != 0:
+        threadgroups (O, 1, 1)
+        threads_per_threadgroup (1, 1, 1)
     launch dense_expand_rows:
         threadgroups (ceil_div(F, min(128, ROWS + (ROWS / 2) * BF16_TILES)), 1, 1)
         threads_per_threadgroup (1, 1, 1)

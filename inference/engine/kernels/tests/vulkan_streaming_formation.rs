@@ -11,7 +11,7 @@ fn request(
     let mut statics_map: std::collections::BTreeMap<String, u64> =
         statics.iter().map(|(k, v)| (k.to_string(), *v)).collect();
     let defaults: &[&str] = match entry {
-        "attention_output" | "attention_project" | "readout_head_rows" => &["RHT"],
+        "attention_output" | "attention_project" | "dense_expand" | "project_rows" | "readout_head_rows" => &["RHT"],
         "readout_project_rows" => &["RHT", "COARSE"],
         "gated_delta_project" => &["QS", "ZS", "RHT", "RHT_MASK"],
         "stream_mix_down" => &["DS", "IS", "RHT"],
@@ -1698,6 +1698,7 @@ fn vulkan_adreno_x2_90_dense_expand_and_gated_delta_step_form() {
             ("US", 0),
             ("GB", 0),
             ("UB", 0),
+            ("RHT", 0),
         ];
         let dense_params = dense_expand::Entry::contract_default_params(
             BackendName::Vulkan,
@@ -1784,7 +1785,7 @@ fn vulkan_adreno_x2_90_dense_expand_and_gated_delta_step_form() {
         check_max_threads(
             "dense_expand",
             &[("NW", bf16), ("GW", q8), ("UW", q6k), ("A", bf16)],
-            &[("F", 15_360), ("GS", 0), ("H", 3840), ("LB", 0), ("NM", 3840), ("PT", 1), ("US", 0)],
+            &[("F", 15_360), ("GS", 0), ("H", 3840), ("LB", 0), ("NM", 3840), ("PT", 1), ("US", 0), ("RHT", 0)],
         );
         check_max_threads(
             "per_layer_inputs",
@@ -5919,7 +5920,7 @@ fn vulkan_adreno_x2_90_gemma4_12b_formation_clean() {
     check_threads(
         "project_rows",
         &[("A", bf16), ("W", q4k), ("Y", f32_el)],
-        &[("G", 1), ("K", 15_360), ("N", 3840), ("WS", 0)],
+        &[("G", 1), ("K", 15_360), ("N", 3840), ("WS", 0), ("RHT", 0)],
     );
     check_threads("sample_rows", &[], &[("V", 262_144)]);
 
@@ -7214,4 +7215,107 @@ fn issue_978_wave64_attention_prefill_picks_forms_for_amd_vega() {
             "[{mode}] expected `attention_prefill_picks` to be formed; saw {formed:?}"
         );
     }
+}
+
+/// Regression check: Dual-Bank `EQ5..EQ8` and legacy `EQ6_LEGACY`/`EQ8_LEGACY` packet
+/// loaders must emit zero SPIR-V `OpFDiv` instructions under `RoundingModeRTE 32`
+/// (`vulkan_prelude.glsl` forbids bare float `/`, which NVIDIA's compiler traps on).
+#[test]
+fn vulkan_elastic_dual_bank_emits_zero_opfdiv() {
+    use seismic::coverage::{form_requests_on, Configuration, Formation, Forming, Target, Verdict};
+
+    struct ZeroFDivVerifier;
+    impl Forming for ZeroFDivVerifier {
+        fn form(&self, formation: Formation<'_>) -> Verdict {
+            let Target::Vulkan(target) = formation.target else {
+                return Verdict::Failed("expected Vulkan target".into());
+            };
+            const OP_FDIV: u32 = 136;
+            for entry in &formation.program.entries {
+                let module = match seismic_vulkan::formation::form(
+                    &formation.program.text,
+                    entry,
+                    target.environment(),
+                ) {
+                    Ok(module) => module,
+                    Err(error) => {
+                        return Verdict::Failed(format!("{}: {error}", entry.symbol));
+                    }
+                };
+                if let Err(error) = seismic_vulkan::formation::validate(&module) {
+                    return Verdict::Failed(format!("{} failed spirv-val: {error}", entry.symbol));
+                }
+                let mut at = 5usize;
+                let mut fdivs = 0usize;
+                while at < module.len() {
+                    let words = (module[at] >> 16) as usize;
+                    let opcode = module[at] & 0xffff;
+                    if opcode == OP_FDIV {
+                        fdivs += 1;
+                    }
+                    at += words;
+                }
+                if fdivs != 0 {
+                    return Verdict::Failed(format!(
+                        "{} emitted {fdivs} OpFDiv instruction(s) under RoundingModeRTE 32",
+                        entry.symbol
+                    ));
+                }
+            }
+            Verdict::Formed
+        }
+    }
+
+    let module = magnitude_kernels::module().unwrap();
+    let toolchain = Toolchain::open(BackendName::Vulkan).expect("Vulkan forms on every host");
+    let bf16 = Element::bf16();
+    let requests: Vec<_> = [
+        "el5@rows16",
+        "el6@rows16",
+        "el7@rows16",
+        "el8@rows16",
+        "el6_legacy@rows16",
+        "el8_legacy@rows16",
+    ]
+    .into_iter()
+    .map(|name| {
+        let eq = Element::named(name).unwrap();
+        request(
+            "project_rows",
+            &[("A", bf16), ("W", eq), ("Y", bf16)],
+            &[("G", 1), ("K", 768), ("N", 768), ("WS", 0)],
+        )
+    })
+    .collect();
+
+    let mut llpc = seismic_vulkan::FormationTarget::FLOOR;
+    llpc.subgroup_lanes = 64;
+    llpc.float16 = true;
+    llpc.wide_accumulators = true;
+    llpc.rounding_rte_32 = true;
+    llpc.denorm_preserve_32 = true;
+    llpc.inline_calls = seismic_vulkan::InlineCalls::None;
+
+    let mut inlined = llpc;
+    inlined.subgroup_lanes = 32;
+    inlined.inline_calls = seismic_vulkan::InlineCalls::InlineAndOptimize;
+
+    let results = form_requests_on(
+        &module,
+        &toolchain,
+        &ZeroFDivVerifier,
+        &requests,
+        &[Configuration::Vulkan(llpc), Configuration::Vulkan(inlined)],
+        &Progress::default(),
+    );
+    let failed: Vec<_> = requests
+        .iter()
+        .zip(results)
+        .filter_map(|(r, res)| res.err().map(|e| format!("{r}: {e:?}")))
+        .collect();
+    assert!(
+        failed.is_empty(),
+        "Elastic Vulkan packet loaders emitted OpFDiv:\n{}",
+        failed.join("\n")
+    );
 }

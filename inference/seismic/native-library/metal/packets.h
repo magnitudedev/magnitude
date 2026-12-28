@@ -1096,7 +1096,7 @@ struct Trellis {
     // offset bytes in `[0 .. 2 * offset(P)]`.
     template <uint P = PLANES, typename LutPtr>
     static uint quad_off_from(LutPtr lut, thread const uint (&w)[P], thread const uint (&carry)[P], uint q) {
-        uint acc = 0u;
+        uint acc = 0u, sacc = 0u;
         _Pragma("clang loop unroll(full)")
         for (uint k = 0; k < P; ++k) {
             uint idx, s;
@@ -1110,17 +1110,135 @@ struct Trellis {
                 idx = ((carry[k] << 8u) | (w[k] >> 24u)) & 0x3ffu;
                 s = (carry[k] >> 2u) & 0xfu;
             } else {
-                const uint raw = (carry[k] << 12u) | (w[k] >> 20u);
-                idx = raw & 0x3ffu;
-                s = (raw >> 10u) & 0xfu;
+                idx = metal::extract_bits(w[k], 20u, 10u);
+                s = ((carry[k] << 2u) | (w[k] >> 30u)) & 0xfu;
             }
             const uint b = lut[idx];
-            s |= s << 14;
-            s = (s | (s << 7)) & 0x01010101u;
-            const uint pk = (b ^ ((s << 5) - s)) - ((s << 4) - s);
-            acc = k == 0u ? pk : ((acc << 1) + pk);
+            s = (s * 0x00204081u) & 0x01010101u;
+            const uint pk = b ^ (s * 0x1fu);
+            acc = k == 0u ? pk : (2u * acc + pk);
+            if constexpr (P <= 3u) {
+                sacc = k == 0u ? s : (2u * sacc + s);
+            } else if (k < 3u) {
+                sacc = k == 0u ? s : (2u * sacc + s);
+                if (k == 2u)
+                    acc -= sacc * 0x0fu;
+            } else {
+                acc -= s * 0x0fu;
+            }
         }
+        if constexpr (P <= 3u)
+            acc -= sacc * 0x0fu;
         return acc;
+    }
+    // Dual-pipe interleaved step decode of quads `2 * step` (from `lut`, TGEM
+    // when staged) and `2 * step + 1` (from L1 `constant` LUT) directly into
+    // even `(0, 2, 4, 6)` and odd `(1, 3, 5, 7)` float4s. Issues TGEM and
+    // constant-cache gathers together per plane over the 4 KiB `uint` LUT (1
+    // TGEM bank/gather, 4 KiB L1 constant cache), using native FP16
+    // `metal::select` on 1-plane (`el4p1`) and IMAD bit-spread + deferred
+    // borrow-free sign subtraction on multi-plane (`P = 2..4`).
+    template <uint P = PLANES, typename LutPtr>
+    static void step_ev_od_from(LutPtr lut, thread const uint (&w)[P], thread const uint (&carry)[P], uint step,
+        thread float4 &even, thread float4 &odd) {
+        constant uint *const_lut = grids::table<GRID>::points();
+        if constexpr (P == 1u) {
+            uint idx0, s0, idx1, s1;
+            if (step == 0u) {
+                idx0 = ((carry[0] << 4u) | (w[0] >> 28u)) & 0x3ffu;
+                s0 = carry[0] >> 6u;
+                idx1 = ((carry[0] << 8u) | (w[0] >> 24u)) & 0x3ffu;
+                s1 = (carry[0] >> 2u) & 0xfu;
+            } else if (step == 1u) {
+                idx0 = metal::extract_bits(w[0], 20u, 10u);
+                s0 = ((carry[0] << 2u) | (w[0] >> 30u)) & 0xfu;
+                idx1 = metal::extract_bits(w[0], 16u, 10u);
+                s1 = metal::extract_bits(w[0], 26u, 4u);
+            } else if (step == 2u) {
+                idx0 = metal::extract_bits(w[0], 12u, 10u);
+                s0 = metal::extract_bits(w[0], 22u, 4u);
+                idx1 = metal::extract_bits(w[0], 8u, 10u);
+                s1 = metal::extract_bits(w[0], 18u, 4u);
+            } else {
+                idx0 = metal::extract_bits(w[0], 4u, 10u);
+                s0 = metal::extract_bits(w[0], 14u, 4u);
+                idx1 = w[0] & 0x3ffu;
+                s1 = metal::extract_bits(w[0], 10u, 4u);
+            }
+            const uint b0 = lut[idx0];
+            const uint b1 = const_lut[idx1];
+            const half2 e0 = as_type<half2>((b0 & 0x00ff00ffu) | 0x64006400u) - half2(1032.0h);
+            const half2 o0 = as_type<half2>(((b0 >> 8) & 0x00ff00ffu) | 0x64006400u) - half2(1032.0h);
+            const half2 e1 = as_type<half2>((b1 & 0x00ff00ffu) | 0x64006400u) - half2(1032.0h);
+            const half2 o1 = as_type<half2>(((b1 >> 8) & 0x00ff00ffu) | 0x64006400u) - half2(1032.0h);
+            const ushort su0 = ushort(s0), su1 = ushort(s1);
+            const half2 se0 = metal::select(e0, -e0, (ushort2(su0) & ushort2(1u, 4u)) != 0u);
+            const half2 so0 = metal::select(o0, -o0, (ushort2(su0) & ushort2(2u, 8u)) != 0u);
+            const half2 se1 = metal::select(e1, -e1, (ushort2(su1) & ushort2(1u, 4u)) != 0u);
+            const half2 so1 = metal::select(o1, -o1, (ushort2(su1) & ushort2(2u, 8u)) != 0u);
+            even = float4(se0.x, se0.y, se1.x, se1.y);
+            odd = float4(so0.x, so0.y, so1.x, so1.y);
+            return;
+        }
+        uint acc0 = 0u, acc1 = 0u, sacc0 = 0u, sacc1 = 0u;
+        _Pragma("clang loop unroll(full)")
+        for (uint k = 0; k < P; ++k) {
+            uint idx0, s0, idx1, s1;
+            if (step == 0u) {
+                idx0 = ((carry[k] << 4u) | (w[k] >> 28u)) & 0x3ffu;
+                s0 = carry[k] >> 6u;
+                idx1 = ((carry[k] << 8u) | (w[k] >> 24u)) & 0x3ffu;
+                s1 = (carry[k] >> 2u) & 0xfu;
+            } else if (step == 1u) {
+                idx0 = metal::extract_bits(w[k], 20u, 10u);
+                s0 = ((carry[k] << 2u) | (w[k] >> 30u)) & 0xfu;
+                idx1 = metal::extract_bits(w[k], 16u, 10u);
+                s1 = metal::extract_bits(w[k], 26u, 4u);
+            } else if (step == 2u) {
+                idx0 = metal::extract_bits(w[k], 12u, 10u);
+                s0 = metal::extract_bits(w[k], 22u, 4u);
+                idx1 = metal::extract_bits(w[k], 8u, 10u);
+                s1 = metal::extract_bits(w[k], 18u, 4u);
+            } else {
+                idx0 = metal::extract_bits(w[k], 4u, 10u);
+                s0 = metal::extract_bits(w[k], 14u, 4u);
+                idx1 = w[k] & 0x3ffu;
+                s1 = metal::extract_bits(w[k], 10u, 4u);
+            }
+            const uint b0 = lut[idx0];
+            const uint b1 = const_lut[idx1];
+            s0 = (s0 * 0x00204081u) & 0x01010101u;
+            s1 = (s1 * 0x00204081u) & 0x01010101u;
+            const uint pk0 = b0 ^ (s0 * 0x1fu);
+            const uint pk1 = b1 ^ (s1 * 0x1fu);
+            acc0 = k == 0u ? pk0 : (2u * acc0 + pk0);
+            acc1 = k == 0u ? pk1 : (2u * acc1 + pk1);
+            if constexpr (P <= 3u) {
+                sacc0 = k == 0u ? s0 : (2u * sacc0 + s0);
+                sacc1 = k == 0u ? s1 : (2u * sacc1 + s1);
+            } else if (k < 3u) {
+                sacc0 = k == 0u ? s0 : (2u * sacc0 + s0);
+                sacc1 = k == 0u ? s1 : (2u * sacc1 + s1);
+                if (k == 2u) {
+                    acc0 -= sacc0 * 0x0fu;
+                    acc1 -= sacc1 * 0x0fu;
+                }
+            } else {
+                acc0 -= s0 * 0x0fu;
+                acc1 -= s1 * 0x0fu;
+            }
+        }
+        if constexpr (P <= 3u) {
+            acc0 -= sacc0 * 0x0fu;
+            acc1 -= sacc1 * 0x0fu;
+        }
+        const half off = half(1024 + 8 * ((1 << P) - 1));
+        const half2 e0 = as_type<half2>((acc0 & 0x00ff00ffu) | 0x64006400u) - half2(off);
+        const half2 o0 = as_type<half2>(((acc0 >> 8) & 0x00ff00ffu) | 0x64006400u) - half2(off);
+        const half2 e1 = as_type<half2>((acc1 & 0x00ff00ffu) | 0x64006400u) - half2(off);
+        const half2 o1 = as_type<half2>(((acc1 >> 8) & 0x00ff00ffu) | 0x64006400u) - half2(off);
+        even = float4(e0.x, e0.y, e1.x, e1.y);
+        odd = float4(o0.x, o0.y, o1.x, o1.y);
     }
     // Branchless runtime-quarter (`quarter in 0..3`, decoding quads `2*quarter`
     // and `2*quarter + 1`) SWAR decode for `P` trellis planes.
@@ -1289,12 +1407,10 @@ struct Trellis {
     static void add_residual_from(LutPtr lut, thread const typename P::words &w, uint step,
         thread float4 &even, thread float4 &odd) {
         if constexpr (is_dual_bank) {
-            const half off1 = half(1024 + offset_lo);
-            const float4 lo = byte_floats(quad_off_from<bank1_planes>(lut, w.w1, w.carry1, 2u * step), off1);
-            const float4 hi = byte_floats(
-                quad_off_from<bank1_planes>(grids::table<GRID>::points(), w.w1, w.carry1, 2u * step + 1u), off1);
-            even = metal::fma(float4(lo.x, lo.z, hi.x, hi.z), w.rel_scale, even);
-            odd = metal::fma(float4(lo.y, lo.w, hi.y, hi.w), w.rel_scale, odd);
+            float4 re, ro;
+            step_ev_od_from<bank1_planes>(lut, w.w1, w.carry1, step, re, ro);
+            even = metal::fma(re, w.rel_scale, even);
+            odd = metal::fma(ro, w.rel_scale, odd);
         } else if constexpr (RES_BITS == 2u) {
             const uint r16 = (w.res[step >> 1] >> (16u * (step & 1u))) & 0xffffu;
             const float2 e0 = code_pair(((r16 << 1) & 0x0006u) | ((r16 << 13) & 0x00060000u), 1027.0h);
@@ -1425,11 +1541,7 @@ struct Trellis {
     }
     template <typename LutPtr, typename P>
     static void codes_from(LutPtr lut, thread const typename P::words &w, uint step, thread float4 &even, thread float4 &odd) {
-        const half off = half(1024 + offset);
-        const float4 lo = byte_floats(quad_off_from<PLANES>(lut, w.w, w.carry, 2u * step), off);
-        const float4 hi = byte_floats(quad_off_from<PLANES>(grids::table<GRID>::points(), w.w, w.carry, 2u * step + 1u), off);
-        even = float4(lo.x, lo.z, hi.x, hi.z);
-        odd = float4(lo.y, lo.w, hi.y, hi.w);
+        step_ev_od_from<PLANES>(lut, w.w, w.carry, step, even, odd);
         add_residual_from<LutPtr, P>(lut, w, step, even, odd);
     }
     template <typename P>

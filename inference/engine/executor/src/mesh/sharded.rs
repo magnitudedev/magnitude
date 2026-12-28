@@ -12906,7 +12906,11 @@ impl ShardedRank {
                         ("N", hidden_dim),
                         ("WS", scale_extent),
                         ("WB", bound_extent),
+                        ("RHT", Dim::from(0u64)),
                     ];
+                    let rht_port = g
+                        .port(Element::i32(), &[0, 0])
+                        .map_err(|e| format!("linear draft fusion rht port: {e}"))?;
                     let fused = GraphDraft::enqueue(
                         &mut g,
                         fusion_entry,
@@ -12916,6 +12920,7 @@ impl ShardedRank {
                             weight: w_port.tensor().into(),
                             weight_scale: s_port.tensor().into(),
                             weight_bound: b_port.tensor().into(),
+                            rht: rht_port.tensor().into(),
                         },
                     )
                     .map_err(|e| format!("enqueue linear draft fusion: {e}"))?
@@ -12927,6 +12932,8 @@ impl ShardedRank {
                         .map_err(|e| e.to_string())?;
                     let empty_b = Tensor::zeros(&tmp_charges, Element::f32(), &[0])
                         .map_err(|e| e.to_string())?;
+                    let empty_rht = Tensor::zeros(&tmp_charges, Element::i32(), &[0, 0])
+                        .map_err(|e| e.to_string())?;
                     let s_ref = fusion_weight.scale().unwrap_or(&empty_s);
                     let b_ref = fusion_weight.bound().unwrap_or(&empty_b);
                     let bound = plan
@@ -12937,6 +12944,7 @@ impl ShardedRank {
                                 (&w_port, fusion_weight.tensor()),
                                 (&s_port, s_ref),
                                 (&b_port, b_ref),
+                                (&rht_port, &empty_rht),
                             ],
                         )
                         .map_err(|e| format!("bind linear draft fusion: {e}"))?;

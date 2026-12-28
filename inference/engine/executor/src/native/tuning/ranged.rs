@@ -1239,7 +1239,8 @@ mod tests {
             .with_static("F", 8192)
             .with_static("GS", 0)
             .with_static("US", 0)
-            .with_static("LB", 0);
+            .with_static("LB", 0)
+            .with_static("RHT", 0);
         // Binding `"M"` misses `"O"`-indexed launch conditions and leaves the
         // entry monolithic; binding `"O"` partitions its row regimes.
         assert!(row_cuts(&cuda_expand, &cuda_statics, "M", &EVERY_ROW, &points(512)).is_empty());
@@ -1393,6 +1394,7 @@ mod tests {
             .with_static("GS", 0)
             .with_static("US", 0)
             .with_static("LB", 0)
+            .with_static("RHT", 0)
             .with_param("OPERAND", 0);
         let tunable_cuts = row_cuts(&cuda_expand, &cuda_statics, "O", &EVERY_ROW, &points(512));
         assert_eq!(tunable_cuts, vec![2, 9, 17, 65]);

@@ -720,6 +720,7 @@ fn shared_head_graph<'a, G: GraphDraft + 'a>(
                 taps: joined.tensor_mut().into(),
             },
         )?;
+        let no_rht = GraphConstant::empty_of(&mut graph, Element::i32(), &[0, 0u64], &mut constants)?;
         let mut residual = graph
             .enqueue(
                 G::pick(entries.input, &slots),
@@ -730,12 +731,14 @@ fn shared_head_graph<'a, G: GraphDraft + 'a>(
                     ("N", width.clone()),
                     ("WS", input.operands.scale.extent.clone()),
                     ("WB", input.operands.bound.extent.clone()),
+                    ("RHT", Dim::from(0u64)),
                 ],
                 project_rows::WorkflowArgs {
                     source: joined.tensor().into(),
                     weight: (&input.weight).into(),
                     weight_scale: (&input.operands.scale.tensor).into(),
                     weight_bound: (&input.operands.bound.tensor).into(),
+                    rht: (&no_rht).into(),
                 },
             )?
             .value;
@@ -1004,12 +1007,14 @@ fn shared_head_graph<'a, G: GraphDraft + 'a>(
                             ("N", hidden.clone()),
                             ("WS", chain.operands.scale.extent.clone()),
                             ("WB", chain.operands.bound.extent.clone()),
+                            ("RHT", Dim::from(0u64)),
                         ],
                         project_rows::WorkflowArgs {
                             source: (&features).into(),
                             weight: (&chain.weight).into(),
                             weight_scale: (&chain.operands.scale.tensor).into(),
                             weight_bound: (&chain.operands.bound.tensor).into(),
+                            rht: (&no_rht).into(),
                         },
                     )?
                     .value,

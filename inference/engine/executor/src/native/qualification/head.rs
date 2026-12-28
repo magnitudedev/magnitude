@@ -161,6 +161,7 @@ impl<'a> QualificationView<'a> {
                                         "dense_expand",
                                         &label,
                                     )?,
+                                    rht: &rht_mode_tag(charges, expand, "RHT", "dense_expand", &label)?,
                                 })
                                 .map_err(|error| qualification_dynamic("dense_expand", &label, error))?
                                 .value

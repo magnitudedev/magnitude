@@ -4013,7 +4013,9 @@ fn project_planned<'a, G: GraphDraft + 'a>(
     (weight, operands): (&WorkflowTensor, &WeightOperands),
     source: seismic::WorkflowTensorRef<'_>,
     (rows, inputs, outputs): (Dim, Dim, Dim),
+    constants: &mut Vec<GraphConstant>,
 ) -> Result<WorkflowTensor, GraphError> {
+    let no_rht = GraphConstant::empty_of(graph, Element::i32(), &[0, 0u64], constants)?;
     graph
         .enqueue(
             G::pick(entry, &rows),
@@ -4024,12 +4026,14 @@ fn project_planned<'a, G: GraphDraft + 'a>(
                 ("N", outputs),
                 ("WS", operands.scale.extent.clone()),
                 ("WB", operands.bound.extent.clone()),
+                ("RHT", Dim::from(0u64)),
             ],
             project_rows::WorkflowArgs {
                 source,
                 weight: weight.into(),
                 weight_scale: (&operands.scale.tensor).into(),
                 weight_bound: (&operands.bound.tensor).into(),
+                rht: (&no_rht).into(),
             },
         )
         .map(|projected| projected.value)
@@ -4050,7 +4054,7 @@ fn project_role<'a, G: GraphDraft + 'a>(
 ) -> Result<WorkflowTensor, GraphError> {
     let weight_tensor = weight(graph, planned, scope, kind, weights)?;
     let operands = WeightOperands::planned(graph, planned, WeightRole { scope, kind }, weights, constants)?;
-    project_planned(graph, entry, (&weight_tensor, &operands), source, dims)
+    project_planned(graph, entry, (&weight_tensor, &operands), source, dims, constants)
 }
 
 /// One convolved draft layer of the block pass and what it reads.
@@ -4133,11 +4137,19 @@ fn convolved_layer<'a, G: GraphDraft + 'a>(
     // packing bound: the attention's through its loaded weights and
     // operands, the rest loading theirs.
     let project_attention = |graph: &mut G,
+                             constants: &mut Vec<GraphConstant>,
                              entry: G::Ranged<'a, project_rows::Entry>,
                              operand: &crate::programs::native_target_graph::PackedWeight,
                              source: seismic::WorkflowTensorRef<'_>,
                              (inputs, outputs): (Dim, Dim)| {
-        project_planned(graph, entry, (&operand.weight, &operand.operands), source, (rows.clone(), inputs, outputs))
+        project_planned(
+            graph,
+            entry,
+            (&operand.weight, &operand.operands),
+            source,
+            (rows.clone(), inputs, outputs),
+            constants,
+        )
     };
     let project = |graph: &mut G,
                    weights: &mut Vec<(WeightPort, NativePort)>,
@@ -4345,6 +4357,7 @@ fn convolved_layer<'a, G: GraphDraft + 'a>(
         ConvolvedQkvEntries::Separate { query, key, value } => (
             project_attention(
                 graph,
+                constants,
                 query,
                 &attention.query,
                 qkv_source(rht.query).into(),
@@ -4352,6 +4365,7 @@ fn convolved_layer<'a, G: GraphDraft + 'a>(
             )?,
             project_attention(
                 graph,
+                constants,
                 key,
                 key_weight,
                 qkv_source(rht.key).into(),
@@ -4359,6 +4373,7 @@ fn convolved_layer<'a, G: GraphDraft + 'a>(
             )?,
             project_attention(
                 graph,
+                constants,
                 value,
                 value_weight,
                 qkv_source(rht.value).into(),
@@ -4417,6 +4432,7 @@ fn convolved_layer<'a, G: GraphDraft + 'a>(
     };
     let output = project_attention(
         graph,
+        constants,
         entries.output,
         attention.output.as_ref().ok_or("draft block output weight is absent")?,
         match output_source.as_ref() {
@@ -4494,6 +4510,7 @@ fn convolved_layer<'a, G: GraphDraft + 'a>(
                         ("GB", gate_ops.bound.extent.clone()),
                         ("UB", up_ops.bound.extent.clone()),
                         ("LB", Dim::from(0)),
+                        ("RHT", Dim::from(0u64)),
                     ],
                     dense_expand::WorkflowArgs {
                         residual: (&convolved).into(),
@@ -4508,6 +4525,7 @@ fn convolved_layer<'a, G: GraphDraft + 'a>(
                         gate_bound: (&gate_ops.bound.tensor).into(),
                         up_bound: (&up_ops.bound.tensor).into(),
                         glu_limit: (&crate::operators::glu_limit(layer.rows_map, None)).into(),
+                        rht: (&crate::operators::rht_mode(layer.rows_map, 0)).into(),
                     },
                 )?
                 .value
@@ -4806,6 +4824,7 @@ fn selector_path<'a, G: GraphDraft + 'a>(
         (&selector_hidden, &hidden_operands),
         selector_source.into(),
         (Dim::from(outputs), hidden.clone(), rank.clone()),
+        constants,
     )?;
     let empty_scale = GraphConstant::absent(graph, constants)?;
     let empty_scale_tensor = empty_scale.tensor().clone();

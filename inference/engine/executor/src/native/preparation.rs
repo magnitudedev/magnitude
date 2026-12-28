@@ -2015,6 +2015,7 @@ impl<'a> Preparation<'a> {
                     output,
                     activation,
                     norm,
+                    binding.fused_rht_out(),
                     scopes.clone(),
                 )?
                 .map(SublayerOutput::PostNorm),
@@ -2025,6 +2026,7 @@ impl<'a> Preparation<'a> {
                     activation,
                     norm,
                     gate,
+                    binding.fused_rht_out(),
                     scopes.clone(),
                 )?
                 .map(SublayerOutput::GatedPostNorm),
@@ -2625,6 +2627,7 @@ impl<'a> Preparation<'a> {
                     binding.output,
                     binding.activation,
                     norm,
+                    0,
                     scopes,
                 )?
                 .map(SublayerOutput::PostNorm),
@@ -2635,6 +2638,7 @@ impl<'a> Preparation<'a> {
                     binding.activation,
                     norm,
                     gate,
+                    0,
                     scopes,
                 )?
                 .map(SublayerOutput::GatedPostNorm),
@@ -3019,6 +3023,7 @@ impl<'a> Preparation<'a> {
                     scopes: scopes.clone(),
                     epsilon: self.epsilon,
                     pre_normed: false,
+                    rht: binding.fused_rht_up(),
                 })?
                 .map(DenseExpansionKernel::Gated),
             None => self
@@ -3048,10 +3053,25 @@ impl<'a> Preparation<'a> {
                 })?
                 .map(SublayerOutput::Residual),
             SublayerTail::PostNorm { norm, .. } => self
-                .post_norm(WeightKind::DenseDown, down, activation, norm, scopes.clone())?
+                .post_norm(
+                    WeightKind::DenseDown,
+                    down,
+                    activation,
+                    norm,
+                    binding.fused_rht_down(),
+                    scopes.clone(),
+                )?
                 .map(SublayerOutput::PostNorm),
             SublayerTail::GatedPostNorm { norm, gate } => self
-                .gated_post_norm(WeightKind::DenseDown, down, activation, norm, gate, scopes.clone())?
+                .gated_post_norm(
+                    WeightKind::DenseDown,
+                    down,
+                    activation,
+                    norm,
+                    gate,
+                    binding.fused_rht_down(),
+                    scopes.clone(),
+                )?
                 .map(SublayerOutput::GatedPostNorm),
         };
         let rht = match binding.input_basis.filter(|_| binding.uses_rht()) {
@@ -3059,13 +3079,22 @@ impl<'a> Preparation<'a> {
             Some(basis) => {
                 let rht_up = binding.rht_up();
                 let rht_down = binding.rht_down();
-                let rht_k = fixed!(
-                    self.spec,
-                    block_fwht_256,
-                    format!("A={}", activation.name()),
-                    block_fwht_256::Elements { A: activation }
-                );
-                let pre_norm = if rht_up {
+                let fused_up = binding.fused_rht_up();
+                let fused_down = binding.fused_rht_down();
+                let ext_up = binding.needs_external_rht_up();
+                let ext_down = binding.needs_external_rht_down();
+                let rht_k = if ext_up || ext_down {
+                    fixed!(
+                        self.spec,
+                        block_fwht_256,
+                        format!("A={}", activation.name()),
+                        block_fwht_256::Elements { A: activation }
+                    )
+                    .map(Some)
+                } else {
+                    Some(None)
+                };
+                let pre_norm = if ext_up {
                     let (nw, nm) = if plain_input {
                         (Element::f32(), 0)
                     } else {
@@ -3085,7 +3114,7 @@ impl<'a> Preparation<'a> {
                 } else {
                     Some(None)
                 };
-                let gated_up = match (rht_up, gate) {
+                let gated_up = match (ext_up, gate) {
                     (true, Some(gate_el)) => {
                         let seg = self.projection(ProjectSegmentsTuning {
                             weights: [gate_el, up, gate_el, gate_el],
@@ -3116,6 +3145,8 @@ impl<'a> Preparation<'a> {
                         basis,
                         rht_up,
                         rht_down,
+                        fused_up,
+                        fused_down,
                         rht,
                         pre_norm,
                         gated_up,
@@ -3153,6 +3184,7 @@ impl<'a> Preparation<'a> {
             binding.projection,
             binding.activation,
             norm,
+            0,
             scopes,
         )?;
         Ok(gate
@@ -3653,6 +3685,7 @@ impl<'a> Preparation<'a> {
             scopes: dense_scopes.clone(),
             epsilon: self.epsilon,
             pre_normed: false,
+            rht: 0,
         })?;
         let down = self.projection(ProjectRowsTuning::single(
             dense.down,
@@ -4415,6 +4448,7 @@ impl<'a> Preparation<'a> {
                     groups: job.key.groups,
                     output: job.key.output,
                     callers: job.callers,
+                    rht: 0,
                 },
             )? {
                 self.block_attn_res_projects.insert(job.key, ranged);
@@ -4451,16 +4485,13 @@ impl<'a> Preparation<'a> {
         weight: Element,
         activation: Element,
         norm: Element,
+        rht: u64,
         scopes: Vec<WeightScope>,
     ) -> Result<Option<PostNormKernels>, CatalogFailure> {
-        let project = self.projection(ProjectRowsTuning::single(
-            weight,
-            activation,
-            kind,
-            1,
-            Element::f32(),
-            scopes,
-        ))?;
+        let project = self.projection(
+            ProjectRowsTuning::single(weight, activation, kind, 1, Element::f32(), scopes)
+                .with_rht(rht),
+        )?;
         let residual = fixed!(
             self.spec,
             post_norm_residual,
@@ -4474,6 +4505,7 @@ impl<'a> Preparation<'a> {
 
     /// A gated post-norm tail: the output projection `kind` into F32 rows, then
     /// the row op that normalizes and spherically gates them into the residual.
+    #[allow(clippy::too_many_arguments)]
     fn gated_post_norm(
         &mut self,
         kind: WeightKind,
@@ -4481,16 +4513,13 @@ impl<'a> Preparation<'a> {
         activation: Element,
         norm: Element,
         gate: Element,
+        rht: u64,
         scopes: Vec<WeightScope>,
     ) -> Result<Option<GatedPostNormKernels>, CatalogFailure> {
-        let project = self.projection(ProjectRowsTuning::single(
-            weight,
-            activation,
-            kind,
-            1,
-            Element::f32(),
-            scopes,
-        ))?;
+        let project = self.projection(
+            ProjectRowsTuning::single(weight, activation, kind, 1, Element::f32(), scopes)
+                .with_rht(rht),
+        )?;
         let residual = fixed!(
             self.spec,
             gated_post_norm_residual,
@@ -4638,6 +4667,7 @@ impl<'a> Preparation<'a> {
                             scopes: scopes.clone(),
                             epsilon,
                             pre_normed: binding.plain_input,
+                            rht: 0,
                         })?
                         .map(DenseExpansionKernel::Gated),
                     None => self
@@ -4656,7 +4686,7 @@ impl<'a> Preparation<'a> {
                 };
                 let output = match binding.shared_output_norm {
                     Some(norm) => self
-                        .post_norm(WeightKind::SharedDown, down, activation, norm, scopes.clone())?
+                        .post_norm(WeightKind::SharedDown, down, activation, norm, 0, scopes.clone())?
                         .map(SublayerOutput::PostNorm),
                     None => self
                         .projection(DenseOutputTuning {
@@ -6554,6 +6584,7 @@ impl<'a> Preparation<'a> {
                         scopes,
                         epsilon: this.epsilon,
                         pre_normed: true,
+                        rht: 0,
                     })
                 })? {
                     expand.insert((gate, up), kernel);

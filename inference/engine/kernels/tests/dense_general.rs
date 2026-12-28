@@ -962,6 +962,7 @@ fn native_project_rows_matches_host_reference() {
                             mapping,
                         )
                         .with_static("WS", extent as u64)
+                        .with_static("RHT", 0)
                     },
                 );
                 for device in &devices {
@@ -1000,6 +1001,7 @@ fn native_project_rows_matches_host_reference() {
                                 weight: &weight,
                                 weight_scale: &weight_scale,
                                 weight_bound: &tensor(device, DType::F32, &[0], &[]),
+                                rht: &seismic::Tensor::from_host(&charges, seismic::Element::i32(), &[0, 0], &[]).unwrap(),
                             })
                             .unwrap()
                             .value;
@@ -1321,6 +1323,7 @@ fn native_project_rows_grouped_dense_narrow_n_parity() {
                 ("N", n as u64),
                 ("WS", 0),
                 ("WB", 0),
+                ("RHT", 0),
             ]
             .into_iter()
             .filter(|(name, _)| offered.statics.iter().any(|declared| declared == name))
@@ -1336,6 +1339,7 @@ fn native_project_rows_grouped_dense_narrow_n_parity() {
             let src = tensor(&device, DType::BF16, &[m, g * k], &src_vals);
             let w = tensor(&device, DType::BF16, &[g * n, k], &w_vals);
             let ws = tensor(&device, DType::F32, &[0], &[]);
+            let no_rht = seismic::Tensor::from_host(&charges, seismic::Element::i32(), &[0, 0], &[]).unwrap();
             let out = kernel
                 .call(
                     &charges,
@@ -1344,6 +1348,7 @@ fn native_project_rows_grouped_dense_narrow_n_parity() {
                         weight: &w,
                         weight_scale: &ws,
                         weight_bound: &ws,
+                        rht: &no_rht,
                     },
                 )
                 .unwrap_or_else(|e| panic!("call G={g} K={k} N={n} M={m}: {e}"))

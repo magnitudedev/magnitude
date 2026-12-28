@@ -2489,10 +2489,18 @@ impl PreparedTargetGraphs {
                             &[],
                         )
                         .map_err(|error| error.to_string())?;
+                        let no_rht = seismic::Tensor::from_host(
+                            charges,
+                            Element::i32(),
+                            &[0, 0],
+                            &[],
+                        )
+                        .map_err(|error| error.to_string())?;
                         let mut fixed = vec![
                             (&graph.ports.projection, weights.projection.tensor()),
                             (&graph.ports.norm, weights.norm.tensor()),
                             (&graph.ports.absent, &absent),
+                            (&graph.ports.rht, &no_rht),
                         ];
                         if let Some(port) = &graph.ports.projection_scale {
                             let scale = weights

@@ -165,6 +165,25 @@ pub(crate) fn wddm_local_cache_reserve(process_budget: u64) -> u64 {
     (1024 * MIB).min(process_budget / 4)
 }
 
+/// Structural OS/WDDM local VRAM reserve withheld from static capacity
+/// (`MemoryBudget::stable`) on Windows WDDM discrete devices
+/// (`DiscreteCacheReservePolicy::WddmLocal`).
+///
+/// Windows WDDM VidMm / DWM permanently withholds ~10–13% of physical VRAM
+/// from a process's idle DXGI `Budget` / `VK_EXT_memory_budget` (~6.84 GB on a
+/// 7.64 GB GPU, ~8.06 GB on a 9.13 GB GPU, ~14.38 GiB on a 16 GiB GPU).
+/// Withholding `(physical_vram / 8).clamp(512 MiB, 3 GiB).min(physical_vram / 4)`
+/// in static assessment aligns static fit verdicts with idle WDDM live budgets
+/// (6.69 GB on 7.64 GB, 7.99 GB on 9.13 GB, 14.0 GiB on 16 GiB) while live
+/// `FitMode::Live` loads still observe the full live DXGI / Vulkan budget above
+/// this reserve without clamping. Continuous and strictly monotone in
+/// `physical_vram`.
+pub(crate) fn wddm_local_os_reserve(physical_vram: u64) -> u64 {
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+    (physical_vram / 8).clamp(512 * MIB, 3 * GIB).min(physical_vram / 4)
+}
+
 /// Single-owner elastic VRAM cache reserve policy for discrete device stores
 /// (`DeviceGrant::Own`, `Reading`, `Estimate::bank_budget`, and
 /// `MemoryBudget::for_elastic_bank`).
@@ -537,6 +556,10 @@ pub enum StoreReserveKind {
     Discrete {
         policy: DiscreteCacheReservePolicy,
         fixed_reserve: u64,
+        /// Structural OS/WDDM local VRAM reserve deducted from static capacity
+        /// ([`wddm_local_os_reserve`] minus any explicit `--vram-reserve` on
+        /// `WddmLocal`; `0` on `Fixed` and `TtmSpill`).
+        os_reserve: u64,
     },
 }
 
@@ -720,11 +743,17 @@ impl StoreReservePolicy {
                 }
                 _ => 0,
             };
+            let os_reserve = match policy {
+                DiscreteCacheReservePolicy::WddmLocal => wddm_local_os_reserve(physical_vram)
+                    .saturating_sub(device_limit.reserve_bytes.unwrap_or(0)),
+                DiscreteCacheReservePolicy::Fixed | DiscreteCacheReservePolicy::TtmSpill => 0,
+            };
             return (
                 Self {
                     kind: StoreReserveKind::Discrete {
                         policy,
                         fixed_reserve,
+                        os_reserve,
                     },
                     max_allocation_bytes,
                 },
@@ -920,7 +949,10 @@ impl StoreReservePolicy {
     ///   (bounds only the host-backed portion by OS working-set headroom while
     ///   preserving OS-unmanaged BIOS carve-outs; `compute()` then deducts
     ///   `cache_reserve` once).
-    /// - `Host` / `Discrete`: `stable_bytes`.
+    /// - `Host`: `stable_bytes`.
+    /// - `Discrete`: `stable_bytes.saturating_sub(os_reserve)` (deducts
+    ///   [`wddm_local_os_reserve`] on Windows WDDM without double-subtracting
+    ///   `--vram-reserve`; `0` on non-WDDM `Fixed`/`TtmSpill`).
     pub fn static_pre_cache_capacity(&self, stable_bytes: u64, os_ram: u64, dedicated: u64) -> u64 {
         self.static_pre_cache_capacity_with_limits(stable_bytes, os_ram, dedicated, 0, None)
     }
@@ -949,7 +981,10 @@ impl StoreReservePolicy {
                 let host_ceiling = dedicated.saturating_add(os_usable);
                 stable_bytes.min(host_ceiling)
             }
-            StoreReserveKind::Host { .. } | StoreReserveKind::Discrete { .. } => stable_bytes,
+            StoreReserveKind::Discrete { os_reserve, .. } => {
+                stable_bytes.saturating_sub(os_reserve)
+            }
+            StoreReserveKind::Host { .. } => stable_bytes,
         };
         user_cap.map_or(base, |cap| base.min(cap))
     }
@@ -1109,6 +1144,7 @@ impl StoreReservePolicy {
             StoreReserveKind::Discrete {
                 policy,
                 fixed_reserve,
+                ..
             } => {
                 let phys_safe =
                     policy.safe_occupancy(input.total, input.others, input.budget, fixed_reserve);
@@ -1221,6 +1257,7 @@ impl StoreReservePolicy {
             StoreReserveKind::Discrete {
                 policy,
                 fixed_reserve,
+                ..
             } => {
                 let (live_budget, live_left) = input.discrete_live.unwrap_or((0, 0));
                 let safe = policy.safe_occupancy(input.total, input.others, live_budget, fixed_reserve);
@@ -1530,6 +1567,7 @@ mod tests {
             kind: StoreReserveKind::Discrete {
                 policy: DiscreteCacheReservePolicy::Fixed,
                 fixed_reserve: 300 * MIB,
+                os_reserve: 0,
             },
             max_allocation_bytes: total,
         }
@@ -1541,6 +1579,7 @@ mod tests {
             kind: StoreReserveKind::Discrete {
                 policy: DiscreteCacheReservePolicy::WddmLocal,
                 fixed_reserve: 0,
+                os_reserve: wddm_local_os_reserve(total),
             },
             max_allocation_bytes: total,
         }
@@ -1554,6 +1593,7 @@ mod tests {
             kind: StoreReserveKind::Discrete {
                 policy: DiscreteCacheReservePolicy::TtmSpill,
                 fixed_reserve: 0,
+                os_reserve: 0,
             },
             max_allocation_bytes: total,
         }
@@ -1571,6 +1611,50 @@ mod tests {
         assert_eq!(discrete_cuda_elastic_headroom(16 * GIB), 512 * MIB);
         assert_eq!(discrete_cuda_elastic_headroom(32 * GIB), 512 * MIB);
         assert_eq!(discrete_cuda_elastic_headroom(512 * MIB), 128 * MIB);
+    }
+
+    #[test]
+    fn wddm_local_os_reserve_scales_monotonically_across_vram_tiers() {
+        assert_eq!(wddm_local_os_reserve(0), 0);
+        assert_eq!(wddm_local_os_reserve(GIB), 256 * MIB);
+        assert_eq!(wddm_local_os_reserve(2 * GIB), 512 * MIB);
+        assert_eq!(wddm_local_os_reserve(4 * GIB), 512 * MIB);
+        // win-a10 (7.12 GiB = 7_644_119_040 B) -> static 6_688_604_160 B (~6.69 GB)
+        let win_a10 = 7_644_119_040u64;
+        assert_eq!(wddm_local_os_reserve(win_a10), win_a10 / 8);
+        assert_eq!(win_a10 - wddm_local_os_reserve(win_a10), 6_688_604_160);
+        // w11-v710 (8.50 GiB = 9_126_805_504 B) -> static 7_985_954_816 B (~7.99 GB)
+        let v710 = 9_126_805_504u64;
+        assert_eq!(wddm_local_os_reserve(v710), v710 / 8);
+        assert_eq!(v710 - wddm_local_os_reserve(v710), 7_985_954_816);
+        assert_eq!(wddm_local_os_reserve(16 * GIB), 2 * GIB);
+        assert_eq!(wddm_local_os_reserve(24 * GIB), 3 * GIB);
+        assert_eq!(wddm_local_os_reserve(32 * GIB), 3 * GIB);
+
+        let samples = [
+            0,
+            512 * MIB,
+            GIB,
+            2 * GIB,
+            4 * GIB - 1,
+            4 * GIB,
+            4 * GIB + 1,
+            win_a10,
+            8 * GIB,
+            v710,
+            16 * GIB,
+            24 * GIB - 1,
+            24 * GIB,
+            24 * GIB + 1,
+            32 * GIB,
+        ];
+        for pair in samples.windows(2) {
+            let (lo, hi) = (pair[0], pair[1]);
+            let r_lo = wddm_local_os_reserve(lo);
+            let r_hi = wddm_local_os_reserve(hi);
+            assert!(r_lo <= r_hi, "reserve must be non-decreasing across {lo} -> {hi}");
+            assert!(lo - r_lo <= hi - r_hi, "usable must be non-decreasing across {lo} -> {hi}");
+        }
     }
 
     /// Setting a discrete `--vram-max` user cap below physical VRAM (e.g.
@@ -1604,6 +1688,7 @@ mod tests {
                 kind: StoreReserveKind::Discrete {
                     policy: DiscreteCacheReservePolicy::Fixed,
                     fixed_reserve,
+                    os_reserve: 0,
                 },
                 max_allocation_bytes: total,
             }

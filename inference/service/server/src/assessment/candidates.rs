@@ -1192,13 +1192,7 @@ impl ManagedModelCandidates {
                         )
                         .await?;
                     let verdict = verdict_of(&drafted.profile);
-                    if !is_bound(&verdict) {
-                        None
-                    } else if !fits(&drafted.profile) {
-                        Some(DrafterWithheldReason::DoesNotFit)
-                    } else {
-                        None
-                    }
+                    drafter_fit_withheld(&verdict, None, &drafted.profile)
                 }
                 ServableModelBundle::Standalone { .. } => None,
             };
@@ -1503,12 +1497,13 @@ impl ManagedModelCandidates {
                 all_candidates
                     .iter()
                     .filter(|candidate| {
-                        matches!(
-                            candidate.category,
-                            DrafterCategory::NextToModel
-                                | DrafterCategory::CuratedDrafter
-                                | DrafterCategory::BuiltIn
-                        )
+                        known_to_work(candidate)
+                            && matches!(
+                                candidate.category,
+                                DrafterCategory::NextToModel
+                                    | DrafterCategory::CuratedDrafter
+                                    | DrafterCategory::BuiltIn
+                            )
                     })
                     .find_map(|candidate| candidate.withheld_reason)
             })
@@ -5713,10 +5708,11 @@ impl ManagedModelCandidates {
                 .await
                 .ok_or_else(|| InventoryError::Internal("drafter assessment failed".to_owned()))?;
             let verdict = verdict_of(&assessed);
+            let withheld_reason = drafter_fit_withheld(&verdict, None, &assessed);
             return Ok(DrafterCandidate {
                 category: DrafterCategory::Other,
                 automatic: false,
-                withheld_reason: None,
+                withheld_reason,
                 reference: DrafterReference::Local {
                     path: local.to_path_buf(),
                 },
@@ -5764,6 +5760,7 @@ impl ManagedModelCandidates {
             .await
             .ok_or_else(|| InventoryError::Internal("drafter assessment failed".to_owned()))?;
         let verdict = verdict_of(&assessed);
+        let withheld_reason = drafter_fit_withheld(&verdict, None, &assessed);
         let reference = DrafterReference::HuggingFace {
             repository: hugging_face_id(&snapshot.repository),
             commit: snapshot.commit.clone(),
@@ -5774,7 +5771,7 @@ impl ManagedModelCandidates {
         Ok(DrafterCandidate {
             category: DrafterCategory::Other,
             automatic: false,
-            withheld_reason: None,
+            withheld_reason,
             reference,
             name: format!("{}/{}", snapshot.repository, path_string(&path)),
             label: other_drafter_label(lineage),
@@ -6653,21 +6650,37 @@ fn rung_drafter_admitted(
     }
 }
 
-/// Whether an automatic-eligible candidate should be selected automatically, or why it was
-/// withheld on this machine.
+/// Single-owner drafter fit verdict shared across automatic candidates,
+/// fingerprint-matched catalog drafters, explicit `other_drafter` candidates
+/// (`DrafterReference::Local` and `HuggingFace`), and Explore drafter fit
+/// checks: returns `Some(DrafterWithheldReason::DoesNotFit)` whenever `verdict`
+/// is bound and either `drafted` (or `plain`, when provided) does not fit.
+fn drafter_fit_withheld(
+    verdict: &DrafterVerdict,
+    plain: Option<&ModelAssessment>,
+    drafted: &ModelAssessment,
+) -> Option<DrafterWithheldReason> {
+    if !is_bound(verdict) {
+        return None;
+    }
+    if !fits(drafted) || plain.is_some_and(|plain| !fits(plain)) {
+        Some(DrafterWithheldReason::DoesNotFit)
+    } else {
+        None
+    }
+}
+
+/// Whether a candidate should be selected automatically, and its single-owner
+/// fit verdict (`DoesNotFit` when bound and unable to fit on this machine).
 fn automatic_admission(
     eligible: bool,
     verdict: &DrafterVerdict,
     plain: &ModelAssessment,
     drafted: &ModelAssessment,
 ) -> (bool, Option<DrafterWithheldReason>) {
-    if !eligible || !is_bound(verdict) {
-        return (false, None);
-    }
-    match drafter_admission(plain, drafted) {
-        Ok(()) => (true, None),
-        Err(reason) => (false, Some(reason)),
-    }
+    let withheld_reason = drafter_fit_withheld(verdict, Some(plain), drafted);
+    let automatic = eligible && is_bound(verdict) && withheld_reason.is_none();
+    (automatic, withheld_reason)
 }
 
 /// Candidates in automatic-choice order: by category (`DrafterCategory`'s order), then by method
@@ -9126,10 +9139,15 @@ mod tests {
         );
 
         // Ineligible (user-entered Other or untested Fingerprint) and rejected candidates are
-        // never marked automatic and never marked withheld.
+        // never marked automatic; when an ineligible bound candidate does not fit, it still
+        // reports DoesNotFit so the UI never presents an un-fittable drafter as fitting.
         assert_eq!(
             automatic_admission(false, &bound, &plain_pending, &drafted_pending),
             (false, None)
+        );
+        assert_eq!(
+            automatic_admission(false, &bound, &plain_pending, &no_fit_drafted),
+            (false, Some(DrafterWithheldReason::DoesNotFit))
         );
         let rejected = DrafterVerdict::Rejected {
             reasons: Vec::new(),
@@ -9137,6 +9155,10 @@ mod tests {
         };
         assert_eq!(
             automatic_admission(true, &rejected, &plain_pending, &drafted_pending),
+            (false, None)
+        );
+        assert_eq!(
+            automatic_admission(true, &rejected, &plain_pending, &no_fit_drafted),
             (false, None)
         );
     }

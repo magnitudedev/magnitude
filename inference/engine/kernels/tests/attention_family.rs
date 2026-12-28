@@ -4774,6 +4774,7 @@ fn native_grouped_rows(
     // Each backend's declared statics: the CPU's WS alone, Metal's with
     // its row-bound extent WB.
     let shape = [("G", groups), ("K", inputs), ("N", outputs)];
+    let statics = statics.with_static("RHT", 0);
     let statics = match device.backend() {
         BackendName::Cpu => statics,
         BackendName::Metal => shape
@@ -4797,12 +4798,14 @@ fn native_grouped_rows(
         &specialization,
     )
     .unwrap();
+    let no_rht = Tensor::from_host(&charges, Element::i32(), &[0, 0], &[]).unwrap();
     let out = kernel
         .call(&charges, project_rows::Args {
             source: &bf16_tensor(device, &[rows, groups * inputs], source),
             weight: &bf16_tensor(device, &[groups * outputs, inputs], weight),
             weight_scale: &f32_tensor(device, &[0], &[]),
             weight_bound: &f32_tensor(device, &[0], &[]),
+            rht: &no_rht,
         })
         .unwrap()
         .value;

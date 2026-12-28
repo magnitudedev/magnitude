@@ -1,5 +1,13 @@
 # @magnitudedev/cli
 
+## 0.3.57
+
+### Patch Changes
+
+- [`69df72b`](https://github.com/magnitudedev/magnitude/commit/69df72bb8cf7ca2e156674b4f3640b3a98f0c182) Thanks [@anerli](https://github.com/anerli)! - Add Pure Elastic (`EQ1`–`EQ8`) native `token_embd` support with fused `RHT256` and per-row scales, strictly-nested Dual-Bank `EQ5`–`EQ8` with backward-compatible legacy `EQ6`/`EQ8` GGUF reading, and fix Metal threadgroup-memory sizing for high-plane Elastic projections on wide models.
+
+- [`4910005`](https://github.com/magnitudedev/magnitude/commit/491000530c6b3ab61f75055dbcffaa454d847c1c) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Accelerate Pure Elastic (`EQ1`–`EQ8`) decode across CUDA, Metal, Vulkan, and CPU via fused static `RHT256`/`WHT256`, CUDA/Metal Trellis `M=1` kernel optimizations, and fix tight-VRAM Windows WDDM static-assessment vs live-load budget mismatches and local drafter fit verdicts.
+
 ## 0.3.56
 
 ### Patch Changes
