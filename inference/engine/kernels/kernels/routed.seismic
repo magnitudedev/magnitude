@@ -142,9 +142,9 @@ projection routed for metal:
     let SUMMED_REG_2SG = ALL_TRELLIS_REG * SUMMED_TILE_8 for summed
     let SUMMED_MATRIX_THREADS = 128 - 64 * SUMMED_REG_2SG for summed
     let SUMMED_MATRIX_SHARED = (1 - ALL_TRELLIS_REG * (SUMMED_TILE_16 + SUMMED_TILE_8)) * 15488 + ALL_TRELLIS_REG * (SUMMED_TILE_16 + SUMMED_TILE_8) * (4352 + TRELLIS_HIGH_PLANES * 4096) for summed
-    let CHOICE_SHARED = max(min(ceil_div(WIDTH, 32) * (1 + SHARED * (min(M, 2) - 1 + 2 * min(M / 3, 1) + 4 * min(M / 5, 1))), 448 - TRELLIS_HIGH_PLANES * 64) * 64, TRELLIS_ROUTED * SIMDGROUPS * 256) + TRELLIS_HIGH_PLANES * 4096 for choice
-    let GATHERED_ONE_SHARED = max(min(ceil_div(WIDTH, 32), 448 - TRELLIS_HIGH_PLANES * 64) * 64, TRELLIS_ROUTED * SIMDGROUPS * 256) + TRELLIS_HIGH_PLANES * 4096 for choice
-    let GATHERED_SHARED = max(min(ceil_div(WIDTH, 32) * (min(M, 2) + 2 * min(M / 3, 1) + 4 * min(M / 5, 1)), 256) * 64, TRELLIS_ROUTED * SIMDGROUPS * 256) + TRELLIS_HIGH_PLANES * 4096 for choice
+    let CHOICE_SHARED = max(min(ceil_div(WIDTH, 32) * (1 + SHARED * (min(M, 2) - 1 + 2 * min(M / 3, 1) + 4 * min(M / 5, 1))), 448 - TRELLIS_ROUTED * 64) * 64, TRELLIS_ROUTED * SIMDGROUPS * 256) + TRELLIS_ROUTED * 4096 for choice
+    let GATHERED_ONE_SHARED = max(min(ceil_div(WIDTH, 32), 448 - TRELLIS_ROUTED * 64) * 64, TRELLIS_ROUTED * SIMDGROUPS * 256) + TRELLIS_ROUTED * 4096 for choice
+    let GATHERED_SHARED = max(min(ceil_div(WIDTH, 32) * (min(M, 2) + 2 * min(M / 3, 1) + 4 * min(M / 5, 1)), 256) * 64, TRELLIS_ROUTED * SIMDGROUPS * 256) + TRELLIS_ROUTED * 4096 for choice
     let SUMMED_GROUPS = ceil_div(most(W, N), ROWS * 32 / LANES) for summed
     let GATHERED_SUMMED_GROUPS = ceil_div(most(W, N), 4 * ROWS * 32 / LANES) for summed
     let SUMMED_PACKETS = ceil_div(most(W, WIDTH), 32) for summed
