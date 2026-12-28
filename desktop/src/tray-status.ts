@@ -21,11 +21,23 @@ interface MacTrayBindings {
   readonly updateTrayStatus: (model: string, phase: string, fraction: number | null, text: string | null) => void
 }
 
+const isMacTrayBindings = (value: unknown): value is MacTrayBindings => {
+  if (typeof value !== "object" || value === null) return false
+  const bindings = value as Record<string, unknown>
+  return typeof bindings.setMainWindowOpen === "function"
+    && typeof bindings.configureTrayStatus === "function"
+    && typeof bindings.expectTrayStatus === "function"
+    && typeof bindings.updateTrayStatus === "function"
+}
+
 /** Without the native addon the tray still has its ordinary Electron menu. */
 export const loadMacTray = (addonPath: string): Effect.Effect<Option.Option<MacTray>> =>
   process.platform !== "darwin" ? Effect.succeed(Option.none()) : Effect.try({
     try: () => {
-      const bindings = createRequire(import.meta.url)(addonPath) as MacTrayBindings
+      const bindings: unknown = createRequire(import.meta.url)(addonPath)
+      if (!isMacTrayBindings(bindings)) {
+        throw new Error("Native macOS tray addon is missing required bindings.")
+      }
       bindings.configureTrayStatus(MODEL_TRAY_PHASES)
       return Option.some<MacTray>({
         setMainWindowOpen: bindings.setMainWindowOpen,

@@ -103,6 +103,16 @@ let requestQuit: () => void = () => { earlyQuitRequested = true }
 app.on("before-quit", event => { if (!exiting) { event.preventDefault(); requestQuit() } })
 // OS-requested termination must retire the owned service before Electron exits.
 if (process.platform !== "win32") process.on("SIGTERM", () => requestQuit())
+// Accessory (LSUIElement) apps can open standalone native dialogs behind Finder with no Dock/Cmd+Tab entry.
+const focusMacStandaloneDialog = (promote: () => void = () => app.setActivationPolicy("regular")) => {
+  if (process.platform !== "darwin") return
+  promote()
+  app.focus({ steal: true })
+}
+const showFatalErrorBox = (title: string, content: string) => {
+  focusMacStandaloneDialog()
+  dialog.showErrorBox(title, content)
+}
 app.on("window-all-closed", () => {})
 const program = Effect.scoped(Effect.gen(function* () {
   const native = yield* NativeHost
@@ -359,10 +369,33 @@ const program = Effect.scoped(Effect.gen(function* () {
       return next
     }))
   const windowShown = () => window !== undefined && !window.isDestroyed() && window.isVisible()
+  let wantsWindow = !background
+  const setMacDockVisible = (visible: boolean) => {
+    if (process.platform !== "darwin") return
+    if (Option.isSome(macTray)) macTray.value.setMainWindowOpen(visible)
+    else app.setActivationPolicy(visible ? "regular" : "accessory")
+  }
+  const setMainWindowOpen = (open: boolean) => {
+    wantsWindow = open
+    setMacDockVisible(open)
+  }
+  let standaloneDialogs = 0
+  const withStandaloneDialog = <A, E>(showDialog: Effect.Effect<A, E>): Effect.Effect<A, E> =>
+    Effect.acquireUseRelease(
+      Effect.sync(() => {
+        standaloneDialogs += 1
+        focusMacStandaloneDialog(() => setMacDockVisible(true))
+      }),
+      () => showDialog,
+      () => Effect.sync(() => {
+        standaloneDialogs -= 1
+        if (standaloneDialogs === 0 && !wantsWindow) setMainWindowOpen(false)
+      }),
+    )
   /** Errors raised while the window is shown appear in the app; native dialogs only when there is no window. */
   const showNotice = (notice: HostNotice) => windowShown()
     ? hostActions.publish({ _tag: "ShowNotice", notice })
-    : Effect.sync(() => dialog.showErrorBox(notice.title, notice.description))
+    : withStandaloneDialog(Effect.sync(() => dialog.showErrorBox(notice.title, notice.description)))
   const pendingQuitDecision = yield* Ref.make(Option.none<Deferred.Deferred<QuitFailureDecision>>())
   const decideQuitFailure: Effect.Effect<QuitFailureDecision, unknown> = Effect.suspend(() => windowShown()
     ? Effect.gen(function* () {
@@ -371,14 +404,7 @@ const program = Effect.scoped(Effect.gen(function* () {
       yield* hostActions.publish({ _tag: "QuitFailed" })
       return yield* Deferred.await(decision)
     })
-    : nativeQuitFailureDecision(options => dialog.showMessageBox(options)))
-  let wantsWindow = !background
-  const setMainWindowOpen = (open: boolean) => {
-    wantsWindow = open
-    if (process.platform !== "darwin") return
-    if (Option.isSome(macTray)) macTray.value.setMainWindowOpen(open)
-    else app.setActivationPolicy(open ? "regular" : "accessory")
-  }
+    : withStandaloneDialog(nativeQuitFailureDecision(options => dialog.showMessageBox(options))))
   let createWindow!: () => BrowserWindow
   const loadRenderer = (target: BrowserWindow | undefined = window) => {
     if (!target || target.isDestroyed()) return Effect.void
@@ -809,7 +835,7 @@ Effect.runPromiseExit(program.pipe(
       void Effect.runPromiseExit(install).then(result => {
         if (Exit.isFailure(result)) {
           console.error(Cause.pretty(result.cause))
-          if (reopenAfterUpdate) dialog.showErrorBox("Magnitude could not install the update", "The update remains pending. Open Magnitude and try again.")
+          if (reopenAfterUpdate) showFatalErrorBox("Magnitude could not install the update", "The update remains pending. Open Magnitude and try again.")
         }
         app.quit()
       })
@@ -823,7 +849,7 @@ Effect.runPromiseExit(program.pipe(
     if (!canPresentErrors) { exiting = true; app.exit(1); return }
     const detail = startupFailureDetail(cause, process.platform === "darwin" && app.isPackaged && runsFromDiskImage(app.getPath("exe")))
     void app.whenReady().then(() => {
-      if (!launchedInBackground() && !systemShutdownRequested) dialog.showErrorBox("Magnitude couldn’t continue", detail)
+      if (!launchedInBackground() && !systemShutdownRequested) showFatalErrorBox("Magnitude couldn’t continue", detail)
       exiting = true
       app.exit(1)
     })
