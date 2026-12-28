@@ -923,10 +923,16 @@ impl Quantization {
         let bits = |encoding: Encoding| {
             encoding.block_bytes() as f64 * 8.0 / encoding.block_elements() as f64
         };
-        let weights: f64 = body()
-            .map(|(encoding, bytes)| bytes as f64 * 8.0 / bits(encoding))
-            .sum();
-        let distance = |encoding| (total as f64 * 8.0 / weights - bits(encoding)).abs();
+        let (known_bytes, weights) = body().fold(
+            (0_u64, 0.0_f64),
+            |(sum_bytes, sum_weights), (encoding, bytes)| {
+                (
+                    sum_bytes.saturating_add(bytes),
+                    sum_weights + bytes as f64 * 8.0 / bits(encoding),
+                )
+            },
+        );
+        let distance = |encoding| (known_bytes as f64 * 8.0 / weights - bits(encoding)).abs();
         let averages_declared = declared_bytes > 0
             && Encoding::from_id(declared_type)
                 .is_some_and(|declared| distance(declared) < distance(main));
@@ -1859,6 +1865,25 @@ mod tests {
         assert_eq!(
             quantization_of(7, false, &declared_q8),
             (Some("IQ4_NL".to_owned()), Some("4-bit".to_owned()))
+        );
+    }
+
+    #[test]
+    fn unknown_type_bytes_do_not_skew_mixed_quant_average() {
+        let declared = FileType::from_raw(26).expect("IQ3_S is a known file type");
+        let bytes_by_type = std::collections::BTreeMap::from([
+            (20, 28 * 144),
+            (18, 15 * 98),
+            (21, 10 * 110),
+            (16, 15 * 66),
+            (22, 7 * 82),
+            // Unknown ggml type id with enough bytes that using `total` instead of `known_bytes`
+            // would pull the average bpw closer to IQ4_NL than to IQ3_S.
+            (99_999, 10_000),
+        ]);
+        assert_eq!(
+            Quantization::from_body(Some(declared), &[99_999], &bytes_by_type),
+            Some(Quantization::Declared(declared))
         );
     }
 
