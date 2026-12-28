@@ -1,9 +1,12 @@
 //! The worker's thread-confined execution owner over the family-neutral
 //! scheduler. Only the closed scheduler command vocabulary reaches it.
 
+mod compact;
+
 use crate::error::UnloadCause;
 use crate::execution::{LoadPricing, load_measures};
 use crate::census::AllocationCensus;
+use magnitude_executor::mesh::compact::LogitRequest;
 use magnitude_executor::{
     ConditioningOverlay, ExpertCover, FeatureReader, FeatureRef, FeatureRows, FeatureSpan,
     Operation, ProgramFamily, RequestId, ResourceDomainId, ResourceKind, Sampling, SelectSpec,
@@ -1022,6 +1025,31 @@ fn top_p_target(top_p: f32, total: u64) -> u64 {
     (quotient + u128::from(remainder)) as u64
 }
 
+/// History is applied before temperature in both the compact and dense paths.
+#[inline]
+fn penalized(value: f32, count: usize, shape: &magnitude_executor::Shaping) -> f32 {
+    let repeated = if value < 0.0 {
+        value * shape.repetition_penalty
+    } else {
+        value / shape.repetition_penalty
+    };
+    repeated - shape.presence_penalty - shape.frequency_penalty * count as f32
+}
+
+fn selection_draw(spec: &SelectSpec) -> [u32; 6] {
+    [
+        match spec.sampling {
+            Sampling::Greedy => 0u32,
+            Sampling::Categorical => 1u32,
+        },
+        spec.seed as u32,
+        (spec.seed >> 32) as u32,
+        spec.position as u32,
+        ((spec.position as u64) >> 32) as u32,
+        spec.domain,
+    ]
+}
+
 /// Philox4x32-10 Gumbel perturbation matching `sample_rows` bit for bit.
 #[inline]
 fn gumbel_score(value: f32, token: u32, draw: &[u32; 6]) -> f32 {
@@ -1085,12 +1113,7 @@ pub(crate) fn select_token_from_spec_owned(
                 let token = recent[i];
                 let count = recent[i..].iter().take_while(|&&other| other == token).count();
                 let v = &mut values[token];
-                *v = if *v < 0.0 {
-                    *v * shaping.repetition_penalty
-                } else {
-                    *v / shaping.repetition_penalty
-                };
-                *v = *v - shaping.presence_penalty - shaping.frequency_penalty * count as f32;
+                *v = penalized(*v, count, &shaping);
                 i += count;
             }
         }
@@ -1136,17 +1159,7 @@ pub(crate) fn select_token_from_spec_owned(
         return Err("selection has no competing finite token".into());
     }
 
-    let draw = [
-        match spec.sampling {
-            Sampling::Greedy => 0u32,
-            Sampling::Categorical => 1u32,
-        },
-        spec.seed as u32,
-        (spec.seed >> 32) as u32,
-        spec.position as u32,
-        ((spec.position as u64) >> 32) as u32,
-        spec.domain,
-    ];
+    let draw = selection_draw(spec);
     let noisy = matches!(spec.sampling, Sampling::Categorical);
 
     // 3. Apply top-k, min-p, and fixed-point top-p cuts matching `shape_rows`,
@@ -1378,7 +1391,7 @@ pub(crate) trait ShardedExecutorOps {
         committed: usize,
         acceptable: usize,
         out_rows: usize,
-        collect_full_logits: bool,
+        readout: LogitRequest<'_>,
         capture_features: bool,
         launch_work: magnitude_executor::LaunchWork,
     ) -> Result<
@@ -1403,7 +1416,7 @@ pub(crate) trait ShardedExecutorOps {
         tokens: &[i32],
         coords: Option<&[[i32; 3]]>,
         conditioning: Option<&[ConditioningOverlay<'_>]>,
-        collect_full_logits: bool,
+        readout: LogitRequest<'_>,
         launch_work: magnitude_executor::LaunchWork,
     ) -> Result<
         (MeshSequenceState, magnitude_executor::MeshStepOutput),
@@ -1535,7 +1548,7 @@ impl ShardedExecutorOps for ShardedMeshExecutor {
         committed: usize,
         acceptable: usize,
         out_rows: usize,
-        collect_full_logits: bool,
+        readout: LogitRequest<'_>,
         capture_features: bool,
         launch_work: magnitude_executor::LaunchWork,
     ) -> Result<
@@ -1554,11 +1567,7 @@ impl ShardedExecutorOps for ShardedMeshExecutor {
             committed,
             acceptable,
             out_rows,
-            if collect_full_logits {
-                magnitude_executor::mesh::sharded::LogitRequest::Scores
-            } else {
-                magnitude_executor::mesh::sharded::LogitRequest::Argmax
-            },
+            readout,
             capture_features,
             launch_work,
         )
@@ -1585,7 +1594,7 @@ impl ShardedExecutorOps for ShardedMeshExecutor {
         tokens: &[i32],
         coords: Option<&[[i32; 3]]>,
         conditioning: Option<&[ConditioningOverlay<'_>]>,
-        collect_full_logits: bool,
+        readout: LogitRequest<'_>,
         launch_work: magnitude_executor::LaunchWork,
     ) -> Result<
         (MeshSequenceState, magnitude_executor::MeshStepOutput),
@@ -1597,7 +1606,7 @@ impl ShardedExecutorOps for ShardedMeshExecutor {
             tokens,
             coords,
             conditioning,
-            collect_full_logits,
+            readout,
             launch_work,
         )
     }
@@ -1950,6 +1959,7 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
         launch_work: magnitude_executor::LaunchWork,
         req_held_ids: &BTreeSet<u64>,
     ) -> Result<(MeshSequenceState, Generation, MethodEffects), (Generation, String)> {
+        let mut attempt = compact::Attempt::new(selects);
         let verify_res = {
             let mut cur_seq = seq;
             let mut pressure_reclaims = 0usize;
@@ -1962,7 +1972,7 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
                     committed_rows,
                     acceptable_rows,
                     out_rows,
-                    needs_logits,
+                    attempt.request(needs_logits),
                     capture_features,
                     launch_work,
                 ) {
@@ -2000,6 +2010,9 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
                 .iter()
                 .enumerate()
                 .map(|(i, spec)| {
+                    if let Some(token) = attempt.selected(i) {
+                        return Ok(token);
+                    }
                     let row_idx = if out_rows == 1 { 0 } else { i };
                     if let Some(logits_rows) = verify_out.full_logits.as_deref() {
                         select_token_from_spec(&logits_rows[row_idx], spec)
@@ -2078,6 +2091,7 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
         launch_work: magnitude_executor::LaunchWork,
         req_held_ids: &BTreeSet<u64>,
     ) -> Result<(MeshSequenceState, Generation, MethodEffects), (Generation, String)> {
+        let mut attempt = compact::Attempt::new(select_spec.map_or(&[][..], std::slice::from_ref));
         let step_res = {
             let mut cur_seq = seq;
             let mut pressure_reclaims = 0usize;
@@ -2087,7 +2101,7 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
                     tokens_i32,
                     Some(row_coords),
                     conditioning,
-                    needs_logits,
+                    attempt.request(needs_logits),
                     launch_work,
                 ) {
                     Ok(ok) => break Ok(ok),
@@ -2120,9 +2134,9 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
         };
 
         let samples = if needs_selection {
-            let chosen = if let (Some(logits), Some(spec)) =
-                (step_out.full_logits, select_spec)
-            {
+            let chosen = if let Some(token) = attempt.selected(0) {
+                token
+            } else if let (Some(logits), Some(spec)) = (step_out.full_logits, select_spec) {
                 match select_token_from_spec_owned(logits, spec) {
                     Ok(tok) => tok,
                     Err(err) => return Err((started.abandon(), err)),
@@ -5360,7 +5374,7 @@ mod tests {
                 committed: usize,
                 acceptable: usize,
                 out_rows: usize,
-                collect_full_logits: bool,
+                readout: LogitRequest<'_>,
                 capture_features: bool,
                 launch_work: magnitude_executor::LaunchWork,
             ) -> Result<
@@ -5385,7 +5399,7 @@ mod tests {
                     committed,
                     acceptable,
                     out_rows,
-                    collect_full_logits,
+                    readout,
                     capture_features,
                     launch_work,
                 )
@@ -5409,7 +5423,7 @@ mod tests {
                 tokens: &[i32],
                 coords: Option<&[[i32; 3]]>,
                 conditioning: Option<&[ConditioningOverlay<'_>]>,
-                collect_full_logits: bool,
+                readout: LogitRequest<'_>,
                 launch_work: magnitude_executor::LaunchWork,
             ) -> Result<
                 (MeshSequenceState, magnitude_executor::MeshStepOutput),
@@ -5427,7 +5441,7 @@ mod tests {
                     tokens,
                     coords,
                     conditioning,
-                    collect_full_logits,
+                    readout,
                     launch_work,
                 )
             }
@@ -6024,7 +6038,7 @@ mod tests {
                 committed: usize,
                 acceptable: usize,
                 out_rows: usize,
-                collect_full_logits: bool,
+                readout: LogitRequest<'_>,
                 capture_features: bool,
                 launch_work: magnitude_executor::LaunchWork,
             ) -> Result<
@@ -6045,7 +6059,7 @@ mod tests {
                     committed,
                     acceptable,
                     out_rows,
-                    collect_full_logits,
+                    readout,
                     capture_features,
                     launch_work,
                 )
@@ -6069,7 +6083,7 @@ mod tests {
                 tokens: &[i32],
                 coords: Option<&[[i32; 3]]>,
                 conditioning: Option<&[ConditioningOverlay<'_>]>,
-                collect_full_logits: bool,
+                readout: LogitRequest<'_>,
                 launch_work: magnitude_executor::LaunchWork,
             ) -> Result<
                 (MeshSequenceState, magnitude_executor::MeshStepOutput),
@@ -6080,7 +6094,7 @@ mod tests {
                     tokens,
                     coords,
                     conditioning,
-                    collect_full_logits,
+                    readout,
                     launch_work,
                 )
             }
@@ -6391,7 +6405,7 @@ mod tests {
                 committed: usize,
                 acceptable: usize,
                 out_rows: usize,
-                collect_full_logits: bool,
+                readout: LogitRequest<'_>,
                 capture_features: bool,
                 launch_work: magnitude_executor::LaunchWork,
             ) -> Result<
@@ -6409,7 +6423,7 @@ mod tests {
                     committed,
                     acceptable,
                     out_rows,
-                    collect_full_logits,
+                    readout,
                     capture_features,
                     launch_work,
                 )
@@ -6433,7 +6447,7 @@ mod tests {
                 tokens: &[i32],
                 coords: Option<&[[i32; 3]]>,
                 conditioning: Option<&[ConditioningOverlay<'_>]>,
-                collect_full_logits: bool,
+                readout: LogitRequest<'_>,
                 launch_work: magnitude_executor::LaunchWork,
             ) -> Result<
                 (MeshSequenceState, magnitude_executor::MeshStepOutput),
@@ -6451,7 +6465,7 @@ mod tests {
                     tokens,
                     coords,
                     conditioning,
-                    collect_full_logits,
+                    readout,
                     launch_work,
                 )
             }
@@ -6728,7 +6742,7 @@ mod tests {
                 committed: usize,
                 acceptable: usize,
                 out_rows: usize,
-                collect_full_logits: bool,
+                readout: LogitRequest<'_>,
                 capture_features: bool,
                 launch_work: magnitude_executor::LaunchWork,
             ) -> Result<
@@ -6753,7 +6767,7 @@ mod tests {
                     committed,
                     acceptable,
                     out_rows,
-                    collect_full_logits,
+                    readout,
                     capture_features,
                     launch_work,
                 )
@@ -6777,7 +6791,7 @@ mod tests {
                 tokens: &[i32],
                 coords: Option<&[[i32; 3]]>,
                 conditioning: Option<&[ConditioningOverlay<'_>]>,
-                collect_full_logits: bool,
+                readout: LogitRequest<'_>,
                 launch_work: magnitude_executor::LaunchWork,
             ) -> Result<
                 (MeshSequenceState, magnitude_executor::MeshStepOutput),
@@ -6788,7 +6802,7 @@ mod tests {
                     tokens,
                     coords,
                     conditioning,
-                    collect_full_logits,
+                    readout,
                     launch_work,
                 )
             }
@@ -6939,7 +6953,7 @@ mod tests {
                 committed: usize,
                 acceptable: usize,
                 out_rows: usize,
-                collect_full_logits: bool,
+                readout: LogitRequest<'_>,
                 capture_features: bool,
                 launch_work: magnitude_executor::LaunchWork,
             ) -> Result<
@@ -6950,8 +6964,16 @@ mod tests {
                 (MeshSequenceState, String),
             > {
                 self.inner.step_verify_with_conditioning(
-                    seq, tokens, coords, conditioning, committed, acceptable,
-                    out_rows, collect_full_logits, capture_features, launch_work,
+                    seq,
+                    tokens,
+                    coords,
+                    conditioning,
+                    committed,
+                    acceptable,
+                    out_rows,
+                    readout,
+                    capture_features,
+                    launch_work,
                 )
             }
             fn commit_verify(
@@ -6973,11 +6995,16 @@ mod tests {
                 tokens: &[i32],
                 coords: Option<&[[i32; 3]]>,
                 conditioning: Option<&[ConditioningOverlay<'_>]>,
-                collect_full_logits: bool,
+                readout: LogitRequest<'_>,
                 launch_work: magnitude_executor::LaunchWork,
             ) -> Result<(MeshSequenceState, magnitude_executor::MeshStepOutput), (MeshSequenceState, String)> {
                 self.inner.step_tokens_with_work_recoverable(
-                    seq, tokens, coords, conditioning, collect_full_logits, launch_work,
+                    seq,
+                    tokens,
+                    coords,
+                    conditioning,
+                    readout,
+                    launch_work,
                 )
             }
         }
@@ -7407,7 +7434,7 @@ mod tests {
                 committed: usize,
                 acceptable: usize,
                 out_rows: usize,
-                collect_full_logits: bool,
+                readout: LogitRequest<'_>,
                 capture_features: bool,
                 launch_work: magnitude_executor::LaunchWork,
             ) -> Result<
@@ -7418,8 +7445,16 @@ mod tests {
                 (MeshSequenceState, String),
             > {
                 self.inner.step_verify_with_conditioning(
-                    seq, tokens, coords, conditioning, committed, acceptable,
-                    out_rows, collect_full_logits, capture_features, launch_work,
+                    seq,
+                    tokens,
+                    coords,
+                    conditioning,
+                    committed,
+                    acceptable,
+                    out_rows,
+                    readout,
+                    capture_features,
+                    launch_work,
                 )
             }
             fn commit_verify(
@@ -7441,12 +7476,17 @@ mod tests {
                 tokens: &[i32],
                 coords: Option<&[[i32; 3]]>,
                 conditioning: Option<&[ConditioningOverlay<'_>]>,
-                collect_full_logits: bool,
+                readout: LogitRequest<'_>,
                 launch_work: magnitude_executor::LaunchWork,
             ) -> Result<(MeshSequenceState, magnitude_executor::MeshStepOutput), (MeshSequenceState, String)> {
                 self.recorded_token_lens.push(tokens.len());
                 self.inner.step_tokens_with_work_recoverable(
-                    seq, tokens, coords, conditioning, collect_full_logits, launch_work,
+                    seq,
+                    tokens,
+                    coords,
+                    conditioning,
+                    readout,
+                    launch_work,
                 )
             }
         }

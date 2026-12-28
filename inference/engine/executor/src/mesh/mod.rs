@@ -4,6 +4,7 @@
 //! - [`MeshShardPlan`] / [`RankShardPlan`] derived from `PlacementPlan`
 //! - Vocab-sharded readout and exact online-softmax / top-k reduction
 
+pub mod compact;
 pub mod group;
 pub mod plan;
 pub mod readout;

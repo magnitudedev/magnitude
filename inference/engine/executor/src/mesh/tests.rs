@@ -3131,8 +3131,16 @@ fn cpu_p2_speculative_verify_and_partial_rollback_matches_p1_reference() {
     // top-64 and softmax statistics. Reuse this exact prefix after abort.
     let (retry, scores) = mesh
         .step_verify_with_conditioning(
-            seq, &verify_i32, None, None, 1, 3, 4,
-            sharded::LogitRequest::Scores, true, crate::operation::LaunchWork::Generation,
+            seq,
+            &verify_i32,
+            None,
+            None,
+            1,
+            3,
+            4,
+            compact::LogitRequest::Scores,
+            true,
+            crate::operation::LaunchWork::Generation,
         )
         .map_err(|(_, e)| e)
         .expect("P=2 score-only verify");
