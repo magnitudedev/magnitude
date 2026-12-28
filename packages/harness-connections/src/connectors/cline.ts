@@ -1,6 +1,7 @@
 import { Effect, Option } from "effect"
 import { homedir } from "node:os"
 import { join, win32 } from "node:path"
+import { isDeepStrictEqual } from "node:util"
 import type { HarnessConnectionSpec } from "../contract"
 import { findExecutable, isExecutableFile } from "../executable"
 import type { HarnessConnectionPaths } from "../paths"
@@ -193,11 +194,18 @@ export const clineModelRegistryEntry = (models: HarnessConnectionSpec["models"])
 })
 
 /**
- * Whether an `openai-compatible` entry was written by Magnitude. The placeholder key is checked
- * because Magnitude's address can change, and other services also serve `/inference/v1`.
+ * Whether an `openai-compatible` entry was written by Magnitude. When Magnitude's address changes,
+ * both the placeholder key and Magnitude's path must match so editing only `baseUrl` counts as the
+ * user's own endpoint, and another service serving `/inference/v1` is not mistaken for Magnitude.
  */
-const isMagnitudeProvider = (entry: unknown, baseUrl: string): boolean =>
-  valueAt(entry, ["settings", "apiKey"]) === LOCAL_TOKEN || valueAt(entry, ["settings", "baseUrl"]) === baseUrl
+const isMagnitudeProvider = (entry: unknown, baseUrl: string): boolean => {
+  const currentBaseUrl = valueAt(entry, ["settings", "baseUrl"])
+  return currentBaseUrl === baseUrl || (
+    valueAt(entry, ["settings", "apiKey"]) === LOCAL_TOKEN
+    && typeof currentBaseUrl === "string"
+    && currentBaseUrl.replace(/\/+$/, "").endsWith(new URL(baseUrl).pathname)
+  )
+}
 
 const isUserProvider = (entry: unknown, baseUrl: string): boolean =>
   entry !== undefined && !isMagnitudeProvider(entry, baseUrl)
@@ -209,10 +217,10 @@ export const makeClineConnector = (paths: HarnessConnectionPaths, baseUrl = OPEN
   fallbackInstallation: (searchPath) => findClineDesktopInstallation({ searchPath }),
   skillInstallationTarget: "cline-user",
   configurationFiles: [paths.clineProviders, paths.clineModels],
-  selectedModel: readOr(paths.clineProviders, "{}\n").pipe(Effect.map((source) =>
-    magnitudeSelection(valueAt(jsonObject(source), ["providers", "openai-compatible", "settings", "model"]), ""))),
-  takenOver: readOr(paths.clineProviders, "{}\n").pipe(Effect.map((source) =>
-    isUserProvider(valueAt(jsonObject(source), ["providers", "openai-compatible"]), baseUrl))),
+  selectedModel: readOr(paths.clineProviders, "{}\n").pipe(Effect.flatMap((source) =>
+    Effect.try(() => magnitudeSelection(valueAt(jsonObject(source), ["providers", "openai-compatible", "settings", "model"]), "")))),
+  takenOver: readOr(paths.clineProviders, "{}\n").pipe(Effect.flatMap((source) =>
+    Effect.try(() => isUserProvider(valueAt(jsonObject(source), ["providers", "openai-compatible"]), baseUrl)))),
   connect: (spec) => Effect.gen(function* () {
     const source = yield* readOr(paths.clineProviders, "{}\n")
     const value = jsonObject(source)
@@ -241,6 +249,10 @@ export const makeClineConnector = (paths: HarnessConnectionPaths, baseUrl = OPEN
     yield* writeIfChanged(paths.clineProviders, source, updateJsonc(source, changes))
     const modelsSource = yield* readOr(paths.clineModels, "{}\n")
     const existingModels = valueAt(jsonObject(modelsSource), ["providers", "openai-compatible"])
+    const userModels = spec.previousModels !== undefined
+      && isDeepStrictEqual(existingModels, clineModelRegistryEntry(spec.previousModels))
+      ? undefined
+      : existingModels
     yield* writeIfChanged(paths.clineModels, modelsSource, updateJsonc(modelsSource, [
       [["version"], 1],
       [["providers", "openai-compatible"], clineModelRegistryEntry(spec.models)],
@@ -252,7 +264,7 @@ export const makeClineConnector = (paths: HarnessConnectionPaths, baseUrl = OPEN
       model,
       ...(Option.isNone(model) && typeof previousProvider === "string" ? { provider: previousProvider } : {}),
       ...(replaced
-        ? { cline: { provider: existing, ...(existingModels === undefined ? {} : { models: existingModels }) } }
+        ? { cline: { provider: existing, ...(userModels === undefined ? {} : { models: userModels }) } }
         : {}),
     })
   }),

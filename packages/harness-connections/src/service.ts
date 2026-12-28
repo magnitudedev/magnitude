@@ -150,7 +150,14 @@ const mergeRestore = (
   onSome: ([first, { baseUrl, cline }]) => Option.some({
     ...first,
     ...(baseUrl === undefined ? {} : { baseUrl }),
-    ...(cline === undefined ? {} : { cline }),
+    ...(cline === undefined ? {} : {
+      cline: {
+        ...cline,
+        ...(cline.models === undefined && first.cline?.models !== undefined
+          ? { models: first.cline.models }
+          : {}),
+      },
+    }),
   }),
 })
 

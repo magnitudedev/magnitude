@@ -113,7 +113,7 @@ const declaredContextWindow = (models: ReadonlyArray<HarnessModel>, selected: Op
 /** The user's own endpoint, if the settings name one. The same path at another origin is Magnitude at an earlier address. */
 const userBaseUrl = (settings: unknown, baseUrl: string): string | undefined => {
   const current = valueAt(settings, ["env", "ANTHROPIC_BASE_URL"])
-  return typeof current === "string" && !current.endsWith(new URL(baseUrl).pathname) ? current : undefined
+  return typeof current === "string" && !current.replace(/\/+$/, "").endsWith(new URL(baseUrl).pathname) ? current : undefined
 }
 
 export const makeClaudeCodeConnector = (paths: HarnessConnectionPaths, baseUrl = ANTHROPIC_BASE_URL) => defineConnector({
@@ -122,10 +122,10 @@ export const makeClaudeCodeConnector = (paths: HarnessConnectionPaths, baseUrl =
   executable: "claude",
   skillInstallationTarget: "claude-user",
   configurationFiles: [paths.claude],
-  selectedModel: readOr(paths.claude, "{}\n").pipe(Effect.map((source) =>
-    magnitudeSelection(valueAt(jsonObject(source), ["model"]), LOCAL_ANTHROPIC_MODEL_PREFIX))),
-  takenOver: readOr(paths.claude, "{}\n").pipe(Effect.map((source) =>
-    userBaseUrl(jsonObject(source), baseUrl) !== undefined)),
+  selectedModel: readOr(paths.claude, "{}\n").pipe(Effect.flatMap((source) =>
+    Effect.try(() => magnitudeSelection(valueAt(jsonObject(source), ["model"]), LOCAL_ANTHROPIC_MODEL_PREFIX)))),
+  takenOver: readOr(paths.claude, "{}\n").pipe(Effect.flatMap((source) =>
+    Effect.try(() => userBaseUrl(jsonObject(source), baseUrl) !== undefined))),
   connect: (spec) => Effect.gen(function* () {
     const source = yield* readOr(paths.claude, "{}\n")
     const value = jsonObject(source)
