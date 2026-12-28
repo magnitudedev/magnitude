@@ -3936,13 +3936,14 @@ impl<'a> UnitSearch<'a> {
         let device = charges.device();
         let backend = super::backend_name(&device.kind);
         let entry_name = super::entry_name(&module, entry);
-        let implementation = super::offered(device, &module, entry, &bindings)
-            .ok_or_else(|| {
-                TuneError::Declaration(format!(
-                    "`{entry_name}` has no native implementation for `{}`",
-                    backend.as_str()
-                ))
-            })?
+        let offered = super::offered_cached(device, &module, entry, &bindings).ok_or_else(|| {
+            TuneError::Declaration(format!(
+                "`{entry_name}` has no native implementation for `{}`",
+                backend.as_str()
+            ))
+        })?;
+        let implementation = (*offered)
+            .clone()
             .with_defaults_at(&statics)
             .map_err(|error| TuneError::Declaration(error.to_string()))?
             .adjusted(|implementation| {
@@ -3950,10 +3951,10 @@ impl<'a> UnitSearch<'a> {
                 widen(implementation, domains)
             })?;
         // Every configuration formed is this one entry at these bindings.
-        let logical = Arc::new(
-            module
-                .entry(entry, &bindings)
-                .map_err(|error| TuneError::Declaration(error.to_string()))?,
+        let logical = Arc::clone(
+            &super::cached_logical_entry(device, &module, entry, &bindings)
+                .map_err(|error| TuneError::Declaration(error.to_string()))?
+                .logical,
         );
         let mutable = mutable_parameters(&logical);
         let implementation_identity =
@@ -8177,13 +8178,13 @@ pub fn implementation_digest(
     let entry_name = super::entry_name(module, entry);
     // The declaration at the bindings as the device offers its defaults: a
     // stored result is qualified against them.
-    let implementation = super::offered(device, module, entry, bindings).ok_or_else(|| {
+    let implementation = super::offered_cached(device, module, entry, bindings).ok_or_else(|| {
         TuneError::Declaration(format!(
             "`{entry_name}` has no native implementation for `{}`",
             backend.as_str()
         ))
     })?;
-    let implementation = &implementation;
+    let implementation = implementation.as_ref();
     let default = implementation
         .default_specialization(statics)
         .map_err(|error| TuneError::Declaration(error.to_string()))?;
@@ -8210,8 +8211,7 @@ pub fn implementation_digest(
         }
     };
     if let Some(dialect) = dialect {
-        let logical = module
-            .entry(entry, bindings)
+        let cached = super::cached_logical_entry(device, module, entry, bindings)
             .map_err(|error| TuneError::Declaration(error.to_string()))?;
         let asset = module.native_asset(entry, backend).ok_or_else(|| {
             TuneError::Declaration(format!(
@@ -8219,8 +8219,15 @@ pub fn implementation_digest(
             ))
         })?;
         digest.update(
-            super::abi::render_source(dialect, &logical, bindings, implementation, &default, asset)
-                .as_bytes(),
+            super::abi::render_source(
+                dialect,
+                &cached.logical,
+                bindings,
+                implementation,
+                &default,
+                asset,
+            )
+            .as_bytes(),
         );
     }
     let hex = crate::telemetry::hex(&digest.finalize());

@@ -962,6 +962,26 @@ pub mod device {
         pub(crate) implementation_digests: std::sync::Mutex<
             std::collections::HashMap<crate::native::ImplementationDigestKey, String>,
         >,
+        /// Cached lowered logical entries and their compiled invocation/result/parameter
+        /// metadata (`native::cached_logical_entry`), shared across `NativePrepared::prepare`,
+        /// `launch_programs`, `implementation_digest`, and `UnitSearch::open_over`.
+        /// Cleared by [`Self::release_formation_cache`] so no lowered entry arenas
+        /// remain resident after model preparation.
+        pub(crate) logical_entries: std::sync::Mutex<
+            std::collections::HashMap<
+                crate::native::LogicalEntryKey,
+                Arc<crate::native::CachedLogicalEntry>,
+            >,
+        >,
+        /// Cached device-offered native implementations (`native::offered_cached`)
+        /// keyed by `(StableEntryId, ElementBindings)`. Cleared by
+        /// [`Self::release_formation_cache`].
+        pub(crate) offered_implementations: std::sync::Mutex<
+            std::collections::HashMap<
+                crate::native::LogicalEntryKey,
+                Option<Arc<seismic_lang::checked::OnDevice>>,
+            >,
+        >,
     }
     /// Convert a driver-reported host-tier `(available, excess)` reading (Vulkan
     /// non-device-local GTT / WDDM shared heap, or Windows WDDM CUDA
@@ -1432,6 +1452,14 @@ pub mod device {
             self.implementation_digests
                 .lock()
                 .expect("implementation-digest cache lock is never poisoned")
+                .clear();
+            self.logical_entries
+                .lock()
+                .expect("logical-entry cache lock is never poisoned")
+                .clear();
+            self.offered_implementations
+                .lock()
+                .expect("offered-implementation cache lock is never poisoned")
                 .clear();
         }
         /// Clear accumulated toolchain compile-time observations so optional

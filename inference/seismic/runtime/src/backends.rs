@@ -420,6 +420,8 @@ pub(crate) fn open(
         graph_cost,
         chosen: std::sync::Mutex::new(std::collections::HashMap::new()),
         implementation_digests: std::sync::Mutex::new(std::collections::HashMap::new()),
+        logical_entries: std::sync::Mutex::new(std::collections::HashMap::new()),
+        offered_implementations: std::sync::Mutex::new(std::collections::HashMap::new()),
     }))
 }
 
