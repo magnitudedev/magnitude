@@ -1468,7 +1468,8 @@ __device__ __forceinline__ void unpack_gemv_blocks(const WA &wa, const WB &wb, c
         }
 }
 
-template <int TPW, int KSPLIT, int NB, class Src, class Ready, class WA, class WB, class Epi, class Barrier>
+template <int TPW, int KSPLIT, int NB, class Src, int WARPS = 8, class Ready, class WA, class WB, class Epi,
+          class Barrier>
 __device__ __forceinline__ void gemv_mma_group(const Ready &ready, u32 M, u64 kblocks, u64 tile0, u64 tiles,
                                                u64 rows, const WA &wa, const WB &wb, const Epi &epi, float *reduce,
                                                const Barrier &barrier, u32 part) {
@@ -1512,13 +1513,15 @@ __device__ __forceinline__ void gemv_mma_group(const Ready &ready, u32 M, u64 kb
     typedef TrellisGemvKStage<WA, WB, TPW> TrellisKStage;
     typedef TrellisGemvKCarry<WA, WB, TPW> TrellisKCarryStage;
     // Wide paired multi-superblock Trellis (`el4p3`/`el4p4` `routed_gate_up`,
-    // `KStage > 96 B` with `KSPLIT < 8`) and unpaired 2-plane residual-free
-    // Trellis (`el4p2` / `el6 COARSE=1` `readout_project_rows`, `KStage == 32 B`)
-    // stay on `DoubleSuper` (4x fewer `LDG.128`, 4x deeper superblock burst);
-    // all other Trellis shapes (`el4p1`, `el4p3`/`el4p4` unpaired, `el6`, `el8`)
-    // use zero-shuffle `TrellisKBlockPipe`.
+    // `WARPS <= 4` where 2 CTAs/SM admit 256 regs/thr, `KStage > 96 B` with
+    // `KSPLIT < 8`) and unpaired 2-plane residual-free Trellis (`el4p2` /
+    // `el6 COARSE=1` `readout_project_rows`, `KStage == 32 B`) stay on
+    // `DoubleSuper` (4x fewer `LDG.128`, 4x deeper superblock burst); 8-warp
+    // paired GEMVs (`dense_expand`, 128 regs/thr at `R=2`) use single-buffered
+    // `TRELLIS_STAGGER` for `KStage >= 96 B` (`el4p3`/`el4p4`) so `KSPLIT=1..4`
+    // keep 2 CTAs/SM with 0 local spills and full ILP.
     static constexpr bool TRELLIS_WIDE_PAIRED_SUPER =
-        PAIR && (KSPLIT < 8) && (sizeof(TrellisKStage) > GEMV_PAIRED_KBLOCK_LIMIT);
+        PAIR && (WARPS <= 4) && (KSPLIT < 8) && (sizeof(TrellisKStage) > GEMV_PAIRED_KBLOCK_LIMIT);
     static constexpr bool TRELLIS_COARSE_DOUBLE_SUPER =
         !PAIR && !TrellisHasResidual<WA>::value && (sizeof(TrellisKStage) == 32ull);
     static constexpr bool TRELLIS_KBLOCK_PIPE =
@@ -1535,8 +1538,10 @@ __device__ __forceinline__ void gemv_mma_group(const Ready &ready, u32 M, u64 kb
     struct EmptyStage {};
     static constexpr bool DOUBLE_KBLOCK = sizeof(KStage) <= GEMV_DOUBLE_STAGE_LIMIT;
     static constexpr bool TRELLIS_STAGGER =
-        TRELLIS_KBLOCK_PIPE && (sizeof(TrellisKStage) > GEMV_PAIRED_KBLOCK_LIMIT) &&
-        ((PAIR && TPW == 1) || (!PAIR && TPW == 2));
+        TRELLIS_KBLOCK_PIPE &&
+        ((PAIR && TPW == 1 && (sizeof(TrellisKStage) > GEMV_PAIRED_KBLOCK_LIMIT ||
+                               (WARPS >= 8 && sizeof(TrellisKStage) >= GEMV_PAIRED_KBLOCK_LIMIT))) ||
+         (!PAIR && TPW == 2 && sizeof(TrellisKStage) > GEMV_PAIRED_KBLOCK_LIMIT));
     static constexpr bool DOUBLE_TRELLIS_K = !TRELLIS_STAGGER && sizeof(TrellisKStage) <= GEMV_DOUBLE_STAGE_LIMIT;
     auto load = [&](Stage &stage, u64 sb) {
 #pragma unroll
@@ -2574,8 +2579,8 @@ template <bool S8, class WA, class WB> __host__ __device__ constexpr bool gemv_u
 // `gemv_entries_group` for entry-order weights, otherwise `gemv_mma_group`
 // (`staging`: see there). Grid points are read from Src (the block's copy
 // where it staged its weights' tables: `GemvShared::points`).
-template <int TPW, int KSPLIT, int NB, bool = false, class Src = packets::points_of<>, class Ready, class WA,
-          class WB, class Epi, class Barrier>
+template <int TPW, int KSPLIT, int NB, bool = false, class Src = packets::points_of<>, int WARPS = 8, class Ready,
+          class WA, class WB, class Epi, class Barrier>
 __device__ __forceinline__ void gemv_group(const Ready &ready, u32 M, u64 kblocks, u64 tile0, u64 tiles, u64 rows,
                                            const WA &wa, const WB &wb, const Epi &epi, float *reduce,
                                            const Barrier &barrier, u32 part) {
@@ -2588,8 +2593,8 @@ __device__ __forceinline__ void gemv_group(const Ready &ready, u32 M, u64 kblock
             if (tile0 < tiles)
                 __trap();
         } else {
-            gemv_mma_group<TPW, KSPLIT, NB, Src>(ready, M, kblocks, tile0, tiles, rows, wa, wb, epi, reduce,
-                                                 barrier, part);
+            gemv_mma_group<TPW, KSPLIT, NB, Src, WARPS>(ready, M, kblocks, tile0, tiles, rows, wa, wb, epi, reduce,
+                                                        barrier, part);
         }
     } else if constexpr (GemvRecords<WA>::value && (Same<WB, NoWeight>::value || Same<WA, WB>::value))
         gemv_records_group<TPW, KSPLIT, NB>(ready, M, kblocks, tile0, tiles, rows, wa, wb, epi, reduce, barrier,
@@ -2598,8 +2603,8 @@ __device__ __forceinline__ void gemv_group(const Ready &ready, u32 M, u64 kblock
         gemv_entries_group<TPW, KSPLIT, NB, Src>(ready, M, kblocks, tile0, tiles, rows, wa, wb, epi, reduce, barrier,
                                                  part);
     else
-        gemv_mma_group<TPW, KSPLIT, NB, Src>(ready, M, kblocks, tile0, tiles, rows, wa, wb, epi, reduce,
-                                             barrier, part);
+        gemv_mma_group<TPW, KSPLIT, NB, Src, WARPS>(ready, M, kblocks, tile0, tiles, rows, wa, wb, epi, reduce,
+                                                    barrier, part);
 }
 
 // A weight read over a window of its K for a GEMV (a K split's share):
@@ -2886,11 +2891,11 @@ __device__ __forceinline__ void gemv_segment_ready(Shared &shared, const Ready &
     using R = GemvResidency<Shape, WA, WB, GRID, RESIDENCY, S8, (FORCED_RES >= 0), CTA_SMEM>;
     constexpr int BARRIER_RES = FORCED_RES >= 0 ? FORCED_RES : R::value;
     if constexpr (R::USES_BARRIER) {
-        gemv_group<Shape::TPW, Shape::KSPLIT, Shape::NB, false, typename Shared::points>(
+        gemv_group<Shape::TPW, Shape::KSPLIT, Shape::NB, false, typename Shared::points, Shape::WARPS>(
             ready, M, kblocks, group * Shape::TPW, (rows + 15) / 16, rows, wa, wb, epi,
             shared.reduce[Shape::group()], GroupBarrier<Shape::GROUPS, BARRIER_RES>{Shape::group()}, Shape::part());
     } else {
-        gemv_group<Shape::TPW, Shape::KSPLIT, Shape::NB, false, typename Shared::points>(
+        gemv_group<Shape::TPW, Shape::KSPLIT, Shape::NB, false, typename Shared::points, Shape::WARPS>(
             ready, M, kblocks, group * Shape::TPW, (rows + 15) / 16, rows, wa, wb, epi,
             shared.reduce[Shape::group()], NoBarrier<Shape::GROUPS>{}, Shape::part());
     }
@@ -6492,9 +6497,22 @@ template <class W> __host__ __device__ constexpr u64 shared_row_non_trellis_tabl
     else
         return 0ull;
 }
+template <class W> __host__ __device__ constexpr bool is_trellis_op_weight() {
+    if constexpr (Same<W, NoWeight>::value)
+        return false;
+    else
+        return packets::trellis_op_grid_of<W> != 0;
+}
+template <class W> __host__ __device__ constexpr bool is_trellis_raw_weight() {
+    if constexpr (Same<W, NoWeight>::value)
+        return false;
+    else
+        return IsTrellisWeight<W>::value && packets::trellis_op_grid_of<W> == 0;
+}
 template <class... Ws> __host__ __device__ constexpr u64 shared_row_table_reserve() {
-    constexpr u64 trellis = (IsTrellisWeight<Ws>::value || ...) ? 8192ull : 0ull;
-    return trellis + (0ull + ... + shared_row_non_trellis_table_reserve<Ws>());
+    constexpr u64 trellis_op = (is_trellis_op_weight<Ws>() || ...) ? 8192ull : 0ull;
+    constexpr u64 trellis_raw = (is_trellis_raw_weight<Ws>() || ...) ? 4096ull : 0ull;
+    return trellis_op + trellis_raw + (0ull + ... + shared_row_non_trellis_table_reserve<Ws>());
 }
 // Whether a one-row GEMV block's `shared_row` (`K * PAIR_BYTES / 2` bytes of
 // dynamic shared memory) plus static shared memory fits inside `LIMIT`.

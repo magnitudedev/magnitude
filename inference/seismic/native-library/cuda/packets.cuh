@@ -1029,9 +1029,9 @@ template <class O> struct TrellisOpBlockPoints : BlockPoints {
         return op_block_points<O, GRID>()[index];
     }
 };
-template <class O> struct OpBlockPoints : TrellisOpBlockPoints<O> {
+template <class O, bool HAS_TRELLIS_OP = false> struct OpBlockPoints : TrellisOpBlockPoints<O> {
     static constexpr bool HAS_OP_PAIR = true;
-    static constexpr bool HAS_TRELLIS_OP_PAIR = true;
+    static constexpr bool HAS_TRELLIS_OP_PAIR = HAS_TRELLIS_OP;
     template <u32 GRID> __device__ static __forceinline__ uint2 op_pair(u32 index) {
         return op_block_points<O, GRID>()[index];
     }
@@ -2455,7 +2455,7 @@ namespace detail {
 __device__ __forceinline__ u32 grid_signs(u32 signs) { return signs | ((__popc(signs) & 1u) << 7); }
 
 // Four sign bits as four 0x00 / 0xff bytes (bit i to byte i).
-__device__ __forceinline__ u32 sign_bytes(u32 bits) { return ((bits * 0x00204081u) & 0x01010101u) * 0xFFu; }
+__device__ __forceinline__ u32 sign_bytes(u32 bits) { return prmt(bits * 0x10204080u, 0u, 0xba98u); }
 
 // A grids plane's entries `Entries<BYTES>`: a row's k-block holds eight
 // BYTES-byte entries, WORDS words; entry e at bit 8 BYTES e
@@ -3204,6 +3204,7 @@ template <int PLANES, u32 GRID_, int RES_BITS_, int FACTOR_RES_BITS_> struct Tre
         };
         __host__ __device__ static constexpr bool magnitudes() { return false; }
     };
+    static constexpr int NUM_PLANES = PLANES;
     static constexpr int BITS = 8;
     static constexpr int RES_BITS = RES_BITS_;
     static constexpr bool IS_DUAL_BANK = (RES_BITS_ > 4);
@@ -3754,18 +3755,14 @@ template <int PLANES, u32 GRID_, int RES_BITS_, int FACTOR_RES_BITS_> struct Tre
     }
 
     // Shared `P`-plane trellis quad decode primitive (reused for Bank 0 and Bank 1).
-    template <int P, class Src = GlobalPoints>
-    __device__ static __forceinline__ u32 quad_off_step_bank(const u32 (&w)[2][P], const u32 (&carry0)[P], int step,
-                                                             int q) {
-        const int h = step >> 1;
-        const u32 shift = 28u - 4u * (u32)q;
+    template <int P, bool NEED_CARRY, class Src = GlobalPoints>
+    __device__ static __forceinline__ u32 quad_off_bank(const u32 (&w)[2][P], const u32 (&carry0)[P], int h,
+                                                        u32 shift) {
         u32 acc = 0u;
 #pragma unroll
         for (int k = 0; k < P; ++k) {
             const u32 wk = h == 0 ? w[0][k] : w[1][k];
-            const u32 raw = (step & 1) != 0
-                                ? (wk >> shift)
-                                : __funnelshift_r(wk, h == 0 ? carry0[k] : w[0][k], shift);
+            const u32 raw = NEED_CARRY ? __funnelshift_r(wk, h == 0 ? carry0[k] : w[0][k], shift) : (wk >> shift);
             u32 sgn;
             asm("bfe.u32 %0, %1, 10, 4;" : "=r"(sgn) : "r"(raw));
             const u32 b = Src::template word<GRID_>(raw & 0x3FFu);
@@ -3774,6 +3771,17 @@ template <int PLANES, u32 GRID_, int RES_BITS_, int FACTOR_RES_BITS_> struct Tre
             acc = k == 0 ? pk : ((acc << 1) + pk);
         }
         return acc;
+    }
+
+    template <int P, class Src = GlobalPoints>
+    __device__ static __forceinline__ u32 quad_off_step_bank(const u32 (&w)[2][P], const u32 (&carry0)[P], int step,
+                                                             int q) {
+        const int h = step >> 1;
+        const u32 shift = 28u - 4u * (u32)q;
+        if ((step & 1) != 0)
+            return quad_off_bank<P, false, Src>(w, carry0, h, shift);
+        else
+            return quad_off_bank<P, true, Src>(w, carry0, h, shift);
     }
 
     // Dual-pipe pre-converted BF16x4/F16x4 quad decode for `P` planes (`1..=4`):
@@ -3890,7 +3898,7 @@ template <int PLANES, u32 GRID_, int RES_BITS_, int FACTOR_RES_BITS_> struct Tre
         const int q_off = (int)(t >> 1);
         const u32 odd = t & 1u;
         const int my_q = 2 * (e_base + (int)odd) + q_off;
-        if constexpr (Src::HAS_TRELLIS_OP_PAIR) {
+        if constexpr (P == 1 && Src::HAS_TRELLIS_OP_PAIR) {
             const u32 shift = 28u - 4u * (u32)my_q;
             const uint2 vg = quad_op_bank<P, 0, O, Src>(wg, cg, step >> 1, shift);
             const uint2 vg8 = quad_op_bank<P, 1, O, Src>(wg8, cg8, step >> 1, shift);
@@ -3944,7 +3952,7 @@ template <int PLANES, u32 GRID_, int RES_BITS_, int FACTOR_RES_BITS_> struct Tre
                                                                          u32 t, int step, u32 (&a)[4]) {
         const int h = (int)(t >> 1);
         const u32 shift = 28u - 16u * (t & 1u) - 4u * (u32)step;
-        if constexpr (Src::HAS_TRELLIS_OP_PAIR) {
+        if constexpr (P == 1 && Src::HAS_TRELLIS_OP_PAIR) {
             const uint2 vg = quad_op_bank<P, 0, O, Src>(wg, cg, h, shift);
             const uint2 vg8 = quad_op_bank<P, 1, O, Src>(wg8, cg8, h, shift);
             a[0] = vg.x;
@@ -3955,12 +3963,13 @@ template <int PLANES, u32 GRID_, int RES_BITS_, int FACTOR_RES_BITS_> struct Tre
         }
         constexpr int OFF = 8 * ((1 << P) - 1);
         constexpr bool DIRECT_OFF = (P <= 3) || Same<O, OpF16>::value;
-        const int q = (int)((t & 1u) << 2) + step;
-        const int step_arg = (h << 1) | (int)(t & 1u);
-        const u32 vg = DIRECT_OFF ? quad_off_step_bank<P, Src>(wg, cg, step_arg, q)
-                                  : quad_s8_step_bank<P, Src>(wg, cg, step_arg, q);
-        const u32 vg8 = DIRECT_OFF ? quad_off_step_bank<P, Src>(wg8, cg8, step_arg, q)
-                                   : quad_s8_step_bank<P, Src>(wg8, cg8, step_arg, q);
+        constexpr u32 PAD = (u32)(128 - OFF) * 0x01010101u;
+        const u32 off_g = step == 3 ? quad_off_bank<P, false, Src>(wg, cg, h, shift)
+                                    : quad_off_bank<P, true, Src>(wg, cg, h, shift);
+        const u32 off_g8 = step == 3 ? quad_off_bank<P, false, Src>(wg8, cg8, h, shift)
+                                     : quad_off_bank<P, true, Src>(wg8, cg8, h, shift);
+        const u32 vg = DIRECT_OFF ? off_g : ((off_g + PAD) ^ 0x80808080u);
+        const u32 vg8 = DIRECT_OFF ? off_g8 : ((off_g8 + PAD) ^ 0x80808080u);
         const u32 p0 = prmt(vg, 0u, 0x4140u);
         const u32 p1 = prmt(vg8, 0u, 0x4140u);
         const u32 p2 = prmt(vg, 0u, 0x4342u);
@@ -5422,12 +5431,21 @@ template <class W> struct OpGridOf<W, decltype(void(W::planes::codes::points::GR
     static constexpr u32 value =
         (G::magnitudes() && G::points::LANES == 4 && PointsTable<G::points::GRID>::SIZE <= 512) ? G::points::GRID : 0;
 };
+// Single-plane Trellis (`el4p1`, `NUM_PLANES == 1 && RES_BITS == 0`) uses
+// pre-converted 8 KiB `TrellisOpBlockPoints<O>` (`quad_op_bank<1>`, 0 `HFMA2`
+// per quad); multi-plane Trellis (`P >= 2`, `el4p2..4`, `el5..8`) uses the 4 KiB
+// `u8x4` `BlockPoints` table (`quad_off_bank` + 1 final `PRMT`/`O::codes`) to
+// avoid `P`-scaled 64-bit LUT traffic, `HFMA2` bloat, and register spills.
 template <class W, class = void> struct TrellisOpGridOf {
     static constexpr u32 value = 0;
 };
-template <class W> struct TrellisOpGridOf<W, decltype(void(W::planes::codes::points::GRID))> {
+template <class W>
+struct TrellisOpGridOf<W, decltype(void(W::planes::NUM_PLANES), void(W::planes::codes::points::GRID))> {
     static constexpr u32 value =
-        (W::planes::codes::points::GRID == SEISMIC_GRID_ELASTIC_OFF8) ? SEISMIC_GRID_ELASTIC_OFF8 : 0;
+        (W::planes::codes::points::GRID == SEISMIC_GRID_ELASTIC_OFF8 && W::planes::NUM_PLANES == 1 &&
+         W::planes::RES_BITS == 0)
+            ? SEISMIC_GRID_ELASTIC_OFF8
+            : 0;
 };
 // A list of weight types.
 template <class... Ws> struct List {};
@@ -5453,9 +5471,10 @@ template <class O, bool INCLUDE_MAG, u32... SEEN> struct OpPointsStager {
         constexpr u32 OP_GRID = (INCLUDE_MAG && OpGridOf<W>::value != 0) ? OpGridOf<W>::value : TrellisOpGridOf<W>::value;
         constexpr u32 RAW_GRID = GridOf<W>::value;
         if constexpr (OP_GRID != 0) {
-            if constexpr (((OP_GRID != SEEN) && ...)) {
+            constexpr u32 OP_KEY = OP_GRID | 0x80000000u;
+            if constexpr (((OP_KEY != SEEN) && ...)) {
                 stage_op_block_points<O, OP_GRID>();
-                OpPointsStager<O, INCLUDE_MAG, SEEN..., OP_GRID>::run(List<Rest...>{});
+                OpPointsStager<O, INCLUDE_MAG, SEEN..., OP_KEY>::run(List<Rest...>{});
             } else {
                 OpPointsStager<O, INCLUDE_MAG, SEEN...>::run(List<Rest...>{});
             }
@@ -5485,8 +5504,10 @@ template <class O, class... Ws>
 using trellis_op_points_of =
     typename Select<((trellis_op_grid_of<Ws> != 0) || ...), detail::TrellisOpBlockPoints<O>, points_of<Ws...>>::type;
 template <class O, class... Ws>
-using op_points_of = typename Select<((op_grid_of<Ws> != 0) || ...), detail::OpBlockPoints<O>,
-                                     trellis_op_points_of<O, Ws...>>::type;
+using op_points_of =
+    typename Select<((op_grid_of<Ws> != 0) || ...),
+                    detail::OpBlockPoints<O, ((trellis_op_grid_of<Ws> != 0) || ...)>,
+                    trellis_op_points_of<O, Ws...>>::type;
 // Fill the block's copy of each distinct grid weights Ws read, then
 // synchronize the block, where any reads one (`points_of`); nothing
 // otherwise. Block-collective.

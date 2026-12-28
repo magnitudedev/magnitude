@@ -504,19 +504,37 @@ template <class Segments> __host__ __device__ constexpr u64 segments_shared_row_
     return segments_has_bias<Segments>() ? (u64)SEISMIC_CONST_SHARED_ROW_PAIR_BYTES : 4ull;
 }
 
-template <class Segments, int I = 0> __host__ __device__ constexpr bool segments_has_trellis() {
+template <class Segments, int I = 0> __host__ __device__ constexpr bool segments_has_trellis_op() {
     if constexpr (I >= Segments::COUNT) {
         return false;
     } else if constexpr (Segments::empty(I)) {
-        return segments_has_trellis<Segments, I + 1>();
+        return segments_has_trellis_op<Segments, I + 1>();
     } else {
         constexpr int A = first_weight<Segments, I>();
         using WA = typename TypeAt<A, typename Segments::Weights>::type;
         if constexpr (Segments::served(I) == 2) {
             using WB = typename TypeAt<A + 1, typename Segments::Weights>::type;
-            return IsTrellisWeight<WA>::value || IsTrellisWeight<WB>::value || segments_has_trellis<Segments, I + 1>();
+            return is_trellis_op_weight<WA>() || is_trellis_op_weight<WB>() ||
+                   segments_has_trellis_op<Segments, I + 1>();
         } else {
-            return IsTrellisWeight<WA>::value || segments_has_trellis<Segments, I + 1>();
+            return is_trellis_op_weight<WA>() || segments_has_trellis_op<Segments, I + 1>();
+        }
+    }
+}
+template <class Segments, int I = 0> __host__ __device__ constexpr bool segments_has_trellis_raw() {
+    if constexpr (I >= Segments::COUNT) {
+        return false;
+    } else if constexpr (Segments::empty(I)) {
+        return segments_has_trellis_raw<Segments, I + 1>();
+    } else {
+        constexpr int A = first_weight<Segments, I>();
+        using WA = typename TypeAt<A, typename Segments::Weights>::type;
+        if constexpr (Segments::served(I) == 2) {
+            using WB = typename TypeAt<A + 1, typename Segments::Weights>::type;
+            return is_trellis_raw_weight<WA>() || is_trellis_raw_weight<WB>() ||
+                   segments_has_trellis_raw<Segments, I + 1>();
+        } else {
+            return is_trellis_raw_weight<WA>() || segments_has_trellis_raw<Segments, I + 1>();
         }
     }
 }
@@ -543,7 +561,8 @@ __host__ __device__ constexpr u64 segments_shared_row_non_trellis_table_reserve(
     }
 }
 template <class Segments> __host__ __device__ constexpr u64 segments_shared_row_table_reserve() {
-    return (segments_has_trellis<Segments>() ? 8192ull : 0ull) +
+    return (segments_has_trellis_op<Segments>() ? 8192ull : 0ull) +
+           (segments_has_trellis_raw<Segments>() ? 4096ull : 0ull) +
            segments_shared_row_non_trellis_table_reserve<Segments>();
 }
 
@@ -1973,20 +1992,38 @@ template <int I> __host__ __device__ constexpr bool segment_is_ordered() {
 }
 
 template <class Segments, int I = 0>
-__host__ __device__ constexpr bool segments_unordered_has_trellis() {
+__host__ __device__ constexpr bool segments_unordered_has_trellis_op() {
     if constexpr (I >= Segments::COUNT) {
         return false;
     } else if constexpr (Segments::empty(I) || segment_is_ordered<I>()) {
-        return segments_unordered_has_trellis<Segments, I + 1>();
+        return segments_unordered_has_trellis_op<Segments, I + 1>();
     } else {
         constexpr int A = first_weight<Segments, I>();
         using WA = typename TypeAt<A, typename Segments::Weights>::type;
         if constexpr (Segments::served(I) == 2) {
             using WB = typename TypeAt<A + 1, typename Segments::Weights>::type;
-            return IsTrellisWeight<WA>::value || IsTrellisWeight<WB>::value ||
-                   segments_unordered_has_trellis<Segments, I + 1>();
+            return is_trellis_op_weight<WA>() || is_trellis_op_weight<WB>() ||
+                   segments_unordered_has_trellis_op<Segments, I + 1>();
         } else {
-            return IsTrellisWeight<WA>::value || segments_unordered_has_trellis<Segments, I + 1>();
+            return is_trellis_op_weight<WA>() || segments_unordered_has_trellis_op<Segments, I + 1>();
+        }
+    }
+}
+template <class Segments, int I = 0>
+__host__ __device__ constexpr bool segments_unordered_has_trellis_raw() {
+    if constexpr (I >= Segments::COUNT) {
+        return false;
+    } else if constexpr (Segments::empty(I) || segment_is_ordered<I>()) {
+        return segments_unordered_has_trellis_raw<Segments, I + 1>();
+    } else {
+        constexpr int A = first_weight<Segments, I>();
+        using WA = typename TypeAt<A, typename Segments::Weights>::type;
+        if constexpr (Segments::served(I) == 2) {
+            using WB = typename TypeAt<A + 1, typename Segments::Weights>::type;
+            return is_trellis_raw_weight<WA>() || is_trellis_raw_weight<WB>() ||
+                   segments_unordered_has_trellis_raw<Segments, I + 1>();
+        } else {
+            return is_trellis_raw_weight<WA>() || segments_unordered_has_trellis_raw<Segments, I + 1>();
         }
     }
 }
@@ -2013,7 +2050,8 @@ __host__ __device__ constexpr u64 segments_unordered_shared_row_non_trellis_tabl
     }
 }
 template <class Segments> __host__ __device__ constexpr u64 segments_unordered_shared_row_table_reserve() {
-    return (segments_unordered_has_trellis<Segments>() ? 8192ull : 0ull) +
+    return (segments_unordered_has_trellis_op<Segments>() ? 8192ull : 0ull) +
+           (segments_unordered_has_trellis_raw<Segments>() ? 4096ull : 0ull) +
            segments_unordered_shared_row_non_trellis_table_reserve<Segments>();
 }
 

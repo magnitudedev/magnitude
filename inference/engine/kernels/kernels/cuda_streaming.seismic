@@ -141,9 +141,13 @@ native routed_output_project for cuda from "cuda/routed_output_project.cu":
     records (expert_down, tier_down)
     let R0 = form(EDW, GEMV_RECORDS)
     let T0 = min(1, axis(EDW, CODES) / 8)
+    let T0_OP = T0 * (1 - min(1, axis(EDW, CODES_OFFSET) / 9)) * (1 - min(1, axis(EDW, CODE_HIGH_BITS)))
+    let T0_RAW = T0 - T0_OP
     let R1 = form(SDW, GEMV_RECORDS)
     let T1 = min(1, axis(SDW, CODES) / 8)
-    let SHARED_ROW_BYTES = SHARED_ROW_NEEDED(max(F, S), R0 * SHARED_ROW_RECORD_BYTES + (1 - R0) * (1 - T0) * form(EDW, S8_ENTRIES) * SHARED_ROW_S8_BYTES + R1 * SHARED_ROW_RECORD_BYTES + (1 - R1) * (1 - T1) * form(SDW, S8_ENTRIES) * SHARED_ROW_S8_BYTES + max(T0, T1) * SHARED_ROW_TRELLIS_BYTES)
+    let T1_OP = T1 * (1 - min(1, axis(SDW, CODES_OFFSET) / 9)) * (1 - min(1, axis(SDW, CODE_HIGH_BITS)))
+    let T1_RAW = T1 - T1_OP
+    let SHARED_ROW_BYTES = SHARED_ROW_NEEDED(max(F, S), R0 * SHARED_ROW_RECORD_BYTES + (1 - R0) * (1 - T0) * form(EDW, S8_ENTRIES) * SHARED_ROW_S8_BYTES + R1 * SHARED_ROW_RECORD_BYTES + (1 - R1) * (1 - T1) * form(SDW, S8_ENTRIES) * SHARED_ROW_S8_BYTES + max(T0_OP, T1_OP) * SHARED_ROW_TRELLIS_BYTES + max(T0_RAW, T1_RAW) * SHARED_ROW_TRELLIS_RAW_BYTES)
     let RHT_INBLOCK = T0 * T1 * (1 - min(1, (8 * max(F, S) * 2) / (max(1, min(device.shared_bytes_per_group, 49152) - 4096) + 1)))
     where (RHT == 0 or operands(EDW) == 0) and (SRHT == 0 or operands(SDW) == 0)
     project routed summed (expert_down) shared (shared_down)
@@ -170,9 +174,13 @@ native routed_output_streamed for cuda from "cuda/routed_output_streamed.cu":
     records (expert_down, tier_down)
     let R0 = form(EDW, GEMV_RECORDS)
     let T0 = min(1, axis(EDW, CODES) / 8)
+    let T0_OP = T0 * (1 - min(1, axis(EDW, CODES_OFFSET) / 9)) * (1 - min(1, axis(EDW, CODE_HIGH_BITS)))
+    let T0_RAW = T0 - T0_OP
     let R1 = form(SDW, GEMV_RECORDS)
     let T1 = min(1, axis(SDW, CODES) / 8)
-    let SHARED_ROW_BYTES = SHARED_ROW_NEEDED(max(F, S), R0 * SHARED_ROW_RECORD_BYTES + (1 - R0) * (1 - T0) * form(EDW, S8_ENTRIES) * SHARED_ROW_S8_BYTES + R1 * SHARED_ROW_RECORD_BYTES + (1 - R1) * (1 - T1) * form(SDW, S8_ENTRIES) * SHARED_ROW_S8_BYTES + max(T0, T1) * SHARED_ROW_TRELLIS_BYTES)
+    let T1_OP = T1 * (1 - min(1, axis(SDW, CODES_OFFSET) / 9)) * (1 - min(1, axis(SDW, CODE_HIGH_BITS)))
+    let T1_RAW = T1 - T1_OP
+    let SHARED_ROW_BYTES = SHARED_ROW_NEEDED(max(F, S), R0 * SHARED_ROW_RECORD_BYTES + (1 - R0) * (1 - T0) * form(EDW, S8_ENTRIES) * SHARED_ROW_S8_BYTES + R1 * SHARED_ROW_RECORD_BYTES + (1 - R1) * (1 - T1) * form(SDW, S8_ENTRIES) * SHARED_ROW_S8_BYTES + max(T0_OP, T1_OP) * SHARED_ROW_TRELLIS_BYTES + max(T0_RAW, T1_RAW) * SHARED_ROW_TRELLIS_RAW_BYTES)
     let RHT_INBLOCK = T0 * T1 * (1 - min(1, (8 * max(F, S) * 2) / (max(1, min(device.shared_bytes_per_group, 49152) - 4096) + 1)))
     where (RHT == 0 or operands(EDW) == 0) and (SRHT == 0 or operands(SDW) == 0)
     project routed summed (expert_down) shared (shared_down)

@@ -489,6 +489,7 @@ projection dense for metal:
 # non-NVFP4 `plain`, staged for `rms` / `staged` / NVFP4 `plain`).
 const SHARED_ROW_PAIR_BYTES = 5
 const SHARED_ROW_TRELLIS_BYTES = 8192
+const SHARED_ROW_TRELLIS_RAW_BYTES = 4096
 
 # The forms below are the `dense` projection (`cuda/lib/projection/operator.cuh`,
 # over the K1 library `cuda/lib/projection/projection.cuh`), `single` and
@@ -563,7 +564,9 @@ projection dense for cuda:
     let PART_SUB = 1 for paired | single
     let BIAS_ANY = min(1, sum(W, min(1, N) * (1 - ORDERED) * min(1, axis(W, COEFF_BIAS))))
     let SHARED_ROW_PAIR = 4 + BIAS_ANY
-    let SHARED_ROW_TABLE_RESERVE = sum(W, min(1, N) * (1 - ORDERED) * (form(W, GEMV_RECORDS) * 8192 + (1 - form(W, GEMV_RECORDS)) * form(W, S8_ENTRIES) * (1 - min(1, axis(W, CODES) / 8)) * 16384)) + min(1, sum(W, min(1, N) * (1 - ORDERED) * min(1, axis(W, CODES) / 8))) * SHARED_ROW_TRELLIS_BYTES
+    let SHARED_ROW_TRELLIS_OP = min(1, sum(W, min(1, N) * (1 - ORDERED) * min(1, axis(W, CODES) / 8) * (1 - min(1, axis(W, CODES_OFFSET) / 9)) * (1 - min(1, axis(W, CODE_HIGH_BITS)))))
+    let SHARED_ROW_TRELLIS_RAW = min(1, sum(W, min(1, N) * (1 - ORDERED) * min(1, axis(W, CODES) / 8) * max(min(1, axis(W, CODES_OFFSET) / 9), min(1, axis(W, CODE_HIGH_BITS)))))
+    let SHARED_ROW_TABLE_RESERVE = sum(W, min(1, N) * (1 - ORDERED) * (form(W, GEMV_RECORDS) * 8192 + (1 - form(W, GEMV_RECORDS)) * form(W, S8_ENTRIES) * (1 - min(1, axis(W, CODES) / 8)) * 16384)) + SHARED_ROW_TRELLIS_OP * SHARED_ROW_TRELLIS_BYTES + SHARED_ROW_TRELLIS_RAW * SHARED_ROW_TRELLIS_RAW_BYTES
     let SHARED_ROW_RESERVE = 8192 + 1024 + SHARED_ROW_TABLE_RESERVE
     let HALF_SM_SHARED = device.shared_bytes_per_unit / 2
     let OPERANDS = min(1, sum(W, operands(W)))
@@ -1209,7 +1212,9 @@ native project_rows for cuda from "cuda/project_rows.cu":
     let RHT_BIAS = min(1, axis(W, COEFF_BIAS))
     let RHT_PAIR = 4 + RHT_BIAS
     let RHT_TRELLIS = min(1, axis(W, CODES) / 8)
-    let RHT_SHARED_RESERVE = 9216 + form(W, GEMV_RECORDS) * 8192 + (1 - form(W, GEMV_RECORDS)) * (RHT_TRELLIS * SHARED_ROW_TRELLIS_BYTES + (1 - RHT_TRELLIS) * form(W, S8_ENTRIES) * 16384)
+    let RHT_TRELLIS_OP = RHT_TRELLIS * (1 - min(1, axis(W, CODES_OFFSET) / 9)) * (1 - min(1, axis(W, CODE_HIGH_BITS)))
+    let RHT_TRELLIS_BYTES = RHT_TRELLIS * (SHARED_ROW_TRELLIS_RAW_BYTES + RHT_TRELLIS_OP * (SHARED_ROW_TRELLIS_BYTES - SHARED_ROW_TRELLIS_RAW_BYTES))
+    let RHT_SHARED_RESERVE = 9216 + form(W, GEMV_RECORDS) * 8192 + (1 - form(W, GEMV_RECORDS)) * (RHT_TRELLIS_BYTES + (1 - RHT_TRELLIS) * form(W, S8_ENTRIES) * 16384)
     let RHT_SHARED_LIMIT = min(device.shared_bytes_per_group, device.shared_bytes_per_unit / 2) * (1 - RHT_BIAS) * (1 - min(1, operands(W))) + device.shared_bytes_per_group * (1 - (1 - RHT_BIAS) * (1 - min(1, operands(W))))
     where RHT == 0 or operands(W) == 0
     project dense single (weight) groups G
@@ -1217,7 +1222,7 @@ native project_rows for cuda from "cuda/project_rows.cu":
     launch project_rows_rht_stage before gemv when RHT != 0 and (M > 1 or K * RHT_PAIR / 2 + RHT_SHARED_RESERVE > RHT_SHARED_LIMIT) and (M <= 16 or INT8 == 0):
         reads (INT8, OPERAND)
         staging
-        threadgroups (M, 1, 1)
+        threadgroups (M, ceil_div(K, 2048), 1)
         threads_per_threadgroup (256, 1, 1)
 
 # Groups: the operator's `form` launch forms each row's G runs of K as G
