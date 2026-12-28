@@ -58,6 +58,8 @@ export const RemoteMagnitudeRpcs = {
     setMaxToolCallsPerTurn: Configuration.setMaxToolCallsPerTurn,
     getChatInstructions: Configuration.getChatInstructions,
     setChatInstructions: Configuration.setChatInstructions,
+    getChatFontSize: Configuration.getChatFontSize,
+    setChatFontSize: Configuration.setChatFontSize,
     getOnboarding: Configuration.getOnboarding,
     completeOnboarding: Configuration.completeOnboarding,
   },

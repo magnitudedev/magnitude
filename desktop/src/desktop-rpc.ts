@@ -1,6 +1,6 @@
 import { Rpc, RpcGroup, type RpcClient, type RpcClientError } from "@effect/rpc"
 import { atMostOnce, replaySafe } from "@magnitudedev/sdk"
-import { AppearancePreference, ApplicationSnapshot } from "@magnitudedev/sdk/desktop-host"
+import { AppearancePreference, ApplicationSnapshot, UiZoom } from "@magnitudedev/sdk/desktop-host"
 import { ModelTrayPresentation, HostAction as ApplicationAction, HostNotification, QuitFailureDecision } from "@magnitudedev/client-common/application/contracts"
 import { Schema } from "effect"
 
@@ -21,6 +21,9 @@ export const InferenceHostRpcs = RpcGroup.make(
   Rpc.make("PresentModel", { payload: ModelTrayPresentation, success: Unit, error: HostError }).pipe(atMostOnce),
   Rpc.make("GetAppearance", { payload: Unit, success: AppearancePreference, error: HostError }).pipe(replaySafe),
   Rpc.make("SetAppearance", { payload: Schema.Struct({ preference: AppearancePreference }), success: Unit, error: HostError }).pipe(atMostOnce),
+  Rpc.make("GetUiZoom", { payload: Unit, success: UiZoom, error: HostError }).pipe(replaySafe),
+  Rpc.make("SetUiZoom", { payload: Schema.Struct({ zoom: UiZoom }), success: UiZoom, error: HostError }).pipe(atMostOnce),
+  Rpc.make("WatchUiZoom", { payload: Unit, success: UiZoom, error: HostError, stream: true }),
   Rpc.make("Retry", { payload: Unit, success: Unit, error: HostError }).pipe(atMostOnce),
   Rpc.make("ResolveQuitFailure", { payload: Schema.Struct({ decision: QuitFailureDecision }), success: Unit, error: HostError }).pipe(atMostOnce),
   ChooseOpenPath,
@@ -34,6 +37,9 @@ export interface DesktopApi {
   readonly presentModel: (value: typeof ModelTrayPresentation.Encoded) => Promise<void>
   readonly getAppearance: () => Promise<AppearancePreference>
   readonly setAppearance: (preference: AppearancePreference) => Promise<void>
+  readonly getUiZoom: () => Promise<UiZoom>
+  readonly setUiZoom: (zoom: UiZoom) => Promise<UiZoom>
+  readonly watchUiZoom: (value: (zoom: UiZoom) => void, error: (message: string) => void) => () => void
   readonly retry: () => Promise<void>
   readonly resolveQuitFailure: (decision: QuitFailureDecision) => Promise<void>
   readonly chooseOpenPath: (request: typeof OpenPathRequest.Encoded) => Promise<typeof OpenPathResult.Encoded>

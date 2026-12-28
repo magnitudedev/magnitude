@@ -3,6 +3,8 @@ import { atMostOnce, replaySafe } from "../transport/recovery"
 import { Schema } from "effect"
 import { AgentMode } from "../schemas/agent-event"
 import {
+  ChatFontSizeChange,
+  ChatFontSizeSettings,
   ChatInstructionsChange,
   ChatInstructionsSettings,
   DirectoryListing,
@@ -106,6 +108,19 @@ const SetChatInstructions = Rpc.make("SetChatInstructions", {
   error: ServerSettingsFailed,
 }).pipe(atMostOnce)
 
+const GetChatFontSize = Rpc.make("GetChatFontSize", {
+  payload: Schema.Struct({}),
+  success: ChatFontSizeSettings,
+  error: ServerSettingsFailed,
+}).pipe(replaySafe)
+
+/** Updates the chat reading text size preset persisted in `config.json`. */
+const SetChatFontSize = Rpc.make("SetChatFontSize", {
+  payload: ChatFontSizeChange,
+  success: ChatFontSizeSettings,
+  error: ServerSettingsFailed,
+}).pipe(atMostOnce)
+
 const GetOnboarding = Rpc.make("GetOnboarding", {
   payload: Schema.Struct({}),
   success: OnboardingSettings,
@@ -178,6 +193,8 @@ export const Configuration = {
   setMaxToolCallsPerTurn: SetMaxToolCallsPerTurn,
   getChatInstructions: GetChatInstructions,
   setChatInstructions: SetChatInstructions,
+  getChatFontSize: GetChatFontSize,
+  setChatFontSize: SetChatFontSize,
   getOnboarding: GetOnboarding,
   completeOnboarding: CompleteOnboarding,
 }

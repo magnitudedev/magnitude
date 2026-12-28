@@ -1,4 +1,4 @@
-import { windowChrome, windowControlColors } from "./window-chrome"
+import { windowChrome, windowsTitleBarOverlay } from "./window-chrome"
 import { raiseWindow } from "./window-raise"
 import { absorbStandaloneInstallation, makeMacCliRegistration } from "@magnitudedev/daemon-management/desktop-native"
 import { ApplicationUpdateControlFailed } from "@magnitudedev/sdk/desktop-host"
@@ -16,7 +16,7 @@ import { PreparedUpdateInstaller, reconcilePreparedUpdate, recordStartupFailure,
 import { isNewerVersion } from "@magnitudedev/release"
 import { LINUX_DESKTOP_EXECUTABLE_PATH } from "@magnitudedev/release/executables"
 import { ReleaseTarget, UpdateClientMetadata } from "@magnitudedev/release/hosted-update"
-import { makeAppearancePreferences, makeUpdatePreferences, UpdatePreferences } from "@magnitudedev/daemon-management/desktop-native"
+import { makeAppearancePreferences, makeUiZoomPreferences, makeUpdatePreferences, UpdatePreferences } from "@magnitudedev/daemon-management/desktop-native"
 import { readUpdateConfiguration, isUpdateAcceptanceBuild } from "./update-config"
 import { makeTrayOwnerLayer, NativeTrayFactory, NativeTrayFailed, TrayOwner, type TrayMenu } from "./tray-owner"
 import { CommandExecutor, FetchHttpClient } from "@effect/platform"
@@ -31,7 +31,7 @@ import { join, resolve, dirname } from "node:path"
 import { homedir, tmpdir } from "node:os"
 import { isPathInsideDirectory } from "@magnitudedev/storage"
 import { fileURLToPath } from "node:url"
-import { Cause, Context, Deferred, Duration, Effect, Either, Exit, Fiber, Layer, Option, Queue, Ref, Runtime, Schema, Schedule, Scope, Stream } from "effect"
+import { Cause, Context, Deferred, Duration, Effect, Either, Exit, Fiber, Layer, Option, Queue, Ref, Runtime, Schema, Schedule, Scope, Stream, SubscriptionRef } from "effect"
 import { RpcServer } from "@effect/rpc"
 import {
   acquireApplicationOwner, applicationStateDirectory, firstNonEmptyCaseInsensitive, isUpdateInstallationActive, NativeHost, nativeHostLayer,
@@ -47,7 +47,7 @@ import {
 import { ProcessGroupController } from "@magnitudedev/utils/process-groups"
 import { ProcessGroupControllerLive } from "@magnitudedev/utils/process-groups/native"
 import { nativeWindowsPrivatePipesLayer, WindowsPipeName } from "@magnitudedev/utils/windows-native"
-import { type ApplicationSnapshot, type OwnedServiceState } from "@magnitudedev/sdk/desktop-host"
+import { DEFAULT_UI_ZOOM, snapUiZoom, stepUiZoom, type ApplicationSnapshot, type OwnedServiceState, type UiZoom } from "@magnitudedev/sdk/desktop-host"
 import { HostError, InferenceHostRpcs, ModelTrayPresentation, type HostNotice, type Page } from "./desktop-rpc"
 import type { QuitFailureDecision } from "@magnitudedev/client-common/application/contracts"
 import { makeElectronRpcServerLayer } from "./electron-rpc"
@@ -140,6 +140,10 @@ const program = Effect.scoped(Effect.gen(function* () {
   const initialAppearance = yield* appearance.read.pipe(Effect.catchAll(error =>
     Effect.logWarning(error.message).pipe(Effect.as("system" as const))))
   nativeTheme.themeSource = initialAppearance
+  const uiZoom = yield* makeUiZoomPreferences(dataDir).pipe(Effect.provide(NodeContext.layer))
+  const initialUiZoom = yield* uiZoom.read.pipe(Effect.catchAll(error =>
+    Effect.logWarning(error.message).pipe(Effect.as(DEFAULT_UI_ZOOM))))
+  const currentZoom = yield* SubscriptionRef.make<UiZoom>(initialUiZoom)
   // A system shutdown can end our process before asynchronous cleanup finishes.
   // Never veto it; native lifetime containment remains the hard fallback.
   if (process.platform !== "win32") {
@@ -331,6 +335,26 @@ const program = Effect.scoped(Effect.gen(function* () {
     }) })),
   ) })
   let window: BrowserWindow | undefined
+  const applyWindowZoom = (target: BrowserWindow | undefined, zoom: UiZoom) => {
+    if (!target || target.isDestroyed()) return
+    target.webContents.setZoomFactor(zoom)
+    if (process.platform === "win32") {
+      target.setTitleBarOverlay(windowsTitleBarOverlay(nativeTheme.shouldUseDarkColors, zoom))
+    }
+  }
+  const persistUiZoom = (compute: (current: UiZoom) => UiZoom, skipIfUnchanged = false): Effect.Effect<UiZoom, HostError> =>
+    preferenceWrites.withPermits(1)(Effect.gen(function* () {
+      const current = yield* SubscriptionRef.get(currentZoom)
+      const next = snapUiZoom(compute(current))
+      if (skipIfUnchanged && next === current) return current
+      yield* uiZoom.write(next).pipe(
+        Effect.tapError(Effect.logError),
+        Effect.mapError(error => new HostError({ message: error.message })),
+      )
+      yield* SubscriptionRef.set(currentZoom, next)
+      yield* Effect.sync(() => applyWindowZoom(window, next))
+      return next
+    }))
   const windowShown = () => window !== undefined && !window.isDestroyed() && window.isVisible()
   /** Errors raised while the window is shown appear in the app; native dialogs only when there is no window. */
   const showNotice = (notice: HostNotice) => windowShown()
@@ -520,6 +544,17 @@ const program = Effect.scoped(Effect.gen(function* () {
       Effect.sync(() => { nativeTheme.themeSource = preference }))),
     SetAppearance: ({ preference }) => preferenceWrites.withPermits(1)(appearance.write(preference)).pipe(Effect.tapError(Effect.logError), Effect.mapError(connectionError),
       Effect.tap(() => Effect.sync(() => { nativeTheme.themeSource = preference })), Effect.as({})),
+    GetUiZoom: () => uiZoom.read.pipe(
+      Effect.tapError(() => SubscriptionRef.set(currentZoom, DEFAULT_UI_ZOOM).pipe(
+        Effect.zipRight(Effect.sync(() => applyWindowZoom(window, DEFAULT_UI_ZOOM))),
+      )),
+      Effect.mapError(connectionError),
+      Effect.tap(zoom => SubscriptionRef.set(currentZoom, zoom).pipe(
+        Effect.zipRight(Effect.sync(() => applyWindowZoom(window, zoom))),
+      )),
+    ),
+    SetUiZoom: ({ zoom }) => persistUiZoom(() => zoom),
+    WatchUiZoom: () => currentZoom.changes.pipe(Stream.changes),
     Retry: () => service.retry.pipe(Effect.as({})),
     ResolveQuitFailure: ({ decision }) => Ref.getAndSet(pendingQuitDecision, Option.none()).pipe(
       Effect.flatMap(Option.match({ onNone: () => Effect.void, onSome: pending => Deferred.succeed(pending, decision) })), Effect.as({})),
@@ -545,11 +580,15 @@ const program = Effect.scoped(Effect.gen(function* () {
   app.on("child-process-gone", childProcessGone)
   yield* Effect.addFinalizer(() => Effect.sync(() => app.removeListener("child-process-gone", childProcessGone)))
   createWindow = () => {
-    const value = new BrowserWindow({ ...windowChrome(process.platform, nativeTheme.shouldUseDarkColors), width: 1120, height: 800, minWidth: 800, minHeight: 600, show: false, title: "Magnitude", icon: app.isPackaged ? join(process.resourcesPath, "application-icon.png") : join(root, "assets/brand/application-icon.png"), backgroundColor: nativeTheme.shouldUseDarkColors ? slate[925] : slate[50], webPreferences: { preload: join(here, "../preload/preload.mjs"), contextIsolation: true, nodeIntegration: false, sandbox: false, backgroundThrottling: false } })
+    const initialWindowZoom = Runtime.runSync(runtime)(SubscriptionRef.get(currentZoom))
+    const value = new BrowserWindow({ ...windowChrome(process.platform, nativeTheme.shouldUseDarkColors, initialWindowZoom), width: 1120, height: 800, minWidth: 800, minHeight: 600, show: false, title: "Magnitude", icon: app.isPackaged ? join(process.resourcesPath, "application-icon.png") : join(root, "assets/brand/application-icon.png"), backgroundColor: nativeTheme.shouldUseDarkColors ? slate[925] : slate[50], webPreferences: { preload: join(here, "../preload/preload.mjs"), contextIsolation: true, nodeIntegration: false, sandbox: false, backgroundThrottling: false } })
+    value.webContents.setZoomFactor(initialWindowZoom)
     const isCurrentWindow = () => window === value
     const syncWindowAppearance = () => {
       value.setBackgroundColor(nativeTheme.shouldUseDarkColors ? slate[925] : slate[50])
-      if (process.platform === "win32") value.setTitleBarOverlay(windowControlColors(nativeTheme.shouldUseDarkColors))
+      if (process.platform === "win32") {
+        value.setTitleBarOverlay(windowsTitleBarOverlay(nativeTheme.shouldUseDarkColors, Runtime.runSync(runtime)(SubscriptionRef.get(currentZoom))))
+      }
     }
     nativeTheme.on("updated", syncWindowAppearance)
     value.once("closed", () => nativeTheme.removeListener("updated", syncWindowAppearance))
@@ -600,6 +639,7 @@ const program = Effect.scoped(Effect.gen(function* () {
     })
     value.webContents.on("did-finish-load", () => {
       if (!isCurrentWindow() || exiting) return
+      applyWindowZoom(value, Runtime.runSync(runtime)(SubscriptionRef.get(currentZoom)))
       run(rendererRecovery.responsive)
     })
     value.webContents.session.webRequest.onHeadersReceived((details, callback) => callback({ responseHeaders: {
@@ -670,6 +710,11 @@ const program = Effect.scoped(Effect.gen(function* () {
   )
   Menu.setApplicationMenu(Menu.buildFromTemplate(buildApplicationMenu(process.platform, {
     open: page => run(show(page)), quit: requestQuit,
+    zoom: {
+      in: () => run(persistUiZoom(z => stepUiZoom(z, "in"), true).pipe(Effect.ignore)),
+      out: () => run(persistUiZoom(z => stepUiZoom(z, "out"), true).pipe(Effect.ignore)),
+      reset: () => run(persistUiZoom(() => DEFAULT_UI_ZOOM).pipe(Effect.ignore)),
+    },
     ...(cliLink ? { commandLine: {
       install: () => run(cliResult(Fiber.join(cliLink).pipe(Effect.flatMap(link => link.install)))),
       remove: () => run(cliResult(Fiber.join(cliLink).pipe(Effect.flatMap(link => link.remove)))),

@@ -676,3 +676,48 @@ describe("chat instructions and base system prompt override", () => {
     })
   })
 })
+
+describe("chat font size", () => {
+  it("defaults to default, persists every preset while preserving other config keys, and notifies clients", async () => {
+    const dataDir = fresh()
+    const configPath = join(dataDir, "config.json")
+
+    const initial = await run(dataDir, Effect.flatMap(ServerSettings, s => s.chatFontSize))
+    expect(initial).toEqual({ chatFontSize: "default" })
+
+    writeFileSync(configPath, JSON.stringify({ appearance: "dark", uiZoom: 1.2 }))
+
+    const [saved, pokes] = await run(dataDir, Effect.gen(function* () {
+      const changes = yield* AcnChanges
+      const service = yield* ServerSettings
+      const received = yield* changes.stream.pipe(Stream.take(1), Stream.runCollect, Effect.fork)
+      yield* Effect.sleep("10 millis")
+      const next = yield* service.setChatFontSize("large")
+      return [next, Chunk.toReadonlyArray(yield* received.await.pipe(Effect.flatten))] as const
+    }))
+    expect(saved).toEqual({ chatFontSize: "large" })
+    expect(pokes).toEqual([{ operation: "GetChatFontSize" }])
+    expect(JSON.parse(readFileSync(configPath, "utf8"))).toEqual({
+      appearance: "dark",
+      uiZoom: 1.2,
+      chatFontSize: "large",
+    })
+
+    for (const size of ["small", "default", "large", "xlarge"] as const) {
+      const updated = await run(dataDir, Effect.flatMap(ServerSettings, s => s.setChatFontSize(size)))
+      expect(updated).toEqual({ chatFontSize: size })
+      expect(await run(dataDir, Effect.flatMap(ServerSettings, s => s.chatFontSize))).toEqual({ chatFontSize: size })
+    }
+  })
+
+  it("reports ServerSettingsFailed without modifying config.json when chatFontSize is invalid", async () => {
+    const dataDir = fresh()
+    const configPath = join(dataDir, "config.json")
+    const invalid = '{"chatFontSize":"giant"}'
+    writeFileSync(configPath, invalid)
+
+    const result = await run(dataDir, Effect.flatMap(ServerSettings, s => s.chatFontSize.pipe(Effect.either)))
+    expect(result._tag).toBe("Left")
+    expect(readFileSync(configPath, "utf8")).toBe(invalid)
+  })
+})
