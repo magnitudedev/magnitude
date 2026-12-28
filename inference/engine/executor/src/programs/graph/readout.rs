@@ -279,10 +279,7 @@ impl StoredHead {
         let scope = self.scope();
         Ok(match self {
             Self::Packed { .. } => {
-                let role = WeightRole { scope, kind: WeightKind::Output };
-                let weight = binding.weight(graph, role)?;
-                let (scale, scale_extent) = binding.scale(graph, role)?;
-                ProjectionPorts::Packed { weight, scale, scale_extent }
+                ProjectionPorts::packed(graph, WeightRole { scope, kind: WeightKind::Output }, binding)?
             }
             Self::Progressive { depth, .. } => ProjectionPorts::Progressive {
                 depth,
@@ -340,6 +337,40 @@ pub(crate) enum ProjectionPorts {
         depth: ProgressiveCodeDepth,
         planes: Vec<(ProgressivePlane, NativePort)>,
     },
+}
+
+impl ProjectionPorts {
+    fn packed<G: GraphDraft>(
+        graph: &mut G,
+        role: WeightRole,
+        binding: &mut impl ProjectionBinding<G>,
+    ) -> Result<Self, GraphError> {
+        let weight = binding.weight(graph, role)?;
+        let (scale, scale_extent) = binding.scale(graph, role)?;
+        Ok(Self::Packed { weight, scale, scale_extent })
+    }
+}
+
+pub(crate) struct ShortlistPorts {
+    coarse: ProjectionPorts,
+    coarse_mode: u64,
+}
+
+impl ShortlistPorts {
+    pub(crate) fn of<G: GraphDraft>(
+        shortlist: crate::DraftShortlist,
+        graph: &mut G,
+        scope: WeightScope,
+        exact: &ProjectionPorts,
+        binding: &mut impl ProjectionBinding<G>,
+    ) -> Result<Self, GraphError> {
+        let coarse = if shortlist.is_in_place() {
+            exact.clone()
+        } else {
+            ProjectionPorts::packed(graph, WeightRole { scope, kind: WeightKind::DraftOutput }, binding)?
+        };
+        Ok(Self { coarse, coarse_mode: shortlist.coarse_mode() })
+    }
 }
 
 /// Whether `shape_rows` changes a row with these shaping parameters
@@ -1529,6 +1560,51 @@ impl CheckedProjectionEntries {
     }
 }
 
+pub(crate) struct ShortlistEntries<'a, G: GraphDraft + 'a> {
+    pub coarse: G::Ranged<'a, readout_project_rows::Entry>,
+    pub selection: G::Binding<'a, magnitude_kernels::draft_top_k::Entry>,
+    pub rows: G::Binding<'a, magnitude_kernels::shortlist_token_rows::Entry>,
+    pub compact_select: G::Binding<'a, magnitude_kernels::select_compact_rows::Entry>,
+    pub placement: G::Binding<'a, magnitude_kernels::place_logits_rows::Entry>,
+}
+
+impl<'a> ShortlistEntries<'a, seismic::NativeGraph> {
+    pub(crate) fn prepared(kernels: &'a crate::native::ShortlistReadoutKernels) -> Self {
+        Self {
+            coarse: &kernels.coarse,
+            selection: &kernels.selection,
+            rows: &kernels.rows,
+            compact_select: &kernels.compact_select,
+            placement: &kernels.placement,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct CheckedShortlistEntries {
+    coarse: [(&'static str, Element); 2],
+    fixed: [(&'static str, Element); 0],
+}
+
+impl CheckedShortlistEntries {
+    pub(crate) fn new(shortlist: crate::DraftShortlist, activation: Element) -> Self {
+        Self {
+            coarse: [("OW", shortlist.coarse_element()), ("A", activation)],
+            fixed: [],
+        }
+    }
+
+    pub(crate) fn entries<G: ElementBoundDraft>(&self) -> ShortlistEntries<'_, G> {
+        ShortlistEntries {
+            coarse: G::bind_ranged(&self.coarse[..]),
+            selection: G::bind(&self.fixed[..]),
+            rows: G::bind(&self.fixed[..]),
+            compact_select: G::bind(&self.fixed[..]),
+            placement: G::bind(&self.fixed[..]),
+        }
+    }
+}
+
 /// A projection's extents: `projected` of `rows` hidden rows of width
 /// `hidden`, the first `selected` of which a certified projection selects,
 /// onto `columns` of a `vocabulary`-row table.
@@ -1666,6 +1742,164 @@ pub(crate) fn project_readout<'a, G: GraphDraft + 'a>(
                 (geometry.vocabulary, geometry.hidden), epsilon, softcap)
         }
         _ => Err("readout feature semantics, physical representation, and projection capability disagree".into()),
+    }
+}
+
+pub(crate) fn top_candidates<'a, G: GraphDraft + 'a>(
+    graph: &mut G,
+    entry: G::Binding<'a, magnitude_kernels::draft_top_k::Entry>,
+    logits: &WorkflowTensor,
+    (rows, vocabulary, count): (&Dim, &Dim, &Dim),
+) -> Result<WorkflowTensorView, GraphError> {
+    let dimensions = [("M", rows.clone()), ("V", vocabulary.clone()), ("K", count.clone())];
+    let mut candidates = graph.local_for(entry, "candidates", &dimensions)?;
+    let mut unary = graph.local_for(entry, "unary", &dimensions)?;
+    graph.enqueue::<magnitude_kernels::draft_top_k::Entry>(
+        entry,
+        &dimensions,
+        magnitude_kernels::draft_top_k::WorkflowArgs {
+            logits: logits.into(),
+            candidates: candidates.tensor_mut().into(),
+            unary: unary.tensor_mut().into(),
+        },
+    )?;
+    Ok(candidates.tensor().reshape(&[rows.clone(), count.clone(), Dim::from(2)]))
+}
+
+pub(crate) fn place_logits<'a, G: GraphDraft + 'a>(
+    graph: &mut G,
+    entry: G::Binding<'a, magnitude_kernels::place_logits_rows::Entry>,
+    (scores, token_rows): (&WorkflowTensor, &WorkflowTensor),
+    (rows, vocabulary, columns): (&Dim, &Dim, &Dim),
+) -> Result<WorkflowTensor, GraphError> {
+    let dimensions = [("M", rows.clone()), ("V", vocabulary.clone()), ("S", columns.clone())];
+    let mut logits = graph.local_for(entry, "logits", &dimensions)?;
+    graph.enqueue::<magnitude_kernels::place_logits_rows::Entry>(
+        entry,
+        &dimensions,
+        magnitude_kernels::place_logits_rows::WorkflowArgs {
+            scores: scores.into(),
+            token_rows: token_rows.into(),
+            logits: logits.tensor_mut().into(),
+        },
+    )?;
+    Ok(logits.tensor().clone())
+}
+
+pub(crate) struct Shortlisted {
+    scores: WorkflowTensor,
+    token_rows: WorkflowTensor,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn shortlist_readout<'a, G: GraphDraft + 'a>(
+    graph: &mut G,
+    entries: &ShortlistEntries<'a, G>,
+    exact: ProjectionEntries<'a, G>,
+    (ports, exact_ports): (&ShortlistPorts, &ProjectionPorts),
+    (features, rht_mode): (&WorkflowTensor, u64),
+    geometry: ProjectionGeometry,
+    softcap: Argument<f32>,
+    constants: &mut Vec<crate::programs::native_constants::GraphConstant>,
+) -> Result<Shortlisted, GraphError> {
+    let rows = geometry.projected.clone();
+    let count = Dim::from(crate::shortlist::SHORTLIST_K);
+    let coarse = project_readout(
+        graph,
+        ProjectionEntries::PreparedPacked(entries.coarse),
+        &ports.coarse,
+        ReadoutInput::PreparedFeatures {
+            features,
+            canonical_rows: None,
+            rht_mode,
+            coarse_mode: ports.coarse_mode,
+        },
+        geometry.clone(),
+        Argument::from(0.0),
+        None,
+        constants,
+    )?
+    .logits;
+    let candidates = top_candidates(graph, entries.selection, &coarse, (&rows, &geometry.vocabulary, &count))?;
+    let token_rows = graph
+        .enqueue::<magnitude_kernels::shortlist_token_rows::Entry>(
+            entries.rows,
+            &[("M", rows), ("K", count.clone())],
+            magnitude_kernels::shortlist_token_rows::WorkflowArgs { selected: (&candidates).into() },
+        )?
+        .value;
+    let scores = project_readout(
+        graph,
+        exact,
+        exact_ports,
+        ReadoutInput::PreparedFeatures {
+            features,
+            canonical_rows: Some(&token_rows),
+            rht_mode,
+            coarse_mode: 0,
+        },
+        ProjectionGeometry { columns: count, ..geometry },
+        softcap,
+        None,
+        constants,
+    )?
+    .logits;
+    Ok(Shortlisted { scores, token_rows })
+}
+
+impl Shortlisted {
+    pub(crate) fn select<'a, G: GraphDraft + 'a>(
+        &self,
+        graph: &mut G,
+        entries: &ShortlistEntries<'a, G>,
+        (rows, vocabulary): (&Dim, &Dim),
+        inputs: SelectionInputs,
+        result: WorkflowTensorMut<'_>,
+        confidence: Option<WorkflowTensorMut<'_>>,
+    ) -> Result<SelectionPorts, GraphError> {
+        let dimensions = [
+            ("M", rows.clone()),
+            ("W", (vocabulary + 31u64) / 32u64),
+            ("S", Dim::from(crate::shortlist::SHORTLIST_K)),
+        ];
+        let mut unread;
+        let confidence = match confidence {
+            Some(confidence) => confidence,
+            None => {
+                unread = graph.local_for(entries.compact_select, "confidence", &dimensions)?;
+                unread.tensor_mut().into()
+            }
+        };
+        graph.enqueue::<magnitude_kernels::select_compact_rows::Entry>(
+            entries.compact_select,
+            &dimensions,
+            magnitude_kernels::select_compact_rows::WorkflowArgs {
+                scores: (&self.scores).into(),
+                token_rows: (&self.token_rows).into(),
+                mask: inputs.mask.tensor().into(),
+                constrained: inputs.constrained.tensor().into(),
+                draws: inputs.draws.tensor().into(),
+                result,
+                confidence,
+            },
+        )?;
+        Ok(SelectionPorts {
+            shaping: None,
+            constrained: inputs.constrained,
+            mask: inputs.mask,
+            draws: inputs.draws,
+            temperature: inputs.temperature,
+        })
+    }
+
+    pub(crate) fn place<'a, G: GraphDraft + 'a>(
+        &self,
+        graph: &mut G,
+        entries: &ShortlistEntries<'a, G>,
+        (rows, vocabulary): (&Dim, &Dim),
+    ) -> Result<WorkflowTensor, GraphError> {
+        let columns = Dim::from(crate::shortlist::SHORTLIST_K);
+        place_logits(graph, entries.placement, (&self.scores, &self.token_rows), (rows, vocabulary, &columns))
     }
 }
 

@@ -2694,8 +2694,8 @@ impl ExecutionPlanDraft {
         // when the expert bank is streamed (`bank_slots < max_slots`), compare
         // the marginal decode-step miss time saved by returning `DraftOutput`'s
         // bytes to the bank against the maximum DRAM readout speedup of reading
-        // `DraftOutput` instead of `Target::Output`. Elide `DraftOutput` when
-        // displaced bank residency costs more per step than it saves.
+        // `DraftOutput` instead of the `Output` it copies. Elide `DraftOutput`
+        // when displaced bank residency costs more per step than it saves.
         let mut elide_shortlist = false;
         if whole.load().has_draft_shortlist() {
             let bank_slots = slots_within(chosen_serving_room, (points[0], *ceiling), &reserved)?;
@@ -2704,9 +2704,9 @@ impl ExecutionPlanDraft {
                     .load()
                     .draft_shortlist_bytes()
                     .map_err(PlanError::ResourcePlanning)?;
-                let target_output_bytes = whole
+                let source_bytes = whole
                     .load()
-                    .target_output_bytes()
+                    .draft_shortlist_source_bytes()
                     .map_err(PlanError::ResourcePlanning)?;
                 if let (Some(next_slots), Some(dram_bps)) = (
                     points.iter().copied().find(|&s| s > bank_slots),
@@ -2728,7 +2728,7 @@ impl ExecutionPlanDraft {
                             _ => 1.0,
                         };
                         let shortlist_saving =
-                            target_output_bytes.saturating_sub(shortlist_bytes) as f64 / dram_bps / tokens_per_readout;
+                            source_bytes.saturating_sub(shortlist_bytes) as f64 / dram_bps / tokens_per_readout;
                         if residency_penalty > shortlist_saving {
                             let elided_bytes = price_mandatory(whole, points[0], true)?;
                             if elided_bytes <= fits_within {

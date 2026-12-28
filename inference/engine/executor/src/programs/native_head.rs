@@ -68,8 +68,8 @@ use crate::{
         native_target_graph::{
             complete, selection_scores,
             BankPort, CheckedLandingEntries, GatheredTable, GraphPark, GraphTimeline, GraphWeights,
-            LandedReadPorts, LandingEntries, PlannedWeights, TARGET_TABLE, WeightPart, WeightPort,
-            weight,
+            LandedReadPorts, LandingEntries, PlannedWeights, RegisteredPorts, TARGET_TABLE, WeightPart,
+            WeightPort, weight,
         },
     },
 };
@@ -84,9 +84,8 @@ use magnitude_kernels::constants::{
     VERIFY_ROWS,
 };
 use magnitude_kernels::{
-    attention_project, block_fwht_256, draft_rows, draft_top_k, feature_copy, guess_chain,
-    place_logits_rows, readout_features_rows, readout_project_rows, sample_rows,
-    select_compact_rows, shape_rows, shortlist_token_rows, token_confidence,
+    attention_project, block_fwht_256, draft_rows, feature_copy, guess_chain,
+    readout_features_rows, sample_rows, shape_rows, token_confidence,
 };
 use magnitude_state::LayerRef;
 use seismic::{
@@ -421,21 +420,13 @@ struct HeadGraphEntries<'a, G: GraphDraft + 'a> {
     features: G::Binding<'a, readout_features_rows::Entry>,
     projection_rht: Option<G::Binding<'a, block_fwht_256::Entry>>,
     logits: readout::ProjectionEntries<'a, G>,
-    shortlist: Option<ShortlistEntries<'a, G>>,
+    shortlist: Option<readout::ShortlistEntries<'a, G>>,
     shape: G::Binding<'a, shape_rows::Entry>,
     sample: G::Binding<'a, sample_rows::Entry>,
     /// A drafting graph's proposals' confidences.
     confidence: G::Binding<'a, token_confidence::Entry>,
     /// Of a load that fronts, the chain at its front graphs' tail.
     chain: Option<G::Binding<'a, guess_chain::Entry>>,
-}
-
-struct ShortlistEntries<'a, G: GraphDraft + 'a> {
-    coarse: G::Ranged<'a, readout_project_rows::Entry>,
-    selection: G::Binding<'a, draft_top_k::Entry>,
-    rows: G::Binding<'a, shortlist_token_rows::Entry>,
-    compact_select: G::Binding<'a, select_compact_rows::Entry>,
-    placement: G::Binding<'a, place_logits_rows::Entry>,
 }
 
 enum HeadFeedForwardEntries<'a, G: GraphDraft + 'a> {
@@ -481,13 +472,7 @@ impl<'a> HeadGraphEntries<'a, NativeGraph> {
             features: &block.features,
             projection_rht: block.projection_rht.as_ref(),
             logits: readout::ProjectionEntries::prepared(&block.logits),
-            shortlist: block.shortlist.as_ref().map(|shortlist| ShortlistEntries {
-                coarse: &shortlist.coarse,
-                selection: &shortlist.selection,
-                rows: &shortlist.rows,
-                compact_select: &shortlist.compact_select,
-                placement: &shortlist.placement,
-            }),
+            shortlist: block.shortlist.as_ref().map(readout::ShortlistEntries::prepared),
             shape: &head.shape,
             sample: &head.sample,
             confidence: &head.confidence,
@@ -510,7 +495,7 @@ struct CheckedHeadEntries {
     features: [(&'static str, Element); 2],
     projection_rht: Option<[(&'static str, Element); 1]>,
     logits: readout::CheckedProjectionEntries,
-    shortlist: Option<[(&'static str, Element); 2]>,
+    shortlist: Option<readout::CheckedShortlistEntries>,
     selection: [(&'static str, Element); 0],
     /// Whether its front graphs' selections feed the chain
     /// (`ModelLoadPlan::fronts`), beside its transactions' proposals.
@@ -573,7 +558,7 @@ impl CheckedHeadEntries {
             ),
             shortlist: binding
                 .shortlist
-                .map(|shortlist| [("OW", shortlist.coarse_element()), ("A", binding.activation)]),
+                .map(|shortlist| readout::CheckedShortlistEntries::new(shortlist, binding.activation)),
             selection: [],
             fronts: load.chains_front(),
         })
@@ -603,13 +588,7 @@ impl CheckedHeadEntries {
             features: G::bind(&self.features),
             projection_rht: self.projection_rht.as_ref().map(|rht| G::bind(&rht[..])),
             logits: self.logits.entries(),
-            shortlist: self.shortlist.as_ref().map(|coarse| ShortlistEntries {
-                coarse: G::bind_ranged(coarse),
-                selection: G::bind(&self.selection),
-                rows: G::bind(&self.selection),
-                compact_select: G::bind(&self.selection),
-                placement: G::bind(&self.selection),
-            }),
+            shortlist: self.shortlist.as_ref().map(readout::CheckedShortlistEntries::entries),
             shape: G::bind(&self.selection),
             sample: G::bind(&self.selection),
             confidence: G::bind(&self.selection),
@@ -1199,31 +1178,20 @@ fn head_graph_draft<'a, G: GraphDraft + 'a>(
             drafting.projection.ports(&mut graph, drafting.certified, &mut readout::PlannedPorts(planned))
         })
         .transpose()?;
-    let shortlist_projection = match topology.drafting.and_then(|drafting| drafting.shortlist) {
-        Some(crate::DraftShortlist::Separate(_)) => {
-            let role = WeightRole {
-                scope: head,
-                kind: WeightKind::DraftOutput,
-            };
-            let port = crate::programs::native_target_graph::weight_port(
+    let shortlist_projection = topology
+        .drafting
+        .and_then(|drafting| drafting.shortlist)
+        .zip(projection.as_ref())
+        .map(|(shortlist, exact)| {
+            readout::ShortlistPorts::of(
+                shortlist,
                 &mut graph,
-                planned,
-                role,
-                crate::programs::native_target_graph::WeightPart::Values,
-                &mut weights,
-            )?;
-            let empty_scale = GraphConstant::f32(&mut graph, &[])?;
-            let scale = empty_scale.port().clone();
-            constants.push(empty_scale);
-            Some(readout::ProjectionPorts::Packed {
-                weight: port,
-                scale,
-                scale_extent: Dim::from(0),
-            })
-        }
-        Some(crate::DraftShortlist::InPlaceElastic(_)) => projection.clone(),
-        None => None,
-    };
+                head,
+                exact,
+                &mut RegisteredPorts { weights: planned, ports: &mut weights, constants: &mut constants },
+            )
+        })
+        .transpose()?;
 
     let entry_dims = [
         ("M", entry_rows.clone()),
@@ -1540,7 +1508,7 @@ struct HeadPassContext<'r, 'a, G: GraphDraft + 'a> {
     /// Its selecting passes' projection and selections, and what the
     /// selections feed ([`Selecting`]).
     projection: Option<&'r readout::ProjectionPorts>,
-    shortlist: Option<&'r readout::ProjectionPorts>,
+    shortlist: Option<&'r readout::ShortlistPorts>,
     selections: Option<&'r NativePort>,
     selecting: &'r Selecting<'a, G>,
 }
@@ -2107,21 +2075,12 @@ fn pass_selection<'a, G: GraphDraft + 'a>(
     } = if let (Some(shortlist_entries), Some(shortlist_ports)) =
         (&entries.shortlist, context.shortlist)
     {
-        let coarse_mode = context
-            .topology
-            .drafting
-            .and_then(|drafting| drafting.shortlist)
-            .map_or(0, crate::DraftShortlist::coarse_mode);
-        let coarse_logits = readout::project_readout(
+        let shortlisted = readout::shortlist_readout(
             graph,
-            readout::ProjectionEntries::PreparedPacked(shortlist_entries.coarse),
-            shortlist_ports,
-            readout::ReadoutInput::PreparedFeatures {
-                features: projection_features,
-                canonical_rows: None,
-                rht_mode: fused_projection_rht,
-                coarse_mode,
-            },
+            shortlist_entries,
+            projection_entries,
+            (shortlist_ports, projection),
+            (projection_features, fused_projection_rht),
             readout::ProjectionGeometry {
                 rows: rows.clone(),
                 projected: slots.clone(),
@@ -2131,136 +2090,29 @@ fn pass_selection<'a, G: GraphDraft + 'a>(
                 columns: vocabulary.clone(),
             },
             Argument::from(0.0),
-            None,
             constants,
-        )?
-        .logits;
-        let k = Dim::from(crate::shortlist::SHORTLIST_K);
-        let top_dims = [
-            ("M", slots.clone()),
-            ("V", vocabulary.clone()),
-            ("K", k.clone()),
-        ];
-        let candidates_port = graph.local_for(shortlist_entries.selection, "candidates", &top_dims)?;
-        let unary_port = graph.local_for(shortlist_entries.selection, "unary", &top_dims)?;
-        let mut candidates = candidates_port.tensor().clone();
-        let mut unary = unary_port.tensor().clone();
-        graph.enqueue(
-            shortlist_entries.selection,
-            &top_dims,
-            draft_top_k::WorkflowArgs {
-                logits: (&coarse_logits).into(),
-                candidates: (&mut candidates).into(),
-                unary: (&mut unary).into(),
-            },
         )?;
-        let token_rows = graph
-            .enqueue(
-                shortlist_entries.rows,
-                &[("M", slots.clone()), ("K", k.clone())],
-                shortlist_token_rows::WorkflowArgs {
-                    selected: (&candidates.reshape(&[slots.clone(), k.clone(), Dim::from(2)])).into(),
-                },
-            )?
-            .value;
-        let compact = readout::project_readout(
-            graph,
-            projection_entries,
-            projection,
-            readout::ReadoutInput::PreparedFeatures {
-                features: projection_features,
-                canonical_rows: Some(&token_rows),
-                rht_mode: fused_projection_rht,
-                coarse_mode: 0,
-            },
-            readout::ProjectionGeometry {
-                rows: rows.clone(),
-                projected: slots.clone(),
-                selected: Dim::from(0),
-                vocabulary: vocabulary.clone(),
-                hidden: hidden.clone(),
-                columns: k.clone(),
-            },
-            Argument::from(0.0),
-            None,
-            constants,
-        )?
-        .logits;
         if !context.topology.passes.shaped {
             let inputs = readout::selection_inputs(graph, entries.sample, slots, vocabulary)?;
-            let mut result = selections
-                .tensor()
-                .slice_leading(slots * pass, slots * (pass + 1));
-            let select_dims = [
-                ("M", slots.clone()),
-                ("W", (vocabulary + 31u64) / 32u64),
-                ("S", k),
-            ];
-            match context.selecting {
-                Selecting::Proposals { confidence, .. } => {
-                    let mut confidence =
-                        confidence.slice_leading(slots * pass, slots * (pass + 1));
-                    graph.enqueue(
-                        shortlist_entries.compact_select,
-                        &select_dims,
-                        select_compact_rows::WorkflowArgs {
-                            scores: (&compact).into(),
-                            token_rows: (&token_rows).into(),
-                            mask: inputs.mask.tensor().into(),
-                            constrained: inputs.constrained.tensor().into(),
-                            draws: inputs.draws.tensor().into(),
-                            result: (&mut result).into(),
-                            confidence: (&mut confidence).into(),
-                        },
-                    )?;
-                }
-                Selecting::Chain(_) | Selecting::Causal => {
-                    let mut confidence = graph.local_for(
-                        shortlist_entries.compact_select,
-                        "confidence",
-                        &select_dims,
-                    )?;
-                    graph.enqueue(
-                        shortlist_entries.compact_select,
-                        &select_dims,
-                        select_compact_rows::WorkflowArgs {
-                            scores: (&compact).into(),
-                            token_rows: (&token_rows).into(),
-                            mask: inputs.mask.tensor().into(),
-                            constrained: inputs.constrained.tensor().into(),
-                            draws: inputs.draws.tensor().into(),
-                            result: (&mut result).into(),
-                            confidence: confidence.tensor_mut().into(),
-                        },
-                    )?;
-                }
-            }
-            return Ok(Some(SelectionPorts {
-                shaping: None,
-                constrained: inputs.constrained,
-                mask: inputs.mask,
-                draws: inputs.draws,
-                temperature: inputs.temperature,
-            }));
+            let range = (slots * pass, slots * (pass + 1));
+            let mut result = selections.tensor().slice_leading(range.0.clone(), range.1.clone());
+            let mut confidence = match context.selecting {
+                Selecting::Proposals { confidence, .. } => Some(confidence.slice_leading(range.0, range.1)),
+                Selecting::Chain(_) | Selecting::Causal => None,
+            };
+            return shortlisted
+                .select(
+                    graph,
+                    shortlist_entries,
+                    (slots, vocabulary),
+                    inputs,
+                    (&mut result).into(),
+                    confidence.as_mut().map(Into::into),
+                )
+                .map(Some);
         }
-        let placement_dims = [
-            ("M", slots.clone()),
-            ("V", vocabulary.clone()),
-            ("S", k),
-        ];
-        let logits_port = graph.local_for(shortlist_entries.placement, "logits", &placement_dims)?;
-        let mut placed = logits_port.tensor().clone();
-        graph.enqueue(
-            shortlist_entries.placement,
-            &placement_dims,
-            place_logits_rows::WorkflowArgs {
-                scores: (&compact).into(),
-                token_rows: (&token_rows).into(),
-                logits: (&mut placed).into(),
-            },
-        )?;
         readout::Readout {
-            logits: placed,
+            logits: shortlisted.place(graph, shortlist_entries, (slots, vocabulary))?,
             certified: None,
         }
     } else {

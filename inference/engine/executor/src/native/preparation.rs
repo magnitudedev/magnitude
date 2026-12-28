@@ -5615,47 +5615,15 @@ impl<'a> Preparation<'a> {
         };
         let logits = qualified.or(logits);
         let shortlist = match b.shortlist {
-            Some(shortlist_plan) => {
-                let (coarse_scope, coarse_kind) = if shortlist_plan.is_in_place() {
-                    (WeightScope::Target, WeightKind::Output)
-                } else {
-                    (head_scope(head_index), WeightKind::DraftOutput)
-                };
-                let coarse = self.with_served_rows(head_readout_served.clone(), |this| {
-                    this.projection(PreparedProjectionTuning {
-                        scope: coarse_scope,
-                        kind: coarse_kind,
-                        weight: shortlist_plan.coarse_element(),
-                        activation: b.activation,
-                        rows: None,
-                        columns: None,
-                        indexed: false,
-                        softcap: 0.0,
-                        rht: b.fused_projection_rht(),
-                        coarse: shortlist_plan.coarse_mode(),
-                    })
-                })?;
-                let selection = fixed!(self.spec, draft_top_k, "head shortlist");
-                let rows = fixed!(self.spec, shortlist_token_rows, "head shortlist");
-                let compact_select = fixed!(self.spec, select_compact_rows, "head shortlist");
-                let placement = fixed!(self.spec, place_logits_rows, "head shortlist");
-                match (coarse, selection, rows, compact_select, placement) {
-                    (
-                        Some(coarse),
-                        Some(selection),
-                        Some(rows),
-                        Some(compact_select),
-                        Some(placement),
-                    ) => Some(super::ShortlistReadoutKernels {
-                        coarse,
-                        selection,
-                        rows,
-                        compact_select,
-                        placement,
-                    }),
-                    _ => None,
-                }
-            }
+            Some(shortlist) => self.with_served_rows(head_readout_served.clone(), |this| {
+                this.shortlist_readout(
+                    shortlist,
+                    (head_scope(head_index), WeightScope::Target),
+                    b.activation,
+                    None,
+                    b.fused_projection_rht(),
+                )
+            })?,
             None => None,
         };
         let projection_rht = match b
@@ -5672,6 +5640,49 @@ impl<'a> Preparation<'a> {
             None => Some(None),
         };
         Ok((features, logits, shortlist, projection_rht))
+    }
+
+    fn shortlist_readout(
+        &mut self,
+        shortlist: crate::DraftShortlist,
+        (copy_scope, projection_scope): (WeightScope, WeightScope),
+        activation: Element,
+        vocabulary: Option<u64>,
+        rht: u64,
+    ) -> Result<Option<super::ShortlistReadoutKernels>, CatalogFailure> {
+        let (scope, kind) = if shortlist.is_in_place() {
+            (projection_scope, WeightKind::Output)
+        } else {
+            (copy_scope, WeightKind::DraftOutput)
+        };
+        let coarse = self.projection(PreparedProjectionTuning {
+            scope,
+            kind,
+            weight: shortlist.coarse_element(),
+            activation,
+            rows: vocabulary,
+            columns: None,
+            indexed: false,
+            softcap: 0.0,
+            rht,
+            coarse: shortlist.coarse_mode(),
+        })?;
+        let selection = fixed!(self.spec, draft_top_k, "shortlist");
+        let rows = fixed!(self.spec, shortlist_token_rows, "shortlist");
+        let compact_select = fixed!(self.spec, select_compact_rows, "shortlist");
+        let placement = fixed!(self.spec, place_logits_rows, "shortlist");
+        Ok(match (coarse, selection, rows, compact_select, placement) {
+            (Some(coarse), Some(selection), Some(rows), Some(compact_select), Some(placement)) => {
+                Some(super::ShortlistReadoutKernels {
+                    coarse,
+                    selection,
+                    rows,
+                    compact_select,
+                    placement,
+                })
+            }
+            _ => None,
+        })
     }
 
     fn head(&mut self, head_plan: &HeadProgramPlan) -> Result<(), CatalogFailure> {
@@ -5930,9 +5941,13 @@ impl<'a> Preparation<'a> {
             head.width,
             (1, head.width),
         )?;
-        let compact_columns = head.clustered.as_ref().map(|cluster| {
-            cluster.selected_clusters * (cluster.token_order.len() as u64 / cluster.clusters)
-        });
+        let compact_columns = head
+            .clustered
+            .as_ref()
+            .map(|cluster| {
+                cluster.selected_clusters * (cluster.token_order.len() as u64 / cluster.clusters)
+            })
+            .or(head.shortlist.map(|_| crate::shortlist::SHORTLIST_K));
         let projection = match head.projection {
             ReadoutHead::Packed { weight, .. } | ReadoutHead::Qualified { weight, .. } => self
                 .projection(PreparedProjectionTuning {
@@ -5942,14 +5957,14 @@ impl<'a> Preparation<'a> {
                     activation,
                     rows: None,
                     columns: compact_columns,
-                    indexed: head.clustered.is_some(),
+                    indexed: compact_columns.is_some(),
                     softcap: 0.0,
                     rht: 0,
                     coarse: 0,
                 })?
                 .map(ProjectionKernels::PreparedPacked),
         };
-        let qualified = if head.clustered.is_none() {
+        let qualified = if compact_columns.is_none() {
             self.qualified_readout(
                 head_scope(0),
                 head_scope(0),
@@ -6000,12 +6015,19 @@ impl<'a> Preparation<'a> {
             }
             None => None,
         };
+        let shortlist = match head.shortlist {
+            Some(shortlist) => {
+                self.shortlist_readout(shortlist, (head_scope(0), head_scope(0)), activation, None, 0)?
+            }
+            None => None,
+        };
         let kernels = self.shared_head_kernels();
         kernels.join = join;
         kernels.input = input;
         kernels.features = features;
         kernels.projection = projection;
         kernels.clustered = clustered;
+        kernels.shortlist = shortlist;
         kernels.chain = chain;
         Ok(())
     }
@@ -6238,45 +6260,15 @@ impl<'a> Preparation<'a> {
                             .map(|kernels| kernels.map(ProjectionKernels::PreparedPacked)),
                     }
                 })?;
-                let (coarse_scope, coarse_kind) = if shortlist_plan.is_in_place() {
-                    (draft_plan.projection_scope(), WeightKind::Output)
-                } else {
-                    (WeightScope::Draft, WeightKind::DraftOutput)
-                };
-                let coarse = self.with_served_rows(readout_served.clone(), |this| {
-                    this.projection(PreparedProjectionTuning {
-                        scope: coarse_scope,
-                        kind: coarse_kind,
-                        weight: shortlist_plan.coarse_element(),
-                        activation: draft_plan.activation(),
-                        rows: Some(this.drafter_vocabulary),
-                        columns: None,
-                        indexed: false,
-                        softcap: 0.0,
-                        rht: fused_projection_rht,
-                        coarse: shortlist_plan.coarse_mode(),
-                    })
+                let shortlist = self.with_served_rows(readout_served.clone(), |this| {
+                    this.shortlist_readout(
+                        shortlist_plan,
+                        (WeightScope::Draft, draft_plan.projection_scope()),
+                        draft_plan.activation(),
+                        Some(this.drafter_vocabulary),
+                        fused_projection_rht,
+                    )
                 })?;
-                let selection = fixed!(self.spec, draft_top_k, "draft shortlist");
-                let rows = fixed!(self.spec, shortlist_token_rows, "draft shortlist");
-                let compact_select = fixed!(self.spec, select_compact_rows, "draft shortlist");
-                let placement = fixed!(self.spec, place_logits_rows, "draft shortlist");
-                let shortlist = match (coarse, selection, rows, compact_select, placement) {
-                    (
-                        Some(coarse),
-                        Some(selection),
-                        Some(rows),
-                        Some(compact_select),
-                        Some(placement),
-                    ) => Some(super::ShortlistReadoutKernels {
-                        coarse,
-                        selection,
-                        rows,
-                        compact_select,
-                        placement,
-                    }),
-                    _ => None,
-                };
                 (head, shortlist_features, shortlist)
             }
             None if needs_external_projection_rht => {

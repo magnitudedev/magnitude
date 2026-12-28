@@ -674,6 +674,7 @@ pub struct SharedHeadProgramPlan {
     /// The head's own vocabulary table.
     pub projection: ReadoutHead,
     pub clustered: Option<ClusteredReadoutPlan>,
+    pub shortlist: Option<DraftShortlist>,
     pub chain: ScalableWeight,
     pub activation: Element,
 }
@@ -1369,21 +1370,11 @@ pub(super) fn derive_program_plan(
                             },
                             projection,
                             projection_input_basis,
-                            shortlist: weights
-                                .iter()
-                                .find(|weight| {
-                                    weight.role
-                                        == WeightRole {
-                                            scope,
-                                            kind: WeightKind::DraftOutput,
-                                        }
-                                })
-                                .map(|weight| DraftShortlist::Separate(weight.resident))
-                                .or_else(|| {
-                                    (index == 0 && CausalHeadBlock::of(head, head_block).is_ok())
-                                        .then(|| in_place_elastic_shortlist(target, projection))
-                                        .flatten()
-                                }),
+                            shortlist: separate_shortlist(weights, scope).or_else(|| {
+                                (index == 0 && CausalHeadBlock::of(head, head_block).is_ok())
+                                    .then(|| in_place_elastic_shortlist(target, projection))
+                                    .flatten()
+                            }),
                             activation: active_element,
                         });
                     }
@@ -1510,9 +1501,18 @@ fn shared_head_program_plan(
                 token_order: token_order.clone(),
             }),
         },
+        shortlist: separate_shortlist(weights, scope),
         chain: planned_scalable(weights, scope, WeightKind::HeadChainProjection)?,
         activation,
     })
+}
+
+fn separate_shortlist(weights: &[WeightPlan], scope: WeightScope) -> Option<DraftShortlist> {
+    let role = WeightRole { scope, kind: WeightKind::DraftOutput };
+    weights
+        .iter()
+        .find(|weight| weight.role == role)
+        .map(|weight| DraftShortlist::Separate(weight.resident))
 }
 
 /// Zero-VRAM in-place Elastic coarse shortlist (`el6` -> `P0+P1`, `el8` -> `P0..P3`)
@@ -1656,21 +1656,11 @@ fn draft_program_plan(
             DraftMethod::LiLiCorr { corrector } => corrector.top_k <= crate::shortlist::SHORTLIST_K,
             _ => true,
         };
-    let shortlist = weights
-        .iter()
-        .find(|weight| {
-            weight.role
-                == WeightRole {
-                    scope: WeightScope::Draft,
-                    kind: WeightKind::DraftOutput,
-                }
-        })
-        .map(|weight| DraftShortlist::Separate(weight.resident))
-        .or_else(|| {
-            admits_in_place_shortlist
-                .then(|| in_place_elastic_shortlist(target, projection))
-                .flatten()
-        });
+    let shortlist = separate_shortlist(weights, WeightScope::Draft).or_else(|| {
+        admits_in_place_shortlist
+            .then(|| in_place_elastic_shortlist(target, projection))
+            .flatten()
+    });
     let convolutions = draft
         .convolutions
         .as_ref()

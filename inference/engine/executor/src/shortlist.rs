@@ -1,14 +1,14 @@
 //! Narrow coarse vocabulary projection (`ImportTransform::Shortlist`) for
 //! draft-head shortlist readout.
 //!
-//! A draft head that projects through the target's full-precision vocabulary
-//! table (`q5k`, `q6k`, `q8_0`, `bf16`, etc.) runs sequential `M = 1` draft
-//! passes whose DRAM cost is dominated by reading the entire vocabulary table
-//! per pass. A `Shortlist` weight stores a narrow 2-bit (`gguf_q2_0` /
-//! `q2g64`, 2.25 bits/value) coarse copy of the target's vocabulary table:
+//! A draft head that projects through a full-precision vocabulary table, the
+//! target's or its own (`q5k`, `q6k`, `q8_0`, `bf16`, etc.), runs sequential
+//! `M = 1` draft passes whose DRAM cost is dominated by reading the entire
+//! vocabulary table per pass. A `Shortlist` weight stores a narrow 2-bit
+//! (`gguf_q2_0` / `q2g64`, 2.25 bits/value) coarse copy of that table:
 //! each draft pass scans the coarse copy to select the top [`SHORTLIST_K`]
 //! candidate tokens (`draft_top_k` -> `shortlist_token_rows`), then evaluates
-//! the **exact** target vocabulary rows for those candidates via gathered
+//! the **exact** vocabulary rows for those candidates via gathered
 //! `readout_project_rows` (`I = 1`) and `place_logits_rows`.
 //!
 //! Because draft tokens are strictly proposals verified by the exact target

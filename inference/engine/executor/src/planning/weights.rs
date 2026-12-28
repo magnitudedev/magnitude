@@ -3878,8 +3878,8 @@ impl ModelLoadPlan {
                 if let Some(shortlist) = plan_head_shortlist(
                     definition,
                     head,
-                    &target,
-                    &target_index,
+                    (&target, &target_index),
+                    (&plans, tensors),
                     target_form,
                     layout,
                 )? {
@@ -4144,20 +4144,29 @@ impl ModelLoadPlan {
         Ok(total)
     }
 
-    /// Storage bytes of the target's `Output` projection (`0` if absent).
-    pub fn target_output_bytes(&self) -> Result<u64, String> {
-        let role = WeightRole {
-            scope: WeightScope::Target,
-            kind: WeightKind::Output,
-        };
-        match self.target_weight(role) {
+    /// Storage bytes of the `Output` projection the `DraftOutput`
+    /// coarse-shortlist weight copies (`0` without a copy).
+    pub fn draft_shortlist_source_bytes(&self) -> Result<u64, String> {
+        let copy = self
+            .head()
+            .into_iter()
+            .flatten()
+            .find(|weight| weight.role.kind == WeightKind::DraftOutput);
+        let source = copy.and_then(|copy| {
+            self.weights().find(|weight| {
+                weight.role.kind == WeightKind::Output
+                    && weight.component == copy.component
+                    && weight.descriptor.name == copy.descriptor.name
+            })
+        });
+        match source {
             Some(weight) => self.weight_storage_bytes(weight),
             None => Ok(0),
         }
     }
 
     /// Drop any optional `DraftOutput` coarse-shortlist weight so the drafter
-    /// falls back to the target's `Output` projection when the streamed expert
+    /// falls back to the `Output` projection it copies when the streamed expert
     /// bank residency it displaces outweighs its readout speedup.
     pub fn without_draft_shortlist(mut self) -> Self {
         if let Some(head) = &mut self.head {
@@ -5902,32 +5911,35 @@ fn narrow_draft_dense_weights(
     Ok(())
 }
 
-/// Plan a narrow 2-bit coarse shortlist copy of the target's `Output`
-/// projection for a causal draft head that projects through the target's
-/// full-precision vocabulary table (`VocabularyProjection::Target`,
-/// `ProposalReadoutPolicy::Full`).
+/// Plan a narrow 2-bit coarse shortlist copy of the full-precision vocabulary
+/// table a draft head projects through whole (`ProposalReadoutPolicy::Full`):
+/// the target's `Output` for a causal head (`VocabularyProjection::Target`),
+/// the table among its `own` weights for a head reading target history
+/// (`VocabularyProjection::Own`).
 fn plan_head_shortlist(
     definition: &ModelDefinition,
     head: &magnitude_family_contracts::Head,
-    target: &[WeightPlan],
-    target_index: &TensorIndex<'_>,
+    (target, target_index): (&[WeightPlan], &TensorIndex<'_>),
+    (own, own_index): (&[WeightPlan], &TensorIndex<'_>),
     form: ResidentForm,
     layout: seismic::Layout,
 ) -> Result<Option<WeightPlan>, String> {
+    let scope = WeightScope::HeadBlock(0);
     let Some(block) = head.blocks.first() else {
         return Ok(None);
     };
-    if operators::CausalHeadBlock::of(head, block).is_err() {
-        return Ok(None);
+    if operators::CausalHeadBlock::of(head, block).is_ok() {
+        return plan_target_output_shortlist(definition, scope, target, target_index, form, layout);
     }
-    plan_target_output_shortlist(
-        definition,
-        WeightScope::HeadBlock(0),
-        target,
-        target_index,
-        form,
-        layout,
-    )
+    let reads_own_table = matches!(
+        operators::head_form(head, &definition.decoder),
+        Ok(operators::HeadForm::Shared(shared))
+            if matches!(shared.readout.policy, magnitude_family_contracts::ProposalReadoutPolicy::Full)
+    );
+    match planned_output(own, scope).filter(|_| reads_own_table) {
+        Some(table) => plan_output_shortlist(scope, table, own_index, form, layout),
+        None => Ok(None),
+    }
 }
 
 /// Plan a narrow 2-bit coarse shortlist copy of the target's `Output`
@@ -5962,6 +5974,11 @@ fn plan_draft_shortlist(
     )
 }
 
+fn planned_output(weights: &[WeightPlan], scope: WeightScope) -> Option<&WeightPlan> {
+    let role = WeightRole { scope, kind: WeightKind::Output };
+    weights.iter().find(|weight| weight.role == role)
+}
+
 /// Shared planner for a narrow 2-bit coarse shortlist copy of `Target::Output`
 /// bound at `scope / WeightKind::DraftOutput`. Skipped when the target output
 /// is progressive-eligible (`Q8_0` without softcap, which replaces packed
@@ -5977,27 +5994,9 @@ fn plan_target_output_shortlist(
     form: ResidentForm,
     layout: seismic::Layout,
 ) -> Result<Option<WeightPlan>, String> {
-    let Some(output) = target.iter().find(|weight| {
-        weight.role
-            == WeightRole {
-                scope: WeightScope::Target,
-                kind: WeightKind::Output,
-            }
-    }) else {
+    let Some(output) = planned_output(target, WeightScope::Target) else {
         return Ok(None);
     };
-    if output.resident.has_trellis_residual() {
-        return Ok(None);
-    }
-    let mut transforms = output.descriptor.transforms.clone();
-    transforms.push(ImportTransform::Shortlist);
-    let mut descriptor = WeightDescriptor {
-        transforms,
-        ..output.descriptor.clone()
-    };
-    if !descriptor.is_shortlist() || output.upload != output.source {
-        return Ok(None);
-    }
     // Progressive planes replace packed `Target::Output`, leaving no packed
     // table for shortlist exact refinement. Progressive planes are only offered
     // when `Target::Output` has no import transforms (`select`).
@@ -6013,6 +6012,28 @@ fn plan_target_output_shortlist(
     if progressive_eligible {
         return Ok(None);
     }
+    plan_output_shortlist(scope, output, target_index, form, layout)
+}
+
+fn plan_output_shortlist(
+    scope: WeightScope,
+    output: &WeightPlan,
+    tensors: &TensorIndex<'_>,
+    form: ResidentForm,
+    layout: seismic::Layout,
+) -> Result<Option<WeightPlan>, String> {
+    if output.resident.has_trellis_residual() {
+        return Ok(None);
+    }
+    let mut transforms = output.descriptor.transforms.clone();
+    transforms.push(ImportTransform::Shortlist);
+    let mut descriptor = WeightDescriptor {
+        transforms,
+        ..output.descriptor.clone()
+    };
+    if !descriptor.is_shortlist() || output.upload != output.source {
+        return Ok(None);
+    }
     if !crate::shortlist::benefits_from_shortlist(output.source, &output.shape) {
         return Ok(None);
     }
@@ -6020,9 +6041,9 @@ fn plan_target_output_shortlist(
     let Some(resident) = resident_storage(upload, ScaledActivations::Rounded, form.activation, layout) else {
         return Ok(None);
     };
-    let stored = target_index.get(&output.descriptor.name).ok_or_else(|| {
+    let stored = tensors.get(&output.descriptor.name).ok_or_else(|| {
         format!(
-            "target output weight {:?} is missing from the target manifest",
+            "output weight {:?} is missing from its component's manifest",
             output.descriptor.name
         )
     })?;
