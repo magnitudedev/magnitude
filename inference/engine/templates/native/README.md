@@ -344,6 +344,15 @@ in `lfm2.cpp`, `kimi-k2.cpp`, `qwen3-coder.cpp`, and `chat-auto-parser-generator
 `LFM2.5-1.2B-Thinking` and `Kimi-K2-Thinking`) no longer mutate the compiled parser on
 `enable_thinking: false` (#918).
 
+Patch 0060 aligns `parse_class` in `common/json-schema-to-grammar.cpp` with ECMA-262 Annex B
+`CharacterRangeOrUnion` when `-` is adjacent to a character class shorthand escape (`\d`, `\w`,
+`\s`) so native GBNF grammar construction agrees with `inference/engine/chat/src/schema.rs` (#920).
+When a class shorthand escape is followed by `-` and another atom before `]`, `parse_class` now
+consumes `-` and the right atom as literal union members rather than letting the right atom start a
+subsequent range (such as `[\d-a-f]` or `[\w--f]`), and when a single atom is followed by `-` and a
+class shorthand escape (such as `[a-\d]` or `[0-\d]`), it emits both operands and literal `-` as
+union members instead of throwing `Unsupported`.
+
 To refresh the extraction, use the provenance record and patch series in a maintainer workflow,
 then check in the resulting patched sources. Source preparation is deliberately not part of a
 consumer build.
