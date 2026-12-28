@@ -1157,6 +1157,14 @@ impl QueueSubmission {
         }
     }
 
+    fn ended(&self) -> Result<(), ExecutionError> {
+        match self {
+            Self::Measured(submission) => submission.ended(),
+            Self::Timed(submission) => submission.ended(),
+            Self::Unmeasured(submission) => submission.ended(),
+        }
+    }
+
     fn handed(&self) -> Option<(std::time::Instant, std::time::Instant)> {
         match self {
             Self::Measured(submission) => submission.handed(),
