@@ -1163,10 +1163,19 @@ pub fn inspect_component_headers(
     paths: &[PathBuf],
     headers: &dyn HeaderSource,
 ) -> Result<(Directory, Vec<(PathBuf, u64)>), Error> {
-    let read = |path: &Path| -> Result<(Directory, (PathBuf, u64)), Error> {
-        let header = headers.header(path)?;
+    let read = |path: &Path| -> Result<(Directory, u64, (PathBuf, u64)), Error> {
+        let mut header = headers.header(path)?;
         header.directory.require_execution_byte_order()?;
-        Ok((header.directory, (std::path::absolute(path)?, header.size)))
+        if directory_elastic_vote(&header.directory, Some(header.size))?
+            == Some(ElasticLayoutVote::Legacy)
+        {
+            apply_legacy_elastic_layout(&mut header.directory)?;
+        }
+        Ok((
+            header.directory,
+            header.size,
+            (std::path::absolute(path)?, header.size),
+        ))
     };
     let (directory, shards) = resolve_and_merge_shards(
         paths,
@@ -1298,20 +1307,20 @@ pub fn resolve_shard_paths(
 /// list, opening each shard once, and validating/merging split metadata.
 fn resolve_and_merge_shards<T>(
     paths: &[PathBuf],
-    open_one: impl Fn(&Path) -> Result<(Directory, T), Error>,
-    open_many: impl Fn(&[PathBuf]) -> Result<Vec<(Directory, T)>, Error>,
+    open_one: impl Fn(&Path) -> Result<(Directory, u64, T), Error>,
+    open_many: impl Fn(&[PathBuf]) -> Result<Vec<(Directory, u64, T)>, Error>,
 ) -> Result<(Directory, Vec<(T, u64, u64)>), Error> {
     let loaded = match paths {
         [] => return Err(SplitError::Empty.into()),
         [single] => {
-            let (first_dir, first_item) = open_one(single)?;
+            let (first_dir, first_size, first_item) = open_one(single)?;
             let resolved = resolve_shard_paths(paths, &first_dir)?;
             if resolved.len() == 1 {
                 let data_offset = first_dir.data_offset;
                 return Ok((first_dir, vec![(first_item, data_offset, 0)]));
             }
             let mut all = Vec::with_capacity(resolved.len());
-            all.push((first_dir, first_item));
+            all.push((first_dir, first_size, first_item));
             all.extend(open_many(&resolved[1..])?);
             all
         }
@@ -1320,9 +1329,9 @@ fn resolve_and_merge_shards<T>(
     let mut directories = Vec::with_capacity(loaded.len());
     let mut items = Vec::with_capacity(loaded.len());
     let mut data_offsets = Vec::with_capacity(loaded.len());
-    for (dir, item) in loaded {
+    for (dir, size, item) in loaded {
         data_offsets.push(dir.data_offset);
-        directories.push(dir);
+        directories.push((dir, size));
         items.push(item);
     }
     let (merged, bases) = merge_shards(directories)?;
@@ -1337,9 +1346,9 @@ fn resolve_and_merge_shards<T>(
 
 /// Merge the shard directories of one split GGUF, in shard order, with
 /// where each shard's data section starts in the merged data section.
-fn merge_shards(shards: Vec<Directory>) -> Result<(Directory, Vec<u64>), Error> {
+fn merge_shards(mut shards: Vec<(Directory, u64)>) -> Result<(Directory, Vec<u64>), Error> {
     let count = u64::try_from(shards.len()).map_err(|_| SplitError::OffsetOverflow)?;
-    let first = shards.first().ok_or(SplitError::Empty)?;
+    let (first, _) = shards.first().ok_or(SplitError::Empty)?;
     let (version, byte_order, alignment) = (first.version, first.byte_order, first.alignment);
     let declared_tensors = first
         .value(SPLIT_TENSORS)
@@ -1351,12 +1360,34 @@ fn merge_shards(shards: Vec<Directory>) -> Result<(Directory, Vec<u64>), Error> 
             })
         })
         .transpose()?;
+    // Propagate unambiguous legacy vs Dual-Bank Elastic `10106`/`10108` layout votes
+    // across sibling shards before computing merged tensor sizes and shard bases, and
+    // fail closed if sibling shards declare contradictory layouts.
+    let mut any_legacy = false;
+    let mut any_dual = false;
+    for (shard, size) in &shards {
+        match directory_elastic_vote(shard, Some(*size))? {
+            Some(ElasticLayoutVote::Legacy) => any_legacy = true,
+            Some(ElasticLayoutVote::DualBank) => any_dual = true,
+            Some(ElasticLayoutVote::Ambiguous) | None => {}
+        }
+    }
+    if any_legacy && any_dual {
+        return Err(invalid(
+            "conflicting legacy and dual-bank Elastic tensor layouts in GGUF",
+        ));
+    }
+    if any_legacy {
+        for (shard, _) in &mut shards {
+            apply_legacy_elastic_layout(shard)?;
+        }
+    }
     let mut bases = Vec::with_capacity(shards.len());
     let mut names = HashSet::new();
     let mut tensors = Vec::new();
     let mut metadata = None;
     let mut base = 0u64;
-    for (index, shard) in shards.into_iter().enumerate() {
+    for (index, (shard, _)) in shards.into_iter().enumerate() {
         let index = u64::try_from(index).map_err(|_| SplitError::OffsetOverflow)?;
         if split_position(&shard)? != Some((index, count)) {
             return Err(SplitError::ShardPositionMismatch {
@@ -1423,14 +1454,12 @@ fn read_stored_directory<R: Read + Seek>(
     source: &mut R,
     require_payload: bool,
 ) -> Result<(Directory, Vec<StoredType>), Error> {
-    let require_size = if require_payload {
-        let size = source.seek(SeekFrom::End(0))?;
-        source.seek(SeekFrom::Start(0))?;
-        Some(size)
-    } else {
-        None
-    };
-    read_stored_directory_from_reader(source, require_size, require_size)
+    let start = source.stream_position()?;
+    let end = source.seek(SeekFrom::End(0))?;
+    source.seek(SeekFrom::Start(start))?;
+    let size = end.saturating_sub(start);
+    let require_size = require_payload.then_some(size);
+    read_stored_directory_from_reader(source, require_size, Some(size))
 }
 
 fn read_stored_directory_from_file(
@@ -1502,6 +1531,95 @@ fn classify_elastic_layout(
         }
     }
     ElasticLayoutVote::Ambiguous
+}
+
+/// Canonical Dual-Bank and legacy V3 pair for a tensor stored on wire tags `10106`/`10108`.
+fn elastic_compat_pair(encoding: Encoding) -> Option<(Encoding, Encoding)> {
+    match encoding {
+        Encoding::Elastic6 | Encoding::Elastic6Legacy => {
+            Some((Encoding::Elastic6, Encoding::Elastic6Legacy))
+        }
+        Encoding::Elastic8 | Encoding::Elastic8Legacy => {
+            Some((Encoding::Elastic8, Encoding::Elastic8Legacy))
+        }
+        _ => None,
+    }
+}
+
+/// Aggregate `ElasticLayoutVote` across every `10106`/`10108` tensor in `directory`.
+/// Returns `Ok(None)` when `directory` contains no `10106`/`10108` tensors,
+/// `Ok(Some(vote))` otherwise, or `Err(Invalid)` on conflicting unambiguous votes.
+fn directory_elastic_vote(
+    directory: &Directory,
+    hint_size: Option<u64>,
+) -> Result<Option<ElasticLayoutVote>, Error> {
+    if !directory
+        .tensors
+        .iter()
+        .any(|tensor| elastic_compat_pair(tensor.encoding).is_some())
+    {
+        return Ok(None);
+    }
+    let mut all_offsets: Vec<u64> = directory.tensors.iter().map(|t| t.offset).collect();
+    all_offsets.sort_unstable();
+    let next_offset_after = |offset: u64| -> Option<u64> {
+        let idx = all_offsets.partition_point(|&o| o <= offset);
+        all_offsets.get(idx).copied()
+    };
+
+    let mut any_legacy = false;
+    let mut any_dual = false;
+    for tensor in &directory.tensors {
+        let Some((dual, legacy)) = elastic_compat_pair(tensor.encoding) else {
+            continue;
+        };
+        let nbytes_dual = stored_bytes(&tensor.name, &tensor.shape, dual)?;
+        let nbytes_legacy = stored_bytes(&tensor.name, &tensor.shape, legacy)?;
+        let vote = classify_elastic_layout(
+            nbytes_dual,
+            nbytes_legacy,
+            directory.alignment,
+            next_offset_after(tensor.offset),
+            tensor.offset,
+            directory.data_offset,
+            hint_size,
+        );
+        match vote {
+            ElasticLayoutVote::Legacy => any_legacy = true,
+            ElasticLayoutVote::DualBank => any_dual = true,
+            ElasticLayoutVote::Ambiguous => {
+                if tensor.encoding == legacy {
+                    any_legacy = true;
+                }
+            }
+        }
+    }
+    if any_legacy && any_dual {
+        return Err(invalid(
+            "conflicting legacy and dual-bank Elastic tensor layouts in GGUF",
+        ));
+    }
+    Ok(Some(if any_legacy {
+        ElasticLayoutVote::Legacy
+    } else if any_dual {
+        ElasticLayoutVote::DualBank
+    } else {
+        ElasticLayoutVote::Ambiguous
+    }))
+}
+
+/// Apply a resolved `Legacy` Elastic layout to every `10106`/`10108` tensor in `directory`.
+fn apply_legacy_elastic_layout(directory: &mut Directory) -> Result<(), Error> {
+    for tensor in &mut directory.tensors {
+        let Some((_, legacy)) = elastic_compat_pair(tensor.encoding) else {
+            continue;
+        };
+        if tensor.encoding != legacy {
+            tensor.nbytes = stored_bytes(&tensor.name, &tensor.shape, legacy)?;
+            tensor.encoding = legacy;
+        }
+    }
+    Ok(())
 }
 
 /// The directory of a walked GGUF header, with the stored type of each of its metadata values.
@@ -1722,10 +1840,11 @@ impl GgufArtifact {
     /// loaded, so its directory is detached from the header bytes
     /// ([`Directory::detach`]).
     pub fn open_shards(paths: &[PathBuf]) -> Result<Self, Error> {
-        let open = |path: &Path| -> Result<(Directory, Arc<FileSource>), Error> {
+        let open = |path: &Path| -> Result<(Directory, u64, Arc<FileSource>), Error> {
             let source = Arc::new(FileSource::open(path)?);
             let directory = read_file_directory(&source, true)?;
-            Ok((directory, source))
+            let size = source.size();
+            Ok((directory, size, source))
         };
         let (mut directory, resolved) = resolve_and_merge_shards(
             paths,

@@ -1547,7 +1547,7 @@ void packets_detail_coefficients(const int kind, uint64_t row, packets_rows16 ge
 #define PACKETS_DETAIL_TRELLIS_REL_SCALE(RB_VAR, TWO_VAR) 0.0
 #else
 #define PACKETS_DETAIL_TRELLIS_REL_SCALE(RB_VAR, TWO_VAR) \
-    (packets_detail_ue4m3((TWO_VAR) >> 8u) * ((RB_VAR) > 4u ? (1.0 / float(64u << ((RB_VAR) - 4u))) : 0.0625))
+    (packets_detail_ue4m3((TWO_VAR) >> 8u) * ((RB_VAR) > 4u ? uintBitsToFloat((125u - (RB_VAR)) << 23u) : 0.0625))
 #endif
 #define PACKETS_DETAIL_TRELLIS_LOAD_TAIL(KIND_VAR, ROW_VAR, GEOM_VAR, P_VAR, IB0_VAR, IB_STRIDE_VAR, SKIP_C_VAR, SKIP_SCALE_VAR, PKT_OUT) \
     do { \
