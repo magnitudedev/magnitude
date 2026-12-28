@@ -90,7 +90,8 @@ fn metal_attention_scratch_bounds_at_deepseek_v41_take_a_moment() {
             .collect::<Vec<_>>();
         // Metal's decode holds no form of 64 heads 512 wide (the prefill
         // entry attends V4.1's decode rows), so not every entry admits them.
-        let Some(statics) = native
+        let on_device = native.at_device(&seismic::device::BackendFloor(native.backend));
+        let Some(statics) = on_device
             .search_statics(&fixed)
             .unwrap_or_else(|error| panic!("`{}`: {error}", entry.name))
         else {
@@ -105,9 +106,7 @@ fn metal_attention_scratch_bounds_at_deepseek_v41_take_a_moment() {
                 name => statics.static_value(name).or(Some(4096)),
             };
             let started = Instant::now();
-            let bound = native
-                .at_device(&seismic::device::BackendFloor(native.backend))
-                .scratch_bound(&dimension);
+            let bound = on_device.scratch_bound(&dimension);
             let elapsed = started.elapsed();
             eprintln!("`{}` at M = {rows}: {bound:?} in {elapsed:?}", entry.name);
             bound.unwrap_or_else(|error| panic!("`{}` at M = {rows}: {error}", entry.name));
