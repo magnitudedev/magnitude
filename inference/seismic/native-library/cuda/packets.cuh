@@ -157,6 +157,13 @@ struct OpBF16 {
         asm("fma.rn.bf16x2 %0, %1, %2, %3;" : "=r"(value) : "r"(pair), "r"(factor), "r"(0u));
         return value;
     }
+    // 2.0 * acc + pk (both halves; exact for all Elastic trellis integers in [-120, +120]).
+    __device__ static __forceinline__ u32 fma_two_add(u32 acc, u32 pk) {
+        u32 value;
+        asm("fma.rn.bf16x2 %0, %1, %2, %3;" : "=r"(value) : "r"(acc), "r"(0x40004000u), "r"(pk));
+        return value;
+    }
+    __device__ static __forceinline__ const uint2 *elastic_op_table() { return detail::grids::elastic_bf16; }
 };
 
 struct OpF16 {
@@ -191,6 +198,12 @@ struct OpF16 {
         asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(value) : "r"(pair), "r"(factor), "r"(0u));
         return value;
     }
+    __device__ static __forceinline__ u32 fma_two_add(u32 acc, u32 pk) {
+        u32 value;
+        asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(value) : "r"(acc), "r"(0x40004000u), "r"(pk));
+        return value;
+    }
+    __device__ static __forceinline__ const uint2 *elastic_op_table() { return detail::grids::elastic_f16; }
 };
 
 // The MMA operand type of a 16-bit dense element. An F32 element has no exact
@@ -971,6 +984,7 @@ template <u32 GRID> struct PointsTable {
 };
 struct GlobalPoints {
     static constexpr bool HAS_OP_PAIR = false;
+    static constexpr bool HAS_TRELLIS_OP_PAIR = false;
     template <u32 GRID> __device__ static __forceinline__ u32 word(u32 index) {
         return seismic_ld_nc_u32(reinterpret_cast<const u32 *>(grids::table<GRID>::points()) + index);
     }
@@ -985,6 +999,7 @@ template <u32 GRID> __device__ __forceinline__ typename PointsTable<GRID>::Eleme
 }
 struct BlockPoints {
     static constexpr bool HAS_OP_PAIR = false;
+    static constexpr bool HAS_TRELLIS_OP_PAIR = false;
     template <u32 GRID> __device__ static __forceinline__ u32 word(u32 index) {
         return reinterpret_cast<const u32 *>(block_points<GRID>())[index];
     }
@@ -999,17 +1014,24 @@ template <u32 GRID> __device__ __forceinline__ void stage_block_points() {
     for (u32 i = threadIdx.x; i < PointsTable<GRID>::SIZE; i += blockDim.x)
         table[i] = grids::table<GRID>::points()[i];
 }
-// The block's pre-converted operand-pair copy of a 4-lane magnitude grid
-// (`iq3xxs` 2 KiB, `iq3s` 4 KiB): entry `i` holds the four positive magnitudes
-// as two `O` operand pairs (`uint2`), eliminating per-entry `prmt` + `fma`
-// decode work in 16-bit entry-order GEMVs while keeping `block_points<GRID>`
-// untouched for raw consumers.
+// The block's pre-converted operand-pair copy of a 4-lane grid (`iq3xxs` 2 KiB,
+// `iq3s` 4 KiB, `elastic_off8` 8 KiB): entry `i` holds four `O` operands as two
+// `O` pairs (`uint2`), eliminating per-entry `prmt` + `fma` decode work in
+// 16-bit GEMVs while keeping `block_points<GRID>` untouched for raw/s8 consumers.
 template <class O, u32 GRID> __device__ __forceinline__ uint2 *op_block_points() {
     __shared__ uint2 table[PointsTable<GRID>::SIZE];
     return table;
 }
-template <class O> struct OpBlockPoints : BlockPoints {
+template <class O> struct TrellisOpBlockPoints : BlockPoints {
+    static constexpr bool HAS_OP_PAIR = false;
+    static constexpr bool HAS_TRELLIS_OP_PAIR = true;
+    template <u32 GRID> __device__ static __forceinline__ uint2 trellis_op_pair(u32 index) {
+        return op_block_points<O, GRID>()[index];
+    }
+};
+template <class O> struct OpBlockPoints : TrellisOpBlockPoints<O> {
     static constexpr bool HAS_OP_PAIR = true;
+    static constexpr bool HAS_TRELLIS_OP_PAIR = true;
     template <u32 GRID> __device__ static __forceinline__ uint2 op_pair(u32 index) {
         return op_block_points<O, GRID>()[index];
     }
@@ -1017,9 +1039,13 @@ template <class O> struct OpBlockPoints : BlockPoints {
 template <class O, u32 GRID> __device__ __forceinline__ void stage_op_block_points() {
     uint2 *table = op_block_points<O, GRID>();
     for (u32 i = threadIdx.x; i < PointsTable<GRID>::SIZE; i += blockDim.x) {
-        const u32 bytes = reinterpret_cast<const u32 *>(grids::table<GRID>::points())[i];
-        table[i] = make_uint2(O::template codes<0>(prmt(bytes, 0u, 0x4140u)),
-                              O::template codes<0>(prmt(bytes, 0u, 0x4342u)));
+        if constexpr (GRID == SEISMIC_GRID_ELASTIC_OFF8) {
+            table[i] = seismic_ld_nc_v2(O::elastic_op_table() + i);
+        } else {
+            const u32 bytes = reinterpret_cast<const u32 *>(grids::table<GRID>::points())[i];
+            table[i] = make_uint2(O::template codes<0>(prmt(bytes, 0u, 0x4140u)),
+                                  O::template codes<0>(prmt(bytes, 0u, 0x4342u)));
+        }
     }
 }
 
@@ -2046,12 +2072,21 @@ struct Packed : Rows, Select<K::BIAS, None, typename OrderOf<P, K::GROUP>::type>
     __device__ __forceinline__ Super fetch_superblock(u64 tile, u64 superblock, u64 kblocks, u32 lane) const {
         return P::fetch_superblock(*this, tile, superblock, kblocks, lane);
     }
+    __device__ __forceinline__ Super fetch_superblock_permuted(u64 tile, u64 superblock, u64 kblocks, u32 lane) const {
+        return fetch_superblock(tile, superblock, kblocks, lane);
+    }
     __device__ __forceinline__ Raw raw(const Super &super, int q, u32 lane) const { return P::raw(super, q, lane); }
     __device__ __forceinline__ Raw raw(const Super &super, const Block &blk, int q, u32 lane) const {
         if constexpr (IsTrellisPlanes<P>::value)
             return P::raw(super, blk, q, lane);
         else
             return P::raw(super, q, lane);
+    }
+    __device__ __forceinline__ Raw raw_permuted(const Super &super, const Block &blk, int q, u32 lane) const {
+        if constexpr (IsTrellisPlanes<P>::value)
+            return P::raw_permuted(super, blk, q, lane);
+        else
+            return raw(super, blk, q, lane);
     }
     // The INT8 GEMV's superblock (`projection::S8Superblock`): under grid
     // planes of multi-byte entries each lane's own entries
@@ -2117,18 +2152,38 @@ struct Packed : Rows, Select<K::BIAS, None, typename OrderOf<P, K::GROUP>::type>
         else
             return Raw{};
     }
+    __device__ __forceinline__ Raw raw_from_kpayload_permuted(const KPayload &cur, const KCarry &prev, const Block &blk,
+                                                              int q, u32 lane) const {
+        if constexpr (IsTrellisPlanes<P>::value)
+            return P::raw_from_kpayload_permuted(cur, prev, blk, q, lane);
+        else
+            return Raw{};
+    }
     __device__ static __forceinline__ KCarry kcarry_from_kpayload(const KPayload &cur) {
         if constexpr (IsTrellisPlanes<P>::value)
             return P::kcarry_from_kpayload(cur);
         else
             return KCarry{};
     }
+    static constexpr bool GEMV_PERMUTED = IsTrellisPlanes<P>::value;
     static constexpr bool TRELLIS_SHARED = IsTrellisPlanes<P>::value;
     static constexpr bool HAS_RESIDUAL = TrellisResBits<P>::value != 0;
+    template <class O, class Src = GlobalPoints>
+    __device__ __forceinline__ void decode_permuted(const Raw &raw, int step, u32 (&a)[4]) const {
+        if constexpr (IsTrellisPlanes<P>::value)
+            P::template decode_operands_permuted<O, Src>(raw, step, a);
+        else
+            decode<O, Src>(raw, step, a);
+    }
     template <class O, class Src = GlobalPoints>
     __device__ __forceinline__ void decode_residual(const Raw &raw, int step, u32 (&a)[4]) const {
         if constexpr (HAS_RESIDUAL)
             P::template decode_residual<O, Src>(raw, step, a);
+    }
+    template <class O, class Src = GlobalPoints>
+    __device__ __forceinline__ void decode_residual_permuted(const Raw &raw, int step, u32 (&a)[4]) const {
+        if constexpr (HAS_RESIDUAL)
+            P::template decode_residual_permuted<O, Src>(raw, step, a);
     }
     template <class Src = GlobalPoints, class R>
     __device__ __forceinline__ void s8_residual_half(const R &raw, int h, u32 (&a)[4]) const {
@@ -2170,6 +2225,12 @@ struct Packed : Rows, Select<K::BIAS, None, typename OrderOf<P, K::GROUP>::type>
         } else {
             return P::fetch_rows(*this, a, b, kblock, t);
         }
+    }
+    __device__ __forceinline__ Raw fetch_rows_permuted(u64 a, u64 b, u64 kblock, u32 t) const {
+        if constexpr (IsTrellisPlanes<P>::value)
+            return P::fetch_rows_permuted(*this, a, b, kblock, t);
+        else
+            return fetch_rows(a, b, kblock, t);
     }
     __device__ __forceinline__ Block block_rows(u64 a, u64 b, u64 superblock) const {
         return K::block_rows(*this, a, b, superblock);
@@ -3363,6 +3424,24 @@ template <int PLANES, u32 GRID_, int RES_BITS_, int FACTOR_RES_BITS_> struct Tre
     }
 
     template <class W>
+    __device__ static __forceinline__ void load_row_res_permuted(const W &w, u64 tile, u64 kblock, u32 r, u32 t,
+                                                                 RowData &row) {
+        if constexpr (IS_DUAL_BANK) {
+            load_row_words_n<BANK1_PLANES>(
+                w.high.chunk(w.base, w.stride, tile, (kblock * 16 + r) * RES_KBLOCK_BYTES), row.w1);
+            load_carry0_plane<BANK1_PLANES>(w, w.high, tile, kblock, r, (u32)INIT0_BYTES, row.carry1);
+        } else if constexpr (RES_BITS_ == 2) {
+            const u8 *at = w.high.chunk(w.base, w.stride, tile, (kblock * 16 + r) * 16);
+            row.res[0] = seismic_ld_nc_na_u32(at + (u64)(4u * t));
+        } else if constexpr (RES_BITS_ == 4) {
+            const u8 *at = w.high.chunk(w.base, w.stride, tile, (kblock * 16 + r) * 32);
+            const uint2 v = seismic_ld_nc_na_v2(at + (u64)(8u * t));
+            row.res[0] = v.x;
+            row.res[1] = v.y;
+        }
+    }
+
+    template <class W>
     __device__ static __forceinline__ Raw fetch_rows(const W &w, u64 a, u64 b, u64 kblock, u32 t) {
         Raw raw;
         load_row_words(w, a / 16, kblock, (u32)(a % 16), raw.g.w);
@@ -3371,6 +3450,19 @@ template <int PLANES, u32 GRID_, int RES_BITS_, int FACTOR_RES_BITS_> struct Tre
         load_row_words(w, b / 16, kblock, (u32)(b % 16), raw.g8.w);
         load_carry0_plane<PLANES>(w, w.low, b / 16, kblock, (u32)(b % 16), 0u, raw.g8.carry0);
         load_row_res_slot(w, b / 16, kblock, (u32)(b % 16), t, raw.g8);
+        raw.t = t;
+        return raw;
+    }
+
+    template <class W>
+    __device__ static __forceinline__ Raw fetch_rows_permuted(const W &w, u64 a, u64 b, u64 kblock, u32 t) {
+        Raw raw;
+        load_row_words(w, a / 16, kblock, (u32)(a % 16), raw.g.w);
+        load_carry0_plane<PLANES>(w, w.low, a / 16, kblock, (u32)(a % 16), 0u, raw.g.carry0);
+        load_row_res_permuted(w, a / 16, kblock, (u32)(a % 16), t, raw.g);
+        load_row_words(w, b / 16, kblock, (u32)(b % 16), raw.g8.w);
+        load_carry0_plane<PLANES>(w, w.low, b / 16, kblock, (u32)(b % 16), 0u, raw.g8.carry0);
+        load_row_res_permuted(w, b / 16, kblock, (u32)(b % 16), t, raw.g8);
         raw.t = t;
         return raw;
     }
@@ -3424,7 +3516,7 @@ template <int PLANES, u32 GRID_, int RES_BITS_, int FACTOR_RES_BITS_> struct Tre
             carry[k] = (u32)((bits >> (10 * k)) & 0x3FFull);
     }
 
-    template <bool ENTRIES, class Block>
+    template <bool ENTRIES, bool PERMUTED = false, class Block>
     __device__ static __forceinline__ Raw raw_from_super(const Super &super, const Block &blk, int q, u32 lane) {
         const u32 r = lane >> 2;
         const u32 base = lane & ~3u;
@@ -3450,7 +3542,10 @@ template <int PLANES, u32 GRID_, int RES_BITS_, int FACTOR_RES_BITS_> struct Tre
             const u8 *kb_res = super.res_sb + (u64)q * (16ull * 16ull);
             const u32 vg = seismic_ld_nc_na_u32(kb_res + (u64)r * 16ull + (u64)(4u * t));
             const u32 vg8 = seismic_ld_nc_na_u32(kb_res + (u64)(r + 8u) * 16ull + (u64)(4u * t));
-            if constexpr (ENTRIES) {
+            if constexpr (PERMUTED) {
+                out.g.res[0] = vg;
+                out.g8.res[0] = vg8;
+            } else if constexpr (ENTRIES) {
                 const u32 sh = 16u * (t & 1u);
                 const u32 gl = __shfl_sync(0xffffffffu, vg, base + (t >> 1)) >> sh;
                 const u32 gh = __shfl_sync(0xffffffffu, vg, base + 2u + (t >> 1)) >> sh;
@@ -3474,7 +3569,14 @@ template <int PLANES, u32 GRID_, int RES_BITS_, int FACTOR_RES_BITS_> struct Tre
             const u8 *kb_res = super.res_sb + (u64)q * (16ull * 32ull);
             const u8 *pg = kb_res + (u64)r * 32ull;
             const u8 *pg8 = kb_res + (u64)(r + 8u) * 32ull;
-            if constexpr (ENTRIES) {
+            if constexpr (PERMUTED) {
+                const uint2 lg = seismic_ld_nc_na_v2(pg + 8u * t);
+                const uint2 lg8 = seismic_ld_nc_na_v2(pg8 + 8u * t);
+                out.g.res[0] = lg.x;
+                out.g.res[1] = lg.y;
+                out.g8.res[0] = lg8.x;
+                out.g8.res[1] = lg8.y;
+            } else if constexpr (ENTRIES) {
                 const uint2 lg = seismic_ld_nc_na_v2(pg + 8u * t);
                 const uint2 lg8 = seismic_ld_nc_na_v2(pg8 + 8u * t);
                 const u32 lo_src = base + (t >> 1);
@@ -3559,9 +3661,9 @@ template <int PLANES, u32 GRID_, int RES_BITS_, int FACTOR_RES_BITS_> struct Tre
         return c;
     }
 
-    template <class Block>
-    __device__ static __forceinline__ Raw raw_from_kpayload(const KPayload &cur, const KCarry &prev, const Block &blk,
-                                                            int q, u32 lane) {
+    template <bool PERMUTED = false, class Block>
+    __device__ static __forceinline__ Raw raw_from_kpayload_impl(const KPayload &cur, const KCarry &prev,
+                                                                 const Block &blk, int q, u32 lane) {
         const u32 base = lane & ~3u;
         const u32 t = lane & 3u;
         Raw out;
@@ -3594,32 +3696,61 @@ template <int PLANES, u32 GRID_, int RES_BITS_, int FACTOR_RES_BITS_> struct Tre
                 unpack_carry_n<BANK1_PLANES>(prev.words1, out.g.carry1, out.g8.carry1);
         }
         if constexpr (!IS_DUAL_BANK && RES_BITS_ == 2) {
-            const u32 g0 = __shfl_sync(0xffffffffu, cur.g.res[0], base + 0u);
-            const u32 g1 = __shfl_sync(0xffffffffu, cur.g.res[0], base + 1u);
-            const u32 g2 = __shfl_sync(0xffffffffu, cur.g.res[0], base + 2u);
-            const u32 g3 = __shfl_sync(0xffffffffu, cur.g.res[0], base + 3u);
-            out.g.res[0] = pack_nib_t(g0, g1, g2, g3, t);
-            const u32 g80 = __shfl_sync(0xffffffffu, cur.g8.res[0], base + 0u);
-            const u32 g81 = __shfl_sync(0xffffffffu, cur.g8.res[0], base + 1u);
-            const u32 g82 = __shfl_sync(0xffffffffu, cur.g8.res[0], base + 2u);
-            const u32 g83 = __shfl_sync(0xffffffffu, cur.g8.res[0], base + 3u);
-            out.g8.res[0] = pack_nib_t(g80, g81, g82, g83, t);
+            if constexpr (PERMUTED) {
+                out.g.res[0] = cur.g.res[0];
+                out.g8.res[0] = cur.g8.res[0];
+            } else {
+                const u32 g0 = __shfl_sync(0xffffffffu, cur.g.res[0], base + 0u);
+                const u32 g1 = __shfl_sync(0xffffffffu, cur.g.res[0], base + 1u);
+                const u32 g2 = __shfl_sync(0xffffffffu, cur.g.res[0], base + 2u);
+                const u32 g3 = __shfl_sync(0xffffffffu, cur.g.res[0], base + 3u);
+                out.g.res[0] = pack_nib_t(g0, g1, g2, g3, t);
+                const u32 g80 = __shfl_sync(0xffffffffu, cur.g8.res[0], base + 0u);
+                const u32 g81 = __shfl_sync(0xffffffffu, cur.g8.res[0], base + 1u);
+                const u32 g82 = __shfl_sync(0xffffffffu, cur.g8.res[0], base + 2u);
+                const u32 g83 = __shfl_sync(0xffffffffu, cur.g8.res[0], base + 3u);
+                out.g8.res[0] = pack_nib_t(g80, g81, g82, g83, t);
+            }
         } else if constexpr (!IS_DUAL_BANK && RES_BITS_ == 4) {
-            res4_transpose_warp(cur.g.res[0], cur.g.res[1], t, out.g.res[0], out.g.res[1]);
-            res4_transpose_warp(cur.g8.res[0], cur.g8.res[1], t, out.g8.res[0], out.g8.res[1]);
+            if constexpr (PERMUTED) {
+                out.g.res[0] = cur.g.res[0];
+                out.g.res[1] = cur.g.res[1];
+                out.g8.res[0] = cur.g8.res[0];
+                out.g8.res[1] = cur.g8.res[1];
+            } else {
+                res4_transpose_warp(cur.g.res[0], cur.g.res[1], t, out.g.res[0], out.g.res[1]);
+                res4_transpose_warp(cur.g8.res[0], cur.g8.res[1], t, out.g8.res[0], out.g8.res[1]);
+            }
         }
         out.t = t;
         return out;
     }
 
     template <class Block>
+    __device__ static __forceinline__ Raw raw_from_kpayload(const KPayload &cur, const KCarry &prev, const Block &blk,
+                                                            int q, u32 lane) {
+        return raw_from_kpayload_impl<false>(cur, prev, blk, q, lane);
+    }
+
+    template <class Block>
+    __device__ static __forceinline__ Raw raw_from_kpayload_permuted(const KPayload &cur, const KCarry &prev,
+                                                                     const Block &blk, int q, u32 lane) {
+        return raw_from_kpayload_impl<true>(cur, prev, blk, q, lane);
+    }
+
+    template <class Block>
     __device__ static __forceinline__ Raw raw(const Super &super, const Block &blk, int q, u32 lane) {
-        return raw_from_super<false>(super, blk, q, lane);
+        return raw_from_super<false, false>(super, blk, q, lane);
+    }
+
+    template <class Block>
+    __device__ static __forceinline__ Raw raw_permuted(const Super &super, const Block &blk, int q, u32 lane) {
+        return raw_from_super<false, true>(super, blk, q, lane);
     }
 
     template <class Block>
     __device__ static __forceinline__ Raw s8_raw(const Super &super, const Block &blk, int q, u32 lane) {
-        return raw_from_super<true>(super, blk, q, lane);
+        return raw_from_super<true, false>(super, blk, q, lane);
     }
 
     // Shared `P`-plane trellis quad decode primitive (reused for Bank 0 and Bank 1).
@@ -3631,9 +3762,10 @@ template <int PLANES, u32 GRID_, int RES_BITS_, int FACTOR_RES_BITS_> struct Tre
         u32 acc = 0u;
 #pragma unroll
         for (int k = 0; k < P; ++k) {
+            const u32 wk = h == 0 ? w[0][k] : w[1][k];
             const u32 raw = (step & 1) != 0
-                                ? (w[h][k] >> shift)
-                                : __funnelshift_r(w[h][k], h == 0 ? carry0[k] : w[0][k], shift);
+                                ? (wk >> shift)
+                                : __funnelshift_r(wk, h == 0 ? carry0[k] : w[0][k], shift);
             u32 sgn;
             asm("bfe.u32 %0, %1, 10, 4;" : "=r"(sgn) : "r"(raw));
             const u32 b = Src::template word<GRID_>(raw & 0x3FFu);
@@ -3642,6 +3774,47 @@ template <int PLANES, u32 GRID_, int RES_BITS_, int FACTOR_RES_BITS_> struct Tre
             acc = k == 0 ? pk : ((acc << 1) + pk);
         }
         return acc;
+    }
+
+    // Dual-pipe pre-converted BF16x4/F16x4 quad decode for `P` planes (`1..=4`):
+    // splits LUT traffic 50/50 across SMEM (`LDS.64`) and L1/TEX (`LDG.CONSTANT.64`)
+    // via `(K ^ ROW_PARITY) & 1`, applies sign-swap via bit-15/31 XOR, and folds
+    // planes via exact `fma.rn.{bf16x2,f16x2}(acc, 2.0, pk)` (all integers in [-120, +120]
+    // are exact in both BF16 and F16).
+    template <int P, int ROW_PARITY, int K, class O, class Src>
+    __device__ static __forceinline__ void quad_op_bank_step(const u32 (&w)[2][P], const u32 (&carry0)[P], int h,
+                                                             u32 shift, u32 &acc_lo, u32 &acc_hi) {
+        const u32 wk = h == 0 ? w[0][K] : w[1][K];
+        const u32 ck = h == 0 ? carry0[K] : w[0][K];
+        const u32 raw = __funnelshift_r(wk, ck, shift);
+        const u32 idx = raw & 0x3FFu;
+        u32 sgn;
+        asm("bfe.u32 %0, %1, 10, 4;" : "=r"(sgn) : "r"(raw));
+        uint2 m;
+        if constexpr (((K ^ ROW_PARITY) & 1) == 0)
+            m = Src::template trellis_op_pair<GRID_>(idx);
+        else
+            m = seismic_ld_nc_v2(O::elastic_op_table() + idx);
+        const u32 neg = sgn * 0x10204080u;
+        const u32 pk_lo = m.x ^ (prmt(neg, 0u, 0x1404u) & 0x80008000u);
+        const u32 pk_hi = m.y ^ (prmt(neg, 0u, 0x3424u) & 0x80008000u);
+        if constexpr (K == 0) {
+            acc_lo = pk_lo;
+            acc_hi = pk_hi;
+        } else {
+            acc_lo = O::fma_two_add(acc_lo, pk_lo);
+            acc_hi = O::fma_two_add(acc_hi, pk_hi);
+        }
+        if constexpr (K + 1 < P)
+            quad_op_bank_step<P, ROW_PARITY, K + 1, O, Src>(w, carry0, h, shift, acc_lo, acc_hi);
+    }
+
+    template <int P, int ROW_PARITY, class O, class Src>
+    __device__ static __forceinline__ uint2 quad_op_bank(const u32 (&w)[2][P], const u32 (&carry0)[P], int h,
+                                                         u32 shift) {
+        u32 acc_lo = 0u, acc_hi = 0u;
+        quad_op_bank_step<P, ROW_PARITY, 0, O, Src>(w, carry0, h, shift, acc_lo, acc_hi);
+        return make_uint2(acc_lo, acc_hi);
     }
 
     template <int P, class Src = GlobalPoints>
@@ -3713,11 +3886,23 @@ template <int PLANES, u32 GRID_, int RES_BITS_, int FACTOR_RES_BITS_> struct Tre
     __device__ static __forceinline__ void decode_operands_bank(const u32 (&wg)[2][P], const u32 (&cg)[P],
                                                                 const u32 (&wg8)[2][P], const u32 (&cg8)[P], u32 t,
                                                                 int step, u32 (&a)[4]) {
-        constexpr int OFF = 8 * ((1 << P) - 1);
         const int e_base = 2 * (step & 1);
         const int q_off = (int)(t >> 1);
         const u32 odd = t & 1u;
         const int my_q = 2 * (e_base + (int)odd) + q_off;
+        if constexpr (Src::HAS_TRELLIS_OP_PAIR) {
+            const u32 shift = 28u - 4u * (u32)my_q;
+            const uint2 vg = quad_op_bank<P, 0, O, Src>(wg, cg, step >> 1, shift);
+            const uint2 vg8 = quad_op_bank<P, 1, O, Src>(wg8, cg8, step >> 1, shift);
+            const u32 recv_g = __shfl_xor_sync(0xffffffffu, odd ? vg.x : vg.y, 1);
+            const u32 recv_g8 = __shfl_xor_sync(0xffffffffu, odd ? vg8.x : vg8.y, 1);
+            a[0] = odd ? recv_g : vg.x;
+            a[1] = odd ? recv_g8 : vg8.x;
+            a[2] = odd ? vg.y : recv_g;
+            a[3] = odd ? vg8.y : recv_g8;
+            return;
+        }
+        constexpr int OFF = 8 * ((1 << P) - 1);
         constexpr bool DIRECT_OFF = (P <= 3) || Same<O, OpF16>::value;
         const u32 mine_g = DIRECT_OFF ? quad_off_step_bank<P, Src>(wg, cg, step, my_q)
                                       : quad_s8_step_bank<P, Src>(wg, cg, step, my_q);
@@ -3750,9 +3935,64 @@ template <int PLANES, u32 GRID_, int RES_BITS_, int FACTOR_RES_BITS_> struct Tre
         }
     }
 
+    // Zero-shuffle, zero-PRMT permuted-k decode matching `Dense::GEMV_PERMUTED`:
+    // lane `t` decodes contiguous columns `16 * t + 4 * step + {0, 1, 2, 3}`
+    // directly into `a[0..3]` (`a[0], a[2]` for row g; `a[1], a[3]` for row g+8).
+    template <int P, class O, class Src = GlobalPoints>
+    __device__ static __forceinline__ void decode_operands_bank_permuted(const u32 (&wg)[2][P], const u32 (&cg)[P],
+                                                                         const u32 (&wg8)[2][P], const u32 (&cg8)[P],
+                                                                         u32 t, int step, u32 (&a)[4]) {
+        const int h = (int)(t >> 1);
+        const u32 shift = 28u - 16u * (t & 1u) - 4u * (u32)step;
+        if constexpr (Src::HAS_TRELLIS_OP_PAIR) {
+            const uint2 vg = quad_op_bank<P, 0, O, Src>(wg, cg, h, shift);
+            const uint2 vg8 = quad_op_bank<P, 1, O, Src>(wg8, cg8, h, shift);
+            a[0] = vg.x;
+            a[1] = vg8.x;
+            a[2] = vg.y;
+            a[3] = vg8.y;
+            return;
+        }
+        constexpr int OFF = 8 * ((1 << P) - 1);
+        constexpr bool DIRECT_OFF = (P <= 3) || Same<O, OpF16>::value;
+        const int q = (int)((t & 1u) << 2) + step;
+        const int step_arg = (h << 1) | (int)(t & 1u);
+        const u32 vg = DIRECT_OFF ? quad_off_step_bank<P, Src>(wg, cg, step_arg, q)
+                                  : quad_s8_step_bank<P, Src>(wg, cg, step_arg, q);
+        const u32 vg8 = DIRECT_OFF ? quad_off_step_bank<P, Src>(wg8, cg8, step_arg, q)
+                                   : quad_s8_step_bank<P, Src>(wg8, cg8, step_arg, q);
+        const u32 p0 = prmt(vg, 0u, 0x4140u);
+        const u32 p1 = prmt(vg8, 0u, 0x4140u);
+        const u32 p2 = prmt(vg, 0u, 0x4342u);
+        const u32 p3 = prmt(vg8, 0u, 0x4342u);
+        if constexpr (DIRECT_OFF) {
+            a[0] = O::template codes<(u32)OFF>(p0);
+            a[1] = O::template codes<(u32)OFF>(p1);
+            a[2] = O::template codes<(u32)OFF>(p2);
+            a[3] = O::template codes<(u32)OFF>(p3);
+        } else {
+            auto bf16_s8_pair = [](u32 pair) -> u32 {
+                const u32 biased = (pair & 0x007F007Fu) | 0x43004300u;
+                const u32 negative = (pair & 0x00800080u) | 0xC300C300u;
+                u32 value;
+                asm("fma.rn.bf16x2 %0, %1, %2, %3;" : "=r"(value) : "r"(biased), "r"(0x3F803F80u), "r"(negative));
+                return value;
+            };
+            a[0] = bf16_s8_pair(p0);
+            a[1] = bf16_s8_pair(p1);
+            a[2] = bf16_s8_pair(p2);
+            a[3] = bf16_s8_pair(p3);
+        }
+    }
+
     template <class O, class Src = GlobalPoints>
     __device__ static __forceinline__ void decode_operands(const Raw &raw, int step, u32 (&a)[4]) {
         decode_operands_bank<PLANES, O, Src>(raw.g.w, raw.g.carry0, raw.g8.w, raw.g8.carry0, raw.t, step, a);
+    }
+
+    template <class O, class Src = GlobalPoints>
+    __device__ static __forceinline__ void decode_operands_permuted(const Raw &raw, int step, u32 (&a)[4]) {
+        decode_operands_bank_permuted<PLANES, O, Src>(raw.g.w, raw.g.carry0, raw.g8.w, raw.g8.carry0, raw.t, step, a);
     }
 
     template <class Src = GlobalPoints>
@@ -3821,6 +4061,19 @@ template <int PLANES, u32 GRID_, int RES_BITS_, int FACTOR_RES_BITS_> struct Tre
             a[1] = dec(wg8 & 0xFFu);
             a[2] = dec(wg >> 8);
             a[3] = dec(wg8 >> 8);
+        }
+    }
+
+    template <class O, class Src = GlobalPoints>
+    __device__ static __forceinline__ void decode_residual_permuted(const Raw &raw, int step, u32 (&a)[4]) {
+        if constexpr (IS_DUAL_BANK) {
+            decode_operands_bank_permuted<BANK1_PLANES, O, Src>(raw.g.w1, raw.g.carry1, raw.g8.w1, raw.g8.carry1,
+                                                                raw.t, step, a);
+        } else {
+            // For legacy 2-bit and 4-bit residuals, `raw_permuted` / `raw_from_kpayload_permuted`
+            // / `fetch_rows_permuted` already hold contiguous 16-element slices per lane `t`,
+            // so the step unpack is identical to `decode_residual`.
+            decode_residual<O, Src>(raw, step, a);
         }
     }
 
@@ -5169,6 +5422,13 @@ template <class W> struct OpGridOf<W, decltype(void(W::planes::codes::points::GR
     static constexpr u32 value =
         (G::magnitudes() && G::points::LANES == 4 && PointsTable<G::points::GRID>::SIZE <= 512) ? G::points::GRID : 0;
 };
+template <class W, class = void> struct TrellisOpGridOf {
+    static constexpr u32 value = 0;
+};
+template <class W> struct TrellisOpGridOf<W, decltype(void(W::planes::codes::points::GRID))> {
+    static constexpr u32 value =
+        (W::planes::codes::points::GRID == SEISMIC_GRID_ELASTIC_OFF8) ? SEISMIC_GRID_ELASTIC_OFF8 : 0;
+};
 // A list of weight types.
 template <class... Ws> struct List {};
 // Fills the block's copy of each distinct grid the listed weights read.
@@ -5185,25 +5445,25 @@ template <u32... SEEN> struct PointsStager {
     }
 };
 // Stages pre-converted `OpBlockPoints<O, GRID>` for eligible 4-lane magnitude
-// grids and raw `block_points<GRID>` for any remaining grid weights, each
-// deduplicated by grid id.
-template <class O, u32... SEEN> struct OpPointsStager {
+// grids (when `INCLUDE_MAG`) and `SEISMIC_GRID_ELASTIC_OFF8` (always), plus raw
+// `block_points<GRID>` for any remaining grid weights, each deduplicated by grid id.
+template <class O, bool INCLUDE_MAG, u32... SEEN> struct OpPointsStager {
     __device__ static __forceinline__ void run(List<>) {}
     template <class W, class... Rest> __device__ static __forceinline__ void run(List<W, Rest...>) {
-        constexpr u32 OP_GRID = OpGridOf<W>::value;
+        constexpr u32 OP_GRID = (INCLUDE_MAG && OpGridOf<W>::value != 0) ? OpGridOf<W>::value : TrellisOpGridOf<W>::value;
         constexpr u32 RAW_GRID = GridOf<W>::value;
         if constexpr (OP_GRID != 0) {
             if constexpr (((OP_GRID != SEEN) && ...)) {
                 stage_op_block_points<O, OP_GRID>();
-                OpPointsStager<O, SEEN..., OP_GRID>::run(List<Rest...>{});
+                OpPointsStager<O, INCLUDE_MAG, SEEN..., OP_GRID>::run(List<Rest...>{});
             } else {
-                OpPointsStager<O, SEEN...>::run(List<Rest...>{});
+                OpPointsStager<O, INCLUDE_MAG, SEEN...>::run(List<Rest...>{});
             }
         } else if constexpr (RAW_GRID != 0 && ((RAW_GRID != SEEN) && ...)) {
             stage_block_points<RAW_GRID>();
-            OpPointsStager<O, SEEN..., RAW_GRID>::run(List<Rest...>{});
+            OpPointsStager<O, INCLUDE_MAG, SEEN..., RAW_GRID>::run(List<Rest...>{});
         } else {
-            OpPointsStager<O, SEEN...>::run(List<Rest...>{});
+            OpPointsStager<O, INCLUDE_MAG, SEEN...>::run(List<Rest...>{});
         }
     }
 };
@@ -5214,6 +5474,7 @@ template <class O, u32... SEEN> struct OpPointsStager {
 // read none.
 template <class W> constexpr u32 grid_of = detail::GridOf<W>::value;
 template <class W> constexpr u32 op_grid_of = detail::OpGridOf<W>::value;
+template <class W> constexpr u32 trellis_op_grid_of = detail::TrellisOpGridOf<W>::value;
 // Where the decoders of weights Ws read grid points when one block runs them
 // all (their `decode`'s and `s8_half`'s `Src`): the block's own copy where any
 // reads a grid (`stage_points` fills it), else global memory. `points_of<>`
@@ -5221,8 +5482,11 @@ template <class W> constexpr u32 op_grid_of = detail::OpGridOf<W>::value;
 template <class... Ws>
 using points_of = typename Select<((grid_of<Ws> != 0) || ...), detail::BlockPoints, detail::GlobalPoints>::type;
 template <class O, class... Ws>
-using op_points_of =
-    typename Select<((op_grid_of<Ws> != 0) || ...), detail::OpBlockPoints<O>, points_of<Ws...>>::type;
+using trellis_op_points_of =
+    typename Select<((trellis_op_grid_of<Ws> != 0) || ...), detail::TrellisOpBlockPoints<O>, points_of<Ws...>>::type;
+template <class O, class... Ws>
+using op_points_of = typename Select<((op_grid_of<Ws> != 0) || ...), detail::OpBlockPoints<O>,
+                                     trellis_op_points_of<O, Ws...>>::type;
 // Fill the block's copy of each distinct grid weights Ws read, then
 // synchronize the block, where any reads one (`points_of`); nothing
 // otherwise. Block-collective.
@@ -5232,9 +5496,15 @@ template <class... Ws> __device__ __forceinline__ void stage_points() {
         __syncthreads();
     }
 }
+template <class O, class... Ws> __device__ __forceinline__ void stage_trellis_op_points() {
+    if constexpr (((grid_of<Ws> != 0) || ...)) {
+        detail::OpPointsStager<O, false>::run(detail::List<Ws...>{});
+        __syncthreads();
+    }
+}
 template <class O, class... Ws> __device__ __forceinline__ void stage_op_points() {
     if constexpr (((grid_of<Ws> != 0) || ...)) {
-        detail::OpPointsStager<O>::run(detail::List<Ws...>{});
+        detail::OpPointsStager<O, true>::run(detail::List<Ws...>{});
         __syncthreads();
     }
 }

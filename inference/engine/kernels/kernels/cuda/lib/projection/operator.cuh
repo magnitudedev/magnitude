@@ -61,14 +61,30 @@ template <int STAGING, class Shape, u64 K, class WA, class WB> __host__ __device
     return 0;
 }
 
-template <u64 G, u64 K, u64 N, int KSPLIT, class WA, class WB> __host__ __device__ constexpr int gemv_warps() {
+// Total CTA shared memory bytes (static `GemvShared` + alignment reserve +
+// weight decode tables + dynamic `shared_row` when `dense_shared_row_fits`)
+// for a single/paired 1..8-row GEMV CTA. Shared by `gemv_warps` (`SINGLE_TRELLIS_4`),
+// `gemv_blocks` (`__launch_bounds__`), and `gemv` (`GroupBarrier`) so launch
+// bounds and occupancy guards never disagree.
+template <int WARPS, int KSPLIT, u64 K, class Pro, class WA, class WB>
+__host__ __device__ constexpr u64 gemv_cta_smem() {
+    constexpr u64 reduce_bytes = (KSPLIT > 1) ? (u64)WARPS * 1024ull : 32ull;
+    constexpr u64 table_bytes = shared_row_table_reserve<WA, WB>();
+    constexpr u64 row_bytes =
+        dense_shared_row_fits<K, Pro, WA, WB>() ? (K * shared_row_pair_bytes<WA, WB>() / 2ull) : 0ull;
+    return reduce_bytes + 1024ull + table_bytes + row_bytes;
+}
+
+template <u64 G, u64 K, u64 N, int KSPLIT, class Pro, class WA, class WB>
+__host__ __device__ constexpr int gemv_warps() {
     if constexpr (Same<WB, NoWeight>::value && G == 1ull && K <= 512ull && KSPLIT == 1 &&
                   (N + 127ull) / 128ull < (u64)SEISMIC_DEVICE_UNITS)
         return 2;
     else if constexpr (Same<WB, NoWeight>::value && G == 1ull && IsTrellisWeight<WA>::value &&
                        KSPLIT == 4 && K >= 2048ull &&
                        (N + 15ull) / 16ull >= 2ull * (u64)SEISMIC_DEVICE_UNITS &&
-                       (N + 31ull) / 32ull < 2ull * (u64)SEISMIC_DEVICE_UNITS)
+                       (N + 31ull) / 32ull < 2ull * (u64)SEISMIC_DEVICE_UNITS &&
+                       ((u64)SEISMIC_DEVICE_SHARED_BYTES_PER_UNIT / gemv_cta_smem<4, 4, K, Pro, WA, WB>()) >= 3ull)
         return 4;
     else
         return 8;
@@ -80,21 +96,22 @@ template <int KSPLIT, int RESIDENCY, u64 N, int WARPS = 8> __host__ __device__ c
 }
 
 // The launch's blocks per SM, which its launch bounds admit.
-template <int KSPLIT, int RESIDENCY, u64 N, class WA, class WB, bool S8 = false, int WARPS = 8>
+template <int KSPLIT, int RESIDENCY, u64 N, class WA, class WB, bool S8 = false, int WARPS = 8, u64 CTA_SMEM = 0>
 __host__ __device__ constexpr int gemv_blocks() {
     using Shape = GemvShape<WARPS, 1, KSPLIT, 1>;
-    return gemv_min_blocks<Shape, WA, WB, gemv_stated_grid<KSPLIT, RESIDENCY, N, WARPS>(), RESIDENCY, S8>();
+    return gemv_min_blocks<Shape, WA, WB, gemv_stated_grid<KSPLIT, RESIDENCY, N, WARPS>(), RESIDENCY, S8, false,
+                           CTA_SMEM>();
 }
 
 // The GEMV's rows once the previous launch is done: at M = 1 the block's
 // (block-collective, `shared_row`, or with S8 (INT8 = 1) `shared_s8_row`),
 // else the prologue's or stage launch's (with S8 `staged` codes and `groups`).
-template <bool S8, bool ENTRIES, u64 K, class Pro>
+template <bool S8, bool ENTRIES, u64 K, u64 PAIR_BYTES = (u64)SEISMIC_CONST_SHARED_ROW_PAIR_BYTES, class Pro>
 __device__ __forceinline__ auto gemv_one_row_after_dependency(const Pro &pro) {
     if constexpr (S8)
         return shared_s8_row_after_dependency<ENTRIES>(pro, K);
     else
-        return shared_row_after_dependency(pro, K);
+        return shared_row_after_dependency<PAIR_BYTES>(pro, K);
 }
 template <bool S8, u64 K, class Pro>
 __device__ __forceinline__ auto gemv_rows_after_dependency(const Pro &pro, const u8 *staged, const void *groups) {
@@ -116,24 +133,33 @@ __device__ __forceinline__ void gemv(const Pro &pro, const u8 *staged, const voi
     using Shape = GemvShape<WARPS, 1, KSPLIT, NB>;
     using Readers = typename GemvPointReaders<S8, WA, WB>::type;
     constexpr bool OP_POINTS = gemv_uses_entries<S8, WA, WB>();
-    using Points = typename element::Select<OP_POINTS, typename OpPointsOf<Op, Readers>::type,
-                                            typename PointsOf<Readers>::type>::type;
+    constexpr bool TRELLIS_OP = !S8 && !OP_POINTS && TrellisWeightsOf<Readers>::any;
+    using Points = typename element::Select<
+        OP_POINTS, typename OpPointsOf<Op, Readers>::type,
+        typename element::Select<TRELLIS_OP, typename TrellisOpPointsOf<Op, Readers>::type,
+                                 typename PointsOf<Readers>::type>::type>::type;
     __shared__ GemvShared<Shape, typename GemvSource<Pro>::type, gemv_staged_bytes<STAGING, Shape, K, WA, WB>(),
                           Points>
         shared;
     if constexpr (OP_POINTS)
         stage_op_points<Op>(Readers{});
+    else if constexpr (TRELLIS_OP)
+        stage_trellis_op_points<Op>(Readers{});
     else
         stage_points(Readers{});
-    if constexpr (NB == 1 && shared_row_fits<K, WA, WB>())
+    constexpr u64 CTA_SMEM = NB == 1 ? gemv_cta_smem<WARPS, KSPLIT, K, Pro, WA, WB>() : 0ull;
+    constexpr u64 PAIR_BYTES = shared_row_pair_bytes<WA, WB>();
+    if constexpr (NB == 1 && dense_shared_row_fits<K, Pro, WA, WB>())
         if (M == 1) {
             constexpr bool ENTRIES = s8_entries<S8, WA, WB>();
-            gemv_segment_ready<Shape, GRID, RESIDENCY>(shared, gemv_one_row_after_dependency<S8, ENTRIES, K>(pro), 1u,
-                                                       K / 64, Shape::tile_group(), N, wa, wb, epi);
+            gemv_segment_ready<Shape, GRID, RESIDENCY, -1, CTA_SMEM>(
+                shared, gemv_one_row_after_dependency<S8, ENTRIES, K, PAIR_BYTES>(pro), 1u, K / 64,
+                Shape::tile_group(), N, wa, wb, epi);
             return;
         }
-    gemv_segment_ready<Shape, GRID, RESIDENCY>(shared, gemv_rows_after_dependency<S8, K>(pro, staged, groups), M,
-                                               K / 64, Shape::tile_group(), N, wa, wb, epi);
+    gemv_segment_ready<Shape, GRID, RESIDENCY, -1, CTA_SMEM>(
+        shared, gemv_rows_after_dependency<S8, K>(pro, staged, groups), M, K / 64, Shape::tile_group(), N, wa, wb,
+        epi);
 }
 
 // The stage launch's row: the prologue's rows for the GEMV above (M <= 16),
@@ -373,14 +399,14 @@ __host__ __device__ constexpr u64 gemv_segmented_stated_grid(Is... rows) {
 // `GRID == 0` (unstated residency), else the minimum across active segments
 // (with segmented `GemvRecords` capped at 2 to prevent 64-reg local spilling
 // and mixed segments never disagreeing on barrier IDs).
-template <class Shape, class Segments, u64 GRID, int RESIDENCY, bool S8 = false, int I = 0>
+template <class Shape, class Segments, u64 GRID, int RESIDENCY, bool S8 = false, u64 CTA_SMEM = 0, int I = 0>
 __host__ __device__ constexpr int gemv_segmented_residency_of() {
     if constexpr (GRID == 0) {
         return 0;
     } else if constexpr (I >= Segments::COUNT) {
         return 0;
     } else {
-        constexpr int rest = gemv_segmented_residency_of<Shape, Segments, GRID, RESIDENCY, S8, I + 1>();
+        constexpr int rest = gemv_segmented_residency_of<Shape, Segments, GRID, RESIDENCY, S8, CTA_SMEM, I + 1>();
         if constexpr (Segments::empty(I)) {
             return rest;
         } else {
@@ -390,17 +416,17 @@ __host__ __device__ constexpr int gemv_segmented_residency_of() {
                 Segments::served(I) == 2,
                 typename TypeAt<(Segments::served(I) == 2 ? A + 1 : A), typename Segments::Weights>::type,
                 NoWeight>::type;
-            constexpr int cur = GemvResidency<Shape, WA, WB, GRID, RESIDENCY, S8, true>::value;
+            constexpr int cur = GemvResidency<Shape, WA, WB, GRID, RESIDENCY, S8, true, CTA_SMEM>::value;
             return rest == 0 ? cur : (cur < rest ? cur : rest);
         }
     }
 }
 
 // The launch's blocks per SM for a segmented GEMV, which its launch bounds admit.
-template <int KSPLIT, int RESIDENCY, class Segments, u64 GRID, bool S8 = false, int WARPS = 8>
+template <int KSPLIT, int RESIDENCY, class Segments, u64 GRID, bool S8 = false, int WARPS = 8, u64 CTA_SMEM = 0>
 __host__ __device__ constexpr int gemv_segmented_blocks() {
     using Shape = GemvShape<WARPS, 1, KSPLIT, 1>;
-    constexpr int res = gemv_segmented_residency_of<Shape, Segments, GRID, RESIDENCY, S8>();
+    constexpr int res = gemv_segmented_residency_of<Shape, Segments, GRID, RESIDENCY, S8, CTA_SMEM>();
     return res > 1 ? res : 1;
 }
 
@@ -434,11 +460,11 @@ __device__ __forceinline__ bool gemv_segmented_dispatch(Shared &shared, const Re
 
 // The segmented GEMV's warp over its source `x` (block-collective at M = 1),
 // a group past the last segment included, which has no rows.
-template <class Shape, u64 GRID, int RESIDENCY, class Ready, class Segments, class Shared>
+template <class Shape, u64 GRID, int RESIDENCY, u64 CTA_SMEM, class Ready, class Segments, class Shared>
 __device__ __forceinline__ void gemv_segmented_from(Shared &shared, const Ready &x, u32 M, u64 kblocks, u64 group,
                                                     int segment, const Segments &s, unsigned zero) {
     constexpr bool S8 = IsS8Rows<decltype(x())>::value;
-    constexpr int FORCED_RES = gemv_segmented_residency_of<Shape, Segments, GRID, RESIDENCY, S8>();
+    constexpr int FORCED_RES = gemv_segmented_residency_of<Shape, Segments, GRID, RESIDENCY, S8, CTA_SMEM>();
     constexpr int LAST = Segments::COUNT - 1;
     constexpr int LAST_WEIGHT = first_weight<Segments, LAST>() + Segments::served(LAST) - 1;
     if constexpr (Segments::ZEROES) if (zero != 0 && segment < 2) {
@@ -458,25 +484,84 @@ __device__ __forceinline__ void gemv_segmented_from(Shared &shared, const Ready 
     }
 }
 
-template <class Segments, int I = 0> __host__ __device__ constexpr u64 segments_shared_row_table_reserve() {
+template <class Segments, int I = 0> __host__ __device__ constexpr bool segments_has_bias() {
+    if constexpr (I >= Segments::COUNT) {
+        return false;
+    } else if constexpr (Segments::empty(I)) {
+        return segments_has_bias<Segments, I + 1>();
+    } else {
+        constexpr int A = first_weight<Segments, I>();
+        using WA = typename TypeAt<A, typename Segments::Weights>::type;
+        if constexpr (Segments::served(I) == 2) {
+            using WB = typename TypeAt<A + 1, typename Segments::Weights>::type;
+            return weight_has_bias<WA>() || weight_has_bias<WB>() || segments_has_bias<Segments, I + 1>();
+        } else {
+            return weight_has_bias<WA>() || segments_has_bias<Segments, I + 1>();
+        }
+    }
+}
+template <class Segments> __host__ __device__ constexpr u64 segments_shared_row_pair_bytes() {
+    return segments_has_bias<Segments>() ? (u64)SEISMIC_CONST_SHARED_ROW_PAIR_BYTES : 4ull;
+}
+
+template <class Segments, int I = 0> __host__ __device__ constexpr bool segments_has_trellis() {
+    if constexpr (I >= Segments::COUNT) {
+        return false;
+    } else if constexpr (Segments::empty(I)) {
+        return segments_has_trellis<Segments, I + 1>();
+    } else {
+        constexpr int A = first_weight<Segments, I>();
+        using WA = typename TypeAt<A, typename Segments::Weights>::type;
+        if constexpr (Segments::served(I) == 2) {
+            using WB = typename TypeAt<A + 1, typename Segments::Weights>::type;
+            return IsTrellisWeight<WA>::value || IsTrellisWeight<WB>::value || segments_has_trellis<Segments, I + 1>();
+        } else {
+            return IsTrellisWeight<WA>::value || segments_has_trellis<Segments, I + 1>();
+        }
+    }
+}
+
+template <class Segments, int I = 0>
+__host__ __device__ constexpr u64 segments_shared_row_non_trellis_table_reserve() {
     if constexpr (I >= Segments::COUNT) {
         return 0ull;
     } else {
-        constexpr u64 rest = segments_shared_row_table_reserve<Segments, I + 1>();
+        constexpr u64 rest = segments_shared_row_non_trellis_table_reserve<Segments, I + 1>();
         if constexpr (Segments::empty(I)) {
             return rest;
         } else {
             constexpr int A = first_weight<Segments, I>();
             using WA = typename TypeAt<A, typename Segments::Weights>::type;
-            constexpr u64 wa_res = shared_row_weight_table_reserve<WA>();
+            constexpr u64 wa_res = shared_row_non_trellis_table_reserve<WA>();
             if constexpr (Segments::served(I) == 2) {
                 using WB = typename TypeAt<A + 1, typename Segments::Weights>::type;
-                return wa_res + shared_row_weight_table_reserve<WB>() + rest;
+                return wa_res + shared_row_non_trellis_table_reserve<WB>() + rest;
             } else {
                 return wa_res + rest;
             }
         }
     }
+}
+template <class Segments> __host__ __device__ constexpr u64 segments_shared_row_table_reserve() {
+    return (segments_has_trellis<Segments>() ? 8192ull : 0ull) +
+           segments_shared_row_non_trellis_table_reserve<Segments>();
+}
+
+template <u64 K, class Pro, class Segments> __host__ __device__ constexpr bool segments_dense_shared_row_fits() {
+    constexpr bool HAS_BIAS = segments_has_bias<Segments>();
+    return shared_row_fits_bytes<K, segments_shared_row_table_reserve<Segments>(),
+                                 segments_shared_row_pair_bytes<Segments>(),
+                                 dense_shared_row_limit<Pro, HAS_BIAS>()>();
+}
+
+template <int KSPLIT, u64 K, class Pro, class Segments, int WARPS = 8>
+__host__ __device__ constexpr u64 segments_cta_smem() {
+    constexpr u64 reduce_bytes = (KSPLIT > 1) ? (u64)WARPS * 1024ull : 32ull;
+    constexpr u64 table_bytes = segments_shared_row_table_reserve<Segments>();
+    constexpr u64 row_bytes = segments_dense_shared_row_fits<K, Pro, Segments>()
+                                  ? (K * segments_shared_row_pair_bytes<Segments>() / 2ull)
+                                  : 0ull;
+    return reduce_bytes + 1024ull + table_bytes + row_bytes;
 }
 
 // Whether every active segment in `Segments` that reads an `OpGridOf` weight
@@ -522,12 +607,17 @@ __device__ __forceinline__ void gemv_segmented(const Pro &pro, const u8 *staged,
                                                const Segments &s, unsigned zero, const u8 *unrotated = nullptr) {
     using Shape = GemvShape<8, 1, KSPLIT, NB>;
     constexpr bool OP_POINTS = segments_use_op_points<S8, Segments>();
-    using Points = typename element::Select<OP_POINTS, typename OpPointsOf<Op, Weights>::type,
-                                            typename PointsOf<Weights>::type>::type;
+    constexpr bool TRELLIS_OP = !S8 && !OP_POINTS && TrellisWeightsOf<Weights>::any;
+    using Points = typename element::Select<
+        OP_POINTS, typename OpPointsOf<Op, Weights>::type,
+        typename element::Select<TRELLIS_OP, typename TrellisOpPointsOf<Op, Weights>::type,
+                                 typename PointsOf<Weights>::type>::type>::type;
     __shared__ GemvShared<Shape, typename GemvSource<Pro>::type, StagingOf<STAGING, Shape, K, Weights>::bytes(), Points>
         shared;
     if constexpr (OP_POINTS)
         stage_op_points<Op>(Weights{});
+    else if constexpr (TRELLIS_OP)
+        stage_trellis_op_points<Op>(Weights{});
     else
         stage_points(Weights{});
     const u64 kblocks = K / 64;
@@ -539,37 +629,40 @@ __device__ __forceinline__ void gemv_segmented(const Pro &pro, const u8 *staged,
     const int segment = locate_segment(group, groups);
     constexpr int ALL_SEG_MASK = (1 << Segments::COUNT) - 1;
     constexpr bool MIXED_RHT = (RHT_MODE != 0) && ((RHT_MASK & ALL_SEG_MASK) != ALL_SEG_MASK);
-    if constexpr (NB == 1 && shared_row_fits_bytes<K, segments_shared_row_table_reserve<Segments>()>())
+    constexpr u64 CTA_SMEM = NB == 1 ? segments_cta_smem<KSPLIT, K, Pro, Segments>() : 0ull;
+    constexpr u64 PAIR_BYTES = segments_shared_row_pair_bytes<Segments>();
+    if constexpr (NB == 1 && segments_dense_shared_row_fits<K, Pro, Segments>())
         if (M == 1) {
             constexpr bool ENTRIES = s8_entries_of<S8>(Weights{});
             if constexpr (RHT_MODE != 0 && !MIXED_RHT) {
-                gemv_segmented_from<Shape, GRID, RESIDENCY>(
-                    shared, gemv_one_row_after_dependency<S8, ENTRIES, K>(with_rht<RHT_MODE>(pro)), 1u, kblocks,
-                    group, segment, s, zero);
+                gemv_segmented_from<Shape, GRID, RESIDENCY, CTA_SMEM>(
+                    shared, gemv_one_row_after_dependency<S8, ENTRIES, K, PAIR_BYTES>(with_rht<RHT_MODE>(pro)), 1u,
+                    kblocks, group, segment, s, zero);
             } else if constexpr (MIXED_RHT) {
                 if (segment < Segments::COUNT && (((RHT_MASK >> segment) & 1) != 0)) {
-                    gemv_segmented_from<Shape, GRID, RESIDENCY>(
-                        shared, gemv_one_row_after_dependency<S8, ENTRIES, K>(with_rht<RHT_MODE>(pro)), 1u, kblocks,
-                        group, segment, s, zero);
+                    gemv_segmented_from<Shape, GRID, RESIDENCY, CTA_SMEM>(
+                        shared, gemv_one_row_after_dependency<S8, ENTRIES, K, PAIR_BYTES>(with_rht<RHT_MODE>(pro)), 1u,
+                        kblocks, group, segment, s, zero);
                 } else {
-                    gemv_segmented_from<Shape, GRID, RESIDENCY>(
-                        shared, gemv_one_row_after_dependency<S8, ENTRIES, K>(pro), 1u, kblocks, group, segment, s,
-                        zero);
+                    gemv_segmented_from<Shape, GRID, RESIDENCY, CTA_SMEM>(
+                        shared, gemv_one_row_after_dependency<S8, ENTRIES, K, PAIR_BYTES>(pro), 1u, kblocks, group,
+                        segment, s, zero);
                 }
             } else {
-                gemv_segmented_from<Shape, GRID, RESIDENCY>(shared, gemv_one_row_after_dependency<S8, ENTRIES, K>(pro),
-                                                            1u, kblocks, group, segment, s, zero);
+                gemv_segmented_from<Shape, GRID, RESIDENCY, CTA_SMEM>(
+                    shared, gemv_one_row_after_dependency<S8, ENTRIES, K, PAIR_BYTES>(pro), 1u, kblocks, group,
+                    segment, s, zero);
             }
             return;
         }
     if constexpr (MIXED_RHT) {
         const u8 *const seg_src =
             (segment < Segments::COUNT && (((RHT_MASK >> segment) & 1) != 0)) ? staged : unrotated;
-        gemv_segmented_from<Shape, GRID, RESIDENCY>(shared, gemv_rows_after_dependency<S8, K>(pro, seg_src, rows), M,
-                                                    kblocks, group, segment, s, zero);
+        gemv_segmented_from<Shape, GRID, RESIDENCY, CTA_SMEM>(
+            shared, gemv_rows_after_dependency<S8, K>(pro, seg_src, rows), M, kblocks, group, segment, s, zero);
     } else {
-        gemv_segmented_from<Shape, GRID, RESIDENCY>(shared, gemv_rows_after_dependency<S8, K>(pro, staged, rows), M,
-                                                    kblocks, group, segment, s, zero);
+        gemv_segmented_from<Shape, GRID, RESIDENCY, CTA_SMEM>(
+            shared, gemv_rows_after_dependency<S8, K>(pro, staged, rows), M, kblocks, group, segment, s, zero);
     }
 }
 
@@ -918,11 +1011,11 @@ __device__ __forceinline__ void gemv_parts(const Row &row, const Rows &rows, flo
     using TrellisWeights = TrellisWeightsOf<typename Segments::Weights>;
     using Points = typename element::Select<
         TrellisWeights::any,
-        typename PointsOf<typename Segments::Weights>::type,
+        typename TrellisOpPointsOf<Op, typename Segments::Weights>::type,
         typename PointsOf<Types<>>::type>::type;
     __shared__ GemvShared<Shape, typename GemvSource<Part>::type, 0, Points> shared;
     if constexpr (TrellisWeights::any)
-        stage_points(typename Segments::Weights{});
+        stage_trellis_op_points<Op>(typename Segments::Weights{});
     u64 groups[Segments::COUNT], firsts[Segments::COUNT];
     u64 outputs = 0, blocks_per_part = 0;
 #pragma unroll
@@ -1029,11 +1122,14 @@ __device__ __forceinline__ void gemv_parts(const Row &row, const Rows &rows, flo
 // `__launch_bounds__(256, PROJECTION_GEMV_BLOCKS(KSPLIT, RESIDENCY))` itself,
 // which the checker reads).
 #define PROJECTION_GEMV_WARPS(KSPLIT)                                                                              \
-    (projection::op::gemv_warps<PROJECTION_G, PROJECTION_K, PROJECTION_N, KSPLIT, PROJECTION_WA, PROJECTION_WB>())
+    (projection::op::gemv_warps<PROJECTION_G, PROJECTION_K, PROJECTION_N, KSPLIT, Pro, PROJECTION_WA,              \
+                                PROJECTION_WB>())
 #define PROJECTION_GEMV_THREADS(KSPLIT) (PROJECTION_GEMV_WARPS(KSPLIT) * 32)
 #define PROJECTION_GEMV_BLOCKS(KSPLIT, RESIDENCY)                                                                  \
     (projection::op::gemv_blocks<KSPLIT, RESIDENCY, PROJECTION_N, PROJECTION_WA, PROJECTION_WB, false,             \
-                                 PROJECTION_GEMV_WARPS(KSPLIT)>())
+                                 PROJECTION_GEMV_WARPS(KSPLIT),                                                    \
+                                 projection::op::gemv_cta_smem<PROJECTION_GEMV_WARPS(KSPLIT), KSPLIT,              \
+                                                               PROJECTION_K, Pro, PROJECTION_WA, PROJECTION_WB>()>())
 #define PROJECTION_GEMV(NB, KSPLIT, STAGING, GRID, RESIDENCY)                                                      \
     do {                                                                                                           \
         const unsigned group_ = PROJECTION_GROUP(blockIdx.z);                                                      \
@@ -1085,7 +1181,8 @@ __device__ __forceinline__ void gemv_parts(const Row &row, const Rows &rows, flo
     (projection::op::gemv_segmented_stated_grid<KSPLIT, RESIDENCY>(SEGMENT_ROWS))
 #define PROJECTION_SEGMENTED_GEMV_BLOCKS(KSPLIT, RESIDENCY)                                                        \
     (projection::op::gemv_segmented_blocks<KSPLIT, RESIDENCY, Segments,                                            \
-                                           PROJECTION_SEGMENTED_GEMV_GRID(KSPLIT, RESIDENCY), false>())
+                                           PROJECTION_SEGMENTED_GEMV_GRID(KSPLIT, RESIDENCY), false, 8,            \
+                                           projection::op::segments_cta_smem<KSPLIT, PROJECTION_K, Pro, Segments>()>())
 #define PROJECTION_SEGMENTED_GEMV16_BLOCKS(KSPLIT)                                                                 \
     ((KSPLIT >= 2 && projection::op::gemv_segmented_stated_grid<KSPLIT, 1>(SEGMENT_ROWS) > SEISMIC_MULTIPROCESSORS) \
          ? 2                                                                                                       \
@@ -1876,30 +1973,74 @@ template <int I> __host__ __device__ constexpr bool segment_is_ordered() {
 }
 
 template <class Segments, int I = 0>
-__host__ __device__ constexpr u64 segments_unordered_shared_row_table_reserve() {
+__host__ __device__ constexpr bool segments_unordered_has_trellis() {
+    if constexpr (I >= Segments::COUNT) {
+        return false;
+    } else if constexpr (Segments::empty(I) || segment_is_ordered<I>()) {
+        return segments_unordered_has_trellis<Segments, I + 1>();
+    } else {
+        constexpr int A = first_weight<Segments, I>();
+        using WA = typename TypeAt<A, typename Segments::Weights>::type;
+        if constexpr (Segments::served(I) == 2) {
+            using WB = typename TypeAt<A + 1, typename Segments::Weights>::type;
+            return IsTrellisWeight<WA>::value || IsTrellisWeight<WB>::value ||
+                   segments_unordered_has_trellis<Segments, I + 1>();
+        } else {
+            return IsTrellisWeight<WA>::value || segments_unordered_has_trellis<Segments, I + 1>();
+        }
+    }
+}
+
+template <class Segments, int I = 0>
+__host__ __device__ constexpr u64 segments_unordered_shared_row_non_trellis_table_reserve() {
     if constexpr (I >= Segments::COUNT) {
         return 0ull;
     } else {
-        constexpr u64 rest = segments_unordered_shared_row_table_reserve<Segments, I + 1>();
+        constexpr u64 rest = segments_unordered_shared_row_non_trellis_table_reserve<Segments, I + 1>();
         if constexpr (Segments::empty(I) || segment_is_ordered<I>()) {
             return rest;
         } else {
             constexpr int A = first_weight<Segments, I>();
             using WA = typename TypeAt<A, typename Segments::Weights>::type;
-            constexpr u64 wa_res = shared_row_weight_table_reserve<WA>();
+            constexpr u64 wa_res = shared_row_non_trellis_table_reserve<WA>();
             if constexpr (Segments::served(I) == 2) {
                 using WB = typename TypeAt<A + 1, typename Segments::Weights>::type;
-                return wa_res + shared_row_weight_table_reserve<WB>() + rest;
+                return wa_res + shared_row_non_trellis_table_reserve<WB>() + rest;
             } else {
                 return wa_res + rest;
             }
         }
     }
 }
+template <class Segments> __host__ __device__ constexpr u64 segments_unordered_shared_row_table_reserve() {
+    return (segments_unordered_has_trellis<Segments>() ? 8192ull : 0ull) +
+           segments_unordered_shared_row_non_trellis_table_reserve<Segments>();
+}
+
+template <class Segments, int I = 0> __host__ __device__ constexpr bool segments_unordered_has_bias() {
+    if constexpr (I >= Segments::COUNT) {
+        return false;
+    } else if constexpr (Segments::empty(I) || segment_is_ordered<I>()) {
+        return segments_unordered_has_bias<Segments, I + 1>();
+    } else {
+        constexpr int A = first_weight<Segments, I>();
+        using WA = typename TypeAt<A, typename Segments::Weights>::type;
+        if constexpr (Segments::served(I) == 2) {
+            using WB = typename TypeAt<A + 1, typename Segments::Weights>::type;
+            return weight_has_bias<WA>() || weight_has_bias<WB>() || segments_unordered_has_bias<Segments, I + 1>();
+        } else {
+            return weight_has_bias<WA>() || segments_unordered_has_bias<Segments, I + 1>();
+        }
+    }
+}
+template <class Segments> __host__ __device__ constexpr u64 segments_unordered_shared_row_pair_bytes() {
+    return segments_unordered_has_bias<Segments>() ? (u64)SEISMIC_CONST_SHARED_ROW_PAIR_BYTES : 4ull;
+}
 
 // Matches `ORDERED_SHARED_ROW_FITS` in `dense.seismic`.
 template <u64 K, class Segments> __host__ __device__ constexpr bool ordered_shared_row_fits() {
-    const u64 aligned_row = (K * (u64)SEISMIC_CONST_SHARED_ROW_PAIR_BYTES / 2ull + 15ull) & ~15ull;
+    constexpr u64 pair_bytes = segments_unordered_shared_row_pair_bytes<Segments>();
+    const u64 aligned_row = (K * pair_bytes / 2ull + 15ull) & ~15ull;
     const u64 need =
         aligned_row + 16384ull + 4096ull + segments_unordered_shared_row_table_reserve<Segments>();
     return need <= (u64)SEISMIC_DEVICE_SHARED_BYTES_PER_GROUP;
@@ -1921,7 +2062,7 @@ __device__ __forceinline__ void ordered_gemv_segment_of(u8 *shared_raw, const Pr
         using TrellisReaders = TrellisWeightsOf<AllReaders>;
         using Points = typename element::Select<
             TrellisReaders::any,
-            typename PointsOf<AllReaders>::type,
+            typename TrellisOpPointsOf<Op, AllReaders>::type,
             typename PointsOf<Types<>>::type>::type;
         using Shape = GemvShape<8, TPW, KSPLIT, ORDERED_NB>;
         using Shape1 = GemvShape<8, TPW, KSPLIT, 1>;
@@ -1931,7 +2072,7 @@ __device__ __forceinline__ void ordered_gemv_segment_of(u8 *shared_raw, const Pr
                       "Shape1 GemvShared fits inside Shape GemvShared");
         static_assert(alignof(Shared) <= 16, "dynamic_shared alignment covers GemvShared");
         if constexpr (TrellisReaders::any)
-            stage_points(AllReaders{});
+            stage_trellis_op_points<Op>(AllReaders{});
         const u64 group = local * Shape::GROUPS + Shape::group();
         auto run_external = [&]() {
             require_dynamic_shared(sizeof(Shared1));
@@ -1941,11 +2082,12 @@ __device__ __forceinline__ void ordered_gemv_segment_of(u8 *shared_raw, const Pr
         };
         auto run_m1 = [&]() {
             if constexpr (ordered_shared_row_fits<K, Segments>()) {
-                const u64 offset = (K * SEISMIC_CONST_SHARED_ROW_PAIR_BYTES / 2 + 15ull) & ~15ull;
+                constexpr u64 pair_bytes = segments_unordered_shared_row_pair_bytes<Segments>();
+                const u64 offset = (K * pair_bytes / 2 + 15ull) & ~15ull;
                 require_dynamic_shared(offset + sizeof(Shared1));
                 gemv_segment_ready<Shape1>(*reinterpret_cast<Shared1 *>(shared_raw + offset),
-                                           [&] { return shared_row(unord_pro, K); }, 1u, K / 64, group, s.rows[I],
-                                           weight_of<A>(s), weight_of<A + 1>(s), out_of<I>(s));
+                                           [&] { return shared_row<pair_bytes>(unord_pro, K); }, 1u, K / 64, group,
+                                           s.rows[I], weight_of<A>(s), weight_of<A + 1>(s), out_of<I>(s));
             } else {
                 run_external();
             }

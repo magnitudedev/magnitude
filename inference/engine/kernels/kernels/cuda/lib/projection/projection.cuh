@@ -636,13 +636,13 @@ constexpr bool is_shared_row = Same<Pro, SharedRow>::value || Same<Pro, PackedSh
 // within the `slice_k * SHARED_ROW_PAIR_BYTES / 2` bytes the launch declares.
 static_assert(SEISMIC_CONST_SHARED_ROW_PAIR_BYTES == 2 * 2 + 2 * 2 * sizeof(float) / 16,
               "a shared row's two columns: two A elements and their part of two sum areas");
-template <class Pro>
+template <u64 PAIR_BYTES = (u64)SEISMIC_CONST_SHARED_ROW_PAIR_BYTES, class Pro>
 __device__ __forceinline__ auto shared_row(const Pro &pro, u64 K,
                                            const element::Out<element::F32> *published = nullptr,
                                            u64 store_lo = 0ull, u64 store_hi = ~0ull) {
     const u64 clipped_hi = store_hi < K ? store_hi : K;
     const u64 slice_k = clipped_hi > store_lo ? clipped_hi - store_lo : 0ull;
-    require_dynamic_shared(slice_k * SEISMIC_CONST_SHARED_ROW_PAIR_BYTES / 2);
+    require_dynamic_shared(slice_k * PAIR_BYTES / 2);
     extern __shared__ uint4 dynamic_shared[];
     u8 *row = reinterpret_cast<u8 *>(dynamic_shared);
     if constexpr (FP4_MMA && nvfp4_rows<Pro>::value) {
@@ -659,7 +659,7 @@ __device__ __forceinline__ auto shared_row(const Pro &pro, u64 K,
 }
 // Copy a pre-staged `PackedRows` row from global memory into dynamic shared memory.
 __device__ __forceinline__ PackedSharedRow packed_shared_row(const u8 *src, u64 K) {
-    require_dynamic_shared(K * SEISMIC_CONST_SHARED_ROW_PAIR_BYTES / 2);
+    require_dynamic_shared(PackedRows::global(K) + 4);
     extern __shared__ uint4 dynamic_shared[];
     u8 *row = reinterpret_cast<u8 *>(dynamic_shared);
     const u64 words = (PackedRows::global(K) + 4) / 4;
@@ -710,6 +710,10 @@ template <class O, class... Ws> struct OpPointsOf {
     typedef packets::op_points_of<O, Ws...> type;
 };
 template <class O, class... Ws> struct OpPointsOf<O, Types<Ws...>> : OpPointsOf<O, Ws...> {};
+template <class O, class... Ws> struct TrellisOpPointsOf {
+    typedef packets::trellis_op_points_of<O, Ws...> type;
+};
+template <class O, class... Ws> struct TrellisOpPointsOf<O, Types<Ws...>> : TrellisOpPointsOf<O, Ws...> {};
 // Elastic Trellis weight traits (`TrellisPlanes` via `Packed` / `Window` / `Gathered`).
 template <class W, class = void> struct IsTrellisWeight {
     static constexpr bool value = false;
@@ -757,6 +761,9 @@ template <class W> struct GemmCarryOf<W, true> {
 // synchronize the block, where any reads one (`packets::stage_points`;
 // block-collective).
 template <class... Ws> __device__ __forceinline__ void stage_points(Types<Ws...>) { packets::stage_points<Ws...>(); }
+template <class O, class... Ws> __device__ __forceinline__ void stage_trellis_op_points(Types<Ws...>) {
+    packets::stage_trellis_op_points<O, Ws...>();
+}
 template <class O, class... Ws> __device__ __forceinline__ void stage_op_points(Types<Ws...>) {
     packets::stage_op_points<O, Ws...>();
 }
@@ -897,7 +904,7 @@ template <class W> __host__ __device__ constexpr bool is_scaled_gemm() {
     return IsScaledGemm<W>::value;
 }
 
-template <int NB, class Src, class W, class Sums>
+template <int NB, class Src, bool PERMUTED = false, class W, class Sums>
 __device__ __forceinline__ void gemv_accumulate(float (&acc)[NB][4], const typename W::Raw &raw, const W &w,
                                                 const typename W::Block &block, int q, const u32 (&b)[NB][4][2],
                                                 const Sums &sums, u32 M = 8u * NB) {
@@ -982,10 +989,17 @@ __device__ __forceinline__ void gemv_accumulate(float (&acc)[NB][4], const typen
 #pragma unroll
         for (int j = 0; j < STEPS; ++j) {
             u32 a[4];
-            w.template decode<Op, Src>(raw, group * STEPS + j, a);
+            if constexpr (PERMUTED && IsTrellisWeight<W>::value)
+                w.template decode_permuted<Op, Src>(raw, group * STEPS + j, a);
+            else
+                w.template decode<Op, Src>(raw, group * STEPS + j, a);
             u32 a_lo[4];
-            if constexpr (W::HAS_RESIDUAL)
-                w.template decode_residual<Op, Src>(raw, group * STEPS + j, a_lo);
+            if constexpr (W::HAS_RESIDUAL) {
+                if constexpr (PERMUTED && IsTrellisWeight<W>::value)
+                    w.template decode_residual_permuted<Op, Src>(raw, group * STEPS + j, a_lo);
+                else
+                    w.template decode_residual<Op, Src>(raw, group * STEPS + j, a_lo);
+            }
 #pragma unroll
             for (int nb = 0; nb < NB; ++nb) {
                 if (nb > 0 && 8u * (u32)nb >= M)
@@ -1133,13 +1147,17 @@ template <class W> struct GemvRecords<W, decltype((void)W::GEMV_RECORDS)> {
 // The INT8 GEMV's superblocks of weights W (`W::S8Super`, `fetch_s8_superblock`:
 // a packed weight's lanes hold only the codes they multiply), else its whole
 // superblocks.
-template <class W>
+template <bool PERMUTED = false, class W>
 __device__ __forceinline__ typename W::Raw gemv_super_raw(const W &w, const typename W::Super &super,
                                                           const typename W::Block &blk, int q, u32 lane) {
-    if constexpr (IsTrellisWeight<W>::value)
-        return w.raw(super, blk, q, lane);
-    else
+    if constexpr (IsTrellisWeight<W>::value) {
+        if constexpr (PERMUTED)
+            return w.raw_permuted(super, blk, q, lane);
+        else
+            return w.raw(super, blk, q, lane);
+    } else {
         return w.raw(super, q, lane);
+    }
 }
 template <class W, class = void> struct S8Superblock {
     typedef typename W::Super type;
@@ -1164,6 +1182,14 @@ template <class W> struct S8Superblock<W, decltype(void(sizeof(typename W::S8Sup
             return w.s8_raw(super, q, lane);
     }
 };
+template <bool PERMUTED, class W, class KPayload, class KCarry>
+__device__ __forceinline__ typename W::Raw gemv_trellis_raw(const W &w, const KPayload &kp, const KCarry &pc,
+                                                            const typename W::Block &bk, int q, u32 lane) {
+    if constexpr (PERMUTED)
+        return w.raw_from_kpayload_permuted(kp, pc, bk, q, lane);
+    else
+        return w.raw_from_kpayload(kp, pc, bk, q, lane);
+}
 // Deferred unpack of tile-packed coefficient blocks: `block()` issues ONLY
 // coalesced global loads into `SuperBlock` (zero shuffles, 4x smaller in
 // registers), and `unpack()` performs the warp shuffles at consume time.
@@ -1447,8 +1473,11 @@ __device__ __forceinline__ void gemv_mma_group(const Ready &ready, u32 M, u64 kb
                                                u64 rows, const WA &wa, const WB &wb, const Epi &epi, float *reduce,
                                                const Barrier &barrier, u32 part) {
     constexpr bool PAIR = !Same<WB, NoWeight>::value;
+    // The INT8 GEMV's int8_rule rows (`S8Rows`), a one-row block's own (S8_ONE).
+    constexpr bool S8 = IsS8Rows<decltype(ready())>::value;
+    constexpr bool S8_ONE = IsS8Rows<decltype(ready())>::ONE;
     // Both weights read permuted, or neither: the activations follow one order.
-    constexpr bool PERMUTED = GemvPermuted<WA>::value && (!PAIR || GemvPermuted<WB>::value);
+    constexpr bool PERMUTED = !S8 && GemvPermuted<WA>::value && (!PAIR || GemvPermuted<WB>::value);
     constexpr bool NVFP4 = packets::nvfp4_operands<WA>::value || (PAIR && packets::nvfp4_operands<WB>::value);
     static_assert(!NVFP4 || (packets::nvfp4_operands<WA>::value && (!PAIR || packets::nvfp4_operands<WB>::value)),
                   "paired GEMV streams must agree on native FP4 MMA weight layout");
@@ -1474,9 +1503,6 @@ __device__ __forceinline__ void gemv_mma_group(const Ready &ready, u32 M, u64 kb
     const u64 superblocks = (kblocks + 3) / 4;
     const u64 begin = superblocks * part / KSPLIT;
     const u64 end = tile0 < tiles ? superblocks * (part + 1) / KSPLIT : begin;
-    // The INT8 GEMV's int8_rule rows (`S8Rows`), a one-row block's own (S8_ONE).
-    constexpr bool S8 = IsS8Rows<decltype(ready())>::value;
-    constexpr bool S8_ONE = IsS8Rows<decltype(ready())>::ONE;
     // Codes and packed coefficients of one superblock of the group's tiles:
     // under S8 only what each lane multiplies (`S8Superblock`).
     typedef GemvStage<WA, WB, TPW, S8> Stage;
@@ -1766,7 +1792,21 @@ __device__ __forceinline__ void gemv_mma_group(const Ready &ready, u32 M, u64 kb
                         asm("prmt.b32 %0, %1, %2, 0x5410;" : "=r"(b[nb][2 * half + 1][0]) : "r"(p1), "r"(p3));
                         asm("prmt.b32 %0, %1, %2, 0x7632;" : "=r"(b[nb][2 * half + 1][1]) : "r"(p1), "r"(p3));
                     }
-                } else if constexpr (!ROW && !PERMUTED) {
+                } else if constexpr (PERMUTED) {
+                    // Two contiguous 16-byte loads per lane (`k0 + 16*t + 0..15`),
+                    // directly matching `Dense::GEMV_PERMUTED` and permuted Trellis
+                    // with zero warp shuffles for both SharedRow and Plain sources.
+                    const uint4 lo4 = feeds ? pro.octet(factors, m, k0 + 16 * t) : make_uint4(0u, 0u, 0u, 0u);
+                    const uint4 hi4 = feeds ? pro.octet(factors, m, k0 + 16 * t + 8) : make_uint4(0u, 0u, 0u, 0u);
+                    b[nb][0][0] = lo4.x;
+                    b[nb][0][1] = lo4.y;
+                    b[nb][1][0] = lo4.z;
+                    b[nb][1][1] = lo4.w;
+                    b[nb][2][0] = hi4.x;
+                    b[nb][2][1] = hi4.y;
+                    b[nb][3][0] = hi4.z;
+                    b[nb][3][1] = hi4.w;
+                } else if constexpr (!ROW) {
                     // Two coalesced 16-byte loads per lane across the 4-lane quad (t = 0..3)
                     // instead of eight strided 4-byte loads, followed by a 4x4 in-quad transpose.
                     const uint4 lo4 = feeds ? pro.octet(factors, m, k0 + 16 * t) : make_uint4(0u, 0u, 0u, 0u);
@@ -1798,10 +1838,9 @@ __device__ __forceinline__ void gemv_mma_group(const Ready &ready, u32 M, u64 kb
                 } else {
 #pragma unroll
                     for (int s = 0; s < 4; ++s) {
-                        // The B fragment's columns 2t, 2t + 1 and 2t + 8, 2t + 9 of
-                        // step s, or their permuted places (`GemvPermuted`).
-                        const u64 low = PERMUTED ? 16 * t + 4 * s : 16 * s + 2 * t;
-                        const u64 high = PERMUTED ? low + 2 : low + 8;
+                        // The B fragment's columns 2t, 2t + 1 and 2t + 8, 2t + 9 of step s.
+                        const u64 low = 16 * s + 2 * t;
+                        const u64 high = low + 8;
                         b[nb][s][0] = feeds ? pro.pair(factors, m, k0 + low) : 0u;
                         b[nb][s][1] = feeds ? pro.pair(factors, m, k0 + high) : 0u;
                     }
@@ -1818,21 +1857,21 @@ __device__ __forceinline__ void gemv_mma_group(const Ready &ready, u32 M, u64 kb
             }
             if constexpr (TRELLIS_STAGGER && PAIR && TPW == 1) {
                 if (tile0 < tiles) {
-                    gemv_accumulate<NB, Src>(
-                        acc[0][0], wa.raw_from_kpayload(src.ra[0], prev_carry.ca[0], ba[0], q, lane), wa, ba[0], q, b,
-                        sums, M);
+                    gemv_accumulate<NB, Src, PERMUTED>(
+                        acc[0][0], gemv_trellis_raw<PERMUTED>(wa, src.ra[0], prev_carry.ca[0], ba[0], q, lane), wa,
+                        ba[0], q, b, sums, M);
                     if (q < 3)
                         prev_carry.ca[0] = WA::kcarry_from_kpayload(src.ra[0]);
                     if (has_next)
                         src.ra[0] = wa.fetch_kblock(tile0, kblock + 1, lane);
                     if constexpr (OWN_B)
-                        gemv_accumulate<NB, Src>(
-                            acc[1][0], wb.raw_from_kpayload(src.rb[0], prev_carry.cb[0], bb[0], q, lane), wb, bb[0], q,
-                            b, sums_b, M);
+                        gemv_accumulate<NB, Src, PERMUTED>(
+                            acc[1][0], gemv_trellis_raw<PERMUTED>(wb, src.rb[0], prev_carry.cb[0], bb[0], q, lane), wb,
+                            bb[0], q, b, sums_b, M);
                     else
-                        gemv_accumulate<NB, Src>(
-                            acc[1][0], wb.raw_from_kpayload(src.rb[0], prev_carry.cb[0], bb[0], q, lane), wb, bb[0], q,
-                            b, sums, M);
+                        gemv_accumulate<NB, Src, PERMUTED>(
+                            acc[1][0], gemv_trellis_raw<PERMUTED>(wb, src.rb[0], prev_carry.cb[0], bb[0], q, lane), wb,
+                            bb[0], q, b, sums, M);
                     if (q < 3)
                         prev_carry.cb[0] = WB::kcarry_from_kpayload(src.rb[0]);
                     if (has_next)
@@ -1842,9 +1881,9 @@ __device__ __forceinline__ void gemv_mma_group(const Ready &ready, u32 M, u64 kb
 #pragma unroll
                 for (int i = 0; i < 2; ++i)
                     if (tile0 + i < tiles) {
-                        gemv_accumulate<NB, Src>(
-                            acc[0][i], wa.raw_from_kpayload(src.ra[i], prev_carry.ca[i], ba[i], q, lane), wa, ba[i], q,
-                            b, sums, M);
+                        gemv_accumulate<NB, Src, PERMUTED>(
+                            acc[0][i], gemv_trellis_raw<PERMUTED>(wa, src.ra[i], prev_carry.ca[i], ba[i], q, lane), wa,
+                            ba[i], q, b, sums, M);
                         if (q < 3)
                             prev_carry.ca[i] = WA::kcarry_from_kpayload(src.ra[i]);
                         if (has_next)
@@ -1855,32 +1894,37 @@ __device__ __forceinline__ void gemv_mma_group(const Ready &ready, u32 M, u64 kb
                 for (int i = 0; i < TPW; ++i)
                     if (tile0 + i < tiles) {
                         if constexpr (TRELLIS_KBLOCK_PIPE) {
-                            gemv_accumulate<NB, Src>(
-                                acc[0][i], wa.raw_from_kpayload(src.ra[i], prev_carry.ca[i], ba[i], q, lane), wa, ba[i],
-                                q, b, sums, M);
+                            gemv_accumulate<NB, Src, PERMUTED>(
+                                acc[0][i], gemv_trellis_raw<PERMUTED>(wa, src.ra[i], prev_carry.ca[i], ba[i], q, lane),
+                                wa, ba[i], q, b, sums, M);
                             if constexpr (PAIR && OWN_B)
-                                gemv_accumulate<NB, Src>(
-                                    acc[1][i], wb.raw_from_kpayload(src.rb[i], prev_carry.cb[i], bb[i], q, lane), wb,
+                                gemv_accumulate<NB, Src, PERMUTED>(
+                                    acc[1][i],
+                                    gemv_trellis_raw<PERMUTED>(wb, src.rb[i], prev_carry.cb[i], bb[i], q, lane), wb,
                                     bb[i], q, b, sums_b, M);
                             else if constexpr (PAIR)
-                                gemv_accumulate<NB, Src>(
-                                    acc[1][i], wb.raw_from_kpayload(src.rb[i], prev_carry.cb[i], bb[i], q, lane), wb,
+                                gemv_accumulate<NB, Src, PERMUTED>(
+                                    acc[1][i],
+                                    gemv_trellis_raw<PERMUTED>(wb, src.rb[i], prev_carry.cb[i], bb[i], q, lane), wb,
                                     bb[i], q, b, sums, M);
                         } else if constexpr (KBLOCK_PIPE) {
-                            gemv_accumulate<NB, Src>(acc[0][i], src.ra[i], wa, ba[i], q, b, sums, M);
+                            gemv_accumulate<NB, Src, PERMUTED>(acc[0][i], src.ra[i], wa, ba[i], q, b, sums, M);
                             if constexpr (PAIR && OWN_B)
-                                gemv_accumulate<NB, Src>(acc[1][i], src.rb[i], wb, bb[i], q, b, sums_b, M);
+                                gemv_accumulate<NB, Src, PERMUTED>(acc[1][i], src.rb[i], wb, bb[i], q, b, sums_b, M);
                             else if constexpr (PAIR)
-                                gemv_accumulate<NB, Src>(acc[1][i], src.rb[i], wb, bb[i], q, b, sums, M);
+                                gemv_accumulate<NB, Src, PERMUTED>(acc[1][i], src.rb[i], wb, bb[i], q, b, sums, M);
                         } else {
-                            gemv_accumulate<NB, Src>(acc[0][i], gemv_super_raw(wa, src.ra[i], ba[i], q, lane), wa,
-                                                     ba[i], q, b, sums, M);
+                            gemv_accumulate<NB, Src, PERMUTED>(acc[0][i],
+                                                               gemv_super_raw<PERMUTED>(wa, src.ra[i], ba[i], q, lane),
+                                                               wa, ba[i], q, b, sums, M);
                             if constexpr (PAIR && OWN_B)
-                                gemv_accumulate<NB, Src>(acc[1][i], gemv_super_raw(wb, src.rb[i], bb[i], q, lane), wb,
-                                                         bb[i], q, b, sums_b, M);
+                                gemv_accumulate<NB, Src, PERMUTED>(acc[1][i],
+                                                                   gemv_super_raw<PERMUTED>(wb, src.rb[i], bb[i], q, lane),
+                                                                   wb, bb[i], q, b, sums_b, M);
                             else if constexpr (PAIR)
-                                gemv_accumulate<NB, Src>(acc[1][i], gemv_super_raw(wb, src.rb[i], bb[i], q, lane), wb,
-                                                         bb[i], q, b, sums, M);
+                                gemv_accumulate<NB, Src, PERMUTED>(acc[1][i],
+                                                                   gemv_super_raw<PERMUTED>(wb, src.rb[i], bb[i], q, lane),
+                                                                   wb, bb[i], q, b, sums, M);
                         }
                     }
             }
@@ -2651,6 +2695,10 @@ template <class W> struct Gathered : W {
     __device__ __forceinline__ typename W::Raw raw(const Super &super, const typename W::Block &, int q, u32) const {
         return super.raw[q];
     }
+    __device__ __forceinline__ typename W::Raw raw_permuted(const Super &super, const typename W::Block &, int q,
+                                                            u32) const {
+        return super.raw[q];
+    }
     typedef typename W::Block SuperBlock;
     __device__ __forceinline__ typename W::Block block(u64 tile, u64 superblock, u32 lane) const {
         return W::block_rows(row_g(tile, lane), row_g8(tile, lane), superblock);
@@ -2754,7 +2802,8 @@ template <class Shape> __device__ __forceinline__ u64 gemv_segment_groups(u64 ro
 // rather than 3 per SM 33.3 -> 28.5 us; the down that follows (128 blocks)
 // at 3 rather than 4 per SM 28.6 -> 25.4 us. A records launch that does not
 // state its grid shares its SM as registers allow.
-template <class Shape, class WA, class WB, u64 GRID, int RESIDENCY, bool S8 = false, bool SEGMENTED = false>
+template <class Shape, class WA, class WB, u64 GRID, int RESIDENCY, bool S8 = false, bool SEGMENTED = false,
+          u64 CTA_SMEM = 0>
 struct GemvResidency {
     static constexpr bool RECORDS =
         !S8 && GemvRecords<WA>::value && (Same<WB, NoWeight>::value || GemvRecords<WB>::value);
@@ -2766,7 +2815,14 @@ struct GemvResidency {
     // reserve no group barriers.
     static constexpr u64 BARRIER_LIMIT = USES_BARRIER ? 16 / (Shape::GROUPS + 1) : 4;
     static constexpr u64 RECORDS_CAP = (RECORDS && (!Same<WB, NoWeight>::value || SEGMENTED)) ? 2 : 4;
-    static constexpr u64 MOST = BARRIER_LIMIT < RECORDS_CAP ? BARRIER_LIMIT : RECORDS_CAP;
+    static constexpr u64 SMEM_LIMIT =
+        CTA_SMEM == 0
+            ? 64ull
+            : (((u64)SEISMIC_DEVICE_SHARED_BYTES_PER_UNIT / CTA_SMEM) > 0ull
+                   ? ((u64)SEISMIC_DEVICE_SHARED_BYTES_PER_UNIT / CTA_SMEM)
+                   : 1ull);
+    static constexpr u64 BARRIER_MOST = BARRIER_LIMIT < RECORDS_CAP ? BARRIER_LIMIT : RECORDS_CAP;
+    static constexpr u64 MOST = BARRIER_MOST < SMEM_LIMIT ? BARRIER_MOST : SMEM_LIMIT;
     // Single unpaired entry-order GEMV (`GemvEntries`, e.g. IQ3_XXS `project_rows`)
     // uses ~76-88 regs and can hold 3 CTAs/SM when barrier headroom admits it,
     // eliminating 2-wave quantization on grids in (2 * SMs, 3 * SMs] (e.g. 416
@@ -2791,11 +2847,15 @@ struct GemvResidency {
         && IsTrellisWeight<WA>::value && !TrellisHasResidual<WA>::value
         && (sizeof(TrellisGemvKStage<WA, WB, Shape::TPW>) <= 32ull)
         && Shape::WARPS == 8 && RESIDENCY == 2 && BARRIER_LIMIT >= 3;
-    static constexpr u64 CAP =
+    static constexpr u64 RAW_CAP =
         TRELLIS_WARPS2 ? 6 : (TRELLIS_WARPS4 ? 4 : ((ENTRIES_WAVE3 || TRELLIS_WAVE3) ? 3 : (u64)RESIDENCY));
+    // Cap target residency by hardware SMEM admission by construction so
+    // `__launch_bounds__` never demands more CTAs/SM than SMEM can hold.
+    static constexpr u64 CAP = RAW_CAP < SMEM_LIMIT ? RAW_CAP : SMEM_LIMIT;
     __host__ __device__ static constexpr u64 wave() {
         const u64 per = (GRID + SEISMIC_MULTIPROCESSORS - 1) / SEISMIC_MULTIPROCESSORS;
-        return per < 1 ? 1 : per > (TRELLIS_WARPS2 ? 6 : MOST) ? (TRELLIS_WARPS2 ? 6 : MOST) : per;
+        const u64 max_wave = (TRELLIS_WARPS2 ? 6ull : MOST) < SMEM_LIMIT ? (TRELLIS_WARPS2 ? 6ull : MOST) : SMEM_LIMIT;
+        return per < 1 ? 1 : per > max_wave ? max_wave : per;
     }
     static constexpr int value =
         GRID == 0
@@ -2804,9 +2864,10 @@ struct GemvResidency {
 };
 
 // The launch bounds' minimum blocks per SM of a GEMV kernel of that launch.
-template <class Shape, class WA, class WB, u64 GRID, int RESIDENCY, bool S8 = false, bool SEGMENTED = false>
+template <class Shape, class WA, class WB, u64 GRID, int RESIDENCY, bool S8 = false, bool SEGMENTED = false,
+          u64 CTA_SMEM = 0>
 __host__ __device__ constexpr int gemv_min_blocks() {
-    using R = GemvResidency<Shape, WA, WB, GRID, RESIDENCY, S8, SEGMENTED>;
+    using R = GemvResidency<Shape, WA, WB, GRID, RESIDENCY, S8, SEGMENTED, CTA_SMEM>;
     return R::value > 1 ? R::value : 1;
 }
 
@@ -2817,12 +2878,12 @@ __host__ __device__ constexpr int gemv_min_blocks() {
 // coherent residency shared by its launch bounds and every segment's barrier.
 // `ready()` returns the activation source once the warp's first weight loads
 // are issued (see `gemv_group`).
-template <class Shape, u64 GRID = 0, int RESIDENCY = 1, int FORCED_RES = -1, class Ready, class WA, class WB,
-          class Epi, class Shared>
+template <class Shape, u64 GRID = 0, int RESIDENCY = 1, int FORCED_RES = -1, u64 CTA_SMEM = 0, class Ready, class WA,
+          class WB, class Epi, class Shared>
 __device__ __forceinline__ void gemv_segment_ready(Shared &shared, const Ready &ready, u32 M, u64 kblocks, u64 group,
                                                    u64 rows, const WA &wa, const WB &wb, const Epi &epi) {
     constexpr bool S8 = IsS8Rows<decltype(ready())>::value;
-    using R = GemvResidency<Shape, WA, WB, GRID, RESIDENCY, S8, (FORCED_RES >= 0)>;
+    using R = GemvResidency<Shape, WA, WB, GRID, RESIDENCY, S8, (FORCED_RES >= 0), CTA_SMEM>;
     constexpr int BARRIER_RES = FORCED_RES >= 0 ? FORCED_RES : R::value;
     if constexpr (R::USES_BARRIER) {
         gemv_group<Shape::TPW, Shape::KSPLIT, Shape::NB, false, typename Shared::points>(
@@ -6390,60 +6451,92 @@ __device__ __forceinline__ auto source_after_dependency(const Pro &pro, u64 K, c
     };
 }
 // `shared_row` once the previous launch is done.
-template <class Pro> __device__ __forceinline__ auto shared_row_after_dependency(const Pro &pro, u64 K) {
+template <u64 PAIR_BYTES = (u64)SEISMIC_CONST_SHARED_ROW_PAIR_BYTES, class Pro>
+__device__ __forceinline__ auto shared_row_after_dependency(const Pro &pro, u64 K) {
     return [=] {
         seismic_dependency_start();
-        return shared_row(pro, K);
+        return shared_row<PAIR_BYTES>(pro, K);
     };
 }
-// Per-weight upper bound on static shared memory for GEMV decode tables
-// (matches `SHARED_ROW_TABLE_RESERVE` in `dense.seismic` and `routed.seismic`):
-// 8192 B for `GEMV_RECORDS` (`gemv_records_group` per-group/shared tables),
-// 16384 B for non-records grid weights (`stage_points` / `block_points<GRID>`),
-// 0 B for all other dense and packed weights.
-template <class W> __host__ __device__ constexpr u64 shared_row_weight_table_reserve() {
+// Whether a prologue is a `for plain` projection with `OPERANDS == 0`
+// (`Plain`, `Operands<0, Plain>`, or `WithRht<RHT, Operands<0, Plain>>`),
+// matching `for plain` + `OPERANDS == 0` in `dense.seismic`.
+template <class Pro> struct IsPlainUnstagedPro {
+    static constexpr bool value = false;
+};
+template <class E, class Rows> struct IsPlainUnstagedPro<Plain<E, Rows>> {
+    static constexpr bool value = true;
+};
+template <int RHT, class Inner> struct IsPlainUnstagedPro<RhtRows<RHT, Inner>> : IsPlainUnstagedPro<Inner> {};
+
+template <class W> __host__ __device__ constexpr bool weight_has_bias() {
     if constexpr (Same<W, NoWeight>::value)
+        return false;
+    else
+        return W::BIAS;
+}
+template <class... Ws> __host__ __device__ constexpr u64 shared_row_pair_bytes() {
+    return (weight_has_bias<Ws>() || ...) ? (u64)SEISMIC_CONST_SHARED_ROW_PAIR_BYTES : 4ull;
+}
+// Per-weight upper bound on static shared memory for non-Trellis GEMV decode
+// tables (`SHARED_ROW_TABLE_RESERVE` in `dense.seismic` and `routed.seismic`):
+// 8192 B for `GEMV_RECORDS`, 16384 B for non-records non-Trellis grid weights.
+// All Trellis weights share one deduplicated 8192 B `OpBlockPoints` table per block.
+template <class W> __host__ __device__ constexpr u64 shared_row_non_trellis_table_reserve() {
+    if constexpr (Same<W, NoWeight>::value || IsTrellisWeight<W>::value)
         return 0ull;
     else if constexpr (GemvRecords<W>::value)
         return 8192ull;
-    else if constexpr (IsTrellisWeight<W>::value)
-        return 4096ull;
     else if constexpr (S8OrderOf<W>::value == 1)
         return 16384ull;
     else
         return 0ull;
 }
 template <class... Ws> __host__ __device__ constexpr u64 shared_row_table_reserve() {
-    return (0ull + ... + shared_row_weight_table_reserve<Ws>());
+    constexpr u64 trellis = (IsTrellisWeight<Ws>::value || ...) ? 8192ull : 0ull;
+    return trellis + (0ull + ... + shared_row_non_trellis_table_reserve<Ws>());
 }
-// Whether a one-row GEMV block's `shared_row` (`K * SHARED_ROW_PAIR_BYTES / 2`
-// bytes of dynamic shared memory) plus the block's static shared memory
-// (`8192` B `GemvShared` + `1024` B staging/alignment reserve + weight decode
-// tables) fits inside `SEISMIC_DEVICE_SHARED_BYTES_PER_GROUP`. Matches
-// `SHARED_ROW_FITS` in `dense.seismic` and `routed.seismic`.
-template <u64 K, u64 TABLE_RESERVE, u64 BASE_RESERVE = 8192ull + 1024ull>
+// Whether a one-row GEMV block's `shared_row` (`K * PAIR_BYTES / 2` bytes of
+// dynamic shared memory) plus static shared memory fits inside `LIMIT`.
+// Matches `SHARED_ROW_FITS` in `routed.seismic` (`LIMIT = shared_bytes_per_group`)
+// and `dense.seismic` (`LIMIT = min(group, HALF_SM_SHARED)` for unbiased non-NVFP4
+// `for plain` projections so wide-K plain GEMVs keep multi-CTA SM occupancy).
+template <u64 K, u64 TABLE_RESERVE, u64 PAIR_BYTES = (u64)SEISMIC_CONST_SHARED_ROW_PAIR_BYTES,
+          u64 LIMIT = (u64)SEISMIC_DEVICE_SHARED_BYTES_PER_GROUP, u64 BASE_RESERVE = 8192ull + 1024ull>
 __host__ __device__ constexpr bool shared_row_fits_bytes() {
-    return K * (u64)SEISMIC_CONST_SHARED_ROW_PAIR_BYTES / 2ull + BASE_RESERVE + TABLE_RESERVE <=
-           (u64)SEISMIC_DEVICE_SHARED_BYTES_PER_GROUP;
+    return K * PAIR_BYTES / 2ull + BASE_RESERVE + TABLE_RESERVE <= LIMIT;
 }
 template <u64 K, class... Ws> __host__ __device__ constexpr bool shared_row_fits() {
     return shared_row_fits_bytes<K, shared_row_table_reserve<Ws...>()>();
 }
+template <class Pro, bool HAS_BIAS> __host__ __device__ constexpr u64 dense_shared_row_limit() {
+    constexpr u64 group = (u64)SEISMIC_DEVICE_SHARED_BYTES_PER_GROUP;
+    constexpr u64 half_sm = (u64)SEISMIC_DEVICE_SHARED_BYTES_PER_UNIT / 2ull;
+    if constexpr (IsPlainUnstagedPro<Pro>::value && !HAS_BIAS)
+        return group < half_sm ? group : half_sm;
+    else
+        return group;
+}
+template <u64 K, class Pro, class... Ws> __host__ __device__ constexpr bool dense_shared_row_fits() {
+    constexpr bool HAS_BIAS = (weight_has_bias<Ws>() || ...);
+    return shared_row_fits_bytes<K, shared_row_table_reserve<Ws...>(), shared_row_pair_bytes<Ws...>(),
+                                 dense_shared_row_limit<Pro, HAS_BIAS>()>();
+}
 // A one-row GEMV block's source: `shared_row` in dynamic shared memory when
 // `FITS` is true, otherwise the staged or in-place `GemvSource<Pro>` directly
 // (zero dynamic shared memory).
-template <bool FITS, class Pro>
+template <bool FITS, u64 PAIR_BYTES = (u64)SEISMIC_CONST_SHARED_ROW_PAIR_BYTES, class Pro>
 __device__ __forceinline__ auto one_row_source(const Pro &pro, u64 K, const u8 *staged) {
     if constexpr (FITS)
-        return shared_row(pro, K);
+        return shared_row<PAIR_BYTES>(pro, K);
     else
         return GemvSource<Pro>::make(pro, K, staged);
 }
-template <bool FITS, class Pro>
+template <bool FITS, u64 PAIR_BYTES = (u64)SEISMIC_CONST_SHARED_ROW_PAIR_BYTES, class Pro>
 __device__ __forceinline__ auto one_row_source_after_dependency(const Pro &pro, u64 K, const u8 *staged) {
     return [=] {
         seismic_dependency_start();
-        return one_row_source<FITS>(pro, K, staged);
+        return one_row_source<FITS, PAIR_BYTES>(pro, K, staged);
     };
 }
 // `packed_shared_row` once the previous launch is done.

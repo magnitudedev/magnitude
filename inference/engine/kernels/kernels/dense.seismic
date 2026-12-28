@@ -488,6 +488,7 @@ projection dense for metal:
 # for `shared_row` and reads the same `GemvSource` as `M > 1` (in place for
 # non-NVFP4 `plain`, staged for `rms` / `staged` / NVFP4 `plain`).
 const SHARED_ROW_PAIR_BYTES = 5
+const SHARED_ROW_TRELLIS_BYTES = 8192
 
 # The forms below are the `dense` projection (`cuda/lib/projection/operator.cuh`,
 # over the K1 library `cuda/lib/projection/projection.cuh`), `single` and
@@ -560,8 +561,20 @@ projection dense for cuda:
     let PART_SUB_MIN = min(PART_SUB_RAW, (K / P) / (256 * KSPLIT)) for segmented
     let PART_SUB = 1 + min(1, PART_SUB_MIN / 2) + 2 * min(1, PART_SUB_MIN / 4) for segmented
     let PART_SUB = 1 for paired | single
+    let BIAS_ANY = min(1, sum(W, min(1, N) * (1 - ORDERED) * min(1, axis(W, COEFF_BIAS))))
+    let SHARED_ROW_PAIR = 4 + BIAS_ANY
+    let SHARED_ROW_TABLE_RESERVE = sum(W, min(1, N) * (1 - ORDERED) * (form(W, GEMV_RECORDS) * 8192 + (1 - form(W, GEMV_RECORDS)) * form(W, S8_ENTRIES) * (1 - min(1, axis(W, CODES) / 8)) * 16384)) + min(1, sum(W, min(1, N) * (1 - ORDERED) * min(1, axis(W, CODES) / 8))) * SHARED_ROW_TRELLIS_BYTES
+    let SHARED_ROW_RESERVE = 8192 + 1024 + SHARED_ROW_TABLE_RESERVE
+    let HALF_SM_SHARED = device.shared_bytes_per_unit / 2
+    let OPERANDS = min(1, sum(W, operands(W)))
+    let SHARED_ROW_LIMIT = min(device.shared_bytes_per_group, HALF_SM_SHARED) * (1 - BIAS_ANY) * (1 - OPERANDS) + device.shared_bytes_per_group * (1 - (1 - BIAS_ANY) * (1 - OPERANDS)) for plain
+    let SHARED_ROW_LIMIT = device.shared_bytes_per_group for rms | staged
+    let SHARED_ROW_FITS_ALWAYS = 1 - min(1, ((K / P) * SHARED_ROW_PAIR / 2 + SHARED_ROW_RESERVE) / 49153)
+    let SHARED_ROW_FITS = 1 - min(1, ((K / P) * SHARED_ROW_PAIR / 2 + SHARED_ROW_RESERVE) / (SHARED_ROW_LIMIT + 1))
+    let SINGLE_TRELLIS_4_SMEM = 4096 + 1024 + SHARED_ROW_TABLE_RESERVE + SHARED_ROW_FITS * K * SHARED_ROW_PAIR / 2 for single
+    let SINGLE_TRELLIS_4_HW_OK = min(1, (device.shared_bytes_per_unit / SINGLE_TRELLIS_4_SMEM) / 3) for single
     let SINGLE_WARPS_2 = (1 - min(1, G - 1)) * (1 - min(1, K / 513)) * (1 - min(1, KSPLIT - 1)) * (1 - min(1, ceil_div(N, 128) / device.units)) for single
-    let SINGLE_TRELLIS_4 = TRELLIS_ANY * (1 - min(1, G - 1)) * min(1, K / 2048) * min(1, ceil_div(N, 16) / (2 * device.units)) * (1 - min(1, ceil_div(N, 32) / (2 * device.units))) for single
+    let SINGLE_TRELLIS_4 = TRELLIS_ANY * (1 - min(1, G - 1)) * min(1, K / 2048) * min(1, ceil_div(N, 16) / (2 * device.units)) * (1 - min(1, ceil_div(N, 32) / (2 * device.units))) * SINGLE_TRELLIS_4_HW_OK for single
     let SINGLE_TRELLIS_4 = 0 for paired | segmented
     let SINGLE_WARPS_4 = SINGLE_TRELLIS_4 * (min(1, KSPLIT / 4) - min(1, KSPLIT / 8)) for single
     let GEMV_WARPS = 8 - 6 * SINGLE_WARPS_2 - 4 * SINGLE_WARPS_4 for single
@@ -583,8 +596,6 @@ projection dense for cuda:
     let ZSPLIT = 1 for paired
     let ZSPLIT = 1 + (SPLIT - 1) * min(1, 512 / M) for single
     let ZSPLIT = GEMM_SPLIT for segmented
-    let OPERANDS = min(1, sum(W, operands(W)))
-    let HALF_SM_SHARED = device.shared_bytes_per_unit / 2
     let ORDERED_ROWS = tiles(W, ORDERED * N)
     let ORDERED_BUCKET = ORDERED_ALL * max(1, 2 * device.units) + (1 - ORDERED_ALL) * max(1, device.units / 2)
     let ORDERED_RATIO = ceil_div(ORDERED_ROWS, ORDERED_BUCKET)
@@ -606,16 +617,12 @@ projection dense for cuda:
     let ORDERED_INBLOCK_ALWAYS = ORDERED_ANY * (1 - ORDERED_ALL) * min(1, M - 1) * (1 - min(1, M / 9)) * (1 - min(1, (M * K * 2) / 16385))
     let ORDERED_INBLOCK = ORDERED_ANY * (1 - ORDERED_ALL) * min(1, M - 1) * (1 - min(1, M / 9)) * (1 - min(1, (M * ORDERED_ROW_BYTES) / (ORDERED_INBLOCK_CAP + 1))) for segmented
     let ORDERED_INBLOCK = 0 for paired | single
-    let SHARED_ROW_TABLE_RESERVE = sum(W, min(1, N) * (1 - ORDERED) * (form(W, GEMV_RECORDS) * 8192 + (1 - form(W, GEMV_RECORDS)) * form(W, S8_ENTRIES) * (16384 - 12288 * min(1, axis(W, CODES) / 8))))
-    let SHARED_ROW_RESERVE = 8192 + 1024 + SHARED_ROW_TABLE_RESERVE
-    let SHARED_ROW_FITS_ALWAYS = 1 - min(1, ((K / P) * SHARED_ROW_PAIR_BYTES / 2 + SHARED_ROW_RESERVE) / 49153)
-    let SHARED_ROW_FITS = 1 - min(1, ((K / P) * SHARED_ROW_PAIR_BYTES / 2 + SHARED_ROW_RESERVE) / (device.shared_bytes_per_group + 1))
-    let ORDERED_SHARED_ROW_FITS_ALWAYS = 1 - min(1, (16 * ceil_div(K * SHARED_ROW_PAIR_BYTES, 32) + 16384 + 4096 + SHARED_ROW_TABLE_RESERVE) / 49153) for segmented
+    let ORDERED_SHARED_ROW_FITS_ALWAYS = 1 - min(1, (16 * ceil_div(K * SHARED_ROW_PAIR, 32) + 16384 + 4096 + SHARED_ROW_TABLE_RESERVE) / 49153) for segmented
     let ORDERED_SHARED_ROW_FITS_ALWAYS = 1 for paired | single
-    let ORDERED_SHARED_ROW_FITS = 1 - min(1, (16 * ceil_div(K * SHARED_ROW_PAIR_BYTES, 32) + 16384 + 4096 + SHARED_ROW_TABLE_RESERVE) / (device.shared_bytes_per_group + 1)) for segmented
+    let ORDERED_SHARED_ROW_FITS = 1 - min(1, (16 * ceil_div(K * SHARED_ROW_PAIR, 32) + 16384 + 4096 + SHARED_ROW_TABLE_RESERVE) / (device.shared_bytes_per_group + 1)) for segmented
     let ORDERED_SHARED_ROW_FITS = 1 for paired | single
     let SEGMENT_SERVED2 = min(1, sum(W, (1 - ORDERED) * (SERVED - 1))) for segmented
-    let UNORDERED_GEMV_SHARED = SEGMENT_SERVED2 * ((1 - min(1, M - 1)) * ORDERED_SHARED_ROW_FITS * 16 * ceil_div(K * SHARED_ROW_PAIR_BYTES, 32) + min(1, KSPLIT - 1) * 8192 * TPW * (1 + min(1, M / 9) * (ceil_div(VERIFY_ROWS, 8) - 1)) + (1 - min(1, KSPLIT - 1)) * 32 + ORDERED_INBLOCK * (M * ORDERED_ROW_BYTES + 16)) for segmented
+    let UNORDERED_GEMV_SHARED = SEGMENT_SERVED2 * ((1 - min(1, M - 1)) * ORDERED_SHARED_ROW_FITS * 16 * ceil_div(K * SHARED_ROW_PAIR, 32) + min(1, KSPLIT - 1) * 8192 * TPW * (1 + min(1, M / 9) * (ceil_div(VERIFY_ROWS, 8) - 1)) + (1 - min(1, KSPLIT - 1)) * 32 + ORDERED_INBLOCK * (M * ORDERED_ROW_BYTES + 16)) for segmented
     let DENSE_ALL = sum(W, min(1, dense_bytes(W))) / WEIGHTS
     let DENSE16_ANY = min(1, sum(W, min(1, N) * min(1, dense_bytes(W)) * (1 - min(1, dense_bytes(W) / 4))))
     let DENSE16_SINGLE_ANY = min(1, sum(W, min(1, N) * (2 - SERVED) * min(1, dense_bytes(W)) * (1 - min(1, dense_bytes(W) / 4))))
@@ -753,13 +760,13 @@ projection dense for cuda:
         reads (INT8, STAGING)
         threadgroups (P * PART_SUB * tiles(W, ceil_div(ceil_div(N, 16), GEMV_WARPS / KSPLIT)), 1, G)
         threads_per_threadgroup (GEMV_WARPS * 32, 1, 1)
-        shared_bytes ((1 - min(1, M - 1)) * SHARED_ROW_FITS * PARTED_SUB_K * SHARED_ROW_PAIR_BYTES / 2 + PARTED_INBLOCK * M * PARTED_INBLOCK_STRIDE * 2)
+        shared_bytes ((1 - min(1, M - 1)) * SHARED_ROW_FITS * PARTED_SUB_K * SHARED_ROW_PAIR / 2 + PARTED_INBLOCK * M * PARTED_INBLOCK_STRIDE * 2)
     launch gemv1 for segmented when ORDERED_ANY == 0 and PLANES == 0 and PARTED == 1 and M == 1:
         reads (INT8, STAGING)
         alike (gemv)
         threadgroups (P * PART_SUB * tiles(W, ceil_div(ceil_div(N, 16), GEMV_WARPS / KSPLIT)), 1, G)
         threads_per_threadgroup (GEMV_WARPS * 32, 1, 1)
-        shared_bytes (SHARED_ROW_FITS * PARTED_SUB_K * SHARED_ROW_PAIR_BYTES / 2)
+        shared_bytes (SHARED_ROW_FITS * PARTED_SUB_K * SHARED_ROW_PAIR / 2)
     launch gemv16 when ORDERED_ANY == 0 and M > 8 and M <= GEMV_ROWS and PLANES == 0:
         reads (INT8, STAGING)
         alike (gemv)
