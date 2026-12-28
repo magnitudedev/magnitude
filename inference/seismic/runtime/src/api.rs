@@ -918,6 +918,14 @@ pub mod device {
                 crate::native::NativeHandoff,
             >,
         >,
+        /// Cached native implementation digests (`native::tune::implementation_digest`)
+        /// shared across tuning lookup (`Tuner::stored`) and search opening
+        /// (`UnitSearch::open`) so each unique `(entry, bindings, statics)`
+        /// renders and hashes its source once per device. Cleared by
+        /// [`Self::release_formation_cache`].
+        pub(crate) implementation_digests: std::sync::Mutex<
+            std::collections::HashMap<crate::native::ImplementationDigestKey, String>,
+        >,
     }
     /// Convert a driver-reported host-tier `(available, excess)` reading (Vulkan
     /// non-device-local GTT / WDDM shared heap, or Windows WDDM CUDA
@@ -1385,6 +1393,10 @@ pub mod device {
         /// program formers once load-time formation has completed.
         pub fn release_formation_cache(&self) {
             self.programs.release_formation_cache();
+            self.implementation_digests
+                .lock()
+                .expect("implementation-digest cache lock is never poisoned")
+                .clear();
         }
         /// Clear accumulated toolchain compile-time observations so optional
         /// tuning search is not biased by parallel-contended mandatory census

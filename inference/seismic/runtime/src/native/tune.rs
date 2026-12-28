@@ -8155,6 +8155,25 @@ pub fn implementation_digest(
     cpu: Option<&'static CpuNativeKernels>,
 ) -> Result<String, TuneError> {
     let backend = super::backend_name(&device.kind);
+    let cache_key = super::ImplementationDigestKey {
+        stable: super::entry_info(module, entry).stable,
+        bindings: bindings.clone(),
+        statics: statics.clone(),
+        asset: super::NativeAssetKey::of(module, entry, backend),
+        cpu_digest: if backend == BackendName::Cpu {
+            cpu.map(|kernels| kernels.digest)
+        } else {
+            None
+        },
+    };
+    if let Some(cached) = device
+        .implementation_digests
+        .lock()
+        .expect("implementation-digest cache lock is never poisoned")
+        .get(&cache_key)
+    {
+        return Ok(cached.clone());
+    }
     let entry_name = super::entry_name(module, entry);
     // The declaration at the bindings as the device offers its defaults: a
     // stored result is qualified against them.
@@ -8204,7 +8223,13 @@ pub fn implementation_digest(
                 .as_bytes(),
         );
     }
-    Ok(crate::telemetry::hex(&digest.finalize()))
+    let hex = crate::telemetry::hex(&digest.finalize());
+    device
+        .implementation_digests
+        .lock()
+        .expect("implementation-digest cache lock is never poisoned")
+        .insert(cache_key, hex.clone());
+    Ok(hex)
 }
 
 /// Digest of an entry's kernel on `backend` without an opened device: what a

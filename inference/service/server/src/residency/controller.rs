@@ -2007,11 +2007,12 @@ impl EngineResidency {
         Box::pin(async move {
             let environment = &self.environment;
             environment.configurations.release_idle();
-            if let Some(assessor) = &environment.assessor {
-                assessor.release_caches();
+            let _background_pause = if let Some(assessor) = &environment.assessor {
+                Some(assessor.quiesce_and_release_caches_for_load().await)
             } else {
                 crate::allocator::release_now();
-            }
+                None
+            };
             seismic::reset_host_sample_history();
             let model_id = target.model_id;
             let configuration = target.configuration;

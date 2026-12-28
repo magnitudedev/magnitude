@@ -1246,6 +1246,32 @@ pub(crate) struct NativeHandoff {
 /// Exact formation request within one device. Stable entry labels identify
 /// the unbound declaration, so they cannot distinguish element bindings.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum NativeAssetKey {
+    /// Static embedded bundle slice (`Cow::Borrowed`): immutable for process lifetime.
+    Static(usize, usize),
+    /// Dynamically constructed asset (`Cow::Owned`, e.g. unit tests).
+    Owned(String),
+}
+
+impl NativeAssetKey {
+    pub(crate) fn of(module: &CheckedModule, entry: EntryId, backend: BackendName) -> Option<Self> {
+        module.native_asset_cow(entry, backend).map(|cow| match cow {
+            std::borrow::Cow::Borrowed(text) => Self::Static(text.as_ptr() as usize, text.len()),
+            std::borrow::Cow::Owned(text) => Self::Owned(text.clone()),
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ImplementationDigestKey {
+    pub(crate) stable: seismic_lang::ids::StableEntryId,
+    pub(crate) bindings: ElementBindings,
+    pub(crate) statics: NativeSpecialization,
+    pub(crate) asset: Option<NativeAssetKey>,
+    pub(crate) cpu_digest: Option<&'static str>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct NativeHandoffKey {
     subject: Arc<CheckedProgramSubject>,
     entry: usize,
