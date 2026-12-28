@@ -19,7 +19,18 @@ impl SampleLayout {
     /// Number of leading scores per active rank in the short layout.
     pub const SHORTLIST_LEN: u32 = 32;
 
-    fn keep(self) -> u64 {
+    /// Entries with individual token IDs in the ordered layout. The rest
+    /// of the 512 scores supply bounds on the mass of the tail.
+    pub const ORDERED_HEAD_LEN: u32 = 64;
+
+    pub(super) fn index(self) -> usize {
+        match self {
+            Self::Shortlist => 0,
+            Self::Ordered => 1,
+        }
+    }
+
+    pub(super) fn keep(self) -> u64 {
         match self {
             Self::Shortlist => u64::from(Self::SHORTLIST_LEN),
             Self::Ordered => 512,
@@ -130,7 +141,31 @@ pub(super) struct SampleGraph {
 }
 
 impl SampleGraph {
-    pub(super) fn new(
+    pub(super) const MAX_ROWS: u64 = 8;
+    // At most two CUDA passes for draft_top_k (one for narrow shards)
+    // followed by the partition and merge passes of sample_rows.
+    pub(super) const MAX_LAUNCHES: u64 = 4;
+
+    /// A failed allocation on any rank drops only this attempt's new graphs.
+    /// Pre-existing entries stay live and a later step can retry after reclaim.
+    pub(super) fn prepare_missing<'a>(
+        rows: u64,
+        layout: SampleLayout,
+        shards: impl Iterator<Item = (&'a mut Option<Self>, &'a Charges, &'a SampleKernels)>,
+    ) -> Result<(), String> {
+        let mut pending = Vec::new();
+        for (slot, charges, kernels) in shards {
+            if slot.is_none() {
+                pending.push((slot, Self::new(charges, rows, layout, kernels)?));
+            }
+        }
+        for (slot, graph) in pending {
+            *slot = Some(graph);
+        }
+        Ok(())
+    }
+
+    fn new(
         charges: &Charges,
         rows: u64,
         layout: SampleLayout,
@@ -265,7 +300,7 @@ impl SampleGraph {
             }
             let mut size = 0;
             let head = if self.layout == SampleLayout::Ordered {
-                64
+                SampleLayout::ORDERED_HEAD_LEN as usize
             } else {
                 k
             };
@@ -469,6 +504,38 @@ mod tests {
     }
 
     #[test]
+    fn sample_graphs_publish_together_and_retry_after_a_late_failure() {
+        let catalog = seismic::Devices::discover(&[]).unwrap();
+        let device = crate::test_support::open_backend(&catalog, BackendName::Cpu).unwrap();
+        let charges = Charges::tally(&device);
+        let wide = SampleKernels::prepare(&device, 513).unwrap();
+        let narrow = SampleKernels::prepare(&device, 73).unwrap();
+        let layout = SampleLayout::Ordered;
+        let existing = SampleGraph::new(&charges, 1, layout, &wide).unwrap();
+        let mut slots = [Some(existing), None, None];
+        let first = slots[0].as_ref().unwrap().values.device_address();
+        // Fail construction on the final shard after one successful allocation.
+        let result = SampleGraph::prepare_missing(
+            1,
+            layout,
+            slots
+                .iter_mut()
+                .zip([&wide, &wide, &narrow])
+                .map(|(slot, kernels)| (slot, &charges, kernels)),
+        );
+        assert!(result.is_err());
+        assert!(slots[1..].iter().all(Option::is_none));
+        SampleGraph::prepare_missing(
+            1,
+            layout,
+            slots.iter_mut().map(|slot| (slot, &charges, &wide)),
+        )
+        .unwrap();
+        assert!(slots.iter().all(Option::is_some));
+        assert_eq!(slots[0].as_ref().unwrap().values.device_address(), first);
+    }
+
+    #[test]
     fn cuda_sample_graph_is_recordable_in_whole_steps() {
         let catalog = seismic::Devices::discover(&[]).unwrap();
         if !crate::test_support::available(&catalog, BackendName::Cuda) {
@@ -481,7 +548,14 @@ mod tests {
         let kernels = SampleKernels::prepare(&device, width).unwrap();
         device.release_formation_cache();
         let _ = planning.finish();
-        for (layout, rows) in [(SampleLayout::Shortlist, 1), (SampleLayout::Ordered, 3)] {
+        let hold = device
+            .hold_whole_step_graph(SampleGraph::MAX_LAUNCHES, 2)
+            .unwrap();
+        let mut live = Vec::new();
+        for (layout, rows) in [
+            (SampleLayout::Shortlist, 1),
+            (SampleLayout::Ordered, SampleGraph::MAX_ROWS),
+        ] {
             // Use a width that exercises both the parts and merge passes.
             let logits = (0..rows * width)
                 .flat_map(|i| ((i % width) as f32).to_le_bytes())
@@ -494,8 +568,12 @@ mod tests {
             // A launched-only graph makes the incorporating sequence
             // ineligible. Catch that before submitting any rank barriers.
             let census = queue.whole_step_census().expect("cannot capture selection");
-            let hold = device.hold_whole_step_census(census).unwrap();
+            assert_eq!(census.launches, SampleGraph::MAX_LAUNCHES);
             let compiled = queue.compile_whole_step(Some(&hold)).unwrap().ok().unwrap();
+            // Keep both reservations alive on the same hold before replay.
+            live.push((compiled, graph, rows, scores));
+        }
+        for (compiled, mut graph, rows, _scores) in live {
             for _ in 0..2 {
                 compiled.launch().unwrap().wait().unwrap();
                 let mut out: Vec<_> = (0..rows).map(|_| CompactRow::default()).collect();

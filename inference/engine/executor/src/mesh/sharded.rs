@@ -2999,7 +2999,7 @@ struct ShardedRowClassGraphs {
     /// `None` on plain decode/prefill so plain steps pay zero extra memory.
     verify_readout: Option<ShardedReadoutGraph>,
     verify_out_row_buf: Option<Tensor>,
-    sample: [std::cell::OnceCell<Option<SampleGraph>>; 2],
+    sample: [Option<SampleGraph>; 2],
     has_attention: bool,
     has_recurrent: bool,
     has_streamed_bank: bool,
@@ -12208,7 +12208,7 @@ impl ShardedRank {
         // Price and reserve ledger budget for this row class's whole-step
         // `DirectGraph` (SELECT + LOGITS variants, including embedded
         // `start_gate`, `3 * num_barriers` collective ops, upload mirror, and
-        // trailing `argmax`). Under insufficient capacity, hold is `None` and
+        // the largest readout). Under insufficient capacity, hold is `None` and
         // `issue_whole_sequence` falls back cleanly to direct stream launch.
         let mut whole_step_launches = entry.plan.recorded().launches + 1; // +1 upload mirror
         if let Some(widen) = &hc_widen {
@@ -12273,8 +12273,18 @@ impl ShardedRank {
         if let Some(readout) = &readout {
             whole_step_launches += readout.plan.recorded().launches;
         }
-        // +1 start_gate, +3 per barrier (copy + BatchMemOp + reduce_add), +1 argmax.
-        whole_step_launches += 1 + 3 * barrier_count + 1;
+        // The sampled readout replaces the single argmax launch. Budget
+        // each replay independently, even when two reservations overlap.
+        let readout_launches = if rows <= SampleGraph::MAX_ROWS
+            && self.vocab_len != 0
+            && self.device.backend() == seismic::BackendName::Cuda
+        {
+            SampleGraph::MAX_LAUNCHES
+        } else {
+            1
+        };
+        // One start gate and three ops per barrier (copy, BatchMemOp, reduce_add).
+        whole_step_launches += 1 + 3 * barrier_count + readout_launches;
         let whole_step_hold = if has_streamed_bank || submission == SubmissionMode::Direct {
             None
         } else {
@@ -18850,7 +18860,7 @@ impl ShardedMeshExecutor {
         // sample. Keep the whole-step graph reusable across that boundary.
         let consumer = match readout {
             LogitRequest::Sample(consumer)
-                if (1..=8).contains(&out_rows)
+                if (1..=SampleGraph::MAX_ROWS).contains(&class_key.rows)
                     && out_rows as u64 == class_key.rows
                     && self.device_group.collectives().as_cuda().is_some() =>
             {
@@ -18859,27 +18869,26 @@ impl ShardedMeshExecutor {
             _ => None,
         };
         let sample_layout = consumer.as_deref().map(|c| c.layout()).filter(|&layout| {
-            self.ranks.iter().all(|rank| {
-                if rank.vocab_len == 0 {
-                    return true;
-                }
-                let Some(kernels) = &rank.sample_kernels else {
-                    return false;
-                };
-                let g = &rank.graphs[&class_key];
-                if use_whole_step && g.whole_step_hold.is_none() {
-                    return false;
-                }
-                g.sample[layout as usize]
-                    .get_or_init(|| {
-                        SampleGraph::new(&g.charges, class_key.rows, layout, kernels)
-                            .map_err(|error| {
-                                tracing::debug!(%error, "using full scores for this row class");
-                            })
-                            .ok()
-                    })
-                    .is_some()
-            })
+            // Reject unsupported geometries before allocating anything. Only
+            // vocabulary owners contribute a graph or a readback.
+            if self.ranks.iter().any(|rank| {
+                rank.vocab_len != 0
+                    && (rank.sample_kernels.is_none()
+                        || rank.vocab_len < layout.keep()
+                        || (use_whole_step && rank.graphs[&class_key].whole_step_hold.is_none()))
+            }) {
+                return false;
+            }
+            let shards = self.ranks.iter_mut().filter(|r| r.vocab_len != 0).map(|rank| {
+                let kernels = rank.sample_kernels.as_ref().expect("checked above");
+                let g = rank.graphs.get_mut(&class_key).expect("graphs ensured");
+                (&mut g.sample[layout.index()], g.charges.as_ref(), kernels)
+            });
+            SampleGraph::prepare_missing(class_key.rows, layout, shards)
+                .inspect_err(|error| {
+                    tracing::debug!(%error, "using full scores for this step");
+                })
+                .is_ok()
         });
 
         // Collect per-rank raw CUDA compute stream handles when using CUDA
@@ -19477,9 +19486,8 @@ impl ShardedMeshExecutor {
                                 // its PTX module via `Arc`.
                                 unsafe { seq.push_cuda_external_op(argmax_op) };
                             } else if let Some(layout) = sample_layout {
-                                g.sample[layout as usize]
-                                    .get_mut()
-                                    .and_then(Option::as_mut)
+                                g.sample[layout.index()]
+                                    .as_mut()
                                     .ok_or("missing prepared sample graph")?
                                     .queue(&g.charges, &logits_t, &mut seq)?;
                             }
@@ -20193,9 +20201,8 @@ impl ShardedMeshExecutor {
                             .ok_or("readout graph did not export logits")?;
                         readout.outputs = Some(out);
                         if let Some(layout) = sample_layout {
-                            g.sample[layout as usize]
-                                .get_mut()
-                                .and_then(Option::as_mut)
+                            g.sample[layout.index()]
+                                .as_mut()
                                 .ok_or("missing prepared sample graph")?
                                 .queue(&g.charges, &logits_t, seq)?;
                         }
@@ -20402,9 +20409,7 @@ impl ShardedMeshExecutor {
                 .ranks
                 .iter()
                 .filter_map(|rank| {
-                    let graph = rank.graphs[&class_key].sample[layout as usize]
-                        .get()?
-                        .as_ref()?;
+                    let graph = rank.graphs[&class_key].sample[layout.index()].as_ref()?;
                     Some((rank.vocab_start as usize, graph))
                 })
                 .collect();
@@ -27078,7 +27083,7 @@ fn recycle_row_class_graphs(g: &mut ShardedRowClassGraphs) -> Result<(), String>
     if let Some(verify_readout) = &mut g.verify_readout {
         recycle_outputs(&mut verify_readout.outputs, &verify_readout.plan)?;
     }
-    for graph in g.sample.iter_mut().filter_map(|s| s.get_mut()?.as_mut()) {
+    for graph in g.sample.iter_mut().flatten() {
         graph.recycle()?;
     }
     Ok(())

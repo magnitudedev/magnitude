@@ -2,24 +2,27 @@
 use super::*;
 use magnitude_executor::mesh::compact::{CompactRow, Consumer, SampleLayout};
 
-/// Return a draw only when all tokens capable of changing it are present.
-/// Masked omissions are conservatively counted as available. A strict cutoff
-/// is essential: top-k retains *every* tie, even after temperature rounding.
-fn choose(row: &CompactRow, spec: &SelectSpec) -> Option<TokenId> {
-    let shape = spec.shaping.validate().ok()?;
-    if (shape.uses_history() && shape.top_k == 0)
-        || shape.temperature <= 0.0
-        || !matches!(spec.sampling, Sampling::Categorical)
-    {
-        return None;
+// The full sampler preserves temperature=1 after reciprocal rounding.
+fn temper(v: f32, temperature: f32) -> f32 {
+    if 1.0 / temperature == 1.0 {
+        v
+    } else {
+        v / temperature
     }
-    let temper = |v: f32| {
-        if 1.0 / shape.temperature == 1.0 {
-            v
-        } else {
-            v / shape.temperature
-        }
-    };
+}
+
+struct Candidates {
+    kept: Vec<(u32, f32)>,
+    maximum: f32,
+    ceiling: f32,
+    missing: usize,
+    k: usize,
+}
+
+/// Apply the same penalties, temperature and mask to known scores and a
+/// conservative upper bound to every score that stayed on the device.
+fn candidates(row: &CompactRow, spec: &SelectSpec) -> Option<Candidates> {
+    let shape = spec.shaping;
     // For a fixed count the repetition transform is monotone. Even a
     // negative penalty (a boost) cannot raise any hidden logit past the
     // worst count applied to the largest omission. No history is sent to
@@ -43,7 +46,7 @@ fn choose(row: &CompactRow, spec: &SelectSpec) -> Option<TokenId> {
             counts.push((group[0], group.len()));
         }
     }
-    let mut ceiling = temper(limit);
+    let ceiling = temper(limit, shape.temperature);
     if ceiling.is_nan() || ceiling == f32::INFINITY {
         return None;
     }
@@ -58,7 +61,7 @@ fn choose(row: &CompactRow, spec: &SelectSpec) -> Option<TokenId> {
         } else {
             raw
         };
-        let v = temper(raw);
+        let v = temper(raw, shape.temperature);
         if v.is_nan() || v == f32::INFINITY {
             return None;
         }
@@ -72,11 +75,29 @@ fn choose(row: &CompactRow, spec: &SelectSpec) -> Option<TokenId> {
         maximum = maximum.max(v);
         kept.push((id, v));
     }
+    Some(Candidates {
+        kept,
+        maximum,
+        ceiling,
+        missing: row.missing,
+        k: shape.top_k as usize,
+    })
+}
+
+/// Narrow the support only when no unseen score can pass the cutoff.
+/// Preserve every tie, including those created by temperature rounding.
+fn filtered(row: &CompactRow, spec: &SelectSpec) -> Option<Candidates> {
+    let shape = spec.shaping;
+    let Candidates {
+        mut kept,
+        maximum,
+        mut ceiling,
+        mut missing,
+        mut k,
+    } = candidates(row, spec)?;
     // If even the entire mask fits under k, the top-k filter cannot
     // remove a finite eligible score. Only unseen set bits can contribute
     // unknown mass. Stop counting as soon as the mask is too wide.
-    let mut k = shape.top_k as usize;
-    let mut missing = row.missing;
     if let Some(rest) = spec
         .mask
         .as_deref()
@@ -119,6 +140,33 @@ fn choose(row: &CompactRow, spec: &SelectSpec) -> Option<TokenId> {
         }
         kept.retain(|&(_, v)| (v - maximum).exp() >= shape.min_p);
     }
+    Some(Candidates {
+        kept,
+        maximum,
+        ceiling,
+        missing,
+        k,
+    })
+}
+
+/// Return a draw only when all tokens capable of changing it are present.
+/// Masked omissions are conservatively counted as available. A strict cutoff
+/// is essential: top-k retains *every* tie, even after temperature rounding.
+fn choose(row: &CompactRow, spec: &SelectSpec) -> Option<TokenId> {
+    let shape = spec.shaping.validate().ok()?;
+    if (shape.uses_history() && shape.top_k == 0)
+        || shape.temperature <= 0.0
+        || !matches!(spec.sampling, Sampling::Categorical)
+    {
+        return None;
+    }
+    let Candidates {
+        mut kept,
+        maximum,
+        ceiling,
+        missing,
+        k,
+    } = filtered(row, spec)?;
     let draw = selection_draw(spec);
     let mut best = None;
     let mut best_score = f32::NEG_INFINITY;
@@ -153,7 +201,7 @@ fn choose(row: &CompactRow, spec: &SelectSpec) -> Option<TokenId> {
                     .sum();
             }
             let mass = |raw| {
-                let diff = temper(raw) - maximum;
+                let diff = temper(raw, shape.temperature) - maximum;
                 if shape.min_p > 0. && diff.exp() < shape.min_p {
                     0
                 } else {
@@ -220,13 +268,26 @@ impl<'a> Attempt<'a> {
             return LogitRequest::Argmax;
         }
         let eligible = self.specs.iter().all(|s| {
-            let shape = s.shaping;
+            // Intentionally exhaustive. Each new shaping field must take
+            // part in the proof or route the request to the full sampler.
+            let magnitude_executor::Shaping {
+                temperature,
+                top_k,
+                top_p,
+                min_p,
+                repetition_penalty: _,
+                presence_penalty: _,
+                frequency_penalty: _,
+            } = s.shaping;
+            // Two ordered shards expose 2 * 64 individual scores. Beyond
+            // that, skip the speculative readback and ask for all scores.
+            // This is a cost heuristic, never a change to the requested k.
             matches!(s.sampling, Sampling::Categorical)
-                && shape.validate().is_ok()
-                && shape.temperature > 0.0
-                && (!shape.uses_history() || shape.top_k > 0)
-                && shape.top_k <= 128
-                && (shape.top_k > 0 || shape.top_p < 1.0 || shape.min_p > 0.0)
+                && s.shaping.validate().is_ok()
+                && temperature > 0.0
+                && (!s.shaping.uses_history() || top_k > 0)
+                && top_k <= 2 * SampleLayout::ORDERED_HEAD_LEN
+                && (top_k > 0 || top_p < 1.0 || min_p > 0.0)
         });
         if !eligible || self.specs.is_empty() {
             return LogitRequest::Scores;
