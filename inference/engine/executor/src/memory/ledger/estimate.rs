@@ -661,6 +661,156 @@ mod m5_estimate_derivation_tests {
             "--ram-reserve 24GB must leave exact 24 GiB + band + block untouched with zero double-count"
         );
     }
+
+    /// Regression for issue #961 (`@declan2010`, Linux 7.0 AMD RADV Renoir APU):
+    /// On an `UnwiredUnified` store (`HostBudget`), lazy/unfaulted RADV TTM GTT
+    /// allocations charged during load raise `in_use` before OS `used = total -
+    /// supply` reflects them, temporarily depressing `others`. When Request 1
+    /// faults those pages into `GPUActive` (even across a `settled` startup
+    /// boundary), `State::read` must absorb our own unfaulted pages via
+    /// `deferred_fault` instead of fabricating `observed_rise` / `RiseShort`,
+    /// while still detecting subsequent genuine competing-process growth 1:1.
+    #[test]
+    fn unwired_uma_lazy_gtt_faulting_on_first_request_never_fabricates_rise_short() {
+        use crate::memory::ledger::{
+            CacheKind, CommittedKind, DeviceGrant, DeviceLedgers, Ledgers, LoadShape, Reclaim,
+            Sample,
+        };
+        use crate::memory::shortage;
+        use std::sync::Arc;
+
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        // Exact @declan2010 geometry: 62.22 GiB OS RAM + 512 MiB UMA carve-out = 67.35 GB.
+        let os_ram: u64 = 66_810_445_824;
+        let dedicated: u64 = 512 * MIB;
+        let gtt_cap: u64 = 48 * GIB + dedicated;
+        let t0 = Instant::now();
+
+        let mk_sample = |at: Instant, supply_bytes: u64| seismic::HostSample {
+            at,
+            page_bytes: 4096,
+            total: os_ram,
+            supply: seismic::Supply {
+                free_beyond_target: supply_bytes as i64,
+                clean_cache: 0,
+                cold_reclaimable: 0,
+            },
+            reclaim_band: 128 * MIB,
+            counted: seismic::Counted { at, lag: Duration::ZERO },
+            cold: seismic::ColdPages::default(),
+            evicted_anon: 0,
+            swap_used: 0,
+            own_reclaimed: None,
+            wired: None,
+            harm: None,
+            pressure: Some(seismic::PressureLevel::Normal),
+            psi_stall_us: None,
+            lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
+            applied_floor: 2 * GIB,
+            user_reserve: 0,
+            user_cap: None,
+            commit_headroom: None,
+        };
+        let grant_at = |left: u64| DeviceGrant::HostBudget {
+            capacity: gtt_cap,
+            left,
+            dedicated,
+            dedicated_left: 0,
+            max_block_left: Some(left),
+        };
+
+        let scope = Ledgers::new();
+        // 1. Pre-load baseline: 35.78 GB supply -> 31.57 GB other processes.
+        let s0 = Sample::scripted(scope.changes(), mk_sample(t0, 35_782_119_424));
+        let (ledgers, _) = DeviceLedgers::unified_in(&scope, Arc::new(LoadShape { stores: Vec::new() }))
+            .read_granted(&s0, grant_at(45 * GIB));
+        let dev = ledgers.device();
+        let baseline_others = dev.estimate().others();
+        assert!(baseline_others > 31 * GIB / 2);
+
+        // 2. Load allocates 5.72 GB committed + 7.72 GB expert bank = 13.44 GB.
+        //    RADV creates lazy GTT BOs (only 1.44 GB faulted during load, 12.0 GB
+        //    still unfaulted in OS MemFree/GPUReclaim).
+        let committed_bytes: u64 = 5_723_374_167;
+        let bank_bytes: u64 = 7_720_000_000;
+        let pool = dev.pool_block(
+            crate::memory::ledger::PoolClass::PRIMARY_RECORDS,
+            std::num::NonZeroU64::new(64 * MIB).unwrap(),
+        );
+        let weights = dev
+            .change(|keeping| dev.claim_at(&keeping.claims(), None, CommittedKind::Upload, committed_bytes))
+            .expect("committed weights fit");
+        let _bank = dev
+            .cache(CacheKind::Bank, bank_bytes, Reclaim::Unbacked)
+            .expect("expert bank fits");
+        let total_alloc = committed_bytes + bank_bytes;
+        let faulted_at_load: u64 = 1_443_374_167;
+        let unfaulted_at_load = total_alloc - faulted_at_load; // 12.0 GB
+        let entry_w = weights.entry();
+        let entry_b = pool.blocks.clone();
+        let chg = entry_w.change();
+        let _w_charge = seismic::memory::Charge::take(
+            &chg,
+            &entry_w,
+            committed_bytes,
+            seismic::memory::Wiring::Pageable,
+        )
+        .expect("take weights");
+        let _b_charge = seismic::memory::Charge::take(
+            &chg,
+            &entry_b,
+            bank_bytes,
+            seismic::memory::Wiring::Pageable,
+        )
+        .expect("take bank");
+        drop(chg);
+
+        // Post-load reading + settled startup boundary (`after_idle = true`).
+        let loaded_supply = 35_782_119_424 - faulted_at_load;
+        let s1 = Sample::scripted(scope.changes(), mk_sample(t0 + Duration::from_secs(1), loaded_supply));
+        ledgers.read_granted(&s1, grant_at(32 * GIB));
+        let s_settled = Sample::scripted(scope.changes(), mk_sample(t0 + Duration::from_secs(2), loaded_supply));
+        ledgers.read_granted_after(&s_settled, grant_at(32 * GIB), true);
+        assert_eq!(dev.estimate().guarantee(), 0);
+
+        // 3. Request 1 faults all 12.0 GB of lazy RADV GTT pages into `GPUActive`:
+        //    supply drops by 12.0 GB while `in_use` is unchanged. Must NOT
+        //    fabricate `guarantee` or trigger `Cause::RiseShort`.
+        let post_req1_supply = loaded_supply - unfaulted_at_load;
+        let s2 = Sample::scripted(scope.changes(), mk_sample(t0 + Duration::from_secs(3), post_req1_supply));
+        ledgers.read_granted(&s2, grant_at(32 * GIB));
+        let est_req1 = dev.estimate();
+        assert_eq!(
+            est_req1.guarantee(),
+            0,
+            "faulting own lazy RADV GTT pages on Request 1 must produce 0 guarantee, got {}",
+            est_req1.guarantee()
+        );
+        assert_eq!(est_req1.others(), baseline_others);
+        assert!(
+            dev.shortage(&std::collections::BTreeSet::new()).is_none(),
+            "faulting own lazy GTT pages must never trigger RiseShort"
+        );
+
+        // 4. Subsequent genuine competing-process allocation (+6 GiB) IS detected 1:1.
+        let s3 = Sample::scripted(
+            scope.changes(),
+            mk_sample(t0 + Duration::from_secs(4), post_req1_supply - 6 * GIB),
+        );
+        ledgers.read_granted(&s3, grant_at(32 * GIB));
+        let est_compete = dev.estimate();
+        assert_eq!(
+            est_compete.guarantee(),
+            6 * GIB,
+            "genuine competing-process rise after lazy fault must be detected 1:1"
+        );
+        assert_eq!(est_compete.others(), baseline_others + 6 * GIB);
+        assert!(!matches!(
+            dev.shortage(&std::collections::BTreeSet::new()).map(|s| s.cause),
+            Some(shortage::Cause::FloorShort { .. })
+        ));
+    }
 }
 
 /// Update a time-decayed high-water pulse envelope (`peak_rise` or
@@ -2667,15 +2817,48 @@ impl State {
         // second stale, left 285 of 1,184 readings unshown on an M4 Pro,
         // and each one regrew a slot just shed into that rise). A reading
         // after an idle sleep judges none: the rise is none.
+        // On unwired unified GPU stores (`HostLimit` / `HostBudget`, e.g. Linux
+        // AMD RADV / `amdgpu` TTM GTT), lazy/unfaulted GPU allocations charged
+        // during load raise `in_use` before OS `used = total - supply` reflects
+        // them, temporarily depressing `others` by up to `Δin_use`. Track that
+        // unfaulted own credit across readings (including across `settled`
+        // startup boundaries) so faulting or freeing those own pages on Request
+        // 1 never fabricates a competing-process `observed_rise` (`RiseShort`,
+        // #961).
+        let tracks_deferred_fault = reading.reserve_policy_spec(u64::MAX).is_unwired_unified();
+        let mut faulted_own = 0u64;
         let observed_rise = match prev_read.filter(|_| !settled) {
-            None => 0,
+            None => {
+                if tracks_deferred_fault {
+                    if let Some(before) = prev_read {
+                        let risen = others.saturating_sub(before.others);
+                        self.deferred_fault = self.deferred_fault.saturating_sub(risen);
+                    }
+                }
+                0
+            }
             Some(before) if !(before.shown && shown) => before.rise,
             Some(before) => {
                 let risen = others.saturating_sub(before.others);
                 let fall = i128::from(before.supply) - i128::from(supply) - (i128::from(in_use) - i128::from(before.in_use()));
-                risen.min(u64::try_from(fall.max(0)).expect("a supply's fall fits u64"))
+                let raw_rise = risen.min(u64::try_from(fall.max(0)).expect("a supply's fall fits u64"));
+                if tracks_deferred_fault {
+                    faulted_own = raw_rise.min(self.deferred_fault);
+                    self.deferred_fault -= faulted_own;
+                }
+                raw_rise - faulted_own
             }
         };
+        if tracks_deferred_fault {
+            if let Some(before) = prev_read {
+                let own_growth = in_use.saturating_sub(before.in_use());
+                let others_drop = before.others.saturating_sub(others);
+                self.deferred_fault = self
+                    .deferred_fault
+                    .saturating_add(own_growth.min(others_drop));
+            }
+            self.deferred_fault = self.deferred_fault.min(in_use);
+        }
         if let Some(paging) = reading.paging() {
             let reconciled_supply_total = u64::try_from(figures.free_beyond_target.max(0))
                 .unwrap_or(0)
@@ -2700,7 +2883,9 @@ impl State {
             });
         }
         let rise = match (prev_read.filter(|_| !settled), self.boundary.harmed()) {
-            (Some(before), Some(_)) if before.shown && shown => others.saturating_sub(before.others),
+            (Some(before), Some(_)) if before.shown && shown => {
+                others.saturating_sub(before.others).saturating_sub(faulted_own)
+            }
             _ => observed_rise,
         };
         let mut wired_others = prev.and_then(|before| before.wired_others);

@@ -75,6 +75,7 @@ import {
   renderContextRungs,
   renderHardware,
   manageModelContext,
+  manageModelSampling,
   setDevices,
   renderInspection,
   renderPreparation,
@@ -196,15 +197,15 @@ describe("inference command surface", () => {
     expect(memory.commands.map((command) => command.name())).toEqual(["show", "set", "reset"])
     const models = root.commands[3]!
     expect(models.commands.map((command) => command.name())).toEqual([
-      "list", "recommend", "search", "show", "pull", "cancel", "load", "stop", "rm", "drafter", "context", "hide", "unhide", "folders", "families",
+      "list", "recommend", "search", "show", "pull", "cancel", "load", "stop", "rm", "drafter", "context", "sampling", "hide", "unhide", "folders", "families",
     ])
-    expect(models.commands[13]!.commands.map((command) => command.name())).toEqual(["list", "add", "remove", "enable", "disable"])
+    expect(models.commands[14]!.commands.map((command) => command.name())).toEqual(["list", "add", "remove", "enable", "disable"])
     expect(models.commands[7]!.registeredArguments.map((argument) => argument.required)).toEqual([false])
   })
 
   it("accepts --json on every inference command", () => {
     const leaves = leafCommands(program())
-    expect(leaves.length).toBe(25)
+    expect(leaves.length).toBe(26)
     for (const command of leaves) {
       expect(command.options.map(({ long }) => long), command.name()).toContain("--json")
     }
@@ -224,7 +225,7 @@ describe("inference command surface", () => {
       "devices set": { arguments: ["<selection>"], options: [] },
       "memory show": { arguments: [], options: [] },
       "memory set": { arguments: [], options: ["--ram-max", "--ram-reserve", "--vram-max", "--vram-reserve", "--device"] },
-      "memory reset": { arguments: [], options: [] },
+      "memory reset": { arguments: [], options: ["--device"] },
       "models list": { arguments: [], options: ["--all", "--hidden", "--sort"] },
       "models recommend": { arguments: [], options: ["--country", "--limit"] },
       "models search": { arguments: ["<query>"], options: ["--limit", "--more", "--sort", "--fits", "--min-speed"] },
@@ -236,6 +237,19 @@ describe("inference command surface", () => {
       "models rm": { arguments: ["<model-id>"], options: [] },
       "models drafter": { arguments: ["<model-id>", "<drafter>"], options: [] },
       "models context": { arguments: ["<model-id>", "[context]"], options: [] },
+      "models sampling": {
+        arguments: ["<model-id>"],
+        options: [
+          "--temperature",
+          "--top-p",
+          "--top-k",
+          "--min-p",
+          "--repetition-penalty",
+          "--presence-penalty",
+          "--frequency-penalty",
+          "--reset",
+        ],
+      },
       "models hide": { arguments: ["<model-id>"], options: [] },
       "models unhide": { arguments: ["<model-id>"], options: [] },
       "folders list": { arguments: [], options: [] },
@@ -1805,12 +1819,59 @@ describe("hardware output", () => {
       ),
     )
     expect(showRes.stdout).toContain("Memory limits: Custom")
-    expect(showRes.stdout).toContain("40 GB")
-    expect(showRes.stdout).toContain("8 GB")
+    expect(showRes.stdout).toContain("SOURCE")
+    expect(showRes.stdout).toMatch(/System memory\s+64 GB\s+40 GB\s+40 GB\s+Auto\s+Custom/)
+    expect(showRes.stdout).toMatch(/NVIDIA GeForce RTX 4060 Ti · GPU 1\s+16 GB\s+8 GB\s+8 GB\s+Auto\s+Device override/)
+    expect(showRes.stdout).toMatch(/NVIDIA GeForce RTX 4060 Ti · GPU 2\s+16 GB\s+12 GB\s+12 GB\s+Auto\s+VRAM default/)
+    expect(showRes.stdout).toContain(
+      "Global VRAM default: max 12 GB (overridden on GPU 1 — run 'magnitude memory reset --device 1' to inherit)",
+    )
+
+    const showJsonRes = await capture(() =>
+      showMemoryLimits({ json: true }).pipe(
+        Effect.provideService(CliModelsConnection, { connect: Effect.succeed(client) }),
+      ),
+    )
+    expect(JSON.parse(showJsonRes.stdout).pools.map((p: { pool: string; source: string }) => [p.pool, p.source])).toEqual([
+      ["System memory", "custom"],
+      ["NVIDIA GeForce RTX 4060 Ti · GPU 1", "device"],
+      ["NVIDIA GeForce RTX 4060 Ti · GPU 2", "vram"],
+    ])
 
     const hwText = renderHardware({ hardware: makeMultiGpuHw(), models: [] })
     expect(hwText).toContain("Limit         max 40 GB")
     expect(hwText).toContain("Limit         max 8 GB")
+
+    // Resetting only GPU 1 removes its per-device override (both max and reserve) while preserving host & global vram.
+    limitsState = {
+      host: { maxBytes: 40 * GiB },
+      vram: { maxBytes: 12 * GiB },
+      devices: {
+        [uuid0]: { maxBytes: 8 * GiB, reserveBytes: 2 * GiB },
+        [uuid1]: { maxBytes: 14 * GiB },
+      },
+    }
+    const bothOverriddenRes = await capture(() =>
+      showMemoryLimits().pipe(
+        Effect.provideService(CliModelsConnection, { connect: Effect.succeed(client) }),
+      ),
+    )
+    expect(bothOverriddenRes.stdout).toContain(
+      "Global VRAM default: max 12 GB (overridden on GPUs 1, 2 — run 'magnitude memory reset --device <n>' to inherit)",
+    )
+
+    const resetGpu1Res = await capture(() =>
+      resetMemoryLimits({ device: "1" }).pipe(
+        Effect.provideService(CliModelsConnection, { connect: Effect.succeed(client) }),
+      ),
+    )
+    expect(resetGpu1Res.stderr).toBe("")
+    expect(setLimitsMock).toHaveBeenLastCalledWith({
+      host: { maxBytes: 40 * GiB },
+      vram: { maxBytes: 12 * GiB },
+      devices: { [uuid1]: { maxBytes: 14 * GiB } },
+    })
+    expect(resetGpu1Res.stdout).toMatch(/NVIDIA GeForce RTX 4060 Ti · GPU 1\s+16 GB\s+12 GB\s+12 GB\s+Auto\s+VRAM default/)
 
     const resetRes = await capture(() =>
       resetMemoryLimits({ json: true }).pipe(
@@ -1819,6 +1880,145 @@ describe("hardware output", () => {
     )
     expect(resetRes.stderr).toBe("")
     expect(JSON.parse(resetRes.stdout).mode).toBe("automatic")
+    expect(JSON.parse(resetRes.stdout).pools.every((p: { source: string }) => p.source === "auto")).toBe(true)
+  })
+
+  it("explains shadowed global VRAM defaults, no-GPU VRAM defaults, and unmatched device overrides (#975)", async () => {
+    const system = LocalInferenceMemoryDomainIdSchema.make("system")
+    const vram0 = LocalInferenceMemoryDomainIdSchema.make("vram0")
+    const uuid0 = LocalInferenceAcceleratorIdSchema.make("uuid:11111111111111111111111111111111")
+    const staleUuid = "uuid:deadbeef000000000000000000000000"
+
+    // Single-GPU: global vram=11G shadowed by GPU 1 override=8G, plus a stale removed GPU entry.
+    let singleGpuLimits: Record<string, unknown> = {
+      vram: { maxBytes: 11 * GiB },
+      devices: {
+        [uuid0]: { maxBytes: 8 * GiB, reserveBytes: 1 * GiB },
+        [staleUuid]: { maxBytes: 6 * GiB },
+      },
+    }
+    const makeSingleGpuHw = (): LocalInferenceHardware => makeHardware({
+      totalSystemMemoryBytes: 64 * GiB,
+      activeDeviceId: LocalInferenceDeviceIdSchema.make("cuda:0"),
+      activeDeviceIds: [LocalInferenceDeviceIdSchema.make("cuda:0")],
+      accelerators: [{
+        acceleratorId: uuid0,
+        name: "NVIDIA GeForce RTX 4060 Ti",
+        executors: [{ deviceId: LocalInferenceDeviceIdSchema.make("cuda:0"), backend: "cuda", memoryDomainIds: [vram0] }],
+      }],
+      memoryDomains: [
+        {
+          memoryDomainId: system,
+          kind: "System",
+          totalBytes: 64 * GiB,
+          availableBytes: Option.some(50 * GiB),
+        },
+        {
+          memoryDomainId: vram0,
+          kind: "PhysicalDevice",
+          totalBytes: 16 * GiB,
+          availableBytes: Option.some(15 * GiB),
+          physicalDeviceId: uuid0,
+          ...(((singleGpuLimits.devices as Record<string, { maxBytes?: number; reserveBytes?: number }> | undefined)?.[uuid0]
+            ?? (singleGpuLimits.vram as { maxBytes?: number; reserveBytes?: number } | undefined))
+            ? {
+                configuredLimit: (singleGpuLimits.devices as Record<string, { maxBytes?: number; reserveBytes?: number }> | undefined)?.[uuid0]
+                  ?? (singleGpuLimits.vram as { maxBytes?: number; reserveBytes?: number }),
+                allocationCapacityBytes: ((singleGpuLimits.devices as Record<string, { maxBytes?: number }> | undefined)?.[uuid0]?.maxBytes)
+                  ?? (singleGpuLimits.vram as { maxBytes?: number } | undefined)?.maxBytes
+                  ?? 16 * GiB,
+              }
+            : {}),
+        },
+      ],
+    })
+    const singleClient = {
+      models: { getLocalEnvironment: vi.fn(() => Effect.sync(makeSingleGpuHw)) },
+      configuration: {
+        getMemoryLimits: vi.fn(() => Effect.sync(() => singleGpuLimits)),
+        setMemoryLimits: vi.fn((next: Record<string, unknown>) => {
+          singleGpuLimits = next
+          return Effect.succeed(singleGpuLimits)
+        }),
+      },
+    } as unknown as CliModelsClient
+
+    const showSingle = await capture(() =>
+      showMemoryLimits().pipe(
+        Effect.provideService(CliModelsConnection, { connect: Effect.succeed(singleClient) }),
+      ),
+    )
+    expect(showSingle.stderr).toBe("")
+    expect(showSingle.stdout).toMatch(/NVIDIA GeForce RTX 4060 Ti · GPU 1\s+16 GB\s+8 GB\s+8 GB\s+1 GB\s+Device override/)
+    expect(showSingle.stdout).toContain(
+      "Global VRAM default: max 11 GB (overridden on GPU 1 — run 'magnitude memory reset --device 1' to inherit)",
+    )
+    expect(showSingle.stdout).toContain(
+      `Unused device override: ${staleUuid} (max 6 GB; GPU not currently detected — run 'magnitude memory reset --device ${staleUuid}' to remove)`,
+    )
+
+    // Removing the stale physical ID works cleanly without affecting active limits.
+    const removeStale = await capture(() =>
+      resetMemoryLimits({ device: staleUuid }).pipe(
+        Effect.provideService(CliModelsConnection, { connect: Effect.succeed(singleClient) }),
+      ),
+    )
+    expect(removeStale.stderr).toBe("")
+    expect(singleGpuLimits).toEqual({
+      vram: { maxBytes: 11 * GiB },
+      devices: { [uuid0]: { maxBytes: 8 * GiB, reserveBytes: 1 * GiB } },
+    })
+    expect(removeStale.stdout).not.toContain("Unused device override")
+    expect(removeStale.stdout).toContain("Global VRAM default: max 11 GB (overridden on GPU 1")
+
+    // Resetting GPU 1 drops both maxBytes and reserveBytes so GPU 1 inherits the 11 GB global default cleanly.
+    const inheritGlobal = await capture(() =>
+      resetMemoryLimits({ device: "1" }).pipe(
+        Effect.provideService(CliModelsConnection, { connect: Effect.succeed(singleClient) }),
+      ),
+    )
+    expect(inheritGlobal.stderr).toBe("")
+    expect(singleGpuLimits).toEqual({ vram: { maxBytes: 11 * GiB } })
+    expect(inheritGlobal.stdout).toMatch(/NVIDIA GeForce RTX 4060 Ti · GPU 1\s+16 GB\s+11 GB\s+11 GB\s+Auto\s+VRAM default/)
+    expect(inheritGlobal.stdout).not.toContain("Global VRAM default:")
+
+    // Unknown device on memory reset --device fails cleanly.
+    const unknownReset = await capture(() =>
+      resetMemoryLimits({ device: "9" }).pipe(
+        Effect.provideService(CliModelsConnection, { connect: Effect.succeed(singleClient) }),
+      ),
+    )
+    expect(unknownReset.exitCode).toBe(1)
+    expect(unknownReset.stderr).toContain("Unknown GPU device '9'")
+
+    // Unified-memory host with a global VRAM default shows why mode is Custom and how to clear it.
+    const unifiedHw = makeHardware({
+      accelerators: [{
+        acceleratorId: LocalInferenceAcceleratorIdSchema.make("apple-gpu"),
+        name: "Apple M3 Max",
+        executors: [{ deviceId: LocalInferenceDeviceIdSchema.make("metal:0"), backend: "metal", memoryDomainIds: [system] }],
+      }],
+      activeDeviceId: LocalInferenceDeviceIdSchema.make("metal:0"),
+      memoryDomains: [{ memoryDomainId: system, kind: "UnifiedMemory", totalBytes: 64 * GiB, availableBytes: Option.some(48 * GiB) }],
+    })
+    const unifiedClient = {
+      models: { getLocalEnvironment: vi.fn(() => Effect.succeed(unifiedHw)) },
+      configuration: {
+        getMemoryLimits: vi.fn(() => Effect.succeed({ vram: { maxBytes: 11 * GiB } })),
+        setMemoryLimits: vi.fn(),
+      },
+    } as unknown as CliModelsClient
+
+    const unifiedShow = await capture(() =>
+      showMemoryLimits().pipe(
+        Effect.provideService(CliModelsConnection, { connect: Effect.succeed(unifiedClient) }),
+      ),
+    )
+    expect(unifiedShow.stdout).toContain("Memory limits: Custom")
+    expect(unifiedShow.stdout).toMatch(/Unified memory\s+64 GB\s+64 GB\s+Auto\s+Auto\s+Auto/)
+    expect(unifiedShow.stdout).toContain(
+      "Global VRAM default: max 11 GB (applies to discrete GPUs only; none detected — run 'magnitude memory set --vram-max auto' to clear)",
+    )
   })
 
   it("renders EFFECTIVE as 24 GB (not 120 GB) when --ram-max 24GiB is set on a 126 GB split-unified machine (#630)", async () => {
@@ -2152,5 +2352,80 @@ describe("hardware output", () => {
     expect(pullErr.exitCode).toBe(1)
     expect(pullErr.stderr).toContain(`Fits at 131K context. Download with: magnitude models pull ${TEST_REPOSITORY}:Q4_K_M --context 131000`)
     expect(pullErr.stderr).not.toContain("--context 131k")
+  })
+
+  it("manages per-model shared sampling defaults via models sampling (show, update, merge, reset, json, validation)", async () => {
+    let stored = {
+      temperature: Option.none<number>(),
+      topP: Option.none<number>(),
+      topK: Option.none<number>(),
+      minP: Option.none<number>(),
+      repetitionPenalty: Option.none<number>(),
+      presencePenalty: Option.none<number>(),
+      frequencyPenalty: Option.none<number>(),
+    }
+    const getModelSampling = vi.fn(() => Effect.succeed({ sampling: stored }))
+    const setModelSampling = vi.fn(({ sampling }: { modelId: string; sampling: typeof stored }) => {
+      stored = sampling
+      return Effect.succeed({ sampling: stored })
+    })
+    const client = {
+      models: { getModelSampling, setModelSampling },
+    } as unknown as CliModelsClient
+    const provide = <A, E>(effect: Effect.Effect<A, E, CliModelsConnection>) =>
+      effect.pipe(Effect.provideService(CliModelsConnection, { connect: Effect.succeed(client) }))
+
+    // 1. Show mode with no flags renders engine defaults.
+    const shown = await capture(() => provide(manageModelSampling(FOUND_MODEL_ID, {})))
+    expect(shown.stderr).toBe("")
+    expect(shown.stdout).toContain(`Sampling defaults for ${FOUND_MODEL_ID}`)
+    expect(shown.stdout).toContain("Temperature")
+    expect(shown.stdout).toContain("Default")
+    expect(getModelSampling).toHaveBeenCalledTimes(1)
+    expect(setModelSampling).not.toHaveBeenCalled()
+
+    // 2. Setting temperature and repetition penalty persists overrides and outputs JSON cleanly.
+    const updated = await capture(() => provide(manageModelSampling(FOUND_MODEL_ID, {
+      temperature: "0.7",
+      repetitionPenalty: "1.15",
+      json: true,
+    })))
+    expect(updated.stderr).toBe("")
+    const parsed = JSON.parse(updated.stdout)
+    expect(parsed.modelId).toBe(FOUND_MODEL_ID)
+    expect(parsed.sampling).toEqual({ temperature: 0.7, repetitionPenalty: 1.15 })
+    expect(parsed.effective.temperature).toBe(0.7)
+    expect(parsed.effective.repetitionPenalty).toBe(1.15)
+    expect(parsed.effective.topK).toBe(20)
+
+    // 3. Updating another field preserves existing overrides, and 'default' clears one field.
+    const merged = await capture(() => provide(manageModelSampling(FOUND_MODEL_ID, {
+      topK: "40",
+      temperature: "default",
+      json: true,
+    })))
+    expect(merged.stderr).toBe("")
+    expect(JSON.parse(merged.stdout).sampling).toEqual({ topK: 40, repetitionPenalty: 1.15 })
+
+    // 4. --reset clears all overrides.
+    const reset = await capture(() => provide(manageModelSampling(FOUND_MODEL_ID, { reset: true })))
+    expect(reset.stderr).toBe("")
+    expect(reset.stdout).toContain(`Sampling defaults for ${FOUND_MODEL_ID} reset to engine defaults.`)
+    expect(Option.isNone(stored.repetitionPenalty)).toBe(true)
+    expect(Option.isNone(stored.topK)).toBe(true)
+
+    // 5. Validation errors: combining --reset with flags or out-of-range values fail before RPC.
+    const combinedErr = await capture(() => provide(manageModelSampling(FOUND_MODEL_ID, {
+      reset: true,
+      temperature: "0.5",
+    })))
+    expect(combinedErr.exitCode).toBe(1)
+    expect(combinedErr.stderr).toContain("Cannot combine --reset")
+
+    const rangeErr = await capture(() => provide(manageModelSampling(FOUND_MODEL_ID, {
+      temperature: "3.5",
+    })))
+    expect(rangeErr.exitCode).toBe(1)
+    expect(rangeErr.stderr).toContain("Invalid value for --temperature")
   })
 })

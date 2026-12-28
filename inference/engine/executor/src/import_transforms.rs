@@ -143,7 +143,7 @@ pub(crate) fn admit_transforms(
                     descriptor.name
                 ));
             }
-            ImportTransform::ScaleByRow { tensor }
+            ImportTransform::ScaleByRow { tensor } => {
                 if descriptor
                     .transforms
                     .iter()
@@ -153,17 +153,45 @@ pub(crate) fn admit_transforms(
                             ImportTransform::Flatten
                                 | ImportTransform::ScaleByRow { .. }
                                 | ImportTransform::ScaleBlocks { .. }
-                                | ImportTransform::PermuteRows { .. }
                         )
                     })
                     .count()
-                    > 1 =>
-            {
-                return Err(format!(
-                    "{:?}: companion row scale tensor {tensor:?} cannot combine with Flatten, \
-                     ScaleBlocks, PermuteRows, or another ScaleByRow",
-                    descriptor.name
-                ));
+                    > 1
+                {
+                    return Err(format!(
+                        "{:?}: companion row scale tensor {tensor:?} cannot combine with Flatten, \
+                         ScaleBlocks, or another ScaleByRow",
+                        descriptor.name
+                    ));
+                }
+                let mut perm_period: Option<u64> = None;
+                for other in &descriptor.transforms {
+                    if let ImportTransform::PermuteRows { order } = other {
+                        if perm_period.is_some() {
+                            return Err(format!(
+                                "{:?}: companion row scale tensor {tensor:?} supports at most one \
+                                 PermuteRows transform",
+                                descriptor.name
+                            ));
+                        }
+                        perm_period = Some(order.len() as u64);
+                    }
+                }
+                if let Some(period) = perm_period {
+                    for other in &descriptor.transforms {
+                        if let ImportTransform::Rows(range) = other {
+                            if !range.start.is_multiple_of(period)
+                                || !range.rows.is_multiple_of(period)
+                            {
+                                return Err(format!(
+                                    "{:?}: companion row scale tensor {tensor:?} requires Rows slices \
+                                     to align with PermuteRows period {period}",
+                                    descriptor.name
+                                ));
+                            }
+                        }
+                    }
+                }
             }
             // A second-level scale multiplies each stored matrix of a stack;
             // merged, a stack of several has no matrices left to scale.
@@ -1015,6 +1043,20 @@ pub(crate) fn row_scale_offset(descriptor: &WeightDescriptor) -> u64 {
             _ => None,
         })
         .sum()
+}
+
+/// The periodic row permutation (`ImportTransform::PermuteRows`) on
+/// `descriptor` (empty when absent), applied to a companion `ScaleByRow`
+/// tensor in lockstep with the weight's rows (`dst[g*P + i] = src[g*P + order[i]]`).
+pub(crate) fn row_scale_permutation(descriptor: &WeightDescriptor) -> Vec<u64> {
+    descriptor
+        .transforms
+        .iter()
+        .find_map(|transform| match transform {
+            ImportTransform::PermuteRows { order } => Some(order.clone()),
+            _ => None,
+        })
+        .unwrap_or_default()
 }
 
 /// The activations `descriptor`'s products take: its companion scale's

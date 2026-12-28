@@ -1273,6 +1273,61 @@ export const ContextChoiceSchema = Schema.Union(
 )
 export type ContextChoice = typeof ContextChoiceSchema.Type
 
+const finiteRange = (min: number, max: number) =>
+  Schema.Number.pipe(Schema.finite(), Schema.between(min, max))
+const finitePositiveUpTo = (max: number) =>
+  Schema.Number.pipe(Schema.finite(), Schema.greaterThan(0), Schema.lessThanOrEqualTo(max))
+
+/**
+ * Shared per-model sampling defaults applied by local inference APIs (Chat, `/v1/chat/completions`,
+ * `/anthropic/v1/messages`, `/v1/responses`) whenever a request omits a field.
+ */
+export const SamplingDefaultsSchema = Schema.Struct({
+  temperature: Schema.optionalWith(finiteRange(0, 2), { as: "Option", exact: true }),
+  topP: Schema.optionalWith(finitePositiveUpTo(1), { as: "Option", exact: true }),
+  topK: Schema.optionalWith(Schema.Number.pipe(Schema.int(), Schema.between(0, 1 << 24)), { as: "Option", exact: true }),
+  minP: Schema.optionalWith(finiteRange(0, 1), { as: "Option", exact: true }),
+  repetitionPenalty: Schema.optionalWith(finitePositiveUpTo(100), { as: "Option", exact: true }),
+  presencePenalty: Schema.optionalWith(finiteRange(-2, 2), { as: "Option", exact: true }),
+  frequencyPenalty: Schema.optionalWith(finiteRange(-2, 2), { as: "Option", exact: true }),
+})
+export type SamplingDefaults = typeof SamplingDefaultsSchema.Type
+export type SamplingDefaultKey = keyof SamplingDefaults
+
+export const SAMPLING_DEFAULT_KEYS: ReadonlyArray<SamplingDefaultKey> = [
+  "temperature",
+  "topP",
+  "topK",
+  "minP",
+  "repetitionPenalty",
+  "presencePenalty",
+  "frequencyPenalty",
+]
+
+export const EMPTY_SAMPLING_DEFAULTS: SamplingDefaults = {
+  temperature: Option.none(),
+  topP: Option.none(),
+  topK: Option.none(),
+  minP: Option.none(),
+  repetitionPenalty: Option.none(),
+  presencePenalty: Option.none(),
+  frequencyPenalty: Option.none(),
+}
+
+/** Engine standard defaults when neither the request nor the model specifies a value. */
+export const ENGINE_SAMPLING_DEFAULTS: Readonly<Record<SamplingDefaultKey, number>> = {
+  temperature: 1,
+  topP: 0.95,
+  topK: 20,
+  minP: 0,
+  repetitionPenalty: 1,
+  presencePenalty: 0,
+  frequencyPenalty: 0,
+}
+
+export const isEmptySamplingDefaults = (sampling: SamplingDefaults): boolean =>
+  SAMPLING_DEFAULT_KEYS.every((key) => Option.isNone(sampling[key]))
+
 /** How choosing a context rung changes the model's automatic drafter eligibility. */
 export const ContextDrafterEffectSchema = Schema.Union(
   Schema.TaggedStruct("Unlocks", { method: SpeculativeMethodSchema }),

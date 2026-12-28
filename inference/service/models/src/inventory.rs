@@ -9,7 +9,7 @@ use futures_util::future::BoxFuture;
 use hf_hub::HFClient;
 use magnitude_service_contracts::models::{
     FoundSource, InstalledModelPackage, InstalledModelPackagesResponse, LocalModelsConfiguration,
-    ModelFileRelationship, ModelFileRole, ModelPackage, ModelPackageId,
+    ModelFileRelationship, ModelFileRole, ModelId, ModelPackage, ModelPackageId,
     ModelPackageInstallationOrigin, ModelPackageSource, ModelRoot, ModelRootKind,
     PackageValidation, ServableModelBundle,
 };
@@ -847,6 +847,23 @@ impl ManagedModelStore {
             })
     }
 
+    /// The configured per-model sampling defaults for `model_id`, or all-default if none are set.
+    pub fn sampling_defaults(
+        &self,
+        model_id: &ModelId,
+    ) -> magnitude_service_contracts::models::SamplingParameters {
+        self.local_models_configuration_snapshot()
+            .ok()
+            .and_then(|configuration| {
+                configuration
+                    .sampling
+                    .iter()
+                    .find(|attachment| attachment.model_id == *model_id)
+                    .map(|attachment| attachment.sampling)
+            })
+            .unwrap_or_default()
+    }
+
     /// Applies a whole configuration and rescans when it differs from the current one. Applying
     /// the same configuration again does nothing. A configuration whose rescan fails is not
     /// applied, so sending it again rescans again.
@@ -856,13 +873,18 @@ impl ManagedModelStore {
     ) -> Result<bool, InventoryError> {
         validate_local_models(&configuration)?;
         let configuration = Arc::new(configuration);
-        let (previous, roots) = {
+        let (previous, roots, inventory_changed) = {
             let mut current = self.local_models.write().map_err(|_| {
                 InventoryError::Internal("local-models configuration lock poisoned".to_owned())
             })?;
             if current.as_ref() == configuration.as_ref() {
                 return Ok(false);
             }
+            let inventory_changed = current.roots != configuration.roots
+                || current.added != configuration.added
+                || current.hidden != configuration.hidden
+                || current.drafters != configuration.drafters
+                || current.contexts != configuration.contexts;
             let roots = configuration
                 .roots
                 .iter()
@@ -872,9 +894,12 @@ impl ManagedModelStore {
             (
                 std::mem::replace(&mut *current, Arc::clone(&configuration)),
                 roots,
+                inventory_changed,
             )
         };
-        if let Err(error) = self.rescan_model_roots(roots).await {
+        if inventory_changed
+            && let Err(error) = self.rescan_model_roots(roots).await
+        {
             let mut current = self.local_models.write().map_err(|_| {
                 InventoryError::Internal("local-models configuration lock poisoned".to_owned())
             })?;
@@ -884,7 +909,7 @@ impl ManagedModelStore {
             }
             return Err(error);
         }
-        Ok(true)
+        Ok(inventory_changed)
     }
 
     async fn reconcile_model_inventory(
@@ -1462,6 +1487,14 @@ fn validate_local_models(configuration: &LocalModelsConfiguration) -> Result<(),
         {
             return Err(InventoryError::InvalidRequest(format!(
                 "context length for {} must be positive",
+                attachment.model_id
+            )));
+        }
+    }
+    for attachment in &configuration.sampling {
+        if let Err(reason) = attachment.sampling.validate() {
+            return Err(InventoryError::InvalidRequest(format!(
+                "invalid sampling defaults for {}: {reason}",
                 attachment.model_id
             )));
         }
@@ -5283,5 +5316,117 @@ mod tests {
         assert_eq!(visited, 5);
         assert!(files.is_empty());
         assert!(unreadable.is_empty());
+    }
+
+    #[test]
+    fn validate_local_models_rejects_out_of_range_sampling_defaults() {
+        use magnitude_service_contracts::models::{SamplingAttachment, SamplingParameters};
+
+        let model_id: ModelId = "hf:owner/repo/model-Q4_K_M.gguf".parse().unwrap();
+        let bad_cases = [
+            SamplingParameters {
+                temperature: Some(2.5),
+                ..SamplingParameters::default()
+            },
+            SamplingParameters {
+                temperature: Some(f32::NAN),
+                ..SamplingParameters::default()
+            },
+            SamplingParameters {
+                top_p: Some(0.0),
+                ..SamplingParameters::default()
+            },
+            SamplingParameters {
+                top_k: Some((1 << 24) + 1),
+                ..SamplingParameters::default()
+            },
+            SamplingParameters {
+                min_p: Some(-0.1),
+                ..SamplingParameters::default()
+            },
+            SamplingParameters {
+                repetition_penalty: Some(0.0),
+                ..SamplingParameters::default()
+            },
+            SamplingParameters {
+                presence_penalty: Some(2.5),
+                ..SamplingParameters::default()
+            },
+            SamplingParameters {
+                frequency_penalty: Some(-2.5),
+                ..SamplingParameters::default()
+            },
+        ];
+        for sampling in bad_cases {
+            let configuration = LocalModelsConfiguration {
+                sampling: vec![SamplingAttachment {
+                    model_id: model_id.clone(),
+                    sampling,
+                }],
+                ..LocalModelsConfiguration::default()
+            };
+            assert!(
+                matches!(
+                    validate_local_models(&configuration),
+                    Err(InventoryError::InvalidRequest(_))
+                ),
+                "expected InvalidRequest for {sampling:?}"
+            );
+        }
+
+        let valid = LocalModelsConfiguration {
+            sampling: vec![SamplingAttachment {
+                model_id,
+                sampling: SamplingParameters {
+                    temperature: Some(0.7),
+                    top_p: Some(0.9),
+                    top_k: Some(40),
+                    min_p: Some(0.05),
+                    repetition_penalty: Some(1.15),
+                    presence_penalty: Some(0.5),
+                    frequency_penalty: Some(-0.5),
+                },
+            }],
+            ..LocalModelsConfiguration::default()
+        };
+        assert!(validate_local_models(&valid).is_ok());
+    }
+
+    #[tokio::test]
+    async fn configure_local_models_updates_sampling_defaults_live_without_rescan() {
+        use magnitude_service_contracts::models::{SamplingAttachment, SamplingParameters};
+
+        let temporary = tempfile::tempdir().unwrap();
+        let store = ManagedModelStore::open_unbounded(
+            InventoryConfig::with_roots(
+                temporary.path().join("models"),
+                temporary.path().join("cache"),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let model_id: ModelId = "local:my-model-q4_k_m:9f2c1a7b3e04".parse().unwrap();
+        let relabeled: ModelId = "local:renamed-label:9f2c1a7b3e04".parse().unwrap();
+        assert_eq!(store.sampling_defaults(&model_id), SamplingParameters::default());
+
+        let configured = SamplingParameters {
+            temperature: Some(0.65),
+            repetition_penalty: Some(1.12),
+            ..SamplingParameters::default()
+        };
+        let inventory_changed = store
+            .configure_local_models(LocalModelsConfiguration {
+                sampling: vec![SamplingAttachment {
+                    model_id: model_id.clone(),
+                    sampling: configured,
+                }],
+                ..LocalModelsConfiguration::default()
+            })
+            .await
+            .unwrap();
+        assert!(!inventory_changed);
+        assert_eq!(store.sampling_defaults(&model_id), configured);
+        assert_eq!(store.sampling_defaults(&relabeled), configured);
     }
 }

@@ -1,7 +1,7 @@
 //! Physical completion of issued native work, independent of its encoding
 //! and of the tensors it uses.
 
-use crate::api::CallError;
+use crate::api::{CallError, CompletionOutcome};
 use seismic_compiler::errors::ExecutionError;
 
 /// Completion of submitted device work, as allocation fences observe it.
@@ -90,6 +90,54 @@ impl Committed {
             Self::Vulkan(submission) => submission.device_seconds(),
         }
     }
+
+    /// Wait for every committed device operation to stop executing, proving
+    /// GPU quiescence without failing on a transient capacity refusal of work
+    /// that never ran on Vulkan (or an already-ended OOM command buffer on
+    /// Metal).
+    pub(crate) fn fenced(&self) -> Result<(), ExecutionError> {
+        seismic_memory::assert_blocking_allocation_allowed("Committed::fenced");
+        match self {
+            Self::Cpu { outcome, .. } => outcome.clone(),
+            #[cfg(target_os = "macos")]
+            Self::Metal(submission) => match submission.finish() {
+                Ok(()) | Err(ExecutionError::DeviceRefused { .. }) => Ok(()),
+                Err(err) => Err(err),
+            },
+            Self::Cuda(submission) => submission.finish(),
+            #[cfg(not(target_os = "macos"))]
+            Self::Vulkan(submission) => submission.ended(),
+        }
+    }
+
+    /// Wait for the committed work to end and classify both its outcome and
+    /// whether all committed device work is proven drained (quiesced).
+    pub(crate) fn finish_outcome(&self) -> CompletionOutcome {
+        match self.ended() {
+            Ok(()) => CompletionOutcome::Completed,
+            Err(err) => {
+                // On Vulkan (`Device::wait`) and Metal (`DirectSubmission::finish`),
+                // `ExecutionError::DeviceRefused` is returned ONLY after all prior
+                // handed-over / committed GPU commands have completely finished
+                // executing (`ended()` returned `Ok(())`). On CPU, execution is
+                // synchronous. On CUDA, `cuEventSynchronize` failing never proves
+                // the stream drained.
+                let drained = match self {
+                    Self::Cpu { .. } => !err.is_device_lost() && err.capacity_refusal().is_some(),
+                    #[cfg(target_os = "macos")]
+                    Self::Metal(_) => matches!(err, ExecutionError::DeviceRefused { .. }),
+                    #[cfg(not(target_os = "macos"))]
+                    Self::Vulkan(_) => matches!(err, ExecutionError::DeviceRefused { .. }),
+                    Self::Cuda(_) => false,
+                };
+                if drained {
+                    CompletionOutcome::DrainedWithError(CallError::Execution(err))
+                } else {
+                    CompletionOutcome::Undrained(CallError::Execution(err))
+                }
+            }
+        }
+    }
 }
 
 /// Issuing stopped after a prefix was committed: the prefix runs on as the
@@ -101,10 +149,38 @@ pub(crate) struct IssuedFailure {
 }
 
 impl IssuedFailure {
+    /// Wait for the committed prefix to drain and classify both the issue
+    /// error and whether GPU quiescence was proven.
+    pub(crate) fn outcome_with_drain(&self) -> CompletionOutcome {
+        match self.submitted.fenced() {
+            Ok(()) => {
+                if self.issue.is_device_lost()
+                    || matches!(
+                        self.issue,
+                        CallError::Unfenced { .. }
+                            | CallError::Execution(ExecutionError::IssueAndCompletionFailed { .. })
+                    )
+                {
+                    CompletionOutcome::Undrained(self.issue.clone())
+                } else {
+                    CompletionOutcome::DrainedWithError(self.issue.clone())
+                }
+            }
+            Err(fence) => CompletionOutcome::Undrained(CallError::Unfenced {
+                issue: Box::new(self.issue.clone()),
+                fence,
+            }),
+        }
+    }
+
     pub(crate) fn outcome(&self) -> CallError {
-        match self.submitted.ended() {
-            Ok(()) => self.issue.clone(),
-            Err(fence) => CallError::Unfenced { issue: Box::new(self.issue.clone()), fence },
+        match self.outcome_with_drain() {
+            CompletionOutcome::DrainedWithError(error) | CompletionOutcome::Undrained(error) => {
+                error
+            }
+            CompletionOutcome::Completed => {
+                unreachable!("an issued failure always reports an error")
+            }
         }
     }
 }
@@ -124,13 +200,19 @@ impl RouteSubmission {
         }
     }
 
+    /// Wait for completion and report both the outcome and whether all
+    /// committed device work is proven drained (quiesced).
+    pub(crate) fn finish_outcome(&self) -> CompletionOutcome {
+        match self {
+            Self::Committed(committed) => committed.finish_outcome(),
+            Self::Failed(failure) => failure.outcome_with_drain(),
+        }
+    }
+
     /// Wait for completion and report the work's outcome: a failed issue's
     /// error once its committed prefix has completed.
     pub(crate) fn finish(&self) -> Result<(), CallError> {
-        match self {
-            Self::Committed(committed) => committed.ended().map_err(CallError::Execution),
-            Self::Failed(failure) => Err(failure.outcome()),
-        }
+        self.finish_outcome().into_result()
     }
 }
 
@@ -143,5 +225,69 @@ impl DeviceCompletion for RouteSubmission {
     }
     fn native(&self) -> Option<&RouteSubmission> {
         Some(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use seismic_compiler::errors::RefusalReading;
+
+    fn cpu_committed(outcome: Result<(), ExecutionError>) -> Committed {
+        Committed::Cpu {
+            outcome,
+            interval: (0.0, 0.0),
+            launches: None,
+        }
+    }
+
+    #[test]
+    fn issued_failure_with_clean_prefix_drain_and_capacity_refusal_is_drained() {
+        let issue = CallError::Execution(ExecutionError::DeviceRefused {
+            required: 0,
+            reading: RefusalReading::Host,
+        });
+        let failure = IssuedFailure {
+            submitted: cpu_committed(Ok(())),
+            issue: issue.clone(),
+        };
+        assert_eq!(
+            failure.outcome_with_drain(),
+            CompletionOutcome::DrainedWithError(issue.clone())
+        );
+        assert!(failure.outcome_with_drain().is_drained());
+        assert_eq!(failure.outcome(), issue);
+    }
+
+    #[test]
+    fn issued_failure_with_fence_error_or_device_lost_is_undrained() {
+        let issue = CallError::Execution(ExecutionError::DeviceRefused {
+            required: 0,
+            reading: RefusalReading::Host,
+        });
+        let fence_err = ExecutionError::DeviceLost("device gone".into());
+        let unfenced = IssuedFailure {
+            submitted: cpu_committed(Err(fence_err.clone())),
+            issue: issue.clone(),
+        };
+        assert_eq!(
+            unfenced.outcome_with_drain(),
+            CompletionOutcome::Undrained(CallError::Unfenced {
+                issue: Box::new(issue),
+                fence: fence_err,
+            })
+        );
+        assert!(!unfenced.outcome_with_drain().is_drained());
+
+        let lost = CallError::Execution(ExecutionError::DeviceLost("lost".into()));
+        let lost_issue = IssuedFailure {
+            submitted: cpu_committed(Ok(())),
+            issue: lost.clone(),
+        };
+        assert_eq!(
+            lost_issue.outcome_with_drain(),
+            CompletionOutcome::Undrained(lost)
+        );
+        assert!(!lost_issue.outcome_with_drain().is_drained());
     }
 }

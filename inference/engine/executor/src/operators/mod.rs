@@ -1764,14 +1764,20 @@ pub(crate) fn feed_forward_slot(
             local_scalable,
             activation,
         )?),
-        FeedForward::Routed(operator) => {
-            Slot::Routed(routed::fused_binding(operator, hidden, local, local_scalable, activation)?)
-        }
+        FeedForward::Routed(operator) => Slot::Routed(routed::fused_binding(
+            operator,
+            hidden,
+            input_basis,
+            local,
+            local_scalable,
+            activation,
+        )?),
         FeedForward::GeneralRouted(operator) => Slot::GeneralRouted(routed::binding(
             operator,
             sublayer.output,
             plain_input,
             hidden,
+            input_basis,
             local,
             local_scalable,
             activation,
@@ -1788,6 +1794,7 @@ pub(crate) fn feed_forward_slot(
                 index,
                 sublayer.output,
                 hidden,
+                input_basis,
                 &lookup,
                 &scalable,
                 activation,

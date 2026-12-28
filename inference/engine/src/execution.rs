@@ -4776,13 +4776,27 @@ fn report_load_memory(moment: &str, device: &seismic::Device) {
 }
 
 /// The load's end (`loaded`): its memory record with what the ledgers hold
-/// allocated beside the plan's terms that charge it (`LoadCharge`), so the
-/// plan's terms read beside what the load holds of each.
+/// allocated beside the plan's terms that charge it (`LoadCharge`), and the
+/// device ledger's unallocated room (`device_free_bytes`) split from its
+/// evictable cache (`device_evictable_bytes`, e.g. elastic expert bank slots
+/// above floor, idle graph slots, and retained prefixes) so `device_room_bytes`
+/// is unambiguous at load end.
 fn report_loaded_memory(
     domain: &ExecutorDomain,
     device: &seismic::Device,
 ) -> Result<(), String> {
     let charge = domain.load_charge()?;
+    let estimate = domain.device_estimate();
+    let record = loaded_memory_record(device, &charge, &estimate)?;
+    tracing::info!(%record, "load memory");
+    Ok(())
+}
+
+fn loaded_memory_record(
+    device: &seismic::Device,
+    charge: &magnitude_executor::LoadCharge,
+    estimate: &magnitude_executor::memory::ledger::Estimate,
+) -> Result<serde_json::Value, String> {
     let sum = |terms: &[u64]| {
         terms
             .iter()
@@ -4790,6 +4804,8 @@ fn report_loaded_memory(
             .ok_or_else(|| format!("the load's charge terms {terms:?} overflow"))
     };
     let mut record = load_memory_record("loaded", device);
+    record["device_free_bytes"] = serde_json::json!(estimate.free());
+    record["device_evictable_bytes"] = serde_json::json!(estimate.cache());
     record["charge"] = serde_json::json!({
         "allocated": charge.allocated,
         "weights": sum(&[charge.target_weights, charge.optional_weights])?,
@@ -4798,8 +4814,7 @@ fn report_loaded_memory(
         "programs": charge.prepared_programs,
         "owned_features": charge.owned_features,
     });
-    tracing::info!(%record, "load memory");
-    Ok(())
+    Ok(record)
 }
 
 fn load_memory_record(moment: &str, device: &seismic::Device) -> serde_json::Value {
@@ -5936,7 +5951,7 @@ mod tests {
                 for extent in tensor.shape.iter().rev() {
                     header.extend_from_slice(&extent.to_le_bytes());
                 }
-                header.extend_from_slice(&(tensor.encoding as u32).to_le_bytes());
+                header.extend_from_slice(&tensor.encoding.ggml_id().to_le_bytes());
                 header.extend_from_slice(&(payload_len as u64).to_le_bytes());
                 payload_len += usize::try_from(tensor.nbytes).unwrap();
             }
@@ -6168,7 +6183,7 @@ mod tests {
                 for &dim in tensor.shape.iter().rev() {
                     header.extend_from_slice(&dim.to_le_bytes());
                 }
-                header.extend_from_slice(&(tensor.encoding as u32).to_le_bytes());
+                header.extend_from_slice(&tensor.encoding.ggml_id().to_le_bytes());
                 header.extend_from_slice(&(payload_len as u64).to_le_bytes());
                 payload_len += usize::try_from(tensor.nbytes).unwrap();
             }
@@ -6969,7 +6984,7 @@ mod tests {
                 for &dim in tensor.shape.iter().rev() {
                     header.extend_from_slice(&dim.to_le_bytes());
                 }
-                header.extend_from_slice(&(tensor.encoding as u32).to_le_bytes());
+                header.extend_from_slice(&tensor.encoding.ggml_id().to_le_bytes());
                 header.extend_from_slice(&(payload_len as u64).to_le_bytes());
                 payload_len += usize::try_from(tensor.nbytes).unwrap();
             }
@@ -7957,5 +7972,97 @@ mod tests {
             single_default, single_capped,
             "#883: capped single-GPU must not collide with uncapped prepared_key"
         );
+    }
+
+    /// Issue #865: the `"loaded"` memory log splits raw unallocated room
+    /// (`device_free_bytes = estimate.free()`) from evictable cache
+    /// (`device_evictable_bytes = estimate.cache()`) alongside existing
+    /// `device_allocated_bytes`, `device_room_bytes`, and `charge` fields.
+    #[test]
+    fn issue_865_loaded_memory_record_splits_device_free_and_evictable_cache() {
+        use magnitude_executor::memory::ledger::{CacheKind, DeviceGrant, Ledgers, Reclaim, Sample};
+        use magnitude_executor::memory::supply::DiscreteCacheReservePolicy;
+        use magnitude_executor::{LoadCharge, StateBytes, StoreStateBytes};
+        use std::time::{Duration, Instant};
+
+        const GIB: u64 = 1 << 30;
+        let catalog = Devices::discover(&[]).unwrap();
+        let device = catalog.open_backend(BackendName::Cpu).unwrap();
+
+        let scope = Ledgers::new();
+        let now = Instant::now();
+        let host = seismic::HostSample {
+            at: now,
+            page_bytes: 4096,
+            total: 64 * GIB,
+            supply: seismic::Supply {
+                free_beyond_target: (32 * GIB) as i64,
+                clean_cache: 0,
+                cold_reclaimable: 0,
+            },
+            reclaim_band: 0,
+            counted: seismic::Counted { at: now, lag: Duration::ZERO },
+            cold: seismic::ColdPages::default(),
+            evicted_anon: 0,
+            swap_used: 0,
+            own_reclaimed: None,
+            wired: None,
+            harm: None,
+            pressure: None,
+            psi_stall_us: None,
+            lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
+            applied_floor: 0,
+            user_reserve: 0,
+            user_cap: None,
+            commit_headroom: None,
+        };
+        let sample = Sample::scripted(scope.changes(), host);
+        let (ledgers, _) = DeviceLedgers::discrete_in(&scope, Arc::new(LoadShape { stores: Vec::new() }))
+            .read_granted(
+                &sample,
+                DeviceGrant::Own {
+                    capacity: 16 * GIB,
+                    free: 16 * GIB,
+                    cache_reserve: 0,
+                    reserve_policy: DiscreteCacheReservePolicy::Fixed,
+                },
+            );
+        let ledger = ledgers.device();
+        let committed_claim = ledger
+            .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::Load, 4 * GIB))
+            .expect("committed load claim fits");
+        let cached_bank = ledger
+            .cache(CacheKind::Bank, 3 * GIB, Reclaim::Unbacked)
+            .expect("evictable bank cache fits");
+
+        let estimate = ledger.estimate();
+        assert_eq!(estimate.cache(), 3 * GIB);
+        assert_eq!(estimate.free(), 9 * GIB);
+
+        let charge = LoadCharge {
+            allocated: 7 * GIB,
+            state: StateBytes {
+                target: StoreStateBytes { committed: GIB, occupied: 0 },
+                head: None,
+            },
+            graph_pools: 256 << 20,
+            owned_features: 64 << 20,
+            target_weights: 5 * GIB,
+            optional_weights: 0,
+            prepared_programs: 32 << 20,
+            bound_constants: 16 << 20,
+        };
+
+        let record = loaded_memory_record(&device, &charge, &estimate).unwrap();
+        assert_eq!(record["moment"], "loaded");
+        assert!(record["device_allocated_bytes"].is_u64());
+        assert!(record["device_room_bytes"].is_u64());
+        assert_eq!(record["device_free_bytes"], 9 * GIB);
+        assert_eq!(record["device_evictable_bytes"], 3 * GIB);
+        assert_eq!(record["charge"]["allocated"], 7 * GIB);
+        assert_eq!(record["charge"]["weights"], 5 * GIB);
+        assert_eq!(record["charge"]["state"], GIB);
+
+        drop((cached_bank, committed_claim));
     }
 }

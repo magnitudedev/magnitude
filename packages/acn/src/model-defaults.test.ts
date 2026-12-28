@@ -162,5 +162,67 @@ describe("chat model defaults", () => {
     expect(Object.keys(migrated).sort()).toEqual([canonicalCurrent, canonicalRetired].sort())
     const onDisk = JSON.parse(readFileSync(join(dataDir, "config.json"), "utf8"))
     expect(Object.keys(onDisk.chatModelDefaults).sort()).toEqual([canonicalCurrent, canonicalRetired].sort())
+    expect(Object.keys(onDisk.models.sampling).sort()).toEqual([canonicalCurrent, canonicalRetired].sort())
+  })
+
+  it("stores shared sampling in models.sampling and keeps only chat-only fields in chatModelDefaults", async () => {
+    const dataDir = fresh()
+    const canonical = ServingModelId.make("hf:unsloth/Qwen3.5-4B-GGUF/Qwen3.5-4B-Q4_K_M.gguf")
+    await run(dataDir, Effect.flatMap(ModelDefaultsStore, (store) => store.save(canonical, thinkingOff)))
+    const onDisk = JSON.parse(readFileSync(join(dataDir, "config.json"), "utf8"))
+    expect(onDisk.models.sampling[canonical]).toEqual({
+      temperature: 0.7,
+      topP: 0.8,
+      topK: 20,
+      minP: 0,
+      repetitionPenalty: 1,
+      presencePenalty: 1.5,
+    })
+    expect(onDisk.chatModelDefaults[canonical]).toEqual({
+      reasoningEffort: "none",
+      settings: { stop: ["</answer>"] },
+    })
+  })
+
+  it("migrates legacy sampling fields from chatModelDefaults into models.sampling on startup without clobbering existing sampling", async () => {
+    const dataDir = fresh()
+    const modelA = "hf:owner/repo-a/model-Q4_K_M.gguf"
+    const modelB = "hf:owner/repo-b/model-Q4_K_M.gguf"
+    writeFileSync(join(dataDir, "config.json"), JSON.stringify({
+      models: {
+        sampling: {
+          [modelB]: { temperature: 0.2 },
+        },
+      },
+      chatModelDefaults: {
+        [modelA]: {
+          settings: { temperature: 0.65, repetitionPenalty: 1.15, stop: [] },
+        },
+        [modelB]: {
+          reasoningEffort: "high",
+          settings: { temperature: 0.9, topK: 32, maxOutputTokens: 2048, stop: ["END"] },
+        },
+      },
+    }))
+
+    const listed = await run(dataDir, Effect.flatMap(ModelDefaultsStore, (store) => store.list))
+    expect(listed[ServingModelId.make(modelA)]?.settings.temperature).toEqual(Option.some(0.65))
+    expect(listed[ServingModelId.make(modelA)]?.settings.repetitionPenalty).toEqual(Option.some(1.15))
+    // Existing models.sampling temperature (0.2) is NOT clobbered by chatModelDefaults (0.9), while missing topK IS migrated.
+    expect(listed[ServingModelId.make(modelB)]?.settings.temperature).toEqual(Option.some(0.2))
+    expect(listed[ServingModelId.make(modelB)]?.settings.topK).toEqual(Option.some(32))
+    expect(listed[ServingModelId.make(modelB)]?.settings.maxOutputTokens).toEqual(Option.some(2048))
+    expect(listed[ServingModelId.make(modelB)]?.reasoningEffort).toEqual(Option.some("high"))
+
+    const onDisk = JSON.parse(readFileSync(join(dataDir, "config.json"), "utf8"))
+    expect(onDisk.models.sampling[modelA]).toEqual({ temperature: 0.65, repetitionPenalty: 1.15 })
+    expect(onDisk.models.sampling[modelB]).toEqual({ temperature: 0.2, topK: 32 })
+    // modelA had only sampling fields, so its empty chatModelDefaults entry is removed cleanly.
+    expect(onDisk.chatModelDefaults[modelA]).toBeUndefined()
+    // modelB keeps only its chat-only fields in chatModelDefaults.
+    expect(onDisk.chatModelDefaults[modelB]).toEqual({
+      reasoningEffort: "high",
+      settings: { maxOutputTokens: 2048, stop: ["END"] },
+    })
   })
 })

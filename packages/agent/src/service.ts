@@ -49,7 +49,7 @@ import { AgentEngine, settled } from "./engine"
 import { AgentInference } from "./inference"
 import { makeInstances } from "./instances"
 import { tokensOfChars } from "./policy"
-import { SYSTEM_PROMPT } from "./prompt"
+import { type AgentPromptSettings, buildSystemPrompt, EMPTY_AGENT_PROMPT_SETTINGS } from "./prompt"
 import { Live } from "./projections/live"
 import { Seen } from "./projections/seen"
 import { exists, Session } from "./projections/session"
@@ -145,10 +145,13 @@ type Parts = Effect.Effect.Success<ReturnType<ReturnType<typeof AgentFacade.make
 
 const ms = (time: DateTime.Utc) => DateTime.toEpochMillis(time)
 
-const defaultPrefixTokens = (() => {
+const baseToolPrefixChars = (() => {
   const shell = machineShell()
-  return tokensOfChars(SYSTEM_PROMPT.length + renderToolDefinitions(shell).length + 180)
+  return renderToolDefinitions(shell).length + 180
 })()
+
+const prefixTokensFor = (prompt: AgentPromptSettings): number =>
+  tokensOfChars(buildSystemPrompt({ tools: true, ...prompt }).length + baseToolPrefixChars)
 
 const toGenerationParams = (
   reasoningEffort: Option.Option<string>,
@@ -176,13 +179,19 @@ const summaryOf = (record: SessionRecord, running: boolean): SessionSummary => (
   running,
 })
 
-const viewOf = (record: SessionRecord, parts: Parts, contextLimit: Option.Option<number>, config: SessionConfig): SessionView => ({
+const viewOf = (
+  record: SessionRecord,
+  parts: Parts,
+  contextLimit: Option.Option<number>,
+  config: SessionConfig,
+  prefixTokens: number,
+): SessionView => ({
   config,
   session: summaryOf(record, Option.isSome(runningTurn(parts.turn))),
   activeTurnId: Option.map(runningTurn(parts.turn), (turn) => turn.turnId),
   model: parts.session.model,
   context: {
-    used: estimatedPromptTokens(parts.window, defaultPrefixTokens),
+    used: estimatedPromptTokens(parts.window, prefixTokens),
     limit: contextLimit,
   },
   transcript: parts.transcript,
@@ -333,6 +342,10 @@ export const SessionsLive = Layer.scoped(
     const resolveMaxToolCalls = Option.match(agentSettings, {
       onNone: () => Effect.succeed(DEFAULT_MAX_TOOL_CALLS_PER_TURN),
       onSome: (s) => s.maxToolCallsPerTurn,
+    })
+    const resolvePromptSettings = Option.match(agentSettings, {
+      onNone: () => Effect.succeed(EMPTY_AGENT_PROMPT_SETTINGS),
+      onSome: (s) => s.prompt,
     })
     const listObserver = yield* SessionListObserver
     const fs = yield* FileSystem
@@ -668,7 +681,9 @@ export const SessionsLive = Layer.scoped(
           ),
           Stream.mapEffect(([record, parts, limit, config]) => Option.match(record, {
             onNone: () => Effect.fail(new SessionNotFound({ sessionId })),
-            onSome: (found) => Effect.succeed(viewOf(found, parts, limit, config)),
+            onSome: (found) => Option.isSome(parts.window.promptTokens)
+              ? Effect.succeed(viewOf(found, parts, limit, config, 0))
+              : Effect.map(resolvePromptSettings, (prompt) => viewOf(found, parts, limit, config, prefixTokensFor(prompt))),
           })),
         )
         const events = patchStream(views as Stream.Stream<never, SessionNotFound>, viewPatches as never).pipe(

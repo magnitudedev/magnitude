@@ -31,7 +31,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 /// Version of these passes and of the emitted contract; part of the
 /// formation identity and SPIR-V cache key, so a kept module was formed
 /// under the current contract.
-pub const SEAL_VERSION: u32 = 19;
+pub const SEAL_VERSION: u32 = 20;
 
 /// How helper function calls are lowered in shipped SPIR-V.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

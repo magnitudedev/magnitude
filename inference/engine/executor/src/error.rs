@@ -359,6 +359,28 @@ pub enum SubmitError {
 }
 
 impl SubmitError {
+    /// Re-attribute a [`ResourceKind::HostStaging`] capacity refusal to
+    /// [`ResourceKind::DeviceMemory`] on unified-memory devices
+    /// (`!split_host`), where there is no separate host-staging store.
+    pub fn normalize_resource(self, split_host: bool) -> Self {
+        match self {
+            Self::Capacity(capacity) => Self::Capacity(capacity.normalize_resource(split_host)),
+            other => other,
+        }
+    }
+
+    /// Classify a Seismic [`seismic::ExecutionError`] for a device with or
+    /// without a separate host-staging store (`split_host`).
+    pub fn from_execution_for(error: seismic::ExecutionError, split_host: bool) -> Self {
+        Self::from_execution(error).normalize_resource(split_host)
+    }
+
+    /// Classify a Seismic [`seismic::CallError`] for a device with or without
+    /// a separate host-staging store (`split_host`).
+    pub fn from_call_for(error: seismic::CallError, split_host: bool) -> Self {
+        Self::from_call(error).normalize_resource(split_host)
+    }
+
     /// Whether the failure is a terminal device loss (dead GPU context).
     pub fn is_device_lost(&self) -> bool {
         matches!(self, Self::Device(DeviceError::Lost(_)))
@@ -722,5 +744,45 @@ mod tests {
             SubmitError::Capacity(ref c)
                 if c.resource == ResourceKind::DeviceMemory && c.is_unspecified() && c.lacks() >= 1
         ));
+    }
+
+    #[test]
+    fn unified_memory_submit_error_never_labels_host_staging() {
+        let host_refusal = seismic::ExecutionError::DeviceRefused {
+            required: 0,
+            reading: seismic::RefusalReading::Host,
+        };
+        let heap_reserve = seismic::ExecutionError::DeviceRefused {
+            required: 256 << 20,
+            reading: seismic::RefusalReading::HeapReserve {
+                heap: 0,
+                budget: 32 << 30,
+                usage: (32 << 30) - (128 << 20),
+                reserve: 128 << 20,
+            },
+        };
+
+        for err in [host_refusal, heap_reserve] {
+            let unified = SubmitError::from_call_for(seismic::CallError::Execution(err.clone()), false);
+            assert!(
+                matches!(unified, SubmitError::Capacity(ref c) if c.resource == ResourceKind::DeviceMemory),
+                "unified memory must attribute refusal to DeviceMemory, got {unified:?}"
+            );
+            let formatted = unified.to_string();
+            assert!(
+                !formatted.contains("HostStaging"),
+                "unified memory diagnostic must never label HostStaging: {formatted}"
+            );
+            assert!(
+                formatted.contains("DeviceMemory"),
+                "unified memory diagnostic must label DeviceMemory: {formatted}"
+            );
+
+            let discrete = SubmitError::from_execution_for(err, true);
+            assert!(
+                matches!(discrete, SubmitError::Capacity(ref c) if c.resource == ResourceKind::HostStaging),
+                "discrete GPU must preserve HostStaging, got {discrete:?}"
+            );
+        }
     }
 }

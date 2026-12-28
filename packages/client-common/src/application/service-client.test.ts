@@ -28,6 +28,7 @@ const snapshot = (state: OwnedServiceState): ApplicationSnapshot => ({
 const host = (application: Option.Option<Stream.Stream<ApplicationSnapshot>>): ApplicationHost => ({
   window: Option.none(),
   appearance: { read: Effect.succeed("system"), save: () => Effect.void },
+  zoom: Option.none(),
   shell: Option.map(application, (application) => ({
     actions: Stream.never,
     presentModel: () => Effect.void,

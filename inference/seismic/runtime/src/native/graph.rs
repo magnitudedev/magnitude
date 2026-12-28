@@ -8814,6 +8814,60 @@ impl NativeGraphSequence {
             .map(|(completion, fence)| (completion, fence.expect("signal=true yields a fence")))
     }
 
+    pub fn submit_on_transfer(
+        self,
+        transfer: &super::transfer::TransferInner,
+    ) -> Result<(u64, super::transfer::TransferSync), super::transfer::TransferError> {
+        use super::transfer::TransferError;
+        if self.runs.is_empty()
+            || !self.dag_ops.is_empty()
+            || !self.gate_waits.is_empty()
+            || !self.leading_copies.is_empty()
+            || !self.cuda_external_ops.is_empty()
+            || self.runs.iter().any(|run| !run.timelines.is_empty() || !run.stamps.is_empty())
+        {
+            return Err(TransferError::RefusedBeforeIssue(ExecutionError::SubmissionFailed(
+                "a sequence on a transfer queue is runs of launches alone".into(),
+            )));
+        }
+        super::transfer::TransferInner::wait_adopted_tensors(&self.binding_leases)?;
+        self.device
+            .pending_slab_repairs
+            .flush()
+            .map_err(TransferError::RefusedBeforeIssue)?;
+        let access = merge_access(self.access);
+        let runs = Arc::new(self.runs);
+        let nodes = runs
+            .iter()
+            .enumerate()
+            .flat_map(|(run, queued)| (0..queued.plan.topology.nodes.len()).map(move |node| (run, node)))
+            .collect::<Vec<_>>();
+        let boundaries = nodes.len() + 1;
+        let list = SequenceList {
+            runs: &runs,
+            nodes,
+            boundaries: vec![Vec::new(); boundaries],
+            stamps: vec![Vec::new(); boundaries],
+            cuda_external_ops: &[],
+            has_cuda_external_ops: false,
+            whole_step_hold_budget: None,
+            fail_direct_after_external_ops: None,
+            access_summary: std::sync::OnceLock::new(),
+        };
+        let fences = self.after_transfers.iter().collect::<Vec<_>>();
+        let submitted = transfer.enqueue_cuda_kernel_batch(
+            self.device.device_id(),
+            &fences,
+            &access,
+            runs.clone(),
+            |queue, value, wait_events, record_event| {
+                super::cuda::launch_on_transfer(queue, value, wait_events, record_event, &list)
+            },
+        );
+        drop(self.binding_leases);
+        submitted
+    }
+
     /// [`Self::submit`], observing the work's device interval where
     /// `observed` (a measurement's).
     pub(super) fn submit_observed(self, observed: bool) -> Result<NativeGraphCompletion, CallError> {
@@ -10134,6 +10188,11 @@ impl NativeGraphCompletion {
     /// Wait for the run and report its outcome.
     pub fn wait(self) -> Result<(), CallError> {
         self.submission.wait()
+    }
+    /// Wait for the run and report both its outcome and whether all committed
+    /// device work is proven drained (quiesced).
+    pub fn wait_outcome(self) -> crate::api::CompletionOutcome {
+        self.submission.wait_outcome()
     }
     /// The submission of the run (every run of a sequence), whose device
     /// time its trace reports ([`super::GraphPoint`]).

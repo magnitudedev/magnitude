@@ -626,6 +626,7 @@ fn render_source_with(
                 + format!("#define REPACK_TILE_ROWS_INT {}\n", conversion::TILE_ROWS).as_str()
         }
     };
+    prefix.reserve(asset.text.len().saturating_add(16_384));
     // Universal GPU device properties propagated from the same
     // `DeviceProperties` that `.seismic` evaluates.
     for (name, value) in dialect.device().macros() {

@@ -58,4 +58,4 @@ When a model's full context doesn't fit in memory, Magnitude serves it with a sh
 
 With several GPUs, Magnitude can split a model across them, keeping it on one GPU when that is faster. Choose which GPUs to use in **Models** or with `magnitude devices list` and `magnitude devices set`.
 
-To leave memory for other apps, set RAM or VRAM caps and reserves in **Models** or with `magnitude memory set` (for example `magnitude memory set --vram-reserve 4G`). Use `magnitude memory show` and `magnitude memory reset` to inspect or clear them.
+To leave memory for other apps, set RAM or VRAM caps and reserves in **Models** or with `magnitude memory set` (for example `magnitude memory set --vram-reserve 4G`, or add `--device <device>` to override the global VRAM default for one GPU). Per-device limits replace the global VRAM default for that GPU rather than stacking with it. Use `magnitude memory show` to inspect active limits and their sources, `magnitude memory reset --device <device>` to clear one GPU's override so it inherits the global VRAM default, or `magnitude memory reset` to clear all limits.

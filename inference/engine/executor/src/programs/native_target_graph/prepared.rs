@@ -2347,6 +2347,13 @@ impl PreparedTargetGraphs {
                     (&entry.table, resident.embedding.tensor()),
                     (&entry.directory, directory),
                 ];
+                if let Some(port) = &entry.table_scale {
+                    let scale = resident
+                        .embedding
+                        .scale()
+                        .ok_or("the embedding table has no second-level scale")?;
+                    fixed.push((port, scale));
+                }
                 if let Some((port, tensor)) = entry_norm_tensor {
                     fixed.push((port, tensor));
                 }
@@ -2431,6 +2438,13 @@ impl PreparedTargetGraphs {
                 (&entry.table, resident.embedding.tensor()),
                 (&entry.directory, directory),
             ];
+            if let Some(port) = &entry.table_scale {
+                let scale = resident
+                    .embedding
+                    .scale()
+                    .ok_or("the embedding table has no second-level scale")?;
+                fixed.push((port, scale));
+            }
             if let Some((port, tensor)) = entry_norm_tensor {
                 fixed.push((port, tensor));
             }

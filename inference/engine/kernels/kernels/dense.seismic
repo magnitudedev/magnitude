@@ -329,7 +329,7 @@ projection dense for metal:
             ROWS in [1, 2, 4] default 1 for paired | segmented)
         threadgroups (P * tiles(W, ceil_div(N, SIMDGROUPS * ROWS * 32 / LANES)), 1, G)
         threads_per_threadgroup (SIMDGROUPS * 32, 1, 1)
-        shared_bytes (max(min(ceil_div(K / P, 32) * (min(M, 2) + 2 * min(M / 3, 1) + 4 * min(M / 5, 1)), 448 / (1 + STAGE)) * 64 * (1 + STAGE), TILED * SIMDGROUPS * (128 * SERVED)) + TRELLIS_HIGH_PLANES * 4096)
+        shared_bytes (max(min(ceil_div(K / P, 32) * (min(M, 2) + 2 * min(M / 3, 1) + 4 * min(M / 5, 1)), (448 - TRELLIS_HIGH_PLANES * 64) / (1 + STAGE)) * 64 * (1 + STAGE), TILED * SIMDGROUPS * (128 * SERVED)) + TRELLIS_HIGH_PLANES * 4096)
     launch batch when ORDERED_ANY == 0 and M <= 16 and ((M >= MATRIX_FROM and PLANES == 0) or M > PROJECTION_GEMV_MAX_M) and (SMALL == 0 or SMALL_VERIFY == 0 or M <= 8):
         params (BATCH_SIMDGROUPS in [8, 4, 2, 16, 32] default greatest where BATCH_SIMDGROUPS <= 8 and ((SEG_REG_KSPLIT == 1 and BATCH_SIMDGROUPS == 4) or (SEG_REG_KSPLIT == 0 and ((BATCH_SIMDGROUPS == 2 and any(W, axis(W, CODES) == 8)) or (BATCH_SIMDGROUPS == 4 and (GATHERED == 1 or device.tensor_ops == 0 or ALL_REG16 == 0 or each(W, axis(W, CODES) != 8) or P * BATCH_SPLITS * SINGLE_BATCH_SPLITS * G * (1 - GATHERED) * tiles(W, ceil_div(N, 64)) >= device.units / 2)) or (BATCH_SIMDGROUPS == 8 and device.tensor_ops == 1 and ALL_REG16 == 1 and QMATRIX == 0 and GATHERED == 0 and any(W, axis(W, CODES) == 8) and K % 32 == 0 and P * BATCH_SPLITS * SINGLE_BATCH_SPLITS * G * (1 - GATHERED) * tiles(W, ceil_div(N, 128)) >= 4 * device.units) or ((QMATRIX == 1 or device.tensor_ops == 0 or each(W, axis(W, CODES) != 8) or K % 32 != 0) and (GATHERED == 1 or P * BATCH_SPLITS * G * (1 - GATHERED) * tiles(W, QMATRIX * ceil_div(ceil_div(N, 8) * 2, BATCH_SIMDGROUPS) + (1 - QMATRIX) * ceil_div(N, BATCH_SIMDGROUPS * 8)) >= 2 * device.units))))), BATCH_ROWS in [1, 2, 4] default greatest where BATCH_ROWS == 1 or (BATCH_ROWS == 2 and QMATRIX == 0 and device.tensor_ops == 1 and ALL_REG16 == 1 and any(W, axis(W, CODES) == 8) and K % 32 == 0),
             arithmetic BATCH_PARTS in [2, 4, 1] default greatest where (SEG_REG_KSPLIT == 1 and BATCH_PARTS == 4) or (SEG_REG_KSPLIT == 0 and BATCH_PARTS == 2))
@@ -381,13 +381,13 @@ projection dense for metal:
         alike (gemv)
         threadgroups (P * tiles(W, ceil_div(N, SIMDGROUPS * ROWS * 32 / LANES)), 1, G)
         threads_per_threadgroup (SIMDGROUPS * 32, 1, 1)
-        shared_bytes (max(min(ceil_div(K / P, 32) * (min(M, 2) + 2 * min(M / 3, 1) + 4 * min(M / 5, 1)), 448 / (1 + STAGE)) * 64 * (1 + STAGE), TILED * SIMDGROUPS * (128 * SERVED)) + (1 - min(1, M / 5)) * TRELLIS_HIGH_PLANES * 4096)
+        shared_bytes (max(min(ceil_div(K / P, 32) * (min(M, 2) + 2 * min(M / 3, 1) + 4 * min(M / 5, 1)), (448 - (1 - min(1, M / 5)) * TRELLIS_HIGH_PLANES * 64) / (1 + STAGE)) * 64 * (1 + STAGE), TILED * SIMDGROUPS * (128 * SERVED)) + (1 - min(1, M / 5)) * TRELLIS_HIGH_PLANES * 4096)
     launch gemv_pair when ORDERED_ANY == 0 and M == 2 and M < MATRIX_FROM:
         params (SIMDGROUPS in [8, 16, 4, 2, 32] default greatest where SIMDGROUPS <= 8 and (SIMDGROUPS == 2 or GATHERED == 1 or P * G * (1 - GATHERED) * tiles(W, ceil_div(N, SIMDGROUPS * 32 / LANES)) >= 2 * device.units), ROWS in [1, 2, 4] default 1 for paired | segmented, ROWS in [2, 1, 4] default 2 for single)
         alike (gemv)
         threadgroups (P * tiles(W, ceil_div(N, SIMDGROUPS * ROWS * 32 / LANES)), 1, G)
         threads_per_threadgroup (SIMDGROUPS * 32, 1, 1)
-        shared_bytes (max(min(ceil_div(K / P, 32) * (min(M, 2) + 2 * min(M / 3, 1) + 4 * min(M / 5, 1)), 448 / (1 + STAGE)) * 64 * (1 + STAGE), TILED * SIMDGROUPS * (128 * SERVED)) + TRELLIS_HIGH_PLANES * 4096)
+        shared_bytes (max(min(ceil_div(K / P, 32) * (min(M, 2) + 2 * min(M / 3, 1) + 4 * min(M / 5, 1)), (448 - TRELLIS_HIGH_PLANES * 64) / (1 + STAGE)) * 64 * (1 + STAGE), TILED * SIMDGROUPS * (128 * SERVED)) + TRELLIS_HIGH_PLANES * 4096)
     launch pack when ORDERED_ANY == 0 and M > 64 and PACK == 1 and PLANES == 0:
         reads (RESIDUE)
         threadgroups (PACK_CLASSES * ceil_div(M, TOKENS) * (TOKENS / 4), 1, 1)

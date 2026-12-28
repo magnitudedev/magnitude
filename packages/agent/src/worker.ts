@@ -39,7 +39,14 @@ import {
   summaryBudgetTokens,
   tokensOfChars,
 } from "./policy"
-import { COMPACTION_INSTRUCTION, environmentMessage, type HostContext, skillsDiffNote, SYSTEM_PROMPT } from "./prompt"
+import {
+  buildSystemPrompt,
+  COMPACTION_INSTRUCTION,
+  EMPTY_AGENT_PROMPT_SETTINGS,
+  environmentMessage,
+  type HostContext,
+  skillsDiffNote,
+} from "./prompt"
 import { Session } from "./projections/session"
 import { Step, unendedCalls, type StepCall } from "./projections/step"
 import { runningTurn, toolCallLimitHit, Turn } from "./projections/turn"
@@ -76,7 +83,11 @@ type Restore = <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, 
 
 const now = Effect.map(Clock.currentTimeMillis, (millis) => DateTime.unsafeMake(millis))
 
-const liveHostContext = (workingDirectory: string) => {
+const resolvePromptSettings = Effect.flatMap(Effect.serviceOption(AgentSettings), (settings) =>
+  Option.isSome(settings) ? settings.value.prompt : Effect.succeed(EMPTY_AGENT_PROMPT_SETTINGS),
+)
+
+const liveHostContext = (workingDirectory: string, systemPrompt: string, includeTools: boolean) => {
   const shell = machineShell()
   const host: HostContext = {
     workingDirectory,
@@ -85,7 +96,7 @@ const liveHostContext = (workingDirectory: string) => {
     date: new Date().toISOString().slice(0, 10),
   }
   const toolsJson = renderToolDefinitions(shell)
-  const prefixTokens = tokensOfChars(SYSTEM_PROMPT.length + toolsJson.length + environmentMessage(host).length)
+  const prefixTokens = tokensOfChars(systemPrompt.length + (includeTools ? toolsJson.length : 0) + environmentMessage(host).length)
   return { shell, host, toolsJson, prefixTokens }
 }
 
@@ -475,6 +486,7 @@ const runCompaction = (args: {
   readonly config: StepConfig
   readonly host: HostContext
   readonly toolsJson: string
+  readonly systemPrompt: string
   readonly prefixTokens: number
   readonly forced: boolean
   readonly turnId: TurnId
@@ -517,6 +529,7 @@ const runCompaction = (args: {
       const request = yield* buildRequest({
         host: args.host,
         toolsJson: args.toolsJson,
+        systemPrompt: args.systemPrompt,
         model: args.config.model,
         capabilities: args.config.capabilities,
         params: { ...args.config.params, reasoningEffort: Option.none() },
@@ -739,7 +752,9 @@ export const TurnWorker = AgentEngine.Worker.define({
           if (Option.isNone(stillTurn) || stillTurn.value.turnId !== turnId || Option.isSome(stillTurn.value.step)) return
 
           const workingDirectory = Option.getOrElse((yield* SubscriptionRef.get(current.preferences)).cwd, () => homedir())
-          const { host, toolsJson, prefixTokens } = liveHostContext(workingDirectory)
+          const promptSettings = yield* resolvePromptSettings
+          const systemPrompt = buildSystemPrompt({ tools: config.capabilities.tools, ...promptSettings })
+          const { host, toolsJson, prefixTokens } = liveHostContext(workingDirectory, systemPrompt, config.capabilities.tools)
 
           // 3. Check soft or forced compaction before starting the step.
           const windowBefore = yield* read.get(Window)
@@ -753,6 +768,7 @@ export const TurnWorker = AgentEngine.Worker.define({
               config,
               host,
               toolsJson,
+              systemPrompt,
               prefixTokens,
               forced: windowBefore.forcedCompaction,
               turnId,
@@ -786,11 +802,11 @@ export const TurnWorker = AgentEngine.Worker.define({
           )
           if (started === "stop") return
           if (started === "retry") continue
-          return { config, stepId, host, toolsJson, prefixTokens }
+          return { config, stepId, host, toolsJson, systemPrompt, prefixTokens }
         }
       })
       if (!prepared) return
-      const { config, stepId, host, toolsJson, prefixTokens } = prepared
+      const { config, stepId, host, toolsJson, systemPrompt } = prepared
 
       const recordCalls = (calls: ReadonlyArray<AssembledCall>) =>
         Effect.forEach(
@@ -833,6 +849,7 @@ export const TurnWorker = AgentEngine.Worker.define({
         const built = yield* buildRequest({
           host,
           toolsJson,
+          systemPrompt,
           model: config.model,
           capabilities: config.capabilities,
           params: config.params,
@@ -988,7 +1005,9 @@ export const TurnWorker = AgentEngine.Worker.define({
       if (turnId === undefined) return
 
       const workingDirectory = Option.getOrElse((yield* SubscriptionRef.get(current.preferences)).cwd, () => homedir())
-      const { prefixTokens } = liveHostContext(workingDirectory)
+      const promptSettings = yield* resolvePromptSettings
+      const systemPrompt = buildSystemPrompt({ tools: true, ...promptSettings })
+      const { prefixTokens } = liveHostContext(workingDirectory, systemPrompt, true)
       const skills = yield* Effect.flatMap(AgentSkills, (s) => s.offered)
       const limit = Option.getOrUndefined(yield* Ref.get(current.stepLimit))
 

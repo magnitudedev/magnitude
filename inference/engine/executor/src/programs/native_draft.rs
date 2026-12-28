@@ -1542,6 +1542,7 @@ struct DraftModelTopology {
     /// The draft's element assignments.
     entries: CheckedDraftEntries,
     token_scope: WeightScope,
+    embedding_rht_mode: u64,
     /// The vocabulary projection as stored: the packed projection, or the
     /// planes of a scope another reader selected a class of
     /// (`ModelLoadPlan::finalize_readout`), read through their full pass.
@@ -1767,6 +1768,7 @@ impl<'d> DraftSplit<'d> {
             streams: streams_topology,
             entries: checked_entries,
             token_scope: token_table(draft).scope,
+            embedding_rht_mode: plan.embedding().rht_mode(),
             projection: readout::HeadPlans::of(
                 load,
                 match draft.output {
@@ -2885,8 +2887,14 @@ impl<'r, 'a, G: GraphDraft + 'a> BlockPass<'r, 'a, G> {
         step_inputs: &mut Option<StepInputs>,
     ) -> Result<(BlockPorts, WorkflowTensor), GraphError> {
         // The block's tokens are the host's (`BoundDraftGraphs::embedding`).
-        let mut table =
-            GatheredTable::of(graph, &self.numbers.weights, self.model.token_scope, WeightKind::Embedding, weights)?;
+        let mut table = GatheredTable::of(
+            graph,
+            &self.numbers.weights,
+            self.model.token_scope,
+            WeightKind::Embedding,
+            weights,
+            constants,
+        )?;
         // The empty directory: every table this graph gathers, it gathers by
         // the host's rows or the rows of a table held whole (`gathered_table`).
         let direct = table.by_rows(graph, constants)?;
@@ -2943,12 +2951,20 @@ impl<'r, 'a, G: GraphDraft + 'a> BlockPass<'r, 'a, G> {
     ) -> Result<(NativePort, WorkflowTensor, Vec<LayerPorts>), GraphError> {
         let (entries, numbers, planned) = (self.entries, self.numbers, &self.numbers.weights);
         let (hidden, rows, block_rows, epsilon) = (&numbers.hidden, self.rows, self.class.block_rows, self.epsilon);
+        let rht_tag = GraphConstant::empty_of(
+            graph,
+            Element::i32(),
+            &[0, self.model.embedding_rht_mode],
+            constants,
+        )?;
         let embedding_dims = [
             ("M", Dim::from(rows)),
             ("V", table.rows.clone()),
             ("D", hidden.clone()),
             ("R", direct.shape[0].clone()),
             ("F", direct.shape[1].clone()),
+            ("WS", table.scale_extent.clone()),
+            ("RHT", Dim::from(self.model.embedding_rht_mode)),
         ];
         let tokens = graph.input_for(entries.embedding, "tokens", &embedding_dims)?;
         let embedded = graph
@@ -2959,6 +2975,8 @@ impl<'r, 'a, G: GraphDraft + 'a> BlockPass<'r, 'a, G> {
                     table: (&table.table).into(),
                     tokens: tokens.tensor().into(),
                     directory: (&direct.tensor).into(),
+                    table_scale: (&table.scale).into(),
+                    rht: (&rht_tag).into(),
                     scale: self.embedding_scale,
                     normalize: 0.into(),
                     epsilon,
@@ -3757,6 +3775,7 @@ impl<'r, 'a, G: GraphDraft + 'a> BlockPass<'r, 'a, G> {
                         topology: self.reals.arguments((*topology).clone()),
                         widths: *widths,
                         table,
+                        embedding_rht_mode: self.model.embedding_rht_mode,
                         conditioning: self.conditioning,
                         entry_rows: self.entry_rows,
                         fusion_norm: self.fusion_norm,
@@ -3884,12 +3903,17 @@ impl<'r, 'a, G: GraphDraft + 'a> BlockPass<'r, 'a, G> {
         let markov_role = WeightRole { scope: WeightScope::Draft, kind: WeightKind::MarkovProjection };
         // Its bias adds one logit per readout vocabulary row.
         let markov_projection = leading_port(graph, planned, markov_role, vocabulary, rank, &mut projected.leading)?;
+        let empty_scale = GraphConstant::absent(graph, constants)?;
+        let empty_scale_tensor = empty_scale.tensor().clone();
+        let zero_rht = GraphConstant::empty_of(graph, Element::i32(), &[0, 0], constants)?;
         let memory_dims = [
             ("M", Dim::from(slots)),
             ("V", markov_table_rows),
             ("D", rank.clone()),
             ("R", direct.shape[0].clone()),
             ("F", direct.shape[1].clone()),
+            ("WS", Dim::from(0)),
+            ("RHT", Dim::from(0)),
         ];
         let anchors = graph.input_for(chain.embedding, "tokens", &memory_dims)?;
         // The projection's packing bound (a bound of all its rows bounds
@@ -3919,6 +3943,8 @@ impl<'r, 'a, G: GraphDraft + 'a> BlockPass<'r, 'a, G> {
                         table: (&markov_table).into(),
                         tokens: (&previous).into(),
                         directory: (&direct.tensor).into(),
+                        table_scale: (&empty_scale_tensor).into(),
+                        rht: (&zero_rht).into(),
                         scale: 1.0.into(),
                         normalize: 0.into(),
                         epsilon: self.epsilon,
@@ -4781,6 +4807,9 @@ fn selector_path<'a, G: GraphDraft + 'a>(
         selector_source.into(),
         (Dim::from(outputs), hidden.clone(), rank.clone()),
     )?;
+    let empty_scale = GraphConstant::absent(graph, constants)?;
+    let empty_scale_tensor = empty_scale.tensor().clone();
+    let zero_rht = GraphConstant::empty_of(graph, Element::i32(), &[0, 0], constants)?;
     let successors = graph
         .enqueue(
             entries.successor,
@@ -4790,11 +4819,15 @@ fn selector_path<'a, G: GraphDraft + 'a>(
                 ("D", rank.clone()),
                 ("R", path.direct.shape[0].clone()),
                 ("F", path.direct.shape[1].clone()),
+                ("WS", Dim::from(0)),
+                ("RHT", Dim::from(0)),
             ],
             embedding_rows::WorkflowArgs {
                 table: (&successor_codes).into(),
                 tokens: (&candidates).into(),
                 directory: (&path.direct.tensor).into(),
+                table_scale: (&empty_scale_tensor).into(),
+                rht: (&zero_rht).into(),
                 scale: 1.0.into(),
                 normalize: 0.into(),
                 epsilon: path.epsilon,
@@ -4832,6 +4865,7 @@ struct CorrectorPath<'t> {
     widths: &'t CorrectorNumbers<Dim>,
     /// The block's token table, which the candidates' embeddings gather.
     table: &'t mut GatheredTable,
+    embedding_rht_mode: u64,
     /// The entry rows' F32 conditioning `[entry_rows, hidden]`.
     conditioning: &'t WorkflowTensor,
     entry_rows: &'t Dim,
@@ -5091,7 +5125,18 @@ fn correct_candidates<'a, G: GraphDraft + 'a>(
     // The candidates' token rows (rows the device selects, a landed read of
     // a table with landing slots): their embeddings, projected into the
     // corrector width unless it is the draft's.
-    let (gathered, table_rows) = (path.table.table.clone(), path.table.rows.clone());
+    let (gathered, table_rows, table_scale, scale_extent) = (
+        path.table.table.clone(),
+        path.table.rows.clone(),
+        path.table.scale.clone(),
+        path.table.scale_extent.clone(),
+    );
+    let rht_tag = GraphConstant::empty_of(
+        graph,
+        Element::i32(),
+        &[0, path.embedding_rht_mode],
+        constants,
+    )?;
     let (embedded, landed) = path.table.read_selected(
         graph,
         planned,
@@ -5110,11 +5155,15 @@ fn correct_candidates<'a, G: GraphDraft + 'a>(
                     ("D", hidden.clone()),
                     ("R", directory.shape[0].clone()),
                     ("F", directory.shape[1].clone()),
+                    ("WS", scale_extent.clone()),
+                    ("RHT", Dim::from(path.embedding_rht_mode)),
                 ],
                 embedding_rows::WorkflowArgs {
                     table: (&gathered).into(),
                     tokens: (&candidates).into(),
                     directory: (&directory.tensor).into(),
+                    table_scale: (&table_scale).into(),
+                    rht: (&rht_tag).into(),
                     scale: path.embedding_scale,
                     normalize: 0.into(),
                     epsilon,
@@ -5570,6 +5619,7 @@ impl PreparedDraftGraphs {
                     geometry.draft.clone(),
                     geometry.definition.decoder.active_vocabulary(),
                     hidden,
+                    plan.embedding().rht_mode(),
                     geometry.layers.clone(),
                     budget,
                 )),
@@ -8092,7 +8142,7 @@ mod composition_tests {
         let block_nbytes = |shape: &[u64], enc: Encoding| -> u64 {
             let elems: u64 = shape.iter().product();
             match enc {
-                Encoding::Elastic6 => (elems / 256) * 197,
+                Encoding::Elastic6 => (elems / 256) * u64::from(enc.block_bytes()),
                 Encoding::Elastic4 => (elems / 256) * 134,
                 Encoding::Q8_0 => (elems / 32) * 34,
                 Encoding::Iq4Nl => (elems / 32) * 18,

@@ -1378,7 +1378,9 @@ fn vulkan_sited_devicecoherent_and_polaris_radv_iq3xxs_formation() {
 /// - zero `OpFunctionCall` instructions,
 /// - zero `OpCapability Float16`,
 /// - zero `WorkgroupMemoryExplicitLayoutKHR` on single-view/shared-free kernels,
-/// - at most one return per function when `maximal_reconvergence` is enabled.
+/// - at most one return per function when `maximal_reconvergence` is enabled,
+/// - zero vector-typed or non-`OpConstant`-mask `OpGroupNonUniformShuffleXor`
+///   instructions across every formed `dense_expand_gemv*` module.
 #[test]
 fn vulkan_adreno_x2_90_dense_expand_and_gated_delta_step_form() {
     use seismic::coverage::{form_requests_on, Configuration, Formation, Forming, Target, Verdict};
@@ -1436,6 +1438,7 @@ fn vulkan_adreno_x2_90_dense_expand_and_gated_delta_step_form() {
             const OP_TYPE_INT: u32 = 21;
             const OP_TYPE_VECTOR: u32 = 23;
             const OP_TYPE_FUNCTION: u32 = 33;
+            const OP_CONSTANT: u32 = 43;
             const OP_FUNCTION: u32 = 54;
             const OP_FUNCTION_END: u32 = 56;
             const OP_FUNCTION_CALL: u32 = 57;
@@ -1445,6 +1448,7 @@ fn vulkan_adreno_x2_90_dense_expand_and_gated_delta_step_form() {
             const OP_CONVERT_U_TO_F: u32 = 112;
             const OP_RETURN: u32 = 253;
             const OP_RETURN_VALUE: u32 = 254;
+            const OP_GROUP_NON_UNIFORM_SHUFFLE_XOR: u32 = 346;
             const DEC_ALIASED: u32 = 20;
             const STORAGE_WORKGROUP: u32 = 4;
             const CAP_FLOAT16: u32 = 9;
@@ -1493,6 +1497,11 @@ fn vulkan_adreno_x2_90_dense_expand_and_gated_delta_step_form() {
                 let mut aliased_ids = std::collections::HashSet::new();
                 let mut int8_types = std::collections::HashSet::new();
                 let mut int8_values = std::collections::HashSet::new();
+                let mut vector_types = std::collections::HashSet::new();
+                let mut constant_ids = std::collections::HashSet::new();
+                let mut shuffle_xor_total = 0usize;
+                let mut shuffle_xor_vec = 0usize;
+                let mut shuffle_xor_non_const_mask = 0usize;
                 let mut has_wmel = false;
                 while at < module.len() {
                     let words = (module[at] >> 16) as usize;
@@ -1512,8 +1521,14 @@ fn vulkan_adreno_x2_90_dense_expand_and_gated_delta_step_form() {
                         OP_TYPE_INT if words >= 4 && module[at + 2] == 8 => {
                             int8_types.insert(module[at + 1]);
                         }
-                        OP_TYPE_VECTOR if words >= 4 && int8_types.contains(&module[at + 2]) => {
-                            int8_types.insert(module[at + 1]);
+                        OP_TYPE_VECTOR if words >= 4 => {
+                            vector_types.insert(module[at + 1]);
+                            if int8_types.contains(&module[at + 2]) {
+                                int8_types.insert(module[at + 1]);
+                            }
+                        }
+                        OP_CONSTANT if words >= 3 => {
+                            constant_ids.insert(module[at + 2]);
                         }
                         OP_TYPE_FUNCTION => function_types += 1,
                         OP_FUNCTION => {
@@ -1528,6 +1543,15 @@ fn vulkan_adreno_x2_90_dense_expand_and_gated_delta_step_form() {
                         }
                         OP_VARIABLE if words >= 4 && module[at + 3] == STORAGE_WORKGROUP => {
                             workgroup_var_ids.push(module[at + 2]);
+                        }
+                        OP_GROUP_NON_UNIFORM_SHUFFLE_XOR if words >= 6 => {
+                            shuffle_xor_total += 1;
+                            if vector_types.contains(&module[at + 1]) {
+                                shuffle_xor_vec += 1;
+                            }
+                            if !constant_ids.contains(&module[at + 5]) {
+                                shuffle_xor_non_const_mask += 1;
+                            }
                         }
                         OP_CONVERT_S_TO_F | OP_CONVERT_U_TO_F
                             if words >= 4 && int8_values.contains(&module[at + 3]) =>
@@ -1547,7 +1571,7 @@ fn vulkan_adreno_x2_90_dense_expand_and_gated_delta_step_form() {
                 }
                 let workgroup_vars = workgroup_var_ids.len();
                 eprintln!(
-                    "[{label}] {}: words={} insts={} fns={} fn_types={} calls={} wg_vars={} wmel={} max_returns={}",
+                    "[{label}] {}: words={} insts={} fns={} fn_types={} calls={} wg_vars={} wmel={} max_returns={} shuf_xor={}(vec={},dyn={})",
                     entry.symbol,
                     module.len(),
                     inst_count,
@@ -1556,7 +1580,10 @@ fn vulkan_adreno_x2_90_dense_expand_and_gated_delta_step_form() {
                     function_calls,
                     workgroup_vars,
                     has_wmel,
-                    max_returns
+                    max_returns,
+                    shuffle_xor_total,
+                    shuffle_xor_vec,
+                    shuffle_xor_non_const_mask
                 );
                 if function_calls != 0 {
                     return Verdict::Failed(format!(
@@ -1592,6 +1619,26 @@ fn vulkan_adreno_x2_90_dense_expand_and_gated_delta_step_form() {
                         "[{label}] {} has {max_returns} returns in a function (expected <= 1 under merge_maximal_reconvergence_returns)",
                         entry.symbol
                     ));
+                }
+                if entry.symbol.starts_with("dense_expand_gemv") {
+                    if shuffle_xor_total == 0 {
+                        return Verdict::Failed(format!(
+                            "[{label}] {} expected scalar OpGroupNonUniformShuffleXor instructions, found 0",
+                            entry.symbol
+                        ));
+                    }
+                    if shuffle_xor_vec != 0 {
+                        return Verdict::Failed(format!(
+                            "[{label}] {} emitted {shuffle_xor_vec} vector OpGroupNonUniformShuffleXor instruction(s) (expected 0; #688)",
+                            entry.symbol
+                        ));
+                    }
+                    if shuffle_xor_non_const_mask != 0 {
+                        return Verdict::Failed(format!(
+                            "[{label}] {} emitted {shuffle_xor_non_const_mask} OpGroupNonUniformShuffleXor instruction(s) with non-OpConstant mask (expected 0; #688)",
+                            entry.symbol
+                        ));
+                    }
                 }
             }
             Verdict::Formed
@@ -1727,8 +1774,8 @@ fn vulkan_adreno_x2_90_dense_expand_and_gated_delta_step_form() {
         check_max_threads("shape_rows", &[], &[("V", 262_144), ("Hn", 64)]);
         check_max_threads("rows_topk", &[], &[]);
         check_max_threads("routed_scratch_request", &[], &[("K", 8), ("E", 256)]);
-        check_max_threads("embedding_rows", &[("EW", q6k), ("A", bf16)], &[("D", 3840)]);
-        check_max_threads("embedding_rows", &[("EW", q8), ("A", bf16)], &[("D", 3840)]);
+        check_max_threads("embedding_rows", &[("EW", q6k), ("A", bf16)], &[("D", 3840), ("RHT", 0)]);
+        check_max_threads("embedding_rows", &[("EW", q8), ("A", bf16)], &[("D", 3840), ("RHT", 0)]);
         check_max_threads(
             "readout_head_rows",
             &[("A", bf16), ("NW", bf16), ("OW", q6k)],
@@ -1757,8 +1804,8 @@ fn vulkan_adreno_x2_90_dense_expand_and_gated_delta_step_form() {
             &[("NW", bf16), ("GW", q8), ("UW", q6k), ("A", bf16)],
             &[("F", 15360), ("GS", 0), ("H", 3840), ("LB", 0), ("NM", 3840), ("PT", 1), ("US", 0)],
         ),
-        request("embedding_rows", &[("EW", q6k), ("A", bf16)], &[("D", 3840)]),
-        request("embedding_rows", &[("EW", q8), ("A", bf16)], &[("D", 3840)]),
+        request("embedding_rows", &[("EW", q6k), ("A", bf16)], &[("D", 3840), ("RHT", 0)]),
+        request("embedding_rows", &[("EW", q8), ("A", bf16)], &[("D", 3840), ("RHT", 0)]),
         request(
             "readout_head_rows",
             &[("A", bf16), ("NW", bf16), ("OW", q6k)],
@@ -2209,7 +2256,7 @@ fn vulkan_amd_llpc_moe_draft_and_norm_kernels_form_without_hazards() {
             &[("NW", f32_el), ("GW", f32_el)],
             &[],
         ),
-        request("embedding_rows", &[("EW", w), ("A", bf16)], &[("D", 2048)]),
+        request("embedding_rows", &[("EW", w), ("A", bf16)], &[("D", 2048), ("RHT", 0)]),
         request(
             "routed_expert_norm",
             &[("A", bf16), ("NW", f32_el)],
@@ -5050,12 +5097,16 @@ fn vulkan_elastic_and_rht256_wave64_llpc_hazards() {
     let eq2 = Element::named("el4p2@rows16").unwrap();
     let eq3 = Element::named("el4p3@rows16").unwrap();
     let eq4 = Element::named("el4p4@rows16").unwrap();
+    let eq5 = Element::named("el5@rows16").unwrap();
     let eq6 = Element::named("el6@rows16").unwrap();
+    let eq7 = Element::named("el7@rows16").unwrap();
     let eq8 = Element::named("el8@rows16").unwrap();
+    let eq6_legacy = Element::named("el6_legacy@rows16").unwrap();
+    let eq8_legacy = Element::named("el8_legacy@rows16").unwrap();
 
     // Odd 256-block width K/H/D/F/S = 768 exercises Wave64 half divergence in all staging macros.
     let mut requests = Vec::new();
-    for eq in [eq1, eq2, eq3, eq4, eq6, eq8] {
+    for eq in [eq1, eq2, eq3, eq4, eq5, eq6, eq7, eq8, eq6_legacy, eq8_legacy] {
         requests.push(request(
             "project_rows",
             &[("A", bf16), ("W", eq), ("Y", bf16)],
@@ -5065,6 +5116,11 @@ fn vulkan_elastic_and_rht256_wave64_llpc_hazards() {
             "dense_output",
             &[("A", bf16), ("DW", eq)],
             &[("H", 768), ("SN", 1), ("IN", 0), ("F", 768), ("DS", 0)],
+        ));
+        requests.push(request(
+            "embedding_rows",
+            &[("EW", eq), ("A", bf16)],
+            &[("D", 768), ("RHT", 1)],
         ));
     }
     // Fused static RHT256 (`RHT=1`, `RHT_MASK=5` dual staging, `SRHT=1`, `SRHTD=1`) at odd width 768:
@@ -5828,7 +5884,7 @@ fn vulkan_adreno_x2_90_gemma4_12b_formation_clean() {
         }
     };
 
-    check_threads("embedding_rows", &[("EW", q6k), ("A", bf16)], &[("D", 3840)]);
+    check_threads("embedding_rows", &[("EW", q6k), ("A", bf16)], &[("D", 3840), ("RHT", 0)]);
     check_threads("post_norm_residual", &[("NW", bf16)], &[]);
     check_threads(
         "attention_project",
@@ -5875,7 +5931,7 @@ fn vulkan_adreno_x2_90_gemma4_12b_formation_clean() {
         request("repack_weight", &[("E", gguf_iq4_xs), ("U", iq4xs)], &[]),
         request("import_dense", &[("E", bf16), ("U", bf16)], &[]),
         // 2. Embedding & post-norm residual & readout features
-        request("embedding_rows", &[("EW", q6k), ("A", bf16)], &[("D", 3840)]),
+        request("embedding_rows", &[("EW", q6k), ("A", bf16)], &[("D", 3840), ("RHT", 0)]),
         request("post_norm_residual", &[("NW", bf16)], &[]),
         request("readout_features_rows", &[("A", bf16), ("NW", bf16)], &[("D", 3840), ("PT", 1), ("NM", 3840)]),
         // 3. Attention project (window + full V=0)
@@ -5946,7 +6002,7 @@ fn vulkan_adreno_x2_90_gemma4_12b_formation_clean() {
         request("sample_rows", &[], &[("V", 262_144)]),
     ];
     let nofp16_requests = vec![
-        request("embedding_rows", &[("EW", q6k), ("A", bf16)], &[("D", 3840)]),
+        request("embedding_rows", &[("EW", q6k), ("A", bf16)], &[("D", 3840), ("RHT", 0)]),
         request("readout_features_rows", &[("A", bf16), ("NW", bf16)], &[("D", 3840), ("PT", 1), ("NM", 3840)]),
         request(
             "attention_prefill_k8v4",

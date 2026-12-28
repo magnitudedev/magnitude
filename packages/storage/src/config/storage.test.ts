@@ -1,9 +1,9 @@
 import { BunFileSystem, BunPath } from "@effect/platform-bun"
 import { Effect, Either, Layer, Option, Schema } from "effect"
-import { MagnitudeConfigSchema } from "../types/config"
+import { MAX_CHAT_PROMPT_LENGTH, MagnitudeConfigSchema, normalizeChatPrompt } from "../types/config"
 import { afterEach, beforeEach, describe, expect, it } from "vitest"
-import { mkdtemp, rm } from "node:fs/promises"
-import { join } from "node:path"
+import { mkdtemp, readdir, readlink, rm, symlink } from "node:fs/promises"
+import { dirname, join } from "node:path"
 import { tmpdir } from "node:os"
 import { makeGlobalStoragePaths } from "../paths"
 import { GlobalStorage } from "../services"
@@ -44,6 +44,22 @@ describe("authored configuration boundary", () => {
 
     expect(loaded.contextLimits).toEqual({ softCapRatio: 0.8, softCapMaxTokens: null })
     expect(loaded.appearance).toEqual(Option.some("dark"))
+  })
+
+  it("saves through a linked config file and keeps the link", async () => {
+    const paths = makeGlobalStoragePaths(root)
+    const dotfile = join(root, "dotfiles", "magnitude.json")
+    await Bun.write(dotfile, JSON.stringify({ appearance: "dark" }))
+    await symlink(dotfile, paths.configFile)
+
+    await Effect.runPromise(Effect.gen(function* () {
+      const config = yield* makeConfigStorage()
+      yield* config.setContextLimitPolicy({ softCapRatio: 0.8, softCapMaxTokens: null })
+    }).pipe(Effect.provide(dependencies())))
+
+    expect(await readlink(paths.configFile)).toBe(dotfile)
+    expect(await Bun.file(dotfile).json()).toMatchObject({ appearance: "dark", contextLimits: { softCapRatio: 0.8 } })
+    expect(await readdir(dirname(dotfile))).toEqual(["magnitude.json"])
   })
 
   it("preserves unrelated unknown authored fields during a current-field update", async () => {
@@ -133,5 +149,53 @@ describe("authored configuration boundary", () => {
       await Bun.write(paths.configFile, JSON.stringify({ maxToolCallsPerTurn: invalid }))
       expect((await load()).maxToolCallsPerTurn).toEqual(Option.none())
     }
+  })
+
+  it("decodes chatInstructions and chatSystemPrompt, normalizes whitespace, and recovers from invalid values", async () => {
+    const paths = makeGlobalStoragePaths(root)
+    const load = () => Effect.runPromise(Effect.gen(function* () {
+      const config = yield* makeConfigStorage()
+      return yield* config.load()
+    }).pipe(Effect.provide(dependencies())))
+
+    expect(normalizeChatPrompt(undefined)).toEqual(Option.none())
+    expect(normalizeChatPrompt(null)).toEqual(Option.none())
+    expect(normalizeChatPrompt("")).toEqual(Option.none())
+    expect(normalizeChatPrompt("   \n\t  ")).toEqual(Option.none())
+    expect(normalizeChatPrompt("  Be concise. \n")).toEqual(Option.some("Be concise."))
+
+    await Bun.write(paths.configFile, JSON.stringify({
+      chatInstructions: "Always respond in haiku.",
+      chatSystemPrompt: "You are a custom assistant.",
+    }))
+    const loaded = await load()
+    expect(loaded.chatInstructions).toEqual(Option.some("Always respond in haiku."))
+    expect(loaded.chatSystemPrompt).toEqual(Option.some("You are a custom assistant."))
+
+    const atLimit = "x".repeat(MAX_CHAT_PROMPT_LENGTH)
+    await Bun.write(paths.configFile, JSON.stringify({ chatInstructions: atLimit, chatSystemPrompt: atLimit }))
+    const loadedAtLimit = await load()
+    expect(loadedAtLimit.chatInstructions).toEqual(Option.some(atLimit))
+    expect(loadedAtLimit.chatSystemPrompt).toEqual(Option.some(atLimit))
+
+    for (const invalid of [123, null, {}, ["a"], "x".repeat(MAX_CHAT_PROMPT_LENGTH + 1)]) {
+      await Bun.write(paths.configFile, JSON.stringify({ chatInstructions: invalid, chatSystemPrompt: invalid }))
+      const recovered = await load()
+      expect(recovered.chatInstructions).toEqual(Option.none())
+      expect(recovered.chatSystemPrompt).toEqual(Option.none())
+    }
+
+    // Clearing omits the key completely from config.json while keeping sibling keys intact.
+    await Bun.write(paths.configFile, JSON.stringify({
+      chatInstructions: "Keep me briefly",
+      chatSystemPrompt: "Custom base",
+    }))
+    await Effect.runPromise(Effect.gen(function* () {
+      const config = yield* makeConfigStorage()
+      yield* config.update((current) => ({ ...current, chatInstructions: Option.none() }))
+    }).pipe(Effect.provide(dependencies())))
+    const persisted = await Bun.file(paths.configFile).json()
+    expect("chatInstructions" in persisted).toBe(false)
+    expect(persisted.chatSystemPrompt).toBe("Custom base")
   })
 })

@@ -4307,7 +4307,7 @@ mod tests {
                 for &ext in shape.iter().rev() {
                     header.extend_from_slice(&ext.to_le_bytes());
                 }
-                header.extend_from_slice(&(Encoding::F32 as u32).to_le_bytes());
+                header.extend_from_slice(&Encoding::F32.ggml_id().to_le_bytes());
                 header.extend_from_slice(&(offset as u64).to_le_bytes());
                 offset += (shape.iter().product::<u64>() as usize) * 4;
             }

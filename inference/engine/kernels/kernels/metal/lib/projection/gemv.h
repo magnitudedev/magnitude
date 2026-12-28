@@ -407,12 +407,14 @@ inline void gemv_body(thread const In &in, thread const Out &out, thread const W
     if (gemv_emit<COLUMNS>::template ahead<PAIRED, R, MAXM, LANES>() && active && sub < R * MAXM
         && sub % MAXM < m_rows && first_row + sub / MAXM < rows)
         loaded = early<Out>::load(out, sub % MAXM, first_row + sub / MAXM);
-    static_assert(LANES * MAXM <= STAGE_ROWS / (F32 ? 2u : 1u),
-        "a chunk holds a packet per lane of every staged row");
-    constexpr uint CHUNK_ALIGN = (rht_mode_of<In>::value != 0u && LANES < 8u) ? 8u : LANES;
-    uint chunk = min(packets, (STAGE_ROWS / (F32 ? 2u : 1u) / MAXM) / CHUNK_ALIGN * CHUNK_ALIGN);
     constexpr bool USE_TGEM_LUT = TGEM_LUT_SHARED && (MAXM <= 4u || STAGE_ROWS <= 256u)
         && ((packets::trellis_planes<W>::value >= 2u) || (PAIRED && packets::trellis_planes<U>::value >= 2u));
+    constexpr uint EFFECTIVE_STAGE_ROWS =
+        (USE_TGEM_LUT && STAGE_ROWS > gemv_stage_packet_rows - 64u) ? (gemv_stage_packet_rows - 64u) : STAGE_ROWS;
+    static_assert(LANES * MAXM <= EFFECTIVE_STAGE_ROWS / (F32 ? 2u : 1u),
+        "a chunk holds a packet per lane of every staged row");
+    constexpr uint CHUNK_ALIGN = (rht_mode_of<In>::value != 0u && LANES < 8u) ? 8u : LANES;
+    uint chunk = min(packets, (EFFECTIVE_STAGE_ROWS / (F32 ? 2u : 1u) / MAXM) / CHUNK_ALIGN * CHUNK_ALIGN);
     threadgroup uint *tgem_lut = reinterpret_cast<threadgroup uint *>(shared);
     threadgroup uint4 *words = reinterpret_cast<threadgroup uint4 *>(shared + (USE_TGEM_LUT ? 4096u : 0u));
     if constexpr (USE_TGEM_LUT) {
@@ -908,7 +910,10 @@ inline void gemv_tile_row(thread const In &in, thread const Out &out, thread con
     uint simdgroups, uint sg, uint lane) {
     static_assert(LANES == 32 || LANES == 16 || LANES == 8, "a GEMV row has 8, 16 or 32 packet ranges");
     static_assert(LANES % R == 0, "a thread owns a whole share of its row's ranges");
-    constexpr uint EFFECTIVE_STAGE_ROWS = STAGE_ROWS;
+    constexpr bool USE_TGEM_LUT = TGEM_LUT_SHARED && (MAXM <= 4u || STAGE_ROWS <= 256u)
+        && ((packets::trellis_planes<W>::value >= 2u) || (PAIRED && packets::trellis_planes<U>::value >= 2u));
+    constexpr uint EFFECTIVE_STAGE_ROWS =
+        (USE_TGEM_LUT && STAGE_ROWS > gemv_stage_packet_rows - 64u) ? (gemv_stage_packet_rows - 64u) : STAGE_ROWS;
     static_assert(EFFECTIVE_STAGE_ROWS / MAXM >= LANES, "a chunk stages a packet of every range");
     typedef typename In::activation A;
     constexpr uint sharers = LANES / R;
@@ -921,8 +926,6 @@ inline void gemv_tile_row(thread const In &in, thread const Out &out, thread con
     uint packets = (k + 31u) / 32u;
     gemv_split split{LANES, packets / LANES, packets % LANES};
     constexpr uint window = (EFFECTIVE_STAGE_ROWS / MAXM) / LANES;
-    constexpr bool USE_TGEM_LUT = TGEM_LUT_SHARED && (MAXM <= 4u || STAGE_ROWS <= 256u)
-        && ((packets::trellis_planes<W>::value >= 2u) || (PAIRED && packets::trellis_planes<U>::value >= 2u));
     threadgroup uint *tgem_lut = reinterpret_cast<threadgroup uint *>(shared);
     threadgroup uint4 *words = reinterpret_cast<threadgroup uint4 *>(shared + (USE_TGEM_LUT ? 4096u : 0u));
     if constexpr (USE_TGEM_LUT) {

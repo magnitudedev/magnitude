@@ -52,6 +52,7 @@ export { UpdatePreferences, UpdatePreferencesFailed, makeUpdatePreferences } fro
 export { previousInstallationUpgrade } from "./previous-installation-live"
 
 export { AppearancePreferences, AppearancePreferencesFailed, makeAppearancePreferences } from "./appearance-preferences"
+export { UiZoomPreferences, UiZoomPreferencesFailed, makeUiZoomPreferences } from "./ui-zoom-preferences"
 
 export { recoverWindowsUpdateDirectory, WindowsUpdateDirectoryFailed } from "./windows-update-directory"
 export {

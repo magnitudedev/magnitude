@@ -312,6 +312,21 @@ impl ModelInstances {
         let _ = self.drafter_settler.set(settler);
     }
 
+    /// Configured per-model default sampling parameters for `model_id`, read live from the
+    /// active `LocalModelsConfiguration`.
+    pub fn sampling_defaults(&self, model_id: &ModelId) -> magnitude_serving::SamplingDefaults {
+        let configured = self.environment.models.sampling_defaults(model_id);
+        magnitude_serving::SamplingDefaults {
+            temperature: configured.temperature,
+            top_p: configured.top_p,
+            top_k: configured.top_k,
+            min_p: configured.min_p,
+            repetition_penalty: configured.repetition_penalty,
+            presence_penalty: configured.presence_penalty,
+            frequency_penalty: configured.frequency_penalty,
+        }
+    }
+
     /// The residency target serving `model_id`: its configuration at the context its assessment
     /// serves it at, so a change of that context is a different instance. A load the assessment
     /// says cannot fit or the engine cannot run is refused before the residency replaces anything.
@@ -2007,11 +2022,12 @@ impl EngineResidency {
         Box::pin(async move {
             let environment = &self.environment;
             environment.configurations.release_idle();
-            if let Some(assessor) = &environment.assessor {
-                assessor.release_caches();
+            let _background_pause = if let Some(assessor) = &environment.assessor {
+                Some(assessor.quiesce_and_release_caches_for_load().await)
             } else {
                 crate::allocator::release_now();
-            }
+                None
+            };
             seismic::reset_host_sample_history();
             let model_id = target.model_id;
             let configuration = target.configuration;

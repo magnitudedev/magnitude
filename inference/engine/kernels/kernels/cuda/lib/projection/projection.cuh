@@ -985,7 +985,7 @@ __device__ __forceinline__ void gemv_accumulate(float (&acc)[NB][4], const typen
             w.template decode<Op, Src>(raw, group * STEPS + j, a);
             u32 a_lo[4];
             if constexpr (W::HAS_RESIDUAL)
-                w.template decode_residual<Op>(raw, group * STEPS + j, a_lo);
+                w.template decode_residual<Op, Src>(raw, group * STEPS + j, a_lo);
 #pragma unroll
             for (int nb = 0; nb < NB; ++nb) {
                 if (nb > 0 && 8u * (u32)nb >= M)
@@ -1048,7 +1048,7 @@ __device__ __forceinline__ void gemv_accumulate_s8(float (&acc)[NB][4], const R 
     w.template s8_half<Src>(raw, h, a);
     u32 a_lo[4];
     if constexpr (W::HAS_RESIDUAL)
-        w.s8_residual_half(raw, h, a_lo);
+        w.template s8_residual_half<Src>(raw, h, a_lo);
     auto fold = [&](float(&value)[4], const int (&p)[4], const int (&sum)[4], int group, const float2 (&xs)[2]) {
 #pragma unroll
         for (int e = 0; e < 4; ++e) {
@@ -5684,7 +5684,7 @@ __device__ __forceinline__ void gemm_tile_s8_half(float acc[Shape::MI][2][4], co
         w.template s8_half<packets::points_of<>, ENTRIES>(raw, h, r);
         u32 r_lo[4];
         if constexpr (W::HAS_RESIDUAL)
-            w.s8_residual_half(raw, h, r_lo);
+            w.template s8_residual_half<packets::points_of<>>(raw, h, r_lo);
         if constexpr (LOCAL) {
             // Each register times its row's local code of the group it holds.
             const u32 row = j_tile * 16 + lane / 4;
@@ -5865,8 +5865,8 @@ __device__ __forceinline__ void gemm_tile_s8_k64(float acc_a[Shape::MI][2][4], f
     wa.template s8_half<packets::points_of<>, ENTRIES>(raw_a, 1, ra1);
     u32 ra0_lo[4], ra1_lo[4];
     if constexpr (WA::HAS_RESIDUAL) {
-        wa.s8_residual_half(raw_a, 0, ra0_lo);
-        wa.s8_residual_half(raw_a, 1, ra1_lo);
+        wa.template s8_residual_half<packets::points_of<>>(raw_a, 0, ra0_lo);
+        wa.template s8_residual_half<packets::points_of<>>(raw_a, 1, ra1_lo);
     }
     if constexpr (staged_multiplier<WA, true>()) {
         const u32 row = j_tile * 16 + g;
@@ -5896,8 +5896,8 @@ __device__ __forceinline__ void gemm_tile_s8_k64(float acc_a[Shape::MI][2][4], f
         wb.template s8_half<packets::points_of<>, ENTRIES>(raw_b, 0, rb0);
         wb.template s8_half<packets::points_of<>, ENTRIES>(raw_b, 1, rb1);
         if constexpr (WB::HAS_RESIDUAL) {
-            wb.s8_residual_half(raw_b, 0, rb0_lo);
-            wb.s8_residual_half(raw_b, 1, rb1_lo);
+            wb.template s8_residual_half<packets::points_of<>>(raw_b, 0, rb0_lo);
+            wb.template s8_residual_half<packets::points_of<>>(raw_b, 1, rb1_lo);
         }
         if constexpr (staged_multiplier<WB, true>()) {
             const u32 row = j_tile * 16 + g;

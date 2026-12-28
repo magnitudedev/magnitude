@@ -15,13 +15,12 @@ use magnitude_chat::output::{
     Completion, OutputEvent, OutputJournal, Progress, Termination, TimingSnapshot,
 };
 use magnitude_chat::request::{
-    AssistantTurn, Conversation, Entry, GenerationControls, OutputFormat, PromptCache,
-    SamplingControls, ToolCall, ToolDefinition, ToolExchange, ToolResultPart, Tools, UserPart,
+    AssistantTurn, Conversation, Entry, OutputFormat, PromptCache, ToolCall, ToolDefinition,
+    ToolExchange, ToolResultPart, Tools, UserPart,
 };
 use magnitude_chat::schema::JsonSchema;
 use magnitude_chat::{
-    ChatInput, EndOfGeneration, GenerationRequest, ReasoningIntent, TokenId, ToolChoice,
-    reasoning::normalize_effort,
+    ChatInput, EndOfGeneration, ReasoningIntent, TokenId, ToolChoice, reasoning::normalize_effort,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value as JsonValue};
@@ -32,7 +31,9 @@ use utoipa::openapi::schema::{AnyOfBuilder, ObjectBuilder, SchemaType, Type};
 use utoipa::{PartialSchema, ToSchema};
 
 use crate::error::{ApiError, ApiErrorBody, ErrorResponse, ServingError};
-use crate::sampling::{SamplingRequest, sampling};
+use crate::sampling::{
+    PreparedGenerationRequest, SamplingRequest, ValidatedSamplingRequest, validate_sampling,
+};
 use crate::source::{
     GenerationEvent, GenerationStream, LoadProgress, ModelLoadDetails, ModelLoadProgress,
     ModelLoadStage, ModelLookup, normalize_model,
@@ -1011,7 +1012,7 @@ pub(crate) struct ValidatedChatRequest {
     template_args: BTreeMap<String, JsonValue>,
     stop: Vec<String>,
     max_tokens: Option<NonZeroU32>,
-    sampling: SamplingControls,
+    sampling: ValidatedSamplingRequest,
     suppressed_tokens: BTreeSet<TokenId>,
     prompt_cache: PromptCache,
     ignore_eos: bool,
@@ -1020,7 +1021,7 @@ pub(crate) struct ValidatedChatRequest {
 
 pub(crate) struct AdaptedChatRequest {
     pub(crate) model: Option<String>,
-    pub(crate) request: GenerationRequest,
+    pub(crate) request: PreparedGenerationRequest,
     pub(crate) delivery: ChatDelivery,
 }
 
@@ -1068,7 +1069,7 @@ pub(crate) fn validate_request(
                 .ok_or_else(|| ApiError::invalid("max tokens must be greater than zero"))
         })
         .transpose()?;
-    let sampling = sampling(SamplingRequest {
+    let sampling = validate_sampling(SamplingRequest {
         temperature: request.temperature,
         top_p: request.top_p,
         top_k: request.top_k,
@@ -1153,7 +1154,7 @@ fn suppressed_tokens(logit_bias: BTreeMap<String, f32>) -> Result<BTreeSet<Token
 
 pub(crate) fn finalize_request(
     mut validated: ValidatedChatRequest,
-) -> Result<GenerationRequest, ApiError> {
+) -> Result<PreparedGenerationRequest, ApiError> {
     let (reasoning, budget) = reasoning_intent(
         validated.reasoning_effort,
         validated.reasoning,
@@ -1170,7 +1171,7 @@ pub(crate) fn finalize_request(
     let template_arguments = std::mem::take(&mut validated.template_args)
         .into_iter()
         .collect::<Map<_, _>>();
-    Ok(GenerationRequest {
+    Ok(PreparedGenerationRequest {
         input: ChatInput {
             conversation: validated.conversation,
             tools,
@@ -1178,19 +1179,17 @@ pub(crate) fn finalize_request(
             output: validated.response_format,
             template_arguments,
         },
-        controls: GenerationControls {
-            max_output_tokens: validated.max_tokens,
-            sampling: validated.sampling,
-            stops: validated.stop,
-            end_of_generation: if validated.ignore_eos {
-                EndOfGeneration::Suppress
-            } else {
-                EndOfGeneration::Stop
-            },
-            reasoning_budget: budget,
-            suppressed_tokens: validated.suppressed_tokens,
-            prompt_cache: validated.prompt_cache,
+        max_output_tokens: validated.max_tokens,
+        sampling: validated.sampling,
+        stops: validated.stop,
+        end_of_generation: if validated.ignore_eos {
+            EndOfGeneration::Suppress
+        } else {
+            EndOfGeneration::Stop
         },
+        reasoning_budget: budget,
+        suppressed_tokens: validated.suppressed_tokens,
+        prompt_cache: validated.prompt_cache,
     })
 }
 
@@ -1838,7 +1837,9 @@ pub async fn chat_completions(
                             created,
                             model: bound.model,
                         };
-                        let stream = bound.invocation.generate(adapted.request);
+                        let stream = bound
+                            .invocation
+                            .generate(adapted.request.into_generation_request(bound.sampling_defaults));
                         stream_chat(stream, Vec::new(), frame, sender, plan, task_shutdown).await;
                     }
                     Err(error) => emit_error(&sender, ApiError::from(error).body).await,
@@ -1857,7 +1858,9 @@ pub async fn chat_completions(
             .await?
             .map_err(|error| ApiError::from(error).with_param("model"))?;
             span.record("model.id", bound.model.as_str());
-            let mut stream = bound.invocation.generate(adapted.request);
+            let mut stream = bound
+                .invocation
+                .generate(adapted.request.into_generation_request(bound.sampling_defaults));
             match delivery {
                 ChatDelivery::Complete => {
                     let (output, completion) = or_shutdown(state.shutdown(), collect(stream))
@@ -2099,6 +2102,7 @@ mod tests {
     use axum::http::StatusCode;
     use futures_util::future::BoxFuture;
     use http_body_util::BodyExt;
+    use magnitude_chat::GenerationRequest;
     use magnitude_chat::output::{GenerationTimings, TokenUsage};
 
     use crate::source::{BoundInvocation, HostChat, ModelInvocation, ModelLookup, ServedModels};
@@ -2164,6 +2168,7 @@ mod tests {
                 Ok(BoundInvocation {
                     model,
                     invocation: Box::new(NonStreamingInvocation) as Box<dyn ModelInvocation>,
+                    sampling_defaults: crate::SamplingDefaults::default(),
                 })
             })
         }

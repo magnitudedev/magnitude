@@ -3277,4 +3277,151 @@ mod elastic_bank_budget_tests {
             "--ram-reserve 24GB must leave exact 24 GiB + reclaim_band with zero double-count"
         );
     }
+
+    /// Regression for #954 (Windows 11 Arc A750 8 GB VRAM / 16 GB RAM) and
+    /// #961 §6.7 (`@tomzhi` 32 GB Arc B370 `--ram-max 16G`):
+    /// 1. On Windows WDDM discrete GPUs (`commit_headroom: Some(...)`),
+    ///    `MemoryBudget::live_status` must NOT deduct Linux's 2-8 GiB
+    ///    `remaining_pinned_os_reserve` on top of `wddm_non_local_reserve`.
+    /// 2. On `UnwiredUnified` with an explicit `user_cap` (`--ram-max`),
+    ///    `MemoryBudget::for_elastic_bank` reserves `cache_reserve` below
+    ///    `user_cap` itself rather than packing the elastic bank to 100% of cap.
+    #[test]
+    fn windows_wddm_discrete_skips_linux_pinned_reserve_and_unwired_user_cap_reserves_bank_headroom() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        let now = std::time::Instant::now();
+
+        // 1. #954: Windows 11 16 GiB RAM + 8 GiB Arc A750 (8 GiB WDDM shared aperture,
+        //    commit_headroom = Some(48.7 GB), windows_floor = 128 MiB).
+        let uuid = seismic::fixtures::rtx3090_uuid();
+        let luid = [0xA7, 0x50, 0, 0, 0, 0, 0, 0];
+        let mut reports =
+            seismic::fixtures::windows_host(16 * GIB, seismic::fixtures::STRIX_HALO_WINDOWS_OS);
+        reports.vulkan.push(seismic::fixtures::vulkan(
+            uuid,
+            "Intel(R) Arc(TM) A750 Graphics",
+            "Vulkan 1.4.300 (Intel 32.0.101.9261)",
+            false,
+            &[(8 * GIB, true), (8 * GIB, false)],
+            seismic::fixtures::RTX4070_LAYOUT,
+            4 * GIB,
+            Some(luid),
+        ));
+        reports.adapters.push(seismic::fixtures::AdapterReport {
+            luid,
+            dedicated: 8 * GIB,
+            shared: 8 * GIB,
+        });
+        let topo = seismic::fixtures::topology(&reports);
+        let vk = topo
+            .executors()
+            .iter()
+            .find(|e| e.backend() == BackendName::Vulkan)
+            .unwrap();
+        let dev_path = vk.paths(Contract::DeviceOnly)[0];
+        let shared_path = vk.paths(Contract::Shared)[0];
+        let win_status = seismic::Status {
+            sample: seismic::Sample {
+                taken: std::time::SystemTime::UNIX_EPOCH,
+                host: seismic::HostSample {
+                    at: now,
+                    page_bytes: 4096,
+                    total: 16 * GIB,
+                    supply: seismic::Supply {
+                        free_beyond_target: -(120 * MIB as i64),
+                        clean_cache: 5 * GIB + 120 * MIB,
+                        cold_reclaimable: 0,
+                    },
+                    reclaim_band: 0,
+                    counted: seismic::Counted { at: now, lag: std::time::Duration::ZERO },
+                    cold: seismic::ColdPages::default(),
+                    evicted_anon: 0,
+                    swap_used: 0,
+                    own_reclaimed: None,
+                    wired: None,
+                    harm: None,
+                    pressure: Some(seismic::PressureLevel::Normal),
+                    psi_stall_us: None,
+                    lag: seismic::Lag {
+                        release: std::time::Duration::ZERO,
+                        growth: std::time::Duration::ZERO,
+                    },
+                    applied_floor: 128 * MIB,
+                    user_reserve: 0,
+                    user_cap: None,
+                    commit_headroom: Some(48_727_157_376),
+                },
+                volumes: Vec::new(),
+                executors: vec![vk.id()],
+                grants: vec![
+                    (dev_path, Ok(seismic::Reported::new(7 * GIB, seismic::ReportedBy::DxgiLocalBudget))),
+                    (shared_path, Ok(seismic::Reported::new(8 * GIB, seismic::ReportedBy::DxgiNonLocalBudget))),
+                ],
+                memory_limits: seismic::MemoryLimits::default(),
+            },
+            runtime: seismic::RuntimeStatus::default(),
+        };
+        let live = MemoryBudget::live_status(&topo, vk, &win_status).unwrap();
+        // Immediate supply is 5 GiB (< 7.5 GiB WDDM aperture). Must get full 5 GiB,
+        // NOT `5 GiB - 1.88 GiB` from Linux's `remaining_pinned_os_reserve`.
+        assert_eq!(live.host.unwrap().available, 5 * GIB);
+
+        // 2. #961 §6.7: Unwired unified 32 GiB APU with `--ram-max 16G`.
+        let uma_topo = seismic::fixtures::topology(&seismic::fixtures::strix_halo_windows());
+        let uma_vk = uma_topo
+            .executors()
+            .iter()
+            .find(|e| e.backend() == BackendName::Vulkan)
+            .unwrap();
+        let mut limits = seismic::MemoryLimits::default();
+        limits.host.max_bytes = Some(16 * GIB);
+        let uma_status = seismic::Status {
+            sample: seismic::Sample {
+                taken: std::time::SystemTime::UNIX_EPOCH,
+                host: seismic::HostSample {
+                    at: now,
+                    page_bytes: 4096,
+                    total: 32 * GIB,
+                    supply: seismic::Supply {
+                        free_beyond_target: (24 * GIB) as i64,
+                        clean_cache: 0,
+                        cold_reclaimable: 0,
+                    },
+                    reclaim_band: 0,
+                    counted: seismic::Counted { at: now, lag: std::time::Duration::ZERO },
+                    cold: seismic::ColdPages::default(),
+                    evicted_anon: 0,
+                    swap_used: 0,
+                    own_reclaimed: None,
+                    wired: None,
+                    harm: None,
+                    pressure: Some(seismic::PressureLevel::Normal),
+                    psi_stall_us: None,
+                    lag: seismic::Lag {
+                        release: std::time::Duration::ZERO,
+                        growth: std::time::Duration::ZERO,
+                    },
+                    applied_floor: 256 * MIB,
+                    user_reserve: 0,
+                    user_cap: Some(16 * GIB),
+                    commit_headroom: Some(60 * GIB),
+                },
+                volumes: Vec::new(),
+                executors: vec![uma_vk.id()],
+                grants: Vec::new(),
+                memory_limits: limits,
+            },
+            runtime: seismic::RuntimeStatus::default(),
+        };
+        let uma_stable = MemoryBudget::stable(&uma_topo, uma_vk, &uma_status).unwrap();
+        assert_eq!(uma_stable.device.capacity, 16 * GIB);
+        assert_eq!(uma_stable.device.available, 16 * GIB);
+        let uma_bank = uma_stable.for_elastic_bank();
+        assert!(
+            uma_bank.device.available < 16 * GIB,
+            "UnwiredUnified for_elastic_bank under --ram-max 16G must reserve cache_reserve below 16 GiB, got {}",
+            uma_bank.device.available
+        );
+    }
 }

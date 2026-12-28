@@ -1190,19 +1190,25 @@ fn embedding_rows_decode_table_rows(format: Format) {
         .flat_map(|token| [*token, 0])
         .collect::<Vec<_>>();
     let tokens = i32_tensor(&device, &[tokens_values.len() as u64, 2], &rows);
+    let empty_scale = Tensor::from_host(&charges, Element::f32(), &[0], &[]).unwrap();
+    let zero_rht = i32_tensor(&device, &[0, 0], &[]);
     let result = declared::prepared(
         &device,
         &embedding_rows::native_entry_with(embedding_rows::Elements {
             EW: format.resident(),
             A: Element::bf16(),
         }),
-        &NativeSpecialization::new().with_static("D", d as u64),
+        &NativeSpecialization::new()
+            .with_static("D", d as u64)
+            .with_static("RHT", 0),
     )
     .unwrap()
     .call(&charges, embedding_rows::Args {
         table: &table.tensor,
         tokens: &tokens,
         directory: &i32_tensor(&device, &[0, 1], &[]),
+        table_scale: &empty_scale,
+        rht: &zero_rht,
         scale: 1.0,
         normalize: 0,
         epsilon: 0.0,
@@ -1245,6 +1251,8 @@ fn embedding_rows_of_rows16_slots_equal_the_mma16_table(format: Format) {
     let direct = i32_tensor(&device, &[0, 1], &[]);
     let external = format.external(&mut rng, &shape, WEIGHT_SCALE);
     let source = format.source();
+    let empty_scale = Tensor::from_host(&charges, Element::f32(), &[0], &[]).unwrap();
+    let zero_rht = i32_tensor(&device, &[0, 0], &[]);
     let read = |layout: Layout, normalize: i32| {
         let element = format.element(layout);
         let bytes = element
@@ -1257,13 +1265,17 @@ fn embedding_rows_of_rows16_slots_equal_the_mma16_table(format: Format) {
                 EW: element,
                 A: Element::bf16(),
             }),
-            &NativeSpecialization::new().with_static("D", d as u64),
+            &NativeSpecialization::new()
+                .with_static("D", d as u64)
+                .with_static("RHT", 0),
         )
         .unwrap()
         .call(&charges, embedding_rows::Args {
             table: &table,
             tokens: &tokens,
             directory: &direct,
+            table_scale: &empty_scale,
+            rht: &zero_rht,
             scale: 0.75,
             normalize,
             epsilon: 1e-6,
@@ -1305,13 +1317,17 @@ fn embedding_rows_read_the_slots_their_directory_names(format: Format) {
     let directory = i32_tensor(&device, &[logical as u64, 1], &directory_values);
     let direct = i32_tensor(&device, &[0, 1], &[]);
     let table = weight(&device, format, v, d, &mut rng);
+    let empty_scale = Tensor::from_host(&charges, Element::f32(), &[0], &[]).unwrap();
+    let zero_rht = i32_tensor(&device, &[0, 0], &[]);
     let kernel = declared::prepared(
         &device,
         &embedding_rows::native_entry_with(embedding_rows::Elements {
             EW: format.resident(),
             A: Element::bf16(),
         }),
-        &NativeSpecialization::new().with_static("D", d as u64),
+        &NativeSpecialization::new()
+            .with_static("D", d as u64)
+            .with_static("RHT", 0),
     )
     .unwrap();
     for rows in [1usize, 3, 64, 513] {
@@ -1335,6 +1351,8 @@ fn embedding_rows_read_the_slots_their_directory_names(format: Format) {
                     table: &table.tensor,
                     tokens: &i32_tensor(&device, &[rows as u64, 2], pairs),
                     directory,
+                    table_scale: &empty_scale,
+                    rht: &zero_rht,
                     scale: 1.0,
                     normalize: 0,
                     epsilon: 0.0,
@@ -2752,7 +2770,14 @@ fn cuda_elastic_residual_super_word_boundary_gemm() {
     let Some(device) = cuda() else { return };
     let charges = seismic::Charges::tally(&device);
     let mut rng = Rng(613);
-    for encoding in [magnitude_ggml::Encoding::Elastic6, magnitude_ggml::Encoding::Elastic8] {
+    for encoding in [
+        magnitude_ggml::Encoding::Elastic5,
+        magnitude_ggml::Encoding::Elastic6,
+        magnitude_ggml::Encoding::Elastic7,
+        magnitude_ggml::Encoding::Elastic8,
+        magnitude_ggml::Encoding::Elastic6Legacy,
+        magnitude_ggml::Encoding::Elastic8Legacy,
+    ] {
         let format = Format::rounded(encoding);
         for &(n, k) in &[(16usize, 256usize), (32usize, 512usize)] {
             let w = weight(&device, format, n, k, &mut rng);

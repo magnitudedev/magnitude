@@ -574,6 +574,9 @@ pub(crate) struct GatheredTable {
     pub table: WorkflowTensor,
     /// The rows of `table`: the readers' `V`.
     pub rows: Dim,
+    /// Resident second-level scale (`[0]`, `[1]`, or `[V]`), and its extent `WS`.
+    pub scale: WorkflowTensor,
+    pub scale_extent: Dim,
     role: WeightRole,
     /// The shape of a streamed table's directory; `[0, 1]` of a table held
     /// whole.
@@ -593,15 +596,20 @@ impl GatheredTable {
         scope: WeightScope,
         kind: WeightKind,
         ports: &mut Vec<(WeightPort, NativePort)>,
+        constants: &mut Vec<GraphConstant>,
     ) -> Result<Self, GraphError> {
         let role = WeightRole { scope, kind };
         let view = weights.weight(role)?;
         let table = weight_port(graph, weights, role, WeightPart::Values, ports)?
             .tensor()
             .clone();
+        let (scale_port, scale_extent) = weight_scale_port(graph, weights, role, ports, constants)?;
+        let scale = scale_port.tensor().clone();
         Ok(Self {
             table,
             rows: view.table_rows()?,
+            scale,
+            scale_extent,
             role,
             directory_shape: view.directory,
             direct: None,

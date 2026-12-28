@@ -1584,6 +1584,23 @@ impl VulkanSubmission {
         }
     }
 
+    /// Wait for every handed-over device submission through this batch to end,
+    /// ignoring transient refusals of unissued batches that never ran.
+    pub(crate) fn ended(&self) -> Result<(), ExecutionError> {
+        match &self.kind {
+            VulkanSubmissionKind::Compute { submissions, .. } => {
+                for submission in submissions {
+                    submission.ended()?;
+                }
+                Ok(())
+            }
+            VulkanSubmissionKind::Fill { queue, value, .. } => {
+                while !queue.wait(*value, std::time::Duration::from_secs(1))? {}
+                Ok(())
+            }
+        }
+    }
+
     pub(crate) fn device_seconds(&self) -> Result<f64, ExecutionError> {
         match &self.kind {
             VulkanSubmissionKind::Compute { submissions, .. } => {

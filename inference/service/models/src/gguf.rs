@@ -49,7 +49,7 @@ impl BodyWeights {
             .iter()
             .filter(|tensor| tensor.shape.len() > 1 && block_index(&tensor.name).is_some())
         {
-            let entry = bytes_by_type.entry(tensor.encoding as u32).or_insert(0);
+            let entry = bytes_by_type.entry(tensor.encoding.ggml_id()).or_insert(0);
             *entry = entry.saturating_add(tensor.nbytes);
         }
         Self {
@@ -350,7 +350,8 @@ fn read_counted(file: &mut Counted) -> Result<LocalGgufRead, GgufError> {
         length,
     )?;
     let header = header.into_shared(header_end).map_err(GgufError::Header)?;
-    let (directory, unknown_types) = known_tensors_and_unknown_types(header.directory())
+    let (directory, unknown_types) =
+        known_tensors_and_unknown_types(header.directory_with_hint_size(Some(length)))
         .and_then(|(directory, unknown)| {
             directory.require_execution_byte_order().map(|()| (directory, unknown))
         })
@@ -934,9 +935,11 @@ impl Quantization {
                 | Encoding::Q8K
                 | Encoding::I8
                 | Encoding::F8E4M3
-                | Encoding::Elastic8 => "8-bit",
-                Encoding::Q6K | Encoding::Elastic6 => "6-bit",
-                Encoding::Q5_0 | Encoding::Q5_1 | Encoding::Q5K => "5-bit",
+                | Encoding::Elastic8
+                | Encoding::Elastic8Legacy => "8-bit",
+                Encoding::Elastic7 => "7-bit",
+                Encoding::Q6K | Encoding::Elastic6 | Encoding::Elastic6Legacy => "6-bit",
+                Encoding::Q5_0 | Encoding::Q5_1 | Encoding::Q5K | Encoding::Elastic5 => "5-bit",
                 Encoding::Q4_0
                 | Encoding::Q4_1
                 | Encoding::Q4K
@@ -1224,8 +1227,10 @@ pub fn quantization_label(quantization: &str) -> Option<&'static str> {
         "EQ2" => "EQ2",
         "EQ3" => "EQ3",
         "EQ4" => "EQ4",
-        "EQ6" => "EQ6",
-        "EQ8" => "EQ8",
+        "EQ5" => "EQ5",
+        "EQ6" | "EQ6_LEGACY" => "EQ6",
+        "EQ7" => "EQ7",
+        "EQ8" | "EQ8_LEGACY" => "EQ8",
         "IQ2_XXS" => "IQ2_XXS",
         "IQ2_XS" => "IQ2_XS",
         "IQ2_S" => "IQ2_S",
@@ -1875,8 +1880,12 @@ mod tests {
             (Encoding::Elastic2, "EQ2", "2-bit"),
             (Encoding::Elastic3, "EQ3", "3-bit"),
             (Encoding::Elastic4, "EQ4", "4-bit"),
+            (Encoding::Elastic5, "EQ5", "5-bit"),
             (Encoding::Elastic6, "EQ6", "6-bit"),
+            (Encoding::Elastic6Legacy, "EQ6", "6-bit"),
+            (Encoding::Elastic7, "EQ7", "7-bit"),
             (Encoding::Elastic8, "EQ8", "8-bit"),
+            (Encoding::Elastic8Legacy, "EQ8", "8-bit"),
         ];
         for (encoding, expected_name, expected_bits) in cases {
             let block_bytes = encoding.block_bytes();
@@ -1884,8 +1893,8 @@ mod tests {
             let tensors = [
                 ("blk.0.attn_norm.weight", &[256_u64][..], 0_u32, 1024_u64),
                 ("token_embd.weight", &[256, 4096], 8, 256 * 4096 / 32 * 34),
-                ("blk.0.ffn_gate.weight", &[256, 64], encoding as u32, body_bytes),
-                ("blk.0.ffn_down.weight", &[256, 64], encoding as u32, body_bytes),
+                ("blk.0.ffn_gate.weight", &[256, 64], encoding.ggml_id(), body_bytes),
+                ("blk.0.ffn_down.weight", &[256, 64], encoding.ggml_id(), body_bytes),
             ];
 
             // 1. Omitted general.file_type
@@ -1914,7 +1923,7 @@ mod tests {
             let custom_ft = header_with_tensors(
                 |entries| {
                     push_string_entry(entries, "general.architecture", "qwen35");
-                    push_u32_entry(entries, "general.file_type", encoding as u32);
+                    push_u32_entry(entries, "general.file_type", encoding.ggml_id());
                     2
                 },
                 &tensors,
@@ -1939,7 +1948,7 @@ mod tests {
                     false,
                     &[
                         ("token_embd.weight", &[256, 4096], 8, 256 * 4096 / 32 * 34),
-                        ("blk.0.ffn_gate.weight", &[256, 64], encoding as u32, body_bytes),
+                        ("blk.0.ffn_gate.weight", &[256, 64], encoding.ggml_id(), body_bytes),
                     ],
                 ),
                 (Some(expected_name.to_owned()), Some(expected_bits.to_owned())),
@@ -1967,7 +1976,7 @@ mod tests {
             &[(
                 "blk.0.ffn_gate.weight",
                 &[256, 64],
-                Encoding::Elastic4 as u32,
+                Encoding::Elastic4.ggml_id(),
                 64 * Encoding::Elastic4.block_bytes(),
             )],
         ))

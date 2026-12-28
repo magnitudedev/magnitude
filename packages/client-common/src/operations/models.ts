@@ -185,6 +185,20 @@ const SetModelContext = mutation(
   }
 );
 
+const GetModelSampling = query(
+  Rpcs.getModelSampling,
+  (client) => client.models.getModelSampling
+);
+
+const SetModelSampling = mutation(
+  Rpcs.setModelSampling,
+  (client) => client.models.setModelSampling,
+  {
+    scope: ({ modelId }) => Mutation.MutationScope(`local-model:${modelId}`),
+    synchronize: () => synchronizeCatalog,
+  }
+);
+
 const HideModel = mutation(
   Rpcs.hideModel,
   (client) => client.models.hideModel,
@@ -249,6 +263,8 @@ export const Models = Group.make({
   AddHuggingFaceModel,
   SetModelDrafter,
   SetModelContext,
+  GetModelSampling,
+  SetModelSampling,
   HideModel,
   UnhideModel,
   AddModelFolder,

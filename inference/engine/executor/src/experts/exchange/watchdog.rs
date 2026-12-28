@@ -292,7 +292,7 @@ struct WatchedProbe {
 /// events and reads, the lanes open, the park the device waits at, and the
 /// host's time able to answer without progress. Its looks are the
 /// watchdog's every decision, at the instants its thread looks.
-struct Watch {
+pub(in crate::experts) struct Watch {
     tables: Vec<Watched>,
     parked: ParkedAt,
     ended: Ended,
@@ -311,7 +311,7 @@ struct Watch {
 impl Watch {
     /// The watch of a load ([`Watchdog::start`]) begun at `at`.
     #[allow(clippy::too_many_arguments)]
-    fn new(
+    pub(in crate::experts) fn new(
         tables: Vec<Watched>,
         parked: ParkedAt,
         ended: Ended,
@@ -344,7 +344,7 @@ impl Watch {
 
     /// A look at `at`, a tenth of `bounds`' lane bound after the last: the
     /// report of the lane or park overdue, if one is.
-    fn look(&mut self, at: Instant, bounds: &Bounds) -> Option<String> {
+    pub(in crate::experts) fn look(&mut self, at: Instant, bounds: &Bounds) -> Option<String> {
         let Bounds { lane: Bound { limit, derivation }, volumes } = bounds;
         let (limit, volumes) = (*limit, *volumes);
         // While a test starves the load's pulse (`Pulse::starve`), simulate a

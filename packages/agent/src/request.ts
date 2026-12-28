@@ -25,12 +25,12 @@ import {
   viewableImageInfo,
 } from "./images"
 import {
+  buildSystemPrompt,
+  EMPTY_AGENT_PROMPT_SETTINGS,
   environmentMessage,
   type HostContext,
-  PLAIN_SYSTEM_PROMPT,
   skillsNote,
   SUMMARY_PREAMBLE,
-  SYSTEM_PROMPT,
 } from "./prompt"
 import { modeAtCompactionCut, visibleEntries, type WindowEntry, type WindowState } from "./projections/window"
 import type { EphemeralSkillsState } from "./services"
@@ -51,6 +51,7 @@ const offeredTools = (rendered: string) =>
 export interface RequestInput {
   readonly host: HostContext
   readonly toolsJson: string
+  readonly systemPrompt?: string
   readonly model: ServingModelId
   readonly capabilities: AgentModelCapabilities
   readonly params: GenerationParams
@@ -174,6 +175,13 @@ const collapseParts = (parts: ReadonlyArray<Part>): string | ReadonlyArray<Part>
   return parts
 }
 
+const formatCommandTimeout = (ms: number): string => {
+  const roundedMs = Math.round(Math.max(0, ms))
+  if (roundedMs < 1000) return `${roundedMs} ms`
+  const seconds = roundedMs / 1000
+  return Number.isInteger(seconds) ? `${seconds} s` : `${Number(seconds.toFixed(1))} s`
+}
+
 const renderToolDetailsFraming = (
   details: ToolDetails,
   contentParts: ReadonlyArray<Part>,
@@ -265,7 +273,10 @@ const renderToolDetailsFraming = (
     case "command": {
       const took = `Took ${(details.durationMs / 1000).toFixed(1)} s.`
       const status = details.timedOut
-        ? `[Stopped: the command timed out. ${took}]`
+        ? Option.match(details.timeoutMs, {
+            onNone: () => `[Stopped: the command timed out. ${took}]`,
+            onSome: (limitMs) => `[Stopped: timed out after ${formatCommandTimeout(limitMs)} limit. ${took}]`,
+          })
         : Option.isSome(details.exitCode)
         ? `[Exit code ${details.exitCode.value}. ${took}]`
         : Option.isSome(details.signal)
@@ -590,7 +601,13 @@ export const buildRequest = (input: RequestInput): Effect.Effect<Native.ChatComp
     stream: true,
     timings_per_token: true,
     messages: wellFormed([
-      { role: "system", content: input.capabilities.tools ? SYSTEM_PROMPT : PLAIN_SYSTEM_PROMPT },
+      {
+        role: "system",
+        content: input.systemPrompt ?? buildSystemPrompt({
+          tools: input.capabilities.tools,
+          ...EMPTY_AGENT_PROMPT_SETTINGS,
+        }),
+      },
       { role: "user", content: environmentMessage(input.host) },
       ...summaryMessages,
       ...(input.capabilities.tools && Option.isSome(input.window.summary) && modeAtCompactionCut(input.window) === "read_only"

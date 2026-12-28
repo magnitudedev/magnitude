@@ -1259,6 +1259,7 @@ impl<'a> Code<'a> {
         let end = (last / size + 1) * size;
         let span = 8 * (end - start);
         let wide = span > 32;
+        let word_count = end / size - start / size;
         let words = (start / size..end / size)
             .map(|index| {
                 let load = self.packet_word(piece.piece, moved.as_ref(), size, alignment, index);
@@ -1270,6 +1271,11 @@ impl<'a> Code<'a> {
             })
             .collect::<Vec<_>>()
             .join(" | ");
+        let words = if word_count > 1 {
+            format!("({words})")
+        } else {
+            words
+        };
         let low = bit - 8 * start;
         let shift = match &moved {
             Some(Moved {

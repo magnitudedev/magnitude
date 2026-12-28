@@ -594,6 +594,16 @@ impl CheckedModule {
         })
     }
 
+    /// Raw stored native asset source for `entry` and `backend` (`Cow::Borrowed`
+    /// for embedded release bundles), for zero-copy cache keying.
+    pub fn native_asset_cow(
+        &self,
+        entry: EntryId,
+        backend: BackendName,
+    ) -> Option<&Cow<'static, str>> {
+        self.assets.get(&(entry, backend))
+    }
+
     /// The source set this module was checked from, for diagnostics and
     /// build-script fingerprinting only.
     pub fn sources(&self) -> &SourceSet {
@@ -1233,6 +1243,24 @@ impl<I: std::borrow::Borrow<NativeImplementation>> DeviceBound<I> {
         statics: &NativeSpecialization,
     ) -> Result<NativeSpecialization, NativeSpecializationError> {
         self.preferred_specialization(statics, |parameter| &parameter.default)
+    }
+
+    /// Whether any declared entry or launch parameter specifies a numerical
+    /// validation `reference` distinct from its `default`. When `false`,
+    /// [`Self::reference_specialization`] is guaranteed to equal
+    /// [`Self::default_specialization`].
+    pub fn has_distinct_reference(&self) -> bool {
+        let implementation = self.implementation();
+        implementation
+            .params
+            .iter()
+            .chain(
+                implementation
+                    .launches
+                    .iter()
+                    .flat_map(|launch| &launch.params),
+            )
+            .any(|parameter| parameter.reference.is_some())
     }
 
     /// The numerical-validation reference configuration at the given static

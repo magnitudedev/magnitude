@@ -908,6 +908,41 @@ impl ProgramPlan {
     }
 }
 
+/// Build an [`EmbeddingBinding`] from a planned scalable embedding weight and
+/// optional artifact input basis. Only trellis (`ELASTIC_1..8`) tables consume
+/// `input_basis`, and they require a static universal basis (`rht256` fixed
+/// seed or `wht256`) and hidden width divisible by 256.
+#[inline(never)]
+fn plan_embedding_binding(
+    weight: super::ScalableWeight,
+    activation: Element,
+    hidden: u64,
+    input_basis: Option<magnitude_family_contracts::InputBasis>,
+) -> Result<EmbeddingBinding, PlanError> {
+    let rht_mode = match input_basis.filter(|_| weight.element.is_trellis()) {
+        None => 0u8,
+        Some(basis) => {
+            let Some(mode) = basis.static_rht_mode() else {
+                return Err(PlanError::Unsupported(
+                    "custom-seed rht256 input basis is unsupported for embedding tables",
+                ));
+            };
+            if hidden == 0 || !hidden.is_multiple_of(256) {
+                return Err(PlanError::Unsupported(
+                    "rotated trellis embedding table requires hidden width divisible by 256",
+                ));
+            }
+            mode as u8
+        }
+    };
+    Ok(EmbeddingBinding {
+        table: weight.element,
+        activation,
+        table_scale: weight.scale.min(2) as u8,
+        rht_mode,
+    })
+}
+
 pub(super) fn derive_program_plan(
     definition: &ModelDefinition,
     target: &[WeightPlan],
@@ -944,10 +979,12 @@ pub(super) fn derive_program_plan(
             .any(WeightPlan::lands_selected_rows);
     let activation = activation_dtype(definition.decoder.activation_dtype);
     let active_element = Element::dense(activation);
-    let embedding = EmbeddingBinding {
-        table: lookup(target, WeightScope::Target, WeightKind::Embedding)?,
-        activation: active_element,
-    };
+    let embedding = plan_embedding_binding(
+        planned_scalable(target, WeightScope::Target, WeightKind::Embedding)?,
+        active_element,
+        definition.decoder.hidden,
+        definition.decoder.input_basis,
+    )?;
     let decoder = &definition.decoder;
     let has_vision = definition.vision.is_some();
     let streams = operators::streams::StreamsGeometry::of(decoder)?;
@@ -1005,6 +1042,7 @@ pub(super) fn derive_program_plan(
                             |kind| lookup(target, scope, kind),
                             |kind| planned_scalable(target, scope, kind),
                             active_element,
+                            decoder.input_basis,
                         )
                     })
                     .transpose()?,
@@ -1088,6 +1126,19 @@ pub(super) fn derive_program_plan(
                 .ok_or(PlanError::Topology(
                     "a per-layer entry without its host table",
                 ))?;
+            let projection = planned_scalable(
+                target,
+                WeightScope::Target,
+                WeightKind::PerLayerModelProjection,
+            )?
+            .element;
+            if decoder.input_basis.is_some()
+                && (table.resident.is_trellis() || projection.is_trellis())
+            {
+                return Err(PlanError::Unsupported(
+                    "rotated trellis per-layer weights are unsupported",
+                ));
+            }
             Ok::<_, PlanError>(PerLayerEntryBinding {
                 hidden: decoder.hidden,
                 layers: entry.layers,
@@ -1095,12 +1146,7 @@ pub(super) fn derive_program_plan(
                 table_source: table.source,
                 table: table.resident,
                 // `project_rows` binds the projection's scale (WS).
-                projection: planned_scalable(
-                    target,
-                    WeightScope::Target,
-                    WeightKind::PerLayerModelProjection,
-                )?
-                .element,
+                projection,
                 norm: lookup(
                     target,
                     WeightScope::Target,
@@ -1290,6 +1336,19 @@ pub(super) fn derive_program_plan(
                         let projection_input_basis = decoder
                             .input_basis
                             .filter(|_| projection.packed().element.is_trellis());
+                        let head_embedding = planned_scalable(
+                            target,
+                            WeightScope::Target,
+                            WeightKind::Embedding,
+                        )?;
+                        if head_embedding.scale != 0
+                            || (decoder.input_basis.is_some()
+                                && head_embedding.element.is_trellis())
+                        {
+                            return Err(PlanError::Unsupported(
+                                "scaled or rotated trellis token_embd.weight is unsupported by MTP draft_rows head",
+                            ));
+                        }
                         slots.push(HeadBinding {
                             streams,
                             conditioning: if head.residual_conditioning() {
@@ -1297,7 +1356,7 @@ pub(super) fn derive_program_plan(
                             } else {
                                 active_element
                             },
-                            embedding_table: lookup(target, WeightScope::Target, WeightKind::Embedding)?,
+                            embedding_table: head_embedding.element,
                             embedding_norm: lookup(weights, scope, WeightKind::HeadEmbeddingNorm)?,
                             hidden_norm: lookup(weights, scope, WeightKind::HeadHiddenNorm)?,
                             combine: lookup(weights, scope, WeightKind::HeadCombine)?,
@@ -1705,20 +1764,24 @@ fn draft_program_plan(
         }
         _ => None,
     };
+    let draft_embedding = match &draft.embedding {
+        DraftEmbedding::Target => plan_embedding_binding(
+            planned_scalable(target, WeightScope::Target, WeightKind::Embedding)?,
+            activation,
+            hidden,
+            target_input_basis,
+        )?,
+        DraftEmbedding::Own(_) => plan_embedding_binding(
+            planned_scalable(weights, WeightScope::Draft, WeightKind::Embedding)?,
+            activation,
+            hidden,
+            draft.input_basis,
+        )?,
+    };
     Ok(DraftProgramPlan {
         blocks,
         streams,
-        embedding: EmbeddingBinding {
-            table: match &draft.embedding {
-                DraftEmbedding::Target => {
-                    lookup(target, WeightScope::Target, WeightKind::Embedding)?
-                }
-                DraftEmbedding::Own(_) => {
-                    lookup(weights, WeightScope::Draft, WeightKind::Embedding)?
-                }
-            },
-            activation,
-        },
+        embedding: draft_embedding,
         entry_norm: match &draft.embedding {
             DraftEmbedding::Target => target_entry_norm,
             DraftEmbedding::Own(_) => None,
