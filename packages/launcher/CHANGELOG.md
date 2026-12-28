@@ -1,5 +1,63 @@
 # @magnitudedev/cli
 
+## 0.3.56
+
+### Patch Changes
+
+- [`b6d7601`](https://github.com/magnitudedev/magnitude/commit/b6d7601681350a04ef3e6b4b3210d20c0e658412) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Add **Custom instructions** (`chatInstructions`) in **Settings → Chat** to append persistent user instructions to every chat message, and support an optional `chatSystemPrompt` base system prompt override in `config.json` ([#875](https://github.com/magnitudedev/magnitude/issues/875), [#890](https://github.com/magnitudedev/magnitude/issues/890)).
+
+- [#938](https://github.com/magnitudedev/magnitude/pull/938) [`da1cca4`](https://github.com/magnitudedev/magnitude/commit/da1cca46c720d57b67a970deb431880eb68ac81a) Thanks [@kuldeeprajput-dev](https://github.com/kuldeeprajput-dev)! - Include the selected drafter in fixed-context memory checks when adding a Hugging Face model.
+
+- [#953](https://github.com/magnitudedev/magnitude/pull/953) [`1167ad9`](https://github.com/magnitudedev/magnitude/commit/1167ad93d978e7e85fa8539018cce43e3d292945) Thanks [@pro01-dev](https://github.com/pro01-dev)! - Keep `config.json` and `auth.json` as symbolic links when Magnitude saves settings.
+
+- [#936](https://github.com/magnitudedev/magnitude/pull/936) [`d1976b2`](https://github.com/magnitudedev/magnitude/commit/d1976b223d515b15bbe57e5846dc683897050e29) Thanks [@kuldeeprajput-dev](https://github.com/kuldeeprajput-dev)! - Keep the desktop updater available after a failed shutdown and preserve the original action when retrying.
+
+- [`4a4a598`](https://github.com/magnitudedev/magnitude/commit/4a4a598731cfbf3563c36ed4f28aec149ae09916) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix a 0.3.55 Vulkan regression that disqualified Qualcomm Adreno GPUs at startup by splitting `inline_calls` into `InlineOnly` for Qualcomm Adreno (preserving canonical non-SSA loops) vs `InlineAndOptimize` for Mesa RADV and Intel ANV, and bump the Vulkan probe revision to 12 so affected Adreno devices automatically re-probe ([#688](https://github.com/magnitudedev/magnitude/issues/688)).
+
+- [`8ae65bc`](https://github.com/magnitudedev/magnitude/commit/8ae65bc4303fbab8c78dce8db0d85446c08a6c2a) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Gate `stray_reasoning_close` strictly on `reasoning_closed_in_prefix` in the `lfm2`, `kimi-k2`, `qwen3-coder`, and generic autoparser native chat parsers so fixed-thinking templates that ignore `enable_thinking` (such as `LFM2.5-1.2B-Thinking` and `Kimi-K2-Thinking`) no longer produce a distinct parser on `enable_thinking: false` or falsely report a disabled `"none"` reasoning mode ([#918](https://github.com/magnitudedev/magnitude/issues/918)).
+
+- [`93be62d`](https://github.com/magnitudedev/magnitude/commit/93be62d960d1336acad2b7679b198ee413cb8b3e) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Filter Windows Indirect Display (IddCx) virtual displays and WDDM display-only (KMDOD) adapters via `D3DKMT_ADAPTERTYPE` and deduplicate by `AdapterLuid` when aggregating WDDM `NON_LOCAL` video memory usage, preventing virtual display drivers from double-counting pinned host RAM and halving the usable shared GPU memory aperture ([#956](https://github.com/magnitudedev/magnitude/issues/956)).
+
+- [#917](https://github.com/magnitudedev/magnitude/pull/917) [`874c5ec`](https://github.com/magnitudedev/magnitude/commit/874c5ec5b65a09381038e9b9920c487635307921) Thanks [@rgoza1996](https://github.com/rgoza1996)! - Share viewable image media types across protocol, web, and agent, filter ineligible images before request budgeting, and validate image header bytes before forwarding `image_url` payloads ([#917](https://github.com/magnitudedev/magnitude/issues/917)).
+
+- [#755](https://github.com/magnitudedev/magnitude/pull/755) [`0ece4b0`](https://github.com/magnitudedev/magnitude/commit/0ece4b06ffde6a8c1b3a214adf2e427fc0aa0f3f) Thanks [@AdzerKI](https://github.com/AdzerKI)! - Keep a draft verification row the CPU site serves bit-identical to the row alone: its experts are summed in tier record order and the K split is fixed by the layer and the pool, whatever experts the other rows name.
+
+- [#946](https://github.com/magnitudedev/magnitude/pull/946) [`771973e`](https://github.com/magnitudedev/magnitude/commit/771973eb256763716fa258dcbcd8794325163d4a) Thanks [@dante01yoon](https://github.com/dante01yoon)! - Save edits to a file opened through a symbolic link, such as a `CLAUDE.md` linked to `AGENTS.md`, instead of saying Magnitude doesn't have permission.
+
+- [#916](https://github.com/magnitudedev/magnitude/pull/916) [`5a2496c`](https://github.com/magnitudedev/magnitude/commit/5a2496cd66b823819b4d6209848dfdc28fd149f4) Thanks [@rgoza1996](https://github.com/rgoza1996)! - Enforce path containment for session and blob identifiers across the protocol boundary, session store, and blob helpers ([#916](https://github.com/magnitudedev/magnitude/issues/916)).
+
+- [#756](https://github.com/magnitudedev/magnitude/pull/756) [`8399fa0`](https://github.com/magnitudedev/magnitude/commit/8399fa098a46d7f484ff13c181bd757cb063e4be) Thanks [@AdzerKI](https://github.com/AdzerKI)! - Refuse a static search, walk or validation of a native declaration whose `where` reads a device property as `Unbound`, instead of trying every static assignment: the tuning pin test and coverage search statics on the backend floor.
+
+- [`c15ae37`](https://github.com/magnitudedev/magnitude/commit/c15ae3789fec0281b1db92b5ad5ba7eff3b6e0ac) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Remove `Passes::PrivateToLocal` from the shipped `InlineCalls::InlineAndOptimize` Vulkan SPIR-V pipeline so file-scope `Private` register-file arrays in `gemm.glsl` stay `Private` instead of turning into dynamically-indexed `Function`-scope arrays on Mesa RADV/ANV.
+
+- [#928](https://github.com/magnitudedev/magnitude/pull/928) [`a000959`](https://github.com/magnitudedev/magnitude/commit/a000959dd48b57580f1fdcbcb87c1db819d4229a) Thanks [@RickyYii](https://github.com/RickyYii)! - Open single-file GGUFs merged with llama.cpp's `llama-gguf-split --merge` instead of refusing them with "inconsistent GGUF split metadata".
+
+- [#932](https://github.com/magnitudedev/magnitude/pull/932) [`0bd71a8`](https://github.com/magnitudedev/magnitude/commit/0bd71a877d1391602105154bded271a25c5952c8) Thanks [@AdzerKI](https://github.com/AdzerKI)! - Linux no longer reports I/O pressure and iowait while the engine's `io_uring` read thread sits idle
+
+- [#911](https://github.com/magnitudedev/magnitude/pull/911) [`ec1398f`](https://github.com/magnitudedev/magnitude/commit/ec1398f0b8919494a97186bc7ba5a1a6a04ab116) Thanks [@devesh1011](https://github.com/devesh1011)! - Keep a command's output when it exits before Magnitude reads it, so file searches no longer come back empty on a busy machine. On Windows, cleaning up after a command that has already failed no longer ends an unrelated program that was given the same process ID.
+
+- [#761](https://github.com/magnitudedev/magnitude/pull/761) [`843eb06`](https://github.com/magnitudedev/magnitude/commit/843eb06389427da4b73a4bc7f8aeb8ec7ec54e3e) Thanks [@AdzerKI](https://github.com/AdzerKI)! - Keep a model from spelling out a tool-call or thinking marker with ordinary tokens where the response format requires the marker, which broke tool calls and left format tags in the text.
+
+- [#913](https://github.com/magnitudedev/magnitude/pull/913) [`c49a796`](https://github.com/magnitudedev/magnitude/commit/c49a796442796911272cb864806edc4ad4faa648) Thanks [@devesh1011](https://github.com/devesh1011)! - Fix file search in chat hanging in folders with many subfolders you can't open
+
+- [#921](https://github.com/magnitudedev/magnitude/pull/921) [`4c2e429`](https://github.com/magnitudedev/magnitude/commit/4c2e42907382ec0fc77941866822e70275cefddf) Thanks [@RickyYii](https://github.com/RickyYii)! - Fix the agent skipping the middle of long files: when a read was cut to fit the context, it was told to continue after lines it had never been shown
+
+- [#949](https://github.com/magnitudedev/magnitude/pull/949) [`12c04c9`](https://github.com/magnitudedev/magnitude/commit/12c04c944342ba3145e4b4c2fdd3f369da85ed10) Thanks [@NenadSteric](https://github.com/NenadSteric)! - Read only each device's share of contiguous packed expert weights when loading a sharded GGUF model.
+
+- [#922](https://github.com/magnitudedev/magnitude/pull/922) [`5b006b9`](https://github.com/magnitudedev/magnitude/commit/5b006b9f484e528d25fed988fa3be824cdb4ebaf) Thanks [@RickyYii](https://github.com/RickyYii)! - Keep a chat usable after a reply runs out of tokens inside a tool call, instead of failing every later request with "arguments must be a JSON object".
+
+- [#942](https://github.com/magnitudedev/magnitude/pull/942) [`f504035`](https://github.com/magnitudedev/magnitude/commit/f50403519d01f85d009cb744ed964b81679f082a) Thanks [@kuldeeprajput-dev](https://github.com/kuldeeprajput-dev)! - Show Explore download errors as soon as a request fails so the download can be retried immediately.
+
+- [#940](https://github.com/magnitudedev/magnitude/pull/940) [`61c8be1`](https://github.com/magnitudedev/magnitude/commit/61c8be1548f90a62d4ad45e30057f8bb599e44bf) Thanks [@kuldeeprajput-dev](https://github.com/kuldeeprajput-dev)! - Keep models in the list and show an error when deleting, hiding, or showing them fails.
+
+- [#944](https://github.com/magnitudedev/magnitude/pull/944) [`deba14f`](https://github.com/magnitudedev/magnitude/commit/deba14f53b0bf496071d8af61e8d3b0cffc50e16) Thanks [@kuldeeprajput-dev](https://github.com/kuldeeprajput-dev)! - Restore the previous default provider when disconnecting Pi or Hermes if no default model was set.
+
+- [#934](https://github.com/magnitudedev/magnitude/pull/934) [`9119694`](https://github.com/magnitudedev/magnitude/commit/9119694587debcf5802e3ced82a90501314132ae) Thanks [@kuldeeprajput-dev](https://github.com/kuldeeprajput-dev)! - Wait for the current memory-fit assessment after changing a model's drafter.
+
+- [#926](https://github.com/magnitudedev/magnitude/pull/926) [`22605e6`](https://github.com/magnitudedev/magnitude/commit/22605e638daa70912290c066350a26dc27bfae0d) Thanks [@RickyYii](https://github.com/RickyYii)! - Installed agents are found again when your shell exports bash functions, instead of showing as "Not installed".
+
+- [#924](https://github.com/magnitudedev/magnitude/pull/924) [`6fdeea1`](https://github.com/magnitudedev/magnitude/commit/6fdeea124f1822d3198dbc952ee0ef03ba1a3cff) Thanks [@RickyYii](https://github.com/RickyYii)! - Connecting or disconnecting Hermes and Oh My Pi leaves numbers in your YAML configuration as you wrote them, instead of rounding long IDs such as Discord channels.
+
 ## 0.3.55
 
 ### Patch Changes
