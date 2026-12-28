@@ -36,6 +36,8 @@ use crate::completion::{Committed, DeviceCompletion, RouteSubmission};
 use crate::driver::{typed_buffer, DeviceQueue};
 use seismic_compiler::errors::ExecutionError;
 pub use seismic_io::{DeviceId, FenceCapability, FenceError, ProducerId, TimelineObserver, TimelinePoint};
+use std::any::Any;
+use std::collections::VecDeque;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -115,9 +117,24 @@ enum TransferKind {
 /// with the fences its batches leave on the allocations they reach.
 struct Queue {
     kind: TransferKind,
+    held: Mutex<VecDeque<(u64, Arc<dyn Any + Send + Sync>)>>,
 }
 
 impl Queue {
+    fn hold(&self, value: u64, work: Arc<dyn Any + Send + Sync>) {
+        let ended = {
+            let mut held = self.held.lock().expect("transfer work lock is never poisoned");
+            let running = held
+                .iter()
+                .position(|(value, _)| matches!(self.completed(*value), Ok(false)))
+                .unwrap_or(held.len());
+            let ended = held.drain(..running).collect::<Vec<_>>();
+            held.push_back((value, work));
+            ended
+        };
+        drop(ended);
+    }
+
     /// Whether batch `value` is complete, or why it never will be: the
     /// queue faulted or the device is lost. Each backend reports that only
     /// once no copy runs any more: its queue has drained, or its context or
@@ -591,7 +608,7 @@ impl TransferInner {
         Ok(Self {
             device: device.clone(),
             producer_queue_id: next_queue_id(),
-            queue: Arc::new(Queue { kind }),
+            queue: Arc::new(Queue { kind, held: Mutex::new(VecDeque::new()) }),
             queue_id: NEXT_TRANSFER_QUEUE_ID.fetch_add(1, Ordering::Relaxed),
             next: AtomicU64::new(1),
             issuing: Mutex::new(()),
@@ -658,6 +675,7 @@ impl TransferInner {
         kernel_device_id: u64,
         wait_fences: &[&TransferSync],
         access: &[(Arc<crate::driver::Allocation>, bool)],
+        work: Arc<dyn Any + Send + Sync>,
         f: impl FnOnce(
             &seismic_cuda::transfer::TransferQueue,
             u32,
@@ -668,7 +686,7 @@ impl TransferInner {
         seismic_memory::assert_blocking_allocation_allowed("TransferInner::enqueue_cuda_kernel_batch");
         if self.device.device_id() != kernel_device_id {
             return Err(TransferError::RefusedBeforeIssue(ExecutionError::SubmissionFailed(format!(
-                "enqueue_many_into_transfer device mismatch: transfer device {} != kernel device {}",
+                "a transfer kernel batch's device mismatch: transfer device {} != kernel device {}",
                 self.device.device_id(),
                 kernel_device_id
             ))));
@@ -683,7 +701,7 @@ impl TransferInner {
             .map(|fence| {
                 fence.cuda_event().ok_or_else(|| {
                     TransferError::RefusedBeforeIssue(ExecutionError::SubmissionFailed(format!(
-                        "enqueue_many_into_transfer wait fence {:?} carries no CUDA event",
+                        "a transfer kernel batch's wait fence {:?} carries no CUDA event",
                         fence.id()
                     )))
                 })
@@ -697,10 +715,11 @@ impl TransferInner {
         let TransferKind::Cuda(queue) = &self.queue.kind else {
             drop(permits);
             return Err(TransferError::RefusedBeforeIssue(ExecutionError::SubmissionFailed(
-                "enqueue_many_into_transfer requires a CUDA transfer queue".into(),
+                "a transfer kernel batch requires a CUDA transfer queue".into(),
             )));
         };
         let value = self.next.load(Ordering::Relaxed);
+        self.queue.hold(value, work);
         let outcome = f(queue, value as u32, &wait_events, true);
         let cuda_event = match self.handle_cuda_copy_outcome(outcome, value, access) {
             Ok(event) => event,

@@ -3351,6 +3351,7 @@ impl NativePrepared {
                 self.public_device.device_id(),
                 wait_fences,
                 &access,
+                self.clone(),
                 |queue, value, wait_events, record_event| {
                     cuda::launch_on_transfer(queue, value, wait_events, record_event, &list)
                 },

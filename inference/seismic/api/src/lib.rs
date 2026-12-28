@@ -5940,6 +5940,11 @@ impl NativeGraphSequence {
             .submit_signaled()
             .map(|(inner, sync)| (NativeGraphCompletion { inner }, TransferSync { inner: sync }))
     }
+    pub fn submit_on_transfer(self, transfer: &Transfer) -> Result<(u64, TransferSync), TransferError> {
+        self.inner
+            .submit_on_transfer(&transfer.inner)
+            .map(|(value, sync)| (value, TransferSync { inner: sync }))
+    }
 }
 
 /// Node handles returned by [`NativeGraphSequence::push_pipelined_all_reduce_dag`]

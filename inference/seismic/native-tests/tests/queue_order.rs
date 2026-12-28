@@ -1,6 +1,6 @@
 #![allow(clippy::disallowed_methods, reason = "a test starts threads of its own")]
 
-use seismic::{Element, NativeQueue, NativeSpecialization, Tensor, Timeline};
+use seismic::{BackendName, Element, NativeQueue, NativeSpecialization, Tensor, Timeline, Transfer};
 use seismic_native_tests::scale_rows;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -19,13 +19,14 @@ fn read_f32(tensor: &Tensor) -> Vec<f32> {
 }
 
 #[test]
-fn a_fill_run_completes_beside_a_compute_submission_larger_than_the_drivers_queue() {
+fn a_transfer_run_completes_beside_a_compute_submission_larger_than_the_drivers_queue() {
     const RUNS: usize = 128;
     const LAUNCHES: usize = 64;
     let (m, n) = (1u64, 8u64);
-    for device in seismic_native_tests::every_device().into_iter().filter(|device| device.fills_beside_compute()) {
+    for device in
+        seismic_native_tests::every_device().into_iter().filter(|device| device.backend() == BackendName::Cuda)
+    {
         let charges = seismic::Charges::tally(&device);
-        let backend = device.backend();
         let kernel =
             scale_rows::native_for_device(&device, &NativeSpecialization::new().with_param("ROWS", 1)).unwrap();
         let chain = |gated: bool, launches: usize| {
@@ -48,11 +49,12 @@ fn a_fill_run_completes_beside_a_compute_submission_larger_than_the_drivers_queu
         let values = (0..n).map(|value| value as f32).collect::<Vec<_>>();
         let doubled = values.iter().map(|value| 2.0 * value).collect::<Vec<_>>();
         let rows = Tensor::from_host(&charges, Element::f32(), &[m, n], &f32_bytes(&values)).unwrap();
-        let fill_rows = Tensor::from_host(&charges, Element::f32(), &[m, n], &f32_bytes(&values)).unwrap();
+        let beside_rows = Tensor::from_host(&charges, Element::f32(), &[m, n], &f32_bytes(&values)).unwrap();
         let opened = Timeline::<seismic::timeline::Gate>::new(&device).unwrap();
+        let transfer = Transfer::new(&device).unwrap();
         let (held, held_input, gate, held_value) = chain(true, 1);
         let (step, step_input, _, step_value) = chain(false, LAUNCHES);
-        let (fill, fill_input, _, fill_value) = chain(false, 1);
+        let (beside, beside_input, _, beside_value) = chain(false, 1);
         std::thread::scope(|scope| {
             let (issuing, issued) = mpsc::channel();
             let compute = scope.spawn({
@@ -90,27 +92,28 @@ fn a_fill_run_completes_beside_a_compute_submission_larger_than_the_drivers_queu
             std::thread::sleep(Duration::from_millis(300));
             let (finishing, finished) = mpsc::channel();
             scope.spawn({
-                let (device, charges, fill_rows) = (&device, &charges, &fill_rows);
+                let (device, charges, beside_rows, transfer) = (&device, &charges, &beside_rows, &transfer);
                 move || {
-                    let mut slot = fill.new_slot(charges).unwrap();
-                    let mut bindings = fill.bindings();
-                    bindings.set(charges, &fill_input, fill_rows).unwrap();
+                    let mut slot = beside.new_slot(charges).unwrap();
+                    let mut bindings = beside.bindings();
+                    bindings.set(charges, &beside_input, beside_rows).unwrap();
                     let mut sequence = device.native_sequence(NativeQueue::Fill);
                     let outputs = slot
-                        .attach(bindings, fill.new_outputs(charges).unwrap())
+                        .attach(bindings, beside.new_outputs(charges).unwrap())
                         .unwrap()
                         .queue(&mut sequence)
                         .unwrap();
-                    sequence.submit().unwrap().wait().unwrap();
-                    finishing.send(read_f32(&outputs.exported(&fill_value).unwrap())).unwrap();
+                    let (value, _sync) = sequence.submit_on_transfer(transfer).unwrap();
+                    assert!(transfer.wait(value, Duration::from_secs(5)).unwrap());
+                    finishing.send(read_f32(&outputs.exported(&beside_value).unwrap())).unwrap();
                 }
             });
             let beside = finished.recv_timeout(Duration::from_secs(10));
             opened.signal(1).unwrap();
             for exported in compute.join().unwrap() {
-                assert_eq!(exported, doubled, "{backend:?}: the compute submission");
+                assert_eq!(exported, doubled, "the compute submission");
             }
-            assert_eq!(beside, Ok(doubled.clone()), "{backend:?}: the fill run before the gate opened");
+            assert_eq!(beside, Ok(doubled.clone()), "the transfer run before the gate opened");
         });
     }
 }
