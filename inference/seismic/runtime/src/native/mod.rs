@@ -6379,10 +6379,10 @@ mod graph_segments_tests {
         let module = check_source(SourceSet::new(vec![SourceFile {
             path: "cache_check.seismic".into(),
             text: "\
-fn copy[N](x: &tensor[N] f32) -> tensor[N] f32:
-    return to_owned(x)
+fn copy(x: &mut tensor[1] f32):
+    return
 
-native copy for cpu:
+native copy for cpu from \"copy.rs\":
     launch copy_kernel:
         threadgroups (1, 1, 1)
         threads_per_threadgroup (1, 1, 1)
