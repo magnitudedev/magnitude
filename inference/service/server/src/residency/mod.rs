@@ -736,35 +736,52 @@ pub(super) fn memory_shortage_domain(store: &seismic::StoreIdentity) -> MemorySh
     }
 }
 
+#[derive(Clone, Copy)]
+enum RoundingMode {
+    Up,
+    Down,
+}
+
 /// Format a byte count in decimal MB/GB/TB/PB with 1 decimal digit (trimming
 /// `.0`), matching `packages/client-common/src/utils/format-bytes.ts`'s
 /// `formatMemorySize`.
-fn format_memory_size(bytes: u64, round_up: bool) -> String {
-    const UNITS: [&str; 4] = ["MB", "GB", "TB", "PB"];
-    let mut amount = bytes as f64 / 1_000_000.0;
+///
+/// Uses exact integer tenths (`div_ceil` for `Up`, truncating `/` for `Down`)
+/// so whenever `required_bytes > available_bytes`, formatting `required_bytes`
+/// with [`RoundingMode::Up`] and `available_bytes` with [`RoundingMode::Down`]
+/// strictly guarantees `formatted_required > formatted_available` with zero
+/// IEEE-754 boundary drift.
+fn format_memory_size(bytes: u64, rounding: RoundingMode) -> String {
+    const UNITS: [(&str, u64); 4] = [
+        ("MB", 1_000_000),
+        ("GB", 1_000_000_000),
+        ("TB", 1_000_000_000_000),
+        ("PB", 1_000_000_000_000_000),
+    ];
     let mut unit_index = 0usize;
-    while amount >= 1000.0 && unit_index < UNITS.len() - 1 {
-        amount /= 1000.0;
+    while unit_index + 1 < UNITS.len() && bytes >= UNITS[unit_index + 1].1 {
         unit_index += 1;
     }
-    let scale = 10.0;
-    let mut rounded = if round_up {
-        (amount * scale).ceil() / scale
-    } else {
-        (amount * scale).round() / scale
+    let to_tenths = |idx: usize| -> u64 {
+        let tenth_bytes = UNITS[idx].1 / 10;
+        match rounding {
+            RoundingMode::Up => bytes.div_ceil(tenth_bytes),
+            RoundingMode::Down => bytes / tenth_bytes,
+        }
     };
-    if rounded >= 1000.0 && unit_index < UNITS.len() - 1 {
-        amount = rounded / 1000.0;
+    let mut tenths = to_tenths(unit_index);
+    if tenths >= 10_000 && unit_index + 1 < UNITS.len() {
         unit_index += 1;
-        rounded = if round_up {
-            (amount * scale).ceil() / scale
-        } else {
-            (amount * scale).round() / scale
-        };
+        tenths = to_tenths(unit_index);
     }
-    let fixed = format!("{rounded:.1}");
-    let trimmed = fixed.strip_suffix(".0").unwrap_or(&fixed);
-    format!("{trimmed} {}", UNITS[unit_index])
+    let whole = tenths / 10;
+    let frac = tenths % 10;
+    let unit = UNITS[unit_index].0;
+    if frac == 0 {
+        format!("{whole} {unit}")
+    } else {
+        format!("{whole}.{frac} {unit}")
+    }
 }
 
 fn memory_shortage_message(store: &seismic::StoreIdentity, shortage: &MemoryShortage) -> String {
@@ -775,8 +792,8 @@ fn memory_shortage_message(store: &seismic::StoreIdentity, shortage: &MemoryShor
             domain,
         } => {
             let domain = domain.unwrap_or_else(|| memory_shortage_domain(store));
-            let required = format_memory_size(*required_bytes, true);
-            let available = format_memory_size(*available_bytes, false);
+            let required = format_memory_size(*required_bytes, RoundingMode::Up);
+            let available = format_memory_size(*available_bytes, RoundingMode::Down);
             match domain {
                 MemoryShortageDomain::GpuMemory => format!(
                     "Not enough GPU memory (VRAM) right now. This model needs {required} of GPU memory (VRAM) and {available} is available. Close other apps or services using the GPU, or choose a smaller model."
@@ -2513,7 +2530,7 @@ mod tests {
                 "expected {expected_phrase:?} in {message:?}"
             );
             assert!(
-                message.contains("12.8 GB") && message.contains("10.6 GB"),
+                message.contains("12.8 GB") && message.contains("10.5 GB"),
                 "expected human-readable sizes in {message:?}"
             );
             if expected_domain == MemoryShortageDomain::GpuMemory {
@@ -2531,6 +2548,37 @@ mod tests {
                     shortage: shortage.clone(),
                 }
             );
+        }
+    }
+
+    #[test]
+    fn memory_shortage_message_never_rounds_required_and_available_to_same_value() {
+        let gpu = seismic::StoreIdentity::DeviceMemory(seismic::PhysicalIdentity::Uuid([7; 16]));
+        // Exact QA boundary from w11-v710: required = 8,083,705,280 vs available = 8,055,992,320.
+        // Must NEVER produce "needs 8.1 GB ... and 8.1 GB is available".
+        let cases = [
+            (8_083_705_280u64, 8_055_992_320u64, "8.1 GB", "8 GB"),
+            (8_000_000_001, 8_000_000_000, "8.1 GB", "8 GB"),
+            (8_000_000_000, 7_999_999_999, "8 GB", "7.9 GB"),
+            (1_000_000_000, 999_999_999, "1 GB", "999.9 MB"),
+            (999_999_999, 999_900_000, "1 GB", "999.9 MB"),
+            (500_050_000, 500_040_000, "500.1 MB", "500 MB"),
+            (1_100_000_000, 1_099_999_999, "1.1 GB", "1 GB"),
+            (1_050_000_000_000, 1_049_000_000_000, "1.1 TB", "1 TB"),
+            (1, 0, "0.1 MB", "0 MB"),
+        ];
+        for (required_bytes, available_bytes, expected_required, expected_available) in cases {
+            let shortage = MemoryShortage::Blocked {
+                required_bytes,
+                available_bytes,
+                domain: Some(MemoryShortageDomain::GpuMemory),
+            };
+            let msg = memory_shortage_message(&gpu, &shortage);
+            assert!(
+                msg.contains(&format!("needs {expected_required} of GPU memory (VRAM) and {expected_available} is available")),
+                "for ({required_bytes}, {available_bytes}) expected {expected_required} vs {expected_available}, got: {msg}"
+            );
+            assert_ne!(expected_required, expected_available);
         }
     }
 

@@ -5440,6 +5440,11 @@ async fn explicit_hf_drafter_against_release_bundle_catalog_target_resolves() {
         "expected Bound(DFlash), got {:?}",
         checked.verdict
     );
+    assert_eq!(
+        checked.withheld_reason,
+        Some(magnitude_service_contracts::models::DrafterWithheldReason::DoesNotFit),
+        "explicit HF drafter that exceeds budget must report DoesNotFit"
+    );
 
     // 2. `enrich_model` on `Reach::Local` reuses the already-assessed non-automatic DFlash
     //    candidate without failing or requiring a Hub round-trip.
@@ -5462,6 +5467,79 @@ async fn explicit_hf_drafter_against_release_bundle_catalog_target_resolves() {
         "expected Bound(DFlash), got {:?}",
         chosen.verdict
     );
+}
+
+/// Callout 2 regression: an explicit `DrafterReference::Local` evaluated via `other_drafter`
+/// must flow through the single-owner drafter fit verdict, reporting
+/// `withheld_reason == Some(DrafterWithheldReason::DoesNotFit)` when it does not fit and
+/// `None` when it fits.
+#[tokio::test(flavor = "multi_thread")]
+async fn explicit_local_drafter_reports_does_not_fit_when_tight_and_none_when_roomy() {
+    use super::Reach;
+    let requirements = Requirements::of(QWEN_FILE).await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let local_draft = dir.path().join(QWEN_DRAFT_FILE);
+    write_fixture_sparse(&local_draft, QWEN_DRAFT_FILE);
+    let local_ref = DrafterReference::Local {
+        path: local_draft.clone(),
+    };
+
+    for (label, budget, expected_withheld) in [
+        (
+            "tight (does not fit)",
+            (requirements.heads + requirements.dflash) / 2,
+            Some(magnitude_service_contracts::models::DrafterWithheldReason::DoesNotFit),
+        ),
+        (
+            "roomy (fits)",
+            requirements.dflash.saturating_add(1 << 30),
+            None,
+        ),
+    ] {
+        let fixture = fixture_from(
+            Vec::new(),
+            LocalModelsConfiguration::default(),
+            false,
+            BTreeMap::new(),
+            true,
+            requirements.with_budget(budget),
+        )
+        .await;
+        let target = fixture
+            .candidates
+            .model_target(&qwen_catalog_id(), Reach::Local)
+            .await
+            .expect("catalog target");
+        let checked = fixture
+            .candidates
+            .chosen_candidate(
+                &fixture.candidates.assessor.environment(),
+                &target,
+                ContextChoice::Auto,
+                &local_ref,
+                &[],
+                crate::assessment::assessor::AssessmentPriority::Interactive,
+            )
+            .await
+            .expect("chosen_candidate must assess explicit local drafter");
+        assert_eq!(checked.reference, local_ref, "{label}");
+        assert!(!checked.automatic, "{label}: explicit Other drafter is never automatic");
+        assert!(
+            matches!(
+                checked.verdict,
+                DrafterVerdict::Bound {
+                    method: SpeculativeMethod::DFlash,
+                    ..
+                }
+            ),
+            "{label}: expected Bound(DFlash), got {:?}",
+            checked.verdict
+        );
+        assert_eq!(
+            checked.withheld_reason, expected_withheld,
+            "{label}: DrafterReference::Local withheld_reason mismatch"
+        );
+    }
 }
 
 /// When a catalog/curated DFlash drafter doesn't fit on this computer (`automatic == false`) but

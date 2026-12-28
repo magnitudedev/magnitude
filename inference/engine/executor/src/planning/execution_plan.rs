@@ -7217,13 +7217,17 @@ mod tests {
             "static StructuralCharge::of must match stable capacity budget",
         );
 
-        let committed_weights = roomy_draft
-            .load()
-            .weight_demands()
-            .unwrap()
-            .into_iter()
-            .fold(0_u64, |acc, d| acc.saturating_add(d.device));
-        let tight_grant = committed_weights.saturating_add(512 << 10);
+        let target_binding_constants = static_roomy
+            .binding_constant_allocations
+            .iter()
+            .filter(|&&(owner, _)| owner == 3)
+            .fold(0_u64, |acc, &(_, bytes)| acc.saturating_add(bytes));
+        let committed = static_roomy
+            .components
+            .expect("composed charge carries components")
+            .peak_committed_device_bytes(static_roomy.deferred_bank_bytes, target_binding_constants)
+            .saturating_add(static_roomy.startup_state_bytes);
+        let tight_grant = committed.saturating_add(512 << 10);
         let mut tight_device = roomy_device.clone();
         let device_path = tight_device.info.paths(seismic::Contract::DeviceOnly)[0];
         tight_device.reading.status.sample.grants.push((
