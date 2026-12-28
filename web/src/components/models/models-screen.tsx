@@ -101,6 +101,12 @@ export function modelRowAction(
       />
     </Status>
   }
+  if (state._tag === "NotInstalled" && view.quant.assessmentStatus !== "DoesNotFit") {
+    return <span className="flex items-center gap-2">
+      <Status>Not downloaded</Status>
+      <Button size="sm" variant="outline" onClick={onRetryInstall}>Download</Button>
+    </span>
+  }
   if (!view.quant.fits) {
     if (!view.quant.measuring && view.quant.assessmentStatus === "DoesNotFit") {
       if (view.quant.tightFitContext != null) {
