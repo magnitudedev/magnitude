@@ -4,7 +4,7 @@ import { delimiter, dirname, join } from "node:path"
 import * as Command from "@effect/platform/Command"
 import { CommandExecutor, makeExecutor } from "@effect/platform/CommandExecutor"
 import { BunContext } from "@effect/platform-bun"
-import { Effect, Either, Layer, Option } from "effect"
+import { Effect, Either, Layer, Option, Schema } from "effect"
 import { describe, expect, it } from "vitest"
 import type { ContentBlock } from "@magnitudedev/acn-protocol/schemas/agent-event"
 import { BlobId, ToolCallId } from "@magnitudedev/acn-protocol/schemas/identifier"
@@ -15,7 +15,7 @@ import { readTool } from "../src/tools/read"
 import { globTool, grepTool } from "../src/tools/search"
 import { shellTool } from "../src/tools/shell"
 import { machineShell } from "../src/tools/shell-select"
-import { type Tool, type ToolContext, type ToolFailure, type ToolSuccess } from "../src/tools/tool"
+import { type Tool, type ToolContext, toolDefinition, type ToolFailure, type ToolSuccess } from "../src/tools/tool"
 import { writeTool } from "../src/tools/write"
 
 const context = (root: string, workingDirectory: string = root): ToolContext => ({
@@ -438,8 +438,8 @@ describe.runIf(process.platform === "win32")("shell on Windows", () => {
     const pidFile = join(root, "orphan.pid")
     await writeFile(join(root, "orphan.ps1"), `$PID | Set-Content -Path '${pidFile}'\nStart-Sleep 60\n`)
     await writeFile(join(root, "middle.ps1"), `Start-Process powershell -WindowStyle Hidden -ArgumentList '-NoProfile','-File','${join(root, "orphan.ps1")}'\n`)
-    const ran = await ok(shellTool, { command: `& powershell -NoProfile -File '${join(root, "middle.ps1")}'; Start-Sleep 30`, timeout: 8000 }, root)
-    expect(Option.getOrUndefined(ran.details)).toMatchObject({ _tag: "command", timedOut: true })
+    const ran = await ok(shellTool, { command: `& powershell -NoProfile -File '${join(root, "middle.ps1")}'; Start-Sleep 30`, timeoutSeconds: 8 }, root)
+    expect(Option.getOrUndefined(ran.details)).toMatchObject({ _tag: "command", timedOut: true, timeoutMs: Option.some(8_000) })
     const pid = Number((await readFile(pidFile, "utf8")).trim())
     await new Promise((resolve) => setTimeout(resolve, 1000))
     expect(() => process.kill(pid, 0)).toThrow()
@@ -575,7 +575,30 @@ describe("output cuts and centralized capper", () => {
 })
 
 describe("shell", () => {
-  it("returns structured command details, exit code and duration, and stops a command at its timeout", async () => {
+  it("exposes timeoutSeconds in seconds with bounds 1..600 and rejects out-of-range or non-integer values", () => {
+    const def = toolDefinition(shellTool, machineShell())
+    expect(def.function.description).toContain("default 120 s")
+    const properties = (def.function.parameters as { properties?: Record<string, Record<string, unknown>> }).properties ?? {}
+    expect(properties.timeout).toBeUndefined()
+    expect(properties.timeoutSeconds).toMatchObject({
+      type: "integer",
+      minimum: 1,
+      maximum: 600,
+      description: "Seconds before the command is stopped. Defaults to 120; at most 600.",
+    })
+
+    const decode = Schema.decodeUnknownEither(shellTool.input)
+    expect(Either.isRight(decode({ command: "echo ok" }))).toBe(true)
+    expect(Either.isRight(decode({ command: "echo ok", timeoutSeconds: 1 }))).toBe(true)
+    expect(Either.isRight(decode({ command: "echo ok", timeoutSeconds: 600 }))).toBe(true)
+    expect(Either.isLeft(decode({ command: "echo ok", timeoutSeconds: 0 }))).toBe(true)
+    expect(Either.isLeft(decode({ command: "echo ok", timeoutSeconds: -1 }))).toBe(true)
+    expect(Either.isLeft(decode({ command: "echo ok", timeoutSeconds: 601 }))).toBe(true)
+    expect(Either.isLeft(decode({ command: "echo ok", timeoutSeconds: 120_000 }))).toBe(true)
+    expect(Either.isLeft(decode({ command: "echo ok", timeoutSeconds: 1.5 }))).toBe(true)
+  })
+
+  it("returns structured command details, exit code, duration and timeoutMs, and stops a command at its timeout", async () => {
     const root = await mkdtemp(join(tmpdir(), "magnitude-tools-"))
     const ran = await ok(shellTool, { command: "echo hello; exit 3" }, root)
     expect(bodyText(ran)).toBe("hello")
@@ -583,9 +606,14 @@ describe("shell", () => {
       _tag: "command",
       exitCode: Option.some(3),
       timedOut: false,
+      timeoutMs: Option.some(120_000),
     })
-    const slow = await ok(shellTool, { command: "sleep 30", timeout: 500 }, root)
-    expect(Option.getOrUndefined(slow.details)).toMatchObject({ _tag: "command", timedOut: true })
+    const slow = await ok(shellTool, { command: "sleep 30", timeoutSeconds: 1 }, root)
+    expect(Option.getOrUndefined(slow.details)).toMatchObject({
+      _tag: "command",
+      timedOut: true,
+      timeoutMs: Option.some(1_000),
+    })
   }, 15_000)
 
   it.runIf(process.platform !== "win32")("shows output as a terminal leaves it, names a signal, refuses a file as workdir, and caps a flood's saved blob with truncated: true", async () => {
@@ -609,7 +637,7 @@ describe("shell", () => {
     expect(Either.isLeft(file) && failText(file.left)).toContain("is a file, not a folder")
 
     const started = Date.now()
-    const flood = await ok(shellTool, { command: "yes", timeout: 2000 }, root)
+    const flood = await ok(shellTool, { command: "yes", timeoutSeconds: 2 }, root)
     expect(Date.now() - started).toBeLessThan(15_000)
     const floodSaved = firstSaved(flood)
     expect(floodSaved).toBeDefined()
@@ -621,7 +649,7 @@ describe("shell", () => {
   it.runIf(process.platform !== "win32")("returns once the shell exits, leaving a process it started in the background running and marking drained blob truncated", async () => {
     const root = await mkdtemp(join(tmpdir(), "magnitude-tools-"))
     const started = Date.now()
-    const ran = await ok(shellTool, { command: "sleep 20 & echo started $!", timeout: 10_000 }, root)
+    const ran = await ok(shellTool, { command: "sleep 20 & echo started $!", timeoutSeconds: 10 }, root)
     expect(Date.now() - started).toBeLessThan(5_000)
     expect(Option.getOrUndefined(ran.details)).toMatchObject({ _tag: "command", exitCode: Option.some(0) })
     const saved = firstSaved(ran)

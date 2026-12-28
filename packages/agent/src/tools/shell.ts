@@ -7,7 +7,12 @@ import { Duration, Effect, Option, Runtime, Schema } from "effect"
 import type { ContentBlock, StoredFile } from "@magnitudedev/acn-protocol/schemas/agent-event"
 import { generateBlobId } from "@magnitudedev/acn-protocol/schemas/identifier"
 import { blobFilePath, blobsDirectory } from "../blobs"
-import { SHELL_DEFAULT_TIMEOUT_MS, SHELL_MAX_TIMEOUT_MS } from "../policy"
+import {
+  SHELL_DEFAULT_TIMEOUT_SECONDS,
+  SHELL_MAX_TIMEOUT_MS,
+  SHELL_MAX_TIMEOUT_SECONDS,
+  SHELL_MIN_TIMEOUT_SECONDS,
+} from "../policy"
 import { cutText } from "./output"
 import { resolvePath } from "./paths"
 import { redrawsHideText, terminalText } from "./text"
@@ -31,7 +36,11 @@ const KEPT_CHARS = 2 * 1024 * 1024
 const ShellInput = Schema.Struct({
   command: Schema.String.annotations({ description: "The command to run." }),
   workdir: Schema.optional(Schema.String).annotations({ description: "The directory to run it in. Defaults to the working directory (CWD)." }),
-  timeout: Schema.optional(Schema.Number.pipe(Schema.int(), Schema.positive())).annotations({ description: "Milliseconds before it is stopped. Defaults to 120000; at most 600000." }),
+  timeoutSeconds: Schema.optional(
+    Schema.Number.pipe(Schema.int(), Schema.between(SHELL_MIN_TIMEOUT_SECONDS, SHELL_MAX_TIMEOUT_SECONDS)),
+  ).annotations({
+    description: `Seconds before the command is stopped. Defaults to ${SHELL_DEFAULT_TIMEOUT_SECONDS}; at most ${SHELL_MAX_TIMEOUT_SECONDS}.`,
+  }),
 })
 
 /**
@@ -226,7 +235,7 @@ export const shellTool = defineTool({
   description: (shell) => [
     `Run a command in ${shell.name} on the user's computer (${process.platform === "win32" ? "Windows" : process.platform === "darwin" ? "macOS" : "Linux"}).`,
     ...(shell.name === "Windows PowerShell" ? ["This is Windows PowerShell 5.1, which has no && or ||: separate commands with ; and test $? or $LASTEXITCODE between them."] : []),
-    `Commands run in the foreground and are stopped after the timeout (default ${SHELL_DEFAULT_TIMEOUT_MS / 1000} s).`,
+    `Commands run in the foreground and are stopped after the timeout (default ${SHELL_DEFAULT_TIMEOUT_SECONDS} s).`,
     "Each command runs in a new shell, so variables, the current folder and background jobs do not carry over to the next. Set `workdir` instead of using cd. You get the end of the output, the exit code and how long it took; a long output is saved to a file you can read.",
     "Use read, write, edit, glob and grep for files instead of cat, sed, find or grep commands.",
     "Before a command that deletes, overwrites or sends something the user did not plainly ask for, say what it will do.",
@@ -245,7 +254,7 @@ export const shellTool = defineTool({
     const finalFile = blobFilePath(path, context.sessionDirectory, blobId)
     const tmpFile = `${finalFile}.tmp`
 
-    const timeoutMs = Math.min(input.timeout ?? SHELL_DEFAULT_TIMEOUT_MS, SHELL_MAX_TIMEOUT_MS)
+    const timeoutMs = Math.min((input.timeoutSeconds ?? SHELL_DEFAULT_TIMEOUT_SECONDS) * 1000, SHELL_MAX_TIMEOUT_MS)
     const ran = yield* run(context.shell, input.command, cwd, timeoutMs, tmpFile, context)
     const cleaned = terminalText(ran.output).replace(/\s+$/, "")
     const cut = cutText(cleaned, context.limitBytes, "tail")
@@ -290,6 +299,7 @@ export const shellTool = defineTool({
         signal: ran.signal,
         durationMs: Math.max(0, Math.round(ran.durationMs)),
         timedOut: ran.timedOut,
+        timeoutMs: Option.some(timeoutMs),
       },
       { keep: "tail" },
     )

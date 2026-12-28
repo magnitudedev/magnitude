@@ -175,6 +175,13 @@ const collapseParts = (parts: ReadonlyArray<Part>): string | ReadonlyArray<Part>
   return parts
 }
 
+const formatCommandTimeout = (ms: number): string => {
+  const roundedMs = Math.round(Math.max(0, ms))
+  if (roundedMs < 1000) return `${roundedMs} ms`
+  const seconds = roundedMs / 1000
+  return Number.isInteger(seconds) ? `${seconds} s` : `${Number(seconds.toFixed(1))} s`
+}
+
 const renderToolDetailsFraming = (
   details: ToolDetails,
   contentParts: ReadonlyArray<Part>,
@@ -266,7 +273,10 @@ const renderToolDetailsFraming = (
     case "command": {
       const took = `Took ${(details.durationMs / 1000).toFixed(1)} s.`
       const status = details.timedOut
-        ? `[Stopped: the command timed out. ${took}]`
+        ? Option.match(details.timeoutMs, {
+            onNone: () => `[Stopped: the command timed out. ${took}]`,
+            onSome: (limitMs) => `[Stopped: timed out after ${formatCommandTimeout(limitMs)} limit. ${took}]`,
+          })
         : Option.isSome(details.exitCode)
         ? `[Exit code ${details.exitCode.value}. ${took}]`
         : Option.isSome(details.signal)
