@@ -309,9 +309,18 @@ impl TierStack {
         for &expert in reinsert {
             self.heap_push(layers, layer, expert);
         }
-        for &expert in entering {
+        // `entering` is sorted ascending by `HistoryRank`; walk descending so
+        // the highest-ranked misses take available slots first and admit an
+        // eviction only when the entering expert strictly outranks the heap's
+        // coldest resident (keeping `heaps[layer]` equal to the exact
+        // top-`slots` set under this measure's own `HistoryRank`).
+        for &expert in entering.iter().rev() {
             if self.pos[layer][expert] == NOT_IN_HEAP {
                 if self.heaps[layer].len() >= slots {
+                    let min_expert = self.heaps[layer][0];
+                    if Self::rank(layers, layer, expert) <= Self::rank(layers, layer, min_expert) {
+                        break;
+                    }
                     let evicted = self.heap_pop_min(layers, layer);
                     if self.promoted[layer][evicted].is_none() {
                         // Displaced a baseline resident expert that had already hit.
@@ -1000,6 +1009,42 @@ mod tests {
         assert!(
             (0.65..=0.68).contains(&s3),
             "3-slot A,A,B,C,1024xA,B must yield cohort-aligned saved_reads near 2/3, got {s3}"
+        );
+    }
+
+    /// Regression: each half-life's `TierStack` must admit an entering miss onto
+    /// a full heap only when its own `HistoryRank` outranks the coldest resident.
+    /// Otherwise long half-lives (e.g. `h = ∞`) illegally evict a high-count
+    /// resident on the first step of a working-set shift, record zero misses on
+    /// subsequent steps of the new set, win tie-breaks over short half-lives,
+    /// and leave `History::rate()` stuck on the stale resident.
+    #[test]
+    fn working_set_shift_switches_off_infinite_half_life_immediately() {
+        let mut history = History::new(&[8]);
+        let mut step = 0u64;
+        for _ in 0..10 {
+            step += 1;
+            history.read_decode(0, step, &[5, 6], 2);
+        }
+        assert_eq!(history.half_life(0), f64::INFINITY);
+
+        // Shift from [5, 6] to [6, 7]: on step 11, h = 0 and h = 1 admit 7 over 5
+        // while h >= 2 keep 5; on step 12, h <= 1 hit 7 while h >= 2 miss 7.
+        step += 1;
+        history.read_decode(0, step, &[6, 7], 2);
+        step += 1;
+        history.read_decode(0, step, &[6, 7], 2);
+
+        assert!(
+            history.half_life(0) <= 1.0,
+            "working-set shift must select a short half-life, got {}",
+            history.half_life(0)
+        );
+        let rate7 = history.rate(0, 7).unwrap();
+        let rate5 = history.rate(0, 5).unwrap();
+        assert!(
+            rate7 > rate5,
+            "new working-set expert 7 ({rate7}) must outrank displaced expert 5 ({rate5})"
         );
     }
 }

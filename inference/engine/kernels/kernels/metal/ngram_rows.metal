@@ -8,8 +8,10 @@
 
 #include "lib/recurrent/versions.h"
 
-// The token of launch row `row`, stored as the window stores it.
-inline uint stored_token(device const int *tokens, long row, constant ulong *seismic_words) {
+// The token of launch row `row`, stored as the window stores it (0 for blocked media).
+inline uint stored_token(device const int *tokens, device const int *media_mask, long row, constant ulong *seismic_words) {
+    if (SEISMIC_DIM_NM != 0 && media_mask[ulong(row) * SEISMIC_MEDIA_MASK_STRIDE_0] != 0)
+        return 0u;
     return uint(tokens[ulong(row) * SEISMIC_TOKENS_STRIDE_0] + 1);
 }
 
@@ -24,7 +26,7 @@ inline ulong fast_rem_u64(ulong n, ulong d, ulong inv) {
 }
 
 inline void publish_slot_window(
-    versions::Slots slots, ulong slot_index, device const int *tokens, device const ulong *window,
+    versions::Slots slots, ulong slot_index, device const int *tokens, device const int *media_mask, device const ulong *window,
     long context, constant ulong *seismic_words) {
     const versions::Slot slot = versions::slot_of(slots, slot_index, seismic_words);
     if (slot.lo == slot.hi) return;
@@ -35,12 +37,13 @@ inline void publish_slot_window(
         const long position = slot.stop + tap - context;
         target[ulong(tap) * SEISMIC_WINDOW_STRIDE_1] = position < 0
             ? source[ulong(slot.taped + slot.stop + tap) * SEISMIC_WINDOW_STRIDE_1]
-            : stored_token(tokens, slot.lo + position, seismic_words);
+            : stored_token(tokens, media_mask, slot.lo + position, seismic_words);
     }
 }
 
 kernel void ngram_rows(
     device const int *tokens [[buffer(SEISMIC_BUFFER_TOKENS)]],
+    device const int *media_mask [[buffer(SEISMIC_BUFFER_MEDIA_MASK)]],
     device const ulong *multipliers [[buffer(SEISMIC_BUFFER_MULTIPLIERS)]],
     device const ulong *sizes [[buffer(SEISMIC_BUFFER_SIZES)]],
     device const ulong *offsets [[buffer(SEISMIC_BUFFER_OFFSETS)]],
@@ -71,7 +74,7 @@ kernel void ngram_rows(
     // Publish-only threadgroups need no threadgroup hash parameters or barrier.
     if (block_start >= launch_rows) {
         if (item >= launch_rows + SEISMIC_DIM_B) return;
-        publish_slot_window(slots, item - launch_rows, tokens, window, context, seismic_words);
+        publish_slot_window(slots, item - launch_rows, tokens, media_mask, window, context, seismic_words);
         return;
     }
 
@@ -96,28 +99,34 @@ kernel void ngram_rows(
     const bool dense_rows = (SEISMIC_RESULT_0_STRIDE_0 == 2ul && SEISMIC_RESULT_0_STRIDE_1 == 1ul);
 
     ulong slot_index = SEISMIC_DIM_B;
+    bool blocked_row = false;
     int status = 0;
     ulong hashed = 0;
     if (item < launch_rows) {
         slot_index = versions::slot_index_of_row(slots, long(item), seismic_words);
         if (slot_index < SEISMIC_DIM_B) {
-            int token;
-            if (dense_tokens) {
-                const int2 pair = reinterpret_cast<device const int2 *>(tokens)[item];
-                token = pair.x;
-                status = pair.y;
+            blocked_row = SEISMIC_DIM_NM != 0 && media_mask[item * SEISMIC_MEDIA_MASK_STRIDE_0] != 0;
+            if (blocked_row) {
+                if (tid < kBlockThreads) smem_stored[tid] = 0u;
             } else {
-                token = tokens[item * SEISMIC_TOKENS_STRIDE_0];
-                status = tokens[item * SEISMIC_TOKENS_STRIDE_0 + SEISMIC_TOKENS_STRIDE_1];
+                int token;
+                if (dense_tokens) {
+                    const int2 pair = reinterpret_cast<device const int2 *>(tokens)[item];
+                    token = pair.x;
+                    status = pair.y;
+                } else {
+                    token = tokens[item * SEISMIC_TOKENS_STRIDE_0];
+                    status = tokens[item * SEISMIC_TOKENS_STRIDE_0 + SEISMIC_TOKENS_STRIDE_1];
+                }
+                if (SEISMIC_DIM_V > 0) {
+                    const uint mapped = map[ulong(token) * SEISMIC_MAP_STRIDE_0];
+                    hashed = ulong(mapped);
+                    if (tid < kBlockThreads) smem_mapped[tid] = mapped;
+                } else {
+                    hashed = ulong(long(token));
+                }
+                if (tid < kBlockThreads) smem_stored[tid] = uint(token + 1);
             }
-            if (SEISMIC_DIM_V > 0) {
-                const uint mapped = map[ulong(token) * SEISMIC_MAP_STRIDE_0];
-                hashed = ulong(mapped);
-                if (tid < kBlockThreads) smem_mapped[tid] = mapped;
-            } else {
-                hashed = ulong(long(token));
-            }
-            if (tid < kBlockThreads) smem_stored[tid] = uint(token + 1);
         }
     }
 
@@ -125,13 +134,13 @@ kernel void ngram_rows(
 
     if (item >= launch_rows + SEISMIC_DIM_B) return;
     if (item >= launch_rows) {
-        publish_slot_window(slots, item - launch_rows, tokens, window, context, seismic_words);
+        publish_slot_window(slots, item - launch_rows, tokens, media_mask, window, context, seismic_words);
         return;
     }
 
     const long row = long(item);
     const ulong first = ulong(row) * kHeads;
-    if (slot_index == SEISMIC_DIM_B) {
+    if (slot_index == SEISMIC_DIM_B || blocked_row) {
         if (dense_rows) {
             if (kHeads % 2 == 0) {
                 device int4 *out4 = reinterpret_cast<device int4 *>(rows) + first / 2;
@@ -183,7 +192,7 @@ kernel void ngram_rows(
                 : SEISMIC_DIM_V > 0 ? ulong(smem_mapped[prev_tid]) : ulong(stored - 1u);
         } else {
             stored = local >= distance
-                ? stored_token(tokens, row - distance, seismic_words)
+                ? stored_token(tokens, media_mask, row - distance, seismic_words)
                 : source[ulong(taped + context + local - distance) * SEISMIC_WINDOW_STRIDE_1];
             cut = cut || stored == 0u || stored == boundary_stored;
             // A cut slot reads no map entry: its stored token may be none.

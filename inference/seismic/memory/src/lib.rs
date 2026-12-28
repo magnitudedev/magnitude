@@ -402,6 +402,294 @@ impl Drop for CodePages {
     }
 }
 
+/// An owned transient byte buffer for large host staging, transform, and
+/// quantization buffers that must return physical pages to the OS immediately
+/// on drop rather than lingering in the system `malloc` allocator (for example
+/// macOS 26/27 XZone `libmalloc`, where `free()` and
+/// `malloc_zone_pressure_relief` retain multi-GB freed weight buffers in
+/// `phys_footprint`).
+///
+/// Buffers smaller than [`Self::MMAP_THRESHOLD`] (1 MiB) use a plain `Vec<u8>`
+/// to avoid syscall overhead on tiny tensors; buffers at or above
+/// [`Self::MMAP_THRESHOLD`] allocate anonymous OS pages directly (`mmap` /
+/// `munmap` on Unix, `VirtualAlloc` / `VirtualFree` on Windows) so dropping
+/// immediately releases their physical pages back to the kernel.
+pub struct TransientBuffer {
+    storage: TransientStorage,
+    len: usize,
+}
+
+enum TransientStorage {
+    Heap(Vec<u8>),
+    Mapped { base: NonNull<u8>, mapped_len: usize },
+}
+
+// Plain owned bytes accessed only through `&self` / `&mut self`.
+unsafe impl Send for TransientBuffer {}
+unsafe impl Sync for TransientBuffer {}
+
+impl TransientBuffer {
+    /// Buffers of at least this byte length are backed directly by OS
+    /// anonymous pages rather than the system heap allocator.
+    pub const MMAP_THRESHOLD: usize = 1 << 20;
+
+    /// An empty buffer with zero allocation.
+    pub const fn new() -> Self {
+        Self {
+            storage: TransientStorage::Heap(Vec::new()),
+            len: 0,
+        }
+    }
+
+    /// A zero-initialized buffer of `len` bytes.
+    ///
+    /// For `len >= Self::MMAP_THRESHOLD`, maps anonymous zero pages directly
+    /// from the OS without touching the system `malloc` heap or pre-faulting.
+    pub fn zeroed(len: usize) -> Result<Self, AllocationFailure> {
+        if len < Self::MMAP_THRESHOLD {
+            let mut vec = Vec::new();
+            vec.try_reserve_exact(len)
+                .map_err(|_| AllocationFailure::OutOfMemory)?;
+            vec.resize(len, 0);
+            return Ok(Self {
+                storage: TransientStorage::Heap(vec),
+                len,
+            });
+        }
+        let (base, mapped_len) = Self::map_pages(len)?;
+        Ok(Self {
+            storage: TransientStorage::Mapped { base, mapped_len },
+            len,
+        })
+    }
+
+    /// An empty buffer pre-allocated to hold at least `capacity` bytes without
+    /// reallocating.
+    pub fn with_capacity(capacity: usize) -> Result<Self, AllocationFailure> {
+        if capacity < Self::MMAP_THRESHOLD {
+            let mut vec = Vec::new();
+            vec.try_reserve_exact(capacity)
+                .map_err(|_| AllocationFailure::OutOfMemory)?;
+            return Ok(Self {
+                storage: TransientStorage::Heap(vec),
+                len: 0,
+            });
+        }
+        let (base, mapped_len) = Self::map_pages(capacity)?;
+        Ok(Self {
+            storage: TransientStorage::Mapped { base, mapped_len },
+            len: 0,
+        })
+    }
+
+    /// Copy `src` into a fresh `TransientBuffer`.
+    pub fn from_slice(src: &[u8]) -> Result<Self, AllocationFailure> {
+        let mut buf = Self::zeroed(src.len())?;
+        buf.copy_from_slice(src);
+        Ok(buf)
+    }
+
+    fn map_pages(min_bytes: usize) -> Result<(NonNull<u8>, usize), AllocationFailure> {
+        let page = host::page()?;
+        let mapped_len = min_bytes
+            .max(1)
+            .checked_next_multiple_of(page)
+            .ok_or(AllocationFailure::Unrepresentable)?;
+        let base = host::map(mapped_len, page)?;
+        Ok((base, mapped_len))
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn capacity(&self) -> usize {
+        match &self.storage {
+            TransientStorage::Heap(vec) => vec.capacity(),
+            TransientStorage::Mapped { mapped_len, .. } => *mapped_len,
+        }
+    }
+
+    /// Whether this buffer is currently backed directly by OS anonymous pages
+    /// rather than the system heap allocator.
+    pub fn is_mapped(&self) -> bool {
+        matches!(self.storage, TransientStorage::Mapped { .. })
+    }
+
+    pub fn as_slice(&self) -> &[u8] {
+        match &self.storage {
+            TransientStorage::Heap(vec) => &vec[..self.len],
+            TransientStorage::Mapped { base, .. } => {
+                // SAFETY: `self.len <= mapped_len` and the mapping is owned by `self`
+                // and zero-initialized by the OS on allocation.
+                unsafe { std::slice::from_raw_parts(base.as_ptr(), self.len) }
+            }
+        }
+    }
+
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        match &mut self.storage {
+            TransientStorage::Heap(vec) => &mut vec[..self.len],
+            TransientStorage::Mapped { base, .. } => {
+                // SAFETY: `self.len <= mapped_len` and `&mut self` grants exclusive access.
+                unsafe { std::slice::from_raw_parts_mut(base.as_ptr(), self.len) }
+            }
+        }
+    }
+
+    /// Append `src` to this buffer, seamlessly promoting from heap to OS pages
+    /// if the total length reaches [`Self::MMAP_THRESHOLD`].
+    pub fn extend_from_slice(&mut self, src: &[u8]) -> Result<(), AllocationFailure> {
+        if src.is_empty() {
+            return Ok(());
+        }
+        let next_len = self
+            .len
+            .checked_add(src.len())
+            .ok_or(AllocationFailure::Unrepresentable)?;
+        match &mut self.storage {
+            TransientStorage::Heap(vec) if next_len < Self::MMAP_THRESHOLD => {
+                vec.try_reserve(src.len())
+                    .map_err(|_| AllocationFailure::OutOfMemory)?;
+                vec.extend_from_slice(src);
+                self.len = next_len;
+                return Ok(());
+            }
+            TransientStorage::Mapped { base, mapped_len } if next_len <= *mapped_len => {
+                // SAFETY: `self.len + src.len() <= mapped_len`; `base` is exclusively owned
+                // and disjoint from `src`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        src.as_ptr(),
+                        base.as_ptr().add(self.len),
+                        src.len(),
+                    );
+                }
+                self.len = next_len;
+                return Ok(());
+            }
+            _ => {}
+        }
+        let target_cap = next_len.max(self.capacity().saturating_mul(2));
+        let (base, mapped_len) = Self::map_pages(target_cap)?;
+        let mut next = Self {
+            storage: TransientStorage::Mapped { base, mapped_len },
+            len: next_len,
+        };
+        let existing = self.as_slice();
+        // SAFETY: `base` is a fresh mapping of `mapped_len >= next_len`, disjoint from
+        // `existing` and `src`.
+        unsafe {
+            if !existing.is_empty() {
+                std::ptr::copy_nonoverlapping(existing.as_ptr(), base.as_ptr(), existing.len());
+            }
+            std::ptr::copy_nonoverlapping(src.as_ptr(), base.as_ptr().add(existing.len()), src.len());
+        }
+        // Swapping drops the previous buffer immediately (unmapping any old `Mapped` storage).
+        std::mem::swap(self, &mut next);
+        Ok(())
+    }
+
+    /// Convert into a heap `Vec<u8>`. Prefer borrowing `&[u8]` where possible
+    /// so large buffers never touch the system heap allocator.
+    pub fn into_vec(mut self) -> Vec<u8> {
+        match &mut self.storage {
+            TransientStorage::Heap(vec) => {
+                self.len = 0;
+                std::mem::take(vec)
+            }
+            TransientStorage::Mapped { .. } => self.as_slice().to_vec(),
+        }
+    }
+}
+
+impl Default for TransientBuffer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::ops::Deref for TransientBuffer {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl std::ops::DerefMut for TransientBuffer {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        self.as_mut_slice()
+    }
+}
+
+impl AsRef<[u8]> for TransientBuffer {
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl AsMut<[u8]> for TransientBuffer {
+    fn as_mut(&mut self) -> &mut [u8] {
+        self.as_mut_slice()
+    }
+}
+
+impl Drop for TransientBuffer {
+    fn drop(&mut self) {
+        if let TransientStorage::Mapped { base, mapped_len } = self.storage {
+            // SAFETY: `base` and `mapped_len` came from `host::map` and are unmapped once here.
+            unsafe { host::unmap(base, mapped_len) };
+        }
+    }
+}
+
+impl std::fmt::Debug for TransientBuffer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TransientBuffer")
+            .field("len", &self.len)
+            .field("capacity", &self.capacity())
+            .field("mapped", &self.is_mapped())
+            .finish()
+    }
+}
+
+impl PartialEq for TransientBuffer {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for TransientBuffer {}
+
+impl PartialEq<[u8]> for TransientBuffer {
+    fn eq(&self, other: &[u8]) -> bool {
+        self.as_slice() == other
+    }
+}
+
+impl PartialEq<&[u8]> for TransientBuffer {
+    fn eq(&self, other: &&[u8]) -> bool {
+        self.as_slice() == *other
+    }
+}
+
+impl PartialEq<Vec<u8>> for TransientBuffer {
+    fn eq(&self, other: &Vec<u8>) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl PartialEq<TransientBuffer> for Vec<u8> {
+    fn eq(&self, other: &TransientBuffer) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
 /// Round `bytes` up to a positive multiple of `page`, returning `None` if
 /// `bytes == 0`, `page == 0`, or the product overflows `usize`.
 #[cfg(any(test, target_os = "linux", target_os = "windows"))]
@@ -1559,5 +1847,119 @@ mod thp_policy_tests {
             std::ptr::write_volatile(alias.as_ptr().add(64).cast::<u32>(), 0xCAFE_BABE);
             assert_eq!(std::ptr::read_volatile(shared.as_ptr().add(64).cast::<u32>()), 0xCAFE_BABE);
         }
+    }
+
+    #[test]
+    fn transient_buffer_uses_heap_below_threshold_and_os_pages_above() {
+        use super::TransientBuffer;
+
+        let empty = TransientBuffer::zeroed(0).unwrap();
+        assert!(empty.is_empty());
+        assert!(!empty.is_mapped());
+
+        let mut small = TransientBuffer::zeroed(64 * 1024).unwrap();
+        assert_eq!(small.len(), 64 * 1024);
+        assert!(!small.is_mapped());
+        assert!(small.iter().all(|&b| b == 0));
+        small[0] = 0x11;
+        small[64 * 1024 - 1] = 0x22;
+        assert_eq!(small[0], 0x11);
+        assert_eq!(small[64 * 1024 - 1], 0x22);
+
+        let large_len = TransientBuffer::MMAP_THRESHOLD + 12345;
+        let mut large = TransientBuffer::zeroed(large_len).unwrap();
+        assert_eq!(large.len(), large_len);
+        assert!(large.is_mapped());
+        assert!(large.capacity() >= large_len);
+        assert_eq!(large[0], 0);
+        assert_eq!(large[large_len - 1], 0);
+        for (i, byte) in large.iter_mut().enumerate() {
+            *byte = (i.wrapping_mul(31).wrapping_add(7)) as u8;
+        }
+        for (i, &byte) in large.iter().enumerate() {
+            assert_eq!(byte, (i.wrapping_mul(31).wrapping_add(7)) as u8);
+        }
+        drop(large);
+    }
+
+    #[test]
+    fn transient_buffer_extend_promotes_and_grows_across_threshold() {
+        use super::TransientBuffer;
+
+        let mut buf = TransientBuffer::with_capacity(1024).unwrap();
+        assert!(!buf.is_mapped());
+
+        let half = TransientBuffer::MMAP_THRESHOLD / 2 + 37;
+        let chunk_a = vec![0xAAu8; half];
+        let chunk_b = vec![0x55u8; half];
+        let chunk_c = vec![0x33u8; TransientBuffer::MMAP_THRESHOLD * 2];
+
+        buf.extend_from_slice(&chunk_a).unwrap();
+        assert!(!buf.is_mapped());
+        assert_eq!(buf.len(), half);
+
+        // Crossing MMAP_THRESHOLD promotes Heap -> Mapped seamlessly.
+        buf.extend_from_slice(&chunk_b).unwrap();
+        assert!(buf.is_mapped());
+        assert_eq!(buf.len(), half * 2);
+        assert!(buf[..half].iter().all(|&b| b == 0xAA));
+        assert!(buf[half..].iter().all(|&b| b == 0x55));
+
+        // Growing a Mapped buffer beyond its current mapping reallocates and unmaps cleanly.
+        buf.extend_from_slice(&chunk_c).unwrap();
+        assert!(buf.is_mapped());
+        assert_eq!(buf.len(), half * 2 + chunk_c.len());
+        assert!(buf[..half].iter().all(|&b| b == 0xAA));
+        assert!(buf[half..half * 2].iter().all(|&b| b == 0x55));
+        assert!(buf[half * 2..].iter().all(|&b| b == 0x33));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn transient_buffer_returns_physical_pages_immediately_on_macos() {
+        use super::TransientBuffer;
+
+        fn phys_footprint() -> u64 {
+            const RUSAGE_INFO_V4: libc::c_int = 4;
+            const PHYS_FOOTPRINT: usize = 2 + 7;
+            unsafe extern "C" {
+                fn proc_pid_rusage(
+                    pid: libc::c_int,
+                    flavor: libc::c_int,
+                    buffer: *mut libc::c_void,
+                ) -> libc::c_int;
+            }
+            let mut usage = [0u64; 2 + 35];
+            let rc = unsafe {
+                proc_pid_rusage(
+                    std::process::id() as libc::c_int,
+                    RUSAGE_INFO_V4,
+                    usage.as_mut_ptr().cast(),
+                )
+            };
+            assert_eq!(rc, 0, "proc_pid_rusage must succeed");
+            usage[PHYS_FOOTPRINT]
+        }
+
+        const SIZE: usize = 64 << 20; // 64 MiB
+        let before = phys_footprint();
+        let mut buf = TransientBuffer::zeroed(SIZE).unwrap();
+        assert!(buf.is_mapped());
+        // Touch every 4 KiB page with non-zero data so XNU physically backs all 64 MiB.
+        for offset in (0..SIZE).step_by(4096) {
+            buf[offset] = ((offset >> 12) as u8).wrapping_add(1);
+        }
+        let during = phys_footprint();
+        assert!(
+            during >= before + (SIZE as u64 / 2),
+            "expected phys_footprint to rise while 64 MiB buffer is live (before={before}, during={during})"
+        );
+        drop(buf);
+        let after = phys_footprint();
+        // Unmapping returns all 64 MiB immediately (allow small slack for parallel test threads).
+        assert!(
+            after + (SIZE as u64 / 2) <= during,
+            "dropping 64 MiB TransientBuffer must return physical pages immediately on macOS (before={before}, during={during}, after={after})"
+        );
     }
 }

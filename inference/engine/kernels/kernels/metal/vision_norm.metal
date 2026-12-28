@@ -22,10 +22,19 @@ kernel void vision_norm(device const float *source [[buffer(SEISMIC_BUFFER_SOURC
     uint lane [[thread_index_in_simdgroup]]) {
     threadgroup float partials[NORM_THREADS / 32];
     const uint g = uint(SEISMIC_DIM_G), h = uint(SEISMIC_DIM_H);
-    const uint from = SEISMIC_DIM_NO == 1 ? uint(order[row]) : row;
+    const int from_i32 = SEISMIC_DIM_NO == 1 ? order[row] : int(row);
     const uint cell = row / g, member = row % g;
     const bool interleave = int(SEISMIC_PARAM_INTERLEAVE) != 0;
     const ulong first = ulong(cell) * SEISMIC_RESULT_0_STRIDE_0 + (interleave ? member : ulong(member) * h);
+    if (from_i32 < 0) {
+        auto out = element::Out<output_element>(result).offset(first);
+        const ulong stride = interleave ? g : 1;
+        for (uint i = thread_index; i < h; i += NORM_THREADS) {
+            out.put(ulong(i) * stride, 0.0f);
+        }
+        return;
+    }
+    const uint from = uint(from_i32);
     const int centered_code = int(SEISMIC_PARAM_CENTERED);
     const int activation = int(SEISMIC_PARAM_ACTIVATION);
     if (centered_code < 0) {

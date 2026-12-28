@@ -25,8 +25,9 @@ fn dense_expand_rows<L: Isa, E: Elements>(
     let (gate_weight, up_weight, result) =
         (cx.arg_gate_weight(), cx.arg_up_weight(), cx.result_0());
     let (function, limit) = (cx.arg_activation(), functions::glu_limit(cx.dim_lb()));
-    let gate_scale = if cx.dim_gs() == 0 { 1.0 } else { cx.arg_gate_scale().get([0]) };
-    let up_scale = if cx.dim_us() == 0 { 1.0 } else { cx.arg_up_scale().get([0]) };
+    let (gate_scale_arg, up_scale_arg) = (cx.arg_gate_scale(), cx.arg_up_scale());
+    let gate_scale = functions::dense_scale(cx.dim_gs(), |r| gate_scale_arg.get([r]));
+    let up_scale = functions::dense_scale(cx.dim_us(), |r| up_scale_arg.get([r]));
     // SAFETY: the form launch (or the operand's producer) wrote every row before this launch.
     let normalized = unsafe { cx.scratch_rows().slice::<f32>(0, o * h) };
     let quantized = (cx.param_int8() == 1).then(|| unsafe {
@@ -41,7 +42,7 @@ fn dense_expand_rows<L: Isa, E: Elements>(
         quantized,
         |row, gate, up| {
             let out_slice = &mut buf[..rows.len()];
-            functions::glu_slice::<E::A>(function, limit, (gate_scale, up_scale), gate, up, out_slice);
+            functions::glu_slice_scaled::<E::A>(function, limit, rows.start, gate_scale, up_scale, gate, up, out_slice);
             // SAFETY: each work item writes its own columns of every row.
             let out = unsafe { result.span_mut([row, rows.start], rows.len()) };
             activation::store::<E::A>(out_slice, out);

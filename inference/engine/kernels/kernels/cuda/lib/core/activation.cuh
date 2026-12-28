@@ -8,6 +8,8 @@
 //     #define KERNEL_A SEISMIC_ELEMENT_A
 // so a header names only symbols every including entry has.
 
+#pragma once
+
 #include <seismic/element.cuh>
 
 namespace activation {

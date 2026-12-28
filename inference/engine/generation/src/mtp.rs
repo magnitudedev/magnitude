@@ -32,7 +32,7 @@
 //! pairs (`front.rs`).
 
 use crate::{
-    method::{DraftTail, OpenFeature, PendingRows},
+    method::{DevicePriming, DraftTail, OpenFeature, PendingRows},
     suffix::SuffixTable,
     DraftBudget, DraftCheckpoint, DraftController, DraftDecision, DraftLoad, DraftOutlook, Method,
     MethodCheckpoint, MethodCheckpointError, MethodChoice, MethodEffects, MethodRequirements,
@@ -44,7 +44,13 @@ use magnitude_executor::{
     LaunchDuration, Guess, GuessKind, Operation, Outcome, RequestId, SelectSpec, Selected,
     StreamedVerifyPrior, TokenId,
 };
-use std::{num::NonZeroUsize, sync::Arc};
+use std::{
+    num::NonZeroUsize,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+};
 
 #[derive(Clone, Debug)]
 pub struct Mtp {
@@ -55,7 +61,14 @@ pub struct Mtp {
     adaptive: Option<Arc<DraftLoad>>,
     /// Whether its generations decode in front passes ([`Self::fronting`]).
     fronting: bool,
-    defer_prefill_priming: Option<usize>,
+    /// Maximum rows any single `Operation::Head` emitted by this method may
+    /// carry (bound by the executor domain's `max_launch_rows`).
+    max_entry_rows: Option<usize>,
+    /// Whether non-closing prompt chunks defer host drafter priming until
+    /// prefill completes (e.g. drafter parked in host RAM or sharded mesh).
+    defer_prefill_priming: bool,
+    /// Shared runtime-yield flag for fronting MTP (`FrontState`) and adaptive `DraftLoad`.
+    yielded: Arc<AtomicBool>,
 }
 
 impl Mtp {
@@ -86,15 +99,24 @@ impl Mtp {
             },
             adaptive: None,
             fronting: false,
-            defer_prefill_priming: None,
+            max_entry_rows: None,
+            defer_prefill_priming: false,
+            yielded: Arc::new(AtomicBool::new(false)),
         })
+    }
+    /// Cap every emitted `Operation::Head` to at most `max_entry_rows` rows
+    /// without deferring prompt-chunk priming.
+    pub fn with_max_entry_rows(mut self, max_entry_rows: usize) -> Self {
+        let cap = max_entry_rows.max(1);
+        self.max_entry_rows = Some(self.max_entry_rows.map_or(cap, |prev| prev.min(cap)));
+        self
     }
     /// Defer prompt-chunk drafter priming until target prefill completes,
     /// flushing in batches of at most `max_entry_rows` so the drafter can stay
     /// parked in host RAM during wide single-stream target prefill.
     pub fn with_deferred_prefill_priming(mut self, max_entry_rows: usize) -> Self {
-        self.defer_prefill_priming = Some(max_entry_rows.max(1));
-        self
+        self.defer_prefill_priming = true;
+        self.with_max_entry_rows(max_entry_rows)
     }
     /// Draft and verify `budget` each round; its generated width must fit
     /// this load.
@@ -165,7 +187,12 @@ impl Method for Mtp {
         checkpoint: Option<&MethodCheckpoint>,
     ) -> Result<Box<dyn MethodState>, String> {
         if self.fronting {
-            return Ok(Box::new(FrontState::restore(checkpoint)?));
+            return Ok(Box::new(FrontState::restore_with_yield(
+                self.proposals,
+                self.max_entry_rows,
+                checkpoint,
+                self.yielded.clone(),
+            )?));
         }
         Ok(Box::new(DrafterState::restore(
             self.drafter,
@@ -173,6 +200,7 @@ impl Method for Mtp {
             self.proposals,
             self.budget,
             self.adaptive.clone(),
+            self.max_entry_rows,
             self.defer_prefill_priming,
             checkpoint,
         )?))
@@ -189,6 +217,23 @@ impl Method for Mtp {
         if let Some(adaptive) = &self.adaptive {
             adaptive.observe_launch_prices(prices);
         }
+    }
+    fn observe_drafter_yielded(&self, yielded: bool) {
+        self.yielded.store(yielded, Ordering::Relaxed);
+        if let Some(adaptive) = &self.adaptive {
+            adaptive.set_drafter_yielded(yielded);
+        }
+    }
+    fn observe_cover_reading(&self, cover_reading: bool) {
+        if let Some(adaptive) = &self.adaptive {
+            adaptive.observe_cover_reading(cover_reading);
+        }
+    }
+    fn draft_runtime_stats(&self) -> Option<crate::DraftRuntimeStats> {
+        self.adaptive.as_deref().map(DraftLoad::runtime_stats)
+    }
+    fn is_adaptive_draft(&self) -> bool {
+        self.fronting || self.adaptive.is_some()
     }
 }
 
@@ -372,6 +417,13 @@ impl HeadTransaction {
         &self.operation
     }
 
+    pub(crate) fn entered_rows(&self) -> usize {
+        match &self.operation {
+            Operation::Head { tokens, .. } => tokens.len(),
+            _ => unreachable!("HeadTransaction always wraps Operation::Head"),
+        }
+    }
+
     /// Its outcome, of exactly this transaction.
     pub(crate) fn reconcile(self, operation: &Operation, outcome: Outcome) -> Result<Drafted, String> {
         let (
@@ -462,6 +514,11 @@ enum OwnHistoryTail {
         tokens: Vec<TokenId>,
         features: FeatureRef,
     },
+    /// Level with the target's rows: a successor-dependent MTP head has
+    /// already entered this successor token with the preceding target row's
+    /// feature (e.g. flushed before resumed prefill so subsequent chunks prime
+    /// on the device without a boundary feature).
+    Entered(TokenId),
 }
 
 impl OwnHistoryTail {
@@ -475,7 +532,7 @@ impl OwnHistoryTail {
 
     fn pending_len(&self) -> usize {
         match self {
-            Self::Empty => 0,
+            Self::Empty | Self::Entered(_) => 0,
             Self::Unanchored(rows) | Self::Anchored(rows) => rows.tokens.len(),
             Self::AnchoredDevice { tokens, .. } => tokens.len(),
             Self::Open { pending, .. } => pending.as_ref().map_or(0, |rows| rows.tokens.len()),
@@ -488,7 +545,7 @@ impl OwnHistoryTail {
 
     fn host_bytes(&self) -> usize {
         match self {
-            Self::Empty | Self::AnchoredDevice { .. } => 0,
+            Self::Empty | Self::AnchoredDevice { .. } | Self::Entered(_) => 0,
             Self::Unanchored(rows) | Self::Anchored(rows) => rows.features.bytes().len(),
             Self::Open { pending, open } => {
                 pending
@@ -513,7 +570,7 @@ impl OwnHistoryTail {
             Open(&'a OpenFeature),
         }
         let (rows, kind) = match self {
-            Self::Empty | Self::Open { pending: None, .. } => return Ok(None),
+            Self::Empty | Self::Entered(_) | Self::Open { pending: None, .. } => return Ok(None),
             Self::Unanchored(rows) => (rows, Kind::Unanchored),
             Self::Anchored(rows) => (rows, Kind::Anchored),
             Self::AnchoredDevice { tokens, features } => {
@@ -702,18 +759,6 @@ impl RoundStage {
     fn has_transaction(&self) -> bool {
         matches!(self, Self::Entering { .. } | Self::Drafting(_))
     }
-
-    fn is_drafting(&self) -> bool {
-        matches!(
-            self,
-            Self::Entering {
-                resume_draft: Some(_),
-                ..
-            } | Self::ResumeDraft(_)
-                | Self::Drafting(_)
-                | Self::Proposed { .. }
-        )
-    }
 }
 
 #[derive(Clone)]
@@ -725,18 +770,21 @@ pub(crate) struct DrafterState {
     round: RoundStage,
     history: HistoryState,
     suffix: SuffixTable,
-    defer_prefill_priming: Option<usize>,
+    max_entry_rows: Option<usize>,
+    defer_prefill_priming: bool,
     priming_draft_from: Option<usize>,
 }
 
 impl DrafterState {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn restore(
         drafter: Drafter,
         proposals: usize,
         max_verify_proposals: usize,
         budget: DraftBudget,
         adaptive: Option<Arc<DraftLoad>>,
-        defer_prefill_priming: Option<usize>,
+        max_entry_rows: Option<usize>,
+        defer_prefill_priming: bool,
         checkpoint: Option<&MethodCheckpoint>,
     ) -> Result<Self, String> {
         let checkpoint = match checkpoint {
@@ -752,30 +800,50 @@ impl DrafterState {
                 )
             })?,
         };
-        // Only a head decoding in front passes enters past the target.
-        let DraftTail::Trailing { pending, open } = checkpoint.tail else {
-            return Err(format!("a drafting {} state enters no successor", drafter.name()));
-        };
         let history = match drafter {
             Drafter::TargetReadingMtp => {
                 // A head reading the target's history retains nothing at a
                 // boundary: the next chunk's closing feature selects its anchor.
-                if pending.is_some() || open.is_some() {
+                let DraftTail::Trailing {
+                    pending: None,
+                    open: None,
+                } = checkpoint.tail
+                else {
                     return Err(
                         "a head reading the target's history restores no feature rows".into(),
                     );
-                }
+                };
                 HistoryState::TargetReading {
                     position: checkpoint.position,
                     anchor: None,
                 }
             }
-            Drafter::Mtp | Drafter::DFlash => HistoryState::OwnHistory {
+            Drafter::Mtp => HistoryState::OwnHistory {
                 position: checkpoint.position,
-                // The next prompt chunk anchors it.
-                tail: OwnHistoryTail::from_trailing(pending, open),
+                // The next prompt chunk anchors it (or verifies the entered successor).
+                tail: match checkpoint.tail {
+                    DraftTail::Trailing { pending, open } => {
+                        OwnHistoryTail::from_trailing(pending, open)
+                    }
+                    DraftTail::Entered(token) => OwnHistoryTail::Entered(token),
+                },
                 skipped: checkpoint.skipped,
             },
+            Drafter::DFlash => {
+                // Only a successor-dependent MTP head enters past the target.
+                let DraftTail::Trailing { pending, open } = checkpoint.tail else {
+                    return Err(format!(
+                        "a drafting {} state enters no successor",
+                        drafter.name()
+                    ));
+                };
+                HistoryState::OwnHistory {
+                    position: checkpoint.position,
+                    // The next prompt chunk anchors it.
+                    tail: OwnHistoryTail::from_trailing(pending, open),
+                    skipped: checkpoint.skipped,
+                }
+            }
         };
         let max_verify_proposals = max_verify_proposals.max(proposals);
         let width = match adaptive {
@@ -799,6 +867,7 @@ impl DrafterState {
             round: RoundStage::Idle,
             history,
             suffix: SuffixTable::default(),
+            max_entry_rows,
             defer_prefill_priming,
             priming_draft_from: None,
         })
@@ -827,7 +896,7 @@ impl DrafterState {
         let HistoryState::OwnHistory { position, tail, .. } = &mut self.history else {
             return Ok(MethodEffects::default());
         };
-        let Some((to_enter, next_tail)) = tail.split_flush(keep, self.defer_prefill_priming)? else {
+        let Some((to_enter, next_tail)) = tail.split_flush(keep, self.max_entry_rows)? else {
             return Ok(MethodEffects::default());
         };
         let transaction = HeadTransaction::new(
@@ -872,6 +941,54 @@ impl DrafterState {
         let span = FeatureSpan::new(features, start, count).map_err(|error| error.to_string())?;
         reader.read(&span)
     }
+    fn is_drafter_yielded(&self) -> bool {
+        matches!(&self.width, WidthPolicy::Adaptive(control) if control.drafter_yielded())
+    }
+
+    fn take_proposed(&mut self, limit: usize) -> Option<(Vec<TokenId>, Vec<Guess>)> {
+        let RoundStage::Proposed {
+            proposal,
+            neural_len: _,
+            verified,
+        } = &mut self.round
+        else {
+            return None;
+        };
+        // The verified prefix is all a round may accept; trailing
+        // proposals beyond `count` run as front rows when the sealed
+        // `DecodePassPlan` picks `F > 0` on a fronting target graph.
+        let count = match (&mut self.width, *verified) {
+            (_, Some(verified)) => verified,
+            (WidthPolicy::Adaptive(control), None) => control.verify(limit),
+            (WidthPolicy::Fixed(budget), None) => budget.verified,
+        }
+        .min(proposal.len())
+        .min(limit);
+        *verified = Some(count);
+        let front_count = if count == 0 {
+            0
+        } else {
+            match &self.width {
+                WidthPolicy::Adaptive(control) => {
+                    control.sealed_plan().map_or(0, |plan| plan.front)
+                }
+                WidthPolicy::Fixed(_) => 0,
+            }
+            .min(proposal.len().saturating_sub(count))
+            .min(limit.saturating_sub(count))
+        };
+        Some((
+            proposal[..count].to_vec(),
+            proposal[count..count + front_count]
+                .iter()
+                .copied()
+                .map(|token| Guess {
+                    token,
+                    kind: GuessKind::Chained,
+                })
+                .collect(),
+        ))
+    }
 }
 
 impl MethodState for DrafterState {
@@ -879,26 +996,160 @@ impl MethodState for DrafterState {
         Box::new(self.clone())
     }
 
-    fn priming_position(&self) -> Option<usize> {
-        if self.defer_prefill_priming.is_some() {
+    fn suppresses_head_work(&self) -> bool {
+        self.is_drafter_yielded()
+    }
+
+    fn suspend_for_yield(&mut self) {
+        let dropped_tx = match std::mem::replace(&mut self.round, RoundStage::Idle) {
+            RoundStage::Entering { transaction, .. } => transaction.entered_rows(),
+            RoundStage::Drafting(_)
+            | RoundStage::ResumeDraft(_)
+            | RoundStage::Proposed { .. }
+            | RoundStage::Idle
+            | RoundStage::Declined => 0,
+        };
+        match &mut self.history {
+            HistoryState::TargetReading { anchor, .. } => {
+                *anchor = None;
+            }
+            HistoryState::OwnHistory { tail, skipped, .. } => {
+                let dropped_tail = tail.pending_len() + usize::from(tail.has_open());
+                *tail = OwnHistoryTail::Empty;
+                *skipped = skipped
+                    .checked_add(dropped_tx)
+                    .and_then(|s| s.checked_add(dropped_tail))
+                    .expect("drafter skipped rows overflow");
+            }
+        }
+        self.priming_draft_from = None;
+        if let WidthPolicy::Adaptive(control) = &mut self.width {
+            control.abort_round();
+        }
+    }
+
+    fn draft_summary(&self) -> Option<(&'static str, crate::DraftSummary)> {
+        match &self.width {
+            WidthPolicy::Adaptive(control) => Some((self.drafter.name(), control.summary())),
+            WidthPolicy::Fixed(_) => None,
+        }
+    }
+
+    fn device_priming(&self) -> Option<DevicePriming> {
+        if self.defer_prefill_priming || self.is_drafter_yielded() || !self.round.is_idle() {
             return None;
         }
         // A drafter without history has no entry to draft behind a chunk.
-        // Its history's positions trail the target's past a gap, and a
-        // device entry anchors at the target's (`Priming::draft_from`).
         match &self.history {
             HistoryState::OwnHistory {
                 position,
+                tail: OwnHistoryTail::Empty | OwnHistoryTail::Entered(_),
+                skipped,
+            } => Some(DevicePriming {
+                position: *position,
+                skipped: *skipped,
+                pairs_previous: false,
+            }),
+            HistoryState::OwnHistory {
+                position,
                 tail:
-                    OwnHistoryTail::Empty
-                    | OwnHistoryTail::Open {
+                    OwnHistoryTail::Open {
                         pending: None,
                         open: OpenFeature::Device(_),
                     },
-                skipped: 0,
-            } if self.round.is_idle() => Some(*position),
+                skipped,
+            } => Some(DevicePriming {
+                position: *position,
+                skipped: *skipped,
+                pairs_previous: true,
+            }),
             _ => None,
         }
+    }
+
+    fn prepare_prefill(
+        &mut self,
+        request: RequestId,
+        next_token: TokenId,
+        draft_from: usize,
+    ) -> Result<MethodEffects, String> {
+        if self.defer_prefill_priming || self.is_drafter_yielded() || !self.round.is_idle() {
+            return Ok(MethodEffects::default());
+        }
+        let HistoryState::OwnHistory {
+            position,
+            tail,
+            skipped,
+        } = &mut self.history
+        else {
+            return Ok(MethodEffects::default());
+        };
+        let draft_from = draft_from.saturating_sub(*skipped);
+        let (to_enter, next_tail) = match tail {
+            OwnHistoryTail::Empty
+            | OwnHistoryTail::Entered(_)
+            | OwnHistoryTail::Open {
+                pending: None,
+                open: OpenFeature::Device(_),
+            } => return Ok(MethodEffects::default()),
+            OwnHistoryTail::Unanchored(_)
+            | OwnHistoryTail::Open {
+                pending: Some(_),
+                open: OpenFeature::Device(_),
+            } => {
+                let Some(split) = tail.split_flush(0, self.max_entry_rows)? else {
+                    return Ok(MethodEffects::default());
+                };
+                split
+            }
+            OwnHistoryTail::Open {
+                pending,
+                open: OpenFeature::Host(_),
+            } => {
+                let pending_len = pending.as_ref().map_or(0, |rows| rows.tokens.len());
+                if self.max_entry_rows.is_some_and(|cap| pending_len >= cap) {
+                    let Some(split) = tail.split_flush(0, self.max_entry_rows)? else {
+                        return Ok(MethodEffects::default());
+                    };
+                    split
+                } else {
+                    let OwnHistoryTail::Open {
+                        pending,
+                        open: OpenFeature::Host(open_rows),
+                    } = std::mem::replace(tail, OwnHistoryTail::Empty)
+                    else {
+                        unreachable!()
+                    };
+                    let to_enter = PendingRows::joined(pending, vec![next_token], open_rows)?;
+                    let next_tail = if self.drafter == Drafter::Mtp {
+                        OwnHistoryTail::Entered(next_token)
+                    } else {
+                        OwnHistoryTail::Empty
+                    };
+                    (to_enter, next_tail)
+                }
+            }
+            OwnHistoryTail::Anchored(_) | OwnHistoryTail::AnchoredDevice { .. } => {
+                return Ok(MethodEffects::default());
+            }
+        };
+        let transaction = HeadTransaction::new(
+            request,
+            HeadPhase::Priming { draft_from },
+            to_enter,
+            *position,
+            Vec::new(),
+            self.drafter.form(),
+        )?;
+        let operation = transaction.operation().clone();
+        *tail = next_tail;
+        self.round = RoundStage::Entering {
+            transaction,
+            resume_draft: None,
+        };
+        Ok(MethodEffects {
+            operations: vec![operation],
+        })
     }
 
     fn prime(
@@ -912,11 +1163,40 @@ impl MethodState for DrafterState {
         reader: &mut dyn FeatureReader,
     ) -> Result<MethodEffects, String> {
         let is_idle = self.round.is_idle();
-        let priming_pos = self.priming_position();
+        let priming_pos = self.device_priming().map(|p| p.position);
         let name = self.drafter.name();
         self.suffix.push_tokens(tokens);
         if let Some(next) = next {
             self.suffix.push_token(next);
+        }
+        // Skip head feature reads and `Operation::Head` priming when either:
+        // - the drafter is runtime-yielded, or
+        // - this non-closing prefill chunk lies strictly outside the drafter's
+        //   finite sliding window (`features.is_none() && primed.is_none() && next.is_none()`).
+        // Both preserve zero-cost `PLD` suffix indexing and exact contiguous
+        // `skipped` accounting (`position + tail.rows() + skipped == target_position`).
+        let window_skipped = features.is_none() && primed.is_none() && next.is_none();
+        if self.is_drafter_yielded() || window_skipped {
+            if !is_idle {
+                return Err(format!("{name} method already has unresolved work"));
+            }
+            match &mut self.history {
+                HistoryState::TargetReading { position, anchor } => {
+                    *position = position
+                        .checked_add(tokens.len())
+                        .ok_or_else(|| format!("{name} drafter position exhausted"))?;
+                    *anchor = None;
+                }
+                HistoryState::OwnHistory { tail, skipped, .. } => {
+                    let dropped = tail.pending_len() + usize::from(tail.has_open());
+                    *tail = OwnHistoryTail::Empty;
+                    *skipped = skipped
+                        .checked_add(dropped)
+                        .and_then(|s| s.checked_add(tokens.len()))
+                        .ok_or_else(|| format!("{name} drafter position exhausted"))?;
+                }
+            }
+            return Ok(MethodEffects::default());
         }
         let (keep, draft_from) = match &mut self.history {
             // Enter a committed target chunk into a head reading the target's
@@ -962,6 +1242,11 @@ impl MethodState for DrafterState {
                     if priming_pos != Some(*position) || primed > tokens.len() {
                         return Err(format!("{name} state cannot take a device-primed chunk"));
                     }
+                    if matches!(tail, OwnHistoryTail::Entered(token) if tokens.first() != Some(token)) {
+                        return Err(format!(
+                            "the chunk's first token differs from the successor {name} entered"
+                        ));
+                    }
                     let next_position = position
                         .checked_add(primed)
                         .ok_or_else(|| format!("{name} drafter position exhausted"))?;
@@ -1004,6 +1289,12 @@ impl MethodState for DrafterState {
                 let (mut pending, open_feature) =
                     match std::mem::replace(tail, OwnHistoryTail::Empty) {
                         OwnHistoryTail::Empty => (None, None),
+                        OwnHistoryTail::Entered(token) if token == first => (None, None),
+                        OwnHistoryTail::Entered(_) => {
+                            return Err(format!(
+                                "the chunk's first token differs from the successor {name} entered"
+                            ));
+                        }
                         OwnHistoryTail::Unanchored(pending) | OwnHistoryTail::Anchored(pending) => {
                             (Some(pending), None)
                         }
@@ -1046,7 +1337,7 @@ impl MethodState for DrafterState {
                             pending,
                             open: OpenFeature::Host(last),
                         };
-                        if self.defer_prefill_priming.is_some() {
+                        if self.defer_prefill_priming {
                             return Ok(MethodEffects::default());
                         }
                         (0, draft_from)
@@ -1054,59 +1345,32 @@ impl MethodState for DrafterState {
                 }
             }
         };
-        if self.defer_prefill_priming.is_some() {
-            self.priming_draft_from = Some(draft_from);
-        }
-        self.flush(request, keep, HeadPhase::Priming { draft_from }, None)
+        let effects = self.flush(request, keep, HeadPhase::Priming { draft_from }, None)?;
+        self.priming_draft_from = match &self.history {
+            HistoryState::OwnHistory { tail, .. } if tail.pending_len() > keep => Some(draft_from),
+            _ => None,
+        };
+        Ok(effects)
+    }
+
+    fn ready_proposals(&mut self, limit: usize) -> Option<(Vec<TokenId>, Vec<Guess>)> {
+        self.take_proposed(limit)
     }
 
     fn propose(&mut self, request: RequestId, selects: &[SelectSpec]) -> Propose {
+        if let Some((acceptable, front)) = self.take_proposed(selects.len()) {
+            return Propose::Tokens { acceptable, front };
+        }
         let entry_bound = self.entry_bound();
+        let yielded = self.is_drafter_yielded();
         let generated = match &mut self.round {
-            RoundStage::Proposed {
-                proposal,
-                neural_len: _,
-                verified,
-            } => {
-                // The verified prefix is all a round may accept; trailing
-                // proposals beyond `count` run as front rows when the sealed
-                // `DecodePassPlan` picks `F > 0` on a fronting target graph.
-                let count = match (&mut self.width, *verified) {
-                    (_, Some(verified)) => verified,
-                    (WidthPolicy::Adaptive(control), None) => control.verify(selects.len()),
-                    (WidthPolicy::Fixed(budget), None) => budget.verified,
-                }
-                .min(proposal.len())
-                .min(selects.len());
-                *verified = Some(count);
-                let front_count = if count == 0 {
-                    0
-                } else {
-                    match &self.width {
-                        WidthPolicy::Adaptive(control) => {
-                            control.sealed_plan().map_or(0, |plan| plan.front)
-                        }
-                        WidthPolicy::Fixed(_) => 0,
-                    }
-                    .min(proposal.len().saturating_sub(count))
-                    .min(selects.len().saturating_sub(count))
-                };
-                return Propose::Tokens {
-                    acceptable: proposal[..count].to_vec(),
-                    front: proposal[count..count + front_count]
-                        .iter()
-                        .copied()
-                        .map(|token| Guess {
-                            token,
-                            kind: GuessKind::Chained,
-                        })
-                        .collect(),
-                };
-            }
+            RoundStage::Proposed { .. } => unreachable!("handled above"),
             RoundStage::Declined | RoundStage::Entering { .. } | RoundStage::Drafting(_) => {
                 return Propose::empty();
             }
-            RoundStage::ResumeDraft(generated) if generated.get() <= selects.len() => *generated,
+            RoundStage::ResumeDraft(generated) if !yielded && generated.get() <= selects.len() => {
+                *generated
+            }
             stage @ (RoundStage::Idle | RoundStage::ResumeDraft(_)) => {
                 if selects.is_empty() {
                     return Propose::empty();
@@ -1125,7 +1389,10 @@ impl MethodState for DrafterState {
                     } => return Propose::empty(),
                     HistoryState::TargetReading { anchor: None, .. }
                     | HistoryState::OwnHistory {
-                        tail: OwnHistoryTail::Empty | OwnHistoryTail::Unanchored(_),
+                        tail:
+                            OwnHistoryTail::Empty
+                            | OwnHistoryTail::Unanchored(_)
+                            | OwnHistoryTail::Entered(_),
                         ..
                     } => {
                         let position = self.history.target_position();
@@ -1237,6 +1504,13 @@ impl MethodState for DrafterState {
                 }
             }
         };
+        let draft_entry_bound = match self.max_entry_rows {
+            Some(cap) => match self.drafter.form() {
+                DraftForm::Chained => entry_bound.min(cap.saturating_sub(generated.get().saturating_sub(1)).max(1)),
+                DraftForm::Block => entry_bound.min(cap),
+            },
+            None => entry_bound,
+        };
         let (position, device_pairs, host_pairs) = match &self.history {
             HistoryState::OwnHistory {
                 position,
@@ -1245,7 +1519,7 @@ impl MethodState for DrafterState {
             } => {
                 // Rounds that drafted nothing left their pairs pending: the drafter
                 // enters them now, then this round drafts from its anchor.
-                if rows.tokens.len() > entry_bound {
+                if rows.tokens.len() > draft_entry_bound {
                     let phase = self
                         .priming_draft_from
                         .map_or(HeadPhase::Generation, |draft_from| HeadPhase::Priming { draft_from });
@@ -1262,7 +1536,7 @@ impl MethodState for DrafterState {
                 tail: OwnHistoryTail::AnchoredDevice { tokens, features },
                 ..
             } => {
-                if tokens.len() > entry_bound {
+                if tokens.len() > draft_entry_bound {
                     let effects = self
                         .flush(request, 1, HeadPhase::Generation, Some(generated))
                         .expect("pending pairs slice by their own rows");
@@ -1277,7 +1551,10 @@ impl MethodState for DrafterState {
             HistoryState::TargetReading { anchor: None, .. }
             | HistoryState::OwnHistory {
                 tail:
-                    OwnHistoryTail::Empty | OwnHistoryTail::Unanchored(_) | OwnHistoryTail::Open { .. },
+                    OwnHistoryTail::Empty
+                    | OwnHistoryTail::Unanchored(_)
+                    | OwnHistoryTail::Open { .. }
+                    | OwnHistoryTail::Entered(_),
                 ..
             } => return Propose::empty(),
         };
@@ -1367,6 +1644,7 @@ impl MethodState for DrafterState {
             }
         }
         let entry_bound = self.entry_bound();
+        let yielded = self.is_drafter_yielded();
         let needs_maintenance = match &mut self.history {
             HistoryState::TargetReading { position, anchor } => {
                 if anchor
@@ -1377,7 +1655,7 @@ impl MethodState for DrafterState {
                         "{name} pending anchor differs from the verified anchor"
                     ));
                 }
-                let Some(features) = verification.features else {
+                let Some(features) = verification.features.filter(|_| !yielded) else {
                     *anchor = None;
                     *position = position
                         .checked_add(accepted)
@@ -1430,9 +1708,29 @@ impl MethodState for DrafterState {
                     }
                     _ => {}
                 }
+                if yielded {
+                    if matches!(tail, OwnHistoryTail::Entered(token) if *token != verification.inputs[0]) {
+                        return Err(format!(
+                            "{name} entered successor differs from the verified anchor"
+                        ));
+                    }
+                    let dropped = tail.pending_len() + usize::from(tail.has_open());
+                    *tail = OwnHistoryTail::Empty;
+                    *skipped = skipped
+                        .checked_add(dropped)
+                        .and_then(|s| s.checked_add(accepted))
+                        .ok_or_else(|| format!("{name} drafter position exhausted"))?;
+                    return Ok(MethodEffects::default());
+                }
                 // After a replay the last replayed row's feature selected the anchor.
                 let pending = match std::mem::replace(tail, OwnHistoryTail::Empty) {
                     OwnHistoryTail::Empty => None,
+                    OwnHistoryTail::Entered(token) if token == verification.inputs[0] => None,
+                    OwnHistoryTail::Entered(_) => {
+                        return Err(format!(
+                            "{name} entered successor differs from the verified anchor"
+                        ));
+                    }
                     OwnHistoryTail::Unanchored(pending) | OwnHistoryTail::Anchored(pending) => {
                         Some(pending)
                     }
@@ -1492,27 +1790,33 @@ impl MethodState for DrafterState {
             }
         };
         if needs_maintenance {
-            return self.flush(request, 1, HeadPhase::Generation, None);
+            let phase = self
+                .priming_draft_from
+                .map_or(HeadPhase::Generation, |draft_from| HeadPhase::Priming { draft_from });
+            let effects = self.flush(request, 1, phase, None)?;
+            if let HistoryState::OwnHistory { tail, .. } = &self.history {
+                if tail.pending_len() <= 1 {
+                    self.priming_draft_from = None;
+                }
+            }
+            return Ok(effects);
         }
         Ok(MethodEffects::default())
     }
 
-    /// A drafter whose feature costs the step nothing, or one without the
-    /// controller, takes every round's. Under the controller a fused-taps
-    /// drafter takes one only for the next round's draft: from a round that
-    /// drafted (its rows' successors are the next draft's pairs) or one
-    /// preparing to draft, so a round drafting nothing costs a plain step.
+    /// Publish target features on every round while the drafter is live in VRAM
+    /// (`!is_drafter_yielded()`), keeping own-history cross-attention drafters
+    /// (DFlash/DSpark and MTP) gap-free across temporary plain decode phases so
+    /// re-probing never suffers skipped-token KV blindness (`skipped > 0`).
+    /// When the drafter is runtime-yielded, suppresses feature publication
+    /// completely so plain decode pays zero tap/fusion overhead.
     fn taps(&self) -> bool {
-        match &self.width {
-            WidthPolicy::Adaptive(control) if self.drafter.fuses_taps() => {
-                self.round.is_drafting() || control.preparing()
-            }
-            _ => true,
-        }
+        !self.is_drafter_yielded()
     }
 
     fn publishes_behind(&self) -> bool {
-        self.drafter.fuses_taps()
+        !self.is_drafter_yielded()
+            && self.drafter.fuses_taps()
             && matches!(
                 &self.width,
                 WidthPolicy::Adaptive(control) if control.publishes_behind()
@@ -1648,6 +1952,7 @@ impl MethodState for DrafterState {
                 // pairs are all inside the prefix.
                 let tail = match tail {
                     OwnHistoryTail::Empty => DraftTail::EMPTY,
+                    OwnHistoryTail::Entered(token) => DraftTail::Entered(*token),
                     OwnHistoryTail::Unanchored(pending) => DraftTail::Trailing {
                         pending: Some(pending.clone()),
                         open: None,
@@ -1690,6 +1995,7 @@ impl MethodState for DrafterState {
         self.history.reset();
         self.suffix.clear();
         self.round = RoundStage::Idle;
+        self.priming_draft_from = None;
     }
 
     fn reclaimable(&self) -> u64 {

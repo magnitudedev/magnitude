@@ -360,6 +360,29 @@ def test_registry_gguf_artifact_reads_its_context_from_the_model_layer(tmp_path,
         prepare(Target(engine="ollama-mlx", reference=reference))
 
 
+def test_gguf_description_ignores_unknown_tensor_encodings(tmp_path):
+    import struct
+    from magnitude_bench.models import gguf_description
+
+    def pack_str(s: str) -> bytes:
+        b = s.encode("utf-8")
+        return struct.pack("<Q", len(b)) + b
+
+    path = tmp_path / "elastic.gguf"
+    # GGUF v3 header with 1 tensor (unknown ggml_type=10101 EQ1) and 3 KV pairs.
+    buf = bytearray(b"GGUF")
+    buf += struct.pack("<IQQ", 3, 1, 3)
+    buf += pack_str("general.architecture") + struct.pack("<I", 8) + pack_str("qwen4exp")
+    buf += pack_str("qwen4exp.context_length") + struct.pack("<II", 4, 262144)
+    buf += pack_str("general.file_type") + struct.pack("<II", 4, 0)
+    # Tensor info: name, n_dims=2, dims=[256, 256], ggml_type=10101 (EQ1), offset=0
+    buf += pack_str("blk.0.ffn_gate_exps.weight") + struct.pack("<IQQIQ", 2, 256, 256, 10101, 0)
+    path.write_bytes(bytes(buf))
+    context, meta = gguf_description(path)
+    assert context == 262144
+    assert meta == {"architecture": "qwen4exp", "file_type": 0}
+
+
 def test_ollama_prompt_identity_ignores_sampling_and_records_reported_context():
     body = {"messages": [{"role": "user", "content": "hello"}], "max_tokens": 256, "seed": 42}
     assert translate.prompt_identity(body) == translate.prompt_identity({**body, "seed": 7})

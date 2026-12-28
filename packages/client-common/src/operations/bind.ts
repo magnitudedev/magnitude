@@ -16,13 +16,15 @@ interface RpcIdentity {
 export const query = <I, A, E, R>(
   rpc: RpcIdentity,
   select: (client: MagnitudeClient) => (input: I) => Effect.Effect<A, E, R>,
-  options: Omit<Query.Options<I, A, E, R>, "effect" | "key"> = {}
+  options: Omit<Query.Options<I, A, E, R>, "effect" | "key"> & {
+    readonly key?: Query.Options<I, A, E, R>["key"];
+  } = {}
 ) =>
   Query.make(rpc._tag, {
     ...options,
     effect: (input: I) =>
       Effect.flatMap(MagnitudeClient, (client) => select(client)(input)),
-    key: Operation.payloadKey(rpc.payloadSchema),
+    key: options.key ?? Operation.payloadKey(rpc.payloadSchema),
   });
 
 export const mutation = <I, A, E, R, SE = never, SR = never>(

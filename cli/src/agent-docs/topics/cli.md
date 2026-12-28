@@ -42,15 +42,19 @@ magnitude status
 magnitude hardware
 magnitude devices list
 magnitude devices set <auto | device-numbers...>
-magnitude models list [--all]
+magnitude memory show
+magnitude memory set [--ram-max <size>] [--ram-reserve <size>] [--vram-max <size>] [--vram-reserve <size>] [--device <device>]
+magnitude memory reset [--device <device>]
+magnitude models list [--all] [--hidden]
 magnitude models recommend [--country <code>] [--limit <count>]
 magnitude models search <query> [--limit <count>] [--more <cursor>]
 magnitude models show <model-id | owner/repo[:QUANT] | huggingface-url>
-magnitude models pull <model-id | owner/repo[:QUANT] | huggingface-url> [--drafter auto|none|<drafter>] [--force] [--only projector|drafter]
+magnitude models pull <model-id | owner/repo[:QUANT] | huggingface-url> [--drafter auto|none|<drafter>] [--context auto|<size>] [--force] [--only projector|drafter]
 magnitude models cancel|rm <model-id>
 magnitude models load <model-id>
 magnitude models stop [model-id]
 magnitude models drafter <model-id> <auto | none | drafter>
+magnitude models context <model-id> [auto | <size>]
 magnitude models hide|unhide <model-id>
 magnitude models folders list
 magnitude models folders add|remove <path>
@@ -62,6 +66,7 @@ magnitude connections sync [harness]
 magnitude connections remove <harness>
 magnitude hf login|status|logout
 magnitude docs [topic-id]
+magnitude completion <bash|zsh|fish|powershell>
 ```
 
 Run `magnitude serve` to host inference in the foreground, or open the desktop app. While `serve`
@@ -91,12 +96,14 @@ Each command prints only the product information relevant to that operation. Col
 use borderless tables when the rows are directly comparable; detail commands use labeled fields.
 Exact model and harness IDs are always printed so their output can be used in later commands.
 
-Every `hardware`, `models`, and `hf` command accepts `--json` and then prints one JSON document
+Every `hardware`, `devices`, `memory`, `models`, and `hf` command accepts `--json` and then prints one JSON document
 of the same facts instead of text, with exact IDs, structured reasons a model can't run (with the
 engine's developer `detail`), and drafter verdicts. Optional fields are omitted when absent. Errors
 stay on stderr with a nonzero exit in both modes; with `--json` an error is one JSON document,
 `{"error": {"message": "...", "code": "..."}}`, whose `code` is a stable snake_case identifier. No command prompts or reads standard input: where
 a choice is needed it takes the app's default and prints what it chose.
+
+`memory` inspects and configures RAM and VRAM caps and reserves. Per-GPU limits set with `memory set --device <device>` replace the global `vram` default for that GPU rather than stacking with it; `memory show` lists each pool's active limit source, `memory reset --device <device>` clears a single GPU's override so it inherits the global default, and `memory reset` clears all limits.
 
 `models` finds, downloads, and runs models. `models recommend` lists the tested models for this
 computer at the quant chosen for each, with every quant of its ladder; `models search` searches

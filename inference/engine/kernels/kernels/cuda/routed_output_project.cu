@@ -12,6 +12,10 @@
 #define ROUTED_OUTPUT_GATHERED_ARRIVED(blocks, arrival, first, channels)
 #include "lib/routed/output.cuh"
 
+#ifdef SEISMIC_FORMING_ROUTED_OUTPUT_PROJECT_RHT_STAGE
+__global__ void routed_output_project_rht_stage(SEISMIC_KERNEL_PARAMS) { ROUTED_OUTPUT_RHT_STAGE_BODY }
+#endif
+
 #ifdef SEISMIC_FORMING_ROUTED_OUTPUT_PROJECT_STAGE
 __global__ void routed_output_project_stage(SEISMIC_KERNEL_PARAMS) { ROUTED_OUTPUT_STAGE_BODY }
 #endif

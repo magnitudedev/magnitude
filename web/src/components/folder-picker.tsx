@@ -13,7 +13,7 @@ import { SkeletonLine } from "./page-skeletons"
 
 
 /** Shows the native open dialog and calls back with the path chosen; nothing happens when the user cancels. */
-export type NativeOpenPath = (request: HostOpenPathRequest, onChosen: (path: string) => void) => void
+export type NativeOpenPath = (request: HostOpenPathRequest, onChosen: (path: string) => void, onFailure: () => void) => void
 
 /**
  * The desktop's native open dialog, present whenever the window has a native host on any OS; a
@@ -21,17 +21,20 @@ export type NativeOpenPath = (request: HostOpenPathRequest, onChosen: (path: str
  */
 export function useNativeOpenPath(): Option.Option<NativeOpenPath> {
   const session = useSession()
-  const run = useAtomSet(useMemo(() => Atom.fn(({ request, onChosen }: { request: HostOpenPathRequest; onChosen: (path: string) => void }) =>
+  const run = useAtomSet(useMemo(() => Atom.fn(([request, onChosen, onFailure]: Parameters<NativeOpenPath>) =>
     Option.match(session.openPathDialog, {
-      onNone: () => Effect.void,
-      onSome: open => open(request).pipe(Effect.flatMap(Option.match({ onNone: () => Effect.void, onSome: path => Effect.sync(() => onChosen(path)) }))),
+      onNone: () => Effect.sync(onFailure),
+      onSome: open => open(request).pipe(Effect.match({
+        onFailure,
+        onSuccess: path => { if (Option.isSome(path)) onChosen(path.value) },
+      })),
     })), [session]))
-  return Option.map(session.openPathDialog, () => (request, onChosen) => run({ request, onChosen }))
+  return Option.map(session.openPathDialog, () => (...args) => run(args))
 }
 
-/** The action that chooses a path: the native dialog when the window has one, else `onBrowse` opens the in-app browser. */
+/** Fall back to browsing in the app if the native dialog is unavailable or fails to open. Cancellation is final. */
 export const choosePath = (native: Option.Option<NativeOpenPath>, request: HostOpenPathRequest, onChosen: (path: string) => void, onBrowse: () => void) => () =>
-  Option.match(native, { onNone: onBrowse, onSome: open => open(request, onChosen) })
+  Option.match(native, { onNone: onBrowse, onSome: open => open(request, onChosen, onBrowse) })
 
 /**
  * Chooses a folder on the machine running Magnitude, which may not be the machine showing this

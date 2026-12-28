@@ -130,7 +130,7 @@ fn a_resize_ask_cancels_the_covers_queued_reads() {
     let outstanding = || residency::lock(&harness.watcher.state).prefetch.outstanding();
     eventually("the cover never read ahead", outstanding);
     let asking = shared.clone();
-    let shrink = std::thread::spawn(move || asking.shrink(Evicting::Landed, Candidates::one(1, vec![1]), None).map(drop));
+    let shrink = std::thread::spawn(move || asking.shrink(Evicting::Bank, Candidates::one(1, vec![1]), None).map(drop));
     eventually("the shrink waited for the cover's queued reads", || shrink.is_finished());
     shrink.join().unwrap().expect("the shrink is planned");
     assert!(shared.cover().reading, "the ask pauses the cover");
@@ -140,20 +140,118 @@ fn a_resize_ask_cancels_the_covers_queued_reads() {
     assert_eq!(shared.cover().begun, 1, "one cover, paused and resumed");
 }
 
-/// A host tier short of a record for every expert reads nothing ahead of
-/// use: there is no expert it must keep, so it fills by its misses and
-/// hints, and its records stay ready for them.
+/// End-to-end `HostOverflow` integration test (#460, #377): when pinned
+/// `HostTier` is capped below total experts and pageable `HostOverflow` holds
+/// the remaining capacity, idle warming populates `HostOverflow` round-robin
+/// across layers without clogging pinned `HostTier`'s empty slots or flipping
+/// full-tier cover state, and a demand miss for an overflow-resident expert
+/// restores directly from pageable RAM with zero SSD reads, byte-exact payload,
+/// and strict `HostTier ⊥ HostOverflow` disjointness.
 #[test]
-fn a_tier_short_of_every_expert_reads_nothing_ahead_of_use() {
-    // Two layers' 16 experts in one group, its tier of 15 records.
-    let harness = lending("not-covered", EXPERTS, 2, 2, 3 * STAGING, DECODE, 15, Placer::Tier, false);
-    std::thread::sleep(Duration::from_millis(50));
-    let kept = (0..2).flat_map(|layer| (0..EXPERTS).map(move |expert| (layer, expert)));
-    let tiered = kept.filter(|&(layer, expert)| harness.in_tier(layer, expert).is_some()).count();
-    assert_eq!(tiered, 0, "no expert is kept before a request");
-    let resolved = |layer: usize| harness.layers[layer].5.load(constants::POLICY_RESOLVED as usize);
-    let absentable = "a tier short of every expert leaves its layers' experts absentable";
-    assert_eq!((resolved(0), resolved(1)), (0, 0), "{absentable}");
+fn host_overflow_idle_warms_and_restores_demand_without_ssd_reads() {
+    // 2 layers of `EXPERTS` (= 16 experts total), staging = `3 * STAGING`
+    // (= 12, leaving cover room beyond demand reserve), pinned HostTier = 14
+    // (> 12 reserve -> 2 kept slots, and < 16 total -> partial `!covers()`),
+    // HostOverflow = 16 entries warmed round-robin across both layers while idle.
+    let harness = lending("overflow-e2e", EXPERTS, 1, 2, 3 * STAGING, DECODE, 14, Placer::Tier, false);
+    let shared = harness.watcher.shared().clone();
+    eventually("initial partial tier settles cover=false", || !shared.cover().reading);
+    let cover_before = shared.cover();
+    shared.overflow().set_capacities(&[2 * EXPERTS]);
+    shared.events().notify();
+
+    // Wait until idle warming fills pageable HostOverflow across both layers.
+    eventually("idle warmup populates HostOverflow beyond pinned HostTier", || {
+        shared.overflow().held_entries() >= 2 * EXPERTS
+    });
+    // Pinned HostTier remains unclogged and cover state never flips.
+    assert!(
+        (0..2).all(|l| (0..EXPERTS).all(|e| harness.in_tier(l, e).is_none())),
+        "HostOverflow idle warming must leave partial pinned HostTier empty for real prefill/decode seeding"
+    );
+    assert_eq!(
+        shared.cover(),
+        cover_before,
+        "HostOverflow idle warming must never flip full-tier cover state or bump regime_epoch"
+    );
+
+    let e0 = (0..EXPERTS)
+        .find(|&e| shared.overflow().contains((0, e)))
+        .expect("layer 0 must be warmed in HostOverflow");
+    let e1 = (0..EXPERTS)
+        .find(|&e| shared.overflow().contains((1, e)))
+        .expect("layer 1 must be warmed in HostOverflow");
+
+    let _ = shared.overflow().take_request_summary();
+
+    // Issue a real 2-layer decode demand step for overflow-resident experts:
+    // Look::post skips NVMe read_demand and Decode::resume restores directly
+    // from HostOverflow into pinned HostTier.
+    let step = harness.step();
+    harness.request_at(&step, 0, &[e0]);
+    harness.request_at(&step, 1, &[e1]);
+    step.complete().unwrap();
+
+    let summary_after = shared.overflow().take_request_summary();
+    assert!(
+        summary_after.hits >= 2 && summary_after.bytes_saved > 0,
+        "demand misses for overflow-resident experts must hit HostOverflow with 0 SSD reads: {summary_after:?}"
+    );
+    assert!(
+        harness.in_tier(0, e0).is_some() && harness.in_tier(1, e1).is_some(),
+        "restored experts must now be mapped in pinned HostTier"
+    );
+    assert!(
+        !shared.overflow().contains((0, e0)) && !shared.overflow().contains((1, e1)),
+        "restored experts must be removed from HostOverflow to keep HostTier ⊥ HostOverflow"
+    );
+    // Verify restored payload bytes match the stored file bytes exactly.
+    harness.tiering(0, &[e0]);
+    harness.tiering(1, &[e1]);
+}
+
+/// End-to-end eviction capture + zero-SSD restore test (#460, #377): when
+/// pinned `HostTier` evicts a cold `Host::Kept` expert via `refill_tier`,
+/// `capture_to_overflow` saves its converted bytes into `HostOverflow`, and a
+/// subsequent demand request restores it from RAM with zero SSD reads and
+/// byte-exact payload.
+#[test]
+fn host_overflow_captures_evicted_tier_record_and_restores_without_ssd_reads() {
+    // 1 layer of `EXPERTS` (= 8) experts, staging = `STAGING` (= 4, so idle
+    // warming has 0 room and every entry in HostOverflow comes strictly from
+    // eviction capture!), pinned HostTier = `STAGING + 2` (= 6: 4 reserve + 2
+    // kept), HostOverflow = 4 entries.
+    let harness = lending("overflow-evict", EXPERTS, 1, 1, STAGING, DECODE, (STAGING + 2) as u32, Placer::Tier, false);
+    let shared = harness.watcher.shared().clone();
+    shared.overflow().set_capacities(&[4]);
+
+    // Populate pinned HostTier via sequential demand requests exceeding its 2
+    // non-reserve kept slots so `refill_tier` evicts early experts and captures
+    // them into `HostOverflow`.
+    harness.request(&[0, 1]).complete().unwrap();
+    harness.request(&[2, 3]).complete().unwrap();
+    harness.request(&[4, 5]).complete().unwrap();
+    harness.request(&[6, 7]).complete().unwrap();
+
+    // At least one evicted expert must now live in HostOverflow (absent from
+    // pinned HostTier) via `capture_to_overflow`.
+    let captured = (0..EXPERTS)
+        .find(|&e| harness.in_tier(0, e).is_none() && shared.overflow().contains((0, e)))
+        .expect("evicted HostTier expert must be captured into HostOverflow");
+
+    let _ = shared.overflow().take_request_summary();
+    harness.request(&[captured]).complete().unwrap();
+
+    let summary = shared.overflow().take_request_summary();
+    assert!(
+        summary.hits >= 1 && summary.bytes_saved > 0,
+        "re-demanding evicted expert must hit HostOverflow with 0 SSD reads: {summary:?}"
+    );
+    assert!(
+        harness.in_tier(0, captured).is_some(),
+        "restored expert must be mapped in pinned HostTier"
+    );
+    harness.tiering(0, &[captured]);
 }
 
 /// A host tier whose records keep every expert only with its lent records
@@ -799,4 +897,180 @@ fn configure_owned_experts_marks_mirror_policy_dirty_and_syncs_policy_dev() {
     assert_eq!(words[POLICY_OWN_MASKED as usize], 0);
     assert_eq!(words[POLICY_OWN_START as usize], 0);
     assert_eq!(words[POLICY_OWN_END as usize], 0);
+}
+
+#[test]
+fn configure_owned_experts_on_whole_bank_does_not_panic_or_poison() {
+    use magnitude_kernels::constants::{POLICY_OWN_END, POLICY_OWN_MASKED, POLICY_OWN_START};
+
+    let harness = lending_bank(
+        "ep-whole-bank",
+        EXPERTS,
+        2 * EXPERTS as u64,
+        2,
+        STAGING,
+        DECODE,
+        2 * EXPERTS as u32,
+        Placer::Bank,
+        false,
+        0,
+        true,
+    );
+    harness
+        .watcher
+        .configure_owned_experts(Some((4, EXPERTS as u64)))
+        .expect("whole-bank EP ownership configuration must not panic or poison residency lock");
+    for layer in 0..2 {
+        assert_eq!(harness.layers[layer].5.load(POLICY_OWN_MASKED as usize), 1);
+        assert_eq!(harness.layers[layer].5.load(POLICY_OWN_START as usize), 4);
+        assert_eq!(harness.layers[layer].5.load(POLICY_OWN_END as usize), EXPERTS as i32);
+    }
+    harness
+        .watcher
+        .configure_owned_experts(None)
+        .expect("clearing EP ownership on whole bank must succeed");
+    assert!(harness.watcher.shared().fault().is_none());
+}
+
+/// Regression for #527 (0.3.30): right after prefill releases host memory
+/// (`memory released ... holding=Host`), `HostTier` compaction (`Slots::adopt`)
+/// leaves unsettled `AdoptFence`s on relocated slabs. When `expert-requests`
+/// runs `Residency::refill_tier()` (`capture_to_overflow`) or `Decode::resume()`
+/// (`HostOverflow` restore) inside `residency::lock` (`NoBlockingAllocationGuard`),
+/// neither path may call `AdoptFence::wait`:
+/// - `refill_tier()` skips capturing unsettled victims into `HostOverflow` and
+///   evicts them cleanly without panicking;
+/// - a demand request whose expert is in `HostOverflow` while the claimed
+///   `Host::Landing` slot has an unsettled `AdoptFence` declines the inline
+///   copy, falls through cleanly to the async landing path, and completes once
+///   the adoption fence settles.
+#[test]
+fn refill_tier_and_decode_overflow_never_call_adopt_fence_wait_under_residency_lock() {
+    use crate::experts::landing::TierTensor;
+    use crate::experts::overflow::OverflowPayload;
+    use crate::experts::source::{RecordStore, Records};
+
+    struct PooledStore {
+        store: Arc<seismic::SlabTensor>,
+        region: usize,
+    }
+
+    impl RecordStore for PooledStore {
+        fn view(&self, record: u64) -> Option<seismic::Tensor> {
+            self.store.slab_region(record as usize, self.region).unwrap()
+        }
+
+        fn holds(&self, record: u64) -> bool {
+            self.store.is_backed(record as usize)
+        }
+
+        fn count(&self) -> u64 {
+            self.store.capacity() as u64
+        }
+    }
+
+    // Host-tier watcher with 1 layer, 8 experts, 1 bank record, 6 tier records
+    // (`STAGING + 2`: 4 reserve + 2 kept, matching `host_overflow_captures_*`).
+    const TIER_SLOTS: usize = (STAGING + 2) as usize;
+    let harness = lending("adopt-fence-overflow", EXPERTS, 1, 1, STAGING, DECODE, TIER_SLOTS as u32, Placer::Tier, false);
+    let device = crate::test_support::open_backend(&seismic::Devices::discover(&[]).unwrap(), seismic::BackendName::Cpu).unwrap();
+    let charges = seismic::Charges::tally(&device);
+    let tier_count = {
+        let state = residency::lock(&harness.watcher.state);
+        state.core.groups[0].tier.as_ref().expect("Placer::Tier has a host tier").len()
+    };
+    let record_i32s = RECORD / 4;
+    let regions: Vec<seismic::SlabRegion> = (0..tier_count)
+        .map(|_| seismic::SlabRegion { element: seismic::Element::i32(), row_shape: vec![record_i32s] })
+        .collect();
+    let layout = seismic::SlabLayout::for_regions(1, TIER_SLOTS as u64, &regions).unwrap();
+    let granule = layout.slab_bytes.next_multiple_of(layout.slab_alignment);
+    let pool = seismic::Pool::open(&seismic::PoolCharges::one(&charges), seismic::Contract::Shared, granule, TIER_SLOTS as u64 * granule).unwrap();
+    let store = Arc::new(seismic::SlabTensor::in_pool(&charges, &pool, 1, TIER_SLOTS as u64, &regions).unwrap());
+    assert_eq!(store.add_slabs(TIER_SLOTS, seismic::SlabFill::Zeroed).unwrap(), (0..TIER_SLOTS).collect::<Vec<_>>());
+
+    let pooled_tier: Vec<TierTensor> = (0..tier_count)
+        .map(|region| {
+            let records = Records::pooled(
+                Arc::new(PooledStore { store: store.clone(), region }),
+                RECORD,
+            );
+            TierTensor::new(records, seismic::Element::i32(), seismic::Element::i32(), [1, record_i32s], RECORD).unwrap()
+        })
+        .collect();
+
+    // Swap group 0's tier to the pooled SlabTensor and activate HostOverflow.
+    {
+        let mut state = residency::lock(&harness.watcher.state);
+        state.core.groups[0].tier = Some(pooled_tier);
+        state.core.overflow.set_capacities(&[4]);
+        assert!(state.core.overflow.active());
+    }
+
+    // 1. Land experts 0..4 into the host tier so we have kept victims.
+    harness.request(&[0, 1]).complete().unwrap();
+    harness.request(&[2, 3]).complete().unwrap();
+    harness.retired();
+    harness.tier_ready();
+
+    // Attach unsettled AdoptFences to ALL tier slabs (simulating a concurrent
+    // `holding=Host` compaction pass via `Slots::adopt`).
+    let gates: Vec<_> = (0..TIER_SLOTS).map(|slot| store.attach_pending_adopt_for_test(slot)).collect();
+
+    // 2. Drive `Residency::refill_tier()` directly under `residency::lock`
+    //    (which holds `NoBlockingAllocationGuard`): `capture_to_overflow` must
+    //    skip unsettled slabs without panicking on `AdoptFence::wait`.
+    {
+        let mut state = residency::lock(&harness.watcher.state);
+        let mut grants = Vec::new();
+        for expert in 4..EXPERTS {
+            if let crate::experts::host_records::Claim::Taken(grant) = state.core.directory.claim_landing(
+                0,
+                expert,
+                0,
+                crate::experts::host_records::Taking::Out,
+                crate::experts::host_records::Refuses,
+            ) {
+                grants.push(grant);
+            }
+            if state.core.directory.refill_short() {
+                break;
+            }
+        }
+        assert!(state.core.directory.refill_short(), "claims must trigger refill_tier");
+        state.refill_tier();
+        // Release the synthetic grants so slots return cleanly.
+        for grant in grants {
+            state.core.directory.unlanded(0, crate::experts::directory::HostRecord(grant.record()));
+        }
+    }
+
+    // 3. Seed expert 7 in `HostOverflow` while all tier slabs still have
+    //    unsettled `AdoptFence`s, then request expert 7 through `expert-requests`:
+    //    `Decode::resume` must NOT panic inside `NoBlockingAllocationGuard`;
+    //    it must release the unsettled claim and fall through to async landing,
+    //    which completes cleanly once the adoption fences settle.
+    {
+        let state = residency::lock(&harness.watcher.state);
+        let payload = Arc::new(OverflowPayload {
+            tensors: (0..tier_count).map(|_| vec![0x3Cu8; RECORD as usize].into_boxed_slice()).collect(),
+        });
+        state.core.overflow.insert(0, (0, 7), payload, false);
+        assert!(state.core.overflow.contains((0, 7)));
+    }
+
+    // Publish the request without blocking on `file.answered`, give
+    // `expert-requests` a brief window to hit `Decode::resume` while the
+    // fences are still unsettled, then settle the fences so the async compute
+    // worker's `wait_adopted()` completes and publishes `FILE_ANSWER`.
+    let step = harness.step();
+    assert!(harness.ask_at(&step, 0, &[7]), "expert 7 must miss and ask the file");
+    std::thread::sleep(Duration::from_millis(30));
+    for gate in gates {
+        gate.settle();
+    }
+    let file = &harness.layers[0].1;
+    eventually("step's overflow-fallback request was never answered", || file.answered(step.sequence(), 0));
+    step.complete().expect("decode request must complete cleanly after unsettled AdoptFence fallback");
+    assert!(harness.watcher.shared().fault().is_none(), "expert-requests must not fault or panic");
 }

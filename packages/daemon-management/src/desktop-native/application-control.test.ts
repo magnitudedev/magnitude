@@ -26,11 +26,15 @@ describe("local application control", () => {
       const actions = yield* Ref.make<string[]>([])
       yield* serveApplicationControl(path, { snapshot: Effect.succeed(snapshot), login: () => Effect.die("Unexpected login request"), dispatch: () => Effect.die("Updates cannot show a window"),
         update: (action, targetVersion) => action === "download" ? new ApplicationUpdateControlFailed({ message: "Already prepared" })
-          : Effect.succeed({ state: ready, afterReply: Ref.update(actions, values => [...values, Option.isSome(targetVersion ?? Option.none()) ? `${action}:${Option.getOrThrow(targetVersion!)}` : action]) }),
+          : Effect.succeed({
+              state: ready,
+              ...(action === "install" ? { restarting: Option.isNone(targetVersion ?? Option.none()) } : {}),
+              afterReply: Ref.update(actions, values => [...values, Option.isSome(targetVersion ?? Option.none()) ? `${action}:${Option.getOrThrow(targetVersion!)}` : action]),
+            }),
       })
-      expect(yield* requestApplicationUpdate(path, "status")).toEqual(ready)
-      expect(yield* requestApplicationUpdate(path, "install")).toEqual(ready)
-      expect(yield* requestApplicationUpdate(path, "install", Option.some("0.3.16"))).toEqual(ready)
+      expect(yield* requestApplicationUpdate(path, "status")).toEqual({ state: ready })
+      expect(yield* requestApplicationUpdate(path, "install")).toEqual({ state: ready, restarting: true })
+      expect(yield* requestApplicationUpdate(path, "install", Option.some("0.3.16"))).toEqual({ state: ready, restarting: false })
       const refused = yield* requestApplicationUpdate(path, "download").pipe(Effect.either)
       expect(refused._tag).toBe("Left")
       if (refused._tag === "Left") expect(refused.left.message).toBe("Already prepared")

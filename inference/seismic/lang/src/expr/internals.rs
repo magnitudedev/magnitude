@@ -510,12 +510,22 @@ impl Arena {
     }
 
     fn intern(&mut self, node: Node, sort: Sort) -> u32 {
+        self.intern_with_known_total(node, sort, None)
+    }
+
+    fn intern_with_known_total(
+        &mut self,
+        node: Node,
+        sort: Sort,
+        known_op_total: Option<bool>,
+    ) -> u32 {
         if let Some(&i) = self.interned.get(&node) {
             return i;
         }
-        let unguarded_total = self.node_total(&node, &self.unguarded_total);
-        let total =
-            unguarded_total || self.node_total(&node, &self.total) || self.guarded_total(&node);
+        let unguarded_total = self.node_total(&node, &self.unguarded_total, known_op_total);
+        let total = unguarded_total
+            || self.node_total(&node, &self.total, known_op_total)
+            || self.guarded_total(&node);
         let free = self.node_free(&node);
         let i = u32::try_from(self.nodes.len())
             .unwrap_or_else(|_| panic!("ExprArena node identity space exhausted"));
@@ -567,7 +577,7 @@ impl Arena {
 
     /// Totality of `node` from its own operation and its children's recorded
     /// totality (`table`: `total` or `unguarded_total`).
-    fn node_total(&self, node: &Node, table: &[bool]) -> bool {
+    fn node_total(&self, node: &Node, table: &[bool], known_op_total: Option<bool>) -> bool {
         let child_total = |child: AnyExpr| table[self.index(child) as usize];
         if let Node::Unary {
             op: UnaryOp::ScalarIntegerDefined,
@@ -588,15 +598,15 @@ impl Arena {
             Node::ScalarInteger {
                 operation,
                 operands,
-            } => {
-                let types = operands
-                    .iter()
-                    .map(|operand| self.scalar_operand_dtype(*operand))
-                    .collect::<Vec<_>>();
-                reference_math::scalar_recipe(*operation, &types)
+            } => known_op_total.unwrap_or_else(|| {
+                let mut types = [DType::F32; 3];
+                for (slot, operand) in types.iter_mut().zip(operands.iter()) {
+                    *slot = self.scalar_operand_dtype(*operand);
+                }
+                reference_math::scalar_recipe(*operation, &types[..operands.len()])
                     .failures()
                     .is_empty()
-            }
+            }),
             Node::Unary {
                 op: UnaryOp::NatFromInt,
                 ..
@@ -1429,11 +1439,16 @@ impl Arena {
         operation: ScalarOp,
         operands: &[ScalarOperand],
     ) -> IntExpr {
-        let types = operands
-            .iter()
-            .map(|operand| self.scalar_operand_dtype(*operand))
-            .collect::<Vec<_>>();
-        let recipe = reference_math::scalar_recipe(operation, &types);
+        assert!(
+            operands.len() <= 3,
+            "scalar recipe operand arity exceeds maximum (3): {}",
+            operands.len()
+        );
+        let mut types = [DType::F32; 3];
+        for (slot, operand) in types.iter_mut().zip(operands.iter()) {
+            *slot = self.scalar_operand_dtype(*operand);
+        }
+        let recipe = reference_math::scalar_recipe(operation, &types[..operands.len()]);
         assert!(
             recipe.output().ty().is_int(),
             "scalar integer result must be I32/U32"
@@ -1455,18 +1470,19 @@ impl Arena {
             })
             .collect::<Option<Vec<_>>>();
         if let Some(inputs) = constants {
-            if let Ok(value) = reference_math::evaluate(&recipe, &inputs) {
+            if let Ok(value) = reference_math::evaluate(recipe, &inputs) {
                 return self.int_exact(scalar_integer_value(value));
             }
         }
         handle(
             self.id,
-            self.intern(
+            self.intern_with_known_total(
                 Node::ScalarInteger {
                     operation,
                     operands: operands.into(),
                 },
                 Sort::Int,
+                Some(recipe.failures().is_empty()),
             ),
         )
     }
@@ -4465,10 +4481,13 @@ impl<'a> Evaluator<'a> {
                         }
                     });
                 }
-                let types = inputs.iter().map(|value| value.dtype()).collect::<Vec<_>>();
-                let recipe = reference_math::scalar_recipe(operation, &types);
+                let mut types = [DType::F32; 3];
+                for (slot, value) in types.iter_mut().zip(inputs.iter()) {
+                    *slot = value.dtype();
+                }
+                let recipe = reference_math::scalar_recipe(operation, &types[..inputs.len()]);
                 let result =
-                    reference_math::evaluate(&recipe, &inputs).map_err(EvalError::ScalarFailure)?;
+                    reference_math::evaluate(recipe, &inputs).map_err(EvalError::ScalarFailure)?;
                 Val::Int(scalar_integer_value(result))
             }
             Node::Symbol(s) => self.symbol(*s)?,

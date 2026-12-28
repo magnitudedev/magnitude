@@ -45,16 +45,22 @@ pub fn slab_tensor(
     seismic::SlabTensor::in_pool(&seismic::Charges::tally(device), &slab_pool(device, &[layout]), rows_per_slab, logical_rows, regions).unwrap()
 }
 
-/// The ordinal of `E`'s Metal launch `launch`, its kernel `<entry>_<launch>`.
+/// The ordinal of `E`'s launch on `backend` named `<entry>_<launch>`.
 #[allow(dead_code)]
-pub fn metal_launch<E: seismic::Entry>(launch: &str) -> usize {
-    let native = seismic::generated::native_implementation_for_backend::<E>(seismic::BackendName::Metal)
+pub fn backend_launch<E: seismic::Entry>(backend: seismic::BackendName, launch: &str) -> usize {
+    let native = seismic::generated::native_implementation_for_backend::<E>(backend)
         .expect("the kernel bundle decodes")
-        .unwrap_or_else(|| panic!("`{}` has a Metal implementation", E::NAME));
+        .unwrap_or_else(|| panic!("`{}` has a {backend:?} implementation", E::NAME));
     let kernel = format!("{}_{launch}", E::NAME);
     native
         .launches
         .iter()
         .position(|candidate| candidate.kernel == kernel)
-        .unwrap_or_else(|| panic!("`{}` has no Metal launch `{kernel}`", E::NAME))
+        .unwrap_or_else(|| panic!("`{}` has no {backend:?} launch `{kernel}`", E::NAME))
+}
+
+/// The ordinal of `E`'s Metal launch `launch`, its kernel `<entry>_<launch>`.
+#[allow(dead_code)]
+pub fn metal_launch<E: seismic::Entry>(launch: &str) -> usize {
+    backend_launch::<E>(seismic::BackendName::Metal, launch)
 }

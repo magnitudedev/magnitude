@@ -6,6 +6,84 @@ use seismic_compiler::errors::{ExecutionError, InvocationError};
 use seismic_lang::registry::BackendName;
 use std::fmt;
 
+/// Upper bound on concurrent Vulkan pipeline-compilation workers.
+///
+/// Vulkan driver backends (Mesa ANV `brw_fs`, Mesa RADV ACO/LLVM, AMD LLPC)
+/// can allocate multi-gigabyte compiler scratch and saturate host CPU cores
+/// per concurrent `vkCreateComputePipelines` call, freezing interactive
+/// laptops during first-load shader formation (Issue #724). Capping Vulkan
+/// concurrency at 4 workers preserves parallel shader formation while bounding
+/// peak compiler RAM and preserving desktop CPU headroom.
+const VULKAN_MAX_FORMATION_WORKERS: usize = 4;
+
+/// Maximum concurrent program-formation workers safe for `backend` given
+/// `host_threads` and live OS-managed host RAM availability
+/// (`os_available_bytes`).
+///
+/// Vulkan (`glslang` + `spirv-tools` + driver pipeline compilation) and CUDA
+/// (`nvrtc` / `ptxas`) hold substantial host RAM per concurrent compile
+/// thread. On high-core-count machines with tight OS-visible RAM (such as
+/// asymmetric BIOS-split Windows APUs with 32 threads and 32 GiB OS RAM) or
+/// heavy Mesa ANV/RADV drivers (Issue #724), running too many compilers
+/// simultaneously exhausts OS RAM or locks up the desktop. Reserving
+/// `min(os_available / 4, 4 GiB)` for the OS, sizing each concurrent compiler
+/// at 3 GiB (Vulkan, capped at [`VULKAN_MAX_FORMATION_WORKERS`]) or 1 GiB
+/// (CUDA), prevents host OOM and desktop stalls while keeping Metal and CPU
+/// unchanged.
+pub fn formation_worker_count(
+    host_threads: usize,
+    os_available_bytes: u64,
+    backend: BackendName,
+) -> usize {
+    let host_threads = host_threads.max(1);
+    let (per_worker, max_workers) = match backend {
+        BackendName::Vulkan => (3 << 30, VULKAN_MAX_FORMATION_WORKERS),
+        BackendName::Cuda => (1 << 30, host_threads),
+        BackendName::Metal | BackendName::Cpu => return host_threads,
+    };
+    let os_reserve = (os_available_bytes / 4).min(4 << 30);
+    let usable = os_available_bytes.saturating_sub(os_reserve);
+    let affordable = usize::try_from(usable / per_worker).unwrap_or(usize::MAX);
+    affordable.clamp(1, host_threads.min(max_workers))
+}
+
+#[cfg(test)]
+mod formation_worker_tests {
+    use super::*;
+
+    /// Issues #568 and #724: high-core-count machines with tight OS-visible RAM
+    /// or heavy Vulkan driver compilers (Mesa ANV/RADV, AMD LLPC) must bound
+    /// concurrent Vulkan/CUDA shader compilers by live OS RAM (and cap Vulkan
+    /// at `VULKAN_MAX_FORMATION_WORKERS`) while leaving Metal/CPU unchanged.
+    #[test]
+    fn formation_worker_count_bounds_vulkan_and_cuda_by_os_ram() {
+        const GIB: u64 = 1 << 30;
+        // 32-thread laptop/APU with 20 GiB free OS RAM:
+        // reserve 4 GiB -> 16 GiB usable -> 4 Vulkan compilers (capped), 16 CUDA compilers.
+        assert_eq!(formation_worker_count(32, 20 * GIB, BackendName::Vulkan), 4);
+        assert_eq!(formation_worker_count(32, 20 * GIB, BackendName::Cuda), 16);
+
+        // Tight 8 GiB free OS RAM: reserve 2 GiB -> 6 GiB usable -> 2 Vulkan, 6 CUDA.
+        assert_eq!(formation_worker_count(32, 8 * GIB, BackendName::Vulkan), 2);
+        assert_eq!(formation_worker_count(32, 8 * GIB, BackendName::Cuda), 6);
+
+        // Critical 2 GiB free OS RAM: floors at 1.
+        assert_eq!(formation_worker_count(32, 2 * GIB, BackendName::Vulkan), 1);
+        assert_eq!(formation_worker_count(32, 2 * GIB, BackendName::Cuda), 1);
+
+        // Ample 96 GiB free OS RAM: Vulkan stays bounded at 4; CUDA keeps all 32.
+        assert_eq!(formation_worker_count(32, 96 * GIB, BackendName::Vulkan), 4);
+        assert_eq!(formation_worker_count(32, 96 * GIB, BackendName::Cuda), 32);
+
+        // Small core count below Vulkan cap respects host_threads.
+        assert_eq!(formation_worker_count(2, 96 * GIB, BackendName::Vulkan), 2);
+
+        // Metal and CPU are unaffected by the Vulkan/CUDA compiler cap.
+        assert_eq!(formation_worker_count(32, 8 * GIB, BackendName::Metal), 32);
+        assert_eq!(formation_worker_count(32, 8 * GIB, BackendName::Cpu), 32);
+    }
+}
+
 /// A stable, immutable host mapping lent to a device. The owner is retained
 /// by backend storage through every submission that reads the mapping.
 #[derive(Clone)]
@@ -61,6 +139,69 @@ pub enum CallError {
         issue: Box<CallError>,
         fence: ExecutionError,
     },
+}
+
+impl CallError {
+    /// The memory-capacity refusal `(required, available)` carried by this call
+    /// error, if any.
+    pub fn capacity_refusal(&self) -> Option<(u64, u64)> {
+        match self {
+            Self::Invocation(error) => error.capacity_refusal(),
+            Self::Execution(error) => error.capacity_refusal(),
+            Self::Workflow(error) => error.capacity_refusal(),
+            Self::Unfenced { issue, fence } => {
+                issue.capacity_refusal().or_else(|| fence.capacity_refusal())
+            }
+            Self::Output(_) => None,
+        }
+    }
+
+    /// Whether this call failure came from a terminal logical-device loss
+    /// (`ExecutionError::DeviceLost`).
+    pub fn is_device_lost(&self) -> bool {
+        match self {
+            Self::Execution(error) => error.is_device_lost(),
+            Self::Workflow(error) => error.is_device_lost(),
+            Self::Unfenced { issue, fence } => issue.is_device_lost() || fence.is_device_lost(),
+            Self::Invocation(_) | Self::Output(_) => false,
+        }
+    }
+}
+
+/// Outcome of waiting on a submitted native graph completion, separating
+/// whether all committed device work is proven drained (quiesced) from whether
+/// the submission itself succeeded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CompletionOutcome {
+    /// Every committed operation completed without error.
+    Completed,
+    /// Every committed operation is proven drained (quiesced) on the device,
+    /// and the submission itself failed or was transiently refused (for example
+    /// a partial-issue refusal whose committed prefix fenced cleanly, a Vulkan
+    /// submission whose prior work drained before `transient_refusals` reported
+    /// `DeviceRefused`, or a Metal command buffer that ended with
+    /// `OutOfMemory`).
+    DrainedWithError(CallError),
+    /// The device could not be proven drained (fence failure /
+    /// [`CallError::Unfenced`], [`ExecutionError::DeviceLost`], wait timeout,
+    /// or CUDA synchronize failure). Callers must treat in-flight device
+    /// resources as potentially live and poison affected tables.
+    Undrained(CallError),
+}
+
+impl CompletionOutcome {
+    /// Whether all committed device work is proven drained (quiesced).
+    pub fn is_drained(&self) -> bool {
+        !matches!(self, Self::Undrained(_))
+    }
+
+    /// Collapse into a plain `Result<(), CallError>`.
+    pub fn into_result(self) -> Result<(), CallError> {
+        match self {
+            Self::Completed => Ok(()),
+            Self::DrainedWithError(error) | Self::Undrained(error) => Err(error),
+        }
+    }
 }
 
 /// A caller-supplied native result does not match the checked entry contract.
@@ -546,6 +687,44 @@ pub enum TensorError {
     Execution(ExecutionError),
 }
 
+impl TensorError {
+    /// The memory-capacity refusal `(required, available)` carried by this
+    /// tensor error, if any.
+    pub fn capacity_refusal(&self) -> Option<(u64, u64)> {
+        match self {
+            Self::Execution(error) => error.capacity_refusal(),
+            _ => None,
+        }
+    }
+
+    /// Whether this tensor error came from a terminal logical-device loss.
+    pub fn is_device_lost(&self) -> bool {
+        match self {
+            Self::Execution(error) => error.is_device_lost(),
+            _ => false,
+        }
+    }
+}
+
+impl WorkflowError {
+    /// The memory-capacity refusal `(required, available)` carried by this
+    /// workflow error, if any.
+    pub fn capacity_refusal(&self) -> Option<(u64, u64)> {
+        match self {
+            Self::TensorView(error) => error.capacity_refusal(),
+            _ => None,
+        }
+    }
+
+    /// Whether this workflow error came from a terminal logical-device loss.
+    pub fn is_device_lost(&self) -> bool {
+        match self {
+            Self::TensorView(error) => error.is_device_lost(),
+            _ => false,
+        }
+    }
+}
+
 /// Why a 32-bit word of a view cannot be accessed in place by the host
 /// (`load_acquire`, `store_release`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -744,6 +923,7 @@ pub mod device {
         pub(crate) info: Executor,
         pub(crate) topology: Arc<DeviceTopology>,
         pub(crate) memory: Arc<crate::memory::DeviceStores>,
+        pub(crate) memory_limits: Arc<seismic_topology::MemoryLimits>,
         pub(crate) capabilities: std::sync::OnceLock<Vec<String>>,
         pub(crate) kind: OpenedKind,
         /// The device's properties, described once by its backend when it
@@ -759,6 +939,9 @@ pub mod device {
         pub(crate) artifacts: Arc<crate::artifacts::ProgramStore>,
         /// Native submission order and CUDA graph replays.
         pub(crate) native: crate::native::NativeState,
+        /// Slab stores whose freed slots deferred absent-table repoints after a
+        /// device error, flushed before subsequent compute submissions.
+        pub(crate) pending_slab_repairs: crate::pool::PendingSlabRepairs,
         /// What the device's recorded graphs hold for their census,
         /// measured on opening where the driver takes it.
         pub(crate) graph_cost: seismic_compiler::graph_cost::GraphCost,
@@ -771,7 +954,116 @@ pub mod device {
                 crate::native::NativeHandoff,
             >,
         >,
+        /// Cached native implementation digests (`native::tune::implementation_digest`)
+        /// shared across tuning lookup (`Tuner::stored`) and search opening
+        /// (`UnitSearch::open`) so each unique `(entry, bindings, statics)`
+        /// renders and hashes its source once per device. Cleared by
+        /// [`Self::release_formation_cache`].
+        pub(crate) implementation_digests: std::sync::Mutex<
+            std::collections::HashMap<crate::native::ImplementationDigestKey, String>,
+        >,
+        /// Cached lowered logical entries and their compiled invocation/result/parameter
+        /// metadata (`native::cached_logical_entry`), shared across `NativePrepared::prepare`,
+        /// `launch_programs`, `implementation_digest`, and `UnitSearch::open_over`.
+        /// Cleared by [`Self::release_formation_cache`] so no lowered entry arenas
+        /// remain resident after model preparation.
+        pub(crate) logical_entries: std::sync::Mutex<
+            std::collections::HashMap<
+                crate::native::LogicalEntryKey,
+                Arc<crate::native::CachedLogicalEntry>,
+            >,
+        >,
+        /// Cached device-offered native implementations (`native::offered_cached`)
+        /// keyed by `(StableEntryId, ElementBindings)`. Cleared by
+        /// [`Self::release_formation_cache`].
+        pub(crate) offered_implementations: std::sync::Mutex<
+            std::collections::HashMap<
+                crate::native::LogicalEntryKey,
+                Option<Arc<seismic_lang::checked::OnDevice>>,
+            >,
+        >,
     }
+    /// Convert a driver-reported host-tier `(available, excess)` reading (Vulkan
+    /// non-device-local GTT / WDDM shared heap, or Windows WDDM CUDA
+    /// `DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL`) into [`crate::HostTierHeadroom`].
+    ///
+    /// Neither Linux CUDA (`cuMemHostRegister_v2`) nor Linux Vulkan
+    /// (`vkAllocateMemory` on `HOST_VISIBLE` / GTT heaps) uses POSIX `mlock(2)`,
+    /// so process `RLIMIT_MEMLOCK` (commonly 8 MiB under `systemd --user` or
+    /// non-root containers) never bounds host-tier headroom (#511).
+    fn host_tier_headroom_from_driver(
+        driver: Option<(u64, u64)>,
+    ) -> Option<crate::HostTierHeadroom> {
+        driver.map(|(available, excess)| crate::HostTierHeadroom { available, excess })
+    }
+
+    /// Derive a live unified CUDA grant `(left, device_local_left)` for a
+    /// split-carveout unified CUDA device (such as Windows WDDM RTX Spark N1X
+    /// with a 96 GiB DXGI GPU carve-out beside 30.5 GiB Windows host RAM,
+    /// Issue #630):
+    /// - `device_local_left` tracks only the genuinely unused bytes of the
+    ///   OS-unmanaged `dedicated` carve-out (bounded by both DXGI local
+    ///   headroom / usage and `cuMemGetInfo` usage) so allocated GPU carve-out
+    ///   memory and competing `dwm.exe` occupancy are never double-counted as
+    ///   phantom free host supply.
+    /// - `left` tracks overall live CUDA headroom across the device's full
+    ///   grant (`cuMemGetInfo().free_bytes`, bounded by live DXGI local
+    ///   headroom + any shared CUDA pool above `dedicated` so idle-process
+    ///   WDDM contention surfaces immediately).
+    /// - Returns `None` when `dedicated == 0` (non-carveout UMA CUDA such as
+    ///   Linux GB10) or when neither DXGI nor `cuMemGetInfo` answered.
+    pub(crate) fn cuda_carveout_grant(
+        dedicated: u64,
+        dxgi: Option<seismic_discovery::DxgiVideoMemory>,
+        cuda: Option<seismic_cuda::MemoryInfo>,
+    ) -> Option<crate::memory::Grant> {
+        if dedicated == 0 {
+            return None;
+        }
+        let dxgi = dxgi.filter(|d| d.budget > 0);
+        match (dxgi, cuda) {
+            (Some(d), Some(c)) => {
+                let cuda_used = c.total_bytes.saturating_sub(c.free_bytes);
+                let dxgi_headroom = d.headroom();
+                let device_local_left = dxgi_headroom
+                    .min(dedicated.saturating_sub(d.current_usage))
+                    .min(dedicated.saturating_sub(cuda_used))
+                    .min(c.free_bytes);
+                let dxgi_total_left = if d.budget <= dedicated {
+                    dxgi_headroom.saturating_add(c.total_bytes.saturating_sub(dedicated))
+                } else {
+                    dxgi_headroom
+                };
+                let left = c.free_bytes.min(dxgi_total_left);
+                Some(crate::memory::Grant {
+                    left,
+                    device_local_left: Some(device_local_left),
+                    max_block_left: None,
+                })
+            }
+            (Some(d), None) => {
+                let dxgi_headroom = d.headroom();
+                let device_local_left =
+                    dxgi_headroom.min(dedicated.saturating_sub(d.current_usage));
+                Some(crate::memory::Grant {
+                    left: dxgi_headroom,
+                    device_local_left: Some(device_local_left),
+                    max_block_left: None,
+                })
+            }
+            (None, Some(c)) => {
+                let cuda_used = c.total_bytes.saturating_sub(c.free_bytes);
+                let device_local_left = dedicated.saturating_sub(cuda_used).min(c.free_bytes);
+                Some(crate::memory::Grant {
+                    left: c.free_bytes,
+                    device_local_left: Some(device_local_left),
+                    max_block_left: None,
+                })
+            }
+            (None, None) => None,
+        }
+    }
+
     impl DeviceInner {
         /// The device did work, a submission or an allocation: its test
         /// ran there (`seismic_lang::registry::TestDevice::ran`).
@@ -789,6 +1081,15 @@ pub mod device {
         }
         pub fn info(&self) -> &Executor {
             &self.info
+        }
+        /// Configured RAM/VRAM limits active on the inventory this device was
+        /// opened from.
+        pub fn memory_limits(&self) -> &Arc<seismic_topology::MemoryLimits> {
+            &self.memory_limits
+        }
+        /// Fresh host RAM sample read with this device's configured host limits.
+        pub fn host_sample(&self) -> seismic_discovery::HostSample {
+            seismic_discovery::host_sample_with_limits(&self.memory_limits.host)
         }
         /// Process-unique monotonic identifier of this opened device.
         pub fn device_id(&self) -> u64 {
@@ -815,34 +1116,46 @@ pub mod device {
         pub fn is_wddm(&self) -> bool {
             self.info.is_wddm()
         }
-        /// Live headroom of a discrete device's non-device-local / shared
-        /// system heap (Vulkan GTT / WDDM shared heap, or Windows WDDM CUDA
-        /// `DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL`), keeping command-submission
-        /// headroom free; `None` on backends or platforms without a separate
-        /// driver-bounded host-tier heap.
-        pub fn host_tier_headroom(&self) -> Option<crate::HostTierHeadroom> {
+        /// Whether this opened logical device has observed a terminal device
+        /// loss (e.g. `VK_ERROR_DEVICE_LOST` from a GPU driver timeout / TDR).
+        pub fn is_lost(&self) -> bool {
             match &self.kind {
                 #[cfg(not(target_os = "macos"))]
-                OpenedKind::Vulkan(opened) => opened
-                    .service()
-                    .host_tier_room()
-                    .map(|(available, excess)| crate::HostTierHeadroom { available, excess }),
+                OpenedKind::Vulkan(opened) => opened.service().is_lost(),
+                OpenedKind::Cuda(_) | OpenedKind::Cpu(_) => false,
+                #[cfg(target_os = "macos")]
+                OpenedKind::Metal(_) => false,
+            }
+        }
+        /// Live headroom of a discrete device's driver-capped non-device-local /
+        /// shared system heap (Vulkan GTT / WDDM shared heap, Windows WDDM CUDA
+        /// `DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL`), keeping command-submission
+        /// headroom free; `None` on backends or platforms without a separate
+        /// driver-bounded host-tier aperture (#511).
+        pub fn host_tier_headroom(&self) -> Option<crate::HostTierHeadroom> {
+            let driver = match &self.kind {
+                #[cfg(not(target_os = "macos"))]
+                OpenedKind::Vulkan(opened) => opened.service().host_tier_room(),
                 OpenedKind::Cuda(opened) => {
                     let service = opened.service();
                     if service.memory_is_host() {
                         return None;
                     }
-                    let luid = service.luid()?;
-                    let info = seismic_discovery::dxgi_non_local_video_memory(luid)?;
-                    seismic_cuda::wddm_non_local_room(
-                        info.budget,
-                        info.current_usage,
-                        service.registered_host_bytes(),
-                    )
-                    .map(|(available, excess)| crate::HostTierHeadroom { available, excess })
+                    let registered = service.registered_host_bytes();
+                    service
+                        .luid()
+                        .and_then(seismic_discovery::dxgi_non_local_video_memory)
+                        .and_then(|info| {
+                            seismic_cuda::wddm_non_local_room(
+                                info.budget,
+                                info.current_usage,
+                                registered,
+                            )
+                        })
                 }
                 _ => None,
-            }
+            };
+            host_tier_headroom_from_driver(driver)
         }
         /// Live local VRAM budget and remaining headroom on a Windows WDDM
         /// discrete device (`DXGI_MEMORY_SEGMENT_GROUP_LOCAL` bounded by
@@ -860,7 +1173,7 @@ pub mod device {
             if !own_memory {
                 return None;
             }
-            match &self.kind {
+            let raw = match &self.kind {
                 OpenedKind::Cuda(opened) => {
                     let service = opened.service();
                     let dxgi = service.luid().and_then(seismic_discovery::dxgi_local_video_memory);
@@ -889,6 +1202,93 @@ pub mod device {
                         left: mb.heap_budget_bytes.saturating_sub(mb.heap_usage_bytes),
                     })
                 }
+                _ => None,
+            }?;
+            let limit = self
+                .memory_limits
+                .for_physical(&self.topology, self.info.physical());
+            let mut budget = raw.budget;
+            let mut left = raw.left;
+            if let Some(reserve) = limit.reserve_bytes {
+                budget = budget.saturating_sub(reserve);
+                left = left.saturating_sub(reserve);
+            }
+            if let Some(max_bytes) = limit.max_bytes {
+                budget = budget.min(max_bytes);
+                left = left.min(max_bytes.saturating_sub(self.allocated()));
+            }
+            Some(crate::DeviceLocalHeadroom { budget, left })
+        }
+        /// Dedicated OS-unmanaged carve-out bytes spanned by this unified
+        /// device's `DeviceOnly` placement (`StoreKind::DeviceMemory`), or `0`
+        /// on discrete devices and non-carveout UMA hosts (such as Linux GB10
+        /// or Apple Silicon).
+        fn unified_dedicated_carveout_bytes(&self) -> u64 {
+            let unified_host = self
+                .topology
+                .physical_device(self.info.physical())
+                .is_some_and(|physical| physical.memory() == seismic_topology::DeviceMemory::Host);
+            if !unified_host {
+                return 0;
+            }
+            self.info
+                .paths(seismic_topology::Contract::DeviceOnly)
+                .iter()
+                .filter_map(|id| self.topology.access_path(*id))
+                .filter(|path| {
+                    self.topology.store(path.store()).is_some_and(|store| {
+                        matches!(store.kind(), seismic_topology::StoreKind::DeviceMemory(_))
+                    })
+                })
+                .filter_map(|path| path.grant().map(|grant| grant.bytes.value))
+                .fold(0u64, u64::saturating_add)
+        }
+        /// Live GPU carve-out grant (`left`, `device_local_left`) for a
+        /// split-carveout unified CUDA device (`memory_is_host && dedicated > 0`,
+        /// e.g. Windows WDDM RTX Spark N1X with a 96 GiB GPU pool beside
+        /// 30.5 GiB Windows host RAM). Returns `None` on non-carveout UMA CUDA
+        /// (Linux GB10) where all memory is OS-managed host RAM tracked
+        /// directly by `HostSample`.
+        fn unified_cuda_carveout_grant(
+            &self,
+            opened: &crate::backends::CudaOpened,
+        ) -> Option<crate::memory::Grant> {
+            let dedicated = self.unified_dedicated_carveout_bytes();
+            if dedicated == 0 {
+                return None;
+            }
+            let service = opened.service();
+            let dxgi = service
+                .luid()
+                .and_then(seismic_discovery::dxgi_local_video_memory);
+            let cuda = service.memory_info().ok();
+            cuda_carveout_grant(dedicated, dxgi, cuda)
+        }
+        /// Live read-only unified device grant (`left`, `device_local_left`,
+        /// and optional `max_block_left`) on a unified Vulkan device or a
+        /// split-carveout unified CUDA device (`DeviceMemory::Host` with a
+        /// dedicated carve-out store) without mutating driver-memory charges,
+        /// for per-block elastic bank growth guards; `None` on discrete
+        /// devices, Metal, CPU, and non-carveout UMA CUDA (Linux GB10).
+        pub fn unified_heap_headroom(&self) -> Option<crate::memory::Grant> {
+            let unified_host = self
+                .topology
+                .physical_device(self.info.physical())
+                .is_some_and(|physical| physical.memory() == seismic_topology::DeviceMemory::Host);
+            if !unified_host {
+                return None;
+            }
+            match &self.kind {
+                #[cfg(not(target_os = "macos"))]
+                OpenedKind::Vulkan(opened) => {
+                    let h = opened.service().heap_headroom();
+                    Some(crate::memory::Grant {
+                        left: h.left,
+                        device_local_left: Some(h.device_local_left),
+                        max_block_left: Some(h.max_block_left),
+                    })
+                }
+                OpenedKind::Cuda(opened) => self.unified_cuda_carveout_grant(opened),
                 _ => None,
             }
         }
@@ -1025,10 +1425,48 @@ pub mod device {
         pub fn staff(&self, workers: Option<Arc<seismic_native_target::workers::Workers>>) {
             self.programs.staff(workers);
         }
+        /// Create a formation worker pool sized for this device's backend and
+        /// live OS-managed host RAM supply ([`formation_worker_count`]),
+        /// preventing high-core-count machines with tight OS-visible RAM (e.g.
+        /// asymmetric BIOS-split Windows APUs with 32 threads and 32 GiB OS
+        /// RAM) from running dozens of Vulkan/CUDA shader compilers
+        /// simultaneously into host OOM.
+        pub fn formation_workers(&self) -> Arc<seismic_native_target::workers::Workers> {
+            let host_threads = seismic_threads::share().get();
+            let sample = self.host_sample();
+            let clean = i64::try_from(sample.supply.clean_cache).unwrap_or(i64::MAX);
+            let os_available = u64::try_from(sample.supply.free_beyond_target.saturating_add(clean).max(0))
+                .unwrap_or(0);
+            let total = super::formation_worker_count(host_threads, os_available, self.info().backend());
+            let width = if total < host_threads {
+                total.saturating_sub(1).max(1)
+            } else {
+                host_threads
+            };
+            Arc::new(seismic_native_target::workers::Workers::new(width))
+        }
         /// Drop cached program-store lookup entries held by this device's
         /// program formers once load-time formation has completed.
         pub fn release_formation_cache(&self) {
             self.programs.release_formation_cache();
+            self.implementation_digests
+                .lock()
+                .expect("implementation-digest cache lock is never poisoned")
+                .clear();
+            self.logical_entries
+                .lock()
+                .expect("logical-entry cache lock is never poisoned")
+                .clear();
+            self.offered_implementations
+                .lock()
+                .expect("offered-implementation cache lock is never poisoned")
+                .clear();
+        }
+        /// Clear accumulated toolchain compile-time observations so optional
+        /// tuning search is not biased by parallel-contended mandatory census
+        /// shader compiles.
+        pub fn reset_compile_pricing(&self) {
+            self.programs.reset_compile_pricing();
         }
         /// Whether this device forms Metal tensor operations: what its
         /// executor reports ([`seismic_topology::Executor::forms_tensor_operations`]),
@@ -1120,7 +1558,15 @@ pub mod device {
         pub fn reconcile_driver_memory(&self) -> Option<crate::memory::Grant> {
             match &self.kind {
                 #[cfg(not(target_os = "macos"))]
-                OpenedKind::Vulkan(opened) => Some(crate::memory::Grant { left: opened.service().reconcile_driver_memory() }),
+                OpenedKind::Vulkan(opened) => {
+                    let h = opened.service().reconcile_driver_headroom();
+                    Some(crate::memory::Grant {
+                        left: h.left,
+                        device_local_left: Some(h.device_local_left),
+                        max_block_left: Some(h.max_block_left),
+                    })
+                }
+                OpenedKind::Cuda(opened) => self.unified_cuda_carveout_grant(opened),
                 #[cfg(target_os = "macos")]
                 OpenedKind::Metal(opened) => {
                     opened.service().request_residency();
@@ -1165,6 +1611,35 @@ pub mod device {
                 .first()
                 .expect("an opened executor places device storage");
             self.topology.access_path(*path).expect("a placement's path belongs to its topology").store()
+        }
+    }
+
+    #[cfg(test)]
+    mod host_tier_headroom_tests {
+        use super::host_tier_headroom_from_driver;
+
+        #[test]
+        fn driver_host_tier_headroom_passes_through_without_rlimit_memlock_clamp() {
+            const GIB: u64 = 1 << 30;
+            // Issue #511: Linux discrete Vulkan GTT (e.g. ~30.8 GiB on a 62 GiB host)
+            // and Windows WDDM non-local readings pass straight through without POSIX
+            // `RLIMIT_MEMLOCK` clamping (which defaults to 8 MiB under `systemd --user`).
+            assert_eq!(
+                host_tier_headroom_from_driver(Some((30 * GIB, 0))),
+                Some(crate::HostTierHeadroom {
+                    available: 30 * GIB,
+                    excess: 0,
+                })
+            );
+            assert_eq!(
+                host_tier_headroom_from_driver(Some((0, 2 * GIB))),
+                Some(crate::HostTierHeadroom {
+                    available: 0,
+                    excess: 2 * GIB,
+                })
+            );
+            // Linux discrete CUDA / unified devices without a separate driver aperture: unconstrained.
+            assert_eq!(host_tier_headroom_from_driver(None), None);
         }
     }
 }
@@ -3168,6 +3643,63 @@ pub mod tensor {
             self.write_whole(bytes, true)
         }
 
+        /// Write a canonical, contiguous tensor's bytes directly into its
+        /// host-addressed upload buffer (or a fallback staging buffer if the
+        /// storage has no host address), waiting for device work unless `idle`
+        /// holds none can be in flight.
+        pub(crate) fn write_with(
+            &self,
+            idle: bool,
+            expected_bytes: usize,
+            fill: impl FnOnce(&mut [u8]),
+        ) -> Result<(), TensorError> {
+            match &self.backing {
+                TensorBacking::Slabs { .. } => {
+                    return Err(TensorError::SlabLayout(
+                        "a direct upload requires one contiguous allocation".into(),
+                    ));
+                }
+                TensorBacking::Plain { .. } | TensorBacking::Upload { .. } => {}
+            }
+            if self.is_read_only() {
+                return Err(TensorError::HostRegion("mapped tensor is read-only".into()));
+            }
+            let canonical = crate::layout::canonical(self.representation, &self.extents)?;
+            let actual = u64::try_from(expected_bytes).unwrap_or(u64::MAX);
+            if actual != canonical.byte_len {
+                return Err(TensorError::HostByteLength {
+                    expected: canonical.byte_len,
+                    actual,
+                });
+            }
+            if self.strides != canonical.strides || self.byte_len != canonical.byte_len {
+                return Err(TensorError::HostRegion(
+                    "a direct upload requires a canonical contiguous tensor".into(),
+                ));
+            }
+            self.wait_adopted()?;
+            let _guard = match idle {
+                true => self
+                    .allocation
+                    .try_acquire(true)
+                    .expect("storage written as idle is used by no device work in flight"),
+                false => self.allocation.acquire(true)?,
+            };
+            if let Some(base) = self.host_address() {
+                let dst = unsafe { std::slice::from_raw_parts_mut(base.as_ptr(), expected_bytes) };
+                fill(dst);
+                // Drain per-core x86 write-combining buffers (`Contract::Upload`
+                // or mapped unified/ReBAR storage) before another thread submits
+                // device work reading this range.
+                std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+                return Ok(());
+            }
+            let mut staging = vec![0u8; expected_bytes];
+            fill(&mut staging);
+            self.allocation.storage().write(self.byte_offset, &staging)?;
+            Ok(())
+        }
+
         /// Write `bytes` into an unslabbed view, waiting for every device use
         /// of its storage unless `idle` holds none can be in flight.
         fn write_whole(&self, bytes: &[u8], idle: bool) -> Result<(), TensorError> {
@@ -4970,6 +5502,101 @@ pub mod kernel {
             pool.wait_release_idle();
             assert_eq!(tally.held(), absent, "stale cached SlabReach must not keep freed pool blocks alive");
             assert_eq!(logical.extents(), &[16, 2]);
+        }
+
+        #[test]
+        fn cuda_carveout_grant_tracks_live_dedicated_and_total_headroom() {
+            const GIB: u64 = 1 << 30;
+            let dedicated = 96 * GIB;
+            let cuda_total = 112 * GIB;
+
+            // Non-carveout UMA CUDA (Linux GB10) returns None.
+            assert!(super::super::device::cuda_carveout_grant(
+                0,
+                None,
+                Some(seismic_cuda::MemoryInfo { free_bytes: 100 * GIB, total_bytes: 120 * GIB }),
+            )
+            .is_none());
+
+            // NUMA-style DXGI LOCAL (96 GiB carve-out) + CUDA total (112 GiB), 24 GiB allocated.
+            let grant = super::super::device::cuda_carveout_grant(
+                dedicated,
+                Some(seismic_discovery::DxgiVideoMemory {
+                    budget: dedicated,
+                    current_usage: 24 * GIB,
+                }),
+                Some(seismic_cuda::MemoryInfo {
+                    free_bytes: 88 * GIB,
+                    total_bytes: cuda_total,
+                }),
+            )
+            .expect("split-carveout CUDA grant");
+            assert_eq!(grant.device_local_left, Some(72 * GIB));
+            assert_eq!(grant.left, 88 * GIB);
+
+            // External `dwm.exe` lowers DXGI local budget by 10 GiB while idle `cuMemGetInfo` lags.
+            let contended = super::super::device::cuda_carveout_grant(
+                dedicated,
+                Some(seismic_discovery::DxgiVideoMemory {
+                    budget: 86 * GIB,
+                    current_usage: 24 * GIB,
+                }),
+                Some(seismic_cuda::MemoryInfo {
+                    free_bytes: 88 * GIB,
+                    total_bytes: cuda_total,
+                }),
+            )
+            .expect("contended grant");
+            assert_eq!(contended.device_local_left, Some(62 * GIB));
+            assert_eq!(contended.left, 78 * GIB);
+
+            // UMA-style DXGI LOCAL reporting full 112 GiB pool: `device_local_left` still
+            // subtracts `current_usage` from `dedicated` (never double-counting the 16 GiB
+            // shared overlap already counted in Windows host RAM).
+            let uma_dxgi = super::super::device::cuda_carveout_grant(
+                dedicated,
+                Some(seismic_discovery::DxgiVideoMemory {
+                    budget: cuda_total,
+                    current_usage: 24 * GIB,
+                }),
+                Some(seismic_cuda::MemoryInfo {
+                    free_bytes: 88 * GIB,
+                    total_bytes: cuda_total,
+                }),
+            )
+            .expect("UMA DXGI grant");
+            assert_eq!(uma_dxgi.device_local_left, Some(72 * GIB));
+            assert_eq!(uma_dxgi.left, 88 * GIB);
+
+            // Once all 96 GiB of the carve-out are allocated, `device_local_left` hits 0
+            // so `with_dedicated_free` adds zero phantom free supply atop Windows host RAM.
+            let carveout_full = super::super::device::cuda_carveout_grant(
+                dedicated,
+                Some(seismic_discovery::DxgiVideoMemory {
+                    budget: dedicated,
+                    current_usage: dedicated,
+                }),
+                Some(seismic_cuda::MemoryInfo {
+                    free_bytes: 16 * GIB,
+                    total_bytes: cuda_total,
+                }),
+            )
+            .expect("full carveout grant");
+            assert_eq!(carveout_full.device_local_left, Some(0));
+            assert_eq!(carveout_full.left, 16 * GIB);
+
+            // CUDA-only fallback (no DXGI) still deducts `cuda_used` from `dedicated`.
+            let cuda_only = super::super::device::cuda_carveout_grant(
+                dedicated,
+                None,
+                Some(seismic_cuda::MemoryInfo {
+                    free_bytes: 88 * GIB,
+                    total_bytes: cuda_total,
+                }),
+            )
+            .expect("CUDA-only fallback grant");
+            assert_eq!(cuda_only.device_local_left, Some(72 * GIB));
+            assert_eq!(cuda_only.left, 88 * GIB);
         }
     }
 }

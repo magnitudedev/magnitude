@@ -25,7 +25,7 @@ const artifact = Schema.decodeUnknownSync(Schema.parseJson(ReleaseArtifactSchema
 const ids = ["cli", "acn", "icn-base", "cli-only"].map(kind => `${kind}-${hostId}`)
 if (hostId.startsWith("darwin-")) ids.push(`desktop-${hostId}`, `desktop-update-${hostId}`)
 if (hostId === "linux-arm64-gnu" || hostId === "linux-x64-gnu") ids.push(...linuxPackageFormats(hostId === "linux-arm64-gnu" ? "arm64" : "x64").map(format => `desktop-${hostId}-${format}`))
-if (hostId === "windows-x64-msvc") ids.push(`desktop-${hostId}`)
+if (hostId.startsWith("windows-")) ids.push(`desktop-${hostId}`)
 const artifacts = await Promise.all(ids.map(async (id) => {
   const metadata = Schema.decodeUnknownSync(Schema.parseJson(ReleaseArtifactSchema))(await readFile(resolve(root, `${id}.artifact.json`), "utf8"))
   if (metadata.id !== id || Number((await stat(resolve(root, metadata.filename))).size) !== metadata.bytes || await fileSha256(resolve(root, metadata.filename)) !== metadata.sha256) throw new Error(`Consumer received changed ${id} bytes`)
@@ -51,6 +51,7 @@ await smokeHostArchives(
   resolve(root, icnBaseArchive(hostId)),
   artifact,
   resolve(root, cliOnlyArchive(hostId)),
+  { skipExecution: false },
 )
 
 if (hostId.startsWith("darwin-")) await runAppleBuild(writeAppleConsumerReceipt(root, artifacts))

@@ -19,8 +19,8 @@ mod random;
 use random::Rng;
 
 use magnitude_kernels::{
-    vision_attention, vision_clamp, vision_gated_convolution, vision_linear, vision_norm,
-    vision_patch_stem, vision_pool, vision_position,
+    vision_attention, vision_clamp, vision_frame, vision_gated_convolution, vision_linear,
+    vision_norm, vision_patch_stem, vision_pool, vision_position,
 };
 use seismic::{Device, Element, NativeSpecialization, Tensor};
 use seismic_lang::{
@@ -91,6 +91,13 @@ impl Host {
             values.into_iter().map(|v| v as f32).collect(),
         )
     }
+    fn signed_ints(shape: &[usize], values: impl IntoIterator<Item = i32>) -> Self {
+        Self::new(
+            DType::I32,
+            shape,
+            values.into_iter().map(|v| v as f32).collect(),
+        )
+    }
     /// An optional operand of `count` rows (0 or 1) of `row` shape.
     fn rows(
         dtype: DType,
@@ -142,13 +149,18 @@ impl Host {
     }
 }
 
-/// The values of an f32 or f16 result.
+/// The values of an f32, f16 or bf16 result.
 fn read_values(tensor: &Tensor) -> Vec<f32> {
     let bytes = tensor.read_to_host().unwrap();
     if tensor.element() == Element::f16() {
         bytes
             .chunks_exact(2)
             .map(|b| f16_to_f32(u16::from_le_bytes(b.try_into().unwrap())))
+            .collect()
+    } else if tensor.element() == Element::bf16() {
+        bytes
+            .chunks_exact(2)
+            .map(|b| f32::from_bits(u32::from(u16::from_le_bytes(b.try_into().unwrap())) << 16))
             .collect()
     } else {
         bytes
@@ -498,6 +510,7 @@ fn linear_bounds(
     backend: seismic::BackendName,
     x: &Host,
     weight: &Host,
+    weight_element: Element,
     bias: &Host,
     residuals: &Host,
     gate: &Host,
@@ -511,7 +524,8 @@ fn linear_bounds(
         Float, Form, Library, Products, SILU_SLOPE, gamma, silu_evaluation, silu_f64,
     };
     let (m, k, n) = (x.shape[0], x.shape[1], weight.shape[0]);
-    let form = Form::matrix(backend, Float::F16, weight.element());
+    let act = Float::dense(x.element()).unwrap();
+    let form = Form::matrix(backend, act, weight_element);
     let out = Float::dense(Element::dense(output)).unwrap();
     let u = Float::F32.unit();
     let (native, host) = (Library::of(backend), Library::of(seismic::BackendName::Cpu));
@@ -677,6 +691,7 @@ fn linear_matches_its_portable_body() {
                 device.backend(),
                 &x,
                 &weight,
+                weight.element(),
                 &bias,
                 &residuals,
                 &gate,
@@ -735,6 +750,334 @@ fn linear_matches_its_portable_body() {
                 } else {
                     common::bound::assert_within(&label, &read_values(&result), &expected, &bounds);
                 }
+            }
+        }
+    }
+}
+
+struct PackedLinearCase {
+    source_name: &'static str,
+    repr_name: &'static str,
+    act: DType,
+    output: DType,
+    biased: bool,
+    residual: bool,
+    gated: bool,
+    clamped: bool,
+    activation: i32,
+    m: usize,
+    n: usize,
+    k: usize,
+    portable: bool,
+    seed: u64,
+}
+
+fn run_packed_linear_case(
+    module: &CheckedModule,
+    device: &Device,
+    charges: &seismic::Charges,
+    case: &PackedLinearCase,
+) {
+    let layout = device.backend().resident_layout();
+    let source = Element::named(case.source_name).unwrap();
+    let resident = Element::stored(case.repr_name, layout).unwrap();
+    let (nb, nr, ng, nc) = (
+        usize::from(case.biased),
+        usize::from(case.residual),
+        usize::from(case.gated),
+        usize::from(case.clamped),
+    );
+    let mut rng = Rng::new(case.seed);
+    let x = Host::random(case.act, &[case.m, case.k], 1.0, &mut rng);
+    let shape = [case.n as u64, case.k as u64];
+    let src_len = source.canonical_byte_len(&shape).unwrap() as usize;
+    let raw: Vec<u8> = (0..src_len)
+        .map(|_| (rng.symmetric().to_bits() >> 12) as u8)
+        .collect();
+    let raw = resident.finite_source(source, &shape, raw).unwrap();
+    let packed_bytes = resident.repack_host(source, &shape, &raw).unwrap();
+    let mut decoded_bytes = vec![0u8; case.n * case.k * 4];
+    source
+        .decode_f32_bytes_into_host(&shape, &raw, &mut decoded_bytes)
+        .unwrap();
+    let weight_vals: Vec<f32> = decoded_bytes
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    let weight_f32 = Host::new(DType::F32, &[case.n, case.k], weight_vals);
+    let bias = Host::rows(DType::F32, nb, &[case.n], 0.2, 0.0, &mut rng);
+    let residuals = Host::rows(DType::F32, nr, &[case.m, case.n], 1.0, 0.0, &mut rng);
+    let gate = Host::rows(case.act, ng, &[case.m, case.n], 1.0, 0.0, &mut rng);
+    let minimum = Host::new(DType::F32, &[nc], vec![-1.5; nc]);
+    let maximum = Host::new(DType::F32, &[nc], vec![1.0; nc]);
+
+    let expected = if case.portable {
+        interpret(
+            module,
+            "vision_linear",
+            &[
+                ("A", case.act),
+                ("W", DType::F32),
+                ("B", DType::F32),
+                ("Y", case.output),
+            ],
+            &[
+                Input::Tensor(&x),
+                Input::Tensor(&weight_f32),
+                Input::Tensor(&bias),
+                Input::Tensor(&residuals),
+                Input::Tensor(&gate),
+                Input::Tensor(&minimum),
+                Input::Tensor(&maximum),
+                Input::I32(case.activation),
+            ],
+        )
+    } else {
+        assert_eq!(case.activation, 0);
+        let mut expected = vec![0.0f32; case.m * case.n];
+        for row in 0..case.m {
+            let xr = &x.values[row * case.k..(row + 1) * case.k];
+            for col in 0..case.n {
+                let wr = &weight_f32.values[col * case.k..(col + 1) * case.k];
+                let mut sum = 0.0f32;
+                for j in 0..case.k {
+                    sum = xr[j].mul_add(wr[j], sum);
+                }
+                if case.biased {
+                    sum += bias.values[col];
+                }
+                if case.clamped {
+                    sum = sum.clamp(minimum.values[0], maximum.values[0]);
+                }
+                let at = row * case.n + col;
+                if case.gated {
+                    sum *= gate.values[at];
+                } else if case.residual {
+                    sum += residuals.values[at];
+                }
+                expected[at] = sum;
+            }
+        }
+        Host::new(case.output, &[case.m, case.n], expected).values
+    };
+
+    let bounds = linear_bounds(
+        device.backend(),
+        &x,
+        &weight_f32,
+        resident,
+        &bias,
+        &residuals,
+        &gate,
+        &minimum,
+        &maximum,
+        case.activation,
+        case.output,
+        &expected,
+    );
+    let weight_tensor = Tensor::from_host(charges, resident, &shape, &packed_bytes).unwrap();
+    let t = |host: &Host| host.tensor(device);
+    for int8 in int8_forms(device) {
+        let kernel = declared::prepared(
+            device,
+            &vision_linear::native_entry_with(vision_linear::Elements {
+                A: Element::dense(case.act),
+                W: resident,
+                B: bias.element(),
+                Y: Element::dense(case.output),
+            }),
+            &with_int8(
+                device,
+                specialization_on(
+                    device,
+                    &[
+                        ("N", case.n),
+                        ("K", case.k),
+                        ("NB", nb),
+                        ("NR", nr),
+                        ("NG", ng),
+                        ("NC", nc),
+                    ],
+                ),
+                int8,
+            ),
+        )
+        .unwrap();
+        let result = kernel
+            .call(charges, vision_linear::Args {
+                x: &t(&x),
+                weight: &weight_tensor,
+                bias: &t(&bias),
+                residual: &t(&residuals),
+                gate: &t(&gate),
+                minimum: &t(&minimum),
+                maximum: &t(&maximum),
+                activation: case.activation,
+            })
+            .unwrap()
+            .value;
+        let label = format!(
+            "packed vision_linear {:?} {} A{:?} NB{nb} NR{nr} NG{ng} NC{nc} act{} M{}xN{}xK{} INT8 {int8}",
+            device.backend(),
+            case.repr_name,
+            case.act,
+            case.activation,
+            case.m,
+            case.n,
+            case.k,
+        );
+        if int8 == 1 {
+            assert_int8_norm(&label, &read_values(&result), &expected);
+        } else {
+            common::bound::assert_within(&label, &read_values(&result), &expected, &bounds);
+        }
+    }
+}
+
+/// Packed quantized weights across direct (`q4g32`, `q8g32s`), hierarchical
+/// (`q4k` with multiple superblocks), and table-backed (`iq1s` exercising
+/// Vulkan staged tables) formats match the portable `vision_linear` body on
+/// every backend, across BF16 and F16 activations, gated/clamped/GELU/residual
+/// epilogues, multi-tile CUDA 128x128 boundaries, and CPU INT8 forms.
+#[test]
+fn packed_linear_matches_its_portable_body() {
+    let module = crate::common::kernels();
+    let cases = [
+        // Direct Q4_1 / Q8_0 against the portable `.seismic` body (N = 66
+        // crosses Metal/Vulkan's 64-column tile; K = 64 satisfies CUDA Mma16).
+        PackedLinearCase {
+            source_name: "gguf_q4_1", repr_name: "q4g32", act: DType::BF16, output: DType::BF16,
+            biased: true, residual: false, gated: false, clamped: false, activation: 0,
+            m: 4, n: 66, k: 64, portable: true, seed: 731,
+        },
+        PackedLinearCase {
+            source_name: "gguf_q4_1", repr_name: "q4g32", act: DType::BF16, output: DType::BF16,
+            biased: true, residual: false, gated: false, clamped: false, activation: 2,
+            m: 4, n: 66, k: 64, portable: true, seed: 732,
+        },
+        PackedLinearCase {
+            source_name: "gguf_q4_1", repr_name: "q4g32", act: DType::BF16, output: DType::F32,
+            biased: true, residual: true, gated: false, clamped: false, activation: 0,
+            m: 4, n: 66, k: 64, portable: true, seed: 733,
+        },
+        // F16 activation + packed weight with gate and clamp (Qwen3-VL / GLM F16 towers).
+        PackedLinearCase {
+            source_name: "gguf_q4_1", repr_name: "q4g32", act: DType::F16, output: DType::F16,
+            biased: true, residual: false, gated: true, clamped: true, activation: 0,
+            m: 4, n: 66, k: 64, portable: true, seed: 734,
+        },
+        PackedLinearCase {
+            source_name: "gguf_q8_0", repr_name: "q8g32s", act: DType::BF16, output: DType::BF16,
+            biased: true, residual: false, gated: false, clamped: false, activation: 0,
+            m: 4, n: 66, k: 64, portable: true, seed: 735,
+        },
+        PackedLinearCase {
+            source_name: "gguf_q8_0", repr_name: "q8g32s", act: DType::BF16, output: DType::F32,
+            biased: true, residual: true, gated: false, clamped: false, activation: 0,
+            m: 4, n: 66, k: 64, portable: true, seed: 736,
+        },
+        // Hierarchical superblock format (Q4_K, two 256-column superblocks).
+        PackedLinearCase {
+            source_name: "gguf_q4_k", repr_name: "q4k", act: DType::BF16, output: DType::F32,
+            biased: true, residual: true, gated: false, clamped: false, activation: 0,
+            m: 8, n: 66, k: 512, portable: false, seed: 737,
+        },
+        // Table-backed IQ format (IQ1_S, 16 KiB codebook exercising Vulkan staged tables).
+        PackedLinearCase {
+            source_name: "gguf_iq1_s", repr_name: "iq1s", act: DType::BF16, output: DType::BF16,
+            biased: true, residual: false, gated: false, clamped: false, activation: 0,
+            m: 8, n: 66, k: 256, portable: false, seed: 738,
+        },
+        // Multi-tile shape crossing CUDA's 128x128 tile boundary in M and N.
+        PackedLinearCase {
+            source_name: "gguf_q4_1", repr_name: "q4g32", act: DType::BF16, output: DType::F32,
+            biased: true, residual: true, gated: false, clamped: false, activation: 0,
+            m: 132, n: 134, k: 128, portable: false, seed: 739,
+        },
+        PackedLinearCase {
+            source_name: "gguf_q8_0", repr_name: "q8g32s", act: DType::BF16, output: DType::F32,
+            biased: true, residual: true, gated: false, clamped: false, activation: 0,
+            m: 132, n: 134, k: 128, portable: false, seed: 740,
+        },
+    ];
+    for device in devices() {
+        let charges = seismic::Charges::tally(&device);
+        for case in &cases {
+            run_packed_linear_case(&module, &device, &charges, case);
+        }
+        // Out-of-FP16-range MXFP4 E8M0 scale (`2^17 = 131072`) stays exact
+        // and finite under BF16 activations on CUDA, Metal (`bf16_exact`), and
+        // CPU (Vulkan intentionally stages weights into F16 per `Form::matrix`).
+        if device.backend() != seismic::BackendName::Vulkan {
+            let (m, n, k) = (4usize, 64usize, 64usize);
+            let source = Element::named("gguf_mxfp4").unwrap();
+            let resident = Element::stored("mxfp4g32", device.backend().resident_layout()).unwrap();
+            let shape = [n as u64, k as u64];
+            let block_bytes = 17usize; // 1 E8M0 scale byte + 16 packed E2M1 nibble bytes
+            let blocks = n * (k / 32);
+            let mut raw = vec![0u8; blocks * block_bytes];
+            // Block 0 of row 0: e8m0 = 144 -> scale = 2^(144-127) = 131072 (> FP16 max 65504),
+            // code 0 = index 2 (1.0 in MXFP4 table -> w[0, 0] = 131072.0).
+            raw[0] = 144;
+            raw[1] = 0x02;
+            let packed_bytes = resident.repack_host(source, &shape, &raw).unwrap();
+            let mut decoded_bytes = vec![0u8; n * k * 4];
+            source
+                .decode_f32_bytes_into_host(&shape, &raw, &mut decoded_bytes)
+                .unwrap();
+            let w0 = f32::from_le_bytes(decoded_bytes[0..4].try_into().unwrap());
+            assert!(w0 > 65504.0 && w0.is_finite(), "expected >FP16 weight, got {w0}");
+            let mut x_vals = vec![0.0f32; m * k];
+            for row in 0..m {
+                x_vals[row * k] = 1.0 / 256.0;
+            }
+            let x = Host::new(DType::BF16, &[m, k], x_vals);
+            let empty_f32 = Host::new(DType::F32, &[0], Vec::new());
+            let empty_bias = Host::new(DType::F32, &[0, n], Vec::new());
+            let empty_res = Host::new(DType::F32, &[0, m, n], Vec::new());
+            let empty_gate = Host::new(DType::BF16, &[0, m, n], Vec::new());
+            let weight_tensor = Tensor::from_host(&charges, resident, &shape, &packed_bytes).unwrap();
+            let kernel = declared::prepared(
+                &device,
+                &vision_linear::native_entry_with(vision_linear::Elements {
+                    A: Element::bf16(),
+                    W: resident,
+                    B: Element::f32(),
+                    Y: Element::f32(),
+                }),
+                &with_int8(
+                    &device,
+                    specialization_on(
+                        &device,
+                        &[("N", n), ("K", k), ("NB", 0), ("NR", 0), ("NG", 0), ("NC", 0)],
+                    ),
+                    0,
+                ),
+            )
+            .unwrap();
+            let t = |host: &Host| host.tensor(&device);
+            let result = kernel
+                .call(&charges, vision_linear::Args {
+                    x: &t(&x),
+                    weight: &weight_tensor,
+                    bias: &t(&empty_bias),
+                    residual: &t(&empty_res),
+                    gate: &t(&empty_gate),
+                    minimum: &t(&empty_f32),
+                    maximum: &t(&empty_f32),
+                    activation: 0,
+                })
+                .unwrap()
+                .value;
+            let got = read_values(&result);
+            let expected0 = w0 / 256.0;
+            for row in 0..m {
+                let v = got[row * n];
+                assert!(
+                    v.is_finite() && (v - expected0).abs() <= 1e-2,
+                    "{:?} mxfp4g32 out-of-FP16-range row {row}: got {v}, expected {expected0}",
+                    device.backend()
+                );
             }
         }
     }
@@ -1109,6 +1452,171 @@ fn position_matches_its_portable_body() {
             &expected,
             1e-6,
             1e-7,
+        );
+    }
+}
+
+#[test]
+fn vision_norm_zero_pads_negative_order_slots_across_backends() {
+    let module = crate::common::kernels();
+    let (cells, g, h) = (4usize, 9usize, 64usize);
+    for device in devices() {
+        let charges = seismic::Charges::tally(&device);
+        let mut rng = Rng::new(0x5eed_0041);
+        let source = Host::random(DType::F32, &[cells, g, h], 1.0, &mut rng);
+        let weight = Host::random(DType::F32, &[1, h], 1.0, &mut rng);
+        let bias = Host::new(DType::F32, &[0, h], Vec::new());
+        // Simulate a 4x4 patch grid zero-padded into 2x2 cells of 3x3 patches (16 real patches,
+        // 20 negative slots including partial right/bottom edges).
+        let mut order_vals = vec![-1i32; cells * g];
+        for cy in 0..2usize {
+            for cx in 0..2usize {
+                for dy in 0..3usize {
+                    let py = cy * 3 + dy;
+                    if py >= 4 {
+                        continue;
+                    }
+                    for dx in 0..3usize {
+                        let px = cx * 3 + dx;
+                        if px >= 4 {
+                            continue;
+                        }
+                        order_vals[(cy * 2 + cx) * 9 + dy * 3 + dx] = (py * 4 + px) as i32;
+                    }
+                }
+            }
+        }
+        let order = Host::signed_ints(&[1, cells * g], order_vals.iter().copied());
+        for interleave in [0i32, 1i32] {
+            let expected = interpret(
+                &module,
+                "vision_norm",
+                &[
+                    ("NWE", DType::F32),
+                    ("NBE", DType::F32),
+                    ("Y", DType::BF16),
+                ],
+                &[
+                    Input::Tensor(&source),
+                    Input::Tensor(&weight),
+                    Input::Tensor(&bias),
+                    Input::Tensor(&order),
+                    Input::F32(1e-6),
+                    Input::I32(0),
+                    Input::I32(interleave),
+                    Input::I32(0),
+                ],
+            );
+            let kernel = declared::prepared(
+                &device,
+                &vision_norm::native_entry_with(vision_norm::Elements {
+                    NWE: Element::f32(),
+                    NBE: Element::f32(),
+                    Y: Element::bf16(),
+                }),
+                &specialization_on(
+                    &device,
+                    &[("G", g), ("H", h), ("NW", 1), ("NB", 0), ("NO", 1)],
+                ),
+            )
+            .unwrap();
+            let t = |host: &Host| host.tensor(&device);
+            let result = kernel
+                .call(
+                    &charges,
+                    vision_norm::Args {
+                        source: &t(&source),
+                        weight: &t(&weight),
+                        bias: &t(&bias),
+                        order: &t(&order),
+                        epsilon: 1e-6,
+                        centered: 0,
+                        interleave,
+                        activation: 0,
+                    },
+                )
+                .unwrap()
+                .value;
+            let got = read_values(&result);
+            relative_error(
+                &format!("vision_norm zero-pad interleave={interleave} {:?}", device.backend()),
+                &got,
+                &expected,
+                2e-2,
+                1e-3,
+            );
+            // Verify negative order slots produced exact 0.0.
+            for cell in 0..cells {
+                for member in 0..g {
+                    if order_vals[cell * g + member] < 0 {
+                        for col in 0..h {
+                            let idx = if interleave != 0 {
+                                cell * (g * h) + col * g + member
+                            } else {
+                                cell * (g * h) + member * h + col
+                            };
+                            assert_eq!(got[idx], 0.0, "expected exact zero at cell={cell} member={member} col={col}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn vision_frame_assembles_cells_and_learned_markers_across_backends() {
+    let module = crate::common::kernels();
+    let (cells_count, h) = (6usize, 130usize);
+    // 2x3 cell grid -> [start, c0, c1, c2, row_end, c3, c4, c5, row_end, end, pad, pad]
+    let layout_vals = vec![-1i32, 0, 1, 2, -2, 3, 4, 5, -2, -3, -4, -4];
+    let o = layout_vals.len();
+    for device in devices() {
+        let charges = seismic::Charges::tally(&device);
+        let mut rng = Rng::new(0x5eed_0042);
+        let cells = Host::random(DType::F32, &[cells_count, h], 1.0, &mut rng);
+        let start = Host::random(DType::F32, &[1, h], 1.0, &mut rng);
+        let row_end = Host::random(DType::F32, &[1, h], 1.0, &mut rng);
+        let end = Host::random(DType::F32, &[1, h], 1.0, &mut rng);
+        let layout = Host::signed_ints(&[o], layout_vals.iter().copied());
+        let expected = interpret(
+            &module,
+            "vision_frame",
+            &[],
+            &[
+                Input::Tensor(&cells),
+                Input::Tensor(&start),
+                Input::Tensor(&row_end),
+                Input::Tensor(&end),
+                Input::Tensor(&layout),
+            ],
+        );
+        let kernel = declared::prepared(
+            &device,
+            &vision_frame::native_entry(),
+            &specialization_on(&device, &[("H", h), ("NS", 1), ("NR", 1), ("NE", 1)]),
+        )
+        .unwrap();
+        let t = |host: &Host| host.tensor(&device);
+        let result = kernel
+            .call(
+                &charges,
+                vision_frame::Args {
+                    cells: &t(&cells),
+                    start: &t(&start),
+                    row_end: &t(&row_end),
+                    end: &t(&end),
+                    layout: &t(&layout),
+                },
+            )
+            .unwrap()
+            .value;
+        relative_error(
+            &format!("vision_frame {:?}", device.backend()),
+            &read_values(&result),
+            &expected,
+            0.0,
+            0.0,
         );
     }
 }

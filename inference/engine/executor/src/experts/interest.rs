@@ -900,6 +900,13 @@ impl Calibration {
 /// probe overhead below `1 / 8` of a bank turnover.
 const STAND_STALE_MAX_FACTOR: f64 = 8.0;
 
+/// Minimum verdicts in a live stand-rate window (since creation, regime
+/// transition, or post-staleness reset) before [`Stands::live_rate`] commits
+/// to the empirical rate instead of returning `None` (optimistic prior).
+/// Prevents a single cold or post-staleness rejected Bernoulli trial (`0/1`)
+/// from collapsing `accepts[0]` to `0.0` and locking decode in plain mode.
+pub(crate) const MIN_STAND_SAMPLES: u64 = 4;
+
 /// Unmeasured startup staleness window (tokens) before any bank turnover
 /// (`tau_0`) has been observed on `horizon::Times`.
 #[cfg(test)]
@@ -930,6 +937,10 @@ pub(in crate::experts) enum Judgement {
     Judged {
         window: RegimeAged<Tally>,
         stale_after: f64,
+        /// Verdicts counted since creation, regime transition, or
+        /// post-staleness reset. [`Stands::live_rate`] stays optimistic
+        /// (`None`) while `samples < MIN_STAND_SAMPLES`.
+        samples: u64,
     },
 }
 
@@ -1005,21 +1016,27 @@ impl Stands {
                 *cell = Judgement::Judged {
                     window: RegimeAged::new(regime, epoch),
                     stale_after: stale_base,
+                    samples: 0,
                 };
             }
-            Judgement::Judged { window, stale_after } => {
+            Judgement::Judged { window, stale_after, samples } => {
                 match window.read(regime, epoch, now) {
                     None => {
-                        // Regime transitioned: reset backoff to base; `window.count`
-                        // below starts fresh at `regime`.
+                        // Regime transitioned: reset backoff and sample count;
+                        // `window.count` below starts fresh at `regime`.
                         *stale_after = stale_base;
+                        *samples = 0;
                     }
                     Some((_, age)) if age.get() >= *stale_after => {
                         // Re-entering after staleness expiry within the same regime:
-                        // drop the frozen pre-silence epoch tally so the fresh probe
-                        // stands on its own verdict, and back off exponentially if it
-                        // still falls (or reset to base if it stands).
+                        // drop the frozen pre-silence epoch tally and reset the sample
+                        // count so `live_rate` stays optimistic until `MIN_STAND_SAMPLES`
+                        // fresh verdicts are observed (preventing a single rejected
+                        // coin flip from collapsing `accepts[0]` to `0.0`), while
+                        // backing off `stale_after` if the probe falls (resetting to
+                        // base as soon as a verdict stands).
                         window.reset(regime, epoch);
+                        *samples = 0;
                         *stale_after = if stood {
                             stale_base
                         } else {
@@ -1033,8 +1050,9 @@ impl Stands {
                 }
             }
         }
-        let Judgement::Judged { window, .. } = cell else { unreachable!("judged above") };
+        let Judgement::Judged { window, samples, .. } = cell else { unreachable!("judged above") };
         *window.count(regime, epoch, now) += Tally::of(stood);
+        *samples = samples.saturating_add(1);
     }
 
     /// r_row of `form` (§3.4) and its age, the tokens since its row was last
@@ -1057,34 +1075,37 @@ impl Stands {
         let (mut rows, regime, _, _, stale_base) = self.lock_with_now();
         match Self::cell(&mut rows, row, form) {
             Judgement::Unjudged => stale_base,
-            Judgement::Judged { window, stale_after } if window.regime() == regime => *stale_after,
+            Judgement::Judged { window, stale_after, .. } if window.regime() == regime => *stale_after,
             Judgement::Judged { .. } => stale_base,
         }
     }
 
     /// r_row for `preferred`, falling back to the other form's live rate when
     /// `preferred` is stale relative to it (strictly older on the token clock
-    /// and the other form is still fresh), and expiring to `None` once silent
-    /// for at least `stale_after` tokens so `Regime::verify_emitted` carries
-    /// forward the shallower live stand rate instead of staying permanently
-    /// trapped by a frozen warmup or hard-passage sample. An unjudged
-    /// `preferred` row (or one from a prior physical regime) stays `None` (its
-    /// optimistic bound 1).
+    /// and the other form is still fresh and proven), and expiring to `None`
+    /// once silent for at least `stale_after` tokens or while fewer than
+    /// [`MIN_STAND_SAMPLES`] verdicts have been observed since creation, regime
+    /// transition, or post-staleness reset. An unjudged `preferred` row (or one
+    /// from a prior physical regime) stays `None` (its optimistic bound 1).
     pub fn live_rate(&self, row: usize, preferred: Form) -> Option<f64> {
         let (mut rows, regime, epoch, now, _) = self.lock_with_now();
-        let (rate, age, stale_after) = Self::read_with_stale(&mut rows, row, preferred, regime, epoch, now)?;
+        let (rate, age, stale_after, samples) =
+            Self::read_with_stale(&mut rows, row, preferred, regime, epoch, now)?;
         let other = match preferred {
             Form::Front => Form::Verify,
             Form::Verify => Form::Front,
         };
-        if let Some((other_rate, other_age, other_stale_after)) =
+        if let Some((other_rate, other_age, other_stale_after, other_samples)) =
             Self::read_with_stale(&mut rows, row, other, regime, epoch, now)
         {
-            if other_age.get() < other_stale_after && other_age < age {
+            if other_samples >= MIN_STAND_SAMPLES
+                && other_age.get() < other_stale_after
+                && other_age < age
+            {
                 return Some(other_rate);
             }
         }
-        if age.get() >= stale_after {
+        if age.get() >= stale_after || samples < MIN_STAND_SAMPLES {
             return None;
         }
         Some(rate)
@@ -1113,12 +1134,12 @@ impl Stands {
         regime: RegimeEpoch,
         epoch: u64,
         now: Tokens,
-    ) -> Option<(f64, Tokens, f64)> {
+    ) -> Option<(f64, Tokens, f64, u64)> {
         match Self::cell(rows, row, form) {
             Judgement::Unjudged => None,
-            Judgement::Judged { window, stale_after } => {
+            Judgement::Judged { window, stale_after, samples } => {
                 let (tallies, age) = window.read(regime, epoch, now)?;
-                Some((Tally::over(tallies), age, *stale_after))
+                Some((Tally::over(tallies), age, *stale_after, *samples))
             }
         }
     }
@@ -1131,7 +1152,7 @@ impl Stands {
         epoch: u64,
         now: Tokens,
     ) -> Option<(f64, Tokens)> {
-        Self::read_with_stale(rows, row, form, regime, epoch, now).map(|(rate, age, _)| (rate, age))
+        Self::read_with_stale(rows, row, form, regime, epoch, now).map(|(rate, age, ..)| (rate, age))
     }
 }
 
@@ -3300,11 +3321,20 @@ mod tests {
         assert_eq!(stands.rate(1, Form::Verify), Some(0.0), "verify form is independent of front");
         assert_eq!(stands.through_rows(2, Form::Verify), 0.0);
 
-        // Both forms judged at the same clock position have equal age, so
-        // `live_rate` keeps each form's own rate; unjudged stays `None`.
-        assert!((stands.live_rate(1, Form::Front).unwrap() - 2.0 / 3.0).abs() < 1e-12);
-        assert_eq!(stands.live_rate(1, Form::Verify), Some(0.0));
+        // Both forms judged at the same clock position have equal age.
+        // Neither has reached `MIN_STAND_SAMPLES` (4) yet, so `live_rate` stays
+        // optimistic (`None`) while raw `rate()` / `through_rows()` keep exact counts.
+        assert_eq!(stands.live_rate(1, Form::Front), None, "3/4 samples below MIN_STAND_SAMPLES");
+        assert_eq!(stands.live_rate(1, Form::Verify), None, "single 0/1 trial must not collapse live_rate to 0.0");
         assert_eq!(stands.live_rate(2, Form::Verify), None, "unjudged verify stays None");
+
+        // Reaching `MIN_STAND_SAMPLES` commits `live_rate` to the empirical rate.
+        stands.count(1, Form::Front, true); // 3/4 = 0.75
+        for _ in 1..MIN_STAND_SAMPLES {
+            stands.count(1, Form::Verify, false); // 0/4 = 0.0
+        }
+        assert!((stands.live_rate(1, Form::Front).unwrap() - 0.75).abs() < 1e-12);
+        assert_eq!(stands.live_rate(1, Form::Verify), Some(0.0));
 
         // Advance many bank-wide epochs without judging front row 2 again:
         // it never returns to Unjudged, keeps its last rate, and its age grows.
@@ -3318,7 +3348,7 @@ mod tests {
         let (rate, age) = stands.judged(2, Form::Front).expect("never returns to unjudged");
         assert!((rate - 0.5).abs() < 1e-12, "keeps its last measured rate across empty epochs");
         assert_eq!(age, Tokens::new(10.0), "age tracks tokens since last judgement");
-        assert!((stands.through_rows(2, Form::Front) - (2.0 / 3.0) * 0.5).abs() < 1e-12);
+        assert!((stands.through_rows(2, Form::Front) - 0.75 * 0.5).abs() < 1e-12);
     }
 
     /// Silent deeper `Form::Verify` rows expire from `live_rate` after
@@ -3362,13 +3392,20 @@ mod tests {
         assert_eq!(stands.live_rate(2, Form::Verify), None, "expired at 32 tokens");
         assert_eq!(stands.rate(2, Form::Verify), Some(0.0), "raw history preserved");
 
-        // Re-entry probe fails: stale 0/5 is dropped, fresh 0/1 recorded,
-        // and backoff doubles (clamped by `8 * tau_0` once turnover `tau_0`
-        // is measured on `horizon::Times`).
+        // Re-entry probe fails: stale 0/5 is dropped and `stale_after` doubles,
+        // while a single falling Bernoulli trial (`0/1`) keeps `live_rate`
+        // optimistic (`None`) so one coin flip cannot collapse `accepts` to 0.0.
         stands.count(2, Form::Verify, false);
-        assert_eq!(stands.live_rate(2, Form::Verify), Some(0.0));
+        assert_eq!(stands.live_rate(2, Form::Verify), None, "single 0/1 trial must not collapse live_rate");
         let backed_off = stands.stale_after(2, Form::Verify);
         assert!(backed_off >= 4.0);
+        // Consistently failing across `MIN_STAND_SAMPLES` fresh trials commits `0.0`
+        // while preserving the backed-off `stale_after`.
+        for _ in 1..MIN_STAND_SAMPLES {
+            stands.count(2, Form::Verify, false);
+        }
+        assert_eq!(stands.live_rate(2, Form::Verify), Some(0.0));
+        assert_eq!(stands.stale_after(2, Form::Verify), backed_off);
 
         // Advance `backed_off` tokens: expires again.
         for _ in 0..(backed_off.ceil() as usize) {
@@ -3377,12 +3414,81 @@ mod tests {
         }
         assert_eq!(stands.live_rate(2, Form::Verify), None, "expired after backed_off tokens");
 
-        // Re-entry probe stands: pre-silence failure tally is dropped so the
-        // single standing probe immediately reads 1.0 (not 1/2 or 1/6), and
-        // `stale_after` resets to the live bank turnover `tau_0`.
-        stands.count(2, Form::Verify, true);
+        // Re-entry probe stands across `MIN_STAND_SAMPLES` trials: pre-silence
+        // failure tally is dropped so live_rate reads 1.0 (not diluted by old
+        // failures), and `stale_after` resets to the live bank turnover `tau_0`.
+        for _ in 0..MIN_STAND_SAMPLES {
+            stands.count(2, Form::Verify, true);
+        }
         assert_eq!(stands.live_rate(2, Form::Verify), Some(1.0));
         assert!(stands.stale_after(2, Form::Verify) <= backed_off);
+    }
+
+    /// Issue #793 follow-up: after a 64-step plain stretch expires `(1, Verify)`,
+    /// a single rejected `Verify(1)` coin flip (`0/1`) must NOT collapse
+    /// `live_rate(1, Form::Verify)` to `Some(0.0)`; subsequent standing trials
+    /// reset `stale_after` and recover healthy acceptance cleanly, whereas
+    /// `MIN_STAND_SAMPLES` consecutive rejections still commit `Some(0.0)`.
+    #[test]
+    fn post_staleness_single_rejected_verify_coin_flip_does_not_collapse_live_rate() {
+        let time = Time::new(&[vec![64]], 16);
+        let stands = Stands::new(time.clone());
+
+        // 10 warm MTP steps with 80% acceptance.
+        let mut step = 1u64;
+        for i in 0..10u64 {
+            time.lock().register(step, Advance::Known(Tokens::new(1.0)));
+            stands.count(1, Form::Verify, i % 5 != 0);
+            step += 1;
+        }
+        assert!((stands.live_rate(1, Form::Verify).unwrap() - 0.80).abs() < 1e-12);
+
+        // 64 plain steps advance the clock past `STAND_STALE_BASE` (32).
+        for _ in 0..64 {
+            time.lock().register(step, Advance::Known(Tokens::new(1.0)));
+            step += 1;
+        }
+        assert_eq!(stands.live_rate(1, Form::Verify), None, "expired after 64 plain tokens");
+
+        // Single rejected Verify(1) probe: resets window to 0/1, MUST stay `None`
+        // (optimistic) instead of collapsing `accepts[0]` to `Some(0.0)`.
+        time.lock().register(step, Advance::Known(Tokens::new(1.0)));
+        stands.count(1, Form::Verify, false);
+        step += 1;
+        assert_eq!(
+            stands.live_rate(1, Form::Verify),
+            None,
+            "single post-staleness rejected Verify(1) coin flip must NOT collapse accepts[0] to 0.0"
+        );
+        let backed_off = stands.stale_after(1, Form::Verify);
+        assert_eq!(backed_off, STAND_STALE_BASE * 2.0);
+
+        // Next 3 Verify(1) steps stand: `stale_after` resets to base and once
+        // `MIN_STAND_SAMPLES` (4) verdicts accumulate, `live_rate` reads 3/4 = 0.75.
+        for _ in 1..MIN_STAND_SAMPLES {
+            time.lock().register(step, Advance::Known(Tokens::new(1.0)));
+            stands.count(1, Form::Verify, true);
+            step += 1;
+        }
+        assert_eq!(stands.stale_after(1, Form::Verify), STAND_STALE_BASE);
+        assert!((stands.live_rate(1, Form::Verify).unwrap() - 0.75).abs() < 1e-12);
+
+        // Conversely, after another 64 plain steps, `MIN_STAND_SAMPLES` consecutive
+        // rejections commit `Some(0.0)` promptly and back off `stale_after`.
+        for _ in 0..64 {
+            time.lock().register(step, Advance::Known(Tokens::new(1.0)));
+            step += 1;
+        }
+        for i in 0..MIN_STAND_SAMPLES {
+            time.lock().register(step, Advance::Known(Tokens::new(1.0)));
+            stands.count(1, Form::Verify, false);
+            step += 1;
+            if i + 1 < MIN_STAND_SAMPLES {
+                assert_eq!(stands.live_rate(1, Form::Verify), None);
+            }
+        }
+        assert_eq!(stands.live_rate(1, Form::Verify), Some(0.0));
+        assert_eq!(stands.stale_after(1, Form::Verify), STAND_STALE_BASE * 2.0);
     }
 
     /// Concurrent `Stands` reads and counts while `Time` advances `bank_epoch`

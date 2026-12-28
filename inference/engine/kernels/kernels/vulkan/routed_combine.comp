@@ -10,12 +10,16 @@
 // choice's position and score once and the choice's 8 expert outputs as one
 // 16-byte load, so the gather moves whole rows of expert output.
 // The grouped projection's GEMMs stage their weights' tables (`packets.glsl`).
+#if SEISMIC_STATIC_SGS + SEISMIC_STATIC_SUS + SEISMIC_STATIC_SDS != 0
+#define PROJECTION_SCALED
+#endif
 #define KERNEL_A SEISMIC_ELEMENT_A
 #define PACKETS_CONFIG_STAGED_TABLES 1
 #define KERNEL_W0 SEISMIC_SHARED_GATE
 #define KERNEL_W1 SEISMIC_SHARED_UP
 #define KERNEL_W2 SEISMIC_SHARED_DOWN
 #include "lib/core/activation.glsl"
+#define PROJECTION_EPILOGUE_SILU_MUL
 #include "lib/routed/routed.glsl"
 
 #if ELEMENT_KIND(SEISMIC_ELEMENT_A) != ELEMENT_BF16 && ELEMENT_KIND(SEISMIC_ELEMENT_A) != ELEMENT_F16
@@ -36,15 +40,85 @@
 // Invocations of an L3 workgroup (8 columns each).
 #define COMBINE_THREADS 256u
 
+#if SEISMIC_STATIC_SRHT != 0 && defined(SEISMIC_BUFFER_SCRATCH_RHT_STAGED)
+void routed_combine_rht_stage() {
+    const uint64_t row = uint64_t(gl_WorkGroupID.x);
+    const uint hidden = uint(SEISMIC_DIM_H);
+    const uint warp = SEISMIC_THREAD >> 5u;
+    const uint lane = SEISMIC_THREAD & 31u;
+    const uint warps = gl_WorkGroupSize.x >> 5u;
+    const Stored src = stored_at_buffer(ROUTED_ACT, SEISMIC_PTR(SEISMIC_BUFFER_NORMALIZED));
+    const Out dst = out_over_scratch(ROUTED_ACT, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_RHT_STAGED));
+    for (uint base_block = 0u; base_block < hidden; base_block += warps * 256u) {
+        const uint block = base_block + warp * 256u;
+        const bool valid_block = block < hidden;
+        const uint col = block + lane * 8u;
+        vec4 even = vec4(0.0), odd = vec4(0.0);
+        if (valid_block) {
+            const uint64_t base = row * SEISMIC_NORMALIZED_STRIDE_0;
+            even = vec4(
+                stored_at(src, base + uint64_t(col + 0u) * SEISMIC_NORMALIZED_STRIDE_1),
+                stored_at(src, base + uint64_t(col + 2u) * SEISMIC_NORMALIZED_STRIDE_1),
+                stored_at(src, base + uint64_t(col + 4u) * SEISMIC_NORMALIZED_STRIDE_1),
+                stored_at(src, base + uint64_t(col + 6u) * SEISMIC_NORMALIZED_STRIDE_1));
+            odd = vec4(
+                stored_at(src, base + uint64_t(col + 1u) * SEISMIC_NORMALIZED_STRIDE_1),
+                stored_at(src, base + uint64_t(col + 3u) * SEISMIC_NORMALIZED_STRIDE_1),
+                stored_at(src, base + uint64_t(col + 5u) * SEISMIC_NORMALIZED_STRIDE_1),
+                stored_at(src, base + uint64_t(col + 7u) * SEISMIC_NORMALIZED_STRIDE_1));
+        }
+        RHT_FWHT_256_WARP_MODE(even, odd, SEISMIC_STATIC_SRHT, lane);
+        if (valid_block)
+            out_put8(dst, row * uint64_t(hidden) + uint64_t(col), even, odd);
+    }
+}
+#endif
+
+#if SEISMIC_STATIC_SRHTD != 0
+void routed_combine_rht_product() {
+    const uint warp_row = gl_WorkGroupID.x * 8u + (SEISMIC_THREAD >> 5u);
+    const bool valid_row = warp_row < uint(SEISMIC_DIM_M);
+    const uint64_t row = uint64_t(warp_row);
+    const uint lane = SEISMIC_THREAD & 31u;
+    const uint width = uint(SEISMIC_DIM_S);
+    const Stored src = stored_at_buffer(ROUTED_ACT, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PRODUCT));
+    const Out dst = out_over_scratch(ROUTED_ACT, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PRODUCT));
+    for (uint block = 0u; block < width; block += 256u) {
+        const uint col = block + lane * 8u;
+        vec4 even = vec4(0.0), odd = vec4(0.0);
+        if (valid_row) {
+            const uint64_t base = row * uint64_t(width) + uint64_t(col);
+            even = vec4(
+                stored_at(src, base + 0ul), stored_at(src, base + 2ul),
+                stored_at(src, base + 4ul), stored_at(src, base + 6ul));
+            odd = vec4(
+                stored_at(src, base + 1ul), stored_at(src, base + 3ul),
+                stored_at(src, base + 5ul), stored_at(src, base + 7ul));
+        }
+        RHT_FWHT_256_WARP_MODE(even, odd, SEISMIC_STATIC_SRHTD, lane);
+        if (valid_row)
+            out_put8(dst, row * uint64_t(width) + uint64_t(col), even, odd);
+    }
+}
+#endif
+
 void routed_combine_expand() {
     packets_stage_tables();
     const uint hidden = uint(SEISMIC_DIM_H);
+#if SEISMIC_STATIC_SRHT != 0 && defined(SEISMIC_BUFFER_SCRATCH_RHT_STAGED)
+    const projection_prologue x = projection_plain(ROUTED_ACT, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_RHT_STAGED),
+        SEISMIC_DIM_H, 1ul, hidden, 0ul);
+#else
     const projection_prologue x = projection_plain(ROUTED_ACT, SEISMIC_PTR(SEISMIC_BUFFER_NORMALIZED),
         SEISMIC_NORMALIZED_STRIDE_0, SEISMIC_NORMALIZED_STRIDE_1, hidden, 0ul);
+#endif
     const projection_weights gate = routed_weights(SEISMIC_PTR(SEISMIC_BUFFER_SHARED_GATE), PACKETS_W0_ROWS, 0ul, hidden);
     const projection_weights up = routed_weights(SEISMIC_PTR(SEISMIC_BUFFER_SHARED_UP), PACKETS_W1_ROWS, 0ul, hidden);
-    const projection_epilogue out_ = projection_silu_mul(ROUTED_ACT, out_over_scratch(ROUTED_ACT, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PRODUCT)),
-        SEISMIC_DIM_S, 1ul);
+    const projection_epilogue out_ = projection_scaled_dense(
+        projection_silu_mul(ROUTED_ACT, out_over_scratch(ROUTED_ACT, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PRODUCT)),
+            SEISMIC_DIM_S, 1ul),
+        SEISMIC_PTR(SEISMIC_BUFFER_SHARED_GATE_SCALE), SEISMIC_DIM_SGS, SEISMIC_SHARED_GATE_SCALE_STRIDE_0, 0ul,
+        SEISMIC_PTR(SEISMIC_BUFFER_SHARED_UP_SCALE), SEISMIC_DIM_SUS, SEISMIC_SHARED_UP_SCALE_STRIDE_0, 0ul);
     projection_gemm_paired(PACKETS_W0, PACKETS_W1, x, out_, gate, up,
         uint(SEISMIC_DIM_M), uint(SEISMIC_DIM_S), hidden, gl_WorkGroupID.y, gl_WorkGroupID.x, 0xffffffffu);
 }
@@ -56,8 +130,11 @@ void routed_combine_down() {
         SEISMIC_DIM_S, 1ul, shared_features, 0ul);
     const projection_weights down = routed_weights(SEISMIC_PTR(SEISMIC_BUFFER_SHARED_DOWN), PACKETS_W2_ROWS, 0ul,
         shared_features);
-    const projection_epilogue out_ = projection_store(
-        out_over_scratch(ROUTED_ACT, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_SHARED_OUTPUT)), SEISMIC_DIM_H, 1ul, 0ul);
+    const projection_epilogue out_ = projection_scaled_dense(
+        projection_store(
+            out_over_scratch(ROUTED_ACT, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_SHARED_OUTPUT)), SEISMIC_DIM_H, 1ul, 0ul),
+        SEISMIC_PTR(SEISMIC_BUFFER_SHARED_DOWN_SCALE), SEISMIC_DIM_SDS, SEISMIC_SHARED_DOWN_SCALE_STRIDE_0, 0ul,
+        0ul, 0ul, 0ul, 0ul);
     projection_gemm(PACKETS_W2, x, out_, down, uint(SEISMIC_DIM_M),
         uint(SEISMIC_DIM_H), shared_features, gl_WorkGroupID.y, gl_WorkGroupID.x, 0xffffffffu);
 }

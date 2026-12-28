@@ -197,11 +197,20 @@ impl EntryTuning for ProjectRowsTuning {
         for caller in &self.callers {
             for scope in TuningInputs::rotation_scopes(&caller.scopes, point) {
                 let (weight, weight_scale, weight_bound) = match caller.kinds.as_slice() {
-                    [kind] => (
-                        inputs.weight(scope, *kind)?,
-                        inputs.unit_scale(inputs.scale_extent(scope, *kind)?)?,
-                        inputs.bound(scope, *kind)?,
-                    ),
+                    [kind] => {
+                        let raw = inputs.weight(scope, *kind)?;
+                        let weight = match raw.extents()[..] {
+                            [width] if *kind == WeightKind::SharedRouter => {
+                                raw.reshape(&[1, width]).map_err(|e| e.to_string())?
+                            }
+                            _ => raw,
+                        };
+                        (
+                            weight,
+                            inputs.unit_scale(inputs.scale_extent(scope, *kind)?)?,
+                            inputs.bound(scope, *kind)?,
+                        )
+                    }
                     stacked => (
                         inputs.stack_weights(scope, stacked)?,
                         inputs.unit_scale(0)?,

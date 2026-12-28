@@ -95,6 +95,12 @@ __global__ void routed_gate_up_part_stage(SEISMIC_KERNEL_PARAMS) {
 }
 #endif
 
+#ifdef SEISMIC_FORMING_ROUTED_GATE_UP_PART_RHT_STAGE
+__global__ void routed_gate_up_part_rht_stage(SEISMIC_KERNEL_PARAMS) {
+    ROUTED_GATE_UP_RHT_STAGE_BODY
+}
+#endif
+
 #ifdef SEISMIC_FORMING_ROUTED_GATE_UP_PART_GATHERED
 template <int GATHER_KSPLIT, int GATHER_TPW>
 __launch_bounds__(routed::DECODE_THREADS, routed::decode_min_blocks_tpw<1, GATHER_TPW, packets::W0, packets::W1>())

@@ -34,6 +34,16 @@ const ENTRY_EXCEPTIONS: &[(&str, &[BackendName], &str)] = &[
         "the convolved recurrent decode form's step over the projection's convolved channels; the other backends convolve in `gated_delta_step`",
     ),
     (
+        "delta_product_project_convolved",
+        &[BackendName::Metal],
+        "the convolved Gated DeltaProduct decode form's projection, which also convolves and publishes the windows; the other backends run `delta_product_project`, then `delta_product_step`",
+    ),
+    (
+        "delta_product_step_convolved",
+        &[BackendName::Metal],
+        "the convolved Gated DeltaProduct decode form's step over the projection's convolved channels; the other backends convolve in `delta_product_step`",
+    ),
+    (
         "packing_bound",
         &[BackendName::Metal],
         "a weight's packing bound, which only Metal's token-packing projection forms read",
@@ -258,6 +268,11 @@ const TREE_EXCEPTIONS: &[(&str, &[BackendName], &str)] = &[
         "lib/recurrent/convolution",
         &[BackendName::Metal],
         "the gated-delta convolution and window publication, apart from `recurrent.h` because the Metal-only `gated_delta_step_convolved` binds no window; the other backends keep them in their recurrent library",
+    ),
+    (
+        "lib/recurrent/delta_product_convolution",
+        &[BackendName::Metal],
+        "the Gated DeltaProduct convolution and window publication, apart from `delta_product.h` because the Metal-only `delta_product_step_convolved` binds no window; the other backends keep them in their delta_product library",
     ),
     (
         "lib/recurrent/chunk",

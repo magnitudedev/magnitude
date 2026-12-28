@@ -1,10 +1,21 @@
 import { Rpc } from "@effect/rpc"
 import { atMostOnce, replaySafe } from "../transport/recovery"
 import { Schema } from "effect"
+import { AgentMode } from "../schemas/agent-event"
 import {
+  ChatFontSizeChange,
+  ChatFontSizeSettings,
+  ChatInstructionsChange,
+  ChatInstructionsSettings,
   DirectoryListing,
   GpuDevicesChange,
   GpuDevicesSettings,
+  MaxToolCallsPerTurnChange,
+  MaxToolCallsPerTurnSettings,
+  MemoryLimitsChange,
+  MemoryLimitsSettings,
+  ModelIdleTimeoutChange,
+  ModelIdleTimeoutSettings,
   ModelStorageChange,
   ModelStorageSettings,
   NetworkAccessChange,
@@ -59,6 +70,57 @@ const GetServerMachine = Rpc.make("GetServerMachine", {
   success: ServerMachine,
 }).pipe(replaySafe)
 
+const GetDefaultChatMode = Rpc.make("GetDefaultChatMode", {
+  payload: Schema.Struct({}),
+  success: AgentMode,
+  error: ServerSettingsFailed,
+}).pipe(replaySafe)
+
+const SetDefaultChatMode = Rpc.make("SetDefaultChatMode", {
+  payload: Schema.Struct({ mode: AgentMode }),
+  success: Schema.Struct({}),
+  error: ServerSettingsFailed,
+}).pipe(atMostOnce)
+
+const GetMaxToolCallsPerTurn = Rpc.make("GetMaxToolCallsPerTurn", {
+  payload: Schema.Struct({}),
+  success: MaxToolCallsPerTurnSettings,
+  error: ServerSettingsFailed,
+}).pipe(replaySafe)
+
+/** Updates how many tool calls an agent turn runs before pausing for the user (`null` = unlimited). */
+const SetMaxToolCallsPerTurn = Rpc.make("SetMaxToolCallsPerTurn", {
+  payload: MaxToolCallsPerTurnChange,
+  success: MaxToolCallsPerTurnSettings,
+  error: ServerSettingsFailed,
+}).pipe(atMostOnce)
+
+const GetChatInstructions = Rpc.make("GetChatInstructions", {
+  payload: Schema.Struct({}),
+  success: ChatInstructionsSettings,
+  error: ServerSettingsFailed,
+}).pipe(replaySafe)
+
+/** Updates additive custom instructions appended to Magnitude's system prompt in Chat (`None` clears). */
+const SetChatInstructions = Rpc.make("SetChatInstructions", {
+  payload: ChatInstructionsChange,
+  success: ChatInstructionsSettings,
+  error: ServerSettingsFailed,
+}).pipe(atMostOnce)
+
+const GetChatFontSize = Rpc.make("GetChatFontSize", {
+  payload: Schema.Struct({}),
+  success: ChatFontSizeSettings,
+  error: ServerSettingsFailed,
+}).pipe(replaySafe)
+
+/** Updates the chat reading text size preset persisted in `config.json`. */
+const SetChatFontSize = Rpc.make("SetChatFontSize", {
+  payload: ChatFontSizeChange,
+  success: ChatFontSizeSettings,
+  error: ServerSettingsFailed,
+}).pipe(atMostOnce)
+
 const GetOnboarding = Rpc.make("GetOnboarding", {
   payload: Schema.Struct({}),
   success: OnboardingSettings,
@@ -85,16 +147,54 @@ const SetGpuDevices = Rpc.make("SetGpuDevices", {
   error: ServerSettingsFailed,
 }).pipe(atMostOnce)
 
+const GetModelIdleTimeout = Rpc.make("GetModelIdleTimeout", {
+  payload: Schema.Struct({}),
+  success: ModelIdleTimeoutSettings,
+  error: ServerSettingsFailed,
+}).pipe(replaySafe)
+
+/** Updates how long a loaded model stays loaded without requests, applying immediately without restarting. */
+const SetModelIdleTimeout = Rpc.make("SetModelIdleTimeout", {
+  payload: ModelIdleTimeoutChange,
+  success: ModelIdleTimeoutSettings,
+  error: ServerSettingsFailed,
+}).pipe(atMostOnce)
+
+const GetMemoryLimits = Rpc.make("GetMemoryLimits", {
+  payload: Schema.Struct({}),
+  success: MemoryLimitsSettings,
+  error: ServerSettingsFailed,
+}).pipe(replaySafe)
+
+/** Updates RAM and VRAM memory limits on the inference host without restarting the service. */
+const SetMemoryLimits = Rpc.make("SetMemoryLimits", {
+  payload: MemoryLimitsChange,
+  success: MemoryLimitsSettings,
+  error: ServerSettingsFailed,
+}).pipe(atMostOnce)
+
 export const Configuration = {
   getModelStorage: GetModelStorage,
   setModelStorage: SetModelStorage,
+  getModelIdleTimeout: GetModelIdleTimeout,
+  setModelIdleTimeout: SetModelIdleTimeout,
   getGpuDevices: GetGpuDevices,
   setGpuDevices: SetGpuDevices,
+  getMemoryLimits: GetMemoryLimits,
+  setMemoryLimits: SetMemoryLimits,
   browseDirectories: BrowseDirectories,
   getNetworkAccess: GetNetworkAccess,
   setNetworkAccess: SetNetworkAccess,
   regenerateNetworkApiKey: RegenerateNetworkApiKey,
   getServerMachine: GetServerMachine,
+  getDefaultChatMode: GetDefaultChatMode,
+  setDefaultChatMode: SetDefaultChatMode,
+  getMaxToolCallsPerTurn: GetMaxToolCallsPerTurn,
+  setMaxToolCallsPerTurn: SetMaxToolCallsPerTurn,
+  getChatInstructions: GetChatInstructions,
+  setChatInstructions: SetChatInstructions,
+  getChatFontSize: GetChatFontSize,
+  setChatFontSize: SetChatFontSize,
   getOnboarding: GetOnboarding,
   completeOnboarding: CompleteOnboarding,
 }

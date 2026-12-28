@@ -7,6 +7,7 @@
 #include <vector>
 #include <memory>
 #include <cmath>
+#include <limits>
 
 #define FILENAME "jinja-runtime"
 
@@ -20,9 +21,11 @@ void enable_debug(bool enable) {
 
 static value_string exec_statements(const statements & stmts, context & ctx) {
     value_string str = mk_val<value_string>();
+    size_t total_bytes = 0;
+    const size_t max_bytes = ctx.state->max_output_bytes;
     for (const auto & stmt : stmts) {
         JJ_DEBUG("Executing statement of type %s", stmt->type().c_str());
-        gather_string_parts_recursive(stmt->execute(ctx), str);
+        gather_string_parts_recursive(stmt->execute(ctx), str, total_bytes, max_bytes, 0);
     }
     return str;
 }
@@ -49,7 +52,19 @@ static void ensure_key_type_allowed(const value & val) {
 
 // execute with error handling
 value statement::execute(context & ctx) {
+    struct exec_depth_guard {
+        exec_state * state;
+        explicit exec_depth_guard(exec_state * s) : state(s) {
+            if (state->depth >= state->max_depth) {
+                throw std::runtime_error("maximum recursion depth exceeded (" + std::to_string(state->max_depth) + ")");
+            }
+            ++state->depth;
+        }
+        ~exec_depth_guard() { --state->depth; }
+    };
     try {
+        exec_depth_guard dg(ctx.state.get());
+        ctx.state->check_step();
         return execute_impl(ctx);
     } catch (const continue_statement::signal & /* ex */) {
         throw;
@@ -192,18 +207,30 @@ value binary_expression::execute_impl(context & ctx) {
             if (is_float) {
                 return mk_val<value_float>(res);
             } else {
+                if (!std::isfinite(res) || res < -9223372036854775808.0 || res >= 9223372036854775808.0) {
+                    throw std::overflow_error("integer overflow");
+                }
                 return mk_val<value_int>(static_cast<int64_t>(res));
             }
         } else if (op.value == "/") {
             JJ_DEBUG("Division operation: %f / %f", a, b);
+            if (b == 0.0) {
+                throw std::runtime_error("division by zero");
+            }
             return mk_val<value_float>(a / b);
         } else if (op.value == "%") {
+            if (b == 0.0) {
+                throw std::runtime_error("modulo by zero");
+            }
             double rem = std::fmod(a, b);
             JJ_DEBUG("Modulo operation: %f %% %f = %f", a, b, rem);
             bool is_float = is_val<value_float>(left_val) || is_val<value_float>(right_val);
             if (is_float) {
                 return mk_val<value_float>(rem);
             } else {
+                if (!std::isfinite(rem) || rem < -9223372036854775808.0 || rem >= 9223372036854775808.0) {
+                    throw std::overflow_error("integer overflow");
+                }
                 return mk_val<value_int>(static_cast<int64_t>(rem));
             }
         } else if (op.value == "<") {
@@ -226,6 +253,10 @@ value binary_expression::execute_impl(context & ctx) {
         if (op.value == "+") {
             auto & left_arr = left_val->as_array();
             auto & right_arr = right_val->as_array();
+            const size_t max_coll = ctx.state->max_collection_size;
+            if (left_arr.size() > max_coll || right_arr.size() > max_coll - left_arr.size()) {
+                ctx.state->check_collection_size(max_coll + 1);
+            }
             auto result = mk_val<value_array>();
             for (const auto & item : left_arr) {
                 result->push_back(item);
@@ -249,7 +280,15 @@ value binary_expression::execute_impl(context & ctx) {
     if ((is_val<value_string>(left_val) || is_val<value_string>(right_val)) &&
             (op.value == "~" || op.value == "+")) {
         JJ_DEBUG("String concatenation with %s operator", op.value.c_str());
-        auto output = left_val->as_string().append(right_val->as_string());
+        const size_t max_bytes = ctx.state->max_output_bytes;
+        string left_str = left_val->as_string_depth(0, max_bytes);
+        string right_str = right_val->as_string_depth(0, max_bytes);
+        const size_t left_len = left_str.length();
+        const size_t right_len = right_str.length();
+        if (left_len > max_bytes || right_len > max_bytes - left_len) {
+            ctx.state->check_output_bytes(max_bytes + 1);
+        }
+        auto output = left_str.append(right_str);
         auto res = mk_val<value_string>();
         res->val_str = std::move(output);
         return res;
@@ -263,8 +302,13 @@ value binary_expression::execute_impl(context & ctx) {
         const auto & str = is_val<value_string>(left_val) ? left_val->as_string() : right_val->as_string();
         const int64_t repeat = is_val<value_int>(right_val) ? right_val->as_int() : left_val->as_int();
         auto res = mk_val<value_string>();
-        if (repeat <= 0) {
+        const size_t str_len = str.length();
+        if (repeat <= 0 || str_len == 0) {
             return res;
+        }
+        const size_t max_bytes = ctx.state->max_output_bytes;
+        if (static_cast<size_t>(repeat) > max_bytes / str_len) {
+            ctx.state->check_output_bytes(max_bytes + 1);
         }
         for (int64_t i = 0; i < repeat; ++i) {
             res->val_str.append(str);
@@ -360,6 +404,10 @@ static value apply_filter_node(context & ctx, value input, const statement_ptr &
         throw std::runtime_error("Invalid filter expression");
     }
 
+    return apply_filter_by_name(ctx, std::move(filter_id), std::move(input), args);
+}
+
+value apply_filter_by_name(context & ctx, std::string filter_id, value input, const func_args & args) {
     if (filter_id == "count") {
         filter_id = "length";
     } else if (filter_id == "d") {
@@ -395,7 +443,8 @@ value filter_statement::execute_impl(context & ctx) {
     // eval body as string, then apply filter without mutating the shared AST
     auto body_val = exec_statements(body, ctx);
     value_string parts = mk_val<value_string>();
-    gather_string_parts_recursive(body_val, parts);
+    size_t total_bytes = 0;
+    gather_string_parts_recursive(body_val, parts, total_bytes, ctx.state->max_output_bytes, 0);
 
     JJ_DEBUG("FilterStatement: applying filter to body string of length %zu", parts->val_str.length());
     return apply_filter_node(ctx, std::move(parts), filter);
@@ -458,7 +507,11 @@ value unary_expression::execute_impl(context & ctx) {
         return mk_val<value_bool>(!operand_val->as_bool());
     } else if (op.value == "-") {
         if (is_val<value_int>(operand_val)) {
-            return mk_val<value_int>(-operand_val->as_int());
+            int64_t v = operand_val->as_int();
+            if (v == std::numeric_limits<int64_t>::min()) {
+                throw std::overflow_error("integer overflow");
+            }
+            return mk_val<value_int>(-v);
         } else if (is_val<value_float>(operand_val)) {
             return mk_val<value_float>(-operand_val->as_float());
         } else {
@@ -473,23 +526,23 @@ value if_statement::execute_impl(context & ctx) {
     value test_val = test->execute(ctx);
 
     value_string str = mk_val<value_string>();
+    size_t total_bytes = 0;
+    const size_t max_bytes = ctx.state->max_output_bytes;
     if (test_val->as_bool()) {
         for (auto & stmt : body) {
             JJ_DEBUG("IF --> Executing THEN body, current block: %s", stmt->type().c_str());
-            gather_string_parts_recursive(stmt->execute(ctx), str);
+            gather_string_parts_recursive(stmt->execute(ctx), str, total_bytes, max_bytes, 0);
         }
     } else {
         for (auto & stmt : alternate) {
             JJ_DEBUG("IF --> Executing ELSE body, current block: %s", stmt->type().c_str());
-            gather_string_parts_recursive(stmt->execute(ctx), str);
+            gather_string_parts_recursive(stmt->execute(ctx), str, total_bytes, max_bytes, 0);
         }
     }
     return str;
 }
 
 value for_statement::execute_impl(context & ctx) {
-    context scope(ctx); // new scope for loop variables
-
     jinja::select_expression * select_expr = cast_stmt<select_expression>(iterable);
     statement_ptr test_expr_nullptr;
 
@@ -504,7 +557,7 @@ value for_statement::execute_impl(context & ctx) {
 
     JJ_DEBUG("Executing for statement, iterable type: %s", iter_expr->type().c_str());
 
-    value iterable_val = iter_expr->execute(scope);
+    value iterable_val = iter_expr->execute(ctx);
 
     // mark the variable being iterated as used for stats
     if (ctx.is_get_stats) {
@@ -525,6 +578,7 @@ value for_statement::execute_impl(context & ctx) {
     if (is_val<value_object>(iterable_val)) {
         JJ_DEBUG("%s", "For loop over object keys");
         auto & obj = iterable_val->as_ordered_object();
+        ctx.state->check_collection_size(obj.size());
         items.reserve(obj.size());
         for (auto & p : obj) {
             auto tuple = mk_val<value_tuple>(p);
@@ -537,6 +591,7 @@ value for_statement::execute_impl(context & ctx) {
         JJ_DEBUG("%s", "For loop over string characters");
         const auto & jstr = iterable_val->as_string();
         const std::string s = jstr.str();
+        ctx.state->check_collection_size(s.size());
         items.reserve(s.size());
         for (char ch : s) {
             auto c = mk_val<value_string>(std::string(1, ch));
@@ -549,6 +604,7 @@ value for_statement::execute_impl(context & ctx) {
     } else {
         JJ_DEBUG("%s", "For loop over array items");
         auto & arr = iterable_val->as_array();
+        ctx.state->check_collection_size(arr.size());
         items.reserve(arr.size());
         for (const auto & item : arr) {
             items.push_back(item);
@@ -559,112 +615,161 @@ value for_statement::execute_impl(context & ctx) {
         }
     }
 
-    std::vector<std::function<void(context &)>> scope_update_fns;
+    const identifier * single_var = cast_stmt<identifier>(loopvar);
+    const tuple_literal * tuple_var = cast_stmt<tuple_literal>(loopvar);
+    const bool is_object_iter = is_val<value_object>(iterable_val);
+
+    std::vector<const std::string *> tuple_names;
+    if (tuple_var && !items.empty()) {
+        tuple_names.reserve(tuple_var->val.size());
+    }
+
+    auto bind_loopvar = [&](context & target, const value & item) {
+        if (single_var) {
+            target.set_val(single_var->val, item);
+        } else {
+            auto & c_arr = item->as_array();
+            for (size_t j = 0; j < tuple_var->val.size(); ++j) {
+                if (!is_stmt<identifier>(tuple_var->val[j])) {
+                    throw std::runtime_error("Cannot unpack non-identifier type: " + tuple_var->val[j]->type());
+                }
+                target.set_val(cast_stmt<identifier>(tuple_var->val[j])->val, c_arr[j]);
+            }
+        }
+    };
 
     std::vector<value> filtered_items;
+    filtered_items.reserve(items.size());
     for (size_t i = 0; i < items.size(); ++i) {
         value current = items[i];
 
-        std::function<void(context&)> scope_update_fn = [](context &) { /* no-op */};
-        if (is_stmt<identifier>(loopvar)) {
-            auto id = cast_stmt<identifier>(loopvar)->val;
-
-            if (is_val<value_object>(iterable_val)) {
+        if (single_var) {
+            if (is_object_iter) {
                 // case example: {% for key in dict %}
                 current = items[i]->as_array()[0];
-                scope_update_fn = [id, &items, i](context & ctx) {
-                    ctx.set_val(id, items[i]->as_array()[0]);
-                };
-            } else {
-                // case example: {% for item in list %}
-                scope_update_fn = [id, &items, i](context & ctx) {
-                    ctx.set_val(id, items[i]);
-                };
             }
-
-        } else if (is_stmt<tuple_literal>(loopvar)) {
+        } else if (tuple_var) {
             // case example: {% for key, value in dict %}
-            auto tuple = cast_stmt<tuple_literal>(loopvar);
             if (!is_val<value_array>(current)) {
                 throw std::runtime_error("Cannot unpack non-iterable type: " + current->type());
             }
             auto & c_arr = current->as_array();
-            if (tuple->val.size() != c_arr.size()) {
-                throw std::runtime_error(std::string("Too ") + (tuple->val.size() > c_arr.size() ? "few" : "many") + " items to unpack");
+            if (tuple_var->val.size() != c_arr.size()) {
+                throw std::runtime_error(std::string("Too ") + (tuple_var->val.size() > c_arr.size() ? "few" : "many") + " items to unpack");
             }
-            scope_update_fn = [tuple, &items, i](context & ctx) {
-                auto & c_arr = items[i]->as_array();
-                for (size_t j = 0; j < tuple->val.size(); ++j) {
-                    if (!is_stmt<identifier>(tuple->val[j])) {
-                        throw std::runtime_error("Cannot unpack non-identifier type: " + tuple->val[j]->type());
-                    }
-                    auto id = cast_stmt<identifier>(tuple->val[j])->val;
-                    ctx.set_val(id, c_arr[j]);
-                }
-            };
-
         } else {
             throw std::runtime_error("Invalid loop variable(s): " + loopvar->type());
         }
 
         if (select_expr && test_expr) {
-            context loop_scope(scope);
-            scope_update_fn(loop_scope);
+            context loop_scope(ctx);
+            bind_loopvar(loop_scope, current);
             value test_val = test_expr->execute(loop_scope);
             if (!test_val->as_bool()) {
                 continue;
             }
         }
         JJ_DEBUG("For loop: adding item type %s at index %zu", current->type().c_str(), i);
-        filtered_items.push_back(current);
-        scope_update_fns.push_back(scope_update_fn);
+        filtered_items.push_back(std::move(current));
     }
     JJ_DEBUG("For loop: %zu items after filtering", filtered_items.size());
 
     value_string str = mk_val<value_string>();
+    size_t total_bytes = 0;
+    const size_t max_bytes = ctx.state->max_output_bytes;
 
+    if (filtered_items.empty()) {
+        JJ_DEBUG("%s", "For loop complete, total iterations: 0");
+        for (auto & stmt : default_block) {
+            gather_string_parts_recursive(stmt->execute(ctx), str, total_bytes, max_bytes, 0);
+        }
+        return str;
+    }
+
+    if (tuple_var) {
+        for (size_t j = 0; j < tuple_var->val.size(); ++j) {
+            if (!is_stmt<identifier>(tuple_var->val[j])) {
+                throw std::runtime_error("Cannot unpack non-identifier type: " + tuple_var->val[j]->type());
+            }
+            tuple_names.push_back(&cast_stmt<identifier>(tuple_var->val[j])->val);
+        }
+    }
+
+    active_loop_state loop_state;
+    loop_state.items = &filtered_items;
     std::vector<std::pair<std::string, value>> iteration_assignments;
-    bool noIteration = true;
+
+    // Save pre-loop bindings for loop variables and active loop/iteration state without
+    // copying the entire enclosing environment map, restoring everything on exit or throw.
+    // Declared after `loop_state` and `iteration_assignments` so its destructor runs first.
+    struct loop_scope_guard {
+        context & ctx;
+        std::vector<std::pair<std::string, value>> * prev_iter_assignments;
+        active_loop_state * prev_active_loop;
+        bool prev_active_loop_shadowed;
+        std::vector<std::pair<const std::string *, value>> saved_vars;
+
+        loop_scope_guard(context & c, const identifier * single, const std::vector<const std::string *> & tuple)
+            : ctx(c),
+              prev_iter_assignments(c.iteration_assignments),
+              prev_active_loop(c.active_loop),
+              prev_active_loop_shadowed(c.active_loop_shadowed) {
+            if (single) {
+                saved_vars.emplace_back(&single->val, c.save_env_binding(single->val));
+            } else {
+                saved_vars.reserve(tuple.size());
+                for (const std::string * name : tuple) {
+                    saved_vars.emplace_back(name, c.save_env_binding(*name));
+                }
+            }
+        }
+        ~loop_scope_guard() {
+            if (ctx.iteration_assignments && !ctx.iteration_assignments->empty()) {
+                ctx.end_iteration();
+            }
+            for (auto it = saved_vars.rbegin(); it != saved_vars.rend(); ++it) {
+                ctx.restore_env_binding(*it->first, std::move(it->second));
+            }
+            ctx.iteration_assignments = prev_iter_assignments;
+            ctx.active_loop = prev_active_loop;
+            ctx.active_loop_shadowed = prev_active_loop_shadowed;
+        }
+    } scope_guard(ctx, single_var, tuple_names);
+
     for (size_t i = 0; i < filtered_items.size(); i++) {
+        ctx.state->check_step(8);
         JJ_DEBUG("For loop iteration %zu/%zu", i + 1, filtered_items.size());
-        value_object loop_obj = mk_val<value_object>();
-        loop_obj->has_builtins = false; // loop object has no builtins
-        loop_obj->insert("index", mk_val<value_int>(i + 1));
-        loop_obj->insert("index0", mk_val<value_int>(i));
-        loop_obj->insert("revindex", mk_val<value_int>(filtered_items.size() - i));
-        loop_obj->insert("revindex0", mk_val<value_int>(filtered_items.size() - i - 1));
-        loop_obj->insert("first", mk_val<value_bool>(i == 0));
-        loop_obj->insert("last", mk_val<value_bool>(i == filtered_items.size() - 1));
-        loop_obj->insert("length", mk_val<value_int>(filtered_items.size()));
-        loop_obj->insert("previtem", i > 0 ? filtered_items[i - 1] : mk_val<value_undefined>("previtem"));
-        loop_obj->insert("nextitem", i < filtered_items.size() - 1 ? filtered_items[i + 1] : mk_val<value_undefined>("nextitem"));
-        scope.set_val("loop", loop_obj);
-        scope_update_fns[i](scope);
-        scope.iteration_assignments = &iteration_assignments;
-        noIteration = false;
+        ctx.iteration_assignments = nullptr;
+        loop_state.index = i;
+        loop_state.materialized.reset();
+        ctx.active_loop = &loop_state;
+        ctx.active_loop_shadowed = false;
+        if (single_var) {
+            ctx.set_val(single_var->val, filtered_items[i]);
+        } else {
+            auto & c_arr = filtered_items[i]->as_array();
+            for (size_t j = 0; j < tuple_names.size(); ++j) {
+                ctx.set_val(*tuple_names[j], c_arr[j]);
+            }
+        }
+        ctx.iteration_assignments = &iteration_assignments;
         bool broken = false;
         try {
             for (auto & stmt : body) {
-                gather_string_parts_recursive(stmt->execute(scope), str);
+                gather_string_parts_recursive(stmt->execute(ctx), str, total_bytes, max_bytes, 0);
             }
         } catch (const continue_statement::signal &) {
         } catch (const break_statement::signal &) {
             broken = true;
         }
-        scope.end_iteration();
-        scope.iteration_assignments = nullptr;
+        ctx.end_iteration();
+        ctx.iteration_assignments = nullptr;
         if (broken) {
             break;
         }
     }
 
     JJ_DEBUG("For loop complete, total iterations: %zu", filtered_items.size());
-    if (noIteration) {
-        for (auto & stmt : default_block) {
-            gather_string_parts_recursive(stmt->execute(ctx), str);
-        }
-    }
-
     return str;
 }
 

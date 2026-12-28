@@ -217,13 +217,15 @@ impl HostClock {
 pub(crate) type Trip = Box<dyn Fn(String) + Send + Sync>;
 
 /// Print `report` and end the process: on the process's own stderr, as a
-/// test's captured output ends with the process unprinted.
+/// test's captured output ends with the process unprinted. Routes through
+/// [`seismic::threads::abort_process`] so registered bounded GPU quiescence
+/// runs before `SIGABRT`.
 pub(crate) fn abort() -> Trip {
     Box::new(|report| {
         use std::io::Write;
         // The process ends either way.
         drop(writeln!(std::io::stderr(), "{report}"));
-        std::process::abort();
+        seismic::threads::abort_process();
     })
 }
 

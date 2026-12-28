@@ -48,12 +48,16 @@ API and the Magnitude app on `http://127.0.0.1:10100`, so by default only this c
 - OpenAI-compatible: `http://127.0.0.1:10100/inference/v1`
 - Anthropic-compatible: `http://127.0.0.1:10100/inference/anthropic`
 
+Set `MAGNITUDE_PORT` or `network.port` in `config.json` to change the port (default `10100`). Set `MAGNITUDE_ENGINE_PORT` or `inference.enginePort` to pin the internal engine's loopback port.
+
 While it serves, `magnitude app open` opens the Magnitude app in this computer's browser at
 `http://127.0.0.1:10100`, or prints that address where there is no browser. It is the same app as the
 desktop app, without one-click Connect in Connections.
 
 A loaded model is unloaded after an hour without requests, or when the system runs short of memory;
-the next request, or `magnitude models load`, loads it again.
+the next request, or `magnitude models load`, loads it again. Change **Unload idle models** under
+**Settings → General** (applies immediately), or set `modelIdleTimeoutMinutes` (`1`–`65535`, or
+`null` to disable) in `config.json` (applies at the next service start).
 
 Run other commands, such as `magnitude status`, `magnitude models recommend` and
 `magnitude models pull <model-id>`, in another shell while it serves. They use the running service

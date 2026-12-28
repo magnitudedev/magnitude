@@ -300,7 +300,8 @@ impl Environment for Process {
     }
 
     /// None where the account has no entry (`ENOENT`, `ESRCH`, `EBADF`,
-    /// `EPERM`, POSIX's "not found").
+    /// `EPERM`, POSIX's "not found") or the account database is refused
+    /// (`EACCES`).
     ///
     /// # Panics
     /// Where the account database fails in any other way.
@@ -322,7 +323,7 @@ impl Environment for Process {
                 }
                 libc::ERANGE => buffer.resize(buffer.len() * 2, 0),
                 libc::EINTR => {}
-                libc::ENOENT | libc::ESRCH | libc::EBADF | libc::EPERM => return None,
+                libc::ENOENT | libc::ESRCH | libc::EBADF | libc::EPERM | libc::EACCES => return None,
                 code => panic!("invariant violated: getpwuid_r: {}", std::io::Error::from_raw_os_error(code)),
             }
         }

@@ -1,7 +1,7 @@
 import { Cause, Effect } from "effect"
 import { describe, expect, it } from "vitest"
 import { ApplicationControlFailed, ApplicationOwnershipFailed, serveApplicationControl } from "@magnitudedev/daemon-management/desktop-native"
-import { RUNNING_FROM_DISK_IMAGE, STARTUP_FAILED, runsFromDiskImage, startupFailureDetail } from "./startup-failure"
+import { RUNNING_FROM_DISK_IMAGE, RunningFromDiskImage, STARTUP_FAILED, runsFromDiskImage, startupFailureDetail } from "./startup-failure"
 
 describe("the startup error dialog", () => {
   it("gives a control or ownership failure that isn't an unusable data folder the general advice, not its raw error", () => {
@@ -14,6 +14,8 @@ describe("the startup error dialog", () => {
     expect(runsFromDiskImage("/private/var/folders/x/T/AppTranslocation/1234/d/Magnitude.app/Contents/MacOS/Magnitude")).toBe(true)
     expect(runsFromDiskImage("/Applications/Magnitude.app/Contents/MacOS/Magnitude")).toBe(false)
     expect(startupFailureDetail(Cause.fail(new ApplicationOwnershipFailed({ message: "lease" })), true)).toBe(RUNNING_FROM_DISK_IMAGE)
+    expect(startupFailureDetail(Cause.fail(new RunningFromDiskImage()), false)).toBe(RUNNING_FROM_DISK_IMAGE)
+    expect(startupFailureDetail(Cause.fail(new RunningFromDiskImage()), true)).toBe(RUNNING_FROM_DISK_IMAGE)
   })
 
   it.skipIf(process.platform === "win32")("names a data folder too deep for the control socket", async () => {

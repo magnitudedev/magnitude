@@ -76,7 +76,7 @@ export const recommendedForYourMachine = (offered: readonly OfferedRecommendatio
   })
 }
 
-/** Whether "Recommended for your machine" can show its list: once the recommendations are read and every quant measured. */
+/** Whether "Recommended for your machine" can show its list: once the recommendations are read and the Picks frontier (`picksComplete`) has settled. */
 export const recommendationsSettled = (view: RecommendationsView): boolean => view.ready && view.benchmark === null
 
 export interface RecommendationsView {
@@ -102,11 +102,16 @@ export function useRecommendations(usOnly: boolean, memory: ServingMemory): Reco
   const models = useLocalModels()
   return useMemo(() => {
     if (!Result.isSuccess(recommendations) || !Result.isSuccess(models)) return { ready: false, benchmark: null, offered: [], roomShortfall: null, families: [] }
-    const { complete } = recommendations.value
+    const { picksComplete, measured, rungs } = recommendations.value
     const byId = new Map<string, LocalModel>(models.value.models.map(model => [model.modelId, model]))
     return {
       ready: true,
-      benchmark: hardwareBenchmarkView(models.value.preparation.measurement, complete, hasGpu),
+      benchmark: hardwareBenchmarkView(
+        models.value.preparation.measurement,
+        picksComplete,
+        hasGpu,
+        { measured, rungs },
+      ),
       offered: recommendations.value.models.flatMap(recommendation => {
         const model = offeredFromRecommendation(recommendation, byId, memory, freeDiskBytes)
         return model ? [{ recommendation, model }] : []

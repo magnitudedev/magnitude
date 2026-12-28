@@ -215,7 +215,7 @@ jobs:
       MAGNITUDE_SOURCE_COMMIT: ${{ needs.preflight.outputs.source_commit }}
     needs: [preflight, build, clippy]
     if: needs.preflight.outputs.action == 'release'
-    runs-on: ubuntu-22.04
+    runs-on: blacksmith-8vcpu-ubuntu-2404
     steps:
       - uses: actions/checkout@v4
         with:
@@ -229,7 +229,10 @@ jobs:
           node-version: 24
           registry-url: https://registry.npmjs.org
       - run: bun install --frozen-lockfile
-      - run: sudo apt-get update && sudo apt-get install -y binutils rpm libarchive-tools
+      - name: Install Linux packaging tools
+        uses: ./.github/actions/linux-build-tools
+        with:
+          packages: binutils rpm libarchive-tools
       - uses: actions/download-artifact@v4
         with:
           pattern: host-*
@@ -317,6 +320,7 @@ jobs:
       ref: ${{ needs.preflight.outputs.source_commit }}
     secrets:
       LANDING_REPO_DEPLOY_KEY: ${{ secrets.LANDING_REPO_DEPLOY_KEY }}
+      LANDING_VERCEL_DEPLOY_HOOK: ${{ secrets.LANDING_VERCEL_DEPLOY_HOOK }}
   register-metadata:
     needs: preflight
     if: needs.preflight.outputs.action == 'register-metadata'

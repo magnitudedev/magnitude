@@ -287,6 +287,7 @@ pub(super) fn shape_key(space: &StateSpace) -> String {
 pub(super) fn binding(
     space: &StateSpace,
     hidden: u64,
+    input_basis: Option<magnitude_family_contracts::InputBasis>,
     lookup: impl Fn(magnitude_family_contracts::WeightKind) -> Result<Element, PlanError>,
     scalable: impl Fn(magnitude_family_contracts::WeightKind) -> Result<ScalableWeight, PlanError>,
     activation: Element,
@@ -296,6 +297,11 @@ pub(super) fn binding(
         scalable(WeightKind::StateSpaceProjection)?,
         scalable(WeightKind::RecurrentOutput)?,
     );
+    if input_basis.is_some() && (projection.element.is_trellis() || output.element.is_trellis()) {
+        return Err(PlanError::Unsupported(
+            "state-space trellis projection with input basis",
+        ));
+    }
     Ok(StateSpaceBinding {
         shape: StateSpaceShape::of(hidden, space)?,
         norm: lookup(WeightKind::InputNorm)?,

@@ -3,7 +3,7 @@ import { FetchHttpClient } from "@effect/platform"
 import { Effect, Either, Option, Schema } from "effect"
 import { generateKeyPairSync } from "node:crypto"
 import { describe, expect, it } from "vitest"
-import { checkHostedUpdate, resolveHostedDownload, UpdateClientMetadata, type UpdateCheck } from "./client"
+import { checkHostedUpdate, HostedUpdateCheckFailed, resolveHostedDownload, UpdateClientMetadata, type UpdateCheck } from "./client"
 import { signUpdateRequest, verifyUpdateRequest, installationId } from "./request-auth"
 import { decodeUpdateRequest } from "./request"
 import { PublisherKeyId, signUpdateManifest, UpdateManifest } from "./manifest"
@@ -112,6 +112,24 @@ describe("hosted update client", () => {
     const result = await Effect.runPromise(Effect.either(check(async () => { calls++; return new Response(null, { status, headers: { location: "https://other.invalid" } }) })))
     expect(Either.isLeft(result)).toBe(true)
     expect(calls).toBe(1)
+  })
+  it.each([401, 403, 500])("reports the HTTP status on rejected checks (%s)", async status => {
+    const result = await Effect.runPromise(Effect.either(check(async () => new Response(null, { status }))))
+    expect(Either.isLeft(result)).toBe(true)
+    if (Either.isLeft(result)) {
+      expect(result.left._tag).toBe("HostedUpdateCheckFailed")
+      expect((result.left as HostedUpdateCheckFailed).status).toBe(status)
+    }
+  })
+  it("keeps the cause of a check that never got an answer", async () => {
+    const cause = async (fetch: () => Promise<Response>) => {
+      const failure = await Effect.runPromise(Effect.flip(check(fetch))) as HostedUpdateCheckFailed
+      return [failure.reason, failure.category, failure.detail]
+    }
+    expect(await cause(async () => { throw Object.assign(new Error("getaddrinfo"), { code: "ENOTFOUND" }) })).toEqual(["network", "dns", "DNS lookup failed (ENOTFOUND)"])
+    expect(await cause(async () => new Response(null, { status: 407 }))).toEqual(["network", "proxy-auth", "proxy authentication required (HTTP 407)"])
+    expect(await cause(async () => new Response(new ReadableStream({ pull: controller => controller.error(new Error("net::ERR_CONNECTION_RESET")) }))))
+      .toEqual(["network", "network", "request failed (ERR_CONNECTION_RESET)"])
   })
   it("bounds the response and rejects malformed JSON", async () => {
     for (const body of ["x".repeat(33000), "not JSON", "{}"]) {

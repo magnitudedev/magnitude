@@ -114,7 +114,8 @@ fn image_features_match_the_reference_encoder() {
         .tokenizer()
         .encode(placeholder, SpecialTokens::Recognize)
         .unwrap();
-    let input = host.prepare_input(tokens, &[image]).unwrap();
+    let slot = 0..tokens.len();
+    let input = host.prepare_input(tokens, vec![slot], &[image]).unwrap();
     let [span] = input.layout().spans() else {
         panic!("one image span")
     };

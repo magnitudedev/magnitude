@@ -12,7 +12,6 @@ mod enqueue;
 mod executor;
 mod graph_cost;
 pub mod model;
-#[cfg(not(target_os = "windows"))]
 mod nvml;
 pub mod nvrtc;
 mod open;
@@ -25,7 +24,7 @@ pub mod toolchain;
 pub mod topology;
 pub mod transfer;
 pub use driver::Event;
-pub use executor::PooledEvent;
+pub use executor::{HostGatedDrainGuard, PooledEvent};
 
 /// What `process` holds on the NVIDIA GPU `uuid` (`cuDeviceGetUuid_v2`,
 /// Vulkan's `deviceUUID`) through CUDA or graphics contexts, as NVML counts

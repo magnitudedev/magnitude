@@ -45,6 +45,10 @@ const ASSETS: &[(&str, &str)] = &[
         include_str!("../../templates/tests/assets/Muse-Glimmer-30B.jinja"),
     ),
     (
+        "Muse 1.5",
+        include_str!("../../templates/tests/assets/Muse-Glimmer-1.5-30B.jinja"),
+    ),
+    (
         "Nemotron",
         include_str!("../../templates/tests/assets/NVIDIA-Nemotron-3.5-Lightning-30B-A3B.jinja"),
     ),
@@ -819,4 +823,192 @@ fn output_schemas_filter_tools_by_choice_and_classify_unknown_tools_by_enforceme
             ..
         }
     ));
+}
+
+#[test]
+fn output_schemas_validate_both_tools_and_json_schema_simultaneously() {
+    use magnitude_chat::{
+        conformance::{Conformance, Enforcement, OutputSchemas},
+        request::{ChatInput, Conversation, Entry, OutputFormat, ToolDefinition, Tools, UserPart},
+        schema::JsonSchema,
+        ReasoningIntent,
+    };
+
+    let tokenizer = tokenizer();
+    let b = bundle(ASSETS[0].1);
+
+    let Value::Object(tool_schema) = json!({
+        "type": "object",
+        "properties": {"city": {"type": "string", "minLength": 2}},
+        "required": ["city"],
+        "additionalProperties": false
+    }) else {
+        unreachable!()
+    };
+    let Value::Object(output_schema) = json!({
+        "type": "object",
+        "properties": {
+            "answer": {"type": "string"},
+            "tags": {"type": "array", "items": {"type": "string"}, "uniqueItems": true}
+        },
+        "required": ["answer"],
+        "additionalProperties": false
+    }) else {
+        unreachable!()
+    };
+
+    let input = ChatInput {
+        conversation: Conversation::new(
+            None,
+            vec![Entry::User(vec![UserPart::Text("Weather in Paris?".into())])],
+        )
+        .unwrap(),
+        tools: Tools::new(
+            vec![ToolDefinition {
+                name: "get_weather".into(),
+                description: Some("Get weather".into()),
+                parameters: JsonSchema::new(tool_schema).unwrap(),
+            }],
+            ToolChoice::Auto,
+            true,
+        )
+        .unwrap(),
+        reasoning: ReasoningIntent::ModelDefault,
+        output: OutputFormat::JsonSchema {
+            name: "weather_answer".into(),
+            schema: JsonSchema::new(output_schema).unwrap(),
+        },
+        template_arguments: Default::default(),
+    };
+
+    let rendered = input.render(946684800, None).unwrap();
+    let prepared = PreparedChat::prepare(
+        &b,
+        &tokenizer,
+        &rendered.request,
+        &TemplateSelection::default(),
+    )
+    .unwrap();
+    assert!(prepared.constraint().is_some());
+
+    // Relaxation tracking stays scoped by subject: `uniqueItems` is on output,
+    // while `get_weather` remains exact.
+    let schemas = OutputSchemas::new(&input, &prepared);
+    assert!(schemas.constrains_output());
+    assert_eq!(
+        schemas.tool_call("get_weather", r#"{"city": "Paris"}"#),
+        Conformance::Conforms
+    );
+    assert!(matches!(
+        schemas.tool_call("get_weather", r#"{"city": "P"}"#),
+        Conformance::GrammarDefect { .. }
+    ));
+    assert!(matches!(
+        schemas.tool_call("unknown_tool", r#"{}"#),
+        Conformance::GrammarDefect { .. }
+    ));
+    assert_eq!(
+        schemas.output(r#"{"answer": "sunny", "tags": ["a", "b"]}"#),
+        Some(Conformance::Conforms)
+    );
+    assert!(matches!(
+        schemas.output(r#"{"answer": "sunny", "tags": ["a", "a"]}"#),
+        Some(Conformance::Unenforced {
+            enforcement: Enforcement::Loosened(_),
+            ..
+        })
+    ));
+}
+
+/// Exponential `allOf` × `anyOf` products and diamond `$ref` DAGs must hit the
+/// schema-intersection budget, record an `allOf` relaxation, and finish cleanly
+/// in bounded memory rather than expanding combinatorially (#892).
+#[test]
+fn exponential_allof_anyof_and_diamond_ref_relax_cleanly() {
+    let b = bundle(ASSETS[1].1);
+    let tokenizer = tokenizer();
+
+    // 16 binary `anyOf`s under `allOf` would be 2^16 = 65,536 branches unbounded.
+    let allof_branches: Vec<Value> = (0..16)
+        .map(|i| {
+            let key = format!("k{i}");
+            json!({
+                "anyOf": [
+                    {"type": "object", "properties": {key.clone(): {"type": "string"}}},
+                    {"type": "object", "properties": {key: {"type": "integer"}}}
+                ]
+            })
+        })
+        .collect();
+    let allof_schema = json!({
+        "type": "object",
+        "properties": {
+            "cfg": {"allOf": allof_branches}
+        },
+        "required": ["cfg"]
+    });
+
+    // 16-level `$ref` inheritance chain adding a binary `anyOf` at each level
+    // would expand 2^16 = 65,536 clones through `intersect` without a budget.
+    let mut defs = serde_json::Map::new();
+    defs.insert(
+        "d0".into(),
+        json!({"type": "object", "properties": {"leaf": {"type": "string"}}}),
+    );
+    for i in 1..=16 {
+        let prev = format!("#/$defs/d{}", i - 1);
+        let key = format!("p{i}");
+        defs.insert(
+            format!("d{i}"),
+            json!({
+                "allOf": [
+                    {"$ref": prev},
+                    {
+                        "anyOf": [
+                            {"type": "object", "properties": {key.clone(): {"type": "string"}}},
+                            {"type": "object", "properties": {key: {"type": "integer"}}}
+                        ]
+                    }
+                ]
+            }),
+        );
+    }
+    let diamond_schema = json!({
+        "$defs": defs,
+        "type": "object",
+        "properties": {
+            "cfg": {"$ref": "#/$defs/d16"}
+        },
+        "required": ["cfg"]
+    });
+
+    for (label, params) in [
+        ("allof_anyof_2pow16", allof_schema),
+        ("diamond_ref_2pow18", diamond_schema),
+    ] {
+        let mut req = ChatRequest::new(
+            vec![json!({"role": "user", "content": "Run the tool."})],
+            946684800,
+        );
+        req.tools = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "meta_tool",
+                "description": label,
+                "parameters": params
+            }
+        })];
+        req.tool_choice = ToolChoice::Auto;
+        req.parallel_tool_calls = true;
+
+        let prepared =
+            PreparedChat::prepare(&b, &tokenizer, &req, &TemplateSelection::default())
+                .unwrap_or_else(|err| panic!("{label} failed: {err}"));
+        assert!(prepared.constraint().is_some(), "{label} should still constrain");
+        let relaxations = &prepared.native().description().relaxations;
+        assert!(
+            relaxations.iter().any(|r| r.keyword == "allOf"),
+            "{label} should record an allOf relaxation, got {relaxations:?}"
+        );
+    }
 }

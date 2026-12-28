@@ -1259,6 +1259,7 @@ impl<'a> Code<'a> {
         let end = (last / size + 1) * size;
         let span = 8 * (end - start);
         let wide = span > 32;
+        let word_count = end / size - start / size;
         let words = (start / size..end / size)
             .map(|index| {
                 let load = self.packet_word(piece.piece, moved.as_ref(), size, alignment, index);
@@ -1270,6 +1271,11 @@ impl<'a> Code<'a> {
             })
             .collect::<Vec<_>>()
             .join(" | ");
+        let words = if word_count > 1 {
+            format!("({words})")
+        } else {
+            words
+        };
         let low = bit - 8 * start;
         let shift = match &moved {
             Some(Moved {
@@ -1306,12 +1312,13 @@ impl<'a> Code<'a> {
                 moved.slot,
                 name = self.name
             ),
-            // The view's first element: `seismic_shared_u32` is the sole
-            // Workgroup block streaming windows write and read (eliminating
-            // cross-block `WorkgroupMemoryExplicitLayoutKHR` type-punning
-            // across non-inlined calls). 4-byte reads index directly by word;
-            // 1- and 2-byte aligned reads hold the byte offset and shift/mask
-            // out of the containing 32-bit word (never straddling a word).
+            // The view's first element: `seismic_shared_i32` is the sole
+            // Workgroup block streaming windows, conversions, and landing
+            // control words write and read (eliminating multi-block
+            // `WorkgroupMemoryExplicitLayoutKHR` aliasing). 4-byte reads index
+            // directly by word; 1- and 2-byte aligned reads hold the byte
+            // offset and shift/mask out of the containing 32-bit word (never
+            // straddling a word).
             #[cfg(any(not(target_os = "macos"), test, feature = "coverage"))]
             (Reads::Packet(PacketDialect::GlslShared), None) => match size {
                 4 => format!("const uint {view} = {base} >> 2u;"),
@@ -1335,14 +1342,14 @@ impl<'a> Code<'a> {
             Reads::Packet(PacketDialect::Glsl) => spelling.word(&format!("{view}.v[{index}]")),
             #[cfg(any(not(target_os = "macos"), test, feature = "coverage"))]
             Reads::Packet(PacketDialect::GlslShared) => match size {
-                4 => format!("seismic_shared_u32[{view} + {index}u]"),
+                4 => format!("uint(seismic_shared_i32[{view} + {index}u])"),
                 2 => {
                     let at = if index == 0 {
                         view.clone()
                     } else {
                         format!("({view} + {}u)", 2 * index)
                     };
-                    format!("((seismic_shared_u32[{at} >> 2u] >> (({at} & 2u) * 8u)) & 0xffffu)")
+                    format!("((uint(seismic_shared_i32[{at} >> 2u]) >> (({at} & 2u) * 8u)) & 0xffffu)")
                 }
                 1 => {
                     let at = if index == 0 {
@@ -1350,7 +1357,7 @@ impl<'a> Code<'a> {
                     } else {
                         format!("({view} + {index}u)")
                     };
-                    format!("((seismic_shared_u32[{at} >> 2u] >> (({at} & 3u) * 8u)) & 0xffu)")
+                    format!("((uint(seismic_shared_i32[{at} >> 2u]) >> (({at} & 3u) * 8u)) & 0xffu)")
                 }
                 _ => unreachable!("packet word size is 1, 2, or 4"),
             },

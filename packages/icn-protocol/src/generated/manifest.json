@@ -1,7 +1,7 @@
 {
   "generator": "@magnitudedev/openapi-effect",
   "generatorVersion": "0.0.1",
-  "protocolHash": "9706fb8a8503f1265a86f5fc38c7008a0c7493dc4990d8ca430cc45734cb5894",
+  "protocolHash": "6c9e86dc721a2107c17da92e6ffb3444cd81b4224c1f57c860560f6c5d7b713b",
   "configHash": "35eaa09ad05c284228c67845b4e6f4db4aa545ca4a74ee0d812d04c6af53ee75",
   "files": [
     "api.ts",
@@ -27,8 +27,10 @@
     "getExplore",
     "getHardware",
     "getHardwareDevices",
+    "getHardwareMemoryLimits",
     "getLocalModelsConfiguration",
     "getModelAssessments",
+    "getModelIdleTimeout",
     "getModelInstance",
     "getModelInstances",
     "getModelProperties",
@@ -47,6 +49,8 @@
     "resolveHuggingFaceRepository",
     "searchHuggingFaceModels",
     "setHardwareDevices",
+    "setHardwareMemoryLimits",
+    "setModelIdleTimeout",
     "setModelStore",
     "startModelDownload",
     "stopModelInstance",

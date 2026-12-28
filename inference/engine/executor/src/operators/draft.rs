@@ -235,7 +235,7 @@ pub(crate) fn admit(definition: &ModelDefinition) -> Result<(), PlanError> {
         ResidualForm::Single | ResidualForm::BlockAttention { .. } => OutputForm::Residual,
         ResidualForm::HyperConnections(form) => match form.mixing {
             HyperConnectionMixing::Sinkhorn { .. } => OutputForm::Scatter,
-            HyperConnectionMixing::LowRankGated { .. } => {
+            HyperConnectionMixing::LowRankGated { .. } | HyperConnectionMixing::Static => {
                 return Err(PlanError::Unsupported(
                     "draft layers admit Sinkhorn hyper-connections only",
                 ));

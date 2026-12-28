@@ -4,7 +4,16 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest"
 import { mkdtemp, mkdir, realpath, rm, symlink, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
-import { defaultModelStoreRoot, resolveModelStoreLocation, resolveUsableModelStoreLocation, selectModelStorePath } from "./model-storage"
+import {
+  defaultModelStoreRoot,
+  isPathInsideDirectory,
+  modelStoreInsideInstallationMessage,
+  resolveInstallationDirectory,
+  resolveModelStoreLocation,
+  resolveUsableModelStoreLocation,
+  selectModelStorePath,
+  suggestSafeModelStorePath,
+} from "./model-storage"
 
 describe("model store selection", () => {
   it("defaults to <dataDir>/models", () => {
@@ -98,5 +107,50 @@ describe("model store resolution", () => {
     expect(location.source).toBe("Default")
     expect(location.root).toBe(join(dataDir, "models"))
     expect(Option.isSome(location.warning)).toBe(true)
+  })
+
+  it("keeps an existing configured folder inside the installation directory usable while surfacing an update warning", async () => {
+    const installDir = join(dataDir, "Magnitude")
+    const inside = join(installDir, "models")
+    await mkdir(inside, { recursive: true })
+    const location = await Effect.runPromise(
+      resolveUsableModelStoreLocation(dataDir, Option.some(inside), Option.some(installDir)).pipe(Effect.provide(BunFileSystem.layer)),
+    )
+    expect(location.source).toBe("Configured")
+    expect(location.path).toBe(inside)
+    expect(location.root).toBe(inside)
+    expect(Option.getOrThrow(location.warning)).toContain("blocks application updates")
+  })
+})
+
+describe("installation directory containment", () => {
+  it("detects equal and nested paths case-insensitively on Windows and ignores sibling prefixes", () => {
+    expect(isPathInsideDirectory("D:\\Magnitude", "D:\\Magnitude", "win32")).toBe(true)
+    expect(isPathInsideDirectory("d:\\magnitude\\models\\", "D:\\Magnitude", "win32")).toBe(true)
+    expect(isPathInsideDirectory("\\\\?\\D:\\Magnitude\\models", "D:\\Magnitude", "win32")).toBe(true)
+    expect(isPathInsideDirectory("D:\\MagnitudeModels", "D:\\Magnitude", "win32")).toBe(false)
+    expect(isPathInsideDirectory("D:\\", "D:\\Magnitude", "win32")).toBe(false)
+    expect(isPathInsideDirectory("/Applications/Magnitude.app/Contents/models", "/Applications/Magnitude.app", "darwin")).toBe(true)
+    expect(isPathInsideDirectory("/Applications/MagnitudeModels", "/Applications/Magnitude.app", "darwin")).toBe(false)
+  })
+
+  it("infers managed installation roots from Windows, macOS, and Linux installed executables", () => {
+    expect(resolveInstallationDirectory("D:\\Magnitude\\resources\\magnitude-service.exe", "win32")).toEqual(Option.some("D:\\Magnitude"))
+    expect(resolveInstallationDirectory("C:\\Users\\a\\AppData\\Local\\Programs\\Magnitude\\Magnitude.exe", "win32")).toEqual(
+      Option.some("C:\\Users\\a\\AppData\\Local\\Programs\\Magnitude"),
+    )
+    expect(resolveInstallationDirectory("C:\\Users\\a\\.magnitude\\cli\\0.3.47\\magnitude-service.exe", "win32")).toEqual(
+      Option.some("C:\\Users\\a\\.magnitude\\cli"),
+    )
+    expect(resolveInstallationDirectory("/Applications/Magnitude.app/Contents/Resources/magnitude-service", "darwin")).toEqual(
+      Option.some("/Applications/Magnitude.app"),
+    )
+    expect(resolveInstallationDirectory("/opt/Magnitude/resources/magnitude-service", "linux")).toEqual(Option.some("/opt/Magnitude"))
+    expect(resolveInstallationDirectory("/usr/local/bin/bun", "darwin")).toEqual(Option.none())
+  })
+
+  it("suggests a sibling folder outside the installation directory", () => {
+    expect(suggestSafeModelStorePath("D:\\Magnitude", "win32")).toBe("D:\\MagnitudeModels")
+    expect(modelStoreInsideInstallationMessage("D:\\Magnitude", "win32")).toContain("D:\\MagnitudeModels")
   })
 })

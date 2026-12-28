@@ -84,7 +84,8 @@ void corrector_attention() {
     float local_max = -uintBitsToFloat(0x7f800000u);
     seismic_strided(uint64_t, key, thread, nodes, threads)
         local_max = max(local_max, seismic_shared_f32[ATTENTION_SCORES + uint(key)]);
-    const float maximum = reduce_group_max(local_max, 0u);
+    float maximum;
+    REDUCE_GROUP_MAX_INLINE(local_max, 0u, maximum);
 
     float local_sum = 0.0;
     seismic_strided(uint64_t, key, thread, nodes, threads) {
@@ -93,7 +94,8 @@ void corrector_attention() {
         local_sum += weight;
     }
     // The sum's barriers also publish every weight to the workgroup.
-    const float total = reduce_group_sum(local_sum, 0u);
+    float total;
+    REDUCE_GROUP_SUM_INLINE(local_sum, 0u, total);
     const float inv = total > 0.0 ? seismic_div_rn(1.0, total) : 0.0;
 
     const uint64_t values_base = block * SEISMIC_QKV_STRIDE_0 + 2ul * SEISMIC_QKV_STRIDE_2 + head * SEISMIC_QKV_STRIDE_3;

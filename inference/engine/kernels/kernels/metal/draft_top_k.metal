@@ -135,17 +135,29 @@ inline void block_radix_select_tile(
         const uint shift = uint(digit) * 8u;
         const uint remaining = state[1];
 
-        if (digit == 3 && simd_all(match == 0xffffu)) {
-            for (int i = 0; i < 16; ++i) {
-                simd_histogram_add(bins, keys[i], 24u, true, lane);
+        if (digit >= 2) {
+            if (digit == 3 && simd_all(match == 0xffffu)) {
+                for (int i = 0; i < 16; ++i) {
+                    simd_histogram_add(bins, keys[i], 24u, true, lane);
+                }
+            } else {
+                uint m = uint(match);
+                while (simd_any(m != 0u)) {
+                    const bool has = m != 0u;
+                    const uint idx = has ? metal::ctz(m) : 0u;
+                    if (has) m &= m - 1u;
+                    simd_histogram_add(bins, has ? keys[idx] : 0u, shift, has, lane);
+                }
             }
         } else {
             uint m = uint(match);
-            while (simd_any(m != 0u)) {
-                const bool has = m != 0u;
-                const uint idx = has ? metal::ctz(m) : 0u;
-                if (has) m &= m - 1u;
-                simd_histogram_add(bins, has ? keys[idx] : 0u, shift, has, lane);
+            while (m != 0u) {
+                const uint idx = metal::ctz(m);
+                m &= m - 1u;
+                atomic_fetch_add_explicit(
+                    reinterpret_cast<threadgroup atomic_uint *>(&bins[(keys[idx] >> shift) & 255u]),
+                    1u,
+                    memory_order_relaxed);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -256,8 +268,8 @@ inline ushort select_tile_topk_mask(
     return above_mask;
 }
 
-// Exclusive prefix sum over 256 threads using 8 simdgroup sums (1 barrier;
-// caller must ensure warp_sums is not live from a prior use).
+// Exclusive prefix sum over 256 threads using 8 simdgroup sums. The leading
+// barrier lets consecutive calls safely reuse `warp_sums`.
 inline uint block_exclusive_add_256(
     uint value,
     uint sg,
@@ -265,6 +277,7 @@ inline uint block_exclusive_add_256(
     threadgroup uint *warp_sums,
     thread uint &total) {
     const uint warp_inc = simd_prefix_inclusive_sum(value);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     if (lane == 31u) warp_sums[sg] = warp_inc;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     uint before_warp = 0u;
@@ -276,6 +289,121 @@ inline uint block_exclusive_add_256(
     }
     total = sum;
     return before_warp + warp_inc - value;
+}
+
+// Sort 256 uint keys in `vals` descending using 4 active simdgroups (`tid < 128`).
+// For `stride <= 32`, each simdgroup `w` exclusively owns `[64*w .. 64*w+63]`,
+// requiring only `simdgroup_barrier` (only 5 threadgroup barriers total).
+inline void bitonic_sort_256_desc(threadgroup uint *vals, uint tid) {
+    for (uint size = 2u; size <= 256u; size <<= 1u) {
+        for (uint stride = size >> 1u; stride > 0u; stride >>= 1u) {
+            if (stride >= 64u && stride == (size >> 1u)) {
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            if (tid < 128u) {
+                const uint pos = 2u * tid - (tid & (stride - 1u));
+                const uint partner = pos + stride;
+                const bool desc = (pos & size) == 0u;
+                const uint ka = vals[pos];
+                const uint kb = vals[partner];
+                if (desc ? (ka < kb) : (ka > kb)) {
+                    vals[pos] = kb;
+                    vals[partner] = ka;
+                }
+            }
+            if (stride >= 64u) {
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            } else if (tid < 128u) {
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+struct TileTokenOf {
+    int begin;
+    uint tid;
+    inline int operator()(int idx) const {
+        return begin + tile_token_offset(idx, tid);
+    }
+};
+
+// Zero-atomic pigeonhole pre-filter for monotonic `TileTokenOf` tiles (`k in 2..128`):
+// sorts the 256 per-thread maxima descending to obtain a provable lower bound
+// `t_lb = sorted[k - 1]` on the k-th key. Eliminates ~98% of elements before
+// radix select on dense tiles, and solves uniform/sparse `-inf` tiles in O(1)
+// chunk prefix sums with zero atomics and zero radix passes.
+inline ushort select_tile_topk_prefilter(
+    thread const uint (&keys)[16],
+    ushort active,
+    uint k,
+    uint tid,
+    uint sg,
+    uint lane,
+    TileTokenOf token_of,
+    threadgroup uint *bins,
+    threadgroup uint *warp_sums,
+    threadgroup uint *state) {
+    if (k < 2u || k > 128u) {
+        return select_tile_topk_mask(keys, active, k, tid, sg, lane, token_of, bins, warp_sums, state);
+    }
+    uint tmax = 0u;
+    for (uint i = 0u; i < 16u; ++i) {
+        if (keys[i] > tmax) tmax = keys[i];
+    }
+    bins[tid] = tmax;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    bitonic_sort_256_desc(bins, tid);
+    const uint t_lb = bins[k - 1u];
+    if (t_lb == 0u) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        return select_tile_topk_mask(keys, active, k, tid, sg, lane, token_of, bins, warp_sums, state);
+    }
+    ushort above = 0u;
+    ushort equal = 0u;
+    uint m = uint(active);
+    while (m != 0u) {
+        const uint idx = metal::ctz(m);
+        m &= m - 1u;
+        const uint key = keys[idx];
+        if (key > t_lb) {
+            above |= ushort(1u << idx);
+        } else if (key == t_lb) {
+            equal |= ushort(1u << idx);
+        }
+    }
+    uint n_above = 0u;
+    block_exclusive_add_256(uint(metal::popcount(uint(above))), sg, lane, warp_sums, n_above);
+    if (n_above == k) {
+        return above;
+    }
+    if (n_above > k) {
+        return select_tile_topk_mask(keys, above, k, tid, sg, lane, token_of, bins, warp_sums, state);
+    }
+    ushort picked = above;
+    uint need = k - n_above;
+    for (uint c = 0u; c < 4u && need > 0u; ++c) {
+        const uint chunk_eq = (uint(equal) >> (4u * c)) & 0xfu;
+        const uint chunk_cnt = uint(metal::popcount(chunk_eq));
+        uint chunk_total = 0u;
+        const uint pos = block_exclusive_add_256(chunk_cnt, sg, lane, warp_sums, chunk_total);
+        if (pos < need && chunk_eq != 0u) {
+            uint take_here = need - pos;
+            uint cm = chunk_eq;
+            while (cm != 0u && take_here > 0u) {
+                const uint bit = metal::ctz(cm);
+                cm &= cm - 1u;
+                picked |= ushort(1u << (4u * c + bit));
+                --take_here;
+            }
+        }
+        if (chunk_total >= need) {
+            break;
+        }
+        need -= chunk_total;
+    }
+    return picked;
 }
 
 // Sort `count <= k <= SORT_MAX_K` packed (key, ~token) entries in `sort_keys`
@@ -403,7 +531,14 @@ inline uint stream_radix_select(
             int token = -1;
             const bool valid = i < n && fetch(i, val, key, token) && key != 0u;
             const bool match = valid && (key & mask) == prefix_bits;
-            simd_histogram_add(bins, key, shift, match, lane);
+            if (digit >= 2) {
+                simd_histogram_add(bins, key, shift, match, lane);
+            } else if (match) {
+                atomic_fetch_add_explicit(
+                    reinterpret_cast<threadgroup atomic_uint *>(&bins[(key >> shift) & 255u]),
+                    1u,
+                    memory_order_relaxed);
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -462,7 +597,14 @@ inline uint stream_radix_select(
                 const bool valid = i < n && fetch(i, val, key, token) && key == threshold;
                 const uint inv_tok = ~uint(token);
                 const bool match = valid && (inv_tok & tmask) == prefix_bits;
-                simd_histogram_add(bins, inv_tok, shift, match, lane);
+                if (digit >= 2) {
+                    simd_histogram_add(bins, inv_tok, shift, match, lane);
+                } else if (match) {
+                    atomic_fetch_add_explicit(
+                        reinterpret_cast<threadgroup atomic_uint *>(&bins[(inv_tok >> shift) & 255u]),
+                        1u,
+                        memory_order_relaxed);
+                }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -517,6 +659,20 @@ inline uint stream_radix_select(
     return written < k ? written : k;
 }
 
+// Updates (best, best_token) with (value, token) if it beats the current best
+// under (value descending, token ascending), ignoring NaNs.
+inline void consider_max(
+    float value,
+    int token,
+    thread float &best,
+    thread int &best_token) {
+    if (!metal::isnan(value)
+        && (best_token == reduce::LowerIndex::none || value > best || (value == best && token < best_token))) {
+        best = value;
+        best_token = token;
+    }
+}
+
 // Updates (best, best_token) with (value, token) if it orders strictly after
 // (previous, previous_token) and beats the current best. NaNs are excluded.
 inline void consider_after(
@@ -532,14 +688,6 @@ inline void consider_after(
         best_token = token;
     }
 }
-
-struct TileTokenOf {
-    int begin;
-    uint tid;
-    inline int operator()(int idx) const {
-        return begin + tile_token_offset(idx, tid);
-    }
-};
 
 struct ArrayTokenOf {
     thread const int *toks;
@@ -594,6 +742,38 @@ kernel void draft_top_k(
     const ulong vocabulary = SEISMIC_DIM_V;
     device const float *line = logits + ulong(row) * SEISMIC_LOGITS_STRIDE_0;
 
+    if (SEISMIC_DIM_K == 1ul) {
+        threadgroup reduce::Candidate partials[8];
+        float best = -INFINITY;
+        int best_token = reduce::LowerIndex::none;
+        if (SEISMIC_LOGITS_STRIDE_1 == 1ul) {
+            const ulong vec_end = vocabulary & ~3ul;
+            for (ulong base = ulong(thread_index) * 4ul; base < vec_end; base += 1024ul) {
+                const float4 v = float4(*reinterpret_cast<device const packed_float4 *>(line + base));
+                const int tok = int(base);
+                consider_max(v.x, tok + 0, best, best_token);
+                consider_max(v.y, tok + 1, best, best_token);
+                consider_max(v.z, tok + 2, best, best_token);
+                consider_max(v.w, tok + 3, best, best_token);
+            }
+            const ulong tail_token = vec_end + ulong(thread_index);
+            if (tail_token < vocabulary)
+                consider_max(line[tail_token], int(tail_token), best, best_token);
+        } else {
+            for (ulong token = thread_index; token < vocabulary; token += 256ul)
+                consider_max(line[token * SEISMIC_LOGITS_STRIDE_1], int(token), best, best_token);
+        }
+        const reduce::Candidate winner = reduce::group_argmax<reduce::LowerIndex, 8>(
+            reduce::Candidate{best, best_token}, partials, sg, lane);
+        if (thread_index == 0u) {
+            const ulong at = ulong(row);
+            candidates[at * SEISMIC_CANDIDATES_STRIDE_0] = winner.index;
+            candidates[at * SEISMIC_CANDIDATES_STRIDE_0 + SEISMIC_CANDIDATES_STRIDE_1] = 0;
+            unary.put(ulong(row) * SEISMIC_UNARY_STRIDE_0, winner.score);
+        }
+        return;
+    }
+
     if (SEISMIC_DIM_K <= SORT_MAX_K) {
         const uint k = uint(SEISMIC_DIM_K);
         if (vocabulary <= 4096ul) {
@@ -601,7 +781,7 @@ kernel void draft_top_k(
             uint keys[16];
             const ushort active = load_logit_tile(
                 line, vocabulary, SEISMIC_LOGITS_STRIDE_1, thread_index, vals, keys);
-            const ushort picked = select_tile_topk_mask(
+            const ushort picked = select_tile_topk_prefilter(
                 keys, active, k, thread_index, sg, lane,
                 TileTokenOf{0, thread_index},
                 bins, warp_sums, state);
@@ -704,13 +884,46 @@ kernel void draft_top_k_parts(
     device const float *part_line = line + begin * SEISMIC_LOGITS_STRIDE_1;
     const ulong out_base = (row * parts + part) * SEISMIC_DIM_K;
 
+    if (SEISMIC_DIM_K == 1ul) {
+        threadgroup reduce::Candidate partials[8];
+        float best = -INFINITY;
+        int best_token = reduce::LowerIndex::none;
+        const bool vec_ok = SEISMIC_LOGITS_STRIDE_1 == 1ul;
+        for (uint c = 0u; c < 4u; ++c) {
+            const ulong local_base = ulong(c) * 1024ul + ulong(thread_index) * 4ul;
+            if (vec_ok && local_base + 4ul <= valid) {
+                const float4 v = float4(*reinterpret_cast<device const packed_float4 *>(part_line + local_base));
+                const int tok = int(begin + local_base);
+                consider_max(v.x, tok + 0, best, best_token);
+                consider_max(v.y, tok + 1, best, best_token);
+                consider_max(v.z, tok + 2, best, best_token);
+                consider_max(v.w, tok + 3, best, best_token);
+            } else {
+                for (uint j = 0u; j < 4u; ++j) {
+                    const ulong offset = local_base + ulong(j);
+                    if (offset < valid) {
+                        consider_max(part_line[offset * SEISMIC_LOGITS_STRIDE_1], int(begin + offset),
+                            best, best_token);
+                    }
+                }
+            }
+        }
+        const reduce::Candidate winner = reduce::group_argmax<reduce::LowerIndex, 8>(
+            reduce::Candidate{best, best_token}, partials, sg, lane);
+        if (thread_index == 0u) {
+            partial_tokens[out_base] = (winner.index == reduce::LowerIndex::none) ? -1 : winner.index;
+            partial_values[out_base] = winner.score;
+        }
+        return;
+    }
+
     float vals[16];
     uint keys[16];
     const ushort active = load_logit_tile(
         part_line, valid, SEISMIC_LOGITS_STRIDE_1, thread_index, vals, keys);
     const ushort picked = (count == valid)
         ? active
-        : select_tile_topk_mask(
+        : select_tile_topk_prefilter(
               keys, active, uint(count), thread_index, sg, lane,
               TileTokenOf{int(begin), thread_index},
               bins, warp_sums, state);
@@ -758,6 +971,27 @@ kernel void draft_top_k_merge(
     const ulong parts = (SEISMIC_DIM_V + 4095ul) / 4096ul;
     const ulong count = parts * SEISMIC_DIM_K;
     const ulong base = ulong(row) * count;
+
+    if (SEISMIC_DIM_K == 1ul) {
+        threadgroup reduce::Candidate partials[8];
+        float best = -INFINITY;
+        int best_token = reduce::LowerIndex::none;
+        for (ulong i = thread_index; i < count; i += 256ul) {
+            const ulong at = base + i;
+            const int token = partial_ids[at];
+            if (token >= 0)
+                consider_max(partial_values[at], token, best, best_token);
+        }
+        const reduce::Candidate winner = reduce::group_argmax<reduce::LowerIndex, 8>(
+            reduce::Candidate{best, best_token}, partials, sg, lane);
+        if (thread_index == 0u) {
+            const ulong at = ulong(row);
+            candidates[at * SEISMIC_CANDIDATES_STRIDE_0] = winner.index;
+            candidates[at * SEISMIC_CANDIDATES_STRIDE_0 + SEISMIC_CANDIDATES_STRIDE_1] = 0;
+            unary.put(ulong(row) * SEISMIC_UNARY_STRIDE_0, winner.score);
+        }
+        return;
+    }
 
     if (SEISMIC_DIM_K <= SORT_MAX_K) {
         const uint k = uint(SEISMIC_DIM_K);

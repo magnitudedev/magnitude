@@ -874,6 +874,7 @@ impl<'a> Renderer<'a> {
             ),
             PlaneEncoding::Packed { .. }
             | PlaneEncoding::Grid(_)
+            | PlaneEncoding::Trellis(_)
             | PlaneEncoding::SignedLocal { .. }
             | PlaneEncoding::FloatCode { .. } => {
                 packed_field_expression(&base, &entry, schema.entry_bits)
@@ -1757,6 +1758,15 @@ impl<G: MetalGeometry> DecodeDomain for MslDecode<'_, '_, G> {
             .borrow_mut()
             .name(LookupTable::Grid(grid));
         parenthesized(grid_code(raw, lane, grid, &table))
+    }
+
+    fn interpret_trellis_code(
+        &mut self,
+        _words_plane: &PlaneSchema,
+        _init_plane: &PlaneSchema,
+        _trellis: &'static seismic_lang::registry::TrellisCodes,
+    ) -> Result<String, Self::Error> {
+        panic!("trellis packet decode runs through native row layouts")
     }
 
     fn decode_float_code(

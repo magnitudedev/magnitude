@@ -48,8 +48,12 @@ struct layout {
         return column - FIRST < 2 * P;
     }
     static uint pair(uint column) {
-        const uint j = column - FIRST;
-        return ADJACENT ? j / 2 : j % P;
+        if constexpr (P == 0) {
+            return 0;
+        } else {
+            const uint j = column - FIRST;
+            return ADJACENT ? j / 2 : j % P;
+        }
     }
     static bool leads(uint column) {
         const uint j = column - FIRST;

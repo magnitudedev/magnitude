@@ -47,7 +47,11 @@ export function useDrafters(target: DrafterTarget, selection: DrafterSelection) 
     : Result.isFailure(checked) ? { _tag: "Failed", message: Option.match(Cause.failureOption(checked.cause), { onNone: () => "Check the reference, then try again.", onSome: error => candidateErrorNotice(error).description ?? "Check the reference, then try again." }) }
     : { _tag: "Checking" }
   const preselected = preselectedDrafterCandidate(candidates ?? [])
-  const picked = selection._tag === "Candidate" ? Option.some(selection.candidate)
+  const picked = selection._tag === "Candidate"
+    ? Option.some(
+        candidates?.find(candidate => referenceKey(candidate.reference) === referenceKey(selection.candidate.reference))
+        ?? selection.candidate,
+      )
     : entered._tag === "Checked" ? entered.entered : Option.none<DrafterCandidate>()
   const chosen = selection._tag === "None" ? Option.none<DrafterCandidate>()
     : Option.isSome(picked) && drafterCandidateSelectable(picked.value) ? picked : preselected
@@ -95,7 +99,7 @@ function CandidateRow({ candidate, checked, recommended, onSelect }: { candidate
     <Radio checked={checked} />
     <span className="min-w-0 flex-1">
       <span className={cn("flex items-center gap-2 font-medium", !usable && "text-slate-500")}>
-        <LightningIcon weight="fill" className={cn("size-3.5 shrink-0", usable ? "text-amber-500" : "text-slate-400")} />
+        <LightningIcon weight="fill" className={cn("size-3.5 shrink-0", usable ? "text-orange-500" : "text-slate-400")} />
         <span className="truncate">{methodOf(candidate)}</span>
         {recommended && <Badge tone="blue">Recommended</Badge>}
         {candidate.onThisComputer && candidate.reference._tag !== "Embedded" && <Badge>Downloaded</Badge>}
@@ -106,7 +110,11 @@ function CandidateRow({ candidate, checked, recommended, onSelect }: { candidate
         {memory > 0 && <>· <span>+{formatStorageSize(memory)} memory</span></>}
       </span>
       {usable && candidate.lineage === "Fingerprint" && <span className="mt-1 flex items-center gap-1 text-xs text-orange-700 dark:text-orange-300"><WarningIcon className="size-3.5 shrink-0" />Not trained for this model. It may guess right less often.</span>}
-      {Option.isSome(rejection) && <span className="mt-1 flex items-center gap-1 text-xs text-red-600 dark:text-red-400"><XCircleIcon className="size-3.5 shrink-0" />{rejection.value}</span>}
+      {Option.isSome(rejection) && (
+        candidate.withheldReason === "DoesNotFit"
+          ? <span className="mt-1 flex items-center gap-1 text-xs text-orange-700 dark:text-orange-300"><WarningIcon className="size-3.5 shrink-0" />{rejection.value}</span>
+          : <span className="mt-1 flex items-center gap-1 text-xs text-red-600 dark:text-red-400"><XCircleIcon className="size-3.5 shrink-0" />{rejection.value}</span>
+      )}
     </span>
     {usable && <span className="shrink-0 text-xs tabular-nums text-slate-500">{download > 0 ? formatStorageSize(download) : "No download"}</span>}
   </button>
@@ -141,7 +149,7 @@ export function DrafterPicker({ target, selection, onSelect }: { target: Drafter
   const { candidates, entered, chosen } = useDrafters(target, selection)
   if (candidates === null) return <p role="status" className="flex items-center gap-1.5 text-xs text-slate-500"><CircleNotchIcon aria-hidden="true" className="size-3.5 motion-safe:animate-spin" />Finding drafters…</p>
   const extra = selection._tag === "Candidate" ? [selection.candidate] : entered._tag === "Checked" ? Option.toArray(entered.entered) : []
-  const listed = [...candidates, ...extra.filter(candidate => !candidates.some(listedCandidate => drafterKey(listedCandidate) === drafterKey(candidate)))]
+  const listed = [...candidates, ...extra.filter(candidate => !candidates.some(listedCandidate => referenceKey(listedCandidate.reference) === referenceKey(candidate.reference)))]
   const chosenKey = Option.map(chosen, drafterKey)
   const recommended = Option.map(preselectedDrafterCandidate(candidates), drafterKey)
   return <div>
@@ -171,7 +179,7 @@ export function DrafterSection({ target, selection, onSelect }: { target: Drafte
     <button type="button" aria-expanded={open} onClick={() => setOpen(value => !value)}
       title="A drafter is a small model that drafts tokens ahead to speed up replies."
       className="group inline-flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-400">
-      <LightningIcon weight="fill" className={cn("size-3.5", Option.isNone(chosen) ? "text-slate-400" : "text-amber-500")} />
+      <LightningIcon weight="fill" className={cn("size-3.5", Option.isNone(chosen) ? "text-slate-400" : "text-orange-500")} />
       <span>{Option.isSome(chosen) && "Using "}<span className="font-medium text-slate-800 underline decoration-slate-300 decoration-dotted underline-offset-2 group-hover:text-blue-700 group-hover:decoration-blue-700 dark:text-slate-200 dark:decoration-slate-600 dark:group-hover:text-blue-400">{Option.match(chosen, { onNone: () => "No drafter", onSome: drafterTitle })}</span></span>
       {download > 0 && <span className="text-slate-500">· {formatStorageSize(download)}</span>}
       <CaretDownIcon className={cn("size-3 text-slate-400 transition-transform group-hover:text-slate-600", open && "rotate-180")} />

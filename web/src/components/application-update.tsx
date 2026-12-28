@@ -4,7 +4,7 @@ import { useAgentClient, type ApplicationPage } from "@magnitudedev/client-commo
 import type { ApplicationUpdateDowngradeMode, ApplicationUpdateState, OwnerCapability } from "@magnitudedev/sdk"
 import { Option } from "effect"
 import { createContext, useContext, type ReactNode } from "react"
-import { useDisconnectWarning } from "../remote-access"
+import { useDisconnectWarning, useRemoteAccess } from "../remote-access"
 
 export type UpdateTransfer = ApplicationUpdateState["transfer"]
 
@@ -23,6 +23,25 @@ export type AutomaticUpdates =
 
 export const pinnedVersionOf = (snapshot: ApplicationUpdateState | null | undefined): Option.Option<string> =>
   snapshot?.preference._tag === "Known" ? (snapshot.preference.pinnedVersion ?? Option.none()) : Option.none()
+
+/** User-facing alert description for Settings -> About, preserving actionable installer diagnostics. */
+export const updateAlertDescription = (
+  snapshot: ApplicationUpdateState | null | undefined,
+): string => {
+  const current = snapshot?.transfer
+  if (current?._tag === "InstallationFailed") {
+    const detail = current.message.trim()
+    return detail.length > 0
+      ? `${detail} Retry it, or discard its download.`
+      : "The prepared update is still available. Retry it, or discard its download."
+  }
+  if (current?._tag === "Ready") {
+    return "The prepared update is still available. Retry it, or discard its download."
+  }
+  if (snapshot?.check._tag === "Failed") return snapshot.check.message
+  if (current?._tag === "Failed") return current.message
+  return "Check your connection before trying again."
+}
 
 export const automaticUpdates = (observation: Result.Result<ApplicationUpdateState, unknown>): AutomaticUpdates => {
   if (Result.isFailure(observation)) return { _tag: "ReadFailed" }
@@ -170,7 +189,8 @@ export type SidebarUpdate =
   | { readonly _tag: "Ready"; readonly version: string; readonly retry: boolean }
   | { readonly _tag: "ImageAvailable"; readonly version: string }
 
-export const sidebarUpdate = (transfer: UpdateTransfer | undefined, pinned = false): SidebarUpdate => {
+export const sidebarUpdate = (transfer: UpdateTransfer | undefined, pinned = false, remote = false): SidebarUpdate => {
+  if (remote && transfer?._tag !== "ImageAvailable") return { _tag: "None" }
   switch (transfer?._tag) {
     case "Available": return pinned ? { _tag: "None" } : { _tag: "Available", version: transfer.version, previouslyFailed: Option.isSome(transfer.failed) }
     case "Downloading": return { _tag: "Downloading", version: transfer.version, fraction: transfer.total > 0 ? Option.some(Math.min(1, transfer.completed / transfer.total)) : Option.none() }
@@ -195,10 +215,11 @@ export const useSidebarUpdate = () => useContext(SidebarUpdateContext)
 
 /** Observes the owner's updates once for the sidebar's row and its collapsed toggle. */
 export function SidebarUpdateProvider({ children }: { children: ReactNode }) {
+  const { remote } = useRemoteAccess()
   const { supports, snapshot } = useApplicationUpdateObservation()
   const actions = useApplicationUpdateActions()
   const pinned = Option.isSome(pinnedVersionOf(snapshot))
-  const update = supports("Updates") ? sidebarUpdate(snapshot?.transfer, pinned) : { _tag: "None" as const }
+  const update = supports("Updates") ? sidebarUpdate(snapshot?.transfer, pinned, remote) : { _tag: "None" as const }
   const busy = actions.pending || actions.checking.waiting || snapshot?.check._tag === "Checking"
   return <SidebarUpdateContext.Provider value={{ update, busy, download: actions.download, restart: actions.restart }}>
     {actions.dialog}{children}

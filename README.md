@@ -27,12 +27,9 @@ Magnitude is an open source inference engine that spreads models across your GPU
 Download the installer:
 
 - **macOS:** [Apple silicon](https://magnitude.dev/api/installer?os=darwin&arch=arm64&package=dmg) · [Intel](https://magnitude.dev/api/installer?os=darwin&arch=x64&package=dmg)
-- **Windows:** [x64](https://magnitude.dev/api/installer?os=windows&arch=x64&package=windows-exe)
+- **Windows:** [x64](https://magnitude.dev/api/installer?os=windows&arch=x64&package=windows-exe) · [ARM](https://magnitude.dev/api/installer?os=windows&arch=arm64&package=windows-exe)
 - **Linux x64:** [.deb](https://magnitude.dev/api/installer?os=linux&arch=x64&package=deb) · [.rpm](https://magnitude.dev/api/installer?os=linux&arch=x64&package=rpm) · [.pkg.tar.zst](https://magnitude.dev/api/installer?os=linux&arch=x64&package=pacman)
 - **Linux ARM64:** [.deb](https://magnitude.dev/api/installer?os=linux&arch=arm64&package=deb) · [.rpm](https://magnitude.dev/api/installer?os=linux&arch=arm64&package=rpm)
-
-> [!NOTE]
-> **Updating from Desktop 0.3.21 or 0.3.22?** In-app updates fail on those two versions. Download and run the latest installer above (or from [magnitude.dev/download](https://magnitude.dev/download)) — it upgrades in-place and keeps your models, chats, and settings.
 
 Setting up a server? Install the CLI only:
 

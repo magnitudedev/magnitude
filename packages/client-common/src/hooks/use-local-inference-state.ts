@@ -1,19 +1,12 @@
-import { useCallback, useMemo } from "react"
+import { useMemo } from "react"
 import { Option, type Equivalence } from "effect"
-import { Atom, Result, useAtomSet, useAtomValue } from "@effect-atom/atom-react"
-import {
-  type HuggingFaceFormModelId,
-  type LocalModelsState,
-  type SlotId,
-  type SlotSelection,
-} from "@magnitudedev/sdk"
+import { Atom, Result, useAtomValue } from "@effect-atom/atom-react"
+import { type LocalModelsState } from "@magnitudedev/sdk"
 import { useAgentClient } from "../state/agent-client-context"
 import {
   LocalModels,
   useLocalModelMutations,
 } from "../local-models/service"
-import { ModelSlots, useModelSlotMutations } from "../model-slots/service"
-import { providerCatalogFromCatalog } from "../model-catalog/projection"
 
 export const useLocalInferenceHardware = () => {
   const client = useAgentClient()
@@ -85,60 +78,6 @@ export const useHiddenLocalModels = () => {
   return useAtomValue(hidden)
 }
 
-export const useModelSlots = () => {
-  const client = useAgentClient()
-  const service = useMemo(() => client.runtime.atom(ModelSlots), [client])
-  const state = useMemo(() => Atom.make((get) =>
-    Result.flatMap(get(service), (slots) => get(slots.state))), [service])
-  return useAtomValue(state)
-}
-
-export const useProviderModelCatalog = () => {
-  const client = useAgentClient()
-  const catalog = useMemo(() => Atom.make((get) =>
-    Result.map(get(client.Models.GetCatalog({})).result, providerCatalogFromCatalog)), [client])
-  return useAtomValue(catalog)
-}
-
-/**
- * The advisory load plan for a slot. It is not poked by name: it rereads
- * whenever the hardware or slot snapshot it depends on changes.
- */
-export function usePreviewModelLoad(slotId: SlotId) {
-  const client = useAgentClient()
-  const modelSlots = useMemo(() => client.runtime.atom(ModelSlots), [client])
-  const preview = useMemo(() => {
-    return Atom.make((get) => {
-      get(client.Models.GetLocalEnvironment({}))
-      return Result.flatMap(get(modelSlots), (service) =>
-        Result.flatMap(get(service.state), (state) => {
-          const slot = slotId === "primary" ? state.slots.primary : state.slots.secondary
-          return slot._tag === "ConfiguredLocal"
-            ? get(client.Models.PreviewSlotLoad({ slotId })).result
-            : Result.initial()
-        }))
-    })
-  }, [client, modelSlots, slotId])
-  return useAtomValue(preview)
-}
-
 export function useLocalModelActions() {
-  const client = useAgentClient()
-  const mutations = useLocalModelMutations()
-  const selectLocalModel = useAtomSet(client.Models.SelectLocalModel)
-
-  return {
-    ...mutations,
-    installAndAssign: useCallback((
-      modelId: HuggingFaceFormModelId,
-      slotId: SlotId,
-      reasoningEffort: SlotSelection["reasoningEffort"],
-    ) => {
-      selectLocalModel({ modelId, slotId, reasoningEffort })
-    }, [selectLocalModel]),
-  }
-}
-
-export function useModelSlotActions() {
-  return useModelSlotMutations()
+  return useLocalModelMutations()
 }

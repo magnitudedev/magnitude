@@ -10,10 +10,11 @@ use magnitude_family_contracts::{
 };
 use std::collections::{HashMap, HashSet};
 
-/// Whether `name` is a companion scale (`<stem>.scale` or `<stem>.input_scale`)
-/// of a weight `<stem>.weight` admitted by `admits_weight`.
+/// Whether `name` is a companion scale (`<stem>.scale`, `<stem>.row_scale`, or
+/// `<stem>.input_scale`) of a weight `<stem>.weight` admitted by `admits_weight`.
 pub fn is_companion_scale(name: &str, admits_weight: impl FnOnce(&str) -> bool) -> bool {
     name.strip_suffix(".scale")
+        .or_else(|| name.strip_suffix(".row_scale"))
         .or_else(|| name.strip_suffix(".input_scale"))
         .is_some_and(|stem| admits_weight(&format!("{stem}.weight")))
 }
@@ -62,6 +63,11 @@ impl<'a> Tensors<'a> {
 
     pub fn contains(&self, name: &str) -> bool {
         self.by_name.contains_key(name)
+    }
+
+    /// The stored GGUF encoding of `name`.
+    pub fn encoding(&self, name: &str) -> Result<Encoding, HeaderError> {
+        Ok(self.stored(name)?.encoding)
     }
 
     /// The stored shape of `name`, outermost first.
@@ -187,9 +193,12 @@ impl<'a> Tensors<'a> {
             [stack, _, _] => *stack,
             _ => 1,
         };
-        let mut all_transforms = Vec::with_capacity(transforms.len() + 1);
+        let mut all_transforms = Vec::with_capacity(transforms.len() + 2);
         if let Some(scale) = self.companion_scale(name, matrices)? {
             all_transforms.push(scale);
+        }
+        if let Some(row_scale) = self.companion_row_scale(name, stored)? {
+            all_transforms.push(row_scale);
         }
         all_transforms.extend(transforms);
         let mut descriptor = WeightDescriptor {
@@ -315,11 +324,13 @@ impl<'a> Tensors<'a> {
         }
         // A `<stem>.scale` already bound explicitly by the family is an
         // architectural parameter (such as Gemma 4's `ffn_gate_inp.scale` and
-        // `ffn_down_exps.scale`), never a quantization companion scale.
-        let Some(scale) = self
-            .lookup(&name)
-            .filter(|scale| !self.bound.contains(scale.name.as_str()))
-        else {
+        // `ffn_down_exps.scale`), never a quantization companion scale. A scale
+        // already claimed as a companion scale (e.g. tied `token_embd.weight`
+        // bound for both `embedding` and `output`) still attaches on re-bind.
+        let Some(scale) = self.lookup(&name).filter(|scale| {
+            !self.bound.contains(scale.name.as_str())
+                || self.companion_bound.contains(scale.name.as_str())
+        }) else {
             if let Some(recipe) = declared {
                 return Err(HeaderError::OperandRecipe {
                     tensor: weight.to_owned(),
@@ -378,6 +389,58 @@ impl<'a> Tensors<'a> {
         Ok(Some(ImportTransform::ScaleByTensor {
             tensor: scale.name.clone(),
             activations,
+        }))
+    }
+
+    /// Binds an optional stored companion `<stem>.row_scale` of `<stem>.weight`
+    /// as the weight's per-row F16 epilogue scale (`ImportTransform::ScaleByRow`):
+    /// shaped `[rows]` for a `[rows, columns]` matrix or `[stack, rows]` for a
+    /// `[stack, rows, columns]` stack (GGUF on-disk `ne = [rows]` or
+    /// `[rows, stack]`). `None` when the file stores no `<stem>.row_scale`.
+    pub fn companion_row_scale(
+        &mut self,
+        weight: &str,
+        stored_shape: &[u64],
+    ) -> Result<Option<ImportTransform>, HeaderError> {
+        let Some(name) = ImportTransform::companion_row_scale(weight) else {
+            return Ok(None);
+        };
+        let Some(row_scale) = self.lookup(&name).filter(|scale| {
+            !self.bound.contains(scale.name.as_str())
+                || self.companion_bound.contains(scale.name.as_str())
+        }) else {
+            return Ok(None);
+        };
+        let stored = self.stored(weight)?;
+        if ImportTransform::scale_grid(weight, stored.encoding).is_some() {
+            return Err(DefinitionError::new(format!(
+                "row scale {:?} is incompatible with gridded F8_E4M3 weight {weight:?}",
+                row_scale.name
+            ))
+            .into());
+        }
+        let (stack, rows, expected_shape): (Option<u64>, u64, Vec<u64>) = match *stored_shape {
+            [rows, _] => (None, rows, vec![rows]),
+            [stack, rows, _] => (Some(stack), rows, vec![stack, rows]),
+            _ => {
+                return Err(HeaderError::NotMatrix {
+                    name: weight.to_owned(),
+                    shape: stored_shape.to_vec(),
+                });
+            }
+        };
+        if row_scale.encoding != Encoding::F16 || row_scale.shape != expected_shape {
+            return Err(HeaderError::CompanionScale {
+                name: row_scale.name.clone(),
+                expected: CompanionForm::PerRow { stack, rows },
+                encoding: row_scale.encoding,
+                shape: row_scale.shape.clone(),
+            });
+        }
+        self.bound.insert(row_scale.name.as_str());
+        self.companion_bound.insert(row_scale.name.as_str());
+        Ok(Some(ImportTransform::ScaleByRow {
+            tensor: row_scale.name.clone(),
         }))
     }
 
@@ -1091,5 +1154,135 @@ mod tests {
             .bind("blk.0.ffn_down_exps.weight", &[128, 64, 32])
             .unwrap();
         let _ = tensors.bind("blk.0.ffn_down_exps.scale", &[128]);
+    }
+
+    #[test]
+    fn companion_row_scale_and_tensor_scale_contract() {
+        // Canonical Elastic V2/V3 GGUF contract:
+        // - ELASTIC_1..4 weights with optional `{stem}.scale` (F32 [E] or [1])
+        //   AND optional `{stem}.row_scale` (F16 [E, M] or [M]), including fused
+        //   `ffn_gate_up_exps` split via `slice_rows`.
+        let dir = stored(vec![
+            ("blk.0.ffn_gate_up_exps.weight", vec![4, 128, 256], Encoding::Elastic2),
+            ("blk.0.ffn_gate_up_exps.scale", vec![4], Encoding::F32),
+            ("blk.0.ffn_gate_up_exps.row_scale", vec![4, 128], Encoding::F16),
+            ("blk.0.ffn_down_exps.weight", vec![4, 256, 256], Encoding::Elastic3),
+            ("blk.0.ffn_down_exps.scale", vec![4], Encoding::F32),
+            ("blk.0.ffn_down_exps.row_scale", vec![4, 256], Encoding::F16),
+            ("blk.1.ffn_down_exps.weight", vec![4, 256, 256], Encoding::Elastic1),
+            ("blk.1.ffn_down_exps.row_scale", vec![4, 256], Encoding::F16),
+            ("blk.0.dense.weight", vec![64, 256], Encoding::Elastic4),
+            ("blk.0.dense.scale", vec![1], Encoding::F32),
+            ("blk.0.dense.row_scale", vec![64], Encoding::F16),
+        ]);
+        let m = Metadata::new(&dir, "arch");
+        let mut tensors = Tensors::new(&m).unwrap();
+        let gate_up = tensors.bind("blk.0.ffn_gate_up_exps.weight", &[4, 128, 256]).unwrap();
+        let down0 = tensors.bind("blk.0.ffn_down_exps.weight", &[4, 256, 256]).unwrap();
+        let down1 = tensors.bind("blk.1.ffn_down_exps.weight", &[4, 256, 256]).unwrap();
+        let dense = tensors.bind("blk.0.dense.weight", &[64, 256]).unwrap();
+        tensors.finish().unwrap();
+        m.finish().unwrap();
+
+        assert_eq!(
+            gate_up.transforms,
+            [
+                ImportTransform::ScaleByTensor {
+                    tensor: "blk.0.ffn_gate_up_exps.scale".into(),
+                    activations: ScaledActivations::Rounded,
+                },
+                ImportTransform::ScaleByRow {
+                    tensor: "blk.0.ffn_gate_up_exps.row_scale".into(),
+                },
+            ]
+        );
+        assert_eq!(
+            down0.transforms,
+            [
+                ImportTransform::ScaleByTensor {
+                    tensor: "blk.0.ffn_down_exps.scale".into(),
+                    activations: ScaledActivations::Rounded,
+                },
+                ImportTransform::ScaleByRow {
+                    tensor: "blk.0.ffn_down_exps.row_scale".into(),
+                },
+            ]
+        );
+        assert_eq!(
+            down1.transforms,
+            [ImportTransform::ScaleByRow {
+                tensor: "blk.1.ffn_down_exps.row_scale".into(),
+            }]
+        );
+        assert_eq!(
+            dense.transforms,
+            [
+                ImportTransform::ScaleByTensor {
+                    tensor: "blk.0.dense.scale".into(),
+                    activations: ScaledActivations::Rounded,
+                },
+                ImportTransform::ScaleByRow {
+                    tensor: "blk.0.dense.row_scale".into(),
+                },
+            ]
+        );
+
+        // Tied embedding (`token_embd.weight` bound twice for `embedding` and `output`)
+        // must preserve both `.scale` and `.row_scale` on both descriptors.
+        let tied = stored(vec![
+            ("token_embd.weight", vec![128, 256], Encoding::Elastic6),
+            ("token_embd.scale", vec![1], Encoding::F32),
+            ("token_embd.row_scale", vec![128], Encoding::F16),
+        ]);
+        let tm = Metadata::new(&tied, "arch");
+        let mut tt = Tensors::new(&tm).unwrap();
+        let emb = tt.bind("token_embd.weight", &[128, 256]).unwrap();
+        let out = tt.bind("token_embd.weight", &[128, 256]).unwrap();
+        tt.finish().unwrap();
+        tm.finish().unwrap();
+        assert_eq!(emb.transforms, out.transforms);
+        assert_eq!(
+            out.transforms,
+            [
+                ImportTransform::ScaleByTensor {
+                    tensor: "token_embd.scale".into(),
+                    activations: ScaledActivations::Rounded,
+                },
+                ImportTransform::ScaleByRow {
+                    tensor: "token_embd.row_scale".into(),
+                },
+            ]
+        );
+
+        // Wrong dtype (F32 instead of F16) fails loudly.
+        let bad_dtype = stored(vec![
+            ("blk.0.w.weight", vec![4, 64, 256], Encoding::Elastic2),
+            ("blk.0.w.row_scale", vec![4, 64], Encoding::F32),
+        ]);
+        assert!(Tensors::new(&Metadata::new(&bad_dtype, "arch"))
+            .unwrap()
+            .bind("blk.0.w.weight", &[4, 64, 256])
+            .is_err());
+
+        // Wrong shape fails loudly.
+        let bad_shape = stored(vec![
+            ("blk.0.w.weight", vec![4, 64, 256], Encoding::Elastic2),
+            ("blk.0.w.row_scale", vec![4, 32], Encoding::F16),
+        ]);
+        assert!(Tensors::new(&Metadata::new(&bad_shape, "arch"))
+            .unwrap()
+            .bind("blk.0.w.weight", &[4, 64, 256])
+            .is_err());
+
+        // Gridded F8E4M3 with `.row_scale` is rejected.
+        let bad_fp8 = stored(vec![
+            ("blk.0.w.weight", vec![64, 256], Encoding::F8E4M3),
+            ("blk.0.w.scale", vec![64, 8], Encoding::I8),
+            ("blk.0.w.row_scale", vec![64], Encoding::F16),
+        ]);
+        assert!(Tensors::new(&Metadata::new(&bad_fp8, "arch"))
+            .unwrap()
+            .bind("blk.0.w.weight", &[64, 256])
+            .is_err());
     }
 }

@@ -154,7 +154,7 @@ mod waited;
 
 pub use accounting::{Class, Line, Totals, Waits};
 pub use destination::{Buffer, Destination, ALIGNED_HEADROOM};
-pub use disk::{adopt_earlier, adopt_volume, cached_pages, link_shape, probe_volume, read_cores, CachePolicy, Curve, EarlierChoice, Lone, OpenError, OpenFile, Point, Reader, Shape, Urgent, Volume, ALIGNMENT};
+pub use disk::{adopt_earlier, adopt_volume, bypass_file_cache, cached_pages, link_shape, probe_volume, read_cores, release_file_cache, CachePolicy, Curve, EarlierChoice, Lone, OpenError, OpenFile, Point, Reader, Shape, Urgent, Volume, ALIGNMENT, STREAM_CACHE_NEEDS_RELEASE};
 pub use error::Error;
 pub use fabric::{
     BusCoupling, BusDirection, CoupledSetId, CoupledSetSpec, DeviceId, DomainId, Fabric,
@@ -180,9 +180,9 @@ pub use schedule::{
     BatchCompatibility, ContentKey, GlobalUrgency, LocalDeadline, PlacementRequirement,
     PriorityClass, ScheduleKey,
 };
-pub use store::{Durability, Eviction, Examining, Exclusive, Held, Layout, Lease, OwnedRecord, Privacy, Record, Shared, Staged, Store, StoreError, Temporary, ABANDONED};
+pub use store::{Durability, Eviction, Examining, Exclusive, Held, Layout, Lease, OwnedRecord, Privacy, published_name, Record, Replacement, Shared, remove_published, Staged, Store, StoreError, Temporary, ABANDONED};
 pub use scheduler::{engine_work, io_uring_active, read_buffers, read_workers, AlignedRange, Deadline, Ended, Ending, EngineWork, Flight, Handle, Outstanding, Panic, Range, Want};
-pub use volume::{volume_space, VolumeSpace};
+pub use volume::{largest_file, volume_space, VolumeSpace};
 pub use waited::waited_on;
 
 #[cfg(test)]

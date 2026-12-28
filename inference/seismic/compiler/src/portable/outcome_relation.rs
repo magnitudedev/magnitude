@@ -240,7 +240,7 @@ impl Analysis<'_> {
                                 .iter()
                                 .map(Value::scalar)
                                 .collect::<Result<Vec<_>>>()?;
-                            let (value, failures) = self.terms.recipe(&recipe, &operands);
+                            let (value, failures) = self.terms.recipe(recipe, &operands);
                             for (failed, cause) in failures {
                                 self.failure(
                                     state,

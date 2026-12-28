@@ -36,6 +36,9 @@ impl ModelInputAdapter for TextInput {
         if !media.is_empty() {
             return Err(InputPreparationError::UnsupportedMedia);
         }
+        if !tokens.media_slots().is_empty() {
+            return Err(InputPreparationError::InputAlignment);
+        }
         let continuation = tokens.tokens().len();
         let coordinates = (0..continuation)
             .map(|position| i32::try_from(position).map(|position| [position; 3]))

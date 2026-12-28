@@ -11,8 +11,8 @@ use magnitude_engine::{
     assessment::{
         AssessmentSetup, AssessmentStructure, DrafterVerdict, Measurements, ModelAssessment,
         ModelAssessmentError, ModelExecution, ModelPackagePaths, ModelResidency, Performance, PreparedModelAssessment,
-        SpeculativeMethod, assess_model, finish_model_assessment,
-        prepare_model_assessment,
+        SpeculativeMethod, assess_context_rungs, assess_model, finish_model_assessment,
+        finish_model_assessment_at_tiers, prepare_model_assessment,
     },
     error::UnsupportedReason,
     fingerprint::ModelFingerprint,
@@ -367,7 +367,7 @@ fn gguf_header(directory: &Directory) -> Vec<u8> {
         for dimension in tensor.shape.iter().rev() {
             out.extend(dimension.to_le_bytes());
         }
-        out.extend((tensor.encoding as u32).to_le_bytes());
+        out.extend(tensor.encoding.ggml_id().to_le_bytes());
         out.extend(offset.to_le_bytes());
         offset += tensor.nbytes.div_ceil(alignment) * alignment;
     }
@@ -898,7 +898,13 @@ fn a_streamed_fit_reports_its_tier_growth_as_cache() {
         setup.measurements = synthetic_measurements();
         let prepared = prepare_model_assessment(&package, &setup.structure)
             .unwrap_or_else(|error| panic!("operational failure: {error}"));
-        match finish_model_assessment(&prepared, &setup, &[], PROFILE_SEQUENCES)
+        match finish_model_assessment_at_tiers(
+            &prepared,
+            &setup,
+            Some(&[262_144]),
+            &[],
+            PROFILE_SEQUENCES,
+        )
             .unwrap_or_else(|error| panic!("operational failure: {error}"))
         {
             ModelAssessment::Assessed { execution: ModelExecution::Fits { fit, residency: ModelResidency::Streamed { shares, .. } }, .. } => {
@@ -1040,7 +1046,7 @@ fn a_streamed_fit_is_priced_on_the_bank_it_was_held_in() {
     };
     let whole_weights = whole.draft().load().clone().unbanked().weight_bytes().unwrap();
     let mut setup = room(whole_weights - 4_000_000_000);
-    let figures = StreamedFigures { read: ReadLine::new(1e-4, 1. / 3e9).unwrap(), memory: None, site: None, convert: Some(1. / 100e9), transfer: None, routed_zerocopy: None, sm_pull_bulk: None, transfer_stall_share: None };
+    let figures = StreamedFigures { read: ReadLine::new(1e-4, 1. / 3e9).unwrap(), memory: None, site: None, convert: Some(1. / 100e9), transfer: None, routed_zerocopy: None, sm_pull_bulk: None, transfer_stall_share: None, tier_copy: None };
     setup.measurements = Measurements::Measured { costs: Arc::new(synthetic::costs()), records: Arc::default(), pending: false, streamed: Priced::Measured(figures) };
     let assessed = finish_model_assessment(&prepared, &setup, &[], PROFILE_SEQUENCES).unwrap_or_else(|error| panic!("operational failure: {error}"));
     let ModelAssessment::Assessed { execution: ModelExecution::Fits { residency: ModelResidency::Streamed { performance, floor_performance, .. }, .. }, .. } = assessed else {
@@ -1630,8 +1636,8 @@ fn infeasible_8x_512k_workload_on_24gb_reports_unavailable_instead_of_fallback_t
 
     let prepared = prepare_model_assessment(&package, &setup.structure)
         .unwrap_or_else(|error| panic!("operational failure: {error}"));
-    // At 1 sequence, 524288 context fits streamed on 24 GiB RTX 3090 and yields Estimated performance.
-    let single = finish_model_assessment(&prepared, &setup, &[524_288], 1)
+    // At 1 sequence, explicit 524288 context fits streamed on 24 GiB RTX 3090 and yields Estimated performance.
+    let single = finish_model_assessment_at_tiers(&prepared, &setup, Some(&[524_288]), &[524_288], 1)
         .unwrap_or_else(|error| panic!("operational failure: {error}"));
     let ModelAssessment::Assessed {
         execution:
@@ -1655,7 +1661,7 @@ fn infeasible_8x_512k_workload_on_24gb_reports_unavailable_instead_of_fallback_t
 
     // At 8 sequences x 524288 depth, 24 GiB cannot hold KV + floor bank: must report Unavailable,
     // never substituting the 1-sequence bank size into Performance::Estimated.
-    let multi = finish_model_assessment(&prepared, &setup, &[524_288], 8)
+    let multi = finish_model_assessment_at_tiers(&prepared, &setup, Some(&[524_288]), &[524_288], 8)
         .unwrap_or_else(|error| panic!("operational failure: {error}"));
     let ModelAssessment::Assessed {
         execution:
@@ -1681,4 +1687,127 @@ fn infeasible_8x_512k_workload_on_24gb_reports_unavailable_instead_of_fallback_t
         matches!(floor_performance, Performance::Unavailable { .. }),
         "infeasible 8x 524288 floor workload must report Unavailable, got {floor_performance:?}"
     );
+}
+
+/// Issue #413 (Bug #3): A partial-offload 35B MoE assessed on a 16 GiB GPU at
+/// 1M context vs 128K context must price its 50K comparison speed from the
+/// same fitted bank that drives its placement bar (`3.26 GB GPU` vs high VRAM
+/// slots) so 1M is strictly slower than 128K in both direct tier assessment
+/// and `assess_context_rungs`.
+#[test]
+fn partial_offload_1m_context_speed_matches_placement_and_is_slower_than_128k() {
+    let scratch = Scratch::new("qwen36-1m-vs-128k-placement-speed-consistency");
+    let base = qwen36_35b(&scratch);
+    let mut directory = inspect_header(base.target()).unwrap();
+    let context_entry = directory
+        .metadata
+        .iter_mut()
+        .find(|entry| entry.name.ends_with(".context_length"))
+        .expect("model declares context_length");
+    context_entry.value = Value::Scalar(Scalar::Unsigned(1_048_576));
+    let extended_target = scratch.0.join("qwen36-1m.gguf");
+    std::fs::write(&extended_target, gguf_header(&directory)).unwrap();
+    let package = ModelPackagePaths::single(extended_target, None, None, ModelMethod::Plain);
+
+    let mut setup = rtx3090_granting_setup(
+        BackendName::Cuda,
+        16 << 30,
+        ReleaseRate::of_machine(None),
+        ModelPolicy::default(),
+        standard_service_limits(),
+    );
+    setup.measurements = synthetic_measurements();
+
+    let prepared = prepare_model_assessment(&package, &setup.structure)
+        .unwrap_or_else(|error| panic!("operational failure: {error}"));
+    let depths = [25_000, 50_000, 75_000];
+
+    let extract_streamed = |assessed: ModelAssessment| {
+        let ModelAssessment::Assessed {
+            execution:
+                ModelExecution::Fits {
+                    fit,
+                    residency:
+                        ModelResidency::Streamed {
+                            performance: Performance::Estimated(samples),
+                            shares,
+                            ..
+                        },
+                },
+            ..
+        } = assessed
+        else {
+            panic!("expected Streamed Fits with Estimated performance: {assessed:?}");
+        };
+        let tps_50k = samples
+            .iter()
+            .find(|s| s.context_tokens == 50_000)
+            .expect("50K comparison depth sample present")
+            .tokens_per_second;
+        (fit, shares, tps_50k)
+    };
+
+    let (fit_1m, shares_1m, tps_1m_50k) = extract_streamed(
+        finish_model_assessment_at_tiers(&prepared, &setup, Some(&[1_048_576]), &depths, 1)
+            .unwrap_or_else(|error| panic!("operational failure: {error}")),
+    );
+    let (fit_128k, shares_128k, tps_128k_50k) = extract_streamed(
+        finish_model_assessment_at_tiers(&prepared, &setup, Some(&[131_072]), &depths, 1)
+            .unwrap_or_else(|error| panic!("operational failure: {error}")),
+    );
+
+    assert_eq!(fit_1m.fit_context_tokens, 1_048_576);
+    assert_eq!(fit_128k.fit_context_tokens, 131_072);
+    assert!(!fit_1m.runs_resident_at_short_context());
+    assert!(!fit_128k.runs_resident_at_short_context());
+    assert!(
+        shares_1m.slots() < shares_128k.slots(),
+        "1M context ({} slots) must hold strictly fewer VRAM slots than 128K ({} slots)",
+        shares_1m.slots(),
+        shares_128k.slots()
+    );
+    assert!(
+        fit_1m.placement.device_bytes < fit_128k.placement.device_bytes,
+        "1M GPU placement ({}) must be smaller than 128K ({})",
+        fit_1m.placement.device_bytes,
+        fit_128k.placement.device_bytes
+    );
+    assert!(
+        tps_1m_50k < tps_128k_50k,
+        "1M comparison speed ({tps_1m_50k:.2} tok/s at {} slots) must be strictly slower than 128K ({tps_128k_50k:.2} tok/s at {} slots)",
+        shares_1m.slots(),
+        shares_128k.slots()
+    );
+
+    // Context picker rungs (`assess_context_rungs`) must reflect the same single source of truth.
+    let rungs = assess_context_rungs(&prepared, &setup, &depths, 1)
+        .unwrap_or_else(|error| panic!("operational failure: {error}"))
+        .expect("supported model yields context rungs");
+    let rung_tps_50k = |tokens: u32| {
+        let rung = rungs
+            .iter()
+            .find(|r| r.tokens == tokens)
+            .unwrap_or_else(|| panic!("expected rung {tokens}"));
+        let ModelExecution::Fits {
+            residency:
+                ModelResidency::Streamed {
+                    performance: Performance::Estimated(samples),
+                    ..
+                },
+            ..
+        } = &rung.execution
+        else {
+            panic!("expected streamed estimated rung for {tokens}: {:?}", rung.execution);
+        };
+        samples
+            .iter()
+            .find(|s| s.context_tokens == 50_000)
+            .expect("50K sample")
+            .tokens_per_second
+    };
+    let rung_1m = rung_tps_50k(1_048_576);
+    let rung_128k = rung_tps_50k(131_072);
+    assert!((rung_1m - tps_1m_50k).abs() < 1e-9);
+    assert!((rung_128k - tps_128k_50k).abs() < 1e-9);
+    assert!(rung_1m < rung_128k);
 }

@@ -8,22 +8,73 @@ use super::{
     BlockStreams, LowRankGeometry, MixDownBinding, MixUpBinding, ResidualCarry, SinkhornExit,
     SinkhornTopology, Sites, StreamsGeometry, StreamsMixing, carried,
 };
-use crate::native::{MixingKernels, StreamsKernels};
+use crate::native::{MixDownKernel, MixUpKernel, MixingKernels, StreamsKernels};
 use crate::programs::graph::{GraphError, draft::GraphDraft};
 use crate::programs::native_constants::GraphConstant;
-use crate::programs::native_target_graph::{PlannedWeights, WeightPort, weight};
-use magnitude_family_contracts::{SinkhornInput, WeightKind, WeightScope};
+use crate::programs::native_target_graph::{
+    PlannedWeights, WeightPort, packed_weight, scaled_weight, weight,
+};
+use magnitude_family_contracts::{InputBasis, SinkhornInput, WeightKind, WeightScope};
 use magnitude_kernels::{
-    repeat_rows, stream_collapse, stream_join, stream_mix_down, stream_mix_sinkhorn, stream_mix_up,
+    block_fwht_256, project_rows, repeat_rows, stream_collapse, stream_group_rms, stream_join,
+    stream_mix_activate, stream_mix_down, stream_mix_sinkhorn, stream_mix_up,
+    stream_mix_up_collapse, stream_read_static,
 };
 use seismic::{Argument, Dim, Element, NativeGraph, NativePort, WorkflowTensor};
 
-/// The kernel entries of one mix site: `stream_mix_down` (with inject
-/// values at a sublayer's site, without at the exit) and `stream_mix_up`,
-/// each by row range.
+/// The down stage of one low-rank mix site: fused `stream_mix_down` or split
+/// `stream_group_rms -> block_fwht_256 -> project_rows -> stream_mix_activate`.
+pub(crate) enum MixDownEntry<'a, G: GraphDraft + 'a> {
+    Fused {
+        entry: G::Ranged<'a, stream_mix_down::Entry>,
+        rht_mode: u64,
+    },
+    Rotated {
+        basis: InputBasis,
+        down_rht: bool,
+        inject_rht: bool,
+        rms: G::Binding<'a, stream_group_rms::Entry>,
+        rht: G::Binding<'a, block_fwht_256::Entry>,
+        down: G::Ranged<'a, project_rows::Entry>,
+        inject: Option<G::Ranged<'a, project_rows::Entry>>,
+        activate: G::Binding<'a, stream_mix_activate::Entry>,
+    },
+}
+
+impl<'a, G: GraphDraft + 'a> Copy for MixDownEntry<'a, G> {}
+impl<'a, G: GraphDraft + 'a> Clone for MixDownEntry<'a, G> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+/// The up stage of one low-rank mix site: fused `stream_mix_up` or split
+/// `block_fwht_256 -> project_rows -> stream_mix_up_collapse`.
+pub(crate) enum MixUpEntry<'a, G: GraphDraft + 'a> {
+    Fused {
+        entry: G::Ranged<'a, stream_mix_up::Entry>,
+        rht_mode: u64,
+    },
+    Rotated {
+        basis: InputBasis,
+        rht: G::Binding<'a, block_fwht_256::Entry>,
+        up: G::Ranged<'a, project_rows::Entry>,
+        collapse: G::Binding<'a, stream_mix_up_collapse::Entry>,
+    },
+}
+
+impl<'a, G: GraphDraft + 'a> Copy for MixUpEntry<'a, G> {}
+impl<'a, G: GraphDraft + 'a> Clone for MixUpEntry<'a, G> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+/// The kernel entries of one mix site: `down` (with inject values at a
+/// sublayer's site, without at the exit) and `up`, each by row range.
 pub(crate) struct SiteEntries<'a, G: GraphDraft + 'a> {
-    pub down: G::Ranged<'a, stream_mix_down::Entry>,
-    pub up: G::Ranged<'a, stream_mix_up::Entry>,
+    pub down: MixDownEntry<'a, G>,
+    pub up: MixUpEntry<'a, G>,
 }
 
 impl<'a, G: GraphDraft + 'a> Copy for SiteEntries<'a, G> {}
@@ -49,10 +100,28 @@ impl<'a, G: GraphDraft + 'a> Clone for SinkhornEntries<'a, G> {
     }
 }
 
+/// The kernel entries of a block's static wide-residual streams: `W = 1, D = 0`
+/// for sublayer sites (producing `(input, join)`), `W = 1, D = 1` for fused
+/// pre-mixer + shortcut MoE sites (producing `(input, join, secondary)`), and
+/// `W = 0, D = 0` for read-only sites (decoder exit).
+pub(crate) struct StaticEntries<'a, G: GraphDraft + 'a> {
+    pub read_site: G::Binding<'a, stream_read_static::Entry>,
+    pub read_dual: G::Binding<'a, stream_read_static::Entry>,
+    pub read_only: G::Binding<'a, stream_read_static::Entry>,
+}
+
+impl<'a, G: GraphDraft + 'a> Copy for StaticEntries<'a, G> {}
+impl<'a, G: GraphDraft + 'a> Clone for StaticEntries<'a, G> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
 /// The kernel entries of a block's mix sites, by its streams' mixing.
 pub(crate) enum MixingEntries<'a, G: GraphDraft + 'a> {
     LowRank(Sites<SiteEntries<'a, G>>),
     Sinkhorn(SinkhornEntries<'a, G>),
+    Static(StaticEntries<'a, G>),
 }
 
 impl<'a, G: GraphDraft + 'a> Copy for MixingEntries<'a, G> {}
@@ -66,6 +135,7 @@ impl<'a, G: GraphDraft + 'a> Clone for MixingEntries<'a, G> {
 pub(crate) enum SiteEntry<'a, G: GraphDraft + 'a> {
     LowRank(SiteEntries<'a, G>),
     Sinkhorn(G::Binding<'a, stream_mix_sinkhorn::Entry>),
+    Static(G::Binding<'a, stream_read_static::Entry>),
 }
 
 impl<'a, G: GraphDraft + 'a> Copy for SiteEntry<'a, G> {}
@@ -75,11 +145,14 @@ impl<'a, G: GraphDraft + 'a> Clone for SiteEntry<'a, G> {
     }
 }
 
-/// The kernel entries of a block's streams: its mix sites', and the
-/// widening (`repeat`).
+/// The kernel entries of a block's streams: its mix sites', the widening
+/// (`repeat`), the stream join (`join`, `H, SN=S, IN=join_width()`), and the
+/// single-stream extractor (`extract`, `stream_collapse` at `H, S, P=1`).
 pub(crate) struct StreamsEntries<'a, G: GraphDraft + 'a> {
     pub mixing: MixingEntries<'a, G>,
     pub repeat: G::Binding<'a, repeat_rows::Entry>,
+    pub join: G::Binding<'a, stream_join::Entry>,
+    pub extract: G::Binding<'a, stream_collapse::Entry>,
 }
 
 impl<'a, G: GraphDraft + 'a> Copy for StreamsEntries<'a, G> {}
@@ -101,6 +174,7 @@ impl<'a, G: GraphDraft + 'a> StreamsEntries<'a, G> {
                 _ => None,
             },
             MixingEntries::Sinkhorn(entries) => Some(SiteEntry::Sinkhorn(entries.site)),
+            MixingEntries::Static(entries) => Some(SiteEntry::Static(entries.read_site)),
         }
     }
 
@@ -108,7 +182,7 @@ impl<'a, G: GraphDraft + 'a> StreamsEntries<'a, G> {
     pub(crate) fn low_rank(&self) -> Option<Sites<SiteEntries<'a, G>>> {
         match self.mixing {
             MixingEntries::LowRank(sites) => Some(sites),
-            MixingEntries::Sinkhorn(_) => None,
+            MixingEntries::Sinkhorn(_) | MixingEntries::Static(_) => None,
         }
     }
 
@@ -116,7 +190,15 @@ impl<'a, G: GraphDraft + 'a> StreamsEntries<'a, G> {
     pub(crate) fn sinkhorn(&self) -> Option<SinkhornEntries<'a, G>> {
         match self.mixing {
             MixingEntries::Sinkhorn(entries) => Some(entries),
-            MixingEntries::LowRank(_) => None,
+            MixingEntries::LowRank(_) | MixingEntries::Static(_) => None,
+        }
+    }
+
+    /// The static wide-residual streams' entries, of static mixing.
+    pub(crate) fn static_mix(&self) -> Option<StaticEntries<'a, G>> {
+        match self.mixing {
+            MixingEntries::Static(entries) => Some(entries),
+            MixingEntries::LowRank(_) | MixingEntries::Sinkhorn(_) => None,
         }
     }
 }
@@ -126,25 +208,106 @@ impl<'a> From<&'a StreamsKernels> for StreamsEntries<'a, NativeGraph> {
         Self {
             mixing: match &kernels.mixing {
                 MixingKernels::LowRank(sites) => MixingEntries::LowRank(sites.as_ref().map(|site| SiteEntries {
-                    down: &site.down,
-                    up: &site.up,
+                    down: match &site.down {
+                        MixDownKernel::Fused { kernel, rht_mode } => MixDownEntry::Fused {
+                            entry: kernel,
+                            rht_mode: *rht_mode,
+                        },
+                        MixDownKernel::Rotated {
+                            basis,
+                            down_rht,
+                            inject_rht,
+                            rms,
+                            rht,
+                            down,
+                            inject,
+                            activate,
+                        } => MixDownEntry::Rotated {
+                            basis: *basis,
+                            down_rht: *down_rht,
+                            inject_rht: *inject_rht,
+                            rms,
+                            rht,
+                            down,
+                            inject: inject.as_ref(),
+                            activate,
+                        },
+                    },
+                    up: match &site.up {
+                        MixUpKernel::Fused { kernel, rht_mode } => MixUpEntry::Fused {
+                            entry: kernel,
+                            rht_mode: *rht_mode,
+                        },
+                        MixUpKernel::Rotated {
+                            basis,
+                            rht,
+                            up,
+                            collapse,
+                        } => MixUpEntry::Rotated {
+                            basis: *basis,
+                            rht,
+                            up,
+                            collapse,
+                        },
+                    },
                 })),
                 MixingKernels::Sinkhorn(sinkhorn) => MixingEntries::Sinkhorn(SinkhornEntries {
                     site: &sinkhorn.site,
                     collapse: &sinkhorn.collapse,
                     join: &sinkhorn.join,
                 }),
+                MixingKernels::Static(static_k) => MixingEntries::Static(StaticEntries {
+                    read_site: &static_k.read_site,
+                    read_dual: &static_k.read_dual,
+                    read_only: &static_k.read_only,
+                }),
             },
             repeat: &kernels.repeat,
+            join: &kernels.join,
+            extract: &kernels.extract,
         }
     }
+}
+
+/// The element assignments of a mix site's down stage.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum CheckedMixDown {
+    Fused {
+        elements: [(&'static str, Element); 4],
+        rht_mode: u64,
+    },
+    Rotated {
+        basis: InputBasis,
+        down_rht: bool,
+        inject_rht: bool,
+        rms: [(&'static str, Element); 2],
+        rht: [(&'static str, Element); 1],
+        down: [(&'static str, Element); 3],
+        inject: Option<[(&'static str, Element); 3]>,
+        activate: [(&'static str, Element); 1],
+    },
+}
+
+/// The element assignments of a mix site's up stage.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum CheckedMixUp {
+    Fused {
+        elements: [(&'static str, Element); 3],
+        rht_mode: u64,
+    },
+    Rotated {
+        basis: InputBasis,
+        rht: [(&'static str, Element); 1],
+        up: [(&'static str, Element); 3],
+        collapse: [(&'static str, Element); 1],
+    },
 }
 
 /// The element assignments of a mix site's entries.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct CheckedSiteEntries {
-    down: [(&'static str, Element); 4],
-    up: [(&'static str, Element); 3],
+    down: CheckedMixDown,
+    up: CheckedMixUp,
 }
 
 /// The element assignments of a block's mix sites' entries: the low-rank
@@ -153,6 +316,7 @@ pub(crate) struct CheckedSiteEntries {
 enum CheckedMixing {
     LowRank(Sites<CheckedSiteEntries>),
     Sinkhorn([(&'static str, Element); 0]),
+    Static([(&'static str, Element); 0]),
 }
 
 /// The element assignments of a block's streams entries from its binding.
@@ -160,6 +324,8 @@ enum CheckedMixing {
 pub(crate) struct CheckedStreamsEntries {
     mixing: CheckedMixing,
     repeat: [(&'static str, Element); 0],
+    join: [(&'static str, Element); 0],
+    extract: [(&'static str, Element); 0],
 }
 
 impl CheckedStreamsEntries {
@@ -167,14 +333,64 @@ impl CheckedStreamsEntries {
         Self {
             mixing: match binding {
                 BlockStreams::LowRank(binding) => CheckedMixing::LowRank(binding.entries().map(|site| {
-                    CheckedSiteEntries {
-                        down: down_elements(site.down),
-                        up: up_elements(site.up),
-                    }
+                    let down = match site.down.fused_rht {
+                        Some(rht_mode) => CheckedMixDown::Fused {
+                            elements: down_elements(site.down),
+                            rht_mode,
+                        },
+                        None => {
+                            let basis = site
+                                .down
+                                .input_basis
+                                .expect("unfused stream_mix_down requires an input basis");
+                            CheckedMixDown::Rotated {
+                                basis,
+                                down_rht: site.down.down_rht(),
+                                inject_rht: site.down.inject_rht(),
+                                rms: [("NW", site.down.norm), ("A", site.down.activation)],
+                                rht: [("A", site.down.activation)],
+                                down: [
+                                    ("A", site.down.activation),
+                                    ("W", site.down.down),
+                                    ("Y", Element::f32()),
+                                ],
+                                inject: site.down.inject.map(|el| {
+                                    [("A", site.down.activation), ("W", el), ("Y", Element::f32())]
+                                }),
+                                activate: [("A", site.down.activation)],
+                            }
+                        }
+                    };
+                    let up = match site.up.fused_rht {
+                        Some(rht_mode) => CheckedMixUp::Fused {
+                            elements: up_elements(site.up),
+                            rht_mode,
+                        },
+                        None => {
+                            let basis = site
+                                .up
+                                .input_basis
+                                .expect("unfused stream_mix_up requires an input basis");
+                            CheckedMixUp::Rotated {
+                                basis,
+                                rht: [("A", site.up.activation)],
+                                up: [
+                                    ("A", site.up.activation),
+                                    ("W", site.up.up),
+                                    ("Y", Element::f32()),
+                                ],
+                                collapse: [("NW", site.up.norm)],
+                            }
+                        }
+                    };
+                    CheckedSiteEntries { down, up }
                 })),
                 BlockStreams::Sinkhorn(_) => CheckedMixing::Sinkhorn([]),
+                BlockStreams::Static(_) => CheckedMixing::Static([]),
             },
             repeat: [],
+            join: [],
+            extract: [],
         }
     }
 
@@ -184,16 +400,63 @@ impl CheckedStreamsEntries {
         StreamsEntries {
             mixing: match &self.mixing {
                 CheckedMixing::LowRank(sites) => MixingEntries::LowRank(sites.as_ref().map(|site| SiteEntries {
-                    down: G::bind_ranged(&site.down[..]),
-                    up: G::bind_ranged(&site.up[..]),
+                    down: match &site.down {
+                        CheckedMixDown::Fused { elements, rht_mode } => MixDownEntry::Fused {
+                            entry: G::bind_ranged(&elements[..]),
+                            rht_mode: *rht_mode,
+                        },
+                        CheckedMixDown::Rotated {
+                            basis,
+                            down_rht,
+                            inject_rht,
+                            rms,
+                            rht,
+                            down,
+                            inject,
+                            activate,
+                        } => MixDownEntry::Rotated {
+                            basis: *basis,
+                            down_rht: *down_rht,
+                            inject_rht: *inject_rht,
+                            rms: G::bind(&rms[..]),
+                            rht: G::bind(&rht[..]),
+                            down: G::bind_ranged(&down[..]),
+                            inject: inject.as_ref().map(|els| G::bind_ranged(&els[..])),
+                            activate: G::bind(&activate[..]),
+                        },
+                    },
+                    up: match &site.up {
+                        CheckedMixUp::Fused { elements, rht_mode } => MixUpEntry::Fused {
+                            entry: G::bind_ranged(&elements[..]),
+                            rht_mode: *rht_mode,
+                        },
+                        CheckedMixUp::Rotated {
+                            basis,
+                            rht,
+                            up,
+                            collapse,
+                        } => MixUpEntry::Rotated {
+                            basis: *basis,
+                            rht: G::bind(&rht[..]),
+                            up: G::bind_ranged(&up[..]),
+                            collapse: G::bind(&collapse[..]),
+                        },
+                    },
                 })),
                 CheckedMixing::Sinkhorn(none) => MixingEntries::Sinkhorn(SinkhornEntries {
                     site: G::bind(&none[..]),
                     collapse: G::bind(&none[..]),
                     join: G::bind(&none[..]),
                 }),
+                CheckedMixing::Static(none) => MixingEntries::Static(StaticEntries {
+                    read_site: G::bind(&none[..]),
+                    read_dual: G::bind(&none[..]),
+                    read_only: G::bind(&none[..]),
+                }),
             },
             repeat: G::bind(&self.repeat),
+            join: G::bind(&self.join),
+            extract: G::bind(&self.extract),
         }
     }
 }
@@ -279,6 +542,7 @@ pub(crate) fn mix_site<'a, G: GraphDraft + 'a, D: Clone>(
     epsilon: Argument<f32>,
     injected: bool,
     weights: &mut Vec<(WeightPort, NativePort)>,
+    constants: &mut Vec<GraphConstant>,
 ) -> Result<MixSite, GraphError>
 where
     D: Into<Dim>,
@@ -290,53 +554,258 @@ where
     let streams = residual.reshape(&[&rows, &s, h]);
     let norm =
         weight(graph, load, scope, WeightKind::HyperConnectionNorm, weights)?.reshape(&[&s, h]);
-    let down = weight(graph, load, scope, WeightKind::HyperConnectionDown, weights)?;
-    let up = weight(graph, load, scope, WeightKind::HyperConnectionUp, weights)?;
-    let inject_weight = if injected {
-        weight(
-            graph,
-            load,
-            scope,
-            WeightKind::HyperConnectionInject,
-            weights,
-        )?
-        .reshape(&[s.clone(), &s * h])
-    } else {
-        down.slice_leading(0, 0)
+    let (low, inject_out, inverse) = match entries.down {
+        MixDownEntry::Fused {
+            entry: down_entry,
+            rht_mode,
+        } => {
+            let down = scaled_weight(graph, load, scope, WeightKind::HyperConnectionDown, weights, constants)?;
+            let (inject_weight, inject_scale_extent, inject_scale_tensor) = if injected {
+                let inj = scaled_weight(
+                    graph,
+                    load,
+                    scope,
+                    WeightKind::HyperConnectionInject,
+                    weights,
+                    constants,
+                )?;
+                (
+                    inj.weight.reshape(&[s.clone(), &s * h]),
+                    inj.scale.extent,
+                    inj.scale.tensor,
+                )
+            } else {
+                let absent = GraphConstant::absent(graph, constants)?.tensor().clone();
+                (down.weight.slice_leading(0, 0), Dim::from(0), absent)
+            };
+            let rht = GraphConstant::empty_of(graph, Element::i32(), &[0, rht_mode], constants)?;
+            let mixed = graph.enqueue(
+                G::pick(down_entry, &rows),
+                &[
+                    ("M", &rows),
+                    ("H", h),
+                    ("S", &s),
+                    ("LR", r),
+                    ("C", &Dim::from(u64::from(injected))),
+                    ("DS", &down.scale.extent),
+                    ("IS", &inject_scale_extent),
+                    ("RHT", &Dim::from(rht_mode)),
+                ],
+                stream_mix_down::WorkflowArgs {
+                    hidden: (&streams).into(),
+                    norm: (&norm).into(),
+                    down_weight: (&down.weight).into(),
+                    inject_weight: (&inject_weight).into(),
+                    down_scale: (&down.scale.tensor).into(),
+                    inject_scale: (&inject_scale_tensor).into(),
+                    rht: (&rht).into(),
+                    epsilon,
+                },
+            )?;
+            (mixed.r0, injected.then_some(mixed.r1), mixed.r2)
+        }
+        MixDownEntry::Rotated {
+            basis,
+            down_rht,
+            inject_rht,
+            rms: rms_entry,
+            rht: rht_entry,
+            down: down_entry,
+            inject: inject_entry,
+            activate: activate_entry,
+        } => {
+            let width = &s * h;
+            let grouped = graph.enqueue(
+                rms_entry,
+                &[("M", &rows), ("H", h), ("S", &s)],
+                stream_group_rms::WorkflowArgs {
+                    hidden: (&streams).into(),
+                    norm: (&norm).into(),
+                    epsilon,
+                },
+            )?;
+            let normalized = grouped.r0;
+            let inverse = grouped.r1;
+            let (seed, layer, role) = basis.dense_fwht_args();
+            let rotated = crate::operators::routed::graph::apply_rht_2d(
+                graph,
+                rht_entry,
+                &normalized,
+                &rows,
+                &width,
+                seed.into(),
+                layer.into(),
+                role,
+            )?;
+            let down = packed_weight(
+                graph,
+                load,
+                scope,
+                WeightKind::HyperConnectionDown,
+                weights,
+                constants,
+            )?;
+            let down_src = if down_rht { &rotated } else { &normalized };
+            let low_sum = graph
+                .enqueue(
+                    G::pick(down_entry, &rows),
+                    &[
+                        ("M", rows.clone()),
+                        ("G", Dim::from(1)),
+                        ("K", width.clone()),
+                        ("N", r.clone()),
+                        ("WS", down.operands.scale.extent.clone()),
+                        ("WB", down.operands.bound.extent.clone()),
+                    ],
+                    project_rows::WorkflowArgs {
+                        source: down_src.into(),
+                        weight: (&down.weight).into(),
+                        weight_scale: (&down.operands.scale.tensor).into(),
+                        weight_bound: (&down.operands.bound.tensor).into(),
+                    },
+                )?
+                .value;
+            let (cs, inject_sum) = if injected {
+                let inject_entry =
+                    inject_entry.ok_or("injected rotated mix site missing inject projection")?;
+                let inj = packed_weight(
+                    graph,
+                    load,
+                    scope,
+                    WeightKind::HyperConnectionInject,
+                    weights,
+                    constants,
+                )?;
+                let inj_weight = inj.weight.reshape(&[s.clone(), width.clone()]);
+                let inj_src = if inject_rht { &rotated } else { &normalized };
+                let sum = graph
+                    .enqueue(
+                        G::pick(inject_entry, &rows),
+                        &[
+                            ("M", rows.clone()),
+                            ("G", Dim::from(1)),
+                            ("K", width.clone()),
+                            ("N", s.clone()),
+                            ("WS", inj.operands.scale.extent.clone()),
+                            ("WB", inj.operands.bound.extent.clone()),
+                        ],
+                        project_rows::WorkflowArgs {
+                            source: inj_src.into(),
+                            weight: (&inj_weight).into(),
+                            weight_scale: (&inj.operands.scale.tensor).into(),
+                            weight_bound: (&inj.operands.bound.tensor).into(),
+                        },
+                    )?
+                    .value;
+                (s.clone(), sum)
+            } else {
+                let empty = GraphConstant::absent_rows(graph, rows.clone(), Some("M"), constants)?;
+                (Dim::from(0), empty)
+            };
+            let activated = graph.enqueue(
+                activate_entry,
+                &[("M", &rows), ("LR", r), ("CS", &cs)],
+                stream_mix_activate::WorkflowArgs {
+                    low_sum: (&low_sum).into(),
+                    inject_sum: (&inject_sum).into(),
+                    streams: (geometry.streams as f32).into(),
+                },
+            )?;
+            (activated.r0, injected.then_some(activated.r1), inverse)
+        }
     };
-    let mixed = graph.enqueue(
-        G::pick(entries.down, &rows),
-        &[
-            ("M", &rows),
-            ("H", h),
-            ("S", &s),
-            ("LR", r),
-            ("C", &Dim::from(u64::from(injected))),
-        ],
-        stream_mix_down::WorkflowArgs {
-            hidden: (&streams).into(),
-            norm: (&norm).into(),
-            down_weight: (&down).into(),
-            inject_weight: (&inject_weight).into(),
-            epsilon,
-        },
-    )?;
-    let partials = graph
-        .enqueue(
-            G::pick(entries.up, &rows),
-            &[("M", &rows), ("H", h), ("S", &s), ("LR", r)],
-            stream_mix_up::WorkflowArgs {
-                low: (&mixed.r0).into(),
-                up_weight: (&up).into(),
-                hidden: (&streams).into(),
-                inverse: (&mixed.r2).into(),
-                norm: (&norm).into(),
-            },
-        )?
-        .value;
+    let partials = match entries.up {
+        MixUpEntry::Fused {
+            entry: up_entry,
+            rht_mode,
+        } => {
+            let up = scaled_weight(graph, load, scope, WeightKind::HyperConnectionUp, weights, constants)?;
+            let rht = GraphConstant::empty_of(graph, Element::i32(), &[0, rht_mode], constants)?;
+            graph
+                .enqueue(
+                    G::pick(up_entry, &rows),
+                    &[
+                        ("M", &rows),
+                        ("H", h),
+                        ("S", &s),
+                        ("LR", r),
+                        ("US", &up.scale.extent),
+                        ("RHT", &Dim::from(rht_mode)),
+                    ],
+                    stream_mix_up::WorkflowArgs {
+                        low: (&low).into(),
+                        up_weight: (&up.weight).into(),
+                        hidden: (&streams).into(),
+                        inverse: (&inverse).into(),
+                        norm: (&norm).into(),
+                        up_scale: (&up.scale.tensor).into(),
+                        rht: (&rht).into(),
+                    },
+                )?
+                .value
+        }
+        MixUpEntry::Rotated {
+            basis,
+            rht: rht_entry,
+            up: up_entry,
+            collapse: collapse_entry,
+        } => {
+            let width = &s * h;
+            let (seed, layer, role) = basis.dense_fwht_args();
+            let rotated_low = crate::operators::routed::graph::apply_rht_2d(
+                graph,
+                rht_entry,
+                &low,
+                &rows,
+                r,
+                seed.into(),
+                layer.into(),
+                role,
+            )?;
+            let up = packed_weight(
+                graph,
+                load,
+                scope,
+                WeightKind::HyperConnectionUp,
+                weights,
+                constants,
+            )?;
+            let gate_sum = graph
+                .enqueue(
+                    G::pick(up_entry, &rows),
+                    &[
+                        ("M", rows.clone()),
+                        ("G", Dim::from(1)),
+                        ("K", r.clone()),
+                        ("N", width),
+                        ("WS", up.operands.scale.extent.clone()),
+                        ("WB", up.operands.bound.extent.clone()),
+                    ],
+                    project_rows::WorkflowArgs {
+                        source: (&rotated_low).into(),
+                        weight: (&up.weight).into(),
+                        weight_scale: (&up.operands.scale.tensor).into(),
+                        weight_bound: (&up.operands.bound.tensor).into(),
+                    },
+                )?
+                .value;
+            graph
+                .enqueue(
+                    collapse_entry,
+                    &[("M", &rows), ("H", h), ("S", &s)],
+                    stream_mix_up_collapse::WorkflowArgs {
+                        gate_sum: (&gate_sum).into(),
+                        hidden: (&streams).into(),
+                        inverse: (&inverse).into(),
+                        norm: (&norm).into(),
+                    },
+                )?
+                .value
+        }
+    };
     Ok(MixSite {
         partials,
-        inject: injected.then_some(mixed.r1),
+        inject: inject_out,
     })
 }
 
@@ -443,6 +912,150 @@ where
             },
         )?
         .value)
+}
+
+/// A static wide-residual site's results (`W = 1`): its sublayer input
+/// `[rows, H]` and its join row `write | mix` `[rows, S + S * S]`.
+pub(crate) struct StaticSite {
+    pub input: WorkflowTensor,
+    pub join: WorkflowTensor,
+}
+
+/// A static wide-residual sublayer site (`W = 1, D = 0`) of `scope` over the
+/// `[rows, S * H]` streams `residual`: reads `HyperConnectionRead`,
+/// `HyperConnectionWrite`, and `HyperConnectionMix`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn static_site<'a, G: GraphDraft + 'a, D: Clone>(
+    graph: &mut G,
+    entry: G::Binding<'a, stream_read_static::Entry>,
+    load: &(impl PlannedWeights + ?Sized),
+    scope: WeightScope,
+    geometry: StreamsGeometry<D, D>,
+    residual: &WorkflowTensor,
+    rows: impl Into<Dim>,
+    weights: &mut Vec<(WeightPort, NativePort)>,
+    constants: &mut Vec<GraphConstant>,
+) -> Result<StaticSite, GraphError>
+where
+    D: Into<Dim>,
+{
+    let geometry = geometry.dims();
+    let rows = rows.into();
+    let (h, s) = (&geometry.hidden, Dim::from(geometry.streams));
+    let streams = residual.reshape(&[&rows, &s, h]);
+    let read = weight(graph, load, scope, WeightKind::HyperConnectionRead, weights)?;
+    let empty_read2 = GraphConstant::empty_of(graph, Element::f32(), &[0], constants)?;
+    let write = weight(graph, load, scope, WeightKind::HyperConnectionWrite, weights)?;
+    let mix = weight(graph, load, scope, WeightKind::HyperConnectionMix, weights)?;
+    let out = graph.enqueue(
+        entry,
+        &[("M", &rows), ("H", h), ("S", &s), ("W", &Dim::from(1u64)), ("D", &Dim::from(0u64))],
+        stream_read_static::WorkflowArgs {
+            hidden: (&streams).into(),
+            read: (&read).into(),
+            read2: (&empty_read2).into(),
+            write: (&write).into(),
+            mix: (&mix).into(),
+        },
+    )?;
+    Ok(StaticSite {
+        input: out.r0,
+        join: out.r1,
+    })
+}
+
+/// A fused dual static wide-residual site (`W = 1, D = 1`) reading `scope`'s
+/// `HyperConnectionRead`/`Write`/`Mix` together with a second static read
+/// (`secondary_scope`, `secondary_kind`, e.g. `ShortcutStreamRead`) in a single
+/// pass over `[rows, S * H]`.
+pub(crate) struct StaticDualSite {
+    pub input: WorkflowTensor,
+    pub join: WorkflowTensor,
+    pub secondary: WorkflowTensor,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn static_site_dual<'a, G: GraphDraft + 'a, D: Clone>(
+    graph: &mut G,
+    entry: G::Binding<'a, stream_read_static::Entry>,
+    load: &(impl PlannedWeights + ?Sized),
+    scope: WeightScope,
+    secondary_scope: WeightScope,
+    secondary_kind: WeightKind,
+    geometry: StreamsGeometry<D, D>,
+    residual: &WorkflowTensor,
+    rows: impl Into<Dim>,
+    weights: &mut Vec<(WeightPort, NativePort)>,
+) -> Result<StaticDualSite, GraphError>
+where
+    D: Into<Dim>,
+{
+    let geometry = geometry.dims();
+    let rows = rows.into();
+    let (h, s) = (&geometry.hidden, Dim::from(geometry.streams));
+    let streams = residual.reshape(&[&rows, &s, h]);
+    let read = weight(graph, load, scope, WeightKind::HyperConnectionRead, weights)?;
+    let read2 = weight(graph, load, secondary_scope, secondary_kind, weights)?;
+    let write = weight(graph, load, scope, WeightKind::HyperConnectionWrite, weights)?;
+    let mix = weight(graph, load, scope, WeightKind::HyperConnectionMix, weights)?;
+    let out = graph.enqueue(
+        entry,
+        &[("M", &rows), ("H", h), ("S", &s), ("W", &Dim::from(1u64)), ("D", &Dim::from(1u64))],
+        stream_read_static::WorkflowArgs {
+            hidden: (&streams).into(),
+            read: (&read).into(),
+            read2: (&read2).into(),
+            write: (&write).into(),
+            mix: (&mix).into(),
+        },
+    )?;
+    Ok(StaticDualSite {
+        input: out.r0,
+        join: out.r1,
+        secondary: out.r2,
+    })
+}
+
+/// Read-only static wide-residual projection (`W = 0, D = 0`): collapses
+/// `[rows, S * H]` streams by a `[S]` F32 weight (`HyperConnectionRead` at
+/// `Target` exit or `ShortcutStreamRead` at a sharded shortcut-MoE sublayer)
+/// into `[rows, H] f32`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn static_read<'a, G: GraphDraft + 'a, D: Clone>(
+    graph: &mut G,
+    entry: G::Binding<'a, stream_read_static::Entry>,
+    load: &(impl PlannedWeights + ?Sized),
+    scope: WeightScope,
+    read_kind: WeightKind,
+    geometry: StreamsGeometry<D, D>,
+    residual: &WorkflowTensor,
+    rows: impl Into<Dim>,
+    weights: &mut Vec<(WeightPort, NativePort)>,
+    constants: &mut Vec<GraphConstant>,
+) -> Result<WorkflowTensor, GraphError>
+where
+    D: Into<Dim>,
+{
+    let geometry = geometry.dims();
+    let rows = rows.into();
+    let (h, s) = (&geometry.hidden, Dim::from(geometry.streams));
+    let streams = residual.reshape(&[&rows, &s, h]);
+    let read = weight(graph, load, scope, read_kind, weights)?;
+    let empty_read2 = GraphConstant::empty_of(graph, Element::f32(), &[0], constants)?;
+    let empty_write = GraphConstant::empty_of(graph, Element::f32(), &[0], constants)?;
+    let empty_mix = GraphConstant::empty_of(graph, Element::f32(), &[0, geometry.streams], constants)?;
+    let out = graph.enqueue(
+        entry,
+        &[("M", &rows), ("H", h), ("S", &s), ("W", &Dim::from(0u64)), ("D", &Dim::from(0u64))],
+        stream_read_static::WorkflowArgs {
+            hidden: (&streams).into(),
+            read: (&read).into(),
+            read2: (&empty_read2).into(),
+            write: (&empty_write).into(),
+            mix: (&empty_mix).into(),
+        },
+    )?;
+    Ok(out.r0)
 }
 
 /// The F32 output `y` `[rows, H]` of a sublayer whose output entry joins

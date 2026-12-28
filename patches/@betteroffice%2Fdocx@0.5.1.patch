@@ -1,0 +1,21 @@
+diff --git a/node_modules/@betteroffice/docx/.bun-tag-b545abbf9b47f243 b/.bun-tag-b545abbf9b47f243
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+diff --git a/package.json b/package.json
+index f5b2a507bf47ae6aba2fc14b068617450393761c..a71082c2956333e47b2edb8f9f8965dacfd249de 100644
+--- a/package.json
++++ b/package.json
+@@ -120,7 +120,12 @@
+     "./worker": {
+       "types": "./dist/worker.d.mts",
+       "import": "./dist/worker.mjs"
+-    }
++    },
++    "./wasm-edit": {
++      "types": "./dist/wasm-edit.d.mts",
++      "import": "./dist/wasm-edit.mjs"
++    },
++    "./wasm/edit.wasm": "./dist/generated/edit/docx_edit_bg.wasm"
+   },
+   "typesVersions": {
+     "*": {

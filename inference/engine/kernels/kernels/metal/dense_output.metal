@@ -47,11 +47,12 @@ typedef projection::OutputOf<activation_element, projection::SelectedRows, SEISM
     const projection::Plain<activation_element, projection::AllRows> in = (OPERAND_RECIPE != 0) \
         ? projection::Plain<activation_element, projection::AllRows>{staged, SEISMIC_DIM_F, 1, uint(SEISMIC_DIM_F), {}} \
         : raw;                                                                          \
-    const auto out = projection::scaling<(SEISMIC_DIM_DS != 0)>::wrap(                  \
+    const auto out = projection::scaling<(SEISMIC_DIM_DS != 0), (SEISMIC_DIM_DS > 1), false>::wrap( \
         output_join::make(element::Out<element::F32>(result_cells),                     \
             SEISMIC_RESULT_0_STRIDE_0, SEISMIC_RESULT_0_STRIDE_1, residual, SEISMIC_RESIDUAL_STRIDE_0, \
             SEISMIC_RESIDUAL_STRIDE_1, {out_rows}, inject, SEISMIC_INJECT_STRIDE_0, n), \
-        projection::scale_factor(down_scale, SEISMIC_DIM_DS, 0, 0), 1.0f);              \
+        projection::dense_scale_ref<(SEISMIC_DIM_DS > 1)>(down_scale, SEISMIC_DIM_DS, SEISMIC_DOWN_SCALE_STRIDE_0), \
+        projection::ScaleRef<false>{1.0f});                                             \
     projection::Weights<packets::W0> w{{down_weight, KERNEL_W0_LAYOUT(SEISMIC_DIM_F), uint(SEISMIC_DIM_F)}}
 
 // The product rows as NVFP4 operands into `staged`, one row a threadgroup.

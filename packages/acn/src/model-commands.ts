@@ -1,23 +1,16 @@
-import { Cause, Context, Deferred, Effect, Exit, Fiber, Layer, Option, Ref, Schema, Stream } from "effect"
+import { Cause, Context, Deferred, Effect, Exit, Fiber, Layer, Option, Ref, Stream } from "effect"
 import {
-  ModelIdSchema,
-  ModelSlotMutationRejected,
   ModelVersionNotRunnable,
-  PRIMARY_SLOT_ID,
   LocalModelMutationFailed,
   canonicalLocalModelId,
-  projectInferenceLoadPlan,
   type ContextChoice,
   type LocalInferenceError,
   type LocalModelPart,
   type LocalModelSyncOutcome,
   type ModelId,
-  type ModelLoadPlan,
-  type SlotId,
 } from "@magnitudedev/acn-protocol"
 import { IcnClient, IcnInstances } from "@magnitudedev/icn"
 import { LocalModels } from "./local-models"
-import { ModelSlotController } from "./model-slot-controller"
 import { icnCommandFailure, type IcnCommandError } from "./icn-command-failure"
 import { CustomModelCommands } from "./custom-model-commands"
 
@@ -32,9 +25,6 @@ export interface ModelCommandsApi {
   readonly cancelSync: (modelId: ModelId) => Effect.Effect<{}, LocalInferenceError>
   readonly acknowledgeSyncFailure: (modelId: ModelId) => Effect.Effect<{}, LocalInferenceError>
   readonly remove: (modelId: ModelId) => Effect.Effect<{}, LocalInferenceError>
-  readonly loadSlot: (slotId: SlotId) => Effect.Effect<{}, LocalInferenceError>
-  readonly previewSlotLoad: (slotId: SlotId) => Effect.Effect<ModelLoadPlan, LocalInferenceError>
-  readonly stopSlot: (slotId: SlotId) => Effect.Effect<{}, LocalInferenceError>
   readonly loadModel: (modelId: ModelId) => Effect.Effect<{}, LocalInferenceError | ModelVersionNotRunnable>
   readonly stopModel: (modelId: ModelId) => Effect.Effect<{ readonly stopped: boolean }, LocalInferenceError>
   readonly stopActiveModel: Effect.Effect<{}, LocalInferenceError>
@@ -47,14 +37,13 @@ export const modelCommandFailure = (operation: string, cause: IcnCommandError) =
 export const ModelCommandsLive: Layer.Layer<
   ModelCommands,
   never,
-  IcnClient | IcnInstances | ModelSlotController | CustomModelCommands | LocalModels
+  IcnClient | IcnInstances | CustomModelCommands | LocalModels
 > = Layer.scoped(ModelCommands, Effect.gen(function* () {
   const custom = yield* CustomModelCommands
   const localModels = yield* LocalModels
   const scope = yield* Effect.scope
   const client = yield* IcnClient
   const instances = yield* IcnInstances
-  const slots = yield* ModelSlotController
 
   const canonical = (modelId: ModelId) => localModels.state.pipe(
     Effect.map(({ models, hidden }) => canonicalLocalModelId([...models, ...hidden], modelId)),
@@ -83,18 +72,6 @@ export const ModelCommandsLive: Layer.Layer<
         }))
   }))
 
-  const selectedLocalModel = (slotId: SlotId) => slots.state.pipe(
-    Effect.map((state) => state.slots[slotId === PRIMARY_SLOT_ID ? "primary" : "secondary"]),
-    Effect.filterOrFail((slot) => slot._tag === "ConfiguredLocal", () => new ModelSlotMutationRejected({
-      slotId, message: "The slot does not contain a configured local model",
-    })),
-    Effect.flatMap((slot) => Schema.decodeUnknown(ModelIdSchema)(slot.selection.providerModelId).pipe(
-      Effect.mapError(() => new ModelSlotMutationRejected({
-        slotId,
-        message: "The slot does not contain a canonical local model identity",
-      })),
-    )),
-  )
   interface ActiveWarmDemand {
     readonly id: number
     readonly modelId: ModelId
@@ -184,15 +161,6 @@ export const ModelCommandsLive: Layer.Layer<
     remove: (modelId) => canonical(modelId).pipe(
       Effect.flatMap((id) => stopModel(id).pipe(Effect.zipRight(custom.remove(id)))),
     ),
-    loadSlot: (slotId) => selectedLocalModel(slotId).pipe(
-      Effect.flatMap(requestLoad),
-      Effect.tap(() => slots.refresh),
-      Effect.mapError((cause) => cause instanceof ModelSlotMutationRejected ? cause : modelCommandFailure("load", cause))),
-    previewSlotLoad: (slotId) => selectedLocalModel(slotId).pipe(
-      Effect.flatMap((modelId) => client.models.previewModelLoad({ path: { model_id: modelId } })),
-      Effect.map(projectInferenceLoadPlan),
-      Effect.mapError((cause) => cause instanceof ModelSlotMutationRejected ? cause : modelCommandFailure("preview", cause))),
-    stopSlot: (slotId) => selectedLocalModel(slotId).pipe(Effect.flatMap(stopModel), Effect.as({})),
     loadModel: (modelId) => canonical(modelId).pipe(
       Effect.flatMap(runnable),
       Effect.flatMap((id) => requestLoad(id).pipe(Effect.mapError((cause) => modelCommandFailure("load", cause)))),

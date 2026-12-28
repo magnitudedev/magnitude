@@ -35,7 +35,7 @@ export function bunTargetToRipgrepTarget(target: string): string {
   const map: Record<string, Record<string, string>> = {
     darwin: { arm64: 'aarch64-apple-darwin', x64: 'x86_64-apple-darwin' },
     linux: { x64: 'x86_64-unknown-linux-musl', arm64: 'aarch64-unknown-linux-musl' },
-    windows: { x64: 'x86_64-pc-windows-msvc' },
+    windows: { x64: 'x86_64-pc-windows-msvc', arm64: 'aarch64-pc-windows-msvc' },
   }
   const ripgrepTarget = map[platform]?.[arch]
   if (!ripgrepTarget) throw new Error(`No ripgrep target for ${target}`)

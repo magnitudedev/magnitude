@@ -766,11 +766,15 @@ impl StoredTable {
             .collect::<Vec<_>>();
         match self.shared.bring(state, 0, &[rows], true) {
             Ok((_, None, _)) => {
-                let limit = self.shared.rows.min(self.shared.store.held() as u64);
-                if limit > 0 {
+                // Only warm sequentially when the table's held slots cover the
+                // entire table; warming an uncovered table (e.g. 2.95M slots
+                // over a 320M-row n-gram table) would fill every slot with
+                // unaccessed rows `0..held`, contend on `state.lock()`, and
+                // thrash the OS page cache.
+                if self.shared.rows > 0 && self.shared.store.held() as u64 >= self.shared.rows {
                     let _ = self.shared.submit(Background::Warmup {
                         next: 0,
-                        limit,
+                        limit: self.shared.rows,
                         slot_cursor: 0,
                     });
                 }
@@ -869,16 +873,14 @@ impl StoredTable {
             match self.shared.store.store.add_slab(seismic::SlabFill::Zeroed) {
                 Ok(slab) => added.push(slab),
                 Err(error) => {
-                    for slab in &added {
-                        self.shared
-                            .store
-                            .store
-                            .free_slab(*slab)
-                            .map_err(|e| format!("a stored table could not roll back slab {slab}: {e}"))?;
-                    }
+                    self.shared
+                        .store
+                        .store
+                        .free_slabs(&added)
+                        .map_err(|e| format!("a stored table could not roll back slabs {added:?}: {e}"))?;
                     if !added.is_empty() {
                         let pool = self.shared.store.store.pool();
-                        pool.return_freed(added.len() as u64 * pool.granule())
+                        pool.return_freed_sync(added.len() as u64 * pool.granule())
                             .map_err(|e| format!("a stored table could not return rolled-back slabs: {e}"))?;
                     }
                     return Ok(Err(error));
@@ -1587,10 +1589,8 @@ impl Shared {
         let State { holds, directory, .. } = &mut *state;
         holds.retain(|row, _| directory.slot(*row).is_some());
         self.publish(state)?;
-        for record in evicted {
-            if let Err(error) = self.store.store.free_slab(record) {
-                return Ok(Err(error));
-            }
+        if let Err(error) = self.store.store.free_slabs(&evicted) {
+            return Ok(Err(error));
         }
         Ok(Ok(()))
     }
@@ -2540,5 +2540,67 @@ mod tests {
 
         drop(table);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn seed_warms_background_only_when_held_slots_cover_the_table() {
+        // Uncovered table (16 slots < 4096 rows): `seed()` must not enqueue
+        // sequential `Background::Warmup` over unaccessed rows `0..16`.
+        let (uncovered_path, uncovered) = table("seed-uncovered", 16, DirectoryForm::Hashed);
+        uncovered.seed().unwrap();
+        // Flush the filler's FIFO background queue with an empty prefetch barrier.
+        uncovered.prefetch(1, Vec::new(), 1).unwrap().wait();
+        {
+            let state = uncovered.shared.state.lock().unwrap();
+            for slot in 0..16 {
+                assert_eq!(
+                    state.directory.held(slot),
+                    None,
+                    "uncovered table slot {slot} must stay empty after seed()"
+                );
+            }
+        }
+        assert!(
+            uncovered.shared.jobs.lock().unwrap().background.is_empty(),
+            "uncovered table must not leave background warmup queued"
+        );
+        drop(uncovered);
+        std::fs::remove_file(uncovered_path).unwrap();
+
+        // Covered table (64 slots == 64 rows): `seed()` warms every row in the
+        // background (`WARMUP_CHUNK == 128` covers all 64 rows in one chunk).
+        let covered_path = file("seed-covered");
+        let dev = device();
+        let covered_rows = 64u64;
+        let covered = StoredTable::new(
+            &seismic::Charges::tally(&dev),
+            &WeightDescriptor::stored("table", [covered_rows, WIDTH]),
+            stored(),
+            resident(),
+            covered_rows,
+            WIDTH,
+            StoredSlots::Whole {
+                pool: pool(&dev, resident(), WIDTH, covered_rows),
+                records: 1,
+                record_rows: covered_rows,
+            },
+            DirectoryForm::Dense,
+            ranges(&covered_path),
+            None,
+        )
+        .unwrap();
+        covered.seed().unwrap();
+        covered.prefetch(1, Vec::new(), 1).unwrap().wait();
+        {
+            let state = covered.shared.state.lock().unwrap();
+            for row in 0..covered_rows {
+                assert!(
+                    state.directory.slot(row).is_some(),
+                    "covered table row {row} must be warmed in the background after seed()"
+                );
+            }
+        }
+        drop(covered);
+        std::fs::remove_file(covered_path).unwrap();
     }
 }

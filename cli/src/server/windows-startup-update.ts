@@ -9,10 +9,12 @@ import { CLI_VERSION } from "../version"
 
 export const runWindowsInstalledUpdate = (runtime: ApplicationRuntime, profile: Pick<ApplicationProfile, "dataDirectory" | "isolated">, stateDirectory: string) => Effect.gen(function* () {
   if (runtime._tag !== "Installed" || process.platform !== "win32") return false
-  const addon = applicationNativeHostPath(runtime, "win32", "x64")
+  if (process.arch !== "arm64" && process.arch !== "x64") return false
+  const architecture = process.arch
+  const addon = applicationNativeHostPath(runtime, "win32", architecture)
   return yield* Effect.gen(function* () {
     const preparation = yield* makeInstalledUpdatePreparation({ resources: runtime.resourcesDirectory, layout: runtime.layout, addonPath: addon,
-      dataDirectory: profile.dataDirectory, version: CLI_VERSION, osVersion: release(), platform: "win32", architecture: "x64", isolated: profile.isolated, owner: "headless" })
+      dataDirectory: profile.dataDirectory, version: CLI_VERSION, osVersion: release(), platform: "win32", architecture, isolated: profile.isolated, owner: "headless" })
     const publisher = preparation.configuration.windowsPublisher
     if (Option.isNone(publisher)) return yield* new ApplicationUpdateFailed({ message: "The Windows update publisher is missing." })
     return yield* completeWindowsForegroundUpdate({ resources: runtime.resourcesDirectory, dataDirectory: profile.dataDirectory,

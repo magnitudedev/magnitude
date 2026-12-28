@@ -28,7 +28,7 @@ fn a_growth_joins_each_slot_as_every_group_holds_it() {
     ledger.read(ledger.sampled(Instant::now()), crate::memory::supply::Reading::device(1 << 40, 1 << 40, crate::domain::fixtures::NO_LAG));
     let changes = scope.changes().clone();
     // A slot is a block: a granule of each group.
-    let entries = ledger.pool_block(crate::memory::ledger::PoolClass::Records, std::num::NonZeroU64::new(2 * granule).expect("a slot's block"));
+    let entries = ledger.pool_block(crate::memory::ledger::PoolClass::PRIMARY_RECORDS, std::num::NonZeroU64::new(2 * granule).expect("a slot's block"));
     let charges = seismic::Charges::tally(&device);
     let pool = seismic::Pool::open(&entries.charges(&device, seismic::Contract::Shared), seismic::Contract::Shared, granule, 2 * granule).unwrap();
     let groups = (0..2).map(|_| (seismic::SlabTensor::in_pool(&charges, &pool, 1, 8, &regions).unwrap(), 0, vec![64])).collect();
@@ -45,7 +45,7 @@ fn a_growth_joins_each_slot_as_every_group_holds_it() {
     let block = ledger.estimate().allocated() - opened;
     assert!(block >= 2 * granule, "a block is charged its granules at least: {block} bytes");
     let blocks = |slots: u64| opened + slots * block;
-    let claim = ledger.change(|keeping| ledger.backing(&keeping.claims(), crate::memory::ledger::PoolClass::Records, 6 * 2 * granule)).expect("the slots fit");
+    let claim = ledger.change(|keeping| ledger.backing(&keeping.claims(), crate::memory::ledger::PoolClass::PRIMARY_RECORDS, 6 * 2 * granule)).expect("the slots fit");
     let (slots, stop, rises) = (AtomicU64::new(1), AtomicBool::new(false), Mutex::new(()));
     let posted = Mutex::new(Vec::new());
     let grown = grow_by_slots(
@@ -71,14 +71,14 @@ fn a_growth_joins_each_slot_as_every_group_holds_it() {
     );
     assert_eq!(*posted.lock().unwrap(), [2, 3]);
     assert_eq!(slots.load(Ordering::Acquire), 3);
-    assert!(matches!(grown.cut, Cut::None) && grown.joined.is_some());
+    assert!(matches!(grown.cut, Cut::Preempted) && grown.joined.is_some());
     assert_eq!(stores.charged(), 3 * 2 * granule, "a granule a record held");
     // Stopped before its first slot, it joins none: its end says so.
     let again = grow_by_slots(&stores, (3, 6), &records, Joining::Bank, &changes, |_| unreachable!("no slot joins"), (&slots, &rises), &stop, || Some(()));
-    assert!(again.joined.is_none() && matches!(again.cut, Cut::None));
+    assert!(again.joined.is_none() && matches!(again.cut, Cut::Preempted));
     // A slot the load's traffic does not let begin ends the growth there.
     let held = grow_by_slots(&stores, (3, 6), &records, Joining::Bank, &changes, |_| unreachable!("no slot joins"), (&slots, &rises), &AtomicBool::new(false), || None::<()>);
-    assert!(held.joined.is_none() && matches!(held.cut, Cut::None));
+    assert!(held.joined.is_none() && matches!(held.cut, Cut::Preempted));
     assert!((0..2).all(|group| stores.present(group) == 3));
     // A record freed leaves a hole, which the next claim fills from the
     // granule free in its block.
@@ -108,7 +108,7 @@ fn a_pools_absent_granule_is_committed_never_spare() {
     let ledger = scope.ledger(seismic::StoreIdentity::HostRam, std::sync::Arc::new(crate::memory::ledger::LoadShape { stores: Vec::new() }));
     ledger.read(ledger.sampled(Instant::now()), crate::memory::supply::Reading::device(1 << 40, 1 << 40, crate::domain::fixtures::NO_LAG));
     let changes = scope.changes().clone();
-    let entries = ledger.pool_block(crate::memory::ledger::PoolClass::Records, std::num::NonZeroU64::new(2 * granule).expect("a block"));
+    let entries = ledger.pool_block(crate::memory::ledger::PoolClass::PRIMARY_RECORDS, std::num::NonZeroU64::new(2 * granule).expect("a block"));
     let charges = seismic::Charges::tally(&device);
     let pool = seismic::Pool::open(&entries.charges(&device, seismic::Contract::Shared), seismic::Contract::Shared, granule, 2 * granule).unwrap();
     let groups = vec![(seismic::SlabTensor::in_pool(&charges, &pool, 1, 2, &regions).unwrap(), 0, vec![64])];
@@ -122,7 +122,7 @@ fn a_pools_absent_granule_is_committed_never_spare() {
     assert_eq!((opened.cache(), opened.committed()), (0, opened.allocated()), "committed, none of it spare");
     // A growth's first record takes a block: its other granule and the
     // block's rounding are spare.
-    let claim = ledger.change(|keeping| ledger.backing(&keeping.claims(), crate::memory::ledger::PoolClass::Records, granule)).expect("room");
+    let claim = ledger.change(|keeping| ledger.backing(&keeping.claims(), crate::memory::ledger::PoolClass::PRIMARY_RECORDS, granule)).expect("room");
     changes.change(|_| assert_eq!(stores.claim_to(0, 1).unwrap(), [0]));
     let one = ledger.estimate();
     let block = one.allocated() - opened.allocated();
@@ -196,7 +196,7 @@ fn a_long_growth_beside_settled_samples_never_starves_or_panics_them() {
     let (others, supply) = (start.others(), start.supply());
     assert_eq!(supply, SUPPLY as i64);
     let changes = scope.changes().clone();
-    let entries = ledger.pool_block(crate::memory::ledger::PoolClass::Records, std::num::NonZeroU64::new(2 * granule).expect("a slot's block"));
+    let entries = ledger.pool_block(crate::memory::ledger::PoolClass::PRIMARY_RECORDS, std::num::NonZeroU64::new(2 * granule).expect("a slot's block"));
     let charges = seismic::Charges::tally(&device);
     let pool = seismic::Pool::open(&entries.charges(&device, seismic::Contract::Shared), seismic::Contract::Shared, granule, 2 * granule).unwrap();
     // A store of a slot for each of the ninety.
@@ -211,7 +211,7 @@ fn a_long_growth_beside_settled_samples_never_starves_or_panics_them() {
     changes.change(|_| (0..2).for_each(|group| assert_eq!(stores.claim_to(group, 1).unwrap(), [0])));
     // What the backend charges a block (whole host pages at least).
     let block = ledger.estimate().allocated() - opened;
-    let claim = ledger.change(|keeping| ledger.backing(&keeping.claims(), crate::memory::ledger::PoolClass::Records, SLOTS * 2 * granule)).expect("the slots fit");
+    let claim = ledger.change(|keeping| ledger.backing(&keeping.claims(), crate::memory::ledger::PoolClass::PRIMARY_RECORDS, SLOTS * 2 * granule)).expect("the slots fit");
     let (slots, stop, rises, joined) = (Arc::new(AtomicU64::new(1)), Arc::new(AtomicBool::new(false)), Arc::new(Mutex::new(())), Arc::new(AtomicU64::new(0)));
     // The growth runs on the resize thread as the bank's does.
     let resize_thread = StorageThread::start("bank-test-growth").unwrap();
@@ -320,7 +320,7 @@ fn pooled_records_do_not_pin_idle_slabs_against_pool_vacation() {
     let ledger = scope.ledger(seismic::StoreIdentity::HostRam, Arc::new(crate::memory::ledger::LoadShape { stores: Vec::new() }));
     ledger.read(ledger.sampled(Instant::now()), crate::memory::supply::Reading::device(1 << 40, 1 << 40, crate::domain::fixtures::NO_LAG));
     let changes = scope.changes().clone();
-    let entries = ledger.pool_block(crate::memory::ledger::PoolClass::Records, std::num::NonZeroU64::new(block_bytes).unwrap());
+    let entries = ledger.pool_block(crate::memory::ledger::PoolClass::PRIMARY_RECORDS, std::num::NonZeroU64::new(block_bytes).unwrap());
     let charges = seismic::Charges::tally(&device);
     let pool = seismic::Pool::open(&entries.charges(&device, seismic::Contract::Shared), seismic::Contract::Shared, granule, block_bytes).unwrap();
     let store = seismic::SlabTensor::in_pool(&charges, &pool, 1, 8, &regions).unwrap();
@@ -330,7 +330,7 @@ fn pooled_records_do_not_pin_idle_slabs_against_pool_vacation() {
         vec![(store, 0, vec![64])],
     ));
     let claim = ledger
-        .change(|keeping| ledger.backing(&keeping.claims(), crate::memory::ledger::PoolClass::Records, 8 * granule))
+        .change(|keeping| ledger.backing(&keeping.claims(), crate::memory::ledger::PoolClass::PRIMARY_RECORDS, 8 * granule))
         .expect("8 slabs fit");
     // Claim 8 slabs across 2 blocks of 4 granules each.
     changes.change(|_| assert_eq!(stores.claim_to(0, 8).unwrap().len(), 8));
@@ -372,13 +372,13 @@ fn stores_charged_uses_whole_blocks_and_owed_drains_settled_blocks() {
     let ledger = scope.ledger(seismic::StoreIdentity::HostRam, std::sync::Arc::new(crate::memory::ledger::LoadShape { stores: Vec::new() }));
     ledger.read(ledger.sampled(Instant::now()), crate::memory::supply::Reading::device(1 << 40, 1 << 40, crate::domain::fixtures::NO_LAG));
     let changes = scope.changes().clone();
-    let entries = ledger.pool_block(crate::memory::ledger::PoolClass::Records, std::num::NonZeroU64::new(block_bytes).unwrap());
+    let entries = ledger.pool_block(crate::memory::ledger::PoolClass::PRIMARY_RECORDS, std::num::NonZeroU64::new(block_bytes).unwrap());
     let charges = seismic::Charges::tally(&device);
     let pool = seismic::Pool::open(&entries.charges(&device, seismic::Contract::Shared), seismic::Contract::Shared, granule, block_bytes).unwrap();
     let store = seismic::SlabTensor::in_pool(&charges, &pool, 1, 8, &regions).unwrap();
     let stores = Arc::new(Stores::new(vec![(pool.clone(), block)], vec![0], vec![(store, 0, vec![64])]));
     let claim = ledger
-        .change(|keeping| ledger.backing(&keeping.claims(), crate::memory::ledger::PoolClass::Records, 8 * granule))
+        .change(|keeping| ledger.backing(&keeping.claims(), crate::memory::ledger::PoolClass::PRIMARY_RECORDS, 8 * granule))
         .expect("8 slabs fit");
 
     // 1..=4 granules charge 1 whole block; 5..=8 granules charge 2 whole blocks.
@@ -435,13 +435,13 @@ fn fragmented_multiblock_reclaim_vacates_one_block_without_collateral_wipeout() 
     let ledger = scope.ledger(seismic::StoreIdentity::HostRam, Arc::new(crate::memory::ledger::LoadShape { stores: Vec::new() }));
     ledger.read(ledger.sampled(Instant::now()), crate::memory::supply::Reading::device(1 << 40, 1 << 40, crate::domain::fixtures::NO_LAG));
     let changes = scope.changes().clone();
-    let entries = ledger.pool_block(crate::memory::ledger::PoolClass::Records, std::num::NonZeroU64::new(block_bytes).unwrap());
+    let entries = ledger.pool_block(crate::memory::ledger::PoolClass::PRIMARY_RECORDS, std::num::NonZeroU64::new(block_bytes).unwrap());
     let charges = seismic::Charges::tally(&device);
     let pool = seismic::Pool::open(&entries.charges(&device, seismic::Contract::Shared), seismic::Contract::Shared, granule, block_bytes).unwrap();
     let store = seismic::SlabTensor::in_pool(&charges, &pool, 1, TOTAL_SLOTS, &regions).unwrap();
     let stores = Arc::new(Stores::new(vec![(pool.clone(), block)], vec![0], vec![(store, 0, vec![64])]));
     let claim = ledger
-        .change(|keeping| ledger.backing(&keeping.claims(), crate::memory::ledger::PoolClass::Records, TOTAL_SLOTS * granule))
+        .change(|keeping| ledger.backing(&keeping.claims(), crate::memory::ledger::PoolClass::PRIMARY_RECORDS, TOTAL_SLOTS * granule))
         .expect("200 slabs fit");
 
     // Claim 200 slabs across 20 full blocks and resolve on-demand `Records`
@@ -510,7 +510,7 @@ fn stores_alias_tail_stage_shares_one_backing_and_excludes_present() {
     let ledger = scope.ledger(seismic::StoreIdentity::HostRam, Arc::new(crate::memory::ledger::LoadShape { stores: Vec::new() }));
     ledger.read(ledger.sampled(Instant::now()), crate::memory::supply::Reading::device(1 << 40, 1 << 40, crate::domain::fixtures::NO_LAG));
     let changes = scope.changes().clone();
-    let entries = ledger.pool_block(crate::memory::ledger::PoolClass::Records, std::num::NonZeroU64::new(block_bytes).unwrap());
+    let entries = ledger.pool_block(crate::memory::ledger::PoolClass::PRIMARY_RECORDS, std::num::NonZeroU64::new(block_bytes).unwrap());
     let charges = seismic::Charges::tally(&device);
     let pool = seismic::Pool::open(&entries.charges(&device, seismic::Contract::Shared), seismic::Contract::Shared, granule, block_bytes).unwrap();
     let store0 = seismic::SlabTensor::in_pool(&charges, &pool, 1, total_slots, &regions).unwrap();
@@ -521,7 +521,7 @@ fn stores_alias_tail_stage_shares_one_backing_and_excludes_present() {
         vec![(store0, 0, vec![64]), (store1, 0, vec![64])],
     ));
     let claim = ledger
-        .change(|keeping| ledger.backing(&keeping.claims(), crate::memory::ledger::PoolClass::Records, 2 * stage_base * granule))
+        .change(|keeping| ledger.backing(&keeping.claims(), crate::memory::ledger::PoolClass::PRIMARY_RECORDS, 2 * stage_base * granule))
         .expect("32 slabs fit");
     // SAFETY: test immediately initializes or inspects aliased tail slots.
     let backing = unsafe { seismic::Tensor::uninitialized(&charges, seismic::Element::u32(), &[(stage_slots * granule) / 4]) }.unwrap();
@@ -546,4 +546,158 @@ fn stores_alias_tail_stage_shares_one_backing_and_excludes_present() {
     assert_eq!(stores.charged(), 3 * block_bytes, "12 slabs = 3 blocks, zero pool charge for aliased tail slots");
 
     changes.change(|_| drop((claim, stores, backing)));
+}
+
+/// Issue #529 regression: when multi-group growth claims a new slot for group 0
+/// (allocating a new block in the shared pool) and group 1 hits a capacity
+/// refusal, `grow_by_slots` rolls back group 0 cleanly without panicking,
+/// restores `present()` / `charged()`, and returns the freshly emptied block.
+#[test]
+fn grow_by_slots_rollback_on_multi_group_refusal_unclaims_and_returns_empty_block() {
+    let device = crate::test_support::open_backend(&seismic::Devices::discover(&[]).unwrap(), seismic::BackendName::Cpu).unwrap();
+    let regions = [seismic::SlabRegion { element: seismic::Element::bool(), row_shape: vec![64] }];
+    let layout = seismic::SlabLayout::for_regions(1, 8, &regions).unwrap();
+    let granule = layout.slab_bytes.next_multiple_of(layout.slab_alignment);
+    let block_bytes = granule;
+    let block_size = seismic::BlockSize { bytes: block_bytes, held: block_bytes, absent: granule };
+
+    let scope = crate::memory::ledger::Ledgers::strict();
+    let _owner = scope.changes().own();
+    let changes = scope.changes().clone();
+    let tally = Arc::new(seismic::memory::Tally::unbounded(seismic::StoreIdentity::HostRam));
+    let pool_charges = seismic::PoolCharges::one(&device.charges_in(
+        seismic::Contract::Shared,
+        tally.clone(),
+    ));
+    let charges = seismic::Charges::tally(&device);
+    let pool = seismic::Pool::open(&pool_charges, seismic::Contract::Shared, granule, block_bytes).unwrap();
+    let opened_held = tally.held();
+    let store0 = seismic::SlabTensor::in_pool(&charges, &pool, 1, 8, &regions).unwrap();
+    let store1 = seismic::SlabTensor::in_pool(&charges, &pool, 1, 8, &regions).unwrap();
+    let stores = Arc::new(Stores::new(
+        vec![(pool.clone(), block_size)],
+        vec![0, 0],
+        vec![(store0, 0, vec![64]), (store1, 0, vec![64])],
+    ));
+
+    // Claim slot 1 across both groups (2 blocks) and measure the exact
+    // host-page-rounded block charge.
+    changes.change(|_| {
+        assert_eq!(stores.claim_to(0, 1).unwrap(), vec![0]);
+        assert_eq!(stores.claim_to(1, 1).unwrap(), vec![0]);
+    });
+    let before_held = tally.held();
+    let actual_block = (before_held - opened_held) / 2;
+    assert!(actual_block >= block_bytes);
+
+    // Allow room for exactly 1 more block (3 blocks total): slot 2 succeeds on
+    // group 0 by allocating block #3, then hits capacity refusal on group 1
+    // when requesting block #4.
+    tally.bound(opened_held + 3 * actual_block);
+
+    let records: RecordsAt = Arc::new(|_, at| at);
+    let (slots, stop, rises) = (AtomicU64::new(1), AtomicBool::new(false), Mutex::new(()));
+    let grown = grow_by_slots(
+        &stores,
+        (1, 4),
+        &records,
+        Joining::Bank,
+        &changes,
+        |_| panic!("aborted slot 2 must never join"),
+        (&slots, &rises),
+        &stop,
+        || Some(()),
+    );
+    assert_eq!(grown.at, 1);
+    assert!(grown.joined.is_none());
+    assert!(matches!(grown.cut, Cut::Refused(_)), "expected refusal on group 1");
+    assert_eq!(stores.present(0), 1, "group 0 record rolled back cleanly");
+    assert_eq!(stores.present(1), 1, "group 1 unchanged");
+    assert_eq!(stores.charged(), 2 * block_bytes);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while pool.releasing() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        tally.held(),
+        before_held,
+        "freshly allocated empty block returned cleanly on rollback"
+    );
+    changes.change(|_| drop(stores));
+}
+
+/// Regression for Issue #612: on boundary-parked backends (Vulkan,
+/// `fence_host_repoints == true`), host-mapped slab address tables
+/// (`Contract::Upload` / `Contract::Shared`) are repointed synchronously on the
+/// CPU without incrementing `device_repoints`, yet already-submitted GPU
+/// batches (`< next_unbegun`) cannot see those host writes until the next
+/// `DirectBatch::open` `HOST_WRITE -> COMPUTE_SHADER` barrier. `grow_by_slots_gated`
+/// must therefore fence newly claimed `SlabFill::Unwritten` records at
+/// `ready_at = next_unbegun()`.
+#[test]
+fn grow_by_slots_fences_host_repoints_on_boundary_parked_backends() {
+    use super::resize::grow_by_slots_gated;
+    let device = crate::test_support::open_backend(&seismic::Devices::discover(&[]).unwrap(), seismic::BackendName::Cpu).unwrap();
+    let regions = [seismic::SlabRegion { element: seismic::Element::bool(), row_shape: vec![64] }];
+    let layout = seismic::SlabLayout::for_regions(1, 8, &regions).unwrap();
+    let granule = layout.slab_bytes.next_multiple_of(layout.slab_alignment);
+    let scope = crate::memory::ledger::Ledgers::strict();
+    let _owner = scope.changes().own();
+    let ledger = scope.ledger(seismic::StoreIdentity::HostRam, std::sync::Arc::new(crate::memory::ledger::LoadShape { stores: Vec::new() }));
+    ledger.read(ledger.sampled(Instant::now()), crate::memory::supply::Reading::device(1 << 40, 1 << 40, crate::domain::fixtures::NO_LAG));
+    let changes = scope.changes().clone();
+    let entries = ledger.pool_block(crate::memory::ledger::PoolClass::PRIMARY_RECORDS, std::num::NonZeroU64::new(granule).expect("granule"));
+    let charges = seismic::Charges::tally(&device);
+    let pool = seismic::Pool::open(&entries.charges(&device, seismic::Contract::Shared), seismic::Contract::Shared, granule, granule).unwrap();
+    let store = seismic::SlabTensor::in_pool(&charges, &pool, 1, 8, &regions).unwrap();
+    let stores = Arc::new(Stores::new(
+        vec![(pool, seismic::BlockSize { bytes: granule, held: granule, absent: granule })],
+        vec![0],
+        vec![(store, 0, vec![64])],
+    ));
+    changes.change(|_| assert_eq!(stores.claim_to(0, 1).unwrap(), [0]));
+    let _claim = ledger.change(|keeping| ledger.backing(&keeping.claims(), crate::memory::ledger::PoolClass::PRIMARY_RECORDS, 4 * granule)).expect("slots fit");
+    let records: RecordsAt = Arc::new(|_, at| at);
+    let (slots, stop, rises) = (AtomicU64::new(1), AtomicBool::new(false), Mutex::new(()));
+    let posted_ready = Mutex::new(Vec::new());
+    let grown = grow_by_slots_gated(
+        &stores,
+        (1, 3),
+        &records,
+        Joining::Landed { tier_views: false },
+        &changes,
+        |join| {
+            let Join::Landed { ready_at, .. } = join else {
+                panic!("expected Join::Landed");
+            };
+            posted_ready.lock().unwrap().push(ready_at);
+        },
+        (&slots, &rises, None),
+        &stop,
+        || Some(()),
+        None,
+        true,
+        || 42,
+    );
+    assert_eq!(grown.at, 3);
+    assert_eq!(stores.device_repoints(0), 0, "host-mapped CPU slab table uses host repoints");
+    assert_eq!(
+        *posted_ready.lock().unwrap(),
+        vec![42, 42],
+        "host-repoint fencing must hold newly grown slabs at next_unbegun even when device_repoints == 0"
+    );
+    changes.change(|_| drop(stores));
+}
+
+/// Regression for Issues #606 and #612: both Metal (per-CB `MTLResidencySet`
+/// snapshot + non-coherent plain loads) and Vulkan (boundary-parked
+/// submission barriers) must fence host-written `Slots::point_many` repoints
+/// of newly grown `SlabFill::Unwritten` records at `next_unbegun()`.
+#[test]
+fn fence_host_repoints_covers_metal_and_vulkan() {
+    use super::resize::fence_host_repoints;
+    assert!(fence_host_repoints(seismic::BackendName::Metal));
+    assert!(fence_host_repoints(seismic::BackendName::Vulkan));
+    assert!(!fence_host_repoints(seismic::BackendName::Cuda));
+    assert!(!fence_host_repoints(seismic::BackendName::Cpu));
 }

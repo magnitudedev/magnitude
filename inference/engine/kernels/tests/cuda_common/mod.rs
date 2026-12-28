@@ -324,6 +324,36 @@ impl Mapping {
             .with_param("STAGING", self.staging)
             .with_launch_param(1, "RESIDENCY", self.residency)
     }
+    /// [`Mapping::single_params`] resolving the `RESIDENCY` (GEMV) and `ROTATE`
+    /// (large GEMM) launch ordinals from `entry` on `device`, so entries with
+    /// extra staging launches (such as `attention_output_rht_stage`) never drift
+    /// out of sync with hardcoded launch indices.
+    pub fn single_params_for<E: seismic::Entry>(
+        self,
+        device: &Device,
+        entry: &seismic::BoundEntry<E>,
+        spec: seismic::NativeSpecialization,
+    ) -> seismic::NativeSpecialization {
+        let offered = entry
+            .offered(device)
+            .unwrap()
+            .expect("the entry has a native implementation at its elements");
+        let ordinal = |param: &str| {
+            offered
+                .launches
+                .iter()
+                .position(|launch| launch.params.iter().any(|p| p.name == param))
+                .unwrap_or_else(|| panic!("{} has no launch declaring parameter `{param}`", E::NAME))
+        };
+        spec.with_param("INT8", self.int8)
+            .with_param("K64", self.k64)
+            .with_param("OPERAND", 0)
+            .with_param("KSPLIT", self.ksplit)
+            .with_param("SPLIT", self.split)
+            .with_param("STAGING", self.staging)
+            .with_launch_param(ordinal("RESIDENCY"), "RESIDENCY", self.residency)
+            .with_launch_param(ordinal("ROTATE"), "ROTATE", self.rotate)
+    }
     /// [`Mapping::single_params`] of the dense pair (`dense_up`,
     /// `dense_output`), whose GEMV launches share one entry-wide KSPLIT.
     pub fn dense_pair_params(

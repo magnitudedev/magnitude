@@ -1,0 +1,29 @@
+// stream_mix_up_collapse (contract and portable body in streams.seismic).
+#include <seismic/element.glsl>
+
+#define MIX_UP_COLLAPSE_NORM ELEMENT_OF(SEISMIC_NORM)
+
+void stream_mix_up_collapse() {
+    const uint64_t row = uint64_t(gl_WorkGroupID.x);
+    const uint h = uint(SEISMIC_DIM_H);
+    const uint s = uint(SEISMIC_DIM_S);
+    const float f_s = float(s);
+    const uint64_t gate_row = SEISMIC_PTR(SEISMIC_BUFFER_GATE_SUM) + row * SEISMIC_GATE_SUM_STRIDE_0 * 4ul;
+    const uint64_t hid_row = SEISMIC_PTR(SEISMIC_BUFFER_HIDDEN) + row * SEISMIC_HIDDEN_STRIDE_0 * 4ul;
+    const uint64_t inv_row = SEISMIC_PTR(SEISMIC_BUFFER_INVERSE) + row * SEISMIC_INVERSE_STRIDE_0 * 4ul;
+    const uint64_t norm_base = SEISMIC_PTR(SEISMIC_BUFFER_NORM);
+    const Out dst = out_offset(SEISMIC_RESULT_0_OUT, row * SEISMIC_RESULT_0_STRIDE_0);
+    for (uint col = gl_LocalInvocationIndex; col < h; col += gl_WorkGroupSize.x) {
+        float total = 0.0;
+        for (uint stream = 0u; stream < s; ++stream) {
+            const float gs = element_f32_at(gate_row + (uint64_t(stream) * uint64_t(h) + uint64_t(col)) * SEISMIC_GATE_SUM_STRIDE_1 * 4ul);
+            const float g = seismic_div_rn(1.0, 1.0 + exp(-gs));
+            const float x = element_f32_at(hid_row + (uint64_t(stream) * SEISMIC_HIDDEN_STRIDE_1 + uint64_t(col) * SEISMIC_HIDDEN_STRIDE_2) * 4ul);
+            const float inv = element_f32_at(inv_row + uint64_t(stream) * SEISMIC_INVERSE_STRIDE_1 * 4ul);
+            const uint64_t norm_ptr = norm_base + uint64_t(stream) * SEISMIC_NORM_STRIDE_0 * ELEMENT_BYTES(MIX_UP_COLLAPSE_NORM);
+            const float w = element_at(MIX_UP_COLLAPSE_NORM, norm_ptr, uint64_t(col) * SEISMIC_NORM_STRIDE_1);
+            total = total + seismic_div_rn(g * (x * inv * w), f_s);
+        }
+        out_put(dst, uint64_t(col) * SEISMIC_RESULT_0_STRIDE_1, total);
+    }
+}

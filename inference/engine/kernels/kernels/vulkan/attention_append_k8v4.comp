@@ -29,7 +29,7 @@ void attention_append_k8v4() {
     const int destination = ATTENTION_FRESH && row < SEISMIC_DIM_M
         ? element_i32_at(SEISMIC_PTR(SEISMIC_BUFFER_DESTINATIONS) + row * 4ul)
         : -1;
-    history_append_fresh(attention_affine_history(SEISMIC_PTR(SEISMIC_BUFFER_HISTORY_KEY_CODES),
+    HISTORY_APPEND_FRESH_INLINE(attention_affine_history(SEISMIC_PTR(SEISMIC_BUFFER_HISTORY_KEY_CODES),
             SEISMIC_OUT_HISTORY_KEY_COEFFICIENTS, SEISMIC_PTR(SEISMIC_BUFFER_HISTORY_VALUE_CODES),
             SEISMIC_OUT_HISTORY_VALUE_COEFFICIENTS), row, 0ul, uint(head), destination);
 }

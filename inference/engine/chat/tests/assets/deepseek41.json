@@ -880,7 +880,7 @@
    ],
    "tools": [],
    "template_arguments": {},
-   "text": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\nYou are a concise assistant.<｜User｜>Name a colour.<｜Assistant｜></think>Blue.<｜end▁of▁sentence｜><｜User｜>Another one, with some 日本語.<｜Assistant｜><think>",
+   "text": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\nYou are a concise assistant.<｜User｜>Name a colour.<｜Assistant｜><think>Any colour will do.</think>Blue.<｜end▁of▁sentence｜><｜User｜>Another one, with some 日本語.<｜Assistant｜><think>",
    "ids": [
     0,
     128799,
@@ -921,6 +921,12 @@
     16206,
     16,
     128804,
+    128821,
+    15951,
+    16206,
+    759,
+    696,
+    16,
     128822,
     29689,
     16,
@@ -997,7 +1003,7 @@
    ]
   },
   {
-   "name": "keep_thinking",
+   "name": "drop_thinking",
    "messages": [
     {
      "role": "system",
@@ -1019,9 +1025,9 @@
    ],
    "tools": [],
    "template_arguments": {
-    "drop_thinking": false
+    "drop_thinking": true
    },
-   "text": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\nYou are a concise assistant.<｜User｜>Name a colour.<｜Assistant｜><think>Any colour will do.</think>Blue.<｜end▁of▁sentence｜><｜User｜>Another one, with some 日本語.<｜Assistant｜><think>",
+   "text": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\nYou are a concise assistant.<｜User｜>Name a colour.<｜Assistant｜></think>Blue.<｜end▁of▁sentence｜><｜User｜>Another one, with some 日本語.<｜Assistant｜><think>",
    "ids": [
     0,
     128799,
@@ -1062,12 +1068,6 @@
     16206,
     16,
     128804,
-    128821,
-    15951,
-    16206,
-    759,
-    696,
-    16,
     128822,
     29689,
     16,
@@ -1312,7 +1312,7 @@
    ],
    "tools": [],
    "template_arguments": {},
-   "text": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>Hello<｜Assistant｜></think>Hi! How can I help?<｜end▁of▁sentence｜><｜System｜>From now on, answer in French.<｜Assistant｜><think>",
+   "text": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>Hello<｜Assistant｜><think></think>Hi! How can I help?<｜end▁of▁sentence｜><｜System｜>From now on, answer in French.<｜Assistant｜><think>",
    "ids": [
     0,
     128799,
@@ -1344,6 +1344,7 @@
     128803,
     19923,
     128804,
+    128821,
     128822,
     23166,
     3,
@@ -3206,7 +3207,7 @@
    ],
    "tools": [],
    "template_arguments": {},
-   "text": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>q1<｜Assistant｜></think>a1<｜end▁of▁sentence｜><｜User｜>q2<｜Assistant｜><think>r2</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"lookup\">\n\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>value</tool_result><｜Assistant｜><think>",
+   "text": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>q1<｜Assistant｜><think>r1</think>a1<｜end▁of▁sentence｜><｜User｜>q2<｜Assistant｜><think>r2</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"lookup\">\n\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>value</tool_result><｜Assistant｜><think>",
    "ids": [
     0,
     128799,
@@ -3239,6 +3240,9 @@
     83,
     19,
     128804,
+    128821,
+    84,
+    19,
     128822,
     67,
     19,
@@ -3330,7 +3334,7 @@
    ],
    "tools": [],
    "template_arguments": {},
-   "text": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>q1<｜Assistant｜></think>a1<｜end▁of▁sentence｜><｜User｜>q2<｜Assistant｜></think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"lookup\">\n\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>value</tool_result>\n\nq3<｜Assistant｜><think>",
+   "text": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>q1<｜Assistant｜><think>r1</think>a1<｜end▁of▁sentence｜><｜User｜>q2<｜Assistant｜><think>r2</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"lookup\">\n\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>value</tool_result>\n\nq3<｜Assistant｜><think>",
    "ids": [
     0,
     128799,
@@ -3363,6 +3367,9 @@
     83,
     19,
     128804,
+    128821,
+    84,
+    19,
     128822,
     67,
     19,
@@ -3371,6 +3378,9 @@
     83,
     20,
     128804,
+    128821,
+    84,
+    20,
     128822,
     271,
     30,

@@ -120,7 +120,7 @@ impl Toolchain for MetalToolchain {
         &self,
         source: &ProgramSource,
     ) -> Result<(Formed, Vec<DirectPipeline>), NativeCompilationError> {
-        crate::pooled(|| {
+        crate::try_pooled(|| {
             let functions = form_functions(self.device.handle(), source, &source.entries, self.language)?;
             let mut formed = Vec::new();
             let program = self.pipelines(&functions, &source.entries, None, &mut formed)?.ok_or_else(|| {
@@ -128,6 +128,11 @@ impl Toolchain for MetalToolchain {
             })?;
             Ok((Formed(formed), program))
         })
+        .map_err(|error| {
+            NativeCompilationError::ToolchainFailure(format!(
+                "Metal compilation threw an Objective-C exception: {error}"
+            ))
+        })?
     }
 
     /// The binary archive of every pipeline a compile formed, serialized:
@@ -135,7 +140,7 @@ impl Toolchain for MetalToolchain {
     /// (`FailOnBinaryArchiveMiss`), so no archive is stored that a load would
     /// have to compile.
     fn artifact(&self, formed: Formed) -> Result<Vec<u8>, NativeCompilationError> {
-        crate::pooled(|| {
+        crate::try_pooled(|| {
             let device = self.device.handle().raw();
             let archive = device
                 .newBinaryArchiveWithDescriptor_error(&MTLBinaryArchiveDescriptor::new())
@@ -163,13 +168,18 @@ impl Toolchain for MetalToolchain {
                 NativeCompilationError::ToolchainFailure(format!("reading the serialized archive: {error}"))
             })
         })
+        .map_err(|error| {
+            NativeCompilationError::ToolchainFailure(format!(
+                "Metal binary archive creation threw an Objective-C exception: {error}"
+            ))
+        })?
     }
 
     /// `entries`' pipelines from `artifact`, opened as their library and as
     /// the archive of their device code; declined where it does not serve
     /// them without compiling.
     fn load(&self, artifact: &MetalArchive, entries: &[ProgramEntry]) -> Result<Vec<DirectPipeline>, Declined> {
-        crate::pooled(|| {
+        crate::try_pooled(|| {
             let device = self.device.handle().raw();
             let url = artifact.0.url();
             let descriptor = MTLBinaryArchiveDescriptor::new();
@@ -191,6 +201,11 @@ impl Toolchain for MetalToolchain {
             self.pipelines(&functions, entries, Some(&archive), &mut Vec::new())?
                 .ok_or_else(|| Declined("the archive does not serve a pipeline without compiling".into()))
         })
+        .map_err(|error| {
+            Declined(format!(
+                "Metal binary archive load threw an Objective-C exception: {error}"
+            ))
+        })?
     }
 
     /// Metal's compiler reports nothing of a pipeline.
@@ -369,8 +384,9 @@ pub fn form_functions(
     language: LanguageVersion,
 ) -> Result<Vec<Retained<ProtocolObject<dyn MTLFunction>>>, NativeCompilationError> {
     let text = library_text(source);
-    crate::pooled(|| {
-        let options = crate::profile::compile_options(language);
+    crate::try_pooled(|| {
+        let options = crate::profile::compile_options(language)
+            .map_err(NativeCompilationError::ToolchainFailure)?;
         let library = device
             .raw()
             .newLibraryWithSource_options_error(&NSString::from_str(&text), Some(&options))
@@ -389,6 +405,11 @@ pub fn form_functions(
             })
             .collect()
     })
+    .map_err(|error| {
+        NativeCompilationError::ToolchainFailure(format!(
+            "Metal library compilation threw an Objective-C exception: {error}"
+        ))
+    })?
 }
 
 #[cfg(test)]

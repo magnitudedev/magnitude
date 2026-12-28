@@ -75,6 +75,8 @@ export interface ApplicationUpdate {
   readonly installVersion: (version: string) => Effect.Effect<void, ApplicationUpdateFailed>
   readonly refresh: Effect.Effect<void, ApplicationUpdateFailed>
   readonly requireReady: Effect.Effect<void, ApplicationUpdateFailed>
+  /** Admits installation of the prepared update, superseding a failed channel update if a newer release is available. */
+  readonly prepareInstall: Effect.Effect<"Restart" | "Superseding", ApplicationUpdateFailed>
   readonly close: Effect.Effect<void>
 }
 export const ApplicationUpdate = Context.GenericTag<ApplicationUpdate>("@magnitudedev/daemon-management/ApplicationUpdate")
@@ -389,6 +391,56 @@ export const makeApplicationUpdate = (
       if (Option.isSome(pinned)) return new ApplicationUpdateFailed({ message: pinnedUpdateRefusal(pinned.value) })
       return new ApplicationUpdateFailed({ message: "Download the application update before restarting." })
     })),
+    prepareInstall: Effect.gen(function* () {
+      const initial = yield* syncPreference
+      if (initial.transfer._tag === "Ready") return "Restart" as const
+      if (initial.transfer._tag !== "InstallationFailed") {
+        const pinned = pinnedVersionOf(initial)
+        if (Option.isSome(pinned)) return yield* new ApplicationUpdateFailed({ message: pinnedUpdateRefusal(pinned.value) })
+        return yield* new ApplicationUpdateFailed({ message: "Download the application update before restarting." })
+      }
+      if (initial.transfer.explicit || isPinned(initial)) return "Restart" as const
+      const failedVersion = initial.transfer.version
+      // Before retrying a failed channel installer, check if a newer release has been published
+      // so users aren't trapped retrying a stale broken installer when a fix is already live.
+      const candidate = yield* source.check("manual", { pinned: false }).pipe(
+        Effect.timeout("5 seconds"),
+        Effect.orElseSucceed(() => Option.none<Candidate>()),
+      )
+      return yield* gate.withPermits(1)(Effect.gen(function* () {
+        const current = yield* syncPreference
+        if (current.transfer._tag === "Closed") return yield* closed
+        if (current.transfer._tag === "Ready") return "Restart" as const
+        if (current.transfer._tag !== "InstallationFailed") {
+          if (current.transfer._tag === "Downloading" || current.transfer._tag === "Staging") return "Superseding" as const
+          if (current.transfer._tag === "Available") {
+            const pinned = pinnedVersionOf(current)
+            if (Option.isSome(pinned)) return yield* new ApplicationUpdateFailed({ message: pinnedUpdateRefusal(pinned.value) })
+            yield* releaseHold
+            yield* startDownload(current.transfer.candidate, false)
+            return "Superseding" as const
+          }
+          return yield* new ApplicationUpdateFailed({ message: "Download the application update before restarting." })
+        }
+        if (
+          !current.transfer.explicit
+          && !isPinned(current)
+          && current.transfer.version === failedVersion
+          && Option.isSome(candidate)
+          && isNewerVersion(candidate.value.version, failedVersion)
+          && Option.isNone(yield* heldUpdateFailure(store, candidate.value.version))
+        ) {
+          yield* liftHoldWait
+          yield* SubscriptionRef.set(state, {
+            ...current,
+            check: { _tag: "Succeeded", at: yield* Clock.currentTimeMillis },
+          })
+          yield* startDownload(candidate.value, false)
+          return "Superseding" as const
+        }
+        return "Restart" as const
+      }))
+    }),
     download: gate.withPermits(1)(Effect.gen(function* () {
       const current = yield* syncPreference
       const pinned = pinnedVersionOf(current)
@@ -439,6 +491,7 @@ export const unavailableApplicationUpdate = (kind: ApplicationUpdateUnavailableK
     installVersion: () => new ApplicationUpdateFailed({ message }),
     refresh: Effect.void,
     requireReady: new ApplicationUpdateFailed({ message }),
+    prepareInstall: new ApplicationUpdateFailed({ message }),
     close: Effect.void,
   }
 }

@@ -1,3 +1,4 @@
+#pragma once
 // Seismic native library (Metal): dense element types. `#include <seismic/element.h>`.
 //
 // Every type converts one stored element to F32 (`load`), rounds F32 to the

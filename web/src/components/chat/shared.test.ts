@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest"
-import { duration, sentAt, thinkingLabel } from "./shared"
+import { contextLabel, duration, sentAt, thinkingLabel } from "./shared"
+
+it("uses the same context units for usage and model limits", () => {
+  expect([0, 537, 8120, 32768, 65536].map(contextLabel)).toEqual(["0", "537", "8K", "32K", "64K"])
+})
 
 describe("how long something ran", () => {
   it("counts seconds, then minutes, then hours", () => {
@@ -14,7 +18,7 @@ const now = new Date(2026, 10, 18, 15, 18).getTime()
 
 describe("when a message was sent", () => {
   it("says how long ago within a day, then the date and time", () => {
-    expect(sentAt(now - 20_000, now)).toBe("just now")
+    expect(sentAt(now - 20_000, now)).toBe("Just now")
     expect(sentAt(now - 60_000, now)).toBe("1m ago")
     expect(sentAt(now - 59 * 60_000, now)).toBe("59m ago")
     expect(sentAt(now - 2 * 3_600_000, now)).toBe("2hr ago")

@@ -1,4 +1,4 @@
-import { HostAction, ModelTrayPresentation } from "@magnitudedev/client-common/application/contracts"
+import { HostAction, HostNotification, ModelTrayPresentation } from "@magnitudedev/client-common/application/contracts"
 import { contextBridge, ipcRenderer } from "electron"
 import { RpcClient } from "@effect/rpc"
 import { Cause, Context, Effect, Exit, Fiber, Layer, ManagedRuntime, Option, Schema, Stream } from "effect"
@@ -38,8 +38,12 @@ const api: DesktopApi = {
   presentModel: value => command(client => client.PresentModel(Schema.decodeUnknownSync(ModelTrayPresentation)(value))),
   getAppearance: () => runtime.runPromise(Effect.flatMap(HostClient, client => client.GetAppearance({}))),
   setAppearance: preference => command(client => client.SetAppearance({ preference })),
+  getUiZoom: () => query(client => client.GetUiZoom({})),
+  setUiZoom: zoom => query(client => client.SetUiZoom({ zoom })),
+  watchUiZoom: (value, error) => observe(client => client.WatchUiZoom({}), value, error),
   retry: () => command(client => client.Retry({})),
   resolveQuitFailure: decision => command(client => client.ResolveQuitFailure({ decision })),
   chooseOpenPath: request => query(client => client.ChooseOpenPath(Schema.decodeUnknownSync(OpenPathRequest)(request))).then(Schema.encodeSync(OpenPathResult)),
+  showNotification: request => command(client => client.ShowNotification(Schema.decodeUnknownSync(HostNotification)(request))),
 }
 contextBridge.exposeInMainWorld("__magnitudeDesktop", api)

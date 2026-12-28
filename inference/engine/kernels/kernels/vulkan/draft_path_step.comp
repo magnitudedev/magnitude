@@ -114,7 +114,9 @@ void draft_path_step() {
                 partial = seismic_fma_rn(joint_tail,
                     element_at(ACTIVATION_A, succ_row, tail_r * SEISMIC_SUCCESSOR_STRIDE_1), partial);
             }
-            const float score = reduce_group_sum(partial, 0u)
+            float dot_sum;
+            REDUCE_GROUP_SUM_INLINE(partial, 0u, dot_sum);
+            const float score = dot_sum
                 + element_f32_at(unary + (row * SEISMIC_UNARY_STRIDE_0 + candidate * SEISMIC_UNARY_STRIDE_1) * 4ul);
             if (score > best) {
                 best = score;
@@ -152,7 +154,9 @@ void draft_path_step() {
                     element_at(ACTIVATION_A, succ_row, r * SEISMIC_SUCCESSOR_STRIDE_1),
                     partial);
             }
-            const float score = reduce_group_sum(partial, 0u)
+            float dot_sum;
+            REDUCE_GROUP_SUM_INLINE(partial, 0u, dot_sum);
+            const float score = dot_sum
                 + element_f32_at(unary + (row * SEISMIC_UNARY_STRIDE_0 + candidate * SEISMIC_UNARY_STRIDE_1) * 4ul);
             if (score > best) {
                 best = score;

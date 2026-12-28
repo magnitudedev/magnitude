@@ -433,6 +433,10 @@ export const ChatCompletionRequest = S.Struct({
   enable_thinking: S.optionalWith(S.Boolean, { exact: true, as: "Option" }),
   frequency_penalty: S.optionalWith(S.Number, { exact: true, as: "Option" }),
   ignore_eos: S.optionalWith(S.Boolean, { exact: true, as: "Option" }),
+  logit_bias: S.optionalWith(S.extend(S.Struct({}), S.Record({ key: S.String, value: S.Number })), {
+    exact: true,
+    as: "Option",
+  }),
   max_completion_tokens: S.optionalWith(S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)), {
     exact: true,
     as: "Option",
@@ -879,7 +883,7 @@ export type ContextRungPreviewEncoded = S.Schema.Encoded<typeof ContextRungPrevi
 
 export const CountTokensRequest = S.Struct({
   messages: S.Array(S.suspend((): S.Schema<Message, MessageEncoded> => Message)),
-  model: S.String,
+  model: S.optionalWith(S.String, { exact: true, as: "Option" }),
   output_config: S.optionalWith(
     S.Union(
       S.Null,
@@ -913,6 +917,23 @@ export const CountTokensResponse = S.extend(
 export type CountTokensResponse = S.Schema.Type<typeof CountTokensResponse>
 export type CountTokensResponseEncoded = S.Schema.Encoded<typeof CountTokensResponse>
 
+export const CustomTool = S.Struct({
+  cache_control: S.optionalWith(JsonValue, { exact: true, as: "Option" }),
+  description: S.optionalWith(S.Union(S.String, S.Null), { exact: true, as: "Option" }),
+  input_schema: S.extend(S.Struct({}), S.Record({ key: S.String, value: JsonValue })),
+  name: S.String,
+  type: S.optionalWith(
+    S.suspend((): S.Schema<CustomToolType, CustomToolTypeEncoded> => CustomToolType),
+    { exact: true, as: "Option" },
+  ),
+})
+export type CustomTool = S.Schema.Type<typeof CustomTool>
+export type CustomToolEncoded = S.Schema.Encoded<typeof CustomTool>
+
+export const CustomToolType = S.Literal("custom")
+export type CustomToolType = S.Schema.Type<typeof CustomToolType>
+export type CustomToolTypeEncoded = S.Schema.Encoded<typeof CustomToolType>
+
 export const DefaultGenerationSettings = S.Struct({
   n_ctx: S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)),
 })
@@ -940,6 +961,12 @@ export const DownloadFailure = S.Union(
   S.extend(
     S.TaggedStruct("HuggingFaceAccessRequired", {
       access: S.suspend((): S.Schema<HuggingFaceAccess, HuggingFaceAccessEncoded> => HuggingFaceAccess),
+    }),
+    S.Record({ key: S.String, value: JsonValue }),
+  ),
+  S.extend(
+    S.TaggedStruct("SourceAccessRefused", {
+      message: S.String,
     }),
     S.Record({ key: S.String, value: JsonValue }),
   ),
@@ -1102,7 +1129,7 @@ export const DrafterVerdict = S.Union(
 export type DrafterVerdict = S.Schema.Type<typeof DrafterVerdict>
 export type DrafterVerdictEncoded = S.Schema.Encoded<typeof DrafterVerdict>
 
-export const DrafterWithheldReason = S.Union(S.Literal("DoesNotFit"), S.Literal("NotFasterOnThisMachine"))
+export const DrafterWithheldReason = S.Literal("DoesNotFit")
 export type DrafterWithheldReason = S.Schema.Type<typeof DrafterWithheldReason>
 export type DrafterWithheldReasonEncoded = S.Schema.Encoded<typeof DrafterWithheldReason>
 
@@ -1490,6 +1517,31 @@ export const HardwareMachineIdentity = S.Struct({
 export type HardwareMachineIdentity = S.Schema.Type<typeof HardwareMachineIdentity>
 export type HardwareMachineIdentityEncoded = S.Schema.Encoded<typeof HardwareMachineIdentity>
 
+export const HardwareMemoryLimits = S.Struct({
+  devices: S.optionalWith(
+    S.extend(
+      S.Struct({}),
+      S.Record({
+        key: S.String,
+        value: S.suspend(
+          (): S.Schema<HardwareStoreMemoryLimit, HardwareStoreMemoryLimitEncoded> => HardwareStoreMemoryLimit,
+        ),
+      }),
+    ),
+    { exact: true, as: "Option" },
+  ),
+  host: S.optionalWith(
+    S.suspend((): S.Schema<HardwareStoreMemoryLimit, HardwareStoreMemoryLimitEncoded> => HardwareStoreMemoryLimit),
+    { exact: true, as: "Option" },
+  ),
+  vram: S.optionalWith(
+    S.suspend((): S.Schema<HardwareStoreMemoryLimit, HardwareStoreMemoryLimitEncoded> => HardwareStoreMemoryLimit),
+    { exact: true, as: "Option" },
+  ),
+})
+export type HardwareMemoryLimits = S.Schema.Type<typeof HardwareMemoryLimits>
+export type HardwareMemoryLimitsEncoded = S.Schema.Encoded<typeof HardwareMemoryLimits>
+
 export const HardwarePhysicalDevice = S.Struct({
   executors: S.Array(S.suspend((): S.Schema<HardwareExecutor, HardwareExecutorEncoded> => HardwareExecutor)),
   id: S.suspend((): S.Schema<HardwarePhysicalDeviceId, HardwarePhysicalDeviceIdEncoded> => HardwarePhysicalDeviceId),
@@ -1592,11 +1644,24 @@ export type HardwareSnapshotEncoded = S.Schema.Encoded<typeof HardwareSnapshot>
 export const HardwareStore = S.Struct({
   allocation_capacity_bytes: S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)),
   capacity_basis: S.suspend((): S.Schema<HardwareReportedBy, HardwareReportedByEncoded> => HardwareReportedBy),
+  configured_limit: S.optionalWith(
+    S.suspend((): S.Schema<HardwareStoreMemoryLimit, HardwareStoreMemoryLimitEncoded> => HardwareStoreMemoryLimit),
+    { exact: true, as: "Option" },
+  ),
   id: S.suspend((): S.Schema<MemoryDomainId, MemoryDomainIdEncoded> => MemoryDomainId),
+  os_capacity_bytes: S.optionalWith(S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)), { exact: true, as: "Option" }),
+  os_limited: S.optionalWith(S.Boolean, { exact: true, as: "Option" }),
   total_capacity_bytes: S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)),
 })
 export type HardwareStore = S.Schema.Type<typeof HardwareStore>
 export type HardwareStoreEncoded = S.Schema.Encoded<typeof HardwareStore>
+
+export const HardwareStoreMemoryLimit = S.Struct({
+  maxBytes: S.optionalWith(S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)), { exact: true, as: "Option" }),
+  reserveBytes: S.optionalWith(S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)), { exact: true, as: "Option" }),
+})
+export type HardwareStoreMemoryLimit = S.Schema.Type<typeof HardwareStoreMemoryLimit>
+export type HardwareStoreMemoryLimitEncoded = S.Schema.Encoded<typeof HardwareStoreMemoryLimit>
 
 export const HardwareTransferPath = S.Struct({
   executor: S.suspend((): S.Schema<HardwareDeviceId, HardwareDeviceIdEncoded> => HardwareDeviceId),
@@ -1623,12 +1688,12 @@ export type HardwareVolumeRole = S.Schema.Type<typeof HardwareVolumeRole>
 export type HardwareVolumeRoleEncoded = S.Schema.Encoded<typeof HardwareVolumeRole>
 
 export const HealthResponse = S.Struct({
-  apiVersion: S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)),
-  instanceId: S.String,
-  nativeBuild: S.String,
+  apiVersion: S.optionalWith(S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)), { exact: true, as: "Option" }),
+  instanceId: S.optionalWith(S.String, { exact: true, as: "Option" }),
+  nativeBuild: S.optionalWith(S.String, { exact: true, as: "Option" }),
   ready: S.Boolean,
   status: S.String,
-  version: S.String,
+  version: S.optionalWith(S.String, { exact: true, as: "Option" }),
 })
 export type HealthResponse = S.Schema.Type<typeof HealthResponse>
 export type HealthResponseEncoded = S.Schema.Encoded<typeof HealthResponse>
@@ -1750,6 +1815,7 @@ export type HuggingFaceRepositoryCheckEncoded = S.Schema.Encoded<typeof HuggingF
 
 export const HuggingFaceRepositoryCheckRequest = S.Struct({
   architecture: S.optionalWith(S.String, { exact: true, as: "Option" }),
+  background: S.optionalWith(S.Boolean, { exact: true, as: "Option" }),
   commit: S.String,
   repository: S.String,
   restricted: S.Boolean,
@@ -2106,6 +2172,10 @@ export const LocalModelsConfiguration = S.Struct({
   drafters: S.Array(S.suspend((): S.Schema<DrafterAttachment, DrafterAttachmentEncoded> => DrafterAttachment)),
   hidden: S.Array(S.suspend((): S.Schema<ModelId, ModelIdEncoded> => ModelId)),
   roots: S.Array(S.suspend((): S.Schema<ModelRoot, ModelRootEncoded> => ModelRoot)),
+  sampling: S.optionalWith(
+    S.Array(S.suspend((): S.Schema<SamplingAttachment, SamplingAttachmentEncoded> => SamplingAttachment)),
+    { exact: true, as: "Option" },
+  ),
 })
 export type LocalModelsConfiguration = S.Schema.Type<typeof LocalModelsConfiguration>
 export type LocalModelsConfigurationEncoded = S.Schema.Encoded<typeof LocalModelsConfiguration>
@@ -2210,12 +2280,20 @@ export type MemoryDomainIdEncoded = S.Schema.Encoded<typeof MemoryDomainId>
 export const MemoryShortage = S.extend(
   S.TaggedStruct("Blocked", {
     availableBytes: S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)),
+    domain: S.optionalWith(
+      S.suspend((): S.Schema<MemoryShortageDomain, MemoryShortageDomainEncoded> => MemoryShortageDomain),
+      { exact: true, as: "Option" },
+    ),
     requiredBytes: S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)),
   }),
   S.Record({ key: S.String, value: JsonValue }),
 )
 export type MemoryShortage = S.Schema.Type<typeof MemoryShortage>
 export type MemoryShortageEncoded = S.Schema.Encoded<typeof MemoryShortage>
+
+export const MemoryShortageDomain = S.Union(S.Literal("gpu_memory"), S.Literal("system_memory"), S.Literal("storage"))
+export type MemoryShortageDomain = S.Schema.Type<typeof MemoryShortageDomain>
+export type MemoryShortageDomainEncoded = S.Schema.Encoded<typeof MemoryShortageDomain>
 
 export const Message = S.Struct({
   content: S.suspend((): S.Schema<Content, ContentEncoded> => Content),
@@ -2247,7 +2325,7 @@ export const MessagesRequest = S.Struct({
   max_tokens: S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)),
   messages: S.Array(S.suspend((): S.Schema<Message, MessageEncoded> => Message)),
   metadata: S.optionalWith(JsonValue, { exact: true, as: "Option" }),
-  model: S.String,
+  model: S.optionalWith(S.String, { exact: true, as: "Option" }),
   output_config: S.optionalWith(
     S.Union(
       S.Null,
@@ -2626,6 +2704,12 @@ export type ModelFingerprintEncoded = S.Schema.Encoded<typeof ModelFingerprint>
 export const ModelId = S.String
 export type ModelId = S.Schema.Type<typeof ModelId>
 export type ModelIdEncoded = S.Schema.Encoded<typeof ModelId>
+
+export const ModelIdleTimeout = S.Struct({
+  minutes: S.Union(S.Number.pipe(S.int(), S.greaterThanOrEqualTo(1), S.lessThanOrEqualTo(65535)), S.Null),
+})
+export type ModelIdleTimeout = S.Schema.Type<typeof ModelIdleTimeout>
+export type ModelIdleTimeoutEncoded = S.Schema.Encoded<typeof ModelIdleTimeout>
 
 export const ModelInstallationOwnership = S.Union(S.Literal("Magnitude"), S.Literal("External"), S.Literal("Mixed"))
 export type ModelInstallationOwnership = S.Schema.Type<typeof ModelInstallationOwnership>
@@ -3390,7 +3474,7 @@ export const ResponseCreateRequest = S.Struct({
     exact: true,
     as: "Option",
   }),
-  model: S.String,
+  model: S.optionalWith(S.String, { exact: true, as: "Option" }),
   parallel_tool_calls: S.optionalWith(S.Union(S.Boolean, S.Null), { exact: true, as: "Option" }),
   previous_response_id: S.optionalWith(S.Union(S.String, S.Null), { exact: true, as: "Option" }),
   prompt_cache_key: S.optionalWith(S.Union(S.String, S.Null), { exact: true, as: "Option" }),
@@ -3874,6 +3958,25 @@ export const Role = S.Union(S.Literal("system"), S.Literal("user"), S.Literal("a
 export type Role = S.Schema.Type<typeof Role>
 export type RoleEncoded = S.Schema.Encoded<typeof Role>
 
+export const SamplingAttachment = S.Struct({
+  modelId: S.suspend((): S.Schema<ModelId, ModelIdEncoded> => ModelId),
+  sampling: S.suspend((): S.Schema<SamplingParameters, SamplingParametersEncoded> => SamplingParameters),
+})
+export type SamplingAttachment = S.Schema.Type<typeof SamplingAttachment>
+export type SamplingAttachmentEncoded = S.Schema.Encoded<typeof SamplingAttachment>
+
+export const SamplingParameters = S.Struct({
+  frequencyPenalty: S.optionalWith(S.Number, { exact: true, as: "Option" }),
+  minP: S.optionalWith(S.Number, { exact: true, as: "Option" }),
+  presencePenalty: S.optionalWith(S.Number, { exact: true, as: "Option" }),
+  repetitionPenalty: S.optionalWith(S.Number, { exact: true, as: "Option" }),
+  temperature: S.optionalWith(S.Number, { exact: true, as: "Option" }),
+  topK: S.optionalWith(S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)), { exact: true, as: "Option" }),
+  topP: S.optionalWith(S.Number, { exact: true, as: "Option" }),
+})
+export type SamplingParameters = S.Schema.Type<typeof SamplingParameters>
+export type SamplingParametersEncoded = S.Schema.Encoded<typeof SamplingParameters>
+
 export const ServableModelBundle = S.Union(
   S.extend(
     S.TaggedStruct("Standalone", {
@@ -4116,12 +4219,10 @@ export const Timings = S.Struct({
 export type Timings = S.Schema.Type<typeof Timings>
 export type TimingsEncoded = S.Schema.Encoded<typeof Timings>
 
-export const Tool = S.Struct({
-  cache_control: S.optionalWith(JsonValue, { exact: true, as: "Option" }),
-  description: S.optionalWith(S.Union(S.String, S.Null), { exact: true, as: "Option" }),
-  input_schema: S.extend(S.Struct({}), S.Record({ key: S.String, value: JsonValue })),
-  name: S.String,
-})
+export const Tool = S.Union(
+  S.suspend((): S.Schema<CustomTool, CustomToolEncoded> => CustomTool),
+  S.extend(S.Struct({}), S.Record({ key: S.String, value: JsonValue })),
+)
 export type Tool = S.Schema.Type<typeof Tool>
 export type ToolEncoded = S.Schema.Encoded<typeof Tool>
 

@@ -54,7 +54,9 @@ void corrector_rows() {
                 partial = seismic_fma_rn(value, value, partial);
             }
         }
-        length = max(seismic_sqrt_rn(reduce_group_sum(partial, 0u)), element_word_f32(SEISMIC_PARAM_EPSILON));
+        float total_partial;
+        REDUCE_GROUP_SUM_INLINE(partial, 0u, total_partial);
+        length = max(seismic_sqrt_rn(total_partial), element_word_f32(SEISMIC_PARAM_EPSILON));
     }
 
     const bool out_vec = bias_vec && SEISMIC_RESULT_0_STRIDE_1 == 1ul

@@ -57,23 +57,24 @@ STREAMING_FN bool streaming_host_gone(STREAMING_SYSTEM_WORDS slot, u64 stride, u
 // slot holds q's answer: neither its failure nor no request, nor a wait
 // whose host is gone. One thread calls it.
 STREAMING_FN bool streaming_await_slot(STREAMING_SYSTEM_WORDS slot, u64 stride, u64 q) {
-    const u64 failed = q | (u64(u32(SEISMIC_CONST_SLOT_FAILED)) << 32);
 #if SEISMIC_PARKS_IN_KERNELS
+    const u64 failed = q | (u64(u32(SEISMIC_CONST_SLOT_FAILED)) << 32);
     int pulse = 0;
     u32 still = 0;
-#endif
     for (u32 spins = 0;; ++spins) {
         const u64 answer = streaming_load_u64_acquire(STREAMING_AT(slot, SEISMIC_CONST_SLOT_ANSWER * stride));
         if (answer == q || answer == failed
             || streaming_load_u64_acquire(STREAMING_AT(slot, SEISMIC_CONST_SLOT_REQUEST * stride)) != q)
             return answer == q;
-#if SEISMIC_PARKS_IN_KERNELS
         if (streaming_host_gone(slot, stride, q, spins, pulse, still))
             return false;
-#else
-        return false;
-#endif
     }
+#else
+    // Boundary-parked backends (Vulkan): the host completed all writes before
+    // opening the park and the command buffer opens with a HOST_WRITE ->
+    // COMPUTE_SHADER barrier. Read the answer once without 64-bit atomics.
+    return streaming_load_u64(STREAMING_AT(slot, SEISMIC_CONST_SLOT_ANSWER * stride)) == q;
+#endif
 }
 
 // Store step `q` as the request of the slot at `slot` (its words `stride`
@@ -82,7 +83,11 @@ STREAMING_FN bool streaming_await_slot(STREAMING_SYSTEM_WORDS slot, u64 stride, 
 // after every earlier store of the calling thread's.
 STREAMING_FN void streaming_request_slot(STREAMING_SYSTEM_WORDS slot, u64 stride, u64 q) {
     streaming_store(STREAMING_AT(slot, SEISMIC_CONST_SLOT_VIOLATED * stride), 0);
+#if SEISMIC_PARKS_IN_KERNELS
     streaming_store_u64_release(STREAMING_AT(slot, SEISMIC_CONST_SLOT_REQUEST * stride), q);
+#else
+    streaming_store_u64(STREAMING_AT(slot, SEISMIC_CONST_SLOT_REQUEST * stride), q);
+#endif
 }
 
 // The step a step pair holds (STEP_LOW, STEP_HIGH at `step`, `stride` words

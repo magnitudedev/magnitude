@@ -6,11 +6,14 @@
 
 use super::super::*;
 use super::*;
-use crate::operators::streams::{BlockStreams, MixDownBinding, MixUpBinding, SinkhornBinding, StreamsBinding};
+use crate::operators::streams::{
+    BlockStreams, MixDownBinding, MixUpBinding, SinkhornBinding, StaticBinding, StreamsBinding,
+};
 use magnitude_family_contracts::{NGramHash, Operator, SublayerIndex, WeightKind, WeightScope};
 use magnitude_kernels::{
-    ngram_add, ngram_gate, ngram_inject, ngram_rows, repeat_rows, stored_rows, stream_collapse, stream_join,
-    stream_mix_down, stream_mix_sinkhorn, stream_mix_up,
+    block_fwht_256, ngram_add, ngram_gate, ngram_inject, ngram_rows, project_rows, repeat_rows,
+    stored_rows, stream_collapse, stream_group_rms, stream_join, stream_mix_activate,
+    stream_mix_down, stream_mix_sinkhorn, stream_mix_up, stream_mix_up_collapse,
 };
 
 /// Values agree with an expectation within this relative error: an entry
@@ -119,6 +122,7 @@ impl<'a> QualificationView<'a> {
     pub(super) fn qualify_streams(&self, charges: &seismic::Charges) -> Result<(), CatalogFailure> {
         let mut qualified = QualifiedSites::default();
         let mut sinkhorn = std::collections::HashSet::new();
+        let mut static_streams = std::collections::HashSet::new();
         let mut widened = false;
         for (binding, kernels) in self
             .plan
@@ -136,6 +140,12 @@ impl<'a> QualificationView<'a> {
                 BlockStreams::Sinkhorn(binding) => {
                     if sinkhorn.insert(binding) {
                         qualify_sinkhorn_binding(charges, binding, kernels)?;
+                    }
+                    (binding.hidden, binding.streams)
+                }
+                BlockStreams::Static(binding) => {
+                    if static_streams.insert(binding) {
+                        qualify_static_binding(charges, binding, kernels)?;
                     }
                     (binding.hidden, binding.streams)
                 }
@@ -268,10 +278,12 @@ impl<'a> QualificationView<'a> {
             .into_iter()
             .collect::<Vec<_>>();
         let map = hash.token_map.as_deref().unwrap_or(&[]);
+        let media_mask = zeros(Element::i32(), &[binding.rule.media_blocking])?;
         let rows = kernels
             .rows
             .call(charges, ngram_rows::Args {
                 tokens: &tokens,
+                media_mask: &media_mask,
                 multipliers: &u64_tensor(charges, &hash.multipliers, "ngram_rows", label)?,
                 sizes: &u64_tensor(charges, &hash.sizes, "ngram_rows", label)?,
                 offsets: &u64_tensor(charges, &hash.offsets, "ngram_rows", label)?,
@@ -381,6 +393,7 @@ impl<'a> QualificationView<'a> {
                 key_norm: &norm,
                 query_norm: &zeros(binding.norm, &[s * (1 - product), h])?,
                 form: &zeros(Element::i32(), &[0, product])?,
+                media_mask: &media_mask,
                 epsilon: EPSILON,
             })
             .map_err(|error| qualification_dynamic("ngram_gate", label, error))?
@@ -481,38 +494,171 @@ fn qualify_stream_binding(
                 .slice_leading(0, 0)
                 .map_err(|error| qualification_dynamic("stream_mix_down", &label, error))?,
         };
-        let mixed = kernels
-            .down
-            .first()
-            .call(charges, stream_mix_down::Args {
-                hidden: &hidden,
-                norm: &norm,
-                down_weight: &down,
-                inject_weight: &inject,
-                epsilon: EPSILON,
-            })
-            .map_err(|error| qualification_dynamic("stream_mix_down", &label, error))?;
-        require_zero_result(&mixed.r0, "stream_mix_down", &label)?;
+        let (low_tensor, inject_tensor, inverse_tensor) = match &kernels.down {
+            MixDownKernel::Fused {
+                kernel: down_ranged,
+                rht_mode,
+            } => {
+                let down_kernel = down_ranged.first();
+                let down_scale = unit_scale(charges, down_kernel, "DS", "stream_mix_down", &label)?;
+                let inject_scale = unit_scale(charges, down_kernel, "IS", "stream_mix_down", &label)?;
+                let rht = semantic_zeros(charges, Element::i32(), &[0, *rht_mode], "stream_mix_down", &label)?;
+                let mixed = down_kernel
+                    .call(charges, stream_mix_down::Args {
+                        hidden: &hidden,
+                        norm: &norm,
+                        down_weight: &down,
+                        inject_weight: &inject,
+                        down_scale: &down_scale,
+                        inject_scale: &inject_scale,
+                        rht: &rht,
+                        epsilon: EPSILON,
+                    })
+                    .map_err(|error| qualification_dynamic("stream_mix_down", &label, error))?;
+                (mixed.r0, mixed.r1, mixed.r2)
+            }
+            MixDownKernel::Rotated {
+                basis,
+                rms,
+                rht,
+                down: down_ranged,
+                inject: inject_ranged,
+                activate,
+                ..
+            } => {
+                let grouped = rms
+                    .call(charges, stream_group_rms::Args {
+                        hidden: &hidden,
+                        norm: &norm,
+                        epsilon: EPSILON,
+                    })
+                    .map_err(|error| qualification_dynamic("stream_group_rms", &label, error))?;
+                let (seed, layer, role) = basis.dense_fwht_args();
+                let mut rotated = semantic_zeros(charges, site.down.activation, &[1, s * h], "block_fwht_256", &label)?;
+                rht.call(charges, block_fwht_256::Args {
+                    input: &grouped.r0,
+                    seed,
+                    layer,
+                    role,
+                    block_offset: 0,
+                    result: &mut rotated,
+                })
+                .map_err(|error| qualification_dynamic("block_fwht_256", &label, error))?;
+                let down_kernel = down_ranged.first();
+                let down_scale = unit_scale(charges, down_kernel, "WS", "project_rows", &label)?;
+                let down_bound = unit_scale(charges, down_kernel, "WB", "project_rows", &label)?;
+                let low_sum = down_kernel
+                    .call(charges, project_rows::Args {
+                        source: &rotated,
+                        weight: &down,
+                        weight_scale: &down_scale,
+                        weight_bound: &down_bound,
+                    })
+                    .map_err(|error| qualification_dynamic("project_rows", &label, error))?
+                    .value;
+                let inject_sum = match inject_ranged {
+                    Some(inj_ranged) => {
+                        let inj_kernel = inj_ranged.first();
+                        let inj_scale = unit_scale(charges, inj_kernel, "WS", "project_rows", &label)?;
+                        let inj_bound = unit_scale(charges, inj_kernel, "WB", "project_rows", &label)?;
+                        inj_kernel
+                            .call(charges, project_rows::Args {
+                                source: &rotated,
+                                weight: &inject,
+                                weight_scale: &inj_scale,
+                                weight_bound: &inj_bound,
+                            })
+                            .map_err(|error| qualification_dynamic("project_rows", &label, error))?
+                            .value
+                    }
+                    None => semantic_zeros(charges, Element::f32(), &[1, 0], "stream_mix_activate", &label)?,
+                };
+                let act = activate
+                    .call(charges, stream_mix_activate::Args {
+                        low_sum: &low_sum,
+                        inject_sum: &inject_sum,
+                        streams: s as f32,
+                    })
+                    .map_err(|error| qualification_dynamic("stream_mix_activate", &label, error))?;
+                (act.r0, act.r1, grouped.r1)
+            }
+        };
+        require_zero_result(&low_tensor, "stream_mix_down", &label)?;
         if site.down.injected() {
-            require_f32_near(&mixed.r1, &vec![1.0; s as usize], "stream_mix_down", &label)?;
+            require_f32_near(&inject_tensor, &vec![1.0; s as usize], "stream_mix_down", &label)?;
         }
-        require_f32_near(&mixed.r2, &inverses, "stream_mix_down", &label)?;
+        require_f32_near(&inverse_tensor, &inverses, "stream_mix_down", &label)?;
         if !up_pending {
             continue;
         }
         let up = semantic_zeros(charges, site.up.up, &[s * h, r], entry, &label)?;
-        let collapsed = kernels
-            .up
-            .first()
-            .call(charges, stream_mix_up::Args {
-                low: &mixed.r0,
-                up_weight: &up,
-                hidden: &hidden,
-                inverse: &mixed.r2,
-                norm: &norm,
-            })
-            .map_err(|error| qualification_dynamic("stream_mix_up", &label, error))?
-            .value;
+        let collapsed = match &kernels.up {
+            MixUpKernel::Fused {
+                kernel: up_ranged,
+                rht_mode,
+            } => {
+                let up_kernel = up_ranged.first();
+                let up_scale = unit_scale(charges, up_kernel, "US", "stream_mix_up", &label)?;
+                let rht = semantic_zeros(charges, Element::i32(), &[0, *rht_mode], "stream_mix_up", &label)?;
+                up_kernel
+                    .call(charges, stream_mix_up::Args {
+                        low: &low_tensor,
+                        up_weight: &up,
+                        hidden: &hidden,
+                        inverse: &inverse_tensor,
+                        norm: &norm,
+                        up_scale: &up_scale,
+                        rht: &rht,
+                    })
+                    .map_err(|error| qualification_dynamic("stream_mix_up", &label, error))?
+                    .value
+            }
+            MixUpKernel::Rotated {
+                basis,
+                rht,
+                up: up_ranged,
+                collapse,
+            } => {
+                let (seed, layer, role) = basis.dense_fwht_args();
+                let mut rotated_low = semantic_zeros(
+                    charges,
+                    site.up.activation,
+                    &[1, r],
+                    "block_fwht_256",
+                    &label,
+                )?;
+                rht.call(charges, block_fwht_256::Args {
+                    input: &low_tensor,
+                    seed,
+                    layer,
+                    role,
+                    block_offset: 0,
+                    result: &mut rotated_low,
+                })
+                .map_err(|error| qualification_dynamic("block_fwht_256", &label, error))?;
+                let up_kernel = up_ranged.first();
+                let up_scale = unit_scale(charges, up_kernel, "WS", "project_rows", &label)?;
+                let up_bound = unit_scale(charges, up_kernel, "WB", "project_rows", &label)?;
+                let gate_sum = up_kernel
+                    .call(charges, project_rows::Args {
+                        source: &rotated_low,
+                        weight: &up,
+                        weight_scale: &up_scale,
+                        weight_bound: &up_bound,
+                    })
+                    .map_err(|error| qualification_dynamic("project_rows", &label, error))?
+                    .value;
+                collapse
+                    .call(charges, stream_mix_up_collapse::Args {
+                        gate_sum: &gate_sum,
+                        hidden: &hidden,
+                        inverse: &inverse_tensor,
+                        norm: &norm,
+                    })
+                    .map_err(|error| qualification_dynamic("stream_mix_up_collapse", &label, error))?
+                    .value
+            }
+        };
         require_f32_near(
             &collapsed,
             &vec![0.5 * inverse; h as usize],
@@ -520,7 +666,27 @@ fn qualify_stream_binding(
             &label,
         )?;
     }
-    Ok(())
+    let ones = |extents: &[u64]| semantic_ones(charges, Element::f32(), extents, entry, &label);
+    let one_hot: Vec<f32> = (0..s).map(|at| if at == 0 { 1.0 } else { 0.0 }).collect();
+    let extracted = kernels
+        .extract
+        .call(charges, stream_collapse::Args {
+            hidden: &hidden,
+            pre: &semantic_f32(charges, &[1, s], &one_hot, entry, &label)?,
+        })
+        .map_err(|error| qualification_dynamic("stream_collapse", &label, error))?
+        .value;
+    require_f32_near(&extracted, &vec![1.0; h as usize], "stream_collapse", &label)?;
+    let joined = kernels
+        .join
+        .call(charges, stream_join::Args {
+            residual: &streams,
+            y: &ones(&[1, h])?,
+            inject: &ones(&[1, s])?,
+        })
+        .map_err(|error| qualification_dynamic("stream_join", &label, error))?
+        .value;
+    require_f32_near(&joined, &vec![2.0; (s * h) as usize], "stream_join", &label)
 }
 
 /// A Sinkhorn binding's entries, on one row of ones streams `[S, H]` with
@@ -596,7 +762,105 @@ fn qualify_sinkhorn_binding(
         })
         .map_err(|error| qualification_dynamic("stream_join", &label, error))?
         .value;
-    require_f32_near(&joined, &vec![s as f32 + 1.0; (s * h) as usize], "stream_join", &label)
+    require_f32_near(&joined, &vec![s as f32 + 1.0; (s * h) as usize], "stream_join", &label)?;
+    if previous == 0 {
+        let one_hot: Vec<f32> = (0..s).map(|at| if at == 0 { 1.0 } else { 0.0 }).collect();
+        let extracted = kernels
+            .extract
+            .call(charges, stream_collapse::Args {
+                hidden: &view(&streams, &[1, s, h], entry, &label)?,
+                pre: &semantic_f32(charges, &[1, s], &one_hot, entry, &label)?,
+            })
+            .map_err(|error| qualification_dynamic("stream_collapse", &label, error))?
+            .value;
+        require_f32_near(&extracted, &vec![1.0; h as usize], "stream_collapse", &label)?;
+    }
+    Ok(())
+}
+
+/// Static wide-residual streams (`stream_read_static` at `W = 1` and `W = 0`,
+/// and `stream_join`) on ones streams and ones weights.
+fn qualify_static_binding(
+    charges: &seismic::Charges,
+    binding: StaticBinding,
+    kernels: &StreamsKernels,
+) -> Result<(), CatalogFailure> {
+    let label = format!("{binding:?}");
+    let entry = "target_streams";
+    let MixingKernels::Static(static_k) = &kernels.mixing else {
+        unreachable!("preparation gives static streams their entries: {label}")
+    };
+    let StaticBinding { hidden: h, streams: s } = binding;
+    let ones = |extents: &[u64]| semantic_ones(charges, Element::f32(), extents, entry, &label);
+    let streams = ones(&[1, s * h])?;
+    let read = ones(&[s])?;
+    let write = ones(&[s])?;
+    let mix = ones(&[s, s])?;
+    let empty_read2 = ones(&[0])?;
+    let site = static_k
+        .read_site
+        .call(
+            charges,
+            magnitude_kernels::stream_read_static::Args {
+                hidden: &view(&streams, &[1, s, h], entry, &label)?,
+                read: &read,
+                read2: &empty_read2,
+                write: &write,
+                mix: &mix,
+            },
+        )
+        .map_err(|error| qualification_dynamic("stream_read_static", &label, error))?;
+    require_f32_near(&site.r0, &vec![s as f32; h as usize], "stream_read_static", &label)?;
+    require_f32_near(&site.r1, &vec![1.0; (s + s * s) as usize], "stream_read_static", &label)?;
+    let read2_vals: Vec<f32> = (1..=s).map(|i| i as f32).collect();
+    let read2 = semantic_f32(charges, &[s], &read2_vals, entry, &label)?;
+    let read2_sum: f32 = read2_vals.iter().sum();
+    let dual = static_k
+        .read_dual
+        .call(
+            charges,
+            magnitude_kernels::stream_read_static::Args {
+                hidden: &view(&streams, &[1, s, h], entry, &label)?,
+                read: &read,
+                read2: &read2,
+                write: &write,
+                mix: &mix,
+            },
+        )
+        .map_err(|error| qualification_dynamic("stream_read_static", &label, error))?;
+    require_f32_near(&dual.r0, &vec![s as f32; h as usize], "stream_read_static", &label)?;
+    require_f32_near(&dual.r1, &vec![1.0; (s + s * s) as usize], "stream_read_static", &label)?;
+    require_f32_near(&dual.r2, &vec![read2_sum; h as usize], "stream_read_static", &label)?;
+    let empty_write = ones(&[0])?;
+    let empty_mix = ones(&[0, s])?;
+    let read_only = static_k
+        .read_only
+        .call(
+            charges,
+            magnitude_kernels::stream_read_static::Args {
+                hidden: &view(&streams, &[1, s, h], entry, &label)?,
+                read: &read,
+                read2: &empty_read2,
+                write: &empty_write,
+                mix: &empty_mix,
+            },
+        )
+        .map_err(|error| qualification_dynamic("stream_read_static", &label, error))?;
+    require_f32_near(&read_only.r0, &vec![s as f32; h as usize], "stream_read_static", &label)?;
+    let joined = static_k
+        .join
+        .call(
+            charges,
+            stream_join::Args {
+                residual: &streams,
+                y: &ones(&[1, h])?,
+                inject: &ones(&[1, s + s * s])?,
+            },
+        )
+        .map_err(|error| qualification_dynamic("stream_join", &label, error))?
+        .value;
+    require_f32_near(&joined, &vec![s as f32 + 1.0; (s * h) as usize], "stream_join", &label)?;
+    Ok(())
 }
 
 /// The widening of embedded rows into `streams` streams of `hidden`.

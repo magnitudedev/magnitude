@@ -57,7 +57,7 @@ pub(crate) fn decode_dma_enabled(backend: seismic::BackendName) -> bool {
 }
 
 mod bank;
-pub(crate) use bank::UnifiedDecodeFlight;
+pub(crate) use bank::{HomeImporter, HomeRegionImport, HomeStackImport, UnifiedDecodeFlight};
 mod compute;
 mod conveyor;
 mod copies;
@@ -74,6 +74,7 @@ mod landing;
 pub(crate) use landing::LandingList;
 mod map;
 mod mirror;
+pub(crate) mod overflow;
 pub(crate) mod pool;
 mod records;
 mod reuse;
@@ -84,16 +85,31 @@ pub(crate) mod transport;
 mod watcher;
 mod yielding;
 
-pub use bank::{GroupLend, ExpertCosts, GroupCost, GroupLayer, LayerTimeline, Span, StepTimeline, LayerCost, LayerExperts, RecordedRoutes, RoutedStep, StepCost, STEP_TRACE};
+pub use bank::{GroupLend, ExpertCosts, GroupCost, GroupLayer, LayerTimeline, LoadComplete, Span, StepTimeline, LayerCost, LayerExperts, RecordedRoutes, RoutedStep, StepCost, STEP_TRACE};
 pub(crate) use directory::Ranks;
 pub(crate) use horizon::{RegimeEpoch, RegimeWindow, Tally};
 pub(crate) use compute::{Compute, ComputeThreads, HostCompute, Machine};
-pub(crate) use site::{SiteLayer, SiteRecords, SiteScales, SiteShape, SiteTensors, gated, measure as measure_site, measure_cpu_site};
+pub(crate) use site::{SiteLayer, SiteRecords, SiteScale, SiteScales, SiteShape, SiteTensors, gated, measure as measure_site, measure_cpu_site};
 pub use site::{SITE_TERM_NAMES, SiteServed};
 #[cfg(test)]
 pub(crate) use site::{Answered, ExpertValues, reference as site_reference};
 pub(crate) use exchange::ExchangeTable;
-pub(crate) use watcher::{AheadOf, DecodeRow, DEPTHS, Measured, MIN_VERIFY_SAMPLES, PLAIN_REPROBE_INTERVAL, VERIFY_REPROBE_INTERVAL, ParkKind, ParkSite, Parks, ScratchGroup, Step};
+pub(crate) use watcher::{AheadOf, DecodeRow, DEPTHS, GroupServing, Measured, MIN_VERIFY_SAMPLES, PLAIN_REPROBE_INTERVAL, VERIFY_REPROBE_INTERVAL, ParkKind, ParkSite, Parks, ScratchGroup, Step};
+
+/// Abort any in-flight expert-streaming watchers and in-kernel exchange waits
+/// before GPU exit quiescence (`seismic::quiesce_for_process_exit`) and
+/// `libc::_exit`.
+///
+/// On backends with in-kernel parks (Metal, CUDA), an already-committed
+/// streamed-MoE prefill command buffer spins on host-shared `ExchangeTable`
+/// lanes while the expert watcher streams layers from SSD. Ending serving on
+/// all live watchers and marking all active/requested exchange lanes
+/// `SLOT_FAILED` lets the GPU skip all remaining streamed layers and complete
+/// the active command buffer cleanly in milliseconds.
+pub fn abort_for_process_exit() {
+    watcher::end_all_serving_for_process_exit();
+    exchange::abort_pulses_for_process_exit();
+}
 pub(crate) use bank::ChainServing;
 pub(crate) use bank::derived;
 #[cfg(any(test, feature = "fixtures"))]
@@ -104,7 +120,7 @@ pub use directory::{LayerCurve, MissCurve, RoutedRead};
 pub use directory::{Recency, replay};
 pub use bank::LoadPools;
 pub(crate) use bank::Places;
-pub(crate) use bank::{ExpertBank, ExpertStep, HeldTable, PooledRecords, PromptRoutes, Recording, ServedBank, StepFailure, StepRoute, StepTiming, fixture_pool, pooled_records, pooled_slabs};
+pub(crate) use bank::{ExpertBank, ExpertStep, HeldTable, LiveBankStep, PooledRecords, PromptRoutes, Recording, ServedBank, StepFailure, StepRoute, StepTiming, fixture_pool, pooled_records, pooled_slabs};
 
 use magnitude_kernels::constants;
 

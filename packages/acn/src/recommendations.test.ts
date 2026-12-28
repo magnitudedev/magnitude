@@ -138,7 +138,7 @@ describe("recommendations", () => {
     expect(project([measured, rung({ id: "a:gguf:q8", storageBytes: 2 * GB, fits: false })]).complete).toBe(true)
   })
 
-  it("prefers ISTA-DASLab 2-bit over larger quants even when NVFP4 and Q6 reach 10 tok/s, listing rungs smallest first", () => {
+  it("prefers GSQ-RCO 2-bit (ISTA-DASLab or AtomicChat) over larger quants even when NVFP4/MXFP4 and Q6 reach 10 tok/s, listing rungs smallest first", () => {
     const { models: [model] } = project([
       rung({ id: "flash:gguf:q6", storageBytes: 170 * GB, tokensPerSecond: 20, quantName: "UD-Q6_K_XL", quantRepository: "unsloth/Flash-GGUF" }),
       rung({ id: "flash:gguf:nvfp4", storageBytes: 129 * GB, tokensPerSecond: 30, quantName: "NVFP4", quantRepository: "magnitudedev/Flash-NVFP4-GGUF" }),
@@ -148,6 +148,15 @@ describe("recommendations", () => {
     expect(model?.rungs).toEqual(["flash:gguf:q2", "flash:gguf:iq3", "flash:gguf:nvfp4", "flash:gguf:q6"].map(hf))
     expect(model?.chosen).toEqual(Option.some(hf("flash:gguf:q2")))
     expect(model?.meetsTarget).toBe(true)
+
+    const { models: [atomic] } = project([
+      rung({ id: "ds:gguf:mxfp4", storageBytes: 433 * GB, tokensPerSecond: 20, quantName: "AD-MXFP4", quantRepository: "AtomicChat/DeepSeek-V4.1-Flash-1214-GGUF" }),
+      rung({ id: "ds:gguf:q3", storageBytes: 375 * GB, tokensPerSecond: 25, quantName: "AD-Q3_K", quantRepository: "AtomicChat/DeepSeek-V4.1-Flash-1214-GGUF" }),
+      rung({ id: "ds:gguf:iq2-xxs", storageBytes: 249 * GB, tokensPerSecond: 35, quantName: "IQ2_XXS", quantRepository: "AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF" }),
+    ])
+    expect(atomic?.rungs).toEqual(["ds:gguf:iq2-xxs", "ds:gguf:q3", "ds:gguf:mxfp4"].map(hf))
+    expect(atomic?.chosen).toEqual(Option.some(hf("ds:gguf:iq2-xxs")))
+    expect(atomic?.meetsTarget).toBe(true)
   })
 
   it("prefers native 4-bit (NVFP4/MXFP4) when there is no ISTA 2-bit, falling back to 2-bit when NVFP4 does not fit or is too slow", () => {
@@ -175,6 +184,31 @@ describe("recommendations", () => {
       rung({ id: "dense:gguf:q8", storageBytes: 7 * GB, tokensPerSecond: 35 }),
     ])
     expect(dense?.chosen).toEqual(Option.some(hf("dense:gguf:q4")))
+  })
+
+  it("recognizes EQ2 (and TQ2) as 2-bit when ranking recommendation rungs", () => {
+    // Tier 2 (EQ2) beats smaller tier 3 (EQ1) and larger tier 3 (EQ4) when all meet target speed.
+    const { models: [elastic] } = project([
+      rung({ id: "elastic:gguf:eq1", storageBytes: 8 * GB, tokensPerSecond: 60, quantName: "EQ1-RHT256", quantRepository: "magnitudedev/Elastic-GGUF" }),
+      rung({ id: "elastic:gguf:eq2", storageBytes: 14 * GB, tokensPerSecond: 45, quantName: "EQ2-RHT256", quantRepository: "magnitudedev/Elastic-GGUF" }),
+      rung({ id: "elastic:gguf:eq4", storageBytes: 24 * GB, tokensPerSecond: 30, quantName: "EQ4-RHT256", quantRepository: "magnitudedev/Elastic-GGUF" }),
+    ])
+    expect(elastic?.chosen).toEqual(Option.some(hf("elastic:gguf:eq2")))
+
+    // Tier 0 (GSQ-RCO 2-bit) beats tier 1 (NVFP4).
+    const { models: [gsqElastic] } = project([
+      rung({ id: "gsq:gguf:nvfp4", storageBytes: 40 * GB, tokensPerSecond: 30, quantName: "NVFP4", quantRepository: "magnitudedev/Model-GGUF" }),
+      rung({ id: "gsq:gguf:eq2", storageBytes: 20 * GB, tokensPerSecond: 40, quantName: "RHT256-EQ2", quantRepository: "ISTA-DASLab/Model-GSQ-RCO-GGUF" }),
+    ])
+    expect(gsqElastic?.chosen).toEqual(Option.some(hf("gsq:gguf:eq2")))
+
+    // Tier 2 (TQ2_0) beats smaller tier 3 (TQ1_0).
+    const { models: [ternary] } = project([
+      rung({ id: "tq:gguf:tq1", storageBytes: 10 * GB, tokensPerSecond: 50, quantName: "TQ1_0", quantRepository: "unsloth/Model-GGUF" }),
+      rung({ id: "tq:gguf:tq2", storageBytes: 14 * GB, tokensPerSecond: 40, quantName: "TQ2_0", quantRepository: "unsloth/Model-GGUF" }),
+      rung({ id: "tq:gguf:q4", storageBytes: 24 * GB, tokensPerSecond: 30, quantName: "Q4_K_M", quantRepository: "unsloth/Model-GGUF" }),
+    ])
+    expect(ternary?.chosen).toEqual(Option.some(hf("tq:gguf:tq2")))
   })
 
   it("skips a rung without room on disk unless it is already downloaded", () => {
@@ -304,6 +338,110 @@ describe("recommendations", () => {
       rung({ id: "chatonly:gguf:q4", storageBytes: 1 * GB, tokensPerSecond: 50, intelligence: 90, tools: false }),
     ])
     expect(models.map(({ base }) => base)).toEqual(["agentic"])
+  })
+
+  it("marks picksComplete once the contiguous top-ECI settled prefix has 3 meetsTarget ladders while lower-ECI ladders are still measuring", () => {
+    const models = [
+      // Top ECI (90): doesn't fit, settled
+      rung({ id: "giant:gguf:q4", storageBytes: 100 * GB, fits: false, intelligence: 90 }),
+      // ECI 80, 70, 60: all settled and meet target (3 picks!)
+      rung({ id: "pick1:gguf:q4", storageBytes: 8 * GB, tokensPerSecond: 30, intelligence: 80 }),
+      rung({ id: "pick2:gguf:q4", storageBytes: 6 * GB, tokensPerSecond: 40, intelligence: 70 }),
+      rung({ id: "pick3:gguf:q4", storageBytes: 4 * GB, tokensPerSecond: 50, intelligence: 60 }),
+      // Lower ECI (40, 30): still measuring / assessing
+      rung({ id: "tail1:gguf:q4", storageBytes: 4 * GB, assessing: true, intelligence: 40 }),
+      rung({ id: "tail2:gguf:q4", storageBytes: 2 * GB, intelligence: 30 }),
+    ]
+    const result = project(models)
+    expect(result.complete).toBe(false)
+    expect(result.picksComplete).toBe(true)
+    expect(result.measured).toBe(4)
+    expect(result.rungs).toBe(6)
+    expect(result.models.slice(0, 3).map(({ base }) => base)).toEqual(["pick1", "pick2", "pick3"])
+  })
+
+  it("withholds picksComplete if any higher-ECI ladder or equal-ECI tie-group peer is still unsettled", () => {
+    // Case 1: higher-ECI ladder (90) still measuring blocks picksComplete even with 3 lower-ECI picks settled.
+    const blockedByHigher = project([
+      rung({ id: "higher:gguf:q4", storageBytes: 10 * GB, intelligence: 90 }),
+      rung({ id: "p1:gguf:q4", storageBytes: 8 * GB, tokensPerSecond: 30, intelligence: 80 }),
+      rung({ id: "p2:gguf:q4", storageBytes: 6 * GB, tokensPerSecond: 30, intelligence: 70 }),
+      rung({ id: "p3:gguf:q4", storageBytes: 4 * GB, tokensPerSecond: 30, intelligence: 60 }),
+    ])
+    expect(blockedByHigher.complete).toBe(false)
+    expect(blockedByHigher.picksComplete).toBe(false)
+
+    // Case 2: tie group at intelligence 60 has two ladders; one is settled (making 3 meetsTarget),
+    // but its tied peer is still assessing -> must wait until the entire tie group settles.
+    const blockedByTie = project([
+      rung({ id: "p1:gguf:q4", storageBytes: 8 * GB, tokensPerSecond: 30, intelligence: 80 }),
+      rung({ id: "p2:gguf:q4", storageBytes: 6 * GB, tokensPerSecond: 30, intelligence: 70 }),
+      rung({ id: "tieA:gguf:q4", storageBytes: 4 * GB, tokensPerSecond: 30, intelligence: 60 }),
+      rung({ id: "tieB:gguf:q4", storageBytes: 4 * GB, assessing: true, intelligence: 60 }),
+      rung({ id: "tail:gguf:q4", storageBytes: 2 * GB, assessing: true, intelligence: 20 }),
+    ])
+    expect(blockedByTie.complete).toBe(false)
+    expect(blockedByTie.picksComplete).toBe(false)
+
+    // Once tieB settles (even as slow / not meeting target), tie group 60 is settled -> picksComplete unlocks!
+    const tieSettled = project([
+      rung({ id: "p1:gguf:q4", storageBytes: 8 * GB, tokensPerSecond: 30, intelligence: 80 }),
+      rung({ id: "p2:gguf:q4", storageBytes: 6 * GB, tokensPerSecond: 30, intelligence: 70 }),
+      rung({ id: "tieA:gguf:q4", storageBytes: 4 * GB, tokensPerSecond: 30, intelligence: 60 }),
+      rung({ id: "tieB:gguf:q4", storageBytes: 4 * GB, tokensPerSecond: 5, intelligence: 60 }),
+      rung({ id: "tail:gguf:q4", storageBytes: 2 * GB, assessing: true, intelligence: 20 }),
+    ])
+    expect(tieSettled.complete).toBe(false)
+    expect(tieSettled.picksComplete).toBe(true)
+  })
+
+  it("computes picksComplete independently per developerCountry, keeps roomShortfall final, and falls back to complete on CPU-only machines (< 3 meetsTarget)", () => {
+    const mixed = [
+      rung({ id: "cn1:gguf:q4", storageBytes: 8 * GB, tokensPerSecond: 30, intelligence: 80, country: "CN" }),
+      rung({ id: "cn2:gguf:q4", storageBytes: 8 * GB, tokensPerSecond: 30, intelligence: 75, country: "CN" }),
+      rung({ id: "cn3:gguf:q4", storageBytes: 8 * GB, tokensPerSecond: 30, intelligence: 70, country: "CN" }),
+      rung({ id: "us1:gguf:q4", storageBytes: 8 * GB, tokensPerSecond: 30, intelligence: 50, country: "US" }),
+      rung({ id: "us2:gguf:q4", storageBytes: 8 * GB, assessing: true, intelligence: 40, country: "US" }),
+    ]
+    // Global view has 3 settled CN picks -> picksComplete = true while us2 is still assessing.
+    expect(project(mixed)).toMatchObject({ complete: false, picksComplete: true })
+    // US-only view has only 1 settled US pick and us2 still assessing -> picksComplete = false.
+    expect(project(mixed, { country: "US" })).toMatchObject({ complete: false, picksComplete: false })
+
+    // roomShortfall leader is already inside the settled prefix when picksComplete triggers.
+    const withShortfall = project([
+      rung({ id: "big:gguf:q4", storageBytes: 100 * GB, tokensPerSecond: 30, intelligence: 90 }),
+      rung({ id: "p1:gguf:q4", storageBytes: 4 * GB, tokensPerSecond: 30, intelligence: 80 }),
+      rung({ id: "p2:gguf:q4", storageBytes: 4 * GB, tokensPerSecond: 30, intelligence: 70 }),
+      rung({ id: "p3:gguf:q4", storageBytes: 4 * GB, tokensPerSecond: 30, intelligence: 60 }),
+      rung({ id: "tail:gguf:q4", storageBytes: 2 * GB, assessing: true, intelligence: 20 }),
+    ], { freeBytes: 16 * GB })
+    expect(withShortfall.complete).toBe(false)
+    expect(withShortfall.picksComplete).toBe(true)
+    expect(withShortfall.roomShortfall).toEqual(Option.some({
+      base: "big",
+      name: "big",
+      rung: hf("big:gguf:q4"),
+      missingBytes: 84 * GB,
+    }))
+
+    // CPU-only machine with < 3 meetsTarget models waits until complete.
+    const cpuPartial = project([
+      rung({ id: "m1:gguf:q4", storageBytes: 4 * GB, tokensPerSecond: 4, intelligence: 80 }),
+      rung({ id: "m2:gguf:q4", storageBytes: 4 * GB, tokensPerSecond: 5, intelligence: 70 }),
+      rung({ id: "m3:gguf:q4", storageBytes: 4 * GB, tokensPerSecond: 6, intelligence: 60 }),
+      rung({ id: "m4:gguf:q4", storageBytes: 2 * GB, assessing: true, intelligence: 40 }),
+    ])
+    expect(cpuPartial.complete).toBe(false)
+    expect(cpuPartial.picksComplete).toBe(false)
+    const cpuDone = project([
+      rung({ id: "m1:gguf:q4", storageBytes: 4 * GB, tokensPerSecond: 4, intelligence: 80 }),
+      rung({ id: "m2:gguf:q4", storageBytes: 4 * GB, tokensPerSecond: 5, intelligence: 70 }),
+      rung({ id: "m3:gguf:q4", storageBytes: 4 * GB, tokensPerSecond: 6, intelligence: 60 }),
+      rung({ id: "m4:gguf:q4", storageBytes: 2 * GB, tokensPerSecond: 8, intelligence: 40 }),
+    ])
+    expect(cpuDone.complete).toBe(true)
+    expect(cpuDone.picksComplete).toBe(true)
   })
 })
 

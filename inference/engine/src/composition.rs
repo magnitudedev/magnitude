@@ -417,7 +417,9 @@ pub fn start_in_process(
                     })),
                 }
             }
-            Ok(LoadAttempt::Unprepared) => unloaded(Ok(LoadAttempt::Unprepared)),
+            Ok(LoadAttempt::Unprepared { planned_prefill_rows }) => {
+                unloaded(Ok(LoadAttempt::Unprepared { planned_prefill_rows }))
+            }
             Err(error) => unloaded(Err(error)),
         }
     };

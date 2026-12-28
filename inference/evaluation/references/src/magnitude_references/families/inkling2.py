@@ -71,9 +71,9 @@ def block_attn_res_mix(
     states = torch.stack([*blocks, cur], dim=0)  # [S, B, T, H]
     normed = rms_norm(states, None, eps)  # [S, B, T, H]
     scale = cur.shape[-1] ** -0.5
-    scores = torch.einsum("sbth,qh->qsbt", normed, q) * scale  # [Q, S, B, T]
-    weights = torch.softmax(scores, dim=1)  # [Q, S, B, T]
-    out = torch.einsum("qsbt,sbth->qbth", weights, normed)  # [Q, B, T, H]
+    scores = torch.einsum("sbth,qh->qbts", normed, q) * scale  # [Q, B, T, S]
+    weights = torch.softmax(scores, dim=-1)  # [Q, B, T, S]
+    out = torch.einsum("qbts,sbth->qbth", weights, normed)  # [Q, B, T, H]
     return out[0] if squeeze else out
 
 

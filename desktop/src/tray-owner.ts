@@ -27,8 +27,17 @@ export interface TrayOwner {
 }
 export const TrayOwner = Context.GenericTag<TrayOwner>("desktop/TrayOwner")
 
+export interface TrayOwnerOptions {
+  /**
+   * When true, wait for `observeHost` to report an available tray host before creating
+   * the first native tray. Linux uses this so startup registers one StatusNotifierItem
+   * once D-Bus confirms the watcher instead of creating and immediately replacing one.
+   */
+  readonly waitForHost?: boolean
+}
+
 /** Menu updates and host replacement share one resource owner; closing it is terminal. */
-export const TrayOwnerLive = Layer.scoped(TrayOwner, Effect.gen(function* () {
+export const makeTrayOwnerLayer = (options: TrayOwnerOptions = {}) => Layer.scoped(TrayOwner, Effect.gen(function* () {
   const factory = yield* NativeTrayFactory
   const handle = yield* ScopedRef.fromAcquire(Effect.succeed(Option.none<NativeTrayHandle>()))
   const menu = yield* Ref.make<TrayMenu>([])
@@ -44,7 +53,7 @@ export const TrayOwnerLive = Layer.scoped(TrayOwner, Effect.gen(function* () {
     yield* ScopedRef.set(handle, factory.create.pipe(Effect.tap(value => Ref.get(menu).pipe(Effect.flatMap(value.setMenu))), Effect.map(Option.some)))
     yield* registered
   }).pipe(Effect.catchTag("NativeTrayFailed", error => unavailable(error.message)))
-  yield* replace
+  if (!options.waitForHost) yield* replace
   yield* Effect.addFinalizer(() => lock.withPermits(1)(SubscriptionRef.update(state, current => current._tag === "Closed" ? current : lifecycle.transition(current, "Closed", {}))))
   return TrayOwner.of({
     state: SubscriptionRef.get(state), changes: state.changes,
@@ -64,3 +73,5 @@ export const TrayOwnerLive = Layer.scoped(TrayOwner, Effect.gen(function* () {
     })),
   })
 }))
+
+export const TrayOwnerLive = makeTrayOwnerLayer()

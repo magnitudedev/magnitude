@@ -1,7 +1,7 @@
 use super::{AttentionKernels, DenseKernels, GeneralRoutedKernels, ProjectionKernels, RoutedKernels};
 use crate::HeadBinding;
 use magnitude_kernels::{
-    attention_project, draft_rows, draft_top_k, guess_chain, place_logits_rows,
+    attention_project, block_fwht_256, draft_rows, draft_top_k, guess_chain, place_logits_rows,
     readout_features_rows, readout_project_rows, sample_rows, select_compact_rows, shape_rows,
     shortlist_token_rows,
 };
@@ -41,6 +41,7 @@ pub struct HeadKernels {
     pub(super) general_routed: HashMap<HeadBinding, GeneralRoutedKernels>,
     pub(super) banks: HashMap<(crate::planning::BankedFeedForward, crate::BankBinding), super::ExpertBankKernels>,
     pub(super) features: HashMap<HeadBinding, NativeKernel<readout_features_rows::Entry>>,
+    pub(super) projection_rht: HashMap<HeadBinding, NativeKernel<block_fwht_256::Entry>>,
     pub(super) logits: HashMap<HeadBinding, ProjectionKernels>,
     pub(super) shortlist: HashMap<HeadBinding, ShortlistReadoutKernels>,
     /// Token selection over the draft vocabulary, shared by every block.

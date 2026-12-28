@@ -443,6 +443,8 @@ mod tests {
             resident: PassLine::of(1e-5, 0.0).unwrap(),
             moves: Moves::NONE,
             baseline_dma: None,
+            baseline_resident: None,
+            baseline_contended_dma: None,
             contended_link: None,
         };
         let host = HostLines {

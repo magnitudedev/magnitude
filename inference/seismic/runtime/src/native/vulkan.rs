@@ -54,159 +54,16 @@ use seismic_vulkan::direct::{
     DirectBatch, DirectGraph, DirectGraphBuilder, DirectLaunch, DirectSubmission, Gate, HostTimeline, LaunchKind, Reached,
     Measured, Timed, TimelineAnchor, Timing, Unmeasured,
 };
+pub(crate) use seismic_vulkan::WatchdogBudget;
+#[cfg(test)]
+use seismic_vulkan::watchdog::{
+    parse_amdgpu_lockup_timeout, parse_intel_drm_timeouts, AmdgpuLockupTimeout,
+    IntelWatchdogTimeout,
+};
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::ops::Range;
 use std::sync::{Arc, Mutex, OnceLock};
-
-/// Queue-submission slicing budget derived from the OS/driver GPU watchdog
-/// timeout (`None` when the host/driver has no watchdog, e.g. headless compute
-/// GPUs with `amdgpu.lockup_timeout=0`, so whole graphs submit without
-/// artificial slicing).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct WatchdogBudget {
-    /// Target device time per queue submission (`None` = unbounded).
-    pub(crate) submission_seconds: Option<f64>,
-    /// Upper bound before a recorded division is re-divided (`None` = unbounded).
-    pub(crate) division_limit_seconds: Option<f64>,
-}
-
-impl WatchdogBudget {
-    /// Headless / watchdog-disabled budget: never splits measured launches
-    /// artificially and never re-divides recorded graphs on time alone.
-    pub(crate) const fn unbounded() -> Self {
-        Self {
-            submission_seconds: None,
-            division_limit_seconds: None,
-        }
-    }
-
-    /// Derive submission target (`timeout / 20`, 5% safety margin) and
-    /// re-division limit (`timeout / 5`, 20% safety margin) from a finite
-    /// OS/driver watchdog timeout in seconds (e.g. 2.0 s WDDM TDR -> 0.1 s / 0.4 s;
-    /// 10.0 s Linux amdgpu -> 0.5 s / 2.0 s). Returns [`Self::unbounded`] when
-    /// `timeout_s <= 0.0` or non-finite.
-    pub(crate) fn from_watchdog_seconds(timeout_s: f64) -> Self {
-        if !timeout_s.is_finite() || timeout_s <= 0.0 {
-            return Self::unbounded();
-        }
-        Self {
-            submission_seconds: Some(timeout_s / 20.0),
-            division_limit_seconds: Some(timeout_s / 5.0),
-        }
-    }
-
-    /// Process-wide detected OS/driver watchdog budget (queried once).
-    pub(crate) fn current() -> Self {
-        static BUDGET: OnceLock<WatchdogBudget> = OnceLock::new();
-        *BUDGET.get_or_init(Self::detect)
-    }
-
-    /// Derive a watchdog budget from Linux
-    /// `/sys/module/amdgpu/parameters/lockup_timeout`.
-    ///
-    /// Explicitly disabled (`0` or `0,0,...`) yields [`Self::unbounded`];
-    /// empty or unparseable sysfs values retain a conservative finite watchdog
-    /// budget because Linux `amdgpu_device.c` keeps finite scheduler timeout
-    /// defaults when `lockup_timeout` is empty/unspecified.
-    fn from_amdgpu_lockup_timeout(raw: &str) -> Self {
-        match parse_amdgpu_lockup_timeout(raw) {
-            AmdgpuLockupTimeout::FiniteSeconds(timeout_s) => Self::from_watchdog_seconds(timeout_s),
-            AmdgpuLockupTimeout::Disabled => Self::unbounded(),
-            AmdgpuLockupTimeout::Unspecified => Self::from_watchdog_seconds(2.0),
-        }
-    }
-
-    fn detect() -> Self {
-        #[cfg(target_os = "linux")]
-        {
-            // Check Linux amdgpu kernel module watchdog (`lockup_timeout`, ms;
-            // 0 = disabled/unbounded, empty = kernel default finite timeout,
-            // comma-separated per ring).
-            if let Ok(raw) = std::fs::read_to_string("/sys/module/amdgpu/parameters/lockup_timeout") {
-                return Self::from_amdgpu_lockup_timeout(&raw);
-            }
-            // Check if any DRM connector is actively connected to a display.
-            // Headless Linux compute nodes without a display watchdog need no
-            // artificial submission slicing.
-            if !linux_has_connected_drm_display() {
-                return Self::unbounded();
-            }
-            // Conservative 2.0 s fallback when a display-attached DRM driver
-            // does not expose a sysfs lockup timeout.
-            Self::from_watchdog_seconds(2.0)
-        }
-        #[cfg(target_os = "windows")]
-        {
-            // Windows WDDM TDR default is 2.0 s unless overridden in registry.
-            Self::from_watchdog_seconds(2.0)
-        }
-        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-        {
-            Self::from_watchdog_seconds(2.0)
-        }
-    }
-}
-
-/// Parsed state of Linux `/sys/module/amdgpu/parameters/lockup_timeout`.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum AmdgpuLockupTimeout {
-    /// Minimum explicit positive ring timeout, in seconds.
-    FiniteSeconds(f64),
-    /// Explicitly disabled (`0` or `0,0,...` across all specified rings).
-    Disabled,
-    /// Empty or unparseable sysfs value (kernel retains finite defaults).
-    Unspecified,
-}
-
-/// Parse Linux `/sys/module/amdgpu/parameters/lockup_timeout` (milliseconds,
-/// optionally comma-separated across `non-compute,gfx,compute,sdma` rings).
-/// Distinguishes explicitly disabled (`0`) from empty/unparseable input so
-/// empty sysfs defaults never resolve to unbounded.
-fn parse_amdgpu_lockup_timeout(raw: &str) -> AmdgpuLockupTimeout {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return AmdgpuLockupTimeout::Unspecified;
-    }
-    let mut min_ms: Option<u64> = None;
-    let mut saw_zero = false;
-    let mut saw_invalid = false;
-    for part in trimmed.split(',') {
-        let token = part.trim();
-        if token.is_empty() {
-            saw_invalid = true;
-            continue;
-        }
-        match token.parse::<u64>() {
-            Ok(0) => saw_zero = true,
-            Ok(ms) => min_ms = Some(min_ms.map_or(ms, |cur| cur.min(ms))),
-            Err(_) => saw_invalid = true,
-        }
-    }
-    if let Some(ms) = min_ms {
-        AmdgpuLockupTimeout::FiniteSeconds(ms as f64 / 1000.0)
-    } else if saw_zero && !saw_invalid {
-        AmdgpuLockupTimeout::Disabled
-    } else {
-        AmdgpuLockupTimeout::Unspecified
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn linux_has_connected_drm_display() -> bool {
-    let Ok(entries) = std::fs::read_dir("/sys/class/drm") else {
-        return false;
-    };
-    for entry in entries.flatten() {
-        let status = entry.path().join("status");
-        if let Ok(text) = std::fs::read_to_string(status) {
-            if text.trim() == "connected" {
-                return true;
-            }
-        }
-    }
-    false
-}
 
 /// Cost-tracking identity of a Vulkan launch: its pipeline and grid plus
 /// whether it belongs to a multi-round (`repeat (ROUNDS)` with `ROUNDS > 1`)
@@ -227,9 +84,15 @@ pub(crate) struct VulkanReplays {
     graphs: Replays<Divided>,
     costs: Arc<LaunchCosts<CostKey>>,
     placement: Mutex<PlacementScratch>,
+    watchdog: OnceLock<WatchdogBudget>,
 }
 
 impl VulkanReplays {
+    fn watchdog(&self, device: &seismic_vulkan::Device) -> WatchdogBudget {
+        *self
+            .watchdog
+            .get_or_init(|| WatchdogBudget::for_device(device.info()))
+    }
     /// What the graphs cost serving so far (`Replays::counts`), each
     /// division formed again (`Divided::refresh`) among the recordings.
     pub(crate) fn counts(&self) -> super::graph_replays::GraphReplays {
@@ -407,6 +270,7 @@ pub(super) fn encode(
     // run's of them a graph. A boundary ends a queue submission: the next
     // one waits on its gates' timelines, and the one it ends signals its
     // signals'.
+    let watchdog = replays.watchdog(device);
     let encoded = list.encoded();
     let Some(runs) = list.runs().filter(|_| timed.is_none()) else {
         let segments = graph_segments(list, None);
@@ -418,6 +282,7 @@ pub(super) fn encode(
                 &segments,
                 &encoded,
                 &replays.costs,
+                watchdog,
                 false,
                 &device_waits,
                 &mut submissions,
@@ -430,6 +295,7 @@ pub(super) fn encode(
                 &segments,
                 &encoded,
                 &replays.costs,
+                watchdog,
                 true,
                 &device_waits,
                 &mut submissions,
@@ -495,7 +361,7 @@ pub(super) fn encode(
         })
     })
     .map_err(EncodeFailure::uncommitted)?;
-    let mut queued = Queued::new(device, &replays.costs, observed, device_waits);
+    let mut queued = Queued::new(device, &replays.costs, watchdog, observed, device_waits);
     let issued = (|| {
         for _ in 0..repetitions {
             let mut graphs = graphed.iter().zip(&shaped).zip(&indirect_deps).zip(&taken);
@@ -510,7 +376,7 @@ pub(super) fn encode(
                             Ok(())
                         },
                         |divided| {
-                            if divided.refresh(device, list, calls.start, &replays.costs, ind_deps)? {
+                            if divided.refresh(device, list, calls.start, &replays.costs, watchdog, ind_deps)? {
                                 replays.graphs.count_recorded(&shaped.key);
                             }
                             // The launches' argument blocks as this run
@@ -573,6 +439,7 @@ impl Divided {
         list: &impl DispatchList,
         calls_start: usize,
         costs: &LaunchCosts<CostKey>,
+        budget: WatchdogBudget,
         indirect_deps: &[WeakDep],
     ) -> Result<bool, CallError> {
         let indirect_retired = self.indirect_deps.iter().any(|dep| dep.strong_count() == 0);
@@ -582,7 +449,6 @@ impl Divided {
             // recorded graph so it is re-recorded with the live `vk::Buffer`.
             self.graph = None;
         }
-        let budget = WatchdogBudget::current();
         let current = self.measured
             && self.graph.is_some()
             && self.parts.iter().all(|part| {
@@ -763,8 +629,8 @@ impl<K: Copy + Eq + Hash> LaunchCosts<K> {
     /// it could reach a watchdog) at a measured batch's cost (two
     /// timestamps and a query reset, about 5 µs on an RTX 3090) per
     /// [`SUBMISSION_SECONDS`] of device work.
-    fn measures(&self, estimate: Option<f64>) -> bool {
-        self.measures_within(estimate, WatchdogBudget::current().submission_seconds)
+    fn measures(&self, estimate: Option<f64>, budget: WatchdogBudget) -> bool {
+        self.measures_within(estimate, budget.submission_seconds)
     }
 
     fn measures_within(&self, estimate: Option<f64>, limit: Option<f64>) -> bool {
@@ -854,17 +720,18 @@ fn fits_submission_within(queued: Option<f64>, estimate: Option<f64>, limit: Opt
     }
 }
 
-fn fits_submission(queued: Option<f64>, estimate: Option<f64>) -> bool {
-    fits_submission_within(queued, estimate, WatchdogBudget::current().submission_seconds)
+fn fits_submission(queued: Option<f64>, estimate: Option<f64>, budget: WatchdogBudget) -> bool {
+    fits_submission_within(queued, estimate, budget.submission_seconds)
 }
 
 /// Parts queued into batches: consecutive parts share a queue submission
-/// while their estimated time fits [`SUBMISSION_SECONDS`]; a part of
-/// unmeasured launches is submitted alone. Each batch is committed as soon as
-/// the next part does not fit it, so the device starts on it at once.
+/// while their estimated time fits [`WatchdogBudget::submission_seconds`]; a
+/// part of unmeasured launches is submitted alone. Each batch is committed as
+/// soon as the next part does not fit it, so the device starts on it at once.
 struct Queued<'a> {
     device: &'a seismic_vulkan::Device,
     costs: &'a LaunchCosts<CostKey>,
+    watchdog: WatchdogBudget,
     /// Whether every batch is measured (the run is observed).
     observed: bool,
     open: Option<(QueueBatch, Option<f64>, Vec<(CostKey, u32)>)>,
@@ -887,12 +754,14 @@ impl<'a> Queued<'a> {
     fn new(
         device: &'a seismic_vulkan::Device,
         costs: &'a LaunchCosts<CostKey>,
+        watchdog: WatchdogBudget,
         observed: bool,
         device_waits: Vec<DeviceWait>,
     ) -> Self {
         Self {
             device,
             costs,
+            watchdog,
             observed,
             open: None,
             gates: Vec::new(),
@@ -907,7 +776,8 @@ impl<'a> Queued<'a> {
     /// ([`LaunchCosts::measures`], for its first part's `estimate`; a batch
     /// of no part has no work to learn).
     fn open(&mut self, estimate: Option<Option<f64>>) -> Result<(), CallError> {
-        let measured = self.observed || estimate.is_some_and(|estimate| self.costs.measures(estimate));
+        let measured = self.observed
+            || estimate.is_some_and(|estimate| self.costs.measures(estimate, self.watchdog));
         let mut batch = QueueBatch::new(self.device, measured).map_err(CallError::Execution)?;
         for gate in self.gates.drain(..) {
             batch.wait_timeline(&vulkan_timeline(&gate).gate, gate.value);
@@ -981,7 +851,7 @@ impl<'a> Queued<'a> {
         let joins = self
             .open
             .as_ref()
-            .is_some_and(|(_, queued, _)| fits_submission(*queued, estimate));
+            .is_some_and(|(_, queued, _)| fits_submission(*queued, estimate, self.watchdog));
         if !joins {
             self.commit()?;
             self.open(Some(estimate))?;
@@ -1113,6 +983,7 @@ fn queue_ungraphed_launch<T: Timing>(
     repeating: bool,
     barrier: bool,
     costs: &LaunchCosts<CostKey>,
+    watchdog: WatchdogBudget,
     batch: &mut DirectBatch<T>,
     queued: &mut Option<f64>,
     kinds: &mut Vec<(CostKey, u32)>,
@@ -1126,7 +997,7 @@ fn queue_ungraphed_launch<T: Timing>(
         repeating,
     };
     let estimate = costs.estimate_one(kind);
-    if !kinds.is_empty() && !fits_submission(*queued, estimate) {
+    if !kinds.is_empty() && !fits_submission(*queued, estimate, watchdog) {
         let next = new_batch()?;
         submissions.push(wrap(std::mem::replace(batch, next).commit()?));
         batch_kinds.push(std::mem::take(kinds));
@@ -1146,9 +1017,9 @@ fn queue_ungraphed_launch<T: Timing>(
 
 /// Encode an ungraphed list (timed or plain measured) into one or more queue
 /// submissions split at timeline boundaries and whenever adding the next launch
-/// would exceed [`SUBMISSION_SECONDS`] (or either the batch or launch is
-/// unmeasured, matching [`Queued`]). Returns each committed submission's launch
-/// kinds so completion teaches [`LaunchCosts`].
+/// would exceed [`WatchdogBudget::submission_seconds`] (or either the batch or
+/// launch is unmeasured, matching [`Queued`]). Returns each committed
+/// submission's launch kinds so completion teaches [`LaunchCosts`].
 #[allow(clippy::too_many_arguments)]
 fn encode_ungraphed<T: Timing>(
     list: &impl DispatchList,
@@ -1156,6 +1027,7 @@ fn encode_ungraphed<T: Timing>(
     segments: &[(Range<usize>, usize)],
     encoded: &[Vec<bool>],
     costs: &LaunchCosts<CostKey>,
+    watchdog: WatchdogBudget,
     use_asap: bool,
     device_waits: &[DeviceWait],
     submissions: &mut Issuing,
@@ -1195,6 +1067,7 @@ fn encode_ungraphed<T: Timing>(
                         repeating,
                         barrier,
                         costs,
+                        watchdog,
                         &mut batch,
                         &mut queued,
                         &mut kinds,
@@ -1211,6 +1084,7 @@ fn encode_ungraphed<T: Timing>(
                         repeating,
                         true,
                         costs,
+                        watchdog,
                         &mut batch,
                         &mut queued,
                         &mut kinds,
@@ -1413,15 +1287,17 @@ impl QueueBatch {
 
 /// Encode ordered moves (`super::moves`) as one queue submission of
 /// copies and word writes (`DirectBatch::transfer`), which the queue runs
-/// after every earlier submission and any fill copies in `after`: refused,
+/// after every earlier submission and any fill copies in `after`, with
+/// explicit host-gate handling ([`super::moves::MoveSubmitMode`]): refused,
 /// nothing submitted, where a step is refused or the submission fails.
-pub(super) fn encode_moves(
+pub(super) fn encode_moves_with(
     device: &seismic_vulkan::Device,
     device_id: u64,
     after: &[Arc<dyn crate::completion::DeviceCompletion>],
     steps: &[super::moves::MoveStep<'_>],
-) -> Result<Committed, ExecutionError> {
-    use super::moves::MoveStep;
+    mode: super::moves::MoveSubmitMode,
+) -> Result<Option<Committed>, ExecutionError> {
+    use super::moves::{MoveStep, MoveSubmitMode};
     use crate::backends::vulkan_transfer_end;
     let (mut copies, mut words) = (Vec::new(), Vec::new());
     for step in steps {
@@ -1433,7 +1309,14 @@ pub(super) fn encode_moves(
         }
     }
     let device_waits = collect_device_waits(device_id, after, &[])?;
-    let mut batch = DirectBatch::unmeasured(device)?;
+    let mut batch = match mode {
+        MoveSubmitMode::Normal => DirectBatch::unmeasured(device)?,
+        MoveSubmitMode::IfUnheld => match DirectBatch::unmeasured_if_unheld(device)? {
+            Some(batch) => batch,
+            None => return Ok(None),
+        },
+        MoveSubmitMode::NoHeldWait => DirectBatch::unmeasured_without_held_wait(device)?,
+    };
     for wait in device_waits {
         match wait.owner {
             Some(owner) => batch.wait_device_semaphore_owned(wait.semaphore, wait.value, owner),
@@ -1441,8 +1324,14 @@ pub(super) fn encode_moves(
         }
     }
     batch.transfer(&copies, &words)?;
-    let submission = QueueSubmission::Unmeasured(batch.commit()?);
-    Ok(Committed::Vulkan(VulkanSubmission::new(vec![submission], None)))
+    let submission = match mode {
+        MoveSubmitMode::Normal | MoveSubmitMode::NoHeldWait => QueueSubmission::Unmeasured(batch.commit()?),
+        MoveSubmitMode::IfUnheld => match batch.commit_if_unheld()? {
+            Some(submission) => QueueSubmission::Unmeasured(submission),
+            None => return Ok(None),
+        },
+    };
+    Ok(Some(Committed::Vulkan(VulkanSubmission::new(vec![submission], None))))
 }
 
 /// Encode a batch of byte copies on Vulkan: on `side_family` via
@@ -1558,6 +1447,23 @@ pub(super) fn encode_fill_copies(
     )))
 }
 
+/// Record measured device durations for completed submissions into launch cost
+/// feedback, skipping unmeasured submissions (`None`) and propagating any
+/// execution error (notably `ExecutionError::DeviceLost` from post-completion
+/// timestamp queries) instead of swallowing it.
+fn observe_submissions<S, K>(
+    entries: impl IntoIterator<Item = (S, K)>,
+    mut measure: impl FnMut(S) -> Option<Result<f64, ExecutionError>>,
+    mut record: impl FnMut(K, f64),
+) -> Result<(), ExecutionError> {
+    for (submission, kinds) in entries {
+        if let Some(seconds) = measure(submission) {
+            record(kinds, seconds?);
+        }
+    }
+    Ok(())
+}
+
 impl VulkanSubmission {
     fn new(submissions: Vec<QueueSubmission>, feedback: Option<Feedback>) -> Self {
         assert!(
@@ -1617,28 +1523,30 @@ impl VulkanSubmission {
         }
     }
 
-    /// Teach the launch costs once, after completion.
-    fn observe(&self) {
+    /// Teach the launch costs once, after completion, propagating any execution
+    /// error (notably `ExecutionError::DeviceLost` from post-completion
+    /// timestamp queries) so a hung submission fails immediately instead of
+    /// misattributing the device loss to a subsequent op or transfer.
+    fn observe(&self) -> Result<(), ExecutionError> {
         let VulkanSubmissionKind::Compute { submissions, feedback } = &self.kind else {
-            return;
+            return Ok(());
         };
         let Some(feedback) = feedback
             .lock()
             .expect("submission feedback lock is never poisoned")
             .take()
         else {
-            return;
+            return Ok(());
         };
-        for (submission, kinds) in submissions.iter().zip(&feedback.kinds) {
-            let seconds = match submission {
-                QueueSubmission::Measured(submission) => submission.device_seconds().ok(),
-                QueueSubmission::Timed(submission) => submission.device_seconds().ok(),
+        observe_submissions(
+            submissions.iter().zip(&feedback.kinds),
+            |submission| match submission {
+                QueueSubmission::Measured(submission) => Some(submission.device_seconds()),
+                QueueSubmission::Timed(submission) => Some(submission.device_seconds()),
                 QueueSubmission::Unmeasured(_) => None,
-            };
-            if let Some(seconds) = seconds {
-                feedback.costs.observe(kinds, seconds);
-            }
-        }
+            },
+            |kinds, seconds| feedback.costs.observe(kinds, seconds),
+        )
     }
 
     /// Whether every queue submission completed, without waiting: the last
@@ -1652,7 +1560,7 @@ impl VulkanSubmission {
                     .expect("a Vulkan submission has a queue submission")
                     .completed()?;
                 if complete {
-                    self.observe();
+                    self.observe()?;
                 }
                 Ok(complete)
             }
@@ -1666,7 +1574,24 @@ impl VulkanSubmission {
                 for submission in submissions {
                     submission.finish()?;
                 }
-                self.observe();
+                self.observe()?;
+                Ok(())
+            }
+            VulkanSubmissionKind::Fill { queue, value, .. } => {
+                while !queue.wait(*value, std::time::Duration::from_secs(1))? {}
+                Ok(())
+            }
+        }
+    }
+
+    /// Wait for every handed-over device submission through this batch to end,
+    /// ignoring transient refusals of unissued batches that never ran.
+    pub(crate) fn ended(&self) -> Result<(), ExecutionError> {
+        match &self.kind {
+            VulkanSubmissionKind::Compute { submissions, .. } => {
+                for submission in submissions {
+                    submission.ended()?;
+                }
                 Ok(())
             }
             VulkanSubmissionKind::Fill { queue, value, .. } => {
@@ -2016,7 +1941,7 @@ mod tests {
     #[test]
     fn a_batch_is_measured_once_a_submissions_worth_of_work_went_unmeasured() {
         let costs = LaunchCosts::<u32>::default();
-        assert!(costs.measures(None), "unmeasured kinds are measured");
+        assert!(costs.measures(None, WatchdogBudget::from_watchdog_seconds(2.0)), "unmeasured kinds are measured");
         assert!(!costs.measures_within(Some(0.04), Some(0.1)));
         costs.accrue(0.04);
         assert!(costs.measures_within(Some(0.03), Some(0.1)), "0.11 s went unmeasured");
@@ -2102,6 +2027,51 @@ mod tests {
             vec![0..2, 2..4]
         );
         assert_eq!(WatchdogBudget::from_amdgpu_lockup_timeout("0\n"), unbounded);
+
+        // Intel Linux DRM `xe` (`job_timeout_ms`) and `i915`
+        // (`preempt_timeout_ms` / `heartbeat_interval_ms`) watchdog parsing
+        // (Issues #693/#724):
+        assert_eq!(
+            parse_intel_drm_timeouts(&["5000\n"], &[]),
+            IntelWatchdogTimeout::FiniteSeconds(5.0)
+        );
+        let xe = WatchdogBudget::from_intel_drm_timeouts(&["5000\n"], &[], 5.0);
+        assert_eq!(xe.submission_seconds, Some(0.25));
+        assert_eq!(xe.division_limit_seconds, Some(1.0));
+
+        assert_eq!(
+            parse_intel_drm_timeouts(&[], &["640\n", "2500\n"]),
+            IntelWatchdogTimeout::FiniteSeconds(0.64)
+        );
+        let i915 = WatchdogBudget::from_intel_drm_timeouts(&[], &["640\n", "2500\n"], 0.64);
+        assert_eq!(i915.submission_seconds, Some(0.032));
+        assert_eq!(i915.division_limit_seconds, Some(0.128));
+
+        // Disabling preempt_timeout_ms (0) while keeping heartbeat_interval_ms
+        // still preserves the finite heartbeat watchdog.
+        assert_eq!(
+            parse_intel_drm_timeouts(&[], &["0\n", "2500\n"]),
+            IntelWatchdogTimeout::FiniteSeconds(2.5)
+        );
+        // Only explicit 0 across all readable engines disables the watchdog.
+        assert_eq!(
+            parse_intel_drm_timeouts(&["0\n"], &[]),
+            IntelWatchdogTimeout::Disabled
+        );
+        assert_eq!(
+            WatchdogBudget::from_intel_drm_timeouts(&["0\n"], &[], 5.0),
+            unbounded
+        );
+        // Unreadable/empty sysfs falls back to conservative finite budget
+        // instead of unbounded.
+        assert_eq!(
+            parse_intel_drm_timeouts(&[], &[]),
+            IntelWatchdogTimeout::Unspecified
+        );
+        assert_eq!(
+            WatchdogBudget::from_intel_drm_timeouts(&[], &[], 0.64),
+            WatchdogBudget::from_watchdog_seconds(0.64)
+        );
     }
 
     #[test]
@@ -2175,5 +2145,51 @@ mod tests {
         assert_eq!(costs.estimate_one(single), Some(0.002));
         assert_eq!(costs.estimate_one(repeating), None);
         assert!(!fits_submission_within(Some(0.002), costs.estimate_one(repeating), Some(0.1)));
+    }
+
+    /// Issue #571 regression: `observe_submissions` records measured durations,
+    /// cleanly skips unmeasured submissions, and propagates `DeviceLost` (or
+    /// any execution error) instead of swallowing it via `.ok()`.
+    #[test]
+    fn observe_submissions_propagates_device_lost_and_skips_unmeasured() {
+        let costs = LaunchCosts::<u32>::default();
+
+        // Healthy measured + unmeasured entries succeed and record only measured entries.
+        let entries = [
+            (Some(Ok(0.015)), vec![(1u32, 1u32)]),
+            (None, vec![(2, 1)]),
+            (Some(Ok(0.030)), vec![(3, 1)]),
+        ];
+        observe_submissions(entries, |reading| reading, |kinds, secs| {
+            costs.observe(&kinds, secs);
+        })
+        .expect("healthy and unmeasured submissions succeed");
+        assert_eq!(costs.estimate_one(1), Some(0.015));
+        assert_eq!(costs.estimate_one(2), None);
+        assert_eq!(costs.estimate_one(3), Some(0.030));
+
+        // DeviceLost from a post-completion timestamp read propagates immediately
+        // instead of being swallowed and attributed to a later submission.
+        let mut recorded = Vec::new();
+        let entries = [
+            (Some(Ok(0.01)), 10u32),
+            (
+                Some(Err(ExecutionError::DeviceLost(
+                    "vkGetQueryPoolResults: VK_NOT_READY".into(),
+                ))),
+                11,
+            ),
+            (Some(Ok(0.02)), 12),
+        ];
+        let err = observe_submissions(entries, |reading| reading, |kind, secs| {
+            recorded.push((kind, secs));
+        })
+        .expect_err("DeviceLost must propagate out of observe");
+        assert!(matches!(err, ExecutionError::DeviceLost(_)), "{err:?}");
+        assert_eq!(
+            recorded,
+            vec![(10, 0.01)],
+            "must stop observing immediately on DeviceLost"
+        );
     }
 }

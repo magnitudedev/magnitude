@@ -22,7 +22,16 @@ export function HardwarePending({ identifying = false, startingService = false }
   </div>
 }
 export function ConnectionsSkeleton() {
-  return <LoadingRegion label="Loading connections"><SkeletonLine className="mb-2 h-4 text-xs" width="140px" /><div className={pageLayout.harnessGrid}>{Array.from({length:8},(_,index) => <article className={pageLayout.harnessCard} key={index}><div className="flex flex-wrap items-center justify-between gap-3"><div className="flex min-w-0 items-center gap-3"><Skeleton className="size-8 shrink-0 rounded-lg" /><div><SkeletonLine className="h-5 w-24 text-sm" /><SkeletonLine className="mt-0.5 h-4 w-20 text-xs" /></div></div><Skeleton className="h-7 w-20" /></div></article>)}</div></LoadingRegion>
+  return <LoadingRegion label="Loading connections">
+    <div className="workspace-sectionhead"><SkeletonLine width="140px" /><Skeleton className="h-9 w-48" /></div>
+    <div className="workspace-agents">
+      {Array.from({length:8}, (_, index) => <article className="workspace-agent" key={index}>
+        <Skeleton className="size-8" />
+        <div className="workspace-identity"><SkeletonLine className="w-24" /><SkeletonLine className="h-4 w-20" /></div>
+        <Skeleton className="workspace-agent-actions h-8" />
+      </article>)}
+    </div>
+  </LoadingRegion>
 }
 export function LoginSkeleton() {
   return <LoadingRegion label="Loading login settings" className={pageLayout.settingsCard}><div className="flex items-center justify-between gap-6"><div><h2 className="font-heading text-lg">Launch at login</h2><p className="mt-2 text-sm text-slate-500">Start Magnitude in the background with its tray icon. The window stays closed.</p></div><Skeleton className="h-8 w-16 shrink-0" /></div></LoadingRegion>

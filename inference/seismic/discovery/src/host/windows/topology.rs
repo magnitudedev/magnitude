@@ -4,7 +4,7 @@
 use super::super::resolve;
 use super::Sys;
 use seismic_topology::{
-    flat_nodes, Core, Firmware, HostNode, MemoryNode, PciLocation, Processors,
+    flat_nodes, Core, DrmMemory, Firmware, HostNode, MemoryNode, PciLocation, Processors,
 };
 use std::collections::BTreeSet;
 use windows_sys::Win32::System::SystemInformation::{
@@ -259,6 +259,11 @@ pub(crate) fn pin(cpus: &[usize]) -> Result<(), String> {
 /// No device's memory node is read here.
 pub(crate) fn device_node(_sys: &impl Sys, _location: PciLocation) -> HostNode {
     HostNode::Any
+}
+
+/// Windows reads adapter memory through DXGI rather than Linux DRM sysfs.
+pub(crate) fn device_drm_memory(_sys: &impl Sys, _location: PciLocation) -> Option<DrmMemory> {
+    None
 }
 
 /// The machine's names (`seismic_topology::SystemIdentity`): the SMBIOS

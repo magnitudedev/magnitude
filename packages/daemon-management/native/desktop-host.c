@@ -14,6 +14,7 @@ void magnitude_register_windows_pipes(napi_env env, napi_value exports);
 void magnitude_register_windows_jobs(napi_env env, napi_value exports);
 void magnitude_register_windows_observers(napi_env env, napi_value exports);
 void magnitude_register_windows_updates(napi_env env, napi_value exports);
+void magnitude_register_windows_proxy(napi_env env, napi_value exports);
 #else
 #include <errno.h>
 #include <fcntl.h>
@@ -217,10 +218,21 @@ static napi_value acquire(napi_env env, napi_callback_info info) {
 #ifdef _WIN32
   WCHAR *path = private_path(env, arg);
   if (!path) { free(lock); return NULL; }
-  DWORD opened = magnitude_open_private_lock(path, &lock->handle, &lock->directory);
+  WCHAR detail[512];
+  DWORD opened = magnitude_open_private_lock_detail(path, &lock->handle, &lock->directory, detail, 512);
   free(path);
   if (opened) {
-    free(lock); return failure(env, "Unsafe or inaccessible private ownership directory or lock");
+    free(lock);
+    if (detail[0]) {
+      char utf8[768];
+      char message[896];
+      int encoded = WideCharToMultiByte(CP_UTF8, 0, detail, -1, utf8, (int)sizeof(utf8), NULL, NULL);
+      if (encoded > 1 && snprintf(message, sizeof(message),
+          "Unsafe or inaccessible private ownership directory or lock: %s", utf8) > 0) {
+        return failure(env, message);
+      }
+    }
+    return failure(env, "Unsafe or inaccessible private ownership directory or lock");
   }
   OVERLAPPED overlap = {0};
   if (!LockFileEx(lock->handle, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
@@ -503,6 +515,7 @@ static napi_value init(napi_env env, napi_value exports) {
   magnitude_register_windows_jobs(env, exports);
   magnitude_register_windows_observers(env, exports);
   magnitude_register_windows_updates(env, exports);
+  magnitude_register_windows_proxy(env, exports);
   #endif
   magnitude_register_application_memory(env, exports);
   #ifdef __APPLE__

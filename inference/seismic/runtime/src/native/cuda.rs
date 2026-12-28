@@ -163,7 +163,7 @@ pub(super) fn encode(
             )));
         };
         batch
-            .follow_event(event)
+            .follow_event(&event)
             .map_err(|error| EncodeFailure::uncommitted(CallError::Execution(error)))?;
     }
     let is_whole_step = work.list.has_cuda_external_ops();
@@ -243,16 +243,33 @@ pub(super) fn encode(
 /// device addresses `address` names: refused where none of them was
 /// issued.
 ///
+/// For [`super::moves::MoveSubmitMode::IfUnheld`] (`Slots::adopt` Phase 2
+/// copies), atomically checks inside `device.native.order` via non-blocking
+/// [`seismic_cuda::Device::try_drain_host_gated_flights`] that no host-gated
+/// `WAIT_VALUE_32` flight is active before enqueueing `MoveStep::Copy` (so
+/// `AdoptFence` is never trapped behind a parked host gate, while preserving
+/// strict lock order `device.native.order < StackGrowth::memory_gate`).
+/// Ordinary table repoints (`MoveSubmitMode::Normal`, `NoHeldWait`) enqueue
+/// asynchronously without touching `memory_gate`.
+///
 /// # Panics
 /// Where issuing failed after a step was issued (`super::moves::submit`).
-pub(super) fn encode_moves(
+pub(super) fn encode_moves_with(
     device: &seismic_cuda::Device,
     after: &[Arc<dyn DeviceCompletion>],
     steps: &[super::moves::MoveStep<'_>],
+    mode: super::moves::MoveSubmitMode,
     address: impl Fn(&Arc<Allocation>, u64) -> u64,
-) -> Result<Committed, ExecutionError> {
-    use super::moves::MoveStep;
-    let _no_host_gated = device.drain_host_gated_flights();
+) -> Result<Option<Committed>, ExecutionError> {
+    use super::moves::{MoveStep, MoveSubmitMode};
+    let _no_host_gated = match mode {
+        MoveSubmitMode::IfUnheld => match device.try_drain_host_gated_flights() {
+            Some(guard) => Some(guard),
+            None => return Ok(None),
+        },
+        MoveSubmitMode::Normal | MoveSubmitMode::NoHeldWait => None,
+    };
+    let copies_only = !steps.iter().any(|step| matches!(step, MoveStep::Word { .. }));
     let mut batch = DirectBatch::unobserved(device, NativeStream::Compute)?;
     follow_fences(&mut batch, after)?;
     for (index, step) in steps.iter().enumerate() {
@@ -263,17 +280,45 @@ pub(super) fn encode_moves(
             MoveStep::Word { destination, offset, value } => batch.write_u64(address(destination, offset), value),
         };
         if let Err(error) = issued {
-            assert!(index == 0, "invariant violated: ordered moves failed after {index} of them were issued: {error}");
-            // Only waits on the fill stream were issued: the batch ends
-            // behind them.
-            drop(batch.abandon());
-            return Err(error);
+            if index == 0 {
+                // Only waits on the fill stream were issued: the batch ends
+                // behind them.
+                drop(batch.abandon());
+                return Err(error);
+            }
+            if copies_only {
+                // Phase 2 of `Slots::adopt` copies into unreferenced destination
+                // granules without touching live table pointers. Drain any
+                // already-enqueued copies before returning `Err(error)` so the
+                // caller can safely release destination granules under OOM (#634).
+                match batch.abandon() {
+                    Ok(Some(submission)) => {
+                        if submission.finish().is_err() {
+                            let _ = device.drain();
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(_) => {
+                        let _ = device.drain();
+                    }
+                }
+                return Err(error);
+            }
+            panic!("invariant violated: ordered moves failed after {index} of them were issued: {error}");
         }
     }
-    let committed = batch
-        .commit()
-        .unwrap_or_else(|error| panic!("invariant violated: ordered moves were issued but their end was not recorded: {error}"));
-    Ok(Committed::Cuda(committed))
+    let committed = match batch.commit() {
+        Ok(committed) => committed,
+        Err(error) if copies_only => {
+            // `DirectBatch::commit` (`end(true)`) already synchronized the
+            // stream when event recording failed, so no copy remains in flight.
+            return Err(error);
+        }
+        Err(error) => {
+            panic!("invariant violated: ordered moves were issued but their end was not recorded: {error}");
+        }
+    };
+    Ok(Some(Committed::Cuda(committed)))
 }
 
 /// Encode a batch of host-to-device (`cuMemcpyHtoDAsync`) and device-to-device
@@ -592,8 +637,13 @@ fn issue_whole_sequence(
                     &whole_shaped,
                     identity,
                     |graph, update| {
-                        if update == ReplayUpdate::Launches {
-                            bind_whole_sequence(device, graph, list, &runs, encoded)?;
+                        match update {
+                            ReplayUpdate::Launches => {
+                                bind_whole_sequence(device, graph, list, &runs, encoded)?;
+                            }
+                            ReplayUpdate::WordsOnly => {
+                                bind_whole_sequence_mem_ops(graph, list, &runs)?;
+                            }
                         }
                         Ok(())
                     },
@@ -612,11 +662,15 @@ fn issue_whole_sequence(
 /// Compute the exact [`GraphCensus`] required to record `list` as one
 /// whole-sequence CUDA graph (`None` if `list` is ineligible or overflows).
 pub(super) fn whole_sequence_census(list: &impl DispatchList) -> Option<GraphCensus> {
-    if list.has_timelines() {
-        return None;
-    }
     let runs = list.runs().filter(|runs| {
-        !runs.is_empty() && !runs.iter().any(|run| run.launched || !run.timelines.is_empty())
+        !runs.is_empty()
+            && !runs.iter().any(|run| {
+                run.launched
+                    || run
+                        .timelines
+                        .iter()
+                        .any(|&(_, node)| !matches!(node, TimelineNode::Wait | TimelineNode::Signal))
+            })
     })?;
     let seq_launches: u64 = runs
         .iter()
@@ -632,7 +686,7 @@ pub(super) fn whole_sequence_census(list: &impl DispatchList) -> Option<GraphCen
             })
             .count() as u64
         + (0..=list.count())
-            .map(|b| list.cuda_external_ops(b).len() as u64)
+            .map(|b| (list.cuda_external_ops(b).len() + list.timelines(b).len()) as u64)
             .sum::<u64>();
     GraphCensus::launch(0)
         .times(seq_launches)
@@ -1035,22 +1089,46 @@ fn shaped_whole_sequence(
         launch_bound.extend(super::encoded_words(encoded, run.calls.clone()));
         extend_buffer_bindings(list, run.calls.clone(), &mut launch_bound, &mut push_dep);
     }
+    let mut word_bound = Vec::new();
     for boundary in 0..=list.count() {
         for op in list.cuda_external_ops(boundary) {
-            op.encode_binding_words(&mut launch_bound);
+            op.encode_split_binding_words(&mut launch_bound, &mut word_bound);
         }
     }
 
     Shaped {
         key,
         launch_bound,
-        word_bound: Vec::new(),
+        word_bound,
         deps,
     }
 }
 
-/// Record ONE whole-sequence `DirectGraph` containing all runs in `runs` and
-/// all `DirectExternalOp`s at their boundaries in `0..=list.count()`.
+fn record_whole_sequence_boundary(
+    builder: &mut DirectGraphBuilder,
+    dag: &mut super::hazard::DagOrder,
+    list: &impl DispatchList,
+    boundary: usize,
+    nodes: usize,
+) -> Result<(), ExecutionError> {
+    for op in list.cuda_external_ops(boundary) {
+        builder.external_op(op.clone())?;
+        dag.reset(nodes);
+    }
+    for operation in list.timelines(boundary) {
+        let (word, value) = cuda_timeline_word(operation);
+        match operation.action {
+            TimelineAction::Wait => builder.wait_word(word, value)?,
+            TimelineAction::Signal => builder.write_word(word, value)?,
+        }
+        dag.reset(nodes);
+    }
+    Ok(())
+}
+
+/// Record ONE whole-sequence `DirectGraph` containing all runs in `runs`,
+/// all `DirectExternalOp`s, and all `Wait`/`Signal` timeline word ops at
+/// their boundaries in `0..=list.count()`.
 fn record_whole_sequence(
     device: &seismic_cuda::Device,
     list: &impl DispatchList,
@@ -1068,10 +1146,7 @@ fn record_whole_sequence(
 
     for run in runs {
         for index in run.calls.clone() {
-            for op in list.cuda_external_ops(index) {
-                builder.external_op(op.clone())?;
-                dag.reset(nodes);
-            }
+            record_whole_sequence_boundary(&mut builder, &mut dag, list, index, nodes)?;
             if index == run.calls.start && run.mirrors_upload {
                 if let Some((host, device_alloc, bytes)) = list.upload_mirror(index) {
                     let src_host = host
@@ -1109,10 +1184,7 @@ fn record_whole_sequence(
             }
         }
     }
-    for op in list.cuda_external_ops(list.count()) {
-        builder.external_op(op.clone())?;
-        dag.reset(nodes);
-    }
+    record_whole_sequence_boundary(&mut builder, &mut dag, list, list.count(), nodes)?;
     builder.instantiate()
 }
 
@@ -1182,6 +1254,39 @@ fn bind_whole_sequence(
         ext_idx += 1;
     }
     assert_eq!(node, graph.nodes(), "whole-sequence launches match graph nodes");
+    assert_eq!(ext_idx, graph.external_ops(), "whole-sequence external ops match graph nodes");
+    Ok(())
+}
+
+/// Tier-2 `ReplayUpdate::WordsOnly` fast path for whole-sequence graphs: update
+/// only `BatchMemOp` external-op nodes whose monotonic wait/write words changed,
+/// skipping all kernel and upload node rebinding.
+fn bind_whole_sequence_mem_ops(
+    graph: &mut DirectGraph,
+    list: &impl DispatchList,
+    runs: &[super::PlanRun],
+) -> Result<(), CallError> {
+    let mut ext_idx = 0usize;
+    for run in runs {
+        for index in run.calls.clone() {
+            for op in list.cuda_external_ops(index) {
+                if op.is_batch_mem_op() {
+                    graph
+                        .bind_external_op(ext_idx, op)
+                        .map_err(CallError::Execution)?;
+                }
+                ext_idx += 1;
+            }
+        }
+    }
+    for op in list.cuda_external_ops(list.count()) {
+        if op.is_batch_mem_op() {
+            graph
+                .bind_external_op(ext_idx, op)
+                .map_err(CallError::Execution)?;
+        }
+        ext_idx += 1;
+    }
     assert_eq!(ext_idx, graph.external_ops(), "whole-sequence external ops match graph nodes");
     Ok(())
 }
@@ -1483,7 +1588,7 @@ fn launch_direct_segment(
 pub(super) fn launch_on_transfer(
     queue: &seismic_cuda::transfer::TransferQueue,
     value: u32,
-    wait_events: &[&seismic_cuda::Event],
+    wait_events: &[Arc<seismic_cuda::PooledEvent>],
     record_event: bool,
     list: &impl DispatchList,
 ) -> Result<Option<Arc<seismic_cuda::PooledEvent>>, seismic_cuda::transfer::CopyError> {
@@ -1812,17 +1917,35 @@ pub(super) fn cuda_submission(fence: &dyn DeviceCompletion) -> &DirectSubmission
     submission
 }
 
+fn cuda_word_for(timeline: &super::timeline::TimelineInner, action: TimelineAction) -> &HostWord {
+    let TimelineKind::Cuda(timeline) = timeline.kind() else {
+        unreachable!("a run binds timelines of its own device");
+    };
+    match action {
+        TimelineAction::Wait => &timeline.gate,
+        TimelineAction::Signal => &timeline.reached,
+    }
+}
+
 /// A timeline operation's CUDA host word (a gate's for a wait, a signal's
 /// reached word for a signal) and its low 32-bit value (`timeline`).
 fn cuda_timeline_word(operation: &TimelineOperation) -> (&HostWord, u32) {
-    let TimelineKind::Cuda(timeline) = operation.timeline.kind() else {
-        unreachable!("a run binds timelines of its own device");
-    };
-    let word = match operation.action {
-        TimelineAction::Wait => &timeline.gate,
-        TimelineAction::Signal => &timeline.reached,
-    };
-    (word, operation.value as u32)
+    (
+        cuda_word_for(&operation.timeline, operation.action),
+        operation.value as u32,
+    )
+}
+
+/// Rebind word-operation node `index` of a compiled whole-step `DirectGraph`
+/// to `timeline` and `value` for the next launch.
+pub(super) fn bind_whole_sequence_word(
+    graph: &mut DirectGraph,
+    index: usize,
+    timeline: &super::timeline::TimelineInner,
+    action: TimelineAction,
+    value: u64,
+) -> Result<(), ExecutionError> {
+    graph.bind_word(index, cuda_word_for(timeline, action), value as u32)
 }
 
 /// A stamp's CUDA stamps.

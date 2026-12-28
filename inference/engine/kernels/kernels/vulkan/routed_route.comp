@@ -57,5 +57,5 @@ void routed_route_select() {
     bool live;
     if (!seismic_steer(live, placed < SEISMIC_DIM_M))
         return;
-    route_select_row(SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_LOGITS), live ? placed : SEISMIC_DIM_M - 1ul, live);
+    ROUTE_SELECT_ROW(SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_LOGITS), live ? placed : SEISMIC_DIM_M - 1ul, live);
 }

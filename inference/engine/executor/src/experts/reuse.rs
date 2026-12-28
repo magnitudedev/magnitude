@@ -181,6 +181,23 @@ impl Rows {
         }
     }
 
+    /// Mask out any expert outside `[start, end)` after true top-`k` / softmax
+    /// scoring so EP-sharded ranks record exact probabilities for owned experts
+    /// and never pollute `History`, `Calibration`, or `Reuse` with unowned ones.
+    pub(crate) fn restrict_owned(&mut self, start: usize, end: usize) {
+        let rows = self.depths.len();
+        let experts = self.experts;
+        for row in 0..rows {
+            let base = row * experts;
+            for expert in 0..experts {
+                if !(start..end).contains(&expert) {
+                    self.priors[base + expert] = 0.0;
+                    self.chosen[base + expert] = false;
+                }
+            }
+        }
+    }
+
     /// Effective number of token rows that contributed to this sample (at least 1).
     pub(super) fn contributing_rows(&self) -> f64 {
         self.contributing_rows.max(1.0)
@@ -254,12 +271,24 @@ pub struct StepKeys {
     pub verifies: bool,
     pub positions: Arc<[(u64, u64)]>,
     pub layers: Vec<Vec<f32>>,
+    /// Per-layer static EP owned expert range `[start, end)` on `P >= 2` ranks;
+    /// `None` when unsharded (`P = 1`).
+    pub layer_owned: Option<Arc<[Option<(usize, usize)>]>>,
 }
 
 impl StepKeys {
-    /// `layer`'s rows as placement reads them ([`Rows::of`]).
+    /// `layer`'s rows as placement reads them ([`Rows::of`]), masked to this
+    /// rank's statically owned expert range when EP-sharded.
     pub fn rows(&self, layer: usize) -> Rows {
-        Rows { verifies: self.verifies, ..Rows::of(self.choices, &self.depths, &self.layers[layer]) }
+        let mut rows = Rows { verifies: self.verifies, ..Rows::of(self.choices, &self.depths, &self.layers[layer]) };
+        if let Some((start, end)) = self
+            .layer_owned
+            .as_deref()
+            .and_then(|ranges| ranges.get(layer).copied().flatten())
+        {
+            rows.restrict_owned(start, end);
+        }
+        rows
     }
 
     /// Filter `self` to only rows where `keep[row]` is true, stripping rejected
@@ -296,6 +325,7 @@ impl StepKeys {
             verifies: self.verifies,
             positions: self.positions.clone(),
             layers,
+            layer_owned: self.layer_owned.clone(),
         }
     }
 }
@@ -2706,6 +2736,7 @@ pub(super) mod tests {
             verifies: true,
             positions: Arc::from([(1, 10)]),
             layers: vec![[keys(8, &[0]), keys(8, &[1]), keys(8, &[2]), keys(8, &[3])].concat()],
+            layer_owned: None,
         };
         // Verdict: accepted = 1 -> rows 0 and 1 are accepted, rows 2 and 3 are rejected.
         let filtered = full_keys.filter_rows(&[true, true, false, false]);
@@ -2896,6 +2927,7 @@ pub(super) mod tests {
                     keys(experts, &[c4]),
                 ]
                 .concat()],
+                layer_owned: None,
             };
             let mut chosen = vec![0, c1, c2, c3, c4];
             chosen.sort_unstable();
@@ -2922,6 +2954,7 @@ pub(super) mod tests {
                 keys(experts, &[63]),
             ]
             .concat()],
+            layer_owned: None,
         };
         reuse.read(
             &RoutedRead { sequence: 7, layer: 0, experts: vec![59, 60, 61, 62, 63], choices: 1 },
@@ -2960,5 +2993,43 @@ pub(super) mod tests {
         // 32K-token unrelated prompt converges to ~1.0 (no arbitrary 0.85 ceiling!).
         let w_long = Reuse::test_prompt_seed_weight(32_768.0 * 8.0, 8.0, tau_64);
         assert!(w_long > 0.998 && w_long < 1.0);
+    }
+
+    #[test]
+    fn step_keys_rows_masks_unowned_experts_preserving_owned_priors() {
+        let experts = 8;
+        let raw_keys = vec![1.0, 4.0, 2.0, 0.5, 3.5, 1.5, 5.0, 0.2];
+        let unmasked = StepKeys {
+            choices: 2,
+            depths: vec![0],
+            verifies: false,
+            positions: Arc::from([(1, 0)]),
+            layers: vec![raw_keys.clone()],
+            layer_owned: None,
+        }
+        .rows(0);
+        let masked = StepKeys {
+            choices: 2,
+            depths: vec![0],
+            verifies: false,
+            positions: Arc::from([(1, 0)]),
+            layers: vec![raw_keys],
+            layer_owned: Some(Arc::from([Some((4, 8))])),
+        }
+        .rows(0);
+
+        let (raw_priors, raw_chosen) = unmasked.at(0).expect("depth 0");
+        let (masked_priors, masked_chosen) = masked.at(0).expect("depth 0");
+        // Unowned [0..4) are zeroed and unchosen.
+        for e in 0..4 {
+            assert_eq!(masked_priors[e], 0.0, "unowned expert {e} prior must be zero");
+            assert!(!masked_chosen[e], "unowned expert {e} must not be marked chosen");
+        }
+        // Owned [4..8) preserve exact full-softmax priors and chosen bits.
+        for e in 4..8 {
+            assert_eq!(masked_priors[e], raw_priors[e], "owned expert {e} prior must be preserved");
+            assert_eq!(masked_chosen[e], raw_chosen[e], "owned expert {e} chosen flag must be preserved");
+        }
+        assert_eq!(masked.row_experts(0), vec![6], "only top-2 chosen expert inside [4..8) remains");
     }
 }

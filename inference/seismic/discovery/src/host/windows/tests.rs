@@ -1,6 +1,9 @@
 use super::super::{beyond, ColdPages, Limit, PressureLevel, ProcessLimitKind, Supply};
 use super::limits::job_limits;
-use super::memory::{windows_floor, Counters};
+use super::memory::{
+    commit_headroom, compute_pagefile_expansion_room, pagefile_disk_reserve, parse_pagefile_policy,
+    volume_root, windows_floor, Counters, PagefilePolicy, PagefileVolumeState,
+};
 use super::*;
 use seismic_topology::{flat_nodes, CacheSize, HostNode, PciLocation};
 use windows_sys::Win32::System::JobObjects::{
@@ -26,6 +29,7 @@ struct Machine {
     smbios: Option<Vec<u8>>,
     parallelism: NonZeroUsize,
     build: u32,
+    pagefile_expansion: u64,
 }
 
 impl Machine {
@@ -57,6 +61,7 @@ impl Machine {
             smbios: None,
             parallelism: NonZeroUsize::new(4).unwrap(),
             build: 26100,
+            pagefile_expansion: 0,
         }
     }
 
@@ -128,6 +133,9 @@ impl Sys for Machine {
     }
     fn parallelism(&self) -> NonZeroUsize {
         self.parallelism
+    }
+    fn pagefile_expansion_room(&self, _total_phys: u64) -> u64 {
+        self.pagefile_expansion
     }
 }
 
@@ -240,6 +248,7 @@ fn a_job_commit_limit_bounds_the_scope() {
             limit_bytes: 8 * GB,
             used_bytes: 6 * GB,
             reclaimable_bytes: 0,
+            floor_bytes: 0,
         }]
     );
     let sample = sample(&machine);
@@ -271,6 +280,7 @@ fn a_job_working_set_limit_is_a_physical_scope() {
             limit_bytes: 5 * GB,
             used_bytes: 2 * GB,
             reclaimable_bytes: 0,
+            floor_bytes: 0,
         }]
     );
     let sample = sample(&machine);
@@ -448,4 +458,361 @@ fn retry_insufficient_buffer_terminates_on_persistent_error() {
     });
     assert_eq!(attempts, MAX_BUFFER_ATTEMPTS);
     assert_eq!(result.unwrap_err().raw_os_error(), Some(insufficient));
+}
+
+/// Issue #460 Part A: when WDDM `cuMemAlloc` leaves Windows' lazy
+/// `ullAvailPageFile` near `windows_floor` while physical Standby RAM and
+/// auto-expandable pagefile room are abundant, `HostSample` keeps full
+/// physical supply and `PressureLevel::Normal` instead of collapsing to 0.
+#[test]
+fn wddm_lazy_pagefile_expansion_preserves_physical_supply_and_normal_pressure() {
+    let mut machine = Machine::new();
+    machine.status.ullTotalPhys = 48 * GB;
+    machine.status.ullAvailPhys = 20 * GB;
+    // Lazy Windows watermark right after +21.4 GiB WDDM `cuMemAlloc`:
+    // `ullAvailPageFile` is only 459 MiB, while Standby holds 20 GiB and
+    // system-managed `pagefile.sys` can still expand by 80 GiB.
+    machine.status.ullAvailPageFile = 459 * MB;
+    machine.counters = Some(Counters {
+        free_zero: 2 * MB,
+        standby_core: 512 * MB,
+        standby_reclaimable: 20 * GB,
+    });
+    machine.pagefile_expansion = 80 * GB;
+
+    let floor = windows_floor(48 * GB);
+    let taken = sample(&machine);
+    assert_eq!(taken.pressure, Some(PressureLevel::Normal));
+    assert_eq!(taken.supply.free_beyond_target, beyond(2 * MB, floor));
+    assert_eq!(taken.supply.clean_cache, 20 * GB);
+    assert_eq!(
+        taken.supply.balance(),
+        (20 * GB + 2 * MB - floor) as i64,
+        "expandable pagefile room must prevent lazy ullAvailPageFile from collapsing Standby supply"
+    );
+    assert_eq!(
+        commit_headroom(&machine),
+        Some((459 * MB + 80 * GB) - floor),
+        "WDDM virtual commit headroom includes expandable pagefile capacity"
+    );
+}
+
+/// Issue #460 Part A: even under a hard commit ceiling (fixed/disabled pagefile,
+/// `pagefile_expansion = 0`) when `free_zero < windows_floor` (Windows' normal
+/// Standby-heavy state), `sample()` must NOT double-subtract `windows_floor`
+/// and fabricate a negative `FloorShort` balance while `ullAvailPageFile > floor`.
+#[test]
+fn hard_commit_bound_never_double_subtracts_floor_when_free_zero_is_small() {
+    let mut machine = Machine::new();
+    machine.status.ullTotalPhys = 48 * GB;
+    machine.status.ullAvailPhys = 20 * GB;
+    let floor = windows_floor(48 * GB); // 384 MiB
+    // Hard commit ceiling leaves 60 MiB above `floor` (`free_zero = 2 MiB < floor`).
+    machine.status.ullAvailPageFile = floor + 60 * MB;
+    machine.counters = Some(Counters {
+        free_zero: 2 * MB,
+        standby_core: 512 * MB,
+        standby_reclaimable: 20 * GB,
+    });
+    machine.pagefile_expansion = 0;
+
+    let taken = sample(&machine);
+    assert_eq!(taken.supply.free_beyond_target, 0);
+    assert_eq!(taken.supply.clean_cache, 60 * MB);
+    assert_eq!(
+        taken.supply.balance(),
+        (60 * MB) as i64,
+        "positive commit room above floor must never turn negative via double floor subtraction"
+    );
+    assert_eq!(taken.supply.total(), 60 * MB);
+    assert_eq!(taken.pressure, Some(PressureLevel::Normal));
+    assert_eq!(commit_headroom(&machine), Some(60 * MB));
+
+    // Once hard commit actually falls below `floor`, balance goes negative by the exact deficit
+    // and proactive pressure triggers.
+    machine.status.ullAvailPageFile = floor - 100 * MB;
+    let short = sample(&machine);
+    assert_eq!(short.supply.free_beyond_target, -(100 * MB as i64));
+    assert_eq!(short.supply.clean_cache, 0);
+    assert_eq!(short.supply.balance(), -(100 * MB as i64));
+    assert_eq!(short.pressure, Some(PressureLevel::Warn));
+    assert_eq!(commit_headroom(&machine), Some(0));
+
+    machine.status.ullAvailPageFile = floor / 2;
+    let critical = sample(&machine);
+    assert_eq!(critical.pressure, Some(PressureLevel::Critical));
+    assert_eq!(commit_headroom(&machine), Some(0));
+}
+
+/// A Windows Job Object commit limit cannot be raised by expanding `pagefile.sys`:
+/// `pagefile_expansion` must be ignored inside a job commit limit for both
+/// `sample()` and `commit_headroom()`.
+#[test]
+fn job_commit_limit_ignores_pagefile_expansion() {
+    let mut machine = Machine::new()
+        .in_job(JOB_OBJECT_LIMIT_JOB_MEMORY, |job| {
+            job.JobMemoryLimit = 8 * GB as usize
+        });
+    machine.status.ullTotalPageFile = 8 * GB;
+    machine.status.ullAvailPageFile = 2 * GB;
+    machine.pagefile_expansion = 100 * GB;
+
+    let taken = sample(&machine);
+    assert_eq!((taken.total, taken.supply.total()), (8 * GB, 2 * GB));
+    assert_eq!(commit_headroom(&machine), Some(2 * GB));
+
+    // Per-process job commit limit bounds `commit_headroom` even when system
+    // `ullAvailPageFile` is larger.
+    let mut proc_limited = Machine::new()
+        .in_job(JOB_OBJECT_LIMIT_PROCESS_MEMORY, |job| {
+            job.ProcessMemoryLimit = 4 * GB as usize
+        });
+    proc_limited.process.PagefileUsage = 3 * GB as usize;
+    proc_limited.pagefile_expansion = 100 * GB;
+    assert_eq!(commit_headroom(&proc_limited), Some(GB));
+}
+
+/// Parsing and sizing of Windows `PagingFiles` / `ExistingPageFiles` entries
+/// across auto-managed, explicit system-managed, custom growable, fixed-size,
+/// disabled, multi-drive, and disk-constrained configurations.
+#[test]
+fn pagefile_policy_parsing_and_expansion_room() {
+    assert_eq!(
+        parse_pagefile_policy(r"?:\pagefile.sys"),
+        Some(PagefilePolicy {
+            path: None,
+            max_bytes: None,
+        })
+    );
+    assert_eq!(
+        parse_pagefile_policy(r"?:\pagefile.sys 0 0"),
+        Some(PagefilePolicy {
+            path: None,
+            max_bytes: None,
+        })
+    );
+    assert_eq!(
+        parse_pagefile_policy(r"?\pagefile.sys"),
+        Some(PagefilePolicy {
+            path: None,
+            max_bytes: None,
+        })
+    );
+    assert_eq!(
+        parse_pagefile_policy(r"D:\pagefile.sys 0 0"),
+        Some(PagefilePolicy {
+            path: Some(r"D:\pagefile.sys".into()),
+            max_bytes: None,
+        })
+    );
+    assert_eq!(
+        parse_pagefile_policy(r"C:\pagefile.sys 4096 32768"),
+        Some(PagefilePolicy {
+            path: Some(r"C:\pagefile.sys".into()),
+            max_bytes: Some(32 * GB),
+        })
+    );
+    assert_eq!(
+        parse_pagefile_policy(r"C:\My Dir\pagefile.sys 8192 8192"),
+        Some(PagefilePolicy {
+            path: Some(r"C:\My Dir\pagefile.sys".into()),
+            max_bytes: Some(8 * GB),
+        })
+    );
+    assert_eq!(volume_root(r"d:\pagefile.sys"), Some(r"D:\".into()));
+    assert_eq!(volume_root("relative.sys"), None);
+
+    // 1. Disabled pagefile ("No paging file") -> 0 expansion room.
+    assert_eq!(
+        compute_pagefile_expansion_room(48 * GB, &[], &[r"\??\C:\pagefile.sys".into()], |_, _| {
+            unreachable!("empty PagingFiles must not query disk")
+        }),
+        0
+    );
+
+    // 2. Wildcard `?:\pagefile.sys` (Windows 10/11 default automatic pagefile)
+    // and legacy `?\pagefile.sys` on 1 TiB C: drive (200 GiB free), 48 GiB RAM,
+    // current pagefile 20 GiB -> system cap = min(144 GiB, 1024/8 = 128 GiB) = 128 GiB
+    // -> room = 108 GiB.
+    for wildcard in [r"?:\pagefile.sys", r"?\pagefile.sys"] {
+        let auto_room = compute_pagefile_expansion_room(
+            48 * GB,
+            &[wildcard.into()],
+            &[r"\??\C:\pagefile.sys".into()],
+            |path, root| {
+                assert_eq!(path, r"C:\pagefile.sys");
+                assert_eq!(root, r"C:\");
+                Some(PagefileVolumeState {
+                    current_bytes: 20 * GB,
+                    volume_free_bytes: 200 * GB,
+                    volume_total_bytes: 1024 * GB,
+                })
+            },
+        );
+        assert_eq!(auto_room, 108 * GB, "wildcard {wildcard}");
+    }
+
+    // 2b. Windows 11 Strix Halo asymmetric BIOS split (96 GiB BIOS VRAM +
+    // 32 GiB OS RAM) with default `?:\pagefile.sys` currently at 4 GiB on a
+    // 1 TiB NVMe (200 GiB free): system cap = min(3 * 32 GiB = 96 GiB, 128 GiB)
+    // = 96 GiB -> 92 GiB expansion room (#568).
+    let strix_halo_room = compute_pagefile_expansion_room(
+        32 * GB,
+        &[r"?:\pagefile.sys".into()],
+        &[r"\??\C:\pagefile.sys".into()],
+        |path, root| {
+            assert_eq!(path, r"C:\pagefile.sys");
+            assert_eq!(root, r"C:\");
+            Some(PagefileVolumeState {
+                current_bytes: 4 * GB,
+                volume_free_bytes: 200 * GB,
+                volume_total_bytes: 1024 * GB,
+            })
+        },
+    );
+    assert_eq!(strix_halo_room, 92 * GB);
+
+    // 3. Explicit `D:\pagefile.sys 0 0` on 360 GiB D: (293 GiB free), 110 GiB RAM,
+    // current 16 GiB -> system cap = min(330 GiB, 360/8 = 45 GiB) = 45 GiB -> room = 29 GiB.
+    let explicit_sys = compute_pagefile_expansion_room(
+        110 * GB,
+        &[r"D:\pagefile.sys 0 0".into()],
+        &[r"\??\D:\pagefile.sys".into()],
+        |_, _| {
+            Some(PagefileVolumeState {
+                current_bytes: 16 * GB,
+                volume_free_bytes: 293 * GB,
+                volume_total_bytes: 360 * GB,
+            })
+        },
+    );
+    assert_eq!(explicit_sys, 29 * GB);
+
+    // 4. Fixed pagefile (`8192 8192`) already at 8 GiB -> 0 room.
+    let fixed_room = compute_pagefile_expansion_room(
+        48 * GB,
+        &[r"C:\pagefile.sys 8192 8192".into()],
+        &[r"\??\C:\pagefile.sys".into()],
+        |_, _| {
+            Some(PagefileVolumeState {
+                current_bytes: 8 * GB,
+                volume_free_bytes: 200 * GB,
+                volume_total_bytes: 1024 * GB,
+            })
+        },
+    );
+    assert_eq!(fixed_room, 0);
+
+    // 5. Custom growable (`4096 32768`) currently at 12 GiB -> 20 GiB room,
+    // bounded by free disk space minus `pagefile_disk_reserve`.
+    let custom_room = compute_pagefile_expansion_room(
+        48 * GB,
+        &[r"C:\pagefile.sys 4096 32768".into()],
+        &[],
+        |_, _| {
+            Some(PagefileVolumeState {
+                current_bytes: 12 * GB,
+                volume_free_bytes: 10 * GB,
+                volume_total_bytes: 500 * GB,
+            })
+        },
+    );
+    assert_eq!(pagefile_disk_reserve(500 * GB), 4 * GB);
+    assert_eq!(custom_room, 6 * GB);
+
+    // 6. Nearly-full disk (free <= disk_reserve) -> 0 expansion room.
+    let full_disk = compute_pagefile_expansion_room(
+        48 * GB,
+        &[r"C:\pagefile.sys 0 0".into()],
+        &[],
+        |_, _| {
+            Some(PagefileVolumeState {
+                current_bytes: 8 * GB,
+                volume_free_bytes: 3 * GB,
+                volume_total_bytes: 500 * GB,
+            })
+        },
+    );
+    assert_eq!(full_disk, 0);
+}
+
+/// User `reserve_bytes` deducts cleanly beyond `windows_floor` from both physical
+/// supply and pagefile commit headroom while keeping `PressureLevel` strictly on
+/// `windows_floor` and preserving `used = total - supply` (zero accounting drift).
+#[test]
+fn windows_user_reserve_bounds_commit_without_false_pressure_or_drift() {
+    let mut machine = Machine::new();
+    machine.status.ullAvailPageFile = 12 * GB;
+    let baseline = sample(&machine);
+    let floor = windows_floor(64 * GB);
+    assert_eq!(baseline.pressure, Some(PressureLevel::Normal));
+    assert_eq!(baseline.supply.total(), 12 * GB - floor);
+    let baseline_used = (baseline.total as i128) - baseline.supply.signed_total();
+
+    let limit = seismic_topology::StoreMemoryLimit {
+        max_bytes: Some(32 * GB),
+        reserve_bytes: Some(8 * GB),
+    };
+    let limited = memory::sample_with_limits(&machine, &limit);
+    let extra = 8 * GB - floor;
+    assert_eq!(limited.pressure, Some(PressureLevel::Normal));
+    assert_eq!(limited.user_reserve, extra);
+    assert_eq!(limited.user_cap, Some(32 * GB));
+    assert_eq!(limited.total, 64 * GB - extra);
+    assert_eq!(limited.supply.total(), 4 * GB);
+    let limited_used = (limited.total as i128) - limited.supply.signed_total();
+    assert_eq!(limited_used, baseline_used);
+
+    // Even when `ullAvailPageFile` drops below `reserve_bytes` (but remains well above
+    // `windows_floor`), usable supply goes to 0 without triggering false Warn/Critical.
+    machine.status.ullAvailPageFile = 6 * GB;
+    let below_reserve = memory::sample_with_limits(&machine, &limit);
+    assert_eq!(below_reserve.pressure, Some(PressureLevel::Normal));
+    assert_eq!(below_reserve.supply.total(), 0);
+}
+
+/// Issue #568: Windows `HostSample::commit_headroom` always captures effective
+/// virtual commit (including growable pagefile expansion even when current
+/// `ullAvailPageFile > ullAvailPhys + floor`, as on asymmetric 96/32 BIOS-split
+/// APUs), deducts configured `user_reserve`, and respects Windows Job Object
+/// commit limits.
+#[test]
+fn windows_host_sample_populates_commit_headroom_with_pagefile_and_job_limits() {
+    let mut halo = Machine::new();
+    halo.status.ullTotalPhys = 32 * GB;
+    halo.status.ullAvailPhys = 24 * GB;
+    halo.status.ullTotalPageFile = 48 * GB;
+    halo.status.ullAvailPageFile = 40 * GB;
+    halo.counters = Some(Counters {
+        free_zero: 10 * GB,
+        standby_core: GB,
+        standby_reclaimable: 13 * GB,
+    });
+    halo.pagefile_expansion = 60 * GB;
+
+    let floor = windows_floor(32 * GB); // 256 MiB
+    let taken = sample(&halo);
+    assert_eq!(
+        taken.commit_headroom,
+        Some(100 * GB - floor),
+        "commit_headroom must include pagefile expansion room even when ullAvailPageFile > ullAvailPhys"
+    );
+    assert_eq!(commit_headroom(&halo), Some(100 * GB - floor));
+
+    // User reserve deducts `extra = reserve - floor` from `commit_headroom` too.
+    let limit = seismic_topology::StoreMemoryLimit {
+        max_bytes: Some(90 * GB),
+        reserve_bytes: Some(4 * GB),
+    };
+    let reserved = memory::sample_with_limits(&halo, &limit);
+    assert_eq!(reserved.commit_headroom, Some(100 * GB - 4 * GB));
+
+    // Inside a Job Object commit limit, pagefile expansion is ignored.
+    let mut jobbed = halo.in_job(JOB_OBJECT_LIMIT_JOB_MEMORY, |job| {
+        job.JobMemoryLimit = 12 * GB as usize
+    });
+    jobbed.status.ullTotalPageFile = 12 * GB;
+    jobbed.status.ullAvailPageFile = 5 * GB;
+    let job_sample = sample(&jobbed);
+    assert_eq!(job_sample.commit_headroom, Some(5 * GB));
 }

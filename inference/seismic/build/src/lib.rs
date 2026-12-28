@@ -835,7 +835,13 @@ mod internals {
                 .iter()
                 .filter(|result| matches!(result.kind, ResultSummaryKind::Tensor { .. }))
                 .count();
-        let slots = tensors + definition.scratch.len() + 2;
+        let scalar_slot = usize::from(
+            entry
+                .results
+                .iter()
+                .any(|result| !matches!(result.kind, ResultSummaryKind::Tensor { .. })),
+        );
+        let slots = tensors + definition.scratch.len() + 1 + scalar_slot;
         if slots > METAL_BUFFER_SLOTS {
             violations.push(BuildError::MetalBufferSlots {
                 entry: entry.name.clone(),
@@ -857,9 +863,9 @@ mod internals {
     pub(super) const CUDA_UNBOUNDED_THREADS_LIMIT: u64 = 256;
 
     /// The typed group-memory views of the Vulkan prefix
-    /// (`seismic_runtime`'s `VULKAN_SHARED_VIEWS`), as `SEISMIC_SHARED_<view>`.
-    const VULKAN_SHARED_VIEWS: [&str; 8] =
-        ["F32", "F16", "BF16", "U8", "U16", "U32", "I32", "UVEC4"];
+    /// (`seismic_runtime`'s `SHARED_VIEWS`), as `SEISMIC_SHARED_<view>`.
+    const VULKAN_SHARED_VIEWS: [&str; 7] =
+        ["F32", "F16", "BF16", "U16", "U32", "I32", "UVEC4"];
 
     /// Identifiers a Vulkan asset may not use, with why: the prefix and
     /// suffix own the workgroup size, push constants, group memory and
@@ -5612,8 +5618,8 @@ mod native_tests {
     fn metal_implementations_beyond_the_buffer_table_are_rejected() {
         let root = fixture("slots");
         let source = root.join("ops.seismic");
-        // 29 tensor parameters + 1 tensor result + words + scalar slots = 32.
-        let parameters = (0..29)
+        // 30 tensor parameters + 1 tensor result + words = 32.
+        let parameters = (0..30)
             .map(|index| format!("x{index}: &tensor[N] f32"))
             .collect::<Vec<_>>()
             .join(", ");

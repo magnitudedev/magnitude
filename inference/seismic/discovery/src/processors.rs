@@ -20,8 +20,24 @@ pub fn pin(cpus: &[usize]) -> Result<(), String> {
     crate::host::pin(cpus)
 }
 
-/// Whether a [`ProcessPlacement`] is held: one at a time in a process.
-static PLACED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Pre-placement processors snapshot held while a [`ProcessPlacement`] is
+/// active: one placement at a time in a process.
+static PLACED: std::sync::Mutex<Option<Processors>> = std::sync::Mutex::new(None);
+
+/// The host's processors before any active [`ProcessPlacement`] narrowed
+/// thread affinity: the live OS reading ([`discover_processors`]) when no
+/// placement is held (picking up dynamic container `cpuset` updates), or the
+/// pre-placement snapshot captured when the active placement was claimed.
+pub fn unplaced_processors() -> Processors {
+    if let Some(processors) = PLACED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+    {
+        return processors;
+    }
+    discover_processors()
+}
 
 /// The process's placement ([`place_process`]): while it is held, every
 /// thread of the process but those [`pin`] placed runs where it placed
@@ -72,7 +88,9 @@ impl Drop for ProcessPlacement {
             crate::host::place_process,
             || discover_processors().nodes().to_vec(),
         );
-        PLACED.store(false, std::sync::atomic::Ordering::Release);
+        *PLACED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 }
 
@@ -81,7 +99,9 @@ struct PlacementClaim;
 
 impl Drop for PlacementClaim {
     fn drop(&mut self) {
-        PLACED.store(false, std::sync::atomic::Ordering::Release);
+        *PLACED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 }
 
@@ -104,12 +124,19 @@ pub fn place_process(cpus: &[usize]) -> Result<ProcessPlacement, String> {
     if cpus.is_empty() {
         return Err("a process placed on no CPU".into());
     }
-    assert!(
-        !PLACED.swap(true, std::sync::atomic::Ordering::AcqRel),
-        "the process is placed already: one placement owns every thread's CPUs at a time (a second serving executor in one process)"
-    );
+    let processors = discover_processors();
+    let every = processors.allowed().iter().copied().collect::<Vec<_>>();
+    {
+        let mut placed = PLACED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(
+            placed.is_none(),
+            "the process is placed already: one placement owns every thread's CPUs at a time (a second serving executor in one process)"
+        );
+        *placed = Some(processors);
+    }
     let claim = PlacementClaim;
-    let every = discover_processors().allowed().iter().copied().collect::<Vec<_>>();
     crate::host::place_process(cpus)?;
     std::mem::forget(claim);
     Ok(ProcessPlacement { every })

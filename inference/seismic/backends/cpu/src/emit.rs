@@ -1559,6 +1559,7 @@ impl Emitter<'_, '_> {
             }
             PlaneEncoding::Packed { .. }
             | PlaneEncoding::Grid(_)
+            | PlaneEncoding::Trellis(_)
             | PlaneEncoding::SignedLocal { .. } => {
                 let bits = plane.entry_bits;
                 let bit = self.builder.ins().imul_imm(entry, i64::from(bits));

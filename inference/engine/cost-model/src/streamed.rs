@@ -326,9 +326,117 @@ impl StreamedLayers {
     /// [`StreamedPeriod::step_seconds`].
     pub fn prepare(&self, live: Option<&LiveDecode>, held: &HeldSlots, rows: f64) -> StreamedPeriod<'_> {
         if self.whole(held) {
-            return StreamedPeriod { layers: self, whole: true, patterns: Vec::new() };
+            return StreamedPeriod { layers: self, kind: PeriodKind::Whole };
         }
-        StreamedPeriod { layers: self, whole: false, patterns: self.period(live, held, rows) }
+        if let Some((mean_service, mean_link)) = self.no_file_means(live, held, rows) {
+            return StreamedPeriod {
+                layers: self,
+                kind: PeriodKind::NoFile { mean_service, mean_link },
+            };
+        }
+        StreamedPeriod {
+            layers: self,
+            kind: PeriodKind::WithFile(self.period(live, held, rows)),
+        }
+    }
+
+    /// Closed-form exact mean `(service, link)` over one period when zero
+    /// layers have file misses (`filed == 0` everywhere): with zero file reads
+    /// and `ReadAhead::NONE`, `Device::free` never advances so layers are
+    /// additive and independent, and each layer takes at most 3 distinct tier
+    /// miss counts (`0`, `q`, `q + 1`) across the period. Returns `None` if
+    /// any layer has `filed > 0`.
+    fn no_file_means(&self, live: Option<&LiveDecode>, held: &HeldSlots, rows: f64) -> Option<(f64, f64)> {
+        let period = self.runs.iter().map(|run| run.experts).max().expect("a streamed plan streams a layer") as usize;
+        let inv_period = 1.0 / period as f64;
+        let mut mean_service = 0.0f64;
+        let mut mean_link = 0.0f64;
+        let mut layer = 0usize;
+        for run in &self.runs {
+            let model = |slots: usize| generic_shares(&run.model, slots as f64 / run.experts as f64, rows);
+            let eval_layer = |lines: &ExpertLines,
+                              shares: &dyn Fn(usize) -> Shares,
+                              routed: f64,
+                              (vram, host): (usize, usize),
+                              count: usize|
+             -> Option<(f64, f64)> {
+                let misses = |slots: usize| (shares(slots).misses * routed * period as f64).round() as usize;
+                let total = misses(vram);
+                let filed = misses(vram.saturating_add(host)).min(total);
+                if filed > 0 {
+                    return None;
+                }
+                let missing = 1. - (1. - shares(vram).requests).powf(rows);
+                let requests = ((missing * period as f64).round() as usize).clamp(total.min(1), total.min(period));
+                let quiet = LayerLoad { routed, rows: run.choices as f64 * rows / routed, ..LayerLoad::default() };
+                let quiet_steps = period - requests;
+                let (mut svc, mut lnk) = (0.0f64, 0.0f64);
+                if quiet_steps > 0 {
+                    let (s, l) = StepInputs::layer_service(lines, quiet, 0.0);
+                    svc += s * quiet_steps as f64;
+                    lnk += l * quiet_steps as f64;
+                }
+                if requests > 0 {
+                    let q = total / requests;
+                    let r = total % requests;
+                    let low_steps = requests - r;
+                    if low_steps > 0 {
+                        let (s, l) = StepInputs::layer_service(lines, LayerLoad { tier: q as u64, ..quiet }, 0.0);
+                        svc += s * low_steps as f64;
+                        lnk += l * low_steps as f64;
+                    }
+                    if r > 0 {
+                        let (s, l) = StepInputs::layer_service(lines, LayerLoad { tier: (q + 1) as u64, ..quiet }, 0.0);
+                        svc += s * r as f64;
+                        lnk += l * r as f64;
+                    }
+                }
+                let weight = count as f64 * inv_period;
+                Some((svc * weight, lnk * weight))
+            };
+            match live {
+                None if !held.is_per_layer() => {
+                    let (s, l) = eval_layer(
+                        &self.lines[layer],
+                        &model,
+                        run.model.routed(rows),
+                        (held.slots, held.host),
+                        run.layers,
+                    )?;
+                    mean_service += s;
+                    mean_link += l;
+                }
+                None => {
+                    for at in layer..layer + run.layers {
+                        let (s, l) = eval_layer(
+                            &self.lines[at],
+                            &model,
+                            run.model.routed(rows),
+                            held.layer(at),
+                            1,
+                        )?;
+                        mean_service += s;
+                        mean_link += l;
+                    }
+                }
+                Some(live) => {
+                    for at in layer..layer + run.layers {
+                        let routed = live.routed(at).unwrap_or_else(|| run.model.routed(rows));
+                        let (s, l) = eval_layer(
+                            &self.lines[at],
+                            &|slots| live.shares(at, slots, || model(slots)),
+                            routed,
+                            held.layer(at),
+                            1,
+                        )?;
+                        mean_service += s;
+                        mean_link += l;
+                    }
+                }
+            }
+            layer += run.layers;
+        }
+        Some((mean_service, mean_link))
     }
 
     /// `T` of a decode step of `rows` rows holding `held` of each layer's
@@ -342,22 +450,39 @@ impl StreamedLayers {
     /// priced by the one step model over the period ([`Self::period`]), with
     /// no read ahead.
     pub fn step_seconds(&self, live: Option<&LiveDecode>, read: ReadLine, held: &HeldSlots, rows: f64, compute: FormSeconds) -> StreamedStep {
-        self.prepare(live, held, rows).step_seconds(read, compute)
+        if self.whole(held) {
+            return StreamedStep { compute_seconds: compute.resident, exposed_seconds: 0., total_seconds: compute.resident };
+        }
+        // Closed-form exact O(L) fast path when zero layers have file misses:
+        // avoids allocating or simulating the full `period × layers` table.
+        if let Some((mean_service, mean_link)) = self.no_file_means(live, held, rows) {
+            let compute_seconds = compute.streamed;
+            let total_seconds = (compute_seconds + mean_service).max(mean_link);
+            return StreamedStep {
+                compute_seconds,
+                exposed_seconds: total_seconds - compute_seconds,
+                total_seconds,
+            };
+        }
+        // With `live` per-layer measurements (`width == self.layers()`), nearly
+        // every step across the period has a distinct `(tier, file)` vector;
+        // evaluate directly over the flat period buffer without building a
+        // one-shot deduplication map or cloning per-step pattern `Vec`s.
+        if live.is_some() {
+            let (flat, width) = self.fill_period(live, held, rows);
+            let compute_seconds = compute.streamed;
+            let step = step_inputs(compute_seconds, read, ReadAhead::NONE, &self.lines)
+                .run_unique_no_ahead(flat.chunks_exact(width).map(|row| (row, 1)));
+            return StreamedStep {
+                compute_seconds,
+                exposed_seconds: step.total - compute_seconds,
+                total_seconds: step.total,
+            };
+        }
+        self.prepare(None, held, rows).step_seconds(read, compute)
     }
 
-    /// The period of the widest layer's `E` steps of `rows` rows holding
-    /// `held`, aggregated into distinct step patterns in order first seen with
-    /// their step counts: its layers' loads ([`fill_layer_period`]) as runs of
-    /// consecutive layers whose inputs are one by construction, their misses
-    /// and distinct experts `live`'s where it read and the generic model's
-    /// elsewhere ([`LiveDecode::shares`], [`LiveDecode::routed`]).
-    /// The generic model loads a kind's consecutive layers alike, so without
-    /// `live` a run is its kind's (split only where per-layer holdings differ);
-    /// a load's own reads differ layer by layer,
-    /// so with it each layer is a run of its own. Within a period every group's
-    /// `routed`, `rows`, `recall` and `layers` are fixed, so `(tier, file)`
-    /// across groups identifies each distinct step exactly.
-    fn period(&self, live: Option<&LiveDecode>, held: &HeldSlots, rows: f64) -> Vec<(Vec<LayerRun>, usize)> {
+    fn fill_period(&self, live: Option<&LiveDecode>, held: &HeldSlots, rows: f64) -> (Vec<LayerRun>, usize) {
         let period = self.runs.iter().map(|run| run.experts).max().expect("a streamed plan streams a layer") as usize;
         // Pre-coalesce consecutive layers with equal `(run, held.layer)` when
         // `live` is `None` so per-layer holdings across uniform groups still
@@ -412,36 +537,70 @@ impl StreamedLayers {
                 }
             }
         }
+        (flat, width)
+    }
+
+    /// The period of the widest layer's `E` steps of `rows` rows holding
+    /// `held`, aggregated into distinct step patterns in order first seen with
+    /// their step counts: its layers' loads ([`fill_layer_period`]) as runs of
+    /// consecutive layers whose inputs are one by construction, their misses
+    /// and distinct experts `live`'s where it read and the generic model's
+    /// elsewhere ([`LiveDecode::shares`], [`LiveDecode::routed`]).
+    /// The generic model loads a kind's consecutive layers alike, so without
+    /// `live` a run is its kind's (split only where per-layer holdings differ);
+    /// a load's own reads differ layer by layer,
+    /// so with it each layer is a run of its own. Within a period every group's
+    /// `routed`, `rows`, `recall` and `layers` are fixed, so `(tier, file)`
+    /// across groups identifies each distinct step exactly.
+    fn period(&self, live: Option<&LiveDecode>, held: &HeldSlots, rows: f64) -> Vec<(Vec<LayerRun>, usize)> {
+        #[derive(Clone, Copy)]
+        struct RowKey<'a>(&'a [LayerRun]);
+        impl PartialEq for RowKey<'_> {
+            fn eq(&self, other: &Self) -> bool {
+                self.0.len() == other.0.len()
+                    && self
+                        .0
+                        .iter()
+                        .zip(other.0)
+                        .all(|(a, b)| a.load.tier == b.load.tier && a.load.file == b.load.file)
+            }
+        }
+        impl Eq for RowKey<'_> {}
+        impl std::hash::Hash for RowKey<'_> {
+            fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+                for run in self.0 {
+                    run.load.tier.hash(state);
+                    run.load.file.hash(state);
+                }
+            }
+        }
+
+        let (flat, width) = self.fill_period(live, held, rows);
         const LINEAR_LIMIT: usize = 8;
-        let mut patterns = Vec::<(Vec<LayerRun>, usize)>::new();
-        let mut seen = HashMap::<Vec<(u64, u64)>, usize>::new();
-        let mut key = Vec::<(u64, u64)>::with_capacity(width);
-        for step in 0..period {
-            let row = &flat[step * width..(step + 1) * width];
-            key.clear();
-            key.extend(row.iter().map(|run| (run.load.tier, run.load.file)));
+        let mut patterns = Vec::<(RowKey<'_>, usize)>::new();
+        let mut seen = HashMap::<RowKey<'_>, usize>::new();
+        for row in flat.chunks_exact(width) {
+            let key = RowKey(row);
             if seen.is_empty() {
-                if let Some((_, count)) = patterns.iter_mut().find(|(runs, _)| {
-                    runs.iter().zip(&key).all(|(run, &(tier, file))| run.load.tier == tier && run.load.file == file)
-                }) {
+                if let Some((_, count)) = patterns.iter_mut().find(|(runs, _)| *runs == key) {
                     *count += 1;
                     continue;
                 }
-                patterns.push((row.to_vec(), 1));
+                patterns.push((key, 1));
                 if patterns.len() > LINEAR_LIMIT {
                     seen.reserve(patterns.len());
-                    for (at, (runs, _)) in patterns.iter().enumerate() {
-                        seen.insert(runs.iter().map(|run| (run.load.tier, run.load.file)).collect(), at);
+                    for (at, &(runs, _)) in patterns.iter().enumerate() {
+                        seen.insert(runs, at);
                     }
                 }
-            } else if let Some(&at) = seen.get(key.as_slice()) {
+            } else if let Some(&at) = seen.get(&key) {
                 patterns[at].1 += 1;
             } else {
-                seen.insert(key.clone(), patterns.len());
-                patterns.push((row.to_vec(), 1));
+                seen.insert(key, patterns.len());
+                patterns.push((key, 1));
             }
         }
-        patterns
+        patterns.into_iter().map(|(key, count)| (key.0.to_vec(), count)).collect()
     }
 
     /// The seconds a prompt pass of `rows` rows waits on its misses' staging
@@ -541,13 +700,18 @@ impl StreamedLayers {
     }
 }
 
+enum PeriodKind {
+    Whole,
+    NoFile { mean_service: f64, mean_link: f64 },
+    WithFile(Vec<(Vec<LayerRun>, usize)>),
+}
+
 /// The deduplicated step patterns of a [`StreamedLayers`] over one period at a
 /// fixed holding and row count ([`StreamedLayers::prepare`]), reusable across
 /// compute times (such as context depths).
 pub struct StreamedPeriod<'a> {
     layers: &'a StreamedLayers,
-    whole: bool,
-    patterns: Vec<(Vec<LayerRun>, usize)>,
+    kind: PeriodKind,
 }
 
 impl StreamedPeriod<'_> {
@@ -555,13 +719,26 @@ impl StreamedPeriod<'_> {
     /// along `read`: identical to [`StreamedLayers::step_seconds`] at the
     /// holding and row count this period was prepared for.
     pub fn step_seconds(&self, read: ReadLine, compute: FormSeconds) -> StreamedStep {
-        if self.whole {
-            return StreamedStep { compute_seconds: compute.resident, exposed_seconds: 0., total_seconds: compute.resident };
+        match &self.kind {
+            PeriodKind::Whole => {
+                StreamedStep { compute_seconds: compute.resident, exposed_seconds: 0., total_seconds: compute.resident }
+            }
+            PeriodKind::NoFile { mean_service, mean_link } => {
+                let compute_seconds = compute.streamed;
+                let total_seconds = (compute_seconds + *mean_service).max(*mean_link);
+                StreamedStep {
+                    compute_seconds,
+                    exposed_seconds: total_seconds - compute_seconds,
+                    total_seconds,
+                }
+            }
+            PeriodKind::WithFile(patterns) => {
+                let compute_seconds = compute.streamed;
+                let step = step_inputs(compute_seconds, read, ReadAhead::NONE, &self.layers.lines)
+                    .run_unique_no_ahead(patterns.iter().map(|(runs, count)| (runs.as_slice(), *count)));
+                StreamedStep { compute_seconds, exposed_seconds: step.total - compute_seconds, total_seconds: step.total }
+            }
         }
-        let compute_seconds = compute.streamed;
-        let step = step_inputs(compute_seconds, read, ReadAhead::NONE, &self.layers.lines)
-            .run_unique_no_ahead(self.patterns.iter().map(|(runs, count)| (runs.as_slice(), *count)));
-        StreamedStep { compute_seconds, exposed_seconds: step.total - compute_seconds, total_seconds: step.total }
     }
 }
 
@@ -819,13 +996,14 @@ mod tests {
         let layers = StreamedLayers::new(vec![512; 4], 8, std::sync::Arc::from([lines; 4]));
         let held = HeldSlots::tiered(120, 300);
         let prepared = layers.prepare(None, &held, 1.);
-        assert!(!prepared.whole);
-        assert!(prepared.patterns.len() <= 8, "expected few distinct patterns, got {}", prepared.patterns.len());
-        assert_eq!(prepared.patterns.iter().map(|(_, count)| *count).sum::<usize>(), 512);
+        let PeriodKind::WithFile(ref patterns) = prepared.kind else {
+            panic!("expected PeriodKind::WithFile when vram + host < experts");
+        };
+        assert!(patterns.len() <= 8, "expected few distinct patterns, got {}", patterns.len());
+        assert_eq!(patterns.iter().map(|(_, count)| *count).sum::<usize>(), 512);
 
         // Compare against un-deduplicated 512 weight-1 steps.
-        let expanded = prepared
-            .patterns
+        let expanded = patterns
             .iter()
             .flat_map(|(runs, count)| std::iter::repeat_n((runs.as_slice(), 1usize), *count))
             .collect::<Vec<_>>();
@@ -842,8 +1020,7 @@ mod tests {
 
         // Whole bank skips period construction and returns resident compute.
         let whole = layers.prepare(None, &HeldSlots::bank(512), 1.);
-        assert!(whole.whole);
-        assert!(whole.patterns.is_empty());
+        assert!(matches!(whole.kind, PeriodKind::Whole));
         let compute = FormSeconds { resident: 0.010, streamed: 0.012 };
         assert_eq!(whole.step_seconds(READ, compute), StreamedStep { compute_seconds: 0.010, exposed_seconds: 0., total_seconds: 0.010 });
     }
@@ -889,6 +1066,50 @@ mod tests {
         }
     }
 
+    /// The direct zero-map `step_seconds` fast path for `live = Some(...)`
+    /// matches `prepare(Some(&live), ...).step_seconds(...)` across distinct
+    /// per-layer read profiles (40 layers x 256 experts).
+    #[test]
+    fn live_step_seconds_direct_fast_path_matches_prepared_period() {
+        let lines = ExpertLines::reference(1_000_000);
+        let num_layers = 40usize;
+        let experts = 256u64;
+        let layers = StreamedLayers::new(
+            vec![experts; num_layers],
+            8,
+            std::sync::Arc::from(vec![lines; num_layers]),
+        );
+        let live_layers = (0..num_layers)
+            .map(|l| {
+                let mut misses = vec![0u64; experts as usize + 1];
+                let mut requests = vec![0u64; experts as usize + 1];
+                misses[0] = 60 + (l as u64 % 7);
+                misses[100 + l] = 12 + (l as u64 % 5);
+                misses[220 + (l % 20)] = 4 + (l as u64 % 3);
+                misses[experts as usize] = 2;
+                requests[0] = 10;
+                requests[100 + l] = 8;
+                requests[220 + (l % 20)] = 3;
+                requests[experts as usize] = 1;
+                LayerReads::of_depths(&misses, &requests)
+            })
+            .collect();
+        let live = LiveDecode { layers: live_layers, steps: 10, rows: 1., depth: 8192 };
+        let compute = FormSeconds { resident: 0.008, streamed: 0.012 };
+        for held in [HeldSlots::tiered(227, 29), HeldSlots::tiered(208, 48), HeldSlots::bank(220)] {
+            let direct = layers.step_seconds(Some(&live), READ, &held, 1., compute);
+            let prepared = layers.prepare(Some(&live), &held, 1.).step_seconds(READ, compute);
+            assert!(
+                (direct.total_seconds - prepared.total_seconds).abs() < 1e-12,
+                "direct ({}) must match prepared ({}) for {held:?}",
+                direct.total_seconds,
+                prepared.total_seconds,
+            );
+            assert!((direct.exposed_seconds - prepared.exposed_seconds).abs() < 1e-12);
+            assert_eq!(direct.compute_seconds, prepared.compute_seconds);
+        }
+    }
+
     /// Representative `Qwen3.8-Flash-Next` (`L = 48, E = 512, k = 10`) streamed
     /// decode estimates on a 64 GiB M4 Max profile: strictly monotone in held
     /// slots, continuous into near-residency, and avoiding the uniform model's
@@ -907,7 +1128,7 @@ mod tests {
                 landing: Some(LandingLine::Device(RecordLine::new(0., 5e-5).unwrap())),
                 record_bytes,
             },
-            gpu: GpuLines { link: zero, resident: zero, moves: Moves::NONE, baseline_dma: None, contended_link: None },
+            gpu: GpuLines { link: zero, resident: zero, moves: Moves::NONE, baseline_dma: None, baseline_resident: None, baseline_contended_dma: None, contended_link: None },
         };
         let m4_max_ssd = ReadLine::new(3e-4, 1. / 5.5e9).unwrap();
 
@@ -962,6 +1183,8 @@ mod tests {
                 resident: pass(20_000, 1_000),
                 moves: Moves { link: ns(80_000), records: 1.0 },
                 baseline_dma: None,
+                baseline_resident: None,
+                baseline_contended_dma: None,
                 contended_link: Some(ns(220_000)),
             },
         };
@@ -1038,5 +1261,64 @@ mod tests {
         assert!(at_floor >= at_held && at_held > 0.0);
         // Generous upper bound that holds even in unoptimized debug builds.
         assert!(elapsed.as_millis() < 200, "DecodePrice::step pair took {elapsed:?}");
+    }
+
+    /// Closed-form `PeriodKind::NoFile` fast path must match the general
+    /// `period()` + `run_unique_no_ahead()` evaluation to floating-point
+    /// rounding across both generic and per-layer `LiveDecode` holdings.
+    #[test]
+    fn no_file_closed_form_matches_general_step_model() {
+        let experts = 64usize;
+        let num_layers = 8usize;
+        let lines = ExpertLines::reference(4_000_000);
+        let streamed = StreamedLayers::new(
+            vec![experts as u64; num_layers],
+            4,
+            std::sync::Arc::from(vec![lines; num_layers]),
+        );
+        let layers = (0..num_layers)
+            .map(|layer| {
+                let mut misses = vec![0u64; experts + 1];
+                let mut requests = vec![0u64; experts + 1];
+                for depth in 0..experts {
+                    if (depth + layer) % 2 == 0 {
+                        misses[depth] = 3;
+                        requests[depth] = 1;
+                    }
+                }
+                // Zero infinite-depth misses so `vram + host >= experts` has
+                // `filed == 0` and exercises `PeriodKind::NoFile`.
+                misses[experts] = 0;
+                requests[experts] = 0;
+                LayerReads::of_depths(&misses, &requests)
+            })
+            .collect();
+        let live = LiveDecode { layers, steps: 50, rows: 1.5, depth: 512 };
+        let compute = FormSeconds { resident: 0.006, streamed: 0.008 };
+        let per_layer_held = HeldSlots::per_layer((0..num_layers).map(|l| (12 + l * 2, experts)).collect());
+        let uniform_held = HeldSlots::tiered(16, experts);
+
+        for (held, live_opt) in [
+            (&uniform_held, None),
+            (&per_layer_held, None),
+            (&uniform_held, Some(&live)),
+            (&per_layer_held, Some(&live)),
+        ] {
+            let period = streamed.prepare(live_opt, held, 1.5);
+            assert!(
+                matches!(period.kind, PeriodKind::NoFile { .. }),
+                "expected NoFile fast path when vram + host >= experts"
+            );
+            let fast = period.step_seconds(READ, compute);
+            let patterns = streamed.period(live_opt, held, 1.5);
+            let general = step_inputs(compute.streamed, READ, ReadAhead::NONE, &streamed.lines)
+                .run_unique_no_ahead(patterns.iter().map(|(runs, count)| (runs.as_slice(), *count)));
+            assert!(
+                (fast.total_seconds - general.total).abs() <= 1e-12,
+                "NoFile mismatch: fast={} vs general={}",
+                fast.total_seconds,
+                general.total
+            );
+        }
     }
 }

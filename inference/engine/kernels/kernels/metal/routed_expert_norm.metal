@@ -5,6 +5,7 @@
 // the widened row in registers so Pass 2 avoids re-reading it.
 #include "lib/core/activation.h"
 #include "lib/core/reduce.h"
+#include "lib/streaming/control.h"
 
 typedef ELEMENT_OF(SEISMIC_ROWS) RowElem;
 typedef ELEMENT_OF(SEISMIC_NORM) NormElem;
@@ -18,6 +19,8 @@ kernel void routed_expert_norm(
     device const int *experts [[buffer(SEISMIC_BUFFER_EXPERTS)]],
     device const int *used [[buffer(SEISMIC_BUFFER_USED)]],
     device const uchar *norm [[buffer(SEISMIC_BUFFER_NORM)]],
+    device const int *map [[buffer(SEISMIC_BUFFER_MAP)]],
+    device const int *step [[buffer(SEISMIC_BUFFER_STEP)]],
     SEISMIC_OUT_RESULT_PARAM(result_cells),
     constant ulong *seismic_words [[buffer(SEISMIC_BUFFER_WORDS)]],
     uint2 group [[threadgroup_position_in_grid]],
@@ -29,6 +32,14 @@ kernel void routed_expert_norm(
     if (used_blocks <= 0 || b >= ulong(used_blocks)) {
         return;
     }
+    const int e = experts[b * SEISMIC_EXPERTS_STRIDE_0];
+    if (SEISMIC_DIM_X > 0ul) {
+        if (e < 0 || ulong(e) >= SEISMIC_DIM_X
+            || streaming_held_input(map + ulong(e) * SEISMIC_MAP_STRIDE_0, SEISMIC_MAP_STRIDE_1,
+                   streaming_step(step, SEISMIC_STEP_STRIDE_0)) == -1) {
+            return;
+        }
+    }
     threadgroup float partials[8];
     const element::Out<ResultElem> result(result_cells);
     const ulong t = group.x;
@@ -36,7 +47,6 @@ kernel void routed_expert_norm(
     const ulong width4 = width & ~3ul;
     const ulong base4 = ulong(thread_index) * 4ul;
     const ulong result_row = b * SEISMIC_RESULT_STRIDE_0 + t * SEISMIC_RESULT_STRIDE_1;
-    const int e = experts[b * SEISMIC_EXPERTS_STRIDE_0];
     if (e < 0 || ulong(e) >= SEISMIC_DIM_E) {
         if (SEISMIC_RESULT_STRIDE_2 == 1ul) {
             for (ulong i = base4; i < width4; i += STEP4) {

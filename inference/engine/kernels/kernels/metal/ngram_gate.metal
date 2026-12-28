@@ -16,6 +16,7 @@ kernel void ngram_gate(
     device const float *value [[buffer(SEISMIC_BUFFER_VALUE)]],
     device const uchar *key_norm [[buffer(SEISMIC_BUFFER_KEY_NORM)]],
     device const uchar *query_norm [[buffer(SEISMIC_BUFFER_QUERY_NORM)]],
+    device const int *media_mask [[buffer(SEISMIC_BUFFER_MEDIA_MASK)]],
     SEISMIC_RESULT_0_PARAM(scales),
     constant ulong *seismic_words [[buffer(SEISMIC_BUFFER_WORDS)]],
     uint3 group [[threadgroup_position_in_grid]],
@@ -28,6 +29,14 @@ kernel void ngram_gate(
     const ulong stream = group.x;
     const ulong row = group.y;
     const float epsilon = as_type<float>(uint(SEISMIC_PARAM_EPSILON));
+    if (SEISMIC_DIM_NM != 0 && media_mask[row * SEISMIC_MEDIA_MASK_STRIDE_0] != 0) {
+        if (thread_index == 0) {
+            const element::Out<element::F32> out = element::Out<element::F32>(scales).offset(row * SEISMIC_RESULT_0_STRIDE_0);
+            out.put(stream * SEISMIC_RESULT_0_STRIDE_1, 0.0f);
+            out.put((SEISMIC_DIM_S + stream) * SEISMIC_RESULT_0_STRIDE_1, metal::rsqrt(epsilon));
+        }
+        return;
+    }
     device const float *k = key + row * SEISMIC_KEY_STRIDE_0 + stream * SEISMIC_KEY_STRIDE_1;
     device const float *x = hidden + row * SEISMIC_HIDDEN_STRIDE_0 + stream * SEISMIC_HIDDEN_STRIDE_1;
     device const float *v = value + row * SEISMIC_VALUE_STRIDE_0;

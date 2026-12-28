@@ -79,7 +79,7 @@ impl ExecutionManifest {
                     crate::options::DeviceSelection::AutoMesh { .. }
                 );
                 let group_links =
-                    if crate::planning::sharded_mesh_unsupported_output_form(&manifest.definition)
+                    if crate::planning::sharded_mesh_unsupported_feature(&manifest.definition)
                         .is_some()
                     {
                         std::collections::BTreeMap::new()
@@ -95,6 +95,11 @@ impl ExecutionManifest {
                 >(manifest, candidates, group_links, target_kv_budget_bytes)
                 .map_err(classify_mesh)?;
                 if !mesh_plan.placement.is_single_device() {
+                    let bank_floor = if mesh_plan.placement.streamed_experts {
+                        mesh_plan.min_streamed_bank_bytes
+                    } else {
+                        0
+                    };
                     let mut total_required: u64 = 0;
                     for (rank, dev) in mesh_plan.devices.iter().enumerate() {
                         let rank_req = mesh_plan
@@ -118,7 +123,15 @@ impl ExecutionManifest {
                                     .get(rank)
                                     .copied()
                                     .unwrap_or(0),
-                            );
+                            )
+                            .saturating_add(
+                                mesh_plan
+                                    .per_rank_overhead_bytes
+                                    .get(rank)
+                                    .copied()
+                                    .unwrap_or(0),
+                            )
+                            .saturating_add(bank_floor);
                         let avail = mesh_plan
                             .budget
                             .devices

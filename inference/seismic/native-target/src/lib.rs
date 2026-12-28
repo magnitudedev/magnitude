@@ -9,6 +9,7 @@
 mod description;
 mod error;
 mod gate;
+pub mod library;
 mod native;
 pub mod process;
 mod program;
@@ -31,4 +32,4 @@ pub use program::{
     Artifact, Compile, Declined, Formed, LaunchProgram, ProgramEntry, ProgramSource, ProgramStatistic, Programs,
     StatisticValue, Toolchain, ToolchainIdentity,
 };
-pub use store::{ArtifactKey, ArtifactStore, HeldFile, MemoryStore, PROBES};
+pub use store::{probe_artifact_key, ArtifactKey, ArtifactStore, HeldFile, MemoryStore, PROBES};

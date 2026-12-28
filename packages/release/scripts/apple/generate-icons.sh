@@ -1,7 +1,7 @@
 #!/bin/bash
 # Rebuild the checked-in ICNS from the brand tile (assets/brand/icon-tile.svg, the
-# slate squircle the website ships), inset on Apple's icon grid so it matches other
-# Dock icons. Asset-authoring only; release CI consumes the committed resource.
+# slate squircle the website ships), sized for the Dock. Asset-authoring only;
+# release CI consumes the committed resource.
 set -euo pipefail
 cd "$(dirname "$0")/../../../.."
 resources=packages/release/resources/macos

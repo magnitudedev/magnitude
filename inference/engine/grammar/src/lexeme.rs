@@ -10,7 +10,7 @@
 //! paths between them are found by elimination by reference.
 use crate::{
     elimination,
-    language::Regexes,
+    language::{Question, Regexes},
     network::{Network, Node, RepeatId, RuleId},
     terminal::{intersects, is_regular, Allowance, Bytes, Class, Term, TermId, Terms, EMPTY},
 };
@@ -229,8 +229,12 @@ impl<'n> Builder<'n, '_> {
                     return;
                 }
                 let mut current = from;
-                for _ in 0..*min {
-                    let next = self.state();
+                for step in 0..*min {
+                    let next = if *max == Some(*min) && step + 1 == *min {
+                        to
+                    } else {
+                        self.state()
+                    };
                     self.build(part, current, next);
                     current = next;
                 }
@@ -260,13 +264,18 @@ impl<'n> Builder<'n, '_> {
                         self.eps(repeat, to);
                     }
                     Some(max) => {
-                        for _ in *min..*max {
-                            let next = self.state();
-                            self.eps(current, to);
-                            self.build(part, current, next);
-                            current = next;
+                        if *min == *max {
+                            if *min == 0 {
+                                self.eps(current, to);
+                            }
+                        } else {
+                            for step in *min..*max {
+                                let next = if step + 1 == *max { to } else { self.state() };
+                                self.eps(current, to);
+                                self.build(part, current, next);
+                                current = next;
+                            }
                         }
-                        self.eps(current, to);
                     }
                 }
             }
@@ -577,6 +586,17 @@ fn choose_flattened(
 }
 
 impl Plan {
+    #[cfg(test)]
+    pub(crate) fn from_rules_for_test(rules: Vec<Earley>) -> Self {
+        Self {
+            rules,
+            twins: HashMap::new(),
+            unflattened: 0,
+            hubs: 0,
+            peeled: 0,
+        }
+    }
+
     /// Flatten what the allowance permits; while some boundary would start
     /// more than `FANOUT` lexemes, keep the costliest copied rule as a call.
     pub(crate) fn build(
@@ -1045,9 +1065,13 @@ fn delimiting(
     }
     let questions = pending
         .iter()
-        .map(|(text, follow, siblings)| regexes.overrun(terms, *text, follow, siblings))
+        .map(|(text, follow, siblings)| Question::Overrun {
+            ended: *text,
+            follow: *follow,
+            continued: siblings,
+        })
         .collect::<Vec<_>>();
-    let answers = regexes.nonempty(&questions);
+    let answers = regexes.ask(terms, &questions);
     ended
         .into_iter()
         .filter(|&(index, _)| answers[index])

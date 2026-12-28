@@ -15,16 +15,16 @@ if (process.argv[4] === 'installer') {
 }
 if (process.argv[4] === 'replacement') {
   const owner = native.acquireMacUpdateLease(bundle, false);
-  if (!owner) throw new Error('Installer admission leaked into replacement');
+  if (!owner || !owner.lease) throw new Error('Installer admission leaked into replacement');
   fs.writeSync(1, JSON.stringify({ original: Number(fs.readFileSync(path.join(directory, 'pid'), 'utf8')),
     installer: Number(fs.readFileSync(path.join(directory, 'installer-pid'), 'utf8')), replacement: process.pid }));
-  native.releaseMacUpdateLease(owner);
+  native.releaseMacUpdateLease(owner.lease);
   process.exit(0);
 }
 fs.mkdirSync(bundle);
 const retained = native.acquireMacUpdateLease(bundle, true);
-if (!retained) throw new Error('Cannot acquire fixture installation');
+if (!retained || !retained.lease) throw new Error('Cannot acquire fixture installation');
 fs.writeFileSync(path.join(directory, 'pid'), String(process.pid));
-const descriptor = native.prepareMacUpdateLeaseExec(retained);
+const descriptor = native.prepareMacUpdateLeaseExec(retained.lease);
 native.replaceProcess(process.execPath, [__filename, process.argv[2], directory, 'installer'],
   Object.entries({ ...process.env, MAGNITUDE_MAC_UPDATE_LEASE_FD: String(descriptor) }).map(([key, value]) => `${key}=${value}`));

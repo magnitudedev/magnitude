@@ -107,7 +107,8 @@ void inkling_head_prep() {
                 const float val = element_at(HEAD_PREP_IN, in_ptr, in_base + c * in_s2);
                 sq = seismic_fma_rn(val, val, sq);
             }
-            const float total_sq = reduce_group_sum(sq, 0u);
+            float total_sq;
+            REDUCE_GROUP_SUM_INLINE(sq, 0u, total_sq);
             const float inv = inversesqrt(seismic_div_rn(total_sq, float(dim)) + eps);
             seismic_strided(uint64_t, c, thread, dim, gl_WorkGroupSize.x) {
                 const float val = element_at(HEAD_PREP_IN, in_ptr, in_base + c * in_s2);
@@ -127,7 +128,8 @@ void inkling_head_prep() {
                     val *= element_f32_at(scale_ptr + (scale_base + c * scale_s1) * 4ul);
                 sq = seismic_fma_rn(val, val, sq);
             }
-            const float total_sq = reduce_group_sum(sq, 0u);
+            float total_sq;
+            REDUCE_GROUP_SUM_INLINE(sq, 0u, total_sq);
             const float clip = min(1.0, seismic_div_rn(threshold, sqrt(total_sq) + eps));
             const float factor = clip * tau;
             seismic_strided(uint64_t, c, thread, dim, gl_WorkGroupSize.x) {

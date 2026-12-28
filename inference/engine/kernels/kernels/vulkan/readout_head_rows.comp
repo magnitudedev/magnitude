@@ -5,10 +5,14 @@
 #define KERNEL_W0 SEISMIC_WEIGHT
 // The projection's decoding launches stage their weights' tables (`packets.glsl`).
 #define PACKETS_CONFIG_STAGED_TABLES 1
+#if SEISMIC_STATIC_RHT != 0
+#define PROJECTION_HAS_STATIC_RHT 1
+#endif
 #include "lib/core/activation.glsl"
 #if SEISMIC_STATIC_WS != 0
 #define PROJECTION_SCALED
 #endif
+#define PROJECTION_EPILOGUE_LOGITS
 #include "lib/projection/projection.glsl"
 
 #if ELEMENT_KIND(SEISMIC_ELEMENT_A) != ELEMENT_BF16 && ELEMENT_KIND(SEISMIC_ELEMENT_A) != ELEMENT_F16
@@ -34,10 +38,10 @@
 #define PROJECTION_PARTIALS SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PARTIALS)
 
 projection_prologue projected_input(uint g) {
-    return projection_operands(projection_input(HEAD_ACT, SEISMIC_PTR(SEISMIC_BUFFER_HIDDEN),
+    return projection_rht(projection_operands(projection_input(HEAD_ACT, SEISMIC_PTR(SEISMIC_BUFFER_HIDDEN),
         SEISMIC_HIDDEN_STRIDE_0, SEISMIC_HIDDEN_STRIDE_1, SEISMIC_PTR(SEISMIC_BUFFER_NORM), SEISMIC_NORM_STRIDE_0,
         HEAD_NORM, element_word_f32(SEISMIC_PARAM_EPSILON), HEAD_K, SEISMIC_PTR(SEISMIC_BUFFER_OUT_ROWS),
-        uint(SEISMIC_DIM_NM), uint(SEISMIC_DIM_PT)), HEAD_OPERANDS);
+        uint(SEISMIC_DIM_NM), uint(SEISMIC_DIM_PT)), HEAD_OPERANDS), SEISMIC_STATIC_RHT);
 }
 
 // The normalized rows the stage launch formed.
@@ -46,9 +50,10 @@ projection_prologue projected_rows(uint g) {
 }
 
 projection_epilogue projected_output(uint g) {
-    return projection_scaled(projection_logits(SEISMIC_RESULT_0_OUT, SEISMIC_RESULT_0_STRIDE_0,
+    return projection_scaled_dense(projection_logits(SEISMIC_RESULT_0_OUT, SEISMIC_RESULT_0_STRIDE_0,
         SEISMIC_RESULT_0_STRIDE_1, element_word_f32(SEISMIC_PARAM_SOFTCAP)),
-        projection_scale_factor(SEISMIC_PTR(SEISMIC_BUFFER_WEIGHT_SCALE), SEISMIC_DIM_WS, 0ul, 0ul), 1.0);
+        SEISMIC_PTR(SEISMIC_BUFFER_WEIGHT_SCALE), SEISMIC_DIM_WS, SEISMIC_WEIGHT_SCALE_STRIDE_0, 0ul,
+        0ul, 0ul, 0ul, 0ul);
 }
 
 projection_weights projected_weight(uint g) {

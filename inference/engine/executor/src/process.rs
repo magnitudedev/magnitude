@@ -23,6 +23,9 @@ pub fn main_with_setup<S: Send, R: Send>(
     setup: impl FnOnce() -> S,
     program: impl FnOnce(S) -> R + Send,
 ) -> R {
+    // Restrict Windows' default DLL search path (AppDir + System32 + UserDirs,
+    // excluding CWD and `PATH`) before any thread or dynamic library loads (#862).
+    let _ = seismic::harden_process_dll_search();
     relax_gpu_watchdog();
     let state = (!seismic::is_probe_invocation()).then(setup);
     seismic::threads::main(name, || {

@@ -18,22 +18,22 @@ void block_fwht_256() {
     const uint64_t in_row = row * SEISMIC_INPUT_STRIDE_0;
     const uint64_t in_base = SEISMIC_PTR(SEISMIC_BUFFER_INPUT) + in_row * uint64_t(ELEMENT_BYTES(RHT_INPUT));
 
-    float v[8];
+    vec4 even = vec4(0.0), odd = vec4(0.0);
     if (live) {
         if (SEISMIC_INPUT_STRIDE_1 == 1ul && (in_base & 15ul) == 0ul) {
-            vec4 even, odd;
             element_load8(RHT_INPUT, in_base, col, even, odd);
-            v[0] = even.x; v[1] = odd.x; v[2] = even.y; v[3] = odd.y;
-            v[4] = even.z; v[5] = odd.z; v[6] = even.w; v[7] = odd.w;
         } else {
-            [[unroll]] for (uint j = 0u; j < 8u; ++j) {
-                v[j] = element_at(RHT_INPUT, SEISMIC_PTR(SEISMIC_BUFFER_INPUT),
-                    in_row + (col + uint64_t(j)) * SEISMIC_INPUT_STRIDE_1);
-            }
-        }
-    } else {
-        [[unroll]] for (uint j = 0u; j < 8u; ++j) {
-            v[j] = 0.0;
+            const uint64_t inp = SEISMIC_PTR(SEISMIC_BUFFER_INPUT);
+            even = vec4(
+                element_at(RHT_INPUT, inp, in_row + (col + 0ul) * SEISMIC_INPUT_STRIDE_1),
+                element_at(RHT_INPUT, inp, in_row + (col + 2ul) * SEISMIC_INPUT_STRIDE_1),
+                element_at(RHT_INPUT, inp, in_row + (col + 4ul) * SEISMIC_INPUT_STRIDE_1),
+                element_at(RHT_INPUT, inp, in_row + (col + 6ul) * SEISMIC_INPUT_STRIDE_1));
+            odd = vec4(
+                element_at(RHT_INPUT, inp, in_row + (col + 1ul) * SEISMIC_INPUT_STRIDE_1),
+                element_at(RHT_INPUT, inp, in_row + (col + 3ul) * SEISMIC_INPUT_STRIDE_1),
+                element_at(RHT_INPUT, inp, in_row + (col + 5ul) * SEISMIC_INPUT_STRIDE_1),
+                element_at(RHT_INPUT, inp, in_row + (col + 7ul) * SEISMIC_INPUT_STRIDE_1));
         }
     }
 
@@ -41,16 +41,21 @@ void block_fwht_256() {
     const uint layer = uint(SEISMIC_PARAM_LAYER);
     const uint role = uint(SEISMIC_PARAM_ROLE);
     const uint block_idx = uint(SEISMIC_PARAM_BLOCK_OFFSET) + block;
-    rht_fwht_256_warp(v, seed, layer, role, block_idx, lane);
+    RHT_FWHT_256_WARP(even, odd, seed, layer, role, block_idx, lane);
 
     if (live) {
         const Out result = out_offset(SEISMIC_OUT_RESULT, row * SEISMIC_RESULT_STRIDE_0);
         if (SEISMIC_RESULT_STRIDE_1 == 1ul && stored_aligned16(out_stored(result, 0ul))) {
-            out_put8(result, col, vec4(v[0], v[2], v[4], v[6]), vec4(v[1], v[3], v[5], v[7]));
+            out_put8(result, col, even, odd);
         } else {
-            [[unroll]] for (uint j = 0u; j < 8u; ++j) {
-                out_put(result, (col + uint64_t(j)) * SEISMIC_RESULT_STRIDE_1, v[j]);
-            }
+            out_put(result, (col + 0ul) * SEISMIC_RESULT_STRIDE_1, even.x);
+            out_put(result, (col + 1ul) * SEISMIC_RESULT_STRIDE_1, odd.x);
+            out_put(result, (col + 2ul) * SEISMIC_RESULT_STRIDE_1, even.y);
+            out_put(result, (col + 3ul) * SEISMIC_RESULT_STRIDE_1, odd.y);
+            out_put(result, (col + 4ul) * SEISMIC_RESULT_STRIDE_1, even.z);
+            out_put(result, (col + 5ul) * SEISMIC_RESULT_STRIDE_1, odd.z);
+            out_put(result, (col + 6ul) * SEISMIC_RESULT_STRIDE_1, even.w);
+            out_put(result, (col + 7ul) * SEISMIC_RESULT_STRIDE_1, odd.w);
         }
     }
 }

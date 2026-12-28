@@ -119,8 +119,22 @@ inline lane_encoding<B> quantize(thread const float (&x)[ATTENTION_E]) {
         high = metal::max(high, simd_shuffle_xor(high, ushort(offset)));
     }
     lane_encoding<B> encoding;
-    const half zero = half(low);
-    const half scale = half((high - low) / float(codes::levels));
+    half zero, scale;
+    if (metal::isfinite(low) && metal::isfinite(high)) {
+        const float clow = metal::clamp(low, -65504.0f, 65504.0f);
+        const float chigh = metal::clamp(high, -65504.0f, 65504.0f);
+        zero = half(clow);
+        const float base = float(zero);
+        scale = half((chigh - clow) / float(codes::levels));
+        if (metal::fma(float(codes::levels), float(scale), base) > 65504.0f) {
+            scale = half((65504.0f - base) / float(codes::levels));
+            if (metal::fma(float(codes::levels), float(scale), base) > 65504.0f)
+                scale = as_type<half>(ushort(as_type<ushort>(scale) - 1u));
+        }
+    } else {
+        zero = half(low);
+        scale = half((high - low) / float(codes::levels));
+    }
     encoding.pair = half2(scale, zero);
     const float inverse = float(scale) > 0.0f ? 1.0f / float(scale) : 0.0f;
     ATTENTION_UNROLL

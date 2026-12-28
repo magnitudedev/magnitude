@@ -233,7 +233,12 @@ impl RowGeometry {
                     geometry.row_bytes[role] = rows
                         .plane_bytes_per_row(plane, k)
                         .expect("a weight plane's bytes") as usize;
-                    if matches!(row_plane.content, RowPlaneContent::Grids { .. }) {
+                    if matches!(
+                        row_plane.content,
+                        RowPlaneContent::Grids { .. }
+                            | RowPlaneContent::Trellis { .. }
+                            | RowPlaneContent::TrellisResidual { .. }
+                    ) {
                         geometry.grids = true;
                     }
                 }
@@ -672,11 +677,26 @@ impl Row {
 
 /// One weight element's component bodies.
 pub trait Format: Copy + Send + Sync + 'static {
+    /// Whether this weight format is an Elastic Trellis representation
+    /// (`el4p1..4`, `el6`, `el8`).
+    const IS_TRELLIS: bool = false;
+
     /// The 32 values of packet `p` of `row`, on tier `V`.
     ///
     /// # Safety
     /// `row` is a row of at least `32 * p + 1` values.
     unsafe fn decode<V: Vectors>(row: &Row, p: usize, k: usize, out: &mut [f32; PACKET]);
+
+    /// Fast full-row decode for formats that carry state across packets within
+    /// a superblock (Elastic Trellis). Returns `false` if the format uses the
+    /// default per-packet `decode` loop.
+    ///
+    /// # Safety
+    /// `row` addresses a row of `k` values; `out.len() == k`.
+    #[inline(always)]
+    unsafe fn decode_row_fast<V: Vectors>(_row: &Row, _k: usize, _out: &mut [f32]) -> bool {
+        false
+    }
 
     /// Decodes `cols` (`<= 16`) rows from `first` directly into an AMX-INT8 B-panel
     /// (`b_panel`: `[k_tiles * 16][16]` dwords = `[step][col 0..16][4 i8 codes]`)
@@ -1142,7 +1162,7 @@ impl<'a> At<'a> {
 /// groups (a divisor of the block): its first storage group and the bytes
 /// from one group to the next in each plane.
 #[derive(Clone, Copy, Debug)]
-struct Block<'a> {
+pub struct Block<'a> {
     first: At<'a>,
     steps: [usize; 4],
 }
@@ -1263,6 +1283,16 @@ impl<const K: i32> Interpretation for Odd<K> {
     #[inline(always)]
     fn value<const BITS: u32>(raw: u32) -> i32 {
         2 * (raw as i32 - K) + 1
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    unsafe fn values8<const BITS: u32>(raw: std::arch::x86_64::__m256i) -> std::arch::x86_64::__m256i {
+        use std::arch::x86_64::*;
+        unsafe {
+            let shifted = if K == 0 { raw } else { _mm256_sub_epi32(raw, _mm256_set1_epi32(K)) };
+            _mm256_add_epi32(_mm256_add_epi32(shifted, shifted), _mm256_set1_epi32(1))
+        }
     }
 }
 
@@ -1440,6 +1470,18 @@ pub struct PanelCodes {
     pub values: CodeValues,
 }
 
+/// How an `mma16` tile's 2-bit or 4-bit lane codes map raw codes to values
+/// for the x86 whole-tile dot (`dot_nibble_lanes_tile16`).
+#[cfg(target_arch = "x86_64")]
+#[derive(Clone, Copy, Debug)]
+pub enum NibbleLanes {
+    /// Joined raw code `r` (`low` in `{2, 4}`, `high <= 2`) is `r + offset`.
+    Affine { low: u32, high: u32, offset: i32 },
+    /// 4-bit raw code `r` (`low == 4`, `high == 0`) is `table[r]`, with every
+    /// entry satisfying `|table[r]| <= 127` (`iq4xs`, `iq4g32s`).
+    Table([i8; 16]),
+}
+
 /// A packet's 32 exact integer values: a code component.
 pub trait Codes: Copy + Send + Sync + 'static {
     /// The least and the greatest value: the registry's code domain
@@ -1454,13 +1496,13 @@ pub trait Codes: Copy + Send + Sync + 'static {
     /// entries are none.
     const PANEL: Option<PanelCodes> = None;
 
-    /// Where an `mma16` tile's codes are 2-bit or 4-bit lanes (with a high
-    /// plane of `HIGH` bits a code, at most 2) whose joined raw code `r` is
-    /// the value `r + offset`: `(LOW, HIGH, offset)`, which a 16-row tile's
-    /// quantized dot reads with no unpermuting (`Hier::dot_tile16`). None for
-    /// any other codes.
+    /// Where an `mma16` tile's codes are 2-bit or 4-bit lanes (either affine
+    /// `r + offset` with a high plane of at most 2 bits, or a 4-bit codebook
+    /// `table[r]` with `|v| <= 127`), which a 16-row tile's quantized dot
+    /// reads with no unpermuting (`dot_nibble_lanes_tile16`). None for any
+    /// other codes.
     #[cfg(target_arch = "x86_64")]
-    const NIBBLE_LANES: Option<(u32, u32, i32)> = None;
+    const NIBBLE_LANES: Option<NibbleLanes> = None;
 
     /// The values of packet `at`, in element order.
     ///
@@ -1573,10 +1615,17 @@ pub trait Codes: Copy + Send + Sync + 'static {
     /// Where `x86_records_kblock` dots 8 pre-unpacked grid entries (one
     /// 64-column k-block = 2 packets) directly into 4 half-packet `i32` step
     /// sums `[p0_lo, p0_hi, p1_lo, p1_hi]` of `(values - offset) * activations`,
-    /// holds `Some(offset)` (0 for signed-magnitude grids like `iq2xxs`/`iq2xs`,
-    /// `LEAST` for delta-trit grids like `iq1m`); `None` for other codes.
+    /// holds `Some(offset)` (0 for signed-magnitude grids like `iq2xxs`/`iq2xs`/
+    /// `iq2s`/`iq3xxs`/`iq3s`, `LEAST` for delta-trit grids like `iq1m`);
+    /// `None` for other codes.
     #[cfg(target_arch = "x86_64")]
     const RECORDS_GRID_OFFSET: Option<i32> = None;
+
+    /// `(BYTES, HIGH)` of a `Grid` code's per-entry storage in `Placement::Mma16`
+    /// (`grids == true`), where each row of a k-block stores 8 contiguous
+    /// `BYTES`-byte low entries and `HIGH` bytes of high bits (`0`, `2`, `4`).
+    #[cfg(target_arch = "x86_64")]
+    const GRID_ENTRY_LAYOUT: Option<(usize, u32)> = None;
 
     /// Dot 8 pre-unpacked grid entries (`entries[0..4]` = packet `2*kb`,
     /// `entries[4..8]` = packet `2*kb + 1`) against 64 activation bytes at
@@ -1605,6 +1654,138 @@ pub trait Codes: Copy + Send + Sync + 'static {
         _neg_act512: std::arch::x86_64::__m512i,
     ) -> std::arch::x86_64::__m128i {
         unreachable!("only RECORDS_GRID_OFFSET codes implement x86_records_kblock_avx512")
+    }
+
+    /// Whether this code type is an Elastic Trellis representation
+    /// (`el4p1..4`, `el6`, `el8`).
+    const IS_TRELLIS: bool = false;
+
+    /// Zero-LUT symmetric mid-riser residual bits per weight (`0` for all
+    /// non-residual formats, `4` for legacy `el6_legacy`/`el8_legacy`, `5..=8`
+    /// for Dual-Bank `el5..el8`).
+    const TRELLIS_RESIDUAL_BITS: usize = 0;
+
+    /// Relative scale multiplier applied to `Ue4m3(S_lo_rel)` for residual /
+    /// Bank-1 Elastic Trellis formats (`0.0625` for legacy, `1 / (64 << q)`
+    /// for Dual-Bank `q = 1..=4`).
+    const TRELLIS_REL_SCALE_FACTOR: f32 = 0.0f32;
+
+    /// Decode one 32-value packet's zero-LUT residual codes `q_lo` in
+    /// `{-15, -13, ..., +13, +15}` (`el6` and `el8`) from `RowPlaneRole::High`.
+    #[inline(always)]
+    unsafe fn trellis_residual_values(_at: At) -> [i8; PACKET] {
+        unreachable!("only residual Trellis codes implement trellis_residual_values")
+    }
+
+    /// Exact integer dot products of one 256-value superblock's residual codes
+    /// `q_lo` against `x[0..M]`, returning per-packet sums as `f32`.
+    #[inline(always)]
+    unsafe fn trellis_residual_block_dots<const STORAGE: usize, const M: usize, V: Vectors>(
+        _block: &Block,
+        _packets: usize,
+        _x: [&Q8Block; M],
+    ) -> [[f32; 8]; M] {
+        unreachable!("only residual Trellis codes implement trellis_residual_block_dots")
+    }
+
+    /// Vectorized full-row F32 decode for Elastic Trellis (`el4p1..4`, `el6`,
+    /// `el8`), carrying 10-bit trellis state in registers across all 8 packets
+    /// of each 256-value superblock and fusing residual decoding in SIMD.
+    #[inline(always)]
+    unsafe fn trellis_decode_row<const STORAGE: usize, V: Vectors>(
+        _row: &Row,
+        _k: usize,
+        _out: &mut [f32],
+    ) {
+        unreachable!("only Trellis codes implement trellis_decode_row")
+    }
+
+    /// Vectorized single-packet F32 decode for residual/Dual-Bank Trellis,
+    /// computing `s_hi * fma(rel_mult, lo, hi)` bit-identically to the registry.
+    #[inline(always)]
+    unsafe fn trellis_decode_packet_residual<V: Vectors>(
+        _at: At,
+        _s_hi: f32,
+        _rel_mult: f32,
+        _out: &mut [f32; PACKET],
+    ) {
+        unreachable!("only residual Trellis codes implement trellis_decode_packet_residual")
+    }
+
+    /// NEON (`sdot` / `smmla`) multi-row superblock dot products of `R` rows
+    /// against `M` activation rows `x`, returning per-row per-activation F32
+    /// block sums bit-identical to `Direct::reference`.
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    unsafe fn aarch64_trellis_dot_q8_rows<const STORAGE: usize, const R: usize, const M: usize, V: Vectors>(
+        _rows: &[Row; R],
+        _b: usize,
+        _packets: usize,
+        _x: [&Q8Block; M],
+    ) -> [[f32; M]; R] {
+        unreachable!("only Trellis codes implement aarch64_trellis_dot_q8_rows")
+    }
+
+    /// NEON (`smmla` / `sdot`) zero-panel tiled Trellis GEMM (`tile_q8`),
+    /// decoding each superblock once across all `m` activation rows and fusing
+    /// base + residual in registers.
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    unsafe fn aarch64_trellis_tile_q8<const STORAGE: usize, V: Vectors, const R: usize>(
+        _first: *const u8,
+        _geometry: &RowGeometry,
+        _n: usize,
+        _x: &[Q8Tile<R>],
+        _m: usize,
+        _k: usize,
+        _out: &mut [f32],
+    ) {
+        unreachable!("only Trellis codes implement aarch64_trellis_tile_q8")
+    }
+
+    /// x86_64 (AVX-512 VNNI / AVX-VNNI / AVX2) multi-row superblock dot
+    /// products of `R` rows against `M` activation rows `x`, zero `vpgatherdd`,
+    /// bit-identical to `Direct::reference`.
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    unsafe fn x86_trellis_dot_q8_rows<const STORAGE: usize, const R: usize, const M: usize, V: Vectors>(
+        _rows: &[Row; R],
+        _b: usize,
+        _packets: usize,
+        _x: [&Q8Block; M],
+    ) -> [[f32; M]; R] {
+        unreachable!("only Trellis codes implement x86_trellis_dot_q8_rows")
+    }
+
+    /// Full-matrix `M = 1` fast path for Elastic Trellis formats (`Direct::dot_q8_tiles`).
+    /// Hoists linear row cursors, `UE4M3_F32` lookup, and register-resident 4-packet /
+    /// 4-pair SIMD reductions outside the `b = 0..blocks` loop.
+    #[inline(always)]
+    unsafe fn trellis_dot_q8_tiles<V: Vectors>(
+        _first: *const u8,
+        _geometry: &RowGeometry,
+        _x: &[Q8Block],
+        _k: usize,
+        _out: &mut [f32],
+    ) -> bool {
+        false
+    }
+
+    /// x86_64 AVX-512 VNNI zero-panel tiled Trellis GEMM (`tile_q8`),
+    /// gathering activation vectors once across 4 weight rows and fusing base
+    /// + residual in 512-bit `vpdpbusd` with zero `Panel` or `Steps::Sign`.
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    unsafe fn x86_trellis_tile_q8_avx512<const STORAGE: usize, V: Vectors, const R: usize>(
+        _first: *const u8,
+        _geometry: &RowGeometry,
+        _n: usize,
+        _x: &[Q8Tile<R>],
+        _m: usize,
+        _k: usize,
+        _out: &mut [f32],
+    ) {
+        unreachable!("only Trellis codes implement x86_trellis_tile_q8_avx512")
     }
 }
 
@@ -1974,8 +2155,13 @@ impl<const LOW: u32, const HIGH: u32, I: ByteValues<LOW, HIGH>, const LEAST: i32
     const GREATEST: i32 = Self::DOMAIN.1;
     const PANEL: Option<PanelCodes> = Some(PanelCodes { low: LOW, high: HIGH, values: I::VALUES });
     #[cfg(target_arch = "x86_64")]
-    const NIBBLE_LANES: Option<(u32, u32, i32)> = match I::VALUES {
-        CodeValues::Affine { double: false, offset } if (LOW == 4 || LOW == 2) && HIGH <= 2 => Some((LOW, HIGH, offset as i32)),
+    const NIBBLE_LANES: Option<NibbleLanes> = match I::VALUES {
+        CodeValues::Affine { double: false, offset } if (LOW == 4 || LOW == 2) && HIGH <= 2 => {
+            Some(NibbleLanes::Affine { low: LOW, high: HIGH, offset: offset as i32 })
+        }
+        CodeValues::Table(table) if LOW == 4 && HIGH == 0 && -Self::DOMAIN.0 <= 127 && Self::DOMAIN.1 <= 127 => {
+            Some(NibbleLanes::Table(table))
+        }
         _ => None,
     };
 
@@ -2067,6 +2253,3095 @@ impl<const LOW: u32, const HIGH: u32, I: ByteValues<LOW, HIGH>, const LEAST: i32
 /// deltas as bytes ([`Grid::parts`]), which the scalar body applies entry by
 /// entry and the vector bodies to the whole packet at once, bit for bit
 /// alike.
+/// 4 KiB signed Elastic trellis LUT (`[-8, +8]` per byte, derived once from
+/// `tables::ELASTIC_OFF8_GRID` by subtracting 8 from each unsigned byte).
+#[cfg(target_arch = "aarch64")]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub(crate) static ELASTIC_S8_GRID: [u32; 1024] = {
+    let mut out = [0u32; 1024];
+    let mut i = 0usize;
+    while i < 1024 {
+        let b = tables::ELASTIC_OFF8_GRID[i].to_le_bytes();
+        out[i] = u32::from_le_bytes([
+            b[0].wrapping_sub(8),
+            b[1].wrapping_sub(8),
+            b[2].wrapping_sub(8),
+            b[3].wrapping_sub(8),
+        ]);
+        i += 1;
+    }
+    out
+};
+
+/// 64 KiB pre-sign-swapped 14-bit Elastic trellis LUT for 128 KiB L1D Apple
+/// Silicon cores (`raw = (sgn << 10) | idx`, where byte `j` already holds
+/// `±(ELASTIC_OFF8_GRID[idx][j] - 8)` in `[-8, +8]`). Benchmarked +12–27%
+/// faster than the 4 KiB LUT across M=1..32 and decode on M4 Max.
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+pub(crate) static ELASTIC_S8_14B: [u32; 16384] = {
+    let mut out = [0u32; 16384];
+    let mut sgn = 0usize;
+    while sgn < 16 {
+        let mut idx = 0usize;
+        while idx < 1024 {
+            let b = tables::ELASTIC_OFF8_GRID[idx].to_le_bytes();
+            let mut lanes = [0u8; 4];
+            let mut j = 0usize;
+            while j < 4 {
+                let v = (b[j] as i8) - 8;
+                let sv = if ((sgn >> j) & 1) != 0 { -v } else { v };
+                lanes[j] = sv as u8;
+                j += 1;
+            }
+            out[(sgn << 10) | idx] = u32::from_le_bytes(lanes);
+            idx += 1;
+        }
+        sgn += 1;
+    }
+    out
+};
+
+/// Single-owner UE4M3 byte -> `f32` decode (used both to populate `UE4M3_F32`
+/// and by `scales::Ue4m3::read`). Bit 7 is ignored so callers can index
+/// directly by raw byte without masking.
+const fn ue4m3_to_f32(byte: u8) -> f32 {
+    let raw = byte & 0x7f;
+    let exp = (raw >> 3) as u32;
+    let man = (raw & 7) as u32;
+    if raw == 0x7f {
+        f32::from_bits(0x7fc0_0000)
+    } else if exp == 0 {
+        // mantissa * 2^-9.
+        man as f32 * f32::from_bits(0x3b00_0000)
+    } else {
+        f32::from_bits(((exp + 120) << 23) | (man << 20))
+    }
+}
+
+/// 1 KiB precomputed `Ue4m3` scale lookup table (`ue4m3_to_f32`).
+static UE4M3_F32: [f32; 256] = {
+    let mut out = [0.0f32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        out[i] = ue4m3_to_f32(i as u8);
+        i += 1;
+    }
+    out
+};
+
+/// Hoisted per-row pointer cursor for linear (`row.mma16.is_none()`) Elastic
+/// Trellis rows. Eliminates per-superblock `At::group`, `mma16` checks, `udiv`,
+/// and `tile` branches from the `b = 0..blocks` hot loop.
+#[derive(Clone, Copy)]
+struct TrellisRowCursor {
+    c: *const u8,
+    h: *const u8,
+    sc: *const u8,
+    sc1: *const u8,
+    su: *const u8,
+    rel_delta: usize,
+    steps: [usize; 4],
+}
+
+impl TrellisRowCursor {
+    #[inline(always)]
+    fn from_row<const PLANES: usize, const RES_BITS: usize>(row: &Row) -> Self {
+        let init0_bytes = (10 * PLANES).div_ceil(8);
+        let bank1_planes = RES_BITS.saturating_sub(4);
+        let init1_bytes = if bank1_planes > 0 {
+            (10 * bank1_planes).div_ceil(8)
+        } else {
+            0
+        };
+        let (init0_off, init1_off, s_off, rel_delta) = match row.tile {
+            Some((_, r)) => (r * init0_bytes, 8 * init0_bytes + r * init1_bytes, r, 8usize),
+            None => (0usize, init0_bytes, 0usize, 1usize),
+        };
+        Self {
+            c: row.planes[0],
+            h: row.planes[1],
+            sc: row.planes[2].wrapping_add(init0_off),
+            sc1: row.planes[2].wrapping_add(init1_off),
+            su: row.planes[3].wrapping_add(s_off),
+            rel_delta,
+            steps: row.steps,
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn next_block<const PLANES: usize, const RES_BITS: usize>(
+        &mut self,
+    ) -> (*const u8, *const u8, [u32; 4], [u32; 4], f32, f32) {
+        let init0_bytes = (10 * PLANES).div_ceil(8);
+        let bank1_planes = RES_BITS.saturating_sub(4);
+        let init1_bytes = if bank1_planes > 0 {
+            (10 * bank1_planes).div_ceil(8)
+        } else {
+            0
+        };
+        let rel_mult = if RES_BITS > 4 {
+            1.0f32 / ((64usize << (RES_BITS - 4)) as f32)
+        } else if RES_BITS > 0 {
+            0.0625f32
+        } else {
+            0.0f32
+        };
+        unsafe {
+            let c_ptr = self.c;
+            let h_ptr = self.h;
+            let mut init0_bits = 0u64;
+            for byte in 0..init0_bytes {
+                init0_bits |= u64::from(*self.sc.add(byte)) << (8 * byte);
+            }
+            let mut carry0 = [0u32; 4];
+            for k in 0..PLANES {
+                carry0[k] = ((init0_bits >> (10 * k)) & 0x3ff) as u32;
+            }
+            let mut carry1 = [0u32; 4];
+            if bank1_planes > 0 {
+                let mut init1_bits = 0u64;
+                for byte in 0..init1_bytes {
+                    init1_bits |= u64::from(*self.sc1.add(byte)) << (8 * byte);
+                }
+                for k in 0..bank1_planes {
+                    carry1[k] = ((init1_bits >> (10 * k)) & 0x3ff) as u32;
+                }
+            }
+            let scale = *UE4M3_F32.get_unchecked(usize::from(*self.su));
+            let scale_lo = if RES_BITS > 0 {
+                scale * (*UE4M3_F32.get_unchecked(usize::from(*self.su.add(self.rel_delta))) * rel_mult)
+            } else {
+                0.0f32
+            };
+            self.c = self.c.wrapping_add(self.steps[0]);
+            if RES_BITS > 0 {
+                self.h = self.h.wrapping_add(self.steps[1]);
+            }
+            self.sc = self.sc.wrapping_add(self.steps[2]);
+            if bank1_planes > 0 {
+                self.sc1 = self.sc1.wrapping_add(self.steps[2]);
+            }
+            self.su = self.su.wrapping_add(self.steps[3]);
+            (c_ptr, h_ptr, carry0, carry1, scale, scale_lo)
+        }
+    }
+}
+
+/// 4-way parallel AVX-512 horizontal reduction for four `__m512i` dot-product
+/// vectors `(d0, d1, d2, d3)`, where each vector's low 8 `i32` lanes sum to
+/// packet `p0` and high 8 `i32` lanes sum to packet `p1`.
+/// Returns `(lo_sums, hi_sums)` where `lo_sums[i] = sum(d_i[0..8])` and
+/// `hi_sums[i] = sum(d_i[8..16])` in 7 vector ops with ZERO scalar extracts.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn avx512_reduce4_pairs(
+    d0: std::arch::x86_64::__m512i,
+    d1: std::arch::x86_64::__m512i,
+    d2: std::arch::x86_64::__m512i,
+    d3: std::arch::x86_64::__m512i,
+) -> (std::arch::x86_64::__m128i, std::arch::x86_64::__m128i) {
+    use std::arch::x86_64::*;
+    unsafe {
+        let a01 = _mm512_add_epi32(_mm512_unpacklo_epi32(d0, d1), _mm512_unpackhi_epi32(d0, d1));
+        let a23 = _mm512_add_epi32(_mm512_unpacklo_epi32(d2, d3), _mm512_unpackhi_epi32(d2, d3));
+        let b = _mm512_add_epi32(_mm512_unpacklo_epi64(a01, a23), _mm512_unpackhi_epi64(a01, a23));
+        let lo = _mm_add_epi32(_mm512_castsi512_si128(b), _mm512_extracti32x4_epi32::<1>(b));
+        let hi = _mm_add_epi32(_mm512_extracti32x4_epi32::<2>(b), _mm512_extracti32x4_epi32::<3>(b));
+        (lo, hi)
+    }
+}
+
+/// Elastic Matryoshka SignSwap trellis codes (`PLANES` in `1..=4`, pre-hashed
+/// 4 KiB offset-8 table `GRID` in `tables::GRIDS`). Uses scalar L1D `u32`
+/// loads (zero `vpgatherdd`), hoisted linear row cursors, 1 KiB `UE4M3_F32`
+/// lookup, single-shift sign extraction / `kmovq` on AVX-512, 4 KiB L1-pinned
+/// `ELASTIC_S8_GRID` on NEON, and register-resident `sdot`/`smmla`/`vpdpbusd`
+/// inner loops across `M=1..512`.
+#[derive(Clone, Copy, Debug)]
+pub struct Trellis<
+    const PLANES: usize,
+    const RES_BITS: usize,
+    const GRID: usize,
+    const LEAST: i32,
+    const GREATEST: i32,
+>;
+
+impl<
+        const PLANES: usize,
+        const RES_BITS: usize,
+        const GRID: usize,
+        const LEAST: i32,
+        const GREATEST: i32,
+    > Trellis<PLANES, RES_BITS, GRID, LEAST, GREATEST>
+{
+    const IS_DUAL_BANK: bool = RES_BITS > 4;
+    const BANK1_PLANES: usize = RES_BITS.saturating_sub(4);
+    const INIT0_BYTES: usize = (10 * PLANES).div_ceil(8);
+    const INIT1_BYTES: usize = if Self::BANK1_PLANES > 0 {
+        (10 * Self::BANK1_PLANES).div_ceil(8)
+    } else {
+        0
+    };
+    const HIGH_PKT_BYTES: usize = if Self::IS_DUAL_BANK {
+        4 * Self::BANK1_PLANES
+    } else {
+        4 * RES_BITS
+    };
+    #[cfg(target_arch = "x86_64")]
+    const OFFSET: u8 = (8 * ((1usize << PLANES) - 1)) as u8;
+    #[cfg(target_arch = "x86_64")]
+    const OFFSET_LO: u8 = if Self::IS_DUAL_BANK {
+        (8 * ((1usize << Self::BANK1_PLANES) - 1)) as u8
+    } else if RES_BITS == 4 {
+        15
+    } else if RES_BITS == 2 {
+        3
+    } else {
+        0
+    };
+    const REL_SCALE_FACTOR: f32 = if Self::IS_DUAL_BANK {
+        1.0f32 / ((64usize << Self::BANK1_PLANES) as f32)
+    } else if RES_BITS > 0 {
+        0.0625f32
+    } else {
+        0.0f32
+    };
+    const POINTS: &'static [u32] = match tables::GRIDS[GRID].points {
+        tables::GridPoints::Lanes4(points) => {
+            assert!(points.len() >= 1024, "Elastic trellis LUT must cover 10-bit states");
+            let mut i = 0;
+            while i < 1024 {
+                assert!(
+                    points[i] == tables::ELASTIC_OFF8_GRID[i],
+                    "Elastic trellis grid must match ELASTIC_OFF8_GRID"
+                );
+                i += 1;
+            }
+            points
+        }
+        tables::GridPoints::Lanes8(_) => panic!("Elastic trellis table is 4-lane"),
+    };
+
+    #[inline(always)]
+    fn init_ptr(at: At, is_bank1: bool) -> *const u8 {
+        if !is_bank1 {
+            at.field(RowPlaneRole::Scales, 0, Self::INIT0_BYTES * 8).0
+        } else {
+            let base = at.plane(RowPlaneRole::Scales);
+            match at.row.tile {
+                Some((_, r)) => base.wrapping_add(8 * Self::INIT0_BYTES + r * Self::INIT1_BYTES),
+                None => base.wrapping_add(Self::INIT0_BYTES),
+            }
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn load_init_carry(ptr: *const u8, planes: usize, init_bytes: usize) -> [u32; 4] {
+        let mut init_bits = 0u64;
+        for b in 0..init_bytes {
+            init_bits |= u64::from(unsafe { *ptr.add(b) }) << (8 * b);
+        }
+        let mut carry = [0u32; 4];
+        for k in 0..planes {
+            carry[k] = ((init_bits >> (10 * k)) & 0x3ff) as u32;
+        }
+        carry
+    }
+
+    /// Load a superblock's initial 10-bit trellis state per plane for Bank 0
+    /// (and Bank 1 when `IS_DUAL_BANK`), plus `(scale, scale_lo)`.
+    #[inline(always)]
+    unsafe fn load_superblock_meta(at0: At) -> ([u32; 4], [u32; 4], f32, f32) {
+        let carry0 = unsafe { Self::load_init_carry(Self::init_ptr(at0, false), PLANES, Self::INIT0_BYTES) };
+        let carry1 = if Self::IS_DUAL_BANK {
+            unsafe { Self::load_init_carry(Self::init_ptr(at0, true), Self::BANK1_PLANES, Self::INIT1_BYTES) }
+        } else {
+            [0u32; 4]
+        };
+        let s_ptr = at0.field(RowPlaneRole::Supers, 0, 8).0;
+        let scale = unsafe { *UE4M3_F32.get_unchecked(usize::from(*s_ptr)) };
+        let scale_lo = if RES_BITS > 0 {
+            let r_ptr = at0.field(RowPlaneRole::Supers, 1, 8).0;
+            scale * (unsafe { *UE4M3_F32.get_unchecked(usize::from(*r_ptr)) } * Self::REL_SCALE_FACTOR)
+        } else {
+            0.0f32
+        };
+        (carry0, carry1, scale, scale_lo)
+    }
+
+    #[inline(always)]
+    unsafe fn load_bank_packet<const P: usize>(at: At, role: RowPlaneRole, is_bank1: bool) -> ([u32; 4], [u32; 4]) {
+        let pkt = packet_bytes(at, role);
+        let mut words = [0u32; 4];
+        for k in 0..P {
+            words[k] = unsafe { pkt.add(4 * k).cast::<u32>().read_unaligned() }.to_le();
+        }
+        let carry = if at.packet == 0 {
+            let init_bytes = (10 * P).div_ceil(8);
+            unsafe { Self::load_init_carry(Self::init_ptr(at, is_bank1), P, init_bytes) }
+        } else {
+            let prev = packet_bytes(at.packet(at.packet - 1), role);
+            let mut c = [0u32; 4];
+            for k in 0..P {
+                c[k] = unsafe { prev.add(4 * k).cast::<u32>().read_unaligned() }.to_le() & 0x3ff;
+            }
+            c
+        };
+        (words, carry)
+    }
+
+    /// Scalar unsigned offset-8 SWAR decode for any `P` (`1..=4`) trellis planes.
+    #[inline(always)]
+    unsafe fn decode_bank_scalar<const P: usize>(words: &[u32; 4], carry: &[u32; 4]) -> [i8; PACKET] {
+        let base = Self::POINTS.as_ptr();
+        let offset = (8 * ((1usize << P) - 1)) as u8;
+        let mut uacc = [0u64; 4];
+        for k in 0..P {
+            let stream = (u64::from(carry[k]) << 32) | u64::from(words[k]);
+            let rev = ((stream >> 10) as u32).swap_bytes();
+            let signs = ((rev >> 4) & 0x0f0f_0f0f) | ((rev & 0x0f0f_0f0f) << 4);
+            let pts = unsafe {
+                [
+                    u64::from(*base.add(((stream >> 28) & 0x3ff) as usize))
+                        | (u64::from(*base.add(((stream >> 24) & 0x3ff) as usize)) << 32),
+                    u64::from(*base.add(((words[k] >> 20) & 0x3ff) as usize))
+                        | (u64::from(*base.add(((words[k] >> 16) & 0x3ff) as usize)) << 32),
+                    u64::from(*base.add(((words[k] >> 12) & 0x3ff) as usize))
+                        | (u64::from(*base.add(((words[k] >> 8) & 0x3ff) as usize)) << 32),
+                    u64::from(*base.add(((words[k] >> 4) & 0x3ff) as usize))
+                        | (u64::from(*base.add((words[k] & 0x3ff) as usize)) << 32),
+                ]
+            };
+            for pair in 0..4 {
+                let b = pts[pair];
+                let s = u64::from((signs >> (8 * pair)) & 0xff);
+                let spread = s.wrapping_mul(0x0101_0101_0101_0101) & 0x8040_2010_0804_0201;
+                let m = ((spread.wrapping_add(0x7f7f_7f7f_7f7f_7f7f) >> 7) & 0x0101_0101_0101_0101) * 0xff;
+                let pk = (b & !m) | (0x1010_1010_1010_1010u64.wrapping_sub(b) & m);
+                uacc[pair] = if k == 0 { pk } else { (uacc[pair] << 1).wrapping_add(pk) };
+            }
+        }
+        let mut out = [0i8; PACKET];
+        for pair in 0..4 {
+            let bytes = uacc[pair].to_le_bytes();
+            for lane in 0..8 {
+                out[8 * pair + lane] = bytes[lane].wrapping_sub(offset) as i8;
+            }
+        }
+        out
+    }
+
+    /// Decode one 32-value packet of `P` trellis planes into two NEON
+    /// `int8x16_t` vectors (`[-offset, +offset]`), updating `carry` in place.
+    /// Shared primitive for Bank 0 (`P = PLANES`) and Bank 1 (`P = BANK1_PLANES`).
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    unsafe fn neon_decode_packet_n<const P: usize>(
+        pkt: *const u8,
+        carry: &mut [u32; 4],
+    ) -> [std::arch::aarch64::int8x16_t; 2] {
+        use std::arch::aarch64::*;
+        unsafe {
+            #[cfg(target_os = "macos")]
+            {
+                let base = ELASTIC_S8_14B.as_ptr();
+                let mut acc0 = vdupq_n_s8(0);
+                let mut acc1 = vdupq_n_s8(0);
+                for k in 0..P {
+                    let w = pkt.add(4 * k).cast::<u32>().read_unaligned().to_le();
+                    let stream = (u64::from(carry[k]) << 32) | u64::from(w);
+                    carry[k] = w & 0x3ff;
+                    let p0 = u64::from(*base.add(((stream >> 28) & 0x3fff) as usize))
+                        | (u64::from(*base.add(((stream >> 24) & 0x3fff) as usize)) << 32);
+                    let p1 = u64::from(*base.add(((stream >> 20) & 0x3fff) as usize))
+                        | (u64::from(*base.add(((stream >> 16) & 0x3fff) as usize)) << 32);
+                    let p2 = u64::from(*base.add(((w >> 12) & 0x3fff) as usize))
+                        | (u64::from(*base.add(((w >> 8) & 0x3fff) as usize)) << 32);
+                    let p3 = u64::from(*base.add(((w >> 4) & 0x3fff) as usize))
+                        | (u64::from(*base.add((w & 0x3fff) as usize)) << 32);
+                    let pk0 = vreinterpretq_s8_u64(vcombine_u64(vcreate_u64(p0), vcreate_u64(p1)));
+                    let pk1 = vreinterpretq_s8_u64(vcombine_u64(vcreate_u64(p2), vcreate_u64(p3)));
+                    if k == 0 {
+                        acc0 = pk0;
+                        acc1 = pk1;
+                    } else {
+                        acc0 = vaddq_s8(vaddq_s8(acc0, acc0), pk0);
+                        acc1 = vaddq_s8(vaddq_s8(acc1, acc1), pk1);
+                    }
+                }
+                [acc0, acc1]
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let base = ELASTIC_S8_GRID.as_ptr();
+                const IDX0: [u8; 16] = [3, 3, 3, 3, 3, 3, 3, 3, 2, 2, 2, 2, 2, 2, 2, 2];
+                const IDX1: [u8; 16] = [1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+                const BITS: [u8; 16] = [
+                    0x10, 0x20, 0x40, 0x80, 0x01, 0x02, 0x04, 0x08,
+                    0x10, 0x20, 0x40, 0x80, 0x01, 0x02, 0x04, 0x08,
+                ];
+                let idx0 = vld1q_u8(IDX0.as_ptr());
+                let idx1 = vld1q_u8(IDX1.as_ptr());
+                let bits = vld1q_u8(BITS.as_ptr());
+                let mut acc0 = vdupq_n_s8(0);
+                let mut acc1 = vdupq_n_s8(0);
+                for k in 0..P {
+                    let w = pkt.add(4 * k).cast::<u32>().read_unaligned().to_le();
+                    let stream = (u64::from(carry[k]) << 32) | u64::from(w);
+                    carry[k] = w & 0x3ff;
+                    let p0 = u64::from(*base.add(((stream >> 28) & 0x3ff) as usize))
+                        | (u64::from(*base.add(((stream >> 24) & 0x3ff) as usize)) << 32);
+                    let p1 = u64::from(*base.add(((w >> 20) & 0x3ff) as usize))
+                        | (u64::from(*base.add(((w >> 16) & 0x3ff) as usize)) << 32);
+                    let p2 = u64::from(*base.add(((w >> 12) & 0x3ff) as usize))
+                        | (u64::from(*base.add(((w >> 8) & 0x3ff) as usize)) << 32);
+                    let p3 = u64::from(*base.add(((w >> 4) & 0x3ff) as usize))
+                        | (u64::from(*base.add((w & 0x3ff) as usize)) << 32);
+                    let b0 = vreinterpretq_s8_u64(vcombine_u64(vcreate_u64(p0), vcreate_u64(p1)));
+                    let b1 = vreinterpretq_s8_u64(vcombine_u64(vcreate_u64(p2), vcreate_u64(p3)));
+                    let sw = vreinterpretq_u8_u32(vdupq_n_u32((stream >> 10) as u32));
+                    let m0 = vtstq_u8(vqtbl1q_u8(sw, idx0), bits);
+                    let m1 = vtstq_u8(vqtbl1q_u8(sw, idx1), bits);
+                    let pk0 = vbslq_s8(m0, vnegq_s8(b0), b0);
+                    let pk1 = vbslq_s8(m1, vnegq_s8(b1), b1);
+                    if k == 0 {
+                        acc0 = pk0;
+                        acc1 = pk1;
+                    } else {
+                        acc0 = vaddq_s8(vaddq_s8(acc0, acc0), pk0);
+                        acc1 = vaddq_s8(vaddq_s8(acc1, acc1), pk1);
+                    }
+                }
+                [acc0, acc1]
+            }
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    unsafe fn neon_decode_packet(
+        pkt: *const u8,
+        carry: &mut [u32; 4],
+    ) -> [std::arch::aarch64::int8x16_t; 2] {
+        unsafe { Self::neon_decode_packet_n::<PLANES>(pkt, carry) }
+    }
+
+    /// Decode and `sdot` one packet against `act_ptr` (32 bytes) on NEON,
+    /// returning `(hi_dot_4s, lo_dot_4s)` completely in registers.
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    unsafe fn neon_sdot_pkt(
+        c_ptr: *const u8,
+        h_ptr: *const u8,
+        act_ptr: *const i8,
+        carry0: &mut [u32; 4],
+        carry1: &mut [u32; 4],
+    ) -> (std::arch::aarch64::int32x4_t, std::arch::aarch64::int32x4_t) {
+        use std::arch::aarch64::*;
+        unsafe {
+            let zero = vdupq_n_s32(0);
+            let [w0, w1] = Self::neon_decode_packet(c_ptr, carry0);
+            let a0 = vld1q_s8(act_ptr);
+            let a1 = vld1q_s8(act_ptr.add(16));
+            let dh = packed_neon::sdot(packed_neon::sdot(zero, w0, a0), w1, a1);
+            let dl = if RES_BITS > 0 {
+                let [q0, q1] = Self::neon_decode_residual(h_ptr, carry1);
+                packed_neon::sdot(packed_neon::sdot(zero, q0, a0), q1, a1)
+            } else {
+                zero
+            };
+            (dh, dl)
+        }
+    }
+
+    /// Decode and `sdot` 4 contiguous packets starting at `(c_ptr, h_ptr, act_ptr)`
+    /// on NEON with ZERO stack arrays (`dh0..dh3` stay in registers), returning
+    /// `(exact_hi_4s, exact_lo_4s)` reduced via `vpaddq_s32`.
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    unsafe fn neon_sdot_4pkts(
+        c_ptr: *const u8,
+        h_ptr: *const u8,
+        act_ptr: *const i8,
+        carry0: &mut [u32; 4],
+        carry1: &mut [u32; 4],
+    ) -> (std::arch::aarch64::int32x4_t, std::arch::aarch64::int32x4_t) {
+        use std::arch::aarch64::*;
+        let c_step = 4 * PLANES;
+        let h_step = Self::HIGH_PKT_BYTES;
+        unsafe {
+            let (dh0, dl0) = Self::neon_sdot_pkt(c_ptr, h_ptr, act_ptr, carry0, carry1);
+            let (dh1, dl1) = Self::neon_sdot_pkt(c_ptr.add(c_step), h_ptr.add(h_step), act_ptr.add(PACKET), carry0, carry1);
+            let (dh2, dl2) = Self::neon_sdot_pkt(c_ptr.add(2 * c_step), h_ptr.add(2 * h_step), act_ptr.add(2 * PACKET), carry0, carry1);
+            let (dh3, dl3) = Self::neon_sdot_pkt(c_ptr.add(3 * c_step), h_ptr.add(3 * h_step), act_ptr.add(3 * PACKET), carry0, carry1);
+            let hi = vpaddq_s32(vpaddq_s32(dh0, dh1), vpaddq_s32(dh2, dh3));
+            let lo = if RES_BITS > 0 {
+                vpaddq_s32(vpaddq_s32(dl0, dl1), vpaddq_s32(dl2, dl3))
+            } else {
+                vdupq_n_s32(0)
+            };
+            (hi, lo)
+        }
+    }
+
+    /// Decode one 32-value packet's refinement bank (Dual-Bank `TrellisBank(q)`
+    /// or legacy zero-LUT odd residual) on NEON.
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    unsafe fn neon_decode_residual(
+        rptr: *const u8,
+        carry1: &mut [u32; 4],
+    ) -> [std::arch::aarch64::int8x16_t; 2] {
+        use std::arch::aarch64::*;
+        unsafe {
+            if Self::IS_DUAL_BANK {
+                match Self::BANK1_PLANES {
+                    1 => Self::neon_decode_packet_n::<1>(rptr, carry1),
+                    2 => Self::neon_decode_packet_n::<2>(rptr, carry1),
+                    3 => Self::neon_decode_packet_n::<3>(rptr, carry1),
+                    4 => Self::neon_decode_packet_n::<4>(rptr, carry1),
+                    _ => unreachable!(),
+                }
+            } else if RES_BITS == 4 {
+                let raw = vld1q_u8(rptr);
+                let lo = vandq_u8(raw, vdupq_n_u8(0x0f));
+                let hi = vshrq_n_u8::<4>(raw);
+                let u0 = vzip1q_u8(lo, hi);
+                let u1 = vzip2q_u8(lo, hi);
+                let roff = vdupq_n_s8(15);
+                [
+                    vsubq_s8(vreinterpretq_s8_u8(vshlq_n_u8::<1>(u0)), roff),
+                    vsubq_s8(vreinterpretq_s8_u8(vshlq_n_u8::<1>(u1)), roff),
+                ]
+            } else if RES_BITS == 2 {
+                let raw = vld1_u8(rptr);
+                let m3 = vdup_n_u8(0x03);
+                let c0 = vand_u8(raw, m3);
+                let c1 = vand_u8(vshr_n_u8::<2>(raw), m3);
+                let c2 = vand_u8(vshr_n_u8::<4>(raw), m3);
+                let c3 = vshr_n_u8::<6>(raw);
+                let p01 = vcombine_u8(vzip1_u8(c0, c1), vzip2_u8(c0, c1));
+                let p23 = vcombine_u8(vzip1_u8(c2, c3), vzip2_u8(c2, c3));
+                let u0 = vreinterpretq_u8_u16(vzip1q_u16(
+                    vreinterpretq_u16_u8(p01),
+                    vreinterpretq_u16_u8(p23),
+                ));
+                let u1 = vreinterpretq_u8_u16(vzip2q_u16(
+                    vreinterpretq_u16_u8(p01),
+                    vreinterpretq_u16_u8(p23),
+                ));
+                let roff = vdupq_n_s8(3);
+                [
+                    vsubq_s8(vreinterpretq_s8_u8(vshlq_n_u8::<1>(u0)), roff),
+                    vsubq_s8(vreinterpretq_s8_u8(vshlq_n_u8::<1>(u1)), roff),
+                ]
+            } else {
+                [vdupq_n_s8(0), vdupq_n_s8(0)]
+            }
+        }
+    }
+
+    /// Decode one 32-value packet's `P` trellis planes into unsigned offset
+    /// bytes `[0 .. 2*offset]` in a 256-bit AVX2 vector, updating `carry`.
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    unsafe fn avx2_decode_packet_u8_n<const P: usize>(
+        pkt: *const u8,
+        carry: &mut [u32; 4],
+    ) -> std::arch::x86_64::__m256i {
+        use std::arch::x86_64::*;
+        unsafe {
+            let base = Self::POINTS.as_ptr();
+            let sixteen = _mm256_set1_epi8(16);
+            let mut acc = _mm256_setzero_si256();
+            for k in 0..P {
+                let w = pkt.add(4 * k).cast::<u32>().read_unaligned().to_le();
+                let stream = (u64::from(carry[k]) << 32) | u64::from(w);
+                carry[k] = w & 0x3ff;
+                let p0 = u64::from(*base.add(((stream >> 28) & 0x3ff) as usize))
+                    | (u64::from(*base.add(((stream >> 24) & 0x3ff) as usize)) << 32);
+                let p1 = u64::from(*base.add(((w >> 20) & 0x3ff) as usize))
+                    | (u64::from(*base.add(((w >> 16) & 0x3ff) as usize)) << 32);
+                let p2 = u64::from(*base.add(((w >> 12) & 0x3ff) as usize))
+                    | (u64::from(*base.add(((w >> 8) & 0x3ff) as usize)) << 32);
+                let p3 = u64::from(*base.add(((w >> 4) & 0x3ff) as usize))
+                    | (u64::from(*base.add((w & 0x3ff) as usize)) << 32);
+                let b = _mm256_set_epi64x(p3 as i64, p2 as i64, p1 as i64, p0 as i64);
+                let rev = ((stream >> 10) as u32).swap_bytes();
+                let signs = ((rev >> 4) & 0x0f0f_0f0f) | ((rev & 0x0f0f_0f0f) << 4);
+                let m = packed_x86::lane_masks(signs);
+                let pk = _mm256_blendv_epi8(b, _mm256_sub_epi8(sixteen, b), m);
+                acc = if k == 0 {
+                    pk
+                } else {
+                    _mm256_add_epi8(_mm256_add_epi8(acc, acc), pk)
+                };
+            }
+            acc
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    unsafe fn avx2_decode_packet_u8(
+        pkt: *const u8,
+        carry: &mut [u32; 4],
+    ) -> std::arch::x86_64::__m256i {
+        unsafe { Self::avx2_decode_packet_u8_n::<PLANES>(pkt, carry) }
+    }
+
+    /// Decode two packets (`p0`, and `p1` if `has_p1`) of `P` trellis planes
+    /// into 64 unsigned offset bytes `[0 .. 2*offset]` in a 512-bit ZMM register.
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    unsafe fn avx512_decode_pair_u8_n<const P: usize>(
+        pkt0: *const u8,
+        pkt1: *const u8,
+        has_p1: bool,
+        carry: &mut [u32; 4],
+    ) -> std::arch::x86_64::__m512i {
+        use std::arch::x86_64::*;
+        unsafe {
+            let base = Self::POINTS.as_ptr();
+            let sixteen = _mm512_set1_epi8(16);
+            let mut acc = _mm512_setzero_si512();
+            for k in 0..P {
+                let w0 = pkt0.add(4 * k).cast::<u32>().read_unaligned().to_le();
+                let w1 = if has_p1 {
+                    pkt1.add(4 * k).cast::<u32>().read_unaligned().to_le()
+                } else {
+                    0u32
+                };
+                let s0 = (u64::from(carry[k]) << 32) | u64::from(w0);
+                let c1 = w0 & 0x3ff;
+                let s1 = (u64::from(c1) << 32) | u64::from(w1);
+                carry[k] = w1 & 0x3ff;
+
+                let p0 = u64::from(*base.add(((s0 >> 28) & 0x3ff) as usize))
+                    | (u64::from(*base.add(((s0 >> 24) & 0x3ff) as usize)) << 32);
+                let p1 = u64::from(*base.add(((w0 >> 20) & 0x3ff) as usize))
+                    | (u64::from(*base.add(((w0 >> 16) & 0x3ff) as usize)) << 32);
+                let p2 = u64::from(*base.add(((w0 >> 12) & 0x3ff) as usize))
+                    | (u64::from(*base.add(((w0 >> 8) & 0x3ff) as usize)) << 32);
+                let p3 = u64::from(*base.add(((w0 >> 4) & 0x3ff) as usize))
+                    | (u64::from(*base.add((w0 & 0x3ff) as usize)) << 32);
+
+                let (p4, p5, p6, p7) = if has_p1 {
+                    (
+                        u64::from(*base.add(((s1 >> 28) & 0x3ff) as usize))
+                            | (u64::from(*base.add(((s1 >> 24) & 0x3ff) as usize)) << 32),
+                        u64::from(*base.add(((w1 >> 20) & 0x3ff) as usize))
+                            | (u64::from(*base.add(((w1 >> 16) & 0x3ff) as usize)) << 32),
+                        u64::from(*base.add(((w1 >> 12) & 0x3ff) as usize))
+                            | (u64::from(*base.add(((w1 >> 8) & 0x3ff) as usize)) << 32),
+                        u64::from(*base.add(((w1 >> 4) & 0x3ff) as usize))
+                            | (u64::from(*base.add((w1 & 0x3ff) as usize)) << 32),
+                    )
+                } else {
+                    (0u64, 0u64, 0u64, 0u64)
+                };
+
+                let b = _mm512_set_epi64(
+                    p7 as i64, p6 as i64, p5 as i64, p4 as i64,
+                    p3 as i64, p2 as i64, p1 as i64, p0 as i64,
+                );
+                let s01 = ((s0 >> 10) & 0xffff_ffff) | (((s1 >> 10) & 0xffff_ffff) << 32);
+                let rev = s01.swap_bytes().rotate_right(32);
+                let sign_k64: __mmask64 =
+                    ((rev >> 4) & 0x0f0f_0f0f_0f0f_0f0f) | ((rev & 0x0f0f_0f0f_0f0f_0f0f) << 4);
+                let pk = _mm512_mask_sub_epi8(b, sign_k64, sixteen, b);
+                acc = if k == 0 {
+                    pk
+                } else {
+                    _mm512_add_epi8(_mm512_add_epi8(acc, acc), pk)
+                };
+            }
+            acc
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    unsafe fn avx512_decode_pair_u8(
+        pkt0: *const u8,
+        pkt1: *const u8,
+        has_p1: bool,
+        carry: &mut [u32; 4],
+    ) -> std::arch::x86_64::__m512i {
+        unsafe { Self::avx512_decode_pair_u8_n::<PLANES>(pkt0, pkt1, has_p1, carry) }
+    }
+
+    /// Decode 64 refinement unsigned offset bytes (Dual-Bank `TrellisBank(q)` or
+    /// legacy `2*c`) from `(r0, r1)` into a 512-bit ZMM register for `vpdpbusd`.
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    unsafe fn avx512_decode_residual_pair_u8(
+        r0: *const u8,
+        r1: *const u8,
+        has_p1: bool,
+        carry1: &mut [u32; 4],
+    ) -> std::arch::x86_64::__m512i {
+        use std::arch::x86_64::*;
+        unsafe {
+            if Self::IS_DUAL_BANK {
+                match Self::BANK1_PLANES {
+                    1 => Self::avx512_decode_pair_u8_n::<1>(r0, r1, has_p1, carry1),
+                    2 => Self::avx512_decode_pair_u8_n::<2>(r0, r1, has_p1, carry1),
+                    3 => Self::avx512_decode_pair_u8_n::<3>(r0, r1, has_p1, carry1),
+                    4 => Self::avx512_decode_pair_u8_n::<4>(r0, r1, has_p1, carry1),
+                    _ => unreachable!(),
+                }
+            } else if RES_BITS == 4 {
+                let v0 = _mm_loadu_si128(r0.cast());
+                let v1 = if has_p1 { _mm_loadu_si128(r1.cast()) } else { _mm_setzero_si128() };
+                let raw256 = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(v0), v1);
+                let m0f = _mm256_set1_epi8(0x0f);
+                let lo256 = _mm256_and_si256(raw256, m0f);
+                let hi256 = _mm256_and_si256(_mm256_srli_epi16::<4>(raw256), m0f);
+                let u_lo = _mm256_unpacklo_epi8(lo256, hi256);
+                let u_hi = _mm256_unpackhi_epi8(lo256, hi256);
+                let p0_256 = _mm256_permute2x128_si256::<0x20>(u_lo, u_hi);
+                let p1_256 = _mm256_permute2x128_si256::<0x31>(u_lo, u_hi);
+                let nib512 = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(p0_256), p1_256);
+                _mm512_add_epi8(nib512, nib512)
+            } else if RES_BITS == 2 {
+                let w0 = r0.cast::<u64>().read_unaligned() as i64;
+                let w1 = if has_p1 { r1.cast::<u64>().read_unaligned() as i64 } else { 0i64 };
+                let raw128 = _mm_set_epi64x(w1, w0);
+                let m03 = _mm_set1_epi8(0x03);
+                let c0 = _mm_and_si128(raw128, m03);
+                let c1 = _mm_and_si128(_mm_srli_epi16::<2>(raw128), m03);
+                let c2 = _mm_and_si128(_mm_srli_epi16::<4>(raw128), m03);
+                let c3 = _mm_and_si128(_mm_srli_epi16::<6>(raw128), m03);
+                let p01_lo = _mm_unpacklo_epi8(c0, c1);
+                let p01_hi = _mm_unpackhi_epi8(c0, c1);
+                let p23_lo = _mm_unpacklo_epi8(c2, c3);
+                let p23_hi = _mm_unpackhi_epi8(c2, c3);
+                let q0 = _mm_unpacklo_epi16(p01_lo, p23_lo);
+                let q1 = _mm_unpackhi_epi16(p01_lo, p23_lo);
+                let q2 = _mm_unpacklo_epi16(p01_hi, p23_hi);
+                let q3 = _mm_unpackhi_epi16(p01_hi, p23_hi);
+                let lo256 = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(q0), q1);
+                let hi256 = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(q2), q3);
+                let v512 = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(lo256), hi256);
+                _mm512_add_epi8(v512, v512)
+            } else {
+                _mm512_setzero_si512()
+            }
+        }
+    }
+
+    /// Decode 32 refinement unsigned offset bytes (Dual-Bank `TrellisBank(q)` or
+    /// legacy `2*c`) into a 256-bit AVX2 vector.
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    unsafe fn avx2_decode_residual_u8(
+        ptr: *const u8,
+        carry1: &mut [u32; 4],
+    ) -> std::arch::x86_64::__m256i {
+        use std::arch::x86_64::*;
+        unsafe {
+            if Self::IS_DUAL_BANK {
+                match Self::BANK1_PLANES {
+                    1 => Self::avx2_decode_packet_u8_n::<1>(ptr, carry1),
+                    2 => Self::avx2_decode_packet_u8_n::<2>(ptr, carry1),
+                    3 => Self::avx2_decode_packet_u8_n::<3>(ptr, carry1),
+                    4 => Self::avx2_decode_packet_u8_n::<4>(ptr, carry1),
+                    _ => unreachable!(),
+                }
+            } else if RES_BITS == 4 {
+                let raw = _mm_loadu_si128(ptr.cast());
+                let m0f = _mm_set1_epi8(0x0f);
+                let lo = _mm_and_si128(raw, m0f);
+                let hi = _mm_and_si128(_mm_srli_epi16::<4>(raw), m0f);
+                let u0 = _mm_unpacklo_epi8(lo, hi);
+                let u1 = _mm_unpackhi_epi8(lo, hi);
+                let nib = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(u0), u1);
+                _mm256_add_epi8(nib, nib)
+            } else if RES_BITS == 2 {
+                let w0 = ptr.cast::<u64>().read_unaligned() as i64;
+                let raw = _mm_cvtsi64_si128(w0);
+                let m03 = _mm_set1_epi8(0x03);
+                let c0 = _mm_and_si128(raw, m03);
+                let c1 = _mm_and_si128(_mm_srli_epi16::<2>(raw), m03);
+                let c2 = _mm_and_si128(_mm_srli_epi16::<4>(raw), m03);
+                let c3 = _mm_and_si128(_mm_srli_epi16::<6>(raw), m03);
+                let p01 = _mm_unpacklo_epi8(c0, c1);
+                let p23 = _mm_unpacklo_epi8(c2, c3);
+                let u0 = _mm_unpacklo_epi16(p01, p23);
+                let u1 = _mm_unpackhi_epi16(p01, p23);
+                let v = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(u0), u1);
+                _mm256_add_epi8(v, v)
+            } else {
+                _mm256_setzero_si256()
+            }
+        }
+    }
+
+    /// Vertical 16-weight-row AVX-512 packet decode of `P` trellis planes into
+    /// `out` (`8 x __m512i`), shared by Bank 0 (`PLANES`) and Bank 1 (`BANK1_PLANES`).
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    unsafe fn avx512_decode_16rows_packet_n<const P: usize>(
+        c_ptrs: &[*const u8; 16],
+        carry: &mut [[u32; 16]; 4],
+        out: &mut [std::arch::x86_64::__m512i; 8],
+    ) {
+        use std::arch::x86_64::*;
+        #[repr(C, align(64))]
+        struct AlignedBuf([[u64; 8]; 8]);
+        unsafe {
+            let base = Self::POINTS.as_ptr();
+            let sixteen = _mm512_set1_epi8(16);
+            let shuf_b0 = _mm512_broadcast_i32x4(_mm_setr_epi8(
+                0, 0, 0, 0, 4, 4, 4, 4, 8, 8, 8, 8, 12, 12, 12, 12,
+            ));
+            let bit_mask = _mm512_set1_epi32(0x0804_0201);
+            let mut buf = AlignedBuf([[0u64; 8]; 8]);
+            let mut sm_arr = [0u64; 8];
+            for k in 0..P {
+                for pair in 0..8usize {
+                    let r0 = 2 * pair;
+                    let r1 = r0 + 1;
+                    let w0 = c_ptrs[r0].add(4 * k).cast::<u32>().read_unaligned().to_le();
+                    let w1 = c_ptrs[r1].add(4 * k).cast::<u32>().read_unaligned().to_le();
+                    let s0 = (u64::from(carry[k][r0]) << 32) | u64::from(w0);
+                    let s1 = (u64::from(carry[k][r1]) << 32) | u64::from(w1);
+                    carry[k][r0] = w0 & 0x3ff;
+                    carry[k][r1] = w1 & 0x3ff;
+                    sm_arr[pair] = ((s0 >> 10) & 0xffff_ffff) | (((s1 >> 10) & 0xffff_ffff) << 32);
+                    buf.0[0][pair] = u64::from(*base.add(((s0 >> 28) & 0x3ff) as usize))
+                        | (u64::from(*base.add(((s1 >> 28) & 0x3ff) as usize)) << 32);
+                    buf.0[1][pair] = u64::from(*base.add(((s0 >> 24) & 0x3ff) as usize))
+                        | (u64::from(*base.add(((s1 >> 24) & 0x3ff) as usize)) << 32);
+                    buf.0[2][pair] = u64::from(*base.add(((w0 >> 20) & 0x3ff) as usize))
+                        | (u64::from(*base.add(((w1 >> 20) & 0x3ff) as usize)) << 32);
+                    buf.0[3][pair] = u64::from(*base.add(((w0 >> 16) & 0x3ff) as usize))
+                        | (u64::from(*base.add(((w1 >> 16) & 0x3ff) as usize)) << 32);
+                    buf.0[4][pair] = u64::from(*base.add(((w0 >> 12) & 0x3ff) as usize))
+                        | (u64::from(*base.add(((w1 >> 12) & 0x3ff) as usize)) << 32);
+                    buf.0[5][pair] = u64::from(*base.add(((w0 >> 8) & 0x3ff) as usize))
+                        | (u64::from(*base.add(((w1 >> 8) & 0x3ff) as usize)) << 32);
+                    buf.0[6][pair] = u64::from(*base.add(((w0 >> 4) & 0x3ff) as usize))
+                        | (u64::from(*base.add(((w1 >> 4) & 0x3ff) as usize)) << 32);
+                    buf.0[7][pair] = u64::from(*base.add((w0 & 0x3ff) as usize))
+                        | (u64::from(*base.add((w1 & 0x3ff) as usize)) << 32);
+                }
+                let sm_v = _mm512_loadu_si512(sm_arr.as_ptr().cast());
+                for s in 0..8usize {
+                    let b = _mm512_load_si512(buf.0[s].as_ptr().cast());
+                    let sgn_s = match s {
+                        0 => _mm512_srli_epi32::<28>(sm_v),
+                        1 => _mm512_srli_epi32::<24>(sm_v),
+                        2 => _mm512_srli_epi32::<20>(sm_v),
+                        3 => _mm512_srli_epi32::<16>(sm_v),
+                        4 => _mm512_srli_epi32::<12>(sm_v),
+                        5 => _mm512_srli_epi32::<8>(sm_v),
+                        6 => _mm512_srli_epi32::<4>(sm_v),
+                        _ => sm_v,
+                    };
+                    let mask64 = _mm512_test_epi8_mask(_mm512_shuffle_epi8(sgn_s, shuf_b0), bit_mask);
+                    let pk = _mm512_mask_sub_epi8(b, mask64, sixteen, b);
+                    out[s] = if k == 0 {
+                        pk
+                    } else {
+                        _mm512_add_epi8(_mm512_add_epi8(out[s], out[s]), pk)
+                    };
+                }
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    unsafe fn avx512_decode_16rows_packet(
+        c_ptrs: &[*const u8; 16],
+        carry: &mut [[u32; 16]; 4],
+        out: &mut [std::arch::x86_64::__m512i; 8],
+    ) {
+        unsafe { Self::avx512_decode_16rows_packet_n::<PLANES>(c_ptrs, carry, out) }
+    }
+
+    /// Vertical 16-weight-row AVX-512 refinement decode into `out` (`8 x __m512i`).
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    unsafe fn avx512_decode_16rows_residual_packet(
+        h_ptrs: &[*const u8; 16],
+        carry1: &mut [[u32; 16]; 4],
+        out: &mut [std::arch::x86_64::__m512i; 8],
+    ) {
+        unsafe {
+            if Self::IS_DUAL_BANK {
+                match Self::BANK1_PLANES {
+                    1 => Self::avx512_decode_16rows_packet_n::<1>(h_ptrs, carry1, out),
+                    2 => Self::avx512_decode_16rows_packet_n::<2>(h_ptrs, carry1, out),
+                    3 => Self::avx512_decode_16rows_packet_n::<3>(h_ptrs, carry1, out),
+                    4 => Self::avx512_decode_16rows_packet_n::<4>(h_ptrs, carry1, out),
+                    _ => unreachable!(),
+                }
+            } else {
+                for s in 0..8usize {
+                    out[s] = Self::avx512_decode_16rows_residual_step(h_ptrs, s);
+                }
+            }
+        }
+    }
+
+    /// Vertical 16-weight-row AVX-512 legacy residual unpack for 4-column step `s` (`0..8`).
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    unsafe fn avx512_decode_16rows_residual_step(
+        h_ptrs: &[*const u8; 16],
+        s: usize,
+    ) -> std::arch::x86_64::__m512i {
+        use std::arch::x86_64::*;
+        unsafe {
+            if RES_BITS == 4 {
+                let mut raw_arr = [0u64; 8];
+                let off = 2 * s;
+                for pair in 0..8usize {
+                    let r0 = 2 * pair;
+                    let a = u64::from(h_ptrs[r0].add(off).cast::<u16>().read_unaligned().to_le());
+                    let b = u64::from(h_ptrs[r0 + 1].add(off).cast::<u16>().read_unaligned().to_le());
+                    raw_arr[pair] = a | (b << 32);
+                }
+                let raw = _mm512_loadu_si512(raw_arr.as_ptr().cast());
+                let shuf = _mm512_broadcast_i32x4(_mm_setr_epi8(
+                    0, -1, 1, -1, 4, -1, 5, -1, 8, -1, 9, -1, 12, -1, 13, -1,
+                ));
+                let t0 = _mm512_shuffle_epi8(raw, shuf);
+                let lo = _mm512_and_si512(t0, _mm512_set1_epi32(0x0f0f_0f0f));
+                let hi = _mm512_slli_epi32::<4>(_mm512_and_si512(t0, _mm512_set1_epi32(0xf0f0_f0f0u32 as i32)));
+                let nib = _mm512_or_si512(lo, hi);
+                _mm512_add_epi8(nib, nib)
+            } else if RES_BITS == 2 {
+                let mut raw_arr = [0u64; 8];
+                for pair in 0..8usize {
+                    let r0 = 2 * pair;
+                    raw_arr[pair] = u64::from(*h_ptrs[r0].add(s)) | (u64::from(*h_ptrs[r0 + 1].add(s)) << 32);
+                }
+                let raw = _mm512_loadu_si512(raw_arr.as_ptr().cast());
+                let t0 = _mm512_or_si512(raw, _mm512_slli_epi32::<6>(raw));
+                let t1 = _mm512_or_si512(_mm512_slli_epi32::<12>(raw), _mm512_slli_epi32::<18>(raw));
+                let codes = _mm512_and_si512(_mm512_or_si512(t0, t1), _mm512_set1_epi32(0x0303_0303));
+                _mm512_add_epi8(codes, codes)
+            } else {
+                _mm512_setzero_si512()
+            }
+        }
+    }
+
+    /// Resolve packet `local`'s `Codes` and `High` pointers for row `row` in
+    /// superblock `at0` without per-packet placement branches when linear.
+    #[inline(always)]
+    unsafe fn packet_ptrs(
+        at0: At,
+        codes_base: *const u8,
+        codes_stride: usize,
+        high_base: *const u8,
+        high_stride: usize,
+        linear: bool,
+        contiguous: bool,
+        local: usize,
+    ) -> (*const u8, *const u8) {
+        if contiguous {
+            (
+                codes_base.wrapping_add(local * 4 * PLANES),
+                if RES_BITS > 0 { high_base.wrapping_add(local * Self::HIGH_PKT_BYTES) } else { std::ptr::null() },
+            )
+        } else if linear {
+            (
+                codes_base.wrapping_add(local * codes_stride),
+                if RES_BITS > 0 { high_base.wrapping_add(local * high_stride) } else { std::ptr::null() },
+            )
+        } else {
+            let at = at0.packet(local);
+            (
+                packet_bytes(at, RowPlaneRole::Codes),
+                if RES_BITS > 0 { packet_bytes(at, RowPlaneRole::High) } else { std::ptr::null() },
+            )
+        }
+    }
+}
+
+impl<
+        const PLANES: usize,
+        const RES_BITS: usize,
+        const GRID: usize,
+        const LEAST: i32,
+        const GREATEST: i32,
+    > Codes for Trellis<PLANES, RES_BITS, GRID, LEAST, GREATEST>
+{
+    const IS_TRELLIS: bool = true;
+    const TRELLIS_RESIDUAL_BITS: usize = RES_BITS;
+    const TRELLIS_REL_SCALE_FACTOR: f32 = Self::REL_SCALE_FACTOR;
+    #[cfg(target_arch = "x86_64")]
+    const LEAST: i32 = LEAST;
+    #[cfg(target_arch = "x86_64")]
+    const GREATEST: i32 = GREATEST;
+
+    #[inline(always)]
+    unsafe fn trellis_residual_values(at: At) -> [i8; PACKET] {
+        if Self::IS_DUAL_BANK {
+            return match Self::BANK1_PLANES {
+                1 => {
+                    let (w, c) = unsafe { Self::load_bank_packet::<1>(at, RowPlaneRole::High, true) };
+                    unsafe { Self::decode_bank_scalar::<1>(&w, &c) }
+                }
+                2 => {
+                    let (w, c) = unsafe { Self::load_bank_packet::<2>(at, RowPlaneRole::High, true) };
+                    unsafe { Self::decode_bank_scalar::<2>(&w, &c) }
+                }
+                3 => {
+                    let (w, c) = unsafe { Self::load_bank_packet::<3>(at, RowPlaneRole::High, true) };
+                    unsafe { Self::decode_bank_scalar::<3>(&w, &c) }
+                }
+                4 => {
+                    let (w, c) = unsafe { Self::load_bank_packet::<4>(at, RowPlaneRole::High, true) };
+                    unsafe { Self::decode_bank_scalar::<4>(&w, &c) }
+                }
+                _ => unreachable!(),
+            };
+        }
+        let mut out = [0i8; PACKET];
+        let ptr = packet_bytes(at, RowPlaneRole::High);
+        if RES_BITS == 2 {
+            for b in 0..8usize {
+                let byte = unsafe { *ptr.add(b) };
+                for j in 0..4usize {
+                    let c = ((byte >> (2 * j)) & 0x3) as i8;
+                    out[4 * b + j] = (c << 1) - 3;
+                }
+            }
+        } else if RES_BITS == 4 {
+            for b in 0..16usize {
+                let byte = unsafe { *ptr.add(b) };
+                let c0 = (byte & 0xf) as i8;
+                let c1 = (byte >> 4) as i8;
+                out[2 * b] = (c0 << 1) - 15;
+                out[2 * b + 1] = (c1 << 1) - 15;
+            }
+        }
+        out
+    }
+
+    #[inline(always)]
+    unsafe fn trellis_residual_block_dots<const STORAGE: usize, const M: usize, V: Vectors>(
+        block: &Block,
+        packets: usize,
+        x: [&Q8Block; M],
+    ) -> [[f32; 8]; M] {
+        let mut exact = [[0.0f32; 8]; M];
+        let mut carry1 = if Self::IS_DUAL_BANK && packets > 0 {
+            let at0 = block.at::<STORAGE>(0);
+            unsafe { Self::load_init_carry(Self::init_ptr(at0, true), Self::BANK1_PLANES, Self::INIT1_BYTES) }
+        } else {
+            [0u32; 4]
+        };
+        for local in packets_of(packets) {
+            let at = block.at::<STORAGE>(local);
+            #[cfg(target_arch = "aarch64")]
+            if V::QUANTIZED_DOTS >= 1 {
+                unsafe {
+                    use std::arch::aarch64::*;
+                    let [q0, q1] = Self::neon_decode_residual(packet_bytes(at, RowPlaneRole::High), &mut carry1);
+                    for m in 0..M {
+                        let a_ptr = x[m].codes.as_ptr().add(PACKET * local);
+                        let a0 = vld1q_s8(a_ptr);
+                        let a1 = vld1q_s8(a_ptr.add(16));
+                        let acc = packed_neon::sdot(packed_neon::sdot(vdupq_n_s32(0), q0, a0), q1, a1);
+                        exact[m][local] = vaddvq_s32(acc) as f32;
+                    }
+                }
+            } else {
+                let q = unsafe { Self::trellis_residual_values(at) };
+                for m in 0..M {
+                    let act = &x[m].codes[PACKET * local..PACKET * (local + 1)];
+                    let mut sum = 0i32;
+                    for i in 0..PACKET {
+                        sum += i32::from(q[i]) * i32::from(act[i]);
+                    }
+                    exact[m][local] = sum as f32;
+                }
+            }
+            #[cfg(target_arch = "x86_64")]
+            if V::QUANTIZED_DOTS >= 1 {
+                unsafe {
+                    use std::arch::x86_64::*;
+                    let q2_256 = Self::avx2_decode_residual_u8(packet_bytes(at, RowPlaneRole::High), &mut carry1);
+                    let offset_lo = i32::from(Self::OFFSET_LO);
+                    let use_unsigned_lo =
+                        V::QUANTIZED_DOTS == 2 || !Self::IS_DUAL_BANK || Self::BANK1_PLANES <= 3;
+                    let ones = _mm256_set1_epi16(1);
+                    let off_lo_v = _mm256_set1_epi8(Self::OFFSET_LO as i8);
+                    for m in 0..M {
+                        let act = _mm256_loadu_si256(x[m].codes.as_ptr().add(PACKET * local).cast());
+                        let exact_lo = if use_unsigned_lo {
+                            let prod32 = if V::QUANTIZED_DOTS == 2 {
+                                packed_x86::dpbusd::<V>(_mm256_setzero_si256(), q2_256, act)
+                            } else {
+                                _mm256_madd_epi16(_mm256_maddubs_epi16(q2_256, act), ones)
+                            };
+                            let act_sum = i32::from(x[m].sums[2 * local]) + i32::from(x[m].sums[2 * local + 1]);
+                            packed_x86::sum(prod32) - offset_lo * act_sum
+                        } else {
+                            let lo_s8 = _mm256_sub_epi8(q2_256, off_lo_v);
+                            let prod32 = _mm256_madd_epi16(
+                                _mm256_maddubs_epi16(_mm256_abs_epi8(lo_s8), _mm256_sign_epi8(act, lo_s8)),
+                                ones,
+                            );
+                            packed_x86::sum(prod32)
+                        };
+                        exact[m][local] = exact_lo as f32;
+                    }
+                }
+            } else {
+                let q = unsafe { Self::trellis_residual_values(at) };
+                for m in 0..M {
+                    let act = &x[m].codes[PACKET * local..PACKET * (local + 1)];
+                    let mut sum = 0i32;
+                    for i in 0..PACKET {
+                        sum += i32::from(q[i]) * i32::from(act[i]);
+                    }
+                    exact[m][local] = sum as f32;
+                }
+            }
+            #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+            {
+                let _ = &mut carry1;
+                let q = unsafe { Self::trellis_residual_values(at) };
+                for m in 0..M {
+                    let act = &x[m].codes[PACKET * local..PACKET * (local + 1)];
+                    let mut sum = 0i32;
+                    for i in 0..PACKET {
+                        sum += i32::from(q[i]) * i32::from(act[i]);
+                    }
+                    exact[m][local] = sum as f32;
+                }
+            }
+        }
+        exact
+    }
+
+    #[inline(always)]
+    unsafe fn trellis_decode_packet_residual<V: Vectors>(
+        at: At,
+        s_hi: f32,
+        rel_mult: f32,
+        out: &mut [f32; PACKET],
+    ) {
+        let mut carry1 = if Self::IS_DUAL_BANK {
+            match Self::BANK1_PLANES {
+                1 => unsafe { Self::load_bank_packet::<1>(at, RowPlaneRole::High, true).1 },
+                2 => unsafe { Self::load_bank_packet::<2>(at, RowPlaneRole::High, true).1 },
+                3 => unsafe { Self::load_bank_packet::<3>(at, RowPlaneRole::High, true).1 },
+                4 => unsafe { Self::load_bank_packet::<4>(at, RowPlaneRole::High, true).1 },
+                _ => unreachable!(),
+            }
+        } else {
+            [0u32; 4]
+        };
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            use std::arch::aarch64::*;
+            let hi = Self::neon(at);
+            let lo = Self::neon_decode_residual(packet_bytes(at, RowPlaneRole::High), &mut carry1);
+            let vshi = vdupq_n_f32(s_hi);
+            let vrel = vdupq_n_f32(rel_mult);
+            for half in 0..2 {
+                let hi_lo = vmovl_s8(vget_low_s8(hi[half]));
+                let hi_hi = vmovl_s8(vget_high_s8(hi[half]));
+                let lo_lo = vmovl_s8(vget_low_s8(lo[half]));
+                let lo_hi = vmovl_s8(vget_high_s8(lo[half]));
+                let hs = [
+                    vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi_lo))),
+                    vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi_lo))),
+                    vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi_hi))),
+                    vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi_hi))),
+                ];
+                let ls = [
+                    vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo_lo))),
+                    vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo_lo))),
+                    vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo_hi))),
+                    vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo_hi))),
+                ];
+                let dst = out.as_mut_ptr().add(16 * half);
+                for q in 0..4 {
+                    vst1q_f32(dst.add(4 * q), vmulq_f32(vshi, vfmaq_f32(hs[q], vrel, ls[q])));
+                }
+            }
+            return;
+        }
+        #[cfg(target_arch = "x86_64")]
+        if V::TIER.vector_bytes() == 64 {
+            use std::arch::x86_64::*;
+            unsafe {
+                let hi = Self::x86(at);
+                let lo_u8 = Self::avx2_decode_residual_u8(packet_bytes(at, RowPlaneRole::High), &mut carry1);
+                let roff = _mm256_set1_epi8(Self::OFFSET_LO as i8);
+                let lo = _mm256_sub_epi8(lo_u8, roff);
+                let vshi = _mm512_set1_ps(s_hi);
+                let vrel = _mm512_set1_ps(rel_mult);
+                let h0 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm256_castsi256_si128(hi)));
+                let h1 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm256_extracti128_si256::<1>(hi)));
+                let l0 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm256_castsi256_si128(lo)));
+                let l1 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm256_extracti128_si256::<1>(lo)));
+                _mm512_storeu_ps(out.as_mut_ptr(), _mm512_mul_ps(vshi, _mm512_fmadd_ps(vrel, l0, h0)));
+                _mm512_storeu_ps(out.as_mut_ptr().add(16), _mm512_mul_ps(vshi, _mm512_fmadd_ps(vrel, l1, h1)));
+            }
+            return;
+        }
+        #[cfg(target_arch = "x86_64")]
+        if V::QUANTIZED_DOTS >= 1 {
+            use std::arch::x86_64::*;
+            unsafe {
+                let hi = Self::x86(at);
+                let lo_u8 = Self::avx2_decode_residual_u8(packet_bytes(at, RowPlaneRole::High), &mut carry1);
+                let roff = _mm256_set1_epi8(Self::OFFSET_LO as i8);
+                let lo = _mm256_sub_epi8(lo_u8, roff);
+                let vshi = _mm256_set1_ps(s_hi);
+                let vrel = _mm256_set1_ps(rel_mult);
+                let hi_lo = _mm256_castsi256_si128(hi);
+                let hi_hi = _mm256_extracti128_si256::<1>(hi);
+                let lo_lo = _mm256_castsi256_si128(lo);
+                let lo_hi = _mm256_extracti128_si256::<1>(lo);
+                let dst = out.as_mut_ptr();
+                let h0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi_lo));
+                let l0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo_lo));
+                _mm256_storeu_ps(dst, _mm256_mul_ps(vshi, _mm256_fmadd_ps(vrel, l0, h0)));
+                let h1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128::<8>(hi_lo)));
+                let l1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128::<8>(lo_lo)));
+                _mm256_storeu_ps(dst.add(8), _mm256_mul_ps(vshi, _mm256_fmadd_ps(vrel, l1, h1)));
+                let h2 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi_hi));
+                let l2 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo_hi));
+                _mm256_storeu_ps(dst.add(16), _mm256_mul_ps(vshi, _mm256_fmadd_ps(vrel, l2, h2)));
+                let h3 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128::<8>(hi_hi)));
+                let l3 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128::<8>(lo_hi)));
+                _mm256_storeu_ps(dst.add(24), _mm256_mul_ps(vshi, _mm256_fmadd_ps(vrel, l3, h3)));
+            }
+            return;
+        }
+        #[allow(unreachable_code)]
+        {
+            let _ = &mut carry1;
+            let hi = unsafe { Self::values(at) };
+            let lo = unsafe { Self::trellis_residual_values(at) };
+            for i in 0..PACKET {
+                out[i] = rel_mult.mul_add(f32::from(lo[i]), f32::from(hi[i])) * s_hi;
+            }
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn trellis_decode_row<const STORAGE: usize, V: Vectors>(
+        row: &Row,
+        k: usize,
+        out: &mut [f32],
+    ) {
+        let blocks = k.div_ceil(Q8_BLOCK);
+        let linear = row.mma16.is_none();
+        let contiguous = linear && row.packet_steps[0] == 4 * PLANES;
+        let codes_stride = row.packet_steps[0];
+        let high_stride = row.packet_steps[1];
+
+        for b in 0..blocks {
+            let packets = block_packets(b, k).len();
+            let at0 = At::group(row, b);
+            let mut carry = unsafe {
+                Self::load_init_carry(Self::init_ptr(at0, false), PLANES, Self::INIT0_BYTES)
+            };
+            let mut carry1 = if Self::IS_DUAL_BANK {
+                unsafe {
+                    Self::load_init_carry(
+                        Self::init_ptr(at0, true),
+                        Self::BANK1_PLANES,
+                        Self::INIT1_BYTES,
+                    )
+                }
+            } else {
+                [0u32; 4]
+            };
+            let s_hi = unsafe {
+                *UE4M3_F32.get_unchecked(usize::from(*at0.field(RowPlaneRole::Supers, 0, 8).0))
+            };
+            let rel_mult = if RES_BITS > 0 {
+                let r_ptr = at0.field(RowPlaneRole::Supers, 1, 8).0;
+                unsafe { *UE4M3_F32.get_unchecked(usize::from(*r_ptr)) * Self::REL_SCALE_FACTOR }
+            } else {
+                0.0f32
+            };
+            let codes_base = at0.planes[0];
+            let high_base = at0.planes[1];
+
+            #[cfg(target_arch = "aarch64")]
+            {
+                use std::arch::aarch64::*;
+                unsafe {
+                    let vshi = vdupq_n_f32(s_hi);
+                    let vrel = vdupq_n_f32(rel_mult);
+                    let mut tmp = [0.0f32; PACKET];
+                    for local in 0..packets {
+                        let (pkt, rptr) = Self::packet_ptrs(
+                            at0, codes_base, codes_stride, high_base, high_stride, linear, contiguous, local,
+                        );
+                        let hi = Self::neon_decode_packet(pkt, &mut carry);
+                        let col = b * Q8_BLOCK + local * PACKET;
+                        let rem = (k - col).min(PACKET);
+                        let dst = if rem == PACKET {
+                            out.as_mut_ptr().add(col)
+                        } else {
+                            tmp.as_mut_ptr()
+                        };
+                        if RES_BITS > 0 {
+                            let lo = Self::neon_decode_residual(rptr, &mut carry1);
+                            for half in 0..2 {
+                                let hi_lo = vmovl_s8(vget_low_s8(hi[half]));
+                                let hi_hi = vmovl_s8(vget_high_s8(hi[half]));
+                                let lo_lo = vmovl_s8(vget_low_s8(lo[half]));
+                                let lo_hi = vmovl_s8(vget_high_s8(lo[half]));
+                                let hs = [
+                                    vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi_lo))),
+                                    vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi_lo))),
+                                    vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi_hi))),
+                                    vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi_hi))),
+                                ];
+                                let ls = [
+                                    vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo_lo))),
+                                    vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo_lo))),
+                                    vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo_hi))),
+                                    vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo_hi))),
+                                ];
+                                let d = dst.add(16 * half);
+                                for q in 0..4 {
+                                    vst1q_f32(d.add(4 * q), vmulq_f32(vshi, vfmaq_f32(hs[q], vrel, ls[q])));
+                                }
+                            }
+                        } else {
+                            for half in 0..2 {
+                                packed_neon::scaled_store(hi[half], s_hi, dst.add(16 * half));
+                            }
+                        }
+                        if rem < PACKET {
+                            out[col..col + rem].copy_from_slice(&tmp[..rem]);
+                        }
+                    }
+                }
+                continue;
+            }
+
+            #[cfg(target_arch = "x86_64")]
+            if V::TIER.vector_bytes() == 64 {
+                use std::arch::x86_64::*;
+                unsafe {
+                    let vshi = _mm512_set1_ps(s_hi);
+                    let vrel = _mm512_set1_ps(rel_mult);
+                    let off_v = _mm512_set1_epi8(Self::OFFSET as i8);
+                    let roff_v = _mm512_set1_epi8(Self::OFFSET_LO as i8);
+                    let mut tmp = [0.0f32; 2 * PACKET];
+                    let pairs = packets.div_ceil(2);
+                    for pair in 0..pairs {
+                        let p0 = 2 * pair;
+                        let p1 = p0 + 1;
+                        let has_p1 = p1 < packets;
+                        let (pkt0, r0) = Self::packet_ptrs(
+                            at0, codes_base, codes_stride, high_base, high_stride, linear, contiguous, p0,
+                        );
+                        let (pkt1, r1) = if has_p1 {
+                            Self::packet_ptrs(
+                                at0, codes_base, codes_stride, high_base, high_stride, linear, contiguous, p1,
+                            )
+                        } else {
+                            (std::ptr::null(), std::ptr::null())
+                        };
+                        let hi_s8 = _mm512_sub_epi8(
+                            Self::avx512_decode_pair_u8(pkt0, pkt1, has_p1, &mut carry),
+                            off_v,
+                        );
+                        let lo_s8 = if RES_BITS > 0 {
+                            _mm512_sub_epi8(
+                                Self::avx512_decode_residual_pair_u8(r0, r1, has_p1, &mut carry1),
+                                roff_v,
+                            )
+                        } else {
+                            _mm512_setzero_si512()
+                        };
+                        let col = b * Q8_BLOCK + p0 * PACKET;
+                        let want = if has_p1 { (k - col).min(2 * PACKET) } else { (k - col).min(PACKET) };
+                        let full_pair = has_p1 && want == 2 * PACKET;
+                        let dst = if full_pair { out.as_mut_ptr().add(col) } else { tmp.as_mut_ptr() };
+
+                        let h0 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_castsi512_si128(hi_s8)));
+                        let h1 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32::<1>(hi_s8)));
+                        if RES_BITS > 0 {
+                            let l0 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_castsi512_si128(lo_s8)));
+                            let l1 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32::<1>(lo_s8)));
+                            _mm512_storeu_ps(dst, _mm512_mul_ps(vshi, _mm512_fmadd_ps(vrel, l0, h0)));
+                            _mm512_storeu_ps(dst.add(16), _mm512_mul_ps(vshi, _mm512_fmadd_ps(vrel, l1, h1)));
+                            if has_p1 {
+                                let h2 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32::<2>(hi_s8)));
+                                let h3 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32::<3>(hi_s8)));
+                                let l2 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32::<2>(lo_s8)));
+                                let l3 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32::<3>(lo_s8)));
+                                _mm512_storeu_ps(dst.add(32), _mm512_mul_ps(vshi, _mm512_fmadd_ps(vrel, l2, h2)));
+                                _mm512_storeu_ps(dst.add(48), _mm512_mul_ps(vshi, _mm512_fmadd_ps(vrel, l3, h3)));
+                            }
+                        } else {
+                            _mm512_storeu_ps(dst, _mm512_mul_ps(vshi, h0));
+                            _mm512_storeu_ps(dst.add(16), _mm512_mul_ps(vshi, h1));
+                            if has_p1 {
+                                let h2 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32::<2>(hi_s8)));
+                                let h3 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32::<3>(hi_s8)));
+                                _mm512_storeu_ps(dst.add(32), _mm512_mul_ps(vshi, h2));
+                                _mm512_storeu_ps(dst.add(48), _mm512_mul_ps(vshi, h3));
+                            }
+                        }
+                        if !full_pair {
+                            out[col..col + want].copy_from_slice(&tmp[..want]);
+                        }
+                    }
+                }
+                continue;
+            }
+
+            #[cfg(target_arch = "x86_64")]
+            if V::QUANTIZED_DOTS >= 1 {
+                use std::arch::x86_64::*;
+                unsafe {
+                    let vshi = _mm256_set1_ps(s_hi);
+                    let vrel = _mm256_set1_ps(rel_mult);
+                    let off_v = _mm256_set1_epi8(Self::OFFSET as i8);
+                    let roff_v = _mm256_set1_epi8(Self::OFFSET_LO as i8);
+                    let mut tmp = [0.0f32; PACKET];
+                    for local in 0..packets {
+                        let (pkt, rptr) = Self::packet_ptrs(
+                            at0, codes_base, codes_stride, high_base, high_stride, linear, contiguous, local,
+                        );
+                        let hi = _mm256_sub_epi8(Self::avx2_decode_packet_u8(pkt, &mut carry), off_v);
+                        let lo = if RES_BITS > 0 {
+                            _mm256_sub_epi8(Self::avx2_decode_residual_u8(rptr, &mut carry1), roff_v)
+                        } else {
+                            _mm256_setzero_si256()
+                        };
+                        let col = b * Q8_BLOCK + local * PACKET;
+                        let rem = (k - col).min(PACKET);
+                        let dst = if rem == PACKET { out.as_mut_ptr().add(col) } else { tmp.as_mut_ptr() };
+                        let hi_lo = _mm256_castsi256_si128(hi);
+                        let hi_hi = _mm256_extracti128_si256::<1>(hi);
+                        let lo_lo = _mm256_castsi256_si128(lo);
+                        let lo_hi = _mm256_extracti128_si256::<1>(lo);
+                        let hs = [
+                            _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi_lo)),
+                            _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128::<8>(hi_lo))),
+                            _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi_hi)),
+                            _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128::<8>(hi_hi))),
+                        ];
+                        if RES_BITS > 0 {
+                            let ls = [
+                                _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo_lo)),
+                                _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128::<8>(lo_lo))),
+                                _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo_hi)),
+                                _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128::<8>(lo_hi))),
+                            ];
+                            for q in 0..4 {
+                                _mm256_storeu_ps(dst.add(8 * q), _mm256_mul_ps(vshi, _mm256_fmadd_ps(vrel, ls[q], hs[q])));
+                            }
+                        } else {
+                            for q in 0..4 {
+                                _mm256_storeu_ps(dst.add(8 * q), _mm256_mul_ps(vshi, hs[q]));
+                            }
+                        }
+                        if rem < PACKET {
+                            out[col..col + rem].copy_from_slice(&tmp[..rem]);
+                        }
+                    }
+                }
+                continue;
+            }
+
+            #[allow(unreachable_code)]
+            {
+                let _ = (&mut carry, &mut carry1);
+                let mut tmp = [0.0f32; PACKET];
+                for local in 0..packets {
+                    let at = at0.packet(local);
+                    let hi = unsafe { Self::values(at) };
+                    let lo = if RES_BITS > 0 { unsafe { Self::trellis_residual_values(at) } } else { [0i8; PACKET] };
+                    let col = b * Q8_BLOCK + local * PACKET;
+                    let rem = (k - col).min(PACKET);
+                    for i in 0..rem {
+                        tmp[i] = if RES_BITS > 0 {
+                            rel_mult.mul_add(f32::from(lo[i]), f32::from(hi[i])) * s_hi
+                        } else {
+                            s_hi * f32::from(hi[i])
+                        };
+                    }
+                    out[col..col + rem].copy_from_slice(&tmp[..rem]);
+                }
+            }
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    unsafe fn aarch64_trellis_dot_q8_rows<const STORAGE: usize, const R: usize, const M: usize, V: Vectors>(
+        rows: &[Row; R],
+        b: usize,
+        packets: usize,
+        x: [&Q8Block; M],
+    ) -> [[f32; M]; R] {
+        use std::arch::aarch64::*;
+        let mut out = [[0.0f32; M]; R];
+        if packets == 0 {
+            return out;
+        }
+        let linear = rows[0].mma16.is_none();
+        let contiguous = linear && rows[0].packet_steps[0] == 4 * PLANES;
+        let codes_stride = rows[0].packet_steps[0];
+        let high_stride = rows[0].packet_steps[1];
+
+        unsafe {
+            let zero = vdupq_n_s32(0);
+
+            // Fast path 1: `M == 1` full superblock (`packets == 8`, contiguous `rows8`/`rows16`).
+            // Processes 1 row's 8 packets at a time with ZERO stack `dh[p]` array and ZERO GPR spills!
+            if M == 1 && packets == 8 && contiguous {
+                let x0 = x[0];
+                let act_base = x0.codes.as_ptr();
+                let d_arr = x0.d;
+
+                for r in 0..R {
+                    let at0 = At::group(&rows[r], b);
+                    let (mut carry, mut carry1, scale, scale_lo) = Self::load_superblock_meta(at0);
+                    let c_base = at0.planes[0];
+                    let h_base = at0.planes[1];
+                    let vscale = vdupq_n_f32(scale);
+                    let vscale_lo = vdupq_n_f32(scale_lo);
+                    let mut sum = 0.0f32;
+
+                    let (exact_hi0, exact_lo0) =
+                        Self::neon_sdot_4pkts(c_base, h_base, act_base, &mut carry, &mut carry1);
+                    let mut t0 = vmulq_f32(vscale, vcvtq_f32_s32(exact_hi0));
+                    if RES_BITS > 0 {
+                        t0 = vfmaq_f32(t0, vscale_lo, vcvtq_f32_s32(exact_lo0));
+                    }
+                    sum = d_arr[0].mul_add(vgetq_lane_f32::<0>(t0), sum);
+                    sum = d_arr[1].mul_add(vgetq_lane_f32::<1>(t0), sum);
+                    sum = d_arr[2].mul_add(vgetq_lane_f32::<2>(t0), sum);
+                    sum = d_arr[3].mul_add(vgetq_lane_f32::<3>(t0), sum);
+
+                    let (exact_hi1, exact_lo1) = Self::neon_sdot_4pkts(
+                        c_base.add(4 * 4 * PLANES),
+                        h_base.add(4 * Self::HIGH_PKT_BYTES),
+                        act_base.add(4 * PACKET),
+                        &mut carry,
+                        &mut carry1,
+                    );
+                    let mut t1 = vmulq_f32(vscale, vcvtq_f32_s32(exact_hi1));
+                    if RES_BITS > 0 {
+                        t1 = vfmaq_f32(t1, vscale_lo, vcvtq_f32_s32(exact_lo1));
+                    }
+                    sum = d_arr[4].mul_add(vgetq_lane_f32::<0>(t1), sum);
+                    sum = d_arr[5].mul_add(vgetq_lane_f32::<1>(t1), sum);
+                    sum = d_arr[6].mul_add(vgetq_lane_f32::<2>(t1), sum);
+                    sum = d_arr[7].mul_add(vgetq_lane_f32::<3>(t1), sum);
+
+                    out[r][0] = sum;
+                }
+                return out;
+            }
+
+            // Fast path 2: 2 weight rows x 4 activation rows via i8mm `smmla`.
+            // Single compact `for local in 0..packets` loop (no 8x unroll bloat ->
+            // zero stack spills even for `el8`!).
+            if V::I8MM && M == 4 {
+                let mut r_base = 0usize;
+                while r_base + 2 <= R {
+                    let at0 = At::group(&rows[r_base], b);
+                    let at1 = At::group(&rows[r_base + 1], b);
+                    let (mut c0, mut c0_1, s0, sl0) = Self::load_superblock_meta(at0);
+                    let (mut c1, mut c1_1, s1, sl1) = Self::load_superblock_meta(at1);
+                    let vs0 = vdupq_n_f32(s0);
+                    let vs1 = vdupq_n_f32(s1);
+                    let vsl0 = vdupq_n_f32(sl0);
+                    let vsl1 = vdupq_n_f32(sl1);
+                    let mut sum0 = vdupq_n_f32(0.0);
+                    let mut sum1 = vdupq_n_f32(0.0);
+                    let (mut p0, mut rp0) = (at0.planes[0], at0.planes[1]);
+                    let (mut p1, mut rp1) = (at1.planes[0], at1.planes[1]);
+                    for local in 0..packets {
+                        let (cp0, hr0, cp1, hr1) = if linear {
+                            (p0, rp0, p1, rp1)
+                        } else {
+                            let (a0, b0) = Self::packet_ptrs(at0, at0.planes[0], codes_stride, at0.planes[1], high_stride, false, false, local);
+                            let (a1, b1) = Self::packet_ptrs(at1, at1.planes[0], codes_stride, at1.planes[1], high_stride, false, false, local);
+                            (a0, b0, a1, b1)
+                        };
+                        let [w0_lo, w0_hi] = Self::neon_decode_packet(cp0, &mut c0);
+                        let [w1_lo, w1_hi] = Self::neon_decode_packet(cp1, &mut c1);
+                        let wp = [
+                            vreinterpretq_s8_s64(vtrn1q_s64(vreinterpretq_s64_s8(w0_lo), vreinterpretq_s64_s8(w1_lo))),
+                            vreinterpretq_s8_s64(vtrn2q_s64(vreinterpretq_s64_s8(w0_lo), vreinterpretq_s64_s8(w1_lo))),
+                            vreinterpretq_s8_s64(vtrn1q_s64(vreinterpretq_s64_s8(w0_hi), vreinterpretq_s64_s8(w1_hi))),
+                            vreinterpretq_s8_s64(vtrn2q_s64(vreinterpretq_s64_s8(w0_hi), vreinterpretq_s64_s8(w1_hi))),
+                        ];
+                        let rp = if RES_BITS > 0 {
+                            let [q0_lo, q0_hi] = Self::neon_decode_residual(hr0, &mut c0_1);
+                            let [q1_lo, q1_hi] = Self::neon_decode_residual(hr1, &mut c1_1);
+                            [
+                                vreinterpretq_s8_s64(vtrn1q_s64(vreinterpretq_s64_s8(q0_lo), vreinterpretq_s64_s8(q1_lo))),
+                                vreinterpretq_s8_s64(vtrn2q_s64(vreinterpretq_s64_s8(q0_lo), vreinterpretq_s64_s8(q1_lo))),
+                                vreinterpretq_s8_s64(vtrn1q_s64(vreinterpretq_s64_s8(q0_hi), vreinterpretq_s64_s8(q1_hi))),
+                                vreinterpretq_s8_s64(vtrn2q_s64(vreinterpretq_s64_s8(q0_hi), vreinterpretq_s64_s8(q1_hi))),
+                            ]
+                        } else {
+                            [vdupq_n_s8(0); 4]
+                        };
+                        let mut acc_hi0 = zero;
+                        let mut acc_hi1 = zero;
+                        let mut acc_lo0 = zero;
+                        let mut acc_lo1 = zero;
+                        let off_col = PACKET * local;
+                        for step in 0..4usize {
+                            let c_off = off_col + 8 * step;
+                            let a01 = vcombine_s8(
+                                vld1_s8(x[0].codes.as_ptr().add(c_off)),
+                                vld1_s8(x[1].codes.as_ptr().add(c_off)),
+                            );
+                            let a23 = vcombine_s8(
+                                vld1_s8(x[2].codes.as_ptr().add(c_off)),
+                                vld1_s8(x[3].codes.as_ptr().add(c_off)),
+                            );
+                            acc_hi0 = packed_neon::smmla(acc_hi0, wp[step], a01);
+                            acc_hi1 = packed_neon::smmla(acc_hi1, wp[step], a23);
+                            if RES_BITS > 0 {
+                                acc_lo0 = packed_neon::smmla(acc_lo0, rp[step], a01);
+                                acc_lo1 = packed_neon::smmla(acc_lo1, rp[step], a23);
+                            }
+                        }
+                        let hi_r0 = vcombine_s32(vget_low_s32(acc_hi0), vget_low_s32(acc_hi1));
+                        let hi_r1 = vcombine_s32(vget_high_s32(acc_hi0), vget_high_s32(acc_hi1));
+                        let mut t0 = vmulq_f32(vs0, vcvtq_f32_s32(hi_r0));
+                        let mut t1 = vmulq_f32(vs1, vcvtq_f32_s32(hi_r1));
+                        if RES_BITS > 0 {
+                            let lo_r0 = vcombine_s32(vget_low_s32(acc_lo0), vget_low_s32(acc_lo1));
+                            let lo_r1 = vcombine_s32(vget_high_s32(acc_lo0), vget_high_s32(acc_lo1));
+                            t0 = vfmaq_f32(t0, vsl0, vcvtq_f32_s32(lo_r0));
+                            t1 = vfmaq_f32(t1, vsl1, vcvtq_f32_s32(lo_r1));
+                        }
+                        let d_arr = [
+                            *x[0].d.get_unchecked(local),
+                            *x[1].d.get_unchecked(local),
+                            *x[2].d.get_unchecked(local),
+                            *x[3].d.get_unchecked(local),
+                        ];
+                        let dv = vld1q_f32(d_arr.as_ptr());
+                        sum0 = vfmaq_f32(sum0, dv, t0);
+                        sum1 = vfmaq_f32(sum1, dv, t1);
+                        if linear {
+                            p0 = p0.wrapping_add(codes_stride);
+                            p1 = p1.wrapping_add(codes_stride);
+                            if RES_BITS > 0 {
+                                rp0 = rp0.wrapping_add(high_stride);
+                                rp1 = rp1.wrapping_add(high_stride);
+                            }
+                        }
+                    }
+                    vst1q_f32(out[r_base].as_mut_ptr(), sum0);
+                    vst1q_f32(out[r_base + 1].as_mut_ptr(), sum1);
+                    r_base += 2;
+                }
+                if r_base < R {
+                    let at0 = At::group(&rows[r_base], b);
+                    let (mut c0, mut c0_1, s0, sl0) = Self::load_superblock_meta(at0);
+                    let vs0 = vdupq_n_f32(s0);
+                    let vsl0 = vdupq_n_f32(sl0);
+                    let mut sum0 = vdupq_n_f32(0.0);
+                    for local in 0..packets {
+                        let (p0, r0) = Self::packet_ptrs(
+                            at0, at0.planes[0], codes_stride, at0.planes[1], high_stride, linear, contiguous, local,
+                        );
+                        let [w0, w1] = Self::neon_decode_packet(p0, &mut c0);
+                        let [q0, q1] = if RES_BITS > 0 { Self::neon_decode_residual(r0, &mut c0_1) } else { [vdupq_n_s8(0); 2] };
+                        let mut dh = [zero; 4];
+                        let mut dl = [zero; 4];
+                        for m in 0..4 {
+                            let ap = x[m].codes.as_ptr().add(PACKET * local);
+                            let a0 = vld1q_s8(ap);
+                            let a1 = vld1q_s8(ap.add(16));
+                            dh[m] = packed_neon::sdot(packed_neon::sdot(zero, w0, a0), w1, a1);
+                            if RES_BITS > 0 {
+                                dl[m] = packed_neon::sdot(packed_neon::sdot(zero, q0, a0), q1, a1);
+                            }
+                        }
+                        let exact_hi = vpaddq_s32(vpaddq_s32(dh[0], dh[1]), vpaddq_s32(dh[2], dh[3]));
+                        let mut t = vmulq_f32(vs0, vcvtq_f32_s32(exact_hi));
+                        if RES_BITS > 0 {
+                            let exact_lo = vpaddq_s32(vpaddq_s32(dl[0], dl[1]), vpaddq_s32(dl[2], dl[3]));
+                            t = vfmaq_f32(t, vsl0, vcvtq_f32_s32(exact_lo));
+                        }
+                        let d_arr = [
+                            *x[0].d.get_unchecked(local),
+                            *x[1].d.get_unchecked(local),
+                            *x[2].d.get_unchecked(local),
+                            *x[3].d.get_unchecked(local),
+                        ];
+                        sum0 = vfmaq_f32(sum0, vld1q_f32(d_arr.as_ptr()), t);
+                    }
+                    vst1q_f32(out[r_base].as_mut_ptr(), sum0);
+                }
+                return out;
+            }
+
+            // General NEON SDOT path (`M = 2`, non-contiguous `M = 1`, partial block, or non-i8mm `M = 4`):
+            // processes 1 row at a time with zero GPR spills.
+            for r in 0..R {
+                let at0 = At::group(&rows[r], b);
+                let (mut carry, mut carry1, scale, scale_lo) = Self::load_superblock_meta(at0);
+                let mut sums = [0.0f32; M];
+                for local in 0..packets {
+                    let (pkt, rptr) = Self::packet_ptrs(
+                        at0, at0.planes[0], codes_stride, at0.planes[1], high_stride, linear, contiguous, local,
+                    );
+                    let [w0, w1] = Self::neon_decode_packet(pkt, &mut carry);
+                    let [q0, q1] = if RES_BITS > 0 { Self::neon_decode_residual(rptr, &mut carry1) } else { [vdupq_n_s8(0); 2] };
+                    for m in 0..M {
+                        let ap = x[m].codes.as_ptr().add(PACKET * local);
+                        let a0 = vld1q_s8(ap);
+                        let a1 = vld1q_s8(ap.add(16));
+                        let hi = vaddvq_s32(packed_neon::sdot(packed_neon::sdot(zero, w0, a0), w1, a1)) as f32;
+                        let mut term = scale * hi;
+                        if RES_BITS > 0 {
+                            let lo = vaddvq_s32(packed_neon::sdot(packed_neon::sdot(zero, q0, a0), q1, a1)) as f32;
+                            term = scale_lo.mul_add(lo, term);
+                        }
+                        sums[m] = (*x[m].d.get_unchecked(local)).mul_add(term, sums[m]);
+                    }
+                }
+                out[r] = sums;
+            }
+        }
+        out
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    unsafe fn aarch64_trellis_tile_q8<const STORAGE: usize, V: Vectors, const R: usize>(
+        first: *const u8,
+        geometry: &RowGeometry,
+        n: usize,
+        x: &[Q8Tile<R>],
+        m: usize,
+        k: usize,
+        out: &mut [f32],
+    ) {
+        use std::arch::aarch64::*;
+        let blocks = crate::quant::blocks(k);
+        let strips = m.div_ceil(R);
+        assert!(x.len() == strips * blocks && out.len() == m * n);
+        if n == 0 || m == 0 || blocks == 0 {
+            out.fill(0.0);
+            return;
+        }
+        let row_probe = geometry.row(first);
+        let linear = row_probe.mma16.is_none();
+        let contiguous = linear && row_probe.packet_steps[0] == 4 * PLANES;
+        let codes_stride = row_probe.packet_steps[0];
+        let high_stride = row_probe.packet_steps[1];
+
+        unsafe {
+            let zero = vdupq_n_s32(0);
+
+            // Fast path A: `strips == 1` (`m <= R`, e.g. DFlash2 `M = 2..8` verify!).
+            // Uses hoisted `TrellisRowCursor` when linear (zero `At::group`, zero `udiv`,
+            // zero `Ue4m3::read`), compact single packet loop (zero unroll spills!),
+            // bit-exact per-block accumulation (`total += blk`).
+            if strips == 1 {
+                if const { R >= 2 && R.is_multiple_of(2) } && V::I8MM && m >= 2 {
+                    let pairs_m = m.div_ceil(2);
+                    let mut r0 = 0usize;
+                    while r0 < n {
+                        let has_r1 = r0 + 1 < n;
+                        let row0 = geometry.row(first.wrapping_add(r0 * geometry.stride));
+                        let row1 = if has_r1 {
+                            geometry.row(first.wrapping_add((r0 + 1) * geometry.stride))
+                        } else {
+                            row0
+                        };
+                        let mut cur0 = TrellisRowCursor::from_row::<PLANES, RES_BITS>(&row0);
+                        let mut cur1 = TrellisRowCursor::from_row::<PLANES, RES_BITS>(&row1);
+                        let mut total0 = [vdupq_n_f32(0.0); 2];
+                        let mut total1 = [vdupq_n_f32(0.0); 2];
+                        for b in 0..blocks {
+                            let packets = block_packets(b, k).len();
+                            let xb = &x[b];
+                            let (mut p0, mut rp0, mut c0, mut c0_1, s0, sl0, at0_opt) = if linear {
+                                let (cp, hp, c, c1, s, sl) = cur0.next_block::<PLANES, RES_BITS>();
+                                (cp, hp, c, c1, s, sl, None)
+                            } else {
+                                let at = At::group(&row0, b);
+                                let (c, c1, s, sl) = Self::load_superblock_meta(at);
+                                (at.planes[0], at.planes[1], c, c1, s, sl, Some(at))
+                            };
+                            let (mut p1, mut rp1, mut c1, mut c1_1, s1, sl1, at1_opt) = if linear {
+                                let (cp, hp, c, c1b, s, sl) = cur1.next_block::<PLANES, RES_BITS>();
+                                (cp, hp, c, c1b, s, sl, None)
+                            } else {
+                                let at = At::group(&row1, b);
+                                let (c, c1b, s, sl) = Self::load_superblock_meta(at);
+                                (at.planes[0], at.planes[1], c, c1b, s, sl, Some(at))
+                            };
+                            let vs0 = vdupq_n_f32(s0);
+                            let vs1 = vdupq_n_f32(s1);
+                            let vsl0 = vdupq_n_f32(sl0);
+                            let vsl1 = vdupq_n_f32(sl1);
+                            let mut blk0 = [vdupq_n_f32(0.0); 2];
+                            let mut blk1 = [vdupq_n_f32(0.0); 2];
+
+                            for local in 0..packets {
+                                let (cp0, hr0, cp1, hr1) = if linear {
+                                    (p0, rp0, p1, rp1)
+                                } else {
+                                    let a0 = at0_opt.unwrap_unchecked();
+                                    let a1 = at1_opt.unwrap_unchecked();
+                                    let (x0, y0) = Self::packet_ptrs(a0, a0.planes[0], codes_stride, a0.planes[1], high_stride, false, false, local);
+                                    let (x1, y1) = Self::packet_ptrs(a1, a1.planes[0], codes_stride, a1.planes[1], high_stride, false, false, local);
+                                    (x0, y0, x1, y1)
+                                };
+                                let [w0_lo, w0_hi] = Self::neon_decode_packet(cp0, &mut c0);
+                                let [w1_lo, w1_hi] = Self::neon_decode_packet(cp1, &mut c1);
+                                let wp = [
+                                    vreinterpretq_s8_s64(vtrn1q_s64(vreinterpretq_s64_s8(w0_lo), vreinterpretq_s64_s8(w1_lo))),
+                                    vreinterpretq_s8_s64(vtrn2q_s64(vreinterpretq_s64_s8(w0_lo), vreinterpretq_s64_s8(w1_lo))),
+                                    vreinterpretq_s8_s64(vtrn1q_s64(vreinterpretq_s64_s8(w0_hi), vreinterpretq_s64_s8(w1_hi))),
+                                    vreinterpretq_s8_s64(vtrn2q_s64(vreinterpretq_s64_s8(w0_hi), vreinterpretq_s64_s8(w1_hi))),
+                                ];
+                                let rp = if RES_BITS > 0 {
+                                    let [q0_lo, q0_hi] = Self::neon_decode_residual(hr0, &mut c0_1);
+                                    let [q1_lo, q1_hi] = Self::neon_decode_residual(hr1, &mut c1_1);
+                                    [
+                                        vreinterpretq_s8_s64(vtrn1q_s64(vreinterpretq_s64_s8(q0_lo), vreinterpretq_s64_s8(q1_lo))),
+                                        vreinterpretq_s8_s64(vtrn2q_s64(vreinterpretq_s64_s8(q0_lo), vreinterpretq_s64_s8(q1_lo))),
+                                        vreinterpretq_s8_s64(vtrn1q_s64(vreinterpretq_s64_s8(q0_hi), vreinterpretq_s64_s8(q1_hi))),
+                                        vreinterpretq_s8_s64(vtrn2q_s64(vreinterpretq_s64_s8(q0_hi), vreinterpretq_s64_s8(q1_hi))),
+                                    ]
+                                } else {
+                                    [vdupq_n_s8(0); 4]
+                                };
+                                let mut acc_hi = [zero; 4];
+                                let mut acc_lo = [zero; 4];
+                                for s in 0..4usize {
+                                    let step = 4 * local + s;
+                                    let step_ptr = xb.codes.get_unchecked(step).as_ptr();
+                                    for q in 0..pairs_m {
+                                        let act = vld1q_s8(step_ptr.add(2 * q).cast());
+                                        acc_hi[q] = packed_neon::smmla(acc_hi[q], wp[s], act);
+                                        if RES_BITS > 0 {
+                                            acc_lo[q] = packed_neon::smmla(acc_lo[q], rp[s], act);
+                                        }
+                                    }
+                                }
+                                let hi0_lo = vcombine_s32(vget_low_s32(acc_hi[0]), vget_low_s32(acc_hi[1]));
+                                let hi1_lo = vcombine_s32(vget_high_s32(acc_hi[0]), vget_high_s32(acc_hi[1]));
+                                let mut t0_lo = vmulq_f32(vs0, vcvtq_f32_s32(hi0_lo));
+                                let mut t1_lo = vmulq_f32(vs1, vcvtq_f32_s32(hi1_lo));
+                                if RES_BITS > 0 {
+                                    let lo0_lo = vcombine_s32(vget_low_s32(acc_lo[0]), vget_low_s32(acc_lo[1]));
+                                    let lo1_lo = vcombine_s32(vget_high_s32(acc_lo[0]), vget_high_s32(acc_lo[1]));
+                                    t0_lo = vfmaq_f32(t0_lo, vsl0, vcvtq_f32_s32(lo0_lo));
+                                    t1_lo = vfmaq_f32(t1_lo, vsl1, vcvtq_f32_s32(lo1_lo));
+                                }
+                                let d_lo_arr = [
+                                    *xb.d.get_unchecked(0).get_unchecked(local),
+                                    if 1 < R { *xb.d.get_unchecked(1).get_unchecked(local) } else { 0.0 },
+                                    if 2 < R { *xb.d.get_unchecked(2).get_unchecked(local) } else { 0.0 },
+                                    if 3 < R { *xb.d.get_unchecked(3).get_unchecked(local) } else { 0.0 },
+                                ];
+                                let d_lo = vld1q_f32(d_lo_arr.as_ptr());
+                                blk0[0] = vfmaq_f32(blk0[0], d_lo, t0_lo);
+                                blk1[0] = vfmaq_f32(blk1[0], d_lo, t1_lo);
+
+                                if pairs_m > 2 {
+                                    let hi0_hi = vcombine_s32(vget_low_s32(acc_hi[2]), vget_low_s32(acc_hi[3]));
+                                    let hi1_hi = vcombine_s32(vget_high_s32(acc_hi[2]), vget_high_s32(acc_hi[3]));
+                                    let mut t0_hi = vmulq_f32(vs0, vcvtq_f32_s32(hi0_hi));
+                                    let mut t1_hi = vmulq_f32(vs1, vcvtq_f32_s32(hi1_hi));
+                                    if RES_BITS > 0 {
+                                        let lo0_hi = vcombine_s32(vget_low_s32(acc_lo[2]), vget_low_s32(acc_lo[3]));
+                                        let lo1_hi = vcombine_s32(vget_high_s32(acc_lo[2]), vget_high_s32(acc_lo[3]));
+                                        t0_hi = vfmaq_f32(t0_hi, vsl0, vcvtq_f32_s32(lo0_hi));
+                                        t1_hi = vfmaq_f32(t1_hi, vsl1, vcvtq_f32_s32(lo1_hi));
+                                    }
+                                    let d_hi_arr = [
+                                        if 4 < R { *xb.d.get_unchecked(4).get_unchecked(local) } else { 0.0 },
+                                        if 5 < R { *xb.d.get_unchecked(5).get_unchecked(local) } else { 0.0 },
+                                        if 6 < R { *xb.d.get_unchecked(6).get_unchecked(local) } else { 0.0 },
+                                        if 7 < R { *xb.d.get_unchecked(7).get_unchecked(local) } else { 0.0 },
+                                    ];
+                                    let d_hi = vld1q_f32(d_hi_arr.as_ptr());
+                                    blk0[1] = vfmaq_f32(blk0[1], d_hi, t0_hi);
+                                    blk1[1] = vfmaq_f32(blk1[1], d_hi, t1_hi);
+                                }
+                                if linear {
+                                    p0 = p0.wrapping_add(codes_stride);
+                                    p1 = p1.wrapping_add(codes_stride);
+                                    if RES_BITS > 0 {
+                                        rp0 = rp0.wrapping_add(high_stride);
+                                        rp1 = rp1.wrapping_add(high_stride);
+                                    }
+                                }
+                            }
+                            total0[0] = vaddq_f32(total0[0], blk0[0]);
+                            total0[1] = vaddq_f32(total0[1], blk0[1]);
+                            total1[0] = vaddq_f32(total1[0], blk1[0]);
+                            total1[1] = vaddq_f32(total1[1], blk1[1]);
+                        }
+                        let mut s0_out = [0.0f32; 8];
+                        let mut s1_out = [0.0f32; 8];
+                        vst1q_f32(s0_out.as_mut_ptr(), total0[0]);
+                        vst1q_f32(s0_out.as_mut_ptr().add(4), total0[1]);
+                        if has_r1 {
+                            vst1q_f32(s1_out.as_mut_ptr(), total1[0]);
+                            vst1q_f32(s1_out.as_mut_ptr().add(4), total1[1]);
+                        }
+                        for a in 0..m {
+                            out[a * n + r0] = s0_out[a];
+                            if has_r1 {
+                                out[a * n + r0 + 1] = s1_out[a];
+                            }
+                        }
+                        r0 += 2;
+                    }
+                    return;
+                }
+
+                // `strips == 1` with `m == 1` or non-`i8mm` (`NeonDot`):
+                // bit-exact block-by-block accumulation, zero GPR spills!
+                for r in 0..n {
+                    let row = geometry.row(first.wrapping_add(r * geometry.stride));
+                    let mut total = [0.0f32; 8];
+                    for b in 0..blocks {
+                        let packets = block_packets(b, k).len();
+                        let xb = &x[b];
+                        let at = At::group(&row, b);
+                        let (mut carry, mut carry1, scale, scale_lo) = Self::load_superblock_meta(at);
+                        let mut blk = [0.0f32; 8];
+                        for local in 0..packets {
+                            let (pkt, rptr) = Self::packet_ptrs(
+                                at, at.planes[0], codes_stride, at.planes[1], high_stride, linear, contiguous, local,
+                            );
+                            let [w0, w1] = Self::neon_decode_packet(pkt, &mut carry);
+                            let [q0, q1] = if RES_BITS > 0 { Self::neon_decode_residual(rptr, &mut carry1) } else { [vdupq_n_s8(0); 2] };
+                            for a in 0..m {
+                                let a0 = vcombine_s8(
+                                    vld1_s8(xb.codes.get_unchecked(4 * local).get_unchecked(a).as_ptr()),
+                                    vld1_s8(xb.codes.get_unchecked(4 * local + 1).get_unchecked(a).as_ptr()),
+                                );
+                                let a1 = vcombine_s8(
+                                    vld1_s8(xb.codes.get_unchecked(4 * local + 2).get_unchecked(a).as_ptr()),
+                                    vld1_s8(xb.codes.get_unchecked(4 * local + 3).get_unchecked(a).as_ptr()),
+                                );
+                                let hi = vaddvq_s32(packed_neon::sdot(packed_neon::sdot(zero, w0, a0), w1, a1)) as f32;
+                                let mut term = scale * hi;
+                                if RES_BITS > 0 {
+                                    let lo = vaddvq_s32(packed_neon::sdot(packed_neon::sdot(zero, q0, a0), q1, a1)) as f32;
+                                    term = scale_lo.mul_add(lo, term);
+                                }
+                                blk[a] = (*xb.d.get_unchecked(a).get_unchecked(local)).mul_add(term, blk[a]);
+                            }
+                        }
+                        for a in 0..m {
+                            total[a] += blk[a];
+                        }
+                    }
+                    for a in 0..m {
+                        out[a * n + r] = total[a];
+                    }
+                }
+                return;
+            }
+
+            // Fast path B: `strips > 1` (`m > R`, prefill `M = 9..512`!).
+            // 8-row (4 row-pair) `smmla` blocking: decodes 8 weight rows' superblock ONCE
+            // into a 2 KiB L1-hot `wp_blk` (+ 2 KiB `rp_blk`), then streams ALL `strips`
+            // with 4 `smmla`s per activation load (8 for `el6`/`el8`) and 4x fewer `out`
+            // cache-line writes!
+            out.fill(0.0);
+            if const { R >= 2 && R.is_multiple_of(2) } && V::I8MM {
+                let mut wp_blk = [[[vdupq_n_s8(0); 4]; 4]; 8];
+                let mut rp_blk = [[[vdupq_n_s8(0); 4]; 4]; 8];
+                let mut group = 0usize;
+                while group < n {
+                    let live = (n - group).min(8);
+                    let mut rows8 = [geometry.row(first.wrapping_add(group * geometry.stride)); 8];
+                    for r in 1..live {
+                        rows8[r] = geometry.row(first.wrapping_add((group + r) * geometry.stride));
+                    }
+                    for b in 0..blocks {
+                        let packets = block_packets(b, k).len();
+                        let mut s_arr = [0.0f32; 8];
+                        let mut sl_arr = [0.0f32; 8];
+                        for rp_idx in 0..4usize {
+                            let r0 = 2 * rp_idx;
+                            let r1 = r0 + 1;
+                            if r0 >= live {
+                                break;
+                            }
+                            let at0 = At::group(&rows8[r0], b);
+                            let at1 = At::group(&rows8[r1.min(live - 1)], b);
+                            let (mut c0, mut c0_1, s0, sl0) = Self::load_superblock_meta(at0);
+                            let (mut c1, mut c1_1, s1, sl1) = Self::load_superblock_meta(at1);
+                            s_arr[r0] = s0;
+                            s_arr[r1] = s1;
+                            sl_arr[r0] = sl0;
+                            sl_arr[r1] = sl1;
+                            for local in 0..packets {
+                                let (p0, rp0) = Self::packet_ptrs(
+                                    at0, at0.planes[0], codes_stride, at0.planes[1], high_stride, linear, contiguous, local,
+                                );
+                                let (p1, rp1) = Self::packet_ptrs(
+                                    at1, at1.planes[0], codes_stride, at1.planes[1], high_stride, linear, contiguous, local,
+                                );
+                                let [w0_lo, w0_hi] = Self::neon_decode_packet(p0, &mut c0);
+                                let [w1_lo, w1_hi] = Self::neon_decode_packet(p1, &mut c1);
+                                wp_blk[local][rp_idx] = [
+                                    vreinterpretq_s8_s64(vtrn1q_s64(vreinterpretq_s64_s8(w0_lo), vreinterpretq_s64_s8(w1_lo))),
+                                    vreinterpretq_s8_s64(vtrn2q_s64(vreinterpretq_s64_s8(w0_lo), vreinterpretq_s64_s8(w1_lo))),
+                                    vreinterpretq_s8_s64(vtrn1q_s64(vreinterpretq_s64_s8(w0_hi), vreinterpretq_s64_s8(w1_hi))),
+                                    vreinterpretq_s8_s64(vtrn2q_s64(vreinterpretq_s64_s8(w0_hi), vreinterpretq_s64_s8(w1_hi))),
+                                ];
+                                if RES_BITS > 0 {
+                                    let [q0_lo, q0_hi] = Self::neon_decode_residual(rp0, &mut c0_1);
+                                    let [q1_lo, q1_hi] = Self::neon_decode_residual(rp1, &mut c1_1);
+                                    rp_blk[local][rp_idx] = [
+                                        vreinterpretq_s8_s64(vtrn1q_s64(vreinterpretq_s64_s8(q0_lo), vreinterpretq_s64_s8(q1_lo))),
+                                        vreinterpretq_s8_s64(vtrn2q_s64(vreinterpretq_s64_s8(q0_lo), vreinterpretq_s64_s8(q1_lo))),
+                                        vreinterpretq_s8_s64(vtrn1q_s64(vreinterpretq_s64_s8(q0_hi), vreinterpretq_s64_s8(q1_hi))),
+                                        vreinterpretq_s8_s64(vtrn2q_s64(vreinterpretq_s64_s8(q0_hi), vreinterpretq_s64_s8(q1_hi))),
+                                    ];
+                                }
+                            }
+                        }
+                        let vs_lo = vld1q_f32(s_arr.as_ptr());
+                        let vs_hi = vld1q_f32(s_arr.as_ptr().add(4));
+                        let vsl_lo = vld1q_f32(sl_arr.as_ptr());
+                        let vsl_hi = vld1q_f32(sl_arr.as_ptr().add(4));
+
+                        for strip_idx in 0..strips {
+                            let width = (m - R * strip_idx).min(R);
+                            let pairs_m = width.div_ceil(2);
+                            let xb = &x[strip_idx * blocks + b];
+                            let row_off = R * strip_idx;
+
+                            for q in 0..pairs_m {
+                                let a0 = 2 * q;
+                                let a1 = a0 + 1;
+                                let mut sum_a0_lo = vdupq_n_f32(0.0);
+                                let mut sum_a0_hi = vdupq_n_f32(0.0);
+                                let mut sum_a1_lo = vdupq_n_f32(0.0);
+                                let mut sum_a1_hi = vdupq_n_f32(0.0);
+
+                                for local in 0..packets {
+                                    let wp = &wp_blk[local];
+                                    let rp = &rp_blk[local];
+                                    let mut ah0 = zero;
+                                    let mut ah1 = zero;
+                                    let mut ah2 = zero;
+                                    let mut ah3 = zero;
+                                    let mut al0 = zero;
+                                    let mut al1 = zero;
+                                    let mut al2 = zero;
+                                    let mut al3 = zero;
+                                    for s in 0..4usize {
+                                        let act = vld1q_s8(xb.codes.get_unchecked(4 * local + s).as_ptr().add(a0).cast());
+                                        ah0 = packed_neon::smmla(ah0, wp[0][s], act);
+                                        ah1 = packed_neon::smmla(ah1, wp[1][s], act);
+                                        ah2 = packed_neon::smmla(ah2, wp[2][s], act);
+                                        ah3 = packed_neon::smmla(ah3, wp[3][s], act);
+                                        if RES_BITS > 0 {
+                                            al0 = packed_neon::smmla(al0, rp[0][s], act);
+                                            al1 = packed_neon::smmla(al1, rp[1][s], act);
+                                            al2 = packed_neon::smmla(al2, rp[2][s], act);
+                                            al3 = packed_neon::smmla(al3, rp[3][s], act);
+                                        }
+                                    }
+                                    // `ah_p` holds `[r_{2p}·a0, r_{2p}·a1, r_{2p+1}·a0, r_{2p+1}·a1]`:
+                                    // `vuzp1q_s32` collects `a0` across 4 rows, `vuzp2q_s32` collects `a1`!
+                                    let hi_a0_lo = vuzp1q_s32(ah0, ah1);
+                                    let hi_a1_lo = vuzp2q_s32(ah0, ah1);
+                                    let hi_a0_hi = vuzp1q_s32(ah2, ah3);
+                                    let hi_a1_hi = vuzp2q_s32(ah2, ah3);
+                                    let mut t_a0_lo = vmulq_f32(vs_lo, vcvtq_f32_s32(hi_a0_lo));
+                                    let mut t_a0_hi = vmulq_f32(vs_hi, vcvtq_f32_s32(hi_a0_hi));
+                                    let mut t_a1_lo = vmulq_f32(vs_lo, vcvtq_f32_s32(hi_a1_lo));
+                                    let mut t_a1_hi = vmulq_f32(vs_hi, vcvtq_f32_s32(hi_a1_hi));
+                                    if RES_BITS > 0 {
+                                        let lo_a0_lo = vuzp1q_s32(al0, al1);
+                                        let lo_a1_lo = vuzp2q_s32(al0, al1);
+                                        let lo_a0_hi = vuzp1q_s32(al2, al3);
+                                        let lo_a1_hi = vuzp2q_s32(al2, al3);
+                                        t_a0_lo = vfmaq_f32(t_a0_lo, vsl_lo, vcvtq_f32_s32(lo_a0_lo));
+                                        t_a0_hi = vfmaq_f32(t_a0_hi, vsl_hi, vcvtq_f32_s32(lo_a0_hi));
+                                        t_a1_lo = vfmaq_f32(t_a1_lo, vsl_lo, vcvtq_f32_s32(lo_a1_lo));
+                                        t_a1_hi = vfmaq_f32(t_a1_hi, vsl_hi, vcvtq_f32_s32(lo_a1_hi));
+                                    }
+                                    let d0 = vdupq_n_f32(*xb.d.get_unchecked(a0).get_unchecked(local));
+                                    sum_a0_lo = vfmaq_f32(sum_a0_lo, d0, t_a0_lo);
+                                    sum_a0_hi = vfmaq_f32(sum_a0_hi, d0, t_a0_hi);
+                                    if a1 < width {
+                                        let d1 = vdupq_n_f32(*xb.d.get_unchecked(a1).get_unchecked(local));
+                                        sum_a1_lo = vfmaq_f32(sum_a1_lo, d1, t_a1_lo);
+                                        sum_a1_hi = vfmaq_f32(sum_a1_hi, d1, t_a1_hi);
+                                    }
+                                }
+
+                                if live == 8 {
+                                    let p0 = out.as_mut_ptr().add((row_off + a0) * n + group);
+                                    vst1q_f32(p0, vaddq_f32(vld1q_f32(p0), sum_a0_lo));
+                                    vst1q_f32(p0.add(4), vaddq_f32(vld1q_f32(p0.add(4)), sum_a0_hi));
+                                    if a1 < width {
+                                        let p1 = out.as_mut_ptr().add((row_off + a1) * n + group);
+                                        vst1q_f32(p1, vaddq_f32(vld1q_f32(p1), sum_a1_lo));
+                                        vst1q_f32(p1.add(4), vaddq_f32(vld1q_f32(p1.add(4)), sum_a1_hi));
+                                    }
+                                } else {
+                                    let mut tmp0 = [0.0f32; 8];
+                                    vst1q_f32(tmp0.as_mut_ptr(), sum_a0_lo);
+                                    vst1q_f32(tmp0.as_mut_ptr().add(4), sum_a0_hi);
+                                    for r in 0..live {
+                                        out[(row_off + a0) * n + group + r] += tmp0[r];
+                                    }
+                                    if a1 < width {
+                                        let mut tmp1 = [0.0f32; 8];
+                                        vst1q_f32(tmp1.as_mut_ptr(), sum_a1_lo);
+                                        vst1q_f32(tmp1.as_mut_ptr().add(4), sum_a1_hi);
+                                        for r in 0..live {
+                                            out[(row_off + a1) * n + group + r] += tmp1[r];
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    group += 8;
+                }
+                return;
+            }
+
+            // Non-i8mm `strips > 1` (`NeonDot` or `R == 1`): decode 4 rows' superblock
+            // once into L1-hot `w_blk` (+ `r_blk`), then stream all strips via `sdot`.
+            let mut w_blk = [[[vdupq_n_s8(0); 2]; 4]; 8];
+            let mut r_blk = [[[vdupq_n_s8(0); 2]; 4]; 8];
+            let mut r_base = 0usize;
+            while r_base < n {
+                let live = (n - r_base).min(4);
+                let mut rows4 = [geometry.row(first.wrapping_add(r_base * geometry.stride)); 4];
+                for r in 1..live {
+                    rows4[r] = geometry.row(first.wrapping_add((r_base + r) * geometry.stride));
+                }
+                for b in 0..blocks {
+                    let packets = block_packets(b, k).len();
+                    let mut s_arr = [0.0f32; 4];
+                    let mut sl_arr = [0.0f32; 4];
+                    for r in 0..live {
+                        let at = At::group(&rows4[r], b);
+                        let (mut carry, mut carry1, s, sl) = Self::load_superblock_meta(at);
+                        s_arr[r] = s;
+                        sl_arr[r] = sl;
+                        for local in 0..packets {
+                            let (pkt, rptr) = Self::packet_ptrs(
+                                at, at.planes[0], codes_stride, at.planes[1], high_stride, linear, contiguous, local,
+                            );
+                            w_blk[local][r] = Self::neon_decode_packet(pkt, &mut carry);
+                            if RES_BITS > 0 {
+                                r_blk[local][r] = Self::neon_decode_residual(rptr, &mut carry1);
+                            }
+                        }
+                    }
+                    let scales_v = vld1q_f32(s_arr.as_ptr());
+                    let scales_lo_v = vld1q_f32(sl_arr.as_ptr());
+                    for strip_idx in 0..strips {
+                        let width = (m - R * strip_idx).min(R);
+                        let xb = &x[strip_idx * blocks + b];
+                        let row_off = R * strip_idx;
+                        for a in 0..width {
+                            let mut sum_v = vdupq_n_f32(0.0);
+                            for local in 0..packets {
+                                let a0 = vcombine_s8(
+                                    vld1_s8(xb.codes.get_unchecked(4 * local).get_unchecked(a).as_ptr()),
+                                    vld1_s8(xb.codes.get_unchecked(4 * local + 1).get_unchecked(a).as_ptr()),
+                                );
+                                let a1 = vcombine_s8(
+                                    vld1_s8(xb.codes.get_unchecked(4 * local + 2).get_unchecked(a).as_ptr()),
+                                    vld1_s8(xb.codes.get_unchecked(4 * local + 3).get_unchecked(a).as_ptr()),
+                                );
+                                let mut dh = [zero; 4];
+                                let mut dl = [zero; 4];
+                                for r in 0..live {
+                                    dh[r] = packed_neon::sdot(
+                                        packed_neon::sdot(zero, w_blk[local][r][0], a0),
+                                        w_blk[local][r][1],
+                                        a1,
+                                    );
+                                    if RES_BITS > 0 {
+                                        dl[r] = packed_neon::sdot(
+                                            packed_neon::sdot(zero, r_blk[local][r][0], a0),
+                                            r_blk[local][r][1],
+                                            a1,
+                                        );
+                                    }
+                                }
+                                let exact_hi = vpaddq_s32(vpaddq_s32(dh[0], dh[1]), vpaddq_s32(dh[2], dh[3]));
+                                let mut term = vmulq_f32(scales_v, vcvtq_f32_s32(exact_hi));
+                                if RES_BITS > 0 {
+                                    let exact_lo = vpaddq_s32(vpaddq_s32(dl[0], dl[1]), vpaddq_s32(dl[2], dl[3]));
+                                    term = vfmaq_f32(term, scales_lo_v, vcvtq_f32_s32(exact_lo));
+                                }
+                                sum_v = vfmaq_f32(sum_v, vdupq_n_f32(*xb.d.get_unchecked(a).get_unchecked(local)), term);
+                            }
+                            let mut lanes = [0.0f32; 4];
+                            vst1q_f32(lanes.as_mut_ptr(), sum_v);
+                            for r in 0..live {
+                                out[(row_off + a) * n + r_base + r] += lanes[r];
+                            }
+                        }
+                    }
+                }
+                r_base += 4;
+            }
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn trellis_dot_q8_tiles<V: Vectors>(
+        first: *const u8,
+        geometry: &RowGeometry,
+        x: &[Q8Block],
+        k: usize,
+        out: &mut [f32],
+    ) -> bool {
+        if out.is_empty() || k == 0 || k % Q8_BLOCK != 0 {
+            return false;
+        }
+        let row_probe = geometry.row(first);
+        if row_probe.mma16.is_some() || row_probe.packet_steps[0] != 4 * PLANES {
+            return false;
+        }
+        let blocks = x.len();
+        #[cfg(target_arch = "aarch64")]
+        if V::QUANTIZED_DOTS >= 1 {
+            use std::arch::aarch64::*;
+            unsafe {
+                for r in 0..out.len() {
+                    let row = geometry.row(first.wrapping_add(r * geometry.stride));
+                    let mut cur = TrellisRowCursor::from_row::<PLANES, RES_BITS>(&row);
+                    let mut total = 0.0f32;
+                    for b in 0..blocks {
+                        let xb = x.get_unchecked(b);
+                        let act_base = xb.codes.as_ptr();
+                        let d_arr = xb.d;
+                        let (c_base, h_base, mut carry, mut carry1, scale, scale_lo) =
+                            cur.next_block::<PLANES, RES_BITS>();
+                        let vscale = vdupq_n_f32(scale);
+                        let vscale_lo = vdupq_n_f32(scale_lo);
+                        let mut blk = 0.0f32;
+
+                        let (hi0, lo0) =
+                            Self::neon_sdot_4pkts(c_base, h_base, act_base, &mut carry, &mut carry1);
+                        let mut t0 = vmulq_f32(vscale, vcvtq_f32_s32(hi0));
+                        if RES_BITS > 0 {
+                            t0 = vfmaq_f32(t0, vscale_lo, vcvtq_f32_s32(lo0));
+                        }
+                        blk = d_arr[0].mul_add(vgetq_lane_f32::<0>(t0), blk);
+                        blk = d_arr[1].mul_add(vgetq_lane_f32::<1>(t0), blk);
+                        blk = d_arr[2].mul_add(vgetq_lane_f32::<2>(t0), blk);
+                        blk = d_arr[3].mul_add(vgetq_lane_f32::<3>(t0), blk);
+
+                        let (hi1, lo1) = Self::neon_sdot_4pkts(
+                            c_base.add(4 * 4 * PLANES),
+                            h_base.add(4 * Self::HIGH_PKT_BYTES),
+                            act_base.add(4 * PACKET),
+                            &mut carry,
+                            &mut carry1,
+                        );
+                        let mut t1 = vmulq_f32(vscale, vcvtq_f32_s32(hi1));
+                        if RES_BITS > 0 {
+                            t1 = vfmaq_f32(t1, vscale_lo, vcvtq_f32_s32(lo1));
+                        }
+                        blk = d_arr[4].mul_add(vgetq_lane_f32::<0>(t1), blk);
+                        blk = d_arr[5].mul_add(vgetq_lane_f32::<1>(t1), blk);
+                        blk = d_arr[6].mul_add(vgetq_lane_f32::<2>(t1), blk);
+                        blk = d_arr[7].mul_add(vgetq_lane_f32::<3>(t1), blk);
+                        total += blk;
+                    }
+                    *out.get_unchecked_mut(r) = total;
+                }
+            }
+            return true;
+        }
+        #[cfg(target_arch = "x86_64")]
+        if V::AVX512_VNNI {
+            use std::arch::x86_64::*;
+            let c_step = 4 * PLANES;
+            let h_step = Self::HIGH_PKT_BYTES;
+            let offset_v = unsafe { _mm_set1_epi32(i32::from(Self::OFFSET)) };
+            let offset_lo_v = unsafe { _mm_set1_epi32(i32::from(Self::OFFSET_LO)) };
+            unsafe {
+                let zero512 = _mm512_setzero_si512();
+                let ones16 = _mm256_set1_epi16(1);
+                for r in 0..out.len() {
+                    let row = geometry.row(first.wrapping_add(r * geometry.stride));
+                    let mut cur = TrellisRowCursor::from_row::<PLANES, RES_BITS>(&row);
+                    let mut total = 0.0f32;
+                    for b in 0..blocks {
+                        let xb = x.get_unchecked(b);
+                        let act_base = xb.codes.as_ptr();
+                        let d_arr = xb.d;
+                        let (c_base, h_base, mut carry, mut carry1, scale, scale_lo) =
+                            cur.next_block::<PLANES, RES_BITS>();
+                        let s256 = _mm256_madd_epi16(
+                            _mm256_loadu_si256(xb.sums.as_ptr().cast()),
+                            ones16,
+                        );
+                        let s_lo = _mm256_castsi256_si128(s256);
+                        let s_hi = _mm256_extracti128_si256::<1>(s256);
+                        let act_even = _mm_castps_si128(_mm_shuffle_ps::<0b10_00_10_00>(
+                            _mm_castsi128_ps(s_lo),
+                            _mm_castsi128_ps(s_hi),
+                        ));
+                        let act_odd = _mm_castps_si128(_mm_shuffle_ps::<0b11_01_11_01>(
+                            _mm_castsi128_ps(s_lo),
+                            _mm_castsi128_ps(s_hi),
+                        ));
+
+                        let a0 = _mm512_loadu_si512(act_base.cast());
+                        let a1 = _mm512_loadu_si512(act_base.add(64).cast());
+                        let a2 = _mm512_loadu_si512(act_base.add(128).cast());
+                        let a3 = _mm512_loadu_si512(act_base.add(192).cast());
+
+                        let w0 = Self::avx512_decode_pair_u8(c_base, c_base.add(c_step), true, &mut carry);
+                        let d0 = _mm512_dpbusd_epi32(zero512, w0, a0);
+                        let w1 = Self::avx512_decode_pair_u8(c_base.add(2 * c_step), c_base.add(3 * c_step), true, &mut carry);
+                        let d1 = _mm512_dpbusd_epi32(zero512, w1, a1);
+                        let w2 = Self::avx512_decode_pair_u8(c_base.add(4 * c_step), c_base.add(5 * c_step), true, &mut carry);
+                        let d2 = _mm512_dpbusd_epi32(zero512, w2, a2);
+                        let w3 = Self::avx512_decode_pair_u8(c_base.add(6 * c_step), c_base.add(7 * c_step), true, &mut carry);
+                        let d3 = _mm512_dpbusd_epi32(zero512, w3, a3);
+
+                        let (hi_even, hi_odd) = avx512_reduce4_pairs(d0, d1, d2, d3);
+                        let vscale = _mm_set1_ps(scale);
+                        let mut te = _mm_mul_ps(vscale, _mm_cvtepi32_ps(_mm_sub_epi32(hi_even, _mm_mullo_epi32(offset_v, act_even))));
+                        let mut to = _mm_mul_ps(vscale, _mm_cvtepi32_ps(_mm_sub_epi32(hi_odd, _mm_mullo_epi32(offset_v, act_odd))));
+
+                        if RES_BITS > 0 {
+                            let r0 = Self::avx512_decode_residual_pair_u8(h_base, h_base.add(h_step), true, &mut carry1);
+                            let l0 = _mm512_dpbusd_epi32(zero512, r0, a0);
+                            let r1 = Self::avx512_decode_residual_pair_u8(h_base.add(2 * h_step), h_base.add(3 * h_step), true, &mut carry1);
+                            let l1 = _mm512_dpbusd_epi32(zero512, r1, a1);
+                            let r2 = Self::avx512_decode_residual_pair_u8(h_base.add(4 * h_step), h_base.add(5 * h_step), true, &mut carry1);
+                            let l2 = _mm512_dpbusd_epi32(zero512, r2, a2);
+                            let r3 = Self::avx512_decode_residual_pair_u8(h_base.add(6 * h_step), h_base.add(7 * h_step), true, &mut carry1);
+                            let l3 = _mm512_dpbusd_epi32(zero512, r3, a3);
+                            let (lo_even, lo_odd) = avx512_reduce4_pairs(l0, l1, l2, l3);
+                            let vscale_lo = _mm_set1_ps(scale_lo);
+                            te = _mm_fmadd_ps(vscale_lo, _mm_cvtepi32_ps(_mm_sub_epi32(lo_even, _mm_mullo_epi32(offset_lo_v, act_even))), te);
+                            to = _mm_fmadd_ps(vscale_lo, _mm_cvtepi32_ps(_mm_sub_epi32(lo_odd, _mm_mullo_epi32(offset_lo_v, act_odd))), to);
+                        }
+
+                        let mut t = [0.0f32; 8];
+                        _mm_storeu_ps(t.as_mut_ptr(), _mm_unpacklo_ps(te, to));
+                        _mm_storeu_ps(t.as_mut_ptr().add(4), _mm_unpackhi_ps(te, to));
+                        let mut blk = 0.0f32;
+                        for p in 0..8usize {
+                            blk = d_arr[p].mul_add(t[p], blk);
+                        }
+                        total += blk;
+                    }
+                    *out.get_unchecked_mut(r) = total;
+                }
+            }
+            return true;
+        }
+        let _ = (first, geometry, x, k, out, blocks);
+        false
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    unsafe fn x86_trellis_dot_q8_rows<const STORAGE: usize, const R: usize, const M: usize, V: Vectors>(
+        rows: &[Row; R],
+        b: usize,
+        packets: usize,
+        x: [&Q8Block; M],
+    ) -> [[f32; M]; R] {
+        use std::arch::x86_64::*;
+        let mut out = [[0.0f32; M]; R];
+        if packets == 0 {
+            return out;
+        }
+        let linear = rows[0].mma16.is_none();
+        let contiguous = linear && rows[0].packet_steps[0] == 4 * PLANES;
+        let codes_stride = rows[0].packet_steps[0];
+        let high_stride = rows[0].packet_steps[1];
+        let offset_i32 = i32::from(Self::OFFSET);
+        let offset_lo_i32 = i32::from(Self::OFFSET_LO);
+
+        unsafe {
+            if V::AVX512_VNNI {
+                let pairs = packets.div_ceil(2);
+                let zero512 = _mm512_setzero_si512();
+                if M == 4 {
+                    let offset_v = _mm_set1_epi32(offset_i32);
+                    let offset_lo_v = _mm_set1_epi32(offset_lo_i32);
+                    for r in 0..R {
+                        let at = At::group(&rows[r], b);
+                        let (mut carry, mut carry1, scale, scale_lo) = Self::load_superblock_meta(at);
+                        let vscale = _mm_set1_ps(scale);
+                        let vscale_lo = _mm_set1_ps(scale_lo);
+                        let mut sum_v = _mm_setzero_ps();
+                        let (mut cp, mut hp) = (at.planes[0], at.planes[1]);
+                        for pair in 0..pairs {
+                            let p0 = 2 * pair;
+                            let p1 = p0 + 1;
+                            let has_p1 = p1 < packets;
+                            let (pkt0, r0, pkt1, r1) = if linear {
+                                let (a0, b0) = (cp, hp);
+                                let (a1, b1) = if has_p1 {
+                                    (a0.wrapping_add(codes_stride), b0.wrapping_add(high_stride))
+                                } else {
+                                    (std::ptr::null(), std::ptr::null())
+                                };
+                                cp = a0.wrapping_add(2 * codes_stride);
+                                if RES_BITS > 0 {
+                                    hp = b0.wrapping_add(2 * high_stride);
+                                }
+                                (a0, b0, a1, b1)
+                            } else {
+                                let (a0, b0) = Self::packet_ptrs(at, at.planes[0], codes_stride, at.planes[1], high_stride, false, false, p0);
+                                let (a1, b1) = if has_p1 {
+                                    Self::packet_ptrs(at, at.planes[0], codes_stride, at.planes[1], high_stride, false, false, p1)
+                                } else {
+                                    (std::ptr::null(), std::ptr::null())
+                                };
+                                (a0, b0, a1, b1)
+                            };
+                            let w_hi = Self::avx512_decode_pair_u8(pkt0, pkt1, has_p1, &mut carry);
+                            let w_lo = if RES_BITS > 0 {
+                                Self::avx512_decode_residual_pair_u8(r0, r1, has_p1, &mut carry1)
+                            } else {
+                                zero512
+                            };
+                            macro_rules! load_act {
+                                ($m:expr) => {{
+                                    let ap = x[$m].codes.as_ptr().add(PACKET * p0);
+                                    if has_p1 {
+                                        _mm512_loadu_si512(ap.cast())
+                                    } else {
+                                        _mm512_zextsi256_si512(_mm256_loadu_si256(ap.cast()))
+                                    }
+                                }};
+                            }
+                            let a0 = load_act!(0);
+                            let a1 = load_act!(1);
+                            let a2 = load_act!(2);
+                            let a3 = load_act!(3);
+                            let s0_arr = [
+                                i32::from(*x[0].sums.get_unchecked(2 * p0)) + i32::from(*x[0].sums.get_unchecked(2 * p0 + 1)),
+                                i32::from(*x[1].sums.get_unchecked(2 * p0)) + i32::from(*x[1].sums.get_unchecked(2 * p0 + 1)),
+                                i32::from(*x[2].sums.get_unchecked(2 * p0)) + i32::from(*x[2].sums.get_unchecked(2 * p0 + 1)),
+                                i32::from(*x[3].sums.get_unchecked(2 * p0)) + i32::from(*x[3].sums.get_unchecked(2 * p0 + 1)),
+                            ];
+                            let s0_v = _mm_loadu_si128(s0_arr.as_ptr().cast());
+                            let d0_arr = [
+                                *x[0].d.get_unchecked(p0),
+                                *x[1].d.get_unchecked(p0),
+                                *x[2].d.get_unchecked(p0),
+                                *x[3].d.get_unchecked(p0),
+                            ];
+                            let (p0_hi, p1_hi) = avx512_reduce4_pairs(
+                                _mm512_dpbusd_epi32(zero512, w_hi, a0),
+                                _mm512_dpbusd_epi32(zero512, w_hi, a1),
+                                _mm512_dpbusd_epi32(zero512, w_hi, a2),
+                                _mm512_dpbusd_epi32(zero512, w_hi, a3),
+                            );
+                            let mut t0 = _mm_mul_ps(vscale, _mm_cvtepi32_ps(_mm_sub_epi32(p0_hi, _mm_mullo_epi32(offset_v, s0_v))));
+                            if has_p1 {
+                                let s1_arr = [
+                                    i32::from(*x[0].sums.get_unchecked(2 * p1)) + i32::from(*x[0].sums.get_unchecked(2 * p1 + 1)),
+                                    i32::from(*x[1].sums.get_unchecked(2 * p1)) + i32::from(*x[1].sums.get_unchecked(2 * p1 + 1)),
+                                    i32::from(*x[2].sums.get_unchecked(2 * p1)) + i32::from(*x[2].sums.get_unchecked(2 * p1 + 1)),
+                                    i32::from(*x[3].sums.get_unchecked(2 * p1)) + i32::from(*x[3].sums.get_unchecked(2 * p1 + 1)),
+                                ];
+                                let s1_v = _mm_loadu_si128(s1_arr.as_ptr().cast());
+                                let d1_arr = [
+                                    *x[0].d.get_unchecked(p1),
+                                    *x[1].d.get_unchecked(p1),
+                                    *x[2].d.get_unchecked(p1),
+                                    *x[3].d.get_unchecked(p1),
+                                ];
+                                let mut t1 = _mm_mul_ps(vscale, _mm_cvtepi32_ps(_mm_sub_epi32(p1_hi, _mm_mullo_epi32(offset_v, s1_v))));
+                                if RES_BITS > 0 {
+                                    let (p0_lo, p1_lo) = avx512_reduce4_pairs(
+                                        _mm512_dpbusd_epi32(zero512, w_lo, a0),
+                                        _mm512_dpbusd_epi32(zero512, w_lo, a1),
+                                        _mm512_dpbusd_epi32(zero512, w_lo, a2),
+                                        _mm512_dpbusd_epi32(zero512, w_lo, a3),
+                                    );
+                                    t0 = _mm_fmadd_ps(vscale_lo, _mm_cvtepi32_ps(_mm_sub_epi32(p0_lo, _mm_mullo_epi32(offset_lo_v, s0_v))), t0);
+                                    t1 = _mm_fmadd_ps(vscale_lo, _mm_cvtepi32_ps(_mm_sub_epi32(p1_lo, _mm_mullo_epi32(offset_lo_v, s1_v))), t1);
+                                }
+                                sum_v = _mm_fmadd_ps(_mm_loadu_ps(d0_arr.as_ptr()), t0, sum_v);
+                                sum_v = _mm_fmadd_ps(_mm_loadu_ps(d1_arr.as_ptr()), t1, sum_v);
+                            } else {
+                                if RES_BITS > 0 {
+                                    let (p0_lo, _) = avx512_reduce4_pairs(
+                                        _mm512_dpbusd_epi32(zero512, w_lo, a0),
+                                        _mm512_dpbusd_epi32(zero512, w_lo, a1),
+                                        _mm512_dpbusd_epi32(zero512, w_lo, a2),
+                                        _mm512_dpbusd_epi32(zero512, w_lo, a3),
+                                    );
+                                    t0 = _mm_fmadd_ps(vscale_lo, _mm_cvtepi32_ps(_mm_sub_epi32(p0_lo, _mm_mullo_epi32(offset_lo_v, s0_v))), t0);
+                                }
+                                sum_v = _mm_fmadd_ps(_mm_loadu_ps(d0_arr.as_ptr()), t0, sum_v);
+                            }
+                        }
+                        let mut tmp = [0.0f32; 4];
+                        _mm_storeu_ps(tmp.as_mut_ptr(), sum_v);
+                        for m in 0..M {
+                            out[r][m] = tmp[m];
+                        }
+                    }
+                    return out;
+                }
+                // Zero-GPR-spill AVX-512 VNNI (`M != 4` or tail `packets`):
+                for r in 0..R {
+                    let at = At::group(&rows[r], b);
+                    let (mut carry, mut carry1, scale, scale_lo) = Self::load_superblock_meta(at);
+                    let mut sums = [0.0f32; M];
+                    macro_rules! avx512_pair {
+                        ($pkt0:expr, $r0:expr, $pkt1:expr, $r1:expr, $p0:expr, $p1:expr, $has_p1:expr) => {{
+                            let w_hi = Self::avx512_decode_pair_u8($pkt0, $pkt1, $has_p1, &mut carry);
+                            let w_lo = if RES_BITS > 0 {
+                                Self::avx512_decode_residual_pair_u8($r0, $r1, $has_p1, &mut carry1)
+                            } else {
+                                _mm512_setzero_si512()
+                            };
+                            for m in 0..M {
+                                let ap = x[m].codes.as_ptr().add(PACKET * $p0);
+                                let act = if $has_p1 {
+                                    _mm512_loadu_si512(ap.cast())
+                                } else {
+                                    _mm512_zextsi256_si512(_mm256_loadu_si256(ap.cast()))
+                                };
+                                let act_s0 = i32::from(*x[m].sums.get_unchecked(2 * $p0))
+                                    + i32::from(*x[m].sums.get_unchecked(2 * $p0 + 1));
+                                let dots = _mm512_dpbusd_epi32(_mm512_setzero_si512(), w_hi, act);
+                                let t1 = _mm512_add_epi32(dots, _mm512_shuffle_epi32::<0b01_00_11_10>(dots));
+                                let t2 = _mm512_add_epi32(t1, _mm512_shuffle_epi32::<0b10_11_00_01>(t1));
+                                let sum0 = _mm_cvtsi128_si32(_mm512_castsi512_si128(t2))
+                                    + _mm_cvtsi128_si32(_mm512_extracti32x4_epi32::<1>(t2));
+                                let mut term0 = scale * (sum0 - offset_i32 * act_s0) as f32;
+                                if RES_BITS > 0 {
+                                    let ldots = _mm512_dpbusd_epi32(_mm512_setzero_si512(), w_lo, act);
+                                    let l1 = _mm512_add_epi32(ldots, _mm512_shuffle_epi32::<0b01_00_11_10>(ldots));
+                                    let l2 = _mm512_add_epi32(l1, _mm512_shuffle_epi32::<0b10_11_00_01>(l1));
+                                    let lo0 = _mm_cvtsi128_si32(_mm512_castsi512_si128(l2))
+                                        + _mm_cvtsi128_si32(_mm512_extracti32x4_epi32::<1>(l2));
+                                    term0 = scale_lo.mul_add((lo0 - offset_lo_i32 * act_s0) as f32, term0);
+                                    sums[m] = (*x[m].d.get_unchecked($p0)).mul_add(term0, sums[m]);
+                                    if $has_p1 {
+                                        let act_s1 = i32::from(*x[m].sums.get_unchecked(2 * $p1))
+                                            + i32::from(*x[m].sums.get_unchecked(2 * $p1 + 1));
+                                        let sum1 = _mm_cvtsi128_si32(_mm512_extracti32x4_epi32::<2>(t2))
+                                            + _mm_cvtsi128_si32(_mm512_extracti32x4_epi32::<3>(t2));
+                                        let lo1 = _mm_cvtsi128_si32(_mm512_extracti32x4_epi32::<2>(l2))
+                                            + _mm_cvtsi128_si32(_mm512_extracti32x4_epi32::<3>(l2));
+                                        let term1 = scale_lo.mul_add(
+                                            (lo1 - offset_lo_i32 * act_s1) as f32,
+                                            scale * (sum1 - offset_i32 * act_s1) as f32,
+                                        );
+                                        sums[m] = (*x[m].d.get_unchecked($p1)).mul_add(term1, sums[m]);
+                                    }
+                                } else {
+                                    sums[m] = (*x[m].d.get_unchecked($p0)).mul_add(term0, sums[m]);
+                                    if $has_p1 {
+                                        let act_s1 = i32::from(*x[m].sums.get_unchecked(2 * $p1))
+                                            + i32::from(*x[m].sums.get_unchecked(2 * $p1 + 1));
+                                        let sum1 = _mm_cvtsi128_si32(_mm512_extracti32x4_epi32::<2>(t2))
+                                            + _mm_cvtsi128_si32(_mm512_extracti32x4_epi32::<3>(t2));
+                                        let term1 = scale * (sum1 - offset_i32 * act_s1) as f32;
+                                        sums[m] = (*x[m].d.get_unchecked($p1)).mul_add(term1, sums[m]);
+                                    }
+                                }
+                            }
+                        }};
+                    }
+                    if contiguous && packets == 8 {
+                        let (cb, hb) = (at.planes[0], at.planes[1]);
+                        for pair in 0..4usize {
+                            let p0 = 2 * pair;
+                            let p1 = p0 + 1;
+                            avx512_pair!(
+                                cb.add(p0 * 4 * PLANES),
+                                hb.add(p0 * Self::HIGH_PKT_BYTES),
+                                cb.add(p1 * 4 * PLANES),
+                                hb.add(p1 * Self::HIGH_PKT_BYTES),
+                                p0,
+                                p1,
+                                true
+                            );
+                        }
+                    } else {
+                        for pair in 0..pairs {
+                            let p0 = 2 * pair;
+                            let p1 = p0 + 1;
+                            let has_p1 = p1 < packets;
+                            let (pkt0, r0) = Self::packet_ptrs(
+                                at, at.planes[0], codes_stride, at.planes[1], high_stride, linear, contiguous, p0,
+                            );
+                            let (pkt1, r1) = if has_p1 {
+                                Self::packet_ptrs(
+                                    at, at.planes[0], codes_stride, at.planes[1], high_stride, linear, contiguous, p1,
+                                )
+                            } else {
+                                (std::ptr::null(), std::ptr::null())
+                            };
+                            avx512_pair!(pkt0, r0, pkt1, r1, p0, p1, has_p1);
+                        }
+                    }
+                    out[r] = sums;
+                }
+                return out;
+            }
+
+            // AVX2 / AVX-VNNI / AVX-512 (non-VNNI) fast path: 1 row at a time
+            // (zero GPR spills), carry-in-register, zero `vpgatherdd`, fused residual.
+            let ones = _mm256_set1_epi16(1);
+            let off_v = _mm256_set1_epi8(Self::OFFSET as i8);
+            let off_lo_v = _mm256_set1_epi8(Self::OFFSET_LO as i8);
+            let use_unsigned = V::QUANTIZED_DOTS == 2 || PLANES <= 3;
+            let use_unsigned_lo =
+                V::QUANTIZED_DOTS == 2 || !Self::IS_DUAL_BANK || Self::BANK1_PLANES <= 3;
+
+            for r in 0..R {
+                let at = At::group(&rows[r], b);
+                let (mut carry, mut carry1, scale, scale_lo) = Self::load_superblock_meta(at);
+                let mut sums = [0.0f32; M];
+                for local in 0..packets {
+                    let (pkt, rptr) = Self::packet_ptrs(
+                        at, at.planes[0], codes_stride, at.planes[1], high_stride, linear, contiguous, local,
+                    );
+                    let w_u8 = Self::avx2_decode_packet_u8(pkt, &mut carry);
+                    let w_lo = if RES_BITS > 0 {
+                        Self::avx2_decode_residual_u8(rptr, &mut carry1)
+                    } else {
+                        _mm256_setzero_si256()
+                    };
+                    for m in 0..M {
+                        let act = _mm256_loadu_si256(x[m].codes.as_ptr().add(PACKET * local).cast());
+                        let act_s = i32::from(*x[m].sums.get_unchecked(2 * local))
+                            + i32::from(*x[m].sums.get_unchecked(2 * local + 1));
+                        let exact_hi = if use_unsigned {
+                            let prod = if V::QUANTIZED_DOTS == 2 {
+                                packed_x86::dpbusd::<V>(_mm256_setzero_si256(), w_u8, act)
+                            } else {
+                                _mm256_madd_epi16(_mm256_maddubs_epi16(w_u8, act), ones)
+                            };
+                            packed_x86::sum(prod) - offset_i32 * act_s
+                        } else {
+                            let w_s8 = _mm256_sub_epi8(w_u8, off_v);
+                            let prod = _mm256_madd_epi16(
+                                _mm256_maddubs_epi16(_mm256_abs_epi8(w_s8), _mm256_sign_epi8(act, w_s8)),
+                                ones,
+                            );
+                            packed_x86::sum(prod)
+                        };
+                        let mut term = scale * exact_hi as f32;
+                        if RES_BITS > 0 {
+                            let exact_lo = if use_unsigned_lo {
+                                let lprod = if V::QUANTIZED_DOTS == 2 {
+                                    packed_x86::dpbusd::<V>(_mm256_setzero_si256(), w_lo, act)
+                                } else {
+                                    _mm256_madd_epi16(_mm256_maddubs_epi16(w_lo, act), ones)
+                                };
+                                packed_x86::sum(lprod) - offset_lo_i32 * act_s
+                            } else {
+                                let lo_s8 = _mm256_sub_epi8(w_lo, off_lo_v);
+                                let lprod = _mm256_madd_epi16(
+                                    _mm256_maddubs_epi16(_mm256_abs_epi8(lo_s8), _mm256_sign_epi8(act, lo_s8)),
+                                    ones,
+                                );
+                                packed_x86::sum(lprod)
+                            };
+                            term = scale_lo.mul_add(exact_lo as f32, term);
+                        }
+                        sums[m] = (*x[m].d.get_unchecked(local)).mul_add(term, sums[m]);
+                    }
+                }
+                out[r] = sums;
+            }
+        }
+        out
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    unsafe fn x86_trellis_tile_q8_avx512<const STORAGE: usize, V: Vectors, const R: usize>(
+        first: *const u8,
+        geometry: &RowGeometry,
+        n: usize,
+        x: &[Q8Tile<R>],
+        m: usize,
+        k: usize,
+        out: &mut [f32],
+    ) {
+        use std::arch::x86_64::*;
+        let blocks = crate::quant::blocks(k);
+        let strips = m.div_ceil(R);
+        assert!(x.len() == strips * blocks && out.len() == m * n);
+        if n == 0 || m == 0 || blocks == 0 {
+            out.fill(0.0);
+            return;
+        }
+        let row_probe = geometry.row(first);
+        let linear = row_probe.mma16.is_none();
+        let codes_stride = row_probe.packet_steps[0];
+        let high_stride = row_probe.packet_steps[1];
+        let offset_i32 = i32::from(Self::OFFSET);
+        let offset_lo_i32 = i32::from(Self::OFFSET_LO);
+
+        unsafe {
+            let zero512 = _mm512_setzero_si512();
+
+            // Fast path A: `strips == 1` (`m <= R`, e.g. DFlash2 `M = 1..8` verify!).
+            // Vertical 16-weight-row AVX-512 VNNI outer-product with ZERO `vpgatherdd`
+            // (2-row `u64` scalar L1D loads at 3 loads/cyc) + `vpbroadcastd` + `vpdpbusd`
+            // — ZERO `gather_act512`, ZERO horizontal reductions, ZERO STLF stalls!
+            if strips == 1 {
+                let mut r_base = 0usize;
+                while r_base < n {
+                    let live = (n - r_base).min(16);
+                    let mut rows16 = [geometry.row(first.wrapping_add(r_base * geometry.stride)); 16];
+                    for r in 1..live {
+                        rows16[r] = geometry.row(first.wrapping_add((r_base + r) * geometry.stride));
+                    }
+                    let mut cursors = [TrellisRowCursor::from_row::<PLANES, RES_BITS>(&rows16[0]); 16];
+                    for r in 1..live {
+                        cursors[r] = TrellisRowCursor::from_row::<PLANES, RES_BITS>(&rows16[r]);
+                    }
+                    let mut total_v = [_mm512_setzero_ps(); 8];
+                    for b in 0..blocks {
+                        let packets = block_packets(b, k).len();
+                        let xb = &x[b];
+                        let mut c_ptrs = [std::ptr::null::<u8>(); 16];
+                        let mut h_ptrs = [std::ptr::null::<u8>(); 16];
+                        let mut ats = [At::group(&rows16[0], b); 16];
+                        let mut carry_arr = [[0u32; 16]; 4];
+                        let mut carry1_arr = [[0u32; 16]; 4];
+                        let mut s_arr = [0.0f32; 16];
+                        let mut sl_arr = [0.0f32; 16];
+                        for r in 0..16 {
+                            let idx = r.min(live - 1);
+                            if linear {
+                                let (cp, hp, c, c1, s, sl) = if r < live {
+                                    cursors[r].next_block::<PLANES, RES_BITS>()
+                                } else {
+                                    (c_ptrs[0], h_ptrs[0], [0u32; 4], [0u32; 4], 0.0, 0.0)
+                                };
+                                c_ptrs[r] = cp;
+                                h_ptrs[r] = hp;
+                                for k in 0..PLANES {
+                                    carry_arr[k][r] = c[k];
+                                }
+                                for k in 0..Self::BANK1_PLANES {
+                                    carry1_arr[k][r] = c1[k];
+                                }
+                                s_arr[r] = s;
+                                sl_arr[r] = sl;
+                            } else {
+                                ats[r] = At::group(&rows16[idx], b);
+                                let (c, c1, s, sl) = Self::load_superblock_meta(ats[r]);
+                                for k in 0..PLANES {
+                                    carry_arr[k][r] = c[k];
+                                }
+                                for k in 0..Self::BANK1_PLANES {
+                                    carry1_arr[k][r] = c1[k];
+                                }
+                                s_arr[r] = s;
+                                sl_arr[r] = sl;
+                            }
+                        }
+                        let vscales = _mm512_loadu_ps(s_arr.as_ptr());
+                        let vscales_lo = _mm512_loadu_ps(sl_arr.as_ptr());
+                        let mut blk_v = [_mm512_setzero_ps(); 8];
+
+                        for local in 0..packets {
+                            if !linear {
+                                for r in 0..16 {
+                                    let (cp, hp) = Self::packet_ptrs(
+                                        ats[r], ats[r].planes[0], codes_stride, ats[r].planes[1], high_stride, false, false, local,
+                                    );
+                                    c_ptrs[r] = cp;
+                                    h_ptrs[r] = hp;
+                                }
+                            }
+                            let mut w_col = [zero512; 8];
+                            Self::avx512_decode_16rows_packet(&c_ptrs, &mut carry_arr, &mut w_col);
+                            let mut r_col_pkt = [zero512; 8];
+                            if RES_BITS > 0 {
+                                Self::avx512_decode_16rows_residual_packet(
+                                    &h_ptrs,
+                                    &mut carry1_arr,
+                                    &mut r_col_pkt,
+                                );
+                            }
+                            let mut acc_hi = [zero512; 8];
+                            let mut acc_lo = [zero512; 8];
+                            for s in 0..8usize {
+                                let r_col = r_col_pkt[s];
+                                let tile_step = 4 * local + (s >> 1);
+                                let byte_off = 4 * (s & 1);
+                                for a in 0..m {
+                                    let act_dw = xb
+                                        .codes
+                                        .get_unchecked(tile_step)
+                                        .get_unchecked(a)
+                                        .as_ptr()
+                                        .add(byte_off)
+                                        .cast::<i32>()
+                                        .read_unaligned();
+                                    let act_bc = _mm512_set1_epi32(act_dw);
+                                    acc_hi[a] = _mm512_dpbusd_epi32(acc_hi[a], w_col[s], act_bc);
+                                    if RES_BITS > 0 {
+                                        acc_lo[a] = _mm512_dpbusd_epi32(acc_lo[a], r_col, act_bc);
+                                    }
+                                }
+                            }
+                            for a in 0..m {
+                                let act_s = i32::from(*xb.sums.get_unchecked(a).get_unchecked(2 * local))
+                                    + i32::from(*xb.sums.get_unchecked(a).get_unchecked(2 * local + 1));
+                                let exact_hi = _mm512_sub_epi32(acc_hi[a], _mm512_set1_epi32(offset_i32 * act_s));
+                                let mut term = _mm512_mul_ps(vscales, _mm512_cvtepi32_ps(exact_hi));
+                                if RES_BITS > 0 {
+                                    let exact_lo = _mm512_sub_epi32(acc_lo[a], _mm512_set1_epi32(offset_lo_i32 * act_s));
+                                    term = _mm512_fmadd_ps(vscales_lo, _mm512_cvtepi32_ps(exact_lo), term);
+                                }
+                                blk_v[a] = _mm512_fmadd_ps(
+                                    _mm512_set1_ps(*xb.d.get_unchecked(a).get_unchecked(local)),
+                                    term,
+                                    blk_v[a],
+                                );
+                            }
+                            if linear {
+                                for r in 0..16 {
+                                    c_ptrs[r] = c_ptrs[r].wrapping_add(codes_stride);
+                                    if RES_BITS > 0 {
+                                        h_ptrs[r] = h_ptrs[r].wrapping_add(high_stride);
+                                    }
+                                }
+                            }
+                        }
+                        for a in 0..m {
+                            total_v[a] = _mm512_add_ps(total_v[a], blk_v[a]);
+                        }
+                    }
+                    if live == 16 {
+                        for a in 0..m {
+                            _mm512_storeu_ps(out.as_mut_ptr().add(a * n + r_base), total_v[a]);
+                        }
+                    } else {
+                        for a in 0..m {
+                            let mut lanes = [0.0f32; 16];
+                            _mm512_storeu_ps(lanes.as_mut_ptr(), total_v[a]);
+                            for r in 0..live {
+                                out[a * n + r_base + r] = lanes[r];
+                            }
+                        }
+                    }
+                    r_base += 16;
+                }
+                return;
+            }
+
+            // Fast path B: `strips > 1` (`m > R`, e.g. `M = 32` prefill!):
+            // Decodes 16 weight rows' superblock ONCE with ZERO `vpgatherdd` into
+            // 4 KiB L1D-hot `w_col_blk[8][8]` (+ 4 KiB `r_col_blk`), then streams
+            // ALL `strips` via pure `vpbroadcastd` + `vpdpbusd` (64 MACs/inst)!
+            out.fill(0.0);
+            let mut w_col_blk = [[zero512; 8]; 8];
+            let mut r_col_blk = [[zero512; 8]; 8];
+            let mut r_base = 0usize;
+            while r_base < n {
+                let live = (n - r_base).min(16);
+                let mut rows16 = [geometry.row(first.wrapping_add(r_base * geometry.stride)); 16];
+                for r in 1..live {
+                    rows16[r] = geometry.row(first.wrapping_add((r_base + r) * geometry.stride));
+                }
+                let mut cursors = [TrellisRowCursor::from_row::<PLANES, RES_BITS>(&rows16[0]); 16];
+                for r in 1..live {
+                    cursors[r] = TrellisRowCursor::from_row::<PLANES, RES_BITS>(&rows16[r]);
+                }
+                for b in 0..blocks {
+                    let packets = block_packets(b, k).len();
+                    let mut c_ptrs = [std::ptr::null::<u8>(); 16];
+                    let mut h_ptrs = [std::ptr::null::<u8>(); 16];
+                    let mut ats = [At::group(&rows16[0], b); 16];
+                    let mut carry_arr = [[0u32; 16]; 4];
+                    let mut carry1_arr = [[0u32; 16]; 4];
+                    let mut s_arr = [0.0f32; 16];
+                    let mut sl_arr = [0.0f32; 16];
+                    for r in 0..16 {
+                        let idx = r.min(live - 1);
+                        if linear {
+                            let (cp, hp, c, c1, s, sl) = if r < live {
+                                cursors[r].next_block::<PLANES, RES_BITS>()
+                            } else {
+                                (c_ptrs[0], h_ptrs[0], [0u32; 4], [0u32; 4], 0.0, 0.0)
+                            };
+                            c_ptrs[r] = cp;
+                            h_ptrs[r] = hp;
+                            for k in 0..PLANES {
+                                carry_arr[k][r] = c[k];
+                            }
+                            for k in 0..Self::BANK1_PLANES {
+                                carry1_arr[k][r] = c1[k];
+                            }
+                            s_arr[r] = s;
+                            sl_arr[r] = sl;
+                        } else {
+                            ats[r] = At::group(&rows16[idx], b);
+                            let (c, c1, s, sl) = Self::load_superblock_meta(ats[r]);
+                            for k in 0..PLANES {
+                                carry_arr[k][r] = c[k];
+                            }
+                            for k in 0..Self::BANK1_PLANES {
+                                carry1_arr[k][r] = c1[k];
+                            }
+                            s_arr[r] = s;
+                            sl_arr[r] = sl;
+                        }
+                    }
+                    let vscales = _mm512_loadu_ps(s_arr.as_ptr());
+                    let vscales_lo = _mm512_loadu_ps(sl_arr.as_ptr());
+
+                    for local in 0..packets {
+                        if !linear {
+                            for r in 0..16 {
+                                let (cp, hp) = Self::packet_ptrs(
+                                    ats[r], ats[r].planes[0], codes_stride, ats[r].planes[1], high_stride, false, false, local,
+                                );
+                                c_ptrs[r] = cp;
+                                h_ptrs[r] = hp;
+                            }
+                        }
+                        Self::avx512_decode_16rows_packet(&c_ptrs, &mut carry_arr, &mut w_col_blk[local]);
+                        if RES_BITS > 0 {
+                            Self::avx512_decode_16rows_residual_packet(
+                                &h_ptrs,
+                                &mut carry1_arr,
+                                &mut r_col_blk[local],
+                            );
+                        }
+                        if linear {
+                            for r in 0..16 {
+                                c_ptrs[r] = c_ptrs[r].wrapping_add(codes_stride);
+                                if RES_BITS > 0 {
+                                    h_ptrs[r] = h_ptrs[r].wrapping_add(high_stride);
+                                }
+                            }
+                        }
+                    }
+
+                    for strip_idx in 0..strips {
+                        let width = (m - R * strip_idx).min(R);
+                        let xb = &x[strip_idx * blocks + b];
+                        let row_off = R * strip_idx;
+                        let mut blk_v = [_mm512_setzero_ps(); 8];
+                        for local in 0..packets {
+                            let mut acc_hi = [zero512; 8];
+                            let mut acc_lo = [zero512; 8];
+                            for s in 0..8usize {
+                                let w_col = w_col_blk[local][s];
+                                let r_col = r_col_blk[local][s];
+                                let tile_step = 4 * local + (s >> 1);
+                                let byte_off = 4 * (s & 1);
+                                for a in 0..width {
+                                    let act_dw = xb
+                                        .codes
+                                        .get_unchecked(tile_step)
+                                        .get_unchecked(a)
+                                        .as_ptr()
+                                        .add(byte_off)
+                                        .cast::<i32>()
+                                        .read_unaligned();
+                                    let act_bc = _mm512_set1_epi32(act_dw);
+                                    acc_hi[a] = _mm512_dpbusd_epi32(acc_hi[a], w_col, act_bc);
+                                    if RES_BITS > 0 {
+                                        acc_lo[a] = _mm512_dpbusd_epi32(acc_lo[a], r_col, act_bc);
+                                    }
+                                }
+                            }
+                            for a in 0..width {
+                                let act_s = i32::from(*xb.sums.get_unchecked(a).get_unchecked(2 * local))
+                                    + i32::from(*xb.sums.get_unchecked(a).get_unchecked(2 * local + 1));
+                                let exact_hi = _mm512_sub_epi32(acc_hi[a], _mm512_set1_epi32(offset_i32 * act_s));
+                                let mut term = _mm512_mul_ps(vscales, _mm512_cvtepi32_ps(exact_hi));
+                                if RES_BITS > 0 {
+                                    let exact_lo = _mm512_sub_epi32(acc_lo[a], _mm512_set1_epi32(offset_lo_i32 * act_s));
+                                    term = _mm512_fmadd_ps(vscales_lo, _mm512_cvtepi32_ps(exact_lo), term);
+                                }
+                                blk_v[a] = _mm512_fmadd_ps(
+                                    _mm512_set1_ps(*xb.d.get_unchecked(a).get_unchecked(local)),
+                                    term,
+                                    blk_v[a],
+                                );
+                            }
+                        }
+                        if live == 16 {
+                            for a in 0..width {
+                                let dst = out.as_mut_ptr().add((row_off + a) * n + r_base);
+                                _mm512_storeu_ps(dst, _mm512_add_ps(_mm512_loadu_ps(dst), blk_v[a]));
+                            }
+                        } else {
+                            for a in 0..width {
+                                let mut lanes = [0.0f32; 16];
+                                _mm512_storeu_ps(lanes.as_mut_ptr(), blk_v[a]);
+                                for r in 0..live {
+                                    out[(row_off + a) * n + r_base + r] += lanes[r];
+                                }
+                            }
+                        }
+                    }
+                }
+                r_base += 16;
+            }
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn values(at: At) -> [i8; PACKET] {
+        let (words, carry) = unsafe { Self::load_bank_packet::<PLANES>(at, RowPlaneRole::Codes, false) };
+        unsafe { Self::decode_bank_scalar::<PLANES>(&words, &carry) }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    unsafe fn neon(at: At) -> [std::arch::aarch64::int8x16_t; 2] {
+        let (_, mut carry) = unsafe { Self::load_bank_packet::<PLANES>(at, RowPlaneRole::Codes, false) };
+        unsafe { Self::neon_decode_packet(packet_bytes(at, RowPlaneRole::Codes), &mut carry) }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    unsafe fn x86(at: At) -> std::arch::x86_64::__m256i {
+        use std::arch::x86_64::*;
+        let (_, mut carry) = unsafe { Self::load_bank_packet::<PLANES>(at, RowPlaneRole::Codes, false) };
+        unsafe {
+            let acc = Self::avx2_decode_packet_u8(packet_bytes(at, RowPlaneRole::Codes), &mut carry);
+            _mm256_sub_epi8(acc, _mm256_set1_epi8(Self::OFFSET as i8))
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Grid<
     const GRID: usize,
@@ -2434,7 +5709,7 @@ impl<
 
     #[cfg(target_arch = "x86_64")]
     const RECORDS_GRID_OFFSET: Option<i32> = match Self::POINTS {
-        tables::GridPoints::Lanes8(_) if Self::SIGN_BITS > 0 && D::BITS == 0 => Some(0),
+        tables::GridPoints::Lanes8(_) | tables::GridPoints::Lanes4(_) if Self::SIGN_BITS > 0 && D::BITS == 0 => Some(0),
         tables::GridPoints::Lanes8(_)
             if Self::SIGN_BITS == 0
                 && D::BITS == 1
@@ -2444,6 +5719,9 @@ impl<
         }
         _ => None,
     };
+
+    #[cfg(target_arch = "x86_64")]
+    const GRID_ENTRY_LAYOUT: Option<(usize, u32)> = Some((BYTES, HIGH));
 
     #[cfg(target_arch = "x86_64")]
     #[inline(always)]
@@ -2470,16 +5748,28 @@ impl<
             }
             tbl
         };
-        let tables::GridPoints::Lanes8(table) = Self::POINTS else {
-            unreachable!("RECORDS_GRID_OFFSET is only set for Lanes8 grids");
-        };
-        let base = table.as_ptr();
         let mask = ((1u32 << INDEX_BITS) - 1) as i32;
+        let sign_shift = match Self::POINTS {
+            tables::GridPoints::Lanes8(_) => INDEX_BITS,
+            tables::GridPoints::Lanes4(_) => 2 * INDEX_BITS,
+        };
         unsafe {
-            let idx = _mm256_and_si256(entries_vec, _mm256_set1_epi32(mask));
-            let v512 = _mm512_i32gather_epi64::<8>(idx, base.cast());
+            let v512 = match Self::POINTS {
+                tables::GridPoints::Lanes8(table) => {
+                    let idx = _mm256_and_si256(entries_vec, _mm256_set1_epi32(mask));
+                    _mm512_i32gather_epi64::<8>(idx, table.as_ptr().cast())
+                }
+                tables::GridPoints::Lanes4(table) => {
+                    let mask_v = _mm256_set1_epi32(mask);
+                    let lo_idx = _mm256_and_si256(entries_vec, mask_v);
+                    let hi_idx = _mm256_and_si256(_mm256_srl_epi32(entries_vec, _mm_cvtsi32_si128(INDEX_BITS as i32)), mask_v);
+                    let perm_idx = _mm512_setr_epi32(0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23);
+                    let idx16 = _mm512_permutex2var_epi32(_mm512_castsi256_si512(lo_idx), perm_idx, _mm512_castsi256_si512(hi_idx));
+                    _mm512_i32gather_epi32::<4>(idx16, table.as_ptr().cast())
+                }
+            };
             let dots512 = if Self::SIGN_BITS > 0 {
-                let shifted = _mm256_srl_epi32(entries_vec, _mm_cvtsi32_si128(INDEX_BITS as i32));
+                let shifted = _mm256_srl_epi32(entries_vec, _mm_cvtsi32_si128(sign_shift as i32));
                 let s_masked = _mm256_and_si256(shifted, _mm256_set1_epi32(Self::SIGN_MASK as i32));
                 // Pack the low byte of each of the 8 u32 lanes into a u64.
                 let shuf = _mm256_setr_epi8(
@@ -2536,30 +5826,47 @@ impl<
                 return Self::x86_records_kblock_avx512::<V>(entries_vec, act512, neg_act512);
             }
         }
-        let tables::GridPoints::Lanes8(table) = Self::POINTS else {
-            unreachable!("RECORDS_GRID_OFFSET is only set for Lanes8 grids");
-        };
-        let base = table.as_ptr();
         let mask = (1u32 << INDEX_BITS) - 1;
-        let mut pts = [0u64; 8];
-        for e in 0..8 {
-            // SAFETY: `(entries[e] & mask) < (1 << INDEX_BITS) <= table.len()`.
-            pts[e] = unsafe { *base.add((entries[e] & mask) as usize) };
-        }
+        let sign_shift = match Self::POINTS {
+            tables::GridPoints::Lanes8(_) => INDEX_BITS,
+            tables::GridPoints::Lanes4(_) => 2 * INDEX_BITS,
+        };
         unsafe {
+            let v_vecs = match Self::POINTS {
+                tables::GridPoints::Lanes8(table) => {
+                    let base = table.as_ptr();
+                    let mut pts = [0u64; 8];
+                    for e in 0..8 {
+                        // SAFETY: `(entries[e] & mask) < (1 << INDEX_BITS) <= table.len()`.
+                        pts[e] = *base.add((entries[e] & mask) as usize);
+                    }
+                    [
+                        _mm256_loadu_si256(pts.as_ptr().cast()),
+                        _mm256_loadu_si256(pts.as_ptr().add(4).cast()),
+                    ]
+                }
+                tables::GridPoints::Lanes4(table) => {
+                    let base = table.as_ptr();
+                    let mut pts = [0u32; 16];
+                    for e in 0..8 {
+                        // SAFETY: both masked indices are `< (1 << INDEX_BITS) <= table.len()`.
+                        pts[2 * e] = *base.add((entries[e] & mask) as usize);
+                        pts[2 * e + 1] = *base.add(((entries[e] >> INDEX_BITS) & mask) as usize);
+                    }
+                    [
+                        _mm256_loadu_si256(pts.as_ptr().cast()),
+                        _mm256_loadu_si256(pts.as_ptr().add(8).cast()),
+                    ]
+                }
+            };
             let mut dots = [_mm256_setzero_si256(); 2];
             for p in 0..2 {
-                let v256 = _mm256_set_epi64x(
-                    pts[4 * p + 3] as i64,
-                    pts[4 * p + 2] as i64,
-                    pts[4 * p + 1] as i64,
-                    pts[4 * p] as i64,
-                );
+                let v256 = v_vecs[p];
                 let act256 = packed_x86::load(act_ptr.add(32 * p));
                 dots[p] = if Self::SIGN_BITS > 0 {
                     let mut signs = 0u32;
                     for e in 0..4 {
-                        signs |= ((entries[4 * p + e] >> INDEX_BITS) & Self::SIGN_MASK) << (8 * e);
+                        signs |= ((entries[4 * p + e] >> sign_shift) & Self::SIGN_MASK) << (8 * e);
                     }
                     let neg = packed_x86::lane_masks(Self::SIGNED.lanes4(signs));
                     let signed_act = _mm256_sign_epi8(act256, _mm256_or_si256(neg, _mm256_set1_epi8(1)));
@@ -2769,16 +6076,7 @@ impl Scale for scales::Ue4m3 {
     const LEAST: i32 = -9;
     #[inline(always)]
     unsafe fn read(at: *const u8) -> f32 {
-        let raw = unsafe { *at } & 0x7f;
-        let (exponent, mantissa) = (u32::from(raw >> 3), u32::from(raw & 7));
-        if raw == 0x7f {
-            f32::NAN
-        } else if exponent == 0 {
-            // mantissa * 2^-9.
-            mantissa as f32 * f32::from_bits(0x3b00_0000)
-        } else {
-            f32::from_bits(((exponent + 120) << 23) | (mantissa << 20))
-        }
+        unsafe { *UE4M3_F32.get_unchecked(usize::from(*at)) }
     }
 }
 
@@ -2933,6 +6231,206 @@ unsafe fn permuted_activations(x: *const i8) -> [std::arch::x86_64::__m256i; 2] 
         }
     }
     out
+}
+
+/// Computes the exact integer step sums `steps[r][block]` (four 16-column
+/// steps per 64-column k-block, in column order) and the per-weight offset for
+/// the 16 rows of one `mma16` nibble-lane tile (`Codes::NIBBLE_LANES`) over
+/// `packets` packets of block `b`, using pre-permuted `activations`.
+///
+/// Shared single-owner kernel for both `Hier::dot_tile16` (`q4k`, `q5k`,
+/// `q3k`, `q2k`, `iq4xs`) and `Direct::dot_q8_tiles` (`iq4g32s`, `q4g32`,
+/// `q4g64`, `q2g64`).
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn dot_nibble_lanes_tile16<C: Codes, V: Vectors>(
+    row: &Row,
+    stride: usize,
+    b: usize,
+    packets: usize,
+    activations: &[[std::arch::x86_64::__m256i; 2]],
+) -> ([[std::arch::x86_64::__m128i; 4]; 16], i32) {
+    use std::arch::x86_64::*;
+    let lanes_kind = C::NIBBLE_LANES.expect("nibble lanes");
+    let high = match lanes_kind {
+        NibbleLanes::Affine { high, .. } => high,
+        NibbleLanes::Table(_) => 0,
+    };
+    let blocks = packets / 2;
+    let mma16 = row.mma16.as_ref().expect("an mma16 tile");
+    let first = (mma16.first_packet + b * (Q8_BLOCK / PACKET)) / 2;
+    let [low_plane, high_plane] = &mma16.planes;
+    // Each k-block's lanes `4g .. 4g + 4` of each code plane: together
+    // (`Row::lanes_whole`), wherever the k-block's lanes lie.
+    let mut low = [[std::ptr::null(); 8]; 4];
+    let mut highs = [[std::ptr::null(); 8]; 4];
+    for block in 0..blocks {
+        let lanes = 32 * (first + block);
+        for (plane, quads) in [(low_plane, &mut low[block]), (high_plane, &mut highs[block])]
+            .into_iter()
+            .take(1 + (high > 0) as usize)
+        {
+            *quads = plane.quads(lanes);
+            // Lines read ahead, so a cold matrix streams instead of
+            // stalling a call at a time: this tile's next storage
+            // group's same lanes, which this call reads next, and the
+            // next tile's, which the next tile reads (a prefetch past
+            // the matrix is a hint, never a fault).
+            let next = plane.quads(lanes + 128);
+            for g in 0..8 {
+                for at in [next[g], quads[g].wrapping_add(16 * stride)] {
+                    unsafe { _mm_prefetch::<_MM_HINT_T0>(at.cast()) };
+                }
+            }
+        }
+    }
+    let mut steps = [[unsafe { _mm_setzero_si128() }; 4]; 16];
+    let offset = match lanes_kind {
+        NibbleLanes::Affine { low: low_bits, high, offset } => {
+            for block in 0..blocks {
+                let activations = activations[block];
+                for pairs in 0..4 {
+                    unsafe {
+                        let nibble = _mm256_set1_epi8(0x0f);
+                        let mut products = [[_mm256_setzero_si256(); 2]; 2];
+                        for half in 0..2 {
+                            for (pair, products) in products.iter_mut().enumerate() {
+                                let g = 2 * pairs + pair;
+                                // Lanes `4g + 2 half` and the next.
+                                let (mut first, mut second) = if low_bits == 4 {
+                                    let bytes = _mm256_loadu_si256(low[block][g].add(2 * half * low_plane.unit).cast());
+                                    (_mm256_and_si256(bytes, nibble), _mm256_and_si256(_mm256_srli_epi16::<4>(bytes), nibble))
+                                } else {
+                                    let packed = _mm_loadu_si128(low[block][g].add(2 * half * low_plane.unit).cast());
+                                    let lo_nib = _mm_and_si128(packed, _mm_set1_epi8(0x0f));
+                                    let hi_nib = _mm_and_si128(_mm_srli_epi16::<4>(packed), _mm_set1_epi8(0x0f));
+                                    let unpacked = _mm256_set_m128i(_mm_unpackhi_epi8(lo_nib, hi_nib), _mm_unpacklo_epi8(lo_nib, hi_nib));
+                                    let two = _mm256_set1_epi8(0x03);
+                                    (_mm256_and_si256(unpacked, two), _mm256_and_si256(_mm256_srli_epi16::<2>(unpacked), two))
+                                };
+                                if high > 0 {
+                                    let [first_high, second_high] = high_bits(highs[block][g].add(2 * half * high_plane.unit), low_bits, high);
+                                    first = _mm256_or_si256(first, first_high);
+                                    second = _mm256_or_si256(second, second_high);
+                                }
+                                // Codes below 64 times activations of at most
+                                // 127: two products a pair and two pairs fit 16
+                                // bits.
+                                products[0] = _mm256_add_epi16(products[0], _mm256_maddubs_epi16(first, activations[half]));
+                                products[1] = _mm256_add_epi16(products[1], _mm256_maddubs_epi16(second, activations[half]));
+                            }
+                        }
+                        let ones = _mm256_set1_epi16(1);
+                        for (pair, products) in products.iter().enumerate() {
+                            for upper in 0..2 {
+                                // Lanes `[s0..s4 | s0..s4]` of lanes t and
+                                // t + 1: their halves added, the k-block's four
+                                // steps.
+                                let lanes = _mm256_madd_epi16(products[upper], ones);
+                                steps[2 * pairs + pair + 8 * upper][block] =
+                                    _mm_add_epi32(_mm256_castsi256_si128(lanes), _mm256_extracti128_si256::<1>(lanes));
+                            }
+                        }
+                    }
+                }
+            }
+            offset
+        }
+        NibbleLanes::Table(table) => {
+            if V::QUANTIZED_DOTS == 2 {
+                // VNNI (`vpdpbusd`): shift codebook entries into unsigned bytes
+                // `table[r] - C::LEAST` (`<= 255`) so every 32 weights need only
+                // one `pshufb` + one `vpdpbusd` with exact i32 accumulation.
+                let least = C::LEAST;
+                let mut shifted = [0i8; 16];
+                for i in 0..16 {
+                    shifted[i] = (i32::from(table[i]) - least) as u8 as i8;
+                }
+                let lut = unsafe { _mm256_broadcastsi128_si256(_mm_loadu_si128(shifted.as_ptr().cast())) };
+                let nibble = unsafe { _mm256_set1_epi8(0x0f) };
+                for block in 0..blocks {
+                    let activations = activations[block];
+                    for pairs in 0..4 {
+                        unsafe {
+                            let mut acc = [[_mm256_setzero_si256(); 2]; 2];
+                            for half in 0..2 {
+                                let act = activations[half];
+                                for (pair, acc) in acc.iter_mut().enumerate() {
+                                    let g = 2 * pairs + pair;
+                                    let bytes = _mm256_loadu_si256(low[block][g].add(2 * half * low_plane.unit).cast());
+                                    let first = _mm256_shuffle_epi8(lut, _mm256_and_si256(bytes, nibble));
+                                    let second = _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16::<4>(bytes), nibble));
+                                    acc[0] = packed_x86::dpbusd::<V>(acc[0], first, act);
+                                    acc[1] = packed_x86::dpbusd::<V>(acc[1], second, act);
+                                }
+                            }
+                            for (pair, acc) in acc.iter().enumerate() {
+                                for upper in 0..2 {
+                                    steps[2 * pairs + pair + 8 * upper][block] = _mm_add_epi32(
+                                        _mm256_castsi256_si128(acc[upper]),
+                                        _mm256_extracti128_si256::<1>(acc[upper]),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                least
+            } else {
+                // AVX2 (`pmaddubsw`): split codebook into unsigned magnitudes
+                // `|table[r]| <= 127` and signs `±1` so each pair sum fits i16
+                // without saturation (`2 * 127 * 127 = 32258 <= 32767`), then
+                // widen immediately to i32. No offset correction needed (`0`).
+                let mut mag = [0i8; 16];
+                let mut sgn = [0i8; 16];
+                for i in 0..16 {
+                    mag[i] = table[i].unsigned_abs() as i8;
+                    sgn[i] = if table[i] < 0 { -1 } else { 1 };
+                }
+                let mag_lut = unsafe { _mm256_broadcastsi128_si256(_mm_loadu_si128(mag.as_ptr().cast())) };
+                let sgn_lut = unsafe { _mm256_broadcastsi128_si256(_mm_loadu_si128(sgn.as_ptr().cast())) };
+                let nibble = unsafe { _mm256_set1_epi8(0x0f) };
+                let ones = unsafe { _mm256_set1_epi16(1) };
+                for block in 0..blocks {
+                    let activations = activations[block];
+                    for pairs in 0..4 {
+                        unsafe {
+                            let mut acc = [[_mm256_setzero_si256(); 2]; 2];
+                            for half in 0..2 {
+                                let act = activations[half];
+                                for (pair, acc) in acc.iter_mut().enumerate() {
+                                    let g = 2 * pairs + pair;
+                                    let bytes = _mm256_loadu_si256(low[block][g].add(2 * half * low_plane.unit).cast());
+                                    let r0 = _mm256_and_si256(bytes, nibble);
+                                    let r1 = _mm256_and_si256(_mm256_srli_epi16::<4>(bytes), nibble);
+                                    let p0 = _mm256_maddubs_epi16(
+                                        _mm256_shuffle_epi8(mag_lut, r0),
+                                        _mm256_sign_epi8(act, _mm256_shuffle_epi8(sgn_lut, r0)),
+                                    );
+                                    let p1 = _mm256_maddubs_epi16(
+                                        _mm256_shuffle_epi8(mag_lut, r1),
+                                        _mm256_sign_epi8(act, _mm256_shuffle_epi8(sgn_lut, r1)),
+                                    );
+                                    acc[0] = _mm256_add_epi32(acc[0], _mm256_madd_epi16(p0, ones));
+                                    acc[1] = _mm256_add_epi32(acc[1], _mm256_madd_epi16(p1, ones));
+                                }
+                            }
+                            for (pair, acc) in acc.iter().enumerate() {
+                                for upper in 0..2 {
+                                    steps[2 * pairs + pair + 8 * upper][block] = _mm_add_epi32(
+                                        _mm256_castsi256_si128(acc[upper]),
+                                        _mm256_extracti128_si256::<1>(acc[upper]),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                0
+            }
+        }
+    };
+    (steps, offset)
 }
 
 /// The high bits of an `mma16` lane pair's codes at `bytes` (`high` bits a
@@ -3419,15 +6917,30 @@ impl<S: Scale, const GROUP: usize, const BIAS: bool, const CODE_EXPONENT: i32> C
     unsafe fn reference<C: Codes, const STORAGE: usize>(row: &Row, b: usize, packets: usize, x: &Q8Block) -> f32 {
         // Per unit in group order: `fma(d[local], scale * Σ v a + bias * Σ a, sum)`.
         let (block, mut sum) = (Block::of::<STORAGE>(row, b), 0.0f32);
+        let rel_scale = if C::TRELLIS_RESIDUAL_BITS > 0 {
+            let s_ptr = block.at::<STORAGE>(0).field(RowPlaneRole::Supers, 1, 8).0;
+            unsafe { scales::Ue4m3::read(s_ptr) * C::TRELLIS_REL_SCALE_FACTOR }
+        } else {
+            0.0f32
+        };
         for local in packets_of(packets) {
             let at = block.at::<STORAGE>(local);
             let (coefficients, values) = unsafe { (Self::decode::<STORAGE>(at), C::values(at)) };
+            let res_values = if C::TRELLIS_RESIDUAL_BITS > 0 {
+                unsafe { C::trellis_residual_values(at) }
+            } else {
+                [0i8; PACKET]
+            };
             let d = x.d[local];
             for (h, (scale, bias)) in coefficients.into_iter().enumerate().take(PACKET / Self::UNIT) {
                 let unit = h * Self::UNIT..(h + 1) * Self::UNIT;
                 let codes = |i: usize| i32::from(x.codes[PACKET * local + i]);
                 let exact: i32 = unit.clone().map(|i| i32::from(values[i]) * codes(i)).sum();
-                let term = scale * exact as f32;
+                let mut term = scale * exact as f32;
+                if C::TRELLIS_RESIDUAL_BITS > 0 {
+                    let exact_lo: i32 = unit.clone().map(|i| i32::from(res_values[i]) * codes(i)).sum();
+                    term = (scale * rel_scale).mul_add(exact_lo as f32, term);
+                }
                 let term = if BIAS {
                     bias.mul_add(unit.map(codes).sum::<i32>() as f32, term)
                 } else {
@@ -3452,6 +6965,103 @@ impl<S: Scale, const GROUP: usize, const BIAS: bool, const CODE_EXPONENT: i32> C
     }
 
     #[inline(always)]
+    unsafe fn dot_q8_tiles<C: Codes, V: Vectors>(first: *const u8, geometry: &RowGeometry, x: &[Q8Block], k: usize, out: &mut [f32]) -> bool {
+        if C::IS_TRELLIS && V::QUANTIZED_DOTS >= 1 && GROUP == 256 && !BIAS {
+            if unsafe { C::trellis_dot_q8_tiles::<V>(first, geometry, x, k, out) } {
+                return true;
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        if V::QUANTIZED_DOTS >= 1
+            && !BIAS
+            && (GROUP == 32 || GROUP == 64)
+            && k % 64 == 0
+            && out.len() % 16 == 0
+            && C::NIBBLE_LANES.is_some()
+            && matches!(geometry.placement, Placement::Mma16 { .. })
+            && geometry.matrix_rows % 16 == 0
+        {
+            let row = geometry.row(first);
+            let packets_per_sb = 8 / geometry.group_packets;
+            if row.lanes_whole()
+                && row.mma16.as_ref().is_some_and(|mma16| {
+                    mma16.row == 0
+                        && mma16.tile_factors.is_some()
+                        && mma16.first_group % packets_per_sb == 0
+                })
+            {
+                use std::arch::x86_64::*;
+                const CHUNK: usize = 8;
+                out.fill(0.0);
+                for (chunk, blocks) in x.chunks(CHUNK).enumerate() {
+                    let mut activations = [[unsafe { _mm256_setzero_si256() }; 2]; 4 * CHUNK];
+                    for (index, block) in blocks.iter().enumerate() {
+                        for kblock in 0..4 {
+                            activations[4 * index + kblock] =
+                                unsafe { permuted_activations(block.codes.as_ptr().add(64 * kblock)) };
+                        }
+                    }
+                    for (tile, out) in out.chunks_exact_mut(16).enumerate() {
+                        let first_row = row.shifted(16 * tile * geometry.stride);
+                        let mma16 = first_row.mma16.as_ref().expect("an mma16 tile");
+                        let (base, group_bytes, row_groups) = mma16.tile_factors.expect("direct tile factors");
+                        for (index, block) in blocks.iter().enumerate() {
+                            let b = CHUNK * chunk + index;
+                            let packets = block_packets(b, k).len();
+                            let kblocks = packets / 2;
+                            let (steps, offset) = unsafe {
+                                dot_nibble_lanes_tile16::<C, V>(&first_row, geometry.stride, b, packets, &activations[4 * index..])
+                            };
+                            let sb = mma16.first_group / packets_per_sb + b;
+                            let sb_packets = packets_per_sb.min(row_groups - sb * packets_per_sb);
+                            let sb_base = base.wrapping_add(sb * packets_per_sb * group_bytes * 16);
+                            let scale_fold = if CODE_EXPONENT == 0 { 1.0f32 } else { const { fold::<S>(CODE_EXPONENT) } };
+                            for r in 0..16 {
+                                let place = registry::PackedRowLayout::record_factor(r as u64) as usize;
+                                let row_scales = sb_base.wrapping_add(place * sb_packets * group_bytes);
+                                let mut sum = 0.0f32;
+                                for kb in 0..kblocks {
+                                    let mut st = [0i32; 4];
+                                    unsafe { _mm_storeu_si128(st.as_mut_ptr().cast(), steps[r][kb]) };
+                                    let p0 = 2 * kb;
+                                    let p1 = 2 * kb + 1;
+                                    let mut raw0 = st[0] + st[1];
+                                    let mut raw1 = st[2] + st[3];
+                                    if offset != 0 {
+                                        let sum0 = i32::from(block.sums[2 * p0]) + i32::from(block.sums[2 * p0 + 1]);
+                                        let sum1 = i32::from(block.sums[2 * p1]) + i32::from(block.sums[2 * p1 + 1]);
+                                        raw0 += offset * sum0;
+                                        raw1 += offset * sum1;
+                                    }
+                                    let (s0, s1) = if GROUP == 32 {
+                                        let s0 = unsafe { S::read(row_scales.wrapping_add(p0 * group_bytes)) };
+                                        let s1 = unsafe { S::read(row_scales.wrapping_add(p1 * group_bytes)) };
+                                        (s0, s1)
+                                    } else {
+                                        let s = unsafe { S::read(row_scales.wrapping_add(kb * group_bytes)) };
+                                        (s, s)
+                                    };
+                                    let (s0, s1) = if CODE_EXPONENT == 0 {
+                                        (s0, s1)
+                                    } else {
+                                        (s0 * scale_fold, s1 * scale_fold)
+                                    };
+                                    sum = block.d[p0].mul_add(s0 * raw0 as f32, sum);
+                                    sum = block.d[p1].mul_add(s1 * raw1 as f32, sum);
+                                }
+                                out[r] += sum;
+                            }
+                        }
+                    }
+                }
+                return true;
+            }
+        }
+        let _ = (first, geometry, x, k, out);
+        false
+    }
+
+    #[inline(always)]
     unsafe fn dot_q8<C: Codes, const STORAGE: usize, const R: usize, const M: usize, V: Vectors>(
         rows: &[Row; R],
         b: usize,
@@ -3460,17 +7070,36 @@ impl<S: Scale, const GROUP: usize, const BIAS: bool, const CODE_EXPONENT: i32> C
     ) -> [[f32; M]; R] {
         let halves = const { groups_per_packet(GROUP) };
         #[cfg(target_arch = "x86_64")]
-        if M == 4 && V::QUANTIZED_DOTS >= 1 {
+        if C::IS_TRELLIS && V::QUANTIZED_DOTS >= 1 && GROUP == 256 && !BIAS {
+            return unsafe { C::x86_trellis_dot_q8_rows::<STORAGE, R, M, V>(rows, b, packets, x) };
+        }
+        #[cfg(target_arch = "aarch64")]
+        if C::IS_TRELLIS && V::QUANTIZED_DOTS >= 1 && GROUP == 256 && !BIAS {
+            return unsafe { C::aarch64_trellis_dot_q8_rows::<STORAGE, R, M, V>(rows, b, packets, x) };
+        }
+        #[cfg(target_arch = "x86_64")]
+        if M == 4 && V::QUANTIZED_DOTS >= 1 && C::TRELLIS_RESIDUAL_BITS == 0 {
             return unsafe { Self::dot_q8_four::<C, STORAGE, R, M, V>(rows, b, packets, x) };
         }
         #[cfg(target_arch = "aarch64")]
-        if M == 4 && V::QUANTIZED_DOTS >= 1 {
+        if M == 4 && V::QUANTIZED_DOTS >= 1 && C::TRELLIS_RESIDUAL_BITS == 0 {
             return unsafe { Self::dot_q8_four_neon::<C, STORAGE, R, M, V>(rows, b, packets, x) };
         }
         let mut out = [[0.0f32; M]; R];
         for (out, row) in out.iter_mut().zip(rows) {
             let block = Block::of::<STORAGE>(row, b);
             let exact = unsafe { packet_dots::<C, STORAGE, M, GROUP, V>(&block, packets, x) };
+            let exact_lo = if C::TRELLIS_RESIDUAL_BITS > 0 {
+                unsafe { C::trellis_residual_block_dots::<STORAGE, M, V>(&block, packets, x) }
+            } else {
+                [[0.0f32; 8]; M]
+            };
+            let rel_scale = if C::TRELLIS_RESIDUAL_BITS > 0 {
+                let s_ptr = block.at::<STORAGE>(0).field(RowPlaneRole::Supers, 1, 8).0;
+                unsafe { scales::Ue4m3::read(s_ptr) * C::TRELLIS_REL_SCALE_FACTOR }
+            } else {
+                0.0f32
+            };
             let mut sums = [0.0f32; M];
             for local in packets_of(packets) {
                 let coefficients = unsafe { Self::decode::<STORAGE>(block.at::<STORAGE>(local)) };
@@ -3478,7 +7107,10 @@ impl<S: Scale, const GROUP: usize, const BIAS: bool, const CODE_EXPONENT: i32> C
                     let d = x[m].d[local];
                     for h in 0..halves {
                         let (scale, bias) = coefficients[h];
-                        let term = scale * exact[m][h][local];
+                        let mut term = scale * exact[m][h][local];
+                        if C::TRELLIS_RESIDUAL_BITS > 0 {
+                            term = (scale * rel_scale).mul_add(exact_lo[m][local], term);
+                        }
                         let term = if BIAS {
                             let codes = activation_sum(x[m], local, h, halves == 1);
                             bias.mul_add(codes as f32, term)
@@ -4250,7 +7882,7 @@ impl<F: Scale, const EXPONENT: i32, const CODE_EXPONENT: i32, L: Locals, const G
     /// [`Hier::dot_rows`]'s result bit for bit.
     #[cfg(target_arch = "x86_64")]
     #[inline(always)]
-    unsafe fn dot_tile16<C: Codes>(
+    unsafe fn dot_tile16<C: Codes, V: Vectors>(
         row: &Row,
         stride: usize,
         b: usize,
@@ -4259,84 +7891,7 @@ impl<F: Scale, const EXPONENT: i32, const CODE_EXPONENT: i32, L: Locals, const G
         activations: &[[std::arch::x86_64::__m256i; 2]],
         groups: &[std::arch::x86_64::__m256i; 2],
     ) -> [f32; 16] {
-        use std::arch::x86_64::*;
-        let (low_bits, high, offset) = C::NIBBLE_LANES.expect("nibble lanes");
-        let blocks = packets / 2;
-        let mma16 = row.mma16.as_ref().expect("an mma16 tile");
-        let first = (mma16.first_packet + b * mma16.group_packets) / 2;
-        let [low_plane, high_plane] = &mma16.planes;
-        // Each k-block's lanes `4g ..4g + 4` of each code plane: together
-        // (`Row::lanes_whole`), wherever the k-block's lanes lie.
-        let mut low = [[std::ptr::null(); 8]; 4];
-        let mut highs = [[std::ptr::null(); 8]; 4];
-        for block in 0..blocks {
-            let lanes = 32 * (first + block);
-            for (plane, quads) in [(low_plane, &mut low[block]), (high_plane, &mut highs[block])].into_iter().take(1 + (high > 0) as usize) {
-                *quads = plane.quads(lanes);
-                // Lines read ahead, so a cold matrix streams instead of
-                // stalling a call at a time: this tile's next storage
-                // group's same lanes, which this call reads next, and the
-                // next tile's, which the next tile reads (a prefetch past
-                // the matrix is a hint, never a fault).
-                let next = plane.quads(lanes + 128);
-                for g in 0..8 {
-                    for at in [next[g], quads[g].wrapping_add(16 * stride)] {
-                        unsafe { _mm_prefetch::<_MM_HINT_T0>(at.cast()) };
-                    }
-                }
-            }
-        }
-        // Each row's step sums, k-block `block`'s four in lanes `4 block`
-        // on: `[steps 0..8, steps 8..16]`. Two row pairs an iteration, so
-        // their loads and multiplies overlap.
-        let mut steps = [[unsafe { _mm_setzero_si128() }; 4]; 16];
-        for block in 0..blocks {
-            let activations = activations[block];
-            for pairs in 0..4 {
-                unsafe {
-                    let nibble = _mm256_set1_epi8(0x0f);
-                    let mut products = [[_mm256_setzero_si256(); 2]; 2];
-                    for half in 0..2 {
-                        for (pair, products) in products.iter_mut().enumerate() {
-                            let g = 2 * pairs + pair;
-                            // Lanes `4g + 2 half` and the next.
-                            let (mut first, mut second) = if low_bits == 4 {
-                                let bytes = _mm256_loadu_si256(low[block][g].add(2 * half * low_plane.unit).cast());
-                                (_mm256_and_si256(bytes, nibble), _mm256_and_si256(_mm256_srli_epi16::<4>(bytes), nibble))
-                            } else {
-                                let packed = _mm_loadu_si128(low[block][g].add(2 * half * low_plane.unit).cast());
-                                let lo_nib = _mm_and_si128(packed, _mm_set1_epi8(0x0f));
-                                let hi_nib = _mm_and_si128(_mm_srli_epi16::<4>(packed), _mm_set1_epi8(0x0f));
-                                let unpacked = _mm256_set_m128i(_mm_unpackhi_epi8(lo_nib, hi_nib), _mm_unpacklo_epi8(lo_nib, hi_nib));
-                                let two = _mm256_set1_epi8(0x03);
-                                (_mm256_and_si256(unpacked, two), _mm256_and_si256(_mm256_srli_epi16::<2>(unpacked), two))
-                            };
-                            if high > 0 {
-                                let [first_high, second_high] = high_bits(highs[block][g].add(2 * half * high_plane.unit), low_bits, high);
-                                first = _mm256_or_si256(first, first_high);
-                                second = _mm256_or_si256(second, second_high);
-                            }
-                            // Codes below 64 times activations of at most
-                            // 127: two products a pair and two pairs fit 16
-                            // bits.
-                            products[0] = _mm256_add_epi16(products[0], _mm256_maddubs_epi16(first, activations[half]));
-                            products[1] = _mm256_add_epi16(products[1], _mm256_maddubs_epi16(second, activations[half]));
-                        }
-                    }
-                    let ones = _mm256_set1_epi16(1);
-                    for (pair, products) in products.iter().enumerate() {
-                        for upper in 0..2 {
-                            // Lanes `[s0..s4 | s0..s4]` of lanes t and
-                            // t + 1: their halves added, the k-block's four
-                            // steps.
-                            let lanes = _mm256_madd_epi16(products[upper], ones);
-                            steps[2 * pairs + pair + 8 * upper][block] =
-                                _mm_add_epi32(_mm256_castsi256_si128(lanes), _mm256_extracti128_si256::<1>(lanes));
-                        }
-                    }
-                }
-            }
-        }
+        let (steps, offset) = unsafe { dot_nibble_lanes_tile16::<C, V>(row, stride, b, packets, activations) };
         unsafe { Self::combine_tile16(row, stride, b, packets, x, &steps, groups, offset) }
     }
 
@@ -4469,7 +8024,7 @@ impl<F: Scale, const EXPONENT: i32, const CODE_EXPONENT: i32, L: Locals, const G
     /// as [`dot_q8_rows`].
     #[cfg(target_arch = "x86_64")]
     #[inline(always)]
-    unsafe fn tiles16<C: Codes>(row: &Row, stride: usize, x: &[Q8Block], k: usize, out: &mut [f32]) {
+    unsafe fn tiles16<C: Codes, V: Vectors>(row: &Row, stride: usize, x: &[Q8Block], k: usize, out: &mut [f32]) {
         use std::arch::x86_64::*;
         // Blocks a chunk at a time, on the stack: each chunk's activations
         // permuted and group sums formed once for every tile.
@@ -4489,7 +8044,7 @@ impl<F: Scale, const EXPONENT: i32, const CODE_EXPONENT: i32, L: Locals, const G
                 for (index, block) in blocks.iter().enumerate() {
                     let b = CHUNK * chunk + index;
                     let packets = block_packets(b, k).len();
-                    let values = unsafe { Self::dot_tile16::<C>(&first, stride, b, packets, block, &activations[4 * index..], &groups[index]) };
+                    let values = unsafe { Self::dot_tile16::<C, V>(&first, stride, b, packets, block, &activations[4 * index..], &groups[index]) };
                     for (sum, value) in out.iter_mut().zip(values) {
                         *sum += value;
                     }
@@ -4499,16 +8054,18 @@ impl<F: Scale, const EXPONENT: i32, const CODE_EXPONENT: i32, L: Locals, const G
     }
 
     /// [`Coefficients::dot_q8_tiles`] on x86 of rows each whole in its own
-    /// bytes (`Placement::Rows`: `rows16`), from `first`, whose values less
-    /// `least` are unsigned bytes (`packed_x86::shift`): every 16 rows of
+    /// bytes (`Placement::Rows`: `rows16`), from `first`: every 16 rows of
     /// `out` a tile, each row's exact step sums of every k-block formed from
-    /// its shifted values in column order (`Codes::x86_pair`) against the
-    /// activations where they lie, then [`Hier::combine_tile16`]; each
-    /// tile's blocks summed in block order as [`dot_q8_rows`].
+    /// its values in column order (`Codes::x86_pair`) against the activations
+    /// where they lie (shifted unsigned bytes when `shift` is `Some(least)`,
+    /// else exact magnitude × signed activation for `|v| <= 127` such as
+    /// `iq4xs@rows16` on AVX2), then [`Hier::combine_tile16`]; each tile's
+    /// blocks summed in block order as [`dot_q8_rows`].
     #[cfg(target_arch = "x86_64")]
     #[inline(always)]
-    unsafe fn tiles_rows<C: Codes>(first: *const u8, geometry: &RowGeometry, x: &[Q8Block], k: usize, out: &mut [f32], least: i32) {
+    unsafe fn tiles_rows<C: Codes, V: Vectors>(first: *const u8, geometry: &RowGeometry, x: &[Q8Block], k: usize, out: &mut [f32], shift: Option<i32>) {
         use std::arch::x86_64::*;
+        let offset = shift.unwrap_or(0);
         out.fill(0.0);
         for (tile, out) in out.chunks_exact_mut(16).enumerate() {
             let rows = geometry.rows::<16>(first.wrapping_add(16 * tile * geometry.stride));
@@ -4526,15 +8083,20 @@ impl<F: Scale, const EXPONENT: i32, const CODE_EXPONENT: i32, L: Locals, const G
                     let group = At::group(row, b);
                     for (kblock, steps) in steps.iter_mut().enumerate().take(kblocks) {
                         unsafe {
-                            let ones = _mm256_set1_epi16(1);
+                            let zero = _mm256_setzero_si256();
                             // Per 32-bit lane, four columns' products: lanes
                             // 0..4 a packet's step 0, lanes 4..8 its step 1.
                             let [first, second] = C::x86_pair(group.packet(2 * kblock));
-                            let [first, second] = [packed_x86::operands(first, least), packed_x86::operands(second, least)];
-                            let [first, second] = [
-                                _mm256_madd_epi16(_mm256_maddubs_epi16(first, activations[2 * kblock]), ones),
-                                _mm256_madd_epi16(_mm256_maddubs_epi16(second, activations[2 * kblock + 1]), ones),
-                            ];
+                            let [first, second] = match shift {
+                                Some(least) => [
+                                    packed_x86::dot::<V>(zero, packed_x86::operands(first, least), activations[2 * kblock]),
+                                    packed_x86::dot::<V>(zero, packed_x86::operands(second, least), activations[2 * kblock + 1]),
+                                ],
+                                None => [
+                                    packed_x86::dot::<V>(zero, _mm256_abs_epi8(first), _mm256_sign_epi8(activations[2 * kblock], first)),
+                                    packed_x86::dot::<V>(zero, _mm256_abs_epi8(second), _mm256_sign_epi8(activations[2 * kblock + 1], second)),
+                                ],
+                            };
                             // Each 128-bit half summed within: low
                             // `[s0, s2, ..]`, high `[s1, s3, ..]`.
                             let pairs = _mm256_hadd_epi32(first, second);
@@ -4544,7 +8106,7 @@ impl<F: Scale, const EXPONENT: i32, const CODE_EXPONENT: i32, L: Locals, const G
                     }
                 }
                 let values =
-                    unsafe { Self::combine_tile16(&rows[0], geometry.stride, b, packets, block, &steps, &Self::group_sums(block), least) };
+                    unsafe { Self::combine_tile16(&rows[0], geometry.stride, b, packets, block, &steps, &Self::group_sums(block), offset) };
                 for (sum, value) in out.iter_mut().zip(values) {
                     *sum += value;
                 }
@@ -4821,6 +8383,155 @@ impl<F: Scale, const EXPONENT: i32, const CODE_EXPONENT: i32, L: Locals, const G
         out
     }
 
+    /// Unpack one storage group's 16-row `Placement::Mma16` (`grids == true`)
+    /// tile entries (`iq2s@mma16`, `iq3xxs@mma16`, `iq3s@mma16`) in sequential
+    /// `[k-block][row 0..16]` cache-line order, hoisting activations across all
+    /// 16 rows and combining with `TileFactors` via [`Self::combine_tile16`].
+    ///
+    /// Bit-for-bit identical to `Hier::dot_rows`.
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    unsafe fn dot_grid_tile16<C: Codes, const M: usize, V: Vectors>(
+        row: &Row,
+        stride: usize,
+        b: usize,
+        packets: usize,
+        x: [&Q8Block; M],
+    ) -> [[f32; M]; 16] {
+        use std::arch::x86_64::*;
+        let offset = C::RECORDS_GRID_OFFSET.expect("RECORDS_GRID_OFFSET");
+        let (entry_bytes, high_bits) = C::GRID_ENTRY_LAYOUT.expect("GRID_ENTRY_LAYOUT");
+        let kblocks = packets / 2;
+        let mma16 = row.mma16.as_ref().expect("an mma16 grid tile");
+        let first = (mma16.first_packet + b * mma16.group_packets) / 2;
+        let [low_plane, high_plane] = &mma16.planes;
+        let mut steps = [[[[unsafe { _mm_setzero_si128() }; 4]; 16]; M]; 1][0];
+
+        // Hoist all k-blocks' 512-bit activation vectors and negated vectors
+        // ONCE per storage group across all 16 rows on AVX-512 VNNI.
+        let mut act512 = [[unsafe { _mm512_setzero_si512() }; 4]; M];
+        let mut neg_act512 = [[unsafe { _mm512_setzero_si512() }; 4]; M];
+        if V::AVX512_VNNI {
+            for m in 0..M {
+                for kb in 0..kblocks {
+                    unsafe {
+                        let a = _mm512_loadu_si512(x[m].codes.as_ptr().add(64 * kb).cast());
+                        act512[m][kb] = a;
+                        neg_act512[m][kb] = _mm512_sub_epi8(_mm512_setzero_si512(), a);
+                    }
+                }
+            }
+        }
+
+        let shuf3 = unsafe {
+            _mm256_setr_epi8(
+                0, 1, 2, -1, 3, 4, 5, -1, 6, 7, 8, -1, 9, 10, 11, -1,
+                0, 1, 2, -1, 3, 4, 5, -1, 6, 7, 8, -1, 9, 10, 11, -1,
+            )
+        };
+        let high2_shifts = unsafe { _mm256_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14) };
+        let high4_shifts = unsafe { _mm256_setr_epi32(0, 4, 8, 12, 16, 20, 24, 28) };
+
+        for kb in 0..kblocks {
+            let block_unit = 16 * (first + kb);
+            let grid_base = low_plane.unit(block_unit);
+            let high_base = high_plane.unit(block_unit);
+            // Prefetch next storage group's same k-block and next tile's.
+            let next_grid = low_plane.unit(block_unit + 64);
+            unsafe {
+                _mm_prefetch::<_MM_HINT_T0>(next_grid.cast());
+                _mm_prefetch::<_MM_HINT_T0>(next_grid.wrapping_add(128).cast());
+                _mm_prefetch::<_MM_HINT_T0>(next_grid.wrapping_add(256).cast());
+                if stride > 0 {
+                    _mm_prefetch::<_MM_HINT_T0>(grid_base.wrapping_add(16 * stride).cast());
+                }
+                if high_bits > 0 {
+                    _mm_prefetch::<_MM_HINT_T0>(high_plane.unit(block_unit + 64).cast());
+                }
+            }
+            for r in 0..16 {
+                let ptr = grid_base.wrapping_add(r * low_plane.unit);
+                let mut entries_vec = unsafe {
+                    match entry_bytes {
+                        1 => _mm256_cvtepu8_epi32(_mm_loadl_epi64(ptr.cast())),
+                        2 => _mm256_cvtepu16_epi32(_mm_loadu_si128(ptr.cast())),
+                        _ => {
+                            let lo16 = _mm_loadu_si128(ptr.cast());
+                            let hi8 = _mm_loadl_epi64(ptr.add(16).cast());
+                            let hi12 = _mm_alignr_epi8::<12>(hi8, lo16);
+                            _mm256_shuffle_epi8(_mm256_set_m128i(hi12, lo16), shuf3)
+                        }
+                    }
+                };
+                if high_bits > 0 {
+                    let hp = high_base.wrapping_add(r * high_plane.unit);
+                    unsafe {
+                        let h_vec = match high_bits {
+                            2 => {
+                                let h = u32::from(hp.cast::<u16>().read_unaligned().to_le());
+                                _mm256_and_si256(_mm256_srlv_epi32(_mm256_set1_epi32(h as i32), high2_shifts), _mm256_set1_epi32(3))
+                            }
+                            4 => {
+                                let h = hp.cast::<u32>().read_unaligned().to_le();
+                                _mm256_and_si256(_mm256_srlv_epi32(_mm256_set1_epi32(h as i32), high4_shifts), _mm256_set1_epi32(15))
+                            }
+                            _ => unreachable!("grid high bits of 2 or 4"),
+                        };
+                        let shifted = match entry_bytes {
+                            1 => _mm256_slli_epi32::<8>(h_vec),
+                            2 => _mm256_slli_epi32::<16>(h_vec),
+                            _ => _mm256_slli_epi32::<24>(h_vec),
+                        };
+                        entries_vec = _mm256_or_si256(entries_vec, shifted);
+                    }
+                }
+                if V::AVX512_VNNI {
+                    for m in 0..M {
+                        steps[m][r][kb] = unsafe {
+                            C::x86_records_kblock_avx512::<V>(entries_vec, act512[m][kb], neg_act512[m][kb])
+                        };
+                    }
+                } else {
+                    let mut entries = [0u32; 8];
+                    unsafe { _mm256_storeu_si256(entries.as_mut_ptr().cast(), entries_vec) };
+                    for m in 0..M {
+                        steps[m][r][kb] = unsafe {
+                            C::x86_records_kblock::<V>(entries, x[m].codes.as_ptr().add(64 * kb))
+                        };
+                    }
+                }
+            }
+        }
+
+        let mut out = [[0.0f32; M]; 16];
+        for m in 0..M {
+            let groups = unsafe { Self::group_sums(x[m]) };
+            let vals = unsafe { Self::combine_tile16(row, 0, b, packets, x[m], &steps[m], &groups, offset) };
+            for r in 0..16 {
+                out[r][m] = vals[r];
+            }
+        }
+        out
+    }
+
+    /// [`Coefficients::dot_q8_tiles`] on x86 for `Placement::Mma16` grid tiles
+    /// (`iq2s@mma16`, `iq3xxs@mma16`, `iq3s@mma16`).
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    unsafe fn tiles_grid<C: Codes, V: Vectors>(row: &Row, stride: usize, x: &[Q8Block], k: usize, out: &mut [f32]) {
+        out.fill(0.0);
+        for (tile, out) in out.chunks_exact_mut(16).enumerate() {
+            let tile_row = row.shifted(16 * tile * stride);
+            for (b, block) in x.iter().enumerate() {
+                let packets = block_packets(b, k).len();
+                let values = unsafe { Self::dot_grid_tile16::<C, 1, V>(&tile_row, stride, b, packets, [block]) };
+                for (sum, [value]) in out.iter_mut().zip(values) {
+                    *sum += value;
+                }
+            }
+        }
+    }
+
     /// [`Coefficients::dot_q8_tiles`] on x86 for `Placement::Records` tiles
     /// (`iq2xxs@mma16`, `iq2xs@mma16`, `iq1m@mma16`).
     #[cfg(target_arch = "x86_64")]
@@ -4862,19 +8573,32 @@ impl<F: Scale, const EXPONENT: i32, const CODE_EXPONENT: i32, L: Locals, const G
             && V::QUANTIZED_DOTS >= 1
             && packets % 2 == 0
             && C::RECORDS_GRID_OFFSET.is_some()
-            && (L::X86_GROUPS || (L::CARRIED_GROUP32 && GROUP == 32 && !Self::BIASED))
         {
-            if let Some((0, entry_group, entry_bits)) = rows[0].record {
-                if (entry_bits == 16 || entry_bits == 12) && (entry_group == 32 || entry_group == 16) {
-                    let vals = unsafe {
-                        Self::dot_records_tile16::<C, M, V>(&rows[0], b, packets, entry_group, entry_bits, x)
-                    };
-                    let mut out = [[0.0f32; M]; R];
-                    for r in 0..R {
-                        out[r] = vals[r];
+            if L::X86_GROUPS || (L::CARRIED_GROUP32 && GROUP == 32 && !Self::BIASED) {
+                if let Some((0, entry_group, entry_bits)) = rows[0].record {
+                    if (entry_bits == 16 || entry_bits == 12) && (entry_group == 32 || entry_group == 16) {
+                        let vals = unsafe {
+                            Self::dot_records_tile16::<C, M, V>(&rows[0], b, packets, entry_group, entry_bits, x)
+                        };
+                        let mut out = [[0.0f32; M]; R];
+                        for r in 0..R {
+                            out[r] = vals[r];
+                        }
+                        return out;
                     }
-                    return out;
                 }
+            }
+            if L::X86_GROUPS
+                && (GROUP == 16 || GROUP == 32)
+                && C::GRID_ENTRY_LAYOUT.is_some()
+                && rows[0].mma16.as_ref().is_some_and(|m| m.row == 0 && m.planes[0].grid)
+            {
+                let vals = unsafe { Self::dot_grid_tile16::<C, M, V>(&rows[0], 0, b, packets, x) };
+                let mut out = [[0.0f32; M]; R];
+                for r in 0..R {
+                    out[r] = vals[r];
+                }
+                return out;
             }
         }
         let whole = const { groups_per_packet(GROUP) } == 1;
@@ -5043,7 +8767,20 @@ impl<F: Scale, const EXPONENT: i32, const CODE_EXPONENT: i32, L: Locals, const G
                 Placement::Mma16 { .. } if L::X86_GROUPS && C::NIBBLE_LANES.is_some() && geometry.matrix_rows % 16 == 0 => {
                     let row = geometry.row(first);
                     if row.lanes_whole() && row.mma16.as_ref().is_some_and(|mma16| mma16.row == 0) {
-                        unsafe { Self::tiles16::<C>(&row, geometry.stride, x, k, out) };
+                        unsafe { Self::tiles16::<C, V>(&row, geometry.stride, x, k, out) };
+                        return true;
+                    }
+                }
+                Placement::Mma16 { .. }
+                    if L::X86_GROUPS
+                        && geometry.grids
+                        && C::RECORDS_GRID_OFFSET.is_some()
+                        && C::GRID_ENTRY_LAYOUT.is_some()
+                        && geometry.matrix_rows % 16 == 0 =>
+                {
+                    let row = geometry.row(first);
+                    if row.mma16.as_ref().is_some_and(|mma16| mma16.row == 0 && mma16.planes[0].grid) {
+                        unsafe { Self::tiles_grid::<C, V>(&row, geometry.stride, x, k, out) };
                         return true;
                     }
                 }
@@ -5061,8 +8798,11 @@ impl<F: Scale, const EXPONENT: i32, const CODE_EXPONENT: i32, L: Locals, const G
                     }
                 }
                 Placement::Rows if L::X86_GROUPS => {
-                    if let Some(least) = const { packed_x86::shift::<C>(packed_x86::Products::Bytes16) } {
-                        unsafe { Self::tiles_rows::<C>(first, geometry, x, k, out, least) };
+                    if let Some(least) = const { packed_x86::shift::<C>(packed_x86::Products::of::<V>()) } {
+                        unsafe { Self::tiles_rows::<C, V>(first, geometry, x, k, out, Some(least)) };
+                        return true;
+                    } else if const { -C::LEAST <= 127 && C::GREATEST <= 127 } {
+                        unsafe { Self::tiles_rows::<C, V>(first, geometry, x, k, out, None) };
                         return true;
                     }
                 }
@@ -5143,6 +8883,17 @@ impl<F: Scale, const EXPONENT: i32, const CODE_EXPONENT: i32, L: Locals, const G
 pub struct PackedRows<C, K, const STORAGE: usize>(PhantomData<(C, K)>);
 
 impl<C: Codes, K: Coefficients, const STORAGE: usize> Format for PackedRows<C, K, STORAGE> {
+    const IS_TRELLIS: bool = C::IS_TRELLIS;
+
+    #[inline(always)]
+    unsafe fn decode_row_fast<V: Vectors>(row: &Row, k: usize, out: &mut [f32]) -> bool {
+        if const { C::IS_TRELLIS } {
+            unsafe { C::trellis_decode_row::<STORAGE, V>(row, k, out) };
+            return true;
+        }
+        false
+    }
+
     #[inline(always)]
     unsafe fn decode_b_panel_i8_256<V: Vectors>(
         first: *const u8,
@@ -5178,6 +8929,13 @@ impl<C: Codes, K: Coefficients, const STORAGE: usize> Format for PackedRows<C, K
         const { assert!(STORAGE % PACKET == 0, "storage groups of whole packets") };
         let at = At::of::<STORAGE>(row, p);
         let coefficients = unsafe { K::decode::<STORAGE>(at) };
+        if C::TRELLIS_RESIDUAL_BITS > 0 {
+            let s_hi = coefficients[0].0;
+            let s_ptr = at.field(RowPlaneRole::Supers, 1, 8).0;
+            let rel_mult = C::TRELLIS_REL_SCALE_FACTOR * unsafe { scales::Ue4m3::read(s_ptr) };
+            unsafe { C::trellis_decode_packet_residual::<V>(at, s_hi, rel_mult, out) };
+            return;
+        }
         #[cfg(target_arch = "aarch64")]
         unsafe {
             let values = C::neon(at);
@@ -6685,6 +10443,9 @@ pub unsafe fn decode_row<W: Format, V: Vectors>(
 ) {
     let out = &mut out[..k];
     let row = geometry.row(row);
+    if unsafe { W::decode_row_fast::<V>(&row, k, out) } {
+        return;
+    }
     let mut storage = V::ZERO;
     let packet = V::packet(&mut storage);
     for (p, chunk) in out.chunks_mut(PACKET).enumerate() {
@@ -6969,7 +10730,7 @@ pub unsafe fn dot_q8_rows<W: Format, const R: usize, const M: usize, V: Vectors>
         *row = &x[m * blocks..(m + 1) * blocks];
     }
     let x = x_rows;
-    if R == 16 && M == 1 && unsafe { W::dot_q8_tiles::<V>(rows, geometry, x[0], k, &mut sums[0]) } {
+    if (R == 16 || W::IS_TRELLIS) && M == 1 && unsafe { W::dot_q8_tiles::<V>(rows, geometry, x[0], k, &mut sums[0]) } {
         return sums;
     }
     let rows = geometry.rows::<R>(rows);

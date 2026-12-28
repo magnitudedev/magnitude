@@ -389,8 +389,16 @@ fn plan_managed_delete(
     let entries = managed_snapshot_entries(root, repository, commit, components)?;
     let repository_root = root.join(repository_record(repository));
     for (component, ManagedSnapshotEntry { link, blob }) in components.iter().zip(entries.entries) {
+        // On a volume without hard links the entry holds bytes of its own, freed with it, whether
+        // or not another snapshot keeps the blob (`snapshot_blobs::relocate`).
+        let own_bytes = crate::snapshot_blobs::publishes(&repository_root, &repository_root.join(&blob), &link);
         paths.push(link);
-        if entries.referenced.contains(&blob) {
+        if own_bytes {
+            reclaimable = reclaimable.saturating_add(component.size_bytes);
+            if !entries.referenced.contains(&blob) {
+                paths.push(repository_root.join(blob));
+            }
+        } else if entries.referenced.contains(&blob) {
             retained = retained.saturating_add(component.size_bytes);
         } else {
             reclaimable = reclaimable.saturating_add(component.size_bytes);
@@ -715,6 +723,50 @@ mod tests {
             BTreeSet::from(["model.gguf", "mmproj.gguf"].map(|file| snapshot_entry(repository, "commit", Path::new(file))))
         );
         assert_eq!(removed.blobs, BTreeSet::from([record.join("blobs").join("weights")]));
+    }
+
+    /// On a volume without hard links every entry holds bytes of its own, so deleting a snapshot
+    /// frees its entry's bytes even while another snapshot keeps the same blob, and the blob's
+    /// relocation record then names it no more. Deleting the last snapshot frees the rest and
+    /// leaves nothing of the repository, its record included.
+    #[test]
+    fn without_links_deleting_a_snapshot_that_shares_a_blob_frees_its_bytes_and_record_line() {
+        let temporary = tempfile::tempdir().expect("temporary root");
+        let root = temporary.path();
+        let repository = "owner/repo";
+        let record = repository_record(repository);
+        let repository_root = root.join(&record);
+        let blob = repository_root.join("blobs").join("weights");
+        fs::create_dir_all(blob.parent().expect("blobs")).expect("blobs");
+        let entry = |commit: &str| root.join(snapshot_entry(repository, commit, Path::new("model.gguf")));
+        // Each snapshot's entry got the blob's bytes moved into it, the second's a copy of the first's.
+        for commit in ["old", "new"] {
+            fs::write(&blob, b"weights").expect("verified blob");
+            fs::create_dir_all(entry(commit).parent().expect("snapshot")).expect("snapshot");
+            crate::snapshot_blobs::relocate(&repository_root, &blob, &entry(commit), &entry(commit)).expect("relocation");
+        }
+        let component = ModelComponent {
+            path: PathBuf::from("model.gguf"),
+            role: ComponentRole::Weights,
+            size_bytes: 7,
+            content: ContentIdentity::Sha256 {
+                value: "0".repeat(64),
+            },
+            shard_index: None,
+            relationship: None,
+        };
+        let store = model_store(root).expect("store");
+
+        for (commit, left) in [("old", vec![entry("new")]), ("new", Vec::new())] {
+            let model = managed_model(repository, commit, vec![component.clone()]);
+            let plan = plan_managed_delete(root, &model, std::slice::from_ref(&component)).expect("plan");
+            assert_eq!((plan.reclaimable_bytes, plan.retained_shared_bytes), (7, 0), "deleting {commit} plans its bytes");
+            let garbage = garbage(root, &[(model, vec![component.clone()])]).expect("garbage");
+            garbage.commit(&store).expect("committed removal");
+            assert_eq!(finish(&store, &record).expect("finished removal"), 7, "deleting {commit} frees its bytes");
+            assert_eq!(crate::snapshot_blobs::relocated_entries(&repository_root, &blob), left, "after deleting {commit}");
+        }
+        assert!(!repository_root.exists(), "nothing of the repository is left, its relocation record included");
     }
 
     fn managed_model(repository: &str, commit: &str, components: Vec<ModelComponent>) -> InventoryModel {

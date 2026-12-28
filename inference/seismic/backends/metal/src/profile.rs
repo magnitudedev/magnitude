@@ -12,7 +12,7 @@ use crate::device_info::{
     ARGUMENT_TABLE_ENTRIES, MSL_GRID_INDEX_MAX, RESERVED_ARGUMENT_ENTRIES,
 };
 use crate::{Metal, BACKEND_REVISION};
-use objc2::runtime::ProtocolObject;
+use objc2::runtime::{NSObjectProtocol, ProtocolObject};
 use objc2_foundation::{NSError, NSProcessInfo, NSString};
 use objc2_metal::{
     MTLCompileOptions, MTLComputePipelineState, MTLDevice, MTLGPUFamily, MTLLanguageVersion,
@@ -71,7 +71,12 @@ pub fn open_analytical(
     programs: &crate::MetalPrograms,
 ) -> Result<seismic_compiler::evaluation::AnalyticalEvaluationContext<Metal>, TargetError> {
     let execution_parts =
-        crate::pooled(|| acquire_execution_parts(device, description, programs))?;
+        crate::try_pooled(|| acquire_execution_parts(device, description, programs))
+            .map_err(|error| {
+                TargetError::DeviceUnavailable(format!(
+                    "Metal analytical profile acquisition threw an Objective-C exception: {error}"
+                ))
+            })??;
     seismic_compiler::evaluation::AnalyticalEvaluationContext::assemble(
         execution_parts,
         crate::model::MetalAnalyticalModel,
@@ -84,8 +89,16 @@ pub fn open_device(
     device: &MetalDevice,
     store: &dyn ArtifactStore,
 ) -> Result<std::sync::Arc<DeviceDescription<Metal>>, TargetError> {
-    let answers = probe_answers(device.handle(), store);
-    crate::pooled(|| discover_device(device, &answers)).map(std::sync::Arc::new)
+    crate::try_pooled(|| {
+        let answers = probe_answers(device.handle(), store);
+        discover_device(device, &answers)
+    })
+    .map_err(|error| {
+        TargetError::DeviceUnavailable(format!(
+            "Metal device description threw an Objective-C exception: {error}"
+        ))
+    })?
+    .map(std::sync::Arc::new)
 }
 
 /// Gathers every Metal target capability and limit of one device, its probes
@@ -480,7 +493,7 @@ fn observed_families(device: &ProtocolObject<dyn MTLDevice>) -> BTreeSet<MetalFa
         (MTLGPUFamily::Mac2, MetalFamily::Mac2),
     ]
     .into_iter()
-    .filter(|(native, _)| device.supportsFamily(*native))
+    .filter(|(native, _)| crate::try_pooled(|| device.supportsFamily(*native)).unwrap_or(false))
     .map(|(_, family)| family)
     .collect()
 }
@@ -504,15 +517,32 @@ pub(crate) fn native_language(language: LanguageVersion) -> MTLLanguageVersion {
 
 /// Compile options every probe and every production library share: the
 /// probed language version, fast math off (§9.4).
-pub(crate) fn compile_options(language: LanguageVersion) -> objc2::rc::Retained<MTLCompileOptions> {
-    let options = MTLCompileOptions::new();
-    options.setLanguageVersion(native_language(language));
-    // Math mode and floating-point function selection are macOS 15 APIs and
-    // set the backend's macOS 15 floor. Default fast math may reassociate
-    // ordered operations and erase publication casts.
-    options.setMathMode(MTLMathMode::Safe);
-    options.setMathFloatingPointFunctions(MTLMathFloatingPointFunctions::Precise);
-    options
+///
+/// Returns `Err` if the Metal runtime rejects `language` or lacks macOS 15's
+/// `mathMode` / `mathFloatingPointFunctions` controls (e.g. legacy drivers or
+/// patched frameworks under OpenCore Legacy Patcher) rather than letting an
+/// Objective-C exception unwind into Rust.
+pub(crate) fn compile_options(
+    language: LanguageVersion,
+) -> Result<objc2::rc::Retained<MTLCompileOptions>, String> {
+    crate::try_pooled(|| {
+        let options = MTLCompileOptions::new();
+        if !options.respondsToSelector(objc2::sel!(setMathMode:))
+            || !options.respondsToSelector(objc2::sel!(setMathFloatingPointFunctions:))
+        {
+            return Err(
+                "MTLCompileOptions lacks macOS 15 mathMode/mathFloatingPointFunctions controls"
+                    .into(),
+            );
+        }
+        options.setLanguageVersion(native_language(language));
+        // Math mode and floating-point function selection are macOS 15 APIs and
+        // set the backend's macOS 15 floor. Default fast math may reassociate
+        // ordered operations and erase publication casts.
+        options.setMathMode(MTLMathMode::Safe);
+        options.setMathFloatingPointFunctions(MTLMathFloatingPointFunctions::Precise);
+        Ok(options)
+    })?
 }
 
 const PROBE_PRELUDE: &str = "#include <metal_stdlib>\nusing namespace metal;\n";
@@ -520,9 +550,12 @@ const PROBE_PRELUDE: &str = "#include <metal_stdlib>\nusing namespace metal;\n";
 /// The OS version and build, as the OS reports it: the build ships the
 /// Metal compiler.
 pub fn operating_system() -> String {
-    NSProcessInfo::processInfo()
-        .operatingSystemVersionString()
-        .to_string()
+    crate::try_pooled(|| {
+        NSProcessInfo::processInfo()
+            .operatingSystemVersionString()
+            .to_string()
+    })
+    .unwrap_or_else(|_| "macOS".into())
 }
 
 /// What a device's capability probes answered: whether its compiler
@@ -709,13 +742,27 @@ impl MetalProbeAnswers {
 /// 630 on macOS 15.8.2) answers nil, which objc2-metal's `architecture`
 /// binding takes as never null and panics on.
 pub(crate) fn architecture_name(device: &ProtocolObject<dyn MTLDevice>) -> String {
-    // SAFETY: `architecture` is a property getter taking no arguments that returns an `MTLArchitecture` or nil.
-    let architecture: Option<objc2::rc::Retained<objc2_metal::MTLArchitecture>> = unsafe { objc2::msg_send![device, architecture] };
     crate::pooled(|| {
+        let architecture = || {
+            crate::try_pooled(|| {
+                if !device.respondsToSelector(objc2::sel!(architecture)) {
+                    return None;
+                }
+                // SAFETY: `architecture` is a property getter taking no arguments that returns an `MTLArchitecture` or nil.
+                let architecture: Option<objc2::rc::Retained<objc2_metal::MTLArchitecture>> =
+                    unsafe { objc2::msg_send![device, architecture] };
+                architecture.map(|a| a.name().to_string())
+            })
+            .ok()
+            .flatten()
+        };
         seismic_topology::resolve(
-            &[("MTLDevice.architecture.name", &|| architecture.as_ref().map(|a| a.name().to_string()))],
+            &[("MTLDevice.architecture.name", &architecture)],
             "MTLDevice.name",
-            || device.name().to_string(),
+            || {
+                crate::try_pooled(|| device.name().to_string())
+                    .unwrap_or_else(|_| "unknown".into())
+            },
         )
         .0
     })
@@ -762,7 +809,13 @@ pub fn probe_answers(device: &crate::DeviceHandle, store: &dyn ArtifactStore) ->
             }
         }
         PROBE_RUNS.fetch_add(1, Ordering::Relaxed);
-        let (answers, not_run) = crate::pooled(|| MetalProbeAnswers::probe(device));
+        let (answers, not_run) = match crate::try_pooled(|| MetalProbeAnswers::probe(device)) {
+            Ok(outcome) => outcome,
+            Err(error) => (
+                MetalProbeAnswers::Unsupported,
+                vec![format!("Metal probe threw an Objective-C exception: {error}")],
+            ),
+        };
         if not_run.is_empty() {
             let bytes = serde_json::to_vec(&answers).expect("probe answers serialize");
             store.put(PROBES, &key, &bytes);
@@ -875,10 +928,11 @@ fn probe_pipeline(
     function: &str,
     body: &str,
 ) -> Result<objc2::rc::Retained<ProtocolObject<dyn MTLComputePipelineState>>, Probe> {
-    crate::pooled(|| {
+    crate::try_pooled(|| {
+        let options = compile_options(language).map_err(Probe::NotRun)?;
         let source = NSString::from_str(&format!("{PROBE_PRELUDE}{body}"));
         let library = device
-            .newLibraryWithSource_options_error(&source, Some(&compile_options(language)))
+            .newLibraryWithSource_options_error(&source, Some(&options))
             .map_err(|error| Probe::of_library(&error))?;
         let function = library
             .newFunctionWithName(&NSString::from_str(function))
@@ -887,6 +941,7 @@ fn probe_pipeline(
             .newComputePipelineStateWithFunction_error(&function)
             .map_err(|error| Probe::of_pipeline(&error))
     })
+    .unwrap_or_else(|error| Err(Probe::NotRun(format!("Objective-C exception: {error}"))))
 }
 
 /// One probe kernel compiled at `language`, and its pipeline formed where
@@ -904,9 +959,13 @@ fn probe(
             Err(outcome) => outcome,
         };
     }
-    crate::pooled(|| {
+    crate::try_pooled(|| {
+        let options = match compile_options(language) {
+            Ok(options) => options,
+            Err(error) => return Probe::NotRun(error),
+        };
         let source = NSString::from_str(&format!("{PROBE_PRELUDE}{body}"));
-        let library = match device.newLibraryWithSource_options_error(&source, Some(&compile_options(language))) {
+        let library = match device.newLibraryWithSource_options_error(&source, Some(&options)) {
             Ok(library) => library,
             Err(error) => return Probe::of_library(&error),
         };
@@ -915,6 +974,7 @@ fn probe(
             .unwrap_or_else(|| panic!("a compiled Metal probe library lacks its kernel `{function}`"));
         Probe::Formed
     })
+    .unwrap_or_else(|error| Probe::NotRun(format!("Objective-C exception: {error}")))
 }
 
 fn language_probe() -> String {
@@ -999,7 +1059,10 @@ impl seismic_lang::device::metal::Queries for Queries<'_> {
         Some(MSL_GRID_INDEX_MAX)
     }
     fn apple10_family(&self) -> Option<bool> {
-        Some(crate::pooled(|| self.device.supportsFamily(MTLGPUFamily::Apple10)))
+        Some(
+            crate::try_pooled(|| self.device.supportsFamily(MTLGPUFamily::Apple10))
+                .unwrap_or(false),
+        )
     }
     fn tensor_matmul_forms(&self) -> Option<bool> {
         Some(self.tensor_matmul_forms)

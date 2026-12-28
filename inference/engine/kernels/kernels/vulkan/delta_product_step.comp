@@ -1,0 +1,17 @@
+// delta_product_step (decode, MTP verify and small row classes): the
+// row-sequential Gated DeltaProduct (GDP) rule with its preparation fused.
+// Mirrors `vulkan/gated_delta_step.comp` over `lib/recurrent/delta_product.glsl`.
+#define KERNEL_A SEISMIC_ELEMENT_A
+#include "lib/recurrent/delta_product.glsl"
+
+#if SEISMIC_TUNE_ROWS > DP_MAX_ROWS
+#error "delta_product_step holds at most DP_MAX_ROWS state rows per subgroup"
+#endif
+
+void delta_product_step() {
+    dp_sequential(SEISMIC_TUNE_ROWS);
+}
+
+void delta_product_step_gate() {
+    dp_gate();
+}

@@ -8,6 +8,26 @@ const Environment = Schema.Record({ key: Schema.String, value: Schema.String })
 type Environment = typeof Environment.Type
 class ShellEnvironmentFailed extends Schema.TaggedError<ShellEnvironmentFailed>()("ShellEnvironmentFailed", {}) {}
 
+/**
+ * Read an environment variable from a plain object or `process.env`.
+ * On Windows, environment variable names are case-insensitive (`Path` vs `PATH`,
+ * `LocalAppData` vs `LOCALAPPDATA`, `ProgramFiles` vs `PROGRAMFILES`); copying
+ * `process.env` into a plain JS object loses that behavior.
+ */
+export const envVar = (
+  environment: Readonly<Record<string, string | undefined>>,
+  name: string,
+  platform: NodeJS.Platform = process.platform,
+): string | undefined => {
+  if (Object.hasOwn(environment, name) && environment[name] !== undefined) return environment[name]
+  if (platform !== "win32") return undefined
+  const target = name.toLowerCase()
+  for (const [key, value] of Object.entries(environment)) {
+    if (value !== undefined && key.toLowerCase() === target) return value
+  }
+  return undefined
+}
+
 const probe = (shell: string, flags: string, environment: Environment, timeout: number) => Effect.gen(function* () {
   const runner = yield* GuardedCommand
   const marker = `__MAGNITUDE_ENV_${randomUUID()}__`
@@ -17,11 +37,14 @@ const probe = (shell: string, flags: string, environment: Environment, timeout: 
   const start = output.indexOf(`${marker}\n`)
   const end = output.lastIndexOf(marker)
   if (code !== 0 || start < 0 || end <= start) return yield* new ShellEnvironmentFailed()
-  const entries = output.slice(start + marker.length + 1, end).split("\0").filter(Boolean).map(entry => {
+  const listed = output.slice(start + marker.length + 1, end).split("\0").filter(Boolean)
+  // Names need not be identifiers: bash exports a function as `BASH_FUNC_name%%`. A space or control character
+  // in one means other shell output ran into the listing.
+  if (listed.some(entry => !/^[^=\s\p{Cc}]+=/u.test(entry))) return yield* new ShellEnvironmentFailed()
+  const entries = listed.map(entry => {
     const separator = entry.indexOf("=")
     return [entry.slice(0, separator), entry.slice(separator + 1)] as const
   })
-  if (entries.some(([key]) => !/^[A-Za-z_][A-Za-z0-9_]*$/.test(key))) return yield* new ShellEnvironmentFailed()
   return yield* Schema.decodeUnknown(Environment)(Object.fromEntries(entries.filter(([key]) => !key.startsWith("ELECTRON_") && key !== "MAGNITUDE_RESOLVING_ENV")))
 })
 
@@ -33,7 +56,7 @@ export const resolveHarnessEnvironment = (options: {
 } = {}) => Effect.gen(function* () {
   const environment = Object.fromEntries(Object.entries(options.environment ?? process.env).filter((entry): entry is [string, string] => entry[1] !== undefined))
   const platform = options.platform ?? process.platform
-  if (platform === "win32" || environment.MAGNITUDE_SHELL_ENV_INHERITED) return environment
+  if (platform === "win32" || envVar(environment, "MAGNITUDE_SHELL_ENV_INHERITED", platform)) return environment
   const shell = environment.SHELL ?? (yield* Effect.try(() => userInfo().shell).pipe(Effect.option, Effect.map(Option.getOrUndefined))) ?? (platform === "darwin" ? "/bin/zsh" : "/bin/bash")
   if (/[/\\]nu(?:\.exe)?$/.test(shell)) return environment
   const found = yield* probe(shell, "-ilc", environment, options.timeoutMilliseconds ?? 2500).pipe(

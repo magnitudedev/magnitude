@@ -23,11 +23,15 @@ fn project_segments_rows<L: Isa, E: Elements>(
     ];
     let (segment, rows) = projection::segment_rows(group[0], cx.param_rows(), &segments);
     let weight = [cx.arg_w0(), cx.arg_w1(), cx.arg_w2(), cx.arg_w3()][segment];
-    let scale = match segment {
-        0 if cx.dim_ws0() != 0 => cx.arg_w0_scale().get([0]),
-        1 if cx.dim_ws1() != 0 => cx.arg_w1_scale().get([0]),
-        2 if cx.dim_ws2() != 0 => cx.arg_w2_scale().get([0]),
-        3 if cx.dim_ws3() != 0 => cx.arg_w3_scale().get([0]),
+    let scale_at = |r: usize| match segment {
+        0 if cx.dim_ws0() > 1 => cx.arg_w0_scale().get([r]),
+        0 if cx.dim_ws0() == 1 => cx.arg_w0_scale().get([0]),
+        1 if cx.dim_ws1() > 1 => cx.arg_w1_scale().get([r]),
+        1 if cx.dim_ws1() == 1 => cx.arg_w1_scale().get([0]),
+        2 if cx.dim_ws2() > 1 => cx.arg_w2_scale().get([r]),
+        2 if cx.dim_ws2() == 1 => cx.arg_w2_scale().get([0]),
+        3 if cx.dim_ws3() > 1 => cx.arg_w3_scale().get([r]),
+        3 if cx.dim_ws3() == 1 => cx.arg_w3_scale().get([0]),
         _ => 1.0,
     };
     let result = [cx.result_0(), cx.result_1(), cx.result_2(), cx.result_3()][segment];
@@ -45,8 +49,8 @@ fn project_segments_rows<L: Isa, E: Elements>(
     projection::project_staged_arithmetic(&weight, rows.clone(), staged, quantized, |row, projected| {
         // SAFETY: each work item writes its own columns of every row of its segment's result.
         let mut out = unsafe { result.span_mut([row, rows.start], rows.len()) };
-        for (target, projected) in out.iter_mut().zip(projected) {
-            target.set(scale * *projected);
+        for (i, (target, projected)) in out.iter_mut().zip(projected).enumerate() {
+            target.set(scale_at(rows.start + i) * *projected);
         }
     });
 }

@@ -11,8 +11,15 @@ export interface NetworkAccess {
   readonly bind: string
   readonly apiKey: Option.Option<string>
   readonly requireApiKey: boolean
+  readonly remoteApp: boolean
   readonly allowedHosts: ReadonlyArray<string>
+  readonly tls: Option.Option<NetworkTls>
   readonly warning: Option.Option<string>
+}
+
+export interface NetworkTls {
+  readonly certificate: string
+  readonly key: string
 }
 
 export const LOOPBACK_ONLY: NetworkAccess = {
@@ -20,7 +27,9 @@ export const LOOPBACK_ONLY: NetworkAccess = {
   bind: LOOPBACK_BIND,
   apiKey: Option.none(),
   requireApiKey: true,
+  remoteApp: false,
   allowedHosts: [],
+  tls: Option.none(),
   warning: Option.none(),
 }
 
@@ -30,12 +39,22 @@ export const resolveNetworkAccess = (config: Option.Option<NetworkAccessConfig>)
   const value = config.value
   const bind = value.bind?.trim()
   const bindIsAddress = bind !== undefined && isIP(bind) !== 0
+  const address = bindIsAddress && !isUnspecifiedAddress(bind) ? bind : ALL_INTERFACES_BIND
+  const tls = Option.fromNullable(value.tls)
+  if (Option.isSome(tls) && (address === ALL_INTERFACES_BIND || isLoopbackAddress(address))) {
+    return {
+      ...LOOPBACK_ONLY,
+      warning: Option.some('network.tls needs network.bind set to one IP address of this computer other than loopback. Listening on 127.0.0.1 only.'),
+    }
+  }
   return {
     enabled: true,
-    bind: bindIsAddress && bind !== '::' ? bind : ALL_INTERFACES_BIND,
+    bind: address,
     apiKey: Option.fromNullable(value.apiKey),
     requireApiKey: value.requireApiKey,
+    remoteApp: value.remoteApp === true,
     allowedHosts: value.allowedHosts,
+    tls,
     warning: bind !== undefined && !bindIsAddress
       ? Option.some(`Ignoring network.bind "${bind}": it must be an IP address. Listening on all interfaces.`)
       : Option.none(),
@@ -44,10 +63,61 @@ export const resolveNetworkAccess = (config: Option.Option<NetworkAccessConfig>)
 
 export const generateApiKey = (): string => `mag-${randomBytes(24).toString('base64url')}`
 
+const parseIpv6Group = (segment: string): readonly number[] | undefined => {
+  if (segment.length === 0) return []
+  const parts = segment.split(':')
+  const hextets: number[] = []
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i]!
+    if (part.includes('.')) {
+      if (i !== parts.length - 1 || isIP(part) !== 4) return undefined
+      const octets = part.split('.').map(Number)
+      if (octets.length !== 4) return undefined
+      hextets.push((octets[0]! << 8) | octets[1]!, (octets[2]! << 8) | octets[3]!)
+    } else {
+      const value = Number.parseInt(part, 16)
+      if (!Number.isInteger(value) || value < 0 || value > 0xffff) return undefined
+      hextets.push(value)
+    }
+  }
+  return hextets
+}
+
+const parseIpv6Hextets = (bare: string): readonly number[] | undefined => {
+  if (isIP(bare) !== 6) return undefined
+  const compressed = bare.split('::')
+  if (compressed.length > 2) return undefined
+  const left = parseIpv6Group(compressed[0]!)
+  if (left === undefined) return undefined
+  if (compressed.length === 1) return left.length === 8 ? left : undefined
+  const right = parseIpv6Group(compressed[1]!)
+  if (right === undefined) return undefined
+  const zeros = 8 - left.length - right.length
+  if (zeros < 0) return undefined
+  return [...left, ...Array<number>(zeros).fill(0), ...right]
+}
+
+const isIpv4Mapped = (h: readonly number[]): boolean =>
+  h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0xffff
+
+/** Whether an IP literal is an unspecified (all-interfaces) address in IPv4, IPv6, or IPv4-mapped IPv6 form. */
+export const isUnspecifiedAddress = (address: string): boolean => {
+  const bare = address.trim().replace(/^\[|\]$/g, '').toLowerCase()
+  if (bare === ALL_INTERFACES_BIND) return true
+  const h = parseIpv6Hextets(bare)
+  if (h === undefined) return false
+  return h.every(part => part === 0) || (isIpv4Mapped(h) && h[6] === 0 && h[7] === 0)
+}
+
 /** Whether a socket peer address is this machine's loopback, as IPv6 or as IPv4 (mapped or not). */
 export const isLoopbackAddress = (address: string): boolean => {
-  const bare = address.replace(/^\[|\]$/g, '').toLowerCase().replace(/^::ffff:(?=\d+\.)/, '')
-  return bare === '::1' || bare.startsWith('127.')
+  const bare = address.trim().replace(/^\[|\]$/g, '').toLowerCase()
+  if (isIP(bare) === 4) return bare.startsWith('127.')
+  const h = parseIpv6Hextets(bare)
+  if (h === undefined) return false
+  const isIpv6Loopback = h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0
+    && h[4] === 0 && h[5] === 0 && h[6] === 0 && h[7] === 1
+  return isIpv6Loopback || (isIpv4Mapped(h) && (h[6]! >> 8) === 127)
 }
 
 const LOCAL_HOST_NAMES = new Set(['localhost', '127.0.0.1', '[::1]'])

@@ -1,0 +1,67 @@
+Implement `map` with a filter name, as upstream's `59695669f` (llama.cpp #24033) does: `types | map('upper')`
+applies the named filter to each item, with the arguments after the name as the filter's own. The extracted
+revision implemented only `map(attribute=...)` and threw `map: filter-mapping not implemented` for the filter
+form, so a template using it did not render: Gemma 4's writes the item types of an array parameter with
+`item_value | map('upper') | list` when a tool lists several (`"items": {"type": ["string", "null"]}`).
+The filter is applied through `apply_filter_by_name`, the part of `apply_filter_node` that follows the parsing
+of the filter expression (aliases, string coercion, filter lookup), so `[x] | map('f', a)` reads as `x | f(a)`.
+Upstream's keyword-argument validation from the same commit is not ported.
+--- a/common/jinja/runtime.cpp
++++ b/common/jinja/runtime.cpp
+@@ -404,6 +404,10 @@ static value apply_filter_node(context & ctx, value input, const statement_ptr &
+         throw std::runtime_error("Invalid filter expression");
+     }
+ 
++    return apply_filter_by_name(ctx, std::move(filter_id), std::move(input), args);
++}
++
++value apply_filter_by_name(context & ctx, std::string filter_id, value input, const func_args & args) {
+     if (filter_id == "count") {
+         filter_id = "length";
+     } else if (filter_id == "d") {
+--- a/common/jinja/value.cpp
++++ b/common/jinja/value.cpp
+@@ -1821,13 +1821,28 @@ const func_builtins & value_array_t::get_builtins() const {
+         {"tojson", tojson},
+         {"map", [](const func_args & args) -> value {
+             args.ensure_count(2);
+-            if (!is_val<value_array>(args.get_pos(0))) {
++            value val = args.get_pos(0);
++            if (!is_val<value_array>(val)) {
+                 throw raised_exception("map: first argument must be an array");
+             }
+             if (!is_val<value_kwarg>(args.get_args().at(1))) {
+-                throw not_implemented_exception("map: filter-mapping not implemented");
++                value filter = args.get_pos(1);
++                if (!is_val<value_string>(filter)) {
++                    throw raised_exception("map: filter name must be a string");
++                }
++                // the arguments after the name are the filter's own
++                func_args filter_args(args.ctx);
++                const auto & all_args = args.get_args();
++                for (size_t i = 2; i < all_args.size(); ++i) {
++                    filter_args.push_back(all_args[i]);
++                }
++                const std::string filter_id = filter->as_string().str();
++                auto out = mk_val<value_array>();
++                for (const auto & item : val->as_array()) {
++                    out->push_back(apply_filter_by_name(args.ctx, filter_id, item, filter_args));
++                }
++                return is_val<value_tuple>(val) ? mk_val<value_tuple>(out->as_array()) : out;
+             }
+-            value val       = args.get_pos(0);
+             value attribute = args.get_kwarg_or_pos("attribute", 1);
+             const bool attr_is_int = is_val<value_int>(attribute);
+             if (!is_val<value_string>(attribute) && !attr_is_int) {
+--- a/common/jinja/value.h
++++ b/common/jinja/value.h
+@@ -204,6 +204,9 @@ protected:
+ 
+ const func_builtins & global_builtins();
+ 
++// apply the filter of that name to a value, as `value | name(args)` does
++value apply_filter_by_name(context & ctx, std::string filter_id, value input, const func_args & args);
++
+ std::string value_to_json(const value & val, int indent = -1, const std::string_view item_sep = ", ", const std::string_view key_sep = ": ", bool sort_keys = false, size_t max_bytes = JINJA_DEFAULT_MAX_OUTPUT_BYTES);
+ 
+ // Note: only used for debugging purposes

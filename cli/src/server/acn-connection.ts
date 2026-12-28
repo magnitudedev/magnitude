@@ -1,4 +1,4 @@
-import { desktopApplication, desktopServiceOrigin } from "./application"
+import { desktopApplication } from "./application"
 import { FetchHttpClient } from "@effect/platform"
 import { MagnitudeClient } from "@magnitudedev/sdk"
 import { makeFirstPartyConnection } from "@magnitudedev/client-common"
@@ -11,7 +11,7 @@ export class NoServiceRunning extends Schema.TaggedError<NoServiceRunning>()("No
 /** Connection whose startup requires an already-usable service. */
 export const existingAcnConnection = desktopApplication.observe.pipe(
   Effect.catchTag("ApplicationControlUnavailable", () => Effect.fail(new NoServiceRunning())),
-  Effect.zipRight(makeFirstPartyConnection(
-    MagnitudeClient.layer({ origin: desktopServiceOrigin, autoStart: false }).pipe(Layer.provide(FetchHttpClient.layer)),
+  Effect.flatMap(snapshot => makeFirstPartyConnection(
+    MagnitudeClient.layer({ origin: snapshot.endpoint, autoStart: false }).pipe(Layer.provide(FetchHttpClient.layer)),
   )),
 )

@@ -11,9 +11,60 @@
 // their scores in slot order, and publishes
 //     residual + selected + A(shared) * coefficient.
 
-use lib::core::{activation, functions};
+use lib::core::{activation, functions, rht};
 use lib::projection::projection;
 use lib::routed::routed;
+
+#[inline(always)]
+fn routed_combine_rht<L: Isa, E: Elements>(
+    _l: L,
+    cx: &Context<'_, E>,
+    group: [u64; 3],
+    _shared: &mut [u8],
+) {
+    let row = group[0] as usize;
+    let h = cx.dim_h() as usize;
+    let blocks = seismic::cpu::quant::blocks(h);
+    // SAFETY: each work item owns its row of `rht_rows` / `rht_q8`.
+    let dst = unsafe { cx.scratch_rht_rows().slice_mut::<f32>(4 * row * h, h) };
+    projection::stage::<E::A>(cx.arg_normalized().row([row, 0]), dst);
+    rht::transform_row_mode_published::<E::A>(dst, cx.dim_srht() as u32);
+    if cx.param_int8() == 1 {
+        let q8 = unsafe {
+            cx.scratch_rht_q8().slice_mut::<seismic::cpu::quant::Q8Block>(
+                row * blocks * core::mem::size_of::<seismic::cpu::quant::Q8Block>(),
+                blocks,
+            )
+        };
+        seismic::cpu::quant::quantize(dst, q8);
+    }
+    seismic::cpu::quant::nvfp4::apply_recipe(cx.arg_shared_gate().operand_recipe(), dst);
+}
+
+#[inline(always)]
+fn routed_combine_rht_product<L: Isa, E: Elements>(
+    _l: L,
+    cx: &Context<'_, E>,
+    group: [u64; 3],
+    _shared: &mut [u8],
+) {
+    let row = group[0] as usize;
+    let s = cx.dim_s() as usize;
+    let blocks = seismic::cpu::quant::blocks(s);
+    // SAFETY: each work item owns its row of `sdw_rows` / `sdw_quantized`.
+    let dst = unsafe { cx.scratch_sdw_rows().slice_mut::<f32>(4 * row * s, s) };
+    rht::transform_row_mode_published::<E::A>(dst, cx.dim_srhtd() as u32);
+    if cx.param_int8() == 1 {
+        let q8 = unsafe {
+            cx.scratch_sdw_quantized().slice_mut::<seismic::cpu::quant::Q8Block>(
+                row * blocks * core::mem::size_of::<seismic::cpu::quant::Q8Block>(),
+                blocks,
+            )
+        };
+        seismic::cpu::quant::quantize(dst, q8);
+    }
+    seismic::cpu::quant::nvfp4::apply_recipe(cx.arg_shared_down().operand_recipe(), dst);
+}
 
 #[inline(always)]
 fn routed_combine_shared<L: Isa, E: Elements>(
@@ -29,19 +80,81 @@ fn routed_combine_shared<L: Isa, E: Elements>(
     );
     let rows = projection::item_rows(group[0], cx.param_rows(), s);
     let (gate, up) = (cx.arg_shared_gate(), cx.arg_shared_up());
-    // SAFETY: the form launch (or the rows' producer) wrote every row before
-    // this launch.
-    let staged = unsafe { cx.scratch_rows().slice::<f32>(0, m * h) };
+    let (shared_gate_scale, shared_up_scale) = (cx.arg_shared_gate_scale(), cx.arg_shared_up_scale());
+    // SAFETY: the form launch (or `routed_combine_rht`) wrote every row before this launch.
+    let staged = if cx.dim_srht() != 0 {
+        unsafe { cx.scratch_rht_rows().slice::<f32>(0, m * h) }
+    } else {
+        unsafe { cx.scratch_rows().slice::<f32>(0, m * h) }
+    };
     let blocks = seismic::cpu::quant::blocks(h);
-    let quantized = (cx.param_int8() == 1).then(|| unsafe {
-        cx.scratch_quantized()
-            .slice::<seismic::cpu::quant::Q8Block>(0, m * blocks)
+    let quantized = (cx.param_int8() == 1).then(|| {
+        if cx.dim_srht() != 0 {
+            unsafe {
+                cx.scratch_rht_q8()
+                    .slice::<seismic::cpu::quant::Q8Block>(0, m * blocks)
+            }
+        } else {
+            unsafe {
+                cx.scratch_quantized()
+                    .slice::<seismic::cpu::quant::Q8Block>(0, m * blocks)
+            }
+        }
     });
     let (products, down_q8, recipe) = (
         cx.scratch_sdw_rows(),
         (cx.param_int8() == 1).then(|| cx.scratch_sdw_quantized()),
         cx.arg_shared_down().operand_recipe(),
     );
+    if m >= 2 && gate.is_trellis() && up.is_trellis() && gate.tiled() && up.tiled() {
+        if let Some(q8_all) = quantized {
+            let n_rows = rows.len();
+            let gs = functions::dense_scale(cx.dim_sgs(), |idx| shared_gate_scale.get([idx]));
+            let us = functions::dense_scale(cx.dim_sus(), |idx| shared_up_scale.get([idx]));
+            routed::trellis_pair_contiguous(
+                &gate,
+                &up,
+                rows.start,
+                n_rows,
+                q8_all,
+                m,
+                blocks,
+                |gate_out, up_out| {
+                    for step in 0..m {
+                        let row = (group[0] as usize + step) % m;
+                        let out = unsafe { products.slice_mut::<f32>(4 * (row * s + rows.start), n_rows) };
+                        let g_row = &gate_out[row * n_rows..(row + 1) * n_rows];
+                        let u_row = &up_out[row * n_rows..(row + 1) * n_rows];
+                        let pairs = out.iter_mut().enumerate().map(|(i, target)| {
+                            let col = rows.start + i;
+                            (target, g_row[i] * gs.at(col), u_row[i] * us.at(col))
+                        });
+                        functions::glu_row::<E::A, _>(
+                            functions::SILU,
+                            None,
+                            (1.0, 1.0),
+                            pairs,
+                            |target, value| *target = value,
+                        );
+                        if cx.dim_srhtd() == 0 {
+                            unsafe {
+                                routed::product_arrival(
+                                    products,
+                                    down_q8,
+                                    recipe,
+                                    cx.scratch_product_arrivals(),
+                                    s,
+                                    row,
+                                    n_rows,
+                                )
+                            };
+                        }
+                    }
+                },
+            );
+            return;
+        }
+    }
     for step in 0..m {
         let row = (group[0] as usize + step) % m;
         // SAFETY: each work item writes its own features of every row.
@@ -55,13 +168,15 @@ fn routed_combine_shared<L: Isa, E: Elements>(
             q8,
             functions::SILU,
             None,
-            // The shared expert binds no per-expert scale.
-            (1.0, 1.0),
+            functions::dense_scale(cx.dim_sgs(), |idx| shared_gate_scale.get([idx])),
+            functions::dense_scale(cx.dim_sus(), |idx| shared_up_scale.get([idx])),
             out,
         );
-        // SAFETY: the counters are sync scratch, zero between calls; these
-        // features are this item's, stored above.
-        unsafe { routed::product_arrival(products, down_q8, recipe, cx.scratch_product_arrivals(), s, row, rows.len()) };
+        if cx.dim_srhtd() == 0 {
+            // SAFETY: the counters are sync scratch, zero between calls; these
+            // features are this item's, stored above.
+            unsafe { routed::product_arrival(products, down_q8, recipe, cx.scratch_product_arrivals(), s, row, rows.len()) };
+        }
     }
 }
 
@@ -98,6 +213,64 @@ fn routed_combine<L: Isa, E: Elements>(
         cx.scratch_sdw_quantized()
             .slice::<seismic::cpu::quant::Q8Block>(0, m * blocks)
     });
+    let shared_down_scale = cx.arg_shared_down_scale();
+    let down_scale = functions::dense_scale(cx.dim_sds(), |idx| shared_down_scale.get([idx]));
+    if m >= 2 && down.is_trellis() && down.tiled() {
+        if let Some(q8_all) = quantized {
+            let n_cols = columns.len();
+            routed::trellis_single_contiguous(
+                &down,
+                columns.start,
+                n_cols,
+                q8_all,
+                m,
+                blocks,
+                |proj_all| {
+                    for row in 0..m {
+                        let projected = &mut proj_all[row * n_cols..(row + 1) * n_cols];
+                        down_scale.apply(columns.start, projected);
+                        let mut selected = [0.0f32; projection::MAX_ROWS];
+                        let selected = &mut selected[..n_cols];
+                        for slot in 0..k {
+                            let pos = inverse.get([row, slot]);
+                            if pos < 0 {
+                                continue;
+                            }
+                            let position = pos as usize;
+                            let score = scores.get([row, slot]);
+                            let published = expert_output.span(
+                                [position / t, position % t, columns.start],
+                                n_cols,
+                            );
+                            for (selected, published) in selected.iter_mut().zip(published) {
+                                *selected = score.mul_add(<E::A as Dense>::widen(*published), *selected);
+                            }
+                        }
+                        let coefficient = coefficient.get([row]);
+                        for stream in 0..streams {
+                            let first = stream * h + columns.start;
+                            let factor = injected.then(|| cx.arg_inject().get([row, stream]));
+                            let source = residual.span([row, first], n_cols);
+                            let mut out = unsafe { result.span_mut([row, first], n_cols) };
+                            for (((target, residual), selected), projected) in out
+                                .iter_mut()
+                                .zip(source)
+                                .zip(selected.iter())
+                                .zip(projected.iter())
+                            {
+                                let shared = activation::publish::<E::A>(*projected) * coefficient;
+                                target.set(match factor {
+                                    None => residual + selected + shared,
+                                    Some(factor) => residual + (selected + shared) * factor,
+                                });
+                            }
+                        }
+                    }
+                },
+            );
+            return;
+        }
+    }
     let mut projected = [0.0f32; projection::MAX_ROWS];
     let projected = &mut projected[..columns.len()];
     for row in 0..m {
@@ -109,6 +282,7 @@ fn routed_combine<L: Isa, E: Elements>(
             q8,
             projected,
         );
+        down_scale.apply(columns.start, projected);
         let mut selected = [0.0f32; projection::MAX_ROWS];
         let selected = &mut selected[..columns.len()];
         for slot in 0..k {

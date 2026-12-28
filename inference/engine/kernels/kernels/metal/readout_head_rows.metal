@@ -45,10 +45,12 @@ typedef projection::operands<OPERAND_RECIPE> Operands;
         raw{hidden, SEISMIC_HIDDEN_STRIDE_0, SEISMIC_HIDDEN_STRIDE_1, norm, SEISMIC_NORM_STRIDE_0, \
         as_type<float>(uint(SEISMIC_PARAM_EPSILON)), k, {out_rows}};                    \
     const projection::Plain<activation_element, projection::AllRows> in{normalized, k, 1, k, {}}; \
-    const auto out = projection::scaling<(SEISMIC_DIM_WS != 0)>::wrap(                  \
+    const auto out = projection::scaling<(SEISMIC_DIM_WS != 0), (SEISMIC_DIM_WS > 1), false>::wrap( \
         projection::Logits{element::Out<element::F32>(logits), SEISMIC_RESULT_0_STRIDE_0, SEISMIC_RESULT_0_STRIDE_1, \
             as_type<float>(uint(SEISMIC_PARAM_SOFTCAP))},                               \
-        projection::scale_factor(weight_scale, SEISMIC_DIM_WS, 0, 0), 1.0f);            \
+        projection::dense_scale_ref<(SEISMIC_DIM_WS > 1)>(weight_scale, SEISMIC_DIM_WS, \
+            SEISMIC_WEIGHT_SCALE_STRIDE_0),                                             \
+        projection::ScaleRef<false>{1.0f});                                             \
     projection::Weights<packets::W0> w{{weight, KERNEL_W0_LAYOUT(k), k}}
 
 // The GEMV's rows: the norm applied as they stage, from their sums of
@@ -57,7 +59,7 @@ typedef projection::operands<OPERAND_RECIPE> Operands;
 #define PROJECTION_GEMV_INPUT(x)                                                        \
     PROJECTION_SQUARES_SHARED(squares, decltype(raw)::parts);                           \
     projection::threadgroup_squares_runtime(raw, m, squares, simdgroups, sg, lane);     \
-    const auto x = projection::shared_norm(raw, squares)
+    const auto x = projection::with_rht<uint(SEISMIC_STATIC_RHT)>(projection::shared_norm(raw, squares))
 #define PROJECTION_FACTORS factors
 #define PROJECTION_SCALES scales
 #define PROJECTION_BOUNDS                                                               \
@@ -72,7 +74,8 @@ kernel void readout_head_rows_stage(PROJECTION_ARGUMENTS,
     uint thread_index [[thread_index_in_threadgroup]]) {
     PROJECTION_NORMALIZE_SHARED(norms);
     PROJECTION_OPERANDS(0u);
-    Operands::normalize<256>(raw, item, normalized, k, norms, thread_index);
+    Operands::normalize<256>(projection::with_rht<uint(SEISMIC_STATIC_RHT)>(raw), item, normalized, k, norms,
+        thread_index);
 }
 #endif
 

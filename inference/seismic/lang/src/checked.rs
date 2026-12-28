@@ -594,6 +594,16 @@ impl CheckedModule {
         })
     }
 
+    /// Raw stored native asset source for `entry` and `backend` (`Cow::Borrowed`
+    /// for embedded release bundles), for zero-copy cache keying.
+    pub fn native_asset_cow(
+        &self,
+        entry: EntryId,
+        backend: BackendName,
+    ) -> Option<&Cow<'static, str>> {
+        self.assets.get(&(entry, backend))
+    }
+
     /// The source set this module was checked from, for diagnostics and
     /// build-script fingerprinting only.
     pub fn sources(&self) -> &SourceSet {
@@ -1235,6 +1245,24 @@ impl<I: std::borrow::Borrow<NativeImplementation>> DeviceBound<I> {
         self.preferred_specialization(statics, |parameter| &parameter.default)
     }
 
+    /// Whether any declared entry or launch parameter specifies a numerical
+    /// validation `reference` distinct from its `default`. When `false`,
+    /// [`Self::reference_specialization`] is guaranteed to equal
+    /// [`Self::default_specialization`].
+    pub fn has_distinct_reference(&self) -> bool {
+        let implementation = self.implementation();
+        implementation
+            .params
+            .iter()
+            .chain(
+                implementation
+                    .launches
+                    .iter()
+                    .flat_map(|launch| &launch.params),
+            )
+            .any(|parameter| parameter.reference.is_some())
+    }
+
     /// The numerical-validation reference configuration at the given static
     /// values: every parameter at its declared `reference` (falling back to
     /// `default` when `reference` is `None`) when that configuration is
@@ -1395,11 +1423,11 @@ impl<I: std::borrow::Borrow<NativeImplementation>> DeviceBound<I> {
 }
 
 impl OnDevice {
-    /// The implementation with every parameter's default resolved at
-    /// `statics` and stated as its value: a change to the parameters'
-    /// listed values ([`Self::adjusted`]) then keeps each default where
-    /// its declaration put it, whatever `least` or `greatest` would pick
-    /// over the new values.
+    /// The implementation with every parameter's default (and validation
+    /// reference, when distinct) resolved at `statics` and stated as its
+    /// value: a change to the parameters' listed values ([`Self::adjusted`])
+    /// then keeps each default and reference where its declaration put it,
+    /// whatever `least` or `greatest` would pick over the new values.
     pub fn with_defaults_at(
         mut self,
         statics: &NativeSpecialization,
@@ -1418,7 +1446,7 @@ impl OnDevice {
             .zip(references)
         {
             parameter.default = NativeDefault::Value(NativeNatExpr::Constant(default_value));
-            if parameter.reference.is_some() {
+            if parameter.reference.is_some() || reference_value != default_value {
                 parameter.reference = Some(NativeDefault::Value(NativeNatExpr::Constant(reference_value)));
             }
         }
@@ -1739,14 +1767,24 @@ impl NativeImplementation {
     }
 
     /// Whether the configurations of the implementation are those of every
-    /// formation of it: its `where` reads no element, as it does once
-    /// instantiated at its bindings ([`Self::at_elements`]). Otherwise which
-    /// configurations are admissible depends on the bindings, and
-    /// enumerating or validating them is `Unbound`.
+    /// formation of it on every device: its `where` reads no element, as it
+    /// does once instantiated at its bindings ([`Self::at_elements`]), and no
+    /// device property, as it does once bound on a device
+    /// ([`Self::at_device`]). Otherwise which configurations are admissible
+    /// depends on the bindings or the device, and enumerating or validating
+    /// them is `Unbound`.
     fn enumerable(&self) -> Result<(), NativeSpecializationError> {
-        match self.constraint.as_ref().and_then(NativeCondition::element_read) {
+        let Some(constraint) = &self.constraint else {
+            return Ok(());
+        };
+        if let Some((element, query)) = constraint.element_read() {
+            return Err(NativeSpecializationError::Unbound(query.spelled(element)));
+        }
+        let mut devices = Vec::new();
+        constraint.device_reads(&mut devices);
+        match devices.first() {
             None => Ok(()),
-            Some((element, query)) => Err(NativeSpecializationError::Unbound(query.spelled(element))),
+            Some(name) => Err(NativeSpecializationError::Unbound(format!("device.{name}"))),
         }
     }
 
@@ -1828,8 +1866,11 @@ pub struct NativeParameter {
     pub form: bool,
     pub values: Vec<u64>,
     pub default: NativeDefault,
-    /// Optional numerical-validation oracle value (only on `arithmetic`
-    /// parameters). When `None`, `default` is also the validation reference.
+    /// Optional numerical-validation oracle value. Declarations only permit
+    /// `reference` on `arithmetic` parameters, and [`OnDevice::with_defaults_at`]
+    /// also materializes it on dependent parameters whose resolved reference
+    /// differs from their resolved default. When `None`, `default` is also the
+    /// validation reference.
     pub reference: Option<NativeDefault>,
     pub role: NativeParameterRole,
 }
@@ -3436,9 +3477,10 @@ pub enum NativeSpecializationError {
         low: u64,
         high: u64,
     },
-    /// The `where` condition reads an element (this read), so the
-    /// configurations are those of the implementation at its bindings
-    /// ([`NativeImplementation::at_elements`]), not of the declaration.
+    /// The `where` condition reads an element or a device property (this
+    /// read), so the configurations are those of the implementation at its
+    /// bindings ([`NativeImplementation::at_elements`]) or on a device
+    /// ([`NativeImplementation::at_device`]), not of the declaration.
     Unbound(String),
 }
 
@@ -6320,6 +6362,32 @@ mod native_tests {
         let reference = fixed.reference_specialization(&statics).unwrap();
         assert_eq!(default.param("LANES"), Some(8));
         assert_eq!(reference.param("LANES"), Some(8));
+    }
+
+    #[test]
+    fn with_defaults_at_preserves_dependent_launch_param_reference() {
+        let ok = crate::native_source::check_fixture(
+            source(
+                "native scale for metal from \"scale.metal\":\n    static (N)\n    params (arithmetic PACK in [0, 1] default 1 reference 0)\n    launch scale:\n        params (TALL_K in [64, 128] default greatest where TALL_K == 64 or (TALL_K == 128 and PACK == 0))\n        threadgroups (ceil_div(N, TALL_K), 1, 1)\n        threads_per_threadgroup (32, 1, 1)\n",
+            ),
+            &[],
+        )
+        .expect("dependent launch parameter checks");
+        let entry = ok.entry_named("scale").unwrap();
+        let native = ok.native_implementation(entry, BackendName::Metal).unwrap();
+        let statics = NativeSpecialization::new().with_static("N", 512);
+        let before = DeviceBound(native.clone());
+        let after = before.clone().with_defaults_at(&statics).unwrap();
+        let default_before = before.default_specialization(&statics).unwrap();
+        let default_after = after.default_specialization(&statics).unwrap();
+        let reference_before = before.reference_specialization(&statics).unwrap();
+        let reference_after = after.reference_specialization(&statics).unwrap();
+        assert_eq!(default_before.param("PACK"), Some(1));
+        assert_eq!(default_before.launch_param(0, "TALL_K"), Some(64));
+        assert_eq!(default_after, default_before);
+        assert_eq!(reference_before.param("PACK"), Some(0));
+        assert_eq!(reference_before.launch_param(0, "TALL_K"), Some(128));
+        assert_eq!(reference_after, reference_before);
     }
 
     /// The declared defaults are only the first candidate: at statics where

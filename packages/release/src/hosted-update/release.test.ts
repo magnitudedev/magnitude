@@ -15,8 +15,11 @@ describe("public update release", () => {
   it("offers a Docker installation the Linux CLI-only release and names the CLI-only download", async () => {
     expect(await Effect.runPromise(releaseTargetOf({ os: "linux", arch: "arm64", package: "docker" }))).toEqual({ os: "linux", arch: "arm64", package: "cli-only" })
     expect(await Effect.runPromise(releaseTargetOf({ os: "windows", arch: "x64", package: "cli-only" }))).toEqual({ os: "windows", arch: "x64", package: "cli-only" })
-    expect(Either.isLeft(await Effect.runPromise(Effect.either(releaseTargetOf({ os: "windows", arch: "arm64", package: "cli-only" }))))).toBe(true)
+    expect(await Effect.runPromise(releaseTargetOf({ os: "windows", arch: "arm64", package: "cli-only" }))).toEqual({ os: "windows", arch: "arm64", package: "cli-only" })
+    expect(await Effect.runPromise(releaseTargetOf({ os: "windows", arch: "arm64", package: "windows-exe" }))).toEqual({ os: "windows", arch: "arm64", package: "windows-exe" })
+    expect(Either.isLeft(await Effect.runPromise(Effect.either(releaseTargetOf({ os: "windows", arch: "arm64", package: "dmg" }))))).toBe(true)
     expect(updateInstallerFilename({ os: "darwin", arch: "x64", package: "cli-only" })).toBe("magnitude-cli-only.tar.gz")
+    expect(updateInstallerFilename({ os: "windows", arch: "arm64", package: "windows-exe" })).toBe("magnitude-setup.exe")
   })
   it("has four fields and signs a fixed domain-separated representation independent of JSON order", async () => {
     const release = await signed()

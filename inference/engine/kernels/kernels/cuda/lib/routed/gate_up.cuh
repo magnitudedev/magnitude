@@ -21,7 +21,6 @@
 using Raw = projection::Plain<ELEMENT_OF(SEISMIC_ELEMENT_A), projection::AllRows>;
 constexpr int RECIPE =
     projection::OperandRecipe<packets::W0_OPERAND_RECIPE, packets::W1_OPERAND_RECIPE>::RECIPE;
-using Pro = projection::Operands<RECIPE, Raw>;
 using Epi = projection::Glu<ELEMENT_OF(SEISMIC_ELEMENT_A)>;
 
 // Where choice (m, k) of `expert` reads its gate and up weights: a bank
@@ -43,8 +42,21 @@ struct Weights {
 // The rows the gathered GEMV reads: the normalized rows, or where the experts
 // take quantized operands the rows `routed_gate_up_stage` formed.
 constexpr bool STAGED_OPERANDS = RECIPE != 0;
+#if SEISMIC_STATIC_RHT != 0 && defined(SEISMIC_BUFFER_SCRATCH_RHT_OPERANDS)
+constexpr bool CHOICE_RHT_STAGED = true;
+#define CHOICE_RHT_ROWS SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_RHT_OPERANDS)
+#define CHOICE_RHT_STRIDE SEISMIC_DIM_H
+#define GATHERED_ROWS \
+    (STAGED_OPERANDS ? SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_OPERANDS) : SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_RHT_OPERANDS))
+#define GATHERED_STRIDE SEISMIC_DIM_H
+#else
+constexpr bool CHOICE_RHT_STAGED = false;
+#define CHOICE_RHT_ROWS SEISMIC_PTR(SEISMIC_BUFFER_NORMALIZED)
+#define CHOICE_RHT_STRIDE SEISMIC_NORMALIZED_STRIDE_0
 #define GATHERED_ROWS (STAGED_OPERANDS ? SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_OPERANDS) : SEISMIC_PTR(SEISMIC_BUFFER_NORMALIZED))
 #define GATHERED_STRIDE (STAGED_OPERANDS ? SEISMIC_DIM_H : SEISMIC_NORMALIZED_STRIDE_0)
+#endif
+#define CHOICE_STAGED_PTR(m) (STAGED_OPERANDS ? SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_OPERANDS) + (m) * SEISMIC_DIM_H * 2 : nullptr)
 
 #define ROUTED_GATE_UP_CHOICE_BODY                                                                              \
     using Shape = routed::DecodeShape<TPW, KSPLIT>;                                                             \
@@ -63,11 +75,19 @@ constexpr bool STAGED_OPERANDS = RECIPE != 0;
         return;                                                                                                 \
     /* Block-collective: before any warp leaves. */                                                             \
     constexpr bool USE_SHARED_ROW = projection::shared_row_fits<SEISMIC_DIM_H, packets::W0, packets::W1>();     \
-    const auto pro = projection::one_row_source<USE_SHARED_ROW>(                                                \
-        Pro{Raw{normalized + m * SEISMIC_NORMALIZED_STRIDE_0 * 2, SEISMIC_NORMALIZED_STRIDE_0,                  \
-                projection::AllRows{}}},                                                                        \
-        SEISMIC_DIM_H,                                                                                          \
-        STAGED_OPERANDS ? SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_OPERANDS) + m * SEISMIC_DIM_H * 2 : nullptr);      \
+    constexpr bool CHOICE_INLINE_RHT = (SEISMIC_STATIC_RHT != 0) && USE_SHARED_ROW;                             \
+    constexpr bool CHOICE_STAGED_RHT = (SEISMIC_STATIC_RHT != 0) && !USE_SHARED_ROW;                            \
+    static_assert(!CHOICE_INLINE_RHT || !STAGED_OPERANDS,                                                       \
+                  "inline choice RHT requires rounded operands");                                               \
+    static_assert(!CHOICE_STAGED_RHT || CHOICE_RHT_STAGED,                                                      \
+                  "staged choice RHT requires rht_operands scratch");                                           \
+    const projection::u8 *choice_src = CHOICE_STAGED_RHT ? CHOICE_RHT_ROWS : normalized;                        \
+    const projection::u64 choice_stride = CHOICE_STAGED_RHT ? CHOICE_RHT_STRIDE : SEISMIC_NORMALIZED_STRIDE_0;  \
+    const auto choice_pro = projection::Operands<                                                               \
+        RECIPE, projection::WithRht<CHOICE_INLINE_RHT ? SEISMIC_STATIC_RHT : 0, Raw>>{                          \
+        projection::with_rht<CHOICE_INLINE_RHT ? SEISMIC_STATIC_RHT : 0>(                                       \
+            Raw{choice_src + m * choice_stride * 2, choice_stride, projection::AllRows{}})};                    \
+    const auto pro = projection::one_row_source<USE_SHARED_ROW>(choice_pro, SEISMIC_DIM_H, CHOICE_STAGED_PTR(m));                                                                   \
     const Weights weights = CHOICE_WEIGHTS(source);                                                             \
     const element::Out<ELEMENT_OF(SEISMIC_ELEMENT_A)> product =                                                 \
         ROUTED_GATE_UP_PRODUCT_OUT.offset(m * ROUTED_GATE_UP_PRODUCT_STRIDE_0 + k * ROUTED_GATE_UP_PRODUCT_STRIDE_1); \
@@ -79,20 +99,38 @@ constexpr bool STAGED_OPERANDS = RECIPE != 0;
     }                                                                                                           \
     projection::stage_points(Readers{});                                                                        \
     const projection::u64 group = Shape::tile_group();                                                          \
-    const auto epi = projection::scaling<(SEISMIC_DIM_GS + SEISMIC_DIM_US != 0)>::wrap(                         \
+    const auto epi = projection::scaling<(SEISMIC_DIM_GS + SEISMIC_DIM_US != 0), (SEISMIC_DIM_GR > 1),          \
+                                         (SEISMIC_DIM_UR > 1)>::wrap(                                           \
         Epi{product, 0, (int)SEISMIC_PARAM_ACTIVATION},                                                         \
-        projection::scale_factor(SEISMIC_PTR(SEISMIC_BUFFER_GATE_SCALE), SEISMIC_DIM_GS,                        \
-                                 SEISMIC_GATE_SCALE_STRIDE_0, expert),                                          \
-        projection::scale_factor(SEISMIC_PTR(SEISMIC_BUFFER_UP_SCALE), SEISMIC_DIM_US,                          \
-                                 SEISMIC_UP_SCALE_STRIDE_0, expert));                                           \
+        projection::scale_ref<(SEISMIC_DIM_GR > 1)>(SEISMIC_PTR(SEISMIC_BUFFER_GATE_SCALE), SEISMIC_DIM_GS,     \
+                                                    SEISMIC_GATE_SCALE_STRIDE_0, expert,                        \
+                                                    SEISMIC_GATE_SCALE_STRIDE_1),                               \
+        projection::scale_ref<(SEISMIC_DIM_UR > 1)>(SEISMIC_PTR(SEISMIC_BUFFER_UP_SCALE), SEISMIC_DIM_US,       \
+                                                    SEISMIC_UP_SCALE_STRIDE_0, expert,                          \
+                                                    SEISMIC_UP_SCALE_STRIDE_1));                                \
     projection::gemv_segment<Shape>(shared, pro, 1u, SEISMIC_DIM_H / 64, group, SEISMIC_DIM_F,                  \
                                     PACKETS_MATRIX(KERNEL_W0, weights.gate),                                     \
                                     PACKETS_MATRIX(KERNEL_W1, weights.up), epi);
 
+#if SEISMIC_STATIC_RHT != 0 && defined(SEISMIC_BUFFER_SCRATCH_RHT_OPERANDS)
 #define ROUTED_GATE_UP_STAGE_BODY                                                                               \
-    projection::form_gemv_row(Pro{Raw{SEISMIC_PTR(SEISMIC_BUFFER_NORMALIZED),                                   \
+    projection::form_gemv_row(projection::Operands<RECIPE, Raw>{                                                \
+                                  Raw{SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_RHT_OPERANDS),                         \
+                                      SEISMIC_DIM_H, projection::AllRows{}}},                                   \
+                              blockIdx.x, SEISMIC_DIM_H, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_OPERANDS));
+#else
+#define ROUTED_GATE_UP_STAGE_BODY                                                                               \
+    projection::form_gemv_row(projection::Operands<RECIPE, Raw>{                                                \
+                                  Raw{SEISMIC_PTR(SEISMIC_BUFFER_NORMALIZED),                                   \
                                       SEISMIC_NORMALIZED_STRIDE_0, projection::AllRows{}}},                     \
                               blockIdx.x, SEISMIC_DIM_H, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_OPERANDS));
+#endif
+
+#define ROUTED_GATE_UP_RHT_STAGE_BODY                                                                           \
+    projection::form_gemv_row(projection::with_rht<SEISMIC_STATIC_RHT>(                                         \
+                                  Raw{SEISMIC_PTR(SEISMIC_BUFFER_NORMALIZED),                                   \
+                                      SEISMIC_NORMALIZED_STRIDE_0, projection::AllRows{}}),                     \
+                              blockIdx.x, SEISMIC_DIM_H, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_RHT_OPERANDS));
 
 #define ROUTED_GATE_UP_GATHERED_BODY(NB)                                                                        \
     using Shape = routed::DecodeGatheredShape<GATHER_TPW, GATHER_KSPLIT, NB>;                                   \
@@ -106,7 +144,7 @@ constexpr bool STAGED_OPERANDS = RECIPE != 0;
         const slab::Source src = CHOICE_SOURCE(c / slots, c % slots, ex);                                       \
         return routed::ChoiceKey{ex, src.code, ROUTED_GATE_UP_IS_ACTIVE(c, src)};                               \
     };                                                                                                          \
-    constexpr bool INBLOCK_OP = (NB == 1) && routed::gathered_inblock_op<RECIPE>(SEISMIC_DIM_H);                \
+    constexpr bool INBLOCK_OP = (NB == 1) && (SEISMIC_STATIC_RHT == 0) && routed::gathered_inblock_op<RECIPE>(SEISMIC_DIM_H); \
     const projection::u64 gather_stride = INBLOCK_OP ? SEISMIC_NORMALIZED_STRIDE_0 : GATHERED_STRIDE;           \
     if (!routed::gather(table, record, (unsigned)SEISMIC_DIM_M, slots, at, gather_stride, 0,                    \
                         ROUTED_GATE_UP_PRODUCT_STRIDE_0, ROUTED_GATE_UP_PRODUCT_STRIDE_1))                      \
@@ -122,13 +160,16 @@ constexpr bool STAGED_OPERANDS = RECIPE != 0;
     }                                                                                                           \
     projection::stage_points(Readers{});                                                                        \
     const projection::u64 group = Shape::tile_group();                                                          \
-    const auto epi = projection::scaling<(SEISMIC_DIM_GS + SEISMIC_DIM_US != 0)>::wrap(                         \
+    const auto epi = projection::scaling<(SEISMIC_DIM_GS + SEISMIC_DIM_US != 0), (SEISMIC_DIM_GR > 1),          \
+                                         (SEISMIC_DIM_UR > 1)>::wrap(                                           \
         routed::ChoiceRows<Epi>{Epi{ROUTED_GATE_UP_PRODUCT_OUT, 0, (int)SEISMIC_PARAM_ACTIVATION},              \
                                 table.products},                                                                \
-        projection::scale_factor(SEISMIC_PTR(SEISMIC_BUFFER_GATE_SCALE), SEISMIC_DIM_GS,                        \
-                                 SEISMIC_GATE_SCALE_STRIDE_0, expert),                                          \
-        projection::scale_factor(SEISMIC_PTR(SEISMIC_BUFFER_UP_SCALE), SEISMIC_DIM_US,                          \
-                                 SEISMIC_UP_SCALE_STRIDE_0, expert));                                           \
+        projection::scale_ref<(SEISMIC_DIM_GR > 1)>(SEISMIC_PTR(SEISMIC_BUFFER_GATE_SCALE), SEISMIC_DIM_GS,     \
+                                                    SEISMIC_GATE_SCALE_STRIDE_0, expert,                        \
+                                                    SEISMIC_GATE_SCALE_STRIDE_1),                               \
+        projection::scale_ref<(SEISMIC_DIM_UR > 1)>(SEISMIC_PTR(SEISMIC_BUFFER_UP_SCALE), SEISMIC_DIM_US,       \
+                                                    SEISMIC_UP_SCALE_STRIDE_0, expert,                          \
+                                                    SEISMIC_UP_SCALE_STRIDE_1));                                \
     routed::gemv_gathered_or_inblock<Shape, INBLOCK_OP, RECIPE, false>(                                             \
         shared, table, SEISMIC_PTR(SEISMIC_BUFFER_NORMALIZED), GATHERED_ROWS, (unsigned)SEISMIC_DIM_M,          \
         SEISMIC_DIM_H, group, SEISMIC_DIM_F, PACKETS_MATRIX(KERNEL_W0, weights.gate),                           \

@@ -297,7 +297,8 @@ impl NativeProbe {
 
     fn pipeline(&self, source: &str) -> Retained<ProtocolObject<dyn MTLComputePipelineState>> {
         let raw = self.device.handle().raw();
-        let options = compile_options(self.description.device_info().language);
+        let options = compile_options(self.description.device_info().language)
+            .expect("Metal compile options");
         let library = raw
             .newLibraryWithSource_options_error(&NSString::from_str(source), Some(&options))
             .unwrap_or_else(|e| panic!("probe does not compile: {e}\n{source}"));

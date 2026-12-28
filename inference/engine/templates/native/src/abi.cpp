@@ -316,7 +316,6 @@ prepared_state apply_request_payload(const template_state & state, const uint8_t
         request.chat_template_kwargs["truncate_history_thinking"] = "false";
     }
     if (data.contains("json_schema")) {
-        if (!request.tools.empty()) { throw std::invalid_argument("Combining tools with JSON output is unsupported"); }
         lower(std::nullopt, data.at("json_schema"));
         request.json_schema = data.at("json_schema").dump();
     }

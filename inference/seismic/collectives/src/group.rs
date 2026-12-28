@@ -6056,6 +6056,14 @@ impl CudaCollectiveGroup {
                 )?;
             }
             self.contexts[r].event_record(&st.ev_reduce_done[r][sub], compute)?;
+            if wire_precision == CollectiveWirePrecision::ExactF32 {
+                // In `ExactF32` mode, `tx_streams[r]` reads directly from
+                // `partial_ptrs[r]`; fence `compute` on `ev_dtoh_done[r][sub]`
+                // after `reduce2` so subsequent sublayers/places reusing
+                // `partial_ptrs[r]` on `compute` can never overwrite it while
+                // `tx_streams[r]` is still reading it for the peer.
+                self.contexts[r].stream_wait_event(compute, &st.ev_dtoh_done[r][sub])?;
+            }
         }
         self.pipelined_prefill_lifecycle.commit_finish(sub)?;
         Ok(())

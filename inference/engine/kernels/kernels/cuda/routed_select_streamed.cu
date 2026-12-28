@@ -47,14 +47,16 @@ extern "C" __launch_bounds__(256, 2) __global__ void routed_select_streamed_orde
         return;
     const float *logits = reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_LOGITS));
     const float *bias = reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_BIAS));
+    const float *media_bias = reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_MEDIA_BIAS));
+    const int *media_mask = reinterpret_cast<const int *>(SEISMIC_PTR(SEISMIC_BUFFER_MEDIA_MASK));
     const float *expert_scale = reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_EXPERT_SCALE));
     int *routes = reinterpret_cast<int *>(SEISMIC_PTR(SEISMIC_BUFFER_ROUTES));
     const auto weights = SEISMIC_OUT_WEIGHTS;
     ROUTED_KEYS_RECORD;
     for (unsigned row = threadIdx.x / 32; row < m; row += blockDim.x / 32) {
         const float *row_logits = logits + static_cast<unsigned long long>(row) * SEISMIC_DIM_E;
-        select_row(row, [&](unsigned e) { return __ldcg(row_logits + e); }, bias, expert_scale, routes, weights,
-                   seismic_words_value, ROUTED_ROW_KEYS(row));
+        select_row(row, [&](unsigned e) { return __ldcg(row_logits + e); }, bias, media_bias, media_mask,
+                   expert_scale, routes, weights, seismic_words_value, ROUTED_ROW_KEYS(row));
     }
     int *words = reinterpret_cast<int *>(dynamic_shared);
     const ResolvePorts bank =

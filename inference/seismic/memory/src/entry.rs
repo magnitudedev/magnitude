@@ -119,6 +119,14 @@ pub trait Entry: Send + Sync + 'static {
     /// is made in). Refused, nothing is allocated; admitted, the bytes are
     /// the entry's until [`Self::freed`] with the same wiring.
     fn take(&self, change: &Change, bytes: u64, wiring: Wiring) -> Result<(), Refused>;
+    /// Admit `bytes` more of `wiring` only from genuinely unclaimed free room,
+    /// never evicting or logically yielding caches and never borrowing
+    /// allocatable room reserved for another entry's committed claim. Block
+    /// sub-allocators use this for speculative block slack so opening a shared
+    /// pool block never starves a caller's remaining committed claim.
+    fn take_unclaimed(&self, change: &Change, bytes: u64, wiring: Wiring) -> Result<(), Refused> {
+        self.take(change, bytes, wiring)
+    }
     /// `bytes` of `wiring` a driver already took for the entry, known only
     /// after the native call made them (an allocation's rounding, driver
     /// objects, recorded graphs): never refused. Recorded inside `change`.
@@ -165,6 +173,13 @@ impl Charge {
     /// they back, inside `change`.
     pub fn take(change: &Change, entry: &Arc<dyn Entry>, bytes: u64, wiring: Wiring) -> Result<Self, Refused> {
         entry.take(change, bytes, wiring)?;
+        Ok(Self { entry: entry.clone(), bytes, wiring })
+    }
+
+    /// Admit `bytes` of `wiring` on `entry` from unclaimed free room alone
+    /// ([`Entry::take_unclaimed`]), inside `change`.
+    pub fn take_unclaimed(change: &Change, entry: &Arc<dyn Entry>, bytes: u64, wiring: Wiring) -> Result<Self, Refused> {
+        entry.take_unclaimed(change, bytes, wiring)?;
         Ok(Self { entry: entry.clone(), bytes, wiring })
     }
 

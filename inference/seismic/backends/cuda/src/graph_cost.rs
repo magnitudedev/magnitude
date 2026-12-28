@@ -35,9 +35,9 @@ use crate::CudaPtxPrograms;
 use seismic_compiler::errors::ExecutionError;
 use seismic_native_target::{ProgramEntry, ProgramSource};
 use seismic_compiler::graph_cost::{GraphCensus, GraphCost};
-use std::collections::BTreeMap;
-use std::ffi::c_void;
-use std::sync::Mutex;
+use std::collections::{BTreeMap, HashMap};
+use std::ffi::{c_int, c_void};
+use std::sync::{Mutex, OnceLock};
 
 /// The granules each measurement spans at least: each term is resolved to
 /// a granule in this many, what the free memory's granular readings allow.
@@ -51,8 +51,11 @@ const MOST_UNITS: u64 = 1 << 16;
 
 /// The empty kernel a calibration node launches, taking one word, as PTX
 /// (NUL-terminated, as the driver's loader reads it), and its entry.
+/// Targets `PtxTarget::BASELINE` (`sm_80` / PTX 7.1), matching the backend's
+/// admission floor (`ComputeCapability::SM80`) rather than deprecated Maxwell
+/// (`sm_50`) PTX targets.
 const KERNEL: (&str, &str) = (
-    ".version 7.0\n.target sm_50\n.address_size 64\n.visible .entry seismic_graph(.param .u64 seismic_word)\n{\n\tret;\n}\n\0",
+    ".version 7.1\n.target sm_80\n.address_size 64\n.visible .entry seismic_graph(.param .u64 seismic_word)\n{\n\tret;\n}\n\0",
     "seismic_graph",
 );
 
@@ -64,6 +67,152 @@ pub const UNMEASURED: GraphCost = GraphCost::Pooled { graph: 256 << 10, launch: 
 
 /// Each device's measured cost ([`graph_cost`]), by ordinal.
 static COSTS: Mutex<BTreeMap<u32, GraphCost>> = Mutex::new(BTreeMap::new());
+
+/// `CUDA_ERROR_NOT_SUPPORTED`.
+const CUDA_ERROR_NOT_SUPPORTED: i32 = 801;
+
+/// Why a CUDA device's driver failed the minimal graph-support probe required
+/// for execution and graph-memory measurement.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum GraphSupportError {
+    /// A required CUDA graph driver entry point is absent from the loaded library.
+    MissingSymbol(&'static str),
+    /// The driver returned `CUDA_ERROR_NOT_SUPPORTED` (801) for a required
+    /// graph operation (for example ZLUDA shims that stub `cuGraphAddKernelNode`
+    /// or `cuGraphCreate`).
+    Unsupported(driver::DriverError),
+    /// Another driver or JIT error prevented the minimal graph lifecycle from
+    /// completing.
+    ProbeFailed(String),
+    /// The device is transiently busy; never cached across discovery refreshes.
+    Busy(String),
+}
+
+/// Process-wide cache of permanent CUDA graph-support probe outcomes per device
+/// ordinal. Transient `Busy` results are not cached so a later discovery retry
+/// can re-probe once the device becomes free.
+static GRAPH_SUPPORT: OnceLock<Mutex<HashMap<u32, Result<(), GraphSupportError>>>> =
+    OnceLock::new();
+
+/// Verify that `driver` exposes every CUDA graph entry point that execution
+/// and graph-memory measurement unconditionally call.
+fn required_graph_symbols(driver: &driver::Driver) -> Result<(), &'static str> {
+    let required: [(&'static str, bool); 9] = [
+        ("cuGraphCreate", driver.graph_create.is_some()),
+        ("cuGraphAddKernelNode_v2", driver.graph_add_kernel_node.is_some()),
+        ("cuGraphInstantiateWithFlags", driver.graph_instantiate.is_some()),
+        ("cuGraphDestroy", driver.graph_destroy.is_some()),
+        ("cuGraphExecDestroy", driver.graph_exec_destroy.is_some()),
+        (
+            "cuGraphExecKernelNodeSetParams_v2",
+            driver.graph_exec_kernel_node_set_params.is_some(),
+        ),
+        ("cuGraphNodeSetEnabled", driver.graph_node_set_enabled.is_some()),
+        ("cuGraphUpload", driver.graph_upload.is_some()),
+        ("cuGraphLaunch", driver.enqueue.has_graph_launch()),
+    ];
+    for (symbol, present) in required {
+        if !present {
+            return Err(symbol);
+        }
+    }
+    Ok(())
+}
+
+fn classify_driver_error(error: driver::DriverError) -> GraphSupportError {
+    if error.code == CUDA_ERROR_NOT_SUPPORTED {
+        GraphSupportError::Unsupported(error)
+    } else if error.is_busy() {
+        GraphSupportError::Busy(error.to_string())
+    } else {
+        GraphSupportError::ProbeFailed(error.to_string())
+    }
+}
+
+fn classify_jit_error(error: driver::JitError) -> GraphSupportError {
+    match error {
+        driver::JitError::Driver(err) => classify_driver_error(err),
+        driver::JitError::Toolchain { error: err, log } => match classify_driver_error(err) {
+            GraphSupportError::ProbeFailed(detail) => {
+                let log = log.trim();
+                if log.is_empty() {
+                    GraphSupportError::ProbeFailed(detail)
+                } else {
+                    GraphSupportError::ProbeFailed(format!("{detail}: {log}"))
+                }
+            }
+            other => other,
+        },
+        driver::JitError::MalformedImage(detail) => GraphSupportError::ProbeFailed(detail),
+    }
+}
+
+/// Exercise the minimal CUDA graph lifecycle on `ordinal` in a temporary
+/// primary context: module load of the empty calibration kernel, graph create,
+/// kernel node add, instantiate, kernel-node param update, node enable toggle,
+/// upload, launch, and synchronize. Releasing the temporary context tears down
+/// the probe's resources when no live context is held.
+fn probe_graph_support_live(ordinal: u32) -> Result<(), GraphSupportError> {
+    let driver = driver::Driver::load().map_err(GraphSupportError::ProbeFailed)?;
+    required_graph_symbols(&driver).map_err(GraphSupportError::MissingSymbol)?;
+    let ordinal_c = c_int::try_from(ordinal)
+        .map_err(|_| GraphSupportError::ProbeFailed(format!("ordinal {ordinal} exceeds the driver ABI")))?;
+    let context = driver::Context::retain(driver, ordinal_c).map_err(classify_driver_error)?;
+    let (source, entry) = KERNEL;
+    let (_module, functions) = driver::load_module(&context, source.as_bytes(), &[entry])
+        .map_err(classify_jit_error)?;
+    let mut word = [0u8; 8];
+    let mut parameters = [word.as_mut_ptr().cast::<c_void>()];
+    let launch = node(functions[0], &mut parameters);
+    let mut graph = driver::Graph::new(&context).map_err(classify_driver_error)?;
+    graph
+        .push_kernel(&launch, Edge::Complete, &[])
+        .map_err(classify_driver_error)?;
+    let exec = graph.instantiate().map_err(classify_driver_error)?;
+    exec.set_kernel(graph.node(0), &launch)
+        .map_err(classify_driver_error)?;
+    exec.set_enabled(graph.node(0), false)
+        .map_err(classify_driver_error)?;
+    exec.set_enabled(graph.node(0), true)
+        .map_err(classify_driver_error)?;
+    let stream = driver::Stream::new(&context).map_err(classify_driver_error)?;
+    exec.upload(&stream).map_err(classify_driver_error)?;
+    exec.launch(&stream).map_err(classify_driver_error)?;
+    stream.synchronize_direct().map_err(classify_driver_error)?;
+    Ok(())
+}
+
+/// Probe and cache whether `ordinal`'s CUDA driver supports the graph
+/// operations required by Magnitude's CUDA backend. Runs at most once per
+/// process per ordinal for any permanent outcome (`Ok` or unsupported/failed),
+/// so discovery rejects incomplete CUDA shims (such as ZLUDA returning
+/// `CUDA_ERROR_NOT_SUPPORTED` 801) before automatic selection commits to CUDA.
+pub(crate) fn probe_graph_support(ordinal: u32) -> Result<(), GraphSupportError> {
+    probe_graph_support_cached(ordinal, probe_graph_support_live)
+}
+
+fn probe_graph_support_cached(
+    ordinal: u32,
+    probe: impl FnOnce(u32) -> Result<(), GraphSupportError>,
+) -> Result<(), GraphSupportError> {
+    let cache = GRAPH_SUPPORT.get_or_init(Mutex::default);
+    {
+        let guard = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(cached) = guard.get(&ordinal) {
+            return cached.clone();
+        }
+    }
+    let outcome = probe(ordinal);
+    if !matches!(outcome, Err(GraphSupportError::Busy(_))) {
+        let mut guard = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.insert(ordinal, outcome.clone());
+    }
+    outcome
+}
 
 /// What graphs instantiated on `device` hold, measured on its first call
 /// in the process and kept for the device's ordinal after.
@@ -310,10 +459,61 @@ fn prepared(device: &Device, graph: driver::Graph) -> Result<driver::GraphExec, 
     Ok(exec)
 }
 
+/// Conservative upper bound for a CUDA device whose per-process graph-pool
+/// slope cannot be isolated (e.g. Linux unified-memory CUDA without NVML such
+/// as Jetson Orin), preserving the device's actual allocation `granule`.
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+const fn unmeasured_with_granule(granule: u64) -> GraphCost {
+    match UNMEASURED {
+        GraphCost::Pooled { graph, launch, .. } => GraphCost::Pooled {
+            graph,
+            launch,
+            granule,
+        },
+        other => other,
+    }
+}
+
+/// How [`Holdings::of`] observes a device's graph-pool memory growth.
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HoldingsBasis {
+    /// Per-process NVML GPU memory (Linux with NVML + visible PID).
+    ProcessNvml,
+    /// `cuMemGetInfo` (`total - free`): per-process WDDM budget on Windows, or
+    /// discrete VRAM on Linux when NVML per-process accounting is unavailable.
+    DeviceMemoryInfo,
+    /// Non-Windows unified-memory CUDA (`memory_is_host`) without per-process
+    /// NVML (for example Jetson/Tegra or a container PID namespace on GB10):
+    /// `cuMemGetInfo` reflects whole-system host RAM, which moves with OS page
+    /// cache and every process on the machine and cannot isolate graph slopes.
+    UnobservableHostMemory,
+}
+
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+const fn choose_holdings_basis(
+    is_windows: bool,
+    memory_is_host: bool,
+    has_nvml_process_bytes: bool,
+) -> HoldingsBasis {
+    if is_windows {
+        HoldingsBasis::DeviceMemoryInfo
+    } else if has_nvml_process_bytes {
+        HoldingsBasis::ProcessNvml
+    } else if memory_is_host {
+        HoldingsBasis::UnobservableHostMemory
+    } else {
+        HoldingsBasis::DeviceMemoryInfo
+    }
+}
+
 /// What the device holds that a slope reads: this process's memory on it as
-/// NVML counts it, or, where NVML counts no process, everything it holds.
-/// Windows reads no NVML: under WDDM the device's reading is this process's
-/// own budget.
+/// NVML counts it, or, where NVML counts no process on a discrete/WDDM device,
+/// everything it holds. Windows reads no NVML: under WDDM the device's reading
+/// is this process's own budget. On non-Windows unified-memory devices without
+/// per-process NVML (`HoldingsBasis::UnobservableHostMemory`), [`Self::of`]
+/// returns `Ok(None)` so [`measure`] never runs its calibration loop against
+/// whole-system host RAM.
 enum Holdings {
     #[cfg(not(target_os = "windows"))]
     Process(crate::nvml::NvmlDevice, u32),
@@ -322,17 +522,22 @@ enum Holdings {
 
 impl Holdings {
     #[cfg(target_os = "windows")]
-    fn of(_device: &Device) -> Result<Self, ExecutionError> {
-        Ok(Self::Device)
+    fn of(_device: &Device) -> Result<Option<Self>, ExecutionError> {
+        Ok(Some(Self::Device))
     }
 
     #[cfg(not(target_os = "windows"))]
-    fn of(device: &Device) -> Result<Self, ExecutionError> {
+    fn of(device: &Device) -> Result<Option<Self>, ExecutionError> {
         let uuid = crate::profile::describe(device.ordinal()).map_err(failure)?.uuid;
         let pid = std::process::id();
-        Ok(match crate::nvml::NvmlDevice::open(uuid) {
-            Some(nvml) if nvml.process_bytes(pid).is_ok() => Self::Process(nvml, pid),
-            _ => Self::Device,
+        let nvml = crate::nvml::NvmlDevice::open(uuid).filter(|nvml| nvml.process_bytes(pid).is_ok());
+        Ok(match choose_holdings_basis(false, device.memory_is_host(), nvml.is_some()) {
+            HoldingsBasis::ProcessNvml => Some(Self::Process(
+                nvml.expect("HoldingsBasis::ProcessNvml requires an open NVML device"),
+                pid,
+            )),
+            HoldingsBasis::DeviceMemoryInfo => Some(Self::Device),
+            HoldingsBasis::UnobservableHostMemory => None,
         })
     }
 
@@ -348,6 +553,15 @@ impl Holdings {
 fn measure(device: &Device, programs: &CudaPtxPrograms) -> Result<GraphCost, ExecutionError> {
     let context = device.context();
     let granule = driver::allocation_granularity(context).map_err(failure)?;
+    let Some(holdings) = Holdings::of(device)? else {
+        let bound = unmeasured_with_granule(granule);
+        tracing::warn!(
+            ordinal = device.ordinal(),
+            ?bound,
+            "NVML per-process memory is unavailable on unified-memory CUDA; using conservative graph-cost bound"
+        );
+        return Ok(bound);
+    };
     let (source, entry) = KERNEL;
     let entry = ProgramEntry::named(entry);
     let source = ProgramSource {
@@ -360,7 +574,6 @@ fn measure(device: &Device, programs: &CudaPtxPrograms) -> Result<GraphCost, Exe
     let mut word = [0u8; 8];
     let mut parameters = [word.as_mut_ptr().cast::<c_void>()];
     let launch = node(function, &mut parameters);
-    let holdings = Holdings::of(device)?;
     let held = || holdings.read(device);
     let mut kept = Vec::new();
     // What each graph of `count` nodes takes, a slope over as many as span
@@ -512,7 +725,9 @@ mod tests {
         // the driver would hand these; kept while it measures, so it takes
         // fresh memory too. Read as the calibration reads: the process's own
         // holdings, which no other process's work moves.
-        let holdings = Holdings::of(&device).unwrap();
+        let Some(holdings) = Holdings::of(&device).unwrap() else {
+            return;
+        };
         let before = holdings.read(&device).unwrap();
         let _instantiated = graphs.into_iter().map(|graph| prepared(&device, graph).unwrap()).collect::<Vec<_>>();
         let taken = holdings.read(&device).unwrap() - before;
@@ -541,7 +756,7 @@ mod tests {
         let context = device.context();
         let load = |parameters: u64| {
             let source = format!(
-                ".version 7.0\n.target sm_50\n.address_size 64\n\
+                ".version 7.1\n.target sm_80\n.address_size 64\n\
                  .visible .entry seismic_graph(.param .align 8 .b8 seismic_words[{parameters}])\n{{\n\tret;\n}}\n\0"
             );
             let (module, functions) = driver::load_module(context, source.as_bytes(), &["seismic_graph"]).unwrap();
@@ -613,7 +828,7 @@ mod tests {
         // `value`, from a module of its own; `spin` runs for `cycles`.
         let source = |name: &str, scale: u32| {
             format!(
-                ".version 7.0\n.target sm_50\n.address_size 64\n\
+                ".version 7.1\n.target sm_80\n.address_size 64\n\
                  .visible .entry {name}(.param .u64 out, .param .u32 value)\n{{\n\
                  \t.reg .u64 %a, %o;\n\t.reg .u32 %v, %t, %b, %d, %i;\n\
                  \tld.param.u64 %a, [out];\n\tld.param.u32 %v, [value];\n\tmul.lo.u32 %v, %v, {scale};\n\
@@ -626,7 +841,7 @@ mod tests {
         let fill = fill_fns[0];
         let (_twice_module, twice_fns) = driver::load_module(context, source("twice", 2).as_bytes(), &["twice"]).unwrap();
         let twice = twice_fns[0];
-        let spin_source = ".version 7.0\n.target sm_50\n.address_size 64\n\
+        let spin_source = ".version 7.1\n.target sm_80\n.address_size 64\n\
              .visible .entry spin(.param .u64 cycles)\n{\n\t.reg .u64 %s, %n, %c;\n\t.reg .pred %p;\n\
              \tld.param.u64 %n, [cycles];\n\tmov.u64 %s, %clock64;\nLOOP:\n\tmov.u64 %c, %clock64;\n\
              \tsub.u64 %c, %c, %s;\n\tsetp.lt.u64 %p, %c, %n;\n\t@%p bra LOOP;\n\tret;\n}\n\0";
@@ -790,7 +1005,7 @@ mod tests {
         let stream = device.stream();
         let params = (0..POINTERS).map(|index| format!(".param .u64 p{index}")).collect::<Vec<_>>().join(", ");
         let source = format!(
-            ".version 7.0\n.target sm_50\n.address_size 64\n\
+            ".version 7.1\n.target sm_80\n.address_size 64\n\
              .visible .entry decode_node({params}, .param .align 8 .b8 words[{WORDS}])\n{{\n\tret;\n}}\n\0"
         );
         let (_module, functions) = driver::load_module(context, source.as_bytes(), &["decode_node"]).unwrap();
@@ -972,5 +1187,157 @@ mod tests {
             with_measured * 3 < with_fallback * 2,
             "measured cost ({with_measured}) must stay far below UNMEASURED fallback ({with_fallback})"
         );
+    }
+
+    #[test]
+    fn graph_support_probe_classifies_not_supported_and_caches_permanent_outcomes() {
+        let not_supported = driver::DriverError {
+            operation: "kernel graph node",
+            code: CUDA_ERROR_NOT_SUPPORTED,
+            description: "operation not supported".into(),
+        };
+        assert_eq!(
+            classify_driver_error(not_supported.clone()),
+            GraphSupportError::Unsupported(not_supported.clone())
+        );
+
+        let busy_ordinal = u32::MAX - 101;
+        let mut calls = 0u32;
+        assert!(matches!(
+            probe_graph_support_cached(busy_ordinal, |_| {
+                calls += 1;
+                Err(GraphSupportError::Busy("busy".into()))
+            }),
+            Err(GraphSupportError::Busy(_))
+        ));
+        // Transient Busy must NOT be cached so the next discovery retries.
+        assert_eq!(
+            probe_graph_support_cached(busy_ordinal, |_| {
+                calls += 1;
+                Ok(())
+            }),
+            Ok(())
+        );
+        // Permanent Ok IS cached so subsequent discovery refreshes do not re-probe.
+        assert_eq!(
+            probe_graph_support_cached(busy_ordinal, |_| {
+                calls += 1;
+                panic!("cached Ok outcome must not re-run probe")
+            }),
+            Ok(())
+        );
+        assert_eq!(calls, 2);
+
+        // Permanent Unsupported (e.g. ZLUDA error 801) IS cached.
+        let zluda_ordinal = u32::MAX - 102;
+        let mut zluda_calls = 0u32;
+        assert_eq!(
+            probe_graph_support_cached(zluda_ordinal, |_| {
+                zluda_calls += 1;
+                Err(GraphSupportError::Unsupported(not_supported.clone()))
+            }),
+            Err(GraphSupportError::Unsupported(not_supported.clone()))
+        );
+        assert_eq!(
+            probe_graph_support_cached(zluda_ordinal, |_| {
+                zluda_calls += 1;
+                panic!("cached Unsupported outcome must not re-run probe")
+            }),
+            Err(GraphSupportError::Unsupported(not_supported))
+        );
+        assert_eq!(zluda_calls, 1);
+    }
+
+    #[test]
+    fn graph_support_probe_targets_baseline_sm80_and_preserves_jit_log() {
+        assert!(
+            KERNEL.0.starts_with(&crate::PtxTarget::BASELINE.header()),
+            "graph probe kernel must target PtxTarget::BASELINE (sm_80), got:\n{}",
+            KERNEL.0
+        );
+        let jit_error = driver::JitError::Toolchain {
+            error: driver::DriverError {
+                operation: "native image loading",
+                code: 218,
+                description: "a PTX JIT compilation failed".into(),
+            },
+            log: "  ptxas fatal : Unsupported target  \n".into(),
+        };
+        assert_eq!(
+            classify_jit_error(jit_error),
+            GraphSupportError::ProbeFailed(
+                "CUDA native image loading: a PTX JIT compilation failed (218): ptxas fatal : Unsupported target".into()
+            )
+        );
+        let busy_jit = driver::JitError::Toolchain {
+            error: driver::DriverError {
+                operation: "native image loading",
+                code: 2,
+                description: "out of memory".into(),
+            },
+            log: "transient".into(),
+        };
+        assert!(matches!(classify_jit_error(busy_jit), GraphSupportError::Busy(_)));
+    }
+
+    /// Issue #900: on non-Windows unified-memory CUDA without per-process NVML
+    /// (Jetson Orin / Tegra, or GB10 inside a container PID namespace), graph
+    /// holdings are unobservable through whole-system `cuMemGetInfo`, so
+    /// measurement returns `unmeasured_with_granule(granule)` instead of
+    /// failing or allocating graphs against host RAM noise.
+    #[test]
+    fn holdings_basis_marks_nvml_absent_linux_unified_cuda_unobservable() {
+        // Jetson Orin (Linux, unified, no NVML) -> unobservable, never DeviceMemoryInfo.
+        assert_eq!(
+            choose_holdings_basis(false, true, false),
+            HoldingsBasis::UnobservableHostMemory
+        );
+        // GB10 (Linux, unified, NVML visible) -> per-process NVML.
+        assert_eq!(
+            choose_holdings_basis(false, true, true),
+            HoldingsBasis::ProcessNvml
+        );
+        // Discrete Linux CUDA with NVML -> per-process NVML.
+        assert_eq!(
+            choose_holdings_basis(false, false, true),
+            HoldingsBasis::ProcessNvml
+        );
+        // Discrete Linux CUDA without NVML (e.g. container PID ns) -> discrete VRAM info.
+        assert_eq!(
+            choose_holdings_basis(false, false, false),
+            HoldingsBasis::DeviceMemoryInfo
+        );
+        // Windows WDDM (discrete or unified) -> per-process WDDM cuMemGetInfo.
+        assert_eq!(
+            choose_holdings_basis(true, false, false),
+            HoldingsBasis::DeviceMemoryInfo
+        );
+        assert_eq!(
+            choose_holdings_basis(true, true, false),
+            HoldingsBasis::DeviceMemoryInfo
+        );
+
+        assert_eq!(
+            unmeasured_with_granule(4 << 20),
+            GraphCost::Pooled {
+                graph: 256 << 10,
+                launch: 16 << 10,
+                granule: 4 << 20,
+            }
+        );
+        assert_eq!(unmeasured_with_granule(2 << 20), UNMEASURED);
+    }
+
+    /// On a live CUDA device, the graph-support probe completes cleanly end to
+    /// end (module load, graph create, kernel node, instantiate, set_kernel,
+    /// set_enabled, upload, launch, synchronize).
+    #[test]
+    fn live_cuda_device_passes_graph_support_probe() {
+        let Some((_exclusive, opened)) = crate::test_device() else {
+            return;
+        };
+        let ordinal = opened.service.ordinal();
+        probe_graph_support_live(ordinal).expect("healthy CUDA device must pass graph probe");
+        probe_graph_support(ordinal).expect("cached CUDA graph probe must succeed");
     }
 }

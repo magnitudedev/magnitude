@@ -40,18 +40,20 @@ pub(crate) use shared_head::ClusteredReadoutKernels;
 use shared_head::SharedHeadKernels;
 use target::TargetKernels;
 pub(crate) use target::{
-    AttentionHistoryKernels, AttentionKernels, BankCombine, BankExpansionPart, DenseDecodeKernels, BankRouteForm, BankRouteKernels, DevicePlacement,
+    AttentionHistoryKernels, AttentionKernels, AttentionRhtKernels, BankCombine, BankExpansionPart, DenseDecodeKernels, BankRouteForm, BankRouteKernels, DevicePlacement,
     BankSite, SiteAdmission, SiteForm,
-    DenseExpansionKernel, DenseKernels, ExpertBankKernels, ExpertKernels, ExpertOutputNormKernels,
-    GatedPostNormKernels, GeneralRoutedKernels, GeneralRoutedTailKernel, NGramKernels,
+    DenseExpansionKernel, DenseKernels, DenseRhtKernels, ExpertBankKernels, ExpertKernels, ExpertOutputNormKernels,
+    GatedPostNormKernels, GeneralRoutedKernels, GeneralRoutedSelectKernel, GeneralRoutedTailKernel,
+    MixDownKernel, MixUpKernel, NGramKernels,
     NGramOutputKernel, ParallelKernels, PerLayerEntryKernels, PerLayerKernels,
     PostNormKernels, ProgressiveReadoutKernels, ReadoutHeadKernels, ReadoutKernels,
-    KimiKernels, RecurrentFormKernels, RecurrentKernels, RecurrentStepKernels, RoutedDecodeKernels,
-    RoutedKernels,
-    CandidateKernels, IndexerKernels, LowRankQueryKernels, PickedKernels, PoolKernel, PooledKernels, ProjectRowsKey, ProjectSegmentsKey, RangedKernels,
-    SelectedPrefillKernel, SelectionKernels, SelectionKeyKernels,
-    MixingKernels, ShortConvKernels, SinkhornKernels, StateSpaceKernels, StreamsEntryKernels,
-    StreamsKernels,
+    DeltaProductStepKernels, KimiKernels, RecurrentFormKernels, RecurrentKernels,
+    RecurrentRhtKernels, RecurrentSpliceAbKernels, RecurrentStepKernels, RoutedDecodeKernels,
+    RoutedKernels, SharedGateKernels, SharedRhtKernels,
+    CandidateKernels, IndexerKernels, IndexerPreNormKernels, LowRankQueryKernels, PickedKernels, PoolKernel, PooledKernels, ProjectRowsKey, ProjectSegmentsKey, RangedKernels,
+    SelectedPrefillKernel, SelectionKernels, SelectionKeyKernels, SelectionKeyPoolKernel,
+    MixingKernels, ShortConvKernels, SinkhornKernels, StateSpaceKernels, StaticStreamKernels,
+    StreamsEntryKernels, StreamsKernels,
     SublayerOutput, TableConversion,
     TapKernels,
 };
@@ -76,7 +78,9 @@ use crate::{
 use magnitude_kernels::{
     attention_append_k8v4, attention_decode, attention_decode_k8v4, attention_output,
     attention_prefill, attention_prefill_k8v4, attention_project, conditioning_overlay, copy_rows,
-    dense_expand, dense_output, dense_up, draft_rows, embedding_rows, feature_copy,
+    dense_expand, dense_output, dense_up, delta_product_chunk, delta_product_project,
+    delta_product_project_convolved, delta_product_step, delta_product_step_convolved,
+    draft_rows, embedding_rows, feature_copy,
     gated_delta_chunk, gated_delta_project, gated_delta_project_convolved, gated_delta_step,
     gated_delta_step_convolved, import_dense, kimi_delta_chunk, kimi_delta_step, moe_tail,
     per_layer_gate,
@@ -87,8 +91,8 @@ use magnitude_kernels::{
     routed_experts_up, routed_gate_up, routed_group, routed_output, routed_route,
     routed_route_shared, routed_scatter, routed_select, routed_up, sample_rows, shape_rows,
     short_conv_project, short_conv_rows, state_space_chunk, state_space_gate, state_space_step,
-    vision_attention, vision_clamp, vision_gated_convolution, vision_linear, vision_norm,
-    vision_patch_stem, vision_pool, vision_position, widen_rows,
+    vision_attention, vision_clamp, vision_frame, vision_gated_convolution, vision_linear,
+    vision_norm, vision_patch_stem, vision_pool, vision_position, widen_rows,
 };
 use seismic::{BackendName, DType, Device, Element, NativeKernel, Tensor};
 use std::{collections::HashMap, fmt};
@@ -286,6 +290,8 @@ mod qualification_tests {
             output: q5k,
             activation: Element::bf16(),
             form: RecurrentForm::PerHead,
+            plain_input: false,
+            input_basis: None,
         };
         let heads = seismic::NativeSpecialization::new()
             .with_static("NK", binding.key_heads)
@@ -295,7 +301,11 @@ mod qualification_tests {
             .clone()
             .with_static("H", 2560)
             .with_static("PT", 1)
-            .with_static("NM", 2560);
+            .with_static("NM", 2560)
+            .with_static("QS", 0)
+            .with_static("ZS", 0)
+            .with_static("RHT", 0)
+            .with_static("RHT_MASK", 0);
         let statics = heads.clone().with_static("C", binding.convolution_width);
         /// Prepares `entry` in its default configuration at `statics`, which
         /// its element bindings decide (`where` reads their forms).
@@ -371,7 +381,8 @@ mod qualification_tests {
             .with_static("Q", binding.value_heads)
             .with_static("W", binding.width)
             .with_static("OS", 0)
-            .with_static("OB", 0);
+            .with_static("OB", 0)
+            .with_static("RHT", 0);
         prepare(
             &device,
             attention_output::native_entry_with(attention_output::Elements {

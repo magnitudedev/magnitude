@@ -5,9 +5,15 @@
 // expands against row m: the `glu` of gs * gate and us * up, the scales the
 // choice's expert's, 1 where a port is absent.
 
-use lib::core::functions;
+use lib::core::{functions, rht};
 use lib::projection::projection;
 use lib::routed::routed;
+
+#[inline(always)]
+fn routed_gate_up_input<E: Elements>(cx: &Context<'_, E>, row: usize, out: &mut [f32], _shared: &mut [u8]) {
+    projection::flat_values(&cx.arg_normalized(), row, out.len(), 0..out.len(), out);
+    rht::transform_row_mode_published::<E::A>(out, cx.dim_rht() as u32);
+}
 
 #[inline(always)]
 fn routed_gate_up_rows<L: Isa, E: Elements>(_l: L, cx: &Context<'_, E>, group: [u64; 3], _shared: &mut [u8]) {
@@ -44,10 +50,8 @@ fn routed_gate_up_rows<L: Isa, E: Elements>(_l: L, cx: &Context<'_, E>, group: [
         q8,
         cx.arg_activation(),
         functions::glu_limit(cx.dim_lb()),
-        (
-            routed::scale_factor(cx.dim_gs(), |e| gate_scale.get([e]), expert),
-            routed::scale_factor(cx.dim_us(), |e| up_scale.get([e]), expert),
-        ),
+        routed::expert_scale(cx.dim_gs(), cx.dim_gr(), |e, r| gate_scale.get([e, r]), expert),
+        routed::expert_scale(cx.dim_us(), cx.dim_ur(), |e, r| up_scale.get([e, r]), expert),
         out,
     );
 }

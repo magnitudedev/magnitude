@@ -54,8 +54,10 @@ export const ChatCodeBlock = memo(function ChatCodeBlock({
     )
   }
   return (
-    <div className="chat-code-block overflow-hidden rounded-lg border border-slate-200 bg-slate-100 dark:border-slate-750 dark:bg-slate-850">
-      <div className="flex items-center justify-between gap-3 border-b border-slate-200 px-3 py-1.5 dark:border-slate-750">
+    // overflow-clip, not overflow-hidden: it rounds the corners without making the block a scroll container, so the
+    // header sticks to the transcript's scroller and keeps Copy in reach while a long block scrolls past.
+    <div className="chat-code-block overflow-clip rounded-lg border border-slate-200 bg-slate-100 dark:border-slate-750 dark:bg-slate-850">
+      <div className="sticky top-0 z-10 flex items-center justify-between gap-3 border-b border-slate-200 bg-slate-100 px-3 py-1.5 dark:border-slate-750 dark:bg-slate-850">
         <span className="min-w-0 truncate font-sans text-xs font-medium text-slate-500 dark:text-slate-400">
           {codeLanguageLabel(language)}
         </span>

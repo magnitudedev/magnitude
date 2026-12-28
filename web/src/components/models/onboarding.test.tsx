@@ -27,6 +27,7 @@ const makeRec = (key: string, name: string, speed: number, sizeBytes: number): R
     downloadBytes: sizeBytes,
     drafterBytes: 1e9,
     drafterTarget: null,
+    assessmentStatus: "Fits",
     fits: true,
     measuring: false,
     speed,

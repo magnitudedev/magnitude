@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import { MESSAGE_CHARS, PASTE_TOO_LONG, noticeAfterEdit, pasteTooLong } from "./paste"
+import { MESSAGE_CHARS, PASTE_TOO_LONG, clipboardImageFiles, noticeAfterEdit, pasteTooLong, shouldInterceptDrop } from "./paste"
 
 describe("pasting into a message", () => {
   it("refuses a paste that would overrun the message, such as 2,347,627 characters, rather than cutting it", () => {
@@ -12,6 +12,28 @@ describe("pasting into a message", () => {
     expect(pasteTooLong(text, 1000, 1000, "x".repeat(MESSAGE_CHARS - 999))).toBe(true)
     expect(pasteTooLong(text, 0, 1000, "x".repeat(MESSAGE_CHARS))).toBe(false)
     expect(pasteTooLong(text, 1000, 1000, "x".repeat(MESSAGE_CHARS - 1000))).toBe(false)
+  })
+
+  it("extracts clipboard images from files first and falls back to DataTransferItemList", () => {
+    const png = new File(["png"], "clip.png", { type: "image/png" })
+    const txt = new File(["txt"], "note.txt", { type: "text/plain" })
+    expect(clipboardImageFiles({ files: [txt, png], items: [] })).toEqual([png])
+    expect(clipboardImageFiles({
+      files: [],
+      items: [
+        { kind: "string", type: "text/plain", getAsFile: () => null },
+        { kind: "file", type: "image/png", getAsFile: () => png },
+      ],
+    })).toEqual([png])
+  })
+})
+
+describe("dragging into the composer", () => {
+  it("intercepts file drops while leaving plain text drops to the textarea", () => {
+    const png = new File(["png"], "photo.png", { type: "image/png" })
+    expect(shouldInterceptDrop({ files: [] })).toBe(false)
+    expect(shouldInterceptDrop(null)).toBe(false)
+    expect(shouldInterceptDrop({ files: [png] })).toBe(true)
   })
 })
 

@@ -8,6 +8,9 @@ export type MainPage = Extract<ApplicationPage, "chat" | "models" | "connections
 /** A message raised outside the renderer, shown in the app while its window exists. */
 export const HostNotice = Schema.Struct({ title: Schema.String, description: Schema.String })
 export type HostNotice = typeof HostNotice.Type
+/** A native desktop notification raised by the renderer for events that need user attention. */
+export const HostNotification = Schema.Struct({ title: Schema.String, body: Schema.String })
+export type HostNotification = typeof HostNotification.Type
 export const HostAction = Schema.Union(
   Schema.TaggedStruct("Navigate", { page: ApplicationPage }),
   Schema.TaggedStruct("StopModel", {}),

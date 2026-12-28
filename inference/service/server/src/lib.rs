@@ -15,6 +15,7 @@ pub mod hardware;
 pub mod machine_budget;
 pub mod memory_domains;
 pub mod model_store;
+pub mod priority;
 pub mod residency;
 pub mod serving;
 pub mod store_runtime;

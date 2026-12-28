@@ -22,7 +22,7 @@ use magnitude_family_contracts::{
     FamilyError, MarkerTokens, ModelDefinition, ModelFamily, ModelInputAdapter,
     PreparedModelInput, TokenPlan,
 };
-use std::{fmt, path::{Path, PathBuf}, sync::Arc};
+use std::{fmt, ops::Range, path::{Path, PathBuf}, sync::Arc};
 
 /// The package's chat and input semantics: tokenizer, templates, media
 /// processor and the recognized family's input adapter. Holds only pure
@@ -236,6 +236,12 @@ pub fn bind_draft(
     match draft.value("general.architecture").and_then(Value::string) {
         Some(magnitude_family_qwen4exp::FAMILY_ID) => {
             match magnitude_family_qwen4exp::inspect_head(draft, &declared) {
+                Ok(head) => AdmittedDefinition::bound(ModelDefinition { head: Some(head), ..declared }),
+                Err(error) => AdmittedDefinition::without(declared, DraftUnavailable::PredictionHead(error)),
+            }
+        }
+        Some(arch) if magnitude_family_nemochonk::ARCHITECTURES.contains(&arch) => {
+            match magnitude_family_nemochonk::inspect_head(draft, &declared) {
                 Ok(head) => AdmittedDefinition::bound(ModelDefinition { head: Some(head), ..declared }),
                 Err(error) => AdmittedDefinition::without(declared, DraftUnavailable::PredictionHead(error)),
             }
@@ -464,9 +470,10 @@ impl HostArtifacts {
     pub fn prepare_input(
         &self,
         tokens: Vec<TokenId>,
+        media_slots: Vec<Range<usize>>,
         images: &[ImageInput],
     ) -> Result<PreparedModelInput, RequestError> {
-        self.prepare_with(&self.definition, tokens, images)
+        self.prepare_with(&self.definition, tokens, media_slots, images)
     }
 
     /// The same preparation bounded by the artifact's declared capability,
@@ -474,21 +481,23 @@ impl HostArtifacts {
     pub fn prepare_count_input(
         &self,
         tokens: Vec<TokenId>,
+        media_slots: Vec<Range<usize>>,
         images: &[ImageInput],
     ) -> Result<PreparedModelInput, RequestError> {
-        self.prepare_with(&self.declared, tokens, images)
+        self.prepare_with(&self.declared, tokens, media_slots, images)
     }
 
     fn prepare_with(
         &self,
         definition: &ModelDefinition,
         tokens: Vec<TokenId>,
+        media_slots: Vec<Range<usize>>,
         images: &[ImageInput],
     ) -> Result<PreparedModelInput, RequestError> {
         let invalid = |reason: String| RequestError::InvalidRequest { reason };
         let layout = InputLayout::new(tokens.len(), Vec::new()).map_err(invalid)?;
-        let token_plan =
-            TokenPlan::new(tokens, layout).map_err(|error| invalid(error.to_string()))?;
+        let token_plan = TokenPlan::with_media_slots(tokens, layout, media_slots)
+            .map_err(|error| invalid(error.to_string()))?;
         let media = if images.is_empty() {
             Vec::new()
         } else {

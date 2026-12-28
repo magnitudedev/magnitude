@@ -5,17 +5,21 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+libloading = "0.8.9"
 seismic-ir.workspace = true
 seismic-lang.workspace = true
 seismic-threads.workspace = true
 serde.workspace = true
 sha2.workspace = true
 
-# The process's private commit, its footprint on Windows.
+# The process's private commit, its footprint on Windows, and System32-pinned
+# dynamic library loading (`library`).
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
   "Win32_Foundation",
+  "Win32_System_LibraryLoader",
   "Win32_System_ProcessStatus",
+  "Win32_System_SystemInformation",
   "Win32_System_Threading",
 ] }
 

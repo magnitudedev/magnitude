@@ -12,6 +12,8 @@
 // intermediates are rounded to the activation element A. Every dense operand
 // is bound canonically (row-major, unit innermost stride).
 
+#pragma once
+
 #include "../core/activation.cuh"
 #include "../core/norm.cuh"
 #include "../core/reduce.cuh"
@@ -309,6 +311,17 @@ template <class A, class B, class Y, bool BIAS, bool RESIDUAL, bool GATE, bool C
     float minimum;
     float maximum;
     int activation;
+    __device__ __forceinline__ float finish(float projected, float gate_value, float residual_value) const {
+        if constexpr (CLAMP)
+            projected = fminf(fmaxf(projected, minimum), maximum);
+        if (activation != 0)
+            return activate(activation, projected);
+        if constexpr (GATE)
+            return projected * gate_value;
+        if constexpr (RESIDUAL)
+            return residual_value + projected;
+        return projected;
+    }
     __device__ __forceinline__ void operator()(u32 m, u32 n, float first, float second) const {
         float2 projected = make_float2(first, second);
         if constexpr (BIAS) {
@@ -316,23 +329,29 @@ template <class A, class B, class Y, bool BIAS, bool RESIDUAL, bool GATE, bool C
             projected.x += b.x;
             projected.y += b.y;
         }
-        if constexpr (CLAMP) {
-            projected.x = fminf(fmaxf(projected.x, minimum), maximum);
-            projected.y = fminf(fmaxf(projected.y, minimum), maximum);
+        float2 g = make_float2(0.0f, 0.0f);
+        float2 r = make_float2(0.0f, 0.0f);
+        if (activation == 0) {
+            if constexpr (GATE)
+                g = load2<A>(gate, (u64)m * gate_stride + n);
+            else if constexpr (RESIDUAL)
+                r = load2<element::F32>(reinterpret_cast<const u8 *>(residual), (u64)m * residual_stride + n);
         }
-        if (activation != 0) {
-            projected.x = activate(activation, projected.x);
-            projected.y = activate(activation, projected.y);
-        } else if constexpr (GATE) {
-            const float2 g = load2<A>(gate, (u64)m * gate_stride + n);
-            projected.x *= g.x;
-            projected.y *= g.y;
-        } else if constexpr (RESIDUAL) {
-            const float2 r = load2<element::F32>(reinterpret_cast<const u8 *>(residual), (u64)m * residual_stride + n);
-            projected.x = r.x + projected.x;
-            projected.y = r.y + projected.y;
+        y.put2((u64)m * stride + n, finish(projected.x, g.x, r.x), finish(projected.y, g.y, r.y));
+    }
+    __device__ __forceinline__ void put1(u32 m, u32 n, float value) const {
+        float projected = value;
+        if constexpr (BIAS)
+            projected += element::at<B>(bias, n);
+        float g = 0.0f;
+        float r = 0.0f;
+        if (activation == 0) {
+            if constexpr (GATE)
+                g = element::at<A>(gate, (u64)m * gate_stride + n);
+            else if constexpr (RESIDUAL)
+                r = residual[(u64)m * residual_stride + n];
         }
-        y.put2((u64)m * stride + n, projected.x, projected.y);
+        y.put((u64)m * stride + n, finish(projected, g, r));
     }
 };
 
@@ -475,11 +494,15 @@ __device__ __forceinline__ void prepare_head(const u8 *source, u8 *target, bool 
         return normed ? (norm ? x * inverse * norm[i] : x * inverse) : x;
     };
     if (rotated) {
+        const float abs_log_base = fabsf(log_base);
+        const bool interleaved_axes = log_base < 0.0f;
         for (u32 i = lane; i < 2 * P; i += 32) {
             const float x = value(i);
             const float y = value(i + 2 * P);
-            const float frequency = expf(-log_base * float(i % P) / float(P));
-            const float angle = float(coordinates[i / P]) * frequency;
+            const u32 axis = i / P;
+            const float shift = (interleaved_axes && axis == 1u) ? 0.5f : 0.0f;
+            const float frequency = expf(-abs_log_base * (float(i % P) + shift) / float(P));
+            const float angle = float(coordinates[axis]) * frequency;
             float s, c;
             sincosf(angle, &s, &c);
             element::put<A>(target, i, x * c - y * s);
@@ -510,7 +533,7 @@ constexpr u32 ATTEND_THREADS = ATTEND_ROWS * 2; // four warps
 
 template <u32 WP> struct AttendShared {
     static constexpr u32 PITCH = WP + 8;
-    static constexpr u32 KEYS = WP <= 64 ? 64 : 32;
+    static constexpr u32 KEYS = WP <= 64 ? 64 : WP <= 112 ? 32 : 16;
     u16 q[ATTEND_ROWS * PITCH];
     u16 k[2][KEYS * PITCH];
     u16 v[2][KEYS * PITCH];

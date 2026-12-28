@@ -89,27 +89,70 @@ pub(crate) struct SharedHeadGraphClass {
     pub shaped: bool,
 }
 
+/// Maximum active drafting slots of a head reading target history.
+pub(crate) fn shared_head_slot_bound(limits: ResourceLimits) -> usize {
+    limits
+        .max_launch_slots
+        .min(limits.max_launch_rows)
+        .min(limits.max_drafting_slots)
+}
+
+/// Whether a `(slots_class, steps)` shared-head graph class is prepared under
+/// `limits` and `max_proposals`.
+pub(crate) fn shared_head_class_admits(
+    limits: ResourceLimits,
+    max_proposals: usize,
+    slots_class: u64,
+    steps: u64,
+) -> bool {
+    let Some(max_slot_class) = row_class(shared_head_slot_bound(limits)).map(|slots| slots as u64)
+    else {
+        return false;
+    };
+    slots_class >= 1 && slots_class <= max_slot_class && steps >= 1 && steps <= max_proposals as u64
+}
+
+/// Single-owner launch-fit predicate for a shared head reading target history:
+/// whether a launch of `actual_slots` requests drafting `steps` proposals per
+/// slot fits both the launch bounds and a prepared [`SharedHeadGraphClass`].
+pub(crate) fn shared_head_admits_launch(
+    limits: ResourceLimits,
+    max_proposals: usize,
+    actual_slots: usize,
+    steps: usize,
+) -> bool {
+    let slot_bound = shared_head_slot_bound(limits);
+    if actual_slots == 0 || actual_slots > slot_bound {
+        return false;
+    }
+    let Some(slots_class) = row_class(actual_slots).map(|slots| slots as u64) else {
+        return false;
+    };
+    shared_head_class_admits(limits, max_proposals, slots_class, steps as u64)
+}
+
 /// The admitted classes used by both prepared formation and metadata
 /// assessment: every drafting slot class with every proposal count up to the
-/// method's bound.
+/// method's bound. Admissibility is governed by [`shared_head_class_admits`],
+/// shared with [`shared_head_admits_launch`].
 pub(crate) fn shared_head_graph_classes(
     limits: ResourceLimits,
     proposals: usize,
 ) -> Result<Vec<SharedHeadGraphClass>, String> {
-    let slot_bound = limits
-        .max_launch_slots
-        .min(limits.max_launch_rows)
-        .min(limits.max_drafting_slots);
-    let slot_classes = magnitude_batching::row_classes(slot_bound);
+    let slot_classes = magnitude_batching::row_classes(shared_head_slot_bound(limits));
     if slot_classes.is_empty() || proposals == 0 {
         return Err("a head reading target history has no drafting class".into());
     }
     let mut classes = Vec::new();
     for slots in slot_classes {
+        let slots = slots as u64;
         for steps in 1..=(proposals as u64) {
+            if !shared_head_class_admits(limits, proposals, slots, steps) {
+                continue;
+            }
             for shaped in [false, true] {
                 classes.push(SharedHeadGraphClass {
-                    slots: slots as u64,
+                    slots,
                     steps,
                     shaped,
                 });
@@ -268,6 +311,8 @@ struct SharedHeadForm<R = Argument<f64>, T = Table> {
     epsilon: R,
     /// `embedding_rows`' (`scale`, `normalize`, `epsilon`).
     embedding: (R, i32, R),
+    /// Static inverse RHT mode for `embedding_rows` (`0`, `1`, or `2`).
+    embedding_rht: u64,
     /// The head's own table as its scope is stored.
     projection: readout::StoredHead,
     /// Whether its passes select through the certified levels.
@@ -287,6 +332,7 @@ impl<R, T> Numbers<R> for SharedHeadForm<R, T> {
             shaped: self.shaped,
             epsilon: f(self.epsilon),
             embedding: (f(scale), normalize, f(epsilon)),
+            embedding_rht: self.embedding_rht,
             projection: self.projection,
             certified: self.certified,
             clustered: self.clustered,
@@ -303,6 +349,7 @@ impl<R, T> SharedHeadForm<R, T> {
             shaped: self.shaped,
             epsilon: self.epsilon,
             embedding: self.embedding,
+            embedding_rht: self.embedding_rht,
             projection: self.projection,
             certified: self.certified,
             clustered: self.clustered.map(&mut f),
@@ -425,11 +472,23 @@ fn split_shared_head(
             .split(&LayerBank::<NativeGraphMetadata>::Held, None, None)
         })
         .collect::<Result<(Vec<_>, Vec<_>), GraphError>>()?;
+    let target_table_element = load
+        .weight_by_role(WeightRole {
+            scope: WeightScope::Target,
+            kind: WeightKind::Embedding,
+        })
+        .ok_or("missing planned target embedding weight")?
+        .resident;
+    let embedding_rht = crate::programs::native_target_graph::embedding_rht_mode(
+        geometry.target,
+        target_table_element,
+    );
     let form = SharedHeadForm {
         steps: class.steps,
         shaped: class.shaped,
         epsilon: geometry.epsilon,
         embedding: (f64::from(scale), normalize, f64::from(embedding_epsilon)),
+        embedding_rht,
         projection: readout::HeadPlans::of(load, head)?.selected(),
         certified: geometry.plan.clustered.is_none()
             && readout::HeadPlans::for_recipe(load, head, head, true)?.certifies(class.slots),
@@ -474,6 +533,7 @@ fn shared_head_graph<'a, G: GraphDraft + 'a>(
         WeightScope::Target,
         WeightKind::Embedding,
         &mut weights,
+        &mut constants,
     )?;
     let input = packed_weight(
         &mut graph,
@@ -533,12 +593,20 @@ fn shared_head_graph<'a, G: GraphDraft + 'a>(
         })
         .transpose()?;
 
+    let rht_tag = GraphConstant::empty_of(
+        &mut graph,
+        Element::i32(),
+        &[0, topology.embedding_rht],
+        &mut constants,
+    )?;
     let embedding_dims = [
         ("M", slots.clone()),
         ("V", table.rows.clone()),
         ("D", hidden.clone()),
         ("R", Dim::from(0)),
         ("F", Dim::from(1)),
+        ("WS", table.scale_extent.clone()),
+        ("RHT", Dim::from(topology.embedding_rht)),
     ];
     let join_dims = [("M", slots.clone()), ("D", hidden.clone()), ("T", Dim::from(2))];
     let tokens = graph.input_for(entries.embedding, "tokens", &embedding_dims)?;
@@ -572,7 +640,12 @@ fn shared_head_graph<'a, G: GraphDraft + 'a>(
     for step in 0..topology.steps {
         // The first pass embeds the host's rows, a chained pass the rows
         // the device selected, a landed read of a table with landing slots.
-        let (gathered, table_rows) = (table.table.clone(), table.rows.clone());
+        let (gathered, table_rows, table_scale, scale_extent) = (
+            table.table.clone(),
+            table.rows.clone(),
+            table.scale.clone(),
+            table.scale_extent.clone(),
+        );
         let embed = |graph: &mut G,
                      tokens: seismic::WorkflowTensorRef<'_>,
                      directory: &RowDirectory| {
@@ -586,11 +659,15 @@ fn shared_head_graph<'a, G: GraphDraft + 'a>(
                             ("D", hidden.clone()),
                             ("R", directory.shape[0].clone()),
                             ("F", directory.shape[1].clone()),
+                            ("WS", scale_extent.clone()),
+                            ("RHT", Dim::from(topology.embedding_rht)),
                         ],
                         embedding_rows::WorkflowArgs {
                             table: (&gathered).into(),
                             tokens,
                             directory: (&directory.tensor).into(),
+                            table_scale: (&table_scale).into(),
+                            rht: (&rht_tag).into(),
                             scale,
                             normalize: normalize.into(),
                             epsilon: embedding_epsilon,
@@ -671,6 +748,7 @@ fn shared_head_graph<'a, G: GraphDraft + 'a>(
                 (entries.mixer)(index)?,
                 None,
                 &ResidualCarry::rows(residual),
+                None,
                 &mut weights,
                 &mut constants,
             )?;
@@ -700,8 +778,10 @@ fn shared_head_graph<'a, G: GraphDraft + 'a>(
                 },
                 None,
                 Some(mixed),
+                crate::operators::routed::graph::RoutedInput::Residual,
                 &mut weights,
                 &mut constants,
+                None,
                 None,
                 None,
             )?;
@@ -746,6 +826,8 @@ fn shared_head_graph<'a, G: GraphDraft + 'a>(
                 readout::ReadoutInput::PreparedFeatures {
                     features: &features,
                     canonical_rows: None,
+                    rht_mode: 0,
+                    coarse_mode: 0,
                 },
                 readout::ProjectionGeometry {
                     rows: slots.clone(),
@@ -807,6 +889,8 @@ fn shared_head_graph<'a, G: GraphDraft + 'a>(
                 readout::ReadoutInput::PreparedFeatures {
                     features: &features,
                     canonical_rows: Some(&token_rows),
+                    rht_mode: 0,
+                    coarse_mode: 0,
                 },
                 readout::ProjectionGeometry {
                     rows: slots.clone(),
@@ -844,6 +928,8 @@ fn shared_head_graph<'a, G: GraphDraft + 'a>(
                         readout::ReadoutInput::PreparedFeatures {
                             features: &features,
                             canonical_rows: None,
+                            rht_mode: 0,
+                            coarse_mode: 0,
                         }
                     }
                     readout::ProjectionPorts::Progressive { .. } => readout::ReadoutInput::RawRms {
@@ -852,6 +938,7 @@ fn shared_head_graph<'a, G: GraphDraft + 'a>(
                         form: InputForm::SINGLE,
                         out_rows: out_rows.port().tensor(),
                         epsilon,
+                        rht_mode: 0,
                     },
                 },
                 readout::ProjectionGeometry {
@@ -1620,5 +1707,45 @@ impl HeadProgram for NativeSharedHeadProgram {
             workspace,
             output,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_head_admits_launch_matches_shared_head_graph_classes() {
+        let limits = ResourceLimits {
+            max_launch_rows: 16,
+            max_prefill_rows: 16,
+            max_launch_slots: 8,
+            max_selected_rows: 8,
+            max_drafting_slots: 4,
+            exported_logits_rows: 0,
+            max_images_per_request: 1,
+            max_image_cells: 0,
+            lookahead: false,
+            chain_capacity: std::num::NonZeroUsize::MIN,
+            conversations: std::num::NonZeroUsize::MIN,
+        };
+        let proposals = 3usize;
+        let classes = shared_head_graph_classes(limits, proposals).unwrap();
+        let set: std::collections::BTreeSet<_> = classes.iter().copied().collect();
+        for actual_slots in 0..=6 {
+            for steps in 0..=5 {
+                let admitted = shared_head_admits_launch(limits, proposals, actual_slots, steps);
+                let expected = actual_slots >= 1
+                    && actual_slots <= shared_head_slot_bound(limits)
+                    && row_class(actual_slots).is_some_and(|slots| {
+                        set.contains(&SharedHeadGraphClass {
+                            slots: slots as u64,
+                            steps: steps as u64,
+                            shaped: false,
+                        })
+                    });
+                assert_eq!(admitted, expected, "slots={actual_slots} steps={steps}");
+            }
+        }
     }
 }

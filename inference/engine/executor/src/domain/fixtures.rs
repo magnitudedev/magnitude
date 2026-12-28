@@ -235,8 +235,13 @@ impl StatusReading for StillHost {
 
     fn reconcile(&self, device: &seismic::Device) -> Option<seismic::memory::Grant> {
         let _ = device.reconcile_driver_memory();
-        self.first_grant.map(|grant| seismic::memory::Grant {
-            left: grant.left.saturating_sub(self.taken(device.device_store())),
+        self.first_grant.map(|grant| {
+            let taken = self.taken(device.device_store());
+            seismic::memory::Grant {
+                left: grant.left.saturating_sub(taken),
+                device_local_left: grant.device_local_left.map(|v| v.saturating_sub(taken)),
+                max_block_left: grant.max_block_left.map(|v| v.saturating_sub(taken)),
+            }
         })
     }
 
@@ -269,10 +274,11 @@ thread_local! {
     /// a test sets them to inject a step's table reads.
     pub static STORED_READS: std::cell::RefCell<Vec<crate::programs::StoredRead>> =
         const { std::cell::RefCell::new(Vec::new()) };
-    /// The expert bank step the next target submission's output carries: a
-    /// test sets it to inject a step's expert reads.
-    pub static EXPERT_STEPS: std::cell::RefCell<Option<crate::experts::ExpertStep>> =
-        const { std::cell::RefCell::new(None) };
+    /// The expert bank steps successive target submissions' outputs carry: a
+    /// test pushes entries (`None` skips a submission) to inject a step's
+    /// expert reads.
+    pub static EXPERT_STEPS: std::cell::RefCell<std::collections::VecDeque<Option<crate::experts::ExpertStep>>> =
+        const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
     /// `Some(0)` rejects the next target submission, which then records
     /// how many launches its rejected chain returned.
     pub static REJECTED: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
@@ -388,6 +394,12 @@ pub fn fixture_over(
     fixture_over_with_state_block_granules(definition, manifest, limits, method, control, head, device_request, 1)
 }
 
+/// Request the CPU backend without exposing `seismic::BackendName` across the
+/// scheduler's crate boundary.
+pub fn cpu_device() -> platform::DeviceRequest {
+    platform::DeviceRequest::Backend(seismic::BackendName::Cpu)
+}
+
 /// [`fixture_of`] whose state pool packs at least `min_state_block_granules`
 /// granules into each block (reproducing GPU multi-granule pool blocks on any
 /// backend, including CPU).
@@ -408,6 +420,637 @@ pub fn fixture_with_state_block_granules(
         device_request,
         min_state_block_granules,
     )
+}
+
+/// Build a minimal 1-block routed MoE `GeneralRouted` (`shared = None`)
+/// operator at `hidden` width with `experts = 16`, `selected = 2`,
+/// `intermediate = 64` (fast to prepare on CPU in debug tests).
+fn tiny_routed_op(hidden: u64, prefix: &str) -> magnitude_family_contracts::Operator {
+    tiny_routed_op_shaped(hidden, prefix, 16, 2, 64)
+}
+
+fn tiny_routed_op_shaped(
+    hidden: u64,
+    prefix: &str,
+    experts: u64,
+    selected: u64,
+    intermediate: u64,
+) -> magnitude_family_contracts::Operator {
+    use magnitude_family_contracts::{
+        ActivationFunction, ExpertSelection, FeedForwardUp, Operator, RouteNormalization,
+        RoutedFfn, Router, RouterInput, ScoreFunction, WeightDescriptor,
+    };
+    Operator::RoutedFfn(Box::new(RoutedFfn {
+        experts,
+        selected,
+        intermediate,
+        routed_input: None,
+        router: Router {
+            weight: WeightDescriptor::stored(format!("{prefix}.ffn_gate_inp"), [experts, hidden]),
+            input: RouterInput::Operator,
+            score: ScoreFunction::Softmax,
+            selection: ExpertSelection::TopK {
+                bias: None,
+                bias_space: magnitude_family_contracts::RouterBiasSpace::Score,
+            },
+            media_bias: None,
+            normalization: RouteNormalization::Sum,
+            scale: 1.0,
+        },
+        expert_up: FeedForwardUp::Gated {
+            activation: ActivationFunction::Silu,
+            limit: None,
+            gate: WeightDescriptor::stored(
+                format!("{prefix}.ffn_gate_exps"),
+                [experts, intermediate, hidden],
+            ),
+            up: WeightDescriptor::stored(
+                format!("{prefix}.ffn_up_exps"),
+                [experts, intermediate, hidden],
+            ),
+        },
+        expert_down: WeightDescriptor::stored(
+            format!("{prefix}.ffn_down_exps"),
+            [experts, hidden, intermediate],
+        ),
+        expert_scale: None,
+        expert_output_norm: None,
+        input_basis: None,
+        latent: None,
+        shared: None,
+    }))
+}
+
+fn tiny_routed_definition() -> ModelDefinition {
+    let mut definition = tiny_definition();
+    let hidden = definition.decoder.hidden;
+    definition.decoder.blocks[0].sublayers[1].op = tiny_routed_op(hidden, "blk.0");
+    definition
+}
+
+/// A separate-draft (DSpark) fixture whose draft routed MoE layers stream
+/// through the expert bank (`domain.draft_has_bank() == true`) with
+/// `BlockLayout::AnchorFirst` (`block_rows(proposals) == proposals.max(2)`).
+pub fn banked_dspark_fixture(limits: ResourceLimits, proposals: u8) -> Fixture {
+    use crate::planning::fixtures::streamed_experts_manifest;
+    use magnitude_family_contracts::{
+        BlockAttention, BlockLayout, DraftDefinition, DraftEmbedding, DraftFusion, DraftMask,
+        DraftMethod, InputNorm, OutputForm, ResidualForm, RmsNorm, TapPoint, WeightDescriptor,
+    };
+    let mut definition = tiny_routed_definition();
+    let hidden = definition.decoder.hidden;
+    let norm = |name: &str| RmsNorm {
+        weight: WeightDescriptor::stored(name, [hidden]),
+        epsilon: 1e-6,
+    };
+    let mut draft_block = definition.decoder.blocks[0].clone();
+    draft_block.sublayers[0].input = InputNorm::Rms(norm("draft_attn_norm"));
+    draft_block.sublayers[0].output = OutputForm::Residual;
+    draft_block.sublayers[1].input = InputNorm::Rms(norm("draft_ffn_norm"));
+    draft_block.sublayers[1].output = OutputForm::Residual;
+    draft_block.sublayers[1].op = tiny_routed_op(hidden, "draft.blk.0");
+    definition.draft = Some(DraftDefinition {
+        method: DraftMethod::DFlash,
+        convolutions: None,
+        taps: vec![TapPoint::Exit],
+        fusion: DraftFusion::Linear {
+            projection: WeightDescriptor::stored("draft_fusion", [hidden, hidden]),
+            norm: norm("draft_fusion_norm"),
+        },
+        context_projections: None,
+        embedding: DraftEmbedding::Target,
+        output: None,
+        embedding_scale: 1.0,
+        residual: ResidualForm::Single,
+        blocks: vec![draft_block],
+        block_attention: vec![BlockAttention::Bidirectional],
+        output_norm: norm("draft_output_norm"),
+        logit_softcap: None,
+        block_size: u64::from(proposals).max(2),
+        mask: DraftMask::Token(crate::TokenId(0)),
+        layout: BlockLayout::AnchorFirst,
+        input_basis: None,
+    });
+    definition.validate().unwrap();
+    let mut manifest = streamed_experts_manifest(&definition);
+    attach_draft_manifest(&definition, &mut manifest, true);
+    let method = PlannedMethod::DFlash {
+        proposals,
+        widths: crate::DraftWidths::Adaptive,
+    };
+    plan_only_fixture(
+        definition,
+        manifest,
+        limits,
+        method,
+        Some(32),
+    )
+}
+
+fn attach_draft_manifest(
+    definition: &ModelDefinition,
+    manifest: &mut PackageManifest,
+    q4_experts: bool,
+) {
+    let draft = definition.draft.as_ref().expect("draft definition present");
+    let mut offset = 0u64;
+    let tensors = crate::operators::draft::fusion_weights(draft)
+        .into_iter()
+        .chain(crate::operators::draft::draft_weights(draft).unwrap())
+        .map(|(role, descriptor)| {
+            let is_expert = q4_experts
+                && matches!(
+                    role.kind,
+                    magnitude_family_contracts::WeightKind::ExpertGate
+                        | magnitude_family_contracts::WeightKind::ExpertUp
+                        | magnitude_family_contracts::WeightKind::ExpertDown
+                );
+            let elements: u64 = descriptor.shape.iter().product();
+            let (encoding, nbytes) = if is_expert {
+                (magnitude_artifacts::gguf::Encoding::Q4_0, (elements / 32) * 18)
+            } else {
+                (magnitude_artifacts::gguf::Encoding::F16, elements * 2)
+            };
+            let tensor = magnitude_artifacts::gguf::TensorDescriptor {
+                name: descriptor.name.clone(),
+                shape: descriptor.shape.clone(),
+                encoding,
+                offset,
+                nbytes,
+            };
+            offset += nbytes;
+            tensor
+        })
+        .collect();
+    manifest.draft = Some(magnitude_artifacts::ComponentManifest {
+        files: vec![magnitude_artifacts::ComponentFile {
+            path: "draft-fixture.gguf".into(),
+            size: offset,
+        }],
+        identity: magnitude_artifacts::ArtifactIdentity([9; 32]),
+        tensors,
+    });
+}
+
+/// An unbanked separate-draft (DFlash) fixture with `BlockLayout::MaskSlots`
+/// (`block_rows(proposals) == proposals + 1`).
+pub fn unbanked_dflash_fixture(limits: ResourceLimits, proposals: u8) -> Fixture {
+    use magnitude_family_contracts::{
+        BlockAttention, BlockLayout, DraftDefinition, DraftEmbedding, DraftFusion, DraftMask,
+        DraftMethod, ResidualForm, RmsNorm, TapPoint, WeightDescriptor,
+    };
+    let mut definition = tiny_definition();
+    let hidden = definition.decoder.hidden;
+    let norm = |name: &str| RmsNorm {
+        weight: WeightDescriptor::stored(name, [hidden]),
+        epsilon: 1e-6,
+    };
+    definition.draft = Some(DraftDefinition {
+        method: DraftMethod::DFlash,
+        convolutions: None,
+        taps: vec![TapPoint::Exit],
+        fusion: DraftFusion::Linear {
+            projection: WeightDescriptor::stored("draft_fusion", [hidden, hidden]),
+            norm: norm("draft_fusion_norm"),
+        },
+        context_projections: None,
+        embedding: DraftEmbedding::Target,
+        output: None,
+        embedding_scale: 1.0,
+        residual: ResidualForm::Single,
+        blocks: definition.decoder.blocks.clone(),
+        block_attention: vec![BlockAttention::Bidirectional],
+        output_norm: norm("draft_output_norm"),
+        logit_softcap: None,
+        block_size: u64::from(proposals) + 1,
+        mask: DraftMask::Token(crate::TokenId(0)),
+        layout: BlockLayout::MaskSlots,
+        input_basis: None,
+    });
+    definition.validate().unwrap();
+    let mut manifest = crate::planning::fixtures::stored_table_manifest(&definition);
+    attach_draft_manifest(&definition, &mut manifest, false);
+    let method = PlannedMethod::DFlash {
+        proposals,
+        widths: crate::DraftWidths::Adaptive,
+    };
+    plan_only_fixture(
+        definition,
+        manifest,
+        limits,
+        method,
+        None,
+    )
+}
+
+/// An embedded causal MTP head fixture whose routed `HeadSublayer` streams
+/// through the expert bank (`domain.head_has_bank() == true`).
+pub fn banked_mtp_fixture(limits: ResourceLimits, proposals: u8) -> Fixture {
+    use crate::planning::fixtures::{relaid_manifest, streamed_experts_manifest, with_mtp_head};
+    let mut definition = with_mtp_head(tiny_routed_definition());
+    let hidden = definition.decoder.hidden;
+    definition.head.as_mut().unwrap().blocks[0].blocks[0].sublayers[1].op =
+        tiny_routed_op(hidden, "head.blk.0");
+    definition.validate().unwrap();
+    let head_stacks = vec![
+        "head.blk.0.ffn_gate_exps".to_owned(),
+        "head.blk.0.ffn_up_exps".to_owned(),
+        "head.blk.0.ffn_down_exps".to_owned(),
+    ];
+    let manifest = relaid_manifest(
+        streamed_experts_manifest(&definition),
+        &head_stacks,
+        magnitude_artifacts::gguf::Encoding::Q4_0,
+        18,
+    );
+    let method = PlannedMethod::Mtp {
+        greedy_proposals: proposals,
+        sampled_proposals: proposals,
+        widths: crate::DraftWidths::Adaptive,
+    };
+    plan_only_fixture(
+        definition,
+        manifest,
+        limits,
+        method,
+        Some(32),
+    )
+}
+
+/// Fast sub-second multi-layer routed-MoE fixture carrying a real
+/// [`crate::ExpertBankPlan`] (`domain.expert_bank_plan().is_some()`) and a
+/// `FakeBank` with `floor + slots_above_floor` VRAM slots (strictly partial)
+/// and full warm `HostTier::Linked` host slots (`host_slots == max_slots`).
+/// Compiles only 2-row `tiny_definition()` (no large-context Cranelift JIT),
+/// while planning the routed model at `context_limit`.
+#[cfg(test)]
+pub fn banked_routed_fixture(
+    context_limit: u64,
+    layers: u64,
+    experts_per_layer: u64,
+    slots_above_floor: u64,
+) -> Fixture {
+    use crate::planning::fixtures::{RoutedShape, routed_fixture_definition, streamed_experts_manifest};
+    let mut definition = routed_fixture_definition(RoutedShape {
+        layers,
+        experts: experts_per_layer,
+        selected: 2,
+        hidden: 256,
+        intermediate: 512,
+    });
+    definition.decoder.context_limit = context_limit;
+    definition.validate().unwrap();
+    let manifest = streamed_experts_manifest(&definition);
+    let base = plan_only_fixture_with_bank(
+        definition,
+        manifest,
+        self::limits(512, 1, false),
+        PlannedMethod::Plain,
+        Some((slots_above_floor, 0, 0, true)),
+    );
+    let (slots, max_slots, host_slots) = {
+        let plan = base
+            .0
+            .expert_bank_plan()
+            .expect("banked_routed_fixture carries an ExpertBankPlan");
+        (plan.slots, plan.max_slots(), plan.host_slots)
+    };
+    let (mut domain, bindings) = with_bank(base, seismic::BackendName::Cpu, max_slots, slots);
+    domain.with_family_mut(|f| {
+        if let Some(bank) = f.bank.as_mut() {
+            bank.streamed_shape = Some((layers as usize, experts_per_layer));
+            if host_slots > 0 {
+                bank.host
+                    .store(host_slots, std::sync::atomic::Ordering::Release);
+            }
+        }
+    });
+    (domain, bindings)
+}
+
+/// Like [`banked_routed_fixture`], with an adaptive MTP drafter head planned so
+/// tests exercise both a real [`crate::ExpertBankPlan`] (including
+/// `prefill_idle_class_bytes`) and runtime drafter yield/restore.
+#[cfg(test)]
+pub fn banked_routed_drafted_fixture(
+    context_limit: u64,
+    layers: u64,
+    experts_per_layer: u64,
+    slots_above_floor: u64,
+) -> Fixture {
+    use crate::planning::fixtures::{
+        RoutedShape, routed_fixture_definition, streamed_experts_manifest, with_mtp_head,
+    };
+    let mut definition = with_mtp_head(routed_fixture_definition(RoutedShape {
+        layers,
+        experts: experts_per_layer,
+        selected: 2,
+        hidden: 256,
+        intermediate: 512,
+    }));
+    definition.decoder.context_limit = context_limit;
+    definition.validate().unwrap();
+    let manifest = streamed_experts_manifest(&definition);
+    let method = PlannedMethod::Mtp {
+        greedy_proposals: 1,
+        sampled_proposals: 1,
+        widths: crate::DraftWidths::Adaptive,
+    };
+    let base = plan_only_fixture_with_bank(
+        definition,
+        manifest,
+        self::limits(512, 1, false),
+        method,
+        Some((slots_above_floor, 0, 0, true)),
+    );
+    let (slots, max_slots, host_slots) = {
+        let plan = base
+            .0
+            .expert_bank_plan()
+            .expect("banked_routed_drafted_fixture carries an ExpertBankPlan");
+        (plan.slots, plan.max_slots(), plan.host_slots)
+    };
+    let (mut domain, bindings) = with_bank(base, seismic::BackendName::Cpu, max_slots, slots);
+    domain.with_family_mut(|f| {
+        if let Some(bank) = f.bank.as_mut() {
+            bank.streamed_shape = Some((layers as usize, experts_per_layer));
+            if host_slots > 0 {
+                bank.host
+                    .store(host_slots, std::sync::atomic::Ordering::Release);
+            }
+        }
+    });
+    (domain, bindings)
+}
+
+/// A lightweight `TestFamily` fixture that prepares its dummy `AttestedPrograms`
+/// from `tiny_definition()` (`Plain`, `max_launch_rows = 2`, sub-second in debug
+/// builds) while planning `ExecutionPlan` (policy, limits, method, load plan,
+/// expert bank, and `ModelDefinition`) from the caller's real `definition` and
+/// `manifest`. Suitable for testing `ExecutorDomain` policy/grouping logic
+/// (`shares_launch`, `scheduler::domain::group`) without compiling MoE or wide
+/// drafter kernels in debug mode.
+fn plan_only_fixture(
+    definition: ModelDefinition,
+    manifest: PackageManifest,
+    limits: ResourceLimits,
+    method: PlannedMethod,
+    bank_slots: Option<u64>,
+) -> Fixture {
+    plan_only_fixture_with_bank(
+        definition,
+        manifest,
+        limits,
+        method,
+        bank_slots.map(|slots| (slots, slots, 0, false)),
+    )
+}
+
+fn plan_only_fixture_with_bank(
+    definition: ModelDefinition,
+    manifest: PackageManifest,
+    limits: ResourceLimits,
+    method: PlannedMethod,
+    bank_spec: Option<(u64, u64, u64, bool)>,
+) -> Fixture {
+    let device_request = platform::DeviceRequest::Backend(seismic::BackendName::Cpu);
+    let catalog = seismic::Devices::discover(&[]).expect("devices are discovered");
+    let release = platform::ReleaseRate::of_machine(None);
+    let selected = platform::select_device(&catalog, ExecutionPath::Native, device_request, &release)
+        .unwrap_or_else(|error| panic!("{device_request} selects a device: {error}"));
+    let device = Rc::new(
+        crate::test_support::open(&catalog, catalog.resolve(selected.info.selector()).unwrap())
+            .unwrap_or_else(|error| panic!("the selected device opens: {error}")),
+    );
+    let capacity_bytes = ResourceCapacity {
+        domain_bytes: crate::MemoryBudget::of_selected_stable(&selected)
+            .unwrap()
+            .capacity()
+            .min(512 * 1024 * 1024),
+        tensor_operations: crate::TensorOperations::of(selected.info.forms_tensor_operations()),
+        allocations: seismic::NativeAllocations::EXACT,
+    };
+
+    // Prepare minimal dummy programs and resource plan from `tiny_definition()`
+    // so debug-mode Cranelift compilation stays sub-second.
+    let base_definition = tiny_definition();
+    let base_manifest = tiny_manifest(&base_definition);
+    let base_limits = self::limits(2, 1, false);
+    let base_draft = ExecutionPlanner::prepare(
+        &selected,
+        &base_manifest,
+        &base_definition,
+        ComponentSelection {
+            head: false,
+            vision: false,
+        },
+        ExecutionPath::Native,
+        PlannedMethod::Plain,
+        KvCodec::Dense,
+        base_limits,
+    )
+    .unwrap();
+    let base_state = ResourcePlanner::state_plan(
+        &base_definition,
+        base_draft.load(),
+        base_draft.policy().method(),
+        KvCodec::Dense,
+        base_limits,
+        capacity_bytes,
+    )
+    .unwrap();
+    let mut programs = AttestedPrograms::prepare_draft(
+        &base_draft,
+        &seismic::Charges::tally(&device),
+        crate::TuningContext {
+            definition: &base_definition,
+            weights: &crate::ZeroTuningWeights,
+            observer: &crate::UnreportedTuning,
+            cache: None,
+            numerical_profile: crate::ResolvedNumericalProfile::standard(),
+            settings: crate::TuningSettings::STANDARD,
+        },
+        crate::UnpreparedUnits::ServeDefaults,
+    )
+    .unwrap();
+    let target_graphs = programs
+        .prepare_target_graphs(
+            &device,
+            base_draft.load(),
+            &base_definition.decoder,
+            &base_state,
+            base_draft.programs().target(),
+            base_limits,
+            base_draft.load().pass(base_limits),
+            &seismic::Workers::new(1),
+        )
+        .unwrap();
+    let target_readout_graphs = programs
+        .prepare_target_readout_graphs(&device, base_draft.load(), &base_definition.decoder, base_limits)
+        .unwrap();
+    programs
+        .prepare_auxiliary_graphs(
+            &device,
+            base_draft.load(),
+            &base_definition,
+            base_draft.programs(),
+            &base_state,
+            base_limits,
+            PlannedMethod::Plain,
+        )
+        .unwrap();
+    let resources_plan = ResourcePlanner::plan_with_state(
+        base_state,
+        &target_graphs,
+        &target_readout_graphs,
+        programs.drafter_graphs(),
+        None,
+        programs.state_graphs().unwrap(),
+    )
+    .unwrap();
+
+    // Plan the caller's actual model/method/limits (and optional expert bank).
+    let definition = Rc::new(definition);
+    let draft = ExecutionPlanner::prepare(
+        &selected,
+        &manifest,
+        &definition,
+        ComponentSelection {
+            head: method.drafts(),
+            vision: false,
+        },
+        ExecutionPath::Native,
+        method,
+        KvCodec::Dense,
+        limits,
+    )
+    .unwrap();
+    let draft = match bank_spec {
+        Some((slots_or_offset, ceiling, host_slots, offset_from_floor)) => {
+            let tier = if offset_from_floor || host_slots > 0 {
+                crate::planning::HostTier::Linked
+            } else {
+                crate::planning::HostTier::Unified(crate::planning::Parking::InKernels)
+            };
+            let substrate = crate::ExecutionPlanDraft::test_bank_substrate(
+                selected.info.backend(),
+                tier,
+            );
+            if offset_from_floor {
+                let probe = draft
+                    .with_test_bank(&definition, substrate, 1, 1, 0, None)
+                    .or_else(|_| {
+                        // Compute `max_slots` from routed layer expert counts when
+                        // `1` is below `bank.floor()`.
+                        let max_experts: u64 = definition
+                            .decoder
+                            .blocks
+                            .iter()
+                            .flat_map(|b| b.sublayers.iter())
+                            .filter_map(|s| match &s.op {
+                                magnitude_family_contracts::Operator::RoutedFfn(r) => Some(r.experts),
+                                _ => None,
+                            })
+                            .max()
+                            .unwrap_or(1);
+                        draft.with_test_bank(&definition, substrate, max_experts, max_experts, max_experts, None)
+                    })
+                    .unwrap();
+                let plan = probe
+                    .load()
+                    .expert_bank()
+                    .expect("probe has expert bank");
+                let max_slots = plan.max_slots();
+                let floor = plan.floor();
+                let slots = floor.saturating_add(slots_or_offset).min(max_slots);
+                draft
+                    .with_test_bank(&definition, substrate, slots, max_slots, max_slots, None)
+                    .unwrap()
+            } else {
+                draft
+                    .with_test_bank(&definition, substrate, slots_or_offset, ceiling, host_slots, None)
+                    .unwrap()
+            }
+        }
+        None => draft,
+    };
+    let execution = Rc::new(draft.admit(resources_plan).unwrap());
+    let id = ResourceDomainId::new("controlled-target-domain").unwrap();
+    let (pressed, clock) = (Pressed::default(), TestClock::new());
+    let reading = Rc::new(StillHost::of(catalog, &device, pressed.clone(), clock.clone()));
+    let ledgers = fixture_ledgers_at(&device, &execution, &*reading, &clock);
+    assert!(reading.ledgers.set(ledgers.clone()).is_ok(), "a fixture opens its ledgers once");
+    let mut recorded = crate::memory::ledger::Recorded::default();
+    let target_plan = execution.resources().target_state();
+    let (pool, recurrent_pool) = ledgers
+        .open_state_pools_at(
+            None,
+            &device,
+            seismic::Contract::DeviceOnly,
+            target_plan.granule,
+            target_plan.recurrent_granule,
+        )
+        .expect("the fixture's device opens its state pool");
+    let state_pools = magnitude_state::StatePools {
+        history: pool.clone(),
+        recurrent: recurrent_pool,
+    };
+    let scratch = execution.resources().scratch_demand().unwrap();
+    let arena = crate::memory::ledger::CommittedKind::Arena;
+    let resources = fixture_charged(&device, &ledgers, &mut recorded, arena, scratch, |charges| {
+        ResourceAllocator::allocate(
+            &execution,
+            charges,
+            id,
+            &target_graphs,
+            &target_readout_graphs,
+            programs.drafter_graphs(),
+            None,
+            programs.state_graphs().unwrap(),
+            &ledgers,
+        )
+    })
+    .unwrap();
+    let target_state = execution.resources().target_state();
+    let request_slot = request_slot(&ledgers, &device, &execution, 0);
+    let tables = crate::memory::ClaimDemand {
+        device: target_state.table_bytes().unwrap(),
+        ..Default::default()
+    };
+    let kind = crate::memory::ledger::CommittedKind::StateTables;
+    let store = fixture_charged(&device, &ledgers, &mut recorded, kind, tables, |charges| {
+        target_state.allocate(charges, state_pools)
+    })
+    .unwrap();
+    let (domain, bindings) = ExecutorDomain::with_family(
+        execution,
+        definition,
+        resources,
+        DeviceReader::open(reading.clone(), release, device).unwrap(),
+        store,
+        None,
+        None,
+        None,
+        TestFamily {
+            control: None,
+            programs,
+            bank: None,
+            waiting: usize::MAX,
+            optional: None,
+            release_group_retired: false,
+            prefill_arena_bytes: 0,
+            prefill_arena_bytes_per_row: 0,
+            head_bound: std::cell::Cell::new(false),
+            pressed,
+            clock,
+            reading,
+        },
+        recorded,
+        request_slot,
+    )
+    .expect("the fixture holds its arena");
+    settle_ledgers(domain.domain.device(), domain.resources.ledgers(), &*domain.family.reading);
+    (domain, bindings)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -527,12 +1170,23 @@ fn fixture_over_with_state_block_granules(
             .open_pool_with_allocations(
                 &device,
                 seismic::Contract::DeviceOnly,
-                crate::memory::ledger::PoolClass::State,
+                crate::memory::ledger::PoolClass::HistoryState,
                 target_plan.granule,
                 allocations,
             )
             .expect("the fixture's device opens its multi-granule state pool");
-        (pool, None)
+        let recurrent_pool = target_plan.recurrent_granule.map(|recurrent_granule| {
+            ledgers
+                .open_pool_at(
+                    None,
+                    &device,
+                    seismic::Contract::DeviceOnly,
+                    crate::memory::ledger::PoolClass::RecurrentState,
+                    recurrent_granule,
+                )
+                .expect("the fixture's device opens its recurrent state pool")
+        });
+        (pool, recurrent_pool)
     } else {
         ledgers
             .open_state_pools_at(None, &device, seismic::Contract::DeviceOnly, target_plan.granule, target_plan.recurrent_granule)
@@ -579,6 +1233,7 @@ fn fixture_over_with_state_block_granules(
         (store, head)
     });
     let store = store.unwrap();
+    let has_head = head.is_some();
     let (domain, bindings) = ExecutorDomain::with_family(
         execution,
         definition,
@@ -595,6 +1250,9 @@ fn fixture_over_with_state_block_granules(
             waiting: usize::MAX,
             optional: None,
             release_group_retired: false,
+            prefill_arena_bytes: 0,
+            prefill_arena_bytes_per_row: 0,
+            head_bound: std::cell::Cell::new(has_head),
             pressed,
             clock,
             reading,
@@ -785,13 +1443,13 @@ pub fn banked_of(fixture: Fixture, backend: seismic::BackendName, rows: u64, com
 /// of them backed ([`banked`]).
 fn with_bank((mut domain, bindings): Fixture, backend: seismic::BackendName, rows: u64, committed: u64) -> Fixture {
     // The bank's slots lie in its store's records pool, as a load's records do.
-    let (pool, entry) = fixture_pool(domain.domain.device(), domain.resources.ledgers(), crate::memory::ledger::PoolClass::Records);
+    let (pool, entry) = fixture_pool(domain.domain.device(), domain.resources.ledgers(), crate::memory::ledger::PoolClass::PRIMARY_RECORDS);
     let region = [seismic::SlabRegion { element: seismic::Element::bool(), row_shape: vec![pool.granule()] }];
     let slots = seismic::SlabTensor::in_pool(&seismic::Charges::tally(domain.domain.device()), &pool, 1, rows, &region)
         .unwrap_or_else(|error| panic!("{backend:?}: the device's pool holds the bank: {error}"));
     let bank = FakeBank::new(slots, domain.resources.ledgers().changes().clone());
     bank.hold_cache(domain.resources.ledgers(), entry, committed);
-    domain.family.bank = Some(bank);
+    domain.with_family_mut(|f| f.bank = Some(bank));
     settle_ledgers(domain.domain.device(), domain.resources.ledgers(), &*domain.family.reading);
     (domain, bindings)
 }
@@ -803,6 +1461,26 @@ fn with_bank((mut domain, bindings): Fixture, backend: seismic::BackendName, row
 /// all-hit step 15 ms.
 pub fn misses_at(depth: usize, steps: u64) -> magnitude_cost_model::LiveDecode {
     misses_by(steps, &[(depth, 4)])
+}
+
+/// Multi-layer uniform stack reads across `0..experts_per_layer` so every
+/// partial slot step in `floor..max_slots` produces strictly positive decode
+/// savings.
+pub fn misses_uniform_layers(
+    layers: usize,
+    experts_per_layer: usize,
+    steps: u64,
+) -> magnitude_cost_model::LiveDecode {
+    let misses = vec![steps; experts_per_layer + 1];
+    let requests = vec![steps; experts_per_layer + 1];
+    magnitude_cost_model::LiveDecode {
+        layers: (0..layers)
+            .map(|_| magnitude_cost_model::LayerReads::of_depths(&misses, &requests))
+            .collect(),
+        steps,
+        rows: 1.,
+        depth: 100,
+    }
 }
 
 /// [`misses_at`] with each step's reads spread over the stack: `reads` of
@@ -877,6 +1555,34 @@ pub fn read_device_with_pressure_reserve<F: ProgramFamily>(
         crate::memory::supply::Reading::device(total, total.saturating_sub(alloc), NO_LAG)
             .with_reserve_policy(crate::memory::supply::DiscreteCacheReservePolicy::TtmSpill),
     );
+}
+
+/// Claim and allocate `bytes` of pageable committed load memory on `domain`'s
+/// device ledger (for tests simulating competing committed occupancy without
+/// importing `seismic::memory::Wiring` across the scheduler boundary).
+pub fn take_committed_pageable<F: ProgramFamily>(
+    domain: &ExecutorDomain<F>,
+    bytes: u64,
+) -> crate::memory::ledger::Claim {
+    let ledger = domain.resources.ledgers().device();
+    let claim = ledger
+        .change(|keeping| {
+            ledger.claim_at(
+                &keeping.claims(),
+                None,
+                crate::memory::ledger::CommittedKind::Load,
+                bytes,
+            )
+        })
+        .expect("committed pageable filler fits budget");
+    ledger
+        .change(|_| {
+            claim
+                .entry()
+                .take(&claim.entry().change(), bytes, seismic::memory::Wiring::Pageable)
+        })
+        .expect("committed pageable filler allocates");
+    claim
 }
 
 /// Claim all free room on `domain`'s device ledger without triggering any
@@ -1009,19 +1715,31 @@ pub fn bank_row(domain: &ExecutorDomain<TestFamily>) -> u64 {
 /// The fake bank of `domain` counted `decode`, which its growth is priced
 /// on.
 pub fn count_decode(domain: &mut ExecutorDomain<TestFamily>, decode: magnitude_cost_model::LiveDecode) {
-    domain.family.bank.as_mut().expect("a banked fixture").decode = Some(decode);
+    domain.with_family_mut(|f| f.bank.as_mut().expect("a banked fixture").decode = Some(decode));
 }
 
 /// The fake bank of `domain` holds a host tier of at most `ceiling` host
 /// slots, as a discrete device's does.
 pub fn host_tier(domain: &mut ExecutorDomain<TestFamily>, ceiling: u64) {
-    domain.family.bank.as_mut().expect("a banked fixture").host_ceiling = ceiling;
+    domain.with_family_mut(|f| f.bank.as_mut().expect("a banked fixture").host_ceiling = ceiling);
+}
+
+/// Set whether `domain`'s fake bank reports `all_whole_published() == true`
+/// (`RunStage::Resident` whole-bank residency).
+pub fn set_bank_all_whole(domain: &ExecutorDomain<TestFamily>, whole: bool) {
+    domain.family.bank.as_ref().expect("a banked fixture").set_all_whole(whole);
 }
 
 /// The fake bank of `domain` ([`banked`]).
 #[cfg(test)]
-pub(crate) fn fake_bank_mut(domain: &mut ExecutorDomain<TestFamily>) -> &mut FakeBank {
-    domain.family.bank.as_mut().expect("a banked fixture")
+pub(crate) fn fake_bank(domain: &ExecutorDomain<TestFamily>) -> &FakeBank {
+    domain.family.bank.as_ref().expect("a banked fixture")
+}
+
+/// Mutate the fake bank of `domain` ([`banked`]) cleanly across reclaimer detachment.
+#[cfg(test)]
+pub(crate) fn with_fake_bank_mut<R>(domain: &mut ExecutorDomain<TestFamily>, f: impl FnOnce(&mut FakeBank) -> R) -> R {
+    domain.with_family_mut(|fam| f(fam.bank.as_mut().expect("a banked fixture")))
 }
 
 /// The planning fixture's streamed model: a domain over it plans an expert
@@ -1225,6 +1943,15 @@ pub struct TestFamily {
     /// Test hook: when true, `release_group` returns `Some` so async detach
     /// surrender accounting in `ServingHeap` can be exercised deterministically.
     pub(crate) release_group_retired: bool,
+    /// Test hook: when non-zero, models a mandatory 1-place elastic prefill
+    /// arena (`group_demand_for(1, Some(_))` / `prefill_arena_bytes_for`).
+    pub prefill_arena_bytes: u64,
+    /// Test hook: when non-zero, models a row-bucketed 1-place elastic prefill
+    /// arena (`row_class(rows) * prefill_arena_bytes_per_row` for
+    /// `rows > VERIFY_ROWS`), overriding `prefill_arena_bytes`.
+    pub prefill_arena_bytes_per_row: u64,
+    /// Whether the synthetic test family's drafter head is currently bound.
+    pub(crate) head_bound: std::cell::Cell<bool>,
     /// What other programs hold of each store its reader reads ([`press`]).
     pressed: Pressed,
     /// The clock its reader reads memory at ([`clock`]).
@@ -1244,7 +1971,7 @@ pub struct TestFamily {
 pub struct FakeBank {
     slots: Arc<seismic::SlabTensor>,
     resize: Arc<std::sync::Mutex<FakeResize>>,
-    reclaim_epoch: Arc<[std::sync::atomic::AtomicU64; crate::planning::BankTier::COUNT]>,
+    phase: std::sync::atomic::AtomicU8,
     pub(crate) decode: Option<magnitude_cost_model::LiveDecode>,
     pub(crate) steps: std::sync::atomic::AtomicUsize,
     /// A host tier's slots and the most it holds (none without a tier),
@@ -1291,7 +2018,25 @@ pub struct FakeBank {
     /// The hook a test attaches to drive a live watcher through the
     /// domain's close path.
     pub(crate) on_closed: Option<Box<dyn Fn(crate::operation::RequestId) + Send + Sync>>,
+    /// Whether this fake bank reports `all_whole_published() == true`
+    /// (`RunStage::Resident` whole-bank state).
+    all_whole: std::sync::atomic::AtomicBool,
+    /// Test-controlled `structural_regime_epoch()` value.
+    structural_epoch: std::sync::atomic::AtomicU64,
+    /// Test-controlled `host_tier_regime_epoch()` value.
+    host_tier_epoch: std::sync::atomic::AtomicU64,
+    /// Optional `(layers, experts_per_layer)` override for `streamed_layers`
+    /// (`None` preserves the default 1-layer 4-expert fake layer used by legacy tests).
+    streamed_shape: Option<(usize, u64)>,
+    /// Optional `steps_idle()` probe mirroring `ExpertBank::execute_shrink(SyncReclaim)`:
+    /// when installed and returning `false`, synchronous reclaim reports `Pending`.
+    steps_idle: StepsIdleSlot,
+    /// Optional test-injected `Measured` snapshot returned by `ElasticBank::measured`.
+    measured: std::sync::Mutex<Option<crate::experts::Measured>>,
 }
+
+type StepsIdleFn = Arc<dyn Fn() -> bool + Send + Sync>;
+type StepsIdleSlot = Arc<std::sync::Mutex<Option<StepsIdleFn>>>;
 
 enum FakeResize {
     Idle,
@@ -1314,42 +2059,59 @@ struct FakeBankReclaimer {
     slots: Arc<seismic::SlabTensor>,
     resize: Arc<std::sync::Mutex<FakeResize>>,
     host: Arc<std::sync::atomic::AtomicU64>,
-    reclaim_epoch: Arc<[std::sync::atomic::AtomicU64; crate::planning::BankTier::COUNT]>,
     cache: std::sync::Weak<crate::experts::cache::BankCache>,
     tier: crate::planning::BankTier,
+    steps_idle: StepsIdleSlot,
 }
 
 impl crate::memory::ledger::CacheReclaimer for FakeBankReclaimer {
-    fn reclaim(&self, need: u64) -> Result<u64, crate::memory::ledger::ReclaimError> {
-        use crate::memory::ledger::ReclaimError;
-        if need == 0 {
-            return Ok(0);
+    fn reclaim(
+        &self,
+        need: u64,
+        boundary: crate::memory::ledger::ReliefBoundary,
+    ) -> Result<crate::memory::ledger::ReclaimOutcome, crate::memory::ledger::ReclaimError> {
+        use crate::memory::ledger::{ReclaimError, ReclaimOutcome, ReliefBoundary};
+        if need == 0 || boundary == ReliefBoundary::InFlight {
+            return Ok(ReclaimOutcome::AtFloor);
         }
         let Some(cache) = self.cache.upgrade() else {
-            return Err(ReclaimError::AtFloor);
+            return Ok(ReclaimOutcome::AtFloor);
         };
+        let idle = self
+            .steps_idle
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_none_or(|probe| probe());
+        if !idle {
+            let has_reclaimable = match self.tier {
+                crate::planning::BankTier::Bank => self.slots.backed().len() > 1,
+                crate::planning::BankTier::Host => self.host.load(std::sync::atomic::Ordering::Acquire) > 0,
+            };
+            return Ok(if has_reclaimable {
+                ReclaimOutcome::Pending
+            } else {
+                ReclaimOutcome::AtFloor
+            });
+        }
         match self.tier {
             crate::planning::BankTier::Bank => {
-                // Mirror `ExpertBank::reclaim`: stop any in-flight growth into
-                // `Stopped` before freeing blocks and advancing `reclaim_epoch`.
+                // Mirror `ExpertBank::execute_shrink(SyncReclaim)`: stop any
+                // in-flight growth into `Stopped` before freeing blocks.
+                let row = self.slots.pool().granule();
                 {
                     let mut resize = self.resize.lock().unwrap();
                     if let FakeResize::Prepared { to, before: (_, from) } = *resize {
                         if to > from {
                             *resize = FakeResize::Stopped(from);
-                            cache.settle(&BankResized::Stopped {
-                                holding: crate::BankHolding::Experts,
-                                at: from,
-                                preempted: true,
-                            });
+                            cache.fit(crate::BankHolding::Experts, from.saturating_sub(1) * row);
                         }
                     }
                 }
-                let row = self.slots.pool().granule();
                 let backed = self.slots.backed();
                 let at = backed.len() as u64;
                 if at <= 1 {
-                    return Err(ReclaimError::AtFloor);
+                    return Ok(ReclaimOutcome::AtFloor);
                 }
                 let drop_slots = need.div_ceil(row).min(at - 1);
                 let to = at - drop_slots;
@@ -1365,25 +2127,24 @@ impl crate::memory::ledger::CacheReclaimer for FakeBankReclaimer {
                     cache.fit(crate::BankHolding::Experts, to.saturating_sub(1) * row);
                     Ok(returned)
                 })?;
-                match returned {
-                    0 => Err(ReclaimError::AtFloor),
-                    n => {
-                        self.reclaim_epoch[self.tier.index()].fetch_add(1, std::sync::atomic::Ordering::Release);
-                        Ok(n)
-                    }
+                if returned > 0 {
+                    Ok(ReclaimOutcome::Reclaimed(returned))
+                } else if self.slots.pool().releasing() {
+                    Ok(ReclaimOutcome::Pending)
+                } else {
+                    Ok(ReclaimOutcome::AtFloor)
                 }
             }
             crate::planning::BankTier::Host => {
                 let at = self.host.load(std::sync::atomic::Ordering::Acquire);
                 if at == 0 {
-                    return Err(ReclaimError::AtFloor);
+                    return Ok(ReclaimOutcome::AtFloor);
                 }
                 let dropped = need.min(at);
                 let to = at - dropped;
                 self.host.store(to, std::sync::atomic::Ordering::Release);
                 cache.changes().clone().back(|_| cache.fit(crate::BankHolding::Host, to));
-                self.reclaim_epoch[self.tier.index()].fetch_add(1, std::sync::atomic::Ordering::Release);
-                Ok(dropped)
+                Ok(ReclaimOutcome::Reclaimed(dropped))
             }
         }
     }
@@ -1394,8 +2155,8 @@ impl FakeBank {
         let slots = Arc::new(slots);
         let resize = Arc::new(std::sync::Mutex::new(FakeResize::Idle));
         let host = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let reclaim_epoch = Arc::new(std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)));
         let cache = Arc::new(crate::experts::cache::BankCache::new(changes));
+        let steps_idle: StepsIdleSlot = Arc::new(std::sync::Mutex::new(None));
         for tier in [crate::planning::BankTier::Bank, crate::planning::BankTier::Host] {
             cache.set_reclaimer(
                 tier,
@@ -1403,16 +2164,16 @@ impl FakeBank {
                     slots: Arc::clone(&slots),
                     resize: Arc::clone(&resize),
                     host: Arc::clone(&host),
-                    reclaim_epoch: Arc::clone(&reclaim_epoch),
                     cache: Arc::downgrade(&cache),
                     tier,
+                    steps_idle: Arc::clone(&steps_idle),
                 }),
             );
         }
         Self {
             slots,
             resize,
-            reclaim_epoch,
+            phase: std::sync::atomic::AtomicU8::new(1),
             decode: None,
             steps: std::sync::atomic::AtomicUsize::new(0),
             host,
@@ -1431,7 +2192,59 @@ impl FakeBank {
             discarded: std::sync::Mutex::new(Vec::new()),
             closed: std::sync::Mutex::new(Vec::new()),
             on_closed: None,
+            all_whole: std::sync::atomic::AtomicBool::new(false),
+            structural_epoch: std::sync::atomic::AtomicU64::new(0),
+            host_tier_epoch: std::sync::atomic::AtomicU64::new(0),
+            streamed_shape: None,
+            steps_idle,
+            measured: std::sync::Mutex::new(None),
         }
+    }
+
+    /// Inject a `Measured` snapshot returned by `ElasticBank::measured()`.
+    pub fn set_measured(&self, measured: Option<crate::experts::Measured>) {
+        *self.measured.lock().unwrap() = measured;
+    }
+
+    /// Gate synchronous `FakeBankReclaimer` calls on `probe()`, mirroring
+    /// `ExpertBank::execute_shrink(ShrinkRequest::SyncReclaim)` checking
+    /// `self.watcher.shared().steps_idle()`.
+    pub(crate) fn set_steps_idle_probe(&self, probe: StepsIdleFn) {
+        *self.steps_idle.lock().unwrap() = Some(probe);
+    }
+
+    /// Mark whether this fake bank reports `all_whole_published() == true`.
+    pub fn set_all_whole(&self, whole: bool) {
+        self.all_whole.store(whole, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Set the `structural_regime_epoch()` reported by this fake bank.
+    pub fn set_structural_regime_epoch(&self, epoch: u64) {
+        self.structural_epoch.store(epoch, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Set the `host_tier_regime_epoch()` reported by this fake bank.
+    pub fn set_host_tier_regime_epoch(&self, epoch: u64) {
+        self.host_tier_epoch.store(epoch, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn records_pool_entry(&self) -> std::sync::Arc<dyn seismic::memory::Entry> {
+        self.pools
+            .get()
+            .expect("FakeBank::hold_cache registers records pool")
+            .first()
+            .expect("primary records pool")
+            .clone()
+    }
+
+    /// Put the fake bank into the pre-seal loading phase (`0`) to test the
+    /// hard load-phase barrier; `seal_load` transitions it to serving (`1`).
+    pub fn set_loading(&self) {
+        self.phase.store(0, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn is_serving(&self) -> bool {
+        self.phase.load(std::sync::atomic::Ordering::Acquire) != 0
     }
 
     /// Back `committed` slots, their blocks charged to `device_pool`, the
@@ -1449,7 +2262,7 @@ impl FakeBank {
         // device store's own on unified memory.
         let mut pools = vec![device_pool];
         if ledgers.host().store() != ledgers.device().store() {
-            pools.push(ledgers.host().pool_block(crate::memory::ledger::PoolClass::Records, std::num::NonZeroU64::new(self.row()).expect("a slot's block")).blocks);
+            pools.push(ledgers.host().pool_block(crate::memory::ledger::PoolClass::PRIMARY_RECORDS, std::num::NonZeroU64::new(self.row()).expect("a slot's block")).blocks);
         }
         assert!(self.pools.set(pools).is_ok(), "invariant violated: a fake bank holds its cache twice");
         ledger
@@ -1588,6 +2401,18 @@ impl ElasticBank for FakeBank {
         self.slots.backed().len() as u64
     }
 
+    fn all_whole_published(&self) -> bool {
+        self.all_whole.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn structural_regime_epoch(&self) -> u64 {
+        self.structural_epoch.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn host_tier_regime_epoch(&self) -> u64 {
+        self.host_tier_epoch.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     fn hold_rises(&self) -> std::sync::MutexGuard<'_, ()> {
         self.rises.lock().expect("the fake bank's charge rises")
     }
@@ -1719,18 +2544,19 @@ impl ElasticBank for FakeBank {
             holding: crate::BankHolding::Experts,
             tier: crate::planning::BankTier::Bank,
             at,
-            owed: self.cache.owed(crate::BankHolding::Experts, at.saturating_sub(1) * unit),
+            owed: self.cache.deficit(crate::BankHolding::Experts, at.saturating_sub(1) * unit),
             prefill_reserve: 0,
             device_headroom: None,
             shape: BankShape::new(unit, 1, rows, rows),
             charge: Box::new(move |slots| slots * unit),
         }];
         if self.host_ceiling > 0 {
+            let host_at = self.host.load(std::sync::atomic::Ordering::Relaxed);
             targets.push(HoldingTarget {
                 holding: crate::BankHolding::Host,
                 tier: crate::planning::BankTier::Host,
-                at: self.host.load(std::sync::atomic::Ordering::Relaxed),
-                owed: self.cache.owed(crate::BankHolding::Host, self.host.load(std::sync::atomic::Ordering::Relaxed)),
+                at: host_at,
+                owed: self.cache.deficit(crate::BankHolding::Host, host_at),
                 prefill_reserve: 0,
                 device_headroom: None,
                 shape: BankShape::new(1, 0, self.host_ceiling, self.host_ceiling),
@@ -1760,9 +2586,9 @@ impl ElasticBank for FakeBank {
         self.host.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    /// No pass is timed: nothing pairs.
+    /// Returns any test-injected `Measured` snapshot (none by default).
     fn measured(&self) -> Option<crate::experts::Measured> {
-        None
+        self.measured.lock().unwrap().clone()
     }
 
     /// No step is begun: stays at epoch 0.
@@ -1775,26 +2601,44 @@ impl ElasticBank for FakeBank {
         0
     }
 
-    fn reclaim_epoch(&self, tier: crate::planning::BankTier) -> u64 {
-        self.reclaim_epoch[tier.index()].load(std::sync::atomic::Ordering::Acquire)
+    fn seal_load(&self, _seal: crate::experts::LoadComplete) {
+        self.phase.store(1, std::sync::atomic::Ordering::Release);
     }
 
     /// Its one streamed layer of 4 experts, each step routing 4, on the
     /// reference lines of 1 MB records, whatever lines the load priced.
     fn streamed_layers(&self, _lines: std::sync::Arc<[magnitude_cost_model::ExpertLines]>) -> magnitude_cost_model::StreamedLayers {
-        magnitude_cost_model::StreamedLayers::new(vec![4], 4, std::sync::Arc::from([magnitude_cost_model::ExpertLines::reference(1_000_000)]))
+        match self.streamed_shape {
+            Some((layers, experts)) => magnitude_cost_model::StreamedLayers::new(
+                vec![experts; layers],
+                2,
+                std::sync::Arc::from(
+                    (0..layers)
+                        .map(|_| magnitude_cost_model::ExpertLines::reference(1_000_000))
+                        .collect::<Vec<_>>(),
+                ),
+            ),
+            None => magnitude_cost_model::StreamedLayers::new(
+                vec![4],
+                4,
+                std::sync::Arc::from([magnitude_cost_model::ExpertLines::reference(1_000_000)]),
+            ),
+        }
     }
 
     /// Its slots' growth takes its cache on `ledgers` first, as the served
     /// bank's does.
-    fn grow(&self, ledgers: &crate::memory::ledger::DeviceLedgers, holding: crate::BankHolding, to: u64, wake: crate::CompletionWake) -> Result<BankStep, DomainError> {
+    fn grow(&self, ledgers: &crate::memory::ledger::DeviceLedgers, holding: crate::BankHolding, to: u64, _mode: super::GrowthMode, wake: crate::CompletionWake) -> Result<BankStep, DomainError> {
+        if !self.is_serving() {
+            return Ok(BankStep::Deferred);
+        }
         if self.running() {
             return Ok(BankStep::Running);
         }
         if holding == crate::BankHolding::Host {
             let from = self.host.load(std::sync::atomic::Ordering::Relaxed);
             let host = ledgers.of(crate::planning::BankTier::Host);
-            let Ok(claim) = host.change(|keeping| host.backing(&keeping.claims(), crate::memory::ledger::PoolClass::Records, to.saturating_sub(from))) else {
+            let Ok(claim) = host.change(|keeping| host.backing(&keeping.claims(), crate::memory::ledger::PoolClass::PRIMARY_RECORDS, to.saturating_sub(from))) else {
                 return Ok(BankStep::Deferred);
             };
             // Its slots back at once, the host pool's blocks charged.
@@ -1819,7 +2663,7 @@ impl ElasticBank for FakeBank {
         }
         let bytes = to.saturating_sub(self.slots()) * self.row();
         let bank = ledgers.of(crate::planning::BankTier::Bank);
-        let Ok(claim) = bank.change(|keeping| bank.backing(&keeping.claims(), crate::memory::ledger::PoolClass::Records, bytes)) else {
+        let Ok(claim) = bank.change(|keeping| bank.backing(&keeping.claims(), crate::memory::ledger::PoolClass::PRIMARY_RECORDS, bytes)) else {
             return Ok(BankStep::Deferred);
         };
         let step = self.begin(to, wake)?;
@@ -1841,7 +2685,8 @@ impl ElasticBank for FakeBank {
 
     fn advance(&self, wake: crate::CompletionWake) -> Result<Option<BankResized>, DomainError> {
         if let Some(grown) = self.host_grown.lock().unwrap().take() {
-            self.cache.settle(&grown);
+            let host_at = self.host.load(std::sync::atomic::Ordering::Acquire);
+            self.cache.fit(crate::BankHolding::Host, host_at);
             wake.complete();
             return Ok(Some(grown));
         }
@@ -1908,7 +2753,11 @@ impl ElasticBank for FakeBank {
         };
         *resize = next;
         if let Some(finished) = &finished {
-            self.cache.settle(finished);
+            let above = match finished.holding() {
+                crate::BankHolding::Host => self.host.load(std::sync::atomic::Ordering::Acquire),
+                _ => self.slots().saturating_sub(1) * self.row(),
+            };
+            self.cache.fit(finished.holding(), above);
         }
         wake.complete();
         Ok(finished)
@@ -2004,14 +2853,15 @@ impl ProgramFamily for TestFamily {
     type VisionSubmission = PendingFailureSubmission<CompletedVisionWork>;
     type StateSubmission =
         ReadySubmission<crate::StateLaunchCore, crate::NativeGraphWorkspaceLease, ()>;
-    fn bind_head(&mut self, _: &seismic::Charges, _: crate::ResidentHead, _: &ModelDefinition) -> Result<(), String> {
+    fn bind_head(&self, _: &seismic::Charges, _: crate::ResidentHead, _: &ModelDefinition) -> Result<(), String> {
+        self.head_bound.set(true);
         Ok(())
     }
-    fn bind_vision(&mut self, _: &seismic::Charges, _: crate::ResidentVision, _: &ModelDefinition) -> Result<(), String> {
+    fn bind_vision(&self, _: &seismic::Charges, _: crate::ResidentVision, _: &ModelDefinition) -> Result<(), String> {
         Ok(())
     }
     fn head_is_bound(&self) -> bool {
-        false
+        self.head_bound.get()
     }
     fn family_graph_replays(&self) -> Vec<(&'static str, seismic::GraphReplays)> {
         Vec::new()
@@ -2022,7 +2872,11 @@ impl ProgramFamily for TestFamily {
     fn state_is_bound(&self) -> bool {
         true
     }
-    fn unbind_optional(&mut self, _: super::OptionalComponent) {}
+    fn unbind_optional(&self, component: super::OptionalComponent) {
+        if component == super::OptionalComponent::Drafter {
+            self.head_bound.set(false);
+        }
+    }
 
     fn target_weight_bytes(&self) -> Result<u64, &'static str> {
         Ok(self.bank.as_ref().map_or(0, FakeBank::charged))
@@ -2034,6 +2888,45 @@ impl ProgramFamily for TestFamily {
 
     fn expert_bank(&self) -> Option<&dyn ElasticBank> {
         self.bank.as_ref().map(|bank| bank as &dyn ElasticBank)
+    }
+
+    fn seal_load(&self, seal: crate::experts::LoadComplete) {
+        if let Some(bank) = &self.bank {
+            bank.seal_load(seal);
+        }
+    }
+
+    fn group_demand_for(
+        &self,
+        places: usize,
+        max_rows: Option<u64>,
+    ) -> Result<crate::memory::ClaimDemand, String> {
+        let mut demand = self.group_demand(places)?;
+        let arena = self.prefill_arena_bytes_for(places, max_rows);
+        if arena > 0 {
+            demand.device = demand.device.saturating_add(arena);
+        }
+        Ok(demand)
+    }
+
+    fn prefill_arena_bytes_for(&self, places: usize, max_rows: Option<u64>) -> u64 {
+        if places == 0 {
+            return 0;
+        }
+        match max_rows {
+            Some(rows) if rows > magnitude_kernels::constants::VERIFY_ROWS => {
+                if self.prefill_arena_bytes_per_row > 0 {
+                    let bucket = crate::batching::row_class(rows as usize).unwrap_or(rows as usize) as u64;
+                    bucket.saturating_mul(self.prefill_arena_bytes_per_row)
+                } else {
+                    self.prefill_arena_bytes
+                }
+            }
+            None if places > 1 && self.prefill_arena_bytes_per_row > 0 && self.prefill_arena_bytes > 0 => {
+                self.prefill_arena_bytes
+            }
+            _ => 0,
+        }
     }
 
     fn hold_group(
@@ -2060,7 +2953,7 @@ impl ProgramFamily for TestFamily {
         self.waiting.min(capacity)
     }
     fn submit_target(
-        &mut self,
+        &self,
         chain: Chain<ValidatedTargetLaunch>,
         _spare: crate::TargetGraphOutputLease,
         _pressure: &dyn Fn(&dyn ElasticBank) -> Option<crate::domain::RunningPressure>,
@@ -2135,7 +3028,7 @@ impl ProgramFamily for TestFamily {
                     landed_reads: Vec::new(),
                     stored_reads: STORED_READS
                         .with(|reads| std::mem::take(&mut *reads.borrow_mut())),
-                    expert_step: EXPERT_STEPS.with(|steps| steps.borrow_mut().take()),
+                    expert_step: EXPERT_STEPS.with(|steps| steps.borrow_mut().pop_front().flatten()),
                     retained: Vec::new(),
                     decode_reactor_banks: Vec::new(),
                     prompt_routes: None,
@@ -2145,7 +3038,7 @@ impl ProgramFamily for TestFamily {
         }))
     }
     fn submit_head(
-        &mut self,
+        &self,
         launch: ValidatedHeadLaunch,
     ) -> Result<Self::HeadSubmission, (crate::SubmitError, ValidatedHeadLaunch)> {
         let (core, workspace, output) = launch.into_submission_parts();
@@ -2163,13 +3056,13 @@ impl ProgramFamily for TestFamily {
         }))
     }
     fn submit_vision(
-        &mut self,
+        &self,
         _: ValidatedVisionLaunch,
     ) -> Result<Self::VisionSubmission, (crate::SubmitError, ValidatedVisionLaunch)> {
         panic!("controlled fixture does not submit vision work")
     }
     fn submit_state(
-        &mut self,
+        &self,
         launch: ValidatedStateLaunch,
     ) -> Result<Self::StateSubmission, (crate::SubmitError, ValidatedStateLaunch)> {
         // Like target work, this fixture models ownership and completion only.

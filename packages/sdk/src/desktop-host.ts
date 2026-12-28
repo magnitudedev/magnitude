@@ -10,6 +10,14 @@ export {
   LoginStartupState,
   HuggingFaceArtifactSelectorSchema,
   HuggingFaceRepositoryIdSchema,
+  UI_ZOOM_LEVELS,
+  DEFAULT_UI_ZOOM,
+  MIN_UI_ZOOM,
+  MAX_UI_ZOOM,
+  UiZoom,
+  snapUiZoom,
+  stepUiZoom,
+  formatUiZoomPercent,
   type HuggingFaceArtifactSelector,
   type HuggingFaceRepositoryId,
 } from "@magnitudedev/acn-protocol"
@@ -26,7 +34,13 @@ export const ApplicationUpdateRequest = Schema.Struct({
   targetVersion: Schema.optionalWith(Schema.String, { as: "Option", exact: true }),
 })
 export type ApplicationUpdateRequest = typeof ApplicationUpdateRequest.Type
-export const ApplicationUpdateReply = Schema.Union(Schema.TaggedStruct("Update", { state: ApplicationUpdateState }), ApplicationUpdateControlFailed)
+export const ApplicationUpdateReply = Schema.Union(
+  Schema.TaggedStruct("Update", {
+    state: ApplicationUpdateState,
+    restarting: Schema.optionalWith(Schema.Boolean, { exact: true }),
+  }),
+  ApplicationUpdateControlFailed,
+)
 
 export class Starting extends Schema.TaggedClass<Starting>()("Starting", {
   attempt: Schema.Int,

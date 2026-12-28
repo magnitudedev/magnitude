@@ -17,7 +17,13 @@ import type { OwnerAgent } from "./owned-service"
 import { ownerDone, ownerResult, ownerUnsupported } from "./owner-agent"
 import { acquireLinuxInstallationLease } from "./linux-installation-lease"
 import { isUpdateInstallationActive } from "./update-installation-lease"
-import { acquireMacApplicationInstallationLease, nativeMacUpdateAdmission } from "./mac-update-lease"
+import {
+  acquireMacApplicationInstallationLease,
+  macReadOnlyLogMessage,
+  macReadOnlyUpdateMessage,
+  nativeMacUpdateAdmission,
+  type MacInstallationLeaseStatus,
+} from "./mac-update-lease"
 import { MacApplicationInstallation, NativeMacApplicationInstallation } from "./mac-update-installation"
 import { ProcessGroupController } from "@magnitudedev/utils/process-groups"
 import { ProcessGroupControllerLive } from "@magnitudedev/utils/process-groups/native"
@@ -82,21 +88,29 @@ export const runHeadlessApplication = (options: {
   if (yield* Deferred.isDone(stop)) return yield* Deferred.await(stop)
   if (options.prepareStartup) yield* Effect.raceFirst(options.prepareStartup, Deferred.await(stop))
   if (yield* Deferred.isDone(stop)) return yield* Deferred.await(stop)
-  let macInstallationReadOnly = false
+  let macInstallationLease: MacInstallationLeaseStatus = { _tag: "Writable" }
   if (options.runtime._tag === "Installed" && options.runtime.layout === "Desktop") {
     if (process.platform === "linux") yield* acquireLinuxInstallationLease(addon)
     if (process.platform === "darwin") {
       const bundle = dirname(dirname(options.runtime.resourcesDirectory))
       const active = yield* Effect.flatMap(MacApplicationInstallation, installation => installation.isInstalling(bundle)).pipe(Effect.provide(NativeMacApplicationInstallation))
       if (active) return yield* new HeadlessApplicationFailed({ message: "A Magnitude update is being installed. Run `magnitude serve` when it finishes." })
-      const leaseStatus = yield* acquireMacApplicationInstallationLease(bundle).pipe(Effect.provide(nativeMacUpdateAdmission(addon)))
-      macInstallationReadOnly = leaseStatus === "ReadOnly"
+      macInstallationLease = yield* acquireMacApplicationInstallationLease(bundle).pipe(
+        Effect.provide(nativeMacUpdateAdmission(addon)),
+        Effect.catchTag("MacUpdateAdmissionFailed", () =>
+          Effect.succeed<MacInstallationLeaseStatus>({ _tag: "ReadOnly", reason: "AdmissionUnavailable" }),
+        ),
+        Effect.mapError(() => new HeadlessApplicationFailed({ message: "A Magnitude update is being installed. Run `magnitude serve` when it finishes." })),
+      )
+      if (macInstallationLease._tag === "ReadOnly") {
+        yield* Effect.logWarning(macReadOnlyLogMessage(macInstallationLease.reason))
+      }
     }
   }
   if (yield* Deferred.isDone(stop)) return yield* Deferred.await(stop)
   const serviceState = yield* Ref.make<Option.Option<OwnedServiceState>>(Option.none())
-  const updates = yield* (macInstallationReadOnly
-    ? Effect.succeed(unavailableApplicationUpdate("NotInThisBuild", "Application updates must be installed by the user who owns this Magnitude installation."))
+  const updates = yield* (macInstallationLease._tag === "ReadOnly"
+    ? Effect.succeed(unavailableApplicationUpdate("NotInThisBuild", macReadOnlyUpdateMessage(macInstallationLease.reason)))
     : (options.initializeUpdates ?? Effect.succeed(unavailableApplicationUpdate("NotInThisBuild", "Application updates require an installed Magnitude application.")))).pipe(
     Effect.provideService(UpdateHardwareSource, { current: Ref.get(serviceState).pipe(Effect.map(Option.flatMap(updateHardwareFromService))) }))
   if (yield* Deferred.isDone(stop)) return yield* Deferred.await(stop)

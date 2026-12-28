@@ -118,7 +118,8 @@ pub(crate) use parks::{ParkKind, ParkSite, Parks};
 pub(crate) use passes::{DEPTHS, Measured, MIN_VERIFY_SAMPLES, PLAIN_REPROBE_INTERVAL, VERIFY_REPROBE_INTERVAL};
 pub(in crate::experts) use link::Copier;
 pub(crate) use resize::{Candidates, Evicted, Evicting, Join, ShrinkOutcome};
-pub(crate) use steps::{AheadOf, DecodeRow, ExpertStep, PromptRoutes, ScratchGroup, Recording, Step, StepFailure, StepRoute, StepTiming, low_word};
+pub(in crate::experts) use resize::CommittedGroupRehome;
+pub(crate) use steps::{AheadOf, DecodeRow, ExpertStep, GroupServing, PromptRoutes, ScratchGroup, Recording, Step, StepFailure, StepRoute, StepTiming, low_word};
 pub use routes::{RecordedRoutes, RoutedStep};
 pub use telemetry::{ExpertCosts, GroupCost, GroupLayer, LayerTimeline, Span, StepTimeline, LayerCost, LayerExperts, StepCost, STEP_TRACE};
 
@@ -143,7 +144,33 @@ use requests::Requests;
 use residency::Residency;
 use resize::{Joins, ResizeHandoff};
 use scratch::Scratch;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
+
+/// Process-global registry of live expert [`Shared`] watcher instances so
+/// process-exit quiescence can immediately stop SSD streaming and refuse
+/// pending expert requests before draining the GPU command queue.
+static ACTIVE_WATCHERS: Mutex<Vec<Weak<Shared>>> = Mutex::new(Vec::new());
+
+/// End serving on every live expert watcher before GPU exit quiescence.
+pub(crate) fn end_all_serving_for_process_exit() {
+    let live: Vec<Arc<Shared>> = {
+        let mut active = ACTIVE_WATCHERS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut upgraded = Vec::new();
+        active.retain(|entry| match entry.upgrade() {
+            Some(shared) => {
+                upgraded.push(shared);
+                true
+            }
+            None => false,
+        });
+        upgraded
+    };
+    for shared in live {
+        shared.end_serving("process exit".into());
+    }
+}
 use std::thread::JoinHandle;
 use std::time::Instant;
 pub(in crate::experts) use steps::{MapFrom, MapStep, ParkFrom, Steps, Unbegun, UnmapStep};
@@ -252,6 +279,8 @@ pub(crate) struct Shared {
     /// Optional device-VRAM mirror for `policy`, `tier`, and `map` tables on
     /// discrete CUDA, marked dirty on host-shadow policy updates.
     pub(super) mirror: Option<Arc<crate::experts::mirror::DeviceTableMirror>>,
+    /// Pageable RAM overflow cache shared with `Look`, `Core`, and `ExpertBank`.
+    pub(crate) overflow: Arc<crate::experts::overflow::HostOverflow>,
 }
 
 /// The policy words a run's encoding reads ([`Shared::stage_policy`]): the
@@ -301,8 +330,10 @@ impl Shared {
         transport: Arc<crate::experts::transport::ExpertTransport>,
         read_line: Option<magnitude_cost_model::ReadLine>,
         mirror: Option<Arc<crate::experts::mirror::DeviceTableMirror>>,
+        overflow: Arc<crate::experts::overflow::HostOverflow>,
     ) -> Arc<Self> {
-        Arc::new(Self {
+        transport.attach_events(Arc::clone(steps.events()));
+        let shared = Arc::new(Self {
             steps,
             time,
             pending_verify: Mutex::new(std::collections::BTreeMap::new()),
@@ -330,7 +361,16 @@ impl Shared {
             read_line,
             policy: Mutex::default(),
             mirror,
-        })
+            overflow,
+        });
+        {
+            let mut active = ACTIVE_WATCHERS
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            active.retain(|entry| entry.strong_count() > 0);
+            active.push(Arc::downgrade(&shared));
+        }
+        shared
     }
 
     /// Tell the interest ledger `told`, and wake the service that drains
@@ -649,7 +689,7 @@ impl Shared {
     /// When the host reads a step's request: at a park where parks are
     /// submission boundaries, as it is written where kernels wait in place.
     pub(super) fn notice(&self) -> crate::assessment::Notice {
-        match self.parks.kept {
+        match self.parks.kept() {
             true => crate::assessment::Notice::Parked,
             false => crate::assessment::Notice::Written,
         }
@@ -841,10 +881,23 @@ impl Shared {
         self.telemetry.live_steps()
     }
 
+    /// Whether streamed layer `layer` currently has `POLICY_RESOLVED == 1`
+    /// published on the device (either whole in VRAM or its group's host tier
+    /// is settled outside `0..lent`, so zero file misses can occur). Lock-free.
+    pub(crate) fn layer_resolved(&self, layer: usize) -> bool {
+        self.telemetry.is_resolved(layer)
+    }
+
     /// What the decode's passes measured, which the regime bit is decided
     /// on (`passes::Measured`); none before a pass is timed.
     pub fn measured(&self) -> Option<Measured> {
         self.telemetry.measured()
+    }
+
+    /// Pre-enable shadow logging/stepping for fronting or drafted partial-bank
+    /// loads so `Shadows` begins recording from the first decode step.
+    pub fn enable_shadows(&self) {
+        self.telemetry.enable_shadows();
     }
 
     /// The bank-wide turnover's current epoch (`horizon::Times::bank_epoch`):
@@ -863,6 +916,11 @@ impl Shared {
     /// Structural service-path regime epoch (`horizon::Times::structural_regime_epoch`).
     pub fn structural_regime_epoch(&self) -> u64 {
         self.time.lock().structural_regime_epoch()
+    }
+
+    /// External host-tier warmup epoch (`horizon::Times::host_tier_regime_epoch`).
+    pub fn host_tier_regime_epoch(&self) -> u64 {
+        self.time.lock().host_tier_regime_epoch()
     }
 
     /// The experts each streamed layer's slot map names held, ascending.
@@ -943,6 +1001,18 @@ impl Shared {
 
     pub(in crate::experts) fn record_growth_refusal(&self) {
         self.telemetry.engagement().record_growth_refusal();
+    }
+
+    /// Pageable RAM overflow cache beside a discrete `HostTier`.
+    pub(in crate::experts) fn overflow(&self) -> &Arc<crate::experts::overflow::HostOverflow> {
+        &self.overflow
+    }
+
+    /// Wake the residency thread (e.g. after enabling pageable `HostOverflow`
+    /// capacity so idle warming starts immediately even if pinned `HostTier`
+    /// backed 0 slots).
+    pub(in crate::experts) fn wake_residency(&self) {
+        self.events().notify();
     }
 }
 
@@ -1144,6 +1214,24 @@ impl Watcher {
                 );
             }
         }
+        let overflow = match extents.placer {
+            crate::planning::Placer::Tier => {
+                let group_entry_bytes: Vec<u64> = groups
+                    .iter()
+                    .map(|g| {
+                        g.tier
+                            .as_ref()
+                            .map_or(0, |tensors| tensors.iter().map(|t| t.records.bytes()).sum())
+                    })
+                    .collect();
+                Arc::new(crate::experts::overflow::HostOverflow::new(
+                    &stack_experts,
+                    &stack_groups,
+                    &group_entry_bytes,
+                ))
+            }
+            crate::planning::Placer::Bank => Arc::new(crate::experts::overflow::HostOverflow::empty()),
+        };
         let mut core = Core {
             table: Arc::new(ReadTable::new(source, pools, &layers)),
             directory,
@@ -1154,6 +1242,8 @@ impl Watcher {
             retired: steps.frontier(),
             steps: steps.clone(),
             taken: Vec::new(),
+            owned_experts: None,
+            overflow: overflow.clone(),
         };
         let reads = telemetry::GroupReadWords { layers: group_reads, places: flags.len() };
         // Beside a host tier, the resident bytes the fill's tier copy reads
@@ -1215,7 +1305,7 @@ impl Watcher {
         // The ledger's queue: told from any thread, drained by `Prefetch`.
         let (told, inbox) = std::sync::mpsc::channel();
         let time = core.directory.time().clone();
-        let shared = Shared::new(steps, time.clone(), telemetry, told, compute.handle(), parks, transport, line, mirror);
+        let shared = Shared::new(steps, time.clone(), telemetry, told, compute.handle(), parks, transport, line, mirror, overflow);
         crate::settle::owe_shared(Arc::downgrade(&shared));
         // The transfer queue the promotions queue on, whose completions its
         // watch announces.
@@ -1276,6 +1366,7 @@ impl Watcher {
             ),
             link: LinkMover::new(),
             asked: None,
+            rehoming: false,
             opened: Instant::now(),
             complete: false,
             lines: None,
@@ -1329,7 +1420,7 @@ impl Watcher {
             let watched = shared.clone();
             watcher.copies = copies.start(move || watched.life.stopping())?;
         }
-        if shared.parks.kept {
+        if shared.parks.kept() {
             watcher.keeper = Some(Parks::keep(shared.parks.clone())?);
         }
         Ok(watcher)
@@ -1363,7 +1454,7 @@ impl Watcher {
             }
             None => (0, 0, 0),
         };
-        let held = residency::lock(&self.state);
+        let mut held = residency::lock(&self.state);
         if let Some((start, _)) = owned {
             for (index, layer) in held.core.layers.iter().enumerate() {
                 if !layer.draft && end_u64 > layer.experts as u64 {
@@ -1374,6 +1465,13 @@ impl Watcher {
                 }
             }
         }
+        let owned_usize = match owned {
+            Some((start, end)) => Some((
+                usize::try_from(start).map_err(|_| format!("EP own_start {start} overflows usize"))?,
+                usize::try_from(end).map_err(|_| format!("EP own_end {end} overflows usize"))?,
+            )),
+            None => None,
+        };
         let written = held.shared.steps.while_idle(|| {
             for (index, layer) in held.core.layers.iter().enumerate() {
                 let (masked, start, end) = if owned.is_some() && !layer.draft {
@@ -1397,6 +1495,21 @@ impl Watcher {
         });
         if written.is_none() {
             return Err("cannot configure EP ownership while steps are in flight".to_owned());
+        }
+        held.core.owned_experts = owned_usize;
+        held.shared.telemetry.set_owned_experts(owned_usize);
+        match owned_usize {
+            Some((start, end)) => {
+                let stack_draft: Vec<bool> = (0..held.core.stack_visits.len())
+                    .map(|stack| held.core.layers[held.core.stack_rep(stack)].draft)
+                    .collect();
+                held.core
+                    .directory
+                    .restrict_owned_experts(|stack, expert| stack_draft[stack] || (start..end).contains(&expert));
+            }
+            None => {
+                held.core.directory.restrict_owned_experts(|_, _| true);
+            }
         }
         Ok(())
     }

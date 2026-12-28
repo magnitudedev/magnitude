@@ -19,6 +19,7 @@
 use super::Shared;
 use super::core::At;
 use magnitude_cost_model::ExpertLines;
+use crate::experts::Words;
 use crate::experts::directory::{Park, Piece, Point};
 use crate::experts::events::Events;
 use crate::FlightDepth;
@@ -27,7 +28,7 @@ use magnitude_kernels::constants::VERIFY_ROWS;
 use crate::programs::Chain;
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::{NonZeroU64, NonZeroU8};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -246,6 +247,23 @@ impl GroupKind {
     }
 }
 
+/// How a newly begun group's kernels interact with the expert exchange.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GroupServing {
+    /// Whether grouped steps are scratch-served (at least one non-whole layer).
+    pub scratch: bool,
+    /// Whether every streamed layer is wholly resident (`POLICY_WHOLE == 1`),
+    /// meaning no kernel in this group spins on an exchange table.
+    pub all_whole: bool,
+}
+
+impl GroupServing {
+    /// A streamed group whose kernels may wait on exchange tables.
+    pub const fn streamed(scratch: bool) -> Self {
+        Self { scratch, all_whole: false }
+    }
+}
+
 /// A group of steps begun: its steps, those ended, when it began, whether the
 /// watcher has retired it (the device is past it), its work, and its form.
 struct Begun {
@@ -262,6 +280,9 @@ struct Begun {
     /// Its form's state: decode (no group reads record, never scratch-served)
     /// or grouped (group reads record, per-layer merge sets, scratch-served).
     kind: GroupKind,
+    /// Whether any kernel in this group may wait on an exchange table and
+    /// therefore requires the host pulse to beat while it runs.
+    pulsed: bool,
 }
 
 /// A group's hold of one of the group reads records, one for each group in
@@ -313,6 +334,9 @@ struct State {
     /// The last sequence begun, and the steps begun and not yet ended.
     last: Step,
     running: usize,
+    /// In-flight steps belonging to non-whole groups whose kernels may spin on
+    /// an exchange table and therefore require the host pulse to be active.
+    pulsed_running: usize,
     /// The frontier, the least step not yet ended, and the steps above it
     /// that have ended: every step below the frontier has.
     frontier: Step,
@@ -363,9 +387,15 @@ impl Begun {
     }
 
     /// The point past every layer of every one of its steps.
+    ///
+    /// Uses the group's actual last step (`group + self.steps - 1`) rather than
+    /// `Step::MAX` so `Point` comparisons still order after every real layer of
+    /// `piece` (`layer == usize::MAX`) while `HostRecords::progress()` preserves
+    /// the completed step sequence for `is_future_read` protection of upcoming
+    /// read-aheads and `refill_cache` invalidation.
     fn after(&self, group: Step) -> Point {
         let piece = self.pieces.last().expect("a group runs a piece").piece;
-        Point { piece, layer: usize::MAX, sequence: Step::MAX, group }
+        Point { piece, layer: usize::MAX, sequence: group + self.steps.saturating_sub(1), group }
     }
 
     /// Whether the group's steps are scratch-served.
@@ -380,6 +410,32 @@ impl Begun {
 }
 
 impl State {
+    /// Publish the exact active step set (`frontier..=last` minus `ended`) and
+    /// whether any grouped step is active to `pulse`, so `Pulse` beats only
+    /// live step slots and skips multi-lane scratch tables during decode.
+    fn sync_pulse(&self, pulse: &crate::experts::exchange::Pulse) {
+        if self.pulsed_running == 0 {
+            pulse.set_active(false);
+            return;
+        }
+        let mut grouped = false;
+        let mut sequences = Vec::new();
+        for (&first, group) in &self.groups {
+            if !group.pulsed || group.ended >= group.steps {
+                continue;
+            }
+            if matches!(group.kind, GroupKind::Grouped { .. }) {
+                grouped = true;
+            }
+            for seq in first..first + group.steps {
+                if !self.ended.contains(&seq) {
+                    sequences.push(seq);
+                }
+            }
+        }
+        pulse.set_steps(&sequences, grouped);
+    }
+
     fn served(&self, from: Step, until: Step, layer: usize, progress: Point) -> bool {
         let (from, until) = (from.max(self.frontier), until.min(self.last + 1));
         if from >= until {
@@ -504,6 +560,27 @@ impl State {
         self.groups.values().any(|group| group.is_scratch() && !group.retired)
     }
 
+    /// Bounding `(min_first, max_end)` of all currently running (unended)
+    /// scratch-served groups, or `None` when none is running.
+    fn live_scratch_bounds(&self) -> Option<(Step, Step)> {
+        self.groups
+            .iter()
+            .filter(|(_, group)| group.is_scratch() && group.ended < group.steps)
+            .map(|(&first, group)| (first, first + group.steps))
+            .reduce(|(lo0, hi0), (lo1, hi1)| (lo0.min(lo1), hi0.max(hi1)))
+    }
+
+    /// Whether any running (unended) scratch-served group overlaps `[covered, until)`.
+    fn overlaps_live_scratch(&self, covered: Step, until: Step) -> bool {
+        covered < until
+            && self.groups.iter().any(|(&first, group)| {
+                group.is_scratch()
+                    && group.ended < group.steps
+                    && covered < first + group.steps
+                    && first < until
+            })
+    }
+
     /// Forget the groups both retired and ended.
     fn forget(&mut self) {
         self.groups.retain(|_, group| !(group.retired && group.ended == group.steps));
@@ -522,9 +599,20 @@ impl State {
 pub(in crate::experts) struct Unresolved<'a> {
     state: &'a State,
     point: Point,
+    boundary_parked: bool,
 }
 
 impl Unresolved<'_> {
+    /// Whether these steps execute on a boundary-parked backend (Vulkan).
+    pub(in crate::experts) fn boundary_parked(&self) -> bool {
+        self.boundary_parked
+    }
+
+    /// Whether any running scratch-served group overlaps `[covered, until)`.
+    pub(in crate::experts) fn overlaps_live_scratch(&self, covered: Step, until: Step) -> bool {
+        self.state.overlaps_live_scratch(covered, until)
+    }
+
     /// The first step of the group of `point` or a later one whose
     /// resolution of `layer` lies after `point`
     /// ([`State::first_unresolved`]); past every running scratch-served
@@ -533,33 +621,55 @@ impl Unresolved<'_> {
     /// which may precede this mapping while its pass, which resolves the
     /// map, follows it: so no entry may start resolving for its steps.
     /// Never past the first step not yet begun.
+    ///
+    /// On boundary-parked backends (`self.boundary_parked`, Vulkan),
+    /// already-submitted compute batches (`< unbegun`) have neither a
+    /// semaphore wait on a newly completed `side_family` DMA batch nor a
+    /// post-write `ALL_COMMANDS | HOST -> COMPUTE_SHADER` barrier, so newly
+    /// written records must only become visible starting strictly at `unbegun`.
     pub(in crate::experts) fn from(&self, layer: usize) -> MapFrom {
         let state = self.state;
         let unbegun = state.last + 1;
+        if self.boundary_parked {
+            return MapFrom { step: unbegun, strict: true };
+        }
         let mut from = state.first_unresolved(self.point, layer);
         for (&first, group) in &state.groups {
             if group.is_scratch() && group.ended < group.steps && first + group.steps > from {
                 from = from.max(first + group.steps);
             }
         }
-        MapFrom(from.min(unbegun))
+        MapFrom { step: from.min(unbegun), strict: false }
     }
 }
 
 /// The step a map entry whose record is whole is stored from where the
 /// device may run anywhere ([`Unresolved::from`], its one maker): pushed
-/// past every running scratch-served group. It reaches a mapping alone, as
-/// a [`MapStep`]: no [`UnmapStep`] is made of it, as an unmapping stored
-/// past the exact first step yet to resolve its layer leaves a step that
-/// resolves the layer after the unmapping reading a record taken back.
+/// past every running scratch-served group, and on boundary-parked backends
+/// (Vulkan) clamped strictly to `unbegun` (`strict == true`, forbidding
+/// `StampedMap::map_covering` from pulling `MAP_FROM` back below `unbegun`).
+/// It reaches a mapping alone, as a [`MapStep`]: no [`UnmapStep`] is made of
+/// it, as an unmapping stored past the exact first step yet to resolve its
+/// layer leaves a step that resolves the layer after the unmapping reading a
+/// record taken back.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::experts) struct MapFrom(Step);
+pub(in crate::experts) struct MapFrom {
+    step: Step,
+    strict: bool,
+}
 
 impl MapFrom {
+    /// Whether the mapping must be published strictly from `self.step` without
+    /// pulling `MAP_FROM` back to an earlier `[covered, until)` range
+    /// (boundary-parked / Vulkan).
+    pub(in crate::experts) fn is_strict(self) -> bool {
+        self.strict
+    }
+
     /// From step `step`, where a test plays the steps.
     #[cfg(test)]
     pub(in crate::experts) fn at(step: Step) -> Self {
-        Self(step)
+        Self { step, strict: false }
     }
 }
 
@@ -577,7 +687,10 @@ pub(in crate::experts) struct ParkFrom(Step);
 /// read under the same lock, so no group begins between the two.
 pub(in crate::experts) struct Unbegun {
     next: Step,
+    frontier: Step,
     lending: bool,
+    boundary_parked: bool,
+    live_scratch: Option<(Step, Step)>,
     /// Whether every currently running step belongs to a scratch-served prompt
     /// group (zero decode steps in flight). On `tier_copy_dma`, no GPU kernel
     /// reads `HostTier` via `tier_map` while this holds, so unheld `Host::Kept`
@@ -586,14 +699,37 @@ pub(in crate::experts) struct Unbegun {
 }
 
 impl Unbegun {
-    fn of(state: &State) -> Self {
+    fn of(state: &State, boundary_parked: bool) -> Self {
         // Admission keeps the step after the last one begun representable.
         let all_scratch = state.groups.values().all(|group| group.is_scratch() || group.ended >= group.steps);
-        Self { next: state.last + 1, lending: state.lending(), all_scratch }
+        Self {
+            next: state.last + 1,
+            frontier: state.frontier,
+            lending: state.lending(),
+            boundary_parked,
+            live_scratch: state.live_scratch_bounds(),
+            all_scratch,
+        }
     }
 
     pub(in crate::experts) fn next(&self) -> Step {
         self.next
+    }
+
+    pub(in crate::experts) fn frontier(&self) -> Step {
+        self.frontier
+    }
+
+    pub(in crate::experts) fn boundary_parked(&self) -> bool {
+        self.boundary_parked
+    }
+
+    /// Whether any running scratch-served group overlaps `[covered, until)`.
+    pub(in crate::experts) fn overlaps_live_scratch(&self, covered: Step, until: Step) -> bool {
+        covered < until
+            && self
+                .live_scratch
+                .is_some_and(|(lo, hi)| covered < hi && lo < until)
     }
 
     /// Whether a scratch-served group begun is not yet retired: its
@@ -612,14 +748,14 @@ impl Unbegun {
     /// test plays the steps.
     #[cfg(test)]
     pub(in crate::experts) fn at(next: Step) -> Self {
-        Self { next, lending: false, all_scratch: false }
+        Self { next, frontier: next, lending: false, boundary_parked: false, live_scratch: None, all_scratch: false }
     }
 
     /// The first step not yet begun at `next`, a scratch-served group's
     /// lease out, where a test plays the steps.
     #[cfg(test)]
     pub(in crate::experts) fn lending_at(next: Step) -> Self {
-        Self { next, lending: true, all_scratch: false }
+        Self { next, frontier: next, lending: true, boundary_parked: false, live_scratch: None, all_scratch: false }
     }
 }
 
@@ -710,8 +846,8 @@ impl From<ScratchGroup> for MapStep {
 }
 
 impl From<MapFrom> for MapStep {
-    fn from(MapFrom(step): MapFrom) -> Self {
-        Self(step)
+    fn from(from: MapFrom) -> Self {
+        Self(from.step)
     }
 }
 
@@ -758,6 +894,18 @@ impl From<ScratchGroup> for UnmapStep {
     }
 }
 
+/// A deferred `LandingMap::Tier` publication on a boundary-parked backend
+/// (Vulkan): stored only once every step `< ready_at` has ended
+/// (`frontier >= ready_at`), so no already-submitted compute batch whose
+/// leading `ALL_COMMANDS | HOST -> COMPUTE_SHADER` barrier predates the host
+/// write to `HostTier` can resolve the recycled slot via non-coherent
+/// `direct_tier` loads.
+struct DeferredTier {
+    tier: Words,
+    record: i32,
+    ready_at: Step,
+}
+
 /// The steps begun and how far they are: the one owner of the groups they
 /// begin in. Serving holds its lock across no wait. Every begin, end and
 /// resize asked is one of the load's events ([`Self::events`]), whose
@@ -778,6 +926,13 @@ pub(in crate::experts) struct Steps {
     /// reported with the load's end, so a host that interrupts every step
     /// shows as a count, not a silent slowdown.
     interrupted: AtomicU64,
+    /// Leaf lock (never acquires `state`) holding deferred `LandingMap::Tier`
+    /// publishes on boundary-parked backends (Vulkan) until `frontier >= ready_at`.
+    deferred_tier: Mutex<BTreeMap<(u64, usize), DeferredTier>>,
+    /// Lock-free fast-path flag indicating whether `deferred_tier` is non-empty.
+    deferred_tier_pending: AtomicBool,
+    /// Monotonic identifier for each `LandingMap::Tier` instance.
+    next_tier_map_id: AtomicU64,
 }
 
 impl Steps {
@@ -793,6 +948,7 @@ impl Steps {
             state: Mutex::new(State {
                 last: 0,
                 running: 0,
+                pulsed_running: 0,
                 frontier: 1,
                 ended: BTreeSet::new(),
                 slots: vec![None; flight].into_boxed_slice(),
@@ -808,6 +964,9 @@ impl Steps {
             frontier: AtomicU64::new(1),
             pulse,
             interrupted: AtomicU64::new(0),
+            deferred_tier: Mutex::new(BTreeMap::new()),
+            deferred_tier_pending: AtomicBool::new(false),
+            next_tier_map_id: AtomicU64::new(1),
         }
     }
 
@@ -825,6 +984,122 @@ impl Steps {
     /// made (`ExchangeTable::new`).
     pub(in crate::experts) fn pulse(&self) -> &crate::experts::exchange::Pulse {
         &self.pulse
+    }
+
+    /// Whether these steps execute on a boundary-parked backend
+    /// (`!parks_in_kernels`, Vulkan), where host writes to non-protocol
+    /// device-read storage (such as `Contract::Upload` bank slabs and slab
+    /// address tables) are only visible to GPU batches opened after the write.
+    pub(in crate::experts) fn boundary_parked(&self) -> bool {
+        self.pulse.is_boundary_parked()
+    }
+
+    /// Allocate a unique identifier for a `LandingMap::Tier` bound to these steps.
+    pub(in crate::experts) fn next_tier_map_id(&self) -> u64 {
+        self.next_tier_map_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Publish `tier[expert] = record` on these steps.
+    ///
+    /// On non-boundary-parked backends (CUDA, Metal), writes directly.
+    /// On boundary-parked backends (Vulkan), drains x86 WC store buffers with
+    /// `SeqCst` first and publishes immediately when idle (`frontier >= unbegun`);
+    /// when a compute batch `< unbegun` is in flight, defers the store until
+    /// `frontier >= unbegun` (flushed inside `Steps::end`) and clears any prior
+    /// mapping (`-1`) so no in-flight compute batch can resolve a newly written
+    /// `HostTier` slot via non-coherent `direct_tier` weight loads without a
+    /// post-write `ALL_COMMANDS | HOST -> COMPUTE_SHADER` barrier.
+    pub(in crate::experts) fn publish_tier(
+        &self,
+        map_id: u64,
+        tier: &Words,
+        expert: usize,
+        record: u32,
+        at: Option<&Unbegun>,
+    ) {
+        let value = record as i32;
+        if !self.boundary_parked() {
+            tier.store(expert, value);
+            return;
+        }
+        std::sync::atomic::fence(Ordering::SeqCst);
+        let apply = |frontier: Step, next: Step| {
+            let mut pending = self.deferred_tier.lock().expect("deferred tier map");
+            if frontier >= next {
+                pending.remove(&(map_id, expert));
+                self.deferred_tier_pending.store(!pending.is_empty(), Ordering::Release);
+                tier.store(expert, value);
+            } else {
+                if tier.load(expert) != -1 {
+                    tier.store(expert, -1);
+                }
+                pending.insert((map_id, expert), DeferredTier { tier: tier.clone(), record: value, ready_at: next });
+                self.deferred_tier_pending.store(true, Ordering::Release);
+            }
+        };
+        if let Some(at) = at {
+            apply(at.frontier(), at.next());
+        } else {
+            let state = self.lock();
+            apply(state.frontier, state.last + 1);
+        }
+    }
+
+    /// Unmap `tier[expert]` (setting `-1`) and cancel any matching deferred
+    /// publication on boundary-parked backends so a revoked record can never
+    /// be published later when `frontier` advances.
+    pub(in crate::experts) fn unmap_tier(
+        &self,
+        map_id: u64,
+        tier: &Words,
+        expert: usize,
+        expected_record: Option<u32>,
+    ) {
+        if !self.boundary_parked() {
+            tier.store(expert, -1);
+            return;
+        }
+        let mut pending = self.deferred_tier.lock().expect("deferred tier map");
+        match expected_record {
+            None => {
+                pending.remove(&(map_id, expert));
+                self.deferred_tier_pending.store(!pending.is_empty(), Ordering::Release);
+                tier.store(expert, -1);
+            }
+            Some(record) => {
+                let record = record as i32;
+                let has_other_pending = match pending.get(&(map_id, expert)) {
+                    Some(entry) if entry.record == record => {
+                        pending.remove(&(map_id, expert));
+                        self.deferred_tier_pending.store(!pending.is_empty(), Ordering::Release);
+                        false
+                    }
+                    Some(_) => true,
+                    None => false,
+                };
+                if !has_other_pending || tier.load(expert) == record {
+                    tier.store(expert, -1);
+                }
+            }
+        }
+    }
+
+    /// Flush all deferred `LandingMap::Tier` publishes whose `ready_at <= frontier`.
+    /// Caller holds `self.state`.
+    fn flush_deferred_tier(&self, frontier: Step) {
+        if !self.deferred_tier_pending.load(Ordering::Acquire) {
+            return;
+        }
+        let mut pending = self.deferred_tier.lock().expect("deferred tier map");
+        pending.retain(|&(_, expert), entry| {
+            if entry.ready_at <= frontier {
+                entry.tier.store(expert, entry.record);
+                false
+            } else {
+                true
+            }
+        });
+        self.deferred_tier_pending.store(!pending.is_empty(), Ordering::Release);
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
@@ -907,12 +1182,15 @@ impl Steps {
             *frontier += 1;
         }
         if *frontier != before {
-            self.frontier.store(*frontier, Ordering::Release);
+            let new_frontier = *frontier;
+            self.frontier.store(new_frontier, Ordering::Release);
+            self.flush_deferred_tier(new_frontier);
         }
         let (first, group) = state.group(sequence);
         group.ended += 1;
         let steps = group.steps;
         let prompt = group.is_prompt();
+        let pulsed = group.pulsed;
         let held = match (&mut group.kind, group.ended == steps) {
             (GroupKind::Grouped { reads, merges, .. }, true) => reads.take().map(|record| (record, merges.clone())),
             (GroupKind::Decode, _) | (GroupKind::Grouped { .. }, false) => None,
@@ -920,7 +1198,10 @@ impl Steps {
         state.running -= 1;
         if state.running == 0 {
             state.last_ended = Some(Instant::now());
-            self.pulse.set_active(false);
+        }
+        if pulsed {
+            state.pulsed_running -= 1;
+            state.sync_pulse(&self.pulse);
         }
         state.forget();
         let earliest = state
@@ -965,7 +1246,7 @@ impl Steps {
     /// by every step that has yet to resolve its layer, begun or not.
     pub(in crate::experts) fn unresolved<T>(&self, progress: Point, write: impl FnOnce(&Unresolved) -> T) -> T {
         let state = self.lock();
-        write(&Unresolved { state: &state, point: progress })
+        write(&Unresolved { state: &state, point: progress, boundary_parked: self.boundary_parked() })
     }
 
     /// The device parked at `point` (a decode request at its layer), of a
@@ -1004,7 +1285,7 @@ impl Steps {
         write: impl FnOnce(&Unbegun, &Park, &dyn Fn(Step, Step, usize, Point) -> bool) -> T,
     ) -> T {
         let state = self.lock();
-        let at = Unbegun::of(&state);
+        let at = Unbegun::of(&state, self.boundary_parked());
         let park = Park {
             point: progress,
             unresolved: (0..layers).map(|layer| ParkFrom(state.first_unresolved(progress, layer))).collect(),
@@ -1072,7 +1353,6 @@ impl Steps {
     /// begins only once the step a flight before it ended), far fewer than
     /// 2^32, so at most one has it; none where that step has ended, or none
     /// such has begun.
-    #[cfg(test)]
     pub(in crate::experts) fn of_low_word(&self, low: i32) -> Option<Step> {
         let state = self.lock();
         let span = state.frontier..=state.last;
@@ -1125,7 +1405,7 @@ impl Steps {
     /// that one on is queued after what it stores (a map entry's FROM or
     /// UNTIL, `experts::map`).
     pub(in crate::experts) fn unbegun<T>(&self, write: impl FnOnce(&Unbegun) -> T) -> T {
-        write(&Unbegun::of(&self.lock()))
+        write(&Unbegun::of(&self.lock(), self.boundary_parked()))
     }
 
     /// `write` given the frontier and the first step not yet begun, read
@@ -1133,7 +1413,7 @@ impl Steps {
     /// in between is in flight, so they are at most the flight apart.
     pub(in crate::experts) fn unbegun_beside_frontier<T>(&self, write: impl FnOnce(Step, &Unbegun) -> T) -> T {
         let state = self.lock();
-        write(state.frontier, &Unbegun::of(&state))
+        write(state.frontier, &Unbegun::of(&state, self.boundary_parked()))
     }
 
     /// Whether step `last` is the last begun: no group began after its own.
@@ -1178,14 +1458,25 @@ impl Steps {
             retired: false,
             work: LaunchWork::Generation,
             kind: GroupKind::Decode,
+            pulsed: true,
         };
         state.groups.insert(first, begun);
         state.last = first + count - 1;
-        let was_idle = state.running == 0;
         state.running += count as usize;
-        if was_idle && state.running > 0 {
-            self.pulse.set_active(true);
-        }
+        state.pulsed_running += count as usize;
+        state.sync_pulse(&self.pulse);
+        first
+    }
+
+    /// A scratch-served prompt group of `count` steps begun, where a test
+    /// plays it without launches: its first step.
+    #[cfg(test)]
+    pub(in crate::experts) fn begin_scratch_group(&self, count: u64) -> Step {
+        let first = self.begin_group(count, None);
+        let mut state = self.lock();
+        let group = state.groups.get_mut(&first).expect("just-begun group");
+        group.work = LaunchWork::Prompt;
+        group.kind = GroupKind::Grouped { reads: None, merges: Vec::new(), first_places: Vec::new(), scratch: true };
         first
     }
 
@@ -1211,11 +1502,19 @@ impl Steps {
         }
         let frontier = *frontier;
         self.frontier.store(frontier, Ordering::Release);
-        state.group(sequence).1.ended += 1;
+        self.flush_deferred_tier(frontier);
+        let pulsed = {
+            let group = state.group(sequence).1;
+            group.ended += 1;
+            group.pulsed
+        };
         state.running -= 1;
         if state.running == 0 {
             state.last_ended = Some(Instant::now());
-            self.pulse.set_active(false);
+        }
+        if pulsed {
+            state.pulsed_running -= 1;
+            state.sync_pulse(&self.pulse);
         }
     }
 
@@ -1372,6 +1671,18 @@ impl Steps {
         self.lock().groups.values().any(|group| group.is_scratch() && group.ended < group.steps)
     }
 
+    /// Snapshot of the earliest running scratch-served prompt group
+    /// `(first_step, steps, ended, frontier)` for lock-free prefill liveness
+    /// monitoring, or `None` when no scratch-served group is running.
+    pub(super) fn active_scratch_group(&self) -> Option<(Step, u64, u64, Step)> {
+        let state = self.lock();
+        let (&first, group) = state
+            .groups
+            .iter()
+            .find(|(_, group)| group.is_scratch() && group.ended < group.steps)?;
+        Some((first, group.steps, group.ended, state.frontier))
+    }
+
     /// The steps' state, for the exchange's watchdog: the frontier, the
     /// last begun, those running and ended above the frontier, each group
     /// begun, and the failures recorded.
@@ -1427,9 +1738,9 @@ impl Shared {
         launches: Chain<L>,
         route: impl Fn(&L) -> StepRoute,
         work: impl Fn(&L) -> LaunchWork,
-        scratch: impl FnOnce() -> Result<bool, String>,
+        serving: impl FnOnce() -> Result<GroupServing, String>,
     ) -> Result<(Chain<(L, ExpertStep)>, Vec<usize>), (String, Chain<L>)> {
-        self.open(launches, route, work, scratch, None)
+        self.open(launches, route, work, serving, None)
     }
 
     /// [`Self::begin`] a group cut in before layer `layer` of running group
@@ -1446,10 +1757,10 @@ impl Shared {
         launches: Chain<L>,
         route: impl Fn(&L) -> StepRoute,
         work: impl Fn(&L) -> LaunchWork,
-        scratch: impl FnOnce() -> Result<bool, String>,
+        serving: impl FnOnce() -> Result<GroupServing, String>,
         (group, layer): (Step, usize),
     ) -> Result<(Chain<(L, ExpertStep)>, Vec<usize>), (String, Chain<L>)> {
-        self.open(launches, route, work, scratch, Some((group, layer)))
+        self.open(launches, route, work, serving, Some((group, layer)))
     }
 
     /// Begin the next group of `launches` ([`Self::begin`]), cut in
@@ -1460,7 +1771,7 @@ impl Shared {
         launches: Chain<L>,
         route: impl Fn(&L) -> StepRoute,
         work: impl Fn(&L) -> LaunchWork,
-        scratch: impl FnOnce() -> Result<bool, String>,
+        serving: impl FnOnce() -> Result<GroupServing, String>,
         before: Option<(Step, usize)>,
     ) -> Result<(Chain<(L, ExpertStep)>, Vec<usize>), (String, Chain<L>)> {
         // A step beginning where none runs is a pipeline's break: the
@@ -1489,7 +1800,9 @@ impl Shared {
                     return Err(format!("step {sequence}'s routing record is still owned by step {held}"));
                 }
             }
-            let scratch = scratch()?;
+            let mode = serving()?;
+            let scratch = mode.scratch;
+            let pulsed = !mode.all_whole;
             assert!(grouped || !scratch, "a decode group is never scratch-served");
             let record = match grouped {
                 false => None,
@@ -1502,12 +1815,12 @@ impl Shared {
                     Some(record)
                 }
             };
-            let merges = self
-                .telemetry
-                .merge_sets(self.priced().as_deref(), self.passes().as_deref(), self.notice(), launches.len())
-                .into_iter()
-                .map(|size| if scratch { size } else { launches.len() })
-                .collect::<Vec<_>>();
+            let merges = if scratch {
+                self.telemetry
+                    .merge_sets(self.priced().as_deref(), self.passes().as_deref(), self.notice(), launches.len())
+            } else {
+                vec![launches.len(); self.telemetry.layer_count()]
+            };
             let (index, kind) = match record {
                 None => (None, GroupKind::Decode),
                 Some(record) => (Some(record.0), GroupKind::Grouped { reads: Some(record), merges: merges.clone(), first_places: Vec::new(), scratch }),
@@ -1524,16 +1837,17 @@ impl Shared {
                     retired: false,
                     work: group_work,
                     kind,
+                    pulsed,
                 },
             );
             for sequence in first..first + count {
                 state.slots[self.steps.slot(sequence)] = Some(NonZeroU64::new(sequence).expect("sequences begin at one"));
             }
             state.last = first + count - 1;
-            let was_idle = state.running == 0;
             state.running += launches.len();
-            if was_idle && state.running > 0 {
-                self.steps.pulse.set_active(true);
+            if pulsed {
+                state.pulsed_running += launches.len();
+                state.sync_pulse(&self.steps.pulse);
             }
             Ok((first, index, merges))
         })();
@@ -2181,7 +2495,7 @@ impl ExpertStep {
     /// its bank by the step.
     pub fn unwatched() -> Self {
         let shared = Self::unbanked(FlightDepth::PIPELINED, 1);
-        let begun = shared.begin(Chain::one(()), |_| StepRoute::Decode, |_| LaunchWork::Generation, || Ok(false));
+        let begun = shared.begin(Chain::one(()), |_| StepRoute::Decode, |_| LaunchWork::Generation, || Ok(GroupServing::streamed(false)));
         let ((_, step), _) = begun.map_err(|(error, _)| error).unwrap().0.split_first();
         shared.register_step(
             step.sequence,
@@ -2189,6 +2503,14 @@ impl ExpertStep {
             &[],
         );
         step
+    }
+
+    /// Probe whether this step's shared watcher currently has zero running
+    /// steps (`Steps::idle`), matching `ExpertBank::execute_shrink(SyncReclaim)`.
+    #[cfg(test)]
+    pub(crate) fn idle_probe(&self) -> impl Fn() -> bool + Send + Sync + 'static {
+        let shared = Arc::clone(&self.shared);
+        move || shared.steps_idle()
     }
 
     /// A watcher's shared state of no layer, of `places` chain places flying
@@ -2268,6 +2590,7 @@ impl ExpertStep {
             read_line: None,
             policy: Default::default(),
             mirror: None,
+            overflow: Arc::new(crate::experts::overflow::HostOverflow::empty()),
             promoted: Default::default(),
             copy: std::sync::Mutex::new(None),
         })
@@ -2282,7 +2605,7 @@ mod slot_tests {
         let mut chain = Chain::one(labels[0]);
         for &label in &labels[1..] { chain.push(label); }
         let steps: Vec<ExpertStep> = shared
-            .begin(chain, |_| StepRoute::Decode, |_| LaunchWork::Generation, || Ok(false))
+            .begin(chain, |_| StepRoute::Decode, |_| LaunchWork::Generation, || Ok(GroupServing::streamed(false)))
             .map_err(|(error, _)| error).unwrap().0.into_iter().map(|(_, step)| step).collect();
         for step in &steps {
             shared.register_step(
@@ -2432,7 +2755,7 @@ mod slot_tests {
                 // The grouped scan routes all three; then the second mapping panics.
                 if calls.get() == 5 { panic!("second step mapping"); }
                 StepRoute::Decode
-            }, |_| LaunchWork::Generation, || Ok(false));
+            }, |_| LaunchWork::Generation, || Ok(GroupServing::streamed(false)));
         }));
         assert!(unwind.is_err());
         assert_eq!(shared.steps.in_flight(), 0);
@@ -2460,9 +2783,47 @@ mod slot_tests {
     /// steps it began, or why it could not begin.
     fn prompt(shared: &Arc<Shared>, scratch: bool) -> Result<usize, String> {
         shared
-            .begin(Chain::one(0usize), |_| StepRoute::Grouped, |_| LaunchWork::Prompt, || Ok(scratch))
+            .begin(Chain::one(0usize), |_| StepRoute::Grouped, |_| LaunchWork::Prompt, || Ok(GroupServing::streamed(scratch)))
             .map(|(steps, _)| steps.len())
             .map_err(|(error, _)| error)
+    }
+
+    #[test]
+    fn whole_group_does_not_activate_pulse_while_streamed_group_does() {
+        let shared = ExpertStep::unbanked(FlightDepth::SERIAL, 4);
+        assert_eq!(shared.steps.lock().pulsed_running, 0);
+
+        let whole_steps = shared
+            .begin(
+                Chain::one(0usize),
+                |_| StepRoute::Decode,
+                |_| LaunchWork::Generation,
+                || Ok(GroupServing { scratch: false, all_whole: true }),
+            )
+            .map_err(|(error, _)| error)
+            .unwrap()
+            .0;
+        assert_eq!(shared.steps.lock().running, 1);
+        assert_eq!(shared.steps.lock().pulsed_running, 0, "whole group must not activate pulse");
+        drop(whole_steps);
+        assert_eq!(shared.steps.lock().running, 0);
+        assert_eq!(shared.steps.lock().pulsed_running, 0);
+
+        let streamed_steps = shared
+            .begin(
+                Chain::one(1usize),
+                |_| StepRoute::Decode,
+                |_| LaunchWork::Generation,
+                || Ok(GroupServing::streamed(false)),
+            )
+            .map_err(|(error, _)| error)
+            .unwrap()
+            .0;
+        assert_eq!(shared.steps.lock().running, 1);
+        assert_eq!(shared.steps.lock().pulsed_running, 1, "streamed group must activate pulse");
+        drop(streamed_steps);
+        assert_eq!(shared.steps.lock().running, 0);
+        assert_eq!(shared.steps.lock().pulsed_running, 0);
     }
 
     /// A scratch-served group's lease is out from its begin until the
@@ -2584,7 +2945,7 @@ mod order_tests {
         let park = steps.park(parked, LAYERS);
         assert_eq!(park.unresolved, [prompt, prompt, decode, decode].map(ParkFrom), "the parked step's own from layer 2, the prompt group's below");
         let mapped = steps.unresolved(parked, |unresolved| (0..LAYERS).map(|layer| unresolved.from(layer)).collect::<Vec<_>>());
-        assert_eq!(mapped, [MapFrom(prompt + 2); LAYERS], "past the prompt group, the first step not yet begun");
+        assert_eq!(mapped, [MapFrom::at(prompt + 2); LAYERS], "past the prompt group, the first step not yet begun");
     }
 
     /// A record is served once each step it could serve is past its layer

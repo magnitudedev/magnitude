@@ -656,6 +656,9 @@ install_desktop_macos() {
   printf '%s\n' 'Open a new terminal to use the magnitude command.'
 }
 
+# By default apt only warns, and exits 0, when a source cannot be reached.
+refresh_apt_lists() { $privilege apt-get update -o APT::Update::Error-Mode=any -o DPkg::Lock::Timeout=300; }
+
 install_desktop_linux() {
   require_glibc
   printf '\nInstalling Magnitude\nLinux · %s\n\n' "$arch" >&2
@@ -688,13 +691,25 @@ install_desktop_linux() {
   finish_progress "Found Magnitude $version · $package"
   download "$url" "$scratch/magnitude.$package" "$bytes" 'Downloading app' 'Downloaded app'
   verify_download "$scratch/magnitude.$package"
+  # The scratch directory is private; apt reads the already verified package as its _apt account.
+  if [ "$package" = deb ]; then chmod 755 "$scratch"; chmod 644 "$scratch/magnitude.deb"; fi
   # Fresh cloud images ship without apt's package lists, so the package's dependencies would not resolve.
   if [ "$package" = deb ]; then
     printf 'Refreshing package lists...\n' >&2
-    $privilege apt-get update || printf '%s\n' 'Could not refresh the package lists; installing anyway.' >&2
+    if ! refresh_apt_lists && { sleep 2; ! refresh_apt_lists; }; then
+      # One broken third-party source fails the refresh too, though the lists here may still be enough.
+      if ! apt_sim=$(LC_ALL=C apt-get install -s --allow-downgrades "$scratch/magnitude.deb" 2>&1); then
+        case "$apt_sim" in
+          *'dpkg --configure -a'*|*'dpkg was interrupted'*)
+            printf '%s\n' "$apt_sim" >&2
+            fail "dpkg was interrupted by an earlier operation. Run `${privilege:+$privilege }dpkg --configure -a`, then run this installer again."
+            ;;
+        esac
+        fail 'The package lists could not be refreshed, and the ones on this machine cannot provide what Magnitude depends on. Fix the apt errors above, then run this installer again.'
+      fi
+      printf '%s\n' 'Could not refresh every package list; installing with the ones available.' >&2
+    fi
   fi
-  # The scratch directory is private; apt reads the already verified package as its _apt account.
-  if [ "$package" = deb ]; then chmod 755 "$scratch"; chmod 644 "$scratch/magnitude.deb"; fi
   before=$(installed_version)
   # A server set up by an earlier release holds the installation lock the package checks, so it is
   # upgraded stopped. Its next start converts it to a background `magnitude serve`.
@@ -715,7 +730,16 @@ install_desktop_linux() {
     else
       $privilege dnf install -y "$scratch/magnitude.rpm"
     fi
-  else $privilege pacman -U --noconfirm "$scratch/magnitude.pacman"
+  else
+    # pacman has no lock timeout, and its lock is the existence of db.lck, so there is nothing to block on.
+    # A lock that outlasts the wait may be stale; pacman then refuses it and names the file to remove.
+    if db_path=$(pacman-conf DBPath 2>/dev/null) && [ -n "$db_path" ]; then
+      lock="${db_path%/}/db.lck"
+      waited=0
+      [ ! -e "$lock" ] || printf 'Waiting up to 5 minutes for another pacman transaction to release %s...\n' "$lock" >&2
+      while [ -e "$lock" ] && [ "$waited" -lt 300 ]; do sleep 1; waited=$((waited + 1)); done
+    fi
+    $privilege pacman -U --noconfirm "$scratch/magnitude.pacman"
   fi || fail 'The Magnitude package could not be installed; see the package manager output above.'
   restart=$stopped_server
   stopped_server=''

@@ -93,7 +93,7 @@ mod tests {
         let (_scope, ledger) = ledger(64 * RECORD);
         let committed = ledger.change(|keeping| ledger.claim_at(&keeping.claims(), None, crate::memory::ledger::CommittedKind::Load, 50 * RECORD)).expect("room");
         // The bank's slots are granules of the store's pool.
-        let _pool = ledger.pool_block(crate::memory::ledger::PoolClass::Records, NonZeroU64::new(RECORD).unwrap()).blocks;
+        let _pool = ledger.pool_block(crate::memory::ledger::PoolClass::PRIMARY_RECORDS, NonZeroU64::new(RECORD).unwrap()).blocks;
         let bank = ledger.cached(CacheKind::Bank, 10 * RECORD + RECORD / 2).expect("room");
         // Free: 3.5 records; the bank's cache: 10.5. Whole records: 14.
         let scratch = ledger.change(|keeping| PromptScratch::open(&ledger, &keeping.claims(), shape(16, 40)));

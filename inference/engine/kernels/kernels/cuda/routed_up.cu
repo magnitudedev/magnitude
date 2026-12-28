@@ -12,13 +12,18 @@
 template <int TPW, int KSPLIT>
 __launch_bounds__(routed::DECODE_THREADS, routed::decode_min_blocks_tpw<1, TPW, packets::W0>())
 __global__ void routed_up_choice(SEISMIC_KERNEL_PARAMS) {
+    seismic_dependency_wait();
     ROUTED_UP_CHOICE_BODY
+    seismic_dependents_launch();
 }
 #endif
 
 #ifdef SEISMIC_FORMING_ROUTED_UP_STAGE
 // Each normalized row as quantized operands, once for every expert.
 __global__ void routed_up_stage(SEISMIC_KERNEL_PARAMS) {
+    seismic_dependency_wait();
+    if (static_cast<projection::u64>(gridDim.x) <= static_cast<projection::u64>(SEISMIC_DEVICE_UNITS))
+        seismic_dependents_launch();
     ROUTED_UP_STAGE_BODY
 }
 #endif
@@ -27,7 +32,9 @@ __global__ void routed_up_stage(SEISMIC_KERNEL_PARAMS) {
 template <int GATHER_KSPLIT, int GATHER_TPW>
 __launch_bounds__(routed::DECODE_THREADS, routed::decode_min_blocks_tpw<1, GATHER_TPW, packets::W0>())
 __global__ void routed_up_gathered(SEISMIC_KERNEL_PARAMS) {
+    seismic_dependency_wait();
     ROUTED_UP_GATHERED_BODY(1)
+    seismic_dependents_launch();
 }
 #endif
 
@@ -35,7 +42,9 @@ __global__ void routed_up_gathered(SEISMIC_KERNEL_PARAMS) {
 template <int GATHER_KSPLIT, int GATHER_TPW>
 __launch_bounds__(routed::DECODE_THREADS, routed::decode_min_blocks_tpw<1, GATHER_TPW, packets::W0>())
 __global__ void routed_up_gathered8(SEISMIC_KERNEL_PARAMS) {
+    seismic_dependency_wait();
     ROUTED_UP_GATHERED_BODY(1)
+    seismic_dependents_launch();
 }
 #endif
 
@@ -43,6 +52,8 @@ __global__ void routed_up_gathered8(SEISMIC_KERNEL_PARAMS) {
 template <int GATHER_KSPLIT, int GATHER_TPW>
 __launch_bounds__(routed::DECODE_THREADS, routed::decode_min_blocks_tpw<routed::DECODE_BATCHES, GATHER_TPW, packets::W0>())
 __global__ void routed_up_gathered16(SEISMIC_KERNEL_PARAMS) {
+    seismic_dependency_wait();
     ROUTED_UP_GATHERED_BODY(routed::DECODE_BATCHES)
+    seismic_dependents_launch();
 }
 #endif

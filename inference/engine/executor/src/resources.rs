@@ -58,8 +58,8 @@ pub(crate) fn filled_import(
     charges: &seismic::Charges,
 ) -> Result<Tensor, crate::WeightImportError> {
     // SAFETY: filled here, before any entry binds it.
-    let mut upload =
-        unsafe { import_upload(weight, charges) }.map_err(crate::WeightImportError::Allocation)?;
+    let mut upload = unsafe { import_upload(weight, charges) }
+        .map_err(|error| crate::WeightImportError::of_allocation(seismic::Contract::Upload, error))?;
     crate::programs::native_import::fill_staged_source(stored, weight, &mut upload)
         .map_err(crate::WeightImportError::Submit)?;
     Ok(upload)
@@ -194,7 +194,7 @@ pub struct AllocatedResources {
     releases: crate::Releases,
     /// The idle slots on their way there, until a boundary finds them
     /// released ([`Self::released_slots`]).
-    releasing: Option<SlotsReleasing>,
+    releasing: std::cell::RefCell<Option<SlotsReleasing>>,
 }
 
 /// Idle graph slots handed to the release thread at `began`: how many,
@@ -296,9 +296,6 @@ impl AllocatedResources {
     pub fn vision_graph(&self) -> Option<&VisionGraphPool> {
         self.vision_graph.as_ref()
     }
-    pub(crate) fn vision_graph_mut(&mut self) -> Option<&mut VisionGraphPool> {
-        self.vision_graph.as_mut()
-    }
     pub fn state_graph(&self) -> &NativeGraphPool {
         &self.state_graph
     }
@@ -308,17 +305,17 @@ impl AllocatedResources {
     /// or head outputs. A target launch's is the readout pool it takes its
     /// slots from ([`Self::readout_pool`]). Encoded images hold slots of
     /// their own class ([`VisionGraphPool`]).
-    pub(crate) fn retained_outputs_mut(
-        &mut self,
+    pub(crate) fn retained_outputs(
+        &self,
         lane: crate::domain::ReservationLane,
         projected: usize,
-    ) -> Option<&mut NativeGraphPool> {
+    ) -> Option<&NativeGraphPool> {
         match lane {
             crate::domain::ReservationLane::Target => Some(match self.readout_pool(projected) {
-                ReadoutPool::Launch => &mut self.target_readout_graph,
-                ReadoutPool::Chunk => &mut self.target_readout_chunk_graph,
+                ReadoutPool::Launch => &self.target_readout_graph,
+                ReadoutPool::Chunk => &self.target_readout_chunk_graph,
             }),
-            crate::domain::ReservationLane::Head => self.head_graph.as_mut(),
+            crate::domain::ReservationLane::Head => self.head_graph.as_ref(),
             crate::domain::ReservationLane::Vision => None,
         }
     }
@@ -337,7 +334,7 @@ impl AllocatedResources {
     }
 
     /// Per-contract claim demand [`Self::grow_class`] of `slots` allocates.
-    pub(crate) fn class_demand(&mut self, slots: crate::StartupSlots) -> Result<crate::memory::ClaimDemand, &'static str> {
+    pub(crate) fn class_demand(&self, slots: crate::StartupSlots) -> Result<crate::memory::ClaimDemand, &'static str> {
         self.class_pools(slots).try_fold(crate::memory::ClaimDemand::default(), |demand, (pool, slots)| {
             demand
                 .checked_plus(pool.hold_demand(slots)?)
@@ -348,7 +345,7 @@ impl AllocatedResources {
     /// What the pools' slots of a class whose pools hold `slots` add to the
     /// device's graph budget beyond those allocated
     /// ([`NativeGraphPool::hold_graphs`]).
-    pub(crate) fn class_graphs(&mut self, slots: crate::StartupSlots) -> Result<seismic::GraphCensus, &'static str> {
+    pub(crate) fn class_graphs(&self, slots: crate::StartupSlots) -> Result<seismic::GraphCensus, &'static str> {
         self.class_pools(slots).try_fold(seismic::GraphCensus::default(), |census, (pool, slots)| {
             pool.hold_graphs(slots)
                 .and_then(|graphs| census.plus(graphs))
@@ -362,7 +359,7 @@ impl AllocatedResources {
     /// [`Self::class_demand`] across this call. On a failure what was
     /// allocated idles until released.
     pub(crate) fn grow_class(
-        &mut self,
+        &self,
         charges: &seismic::Charges,
         slots: crate::StartupSlots,
     ) -> Result<GrownClass, AllocationError> {
@@ -373,7 +370,7 @@ impl AllocatedResources {
     }
 
     /// Hold the class [`Self::grow_class`] allocated.
-    pub(crate) fn hold_class(&mut self, grown: GrownClass) {
+    pub(crate) fn hold_class(&self, grown: GrownClass) {
         for (pool, slots) in self.class_pools(grown.slots) {
             pool.hold(slots);
         }
@@ -382,7 +379,7 @@ impl AllocatedResources {
     /// Re-hold `slots` in place without allocating if every pool already holds
     /// at least `slots` allocated (e.g. reclaiming a warm `IdleClass` across a
     /// prefill/decode transition). Returns `false` if any pool needs growth.
-    pub(crate) fn rehold_class(&mut self, slots: crate::StartupSlots) -> bool {
+    pub(crate) fn rehold_class(&self, slots: crate::StartupSlots) -> bool {
         if !self.class_pools(slots).all(|(pool, slots)| pool.has_allocated(slots)) {
             return false;
         }
@@ -394,8 +391,8 @@ impl AllocatedResources {
 
     /// Hold the floor's class of one place again: the slots beyond it idle
     /// until released ([`Self::release_idle_slots`]).
-    pub(crate) fn release_class(&mut self) {
-        for pool in [Some(&mut self.target_graph), Some(&mut self.target_readout_chunk_graph), self.head_graph.as_mut()].into_iter().flatten() {
+    pub(crate) fn release_class(&self) {
+        for pool in [Some(&self.target_graph), Some(&self.target_readout_chunk_graph), self.head_graph.as_ref()].into_iter().flatten() {
             pool.hold_floor();
         }
     }
@@ -404,18 +401,18 @@ impl AllocatedResources {
     /// `slots`. The class's readout slots beyond the launch pool's floor run
     /// prompt chunks' readouts: they are the chunk pool's.
     fn class_pools(
-        &mut self,
+        &self,
         slots: crate::StartupSlots,
-    ) -> impl Iterator<Item = (&mut NativeGraphPool, crate::GraphSlots)> {
+    ) -> impl Iterator<Item = (&NativeGraphPool, crate::GraphSlots)> {
         let floor = self.target_readout_graph.floor();
         let chunks = crate::GraphSlots {
             activations: slots.readout.activations.saturating_sub(floor.activations),
             output: slots.readout.output.saturating_sub(floor.output),
         };
         [
-            (Some(&mut self.target_graph), slots.target),
-            (Some(&mut self.target_readout_chunk_graph), chunks),
-            (self.head_graph.as_mut(), slots.head),
+            (Some(&self.target_graph), slots.target),
+            (Some(&self.target_readout_chunk_graph), chunks),
+            (self.head_graph.as_ref(), slots.head),
         ]
         .into_iter()
         .filter_map(|(pool, slots)| pool.map(|pool| (pool, slots)))
@@ -430,26 +427,26 @@ impl AllocatedResources {
     /// None begins while one runs ([`Self::releasing_slots`]); with no slot
     /// idle, `cache` is let go as a change of its own.
     pub(crate) fn release_idle_slots(
-        &mut self,
+        &self,
         cache: Vec<crate::memory::ledger::Cached>,
         retired: Option<Box<dyn FnOnce() + Send>>,
         wake: crate::CompletionWake,
     ) -> bool {
-        assert!(self.releasing.is_none(), "a graph slot release begins only once the one before it finished");
+        assert!(self.releasing.borrow().is_none(), "a graph slot release begins only once the one before it finished");
         let mut idle = IdleSlots::default();
         for pool in [
-            Some(&mut self.target_graph),
-            Some(&mut self.target_readout_graph),
-            Some(&mut self.target_readout_chunk_graph),
-            self.head_graph.as_mut(),
-            Some(&mut self.state_graph),
+            Some(&self.target_graph),
+            Some(&self.target_readout_graph),
+            Some(&self.target_readout_chunk_graph),
+            self.head_graph.as_ref(),
+            Some(&self.state_graph),
         ]
         .into_iter()
         .flatten()
         {
             pool.release_idle(&mut idle);
         }
-        if let Some(vision) = self.vision_graph.as_mut() {
+        if let Some(vision) = self.vision_graph.as_ref() {
             vision.release_idle(&mut idle);
         }
         let slots = idle.len();
@@ -493,21 +490,22 @@ impl AllocatedResources {
                 released
             })
         });
-        self.releasing = Some(SlotsReleasing { slots, began, done });
+        *self.releasing.borrow_mut() = Some(SlotsReleasing { slots, began, done });
 
         true
     }
 
     /// Whether idle slots are being released ([`Self::release_idle_slots`]).
     pub(crate) fn releasing_slots(&self) -> bool {
-        self.releasing.is_some()
+        self.releasing.borrow().is_some()
     }
 
     /// The idle slots' release, once the release thread has ended it; none
     /// while it runs or where none was begun.
-    pub(crate) fn released_slots(&mut self) -> Option<SlotsReleased> {
-        let (bytes, released) = self.releasing.as_ref()?.done.lock().expect("graph slot release outcome").take()?;
-        let SlotsReleasing { slots, began, .. } = self.releasing.take().expect("a release in hand");
+    pub(crate) fn released_slots(&self) -> Option<SlotsReleased> {
+        let mut releasing = self.releasing.borrow_mut();
+        let (bytes, released) = releasing.as_ref()?.done.lock().expect("graph slot release outcome").take()?;
+        let SlotsReleasing { slots, began, .. } = releasing.take().expect("a release in hand");
         Some(SlotsReleased { slots, bytes, began, released })
     }
 
@@ -528,7 +526,7 @@ impl AllocatedResources {
             .ledgers
             .device()
             .estimate()
-            .free()
+            .bank_free()
             .saturating_sub(reserved_device_bytes);
         let mut upload_free = self.ledgers.host().estimate().free();
         for pool in [
@@ -571,14 +569,13 @@ impl AllocatedResources {
     /// Synchronously drain any in-flight async slot release and immediately
     /// free every pool's idle slots and `retired` group buffers on the owner's
     /// thread so their device VRAM is physically available before the next
-    /// allocation (e.g. restoring a parked drafter at the prefill→decode
-    /// handoff). Must be called outside any active `Changes::change`.
+    /// allocation. Joins any active `Changes::change` on the owner thread.
     pub(crate) fn release_idle_slots_now(
-        &mut self,
+        &self,
         cache: Vec<crate::memory::ledger::Cached>,
         retired: Option<Box<dyn FnOnce() + Send>>,
     ) {
-        while self.releasing.is_some() {
+        while self.releasing_slots() {
             if self.released_slots().is_some() {
                 break;
             }
@@ -586,18 +583,18 @@ impl AllocatedResources {
         }
         let mut idle = IdleSlots::default();
         for pool in [
-            Some(&mut self.target_graph),
-            Some(&mut self.target_readout_graph),
-            Some(&mut self.target_readout_chunk_graph),
-            self.head_graph.as_mut(),
-            Some(&mut self.state_graph),
+            Some(&self.target_graph),
+            Some(&self.target_readout_graph),
+            Some(&self.target_readout_chunk_graph),
+            self.head_graph.as_ref(),
+            Some(&self.state_graph),
         ]
         .into_iter()
         .flatten()
         {
             pool.release_idle(&mut idle);
         }
-        if let Some(vision) = self.vision_graph.as_mut() {
+        if let Some(vision) = self.vision_graph.as_ref() {
             vision.release_idle(&mut idle);
         }
         if idle.len() == 0 && retired.is_none() && cache.is_empty() {
@@ -609,6 +606,59 @@ impl AllocatedResources {
             }
             let _ = idle.release();
             drop(cache);
+        });
+    }
+
+    /// Synchronously free all idle (unlent) activation and output slots in
+    /// `VisionGraphPool`, releasing their device/upload storage and ledger
+    /// claims immediately. Joins any active `Changes::change` on the owner
+    /// thread.
+    pub(crate) fn release_idle_vision_slots_now(&self) {
+        let Some(vision) = self.vision_graph.as_ref() else {
+            return;
+        };
+        let mut idle = IdleSlots::default();
+        vision.release_idle(&mut idle);
+        if idle.len() == 0 {
+            return;
+        }
+        self.ledgers.changes().clone().change(|_| {
+            let _ = idle.release();
+        });
+    }
+
+    /// Synchronously free idle (unlent) activation and output slots in
+    /// `VisionGraphPool` for every patch class *other* than `keep_patch_rows`
+    /// so sequential encodes of different image sizes never accumulate idle
+    /// workspaces across classes.
+    pub(crate) fn release_idle_vision_slots_except(&self, keep_patch_rows: u64) {
+        let Some(vision) = self.vision_graph.as_ref() else {
+            return;
+        };
+        let mut idle = IdleSlots::default();
+        vision.release_idle_except(keep_patch_rows, &mut idle);
+        if idle.len() == 0 {
+            return;
+        }
+        self.ledgers.changes().clone().change(|_| {
+            let _ = idle.release();
+        });
+    }
+
+    /// Re-commit any cached idle slots for `patch_rows` in a change's keep
+    /// phase before `provision_vision` checks availability and `reserve`
+    /// acquires them, immediately releasing any slot whose cached claim was
+    /// logically taken by an earlier in-flight relief pass.
+    pub(crate) fn keep_vision_class_slots(&self, patch_rows: u64) {
+        let Some(vision) = self.vision_graph.as_ref() else {
+            return;
+        };
+        let mut taken = IdleSlots::default();
+        self.ledgers.changes().clone().change(|keeping| {
+            vision.keep_class_slots(patch_rows, &keeping, &mut taken);
+            if taken.len() > 0 {
+                let _ = taken.release();
+            }
         });
     }
 
@@ -793,7 +843,7 @@ impl ResourceAllocator {
             state_graph,
             ledgers: ledgers.clone(),
             releases: crate::Releases::start().map_err(AllocationError::Thread)?,
-            releasing: None,
+            releasing: std::cell::RefCell::new(None),
         };
         Ok(allocated)
     }

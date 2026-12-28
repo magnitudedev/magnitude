@@ -28,7 +28,7 @@ pub use schema::{
     LocalModelFile, LocalModelHash, LocalModelLabel, LocalModelOrigin, LocalModelPart,
     LocalModelRemoval, LocalModelState, LocalModelsConfiguration, LocalModelsResponse,
     MeasurementPhase, MeasurementProgress, MeasurementState, MemoryAssessment, MemoryBreakdown,
-    MemoryShortage, ModelAssessment, ModelAssessmentDomainSnapshot, ModelAssessmentEntry,
+    MemoryShortage, MemoryShortageDomain, ModelAssessment, ModelAssessmentDomainSnapshot, ModelAssessmentEntry,
     ModelAssessmentEntryState, ModelAssessmentId, ModelAssessmentProfile, ModelAssessmentSubject,
     ModelAssessmentsSnapshot, ModelBundleInput, ModelCandidate, ModelCapabilities, ModelDeveloper,
     ModelDownload, ModelDownloadId, ModelDownloadState, ModelDownloadsResponse, ModelFailure,
@@ -43,7 +43,8 @@ pub use schema::{
     ModelReleaseReason, ModelResidency, ModelRoot, ModelRootKind, ModelServingConfiguration,
     ModelStoppingAllocation, ModelStreamingStatus, PackageValidation, PerformanceEvidence,
     ProjectorVerdict, PromptGroupPlaces, ReadyModel, ResolvedModelInstallation,
-    ServableModelBundle, ServingProfile, SpeculativeDraftSource, SpeculativeDraftSourceInput,
+    SamplingAttachment, SamplingParameters, ServableModelBundle, ServingProfile,
+    SpeculativeDraftSource, SpeculativeDraftSourceInput,
     SpeculativeMethod, StartModelDownloadRequest, StartModelDownloadResponse, StreamedBank,
     StreamingHostStatus, StreamingResize, StreamingTableStatus, StreamingTierStatus,
     TightFitContext,
@@ -299,6 +300,19 @@ mod schema {
         },
     }
 
+    /// Which memory domain could not admit a model load.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum MemoryShortageDomain {
+        /// Dedicated GPU memory (VRAM).
+        GpuMemory,
+        /// Host system RAM (or unified memory).
+        SystemMemory,
+        /// Local storage volume.
+        Storage,
+    }
+
     /// Why a model that fits the machine could not be given its memory.
     #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -311,6 +325,9 @@ mod schema {
         Blocked {
             required_bytes: u64,
             available_bytes: u64,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[cfg_attr(feature = "openapi", schema(nullable = false))]
+            domain: Option<MemoryShortageDomain>,
         },
     }
 
@@ -1081,14 +1098,10 @@ mod schema {
         /// The model does not fit this computer with its automatic drafter (or does not fit
         /// plain).
         DoesNotFit,
-        /// Measured decode-speed estimates show the drafter does not improve decode speed enough
-        /// on this machine to justify its memory, download, or context-tier cost.
-        NotFasterOnThisMachine,
     }
 
     /// One drafter a model may use. `automatic` says whether automatic choice may take it: the engine
-    /// binds it, the user didn't enter it, with it the model still fits when it fits without one, and
-    /// when measured decode speeds are available it meaningfully speeds up decoding on this machine.
+    /// binds it, the user didn't enter it, and with it the model still fits when it fits without one.
     /// `withheld_reason` names why an eligible bound candidate was not marked `automatic`.
     /// The first automatic candidate, in order, is the preselected drafter.
     #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -1181,6 +1194,91 @@ mod schema {
     pub struct ContextAttachment {
         pub model_id: ModelId,
         pub context: ContextChoice,
+    }
+
+    /// Per-model default sampling parameters applied by local inference APIs when a request omits them.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct SamplingParameters {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub temperature: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub top_p: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub top_k: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub min_p: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub repetition_penalty: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub presence_penalty: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub frequency_penalty: Option<f32>,
+    }
+
+    impl SamplingParameters {
+        /// Validate every present field against the engine's sampling bounds.
+        pub fn validate(&self) -> Result<(), &'static str> {
+            let finite_in = |value: f32, range: std::ops::RangeInclusive<f32>| {
+                value.is_finite() && range.contains(&value)
+            };
+            if let Some(temperature) = self.temperature
+                && !finite_in(temperature, 0.0..=2.0)
+            {
+                return Err("temperature must be finite and between 0 and 2");
+            }
+            if let Some(top_p) = self.top_p
+                && (!finite_in(top_p, 0.0..=1.0) || top_p == 0.0)
+            {
+                return Err("top_p must be finite, greater than 0 and at most 1");
+            }
+            if let Some(top_k) = self.top_k
+                && top_k > 1 << 24
+            {
+                return Err("top_k exceeds the supported range");
+            }
+            if let Some(min_p) = self.min_p
+                && !finite_in(min_p, 0.0..=1.0)
+            {
+                return Err("min_p must be finite and between 0 and 1");
+            }
+            if let Some(repetition_penalty) = self.repetition_penalty
+                && (!repetition_penalty.is_finite() || repetition_penalty <= 0.0)
+            {
+                return Err("repetition_penalty must be finite and positive");
+            }
+            if let Some(presence_penalty) = self.presence_penalty
+                && !finite_in(presence_penalty, -2.0..=2.0)
+            {
+                return Err(
+                    "presence_penalty and frequency_penalty must be finite and between -2 and 2",
+                );
+            }
+            if let Some(frequency_penalty) = self.frequency_penalty
+                && !finite_in(frequency_penalty, -2.0..=2.0)
+            {
+                return Err(
+                    "presence_penalty and frequency_penalty must be finite and between -2 and 2",
+                );
+            }
+            Ok(())
+        }
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct SamplingAttachment {
+        pub model_id: ModelId,
+        pub sampling: SamplingParameters,
     }
 
     /// A model on this computer (added via Magnitude or found in an external location).
@@ -1328,7 +1426,7 @@ mod schema {
     /// The whole local-models configuration ACN owns and hands to ICN, at spawn and after every
     /// change. Applying it is idempotent.
     #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-    #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+    #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
     pub struct LocalModelsConfiguration {
         pub roots: Vec<ModelRoot>,
@@ -1337,6 +1435,8 @@ mod schema {
         pub drafters: Vec<DrafterAttachment>,
         #[serde(default)]
         pub contexts: Vec<ContextAttachment>,
+        #[serde(default)]
+        pub sampling: Vec<SamplingAttachment>,
     }
 
     /// Files not yet added: a Hugging Face repository at a commit, or a local directory.
@@ -3525,6 +3625,12 @@ mod custom_model_wire_tests {
                         }
                     }
                 }
+            ],
+            "sampling": [
+                {
+                    "modelId": "hf:owner/repo/model-Q4_K_M.gguf",
+                    "sampling": { "temperature": 0.7, "repetitionPenalty": 1.15 }
+                }
             ]
         }))
         .expect("deserialize configuration");
@@ -3533,6 +3639,13 @@ mod custom_model_wire_tests {
             configuration.added[0].model_id().as_str(),
             "hf:owner/repo/model-Q4_K_M.gguf"
         );
+        assert_eq!(configuration.sampling.len(), 1);
+        assert_eq!(configuration.sampling[0].sampling.temperature, Some(0.7));
+        assert_eq!(
+            configuration.sampling[0].sampling.repetition_penalty,
+            Some(1.15)
+        );
+        assert!(configuration.sampling[0].sampling.validate().is_ok());
         let encoded = serde_json::to_value(&configuration).expect("serialize");
         assert_eq!(
             serde_json::from_value::<LocalModelsConfiguration>(encoded).expect("round trip"),
@@ -3601,10 +3714,6 @@ mod custom_model_wire_tests {
             serde_json::to_value(DrafterWithheldReason::DoesNotFit).expect("serialize"),
             json!("DoesNotFit")
         );
-        assert_eq!(
-            serde_json::to_value(DrafterWithheldReason::NotFasterOnThisMachine).expect("serialize"),
-            json!("NotFasterOnThisMachine")
-        );
         let candidate = DrafterCandidate {
             category: DrafterCategory::CuratedDrafter,
             reference: DrafterReference::Embedded,
@@ -3617,12 +3726,12 @@ mod custom_model_wire_tests {
                 memory_bytes: 790_000_000,
             },
             automatic: false,
-            withheld_reason: Some(DrafterWithheldReason::NotFasterOnThisMachine),
+            withheld_reason: Some(DrafterWithheldReason::DoesNotFit),
             on_this_computer: false,
             method: Some(SpeculativeMethod::DFlash2),
         };
         let encoded = serde_json::to_value(&candidate).expect("serialize candidate");
-        assert_eq!(encoded["withheldReason"], "NotFasterOnThisMachine");
+        assert_eq!(encoded["withheldReason"], "DoesNotFit");
         assert_eq!(
             serde_json::from_value::<DrafterCandidate>(encoded).expect("round trip"),
             candidate

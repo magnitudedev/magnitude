@@ -15,7 +15,7 @@
 
 use magnitude_family_contracts::{ProgressiveCodeDepth, ProgressivePlane};
 use magnitude_kernels::constants::{PROGRESSIVE_GROUP, PROGRESSIVE_LANES};
-use seismic::{DType, Element, IntegerCodes, ScaledCodeRows};
+use seismic::{DType, Element, IntegerCodes, ScaledCodeRows, memory::TransientBuffer};
 use std::num::NonZeroU32;
 
 /// Values per group: the planes' bit order's (`readout.seismic`), which the
@@ -121,12 +121,64 @@ pub(crate) fn element(plane: ProgressivePlane) -> Element {
     Element::dense(dtype(plane))
 }
 
+enum PlaneTarget<'a> {
+    Allocate(&'a mut Option<TransientBuffer>),
+    Slice(&'a mut [u8]),
+}
+
+impl<'a> PlaneTarget<'a> {
+    fn into_slice(self, expected: usize) -> Result<&'a mut [u8], String> {
+        match self {
+            Self::Allocate(slot) => {
+                let buf = TransientBuffer::zeroed(expected).map_err(|error| {
+                    format!("progressive plane buffer of {expected} bytes: {error}")
+                })?;
+                Ok(slot.insert(buf).as_mut_slice())
+            }
+            Self::Slice(dst) => {
+                if dst.len() != expected {
+                    return Err(format!(
+                        "progressive plane output byte length {} differs from expected {expected}",
+                        dst.len()
+                    ));
+                }
+                Ok(dst)
+            }
+        }
+    }
+}
+
 /// The bytes of `plane` of the matrix `bytes` placed as `placement`, in the
 /// plane's dense element (`ProgressivePlane`). The registry's conversion of
 /// the matrix's source places each plane's bits of the codes and scales of
 /// its resident form; the radii are computed from codes and scales so
 /// placed.
-pub(crate) fn plane(plane: ProgressivePlane, placement: &Placement, bytes: &[u8]) -> Vec<u8> {
+pub(crate) fn plane(
+    plane: ProgressivePlane,
+    placement: &Placement,
+    bytes: &[u8],
+) -> Result<TransientBuffer, String> {
+    let mut allocated = None;
+    place_plane(plane, placement, bytes, PlaneTarget::Allocate(&mut allocated))?;
+    Ok(allocated.expect("place_plane always initializes the output buffer"))
+}
+
+/// As [`plane`], writing directly into caller-owned `out`.
+pub(crate) fn plane_into(
+    plane: ProgressivePlane,
+    placement: &Placement,
+    bytes: &[u8],
+    out: &mut [u8],
+) -> Result<(), String> {
+    place_plane(plane, placement, bytes, PlaneTarget::Slice(out))
+}
+
+fn place_plane(
+    plane: ProgressivePlane,
+    placement: &Placement,
+    bytes: &[u8],
+    target: PlaneTarget<'_>,
+) -> Result<(), String> {
     let Placement { depth, rows } = placement;
     let (depth, columns) = (*depth, rows.columns().get());
     let bits = u32::from(depth.bits());
@@ -144,8 +196,14 @@ pub(crate) fn plane(plane: ProgressivePlane, placement: &Placement, bytes: &[u8]
     let scale_bits = 8 * dtype(ProgressivePlane::Scales).bytes();
     let place = |row_bytes,
                  code: &dyn Fn(u32, u32) -> Option<u32>,
-                 scale: &dyn Fn(u32, u32) -> Option<u32>| {
-        rows.placement(row_bytes, code, scale).execute(bytes)
+                 scale: &dyn Fn(u32, u32) -> Option<u32>,
+                 target: PlaneTarget<'_>|
+     -> Result<(), String> {
+        let compiled = rows.placement(row_bytes, code, scale);
+        let expected = compiled.output_len(bytes.len(), None);
+        let out = target.into_slice(expected)?;
+        compiled.execute_into(bytes, out);
+        Ok(())
     };
     let none = |_, _| None;
     match plane {
@@ -160,6 +218,7 @@ pub(crate) fn plane(plane: ProgressivePlane, placement: &Placement, bytes: &[u8]
                     })
                 },
                 &none,
+                target,
             )
         }
         ProgressivePlane::Next => place(
@@ -171,6 +230,7 @@ pub(crate) fn plane(plane: ProgressivePlane, placement: &Placement, bytes: &[u8]
                 })
             },
             &none,
+            target,
         ),
         ProgressivePlane::Rest => place(
             placed_bytes(plane),
@@ -182,25 +242,33 @@ pub(crate) fn plane(plane: ProgressivePlane, placement: &Placement, bytes: &[u8]
                 })
             },
             &none,
+            target,
         ),
-        ProgressivePlane::Scales => place(placed_bytes(plane), &none, &|group, bit| {
-            Some(scale_bits * group + bit)
-        }),
+        ProgressivePlane::Scales => place(
+            placed_bytes(plane),
+            &none,
+            &|group, bit| Some(scale_bits * group + bit),
+            target,
+        ),
         ProgressivePlane::Radius => {
             // A byte per code, then the scales, each row reduced to its
             // radii as it is placed.
             let views = Views::of(depth);
-            rows.placement(
+            let per_row = row_bytes(plane) as usize;
+            let compiled = rows.placement(
                 placed_bytes(plane),
                 |column, bit| Some(8 * column + bit),
                 |group, bit| Some(8 * columns + scale_bits * group + bit),
-            )
-            .execute_mapped(bytes, row_bytes(plane) as usize, |row, radius| {
+            );
+            let expected = compiled.output_len(bytes.len(), Some(per_row));
+            let out = target.into_slice(expected)?;
+            compiled.execute_mapped_into(bytes, per_row, out, |row, radius| {
                 let (codes, scales) = row.split_at(columns as usize);
                 let (radius4, radius5) = views.radii(codes, scales);
                 radius[..4].copy_from_slice(&radius4.to_le_bytes());
                 radius[4..].copy_from_slice(&radius5.to_le_bytes());
-            })
+            });
+            Ok(())
         }
     }
 }
@@ -323,6 +391,8 @@ mod tests {
         let source = crate::source_element(encoding, columns as u64).unwrap();
         let columns = NonZeroU32::new(u32::try_from(columns).unwrap()).unwrap();
         plane(part, &Placement::of(depth, source, columns).unwrap(), bytes)
+            .unwrap()
+            .into_vec()
     }
 
     /// A matrix is admitted only where every plane's placed rows keep their

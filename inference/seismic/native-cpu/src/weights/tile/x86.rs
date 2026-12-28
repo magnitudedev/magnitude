@@ -516,22 +516,22 @@ unsafe fn unit<L: Lanes, P: Multiply<L>, V: Vectors, S: Source, const W: usize, 
 /// # Safety
 /// The tier has AVX2; the packets lie in the source's block.
 #[inline(always)]
-pub(super) unsafe fn units<C: Codes, K: Coefficients, V: Vectors, S: Source, const W: usize, const R: usize>(
+pub(super) unsafe fn units<C: Codes, K: Coefficients, V: Vectors, S: Source, U: Integers<W>, const W: usize, const R: usize>(
     source: S,
     side: &Side,
     x: &Q8Tile<R>,
     packets: usize,
-) -> Sums<W> {
+) -> U {
     // One instance's arm alone is instantiated: each condition is a
     // constant of the instance, so the other arms are never compiled.
     let (together, least) = const { unit_form::<C, K, V>().chunking() };
     unsafe {
         if const { matches!(unit_form::<C, K, V>(), Steps::Sign) } {
-            unit_sums::<Sign, K, V, S, W, R>(source, side, x, packets, together, least)
+            unit_sums::<Sign, K, V, S, U, W, R>(source, side, x, packets, together, least)
         } else if const { unit_form::<C, K, V>().shifted_by(Products::Bytes16) } {
-            unit_sums::<Bytes16, K, V, S, W, R>(source, side, x, packets, together, least)
+            unit_sums::<Bytes16, K, V, S, U, W, R>(source, side, x, packets, together, least)
         } else if const { unit_form::<C, K, V>().shifted_by(Products::Dots32) } {
-            unit_sums::<Dots32, K, V, S, W, R>(source, side, x, packets, together, least)
+            unit_sums::<Dots32, K, V, S, U, W, R>(source, side, x, packets, together, least)
         } else {
             unreachable!("every instance form is one of the arms")
         }
@@ -539,15 +539,15 @@ pub(super) unsafe fn units<C: Codes, K: Coefficients, V: Vectors, S: Source, con
 }
 
 #[inline(always)]
-unsafe fn unit_sums<P: Multiply<Step>, K: Coefficients, V: Vectors, S: Source, const W: usize, const R: usize>(
+unsafe fn unit_sums<P: Multiply<Step>, K: Coefficients, V: Vectors, S: Source, U: Integers<W>, const W: usize, const R: usize>(
     source: S,
     side: &Side,
     x: &Q8Tile<R>,
     packets: usize,
     together: usize,
     least: i32,
-) -> Sums<W> {
-    let mut sums = Sums::ZERO;
+) -> U {
+    let mut sums = U::ZERO;
     unsafe {
         // 16-bit chunks widen by one; VNNI's 32-bit sums add as they are.
         let ones = if P::DOTS32 { None } else { Some(Step::codes(&[1; 8], false)) };

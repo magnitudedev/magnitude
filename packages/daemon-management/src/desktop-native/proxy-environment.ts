@@ -16,7 +16,27 @@ export const PROXY_ENV_KEYS = [
 
 export const LOOPBACK_NO_PROXY_ENTRIES = ["127.0.0.1", "localhost", "::1"] as const
 
-export type ProxyResolutionSource = "none" | "environment" | "macos-system"
+export type ProxyResolutionSource = "none" | "environment" | "macos-system" | "windows-system"
+
+export interface WindowsSystemProxySnapshot {
+  readonly kind: "static" | "pac" | "winhttp-default"
+  readonly proxy?: string
+  readonly httpProxy?: string
+  readonly httpsProxy?: string
+  readonly proxyBypass?: string
+}
+
+export interface WindowsSystemProxyConfig {
+  readonly http?: string
+  readonly https?: string
+  readonly all?: string
+  readonly exceptions: readonly string[]
+}
+
+export type WindowsSystemProxyResolver = (
+  probeHttpUrl: string,
+  probeHttpsUrl: string,
+) => Effect.Effect<WindowsSystemProxySnapshot | undefined>
 
 export interface ProxyEnvironmentResolution {
   readonly environment: ProcessEnvironment
@@ -72,7 +92,7 @@ const hasOwnKey = (env: ProcessEnvironment, key: string): boolean =>
  * Inspects own enumerable entries rather than property lookups so Windows' case-insensitive
  * `process.env` Proxy never aliases uppercase keys onto lowercase lookups.
  */
-const envValuesCaseInsensitive = (env: ProcessEnvironment, upperKey: string): readonly string[] => {
+export const envValuesCaseInsensitive = (env: ProcessEnvironment, upperKey: string): readonly string[] => {
   const values: string[] = []
   for (const [key, value] of Object.entries(env)) {
     if (key.toUpperCase() === upperKey && value !== undefined) values.push(value)
@@ -80,7 +100,7 @@ const envValuesCaseInsensitive = (env: ProcessEnvironment, upperKey: string): re
   return values
 }
 
-const firstNonEmptyCaseInsensitive = (env: ProcessEnvironment, upperKey: string): string | undefined => {
+export const firstNonEmptyCaseInsensitive = (env: ProcessEnvironment, upperKey: string): string | undefined => {
   let lower: string | undefined
   let fallback: string | undefined
   for (const [key, value] of Object.entries(env)) {
@@ -123,6 +143,16 @@ export const normalizeNoProxyEntry = (raw: string): string | undefined => {
     const octets = shortCidr[1]!.split(".")
     const prefix = Number(shortCidr[2])
     if (octets.every(octet => Number(octet) >= 0 && Number(octet) <= 255) && prefix >= 0 && prefix <= 32) {
+      while (octets.length < 4) octets.push("0")
+      return `${octets.join(".")}/${prefix}`
+    }
+  }
+  // Windows `ProxyOverride` uses IPv4 trailing wildcards such as `10.*` or `192.168.*`.
+  const wildcardIpv4 = /^(\d{1,3}(?:\.\d{1,3}){0,2})(?:\.\*)+$/.exec(trimmed)
+  if (wildcardIpv4) {
+    const octets = wildcardIpv4[1]!.split(".")
+    if (octets.every(octet => Number(octet) >= 0 && Number(octet) <= 255)) {
+      const prefix = octets.length * 8
       while (octets.length < 4) octets.push("0")
       return `${octets.join(".")}/${prefix}`
     }
@@ -278,27 +308,29 @@ export const redactProxyUrl = (raw: string): string => {
 export const extractProxyCredentials = (env: ProcessEnvironment): readonly ProxyCredentialEntry[] => {
   const seen = new Set<string>()
   const entries: ProxyCredentialEntry[] = []
-  const keys = ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"] as const
-  for (const key of keys) {
-    const raw = nonEmpty(env[key])
-    if (!raw) continue
-    try {
-      const parsed = new URL(raw.includes("://") ? raw : `http://${raw}`)
-      if (!parsed.username && !parsed.password) continue
-      const port = parsed.port ? Number(parsed.port) : parsed.protocol === "https:" ? 443 : 80
-      if (!Number.isInteger(port) || port <= 0 || port > 65535) continue
-      const host = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase()
-      const id = `${host}:${port}`
-      if (seen.has(id)) continue
-      seen.add(id)
-      entries.push({
-        host,
-        port,
-        username: decodeURIComponent(parsed.username),
-        password: decodeURIComponent(parsed.password),
-      })
-    } catch {
-      // Ignore malformed URLs; downstream clients will handle or report them.
+  const upperKeys = ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY"] as const
+  for (const upperKey of upperKeys) {
+    for (const candidate of envValuesCaseInsensitive(env, upperKey)) {
+      const raw = nonEmpty(candidate)
+      if (!raw) continue
+      try {
+        const parsed = new URL(raw.includes("://") ? raw : `http://${raw}`)
+        if (!parsed.username && !parsed.password) continue
+        const port = parsed.port ? Number(parsed.port) : parsed.protocol === "https:" ? 443 : 80
+        if (!Number.isInteger(port) || port <= 0 || port > 65535) continue
+        const host = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase()
+        const id = `${host}:${port}`
+        if (seen.has(id)) continue
+        seen.add(id)
+        entries.push({
+          host,
+          port,
+          username: decodeURIComponent(parsed.username),
+          password: decodeURIComponent(parsed.password),
+        })
+      } catch {
+        // Ignore malformed URLs; downstream clients will handle or report them.
+      }
     }
   }
   return entries
@@ -528,13 +560,146 @@ const lookupMacKeychainProxyPassword = (
   return { username, password: parsed.password } as const
 })
 
+const normalizeWindowsProxyEndpoint = (
+  raw: string | undefined,
+  defaultScheme: "http" | "https" | "socks5" | "socks4" = "http",
+): string | undefined => {
+  const trimmed = nonEmpty(raw)
+  if (!trimmed || /\s/.test(trimmed)) return undefined
+  try {
+    const parsed = new URL(trimmed.includes("://") ? trimmed : `${defaultScheme}://${trimmed}`)
+    if (!parsed.hostname) return undefined
+    const protocol = parsed.protocol.toLowerCase()
+    if (
+      protocol !== "http:" &&
+      protocol !== "https:" &&
+      protocol !== "socks5:" &&
+      protocol !== "socks5h:" &&
+      protocol !== "socks4:" &&
+      protocol !== "socks4a:"
+    ) {
+      return undefined
+    }
+    const auth = parsed.username || parsed.password
+      ? `${parsed.username}${parsed.password ? `:${parsed.password}` : ""}@`
+      : ""
+    const port = parsed.port ? `:${parsed.port}` : ""
+    return `${protocol}//${auth}${parsed.hostname}${port}`
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Parses a Windows `ProxyServer` / WinHTTP default proxy string:
+ * - Single proxy (`proxy.corp:8080`, `http://proxy.corp:8080`, `[::1]:8080`) applies to both HTTP and HTTPS.
+ * - Per-scheme (`http=h1:8080;https=h2:8443;socks=h3:1080`) maps each scheme separately.
+ */
+export const parseWindowsProxyServer = (
+  raw: string,
+): Pick<WindowsSystemProxyConfig, "http" | "https" | "all"> => {
+  const trimmed = nonEmpty(raw)
+  if (!trimmed) return {}
+  if (trimmed.includes("=")) {
+    let http: string | undefined
+    let https: string | undefined
+    let socks: string | undefined
+    for (const part of trimmed.split(/[;\s]+/)) {
+      const entry = part.trim()
+      const eq = entry.indexOf("=")
+      if (eq <= 0) continue
+      const scheme = entry.slice(0, eq).trim().toLowerCase()
+      const target = entry.slice(eq + 1).trim()
+      if (scheme === "http" && !http) {
+        http = normalizeWindowsProxyEndpoint(target, "http")
+      } else if (scheme === "https" && !https) {
+        https = normalizeWindowsProxyEndpoint(target, "http")
+      } else if ((scheme === "socks" || scheme === "socks5" || scheme === "socks4") && !socks) {
+        socks = normalizeWindowsProxyEndpoint(target, scheme === "socks4" ? "socks4" : "socks5")
+      }
+    }
+    return {
+      ...(http ? { http } : {}),
+      ...(https ? { https } : {}),
+      ...(!http && !https && socks ? { all: socks } : {}),
+    }
+  }
+  for (const part of trimmed.split(/[;\s]+/)) {
+    const endpoint = normalizeWindowsProxyEndpoint(part, "http")
+    if (endpoint) return { http: endpoint, https: endpoint }
+  }
+  return {}
+}
+
+/**
+ * Parses a WinHTTP PAC / `WinHttpGetProxyForUrl` proxy list (`PROXY h1:p1; DIRECT`,
+ * `HTTPS h:p`, `SOCKS h:p`, `DIRECT`, or bare `h1:p1;h2:p2`). Returns the first valid proxy,
+ * or `undefined` when `DIRECT` takes precedence or no valid entry exists.
+ */
+export const parseWinHttpPacProxyList = (raw: string): string | undefined => {
+  for (const part of raw.split(";")) {
+    const entry = part.trim()
+    if (!entry) continue
+    if (/^DIRECT$/i.test(entry)) return undefined
+    const pacDirective = /^(PROXY|HTTP|HTTPS|SOCKS5|SOCKS4|SOCKS)\s+(.+)$/i.exec(entry)
+    if (pacDirective) {
+      const directive = pacDirective[1]!.toUpperCase()
+      const defaultScheme = directive === "HTTPS"
+        ? "https"
+        : directive === "SOCKS4"
+          ? "socks4"
+          : directive === "SOCKS" || directive === "SOCKS5"
+            ? "socks5"
+            : "http"
+      const endpoint = normalizeWindowsProxyEndpoint(pacDirective[2]!, defaultScheme)
+      if (endpoint) return endpoint
+      continue
+    }
+    const strippedScheme = /^https?=(.+)$/i.exec(entry)
+    const endpoint = normalizeWindowsProxyEndpoint(strippedScheme ? strippedScheme[1]! : entry, "http")
+    if (endpoint) return endpoint
+  }
+  return undefined
+}
+
+/** Splits a Windows semicolon/comma-separated `ProxyOverride` bypass list into raw exception entries. */
+export const parseWindowsProxyBypass = (raw: string | undefined): readonly string[] => {
+  const trimmed = nonEmpty(raw)
+  if (!trimmed) return []
+  return trimmed
+    .split(/[;,]+/)
+    .map(entry => entry.trim())
+    .filter(entry => entry.length > 0)
+}
+
+/** Converts a raw native WinHTTP snapshot into normalized Windows proxy endpoints and bypass rules. */
+export const parseWindowsSystemProxy = (snapshot: WindowsSystemProxySnapshot): WindowsSystemProxyConfig => {
+  const exceptions = parseWindowsProxyBypass(snapshot.proxyBypass)
+  if (snapshot.kind === "pac") {
+    const http = snapshot.httpProxy ? parseWinHttpPacProxyList(snapshot.httpProxy) : undefined
+    const https = snapshot.httpsProxy ? parseWinHttpPacProxyList(snapshot.httpsProxy) : undefined
+    return {
+      ...(http ? { http } : {}),
+      ...(https ? { https } : {}),
+      exceptions,
+    }
+  }
+  const parsed = snapshot.proxy ? parseWindowsProxyServer(snapshot.proxy) : {}
+  return {
+    ...parsed,
+    exceptions,
+  }
+}
+
 /**
  * Single owner of outbound proxy environment resolution for Magnitude's service and update stack:
  * 1. Preserves explicit proxy environment variables from `environment`.
  * 2. Fills missing proxy variables from `fallbackEnvironment` (e.g., login-shell environment on GUI launch).
  * 3. On macOS, when HTTP/HTTPS proxy variables are still unset, resolves System Settings (`scutil --proxy`)
  *    and Keychain Internet Password credentials (`htpx` / `htsx`) into `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY`.
- * 4. Guarantees `127.0.0.1`, `localhost`, and `::1` remain in `NO_PROXY` whenever any proxy is active.
+ * 4. On Windows, when HTTP/HTTPS proxy variables are still unset, resolves WinINET / WinHTTP / PAC / WPAD
+ *    settings via `resolveWindowsSystemProxy` into canonical `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY`.
+ * 5. Guarantees `127.0.0.1`, `localhost`, and `::1` remain in `NO_PROXY` whenever any proxy is active.
  */
 export const resolveServiceProxyEnvironment = (options: {
   readonly environment: ProcessEnvironment
@@ -543,6 +708,7 @@ export const resolveServiceProxyEnvironment = (options: {
   readonly allowKeychain?: boolean
   readonly timeoutMilliseconds?: number
   readonly runCommand?: ProxyCommandRunner
+  readonly resolveWindowsSystemProxy?: WindowsSystemProxyResolver
 }): Effect.Effect<ProxyEnvironmentResolution> => Effect.gen(function* () {
   const platform = options.platform ?? process.platform
   const timeout = options.timeoutMilliseconds ?? 5_000
@@ -550,7 +716,67 @@ export const resolveServiceProxyEnvironment = (options: {
   const merged = mergeProxyEnvironment(options.environment, options.fallbackEnvironment, platform)
   const hadEnvProxy = hasProxyEnvironment(merged)
 
-  if (platform !== "darwin" || hasAllProxy(merged) || (hasHttpProxy(merged) && hasHttpsProxy(merged))) {
+  if (hasAllProxy(merged) || (hasHttpProxy(merged) && hasHttpsProxy(merged))) {
+    return {
+      environment: ensureLoopbackNoProxy(merged, platform),
+      source: hadEnvProxy ? "environment" : "none",
+    }
+  }
+
+  if (platform === "win32") {
+    if (!options.resolveWindowsSystemProxy) {
+      return {
+        environment: ensureLoopbackNoProxy(merged, platform),
+        source: hadEnvProxy ? "environment" : "none",
+      }
+    }
+    const snapshot = yield* options.resolveWindowsSystemProxy("http://github.com/", "https://github.com/").pipe(
+      Effect.timeoutOption(timeout),
+      Effect.map(option => option._tag === "Some" ? option.value : undefined),
+    )
+    if (!snapshot) {
+      return {
+        environment: ensureLoopbackNoProxy(merged, platform),
+        source: hadEnvProxy ? "environment" : "none",
+      }
+    }
+    const systemProxy = parseWindowsSystemProxy(snapshot)
+    const additions: Record<string, string> = {}
+    const replaced = new Set<string>()
+    let usedWindowsSystemProxy = false
+    if (!hasHttpProxy(merged) && systemProxy.http) {
+      additions.HTTP_PROXY = systemProxy.http
+      replaced.add("HTTP_PROXY")
+      usedWindowsSystemProxy = true
+    }
+    if (!hasHttpsProxy(merged) && systemProxy.https) {
+      additions.HTTPS_PROXY = systemProxy.https
+      replaced.add("HTTPS_PROXY")
+      usedWindowsSystemProxy = true
+    }
+    if (!hasAllProxy(merged) && !hasHttpProxy(merged) && !hasHttpsProxy(merged) && !usedWindowsSystemProxy && systemProxy.all) {
+      additions.ALL_PROXY = systemProxy.all
+      replaced.add("ALL_PROXY")
+      usedWindowsSystemProxy = true
+    }
+    if (!usedWindowsSystemProxy) {
+      return {
+        environment: ensureLoopbackNoProxy(merged, platform),
+        source: hadEnvProxy ? "environment" : "none",
+      }
+    }
+    const noProxy = mergeNoProxy(envValuesCaseInsensitive(merged, "NO_PROXY"), systemProxy.exceptions)
+    replaced.add("NO_PROXY")
+    const cleaned = Object.fromEntries(
+      Object.entries(merged).filter(([key]) => !replaced.has(key.toUpperCase())),
+    )
+    return {
+      environment: { ...cleaned, ...additions, NO_PROXY: noProxy },
+      source: hadEnvProxy ? "environment" : "windows-system",
+    }
+  }
+
+  if (platform !== "darwin") {
     return {
       environment: ensureLoopbackNoProxy(merged, platform),
       source: hadEnvProxy ? "environment" : "none",

@@ -47,16 +47,29 @@ STREAMING_FN int streaming_list_to(u32 entry, STREAMING_GROUP_PARAM) {
 // staged after it: thread 0 clears the chunk's bounds before the barrier,
 // which every group's first `streaming_list_chunk` reads after it. Every
 // thread calls it.
+// Inline macro bodies for `streaming_step_entries` and `streaming_list_chunk`
+// so Vulkan's `routed_copy` keeps its `streaming_barrier()` calls directly in
+// the entry function under `inline_calls = false` (`AMD_PROPRIETARY` LLPC,
+// Issue #832) while sharing one single implementation with Metal and CUDA.
+#define STREAMING_STEP_ENTRIES_INLINE(LIST_ARG, STRIDE_ARG, STEP_ARG, TID_ARG, OUT_ENTRIES)                             \
+    do {                                                                                                                \
+        const u32 _sse_tid = (TID_ARG);                                                                                 \
+        if (_sse_tid == 0u) {                                                                                           \
+            STREAMING_LIST_SEQUENCE = streaming_load(STREAMING_AT((LIST_ARG), SEISMIC_CONST_LIST_SEQUENCE * (STRIDE_ARG))); \
+            STREAMING_GROUP(SEISMIC_CONST_LIST_GROUP_FIRST) = 0;                                                        \
+            STREAMING_GROUP(SEISMIC_CONST_LIST_GROUP_STAGED) = 0;                                                       \
+        } else if (_sse_tid == 1u) {                                                                                    \
+            STREAMING_LIST_COUNT = streaming_load(STREAMING_AT((LIST_ARG), SEISMIC_CONST_LIST_COUNT * (STRIDE_ARG)));   \
+        }                                                                                                               \
+        streaming_barrier();                                                                                            \
+        (OUT_ENTRIES) = u32(STREAMING_LIST_SEQUENCE == (STEP_ARG) ? STREAMING_LIST_COUNT : 0);                          \
+    } while (false)
+
 STREAMING_FN u32 streaming_step_entries(STREAMING_SYSTEM_READ list, u64 stride, int step, STREAMING_GROUP_PARAM,
     u32 tid) {
-    if (tid == 0u) {
-        STREAMING_LIST_SEQUENCE = streaming_load(STREAMING_AT(list, SEISMIC_CONST_LIST_SEQUENCE * stride));
-        STREAMING_GROUP(SEISMIC_CONST_LIST_GROUP_FIRST) = 0;
-        STREAMING_GROUP(SEISMIC_CONST_LIST_GROUP_STAGED) = 0;
-    } else if (tid == 1u)
-        STREAMING_LIST_COUNT = streaming_load(STREAMING_AT(list, SEISMIC_CONST_LIST_COUNT * stride));
-    streaming_barrier();
-    return u32(STREAMING_LIST_SEQUENCE == step ? STREAMING_LIST_COUNT : 0);
+    u32 out_entries;
+    STREAMING_STEP_ENTRIES_INLINE(list, stride, step, tid, out_entries);
+    return out_entries;
 }
 
 // The items of `entries` entries of `parts` parts each that a group visits:
@@ -72,25 +85,30 @@ STREAMING_FN u32 streaming_step_entries(STREAMING_SYSTEM_READ list, u64 stride, 
 // reading words of it at once, between two barriers (every thread has read
 // the chunk before any rewrites it, and its words before any reads them).
 // Every thread calls it, with the same item, so every thread stages alike.
+#define STREAMING_LIST_CHUNK_INLINE(LIST_ARG, STRIDE_ARG, ITEM_ARG, PARTS_ARG, ENTRIES_ARG, TID_ARG, THREADS_ARG)       \
+    do {                                                                                                                \
+        const u32 _slc_entry = (ITEM_ARG) / (PARTS_ARG);                                                                \
+        const u32 _slc_first = u32(STREAMING_GROUP(SEISMIC_CONST_LIST_GROUP_FIRST));                                    \
+        const u32 _slc_staged = u32(STREAMING_GROUP(SEISMIC_CONST_LIST_GROUP_STAGED));                                  \
+        if (_slc_entry < _slc_first || _slc_entry >= _slc_first + _slc_staged) {                                        \
+            const u32 _slc_count = min((ENTRIES_ARG) - _slc_entry, u32(SEISMIC_CONST_LIST_CHUNK));                      \
+            const u32 _slc_words = _slc_count * u32(SEISMIC_CONST_LIST_ENTRY_WORDS);                                    \
+            const u64 _slc_base = SEISMIC_CONST_LIST_ENTRY(u64(_slc_entry));                                            \
+            streaming_barrier();                                                                                        \
+            for (u32 _slc_word = (TID_ARG); _slc_word < _slc_words; _slc_word += (THREADS_ARG))                         \
+                STREAMING_GROUP(SEISMIC_CONST_LIST_GROUP_CHUNK + int(_slc_word)) =                                      \
+                    streaming_load(STREAMING_AT((LIST_ARG), (_slc_base + u64(_slc_word)) * (STRIDE_ARG)));              \
+            if ((TID_ARG) == 0u) {                                                                                      \
+                STREAMING_GROUP(SEISMIC_CONST_LIST_GROUP_FIRST) = int(_slc_entry);                                      \
+                STREAMING_GROUP(SEISMIC_CONST_LIST_GROUP_STAGED) = int(_slc_count);                                     \
+            }                                                                                                           \
+            streaming_barrier();                                                                                        \
+        }                                                                                                               \
+    } while (false)
+
 STREAMING_FN void streaming_list_chunk(STREAMING_SYSTEM_READ list, u64 stride, u32 item, u32 parts, u32 entries,
     STREAMING_GROUP_PARAM, u32 tid, u32 threads) {
-    const u32 entry = item / parts;
-    const u32 first = u32(STREAMING_GROUP(SEISMIC_CONST_LIST_GROUP_FIRST));
-    const u32 staged = u32(STREAMING_GROUP(SEISMIC_CONST_LIST_GROUP_STAGED));
-    if (entry < first || entry >= first + staged) {
-        const u32 count = min(entries - entry, u32(SEISMIC_CONST_LIST_CHUNK));
-        const u32 words = count * u32(SEISMIC_CONST_LIST_ENTRY_WORDS);
-        const u64 base = SEISMIC_CONST_LIST_ENTRY(u64(entry));
-        streaming_barrier();
-        for (u32 word = tid; word < words; word += threads)
-            STREAMING_GROUP(SEISMIC_CONST_LIST_GROUP_CHUNK + int(word)) =
-                streaming_load(STREAMING_AT(list, (base + u64(word)) * stride));
-        if (tid == 0u) {
-            STREAMING_GROUP(SEISMIC_CONST_LIST_GROUP_FIRST) = int(entry);
-            STREAMING_GROUP(SEISMIC_CONST_LIST_GROUP_STAGED) = int(count);
-        }
-        streaming_barrier();
-    }
+    STREAMING_LIST_CHUNK_INLINE(list, stride, item, parts, entries, tid, threads);
 }
 
 // A host-written list staged into device words `staged` (word stride

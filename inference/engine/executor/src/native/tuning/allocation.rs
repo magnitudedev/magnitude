@@ -758,6 +758,21 @@ impl Own {
 #[derive(Default)]
 struct Unpriced {
     classes: BTreeMap<(usize, &'static str), seismic::Observed>,
+    /// Per-op duration of wholly unpriced `Stage::Discovery` pieces
+    /// (`quote.priced == 0`, e.g. a unit's first discovery point), kept
+    /// separate from partially priced tail discovery points whose residuals
+    /// drop to 0 when weights are already resident.
+    discovery_unpriced: seismic::Observed,
+    /// Empirical actual-vs-priced totals for purely priced `Stage::Discovery`
+    /// pieces (`quote.unpriced == 0 && !quote.priced.is_zero()`), calibrating
+    /// subsequent discovery points when small-point quotes (e.g. M=1 decode)
+    /// under-price heavier points (e.g. M=4096 prefill) by an order of magnitude.
+    discovery_priced_actual: f64,
+    discovery_priced_quoted: f64,
+    /// Observed wall/charged duration of completed `Stage::Form` and
+    /// `Stage::Measure` pieces: what an undiscovered unit must pay after
+    /// discovery before it can yield step-time savings.
+    search_piece: seismic::Observed,
 }
 
 impl Unpriced {
@@ -780,6 +795,41 @@ impl Unpriced {
         quote: &Quote,
         longest: Duration,
     ) -> Duration {
+        if stage == Stage::Discovery {
+            if quote.priced.is_zero() {
+                return match self
+                    .discovery_unpriced
+                    .price()
+                    .or_else(|| {
+                        self.classes
+                            .get(&Self::class(stage, kind))
+                            .and_then(seismic::Observed::price)
+                    }) {
+                    Some(price) => Duration::from_secs_f64(price * quote.unpriced as f64),
+                    None => forecast(quote, longest),
+                };
+            }
+            if quote.unpriced == 0 {
+                let scale = if self.discovery_priced_quoted > 0. {
+                    (self.discovery_priced_actual / self.discovery_priced_quoted).max(1.0)
+                } else {
+                    1.0
+                };
+                return Duration::try_from_secs_f64(quote.priced.as_secs_f64() * scale)
+                    .unwrap_or(Duration::MAX);
+            }
+            return match self
+                .classes
+                .get(&Self::class(stage, kind))
+                .and_then(seismic::Observed::price)
+                .or_else(|| self.discovery_unpriced.price())
+            {
+                Some(price) => quote
+                    .priced
+                    .saturating_add(Duration::from_secs_f64(price * quote.unpriced as f64)),
+                None => forecast(quote, longest),
+            };
+        }
         match self
             .classes
             .get(&Self::class(stage, kind))
@@ -790,6 +840,12 @@ impl Unpriced {
                 .saturating_add(Duration::from_secs_f64(price * quote.unpriced as f64)),
             None => forecast(quote, longest),
         }
+    }
+
+    /// Observed mean duration of a search piece (`Stage::Form` / `Stage::Measure`),
+    /// if one has completed in this load.
+    fn search_piece_price(&self) -> Option<Duration> {
+        self.search_piece.price().map(Duration::from_secs_f64)
     }
 
     /// Split `work`'s quote into its compile part (`work.forming`) and its
@@ -856,6 +912,27 @@ impl Unpriced {
     /// compile included: what it took past its priced part is its unpriced
     /// operations'.
     fn observe(&mut self, stage: Stage, kind: &'static str, quote: &Quote, took: Duration) {
+        if stage == Stage::Discovery {
+            if quote.unpriced > 0 {
+                let per_op = took.saturating_sub(quote.priced).as_secs_f64()
+                    / quote.unpriced as f64;
+                if quote.priced.is_zero() {
+                    self.discovery_unpriced.observe(per_op);
+                } else {
+                    self.classes
+                        .entry(Self::class(stage, kind))
+                        .or_default()
+                        .observe(per_op);
+                }
+            } else if !quote.priced.is_zero() {
+                self.discovery_priced_actual += took.as_secs_f64();
+                self.discovery_priced_quoted += quote.priced.as_secs_f64();
+            }
+            return;
+        }
+        if matches!(stage, Stage::Form | Stage::Measure) {
+            self.search_piece.observe(took.as_secs_f64());
+        }
         if quote.unpriced > 0 {
             self.classes
                 .entry(Self::class(stage, kind))
@@ -1025,6 +1102,10 @@ pub(crate) fn allocate<U: Unit>(
     // still bounding true compile overruns proportionally to their forecast.
     let mut compile_overrun = 1.0_f64;
     let mut compile_excess = Duration::ZERO;
+    // Track optional compiles observed during this search separately from any
+    // initial prior so once optional compiles land, `compiled` reflects actual
+    // optional search compiles rather than staying pinned at a prior outlier.
+    let mut observed_compiled = None::<Duration>;
     let began = clock.now();
     report.ending.began = began;
     // Full optional search budget used to compute each unit's soft
@@ -1049,7 +1130,9 @@ pub(crate) fn allocate<U: Unit>(
             alone.fill(false);
         }
         let landed = ended.into_iter().try_for_each(|ended| {
-            compiled = compiled.max(ended.2);
+            let max_observed = observed_compiled.map_or(ended.2, |prev| prev.max(ended.2));
+            observed_compiled = Some(max_observed);
+            compiled = max_observed;
             land(
                 units,
                 context,
@@ -1320,6 +1403,37 @@ pub(crate) fn allocate<U: Unit>(
             .filter(|(unit, work)| !ahead(work) || (!crowded[*unit] && due(*unit, work) <= now))
             .filter(|(unit, _)| !alone[*unit])
             .collect::<Vec<_>>();
+        // Expected cost of a unit's first search piece (`Stage::Form` /
+        // `Stage::Measure`): discovery by itself yields zero step-time savings
+        // until the unit also pays for at least one candidate evaluation, so
+        // ranking discovery without this floor makes tiny-share units'
+        // discovery appear 100x cheaper than top-share units' `Stage::Form` /
+        // `Stage::Measure` and starves promotions on large cold-cache models.
+        // Prefer the minimum `expected_work` of search pieces currently
+        // competing in `fitting` / `flights` over the historical `search_piece`
+        // mean so one fast zero-compile `Stage::Form` (e.g. 14 ms) cannot
+        // collapse `search_floor` while real compiling `Stage::Form` /
+        // `Stage::Measure` offers remain priced at seconds.
+        let search_floor = fitting
+            .iter()
+            .filter(|(_, work)| matches!(work.stage, Stage::Form | Stage::Measure))
+            .map(|(unit, work)| {
+                expected.expected_work(work, units[*unit].kind(), longest, compiled)
+            })
+            .chain(
+                flights
+                    .iter()
+                    .filter(|flight| matches!(flight.work.stage, Stage::Form | Stage::Measure))
+                    .map(|flight| {
+                        flight
+                            .forming_ends
+                            .saturating_sub(flight.began)
+                            .saturating_add(flight.device)
+                    }),
+            )
+            .min()
+            .or_else(|| expected.search_piece_price())
+            .unwrap_or(Duration::ZERO);
         const DISCOVERY_OPPORTUNITY: f64 = 1.0;
         let priority = |(unit, work): &(usize, Work)| {
             let price = expected.expected_work(
@@ -1334,6 +1448,7 @@ pub(crate) fn allocate<U: Unit>(
                 return if opportunity > 0. {
                     discovery_effort[*unit]
                         .saturating_add(price)
+                        .saturating_add(search_floor)
                         .max(Duration::from_nanos(1))
                         .as_secs_f64()
                         / opportunity
@@ -1346,11 +1461,16 @@ pub(crate) fn allocate<U: Unit>(
                 // Conversions (`Promote` / `Confirm`) cash in an already-measured
                 // lead; rank them by marginal seconds to full publication per
                 // unit of realizable exposed service gain rather than penalizing
-                // them for sunk exploration effort.
+                // them for sunk exploration effort. Exploration pieces include
+                // `discovery_effort` alongside `effort` so discovered and
+                // undiscovered peers of equal share are compared on the same
+                // total-effort-to-value scale (discovery + search).
                 let numerator = if matches!(work.stage, Stage::Promote | Stage::Confirm) {
                     price
                 } else {
-                    effort[*unit].saturating_add(price)
+                    discovery_effort[*unit]
+                        .saturating_add(effort[*unit])
+                        .saturating_add(price)
                 };
                 numerator.max(Duration::from_nanos(1)).as_secs_f64() / opportunity
             } else {
@@ -1364,8 +1484,12 @@ pub(crate) fn allocate<U: Unit>(
         // Soft proportional per-unit budget cap over the full optional budget:
         // once a unit has run at least one piece in its stage and its next
         // piece would push it past its unified proportional share of the
-        // budget, it yields to any peer still within allowance (or awaiting
-        // its first piece). Once all remaining peers are over allowance,
+        // budget, it yields to any peer still within allowance. A unit's first
+        // discovery or first search piece is admitted within 2x its
+        // proportional allowance (including `search_floor` for starting
+        // discovery) so tiny-share tail units whose discovery + search vastly
+        // exceeds their share cannot lock out high-share units via a free
+        // first-piece exemption. Once all remaining peers are over allowance,
         // over-allowance units resume normally so zero budget goes unused.
         // Conversions (`Promote` / `Confirm`) are never gated by allowance so
         // an already-measured winner is never discarded at budget expiry.
@@ -1380,14 +1504,6 @@ pub(crate) fn allocate<U: Unit>(
             if active_share <= 0. {
                 return false;
             }
-            let spent_in_stage = if work.stage == Stage::Discovery {
-                discovery_effort[unit]
-            } else {
-                effort[unit]
-            };
-            if spent_in_stage.is_zero() {
-                return false;
-            }
             let total_spent = discovery_effort[unit].saturating_add(effort[unit]);
             let price = expected.expected_work(
                 work,
@@ -1399,6 +1515,18 @@ pub(crate) fn allocate<U: Unit>(
                 optional_budget.as_secs_f64() * (share / active_share),
             )
             .unwrap_or(Duration::MAX);
+            if work.stage == Stage::Discovery {
+                if discovery_effort[unit].is_zero() {
+                    return total_spent
+                        .saturating_add(price)
+                        .saturating_add(search_floor)
+                        > allowance.saturating_mul(2);
+                }
+                return total_spent.saturating_add(price) > allowance;
+            }
+            if effort[unit].is_zero() {
+                return total_spent.saturating_add(price) > allowance.saturating_mul(2);
+            }
             total_spent.saturating_add(price) > allowance
         };
         let value = |offer: &(usize, Work)| -priority(offer);
@@ -1416,8 +1544,20 @@ pub(crate) fn allocate<U: Unit>(
         let choice = eligible
             .filter(|offer| !any_within_allowance || !over_allowance(offer))
             .fold(None, |best: Option<&(usize, Work)>, offer| match best {
-                Some(best) if priority(best) <= priority(offer) => Some(best),
-                _ => Some(offer),
+                Some(best) => {
+                    let bp = priority(best);
+                    let op = priority(offer);
+                    if bp < op
+                        || (bp == op
+                            && !(best.1.stage != Stage::Discovery
+                                && offer.1.stage == Stage::Discovery))
+                    {
+                        Some(best)
+                    } else {
+                        Some(offer)
+                    }
+                }
+                None => Some(offer),
             })
             .copied();
         // The chosen piece starts only if its bytes fit what is free. When
@@ -1756,7 +1896,9 @@ pub(crate) fn allocate<U: Unit>(
                 };
                 crowded.fill(false);
                 alone.fill(false);
-                compiled = compiled.max(ended.2);
+                let max_observed = observed_compiled.map_or(ended.2, |prev| prev.max(ended.2));
+                observed_compiled = Some(max_observed);
+                compiled = max_observed;
                 match land(
                     units,
                     context,
@@ -2153,6 +2295,7 @@ mod tests {
         refreshed: usize,
         points: usize,
         discovery: Duration,
+        discovery_slow: f64,
         measurement: Duration,
         /// What each challenger's compile takes, ahead of its measurement,
         /// and how many times that its compile takes besides `slow`.
@@ -2306,6 +2449,7 @@ mod tests {
                 refreshed: 0,
                 points: 1,
                 discovery: SECOND,
+                discovery_slow: 1.,
                 measurement: SECOND,
                 promotion: SECOND * 2,
                 unpriced_discovery: 0,
@@ -2713,7 +2857,10 @@ mod tests {
                 }
                 Stage::Promote | Stage::Confirm => self.promotion,
             };
-            let actual = quoted.mul_f64(self.slow);
+            let actual = match work.stage {
+                Stage::Discovery => quoted.mul_f64(self.slow * self.discovery_slow),
+                _ => quoted.mul_f64(self.slow),
+            };
             let remaining = before.saturating_sub(self.clock.now());
             if self.interruptible && actual > remaining {
                 self.clock.pass(remaining);
@@ -3052,9 +3199,10 @@ mod tests {
             short(2),
             short(3),
         ];
-        // Four discoveries; the long piece, started then, measures from
-        // 14 s to 15 s.
-        let (log, report, most) = threaded(&mut units, &clock, SECOND * 15, usize::MAX);
+        // Unit 0 (share 0.7) discovers in 1 s and starts its 10 s compile at
+        // 1 s, overlapping units 1..3's discoveries (1..4 s) and all nine short
+        // pieces (4..11 s); the long piece measures from 11 s to 12 s.
+        let (log, report, most) = threaded(&mut units, &clock, SECOND * 12, usize::MAX);
         assert_eq!(
             units
                 .iter()
@@ -3064,14 +3212,14 @@ mod tests {
         );
         assert_eq!(
             (report.ended, report.overrun()),
-            (SECOND * 15, Duration::ZERO)
+            (SECOND * 12, Duration::ZERO)
         );
         let long = report
             .admitted
             .iter()
             .find(|admitted| admitted.unit == 0 && admitted.stage == Stage::Measure)
             .unwrap();
-        assert_eq!((long.began, long.performed), (SECOND * 4, SECOND * 14));
+        assert_eq!((long.began, long.performed), (SECOND, SECOND * 11));
         // Every short piece ran, start to end, inside the long compile.
         for admitted in &report.admitted {
             if admitted.unit != 0 && admitted.stage == Stage::Measure {
@@ -5628,5 +5776,249 @@ mod tests {
                 "order {order_idx}: expected value captured across prefill ({prefill_won}), verify ({verify_won}), and draft ({draft_won})"
             );
         }
+    }
+
+    /// `Unpriced` calibrates purely priced `Stage::Discovery` pieces against
+    /// empirical `actual / priced` overruns (preventing 11x under-pricing when
+    /// tiny-point quotes under-price heavy points) and keeps wholly unpriced
+    /// first-point discovery separate from 0-residual tail points.
+    #[test]
+    fn discovery_pricing_calibrates_against_underpriced_and_zero_residual_tail_points() {
+        let mut expected = Unpriced::default();
+        // Point 0 (wholly unpriced): 2 ops taking 200 ms total -> 100 ms/op.
+        let pt0 = Quote {
+            priced: Duration::ZERO,
+            unpriced: 2,
+        };
+        expected.observe(Stage::Discovery, "a", &pt0, Duration::from_millis(200));
+        // Point 1 (tail with 1 unpriced planning op): priced 200 ms, actual
+        // 80 ms because weights stayed resident -> 0 ms residual.
+        let pt1_fast = Quote {
+            priced: Duration::from_millis(200),
+            unpriced: 1,
+        };
+        expected.observe(Stage::Discovery, "a", &pt1_fast, Duration::from_millis(80));
+        // Next unit's wholly unpriced Point 0 must still be priced at ~200 ms,
+        // NOT diluted down by the 0 ms tail residual.
+        assert_eq!(
+            expected.expected(Stage::Discovery, "b", &pt0, SECOND * 10),
+            Duration::from_millis(200),
+            "wholly unpriced Point 0 must not be diluted by 0-residual tail points"
+        );
+        // Purely priced discovery point under-priced by 11x (16 ms quoted vs
+        // 176 ms actual): subsequent purely priced discovery points calibrate
+        // to the observed 11x ratio.
+        let underpriced = priced(Duration::from_millis(16));
+        expected.observe(Stage::Discovery, "a", &underpriced, Duration::from_millis(176));
+        let calibrated = expected.expected(Stage::Discovery, "b", &underpriced, SECOND * 10);
+        assert!(
+            calibrated >= Duration::from_millis(170) && calibrated <= Duration::from_millis(180),
+            "expected ~176 ms after 11x calibration, got {calibrated:?}"
+        );
+    }
+
+    /// Replay of GB10 `qwen3.8` cold-cache starvation (377 units, 46 s budget,
+    /// discovery under-priced 11x at 16 ms vs 176 ms actual, 3-4 s NVRTC
+    /// compiles): top-share units must complete `discovery -> form -> measure
+    /// -> promote` instead of breadth-first exhausting the entire budget on
+    /// 227 discovery stages with 0 promotions.
+    #[test]
+    fn cold_cache_377_units_with_underpriced_discovery_promotes_top_share_units() {
+        let clock = Fake::default();
+        let mut units = Vec::with_capacity(377);
+        // Top 10 high-share units (~65% of total step time).
+        let top_shares = [0.14, 0.11, 0.09, 0.07, 0.06, 0.05, 0.04, 0.035, 0.03, 0.025];
+        for (idx, &share) in top_shares.iter().enumerate() {
+            units.push(Synthetic {
+                points: 2,
+                discovery: Duration::from_millis(16),
+                discovery_slow: 11.0, // 176 ms actual vs 16 ms quoted
+                compile: Duration::from_millis(3500),
+                measurement: Duration::from_millis(400),
+                promotion: Duration::from_millis(300),
+                forms: 1,
+                ..Synthetic::new(idx, &clock, share, &[0.75, 0.70])
+            });
+        }
+        // 367 low-share tail units (~35% combined, ~0.00095 each).
+        let tail_share = 0.35 / 367.0;
+        for idx in 10..377 {
+            units.push(Synthetic {
+                points: 2,
+                discovery: Duration::from_millis(16),
+                discovery_slow: 11.0, // 176 ms actual vs 16 ms quoted
+                compile: Duration::from_millis(3500),
+                measurement: Duration::from_millis(400),
+                promotion: Duration::from_millis(300),
+                forms: 1,
+                ..Synthetic::new(idx, &clock, tail_share, &[0.95])
+            });
+        }
+        let mut log = Log::default();
+        let mut workers = Overlapping::new(&clock, 4);
+        let (report, outcome) = allocate(
+            &mut units,
+            &mut log,
+            &clock,
+            &mut workers,
+            SECOND * 46,
+            Duration::from_millis(5),
+            Duration::ZERO,
+        );
+        assert!(outcome.is_ok(), "allocation failed: {outcome:?}");
+        let stage_log = stages(&log.borrow());
+        let top_promoted = units[..10].iter().filter(|u| u.served < 1.0).count();
+        let first_promotion = stage_log
+            .iter()
+            .position(|(_, stage)| *stage == Stage::Promote)
+            .expect("top-share unit must reach Promote");
+        let discoveries_before_first_promotion = stage_log[..first_promotion]
+            .iter()
+            .filter(|(_, stage)| *stage == Stage::Discovery)
+            .count();
+        let total_promotions = stage_log
+            .iter()
+            .filter(|(_, stage)| *stage == Stage::Promote)
+            .count();
+        assert!(
+            top_promoted >= 8,
+            "top-share units must reach Promote under tight 46 s cold-cache budget (got {top_promoted}/10 promoted, {total_promotions} promotions, {discoveries_before_first_promotion} discoveries before first promote, unused={:?})",
+            report.unused()
+        );
+        assert!(
+            discoveries_before_first_promotion < 30,
+            "scheduler must promote top-share units before breadth-first discovering 150+ low-share units (ran {discoveries_before_first_promotion} discoveries before first promote, {total_promotions} total promotions)"
+        );
+    }
+
+    /// Replay of M5 Pro `b5779c` (141 units, 60 s budget, optional compiles
+    /// taking 2 s): once optional compiles run, an inflated prior compile bound
+    /// is replaced by actual optional compile observations, top-share units
+    /// promote, and budget is NOT stranded unused.
+    #[test]
+    fn cold_cache_141_units_does_not_strand_unused_budget_with_zero_promotions() {
+        let clock = Fake::default();
+        let mut units = Vec::with_capacity(141);
+        let top_shares = [0.18, 0.14, 0.11, 0.08, 0.06, 0.05, 0.04, 0.03];
+        for (idx, &share) in top_shares.iter().enumerate() {
+            units.push(Synthetic {
+                points: 2,
+                unpriced_discovery: 2,
+                discovery: Duration::from_millis(200),
+                compile: Duration::from_millis(2000),
+                measurement: Duration::from_millis(500),
+                promotion: Duration::from_millis(300),
+                forms: 1,
+                ..Synthetic::new(idx, &clock, share, &[0.80, 0.72])
+            });
+        }
+        let tail_share = 0.31 / 133.0;
+        for idx in 8..141 {
+            units.push(Synthetic {
+                points: 2,
+                unpriced_discovery: 2,
+                discovery: Duration::from_millis(200),
+                compile: Duration::from_millis(2000),
+                measurement: Duration::from_millis(500),
+                promotion: Duration::from_millis(300),
+                forms: 1,
+                ..Synthetic::new(idx, &clock, tail_share, &[0.95])
+            });
+        }
+        let mut log = Log::default();
+        let mut workers = Overlapping::new(&clock, 4);
+        let (report, outcome) = allocate(
+            &mut units,
+            &mut log,
+            &clock,
+            &mut workers,
+            SECOND * 60,
+            Duration::from_millis(5),
+            Duration::ZERO,
+        );
+        assert!(outcome.is_ok(), "allocation failed: {outcome:?}");
+        let top_promoted = units[..8].iter().filter(|u| u.served < 1.0).count();
+        assert_eq!(
+            top_promoted, 8,
+            "all 8 top-share units must promote in 60 s (got {top_promoted}/8, unused={:?})",
+            report.unused()
+        );
+        assert!(
+            report.unused() <= SECOND * 5,
+            "budget must not be stranded unused (unused={:?})",
+            report.unused()
+        );
+    }
+
+    /// A fast zero-compile `Stage::Form` (e.g. 14 ms `routed_gate_up` on GB10)
+    /// must not collapse `search_floor` and starve heavier compiling top-share
+    /// units' `Stage::Measure` / `Stage::Promote` behind low-share discoveries.
+    #[test]
+    fn fast_no_compile_form_does_not_collapse_search_floor_and_starve_measures() {
+        let clock = Fake::default();
+        let mut units = Vec::with_capacity(160);
+        // Unit 0: heavy prefill unit whose discovery takes 2.9 s and whose
+        // first search piece compiles for 2.5 s and finds a 0.70x winner.
+        units.push(Synthetic {
+            discovery: Duration::from_millis(2900),
+            compile: Duration::from_millis(2500),
+            measurement: Duration::from_millis(400),
+            promotion: Duration::from_millis(300),
+            ..Synthetic::new(0, &clock, 0.09, &[0.70])
+        });
+        // Units 1..5: fast no-compile Stage::Form (14 ms) followed by a
+        // compiling Stage::Measure (2.0 s) that finds a 0.75x winner.
+        for idx in 1..5 {
+            units.push(Synthetic {
+                discovery: Duration::from_millis(20),
+                compile: Duration::ZERO,
+                measurement: Duration::from_millis(14),
+                promotion: Duration::from_millis(20),
+                forms: 1,
+                ..Synthetic::new(idx, &clock, 0.06, &[1.0, 0.75])
+            });
+        }
+        // Units 5..10: high-share compiling units (share 0.04 each).
+        for idx in 5..10 {
+            units.push(Synthetic {
+                discovery: Duration::from_millis(180),
+                compile: Duration::from_millis(2000),
+                measurement: Duration::from_millis(400),
+                promotion: Duration::from_millis(200),
+                ..Synthetic::new(idx, &clock, 0.04, &[0.75])
+            });
+        }
+        // 150 low-share tail units (share ~0.0031 each, fast 80 ms discovery).
+        let tail_share = 0.47 / 150.0;
+        for idx in 10..160 {
+            units.push(Synthetic {
+                discovery: Duration::from_millis(80),
+                compile: Duration::from_millis(2000),
+                measurement: Duration::from_millis(400),
+                promotion: Duration::from_millis(200),
+                ..Synthetic::new(idx, &clock, tail_share, &[0.95])
+            });
+        }
+        let mut log = Log::default();
+        let mut workers = Overlapping::new(&clock, 4);
+        let (_, outcome) = allocate(
+            &mut units,
+            &mut log,
+            &clock,
+            &mut workers,
+            SECOND * 46,
+            Duration::from_millis(5),
+            Duration::ZERO,
+        );
+        assert!(outcome.is_ok(), "allocation failed: {outcome:?}");
+        assert!(
+            units[0].served < 1.0,
+            "top-share heavy unit 0 must promote after fast no-compile forms ran"
+        );
+        let top_compiling_promoted = units[5..10].iter().filter(|u| u.served < 1.0).count();
+        assert!(
+            top_compiling_promoted >= 4,
+            "high-share compiling units must promote instead of starving behind tail discovery (got {top_compiling_promoted}/5)"
+        );
     }
 }

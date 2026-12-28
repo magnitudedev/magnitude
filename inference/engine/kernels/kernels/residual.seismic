@@ -187,7 +187,7 @@ native per_layer_inputs for cuda from "cuda/per_layer_inputs.cu":
 # stores nothing.
 native per_layer_inputs for vulkan from "vulkan/per_layer_inputs.comp":
     static (L, P)
-    where P % 32 == 0 and P <= 1024 and form(TW, DECODED) == 1
+    where P % 32 == 0 and ceil_div(P, 64) * 64 <= device.max_group_threads and form(TW, DECODED) == 1
     launch per_layer_inputs:
         threadgroups (L, M, 1)
         threads_per_threadgroup (ceil_div(P, 64) * 64, 1, 1)

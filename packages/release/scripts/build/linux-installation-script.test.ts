@@ -22,13 +22,14 @@ const resolveSystemTool = (tool: string): string => {
   return found
 }
 const managers = [
-  { manager: "apt-get", package: "deb", receipt: /^update\ninstall\n-y\n-o\nDPkg::Lock::Timeout=300\n.*magnitude\.deb\n$/ },
+  { manager: "apt-get", package: "deb", receipt: /^update\n-o\nAPT::Update::Error-Mode=any\n-o\nDPkg::Lock::Timeout=300\ninstall\n-y\n-o\nDPkg::Lock::Timeout=300\n.*magnitude\.deb\n$/ },
   { manager: "pacman", package: "pacman", receipt: /^-Q\nmagnitude-desktop\n-U\n--noconfirm\n.*magnitude\.pacman\n-Q\nmagnitude-desktop\n$/ },
 ] as const
 
 describe.skipIf(process.platform !== "linux").each(managers)("Linux installation shell verification with $manager", ({ manager, package: format, receipt: expected }) => {
-  it.each(["valid", "valid-alpha", "signature", "digest", "architecture", "channel"])("admits the package manager only for %s input", async scenario => {
+  it.each(["valid", "valid-alpha", "signature", "digest", "architecture", "channel", "lock-released", "lock-stale"])("admits the package manager only for %s input", async scenario => {
     if (format === "pacman" && process.arch !== "x64") return
+    if (format !== "pacman" && scenario.startsWith("lock-")) return
     const root = mkdtempSync(join(tmpdir(), "magnitude shell ' "))
     try {
       const bin = join(root, "bin"), tools = join(root, "tools")
@@ -41,7 +42,15 @@ describe.skipIf(process.platform !== "linux").each(managers)("Linux installation
       const executable = (name: string, contents: string) => writeFileSync(join(bin, name), contents, { mode: 0o700 })
       // Only network and privileged package mutation are replaced; parsing and OpenSSL run natively.
       executable("curl", '#!/bin/sh\nwhile [ "$#" -gt 0 ]; do\n case "$1" in --output) output=$2; shift 2;; *) url=$1; shift;; esac\ndone\ncase "$url" in */api/installer?*"&offer=1") cp "$TEST_OFFER" "$output";; *) cp "$TEST_PACKAGE" "$output";; esac\n')
-      executable(manager, '#!/bin/sh\nprintf "%s\\n" "$@" >> "$TEST_APT_RECEIPT"\n')
+      // Like pacman, the stub refuses to install while db.lck exists.
+      executable(manager, '#!/bin/sh\n[ "$1" != -U ] || [ ! -e "$TEST_DATABASE/db.lck" ] || exit 1\nprintf "%s\\n" "$@" >> "$TEST_APT_RECEIPT"\n')
+      executable("pacman-conf", '#!/bin/sh\n[ "$*" = DBPath ] || exit 1\n: > "$TEST_DATABASE/seconds"\nprintf "%s/\\n" "$TEST_DATABASE"\n')
+      // Seconds slept after the lock is looked up are counted instead of slept; progress reports sleep normally.
+      executable("sleep", `#!/bin/sh\n[ "$1" = 1 ] && [ -e "$TEST_DATABASE/seconds" ] || exec "${resolveSystemTool("sleep")}" "$@"\necho >> "$TEST_DATABASE/seconds"\n${
+        scenario === "lock-released" ? '[ "$(wc -l < "$TEST_DATABASE/seconds")" -lt 3 ] || rm -f "$TEST_DATABASE/db.lck"\n' : ""}`)
+      const database = join(root, "pacman database"), lock = join(database, "db.lck")
+      mkdirSync(database)
+      if (scenario.startsWith("lock-")) writeFileSync(lock, "")
       // The installer runs apt-get through env to set a noninteractive frontend.
       executable("env", '#!/bin/sh\nwhile [ "$#" -gt 0 ]; do case "$1" in *=*) shift;; *) break;; esac; done\nexec "$@"\n')
       executable("sudo", '#!/bin/sh\ncase "$1" in -v|-n) exit 0;; esac\nexec "$@"\n')
@@ -61,10 +70,17 @@ describe.skipIf(process.platform !== "linux").each(managers)("Linux installation
       // setsid: no controlling terminal, as when an agent runs the installer.
       const args = scenario === "valid-alpha" ? ["--desktop", "--channel", "alpha"] : ["--desktop"]
       const result = spawnSync(setsid, ["-w", "/bin/sh", "-s", "--", ...args], { input: isolated, encoding: "utf8", timeout: 15000,
-        env: { ...process.env, PATH: `${bin}:${tools}`, HOME: root, TEST_OFFER: offerPath, TEST_PACKAGE: packagePath, TEST_APT_RECEIPT: receipt } })
-      if (scenario === "valid" || scenario === "valid-alpha") {
+        env: { ...process.env, PATH: `${bin}:${tools}`, HOME: root, TEST_OFFER: offerPath, TEST_PACKAGE: packagePath, TEST_APT_RECEIPT: receipt, TEST_DATABASE: database } })
+      if (scenario === "valid" || scenario === "valid-alpha" || scenario === "lock-released") {
         expect(result.status, result.stderr).toBe(0)
         expect(readFileSync(receipt, "utf8")).toMatch(expected)
+        expect(result.stderr.includes("another pacman transaction")).toBe(scenario === "lock-released")
+      } else if (scenario === "lock-stale") {
+        expect(result.status).not.toBe(0)
+        expect(result.stderr).toContain("could not be installed")
+        expect(readFileSync(join(database, "seconds"), "utf8")).toHaveLength(300)
+        expect(existsSync(lock)).toBe(true)
+        expect(readFileSync(receipt, "utf8")).not.toContain("-U")
       } else {
         expect(result.status).not.toBe(0)
         expect(existsSync(receipt)).toBe(false)

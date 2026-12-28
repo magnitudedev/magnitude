@@ -13,6 +13,7 @@ pub mod file_cache;
 pub mod owner;
 pub mod process;
 pub mod sparse_file;
+pub mod worker_ipc;
 
 #[cfg(windows)]
 pub mod windows_process;

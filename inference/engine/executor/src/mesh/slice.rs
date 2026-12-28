@@ -16,7 +16,7 @@
 use crate::residency::{Stored, StoredGrid};
 use magnitude_artifacts::gguf::Encoding;
 use magnitude_family_contracts::WeightKind;
-use seismic::Grid;
+use seismic::{Grid, memory::TransientBuffer};
 
 /// Universal zero-requantization K-axis alignment across all 26 GGML quant
 /// formats and all 4 backends (`LCM` of `{1, 32, 64, 128, 256}`).
@@ -208,7 +208,17 @@ pub fn k_align_for(encoding: Encoding, grid: Option<Grid>) -> u64 {
         | Encoding::Iq2S
         | Encoding::Iq3Xxs
         | Encoding::Iq3S
-        | Encoding::Iq4Xs => 256,
+        | Encoding::Iq4Xs
+        | Encoding::Elastic1
+        | Encoding::Elastic2
+        | Encoding::Elastic3
+        | Encoding::Elastic4
+        | Encoding::Elastic5
+        | Encoding::Elastic6
+        | Encoding::Elastic7
+        | Encoding::Elastic8
+        | Encoding::Elastic6Legacy
+        | Encoding::Elastic8Legacy => 256,
         Encoding::I8 | Encoding::I16 | Encoding::I32 | Encoding::I64 | Encoding::F64 => 32,
     };
     let tile_k = grid.map_or(1, |g| g.tile[1].max(1));
@@ -237,7 +247,9 @@ pub fn validate_slice(
         );
     }
     let sliced = slice.sliced_shape(full_shape)?;
-    let per_head_rows = matches!(
+    // Non-GEMM per-head, per-expert, and conv row-sliced weights are indexed
+    // directly by head/expert/channel count (never tiled into 32-row GEMM blocks).
+    let unaligned_row_kind = matches!(
         kind,
         WeightKind::QueryNorm
             | WeightKind::KeyNorm
@@ -250,10 +262,14 @@ pub fn validate_slice(
             | WeightKind::KeyShortConvDynamic
             | WeightKind::ValueShortConvDynamic
             | WeightKind::AttentionOutputGrouped
+            | WeightKind::ExpertOutputNorm
             | WeightKind::RecurrentAlpha
             | WeightKind::RecurrentBeta
+            | WeightKind::RecurrentConvolution
+            | WeightKind::RecurrentDecay
+            | WeightKind::RecurrentTimeBias
     );
-    let n_align = if per_head_rows || full_shape.len() == 1 {
+    let n_align = if unaligned_row_kind || full_shape.len() == 1 {
         grid.map_or(1, |g| g.tile[0].max(1))
     } else {
         n_align_for(grid)
@@ -322,9 +338,13 @@ pub fn slice_raw_bytes(
     full_shape: &[u64],
     encoding: Encoding,
     slice: &AxisSlice,
-) -> Result<Vec<u8>, String> {
+) -> Result<TransientBuffer, String> {
+    let copy_buf = |bytes: &[u8]| {
+        TransientBuffer::from_slice(bytes)
+            .map_err(|error| format!("sliced weight buffer of {} bytes: {error}", bytes.len()))
+    };
     if slice.is_full() {
-        return Ok(full_bytes.to_vec());
+        return copy_buf(full_bytes);
     }
     if full_shape.len() == 1 {
         let (block_elems, block_bytes) = block_geometry(encoding)?;
@@ -350,7 +370,7 @@ pub fn slice_raw_bytes(
                 if end > n {
                     return Err(format!("1D slice [{s}..{end}) exceeds N={n}"));
                 }
-                Ok(full_bytes[s * elem_bytes..end * elem_bytes].to_vec())
+                copy_buf(&full_bytes[s * elem_bytes..end * elem_bytes])
             }
             _ => Err(format!("cannot apply {slice:?} to 1D tensor of shape {full_shape:?}")),
         };
@@ -387,7 +407,7 @@ pub fn slice_raw_bytes(
     }
 
     match slice {
-        AxisSlice::Full => Ok(full_bytes.to_vec()),
+        AxisSlice::Full => copy_buf(full_bytes),
         AxisSlice::Rows { start, len } => {
             let start_row = usize::try_from(*start).map_err(|_| "start overflows usize")?;
             let row_len = usize::try_from(*len).map_err(|_| "len overflows usize")?;
@@ -398,10 +418,13 @@ pub fn slice_raw_bytes(
                 return Err(format!("row slice [{start_row}..{end_row}) exceeds N={n}"));
             }
             let slice_bytes = row_len * row_bytes;
-            let mut out = Vec::with_capacity(usize::try_from(batches).unwrap_or(1) * slice_bytes);
-            for b in 0..usize::try_from(batches).unwrap_or(1) {
+            let b_count = usize::try_from(batches).unwrap_or(1);
+            let mut out = TransientBuffer::with_capacity(b_count * slice_bytes)
+                .map_err(|error| format!("row slice buffer: {error}"))?;
+            for b in 0..b_count {
                 let base = b * matrix_bytes + start_row * row_bytes;
-                out.extend_from_slice(&full_bytes[base..base + slice_bytes]);
+                out.extend_from_slice(&full_bytes[base..base + slice_bytes])
+                    .map_err(|error| format!("row slice buffer: {error}"))?;
             }
             Ok(out)
         }
@@ -423,10 +446,12 @@ pub fn slice_raw_bytes(
             let col_byte_len = usize::try_from((len / block_elems) * block_bytes)
                 .map_err(|_| "col_byte_len overflows usize")?;
             let total_rows = usize::try_from(batches * n).map_err(|_| "rows overflow usize")?;
-            let mut out = Vec::with_capacity(total_rows * col_byte_len);
+            let mut out = TransientBuffer::with_capacity(total_rows * col_byte_len)
+                .map_err(|error| format!("column slice buffer: {error}"))?;
             for r in 0..total_rows {
                 let row_base = r * row_bytes + col_byte_start;
-                out.extend_from_slice(&full_bytes[row_base..row_base + col_byte_len]);
+                out.extend_from_slice(&full_bytes[row_base..row_base + col_byte_len])
+                    .map_err(|error| format!("column slice buffer: {error}"))?;
             }
             Ok(out)
         }
@@ -437,7 +462,8 @@ pub fn slice_raw_bytes(
                 .and_then(|r| r.checked_mul(row_bytes))
                 .ok_or("MultiRows byte size overflows usize")?;
             let b_count = usize::try_from(batches).map_err(|_| "batches overflow usize")?;
-            let mut out = Vec::with_capacity(b_count * out_batch_bytes);
+            let mut out = TransientBuffer::with_capacity(b_count * out_batch_bytes)
+                .map_err(|error| format!("MultiRows slice buffer: {error}"))?;
             for b in 0..b_count {
                 let mat_base = b * matrix_bytes;
                 for &(start, len) in ranges {
@@ -448,7 +474,8 @@ pub fn slice_raw_bytes(
                         return Err(format!("MultiRows [{s}..{end}) exceeds N={n}"));
                     }
                     let base = mat_base + s * row_bytes;
-                    out.extend_from_slice(&full_bytes[base..base + l * row_bytes]);
+                    out.extend_from_slice(&full_bytes[base..base + l * row_bytes])
+                        .map_err(|error| format!("MultiRows slice buffer: {error}"))?;
                 }
             }
             Ok(out)
@@ -481,7 +508,7 @@ pub fn slice_raw_bytes(
                 .ok()
                 .and_then(|l| l.checked_mul(unit_bytes))
                 .ok_or("Leading byte_len overflow")?;
-            Ok(full_bytes[byte_start..byte_start + byte_len].to_vec())
+            copy_buf(&full_bytes[byte_start..byte_start + byte_len])
         }
     }
 }
@@ -493,9 +520,13 @@ pub fn slice_grid_bytes(
     full_shape: &[u64],
     grid: Grid,
     slice: &AxisSlice,
-) -> Result<Vec<u8>, String> {
+) -> Result<TransientBuffer, String> {
+    let copy_buf = |bytes: &[u8]| {
+        TransientBuffer::from_slice(bytes)
+            .map_err(|error| format!("sliced grid buffer of {} bytes: {error}", bytes.len()))
+    };
     if slice.is_full() {
-        return Ok(full_grid_bytes.to_vec());
+        return copy_buf(full_grid_bytes);
     }
     if full_shape.len() < 2 {
         return Err("cannot slice grid of 1D tensor".into());
@@ -531,7 +562,7 @@ pub fn slice_grid_bytes(
     }
 
     match slice {
-        AxisSlice::Full => Ok(full_grid_bytes.to_vec()),
+        AxisSlice::Full => copy_buf(full_grid_bytes),
         AxisSlice::Rows { start, len } => {
             let end = start.checked_add(*len).ok_or("row grid slice overflow")?;
             if end > n {
@@ -545,10 +576,12 @@ pub fn slice_grid_bytes(
             let gs = usize::try_from(start / tile_n).map_err(|_| "grid start overflow")?;
             let gl = usize::try_from(len / tile_n).map_err(|_| "grid len overflow")?;
             let slice_bytes = gl * grid_row_bytes;
-            let mut out = Vec::with_capacity(b_count * slice_bytes);
+            let mut out = TransientBuffer::with_capacity(b_count * slice_bytes)
+                .map_err(|error| format!("row grid slice buffer: {error}"))?;
             for b in 0..b_count {
                 let base = b * grid_mat_bytes + gs * grid_row_bytes;
-                out.extend_from_slice(&full_grid_bytes[base..base + slice_bytes]);
+                out.extend_from_slice(&full_grid_bytes[base..base + slice_bytes])
+                    .map_err(|error| format!("row grid slice buffer: {error}"))?;
             }
             Ok(out)
         }
@@ -568,15 +601,17 @@ pub fn slice_grid_bytes(
                 .map_err(|_| "grid col len overflow")?;
             let total_grid_rows =
                 usize::try_from(batches * grid_n).map_err(|_| "grid rows overflow")?;
-            let mut out = Vec::with_capacity(total_grid_rows * cl);
+            let mut out = TransientBuffer::with_capacity(total_grid_rows * cl)
+                .map_err(|error| format!("column grid slice buffer: {error}"))?;
             for r in 0..total_grid_rows {
                 let base = r * grid_row_bytes + cs;
-                out.extend_from_slice(&full_grid_bytes[base..base + cl]);
+                out.extend_from_slice(&full_grid_bytes[base..base + cl])
+                    .map_err(|error| format!("column grid slice buffer: {error}"))?;
             }
             Ok(out)
         }
         AxisSlice::MultiRows(ranges) => {
-            let mut out = Vec::new();
+            let mut out = TransientBuffer::new();
             for b in 0..b_count {
                 let mat_base = b * grid_mat_bytes;
                 for &(start, len) in ranges {
@@ -592,7 +627,8 @@ pub fn slice_grid_bytes(
                     let gs = usize::try_from(start / tile_n).map_err(|_| "grid start overflow")?;
                     let gl = usize::try_from(len / tile_n).map_err(|_| "grid len overflow")?;
                     let base = mat_base + gs * grid_row_bytes;
-                    out.extend_from_slice(&full_grid_bytes[base..base + gl * grid_row_bytes]);
+                    out.extend_from_slice(&full_grid_bytes[base..base + gl * grid_row_bytes])
+                        .map_err(|error| format!("MultiRows grid slice buffer: {error}"))?;
                 }
             }
             Ok(out)
@@ -625,7 +661,7 @@ pub fn slice_grid_bytes(
                 .ok()
                 .and_then(|l| l.checked_mul(unit_bytes))
                 .ok_or("Leading grid byte_len overflow")?;
-            Ok(full_grid_bytes[byte_start..byte_start + byte_len].to_vec())
+            copy_buf(&full_grid_bytes[byte_start..byte_start + byte_len])
         }
     }
 }
@@ -637,7 +673,7 @@ fn interleave_planar_matrices(
     codes: &[u8],
     grid: &[u8],
     shape: &[u64],
-) -> Result<Vec<u8>, String> {
+) -> Result<TransientBuffer, String> {
     if shape.len() < 2 {
         return Err(format!(
             "planar grid interleave requires >=2D shape, got {shape:?}"
@@ -654,15 +690,17 @@ fn interleave_planar_matrices(
     }
     let mat_codes = codes.len() / batches;
     let mat_grid = grid.len() / batches;
-    let mut out = Vec::with_capacity(
-        codes
-            .len()
-            .checked_add(grid.len())
-            .ok_or("planar output byte length overflow")?,
-    );
+    let total = codes
+        .len()
+        .checked_add(grid.len())
+        .ok_or("planar output byte length overflow")?;
+    let mut out = TransientBuffer::with_capacity(total)
+        .map_err(|error| format!("planar interleave buffer of {total} bytes: {error}"))?;
     for (c, g) in codes.chunks_exact(mat_codes).zip(grid.chunks_exact(mat_grid)) {
-        out.extend_from_slice(c);
-        out.extend_from_slice(g);
+        out.extend_from_slice(c)
+            .map_err(|error| format!("planar interleave buffer: {error}"))?;
+        out.extend_from_slice(g)
+            .map_err(|error| format!("planar interleave buffer: {error}"))?;
     }
     Ok(out)
 }
@@ -676,7 +714,11 @@ pub fn slice_planar_upload_bytes(
     encoding: Encoding,
     grid: Grid,
     slice: &AxisSlice,
-) -> Result<Vec<u8>, String> {
+) -> Result<TransientBuffer, String> {
+    let copy_buf = |bytes: &[u8]| {
+        TransientBuffer::from_slice(bytes)
+            .map_err(|error| format!("sliced planar buffer of {} bytes: {error}", bytes.len()))
+    };
     if full_shape.len() < 2 {
         return Err(format!(
             "cannot slice planar grid tensor of shape {full_shape:?}"
@@ -723,7 +765,7 @@ pub fn slice_planar_upload_bytes(
     }
 
     match slice {
-        AxisSlice::Full => Ok(full_planar.to_vec()),
+        AxisSlice::Full => copy_buf(full_planar),
         AxisSlice::Leading { start, len } => {
             if full_shape.len() < 3 {
                 return Err(format!(
@@ -752,22 +794,31 @@ pub fn slice_planar_upload_bytes(
                 .ok()
                 .and_then(|l| l.checked_mul(unit_bytes))
                 .ok_or("Leading planar byte_len overflow")?;
-            Ok(full_planar[byte_start..byte_start + byte_len].to_vec())
+            copy_buf(&full_planar[byte_start..byte_start + byte_len])
         }
         AxisSlice::Rows { .. } | AxisSlice::Cols { .. } | AxisSlice::MultiRows(_) => {
-            let mut out = Vec::new();
+            let mut out: Option<TransientBuffer> = None;
             for b in 0..b_count {
                 let mat = &full_planar[b * mat_total_bytes..(b + 1) * mat_total_bytes];
                 let (mat_codes, mat_grid) = mat.split_at(mat_codes_bytes);
                 let sc = slice_raw_bytes(mat_codes, &[n, k], encoding, slice)?;
                 let sg = slice_grid_bytes(mat_grid, &[n, k], grid, slice)?;
-                if b == 0 {
-                    out.reserve(b_count.saturating_mul(sc.len() + sg.len()));
-                }
-                out.extend_from_slice(&sc);
-                out.extend_from_slice(&sg);
+                let buf = match &mut out {
+                    Some(buf) => buf,
+                    None => {
+                        let cap = b_count.saturating_mul(sc.len() + sg.len());
+                        out.insert(
+                            TransientBuffer::with_capacity(cap)
+                                .map_err(|error| format!("planar slice buffer of {cap} bytes: {error}"))?,
+                        )
+                    }
+                };
+                buf.extend_from_slice(&sc)
+                    .map_err(|error| format!("planar slice buffer: {error}"))?;
+                buf.extend_from_slice(&sg)
+                    .map_err(|error| format!("planar slice buffer: {error}"))?;
             }
-            Ok(out)
+            Ok(out.unwrap_or_default())
         }
     }
 }
@@ -778,7 +829,7 @@ pub fn slice_planar_upload_bytes(
 pub fn slice_stored_upload_bytes(
     stored: &Stored,
     slice: &AxisSlice,
-) -> Result<Vec<u8>, String> {
+) -> Result<TransientBuffer, String> {
     let shape = stored.shape();
     match stored {
         Stored::Dense { tensor, parts, companion } => {
@@ -807,8 +858,13 @@ pub fn slice_stored_upload_bytes(
                 return Err("cannot axis-slice a stored tensor with appended parts directly".into());
             }
             let len = usize::try_from(*nbytes).map_err(|_| "tensor exceeds host address range")?;
-            let raw = source.read(*offset, len).map_err(|e| e.to_string())?;
+            let mut raw = TransientBuffer::zeroed(len)
+                .map_err(|error| format!("stored slice buffer of {len} bytes: {error}"))?;
+            source
+                .read_into(*offset, &mut raw)
+                .map_err(|e| e.to_string())?;
             let sliced_codes = slice_raw_bytes(&raw, shape, *encoding, slice)?;
+            drop(raw);
             if let Some(StoredGrid {
                 grid: scale_grid, ..
             }) = grid

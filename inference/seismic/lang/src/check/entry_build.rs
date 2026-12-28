@@ -4634,9 +4634,10 @@ impl<'a, 'm> FunctionLowering<'a, 'm> {
             let SemanticType::Tensor(tensor) = &self.values[inputs[0].index()].ty else {
                 unreachable!("checked component input is a tensor")
             };
-            let supported = crate::registry::decode_recipe(tensor.representation, DType::F32)
-                .and_then(|recipe| recipe.component(*component))
-                .is_some();
+            let supported = !component.requires_packed()
+                || crate::registry::decode_recipe(tensor.representation, DType::F32)
+                    .and_then(|recipe| recipe.component(*component))
+                    .is_some();
             if !supported {
                 return Err(SourceDiagnostic::new(
                     &self.module.sources.files()[self.definition.file],

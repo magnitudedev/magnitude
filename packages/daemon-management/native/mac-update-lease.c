@@ -24,6 +24,31 @@ static napi_value fail(napi_env env) {
 }
 static napi_value nothing(napi_env env) { napi_value value; napi_get_undefined(env, &value); return value; }
 static int same(struct stat a, struct stat b) { return a.st_dev == b.st_dev && a.st_ino == b.st_ino; }
+static int is_readonly_errno(int err) { return err == EACCES || err == EPERM || err == EROFS; }
+static int sync_dir(int fd) {
+  if (fsync(fd) == 0) return 0;
+  return errno == EINVAL || errno == EROFS || errno == EACCES || errno == ENOTSUP || errno == EOPNOTSUPP ? 0 : -1;
+}
+static const char *readonly_reason(const installation_lease *lease, uid_t app_uid) {
+  if (lease->parent_identity.st_mode & S_IWOTH) return "UnsafeLocation";
+  if (app_uid != geteuid()) return "NotOwner";
+  if (faccessat(lease->parent, ".", W_OK, AT_EACCESS) != 0) return "NotWritable";
+  return NULL;
+}
+static napi_value lease_result(napi_env env, napi_value lease_obj, int writable, const char *reason) {
+  napi_value result, writable_val, reason_val;
+  if (napi_create_object(env, &result) != napi_ok ||
+      napi_get_boolean(env, writable != 0, &writable_val) != napi_ok) return NULL;
+  if (reason) {
+    if (napi_create_string_utf8(env, reason, NAPI_AUTO_LENGTH, &reason_val) != napi_ok) return NULL;
+  } else {
+    if (napi_get_null(env, &reason_val) != napi_ok) return NULL;
+  }
+  if (napi_set_named_property(env, result, "lease", lease_obj) != napi_ok ||
+      napi_set_named_property(env, result, "writable", writable_val) != napi_ok ||
+      napi_set_named_property(env, result, "reason", reason_val) != napi_ok) return NULL;
+  return result;
+}
 static int no_acl(int fd) {
   acl_t acl = acl_get_fd_np(fd, ACL_TYPE_EXTENDED);
   if (!acl) return errno == ENOENT;
@@ -35,6 +60,13 @@ static void release(installation_lease *lease) {
   if (lease->handoff_fd >= 0) { close(lease->handoff_fd); lease->handoff_fd = -1; }
   if (lease->fd >= 0) { close(lease->fd); lease->fd = -1; }
   if (lease->parent >= 0) { close(lease->parent); lease->parent = -1; }
+}
+static napi_value readonly_result(napi_env env, installation_lease *lease, const char *reason) {
+  napi_value null_val, result;
+  release(lease); free(lease);
+  if (napi_get_null(env, &null_val) != napi_ok) return fail(env);
+  result = lease_result(env, null_val, 0, reason);
+  return result ? result : fail(env);
 }
 static void finalize(napi_env env, void *data, void *hint) {
   (void)env; (void)hint; release(data); free(data);
@@ -81,32 +113,32 @@ static napi_value acquire_internal(napi_env env, napi_callback_info info, int ad
   lease->exclusive = exclusive;
   if (!realpath(supplied, lease->path)) goto failed;
   lease->parent = open(lease->path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-  if (lease->parent < 0 || fstat(lease->parent, &lease->parent_identity) ||
-      (lease->parent_identity.st_mode & S_IWOTH)) goto failed;
+  if (lease->parent < 0 || fstat(lease->parent, &lease->parent_identity)) goto failed;
   if (fstatat(lease->parent, bundle, &app, AT_SYMLINK_NOFOLLOW)) {
     if (errno != ENOENT || !exclusive || adopting) goto failed;
     fresh = 1;
     app.st_uid = geteuid();
   } else if (!S_ISDIR(app.st_mode)) goto failed;
+  if (lease->parent_identity.st_mode & S_IWOTH) {
+    if (!exclusive && !adopting) return readonly_result(env, lease, "UnsafeLocation");
+    goto failed;
+  }
   snprintf(lease->name, sizeof(lease->name), ".%s.installation.lock", bundle);
 open_lock:
   lease->fd = adopting ? fcntl(inherited, F_DUPFD_CLOEXEC, 3)
     : openat(lease->parent, lease->name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
   if (!adopting && lease->fd < 0 && errno == ENOENT) {
     if (app.st_uid != geteuid()) {
-      if (!exclusive) {
-        release(lease); free(lease);
-        napi_throw_error(env, "MAC_UPDATE_LEASE_UNOWNED",
-          "The macOS installation bundle is owned by another user and has no installation lock.");
-        return NULL;
-      }
+      if (!exclusive) return readonly_result(env, lease, "NotOwner");
       goto failed;
     }
     lease->fd = openat(lease->parent, lease->name, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
     if (lease->fd >= 0) {
-      if (fchmod(lease->fd, 0644) || fsync(lease->fd) || fsync(lease->parent)) goto failed;
+      if (fchmod(lease->fd, 0644) || fsync(lease->fd) || sync_dir(lease->parent)) goto failed;
     } else if (errno == EEXIST) {
       lease->fd = openat(lease->parent, lease->name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    } else if (!exclusive && is_readonly_errno(errno)) {
+      return readonly_result(env, lease, "NotWritable");
     }
   }
   if (lease->fd < 0 || fstat(lease->fd, &lease->identity)) goto failed;
@@ -114,14 +146,35 @@ open_lock:
   if (lease->identity.st_uid != app.st_uid) {
     /* A well-formed lock left by the previous owner of a reinstalled bundle is replaced by the bundle's
        owner once nobody holds it. A holder that opened it first then fails validation. */
-    if (adopting || replaced || app.st_uid != geteuid()) goto failed;
+    if (adopting || replaced) goto failed;
+    if (app.st_uid != geteuid()) {
+      if (!exclusive) {
+        if (flock(lease->fd, LOCK_SH | LOCK_NB)) {
+          if (errno != EWOULDBLOCK && errno != EAGAIN) goto failed;
+          release(lease); free(lease); napi_get_null(env, &result); return result;
+        }
+        return readonly_result(env, lease, "NotOwner");
+      }
+      goto failed;
+    }
+    if (!exclusive && faccessat(lease->parent, ".", W_OK, AT_EACCESS) != 0) {
+      if (flock(lease->fd, LOCK_SH | LOCK_NB)) {
+        if (errno != EWOULDBLOCK && errno != EAGAIN) goto failed;
+        release(lease); free(lease); napi_get_null(env, &result); return result;
+      }
+      return readonly_result(env, lease, "NotWritable");
+    }
     if (flock(lease->fd, LOCK_EX | LOCK_NB)) {
       if (errno != EWOULDBLOCK && errno != EAGAIN) goto failed;
       release(lease); free(lease); napi_get_null(env, &result); return result;
     }
     struct stat named;
-    if (fstatat(lease->parent, lease->name, &named, AT_SYMLINK_NOFOLLOW) || !same(named, lease->identity) ||
-        unlinkat(lease->parent, lease->name, 0) || fsync(lease->parent)) goto failed;
+    if (fstatat(lease->parent, lease->name, &named, AT_SYMLINK_NOFOLLOW) || !same(named, lease->identity)) goto failed;
+    if (unlinkat(lease->parent, lease->name, 0)) {
+      if (!exclusive && is_readonly_errno(errno)) return readonly_result(env, lease, "NotWritable");
+      goto failed;
+    }
+    if (sync_dir(lease->parent)) goto failed;
     close(lease->fd); lease->fd = -1; replaced = 1;
     goto open_lock;
   }
@@ -133,9 +186,19 @@ open_lock:
   if (fresh) {
     if (fstatat(lease->parent, bundle, &opened, AT_SYMLINK_NOFOLLOW) == 0 || errno != ENOENT) goto failed;
   } else if (fstatat(lease->parent, bundle, &opened, AT_SYMLINK_NOFOLLOW) || !same(app, opened)) goto failed;
-  if (napi_create_object(env, &result) != napi_ok || napi_type_tag_object(env, result, &lease_tag) != napi_ok ||
-      napi_wrap(env, result, lease, finalize, NULL, NULL) != napi_ok) goto failed;
-  if (adopting) close(inherited);
+  const char *reason = (adopting || exclusive) ? NULL : readonly_reason(lease, app.st_uid);
+  napi_value lease_obj;
+  if (napi_create_object(env, &lease_obj) != napi_ok || napi_type_tag_object(env, lease_obj, &lease_tag) != napi_ok ||
+      napi_wrap(env, lease_obj, lease, finalize, NULL, NULL) != napi_ok) goto failed;
+  if (adopting) {
+    close(inherited);
+    return lease_obj;
+  }
+  result = lease_result(env, lease_obj, reason == NULL, reason);
+  if (!result) {
+    release(lease);
+    return fail(env);
+  }
   return result;
 failed:
   release(lease); free(lease); return fail(env);

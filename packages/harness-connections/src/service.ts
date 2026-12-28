@@ -42,6 +42,7 @@ import { resolveHarnessConnectionPaths, type HarnessConnectionPaths } from "./pa
 import { describeHarnessSetup } from "./setup"
 import { makeHarnessConnectorRegistry, type HarnessConnectorRegistry } from "./registry"
 import { OPENAI_BASE_URL, readOr } from "./shared"
+import { envVar } from "./shell-env"
 import bundledSkill from "./magnitude-skill.md" with { type: "text" }
 
 const skillContents = skillText(bundledSkill)
@@ -74,7 +75,7 @@ export {
 } from "./connectors/pi"
 export { makeHarnessConnectorRegistry } from "./registry"
 export { describeHarnessSetup, type HarnessSetup, type HarnessSetupTarget, type SetupPlatform } from "./setup"
-export { resolveHarnessEnvironment, harnessCommandExecutor } from "./shell-env"
+export { envVar, resolveHarnessEnvironment, harnessCommandExecutor } from "./shell-env"
 export * from "./types"
 export { harnessConnectionPaths, resolveHarnessConnectionPaths, type HarnessConnectionPaths } from "./paths"
 export type { HarnessConnectionSpec, HarnessConnector, HarnessInstallation, HarnessModel } from "./contract"
@@ -101,7 +102,7 @@ const failure = (
   harness?: HarnessId,
 ) => new HarnessConnectionError({ operation, harness, message })
 
-export const harnessExecutableSearchPath = (value = process.env.PATH ?? ""): string => value
+export const harnessExecutableSearchPath = (value = envVar(process.env, "PATH") ?? ""): string => value
   .split(delimiter)
   .filter((directory) => !directory.replaceAll("\\", "/").endsWith("/node_modules/.bin"))
   .join(delimiter)

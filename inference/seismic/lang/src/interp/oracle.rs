@@ -733,9 +733,17 @@ impl Interpreter<'_> {
                 let logical = self.element_index(tensor, &inputs[1..], frame)?;
                 self.charge_work(1)?;
                 let info = registry::representation_info(tensor.representation);
-                let recipe = registry::decode_recipe(tensor.representation, info.decoded)
-                    .expect("checked packed component");
-                let _decode = self.reserve_elements::<ReferenceScalar>(recipe.temporary_count())?;
+                let _decode = if let Some(recipe) =
+                    registry::decode_recipe(tensor.representation, info.decoded)
+                {
+                    Some(self.reserve_elements::<ReferenceScalar>(recipe.temporary_count())?)
+                } else {
+                    assert!(
+                        !component.requires_packed(),
+                        "checked packed component"
+                    );
+                    None
+                };
                 let flat = tensor.positions[logical];
                 Ok(Value::Scalar(match &tensor.backing {
                     Backing::Argument(index) => {

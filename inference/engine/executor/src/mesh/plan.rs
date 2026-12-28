@@ -14,12 +14,12 @@
 
 use crate::mesh::slice::{lcm, AxisSlice, BASE_N_ALIGN, UNIVERSAL_K_ALIGN};
 use magnitude_cost_model::{
-    expected_attention_kv_range, partition_experts, validate_recurrent_head_partition,
+    expected_attention_kv_range, partition_experts, validate_recurrent_head_partition_rect,
     ExpertPlacement, FfnPlacement, IndexRange, PlacementPlan, RecurrentPlacement, RowClassDispatch,
     VOCAB_BITMASK_ALIGN,
 };
 use magnitude_family_contracts::{
-    GateProjection, ModelDefinition, Operator, OutputProjection, RecurrentDecay,
+    GateNormOrder, GateProjection, ModelDefinition, Operator, OutputProjection, RecurrentDecay,
     RecurrentHeadMapping, WeightKind, WeightRole, WeightScope,
 };
 use std::collections::BTreeMap;
@@ -152,6 +152,11 @@ pub struct ExpertShard {
     /// disjoint `POLICY_OWN_*` global-ID ownership masking rather than
     /// physically sliced `[e_len, ...]` resident stacks).
     pub streamed_bank: bool,
+    /// When `Some(w)`, this routed FFN uses post-sum normed `LatentExperts`
+    /// (`routed.latent` with `norm.is_some()`): EP AllReduces in `[M, w] f32`
+    /// (latent width) and runs replicated `LatentNorm + LatentUp + shared`
+    /// post-AllReduce with zero second `hidden`-wide collective.
+    pub latent_width: Option<u64>,
 }
 
 impl ExpertShard {
@@ -456,8 +461,14 @@ pub struct RecurrentShard {
     pub value_heads: IndexRange,
     /// Full model value-head count `NV`.
     pub total_value_heads: u64,
-    /// Per-head state width `W`.
+    /// Per-head key width `DK` (`GatedDelta::width`).
     pub width: u64,
+    /// Per-head value width `DV` (`GatedDelta::value_width()`).
+    pub value_width: u64,
+    /// Householder reflection steps per token `P` (`GatedDelta::householder_steps`).
+    pub householder_steps: u64,
+    /// `true` when `GateNormOrder::GateBeforeNorm` (`RecurrentNorm` is `[NV * DV]`).
+    pub gate_before_norm: bool,
     /// Key-to-value head mapping (`Grouped` or `Tiled`).
     pub head_mapping: RecurrentHeadMapping,
     /// `true` for `RecurrentDecay::PerChannel` (low-rank `alpha` replicated, `alpha_up` + `time_bias` per channel).
@@ -475,38 +486,57 @@ impl RecurrentShard {
     }
 
     /// Multi-section row slice for `RecurrentQueryKeyValue`, `RecurrentConvolution`,
-    /// and `RecurrentConvolutionBias` (`q | k | v`, total rows `(2*NK + NV) * W`).
+    /// and `RecurrentConvolutionBias`: `q [NK*DK] | k_0..k_{P-1} [P*NK*DK] | v_0..v_{P-1} [P*NV*DV]`.
     pub fn qkv_slice(&self) -> AxisSlice {
         if !self.sharded {
             return AxisSlice::Full;
         }
-        let w = self.width;
+        let dk = self.width;
+        let dv = self.value_width;
         let nk = self.total_key_heads;
-        let k_start = self.key_heads.start * w;
-        let k_len = self.key_heads.len() * w;
-        let v_start = 2 * nk * w + self.value_heads.start * w;
-        let v_len = self.value_heads.len() * w;
-        if self.key_heads.start == 0 && self.key_heads.end == nk {
-            // Q and K are full and contiguous `[0, 2*NK*W)`.
-            if self.value_heads.start == 0 {
-                AxisSlice::Rows {
-                    start: 0,
-                    len: 2 * nk * w + v_len,
+        let nv = self.total_value_heads;
+        let p = self.householder_steps;
+        let k_start = self.key_heads.start * dk;
+        let k_len = self.key_heads.len() * dk;
+        let v_start = self.value_heads.start * dv;
+        let v_len = self.value_heads.len() * dv;
+        let mut ranges: Vec<(u64, u64)> = Vec::with_capacity((1 + 2 * p) as usize);
+        let push_coalesced = |ranges: &mut Vec<(u64, u64)>, start: u64, len: u64| {
+            if len == 0 {
+                return;
+            }
+            if let Some(last) = ranges.last_mut() {
+                if last.0 + last.1 == start {
+                    last.1 += len;
+                    return;
                 }
+            }
+            ranges.push((start, len));
+        };
+        // q and k_0..k_{P-1}
+        for s in 0..=p {
+            push_coalesced(&mut ranges, s * nk * dk + k_start, k_len);
+        }
+        // v_0..v_{P-1}
+        let v_base = (1 + p) * nk * dk;
+        for s in 0..p {
+            push_coalesced(&mut ranges, v_base + s * nv * dv + v_start, v_len);
+        }
+        if ranges.len() == 1 {
+            let (start, len) = ranges[0];
+            let total = (1 + p) * nk * dk + p * nv * dv;
+            if start == 0 && len == total {
+                AxisSlice::Full
             } else {
-                AxisSlice::MultiRows(vec![(0, 2 * nk * w), (v_start, v_len)])
+                AxisSlice::Rows { start, len }
             }
         } else {
-            AxisSlice::MultiRows(vec![
-                (k_start, k_len),
-                (nk * w + k_start, k_len),
-                (v_start, v_len),
-            ])
+            AxisSlice::MultiRows(ranges)
         }
     }
 
-    /// Per-value-head row slice (`[NV, ...]`, e.g. `RecurrentBeta`, `RecurrentDecay`,
-    /// per-head `RecurrentAlpha` / `RecurrentTimeBias`).
+    /// Per-value-head row slice (`[NV, ...]`, e.g. `RecurrentDecay`, per-head
+    /// `RecurrentAlpha` / `RecurrentTimeBias`).
     pub fn value_head_rows(&self) -> AxisSlice {
         if !self.sharded
             || (self.value_heads.start == 0 && self.value_heads.end == self.total_value_heads)
@@ -519,8 +549,30 @@ impl RecurrentShard {
         }
     }
 
-    /// Per-value-channel row slice (`[NV * W, ...]`, e.g. full `RecurrentGate`,
-    /// `RecurrentGateUp`, `RecurrentAlphaUp`, per-channel `RecurrentTimeBias`).
+    /// Row slice for `RecurrentBeta` (`[P * NV, H]`): `P` contiguous `[NV]`
+    /// sections, each head-sharded to `value_heads`.
+    pub fn beta_slice(&self) -> AxisSlice {
+        if !self.sharded
+            || (self.value_heads.start == 0 && self.value_heads.end == self.total_value_heads)
+        {
+            return AxisSlice::Full;
+        }
+        if self.householder_steps <= 1 {
+            return self.value_head_rows();
+        }
+        let nv = self.total_value_heads;
+        let v_start = self.value_heads.start;
+        let v_len = self.value_heads.len();
+        AxisSlice::MultiRows(
+            (0..self.householder_steps)
+                .map(|s| (s * nv + v_start, v_len))
+                .collect(),
+        )
+    }
+
+    /// Per-value-channel row slice (`[NV * DV, ...]`, e.g. full `RecurrentGate`,
+    /// `RecurrentGateUp`, `RecurrentAlphaUp`, per-channel `RecurrentTimeBias`,
+    /// and `GateBeforeNorm` `RecurrentNorm`).
     pub fn value_channel_rows(&self) -> AxisSlice {
         if !self.sharded
             || (self.value_heads.start == 0 && self.value_heads.end == self.total_value_heads)
@@ -528,12 +580,12 @@ impl RecurrentShard {
             return AxisSlice::Full;
         }
         AxisSlice::Rows {
-            start: self.value_heads.start * self.width,
-            len: self.value_heads.len() * self.width,
+            start: self.value_heads.start * self.value_width,
+            len: self.value_heads.len() * self.value_width,
         }
     }
 
-    /// Row-parallel K-column slice for `RecurrentOutput` (`[H, NV * W]`).
+    /// Row-parallel K-column slice for `RecurrentOutput` (`[H, NV * DV]`).
     pub fn output_slice(&self) -> AxisSlice {
         if !self.sharded
             || (self.value_heads.start == 0 && self.value_heads.end == self.total_value_heads)
@@ -541,8 +593,8 @@ impl RecurrentShard {
             return AxisSlice::Full;
         }
         AxisSlice::Cols {
-            start: self.value_heads.start * self.width,
-            len: self.value_heads.len() * self.width,
+            start: self.value_heads.start * self.value_width,
+            len: self.value_heads.len() * self.value_width,
         }
     }
 }
@@ -555,6 +607,21 @@ pub struct LayerAttentionShard {
     pub total_kv_heads: u64,
     pub q_heads: IndexRange,
     pub kv_heads: IndexRange,
+}
+
+/// Per-layer dense FFN intermediate ownership on one rank (handles
+/// heterogeneous per-layer `intermediate` widths, e.g. Gemma 4 double-wide
+/// shared-KV MLP layers).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LayerDenseFfnShard {
+    pub total_intermediate: u64,
+    pub intermediate: IndexRange,
+}
+
+impl LayerDenseFfnShard {
+    pub const fn is_sharded(&self) -> bool {
+        self.intermediate.start > 0 || self.intermediate.end < self.total_intermediate
+    }
 }
 
 /// Scope key identifying a target attention operator (`(block, sublayer, branch)`).
@@ -586,6 +653,9 @@ pub struct RankShardPlan {
     /// Exact per-sublayer `(q_heads, kv_heads)` ranges derived from
     /// [`ModelDefinition`] (empty when constructed via [`MeshShardPlan::from_placement`]).
     pub layer_attention: BTreeMap<AttentionScopeKey, LayerAttentionShard>,
+    /// Exact per-sublayer dense FFN intermediate ranges derived from
+    /// [`ModelDefinition`] (empty when constructed via [`MeshShardPlan::from_placement`]).
+    pub layer_dense_ffn: BTreeMap<AttentionScopeKey, LayerDenseFfnShard>,
     pub vocab: VocabShard,
     /// Whether this rank owns the drafter (`MTP` / `DFlash`): strictly `rank == 0`.
     pub owns_drafter: bool,
@@ -618,6 +688,31 @@ impl RankShardPlan {
         }
         let kv_range = expected_attention_kv_range(total_q_heads, total_kv_heads, q_range)?;
         Ok((q_range, kv_range))
+    }
+
+    /// Resolve the exact intermediate range for a `DenseFfn` operator at `key`,
+    /// falling back to `self.ffn.resident` when per-layer entries are absent.
+    pub fn dense_ffn_for_layer(&self, key: AttentionScopeKey, total_intermediate: u64) -> IndexRange {
+        if let Some(layer) = self.layer_dense_ffn.get(&key) {
+            return layer.intermediate;
+        }
+        if self.full_model_resident {
+            return IndexRange::new(0, total_intermediate);
+        }
+        self.ffn.resident
+    }
+
+    /// Number of physically sliced local experts owned by this rank under
+    /// resident `ExpertOwned` (`None` when full-model-resident, unsharded,
+    /// `FeatureSplit`, or `streamed_bank`).
+    pub fn physical_owned_experts_len(&self) -> Option<u64> {
+        (!self.full_model_resident)
+            .then(|| {
+                self.expert
+                    .as_ref()
+                    .and_then(|e| e.physical_owned_experts().map(|r| r.len()))
+            })
+            .flatten()
     }
 }
 
@@ -775,6 +870,7 @@ impl MeshShardPlan {
                     head_dim,
                 },
                 layer_attention: BTreeMap::new(),
+                layer_dense_ffn: BTreeMap::new(),
                 vocab: VocabShard {
                     range: placement.sublayers.vocab.ranges[rank],
                     alignment: vocab_align,
@@ -908,10 +1004,11 @@ impl MeshShardPlan {
         let decoder = &definition.decoder;
         let mut first_attn: Option<(u64, u64, u64)> = None;
         let mut dense_intermediate: Option<u64> = None;
-        let mut routed_dims: Option<(u64, u64, Option<u64>)> = None;
+        let mut routed_dims: Option<(u64, u64, Option<u64>, Option<u64>)> = None;
         let mut routed_forbids_feature_split = false;
         let mut attention_ops: Vec<(AttentionScopeKey, &magnitude_family_contracts::Attention)> =
             Vec::new();
+        let mut dense_ffn_ops: Vec<(AttentionScopeKey, u64)> = Vec::new();
         for (block_idx, block) in decoder.blocks.iter().enumerate() {
             for (sub_idx, sublayer) in block.sublayers.iter().enumerate() {
                 let mut ops_iter: Vec<(Option<u32>, &Operator)> = Vec::new();
@@ -924,32 +1021,50 @@ impl MeshShardPlan {
                     op => ops_iter.push((None, op)),
                 }
                 for (branch, op) in ops_iter {
+                    let key = (block_idx as u32, sub_idx as u32, branch);
                     match op {
                         Operator::Attention(attn) => {
                             if first_attn.is_none() {
                                 first_attn = Some((attn.heads, attn.kv_heads, attn.width));
                             }
-                            attention_ops
-                                .push(((block_idx as u32, sub_idx as u32, branch), attn));
+                            attention_ops.push((key, attn));
                         }
                         Operator::DenseFfn(dense) => {
                             if dense_intermediate.is_none() {
                                 dense_intermediate = Some(dense.intermediate);
                             }
+                            dense_ffn_ops.push((key, dense.intermediate));
                         }
                         Operator::RoutedFfn(routed) => {
+                            let has_latent_norm =
+                                routed.latent.as_ref().is_some_and(|l| l.norm.is_some());
                             if routed.expert_output_norm.is_some()
-                                || routed.shared.as_ref().is_some_and(|s| s.output_norm.is_some())
+                                || routed
+                                    .shared
+                                    .as_ref()
+                                    .is_some_and(|s| s.output_norm.is_some() || s.input_basis.is_some())
                                 || routed.input_basis.is_some()
+                                || has_latent_norm
                             {
                                 routed_forbids_feature_split = true;
                             }
-                            if routed_dims.is_none() {
-                                routed_dims = Some((
-                                    routed.experts,
-                                    routed.intermediate,
-                                    routed.shared.as_ref().map(|s| s.intermediate),
-                                ));
+                            let dims = (
+                                routed.experts,
+                                routed.intermediate,
+                                routed.shared.as_ref().map(|s| s.intermediate),
+                                has_latent_norm
+                                    .then(|| routed.latent.as_ref().map(|l| l.width))
+                                    .flatten(),
+                            );
+                            if let Some(first) = routed_dims {
+                                if first != dims {
+                                    return Err(format!(
+                                        "routed FFN layer {key:?} has (experts={}, intermediate={}, shared={:?}, latent={:?}) != primary {:?}",
+                                        dims.0, dims.1, dims.2, dims.3, first
+                                    ));
+                                }
+                            } else {
+                                routed_dims = Some(dims);
                             }
                         }
                         _ => {}
@@ -983,12 +1098,21 @@ impl MeshShardPlan {
         // per-layer `kv_heads` / `width` such as Gemma 4 SWA vs global layers,
         // and enforces `GroupedLowRank` output-group divisibility on every rank).
         let p = plan.ranks.len();
+        let custom_rht256_input_basis = decoder
+            .input_basis
+            .is_some_and(|basis| basis.static_rht_mode().is_none());
         let all_q_replicated = p == 1
             || plan.full_model_overlap_funded
             || plan
                 .ranks
                 .iter()
                 .all(|r| r.attention.q_heads == IndexRange::new(0, q_heads));
+        if custom_rht256_input_basis && !all_q_replicated && !attention_ops.is_empty() {
+            return Err(
+                "custom-seed Rht256 input_basis forbids TP K-sharding of AttentionOutput (use universal RHT256_FIXED_SEED or Wht256, or replicate attention)"
+                    .into(),
+            );
+        }
         for (key, attn) in attention_ops {
             if all_q_replicated {
                 for r in &mut plan.ranks {
@@ -1037,6 +1161,78 @@ impl MeshShardPlan {
             }
         }
 
+        // Populate exact per-sublayer dense FFN shards (handles heterogeneous
+        // per-layer `intermediate` such as Gemma 4 double-wide MLP layers).
+        let all_ffn_replicated = p == 1
+            || plan.full_model_overlap_funded
+            || plan
+                .ranks
+                .iter()
+                .all(|r| r.ffn.resident == IndexRange::new(0, ffn_intermediate));
+        if custom_rht256_input_basis && !all_ffn_replicated && !dense_ffn_ops.is_empty() {
+            return Err(
+                "custom-seed Rht256 input_basis forbids TP K-sharding of DenseDown (use universal RHT256_FIXED_SEED or Wht256, or replicate dense FFN)"
+                    .into(),
+            );
+        }
+        let dense_rank_weights: Vec<u64> = plan
+            .ranks
+            .iter()
+            .map(|r| {
+                let w = r.ffn.exclusive.len();
+                if w > 0 { w } else { r.vocab.range.len().max(1) }
+            })
+            .collect();
+        for (key, inter) in dense_ffn_ops {
+            if all_ffn_replicated {
+                for r in &mut plan.ranks {
+                    r.layer_dense_ffn.insert(
+                        key,
+                        LayerDenseFfnShard {
+                            total_intermediate: inter,
+                            intermediate: IndexRange::new(0, inter),
+                        },
+                    );
+                }
+            } else if inter == ffn_intermediate {
+                for r in &mut plan.ranks {
+                    let range = if r.full_model_resident {
+                        IndexRange::new(0, inter)
+                    } else {
+                        r.ffn.resident
+                    };
+                    r.layer_dense_ffn.insert(
+                        key,
+                        LayerDenseFfnShard {
+                            total_intermediate: inter,
+                            intermediate: range,
+                        },
+                    );
+                }
+            } else if let Some(ranges) =
+                partition_aligned(inter, &dense_rank_weights, UNIVERSAL_K_ALIGN)
+            {
+                for (r_idx, r) in plan.ranks.iter_mut().enumerate() {
+                    let range = if r.full_model_resident {
+                        IndexRange::new(0, inter)
+                    } else {
+                        ranges[r_idx]
+                    };
+                    r.layer_dense_ffn.insert(
+                        key,
+                        LayerDenseFfnShard {
+                            total_intermediate: inter,
+                            intermediate: range,
+                        },
+                    );
+                }
+            } else {
+                return Err(format!(
+                    "dense FFN layer {key:?} intermediate={inter} cannot be aligned to UNIVERSAL_K_ALIGN={UNIVERSAL_K_ALIGN} across {p} ranks"
+                ));
+            }
+        }
+
         match (routed_dims, &placement.expert_placement) {
             (None, ExpertPlacement::Replicated) => {}
             (
@@ -1049,25 +1245,32 @@ impl MeshShardPlan {
                 );
             }
             (
-                Some((total_experts, total_inter, total_shared)),
+                Some((total_experts, total_inter, total_shared, latent_width)),
                 ExpertPlacement::ExpertOwned {
                     expert_ranges,
                     shared_owner,
                 },
             ) => {
                 let p = plan.ranks.len();
-                let allow_sharding =
-                    !plan.is_single() && !plan.full_model_overlap_funded && !routed_forbids_feature_split;
+                // Resident `ExpertOwned` keeps full `0..total_inter`, full
+                // `input_basis`, full per-expert `expert_output_norm` on each
+                // expert's owner, and full `shared.output_norm` on `shared_owner`,
+                // so `routed_forbids_feature_split` does NOT restrict `ExpertOwned`.
+                let allow_sharding = !plan.is_single() && !plan.full_model_overlap_funded;
                 if allow_sharding {
                     placement.expert_placement.validate(total_experts, p)?;
-                    if total_shared.is_some() && shared_owner.is_none() {
+                    if total_shared.is_some() && shared_owner.is_none() && latent_width.is_none() {
                         return Err(
                             "ExpertOwned placement requires shared_owner when model has a shared expert"
                                 .into(),
                         );
                     }
                     for r in 0..p {
-                        let owns_shared = total_shared.is_some() && *shared_owner == Some(r);
+                        // Latent-normed EP reduces in `latent_width` (4x smaller than
+                        // `hidden`) and replicates `shared` on all ranks so ZERO second
+                        // `hidden`-wide AllReduce is needed.
+                        let owns_shared = total_shared.is_some()
+                            && (latent_width.is_some() || *shared_owner == Some(r));
                         plan.ranks[r].expert = Some(ExpertShard {
                             intermediate: IndexRange::new(0, total_inter),
                             total_intermediate: total_inter,
@@ -1079,6 +1282,7 @@ impl MeshShardPlan {
                             owns_shared,
                             sharded: true,
                             streamed_bank: false,
+                            latent_width,
                         });
                     }
                 } else {
@@ -1093,12 +1297,13 @@ impl MeshShardPlan {
                             owns_shared: total_shared.is_some(),
                             sharded: false,
                             streamed_bank: false,
+                            latent_width,
                         });
                     }
                 }
             }
             (
-                Some((total_experts, total_inter, total_shared)),
+                Some((total_experts, total_inter, total_shared, latent_width)),
                 ExpertPlacement::Replicated,
             ) => {
                 for r in 0..plan.ranks.len() {
@@ -1112,11 +1317,12 @@ impl MeshShardPlan {
                         owns_shared: true,
                         sharded: false,
                         streamed_bank: false,
+                        latent_width,
                     });
                 }
             }
             (
-                Some((total_experts, total_inter, total_shared)),
+                Some((total_experts, total_inter, total_shared, latent_width)),
                 ExpertPlacement::FeatureSplit { .. },
             ) => {
                 let p = plan.ranks.len();
@@ -1168,14 +1374,26 @@ impl MeshShardPlan {
                         owns_shared: total_shared.is_some(),
                         sharded,
                         streamed_bank: false,
+                        latent_width,
                     });
                 }
             }
         }
 
         // GatedDelta recurrent mixer head sharding (generic across Grouped & Tiled,
-        // PerHead & PerChannel decay, Full & LowRank output gate).
-        let mut recurrent_spec: Option<(u64, u64, u64, RecurrentHeadMapping, bool, bool)> = None;
+        // PerHead & PerChannel decay, Full & LowRank output gate, and rectangular
+        // multi-step Gated DeltaProduct).
+        let mut recurrent_spec: Option<(
+            u64,
+            u64,
+            u64,
+            u64,
+            u64,
+            RecurrentHeadMapping,
+            bool,
+            bool,
+            bool,
+        )> = None;
         let mut recurrent_uniform = true;
         for block in &decoder.blocks {
             for sublayer in &block.sublayers {
@@ -1184,9 +1402,12 @@ impl MeshShardPlan {
                         delta.key_heads,
                         delta.value_heads,
                         delta.width,
+                        delta.value_width(),
+                        delta.householder_steps,
                         delta.head_mapping,
                         matches!(delta.decay, RecurrentDecay::PerChannel { .. }),
                         matches!(delta.output_gate.projection, GateProjection::LowRank(_)),
+                        delta.gate_norm_order == GateNormOrder::GateBeforeNorm,
                     );
                     if let Some(prev) = recurrent_spec {
                         if prev != spec {
@@ -1207,7 +1428,17 @@ impl MeshShardPlan {
                 );
             }
             (
-                Some((nk, nv, width, head_mapping, per_channel_decay, low_rank_gate)),
+                Some((
+                    nk,
+                    nv,
+                    width,
+                    value_width,
+                    householder_steps,
+                    head_mapping,
+                    per_channel_decay,
+                    low_rank_gate,
+                    gate_before_norm,
+                )),
                 recurrent_placement,
             ) => {
                 let p = plan.ranks.len();
@@ -1220,16 +1451,23 @@ impl MeshShardPlan {
                                     .into(),
                             );
                         }
+                        if custom_rht256_input_basis {
+                            return Err(
+                                "custom-seed Rht256 input_basis forbids TP K-sharding of RecurrentOutput (use universal RHT256_FIXED_SEED or Wht256, or replicate recurrent mixers)"
+                                    .into(),
+                            );
+                        }
                         if !recurrent_uniform {
                             return Err(
                                 "sharded recurrent placement rejected: model contains non-uniform GatedDelta layers"
                                     .into(),
                             );
                         }
-                        validate_recurrent_head_partition(
+                        validate_recurrent_head_partition_rect(
                             nk,
                             nv,
                             width,
+                            value_width,
                             matches!(head_mapping, RecurrentHeadMapping::Tiled),
                             ranges,
                             p,
@@ -1251,6 +1489,9 @@ impl MeshShardPlan {
                         value_heads,
                         total_value_heads: nv,
                         width,
+                        value_width,
+                        householder_steps,
+                        gate_before_norm,
                         head_mapping,
                         per_channel_decay,
                         low_rank_gate,
@@ -1340,10 +1581,14 @@ impl MeshShardPlan {
                         })
                         .collect()
                 };
+                let shared_owner = placement
+                    .streamed_shared_owner
+                    .filter(|&owner| owner < p)
+                    .unwrap_or(0);
                 for (idx, r) in self.ranks.iter_mut().enumerate() {
                     if let Some(exp) = &mut r.expert {
-                        let owns_shared =
-                            exp.total_shared_intermediate.is_some() && r.rank == 0;
+                        let owns_shared = exp.total_shared_intermediate.is_some()
+                            && (exp.latent_width.is_some() || r.rank == shared_owner);
                         exp.intermediate = IndexRange::new(0, exp.total_intermediate);
                         exp.owned_experts = Some(expert_ranges[idx]);
                         exp.sharded = true;
@@ -1396,7 +1641,7 @@ impl MeshShardPlan {
         if self.is_single() {
             return Some(Some(AxisSlice::Full));
         }
-        // Drafter weights live strictly on rank 0.
+        // Drafter weights (MTP, DFlash, LiLiCorr) live strictly on rank 0.
         if matches!(
             role.scope,
             WeightScope::HeadBlock(_)
@@ -1404,6 +1649,7 @@ impl MeshShardPlan {
                 | WeightScope::HeadBranch { .. }
                 | WeightScope::Draft
                 | WeightScope::DraftSublayer(_)
+                | WeightScope::CorrectorLayer(_)
         ) {
             return Some(r.owns_drafter.then_some(AxisSlice::Full));
         }
@@ -1579,28 +1825,30 @@ impl MeshShardPlan {
         if let Some(early) = self.rank_early_weight_slice(role, r) {
             return early;
         }
+        let layer_dense = attention_scope_key(role.scope)
+            .and_then(|key| r.layer_dense_ffn.get(&key).copied());
+        let (ffn_total, ffn_range) = match layer_dense {
+            Some(ld) => (ld.total_intermediate, ld.intermediate),
+            None => (self.total_ffn_intermediate, r.ffn.resident),
+        };
         let slice = match role.kind {
             WeightKind::DenseGate | WeightKind::DenseUp => {
-                if r.ffn.resident.start == 0
-                    && r.ffn.resident.end == self.total_ffn_intermediate
-                {
+                if ffn_range.start == 0 && ffn_range.end == ffn_total {
                     AxisSlice::Full
                 } else {
                     AxisSlice::Rows {
-                        start: r.ffn.resident.start,
-                        len: r.ffn.resident.len(),
+                        start: ffn_range.start,
+                        len: ffn_range.len(),
                     }
                 }
             }
             WeightKind::DenseDown => {
-                if r.ffn.resident.start == 0
-                    && r.ffn.resident.end == self.total_ffn_intermediate
-                {
+                if ffn_range.start == 0 && ffn_range.end == ffn_total {
                     AxisSlice::Full
                 } else {
                     AxisSlice::Cols {
-                        start: r.ffn.resident.start,
-                        len: r.ffn.resident.len(),
+                        start: ffn_range.start,
+                        len: ffn_range.len(),
                     }
                 }
             }
@@ -1638,7 +1886,11 @@ impl MeshShardPlan {
                 .recurrent
                 .as_ref()
                 .map_or(AxisSlice::Full, RecurrentShard::qkv_slice),
-            WeightKind::RecurrentBeta | WeightKind::RecurrentDecay => r
+            WeightKind::RecurrentBeta => r
+                .recurrent
+                .as_ref()
+                .map_or(AxisSlice::Full, RecurrentShard::beta_slice),
+            WeightKind::RecurrentDecay => r
                 .recurrent
                 .as_ref()
                 .map_or(AxisSlice::Full, RecurrentShard::value_head_rows),
@@ -1667,7 +1919,13 @@ impl MeshShardPlan {
                     rec.value_channel_rows()
                 }
             }),
-            WeightKind::RecurrentNorm => AxisSlice::Full,
+            WeightKind::RecurrentNorm => r.recurrent.as_ref().map_or(AxisSlice::Full, |rec| {
+                if rec.gate_before_norm {
+                    rec.value_channel_rows()
+                } else {
+                    AxisSlice::Full
+                }
+            }),
             WeightKind::RecurrentOutput => r
                 .recurrent
                 .as_ref()
@@ -1867,10 +2125,14 @@ mod tests {
             experts,
             selected: 2,
             intermediate: expert_inter,
+            routed_input: None,
             router: Router {
                 weight: w("blk.0.ffn_gate_inp.weight", vec![experts, hidden]),
                 input: RouterInput::Operator,
-                selection: ExpertSelection::TopK { bias: None },
+                selection: ExpertSelection::TopK {
+                    bias: None,
+                    bias_space: RouterBiasSpace::Score,
+                },
                 media_bias: None,
                 score: ScoreFunction::Softmax,
                 normalization: RouteNormalization::Sum,
@@ -1898,6 +2160,7 @@ mod tests {
                 down: w("blk.0.ffn_down_shexp.weight", vec![hidden, shared_inter]),
                 gate: SharedExpertGate::Sigmoid(w("blk.0.ffn_gate_inp_shexp.weight", vec![hidden])),
                 output_norm: None,
+                input_basis: None,
             }),
         };
         let attn = Attention {
@@ -1985,6 +2248,7 @@ mod tests {
                     softcap: None,
                     unpadded_vocabulary: Some(vocab),
                 },
+                input_basis: None,
             },
             head: None,
             draft: None,
@@ -2043,6 +2307,26 @@ mod tests {
             );
             assert_eq!(exp.expert_up_slice(), AxisSlice::Full);
             assert_eq!(exp.expert_down_slice(), AxisSlice::Full);
+        }
+
+        // Streamed EP with `streamed_shared_owner = Some(1)` moves shared-expert
+        // ownership off rank 0 onto rank 1 while keeping disjoint routed experts.
+        let mut peer_shared_placement = placement.clone();
+        peer_shared_placement.streamed_shared_owner = Some(1);
+        let peer_streamed_plan =
+            MeshShardPlan::from_definition_for_streamed(&def, &peer_shared_placement, true)
+                .expect("streamed expert plan with streamed_shared_owner=Some(1)");
+        for r in 0..2 {
+            let exp = peer_streamed_plan.ranks[r]
+                .expert
+                .as_ref()
+                .expect("streamed expert shard");
+            assert!(exp.is_sharded() && exp.streamed_bank);
+            assert_eq!(exp.owns_shared, r == 1);
+            assert_eq!(
+                exp.shared_intermediate,
+                (r == 1).then(|| IndexRange::new(0, shared_inter))
+            );
         }
         assert_eq!(covered, experts);
 
@@ -2114,6 +2398,7 @@ mod tests {
                         softcap: None,
                         unpadded_vocabulary: Some(vocab),
                     },
+                    input_basis: None,
                 },
                 head: None,
                 draft: None,
@@ -2129,10 +2414,14 @@ mod tests {
                 experts,
                 selected: 2,
                 intermediate: inter,
+                routed_input: None,
                 router: Router {
                     weight: w(&format!("{p}ffn_gate_inp.weight"), vec![experts, hidden]),
                     input: RouterInput::Operator,
-                    selection: ExpertSelection::TopK { bias: None },
+                    selection: ExpertSelection::TopK {
+                        bias: None,
+                        bias_space: RouterBiasSpace::Score,
+                    },
                     media_bias: None,
                     score: ScoreFunction::Softmax,
                     normalization: RouteNormalization::Sum,
@@ -2160,6 +2449,7 @@ mod tests {
                     down: w(&format!("{p}ffn_down_shexp.weight"), vec![hidden, s]),
                     gate: SharedExpertGate::None,
                     output_norm: None,
+                    input_basis: None,
                 }),
             }))
         };
@@ -2183,6 +2473,9 @@ mod tests {
                 key_heads: nk,
                 value_heads: nv,
                 width,
+                value_width: None,
+                householder_steps: 1,
+                gate_norm_order: GateNormOrder::NormBeforeGate,
                 head_mapping: RecurrentHeadMapping::Grouped,
                 convolution_width: 4,
                 query_key_value: w(&format!("{p}ssm_in.weight"), vec![ch, hidden]),
@@ -2192,6 +2485,7 @@ mod tests {
                     alpha: w(&format!("{p}ssm_alpha.weight"), vec![nv, hidden]),
                     time_bias: w(&format!("{p}ssm_dt.bias"), vec![nv]),
                     decay: w(&format!("{p}ssm_a"), vec![nv]),
+                    decay_min: None,
                 },
                 output_gate: RecurrentGate {
                     projection: GateProjection::Full(w(
@@ -2301,6 +2595,8 @@ mod tests {
             key_heads: 16,
             value_heads: 32,
             width: 128,
+            value_width: None,
+            householder_steps: None,
             tiled: false,
             uniform: true,
             total_sharded_weight_bytes: 2 << 30,
@@ -2773,6 +3069,419 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn ergo_expert_owned_allowed_while_feature_split_blocked_and_corrector_pinned_rank0() {
+        use magnitude_family_contracts::*;
+        let hidden = 512u64;
+        let vocab = 2048u64;
+        let q_heads = 8u64;
+        let kv_heads = 2u64;
+        let width = 64u64;
+        let experts = 8u64;
+        let expert_inter = 512u64;
+        let shared_inter = 512u64;
+        let w = |name: &str, shape: Vec<u64>| WeightDescriptor {
+            name: name.to_owned(),
+            shape,
+            transforms: Vec::new(),
+        };
+        let rms = |name: &str, dim: u64| RmsNorm {
+            weight: w(name, vec![dim]),
+            epsilon: 1e-6,
+        };
+        let attn = Attention {
+            heads: q_heads,
+            kv_heads,
+            width,
+            query: QueryProjection::Full(w("blk.0.attn_q.weight", vec![q_heads * width, hidden])),
+            query_keys: QueryKeys::Direct,
+            gate: AttentionGate::None,
+            query_norm: HeadNorm::None,
+            history: vec![HistorySource::visible(HistoryRows::Own(
+                RowProducer::Projected(ProjectedRows {
+                    key: w("blk.0.attn_k.weight", vec![kv_heads * width, hidden]),
+                    value: ValueSource::Projected(w(
+                        "blk.0.attn_v.weight",
+                        vec![kv_heads * width, hidden],
+                    )),
+                    key_conv: None,
+                    value_conv: None,
+                    key_norm: HeadNorm::None,
+                    value_norm: ValueNorm::None,
+                    domain: TokenDomain::Token,
+                    rounding: RowRounding::None,
+                }),
+            ))],
+            rotary: Rotary::None,
+            relative_bias: None,
+            log_scale: None,
+            scale: 1.0,
+            media_rows: MediaRowAttention::Causal,
+            sinks: AttentionSinks::None,
+            output: OutputProjection::Full(w(
+                "blk.0.attn_output.weight",
+                vec![hidden, q_heads * width],
+            )),
+        };
+        let routed = RoutedFfn {
+            experts,
+            selected: 2,
+            intermediate: expert_inter,
+            routed_input: None,
+            router: Router {
+                input: RouterInput::Operator,
+                weight: w("blk.0.ffn_gate_inp.weight", vec![experts, hidden]),
+                selection: ExpertSelection::TopK {
+                    bias: None,
+                    bias_space: RouterBiasSpace::Score,
+                },
+                media_bias: None,
+                score: ScoreFunction::Softmax,
+                normalization: RouteNormalization::Sum,
+                scale: 1.0,
+            },
+            input_basis: Some(RoutedInputBasis::Rht256 { seed: 1, layer: 0 }),
+            latent: None,
+            expert_up: FeedForwardUp::Plain {
+                activation: ActivationFunction::ReluSquared,
+                limit: None,
+                up: w(
+                    "blk.0.ffn_up_exps.weight",
+                    vec![experts, expert_inter, hidden],
+                ),
+            },
+            expert_down: w(
+                "blk.0.ffn_down_exps.weight",
+                vec![experts, hidden, expert_inter],
+            ),
+            expert_output_norm: Some(RmsNorm {
+                weight: w("blk.0.ffn_out_norm_exps.weight", vec![experts, hidden]),
+                epsilon: 1e-6,
+            }),
+            expert_scale: None,
+            shared: Some(SharedExpert {
+                intermediate: shared_inter,
+                up: FeedForwardUp::Plain {
+                    activation: ActivationFunction::ReluSquared,
+                    limit: None,
+                    up: w("blk.0.ffn_up_shexp.weight", vec![shared_inter, hidden]),
+                },
+                down: w("blk.0.ffn_down_shexp.weight", vec![hidden, shared_inter]),
+                gate: SharedExpertGate::None,
+                output_norm: Some(rms("blk.0.ffn_out_norm_shexp.weight", hidden)),
+                input_basis: None,
+            }),
+        };
+        let def = ModelDefinition {
+            family: FamilyId("ergo".to_owned()),
+            artifact_identity: PackageIdentity {
+                target: ArtifactIdentity([0; 32]),
+                projector: None,
+            },
+            inputs: InputSemantics { coordinate_axes: 1 },
+            decoder: Decoder {
+                hidden,
+                vocabulary: vocab,
+                context_limit: 4096,
+                activation_dtype: ActivationDType::BF16,
+                residual: ResidualForm::Single,
+                entry: EntryForm {
+                    embedding: w("token_embd.weight", vec![vocab, hidden]),
+                    scale: EmbeddingScale::Unit,
+                    norm: None,
+                    per_layer: None,
+                },
+                blocks: vec![Block {
+                    transition: None,
+                    sublayers: vec![
+                        Sublayer {
+                            input: InputNorm::Rms(rms("blk.0.attn_norm.weight", hidden)),
+                            op: Operator::Attention(Box::new(attn)),
+                            post_conv: None,
+                            output: OutputForm::Residual,
+                        },
+                        Sublayer {
+                            input: InputNorm::Rms(rms("blk.0.ffn_norm.weight", hidden)),
+                            op: Operator::RoutedFfn(Box::new(routed)),
+                            post_conv: None,
+                            output: OutputForm::Residual,
+                        },
+                    ],
+                }],
+                exit: ExitForm {
+                    norm: ExitNorm::Rms(rms("output_norm.weight", hidden)),
+                    output: w("output.weight", vec![vocab, hidden]),
+                    softcap: None,
+                    unpadded_vocabulary: Some(vocab),
+                },
+                input_basis: None,
+            },
+            head: None,
+            draft: None,
+            vision: None,
+        };
+        def.validate().expect("ergo fixture valid");
+
+        let link = LinkCurve::single_regime(InterconnectKind::NvLink, 0.0, 1e12, 0.0);
+        let gpu = DeviceCapability::measured(1.79e12, 209e12, 30 << 30, 12e-6);
+        let geom = ModelGeometry::dense(hidden, 2048, kv_heads, q_heads, 40, vocab, 0.5, 256);
+        let mut placement = solve_placement(&PlacementInput::two_device(
+            [gpu.clone(), gpu],
+            link,
+            geom,
+            2 << 30,
+            WorkloadPrior::default(),
+        ))
+        .expect("2-gpu placement");
+        placement.full_model_overlap_funded = false;
+
+        // 1. Resident ExpertOwned MUST shard Ergo (full intermediate, full Rht256,
+        //    per-expert output norm sliced along axis 0, shared expert on shared_owner).
+        placement.expert_placement = ExpertPlacement::ExpertOwned {
+            expert_ranges: vec![IndexRange::new(0, 4), IndexRange::new(4, 8)],
+            shared_owner: Some(1),
+        };
+        let eo_plan =
+            MeshShardPlan::from_definition(&def, &placement).expect("ergo ExpertOwned plan");
+        for r in 0..2 {
+            let exp = eo_plan.ranks[r].expert.as_ref().expect("expert shard");
+            assert!(exp.is_sharded(), "Ergo ExpertOwned must shard rank {r}");
+            assert_eq!(
+                exp.expert_output_norm_slice(),
+                AxisSlice::Rows {
+                    start: (r as u64) * 4,
+                    len: 4
+                }
+            );
+            assert_eq!(exp.owns_shared, r == 1);
+        }
+        // WeightScope::CorrectorLayer(_) must live strictly on rank 0.
+        let corr_role = WeightRole {
+            scope: WeightScope::CorrectorLayer(0),
+            kind: WeightKind::Corrector(CorrectorWeight::OutputNorm),
+        };
+        assert_eq!(eo_plan.weight_slice_for(corr_role, 0), Some(AxisSlice::Full));
+        assert_eq!(eo_plan.weight_slice_for(corr_role, 1), None);
+
+        // 2. FeatureSplit must remain blocked for Ergo (non-linear output norm / Rht256).
+        placement.expert_placement = ExpertPlacement::FeatureSplit {
+            ranges: vec![IndexRange::new(0, 256), IndexRange::new(256, 512)],
+            shared_ranges: vec![IndexRange::new(0, 256), IndexRange::new(256, 512)],
+        };
+        let fs_plan =
+            MeshShardPlan::from_definition(&def, &placement).expect("ergo FeatureSplit fallback");
+        for r in 0..2 {
+            assert!(!fs_plan.ranks[r].expert.as_ref().unwrap().is_sharded());
+        }
+
+        // 3. Shared-only input_basis must also block FeatureSplit even when routed experts have no basis/norm.
+        let mut shared_basis_def = def.clone();
+        if let Operator::RoutedFfn(ref mut rffn) = shared_basis_def.decoder.blocks[0].sublayers[1].op {
+            rffn.input_basis = None;
+            rffn.expert_output_norm = None;
+            let shared = rffn.shared.as_mut().unwrap();
+            shared.output_norm = None;
+            shared.input_basis = Some(InputBasis::Wht256);
+        }
+        let shared_fs_plan = MeshShardPlan::from_definition(&shared_basis_def, &placement)
+            .expect("shared input_basis FeatureSplit fallback");
+        for r in 0..2 {
+            assert!(!shared_fs_plan.ranks[r].expert.as_ref().unwrap().is_sharded());
+        }
+
+        // 4. Custom-seed Rht256 decoder input_basis forbids TP Cols sharding, while universal
+        //    RHT256_FIXED_SEED and Wht256 remain allowed.
+        let mut custom_basis_def = def.clone();
+        custom_basis_def.decoder.input_basis = Some(InputBasis::Rht256 { seed: 0x1234 });
+        assert!(
+            MeshShardPlan::from_definition(&custom_basis_def, &placement).is_err(),
+            "custom-seed Rht256 must forbid TP K-sharding"
+        );
+
+        let mut fixed_basis_def = def.clone();
+        fixed_basis_def.decoder.input_basis = Some(InputBasis::Rht256 {
+            seed: magnitude_kernels::constants::RHT_FIXED_SEED as u64,
+        });
+        MeshShardPlan::from_definition(&fixed_basis_def, &placement)
+            .expect("universal fixed-seed Rht256 must allow TP sharding");
+
+        let mut wht_basis_def = def;
+        wht_basis_def.decoder.input_basis = Some(InputBasis::Wht256);
+        MeshShardPlan::from_definition(&wht_basis_def, &placement)
+            .expect("Wht256 must allow TP sharding");
+    }
+
+    #[test]
+    fn heterogeneous_dense_ffn_layers_shard_per_layer_without_truncation() {
+        use crate::mesh::shard_model_definition;
+        use magnitude_family_contracts::*;
+        let hidden = 512u64;
+        let vocab = 2048u64;
+        let q_heads = 8u64;
+        let kv_heads = 2u64;
+        let width = 64u64;
+        let w = |name: &str, shape: Vec<u64>| WeightDescriptor {
+            name: name.to_owned(),
+            shape,
+            transforms: Vec::new(),
+        };
+        let rms = |name: &str, dim: u64| RmsNorm {
+            weight: w(name, vec![dim]),
+            epsilon: 1e-6,
+        };
+        let make_block = |idx: usize, inter: u64| {
+            let p = format!("blk.{idx}.");
+            Block {
+                transition: None,
+                sublayers: vec![
+                    Sublayer {
+                        input: InputNorm::Rms(rms(&format!("{p}attn_norm.weight"), hidden)),
+                        op: Operator::Attention(Box::new(Attention {
+                            heads: q_heads,
+                            kv_heads,
+                            width,
+                            query: QueryProjection::Full(w(
+                                &format!("{p}attn_q.weight"),
+                                vec![q_heads * width, hidden],
+                            )),
+                            query_keys: QueryKeys::Direct,
+                            gate: AttentionGate::None,
+                            query_norm: HeadNorm::None,
+                            history: vec![HistorySource::visible(HistoryRows::Own(
+                                RowProducer::Projected(ProjectedRows {
+                                    key: w(
+                                        &format!("{p}attn_k.weight"),
+                                        vec![kv_heads * width, hidden],
+                                    ),
+                                    value: ValueSource::Projected(w(
+                                        &format!("{p}attn_v.weight"),
+                                        vec![kv_heads * width, hidden],
+                                    )),
+                                    key_conv: None,
+                                    value_conv: None,
+                                    key_norm: HeadNorm::None,
+                                    value_norm: ValueNorm::None,
+                                    domain: TokenDomain::Token,
+                                    rounding: RowRounding::None,
+                                }),
+                            ))],
+                            rotary: Rotary::None,
+                            relative_bias: None,
+                            log_scale: None,
+                            scale: 1.0,
+                            media_rows: MediaRowAttention::Causal,
+                            sinks: AttentionSinks::None,
+                            output: OutputProjection::Full(w(
+                                &format!("{p}attn_output.weight"),
+                                vec![hidden, q_heads * width],
+                            )),
+                        })),
+                        post_conv: None,
+                        output: OutputForm::Residual,
+                    },
+                    Sublayer {
+                        input: InputNorm::Rms(rms(&format!("{p}ffn_norm.weight"), hidden)),
+                        op: Operator::DenseFfn(Box::new(DenseFfn {
+                            intermediate: inter,
+                            up: FeedForwardUp::Gated {
+                                activation: ActivationFunction::Silu,
+                                limit: None,
+                                gate: w(&format!("{p}ffn_gate.weight"), vec![inter, hidden]),
+                                up: w(&format!("{p}ffn_up.weight"), vec![inter, hidden]),
+                            },
+                            down: w(&format!("{p}ffn_down.weight"), vec![hidden, inter]),
+                        })),
+                        post_conv: None,
+                        output: OutputForm::Residual,
+                    },
+                ],
+            }
+        };
+        let def = ModelDefinition {
+            family: FamilyId("gemma4-hetero-ffn".to_owned()),
+            artifact_identity: PackageIdentity {
+                target: ArtifactIdentity([0; 32]),
+                projector: None,
+            },
+            inputs: InputSemantics { coordinate_axes: 1 },
+            decoder: Decoder {
+                hidden,
+                vocabulary: vocab,
+                context_limit: 4096,
+                activation_dtype: ActivationDType::BF16,
+                residual: ResidualForm::Single,
+                entry: EntryForm {
+                    embedding: w("token_embd.weight", vec![vocab, hidden]),
+                    scale: EmbeddingScale::Unit,
+                    norm: None,
+                    per_layer: None,
+                },
+                blocks: vec![make_block(0, 1024), make_block(1, 2048)],
+                exit: ExitForm {
+                    norm: ExitNorm::Rms(rms("output_norm.weight", hidden)),
+                    output: w("output.weight", vec![vocab, hidden]),
+                    softcap: None,
+                    unpadded_vocabulary: Some(vocab),
+                },
+                input_basis: None,
+            },
+            head: None,
+            draft: None,
+            vision: None,
+        };
+        def.validate().expect("hetero dense ffn valid");
+
+        let link = LinkCurve::single_regime(InterconnectKind::NvLink, 0.0, 1e12, 0.0);
+        let gpu = DeviceCapability::measured(1.79e12, 209e12, 30 << 30, 12e-6);
+        let geom = ModelGeometry::dense(hidden, 1024, kv_heads, q_heads, 40, vocab, 0.5, 256);
+        let mut placement = solve_placement(&PlacementInput::two_device(
+            [gpu.clone(), gpu],
+            link,
+            geom,
+            2 << 30,
+            WorkloadPrior::default(),
+        ))
+        .expect("2-gpu placement");
+        placement.full_model_overlap_funded = false;
+
+        let plan = MeshShardPlan::from_definition(&def, &placement).expect("hetero ffn plan");
+        let b0_scope = WeightScope::TargetSublayer(SublayerIndex { block: 0, sublayer: 1 });
+        let b1_scope = WeightScope::TargetSublayer(SublayerIndex { block: 1, sublayer: 1 });
+        assert_eq!(
+            plan.weight_slice_for(WeightRole { scope: b0_scope, kind: WeightKind::DenseGate }, 0),
+            Some(AxisSlice::Rows { start: 0, len: 512 })
+        );
+        assert_eq!(
+            plan.weight_slice_for(WeightRole { scope: b0_scope, kind: WeightKind::DenseGate }, 1),
+            Some(AxisSlice::Rows { start: 512, len: 512 })
+        );
+        // Layer 1 is double-wide (2048): each rank must slice 1024 rows, covering [0..2048)!
+        assert_eq!(
+            plan.weight_slice_for(WeightRole { scope: b1_scope, kind: WeightKind::DenseGate }, 0),
+            Some(AxisSlice::Rows { start: 0, len: 1024 })
+        );
+        assert_eq!(
+            plan.weight_slice_for(WeightRole { scope: b1_scope, kind: WeightKind::DenseGate }, 1),
+            Some(AxisSlice::Rows { start: 1024, len: 1024 })
+        );
+        assert_eq!(
+            plan.weight_slice_for(WeightRole { scope: b1_scope, kind: WeightKind::DenseDown }, 1),
+            Some(AxisSlice::Cols { start: 1024, len: 1024 })
+        );
+        for rank in 0..2 {
+            let sharded = shard_model_definition(&def, &plan, rank).expect("shard def");
+            let Operator::DenseFfn(b0) = &sharded.decoder.blocks[0].sublayers[1].op else {
+                panic!("expected dense ffn block 0");
+            };
+            let Operator::DenseFfn(b1) = &sharded.decoder.blocks[1].sublayers[1].op else {
+                panic!("expected dense ffn block 1");
+            };
+            assert_eq!(b0.intermediate, 512);
+            assert_eq!(b1.intermediate, 1024);
+            assert_eq!(b1.down.shape, vec![hidden, 1024]);
         }
     }
 }

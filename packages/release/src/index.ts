@@ -7,6 +7,7 @@ export { isValidVersion, isNewerVersion, releaseChannelOf } from "./client-updat
 export * from "./client-update/desktop"
 export * from "./contracts"
 export * from "./errors"
+export * from "./network-error"
 export * from "./executables"
 export * from "./inference-installation"
 export * from "./targets"

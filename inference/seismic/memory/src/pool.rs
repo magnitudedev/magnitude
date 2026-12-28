@@ -232,6 +232,9 @@ pub enum SizingError {
     /// The block's bytes overflow a `u64`, or hold more than `u32::MAX`
     /// granules.
     Overflow,
+    /// Even a minimum block or the absent granule exceeds the device's
+    /// `max_allocation` limit (`NativeAllocations::max_allocation`).
+    ExceedsMaxAllocation,
 }
 
 /// A pool's block ([`block_bytes`]).
@@ -292,42 +295,141 @@ fn gcd(mut a: u64, mut b: u64) -> u64 {
 /// sizes a return. Where the backend bounds no count and rounds nothing a
 /// block is one granule.
 pub fn block_bytes(sizing: BlockSizing) -> Result<BlockSize, SizingError> {
-    let BlockSizing { granule, allocations: NativeAllocations { least, granularity } } = sizing;
+    block_bytes_for_capacity(sizing, None)
+}
+
+/// Like [`block_bytes`], additionally accounting for a pool's finite ceiling
+/// `max_granules` (`Some(cap)` with `cap > 0`).
+///
+/// A block of `g` granules (`bytes = g * granule`, `held = ceil(bytes / granularity) * granularity`)
+/// incurs two wastes in a pool holding up to `cap` granules:
+/// 1. Internal rounding waste across the pool: `cap * (held - bytes) / g`.
+/// 2. Trailing partial-block tail waste (and resize step granularity): `held / 2`.
+///
+/// Minimizing `cap * (held - bytes) / g + held / 2` over blocks up to
+/// `min(most, cap)` avoids allocating huge LCM blocks (e.g. 64–128 MiB per pool
+/// across 17 mixed-quant pools) that strand hundreds of MiB of VRAM in unused
+/// trailing blocks, while reducing cleanly to [`block_bytes`] when
+/// `max_granules` is `None`.
+/// Upper cap on the soft block size lifted by `NativeAllocations::target_pool_objects`
+/// for large finite-capacity pools (matches `FIRST_BLOCK_BYTES`, 64 MiB), so
+/// WDDM large-pool BDA packing never bloats a single block beyond 64 MiB.
+const LARGE_POOL_PACKING_CAP_BYTES: u64 = 64 << 20;
+
+pub fn block_bytes_for_capacity(
+    sizing: BlockSizing,
+    max_granules: Option<u64>,
+) -> Result<BlockSize, SizingError> {
+    let BlockSizing {
+        granule,
+        allocations:
+            NativeAllocations {
+                least,
+                granularity,
+                max_allocation,
+                target_pool_objects,
+            },
+    } = sizing;
     if granule == 0 || granularity == 0 {
         return Err(SizingError::NoGranule);
+    }
+    if max_allocation == 0 {
+        return Err(SizingError::ExceedsMaxAllocation);
     }
     let absent = granule
         .max(least)
         .checked_next_multiple_of(granularity)
         .ok_or(SizingError::Overflow)?;
+    if absent > max_allocation {
+        return Err(SizingError::ExceedsMaxAllocation);
+    }
     let held = |granules: u64| {
         granules
             .checked_mul(granule)
             .and_then(|bytes| Some(BlockSize { bytes, held: bytes.checked_next_multiple_of(granularity)?, absent }))
     };
-    let fewest = least.max(granule).div_ceil(granule);
+    let mut fewest = least.max(granule).div_ceil(granule);
+    let max_held = (max_allocation / granularity) * granularity;
+    let max_granules_by_limit = max_held / granule;
+    if max_granules_by_limit == 0 || fewest > max_granules_by_limit {
+        return Err(SizingError::ExceedsMaxAllocation);
+    }
+    let cap = max_granules.filter(|&n| n > 0);
+    if let Some(cap) = cap {
+        if target_pool_objects > 0 {
+            let packed = cap.div_ceil(target_pool_objects);
+            let soft_cap_granules = (LARGE_POOL_PACKING_CAP_BYTES / granule).max(1);
+            fewest = fewest.max(packed.min(soft_cap_granules).min(max_granules_by_limit));
+        }
+    }
     let unit = least.max(granularity);
-    let most = (unit.checked_mul(MAX_BLOCK_UNITS).ok_or(SizingError::Overflow)? / granule).max(fewest);
+    let span_most = match unit.checked_mul(MAX_BLOCK_UNITS) {
+        Some(span) => span / granule,
+        None if max_allocation < u64::MAX => max_granules_by_limit,
+        None => return Err(SizingError::Overflow),
+    };
+    let most = match cap {
+        Some(cap) => span_most.min(max_granules_by_limit).min(cap.max(fewest)).max(fewest),
+        None => span_most.min(max_granules_by_limit).max(fewest),
+    };
     let mut best: Option<BlockSize> = None;
     let mut consider = |granules: u64| -> Result<(), SizingError> {
+        if granules < fewest {
+            return Ok(());
+        }
         let block = held(granules).ok_or(SizingError::Overflow)?;
-        let waste = block.held - block.bytes;
-        // Least waste per granule: `waste / granules` below the best's.
-        let better = best.is_none_or(|best| {
-            u128::from(waste) * u128::from(best.granules(granule)) < u128::from(best.held - best.bytes) * u128::from(granules)
-        });
+        let better = match (best, cap) {
+            (None, _) => true,
+            (Some(best), None) => {
+                // Least internal rounding waste per granule: `waste / granules`.
+                let waste = block.held - block.bytes;
+                u128::from(waste) * u128::from(best.granules(granule))
+                    < u128::from(best.held - best.bytes) * u128::from(granules)
+            }
+            (Some(best), Some(cap)) => {
+                // Least total expected waste:
+                // `cap * (held - bytes) / g + held / 2`
+                // = `(2 * cap * (held - bytes) + held * g) / (2 * g)`.
+                let cap_w = u128::from(cap.min(1u64 << 40));
+                let best_g = best.granules(granule);
+                let cand_num = 2u128 * cap_w * u128::from(block.held - block.bytes)
+                    + u128::from(block.held) * u128::from(granules);
+                let best_num = 2u128 * cap_w * u128::from(best.held - best.bytes)
+                    + u128::from(best.held) * u128::from(best_g);
+                let lhs = cand_num * u128::from(best_g);
+                let rhs = best_num * u128::from(granules);
+                lhs < rhs || (lhs == rhs && granules < best_g)
+            }
+        };
         if better {
             best = Some(block);
         }
         Ok(())
     };
-    let step = granularity / gcd(granule, granularity);
-    if let Some(exact) = fewest.checked_next_multiple_of(step).filter(|&g| g <= most) {
-        consider(exact)?;
+    if cap.is_none() {
+        let step = granularity / gcd(granule, granularity);
+        if let Some(exact) = fewest.checked_next_multiple_of(step).filter(|&g| g <= most) {
+            consider(exact)?;
+        } else {
+            // For each granularity multiple `k * granularity`, waste per granule
+            // `(k * granularity) / g - granule` is strictly decreasing in `g`, so
+            // the unique optimum for that `k` is `g = min(most, (k * granularity) / granule)`.
+            let k_min = held(fewest).ok_or(SizingError::Overflow)?.held / granularity;
+            let k_max = held(most).ok_or(SizingError::Overflow)?.held / granularity;
+            if k_max - k_min <= most - fewest {
+                for k in k_min..=k_max {
+                    consider(((k * granularity) / granule).min(most))?;
+                }
+            } else {
+                for granules in fewest..=most {
+                    consider(granules)?;
+                }
+            }
+        }
+    } else if held(fewest).is_some_and(|b| b.held == b.bytes) {
+        // Zero rounding waste at the smallest legal block minimizes both terms.
+        consider(fewest)?;
     } else {
-        // For each granularity multiple `k * granularity`, waste per granule
-        // `(k * granularity) / g - granule` is strictly decreasing in `g`, so
-        // the unique optimum for that `k` is `g = min(most, (k * granularity) / granule)`.
         let k_min = held(fewest).ok_or(SizingError::Overflow)?.held / granularity;
         let k_max = held(most).ok_or(SizingError::Overflow)?.held / granularity;
         if k_max - k_min <= most - fewest {
@@ -490,6 +592,19 @@ impl<B: Blocks, H: Copy + std::fmt::Debug> GranulePool<B, H> {
             Granule::Held(holder) => Some(holder),
             Granule::Free { .. } | Granule::Fenced => None,
         }
+    }
+
+    /// Rebind an already-held `granule` to a new `holder` (e.g. a zero-copy
+    /// slot permutation within the same store).
+    ///
+    /// # Panics
+    /// Where `granule` is not currently held.
+    pub fn rebind_holder(&mut self, granule: GranuleId, holder: H) {
+        assert!(
+            self.holder(granule).is_some(),
+            "invariant violated: rebinding unheld granule {granule:?}"
+        );
+        *self.slot(granule) = Granule::Held(holder);
     }
 
     /// The completions released granules still wait for, which a claim that

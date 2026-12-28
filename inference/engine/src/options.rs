@@ -368,7 +368,7 @@ impl ResolvedModelPolicy {
         fronts: bool,
         max_verify: usize,
     ) -> Result<Arc<dyn Method>, String> {
-        self.factory_for_domain(artifact_identity, fronts, max_verify, None)
+        self.factory_for_domain(artifact_identity, fronts, max_verify, None, false, None)
     }
 
     pub fn factory_for_domain(
@@ -376,47 +376,56 @@ impl ResolvedModelPolicy {
         artifact_identity: &str,
         fronts: bool,
         max_verify: usize,
-        defer_prefill_priming: Option<usize>,
+        max_entry_rows: Option<usize>,
+        defer_prefill_priming: bool,
+        head_window: Option<usize>,
     ) -> Result<Arc<dyn Method>, String> {
         if fronts {
             let ResolvedMethod::Mtp { history, .. } = self.method else {
                 return Err("a load fronts only through its MTP head".into());
             };
-            return Ok(Arc::new(mtp(history, artifact_identity, self.method.proposals())?.fronting()?));
+            let mut method = mtp(history, artifact_identity, self.method.proposals())?.fronting()?;
+            if let Some(cap) = max_entry_rows {
+                method = method.with_max_entry_rows(cap);
+            }
+            return Ok(Arc::new(method));
         }
         match (self.method, self.draft_policy) {
-            (ResolvedMethod::Mtp { history, .. }, Some(policy)) => {
+            (ResolvedMethod::Mtp { history, .. }, policy) => {
                 let mut method = mtp(history, artifact_identity, self.method.proposals())?;
-                if let Some(chunk) = defer_prefill_priming {
-                    method = method.with_deferred_prefill_priming(chunk);
+                if let Some(cap) = max_entry_rows {
+                    method = if defer_prefill_priming {
+                        method.with_deferred_prefill_priming(cap)
+                    } else {
+                        method.with_max_entry_rows(cap)
+                    };
                 }
                 Ok(Arc::new(match policy {
-                    DraftPolicy::Fixed(budget) => method.with_budget(budget)?,
-                    DraftPolicy::Adaptive => method.adaptive(),
+                    Some(DraftPolicy::Fixed(budget)) => method.with_budget(budget)?,
+                    Some(DraftPolicy::Adaptive) => method.adaptive(),
+                    None => method,
                 }))
             }
-            (ResolvedMethod::DFlash { .. }, Some(policy)) => {
+            (ResolvedMethod::DFlash { .. }, policy) => {
                 let proposals = self.method.proposals();
                 let mut method = DFlash::new(artifact_identity, proposals)?;
-                if let Some(chunk) = defer_prefill_priming {
-                    method = method.with_deferred_prefill_priming(chunk);
+                if let Some(window) = head_window {
+                    method = method.with_history_window(window);
+                }
+                if let Some(cap) = max_entry_rows {
+                    method = if defer_prefill_priming {
+                        method.with_deferred_prefill_priming(cap)
+                    } else {
+                        method.with_max_entry_rows(cap)
+                    };
                 }
                 Ok(Arc::new(match policy {
-                    DraftPolicy::Fixed(budget) => method.with_budget(budget)?,
-                    DraftPolicy::Adaptive => method
+                    Some(DraftPolicy::Fixed(budget)) => method.with_budget(budget)?,
+                    Some(DraftPolicy::Adaptive) => method
                         .with_max_verify_proposals(max_verify.max(proposals))?
                         .adaptive(),
+                    None => method,
                 }))
-            }
-            (ResolvedMethod::Mtp { history, .. }, None) if defer_prefill_priming.is_some() => {
-                let method = mtp(history, artifact_identity, self.method.proposals())?
-                    .with_deferred_prefill_priming(defer_prefill_priming.unwrap());
-                Ok(Arc::new(method))
-            }
-            (ResolvedMethod::DFlash { .. }, None) if defer_prefill_priming.is_some() => {
-                let method = DFlash::new(artifact_identity, self.method.proposals())?
-                    .with_deferred_prefill_priming(defer_prefill_priming.unwrap());
-                Ok(Arc::new(method))
             }
             _ => self.method.factory(artifact_identity),
         }
@@ -594,6 +603,11 @@ pub struct ExecutionManifest {
     /// stamped onto the manifest before Prepare/Load so both tune and execute
     /// the exact same form. `None` when not yet decided.
     pub plan_form: Option<magnitude_executor::PlanForm>,
+    /// User-configured RAM/VRAM limits overlaid onto the worker's device catalog
+    /// so service assessment, preview, and worker runtime enforcement share the
+    /// exact same limits.
+    #[serde(default)]
+    pub memory_limits: seismic::MemoryLimits,
 }
 
 fn canonical_device_for_selection(selection: &DeviceSelection) -> Option<DeviceRequest> {
@@ -650,6 +664,7 @@ impl<'de> serde::Deserialize<'de> for ExecutionManifest {
             "tuning",
             "tuning_trace",
             "plan_form",
+            "memory_limits",
         ];
 
         enum Field {
@@ -666,6 +681,7 @@ impl<'de> serde::Deserialize<'de> for ExecutionManifest {
             Tuning,
             TuningTrace,
             PlanForm,
+            MemoryLimits,
             Ignore,
         }
 
@@ -694,6 +710,7 @@ impl<'de> serde::Deserialize<'de> for ExecutionManifest {
                             "tuning" => Field::Tuning,
                             "tuning_trace" => Field::TuningTrace,
                             "plan_form" => Field::PlanForm,
+                            "memory_limits" => Field::MemoryLimits,
                             _ => Field::Ignore,
                         })
                     }
@@ -751,6 +768,7 @@ impl<'de> serde::Deserialize<'de> for ExecutionManifest {
                 let plan_form = seq
                     .next_element()?
                     .ok_or_else(|| de::Error::invalid_length(12, &self))?;
+                let memory_limits = seq.next_element()?.unwrap_or_default();
                 let device_selection = reconcile_device_selection(device, device_selection)
                     .map_err(de::Error::custom)?;
                 Ok(ExecutionManifest {
@@ -767,6 +785,7 @@ impl<'de> serde::Deserialize<'de> for ExecutionManifest {
                     tuning,
                     tuning_trace,
                     plan_form,
+                    memory_limits,
                 })
             }
 
@@ -784,6 +803,7 @@ impl<'de> serde::Deserialize<'de> for ExecutionManifest {
                 let mut tuning = None;
                 let mut tuning_trace = None;
                 let mut plan_form = None;
+                let mut memory_limits = None;
 
                 while let Some(key) = map.next_key()? {
                     match key {
@@ -865,6 +885,12 @@ impl<'de> serde::Deserialize<'de> for ExecutionManifest {
                             }
                             plan_form = Some(map.next_value()?);
                         }
+                        Field::MemoryLimits => {
+                            if memory_limits.is_some() {
+                                return Err(de::Error::duplicate_field("memory_limits"));
+                            }
+                            memory_limits = Some(map.next_value()?);
+                        }
                         Field::Ignore => {
                             let _: IgnoredAny = map.next_value()?;
                         }
@@ -890,6 +916,7 @@ impl<'de> serde::Deserialize<'de> for ExecutionManifest {
                 let tuning = tuning.ok_or_else(|| de::Error::missing_field("tuning"))?;
                 let tuning_trace = tuning_trace.unwrap_or(None);
                 let plan_form = plan_form.unwrap_or(None);
+                let memory_limits = memory_limits.unwrap_or_default();
 
                 Ok(ExecutionManifest {
                     package,
@@ -905,6 +932,7 @@ impl<'de> serde::Deserialize<'de> for ExecutionManifest {
                     tuning,
                     tuning_trace,
                     plan_form,
+                    memory_limits,
                 })
             }
         }
@@ -1073,7 +1101,14 @@ impl ExecutionManifest {
             tuning: TuningSettings::STANDARD,
             tuning_trace: None,
             plan_form: None,
+            memory_limits: seismic::MemoryLimits::default(),
         })
+    }
+
+    /// Return a copy of this manifest stamped with configured [`seismic::MemoryLimits`].
+    pub fn with_memory_limits(mut self, memory_limits: seismic::MemoryLimits) -> Self {
+        self.memory_limits = memory_limits;
+        self
     }
 
     /// Return a copy of this manifest stamped with the decided [`PlanForm`].
@@ -1339,6 +1374,7 @@ pub(crate) mod tests {
                     softcap: None,
                     unpadded_vocabulary: None,
                 },
+                input_basis: None,
             },
             head,
             vision: None,
@@ -1589,6 +1625,7 @@ pub(crate) mod tests {
                 block_size: 4,
                 mask: DraftMask::Token(TokenId(7)),
                 layout: BlockLayout::MaskSlots,
+                input_basis: None,
             }),
             ..definition(true)
         }

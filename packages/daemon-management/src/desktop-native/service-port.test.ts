@@ -2,7 +2,13 @@ import { createServer } from "node:http"
 import { Effect, Either, Option } from "effect"
 import { expect, it } from "vitest"
 import { OwnedChildSpawner, OwnedChildSpawnFailed } from "./owned-child"
-import { occupiedMessage, requireServicePort, servicePortLingering } from "./service-port"
+import {
+  classifyServicePortFailure,
+  formatServicePortFailure,
+  occupiedMessage,
+  requireServicePort,
+  servicePortLingering,
+} from "./service-port"
 
 const command = { output: "DiagnosticTail" as const, logFile: Option.none(), executable: "test-service", arguments: [], environment: {} }
 const reachedChild = new OwnedChildSpawnFailed({ executable: command.executable, message: "Reached child creation" })
@@ -87,4 +93,63 @@ it("does not take a free port or a listening one for a port that is still being 
     yield* Effect.async<void>(resume => { server.close(() => resume(Effect.void)) })
     expect(yield* servicePortLingering(port)).toBe(false)
   })))
+})
+
+it("classifies Windows EACCES with no listener as access denied / reserved range, never port-in-use", async () => {
+  const status = await Effect.runPromise(classifyServicePortFailure(Option.some("EACCES"), {
+    platform: "win32",
+    accepts: Effect.succeed(false),
+    servedByMagnitude: Effect.succeed(false),
+  }))
+  expect(status).toEqual({ _tag: "AccessDenied" })
+  const message = formatServicePortFailure(10100, status, "win32")
+  expect(message).toContain("WSAEACCES 10013")
+  expect(message).toContain("netsh int ipv4 show excludedportrange protocol=tcp")
+  expect(message).toContain("MAGNITUDE_PORT")
+  expect(message).toContain("network.port")
+  expect(message.toLowerCase()).not.toContain("in use")
+})
+
+it("still detects another Magnitude server on Windows EACCES when the port accepts connections", async () => {
+  const status = await Effect.runPromise(classifyServicePortFailure(Option.some("EACCES"), {
+    platform: "win32",
+    accepts: Effect.succeed(true),
+    servedByMagnitude: Effect.succeed(true),
+  }))
+  expect(status).toEqual({ _tag: "Occupied", magnitude: true })
+  const message = formatServicePortFailure(10100, status, "win32")
+  expect(message).toContain("Another Magnitude server is already running")
+  expect(message).toContain("nssm stop Magnitude")
+})
+
+it("classifies Windows EACCES with an active non-Magnitude listener as occupied by another program", async () => {
+  const status = await Effect.runPromise(classifyServicePortFailure(Option.some("EACCES"), {
+    platform: "win32",
+    accepts: Effect.succeed(true),
+    servedByMagnitude: Effect.succeed(false),
+  }))
+  expect(status).toEqual({ _tag: "Occupied", magnitude: false })
+  const message = formatServicePortFailure(10100, status, "win32")
+  expect(message).toContain("Port 10100 is already in use by another program")
+  expect(message).toContain("MAGNITUDE_PORT")
+})
+
+it("classifies EADDRINUSE as occupied and non-Windows EACCES as access denied", async () => {
+  const inUse = await Effect.runPromise(classifyServicePortFailure(Option.some("EADDRINUSE"), {
+    platform: "linux",
+    accepts: Effect.succeed(true),
+    servedByMagnitude: Effect.succeed(false),
+  }))
+  expect(inUse).toEqual({ _tag: "Occupied", magnitude: false })
+  expect(formatServicePortFailure(10100, inUse, "linux")).toContain("Port 10100 is already in use")
+
+  const unixDenied = await Effect.runPromise(classifyServicePortFailure(Option.some("EACCES"), {
+    platform: "linux",
+    accepts: Effect.succeed(false),
+    servedByMagnitude: Effect.succeed(false),
+  }))
+  expect(unixDenied).toEqual({ _tag: "AccessDenied" })
+  const message = formatServicePortFailure(80, unixDenied, "linux")
+  expect(message).toContain("EACCES")
+  expect(message.toLowerCase()).not.toContain("in use")
 })

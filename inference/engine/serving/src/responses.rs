@@ -13,7 +13,7 @@ use std::task::{Context, Poll};
 
 use axum::Json;
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::{Extension, State};
 use axum::extract::rejection::JsonRejection;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade, close_code};
 use axum::http::HeaderMap;
@@ -25,11 +25,11 @@ use futures_util::{SinkExt, Stream, StreamExt};
 use futures_util::stream::SplitSink;
 use magnitude_chat::output::{Completion, Output, OutputEvent, Progress, Termination};
 use magnitude_chat::request::{
-    AssistantTurn, Conversation, Entry, GenerationControls, OutputFormat, PromptCache,
-    ToolCall, ToolDefinition, ToolExchange, ToolResultPart, Tools, UserPart,
+    AssistantTurn, Conversation, Entry, OutputFormat, PromptCache, ToolCall, ToolDefinition,
+    ToolExchange, ToolResultPart, Tools, UserPart,
 };
 use magnitude_chat::schema::JsonSchema;
-use magnitude_chat::{ChatInput, EndOfGeneration, GenerationRequest, ReasoningIntent, ToolChoice};
+use magnitude_chat::{ChatInput, EndOfGeneration, ReasoningIntent, ToolChoice};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use tokio::sync::{mpsc, oneshot};
@@ -42,9 +42,12 @@ use crate::chat::{
     progress_value,
 };
 use crate::error::{ApiError, ApiErrorBody, ErrorResponse, ServingError};
-use crate::sampling::{SamplingRequest, sampling};
+use crate::sampling::{PreparedGenerationRequest, SamplingRequest, validate_sampling};
 use crate::source::{GenerationEvent, GenerationStream, LoadProgress, ModelLoadProgress};
-use crate::{Serving, include_progress, media, unix_timestamp, wire, with_request_id};
+use crate::{
+    STREAM_KEEPALIVE_INTERVAL, Serving, include_progress, is_shutdown, media, or_shutdown,
+    shutdown_triggered, unix_timestamp, until_shutdown, wire, with_request_id,
+};
 
 pub use schema::{
     FunctionCallOutput, FunctionCallOutputPart, IncompleteDetails, ResponseCompactionInput,
@@ -97,7 +100,9 @@ mod schema {
 
     #[derive(Debug, Deserialize, ToSchema)]
     pub struct ResponseCreateRequest {
-        pub model: String,
+        #[serde(default)]
+        #[schema(nullable = false)]
+        pub model: Option<String>,
         pub input: ResponseInput,
         pub instructions: Option<String>,
         pub max_output_tokens: Option<u32>,
@@ -725,6 +730,7 @@ pub(crate) struct StreamProjector {
     tool_calls: Vec<ProjectedToolCall>,
     projection: ResponseProjection,
     concluded: oneshot::Sender<Vec<Value>>,
+    last_sent: tokio::time::Instant,
 }
 
 /// The stream consumer is gone; the generation is dropped (cancelled).
@@ -752,7 +758,12 @@ impl StreamProjector {
             tool_calls: Vec::new(),
             projection,
             concluded,
+            last_sent: tokio::time::Instant::now(),
         }
+    }
+
+    pub(crate) fn set_model(&mut self, model: String) {
+        self.model = model;
     }
 
     fn next_output_index(&mut self) -> usize {
@@ -780,15 +791,21 @@ impl StreamProjector {
     }
 
     async fn send(
-        &self,
+        &mut self,
         event_type: &'static str,
         mut data: Map<String, Value>,
     ) -> Result<(), Disconnected> {
         data.insert("type".into(), Value::String(event_type.into()));
-        self.sender.send(data).await.map_err(|_| Disconnected)
+        self.sender.send(data).await.map_err(|_| Disconnected)?;
+        self.last_sent = tokio::time::Instant::now();
+        Ok(())
     }
 
-    async fn created(&self) -> Result<(), Disconnected> {
+    async fn silent(&self) {
+        tokio::time::sleep_until(self.last_sent + STREAM_KEEPALIVE_INTERVAL).await;
+    }
+
+    async fn created(&mut self) -> Result<(), Disconnected> {
         self.send(
             "response.created",
             json_object! { "response": self.base("in_progress", Value::Array(Vec::new())) },
@@ -796,7 +813,7 @@ impl StreamProjector {
         .await
     }
 
-    async fn in_progress(&self) -> Result<(), Disconnected> {
+    async fn in_progress(&mut self) -> Result<(), Disconnected> {
         self.send(
             "response.in_progress",
             json_object! { "response": self.base("in_progress", Value::Array(Vec::new())) },
@@ -804,7 +821,7 @@ impl StreamProjector {
         .await
     }
 
-    async fn progress(&self, progress: Progress) -> Result<(), Disconnected> {
+    async fn progress(&mut self, progress: Progress) -> Result<(), Disconnected> {
         self.send(
             "response.magnitude_progress",
             json_object! { "response_id": self.id, "progress": progress_value(progress) },
@@ -1147,7 +1164,7 @@ impl StreamProjector {
         Ok(())
     }
 
-    async fn fail(&self, error: &ApiErrorBody) {
+    async fn fail(&mut self, error: &ApiErrorBody) {
         let mut response = self.base("failed", Value::Array(Vec::new()));
         response["error"] = serde_json::to_value(error).expect("error body serializes");
         let _ = self
@@ -1338,8 +1355,8 @@ impl ToSchema for ResponseTool {
 }
 
 pub struct AdaptedResponseRequest {
-    pub model: String,
-    pub request: GenerationRequest,
+    pub model: Option<String>,
+    pub request: PreparedGenerationRequest,
     pub projection: ResponseProjection,
 }
 
@@ -1349,9 +1366,7 @@ fn invalid(error: magnitude_chat::ChatError) -> ApiError {
 
 pub fn adapt(request: ResponseCreateRequest) -> Result<AdaptedResponseRequest, ApiError> {
     let mut projection = response_projection(&request);
-    if request.model.is_empty() {
-        return Err(ApiError::invalid("model is required"));
-    }
+    let model = crate::source::normalize_model(request.model);
     if request.store == Some(true) {
         return Err(ApiError::invalid(
             "store is not supported by this local runtime",
@@ -1450,15 +1465,15 @@ pub fn adapt(request: ResponseCreateRequest) -> Result<AdaptedResponseRequest, A
                 .ok_or_else(|| ApiError::invalid("max_output_tokens must be positive"))
         })
         .transpose()?;
-    let sampling = sampling(SamplingRequest {
+    let sampling = validate_sampling(SamplingRequest {
         temperature: request.temperature,
         top_p: request.top_p,
         seed: request.seed,
         ..SamplingRequest::default()
     })?;
     Ok(AdaptedResponseRequest {
-        model: request.model,
-        request: GenerationRequest {
+        model,
+        request: PreparedGenerationRequest {
             input: ChatInput {
                 conversation,
                 tools,
@@ -1466,14 +1481,13 @@ pub fn adapt(request: ResponseCreateRequest) -> Result<AdaptedResponseRequest, A
                 output,
                 template_arguments: Map::new(),
             },
-            controls: GenerationControls {
-                max_output_tokens,
-                sampling,
-                stops: Vec::new(),
-                end_of_generation: EndOfGeneration::Stop,
-                reasoning_budget: None,
-                prompt_cache: PromptCache::Allowed { partition },
-            },
+            max_output_tokens,
+            sampling,
+            stops: Vec::new(),
+            end_of_generation: EndOfGeneration::Stop,
+            reasoning_budget: None,
+            suppressed_tokens: BTreeSet::new(),
+            prompt_cache: PromptCache::Allowed { partition },
         },
         projection,
     })
@@ -1657,12 +1671,7 @@ fn context(
                     ..
                 })) = items.get(index)
                 {
-                    let arguments =
-                        serde_json::from_str::<Map<String, Value>>(arguments).map_err(|error| {
-                            ApiError::invalid(format!(
-                                "function_call arguments must be a JSON object: {error}",
-                            ))
-                        })?;
+                    let arguments = crate::chat::replayed_arguments(arguments);
                     crate::chat::require_non_empty(call_id, "function_call call_id")?;
                     crate::chat::require_non_empty(name, "function_call name")?;
                     if !call_ids.insert(call_id.as_str()) {
@@ -1862,8 +1871,9 @@ pub async fn responses(
     headers: HeaderMap,
     payload: Result<Json<ResponseCreateRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
-    let Json(request) = payload.map_err(|error| ApiError::invalid(error.body_text()))?;
+    let Json(request) = payload.map_err(ApiError::from_json_rejection)?;
     if request.stream {
+        let sse_shutdown = state.shutdown();
         let stream = start_response_stream(state, &headers, request).await?;
         let request_id = stream.id;
         let receiver = stream.events.map(|value| {
@@ -1874,7 +1884,7 @@ pub async fn responses(
                 .to_owned();
             Ok::<_, Infallible>(Event::default().event(event_type).data(value.to_string()))
         });
-        let response = Sse::new(receiver)
+        let response = Sse::new(until_shutdown(receiver, sse_shutdown))
             .keep_alive(KeepAlive::default())
             .into_response();
         return Ok(with_request_id(response, &request_id));
@@ -1882,18 +1892,26 @@ pub async fn responses(
     let adapted = adapt(request)?;
     let id = state.next_id("resp_icn_");
     let created_at = unix_timestamp();
-    let invocation = state
-        .models
-        .invoke(&adapted.model, None)
-        .await
-        .map_err(|error| ApiError::from(error).with_param("model"))?;
-    let (output, completion) = collect(invocation.generate(adapted.request))
-        .await
-        .map_err(|error| ApiError::from(error).with_param("input"))?;
+    let bound = or_shutdown(
+        state.shutdown(),
+        state.models.invoke(adapted.model.as_deref(), None),
+    )
+    .await?
+    .map_err(|error| ApiError::from(error).with_param("model"))?;
+    let (output, completion) = or_shutdown(
+        state.shutdown(),
+        collect(
+            bound
+                .invocation
+                .generate(adapted.request.into_generation_request(bound.sampling_defaults)),
+        ),
+    )
+    .await?
+    .map_err(|error| ApiError::from(error).with_param("input"))?;
     let response = Json(from_result(
         &id,
         created_at,
-        &adapted.model,
+        &bound.model,
         &adapted.projection,
         &output,
         &completion,
@@ -1963,54 +1981,75 @@ pub(crate) async fn start_response_stream(
     let include_progress = include_progress(headers);
     let (sender, events) = mpsc::channel::<Map<String, Value>>(32);
     let (concluded_sender, concluded) = oneshot::channel();
-    let projector = StreamProjector::new(
-        id.clone(),
-        created_at,
-        adapted.model.clone(),
-        sender.clone(),
-        adapted.projection,
-        concluded_sender,
-    );
     let response = ResponseStream {
         id: id.clone(),
         events: ResponseEvents::new(events),
         concluded,
     };
     if include_progress {
+        if state.is_shutting_down() {
+            return Err(ApiError::shutting_down());
+        }
+        let mut projector = StreamProjector::new(
+            id.clone(),
+            created_at,
+            adapted.model.clone().unwrap_or_else(|| "default".to_owned()),
+            sender.clone(),
+            adapted.projection,
+            concluded_sender,
+        );
         let progress_id = id.clone();
         let progress: LoadProgress = Arc::new(move |load| {
             send_loading_progress(&sender, &progress_id, load);
         });
+        let mut shutdown = state.shutdown();
         tokio::spawn(async move {
             if projector.created().await.is_err() {
                 return;
             }
-            let invocation = tokio::select! {
-                result = state.models.invoke(&adapted.model, Some(progress)) => result,
-                _ = projector.sender.closed() => return,
+            let bound = tokio::select! {
+                biased;
+                () = shutdown_triggered(&mut shutdown) => return,
+                result = state.models.invoke(adapted.model.as_deref(), Some(progress)) => result,
+                () = projector.sender.closed() => return,
             };
-            match invocation {
-                Ok(invocation) => {
-                    let stream = invocation.generate(adapted.request);
-                    project(stream, Vec::new(), projector, true).await;
+            match bound {
+                Ok(bound) => {
+                    projector.set_model(bound.model);
+                    let stream = bound
+                        .invocation
+                        .generate(adapted.request.into_generation_request(bound.sampling_defaults));
+                    project(stream, Vec::new(), projector, true, shutdown).await;
                 }
                 Err(error) => projector.fail(&ApiError::from(error).body).await,
             }
         });
         return Ok(response);
     }
-    let invocation = state
-        .models
-        .invoke(&adapted.model, None)
-        .await
-        .map_err(|error| ApiError::from(error).with_param("model"))?;
-    let mut stream = invocation.generate(adapted.request);
-    let (_, before) = admitted(&mut stream)
-        .await
+    let bound = or_shutdown(
+        state.shutdown(),
+        state.models.invoke(adapted.model.as_deref(), None),
+    )
+    .await?
+    .map_err(|error| ApiError::from(error).with_param("model"))?;
+    let mut projector = StreamProjector::new(
+        id.clone(),
+        created_at,
+        bound.model,
+        sender,
+        adapted.projection,
+        concluded_sender,
+    );
+    let mut stream = bound
+        .invocation
+        .generate(adapted.request.into_generation_request(bound.sampling_defaults));
+    let (_, before) = or_shutdown(state.shutdown(), admitted(&mut stream))
+        .await?
         .map_err(|error| ApiError::from(error).with_param("input"))?;
+    let shutdown = state.shutdown();
     tokio::spawn(async move {
         if projector.created().await.is_ok() {
-            project(stream, before, projector, false).await;
+            project(stream, before, projector, false, shutdown).await;
         }
     });
     Ok(response)
@@ -2021,6 +2060,7 @@ async fn project(
     before: Vec<GenerationEvent>,
     mut projector: StreamProjector,
     include_progress: bool,
+    mut shutdown: Option<tokio::sync::watch::Receiver<bool>>,
 ) {
     if projector.in_progress().await.is_err() {
         return;
@@ -2030,6 +2070,14 @@ async fn project(
         let event = match pending.next() {
             Some(event) => Some(event),
             None => tokio::select! {
+                biased;
+                () = shutdown_triggered(&mut shutdown) => return,
+                () = projector.silent() => {
+                    if projector.in_progress().await.is_err() {
+                        return;
+                    }
+                    continue;
+                }
                 event = stream.next() => event,
                 () = projector.sender.closed() => return,
             },
@@ -2062,12 +2110,20 @@ async fn project(
     }
 }
 
-pub async fn responses_websocket(
+pub(crate) async fn responses_websocket(
     State(state): State<Serving>,
     headers: HeaderMap,
     upgrade: WebSocketUpgrade,
+    Extension(claimable): Extension<crate::ClaimablePermit>,
 ) -> Response {
-    upgrade.on_upgrade(move |socket| serve_responses_websocket(socket, state, headers))
+    // Claim the admission permit for the socket's lifetime. The 101 upgrade
+    // response body ends immediately; without this, the middleware's body
+    // hold would drop the permit and WebSocket traffic would bypass the cap.
+    let permit = claimable.take();
+    upgrade.on_upgrade(move |socket| async move {
+        let _permit = permit;
+        serve_responses_websocket(socket, state, headers).await;
+    })
 }
 
 async fn send_websocket_value(socket: &mut SplitSink<WebSocket, Message>, value: Value) -> bool {
@@ -2221,6 +2277,19 @@ fn warmup_events(id: &str) -> [Value; 2] {
     ]
 }
 
+const WEBSOCKET_SHUTDOWN_CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
+async fn close_websocket_for_shutdown(writer: &mut SplitSink<WebSocket, Message>) {
+    let _ = tokio::time::timeout(
+        WEBSOCKET_SHUTDOWN_CLOSE_TIMEOUT,
+        writer.send(Message::Close(Some(CloseFrame {
+            code: close_code::AWAY,
+            reason: "server shutting down".into(),
+        }))),
+    )
+    .await;
+}
+
 /// Process one turn at a time against its predecessor. Read control frames even
 /// during model acquisition, admission and backpressured output.
 async fn serve_responses_websocket(socket: WebSocket, state: Serving, headers: HeaderMap) {
@@ -2235,18 +2304,36 @@ async fn serve_responses_websocket(socket: WebSocket, state: Serving, headers: H
         }));
     let mut history = WebsocketHistory::default();
     let mut queued = QueuedTurns::default();
+    let mut shutdown = state.shutdown();
     loop {
         let data = match queued.pop() {
-            Some(data) => data,
-            None => match input.next().await {
-                Some(data) => data,
-                None => return,
+            Some(data) => {
+                if is_shutdown(&shutdown) {
+                    close_websocket_for_shutdown(&mut writer).await;
+                    return;
+                }
+                data
+            }
+            None => tokio::select! {
+                biased;
+                () = shutdown_triggered(&mut shutdown) => {
+                    close_websocket_for_shutdown(&mut writer).await;
+                    return;
+                }
+                next = input.next() => match next {
+                    Some(data) => data,
+                    None => return,
+                },
             },
         };
         let turn = websocket_turn(&mut writer, &state, &headers, &mut history, data);
-        match queued.serve(turn, &mut input).await {
+        match queued.serve(turn, &mut input, &mut shutdown).await {
             TurnEnd::Finished(true) => {}
             TurnEnd::Finished(false) | TurnEnd::Disconnected => return,
+            TurnEnd::Shutdown => {
+                close_websocket_for_shutdown(&mut writer).await;
+                return;
+            }
             TurnEnd::QueueFull => {
                 let _ = writer.send(Message::Close(Some(CloseFrame {
                     code: close_code::SIZE,
@@ -2267,6 +2354,7 @@ struct QueuedTurns {
 enum TurnEnd {
     Finished(bool),
     Disconnected,
+    Shutdown,
     QueueFull,
 }
 
@@ -2285,10 +2373,13 @@ impl QueuedTurns {
         &mut self,
         turn: impl Future<Output = bool>,
         input: &mut (impl Stream<Item = Bytes> + Unpin),
+        shutdown: &mut Option<tokio::sync::watch::Receiver<bool>>,
     ) -> TurnEnd {
         tokio::pin!(turn);
         loop {
             tokio::select! {
+                biased;
+                () = shutdown_triggered(shutdown) => return TurnEnd::Shutdown,
                 finished = &mut turn => return TurnEnd::Finished(finished),
                 frame = input.next() => match frame {
                     None => return TurnEnd::Disconnected,
@@ -2383,7 +2474,10 @@ mod websocket_tests {
         let second = Bytes::from_static(b"second");
         let mut input = futures_util::stream::iter([first.clone(), second.clone()]);
         let mut queued = QueuedTurns::default();
-        assert!(matches!(queued.serve(turn, &mut input).await, TurnEnd::Disconnected));
+        assert!(matches!(
+            queued.serve(turn, &mut input, &mut None).await,
+            TurnEnd::Disconnected
+        ));
         assert!(retired.await.is_err());
         assert_eq!(queued.pop(), Some(first));
         assert_eq!(queued.pop(), Some(second));
@@ -2391,11 +2485,38 @@ mod websocket_tests {
     }
 
     #[tokio::test]
+    async fn websocket_shutdown_drops_the_turn_even_with_queued_requests() {
+        let (live, retired) = oneshot::channel::<()>();
+        let turn = async move {
+            let _live = live;
+            std::future::pending::<bool>().await
+        };
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let mut shutdown = Some(shutdown_rx);
+        let first = Bytes::from_static(b"first");
+        let mut input = futures_util::stream::once(ready(first)).chain(futures_util::stream::pending());
+        let mut queued = QueuedTurns::default();
+        let trigger = tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            shutdown_tx.send_replace(true);
+        });
+        assert!(matches!(
+            queued.serve(turn, &mut input, &mut shutdown).await,
+            TurnEnd::Shutdown
+        ));
+        trigger.await.unwrap();
+        assert!(retired.await.is_err());
+    }
+
+    #[tokio::test]
     async fn websocket_queued_frames_share_the_request_byte_limit() {
         let frame = Bytes::from(vec![0; crate::MAX_HTTP_BODY_BYTES / 2]);
         let mut input = futures_util::stream::iter([frame.clone(), frame.clone()]);
         let mut queued = QueuedTurns::default();
-        assert!(matches!(queued.serve(std::future::pending(), &mut input).await, TurnEnd::QueueFull));
+        assert!(matches!(
+            queued.serve(std::future::pending(), &mut input, &mut None).await,
+            TurnEnd::QueueFull
+        ));
         assert_eq!(queued.pop(), Some(frame));
         assert!(queued.pop().is_none());
         assert!(QueuedTurns::charge(&Bytes::new()) > 0);

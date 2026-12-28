@@ -38,8 +38,9 @@ use std::cell::Cell;
 use std::future::Future;
 use std::num::NonZeroUsize;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, Once, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, Once, OnceLock};
 use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 
 /// The share, fixed at its first read or its one setting, whichever is
 /// first.
@@ -360,6 +361,103 @@ impl<F: Future> Future for Detached<F> {
 /// and message, as the hook reported it.
 static ENDING: OnceLock<String> = OnceLock::new();
 
+/// Maximum time [`abort_process`] waits for a registered before-abort
+/// quiescence hook (e.g. unparking in-kernel expert waits and draining Metal
+/// command queues so AGX does not wedge in macOS `?E`) before aborting
+/// unconditionally.
+const BEFORE_ABORT_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Single process-wide best-effort quiescence hook invoked before
+/// `std::process::abort()` on fatal panics or watchdog trips.
+static BEFORE_ABORT: OnceLock<fn()> = OnceLock::new();
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BeforeAbortState {
+    Idle,
+    Running,
+    Done,
+}
+
+static BEFORE_ABORT_STATE: OnceLock<(Mutex<BeforeAbortState>, Condvar)> = OnceLock::new();
+
+thread_local! {
+    /// True only on the dedicated helper thread executing [`BEFORE_ABORT`],
+    /// preventing self-wait if the hook triggers an abort.
+    static IN_BEFORE_ABORT: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Register the process's single best-effort before-abort quiescence hook
+/// (idempotent: the first registration wins).
+///
+/// The hook runs on a dedicated helper thread (never holding the panicking
+/// thread's frames and with [`Panics::UNWINDS`]) bounded by
+/// [`BEFORE_ABORT_TIMEOUT`], so a truly hung GPU or deadlocked mutex never
+/// prevents `std::process::abort()`.
+pub fn set_before_abort(hook: fn()) {
+    let _ = BEFORE_ABORT.set(hook);
+}
+
+fn run_before_abort(timeout: Duration) {
+    let Some(&hook) = BEFORE_ABORT.get() else {
+        return;
+    };
+    if IN_BEFORE_ABORT.try_with(Cell::get).unwrap_or(false) {
+        return;
+    }
+    let (lock, cv) = BEFORE_ABORT_STATE.get_or_init(|| (Mutex::new(BeforeAbortState::Idle), Condvar::new()));
+    let should_spawn = {
+        let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        match *state {
+            BeforeAbortState::Idle => {
+                *state = BeforeAbortState::Running;
+                true
+            }
+            BeforeAbortState::Running => false,
+            BeforeAbortState::Done => return,
+        }
+    };
+    if should_spawn {
+        let spawned = std::thread::Builder::new()
+            .name("before-abort-quiesce".into())
+            .spawn(move || {
+                IN_BEFORE_ABORT.with(|flag| flag.set(true));
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(hook));
+                let (lock, cv) =
+                    BEFORE_ABORT_STATE.get_or_init(|| (Mutex::new(BeforeAbortState::Idle), Condvar::new()));
+                *lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = BeforeAbortState::Done;
+                cv.notify_all();
+            });
+        if spawned.is_err() {
+            *lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = BeforeAbortState::Done;
+            cv.notify_all();
+            return;
+        }
+    }
+    let deadline = Instant::now() + timeout;
+    let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    while *state != BeforeAbortState::Done {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            eprintln!("before-abort quiescence timed out after {timeout:?}; aborting");
+            return;
+        };
+        let (guard, result) = cv
+            .wait_timeout(state, remaining)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state = guard;
+        if result.timed_out() && *state != BeforeAbortState::Done {
+            eprintln!("before-abort quiescence timed out after {timeout:?}; aborting");
+            return;
+        }
+    }
+}
+
+/// Run any registered before-abort quiescence hook within
+/// [`BEFORE_ABORT_TIMEOUT`], then end the process via `std::process::abort()`.
+pub fn abort_process() -> ! {
+    run_before_abort(BEFORE_ABORT_TIMEOUT);
+    std::process::abort();
+}
+
 /// Why the process is ending, where a panic ends it: what a report of its
 /// end (a fault report written as it aborts) closes with, so a reader of
 /// only its last lines learns the panic.
@@ -369,7 +467,8 @@ pub fn ending() -> Option<&'static str> {
 
 /// The process's one panic hook, once: after the hook before it (which
 /// reports the panic), a panic whose thread's [`Panics`] ends the process
-/// records why ([`ending`]) and aborts it there, before anything unwinds. A
+/// records why ([`ending`]), runs best-effort bounded quiescence
+/// ([`abort_process`]), and aborts it there, before anything unwinds. A
 /// thread's local being gone (a panic as it exits) unwinds as one on a
 /// thread this crate did not start.
 fn install() {
@@ -389,7 +488,7 @@ fn install() {
                 );
                 eprintln!("{ending}");
                 let _ = ENDING.set(ending);
-                std::process::abort();
+                abort_process();
             }
         }));
     });
@@ -579,5 +678,51 @@ mod tests {
                 .any(|line| line.trim() == format!("stack-size-threshold = {FRAME_BYTES}")),
             "clippy.toml's stack-size-threshold is FRAME_BYTES ({FRAME_BYTES})"
         );
+    }
+
+    #[test]
+    fn before_abort_hook_runs_and_hung_hook_still_aborts_within_timeout() {
+        const NAME: &str = "tests::before_abort_hook_runs_and_hung_hook_still_aborts_within_timeout";
+        if let Some(case) = std::env::var_os(CHILD) {
+            match case.to_str() {
+                Some("fast") => {
+                    fn fast_quiesce() {
+                        eprintln!("before-abort hook completed");
+                    }
+                    set_before_abort(fast_quiesce);
+                    let t = spawn("doomed-fast", || panic!("fast panic")).unwrap();
+                    let _ = t.join();
+                }
+                Some("hung") => {
+                    fn hung_quiesce() {
+                        eprintln!("before-abort hook started");
+                        std::thread::sleep(Duration::from_secs(60));
+                        eprintln!("before-abort hook finished unexpectedly");
+                    }
+                    set_before_abort(hung_quiesce);
+                    let t = spawn("doomed-hung", || panic!("hung panic")).unwrap();
+                    let _ = t.join();
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        let fast = child_as(NAME, "fast");
+        let fast_stderr = String::from_utf8_lossy(&fast.stderr);
+        #[cfg(unix)]
+        assert_eq!(std::os::unix::process::ExitStatusExt::signal(&fast.status), Some(6), "{fast_stderr}");
+        assert!(fast_stderr.contains("before-abort hook completed"), "{fast_stderr}");
+
+        let started = Instant::now();
+        let hung = child_as(NAME, "hung");
+        let elapsed = started.elapsed();
+        let hung_stderr = String::from_utf8_lossy(&hung.stderr);
+        #[cfg(unix)]
+        assert_eq!(std::os::unix::process::ExitStatusExt::signal(&hung.status), Some(6), "{hung_stderr}");
+        assert!(hung_stderr.contains("before-abort hook started"), "{hung_stderr}");
+        assert!(hung_stderr.contains("before-abort quiescence timed out"), "{hung_stderr}");
+        assert!(!hung_stderr.contains("finished unexpectedly"), "{hung_stderr}");
+        assert!(elapsed < Duration::from_secs(10), "hung hook blocked abort for {elapsed:?}");
     }
 }

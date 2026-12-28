@@ -5,10 +5,11 @@
 //
 // Feed-forward activation functions, by the code the entries take
 // (`activation: i32`):
-//   0  SiLU       x / (1 + exp(-x))
-//   1  GELU-tanh  x / (1 + exp(-2u)), u = √(2/π) (x + 0.044715 x³)
-//                 (0.5 x (1 + tanh u) in its stable form)
-//   2  ReLU²      max(x, 0)²
+//   0  SiLU          x / (1 + exp(-x))
+//   1  GELU-tanh     x / (1 + exp(-2u)), u = √(2/π) (x + 0.044715 x³)
+//                    (0.5 x (1 + tanh u) in its stable form)
+//   2  ReLU²         max(x, 0)²
+//   4  Clamped ReLU² (cap · tanh(max(x, 0) / cap))², upper 16 bits carry cap's BF16 bits
 // The softcap c * tanh(z / c) is written c * (2 / (1 + exp(-2z / c)) - 1).
 //
 // This file is independent of any entry ABI.
@@ -19,23 +20,31 @@ constexpr int silu = 0;
 constexpr int gelu_tanh = 1;
 constexpr int relu_squared = 2;
 constexpr int situ = 3;
-
-__device__ __forceinline__ float activate(int function, float x) {
-    if (function == gelu_tanh) {
-        const float u = 0.7978845608028654f * (x + 0.044715f * (x * x * x));
-        return x / (1.0f + expf(-2.0f * u));
-    }
-    if (function == relu_squared) {
-        const float r = fmaxf(x, 0.0f);
-        return r * r;
-    }
-    return x / (1.0f + expf(-x));
-}
+constexpr int clamped_relu_squared = 4;
 
 __device__ __forceinline__ float sigmoid(float x) { return 1.0f / (1.0f + expf(-x)); }
 
 __device__ __forceinline__ float softcap(float cap, float z) {
     return cap * (2.0f / (1.0f + expf(-2.0f * z / cap)) - 1.0f);
+}
+
+__device__ __forceinline__ float activate(int function, float x) {
+    const unsigned int kind = static_cast<unsigned int>(function) & 0xFFu;
+    if (kind == static_cast<unsigned int>(gelu_tanh)) {
+        const float u = 0.7978845608028654f * (x + 0.044715f * (x * x * x));
+        return x / (1.0f + expf(-2.0f * u));
+    }
+    if (kind == static_cast<unsigned int>(relu_squared)) {
+        const float r = fmaxf(x, 0.0f);
+        return r * r;
+    }
+    if (kind == static_cast<unsigned int>(clamped_relu_squared)) {
+        const float cap = __uint_as_float(static_cast<unsigned int>(function) & 0xFFFF0000u);
+        const float pos = fmaxf(x, 0.0f);
+        const float r = cap > 0.0f ? softcap(cap, pos) : pos;
+        return r * r;
+    }
+    return x / (1.0f + expf(-x));
 }
 
 // A gated delta net's output gate on z, by the code the entries take

@@ -5,6 +5,7 @@ import {
   localModelServingState,
   localModelSourceLabel,
   parseModelId,
+  type ExploreGroupId,
   type HuggingFaceFormModelId,
   type LocalInferenceBackend,
   type LocalModel,
@@ -70,20 +71,40 @@ export const localModelSourceTag = (model: LocalModel): Option.Option<string> =>
 export const unsupportedLocalModelSourceTag = (model: UnsupportedLocalModel): string =>
   localModelSourceLabel(model.origin)
 
+/** The recommended catalog family a variant belongs to. */
+export interface CatalogVariantFamily {
+  readonly displayName: string
+  readonly groupId: ExploreGroupId
+}
+
+/** The recommended catalog family for "Variant of <model>", matched by model ID, alias, or repository. */
+export const catalogVariantOfFamily = (
+  models: readonly LocalModel[],
+  variantOf: Option.Option<HuggingFaceFormModelId>,
+): Option.Option<CatalogVariantFamily> => Option.flatMap(variantOf, (modelId) => {
+  const familyOf = (model: LocalModel | undefined): Option.Option<CatalogVariantFamily> =>
+    model === undefined
+      ? Option.none()
+      : Option.map(model.explore, (explore) => ({
+          displayName: model.presentation.displayName,
+          groupId: explore.groupId,
+        }))
+  const exact = models.find((model) =>
+    Option.isSome(model.explore) && (model.modelId === modelId || model.legacyAliases.includes(modelId)))
+  if (exact !== undefined) return familyOf(exact)
+  const parsed = parseModelId(modelId)
+  if (parsed._tag !== "HuggingFace") return Option.none()
+  const repo = parsed.repositoryId.toLowerCase()
+  return familyOf(models.find((model) =>
+    Option.exists(model.explore, (explore) => explore.quant.repository.toLowerCase() === repo)))
+})
+
 /** The recommended model's name for "Variant of <model>", matched by model ID, alias, or repository. */
 export const catalogVariantOfName = (
   models: readonly LocalModel[],
   variantOf: Option.Option<HuggingFaceFormModelId>,
-): Option.Option<string> => Option.flatMap(variantOf, (modelId) => {
-  const exact = models.find((model) =>
-    Option.isSome(model.explore) && (model.modelId === modelId || model.legacyAliases.includes(modelId)))
-  if (exact !== undefined) return Option.some(exact.presentation.displayName)
-  const parsed = parseModelId(modelId)
-  if (parsed._tag !== "HuggingFace") return Option.none()
-  const repo = parsed.repositoryId.toLowerCase()
-  return Option.fromNullable(models.find((model) =>
-    Option.exists(model.explore, (explore) => explore.quant.repository.toLowerCase() === repo))?.presentation.displayName)
-})
+): Option.Option<string> =>
+  Option.map(catalogVariantOfFamily(models, variantOf), ({ displayName }) => displayName)
 
 const MILLISECONDS_PER_DAY = 24 * 60 * 60 * 1_000
 

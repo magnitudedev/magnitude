@@ -46,337 +46,375 @@
 // (such as SIMD32 on Intel Xe-LPG+) or duplicating `vector_read` excessively.
 #define VECTOR_BATCH (ATTENTION_E >= 8u ? 1u : ATTENTION_E >= 4u ? 2u : 4u)
 
-// Absorb `n` (`<= VECTOR_BATCH`) keys/values into each head's online softmax state.
-void attention_absorb(const uint n, uint live, float q[ATTENTION_HEADS][ATTENTION_E],
-    float k[VECTOR_BATCH][ATTENTION_E], float v[VECTOR_BATCH][ATTENTION_E],
-    inout float maximum[ATTENTION_HEADS], inout float denominator[ATTENTION_HEADS],
-    inout float result[ATTENTION_HEADS][ATTENTION_E]) {
-    [[unroll]] for (uint g = 0u; g < ATTENTION_HEADS; ++g) {
-        float score[VECTOR_BATCH];
-        [[unroll]] for (uint j = 0u; j < VECTOR_BATCH; ++j) {
-            if (j < n) {
-                float partial = 0.0;
-                [[unroll]] for (uint i = 0u; i < ATTENTION_E; ++i)
-                    partial = seismic_fma_rn(q[g][i], k[j][i], partial);
-                bool attended;
-                if (seismic_steer(attended, ((live >> j) & 1u) != 0u)) {
-                    const float sum = seismic_subgroup_sum_f32(partial);
-                    score[j] = attended ? sum : -ATTENTION_INF;
-                } else {
-                    score[j] = -ATTENTION_INF;
-                }
-            }
-        }
-        float next = maximum[g];
-        [[unroll]] for (uint j = 0u; j < VECTOR_BATCH; ++j)
-            if (j < n)
-                next = max(next, score[j]);
-        const float carry = next == maximum[g] ? 1.0 : exp2(maximum[g] - next);
-        float probability[VECTOR_BATCH];
-        float sum = 0.0;
-        [[unroll]] for (uint j = 0u; j < VECTOR_BATCH; ++j) {
-            if (j < n) {
-                probability[j] = score[j] == -ATTENTION_INF ? 0.0 : exp2(score[j] - next);
-                sum += probability[j];
-            }
-        }
-        denominator[g] = seismic_fma_rn(denominator[g], carry, sum);
-        [[unroll]] for (uint i = 0u; i < ATTENTION_E; ++i) {
-            float o = result[g][i] * carry;
-            [[unroll]] for (uint j = 0u; j < VECTOR_BATCH; ++j)
-                if (j < n)
-                    o = seismic_fma_rn(probability[j], v[j][i], o);
-            result[g][i] = o;
-        }
-        maximum[g] = next;
+struct vector_batch_lv {
+    attn_lv b0;
+#if ATTENTION_MAX_E < 8
+    attn_lv b1;
+#endif
+#if ATTENTION_MAX_E < 4
+    attn_lv b2;
+    attn_lv b3;
+#endif
+};
+
+vector_batch_lv vector_blv_zero() {
+    const attn_lv z = attn_lv_zero();
+    vector_batch_lv x;
+    x.b0 = z;
+#if ATTENTION_MAX_E < 8
+    x.b1 = z;
+#endif
+#if ATTENTION_MAX_E < 4
+    x.b2 = z;
+    x.b3 = z;
+#endif
+    return x;
+}
+
+attn_lv vector_blv_get(vector_batch_lv x, uint j) {
+    switch (j) {
+    case 0u: return x.b0;
+#if ATTENTION_MAX_E < 8
+    case 1u: return x.b1;
+#endif
+#if ATTENTION_MAX_E < 4
+    case 2u: return x.b2;
+    case 3u: return x.b3;
+#endif
+    default: return attn_lv_zero();
     }
 }
 
-// A WorkList prefill (the entry's PREFILL_SELECTED) attends a key of a row
-// only where the row's block bitmap has its block's bit (`prefill_reads`, the
-// matrix form's reading of the same bitmap); the key's ordinal is its
-// position in the row's visible order, spans then fresh. Every other entry
-// reads every key, and the bitmap code is not compiled. The decode entry's
-// vector form includes this file without `prefill.glsl`, so it defines no
-// PREFILL_SELECTED and has no `prefill_reads`.
-//
-// `vector_next` is the next position a key group can have a read at: the
-// next set bit of the bitmap among the `visible` keys (`prefill_next_read`),
-// or `position` itself where a key is read there, in the picks past them,
-// and for the entries that read every key. A batch holding no read leaves the
-// state as it is (`attention_absorb`), so the walk skips to the batch of the
-// next read and its cost is the selection's, not the context's.
+void vector_blv_set(inout vector_batch_lv x, uint j, attn_lv v) {
+    switch (j) {
+    case 0u: x.b0 = v; break;
+#if ATTENTION_MAX_E < 8
+    case 1u: x.b1 = v; break;
+#endif
+#if ATTENTION_MAX_E < 4
+    case 2u: x.b2 = v; break;
+    case 3u: x.b3 = v; break;
+#endif
+    default: break;
+    }
+}
+
+void vector_absorb_head_update(const uint n, uint g, vec4 scores, vector_batch_lv v,
+    inout attn_hf maximum, inout attn_hf denominator, inout attn_hlv result) {
+    const float prev_m = attn_hf_get(maximum, g);
+    float next = prev_m;
+    for (uint j = 0u; j < VECTOR_BATCH; ++j)
+        if (j < n)
+            next = max(next, attn_v4_get(scores, j));
+    const float carry = next == prev_m ? 1.0 : exp2(prev_m - next);
+    vec4 prob = vec4(0.0);
+    float sum = 0.0;
+    for (uint j = 0u; j < VECTOR_BATCH; ++j) {
+        if (j < n) {
+            const float sj = attn_v4_get(scores, j);
+            const float p = sj == -ATTENTION_INF ? 0.0 : exp2(sj - next);
+            attn_v4_set(prob, j, p);
+            sum += p;
+        }
+    }
+    attn_hf_set(denominator, g, seismic_fma_rn(attn_hf_get(denominator, g), carry, sum));
+    attn_lv res = attn_hlv_get(result, g);
+    attn_lv_scale(res, carry);
+    for (uint j = 0u; j < VECTOR_BATCH; ++j)
+        if (j < n)
+            attn_lv_fma(res, attn_v4_get(prob, j), vector_blv_get(v, j));
+    attn_hlv_set(result, g, res);
+    attn_hf_set(maximum, g, next);
+}
+
+// Absorb `n` (`<= VECTOR_BATCH`) keys/values into each head's online softmax state.
+#define ATTENTION_ABSORB_INLINE(N, LIVE, Q, K, V, MAXIMUM, DENOMINATOR, RESULT) \
+    do {                                                                      \
+        const uint _aa_n = (N);                                               \
+        const uint _aa_live = (LIVE);                                         \
+        for (uint _aa_g = 0u; _aa_g < ATTENTION_HEADS; ++_aa_g) {             \
+            const attn_lv _aa_qg = attn_hlv_get((Q), _aa_g);                  \
+            vec4 _aa_scores = vec4(-ATTENTION_INF);                           \
+            for (uint _aa_j = 0u; _aa_j < VECTOR_BATCH; ++_aa_j) {            \
+                if (_aa_j < _aa_n) {                                          \
+                    const float _aa_part = attn_lv_dot(_aa_qg, vector_blv_get((K), _aa_j)); \
+                    bool _aa_att;                                             \
+                    if (seismic_steer(_aa_att, ((_aa_live >> _aa_j) & 1u) != 0u)) { \
+                        float _aa_sum;                                        \
+                        REDUCE_SUBGROUP_SUM_F32_INLINE(_aa_part, _aa_sum);    \
+                        attn_v4_set(_aa_scores, _aa_j, _aa_att ? _aa_sum : -ATTENTION_INF); \
+                    } else {                                                  \
+                        attn_v4_set(_aa_scores, _aa_j, -ATTENTION_INF);       \
+                    }                                                         \
+                }                                                             \
+            }                                                                 \
+            vector_absorb_head_update(_aa_n, _aa_g, _aa_scores, (V), (MAXIMUM), (DENOMINATOR), (RESULT)); \
+        }                                                                     \
+    } while (false)
+
 #ifdef PREFILL_SELECTED
 #define VECTOR_SELECTED PREFILL_SELECTED
 bool vector_reads(uint64_t row, uint ordinal) { return prefill_reads(row, 0, int(ordinal), 0); }
-uint vector_next(uint64_t row, uint position, uint visible) { return prefill_next_read(row, position, visible); }
+#define VECTOR_NEXT_INLINE(ROW, POS, VIS, OUT_NEXT) PREFILL_NEXT_READ_INLINE((ROW), (POS), (VIS), OUT_NEXT)
 #else
 #define VECTOR_SELECTED false
 bool vector_reads(uint64_t row, uint ordinal) { return true; }
-uint vector_next(uint64_t row, uint position, uint visible) { return position; }
+#define VECTOR_NEXT_INLINE(ROW, POS, VIS, OUT_NEXT) ((OUT_NEXT) = (POS))
 #endif
 
-// Key `position` of `row`'s sequence (at or past the cursor's,
-// `attention_cursor`) for `kv_head`, lane `lane`'s E columns, into `k` and
-// `v`: a history row of `h` from the cursor's slab, whose kv head's key and
-// value rows start at `keys` and `values` (resolved again only when the
-// cursor's slab moves), a fresh row exactly as it is appended
-// (`history_fresh_row`), or one of the row's `picks` from the selected plane
-// read as key and value. A stored-key value is the key. Returns whether the
-// key is attended: a pick of -1 is not, nor a visible key a WorkList prefill
-// does not select, nor any key where the read is not `live` (their columns
-// are zero; a cursor not live stays where it is). The whole hardware
-// subgroup calls it. On 32 lanes the subgroup leaves at the key's kind; on
-// 64 lanes its logical subgroups may read keys of different kinds, so it
-// takes every path, and a fresh row is prepared where either reads one.
-bool vector_read(attention_history h, inout attention_cursor c, inout Stored keys, inout Stored values,
-    uint64_t row, uint kv_head, uint picks, uint position, const bool live, out float k[ATTENTION_E],
-    out float v[ATTENTION_E]) {
-    bool moved;
-    const uint64_t index = attention_cursor_seek(c, SEISMIC_PTR(SEISMIC_BUFFER_VISIBLE),
-        SEISMIC_PTR(SEISMIC_BUFFER_FRESH), row, SEISMIC_DIM_R, picks, uint64_t(SEISMIC_PARAM_SLAB_ROWS), position,
-        live, moved);
-    const uint lane = SEISMIC_LANE;
-    const uint64_t row_elements = uint64_t(ATTENTION_KV) * ATTENTION_W;
-    // The slab's rows follow the cursor whether or not this key is read.
-    if (moved) {
-        keys = out_stored(slab_out_region(h.key, c.slab), uint64_t(kv_head) * ATTENTION_W);
-        values = out_stored(slab_out_region(h.value, c.slab), uint64_t(kv_head) * ATTENTION_W);
-    }
 #if SEISMIC_SUBGROUP_LANES == 32
-    if (VECTOR_SELECTED && c.span <= SEISMIC_DIM_R && !vector_reads(row, position)) {
-        [[unroll]] for (uint i = 0u; i < ATTENTION_E; ++i) {
-            k[i] = 0.0;
-            v[i] = 0.0;
-        }
-        return false;
-    }
-    if (c.span < SEISMIC_DIM_R) {
-        const uint64_t at = (index - c.slab_lo) * row_elements + uint64_t(lane) * ATTENTION_E;
-        attention_load_row(keys, at, k);
-        if (ATTENTION_STORED_KEY)
-            v = k;
-        else
-            attention_load_row(values, at, v);
-        return true;
-    }
-    if (c.span == SEISMIC_DIM_R) {
-        history_fresh_row(true, index, kv_head, lane, k);
-        if (ATTENTION_STORED_KEY)
-            v = k;
-        else
-            history_fresh_row(false, index, kv_head, lane, v);
-        return true;
-    }
-    // The picks path exists only where there are picks: without them the
-    // selected plane is absent (address 0), and its read must not be one the
-    // module can reach.
-    int pick = -1;
-    if (picks != 0u)
-        pick = element_i32_at(SEISMIC_PTR(SEISMIC_BUFFER_SELECTED_ROWS) + (row * picks + index) * 4ul);
-    if (pick < 0) {
-        [[unroll]] for (uint i = 0u; i < ATTENTION_E; ++i) {
-            k[i] = 0.0;
-            v[i] = 0.0;
-        }
-        return false;
-    }
-    const uint64_t head_bytes = uint64_t(ATTENTION_W) * uint64_t(ELEMENT_BYTES(ACTIVATION_A));
-    attention_load_row(history_address(SEISMIC_PTR(SEISMIC_BUFFER_SELECTED), uint64_t(pick),
-        uint64_t(SEISMIC_PARAM_SELECTED_SLAB_ROWS), uint64_t(ATTENTION_KV) * head_bytes, head_bytes, kv_head),
-        uint64_t(lane) * ATTENTION_E, k);
-    v = k;
-    return true;
+#define VECTOR_READ_INLINE(H, C, KEYS, VALUES, ROW, KV_HEAD, PICKS, POSITION, LIVE, OUT_K, OUT_V, OUT_ATT) \
+    do {                                                                      \
+        const attention_history _vr_h = (H);                                  \
+        const uint64_t _vr_row = (ROW);                                       \
+        const uint _vr_kv = (KV_HEAD);                                        \
+        const uint _vr_picks = (PICKS);                                       \
+        const uint _vr_pos = (POSITION);                                      \
+        const bool _vr_live = (LIVE);                                         \
+        bool _vr_moved;                                                       \
+        uint64_t _vr_idx;                                                     \
+        ATTENTION_CURSOR_SEEK_INLINE((C), SEISMIC_PTR(SEISMIC_BUFFER_VISIBLE), \
+            SEISMIC_PTR(SEISMIC_BUFFER_FRESH), _vr_row, SEISMIC_DIM_R, _vr_picks, \
+            uint64_t(SEISMIC_PARAM_SLAB_ROWS), _vr_pos, _vr_live, _vr_moved, _vr_idx); \
+        const uint _vr_lane = SEISMIC_LANE;                                   \
+        const uint64_t _vr_relem = uint64_t(ATTENTION_KV) * ATTENTION_W;      \
+        if (_vr_moved) {                                                      \
+            (KEYS) = out_stored(slab_out_region(_vr_h.key, (C).slab), uint64_t(_vr_kv) * ATTENTION_W); \
+            (VALUES) = out_stored(slab_out_region(_vr_h.value, (C).slab), uint64_t(_vr_kv) * ATTENTION_W); \
+        }                                                                     \
+        if (VECTOR_SELECTED && (C).span <= SEISMIC_DIM_R && !vector_reads(_vr_row, _vr_pos)) { \
+            (OUT_K) = attn_lv_zero();                                         \
+            (OUT_V) = attn_lv_zero();                                         \
+            (OUT_ATT) = false;                                                \
+        } else if ((C).span < SEISMIC_DIM_R) {                                \
+            const uint64_t _vr_at = (_vr_idx - (C).slab_lo) * _vr_relem + uint64_t(_vr_lane) * ATTENTION_E; \
+            (OUT_K) = attn_lv_load_stored((KEYS), _vr_at);                    \
+            if (ATTENTION_STORED_KEY)                                         \
+                (OUT_V) = (OUT_K);                                            \
+            else                                                              \
+                (OUT_V) = attn_lv_load_stored((VALUES), _vr_at);              \
+            (OUT_ATT) = true;                                                 \
+        } else if ((C).span == SEISMIC_DIM_R) {                               \
+            HISTORY_FRESH_ROW_INLINE(true, _vr_idx, _vr_kv, _vr_lane, (OUT_K)); \
+            if (ATTENTION_STORED_KEY)                                         \
+                (OUT_V) = (OUT_K);                                            \
+            else                                                              \
+                HISTORY_FRESH_ROW_INLINE(false, _vr_idx, _vr_kv, _vr_lane, (OUT_V)); \
+            (OUT_ATT) = true;                                                 \
+        } else {                                                              \
+            int _vr_pick = -1;                                                \
+            if (_vr_picks != 0u)                                              \
+                _vr_pick = element_i32_at(SEISMIC_PTR(SEISMIC_BUFFER_SELECTED_ROWS) + (_vr_row * _vr_picks + _vr_idx) * 4ul); \
+            if (_vr_pick < 0) {                                               \
+                (OUT_K) = attn_lv_zero();                                     \
+                (OUT_V) = attn_lv_zero();                                     \
+                (OUT_ATT) = false;                                            \
+            } else {                                                          \
+                const uint64_t _vr_hbytes = uint64_t(ATTENTION_W) * uint64_t(ELEMENT_BYTES(ACTIVATION_A)); \
+                (OUT_K) = attn_lv_load_ptr(history_address(SEISMIC_PTR(SEISMIC_BUFFER_SELECTED), uint64_t(_vr_pick), \
+                    uint64_t(SEISMIC_PARAM_SELECTED_SLAB_ROWS), uint64_t(ATTENTION_KV) * _vr_hbytes, _vr_hbytes, _vr_kv), \
+                    uint64_t(_vr_lane) * ATTENTION_E);                        \
+                (OUT_V) = (OUT_K);                                            \
+                (OUT_ATT) = true;                                             \
+            }                                                                 \
+        }                                                                     \
+    } while (false)
 #else
-    [[unroll]] for (uint i = 0u; i < ATTENTION_E; ++i) {
-        k[i] = 0.0;
-        v[i] = 0.0;
-    }
-    bool read = live;
-    if (VECTOR_SELECTED && read && c.span <= SEISMIC_DIM_R && !vector_reads(row, position))
-        read = false;
-    // The fresh row first: a logical subgroup reading no fresh key prepares
-    // its own batch row (which exists) and zeroes it again.
-    bool fresh_key;
-    if (seismic_steer(fresh_key, read && c.span == SEISMIC_DIM_R)) {
-        const uint64_t token = fresh_key ? index : row;
-        history_fresh_row(true, token, kv_head, lane, k);
-        if (ATTENTION_STORED_KEY)
-            v = k;
-        else
-            history_fresh_row(false, token, kv_head, lane, v);
-        if (!fresh_key)
-            [[unroll]] for (uint i = 0u; i < ATTENTION_E; ++i) {
-                k[i] = 0.0;
-                v[i] = 0.0;
-            }
-    }
-    if (read && c.span < SEISMIC_DIM_R) {
-        const uint64_t at = (index - c.slab_lo) * row_elements + uint64_t(lane) * ATTENTION_E;
-        attention_load_row(keys, at, k);
-        if (ATTENTION_STORED_KEY)
-            v = k;
-        else
-            attention_load_row(values, at, v);
-    }
-    // The picks path exists only where there are picks (above).
-    if (picks != 0u && read && c.span > SEISMIC_DIM_R) {
-        const int pick = element_i32_at(SEISMIC_PTR(SEISMIC_BUFFER_SELECTED_ROWS) + (row * picks + index) * 4ul);
-        if (pick < 0) {
-            read = false;
-        } else {
-            const uint64_t head_bytes = uint64_t(ATTENTION_W) * uint64_t(ELEMENT_BYTES(ACTIVATION_A));
-            attention_load_row(history_address(SEISMIC_PTR(SEISMIC_BUFFER_SELECTED), uint64_t(pick),
-                uint64_t(SEISMIC_PARAM_SELECTED_SLAB_ROWS), uint64_t(ATTENTION_KV) * head_bytes, head_bytes, kv_head),
-                uint64_t(lane) * ATTENTION_E, k);
-            v = k;
-        }
-    }
-    return read;
+#define VECTOR_READ_INLINE(H, C, KEYS, VALUES, ROW, KV_HEAD, PICKS, POSITION, LIVE, OUT_K, OUT_V, OUT_ATT) \
+    do {                                                                      \
+        const attention_history _vr_h = (H);                                  \
+        const uint64_t _vr_row = (ROW);                                       \
+        const uint _vr_kv = (KV_HEAD);                                        \
+        const uint _vr_picks = (PICKS);                                       \
+        const uint _vr_pos = (POSITION);                                      \
+        const bool _vr_live = (LIVE);                                         \
+        bool _vr_moved;                                                       \
+        uint64_t _vr_idx;                                                     \
+        ATTENTION_CURSOR_SEEK_INLINE((C), SEISMIC_PTR(SEISMIC_BUFFER_VISIBLE), \
+            SEISMIC_PTR(SEISMIC_BUFFER_FRESH), _vr_row, SEISMIC_DIM_R, _vr_picks, \
+            uint64_t(SEISMIC_PARAM_SLAB_ROWS), _vr_pos, _vr_live, _vr_moved, _vr_idx); \
+        const uint _vr_lane = SEISMIC_LANE;                                   \
+        const uint64_t _vr_relem = uint64_t(ATTENTION_KV) * ATTENTION_W;      \
+        if (_vr_moved) {                                                      \
+            (KEYS) = out_stored(slab_out_region(_vr_h.key, (C).slab), uint64_t(_vr_kv) * ATTENTION_W); \
+            (VALUES) = out_stored(slab_out_region(_vr_h.value, (C).slab), uint64_t(_vr_kv) * ATTENTION_W); \
+        }                                                                     \
+        (OUT_K) = attn_lv_zero();                                             \
+        (OUT_V) = attn_lv_zero();                                             \
+        bool _vr_read = _vr_live;                                             \
+        if (VECTOR_SELECTED && _vr_read && (C).span <= SEISMIC_DIM_R && !vector_reads(_vr_row, _vr_pos)) \
+            _vr_read = false;                                                 \
+        bool _vr_fresh_key;                                                   \
+        if (seismic_steer(_vr_fresh_key, _vr_read && (C).span == SEISMIC_DIM_R)) { \
+            const uint64_t _vr_tok = _vr_fresh_key ? _vr_idx : _vr_row;       \
+            HISTORY_FRESH_ROW_INLINE(true, _vr_tok, _vr_kv, _vr_lane, (OUT_K)); \
+            if (ATTENTION_STORED_KEY)                                         \
+                (OUT_V) = (OUT_K);                                            \
+            else                                                              \
+                HISTORY_FRESH_ROW_INLINE(false, _vr_tok, _vr_kv, _vr_lane, (OUT_V)); \
+            if (!_vr_fresh_key) {                                             \
+                (OUT_K) = attn_lv_zero();                                     \
+                (OUT_V) = attn_lv_zero();                                     \
+            }                                                                 \
+        }                                                                     \
+        if (_vr_read && (C).span < SEISMIC_DIM_R) {                           \
+            const uint64_t _vr_at = (_vr_idx - (C).slab_lo) * _vr_relem + uint64_t(_vr_lane) * ATTENTION_E; \
+            (OUT_K) = attn_lv_load_stored((KEYS), _vr_at);                    \
+            if (ATTENTION_STORED_KEY)                                         \
+                (OUT_V) = (OUT_K);                                            \
+            else                                                              \
+                (OUT_V) = attn_lv_load_stored((VALUES), _vr_at);              \
+        }                                                                     \
+        if (_vr_picks != 0u && _vr_read && (C).span > SEISMIC_DIM_R) {        \
+            const int _vr_pick = element_i32_at(SEISMIC_PTR(SEISMIC_BUFFER_SELECTED_ROWS) + (_vr_row * _vr_picks + _vr_idx) * 4ul); \
+            if (_vr_pick < 0) {                                               \
+                _vr_read = false;                                             \
+            } else {                                                          \
+                const uint64_t _vr_hbytes = uint64_t(ATTENTION_W) * uint64_t(ELEMENT_BYTES(ACTIVATION_A)); \
+                (OUT_K) = attn_lv_load_ptr(history_address(SEISMIC_PTR(SEISMIC_BUFFER_SELECTED), uint64_t(_vr_pick), \
+                    uint64_t(SEISMIC_PARAM_SELECTED_SLAB_ROWS), uint64_t(ATTENTION_KV) * _vr_hbytes, _vr_hbytes, _vr_kv), \
+                    uint64_t(_vr_lane) * ATTENTION_E);                        \
+                (OUT_V) = (OUT_K);                                            \
+            }                                                                 \
+        }                                                                     \
+        (OUT_ATT) = _vr_read;                                                 \
+    } while (false)
 #endif
-}
 
-// Where a key group's walk still takes batches (`batches`), moves `position`
-// to the batch holding its next read, at a fixed position first + i *
-// VECTOR_BATCH, and returns whether that batch ends by `last`; elsewhere
-// `position` stays and it returns false. The whole hardware subgroup calls
-// it (`vector_next`).
-bool vector_batch(uint64_t row, uint first, uint last, uint visible, const bool batches, inout uint position) {
-    const uint next = vector_next(row, position, batches ? visible : 0u);
-    position = batches ? first + (next - first) / VECTOR_BATCH * VECTOR_BATCH : position;
-    return batches && position + VECTOR_BATCH <= last;
-}
-
-// The partial of workgroup (`kv_head`, head group `group`, partition `part`,
-// `row`) over history `h`, its rows' key sequences split by `span` and
-// `parts` (the entry's SPAN and PARTS).
-void vector_partial(attention_history h, uint kv_head, uint group, uint part, uint64_t row, uint picks, uint span,
-    uint parts) {
-    const uint64_t query_norm = SEISMIC_PTR(SEISMIC_BUFFER_QUERY_NORM);
-    const uint64_t components = SEISMIC_PTR(SEISMIC_BUFFER_ROTARY_COMPONENTS);
-    const uint64_t frequencies = SEISMIC_PTR(SEISMIC_BUFFER_ROTARY_FREQUENCIES);
-    const uint64_t amplitudes = ATTENTION_AMPLITUDE_BUFFER;
-    const uint64_t visible = SEISMIC_PTR(SEISMIC_BUFFER_VISIBLE);
-    const uint64_t fresh = SEISMIC_PTR(SEISMIC_BUFFER_FRESH);
-    const uint W = ATTENTION_W, E = ATTENTION_E, KV = ATTENTION_KV, G = ATTENTION_G;
-    const uint GROUP = ATTENTION_HEAD_GROUP;
-    const uint simds = SEISMIC_SUBGROUPS, sg = SEISMIC_SUBGROUP, lane = SEISMIC_LANE;
-    const uint64_t spans = SEISMIC_DIM_R;
-    const uint head_base = group * GROUP;
-    const float epsilon = element_word_f32(SEISMIC_PARAM_EPSILON);
-    const float scale = element_word_f32(SEISMIC_PARAM_SCALE);
-    const uint64_t row_coordinates = SEISMIC_PTR(SEISMIC_BUFFER_COORDINATES) + row * 16ul;
-    const uint64_t act_bytes = uint64_t(ELEMENT_BYTES(ACTIVATION_A));
-
-    // Subgroup 0 appends the key, subgroup 1 the value (none for a
-    // stored-key history); a hardware subgroup holding either runs the
-    // preparation in both its logical subgroups, the other storing nothing.
-    if (ATTENTION_FRESH) {
-        bool appending;
-        if (seismic_steer(appending,
-                part == 0u && group == 0u && sg < (ATTENTION_STORED_KEY ? 1u : 2u))) {
-            const int destination = element_i32_at(SEISMIC_PTR(SEISMIC_BUFFER_DESTINATIONS) + row * 4ul);
-            bool appends;
-            if (seismic_steer(appends, appending && destination >= 0)) {
-                float x[ATTENTION_E];
-                history_fresh_row(sg == 0u, row, kv_head, lane, x);
-                history_hold(h, sg == 0u, appends ? destination : -1, kv_head, lane, false, x);
-            }
-        }
-    }
-
-    const uint total = attention_visible_total(visible, fresh, row, spans) + picks;
-    const uint span_keys = attention_partition_span(total, span, parts);
-    const uint partition_lo = part * span_keys;
-    if (partition_lo >= total)
-        return;
-    const uint partition_hi = min(partition_lo + span_keys, total);
-
-    const uint states = 0u;
-    const uint columns = states + simds * ATTENTION_HEADS * 2u;
-    const uint prepared = columns;
-    const float query_scale = scale * ATTENTION_LOG2E;
-    // Head pair p's prepared queries share words: head 2p in the low half,
-    // head 2p + 1 in the high half.
-    // The hardware subgroup runs while either of its logical subgroups holds
-    // a pair; one past the pairs prepares pair 0 and stores nothing.
-    bool held;
-    for (uint pair = sg; seismic_steer(held, pair < (GROUP + 1u) / 2u); pair += simds) {
-        const uint64_t head = row * KV * G + kv_head * G + head_base + 2u * (held ? pair : 0u);
-        float low[ATTENTION_E];
-        float high[ATTENTION_E];
-        attention_prepare(ATTENTION_QUERY_BUFFER + head * ATTENTION_QUERY_STRIDE * act_bytes, ATTENTION_QUERY_NORM,
-            query_norm, row_coordinates, components, frequencies, amplitudes, epsilon, lane, rounding_none(), low);
-        bool paired;
-        if (seismic_steer(paired, held && 2u * pair + 1u < GROUP)) {
-            attention_prepare(ATTENTION_QUERY_BUFFER + (paired ? head + 1ul : head) * ATTENTION_QUERY_STRIDE * act_bytes,
-                ATTENTION_QUERY_NORM, query_norm, row_coordinates, components, frequencies, amplitudes, epsilon,
-                lane, rounding_none(), high);
-            if (!paired)
-                [[unroll]] for (uint i = 0u; i < ATTENTION_E; ++i)
-                    high[i] = 0.0;
-        } else {
-            [[unroll]] for (uint i = 0u; i < ATTENTION_E; ++i)
-                high[i] = 0.0;
-        }
-        if (held)
-            [[unroll]] for (uint i = 0u; i < ATTENTION_E; ++i)
-                seismic_shared_u32[prepared + pair * W + lane * E + i] =
-                    element_store(ACTIVATION_A, low[i]) | (element_store(ACTIVATION_A, high[i]) << 16u);
-    }
-    barrier();
-    const uint head0 = attention_slice(sg) * ATTENTION_HEADS;
-    float q[ATTENTION_HEADS][ATTENTION_E];
-    float maximum[ATTENTION_HEADS];
-    float denominator[ATTENTION_HEADS];
-    float result[ATTENTION_HEADS][ATTENTION_E];
-    [[unroll]] for (uint g = 0u; g < ATTENTION_HEADS; ++g) {
-        const uint head = head0 + g;
-        [[unroll]] for (uint i = 0u; i < ATTENTION_E; ++i) {
-            const uint word = seismic_shared_u32[prepared + (head / 2u) * W + lane * E + i];
-            q[g][i] = element_load(ACTIVATION_A, (word >> (16u * (head % 2u))) & 0xffffu) * query_scale;
-            result[g][i] = 0.0;
-        }
-        maximum[g] = -ATTENTION_INF;
-        denominator[g] = 0.0;
-    }
-
-    const uvec2 range = attention_key_range(partition_lo, partition_hi, attention_key_group(sg));
-    const uint first = range.x, last = range.y;
-    attention_cursor c = attention_cursor_at(visible, fresh, row, spans, picks, first);
-    // The cursor's slab's key and value rows.
-    Stored keys = stored_at_buffer(ACTIVATION_A, 0ul), values = keys;
-    // The row's visible keys, which the bitmap selects among; its picks follow.
-    const uint visible_keys = total - picks;
-    // The batches at fixed positions first + i * VECTOR_BATCH, from the one
-    // holding the next read; then the keys that fill no batch, one at a
-    // time. The hardware subgroup walks while any of its logical subgroups
-    // has a key left; one that has none reads nothing and absorbs nothing.
-    uint position = first;
-    // `batching` is also the last round's: a key group out of batches stays.
-    bool batching = true;
-    while (seismic_steer(batching, vector_batch(row, first, last, visible_keys, batching, position))) {
-        float k[VECTOR_BATCH][ATTENTION_E];
-        float v[VECTOR_BATCH][ATTENTION_E];
-        uint live = 0u;
-        [[unroll]] for (uint j = 0u; j < VECTOR_BATCH; ++j)
-            live |= uint(vector_read(h, c, keys, values, row, kv_head, picks, position + j, batching, k[j], v[j])) << j;
-        attention_absorb(VECTOR_BATCH, live, q, k, v, maximum, denominator, result);
-        position += batching ? VECTOR_BATCH : 0u;
-    }
-    // A key group past its keys stays (`vector_next` of no visible keys).
-    // When VECTOR_BATCH == 1, the batch loop above already consumed every key.
-    if (VECTOR_BATCH > 1u) {
-        bool single;
-        for (position = vector_next(row, position, visible_keys); seismic_steer(single, position < last);
-             position = vector_next(row, single ? position + 1u : position, single ? visible_keys : 0u)) {
-            float k[VECTOR_BATCH][ATTENTION_E];
-            float v[VECTOR_BATCH][ATTENTION_E];
-            const uint live = uint(vector_read(h, c, keys, values, row, kv_head, picks, position, single, k[0], v[0]));
-            attention_absorb(1u, live, q, k, v, maximum, denominator, result);
-        }
-    }
-
-    attention_publish(maximum, denominator, result, states, columns, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PARTIALS),
-        SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_STATISTICS), ((row * KV + kv_head) * G + head_base) * parts + part, parts);
-}
+// Entry-inlined vector partial body (keeps all barriers, subgroup ops, and
+// register containers inside the entry function for LLPC, Issue #716).
+#define VECTOR_PARTIAL_INLINE(H, KV_HEAD, GROUP_ARG, PART_ARG, ROW_ARG, PICKS_ARG, SPAN_ARG, PARTS_ARG) \
+    do {                                                                      \
+        const attention_history _vp_h = (H);                                  \
+        const uint _vp_kv = (KV_HEAD);                                        \
+        const uint _vp_group = (GROUP_ARG);                                   \
+        const uint _vp_part = (PART_ARG);                                     \
+        const uint64_t _vp_row = (ROW_ARG);                                   \
+        const uint _vp_picks = (PICKS_ARG);                                   \
+        const uint _vp_span = (SPAN_ARG);                                     \
+        const uint _vp_parts = (PARTS_ARG);                                   \
+        const uint64_t _vp_qnorm = SEISMIC_PTR(SEISMIC_BUFFER_QUERY_NORM);    \
+        const uint64_t _vp_comps = SEISMIC_PTR(SEISMIC_BUFFER_ROTARY_COMPONENTS); \
+        const uint64_t _vp_freqs = SEISMIC_PTR(SEISMIC_BUFFER_ROTARY_FREQUENCIES); \
+        const uint64_t _vp_amps = ATTENTION_AMPLITUDE_BUFFER;                 \
+        const uint64_t _vp_vis = SEISMIC_PTR(SEISMIC_BUFFER_VISIBLE);         \
+        const uint64_t _vp_fr = SEISMIC_PTR(SEISMIC_BUFFER_FRESH);            \
+        const uint _vp_W = ATTENTION_W, _vp_E = ATTENTION_E, _vp_KV = ATTENTION_KV, _vp_G = ATTENTION_G; \
+        const uint _vp_GROUP = ATTENTION_HEAD_GROUP;                          \
+        const uint _vp_simds = SEISMIC_SUBGROUPS, _vp_sg = SEISMIC_SUBGROUP, _vp_lane = SEISMIC_LANE; \
+        const uint64_t _vp_spans = SEISMIC_DIM_R;                             \
+        const uint _vp_head_base = _vp_group * _vp_GROUP;                     \
+        const float _vp_eps = element_word_f32(SEISMIC_PARAM_EPSILON);        \
+        const float _vp_scale = element_word_f32(SEISMIC_PARAM_SCALE);        \
+        const uint64_t _vp_rcoords = SEISMIC_PTR(SEISMIC_BUFFER_COORDINATES) + _vp_row * 16ul; \
+        const uint64_t _vp_abytes = uint64_t(ELEMENT_BYTES(ACTIVATION_A));    \
+        if (ATTENTION_FRESH) {                                                \
+            bool _vp_appending;                                               \
+            if (seismic_steer(_vp_appending, _vp_part == 0u && _vp_group == 0u && _vp_sg < (ATTENTION_STORED_KEY ? 1u : 2u))) { \
+                const int _vp_dest = element_i32_at(SEISMIC_PTR(SEISMIC_BUFFER_DESTINATIONS) + _vp_row * 4ul); \
+                bool _vp_appends;                                             \
+                if (seismic_steer(_vp_appends, _vp_appending && _vp_dest >= 0)) { \
+                    attn_lv _vp_x;                                            \
+                    HISTORY_FRESH_ROW_INLINE(_vp_sg == 0u, _vp_row, _vp_kv, _vp_lane, _vp_x); \
+                    HISTORY_HOLD_INLINE(_vp_h, _vp_sg == 0u, _vp_appends ? _vp_dest : -1, _vp_kv, _vp_lane, false, _vp_x); \
+                }                                                             \
+            }                                                                 \
+        }                                                                     \
+        uint _vp_vis_tot;                                                     \
+        ATTENTION_VISIBLE_TOTAL_INLINE(_vp_vis, _vp_fr, _vp_row, _vp_spans, _vp_vis_tot); \
+        const uint _vp_total = _vp_vis_tot + _vp_picks;                       \
+        const uint _vp_skeys = attention_partition_span(_vp_total, _vp_span, _vp_parts); \
+        const uint _vp_part_lo = _vp_part * _vp_skeys;                        \
+        if (_vp_part_lo >= _vp_total)                                         \
+            return;                                                           \
+        const uint _vp_part_hi = min(_vp_part_lo + _vp_skeys, _vp_total);     \
+        const uint _vp_states = 0u;                                           \
+        const uint _vp_columns = _vp_states + _vp_simds * ATTENTION_HEADS * 2u; \
+        const uint _vp_prepared = _vp_columns;                                \
+        const float _vp_qscale = _vp_scale * ATTENTION_LOG2E;                 \
+        bool _vp_held;                                                        \
+        for (uint _vp_pair = _vp_sg; seismic_steer(_vp_held, _vp_pair < (_vp_GROUP + 1u) / 2u); _vp_pair += _vp_simds) { \
+            const uint64_t _vp_head = _vp_row * _vp_KV * _vp_G + _vp_kv * _vp_G + _vp_head_base + 2u * (_vp_held ? _vp_pair : 0u); \
+            attn_lv _vp_low;                                                  \
+            attn_lv _vp_high = attn_lv_zero();                                \
+            ATTN_PREPARE_INLINE(ATTENTION_QUERY_BUFFER + _vp_head * ATTENTION_QUERY_STRIDE * _vp_abytes, \
+                ATTENTION_QUERY_NORM, _vp_qnorm, _vp_rcoords, _vp_comps, _vp_freqs, _vp_amps, _vp_eps, _vp_lane, rounding_none(), _vp_low); \
+            bool _vp_paired;                                                  \
+            if (seismic_steer(_vp_paired, _vp_held && 2u * _vp_pair + 1u < _vp_GROUP)) { \
+                ATTN_PREPARE_INLINE(ATTENTION_QUERY_BUFFER + (_vp_paired ? _vp_head + 1ul : _vp_head) * ATTENTION_QUERY_STRIDE * _vp_abytes, \
+                    ATTENTION_QUERY_NORM, _vp_qnorm, _vp_rcoords, _vp_comps, _vp_freqs, _vp_amps, _vp_eps, _vp_lane, rounding_none(), _vp_high); \
+                if (!_vp_paired)                                              \
+                    _vp_high = attn_lv_zero();                                \
+            }                                                                 \
+            if (_vp_held) {                                                   \
+                for (uint _vp_i = 0u; _vp_i < ATTENTION_E; ++_vp_i)           \
+                    ATTENTION_SH_U32_STORE(_vp_prepared + _vp_pair * _vp_W + _vp_lane * _vp_E + _vp_i, \
+                        element_store(ACTIVATION_A, attn_lv_get(_vp_low, _vp_i)) \
+                        | (element_store(ACTIVATION_A, attn_lv_get(_vp_high, _vp_i)) << 16u)); \
+            }                                                                 \
+        }                                                                     \
+        barrier();                                                            \
+        const uint _vp_head0 = attention_slice(_vp_sg) * ATTENTION_HEADS;     \
+        attn_hlv _vp_q = attn_hlv_zero();                                     \
+        attn_hf _vp_maximum = attn_hf_splat(-ATTENTION_INF);                  \
+        attn_hf _vp_denominator = attn_hf_splat(0.0);                         \
+        attn_hlv _vp_result = attn_hlv_zero();                                \
+        for (uint _vp_g = 0u; _vp_g < ATTENTION_HEADS; ++_vp_g) {             \
+            const uint _vp_head = _vp_head0 + _vp_g;                          \
+            attn_lv _vp_qg = attn_lv_zero();                                  \
+            for (uint _vp_i = 0u; _vp_i < ATTENTION_E; ++_vp_i) {             \
+                const uint _vp_word = ATTENTION_SH_U32_LOAD(_vp_prepared + (_vp_head / 2u) * _vp_W + _vp_lane * _vp_E + _vp_i); \
+                attn_lv_set(_vp_qg, _vp_i, element_load(ACTIVATION_A, (_vp_word >> (16u * (_vp_head % 2u))) & 0xffffu) * _vp_qscale); \
+            }                                                                 \
+            attn_hlv_set(_vp_q, _vp_g, _vp_qg);                               \
+        }                                                                     \
+        const uvec2 _vp_range = attention_key_range(_vp_part_lo, _vp_part_hi, attention_key_group(_vp_sg)); \
+        const uint _vp_first = _vp_range.x, _vp_last = _vp_range.y;           \
+        attention_cursor _vp_c;                                               \
+        ATTENTION_CURSOR_AT_INLINE(_vp_vis, _vp_fr, _vp_row, _vp_spans, _vp_picks, _vp_first, _vp_c); \
+        Stored _vp_keys = stored_at_buffer(ACTIVATION_A, 0ul), _vp_values = _vp_keys; \
+        const uint _vp_vkeys = _vp_total - _vp_picks;                         \
+        uint _vp_pos = _vp_first;                                             \
+        bool _vp_batching = true;                                             \
+        uint _vp_next;                                                        \
+        VECTOR_NEXT_INLINE(_vp_row, _vp_pos, _vp_vkeys, _vp_next);            \
+        _vp_pos = _vp_first + (_vp_next - _vp_first) / VECTOR_BATCH * VECTOR_BATCH; \
+        while (seismic_steer(_vp_batching, _vp_batching && _vp_pos + VECTOR_BATCH <= _vp_last)) { \
+            vector_batch_lv _vp_k = vector_blv_zero();                        \
+            vector_batch_lv _vp_v = vector_blv_zero();                        \
+            uint _vp_live = 0u;                                               \
+            for (uint _vp_j = 0u; _vp_j < VECTOR_BATCH; ++_vp_j) {            \
+                attn_lv _vp_kj, _vp_vj;                                       \
+                bool _vp_att;                                                 \
+                VECTOR_READ_INLINE(_vp_h, _vp_c, _vp_keys, _vp_values, _vp_row, _vp_kv, _vp_picks, _vp_pos + _vp_j, _vp_batching, _vp_kj, _vp_vj, _vp_att); \
+                vector_blv_set(_vp_k, _vp_j, _vp_kj);                         \
+                vector_blv_set(_vp_v, _vp_j, _vp_vj);                         \
+                _vp_live |= uint(_vp_att) << _vp_j;                           \
+            }                                                                 \
+            ATTENTION_ABSORB_INLINE(VECTOR_BATCH, _vp_live, _vp_q, _vp_k, _vp_v, _vp_maximum, _vp_denominator, _vp_result); \
+            _vp_pos += _vp_batching ? VECTOR_BATCH : 0u;                      \
+            VECTOR_NEXT_INLINE(_vp_row, _vp_pos, _vp_batching ? _vp_vkeys : 0u, _vp_next); \
+            _vp_pos = _vp_batching ? _vp_first + (_vp_next - _vp_first) / VECTOR_BATCH * VECTOR_BATCH : _vp_pos; \
+        }                                                                     \
+        if (VECTOR_BATCH > 1u) {                                              \
+            uint _vp_spos;                                                    \
+            VECTOR_NEXT_INLINE(_vp_row, _vp_pos, _vp_vkeys, _vp_spos);        \
+            bool _vp_single;                                                  \
+            for (_vp_pos = _vp_spos; seismic_steer(_vp_single, _vp_pos < _vp_last); ) { \
+                vector_batch_lv _vp_k = vector_blv_zero();                    \
+                vector_batch_lv _vp_v = vector_blv_zero();                    \
+                attn_lv _vp_k0, _vp_v0;                                       \
+                bool _vp_att;                                                 \
+                VECTOR_READ_INLINE(_vp_h, _vp_c, _vp_keys, _vp_values, _vp_row, _vp_kv, _vp_picks, _vp_pos, _vp_single, _vp_k0, _vp_v0, _vp_att); \
+                vector_blv_set(_vp_k, 0u, _vp_k0);                            \
+                vector_blv_set(_vp_v, 0u, _vp_v0);                            \
+                ATTENTION_ABSORB_INLINE(1u, uint(_vp_att), _vp_q, _vp_k, _vp_v, _vp_maximum, _vp_denominator, _vp_result); \
+                uint _vp_npos;                                                \
+                VECTOR_NEXT_INLINE(_vp_row, _vp_single ? _vp_pos + 1u : _vp_pos, _vp_single ? _vp_vkeys : 0u, _vp_npos); \
+                _vp_pos = _vp_npos;                                           \
+            }                                                                 \
+        }                                                                     \
+        ATTENTION_PUBLISH_INLINE(_vp_maximum, _vp_denominator, _vp_result, _vp_states, _vp_columns, \
+            SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PARTIALS), SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_STATISTICS), \
+            ((_vp_row * _vp_KV + _vp_kv) * _vp_G + _vp_head_base) * _vp_parts + _vp_part, _vp_parts); \
+    } while (false)

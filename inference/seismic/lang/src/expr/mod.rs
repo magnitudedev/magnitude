@@ -318,6 +318,14 @@ impl Default for ExprArena {
     }
 }
 
+impl Drop for ExprArena {
+    fn drop(&mut self) {
+        let arena = self.identity();
+        poly::clear_thread_cache_for(arena);
+        crate::check::prove::clear_thread_caches_for(arena);
+    }
+}
+
 impl ExprArena {
     pub fn new() -> Self {
         Self {

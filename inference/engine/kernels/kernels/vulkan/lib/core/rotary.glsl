@@ -25,7 +25,7 @@ float rotary_sincos(float angle, out float cosine) {
 struct rotary_layout {
     uint p;
     uint first;
-    bool adjacent;
+    uint adjacent;
 };
 
 bool rotary_rotated(uint column, uint p, uint first) {
@@ -46,7 +46,7 @@ uint rotary_partner(uint column, uint p, uint first, bool adjacent) {
 }
 // The leading column of pair `q`.
 uint rotary_leading(uint q, rotary_layout pairs) {
-    return pairs.first + (pairs.adjacent ? 2u * q : q);
+    return pairs.first + (pairs.adjacent != 0u ? 2u * q : q);
 }
 
 // Pair `q`'s turn at `coordinates` (an address stepping by
@@ -85,7 +85,7 @@ rotary_turns rotary_lane_turns(uint64_t coordinates, uint64_t coordinate_stride,
     uint64_t component_stride, uint64_t frequencies, uint64_t frequency_stride, uint64_t amplitudes,
     uint64_t amplitude_stride, rotary_layout pairs, uint lane) {
     const uint p = pairs.p, first = pairs.first;
-    const bool adjacent = pairs.adjacent;
+    const bool adjacent = pairs.adjacent != 0u;
     rotary_turns t;
     [[unroll]] for (uint i = 0u; i < LANE_E; ++i) {
         t.cosine[i] = 1.0;
@@ -112,7 +112,7 @@ rotary_turns rotary_lane_turns(uint64_t coordinates, uint64_t coordinate_stride,
 // logical subgroup calls it.
 void rotary_lane_rotate(inout float x[LANE_E], rotary_turns t, rotary_layout pairs, uint lane) {
     const uint p = pairs.p, first = pairs.first;
-    const bool adjacent = pairs.adjacent;
+    const bool adjacent = pairs.adjacent != 0u;
     if (p == 0u)
         return;
     const bool turned = rotary_rotated(lane * LANE_E, p, first);

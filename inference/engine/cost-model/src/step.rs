@@ -175,7 +175,7 @@ impl StepInputs<'_> {
     /// layer begins, and the link's seconds of the layer: its reads in place
     /// and its moves (none without a host tier: the GPU reads them in place
     /// from its own memory).
-    fn service(&self, lines: &ExpertLines, load: LayerLoad, ready: f64) -> (f64, f64) {
+    pub(crate) fn layer_service(lines: &ExpertLines, load: LayerLoad, ready: f64) -> (f64, f64) {
         let Some(memory) = lines.host.memory else {
             return (0., 0.);
         };
@@ -202,6 +202,10 @@ impl StepInputs<'_> {
         };
         let in_place = schedule.link_count as f64 * link_line.nanoseconds(load.rows);
         ((end_seconds.max(leave) - hit).max(0.), (in_place + lines.gpu.moves.link.get()) * 1e-9)
+    }
+
+    fn service(&self, lines: &ExpertLines, load: LayerLoad, ready: f64) -> (f64, f64) {
+        Self::layer_service(lines, load, ready)
     }
 
     /// When a layer of `lines` routed at `route` ends: beside a host tier
@@ -600,7 +604,7 @@ mod tests {
     /// of nothing.
     fn unified() -> ExpertLines {
         let none = PassLine { weights: Nanoseconds::try_from(0).unwrap(), row: Nanoseconds::try_from(0).unwrap() };
-        ExpertLines { host: HostLines { cpu: None, memory: None, joint_memory: None, landing: None, record_bytes: 2_000_000 }, gpu: GpuLines { link: none, resident: none, moves: Moves::NONE, baseline_dma: None, contended_link: None } }
+        ExpertLines { host: HostLines { cpu: None, memory: None, joint_memory: None, landing: None, record_bytes: 2_000_000 }, gpu: GpuLines { link: none, resident: none, moves: Moves::NONE, baseline_dma: None, baseline_resident: None, baseline_contended_dma: None, contended_link: None } }
     }
 
     fn landed_host() -> FileLine {

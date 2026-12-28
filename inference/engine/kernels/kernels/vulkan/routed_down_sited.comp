@@ -22,5 +22,6 @@ void routed_down_sited() {
         q = streaming_step(SEISMIC_PTR(SEISMIC_BUFFER_STEP), SEISMIC_STEP_STRIDE_0);
         slot = streaming_modulo(q, SEISMIC_DIM_FLIGHT);
     }
-    routed_down_sum_channel(routed_site_answered(q, slot), slot);
+    ROUTED_SITE_ANSWERED(q, slot, answered);
+    ROUTED_DOWN_SUM_CHANNEL(answered, slot);
 }

@@ -16,10 +16,11 @@ fn routed_down_project_rows<L: Isa, E: Elements>(_l: L, cx: &Context<'_, E>, gro
     let columns = projection::item_rows(group[0], cx.param_rows(), h);
     let sources = cx.arg_sources();
     let routes = cx.arg_routes();
+    let expert = routes.get([row, slot]);
     let record = routed::decode_source(
         cx.dim_xs(),
         || sources.get([0, row, slot]),
-        routes.get([row, slot]),
+        expert,
     );
     let mode = cx.arg_mode();
     let active = match mode {
@@ -47,7 +48,7 @@ fn routed_down_project_rows<L: Isa, E: Elements>(_l: L, cx: &Context<'_, E>, gro
     let blocks = seismic::cpu::quant::blocks(f);
     let quantized = (cx.param_int8() == 1)
         .then(|| unsafe { cx.scratch_quantized().slice::<seismic::cpu::quant::Q8Block>(0, m * k * blocks) });
-    let (down, tier) = (cx.arg_expert_down(), cx.arg_tier_down());
+    let (down, tier, down_scale) = (cx.arg_expert_down(), cx.arg_tier_down(), cx.arg_down_scale());
     let mut projected = [0.0f32; projection::MAX_ROWS];
     let projected = &mut projected[..columns.len()];
     if mode == 1 && !matches!(record, Some(routed::Place::Bank(_))) {
@@ -58,6 +59,8 @@ fn routed_down_project_rows<L: Isa, E: Elements>(_l: L, cx: &Context<'_, E>, gro
                 let down = place.of(&down, &tier);
                 let q8 = quantized.map(|q8| &q8[choice * blocks..(choice + 1) * blocks]);
                 projection::project_arithmetic(&down, columns.start, &staged[choice * f..(choice + 1) * f], q8, projected);
+                routed::expert_scale(cx.dim_ds(), cx.dim_dr(), |e, r| down_scale.get([e, r]), expert)
+                    .apply(columns.start, projected);
             }
             None => projected.fill(0.0),
         }

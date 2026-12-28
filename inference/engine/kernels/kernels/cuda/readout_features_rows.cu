@@ -4,10 +4,15 @@
 #include "lib/core/activation.cuh"
 #include "lib/core/reduce.cuh"
 
+SEISMIC_PROGRAMMATIC_DEPENDENCY
+
 using element::u64;
 using element::u8;
 
 extern "C" __global__ void readout_features_rows(SEISMIC_KERNEL_PARAMS) {
+    seismic_dependency_wait();
+    if (static_cast<u64>(gridDim.x) <= static_cast<u64>(SEISMIC_DEVICE_UNITS))
+        seismic_dependents_launch();
     using Act = activation::Act;
     using Norm = ELEMENT_OF(SEISMIC_NORM);
     __shared__ float partials[32];

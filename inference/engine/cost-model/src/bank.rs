@@ -110,6 +110,11 @@ impl Prior {
         })
     }
 
+    /// Expected prefill tokens per prompt in this workload prior.
+    pub fn prefill_tokens(&self) -> u64 {
+        self.prefill_tokens
+    }
+
     /// Expected decode steps per prompt in this workload prior.
     pub fn decode_steps(&self) -> u64 {
         self.decode_steps

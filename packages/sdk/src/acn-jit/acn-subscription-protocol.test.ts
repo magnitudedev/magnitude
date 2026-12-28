@@ -13,8 +13,10 @@ describe("ACN subscription protocol", () => {
       "StreamChanges",
       "StreamModelCandidateInspection",
       "WatchApplicationOwner",
-      "WatchChat",
+      "WatchFile",
       "WatchHarnessConnections",
+      "WatchSession",
+      "WatchSkills",
     ])
     expect(acnSubscriptionProtocol.isStream("Health")).toBe(false)
   })

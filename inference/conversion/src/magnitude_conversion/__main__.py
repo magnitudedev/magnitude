@@ -31,7 +31,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from . import check, deepseek41, dflash2, ergo, glm5next, inkling2, llama, verify
+from . import check, deepseek41, dflash2, ergo, glm5next, inkling2, llama, nemochonk, verify
 
 logger = logging.getLogger("magnitude_conversion")
 
@@ -48,8 +48,14 @@ def main() -> None:
         command = commands.add_parser(name)
         command.add_argument("checkpoint", type=Path)
         command.add_argument("gguf", type=Path)
-        command.add_argument("--part", default="text", help="text, vision, or (DeepSeek V4.1 / Inkling 2) dspark")
-        command.add_argument("--layers", type=lambda s: [int(x) for x in s.split(",")])
+        command.add_argument("--part", default="text", help="text, vision, mtp (NemoChonk), or (DeepSeek V4.1 / Inkling 2) dspark")
+        command.add_argument("--layers", "--slice-blocks", dest="layers", type=lambda s: [int(x) for x in s.split(",")])
+        command.add_argument("--mtp", choices=nemochonk.MTP_MODES, default="embedded",
+                             help="NemoChonk: MTP emission mode (embedded, separate, or none)")
+        command.add_argument("--bf16-trunk", action="store_true",
+                             help="NemoChonk: emit FP8-rounded BF16 instead of native F8_E4M3 + I8 UE8M0 scales")
+        command.add_argument("--mmproj", action="store_true",
+                             help="NemoChonk: alias for --part vision (write Pixtral mmproj.gguf)")
         command.add_argument("--pool", type=lambda s: tuple(int(x) for x in s.split(",")),
                              help="BLOCKS,BLOCK_ROWS,TOP_K of the indexer's candidate pool")
         command.add_argument("--source-repo", required=True, help="Hugging Face repository id of the checkpoint")
@@ -89,64 +95,83 @@ def main() -> None:
     if args.layers is not None and args.split_max_size:
         parser.error("a slice (--layers) is written in one file")
     url = f"https://huggingface.co/{args.source_repo}/tree/{args.source_revision}"
-    cfg = json.loads((args.checkpoint / "config.json").read_text(encoding="utf-8"))
-    architectures = cfg.get("architectures") or []
-    model_type = cfg.get("model_type")
     common = {"source_repo_url": url, "layers": args.layers, "split_max_size": args.split_max_size,
               "shards": args.shards if args.command == "convert" else None}
     with torch.inference_mode():
-        if any(arch in dflash2.ARCHITECTURES for arch in architectures):
+        if nemochonk.is_nemochonk_checkpoint(args.checkpoint):
             if args.pool is not None:
                 parser.error("--pool is a DeepSeek V4.1 option")
             if args.upstream_f32:
                 parser.error("--upstream-f32 is a GLM-5.3-Flash option")
             if args.non_routed_quant != "none":
                 parser.error("--non-routed-quant is an Ergo option")
-            model = dflash2.build(args.part, args.checkpoint, args.gguf, **common)
-        elif any(arch in ergo.DSPARK_ARCHITECTURES for arch in architectures):
-            if args.pool is not None:
-                parser.error("--pool is a DeepSeek V4.1 option")
-            if args.upstream_f32:
-                parser.error("--upstream-f32 is a GLM-5.3-Flash option")
-            if args.non_routed_quant != "none":
-                parser.error("--non-routed-quant is an Ergo text option")
-            part = "dspark" if args.part == "text" else args.part
-            model = ergo.build(part, args.checkpoint, args.gguf, **common)
-        elif model_type in ergo.MODEL_TYPES:
-            if args.pool is not None:
-                parser.error("--pool is a DeepSeek V4.1 option")
-            if args.upstream_f32:
-                parser.error("--upstream-f32 is a GLM-5.3-Flash option")
-            model = ergo.build(
-                args.part, args.checkpoint, args.gguf, non_routed_quant=args.non_routed_quant, **common
+            part = "vision" if args.mmproj else args.part
+            model = nemochonk.build(
+                part,
+                args.checkpoint,
+                args.gguf,
+                mtp=args.mtp,
+                bf16_trunk=args.bf16_trunk,
+                **common,
             )
-        elif model_type == "deepseek_v41":
-            if args.upstream_f32:
-                parser.error("--upstream-f32 is a GLM-5.3-Flash option")
-            if args.non_routed_quant != "none":
-                parser.error("--non-routed-quant is an Ergo option")
-            model = deepseek41.build(args.part, args.checkpoint, args.gguf, pool=args.pool, **common)
-        elif model_type == "glm5_next":
-            if args.pool is not None:
-                parser.error("--pool is a DeepSeek V4.1 option")
-            if args.non_routed_quant != "none":
-                parser.error("--non-routed-quant is an Ergo option")
-            if args.upstream_f32:
-                if args.part != "text" or args.split_max_size or args.shards is not None:
-                    parser.error("--upstream-f32 writes the text model in one file")
-                model = glm5next.upstream_f32(args.checkpoint, args.gguf, layers=args.layers)
-            else:
-                model = glm5next.build(args.part, args.checkpoint, args.gguf, **common)
-        elif model_type in inkling2.MODEL_TYPES:
-            if args.pool is not None:
-                parser.error("--pool is a DeepSeek V4.1 option")
-            if args.upstream_f32:
-                parser.error("--upstream-f32 is a GLM-5.3-Flash option")
-            if args.non_routed_quant != "none":
-                parser.error("--non-routed-quant is an Ergo option")
-            model = inkling2.build(args.part, args.checkpoint, args.gguf, **common)
         else:
-            parser.error(f"no converter for model_type {model_type!r}")
+            if args.mtp != "embedded" or args.bf16_trunk or args.mmproj:
+                parser.error("--mtp, --bf16-trunk, and --mmproj are NemoChonk options")
+            cfg = json.loads((args.checkpoint / "config.json").read_text(encoding="utf-8"))
+            architectures = cfg.get("architectures") or []
+            model_type = cfg.get("model_type")
+            if any(arch in dflash2.ARCHITECTURES for arch in architectures):
+                if args.pool is not None:
+                    parser.error("--pool is a DeepSeek V4.1 option")
+                if args.upstream_f32:
+                    parser.error("--upstream-f32 is a GLM-5.3-Flash option")
+                if args.non_routed_quant != "none":
+                    parser.error("--non-routed-quant is an Ergo option")
+                model = dflash2.build(args.part, args.checkpoint, args.gguf, **common)
+            elif any(arch in ergo.DSPARK_ARCHITECTURES for arch in architectures):
+                if args.pool is not None:
+                    parser.error("--pool is a DeepSeek V4.1 option")
+                if args.upstream_f32:
+                    parser.error("--upstream-f32 is a GLM-5.3-Flash option")
+                if args.non_routed_quant != "none":
+                    parser.error("--non-routed-quant is an Ergo text option")
+                part = "dspark" if args.part == "text" else args.part
+                model = ergo.build(part, args.checkpoint, args.gguf, **common)
+            elif model_type in ergo.MODEL_TYPES:
+                if args.pool is not None:
+                    parser.error("--pool is a DeepSeek V4.1 option")
+                if args.upstream_f32:
+                    parser.error("--upstream-f32 is a GLM-5.3-Flash option")
+                model = ergo.build(
+                    args.part, args.checkpoint, args.gguf, non_routed_quant=args.non_routed_quant, **common
+                )
+            elif model_type == "deepseek_v41":
+                if args.upstream_f32:
+                    parser.error("--upstream-f32 is a GLM-5.3-Flash option")
+                if args.non_routed_quant != "none":
+                    parser.error("--non-routed-quant is an Ergo option")
+                model = deepseek41.build(args.part, args.checkpoint, args.gguf, pool=args.pool, **common)
+            elif model_type == "glm5_next":
+                if args.pool is not None:
+                    parser.error("--pool is a DeepSeek V4.1 option")
+                if args.non_routed_quant != "none":
+                    parser.error("--non-routed-quant is an Ergo option")
+                if args.upstream_f32:
+                    if args.part != "text" or args.split_max_size or args.shards is not None:
+                        parser.error("--upstream-f32 writes the text model in one file")
+                    model = glm5next.upstream_f32(args.checkpoint, args.gguf, layers=args.layers)
+                else:
+                    model = glm5next.build(args.part, args.checkpoint, args.gguf, **common)
+            elif model_type in inkling2.MODEL_TYPES:
+                if args.pool is not None:
+                    parser.error("--pool is a DeepSeek V4.1 option")
+                if args.upstream_f32:
+                    parser.error("--upstream-f32 is a GLM-5.3-Flash option")
+                if args.non_routed_quant != "none":
+                    parser.error("--non-routed-quant is an Ergo option")
+                model = inkling2.build(args.part, args.checkpoint, args.gguf, **common)
+            else:
+                parser.error(f"no converter for model_type {model_type!r}")
         if args.command == "convert":
             model.write()
         else:

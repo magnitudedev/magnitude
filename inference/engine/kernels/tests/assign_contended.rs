@@ -145,7 +145,7 @@ fn native_resolve_hpp_matches_contended_dma_physics() {
     };
     let charges = seismic::Charges::tally(&device);
     let (h, e, k, flight) = (64u64, 32u64, 4u64, 4u64);
-    let statics = [("H", h), ("E", e), ("K", k), ("ES", 0), ("TM", e)];
+    let statics = [("H", h), ("E", e), ("K", k), ("ES", 0), ("MB", 0), ("TM", e)];
     let spec = implementation
         .statics
         .iter()
@@ -209,6 +209,8 @@ fn native_resolve_hpp_matches_contended_dma_physics() {
                     router_norm: &ones,
                     router: &router,
                     bias: &bias,
+                    media_bias: &zeros(f32, &[0]),
+                    media_mask: &zeros(seismic::Element::i32(), &[0]),
                     expert_scale: &expert_scale,
                     routes: &mut routes,
                     weights: &mut weights,

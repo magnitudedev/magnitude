@@ -903,8 +903,10 @@ fn declared_values<'i>(
 
 /// Partition the declared domain. The checked declaration gives launch-local
 /// ownership; an entry parameter belongs to every launch whose geometry or
-/// condition reads it. An otherwise unowned entry parameter conservatively
-/// couples all launches unless it is a condition-only boundary parameter.
+/// condition reads it, and on CPU a launch's Seismic-owned participant count
+/// (`NativeParameterRole::Workers { launch }`) belongs to that launch alone.
+/// An otherwise unowned entry parameter conservatively couples all launches
+/// unless it is a condition-only boundary parameter.
 ///
 /// Which launches can run at a point, and which of them in one call, is
 /// read from their conditions: a condition the point's dimensions decide is
@@ -951,12 +953,20 @@ pub fn partition(
         if boundary.contains(&address) {
             continue;
         }
-        let mut reads = (0..implementation.launches.len())
-            .filter(|&launch| {
-                geometry_reads[launch].contains(&parameter.name)
-                    || condition_reads[launch].contains(&parameter.name)
-            })
-            .collect::<Vec<_>>();
+        let mut reads = match parameter.role {
+            seismic_lang::checked::NativeParameterRole::Workers { launch } => {
+                vec![launch as usize]
+            }
+            seismic_lang::checked::NativeParameterRole::Declared
+            | seismic_lang::checked::NativeParameterRole::Tier => {
+                (0..implementation.launches.len())
+                    .filter(|&launch| {
+                        geometry_reads[launch].contains(&parameter.name)
+                            || condition_reads[launch].contains(&parameter.name)
+                    })
+                    .collect::<Vec<_>>()
+            }
+        };
         if reads.is_empty() {
             reads = (0..implementation.launches.len()).collect();
         }
@@ -1784,5 +1794,69 @@ mod tests {
             ]
         );
         assert_eq!(group.declared(), 4);
+    }
+
+    #[test]
+    fn dead_conditional_launch_omits_its_cpu_workers_parameter() {
+        use seismic_lang::checked::NativeParameter;
+        let text = r#"fn scale[N, RHT](x: &tensor[N] f32, rht: &host tensor[0, RHT] i32) -> tensor[N] f32:
+    return to_owned(x)
+
+native scale for cpu from "scale.rs":
+    static (RHT)
+    params (ROWS in [8, 16, 32] default 8)
+    launch form:
+        threadgroups (1, 1, 1)
+        threads_per_threadgroup (1, 1, 1)
+    launch rht when RHT != 0:
+        threadgroups (1, 1, 1)
+        threads_per_threadgroup (1, 1, 1)
+    launch rows:
+        threadgroups (ceil_div(N, ROWS), 1, 1)
+        threads_per_threadgroup (1, 1, 1)
+"#;
+        let module = seismic_lang::checked::check_source(SourceSet::new(vec![SourceFile {
+            path: "scale.seismic".into(),
+            text: text.into(),
+        }]))
+        .unwrap();
+        let mut implementation = module
+            .native_implementation(module.entry_named("scale").unwrap(), BackendName::Cpu)
+            .unwrap()
+            .clone();
+        implementation
+            .params
+            .extend(NativeParameter::cpu_parameters(implementation.launches.len(), 8, &[]));
+        let implementation = implementation.at_device(&seismic_lang::device::BackendFloor(BackendName::Cpu));
+        let served = [PointShape {
+            label: "m1".into(),
+            dimensions: BTreeMap::from([("N".into(), 64)]),
+        }];
+
+        // When RHT == 0, launch 1 (`rht`) never runs: `cpu.workers.1` must be omitted.
+        let statics_off = NativeSpecialization::new().with_static("RHT", 0);
+        let plan_off = partition(&implementation, &statics_off, &served).unwrap();
+        assert_eq!(plan_off.groups.len(), 1);
+        assert_eq!(plan_off.groups[0].launches, [0, 2]);
+        let names_off: Vec<&str> = plan_off.groups[0]
+            .parameters
+            .iter()
+            .map(ParameterAddress::name)
+            .collect();
+        assert!(names_off.contains(&"cpu.workers.0"), "active launch 0 must keep cpu.workers.0: {names_off:?}");
+        assert!(names_off.contains(&"cpu.workers.2"), "active launch 2 must keep cpu.workers.2: {names_off:?}");
+        assert!(!names_off.contains(&"cpu.workers.1"), "dead launch 1 must not pollute search with cpu.workers.1: {names_off:?}");
+
+        // When RHT == 1, launch 1 (`rht`) is active: `cpu.workers.1` is included.
+        let statics_on = NativeSpecialization::new().with_static("RHT", 1);
+        let plan_on = partition(&implementation, &statics_on, &served).unwrap();
+        assert_eq!(plan_on.groups.len(), 1);
+        assert_eq!(plan_on.groups[0].launches, [0, 1, 2]);
+        let names_on: Vec<&str> = plan_on.groups[0]
+            .parameters
+            .iter()
+            .map(ParameterAddress::name)
+            .collect();
+        assert!(names_on.contains(&"cpu.workers.1"), "active launch 1 must include cpu.workers.1: {names_on:?}");
     }
 }

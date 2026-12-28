@@ -584,11 +584,15 @@ mod tests {
             experts,
             selected: 2,
             intermediate: features,
+            routed_input: None,
             router: Router {
                 weight: WeightDescriptor::stored("router", [experts, hidden]),
                 input: RouterInput::Operator,
                 score: ScoreFunction::Softmax,
-                selection: ExpertSelection::TopK { bias: None },
+                selection: ExpertSelection::TopK {
+                    bias: None,
+                    bias_space: magnitude_family_contracts::RouterBiasSpace::Score,
+                },
                 media_bias: None,
                 normalization: RouteNormalization::Sum,
                 scale: 1.0,
@@ -615,6 +619,7 @@ mod tests {
                 down: WeightDescriptor::stored("sh_down", [hidden, features]),
                 gate: SharedExpertGate::None,
                 output_norm: Some(rms("sh_out_norm", &[hidden])),
+                input_basis: None,
             }),
         };
         definition.decoder.blocks[0].sublayers[1].op = Operator::RoutedFfn(Box::new(routed));

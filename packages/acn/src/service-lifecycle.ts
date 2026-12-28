@@ -68,7 +68,7 @@ const unavailable = (state: AcnHealthState) =>
   )
 
 const remoteForbidden = HttpServerResponse.text(
-  "Magnitude application control is available only on this computer. Use an SSH tunnel to open Magnitude from another device.",
+  "Magnitude application control is disabled for remote devices. Enable Remote web interface in Settings → Network, or use an SSH tunnel.",
   { status: 403 },
 )
 

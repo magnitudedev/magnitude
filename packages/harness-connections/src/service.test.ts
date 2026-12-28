@@ -100,6 +100,7 @@ const bundledCodexCatalog = {
 
 const fixturePaths = (root: string): HarnessConnectionPaths => ({
   manifest: `${root}/magnitude/harness-connections.json`,
+  piExecutables: [],
   piModels: `${root}/pi/models.json`,
   piSettings: `${root}/pi/settings.json`,
   opencode: `${root}/opencode/opencode.json`,
@@ -1174,6 +1175,26 @@ describe("HarnessConnection model-set behavior", () => {
     }).pipe(Effect.provide([BunContext.layer, FetchHttpClient.layer, BunSqliteDriverLayer]))))
   })
 
+  it("leaves the user's numbers in YAML configuration as written", async () => {
+    await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "magnitude-yaml-numbers-" })
+      const paths = fixturePaths(root)
+      const initial = initialFiles(paths)
+      const files = [paths.hermes, paths.ompModels, paths.ompSettings]
+      const numbers = "discord:\n  free_response_channels:\n    - 1412345678901234567\n  channel_prompts:\n    1412345678901234567: Be brief\n"
+        + "umask: 0027\ntimeout: 1e3\nratio: 0.10\n"
+      yield* writeFixtures({ ...initial, ...Object.fromEntries(files.map((file) => [file, `${initial[file]}${numbers}`])) })
+      const service = yield* installedService(paths)
+      const harnesses = [HarnessIdSchema.make("hermes"), HarnessIdSchema.make("oh-my-pi")]
+
+      for (const harness of harnesses) yield* service.connect(harness, { model: Option.some(model) })
+      for (const file of files) expect(yield* fs.readFileString(file), file).toContain(numbers)
+      for (const harness of harnesses) yield* service.disconnect(harness)
+      for (const file of files) expect(yield* fs.readFileString(file), file).toContain(numbers)
+    }).pipe(Effect.provide([BunContext.layer, FetchHttpClient.layer, BunSqliteDriverLayer]))))
+  })
+
   it("registers startup only when explicitly requested", async () => {
     let startupCalls = 0
     await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
@@ -1413,6 +1434,56 @@ describe("HarnessConnection model-set behavior", () => {
     }).pipe(Effect.provide([BunContext.layer, FetchHttpClient.layer, BunSqliteDriverLayer]))))
   })
 
+  it.each([
+    ["pi", "piSettings", readJson, { theme: "dark", defaultProvider: "openrouter" }, { defaultProvider: "magnitude", defaultModel: model }],
+    ["hermes", "hermes", readYaml, { theme: "dark", model: { provider: "openrouter" } }, { model: { provider: "custom:magnitude", default: hermesLocalModelId(model) } }],
+  ] as const)("restores the provider without a default model on %s disconnect", async (id, configPath, readConfig, original, connected) => {
+    await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "magnitude-provider-only-" })
+      const paths = fixturePaths(root)
+      const file = paths[configPath]
+      yield* writeFixtures({ [file]: stringifyJson(original) })
+      const service = yield* installedService(paths)
+      const harness = HarnessIdSchema.make(id)
+
+      yield* service.connect(harness, { model: Option.some(model) })
+      expect(readConfig(yield* fs.readFileString(file))).toMatchObject(connected)
+      yield* service.sync(harness)
+      yield* service.disconnect(harness)
+
+      expect(readConfig(yield* fs.readFileString(file))).toEqual(original)
+    }).pipe(Effect.provide([BunContext.layer, FetchHttpClient.layer, BunSqliteDriverLayer]))))
+  })
+
+  it.each([
+    ["pi", "piSettings", readJson, "magnitude", { defaultProvider: "magnitude" }],
+    ["hermes", "hermes", readYaml, "custom:magnitude", { model: { provider: "custom:magnitude" } }],
+  ] as const)("does not restore Magnitude's own provider on %s disconnect", async (id, configPath, readConfig, provider, original) => {
+    await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "magnitude-own-provider-" })
+      const paths = fixturePaths(root)
+      const file = paths[configPath]
+      yield* writeFixtures({ [file]: stringifyJson({ theme: "dark", ...original }) })
+      const service = yield* installedService(paths)
+      const harness = HarnessIdSchema.make(id)
+
+      yield* service.connect(harness, { model: Option.some(model) })
+      const manifest = readJson(yield* fs.readFileString(paths.manifest)) as {
+        connections: Array<{ restore: { provider?: string } }>
+      }
+      expect(manifest.connections[0]?.restore).toEqual({})
+
+      // Recreate a receipt written before the guard was added.
+      manifest.connections[0]!.restore = { provider }
+      yield* fs.writeFileString(paths.manifest, stringifyJson(manifest))
+      yield* service.disconnect(harness)
+
+      expect(readConfig(yield* fs.readFileString(file))).toEqual({ theme: "dark" })
+    }).pipe(Effect.provide([BunContext.layer, FetchHttpClient.layer, BunSqliteDriverLayer]))))
+  })
+
   it("persists model selection and restores it on disconnect", async () => {
     await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem
@@ -1512,6 +1583,70 @@ describe("HarnessConnection model-set behavior", () => {
     }).pipe(Effect.provide([BunContext.layer, FetchHttpClient.layer, BunSqliteDriverLayer]))))
   })
 
+  it.each([
+    ["with a model", Option.some(model)],
+    ["without a model", Option.none()],
+  ])("restores a user's own Claude Code base URL after connecting %s", async (_, selected) => {
+    await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "magnitude-claude-base-url-" })
+      const paths = fixturePaths(root)
+      const settings = {
+        model: "opus",
+        env: { ANTHROPIC_BASE_URL: "https://gateway.example.com", ANTHROPIC_AUTH_TOKEN: "user-token" },
+      }
+      yield* writeFixtures({ ...initialFiles(paths), [paths.claude]: stringifyJson(settings) })
+      const service = yield* installedService(paths)
+      const harness = HarnessIdSchema.make("claude-code")
+
+      yield* service.connect(harness, { model: selected })
+      // A second connect must not record Magnitude's own URL as the one to restore.
+      yield* service.connect(harness, { model: selected })
+      yield* service.disconnect(harness)
+
+      expect(readJson(yield* fs.readFileString(paths.claude))).toEqual(settings)
+    }).pipe(Effect.provide([BunContext.layer, FetchHttpClient.layer, BunSqliteDriverLayer]))))
+  })
+
+  it("does not restore Magnitude's own earlier address as a Claude Code base URL", async () => {
+    await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "magnitude-claude-moved-" })
+      const paths = fixturePaths(root)
+      yield* writeFixtures(initialFiles(paths))
+      const harness = HarnessIdSchema.make("claude-code")
+      const before = yield* installedService(paths, models, "http://127.0.0.1:20200")
+      yield* before.connect(harness, { model: Option.none() })
+
+      const after = yield* installedService(paths)
+      yield* after.connect(harness, { model: Option.none() })
+      yield* after.disconnect(harness)
+
+      expect(readJson(yield* fs.readFileString(paths.claude)))
+        .toEqual(readJson(initialFiles(paths)[paths.claude]!))
+    }).pipe(Effect.provide([BunContext.layer, FetchHttpClient.layer, BunSqliteDriverLayer]))))
+  })
+
+  it("leaves a Claude Code base URL the user set while connected", async () => {
+    await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "magnitude-claude-changed-" })
+      const paths = fixturePaths(root)
+      yield* writeFixtures({
+        ...initialFiles(paths),
+        [paths.claude]: stringifyJson({ env: { ANTHROPIC_BASE_URL: "https://old.example.com" } }),
+      })
+      const service = yield* installedService(paths)
+      const harness = HarnessIdSchema.make("claude-code")
+      yield* service.connect(harness, { model: Option.none() })
+      yield* fs.writeFileString(paths.claude, stringifyJson({ env: { ANTHROPIC_BASE_URL: "https://new.example.com" } }))
+      yield* service.disconnect(harness)
+
+      expect(readJson(yield* fs.readFileString(paths.claude)))
+        .toEqual({ env: { ANTHROPIC_BASE_URL: "https://new.example.com" } })
+    }).pipe(Effect.provide([BunContext.layer, FetchHttpClient.layer, BunSqliteDriverLayer]))))
+  })
+
   it("restores only the prior Codex model selection and clears the owned catalog", async () => {
     await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem
@@ -1536,6 +1671,151 @@ describe("HarnessConnection model-set behavior", () => {
         openai_base_url: "https://user.example/v1",
       })
       expect(yield* fs.exists(paths.codexModels)).toBe(false)
+    }).pipe(Effect.provide([BunContext.layer, FetchHttpClient.layer, BunSqliteDriverLayer]))))
+  })
+
+  describe.each([
+    ["without choosing a model", Option.none()],
+    ["with a local model", Option.some(model)],
+  ] as const)("Codex connected %s", (_, selected) => {
+    it.each([
+      ["a custom provider and model", ['model_provider = "azure"', 'model = "gpt-5"']],
+      ["a custom provider and no model", ['model_provider = "azure"']],
+    ])("restores %s on disconnect", async (_, selection) => {
+      await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "magnitude-codex-provider-" })
+        const paths = fixturePaths(root)
+        const original = [
+          ...selection,
+          "",
+          "[model_providers.azure]",
+          'name = "Azure"',
+          'base_url = "https://user.example/v1"',
+          "",
+        ].join("\n")
+        yield* writeFixtures({ [paths.codexUser]: original })
+        const service = yield* installedService(paths)
+
+        yield* service.connect(HarnessIdSchema.make("codex"), { model: selected })
+        yield* service.sync(HarnessIdSchema.make("codex"))
+        yield* service.disconnect(HarnessIdSchema.make("codex"))
+
+        expect(Bun.TOML.parse(yield* fs.readFileString(paths.codexUser))).toEqual(Bun.TOML.parse(original))
+      }).pipe(Effect.provide([BunContext.layer, FetchHttpClient.layer, BunSqliteDriverLayer]))))
+    })
+  })
+
+  it("keeps an OpenAI model picked in Codex while connected instead of restoring a custom provider", async () => {
+    await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "magnitude-codex-picked-" })
+      const paths = fixturePaths(root)
+      yield* writeFixtures({ [paths.codexUser]: 'model_provider = "azure"\nmodel = "gpt-5"\n' })
+      const service = yield* installedService(paths)
+
+      yield* service.connect(HarnessIdSchema.make("codex"), { model: Option.none() })
+      const connected = yield* fs.readFileString(paths.codexUser)
+      yield* fs.writeFileString(paths.codexUser, connected.replace('model = "gpt-5"', 'model = "openai-fixture"'))
+      yield* service.disconnect(HarnessIdSchema.make("codex"))
+
+      expect(Bun.TOML.parse(yield* fs.readFileString(paths.codexUser))).toEqual({
+        model_provider: "openai",
+        model: "openai-fixture",
+      })
+    }).pipe(Effect.provide([BunContext.layer, FetchHttpClient.layer, BunSqliteDriverLayer]))))
+  })
+
+  it.each([
+    ["without choosing a model", Option.none(), { model_provider: "openai", model: "gpt-5" }],
+    ["with a local model", Option.some(model), {}],
+  ] as const)("does not restore the Magnitude provider after Codex reconnects %s and no saved record", async (_, selected, expected) => {
+    await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "magnitude-codex-lost-record-" })
+      const paths = fixturePaths(root)
+      yield* writeFixtures({ [paths.codexUser]: 'model = "gpt-5"\n' })
+      const service = yield* installedService(paths)
+
+      yield* service.connect(HarnessIdSchema.make("codex"), { model: selected })
+      yield* fs.remove(paths.manifest)
+      const reopened = yield* installedService(paths)
+      yield* reopened.connect(HarnessIdSchema.make("codex"), { model: selected })
+      yield* reopened.disconnect(HarnessIdSchema.make("codex"))
+
+      expect(Bun.TOML.parse(yield* fs.readFileString(paths.codexUser))).toEqual(expected)
+    }).pipe(Effect.provide([BunContext.layer, FetchHttpClient.layer, BunSqliteDriverLayer]))))
+  })
+
+  it("treats bracketed lines inside multi-line Codex values as content, not tables", async () => {
+    await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "magnitude-codex-multiline-" })
+      const paths = fixturePaths(root)
+      const original = [
+        'developer_instructions = """',
+        "Follow the team conventions:",
+        "[style guide](https://example.com/style)",
+        '"""',
+        'model_provider = "custom"',
+        'model = "user/model"',
+        "",
+        "[mcp_servers.docs]",
+        'command = "docs-mcp"',
+        "",
+      ].join("\n")
+      yield* writeFixtures({ [paths.codexUser]: original })
+      const service = yield* installedService(paths)
+
+      yield* service.connect(HarnessIdSchema.make("codex"), { model: Option.some(model) })
+      expect(Bun.TOML.parse(yield* fs.readFileString(paths.codexUser))).toMatchObject({
+        developer_instructions: (Bun.TOML.parse(original) as Record<string, unknown>).developer_instructions,
+        model_provider: "magnitude",
+        model: codexLocalModelId(model),
+        mcp_servers: { docs: { command: "docs-mcp" } },
+      })
+
+      yield* service.disconnect(HarnessIdSchema.make("codex"))
+      expect(Bun.TOML.parse(yield* fs.readFileString(paths.codexUser))).toEqual(Bun.TOML.parse(original))
+    }).pipe(Effect.provide([BunContext.layer, FetchHttpClient.layer, BunSqliteDriverLayer]))))
+  })
+
+  it("handles Windows CRLF line endings and multi-line values when editing Codex config.toml", async () => {
+    await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "magnitude-codex-crlf-" })
+      const paths = fixturePaths(root)
+      const original = [
+        "# Codex config",
+        'developer_instructions = """',
+        "Follow the team conventions:",
+        "[style guide](https://example.com/style)",
+        '"""',
+        'model_provider = "custom"',
+        'model = "user/model"',
+        "",
+        "[mcp_servers.docs]",
+        'command = "docs-mcp"',
+        "",
+      ].join("\r\n")
+      yield* writeFixtures({ [paths.codexUser]: original })
+      const service = yield* installedService(paths)
+
+      yield* service.connect(HarnessIdSchema.make("codex"), { model: Option.some(model) })
+      const updated = yield* fs.readFileString(paths.codexUser)
+      const tableIndex = updated.indexOf("[mcp_servers.docs]")
+      expect(tableIndex).toBeGreaterThan(-1)
+      expect(updated.slice(0, tableIndex)).toContain('model_provider = "magnitude"')
+      expect(updated.slice(0, tableIndex)).toContain(`model = "${codexLocalModelId(model)}"`)
+      expect(Bun.TOML.parse(updated)).toMatchObject({
+        developer_instructions: (Bun.TOML.parse(original) as Record<string, unknown>).developer_instructions,
+        model_provider: "magnitude",
+        model: codexLocalModelId(model),
+        mcp_servers: { docs: { command: "docs-mcp" } },
+      })
+
+      yield* service.disconnect(HarnessIdSchema.make("codex"))
+      expect(Bun.TOML.parse(yield* fs.readFileString(paths.codexUser))).toEqual(Bun.TOML.parse(original))
     }).pipe(Effect.provide([BunContext.layer, FetchHttpClient.layer, BunSqliteDriverLayer]))))
   })
 
@@ -1846,6 +2126,69 @@ describe("HarnessConnection model-set behavior", () => {
     }).pipe(Effect.provide([BunContext.layer, FetchHttpClient.layer, BunSqliteDriverLayer]))))
   })
 
+  it.each([
+    ["with a model", Option.some(model), "openai-compatible"],
+    ["without a model", Option.none(), "openai-compatible"],
+    ["with a model while another provider is in use", Option.some(model), "user-provider"],
+  ])("restores a user's own Cline OpenAI-compatible provider after connecting %s", async (_, selected, lastUsedProvider) => {
+    await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "magnitude-harness-cline-own-provider-" })
+      const paths = fixturePaths(root)
+      const providers = {
+        version: 1,
+        modes: {},
+        providers: {
+          "user-provider": { settings: { provider: "user-provider" } },
+          "openai-compatible": {
+            settings: {
+              provider: "openai-compatible",
+              apiKey: "user-key",
+              // Ends like Magnitude's own address, as some hosted services do.
+              baseUrl: "https://llm.example.com/inference/v1",
+              model: "user/model",
+            },
+            tokenSource: "manual",
+          },
+        },
+        lastUsedProvider,
+      }
+      const catalog = { version: 1, providers: { "openai-compatible": { models: { "user/model": { id: "user/model" } } } } }
+      yield* writeFixtures({
+        [paths.clineProviders]: stringifyJson(providers),
+        [paths.clineModels]: stringifyJson(catalog),
+      })
+      const service = yield* installedService(paths)
+      const harness = HarnessIdSchema.make("cline")
+
+      yield* service.connect(harness, { model: selected })
+      // A second connect must not record Magnitude's own entry as the one to restore.
+      yield* service.connect(harness, { model: selected })
+      yield* service.disconnect(harness)
+
+      expect(readJson(yield* fs.readFileString(paths.clineProviders))).toEqual(providers)
+      expect(readJson(yield* fs.readFileString(paths.clineModels))).toEqual(catalog)
+    }).pipe(Effect.provide([BunContext.layer, FetchHttpClient.layer, BunSqliteDriverLayer]))))
+  })
+
+  it("does not restore Magnitude's own earlier Cline provider", async () => {
+    await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "magnitude-harness-cline-moved-" })
+      const paths = fixturePaths(root)
+      const harness = HarnessIdSchema.make("cline")
+      const before = yield* installedService(paths, models, "http://127.0.0.1:20200")
+      yield* before.connect(harness, { model: Option.none() })
+
+      const after = yield* installedService(paths)
+      yield* after.connect(harness, { model: Option.none() })
+      yield* after.disconnect(harness)
+
+      expect(readJson(yield* fs.readFileString(paths.clineProviders))).toEqual({ version: 1, modes: {}, providers: {} })
+      expect(readJson(yield* fs.readFileString(paths.clineModels))).toEqual({ version: 1, providers: {} })
+    }).pipe(Effect.provide([BunContext.layer, FetchHttpClient.layer, BunSqliteDriverLayer]))))
+  })
+
   it("removes Cline's isolated provider and model catalog even after edits", async () => {
     await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem
@@ -2021,6 +2364,27 @@ describe("HarnessConnection model-set behavior", () => {
         model: "user/model",
         env: { USER_KEY: "preserve", ANTHROPIC_AUTH_TOKEN: "user-token" },
       })
+    }).pipe(Effect.provide([BunContext.layer, FetchHttpClient.layer, BunSqliteDriverLayer]))))
+  })
+
+  it("writes through a symlinked configuration file instead of replacing the link", async () => {
+    await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "magnitude-harness-symlink-" })
+      const paths = fixturePaths(root)
+      const dotfile = resolve(root, "dotfiles", "opencode.json")
+      yield* writeFixtures({ [dotfile]: initialFiles(paths)[paths.opencode]! })
+      yield* fs.makeDirectory(dirname(paths.opencode), { recursive: true })
+      yield* fs.symlink(dotfile, paths.opencode)
+      const service = yield* installedService(paths)
+
+      yield* service.connect(HarnessIdSchema.make("opencode"), { model: Option.some(model) })
+      expect(yield* fs.readLink(paths.opencode)).toBe(dotfile)
+      expect(readJson(yield* fs.readFileString(dotfile))).toMatchObject({ model: `magnitude/${model}` })
+
+      yield* service.disconnect(HarnessIdSchema.make("opencode"))
+      expect(yield* fs.readLink(paths.opencode)).toBe(dotfile)
+      expect(readJson(yield* fs.readFileString(dotfile))).toEqual({ theme: "dark", provider: {}, model: "user/model" })
     }).pipe(Effect.provide([BunContext.layer, FetchHttpClient.layer, BunSqliteDriverLayer]))))
   })
 

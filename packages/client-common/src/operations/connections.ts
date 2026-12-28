@@ -3,10 +3,14 @@ import { Group } from "@magnitudedev/effect-query";
 import { mutation, query, streamQuery } from "./bind";
 
 /** The latest inspection of every supported harness on the machine running Magnitude. */
+// A stream holds one of the few HTTP/1.1 connections a browser keeps to the service, so end it promptly once Connections closes.
 const WatchHarnessConnections = streamQuery(
   Rpcs.watchHarnessConnections,
   (client) => client.connections.watchHarnessConnections,
-  { reduce: (_, snapshot): HarnessConnectionsSnapshot => snapshot },
+  {
+    reduce: (_, snapshot): HarnessConnectionsSnapshot => snapshot,
+    gcTime: "1 second",
+  },
 );
 
 // The watch reinspects after every change, so mutations need no query synchronization.

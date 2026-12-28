@@ -21,6 +21,9 @@ pub enum TargetError {
     /// The device could not be opened now: the driver is out of memory, or
     /// the device is held by another process. Opening it later may succeed.
     DeviceBusy(String),
+    /// Opening or initializing the device failed with device loss (e.g.
+    /// `VK_ERROR_DEVICE_LOST` during or after a GPU driver timeout / TDR).
+    DeviceLost(String),
     /// Device/profile evidence was acquired, but could not certify the
     /// analytical contract. The immutable device description remains valid.
     InvalidExecutionProfile(String),
@@ -248,6 +251,21 @@ impl RefusalReading {
     }
 }
 
+impl InvocationError {
+    /// The capacity refusal this invocation rejection is, as `(required, available)`,
+    /// where `available < required` whenever `required > 0`.
+    pub fn capacity_refusal(&self) -> Option<(u64, u64)> {
+        match self {
+            Self::AllocationCapacity { required, available } => {
+                let required = u64::try_from(required).unwrap_or(u64::MAX);
+                let available = if *available < required { *available } else { 0 };
+                Some((required, available))
+            }
+            _ => None,
+        }
+    }
+}
+
 impl ExecutionError {
     /// The capacity refusal this error is, as the bytes required and the
     /// bytes available: a ledger's ([`Self::AllocationCapacity`], a demand
@@ -269,7 +287,22 @@ impl ExecutionError {
                 let available = if room < *required { room } else { 0 };
                 Some((*required, available))
             }
+            Self::IssueAndCompletionFailed { issue, completion } => {
+                issue.capacity_refusal().or_else(|| completion.capacity_refusal())
+            }
             _ => None,
+        }
+    }
+
+    /// Whether this failure is a terminal logical-device loss
+    /// (`Self::DeviceLost`), either directly or inside a compound failure.
+    pub fn is_device_lost(&self) -> bool {
+        match self {
+            Self::DeviceLost(_) => true,
+            Self::IssueAndCompletionFailed { issue, completion } => {
+                issue.is_device_lost() || completion.is_device_lost()
+            }
+            _ => false,
         }
     }
 }
@@ -319,6 +352,7 @@ impl fmt::Display for TargetError {
             Self::UnsupportedDriver(s) => write!(f, "unsupported driver: {s}"),
             Self::UnsupportedToolchain(s) => write!(f, "unsupported toolchain: {s}"),
             Self::DeviceUnavailable(s) | Self::DeviceBusy(s) => write!(f, "device unavailable: {s}"),
+            Self::DeviceLost(s) => write!(f, "device lost: {s}"),
             Self::InvalidExecutionProfile(s) => write!(f, "invalid execution profile: {s}"),
         }
     }
@@ -459,6 +493,12 @@ impl fmt::Display for ExecutionError {
                 f,
                 "allocation requires {required} bytes; {available} bytes available"
             ),
+            Self::DeviceRefused { required: 0, reading } => {
+                write!(
+                    f,
+                    "the driver refused a device operation due to memory pressure: {reading}"
+                )
+            }
             Self::DeviceRefused { required, reading } => {
                 write!(f, "the driver refused an allocation of {required} bytes: {reading}")
             }
@@ -553,6 +593,19 @@ mod tests {
         assert!(
             reserve_tight.to_string().contains("shared heap 0"),
             "{reserve_tight}"
+        );
+
+        let unsized_submit = ExecutionError::DeviceRefused {
+            required: 0,
+            reading: RefusalReading::HeapBudget {
+                budget: 11_895_214_080,
+                usage: 10_456_383_488,
+            },
+        };
+        assert_eq!(unsized_submit.capacity_refusal(), Some((0, 0)));
+        assert!(
+            !unsized_submit.to_string().contains("0 bytes"),
+            "unsized driver refusal must not claim 0 bytes: {unsized_submit}"
         );
     }
 }

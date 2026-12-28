@@ -122,6 +122,11 @@ export const makeClaudeCodeConnector = (paths: HarnessConnectionPaths, baseUrl =
     const source = yield* readOr(paths.claude, "{}\n")
     const value = jsonObject(source)
     const previous = valueAt(value, ["model"])
+    const previousBaseUrl = valueAt(value, ["env", "ANTHROPIC_BASE_URL"])
+    // The same path at another origin is Magnitude at an earlier address, not the user's endpoint.
+    const replacedBaseUrl = typeof previousBaseUrl === "string" && !previousBaseUrl.endsWith(new URL(baseUrl).pathname)
+      ? previousBaseUrl
+      : undefined
     const loggedIn = yield* claudeCodeHasLogin(paths, value)
     const changes: Array<readonly [ReadonlyArray<string>, unknown]> = [
       [["env", "ANTHROPIC_BASE_URL"], baseUrl],
@@ -139,9 +144,11 @@ export const makeClaudeCodeConnector = (paths: HarnessConnectionPaths, baseUrl =
       ? withoutLogin
       : removeOwnedJsonc(withoutLogin, ownedContextWindows([...spec.models, ...(spec.previousModels ?? [])]))
     yield* writeIfChanged(paths.claude, source, updateJsonc(base, changes))
-    return Option.map(spec.model, () => ({
+    const restore = {
       model: typeof previous === "string" ? Option.some(previous) : Option.none(),
-    }))
+      ...(replacedBaseUrl === undefined ? {} : { baseUrl: replacedBaseUrl }),
+    }
+    return Option.isSome(spec.model) || replacedBaseUrl !== undefined ? Option.some(restore) : Option.none()
   }),
   disconnect: (spec) => Effect.gen(function* () {
     const source = yield* readOr(paths.claude, "{}\n")
@@ -157,9 +164,14 @@ export const makeClaudeCodeConnector = (paths: HarnessConnectionPaths, baseUrl =
     const withoutGateway = isDeepStrictEqual(valueAt(jsonObject(withoutGatewayEnv), ["env"]), {})
       ? removeJsoncPaths(withoutGatewayEnv, [["env"]])
       : withoutGatewayEnv
-    const next = isAnthropicLocalModelId(current) && currentBaseUrl === baseUrl && Option.isSome(spec.restore)
-      ? updateJsonc(withoutGateway, [[["model"], Option.getOrUndefined(spec.restore.value.model)]])
-      : withoutGateway
+    // A base URL changed since connecting means the user has moved on; leave their settings alone.
+    const changes: Array<readonly [ReadonlyArray<string>, unknown]> = []
+    if (currentBaseUrl === baseUrl && Option.isSome(spec.restore)) {
+      const { model, baseUrl: previousBaseUrl } = spec.restore.value
+      if (isAnthropicLocalModelId(current)) changes.push([["model"], Option.getOrUndefined(model)])
+      if (previousBaseUrl !== undefined) changes.push([["env", "ANTHROPIC_BASE_URL"], previousBaseUrl])
+    }
+    const next = changes.length > 0 ? updateJsonc(withoutGateway, changes) : withoutGateway
     yield* writeIfChanged(paths.claude, source, next)
   }),
 })

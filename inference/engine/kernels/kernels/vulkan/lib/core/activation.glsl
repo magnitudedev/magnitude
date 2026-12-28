@@ -7,4 +7,5 @@
 
 #if defined(KERNEL_A)
 #define ACTIVATION_A ELEMENT_OF(KERNEL_A)
+#define ACTIVATION_A_KIND ELEMENT_KIND(KERNEL_A)
 #endif

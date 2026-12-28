@@ -99,4 +99,67 @@ void streams_sum(uint64_t x, uint64_t stream_stride, uint64_t column_stride, Out
 #undef STREAMS_UNIT_TERM
 }
 
+// Single-pass dual collapse of `x` by `weights` into `result` and `weights2`
+// into `result2`, using vectorized vec4 loads when unit-strided and aligned.
+void streams_collapse_dual(uint64_t x, uint64_t stream_stride, uint64_t column_stride, uint64_t weights,
+    uint64_t weight_stride, uint64_t weights2, uint64_t weight2_stride, Out result, uint64_t result_stride,
+    Out result2, uint64_t result2_stride, const uint streams, uint h, uint first, uint step) {
+    float w1[8], w2[8];
+    const bool cached = streams <= 8u;
+    if (cached) {
+        for (uint stream = 0u; stream < streams; ++stream) {
+            w1[stream] = element_f32_at(weights + uint64_t(stream) * weight_stride * 4ul);
+            w2[stream] = element_f32_at(weights2 + uint64_t(stream) * weight2_stride * 4ul);
+        }
+    }
+    if (column_stride == 1ul && result_stride == 1ul && result2_stride == 1ul && (x & 15ul) == 0ul
+        && (streams == 1u || (stream_stride & 3ul) == 0ul)) {
+        const uint vecs = h >> 2u;
+        for (uint v = first; v < vecs; v += step) {
+            const uint64_t base = uint64_t(v) * 4ul;
+            vec4 sum1 = vec4(0.0);
+            vec4 sum2 = vec4(0.0);
+            for (uint stream = 0u; stream < streams; ++stream) {
+                const vec4 vx = element_vec4_at(x + (uint64_t(stream) * stream_stride + base) * 4ul);
+                const float c1 = cached ? w1[stream] : element_f32_at(weights + uint64_t(stream) * weight_stride * 4ul);
+                const float c2 = cached ? w2[stream] : element_f32_at(weights2 + uint64_t(stream) * weight2_stride * 4ul);
+                sum1 += c1 * vx;
+                sum2 += c2 * vx;
+            }
+            out_put2(result, base, sum1.x, sum1.y);
+            out_put2(result, base + 2ul, sum1.z, sum1.w);
+            out_put2(result2, base, sum2.x, sum2.y);
+            out_put2(result2, base + 2ul, sum2.z, sum2.w);
+        }
+        for (uint column = (vecs << 2u) + first; column < h; column += step) {
+            float sum1 = 0.0;
+            float sum2 = 0.0;
+            for (uint stream = 0u; stream < streams; ++stream) {
+                const float vx = element_f32_at(x + (uint64_t(stream) * stream_stride + uint64_t(column)) * 4ul);
+                const float c1 = cached ? w1[stream] : element_f32_at(weights + uint64_t(stream) * weight_stride * 4ul);
+                const float c2 = cached ? w2[stream] : element_f32_at(weights2 + uint64_t(stream) * weight2_stride * 4ul);
+                sum1 += c1 * vx;
+                sum2 += c2 * vx;
+            }
+            out_put(result, uint64_t(column), sum1);
+            out_put(result2, uint64_t(column), sum2);
+        }
+        return;
+    }
+    for (uint column = first; column < h; column += step) {
+        float sum1 = 0.0;
+        float sum2 = 0.0;
+        for (uint stream = 0u; stream < streams; ++stream) {
+            const float vx = element_f32_at(
+                x + (uint64_t(stream) * stream_stride + uint64_t(column) * column_stride) * 4ul);
+            const float c1 = cached ? w1[stream] : element_f32_at(weights + uint64_t(stream) * weight_stride * 4ul);
+            const float c2 = cached ? w2[stream] : element_f32_at(weights2 + uint64_t(stream) * weight2_stride * 4ul);
+            sum1 += c1 * vx;
+            sum2 += c2 * vx;
+        }
+        out_put(result, uint64_t(column) * result_stride, sum1);
+        out_put(result2, uint64_t(column) * result2_stride, sum2);
+    }
+}
+
 #undef STREAMS_COLLAPSE

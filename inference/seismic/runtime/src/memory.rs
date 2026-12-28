@@ -38,8 +38,8 @@
 pub use seismic_memory::entry::{Backed, BackedCharge, CarvableCharge, Carved, Change, Charge, Charging, DropInChange, Entry, Refused, ScopedDrop, Store, Tally, Wiring};
 use crate::api::device::DeviceInner;
 pub use seismic_memory::{
-    AllocationFailure, HostBlock, NoBlockingAllocationGuard, PageSize, assert_blocking_allocation_allowed,
-    enter_no_blocking_allocation,
+    AllocationFailure, HostBlock, NoBlockingAllocationGuard, PageSize, TransientBuffer,
+    assert_blocking_allocation_allowed, enter_no_blocking_allocation,
 };
 use seismic_compiler::errors::ExecutionError;
 use seismic_native_target::process::{ProcessFootprint, ProcessId};
@@ -114,6 +114,24 @@ fn combine_host_footprint(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Grant {
     pub left: u64,
+    /// Admissible room on `DEVICE_LOCAL` heaps alone (when the backend
+    /// distinguishes device-local from host-visible heaps, e.g. 2-heap
+    /// unified Vulkan APUs). `None` when not separately reported.
+    pub device_local_left: Option<u64>,
+    /// Largest single-heap admissible room across `device_heaps`. `None` when
+    /// not separately reported.
+    pub max_block_left: Option<u64>,
+}
+
+impl Grant {
+    /// A grant carrying only aggregate remaining room `left`.
+    pub const fn of(left: u64) -> Self {
+        Self {
+            left,
+            device_local_left: None,
+            max_block_left: None,
+        }
+    }
 }
 
 /// Where one contract's storage lies.
@@ -569,5 +587,43 @@ mod tests {
         assert_eq!(device_stores.kinds(Contract::Upload), &[1]);
         assert_eq!(device_stores.kinds(Contract::Shared), &[1]);
         assert_eq!(device_stores.kinds(Contract::Words), &[1]);
+    }
+
+    #[test]
+    fn device_stores_opens_radeon_780m_3heap_excluding_bar_window() {
+        let topology = seismic_topology::fixtures::recorded::radeon_780m_windows();
+        let uuid = seismic_topology::fixtures::uuid(
+            seismic_topology::fixtures::RADEON_780M_WINDOWS_UUID,
+        );
+        let gpu = PhysicalIdentity::Uuid(uuid);
+        let executor = seismic_topology::fixtures::executor(
+            &topology,
+            seismic_lang::registry::BackendName::Vulkan,
+            &gpu,
+        );
+        let stores: Vec<Arc<dyn Store>> = vec![
+            Arc::new(Tally::unbounded(StoreIdentity::DeviceMemory(gpu.clone()))),
+            Arc::new(Tally::unbounded(StoreIdentity::HostRam)),
+        ];
+        let device_stores = DeviceStores::new(&topology, executor, stores, false);
+        assert_eq!(device_stores.kinds(Contract::DeviceOnly), &[0, 1]);
+        assert_eq!(device_stores.kinds(Contract::Upload), &[1]);
+        assert_eq!(device_stores.kinds(Contract::Shared), &[2]);
+        assert_eq!(device_stores.kinds(Contract::Words), &[2]);
+        // Regression for #458: on Windows Radeon 780M iGPU, every Contract in
+        // Contract::ALL resolves to DeviceMemory(gpu) while DeviceStores::stores
+        // also contains HostRam for transfer staging/driver objects. Rebuilding
+        // Charges by iterating Contract::ALL loses the HostRam entry; Charges
+        // must be shared directly instead.
+        let device_mem = StoreIdentity::DeviceMemory(gpu);
+        for contract in Contract::ALL {
+            assert_eq!(
+                device_stores.store(contract).identity(),
+                &device_mem,
+                "{contract:?} lands in DeviceMemory on Windows Radeon 780M"
+            );
+        }
+        assert_eq!(device_stores.host_store().identity(), &StoreIdentity::HostRam);
+        assert_eq!(device_stores.stores.len(), 2);
     }
 }

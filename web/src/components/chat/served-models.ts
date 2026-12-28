@@ -14,29 +14,35 @@ import {
 
 /**
  * Whether Chat's startup model and settings data is still arriving: before servable models, local
- * model discovery, or saved per-model defaults have settled. Failures settle immediately so errors
- * never stay behind a skeleton.
+ * model discovery, installed model assessment, or saved per-model defaults have settled. Failures
+ * settle immediately so errors never stay behind a skeleton.
  */
 export const chatModelsPending = ({
   servable,
   local,
   defaults,
   models,
+  settled = false,
 }: {
   readonly servable: Result.Result<unknown, unknown>
   readonly local: Result.Result<LocalModelsState, unknown>
   readonly defaults: Result.Result<unknown, unknown>
   readonly models: readonly InferenceModel[]
+  readonly settled?: boolean
 }): boolean => {
   if (Result.isFailure(servable) || Result.isFailure(defaults)) return false
   if (Result.isInitial(servable) || Result.isInitial(defaults) || Result.isInitial(local)) return true
   if (!Result.isSuccess(local)) return false
   if (local.value.preparation?.discovery?.complete === false) return true
+  const installedReady = local.value.models.filter(readyToChat)
+  if (installedReady.length === 0) return false
+  const installedAssessing = installedReady.some((model) => model.servingState._tag === "Assessing")
+  if (installedAssessing && (models.length === 0 || !settled)) return true
+  const installedFitting = installedReady.filter((model) => model.servingState._tag === "Assessed").length
   return (
     Result.isSuccess(servable) &&
     servable.waiting &&
-    models.length === 0 &&
-    local.value.models.some(readyToChat)
+    (models.length === 0 || (!settled && models.length < installedFitting))
   )
 }
 
@@ -53,11 +59,12 @@ export function useChatModels() {
     ? result.value.data.filter((model) =>
         model.architecture.input_modalities.includes("text") && model.architecture.output_modalities.includes("text"))
     : []
+  const allLocal = Result.isSuccess(local) ? [...local.value.models, ...local.value.hidden] : []
   const resolveModelId = (id: string): string => Result.isSuccess(local)
-    ? canonicalLocalModelId(local.value.models, id as ProviderModelId)
+    ? canonicalLocalModelId(allLocal, id as ProviderModelId)
     : id
   const localFor = (id: string) => Result.isSuccess(local)
-    ? Option.getOrUndefined(findLocalModelById(local.value.models, id as ProviderModelId))
+    ? Option.getOrUndefined(findLocalModelById(allLocal, id as ProviderModelId))
     : undefined
   const nameOf = (model: InferenceModel) => {
     const found = localFor(model.id)
@@ -76,6 +83,6 @@ export function useChatModels() {
     return limit !== undefined && limit > contextFor(model) ? limit : undefined
   }
   const active = Result.isSuccess(local) ? Option.flatMap(activeLocalModel(local.value), ({ model }) => localModelProviderModelId(model)) : Option.none<string>()
-  const preferred = Option.getOrUndefined(Option.filter(active, (id) => models.some((model) => model.id === id))) ?? models[0]?.id
+  const preferred: string | undefined = Option.getOrUndefined(Option.filter(active, (id) => models.some((model) => model.id === id))) ?? models.at(0)?.id
   return { result, local, models, preferred, resolveModelId, localFor, nameOf, contextFor, contextLimitFor }
 }

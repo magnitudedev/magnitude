@@ -180,5 +180,5 @@ export const uploadReleaseAssets = (options: {
       Effect.tapError(error => Console.error(String(error))),
       Effect.retry({ schedule: retry, while: retryable }),
     )
-  }, { concurrency: 3, discard: true })
+  }, { concurrency: 6, discard: true })
 })

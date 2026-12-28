@@ -1,20 +1,22 @@
 import { useContext, useEffect, useMemo, useRef, useState } from "react"
 import { Equal, Option } from "effect"
 import { Atom, RegistryContext, Result, useAtomSet, useAtomValue } from "@effect-atom/atom-react"
-import { CheckIcon, CircleNotchIcon, DownloadSimpleIcon, LightningIcon } from "@phosphor-icons/react"
-import { HUGGING_FACE_SEARCH_QUERY_MAXIMUM_BYTES, repositoryDisplayName, type ContextChoice, type DrafterChoice, type HuggingFaceFormModelId, type HuggingFaceRepositoryCheck, type HuggingFaceRepositoryId, type HuggingFaceSearchResponse, type HuggingFaceSearchResult, type LocalModel } from "@magnitudedev/sdk"
-import { SEARCH_BATCH_SIZE, deriveHardwareRoles, drafterCandidateDownloadBytes, formatContext, formatStorageSize, readSearchChecks, searchResultUnsupportedMessage, useAgentClient, useLocalInferenceHardware, useLocalModelMutations, useLocalModels, type AgentClient, type QuickSearchCheck, type SearchChecksProgress, type ServingMemory } from "@magnitudedev/client-common"
+import { CheckIcon, CircleNotchIcon, DownloadSimpleIcon, EyeIcon, LightningIcon } from "@phosphor-icons/react"
+import { HUGGING_FACE_SEARCH_QUERY_MAXIMUM_BYTES, repositoryDisplayName, type ContextChoice, type DrafterChoice, type HuggingFaceFormModelId, type HuggingFaceRepositoryCheck, type HuggingFaceRepositoryId, type HuggingFaceSearchResponse, type HuggingFaceSearchResult, type LocalModel, type LocalModelsState } from "@magnitudedev/sdk"
+import { SEARCH_BATCH_SIZE, activeLocalModel, deriveHardwareRoles, drafterCandidateDownloadBytes, formatContext, formatStorageSize, readSearchChecks, searchResultUnsupportedMessage, useAgentClient, useLocalInferenceHardware, useLocalModelDownloadStatus, useLocalModelMutations, useLocalModels, type AgentClient, type QuickSearchCheck, type SearchChecksProgress, type ServingMemory } from "@magnitudedev/client-common"
 import { Button } from "../ui/button"
-import { useHuggingFaceSignIn, visibleDeviceCode } from "../hugging-face"
+import { CandidateErrorNotice, useHuggingFaceSignIn, visibleDeviceCode } from "../hugging-face"
+import { candidateErrorNotice } from "../candidate-errors"
+import { modelCommandNotice } from "../model-error"
 import { labForDeveloper } from "../model-logo"
 import { downloadContents, transferLabel, methodName, onThisComputer, quantView, transferOf } from "./data"
 import { AUTO_CONTEXT, LiveContextSection } from "./context-picker"
 import { AUTO_DRAFTER, DrafterSection, drafterChoice, useDrafters, type DrafterSelection } from "./drafter-picker"
 import type { QuantView } from "./view"
+import { WithheldCatalogDrafter } from "./parts"
 import type { OfferedModel } from "./expanding-model"
 import { ExploreView, type ExploreHuggingFaceAccess, type ExploreMore, type ExploreResults, type ExploreRow, type PopularHuggingFaceState, type PopularHuggingFaceTab, type UnsupportedSearchResult } from "./explore-view"
 import {
-  downloadableRecommendations,
   recommendationsSettled,
   recommendedForYourMachine,
   type OfferedRecommendation,
@@ -42,11 +44,12 @@ function useDebounced<A>(value: A, delay: number): A {
 }
 
 /** What a search check reads: the repository the search listed, as it listed it. */
-const checkInput = (result: HuggingFaceSearchResult) => ({
+const checkInput = (result: HuggingFaceSearchResult, background?: boolean) => ({
   repository: result.repository,
   commit: result.commit,
   architecture: result.architecture,
   restricted: result.gated || result.private,
+  ...(background ? { background: true } : {}),
 })
 
 /** Candidate inspection reference pinned to the searched commit so inspection reuses the cached commit snapshot. */
@@ -62,7 +65,8 @@ const complete = (check: HuggingFaceRepositoryCheck) =>
  * - `"Checking"` before its first completion
  * - `"Retrying"` while a previously shown unchecked row is being retried
  * - `"Hidden"` when it doesn't run here, holds no model, or failed on a non-actionable search row
- * - `"Runnable"` when it offers a recommended quant
+ * - `"Runnable"` when it offers a recommended quant that fits on this machine
+ * - `"TooLarge"` when its smallest checked quant does not fit on this machine (`DoesNotFit`)
  * - `"Unchecked"` when the check didn't complete and `showUnchecked` is true (gated repo or direct single-repo lookup)
  */
 export const quickState = (
@@ -73,46 +77,59 @@ export const quickState = (
   if (check.waiting) return showUnchecked ? "Retrying" : "Checking"
   if (!Result.isSuccess(check) || !complete(check.value)) return showUnchecked ? "Unchecked" : "Hidden"
   if (check.value._tag === "NotAModel" || Option.isSome(check.value.unsupported)) return "Hidden"
-  return Option.isSome(check.value.recommended) ? "Runnable" : "Hidden"
+  if (Option.isNone(check.value.recommended)) return "Hidden"
+  return check.value.recommended.value.assessment?._tag === "DoesNotFit" ? "TooLarge" : "Runnable"
 }
 
 /**
- * Appends newly settled visible repositories to `previous` without ever reordering or removing already-revealed rows.
- * Normally only the contiguous settled prefix `0 .. frontier - 1` is released (exact download order); if
- * `releaseBehindFrontier` is true because the frontier repository stalled past `FRONTIER_GRACE_MS`, ready repositories
- * behind it are also appended in their download order.
+ * Appends newly settled visible repositories to `previous` (and `previousTooLarge` when `partitionTooLarge` is enabled)
+ * without ever reordering or removing already-revealed rows. Normally only the contiguous settled prefix
+ * `0 .. frontier - 1` is released (exact download order); if `releaseBehindFrontier` is true because the frontier
+ * repository stalled past `FRONTIER_GRACE_MS`, ready repositories behind it are also appended in their download order.
  */
 export const advanceRevealed = (input: {
   readonly previous: readonly string[]
+  readonly previousTooLarge?: readonly string[]
   readonly listed: readonly HuggingFaceSearchResult[]
   readonly checks: ReadonlyMap<string, Result.Result<HuggingFaceRepositoryCheck, unknown>>
   readonly frontier: number
   readonly releaseBehindFrontier: boolean
   readonly showUnchecked: (result: HuggingFaceSearchResult) => boolean
-}): readonly string[] => {
-  const existing = new Set(input.previous)
+  readonly partitionTooLarge?: boolean
+}): { readonly revealed: readonly string[]; readonly revealedTooLarge: readonly string[] } => {
+  const prevTooLarge = input.previousTooLarge ?? []
+  const existing = new Set([...input.previous, ...prevTooLarge])
   const limit = input.releaseBehindFrontier ? input.listed.length : input.frontier
   let next: string[] | null = null
+  let nextTooLarge: string[] | null = null
   for (let index = 0; index < limit; index += 1) {
     const result = input.listed[index]!
     if (existing.has(result.repository)) continue
     const check = input.checks.get(result.repository)
     if (!check) continue
     const state = quickState(check, input.showUnchecked(result))
-    if (state === "Runnable" || state === "Unchecked" || state === "Retrying") {
+    if (state === "TooLarge" && input.partitionTooLarge) {
+      if (nextTooLarge === null) nextTooLarge = [...prevTooLarge]
+      nextTooLarge.push(result.repository)
+      existing.add(result.repository)
+    } else if (state === "Runnable" || state === "TooLarge" || state === "Unchecked" || state === "Retrying") {
       if (next === null) next = [...input.previous]
       next.push(result.repository)
       existing.add(result.repository)
     }
   }
-  return next ?? input.previous
+  return {
+    revealed: next ?? input.previous,
+    revealedTooLarge: nextTooLarge ?? prevTooLarge,
+  }
 }
 
-/** What a search's schedule has read: each listed repository's quick check, those fully checked, the locked reveal order, and frontier progress. */
+/** What a search's schedule has read: each listed repository's quick check, those fully checked, the locked reveal orders, and frontier progress. */
 export interface SearchSchedule {
   readonly checks: ReadonlyMap<string, Result.Result<HuggingFaceRepositoryCheck, unknown>>
   readonly full: ReadonlySet<string>
   readonly revealed: readonly string[]
+  readonly revealedTooLarge: readonly string[]
   readonly progress: SearchChecksProgress
 }
 
@@ -129,6 +146,8 @@ export const sameSchedule = (previous: SearchSchedule, next: SearchSchedule): bo
   && previous.progress.exhausted === next.progress.exhausted
   && previous.revealed.length === next.revealed.length
   && next.revealed.every((key, index) => previous.revealed[index] === key)
+  && previous.revealedTooLarge.length === next.revealedTooLarge.length
+  && next.revealedTooLarge.every((key, index) => previous.revealedTooLarge[index] === key)
   && previous.checks.size === next.checks.size
   && [...next.checks].every(([key, check]) => previous.checks.has(key) && Equal.equals(previous.checks.get(key), check))
   && previous.full.size === next.full.size
@@ -150,6 +169,9 @@ export const searchSchedule = (
     readonly hovered?: Atom.Atom<string | null>
     readonly hideUnchecked?: boolean
     readonly skipFullPrefetch?: boolean
+    readonly maxQuickChecks?: number
+    readonly partitionTooLarge?: boolean
+    readonly background?: boolean
   },
 ) =>
   Atom.make((get): SearchSchedule => {
@@ -159,8 +181,10 @@ export const searchSchedule = (
     const full = new Set<string>()
     const previous = get.self<SearchSchedule>()
     const previousRevealed = Option.match(previous, { onNone: () => [] as readonly string[], onSome: value => value.revealed })
+    const previousRevealedTooLarge = Option.match(previous, { onNone: () => [] as readonly string[], onSome: value => value.revealedTooLarge })
     const urgent = options?.opened ? get(options.opened) : null
     const hovered = options?.hovered ? get(options.hovered) : null
+    const partitionTooLarge = options?.partitionTooLarge ?? false
     // Only show an unchecked/retry card when the user can act on it (gated repo) or explicitly looked up that one repo;
     // ambient browse feeds (Popular on HF) skip unchecked/gated rows so runnable models lead cleanly.
     const showUnchecked = (result: HuggingFaceSearchResult) =>
@@ -168,13 +192,15 @@ export const searchSchedule = (
     const progress = readSearchChecks({
       listed: items.map(result => result.repository),
       target: get(target),
-      revealed: new Set(previousRevealed),
+      revealed: new Set([...previousRevealed, ...previousRevealedTooLarge]),
       prefetched: Option.match(previous, { onNone: () => undefined, onSome: value => value.full }),
       urgent,
       priority: hovered ? [hovered] : undefined,
+      maxQuickChecks: options?.maxQuickChecks,
+      countTooLarge: !partitionTooLarge,
       quick: (key) => {
         const result = byKey.get(key)!
-        const check = get(client.Models.CheckHuggingFaceRepository(checkInput(result))).result
+        const check = get(client.Models.CheckHuggingFaceRepository(checkInput(result, options?.background))).result
         checks.set(key, check)
         return quickState(check, showUnchecked(result))
       },
@@ -189,15 +215,17 @@ export const searchSchedule = (
     })
     const releasedKey = options?.releasedFrontier ? get(options.releasedFrontier) : null
     const frontierKey = progress.frontier < items.length ? items[progress.frontier]!.repository : null
-    const revealed = advanceRevealed({
+    const { revealed, revealedTooLarge } = advanceRevealed({
       previous: previousRevealed,
+      previousTooLarge: previousRevealedTooLarge,
       listed: items,
       checks,
       frontier: progress.frontier,
       releaseBehindFrontier: frontierKey !== null && releasedKey === frontierKey,
       showUnchecked,
+      partitionTooLarge,
     })
-    const next: SearchSchedule = { checks, full, revealed, progress }
+    const next: SearchSchedule = { checks, full, revealed, revealedTooLarge, progress }
     return Option.match(previous, { onNone: () => next, onSome: value => sameSchedule(value, next) ? value : next })
   })
 
@@ -278,9 +306,32 @@ const useRepositoryQuants = (memory: ServingMemory) => function useOpened(
   }
   const repository = inspectCatalogRepo ? catalogRepo! : model.key
   const source = inspected.value.source
-  const quants = inspected.value.versions.map(version => quantView(
-    { key: version.modelId, name: version.label, repository, sizeBytes: version.sizeBytes, downloadBytes: version.downloadBytes, drafterTarget: { _tag: "Candidate", source, files: version.files } },
-    Option.getOrNull(version.assessment), memory)).sort((left, right) => left.sizeBytes - right.sizeBytes)
+  const projector = Option.getOrUndefined(inspected.value.projector)
+  const quants = inspected.value.versions.map(version => {
+    const versionDrafter = Option.getOrUndefined(Option.flatMap(version.drafter, (candidate) =>
+      candidate.verdict._tag === "Bound" && candidate.automatic
+        ? Option.some({ reference: candidate.reference, method: candidate.verdict.method })
+        : Option.none()))
+    return quantView(
+      {
+        key: version.modelId,
+        name: version.label,
+        repository,
+        sizeBytes: version.sizeBytes,
+        downloadBytes: version.downloadBytes,
+        onThisComputer: Option.getOrNull(version.onThisComputer),
+        drafterTarget: {
+          _tag: "Candidate",
+          source,
+          files: version.files,
+          ...(projector ? { projector } : {}),
+          ...(versionDrafter ? { drafter: versionDrafter } : {}),
+        },
+      },
+      Option.getOrNull(version.assessment),
+      memory,
+    )
+  }).sort((left, right) => left.sizeBytes - right.sizeBytes)
   if (quants.length === 0) return model
   const best = inspected.value.versions.find(version => version.recommended)
   const drafter = Option.getOrNull(Option.flatMap(Option.fromNullable(best), version => version.drafter))
@@ -311,12 +362,16 @@ export const exploreFirst = (repository: string, offered: readonly { readonly mo
 /** Maximum curated Magnitude Picks pinned above Hugging Face search results. */
 const MAX_MATCHING_PICKS = 3
 
-/** Splits text into lowercase search tokens, separating punctuation and letter↔digit boundaries (`qwen3.8` → `["qwen", "3.8"]`). */
+/**
+ * Splits text into lowercase search tokens, separating punctuation and letter↔digit boundaries
+ * (`qwen3.8` → `["qwen", "3.8"]`) while keeping parameter-size `b` suffixes attached (`4b`, `35b`)
+ * so queries like `qwen4` do not falsely match `Qwen3.5 4B`.
+ */
 const searchTokens = (text: string): readonly string[] =>
   text
     .toLowerCase()
     .replace(/([a-z])(\d)/g, "$1 $2")
-    .replace(/(\d)([a-z])/g, "$1 $2")
+    .replace(/(\d)(?!b(?:[^a-z0-9]|$))([a-z])/g, "$1 $2")
     .split(/[^a-z0-9.]+/)
     .map(token => token.replace(/^\.+|\.+$/g, ""))
     .filter(Boolean)
@@ -332,12 +387,18 @@ const tokenMatches = (queryToken: string, haystackToken: string): boolean => {
 const queryRepository = (query: string): string | null => {
   const cleaned = query
     .trim()
-    .replace(/^https?:\/\/(?:www\.)?huggingface\.co\//i, "")
+    .replace(/^hf:/i, "")
+    .replace(/^https?:\/\/(?:www\.)?(?:huggingface\.co|hf\.co)\//i, "")
+    .replace(/^(?:www\.)?(?:huggingface\.co|hf\.co)\//i, "")
     .replace(/[?#].*$/, "")
     .replace(/\/+$/, "")
-  const parts = cleaned.split("/")
+  const [withoutQuant] = cleaned.split(":")
+  if (!withoutQuant) return null
+  const parts = withoutQuant.split("/")
   if (parts.length < 2 || !parts[0] || !parts[1] || /\s/.test(parts[0]) || /\s/.test(parts[1])) return null
-  return `${parts[0]}/${parts[1]}`.toLowerCase()
+  const [repoName] = parts[1].split("@")
+  if (!repoName) return null
+  return `${parts[0]}/${repoName}`.toLowerCase()
 }
 
 const ownedNoteFor = (model: OfferedModel, owned: ReadonlySet<string>): string | undefined => {
@@ -345,9 +406,23 @@ const ownedNoteFor = (model: OfferedModel, owned: ReadonlySet<string>): string |
   return have ? (have.bits > 0 ? `You have the ${have.bits}-bit quant` : `You have ${have.name}`) : undefined
 }
 
+const diskShortfallNoteFor = (entry: OfferedRecommendation): string | undefined => {
+  if (Option.isSome(entry.recommendation.chosen)) return undefined
+  const smallestFitting = entry.model.quants.find(quant =>
+    Boolean(quant.fits || quant.tightFitContext != null) && quant.missingDiskBytes > 0,
+  )
+  return smallestFitting ? `Needs ${formatStorageSize(smallestFitting.missingDiskBytes)} more free disk` : undefined
+}
+
+const runnableInSearch = (entry: OfferedRecommendation): boolean =>
+  Option.isSome(entry.recommendation.chosen)
+  || entry.model.quants.some(quant => Boolean(quant.fits || quant.tightFitContext != null))
+
 /**
  * Curated recommendations that run on this machine and match `query`, ranked in recommendation order to pin above
- * Hugging Face search results. Also keeps an explicit `first` offered model leading without duplicates.
+ * Hugging Face search results (including models that fit in memory but need more free disk space, since Hugging Face
+ * search omits curated repositories on text queries). Also keeps an explicit `first` offered model leading without
+ * duplicates.
  */
 export const matchingRecommendations = (
   query: string,
@@ -366,9 +441,9 @@ export const matchingRecommendations = (
   const repo = queryRepository(trimmed)
   const queryTerms = repo === null ? searchTokens(trimmed) : []
   if (repo === null && queryTerms.length === 0) return picks
-  for (const entry of downloadableRecommendations(offered)) {
+  for (const entry of offered) {
     if (picks.length >= MAX_MATCHING_PICKS) break
-    if (seen.has(entry.model.key)) continue
+    if (seen.has(entry.model.key) || !runnableInSearch(entry)) continue
     const matches = repo !== null
       ? entry.model.quants.some(quant => quant.repository?.toLowerCase() === repo)
       : (() => {
@@ -376,7 +451,7 @@ export const matchingRecommendations = (
           return queryTerms.every(term => haystack.some(candidate => tokenMatches(term, candidate)))
         })()
     if (!matches) continue
-    picks.push({ model: entry.model, note: ownedNoteFor(entry.model, owned) })
+    picks.push({ model: entry.model, note: ownedNoteFor(entry.model, owned) ?? diskShortfallNoteFor(entry) })
     seen.add(entry.model.key)
   }
   return picks
@@ -393,22 +468,19 @@ interface ExploreProps {
   readonly paused?: boolean
 }
 
-/**
- * A quant's Download, which says it is starting from the click until the service lists the download (this button is
- * then replaced); if nothing is listed within half a minute, the request failed and it offers Download again.
- */
-function DownloadButton({ size, contents, disabled, start }: { size: number; contents: string | null; disabled: boolean; start: () => void }) {
-  const [starting, setStarting] = useState(false)
-  useEffect(() => {
-    if (!starting) return
-    const timer = setTimeout(() => setStarting(false), 30_000)
-    return () => clearTimeout(timer)
-  }, [starting])
-  if (starting) return <Button disabled><CircleNotchIcon className="motion-safe:animate-spin" />Starting…</Button>
-  return <span className="flex items-center gap-3">
-    {contents && <span className="text-xs text-slate-500">{contents}</span>}
-    <Button disabled={disabled} onClick={() => { setStarting(true); start() }}><DownloadSimpleIcon />Download {formatStorageSize(size)}</Button>
-  </span>
+function DownloadButton({ quant, size, disabled, start }: { quant: QuantView; size: number; disabled: boolean; start: () => void }) {
+  const status = useLocalModelDownloadStatus(quant.key, quant.repository, quant.name)
+  if (status._tag === "Starting") return <Button disabled><CircleNotchIcon className="motion-safe:animate-spin" />Starting…</Button>
+  const contents = downloadContents({ drafter: null }, quant)
+  const notice = status._tag === "InstallFailed" ? { ...modelCommandNotice(status.failure), retryable: true }
+    : status._tag === "AddFailed" ? candidateErrorNotice(status.error) : undefined
+  return <div className="space-y-2">
+    {notice && <CandidateErrorNotice notice={notice} />}
+    <span className="flex flex-wrap items-center justify-end gap-3">
+      {contents && <span className="text-xs text-slate-500">{contents}</span>}
+      <Button disabled={disabled} onClick={start}><DownloadSimpleIcon />Download {formatStorageSize(size)}</Button>
+    </span>
+  </div>
 }
 
 /** Effective context selection for an Explore quant: tight-fit quants auto-preselect their largest fitting rung below 32K. */
@@ -425,23 +497,26 @@ export const effectiveContextChoice = (
 }
 
 /** A Hugging Face quant's Download once its candidate target is known, adding the chosen drafter's download size. */
-function HuggingFaceDownloadWithDrafter({ quant, target, repository, selection, downloadable, start }: {
-  quant: QuantView; target: NonNullable<QuantView["drafterTarget"]>; repository: HuggingFaceRepositoryId; selection: DrafterSelection; downloadable: boolean; start: (drafter: DrafterChoice) => void
+function HuggingFaceDownloadWithDrafter({ quant, target, selection, downloadable, start }: {
+  quant: QuantView; target: NonNullable<QuantView["drafterTarget"]>; selection: DrafterSelection; downloadable: boolean; start: (drafter: DrafterChoice) => void
 }) {
   const { chosen } = useDrafters(target, selection)
   const drafterBytes = Option.match(chosen, { onNone: () => 0, onSome: drafterCandidateDownloadBytes })
-  return <DownloadButton key={`${repository}:${quant.key}`} size={quant.downloadBytes + drafterBytes} contents={downloadContents({ drafter: null }, quant)} disabled={!downloadable}
+  return <DownloadButton quant={quant} size={quant.downloadBytes + drafterBytes} disabled={!downloadable}
     start={() => start(drafterChoice(selection, chosen))} />
 }
 
 /** A Hugging Face quant's Download: its files and projector, plus the drafter chosen for it once inspected. */
-function HuggingFaceDownload({ quant, repository, selection, downloadable, start }: {
-  quant: QuantView; repository: HuggingFaceRepositoryId; selection: DrafterSelection; downloadable: boolean; start: (drafter: DrafterChoice) => void
+function HuggingFaceDownload({ quant, selection, context, downloadable, start }: {
+  quant: QuantView; selection: DrafterSelection; context: ContextChoice; downloadable: boolean; start: (drafter: DrafterChoice) => void
 }) {
   if (quant.drafterTarget !== null) {
-    return <HuggingFaceDownloadWithDrafter quant={quant} target={quant.drafterTarget} repository={repository} selection={selection} downloadable={downloadable} start={start} />
+    const target = quant.drafterTarget._tag === "Candidate" && context._tag === "Fixed"
+      ? { ...quant.drafterTarget, context }
+      : quant.drafterTarget
+    return <HuggingFaceDownloadWithDrafter quant={quant} target={target} selection={selection} downloadable={downloadable} start={start} />
   }
-  return <DownloadButton key={`${repository}:${quant.key}`} size={quant.downloadBytes} contents={downloadContents({ drafter: null }, quant)} disabled={!downloadable}
+  return <DownloadButton quant={quant} size={quant.downloadBytes} disabled={!downloadable}
     start={() => start({ _tag: "Auto" })} />
 }
 
@@ -451,22 +526,28 @@ export function useDownload(
   contextSelections: Readonly<Record<string, ContextChoice>> = {},
 ) {
   const client = useAgentClient()
+  const install = useAtomSet(client.Models.SyncLocalModel)
   const add = useAtomSet(client.Models.AddHuggingFaceModel)
-  const { install } = useLocalModelMutations()
+  const { unhide } = useLocalModelMutations()
   const local = useLocalModels()
   const byId = new Map<string, LocalModel>(Result.isSuccess(local) ? local.value.models.map(model => [model.modelId, model]) : [])
+  const hiddenById = new Map<string, LocalModel>(Result.isSuccess(local) ? local.value.hidden.map(model => [model.modelId, model]) : [])
   return (model: OfferedModel, quant: QuantView) => {
-    const existing = byId.get(quant.key)
+    const existing = byId.get(quant.key) ?? (quant.onThisComputer ? byId.get(quant.onThisComputer) : undefined)
     const transfer = existing ? transferOf(existing) : undefined
     if (transfer) return <Button disabled><CircleNotchIcon className="motion-safe:animate-spin" />{transferLabel(transfer).text}</Button>
     if (existing && onThisComputer(existing)) return <Button disabled variant="outline"><CheckIcon />Downloaded</Button>
+    const hidden = hiddenById.get(quant.key) ?? (quant.onThisComputer ? hiddenById.get(quant.onThisComputer) : undefined)
+    if (hidden && onThisComputer(hidden)) return <Button variant="outline" onClick={() => unhide(hidden.modelId)}><EyeIcon />Show in Your models</Button>
+    if (quant.onThisComputer) return <Button disabled variant="outline"><CheckIcon />Downloaded</Button>
     const choice = effectiveContextChoice(quant, contextSelections)
     const downloadable = quant.fits || (choice._tag === "Fixed" && quant.tightFitContext != null)
     const context = choice._tag === "Fixed" ? Option.some(choice) : Option.none<ContextChoice>()
-    if (model.catalog) return <DownloadButton key={quant.key} size={quant.downloadBytes} contents={downloadContents({ drafter: null }, quant)} disabled={!downloadable || quant.missingDiskBytes > 0} start={() => install(quant.key as HuggingFaceFormModelId, context)} />
+    if (model.catalog) return <DownloadButton key={quant.key} quant={quant} size={quant.downloadBytes} disabled={!downloadable || quant.missingDiskBytes > 0}
+      start={() => install({ modelId: quant.key as HuggingFaceFormModelId, context })} />
     if (quant.repository === null) return null
     const repository = quant.repository as HuggingFaceRepositoryId
-    return <HuggingFaceDownload key={quant.key} quant={quant} repository={repository} selection={selections[quant.key] ?? AUTO_DRAFTER} downloadable={downloadable}
+    return <HuggingFaceDownload key={quant.key} quant={quant} selection={selections[quant.key] ?? AUTO_DRAFTER} context={choice} downloadable={downloadable}
       start={drafter => add({ repository, revision: Option.none(), version: Option.some(quant.name), drafter, context, force: false })} />
   }
 }
@@ -474,37 +555,64 @@ export function useDownload(
 /** A catalog model's drafter, which comes with it: named beside its download, with the bytes it adds. */
 function CatalogDrafter({ drafter }: { drafter: NonNullable<OfferedModel["drafter"]> }) {
   return <span className="inline-flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-400" title="A drafter is a small model that drafts tokens ahead to speed up replies.">
-    <LightningIcon weight="fill" className="size-3.5 text-amber-500" />
+    <LightningIcon weight="fill" className="size-3.5 text-orange-500" />
     <span>Using <span className="font-medium text-slate-800 dark:text-slate-200">{drafter.method} drafter</span></span>
     {drafter.sizeBytes > 0 && <span className="text-slate-500">· {formatStorageSize(drafter.sizeBytes)}</span>}
   </span>
 }
 
-/**
- * The drafter beside an opened model's download: a Hugging Face quant's choice once its repository is inspected, a
- * catalog quant's own drafter, or nothing for a catalog quant without one.
- */
-const drafterFor = (selections: Readonly<Record<string, DrafterSelection>>, select: (key: string, selection: DrafterSelection) => void) =>
-  (model: OfferedModel, quant: QuantView) => model.catalog
-    ? model.drafter && quant.drafterBytes > 0 ? <CatalogDrafter drafter={model.drafter} /> : null
-    : quant.drafterTarget
-      ? <DrafterSection key={quant.key} target={quant.drafterTarget} selection={selections[quant.key] ?? AUTO_DRAFTER} onSelect={selection => select(quant.key, selection)} />
-      : model.checking
-        ? <span role="status" className="flex items-center gap-1.5 text-xs text-slate-500"><CircleNotchIcon aria-hidden="true" className="size-3.5 motion-safe:animate-spin" />Finding a drafter…</span>
-        : null
+const drafterFor = (
+  selections: Readonly<Record<string, DrafterSelection>>,
+  contextSelections: Readonly<Record<string, ContextChoice>>,
+  select: (key: string, selection: DrafterSelection) => void,
+) =>
+  (model: OfferedModel, quant: QuantView) => {
+    if (model.catalog) {
+      if (model.drafter && quant.drafterBytes > 0) return <CatalogDrafter drafter={model.drafter} />
+      if (model.drafter && quant.drafterWithheld) return <WithheldCatalogDrafter method={model.drafter.method} fits={quant.fits} note={quant.drafterWithheldNote} />
+      return null
+    }
+    if (quant.drafterTarget) {
+      const choice = effectiveContextChoice(quant, contextSelections)
+      const target = quant.drafterTarget._tag === "Candidate" && choice._tag === "Fixed"
+        ? { ...quant.drafterTarget, context: choice }
+        : quant.drafterTarget
+      return <DrafterSection key={quant.key} target={target} selection={selections[quant.key] ?? AUTO_DRAFTER} onSelect={selection => select(quant.key, selection)} />
+    }
+    return model.checking
+      ? <span role="status" className="flex items-center gap-1.5 text-xs text-slate-500"><CircleNotchIcon aria-hidden="true" className="size-3.5 motion-safe:animate-spin" />Finding a drafter…</span>
+      : null
+  }
 
 /** Context selector beside Drafter in an opened Explore card. */
 const contextFor = (
   memory: ServingMemory,
   selections: Readonly<Record<string, ContextChoice>>,
+  drafterSelections: Readonly<Record<string, DrafterSelection>>,
   select: (key: string, choice: ContextChoice) => void,
 ) => (model: OfferedModel, quant: QuantView) => {
   if (!quant.fits && quant.tightFitContext == null) return null
   const choice = effectiveContextChoice(quant, selections)
-  const target = model.catalog
+  const baseTarget = model.catalog
     ? ({ _tag: "Model", modelId: quant.key as HuggingFaceFormModelId } as const)
     : quant.drafterTarget
-  if (!target) return null
+  if (!baseTarget) return null
+  let target = baseTarget
+  if (baseTarget._tag === "Candidate") {
+    const drafterSelection = drafterSelections[quant.key] ?? AUTO_DRAFTER
+    if (drafterSelection._tag === "None") {
+      const { drafter: _, ...withoutDrafter } = baseTarget
+      target = withoutDrafter
+    } else if (drafterSelection._tag === "Candidate" && drafterSelection.candidate.verdict._tag === "Bound") {
+      target = {
+        ...baseTarget,
+        drafter: {
+          reference: drafterSelection.candidate.reference,
+          method: drafterSelection.candidate.verdict.method,
+        },
+      }
+    }
+  }
   return (
     <LiveContextSection
       key={quant.key}
@@ -584,12 +692,27 @@ function useSearchResults(
   opened: Atom.Writable<string | null>,
   hovered: Atom.Writable<string | null>,
   signedIn: boolean,
-  options: { readonly enabled?: boolean; readonly initialBatchSize?: number; readonly hideUnchecked?: boolean; readonly skipFullPrefetch?: boolean } = {},
+  options: {
+    readonly enabled?: boolean
+    readonly initialBatchSize?: number
+    readonly maxRepos?: number
+    readonly hideUnchecked?: boolean
+    readonly skipFullPrefetch?: boolean
+    readonly maxQuickChecks?: number
+    readonly maxAutoEmptyPages?: number
+    readonly partitionTooLarge?: boolean
+    readonly background?: boolean
+  } = {},
 ): ExploreResults {
   const enabled = options.enabled ?? settled !== ""
   const batchSize = options.initialBatchSize ?? SEARCH_BATCH_SIZE
+  const maxRepos = options.maxRepos
   const hideUnchecked = options.hideUnchecked ?? false
   const skipFullPrefetch = options.skipFullPrefetch ?? false
+  const maxQuickChecks = options.maxQuickChecks
+  const maxAutoEmptyPages = options.maxAutoEmptyPages ?? MAX_AUTO_EMPTY_PAGES
+  const partitionTooLarge = options.partitionTooLarge ?? false
+  const background = options.background ?? false
   const client = useAgentClient()
   const registry = useContext(RegistryContext)
   const pinnedRepository = first?._tag === "Repository" ? first.repository : null
@@ -631,10 +754,21 @@ function useSearchResults(
       if (pinnedWaiting && current.shown.length === 0) return NO_RESULTS
       const pageValue = Result.isSuccess(page) && !page.waiting ? page.value : null
       const pinned = Result.isSuccess(pinnedPage) ? pinnedPage.value.results.find(result => result.repository === pinnedRepository) : undefined
-      return dedupeResults(listedFirst([...current.shown, ...(pageValue?.results ?? [])], pinned))
+      const deduped = dedupeResults(listedFirst([...current.shown, ...(pageValue?.results ?? [])], pinned))
+      return maxRepos !== undefined ? deduped.slice(0, maxRepos) : deduped
     })
     const targetAtom = Atom.make((get) => get(currentAtom).target)
-    const scheduleAtom = searchSchedule(client, listedAtom, targetAtom, { releasedFrontier, pinnedRepository, opened, hovered, hideUnchecked, skipFullPrefetch })
+    const scheduleAtom = searchSchedule(client, listedAtom, targetAtom, {
+      releasedFrontier,
+      pinnedRepository,
+      opened,
+      hovered,
+      hideUnchecked,
+      skipFullPrefetch,
+      maxQuickChecks,
+      partitionTooLarge,
+      background,
+    })
     return Atom.make((get) => ({
       current: get(currentAtom),
       page: get(pageAtom),
@@ -642,7 +776,7 @@ function useSearchResults(
       listed: get(listedAtom),
       schedule: get(scheduleAtom),
     }))
-  }, [client, enabled, settled, batchSize, hideUnchecked, skipFullPrefetch, pinnedRepository, paging, releasedFrontier, opened, hovered])
+  }, [client, enabled, settled, batchSize, maxRepos, hideUnchecked, skipFullPrefetch, maxQuickChecks, partitionTooLarge, background, pinnedRepository, paging, releasedFrontier, opened, hovered])
 
   const { current, page, pinnedPage, listed, schedule } = useAtomValue(search)
   const pageLoading = Result.isInitial(page) || page.waiting
@@ -663,7 +797,7 @@ function useSearchResults(
   }, [enabled, frontierKey, checking, frontierStarted, setReleasedFrontier])
 
   const consecutiveEmpty = revealedCount > current.shownBeforePage ? 0 : current.emptyPages + 1
-  const canAutoAdvance = enabled && !loading && exhausted && Option.isSome(nextCursor) && consecutiveEmpty < MAX_AUTO_EMPTY_PAGES
+  const canAutoAdvance = enabled && !loading && exhausted && Option.isSome(nextCursor) && consecutiveEmpty < maxAutoEmptyPages
 
   useEffect(() => {
     if (!canAutoAdvance || !pageValue || Option.isNone(nextCursor)) return
@@ -722,7 +856,7 @@ function useSearchResults(
   const byKey = new Map<string, HuggingFaceSearchResult>(listed.map(result => [result.repository, result]))
   const showUnchecked = (result: HuggingFaceSearchResult) =>
     !hideUnchecked && (result.gated || result.repository === pinnedRepository || listed.length === 1)
-  const rows: ExploreRow[] = schedule.revealed.flatMap((key) => {
+  const buildRows = (keys: readonly string[]): ExploreRow[] => keys.flatMap((key) => {
     const result = byKey.get(key)
     const check = schedule.checks.get(key)
     if (!result || !check) return []
@@ -730,6 +864,8 @@ function useSearchResults(
     const row = searchRow(result, check, schedule.full.has(key), showUnchecked(result), retry, memory)
     return row ? [row] : []
   })
+  const rows = buildRows(schedule.revealed)
+  const tooLargeRows = buildRows(schedule.revealedTooLarge)
   const unsupported: UnsupportedSearchResult[] = []
   for (const result of listed) {
     const check = schedule.checks.get(result.repository)
@@ -751,7 +887,7 @@ function useSearchResults(
       : hasMoreRemote ? (exhausted ? { _tag: "Manual", onMore: loadMore } : { _tag: "Auto", onMore: loadMore })
       : null
 
-  return { _tag: "Results", rows, unsupported, more }
+  return { _tag: "Results", rows, tooLargeRows, unsupported, more }
 }
 
 const POPULAR_TAB_QUERY: Record<PopularHuggingFaceTab, string> = {
@@ -762,9 +898,53 @@ const POPULAR_TAB_QUERY: Record<PopularHuggingFaceTab, string> = {
 
 const POPULAR_INITIAL_BATCH = 8
 
-const popularFeedSettled = (searched: ExploreResults): boolean =>
-  searched._tag === "Failed"
-  || (searched._tag === "Results" && searched.more?._tag !== "Loading" && searched.more?._tag !== "Checking")
+/** Top Popular Hugging Face repositories warmed gently in the background during quiet idle. */
+export const POPULAR_DRIP_BATCH = 5
+
+/** Concurrency-1 gentle drip used by hidden background Explore preloading so idle warming never contends with user work. */
+export const POPULAR_PRELOAD_QUICK_CHECKS = 1
+
+/** Quiet idle wait before warming Popular HF repos for returning users who already have local/external models. */
+export const IDLE_DRIP_DELAY_MS = 20_000
+
+/**
+ * Delay before hidden background preloading of the default Popular tab may start, or `null` when ineligible:
+ * - Requires discovery, hardware measurement (`Measured`), and catalog assessment to be complete.
+ * - Pauses whenever any local model is actively requested/loading/loaded/stopping or any download is `Installing`.
+ * - Starts immediately (`0`) for first-time users with no models on this computer yet.
+ * - Waits `IDLE_DRIP_DELAY_MS` (20s) for returning users who already have local/external/hidden models.
+ */
+export const popularPreloadDelayMs = (
+  hardware: Result.Result<unknown, unknown>,
+  models: Result.Result<LocalModelsState, unknown>,
+): number | null => {
+  if (
+    !Result.isSuccess(hardware)
+    || !Result.isSuccess(models)
+    || !models.value.preparation.discovery.complete
+    || models.value.preparation.measurement._tag !== "Measured"
+    || !models.value.preparation.assessment.complete
+    || models.value.models.some((model) =>
+      model.servingState._tag === "Assessed"
+      && model.servingState.assessment._tag === "Fits"
+      && model.servingState.assessment.residency.performance._tag === "Pending",
+    )
+    || models.value.models.some((model) => model.acquisitionState._tag === "Installing")
+    || Option.isSome(activeLocalModel(models.value))
+  ) {
+    return null
+  }
+  const hasLocalModels =
+    models.value.models.some(onThisComputer)
+    || models.value.hidden.some(onThisComputer)
+  return hasLocalModels ? IDLE_DRIP_DELAY_MS : 0
+}
+
+/** Whether hidden background preloading of the default Popular tab is eligible (immediately or after idle delay). */
+export const shouldPreloadPopularModels = (
+  hardware: Result.Result<unknown, unknown>,
+  models: Result.Result<LocalModelsState, unknown>,
+): boolean => popularPreloadDelayMs(hardware, models) !== null
 
 const popularStateOf = (searched: ExploreResults): PopularHuggingFaceState => {
   if (searched._tag === "Searching" || searched._tag === "Idle") return { _tag: "Loading" }
@@ -772,59 +952,86 @@ const popularStateOf = (searched: ExploreResults): PopularHuggingFaceState => {
   return {
     _tag: "Ready",
     rows: searched.rows,
+    tooLargeRows: searched.tooLargeRows,
     checking: searched.more?._tag === "Loading" || searched.more?._tag === "Checking",
     more: searched.more,
   }
 }
 
 /**
- * Quietly warms the Popular / Uncensored / Finetunes Hugging Face feeds into the shared query cache once the service
- * is ready and hardware measurement has finished, so opening Explore and switching tabs is instant. Runs quick checks
- * only and staggers tabs sequentially to stay within the browser's connection budget.
+ * Whether an Explore Hugging Face browse feed (`popular`, `uncensored`, `finetunes`) should run live
+ * network and assessment queries now:
+ * - Suppressed while Explore is occluded (`paused`) or while an explicit Search query is active.
+ * - Any tab the user explicitly selected (`explicitTabs`) runs immediately at interactive priority
+ *   and stays mounted so switching back never resets state or re-fetches.
+ * - The ambient default `popular` tab defers while Magnitude Picks are still settling
+ *   (`!recommendationsSettled`) so foreground Popular checks and full-quant prefetches never starve
+ *   `CatalogFrontier` (`AssessmentPriority::CatalogFrontier`, tier 1) in `AssessmentScheduler`,
+ *   unless hardware measurement has failed and is waiting to retry (`benchmark.failed`).
+ */
+export const popularFeedEnabled = (input: {
+  readonly tab: PopularHuggingFaceTab
+  readonly paused: boolean
+  readonly searching: boolean
+  readonly recommendations: RecommendationsView
+  readonly explicitTabs: ReadonlySet<PopularHuggingFaceTab>
+}): boolean => {
+  if (input.paused || input.searching) return false
+  if (input.explicitTabs.has(input.tab)) return true
+  if (input.tab !== "popular") return false
+  return recommendationsSettled(input.recommendations) || input.recommendations.benchmark?.failed === true
+}
+
+/**
+ * Quietly warms the top 5 Popular Hugging Face repositories (`POPULAR_DRIP_BATCH`, concurrency 1,
+ * `background: true`, no multi-page crawling, no full quant prefetch) into the shared query cache
+ * once discovery, hardware measurement, and catalog assessment have settled and nothing is active
+ * or downloading. For returning users who already have models on this computer, waits a 20-second
+ * quiet idle window after startup or last model unload, cancelling immediately if a model loads,
+ * downloads, or the user opens Explore.
  */
 export function PopularModelsPreloader() {
   const models = useLocalModels()
   const hardware = useLocalInferenceHardware()
-  const ready = Result.isSuccess(hardware)
-    && Result.isSuccess(models)
-    && models.value.preparation.measurement._tag === "Measured"
-    && models.value.preparation.assessment.complete
+  const delayMs = popularPreloadDelayMs(hardware, models)
+  const [idleReady, setIdleReady] = useState(delayMs === 0)
+  useEffect(() => {
+    if (delayMs === null) {
+      setIdleReady(false)
+      return
+    }
+    if (delayMs === 0) {
+      setIdleReady(true)
+      return
+    }
+    setIdleReady(false)
+    const timer = setTimeout(() => setIdleReady(true), delayMs)
+    return () => clearTimeout(timer)
+  }, [delayMs])
+  const enabled = delayMs !== null && (delayMs === 0 || idleReady)
   const memory: ServingMemory = Result.isSuccess(hardware)
     ? deriveHardwareRoles(hardware.value).servingMemory
     : "Device"
   const noopOpened = useMemo(() => Atom.make<string | null>(null), [])
   const noopHovered = useMemo(() => Atom.make<string | null>(null), [])
-  const popular = useSearchResults(
-    POPULAR_TAB_QUERY.popular,
-    POPULAR_TAB_QUERY.popular,
-    null,
-    memory,
-    noopOpened,
-    noopHovered,
-    false,
-    { enabled: ready, initialBatchSize: POPULAR_INITIAL_BATCH, hideUnchecked: true, skipFullPrefetch: true },
-  )
-  const popularDone = popularFeedSettled(popular)
-  const uncensored = useSearchResults(
-    POPULAR_TAB_QUERY.uncensored,
-    POPULAR_TAB_QUERY.uncensored,
-    null,
-    memory,
-    noopOpened,
-    noopHovered,
-    false,
-    { enabled: ready && popularDone, initialBatchSize: POPULAR_INITIAL_BATCH, hideUnchecked: true, skipFullPrefetch: true },
-  )
-  const uncensoredDone = popularFeedSettled(uncensored)
   useSearchResults(
-    POPULAR_TAB_QUERY.finetunes,
-    POPULAR_TAB_QUERY.finetunes,
+    POPULAR_TAB_QUERY.popular,
+    POPULAR_TAB_QUERY.popular,
     null,
     memory,
     noopOpened,
     noopHovered,
     false,
-    { enabled: ready && popularDone && uncensoredDone, initialBatchSize: POPULAR_INITIAL_BATCH, hideUnchecked: true, skipFullPrefetch: true },
+    {
+      enabled,
+      initialBatchSize: POPULAR_DRIP_BATCH,
+      maxRepos: POPULAR_DRIP_BATCH,
+      hideUnchecked: true,
+      skipFullPrefetch: true,
+      maxQuickChecks: POPULAR_PRELOAD_QUICK_CHECKS,
+      maxAutoEmptyPages: 0,
+      background: true,
+    },
   )
   return null
 }
@@ -853,6 +1060,12 @@ export function Explore(props: ExploreProps) {
     onOpenVerification: openVerification,
   }
   const [popularTab, setPopularTab] = useState<PopularHuggingFaceTab>("popular")
+  const [explicitPopularTabs, setExplicitPopularTabs] = useState<ReadonlySet<PopularHuggingFaceTab>>(() => new Set())
+  const handlePopularTabChange = (tab: PopularHuggingFaceTab) => {
+    if (tab === popularTab) return
+    setPopularTab(tab)
+    setExplicitPopularTabs(current => current.has(tab) ? current : new Set([...current, tab]))
+  }
   const trimmed = props.query.trim()
   const settled = useDebounced(trimmed, 350)
   const tooLong = new TextEncoder().encode(settled).length > HUGGING_FACE_SEARCH_QUERY_MAXIMUM_BYTES
@@ -872,7 +1085,9 @@ export function Explore(props: ExploreProps) {
     hfState === "SignedIn",
     { enabled: !paused && searching && !tooLong && settled !== "" },
   )
-  // Keep all 3 Popular tabs mounted with staggered warm-up so switching tabs never resets state or re-fetches.
+  // Defer ambient Popular until Magnitude Picks settle so foreground Popular checks and full-quant
+  // prefetches never starve CatalogFrontier on cold caches; load explicitly selected tabs immediately
+  // and keep visited tabs mounted so switching back never resets state or re-fetches.
   const popularFeed = useSearchResults(
     POPULAR_TAB_QUERY.popular,
     POPULAR_TAB_QUERY.popular,
@@ -881,9 +1096,19 @@ export function Explore(props: ExploreProps) {
     opened,
     hovered,
     hfState === "SignedIn",
-    { enabled: !paused && !searching, initialBatchSize: POPULAR_INITIAL_BATCH, hideUnchecked: true },
+    {
+      enabled: popularFeedEnabled({
+        tab: "popular",
+        paused,
+        searching,
+        recommendations: props.recommendations,
+        explicitTabs: explicitPopularTabs,
+      }),
+      initialBatchSize: POPULAR_INITIAL_BATCH,
+      hideUnchecked: true,
+      partitionTooLarge: true,
+    },
   )
-  const popularDone = popularFeedSettled(popularFeed)
   const uncensoredFeed = useSearchResults(
     POPULAR_TAB_QUERY.uncensored,
     POPULAR_TAB_QUERY.uncensored,
@@ -892,9 +1117,19 @@ export function Explore(props: ExploreProps) {
     opened,
     hovered,
     hfState === "SignedIn",
-    { enabled: !paused && !searching && (popularTab === "uncensored" || popularDone), initialBatchSize: POPULAR_INITIAL_BATCH, hideUnchecked: true },
+    {
+      enabled: popularFeedEnabled({
+        tab: "uncensored",
+        paused,
+        searching,
+        recommendations: props.recommendations,
+        explicitTabs: explicitPopularTabs,
+      }),
+      initialBatchSize: POPULAR_INITIAL_BATCH,
+      hideUnchecked: true,
+      partitionTooLarge: true,
+    },
   )
-  const uncensoredDone = popularFeedSettled(uncensoredFeed)
   const finetunesFeed = useSearchResults(
     POPULAR_TAB_QUERY.finetunes,
     POPULAR_TAB_QUERY.finetunes,
@@ -903,7 +1138,18 @@ export function Explore(props: ExploreProps) {
     opened,
     hovered,
     hfState === "SignedIn",
-    { enabled: !paused && !searching && (popularTab === "finetunes" || (popularDone && uncensoredDone)), initialBatchSize: POPULAR_INITIAL_BATCH, hideUnchecked: true },
+    {
+      enabled: popularFeedEnabled({
+        tab: "finetunes",
+        paused,
+        searching,
+        recommendations: props.recommendations,
+        explicitTabs: explicitPopularTabs,
+      }),
+      initialBatchSize: POPULAR_INITIAL_BATCH,
+      hideUnchecked: true,
+      partitionTooLarge: true,
+    },
   )
   const popularSearched = popularTab === "popular"
     ? popularFeed
@@ -913,8 +1159,8 @@ export function Explore(props: ExploreProps) {
   const [selections, setSelections] = useState<Readonly<Record<string, DrafterSelection>>>({})
   const [contextSelections, setContextSelections] = useState<Readonly<Record<string, ContextChoice>>>({})
   const download = useDownload(selections, contextSelections)
-  const drafters = drafterFor(selections, (key, selection) => setSelections(current => ({ ...current, [key]: selection })))
-  const contexts = contextFor(props.memory, contextSelections, (key, choice) => setContextSelections(current => ({ ...current, [key]: choice })))
+  const drafters = drafterFor(selections, contextSelections, (key, selection) => setSelections(current => ({ ...current, [key]: selection })))
+  const contexts = contextFor(props.memory, contextSelections, selections, (key, choice) => setContextSelections(current => ({ ...current, [key]: choice })))
   const notices = noticeFor(contextSelections)
   const idlePicks = useMemo(
     () => recommendedForYourMachine(props.recommendations.offered, props.owned),
@@ -924,13 +1170,24 @@ export function Explore(props: ExploreProps) {
     () => trimmed === "" ? [] : matchingRecommendations(trimmed, props.recommendations.offered, props.owned, props.first),
     [trimmed, props.recommendations.offered, props.owned, props.first],
   )
+  const picksSettled = recommendationsSettled(props.recommendations)
+  const roomNote = props.recommendations.roomShortfall && picksSettled
+    ? `${props.recommendations.roomShortfall.name} would be the top pick here with ${formatStorageSize(props.recommendations.roomShortfall.missingBytes)} more free disk space.`
+    : null
   const results: ExploreResults = trimmed === ""
-    ? { _tag: "Idle", picks: idlePicks, loadingPicks: !recommendationsSettled(props.recommendations), popular: popularStateOf(popularSearched) }
+    ? {
+        _tag: "Idle",
+        picks: idlePicks,
+        loadingPicks: !picksSettled,
+        benchmark: props.recommendations.benchmark,
+        roomNote,
+        popular: popularStateOf(popularSearched),
+      }
     : tooLong ? { _tag: "Failed", picks: matchedPicks, message: "This search is longer than Hugging Face accepts. Shorten it." }
     : trimmed !== settled ? { _tag: "Searching", picks: matchedPicks }
     : { ...searched, picks: matchedPicks }
   const useOpened = useMemo(() => useRepositoryQuants(props.memory), [props.memory])
   return <ExploreView query={props.query} setQuery={props.setQuery} families={props.recommendations.families} owned={props.owned}
     results={results} download={download} drafters={drafters} contexts={contexts} notices={notices} useOpened={useOpened} huggingFace={huggingFace}
-    onExpand={setOpened} onPrefetch={setHovered} popularTab={popularTab} onPopularTabChange={setPopularTab} />
+    onExpand={setOpened} onPrefetch={setHovered} popularTab={popularTab} onPopularTabChange={handlePopularTabChange} />
 }

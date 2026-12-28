@@ -8,8 +8,14 @@
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 mod platform {
-    const ARENAS: libc::c_int = 2;
-    const MMAP_THRESHOLD_BYTES: libc::c_int = 1024 * 1024;
+    /// Four arenas match the service's capped max active background CPU threads (4), preventing
+    /// glibc's default `8 * cores` arena fragmentation while avoiding severe 2-arena futex
+    /// contention during concurrent assessment.
+    const ARENAS: libc::c_int = 4;
+    /// 2 MiB threshold keeps genuinely large GGUF header and graph buffers on direct
+    /// `mmap`/`munmap` (returning pages immediately on free so peak RSS stays bounded) while
+    /// letting sub-2 MiB allocations reuse the 4 arenas without constant `mmap` TLB shootdowns.
+    const MMAP_THRESHOLD_BYTES: libc::c_int = 2 * 1024 * 1024;
 
     pub fn configure() {
         // SAFETY: mallopt only changes allocator parameters; it is called before the runtime
@@ -53,6 +59,35 @@ mod platform {
 }
 
 pub use platform::{configure, release_now};
+
+/// Return freed arena pages to the OS at most once every 3 seconds during active assessment waves.
+///
+/// Calling `malloc_trim(0)` after every single preparation causes heavy glibc arena lock and
+/// `madvise` contention (45–59% kernel sys time), whereas waiting 30s lets gigabytes of freed
+/// transient planning buffers pile up inside arenas. Throttling to 3s keeps peak RSS tight with
+/// negligible sys overhead.
+pub fn release_throttled() {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Instant;
+
+    const MIN_INTERVAL_MS: u64 = 3_000;
+    static ORIGIN: OnceLock<Instant> = OnceLock::new();
+    static LAST_TRIM_MS: AtomicU64 = AtomicU64::new(0);
+
+    let origin = *ORIGIN.get_or_init(Instant::now);
+    let now_ms = u64::try_from(origin.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let last = LAST_TRIM_MS.load(Ordering::Relaxed);
+    if now_ms.saturating_sub(last) < MIN_INTERVAL_MS {
+        return;
+    }
+    if LAST_TRIM_MS
+        .compare_exchange(last, now_ms, Ordering::AcqRel, Ordering::Relaxed)
+        .is_ok()
+    {
+        release_now();
+    }
+}
 
 #[cfg(any(all(target_os = "linux", target_env = "gnu"), target_os = "macos"))]
 pub async fn release_free_memory() {

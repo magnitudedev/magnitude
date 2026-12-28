@@ -458,6 +458,15 @@ impl BankRecords {
         self.stage_limit.get(group).copied().unwrap_or(0) / 2
     }
 
+    /// Update the dynamic opportunistic staging concurrency cap for `group`
+    /// as the bank grows or shrinks past its initial floor.
+    pub(in crate::experts) fn set_stage_limit(&mut self, group: usize, slots: usize) {
+        assert!(slots.is_multiple_of(2), "group {group} staging cap {slots} must be even");
+        if let Some(limit) = self.stage_limit.get_mut(group) {
+            *limit = slots;
+        }
+    }
+
     /// The record step `step`'s pass reads `layer`'s `expert` in, as the
     /// device resolves the map: none where it reads it from its scratch
     /// slot. It never names a record lent to that step's group: the lend
@@ -483,6 +492,15 @@ impl BankRecords {
     fn map(&self, (layer, expert): Staged, record: usize, from: MapStep) {
         if let Some(maps) = self.maps() {
             maps[layer].map_covering(expert, record, from);
+        }
+    }
+
+    /// Map `expert` to `record`, strictly from `from` on (`StampedMap::map`),
+    /// never pulling `MAP_FROM` back below `from` into already-submitted steps
+    /// on boundary-parked backends (Vulkan).
+    fn map_strict(&self, (layer, expert): Staged, record: usize, from: MapStep) {
+        if let Some(maps) = self.maps() {
+            maps[layer].map(expert, record, from);
         }
     }
 
@@ -589,6 +607,12 @@ impl BankRecords {
         self.maps().map_or(0, |maps| maps[layer].view().from(expert))
     }
 
+    /// The `StampedMap` `UNTIL` step currently stored for `(layer, expert)`
+    /// (`0` when the bank has no device maps).
+    pub fn map_until(&self, layer: usize, expert: usize) -> Step {
+        self.maps().map_or(0, |maps| maps[layer].view().until(expert))
+    }
+
     /// Immediately reclaim an already-served `Record::Held` slot in `group`
     /// (zero D2H write-back, caller verified `steps.served(from, until, v_layer, progress)`
     /// and `can_reuse(record)`) directly into `Record::DemandLanding { staged, borrowed_stage: false }`.
@@ -630,11 +654,34 @@ impl BankRecords {
         group: usize,
         staged: Option<Staged>,
         lending: bool,
+        can_reuse: impl FnMut(usize) -> bool,
+    ) -> Option<usize> {
+        self.claim_demand_landing_preferred(group, staged, None, lending, can_reuse)
+    }
+
+    /// Like [`Self::claim_demand_landing`], preferring `preferred` (the expert's
+    /// home slot `home(layer) + expert`) when it is free, usable, and reusable
+    /// so streamed demand landings naturally land at home.
+    pub fn claim_demand_landing_preferred(
+        &mut self,
+        group: usize,
+        staged: Option<Staged>,
+        preferred: Option<usize>,
+        lending: bool,
         mut can_reuse: impl FnMut(usize) -> bool,
     ) -> Option<usize> {
-        let record = self
-            .free(group)
-            .find(|&record| self.usable_when(group, record, lending) && can_reuse(record))?;
+        let record = preferred
+            .filter(|&record| {
+                record < self.groups[group].present
+                    && self.groups[group].contents[record] == Record::Free
+                    && !self.lends(group, record)
+                    && self.usable_when(group, record, lending)
+                    && can_reuse(record)
+            })
+            .or_else(|| {
+                self.free(group)
+                    .find(|&record| self.usable_when(group, record, lending) && can_reuse(record))
+            })?;
         self.set(group, record, Record::DemandLanding { staged });
         Some(record)
     }
@@ -659,8 +706,13 @@ impl BankRecords {
         if self.layers[staged.0].1[staged.1].is_some() || self.placing.contains(&staged) {
             return false;
         }
+        let from = from(staged.0);
         self.hold(staged, record);
-        self.map(staged, record, from(staged.0).into());
+        if from.is_strict() {
+            self.map_strict(staged, record, from.into());
+        } else {
+            self.map(staged, record, from.into());
+        }
         true
     }
 
@@ -695,19 +747,50 @@ impl BankRecords {
     /// Drain deferred unpromoted `Record::DemandLanding` slots once `can_reuse`
     /// confirms no consumer lease or quarantine pins them.
     pub fn drain_demand_landings(&mut self, mut can_reuse: impl FnMut(usize, usize) -> bool) -> bool {
+        self.drain_demand_landings_with_status(|group, record| {
+            if can_reuse(group, record) {
+                super::transport::SlotReuse::Reusable
+            } else {
+                super::transport::SlotReuse::Pinned
+            }
+        })
+    }
+
+    /// [`Self::drain_demand_landings`], classifying each deferred demand
+    /// landing with [`super::transport::SlotReuse`]:
+    /// - `Reusable` -> `Record::Free`
+    /// - `Quarantined` -> `Record::Quarantined` (removed from
+    ///   `self.draining_demand` so a quarantined slot can never permanently
+    ///   block `moving()` or a prompt lease / resize)
+    /// - `Pinned` -> stays in `self.draining_demand` until unpinned.
+    pub fn drain_demand_landings_with_status(
+        &mut self,
+        mut slot_reuse: impl FnMut(usize, usize) -> super::transport::SlotReuse,
+    ) -> bool {
         if self.draining_demand.is_empty() {
             return false;
         }
-        let (drained, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.draining_demand)
-            .into_iter()
-            .partition(|&(group, record)| can_reuse(group, record));
-        self.draining_demand = kept;
-        for &(group, record) in &drained {
-            if matches!(self.groups[group].contents[record], Record::DemandLanding { .. }) {
-                self.set(group, record, Record::Free);
+        let mut drained_free = Vec::new();
+        let mut drained_quarantined = Vec::new();
+        let mut kept = Vec::new();
+        for (group, record) in std::mem::take(&mut self.draining_demand) {
+            if !matches!(self.groups[group].contents[record], Record::DemandLanding { .. }) {
+                continue;
+            }
+            match slot_reuse(group, record) {
+                super::transport::SlotReuse::Reusable => drained_free.push((group, record)),
+                super::transport::SlotReuse::Quarantined => drained_quarantined.push((group, record)),
+                super::transport::SlotReuse::Pinned => kept.push((group, record)),
             }
         }
-        !drained.is_empty()
+        self.draining_demand = kept;
+        for &(group, record) in &drained_free {
+            self.set(group, record, Record::Free);
+        }
+        for &(group, record) in &drained_quarantined {
+            self.set(group, record, Record::Quarantined);
+        }
+        !drained_free.is_empty() || !drained_quarantined.is_empty()
     }
 
     /// `staged` held in `record` of its group from now.
@@ -770,6 +853,64 @@ impl BankRecords {
                 self.map((layer, expert), record, MapStep::EVERY);
             }
         }
+    }
+
+    /// Commit an idle-boundary physical permutation of held experts in `group`
+    /// (`(staged, old_record, new_record)` pairs) after `SlabTensor::permute_slots`
+    /// has moved their bytes/pointers. Handles arbitrary cycles cleanly in two
+    /// passes and refreshes `StampedMap` (`MapStep::EVERY`) for every moved expert.
+    pub fn rehome_group(&mut self, group: usize, moved: &[(Staged, usize, usize)]) {
+        if moved.is_empty() {
+            return;
+        }
+        for &(staged, old_record, _) in moved {
+            assert_eq!(
+                self.groups[group].contents[old_record],
+                Record::Held(staged),
+                "rehome source {old_record} of group {group} does not hold {staged:?}"
+            );
+            self.layers[staged.0].1[staged.1] = None;
+            self.layer_held[staged.0] -= 1;
+            self.set(group, old_record, Record::Free);
+        }
+        for &(staged, _, new_record) in moved {
+            assert_eq!(
+                self.groups[group].contents[new_record],
+                Record::Free,
+                "rehome destination {new_record} of group {group} is not free"
+            );
+            self.hold(staged, new_record);
+            self.map(staged, new_record, MapStep::EVERY);
+        }
+    }
+
+    /// Hold a single newly populated expert directly at its free home `record`
+    /// (at idle boundary, mapped for every step).
+    pub fn hold_at_home(&mut self, staged: Staged, record: usize) {
+        let group = self.layers[staged.0].0;
+        assert_eq!(
+            self.groups[group].contents[record],
+            Record::Free,
+            "home record {record} of group {group} for {staged:?} is not free"
+        );
+        self.hold(staged, record);
+        self.map(staged, record, MapStep::EVERY);
+    }
+
+    /// Whether every home record in `0..total_experts` is backed and strictly
+    /// `Free` or `Held`, and every record in `group` is idle (no in-flight
+    /// promotions, releases, leases, pending slabs, or demand landings).
+    pub fn group_idle_for_rehome(&self, group: usize, total_experts: usize) -> bool {
+        let contents = &self.groups[group].contents;
+        if total_experts > contents.len() {
+            return false;
+        }
+        contents[..total_experts]
+            .iter()
+            .all(|record| matches!(record, Record::Free | Record::Held(_)))
+            && contents[total_experts..]
+                .iter()
+                .all(|record| matches!(record, Record::Free | Record::Held(_) | Record::Absent))
     }
 
     /// Promotion `promotion` takes its free record, which no step reads,
@@ -910,6 +1051,39 @@ impl BankRecords {
         !drained.is_empty()
     }
 
+    /// Between flights (when zero steps are running on the device and no
+    /// copies/write-backs are in flight), drain any `Record::Pending` records
+    /// at or behind `frontier`, any landed `Record::Staging` slots whose
+    /// transport hint ownership releases cleanly, and any
+    /// `Record::Releasing { back: None, .. }` records so idle-boundary
+    /// rehoming sees every backed record as `Free` or `Held`.
+    pub fn settle_idle(
+        &mut self,
+        frontier: Step,
+        mut can_release_stage: impl FnMut(usize, usize) -> bool,
+    ) {
+        self.drain_pending(frontier);
+        if !self.staging.is_empty() {
+            let (drained, staging) = std::mem::take(&mut self.staging).into_iter().partition::<Vec<_>, _>(|&(group, record)| {
+                matches!(self.groups[group].contents[record], Record::Staging { batch: None, tier: None, .. })
+                    && can_release_stage(group, record)
+            });
+            self.staging = staging;
+            for &(group, record) in &drained {
+                self.set(group, record, Record::Free);
+            }
+        }
+        if !self.releasing.is_empty() {
+            let (drained, releasing) = std::mem::take(&mut self.releasing).into_iter().partition::<Vec<_>, _>(|&(group, record)| {
+                matches!(self.groups[group].contents[record], Record::Releasing { back: None, .. })
+            });
+            self.releasing = releasing;
+            for &(group, record) in &drained {
+                self.set(group, record, Record::Free);
+            }
+        }
+    }
+
     /// The promotions copying, each (group, record, batch).
     pub fn copying(&self) -> Vec<(usize, BankRecord, u64)> {
         self.promoting
@@ -966,8 +1140,9 @@ impl BankRecords {
         back
     }
 
-    /// Whether any promotion is in flight, any release draining, or any
-    /// opportunistic staging DMA batch is currently in flight.
+    /// Whether any promotion is in flight, any release or deferred demand
+    /// landing is draining, or any opportunistic staging DMA batch is currently
+    /// in flight.
     ///
     /// Landed staging slots (`batch.is_none()`, `tier.is_none()`) hold no copy
     /// batch and no host-tier pin and live in `stage_rings` (excluded from
@@ -975,7 +1150,10 @@ impl BankRecords {
     /// otherwise a resize waiting on `moving()` would deadlock waiting for a
     /// future `target_step` that cannot begin until the resize completes.
     pub fn moving(&self) -> bool {
-        !self.promoting.is_empty() || !self.releasing.is_empty() || self.staging_in_flight()
+        !self.promoting.is_empty()
+            || !self.releasing.is_empty()
+            || self.staging_in_flight()
+            || !self.draining_demand.is_empty()
     }
 
     /// Whether any transfer-queue copy is queued or in flight: a promotion, an
@@ -994,11 +1172,17 @@ impl BankRecords {
             })
     }
 
-    /// The promotions in flight, releases draining, and active staging slots,
-    /// for the exchange's watchdog.
+    /// The promotions in flight, releases draining, active staging slots, and
+    /// deferred demand landings, for the exchange's watchdog.
     pub fn describe(&self) -> String {
         let records = |taken: &[(usize, usize)]| taken.iter().map(|&(group, record)| self.groups[group].contents[record]).collect::<Vec<_>>();
-        format!("promotions {:?}, releases {:?}, staging {:?}", records(&self.promoting), records(&self.releasing), records(&self.staging))
+        format!(
+            "promotions {:?}, releases {:?}, staging {:?}, draining_demand {:?}",
+            records(&self.promoting),
+            records(&self.releasing),
+            records(&self.staging),
+            records(&self.draining_demand),
+        )
     }
 
     /// Find a free (`Record::StageIdle`) slot in `group`'s dedicated parity
@@ -1266,7 +1450,12 @@ impl BankRecords {
             })
             .collect::<Vec<_>>();
         for &(staged, record, _) in &promoted {
-            self.map(staged, record, from(staged.0).into());
+            let from = from(staged.0);
+            if from.is_strict() {
+                self.map_strict(staged, record, from.into());
+            } else {
+                self.map(staged, record, from.into());
+            }
         }
         promoted.into_iter().map(|(staged, record, tier)| (staged, bank_record(record), tier)).collect()
     }
@@ -1355,9 +1544,14 @@ impl BankRecords {
         }
         // The maps alone under the steps' lock.
         if !mapped.is_empty() {
+            let strict = steps.boundary_parked();
             steps.unbegun(|at| {
                 for &(staged, record) in &mapped {
-                    self.map(staged, record, at.into());
+                    if strict {
+                        self.map_strict(staged, record, at.into());
+                    } else {
+                        self.map(staged, record, at.into());
+                    }
                 }
             });
         }
@@ -1406,20 +1600,25 @@ impl BankRecords {
     /// experts that left the bank.
     #[cfg(test)]
     pub fn lease(&mut self, scratch_group: ScratchGroup, exits: Vec<Exit>) -> Vec<Staged> {
-        self.lease_with(scratch_group, exits, |_, _| true)
+        self.lease_with(scratch_group, exits, |_, _| true).0
     }
 
+    /// Returns `(left, progressed)` where `left` are the experts that left the
+    /// bank and `progressed` is true whenever any lent slot changed state
+    /// (transitioned to `Record::Lent`, queued a `Record::Releasing` write-back,
+    /// cancelled a queued promotion, or reclaimed a landed staging slot).
     pub fn lease_with(
         &mut self,
         scratch_group: ScratchGroup,
         exits: Vec<Exit>,
         mut can_reuse: impl FnMut(usize, usize) -> bool,
-    ) -> Vec<Staged> {
+    ) -> (Vec<Staged>, bool) {
         let mut left = Vec::new();
+        let mut progressed = false;
         let mut exits = exits.into_iter().map(|exit| (exit.staged(), exit)).collect::<std::collections::HashMap<_, _>>();
         let Some((group, records)) = self.lent() else {
             assert!(exits.is_empty(), "exits from lent records where none is lent");
-            return left;
+            return (left, false);
         };
         let lease_group = scratch_group.first();
         match &self.active_lease {
@@ -1436,6 +1635,7 @@ impl BankRecords {
                     let exit = exits.remove(&staged).unwrap_or_else(|| panic!("lent record {record} holds {staged:?}, which has no exit"));
                     if exit.back().is_some() {
                         left.push(self.release_from(group, record, scratch_group.into(), exit));
+                        progressed = true;
                         continue;
                     }
                     left.extend(self.vacate(group, record, scratch_group.into(), Some(exit)));
@@ -1471,9 +1671,10 @@ impl BankRecords {
                 .expect("active_lease initialized above")
                 .records
                 .push(record);
+            progressed = true;
         }
         assert!(exits.is_empty(), "exits of experts no lent record holds: {exits:?}");
-        left
+        (left, progressed)
     }
 
     /// Whether the prompt group's lease holds every lent record: true where
@@ -1771,8 +1972,9 @@ mod tests {
         bank.hold((0, 4), 0);
         bank.map((0, 4), 0, MapStep::EVERY);
 
-        let left = bank.lease_with(ScratchGroup::at(3, 2), Vec::new(), |_group, record| record != 0);
+        let (left, progressed) = bank.lease_with(ScratchGroup::at(3, 2), Vec::new(), |_group, record| record != 0);
         assert!(left.is_empty(), "pinned Held slot 0 must not be evicted");
+        assert!(progressed);
         assert!(!bank.leased(), "partial grant leaves leased() false");
         assert_eq!(bank.records(0)[0], Record::Held((0, 4)));
         assert_eq!(bank.records(0)[1], Record::Lent { from: 3 });
@@ -1787,12 +1989,13 @@ mod tests {
 
         // Case 2: lent slot 1 is Free and transport-pinned (`can_reuse == false`),
         // lent slot 0 is Held and granted (`Record::Lent`).
-        let left2 = bank.lease_with(
+        let (left2, progressed2) = bank.lease_with(
             ScratchGroup::at(5, 2),
             vec![Exit::to_file((0, 4))],
             |_group, record| record != 1,
         );
         assert_eq!(left2, vec![(0, 4)]);
+        assert!(progressed2);
         assert!(!bank.leased());
         assert_eq!(bank.records(0)[0], Record::Lent { from: 5 });
         assert_eq!(bank.records(0)[1], Record::Free);
@@ -2052,5 +2255,81 @@ mod tests {
         assert!(bank.leased(), "lease() must reclaim landed Record::Staging slots in 0..lent");
         bank.unlend();
         assert!(!bank.leased());
+    }
+
+    /// Issue #696 (Bug 1B): a deferred `Record::DemandLanding` slot in
+    /// `draining_demand` must mark `BankRecords::moving() == true` even when
+    /// `promoting`, `releasing`, and `staging` are all empty; draining must
+    /// keep `Pinned`, classify `Quarantined` into `Record::Quarantined` (clearing
+    /// `moving()`), and return `Reusable` to `Record::Free`.
+    #[test]
+    fn draining_demand_marks_bank_moving_and_classifies_quarantine() {
+        use super::super::transport::SlotReuse;
+
+        let (mut bank, _) = bank();
+        let slot_a = bank.claim_demand_landing(0, Some((0, 1)), false, |_| true).expect("slot a");
+        let slot_b = bank.claim_demand_landing(0, Some((0, 2)), false, |_| true).expect("slot b");
+        assert!(!bank.moving(), "active un-deferred demand landings are not yet in draining_demand");
+
+        bank.defer_demand_release(0, slot_a);
+        bank.defer_demand_release(0, slot_b);
+        assert!(bank.moving(), "draining_demand must mark BankRecords::moving()");
+        assert!(bank.describe().contains("draining_demand"));
+
+        // While both are Pinned, nothing drains and moving() stays true.
+        assert!(!bank.drain_demand_landings_with_status(|_, _| SlotReuse::Pinned));
+        assert!(bank.moving());
+
+        // Quarantine slot_a while keeping slot_b Pinned -> slot_a transitions
+        // to Record::Quarantined and leaves draining_demand; slot_b stays moving.
+        assert!(bank.drain_demand_landings_with_status(|_, r| {
+            if r == slot_a { SlotReuse::Quarantined } else { SlotReuse::Pinned }
+        }));
+        assert_eq!(bank.records(0)[slot_a], Record::Quarantined);
+        assert!(bank.moving(), "slot_b is still pinned in draining_demand");
+
+        // Unpin slot_b -> slot_b returns to Record::Free and moving() clears.
+        assert!(bank.drain_demand_landings_with_status(|_, r| {
+            assert_eq!(r, slot_b);
+            SlotReuse::Reusable
+        }));
+        assert_eq!(bank.records(0)[slot_b], Record::Free);
+        assert!(!bank.moving(), "quarantined + drained slots must clear moving()");
+    }
+
+    /// Issue #696 (Bug 1A): `BankRecords::lease_with` must report `progressed == true`
+    /// when a previously pinned `0..lent` slot unpins and transitions into
+    /// `Record::Releasing { back: Some(_) }` (queued write-back), and `false` when
+    /// no lent slot changes state.
+    #[test]
+    fn lease_with_reports_progress_when_queueing_writeback_after_unpin() {
+        let (mut bank, _) = bank();
+        // Hold expert (0, 1) in lent slot 0; lent slot 1 is Free.
+        promoted(&mut bank, 0, 1, 1);
+
+        // First call with slot 0 pinned: slot 1 acquires Record::Lent -> progressed = true,
+        // slot 0 skipped -> !leased().
+        let (left, progressed) = bank.lease_with(ScratchGroup::at(5, 1), Vec::new(), |_, r| r != 0);
+        assert!(left.is_empty());
+        assert!(progressed);
+        assert!(!bank.leased());
+
+        // Second call while slot 0 is STILL pinned: nothing changes -> progressed = false.
+        let (left, progressed) = bank.lease_with(ScratchGroup::at(5, 1), Vec::new(), |_, r| r != 0);
+        assert!(left.is_empty());
+        assert!(!progressed);
+        assert!(!bank.leased());
+
+        // Third call once slot 0 unpins with Exit::written_back: slot 0 moves into
+        // Record::Releasing { back: Some(Back { batch: None }) } -> progressed MUST be true!
+        let (left, progressed) = bank.lease_with(
+            ScratchGroup::at(5, 1),
+            vec![Exit::written_back((0, 1), HostRecord(3))],
+            |_, _| true,
+        );
+        assert_eq!(left, vec![(0, 1)]);
+        assert!(progressed, "queueing a write-back release on a newly unpinned lent slot must report progress");
+        assert!(!bank.leased());
+        assert_eq!(bank.backs_queued().len(), 1);
     }
 }

@@ -21,6 +21,7 @@ const fixture = () => {
     installVersion: version => call(`installVersion:${version}`),
     refresh: Effect.void,
     requireReady: Effect.die("A live server cannot admit installation"),
+    prepareInstall: Effect.die("A live server cannot admit installation"),
     setAutoDownload: () => Effect.die("Control cannot change preferences"),
   }
   return { calls, updates, state }
@@ -71,7 +72,7 @@ describe("running headless update control", () => {
             transfer: { _tag: "Available", version: "0.2.0", bytes: 1, failed: Option.none() } })).pipe(Effect.delay("1 seconds"), Effect.forkIn(scope))), Effect.asVoid),
         download: Effect.sync(() => { calls.push("download") }).pipe(Effect.zipRight(SubscriptionRef.update(state, (current): ApplicationUpdateState => ({ ...current,
           transfer: { _tag: "Downloading", version: "0.2.0", completed: 0, total: 1 } })))),
-        discard: Effect.die("unused"), close: Effect.void, requireReady: Effect.die("unused"), setAutoDownload: () => Effect.die("unused"),
+        discard: Effect.die("unused"), close: Effect.void, requireReady: Effect.die("unused"), prepareInstall: Effect.die("unused"), setAutoDownload: () => Effect.die("unused"),
         setPinnedVersion: () => Effect.die("unused"), installVersion: () => Effect.die("unused"), refresh: Effect.void,
       }
       const control = yield* makeHeadlessUpdateControl(updates, Effect.void, { _tag: "WhenIdle" })
@@ -139,7 +140,7 @@ describe("reporting an outcome now", () => {
           Effect.zipRight(Deferred.await(response).pipe(Effect.zipRight(Effect.sync(() => { sent.push(reason) })),
             Effect.zipRight(SubscriptionRef.update(state, (current): ApplicationUpdateState => ({ ...current, check: { _tag: "Succeeded", at: 0 } }))), Effect.forkIn(scope))), Effect.asVoid),
         download: Effect.die("unused"), discard: Effect.die("unused"), close: Effect.void,
-        requireReady: Effect.die("unused"), setAutoDownload: () => Effect.die("unused"),
+        requireReady: Effect.die("unused"), prepareInstall: Effect.die("unused"), setAutoDownload: () => Effect.die("unused"),
         setPinnedVersion: () => Effect.die("unused"), installVersion: () => Effect.die("unused"), refresh: Effect.void,
       }
       const reporting = yield* reportUpdateOutcome(updates, "launch").pipe(Effect.fork)

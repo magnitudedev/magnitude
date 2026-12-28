@@ -19,8 +19,19 @@ use seismic::{Dim, Element, NativePort};
 pub(crate) struct SplitForm {
     pub activation: Element,
     pub fused: bool,
+    pub shared_normalized: bool,
     pub join_width: u64,
     pub pre_width: u64,
+}
+
+impl SplitForm {
+    /// Drop hyper-connection `join` and Sinkhorn `pre` crossing ports when the
+    /// caller carries them outside the routed split (e.g. `ShardedMeshExecutor`,
+    /// which exports them directly from the front stage and joins after the
+    /// cross-rank `AllReduce`).
+    pub(crate) const fn without_stream_carry(self) -> Self {
+        Self { join_width: 0, pre_width: 0, ..self }
+    }
 }
 
 /// The numbers of a routed layer's crossed and merged values: its experts,
@@ -52,30 +63,35 @@ impl<D> Numbers<D> for SplitLayer<D> {
 /// reading of the model they make.
 pub(crate) fn split(routed: &RoutedFfn, geometry: &Decoder) -> (SplitForm, SplitLayer<u64>) {
     let fused = super::is_fused(routed);
-    let (join_width, pre_width) = if fused {
-        match &geometry.residual {
-            ResidualForm::HyperConnections(form) => {
-                let s = form.streams;
-                match form.mixing {
-                    HyperConnectionMixing::LowRankGated { .. } => (s, 0),
-                    HyperConnectionMixing::Sinkhorn { input, .. } => (
-                        s + s * s,
-                        match input {
-                            SinkhornInput::PreviousSite => s,
-                            SinkhornInput::OwnSite => 0,
-                        },
-                    ),
-                }
+    let shared_normalized = !fused
+        && routed.latent.is_none()
+        && routed.routed_input.is_none()
+        && routed.shared.as_ref().is_some_and(|s| {
+            s.input_basis.is_some()
+                && matches!(s.up, magnitude_family_contracts::FeedForwardUp::Gated { .. })
+        });
+    let (join_width, pre_width) = match &geometry.residual {
+        ResidualForm::HyperConnections(form) => {
+            let s = form.streams;
+            match form.mixing {
+                HyperConnectionMixing::LowRankGated { .. } => (s, 0),
+                HyperConnectionMixing::Sinkhorn { input, .. } if fused => (
+                    s + s * s,
+                    match input {
+                        SinkhornInput::PreviousSite => s,
+                        SinkhornInput::OwnSite => 0,
+                    },
+                ),
+                HyperConnectionMixing::Sinkhorn { .. } | HyperConnectionMixing::Static => (0, 0),
             }
-            _ => (0, 0),
         }
-    } else {
-        (0, 0)
+        _ => (0, 0),
     };
     (
         SplitForm {
             activation: crate::programs::native_target_graph::activation(geometry),
             fused,
+            shared_normalized,
             join_width,
             pre_width,
         },
@@ -200,6 +216,7 @@ pub(crate) struct Crossing<T> {
     pub weights: T,
     pub normalized: T,
     pub coefficient: Option<T>,
+    pub shared_normalized: bool,
     pub join: Option<T>,
     pub pre: Option<T>,
 }
@@ -213,12 +230,14 @@ pub(crate) struct PassCrossing<T> {
 }
 
 /// What a back reads of its rows' crossing ([`Crossing::back`]): their
-/// weights, the fused form's shared expert's input, and any hyper-connection
-/// stream `join` / Sinkhorn `pre` values carried from the front.
+/// weights, the fused form's shared expert's input, an unfused rotated shared
+/// expert's normalized input, and any hyper-connection stream `join` /
+/// Sinkhorn `pre` values carried from the front.
 #[derive(Clone)]
 pub(crate) struct BackCrossing<T> {
     pub weights: T,
     pub shared: Option<SharedInput<T>>,
+    pub shared_normalized: Option<T>,
     pub join: Option<T>,
     pub pre: Option<T>,
 }
@@ -432,6 +451,7 @@ impl<T> Crossing<T> {
             weights: map(&self.weights)?,
             normalized: map(&self.normalized)?,
             coefficient: self.coefficient.as_ref().map(&mut map).transpose()?,
+            shared_normalized: self.shared_normalized,
             join: self.join.as_ref().map(&mut map).transpose()?,
             pre: self.pre.as_ref().map(map).transpose()?,
         })
@@ -443,8 +463,9 @@ impl<T> Crossing<T> {
     }
 
     /// What a back reads of these values: the fused form's (which crosses a
-    /// coefficient) also its shared expert's input, plus any crossed stream
-    /// join / Sinkhorn pre values.
+    /// coefficient) also its shared expert's input, an unfused rotated shared
+    /// expert's crossed normalized input, plus any crossed stream join /
+    /// Sinkhorn pre values.
     pub(crate) fn back(&self) -> BackCrossing<&T> {
         BackCrossing {
             weights: &self.weights,
@@ -452,6 +473,7 @@ impl<T> Crossing<T> {
                 .coefficient
                 .as_ref()
                 .map(|coefficient| SharedInput { normalized: &self.normalized, coefficient }),
+            shared_normalized: self.shared_normalized.then_some(&self.normalized),
             join: self.join.as_ref(),
             pre: self.pre.as_ref(),
         }
@@ -472,6 +494,7 @@ impl<T> BackCrossing<T> {
     pub(crate) fn iter(&self) -> impl Iterator<Item = &T> {
         std::iter::once(&self.weights)
             .chain(self.shared.iter().flat_map(|shared| [&shared.normalized, &shared.coefficient]))
+            .chain(&self.shared_normalized)
             .chain(&self.join)
             .chain(&self.pre)
     }
@@ -484,6 +507,7 @@ impl<T> BackCrossing<T> {
                 .as_ref()
                 .map(|shared| Ok(SharedInput { normalized: map(&shared.normalized)?, coefficient: map(&shared.coefficient)? }))
                 .transpose()?,
+            shared_normalized: self.shared_normalized.as_ref().map(&mut map).transpose()?,
             join: self.join.as_ref().map(&mut map).transpose()?,
             pre: self.pre.as_ref().map(map).transpose()?,
         })
@@ -511,15 +535,36 @@ impl SplitValues<Extents> {
     /// merged experts' rows before the next pass writes them, and each row's
     /// positions stay in its chain region's rows.
     pub(crate) fn of(routed: &RoutedFfn, geometry: &Decoder, chain_rows: u64, pass_rows: u64) -> Result<Self, String> {
-        let crossing = Crossing::of(routed, geometry, chain_rows);
-        let merged = Merged::of(routed, geometry, pass_rows)?;
-        Ok(Self {
-            merged: Merged {
-                inverse: (merged.inverse.0, vec![chain_rows, routed.selected]),
-                ..merged
-            },
-            crossing,
-        })
+        let (form, layer) = split(routed, geometry);
+        Self::of_parts(&form, &layer, chain_rows, pass_rows)
+    }
+
+    /// The values a layer of `(form, layer)` crosses over `chain_rows` rows and
+    /// merges by passes of `pass_rows`.
+    pub(crate) fn of_parts(
+        form: &SplitForm,
+        layer: &SplitLayer<u64>,
+        chain_rows: u64,
+        pass_rows: u64,
+    ) -> Result<Self, String> {
+        let layer_dim = constant(layer.clone());
+        let crossing = Crossing::at(form, &layer_dim, &Dim::from(chain_rows));
+        let crossing = Crossing {
+            routes: fixed(crossing.routes),
+            weights: fixed(crossing.weights),
+            normalized: fixed(crossing.normalized),
+            coefficient: crossing.coefficient.map(fixed),
+            shared_normalized: crossing.shared_normalized,
+            join: crossing.join.map(fixed),
+            pre: crossing.pre.map(fixed),
+        };
+        let merged = Merged::at(form, &layer_dim, &Dim::from(pass_rows))?;
+        let merged = Merged {
+            experts: fixed(merged.experts),
+            inverse: (merged.inverse.0, vec![chain_rows, layer.selected]),
+            table: fixed(merged.table),
+        };
+        Ok(Self { crossing, merged })
     }
 
     /// These values over a group of `rows` rows: the crossing and the merged
@@ -535,6 +580,7 @@ impl SplitValues<Extents> {
                 weights: at(&self.crossing.weights),
                 normalized: at(&self.crossing.normalized),
                 coefficient: self.crossing.coefficient.as_ref().map(at),
+                shared_normalized: self.crossing.shared_normalized,
                 join: self.crossing.join.as_ref().map(at),
                 pre: self.crossing.pre.as_ref().map(at),
             },
@@ -571,6 +617,9 @@ impl SplitValues<Extents> {
                 weights: widest(|layer| &layer.crossing.weights),
                 normalized: widest(|layer| &layer.crossing.normalized),
                 coefficient: optional_widest(|layer| &layer.crossing.coefficient),
+                shared_normalized: std::iter::once(first)
+                    .chain(rest)
+                    .any(|layer| layer.crossing.shared_normalized),
                 join: optional_widest(|layer| &layer.crossing.join),
                 pre: optional_widest(|layer| &layer.crossing.pre),
             },
@@ -605,6 +654,7 @@ impl SplitValues<seismic::Tensor> {
                 weights: view(&self.crossing.weights, &layer.crossing.weights)?,
                 normalized: view(&self.crossing.normalized, &layer.crossing.normalized)?,
                 coefficient: optional(&self.crossing.coefficient, &layer.crossing.coefficient)?,
+                shared_normalized: layer.crossing.shared_normalized,
                 join: optional(&self.crossing.join, &layer.crossing.join)?,
                 pre: optional(&self.crossing.pre, &layer.crossing.pre)?,
             },
@@ -630,6 +680,7 @@ impl Crossing<Extents<Dim>> {
             weights: (Element::f32(), choices),
             normalized: (form.activation, vec![rows.clone(), layer.width.clone()]),
             coefficient: form.fused.then(|| (Element::f32(), vec![rows.clone()])),
+            shared_normalized: form.shared_normalized,
             join: (form.join_width > 0).then(|| (Element::f32(), vec![*rows, Dim::from(form.join_width)])),
             pre: (form.pre_width > 0).then(|| (Element::f32(), vec![*rows, Dim::from(form.pre_width)])),
         }
@@ -646,6 +697,7 @@ impl Crossing<Extents> {
             weights: fixed(crossing.weights),
             normalized: fixed(crossing.normalized),
             coefficient: crossing.coefficient.map(fixed),
+            shared_normalized: crossing.shared_normalized,
             join: crossing.join.map(fixed),
             pre: crossing.pre.map(fixed),
         }

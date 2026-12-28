@@ -118,7 +118,14 @@ impl KeyRecords {
                 positions.push((request.0, exact(request).min().unwrap_or_else(|| panic!("step {sequence}'s request {request:?} runs no exact row"))));
             }
         }
-        StepKeys { choices: self.selected, depths, verifies: launch.verifies(), positions: positions.into(), layers }
+        StepKeys {
+            choices: self.selected,
+            depths,
+            verifies: launch.verifies(),
+            positions: positions.into(),
+            layers,
+            layer_owned: None,
+        }
     }
 }
 

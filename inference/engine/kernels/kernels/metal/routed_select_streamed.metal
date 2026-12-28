@@ -20,6 +20,8 @@ typedef ELEMENT_OF(SEISMIC_ROUTER_NORM) RouterNorm;
     device const uchar *router_norm [[buffer(SEISMIC_BUFFER_ROUTER_NORM)]],                 \
     device const uchar *router [[buffer(SEISMIC_BUFFER_ROUTER)]],                           \
     device const float *bias [[buffer(SEISMIC_BUFFER_BIAS)]],                               \
+    device const float *media_bias [[buffer(SEISMIC_BUFFER_MEDIA_BIAS)]],                   \
+    device const int *media_mask [[buffer(SEISMIC_BUFFER_MEDIA_MASK)]],                     \
     device const float *expert_scale [[buffer(SEISMIC_BUFFER_EXPERT_SCALE)]],               \
     device int *routes [[buffer(SEISMIC_BUFFER_ROUTES)]],                                   \
     SEISMIC_OUT_WEIGHTS_PARAM(weights_cells),                                               \
@@ -35,7 +37,7 @@ typedef ELEMENT_OF(SEISMIC_ROUTER_NORM) RouterNorm;
     device int *land_grid [[buffer(SEISMIC_BUFFER_LAND_GRID)]],                             \
     SEISMIC_RESULT_0_PARAM(normalized_cells),                                               \
     arrive::coherent_device<float> logits [[buffer(SEISMIC_BUFFER_SCRATCH_LOGITS)]],        \
-    device atomic_uint *arrivals [[buffer(SEISMIC_BUFFER_SCRATCH_ARRIVALS)]],               \
+    arrive::coherent_device<atomic_uint> arrivals [[buffer(SEISMIC_BUFFER_SCRATCH_ARRIVALS)]], \
     constant ulong *seismic_words [[buffer(SEISMIC_BUFFER_WORDS)]]
 
 #define PROJECTION_OPERANDS(group)                                                          \
@@ -82,7 +84,7 @@ typedef ELEMENT_OF(SEISMIC_ROUTER_NORM) RouterNorm;
             const element::Out<element::F32> weights_out(weights_cells);                    \
             ROUTED_KEYS_RECORD;                                                             \
             for (uint r = sg; r < m; r += simdgroups) {                                     \
-                select_row(r, logits, bias, expert_scale, routes,                           \
+                select_row(r, logits, bias, media_bias, media_mask, expert_scale, routes,   \
                     weights_out, seismic_words, lane, ROUTED_ROW_KEYS(r));                  \
             }                                                                               \
             threadgroup int *words = reinterpret_cast<threadgroup int *>(shared);           \

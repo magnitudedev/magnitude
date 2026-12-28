@@ -7,7 +7,7 @@ import { tmpdir } from "node:os"
 import { fileURLToPath } from "node:url"
 import { join } from "node:path"
 import { describe, expect, it } from "vitest"
-import { harnessCommandExecutor, resolveHarnessEnvironment } from "./shell-env"
+import { envVar, harnessCommandExecutor, resolveHarnessEnvironment } from "./shell-env"
 
 const fixture = async (source: string, test: (shell: string, root: string) => Promise<void>) => {
   const root = await mkdtemp(join(tmpdir(), "magnitude-shell-env-"))
@@ -30,6 +30,19 @@ describe("harness environment", () => {
       expect(result.ELECTRON_RUN_AS_NODE).toBeUndefined()
       expect(result.MAGNITUDE_RESOLVING_ENV).toBeUndefined()
       expect(process.env).toEqual(before)
+    },
+  ))
+  it("keeps the environment of a shell that exports functions", () => fixture(
+    `exec /bin/bash -c 'module() { local tool=nvm; echo "$tool"; }; export -f module; export PATH="/test/tools:/usr/bin:/bin" MAGNITUDE_ENV_TEST="first\nsecond=2"; eval "$1"' bash "$2"`, async shell => {
+      const result = await run(resolveHarnessEnvironment({ environment: { SHELL: shell, PATH: "/usr/bin:/bin" } }))
+      expect(result.PATH).toBe("/test/tools:/usr/bin:/bin")
+      expect(result.MAGNITUDE_ENV_TEST).toBe("first\nsecond=2")
+    },
+  ))
+  it("rejects a listing mixed with other shell output", () => fixture(
+    `exec /bin/sh -c "\${2%%/usr/bin/env*} printf 'Loading profile\\nPATH=/garbled\\0'; \${2#*env -0;}"`, async shell => {
+      const environment = { SHELL: shell, PATH: "/usr/bin:/bin" }
+      expect(await run(resolveHarnessEnvironment({ environment }))).toEqual(environment)
     },
   ))
   it("falls back to login-only or inherited environment", () => fixture(
@@ -89,4 +102,27 @@ describe("harness environment", () => {
       expect(alive(Number(await readFile(file, "utf8")))).toBe(false)
     },
   ))
+})
+
+describe("envVar", () => {
+  it("matches environment variable names case-insensitively on Windows", () => {
+    const copied = {
+      Path: "C:\\Tools;C:\\Windows\\System32",
+      LocalAppData: "C:\\Users\\Ada\\AppData\\Local",
+      "programfiles(x86)": "C:\\Program Files (x86)",
+      PATH: undefined,
+    }
+    expect(envVar(copied, "PATH", "win32")).toBe("C:\\Tools;C:\\Windows\\System32")
+    expect(envVar(copied, "LOCALAPPDATA", "win32")).toBe("C:\\Users\\Ada\\AppData\\Local")
+    expect(envVar(copied, "ProgramFiles(x86)", "win32")).toBe("C:\\Program Files (x86)")
+    expect(envVar(copied, "toString", "win32")).toBeUndefined()
+  })
+
+  it("matches environment variable names with exact case on POSIX", () => {
+    const copied = { Path: "/custom/bin", LocalAppData: "/local" }
+    expect(envVar(copied, "PATH", "darwin")).toBeUndefined()
+    expect(envVar(copied, "LOCALAPPDATA", "linux")).toBeUndefined()
+    expect(envVar(copied, "Path", "linux")).toBe("/custom/bin")
+    expect(envVar(copied, "toString", "darwin")).toBeUndefined()
+  })
 })

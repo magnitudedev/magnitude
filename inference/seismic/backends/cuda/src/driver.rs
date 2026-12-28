@@ -14,7 +14,7 @@
 //! ([`Context::enter`]); the context object itself may be shared between
 //! threads, which is why the handles below are `Send + Sync`.
 
-use libloading::Library;
+use seismic_native_target::library::LoadedLibrary;
 use std::collections::VecDeque;
 use std::ffi::{c_char, c_int, c_uchar, c_uint, c_void, CStr};
 use std::fmt;
@@ -29,12 +29,6 @@ struct MemoryGateState {
     /// Active compute-stream flights that may park on a host-signaled
     /// `WAIT_VALUE_32` (`DecodeReactor` unified decode flights).
     active_host_gated: u32,
-    /// Threads currently holding an un-deferred [`HostGatedFlightGuard`] (one
-    /// entry per held guard). A thread that already owns an un-deferred guard
-    /// prevents `active_host_gated` from reaching zero while it is blocked, so
-    /// a re-entrant `begin_host_gated_flight()` on that same thread must not
-    /// block behind `changing_memory_waiting > 0` (which would AB-BA deadlock).
-    unreleased_owners: Vec<std::thread::ThreadId>,
     /// Event-backed completion predicates for launched host-gated flights,
     /// drained lock-free via `cuEventQuery` instead of `cuLaunchHostFunc`
     /// (which takes the CUDA driver's context write-lock and can deadlock
@@ -46,23 +40,30 @@ struct MemoryGateState {
     changing_memory_active: bool,
 }
 
-fn remove_unreleased_owner(owners: &mut Vec<std::thread::ThreadId>, owner: std::thread::ThreadId) {
-    if let Some(pos) = owners.iter().position(|&id| id == owner) {
-        owners.swap_remove(pos);
-    }
-}
-
 #[derive(Default)]
 struct MemoryGate {
     state: Mutex<MemoryGateState>,
     changed: Condvar,
     /// Lock-free mirror of `state.active_host_gated` so hot-path callers
-    /// (such as `EventPool` drop/release) can defer `cuEventDestroy_v2`
+    /// (such as `EventPool` drop/release and `moves::try_prepare`) can check
     /// without touching the gate mutex while a host-gated flight is active.
     active_host_gated: AtomicU32,
+    /// Lock-free mirror of `state.changing_memory_waiting + u32::from(state.changing_memory_active)`
+    /// so compute submitters can yield OUTSIDE `device.native.order` whenever
+    /// a background memory operation is waiting or active, with a single atomic
+    /// load on the uncontended hot path.
+    changing_memory_pending: AtomicU32,
 }
 
 impl MemoryGate {
+    fn sync_pending_locked(&self, state: &MemoryGateState) {
+        let pending = state
+            .changing_memory_waiting
+            .saturating_add(u32::from(state.changing_memory_active));
+        self.changing_memory_pending
+            .store(pending, AtomicOrdering::Release);
+    }
+
     /// Pop any completed `deferred_flights`, updating `active_host_gated` and
     /// returning the completed closures so callers drop them OUTSIDE
     /// `self.state` (avoiding re-entering `MemoryGate` from `PooledEvent::drop`).
@@ -104,6 +105,7 @@ impl Drop for ChangingMemoryGuard<'_> {
             .lock()
             .expect("a device's driver memory gate lock is never poisoned");
         state.changing_memory_active = false;
+        self.gate.sync_pending_locked(&state);
         self.gate.changed.notify_all();
     }
 }
@@ -115,7 +117,6 @@ impl Drop for ChangingMemoryGuard<'_> {
 /// signaled or self-gated, preventing `libcuda.so` context-lock deadlocks.
 pub struct HostGatedFlightGuard {
     stack: Arc<StackGrowth>,
-    owner: std::thread::ThreadId,
     released: bool,
 }
 
@@ -131,7 +132,6 @@ impl HostGatedFlightGuard {
                 .state
                 .lock()
                 .expect("a device's driver memory gate lock is never poisoned");
-            remove_unreleased_owner(&mut state.unreleased_owners, self.owner);
             state.deferred_flights.push_back(Box::new(done));
             let retired = gate.prune_deferred_locked(&mut state);
             // Wake any `changing_memory()` waiter that entered indefinite
@@ -156,7 +156,6 @@ impl Drop for HostGatedFlightGuard {
             .state
             .lock()
             .expect("a device's driver memory gate lock is never poisoned");
-        remove_unreleased_owner(&mut state.unreleased_owners, self.owner);
         state.active_host_gated = state.active_host_gated.saturating_sub(1);
         gate.active_host_gated
             .store(state.active_host_gated, AtomicOrdering::Release);
@@ -186,7 +185,7 @@ macro_rules! driver {
             $(pub $optional: Option<$optional_ty>,)*
             /// The enqueue calls ([`crate::enqueue`]).
             pub enqueue: crate::enqueue::Enqueue,
-            _library: Library,
+            _library: LoadedLibrary,
         }
         impl Driver {
             fn load_library() -> Result<Self, String> {
@@ -198,13 +197,20 @@ macro_rules! driver {
                 for name in names {
                     // CUDA driver symbols have the documented C ABI. Keeping the
                     // library in `Driver` preserves every copied function pointer.
-                    let library = match unsafe { Library::new(name) } {
+                    // On Windows, `open_system` pins loading to
+                    // `%SystemRoot%\System32\nvcuda.dll` with
+                    // `LOAD_LIBRARY_SEARCH_SYSTEM32`.
+                    let library = match unsafe { LoadedLibrary::open_system(name) } {
                         Ok(library) => library,
                         Err(error) => {
                             errors.push(error.to_string());
                             continue;
                         }
                     };
+                    tracing::debug!(
+                        path = %library.path().display(),
+                        "loaded CUDA driver library"
+                    );
                     unsafe {
                         $(let $field: $ty = *library
                             .get(concat!($symbol, "\0").as_bytes())
@@ -806,14 +812,40 @@ impl Context {
         self.stack.changing_memory()
     }
 
+    /// Non-blocking variant of [`Self::changing_memory`]: acquires the
+    /// exclusive memory-change permit iff no host-gated `WAIT_VALUE_32` flight
+    /// and no other memory change is active, otherwise returns `None`
+    /// immediately.
+    pub(crate) fn try_changing_memory(&self) -> Option<ChangingMemoryGuard<'_>> {
+        self.stack.try_changing_memory()
+    }
+
     /// Acquire a shared permit before submitting a compute-stream flight that
     /// may park on a host-signaled `WAIT_VALUE_32` gate. Waits for any active
-    /// or waiting `changing_memory()` call first (unless this thread already
-    /// holds an un-deferred permit), then blocks subsequent `changing_memory()`
-    /// calls until this guard is dropped (or its deferred completion predicate
-    /// retires).
+    /// `changing_memory()` call (or any waiting `changing_memory()` call once
+    /// `active_host_gated == 0`), then blocks subsequent `changing_memory()`
+    /// calls until this guard is dropped or its deferred completion predicate
+    /// retires. Never blocks on `changing_memory_waiting > 0` while another
+    /// host-gated flight is still active (`active_host_gated > 0`), so a
+    /// submitter holding `device.native.order` can never block a
+    /// `NativeQueue::Fill` answerer needed to retire the active flight.
     pub(crate) fn begin_host_gated_flight(&self) -> HostGatedFlightGuard {
         StackGrowth::begin_host_gated_flight(&self.stack)
+    }
+
+    /// Lock-free check for whether any `Context::changing_memory()` call is
+    /// currently waiting or active on this device.
+    pub(crate) fn has_changing_memory_pending(&self) -> bool {
+        self.stack.has_changing_memory_pending()
+    }
+
+    /// Wait (without holding `device.native.order` or any `HostGatedFlightGuard`)
+    /// until all active and waiting `Context::changing_memory()` calls have
+    /// completed. Provides writer priority for background memory operations
+    /// while keeping `device.native.order` free for `NativeQueue::Fill`
+    /// answerers.
+    pub(crate) fn wait_for_changing_memory(&self) {
+        self.stack.wait_for_changing_memory();
     }
 
     /// Whether any compute-stream flight that may park on a host-signaled
@@ -1088,6 +1120,7 @@ impl StackGrowth {
             .lock()
             .expect("a device's driver memory gate lock is never poisoned");
         state.changing_memory_waiting += 1;
+        gate.sync_pending_locked(&state);
         loop {
             let retired = gate.prune_deferred_locked(&mut state);
             if !retired.is_empty() {
@@ -1117,47 +1150,110 @@ impl StackGrowth {
         }
         state.changing_memory_waiting -= 1;
         state.changing_memory_active = true;
+        gate.sync_pending_locked(&state);
         drop(state);
         ChangingMemoryGuard { gate }
     }
 
-    fn begin_host_gated_flight(self: &Arc<Self>) -> HostGatedFlightGuard {
+    fn try_changing_memory(&self) -> Option<ChangingMemoryGuard<'_>> {
         let gate = &self.memory_gate;
-        let me = std::thread::current().id();
-        let retired = {
-            let mut state = gate
+        let mut state = gate
+            .state
+            .lock()
+            .expect("a device's driver memory gate lock is never poisoned");
+        let retired = gate.prune_deferred_locked(&mut state);
+        if !retired.is_empty() {
+            drop(state);
+            drop(retired);
+            state = gate
                 .state
                 .lock()
                 .expect("a device's driver memory gate lock is never poisoned");
-            while state.changing_memory_active
-                || (state.changing_memory_waiting > 0 && !state.unreleased_owners.contains(&me))
-            {
-                let pruned = gate.prune_deferred_locked(&mut state);
-                if !pruned.is_empty() {
-                    drop(state);
-                    drop(pruned);
-                    state = gate
-                        .state
-                        .lock()
-                        .expect("a device's driver memory gate lock is never poisoned");
-                    continue;
-                }
-                state = gate
-                    .changed
-                    .wait(state)
-                    .expect("a device's driver memory gate lock is never poisoned");
-            }
+        }
+        if state.changing_memory_active || state.active_host_gated > 0 {
+            return None;
+        }
+        state.changing_memory_active = true;
+        gate.sync_pending_locked(&state);
+        drop(state);
+        Some(ChangingMemoryGuard { gate })
+    }
+
+    fn has_changing_memory_pending(&self) -> bool {
+        self.memory_gate
+            .changing_memory_pending
+            .load(AtomicOrdering::Acquire)
+            > 0
+    }
+
+    fn wait_for_changing_memory(&self) {
+        let gate = &self.memory_gate;
+        if gate.changing_memory_pending.load(AtomicOrdering::Acquire) == 0 {
+            return;
+        }
+        let mut state = gate
+            .state
+            .lock()
+            .expect("a device's driver memory gate lock is never poisoned");
+        while state.changing_memory_active || state.changing_memory_waiting > 0 {
             let pruned = gate.prune_deferred_locked(&mut state);
-            state.active_host_gated += 1;
-            state.unreleased_owners.push(me);
-            gate.active_host_gated
-                .store(state.active_host_gated, AtomicOrdering::Release);
-            pruned
-        };
-        drop(retired);
+            if !pruned.is_empty() {
+                drop(state);
+                drop(pruned);
+                state = gate
+                    .state
+                    .lock()
+                    .expect("a device's driver memory gate lock is never poisoned");
+                continue;
+            }
+            state = gate
+                .changed
+                .wait(state)
+                .expect("a device's driver memory gate lock is never poisoned");
+        }
+    }
+
+    fn begin_host_gated_flight(self: &Arc<Self>) -> HostGatedFlightGuard {
+        let gate = &self.memory_gate;
+        let mut state = gate
+            .state
+            .lock()
+            .expect("a device's driver memory gate lock is never poisoned");
+        loop {
+            let pruned = gate.prune_deferred_locked(&mut state);
+            if !pruned.is_empty() {
+                drop(state);
+                drop(pruned);
+                state = gate
+                    .state
+                    .lock()
+                    .expect("a device's driver memory gate lock is never poisoned");
+                continue;
+            }
+            // Block on `changing_memory_active` (guaranteed `active_host_gated == 0`,
+            // bounded driver call that never acquires `device.native.order`), or on
+            // `changing_memory_waiting > 0` once `active_host_gated == 0` (the waiter
+            // is not blocked on any GPU flight). Never block on `changing_memory_waiting`
+            // while `active_host_gated > 0`, because the caller may hold
+            // `device.native.order` needed by `NativeQueue::Fill` to answer the active
+            // flight (writer priority is enforced outside `device.native.order` via
+            // `wait_for_changing_memory()`).
+            if !state.changing_memory_active
+                && (state.changing_memory_waiting == 0 || state.active_host_gated > 0)
+            {
+                break;
+            }
+            state = gate
+                .changed
+                .wait(state)
+                .expect("a device's driver memory gate lock is never poisoned");
+        }
+        state.active_host_gated += 1;
+        gate.active_host_gated
+            .store(state.active_host_gated, AtomicOrdering::Release);
+        drop(state);
         HostGatedFlightGuard {
             stack: Arc::clone(self),
-            owner: me,
             released: false,
         }
     }
@@ -1648,6 +1744,8 @@ const MEM_ATTACH_GLOBAL: c_uint = 1;
 const MEM_ADVISE_SET_PREFERRED_LOCATION: c_int = 3;
 /// `CU_MEM_ADVISE_SET_ACCESSED_BY`.
 const MEM_ADVISE_SET_ACCESSED_BY: c_int = 5;
+/// `CUDA_ERROR_INVALID_VALUE`.
+const INVALID_VALUE: c_int = 1;
 /// `CUDA_ERROR_NOT_SUPPORTED`.
 const NOT_SUPPORTED: c_int = 801;
 
@@ -1772,13 +1870,28 @@ impl Drop for Managed {
 /// node (`CU_MEM_LOCATION_TYPE_HOST_NUMA`, CUDA 12.2).
 const HOST_NUMA_DRIVER: c_int = 12020;
 
+/// Classify whether probing `MemoryLocation::host_for_device` +
+/// `cuMemGetAllocationGranularity` confirms `CU_MEM_LOCATION_TYPE_HOST_NUMA`
+/// VMM support. `CUDA_ERROR_NOT_SUPPORTED` (801) and `CUDA_ERROR_INVALID_VALUE`
+/// (1) mean the platform/driver (such as Jetson/Tegra) does not support
+/// host-NUMA VMM allocations and should fall back to `RegisteredBlock`; other
+/// driver errors propagate.
+fn classify_host_numa_probe(probe: Result<u64, DriverError>) -> Result<bool, DriverError> {
+    match probe {
+        Ok(granule) => Ok(granule > 0),
+        Err(error) if matches!(error.code, NOT_SUPPORTED | INVALID_VALUE) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 /// Whether `context`'s device supports `cuMemCreate` physical allocations on
 /// its host NUMA node (`HostNodeBlock`), which a unified-memory CUDA host
 /// (Grace Blackwell GB10) reads at full device bandwidth (`242 GB/s` vs
 /// `160 GB/s` for `cuMemHostRegister`).
 pub(crate) fn can_create_host_node(context: &Context) -> Result<bool, DriverError> {
     let driver = &context.driver;
-    if driver.address_reserve.is_none()
+    if driver.memory_granularity.is_none()
+        || driver.address_reserve.is_none()
         || driver.address_free.is_none()
         || driver.physical_create.is_none()
         || driver.physical_release.is_none()
@@ -1789,7 +1902,13 @@ pub(crate) fn can_create_host_node(context: &Context) -> Result<bool, DriverErro
     {
         return Ok(false);
     }
-    Ok(driver.version()? >= HOST_NUMA_DRIVER)
+    if driver.version()? < HOST_NUMA_DRIVER {
+        return Ok(false);
+    }
+    classify_host_numa_probe(
+        MemoryLocation::host_for_device(driver, context.ordinal())
+            .and_then(|location| granularity(driver, location)),
+    )
 }
 
 /// One host-NUMA physical allocation (`cuMemCreate` at
@@ -3781,6 +3900,20 @@ mod tests {
     }
 
     #[test]
+    fn host_numa_probe_rejects_unsupported_platforms_and_propagates_fatal_errors() {
+        let err = |code| DriverError {
+            operation: "allocation granularity",
+            code,
+            description: "driver error".into(),
+        };
+        assert_eq!(classify_host_numa_probe(Ok(2 << 20)), Ok(true));
+        assert_eq!(classify_host_numa_probe(Ok(0)), Ok(false));
+        assert_eq!(classify_host_numa_probe(Err(err(NOT_SUPPORTED))), Ok(false));
+        assert_eq!(classify_host_numa_probe(Err(err(INVALID_VALUE))), Ok(false));
+        assert_eq!(classify_host_numa_probe(Err(err(700))).unwrap_err().code, 700);
+    }
+
+    #[test]
     fn host_node_access_uses_device_host_numa_location() {
         let host = MemoryLocation::host_numa(3);
         let access = host_node_access(2, host);
@@ -4331,6 +4464,123 @@ mod tests {
         assert_eq!(
             stack.memory_gate.active_host_gated.load(AtomicOrdering::Acquire),
             1
+        );
+    }
+
+    #[test]
+    fn try_changing_memory_defers_while_host_gated_and_succeeds_once_released() {
+        let stack = Arc::new(StackGrowth::default());
+        let flight = StackGrowth::begin_host_gated_flight(&stack);
+        assert!(
+            stack.try_changing_memory().is_none(),
+            "try_changing_memory must return None immediately while a host-gated flight is active"
+        );
+        drop(flight);
+
+        let guard = stack
+            .try_changing_memory()
+            .expect("try_changing_memory succeeds once no host-gated flight is active");
+        assert!(
+            stack.try_changing_memory().is_none(),
+            "a second concurrent try_changing_memory returns None while active"
+        );
+        drop(guard);
+
+        // Deferred flight completion predicate pruned before returning Some.
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done_flag = Arc::clone(&done);
+        let deferred = StackGrowth::begin_host_gated_flight(&stack);
+        deferred.release_when(move || done_flag.load(AtomicOrdering::Acquire));
+        assert!(stack.try_changing_memory().is_none());
+        done.store(true, AtomicOrdering::Release);
+        assert!(
+            stack.try_changing_memory().is_some(),
+            "try_changing_memory prunes completed deferred flights and succeeds"
+        );
+    }
+
+    /// Regression for BUG-002 class 4-link deadlock:
+    /// 1. When a host-gated flight is already active (`active_host_gated > 0`)
+    ///    and a background thread enters `changing_memory()`
+    ///    (`changing_memory_waiting == 1`), a second thread calling
+    ///    `begin_host_gated_flight()` (which may hold `device.native.order`)
+    ///    MUST NOT block behind `changing_memory_waiting` (which would block
+    ///    `NativeQueue::Fill` answerers needed to finish the active flight).
+    /// 2. `wait_for_changing_memory()` (called OUTSIDE `device.native.order`)
+    ///    yields until `changing_memory()` runs and completes once active
+    ///    flights drain to 0, preserving writer priority with zero lock hold.
+    #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "a test starts threads of its own"
+    )]
+    fn memory_gate_active_flight_never_blocks_begin_behind_waiting_changing_memory_and_wait_yields_outside() {
+        use std::sync::mpsc;
+
+        let stack = Arc::new(StackGrowth::default());
+        assert!(!stack.has_changing_memory_pending());
+
+        let flight0 = StackGrowth::begin_host_gated_flight(&stack);
+
+        // Background thread enters `changing_memory()` and waits on `flight0`.
+        let (mem_done_tx, mem_done_rx) = mpsc::channel();
+        let mem_stack = Arc::clone(&stack);
+        let mem_thread = std::thread::spawn(move || {
+            let _changing = mem_stack.changing_memory();
+            let _ = mem_done_tx.send(());
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !stack.has_changing_memory_pending() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "changing_memory waiter never published changing_memory_pending"
+            );
+            std::thread::sleep(Duration::from_micros(50));
+        }
+
+        // Another thread calling `begin_host_gated_flight()` while `flight0` is
+        // still active must proceed immediately rather than blocking while
+        // holding `device.native.order`.
+        let (f1_done_tx, f1_done_rx) = mpsc::channel();
+        let f1_stack = Arc::clone(&stack);
+        let f1_thread = std::thread::spawn(move || {
+            let flight1 = StackGrowth::begin_host_gated_flight(&f1_stack);
+            drop(flight1);
+            let _ = f1_done_tx.send(());
+        });
+        f1_done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("begin_host_gated_flight blocked on changing_memory_waiting while active_host_gated > 0");
+        f1_thread.join().unwrap();
+
+        // A caller yielding OUTSIDE `device.native.order` via
+        // `wait_for_changing_memory()` waits until `flight0` finishes and
+        // `changing_memory()` runs.
+        let (yield_done_tx, yield_done_rx) = mpsc::channel();
+        let yield_stack = Arc::clone(&stack);
+        let yield_thread = std::thread::spawn(move || {
+            yield_stack.wait_for_changing_memory();
+            let _ = yield_done_tx.send(());
+        });
+        assert!(
+            yield_done_rx.recv_timeout(Duration::from_millis(20)).is_err(),
+            "wait_for_changing_memory must wait while changing_memory is pending"
+        );
+
+        drop(flight0);
+        mem_done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("changing_memory did not complete once flight0 dropped");
+        yield_done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("wait_for_changing_memory did not wake after changing_memory completed");
+
+        mem_thread.join().unwrap();
+        yield_thread.join().unwrap();
+        assert!(!stack.has_changing_memory_pending());
+        assert_eq!(
+            stack.memory_gate.active_host_gated.load(AtomicOrdering::Acquire),
+            0
         );
     }
 }

@@ -41,7 +41,7 @@ use super::map::{LandingMap, StampedMap};
 use super::records::{Back, BankRecords, Record};
 use super::horizon::{Horizon, Reader, Tally, Tier, Time, Window};
 use super::reuse::{Rank, Ranker, Ranking, Reuse, Unlogged};
-use super::staging::Staged;
+pub(in crate::experts) use super::staging::Staged;
 use super::watcher::{ParkFrom, ScratchGroup, Step, Steps, Unbegun, UnmapStep};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
@@ -258,6 +258,21 @@ pub(super) struct Placed {
     pub evicted: Vec<(usize, usize, Step)>,
 }
 
+/// Plan for an idle-boundary rehome and missing-expert fill of one full group
+/// (`group_fits_all_experts(group) && !group_at_home(group)`).
+#[derive(Debug)]
+pub(crate) struct GroupRehomePlan {
+    pub group: usize,
+    /// Currently held/kept experts displaced from their home slot: `(staged, old_slot, home_slot)`.
+    pub moved: Vec<(Staged, usize, usize)>,
+    /// Optional free/ready slot in the group for breaking `< lent` copy cycles without allocation.
+    pub free_slot: Option<usize>,
+    /// Missing experts already cached in `HostTier` (`Placer::Tier` only): `(staged, host_record, home_slot)`.
+    pub from_host: Vec<(Staged, u32, usize)>,
+    /// Missing experts absent from `HostTier` (or on `Placer::Bank`) to load from disk: `(stack, sorted expert indices)`.
+    pub from_disk: Vec<(usize, Vec<u64>)>,
+}
+
 /// A promotion the ranking asks ([`Directory::promotions`]): expert
 /// `expert` of `layer`, which its group's host tier keeps, into free
 /// record `record` of the group, which no step reads.
@@ -297,9 +312,11 @@ pub(super) struct Wants {
 /// - `demand_floor`: minimum `Record::Free` slots reserved for on-demand decode
 ///   DMA landings (`W_max = min(E, M_max * K)`, sized from the load's actual
 ///   max decode batch `M_max` and bounded by `cap - members` and `avail - members`).
-/// - `promote_headroom`: extra `Free + Releasing` headroom (`K.min(demand_floor)`)
+/// - `promote_headroom`: extra `Free + Releasing` headroom
+///   (`K.min(demand_floor)`, capped to `most_reserved(cap, members) - demand_floor`)
 ///   so `finish_demand_landing` can promote ranked landings in place without
-///   dipping below `demand_floor`.
+///   dipping below `demand_floor`, while `demand_floor + promote_headroom <=
+///   most_reserved(cap, members)` holds by construction.
 /// - `stage_slots`: dedicated even/odd double-buffered DMA staging ring size
 ///   (`LinkMover` opportunistic `MAP_STAGE`), bounded strictly by what fits
 ///   after `demand_floor + members` without shrinking permanent capacity below
@@ -340,6 +357,7 @@ impl DecodeTransientBudget {
         let p_miss = p_miss.clamp(0.0, 1.0);
         let w_max = e.min(m_max.saturating_mul(k));
         let expected_misses = ((w_max as f64) * p_miss).ceil() as usize;
+        let most = most_reserved(cap, members);
         // Size `demand_floor` to one active layer's expected misses at the live
         // decode width `m_max` using the group's empirical `p_miss` (falling
         // back to uniform `1 - present / total` before live misses are seen).
@@ -350,9 +368,9 @@ impl DecodeTransientBudget {
         // stealing permanent `Held` VRAM.
         let demand_floor = expected_misses
             .max(k.min(w_max))
-            .min(cap.saturating_sub(members))
+            .min(most)
             .min(avail.saturating_sub(members));
-        let promote_headroom = k.min(demand_floor);
+        let promote_headroom = k.min(demand_floor).min(most.saturating_sub(demand_floor));
         // Bound dedicated `MAP_STAGE` ring per group to the actual in-flight
         // even/odd `LinkMover` staging depth (`2 * lookahead_layers` for
         // `M = 1`, `2 * (lookahead_layers + 1)` for `M > 1`) so multi-group
@@ -372,6 +390,10 @@ impl DecodeTransientBudget {
             .min(cap.saturating_sub(resident_floor.saturating_add(demand_floor)));
         let stage_slots = want_stage.min(max_stage) & !1;
         Self { demand_floor, promote_headroom, stage_slots }
+    }
+
+    pub(in crate::experts) fn reserve(&self) -> usize {
+        self.demand_floor + self.promote_headroom
     }
 }
 
@@ -1008,13 +1030,29 @@ impl Directory {
             crate::planning::Placer::Tier => Resolution::AfterStore,
             crate::planning::Placer::Bank => Resolution::BeforeStamp,
         };
+        let stack_homes: Vec<u32> = (0..layers.len())
+            .map(|stack| {
+                let group = layers[stack];
+                let home = homes[group]
+                    .iter()
+                    .find(|&&(_, s)| s == stack)
+                    .map(|&(h, _)| h)
+                    .unwrap_or(0);
+                u32::try_from(home).expect("home slot fits u32")
+            })
+            .collect();
         let host = host_records
             .iter()
             .zip(members)
             .zip(host_lent)
             .map(|((&count, members), lent)| {
-                HostRecords::new(count, layers.len(), members, resolution, (lent, host_reserve), inbound.clone())
-                    .with_last_visits(last_visits.to_vec())
+                let hr = HostRecords::new(count, layers.len(), members, resolution, (lent, host_reserve), inbound.clone())
+                    .with_last_visits(last_visits.to_vec());
+                if placer == crate::planning::Placer::Bank {
+                    hr.with_homes(stack_homes.clone())
+                } else {
+                    hr
+                }
             })
             .collect::<Vec<_>>();
         let bank = BankRecords::new(records, &layers.iter().copied().zip(experts.iter().copied()).collect::<Vec<_>>(), bank_maps)
@@ -1189,6 +1227,51 @@ impl Directory {
         (0..self.homes.len()).map(|group| self.capacity(group)).collect()
     }
 
+    /// Steady-state per-group [`DecodeTransientBudget`] from live `m_active`
+    /// and live empirical `observed_p_miss[group]` (falling back to uniform
+    /// `1 - present / total_experts`), without transient in-flight
+    /// `DemandLanding` leases. Satisfies
+    /// `budget.reserve() <= most_reserved(self.capacity(group), members)` by
+    /// construction.
+    fn compute_group_steady_decode_budget(
+        &self,
+        group: usize,
+        m_active: usize,
+        k: usize,
+        lookahead_layers: usize,
+    ) -> DecodeTransientBudget {
+        let cap = self.capacity(group);
+        let members = self.homes[group].len();
+        let present = self.bank.counts()[group];
+        let lent = self.bank.seeded_from(group);
+        let avail = present.saturating_sub(lent);
+        let total_experts: usize = self.homes[group]
+            .iter()
+            .map(|&(_, layer)| self.bank.experts(layer))
+            .sum();
+        if !self.group_splits[group] || present >= total_experts {
+            return DecodeTransientBudget::default();
+        }
+        let e = self.homes[group]
+            .iter()
+            .map(|&(_, layer)| self.bank.experts(layer))
+            .max()
+            .unwrap_or(0);
+        let uniform_p_miss = (1.0 - (present as f64 / total_experts.max(1) as f64)).clamp(0.0, 1.0);
+        let p_miss = self.group_observed_p_miss(group).unwrap_or(uniform_p_miss);
+        DecodeTransientBudget::compute(
+            m_active,
+            k,
+            e,
+            p_miss,
+            cap,
+            avail,
+            members,
+            lookahead_layers.min(members),
+            members,
+        )
+    }
+
     /// Single owner computing group `group`'s [`DecodeTransientBudget`] from
     /// live `m_active`, live empirical `observed_p_miss[group]` (falling back
     /// to uniform `1 - present / total_experts` before live misses are
@@ -1200,13 +1283,13 @@ impl Directory {
         k: usize,
         lookahead_layers: usize,
     ) -> DecodeTransientBudget {
-        let stage_slots = self.bank.stage_ring_half(group) * 2;
         let cap = self.capacity(group);
         let members = self.homes[group].len();
+        let most = most_reserved(cap, members);
         let present = self.bank.counts()[group];
         let lent = self.bank.seeded_from(group);
         let avail = present.saturating_sub(lent);
-        let max_floor = cap.saturating_sub(members).min(avail.saturating_sub(members));
+        let max_floor = most.min(avail.saturating_sub(members));
         let outstanding_demand = self
             .bank
             .records(group)
@@ -1214,37 +1297,9 @@ impl Directory {
             .filter(|record| matches!(record, crate::experts::records::Record::DemandLanding { .. }))
             .count()
             .min(max_floor);
-        let total_experts: usize = self.homes[group]
-            .iter()
-            .map(|&(_, layer)| self.bank.experts(layer))
-            .sum();
-        if !self.group_splits[group] || present >= total_experts {
-            return DecodeTransientBudget {
-                demand_floor: outstanding_demand,
-                promote_headroom: 0,
-                stage_slots,
-            };
-        }
-        let e = self.homes[group]
-            .iter()
-            .map(|&(_, layer)| self.bank.experts(layer))
-            .max()
-            .unwrap_or(0);
-        let uniform_p_miss = (1.0 - (present as f64 / total_experts.max(1) as f64)).clamp(0.0, 1.0);
-        let p_miss = self.group_observed_p_miss(group).unwrap_or(uniform_p_miss);
-        let mut budget = DecodeTransientBudget::compute(
-            m_active,
-            k,
-            e,
-            p_miss,
-            cap,
-            avail,
-            members,
-            lookahead_layers.min(members),
-            members,
-        );
+        let mut budget = self.compute_group_steady_decode_budget(group, m_active, k, lookahead_layers);
         budget.demand_floor = budget.demand_floor.max(outstanding_demand).min(max_floor);
-        budget.stage_slots = stage_slots;
+        budget.promote_headroom = budget.promote_headroom.min(most.saturating_sub(budget.demand_floor));
         budget
     }
 
@@ -1256,12 +1311,16 @@ impl Directory {
     fn resize_pool(&mut self, group: usize) {
         let capacity = self.capacity(group);
         let members = (0..self.bank.layers()).filter(|&layer| self.bank.group(layer) == group).count();
+        let most = most_reserved(capacity, members);
         if let Some((m_active, k, lookahead_layers)) = self.decode_params {
             let budget = self.compute_group_decode_budget(group, m_active, k, lookahead_layers);
+            self.bank.set_stage_limit(group, budget.stage_slots);
             self.decode_budget[group] = budget;
-            self.reserve[group] = budget.demand_floor;
+            self.reserve[group] = budget.reserve();
+            debug_assert!(self.reserve[group] <= most);
+        } else {
+            self.reserve[group] = self.reserve[group].min(most);
         }
-        self.reserve[group] = self.reserve[group].min(most_reserved(capacity, members));
         {
             let mut reuse = Reuse::of(&self.ranking);
             if self.placer == crate::planning::Placer::Tier {
@@ -1274,9 +1333,10 @@ impl Directory {
     }
 
     /// Configure the single-owner [`DecodeTransientBudget`] for every group on
-    /// a discrete-GPU tiered bank and wire `Directory::reserve(group, demand_floor)`
-    /// so `demand_free_floor() == demand_floor` and
-    /// `demand_replenish_target() == demand_floor + promote_headroom`.
+    /// a discrete-GPU tiered bank and wire
+    /// `Directory::reserve(group, demand_floor + promote_headroom)` so the pool
+    /// leaves `demand_replenish_target()` records to the replenish it keeps free
+    /// and `demand_free_floor() == demand_floor`.
     pub(in crate::experts) fn configure_decode_budget(
         &mut self,
         m_active: usize,
@@ -1288,8 +1348,9 @@ impl Directory {
         let groups = self.homes.len();
         for group in 0..groups {
             let budget = self.compute_group_decode_budget(group, m_active, k, lookahead_layers);
+            self.bank.set_stage_limit(group, budget.stage_slots);
             self.decode_budget[group] = budget;
-            self.reserve(group, budget.demand_floor);
+            self.reserve(group, budget.reserve());
         }
     }
 
@@ -1302,7 +1363,11 @@ impl Directory {
             .iter()
             .map(|&(_, layer)| self.bank.experts(layer))
             .sum();
-        self.bank.counts()[group] >= total_experts
+        let present = match self.placer {
+            crate::planning::Placer::Tier => self.bank.counts()[group],
+            crate::planning::Placer::Bank => self.host[group].records() as usize,
+        };
+        present >= total_experts
     }
 
     /// Member layer indices belonging to `group`.
@@ -1354,7 +1419,8 @@ impl Directory {
     /// Record one deduplicated single-layer demand miss count (`misses` out of
     /// `min(E, rows * K)`) for `group`, updating the group's turnover-windowed
     /// empirical `p_miss` (`horizon::Window` on `group_epoch`) and refreshing
-    /// `demand_floor` without resizing unless the integer floor changes.
+    /// the steady [`DecodeTransientBudget`] without resizing unless the integer
+    /// reserve (`demand_floor + promote_headroom`) changes.
     ///
     /// Must be called strictly once per `(step, layer)` (including true all-hit
     /// `0`, excluding maintenance replenish calls, and aggregated across Phase A
@@ -1377,37 +1443,14 @@ impl Directory {
         let tally = self.observed_p_miss[group].count(epoch);
         tally.misses = tally.misses.saturating_add(misses.min(w_active) as u64);
         tally.active = tally.active.saturating_add(w_active as u64);
-        let next = self.group_observed_p_miss(group).unwrap_or(0.0);
-        // Compute steady-state budget without letting transient in-flight
-        // `outstanding_demand` bounce `self.reserve[group]` (which triggers
-        // `Reuse::resize` + `HostRecords::unprepare`) on every layer.
-        let prev_floor = self.decode_budget[group].demand_floor;
-        let mut budget = self.compute_group_decode_budget(group, m_active, k, lookahead_layers);
-        let cap = self.capacity(group);
-        let members = self.homes[group].len();
-        let present = self.bank.counts()[group];
-        let lent = self.bank.seeded_from(group);
-        let avail = present.saturating_sub(lent);
-        let steady_floor = if self.group_splits[group] && !self.group_fits_all_experts(group) {
-            DecodeTransientBudget::compute(
-                m_active,
-                k,
-                e,
-                next,
-                cap,
-                avail,
-                members,
-                lookahead_layers.min(members),
-                members,
-            )
-            .demand_floor
-        } else {
-            0
-        };
-        budget.demand_floor = steady_floor;
-        self.decode_budget[group] = budget;
-        if steady_floor != prev_floor {
-            self.reserve(group, steady_floor);
+        // Recompute the full steady-state budget without letting transient
+        // in-flight `outstanding_demand` bounce `self.reserve[group]` (which
+        // triggers `Reuse::resize` + `HostRecords::unprepare`) on every layer.
+        let steady = self.compute_group_steady_decode_budget(group, m_active, k, lookahead_layers);
+        self.bank.set_stage_limit(group, steady.stage_slots);
+        self.decode_budget[group] = steady;
+        if steady.reserve() != self.reserve[group] {
+            self.reserve(group, steady.reserve());
         }
     }
 
@@ -1470,6 +1513,11 @@ impl Directory {
         &self.host[group]
     }
 
+    #[cfg(test)]
+    pub fn host_mut_for_test(&mut self, group: usize) -> &mut HostRecords {
+        &mut self.host[group]
+    }
+
     /// Every group's host records, in group order.
     pub fn hosts(&self) -> &[HostRecords] {
         &self.host
@@ -1509,7 +1557,7 @@ impl Directory {
     /// Whether `(layer, expert)` is held in or being placed into the bank
     /// (`VRAM`, including `0..lent` decode slots) on `Placer::Tier`, so a
     /// non-covering host tier must not duplicate it (`VRAM ∩ HostTier = ∅`).
-    fn in_bank(&self, layer: usize, expert: usize) -> bool {
+    pub(crate) fn in_bank(&self, layer: usize, expert: usize) -> bool {
         self.placer == crate::planning::Placer::Tier
             && (self.bank.held(layer, expert).is_some() || self.bank.placing((layer, expert)))
     }
@@ -1596,10 +1644,10 @@ impl Directory {
         };
         let cand_uses = candidate.expected().uses() * cal;
         let admit = (store_rank(ranker, &self.prompt_reads, &self.prompt_layer_total, &self.token_reads, &self.last_visits, at), move |kept: Kept, victim: Rank| {
-            if kept == Kept::Banked {
-                return true;
-            }
-            let victim_uses = victim.expected().uses();
+            let victim_uses = match kept {
+                Kept::Banked => 0.0,
+                Kept::Alone => victim.expected().uses(),
+            };
             cand_uses > victim_uses + path_cost
         });
         self.host[group].claim((layer, expert), keep, taking, admit)
@@ -1696,26 +1744,149 @@ impl Directory {
     fn should_cover(&self) -> bool {
         self.placer == crate::planning::Placer::Tier
             || !cfg!(target_os = "macos")
-            || self.all_groups_whole()
+            || (0..self.homes.len()).all(|group| self.group_fits_all_experts(group))
+    }
+
+    /// Claim a background cover landing of `(layer, expert)` in its group's
+    /// host tier:
+    /// - When the host tier alone covers all experts (`HostRecords::covers`),
+    ///   takes a free ready slot (`keep`, never evicting).
+    /// - When VRAM + host tier cover all experts disjointly (`!covers()` on
+    ///   `Placer::Tier`), skips experts already in VRAM (`in_bank`), preserves
+    ///   `host.reserve()`, and admits only when a free ready slot exists above
+    ///   `reserve + pool` or strictly enough unheld `Kept::Banked` duplicates
+    ///   exist so `refill_tier` never evicts a `Kept::Alone` resident.
+    pub fn claim_cover(&mut self, layer: usize, expert: usize, keep: usize, taking: Taking) -> Claim {
+        let group = self.bank.group(layer);
+        if self.host[group].covers() {
+            return self.host[group].claim((layer, expert), keep, taking, (|_, _| (), |_, _| false));
+        }
+        if self.in_bank(layer, expert) || !self.host[group].can_accept_disjoint_cover() {
+            return Claim::Short;
+        }
+        let reserve = self.host[group].reserve();
+        self.host[group].claim(
+            (layer, expert),
+            reserve,
+            taking,
+            (|_, _| (), |kept, _| kept == Kept::Banked),
+        )
+    }
+
+    /// Whether `group` is on `Placer::Tier`, its host tier alone does not
+    /// cover all experts (`!host.covers()`), and its currently held VRAM
+    /// experts plus unlent host tier records past `reserve + pool` cover every
+    /// expert of `group` disjointly (leaving zero choice of which remaining
+    /// non-VRAM experts to keep in RAM).
+    fn group_disjoint_covers(&self, group: usize) -> bool {
+        if self.placer != crate::planning::Placer::Tier || self.host[group].covers() {
+            return false;
+        }
+        let host = &self.host[group];
+        let host_usable = (host.records() as usize)
+            .saturating_sub(host.lent() as usize)
+            .saturating_sub(host.reserve() + host.pool());
+        if host_usable == 0 {
+            return false;
+        }
+        let bank_held: usize = self.homes[group]
+            .iter()
+            .map(|&(_, layer)| self.bank.held_count(layer))
+            .sum();
+        bank_held.saturating_add(host_usable) >= host.experts()
     }
 
     /// The experts the tier's cover reads next, at most `count`: of each
     /// group whose store covers its experts outside lent records
-    /// ([`HostRecords::covers`]), those it lacks that `skip` does not pass
-    /// over (another read carries them), by group, layer, then expert: the
-    /// order the steps need them. None where covering is disabled or no group
-    /// covers its experts.
+    /// ([`HostRecords::covers`]), or whose combined unlent VRAM + host tier
+    /// covers every expert disjointly (`Placer::Tier`), those it lacks (and
+    /// for disjoint cover, that are not already in VRAM) that `skip` does not
+    /// pass over (another read carries them), round-robin across layers so
+    /// early requests benefit across every layer even while cover is in
+    /// progress. None where covering is disabled or no group covers its
+    /// experts.
     pub fn cover_order(&self, count: usize, skip: impl Fn(Staged) -> bool) -> Vec<Staged> {
-        if !self.should_cover() {
+        if !self.should_cover() || count == 0 {
             return Vec::new();
         }
-        self.host.iter().filter(|tier| tier.covers()).flat_map(|tier| tier.lacking_unskipped(&skip)).take(count).collect()
+        let mut out = Vec::with_capacity(count);
+        for (group, tier) in self.host.iter().enumerate() {
+            let need = count.saturating_sub(out.len());
+            if need == 0 {
+                break;
+            }
+            if tier.covers() {
+                out.extend(tier.lacking_round_robin(need, &skip));
+            } else if self.group_disjoint_covers(group) && tier.can_accept_disjoint_cover() {
+                out.extend(tier.lacking_round_robin(need, |staged| {
+                    self.in_bank(staged.0, staged.1) || skip(staged)
+                }));
+            }
+        }
+        out
+    }
+
+    /// Idle background warmup candidates for the pageable `HostOverflow` cache
+    /// on partial `Placer::Tier` groups: returns `(group, staged)` pairs for
+    /// experts absent from VRAM, pinned `HostTier`, `HostOverflow`, and `skip`,
+    /// bounded by `overflow_free(group)` and ordered round-robin across layers.
+    ///
+    /// Warming strictly into `HostOverflow` (never filling pinned `HostTier`'s
+    /// empty slots with unrouted experts) preserves full empty-slot prefill
+    /// seeding and prefetch admission on `HostTier` while still populating
+    /// unused pageable RAM beyond the driver's pinned aperture (#460, #377).
+    pub fn overflow_idle_warm_order(
+        &self,
+        count: usize,
+        overflow_free: impl Fn(usize) -> usize,
+        skip: impl Fn(Staged) -> bool,
+    ) -> Vec<(usize, Staged)> {
+        if self.placer != crate::planning::Placer::Tier || count == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(count);
+        for (group, tier) in self.host.iter().enumerate() {
+            if tier.covers() {
+                continue;
+            }
+            let free = overflow_free(group);
+            let need = count.saturating_sub(out.len()).min(free);
+            if need == 0 {
+                continue;
+            }
+            for staged in tier.lacking_round_robin(need, |staged| {
+                self.in_bank(staged.0, staged.1) || skip(staged)
+            }) {
+                out.push((group, staged));
+            }
+        }
+        out
+    }
+
+    /// Whether any group satisfying `eligible` has a pending background cover
+    /// read (`Self::cover_order` would return an expert for it).
+    pub fn cover_pending_for(&self, eligible: impl Fn(usize) -> bool) -> bool {
+        self.should_cover()
+            && self.host.iter().enumerate().any(|(group, tier)| {
+                eligible(group)
+                    && if tier.covers() {
+                        tier.lacked() > 0
+                    } else {
+                        self.group_disjoint_covers(group)
+                            && tier.can_accept_disjoint_cover()
+                            && tier
+                                .lacking_unskipped(|staged| self.in_bank(staged.0, staged.1))
+                                .next()
+                                .is_some()
+                    }
+            })
     }
 
     /// Whether a group whose store covers its experts outside lent records
-    /// lacks one, which the cover reads ([`Self::cover_order`]).
+    /// (or disjointly across VRAM + host tier with free/banked cover room
+    /// available right now) lacks one, which the cover reads ([`Self::cover_order`]).
     pub fn cover_pending(&self) -> bool {
-        self.should_cover() && self.host.iter().any(|tier| tier.covers() && tier.lacked() > 0)
+        self.cover_pending_for(|_| true)
     }
 
     /// The lender's bank group and its lent records `[0, count)`, beside a host
@@ -1789,6 +1960,14 @@ impl Directory {
         self.host[group].settled()
     }
 
+    /// Restrict every group's host tier to static EP-owned expert ranges
+    /// (`owns(stack, expert)`), or restore all experts when unsharded.
+    pub fn restrict_owned_experts(&mut self, owns: impl Fn(usize, usize) -> bool) {
+        for tier in &mut self.host {
+            tier.restrict_owned_experts(&owns);
+        }
+    }
+
     /// Whether every group's layers are whole in Tier 0 (no expert of any
     /// group can miss Tier 0). On unified memory this equals `tier_complete()`;
     /// on discrete GPUs it is true only when every expert is held in VRAM.
@@ -1835,12 +2014,153 @@ impl Directory {
     }
 
     /// Whether every expert of group `group`'s layers is at its home record
-    /// ([`Self::home`]), which a route then sources without the map: a bank
-    /// imported whole is, one regrown to every expert need not be.
+    /// ([`Self::home`]), which a route then sources without the map.
     pub fn group_at_home(&self, group: usize) -> bool {
         (0..self.bank.layers())
             .filter(|&layer| self.bank.group(layer) == group)
             .all(|layer| self.layer_at_home(layer))
+    }
+
+    /// Whether every expert of every group is currently at its home record.
+    pub fn all_groups_at_home(&self) -> bool {
+        (0..self.homes.len()).all(|group| self.group_at_home(group))
+    }
+
+    /// Whether any group currently has enough backed records to hold all of
+    /// its experts (`group_fits_all_experts`) while not yet settled at home.
+    pub fn any_group_needs_rehome(&self) -> bool {
+        (0..self.homes.len()).any(|group| self.group_fits_all_experts(group) && !self.group_at_home(group))
+    }
+
+    /// Between flights (when zero steps are running and no copies or reads are
+    /// in flight), settle pending/staging/releasing/answering/graced records
+    /// across every group so idle-boundary rehoming sees every backed record idle.
+    pub(in crate::experts) fn settle_idle_for_rehome(
+        &mut self,
+        frontier: Step,
+        can_release_stage: impl FnMut(usize, usize) -> bool,
+    ) {
+        self.bank.settle_idle(frontier, can_release_stage);
+        for host in &mut self.host {
+            host.settle_idle(frontier);
+        }
+    }
+
+    /// Plan an idle-boundary rehome and missing-expert fill for `group` when
+    /// `group_fits_all_experts(group) && !group_at_home(group)`. Returns `None`
+    /// if the group is already at home, does not fit all experts, or is not
+    /// completely idle (`group_idle_for_rehome` / `idle_for_rehome`).
+    pub(crate) fn plan_group_rehome(&self, group: usize) -> Option<GroupRehomePlan> {
+        if !self.group_fits_all_experts(group) || self.group_at_home(group) {
+            return None;
+        }
+        let total_experts: usize = self.homes[group]
+            .iter()
+            .map(|&(_, stack)| self.bank.experts(stack))
+            .sum();
+        let idle = match self.placer {
+            crate::planning::Placer::Tier => self.bank.group_idle_for_rehome(group, total_experts),
+            crate::planning::Placer::Bank => self.host[group].idle_for_rehome(total_experts),
+        };
+        if !idle {
+            return None;
+        }
+        let mut moved: Vec<(Staged, usize, usize)> = Vec::new();
+        let mut from_host: Vec<(Staged, u32, usize)> = Vec::new();
+        let mut from_disk: Vec<(usize, Vec<u64>)> = Vec::new();
+        for &(home, stack) in &self.homes[group] {
+            let experts = self.bank.experts(stack);
+            let mut disk_experts: Vec<u64> = Vec::new();
+            for expert in 0..experts {
+                let target = home + expert;
+                let current = match self.placer {
+                    crate::planning::Placer::Tier => self.bank.held(stack, expert),
+                    crate::planning::Placer::Bank => {
+                        self.host[group].kept_record((stack, expert)).map(|r| r as usize)
+                    }
+                };
+                match current {
+                    Some(cur) if cur == target => {}
+                    Some(cur) => moved.push(((stack, expert), cur, target)),
+                    None => {
+                        if self.placer == crate::planning::Placer::Tier {
+                            if let Some(host_rec) = self.host[group].kept_record((stack, expert)) {
+                                from_host.push(((stack, expert), host_rec, target));
+                                continue;
+                            }
+                        }
+                        disk_experts.push(expert as u64);
+                    }
+                }
+            }
+            if !disk_experts.is_empty() {
+                from_disk.push((stack, disk_experts));
+            }
+        }
+        // Prefer a free/ready slot not touched by `moved` so `permute_slots_until`
+        // can break `< lent` cycles without allocating transient scratch and can
+        // park the tail occupant in `free_slot` if preempted mid-cycle.
+        let moved_destinations: std::collections::HashSet<usize> =
+            moved.iter().map(|&(_, _, dst)| dst).collect();
+        let free_slot = match self.placer {
+            crate::planning::Placer::Tier => self
+                .bank
+                .free(group)
+                .find(|s| !moved_destinations.contains(s))
+                .or_else(|| self.bank.free(group).next()),
+            crate::planning::Placer::Bank => self
+                .host[group]
+                .ready_records()
+                .find(|s| !moved_destinations.contains(s))
+                .or_else(|| self.host[group].ready_records().next()),
+        };
+        Some(GroupRehomePlan { group, moved, free_slot, from_host, from_disk })
+    }
+
+    /// Commit the moved experts of `group` after `SlabTensor::permute_slots`
+    /// succeeded at idle boundary.
+    pub(crate) fn commit_group_rehome(&mut self, group: usize, moved: &[(Staged, usize, usize)]) {
+        match self.placer {
+            crate::planning::Placer::Tier => {
+                self.bank.rehome_group(group, moved);
+                for &(staged, _, _) in moved {
+                    self.resettle(staged.0, staged.1);
+                }
+            }
+            crate::planning::Placer::Bank => {
+                let host_moved: Vec<(Staged, u32, u32)> = moved
+                    .iter()
+                    .map(|&(staged, old, new)| {
+                        (
+                            staged,
+                            u32::try_from(old).expect("bank record fits u32"),
+                            u32::try_from(new).expect("bank record fits u32"),
+                        )
+                    })
+                    .collect();
+                self.host[group].rehome_kept(&host_moved);
+            }
+        }
+    }
+
+    /// Commit newly loaded missing experts directly at their free home slots in
+    /// `group` after H2D copy or bounded disk import succeeded at idle boundary.
+    pub(crate) fn commit_group_home_experts(&mut self, group: usize, loaded: &[(Staged, usize)]) {
+        match self.placer {
+            crate::planning::Placer::Tier => {
+                for &(staged, record) in loaded {
+                    self.bank.hold_at_home(staged, record);
+                    self.host[group].banked(staged);
+                    self.resettle(staged.0, staged.1);
+                }
+            }
+            crate::planning::Placer::Bank => {
+                for &(staged, record) in loaded {
+                    let rec = u32::try_from(record).expect("bank record fits u32");
+                    self.host[group].keep_at_home(rec, staged);
+                }
+            }
+        }
     }
 
     /// Claim a demand landing of `layer`'s `expert` while the device is
@@ -2043,10 +2363,14 @@ impl Directory {
             .fold(false, |unmapped, (records, victims)| unmapped | records.refill_with(victims, at, immediate))
     }
 
-    /// Whether any host tier lacks a ready record beyond its cut-in pool for an
-    /// active `tier_copy_dma` prefill demand landing.
+    /// Whether any incomplete host tier (`lacked() > 0`) lacks a ready record
+    /// beyond its cut-in pool for an active `tier_copy_dma` prefill demand
+    /// landing. Complete tiers (`lacked() == 0`) can never land and may have
+    /// `POLICY_RESOLVED == 1` published, so they must never be evicted here.
     pub fn needs_scratch_dma_reclaim(&self) -> bool {
-        self.host.iter().any(|records| !records.has_ready_beyond_pool())
+        self.host
+            .iter()
+            .any(|records| records.lacked() > 0 && !records.has_ready_beyond_pool())
     }
 
     /// Immediately release all `Host::Graced` records across every host tier
@@ -2317,7 +2641,14 @@ impl Directory {
                     let mut wanted = Vec::with_capacity(want_limit);
                     let mut more = false;
                     for &(_, layer, expert) in order.iter().rev() {
-                        if self.wanted[layer].contains(&expert) && self.in_tier(layer, expert) {
+                        if self.wanted[layer].contains(&expert)
+                            && self.in_tier(layer, expert)
+                            && !(at.boundary_parked()
+                                && at.overlaps_live_scratch(
+                                    self.bank.map_from(layer, expert),
+                                    self.bank.map_until(layer, expert),
+                                ))
+                        {
                             if wanted.len() < want_limit {
                                 wanted.push((layer, expert));
                             } else {
@@ -2331,7 +2662,14 @@ impl Directory {
                     let wanted = members
                         .iter()
                         .flat_map(|&layer| self.wanted[layer].iter().map(move |&expert| (layer, expert)))
-                        .filter(|&(layer, expert)| self.in_tier(layer, expert))
+                        .filter(|&(layer, expert)| {
+                            self.in_tier(layer, expert)
+                                && !(at.boundary_parked()
+                                    && at.overlaps_live_scratch(
+                                        self.bank.map_from(layer, expert),
+                                        self.bank.map_until(layer, expert),
+                                    ))
+                        })
                         .collect::<Vec<_>>();
                     (wanted, false)
                 };
@@ -2347,25 +2685,45 @@ impl Directory {
             // Prefer permanent records past `0..lent` first so the hottest
             // experts survive across prompt groups untouched, then fill
             // `0..lent` during decode when `!lending`.
-            let non_lent = self
+            let non_lent_free: Vec<usize> = self
                 .bank
                 .free(group)
-                .filter(|&record| self.bank.usable_when(group, record, true));
-            let lent_free = self
-                .bank
-                .free(group)
-                .filter(|&record| !lending && self.bank.lends(group, record) && self.bank.usable_when(group, record, false));
-            let all_free: Vec<usize> = non_lent
-                .chain(lent_free)
-                .filter(|&record| can_reuse(group, record))
+                .filter(|&record| self.bank.usable_when(group, record, true) && can_reuse(group, record))
                 .collect();
+            let lent_free: Vec<usize> = self
+                .bank
+                .free(group)
+                .filter(|&record| !lending && self.bank.lends(group, record) && self.bank.usable_when(group, record, false) && can_reuse(group, record))
+                .collect();
+            let total_free = non_lent_free.len() + lent_free.len();
             let demand_reserve = self.demand_replenish_target(group);
-            let available = all_free.len().saturating_sub(demand_reserve);
-            let free = all_free.into_iter().take(take.min(available)).collect::<Vec<_>>();
-            let promoted = free.len();
+            let available = total_free.saturating_sub(demand_reserve);
+            let count = take.min(available);
+            // Match each wanted expert to its own free NON-LENT home record first
+            // (never stealing a lent record while permanent non-lent records exist),
+            // then pair remaining experts with remaining non-lent records, then lent.
+            let mut non_lent_set: std::collections::HashSet<usize> = non_lent_free.iter().copied().collect();
+            let mut assigned: Vec<((usize, usize), usize)> = Vec::with_capacity(count);
+            let mut unmatched: Vec<(usize, usize)> = Vec::new();
+            for &(layer, expert) in wanted.iter().take(count) {
+                let home = self.home(layer) + expert;
+                if non_lent_set.remove(&home) {
+                    assigned.push(((layer, expert), home));
+                } else {
+                    unmatched.push((layer, expert));
+                }
+            }
+            let remaining_free = non_lent_free
+                .into_iter()
+                .filter(|r| non_lent_set.contains(r))
+                .chain(lent_free);
+            for (staged, record) in unmatched.into_iter().zip(remaining_free) {
+                assigned.push((staged, record));
+            }
+            let promoted = assigned.len();
             budget_left -= promoted;
             let short = wanted.len() - promoted;
-            for ((layer, expert), record) in wanted.into_iter().zip(free) {
+            for ((layer, expert), record) in assigned {
                 let promotion = Promotion { group, record: bank_record(record), layer, expert };
                 self.bank.promote(&promotion);
                 self.asked += 1;
@@ -2939,7 +3297,8 @@ impl Directory {
                 return DemandSlotClaim::AlreadyHeld { staged: (layer, expert), slot };
             }
         }
-        match self.bank.claim_demand_landing(group, staged, lending, can_reuse) {
+        let preferred = staged.map(|(layer, expert)| self.home(layer) + expert);
+        match self.bank.claim_demand_landing_preferred(group, staged, preferred, lending, can_reuse) {
             Some(slot) => DemandSlotClaim::Allocated { staged, slot },
             None => DemandSlotClaim::Overflow { staged },
         }
@@ -3105,7 +3464,7 @@ impl Directory {
     /// [`Self::finish_demand_landing`] can promote ranked landings in place
     /// without ever dipping below `demand_free_floor`.
     pub(in crate::experts) fn demand_replenish_target(&self, group: usize) -> usize {
-        self.decode_budget[group].demand_floor + self.decode_budget[group].promote_headroom
+        self.decode_budget[group].reserve()
     }
 
     /// Asynchronously release up to `want_free` lowest-ranked unpinned
@@ -3576,6 +3935,14 @@ impl Directory {
                         let bank = &mut self.bank;
                         let last_visits = &self.last_visits;
                         let promoted = steps.unresolved(progress, |unresolved| {
+                            if unresolved.boundary_parked()
+                                && unresolved.overlaps_live_scratch(
+                                    bank.map_from(layer, expert),
+                                    bank.map_until(layer, expert),
+                                )
+                            {
+                                return false;
+                            }
                             bank.promote_demand_landing(group, record, staged, |stack| unresolved.from(last_visits[stack]))
                         });
                         if promoted {
@@ -3606,6 +3973,14 @@ impl Directory {
                             // and release `C` with `back: Some(..)` BEFORE promoting `B`.
                             let total_visits = self.last_visits.iter().copied().max().map_or(self.bank.layers(), |v| v + 1);
                             let swapped = steps.unbegun_with_served(progress, total_visits, |at, _park, is_served| {
+                                if at.boundary_parked()
+                                    && at.overlaps_live_scratch(
+                                        self.bank.map_from(layer, expert),
+                                        self.bank.map_until(layer, expert),
+                                    )
+                                {
+                                    return None;
+                                }
                                 let immediate = tier_copy_dma && at.all_scratch();
                                 let (exit, reclaimed_slot) = self.exit_into_slot(
                                     group,
@@ -3650,8 +4025,17 @@ impl Directory {
                             // cleanly so `V + H` never loses an expert to NVMe.
                             if self.host[group].kept_record(staged).is_none() {
                                 let bank = &mut self.bank;
+                                let last_visits = &self.last_visits;
                                 let promoted = steps.unresolved(progress, |unresolved| {
-                                    bank.promote_demand_landing(group, record, staged, |l| unresolved.from(l))
+                                    if unresolved.boundary_parked()
+                                        && unresolved.overlaps_live_scratch(
+                                            bank.map_from(layer, expert),
+                                            bank.map_until(layer, expert),
+                                        )
+                                    {
+                                        return false;
+                                    }
+                                    bank.promote_demand_landing(group, record, staged, |stack| unresolved.from(last_visits[stack]))
                                 });
                                 if promoted {
                                     let exit = Exit { staged: victim, back: None };
@@ -3670,6 +4054,14 @@ impl Directory {
                             let bank = &mut self.bank;
                             let last_visits = &self.last_visits;
                             let promoted = steps.unresolved(progress, |unresolved| {
+                                if unresolved.boundary_parked()
+                                    && unresolved.overlaps_live_scratch(
+                                        bank.map_from(layer, expert),
+                                        bank.map_until(layer, expert),
+                                    )
+                                {
+                                    return false;
+                                }
                                 bank.promote_demand_landing(group, record, staged, |stack| unresolved.from(last_visits[stack]))
                             });
                             if promoted {
@@ -3712,6 +4104,54 @@ impl Directory {
     /// `can_reuse(group, slot)` confirms no consumer lease pins them.
     pub fn drain_demand_landings(&mut self, can_reuse: impl FnMut(usize, usize) -> bool) -> bool {
         self.bank.drain_demand_landings(can_reuse)
+    }
+
+    /// [`Self::drain_demand_landings`], classifying each deferred demand
+    /// landing with [`crate::experts::transport::SlotReuse`] so quarantined
+    /// slots transition to `Record::Quarantined` instead of blocking `moving()`.
+    pub fn drain_demand_landings_with_status(
+        &mut self,
+        slot_reuse: impl FnMut(usize, usize) -> crate::experts::transport::SlotReuse,
+    ) -> bool {
+        self.bank.drain_demand_landings_with_status(slot_reuse)
+    }
+
+    /// Exit decision for releasing `staged` from `(group, record)` (test helper).
+    #[cfg(test)]
+    pub(in crate::experts) fn exit_now_for_test(&mut self, group: usize, record: usize, staged: Staged) -> Exit {
+        self.exit_now(group, record, staged)
+    }
+
+    /// Hold `staged` directly in free bank `record` (test helper).
+    #[cfg(test)]
+    pub(in crate::experts) fn hold_at_home_for_test(&mut self, staged: Staged, record: usize) {
+        self.bank.hold_at_home(staged, record);
+    }
+
+    /// Release `record` of `group` with `exit` (test helper).
+    #[cfg(test)]
+    pub(in crate::experts) fn release_for_test(
+        &mut self,
+        group: usize,
+        record: BankRecord,
+        until: Step,
+        exit: Exit,
+    ) -> Staged {
+        let staged = self.bank.release(group, record, UnmapStep::at(until), exit);
+        self.left_bank(staged.0, staged.1, None);
+        staged
+    }
+
+    /// Claim exact bank `record` in `group` as a `Record::DemandLanding` (test helper).
+    #[cfg(test)]
+    pub(in crate::experts) fn claim_demand_landing_slot_for_test(
+        &mut self,
+        group: usize,
+        record: usize,
+        staged: Option<Staged>,
+    ) -> Option<usize> {
+        self.bank
+            .claim_demand_landing_preferred(group, staged, Some(record), false, |s| s == record)
     }
 
     /// The map word of `layer`'s expert 0 in its group's map: the word the
@@ -3909,7 +4349,11 @@ impl Directory {
         target_records: Option<&[u32]>,
         may_evict: bool,
         copy: Option<&mut dyn FnMut(u32, u32) -> bool>,
+        barrier: super::host_records::LeaseBarrier<'_>,
     ) -> Vec<Staged> {
+        if self.placer == crate::planning::Placer::Bank {
+            self.host[lender].drain_pending(barrier.frontier);
+        }
         let before = self.host[lender].claimed();
         let unmapped = if may_evict || !self.host[lender].leased_records(target_records) {
             let tier = self.host_tier();
@@ -3917,9 +4361,9 @@ impl Directory {
                 let reuse = Reuse::of(&self.ranking);
                 let at = self.host[lender].progress().map(|p| (p.sequence, p.layer));
                 let rank = store_rank(reuse.ranker(lender, tier, Reader::Move), &self.prompt_reads, &self.prompt_layer_total, &self.token_reads, &self.last_visits, at);
-                self.host[lender].lease_records(scratch_group, target_records, rank, may_evict, copy).1
+                self.host[lender].lease_records(scratch_group, target_records, rank, may_evict, copy, barrier).1
             } else {
-                self.host[lender].lease_records(scratch_group, target_records, |_, _| 0u64, may_evict, None).1
+                self.host[lender].lease_records(scratch_group, target_records, |_, _| 0u64, may_evict, None, barrier).1
             }
         } else {
             Vec::new()
@@ -3941,21 +4385,26 @@ impl Directory {
     /// Grant scratch group `scratch_group` its lease of the bank's lent
     /// records using a pre-snapshotted `reusable[record]` mask (`O(1)` lookup
     /// per record, zero transport lock held during exit/unmap/eviction work).
+    /// Returns `true` whenever any lent bank slot changed state (cancelled a
+    /// queued promotion, queued a write-back release, vacated a held record,
+    /// reclaimed a landed staging slot, or acquired `Record::Lent`).
     pub fn lease_bank_records(
         &mut self,
         lender: usize,
         scratch_group: ScratchGroup,
         reusable: &[bool],
-    ) {
+    ) -> bool {
         let Some((lent_group, records)) = self.bank.lent() else {
-            return;
+            return false;
         };
         assert_eq!(reusable.len(), records, "reusable mask length must match bank lent range");
         let bank_before = self.bank.capacity(lender);
+        let mut progressed = false;
         for (group, record) in self.bank.lent_queued() {
             debug_assert_eq!(group, lent_group);
             if reusable[record.index()] {
                 self.unpromoted(group, record);
+                progressed = true;
             }
         }
         // Each decided after the exits before it took their tier records.
@@ -3969,15 +4418,18 @@ impl Directory {
             })
             .map(|(group, record, staged)| self.exit_now(group, record, staged))
             .collect();
-        for (layer, expert) in self.bank.lease_with(scratch_group, exits, |group, record| {
+        let (left, bank_progressed) = self.bank.lease_with(scratch_group, exits, |group, record| {
             debug_assert_eq!(group, lent_group);
             reusable[record]
-        }) {
+        });
+        progressed |= bank_progressed;
+        for (layer, expert) in left {
             self.left_bank(layer, expert, None);
         }
         if self.bank.capacity(lender) != bank_before {
             self.resize_pool(lender);
         }
+        progressed
     }
 
     /// Grant scratch group `scratch_group` its lease of `target_records` (or
@@ -3993,7 +4445,14 @@ impl Directory {
         copy: Option<&mut dyn FnMut(u32, u32) -> bool>,
         mut can_reuse: impl FnMut(usize, usize) -> bool,
     ) -> bool {
-        self.lease_host_records(lender, scratch_group, target_records, may_evict, copy);
+        self.lease_host_records(
+            lender,
+            scratch_group,
+            target_records,
+            may_evict,
+            copy,
+            super::host_records::LeaseBarrier::NONE,
+        );
         if let Some((group, records)) = self.bank.lent() {
             let reusable: Vec<bool> = (0..records).map(|record| can_reuse(group, record)).collect();
             self.lease_bank_records(lender, scratch_group, &reusable);
@@ -4669,6 +5128,20 @@ impl Directory {
     /// holes.
     pub fn records(&self) -> Vec<usize> {
         self.bank.counts()
+    }
+
+    /// Number of present (non-`Absent`) bank records in `group` that are not
+    /// permanently quarantined (`Record::Quarantined` or
+    /// `is_quarantined(record)`): the upper bound on records `group` can
+    /// eventually evict once all transient pins, in-flight DMA/copies,
+    /// landings, and running steps drain.
+    pub fn eventually_evictable_bank_records(&self, group: usize, mut is_quarantined: impl FnMut(usize) -> bool) -> usize {
+        self.bank
+            .records(group)
+            .iter()
+            .enumerate()
+            .filter(|&(record, &content)| !matches!(content, Record::Absent | Record::Quarantined) && !is_quarantined(record))
+            .count()
     }
 
     /// The records group `group` evicts to hold `target` records

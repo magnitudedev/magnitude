@@ -1,17 +1,20 @@
 // Expert streaming's landing launch on Vulkan (`routed_land`,
 // `routed_round`); the Vulkan form of `metal/lib/streaming/land.h`: the
-// protocol every backend shares (streaming/land.hpp) over the window
-// library's conversion (`window.glsl`), an item one window of a row tile of
-// a routed tensor's record (or a dense record's span of elements), converted by the
-// whole workgroup, copied and placed in one step (the place hook). The call
-// follows its park, which the host opened once every entry was appended,
-// so the staged bytes are read as plain loads.
+// protocol every backend shares (streaming/land.hpp) over direct tile
+// placement (`window.glsl`), an item one 16-row tile of a packed routed
+// tensor's record (or a dense record's span of elements), converted by the
+// whole workgroup directly through `NAME_place` (identical to
+// `repack_weight.comp`) without a 20 KiB LDS window or inner barriers.
 //
 // The includer includes control.glsl and window.glsl, names its source
 // tensors (`LAND_SOURCE_GATE`, `_UP`, `_DOWN`: their macro prefixes, and
 // `LAND_SOURCE_GATE_BUFFER` ... their buffers), then includes this file.
-// Its group memory holds the landing words (LAND_GROUP_WORDS) from word 0,
-// then a packed record's window (`STREAMING_LAND_WINDOW`).
+// On boundary-parked Vulkan (`SEISMIC_PARKS_IN_KERNELS` 0), neither
+// `streaming_land` nor `NAME_convert` touches Workgroup memory, emits
+// barriers, or uses atomics (matching `repack_weight.comp`), so neither
+// shader needs `shared_bytes`, scratch counters/entries, or
+// `#pragma seismic_inline_calls` (`InlineExhaustive` bloat on `amdvlk64.dll`,
+// Issues #355/#469/#473).
 
 // A window's first byte in the group memory: past the landing words, at a
 // 16-byte boundary (a window is copied in 16-byte loads).

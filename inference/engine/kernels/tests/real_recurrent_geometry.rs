@@ -262,8 +262,11 @@ fn actual_4b_recurrent_stage_boundaries_vs_cpu_gguf_on(device: &Device, path: &P
         alpha_weight: &alpha,
         beta_weight: &beta,
         epsilon: 1e-6,
+        qkv_scale: &f32_tensor(device, &[0], &[]),
+        gate_scale: &f32_tensor(device, &[0], &[]),
         qkv_bound: &f32_tensor(device, &[0], &[]),
         gate_bound: &f32_tensor(device, &[0], &[]),
+        rht: &indices(&[0, 0, 0], &[]),
     })
     .unwrap()
     .value;
@@ -313,6 +316,7 @@ fn actual_4b_recurrent_stage_boundaries_vs_cpu_gguf_on(device: &Device, path: &P
         unrounded: 0,
         output_scale: &f32_tensor(device, &[0], &[]),
         output_bound: &f32_tensor(device, &[0], &[]),
+        rht: &indices(&[0, 0], &[]),
     })
     .unwrap()
     .value;

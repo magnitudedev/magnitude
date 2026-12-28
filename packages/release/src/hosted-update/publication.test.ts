@@ -32,4 +32,33 @@ describe("release publication admission", () => {
     const decoded = await Effect.runPromise(Effect.forEach(envelopes, envelope => verifyUpdateManifest(envelope, new Map([[keyId, publisher.publicKey]]))))
     expect(decoded).toEqual(options.artifacts)
   })
+  it("admits a complete 17-artifact multi-host release batch including Windows ARM64", async () => {
+    const targets = [
+      { os: "darwin", arch: "arm64", package: "dmg" },
+      { os: "darwin", arch: "arm64", package: "mac-zip" },
+      { os: "darwin", arch: "arm64", package: "cli-only" },
+      { os: "darwin", arch: "x64", package: "dmg" },
+      { os: "darwin", arch: "x64", package: "mac-zip" },
+      { os: "darwin", arch: "x64", package: "cli-only" },
+      { os: "linux", arch: "arm64", package: "deb" },
+      { os: "linux", arch: "arm64", package: "rpm" },
+      { os: "linux", arch: "arm64", package: "cli-only" },
+      { os: "linux", arch: "x64", package: "deb" },
+      { os: "linux", arch: "x64", package: "rpm" },
+      { os: "linux", arch: "x64", package: "pacman" },
+      { os: "linux", arch: "x64", package: "cli-only" },
+      { os: "windows", arch: "arm64", package: "windows-exe" },
+      { os: "windows", arch: "arm64", package: "cli-only" },
+      { os: "windows", arch: "x64", package: "windows-exe" },
+      { os: "windows", arch: "x64", package: "cli-only" },
+    ] as const
+    const fullBatch = targets.map((target, index) => Schema.decodeUnknownSync(UpdateManifest)({
+      protocol: 1, tag: "@magnitudedev/cli@2.0.0", version: "2.0.0", commit: "a".repeat(40),
+      artifact: { id: `artifact-${index}`, target, filename: `magnitude-${target.os}-${target.arch}-${target.package}.bin`, bytes: 100, sha256: "a".repeat(64) },
+    }))
+    const envelopes = await Effect.runPromise(publishHostedRelease({ ...options, artifacts: fullBatch }).pipe(
+      Effect.provideService(ReleasePublicationStore, { promote: promoted => Effect.sync(() => expect(promoted).toHaveLength(17)) }),
+    ))
+    expect(envelopes).toHaveLength(17)
+  })
 })

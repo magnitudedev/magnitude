@@ -21,6 +21,8 @@ on:
     secrets:
       LANDING_REPO_DEPLOY_KEY:
         required: true
+      LANDING_VERCEL_DEPLOY_HOOK:
+        required: false
   workflow_dispatch:
     inputs:
       ref:
@@ -43,6 +45,7 @@ env:
 
 jobs:
   sync:
+    environment: windows-signing
     runs-on: blacksmith-8vcpu-windows-2025
     steps:
       - uses: actions/checkout@v4
@@ -91,6 +94,7 @@ jobs:
           MAGNITUDE_RELEASE_VERSION: ${{ steps.release.outputs.version }}
           MAGNITUDE_SOURCE_COMMIT: ${{ steps.release.outputs.source_commit }}
           MAGNITUDE_SYNC_DRY_RUN: ${{ inputs.dry_run }}
+          MAGNITUDE_LANDING_DEPLOY_HOOK: ${{ secrets.LANDING_VERCEL_DEPLOY_HOOK }}
           APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
           MAGNITUDE_WINDOWS_PUBLISHER: ${{ vars.WINDOWS_SIGNING_PUBLISHER }}
           MAGNITUDE_WINDOWS_DISTRIBUTION: ${{ vars.AZURE_CLIENT_ID != '' && 'artifact-signing' || 'unsigned' }}

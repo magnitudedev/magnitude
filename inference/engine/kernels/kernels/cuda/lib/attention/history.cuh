@@ -195,8 +195,25 @@ __device__ __forceinline__ LaneEncoding<B> quantize(const float (&x)[DPL]) {
         low = fminf(low, seismic_shfl_xor_f32(low, offset));
         high = fmaxf(high, seismic_shfl_xor_f32(high, offset));
     }
-    const float zero = element::F16::round(low);
-    const float scale = element::F16::round((high - low) / static_cast<float>(Codes::levels));
+    float zero, scale;
+    if (isfinite(low) && isfinite(high)) {
+        const float clow = fminf(fmaxf(low, -65504.0f), 65504.0f);
+        const float chigh = fminf(fmaxf(high, -65504.0f), 65504.0f);
+        zero = element::F16::round(clow);
+        u16 scale_bits = element::F16::store((chigh - clow) / static_cast<float>(Codes::levels));
+        scale = element::F16::load(scale_bits);
+        if (__fmaf_rn(static_cast<float>(Codes::levels), scale, zero) > 65504.0f) {
+            scale_bits = element::F16::store((65504.0f - zero) / static_cast<float>(Codes::levels));
+            scale = element::F16::load(scale_bits);
+            if (__fmaf_rn(static_cast<float>(Codes::levels), scale, zero) > 65504.0f) {
+                scale_bits = static_cast<u16>(scale_bits - 1u);
+                scale = element::F16::load(scale_bits);
+            }
+        }
+    } else {
+        zero = element::F16::round(low);
+        scale = element::F16::round((high - low) / static_cast<float>(Codes::levels));
+    }
     const float inverse = scale > 0.0f ? 1.0f / scale : 0.0f;
     LaneEncoding<B> e;
 #pragma unroll

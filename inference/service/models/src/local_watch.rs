@@ -7,10 +7,11 @@ use std::time::Duration;
 use magnitude_service_contracts::models::{
     DrafterChoice, DrafterReference, LocalModelsConfiguration,
 };
+#[cfg(not(windows))]
 use notify::{EventKind, RecursiveMode, Watcher};
 
 use crate::identity::stable_path;
-use crate::local_roots::is_partial_download;
+use crate::local_roots::{is_ignored_dir_name_str, is_partial_download};
 
 const CASE_INSENSITIVE_OS: bool = cfg!(any(target_os = "macos", windows));
 
@@ -138,6 +139,19 @@ impl NormalizedPath {
                 .zip(other.components.iter())
                 .all(|(left, right)| left == right)
     }
+
+    /// Relative components strictly beneath `ancestor` when `self` is a strict descendant of
+    /// `ancestor`. Ancestor or equal paths return `None` (so missing-root creation along a
+    /// configured dot-prefixed path such as `~/.cache/models` is never filtered out).
+    fn relative_components_under(&self, ancestor: &Self) -> Option<&[String]> {
+        if self.components.len() > ancestor.components.len()
+            && self.components[..ancestor.components.len()] == ancestor.components[..]
+        {
+            Some(&self.components[ancestor.components.len()..])
+        } else {
+            None
+        }
+    }
 }
 
 fn normalize_prefix(prefix: std::path::PrefixComponent<'_>) -> String {
@@ -188,8 +202,38 @@ impl WatchScope {
     }
 }
 
-/// The configured paths a change concerns: the locations it happened in, or a missing location
-/// it may have created. Pure in-memory matching (no `canonicalize()` / filesystem syscalls).
+/// The configured paths a batch of changed filesystem paths concerns: the locations each path
+/// happened in, or a missing location it may have created. Ignores partial downloads and events
+/// inside hidden or OS volume/system directories beneath a watched scope. Pure in-memory matching
+/// (no `canonicalize()` / filesystem syscalls).
+fn affected_paths<'a>(
+    paths: impl IntoIterator<Item = &'a Path>,
+    scopes: &[WatchScope],
+    case_insensitive: bool,
+) -> BTreeSet<PathBuf> {
+    paths
+        .into_iter()
+        .filter(|path| !is_partial_download(path))
+        .flat_map(|path| {
+            let normalized = NormalizedPath::from_path(path, case_insensitive);
+            scopes
+                .iter()
+                .filter(move |scope| {
+                    normalized.overlaps(&scope.scope)
+                        && !normalized
+                            .relative_components_under(&scope.scope)
+                            .is_some_and(|relative| {
+                                relative
+                                    .iter()
+                                    .any(|part| is_ignored_dir_name_str(part, case_insensitive))
+                            })
+                })
+                .map(|scope| scope.interest.clone())
+        })
+        .collect()
+}
+
+#[cfg(not(windows))]
 fn affected(
     event: &notify::Event,
     scopes: &[WatchScope],
@@ -198,53 +242,23 @@ fn affected(
     if matches!(event.kind, EventKind::Access(_)) {
         return BTreeSet::new();
     }
-    event
-        .paths
-        .iter()
-        .filter(|path| !is_partial_download(path))
-        .flat_map(|path| {
-            let normalized = NormalizedPath::from_path(path, case_insensitive);
-            scopes
-                .iter()
-                .filter(move |scope| normalized.overlaps(&scope.scope))
-                .map(|scope| scope.interest.clone())
-        })
-        .collect()
+    affected_paths(
+        event.paths.iter().map(PathBuf::as_path),
+        scopes,
+        case_insensitive,
+    )
 }
 
 /// Platform watcher backend.
 ///
-/// On Windows, `notify 8.2`'s `ReadDirectoryChangesW` backend passes a stack
-/// temporary as `lpBytesReturned` for async calls and closes directory handles
-/// before draining pending APCs during teardown (`rewatch()`), which can cause
-/// stack corruption / access violations under concurrent startup activity.
-/// Model directories hold a small set of weight files and already debounce at
-/// `WATCH_DEBOUNCE` (1.5 s), so a safe pure-Rust `PollWatcher` on Windows
-/// eliminates the entire class of Win32 APC/handle-recycling hazards.
+/// On Windows, uses our native IOCP `ReadDirectoryChangesW` implementation (`windows_watch`),
+/// which watches any directory or drive root in O(1) without directory traversal, never touches
+/// restricted system-directory ACLs, and drains all pending overlapped I/O before teardown.
+/// On Unix, uses `notify::RecommendedWatcher` (`FSEvents` on macOS, `inotify` on Linux).
 #[cfg(windows)]
-type PlatformWatcher = notify::PollWatcher;
+type PlatformWatcher = crate::windows_watch::WindowsWatcher;
 #[cfg(not(windows))]
 type PlatformWatcher = notify::RecommendedWatcher;
-
-#[cfg(any(windows, test))]
-const WINDOWS_POLL_INTERVAL: Duration = Duration::from_secs(2);
-
-/// `PollWatcher` configuration for Windows.
-///
-/// Disables symlink/junction traversal (`follow_symlinks(false)`): missing roots watch their
-/// nearest existing ancestor non-recursively (e.g. `%LOCALAPPDATA%` when `%LOCALAPPDATA%\llama.cpp`
-/// does not exist yet), and `notify::Config::default()` sets `follow_symlinks: true`, causing
-/// `walkdir` to follow Windows' built-in self-referential junctions (such as
-/// `AppData\Local\Application Data -> AppData\Local`) and log a `Loop` warning on every poll.
-/// Configured root paths are already canonicalized by `WatchScope::from_target`, and symlink
-/// entries inside watched directories (such as Hugging Face cache snapshots) are still observed
-/// via their own link metadata without following directory cycles.
-#[cfg(any(windows, test))]
-fn windows_poll_config() -> notify::Config {
-    notify::Config::default()
-        .with_poll_interval(WINDOWS_POLL_INTERVAL)
-        .with_follow_symlinks(false)
-}
 
 /// A set of watches that calls `on_change` with the configured paths a burst of events concerned,
 /// once the burst has settled. Dropping it stops watching and reports a burst still settling.
@@ -266,6 +280,26 @@ fn should_warn_watch_error(
     prior_errors.get(path).map(String::as_str) != Some(error)
 }
 
+fn record_watch_error(
+    prior_errors: &BTreeMap<PathBuf, String>,
+    watch_path: &Path,
+    interest: &Path,
+    error: &dyn std::fmt::Display,
+    watch_errors: &mut BTreeMap<PathBuf, String>,
+    unwatched: &mut BTreeSet<PathBuf>,
+) {
+    let message = error.to_string();
+    if should_warn_watch_error(prior_errors, watch_path, &message) {
+        tracing::warn!(
+            path = %watch_path.display(),
+            %error,
+            "model location is not watched; it is rescanned periodically instead"
+        );
+    }
+    watch_errors.insert(watch_path.to_path_buf(), message);
+    unwatched.insert(interest.to_path_buf());
+}
+
 impl RootWatcher {
     pub(crate) fn start(
         targets: Vec<WatchTarget>,
@@ -282,48 +316,86 @@ impl RootWatcher {
             .iter()
             .map(|scope| scope.watch_path.clone())
             .collect::<Vec<_>>();
-        let event_handler = move |event: notify::Result<notify::Event>| {
-            if let Ok(event) = event {
-                let affected = affected(&event, &scopes, CASE_INSENSITIVE_OS);
-                if !affected.is_empty() {
-                    let _ = events.send(affected);
-                }
-            }
-        };
-        #[cfg(windows)]
-        let watcher_result = notify::PollWatcher::new(event_handler, windows_poll_config());
-        #[cfg(not(windows))]
-        let watcher_result = notify::recommended_watcher(event_handler);
-        let mut watcher = watcher_result
-            .inspect_err(|error| tracing::warn!(%error, "model location watcher could not start"))
-            .ok()?;
         let mut unwatched = BTreeSet::new();
         let mut watch_errors = BTreeMap::new();
-        for (target, watch_path) in targets.iter().zip(&watch_paths) {
-            let mode = if target.recursive {
-                RecursiveMode::Recursive
-            } else {
-                RecursiveMode::NonRecursive
-            };
-            #[cfg(windows)]
-            let watch_result = std::fs::metadata(watch_path)
-                .map_err(|error| notify::Error::io(error).add_path(watch_path.clone()))
-                .and_then(|_| watcher.watch(watch_path, mode));
-            #[cfg(not(windows))]
-            let watch_result = watcher.watch(watch_path, mode);
-            if let Err(error) = watch_result {
-                let message = error.to_string();
-                if should_warn_watch_error(prior_errors, watch_path, &message) {
-                    tracing::warn!(
-                        path = %watch_path.display(),
-                        %error,
-                        "model location is not watched; it is rescanned periodically instead"
+
+        #[cfg(windows)]
+        let watcher = {
+            let requests = targets
+                .iter()
+                .zip(&watch_paths)
+                .map(|(target, watch_path)| crate::windows_watch::WatchRequest {
+                    path: watch_path.clone(),
+                    recursive: target.recursive,
+                })
+                .collect::<Vec<_>>();
+            let (watcher, results) =
+                crate::windows_watch::WindowsWatcher::start(requests, move |paths| {
+                    let affected = affected_paths(
+                        paths.iter().map(PathBuf::as_path),
+                        &scopes,
+                        CASE_INSENSITIVE_OS,
+                    );
+                    if !affected.is_empty() {
+                        let _ = events.send(affected);
+                    }
+                })
+                .inspect_err(|error| {
+                    tracing::warn!(%error, "model location watcher could not start");
+                })
+                .ok()?;
+            for ((target, watch_path), result) in
+                targets.iter().zip(&watch_paths).zip(results)
+            {
+                if let Err(error) = result {
+                    record_watch_error(
+                        prior_errors,
+                        watch_path,
+                        &target.interest,
+                        &error,
+                        &mut watch_errors,
+                        &mut unwatched,
                     );
                 }
-                watch_errors.insert(watch_path.clone(), message);
-                unwatched.insert(target.interest.clone());
             }
-        }
+            watcher
+        };
+
+        #[cfg(not(windows))]
+        let watcher = {
+            let event_handler = move |event: notify::Result<notify::Event>| {
+                if let Ok(event) = event {
+                    let affected = affected(&event, &scopes, CASE_INSENSITIVE_OS);
+                    if !affected.is_empty() {
+                        let _ = events.send(affected);
+                    }
+                }
+            };
+            let mut watcher = notify::recommended_watcher(event_handler)
+                .inspect_err(|error| {
+                    tracing::warn!(%error, "model location watcher could not start");
+                })
+                .ok()?;
+            for (target, watch_path) in targets.iter().zip(&watch_paths) {
+                let mode = if target.recursive {
+                    RecursiveMode::Recursive
+                } else {
+                    RecursiveMode::NonRecursive
+                };
+                if let Err(error) = watcher.watch(watch_path, mode) {
+                    record_watch_error(
+                        prior_errors,
+                        watch_path,
+                        &target.interest,
+                        &error,
+                        &mut watch_errors,
+                        &mut unwatched,
+                    );
+                }
+            }
+            watcher
+        };
+
         runtime.spawn(debounced(received, on_change));
         Some(Self {
             targets,
@@ -374,14 +446,9 @@ pub(crate) async fn debounced(
 mod tests {
     use super::*;
     use magnitude_service_contracts::models::{ModelRoot, ModelRootKind};
-    use notify::event::{CreateKind, ModifyKind};
 
-    fn create_event(path: PathBuf) -> notify::Event {
-        notify::Event {
-            kind: EventKind::Create(CreateKind::File),
-            paths: vec![path],
-            attrs: Default::default(),
-        }
+    fn affected_one(path: &Path, scopes: &[WatchScope], case_insensitive: bool) -> BTreeSet<PathBuf> {
+        affected_paths([path], scopes, case_insensitive)
     }
 
     #[test]
@@ -409,23 +476,38 @@ mod tests {
         let expected_interest = stable_path(&shard1);
         let canonical_dir = stable_path(&dir);
 
-        let shard2_event = create_event(canonical_dir.join("model-00002-of-00002.gguf"));
         assert_eq!(
-            affected(&shard2_event, &scopes, CASE_INSENSITIVE_OS),
+            affected_one(
+                &canonical_dir.join("model-00002-of-00002.gguf"),
+                &scopes,
+                CASE_INSENSITIVE_OS,
+            ),
             BTreeSet::from([expected_interest.clone()])
         );
-
-        let drafter_event = create_event(canonical_dir.join("drafter.gguf"));
         assert_eq!(
-            affected(&drafter_event, &scopes, CASE_INSENSITIVE_OS),
+            affected_one(
+                &canonical_dir.join("drafter.gguf"),
+                &scopes,
+                CASE_INSENSITIVE_OS,
+            ),
             BTreeSet::from([expected_interest.clone()])
         );
-
-        let unrelated_event = create_event(stable_path(temporary.path()).join("other.gguf"));
-        assert!(affected(&unrelated_event, &scopes, CASE_INSENSITIVE_OS).is_empty());
-
-        let partial_event = create_event(canonical_dir.join("model-00002-of-00002.gguf.part"));
-        assert!(affected(&partial_event, &scopes, CASE_INSENSITIVE_OS).is_empty());
+        assert!(
+            affected_one(
+                &stable_path(temporary.path()).join("other.gguf"),
+                &scopes,
+                CASE_INSENSITIVE_OS,
+            )
+            .is_empty()
+        );
+        assert!(
+            affected_one(
+                &canonical_dir.join("model-00002-of-00002.gguf.part"),
+                &scopes,
+                CASE_INSENSITIVE_OS,
+            )
+            .is_empty()
+        );
     }
 
     #[test]
@@ -449,24 +531,103 @@ mod tests {
             .iter()
             .map(|target| WatchScope::from_target(target, true))
             .collect::<Vec<_>>();
-        let created_different_case = notify::Event {
-            kind: EventKind::Modify(ModifyKind::Name(notify::event::RenameMode::Any)),
-            paths: vec![canonical_base.join("missingdir")],
-            attrs: Default::default(),
-        };
+        let created_different_case = canonical_base.join("missingdir");
         assert_eq!(
-            affected(&created_different_case, &insensitive_scopes, true),
+            affected_one(&created_different_case, &insensitive_scopes, true),
             BTreeSet::from([expected_interest.clone()])
         );
 
-        let unrelated_sibling = create_event(canonical_base.join("unrelated"));
-        assert!(affected(&unrelated_sibling, &insensitive_scopes, true).is_empty());
+        let unrelated_sibling = canonical_base.join("unrelated");
+        assert!(affected_one(&unrelated_sibling, &insensitive_scopes, true).is_empty());
 
         let sensitive_scopes = targets
             .iter()
             .map(|target| WatchScope::from_target(target, false))
             .collect::<Vec<_>>();
-        assert!(affected(&created_different_case, &sensitive_scopes, false).is_empty());
+        assert!(affected_one(&created_different_case, &sensitive_scopes, false).is_empty());
+    }
+
+    #[test]
+    fn ignores_system_and_hidden_dirs_beneath_scope_while_preserving_dot_prefixed_roots() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root_dir = temporary.path().join("drive_root");
+        let dot_root = temporary.path().join(".lmstudio").join("models");
+        let missing_dot_root = temporary.path().join(".cache").join("models");
+        std::fs::create_dir_all(&root_dir).unwrap();
+        std::fs::create_dir_all(&dot_root).unwrap();
+
+        let configuration = LocalModelsConfiguration {
+            roots: vec![
+                ModelRoot {
+                    kind: ModelRootKind::Folder,
+                    path: root_dir.clone(),
+                    enabled: true,
+                },
+                ModelRoot {
+                    kind: ModelRootKind::Folder,
+                    path: dot_root.clone(),
+                    enabled: true,
+                },
+                ModelRoot {
+                    kind: ModelRootKind::Folder,
+                    path: missing_dot_root.clone(),
+                    enabled: true,
+                },
+            ],
+            ..LocalModelsConfiguration::default()
+        };
+        let targets = watch_targets(&configuration);
+        let scopes = targets
+            .iter()
+            .map(|target| WatchScope::from_target(target, true))
+            .collect::<Vec<_>>();
+        let canonical_root = stable_path(&root_dir);
+        let canonical_dot_root = stable_path(&dot_root);
+        let canonical_missing_dot_root = stable_path(&missing_dot_root);
+        let canonical_tmp = stable_path(temporary.path());
+
+        // OS volume/system directories and dot-directories beneath the watched root are ignored.
+        for ignored in [
+            canonical_root.join("$RECYCLE.BIN").join("S-1-5-18").join("tmp"),
+            canonical_root.join("$recycle.bin").join("item.gguf"),
+            canonical_root.join("System Volume Information").join("tracking.log"),
+            canonical_root.join("system volume information").join("IndexerVolumeGuid"),
+            canonical_root.join("$WinREAgent").join("scratch"),
+            canonical_root.join("Config.Msi").join("a.rbf"),
+            canonical_root.join("Recovery").join("WindowsRE"),
+            canonical_root.join("lost+found").join("12345"),
+            canonical_root.join(".Spotlight-V100").join("Store-V2"),
+            canonical_root.join(".Trashes").join("501").join("old.gguf"),
+            canonical_root.join("models").join(".git").join("index"),
+        ] {
+            assert!(
+                affected_one(&ignored, &scopes, true).is_empty(),
+                "expected ignored path to be filtered: {}",
+                ignored.display()
+            );
+        }
+
+        // Normal model changes beneath the watched root AND root-level overflow signals pass.
+        assert_eq!(
+            affected_one(&canonical_root.join("models").join("qwen.gguf"), &scopes, true),
+            BTreeSet::from([canonical_root.clone()])
+        );
+        assert_eq!(
+            affected_one(&canonical_root, &scopes, true),
+            BTreeSet::from([canonical_root.clone()])
+        );
+
+        // Changes inside a root whose OWN path contains a dot-directory still pass.
+        assert_eq!(
+            affected_one(&canonical_dot_root.join("org").join("model.gguf"), &scopes, true),
+            BTreeSet::from([canonical_dot_root.clone()])
+        );
+
+        // Creating an ancestor dot-directory on the way to a missing configured root still passes.
+        assert_eq!(
+            affected_one(&canonical_tmp.join(".cache"), &scopes, true),
+            BTreeSet::from([canonical_missing_dot_root])
+        );
     }
 
     #[test]
@@ -482,66 +643,167 @@ mod tests {
         assert!(should_warn_watch_error(&empty, &path, denied));
     }
 
+    #[cfg(windows)]
     #[test]
-    fn windows_poll_config_disables_symlink_following_to_avoid_junction_loops() {
-        let config = windows_poll_config();
-        assert_eq!(config.poll_interval(), Some(WINDOWS_POLL_INTERVAL));
-        assert!(!config.follow_symlinks());
+    fn windows_iocp_watcher_live_events_filtering_missing_ancestor_and_stress_teardown() {
+        use std::sync::mpsc;
+        use std::time::Instant;
 
-        #[cfg(unix)]
-        {
-            let temporary = tempfile::tempdir().unwrap();
-            let ancestor = temporary.path().join("Local");
-            std::fs::create_dir_all(&ancestor).unwrap();
-            // Mirror Windows' built-in `AppData\Local\Application Data -> AppData\Local` junction.
-            std::os::unix::fs::symlink(&ancestor, ancestor.join("Application Data")).unwrap();
+        let temporary = tempfile::tempdir().unwrap();
+        let watched = stable_path(temporary.path());
+        let nested = watched.join("models").join("nested");
+        let recycle = watched.join("$RECYCLE.BIN").join("S-1-5-18");
+        let hidden = watched.join(".hidden");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::create_dir_all(&recycle).unwrap();
+        std::fs::create_dir_all(&hidden).unwrap();
 
-            for mode in [RecursiveMode::NonRecursive, RecursiveMode::Recursive] {
-                let (sender, receiver) = std::sync::mpsc::channel();
-                let mut watcher = notify::PollWatcher::new(
-                    move |event| {
-                        let _ = sender.send(event);
-                    },
-                    config.with_manual_polling(),
-                )
-                .unwrap();
-                watcher.watch(&ancestor, mode).unwrap();
-                watcher.poll().unwrap();
+        let missing_ancestor_base = watched.join("missing_parent");
+        std::fs::create_dir_all(&missing_ancestor_base).unwrap();
+        let missing_root = missing_ancestor_base.join("future_models");
 
-                let marker = ancestor.join(format!("llama.cpp-{mode:?}"));
-                std::fs::create_dir(&marker).unwrap();
-                watcher.poll().unwrap();
+        let targets = [
+            WatchTarget {
+                path: watched.clone(),
+                recursive: true,
+                interest: watched.clone(),
+            },
+            WatchTarget {
+                path: missing_ancestor_base.clone(),
+                recursive: false,
+                interest: missing_root.clone(),
+            },
+        ];
+        let scopes = targets
+            .iter()
+            .map(|target| WatchScope::from_target(target, CASE_INSENSITIVE_OS))
+            .collect::<Vec<_>>();
+        let requests = targets
+            .iter()
+            .zip(&scopes)
+            .map(|(target, scope)| crate::windows_watch::WatchRequest {
+                path: scope.watch_path.clone(),
+                recursive: target.recursive,
+            })
+            .collect::<Vec<_>>();
 
-                let deadline = std::time::Instant::now() + Duration::from_secs(5);
-                let mut observed_marker = false;
-                while let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) {
-                    match receiver.recv_timeout(remaining) {
-                        Ok(Ok(event)) => {
-                            if event.paths.iter().any(|path| path == &marker) {
-                                observed_marker = true;
-                                break;
-                            }
-                        }
-                        Ok(Err(error)) => {
-                            panic!(
-                                "poll watcher must not emit symlink loop errors in {mode:?} mode: {error:?}"
-                            );
-                        }
-                        Err(_) => break,
-                    }
+        let (tx, rx) = mpsc::channel::<BTreeSet<PathBuf>>();
+        let start = Instant::now();
+        let (watcher, results) = crate::windows_watch::WindowsWatcher::start(requests, move |paths| {
+            let affected = affected_paths(
+                paths.iter().map(PathBuf::as_path),
+                &scopes,
+                CASE_INSENSITIVE_OS,
+            );
+            if !affected.is_empty() {
+                let _ = tx.send(affected);
+            }
+        })
+        .expect("Windows IOCP watcher starts");
+        let start_elapsed = start.elapsed();
+        assert!(
+            results.iter().all(Result::is_ok),
+            "every watch request must succeed: {results:?}"
+        );
+        assert!(
+            start_elapsed < Duration::from_secs(1),
+            "IOCP watcher start should be O(1), took {start_elapsed:?}"
+        );
+
+        // Writes inside `$RECYCLE.BIN` and `.hidden` must NOT produce affected callbacks.
+        std::fs::write(recycle.join("deleted.gguf"), b"ignored").unwrap();
+        std::fs::write(hidden.join("secret.gguf"), b"ignored").unwrap();
+        assert!(
+            rx.recv_timeout(Duration::from_millis(300)).is_err(),
+            "events inside $RECYCLE.BIN or .hidden must be ignored"
+        );
+
+        // Live create, modify, rename, delete in nested directory must fire promptly.
+        let model = nested.join("live.gguf");
+        let renamed = nested.join("live-renamed.gguf");
+        let t0 = Instant::now();
+        std::fs::write(&model, b"v1").unwrap();
+        let got = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("create event received");
+        assert!(got.contains(&watched));
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "create event latency should be prompt"
+        );
+        while rx.try_recv().is_ok() {}
+
+        std::fs::write(&model, b"v2-updated").unwrap();
+        assert!(
+            rx.recv_timeout(Duration::from_secs(2))
+                .expect("modify event received")
+                .contains(&watched)
+        );
+        while rx.try_recv().is_ok() {}
+
+        std::fs::rename(&model, &renamed).unwrap();
+        assert!(
+            rx.recv_timeout(Duration::from_secs(2))
+                .expect("rename event received")
+                .contains(&watched)
+        );
+        while rx.try_recv().is_ok() {}
+
+        std::fs::remove_file(&renamed).unwrap();
+        assert!(
+            rx.recv_timeout(Duration::from_secs(2))
+                .expect("delete event received")
+                .contains(&watched)
+        );
+        while rx.try_recv().is_ok() {}
+
+        // Non-recursive missing-root ancestor watch notices creating `future_models`.
+        std::fs::create_dir(&missing_root).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut saw_missing_root = false;
+        while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+            match rx.recv_timeout(remaining) {
+                Ok(set) if set.contains(&missing_root) => {
+                    saw_missing_root = true;
+                    break;
                 }
-                drop(watcher);
-                for event in receiver.try_iter() {
-                    assert!(
-                        event.is_ok(),
-                        "poll watcher must not emit symlink loop errors in {mode:?} mode: {event:?}"
-                    );
-                }
-                assert!(
-                    observed_marker,
-                    "poll watcher must still observe new child entries in {mode:?} mode"
-                );
+                Ok(_) => continue,
+                Err(_) => break,
             }
         }
+        assert!(
+            saw_missing_root,
+            "non-recursive ancestor watch must detect missing root creation"
+        );
+
+        drop(watcher);
+
+        // Stress test: 100 rapid start + concurrent file mutations + drop cycles with zero hangs
+        // or crashes (exercises CancelIoEx + IOCP drain under live concurrent NTFS activity).
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_mutator = std::sync::Arc::clone(&stop);
+        let mutate_dir = nested.clone();
+        let mutator = std::thread::spawn(move || {
+            let mut n = 0_u64;
+            while !stop_mutator.load(std::sync::atomic::Ordering::Relaxed) {
+                let p = mutate_dir.join(format!("churn-{}.tmp", n % 8));
+                let _ = std::fs::write(&p, n.to_le_bytes());
+                n = n.wrapping_add(1);
+            }
+        });
+        for _ in 0..100 {
+            let (w, res) = crate::windows_watch::WindowsWatcher::start(
+                vec![crate::windows_watch::WatchRequest {
+                    path: watched.clone(),
+                    recursive: true,
+                }],
+                |_| {},
+            )
+            .expect("stress start");
+            assert!(res[0].is_ok());
+            drop(w);
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        mutator.join().unwrap();
     }
 }

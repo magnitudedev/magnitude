@@ -1630,6 +1630,18 @@ impl Formation<'_> {
     /// for each call: they are one kind of work. The one price of
     /// challenger formation, wherever it is quoted.
     fn quote(&self, formables: &[Formable]) -> Quote {
+        self.quote_with(formables, true)
+    }
+
+    /// The compile portion of forming `formables` (`Work::forming`): omits
+    /// unpriced `FormationClass::Kept` lookups (live-on-device or artifact
+    /// cache hits that invoke no compiler) from `forming.unpriced` so the
+    /// allocator bounds them by non-compile `longest`, never by `compiled`.
+    fn compile_quote(&self, formables: &[Formable]) -> Quote {
+        self.quote_with(formables, false)
+    }
+
+    fn quote_with(&self, formables: &[Formable], include_unpriced_kept: bool) -> Quote {
         let mut quote = Quote::default();
         let threads = formation_threads(formables.len());
         let toolchain = self.charges.device().programs.compiled();
@@ -1651,7 +1663,9 @@ impl Formation<'_> {
                 .iter()
                 .map(|formative| price.of(**formative, &toolchain))
                 .sum::<Option<f64>>();
-            quote.add(seconds.map(|seconds| seconds * in_turn), 1);
+            if seconds.is_some() || include_unpriced_kept || class == FormationClass::Compiled {
+                quote.add(seconds.map(|seconds| seconds * in_turn), 1);
+            }
         }
         quote
     }
@@ -1737,17 +1751,23 @@ fn launch_key(
 ) -> LaunchKey {
     let mut values = BTreeMap::new();
     for parameter in &implementation.params {
-        let owners = implementation
-            .launches
-            .iter()
-            .enumerate()
-            .filter_map(|(ordinal, launch)| {
-                launch
-                    .parameters()
-                    .contains(&parameter.name)
-                    .then_some(ordinal)
-            })
-            .collect::<Vec<_>>();
+        let owners = match parameter.role {
+            seismic_lang::checked::NativeParameterRole::Workers { launch } => {
+                vec![launch as usize]
+            }
+            seismic_lang::checked::NativeParameterRole::Declared
+            | seismic_lang::checked::NativeParameterRole::Tier => implementation
+                .launches
+                .iter()
+                .enumerate()
+                .filter_map(|(ordinal, launch)| {
+                    launch
+                        .parameters()
+                        .contains(&parameter.name)
+                        .then_some(ordinal)
+                })
+                .collect::<Vec<_>>(),
+        };
         // Only condition-only boundaries are represented fully by the active
         // launch set. Other ownerless entry parameters conservatively affect
         // every launch because a source may read them.
@@ -3499,7 +3519,7 @@ pub fn tune(request: TuneRequest<'_, '_>) -> Result<TuningResult, TuneError> {
         }
     }
     let _staffed = device.programs.workers().is_none().then(|| {
-        device.staff(Some(Arc::new(Workers::of_the_host())));
+        device.staff(Some(device.formation_workers()));
         Staffed(device)
     });
     let request = UnitRequest {
@@ -3916,13 +3936,14 @@ impl<'a> UnitSearch<'a> {
         let device = charges.device();
         let backend = super::backend_name(&device.kind);
         let entry_name = super::entry_name(&module, entry);
-        let implementation = super::offered(device, &module, entry, &bindings)
-            .ok_or_else(|| {
-                TuneError::Declaration(format!(
-                    "`{entry_name}` has no native implementation for `{}`",
-                    backend.as_str()
-                ))
-            })?
+        let offered = super::offered_cached(device, &module, entry, &bindings).ok_or_else(|| {
+            TuneError::Declaration(format!(
+                "`{entry_name}` has no native implementation for `{}`",
+                backend.as_str()
+            ))
+        })?;
+        let implementation = (*offered)
+            .clone()
             .with_defaults_at(&statics)
             .map_err(|error| TuneError::Declaration(error.to_string()))?
             .adjusted(|implementation| {
@@ -3930,10 +3951,10 @@ impl<'a> UnitSearch<'a> {
                 widen(implementation, domains)
             })?;
         // Every configuration formed is this one entry at these bindings.
-        let logical = Arc::new(
-            module
-                .entry(entry, &bindings)
-                .map_err(|error| TuneError::Declaration(error.to_string()))?,
+        let logical = Arc::clone(
+            &super::cached_logical_entry(device, &module, entry, &bindings)
+                .map_err(|error| TuneError::Declaration(error.to_string()))?
+                .logical,
         );
         let mutable = mutable_parameters(&logical);
         let implementation_identity =
@@ -4611,7 +4632,7 @@ impl<'a> UnitSearch<'a> {
                             Stage::Measure
                         },
                         quote: self.measurement_quote(searching, piece).and(rebuilding),
-                        forming: self.formation().quote(&self.compiled_ahead(piece)),
+                        forming: self.formation().compile_quote(&self.compiled_ahead(piece)),
                         // Remaining measured cost, an opportunity ceiling rather
                         // than a prediction of the next configuration's gain.
                         opportunity: incumbent.cost.total(),
@@ -8135,16 +8156,35 @@ pub fn implementation_digest(
     cpu: Option<&'static CpuNativeKernels>,
 ) -> Result<String, TuneError> {
     let backend = super::backend_name(&device.kind);
+    let cache_key = super::ImplementationDigestKey {
+        stable: super::entry_info(module, entry).stable,
+        bindings: bindings.clone(),
+        statics: statics.clone(),
+        asset: super::NativeAssetKey::of(module, entry, backend),
+        cpu_digest: if backend == BackendName::Cpu {
+            cpu.map(|kernels| kernels.digest)
+        } else {
+            None
+        },
+    };
+    if let Some(cached) = device
+        .implementation_digests
+        .lock()
+        .expect("implementation-digest cache lock is never poisoned")
+        .get(&cache_key)
+    {
+        return Ok(cached.clone());
+    }
     let entry_name = super::entry_name(module, entry);
     // The declaration at the bindings as the device offers its defaults: a
     // stored result is qualified against them.
-    let implementation = super::offered(device, module, entry, bindings).ok_or_else(|| {
+    let implementation = super::offered_cached(device, module, entry, bindings).ok_or_else(|| {
         TuneError::Declaration(format!(
             "`{entry_name}` has no native implementation for `{}`",
             backend.as_str()
         ))
     })?;
-    let implementation = &implementation;
+    let implementation = implementation.as_ref();
     let default = implementation
         .default_specialization(statics)
         .map_err(|error| TuneError::Declaration(error.to_string()))?;
@@ -8171,8 +8211,7 @@ pub fn implementation_digest(
         }
     };
     if let Some(dialect) = dialect {
-        let logical = module
-            .entry(entry, bindings)
+        let cached = super::cached_logical_entry(device, module, entry, bindings)
             .map_err(|error| TuneError::Declaration(error.to_string()))?;
         let asset = module.native_asset(entry, backend).ok_or_else(|| {
             TuneError::Declaration(format!(
@@ -8180,11 +8219,24 @@ pub fn implementation_digest(
             ))
         })?;
         digest.update(
-            super::abi::render_source(dialect, &logical, bindings, implementation, &default, asset)
-                .as_bytes(),
+            super::abi::render_source(
+                dialect,
+                &cached.logical,
+                bindings,
+                implementation,
+                &default,
+                asset,
+            )
+            .as_bytes(),
         );
     }
-    Ok(crate::telemetry::hex(&digest.finalize()))
+    let hex = crate::telemetry::hex(&digest.finalize());
+    device
+        .implementation_digests
+        .lock()
+        .expect("implementation-digest cache lock is never poisoned")
+        .insert(cache_key, hex.clone());
+    Ok(hex)
 }
 
 /// Digest of an entry's kernel on `backend` without an opened device: what a
@@ -11388,6 +11440,53 @@ mod tests {
         assert_ne!(
             launch_key(implementation, &[], vec![1], &default),
             launch_key(implementation, &[], vec![1], &split)
+        );
+    }
+
+    #[test]
+    fn launch_keys_ignore_cpu_workers_of_inactive_launches() {
+        use seismic_lang::checked::NativeParameter;
+        let text = r#"fn scale[N, RHT](x: &tensor[N] f32, rht: &host tensor[0, RHT] i32) -> tensor[N] f32:
+    return to_owned(x)
+
+native scale for cpu from "scale.rs":
+    static (RHT)
+    launch form:
+        threadgroups (1, 1, 1)
+        threads_per_threadgroup (1, 1, 1)
+    launch rht when RHT != 0:
+        threadgroups (1, 1, 1)
+        threads_per_threadgroup (1, 1, 1)
+    launch rows:
+        threadgroups (N, 1, 1)
+        threads_per_threadgroup (1, 1, 1)
+"#;
+        let module = check_source(SourceSet::new(vec![SourceFile {
+            path: "scale.seismic".into(),
+            text: text.into(),
+        }]))
+        .unwrap();
+        let mut implementation = module
+            .native_implementation(module.entry_named("scale").unwrap(), BackendName::Cpu)
+            .unwrap()
+            .clone();
+        implementation
+            .params
+            .extend(NativeParameter::cpu_parameters(implementation.launches.len(), 8, &[]));
+        let default = implementation
+            .default_specialization_without_device(
+                &NativeSpecialization::new().with_static("RHT", 0),
+            )
+            .unwrap()
+            .unwrap();
+        let dead_workers_moved = default.clone().with_param("cpu.workers.1", 4);
+        assert_eq!(
+            launch_key(&implementation, &[], vec![0, 2], &default),
+            launch_key(&implementation, &[], vec![0, 2], &dead_workers_moved)
+        );
+        assert_ne!(
+            launch_key(&implementation, &[], vec![0, 1, 2], &default),
+            launch_key(&implementation, &[], vec![0, 1, 2], &dead_workers_moved)
         );
     }
 

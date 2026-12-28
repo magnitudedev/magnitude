@@ -4,6 +4,7 @@
 // and the decay inputs are their own operands, and each key column of a value
 // head has its own decay factor, so a tape row records W per value head.
 #define RECURRENT_DECAYS RECURRENT_W
+#define RECURRENT_STATIC_DECAYS SEISMIC_STATIC_W
 #define RECURRENT_GATE_FIRST 0u
 #include "recurrent.glsl"
 

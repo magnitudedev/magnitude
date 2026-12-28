@@ -10,6 +10,7 @@
 // G / SLICES heads, each held by every subgroup of its workgroup.
 #define ATTENTION_HEAD_GROUP (uint(SEISMIC_DIM_G) / uint(SEISMIC_TUNE_SLICES))
 #define ATTENTION_HEADS ATTENTION_HEAD_GROUP
+#define ATTENTION_STATIC_HEADS (SEISMIC_STATIC_G / SEISMIC_TUNE_SLICES)
 #endif
 #define ATTENTION_I uint(SEISMIC_DIM_I)
 #define ATTENTION_U uint(SEISMIC_DIM_U)
@@ -31,6 +32,7 @@
 #define ATTENTION_SINKS (SEISMIC_DIM_SK != 0)
 #define ATTENTION_SINK_BUFFER SEISMIC_PTR(SEISMIC_BUFFER_SINKS)
 #define PREFILL_ROWS uint(SEISMIC_TUNE_ROWS)
+#define PREFILL_STATIC_ROWS SEISMIC_TUNE_ROWS
 // The WorkList selection (B > 0) and the list launch's scratch.
 #define PREFILL_SELECTED (SEISMIC_DIM_B != 0)
 #define PREFILL_SELECTION_WORDS uint(SEISMIC_DIM_B)
@@ -94,7 +96,7 @@ uint prefill_vector_parts() {
 // Workgroup (kv head * SLICES + slice, partition, row).
 void attention_prefill_vector() {
     const uint slices = uint(SEISMIC_TUNE_SLICES);
-    vector_partial(prefill_history(), gl_WorkGroupID.x / slices, gl_WorkGroupID.x % slices, gl_WorkGroupID.y,
+    VECTOR_PARTIAL_INLINE(prefill_history(), gl_WorkGroupID.x / slices, gl_WorkGroupID.x % slices, gl_WorkGroupID.y,
         gl_WorkGroupID.z, 0u, SEISMIC_TUNE_SPAN, prefill_vector_parts());
 }
 
@@ -103,24 +105,24 @@ void attention_prefill_vector() {
 // and the output gate.
 void attention_prefill_gate() {
     const uvec2 place = attention_merge_place();
-    attention_decode_gate(ATTENTION_QUERY_BUFFER, ATTENTION_GATE_BUFFER, SEISMIC_PTR(SEISMIC_BUFFER_VISIBLE),
+    ATTENTION_DECODE_GATE_INLINE(ATTENTION_QUERY_BUFFER, ATTENTION_GATE_BUFFER, SEISMIC_PTR(SEISMIC_BUFFER_VISIBLE),
         SEISMIC_PTR(SEISMIC_BUFFER_FRESH), SEISMIC_RESULT_0_OUT,
         SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PARTIALS), SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_STATISTICS), SEISMIC_DIM_R,
         0u, place.x, gl_WorkGroupID.y, place.y, SEISMIC_TUNE_SPAN, prefill_vector_parts());
 }
 #endif
 
-void attention_prefill_prepare() { prefill_prepare(prefill_history(), prefill_scratch_planes()); }
-void attention_prefill_attend() { prefill_attend(prefill_history(), prefill_scratch_planes()); }
+void attention_prefill_prepare() { PREFILL_PREPARE_INLINE(prefill_history(), prefill_scratch_planes()); }
+void attention_prefill_attend() { PREFILL_ATTEND_INLINE(prefill_history(), prefill_scratch_planes()); }
 void attention_prefill_advance() { prefill_advance(prefill_scratch_planes()); }
 void attention_prefill_picks() {
-    prefill_picks(prefill_scratch_planes(), prefill_picked_planes(), SEISMIC_PTR(SEISMIC_BUFFER_SELECTED_ROWS),
+    PREFILL_PICKS_INLINE(prefill_scratch_planes(), prefill_picked_planes(), SEISMIC_PTR(SEISMIC_BUFFER_SELECTED_ROWS),
         uint(SEISMIC_DIM_KS), SEISMIC_PTR(SEISMIC_BUFFER_SELECTED), uint64_t(SEISMIC_PARAM_SELECTED_SLAB_ROWS));
 }
-void attention_prefill_merge() { prefill_merge(prefill_scratch_planes(), prefill_picked_planes()); }
+void attention_prefill_merge() { PREFILL_MERGE_INLINE(prefill_scratch_planes(), prefill_picked_planes()); }
 void attention_prefill_rotate() {
     attention_rotate_output(SEISMIC_RESULT_0_OUT, SEISMIC_PTR(SEISMIC_BUFFER_COORDINATES),
         SEISMIC_PTR(SEISMIC_BUFFER_ROTARY_COMPONENTS), SEISMIC_PTR(SEISMIC_BUFFER_ROTARY_FREQUENCIES),
         ATTENTION_AMPLITUDE_BUFFER);
 }
-void attention_prefill_list() { prefill_list(); }
+void attention_prefill_list() { PREFILL_LIST_INLINE(); }

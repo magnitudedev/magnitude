@@ -2,6 +2,7 @@ import { FetchHttpClient, HttpClient, HttpClientRequest } from "@effect/platform
 import { Effect, Schema } from "effect"
 import type { KeyObject } from "node:crypto"
 import { admittedChannels, isValidVersion, releaseChannelOf } from "../client-update/release-channels"
+import { explainNetworkError } from "../network-error"
 import { githubArtifactUrl, isGithubReleaseAssetUrl } from "./github-artifact"
 import { verifyUpdateManifest, type PublishedUpdate } from "./manifest"
 import { ReleaseTarget, UpdateRelease, verifyUpdateRelease } from "./release"
@@ -83,11 +84,11 @@ export const fetchInstallationOffer = (options: {
   const http = (yield* HttpClient.HttpClient).pipe(HttpClient.withTracerDisabledWhen(() => true))
   const response = yield* http.execute(HttpClientRequest.get(url.href, {
     headers: { accept: "application/json", ...(options.userAgent ? { "user-agent": options.userAgent } : {}) },
-  })).pipe(Effect.mapError(() => new InstallationOfferFetchFailed({
+  })).pipe(Effect.mapError(error => new InstallationOfferFetchFailed({
     reason: "network",
-    message: options.selector._tag === "Version"
-      ? `Could not reach the release server to find Magnitude ${options.selector.version}.`
-      : "Could not reach the release server.",
+    message: `${options.selector._tag === "Version"
+      ? `Could not reach the release server to find Magnitude ${options.selector.version}`
+      : "Could not reach the release server"} ${explainNetworkError(error, origin.href)}`,
   })))
   if (response.status === 404 || response.status === 410) {
     return yield* new InstallationOfferFetchFailed({
@@ -150,7 +151,7 @@ export const fetchAvailableVersions = (options: {
   const http = (yield* HttpClient.HttpClient).pipe(HttpClient.withTracerDisabledWhen(() => true))
   const response = yield* http.execute(HttpClientRequest.get(url.href, {
     headers: { accept: "application/json", ...(options.userAgent ? { "user-agent": options.userAgent } : {}) },
-  })).pipe(Effect.mapError(() => new InstallationOfferFetchFailed({ reason: "network", message: "Could not load available versions." })))
+  })).pipe(Effect.mapError(error => new InstallationOfferFetchFailed({ reason: "network", message: `Could not load available versions ${explainNetworkError(error, origin.href)}` })))
   if (response.status !== 200) {
     return yield* new InstallationOfferFetchFailed({ reason: "response", message: "Could not load available versions." })
   }

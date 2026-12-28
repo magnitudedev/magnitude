@@ -10,7 +10,6 @@
     ".": "./src/index.ts",
     "./lifecycle": "./src/lifecycle/index.ts",
     "./hardware": "./src/hardware/index.ts",
-    "./provider": "./src/provider/index.ts",
     "./instances": "./src/instances/index.ts"
   },
   "scripts": {
@@ -19,7 +18,6 @@
   },
   "dependencies": {
     "@effect/platform": "^0.96.0",
-    "@magnitudedev/ai": "workspace:*",
     "@magnitudedev/icn-protocol": "workspace:*",
     "@magnitudedev/openapi-effect": "workspace:*",
     "@magnitudedev/release": "workspace:*",

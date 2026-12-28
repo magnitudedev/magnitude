@@ -439,6 +439,11 @@ impl Tensor {
         }
     }
 }
+impl From<super::Tensor> for Tensor {
+    fn from(value: super::Tensor) -> Self {
+        Self::new(value, false)
+    }
+}
 
 /// Scalars retain their declared storage bits at the dynamic boundary.
 #[derive(Clone, Debug)]

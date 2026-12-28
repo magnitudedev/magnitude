@@ -3,12 +3,12 @@ import type { LocalModelFitsAssessment } from "@magnitudedev/sdk"
 import type { ServingMemory } from "./hardware-memory"
 
 /**
- * A quant's weight bit width, read from its quant name: `UD-Q4_K_XL`, `IQ4_XS` and `MXFP4` are 4-bit, `Q8_0` is
- * 8-bit, `BF16` is 16-bit. None when the name doesn't state one.
+ * A quant's weight bit width, read from its quant name: `UD-Q4_K_XL`, `IQ4_XS`, `EQ4` and `MXFP4` are 4-bit,
+ * `Q8_0` is 8-bit, `BF16` is 16-bit. None when the name doesn't state one.
  */
 export const quantBitWidth = (name: string): Option.Option<number> => {
   const upper = name.toUpperCase()
-  const integer = upper.match(/(?:^|[^A-Z])(?:IQ|TQ|Q)(\d+)/)
+  const integer = upper.match(/(?:^|[^A-Z])(?:IQ|TQ|EQ|Q)(\d+)/)
   if (integer !== null) return Option.some(Number(integer[1]))
   const float = upper.match(/(?:^|[^A-Z])(?:MX|NV)?B?FP?(\d+)(?![\d.])/)
   return float === null ? Option.none() : Option.some(Number(float[1]))

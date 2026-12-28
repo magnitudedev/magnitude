@@ -10,6 +10,7 @@ export const number = (n: number) =>
   n.toLocaleString(undefined, { maximumFractionDigits: 1 })
 /** A count of tokens: "1 token", "20 tokens". */
 export const tokens = (n: number) => `${number(n)} ${n === 1 ? "token" : "tokens"}`
+export const contextLabel = (tokens: number) => tokens >= 1024 ? `${Math.round(tokens / 1024)}K` : `${tokens}`
 export const seconds = (ms: number) =>
   `${(ms / 1000).toFixed(ms < 1000 ? 2 : 1)}s`
 
@@ -36,10 +37,10 @@ export function ThinkingFor({ started }: { started: number }) {
   return <>{thinkingLabel(useNow() - started)}</>
 }
 
-/** When a message was sent, as people say it: "just now", "5m ago", "2hr ago", then its date and time once a day old. */
+/** When a message was sent, as people say it: "Just now", "5m ago", "2hr ago", then its date and time once a day old. */
 export const sentAt = (time: number, now: number) => {
   const minutes = Math.floor((now - time) / 60_000)
-  if (minutes < 1) return "just now"
+  if (minutes < 1) return "Just now"
   if (minutes < 60) return `${minutes}m ago`
   const hours = Math.floor(minutes / 60)
   if (hours < 24) return `${hours}hr ago`

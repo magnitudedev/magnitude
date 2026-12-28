@@ -119,7 +119,9 @@ void routed_stage_host() {
 
     if (gl_WorkGroupID.x == 0u) {
         const int mask_hits = seismic_shared_i32[STAGE_MASK_HITS_SLOT];
-        const bool publish_host = (seismic_shared_i32[STAGE_FLAGS_SLOT] != 0) || (stage_count > 0u);
+        const bool publish_host =
+            (seismic_shared_i32[STAGE_FLAGS_SLOT]
+             & (SEISMIC_CONST_READY_FLAG_FILE_PENDING | SEISMIC_CONST_READY_FLAG_CE_DMA)) != 0;
         for (uint c = tid; c < choices; c += gl_WorkGroupSize.x) {
             const uint64_t f_at = uint64_t(c / K) * SEISMIC_FRONT_SOURCES_STRIDE_1 + uint64_t(c % K) * SEISMIC_FRONT_SOURCES_STRIDE_2;
             const uint64_t b_at = uint64_t(c / K) * SEISMIC_BACK_SOURCES_STRIDE_1 + uint64_t(c % K) * SEISMIC_BACK_SOURCES_STRIDE_2;
@@ -163,6 +165,7 @@ void routed_stage_host() {
             streaming_store(STREAMING_AT(ready, seq_idx), int(uint(q & 0xFFFFFFFFul)));
             streaming_store(STREAMING_AT(ready, seq_idx + 1ul), int(uint(q >> 32ul)));
             streaming_store(STREAMING_AT(ready, SEISMIC_CONST_READY_RING_FLAGS * SEISMIC_READY_SLOT_STRIDE_0), seismic_shared_i32[STAGE_FLAGS_SLOT]);
+            streaming_store(STREAMING_AT(ready, SEISMIC_CONST_READY_RING_STAGE_COUNT * SEISMIC_READY_SLOT_STRIDE_0), int(stage_count));
             streaming_store_u64_release(STREAMING_AT(ready, SEISMIC_CONST_READY_RING_READY_GEN * SEISMIC_READY_SLOT_STRIDE_0), gen);
         }
     }

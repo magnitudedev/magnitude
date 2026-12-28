@@ -1,6 +1,6 @@
 import { Effect, Option, Schema, Stream } from "effect"
-import { ApplicationSnapshot } from "@magnitudedev/sdk/desktop-host"
-import { ApplicationHostFailed, HostAction, ModelTrayPresentation, type ApplicationHost } from "@magnitudedev/client-common"
+import { ApplicationSnapshot, UiZoom } from "@magnitudedev/sdk/desktop-host"
+import { ApplicationHostFailed, HostAction, HostNotification, ModelTrayPresentation, type ApplicationHost } from "@magnitudedev/client-common"
 import { renderApplication } from "@magnitudedev/web/run"
 import { OpenPathResult, type DesktopApi } from "./desktop-rpc"
 
@@ -28,6 +28,11 @@ const host: ApplicationHost = {
     read: call(() => bridge.getAppearance()),
     save: preference => call(() => bridge.setAppearance(preference)),
   },
+  zoom: Option.some({
+    read: call(() => bridge.getUiZoom()),
+    save: zoom => call(() => bridge.setUiZoom(zoom)),
+    changes: observe(UiZoom, bridge.watchUiZoom),
+  }),
   shell: Option.some({
     actions: observe(HostAction, bridge.actions),
     presentModel: value => call(() => bridge.presentModel(Schema.encodeSync(ModelTrayPresentation)(value))),
@@ -38,6 +43,7 @@ const host: ApplicationHost = {
       Effect.mapError(error => error instanceof ApplicationHostFailed ? error : new ApplicationHostFailed({ message: "The file dialog returned an unexpected result." })),
       Effect.map(result => result.path),
     ),
+    showNotification: notification => call(() => bridge.showNotification(Schema.encodeSync(HostNotification)(notification))),
     application: observe(ApplicationSnapshot, bridge.observe),
   }),
 }

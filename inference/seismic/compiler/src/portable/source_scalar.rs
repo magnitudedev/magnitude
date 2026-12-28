@@ -17,7 +17,7 @@ pub(super) fn recipe(
     function: &SemanticFunction,
     primitive: &PrimitiveId,
     inputs: &[SemanticValueId],
-) -> Option<Arc<ReferenceRecipe>> {
+) -> Option<&'static ReferenceRecipe> {
     function.scalar_recipe(primitive, inputs)
 }
 

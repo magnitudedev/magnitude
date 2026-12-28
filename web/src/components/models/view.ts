@@ -20,6 +20,9 @@ export interface GpuSplitSlice {
   readonly percent: number
 }
 
+/** Whether this machine's assessment ran and what it found for a quant. */
+export type QuantAssessmentStatus = "Fits" | "DoesNotFit" | "Unsupported" | "Unassessed"
+
 /** One quant of a model as this machine would run it. */
 export interface QuantView {
   readonly key: string
@@ -31,7 +34,9 @@ export interface QuantView {
   readonly downloadBytes: number
   readonly drafterBytes: number
   readonly drafterWithheld?: boolean
+  readonly drafterWithheldNote?: string | null
   readonly drafterTarget: DrafterTarget | null
+  readonly assessmentStatus: QuantAssessmentStatus
   readonly fits: boolean
   readonly measuring: boolean
   readonly speed: number | null
@@ -50,6 +55,8 @@ export interface QuantView {
   readonly gpuSplits?: readonly GpuSplitSlice[]
   /** Plain-English reason when the solver keeps a model on 1 GPU on a multi-GPU machine. */
   readonly singleGpuReason?: string | null
+  /** Local model ID when an inspected quant's exact bytes are already on this computer (even under a catalog or local ID). */
+  readonly onThisComputer?: string | null
 }
 
 export type GpuInterconnect = "nvlink" | "pcie_p2p" | "pcie"

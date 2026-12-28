@@ -245,7 +245,7 @@ fn the_published_fp8_file_binds_every_tensor_to_its_form() {
     };
     assert_eq!((routed.experts, routed.selected, routed.intermediate), (288, 8, 2048));
     assert_eq!(routed.router.score, ScoreFunction::Sigmoid);
-    assert!(matches!(&routed.router.selection, ExpertSelection::TopK { bias: Some(bias) } if bias.name == "blk.3.exp_probs_b.bias"));
+    assert!(matches!(&routed.router.selection, ExpertSelection::TopK { bias: Some(bias), .. } if bias.name == "blk.3.exp_probs_b.bias"));
     assert_eq!(routed.router.normalization, RouteNormalization::SumPlusEpsilon(1e-20));
     assert_eq!(routed.router.scale, f32_value(2.5));
     assert_eq!(routed.expert_up.gate().unwrap().shape, [288, 2048, 4096]);
@@ -767,7 +767,7 @@ fn the_published_projector_is_the_glm5v_tower_and_merger() {
         };
         assert_eq!((attention.heads, attention.width), (16, 64));
         assert!(attention.query_norm.is_some() && attention.key_norm.is_some());
-        assert_eq!(attention.rotary_base, Some(10_000.0));
+        assert_eq!(attention.rotary.map(|r| r.base), Some(10_000.0));
         let VisionUp::Gated { limit, .. } = &block.feedforward.up else {
             panic!("the tower's feed-forward is gated");
         };

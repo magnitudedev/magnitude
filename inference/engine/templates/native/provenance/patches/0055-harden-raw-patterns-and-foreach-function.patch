@@ -1,0 +1,49 @@
+Harden raw-text pattern translation and `foreach_function` against uncaught exceptions and raw DEL literals.
+
+`_raw_pattern_text` now escapes ASCII DEL (0x7F) via `class_endpoint` inside double-quoted GBNF literals and catches
+`unsupported_pattern` / `invalid_pattern` to return `std::nullopt` so Gemma 4 falls back cleanly even if raw-text
+spelling diverges from JSON-text lowering. `foreach_function` guards `!tools.is_array()` before indexing `tools[i]` so
+passing a non-array JSON value cannot throw `nlohmann::json::type_error`.
+diff --git a/common/json-schema-to-grammar.cpp b/common/json-schema-to-grammar.cpp
+index 687cfb1bc..8ed2bacb5 100644
+--- a/common/json-schema-to-grammar.cpp
++++ b/common/json-schema-to-grammar.cpp
+@@ -899,7 +899,7 @@ private:
+         pattern_spelling raw_text;
+         raw_text.literal = [&](uint32_t cp) {
+             admitted.push_back({ cp, cp });
+-            return cp < 0x20 || cp == '"' || cp == '\\' ? class_endpoint(cp) : utf8_text(cp);
++            return cp < 0x20 || cp == 0x7F || cp == '"' || cp == '\\' ? class_endpoint(cp) : utf8_text(cp);
+         };
+         raw_text.char_class = [&](const codepoint_ranges & ranges, bool negated) -> std::string {
+             auto matched = negated ? subtract_ranges(ANY, ranges) : ranges;
+@@ -910,7 +910,14 @@ private:
+         raw_text.dot      = [&]() { return raw_text.char_class(LINE_TERMINATORS, true); };
+         raw_text.repeated = [](const std::string & sub) { return "(" + sub + ")"; };
+ 
+-        auto text = _pattern_text(pattern, raw_text);
++        std::string text;
++        try {
++            text = _pattern_text(pattern, raw_text);
++        } catch (const unsupported_pattern &) {
++            return std::nullopt;
++        } catch (const invalid_pattern &) {
++            return std::nullopt;
++        }
+         if (std::all_of(delimiter.begin(), delimiter.end(), [&](unsigned char c) { return ranges_contain(admitted, c); })) {
+             return std::nullopt;
+         }
+diff --git a/common/parsers/parsers.cpp b/common/parsers/parsers.cpp
+index 45cf5356f..f24f75417 100644
+--- a/common/parsers/parsers.cpp
++++ b/common/parsers/parsers.cpp
+@@ -173,6 +173,9 @@ void common_chat_apply_cached_parser(
+ }
+ 
+ void foreach_function(const json & tools, const std::function<void(size_t, const json &)> & fn) {
++    if (!tools.is_array()) {
++        return;
++    }
+     for (size_t i = 0; i < tools.size(); i++) {
+         const auto & tool = tools[i];
+         if (!tool.contains("type") || tool.at("type") != "function" || !tool.contains("function")) {

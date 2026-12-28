@@ -1,0 +1,20 @@
+// gated_delta_splice_ab (contract and portable body in recurrent.seismic).
+#define KERNEL_A SEISMIC_ELEMENT_A
+#include "lib/core/activation.glsl"
+
+void gated_delta_splice_ab() {
+    const uint idx = gl_WorkGroupID.x * gl_WorkGroupSize.x + gl_LocalInvocationIndex;
+    const uint nv = uint(SEISMIC_DIM_NV);
+    if (idx >= uint(SEISMIC_DIM_M) * nv)
+        return;
+    const uint64_t row = uint64_t(idx / nv);
+    const uint64_t col = uint64_t(idx % nv);
+    const uint64_t base = SEISMIC_DIM_P - 2ul * uint64_t(nv);
+    const float a = element_at(ACTIVATION_A, SEISMIC_PTR(SEISMIC_BUFFER_ALPHA),
+        row * SEISMIC_ALPHA_STRIDE_0 + col * SEISMIC_ALPHA_STRIDE_1);
+    const float b = element_at(ACTIVATION_A, SEISMIC_PTR(SEISMIC_BUFFER_BETA),
+        row * SEISMIC_BETA_STRIDE_0 + col * SEISMIC_BETA_STRIDE_1);
+    const Out proj = out_offset(SEISMIC_OUT_PROJECTION, row * SEISMIC_PROJECTION_STRIDE_0);
+    out_put(proj, (base + col) * SEISMIC_PROJECTION_STRIDE_1, a);
+    out_put(proj, (base + uint64_t(nv) + col) * SEISMIC_PROJECTION_STRIDE_1, b);
+}

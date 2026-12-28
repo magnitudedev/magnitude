@@ -58,6 +58,7 @@ impl From<Backend> for BackendName {
 
 /// The process's work runs on the owner's stack, never on the platform's main thread.
 fn main() -> ExitCode {
+    let _ = seismic::harden_process_dll_search();
     seismic::threads::main("magnitude-main", start)
 }
 

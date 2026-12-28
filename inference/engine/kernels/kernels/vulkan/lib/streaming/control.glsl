@@ -18,18 +18,29 @@
 
 #include <seismic/element.glsl>
 
-layout(buffer_reference, scalar, buffer_reference_align = 4) coherent volatile buffer streaming_word_t { int v; };
-layout(buffer_reference, scalar, buffer_reference_align = 8) coherent volatile buffer streaming_pair_t { uint64_t v; };
+// Under `#pragma use_vulkan_memory_model`, place `devicecoherent` directly on
+// the block member `v` (without block-level `coherent` and without `volatile`,
+// which causes glslang to downgrade `devicecoherent` back to QueueFamily scope!)
+// so every non-atomic load/store on host-shared and device-shared control words
+// emits Device-scope `MakePointerAvailable|MakePointerVisible|NonPrivatePointer`
+// matching all `gl_ScopeDevice` atomics and memory barriers below. Vulkan has
+// `SEISMIC_PARKS_IN_KERNELS == 0` (no in-kernel spin waits), so `volatile` is
+// unnecessary and actively harmful to Device-scope lowering in glslang.
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer streaming_word_t { devicecoherent int v; };
+layout(buffer_reference, scalar, buffer_reference_align = 8) buffer streaming_pair_t { devicecoherent uint64_t v; };
 // Coherent read-only references for host-staged streaming payloads
 // (`Contract::Shared` conveyors and host-tier records): under the Vulkan
-// memory model these emit `MakePointerVisible|NonPrivatePointer` at queue-family
-// scope so streaming reads bypass stale per-CU/per-SA L0/L1 cache lines on
-// recycled host-shared pool blocks.
-layout(buffer_reference, scalar, buffer_reference_align = 1) coherent readonly buffer streaming_coherent_u8_t { uint8_t v; };
-layout(buffer_reference, scalar, buffer_reference_align = 2) coherent readonly buffer streaming_coherent_u16_t { uint16_t v; };
-layout(buffer_reference, scalar, buffer_reference_align = 4) coherent readonly buffer streaming_coherent_u32_t { uint v; };
-layout(buffer_reference, scalar, buffer_reference_align = 8) coherent readonly buffer streaming_coherent_uvec2_t { uvec2 v; };
-layout(buffer_reference, scalar, buffer_reference_align = 16) coherent readonly buffer streaming_coherent_uvec4_t { uvec4 v; };
+// memory model `devicecoherent` emits `MakePointerVisible|NonPrivatePointer` at
+// Device scope so streaming reads bypass stale per-CU/per-SA L0/L1 cache lines
+// on recycled host-shared pool blocks.
+// Note: `devicecoherent` MUST be placed on the block member `v` (not only on
+// the `buffer_reference` block), because glslang's `inheritMemoryQualifiers()`
+// omits `devicecoherent` when propagating block qualifiers to members.
+layout(buffer_reference, scalar, buffer_reference_align = 1) readonly buffer streaming_coherent_u8_t { devicecoherent uint8_t v; };
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer streaming_coherent_u16_t { devicecoherent uint16_t v; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer streaming_coherent_u32_t { devicecoherent uint v; };
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer streaming_coherent_uvec2_t { devicecoherent uvec2 v; };
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer streaming_coherent_uvec4_t { devicecoherent uvec4 v; };
 
 #define STREAMING_FN
 #define STREAMING_WORDS_PARAM
@@ -81,9 +92,13 @@ int streaming_load_acquire(uint64_t word) {
 }
 
 // One 64-bit access of the u64 at an even word, at device scope: a relaxed
-// load, an acquire load, and a release store.
+// load/store, an acquire load, and a release store.
 uint64_t streaming_load_u64(uint64_t word) {
     return streaming_pair_t(word).v;
+}
+
+void streaming_store_u64(uint64_t word, uint64_t value) {
+    streaming_pair_t(word).v = value;
 }
 
 uint64_t streaming_load_u64_acquire(uint64_t word) {
@@ -144,18 +159,17 @@ void streaming_system_fence() {
 void streaming_spin_pause() {}
 
 // Inline barrier macros: emit `OpControlBarrier` / `OpMemoryBarrier` directly
-// in the caller's function body rather than behind a non-inlined helper call
-// on drivers with `inline_calls = false` (e.g. `AMD_PROPRIETARY` LLPC).
-#define streaming_barrier() \
-    controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup, gl_StorageSemanticsShared, \
-        gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable | gl_SemanticsMakeVisible)
+// in the caller's function body. Under `#pragma use_vulkan_memory_model`,
+// `barrier()` emits the canonical Workgroup-scope `OpControlBarrier` (0x108:
+// AcquireRelease | WorkgroupMemory), and `streaming_device_barrier()` pairs a
+// single Release | MakeAvailable Device buffer barrier with `barrier()`.
+#define streaming_barrier() barrier()
 
 #define streaming_device_barrier() \
     do { \
         memoryBarrier(gl_ScopeDevice, gl_StorageSemanticsBuffer, \
-            gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable | gl_SemanticsMakeVisible); \
-        controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup, gl_StorageSemanticsShared, \
-            gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable | gl_SemanticsMakeVisible); \
+            gl_SemanticsRelease | gl_SemanticsMakeAvailable); \
+        barrier(); \
     } while (false)
 
 #define streaming_publish_barrier() streaming_device_barrier()

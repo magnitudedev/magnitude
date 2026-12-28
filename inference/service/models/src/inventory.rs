@@ -9,7 +9,7 @@ use futures_util::future::BoxFuture;
 use hf_hub::HFClient;
 use magnitude_service_contracts::models::{
     FoundSource, InstalledModelPackage, InstalledModelPackagesResponse, LocalModelsConfiguration,
-    ModelFileRelationship, ModelFileRole, ModelPackage, ModelPackageId,
+    ModelFileRelationship, ModelFileRole, ModelId, ModelPackage, ModelPackageId,
     ModelPackageInstallationOrigin, ModelPackageSource, ModelRoot, ModelRootKind,
     PackageValidation, ServableModelBundle,
 };
@@ -38,6 +38,9 @@ pub(crate) const UNSUPPORTED_FORMAT_CODE: &str = "unsupported_format";
 /// The failure code of a found model whose file can't be opened.
 const UNREADABLE_CODE: &str = "unreadable";
 const MAX_SCAN_ENTRIES: usize = 100_000;
+/// Upper bound on total filesystem entries visited during one recursive model scan, keeping
+/// broad directories (such as a drive root) bounded even when few `.gguf` files are present.
+const MAX_SCAN_VISITED_ENTRIES: usize = 100_000;
 const MAX_SCAN_DEPTH: usize = 8;
 const BACKGROUND_RECONCILIATION_RETRY_DELAY: std::time::Duration =
     std::time::Duration::from_secs(1);
@@ -387,7 +390,7 @@ pub(crate) const HUB_HTTP_REQUEST_TIMEOUT: std::time::Duration = std::time::Dura
 
 /// Build the HTTP client used for Hub/registry metadata and header-range requests.
 pub(crate) fn build_metadata_http_client() -> Result<reqwest::Client, InventoryError> {
-    reqwest::Client::builder()
+    crate::http_tls::with_extra_ca_certificates(reqwest::Client::builder())
         .connect_timeout(HUB_HTTP_CONNECT_TIMEOUT)
         .timeout(HUB_HTTP_REQUEST_TIMEOUT)
         .build()
@@ -399,6 +402,20 @@ pub(crate) fn build_metadata_http_client() -> Result<reqwest::Client, InventoryE
 /// token from the environment or the Hugging Face token file.
 fn hub_client(config: &InventoryConfig, token: Option<String>) -> Result<HFClient, InventoryError> {
     let mut builder = HFClient::builder().cache_dir(config.root.join("hub"));
+    let extra_certs = crate::http_tls::extra_ca_certificates_from_env();
+    if !extra_certs.is_empty() {
+        let mut client_builder = reqwest::Client::builder().user_agent(format!(
+            "magnitude-inference/{}",
+            env!("CARGO_PKG_VERSION")
+        ));
+        for cert in extra_certs {
+            client_builder = client_builder.add_root_certificate(cert);
+        }
+        let custom = client_builder
+            .build()
+            .map_err(|error| InventoryError::Upstream(error.to_string()))?;
+        builder = builder.client(custom);
+    }
     if let Some(endpoint) = &config.hub_endpoint {
         builder = builder.endpoint(endpoint.clone());
     }
@@ -421,7 +438,7 @@ pub struct ManagedModelStore {
         Arc<tokio::sync::Mutex<BTreeMap<String, Arc<crate::download::DownloadOperation>>>>,
     pub(crate) download_slots: Arc<tokio::sync::Semaphore>,
     pub(crate) cache: ModelCache,
-    pub(crate) local_models: Arc<RwLock<LocalModelsConfiguration>>,
+    local_models: Arc<RwLock<Arc<LocalModelsConfiguration>>>,
     root_scans: Arc<std::sync::Mutex<RootScans>>,
     pub(crate) installed_packages: Arc<RwLock<InstalledPackageSnapshot>>,
     pub(crate) model_assessments:
@@ -702,7 +719,7 @@ impl ManagedModelStore {
             )
             .map_err(io_error)?;
             let legacy_package_aliases = crate::catalog::load_legacy_package_aliases(&config.root);
-            let local_models = Arc::new(RwLock::new(config.local_models.clone()));
+            let local_models = Arc::new(RwLock::new(Arc::new(config.local_models.clone())));
             let manager = Self {
                 volume: Arc::new(crate::download::VolumeWrites::new(download_space)),
                 download_slots: Arc::new(tokio::sync::Semaphore::new(config.max_concurrent_downloads)),
@@ -814,12 +831,37 @@ impl ManagedModelStore {
     pub(crate) fn local_models_configuration(
         &self,
     ) -> Result<LocalModelsConfiguration, InventoryError> {
+        self.local_models_configuration_snapshot()
+            .map(|configuration| (*configuration).clone())
+    }
+
+    /// The allocation's identity is the settings revision, visible before reconciliation finishes.
+    pub(crate) fn local_models_configuration_snapshot(
+        &self,
+    ) -> Result<Arc<LocalModelsConfiguration>, InventoryError> {
         self.local_models
             .read()
-            .map(|configuration| configuration.clone())
+            .map(|configuration| Arc::clone(&configuration))
             .map_err(|_| {
                 InventoryError::Internal("local-models configuration lock poisoned".to_owned())
             })
+    }
+
+    /// The configured per-model sampling defaults for `model_id`, or all-default if none are set.
+    pub fn sampling_defaults(
+        &self,
+        model_id: &ModelId,
+    ) -> magnitude_service_contracts::models::SamplingParameters {
+        self.local_models_configuration_snapshot()
+            .ok()
+            .and_then(|configuration| {
+                configuration
+                    .sampling
+                    .iter()
+                    .find(|attachment| attachment.model_id == *model_id)
+                    .map(|attachment| attachment.sampling)
+            })
+            .unwrap_or_default()
     }
 
     /// Applies a whole configuration and rescans when it differs from the current one. Applying
@@ -830,13 +872,19 @@ impl ManagedModelStore {
         configuration: LocalModelsConfiguration,
     ) -> Result<bool, InventoryError> {
         validate_local_models(&configuration)?;
-        let (previous, roots) = {
+        let configuration = Arc::new(configuration);
+        let (previous, roots, inventory_changed) = {
             let mut current = self.local_models.write().map_err(|_| {
                 InventoryError::Internal("local-models configuration lock poisoned".to_owned())
             })?;
-            if *current == configuration {
+            if current.as_ref() == configuration.as_ref() {
                 return Ok(false);
             }
+            let inventory_changed = current.roots != configuration.roots
+                || current.added != configuration.added
+                || current.hidden != configuration.hidden
+                || current.drafters != configuration.drafters
+                || current.contexts != configuration.contexts;
             let roots = configuration
                 .roots
                 .iter()
@@ -844,20 +892,24 @@ impl ManagedModelStore {
                 .map(|root| stable_path(&root.path))
                 .collect::<BTreeSet<_>>();
             (
-                std::mem::replace(&mut *current, configuration.clone()),
+                std::mem::replace(&mut *current, Arc::clone(&configuration)),
                 roots,
+                inventory_changed,
             )
         };
-        if let Err(error) = self.rescan_model_roots(roots).await {
+        if inventory_changed
+            && let Err(error) = self.rescan_model_roots(roots).await
+        {
             let mut current = self.local_models.write().map_err(|_| {
                 InventoryError::Internal("local-models configuration lock poisoned".to_owned())
             })?;
-            if *current == configuration {
-                *current = previous;
+            if Arc::ptr_eq(&current, &configuration) {
+                // Restoring the prior settings still publishes a new revision.
+                *current = Arc::new((*previous).clone());
             }
             return Err(error);
         }
-        Ok(true)
+        Ok(inventory_changed)
     }
 
     async fn reconcile_model_inventory(
@@ -1439,6 +1491,14 @@ fn validate_local_models(configuration: &LocalModelsConfiguration) -> Result<(),
             )));
         }
     }
+    for attachment in &configuration.sampling {
+        if let Err(reason) = attachment.sampling.validate() {
+            return Err(InventoryError::InvalidRequest(format!(
+                "invalid sampling defaults for {}: {reason}",
+                attachment.model_id
+            )));
+        }
+    }
     Ok(())
 }
 
@@ -1907,22 +1967,22 @@ pub(crate) fn catalog_components_present(
         let blob = repository_root
             .join("blobs")
             .join(blob_key(&component.content));
-        let Ok(canonical_blob) = blob.canonicalize() else {
-            return false;
-        };
-        if !canonical_blob.starts_with(&canonical_blobs)
-            || !blob
-                .metadata()
-                .is_ok_and(|metadata| metadata.is_file() && metadata.len() == component.size_bytes)
+        let destination = snapshot.join(&component.path);
+        if !destination
+            .metadata()
+            .is_ok_and(|metadata| metadata.is_file() && metadata.len() == component.size_bytes)
         {
             return false;
         }
-        let destination = snapshot.join(&component.path);
-        destination.metadata().is_ok_and(|metadata| {
-            metadata.is_file()
-                && metadata.len() == component.size_bytes
+        let linked = blob.canonicalize().is_ok_and(|canonical_blob| {
+            canonical_blob.starts_with(&canonical_blobs)
+                && blob
+                    .metadata()
+                    .is_ok_and(|metadata| metadata.is_file() && metadata.len() == component.size_bytes)
                 && same_file::is_same_file(&destination, &canonical_blob).unwrap_or(false)
-        })
+        });
+        // On a volume without hard links the blob's bytes were moved into the entry.
+        linked || crate::snapshot_blobs::publishes(repository_root, &blob, &destination)
     })
 }
 
@@ -2245,15 +2305,38 @@ pub(crate) fn build_model(
     let metadata_evidence = model_metadata_evidence(&content_id, primary_name)?;
     let cached_metadata = cache
         .read_index::<CachedModelMetadata>(ModelIndexKind::InventoryMetadata, &metadata_evidence);
+    let ephemeral = matches!(
+        &location,
+        ModelLocation::Directory { source_id, .. } if source_id == "remote_preview"
+    );
+    let inspect_file = |path: &Path| -> Result<gguf::GgufInspection, gguf::GgufError> {
+        if ephemeral {
+            gguf::read_local(path)?.gguf.complete()
+        } else {
+            let metadata = path.metadata().map_err(gguf::GgufError::from)?;
+            local_gguf_of(cache, path, &metadata, |_| {})?.complete()
+        }
+    };
     let inspected = match cached_metadata {
         Some(inspection) => inspection,
-        None => match primary
-            .metadata()
-            .map_err(gguf::GgufError::from)
-            .and_then(|metadata| local_gguf_of(cache, primary, &metadata, |_| {}))
-            .and_then(gguf::LocalGguf::complete)
-        {
+        None => match inspect_file(primary) {
             Ok(inspection) => {
+                let sibling_shards = sibling_weight_shard_paths(&location, primary);
+                let (quantization, quantization_name) = if sibling_shards.is_empty() {
+                    (
+                        inspection.quantization.clone(),
+                        inspection.quantization_name.clone(),
+                    )
+                } else {
+                    let mut all_shards = Vec::with_capacity(1 + sibling_shards.len());
+                    all_shards.push(inspection.clone());
+                    for shard_path in sibling_shards {
+                        if let Ok(shard) = inspect_file(&shard_path) {
+                            all_shards.push(shard);
+                        }
+                    }
+                    gguf::quantization_for_shards(&all_shards)
+                };
                 let evidence = fingerprint(&inspection.fingerprint_material);
                 let name = inspection.name.clone().unwrap_or_else(|| {
                     primary
@@ -2266,8 +2349,8 @@ pub(crate) fn build_model(
                     name,
                     properties: InventoryProperties::Inspected {
                         architecture: inspection.architecture,
-                        quantization: inspection.quantization,
-                        quantization_name: inspection.quantization_name,
+                        quantization,
+                        quantization_name,
                         parameter_count: inspection.parameter_count,
                         active_parameter_count: inspection.active_parameter_count,
                         training_context_length: inspection.training_context_length,
@@ -2336,6 +2419,55 @@ fn model_metadata_evidence(
 ) -> Result<String, InventoryError> {
     serde_json::to_string(&(gguf::RULES, &content_id.0, primary_name))
         .map_err(|error| InventoryError::Internal(error.to_string()))
+}
+
+/// Non-primary weight shard paths belonging to `location`, sorted by `shard_index`, so split GGUF
+/// quantization weighs decoder body tensors across all shards rather than shard 1 alone.
+fn sibling_weight_shard_paths(location: &ModelLocation, primary: &Path) -> Vec<PathBuf> {
+    let base: PathBuf = match location {
+        ModelLocation::File { .. } => return Vec::new(),
+        ModelLocation::Directory { root, .. }
+        | ModelLocation::External { root, .. }
+        | ModelLocation::HuggingFaceCache {
+            cache_root: root, ..
+        } => root.clone(),
+        ModelLocation::MagnitudeCache { components, .. } => {
+            let Some(primary_component) = primary_weight_component(components) else {
+                return Vec::new();
+            };
+            let Some(stripped) = strip_path_suffix(primary, &primary_component.path) else {
+                return Vec::new();
+            };
+            stripped
+        }
+    };
+    let mut shards = location
+        .components()
+        .iter()
+        .filter(|component| {
+            matches!(
+                component.role,
+                ComponentRole::Weights | ComponentRole::Shard
+            )
+        })
+        .map(|component| (component.shard_index.unwrap_or(0), base.join(&component.path)))
+        .filter(|(_, path)| path != primary)
+        .collect::<Vec<_>>();
+    shards.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
+    shards.into_iter().map(|(_, path)| path).collect()
+}
+
+fn strip_path_suffix(path: &Path, suffix: &Path) -> Option<PathBuf> {
+    let suffix_count = suffix.components().count();
+    let mut current = path;
+    for expected in suffix.components().rev() {
+        let actual = current.components().next_back()?;
+        if actual != expected {
+            return None;
+        }
+        current = current.parent()?;
+    }
+    (suffix_count > 0).then(|| current.to_path_buf())
 }
 
 fn model_metadata_evidence_for_model(model: &InventoryModel) -> Result<String, InventoryError> {
@@ -2688,9 +2820,12 @@ pub(crate) enum LinkedFiles {
 /// names one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ProjectorScope<'a> {
-    /// Only in the model's immediate directory (arbitrary user folders and flat caches, so a loose
-    /// top-level projector never attaches to an unrelated model in a subfolder).
+    /// Only in the model's immediate directory (flat caches).
     SameDirectory,
+    /// User folders: the model's immediate directory first, else its immediate parent directory
+    /// (depth 1 up, never above `root`) when the model lives in a quantization subdirectory
+    /// (such as `EQ4/` or `UD-IQ3_XXS/`) or its split shards already span that parent directory.
+    Folder(&'a Path),
     /// Anywhere inside a single repository root (a Hugging Face or llama.cpp hub snapshot),
     /// preferring the closest ancestor directory up to the repository root before falling back to
     /// a sole projector elsewhere in that repository.
@@ -2732,23 +2867,8 @@ pub(crate) fn discover_groups(
             size_bytes: 0,
         })
         .collect::<Vec<_>>();
-    let partitioned = crate::candidate_files::partition_ggufs(&candidate_files);
-    let mut split_headers = BTreeMap::new();
-    for file in &partitioned.unstemmed {
-        let split = crate::candidate_files::local_directory(&file.path)
-            .ok()
-            .and_then(|directory| crate::candidate_files::SplitMetadata::of(&directory));
-        split_headers.insert(file.path.clone(), split);
-    }
-    for incomplete in &partitioned.incomplete_splits {
-        if let Some(probe) = incomplete.probe_shard() {
-            let split = crate::candidate_files::local_directory(&probe.path)
-                .ok()
-                .and_then(|directory| crate::candidate_files::SplitMetadata::of(&directory));
-            split_headers.insert(probe.path.clone(), split);
-        }
-    }
-    let resolved_groups = crate::candidate_files::resolve_split_groups(partitioned, &split_headers);
+    let resolved_groups =
+        crate::candidate_files::resolve_local_split_groups(Path::new(""), &candidate_files);
     let mut projectors = Vec::new();
     let mut candidates = Vec::new();
     for group in resolved_groups {
@@ -2760,21 +2880,26 @@ pub(crate) fn discover_groups(
             candidates.push((group, role));
         }
     }
-    let pairing = |path: &Path, role: Option<&gguf::GgufRole>| match role {
+    let pairing = |path: &Path, shards: &[PathBuf], role: Option<&gguf::GgufRole>| match role {
         Some(gguf::GgufRole::Model { .. }) => declared
             .get(path)
             .filter(|projector| projectors.contains(projector))
             .cloned()
-            .or_else(|| unique_projector_for(path, &projectors, projector_scope)),
+            .or_else(|| unique_projector_for(path, shards, &projectors, projector_scope)),
         _ => None,
     };
     let output = candidates
         .into_iter()
         .map(|(group, role)| {
             let first = group.primary().path.clone();
+            let paths = group
+                .files
+                .into_iter()
+                .map(|file| file.path)
+                .collect::<Vec<_>>();
             ModelGroup {
-                projector: pairing(&first, role.as_ref()),
-                paths: group.files.into_iter().map(|file| file.path).collect(),
+                projector: pairing(&first, &paths, role.as_ref()),
+                paths,
             }
         })
         .collect::<Vec<_>>();
@@ -2839,12 +2964,40 @@ fn collect_gguf(
     output: &mut Vec<PathBuf>,
     unreadable: &mut UnreadableDirectories,
 ) {
-    if depth > MAX_SCAN_DEPTH || output.len() >= MAX_SCAN_ENTRIES {
+    let mut visited = 0_usize;
+    collect_gguf_bounded(
+        directory,
+        containment_root,
+        linked_files,
+        depth,
+        MAX_SCAN_VISITED_ENTRIES,
+        &mut visited,
+        output,
+        unreadable,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_gguf_bounded(
+    directory: &Path,
+    containment_root: &Path,
+    linked_files: LinkedFiles,
+    depth: usize,
+    max_visited: usize,
+    visited: &mut usize,
+    output: &mut Vec<PathBuf>,
+    unreadable: &mut UnreadableDirectories,
+) {
+    if depth > MAX_SCAN_DEPTH || output.len() >= MAX_SCAN_ENTRIES || *visited >= max_visited {
         return;
     }
     for entry in readable_entries(directory, unreadable) {
+        if *visited >= max_visited || output.len() >= MAX_SCAN_ENTRIES {
+            break;
+        }
+        *visited += 1;
         let path = entry.path();
-        if entry.file_name().to_string_lossy().starts_with('.')
+        if crate::local_roots::is_ignored_dir_name(&entry.file_name())
             || crate::local_roots::is_partial_download(&path)
         {
             continue;
@@ -2871,11 +3024,13 @@ fn collect_gguf(
                 output.push(path);
             }
         } else if file_type.is_dir() {
-            collect_gguf(
+            collect_gguf_bounded(
                 &path,
                 containment_root,
                 linked_files,
                 depth + 1,
+                max_visited,
+                visited,
                 output,
                 unreadable,
             );
@@ -2887,7 +3042,7 @@ fn collect_gguf(
         {
             output.push(path);
         }
-        if output.len() >= MAX_SCAN_ENTRIES {
+        if output.len() >= MAX_SCAN_ENTRIES || *visited >= max_visited {
             break;
         }
     }
@@ -2908,12 +3063,31 @@ fn lm_studio_repository_root(root: &Path, path: &Path) -> Option<PathBuf> {
 
 fn unique_projector_for(
     model: &Path,
+    shards: &[PathBuf],
     projectors: &[PathBuf],
     scope: ProjectorScope<'_>,
 ) -> Option<PathBuf> {
     let parent = model.parent()?;
+    if let ProjectorScope::Folder(root) = scope {
+        let same_dir = projectors
+            .iter()
+            .filter(|path| path.parent() == Some(parent))
+            .collect::<Vec<_>>();
+        if !same_dir.is_empty() {
+            return (same_dir.len() == 1).then(|| same_dir[0].clone());
+        }
+        let repo_dir = crate::candidate_files::folder_model_repo_root(model, shards)?;
+        if parent == root || !repo_dir.starts_with(root) {
+            return None;
+        }
+        let parent_dir = projectors
+            .iter()
+            .filter(|path| path.parent() == Some(repo_dir))
+            .collect::<Vec<_>>();
+        return (parent_dir.len() == 1).then(|| parent_dir[0].clone());
+    }
     let repo_root = match scope {
-        ProjectorScope::SameDirectory => None,
+        ProjectorScope::SameDirectory | ProjectorScope::Folder(_) => None,
         ProjectorScope::WithinRepository(root) => {
             parent.starts_with(root).then(|| root.to_path_buf())
         }
@@ -5076,5 +5250,183 @@ mod tests {
         assert!(HUB_HTTP_REQUEST_TIMEOUT >= HUB_HTTP_CONNECT_TIMEOUT);
         assert!(HUB_HTTP_REQUEST_TIMEOUT <= std::time::Duration::from_secs(120));
         let _client = build_metadata_http_client().expect("metadata http client builds");
+    }
+
+    #[test]
+    fn collect_gguf_skips_volume_system_dirs_and_dot_dirs() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path();
+        let good = root.join("models").join("valid.gguf");
+        fs::create_dir_all(good.parent().unwrap()).unwrap();
+        fs::write(&good, b"gguf").unwrap();
+
+        for ignored_dir in [
+            "$RECYCLE.BIN",
+            "System Volume Information",
+            "$WinREAgent",
+            "Config.Msi",
+            "Recovery",
+            "lost+found",
+            ".Spotlight-V100",
+            ".Trashes",
+        ] {
+            let dir = root.join(ignored_dir);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("ignored.gguf"), b"gguf").unwrap();
+        }
+
+        let mut files = Vec::new();
+        let mut unreadable = UnreadableDirectories::new();
+        collect_gguf(
+            root,
+            &stable_path(root),
+            LinkedFiles::Anywhere,
+            0,
+            &mut files,
+            &mut unreadable,
+        );
+        assert_eq!(files, vec![good]);
+        assert!(unreadable.is_empty());
+    }
+
+    #[test]
+    fn collect_gguf_enforces_total_visited_entry_bound() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path();
+        for idx in 0..20 {
+            fs::write(root.join(format!("file-{idx:02}.txt")), b"x").unwrap();
+        }
+        // Sorted after all `file-*.txt` entries, so a cap of 5 visited entries must stop before
+        // reaching `zzz-model.gguf`.
+        fs::write(root.join("zzz-model.gguf"), b"gguf").unwrap();
+
+        let mut visited = 0;
+        let mut files = Vec::new();
+        let mut unreadable = UnreadableDirectories::new();
+        collect_gguf_bounded(
+            root,
+            &stable_path(root),
+            LinkedFiles::Anywhere,
+            0,
+            5,
+            &mut visited,
+            &mut files,
+            &mut unreadable,
+        );
+        assert_eq!(visited, 5);
+        assert!(files.is_empty());
+        assert!(unreadable.is_empty());
+    }
+
+    #[test]
+    fn validate_local_models_rejects_out_of_range_sampling_defaults() {
+        use magnitude_service_contracts::models::{SamplingAttachment, SamplingParameters};
+
+        let model_id: ModelId = "hf:owner/repo/model-Q4_K_M.gguf".parse().unwrap();
+        let bad_cases = [
+            SamplingParameters {
+                temperature: Some(2.5),
+                ..SamplingParameters::default()
+            },
+            SamplingParameters {
+                temperature: Some(f32::NAN),
+                ..SamplingParameters::default()
+            },
+            SamplingParameters {
+                top_p: Some(0.0),
+                ..SamplingParameters::default()
+            },
+            SamplingParameters {
+                top_k: Some((1 << 24) + 1),
+                ..SamplingParameters::default()
+            },
+            SamplingParameters {
+                min_p: Some(-0.1),
+                ..SamplingParameters::default()
+            },
+            SamplingParameters {
+                repetition_penalty: Some(0.0),
+                ..SamplingParameters::default()
+            },
+            SamplingParameters {
+                presence_penalty: Some(2.5),
+                ..SamplingParameters::default()
+            },
+            SamplingParameters {
+                frequency_penalty: Some(-2.5),
+                ..SamplingParameters::default()
+            },
+        ];
+        for sampling in bad_cases {
+            let configuration = LocalModelsConfiguration {
+                sampling: vec![SamplingAttachment {
+                    model_id: model_id.clone(),
+                    sampling,
+                }],
+                ..LocalModelsConfiguration::default()
+            };
+            assert!(
+                matches!(
+                    validate_local_models(&configuration),
+                    Err(InventoryError::InvalidRequest(_))
+                ),
+                "expected InvalidRequest for {sampling:?}"
+            );
+        }
+
+        let valid = LocalModelsConfiguration {
+            sampling: vec![SamplingAttachment {
+                model_id,
+                sampling: SamplingParameters {
+                    temperature: Some(0.7),
+                    top_p: Some(0.9),
+                    top_k: Some(40),
+                    min_p: Some(0.05),
+                    repetition_penalty: Some(1.15),
+                    presence_penalty: Some(0.5),
+                    frequency_penalty: Some(-0.5),
+                },
+            }],
+            ..LocalModelsConfiguration::default()
+        };
+        assert!(validate_local_models(&valid).is_ok());
+    }
+
+    #[tokio::test]
+    async fn configure_local_models_updates_sampling_defaults_live_without_rescan() {
+        use magnitude_service_contracts::models::{SamplingAttachment, SamplingParameters};
+
+        let temporary = tempfile::tempdir().unwrap();
+        let store = ManagedModelStore::open_unbounded(
+            InventoryConfig::with_roots(
+                temporary.path().join("models"),
+                temporary.path().join("cache"),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let model_id: ModelId = "local:my-model-q4_k_m:9f2c1a7b3e04".parse().unwrap();
+        let relabeled: ModelId = "local:renamed-label:9f2c1a7b3e04".parse().unwrap();
+        assert_eq!(store.sampling_defaults(&model_id), SamplingParameters::default());
+
+        let configured = SamplingParameters {
+            temperature: Some(0.65),
+            repetition_penalty: Some(1.12),
+            ..SamplingParameters::default()
+        };
+        let inventory_changed = store
+            .configure_local_models(LocalModelsConfiguration {
+                sampling: vec![SamplingAttachment {
+                    model_id: model_id.clone(),
+                    sampling: configured,
+                }],
+                ..LocalModelsConfiguration::default()
+            })
+            .await
+            .unwrap();
+        assert!(!inventory_changed);
+        assert_eq!(store.sampling_defaults(&model_id), configured);
+        assert_eq!(store.sampling_defaults(&relabeled), configured);
     }
 }

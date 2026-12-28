@@ -5,7 +5,6 @@ import { ModelIdSchema, ModelVersionNotRunnable } from "@magnitudedev/acn-protoc
 import { CustomModelCommands } from "./custom-model-commands"
 import { LocalModels } from "./local-models"
 import { ModelCommands, ModelCommandsLive } from "./model-commands"
-import { ModelSlotController } from "./model-slot-controller"
 
 const FOUND = "hf:bartowski/Llama-3.2-1B-Instruct-GGUF/Llama-3.2-1B-Instruct-Q4_K_M.gguf"
 const ADDED = "hf:owner/repo/model-Q4_K_M.gguf"
@@ -43,7 +42,6 @@ it("refuses to load a model the engine can't run, with its reasons", async () =>
         }),
       },
     } as never),
-    Effect.provideService(ModelSlotController, {} as never),
     Effect.scoped,
   )
 

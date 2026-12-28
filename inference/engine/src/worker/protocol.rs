@@ -238,6 +238,11 @@ pub struct StoreHeadroom {
     /// Available bytes bounded by every applicable process limit; this
     /// process's existing charges are already absent from it.
     pub headroom_bytes: u64,
+    /// Physical free bytes before user-configured memory limits, for exact
+    /// hardware snapshot attribution (`used = total - free`, never inflating "Other apps").
+    /// NOTE: No `skip_serializing_if` — serialized over binary `postcard` IPC.
+    #[serde(default)]
+    pub physical_free_bytes: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -257,6 +262,8 @@ pub enum WorkerMessage {
     Attempting {
         key: PointKey,
     },
+    /// A `Measure` stored one or more device-property probe results.
+    Probed,
     /// A `Measure` opened its device.
     Opened,
     /// Standing benchmark progress updated.
@@ -275,7 +282,9 @@ pub enum WorkerMessage {
     },
     /// A `Load` asked to report tuning units without a stored record met
     /// one and placed nothing; the worker exits after this message.
-    Unprepared,
+    Unprepared {
+        planned_prefill_rows: Option<usize>,
+    },
     LoadFailed {
         error: LoadError,
     },
@@ -388,10 +397,12 @@ mod tests {
                 StoreHeadroom {
                     store: device.clone(),
                     headroom_bytes: 5,
+                    physical_free_bytes: Some(5),
                 },
                 StoreHeadroom {
                     store: StoreIdentity::HostRam,
                     headroom_bytes: 6,
+                    physical_free_bytes: Some(6),
                 },
             ],
         };

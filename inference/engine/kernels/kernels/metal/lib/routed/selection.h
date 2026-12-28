@@ -13,13 +13,18 @@
 // `keys`), stored by lane 0.
 template <typename Logits, typename Keys = selection::NoKeys>
 inline void select_row(ulong row, Logits logits, device const float *bias,
+    device const float *media_bias, device const int *media_mask,
     device const float *expert_scale, device int *routes, element::Out<element::F32> weights,
     constant ulong *seismic_words, uint lane, Keys keys = Keys{}) {
     constexpr uint K = SEISMIC_DIM_K;
     const int normalization = int(SEISMIC_PARAM_NORMALIZATION);
+    const bool use_media = (SEISMIC_DIM_MB != 0)
+        && (media_mask[row * SEISMIC_MEDIA_MASK_STRIDE_0] != 0);
+    device const float *row_bias = use_media ? media_bias : bias;
+    const ulong bias_stride = use_media ? SEISMIC_MEDIA_BIAS_STRIDE_0 : SEISMIC_BIAS_STRIDE_0;
     const select::Selected<K> selected = select::rank<uint(SEISMIC_DIM_E), K>(int(SEISMIC_PARAM_SCORE),
         [&](uint expert) { return logits[row * SEISMIC_DIM_E + expert]; },
-        [&](int expert) { return bias[ulong(expert) * SEISMIC_BIAS_STRIDE_0]; }, lane, keys);
+        [&](int expert) { return row_bias[ulong(expert) * bias_stride]; }, lane, keys);
     float denominator = 0.0f;
     PROJECTION_UNROLL
     for (uint slot = 0; slot < K; ++slot)

@@ -597,14 +597,15 @@ fn vulkan_streamed_routed_round_matches_host_over_recycled_shared_conveyor() {
     let charges = seismic::Charges::tally(&device);
     let _pin_shared = seismic::Tensor::shared(&charges, seismic::Element::i32(), &[16]).unwrap();
     let cases: &[(&str, &str, &[[u64; 3]])] = &[
-        ("gguf_nvfp4", "nvfp4g16@rows16", &[[1, 512, 2048], [1, 17, 192]]),
-        ("gguf_nvfp4", "nvfp4g16a4@rows16", &[[1, 512, 2048]]),
-        ("gguf_q2_0", "q2g64@rows16", &[[1, 512, 2048], [1, 17, 192]]),
-        ("gguf_q2_k", "q2k@rows16", &[[1, 256, 2048], [1, 17, 512]]),
-        ("gguf_iq2_s", "iq2s@rows16", &[[1, 512, 2048], [1, 17, 512]]),
-        ("gguf_iq1_s", "iq1s@rows16", &[[1, 512, 2048], [1, 17, 512]]),
-        ("gguf_iq1_m", "iq1m@rows16", &[[1, 512, 2048], [1, 17, 512]]),
-        ("gguf_q4_k", "q4k@rows16", &[[1, 256, 2048], [1, 17, 512]]),
+        ("gguf_nvfp4", "nvfp4g16@rows16", &[[1, 512, 2048], [1, 2048, 512], [1, 17, 192]]),
+        ("gguf_nvfp4", "nvfp4g16a4@rows16", &[[1, 512, 2048], [1, 2048, 512]]),
+        ("gguf_q2_0", "q2g64@rows16", &[[1, 512, 2048], [1, 2048, 512], [1, 17, 192]]),
+        ("gguf_q2_k", "q2k@rows16", &[[1, 256, 2048], [1, 2048, 512], [1, 17, 512]]),
+        ("gguf_iq2_s", "iq2s@rows16", &[[1, 512, 2048], [1, 2048, 512], [1, 17, 512]]),
+        ("gguf_iq3_xxs", "iq3xxs@rows16", &[[1, 512, 2048], [1, 2048, 512], [1, 17, 512]]),
+        ("gguf_iq1_s", "iq1s@rows16", &[[1, 512, 2048], [1, 2048, 512], [1, 17, 512]]),
+        ("gguf_iq1_m", "iq1m@rows16", &[[1, 512, 2048], [1, 2048, 512], [1, 17, 512]]),
+        ("gguf_q4_k", "q4k@rows16", &[[1, 256, 2048], [1, 2048, 512], [1, 17, 512]]),
     ];
     for &(src_name, dst_name, shapes) in cases {
         let src_el = seismic::Element::named(src_name).unwrap();

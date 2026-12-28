@@ -43,4 +43,37 @@ describe.skipIf(process.platform !== "darwin")("Installed macOS headless admissi
       expect(Option.isSome(yield* admission.exclusive(bundle))).toBe(true)
     })).pipe(Effect.provide([nativeHostLayer(addon), nativeMacUpdateAdmission(addon), BunContext.layer, BunSqliteDriverLayer]))
   ))
+
+  it("admits headless startup with updates disabled when the installation parent is non-writable", () => Effect.runPromise(
+    Effect.scoped(Effect.gen(function* () {
+      if (process.getuid?.() === 0) return
+      const fs = yield* FileSystem.FileSystem
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "mag-ro-" })
+      const parent = join(root, "Applications")
+      const bundle = join(parent, "Magnitude.app")
+      const resourcesDirectory = join(bundle, "Contents/Resources")
+      yield* fs.makeDirectory(resourcesDirectory, { recursive: true })
+      yield* fs.copyFile(addon, join(resourcesDirectory, "desktop-host.node"))
+      yield* fs.writeFileString(join(bundle, "Contents/Info.plist"),
+        '<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>dev.magnitude.admission-readonly-fixture</string></dict></plist>')
+      yield* fs.chmod(parent, 0o555)
+      yield* Effect.addFinalizer(() => fs.chmod(parent, 0o755).pipe(Effect.ignore))
+      const initialized = yield* Deferred.make<void>()
+      const stop = yield* Deferred.make<void>()
+      const stopped = yield* Deferred.make<void>()
+      const options = {
+        runtime: { _tag: "Installed" as const, resourcesDirectory, layout: "Desktop" as const },
+        profile: { dataDirectory: join(root, "d"), isolated: true, port: 11102, endpoint: "http://127.0.0.1:11102", sharedControl: false },
+        stateDirectory: join(root, "s"), home: root, environment: {},
+        stop: Deferred.await(stop),
+        stopping: () => Deferred.succeed(stopped, undefined).pipe(Effect.asVoid),
+        observe: () => Deferred.succeed(stop, undefined).pipe(Effect.asVoid),
+        initializeUpdates: Deferred.succeed(initialized, undefined).pipe(Effect.zipRight(Effect.never)),
+      }
+      const outcome = yield* runHeadlessApplication(options)
+      expect(outcome).toBe("Requested")
+      expect(yield* Deferred.isDone(stopped)).toBe(true)
+      expect(yield* Deferred.isDone(initialized)).toBe(false)
+    })).pipe(Effect.provide([nativeHostLayer(addon), nativeMacUpdateAdmission(addon), BunContext.layer, BunSqliteDriverLayer]))
+  ))
 })

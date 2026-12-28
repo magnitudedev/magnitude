@@ -33,6 +33,7 @@ inline bool down_project_active(int mode, uint c, slab::Source src, device const
     device const int *sources [[buffer(SEISMIC_BUFFER_SOURCES)]],               \
     device const ulong *expert_down [[buffer(SEISMIC_BUFFER_EXPERT_DOWN)]],     \
     device const ulong *tier_down [[buffer(SEISMIC_BUFFER_TIER_DOWN)]],         \
+    device const float *down_scale [[buffer(SEISMIC_BUFFER_DOWN_SCALE)]],       \
     SYSTEM const int *routing [[buffer(SEISMIC_BUFFER_ROUTING)]],               \
     device const int *step [[buffer(SEISMIC_BUFFER_STEP)]],                     \
     SEISMIC_OUT_PUBLISHED_PARAM(published_cells),                               \
@@ -64,8 +65,8 @@ inline bool down_project_active(int mode, uint c, slab::Source src, device const
             for (uint channel = lane; channel < TILE; channel += 32u)                                               \
                 projected[sg][channel] = 0.0f;                                                                      \
         } else {                                                                                                    \
-            routed::down_project<ROWS, LANES>(product, routes, sources, expert_down, tier_down, m, first, sg, lane, \
-                projected[sg], seismic_words);                                                                      \
+            routed::down_project<ROWS, LANES>(product, routes, sources, expert_down, tier_down, down_scale, m,      \
+                first, sg, lane, projected[sg], seismic_words);                                                     \
         }                                                                                                           \
     }                                                                                                               \
     threadgroup_barrier(mem_flags::mem_threadgroup);                                                                \
@@ -86,8 +87,8 @@ inline bool down_project_active(int mode, uint c, slab::Source src, device const
     const routed::OutPublishedSlots<SLOTS> published{                                                               \
         element::Out<ELEMENT_OF(SEISMIC_ELEMENT_A)>(published_cells),                                               \
         SEISMIC_PUBLISHED_STRIDE_0, SEISMIC_PUBLISHED_STRIDE_1, SEISMIC_PUBLISHED_STRIDE_2};                        \
-    routed::down_project_gathered<ROWS, LANES, true, false>(product, worklist, expert_down, tier_down, group.x,     \
-        group.y, first, tid, sg, lane, tg, nullptr, published, seismic_words);
+    routed::down_project_gathered<ROWS, LANES, true, false>(product, worklist, expert_down, tier_down,              \
+        down_scale, group.x, group.y, first, tid, sg, lane, tg, nullptr, published, seismic_words);
 
 #define ROUTED_DOWN_PROJECT_GATHERED_BODY(IS_MATRIX, SHARED_PTR)                                                    \
     constexpr uint TILE = routed::down_tile<ROWS, LANES>();                                                         \
@@ -97,8 +98,8 @@ inline bool down_project_active(int mode, uint c, slab::Source src, device const
     const routed::OutPublishedSlots<SLOTS> published{                                                               \
         element::Out<ELEMENT_OF(SEISMIC_ELEMENT_A)>(published_cells),                                               \
         SEISMIC_PUBLISHED_STRIDE_0, SEISMIC_PUBLISHED_STRIDE_1, SEISMIC_PUBLISHED_STRIDE_2};                        \
-    routed::down_project_gathered<ROWS, LANES, false, (IS_MATRIX)>(product, worklist, expert_down, tier_down,       \
-        group.x, group.y, first, tid, sg, lane, tg, (SHARED_PTR), published, seismic_words);
+    routed::down_project_gathered<ROWS, LANES, false, (IS_MATRIX)>(product, worklist, expert_down,                  \
+        tier_down, down_scale, group.x, group.y, first, tid, sg, lane, tg, (SHARED_PTR), published, seismic_words);
 
 #ifdef SEISMIC_FORMING_ROUTED_DOWN_PROJECT_SUMMED
 template <uint ROWS, uint LANES>

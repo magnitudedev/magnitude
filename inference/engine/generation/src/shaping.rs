@@ -32,14 +32,17 @@ pub fn verification_selects(
     shaping: Shaping,
     seed: u64,
 ) -> Result<Vec<SelectSpec>, String> {
-    let mut preview = constraint.map(Constraint::fork);
-    let mut poisoned = false;
+    let masks = constraint
+        .map(|constraint| constraint.preview_masks(proposal))
+        .transpose()?;
+    if let Some(masks) = &masks {
+        if masks.len() != proposal.len() + 1 {
+            return Err("constraint preview returned the wrong number of masks".into());
+        }
+    }
     let mut selects = Vec::with_capacity(proposal.len() + 1);
     for row in 0..=proposal.len() {
-        let mask = preview
-            .as_ref()
-            .map(|constraint| constraint.mask())
-            .transpose()?;
+        let mask = masks.as_ref().and_then(|masks| masks[row].clone());
         selects.push(SelectSpec {
             sampling,
             seed,
@@ -54,17 +57,6 @@ pub fn verification_selects(
                 .then(|| selection_history(accepted, &proposal[..row]))
                 .transpose()?,
         });
-        if row < proposal.len() && !poisoned {
-            if let Some(current) = preview.as_ref() {
-                match current.stage(&proposal[row..row + 1]) {
-                    Ok(next) if next.position() == current.position() + 1 => preview = Some(next),
-                    Ok(_) => {
-                        return Err("constraint preview advanced to an invalid position".into());
-                    }
-                    Err(_) => poisoned = true,
-                }
-            }
-        }
     }
     Ok(selects)
 }

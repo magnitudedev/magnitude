@@ -189,7 +189,7 @@ impl PointRequest {
     fn measure(&self, walks: &mut Walks<'_, '_>) -> (Option<ExecutorCostsError>, Vec<ExecutorCostsError>) {
         match self {
             Self::Costs(part) => walks.walk(*part),
-            Self::Storage { directory } => (StorageCosts::measure(directory, walks).err().map(|error| ExecutorCostsError(error.to_string())), Vec::new()),
+            Self::Storage { directory } => (StorageCosts::measure(directory, walks).err().map(|error| ExecutorCostsError::new(error.to_string())), Vec::new()),
             Self::Convert(form) => (form.measure(walks).err(), Vec::new()),
             Self::HostMemory { readers } => {
                 MemoryCosts::measure(*readers, walks);
@@ -751,6 +751,10 @@ pub fn measure_observed(
     attempting: &mut dyn FnMut(&PointKey) -> Attempt,
     visit: &mut Visit<'_>,
 ) -> Result<Measurement, ExecutorCostsError> {
+    // Keep decoded kernel bundles pinned for the whole measurement run (including
+    // background kernel formation and consecutive Required/Convert/Whole walks)
+    // instead of evicting and re-decoding the ~120 MB bundle between steps.
+    let _planning = seismic::PlanningSession::begin();
     let device = &charges.device();
     let (topology, executor) = (device.topology(), device.info());
     let requests = requests.ordered().collect::<Vec<_>>();
@@ -802,6 +806,13 @@ pub fn measure_observed(
         let (end, failed) = request.measure(&mut walks);
         ended.extend(end);
         failures.extend(failed);
+        if walks.device_lost() {
+            tracing::warn!(
+                request = ?request,
+                "logical device lost during measurement; aborting remaining requests in job"
+            );
+            break;
+        }
     }
     tracing::info!(seconds = deadlines.started.elapsed().as_secs_f64(), "measurement job measured its requests");
     Ok(Measurement { ended, failures, held: walks.held() })

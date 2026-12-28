@@ -56,6 +56,7 @@ mod error;
 mod execution_path;
 mod experts;
 pub use experts::{
+    abort_for_process_exit,
     GroupLend as ExpertGroupLend, ExpertCosts, GroupCost as PromptGroupCost, GroupLayer as PromptGroupLayer, LayerTimeline as PromptLayerTimeline, Span as PromptSpan, StepTimeline as PromptStepTimeline, LayerCost as ExpertLayerCost, LayerExperts,
     RecordedRoutes, RoutedStep, SITE_TERM_NAMES, SiteServed, StepCost as ExpertStepCost, STEP_TRACE as EXPERT_STEP_TRACE, LayerCurve, MissCurve, RoutedRead,
 };
@@ -120,7 +121,7 @@ pub use device_resources::{
     ResourceError, WeakFeatureRef,
 };
 pub use domain::{
-    MEMORY_TRACE, BankHolding, BankResize, BankResized, BankStep, Followed, FrontRegime, MemoryStanding, StreamedVerifyPrior, TwoRowPricing, Yielded, TableResidency, DeviceReader, LoadRoom, MachineReading, DomainError, DomainRequirements, DomainReservation, ExecutorDomain, Unchained,
+    MEMORY_TRACE, BankHolding, BankResize, BankResized, BankStep, DrafterYieldSignal, Followed, FrontRegime, MemoryStanding, PrefixValuation, StreamedVerifyPrior, TwoRowPricing, Yielded, TableResidency, DeviceReader, LoadRoom, MachineReading, DomainError, DomainRequirements, DomainReservation, ExecutorDomain, Unchained,
     ExpertMeasures, LoadCosts, LoadMeasures, ExpertCover, ExpertResidency, ExpertResizes, HeldBy, HostResidency, ThreadHeld, OptionalComponent,
     ExpertTargets, HeadFlight, LaunchDuration, LoadCharge, MemoryRead, MemoryReading, MemoryResponse, NativeFamily, OpenRequirements,
     PendingOperationOutcome, PhysicalDecision, PrimingCompletionFlight, ProgramFamily,
@@ -130,8 +131,8 @@ pub use domain::{
 #[cfg(any(test, feature = "fixtures"))]
 pub use domain::{SlotRelease, StateShrink, StateYield};
 pub use error::{
-    CapacityError, DeviceError, InvariantError, PlanError, ResourceKind, SubmitError,
-    UnstreamedExperts, WeightReadError,
+    CapacityError, DeviceError, InvariantError, PlanError, ResourceKind, ResourceMeasure,
+    SubmitError, UnstreamedExperts, WeightReadError,
 };
 pub use execution_path::ExecutionPath;
 pub use inventory::kernel_inventory;
@@ -170,7 +171,7 @@ pub use operation::{
 };
 pub use two_row::{BuiltForm, CHAINED_ROWS, FrontGrant, FrontPass, TwoRowDecode, fronted_requests};
 pub use operators::routed::{
-    Expansion, ExpertScales, GeneralRoutedBinding, GeneralRoutedScales, GeneralRoutedShape,
+    Expansion, ExpertScale, ExpertScales, GeneralRoutedBinding, GeneralRoutedScales, GeneralRoutedShape,
 };
 pub use operators::short_conv::{ShortConvBinding, ShortConvShape};
 pub use operators::state_space::{StateSpaceBinding, StateSpaceScales, StateSpaceShape};
@@ -178,8 +179,8 @@ pub use operators::vision::{VisionEntry, VisionKernel};
 pub use planning::{
     growth_target,
     ArtifactComponent, ArtifactComponentKind, AssessmentFit, AssessmentFitVerdict,
-    AssessmentGraphResourceBounds, AssessmentHeaderBounds, AssessmentMemoryBounds, TargetGraphBounds, UndraftedBounds, VisionGraphBounds,
-    AssessmentMemoryCharge, AssessmentMemoryTerms, AttentionBinding, AttentionShape, StoreDemands, device_supports_streamed_experts, prompt_places_at,
+    AssessmentGraphResourceBounds, AssessmentHeaderBounds, AssessmentMemoryBounds, TargetGraphBounds, UndraftedBounds, VisionGraphBounds, VisionGraphRuntimeBounds,
+    AssessmentMemoryCharge, AssessmentMemoryTerms, AttentionBinding, AttentionShape, MeshRankOverhead, StoreDemands, device_supports_streamed_experts, prompt_places_at,
     RoundingArgs,
     BackendPlan,
     BankAllocation, BankBinding, BankSubstrate, BankTier, ConveyorCarrier, ExpertBankPlan, Holding, HostTier, StoredPart, StoredStack,
@@ -187,10 +188,10 @@ pub use planning::{
     ConvolutionBinding, ConvolvedLayerBinding, CorrectorBinding, CorrectorLayerBinding,
     DenseBinding, DenseBranchBinding, DenseScales, DeviceProcessBytes, DraftBlockBinding,
     bank_growth_device_claim_bytes, device_claim_bytes_for_allocations,
-    DraftProgramPlan, DrafterProgramPlan, DraftWidths,
+    DraftProgramPlan, DraftShortlist, DrafterProgramPlan, DraftWidths,
     BankForm, ChargedDraft, EmbeddingBinding, ExecutionPlan, ExecutionPlanDraft, ExecutionPlanner, FeaturesBinding, FloorForms, HeldForm, HeldBound, HeldCharge, Placed, Unplaced, WeightBound,
     FeedForwardProgramSlot, FlightDepth, GraphSlots, HeadBinding, HeadProgramPlan, HostProcessBytes,
-    CandidatePool, CandidatesBinding, HostTablePlan, ImportProgramSlot, IndexerBinding,
+    CandidatePool, CandidatesBinding, HostTablePlan, ImportPlan, ImportProgramSlot, IndexerBinding,
     LowRankQueryBinding, PickedBinding,
     PooledBinding, MAX_DRAFT_PROPOSALS, MAX_IMAGE_CELLS, MarkovBinding,
     MixerProgramSlot, ModelLoadPlan, NGramBinding, NGramGateForm, NGramTaps, NoBank, MemoryBudget, MeshBudget, PlanForm, StoreBudget, WholeFit, NativeGraphCharge, ParallelBinding,
@@ -213,7 +214,7 @@ pub fn head_admitted(definition: &magnitude_family_contracts::ModelDefinition) -
 pub use residency::{
     ComponentLoader, ImportArtifactTensor, ResidentWeight, Stored, StoredTensor, WeightImportError,
 };
-pub use experts::LoadPools;
+pub use experts::{LoadComplete, LoadPools};
 pub use residency::{ImportReport, ResidencyStore};
 pub use storage_thread::Releases;
 pub use resident_weights::{

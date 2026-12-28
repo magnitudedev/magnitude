@@ -66,7 +66,7 @@
 // The rotated pairs: P of them over the leading columns, or the trailing ones
 // (RT = 1, from S); half-split, or adjacent (RA = 1).
 #define SCORE_ROTARY \
-    rotary_layout(uint(SEISMIC_DIM_P), SEISMIC_STATIC_RT != 0 ? uint(SEISMIC_DIM_S) : 0u, SEISMIC_STATIC_RA != 0)
+    rotary_layout(uint(SEISMIC_DIM_P), SEISMIC_STATIC_RT != 0 ? uint(SEISMIC_DIM_S) : 0u, SEISMIC_STATIC_RA != 0 ? 1u : 0u)
 
 void indexer_score_prepare_head(uint64_t query, uint64_t row, uint head, uint dst_head, bool store,
     rotary_turns turns, rounding_t trained, float epsilon, uint lane) {

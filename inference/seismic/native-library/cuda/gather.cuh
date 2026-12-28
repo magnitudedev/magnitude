@@ -40,6 +40,9 @@ template <u32 LOW, u32 HIGH, class C, class K> struct GatherRows16<rows16::detai
 template <class G, class K> struct GatherRows16<rows16::detail::Grid<G, K>> {
     static constexpr bool value = true;
 };
+template <int PLANES, int RES_BITS, u32 GRID, class K> struct GatherRows16<rows16::detail::Trellis<PLANES, RES_BITS, GRID, K>> {
+    static constexpr bool value = true;
+};
 
 // `gather_row`'s visit by the participants `start`, `start + step`, ... (a
 // static member, which argument-dependent lookup does not reach).

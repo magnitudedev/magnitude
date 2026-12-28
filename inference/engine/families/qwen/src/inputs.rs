@@ -67,13 +67,9 @@ impl ModelInputAdapter for QwenInputAdapter {
         if !token_plan.layout().spans().is_empty() {
             return Err(InputPreparationError::InputAlignment);
         }
-        let (tokens, _) = token_plan.into_parts();
+        let (tokens, _, media_slots) = token_plan.into_parts();
         if media.is_empty() {
-            if self.image_tokens.is_some_and(|markers| {
-                tokens
-                    .iter()
-                    .any(|token| [markers.image, markers.start, markers.end].contains(token))
-            }) {
+            if !media_slots.is_empty() || tokens.len() > i32::MAX as usize {
                 return Err(InputPreparationError::InputAlignment);
             }
             let continuation = tokens.len();
@@ -103,6 +99,9 @@ impl ModelInputAdapter for QwenInputAdapter {
         if images.len() > MAX_IMAGES_PER_REQUEST {
             return Err(InputPreparationError::VisionGeometry);
         }
+        if media_slots.len() != images.len() {
+            return Err(InputPreparationError::InputAlignment);
+        }
         let merge = usize::try_from(vision.preprocessing.merge)
             .ok()
             .filter(|value| *value > 0)
@@ -124,81 +123,47 @@ impl ModelInputAdapter for QwenInputAdapter {
             .ok_or(InputPreparationError::VisionGeometry)?;
         let mut expanded = Vec::with_capacity(tokens.len());
         let mut source_boundaries = Vec::with_capacity(tokens.len() + 1);
-        let (mut source, mut image) = (0usize, 0usize);
-        while source < tokens.len() {
-            let token = tokens[source];
-            if token == markers.start {
-                let [t, h, w] = images
-                    .get(image)
-                    .ok_or(InputPreparationError::InputAlignment)?
-                    .grid;
-                if tokens.get(source + 1) != Some(&markers.image)
-                    || tokens.get(source + 2) != Some(&markers.end)
-                {
-                    return Err(InputPreparationError::InputAlignment);
-                }
-                let count = t
-                    .checked_mul(h)
-                    .and_then(|value| value.checked_mul(w))
-                    .map(|value| value / merge_area)
-                    .ok_or(InputPreparationError::VisionGeometry)?;
-                source_boundaries.push(expanded.len());
-                expanded.push(markers.start);
-                source_boundaries.push(expanded.len());
-                expanded.extend(std::iter::repeat_n(markers.image, count));
-                source_boundaries.push(expanded.len());
-                expanded.push(markers.end);
-                source += 3;
-                image += 1;
-            } else if token == markers.image || token == markers.end {
-                return Err(InputPreparationError::InputAlignment);
-            } else {
-                source_boundaries.push(expanded.len());
-                expanded.push(token);
-                source += 1;
-            }
-        }
-        source_boundaries.push(expanded.len());
-        if image != images.len() || expanded.len() > i32::MAX as usize {
-            return Err(InputPreparationError::InputAlignment);
-        }
-        let mut coordinates = Vec::with_capacity(expanded.len());
+        let mut coordinates = Vec::with_capacity(tokens.len());
         let mut vision_inputs = BTreeMap::new();
         let mut spans = Vec::with_capacity(images.len());
-        let (mut cursor, mut rotary) = (0usize, 0usize);
-        for crop in images {
+        let (mut source, mut rotary) = (0usize, 0usize);
+        for (slot, crop) in media_slots.iter().zip(images) {
+            while source < slot.start {
+                source_boundaries.push(expanded.len());
+                expanded.push(tokens[source]);
+                let pos =
+                    i32::try_from(rotary).map_err(|_| InputPreparationError::InputAlignment)?;
+                coordinates.push([pos; 3]);
+                rotary += 1;
+                source += 1;
+            }
+            if tokens.get(slot.clone()) != Some(&[markers.start, markers.image, markers.end][..]) {
+                return Err(InputPreparationError::InputAlignment);
+            }
             let [t, h, w] = crop.grid;
             let patches = t
                 .checked_mul(h)
                 .and_then(|value| value.checked_mul(w))
                 .ok_or(InputPreparationError::VisionGeometry)?;
             let count = patches / merge_area;
-            let start = expanded[cursor..]
-                .iter()
-                .position(|token| *token == markers.image)
-                .map(|offset| cursor + offset)
-                .ok_or(InputPreparationError::InputAlignment)?;
-            let end = start
-                .checked_add(count)
-                .filter(|end| *end < expanded.len())
-                .ok_or(InputPreparationError::InputAlignment)?;
-            if start == 0
-                || expanded[start - 1] != markers.start
-                || expanded[end] != markers.end
-                || expanded[start..end]
-                    .iter()
-                    .any(|token| *token != markers.image)
-            {
-                return Err(InputPreparationError::InputAlignment);
-            }
-            let base = rotary
-                .checked_add(start - cursor)
-                .ok_or(InputPreparationError::InputAlignment)?;
+
+            source_boundaries.push(expanded.len());
+            expanded.push(markers.start);
+            let start_pos =
+                i32::try_from(rotary).map_err(|_| InputPreparationError::InputAlignment)?;
+            coordinates.push([start_pos; 3]);
+            rotary += 1;
+
+            let span_start = expanded.len();
+            source_boundaries.push(span_start);
+            expanded.extend(std::iter::repeat_n(markers.image, count));
+            let span_end = expanded.len();
+
+            let base = rotary;
             let next_rotary = base
                 .checked_add(t.max(h / merge).max(w / merge))
                 .filter(|value| *value <= i32::MAX as usize)
                 .ok_or(InputPreparationError::InputAlignment)?;
-            coordinates.extend((rotary..base).map(|value| [value as i32; 3]));
             for row in 0..h / merge {
                 for col in 0..w / merge {
                     coordinates.push([base as i32, (base + row) as i32, (base + col) as i32]);
@@ -206,8 +171,8 @@ impl ModelInputAdapter for QwenInputAdapter {
             }
             let identity = image_crop_identity(&processor, &crop);
             spans.push(InputSpan {
-                start,
-                end,
+                start: span_start,
+                end: span_end,
                 identity: identity.clone(),
                 boundaries: BoundaryRule::Causal,
                 language_history: false,
@@ -221,16 +186,29 @@ impl ModelInputAdapter for QwenInputAdapter {
                 )?);
             }
             rotary = next_rotary;
-            cursor = end;
+
+            source_boundaries.push(expanded.len());
+            expanded.push(markers.end);
+            let end_pos =
+                i32::try_from(rotary).map_err(|_| InputPreparationError::InputAlignment)?;
+            coordinates.push([end_pos; 3]);
+            rotary += 1;
+
+            source = slot.end;
         }
-        if expanded[cursor..].contains(&markers.image) {
+        while source < tokens.len() {
+            source_boundaries.push(expanded.len());
+            expanded.push(tokens[source]);
+            let pos = i32::try_from(rotary).map_err(|_| InputPreparationError::InputAlignment)?;
+            coordinates.push([pos; 3]);
+            rotary += 1;
+            source += 1;
+        }
+        source_boundaries.push(expanded.len());
+        if expanded.len() > i32::MAX as usize || rotary > i32::MAX as usize {
             return Err(InputPreparationError::InputAlignment);
         }
-        let continuation = rotary
-            .checked_add(expanded.len() - cursor)
-            .filter(|value| *value <= i32::MAX as usize)
-            .ok_or(InputPreparationError::InputAlignment)?;
-        coordinates.extend((rotary..continuation).map(|value| [value as i32; 3]));
+        let continuation = rotary;
         let layout = InputLayout::new(expanded.len(), spans)
             .map_err(|_| InputPreparationError::InputAlignment)?;
         PreparedModelInput::new(

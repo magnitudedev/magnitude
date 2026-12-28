@@ -1,5 +1,5 @@
 import { generateKeyPairSync } from 'node:crypto'
-import { Deferred, Effect, Option, Ref, Schema, Scope, Stream } from "effect"
+import { Deferred, Effect, Fiber, Option, Ref, Schema, Scope, Stream } from "effect"
 import { UpdateManifest, PublisherKeyId, signUpdateManifest } from "../../../release/src/hosted-update/manifest"
 import { PreparedUpdateStore, PreparedUpdateFailed, UpdatePreferences, UpdatePreferencesFailed, type PreparedUpdate, type UnattendedHold } from "@magnitudedev/daemon-management/desktop-native"
 import { describe, expect, it } from "vitest"
@@ -284,6 +284,75 @@ describe("application-owned updates", () => {
       yield* checked(update)
       expect((yield* update.state).transfer).toEqual({ _tag: "Available", version: newer.version, bytes: newer.bytes, failed: Option.some("install") })
       expect(yield* Ref.get(downloads)).toEqual([])
+    })))
+    it("supersedes a failed channel update on retry when a newer release is available", () => run(Effect.gen(function* () {
+      const { update, downloads } = yield* owner({ auto: false, installation: { _tag: "Failed", kind: "install", reason: "Old installer failed" }, offers: yield* Ref.make(Option.some(newer)) })
+      expect((yield* update.state).transfer._tag).toBe("InstallationFailed")
+      const outcome = yield* update.prepareInstall
+      expect(outcome).toBe("Superseding")
+      yield* update.changes.pipe(Stream.filter(state => state.transfer._tag === "Ready" && state.transfer.version === newer.version), Stream.take(1), Stream.runDrain)
+      expect(yield* Ref.get(downloads)).toEqual([newer.version])
+    })))
+    it("retries the failed prepared update when no newer release is available or check fails", () => run(Effect.gen(function* () {
+      const { update, downloads } = yield* owner({ auto: false, installation: { _tag: "Failed", kind: "install", reason: "Transient lock" }, offers: yield* Ref.make(Option.some(candidate)) })
+      const outcome = yield* update.prepareInstall
+      expect(outcome).toBe("Restart")
+      expect(yield* Ref.get(downloads)).toEqual([])
+    })))
+    it("downloads the newer release when a concurrent check transitions InstallationFailed to Available under autoDownload=false", () => run(Effect.gen(function* () {
+      const store = yield* PreparedUpdateStore
+      const prepareCheckStarted = yield* Deferred.make<void>()
+      const releasePrepareCheck = yield* Deferred.make<void>()
+      const downloads = yield* Ref.make<string[]>([])
+      let checkCount = 0
+      const update = yield* makeApplicationUpdate(Option.some({
+        release: candidate,
+        from: Option.some("1.0.0"),
+        installation: { _tag: "Failed", kind: "install", reason: "Old installer failed" },
+      })).pipe(
+        Effect.provideService(PreparedUpdateStore, store),
+        Effect.provideService(UpdatePreferences, prefs(false)),
+        Effect.provideService(ApplicationUpdateSource, {
+          check: () => Effect.gen(function* () {
+            checkCount += 1
+            if (checkCount === 1) {
+              yield* Deferred.succeed(prepareCheckStarted, undefined)
+              yield* Deferred.await(releasePrepareCheck)
+            }
+            return Option.some(newer)
+          }),
+          download: release => Ref.update(downloads, all => [...all, release.version]).pipe(Effect.as("archive")),
+          stage: () => Effect.void,
+        }),
+      )
+      const prepareFiber = yield* Effect.fork(update.prepareInstall)
+      yield* Deferred.await(prepareCheckStarted)
+      yield* update.check("scheduled")
+      yield* waitFor(update, "Available")
+      yield* Deferred.succeed(releasePrepareCheck, undefined)
+      expect(yield* Fiber.join(prepareFiber)).toBe("Superseding")
+      yield* update.changes.pipe(Stream.filter(state => state.transfer._tag === "Ready" && state.transfer.version === newer.version), Stream.take(1), Stream.runDrain)
+      expect(yield* Ref.get(downloads)).toEqual([newer.version])
+    })))
+    it("retries an explicit version switch without superseding it with the channel", () => run(Effect.gen(function* () {
+      const store = yield* PreparedUpdateStore
+      const checkCalls = yield* Ref.make(0)
+      const update = yield* makeApplicationUpdate(Option.some({
+        release: candidate,
+        from: Option.some("1.0.0"),
+        explicit: true,
+        installation: { _tag: "Failed", kind: "install", reason: "Explicit install failed" },
+      })).pipe(
+        Effect.provideService(PreparedUpdateStore, store),
+        Effect.provideService(UpdatePreferences, prefs(true)),
+        Effect.provideService(ApplicationUpdateSource, {
+          check: () => Ref.update(checkCalls, n => n + 1).pipe(Effect.as(Option.some(newer))),
+          download: () => Effect.die("Must not supersede explicit switch"),
+          stage: () => Effect.die("Must not supersede explicit switch"),
+        }),
+      )
+      expect(yield* update.prepareInstall).toBe("Restart")
+      expect(yield* Ref.get(checkCalls)).toBe(0)
     })))
   })
   describe("after an unattended installation failed", () => {

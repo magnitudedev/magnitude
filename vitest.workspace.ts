@@ -8,7 +8,6 @@ export default [
   'packages/release',
   'packages/storage',
   'packages/client-common',
-  'packages/providers',
   'packages/version',
   'cli',
   'packages/utils',

@@ -12,7 +12,7 @@
 // plain device loads of host-rewritten bytes can return stale data within one
 // command buffer.
 
-// <seismic/slab.h> enables `coherent(system)` pointers.
+// <seismic/slab.h> enables `coherent(device)` and `coherent(system)` pointers.
 #include <seismic/slab.h>
 
 #define SYSTEM volatile coherent(system) device
@@ -25,7 +25,7 @@
 #define STREAMING_SYSTEM_READ SYSTEM const int *
 #define STREAMING_DEVICE_WORDS device int *
 #define STREAMING_DEVICE_READ device const int *
-#define STREAMING_ATOMIC_WORDS device atomic_int *
+#define STREAMING_ATOMIC_WORDS coherent(device) device atomic_int *
 #define STREAMING_THREAD thread
 #define STREAMING_AT(handle, index) ((handle) + (index))
 #define STREAMING_GROUP_PARAM threadgroup int *streaming_group
@@ -108,23 +108,28 @@ inline void streaming_device_store(device int *word, int value) {
     *word = value;
 }
 
-inline int streaming_atomic_load(device atomic_int *word) {
-    return atomic_load_explicit(word, memory_order_relaxed);
+// Apple Silicon serves relaxed `atomic_load_explicit` / `atomic_store_explicit`
+// from per-core non-coherent L1 caches, so another threadgroup can observe
+// stale `counters` or `entries` cache lines across cores. Coherent RMWs
+// (`fetch_add(0)` / `exchange`) execute in the coherent L2/SLC controller
+// across every Apple Silicon generation (M1 through M5; see `metal_resident.h`).
+inline int streaming_atomic_load(STREAMING_ATOMIC_WORDS word) {
+    return atomic_fetch_add_explicit(word, 0, memory_order_relaxed);
 }
 
-inline void streaming_atomic_store(device atomic_int *word, int value) {
-    atomic_store_explicit(word, value, memory_order_relaxed);
+inline void streaming_atomic_store(STREAMING_ATOMIC_WORDS word, int value) {
+    atomic_exchange_explicit(word, value, memory_order_relaxed);
 }
 
-inline int streaming_atomic_add(device atomic_int *word, int value) {
+inline int streaming_atomic_add(STREAMING_ATOMIC_WORDS word, int value) {
     return atomic_fetch_add_explicit(word, value, memory_order_relaxed);
 }
 
-inline int streaming_atomic_max(device atomic_int *word, int value) {
+inline int streaming_atomic_max(STREAMING_ATOMIC_WORDS word, int value) {
     return atomic_fetch_max_explicit(word, value, memory_order_relaxed);
 }
 
-inline int streaming_atomic_exchange(device atomic_int *word, int value) {
+inline int streaming_atomic_exchange(STREAMING_ATOMIC_WORDS word, int value) {
     return atomic_exchange_explicit(word, value, memory_order_relaxed);
 }
 

@@ -23,7 +23,9 @@ pub struct DFlash {
     max_verify_proposals: usize,
     budget: DraftBudget,
     adaptive: Option<Arc<DraftLoad>>,
-    defer_prefill_priming: Option<usize>,
+    max_entry_rows: Option<usize>,
+    defer_prefill_priming: bool,
+    history_window: Option<usize>,
 }
 
 impl DFlash {
@@ -41,16 +43,31 @@ impl DFlash {
                 verified: proposals,
             },
             adaptive: None,
-            defer_prefill_priming: None,
+            max_entry_rows: None,
+            defer_prefill_priming: false,
+            history_window: None,
         })
+    }
+    /// Declare the drafter's finite sliding-window bound (e.g. `128` for
+    /// DSpark) derived from `StateResourcePlan::head_window`.
+    pub fn with_history_window(mut self, window: usize) -> Self {
+        self.history_window = Some(window.max(1));
+        self
+    }
+    /// Cap every emitted `Operation::Head` to at most `max_entry_rows` rows
+    /// without deferring prompt-chunk priming.
+    pub fn with_max_entry_rows(mut self, max_entry_rows: usize) -> Self {
+        let cap = max_entry_rows.max(1);
+        self.max_entry_rows = Some(self.max_entry_rows.map_or(cap, |prev| prev.min(cap)));
+        self
     }
     /// Defer prompt-chunk drafter priming until target prefill completes,
     /// accumulating host feature rows across chunks and flushing in batches of
     /// at most `max_entry_rows` so the drafter can stay parked in host RAM
     /// during wide single-stream target prefill.
     pub fn with_deferred_prefill_priming(mut self, max_entry_rows: usize) -> Self {
-        self.defer_prefill_priming = Some(max_entry_rows.max(1));
-        self
+        self.defer_prefill_priming = true;
+        self.with_max_entry_rows(max_entry_rows)
     }
     /// Allow linear verification passes to carry up to `max_verify` proposals
     /// (e.g. `VERIFY_ROWS - 1 = 15` for zero-cost PLD leaf-grafting onto a
@@ -123,6 +140,7 @@ impl Method for DFlash {
             self.max_verify_proposals(),
             self.budget,
             self.adaptive.clone(),
+            self.max_entry_rows,
             self.defer_prefill_priming,
             checkpoint,
         )?))
@@ -136,5 +154,24 @@ impl Method for DFlash {
         if let Some(adaptive) = &self.adaptive {
             adaptive.observe_launch_prices(prices);
         }
+    }
+    fn observe_drafter_yielded(&self, yielded: bool) {
+        if let Some(adaptive) = &self.adaptive {
+            adaptive.set_drafter_yielded(yielded);
+        }
+    }
+    fn observe_cover_reading(&self, cover_reading: bool) {
+        if let Some(adaptive) = &self.adaptive {
+            adaptive.observe_cover_reading(cover_reading);
+        }
+    }
+    fn draft_runtime_stats(&self) -> Option<crate::DraftRuntimeStats> {
+        self.adaptive.as_deref().map(DraftLoad::runtime_stats)
+    }
+    fn is_adaptive_draft(&self) -> bool {
+        self.adaptive.is_some()
+    }
+    fn history_window(&self) -> Option<usize> {
+        self.history_window
     }
 }

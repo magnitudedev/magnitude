@@ -293,7 +293,7 @@ fn check_routed(directory: &Directory, routed: &RoutedFfn, hidden: u64) {
     let router = &routed.router;
     assert_eq!(router.weight.shape, [experts, hidden]);
     assert_eq!(router.score, ScoreFunction::SqrtSoftplus);
-    let ExpertSelection::TopK { bias: Some(bias) } = &router.selection else {
+    let ExpertSelection::TopK { bias: Some(bias), .. } = &router.selection else {
         panic!("selection ranks on a bias");
     };
     assert_eq!(bias.name, "blk.0.exp_probs_b.bias");
@@ -682,4 +682,436 @@ fn set(directory: &mut Directory, name: &str, value: Value) {
         name: name.into(),
         value,
     });
+}
+
+/// Synthetic `deepseek41v` mmproj GGUF directory matching the live
+/// `mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf` metadata and 298-tensor layout.
+fn deepseek41v_projector(target_hidden: u64) -> Directory {
+    use magnitude_artifacts::gguf::{ByteOrder, Encoding, TensorDescriptor};
+    let hidden = 1024u64;
+    let intermediate = 2816u64;
+    let depth = 32u64;
+    let heads = 16u64;
+    let patch = 14u64;
+    let merge = 3u64;
+    let mut tensors = Vec::new();
+    let mut push = |name: String, shape: Vec<u64>, encoding: Encoding| {
+        tensors.push(TensorDescriptor {
+            name,
+            shape,
+            encoding,
+            offset: 0,
+            nbytes: 0,
+        });
+    };
+    push("v.patch_embd.weight".into(), vec![hidden, 3, patch, patch], Encoding::F32);
+    push("v.patch_embd.bias".into(), vec![hidden], Encoding::F32);
+    for i in 0..depth {
+        let p = format!("v.blk.{i}.");
+        push(format!("{p}ln1.weight"), vec![hidden], Encoding::F32);
+        push(format!("{p}attn_qkv.weight"), vec![3 * hidden, hidden], Encoding::BF16);
+        push(format!("{p}attn_qkv.bias"), vec![3 * hidden], Encoding::F32);
+        push(format!("{p}attn_out.weight"), vec![hidden, hidden], Encoding::BF16);
+        push(format!("{p}attn_out.bias"), vec![hidden], Encoding::F32);
+        push(format!("{p}ln2.weight"), vec![hidden], Encoding::F32);
+        push(format!("{p}ffn_gate.weight"), vec![intermediate, hidden], Encoding::BF16);
+        push(format!("{p}ffn_up.weight"), vec![intermediate, hidden], Encoding::BF16);
+        push(format!("{p}ffn_down.weight"), vec![hidden, intermediate], Encoding::BF16);
+    }
+    push("v.post_ln.weight".into(), vec![hidden], Encoding::F32);
+    push("mm.1.weight".into(), vec![target_hidden, hidden * merge * merge], Encoding::BF16);
+    push("mm.1.bias".into(), vec![target_hidden], Encoding::F32);
+    push("mm.2.weight".into(), vec![target_hidden, target_hidden], Encoding::BF16);
+    push("mm.2.bias".into(), vec![target_hidden], Encoding::F32);
+    push("v.token_embd.img_start".into(), vec![target_hidden], Encoding::F32);
+    push("v.image_newline".into(), vec![target_hidden], Encoding::F32);
+    push("v.token_embd.img_end".into(), vec![target_hidden], Encoding::F32);
+    assert_eq!(tensors.len(), 298);
+
+    Directory {
+        version: 3,
+        byte_order: ByteOrder::Little,
+        alignment: 32,
+        data_offset: 0,
+        metadata: vec![
+            gguf::Metadata {
+                name: "general.architecture".into(),
+                value: Value::Scalar(Scalar::String("clip".into())),
+            },
+            gguf::Metadata {
+                name: "general.type".into(),
+                value: Value::Scalar(Scalar::String("mmproj".into())),
+            },
+            gguf::Metadata {
+                name: "clip.has_vision_encoder".into(),
+                value: Value::Scalar(Scalar::Bool(true)),
+            },
+            gguf::Metadata {
+                name: "clip.projector_type".into(),
+                value: Value::Scalar(Scalar::String("deepseek41v".into())),
+            },
+            gguf::Metadata {
+                name: "clip.vision.projection_dim".into(),
+                value: Value::Scalar(Scalar::Unsigned(target_hidden)),
+            },
+            gguf::Metadata {
+                name: "clip.vision.image_size".into(),
+                value: Value::Scalar(Scalar::Unsigned(672)),
+            },
+            gguf::Metadata {
+                name: "clip.vision.patch_size".into(),
+                value: Value::Scalar(Scalar::Unsigned(patch)),
+            },
+            gguf::Metadata {
+                name: "clip.vision.embedding_length".into(),
+                value: Value::Scalar(Scalar::Unsigned(hidden)),
+            },
+            gguf::Metadata {
+                name: "clip.vision.feed_forward_length".into(),
+                value: Value::Scalar(Scalar::Unsigned(intermediate)),
+            },
+            gguf::Metadata {
+                name: "clip.vision.block_count".into(),
+                value: Value::Scalar(Scalar::Unsigned(depth)),
+            },
+            gguf::Metadata {
+                name: "clip.vision.attention.head_count".into(),
+                value: Value::Scalar(Scalar::Unsigned(heads)),
+            },
+            gguf::Metadata {
+                name: "clip.vision.image_mean".into(),
+                value: Value::Array(Array::from(vec![0.5f64, 0.5, 0.5])),
+            },
+            gguf::Metadata {
+                name: "clip.vision.image_std".into(),
+                value: Value::Array(Array::from(vec![0.5f64, 0.5, 0.5])),
+            },
+            gguf::Metadata {
+                name: "clip.vision.attention.layer_norm_epsilon".into(),
+                value: Value::Scalar(Scalar::Float(1e-6)),
+            },
+            gguf::Metadata {
+                name: "clip.use_silu".into(),
+                value: Value::Scalar(Scalar::Bool(true)),
+            },
+            gguf::Metadata {
+                name: "clip.vision.projector.scale_factor".into(),
+                value: Value::Scalar(Scalar::Unsigned(merge)),
+            },
+            gguf::Metadata {
+                name: "clip.vision.image_min_pixels".into(),
+                value: Value::Scalar(Scalar::Unsigned(295_936)),
+            },
+        ],
+        tensors,
+    }
+}
+
+/// Encode an RGB8 image (`pixels`: `height * width * 3` bytes) into a valid PNG.
+fn encode_rgb_png(width: u32, height: u32, pixels: &[u8]) -> Vec<u8> {
+    use flate2::{Compression, write::ZlibEncoder};
+    use std::io::Write;
+    assert_eq!(pixels.len(), (width * height * 3) as usize);
+    fn crc32(bytes: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &byte in bytes {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 {
+                    (crc >> 1) ^ 0xEDB8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
+    }
+    fn push_chunk(out: &mut Vec<u8>, kind: &[u8; 4], body: &[u8]) {
+        out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        let start = out.len();
+        out.extend_from_slice(kind);
+        out.extend_from_slice(body);
+        let crc = crc32(&out[start..]);
+        out.extend_from_slice(&crc.to_be_bytes());
+    }
+    let mut out = Vec::from(*b"\x89PNG\r\n\x1a\n");
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]); // 8-bit truecolor RGB
+    push_chunk(&mut out, b"IHDR", &ihdr);
+    let mut raw = Vec::with_capacity((height as usize) * (1 + width as usize * 3));
+    for y in 0..height as usize {
+        raw.push(0); // filter type None
+        let row_start = y * width as usize * 3;
+        raw.extend_from_slice(&pixels[row_start..row_start + width as usize * 3]);
+    }
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
+    encoder.write_all(&raw).unwrap();
+    let idat = encoder.finish().unwrap();
+    push_chunk(&mut out, b"IDAT", &idat);
+    push_chunk(&mut out, b"IEND", &[]);
+    out
+}
+
+#[test]
+fn deepseek41v_projector_binds_all_298_tensors_and_validates_strictly() {
+    use magnitude_family_contracts::{
+        ActivationDType, CellGridPadding, CellReduction, FEATURE_LAYOUT_END,
+        FEATURE_LAYOUT_ROW_END, FEATURE_LAYOUT_START, VisionActivation, VisionAttentionScale,
+        VisionAttentionSpan, VisionNorm, VisionOperator, VisionResampling, VisionResize,
+        VisionStem, VisionUp,
+    };
+    let target = slice();
+    let target_hidden = integer(&target, "embedding_length");
+    let proj = deepseek41v_projector(target_hidden);
+    let mut id = identity();
+    id.projector = Some(ArtifactIdentity([9; 32]));
+
+    let definition = DeepSeek41Family
+        .inspect(&target, Some(&proj), id.clone())
+        .unwrap();
+    assert_eq!(
+        DeepSeek41Family.media_placeholder(&definition),
+        Some(magnitude_family_deepseek41::IMAGE_PLACEHOLDER)
+    );
+    assert_eq!(DeepSeek41Family.media_placeholder(&inspect(&target).unwrap()), None);
+
+    let vision = definition.vision.as_ref().expect("vision bound");
+    assert_eq!(vision.activation_dtype, ActivationDType::BF16);
+    assert_eq!(vision.hidden, 1024);
+    assert_eq!(vision.output_hidden, target_hidden);
+    assert_eq!(vision.preprocessing.patch, 14);
+    assert_eq!(vision.preprocessing.merge, 3);
+    assert_eq!(vision.preprocessing.resampling, VisionResampling::Bicubic);
+    assert_eq!(
+        vision.preprocessing.resize,
+        VisionResize::FramedTokenBudget {
+            min_pixels: 295_936,
+            max_tokens: 1024,
+        }
+    );
+    assert_eq!(vision.max_cells().unwrap(), 1021);
+    assert_eq!(vision.max_output_rows().unwrap(), 1024);
+    assert_eq!(vision.blocks.len(), 32);
+    assert!(matches!(
+        &vision.stem,
+        VisionStem::Patch {
+            frames,
+            bias: Some(_),
+            positions: None,
+            norm: None,
+            registers: None,
+            register_positions: None,
+        } if frames.len() == 1
+    ));
+    let VisionOperator::Attention(attn) = &vision.blocks[0].operator else {
+        panic!("expected attention");
+    };
+    assert_eq!((attn.heads, attn.kv_heads, attn.width), (16, 16, 64));
+    assert_eq!(attn.rotary.map(|r| r.base), Some(10_000.0));
+    assert_eq!(attn.scale, VisionAttentionScale::InverseSqrtWidth);
+    assert_eq!(attn.span, VisionAttentionSpan::Full);
+    assert!(attn.query_norm.is_none() && attn.key_norm.is_none() && attn.value_norm.is_none());
+    assert!(attn.query.bias.is_some() && attn.key.bias.is_some() && attn.value.bias.is_some());
+    assert!(attn.output.bias.is_some());
+    assert!(matches!(
+        &vision.blocks[0].feedforward.up,
+        VisionUp::Gated { gate, up, limit: None } if gate.bias.is_none() && up.bias.is_none()
+    ));
+    assert_eq!(vision.blocks[0].feedforward.activation, VisionActivation::Silu);
+    assert!(vision.blocks[0].feedforward.down.bias.is_none());
+    assert_eq!(vision.merger.reduction, CellReduction::Interleave);
+    assert_eq!(vision.merger.padding, CellGridPadding::ZeroPad);
+    assert!(matches!(
+        &vision.merger.norm,
+        Some(VisionNorm::Rms { weight: Some(w), epsilon }) if w.name == "v.post_ln.weight" && (*epsilon - 1e-6).abs() < 1e-12
+    ));
+    assert_eq!(vision.merger.stages.len(), 2);
+    assert_eq!(vision.merger.stages[0].activation, Some(VisionActivation::GeluErf));
+    assert_eq!(vision.merger.stages[1].activation, None);
+    let framing = vision.merger.framing.as_ref().expect("learned framing bound");
+    assert_eq!(framing.start.as_ref().unwrap().name, "v.token_embd.img_start");
+    assert_eq!(framing.row_end.as_ref().unwrap().name, "v.image_newline");
+    assert_eq!(framing.end.as_ref().unwrap().name, "v.token_embd.img_end");
+
+    // Verify single-owner framing & asymmetric geometry law:
+    // 1. Nominal 672x672 -> [1, 48, 48] patches -> [16, 16] cells -> 16*17 + 2 = 274 rows.
+    assert_eq!(vision.cell_grid([1, 48, 48]).unwrap(), [16, 16]);
+    assert_eq!(vision.output_rows([1, 48, 48]).unwrap(), 274);
+    // 2. Transposed cell grids: 2x6 cells (12 cells -> 16 rows) vs 6x2 cells (12 cells -> 20 rows).
+    assert_eq!(vision.cell_count([1, 6, 18]).unwrap(), 12);
+    assert_eq!(vision.cell_count([1, 18, 6]).unwrap(), 12);
+    assert_eq!(vision.output_rows([1, 6, 18]).unwrap(), 16);
+    assert_eq!(vision.output_rows([1, 18, 6]).unwrap(), 20);
+    // 3. Exact layout sequence for a 2x3 cell grid (e.g. [1, 4, 7] non-multiple-of-3 patches):
+    //    [START, 0, 1, 2, ROW_END, 3, 4, 5, ROW_END, END]
+    assert_eq!(
+        vision.feature_layout([1, 4, 7]).unwrap().unwrap(),
+        vec![
+            FEATURE_LAYOUT_START,
+            0, 1, 2, FEATURE_LAYOUT_ROW_END,
+            3, 4, 5, FEATURE_LAYOUT_ROW_END,
+            FEATURE_LAYOUT_END,
+        ]
+    );
+    // 4. Asymmetric non-multiple-of-3 merge_order on [1, 4, 5] patches -> 2x2 cells:
+    //    cell (0,0) reads rows 0..3, cols 0..3 -> 9 real patches
+    //    cell (0,1) reads rows 0..3, cols 3..5 -> 6 real + 3 right zero-pads (-1)
+    //    cell (1,0) reads row 3, cols 0..3 -> 3 real + 6 bottom zero-pads (-1)
+    //    cell (1,1) reads row 3, cols 3..5 -> 2 real + 7 zero-pads (-1)
+    let order = vision.merge_order([1, 4, 5], &(0..20).collect::<Vec<_>>(), 4).unwrap();
+    assert_eq!(order.len(), 36);
+    assert_eq!(&order[0..9], &[0, 1, 2, 5, 6, 7, 10, 11, 12]);
+    assert_eq!(&order[9..18], &[3, 4, -1, 8, 9, -1, 13, 14, -1]);
+    assert_eq!(&order[18..27], &[15, 16, 17, -1, -1, -1, -1, -1, -1]);
+    assert_eq!(&order[27..36], &[18, 19, -1, -1, -1, -1, -1, -1, -1]);
+
+    // 5. CPU cell bound (`bound_cells(256)`): max_tokens drops to 259, class_output_rows(256) == 259.
+    let mut cpu_bounded = vision.clone();
+    cpu_bounded.bound_cells(256).unwrap();
+    assert_eq!(cpu_bounded.max_cells().unwrap(), 256);
+    assert_eq!(cpu_bounded.max_output_rows().unwrap(), 259);
+    assert_eq!(cpu_bounded.class_output_rows(256).unwrap(), 259);
+
+    // 6. Strict metadata & tensor rejection:
+    let mut unknown_key = proj.clone();
+    set(
+        &mut unknown_key,
+        "clip.vision.unknown_flag",
+        Value::Scalar(Scalar::Bool(true)),
+    );
+    assert!(DeepSeek41Family.inspect(&target, Some(&unknown_key), id.clone()).is_err());
+
+    let mut wrong_silu = proj.clone();
+    set(&mut wrong_silu, "clip.use_silu", Value::Scalar(Scalar::Bool(false)));
+    assert!(DeepSeek41Family.inspect(&target, Some(&wrong_silu), id.clone()).is_err());
+
+    let mut foreign = proj.clone();
+    set(
+        &mut foreign,
+        "clip.projector_type",
+        Value::Scalar(Scalar::String("glm5v".into())),
+    );
+    assert!(DeepSeek41Family.inspect(&target, Some(&foreign), id.clone()).is_err());
+
+    let mut wrong_width = proj.clone();
+    set(
+        &mut wrong_width,
+        "clip.vision.projection_dim",
+        Value::Scalar(Scalar::Unsigned(target_hidden + 64)),
+    );
+    assert!(DeepSeek41Family.inspect(&target, Some(&wrong_width), id.clone()).is_err());
+
+    let mut missing_sentinel = proj.clone();
+    missing_sentinel.tensors.retain(|t| t.name != "v.image_newline");
+    assert!(DeepSeek41Family.inspect(&target, Some(&missing_sentinel), id).is_err());
+}
+
+#[test]
+fn deepseek41v_input_adapter_handles_interleaved_repeated_transposed_and_text_only() {
+    use magnitude_artifacts::{BoundaryRule, ImageProcessor, InputLayout, TokenId};
+    use magnitude_family_contracts::{MarkerTokens, TokenPlan};
+
+    struct Markers;
+    impl MarkerTokens for Markers {
+        fn marker(&self, text: &str) -> Result<TokenId, magnitude_family_contracts::FamilyError> {
+            assert_eq!(text, magnitude_family_deepseek41::IMAGE_PLACEHOLDER);
+            Ok(TokenId(129_264))
+        }
+    }
+
+    let target = slice();
+    let target_hidden = integer(&target, "embedding_length");
+    let proj = deepseek41v_projector(target_hidden);
+    let mut id = identity();
+    id.projector = Some(ArtifactIdentity([11; 32]));
+    let definition = DeepSeek41Family.inspect(&target, Some(&proj), id).unwrap();
+    let vision = definition.vision.as_ref().unwrap();
+    let adapter = DeepSeek41Family.input_adapter(&definition, &Markers).unwrap();
+    let processor = ImageProcessor::new(vision.image_processor_config().unwrap()).unwrap();
+
+    // 1. Text-only control with projector attached: unchanged absolute positions, zero spans/vision.
+    let text_tokens = vec![TokenId(10), TokenId(20), TokenId(30)];
+    let text_plan = TokenPlan::new(
+        text_tokens.clone(),
+        InputLayout::new(text_tokens.len(), Vec::new()).unwrap(),
+    )
+    .unwrap();
+    let prepared_text = adapter.prepare(&definition, text_plan, &[]).unwrap();
+    assert_eq!(prepared_text.tokens(), &text_tokens);
+    assert!(prepared_text.layout().spans().is_empty());
+    assert!(prepared_text.vision().is_empty());
+    assert_eq!(prepared_text.coordinates(), &[[0, 0, 0], [1, 1, 1], [2, 2, 2]]);
+
+    // 2. Transposed pair + repeated image interleaved with text: [img_wide, text, img_tall, text, img_wide].
+    //    img_wide = 840x420 -> 60x30 patches -> 20x10 cells (200 cells -> 10*(20+1)+2 = 212 rows)
+    //    img_tall = 420x840 -> 30x60 patches -> 10x20 cells (200 cells -> 20*(10+1)+2 = 222 rows)
+    let wide_pixels = vec![200u8; 840 * 420 * 3];
+    let tall_pixels = vec![50u8; 420 * 840 * 3];
+    let wide_png = encode_rgb_png(840, 420, &wide_pixels);
+    let tall_png = encode_rgb_png(420, 840, &tall_pixels);
+
+    let media = processor
+        .prepare(&[wide_png.clone(), tall_png, wide_png])
+        .unwrap();
+    let img_tok = TokenId(129_264);
+    let prompt = vec![
+        TokenId(1),
+        img_tok, // slot 0: wide (212 rows)
+        TokenId(2),
+        img_tok, // slot 1: tall (222 rows)
+        TokenId(3),
+        img_tok, // slot 2: wide again (212 rows, shared identity!)
+        TokenId(4),
+    ];
+    let plan = TokenPlan::with_media_slots(
+        prompt.clone(),
+        InputLayout::new(prompt.len(), Vec::new()).unwrap(),
+        vec![1..2, 3..4, 5..6],
+    )
+    .unwrap();
+    let prepared = adapter.prepare(&definition, plan, &[media]).unwrap();
+
+    // Cached feature reuse: only 2 distinct vision inputs for 3 occurrences!
+    assert_eq!(prepared.vision().len(), 2);
+    let spans = prepared.layout().spans();
+    assert_eq!(spans.len(), 3);
+    assert_eq!(spans[0].identity, spans[2].identity);
+    assert_ne!(spans[0].identity, spans[1].identity);
+    // Exact asymmetric span lengths: wide=212, tall=222, wide=212.
+    assert_eq!(spans[0].start..spans[0].end, 1..213);
+    assert_eq!(spans[1].start..spans[1].end, 214..436);
+    assert_eq!(spans[2].start..spans[2].end, 437..649);
+    assert!(spans.iter().all(|s| s.boundaries == BoundaryRule::Causal));
+    // Total expanded tokens: 4 text tokens + 212 + 222 + 212 = 650.
+    assert_eq!(prepared.tokens().len(), 650);
+    assert_eq!(prepared.continuation(), 650);
+    // Repeated image occurrences receive distinct sequential decoder coordinates (never reused!).
+    assert_eq!(prepared.coordinates()[spans[0].start], [1, 1, 1]);
+    assert_eq!(prepared.coordinates()[spans[2].start], [437, 437, 437]);
+    // Every position inside each image span carries <｜deepseek_image｜>.
+    for span in spans {
+        assert!(prepared.tokens()[span.start..span.end].iter().all(|&t| t == img_tok));
+    }
+    // Prompt position mapping aligns every original token boundary accurately.
+    assert_eq!(prepared.prompt_position_row(0), Some(0));
+    assert_eq!(prepared.prompt_position_row(1), Some(1));
+    assert_eq!(prepared.prompt_position_row(2), Some(213));
+    assert_eq!(prepared.prompt_position_row(3), Some(214));
+    assert_eq!(prepared.prompt_position_row(4), Some(436));
+    assert_eq!(prepared.prompt_position_row(5), Some(437));
+    assert_eq!(prepared.prompt_position_row(6), Some(649));
+    assert_eq!(prepared.prompt_position_row(7), Some(650));
+
+    // Verify patch raster rotary coordinates [row, col] on the wide image [1, 30, 60].
+    let wide_vision = &prepared.vision()[&spans[0].identity];
+    assert_eq!(wide_vision.grid(), [1, 30, 60]);
+    let coords = wide_vision.spatial().attention_coordinates();
+    assert_eq!(coords.len(), 30 * 60);
+    assert_eq!(coords[0], [0, 0]);
+    assert_eq!(coords[1], [0, 1]);
+    assert_eq!(coords[59], [0, 59]);
+    assert_eq!(coords[60], [1, 0]);
+    assert_eq!(coords[30 * 60 - 1], [29, 59]);
 }

@@ -36,7 +36,7 @@ extern "C" __global__ void routed_route_ordered_stage(SEISMIC_KERNEL_PARAMS) {
                                   SEISMIC_RESULT_0_STRIDE_0, SEISMIC_RESULT_0_STRIDE_1);
 }
 
-extern "C" __global__ void routed_route_ordered_gemv(SEISMIC_KERNEL_PARAMS) {
+extern "C" __global__ __launch_bounds__(256, 2) void routed_route_ordered_gemv(SEISMIC_KERNEL_PARAMS) {
     extern __shared__ uint4 dynamic_shared[];
     const Raw raw = MAKE_RAW;
     const element::Out<element::F32> logits_out = element::out_over_scratch<element::F32>(SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_LOGITS));

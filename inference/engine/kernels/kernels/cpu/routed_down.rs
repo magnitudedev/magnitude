@@ -19,22 +19,25 @@ fn routed_down_rows<L: Isa, E: Elements>(_l: L, cx: &Context<'_, E>, group: [u64
     let blocks = seismic::cpu::quant::blocks(f);
     let quantized = (cx.param_int8() == 1)
         .then(|| unsafe { cx.scratch_quantized().slice::<seismic::cpu::quant::Q8Block>(0, m * k * blocks) });
-    let (routes, weights, down) = (cx.arg_routes(), cx.arg_weights(), cx.arg_expert_down());
+    let (routes, weights, down, down_scale) =
+        (cx.arg_routes(), cx.arg_weights(), cx.arg_expert_down(), cx.arg_down_scale());
     let tier = cx.arg_tier_down();
     let sources = cx.arg_sources();
-    let record = |slot: usize| routed::decode_source(cx.dim_xs(), || sources.get([0, row, slot]), routes.get([row, slot]));
     let mut selected = [0.0f32; projection::MAX_ROWS];
     let mut projected = [0.0f32; projection::MAX_ROWS];
     let (selected, projected) = (&mut selected[..columns.len()], &mut projected[..columns.len()]);
     for slot in 0..k {
         let choice = row * k + slot;
+        let expert = routes.get([row, slot]);
         // A choice its slot map names no record for reads none: a zero
         // projection.
-        match record(slot) {
+        match routed::decode_source(cx.dim_xs(), || sources.get([0, row, slot]), expert) {
             Some(place) => {
                 let down = place.of(&down, &tier);
                 let q8 = quantized.map(|q8| &q8[choice * blocks..(choice + 1) * blocks]);
                 projection::project_arithmetic(&down, columns.start, &staged[choice * f..(choice + 1) * f], q8, projected);
+                routed::expert_scale(cx.dim_ds(), cx.dim_dr(), |e, r| down_scale.get([e, r]), expert)
+                    .apply(columns.start, projected);
             }
             None => projected.fill(0.0),
         }

@@ -147,12 +147,13 @@ extern "C" __global__ void routed_stage_host(SEISMIC_KERNEL_PARAMS) {
     const int stage_base = s_stage_base;
 
     // Single shared publication tail on CTA 0: writes `back_sources`,
-    // `file_sources`, and (when waking `DecodeReactor`) `front_sources_host`,
-    // then either self-gates `land_gate` (`s_flags == 0`) or publishes
-    // `ready_slot` (`s_flags != 0`).
+    // `file_sources`, and (when waking `DecodeReactor` for DMA/file work)
+    // `front_sources_host`, then either self-gates `land_gate` (`s_flags == 0`)
+    // or publishes `ready_slot` (`s_flags != 0`).
     if (blockIdx.x == 0) {
         const int mask_hits = s_mask_hits;
-        const bool publish_host = (s_flags != 0);
+        const bool publish_host =
+            (s_flags & (SEISMIC_CONST_READY_FLAG_FILE_PENDING | SEISMIC_CONST_READY_FLAG_CE_DMA)) != 0;
         for (unsigned c = threadIdx.x; c < choices; c += blockDim.x) {
             const u64 f_at = u64(c / K) * SEISMIC_FRONT_SOURCES_STRIDE_1 + u64(c % K) * SEISMIC_FRONT_SOURCES_STRIDE_2;
             const u64 b_at = u64(c / K) * SEISMIC_BACK_SOURCES_STRIDE_1 + u64(c % K) * SEISMIC_BACK_SOURCES_STRIDE_2;
@@ -214,6 +215,8 @@ extern "C" __global__ void routed_stage_host(SEISMIC_KERNEL_PARAMS) {
                 streaming_store(ready + seq_idx, static_cast<int>(q & 0xFFFFFFFFull));
                 streaming_store(ready + seq_idx + 1, static_cast<int>(q >> 32));
                 streaming_store(ready + SEISMIC_CONST_READY_RING_FLAGS * SEISMIC_READY_SLOT_STRIDE_0, s_flags);
+                streaming_store(ready + SEISMIC_CONST_READY_RING_STAGE_COUNT * SEISMIC_READY_SLOT_STRIDE_0,
+                                static_cast<int>(stage_count));
                 streaming_store_u64_release(
                     ready + SEISMIC_CONST_READY_RING_READY_GEN * SEISMIC_READY_SLOT_STRIDE_0, gen);
             }

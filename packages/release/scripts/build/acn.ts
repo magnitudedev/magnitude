@@ -12,7 +12,7 @@ import {
 } from "../../../../scripts/release-target"
 import { Effect } from "effect"
 import { BunContext } from "@effect/platform-bun"
-import { patchWindowsExecutableMetadata, run, windowsExecutableResources } from "./common"
+import { bunCompileExecArgvFlag, patchWindowsExecutableMetadata, run, windowsExecutableResources } from "./common"
 import { ACN_EXECUTABLE_NAME } from "../../src/executables"
 import { compileAppleBun, runAppleBuild } from "../apple/compile-bun"
 import { signWindowsCode } from "./windows-signing"
@@ -88,6 +88,7 @@ export const buildAcnBinary = async (target: string): Promise<string> => {
       "build",
       resolve(PROJECT_ROOT, "packages/acn/src/binary.ts"),
       "--compile",
+      bunCompileExecArgvFlag(),
       `--target=${target}`,
       `--outfile=${binary}`,
       ...resources,

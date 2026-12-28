@@ -346,6 +346,48 @@ struct GroupRms {
     }
 };
 
+// Static 256-lane basis rotation wrapper (`0`: identity, `1`: universal fixed
+// RHT256_NEG_MASK, `2`: pure WHT256) applied in-simdgroup during staging.
+template <uint RHT_, typename In>
+struct RhtIn {
+    typedef typename In::activation activation;
+    static constant constexpr uint RHT_MODE = RHT_;
+    static constant constexpr uint parts = 8;
+    In in;
+    uint groups() const { return in.groups(); }
+    uint width() const { return in.width(); }
+    float epsilon() const { return in.epsilon(); }
+    float squares(uint m, uint group, uint part, uint lane) const { return in.squares(m, group, part, lane); }
+    void ordered_inverses(uint m_rows, threadgroup float *inverses, uint sg, uint lane, uint simdgroups,
+        uint row_offset = 0u) const {
+        in.ordered_inverses(m_rows, inverses, sg, lane, simdgroups, row_offset);
+    }
+    void ordered_inverses_sram(uint m_rows, threadgroup float *inverses, threadgroup float *sram, uint sram_floats,
+        uint sg, uint lane, uint simdgroups) const {
+        in.ordered_inverses_sram(m_rows, inverses, sram, sram_floats, sg, lane, simdgroups);
+    }
+    void load8(uint m, uint k, float inverse, thread float4 &even, thread float4 &odd) const {
+        in.load8(m, k, inverse, even, odd);
+    }
+};
+
+template <typename In>
+struct rht_mode_of {
+    static constant constexpr uint value = 0u;
+};
+template <uint RHT_, typename In>
+struct rht_mode_of<RhtIn<RHT_, In>> {
+    static constant constexpr uint value = RHT_;
+};
+
+template <uint RHT_, typename In>
+inline auto with_rht(In in) {
+    if constexpr (RHT_ == 0u)
+        return in;
+    else
+        return RhtIn<RHT_, In>{in};
+}
+
 // The operand recipe of a product over the weights whose `operands(W)` are
 // `RECIPES`, which the rows they share all take:
 //   0 = rounded A, 1 = NVFP4 amax/6, 2 = NVFP4 four-over-six MAE, 3 = MXFP8.

@@ -30,8 +30,9 @@ void block_attn_res_mix() {
             sq = seismic_fma_rn(v, v, sq);
             dot = seismic_fma_rn(qv, v, dot);
         }
-        const float total_sq = reduce_group_sum(sq, 0u);
-        const float total_dot = reduce_group_sum(dot, 0u);
+        float total_sq, total_dot;
+        REDUCE_GROUP_SUM_INLINE(sq, 0u, total_sq);
+        REDUCE_GROUP_SUM_INLINE(dot, 0u, total_dot);
         const float r = inversesqrt(seismic_div_rn(total_sq, float(H)) + eps);
         const float l = total_dot * r * scale;
         if (thread == 0u) {

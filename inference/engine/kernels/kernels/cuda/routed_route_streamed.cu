@@ -20,9 +20,11 @@ SEISMIC_PROGRAMMATIC_DEPENDENCY
 using Raw = projection::OrderedInput<ELEMENT_OF(SEISMIC_NORM), projection::AllRows, SEISMIC_DIM_NM, SEISMIC_DIM_PT>;
 constexpr int SHARED_RECIPE =
     projection::OperandRecipe<packets::W2_OPERAND_RECIPE, packets::W3_OPERAND_RECIPE>::RECIPE;
-using UnordPro = projection::Operands<SHARED_RECIPE, Raw>;
+using UnordPro = projection::Operands<SHARED_RECIPE, projection::WithRht<SEISMIC_STATIC_SRHT, Raw>>;
 using LogitStore = projection::Store<element::F32>;
-using SharedEpi = projection::SiluMul<activation::Act>;
+using BaseSharedEpi = projection::SiluMul<activation::Act>;
+using SharedEpi = typename projection::scaling<(SEISMIC_DIM_SGS + SEISMIC_DIM_SUS != 0), (SEISMIC_DIM_SGS > 1),
+                                               (SEISMIC_DIM_SUS > 1)>::template type<BaseSharedEpi>;
 using Segments = projection::op::SegmentSet<0, projection::op::Types<packets::W0, packets::W1, packets::W2, packets::W3>,
                                             projection::op::Types<LogitStore, LogitStore, SharedEpi>,
                                             projection::op::empty_mask(SEISMIC_DIM_E, 1, SEISMIC_DIM_S)>;
@@ -45,13 +47,21 @@ constexpr unsigned long long LOGITS_STRIDE = (SEISMIC_DIM_E + 4ull) & ~3ull;
              KERNEL_W3_AT(SEISMIC_PTR(SEISMIC_BUFFER_SHARED_UP))},                                            \
         {LogitStore{logits_out, LOGITS_STRIDE, 0},                                                            \
          LogitStore{logits_out, LOGITS_STRIDE, SEISMIC_DIM_E},                                                \
-         SharedEpi{SEISMIC_RESULT_2_OUT, SEISMIC_RESULT_2_STRIDE_0}}                                          \
+         projection::scaling<(SEISMIC_DIM_SGS + SEISMIC_DIM_SUS != 0), (SEISMIC_DIM_SGS > 1),                 \
+                             (SEISMIC_DIM_SUS > 1)>::wrap(                                                    \
+             BaseSharedEpi{SEISMIC_RESULT_2_OUT, SEISMIC_RESULT_2_STRIDE_0},                                  \
+             projection::dense_scale_ref<(SEISMIC_DIM_SGS > 1)>(SEISMIC_PTR(SEISMIC_BUFFER_SHARED_GATE_SCALE), \
+                                                                SEISMIC_DIM_SGS,                              \
+                                                                SEISMIC_SHARED_GATE_SCALE_STRIDE_0),          \
+             projection::dense_scale_ref<(SEISMIC_DIM_SUS > 1)>(SEISMIC_PTR(SEISMIC_BUFFER_SHARED_UP_SCALE),  \
+                                                                SEISMIC_DIM_SUS,                              \
+                                                                SEISMIC_SHARED_UP_SCALE_STRIDE_0))}           \
     }
 
 extern "C" __global__ void routed_route_streamed_ordered_stage(SEISMIC_KERNEL_PARAMS) {
     seismic_dependency_start();
     const Raw raw = MAKE_RAW;
-    const UnordPro unord_pro{raw};
+    const UnordPro unord_pro{projection::with_rht<SEISMIC_STATIC_SRHT>(raw)};
     projection::op::ordered_stage_with_publish(raw, unord_pro, blockIdx.x, SEISMIC_DIM_H,
                                                SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_STAGED), SEISMIC_RESULT_0_OUT,
                                                SEISMIC_RESULT_0_STRIDE_0, SEISMIC_RESULT_0_STRIDE_1);
@@ -68,7 +78,7 @@ extern "C" __global__ void routed_route_streamed_ordered_stage(SEISMIC_KERNEL_PA
     extern "C" __launch_bounds__(256, 2) __global__ void NAME(SEISMIC_KERNEL_PARAMS) {                        \
         extern __shared__ uint4 dynamic_shared[];                                                             \
         const Raw raw = MAKE_RAW;                                                                             \
-        const UnordPro unord_pro{raw};                                                                        \
+        const UnordPro unord_pro{projection::with_rht<SEISMIC_STATIC_SRHT>(raw)};                                                                        \
         const element::Out<element::F32> logits_out =                                                         \
             element::out_over_scratch<element::F32>(SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_LOGITS));              \
         const Segments segs = MAKE_SEGMENTS(logits_out);                                                      \

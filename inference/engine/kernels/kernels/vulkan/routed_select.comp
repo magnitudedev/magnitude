@@ -70,7 +70,7 @@ void select_publish_decode_rows() {
             const uint c = (m == 1u ? idx : (idx - r * vecs)) << 2u;
             const vec4 x = stored_vec4_at(norm_in.x, uint64_t(r) * norm_in.x0 + uint64_t(c));
             const vec4 nw = select_load_norm4(norm_in.norm_kind, norm_in.norm, c);
-            const vec4 y = (x * seismic_shared_f32[r]) * nw;
+            const vec4 y = (x * PROJECTION_SH_F32_LOAD(r)) * nw;
             const uint64_t dst = uint64_t(r) * SEISMIC_RESULT_0_STRIDE_0 + uint64_t(c);
             out_put2(SEISMIC_RESULT_0_OUT, dst, y.x, y.y);
             out_put2(SEISMIC_RESULT_0_OUT, dst + 2ul, y.z, y.w);
@@ -82,7 +82,7 @@ void select_publish_decode_rows() {
                 const uint c = h4 + (m == 1u ? idx : (idx - r * tail));
                 out_put(SEISMIC_RESULT_0_OUT,
                     uint64_t(r) * SEISMIC_RESULT_0_STRIDE_0 + uint64_t(c),
-                    projection_ordered_at(norm_in, r, c, seismic_shared_f32[r]));
+                    projection_ordered_at(norm_in, r, c, PROJECTION_SH_F32_LOAD(r)));
             }
         }
     } else {
@@ -91,7 +91,7 @@ void select_publish_decode_rows() {
             const uint c = m == 1u ? idx : (idx - r * h);
             out_put(SEISMIC_RESULT_0_OUT,
                 uint64_t(r) * SEISMIC_RESULT_0_STRIDE_0 + uint64_t(c) * SEISMIC_RESULT_0_STRIDE_1,
-                projection_ordered_at(norm_in, r, c, seismic_shared_f32[r]));
+                projection_ordered_at(norm_in, r, c, PROJECTION_SH_F32_LOAD(r)));
         }
     }
 }
@@ -109,7 +109,7 @@ void routed_select_ordered_stage() {
     const projection_prologue router_in = projected_input(0u);
     const projection_prologue norm_in = select_norm_input();
     projection_ordered_inverses(router_in, 1u, 0u, 1u, row, true, 4u);
-    const float inv = seismic_shared_f32[0];
+    const float inv = PROJECTION_SH_F32_LOAD(0u);
     const Out staged = out_over_scratch(ACTIVATION_A, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_STAGED));
     const uint h = SELECT_H;
     const uint h4 = h & ~3u;
@@ -164,5 +164,5 @@ void routed_select_select() {
     bool live;
     if (!seismic_steer(live, placed < SEISMIC_DIM_M))
         return;
-    select_select_row(SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_LOGITS), live ? placed : SEISMIC_DIM_M - 1ul, live);
+    SELECT_SELECT_ROW(SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_LOGITS), live ? placed : SEISMIC_DIM_M - 1ul, live);
 }

@@ -1,8 +1,9 @@
 import { FileSystem } from "@effect/platform"
-import { Effect, Stream } from "effect"
+import { Effect, Schema, Stream } from "effect"
 import { randomUUID } from "node:crypto"
 import { win32 } from "node:path"
-import { PreparedUpdateStore, PrivateFilePermissions, WindowsInstallerVerifier, startWindowsUpdateHandoff } from "@magnitudedev/daemon-management/desktop-native"
+import { PreparedUpdateStore, PrivateFilePermissions, WindowsInstallerVerifier, fsErrorCode, startWindowsUpdateHandoff } from "@magnitudedev/daemon-management/desktop-native"
+import { WindowsProcessId } from "@magnitudedev/utils/windows-native"
 import { ApplicationUpdateFailed } from "./application-update"
 import { PreparedUpdateInstaller } from "./prepared-update-installation"
 import { hostedUpdateSource, type HostedUpdateSourceOptions } from "./hosted-update-source"
@@ -45,10 +46,15 @@ export const makeWindowsUpdateSource = (options: HostedUpdateSourceOptions & {
             yield* fs.stream(source).pipe(Stream.run(fs.sink(destination, { flag: "r+" })))
             yield* permissions.protectFile(destination)
           }
+          const ownerPid = yield* Schema.decodeUnknown(WindowsProcessId)(process.pid)
           yield* startWindowsUpdateHandoff({ helperDirectory, dataDirectory: options.dataDirectory,
-            stateDirectory: options.stateDirectory, applicationPath: options.applicationPath, release, continuation })
+            stateDirectory: options.stateDirectory, applicationPath: options.applicationPath, ownerPid, release, continuation })
         }).pipe(Effect.onError(() => fs.remove(helperDirectory, { recursive: true, force: true }).pipe(Effect.ignore)))
-      }).pipe(Effect.mapError(() => new ApplicationUpdateFailed({ message: "Could not verify and start the Windows application installer." }))),
+      }).pipe(Effect.mapError(error => new ApplicationUpdateFailed({
+        message: fsErrorCode(error) === "ENOSPC"
+          ? "Not enough free disk space to prepare the application update. Free up disk space and try again."
+          : "Could not verify and start the Windows application installer.",
+      }))),
     }),
   }
 })

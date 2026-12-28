@@ -1,0 +1,515 @@
+Scale the Jinja execution step budget with input size and streamline loop execution (#873, #878).
+
+Chat templates that scan `messages` per message or tool turn (Muse Glimmer 1.5, Inkling 2,
+DeepSeek V3.2, Gemma 4) run O(N^2) AST evaluations over long agent transcripts and hit the
+flat 2,000,000-step limit around 200 tool calls. `exec_state` now scales `max_steps` smoothly
+from `JINJA_DEFAULT_MAX_STEPS` (2M) up to `JINJA_MAX_STEPS_CEILING` (100M) based on input
+array length and total JSON nodes via `global_from_json`, keeping empty/crafted inputs at 2M
+and capability probes pinned at 200K via `set_fixed_max_steps`, while routing `range()`
+through `exec_state::check_step`. `for_statement::execute_impl` also avoids copying the
+enclosing environment map, per-item `std::function` closures, and eager 9-key `loop` object
+allocations unless `loop` is read.
+diff --git a/common/jinja/caps.cpp b/common/jinja/caps.cpp
+index f1314cb98..27b1e848c 100644
+--- a/common/jinja/caps.cpp
++++ b/common/jinja/caps.cpp
+@@ -42,7 +42,7 @@ static void caps_try_execute(jinja::program & prog,
+     ctx.is_get_stats = track_stats;
+     // Capability probes run on tiny synthetic conversations at model-inspection time.
+     // Use tight execution budgets so crafted templates fail fast without exhausting memory or CPU.
+-    ctx.state->max_steps = 200000;
++    ctx.state->set_fixed_max_steps(200000);
+     ctx.state->max_output_bytes = 4 * 1024 * 1024;
+     ctx.state->max_collection_size = 10000;
+     jinja::global_from_json(ctx, input, track_stats);
+diff --git a/common/jinja/runtime.cpp b/common/jinja/runtime.cpp
+index c103f7cb4..cadc6f5c3 100644
+--- a/common/jinja/runtime.cpp
++++ b/common/jinja/runtime.cpp
+@@ -543,8 +543,6 @@ value if_statement::execute_impl(context & ctx) {
+ }
+ 
+ value for_statement::execute_impl(context & ctx) {
+-    context scope(ctx); // new scope for loop variables
+-
+     jinja::select_expression * select_expr = cast_stmt<select_expression>(iterable);
+     statement_ptr test_expr_nullptr;
+ 
+@@ -559,7 +557,7 @@ value for_statement::execute_impl(context & ctx) {
+ 
+     JJ_DEBUG("Executing for statement, iterable type: %s", iter_expr->type().c_str());
+ 
+-    value iterable_val = iter_expr->execute(scope);
++    value iterable_val = iter_expr->execute(ctx);
+ 
+     // mark the variable being iterated as used for stats
+     if (ctx.is_get_stats) {
+@@ -617,65 +615,62 @@ value for_statement::execute_impl(context & ctx) {
+         }
+     }
+ 
+-    std::vector<std::function<void(context &)>> scope_update_fns;
++    const identifier * single_var = cast_stmt<identifier>(loopvar);
++    const tuple_literal * tuple_var = cast_stmt<tuple_literal>(loopvar);
++    const bool is_object_iter = is_val<value_object>(iterable_val);
++
++    std::vector<const std::string *> tuple_names;
++    if (tuple_var && !items.empty()) {
++        tuple_names.reserve(tuple_var->val.size());
++    }
++
++    auto bind_loopvar = [&](context & target, const value & item) {
++        if (single_var) {
++            target.set_val(single_var->val, item);
++        } else {
++            auto & c_arr = item->as_array();
++            for (size_t j = 0; j < tuple_var->val.size(); ++j) {
++                if (!is_stmt<identifier>(tuple_var->val[j])) {
++                    throw std::runtime_error("Cannot unpack non-identifier type: " + tuple_var->val[j]->type());
++                }
++                target.set_val(cast_stmt<identifier>(tuple_var->val[j])->val, c_arr[j]);
++            }
++        }
++    };
+ 
+     std::vector<value> filtered_items;
++    filtered_items.reserve(items.size());
+     for (size_t i = 0; i < items.size(); ++i) {
+         value current = items[i];
+ 
+-        std::function<void(context&)> scope_update_fn = [](context &) { /* no-op */};
+-        if (is_stmt<identifier>(loopvar)) {
+-            auto id = cast_stmt<identifier>(loopvar)->val;
+-
+-            if (is_val<value_object>(iterable_val)) {
++        if (single_var) {
++            if (is_object_iter) {
+                 // case example: {% for key in dict %}
+                 current = items[i]->as_array()[0];
+-                scope_update_fn = [id, &items, i](context & ctx) {
+-                    ctx.set_val(id, items[i]->as_array()[0]);
+-                };
+-            } else {
+-                // case example: {% for item in list %}
+-                scope_update_fn = [id, &items, i](context & ctx) {
+-                    ctx.set_val(id, items[i]);
+-                };
+             }
+-
+-        } else if (is_stmt<tuple_literal>(loopvar)) {
++        } else if (tuple_var) {
+             // case example: {% for key, value in dict %}
+-            auto tuple = cast_stmt<tuple_literal>(loopvar);
+             if (!is_val<value_array>(current)) {
+                 throw std::runtime_error("Cannot unpack non-iterable type: " + current->type());
+             }
+             auto & c_arr = current->as_array();
+-            if (tuple->val.size() != c_arr.size()) {
+-                throw std::runtime_error(std::string("Too ") + (tuple->val.size() > c_arr.size() ? "few" : "many") + " items to unpack");
++            if (tuple_var->val.size() != c_arr.size()) {
++                throw std::runtime_error(std::string("Too ") + (tuple_var->val.size() > c_arr.size() ? "few" : "many") + " items to unpack");
+             }
+-            scope_update_fn = [tuple, &items, i](context & ctx) {
+-                auto & c_arr = items[i]->as_array();
+-                for (size_t j = 0; j < tuple->val.size(); ++j) {
+-                    if (!is_stmt<identifier>(tuple->val[j])) {
+-                        throw std::runtime_error("Cannot unpack non-identifier type: " + tuple->val[j]->type());
+-                    }
+-                    auto id = cast_stmt<identifier>(tuple->val[j])->val;
+-                    ctx.set_val(id, c_arr[j]);
+-                }
+-            };
+-
+         } else {
+             throw std::runtime_error("Invalid loop variable(s): " + loopvar->type());
+         }
+ 
+         if (select_expr && test_expr) {
+-            context loop_scope(scope);
+-            scope_update_fn(loop_scope);
++            context loop_scope(ctx);
++            bind_loopvar(loop_scope, current);
+             value test_val = test_expr->execute(loop_scope);
+             if (!test_val->as_bool()) {
+                 continue;
+             }
+         }
+         JJ_DEBUG("For loop: adding item type %s at index %zu", current->type().c_str(), i);
+-        filtered_items.push_back(current);
+-        scope_update_fns.push_back(scope_update_fn);
++        filtered_items.push_back(std::move(current));
+     }
+     JJ_DEBUG("For loop: %zu items after filtering", filtered_items.size());
+ 
+@@ -683,49 +678,98 @@ value for_statement::execute_impl(context & ctx) {
+     size_t total_bytes = 0;
+     const size_t max_bytes = ctx.state->max_output_bytes;
+ 
++    if (filtered_items.empty()) {
++        JJ_DEBUG("%s", "For loop complete, total iterations: 0");
++        for (auto & stmt : default_block) {
++            gather_string_parts_recursive(stmt->execute(ctx), str, total_bytes, max_bytes, 0);
++        }
++        return str;
++    }
++
++    if (tuple_var) {
++        for (size_t j = 0; j < tuple_var->val.size(); ++j) {
++            if (!is_stmt<identifier>(tuple_var->val[j])) {
++                throw std::runtime_error("Cannot unpack non-identifier type: " + tuple_var->val[j]->type());
++            }
++            tuple_names.push_back(&cast_stmt<identifier>(tuple_var->val[j])->val);
++        }
++    }
++
++    active_loop_state loop_state;
++    loop_state.items = &filtered_items;
+     std::vector<std::pair<std::string, value>> iteration_assignments;
+-    bool noIteration = true;
++
++    // Save pre-loop bindings for loop variables and active loop/iteration state without
++    // copying the entire enclosing environment map, restoring everything on exit or throw.
++    // Declared after `loop_state` and `iteration_assignments` so its destructor runs first.
++    struct loop_scope_guard {
++        context & ctx;
++        std::vector<std::pair<std::string, value>> * prev_iter_assignments;
++        active_loop_state * prev_active_loop;
++        bool prev_active_loop_shadowed;
++        std::vector<std::pair<const std::string *, value>> saved_vars;
++
++        loop_scope_guard(context & c, const identifier * single, const std::vector<const std::string *> & tuple)
++            : ctx(c),
++              prev_iter_assignments(c.iteration_assignments),
++              prev_active_loop(c.active_loop),
++              prev_active_loop_shadowed(c.active_loop_shadowed) {
++            if (single) {
++                saved_vars.emplace_back(&single->val, c.save_env_binding(single->val));
++            } else {
++                saved_vars.reserve(tuple.size());
++                for (const std::string * name : tuple) {
++                    saved_vars.emplace_back(name, c.save_env_binding(*name));
++                }
++            }
++        }
++        ~loop_scope_guard() {
++            if (ctx.iteration_assignments && !ctx.iteration_assignments->empty()) {
++                ctx.end_iteration();
++            }
++            for (auto it = saved_vars.rbegin(); it != saved_vars.rend(); ++it) {
++                ctx.restore_env_binding(*it->first, std::move(it->second));
++            }
++            ctx.iteration_assignments = prev_iter_assignments;
++            ctx.active_loop = prev_active_loop;
++            ctx.active_loop_shadowed = prev_active_loop_shadowed;
++        }
++    } scope_guard(ctx, single_var, tuple_names);
++
+     for (size_t i = 0; i < filtered_items.size(); i++) {
+         ctx.state->check_step(8);
+         JJ_DEBUG("For loop iteration %zu/%zu", i + 1, filtered_items.size());
+-        value_object loop_obj = mk_val<value_object>();
+-        loop_obj->has_builtins = false; // loop object has no builtins
+-        loop_obj->insert("index", mk_val<value_int>(i + 1));
+-        loop_obj->insert("index0", mk_val<value_int>(i));
+-        loop_obj->insert("revindex", mk_val<value_int>(filtered_items.size() - i));
+-        loop_obj->insert("revindex0", mk_val<value_int>(filtered_items.size() - i - 1));
+-        loop_obj->insert("first", mk_val<value_bool>(i == 0));
+-        loop_obj->insert("last", mk_val<value_bool>(i == filtered_items.size() - 1));
+-        loop_obj->insert("length", mk_val<value_int>(filtered_items.size()));
+-        loop_obj->insert("previtem", i > 0 ? filtered_items[i - 1] : mk_val<value_undefined>("previtem"));
+-        loop_obj->insert("nextitem", i < filtered_items.size() - 1 ? filtered_items[i + 1] : mk_val<value_undefined>("nextitem"));
+-        scope.set_val("loop", loop_obj);
+-        scope_update_fns[i](scope);
+-        scope.iteration_assignments = &iteration_assignments;
+-        noIteration = false;
++        ctx.iteration_assignments = nullptr;
++        loop_state.index = i;
++        loop_state.materialized.reset();
++        ctx.active_loop = &loop_state;
++        ctx.active_loop_shadowed = false;
++        if (single_var) {
++            ctx.set_val(single_var->val, filtered_items[i]);
++        } else {
++            auto & c_arr = filtered_items[i]->as_array();
++            for (size_t j = 0; j < tuple_names.size(); ++j) {
++                ctx.set_val(*tuple_names[j], c_arr[j]);
++            }
++        }
++        ctx.iteration_assignments = &iteration_assignments;
+         bool broken = false;
+         try {
+             for (auto & stmt : body) {
+-                gather_string_parts_recursive(stmt->execute(scope), str, total_bytes, max_bytes, 0);
++                gather_string_parts_recursive(stmt->execute(ctx), str, total_bytes, max_bytes, 0);
+             }
+         } catch (const continue_statement::signal &) {
+         } catch (const break_statement::signal &) {
+             broken = true;
+         }
+-        scope.end_iteration();
+-        scope.iteration_assignments = nullptr;
++        ctx.end_iteration();
++        ctx.iteration_assignments = nullptr;
+         if (broken) {
+             break;
+         }
+     }
+ 
+     JJ_DEBUG("For loop complete, total iterations: %zu", filtered_items.size());
+-    if (noIteration) {
+-        for (auto & stmt : default_block) {
+-            gather_string_parts_recursive(stmt->execute(ctx), str, total_bytes, max_bytes, 0);
+-        }
+-    }
+-
+     return str;
+ }
+ 
+diff --git a/common/jinja/runtime.h b/common/jinja/runtime.h
+index ad17a3fed..dca201a8e 100644
+--- a/common/jinja/runtime.h
++++ b/common/jinja/runtime.h
+@@ -59,6 +59,53 @@ struct exec_state {
+     size_t max_steps = JINJA_DEFAULT_MAX_STEPS;
+     size_t max_output_bytes = JINJA_DEFAULT_MAX_OUTPUT_BYTES;
+     size_t max_collection_size = JINJA_DEFAULT_MAX_COLLECTION_SIZE;
++    bool fixed_max_steps = false;
++
++    void set_fixed_max_steps(size_t limit) {
++        max_steps = limit;
++        fixed_max_steps = true;
++    }
++
++    // Scale step budget with input size so legitimate quadratic message scans
++    // (e.g. tool-call lookup over long agent histories) succeed, while tiny or
++    // crafted inputs remain tightly bounded and runaway loops still hit a hard ceiling.
++    void scale_step_budget(size_t max_array_len, size_t total_nodes) {
++        if (fixed_max_steps) {
++            return;
++        }
++        uint64_t quad = 0;
++        if (max_array_len > 0) {
++            const uint64_t n = static_cast<uint64_t>(max_array_len);
++            if (n > JINJA_MAX_STEPS_CEILING / 64 / n) {
++                quad = JINJA_MAX_STEPS_CEILING;
++            } else {
++                quad = 64ULL * n * n;
++            }
++        }
++        uint64_t linear = 0;
++        if (total_nodes > 0) {
++            const uint64_t k = static_cast<uint64_t>(total_nodes);
++            if (k > JINJA_MAX_STEPS_CEILING / 128) {
++                linear = JINJA_MAX_STEPS_CEILING;
++            } else {
++                linear = 128ULL * k;
++            }
++        }
++        uint64_t budget = static_cast<uint64_t>(JINJA_DEFAULT_MAX_STEPS);
++        if (quad >= JINJA_MAX_STEPS_CEILING - budget) {
++            budget = JINJA_MAX_STEPS_CEILING;
++        } else {
++            budget += quad;
++        }
++        if (linear >= JINJA_MAX_STEPS_CEILING - budget) {
++            budget = JINJA_MAX_STEPS_CEILING;
++        } else {
++            budget += linear;
++        }
++        if (budget > max_steps) {
++            max_steps = static_cast<size_t>(budget);
++        }
++    }
+ 
+     void check_step(size_t cost = 1) {
+         if (cost > max_steps || steps > max_steps - cost) {
+@@ -78,6 +125,32 @@ struct exec_state {
+     }
+ };
+ 
++// Lazy state for a `for` loop's `loop` variable, materialized only if the body reads `loop`.
++struct active_loop_state {
++    const std::vector<value> * items = nullptr;
++    size_t index = 0;
++    value materialized;
++
++    value & materialize() {
++        if (!materialized) {
++            auto loop_obj = mk_val<value_object>();
++            loop_obj->has_builtins = false; // loop object has no builtins
++            const size_t len = items->size();
++            loop_obj->insert("index", mk_val<value_int>(index + 1));
++            loop_obj->insert("index0", mk_val<value_int>(index));
++            loop_obj->insert("revindex", mk_val<value_int>(len - index));
++            loop_obj->insert("revindex0", mk_val<value_int>(len - index - 1));
++            loop_obj->insert("first", mk_val<value_bool>(index == 0));
++            loop_obj->insert("last", mk_val<value_bool>(index == len - 1));
++            loop_obj->insert("length", mk_val<value_int>(len));
++            loop_obj->insert("previtem", index > 0 ? (*items)[index - 1] : mk_val<value_undefined>("previtem"));
++            loop_obj->insert("nextitem", index < len - 1 ? (*items)[index + 1] : mk_val<value_undefined>("nextitem"));
++            materialized = std::move(loop_obj);
++        }
++        return materialized;
++    }
++};
++
+ struct context {
+     std::shared_ptr<std::string> src; // for debugging; use shared_ptr to avoid copying on scope creation
+     std::shared_ptr<exec_state> state; // shared across child/macro/caller scopes for unified depth & budget limits
+@@ -110,19 +183,32 @@ struct context {
+           state(parent.state),
+           current_time(parent.current_time),
+           is_get_stats(parent.is_get_stats),
+-          env(parent.env) {}
++          env(parent.env) {
++        if (parent.active_loop && !parent.active_loop_shadowed) {
++            env["loop"] = parent.active_loop->materialize();
++        }
++    }
+ 
+     value * find_val(const std::string & name) {
++        if (active_loop && !active_loop_shadowed && name == "loop") {
++            return &active_loop->materialize();
++        }
+         auto it = env.find(name);
+         return it == env.end() ? nullptr : &it->second;
+     }
+ 
+     value get_val(const std::string & name) {
++        if (active_loop && !active_loop_shadowed && name == "loop") {
++            return active_loop->materialize();
++        }
+         auto it = env.find(name);
+         return it == env.end() ? mk_val<value_undefined>(name) : it->second;
+     }
+ 
+     void set_val(const std::string & name, const value & val) {
++        if (active_loop && name == "loop") {
++            active_loop_shadowed = true;
++        }
+         if (iteration_assignments) {
+             auto it = env.find(name);
+             iteration_assignments->emplace_back(name, it != env.end() ? it->second : nullptr);
+@@ -136,6 +222,24 @@ struct context {
+         }
+     }
+ 
++    value save_env_binding(const std::string & name) const {
++        auto it = env.find(name);
++        return it != env.end() ? it->second : nullptr;
++    }
++
++    void restore_env_binding(const std::string & name, value prev) {
++        if (prev) {
++            env[name] = std::move(prev);
++        } else {
++            env.erase(name);
++        }
++    }
++
++    // Active `for` loop state for lazy `loop` object creation. Null outside a loop body;
++    // a copied context materializes `loop` into its own `env` and starts with null.
++    mutable active_loop_state * active_loop = nullptr;
++    bool active_loop_shadowed = false;
++
+     // Each assignment made while a loop iteration runs, with the value its name had (null when it
+     // had none), so the iteration's scope ends with it: Jinja gives every iteration of a loop body
+     // its own scope. Null outside a loop body; a copied context starts outside one.
+@@ -158,6 +262,9 @@ struct context {
+         for (const auto & pair : env) {
+             obj->insert(pair.first, pair.second);
+         }
++        if (active_loop && !active_loop_shadowed) {
++            obj->insert("loop", active_loop->materialize());
++        }
+         printf("Context Variables:\n%s\n", value_to_json(obj, 2).c_str());
+     }
+ 
+diff --git a/common/jinja/utils.h b/common/jinja/utils.h
+index 9b3d5d140..5e8082e4d 100644
+--- a/common/jinja/utils.h
++++ b/common/jinja/utils.h
+@@ -12,7 +12,8 @@ namespace jinja {
+ #define JINJA_RECURSIVE_LIMIT 128
+ #endif
+ 
+-static constexpr size_t JINJA_DEFAULT_MAX_STEPS           = 2000000;           // 2M AST evals / loop steps
++static constexpr size_t JINJA_DEFAULT_MAX_STEPS           = 2000000;           // 2M base AST evals / loop steps
++static constexpr size_t JINJA_MAX_STEPS_CEILING           = 100000000;         // 100M hard ceiling for long conversations
+ static constexpr size_t JINJA_DEFAULT_MAX_OUTPUT_BYTES    = 64 * 1024 * 1024;  // 64 MiB
+ static constexpr size_t JINJA_DEFAULT_MAX_COLLECTION_SIZE = 1000000;           // 1M items per collection op
+ static constexpr int    JINJA_MAX_JSON_INDENT             = 128;               // max spaces per JSON indent level
+diff --git a/common/jinja/value.cpp b/common/jinja/value.cpp
+index 345dbcb71..81de3cd2f 100644
+--- a/common/jinja/value.cpp
++++ b/common/jinja/value.cpp
+@@ -254,7 +254,7 @@ static value test_compare_fn(const func_args & args) {
+     return mk_val<value_bool>(value_compare(args.get_pos(0), args.get_pos(1), op));
+ }
+ 
+-static value from_json(const common_json & j, bool mark_input, int depth = 0);
++static value from_json(const common_json & j, bool mark_input, int depth = 0, size_t * node_count = nullptr);
+ 
+ // The value an item is compared by in `sort`, `unique`, `min`, `max` and `dictsort`, as Jinja's
+ // `make_attrgetter(..., postprocess=ignore_case)`: the item's `attribute` (an index of an array or a
+@@ -766,10 +766,7 @@ const func_builtins & global_builtins() {
+             if (count > args.ctx.state->max_collection_size) {
+                 throw raised_exception("range() size exceeds limit (" + std::to_string(args.ctx.state->max_collection_size) + ")");
+             }
+-            if (count > args.ctx.state->max_steps || args.ctx.state->steps > args.ctx.state->max_steps - count) {
+-                throw std::runtime_error("template execution exceeded step limit (" + std::to_string(args.ctx.state->max_steps) + ")");
+-            }
+-            args.ctx.state->steps += static_cast<size_t>(count);
++            args.ctx.state->check_step(static_cast<size_t>(count));
+             out->val_arr.reserve(static_cast<size_t>(count));
+             int64_t curr = start;
+             for (uint64_t k = 0; k < count; ++k) {
+@@ -2294,10 +2291,13 @@ const func_builtins & value_undefined_t::get_builtins() const {
+ //////////////////////////////////
+ 
+ 
+-static value from_json(const common_json & j, bool mark_input, int depth) {
++static value from_json(const common_json & j, bool mark_input, int depth, size_t * node_count) {
+     if (depth > JINJA_RECURSIVE_LIMIT) {
+         throw std::runtime_error("from_json: maximum recursion depth exceeded");
+     }
++    if (node_count) {
++        ++(*node_count);
++    }
+     if (j.is_null()) {
+         return mk_val<value_none>();
+     } else if (j.is_boolean()) {
+@@ -2315,13 +2315,13 @@ static value from_json(const common_json & j, bool mark_input, int depth) {
+     } else if (j.is_array()) {
+         auto arr = mk_val<value_array>();
+         for (const auto & item : j) {
+-            arr->push_back(from_json(item, mark_input, depth + 1));
++            arr->push_back(from_json(item, mark_input, depth + 1, node_count));
+         }
+         return arr;
+     } else if (j.is_object()) {
+         auto obj = mk_val<value_object>();
+         for (auto it = j.begin(); it != j.end(); ++it) {
+-            obj->insert(it.key(), from_json(it.value(), mark_input, depth + 1));
++            obj->insert(it.key(), from_json(it.value(), mark_input, depth + 1, node_count));
+         }
+         return obj;
+     } else {
+@@ -2403,10 +2403,16 @@ void global_from_json(context & ctx, const common_json & json_obj, bool mark_inp
+     if (json_obj.is_null() || !json_obj.is_object()) {
+         throw std::runtime_error("global_from_json: input JSON value must be an object");
+     }
++    size_t max_array_len = 0;
++    size_t total_nodes = 0;
+     for (auto it = json_obj.begin(); it != json_obj.end(); ++it) {
+         JJ_DEBUG("global_from_json: setting key '%s'", it.key().c_str());
+-        ctx.set_val(it.key(), from_json(it.value(), mark_input));
++        if (it.value().is_array() && it.value().size() > max_array_len) {
++            max_array_len = it.value().size();
++        }
++        ctx.set_val(it.key(), from_json(it.value(), mark_input, 0, &total_nodes));
+     }
++    ctx.state->scale_step_budget(max_array_len, total_nodes);
+ }
+ 
+ // a float as Python's repr() and str() write it: the shortest digits that read back as the same value

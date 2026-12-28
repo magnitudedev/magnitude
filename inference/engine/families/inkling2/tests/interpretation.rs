@@ -685,7 +685,7 @@ fn inkling2_vision_projector_validates() {
 }
 
 #[test]
-fn image_markers_use_official_inkling2_tokens_with_shared_end() {
+fn image_markers_use_official_inkling2_tokens() {
     use magnitude_artifacts::TokenId;
     use magnitude_family_contracts::{ImageMarkers, MarkerTokens};
 
@@ -703,16 +703,15 @@ fn image_markers_use_official_inkling2_tokens_with_shared_end() {
         }
     }
 
-    let markers = ImageMarkers::new_with_shared_end(
+    let markers = ImageMarkers::new(
         FakeMarkers.marker("<|content_image|>").unwrap(),
         FakeMarkers.marker("<|unused_200054|>").unwrap(),
         FakeMarkers.marker("<|end_message|>").unwrap(),
     )
-    .expect("shared-end image markers validate");
+    .expect("Inkling 2 image markers validate");
     assert_eq!(
         markers,
-        ImageMarkers::new_with_shared_end(TokenId(200005), TokenId(200054), TokenId(200010))
-            .unwrap()
+        ImageMarkers::new(TokenId(200005), TokenId(200054), TokenId(200010)).unwrap()
     );
 }
 

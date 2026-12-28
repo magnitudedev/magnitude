@@ -13,7 +13,8 @@ fn dense_up_rows<L: Isa, E: Elements>(_l: L, cx: &Context<'_, E>, group: [u64; 3
     let rows = projection::item_rows(group[0], cx.param_rows(), f);
     let result = cx.result_0();
     let function = cx.arg_activation();
-    let scale = if cx.dim_us() == 0 { 1.0 } else { cx.arg_up_scale().get([0]) };
+    let up_scale_arg = cx.arg_up_scale();
+    let scale = functions::dense_scale(cx.dim_us(), |r| up_scale_arg.get([r]));
     // SAFETY: the form launch (or the operand's producer) wrote every row before this launch.
     let normalized = unsafe { cx.scratch_rows().slice::<f32>(0, o * h) };
     let quantized = (cx.param_int8() == 1).then(|| unsafe {
@@ -22,8 +23,8 @@ fn dense_up_rows<L: Isa, E: Elements>(_l: L, cx: &Context<'_, E>, group: [u64; 3
     projection::project_staged_arithmetic(&cx.arg_up_weight(), rows.clone(), normalized, quantized, |row, up| {
         // SAFETY: each work item writes its own columns of every row.
         let mut out = unsafe { result.span_mut([row, rows.start], rows.len()) };
-        for (target, up) in out.iter_mut().zip(up) {
-            target.set(functions::activated_value::<E::A>(function, scale * *up));
+        for (i, (target, up)) in out.iter_mut().zip(up).enumerate() {
+            target.set(functions::activated_value::<E::A>(function, scale.at(rows.start + i) * *up));
         }
     });
 }

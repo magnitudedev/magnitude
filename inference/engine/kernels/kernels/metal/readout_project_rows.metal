@@ -9,6 +9,9 @@
 // -inf.
 #define KERNEL_A SEISMIC_ELEMENT_A
 #define KERNEL_W0 SEISMIC_WEIGHT
+#if SEISMIC_STATIC_COARSE != 0
+#define PACKETS_CONFIG_TRELLIS_COARSE 1
+#endif
 // A selection past the vocabulary reads row 0 (`projection::Weights`).
 #define PROJECTION_TABLE_ROWS SEISMIC_DIM_V
 #include "lib/projection/projection.h"
@@ -44,10 +47,12 @@ typedef projection::operands<OPERAND_RECIPE> Operands;
 
 // The logits epilogue of row 0 at `y`: scaled, then softcapped.
 #define READOUT_LOGITS(y)                                                               \
-    projection::scaling<(SEISMIC_DIM_WS != 0)>::wrap(                                   \
+    projection::scaling<(SEISMIC_DIM_WS != 0), (SEISMIC_DIM_WS > 1), false>::wrap(      \
         projection::Logits{y, SEISMIC_RESULT_0_STRIDE_0, SEISMIC_RESULT_0_STRIDE_1,     \
             as_type<float>(uint(SEISMIC_PARAM_SOFTCAP))},                               \
-        projection::scale_factor(weight_scale, SEISMIC_DIM_WS, 0, 0), 1.0f)
+        projection::dense_scale_ref<(SEISMIC_DIM_WS > 1)>(weight_scale, SEISMIC_DIM_WS, \
+            SEISMIC_WEIGHT_SCALE_STRIDE_0),                                             \
+        projection::ScaleRef<false>{1.0f})
 
 // `raw` is the feature rows; `in` the rows every form past the GEMV reads;
 // the weight's first S rows.
@@ -55,7 +60,7 @@ typedef projection::operands<OPERAND_RECIPE> Operands;
     const uint m = uint(SEISMIC_DIM_O), n = uint(SEISMIC_DIM_S), k = uint(SEISMIC_DIM_D); \
     const projection::Plain<activation_element, projection::AllRows> raw{features, SEISMIC_FEATURES_STRIDE_0, \
         SEISMIC_FEATURES_STRIDE_1, k, {}};                                              \
-    const projection::Plain<activation_element, projection::AllRows> in = (OPERAND_RECIPE != 0) \
+    const projection::Plain<activation_element, projection::AllRows> in = (OPERAND_RECIPE != 0 || SEISMIC_STATIC_RHT != 0) \
         ? projection::Plain<activation_element, projection::AllRows>{staged, k, 1, k, {}}       \
         : raw;                                                                          \
     const auto out = READOUT_LOGITS(element::Out<element::F32>(logits_cells));         \
@@ -63,14 +68,14 @@ typedef projection::operands<OPERAND_RECIPE> Operands;
 
 #define PROJECTION_GROUPS 1
 #define PROJECTION_GATHERED 1
-#define PROJECTION_GEMV_INPUT(x) const auto x = raw
+#define PROJECTION_GEMV_INPUT(x) const auto x = projection::with_rht<uint(SEISMIC_STATIC_RHT)>(raw)
 #define PROJECTION_FACTORS factors
 #define PROJECTION_SCALES scales
 #define PROJECTION_BOUNDS                                                               \
     constexpr uint BOUNDS = 0;                                                          \
     const projection::packing_bounds<BOUNDS> bounds{{}}
 
-// The feature rows as NVFP4 operands into `staged`, one row a threadgroup.
+// The feature rows as NVFP4 or RHT operands into `staged`, one row a threadgroup.
 #ifdef SEISMIC_FORMING_READOUT_PROJECT_ROWS_STAGE
 template <uint MATRIX_FROM>
 kernel void readout_project_rows_stage(PROJECTION_ARGUMENTS,
@@ -78,7 +83,8 @@ kernel void readout_project_rows_stage(PROJECTION_ARGUMENTS,
     uint thread_index [[thread_index_in_threadgroup]]) {
     PROJECTION_NORMALIZE_SHARED(maxima);
     PROJECTION_OPERANDS(0u);
-    projection::operands<OPERAND_RECIPE>::form<256>(raw, item, staged, k, maxima, thread_index);
+    projection::operands<OPERAND_RECIPE>::form<256>(
+        projection::with_rht<uint(SEISMIC_STATIC_RHT)>(raw), item, staged, k, maxima, thread_index);
 }
 #endif
 
@@ -86,17 +92,22 @@ kernel void readout_project_rows_stage(PROJECTION_ARGUMENTS,
 // the GEMV read as row 0).
 #ifdef SEISMIC_FORMING_READOUT_PROJECT_ROWS_GATHER_CHOICE
 struct SelectedLogits {
-    projection::scaling<(SEISMIC_DIM_WS != 0)>::type<projection::Logits> logits;
+    projection::Logits logits;
+    projection::ScaleRef<(SEISMIC_DIM_WS > 1)> scale;
     device const int *selected;
     ulong selected_stride;
     ulong vocab;
     element::Out<element::F32> row;
     ulong row_stride;
     void store(uint m, uint n, float value) const {
-        if (ulong(selected[ulong(n) * selected_stride]) < vocab)
+        const ulong token = ulong(selected[ulong(n) * selected_stride]);
+        if (token < vocab) {
+            if constexpr (SEISMIC_DIM_WS != 0)
+                value *= scale.at(uint(token));
             logits.store(m, n, value);
-        else
+        } else {
             row.put(ulong(n) * row_stride, -INFINITY);
+        }
     }
 };
 
@@ -124,10 +135,15 @@ kernel void readout_project_rows_gather_choice(PROJECTION_ARGUMENTS,
     projection::Weights<packets::W0> w{{weight, KERNEL_W0_LAYOUT(d), d}, selected, 0,
         SEISMIC_TOKEN_ROWS_STRIDE_2};
     const element::Out<element::F32> row = element::Out<element::F32>(logits_cells).offset(m * SEISMIC_RESULT_0_STRIDE_0);
-    const SelectedLogits out{READOUT_LOGITS(row), selected, SEISMIC_TOKEN_ROWS_STRIDE_2, SEISMIC_DIM_V, row,
-        SEISMIC_RESULT_0_STRIDE_1};
+    const SelectedLogits out{
+        projection::Logits{row, SEISMIC_RESULT_0_STRIDE_0, SEISMIC_RESULT_0_STRIDE_1,
+            as_type<float>(uint(SEISMIC_PARAM_SOFTCAP))},
+        projection::dense_scale_ref<(SEISMIC_DIM_WS > 1)>(weight_scale, SEISMIC_DIM_WS,
+            SEISMIC_WEIGHT_SCALE_STRIDE_0),
+        selected, SEISMIC_TOKEN_ROWS_STRIDE_2, SEISMIC_DIM_V, row, SEISMIC_RESULT_0_STRIDE_1};
     PROJECTION_OPERANDS_SHARED(globals, OPERAND_RECIPE);
-    const auto x = Operands::rows(in, 1u, d, globals, simdgroups, sg, lane);
+    const auto x = Operands::rows(projection::with_rht<uint(SEISMIC_STATIC_RHT)>(in), 1u, d, globals, simdgroups, sg,
+        lane);
     projection::gemv_runtime<packets::W0, GATHER_ROWS, 1, GATHER_LANES>(
         x, out, w, 1u, s, d, tile, shared, simdgroups, sg, lane);
 }

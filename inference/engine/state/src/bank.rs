@@ -24,17 +24,24 @@ pub enum BankComponent {
         channels: usize,
         dtype: DType,
     },
-    /// The gated delta rule state `[heads, width, width]`, F32.
-    DeltaState { heads: usize, width: usize },
-    /// The gated delta tape: per row the innovations `[value_heads, width]`,
-    /// keys `[key_heads, width]` and decays `[value_heads, decay_width]` (one
-    /// per head, or one per key channel), F32. Replay applies the delta rule
-    /// row by row.
+    /// The gated delta rule state `[heads, value_width, width]`, F32.
+    DeltaState {
+        heads: usize,
+        value_width: usize,
+        width: usize,
+    },
+    /// The gated delta tape: per row the `householder_steps` innovations
+    /// `[householder_steps, value_heads, value_width]`, keys
+    /// `[householder_steps, key_heads, width]` and decays
+    /// `[value_heads, decay_width]` (one per head, or one per key channel),
+    /// F32. Replay applies the delta rule row by row.
     DeltaTape {
         value_heads: usize,
         key_heads: usize,
         width: usize,
+        value_width: usize,
         decay_width: usize,
+        householder_steps: usize,
     },
     /// The Mamba-2 state `[heads, head_width, state_width]`, F32: it
     /// accumulates, and its reference keeps it F32.
@@ -79,18 +86,25 @@ impl BankComponent {
                     dtype,
                 )
             }
-            Self::DeltaState { heads, width } => (vec![heads, width, width], DType::F32),
+            Self::DeltaState {
+                heads,
+                value_width,
+                width,
+            } => (vec![heads, value_width, width], DType::F32),
             Self::DeltaTape {
                 value_heads,
                 key_heads,
                 width,
+                value_width,
                 decay_width,
+                householder_steps,
             } => (
                 vec![
                     tape,
                     value_heads
-                        .checked_add(key_heads)
-                        .and_then(|heads| heads.checked_mul(width))
+                        .checked_mul(value_width)
+                        .and_then(|v| v.checked_add(key_heads.checked_mul(width)?))
+                        .and_then(|step| step.checked_mul(householder_steps))
                         .and_then(|vectors| {
                             vectors.checked_add(value_heads.checked_mul(decay_width)?)
                         })
@@ -171,7 +185,9 @@ mod tests {
                 value_heads: 4,
                 key_heads: 2,
                 width: 8,
+                value_width: 8,
                 decay_width: 1,
+                householder_steps: 1,
             }
             .spec(3)
             .unwrap()
@@ -184,12 +200,40 @@ mod tests {
                 value_heads: 4,
                 key_heads: 2,
                 width: 8,
+                value_width: 8,
                 decay_width: 8,
+                householder_steps: 1,
             }
             .spec(3)
             .unwrap()
             .shape,
             [3, 80]
+        );
+        // Rectangular DeltaProduct: P=2 Householder steps, DK=16, DV=32.
+        assert_eq!(
+            BankComponent::DeltaState {
+                heads: 4,
+                value_width: 32,
+                width: 16,
+            }
+            .spec(1)
+            .unwrap()
+            .shape,
+            [4, 32, 16]
+        );
+        assert_eq!(
+            BankComponent::DeltaTape {
+                value_heads: 4,
+                key_heads: 2,
+                width: 16,
+                value_width: 32,
+                decay_width: 1,
+                householder_steps: 2,
+            }
+            .spec(3)
+            .unwrap()
+            .shape,
+            [3, 2 * (4 * 32 + 2 * 16) + 4]
         );
         let ssm = BankComponent::SsmState {
             heads: 64,

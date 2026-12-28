@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest"
-import { buildApplicationMenu } from "./application-menu"
+import { buildApplicationMenu, buildContextMenu, type ContextMenuInput } from "./application-menu"
 
 describe("application menu", () => {
   it.each(["darwin", "linux", "win32"] as const)("keeps owner Quit distinct from window close on %s", platform => {
@@ -47,4 +47,106 @@ describe("application menu", () => {
     expect(actions.quit).not.toHaveBeenCalled()
   })
 
+  it.each(["darwin", "linux", "win32"] as const)("wires Zoom In, Zoom Out, and Actual Size shortcuts in View menu on %s", platform => {
+    const zoom = { in: vi.fn(), out: vi.fn(), reset: vi.fn() }
+    const actions = { open: vi.fn(), quit: vi.fn(), zoom }
+    const view = buildApplicationMenu(platform, actions).find(item => item.label === "View")
+    if (!Array.isArray(view?.submenu)) throw new Error("View menu missing")
+    const zoomItems = view.submenu.filter(item =>
+      item.label === "Zoom In" || item.label === "Zoom Out" || item.label === "Actual Size",
+    )
+    expect(zoomItems.map(item => [item.label, item.accelerator, item.visible ?? true, item.acceleratorWorksWhenHidden ?? false])).toEqual([
+      ["Actual Size", "CmdOrCtrl+0", true, false],
+      ["Zoom In", "CmdOrCtrl+Plus", true, false],
+      ["Zoom In", "CmdOrCtrl+=", false, true],
+      ["Zoom In", "CmdOrCtrl+numadd", false, true],
+      ["Zoom Out", "CmdOrCtrl+-", true, false],
+      ["Zoom Out", "CmdOrCtrl+numsub", false, true],
+      ["Actual Size", "CmdOrCtrl+num0", false, true],
+    ])
+    for (const item of zoomItems) {
+      if (!item.click) throw new Error(`Zoom action missing for ${item.label}`)
+      Reflect.apply(item.click, undefined, [])
+    }
+    expect(zoom.in).toHaveBeenCalledTimes(3)
+    expect(zoom.out).toHaveBeenCalledTimes(2)
+    expect(zoom.reset).toHaveBeenCalledTimes(2)
+    expect(actions.open).not.toHaveBeenCalled()
+    expect(actions.quit).not.toHaveBeenCalled()
+  })
+
+})
+
+describe("context menu", () => {
+  const baseParams: ContextMenuInput = {
+    isEditable: false,
+    selectionText: "",
+    linkURL: "",
+    misspelledWord: "",
+    dictionarySuggestions: [],
+    editFlags: {
+      canUndo: false,
+      canRedo: false,
+      canCut: false,
+      canCopy: false,
+      canPaste: false,
+      canSelectAll: false,
+    },
+  }
+
+  it("offers native edit actions in editable fields and enables paste for clipboard images", () => {
+    const actions = { replaceMisspelling: vi.fn(), addToDictionary: vi.fn(), copyText: vi.fn() }
+    const menu = buildContextMenu({
+      ...baseParams,
+      isEditable: true,
+      editFlags: { ...baseParams.editFlags, canCopy: true, canSelectAll: true },
+      hasClipboardImage: true,
+    }, actions)
+    expect(menu.find(item => item.role === "cut")?.enabled).toBe(false)
+    expect(menu.find(item => item.role === "copy")?.enabled).toBe(true)
+    expect(menu.find(item => item.role === "paste")?.enabled).toBe(true)
+    expect(menu.find(item => item.role === "selectAll")?.enabled).toBe(true)
+  })
+
+  it("includes spelling suggestions and Add to Dictionary for misspelled words", () => {
+    const actions = { replaceMisspelling: vi.fn(), addToDictionary: vi.fn(), copyText: vi.fn() }
+    const menu = buildContextMenu({
+      ...baseParams,
+      isEditable: true,
+      misspelledWord: "teh",
+      dictionarySuggestions: ["the", "ten"],
+    }, actions)
+    const first = menu[0]
+    expect(first?.label).toBe("the")
+    if (!first?.click) throw new Error("Suggestion action missing")
+    Reflect.apply(first.click, undefined, [])
+    expect(actions.replaceMisspelling).toHaveBeenCalledWith("the")
+    const add = menu.find(item => item.label === "Add to Dictionary")
+    if (!add?.click) throw new Error("Add to Dictionary action missing")
+    Reflect.apply(add.click, undefined, [])
+    expect(actions.addToDictionary).toHaveBeenCalledWith("teh")
+  })
+
+  it("offers Copy for selected text and Copy Link for safe URLs, and nothing on empty chrome", () => {
+    const actions = { replaceMisspelling: vi.fn(), addToDictionary: vi.fn(), copyText: vi.fn() }
+    expect(buildContextMenu(baseParams, actions)).toEqual([])
+
+    const selected = buildContextMenu({
+      ...baseParams,
+      selectionText: "hello",
+      editFlags: { ...baseParams.editFlags, canCopy: true },
+    }, actions)
+    expect(selected.map(item => item.role)).toEqual(["copy"])
+
+    const linked = buildContextMenu({
+      ...baseParams,
+      linkURL: "https://magnitude.run",
+    }, actions)
+    expect(linked.map(item => item.label)).toEqual(["Copy Link"])
+    if (!linked[0]?.click) throw new Error("Copy Link action missing")
+    Reflect.apply(linked[0].click, undefined, [])
+    expect(actions.copyText).toHaveBeenCalledWith("https://magnitude.run")
+
+    expect(buildContextMenu({ ...baseParams, linkURL: "file:///etc/passwd" }, actions)).toEqual([])
+  })
 })

@@ -33,6 +33,8 @@ tracing.workspace = true
 [features]
 # The offline formation coverage suite (`native::coverage`).
 coverage = ["dep:seismic-vulkan"]
+# Test-only fixtures (never enabled by a served engine).
+fixtures = []
 
 [dev-dependencies]
 # Fixture native sources (`seismic_lang::native_source::check_fixture`).

@@ -63,6 +63,7 @@ import {
   WorkerSignalHandler,
   type WorkerHandlerError,
   type WorkerFor,
+  type WorkerTransact,
 } from "./worker"
 import { makeFacadeBuilder } from "./facade"
 import {
@@ -797,6 +798,13 @@ const makeRuntime = <Event, StoreError, R>(
       interruption: Effect.Effect<Option.Option<WorkerInterruption>>,
     ): Effect.Effect<void, WorkerHandlerError | HandlerError> => Effect.gen(function* () {
       const read = makeReader(address, allowed)
+      const transact: WorkerTransact<Event, HandlerError> = (body) =>
+        locked(Effect.gen(function* () {
+          yield* unlessEnded("emitted")
+          const tx = yield* body({ read })
+          yield* acceptAll(tx.events, [])
+          return tx.result
+        }))
       for (const descriptor of handlers) {
         if (trigger._tag === "Event" && descriptor._tag === "Event") {
           if ("route" in descriptor) {
@@ -805,13 +813,14 @@ const makeRuntime = <Event, StoreError, R>(
               readonly event: Event
               readonly address: AddressRef
               readonly emit: Emit<Event, HandlerError>
+              readonly transact: WorkerTransact<Event, HandlerError>
               readonly read: ProjectionReader
               readonly update: UpdateAmbient
               readonly interruption: Effect.Effect<Option.Option<WorkerInterruption>>
             }) => Effect.Effect<void, WorkerHandlerError | HandlerError>
-            yield* handle({ event: trigger.event, address, emit, read, update, interruption })
+            yield* handle({ event: trigger.event, address, emit, transact, read, update, interruption })
           } else {
-            yield* descriptor.handle({ event: trigger.event, emit, read, update, interruption })
+            yield* descriptor.handle({ event: trigger.event, emit, transact, read, update, interruption })
           }
         }
         if (trigger._tag === "Signal" && descriptor._tag === "Signal") {
@@ -821,13 +830,14 @@ const makeRuntime = <Event, StoreError, R>(
               readonly signal: SignalOccurrence<unknown>
               readonly address: AddressRef
               readonly emit: Emit<Event, HandlerError>
+              readonly transact: WorkerTransact<Event, HandlerError>
               readonly read: ProjectionReader
               readonly update: UpdateAmbient
               readonly interruption: Effect.Effect<Option.Option<WorkerInterruption>>
             }) => Effect.Effect<void, WorkerHandlerError | HandlerError>
-            yield* handle({ signal: trigger.signal, address, emit, read, update, interruption })
+            yield* handle({ signal: trigger.signal, address, emit, transact, read, update, interruption })
           } else {
-            yield* descriptor.handle({ signal: trigger.signal, emit, read, update, interruption })
+            yield* descriptor.handle({ signal: trigger.signal, emit, transact, read, update, interruption })
           }
         }
       }

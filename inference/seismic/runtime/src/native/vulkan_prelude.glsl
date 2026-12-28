@@ -162,7 +162,6 @@ layout(buffer_reference, scalar, buffer_reference_align = 4) buffer seismic_f32 
 layout(buffer_reference, scalar, buffer_reference_align = 2) buffer seismic_f16 { float16_t v; };
 layout(buffer_reference, scalar, buffer_reference_align = 2) buffer seismic_bf16 { uint16_t v; };
 layout(buffer_reference, scalar, buffer_reference_align = 1) buffer seismic_u8 { uint8_t v; };
-layout(buffer_reference, scalar, buffer_reference_align = 1) buffer seismic_i8 { int8_t v; };
 layout(buffer_reference, scalar, buffer_reference_align = 2) buffer seismic_u16 { uint16_t v; };
 layout(buffer_reference, scalar, buffer_reference_align = 4) buffer seismic_u32 { uint v; };
 layout(buffer_reference, scalar, buffer_reference_align = 4) buffer seismic_i32 { int v; };

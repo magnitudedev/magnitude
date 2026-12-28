@@ -19,6 +19,7 @@ mod download;
 mod download_service;
 pub mod gguf;
 mod header_cache;
+mod http_tls;
 mod hugging_face;
 mod identity;
 mod inventory;
@@ -40,9 +41,12 @@ mod test_gguf;
 mod upstream_updates;
 mod validation;
 mod weight_lineage;
+#[cfg(any(windows, test))]
+mod windows_watch;
 
 pub use cache::{
-    CachedModelAssessment, CachedModelPresentation, ModelCache, ModelCacheWorkspace, ModelIndexKind,
+    CachedCatalogFacts, CachedExploreDrafterFit, CachedLocalModelEnrichment, CachedModelAssessment,
+    CachedModelPresentation, ModelCache, ModelCacheWorkspace, ModelIndexKind,
 };
 pub use catalog::{
     CatalogBaseId, CatalogDiagnostic, CatalogLockAdvance, CatalogQuant, CatalogVariantId,
@@ -55,10 +59,11 @@ pub use catalog::{
 pub use catalog_acquisition::{AcquiredCatalogModel, AcquiredDrafter, AcquiredFile};
 pub use custom_models::{
     CustomModelEnrichment, CustomModelEnrichmentResult, CustomModelFacts, DrafterContent,
-    ManagedLocalModels,
+    ManagedLocalModels, ServingModelSnapshot,
 };
 pub use download_service::{ManagedModelDownloads, ModelAcquisition};
 pub use header_cache::HeaderSeed;
+pub use http_tls::{extra_ca_certificates_from_env, with_extra_ca_certificates};
 pub use inventory::{DownloadSpace, InventoryConfig, ManagedModelStore};
 pub use local_roots::llama_cpp_flat_prefix;
 pub use model_domains::{
@@ -76,6 +81,6 @@ pub use search_shape::{
 pub use weight_lineage::{SampleRead, WeightSample};
 pub use preview::{
     HuggingFaceDiscovery, PreparedPreview, PreparedPreviewHeader, RemoteGgufHeader,
-    cached_hugging_face_repository, pinned_hugging_face_repository,
-    refresh_hugging_face_repository,
+    VirtualPreviewHeader, VirtualPreviewHeaders, cached_hugging_face_repository,
+    pinned_hugging_face_repository, refresh_hugging_face_repository,
 };

@@ -29,6 +29,7 @@ use seismic_lang::{
 
 enum Input {
     Tensor(DType, Vec<usize>, Vec<f32>),
+    I32(Vec<usize>, Vec<i32>),
     F32(f32),
 }
 
@@ -53,6 +54,9 @@ fn interpret(
         .map(|input| match input {
             Input::Tensor(dtype, shape, values) => Arg::Tensor(interpreter.add_tensor(
                 TensorData::dense(dtype, shape, values.iter().map(|v| f64::from(*v)).collect()),
+            )),
+            Input::I32(shape, values) => Arg::Tensor(interpreter.add_tensor(
+                TensorData::dense(DType::I32, shape, values.iter().map(|v| f64::from(*v)).collect()),
             )),
             Input::F32(value) => Arg::Scalar(ReferenceScalar::F32(value.to_bits())),
         })
@@ -121,6 +125,16 @@ fn tensor(
         .map(|extent| *extent as u64)
         .collect::<Vec<_>>();
     seismic::Tensor::from_host(&seismic::Charges::tally(device), element, &shape, &bytes).unwrap()
+}
+
+fn rht_tag(device: &seismic::Device, mode: u64) -> seismic::Tensor {
+    seismic::Tensor::from_host(
+        &seismic::Charges::tally(device),
+        seismic::Element::i32(),
+        &[0, mode],
+        &[],
+    )
+    .unwrap()
 }
 
 fn read(tensor: &seismic::Tensor, dtype: DType) -> Vec<f32> {
@@ -343,17 +357,22 @@ impl Case {
         let (s, h, r, width) = (self.s, self.h, self.r, self.width());
         let gamma_f16 = Self::gamma_f16_block(r);
         let subnormal = r as f64 * 2f64.powi(-24);
-        let mut bounds = Vec::with_capacity(self.rows * width);
+        let mut bounds = Vec::with_capacity(self.rows * h);
         for row in 0..self.rows {
             let x = &self.hidden[row * width..(row + 1) * width];
             let scales = Self::scales(x, s, h);
             let row_low = &low[row * r..(row + 1) * r];
-            for at in 0..width {
-                let abs_dot: f64 = (0..r)
-                    .map(|k| (row_low[k] * f64::from(self.up[at * r + k])).abs())
-                    .sum();
-                let normalized = f64::from(x[at]) * scales[at / h] * f64::from(self.norm[at]);
-                bounds.push(0.25 * (gamma_f16 * abs_dot + subnormal) * normalized.abs() / s as f64);
+            for col in 0..h {
+                let mut bound = 0.0f64;
+                for stream in 0..s {
+                    let at = stream * h + col;
+                    let abs_dot: f64 = (0..r)
+                        .map(|k| (row_low[k] * f64::from(self.up[at * r + k])).abs())
+                        .sum();
+                    let normalized = f64::from(x[at]) * scales[stream] * f64::from(self.norm[at]);
+                    bound += 0.25 * (gamma_f16 * abs_dot + subnormal) * normalized.abs() / s as f64;
+                }
+                bounds.push(bound);
             }
         }
         bounds
@@ -378,6 +397,9 @@ impl Case {
                 Input::Tensor(DType::BF16, vec![r, width], self.down.clone()),
                 Input::Tensor(DType::F32, vec![self.c * s, width], self.inject.clone()),
                 Input::F32(EPSILON),
+                Input::Tensor(DType::F32, vec![0], vec![]),
+                Input::Tensor(DType::F32, vec![0], vec![]),
+                Input::I32(vec![0, 0], vec![]),
             ],
         );
         let low = down[0].iter().map(|v| *v as f32).collect::<Vec<_>>();
@@ -392,6 +414,8 @@ impl Case {
                 Input::Tensor(DType::F32, vec![rows, s, h], self.hidden.clone()),
                 Input::Tensor(DType::F32, vec![rows, s], inverse),
                 Input::Tensor(DType::F32, vec![s, h], self.norm.clone()),
+                Input::Tensor(DType::F32, vec![0], vec![]),
+                Input::I32(vec![0, 0], vec![]),
             ],
         );
         let [low, inject, inverse] = <[Vec<f64>; 3]>::try_from(down).unwrap();
@@ -448,12 +472,16 @@ impl Case {
     }
 
     /// The statics of the case's entries.
-    fn statics(&self) -> [(&'static str, u64); 4] {
+    fn statics(&self) -> [(&'static str, u64); 8] {
         [
             ("H", self.h as u64),
             ("S", self.s as u64),
             ("LR", self.r as u64),
             ("C", self.c as u64),
+            ("DS", 0),
+            ("IS", 0),
+            ("US", 0),
+            ("RHT", 0),
         ]
     }
 
@@ -477,6 +505,9 @@ impl Case {
                 norm: &tensor(device, DType::F32, &[s, h], &self.norm),
                 down_weight: &tensor(device, DType::BF16, &[r, width], &self.down),
                 inject_weight: &tensor(device, DType::F32, &[self.c * s, width], &self.inject),
+                down_scale: &tensor(device, DType::F32, &[0], &[]),
+                inject_scale: &tensor(device, DType::F32, &[0], &[]),
+                rht: &rht_tag(device, 0),
                 epsilon: EPSILON,
             })
             .unwrap();
@@ -495,7 +526,7 @@ impl Case {
         let charges = seismic::Charges::tally(device);
         let statics = self.statics();
         let entry = Self::up_entry();
-        let declared = default_spec(device, &entry, &statics[..3]);
+        let declared = default_spec(device, &entry, &statics);
         let low = expected[0].iter().map(|v| *v as f32).collect::<Vec<_>>();
         let inverse = expected[2].iter().map(|v| *v as f32).collect::<Vec<_>>();
         let gated = entry
@@ -507,6 +538,8 @@ impl Case {
                 hidden: &tensor(device, DType::F32, &[rows, s, h], &self.hidden),
                 inverse: &tensor(device, DType::F32, &[rows, s], &inverse),
                 norm: &tensor(device, DType::F32, &[s, h], &self.norm),
+                up_scale: &tensor(device, DType::F32, &[0], &[]),
+                rht: &rht_tag(device, 0),
             })
             .unwrap();
         read(&gated.value, DType::F32)
@@ -618,7 +651,7 @@ fn native_stream_mix_matches_portable_bodies() {
                         assert_close(&format!("{label} OPERAND=1 inverse"), &inverse_f16, &expected[2], 0.0, 1e-5);
                     }
                     if case.rows > common::bound::gemv_rows(device.backend())
-                        && default_spec(device, &Case::up_entry(), &statics[..3]).param("OPERAND") == Some(1)
+                        && default_spec(device, &Case::up_entry(), &statics).param("OPERAND") == Some(1)
                     {
                         let partials_f16 = case.gated(device, &expected, |s| s);
                         assert_within_bounds(
@@ -974,6 +1007,7 @@ impl Projection {
             ("W", self.w as u64),
             ("OS", 0),
             ("OB", 0),
+            ("RHT", 0),
         ];
         // The statics this backend's native declares.
         let declared = seismic::generated::native_implementation::<attention_output::Entry>(device)
@@ -992,7 +1026,7 @@ impl Projection {
             OW: seismic::Element::bf16(),
             A: seismic::Element::bf16(),
         };
-        let specialization =
+        let specialization = without_f16_operand(
             seismic::generated::native_default_specialization::<attention_output::Entry>(
                 device,
                 &statics,
@@ -1002,7 +1036,8 @@ impl Projection {
                 ],
             )
             .unwrap()
-            .expect("attention_output joins through the comb on this backend");
+            .expect("attention_output joins through the comb on this backend"),
+        );
         let joined = declared::prepared(device, &attention_output::native_entry_with(elements), &specialization)
             .unwrap()
             .call(&charges, attention_output::Args {
@@ -1013,6 +1048,7 @@ impl Projection {
                 unrounded: 0,
                 output_scale: &tensor(device, DType::F32, &[0], &[]),
                 output_bound: &tensor(device, DType::F32, &[0], &[]),
+                rht: &seismic::Tensor::from_host(&charges, seismic::Element::i32(), &[0, 0], &[]).unwrap(),
             })
             .unwrap();
         read(&joined.value, DType::F32)
@@ -1604,7 +1640,7 @@ fn metal_stream_mix_up_admits_tall_k64_at_rank_320() {
         A: seismic::Element::bf16(),
     });
     let default_spec = declared::declared(&device, &entry, |name| {
-        statics[..3]
+        statics
             .iter()
             .find(|(given, _)| *given == name)
             .unwrap_or_else(|| panic!("static {name} is given"))
@@ -1613,7 +1649,7 @@ fn metal_stream_mix_up_admits_tall_k64_at_rank_320() {
     .unwrap();
     assert_eq!(default_spec.param("TALL"), Some(1), "dense bf16 stream_mix_up defaults to TALL=1 (tall gemm)");
     let specialization = declared::declared(&device, &entry, |name| {
-        statics[..3]
+        statics
             .iter()
             .find(|(given, _)| *given == name)
             .unwrap_or_else(|| panic!("static {name} is given"))
@@ -1645,6 +1681,8 @@ fn metal_stream_mix_up_admits_tall_k64_at_rank_320() {
             hidden: &tensor(&device, DType::F32, &[rows, s, h], &case.hidden),
             inverse: &tensor(&device, DType::F32, &[rows, s], &inverse),
             norm: &tensor(&device, DType::F32, &[s, h], &case.norm),
+            up_scale: &tensor(&device, DType::F32, &[0], &[]),
+            rht: &rht_tag(&device, 0),
         })
         .unwrap();
     assert_close(
@@ -1801,7 +1839,7 @@ fn metal_q3k_and_iq4xs_default_to_tall_k128() {
         let routed_statics = |dim: &str| match dim {
             "H" | "F" => 512,
             "T" => 32,
-            "GS" | "US" | "LB" => 0,
+            "GS" | "GR" | "US" | "UR" | "DS" | "DR" | "LB" | "RHT" => 0,
             other => panic!("unexpected static {other}"),
         };
         let default_spec = metal_floor_spec::<magnitude_kernels::routed_experts::Entry>(
@@ -1846,12 +1884,63 @@ fn metal_q3k_and_iq4xs_default_to_tall_k128() {
         |dim| match dim {
             "H" | "F" => 512,
             "T" => 32,
-            "GS" | "US" | "LB" => 0,
+            "GS" | "GR" | "US" | "UR" | "DS" | "DR" | "LB" | "RHT" => 0,
             other => panic!("unexpected static {other}"),
         },
         &[],
     );
     assert_eq!(q2g64_spec.param("PACK"), Some(1), "routed_experts q2g64 retains PACK=1");
+}
+
+/// Regression test for #417: `OnDevice::with_defaults_at` must preserve the
+/// resolved reference specialization of dependent launch parameters
+/// (`DOWN_TALL_K`) on Metal `routed_experts` when an upstream arithmetic
+/// parameter (`DOWN_PACK`) has a distinct `reference` value.
+#[test]
+fn metal_routed_experts_with_defaults_at_preserves_reference_tall_k() {
+    let backend = seismic::BackendName::Metal;
+    let resident = backend.resident_layout();
+    let iq2xxs = seismic::Element::stored("iq2xxs", resident).unwrap();
+    let nvfp4 = seismic::Element::stored("nvfp4g16", resident).unwrap();
+    let native = seismic::generated::native_implementation_at::<
+        magnitude_kernels::routed_experts::Entry,
+    >(
+        backend,
+        &[
+            ("A", seismic::Element::bf16()),
+            ("EGW", iq2xxs),
+            ("EUW", iq2xxs),
+            ("EDW", nvfp4),
+        ],
+    )
+    .unwrap()
+    .expect("Metal routed_experts native implementation");
+    let before = native.at_device(&seismic::device::BackendFloor(backend));
+    let statics = before
+        .statics
+        .iter()
+        .fold(seismic::NativeSpecialization::new(), |at, name| {
+            let value = match name.as_str() {
+                "H" | "F" => 512,
+                "T" => 32,
+                "GS" | "GR" | "US" | "UR" | "DS" | "DR" | "LB" | "RHT" => 0,
+                other => panic!("unexpected static {other}"),
+            };
+            at.with_static(name.clone(), value)
+        });
+    let after = before.clone().with_defaults_at(&statics).unwrap();
+    let routed_down_tall =
+        crate::common::metal_launch::<magnitude_kernels::routed_experts::Entry>("down_tall");
+    let default_before = before.default_specialization(&statics).unwrap();
+    let default_after = after.default_specialization(&statics).unwrap();
+    let reference_before = before.reference_specialization(&statics).unwrap();
+    let reference_after = after.reference_specialization(&statics).unwrap();
+    assert_eq!(default_before.param("DOWN_PACK"), Some(1));
+    assert_eq!(default_before.launch_param(routed_down_tall, "DOWN_TALL_K"), Some(64));
+    assert_eq!(default_after, default_before);
+    assert_eq!(reference_before.param("DOWN_PACK"), Some(0));
+    assert_eq!(reference_before.launch_param(routed_down_tall, "DOWN_TALL_K"), Some(128));
+    assert_eq!(reference_after, reference_before);
 }
 
 /// Verifies CUDA `stream_mix_up` collapsed `float4` epilogue and scalar tail
@@ -1869,7 +1958,7 @@ fn cuda_stream_mix_up_coalesced_preserves_canonical_overflow_free_order() {
     let charges = seismic::Charges::tally(&device);
     let (h, s, r, rows) = (130usize, 4usize, 64usize, 70usize);
     let width = s * h;
-    let statics = [("H", h as u64), ("S", s as u64), ("LR", r as u64)];
+    let statics = [("H", h as u64), ("S", s as u64), ("LR", r as u64), ("US", 0), ("RHT", 0)];
     let low = vec![0.0f32; rows * r];
     let up = vec![0.0f32; width * r];
     let hidden = vec![2.0f32.powi(60); rows * width];
@@ -1893,6 +1982,8 @@ fn cuda_stream_mix_up_coalesced_preserves_canonical_overflow_free_order() {
             hidden: &tensor(&device, DType::F32, &[rows, s, h], &hidden),
             inverse: &tensor(&device, DType::F32, &[rows, s], &inverse),
             norm: &tensor(&device, DType::F32, &[s, h], &norm),
+            up_scale: &tensor(&device, DType::F32, &[0], &[]),
+            rht: &rht_tag(&device, 0),
         },
     )
     .unwrap();
@@ -1925,7 +2016,15 @@ fn cuda_stream_mix_down_mixed_f16_bf16_inject_preserves_bf16_range() {
     let charges = seismic::Charges::tally(&device);
     let (h, s, r, c, rows) = (256usize, 4usize, 64usize, 1usize, 70usize);
     let width = s * h;
-    let statics = [("H", h as u64), ("S", s as u64), ("LR", r as u64), ("C", c as u64)];
+    let statics = [
+        ("H", h as u64),
+        ("S", s as u64),
+        ("LR", r as u64),
+        ("C", c as u64),
+        ("DS", 0),
+        ("IS", 0),
+        ("RHT", 0),
+    ];
     let hidden = vec![1.0f32; rows * width];
     let norm = vec![1.0f32; width];
     let down_w = seismic::Tensor::from_host(
@@ -1971,6 +2070,9 @@ fn cuda_stream_mix_down_mixed_f16_bf16_inject_preserves_bf16_range() {
                 norm: &tensor(&device, DType::F32, &[s, h], &norm),
                 down_weight: &down_w,
                 inject_weight: &tensor(&device, DType::BF16, &[c * s, width], &inject_w),
+                down_scale: &tensor(&device, DType::F32, &[0], &[]),
+                inject_scale: &tensor(&device, DType::F32, &[0], &[]),
+                rht: &rht_tag(&device, 0),
                 epsilon: 0.0,
             },
         )
@@ -2040,7 +2142,7 @@ fn cuda_stream_mix_up_collapsed_qwen4_parity() {
     };
     let (h, s, r) = (2048usize, 4usize, 256usize);
     let width = s * h;
-    let statics = [("H", h as u64), ("S", s as u64), ("LR", r as u64)];
+    let statics = [("H", h as u64), ("S", s as u64), ("LR", r as u64), ("US", 0), ("RHT", 0)];
     let source = seismic::Element::named("gguf_q8_0").unwrap();
     let resident =
         seismic::Element::stored("q8g32s", device.backend().resident_layout()).unwrap();
@@ -2132,6 +2234,8 @@ fn cuda_stream_mix_up_collapsed_qwen4_parity() {
                             hidden: &hidden_tensor,
                             inverse: &inv_tensor,
                             norm: &norm_tensor,
+                            up_scale: &tensor(&device, DType::F32, &[0], &[]),
+                            rht: &rht_tag(&device, 0),
                         },
                     )
                     .unwrap()
@@ -2152,6 +2256,669 @@ fn cuda_stream_mix_up_collapsed_qwen4_parity() {
             } else {
                 assert_close(&label, &out, &expected, 1e-6, 1e-4);
             }
+        }
+    }
+}
+
+/// Verifies Qwen4 Metal `stream_mix_up` (`H = 2048, S = 4, LR = 256`,
+/// `UW = q8g32s@rows32`, `NW = bf16`, `A = bf16`) across collapsed decode
+/// (`M in {1, 2}`), `gemv_rows` / `batch` + `collapse` (`M in {3, 4, 5, 8, 9, 16}`),
+/// `gemm_small` + `collapse` (`M = 17`), `MATRIX_FROM in {2, 3, 5}`, and multi-pass
+/// `S = 6` matches the host ascending stream collapse.
+#[test]
+fn metal_stream_mix_up_collapsed_qwen4_parity() {
+    let Some(device) = devices()
+        .into_iter()
+        .find(|device| device.backend() == seismic::BackendName::Metal)
+    else {
+        return;
+    };
+    let sigmoid = |v: f64| 1.0 / (1.0 + (-v).exp());
+    let source = seismic::Element::named("gguf_q8_0").unwrap();
+    let resident =
+        seismic::Element::stored("q8g32s", device.backend().resident_layout()).unwrap();
+    let charges = seismic::Charges::tally(&device);
+    for (h, s, r, row_counts, matrix_froms) in [
+        (2048usize, 4usize, 256usize, &[1usize, 2, 3, 4, 5, 8, 9, 16, 17][..], &[5u64, 3, 2][..]),
+        (64usize, 6usize, 64usize, &[1usize, 2, 3, 5][..], &[5u64][..]),
+    ] {
+        let width = s * h;
+        let statics = [("H", h as u64), ("S", s as u64), ("LR", r as u64), ("US", 0), ("RHT", 0)];
+        let weight_shape = [width as u64, r as u64];
+        let raw_len = source.canonical_byte_len(&weight_shape).unwrap() as usize;
+        let mut raw = vec![0u8; raw_len];
+        for (block, chunk) in raw.chunks_exact_mut(34).enumerate() {
+            let scale = (0x2c00u16 + ((block & 7) as u16) * 0x0100u16).to_le_bytes();
+            chunk[0] = scale[0];
+            chunk[1] = scale[1];
+            for (i, byte) in chunk[2..].iter_mut().enumerate() {
+                let mix = ((block as u32).wrapping_mul(131) ^ (i as u32).wrapping_mul(37)) & 0x1f;
+                *byte = (mix as i32 - 16) as i8 as u8;
+            }
+        }
+        let packed = resident.repack_host(source, &weight_shape, &raw).unwrap();
+        let decoded = resident
+            .decode_host(&weight_shape, &packed)
+            .unwrap()
+            .into_iter()
+            .map(|v| v as f32)
+            .collect::<Vec<_>>();
+        let up_tensor = seismic::Tensor::from_host(&charges, resident, &weight_shape, &packed).unwrap();
+        let norm = bf16(&pattern(width, 3, 0.5).iter().map(|v| 1.0 + v).collect::<Vec<_>>());
+        let norm_tensor = tensor(&device, DType::BF16, &[s, h], &norm);
+        let kernels: Vec<(u64, _)> = matrix_froms
+            .iter()
+            .map(|&matrix_from| {
+                let entry = stream_mix_up::native_entry_with(stream_mix_up::Elements {
+                    UW: resident,
+                    NW: seismic::Element::bf16(),
+                    A: seismic::Element::bf16(),
+                });
+                let spec = default_spec(&device, &entry, &statics).with_param("MATRIX_FROM", matrix_from);
+                (matrix_from, entry.prepare(&device, &spec).unwrap())
+            })
+            .collect();
+        for &rows in row_counts {
+            let low = bf16(&pattern(rows * r, 5 + rows as u32, 0.25));
+            let hidden = pattern(rows * width, 11 + rows as u32, 4.0);
+            let inverse = (0..rows * s)
+                .map(|i| 0.5 + 0.1 * (i % s) as f32)
+                .collect::<Vec<_>>();
+            let mut expected = Vec::with_capacity(rows * h);
+            for row in 0..rows {
+                let row_low = &low[row * r..(row + 1) * r];
+                let x = &hidden[row * width..(row + 1) * width];
+                let scales = &inverse[row * s..(row + 1) * s];
+                for column in 0..h {
+                    let mut acc = 0.0f64;
+                    for stream in 0..s {
+                        let at = stream * h + column;
+                        let gate: f64 = (0..r)
+                            .map(|k| f64::from(row_low[k]) * f64::from(decoded[at * r + k]))
+                            .sum();
+                        let normalized =
+                            f64::from(x[at]) * f64::from(scales[stream]) * f64::from(norm[at]);
+                        acc += sigmoid(gate) * normalized / s as f64;
+                    }
+                    expected.push(acc);
+                }
+            }
+            let low_tensor = tensor(&device, DType::BF16, &[rows, r], &low);
+            let hidden_tensor = tensor(&device, DType::F32, &[rows, s, h], &hidden);
+            let inv_tensor = tensor(&device, DType::F32, &[rows, s], &inverse);
+            for (matrix_from, kernel) in &kernels {
+                let out = read(
+                    &kernel
+                        .call(
+                            &charges,
+                            stream_mix_up::Args {
+                                low: &low_tensor,
+                                up_weight: &up_tensor,
+                                hidden: &hidden_tensor,
+                                inverse: &inv_tensor,
+                                norm: &norm_tensor,
+                                up_scale: &tensor(&device, DType::F32, &[0], &[]),
+                                rht: &rht_tag(&device, 0),
+                            },
+                        )
+                        .unwrap()
+                        .value,
+                    DType::F32,
+                );
+                assert_close(
+                    &format!("Metal Qwen4 stream_mix_up S={s} H={h} LR={r} M={rows} MATRIX_FROM={matrix_from}"),
+                    &out,
+                    &expected,
+                    1e-6,
+                    1e-4,
+                );
+            }
+        }
+    }
+}
+
+/// Regression test for CUDA `stream_mix_down` NVRTC compilation & numerical
+/// parity across quantized (`q8g32s@mma16`, `q4g32s@mma16`) and dense
+/// (`bf16`, `f16`, `f32`) `DW`/`IW` combinations.
+///
+/// Specifically reproduces the RTX N1X Spark / Qwen4 failure where
+/// `NW=bf16, DW=q8g32s@mma16, IW=q8g32s@mma16, A=bf16, C=1` instantiated
+/// `projection::ConcatDense16<packets::W0, packets::W1>` inside a non-dependent
+/// discarded `if constexpr` branch of `mix_gemm`, and verifies both the
+/// segmented path (quantized / mixed / f32) and the `ConcatDense16` path
+/// (matching `bf16` / `f16`) across `gemv1` (`M=1`), `gemv` (`M=2`),
+/// `gemm_small` (`M=17`), and `gemm` (`M=70`).
+#[test]
+fn cuda_stream_mix_down_quantized_and_dense_concat_parity() {
+    let Some(device) = devices()
+        .into_iter()
+        .find(|device| device.backend() == seismic::BackendName::Cuda)
+    else {
+        return;
+    };
+    let charges = seismic::Charges::tally(&device);
+    let resident_layout = device.backend().resident_layout();
+    let q8_src = seismic::Element::named("gguf_q8_0").unwrap();
+    let q8_res = seismic::Element::stored("q8g32s", resident_layout).unwrap();
+    let q4_src = seismic::Element::named("gguf_q4_0").unwrap();
+    let q4_res = seismic::Element::stored("q4g32s", resident_layout).unwrap();
+
+    #[derive(Clone, Copy)]
+    enum WeightKind {
+        Q8,
+        Q4,
+        Bf16,
+        F16,
+        F32,
+    }
+
+    let make_weight = |kind: WeightKind, rows: usize, cols: usize, seed: u32| -> (seismic::Element, seismic::Tensor, Vec<f32>) {
+        let shape = [rows as u64, cols as u64];
+        match kind {
+            WeightKind::Q8 => {
+                let raw_len = q8_src.canonical_byte_len(&shape).unwrap() as usize;
+                let mut raw = vec![0u8; raw_len];
+                for (block, chunk) in raw.chunks_exact_mut(34).enumerate() {
+                    let scale = (0x2c00u16 + (((block as u32 + seed) & 7) as u16) * 0x0100u16).to_le_bytes();
+                    chunk[0] = scale[0];
+                    chunk[1] = scale[1];
+                    for (i, byte) in chunk[2..].iter_mut().enumerate() {
+                        let mix = ((block as u32).wrapping_mul(131) ^ (i as u32).wrapping_mul(37) ^ seed) & 0x1f;
+                        *byte = (mix as i32 - 16) as i8 as u8;
+                    }
+                }
+                let packed = q8_res.repack_host(q8_src, &shape, &raw).unwrap();
+                let decoded = q8_res
+                    .decode_host(&shape, &packed)
+                    .unwrap()
+                    .into_iter()
+                    .map(|v| v as f32)
+                    .collect();
+                let t = seismic::Tensor::from_host(&charges, q8_res, &shape, &packed).unwrap();
+                (q8_res, t, decoded)
+            }
+            WeightKind::Q4 => {
+                let raw_len = q4_src.canonical_byte_len(&shape).unwrap() as usize;
+                let mut raw = vec![0u8; raw_len];
+                for (block, chunk) in raw.chunks_exact_mut(18).enumerate() {
+                    let scale = (0x2c00u16 + (((block as u32 + seed) & 7) as u16) * 0x0100u16).to_le_bytes();
+                    chunk[0] = scale[0];
+                    chunk[1] = scale[1];
+                    for (i, byte) in chunk[2..].iter_mut().enumerate() {
+                        let lo = ((block as u32).wrapping_mul(97) ^ (i as u32).wrapping_mul(29) ^ seed) & 0x0f;
+                        let hi = ((block as u32).wrapping_mul(53) ^ (i as u32).wrapping_mul(71) ^ seed) & 0x0f;
+                        *byte = (lo | (hi << 4)) as u8;
+                    }
+                }
+                let packed = q4_res.repack_host(q4_src, &shape, &raw).unwrap();
+                let decoded = q4_res
+                    .decode_host(&shape, &packed)
+                    .unwrap()
+                    .into_iter()
+                    .map(|v| v as f32)
+                    .collect();
+                let t = seismic::Tensor::from_host(&charges, q4_res, &shape, &packed).unwrap();
+                (q4_res, t, decoded)
+            }
+            WeightKind::Bf16 => {
+                let values = bf16(&pattern(rows * cols, seed, 0.04));
+                let t = tensor(&device, DType::BF16, &[rows, cols], &values);
+                (seismic::Element::bf16(), t, values)
+            }
+            WeightKind::F16 => {
+                let raw_vals = pattern(rows * cols, seed, 0.04);
+                let bytes: Vec<u8> = raw_vals
+                    .iter()
+                    .flat_map(|v| registry::f16_bits(*v).to_le_bytes())
+                    .collect();
+                let elem = seismic::Element::f16();
+                let decoded = elem
+                    .decode_host(&shape, &bytes)
+                    .unwrap()
+                    .into_iter()
+                    .map(|v| v as f32)
+                    .collect();
+                let t = seismic::Tensor::from_host(&charges, elem, &shape, &bytes).unwrap();
+                (elem, t, decoded)
+            }
+            WeightKind::F32 => {
+                let values = pattern(rows * cols, seed, 0.04);
+                let t = tensor(&device, DType::F32, &[rows, cols], &values);
+                (seismic::Element::f32(), t, values)
+            }
+        }
+    };
+
+    let (h, s, r) = (256usize, 4usize, 64usize);
+    let width = s * h;
+    let norm = bf16(&pattern(width, 19, 0.5).iter().map(|v| 1.0 + v).collect::<Vec<_>>());
+    let norm_tensor = tensor(&device, DType::BF16, &[s, h], &norm);
+
+    struct CaseSpec<'a> {
+        name: &'a str,
+        dw: WeightKind,
+        iw: WeightKind,
+        c: usize,
+        row_counts: &'a [usize],
+        f32_weights: bool,
+    }
+
+    let cases = [
+        CaseSpec { name: "q8g32s+q8g32s C=1", dw: WeightKind::Q8, iw: WeightKind::Q8, c: 1, row_counts: &[1, 2, 17, 70], f32_weights: false },
+        CaseSpec { name: "q8g32s+q8g32s C=0", dw: WeightKind::Q8, iw: WeightKind::Q8, c: 0, row_counts: &[17], f32_weights: false },
+        CaseSpec { name: "q4g32s+q8g32s C=1", dw: WeightKind::Q4, iw: WeightKind::Q8, c: 1, row_counts: &[2, 17, 70], f32_weights: false },
+        CaseSpec { name: "q8g32s+bf16 C=1", dw: WeightKind::Q8, iw: WeightKind::Bf16, c: 1, row_counts: &[17], f32_weights: false },
+        CaseSpec { name: "bf16+bf16 C=1", dw: WeightKind::Bf16, iw: WeightKind::Bf16, c: 1, row_counts: &[17, 70], f32_weights: false },
+        CaseSpec { name: "bf16+bf16 C=0", dw: WeightKind::Bf16, iw: WeightKind::Bf16, c: 0, row_counts: &[17], f32_weights: false },
+        CaseSpec { name: "f16+f16 C=1", dw: WeightKind::F16, iw: WeightKind::F16, c: 1, row_counts: &[17], f32_weights: false },
+        CaseSpec { name: "f32+f32 C=1", dw: WeightKind::F32, iw: WeightKind::F32, c: 1, row_counts: &[17], f32_weights: true },
+    ];
+
+    let silu = |v: f64| v / (1.0 + (-v).exp());
+    let two_sigmoid = |v: f64| 2.0 / (1.0 + (-v).exp());
+
+    for case in &cases {
+        let CaseSpec { name, dw: dw_kind, iw: iw_kind, c, row_counts, f32_weights } = *case;
+        let (dw_elem, down_tensor, down_decoded) = make_weight(dw_kind, r, width, 41);
+        let (iw_elem, inject_tensor, inject_decoded) = make_weight(iw_kind, c * s, width, 73);
+        let statics = [
+            ("H", h as u64),
+            ("S", s as u64),
+            ("LR", r as u64),
+            ("C", c as u64),
+            ("DS", 0),
+            ("IS", 0),
+            ("RHT", 0),
+        ];
+        let entry = stream_mix_down::native_entry_with(stream_mix_down::Elements {
+            NW: seismic::Element::bf16(),
+            DW: dw_elem,
+            IW: iw_elem,
+            A: seismic::Element::bf16(),
+        });
+        let spec = without_f16_operand(default_spec(&device, &entry, &statics));
+        let kernel = entry
+            .prepare(&device, &spec)
+            .unwrap_or_else(|e| panic!("CUDA stream_mix_down {name} failed to prepare: {e}"));
+
+        for &rows in row_counts {
+            let hidden = pattern(rows * width, 101 + rows as u32, 3.0);
+            let hidden_tensor = tensor(&device, DType::F32, &[rows, s, h], &hidden);
+            let out = kernel
+                .call(
+                    &charges,
+                    stream_mix_down::Args {
+                        hidden: &hidden_tensor,
+                        norm: &norm_tensor,
+                        down_weight: &down_tensor,
+                        inject_weight: &inject_tensor,
+                        down_scale: &tensor(&device, DType::F32, &[0], &[]),
+                        inject_scale: &tensor(&device, DType::F32, &[0], &[]),
+                        rht: &rht_tag(&device, 0),
+                        epsilon: EPSILON,
+                    },
+                )
+                .unwrap_or_else(|e| panic!("CUDA stream_mix_down {name} M={rows} failed to call: {e}"));
+            let low_actual = read(&out.r0, DType::BF16);
+            let inject_actual = read(&out.r1, DType::F32);
+            let inv_actual = read(&out.r2, DType::F32);
+
+            let mut expected_inv = Vec::with_capacity(rows * s);
+            let mut expected_low = Vec::with_capacity(rows * r);
+            let mut expected_inject = Vec::with_capacity(rows * c * s);
+            for row in 0..rows {
+                let x = &hidden[row * width..(row + 1) * width];
+                let scales = Case::scales(x, s, h);
+                expected_inv.extend(scales.iter().copied());
+                let normed: Vec<f64> = (0..width)
+                    .map(|at| {
+                        let v = (f64::from(x[at]) * scales[at / h] * f64::from(norm[at])) as f32;
+                        f64::from(registry::bf16_round(v))
+                    })
+                    .collect();
+                for col in 0..r {
+                    let dot: f64 = (0..width)
+                        .map(|at| normed[at] * f64::from(down_decoded[col * width + at]))
+                        .sum();
+                    expected_low.push(silu(dot / s as f64));
+                }
+                for col in 0..c * s {
+                    let dot: f64 = (0..width)
+                        .map(|at| normed[at] * f64::from(inject_decoded[col * width + at]))
+                        .sum();
+                    expected_inject.push(two_sigmoid(dot / s as f64));
+                }
+            }
+
+            let label = format!("CUDA stream_mix_down {name} M={rows}");
+            let low_rel = if f32_weights { 2e-2 } else { 1e-2 };
+            let inject_abs = if f32_weights { 5e-3 } else { 1e-4 };
+            assert_close(&format!("{label} low"), &low_actual, &expected_low, 1e-3, low_rel);
+            assert_close(&format!("{label} inject"), &inject_actual, &expected_inject, inject_abs, 1e-3);
+            assert_close(&format!("{label} inverse"), &inv_actual, &expected_inv, 0.0, 1e-5);
+        }
+    }
+}
+
+/// Fused static `RHT` (`1`: universal fixed `RHT256_NEG_MASK`, `2`: pure `WHT256`)
+/// and per-row `up_scale` in `stream_mix_down` and `stream_mix_up` match the
+/// portable oracle across every row class (`1, 2, 5, 17, 70`) on GPU and CPU.
+#[test]
+fn stream_mix_down_and_up_fused_rht_and_scale_parity() {
+    let module = crate::common::kernels();
+    let (h, s, r, c) = (256usize, 4usize, 256usize, 1usize);
+    let width = s * h;
+    let up_scale_vals: Vec<f32> = pattern(width, 31, 0.3).iter().map(|v| 1.0 + v).collect();
+    let down_scale_vals: Vec<f32> = pattern(r, 37, 0.3).iter().map(|v| 1.0 + v).collect();
+    let inject_scale_vals: Vec<f32> = pattern(c * s, 41, 0.3).iter().map(|v| 1.0 + v).collect();
+    let rht_row = |input: &[f32], mode: u64| -> Vec<f64> {
+        let mut out = vec![0.0f64; input.len()];
+        for (blk, chunk) in input.chunks_exact(256).enumerate() {
+            let mut buf = [0.0f32; 256];
+            for l in 0..256 {
+                let neg = mode == 1 && ((magnitude_ggml::RHT256_NEG_MASK[l >> 5] >> (l & 31)) & 1) != 0;
+                buf[l] = if neg { -chunk[l] } else { chunk[l] };
+            }
+            let mut stride = 1usize;
+            while stride < 256 {
+                let mut base = 0usize;
+                while base < 256 {
+                    for j in 0..stride {
+                        let a = buf[base + j];
+                        let b = buf[base + j + stride];
+                        buf[base + j] = a + b;
+                        buf[base + j + stride] = a - b;
+                    }
+                    base += stride * 2;
+                }
+                stride *= 2;
+            }
+            for l in 0..256 {
+                out[blk * 256 + l] = f64::from(registry::bf16_round(buf[l] * 0.0625));
+            }
+        }
+        out
+    };
+    let sigmoid = |v: f64| 1.0 / (1.0 + (-v).exp());
+    let round = |v: f64| f64::from(registry::bf16_round(v as f32));
+    for rht_mode in [1u64, 2u64] {
+        for &rows in &[1usize, 2, 5, 17, 70] {
+            let case = Case::new((h, s, r), c, rows);
+            let (down_ref, up_ref) = if rows == 1 {
+                let down = interpret(
+                    &module,
+                    "stream_mix_down",
+                    &[
+                        ("NW", DType::F32),
+                        ("DW", DType::BF16),
+                        ("IW", DType::F32),
+                        ("A", DType::BF16),
+                    ],
+                    vec![
+                        Input::Tensor(DType::F32, vec![rows, s, h], case.hidden.clone()),
+                        Input::Tensor(DType::F32, vec![s, h], case.norm.clone()),
+                        Input::Tensor(DType::BF16, vec![r, width], case.down.clone()),
+                        Input::Tensor(DType::F32, vec![c * s, width], case.inject.clone()),
+                        Input::F32(EPSILON),
+                        Input::Tensor(DType::F32, vec![r], down_scale_vals.clone()),
+                        Input::Tensor(DType::F32, vec![c * s], inject_scale_vals.clone()),
+                        Input::I32(vec![0, rht_mode as usize], vec![]),
+                    ],
+                );
+                let low_f32: Vec<f32> = down[0].iter().map(|v| *v as f32).collect();
+                let inv_f32: Vec<f32> = down[2].iter().map(|v| *v as f32).collect();
+                let up = interpret(
+                    &module,
+                    "stream_mix_up",
+                    &[("UW", DType::BF16), ("NW", DType::F32), ("A", DType::BF16)],
+                    vec![
+                        Input::Tensor(DType::BF16, vec![rows, r], low_f32),
+                        Input::Tensor(DType::BF16, vec![width, r], case.up.clone()),
+                        Input::Tensor(DType::F32, vec![rows, s, h], case.hidden.clone()),
+                        Input::Tensor(DType::F32, vec![rows, s], inv_f32),
+                        Input::Tensor(DType::F32, vec![s, h], case.norm.clone()),
+                        Input::Tensor(DType::F32, vec![width], up_scale_vals.clone()),
+                        Input::I32(vec![0, rht_mode as usize], vec![]),
+                    ],
+                );
+                (down, up)
+            } else {
+                let (mut low_all, mut inj_all, mut inv_all, mut up_all) =
+                    (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+                for row in 0..rows {
+                    let x = &case.hidden[row * width..(row + 1) * width];
+                    let scales = Case::scales(x, s, h);
+                    inv_all.extend(&scales);
+                    let normed: Vec<f32> = (0..width)
+                        .map(|at| registry::bf16_round((f64::from(x[at]) * scales[at / h] * f64::from(case.norm[at])) as f32))
+                        .collect();
+                    let rotated = rht_row(&normed, rht_mode);
+                    let row_low: Vec<f64> = (0..r)
+                        .map(|col| {
+                            let dot: f64 = (0..width).map(|at| rotated[at] * f64::from(case.down[col * width + at])).sum();
+                            let v = dot * f64::from(down_scale_vals[col]) / s as f64;
+                            round(v * sigmoid(v))
+                        })
+                        .collect();
+                    for col in 0..c * s {
+                        let dot: f64 = (0..width).map(|at| rotated[at] * f64::from(case.inject[col * width + at])).sum();
+                        inj_all.push(2.0 * sigmoid(dot * f64::from(inject_scale_vals[col]) / s as f64));
+                    }
+                    let row_low_f32: Vec<f32> = row_low.iter().map(|v| *v as f32).collect();
+                    let rot_low = rht_row(&row_low_f32, rht_mode);
+                    for col in 0..h {
+                        let mut acc = 0.0f64;
+                        for stream in 0..s {
+                            let at = stream * h + col;
+                            let gate: f64 = (0..r).map(|k| rot_low[k] * f64::from(case.up[at * r + k])).sum();
+                            let normalized = f64::from(x[at]) * scales[stream] * f64::from(case.norm[at]);
+                            acc += sigmoid(gate * f64::from(up_scale_vals[at])) * normalized / s as f64;
+                        }
+                        up_all.push(acc);
+                    }
+                    low_all.extend(row_low);
+                }
+                (vec![low_all, inj_all, inv_all], vec![up_all])
+            };
+            let low_ref_f32: Vec<f32> = down_ref[0].iter().map(|v| *v as f32).collect();
+            let inv_ref_f32: Vec<f32> = down_ref[2].iter().map(|v| *v as f32).collect();
+            let statics = [
+                ("H", h as u64),
+                ("S", s as u64),
+                ("LR", r as u64),
+                ("C", c as u64),
+                ("DS", r as u64),
+                ("IS", (c * s) as u64),
+                ("US", width as u64),
+                ("RHT", rht_mode),
+            ];
+            for device in devices() {
+                let charges = seismic::Charges::tally(&device);
+                let down_entry = Case::down_entry();
+                let mut down_spec = without_f16_operand(default_spec(&device, &down_entry, &statics));
+                if down_spec.param("INT8").is_some() {
+                    down_spec = down_spec.with_param("INT8", 0);
+                }
+                let mixed = down_entry
+                    .prepare(&device, &down_spec)
+                    .unwrap()
+                    .call(
+                        &charges,
+                        stream_mix_down::Args {
+                            hidden: &tensor(&device, DType::F32, &[rows, s, h], &case.hidden),
+                            norm: &tensor(&device, DType::F32, &[s, h], &case.norm),
+                            down_weight: &tensor(&device, DType::BF16, &[r, width], &case.down),
+                            inject_weight: &tensor(&device, DType::F32, &[c * s, width], &case.inject),
+                            down_scale: &tensor(&device, DType::F32, &[r], &down_scale_vals),
+                            inject_scale: &tensor(&device, DType::F32, &[c * s], &inject_scale_vals),
+                            rht: &rht_tag(&device, rht_mode),
+                            epsilon: EPSILON,
+                        },
+                    )
+                    .unwrap();
+                let label = format!("{:?} RHT={rht_mode} M={rows}", device.backend());
+                assert_close(&format!("{label} down low"), &read(&mixed.r0, DType::BF16), &down_ref[0], 1e-3, 1e-2);
+                assert_close(&format!("{label} down inject"), &read(&mixed.r1, DType::F32), &down_ref[1], 1e-4, 1e-3);
+                assert_close(&format!("{label} down inv"), &read(&mixed.r2, DType::F32), &down_ref[2], 0.0, 1e-5);
+
+                let up_entry = Case::up_entry();
+                let mut up_spec = without_f16_operand(default_spec(&device, &up_entry, &statics));
+                if up_spec.param("INT8").is_some() {
+                    up_spec = up_spec.with_param("INT8", 0);
+                }
+                let gated = up_entry
+                    .prepare(&device, &up_spec)
+                    .unwrap()
+                    .call(
+                        &charges,
+                        stream_mix_up::Args {
+                            low: &tensor(&device, DType::BF16, &[rows, r], &low_ref_f32),
+                            up_weight: &tensor(&device, DType::BF16, &[width, r], &case.up),
+                            hidden: &tensor(&device, DType::F32, &[rows, s, h], &case.hidden),
+                            inverse: &tensor(&device, DType::F32, &[rows, s], &inv_ref_f32),
+                            norm: &tensor(&device, DType::F32, &[s, h], &case.norm),
+                            up_scale: &tensor(&device, DType::F32, &[width], &up_scale_vals),
+                            rht: &rht_tag(&device, rht_mode),
+                        },
+                    )
+                    .unwrap();
+                assert_close(&format!("{label} up"), &read(&gated.value, DType::F32), &up_ref[0], 1e-4, 1e-3);
+            }
+        }
+    }
+}
+
+/// Verifies `stream_mix_up` with quantized `UW = q8g32s`, `RHT = 1` (universal
+/// fixed `RHT256_NEG_MASK`), and non-unit per-row `up_scale` across decode
+/// (`M = 1`), verify (`M = 8`), and prefill (`M = 17`, which hits CUDA
+/// `INT8 = 1` + `stage` ordering).
+#[test]
+fn stream_mix_up_rht256_quantized_int8_parity() {
+    let (h, s, r) = (256usize, 4usize, 256usize);
+    let width = s * h;
+    let source = seismic::Element::named("gguf_q8_0").unwrap();
+    let weight_shape = [width as u64, r as u64];
+    let raw_len = source.canonical_byte_len(&weight_shape).unwrap() as usize;
+    let mut raw = vec![0u8; raw_len];
+    for (block, chunk) in raw.chunks_exact_mut(34).enumerate() {
+        let scale = (0x2c00u16 + ((block & 7) as u16) * 0x0100u16).to_le_bytes();
+        chunk[0] = scale[0];
+        chunk[1] = scale[1];
+        for (i, byte) in chunk[2..].iter_mut().enumerate() {
+            let mix = ((block as u32).wrapping_mul(131) ^ (i as u32).wrapping_mul(37)) & 0x1f;
+            *byte = (mix as i32 - 16) as i8 as u8;
+        }
+    }
+    let up_scale_vals: Vec<f32> = (0..width)
+        .map(|i| 0.75 + 0.0005 * (i % 64) as f32 + 0.13 * (i / h) as f32)
+        .collect();
+    let norm = bf16(&pattern(width, 3, 0.5).iter().map(|v| 1.0 + v).collect::<Vec<_>>());
+    let rht_row = |vals: &[f32]| -> Vec<f64> {
+        let mut out = vec![0.0f64; vals.len()];
+        for (blk, chunk) in vals.chunks_exact(256).enumerate() {
+            let mut v = [0.0f32; 256];
+            for l in 0..256 {
+                let neg = ((magnitude_ggml::RHT256_NEG_MASK[l >> 5] >> (l & 31)) & 1) != 0;
+                v[l] = if neg { -chunk[l] } else { chunk[l] };
+            }
+            let mut step = 1usize;
+            while step < 256 {
+                let mut i = 0usize;
+                while i < 256 {
+                    for j in 0..step {
+                        let a = v[i + j];
+                        let b = v[i + j + step];
+                        v[i + j] = a + b;
+                        v[i + j + step] = a - b;
+                    }
+                    i += 2 * step;
+                }
+                step <<= 1;
+            }
+            for i in 0..256 {
+                out[blk * 256 + i] = f64::from(registry::bf16_round(v[i] * 0.0625));
+            }
+        }
+        out
+    };
+    let sigmoid = |v: f64| 1.0 / (1.0 + (-v).exp());
+    let statics = [
+        ("H", h as u64),
+        ("S", s as u64),
+        ("LR", r as u64),
+        ("US", width as u64),
+        ("RHT", 1u64),
+    ];
+    for device in devices() {
+        let resident =
+            seismic::Element::stored("q8g32s", device.backend().resident_layout()).unwrap();
+        let packed = resident.repack_host(source, &weight_shape, &raw).unwrap();
+        let decoded: Vec<f32> = resident
+            .decode_host(&weight_shape, &packed)
+            .unwrap()
+            .into_iter()
+            .map(|v| v as f32)
+            .collect();
+        let charges = seismic::Charges::tally(&device);
+        let up_tensor = seismic::Tensor::from_host(&charges, resident, &weight_shape, &packed).unwrap();
+        let norm_tensor = tensor(&device, DType::BF16, &[s, h], &norm);
+        let up_scale_tensor = tensor(&device, DType::F32, &[width], &up_scale_vals);
+        let entry = stream_mix_up::native_entry_with(stream_mix_up::Elements {
+            UW: resident,
+            NW: seismic::Element::bf16(),
+            A: seismic::Element::bf16(),
+        });
+        let spec = without_f16_operand(default_spec(&device, &entry, &statics));
+        let kernel = entry.prepare(&device, &spec).unwrap();
+        for rows in [1usize, 8, 17] {
+            let low = bf16(&pattern(rows * r, 5 + rows as u32, 0.25));
+            let hidden = pattern(rows * width, 11 + rows as u32, 4.0);
+            let inverse: Vec<f32> = (0..rows * s).map(|i| 0.5 + 0.1 * (i % s) as f32).collect();
+            let mut expected = Vec::with_capacity(rows * h);
+            for row in 0..rows {
+                let rot_low = rht_row(&low[row * r..(row + 1) * r]);
+                for col in 0..h {
+                    let mut acc = 0.0f64;
+                    for stream in 0..s {
+                        let at = stream * h + col;
+                        let gate: f64 = (0..r)
+                            .map(|k| rot_low[k] * f64::from(decoded[at * r + k]))
+                            .sum();
+                        let normalized = f64::from(hidden[row * width + at])
+                            * f64::from(inverse[row * s + stream])
+                            * f64::from(norm[at]);
+                        acc += sigmoid(gate * f64::from(up_scale_vals[at])) * normalized / s as f64;
+                    }
+                    expected.push(acc);
+                }
+            }
+            let out = kernel
+                .call(
+                    &charges,
+                    stream_mix_up::Args {
+                        low: &tensor(&device, DType::BF16, &[rows, r], &low),
+                        up_weight: &up_tensor,
+                        hidden: &tensor(&device, DType::F32, &[rows, s, h], &hidden),
+                        inverse: &tensor(&device, DType::F32, &[rows, s], &inverse),
+                        norm: &norm_tensor,
+                        up_scale: &up_scale_tensor,
+                        rht: &rht_tag(&device, 1),
+                    },
+                )
+                .unwrap();
+            let actual = read(&out.value, DType::F32);
+            let label = format!("{:?} q8g32s RHT=1 M={rows}", device.backend());
+            let sq_err: f64 = actual
+                .iter()
+                .zip(&expected)
+                .map(|(a, e)| (f64::from(*a) - *e).powi(2))
+                .sum();
+            let sq_ref: f64 = expected.iter().map(|e| e.powi(2)).sum();
+            let rms_rel = (sq_err / sq_ref.max(1e-12)).sqrt();
+            assert!(
+                actual.iter().all(|v| v.is_finite()) && rms_rel < 5e-3,
+                "{label}: rms_rel={rms_rel}"
+            );
         }
     }
 }

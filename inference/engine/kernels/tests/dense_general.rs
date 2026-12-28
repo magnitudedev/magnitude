@@ -1315,14 +1315,18 @@ fn native_project_rows_grouped_dense_narrow_n_parity() {
             let Some(offered) = entry.offered(&device).unwrap() else {
                 continue;
             };
-            let mut statics = seismic::NativeSpecialization::new()
-                .with_static("G", g as u64)
-                .with_static("K", k as u64)
-                .with_static("N", n as u64)
-                .with_static("WS", 0);
-            if offered.statics.iter().any(|name| name == "WB") {
-                statics = statics.with_static("WB", 0);
-            }
+            let statics = [
+                ("G", g as u64),
+                ("K", k as u64),
+                ("N", n as u64),
+                ("WS", 0),
+                ("WB", 0),
+            ]
+            .into_iter()
+            .filter(|(name, _)| offered.statics.iter().any(|declared| declared == name))
+            .fold(seismic::NativeSpecialization::new(), |spec, (name, value)| {
+                spec.with_static(name, value)
+            });
             let spec = offered.default_specialization(&statics).unwrap();
             let kernel = entry
                 .prepare(&device, &spec)
@@ -1380,11 +1384,6 @@ fn native_project_rows_grouped_dense_narrow_n_parity() {
 #[test]
 fn native_per_layer_gate_forms_across_operand_recipes() {
     let (m, d, l, p) = (1usize, 256usize, 4usize, 128usize);
-    let statics = seismic::NativeSpecialization::new()
-        .with_static("D", d as u64)
-        .with_static("L", l as u64)
-        .with_static("P", p as u64)
-        .with_static("GS", 0);
     let hidden_vals = residual(m, d, 19);
     let inputs_vals = pattern(m * l * p, 23, 1.0);
     for device in devices() {
@@ -1407,6 +1406,17 @@ fn native_per_layer_gate_forms_across_operand_recipes() {
             let Some(offered) = entry.offered(&device).unwrap() else {
                 continue;
             };
+            let statics = [
+                ("D", d as u64),
+                ("L", l as u64),
+                ("P", p as u64),
+                ("GS", 0),
+            ]
+            .into_iter()
+            .filter(|(name, _)| offered.statics.iter().any(|declared| declared == name))
+            .fold(seismic::NativeSpecialization::new(), |spec, (name, value)| {
+                spec.with_static(name, value)
+            });
             let spec = offered.default_specialization(&statics).unwrap();
             let kernel = entry
                 .prepare(&device, &spec)

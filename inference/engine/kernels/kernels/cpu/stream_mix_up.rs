@@ -5,8 +5,14 @@
 // streams in order, accumulating `sigmoid(v) * x[j] * inverse[s] * norm[j] / S`
 // directly into the collapsed [M, H] F32 output.
 
-use lib::core::activation;
+use lib::core::{activation, functions, rht};
 use lib::projection::projection;
+
+#[inline(always)]
+fn stream_mix_up_input<E: Elements>(cx: &Context<'_, E>, row: usize, out: &mut [f32], _shared: &mut [u8]) {
+    projection::flat_values(&cx.arg_low(), row, out.len(), 0..out.len(), out);
+    rht::transform_row_mode_published::<E::A>(out, cx.dim_rht() as u32);
+}
 
 #[inline(always)]
 fn stream_mix_up_rows<L: Isa, E: Elements>(
@@ -34,6 +40,8 @@ fn stream_mix_up_rows<L: Isa, E: Elements>(
         .then(|| unsafe { projection::quantized(cx.scratch_quantized(), 0, m, r, projection::tiled(m, &[&up])) });
     let (first, view) = cx.arg_norm().columns(rows.clone());
     let decoded = &mut decoded[..view.k()];
+    let up_scale_arg = cx.arg_up_scale();
+    let up_scale = functions::dense_scale(cx.dim_us(), |idx| up_scale_arg.get([idx]));
     for stream in 0..s {
         view.decode_row(stream, decoded);
         norm.copy_from_slice(&decoded[rows.start - first..rows.end - first]);
@@ -45,7 +53,7 @@ fn stream_mix_up_rows<L: Isa, E: Elements>(
             for (offset, (v, n)) in projected.iter().zip(norm.iter()).enumerate() {
                 let col = rows.start + offset;
                 let normalized = cx.arg_hidden().get([row, stream, col]) * inverse * n;
-                let term = activation::sigmoid(*v) * normalized / streams;
+                let term = activation::sigmoid(*v * up_scale.at(stream * h + col)) * normalized / streams;
                 let prev = if stream == 0 { 0.0f32 } else { out.get(offset) };
                 out.set(offset, prev + term);
             }

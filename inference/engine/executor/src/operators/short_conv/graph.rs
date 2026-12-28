@@ -256,6 +256,7 @@ pub(crate) fn short_conv<'a, G: GraphDraft + 'a>(
             // One output head of every channel.
             let gated = gated.reshape(&[block.rows.clone(), Dim::from(1u64), shape.channels.clone()]);
             let inject = join.inject(graph, &block.rows, constants)?;
+            let no_rht = GraphConstant::empty_of(graph, Element::i32(), &[0, 0], constants)?;
             graph
                 .enqueue(
                     G::pick(entry, &block.rows),
@@ -264,6 +265,7 @@ pub(crate) fn short_conv<'a, G: GraphDraft + 'a>(
                         &[
                             ("OS", output.operands.scale.extent.clone()),
                             ("OB", output.operands.bound.extent.clone()),
+                            ("RHT", Dim::from(0u64)),
                         ],
                     ]
                     .concat(),
@@ -275,6 +277,7 @@ pub(crate) fn short_conv<'a, G: GraphDraft + 'a>(
                         unrounded: join.unrounded_arg(),
                         output_scale: (&output.operands.scale.tensor).into(),
                         output_bound: (&output.operands.bound.tensor).into(),
+                        rht: (&no_rht).into(),
                     },
                 )?
                 .value
@@ -501,12 +504,14 @@ mod tests {
                     experts,
                     selected: 4,
                     intermediate: features,
+                    routed_input: None,
                     router: Router {
                         weight: tensor(name("ffn_gate_inp"), vec![experts, HIDDEN]),
                         input: RouterInput::Operator,
                         score: ScoreFunction::Sigmoid,
                         selection: ExpertSelection::TopK {
                             bias: Some(tensor(name("exp_probs_b"), vec![experts])),
+                            bias_space: magnitude_family_contracts::RouterBiasSpace::Score,
                         },
                         media_bias: None,
                         normalization: RouteNormalization::SumPlusEpsilon(1e-6),
@@ -573,6 +578,7 @@ mod tests {
                     unpadded_vocabulary: None,
                     softcap: None,
                 },
+                input_basis: None,
             },
             head: None,
             vision: None,

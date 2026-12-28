@@ -304,6 +304,39 @@ fn muse_glimmer_reasoning_can_be_disabled() {
     );
 }
 
+#[test]
+fn muse_glimmer_1_5_reasoning_efforts_and_disable() {
+    let source = include_str!("../../templates/tests/assets/Muse-Glimmer-1.5-30B.jinja");
+    let template = Template::new(source, &Default::default()).unwrap();
+    let profile = inspect_reasoning(&template, source, &Default::default()).unwrap();
+    assert_eq!(
+        profile
+            .mappings
+            .iter()
+            .map(|mapping| mapping.effort.as_str())
+            .collect::<Vec<_>>(),
+        ["none", "low", "medium", "high", "xhigh"]
+    );
+    assert_eq!(profile.default_effort.as_deref(), Some("xhigh"));
+    let disabled = profile.resolve(&ReasoningIntent::Disabled).unwrap();
+    assert_eq!(
+        disabled.controls,
+        BTreeMap::from([("enable_thinking".to_string(), json!(false))])
+    );
+    let medium = profile
+        .resolve(&ReasoningIntent::Effort {
+            effort: "medium".into(),
+        })
+        .unwrap();
+    assert_eq!(
+        medium.controls,
+        BTreeMap::from([
+            ("enable_thinking".to_string(), json!(true)),
+            ("reasoning_effort".to_string(), json!("medium")),
+        ])
+    );
+}
+
 /// The renderer enables thinking unless the caller turns it off, so a toggle's
 /// enabled side is the default even when a template's own Jinja falls back to
 /// disabled, as the real Gemma 4 template does with `default(false)`.
@@ -390,6 +423,10 @@ fn pruned_and_unpruned_reasoning_inspection_are_identical() {
 
     const ASSETS: &[(&str, &str)] = &[
         (
+            "Cyber-Tiel-Coder-35B-A3B.jinja",
+            include_str!("../../templates/tests/assets/Cyber-Tiel-Coder-35B-A3B.jinja"),
+        ),
+        (
             "DeepSeek-V3.2.jinja",
             include_str!("../../templates/tests/assets/DeepSeek-V3.2.jinja"),
         ),
@@ -436,6 +473,10 @@ fn pruned_and_unpruned_reasoning_inspection_are_identical() {
         (
             "Muse-Glimmer-30B.jinja",
             include_str!("../../templates/tests/assets/Muse-Glimmer-30B.jinja"),
+        ),
+        (
+            "Muse-Glimmer-1.5-30B.jinja",
+            include_str!("../../templates/tests/assets/Muse-Glimmer-1.5-30B.jinja"),
         ),
         (
             "NVIDIA-Nemotron-3.5-Lightning-30B-A3B.jinja",
@@ -553,4 +594,260 @@ fn qwen4_exposes_none_low_high_xhigh_reasoning_efforts() {
         profile.resolve(&ReasoningIntent::Disabled).unwrap().controls,
         BTreeMap::from([("enable_thinking".into(), json!(false))])
     );
+}
+
+/// Templates that leave `<think>` to the model and ignore `enable_thinking`
+/// (never closing reasoning in the generation prefix) must not gain a synthetic
+/// `none` mode from stray-close-tag parsing across `lfm2`, `kimi-k2`,
+/// `qwen3-coder`, and generic `autoparser`.
+#[test]
+fn ignored_enable_thinking_never_hallucinates_none_mode() {
+    const FIXED_QWEN3_CODER: &str = r#"{%- for m in messages -%}
+{%- if m.role == 'assistant' -%}<|im_start|>assistant
+{%- if m.reasoning_content is defined -%}<think>{{ m.reasoning_content }}</think>{%- endif -%}{{ m.content or '' }}{%- if m.tool_calls -%}{% for tc in m.tool_calls %}<tool_call>
+<function={{ tc.function.name }}>
+{% for k, v in tc.function.arguments.items() %}<parameter={{ k }}>
+{{ v }}
+</parameter>
+{% endfor %}</function>
+</tool_call>{% endfor %}{%- endif -%}<|im_end|>
+{%- else -%}<|im_start|>{{ m.role }}
+{{ m.content or '' }}<|im_end|>
+{%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}<|im_start|>assistant
+{%- endif -%}"#;
+
+    const FIXED_AUTOPARSER: &str = r#"{%- for m in messages -%}
+{%- if m.role == 'assistant' -%}<|assistant|>{%- if m.reasoning_content is defined -%}<think>{{ m.reasoning_content }}</think>{%- endif -%}{{ m.content or '' }}<|end|>
+{%- else -%}<|{{ m.role }}|>{{ m.content or '' }}<|end|>
+{%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}<|assistant|>{%- endif -%}"#;
+
+    for (label, source) in [
+        (
+            "Kimi-K2-Thinking",
+            include_str!("../../templates/tests/assets/Kimi-K2-Thinking.jinja"),
+        ),
+        (
+            "LFM2.5-1.2B-Thinking",
+            include_str!("../../templates/tests/assets/LFM2.5-1.2B-Thinking.jinja"),
+        ),
+        ("fixed-qwen3-coder", FIXED_QWEN3_CODER),
+        ("fixed-autoparser", FIXED_AUTOPARSER),
+    ] {
+        let template = Template::new(source, &Default::default()).unwrap();
+        let pruned = inspect_reasoning(&template, source, &Default::default()).unwrap();
+        let unpruned = inspect_reasoning_unpruned(&template, &Default::default()).unwrap();
+        assert_eq!(pruned, unpruned, "{label}: pruned vs unpruned");
+        assert_eq!(
+            pruned
+                .mappings
+                .iter()
+                .map(|m| m.effort.as_str())
+                .collect::<Vec<_>>(),
+            ["high"],
+            "{label}: must remain fixed reasoning"
+        );
+        assert!(
+            matches!(
+                pruned.resolve(&ReasoningIntent::Disabled),
+                Err(ReasoningError::CannotDisable { .. })
+            ),
+            "{label}: cannot disable"
+        );
+    }
+}
+
+/// Real Qwen-Sharp template (`qwen3.8-froggeric-v22.5.0`, embedded in
+/// `peculiar-ragdoll/Cyber-Tiel-Coder-35B-A3B-GGUF-MTP`): `none`/`off` disable
+/// thinking, `minimal`/`low` map to `low`, `high`/`xhigh`/`max` map to `xhigh`,
+/// and `medium` (also the `else` fallback and default) emits no extra prompt
+/// text. Discovery must recognize `medium` as the default effort rather than
+/// rejecting the template.
+#[test]
+fn sharp_silent_fallback_default_reasoning_efforts() {
+    let source = include_str!("../../templates/tests/assets/Cyber-Tiel-Coder-35B-A3B.jinja");
+    let bundle = TemplateBundle::new(
+        vec![TemplateVariant {
+            name: "default".into(),
+            source: source.into(),
+            provenance: "test".into(),
+        }],
+        "default".into(),
+        Default::default(),
+    )
+    .unwrap();
+    let inspection = bundle.inspect().unwrap();
+    let profile = &inspection.reasoning;
+    assert_eq!(
+        profile
+            .mappings
+            .iter()
+            .map(|mapping| mapping.effort.as_str())
+            .collect::<Vec<_>>(),
+        ["none", "low", "medium", "xhigh"]
+    );
+    assert_eq!(profile.default_effort.as_deref(), Some("medium"));
+    assert_eq!(profile.effort_domain, EffortDomain::SharedFallback);
+    assert_eq!(profile.supports_reasoning_output, Some(true));
+    assert_eq!(
+        profile.resolve(&ReasoningIntent::ModelDefault).unwrap().controls,
+        BTreeMap::new()
+    );
+    assert_eq!(
+        profile.resolve(&ReasoningIntent::Disabled).unwrap().controls,
+        BTreeMap::from([("enable_thinking".into(), json!(false))])
+    );
+    assert_eq!(
+        profile.resolve(&ReasoningIntent::Enabled).unwrap().effort.as_deref(),
+        Some("medium")
+    );
+    assert_eq!(
+        profile.resolve(&effort("minimal")).unwrap().effort.as_deref(),
+        Some("low")
+    );
+    assert_eq!(
+        profile.resolve(&effort("low")).unwrap().effort.as_deref(),
+        Some("low")
+    );
+    assert_eq!(
+        profile.resolve(&effort("medium")).unwrap().controls,
+        BTreeMap::from([
+            ("enable_thinking".into(), json!(true)),
+            ("reasoning_effort".into(), json!("medium")),
+        ])
+    );
+    for high_spelling in ["high", "xhigh", "max"] {
+        assert_eq!(
+            profile
+                .resolve(&effort(high_spelling))
+                .unwrap()
+                .effort
+                .as_deref(),
+            Some("xhigh"),
+            "{high_spelling}"
+        );
+    }
+}
+
+#[test]
+fn silent_shared_fallback_default_handles_unique_and_interior_and_rejects_ambiguous() {
+    let inspect_bundle = |source: &str| {
+        let template = Template::new(source, &Default::default()).unwrap();
+        let pruned = inspect_reasoning(&template, source, &Default::default()).unwrap();
+        let unpruned = inspect_reasoning_unpruned(&template, &Default::default()).unwrap();
+        assert_eq!(pruned, unpruned, "pruned and unpruned diverged");
+        let inspected = TemplateBundle::new(
+            vec![TemplateVariant {
+                name: "default".into(),
+                source: source.into(),
+                provenance: "test".into(),
+            }],
+            "default".into(),
+            Default::default(),
+        )
+        .unwrap()
+        .inspect();
+        (pruned, inspected)
+    };
+
+    // Minimal Sharp-style template: only `medium` falls into the silent `else`.
+    let sharp_minimal = "{% set effort = reasoning_effort|default('medium') %}{% for message in messages %}{{ message['role'] }}: {{ message['content'] }}\n{% endfor %}{% if enable_thinking %}<think>{% if effort in ('minimal', 'low') %}[low]{% elif effort in ('high', 'xhigh', 'max') %}[xhigh]{% endif %}{% endif %}assistant:";
+    let (profile, inspected) = inspect_bundle(sharp_minimal);
+    assert!(inspected.is_ok());
+    assert_eq!(
+        profile
+            .mappings
+            .iter()
+            .map(|m| m.effort.as_str())
+            .collect::<Vec<_>>(),
+        ["none", "low", "medium", "xhigh"]
+    );
+    assert_eq!(profile.default_effort.as_deref(), Some("medium"));
+    assert_eq!(profile.effort_domain, EffortDomain::SharedFallback);
+
+    // Classic 3-tier template without `minimal`/`xhigh`/`max` aliases: `medium`
+    // is the unique interior fallback between `low` and `high`.
+    let three_tier = "{% set effort = reasoning_effort|default('medium') %}{% for message in messages %}{{ message['role'] }}: {{ message['content'] }}\n{% endfor %}{% if enable_thinking %}<think>{% if effort == 'low' %}[low]{% elif effort == 'high' %}[high]{% endif %}{% endif %}assistant:";
+    let (profile, inspected) = inspect_bundle(three_tier);
+    assert!(inspected.is_ok());
+    assert_eq!(
+        profile
+            .mappings
+            .iter()
+            .map(|m| m.effort.as_str())
+            .collect::<Vec<_>>(),
+        ["none", "low", "medium", "high"]
+    );
+    assert_eq!(profile.default_effort.as_deref(), Some("medium"));
+    // Outer fallback spellings must not alias to `medium`; they round/clamp normally.
+    assert_eq!(
+        profile.resolve(&effort("minimal")).unwrap().effort.as_deref(),
+        Some("low")
+    );
+    assert_eq!(
+        profile.resolve(&effort("xhigh")).unwrap().effort.as_deref(),
+        Some("high")
+    );
+    assert_eq!(
+        profile.resolve(&effort("max")).unwrap().effort.as_deref(),
+        Some("high")
+    );
+
+    // 4-tier template where `high` is the unique interior silent fallback between
+    // `low`/`medium` and `xhigh`.
+    let four_tier_silent_high = "{% set effort = reasoning_effort|default('high') %}{% for message in messages %}{{ message['role'] }}: {{ message['content'] }}\n{% endfor %}{% if enable_thinking %}<think>{% if effort == 'low' %}[low]{% elif effort == 'medium' %}[medium]{% elif effort == 'xhigh' %}[xhigh]{% endif %}{% endif %}assistant:";
+    let (profile, inspected) = inspect_bundle(four_tier_silent_high);
+    assert!(inspected.is_ok());
+    assert_eq!(
+        profile
+            .mappings
+            .iter()
+            .map(|m| m.effort.as_str())
+            .collect::<Vec<_>>(),
+        ["none", "low", "medium", "high", "xhigh"]
+    );
+    assert_eq!(profile.default_effort.as_deref(), Some("high"));
+
+    // Disabled silent fallback: no `enable_thinking` toggle, `low`/`high` emit
+    // `<think>`, and omitted/invalid/`none` emit no thinking markers.
+    let silent_disabled = "{% for message in messages %}{{ message['role'] }}: {{ message['content'] }}\n{% endfor %}{% if reasoning_effort == 'low' %}<think>[low]{% elif reasoning_effort == 'high' %}<think>[high]{% endif %}assistant:";
+    let (profile, inspected) = inspect_bundle(silent_disabled);
+    assert!(inspected.is_ok());
+    assert_eq!(
+        profile
+            .mappings
+            .iter()
+            .map(|m| m.effort.as_str())
+            .collect::<Vec<_>>(),
+        ["none", "low", "high"]
+    );
+    assert_eq!(profile.default_effort.as_deref(), Some("none"));
+
+    // Toggle defaulting to disabled (`thinking` falsy) with silent `medium` when enabled.
+    let disabled_toggle_silent_medium = "{% set effort = reasoning_effort|default('medium') %}{% for message in messages %}{{ message['role'] }}: {{ message['content'] }}\n{% endfor %}{% if thinking %}<think>{% if effort == 'low' %}[low]{% elif effort == 'high' %}[high]{% endif %}{% endif %}assistant:";
+    let (profile, inspected) = inspect_bundle(disabled_toggle_silent_medium);
+    assert!(inspected.is_ok());
+    assert_eq!(
+        profile
+            .mappings
+            .iter()
+            .map(|m| m.effort.as_str())
+            .collect::<Vec<_>>(),
+        ["none", "low", "medium", "high"]
+    );
+    assert_eq!(profile.default_effort.as_deref(), Some("none"));
+
+    // Ambiguous silent fallbacks must remain rejected rather than guessing.
+    let ambiguous_two_interior = "{% for message in messages %}{{ message['role'] }}: {{ message['content'] }}\n{% endfor %}{% if enable_thinking %}<think>{% if reasoning_effort == 'low' %}[low]{% elif reasoning_effort == 'xhigh' %}[xhigh]{% endif %}{% endif %}assistant:";
+    let (profile, inspected) = inspect_bundle(ambiguous_two_interior);
+    assert_eq!(profile.default_effort, None);
+    assert!(inspected.is_err());
+
+    let ambiguous_outer = "{% for message in messages %}{{ message['role'] }}: {{ message['content'] }}\n{% endfor %}{% if enable_thinking %}<think>{% if reasoning_effort == 'low' %}[low]{% elif reasoning_effort == 'medium' %}[medium]{% endif %}{% endif %}assistant:";
+    let (profile, inspected) = inspect_bundle(ambiguous_outer);
+    assert_eq!(profile.default_effort, None);
+    assert!(inspected.is_err());
 }

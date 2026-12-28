@@ -13,6 +13,7 @@ import {
 } from "@magnitudedev/sdk"
 import { formatContext, formatMemorySize } from "./format-bytes"
 import { localModelSpeculativeMethodLabel } from "./model-presentation"
+import { quantBitWidth } from "./quant-presentation"
 
 const clamp01 = (value: number): number => Math.min(1, Math.max(0, value))
 
@@ -80,7 +81,7 @@ const fidelityLabel = (rank: number): string =>
   rank >= 70 ? "Very high" : rank >= 45 ? "High" : rank >= 30 ? "Medium" : "Reduced"
 
 const shortVariantLabel = (label: string): string =>
-  label.match(/\b(?:IQ|Q)\d+(?:\.\d+)?\b/i)?.[0] ?? label.split(/[ _-]/, 1)[0] ?? label
+  label.match(/(?:^|[^A-Z0-9])((?:IQ|TQ|EQ|Q)\d+(?:\.\d+)?)(?![\d.])/i)?.[1] ?? label.split(/[ _-]/, 1)[0] ?? label
 
 const quantizationBits = (model: LocalModel): Option.Option<number> => {
   const serving = Option.getOrUndefined(localModelServingState(model))
@@ -89,8 +90,10 @@ const quantizationBits = (model: LocalModel): Option.Option<number> => {
     serving.metadata.quantization,
     serving.metadata.quantizationName,
   ]) {
-    const bits = candidate.match(/(?:IQ|Q)?(\d+(?:\.\d+)?)\s*(?:[- ]?bit)?/i)?.[1]
-    if (bits !== undefined) return Option.some(Number(bits))
+    const bits = quantBitWidth(candidate)
+    if (Option.isSome(bits)) return bits
+    const explicit = candidate.match(/(?:^|[^A-Z0-9.])(\d+(?:\.\d+)?)\s*[- ]?bit\b/i)?.[1]
+    if (explicit !== undefined) return Option.some(Number(explicit))
   }
   return Option.none()
 }

@@ -141,6 +141,18 @@ const CHAIN_FORMAT: Encoding = Encoding::Q4K;
 /// × 16384 figure), and F 4096, the reference H, is as far from its 46 ns
 /// launch: a one-row call reads 19 MB, at least 2.4 ms. Every projection
 /// point is then a quarter as long, and a throughput's a 256th.
+/// Vulkan integrated GPUs (e.g., Intel UHD/Iris/Arc iGPUs and AMD APUs)
+/// share a render engine with the desktop compositor under strict kernel
+/// preemption/TDR limits (Linux `i915` 640 ms `preempt_timeout_ms`, Windows
+/// WDDM 2 s TDR). A discrete-sized `16384 × 512` `dense_expand` dispatch
+/// performs 137.44 GFLOPs (1–3+ s on a 24-EU UHD 730), triggering GPU hangs
+/// and `VK_ERROR_DEVICE_LOST`. Sizing Vulkan `IntegratedGpu` to `F = 4096`
+/// and `matrix_rows = 64` reduces a dispatch to 4.29 GFLOPs (~10–40 ms on
+/// low-EU iGPUs) while still saturating GPU GEMM tiles and preserving
+/// `rows > VERIFY_ROWS` for `PromptProcessing`. Apple Metal `IntegratedGpu`
+/// (unified Apple Silicon) and discrete GPUs retain `(16384, 512)`.
+const VULKAN_IGPU_MATRIX_ROWS: u64 = 64;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Sizes {
     features: u64,
@@ -148,12 +160,21 @@ struct Sizes {
 }
 
 impl Sizes {
-    /// The sizes of `backend`'s points.
-    fn of(backend: seismic::BackendName) -> Self {
-        match backend {
-            seismic::BackendName::Cpu => Self {
+    /// The sizes of `executor`'s points: deterministic from static backend and
+    /// executor kind so `Retraced` and `Measured` always agree on `PointKey`s.
+    fn of(executor: &Executor) -> Self {
+        Self::for_kind(executor.backend(), executor.kind())
+    }
+
+    fn for_kind(backend: seismic::BackendName, kind: seismic::ExecutorKind) -> Self {
+        match (backend, kind) {
+            (seismic::BackendName::Cpu, _) => Self {
                 features: HIDDEN,
                 matrix_rows: magnitude_kernels::constants::VERIFY_ROWS,
+            },
+            (seismic::BackendName::Vulkan, seismic::ExecutorKind::IntegratedGpu) => Self {
+                features: HIDDEN,
+                matrix_rows: VULKAN_IGPU_MATRIX_ROWS,
             },
             _ => Self {
                 features: 16384,
@@ -182,29 +203,46 @@ pub(super) fn chain_element(backend: seismic::BackendName) -> Option<Element> {
 /// activation dtype's (bf16, which also prices the bytes no weight format
 /// holds: rows, state and uploads) and the chain's ([`CHAIN_FORMAT`]) are
 /// among them.
-fn measured_formats(backend: seismic::BackendName) -> Vec<Element> {
-    resident_elements(resident_layout(ExecutionPath::Native, backend))
-        .into_iter()
-        .filter(|&format| {
-            seismic::generated::native_implementation_at::<dense_expand::Entry>(
-                backend,
-                &[
-                    ("NW", Element::f32()),
-                    ("GW", format),
-                    ("UW", format),
-                    ("A", Element::bf16()),
-                ],
-            )
-            .expect("dense_expand checked module resolves")
-            .is_some_and(|implementation| {
-                implementation
-                    .constraint
-                    .as_ref()
-                    .and_then(|constraint| constraint.decided(&|_| None, &|_| None))
-                    != Some(false)
+fn measured_formats(backend: seismic::BackendName) -> &'static [Element] {
+    static CPU: std::sync::OnceLock<Vec<Element>> = std::sync::OnceLock::new();
+    static METAL: std::sync::OnceLock<Vec<Element>> = std::sync::OnceLock::new();
+    static CUDA: std::sync::OnceLock<Vec<Element>> = std::sync::OnceLock::new();
+    static VULKAN: std::sync::OnceLock<Vec<Element>> = std::sync::OnceLock::new();
+    let slot = match backend {
+        seismic::BackendName::Cpu => &CPU,
+        seismic::BackendName::Metal => &METAL,
+        seismic::BackendName::Cuda => &CUDA,
+        seismic::BackendName::Vulkan => &VULKAN,
+    };
+    slot.get_or_init(|| {
+        // Pin `dense_expand`'s bundle for the whole scan so all ~40–50 resident
+        // formats share one decode instead of re-decoding the ~120 MB bundle per
+        // format when called outside a `PlanningSession`.
+        let _planning = seismic::PlanningSession::begin();
+        resident_elements(resident_layout(ExecutionPath::Native, backend))
+            .into_iter()
+            .filter(|&format| {
+                seismic::generated::native_implementation_at::<dense_expand::Entry>(
+                    backend,
+                    &[
+                        ("NW", Element::f32()),
+                        ("GW", format),
+                        ("UW", format),
+                        ("A", Element::bf16()),
+                    ],
+                )
+                .expect("dense_expand checked module resolves")
+                .is_some_and(|implementation| {
+                    implementation
+                        .constraint
+                        .as_ref()
+                        .and_then(|constraint| constraint.decided(&|_| None, &|_| None))
+                        != Some(false)
+                })
             })
-        })
-        .collect()
+            .collect()
+    })
+    .as_slice()
 }
 
 /// The history layouts whose decode attention is measured: every codec
@@ -730,7 +768,8 @@ impl ExecutorCosts {
     /// ([`measured_formats`]): priced where an estimate reads them.
     pub fn derived(&self, backend: seismic::BackendName) -> Vec<Derived> {
         let others = measured_formats(backend)
-            .into_iter()
+            .iter()
+            .copied()
             .filter(|format| *format != Element::bf16())
             .collect::<Vec<_>>();
         let device = &self.placements.device;
@@ -868,18 +907,178 @@ const HISTORY_CODECS: [KvCodec; 3] = [KvCodec::Dense, KvCodec::AffineK8V4, KvCod
 
 /// Why executor costs could not be measured or derived.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ExecutorCostsError(pub String);
+pub struct ExecutorCostsError {
+    pub message: String,
+    /// Structured memory-capacity refusal `(required, available)` preserved from
+    /// `seismic::TensorError`, `seismic::CallError`, `seismic::WorkflowError`,
+    /// or `seismic::ExecutionError`, when the failure came from an allocation
+    /// refusal rather than a permanent hardware or kernel incompatibility.
+    pub capacity_refusal: Option<(u64, u64)>,
+    /// Whether this failure came from a terminal logical-device loss
+    /// (`seismic::ExecutionError::DeviceLost`), meaning the logical device is
+    /// dead and no further measurement points in this job may be attempted.
+    pub device_lost: bool,
+}
+
+impl ExecutorCostsError {
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            capacity_refusal: None,
+            device_lost: false,
+        }
+    }
+
+    pub fn with_capacity_refusal(
+        message: impl Into<String>,
+        capacity_refusal: Option<(u64, u64)>,
+    ) -> Self {
+        Self {
+            message: message.into(),
+            capacity_refusal,
+            device_lost: false,
+        }
+    }
+
+    pub fn with_device_lost(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            capacity_refusal: None,
+            device_lost: true,
+        }
+    }
+
+    pub fn with_failure_metadata(
+        message: impl Into<String>,
+        capacity_refusal: Option<(u64, u64)>,
+        device_lost: bool,
+    ) -> Self {
+        Self {
+            message: message.into(),
+            capacity_refusal,
+            device_lost,
+        }
+    }
+
+    pub fn capacity_refusal(&self) -> Option<(u64, u64)> {
+        self.capacity_refusal
+    }
+
+    pub fn is_device_lost(&self) -> bool {
+        self.device_lost
+    }
+}
 
 impl fmt::Display for ExecutorCostsError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.0)
+        formatter.write_str(&self.message)
     }
 }
 
 impl std::error::Error for ExecutorCostsError {}
 
-pub(super) fn failed(what: &str) -> impl Fn(&dyn fmt::Display) -> ExecutorCostsError + '_ {
-    move |error| ExecutorCostsError(format!("{what}: {error}"))
+/// Cause wrapped into an [`ExecutorCostsError`] by [`failed`] or [`told`],
+/// preserving structured [`seismic::ExecutionError::capacity_refusal`] and
+/// [`seismic::ExecutionError::is_device_lost`] across point construction and
+/// timing boundaries instead of erasing to `String`.
+pub(super) trait FailureCause: fmt::Display {
+    fn capacity_refusal(&self) -> Option<(u64, u64)> {
+        None
+    }
+
+    fn is_device_lost(&self) -> bool {
+        false
+    }
+}
+
+impl FailureCause for seismic::TensorError {
+    fn capacity_refusal(&self) -> Option<(u64, u64)> {
+        self.capacity_refusal()
+    }
+
+    fn is_device_lost(&self) -> bool {
+        self.is_device_lost()
+    }
+}
+
+impl FailureCause for CallError {
+    fn capacity_refusal(&self) -> Option<(u64, u64)> {
+        self.capacity_refusal()
+    }
+
+    fn is_device_lost(&self) -> bool {
+        self.is_device_lost()
+    }
+}
+
+impl FailureCause for seismic::ExecutionError {
+    fn capacity_refusal(&self) -> Option<(u64, u64)> {
+        self.capacity_refusal()
+    }
+
+    fn is_device_lost(&self) -> bool {
+        self.is_device_lost()
+    }
+}
+
+impl FailureCause for seismic::WorkflowError {
+    fn capacity_refusal(&self) -> Option<(u64, u64)> {
+        self.capacity_refusal()
+    }
+
+    fn is_device_lost(&self) -> bool {
+        self.is_device_lost()
+    }
+}
+
+impl FailureCause for ExecutorCostsError {
+    fn capacity_refusal(&self) -> Option<(u64, u64)> {
+        self.capacity_refusal()
+    }
+
+    fn is_device_lost(&self) -> bool {
+        self.is_device_lost()
+    }
+}
+
+impl FailureCause for seismic::PreparationError {}
+impl FailureCause for seismic::measure::StoreError {}
+impl FailureCause for seismic::CheckedBundleError {}
+impl FailureCause for seismic::LoadError {}
+impl FailureCause for seismic::TransferError {
+    fn capacity_refusal(&self) -> Option<(u64, u64)> {
+        match self {
+            Self::Execution(error) => error.capacity_refusal(),
+            _ => None,
+        }
+    }
+
+    fn is_device_lost(&self) -> bool {
+        match self {
+            Self::Execution(error) => error.is_device_lost(),
+            _ => false,
+        }
+    }
+}
+impl FailureCause for seismic_io::Error {}
+impl FailureCause for magnitude_artifacts::Error {}
+impl FailureCause for magnitude_state::LayoutError {}
+impl FailureCause for magnitude_batching::PackError {}
+impl FailureCause for magnitude_cost_model::LineError {}
+impl FailureCause for crate::programs::graph::GraphError {}
+impl FailureCause for std::num::TryFromIntError {}
+impl FailureCause for std::io::Error {}
+impl FailureCause for String {}
+impl FailureCause for &str {}
+
+pub(super) fn failed(what: &str) -> impl Fn(&dyn FailureCause) -> ExecutorCostsError + '_ {
+    move |error| {
+        ExecutorCostsError::with_failure_metadata(
+            format!("{what}: {error}"),
+            error.capacity_refusal(),
+            error.is_device_lost(),
+        )
+    }
 }
 
 /// What the stored records give of an executor's costs.
@@ -1011,6 +1210,10 @@ enum Stop<M> {
     /// recorded, and the next job measures it ([`Measured::ends`]). Never
     /// where times come from records alone.
     Expired,
+    /// The logical device was lost (`ExecutionError::DeviceLost`) while
+    /// building or timing a point: the walk aborts immediately without
+    /// attempting any further points on the dead device.
+    DeviceLost(ExecutorCostsError),
 }
 
 impl<M> From<ExecutorCostsError> for Stop<M> {
@@ -1145,7 +1348,7 @@ impl<E: Entry> Formation<E> {
         let implementation = seismic::generated::native_implementation_for_backend::<E>(backend)
             .map_err(|error| failed(E::NAME)(&error))?
             .ok_or_else(|| {
-                ExecutorCostsError(format!(
+                ExecutorCostsError::new(format!(
                     "`{}` has no {} implementation",
                     E::NAME,
                     backend.as_str()
@@ -1159,7 +1362,7 @@ impl<E: Entry> Formation<E> {
                 .find(|(candidate, _)| candidate == name)
                 .map(|(_, value)| *value)
                 .ok_or_else(|| {
-                    ExecutorCostsError(format!("`{}` declares `{name}` static, not given", E::NAME))
+                    ExecutorCostsError::new(format!("`{}` declares `{name}` static, not given", E::NAME))
                 })?;
             statics = statics.with_static(name.clone(), value);
         }
@@ -1210,7 +1413,7 @@ impl<E: Entry> Formation<E> {
             .default_specialization(device, &statics)
             .map_err(|error| failed(E::NAME)(&error))?
             .ok_or_else(|| {
-                ExecutorCostsError(format!("`{}` admits nothing at {statics:?}", E::NAME))
+                ExecutorCostsError::new(format!("`{}` admits nothing at {statics:?}", E::NAME))
             })
     }
 
@@ -1244,10 +1447,23 @@ struct WalkPrograms {
 }
 
 impl WalkPrograms {
+    /// Fixed walk kernels besides one `dense_expand` per measured format:
+    /// `output`, `dense`, `affine`, `copy`.
+    const BESIDE_KERNELS: u64 = 4;
+
+    /// Total native kernels prepared by a cost walk over `measured_formats`
+    /// formats — single source of truth shared by [`Self::kernels`] and
+    /// [`ExecutorCosts::backings`].
+    const fn kernel_count(measured_formats: usize) -> u64 {
+        measured_formats as u64 + Self::BESIDE_KERNELS
+    }
+
+    #[cfg(test)]
     fn kernels(&self) -> u64 {
         let Self { sizes: _, expands, chain: _, output, dense, affine, copy } = self;
         let beside = [output as &dyn std::any::Any, dense, affine, copy].len() as u64;
-        expands.len() as u64 + beside
+        debug_assert_eq!(beside, Self::BESIDE_KERNELS);
+        Self::kernel_count(expands.len())
     }
 
     fn new(
@@ -1299,6 +1515,7 @@ pub(super) struct ProgramSet {
 impl ProgramSet {
     /// The native programs the set prepares: the walk's (when present) plus
     /// every queued convert launch.
+    #[cfg(test)]
     fn kernels(&self) -> u64 {
         self.walk.as_ref().map_or(0, WalkPrograms::kernels) + self.converts.len() as u64
     }
@@ -1323,7 +1540,7 @@ impl ProgramSet {
         let tensor_ops = executor.forms_tensor_operations();
         let largest = executor.limits().max_allocation.bytes();
         let chain = chain_element(backend).ok_or_else(|| {
-            ExecutorCostsError(format!(
+            ExecutorCostsError::new(format!(
                 "{CHAIN_FORMAT:?} has no resident form on {}",
                 backend.as_str()
             ))
@@ -1331,8 +1548,8 @@ impl ProgramSet {
         Self::new(
             backend,
             tensor_ops,
-            Sizes::of(backend),
-            &measured_formats(backend),
+            Sizes::of(executor),
+            measured_formats(backend),
             chain,
             largest,
             converts,
@@ -1548,7 +1765,7 @@ fn features(sizes: Sizes, format: Element, largest: u64) -> Result<u64, Executor
     while expand_weight_bytes(format, features)? / 2 > largest {
         features /= 2;
         if features < QUERY_WIDTH {
-            return Err(ExecutorCostsError(format!(
+            return Err(ExecutorCostsError::new(format!(
                 "the largest allocation holds no {} weight of {QUERY_WIDTH} rows",
                 format.name()
             )));
@@ -1954,18 +2171,28 @@ impl Share {
 }
 
 /// What a job's caller is told of each point it visits, as soon as it is
-/// known: what became of it, its failures as text.
-pub type Visit<'a> = dyn FnMut(PointKey, Outcome<String, String>) + 'a;
+/// known: what became of it, preserving structured failures (including
+/// [`ExecutorCostsError::capacity_refusal`]).
+pub type Visit<'a> = dyn FnMut(PointKey, Outcome<ExecutorCostsError, ExecutorCostsError>) + 'a;
 
 /// `outcome` as a job's caller is told it ([`Visit`]).
-fn told<E: fmt::Display, G: fmt::Display>(outcome: Outcome<E, G>) -> Outcome<String, String> {
+fn told<E: FailureCause, G: FailureCause>(
+    outcome: Outcome<E, G>,
+) -> Outcome<ExecutorCostsError, ExecutorCostsError> {
+    let wrap = |error: &dyn FailureCause| {
+        ExecutorCostsError::with_failure_metadata(
+            error.to_string(),
+            error.capacity_refusal(),
+            error.is_device_lost(),
+        )
+    };
     match outcome {
         Outcome::Loaded(record) => Outcome::Loaded(record),
         Outcome::Measured(timing) => Outcome::Measured(timing),
         Outcome::Skipped(reason) => Outcome::Skipped(reason),
-        Outcome::Unformed(error) => Outcome::Unformed(error.to_string()),
-        Outcome::Unmade(error) => Outcome::Unmade(error.to_string()),
-        Outcome::Failed(error) => Outcome::Failed(error.to_string()),
+        Outcome::Unformed(error) => Outcome::Unformed(wrap(&error)),
+        Outcome::Unmade(error) => Outcome::Unmade(wrap(&error)),
+        Outcome::Failed(error) => Outcome::Failed(wrap(&error)),
         Outcome::Expired => Outcome::Expired,
         Outcome::Store(error) => Outcome::Store(error),
     }
@@ -1977,8 +2204,21 @@ fn timed<M>(outcome: &Outcome<CallError, ExecutorCostsError>) -> Result<Timing, 
         Outcome::Loaded(record) => self::outcome(record),
         Outcome::Measured(timing) => Ok(*timing),
         Outcome::Skipped(reason) => Err(unobtainable(reason)),
-        Outcome::Unformed(error) | Outcome::Unmade(error) => Err(Stop::Point(error.clone())),
-        Outcome::Failed(error) => Err(Stop::Point(failed("timing a point")(error))),
+        Outcome::Unformed(error) | Outcome::Unmade(error) => {
+            if error.is_device_lost() {
+                Err(Stop::DeviceLost(error.clone()))
+            } else {
+                Err(Stop::Point(error.clone()))
+            }
+        }
+        Outcome::Failed(error) => {
+            let wrapped = failed("timing a point")(error);
+            if error.is_device_lost() {
+                Err(Stop::DeviceLost(wrapped))
+            } else {
+                Err(Stop::Point(wrapped))
+            }
+        }
         Outcome::Expired => Err(Stop::Expired),
         Outcome::Store(error) => Err(Stop::Point(failed("a measurement record")(error))),
     }
@@ -2018,7 +2258,7 @@ fn outcome<M>(record: &Record) -> Result<Timing, Stop<M>> {
 }
 
 fn unobtainable<M>(reason: &Reason) -> Stop<M> {
-    Stop::Point(ExecutorCostsError(reason.as_str().to_owned()))
+    Stop::Point(ExecutorCostsError::new(reason.as_str().to_owned()))
 }
 
 /// The records alone, and every one the walk read: a start's derivation,
@@ -2112,6 +2352,9 @@ struct Measured<'a, 'd> {
     /// no walk forecasts, keeps the latest, as the walk's later points
     /// still follow it.
     ahead: Forecast,
+    /// Whether any point in this job observed a terminal `ExecutionError::DeviceLost`:
+    /// once set, no further points or requests in this job are attempted on the dead device.
+    device_lost: bool,
 }
 
 /// Whose points a job visits ([`super::requests::measure`]): assessment's
@@ -2188,7 +2431,7 @@ impl Measured<'_, '_> {
     /// sampled, its samples, and how it ended (resolved, its part of the
     /// time spent first, or otherwise), so a run reads how the job's time
     /// was split.
-    fn tell<E: fmt::Display, G: fmt::Display>(
+    fn tell<E: FailureCause, G: FailureCause>(
         &mut self,
         key: PointKey,
         outcome: Outcome<E, G>,
@@ -2222,6 +2465,13 @@ impl Measured<'_, '_> {
                 ended,
                 "measurement point"
             );
+        }
+        if matches!(
+            &outcome,
+            Outcome::Unformed(error) | Outcome::Unmade(error) if error.is_device_lost()
+        ) || matches!(&outcome, Outcome::Failed(error) if error.is_device_lost())
+        {
+            self.device_lost = true;
         }
         (self.visit)(key, told(outcome));
     }
@@ -2293,8 +2543,17 @@ impl Times for Measured<'_, '_> {
         let (key, outcome) = outcomes.pop().expect("one point is measured");
         let result = timed(&outcome);
         self.tell(key, outcome, began, made);
+        if matches!(result, Err(Stop::DeviceLost(_))) {
+            return result;
+        }
         // The next point reads zeros where this one wrote.
-        self.backings.restore().map_err(Stop::Failed)?;
+        if let Err(error) = self.backings.restore() {
+            if error.is_device_lost() {
+                self.device_lost = true;
+                return Err(Stop::DeviceLost(error));
+            }
+            return Err(Stop::Failed(error));
+        }
         result
     }
 
@@ -2366,23 +2625,72 @@ pub(super) fn rotation_sets(cache: u64, bytes: u64) -> u64 {
 struct Route {
     route: NativeKind,
     storage: Storage,
-    /// The placement's paths along the route: what a history rotation may
-    /// take and which store holds it are read from them.
+    /// The placement's paths along the route: which store holds it is read
+    /// from them.
     along: Vec<AccessPathId>,
+    /// Static capacity of this route when confined to `route`'s kind
+    /// ([`kind_capacity`]): what a rotation along it may size against.
+    capacity: u64,
+}
+
+/// Static capacity along `paths`: the sum of each path's bounded grant (or
+/// store capacity where ungranted). On unified GPUs with a BIOS carve-out
+/// (`host_class_paths`), `DeviceMemory` (dedicated carve-out) and `HostRam`
+/// (shared beyond dedicated) are additive partitions of the executor's unified
+/// capacity, never concurrent bottlenecks.
+fn along_capacity(topology: &DeviceTopology, paths: &[AccessPathId]) -> u64 {
+    paths
+        .iter()
+        .map(|path| {
+            let path = topology
+                .access_path(*path)
+                .expect("a placement's paths belong to its topology");
+            let store = topology
+                .store(path.store())
+                .expect("a path's store belongs to its topology")
+                .capacity()
+                .value;
+            path.grant().map_or(store, |grant| grant.bytes.value.min(store))
+        })
+        .fold(0u64, u64::saturating_add)
+}
+
+/// Static capacity of `kind` when allocations are confined to it: the capacity
+/// along its access paths, capped by the kind's own backing Vulkan heap size
+/// when `kind` lies on a specific heap (`KindMemory::Heap`).
+fn kind_capacity(topology: &DeviceTopology, kind: &seismic::Kind) -> u64 {
+    let along = along_capacity(topology, kind.paths());
+    match kind.memory() {
+        seismic::KindMemory::Heap { bytes, .. } => along.min(bytes),
+        seismic::KindMemory::DeviceMemory | seismic::KindMemory::HostRam => along,
+    }
 }
 
 /// The kinds of `storage`'s placement an operand can be allocated along,
 /// in order: a kind every path of which an earlier one of the placement is
 /// charged along is no route of its own, as its memory is measured along
-/// those paths already.
+/// those paths already. When multiple kinds in the placement cover the exact
+/// same paths (as on multi-heap unified Vulkan GPUs where a small BIOS
+/// `DEVICE_LOCAL` carve-out spills into a larger shared heap), keep the kind
+/// with the largest static capacity (ties preserving placement order, i.e.
+/// `DEVICE_LOCAL` first when equal or larger) so confined measurements never
+/// trap rotations on a small carve-out heap that cannot hold them or real
+/// model weights (Issue #539).
 fn routes_of<'a>(topology: &'a DeviceTopology, executor: &Executor, storage: Storage) -> Vec<&'a seismic::Kind> {
     let mut reached: Vec<AccessPathId> = Vec::new();
-    let mut routes = Vec::new();
+    let mut routes: Vec<&'a seismic::Kind> = Vec::new();
     for id in executor.placement(contract(storage)) {
         let kind = topology.kind(*id).expect("a placement's kinds belong to its topology");
         if kind.paths().iter().any(|path| !reached.contains(path)) {
             reached.extend(kind.paths());
             routes.push(kind);
+        } else if let Some(slot) = routes
+            .iter_mut()
+            .find(|existing| existing.paths() == kind.paths())
+        {
+            if kind_capacity(topology, kind) > kind_capacity(topology, slot) {
+                *slot = kind;
+            }
         }
     }
     routes
@@ -2406,11 +2714,12 @@ impl Routes {
 impl Route {
     /// The route of `kind`, one of `storage`'s placement: in `storage`,
     /// confined to `kind`.
-    fn of(storage: Storage, kind: &seismic::Kind) -> Self {
+    fn of(topology: &DeviceTopology, storage: Storage, kind: &seismic::Kind) -> Self {
         Self {
             route: kind.native(),
             storage,
             along: kind.paths().to_vec(),
+            capacity: kind_capacity(topology, kind),
         }
     }
 
@@ -2423,7 +2732,7 @@ impl Route {
         let placement = |storage: Storage| {
             let routes = routes_of(topology, executor, storage);
             let (first, rest) = routes.split_first().ok_or_else(|| {
-                ExecutorCostsError(format!(
+                ExecutorCostsError::new(format!(
                     "executor {} places no {storage:?} storage",
                     executor.selector()
                 ))
@@ -2440,6 +2749,7 @@ impl Route {
         };
         let mut routes = Routes {
             device: Self::of(
+                topology,
                 Storage::Device,
                 routes_of(topology, executor, Storage::Device)[0],
             ),
@@ -2448,7 +2758,7 @@ impl Route {
         for storage in Storage::ALL {
             for kind in routes_of(topology, executor, storage) {
                 if !routes.iter().any(|known| known.route == kind.native()) {
-                    routes.others.push(Self::of(storage, kind));
+                    routes.others.push(Self::of(topology, storage, kind));
                 }
             }
         }
@@ -2585,6 +2895,31 @@ impl Drop for Releaser {
     }
 }
 
+/// Maximum target size for one multi-tensor backing allocation in
+/// [`Backings::lay_out`] when no individual operand exceeds it (256 MiB):
+/// splitting a 1 GiB rotation into 256 MiB chunks avoids requesting a single
+/// 1+ GiB contiguous `VkBuffer` / `VkDeviceMemory` allocation on fragmented
+/// WDDM shared heaps while keeping the backing count tiny (4 buffers for a
+/// 1 GiB rotation, far below Metal's residency limits) and never splitting a
+/// single operand larger than 256 MiB.
+const BACKING_CHUNK_BYTES: u64 = 256 << 20;
+
+/// Exact byte length of a new backing chunk starting at the first element of
+/// `tensors` (each `(bytes, alignment)`), packing as many consecutive tensors
+/// as fit within `chunk` with zero trailing slack.
+fn next_backing_size(tensors: &[(u64, u64)], chunk: u64) -> u64 {
+    let mut size = 0u64;
+    for &(bytes, alignment) in tensors {
+        let start = size.next_multiple_of(alignment);
+        let next = start.saturating_add(bytes);
+        if next > chunk {
+            break;
+        }
+        size = next;
+    }
+    size
+}
+
 impl Backings {
     /// Release `route`'s backing, which no later point of the walk lays out
     /// along, on the release thread ([`Releaser`]).
@@ -2658,29 +2993,29 @@ impl Backings {
         };
         let backing = &mut self.routes[index].1;
         let mut tensors = Vec::new();
+        let mut max_operand = 0u64;
         for operand in &operands {
             let bytes = operand.bytes()?;
             if bytes > largest {
-                return Err(ExecutorCostsError(format!(
+                return Err(ExecutorCostsError::new(format!(
                     "a rotated operand of {bytes} bytes exceeds the largest allocation"
                 )));
             }
+            max_operand = max_operand.max(bytes);
             tensors.extend((0..operand.count).map(|_| (bytes, operand.alignment)));
         }
+        let chunk = largest.min(BACKING_CHUNK_BYTES.max(max_operand));
         // Each tensor at the next multiple of its alignment in the current
         // allocation, else at the start of the next; past the backing's
-        // last, a new one holds what is left, as far as the largest admits.
+        // last, a new chunk holds as many consecutive remaining tensors as fit
+        // within `chunk`.
         let mut sizes = backing.iter().map(Tensor::byte_len).collect::<Vec<_>>();
         let mut placed = Vec::with_capacity(tensors.len());
         let (mut allocation, mut end) = (0, 0u64);
         for (position, &(bytes, alignment)) in tensors.iter().enumerate() {
             loop {
                 if allocation == sizes.len() {
-                    let rest = tensors[position..]
-                        .iter()
-                        .map(|(bytes, alignment)| bytes + alignment - 1)
-                        .sum::<u64>();
-                    sizes.push(rest.min(largest));
+                    sizes.push(next_backing_size(&tensors[position..], chunk));
                 }
                 let start = end.next_multiple_of(alignment);
                 if start + bytes <= sizes[allocation] {
@@ -3013,7 +3348,7 @@ fn planes(layout: KvCodec) -> Result<Vec<(Element, u64)>, ExecutorCostsError> {
                 (Element::f16(), geometry.value_coefficients as u64),
             ])
         }
-        HistoryEncoding::Unsupported => Err(ExecutorCostsError(format!(
+        HistoryEncoding::Unsupported => Err(ExecutorCostsError::new(format!(
             "{} history has no native attention entry",
             layout.identity()
         ))),
@@ -3069,13 +3404,13 @@ fn history_store(
         })
         .collect::<Vec<_>>();
     let pages = magnitude_state::history_pages(
-        usize::try_from(rows).map_err(|_| ExecutorCostsError("depth exceeds usize".into()))?,
+        usize::try_from(rows).map_err(|_| ExecutorCostsError::new("depth exceeds usize"))?,
         0,
     );
     let page_rows = pages.page_rows as u64;
     let page = SlabLayout::for_regions(page_rows, page_rows, &regions).map_err(|cause| failed("history slabs")(&cause))?;
-    let granule = crate::planning::state_pool_granule(Some(crate::planning::PoolSlab::of(&page))).map_err(ExecutorCostsError)?;
-    let geometry = pages.in_granule(token_bytes(layout)?, granule).map_err(ExecutorCostsError)?;
+    let granule = crate::planning::state_pool_granule(Some(crate::planning::PoolSlab::of(&page))).map_err(ExecutorCostsError::new)?;
+    let geometry = pages.in_granule(token_bytes(layout)?, granule).map_err(ExecutorCostsError::new)?;
     let rows_per_slab = (geometry.slab_rows as u64).min(rows.next_multiple_of(page_rows));
     let slab = SlabLayout::for_regions(rows_per_slab, rows, &regions)
         .map_err(|cause| failed("history slabs")(&cause))?;
@@ -3159,7 +3494,7 @@ impl AttendCase {
                 .collect()
         };
         let position =
-            i32::try_from(depth).map_err(|_| ExecutorCostsError("depth exceeds i32".into()))?;
+            i32::try_from(depth).map_err(|_| ExecutorCostsError::new("depth exceeds i32"))?;
         // One row of one sequence appending at `depth` and seeing every
         // token before it, as the batch builder lays it out.
         let slot = Slot {
@@ -3236,7 +3571,7 @@ impl AttendCase {
         let pool = crate::experts::fixture_pool(charges, seismic::Contract::DeviceOnly, rows_per_slab, rows, &regions, slabs)
             .map_err(|cause| error(&cause))?;
         let slab_rows = u32::try_from(rows_per_slab)
-            .map_err(|_| ExecutorCostsError("history slab rows exceed u32".into()))?;
+            .map_err(|_| ExecutorCostsError::new("history slab rows exceed u32"))?;
         histories
             .into_iter()
             .map(|run| {
@@ -4037,10 +4372,10 @@ fn walk<T: Times>(
     // rather than re-running SHA-256 + deserialization on every point.
     let _planning = seismic::PlanningSession::begin();
     let backend = executor.backend();
-    let formats = &measured_formats(backend);
+    let formats = measured_formats(backend);
     let largest = executor.limits().max_allocation.bytes();
     let chain = chain_element(backend).ok_or_else(|| {
-        Stop::Failed(ExecutorCostsError(format!(
+        Stop::Failed(ExecutorCostsError::new(format!(
             "{CHAIN_FORMAT:?} has no resident form on {}",
             backend.as_str()
         )))
@@ -4048,7 +4383,7 @@ fn walk<T: Times>(
     let programs = ProgramSet::new(
         backend,
         executor.forms_tensor_operations(),
-        Sizes::of(backend),
+        Sizes::of(executor),
         formats,
         chain,
         largest,
@@ -4064,7 +4399,7 @@ fn walk<T: Times>(
         programs,
         cache: largest_cache(topology, executor),
         largest,
-        room: rotation_room(topology, routes[0]),
+        room: rotation_room(routes[0]),
         // What shapes are sized to from records (a history rung, the
         // composition chain): a whole plan's equal part of a job's time. It
         // keys their records, so a start derives it from the same plan and
@@ -4126,6 +4461,9 @@ fn walk<T: Times>(
                     // The point's own outcome reports it.
                     Stop::Point(error) => read.unobtainable.extend(step.unobtainable(&walk, Cannot::Point, &error)),
                     Stop::Expired => {}
+                    // Logical device is dead: abort the walk immediately so no subsequent
+                    // points are attempted or have their AttemptMarkers poisoned.
+                    Stop::DeviceLost(error) => return Err(Stop::DeviceLost(error)),
                 }
             }
         }
@@ -4143,7 +4481,7 @@ fn walk<T: Times>(
 pub(super) fn walk_points(topology: &DeviceTopology, executor: &Executor, part: CostWalk) -> Result<usize, ExecutorCostsError> {
     let (routes, _) = Route::all(topology, executor)?;
     let routes = routes.iter().collect::<Vec<_>>();
-    let steps = plan(&routes, &measured_formats(executor.backend()));
+    let steps = plan(&routes, measured_formats(executor.backend()));
     Ok(1 + steps[..part.through(&steps)].iter().map(|step| step.points()).sum::<usize>())
 }
 
@@ -4187,26 +4525,10 @@ struct Walk<'r> {
     point_seconds: f64,
 }
 
-/// What a history rotation along `route` may take: an eighth of the least
-/// of the stores and grants along it ([`ROTATION_SHARE`]).
-fn rotation_room(topology: &DeviceTopology, route: &Route) -> u64 {
-    route
-        .along
-        .iter()
-        .map(|path| {
-            let path = topology
-                .access_path(*path)
-                .expect("a placement's paths belong to its topology");
-            let store = topology
-                .store(path.store())
-                .expect("a path's store belongs to its topology")
-                .capacity()
-                .value;
-            path.grant().map_or(store, |grant| grant.bytes.value.min(store))
-        })
-        .min()
-        .expect("a route has a path")
-        / ROTATION_SHARE
+/// What a history rotation along `route` may take: an eighth of `route`'s
+/// static capacity ([`ROTATION_SHARE`]).
+fn rotation_room(route: &Route) -> u64 {
+    route.capacity / ROTATION_SHARE
 }
 
 /// What a walk has read so far, step by step: its probe, and every other
@@ -4424,7 +4746,7 @@ impl Walk<'_> {
         let pilot = rates.pilot.bytes_per_second.value;
         let rotated = pilot / stream > UNROTATED;
         let bytes = expand_weight_bytes(format, rates.pilot.features)?;
-        let sets = weight_sets(self.cache, bytes, rotated);
+        let sets = weight_sets(self.cache, self.routes[index].capacity, bytes, rotated);
         let call = bytes as f64 / pilot.min(stream);
         Ok(Some((rotated, Forecast { pass: call * sets as f64 })))
     }
@@ -4653,7 +4975,7 @@ impl Walk<'_> {
             + launch;
         let most = (GRAPH_CALLS / CHAIN_LAYER_CALLS) as u64;
         let sets = rotation_sets(self.cache, weight_bytes + history_bytes)
-            .min(self.room / history_bytes)
+            .min(self.room / (weight_bytes + history_bytes))
             .clamp(1, most);
         // As many layers as a run holds that leaves a point's share of the
         // job twice the fewest samples that bound a median, at least the
@@ -4769,7 +5091,7 @@ fn weight_rate<T: Times>(
 ) -> Result<WeightRate, Stop<T::Missing>> {
     let (features, formation) = programs.expand(format);
     let bytes = expand_weight_bytes(format, features)?;
-    let sets = weight_sets(cache, bytes, rotated);
+    let sets = weight_sets(cache, route.capacity, bytes, rotated);
     let timing = times.time(
         PointSpec::new(
             vec![formation.identity()?],
@@ -4796,14 +5118,23 @@ fn weight_rate<T: Times>(
     })
 }
 
+/// The part of a route's static capacity that a weight-rate rotation may take
+/// at most: a quarter of the route's capacity, so small-memory GPUs or
+/// low-RAM iGPUs never request a 1 GiB rotation that exceeds what their heap
+/// can hold, while any `>= 4.5 GiB` route still spans the full
+/// `CACHE_MULTIPLE * UNREPORTED_CACHE` (1 GiB).
+const WEIGHT_ROTATION_SHARE: u64 = 4;
+
 /// The argument sets a weight rate's calls, each reading `bytes`, take:
-/// those that span the cache where `rotated`, else one.
-fn weight_sets(cache: u64, bytes: u64, rotated: bool) -> u64 {
-    if rotated {
-        rotation_sets(cache, bytes)
-    } else {
-        1
+/// those that span the cache where `rotated`, bounded by `route_capacity /
+/// WEIGHT_ROTATION_SHARE` (at least one set), else one.
+fn weight_sets(cache: u64, route_capacity: u64, bytes: u64, rotated: bool) -> u64 {
+    if !rotated {
+        return 1;
     }
+    let budget = route_capacity / WEIGHT_ROTATION_SHARE;
+    let fit = (budget / bytes.max(1)).max(1);
+    rotation_sets(cache, bytes).min(fit)
 }
 
 /// The point entries of a `dense_expand` call at F `features` over `sets`
@@ -4893,7 +5224,7 @@ fn fit_decode_line(
         || !one_row_flops.is_finite()
         || one_row_flops <= 0.0
     {
-        return Err(ExecutorCostsError(format!(
+        return Err(ExecutorCostsError::new(format!(
             "decode line inputs are not finite positive numbers (t4={t4:?}, t8={t8:?}, flops={one_row_flops})"
         )));
     }
@@ -4906,7 +5237,7 @@ fn fit_decode_line(
     let row = (t8.median - t4.median) / (4.0 * one_row_flops);
     let fixed = t4.median / one_row_flops - 4.0 * row;
     if !row.is_finite() || !fixed.is_finite() {
-        return Err(ExecutorCostsError(format!(
+        return Err(ExecutorCostsError::new(format!(
             "decode line fit is non-finite (fixed={fixed:.6e} s/FLOP, row={row:.6e} s/FLOP)"
         )));
     }
@@ -4918,10 +5249,10 @@ fn fit_decode_line(
             fixed: 0.0,
             row: t8.median / (8.0 * one_row_flops),
         }),
-        (Some((lo4, hi4)), Some((lo8, hi8))) => Err(ExecutorCostsError(format!(
+        (Some((lo4, hi4)), Some((lo8, hi8))) => Err(ExecutorCostsError::new(format!(
             "decode line has negative intercept beyond measurement noise (fixed={fixed:.6e} s/FLOP, row={row:.6e} s/FLOP from 4-row [{lo4:.6e}, {hi4:.6e}] s, 8-row [{lo8:.6e}, {hi8:.6e}] s)"
         ))),
-        _ => Err(ExecutorCostsError(format!(
+        _ => Err(ExecutorCostsError::new(format!(
             "decode line has negative intercept with no confidence interval to bound measurement noise (fixed={fixed:.6e} s/FLOP, row={row:.6e} s/FLOP from t4={t4:?}, t8={t8:?})"
         ))),
     }
@@ -5093,7 +5424,7 @@ pub(super) fn executor_identity(
     executor: &Executor,
 ) -> Result<Identity, ExecutorCostsError> {
     topology.executor_identity(executor.id()).ok_or_else(|| {
-        ExecutorCostsError(format!(
+        ExecutorCostsError::new(format!(
             "executor {} is not of the topology's revision",
             executor.selector()
         ))
@@ -5154,8 +5485,15 @@ impl<'a, 'd> Walks<'a, 'd> {
             bounded: false,
             left: 0,
             ahead: Forecast::NONE,
+            device_lost: false,
         };
         Ok(Self { topology, executor, measured })
+    }
+
+    /// Whether a point in this job observed a terminal `ExecutionError::DeviceLost`,
+    /// requiring the job to abort without attempting any further points on the dead device.
+    pub(super) fn device_lost(&self) -> bool {
+        self.measured.device_lost
     }
 
     /// Begin a request's points: `whose` they are, and `left` of theirs
@@ -5185,12 +5523,23 @@ impl<'a, 'd> Walks<'a, 'd> {
     /// the probe could not be read outside its points' timings (its figure
     /// stays priced).
     pub(super) fn walk(&mut self, part: CostWalk) -> (Option<ExecutorCostsError>, Vec<ExecutorCostsError>) {
+        if self.measured.device_lost {
+            return (None, Vec::new());
+        }
         let walked = walk(&self.topology, &self.executor, &mut self.measured, part);
         // No point after the walk is timed beside a release it began.
         self.measured.backings.settle();
         match walked {
             Ok(walked) => (None, walked.failures),
             Err(Stop::Point(_) | Stop::Expired) => (None, Vec::new()),
+            Err(Stop::DeviceLost(error)) => {
+                // If `DeviceLost` was observed inside `Measured::tell`, the failing point's
+                // `Visit` callback already reported `MeasureFailure::Point`. Only surface an
+                // ended-walk error if it originated outside any visited point (e.g. restore).
+                let ended = (!self.measured.device_lost).then_some(error);
+                self.measured.device_lost = true;
+                (ended, Vec::new())
+            }
             Err(Stop::Failed(error)) => (Some(error), Vec::new()),
             Err(Stop::Missing(never)) => match never {},
         }
@@ -5211,6 +5560,9 @@ impl<'a, 'd> Walks<'a, 'd> {
     /// returns is stored and told as the walks' records are; why it fails
     /// is told, nothing stored, and the next job attempts it again.
     pub(super) fn record(&mut self, key: PointKey, make: impl FnOnce(&seismic::Charges) -> Result<Record, String>) {
+        if self.measured.device_lost {
+            return;
+        }
         let began = std::time::Instant::now();
         let _ = self.measured.next(0., false);
         let measured = &mut self.measured;
@@ -5257,6 +5609,9 @@ impl<'a, 'd> Walks<'a, 'd> {
     where
         F: FnOnce(&NativeKernel<routed_land::Entry>) -> Result<Point, ExecutorCostsError>,
     {
+        if self.measured.device_lost {
+            return false;
+        }
         let began = std::time::Instant::now();
         let (how, ends) = self.measured.next(0., false);
         let measured = &mut self.measured;
@@ -5317,6 +5672,9 @@ impl<'a, 'd> Walks<'a, 'd> {
     where
         F: FnOnce() -> Result<Point, Unformed<ExecutorCostsError>>,
     {
+        if self.measured.device_lost {
+            return false;
+        }
         let began = std::time::Instant::now();
         let (how, ends) = self.measured.next(0., false);
         let measured = &mut self.measured;
@@ -5349,14 +5707,15 @@ impl<'a, 'd> Walks<'a, 'd> {
 
     /// Time the host point `build` makes under `key` (work on the host's
     /// CPUs, which holds no clock), as [`Self::time`] times a device's,
-    /// with no program of the walks forming beside it.
-    pub(super) fn time_host<W, F>(&mut self, key: PointKey, build: F)
+    /// with no program of the walks forming beside it. Returns whether the
+    /// point was freshly measured.
+    pub(super) fn time_host<W, F>(&mut self, key: PointKey, build: F) -> bool
     where
         W: seismic::measure::Work<Error = String, Clock = ()>,
         F: FnOnce() -> Result<W, Unformed<ExecutorCostsError>>,
     {
         let store = self.measured.records.store;
-        let _ = self.time_host_in(key, store, build);
+        self.time_host_in(key, store, build)
     }
 
     /// [`Self::time_host`], its record kept in `store`. Returns whether the
@@ -5434,7 +5793,7 @@ pub(super) fn retraced(
         // point is recorded unobtainable, so no estimate is had on this
         // executor, or one past a failure outside a point's timing, which
         // the error names, as it is the cause.
-        Ok(Walked { costs: Err(unread), missing: None, failures, .. }) => Err(ExecutorCostsError(match failures.as_slice() {
+        Ok(Walked { costs: Err(unread), missing: None, failures, .. }) => Err(ExecutorCostsError::new(match failures.as_slice() {
             [] => format!("the executor's costs require {unread:?}, which cannot be measured on it"),
             failures => format!(
                 "the executor's costs require {unread:?}, unread past its walk's failures: {}",
@@ -5444,6 +5803,7 @@ pub(super) fn retraced(
         Err(Stop::Missing(key)) => Ok(StoredCosts::Missing(key)),
         Err(Stop::Point(error) | Stop::Failed(error)) => Err(error),
         Err(Stop::Expired) => unreachable!("timings from records alone have no deadline"),
+        Err(Stop::DeviceLost(_)) => unreachable!("timings from records alone never lose a device"),
     }
 }
 
@@ -5485,7 +5845,7 @@ impl ExecutorCosts {
             kernels,
             topology.shared_ranges_lie_in_device_memory(executor),
         )
-        .map_err(ExecutorCostsError)?;
+        .map_err(ExecutorCostsError::new)?;
         Ok(backings + process)
     }
 
@@ -5496,40 +5856,37 @@ impl ExecutorCosts {
         topology: &DeviceTopology,
         executor: &Executor,
     ) -> Result<(u64, u64), ExecutorCostsError> {
-        let _planning = seismic::PlanningSession::begin();
         let backend = executor.backend();
         let largest = executor.limits().max_allocation.bytes();
         let chain = chain_element(backend).ok_or_else(|| {
-            ExecutorCostsError(format!("{CHAIN_FORMAT:?} has no resident form on {}", backend.as_str()))
+            ExecutorCostsError::new(format!("{CHAIN_FORMAT:?} has no resident form on {}", backend.as_str()))
         })?;
         let converts = match topology.shared_ranges_lie_in_device_memory(executor) {
-            true => ConvertForm::reference(backend)?.into_iter().collect::<Vec<_>>(),
-            false => Vec::new(),
+            true => u64::from(ConvertForm::reference(backend)?.is_some()),
+            false => 0,
         };
-        let programs = ProgramSet::new(
-            backend,
-            executor.forms_tensor_operations(),
-            Sizes::of(backend),
-            &measured_formats(backend),
-            chain,
-            largest,
-            &converts,
-        )?;
+        let sizes = Sizes::of(executor);
+        let formats = measured_formats(backend);
         let (routes, _) = Route::all(topology, executor)?;
-        let weights = programs
-            .walk()
-            .expands
+        let weights = formats
             .iter()
-            .map(|&(format, features, _)| expand_weight_bytes(format, features))
+            .map(|&format| {
+                let f = features(sizes, format, largest)?;
+                expand_weight_bytes(format, f)
+            })
             .collect::<Result<Vec<_>, _>>()?;
-        let (features, _) = programs.expand(chain);
-        let chain_set = expand_weight_bytes(chain, features)?
+        let chain_features = features(sizes, chain, largest)?;
+        let chain_set = expand_weight_bytes(chain, chain_features)?
             + chain
-                .canonical_byte_len(&[HIDDEN, features])
+                .canonical_byte_len(&[HIDDEN, chain_features])
                 .map_err(|error| failed("dense_output weights")(&error))?
             + AttendCase::operand(KvCodec::Dense, HISTORY_DEPTHS[0], 1)?.bytes()?;
         let set = weights.into_iter().fold(chain_set, u64::max);
-        let rotation = CACHE_MULTIPLE * largest_cache(topology, executor) + 2 * set;
+        let cache = largest_cache(topology, executor);
+        let route_rotation = |route: &Route| {
+            let span = CACHE_MULTIPLE * cache + 2 * set;
+            span.min((route.capacity / WEIGHT_ROTATION_SHARE).max(set))
+        };
         let store = |route: &Route| {
             topology
                 .access_path(route.along[0])
@@ -5538,9 +5895,15 @@ impl ExecutorCosts {
         };
         // The other routes in device storage's store each hold a rotation.
         let device = store(&routes.device);
-        let others = routes.others.iter().filter(|route| store(route) == device).count() as u64;
-        let backings = rotation.max(rotation_room(topology, &routes.device)) + rotation * others;
-        Ok((backings, programs.kernels()))
+        let others: u64 = routes
+            .others
+            .iter()
+            .filter(|route| store(route) == device)
+            .map(&route_rotation)
+            .sum();
+        let backings = route_rotation(&routes.device).max(rotation_room(&routes.device)) + others;
+        let kernels = WalkPrograms::kernel_count(formats.len()) + converts;
+        Ok((backings, kernels))
     }
 }
 
@@ -5618,7 +5981,7 @@ mod tests {
             let point = scope.spawn(|| programs.kernel(&programs.walk().copy).is_err());
             std::thread::sleep(pause);
             assert!(!point.is_finished(), "a point waits for its kernel forming");
-            programs.walk().copy.set(Err(ExecutorCostsError("no kernel".into())));
+            programs.walk().copy.set(Err(ExecutorCostsError::new("no kernel")));
             drop(compiling);
             assert!(point.join().unwrap(), "a kernel that failed to form never makes its point");
         });
@@ -5638,7 +6001,7 @@ mod tests {
         let executor =
             topology.executors().iter().find(|executor| executor.backend() == seismic::BackendName::Cuda).unwrap();
         let (routes, _) = Route::all(&topology, executor).unwrap();
-        let room = rotation_room(&topology, &routes.device);
+        let room = rotation_room(&routes.device);
         let (scratch, _) = ExecutorCosts::backings(&topology, executor).unwrap();
         assert!(!routes.others.is_empty(), "the 3090 has a host-backed route");
         assert!(scratch >= room && scratch < 2 * room, "scratch {scratch}, the device route's room {room}");
@@ -5742,6 +6105,7 @@ mod tests {
             route: crate::assessment::fixtures::kind(0),
             storage,
             along: Vec::new(),
+            capacity: 0,
         };
         let (device, upload) = (route(Storage::Device), route(Storage::Upload));
         let (bf16, f32) = (Element::bf16(), Element::f32());
@@ -5775,9 +6139,16 @@ mod tests {
         let costs = crate::assessment::fixtures::costs();
         let backend = seismic::BackendName::Cpu;
         let chain = chain_element(backend).unwrap();
-        let programs =
-            ProgramSet::new(backend, false, Sizes::of(backend), &measured_formats(backend), chain, 1 << 34, &[])
-                .unwrap();
+        let programs = ProgramSet::new(
+            backend,
+            false,
+            Sizes::for_kind(backend, seismic::ExecutorKind::Cpu),
+            measured_formats(backend),
+            chain,
+            1 << 34,
+            &[],
+        )
+        .unwrap();
         let (features, _) = programs.expand(chain);
         let depth = HISTORY_DEPTHS[0] as f64;
         let launch = 5e-6;
@@ -5896,22 +6267,34 @@ mod tests {
         }
     }
 
-    /// A CPU's projections are sized to its arithmetic, every other
-    /// backend's to a GPU's: a CPU measures F 4096 and its throughput at the
-    /// 8 rows a decode step is priced at most, so no point's call takes
-    /// seconds.
+    /// A CPU's projections are sized to its arithmetic, Vulkan integrated GPUs
+    /// to bounded desktop-safe matrix dimensions, and discrete GPUs / Apple
+    /// Metal to full GPU sizes.
     #[test]
     fn a_cpus_projections_are_sized_to_its_arithmetic() {
         for backend in seismic::BackendName::ALL {
-            let sizes = Sizes::of(backend);
-            if backend == seismic::BackendName::Cpu {
-                assert_eq!(sizes.features, HIDDEN);
-                assert_eq!(
-                    sizes.matrix_rows,
-                    magnitude_kernels::constants::VERIFY_ROWS
-                );
-            } else {
-                assert_eq!((sizes.features, sizes.matrix_rows), (16384, 512));
+            for kind in [
+                seismic::ExecutorKind::Cpu,
+                seismic::ExecutorKind::IntegratedGpu,
+                seismic::ExecutorKind::DiscreteGpu,
+            ] {
+                let sizes = Sizes::for_kind(backend, kind);
+                if backend == seismic::BackendName::Cpu {
+                    assert_eq!(sizes.features, HIDDEN);
+                    assert_eq!(
+                        sizes.matrix_rows,
+                        magnitude_kernels::constants::VERIFY_ROWS
+                    );
+                } else if backend == seismic::BackendName::Vulkan
+                    && kind == seismic::ExecutorKind::IntegratedGpu
+                {
+                    assert_eq!(
+                        (sizes.features, sizes.matrix_rows),
+                        (HIDDEN, VULKAN_IGPU_MATRIX_ROWS)
+                    );
+                } else {
+                    assert_eq!((sizes.features, sizes.matrix_rows), (16384, 512));
+                }
             }
         }
     }
@@ -5921,26 +6304,36 @@ mod tests {
     #[test]
     fn every_walk_program_gives_its_statics_on_every_backend() {
         for backend in seismic::BackendName::ALL {
-            let programs = ProgramSet::new(
-                backend,
-                false,
-                Sizes::of(backend),
-                &measured_formats(backend),
-                chain_element(backend).unwrap(),
-                1 << 34,
-                &[],
-            )
-            .unwrap();
-            let walk = programs.walk();
-            let mut statics = vec![
-                walk.output.formation.statics(backend),
-                walk.dense.formation.statics(backend),
-                walk.affine.formation.statics(backend),
-                walk.copy.formation.statics(backend),
-            ];
-            statics.extend(walk.expands.iter().map(|(_, _, expand)| expand.formation.statics(backend)));
-            for given in statics {
-                given.unwrap_or_else(|error| panic!("{backend:?}: {}", error.0));
+            let kinds: &[seismic::ExecutorKind] = if backend == seismic::BackendName::Vulkan {
+                &[
+                    seismic::ExecutorKind::DiscreteGpu,
+                    seismic::ExecutorKind::IntegratedGpu,
+                ]
+            } else {
+                &[seismic::ExecutorKind::DiscreteGpu]
+            };
+            for &kind in kinds {
+                let programs = ProgramSet::new(
+                    backend,
+                    false,
+                    Sizes::for_kind(backend, kind),
+                    measured_formats(backend),
+                    chain_element(backend).unwrap(),
+                    1 << 34,
+                    &[],
+                )
+                .unwrap();
+                let walk = programs.walk();
+                let mut statics = vec![
+                    walk.output.formation.statics(backend),
+                    walk.dense.formation.statics(backend),
+                    walk.affine.formation.statics(backend),
+                    walk.copy.formation.statics(backend),
+                ];
+                statics.extend(walk.expands.iter().map(|(_, _, expand)| expand.formation.statics(backend)));
+                for given in statics {
+                    given.unwrap_or_else(|error| panic!("{backend:?} ({kind:?}): {}", error.message));
+                }
             }
         }
     }
@@ -5955,7 +6348,16 @@ mod tests {
         }
         for backend in seismic::BackendName::ALL {
             let chain = chain_element(backend).unwrap();
-            let programs = ProgramSet::new(backend, false, Sizes::of(backend), &measured_formats(backend), chain, 1 << 34, &[]).unwrap();
+            let programs = ProgramSet::new(
+                backend,
+                false,
+                Sizes::for_kind(backend, seismic::ExecutorKind::DiscreteGpu),
+                measured_formats(backend),
+                chain,
+                1 << 34,
+                &[],
+            )
+            .unwrap();
             let walk = programs.walk();
             same(&walk.output, backend, false);
             same(&walk.dense, backend, false);
@@ -6106,7 +6508,7 @@ mod tests {
                 )
                 .unwrap()
                 .unwrap(),
-                &[("D", 2048), ("PT", 1), ("NM", 2048), ("Q", 2048), ("GR", 0), ("K", 512), ("V", 512), ("IQ", 0), ("IK", 0), ("QS", s), ("GS", 0), ("KS", s), ("VS", s)],
+                &[("D", 2048), ("PT", 1), ("NM", 2048), ("Q", 2048), ("GR", 0), ("K", 512), ("V", 512), ("IQ", 0), ("IK", 0), ("QS", s), ("GS", 0), ("KS", s), ("VS", s), ("RHT", 0)],
             );
             check(
                 "attention_output",
@@ -6116,7 +6518,7 @@ mod tests {
                 )
                 .unwrap()
                 .unwrap(),
-                &[("D", 2048), ("SN", 1), ("IN", 0), ("Q", 16), ("W", 128), ("OS", s)],
+                &[("D", 2048), ("SN", 1), ("IN", 0), ("Q", 16), ("W", 128), ("OS", s), ("RHT", 0)],
             );
             check(
                 "routed_up",
@@ -6126,7 +6528,7 @@ mod tests {
                 )
                 .unwrap()
                 .unwrap(),
-                &[("H", 2048), ("K", 8), ("F", 512), ("US", s)],
+                &[("H", 2048), ("K", 8), ("F", 512), ("US", s), ("UR", s)],
             );
             check(
                 "routed_down",
@@ -6136,7 +6538,7 @@ mod tests {
                 )
                 .unwrap()
                 .unwrap(),
-                &[("H", 2048), ("K", 8), ("F", 512)],
+                &[("H", 2048), ("K", 8), ("F", 512), ("DS", s), ("DR", s)],
             );
             check(
                 "routed_experts_up",
@@ -6146,7 +6548,7 @@ mod tests {
                 )
                 .unwrap()
                 .unwrap(),
-                &[("H", 2048), ("F", 512), ("US", s), ("RHT", 1)],
+                &[("H", 2048), ("F", 512), ("US", s), ("UR", s), ("DS", s), ("DR", s), ("RHT", 1)],
             );
         }
     }
@@ -6209,10 +6611,10 @@ mod tests {
             flops,
         )
         .unwrap_err();
-        assert!(negative_intercept.0.contains("beyond measurement noise"), "{negative_intercept}");
+        assert!(negative_intercept.message.contains("beyond measurement noise"), "{negative_intercept}");
         // t8 > 2 * t4 with missing interval states there is no noise bound
         let missing_bound = fit_decode_line(&timing(1.0e-3, None), &timing(2.02e-3, None), flops).unwrap_err();
-        assert!(missing_bound.0.contains("no confidence interval"), "{missing_bound}");
+        assert!(missing_bound.message.contains("no confidence interval"), "{missing_bound}");
         // Non-finite, non-positive, or inverted-interval inputs
         assert!(fit_decode_line(&timing(f64::NAN, None), &timing(2.0e-3, None), flops).is_err());
         assert!(fit_decode_line(&timing(1.0e-3, None), &timing(f64::INFINITY, None), flops).is_err());
@@ -6406,6 +6808,14 @@ mod tests {
         let _ = ExecutorCosts::stored(&topology, &executor, &store).unwrap();
         assert!(store.checked.load(Ordering::SeqCst));
         let weak = store.weak_module.lock().unwrap().take().unwrap();
+        // `seismic::PlanningSession` shares a process-wide refcounted wave across
+        // concurrent tests in the same binary; wait briefly for any overlapping
+        // sibling test's planning wave to finish before asserting release (a real
+        // leak in `ExecutorCosts::stored` keeps the wave pinned indefinitely).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while weak.upgrade().is_some() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         assert!(
             weak.upgrade().is_none(),
             "ExecutorCosts::stored must release its PlanningSession pin on return"
@@ -6459,5 +6869,299 @@ mod tests {
         drop(probe_hold);
         thread.join().unwrap();
         assert_eq!(background_started.load(Ordering::SeqCst), 4);
+    }
+
+    /// Issue #507: Vulkan `IntegratedGpu` executors (e.g., Intel UHD/Arc iGPU, AMD APU)
+    /// must use bounded matrix probe sizes well under desktop preemption/TDR limits
+    /// instead of the 137-GFLOP `(16384, 512)` discrete-GPU dispatch, while discrete GPUs
+    /// and Apple Metal `IntegratedGpu` retain `(16384, 512)`.
+    #[test]
+    fn vulkan_integrated_gpu_uses_bounded_matrix_probe_sizes() {
+        let igpu_topology = seismic::fixtures::recorded::arrow_lake_linux();
+        let igpu = igpu_topology
+            .executors()
+            .iter()
+            .find(|e| {
+                e.backend() == seismic::BackendName::Vulkan
+                    && e.kind() == seismic::ExecutorKind::IntegratedGpu
+            })
+            .expect("arrow_lake_linux fixture has a Vulkan IntegratedGpu");
+        let igpu_programs = ProgramSet::with_walk(igpu, &[]).unwrap();
+        let igpu_sizes = igpu_programs.walk().sizes;
+        let igpu_flops = 4.0 * (igpu_sizes.matrix_rows * igpu_sizes.features * HIDDEN) as f64;
+        assert!(
+            igpu_sizes.features <= HIDDEN
+                && igpu_sizes.matrix_rows > magnitude_kernels::constants::VERIFY_ROWS
+                && igpu_sizes.matrix_rows <= 128
+                && igpu_flops < 10e9,
+            "Vulkan IntegratedGpu matrix probe must be bounded (<=4096 features, 9..=128 rows, <10 GFLOPs), got {igpu_sizes:?} ({:.2} GFLOPs)",
+            igpu_flops / 1e9,
+        );
+
+        let discrete_topology = seismic::fixtures::recorded::rtx3090();
+        let discrete = discrete_topology
+            .executors()
+            .iter()
+            .find(|e| {
+                e.backend() == seismic::BackendName::Vulkan
+                    && e.kind() == seismic::ExecutorKind::DiscreteGpu
+            })
+            .expect("rtx3090 fixture has a Vulkan DiscreteGpu");
+        let discrete_programs = ProgramSet::with_walk(discrete, &[]).unwrap();
+        assert_eq!(
+            (discrete_programs.walk().sizes.features, discrete_programs.walk().sizes.matrix_rows),
+            (16384, 512),
+            "Vulkan DiscreteGpu keeps full matrix probe sizes",
+        );
+
+        let metal_topology = seismic::fixtures::recorded::m4_pro();
+        let metal = metal_topology
+            .executors()
+            .iter()
+            .find(|e| e.backend() == seismic::BackendName::Metal)
+            .expect("m4_pro fixture has a Metal executor");
+        let metal_programs = ProgramSet::with_walk(metal, &[]).unwrap();
+        assert_eq!(
+            (metal_programs.walk().sizes.features, metal_programs.walk().sizes.matrix_rows),
+            (16384, 512),
+            "Apple Metal IntegratedGpu keeps full matrix probe sizes",
+        );
+
+        // Retraced (`ExecutorCosts::stored`) and Measured (`ProgramSet::with_walk`) derive
+        // identical bounded `features` for the Vulkan IntegratedGpu probe point.
+        let empty = Held::default();
+        let StoredCosts::Missing(probe_key) = ExecutorCosts::stored(&igpu_topology, igpu, &empty).unwrap() else {
+            panic!("empty store must request the probe point");
+        };
+        assert_eq!(
+            probe_key.point.get("features").copied(),
+            Some(igpu_sizes.features),
+            "Retraced and Measured must agree on bounded iGPU features"
+        );
+    }
+
+    /// Issue #507: injecting `ExecutionError::DeviceLost` on a point must abort `walk()`
+    /// immediately so subsequent points are never attempted on the dead logical device.
+    #[test]
+    fn device_lost_aborts_walk_immediately_without_attempting_later_points() {
+        struct DeviceLostTimes {
+            calls: usize,
+        }
+
+        impl Times for DeviceLostTimes {
+            type Missing = std::convert::Infallible;
+            const MEASURES: bool = true;
+
+            fn time(
+                &mut self,
+                _spec: PointSpec,
+                _programs: &ProgramSet,
+                _build: &mut Build<'_>,
+                _share: Share,
+            ) -> Result<Timing, Stop<Self::Missing>> {
+                self.calls += 1;
+                if self.calls == 1 {
+                    // Probe succeeds so the walk enters the multi-step loop.
+                    return Ok(Timing {
+                        median: 1e-3,
+                        interval: None,
+                        samples: 3,
+                    });
+                }
+                // First step after probe hits ExecutionError::DeviceLost.
+                let outcome: Outcome<CallError, ExecutorCostsError> = Outcome::Failed(
+                    CallError::Execution(seismic::ExecutionError::DeviceLost(
+                        "vkGetQueryPoolResults: The logical device has been lost".into(),
+                    )),
+                );
+                timed(&outcome)
+            }
+
+            fn time_apart(
+                &mut self,
+                spec: PointSpec,
+                programs: &ProgramSet,
+                build: &mut Build<'_>,
+                share: Share,
+            ) -> Result<Timing, Stop<Self::Missing>> {
+                self.time(spec, programs, build, share)
+            }
+
+            fn done_with(&mut self, _route: NativeKind) {}
+        }
+
+        let catalog = seismic::Devices::discover(&[]).unwrap();
+        let topology = catalog.topology();
+        let executor = topology
+            .executors()
+            .iter()
+            .find(|e| e.backend() == seismic::BackendName::Cpu)
+            .unwrap()
+            .clone();
+        let mut mock = DeviceLostTimes { calls: 0 };
+        let result = walk(&topology, &executor, &mut mock, CostWalk::Whole);
+        assert!(
+            result.is_err(),
+            "walk must abort immediately on ExecutionError::DeviceLost"
+        );
+        assert_eq!(
+            mock.calls, 2,
+            "walk must not attempt any point after DeviceLost (attempted {} calls instead of 2)",
+            mock.calls
+        );
+    }
+
+    /// Issue #539: on a Windows 11 Ryzen 5 7530U integrated Radeon with a
+    /// 256 MiB BIOS `DEVICE_LOCAL` carve-out (`heap[0]`), 7.45 GiB shared heap
+    /// (`heap[1]`), and 256 MiB BAR window (`heap[2]`), `Route::all` must pick
+    /// the 7.45 GiB shared kind (id 1) for `Storage::Device` instead of
+    /// confining measurements to the 256 MiB carve-out (id 0), and
+    /// `rotation_room` must sum the additive `host_class_paths` grants capped
+    /// by the route's heap rather than taking `.min()` (which collapsed room to
+    /// 32 MiB and skipped all dense history rungs).
+    ///
+    /// Contrast: on large-carve-out APUs (`radeon_780m_windows` 12 GiB DL,
+    /// `strix_halo_windows` 73 GiB DL), `Route::all` preserves the large
+    /// `DEVICE_LOCAL` kind first; on `lunar_lake_windows` (128 MiB DXGI
+    /// dedicated + 19.3 GiB unified heap), `rotation_room` sees the full
+    /// 19.3 GiB unified heap instead of 128 MiB / 8 = 16 MiB.
+    #[test]
+    fn ryzen_7530u_routes_device_measurements_to_shared_heap_and_preserves_large_carveout_igpus() {
+        let ryzen = seismic::fixtures::recorded::ryzen_7530u_windows();
+        let ryzen_gpu = seismic::PhysicalIdentity::Uuid(seismic::fixtures::uuid(
+            seismic::fixtures::RYZEN_7530U_WINDOWS_UUID,
+        ));
+        let ryzen_vk = seismic::fixtures::executor(&ryzen, seismic::BackendName::Vulkan, &ryzen_gpu);
+        let (routes, placements) = Route::all(&ryzen, ryzen_vk).unwrap();
+        // Kind 0 is the 256 MiB DL carve-out; kind 1 is the 7.45 GiB HV|HC heap;
+        // kind 2 is the 7.45 GiB HV|HC|C heap.
+        assert_eq!(
+            routes.device.route.id, 1,
+            "256 MiB carve-out iGPU must measure Storage::Device on the 7.45 GiB shared heap, not the 256 MiB carve-out"
+        );
+        assert_eq!(placements.device.first.id, 1);
+        assert_eq!(placements.upload.first.id, 1);
+        assert_eq!(placements.host.first.id, 2);
+        assert_eq!(routes.device.capacity, seismic::fixtures::RYZEN_7530U_WINDOWS_HEAPS[1]);
+        assert_eq!(
+            rotation_room(&routes.device),
+            seismic::fixtures::RYZEN_7530U_WINDOWS_HEAPS[1] / ROTATION_SHARE
+        );
+        // 8K dense KV history (64 MiB) must comfortably fit in `rotation_room` (~953 MiB).
+        let dense_8k = HISTORY_DEPTHS[0] * token_bytes(KvCodec::Dense).unwrap();
+        assert!(
+            dense_8k <= rotation_room(&routes.device),
+            "8K dense history ({dense_8k} B) must fit in Ryzen 5 7530U rotation_room ({} B)",
+            rotation_room(&routes.device)
+        );
+        // Upload shares kind 1 with Device, so only Host (kind 2) remains in `others`.
+        assert_eq!(routes.others.len(), 1);
+        assert_eq!(routes.others[0].route.id, 2);
+
+        // Large-carve-out Radeon 780M (12.6 GiB DL > 6.3 GiB shared) keeps DL kind 0.
+        let r780 = seismic::fixtures::recorded::radeon_780m_windows();
+        let r780_gpu = seismic::PhysicalIdentity::Uuid(seismic::fixtures::uuid(
+            seismic::fixtures::RADEON_780M_WINDOWS_UUID,
+        ));
+        let r780_vk = seismic::fixtures::executor(&r780, seismic::BackendName::Vulkan, &r780_gpu);
+        let (r780_routes, _) = Route::all(&r780, r780_vk).unwrap();
+        assert_eq!(r780_routes.device.route.id, 0);
+        assert_eq!(r780_routes.device.capacity, seismic::fixtures::RADEON_780M_WINDOWS_HEAPS[0]);
+
+        // Windows Lunar Lake (128 MiB DXGI dedicated + 19.3 GiB unified heap)
+        // must see the full unified heap capacity, not 128 MiB.
+        let lnl = seismic::fixtures::recorded::lunar_lake_windows();
+        let lnl_gpu = seismic::PhysicalIdentity::Uuid(seismic::fixtures::uuid(
+            seismic::fixtures::LUNAR_LAKE_UUID,
+        ));
+        let lnl_vk = seismic::fixtures::executor(&lnl, seismic::BackendName::Vulkan, &lnl_gpu);
+        let (lnl_routes, _) = Route::all(&lnl, lnl_vk).unwrap();
+        assert_eq!(lnl_routes.device.capacity, seismic::fixtures::LUNAR_LAKE_WINDOWS_HEAP);
+        assert_eq!(
+            rotation_room(&lnl_routes.device),
+            seismic::fixtures::LUNAR_LAKE_WINDOWS_HEAP / ROTATION_SHARE
+        );
+    }
+
+    /// Issue #539: `weight_sets` bounds rotated weight sets by
+    /// `route_capacity / WEIGHT_ROTATION_SHARE` on small-memory routes while
+    /// keeping full `CACHE_MULTIPLE * UNREPORTED_CACHE` (1 GiB) on >= 4.5 GiB
+    /// routes, and `next_backing_size` packs rotations into exact `<= 256 MiB`
+    /// chunks with zero alignment/tail slop.
+    #[test]
+    fn weight_sets_and_backing_chunks_bound_allocations_cleanly() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        let bf16_igpu_set = expand_weight_bytes(Element::bf16(), HIDDEN).unwrap();
+        assert_eq!(bf16_igpu_set, 64 * MIB);
+
+        // >= 4.5 GiB routes (including Ryzen 5 7530U's 7.45 GiB shared heap) keep full 16 sets.
+        assert_eq!(weight_sets(UNREPORTED_CACHE, 8_000_634_880, bf16_igpu_set, true), 16);
+        assert_eq!(weight_sets(UNREPORTED_CACHE, 24 * GIB, 256 * MIB, true), 4);
+        assert_eq!(weight_sets(UNREPORTED_CACHE, 5 * GIB, 75 * MIB, true), 14);
+        // Small single-heap routes clamp to route_capacity / 4 (at least 1 set).
+        assert_eq!(weight_sets(UNREPORTED_CACHE, 2 * GIB, bf16_igpu_set, true), 8);
+        assert_eq!(weight_sets(UNREPORTED_CACHE, 512 * MIB, bf16_igpu_set, true), 2);
+        assert_eq!(weight_sets(UNREPORTED_CACHE, 256 * MIB, bf16_igpu_set, true), 1);
+        assert_eq!(weight_sets(UNREPORTED_CACHE, 256 * MIB, bf16_igpu_set, false), 1);
+
+        // 16 sets * 2 weights of 32 MiB (bf16, alignment=2) pack into exact 256 MiB chunks,
+        // never a single 1,073,741,856-byte (1 GiB + 32) allocation.
+        let tensors = vec![(32 * MIB, 2u64); 32];
+        let mut chunks = Vec::new();
+        let mut pos = 0;
+        while pos < tensors.len() {
+            let size = next_backing_size(&tensors[pos..], BACKING_CHUNK_BYTES);
+            chunks.push(size);
+            let mut end = 0u64;
+            while pos < tensors.len() {
+                let (bytes, align) = tensors[pos];
+                let start = end.next_multiple_of(align);
+                if start + bytes <= size {
+                    end = start + bytes;
+                    pos += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        assert_eq!(chunks, vec![256 * MIB; 4]);
+
+        // Non-divisor tensor sizes (e.g. two 150 MiB tensors) allocate exact 150 MiB chunks,
+        // with zero wasted 106 MiB tail.
+        let uneven = vec![(150 * MIB, 16u64); 2];
+        assert_eq!(next_backing_size(&uneven, BACKING_CHUNK_BYTES), 150 * MIB);
+        // Oversized single operand (> 256 MiB) raises chunk cap to fit cleanly.
+        let large = vec![(512 * MIB, 16u64)];
+        assert_eq!(next_backing_size(&large, BACKING_CHUNK_BYTES.max(512 * MIB)), 512 * MIB);
+    }
+
+    #[test]
+    fn backings_matches_program_set_sizing_and_kernel_count() {
+        let topology = seismic::fixtures::recorded::arrow_lake_linux();
+        let executor = topology
+            .executors()
+            .iter()
+            .find(|e| e.backend() == seismic::BackendName::Vulkan)
+            .expect("arrow_lake_linux fixture has a Vulkan executor");
+        let (backings, kernels) = ExecutorCosts::backings(&topology, executor).unwrap();
+        let backend = executor.backend();
+        let chain = chain_element(backend).unwrap();
+        let converts = match topology.shared_ranges_lie_in_device_memory(executor) {
+            true => ConvertForm::reference(backend).unwrap().into_iter().collect::<Vec<_>>(),
+            false => Vec::new(),
+        };
+        let programs = ProgramSet::new(
+            backend,
+            executor.forms_tensor_operations(),
+            Sizes::of(executor),
+            measured_formats(backend),
+            chain,
+            executor.limits().max_allocation.bytes(),
+            &converts,
+        )
+        .unwrap();
+        assert_eq!(kernels, programs.kernels());
+        assert!(backings > 0);
     }
 }

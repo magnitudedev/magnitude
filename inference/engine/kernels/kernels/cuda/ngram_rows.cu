@@ -13,8 +13,10 @@ namespace ngram_rows_impl {
 typedef versions::u32 u32;
 typedef versions::u64 u64;
 
-// The token of launch row `row`, stored as the window stores it.
-__device__ __forceinline__ u32 stored_token(const int *tokens, int row, const seismic_words_t &seismic_words_value) {
+// The token of launch row `row`, stored as the window stores it (0 for blocked media).
+__device__ __forceinline__ u32 stored_token(const int *tokens, const int *media_mask, int row, const seismic_words_t &seismic_words_value) {
+    if (SEISMIC_DIM_NM != 0 && media_mask[static_cast<u64>(row) * SEISMIC_MEDIA_MASK_STRIDE_0] != 0)
+        return 0u;
     return static_cast<u32>(tokens[static_cast<u64>(row) * SEISMIC_TOKENS_STRIDE_0] + 1);
 }
 
@@ -29,7 +31,7 @@ __device__ __forceinline__ u64 fast_rem_u64(u64 n, u64 d, u64 inv) {
 }
 
 __device__ __forceinline__ void publish_slot_window(const versions::Slots &slots, u64 slot_index, const int *tokens,
-                                                    const u32 *window, int context, u64 bank_bytes,
+                                                    const int *media_mask, const u32 *window, int context, u64 bank_bytes,
                                                     const seismic_words_t &seismic_words_value) {
     const versions::Slot slot = versions::slot_of(slots, slot_index, seismic_words_value);
     if (slot.lo == slot.hi) return;
@@ -41,7 +43,7 @@ __device__ __forceinline__ void publish_slot_window(const versions::Slots &slots
         const int position = slot.stop + tap - context;
         target[static_cast<u64>(tap) * SEISMIC_WINDOW_STRIDE_1] =
             position < 0 ? source[static_cast<u64>(slot.taped + slot.stop + tap) * SEISMIC_WINDOW_STRIDE_1]
-                         : stored_token(tokens, slot.lo + position, seismic_words_value);
+                         : stored_token(tokens, media_mask, slot.lo + position, seismic_words_value);
     }
 }
 
@@ -65,6 +67,7 @@ extern "C" __global__ void ngram_rows(SEISMIC_KERNEL_PARAMS) {
     const u64 launch_rows = SEISMIC_DIM_M;
 
     const int *tokens = reinterpret_cast<const int *>(SEISMIC_PTR(SEISMIC_BUFFER_TOKENS));
+    const int *media_mask = reinterpret_cast<const int *>(SEISMIC_PTR(SEISMIC_BUFFER_MEDIA_MASK));
     const u32 *window = reinterpret_cast<const u32 *>(SEISMIC_PTR(SEISMIC_BUFFER_WINDOW));
     const versions::Slots slots = VERSIONS_SLOTS();
     const int context = static_cast<int>(kContext);
@@ -73,7 +76,7 @@ extern "C" __global__ void ngram_rows(SEISMIC_KERNEL_PARAMS) {
     // Publish-only blocks need no shared-memory hash parameters or barrier.
     if (block_start >= launch_rows) {
         if (item >= launch_rows + SEISMIC_DIM_B) return;
-        publish_slot_window(slots, item - launch_rows, tokens, window, context, bank_bytes, seismic_words_value);
+        publish_slot_window(slots, item - launch_rows, tokens, media_mask, window, context, bank_bytes, seismic_words_value);
         return;
     }
 
@@ -105,28 +108,34 @@ extern "C" __global__ void ngram_rows(SEISMIC_KERNEL_PARAMS) {
     const bool dense_rows = (SEISMIC_RESULT_0_STRIDE_0 == 2 && SEISMIC_RESULT_0_STRIDE_1 == 1);
 
     u64 slot_index = SEISMIC_DIM_B;
+    bool blocked_row = false;
     int status = 0;
     u64 hashed = 0;
     if (item < launch_rows) {
         slot_index = versions::slot_index_of_row(slots, static_cast<int>(item), seismic_words_value);
         if (slot_index < SEISMIC_DIM_B) {
-            int token;
-            if (dense_tokens) {
-                const int2 pair = reinterpret_cast<const int2 *>(tokens)[item];
-                token = pair.x;
-                status = pair.y;
+            blocked_row = SEISMIC_DIM_NM != 0 && media_mask[item * SEISMIC_MEDIA_MASK_STRIDE_0] != 0;
+            if (blocked_row) {
+                if (tid < kBlockThreads) smem_stored[tid] = 0u;
             } else {
-                token = tokens[item * SEISMIC_TOKENS_STRIDE_0];
-                status = tokens[item * SEISMIC_TOKENS_STRIDE_0 + SEISMIC_TOKENS_STRIDE_1];
+                int token;
+                if (dense_tokens) {
+                    const int2 pair = reinterpret_cast<const int2 *>(tokens)[item];
+                    token = pair.x;
+                    status = pair.y;
+                } else {
+                    token = tokens[item * SEISMIC_TOKENS_STRIDE_0];
+                    status = tokens[item * SEISMIC_TOKENS_STRIDE_0 + SEISMIC_TOKENS_STRIDE_1];
+                }
+                if (SEISMIC_DIM_V > 0) {
+                    const u32 mapped = map[static_cast<u64>(token) * SEISMIC_MAP_STRIDE_0];
+                    hashed = static_cast<u64>(mapped);
+                    if (tid < kBlockThreads) smem_mapped[tid] = mapped;
+                } else {
+                    hashed = static_cast<u64>(static_cast<long long>(token));
+                }
+                if (tid < kBlockThreads) smem_stored[tid] = static_cast<u32>(token + 1);
             }
-            if (SEISMIC_DIM_V > 0) {
-                const u32 mapped = map[static_cast<u64>(token) * SEISMIC_MAP_STRIDE_0];
-                hashed = static_cast<u64>(mapped);
-                if (tid < kBlockThreads) smem_mapped[tid] = mapped;
-            } else {
-                hashed = static_cast<u64>(static_cast<long long>(token));
-            }
-            if (tid < kBlockThreads) smem_stored[tid] = static_cast<u32>(token + 1);
         }
     }
 
@@ -134,13 +143,13 @@ extern "C" __global__ void ngram_rows(SEISMIC_KERNEL_PARAMS) {
 
     if (item >= launch_rows + SEISMIC_DIM_B) return;
     if (item >= launch_rows) {
-        publish_slot_window(slots, item - launch_rows, tokens, window, context, bank_bytes, seismic_words_value);
+        publish_slot_window(slots, item - launch_rows, tokens, media_mask, window, context, bank_bytes, seismic_words_value);
         return;
     }
 
     const int row = static_cast<int>(item);
     const u64 first = static_cast<u64>(row) * kHeads;
-    if (slot_index == SEISMIC_DIM_B) {
+    if (slot_index == SEISMIC_DIM_B || blocked_row) {
         if (dense_rows) {
             if (kHeads % 2 == 0) {
                 int4 *out4 = reinterpret_cast<int4 *>(rows) + first / 2;
@@ -195,7 +204,7 @@ extern "C" __global__ void ngram_rows(SEISMIC_KERNEL_PARAMS) {
                                         : static_cast<u64>(stored - 1u);
         } else {
             stored = local >= distance
-                         ? stored_token(tokens, row - distance, seismic_words_value)
+                         ? stored_token(tokens, media_mask, row - distance, seismic_words_value)
                          : source[static_cast<u64>(taped + context + local - distance) * SEISMIC_WINDOW_STRIDE_1];
             cut = cut || stored == 0u || stored == boundary_stored;
             // A cut slot reads no map entry: its stored token may be none.

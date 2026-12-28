@@ -343,14 +343,18 @@ fn e4m3_gathers_match_the_reference_on(device: &Device, scales: Vec<Scale>) {
             device,
             &embedding_rows::native_entry_with(elements()),
             &statics,
-            &[("D", K as u64)],
+            &[("D", K as u64), ("RHT", 0)],
         );
+        let empty_scale = Tensor::from_host(&charges, Element::f32(), &[0], &[]).unwrap();
+        let zero_rht = Tensor::from_host(&charges, Element::i32(), &[0, 0], &[]).unwrap();
         let out = declared::prepared(device, &embedding_rows::native_entry_with(elements()), &specialization)
             .unwrap()
             .call(&charges, embedding_rows::Args {
                 table: &Tensor::from_host(&charges, element, &table.shape(), &bytes).unwrap(),
                 tokens: &tokens,
                 directory: &directory,
+                table_scale: &empty_scale,
+                rht: &zero_rht,
                 scale: 1.0,
                 normalize: 0,
                 epsilon: 0.0,

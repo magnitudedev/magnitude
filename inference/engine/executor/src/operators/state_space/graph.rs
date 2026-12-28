@@ -206,6 +206,7 @@ pub(crate) fn state_space<'a, G: GraphDraft + 'a>(
     // of the projection weight.
     let empty = projection_weight.weight.slice_leading(0, 0);
     let none = || Dim::from(0u64);
+    let no_rht = GraphConstant::empty_of(graph, Element::i32(), &[0, 0], constants)?;
     let projection = graph
         .enqueue(
             G::pick(kernels.project, &block.rows),
@@ -220,6 +221,9 @@ pub(crate) fn state_space<'a, G: GraphDraft + 'a>(
                     ("GB", none()),
                     ("KB", none()),
                     ("VB", none()),
+                    ("IQB", none()),
+                    ("IKB", none()),
+                    ("RHT", Dim::from(0u64)),
                 ],
                 &InputForm::SINGLE.dimensions(shape.hidden.clone()),
             ]
@@ -243,6 +247,9 @@ pub(crate) fn state_space<'a, G: GraphDraft + 'a>(
                 gate_bound: (&absent.tensor).into(),
                 key_bound: (&absent.tensor).into(),
                 value_bound: (&absent.tensor).into(),
+                indexer_query_bound: (&absent.tensor).into(),
+                indexer_key_bound: (&absent.tensor).into(),
+                rht: (&no_rht).into(),
             },
         )?
         .r0;
@@ -320,6 +327,7 @@ pub(crate) fn state_space<'a, G: GraphDraft + 'a>(
                 &[
                     ("OS", output_weight.scale.extent.clone()),
                     ("OB", output_bound.extent.clone()),
+                    ("RHT", Dim::from(0u64)),
                 ],
             ]
             .concat(),
@@ -331,6 +339,7 @@ pub(crate) fn state_space<'a, G: GraphDraft + 'a>(
                 unrounded: join.unrounded_arg(),
                 output_scale: (&output_weight.scale.tensor).into(),
                 output_bound: (&output_bound.tensor).into(),
+                rht: (&no_rht).into(),
             },
         )?
         .value;
@@ -459,6 +468,7 @@ mod tests {
             let width = latent.unwrap_or(HIDDEN);
             let relu2 = |up| FeedForwardUp::Plain {
                 activation: ActivationFunction::ReluSquared,
+                limit: None,
                 up,
             };
             Sublayer {
@@ -467,12 +477,14 @@ mod tests {
                     experts,
                     selected: 4,
                     intermediate: features,
+                    routed_input: None,
                     router: Router {
                         weight: tensor(name("ffn_gate_inp"), vec![experts, HIDDEN]),
                         input: RouterInput::Operator,
                         score: ScoreFunction::Sigmoid,
                         selection: ExpertSelection::TopK {
                             bias: Some(tensor(name("exp_probs_b"), vec![experts])),
+                            bias_space: magnitude_family_contracts::RouterBiasSpace::Score,
                         },
                         media_bias: None,
                         normalization: RouteNormalization::SumPlusEpsilon(1e-20),
@@ -486,6 +498,7 @@ mod tests {
                     latent: latent.map(|width| LatentExperts {
                         width,
                         down: tensor(name("ffn_latent_down"), vec![width, HIDDEN]),
+                        norm: None,
                         up: tensor(name("ffn_latent_up"), vec![HIDDEN, width]),
                     }),
                     shared: Some(SharedExpert {
@@ -494,6 +507,7 @@ mod tests {
                         down: tensor(name("ffn_down_shexp"), vec![HIDDEN, shared]),
                         gate: SharedExpertGate::None,
                         output_norm: None,
+                        input_basis: None,
                     }),
                 })),
                 post_conv: None,
@@ -586,6 +600,7 @@ mod tests {
                     unpadded_vocabulary: None,
                     softcap: None,
                 },
+                input_basis: None,
             },
             head: None,
             vision: None,
@@ -843,9 +858,9 @@ mod tests {
                 latent_binding.scales,
                 GeneralRoutedScales {
                     experts: ExpertScales {
-                        gate: 0,
-                        up: 32,
-                        down: 32,
+                        gate: crate::ExpertScale::default(),
+                        up: crate::ExpertScale { experts: 32, rows: 1 },
+                        down: crate::ExpertScale { experts: 32, rows: 1 },
                     },
                     shared: DenseScales {
                         gate: 0,

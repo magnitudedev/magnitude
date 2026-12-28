@@ -1,5 +1,7 @@
 import {
+  envValuesCaseInsensitive,
   extractProxyCredentials,
+  firstNonEmptyCaseInsensitive,
   mergeNoProxy,
   type ProcessEnvironment,
   type ProxyCredentialEntry,
@@ -12,19 +14,14 @@ export interface ElectronProxyConfig {
   readonly proxyBypassRules: string
 }
 
-const nonEmpty = (value: string | undefined): string | undefined => {
-  if (value === undefined) return undefined
-  const trimmed = value.trim()
-  return trimmed.length > 0 ? trimmed : undefined
-}
-
 const formatChromiumProxyEndpoint = (raw: string): string | undefined => {
   try {
     const parsed = new URL(raw.includes("://") ? raw : `http://${raw}`)
     if (!parsed.hostname) return undefined
     const host = parsed.hostname
     const port = parsed.port ? `:${parsed.port}` : ""
-    const scheme = parsed.protocol.replace(/:$/, "").toLowerCase()
+    const rawScheme = parsed.protocol.replace(/:$/, "").toLowerCase()
+    const scheme = rawScheme === "socks5h" ? "socks5" : rawScheme === "socks4a" ? "socks4" : rawScheme
     if (scheme === "http") return `${host}${port}`
     return `${scheme}://${host}${port}`
   } catch {
@@ -40,9 +37,9 @@ const formatChromiumProxyEndpoint = (raw: string): string | undefined => {
 export const electronProxyConfigFromEnvironment = (
   env: ProcessEnvironment,
 ): ElectronProxyConfig | undefined => {
-  const httpRaw = nonEmpty(env.HTTP_PROXY) ?? nonEmpty(env.http_proxy)
-  const httpsRaw = nonEmpty(env.HTTPS_PROXY) ?? nonEmpty(env.https_proxy)
-  const allRaw = nonEmpty(env.ALL_PROXY) ?? nonEmpty(env.all_proxy)
+  const httpRaw = firstNonEmptyCaseInsensitive(env, "HTTP_PROXY")
+  const httpsRaw = firstNonEmptyCaseInsensitive(env, "HTTPS_PROXY")
+  const allRaw = firstNonEmptyCaseInsensitive(env, "ALL_PROXY")
 
   const rules: string[] = []
   const httpEndpoint = httpRaw ? formatChromiumProxyEndpoint(httpRaw) : undefined
@@ -54,7 +51,7 @@ export const electronProxyConfigFromEnvironment = (
   if (rules.length === 0 && allEndpoint) rules.push(allEndpoint)
   if (rules.length === 0) return undefined
 
-  const bypass = mergeNoProxy([env.NO_PROXY, env.no_proxy])
+  const bypass = mergeNoProxy(envValuesCaseInsensitive(env, "NO_PROXY"))
   return {
     proxyRules: rules.join(";"),
     proxyBypassRules: bypass,
@@ -136,7 +133,8 @@ export interface ElectronProxyApp {
 /**
  * Configures Electron's default session and proxy login handler for the lifetime of the desktop scope.
  * - When proxy settings came from `environment` (explicit env or login shell), applies Chromium proxy rules.
- * - When proxy settings came from macOS System Settings, leaves Chromium on native OS proxy discovery
+ * - When proxy settings came from OS system settings (`macos-system` or `windows-system`), leaves Chromium
+ *   on native OS proxy discovery (preserving native per-URL PAC evaluation and Windows SSPI Negotiate/NTLM/Kerberos)
  *   while still registering the `login` handler if credentials were resolved.
  */
 export const configureElectronProxy = (options: {

@@ -286,4 +286,49 @@ describe("unsigned release acquisition", () => {
       await rm(root, { recursive: true, force: true })
     }
   })
+
+  it("surfaces TLS certificate errors and HTTP 407 immediately without wasting inner retries", async () => {
+    const root = await mkdtemp(join(tmpdir(), "magnitude-release-tls-test-"))
+    let tlsAttempts = 0
+    const tlsFetch = Object.assign(
+      async () => {
+        tlsAttempts += 1
+        throw Object.assign(new TypeError("unable to verify the first certificate"), {
+          code: "UNABLE_TO_GET_ISSUER_CERT_LOCALLY",
+        })
+      },
+      { preconnect: () => {} },
+    ) as typeof globalThis.fetch
+    let authAttempts = 0
+    const authFetch = Object.assign(
+      async () => {
+        authAttempts += 1
+        return new Response("Proxy Authentication Required", { status: 407 })
+      },
+      { preconnect: () => {} },
+    ) as typeof globalThis.fetch
+    try {
+      const tlsError = await Effect.runPromise(
+        acquireRelease("https://github.com/magnitudedev/magnitude/releases/download", version, join(root, "tls")).pipe(
+          Effect.flip,
+          Effect.provide(AcquisitionLayer.pipe(Layer.provide(Layer.succeed(FetchHttpClient.Fetch, tlsFetch)))),
+        ),
+      )
+      expect(tlsAttempts).toBe(1)
+      expect(tlsError.category).toBe("tls")
+      expect(tlsError.message).toContain("UNABLE_TO_GET_ISSUER_CERT_LOCALLY")
+
+      const authError = await Effect.runPromise(
+        acquireRelease("https://github.com/magnitudedev/magnitude/releases/download", version, join(root, "auth")).pipe(
+          Effect.flip,
+          Effect.provide(AcquisitionLayer.pipe(Layer.provide(Layer.succeed(FetchHttpClient.Fetch, authFetch)))),
+        ),
+      )
+      expect(authAttempts).toBe(1)
+      expect(authError.category).toBe("proxy-auth")
+      expect(authError.message).toContain("HTTP 407")
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
 })

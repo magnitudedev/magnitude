@@ -48,6 +48,10 @@ pub(crate) trait GraphDraft: Sized {
     fn port<D: Clone>(&mut self, element: Element, extents: &[D]) -> Result<NativePort, GraphError>
     where
         Dim: From<D>;
+    /// Declare a graph-local workspace tensor writable via [`Self::store_slice`].
+    fn local<D: Clone>(&mut self, element: Element, extents: &[D]) -> Result<NativePort, GraphError>
+    where
+        Dim: From<D>;
     /// Declare an external weight value port (tagged for assessment's decode
     /// demand census). Default delegates to [`Self::port`].
     fn weight_port<D: Clone>(&mut self, element: Element, extents: &[D]) -> Result<NativePort, GraphError>
@@ -119,6 +123,15 @@ pub(crate) trait GraphDraft: Sized {
     /// Write the node result `result` into the tensor each run binds to the
     /// external port `port`, which describes exactly that result.
     fn store(&mut self, result: &WorkflowTensor, port: &NativePort) -> Result<(), GraphError>;
+    /// Write the node result `result` directly into a leading-axis slice of
+    /// `port` (external or graph-local workspace port) starting at
+    /// `leading_offset` rows, zero-copy.
+    fn store_slice(
+        &mut self,
+        result: &WorkflowTensor,
+        port: &NativePort,
+        leading_offset: u64,
+    ) -> Result<(), GraphError>;
     /// The ports of an operand carry between two graphs
     /// (`seismic::OperandCarry`): a formed operand of `rows` rows of
     /// `width` values, rounded to `activation`, which each run binds.
@@ -202,6 +215,12 @@ impl GraphDraft for NativeGraph {
     {
         self.port(element, &fixed_extents(extents)).map_err(invalid)
     }
+    fn local<D: Clone>(&mut self, element: Element, extents: &[D]) -> Result<NativePort, GraphError>
+    where
+        Dim: From<D>,
+    {
+        self.local(element, &fixed_extents(extents)).map_err(invalid)
+    }
     fn local_for<'a, E: EntryContract + 'a>(
         &mut self,
         entry: Self::Binding<'a, E>,
@@ -256,6 +275,14 @@ impl GraphDraft for NativeGraph {
     }
     fn store(&mut self, result: &WorkflowTensor, port: &NativePort) -> Result<(), GraphError> {
         self.store(result, port).map_err(invalid)
+    }
+    fn store_slice(
+        &mut self,
+        result: &WorkflowTensor,
+        port: &NativePort,
+        leading_offset: u64,
+    ) -> Result<(), GraphError> {
+        self.store_slice(result, port, leading_offset).map_err(invalid)
     }
     fn operand_carry(&mut self, rows: u64, width: &Dim, activation: Element) -> Result<OperandCarry, GraphError> {
         self.operand_carry(rows, width.fixed(), activation).map_err(invalid)
@@ -314,6 +341,12 @@ impl GraphDraft for NativeGraphMetadata {
     {
         Ok(self.port(element, extents)?)
     }
+    fn local<D: Clone>(&mut self, element: Element, extents: &[D]) -> Result<NativePort, GraphError>
+    where
+        Dim: From<D>,
+    {
+        Ok(self.local(element, extents)?)
+    }
     fn local_for<'a, E: EntryContract + 'a>(
         &mut self,
         entry: Self::Binding<'a, E>,
@@ -368,6 +401,14 @@ impl GraphDraft for NativeGraphMetadata {
     }
     fn store(&mut self, result: &WorkflowTensor, port: &NativePort) -> Result<(), GraphError> {
         Ok(self.store(result, port)?)
+    }
+    fn store_slice(
+        &mut self,
+        result: &WorkflowTensor,
+        port: &NativePort,
+        leading_offset: u64,
+    ) -> Result<(), GraphError> {
+        Ok(self.store_slice(result, port, leading_offset)?)
     }
     fn operand_carry(&mut self, rows: u64, width: &Dim, activation: Element) -> Result<OperandCarry, GraphError> {
         Ok(self.operand_carry(Dim::from(rows), width.clone(), activation)?)

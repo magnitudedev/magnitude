@@ -14,14 +14,47 @@ export const ReadFilePayload = Schema.Struct({
   cwd: Schema.String,
   path: Schema.String,
   format: Schema.optionalWith(ReadFileFormat, { default: () => "text" }),
-  offset: Schema.optionalWith(Schema.Number, { default: () => 0 })
+  offset: Schema.optionalWith(Schema.Number, { default: () => 0 }),
+  limit: Schema.optionalWith(Schema.Number, { as: "Option", exact: true })
 })
 export type ReadFilePayload = Schema.Schema.Type<typeof ReadFilePayload>
 
+export const ListDirectoryPayload = Schema.Struct({
+  cwd: Schema.String,
+  path: Schema.String,
+})
+export type ListDirectoryPayload = Schema.Schema.Type<typeof ListDirectoryPayload>
+
+export const FolderEntry = Schema.Struct({
+  name: Schema.NonEmptyString,
+  kind: Schema.Literal("file", "directory"),
+  hidden: Schema.Boolean,
+})
+export type FolderEntry = Schema.Schema.Type<typeof FolderEntry>
+
+/** One folder's entries, folders first and then by name; `path` is the folder's absolute path. */
+export const FolderListing = Schema.Struct({
+  path: Schema.String,
+  entries: Schema.Array(FolderEntry),
+})
+export type FolderListing = Schema.Schema.Type<typeof FolderListing>
+
+/** A whole text file to save, with the SHA-256 (hex) of the UTF-8 text it was edited from. */
+export const WriteFilePayload = Schema.Struct({
+  cwd: Schema.String,
+  path: Schema.String,
+  content: Schema.String,
+  baseSha256: Schema.String,
+})
+export type WriteFilePayload = Schema.Schema.Type<typeof WriteFilePayload>
+
+/** A read from `offset`: at most `limit` bytes, ended at a line for text; `next` is where the rest starts when it was cut. */
 export const ReadFileResult = Schema.Struct({
   path: Schema.String,
   content: Schema.String,
-  format: ReadFileFormat
+  format: ReadFileFormat,
+  size: Schema.Number,
+  next: Schema.optionalWith(Schema.Number, { as: "Option", exact: true })
 })
 export type ReadFileResult = Schema.Schema.Type<typeof ReadFileResult>
 

@@ -613,15 +613,19 @@ impl ExpertSource {
     /// [`ReadAlignment::AllowAlignedLead`] and `read` is a single-part tensor at
     /// `within == 0`. Returns `(range, lead)` where `lead` is the total byte
     /// offset from the record's base address where the requested payload begins.
-    fn build_range(&self, read: &Read, alignment: ReadAlignment) -> (Range, usize) {
-        let into: Arc<dyn seismic_io::Destination> = read.into.hold(read.record).0;
+    fn build_range(&self, read: &Read, alignment: ReadAlignment) -> Result<(Range, usize), String> {
+        let into: Arc<dyn seismic_io::Destination> = read
+            .into
+            .try_hold(read.record)
+            .ok_or_else(|| "expert source: staging record adoption pending".to_owned())?
+            .0;
         if alignment == ReadAlignment::AllowAlignedLead && read.single_part && read.within == 0 {
             if let Some(aligned) = self.files[read.file].aligned_into(read.offset, read.bytes, into.clone(), 0) {
                 let lead = aligned.range.at + aligned.lead;
-                return (aligned.range, lead);
+                return Ok((aligned.range, lead));
             }
         }
-        (Range { offset: read.offset, length: read.bytes, into, at: read.within as usize }, 0)
+        Ok((Range { offset: read.offset, length: read.bytes, into, at: read.within as usize }, 0))
     }
 
     /// Request `reads` of the read engine for `want` (coalesced per file):
@@ -634,7 +638,11 @@ impl ExpertSource {
         for (at, read) in reads.into_iter().enumerate() {
             let (ranges, served) = &mut by_file[read.file];
             served.push((at, read.file, read.offset, read.bytes));
-            let into: Arc<dyn seismic_io::Destination> = read.into.hold(read.record).0;
+            let into: Arc<dyn seismic_io::Destination> = read
+                .into
+                .try_hold(read.record)
+                .ok_or_else(|| "expert source: staging record adoption pending".to_owned())?
+                .0;
             ranges.push(Range { offset: read.offset, length: read.bytes, into, at: read.within as usize });
         }
         let mut requests = Vec::new();
@@ -680,7 +688,7 @@ impl ExpertSource {
         let mut tensor_leads = vec![0usize; tensor_count];
         let mut tensor_bytes = vec![0usize; tensor_count];
         for (at, read) in reads.into_iter().enumerate() {
-            let (range, lead) = self.build_range(&read, alignment);
+            let (range, lead) = self.build_range(&read, alignment)?;
             if read.within == 0 {
                 tensor_leads[read.tensor] = lead;
             }
@@ -1291,6 +1299,61 @@ mod tests {
             let got = unsafe { held.as_slice_at(0, payload as u64) };
             assert_eq!(got, &file_bytes[off as usize..off as usize + payload], "tensor {t} payload mismatch at offset 0");
         }
+        drop(ticket);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// Submitting a read into a pooled record carrying an unsettled `AdoptFence`
+    /// inside a `NoBlockingAllocationGuard` scope (such as `Requests::look` or
+    /// `Residency::pass`) returns `Err` instead of panicking on `AdoptFence::wait`.
+    #[test]
+    fn request_with_unsettled_adopt_fence_under_no_blocking_allocation_returns_err() {
+        struct SingleSlabStore(Arc<seismic::SlabTensor>);
+
+        impl RecordStore for SingleSlabStore {
+            fn view(&self, record: u64) -> Option<Tensor> {
+                self.0.slab_region(record as usize, 0).unwrap()
+            }
+
+            fn count(&self) -> u64 {
+                self.0.capacity() as u64
+            }
+        }
+
+        let device = crate::test_support::open_backend(&seismic::Devices::discover(&[]).unwrap(), BackendName::Cpu)
+            .unwrap();
+        let path = std::env::temp_dir().join(format!("expert-source-unsettled-adopt-{}", std::process::id()));
+        std::fs::write(&path, vec![0x5Au8; 4096]).unwrap();
+        let source = ExpertSource::open(std::slice::from_ref(&path), &seismic_io::Urgent { parts: vec![64], records: 1 }).unwrap();
+
+        let charges = seismic::Charges::tally(&device);
+        let regions = [seismic::SlabRegion { element: Element::i32(), row_shape: vec![16] }];
+        let layout = seismic::SlabLayout::for_regions(1, 2, &regions).unwrap();
+        let granule = layout.slab_bytes.next_multiple_of(layout.slab_alignment);
+        let pool = seismic::Pool::open(&seismic::PoolCharges::one(&charges), seismic::Contract::Shared, granule, 2 * granule).unwrap();
+        let store = Arc::new(seismic::SlabTensor::in_pool(&charges, &pool, 1, 2, &regions).unwrap());
+        assert_eq!(store.add_slab(seismic::SlabFill::Zeroed).unwrap(), 0);
+        let records = Records::pooled(Arc::new(SingleSlabStore(store.clone())), 64);
+        let gate = store.attach_pending_adopt_for_test(0);
+
+        {
+            let _no_alloc = seismic::memory::enter_no_blocking_allocation();
+            assert!(source.request(vec![Read::new(0, 0, 64, &records, 0, 0)], Want::now()).is_err());
+            assert!(
+                source
+                    .request_per_tensor(
+                        vec![Read::new(0, 0, 64, &records, 0, 0).for_tensor(0, true)],
+                        1,
+                        Want::now(),
+                        ReadAlignment::ExactZeroLead,
+                    )
+                    .is_err()
+            );
+        }
+
+        gate.settle();
+        let ticket = source.request(vec![Read::new(0, 0, 64, &records, 0, 0)], Want::now()).unwrap();
+        assert!(matches!(ticket.wait(), Outcome::Read));
         drop(ticket);
         std::fs::remove_file(path).unwrap();
     }

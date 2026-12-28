@@ -130,7 +130,7 @@ not overwritten until its previous use completes. Readout and sampling retain
 request-local final rows, masks, seeds, and output positions.
 
 The executor reports reclaimable resources for sets of sequences. It does not choose
-victims. Prepared native execution belongs to [Seismic runtime](../seismic/runtime.md);
+victims. Prepared native execution belongs to [Seismic runtime](../seismic/execution/overview.md);
 input continuation belongs to [inputs](inputs.md), and history ownership to [state](state.md).
 
 ## Single-session Qwen baseline

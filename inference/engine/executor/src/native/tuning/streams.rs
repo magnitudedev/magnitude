@@ -3,6 +3,7 @@
 //! inject values) or the exit site (without), and `stream_mix_up` at every
 //! site. The widening (`repeat_rows`) has no tuning parameters.
 
+use super::cases::scale_statics;
 use super::{
     EntryTuning, ModelInputs, PointShape, TuningInputs, TuningLimits, UnitWork, row_points,
 };
@@ -53,6 +54,9 @@ pub(crate) struct StreamMixDownCase {
     norm: Tensor,
     down: Tensor,
     inject: Tensor,
+    down_scale: Tensor,
+    inject_scale: Tensor,
+    rht: Tensor,
     epsilon: f32,
 }
 
@@ -78,23 +82,34 @@ impl EntryTuning for StreamMixDownTuning {
     fn bindings(&self) -> String {
         let elements = self.elements();
         format!(
-            "NW={},DW={},IW={},A={},C={}",
+            "NW={},DW={},IW={},A={},C={},RHT={}",
             elements.NW.name(),
             elements.DW.name(),
             elements.IW.name(),
             elements.A.name(),
-            u64::from(self.binding.injected())
+            u64::from(self.binding.injected()),
+            self.binding.fused_rht.unwrap_or(0)
         )
     }
 
     fn statics(&self, inputs: &ModelInputs<'_>) -> Result<Vec<(&'static str, u64)>, String> {
         let geometry = geometry(inputs)?;
-        Ok(vec![
+        let mut statics = vec![
             ("H", geometry.hidden),
             ("S", geometry.streams),
             ("LR", geometry.rank),
             ("C", u64::from(self.binding.injected())),
-        ])
+            ("RHT", self.binding.fused_rht.unwrap_or(0)),
+        ];
+        statics.extend(scale_statics(
+            inputs,
+            &self.scopes,
+            &[
+                ("DS", Some(WeightKind::HyperConnectionDown)),
+                ("IS", self.binding.injected().then_some(WeightKind::HyperConnectionInject)),
+            ],
+        )?);
+        Ok(statics)
     }
 
     fn unit_work(&self, statics: &BTreeMap<String, u64>) -> UnitWork {
@@ -135,11 +150,30 @@ impl EntryTuning for StreamMixDownTuning {
                     down.slice_leading(0, 0)
                         .map_err(|error| error.to_string())?
                 };
+                let down_scale =
+                    inputs.unit_scale(inputs.scale_extent(scope, WeightKind::HyperConnectionDown)?)?;
+                let inject_scale = if self.binding.injected() {
+                    inputs.unit_scale(
+                        inputs.scale_extent(scope, WeightKind::HyperConnectionInject)?,
+                    )?
+                } else {
+                    inputs.unit_scale(0)?
+                };
+                let rht = Tensor::from_host(
+                    inputs.charges,
+                    Element::i32(),
+                    &[0, self.binding.fused_rht.unwrap_or(0)],
+                    &[],
+                )
+                .map_err(|error| error.to_string())?;
                 Ok(StreamMixDownCase {
                     hidden,
                     norm,
                     down,
                     inject,
+                    down_scale,
+                    inject_scale,
+                    rht,
                     epsilon: self.epsilon,
                 })
             })
@@ -152,6 +186,9 @@ impl EntryTuning for StreamMixDownTuning {
             norm: &case.norm,
             down_weight: &case.down,
             inject_weight: &case.inject,
+            down_scale: &case.down_scale,
+            inject_scale: &case.inject_scale,
+            rht: &case.rht,
             epsilon: case.epsilon,
         }
     }
@@ -172,6 +209,8 @@ pub(crate) struct StreamMixUpCase {
     hidden: Tensor,
     inverse: Tensor,
     norm: Tensor,
+    up_scale: Tensor,
+    rht: Tensor,
 }
 
 impl StreamMixUpTuning {
@@ -194,20 +233,28 @@ impl EntryTuning for StreamMixUpTuning {
 
     fn bindings(&self) -> String {
         format!(
-            "UW={},NW={},A={}",
+            "UW={},NW={},A={},RHT={}",
             self.binding.up.name(),
             self.binding.norm.name(),
-            self.binding.activation.name()
+            self.binding.activation.name(),
+            self.binding.fused_rht.unwrap_or(0)
         )
     }
 
     fn statics(&self, inputs: &ModelInputs<'_>) -> Result<Vec<(&'static str, u64)>, String> {
         let geometry = geometry(inputs)?;
-        Ok(vec![
+        let mut statics = vec![
             ("H", geometry.hidden),
             ("S", geometry.streams),
             ("LR", geometry.rank),
-        ])
+            ("RHT", self.binding.fused_rht.unwrap_or(0)),
+        ];
+        statics.extend(scale_statics(
+            inputs,
+            &self.scopes,
+            &[("US", Some(WeightKind::HyperConnectionUp))],
+        )?);
+        Ok(statics)
     }
 
     fn unit_work(&self, statics: &BTreeMap<String, u64>) -> UnitWork {
@@ -239,6 +286,15 @@ impl EntryTuning for StreamMixUpTuning {
                 let seed = 3 * index as u64;
                 let (hidden, norm) =
                     streams_and_norm(inputs, scope, geometry, point.rows, seed + 1)?;
+                let up_scale =
+                    inputs.unit_scale(inputs.scale_extent(scope, WeightKind::HyperConnectionUp)?)?;
+                let rht = Tensor::from_host(
+                    inputs.charges,
+                    Element::i32(),
+                    &[0, self.binding.fused_rht.unwrap_or(0)],
+                    &[],
+                )
+                .map_err(|error| error.to_string())?;
                 Ok(StreamMixUpCase {
                     low: inputs.activation(
                         self.binding.activation,
@@ -253,6 +309,8 @@ impl EntryTuning for StreamMixUpTuning {
                         seed + 3,
                     )?,
                     norm,
+                    up_scale,
+                    rht,
                 })
             })
             .collect()
@@ -265,6 +323,8 @@ impl EntryTuning for StreamMixUpTuning {
             hidden: &case.hidden,
             inverse: &case.inverse,
             norm: &case.norm,
+            up_scale: &case.up_scale,
+            rht: &case.rht,
         }
     }
 

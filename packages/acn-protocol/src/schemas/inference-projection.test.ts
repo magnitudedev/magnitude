@@ -173,6 +173,36 @@ it("explains an unused GPU from its own reason, then the backend diagnostic, and
   expect(reason([gpu.executors[0]], { backend_diagnostics: [diagnostic] })).toEqual(Option.some("cuda: no driver"))
   expect(reason([gpu.executors[0]])).toEqual(Option.some("cuda: not selected"))
 })
+it("surfaces rejected higher-priority backend reason when Vulkan falls back on the same GPU (#549)", () => {
+  const cudaRejected = "NVIDIA GB10: NVRTC is unavailable: missing libnvrtc.so.12"
+  const fallbackSnapshot = snapshot({
+    physical_devices: [
+      cpu,
+      {
+        ...gpu,
+        executors: [
+          executor("cuda:0", "cuda", [], cudaRejected),
+          executor("vulkan:0", "vulkan", [1]),
+        ],
+      },
+    ],
+    selected_executor: "vulkan:0",
+    access_paths: [paths[1]],
+  })
+  expect(Effect.runSync(projectInferenceHardware(fallbackSnapshot, none)).gpuUnusedReason)
+    .toBe(`cuda: ${cudaRejected}`)
+  expect(Effect.runSync(summarizeInferenceHardware(fallbackSnapshot, none)).gpuUnusedReason)
+    .toEqual(Option.some(`cuda: ${cudaRejected}`))
+
+  // Healthy CUDA selection produces no unused reason.
+  const healthySnapshot = snapshot({
+    physical_devices: [cpu, gpu],
+    selected_executor: "cuda:0",
+    access_paths: paths,
+  })
+  expect(Effect.runSync(projectInferenceHardware(healthySnapshot, none)).gpuUnusedReason)
+    .toBeUndefined()
+})
 it("falls back to non-CPU backend diagnostics when no physical GPU executor is present", () => {
   const withDiagnostics = snapshot({
     backend_diagnostics: [
@@ -198,4 +228,132 @@ it("reports no GPU fields on a CPU-only machine", () => {
   const summary = Effect.runSync(summarizeInferenceHardware(snapshot({ cpu_model: null }), none))
   expect(summary).toEqual({ backend: "cpu", gpuName: Option.none(), gpuKind: Option.none(), gpuMemoryBytes: Option.none(),
     gpuCount: 0, gpuUnusedReason: Option.none(), cpuModel: Option.none(), cpuPoolCores: 2, logicalCpus: 4, memoryBytes: 64 })
+})
+it("folds APU BIOS carve-out into one UnifiedMemory domain and projects unifiedGpuCapacityBytes (#492)", () => {
+  // Windows Strix Halo: 32 GB WindowsTotalPhys + 96 GB BIOS carve-out, 110 GB stable Vulkan aperture.
+  const apuExec = {
+    ...executor("vulkan:0", "vulkan", [0, 1]),
+    name: "AMD Radeon(TM) 8060S Graphics",
+    availability: { type: "available", stable_capacity_bytes: 110 },
+  }
+  const apuDevice = { id: "uuid:strix", kind: "integrated_gpu", executors: [apuExec] }
+  const projected = Effect.runSync(projectInferenceHardware(snapshot({
+    platform: "windows",
+    host_ram: { store: { ...store("system"), total_capacity_bytes: 32, allocation_capacity_bytes: 32 }, current_free_bytes: 20 },
+    device_memory: [{
+      physical_device_id: "uuid:strix",
+      store: { ...store("uuid:strix"), total_capacity_bytes: 96, allocation_capacity_bytes: 96, capacity_basis: "dxgi_dedicated_memory" },
+      current_free_bytes: null,
+    }],
+    physical_devices: [cpu, apuDevice],
+    selected_executor: "vulkan:0",
+    access_paths: [
+      { id: 0, executor: "vulkan:0", store: "uuid:strix", grant: { bytes: 96, basis: "dxgi_dedicated_memory", remaining_bytes: null } },
+      { id: 1, executor: "vulkan:0", store: "system", grant: { bytes: 14, basis: "vulkan_heaps_beyond_dedicated", remaining_bytes: null } },
+    ],
+  }), none))
+  expect(projected.totalSystemMemoryBytes).toBe(128)
+  expect(projected.unifiedGpuCapacityBytes).toBe(110)
+  // Must NOT double-list UnifiedMemory + PhysicalDevice for the same APU!
+  expect(projected.memoryDomains).toEqual([
+    { memoryDomainId: "system", kind: "UnifiedMemory", totalBytes: 128, availableBytes: Option.some(116) },
+  ])
+  expect(projected.accelerators[0]?.executors[0]?.memoryDomainIds).toEqual(["system"])
+})
+it("excludes integrated GPU BIOS carve-out from PhysicalDevice domains on hybrid iGPU + dGPU laptops", () => {
+  const igpu = { id: "uuid:igpu", kind: "integrated_gpu", executors: [executor("vulkan:0", "vulkan", [0, 1])] }
+  const dgpu = { id: "uuid:dgpu", kind: "gpu", executors: [{ ...executor("cuda:0", "cuda", [2]), name: "RTX 4060" }] }
+  const projected = Effect.runSync(projectInferenceHardware(snapshot({
+    platform: "linux",
+    host_ram: { store: { ...store("system"), total_capacity_bytes: 31, allocation_capacity_bytes: 31 }, current_free_bytes: 20 },
+    device_memory: [
+      { physical_device_id: "uuid:igpu", store: { ...store("uuid:igpu"), total_capacity_bytes: 1, allocation_capacity_bytes: 1 }, current_free_bytes: null },
+      { physical_device_id: "uuid:dgpu", store: { ...store("uuid:dgpu"), total_capacity_bytes: 8, allocation_capacity_bytes: 8 }, current_free_bytes: 7 },
+    ],
+    physical_devices: [cpu, igpu, dgpu],
+    selected_executor: "cuda:0",
+    access_paths: [
+      { id: 0, executor: "vulkan:0", store: "uuid:igpu", grant: null },
+      { id: 1, executor: "vulkan:0", store: "system", grant: null },
+      { id: 2, executor: "cuda:0", store: "uuid:dgpu", grant: null },
+    ],
+  }), none))
+  expect(projected.totalSystemMemoryBytes).toBe(32)
+  expect(projected.unifiedGpuCapacityBytes).toBeUndefined()
+  expect(projected.memoryDomains.map(d => [d.memoryDomainId, d.kind, d.totalBytes])).toEqual([
+    ["system", "System", 32],
+    ["uuid:dgpu", "PhysicalDevice", 8],
+  ])
+})
+it("clamps UnifiedMemory allocationCapacityBytes by configured host maxBytes on split-carveout Windows systems (#630)", () => {
+  // Windows 11 ARM64 RTX Spark N1X: 30.5 GiB Windows host RAM + 96 GiB DXGI GPU carve-out = 126.5 GiB physical.
+  const GiB = 1024 ** 3
+  const osRam = Math.round(30.5 * GiB)
+  const dedicated = 96 * GiB
+  const totalUnified = osRam + dedicated
+  const n1xExec = {
+    ...executor("cuda:0", "cuda", [0, 1]),
+    name: "NVIDIA RTX Spark N1X",
+    availability: { type: "available", stable_capacity_bytes: 24 * GiB },
+  }
+  const n1xDevice = { id: "uuid:n1x", kind: "integrated_gpu", executors: [n1xExec] }
+  const makeSnapshot = (hostAllocCap: number, configuredLimit: { maxBytes?: number; reserveBytes?: number }) =>
+    snapshot({
+      platform: "windows",
+      architecture: "aarch64",
+      host_ram: {
+        store: {
+          ...store("system"),
+          total_capacity_bytes: osRam,
+          allocation_capacity_bytes: hostAllocCap,
+          capacity_basis: "windows_total_phys",
+          configured_limit: {
+            ...(configuredLimit.maxBytes !== undefined ? { maxBytes: configuredLimit.maxBytes } : {}),
+            ...(configuredLimit.reserveBytes !== undefined ? { reserveBytes: configuredLimit.reserveBytes } : {}),
+          },
+        },
+        current_free_bytes: 20 * GiB,
+      },
+      device_memory: [{
+        physical_device_id: "uuid:n1x",
+        store: {
+          ...store("uuid:n1x"),
+          total_capacity_bytes: dedicated,
+          allocation_capacity_bytes: configuredLimit.maxBytes ? Math.min(dedicated, configuredLimit.maxBytes) : dedicated,
+          capacity_basis: "dxgi_dedicated_memory",
+        },
+        current_free_bytes: null,
+      }],
+      physical_devices: [cpu, n1xDevice],
+      selected_executor: "cuda:0",
+      access_paths: [
+        { id: 0, executor: "cuda:0", store: "uuid:n1x", grant: { bytes: dedicated, basis: "dxgi_dedicated_memory", remaining_bytes: null } },
+        { id: 1, executor: "cuda:0", store: "system", grant: { bytes: 15 * GiB, basis: "cuda_total_beyond_dedicated", remaining_bytes: null } },
+      ],
+    })
+
+  // --ram-max 24GiB MUST produce allocationCapacityBytes = 24 GiB (NOT 24 + 96 = 120 GiB!).
+  const cap24 = Effect.runSync(projectInferenceHardware(makeSnapshot(24 * GiB, { maxBytes: 24 * GiB }), none))
+  expect(cap24.totalSystemMemoryBytes).toBe(totalUnified)
+  expect(cap24.memoryDomains[0]).toMatchObject({
+    kind: "UnifiedMemory",
+    totalBytes: totalUnified,
+    allocationCapacityBytes: 24 * GiB,
+    configuredLimit: { maxBytes: 24 * GiB },
+  })
+
+  // --ram-max 64GiB (above osRam, below totalUnified) MUST clamp to 64 GiB (NOT 126.5 GiB).
+  const cap64 = Effect.runSync(projectInferenceHardware(makeSnapshot(osRam, { maxBytes: 64 * GiB }), none))
+  expect(cap64.memoryDomains[0]?.allocationCapacityBytes).toBe(64 * GiB)
+
+  // --ram-reserve 4GiB (no maxBytes) subtracts reserve from osRam while preserving dedicated carve-out.
+  const reserve4 = Effect.runSync(projectInferenceHardware(makeSnapshot(osRam - 4 * GiB, { reserveBytes: 4 * GiB }), none))
+  expect(reserve4.memoryDomains[0]?.allocationCapacityBytes).toBe(totalUnified - 4 * GiB)
+
+  // Combined --ram-reserve 4GiB + --ram-max 24GiB clamps to 24 GiB.
+  const combined = Effect.runSync(projectInferenceHardware(
+    makeSnapshot(24 * GiB, { maxBytes: 24 * GiB, reserveBytes: 4 * GiB }),
+    none,
+  ))
+  expect(combined.memoryDomains[0]?.allocationCapacityBytes).toBe(24 * GiB)
 })

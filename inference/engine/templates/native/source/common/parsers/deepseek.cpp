@@ -1,5 +1,7 @@
 #include "parsers.h"
 
+static const std::string DEEPSEEK_UNTHOUGHT_TEXT = "unthought-content";
+
 // The DeepSeek V4 reference implementation renders consecutive tool results into a single
 // user block, ordered by the tool call order of the preceding assistant message (matched
 // by tool call id) rather than by the order they appear in the conversation.
@@ -84,12 +86,14 @@ common_chat_params common_chat_params_init_deepseek_v3_2(const common_chat_templ
     }
 
     auto has_tools           = inputs.tools.is_array() && !inputs.tools.empty();
-    auto has_response_format = !inputs.json_schema.is_null() && inputs.json_schema.is_object();
+    auto has_response_format = has_json_schema(inputs);
     auto extract_reasoning   = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
-    auto include_grammar     = has_response_format || (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE);
+    bool has_tool_calls      = has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
+    bool require_tools       = has_tool_calls && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED;
+    auto include_grammar     = has_response_format || has_tool_calls;
 
     std::optional<json> additional_context;
-    if (is_v4 && has_response_format) {
+    if (is_v4 && has_response_format && !require_tools) {
         additional_context = json{ { "response_format", inputs.json_schema } };
     }
 
@@ -106,8 +110,17 @@ common_chat_params common_chat_params_init_deepseek_v3_2(const common_chat_templ
     const std::string PARAM_END    = "</" + DSML + TAG_SP + "parameter>";
     const std::string TC_SEPARATOR = "\n\n";
 
-    auto rendered = common_chat_template_render_prompt(
-        tmpl, inputs, adjusted_messages, std::nullopt, additional_context);
+    const std::string IMG_PLACEHOLDER = "<｜deepseek_image｜>";
+    const bool has_deepseek_image = tmpl.source().find(IMG_PLACEHOLDER) != std::string::npos;
+    auto rendered = has_deepseek_image
+        ? common_chat_render_with_image_markers(
+              tmpl,
+              inputs,
+              adjusted_messages.has_value() ? std::move(*adjusted_messages) : inputs.messages,
+              IMG_PLACEHOLDER,
+              additional_context)
+        : common_chat_template_render_prompt(
+              tmpl, inputs, adjusted_messages, std::nullopt, additional_context);
     data.prompt = std::move(rendered.prompt);
     data.generation_prompt = std::move(rendered.generation_prompt);
     // The reply opens as the template renders it, before any reasoning tag:
@@ -142,8 +155,6 @@ common_chat_params common_chat_params_init_deepseek_v3_2(const common_chat_templ
         data.prompt += data.generation_prompt;
     }
 
-    bool require_tools   = inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED;
-    bool has_tool_calls = has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
     const bool thinking = extract_reasoning && inputs.enable_thinking.value_or(true);
     const bool opened   = thinking &&
         data.generation_prompt.compare(opener.size(), THINK_START.size(), THINK_START) == 0;
@@ -160,13 +171,13 @@ common_chat_params common_chat_params_init_deepseek_v3_2(const common_chat_templ
         // build tool call section first since we might need it in reasoning
         auto tool_choice = p.choice();
         if (has_tool_calls) {
-            foreach_function(inputs.tools, [&](const json & tool) {
+            foreach_function(inputs.tools, [&](size_t tool_index, const json & tool) {
                 const auto & function = tool.at("function");
                 std::string  name     = function.at("name");
 
                 std::vector<common_peg_parser> required_parsers;
                 std::vector<common_peg_parser> optional_parsers;
-                foreach_parameter(function, [&](const common_chat_schema_property & param, const common_chat_schema_document_ptr & doc) {
+                foreach_parameter(function, [&](size_t param_index, const common_chat_schema_property & param, const common_chat_schema_document_ptr & doc) {
                     bool is_string = param.schema->may_be_string();
                     if (is_string) {
                         templates_raw_string_argument(name, *param.schema);
@@ -177,11 +188,11 @@ common_chat_params common_chat_params_init_deepseek_v3_2(const common_chat_templ
                                         p.literal("\" string=\"" + std::string(is_string ? "true" : "false") + "\">")) +
                         (is_string ?
                              p.tool_arg_string_value(p.until(PARAM_END)) :
-                             p.tool_arg_json_value(p.schema(p.json(), "tool-" + name + "-arg-" + param.name + "-schema",
+                             p.tool_arg_json_value(p.schema(p.json(), "tool-" + std::to_string(tool_index) + "-arg-" + std::to_string(param_index) + "-schema",
                                                             doc, *param.schema))) +
                         p.tool_arg_close(p.literal(PARAM_END)));
 
-                    auto named_arg = p.rule("tool-" + name + "-arg-" + param.name, arg);
+                    auto named_arg = p.rule("tool-" + std::to_string(tool_index) + "-arg-" + std::to_string(param_index), arg);
                     if (param.required) {
                         required_parsers.push_back(named_arg);
                     } else {
@@ -210,7 +221,7 @@ common_chat_params common_chat_params_init_deepseek_v3_2(const common_chat_templ
                                                                    p.tool_name(p.literal(name)) + p.literal("\">\n")) +
                                                        invoke_body + p.space() + p.tool_close(p.literal(INVOKE_END)));
 
-                tool_choice |= p.rule("tool-" + name, func_parser);
+                tool_choice |= p.rule("tool-" + std::to_string(tool_index), func_parser);
             });
         }
 
@@ -236,22 +247,37 @@ common_chat_params common_chat_params_init_deepseek_v3_2(const common_chat_templ
         auto thought_text = p.eps();
         if (thinking) {
             thought_text = p.reasoning(p.until(THINK_END));
-            reasoning = p.optional(THINK_START + thought_text + THINK_END);
+            reasoning    = p.optional(p.rule("reasoning-block", THINK_START + thought_text + THINK_END));
         } else if (extract_reasoning) {
             // Thinking disabled but reasoning extraction requested: the generation prompt
             // contains an empty <think></think> pair (V3.2) or a bare </think> (V4) that
-            // must still be consumed.
+            // must still be consumed, followed by an optional stray </think> from the model.
             reasoning = is_v4
                 ? p.optional(p.literal(THINK_END))
-                : p.optional(p.literal(THINK_START) + p.until(THINK_END) + p.literal(THINK_END));
+                : p.optional(p.rule("reasoning-block", p.literal(THINK_START) + p.until(THINK_END) + p.literal(THINK_END)));
+            if (!inputs.has_continuation()) {
+                reasoning = reasoning + p.stray_reasoning_close(THINK_END);
+            }
         }
 
-        if (has_response_format) {
+        if (has_response_format && !require_tools) {
             auto response_format = p.rule("response-format",
                 p.literal("```json") + p.space() +
                 p.content(p.schema(p.json(), "response-format-schema", inputs.json_schema)) +
                 p.space() + p.literal("```"));
-            return generation_prompt + reasoning + response_format + end;
+            if (!has_tool_calls) {
+                auto rf_reasoning = opened
+                    ? p.rule("reasoning-block", THINK_START + thought_text + THINK_END)
+                    : reasoning;
+                return generation_prompt + rf_reasoning + p.space() + response_format + end;
+            }
+            if (opened) {
+                auto reasoning_text  = p.reasoning(p.until_one_of({ TC_SEPARATOR + FC_START, FC_START, THINK_END }));
+                auto after_reasoning = (THINK_END + p.space() + (obligatory_tool_calls | response_format))
+                                     | (p.optional(p.literal(TC_SEPARATOR)) + obligatory_tool_calls);
+                return generation_prompt + THINK_START + reasoning_text + after_reasoning + end;
+            }
+            return generation_prompt + reasoning + p.space() + (obligatory_tool_calls | response_format) + end;
         }
 
         if (!has_tool_calls) {
@@ -259,25 +285,37 @@ common_chat_params common_chat_params_init_deepseek_v3_2(const common_chat_templ
         }
 
         // Content may begin with anything, `<think>` included: the reasoning
-        // before it, if any, has closed.
+        // before it, if any, has closed. In PEG, `p.space()` consumes the `\n\n`
+        // separator before `FC_START` so it is excluded from `content`; in GBNF,
+        // `until` already matches all whitespace before `FC_START`, so emitting a
+        // trailing `space` would only create an ambiguous whitespace DFA state.
         auto content_before_tools = p.text_before_calls(
-            p.content(p.until_one_of({ TC_SEPARATOR + FC_START, FC_START })) + p.space(), inputs.tool_choice);
+            p.rule("content-text", p.content(p.until_one_of({ TC_SEPARATOR + FC_START, FC_START })) + p.gbnf(p.space(), "")),
+            inputs.tool_choice);
         if (opened) {
             // The end of output also ends the reasoning when no call is
             // required; as the last alternative, nothing follows it in the
             // grammar.
             auto reasoning_text = p.reasoning(p.until_one_of({ TC_SEPARATOR + FC_START, FC_START, THINK_END }));
-            auto after_reasoning = (THINK_END + content_before_tools + tool_calls) | (p.space() + obligatory_tool_calls);
+            auto after_reasoning = (THINK_END + content_before_tools + tool_calls) | (p.gbnf(p.space(), "") + obligatory_tool_calls);
             if (!require_tools) {
                 after_reasoning |= end;
             }
             return generation_prompt + THINK_START + reasoning_text + after_reasoning + end;
         }
-        if (thinking && !require_tools) {
-            // Reasoning the model opens and never closes ends with the output.
-            // It is read first: content beginning with `<think>` would take it.
-            auto unclosed = THINK_START + thought_text + end;
-            return generation_prompt + (unclosed | (reasoning + content_before_tools + tool_calls)) + end;
+        if ((thinking || (extract_reasoning && !is_v4)) && !require_tools) {
+            // Text beginning with `<think>` reads as reasoning whenever it can, so
+            // content that no reasoning precedes never begins with it.
+            auto preamble = p.gbnf(
+                reasoning + content_before_tools,
+                "(reasoning-block content-text | " + DEEPSEEK_UNTHOUGHT_TEXT + ")");
+            if (thinking) {
+                // Reasoning the model opens and never closes ends with the output.
+                // It is read first: content beginning with `<think>` would take it.
+                auto unclosed = THINK_START + thought_text + end;
+                return generation_prompt + (unclosed | (preamble + tool_calls)) + end;
+            }
+            return generation_prompt + preamble + tool_calls + end;
         }
         return generation_prompt + reasoning + content_before_tools + tool_calls + end;
     });
@@ -288,6 +326,10 @@ common_chat_params common_chat_params_init_deepseek_v3_2(const common_chat_templ
         data.grammar_lazy = false;  // Enforce the whole completion, including trigger bytes.
         data.grammar      = build_grammar([&](const common_grammar_builder & builder) {
             parser.build_grammar(builder, data.grammar_lazy);
+            if (!has_response_format && has_tool_calls && !opened &&
+                (thinking || (extract_reasoning && !is_v4)) && !require_tools) {
+                unopened_text_grammar(builder, DEEPSEEK_UNTHOUGHT_TEXT, THINK_START, FC_START, false);
+            }
         });
 
         data.grammar_triggers = {

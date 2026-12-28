@@ -19,8 +19,7 @@
 use magnitude_ggml::tables::{
     IQ2S_GRID, IQ2XS_GRID, IQ2XXS_GRID, IQ3S_GRID, IQ3XXS_GRID, KVALUES_IQ4NL, KVALUES_MXFP4,
 };
-use seismic::{DType, Element};
-use std::borrow::Cow;
+use seismic::{DType, Element, memory::TransientBuffer};
 
 /// Number of top coarse candidates refined against the exact target LM head.
 pub(crate) const SHORTLIST_K: u64 = 64;
@@ -165,7 +164,11 @@ pub(crate) fn benefits_from_shortlist(source: Element, shape: &[u64]) -> bool {
 
 /// Quantize a `[rows, columns]` matrix stored as `source` into `gguf_q2_0`
 /// bytes, parallelized across rows with bounded per-thread scratch.
-pub(crate) fn quantize(source: Element, shape: &[u64], bytes: &[u8]) -> Result<Vec<u8>, String> {
+pub(crate) fn quantize(
+    source: Element,
+    shape: &[u64],
+    bytes: &[u8],
+) -> Result<TransientBuffer, String> {
     if !admits_matrix(source, shape) {
         return Err(format!(
             "shortlist quantization does not admit {} of shape {shape:?}",
@@ -175,9 +178,29 @@ pub(crate) fn quantize(source: Element, shape: &[u64], bytes: &[u8]) -> Result<V
     quantize_rows(source, shape, bytes, GROUP as usize, Q2_0_BLOCK_BYTES, quantize_row_q2_0)
 }
 
+/// As [`quantize`], writing directly into caller-owned `out`.
+pub(crate) fn quantize_into(
+    source: Element,
+    shape: &[u64],
+    bytes: &[u8],
+    out: &mut [u8],
+) -> Result<(), String> {
+    if !admits_matrix(source, shape) {
+        return Err(format!(
+            "shortlist quantization does not admit {} of shape {shape:?}",
+            source.name()
+        ));
+    }
+    quantize_rows_into(source, shape, bytes, GROUP as usize, Q2_0_BLOCK_BYTES, quantize_row_q2_0, out)
+}
+
 /// Quantize a 2D `[rows, columns]` or 3D `[experts, rows, columns]` tensor
 /// stored as `source` into `gguf_q4_0` bytes, parallelized across rows.
-pub(crate) fn quantize_q4_0(source: Element, shape: &[u64], bytes: &[u8]) -> Result<Vec<u8>, String> {
+pub(crate) fn quantize_q4_0(
+    source: Element,
+    shape: &[u64],
+    bytes: &[u8],
+) -> Result<TransientBuffer, String> {
     if !admits_draft_q4_0(source, shape) {
         return Err(format!(
             "draft q4_0 quantization does not admit {} of shape {shape:?}",
@@ -187,10 +210,30 @@ pub(crate) fn quantize_q4_0(source: Element, shape: &[u64], bytes: &[u8]) -> Res
     quantize_rows(source, shape, bytes, Q4_0_GROUP as usize, Q4_0_BLOCK_BYTES, quantize_row_q4_0)
 }
 
+/// As [`quantize_q4_0`], writing directly into caller-owned `out`.
+pub(crate) fn quantize_q4_0_into(
+    source: Element,
+    shape: &[u64],
+    bytes: &[u8],
+    out: &mut [u8],
+) -> Result<(), String> {
+    if !admits_draft_q4_0(source, shape) {
+        return Err(format!(
+            "draft q4_0 quantization does not admit {} of shape {shape:?}",
+            source.name()
+        ));
+    }
+    quantize_rows_into(source, shape, bytes, Q4_0_GROUP as usize, Q4_0_BLOCK_BYTES, quantize_row_q4_0, out)
+}
+
 /// Quantize a 2D `[rows, columns]` or 3D `[experts, rows, columns]` dense
 /// floating-point tensor stored as `source` into `gguf_q8_0` bytes,
 /// parallelized across rows.
-pub(crate) fn quantize_q8_0(source: Element, shape: &[u64], bytes: &[u8]) -> Result<Vec<u8>, String> {
+pub(crate) fn quantize_q8_0(
+    source: Element,
+    shape: &[u64],
+    bytes: &[u8],
+) -> Result<TransientBuffer, String> {
     if !admits_draft_q8_0(source, shape) {
         return Err(format!(
             "draft q8_0 quantization does not admit {} of shape {shape:?}",
@@ -200,6 +243,22 @@ pub(crate) fn quantize_q8_0(source: Element, shape: &[u64], bytes: &[u8]) -> Res
     quantize_rows(source, shape, bytes, Q8_0_GROUP as usize, Q8_0_BLOCK_BYTES, quantize_row_q8_0)
 }
 
+/// As [`quantize_q8_0`], writing directly into caller-owned `out`.
+pub(crate) fn quantize_q8_0_into(
+    source: Element,
+    shape: &[u64],
+    bytes: &[u8],
+    out: &mut [u8],
+) -> Result<(), String> {
+    if !admits_draft_q8_0(source, shape) {
+        return Err(format!(
+            "draft q8_0 quantization does not admit {} of shape {shape:?}",
+            source.name()
+        ));
+    }
+    quantize_rows_into(source, shape, bytes, Q8_0_GROUP as usize, Q8_0_BLOCK_BYTES, quantize_row_q8_0, out)
+}
+
 fn quantize_rows(
     source: Element,
     shape: &[u64],
@@ -207,11 +266,26 @@ fn quantize_rows(
     group: usize,
     block_bytes: usize,
     encode_row: fn(&[f32], &mut [u8]),
-) -> Result<Vec<u8>, String> {
+) -> Result<TransientBuffer, String> {
     let columns = usize::try_from(*shape.last().expect("2D/3D shape"))
         .map_err(|_| "quantize columns exceed usize")?;
     let fast = FastDecoder::of(source, columns);
     quantize_rows_with(source, shape, bytes, group, block_bytes, encode_row, fast)
+}
+
+fn quantize_rows_into(
+    source: Element,
+    shape: &[u64],
+    bytes: &[u8],
+    group: usize,
+    block_bytes: usize,
+    encode_row: fn(&[f32], &mut [u8]),
+    out: &mut [u8],
+) -> Result<(), String> {
+    let columns = usize::try_from(*shape.last().expect("2D/3D shape"))
+        .map_err(|_| "quantize columns exceed usize")?;
+    let fast = FastDecoder::of(source, columns);
+    quantize_rows_with_into(source, shape, bytes, group, block_bytes, encode_row, fast, out)
 }
 
 fn quantize_rows_with(
@@ -222,7 +296,35 @@ fn quantize_rows_with(
     block_bytes: usize,
     encode_row: fn(&[f32], &mut [u8]),
     fast: Option<FastDecoder>,
-) -> Result<Vec<u8>, String> {
+) -> Result<TransientBuffer, String> {
+    let columns = usize::try_from(*shape.last().expect("2D/3D shape"))
+        .map_err(|_| "quantize columns exceed usize")?;
+    let rows_u64 = shape[..shape.len() - 1]
+        .iter()
+        .try_fold(1u64, |acc, &dim| acc.checked_mul(dim))
+        .ok_or("quantize rows overflow u64")?;
+    let rows = usize::try_from(rows_u64).map_err(|_| "quantize rows exceed usize")?;
+    let dst_row_bytes = (columns / group) * block_bytes;
+    let out_bytes = rows
+        .checked_mul(dst_row_bytes)
+        .ok_or("quantize output byte length overflows usize")?;
+    let mut out = TransientBuffer::zeroed(out_bytes)
+        .map_err(|error| format!("quantize output buffer of {out_bytes} bytes: {error}"))?;
+    quantize_rows_with_into(source, shape, bytes, group, block_bytes, encode_row, fast, &mut out)?;
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn quantize_rows_with_into(
+    source: Element,
+    shape: &[u64],
+    bytes: &[u8],
+    group: usize,
+    block_bytes: usize,
+    encode_row: fn(&[f32], &mut [u8]),
+    fast: Option<FastDecoder>,
+    out: &mut [u8],
+) -> Result<(), String> {
     let columns = usize::try_from(*shape.last().expect("2D/3D shape"))
         .map_err(|_| "quantize columns exceed usize")?;
     let rows_u64 = shape[..shape.len() - 1]
@@ -250,29 +352,29 @@ fn quantize_rows_with(
     }
     let src_row_bytes = expected_src / rows;
     let dst_row_bytes = (columns / group) * block_bytes;
-    let mut out = vec![0u8; rows * dst_row_bytes];
+    let expected_dst = rows
+        .checked_mul(dst_row_bytes)
+        .ok_or("quantize output byte length overflows usize")?;
+    if out.len() != expected_dst {
+        return Err(format!(
+            "quantize output byte length {} differs from expected {expected_dst}",
+            out.len()
+        ));
+    }
 
     let threads = std::thread::available_parallelism()
         .map(std::num::NonZeroUsize::get)
         .unwrap_or(1)
         .min(rows.max(1));
     let rows_per_thread = rows.div_ceil(threads);
-    let fallback_packet = if fast.is_some() {
-        None
-    } else {
-        Some(
-            crate::planning::value_packets(source)
-                .ok_or_else(|| format!("{} has no packet representation", source.name()))?,
-        )
-    };
-    // Keep each fallback repack batch under 512 KiB of source bytes (below
+    // Keep each fallback decode batch under 512 KiB of source bytes (below
     // `repack`'s 1 MiB multi-thread threshold so worker threads never nest
-    // thread pools) and under 2 MiB of decoded F64 scratch per worker.
+    // thread pools) and under 2 MiB of decoded F32 scratch per worker.
     const FALLBACK_SRC_BYTES: usize = 512 * 1024;
     const FALLBACK_SCRATCH_BYTES: usize = 2 * 1024 * 1024;
     const FALLBACK_MAX_BATCH_ROWS: usize = 256;
     let fallback_batch_rows = (FALLBACK_SRC_BYTES / src_row_bytes.max(1))
-        .min(FALLBACK_SCRATCH_BYTES / (columns * std::mem::size_of::<f64>()).max(1))
+        .min(FALLBACK_SCRATCH_BYTES / (columns * std::mem::size_of::<f32>()).max(1))
         .clamp(1, FALLBACK_MAX_BATCH_ROWS);
 
     std::thread::scope(|scope| -> Result<(), String> {
@@ -286,8 +388,8 @@ fn quantize_rows_with(
             let src_chunk = &bytes[start_row * src_row_bytes..(start_row + chunk_rows) * src_row_bytes];
             handles.push(
                 seismic::threads::spawn_scoped(scope, "draft-quantize", move || -> Result<(), String> {
-                    let mut row_f32 = vec![0.0f32; columns];
                     if let Some(decoder) = fast {
+                        let mut row_f32 = vec![0.0f32; columns];
                         for r in 0..chunk_rows {
                             let src_row = &src_chunk[r * src_row_bytes..(r + 1) * src_row_bytes];
                             let dst_row = &mut dst_chunk[r * dst_row_bytes..(r + 1) * dst_row_bytes];
@@ -295,40 +397,21 @@ fn quantize_rows_with(
                             encode_row(&row_f32, dst_row);
                         }
                     } else {
-                        let packet = fallback_packet.expect("fallback packet present");
                         let mut r = 0;
                         while r < chunk_rows {
                             let batch = (chunk_rows - r).min(fallback_batch_rows);
                             let batch_shape = [batch as u64, columns as u64];
                             let src_batch =
                                 &src_chunk[r * src_row_bytes..(r + batch) * src_row_bytes];
-                            let canonical = if packet == source {
-                                Cow::Borrowed(src_batch)
-                            } else {
-                                Cow::Owned(
-                                    packet
-                                        .repack_host(source, &batch_shape, src_batch)
-                                        .ok_or_else(|| {
-                                            format!(
-                                                "{} has no conversion into {}",
-                                                source.name(),
-                                                packet.name()
-                                            )
-                                        })?,
-                                )
-                            };
-                            let values = packet
-                                .decode_host(&batch_shape, &canonical)
+                            let values = source
+                                .decode_f32_host(&batch_shape, src_batch)
                                 .ok_or_else(|| {
-                                    format!("{} does not decode on the host", packet.name())
+                                    format!("{} does not decode on the host", source.name())
                                 })?;
                             for (i, row_vals) in values.chunks_exact(columns).enumerate() {
-                                for (dst, &src) in row_f32.iter_mut().zip(row_vals) {
-                                    *dst = src as f32;
-                                }
                                 let dst_row = &mut dst_chunk
                                     [(r + i) * dst_row_bytes..(r + i + 1) * dst_row_bytes];
-                                encode_row(&row_f32, dst_row);
+                                encode_row(row_vals, dst_row);
                             }
                             r += batch;
                         }
@@ -346,7 +429,7 @@ fn quantize_rows_with(
         Ok(())
     })?;
 
-    Ok(out)
+    Ok(())
 }
 
 /// Quantize one row of F32 values (multiple of 32) into `gguf_q8_0` blocks.

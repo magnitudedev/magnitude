@@ -131,8 +131,8 @@ describe("release upload recovery", () => {
     expect(posts).toBe(4)
   }, 20_000)
 
-  it("uploads multiple assets with bounded concurrency of 3", async () => {
-    const files = Array.from({ length: 6 }, (_, index) => ({
+  it("uploads multiple assets with bounded concurrency of 6", async () => {
+    const files = Array.from({ length: 10 }, (_, index) => ({
       ...file,
       name: `asset-${index}.tar.gz`,
       sha256: `sha-${index}`,
@@ -152,7 +152,7 @@ describe("release upload recovery", () => {
         }),
       }),
     ))
-    expect(maxActive).toBe(3)
+    expect(maxActive).toBe(6)
     expect(completed.sort()).toEqual(files.map((item) => item.name).sort())
   })
 })

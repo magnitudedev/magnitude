@@ -53,6 +53,7 @@ kernel void routed_up_part_gather(
     device int *gather_one_grid [[buffer(SEISMIC_BUFFER_SCRATCH_GATHER_ONE_GRID)]],
     device int *gather_matrix_grid [[buffer(SEISMIC_BUFFER_SCRATCH_GATHER_MATRIX_GRID)]],
     constant ulong *seismic_words [[buffer(SEISMIC_BUFFER_WORDS)]],
+    uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
     ROUTED_UP_GATHER_BODY
 }
@@ -66,7 +67,7 @@ kernel void routed_up_part_gathered_one(
 }
 #endif
 #ifdef SEISMIC_FORMING_ROUTED_UP_PART_GATHERED
-template <uint ROWS, uint LANES>
+template <uint ROWS, uint LANES, uint MATRIX>
 kernel void routed_up_part_gathered(
     ROUTED_UP_PART_PORTS,
     device const routed::Worklist *worklist [[buffer(SEISMIC_BUFFER_SCRATCH_WORKLIST)]]) {

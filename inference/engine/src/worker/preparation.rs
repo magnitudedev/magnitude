@@ -24,9 +24,14 @@ use crate::error::{LoadError, PreviewError};
 use crate::execution::LoadAttempt;
 use crate::options::ExecutionManifest;
 use magnitude_executor::{UnpreparedUnits, pinned_tuning};
+use magnitude_scheduler::PrefillAllowance;
+use magnitude_service_utils::worker_ipc::{
+    SpawnedWorkerChild, WorkerChildProcess, WorkerDiagnostics, clone_command, spawn_worker_child,
+};
+use std::fs::File;
 use std::future::Future;
 use std::io::BufReader;
-use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
+use std::process::{Command, ExitStatus};
 
 /// A worker process a host started for one request.
 pub struct WorkerProcess<T, R> {
@@ -148,9 +153,11 @@ pub enum PricedError<H, C> {
 ///    If preview reports any other error, release the device and propagate it.
 /// 3. Run the operation with the preview, held device, and caller state `S`.
 ///    If it reports [`LoadError::PricesPending`], release the device via
-///    `release_device` and return to step 1 with the returned state `S`; if
-///    step 2 finds nothing pending (settling made no progress), release the
-///    device and propagate the pending error immediately.
+///    `release_device` first (never settling while holding the device),
+///    compare its typed pending set against the previous load attempt's: if
+///    unchanged and the last load settle reported [`SettleProgress::Unchanged`],
+///    propagate the pending error immediately; otherwise call `settle` and
+///    return to step 1 with the returned state `S`.
 pub async fn run_priced<P, D, S, T, H, C, PF, SF, AF, RF>(
     mut preview: impl FnMut() -> PF,
     mut settle: impl FnMut() -> SF,
@@ -165,23 +172,24 @@ where
     AF: Future<Output = Result<D, H>>,
     RF: Future<Output = Result<T, PricedFailure<H, C, S>>>,
 {
-    let mut pending_load: Option<(LoadError, C)> = None;
-    let mut previous_pending: Option<crate::error::PendingPrices> = None;
-    let mut last_settle = SettleProgress::Progressed;
+    let mut previous_preview_pending: Option<crate::error::PendingPrices> = None;
+    let mut last_preview_settle = SettleProgress::Progressed;
+    let mut previous_load_pending: Option<crate::error::PendingPrices> = None;
+    let mut last_load_settle = SettleProgress::Progressed;
     loop {
-        let mut settled = false;
+        let mut preview_settled = false;
         let (previewed, device) = loop {
             let device = acquire_device().await.map_err(PricedError::Host)?;
             match preview().await {
                 Ok(value) => {
-                    previous_pending = None;
-                    last_settle = SettleProgress::Progressed;
+                    previous_preview_pending = None;
+                    last_preview_settle = SettleProgress::Progressed;
                     break (value, device);
                 }
                 Err(PreviewError::PricesPending { reason, pending }) => {
                     release_device(device);
-                    if previous_pending.as_ref() == Some(&pending)
-                        && last_settle == SettleProgress::Unchanged
+                    if previous_preview_pending.as_ref() == Some(&pending)
+                        && last_preview_settle == SettleProgress::Unchanged
                     {
                         return Err(PricedError::Preview(PreviewError::PricesPending {
                             reason,
@@ -189,9 +197,9 @@ where
                         }));
                     }
                     tracing::info!(%reason, "the load waits for the machine's standing figures");
-                    previous_pending = Some(pending);
-                    last_settle = settle().await.map_err(PricedError::Host)?;
-                    settled = true;
+                    previous_preview_pending = Some(pending);
+                    last_preview_settle = settle().await.map_err(PricedError::Host)?;
+                    preview_settled = true;
                 }
                 Err(error) => {
                     release_device(device);
@@ -199,18 +207,26 @@ where
                 }
             }
         };
-        if let Some((error, context)) = pending_load.take() {
-            if !settled {
-                release_device(device);
-                return Err(PricedError::Load(error, context));
-            }
+        if preview_settled {
+            previous_load_pending = None;
+            last_load_settle = SettleProgress::Progressed;
         }
         match run(&previewed, &device, state).await {
             Ok(value) => return Ok((value, previewed, device)),
             Err(PricedFailure::Load(error @ LoadError::PricesPending { .. }, context, returned)) => {
                 release_device(device);
+                let LoadError::PricesPending { ref reason, ref pending } = error else {
+                    unreachable!();
+                };
+                if previous_load_pending.as_ref() == Some(pending)
+                    && last_load_settle == SettleProgress::Unchanged
+                {
+                    return Err(PricedError::Load(error, context));
+                }
+                tracing::info!(%reason, "the load waits for the machine's standing figures");
+                previous_load_pending = Some(pending.clone());
+                last_load_settle = settle().await.map_err(PricedError::Host)?;
                 state = returned;
-                pending_load = Some((error, context));
             }
             Err(PricedFailure::Load(error, context, _)) => {
                 return Err(PricedError::Load(error, context));
@@ -251,10 +267,15 @@ where
     if pinned_tuning::tunes_nothing() {
         return Ok((serve_defaults(&mut load)?, Preparation::Unneeded));
     }
-    if let LoadAttempt::Loaded(loaded) = load(UnpreparedUnits::Report)? {
-        return Ok((*loaded, Preparation::Unneeded));
+    let planned_prefill_rows = match load(UnpreparedUnits::Report)? {
+        LoadAttempt::Loaded(loaded) => return Ok((*loaded, Preparation::Unneeded)),
+        LoadAttempt::Unprepared { planned_prefill_rows } => planned_prefill_rows,
+    };
+    let mut searched = manifest.clone();
+    if let Some(rows) = planned_prefill_rows {
+        searched.service.prefill = PrefillAllowance::Explicit(rows);
     }
-    let preparation = prepare(manifest, start_prepare, prepare_progress)?;
+    let preparation = prepare(&searched, start_prepare, prepare_progress)?;
     Ok((serve_defaults(&mut load)?, preparation))
 }
 
@@ -264,9 +285,11 @@ where
 /// missing; a host calls it directly only to prepare a model no load is
 /// waiting for (after an installation).
 ///
-/// [`LoadError::PricesPending`] is returned as `Err` (never absorbed as
-/// [`Preparation::Incomplete`]), as is a Prepare process that cannot be
-/// shown to have ended; callers settle pending prices through [`run_priced`].
+/// [`LoadError::PricesPending`] and [`LoadError::DeviceLost`] are returned as
+/// `Err` (never absorbed as [`Preparation::Incomplete`]), as is a Prepare
+/// process that cannot be shown to have ended; callers settle pending prices
+/// through [`run_priced`], and a lost device (e.g. Windows TDR) must not be
+/// masked by immediately starting a default load into a mid-reset GPU driver.
 pub fn prepare<T, R>(
     manifest: &ExecutionManifest,
     start: impl FnOnce() -> Result<WorkerProcess<T, R>, LoadError>,
@@ -281,7 +304,9 @@ where
     }
     let WorkerProcess { transport, retire } = match start() {
         Ok(process) => process,
-        Err(error @ LoadError::PricesPending { .. }) => return Err(error),
+        Err(error @ (LoadError::PricesPending { .. } | LoadError::DeviceLost { .. })) => {
+            return Err(error);
+        }
         Err(error) => return Ok(Preparation::Incomplete(error)),
     };
     // The host's end of the transport is closed by now: the worker waits on
@@ -299,7 +324,9 @@ where
     // no other trace.
     match prepared {
         Ok(Ok(())) => Ok(Preparation::Prepared),
-        Ok(Err(error @ LoadError::PricesPending { .. })) => Err(error),
+        Ok(Err(error @ (LoadError::PricesPending { .. } | LoadError::DeviceLost { .. }))) => {
+            Err(error)
+        }
         Ok(Err(error)) => Ok(Preparation::Incomplete(error)),
         Err(lost) => Ok(Preparation::Incomplete(LoadError::WorkerLost {
             reason: format!("{}; {end}", lost.reason),
@@ -313,72 +340,76 @@ fn serve_defaults<L>(
 ) -> Result<L, LoadError> {
     match load(UnpreparedUnits::ServeDefaults)? {
         LoadAttempt::Loaded(loaded) => Ok(*loaded),
-        LoadAttempt::Unprepared => Err(LoadError::Internal {
+        LoadAttempt::Unprepared { .. } => Err(LoadError::Internal {
             reason: "a load serving canonical defaults stopped unprepared".into(),
         }),
     }
 }
 
-/// The host end of a child process's standard streams.
-pub type ChildTransport =
-    FramedTransport<BufReader<ChildStdout>, ChildStdin, WorkerMessage, HostMessage>;
+/// The host end of a child worker process's dedicated IPC transport.
+pub type ChildTransport = FramedTransport<BufReader<File>, File, WorkerMessage, HostMessage>;
 
 /// Start `command` as a worker process speaking the worker protocol over its
-/// standard input and output (its diagnostics stay on this process's
-/// standard error): a host executable's own worker entry, which runs
-/// [`super::serve_worker`] over [`super::transport::stdio_worker_transport`].
+/// stdin and a dedicated inherited IPC write pipe, with its stdout redirected
+/// to this process's standard error: a host executable's own worker entry,
+/// which runs [`super::serve_worker`] over
+/// [`super::transport::worker_process_transport`].
 pub fn start_worker_process(
     command: &mut Command,
 ) -> Result<
     WorkerProcess<ChildTransport, impl FnOnce(WorkerReport) -> Result<WorkerEnd, String>>,
     LoadError,
 > {
-    spawn_worker(command, Stdio::inherit()).map(|(process, _)| process)
+    spawn_worker(clone_command(command), WorkerDiagnostics::Inherited).map(|(process, _)| process)
 }
 
-/// [`start_worker_process`], its diagnostics on a pipe this process reads
-/// rather than on this process's standard error: for a host that observes
-/// what the worker reports as it runs. The host keeps the pipe drained, or
-/// the worker stops once its buffer fills.
+/// [`start_worker_process`], its diagnostics (both stderr and redirected
+/// stdout) on a pipe this process reads rather than on this process's standard
+/// error: for a host that observes what the worker reports as it runs. The
+/// host keeps the pipe drained, or the worker stops once its buffer fills.
 pub fn observe_worker_process(
-    mut command: Command,
+    command: Command,
 ) -> Result<
-    (WorkerProcess<ChildTransport, impl FnOnce(WorkerReport) -> Result<WorkerEnd, String>>, ChildStderr),
+    (
+        WorkerProcess<ChildTransport, impl FnOnce(WorkerReport) -> Result<WorkerEnd, String>>,
+        File,
+    ),
     LoadError,
 > {
-    let (process, stderr) = spawn_worker(&mut command, Stdio::piped())?;
-    let stderr = stderr.ok_or_else(|| LoadError::WorkerLost { reason: "the worker process has no diagnostic stream".into() })?;
+    let (process, stderr) = spawn_worker(command, WorkerDiagnostics::Piped)?;
+    let stderr = stderr.ok_or_else(|| LoadError::WorkerLost {
+        reason: "the worker process has no diagnostic stream".into(),
+    })?;
     Ok((process, stderr))
 }
 
-/// `command` started with its diagnostics on `stderr`, and their pipe when
-/// piped.
+/// `command` started with a dedicated IPC write pipe and its diagnostics wired
+/// according to `diagnostics`.
 fn spawn_worker(
-    command: &mut Command,
-    stderr: Stdio,
+    command: Command,
+    diagnostics: WorkerDiagnostics,
 ) -> Result<
-    (WorkerProcess<ChildTransport, impl FnOnce(WorkerReport) -> Result<WorkerEnd, String>>, Option<ChildStderr>),
+    (
+        WorkerProcess<ChildTransport, impl FnOnce(WorkerReport) -> Result<WorkerEnd, String>>,
+        Option<File>,
+    ),
     LoadError,
 > {
     let lost = |reason: String| LoadError::WorkerLost { reason };
-    let mut child = command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(stderr)
-        .spawn()
-        .map_err(|error| lost(format!("starting {command:?}: {error}")))?;
-    let streams = child.stdin.take().zip(child.stdout.take());
-    let Some((stdin, stdout)) = streams else {
-        let _ = retire(child, WorkerReport::Unreported);
-        return Err(lost("the worker process has no standard streams".into()));
-    };
-    let diagnostics = child.stderr.take();
+    let program = format!("{command:?}");
+    let SpawnedWorkerChild {
+        process,
+        stdin,
+        ipc_read,
+        stderr,
+    } = spawn_worker_child(command, diagnostics)
+        .map_err(|error| lost(format!("starting {program}: {error}")))?;
     Ok((
         WorkerProcess {
-            transport: FramedTransport::new(BufReader::new(stdout), stdin),
-            retire: move |report| retire(child, report),
+            transport: FramedTransport::new(BufReader::new(ipc_read), stdin),
+            retire: move |report| retire(process, report),
         },
-        diagnostics,
+        stderr,
     ))
 }
 
@@ -389,12 +420,13 @@ fn spawn_worker(
 /// process does; nothing here bounds that wait, so a worker that reported
 /// and then never exits holds its host here. A worker that reported nothing
 /// is ended if it still runs.
-fn retire(child: Child, report: WorkerReport) -> Result<WorkerEnd, String> {
+fn retire(child: WorkerChildProcess, report: WorkerReport) -> Result<WorkerEnd, String> {
     ended(child, report).map_err(|error| error.to_string())
 }
 
 /// How `child` ended, once it is gone ([`retire`]).
-fn ended(mut child: Child, report: WorkerReport) -> std::io::Result<WorkerEnd> {
+#[cfg(unix)]
+fn ended(mut child: WorkerChildProcess, report: WorkerReport) -> std::io::Result<WorkerEnd> {
     if report == WorkerReport::Unreported {
         if let Some(status) = child.try_wait()? {
             return Ok(WorkerEnd::Exited(status));
@@ -402,6 +434,19 @@ fn ended(mut child: Child, report: WorkerReport) -> std::io::Result<WorkerEnd> {
         // A process that ended between the two calls is gone either way.
         let _ = child.kill();
         child.wait()?;
+        return Ok(WorkerEnd::Stopped);
+    }
+    child.wait().map(WorkerEnd::Exited)
+}
+
+/// How `child` ended, once it is gone ([`retire`]).
+#[cfg(windows)]
+fn ended(child: WorkerChildProcess, report: WorkerReport) -> std::io::Result<WorkerEnd> {
+    if report == WorkerReport::Unreported {
+        if let Some(status) = child.try_retirement()? {
+            return Ok(WorkerEnd::Exited(status));
+        }
+        child.retire()?;
         return Ok(WorkerEnd::Stopped);
     }
     child.wait().map(WorkerEnd::Exited)
@@ -474,7 +519,7 @@ mod tests {
             Ok(match (unprepared, missing.get()) {
                 (UnpreparedUnits::Report, true) => {
                     events.borrow_mut().push("load reported unprepared");
-                    LoadAttempt::Unprepared
+                    LoadAttempt::Unprepared { planned_prefill_rows: None }
                 }
                 (UnpreparedUnits::Report, false) => {
                     events.borrow_mut().push("load (reporting) loaded");
@@ -555,6 +600,55 @@ mod tests {
                 "load (defaults) loaded"
             ]
         );
+    }
+
+    #[test]
+    fn a_prepare_searches_the_prefill_rows_the_unprepared_load_planned() {
+        let manifest = manifest(Some("kernels".into()));
+        for (planned_prefill_rows, searched) in [
+            (Some(1024), PrefillAllowance::Explicit(1024)),
+            (Some(512), PrefillAllowance::Explicit(512)),
+            (None, manifest.service.prefill),
+        ] {
+            let (asked, received) = std::sync::mpsc::channel();
+            let (loaded, preparation) = load_prepared(
+                &manifest,
+                |unprepared| {
+                    Ok(match unprepared {
+                        UnpreparedUnits::Report => LoadAttempt::Unprepared { planned_prefill_rows },
+                        UnpreparedUnits::ServeDefaults => LoadAttempt::Loaded(Box::new(())),
+                    })
+                },
+                move || {
+                    let (host_end, worker_end) = channel_pair();
+                    std::thread::spawn(move || {
+                        let (mut receiver, mut sender) = worker_end.split();
+                        let Ok(Some(HostMessage::Hello { .. })) = receiver.receive() else {
+                            panic!("the host greets first");
+                        };
+                        let Ok(Some(HostMessage::Prepare { manifest })) = receiver.receive() else {
+                            panic!("the host asks this worker for a Prepare");
+                        };
+                        asked.send(manifest.service.prefill).unwrap();
+                        sender
+                            .send(WorkerMessage::Hello {
+                                build: EngineBuild::current(),
+                            })
+                            .unwrap();
+                        sender.send(WorkerMessage::Prepared).unwrap();
+                    });
+                    Ok(WorkerProcess {
+                        transport: host_end,
+                        retire: |_| Ok(WorkerEnd::Unobserved),
+                    })
+                },
+                |_| {},
+            )
+            .unwrap();
+            assert_eq!(loaded, ());
+            assert!(matches!(preparation, Preparation::Prepared));
+            assert_eq!(received.recv().unwrap(), searched);
+        }
     }
 
     /// A Prepare that fails, is killed, or cannot be started never fails the
@@ -785,6 +879,7 @@ mod tests {
                 "preview ok",
                 "run pending",
                 "release",
+                "settle",
                 "acquire",
                 "preview pending",
                 "release",
@@ -851,15 +946,55 @@ mod tests {
             Err(PricedError::Preview(PreviewError::InsufficientMemory { .. }))
         ));
 
-        // Termination by construction (worker pending, preview not pending):
-        // settle does not run, the device is released, and the worker's
-        // PricesPending propagates.
-        let settled = Cell::new(false);
+        // Worker pending while preview succeeds (#412): when the worker needs
+        // measurements that preview never requested (e.g. streamed multi-GPU
+        // plan_banked figures), run_priced releases the device, settles, and
+        // retries cleanly without returning a spurious PricesPending error.
+        let worker_settles = Cell::new(0usize);
+        let held_worker_settle = Cell::new(false);
+        let outcome = crate::preview::now(run_priced(
+            || std::future::ready(Ok("plan-streamed")),
+            || {
+                assert!(!held_worker_settle.get(), "settle must never run while holding the device");
+                worker_settles.set(worker_settles.get() + 1);
+                std::future::ready(Ok::<_, &'static str>(SettleProgress::Progressed))
+            },
+            || {
+                assert!(!held_worker_settle.replace(true));
+                std::future::ready(Ok("share"))
+            },
+            |_share| assert!(held_worker_settle.replace(false)),
+            (),
+            |&plan, &_share, ()| {
+                if worker_settles.get() == 0 {
+                    std::future::ready(Err(PricedFailure::Load(
+                        LoadError::PricesPending {
+                            reason: "streamed standing pending".into(),
+                            pending: pending_a.clone(),
+                        },
+                        "worker-streamed",
+                        (),
+                    )))
+                } else {
+                    std::future::ready(Ok(plan))
+                }
+            },
+        ));
+        assert_eq!(worker_settles.get(), 1);
+        assert!(held_worker_settle.get());
+        assert_eq!(outcome.unwrap(), ("plan-streamed", "plan-streamed", "share"));
+
+        // Termination by construction (worker pending unchanged after settle
+        // reports Unchanged while preview succeeds): settles once, observes the
+        // same pending set again, releases the device, and propagates the
+        // worker's PricesPending instead of looping forever.
+        let settles_no_progress = Cell::new(0usize);
         let held_no_progress = Cell::new(false);
         let outcome = crate::preview::now(run_priced(
             || std::future::ready(Ok("plan")),
             || {
-                settled.set(true);
+                assert!(!held_no_progress.get());
+                settles_no_progress.set(settles_no_progress.get() + 1);
                 std::future::ready(Ok::<_, &'static str>(SettleProgress::Unchanged))
             },
             || {
@@ -879,7 +1014,7 @@ mod tests {
                 )))
             },
         ));
-        assert!(!settled.get());
+        assert_eq!(settles_no_progress.get(), 1);
         assert!(!held_no_progress.get(), "device must be released when terminating without progress");
         assert!(matches!(
             outcome,
@@ -1003,5 +1138,189 @@ mod tests {
             |_| {},
         );
         assert!(matches!(outcome, Err(LoadError::PricesPending { .. })));
+    }
+
+    /// A Prepare that reports `DeviceLost` (e.g. Windows TDR during tuning)
+    /// propagates it as `Err` and never becomes `Preparation::Incomplete`, so
+    /// `load_prepared` does not immediately launch a default load into a
+    /// mid-reset GPU driver.
+    #[test]
+    fn device_lost_prepare_never_becomes_incomplete() {
+        let events = RefCell::new(Vec::new());
+        let outcome = prepare(
+            &manifest(Some("kernels".into())),
+            scripted_prepare(
+                vec![WorkerMessage::LoadFailed {
+                    error: LoadError::DeviceLost {
+                        reason: "vkQueueSubmit2: The logical device has been lost.".into(),
+                    },
+                }],
+                &events,
+            ),
+            |_| {},
+        );
+        assert!(matches!(outcome, Err(LoadError::DeviceLost { .. })));
+    }
+
+    const HOOK_POLLUTION_FIXTURE_ENV: &str = "MAGNITUDE_TEST_PREPARE_HOOK_FIXTURE";
+
+    #[test]
+    fn prepare_hook_pollution_fixture() {
+        use crate::worker::transport::worker_process_transport;
+        use std::io::Write as _;
+
+        let Ok(mode) = std::env::var(HOOK_POLLUTION_FIXTURE_ENV) else {
+            return;
+        };
+        // Write exact issue #565 bytes (0x6b6f6f48 == b"Hook" == 1802465096) to stdout BEFORE
+        // claiming the dedicated IPC pipe.
+        let _ = std::io::stdout().write_all(b"Hook initialized before IPC\n");
+        println!("Hook initialized via println");
+        let _ = std::io::stdout().flush();
+
+        let (mut receiver, mut sender) = worker_process_transport()
+            .expect("open dedicated worker transport")
+            .split();
+
+        match mode.as_str() {
+            "framed_exchange" => {
+                let first = receiver.receive().expect("receive Hello");
+                assert!(matches!(first, Some(HostMessage::Hello { .. })));
+
+                let _ = std::io::stdout().write_all(b"Hook during frame 1\n");
+                let _ = std::io::stdout().flush();
+                sender
+                    .send(WorkerMessage::Hello {
+                        build: EngineBuild::current(),
+                    })
+                    .expect("send Hello");
+
+                println!("Hook during frame 2");
+                let _ = std::io::stdout().flush();
+                eprintln!("worker diagnostic message");
+                sender.send(WorkerMessage::Prepared).expect("send Prepared");
+
+                magnitude_service_utils::process::end(0);
+            }
+            "crash_after_hello" => {
+                let _ = receiver.receive();
+                let _ = std::io::stdout().write_all(b"Hook before crash\n");
+                let _ = std::io::stdout().flush();
+                sender
+                    .send(WorkerMessage::Hello {
+                        build: EngineBuild::current(),
+                    })
+                    .expect("send Hello");
+                magnitude_service_utils::process::end(137);
+            }
+            other => panic!("unknown fixture mode: {other}"),
+        }
+    }
+
+    /// Reproduces issue #565 (`frame of 1802465096 bytes exceeds 1073741824` == `b"Hook"`):
+    /// foreign writes to `stdout` before and during framed postcard IPC land in worker
+    /// diagnostics and never corrupt binary framing; abrupt worker exit delivers clean EOF.
+    #[test]
+    fn observed_worker_process_isolates_hook_stdout_and_delivers_clean_eof_on_crash() {
+        use std::io::Read as _;
+        use std::time::{Duration, Instant};
+
+        // 1. Full framed postcard round-trip under heavy `"Hook..."` stdout pollution.
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "worker::preparation::tests::prepare_hook_pollution_fixture",
+                "--nocapture",
+            ])
+            .env(HOOK_POLLUTION_FIXTURE_ENV, "framed_exchange");
+        let (WorkerProcess { transport, retire }, mut stderr) =
+            observe_worker_process(command).expect("spawn observed worker");
+
+        let diag_reader = seismic::threads::spawn("test-diag-reader", move || {
+            let mut buf = Vec::new();
+            stderr.read_to_end(&mut buf).unwrap();
+            String::from_utf8_lossy(&buf).into_owned()
+        })
+        .unwrap();
+
+        let (mut receiver, mut sender) = transport.split();
+        sender
+            .send(HostMessage::Hello {
+                build: EngineBuild::current(),
+            })
+            .expect("send host Hello");
+        assert!(matches!(
+            receiver.receive().expect("decode worker Hello cleanly"),
+            Some(WorkerMessage::Hello { build }) if build == EngineBuild::current()
+        ));
+        assert!(matches!(
+            receiver.receive().expect("decode worker Prepared cleanly"),
+            Some(WorkerMessage::Prepared)
+        ));
+        assert!(
+            receiver.receive().expect("clean EOF after exit").is_none(),
+            "expected clean EOF after worker exit"
+        );
+        let ended = retire(WorkerReport::Reported).expect("retire worker");
+        assert!(matches!(ended, WorkerEnd::Exited(status) if status.success()));
+
+        let diagnostics = diag_reader.join().unwrap();
+        assert!(
+            diagnostics.contains("Hook initialized before IPC"),
+            "stdout Hook bytes must appear in diagnostics: {diagnostics:?}"
+        );
+        assert!(
+            diagnostics.contains("Hook during frame 1"),
+            "mid-flight stdout Hook bytes must appear in diagnostics: {diagnostics:?}"
+        );
+        assert!(
+            diagnostics.contains("worker diagnostic message"),
+            "stderr must appear in diagnostics: {diagnostics:?}"
+        );
+
+        // 2. Abrupt crash delivers immediate clean EOF (no leaked write handle hang).
+        let mut crash_cmd = Command::new(std::env::current_exe().unwrap());
+        crash_cmd
+            .args([
+                "--exact",
+                "worker::preparation::tests::prepare_hook_pollution_fixture",
+                "--nocapture",
+            ])
+            .env(HOOK_POLLUTION_FIXTURE_ENV, "crash_after_hello");
+        let (WorkerProcess { transport, retire }, mut stderr) =
+            observe_worker_process(crash_cmd).expect("spawn crashing worker");
+        let diag_drain = seismic::threads::spawn("test-crash-diag", move || {
+            let mut sink = Vec::new();
+            let _ = stderr.read_to_end(&mut sink);
+            String::from_utf8_lossy(&sink).into_owned()
+        })
+        .unwrap();
+
+        let (mut receiver, mut sender) = transport.split();
+        sender
+            .send(HostMessage::Hello {
+                build: EngineBuild::current(),
+            })
+            .expect("send host Hello");
+        assert!(matches!(
+            receiver.receive().expect("decode pre-crash Hello"),
+            Some(WorkerMessage::Hello { .. })
+        ));
+        let started = Instant::now();
+        assert!(
+            receiver.receive().expect("clean EOF on crash").is_none(),
+            "expected immediate EOF when worker crashed"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "EOF took too long after worker crash"
+        );
+        let _ = retire(WorkerReport::Ended).expect("retire crashed worker");
+        let crash_diag = diag_drain.join().unwrap();
+        assert!(
+            crash_diag.contains("Hook before crash"),
+            "pre-crash stdout must appear in diagnostics: {crash_diag:?}"
+        );
     }
 }

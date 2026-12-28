@@ -31,7 +31,7 @@ use seismic_io::{
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -280,7 +280,11 @@ struct Inner {
     _blocking_cleared_guard: seismic_io::BlockingClearedHookGuard,
     transfer: Transfer,
     events: Arc<Events>,
-    transport: Option<Arc<ExpertTransport>>,
+    /// Non-owning handle back to the owning `ExpertTransport` so attaching
+    /// `Copies` into `DecodeDmaState::shared_copies` never forms an
+    /// `ExpertTransport <-> Copies` reference cycle that leaks `Stores` and
+    /// `PoolClass::Records(rank)` pools on teardown.
+    transport: Option<Weak<ExpertTransport>>,
     next_ticket: AtomicU64,
     state: Mutex<State>,
 }
@@ -337,7 +341,10 @@ impl Copies {
     /// Production constructor: shares the process-wide `seismic_io::global_plane()`
     /// so Storage (`NvmeDirect`) and CopyEngine (`CopyEngineH2D`/`D2H`) share
     /// the exact same `CoupledSet` (`HostDdr` + `PcieRoot`) admission owner.
-    pub fn with_transport(transfer: Transfer, events: Arc<Events>, transport: Arc<ExpertTransport>) -> Self {
+    ///
+    /// Takes a [`Weak`] reference to `ExpertTransport` so `DecodeDmaState`
+    /// owning a strong `Copies` (`shared_copies`) stays strictly acyclic.
+    pub fn with_transport(transfer: Transfer, events: Arc<Events>, transport: Weak<ExpertTransport>) -> Self {
         Self::with_plane(Arc::clone(global_plane()), transfer, events, Some(transport))
     }
 
@@ -345,7 +352,7 @@ impl Copies {
         plane: Arc<IoPlane>,
         transfer: Transfer,
         events: Arc<Events>,
-        transport: Option<Arc<ExpertTransport>>,
+        transport: Option<Weak<ExpertTransport>>,
     ) -> Self {
         let owner = OwnerTag(NEXT_COPIES_OWNER.fetch_add(1, Ordering::Relaxed));
         let weak_events = Arc::downgrade(&events);
@@ -652,7 +659,7 @@ impl Copies {
             state.cancelled.push(payload.items);
             payload.stage_transfer
         };
-        if let (Some(transport), Some(id)) = (&self.inner.transport, stage_transfer) {
+        if let (Some(transport), Some(id)) = (self.transport(), stage_transfer) {
             transport.cancel_unbegun_hint(id);
         }
         self.inner.events.notify();
@@ -760,6 +767,10 @@ impl Copies {
         Ok(vec![issuer, watch])
     }
 
+    fn transport(&self) -> Option<Arc<ExpertTransport>> {
+        self.inner.transport.as_ref().and_then(Weak::upgrade)
+    }
+
     fn drain_stopped(&self) {
         let (remaining, cancelled) = {
             let mut state = self.state();
@@ -776,8 +787,9 @@ impl Copies {
             (remaining, cancelled)
         };
         drop(cancelled);
+        let transport = self.transport();
         for (items, stage_transfer, prefill) in remaining {
-            if let Some(transport) = &self.inner.transport {
+            if let Some(transport) = &transport {
                 if let Some(prefill) = &prefill {
                     transport.poison_prefill_generation(
                         prefill.generation,
@@ -791,7 +803,7 @@ impl Copies {
             }
             drop(items);
         }
-        if let Some(transport) = &self.inner.transport {
+        if let Some(transport) = &transport {
             transport.drain_deferred_syncs();
         }
     }
@@ -885,7 +897,7 @@ impl Copies {
                 };
                 if let Some(reason) = poisoned {
                     self.inner.plane.refuse_before_issue(batch_id, reason.clone());
-                    if let Some(transport) = &self.inner.transport {
+                    if let Some(transport) = self.transport() {
                         transport.poison_prefill_generation(
                             prefill.generation,
                             prefill.sequence,
@@ -946,14 +958,15 @@ impl Copies {
                     let point = sync.as_ref().map(TransferSync::timeline_point);
                     self.inner.plane.confirm_issued(batch_id, point);
 
+                    let transport = self.transport();
                     if let (Some(transport), Some(id), Some(sync)) =
-                        (&self.inner.transport, stage_transfer, sync.as_ref())
+                        (&transport, stage_transfer, sync.as_ref())
                     {
                         transport.attach_sync(id, sync.clone());
                         transport.drain_deferred_syncs();
                     }
                     if let (Some(transport), Some(prefill), Some(sync)) =
-                        (&self.inner.transport, prefill.filter(|p| p.publish_sync), sync)
+                        (&transport, prefill.filter(|p| p.publish_sync), sync)
                     {
                         let mut syncs = vec![sync];
                         if let Some(extra) = prefill.extra_sync {
@@ -989,12 +1002,13 @@ impl Copies {
                         // Backing items stay pinned until explicit teardown.
                         self.inner.plane.quarantine_batch(batch_id, msg.clone());
                     }
-                    if let (Some(transport), Some(id)) = (&self.inner.transport, stage_transfer) {
+                    let transport = self.transport();
+                    if let (Some(transport), Some(id)) = (&transport, stage_transfer) {
                         transport.fault_transfer(id, msg.clone());
                         transport.drain_deferred_syncs();
                     }
                     if let Some(prefill) = &prefill {
-                        if let Some(transport) = &self.inner.transport {
+                        if let Some(transport) = &transport {
                             transport.poison_prefill_generation(
                                 prefill.generation,
                                 prefill.sequence,
@@ -1056,7 +1070,8 @@ impl Copies {
                     // `running` so `Copies::completed(batch) == Ok(true)`
                     // strictly implies `TransferState::Landed`.
                     let stage_transfer = self.state().running.front().and_then(|b| b.stage_transfer);
-                    if let (Some(id), Some(transport)) = (stage_transfer, &self.inner.transport) {
+                    let transport = self.transport();
+                    if let (Some(id), Some(transport)) = (stage_transfer, &transport) {
                         transport.complete_dma(id);
                     }
                     let completed = self.state().running.pop_front();
@@ -1064,7 +1079,7 @@ impl Copies {
                         self.inner.plane.retire_issued(batch.batch_id);
                         drop(batch);
                     }
-                    if let (Some(_), Some(transport)) = (stage_transfer, &self.inner.transport) {
+                    if let (Some(_), Some(transport)) = (stage_transfer, &transport) {
                         transport.drain_deferred_syncs();
                     }
                 }
@@ -1089,7 +1104,7 @@ impl Copies {
                     for bid in batch_ids {
                         self.inner.plane.quarantine_batch(bid, msg.clone());
                     }
-                    if let Some(transport) = &self.inner.transport {
+                    if let Some(transport) = self.transport() {
                         for id in faulted_ids {
                             transport.fault_transfer(id, msg.clone());
                         }

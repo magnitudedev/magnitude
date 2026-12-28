@@ -23,7 +23,7 @@
 // The rotated pairs: P of them over the leading columns, or the trailing ones
 // (RT = 1, from S); half-split, or adjacent (RA = 1).
 #define KEYS_ROTARY \
-    rotary_layout(uint(SEISMIC_DIM_P), SEISMIC_DIM_RT != 0 ? uint(SEISMIC_DIM_S) : 0u, SEISMIC_DIM_RA != 0)
+    rotary_layout(uint(SEISMIC_DIM_P), SEISMIC_DIM_RT != 0 ? uint(SEISMIC_DIM_S) : 0u, SEISMIC_DIM_RA != 0 ? 1u : 0u)
 
 void indexer_keys() {
     const uint lane = SEISMIC_LANE;

@@ -274,7 +274,8 @@ impl<'a> Checker<'a> {
             | "quantized_scale_factor"
             | "quantized_bias_factor"
             | "quantized_coefficient_code_max"
-            | "quantized_bias_present" => self.quantized_component(&name.name, args, span),
+            | "quantized_bias_present"
+            | "quantized_coarse_value" => self.quantized_component(&name.name, args, span),
             "bitcast_f32" | "bitcast_u32" => self.bitcast(&name.name, args, span),
             "index" => {
                 self.error(
@@ -376,6 +377,7 @@ impl<'a> Checker<'a> {
             "quantized_coefficient_code_max" => {
                 crate::registry::QuantizedComponent::CoefficientCodeMax
             }
+            "quantized_coarse_value" => crate::registry::QuantizedComponent::CoarseValue,
             _ => crate::registry::QuantizedComponent::BiasPresent,
         };
         let CheckedExprKind::Primitive { id, operands, .. } = &mut read.kind else {

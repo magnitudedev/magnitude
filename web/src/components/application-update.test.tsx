@@ -7,6 +7,7 @@ import {
   automaticUpdates,
   buildVersionChoices,
   sidebarUpdate,
+  updateAlertDescription,
   UpdatePill,
   versionSwitchInstruction,
   type SidebarUpdate,
@@ -60,6 +61,13 @@ describe("sidebar update", () => {
   it("points a container's new image to Settings", () => {
     expect(sidebarUpdate({ _tag: "ImageAvailable", version: "0.2.0", image: "magnitude:0.2.0" })).toEqual({ _tag: "ImageAvailable", version: "0.2.0" })
     expect(render({ _tag: "ImageAvailable", version: "0.2.0" })).toContain("Update available")
+  })
+
+  it("hides loopback-only native update actions in remote browser sessions while keeping container image notices", () => {
+    expect(sidebarUpdate({ _tag: "Available", version: "0.2.0", bytes: 100, failed: Option.none() }, false, true)).toEqual({ _tag: "None" })
+    expect(sidebarUpdate({ _tag: "Ready", version: "0.2.0" }, false, true)).toEqual({ _tag: "None" })
+    expect(sidebarUpdate({ _tag: "Downloading", version: "0.2.0", completed: 50, total: 100 }, false, true)).toEqual({ _tag: "None" })
+    expect(sidebarUpdate({ _tag: "ImageAvailable", version: "0.2.0", image: "magnitude:0.2.0" }, false, true)).toEqual({ _tag: "ImageAvailable", version: "0.2.0" })
   })
 
   it("disables its action while a request is pending", () => {
@@ -131,5 +139,49 @@ describe("version selector helpers", () => {
     expect(Option.isSome(linuxDowngrade) && linuxDowngrade.value.command).toBe("magnitude update install 0.3.16")
     const dockerSwitch = versionSwitchInstruction(Option.some("Docker"), "0.3.19", "0.3.16")
     expect(Option.isSome(dockerSwitch) && dockerSwitch.value.command).toBe("docker pull magnitudedev/magnitude:0.3.16")
+  })
+})
+
+describe("update alert description", () => {
+  const snapshot = (
+    transfer: UpdateTransfer,
+    check: { readonly _tag: "Idle" } | { readonly _tag: "Failed"; readonly message: string } = { _tag: "Idle" },
+  ) => ({
+    transfer,
+    check,
+    preference: { _tag: "Known" as const, autoDownload: true, pinnedVersion: Option.none<string>() },
+    previousVersion: Option.none<string>(),
+    availableVersions: Option.some({ _tag: "Idle" as const }),
+    downgradeMode: Option.some("InPlace" as const),
+  })
+
+  it("surfaces actionable InstallationFailed messages alongside retry and discard guidance", () => {
+    const description = updateAlertDescription(snapshot({
+      _tag: "InstallationFailed",
+      version: "0.3.46",
+      message: "Could not update Magnitude because the installation folder contains unexpected or modified files.",
+    }))
+    expect(description).toBe(
+      "Could not update Magnitude because the installation folder contains unexpected or modified files. Retry it, or discard its download.",
+    )
+  })
+
+  it("falls back cleanly when InstallationFailed has an empty message or when Ready has an action error", () => {
+    expect(updateAlertDescription(snapshot({ _tag: "InstallationFailed", version: "0.3.46", message: "   " }))).toBe(
+      "The prepared update is still available. Retry it, or discard its download.",
+    )
+    expect(updateAlertDescription(snapshot({ _tag: "Ready", version: "0.3.46" }))).toBe(
+      "The prepared update is still available. Retry it, or discard its download.",
+    )
+  })
+
+  it("surfaces check and transfer failure messages", () => {
+    expect(updateAlertDescription(snapshot({ _tag: "Idle" }, { _tag: "Failed", message: "Registry unreachable." }))).toBe(
+      "Registry unreachable.",
+    )
+    expect(updateAlertDescription(snapshot({ _tag: "Failed", message: "Download interrupted." }))).toBe(
+      "Download interrupted.",
+    )
+    expect(updateAlertDescription(snapshot({ _tag: "Idle" }))).toBe("Check your connection before trying again.")
   })
 })

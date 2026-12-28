@@ -4,7 +4,10 @@ use std::sync::Arc;
 use std::{fs, io};
 
 use getrandom::fill;
-use magnitude_service_contracts::models::{ModelAssessment, ModelCapabilities, ModelId, ParsedModelId};
+use magnitude_service_contracts::models::{
+    DrafterReference, DrafterWithheldReason, ModelAssessment, ModelCapabilities, ModelFingerprint,
+    ModelId, ParsedModelId,
+};
 use seismic_io::{Durability, Privacy, Store};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -36,6 +39,33 @@ pub struct CachedModelPresentation {
     pub license: Option<String>,
 }
 
+/// Cached release-catalog representative shape fingerprints, keyed by engine build and the
+/// release catalog's header digests.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CachedCatalogFacts {
+    pub fingerprints: Vec<(ModelId, ModelFingerprint)>,
+}
+
+/// Cached local (`Reach::Local`) enrichment result and any referenced drafter byte identities,
+/// keyed by environment, model/target identity, configured choices, and local drafter inputs.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CachedLocalModelEnrichment {
+    pub result: crate::custom_models::CustomModelEnrichmentResult,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub drafter_contents: Vec<(DrafterReference, crate::custom_models::DrafterContent)>,
+}
+
+/// Cached Explore model speculative-drafter withholding decision, keyed by environment, model,
+/// context choice, and release catalog digest.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CachedExploreDrafterFit {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub withheld_reason: Option<DrafterWithheldReason>,
+}
+
 const MAX_INDEX_BYTES: u64 = 64 * 1024 * 1024;
 
 /// The inventory index under the cache root ([`ModelCache::update_inventory`]).
@@ -51,7 +81,11 @@ pub enum ModelIndexKind {
     HuggingFaceGgufHeader,
     HuggingFaceSearchShape,
     HuggingFaceWeightSample,
+    HuggingFaceSearchRecommendation,
     ModelAssessment,
+    CatalogFacts,
+    LocalModelEnrichment,
+    ExploreDrafterFit,
     CandidateClassification,
     CandidatePresentation,
     OllamaHubFile,
@@ -68,7 +102,11 @@ impl ModelIndexKind {
             Self::HuggingFaceGgufHeader => "sources/hugging-face/gguf-headers",
             Self::HuggingFaceSearchShape => "sources/hugging-face/search-shapes",
             Self::HuggingFaceWeightSample => "sources/hugging-face/weight-samples",
+            Self::HuggingFaceSearchRecommendation => "assessments/hugging-face-recommendations",
             Self::ModelAssessment => "assessments/model-configurations",
+            Self::CatalogFacts => "assessments/catalog-facts",
+            Self::LocalModelEnrichment => "assessments/local-enrichment",
+            Self::ExploreDrafterFit => "assessments/explore-drafter-fits",
             Self::CandidateClassification => "inspections/candidate-classification",
             Self::CandidatePresentation => "inspections/candidate-presentation",
             Self::OllamaHubFile => "sources/hugging-face/ollama-files",
@@ -194,6 +232,56 @@ impl ModelCache {
 
     pub fn write_model_assessment(&self, evidence: &str, assessment: &CachedModelAssessment) {
         self.write_index(ModelIndexKind::ModelAssessment, evidence, assessment);
+    }
+
+    pub fn read_catalog_facts(&self, evidence: &str) -> Option<CachedCatalogFacts> {
+        self.read_index(ModelIndexKind::CatalogFacts, evidence)
+    }
+
+    pub fn write_catalog_facts(&self, evidence: &str, facts: &CachedCatalogFacts) {
+        self.write_index(ModelIndexKind::CatalogFacts, evidence, facts);
+    }
+
+    pub fn read_local_model_enrichment(&self, evidence: &str) -> Option<CachedLocalModelEnrichment> {
+        self.read_index(ModelIndexKind::LocalModelEnrichment, evidence)
+    }
+
+    pub fn write_local_model_enrichment(
+        &self,
+        evidence: &str,
+        enrichment: &CachedLocalModelEnrichment,
+    ) {
+        self.write_index(ModelIndexKind::LocalModelEnrichment, evidence, enrichment);
+    }
+
+    pub fn read_explore_drafter_fit(&self, evidence: &str) -> Option<CachedExploreDrafterFit> {
+        self.read_index(ModelIndexKind::ExploreDrafterFit, evidence)
+    }
+
+    pub fn write_explore_drafter_fit(&self, evidence: &str, fit: &CachedExploreDrafterFit) {
+        self.write_index(ModelIndexKind::ExploreDrafterFit, evidence, fit);
+    }
+
+    pub fn read_search_recommendation(
+        &self,
+        evidence: &str,
+    ) -> Option<crate::search_shape::SearchRecommendation> {
+        self.read_index(ModelIndexKind::HuggingFaceSearchRecommendation, evidence)
+    }
+
+    pub fn write_search_recommendation(
+        &self,
+        evidence: &str,
+        recommendation: &crate::search_shape::SearchRecommendation,
+    ) {
+        if matches!(recommendation, crate::search_shape::SearchRecommendation::Unknown) {
+            return;
+        }
+        self.write_index(
+            ModelIndexKind::HuggingFaceSearchRecommendation,
+            evidence,
+            recommendation,
+        );
     }
 
     /// A version's inspected identity at an immutable Hub commit. Changing the release catalog
@@ -634,5 +722,131 @@ mod tests {
             path
         };
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn search_recommendation_cache_persists_terminal_verdicts_and_skips_unknown() {
+        use crate::search_shape::SearchRecommendation;
+        use magnitude_service_contracts::HuggingFaceRecommendedVersion;
+        use magnitude_service_contracts::models::{
+            KnownUnsupportedReason, ModelAssessment, ModelAssessmentId, ModelPlacement,
+            ModelPerformance, ModelResidency, ServingProfile, UnsupportedReason,
+        };
+
+        let directory = tempfile::tempdir().unwrap();
+        let cache = ModelCache::new(directory.path()).unwrap();
+
+        let version = SearchRecommendation::Version(HuggingFaceRecommendedVersion {
+            label: "Q4_K_M".to_owned(),
+            model_id: "hf:acme/demo/demo-Q4_K_M.gguf".parse().unwrap(),
+            size_bytes: 4_000_000_000,
+            download_bytes: 4_000_000_000,
+            assessment: ModelAssessment::Fits {
+                profile: ServingProfile { context_length: 65_536 },
+                served: ServingProfile { context_length: 65_536 },
+                assessment_id: ModelAssessmentId("assess-1".to_owned()),
+                memory: Vec::new(),
+                memory_breakdown: magnitude_service_contracts::models::MemoryBreakdown {
+                    weights_bytes: 4_000_000_000,
+                    context_bytes: 500_000_000,
+                    overhead_bytes: 100_000_000,
+                },
+                placement: ModelPlacement {
+                    device_bytes: 4_000_000_000,
+                    host_bytes: 0,
+                    disk_bytes: 0,
+                    lookup_disk_bytes: 0,
+                    mesh: None,
+                },
+                residency: ModelResidency::Resident {
+                    performance: ModelPerformance::Pending,
+                },
+                projector: magnitude_service_contracts::models::ProjectorVerdict::None,
+                drafter: magnitude_service_contracts::models::DrafterVerdict::None,
+            },
+        });
+        let unsupported = SearchRecommendation::Unsupported(vec![UnsupportedReason::Known(
+            KnownUnsupportedReason::Architecture {
+                architecture: "unknown_arch".to_owned(),
+            },
+        )]);
+
+        cache.write_search_recommendation("rec-version", &version);
+        cache.write_search_recommendation("rec-unsupported", &unsupported);
+        cache.write_search_recommendation("rec-unknown", &SearchRecommendation::Unknown);
+
+        // Reopen fresh cache simulating service restart: terminal verdicts hit disk with 0 network.
+        let reopened = ModelCache::new(directory.path()).unwrap();
+        assert_eq!(reopened.read_search_recommendation("rec-version"), Some(version));
+        assert_eq!(
+            reopened.read_search_recommendation("rec-unsupported"),
+            Some(unsupported)
+        );
+        assert_eq!(reopened.read_search_recommendation("rec-unknown"), None);
+    }
+
+    #[test]
+    fn startup_enrichment_and_catalog_facts_caches_round_trip_across_reopen() {
+        use crate::custom_models::{CustomModelEnrichmentResult, DrafterContent};
+        use magnitude_service_contracts::models::{
+            DrafterReference, DrafterWithheldReason, ModelFingerprint, SpeculativeMethod,
+        };
+
+        let directory = tempfile::tempdir().unwrap();
+        let cache = ModelCache::new(directory.path()).unwrap();
+
+        let model_id: ModelId = "hf:acme/demo/demo-Q4_K_M.gguf".parse().unwrap();
+        let facts = CachedCatalogFacts {
+            fingerprints: vec![(
+                model_id.clone(),
+                ModelFingerprint {
+                    architecture: "llama".to_owned(),
+                    block_count: 32,
+                    embedding_length: 4096,
+                    head_count: 32,
+                    head_count_kv: 8,
+                    key_length: 128,
+                    vocab_size: 32_000,
+                    expert_count: None,
+                    tokenizer_digest: "tok-123".to_owned(),
+                },
+            )],
+        };
+        let drafter_ref = DrafterReference::Embedded;
+        let enrichment = CachedLocalModelEnrichment {
+            result: CustomModelEnrichmentResult {
+                variant_of: Some(model_id),
+                drafters: Vec::new(),
+                curated_drafters: vec![(drafter_ref.clone(), SpeculativeMethod::Mtp)],
+                chosen: None,
+                drafter_withheld_reason: Some(DrafterWithheldReason::DoesNotFit),
+                license: Some("apache-2.0".to_owned()),
+            },
+            drafter_contents: vec![(
+                drafter_ref,
+                DrafterContent {
+                    header_digest: Some("hdr-1".to_owned()),
+                    sha256: Some("sha-1".to_owned()),
+                    size_bytes: 123_456,
+                },
+            )],
+        };
+        let explore_fit = CachedExploreDrafterFit {
+            withheld_reason: Some(DrafterWithheldReason::DoesNotFit),
+        };
+        let explore_ok = CachedExploreDrafterFit {
+            withheld_reason: None,
+        };
+
+        cache.write_catalog_facts("facts-v1", &facts);
+        cache.write_local_model_enrichment("enrich-v1", &enrichment);
+        cache.write_explore_drafter_fit("explore-withheld", &explore_fit);
+        cache.write_explore_drafter_fit("explore-ok", &explore_ok);
+
+        let reopened = ModelCache::new(directory.path()).unwrap();
+        assert_eq!(reopened.read_catalog_facts("facts-v1"), Some(facts));
+        assert_eq!(reopened.read_local_model_enrichment("enrich-v1"), Some(enrichment));
+        assert_eq!(reopened.read_explore_drafter_fit("explore-withheld"), Some(explore_fit));
+        assert_eq!(reopened.read_explore_drafter_fit("explore-ok"), Some(explore_ok));
     }
 }

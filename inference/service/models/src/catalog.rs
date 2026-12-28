@@ -496,6 +496,14 @@ impl CatalogSource {
                         .map(move |source| (source.repository.to_lowercase(), LabId(model.lab.clone())))
                 })
                 .collect(),
+            self.families
+                .iter()
+                .flat_map(|family| {
+                    family.architectures.iter().map(move |architecture| {
+                        (architecture.to_lowercase(), LabId(family.lab.clone()))
+                    })
+                })
+                .collect(),
         )
     }
 }
@@ -2106,6 +2114,7 @@ impl ReleaseCatalog {
 
 /// One catalog bundle's assessment headers served directly from the release planner bundle in
 /// memory, without materializing temporary sparse files on disk.
+#[derive(Clone)]
 pub struct ReleaseBundleHeaders {
     target_shards: Vec<PathBuf>,
     projector: Option<PathBuf>,
@@ -2133,6 +2142,17 @@ impl ReleaseBundleHeaders {
     #[must_use]
     pub fn contains(&self, path: &Path) -> bool {
         self.files.contains_key(path)
+    }
+
+    /// Retains only the separate draft component's virtual `draft/...` headers so a curated
+    /// drafter can be paired with any target header source without path overlap.
+    #[must_use]
+    pub fn into_draft_only(mut self) -> Option<Self> {
+        self.draft.as_ref()?;
+        self.target_shards.clear();
+        self.projector = None;
+        self.files.retain(|path, _| path.starts_with("draft"));
+        Some(self)
     }
 }
 

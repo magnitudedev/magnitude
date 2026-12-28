@@ -70,7 +70,8 @@ impl ModelLoadPlan {
         flights: FlightDepth,
         substrate: BankSubstrate,
     ) -> Result<Self, PlanError> {
-        let BankSubstrate { backend, allocations, host, has_side_queue, wddm, site_workers } = substrate;
+        let BankSubstrate { backend, allocations, host, has_side_queue, wddm, site_workers, mapped_bank, graph_cost } = substrate;
+        let mapped_bank = matches!(host, super::HostTier::Unified(_)) && mapped_bank;
         if self.bank.is_some() {
             return Err(PlanError::Topology("the load plan already streams its experts"));
         }
@@ -119,7 +120,7 @@ impl ModelLoadPlan {
                 let selection = (
                     is_fused(routed),
                     router.score,
-                    matches!(router.selection, ExpertSelection::TopK { bias: Some(_) }),
+                    matches!(router.selection, ExpertSelection::TopK { bias: Some(_), .. }),
                     matches!(router.input, RouterInput::Residual(_)),
                 );
                 if *order.get_or_insert_with(|| selection.clone()) != selection {
@@ -171,6 +172,27 @@ impl ModelLoadPlan {
             let shared_down = is_fused(routed)
                 .then(|| planned(WeightKind::SharedDown).map(|plan| (plan.resident, plan.resident_bytes, plan.shape.clone())))
                 .flatten();
+            let shared_rht = if is_fused(routed) {
+                match (
+                    planned(WeightKind::SharedGate),
+                    planned(WeightKind::SharedUp),
+                    planned(WeightKind::SharedDown),
+                ) {
+                    (Some(sg), Some(su), Some(sd)) => {
+                        let hidden = sd.shape.first().copied().unwrap_or(0);
+                        crate::operators::routed::fused_shared_rht_modes(
+                            routed,
+                            hidden,
+                            sg.resident,
+                            su.resident,
+                            sd.resident,
+                        )?
+                    }
+                    _ => (0, 0),
+                }
+            } else {
+                (0, 0)
+            };
             max_selected = max_selected.max(routed.selected);
             layers.push(BankLayer {
                 scope,
@@ -185,7 +207,11 @@ impl ModelLoadPlan {
                     magnitude_family_contracts::RoutedInputBasis::Rht256 { seed, layer } => {
                         (seed, layer)
                     }
+                    magnitude_family_contracts::RoutedInputBasis::Wht256 => {
+                        (0, magnitude_kernels::constants::RHT_LAYER_WHT256 as u32)
+                    }
                 }),
+                shared_rht,
             });
         }
         let _ = target_shape.ok_or(PlanError::Unstreamed(UnstreamedExperts::Unrouted))?;
@@ -199,7 +225,7 @@ impl ModelLoadPlan {
         // A conveyor or a scratch without a layout, or a pool without a
         // granule, is refused here, so every sizing past this may rely on
         // them (`ExpertBankPlan::prompt_records`, `ExpertBankPlan::granule`).
-        let structured = conveyor::Structured::new(selected, host, groups, layers, window_slots, self.decode_rows)
+        let structured = conveyor::Structured::new(backend, graph_cost, selected, host, groups, layers, window_slots, self.decode_rows)
             .map_err(PlanError::InvalidDefinition)?;
         // Every stored table whose slots the host fills in place, held in
         // granules of the bank's largest records pool: only where the host
@@ -209,9 +235,9 @@ impl ModelLoadPlan {
         // Each distinct granule's records pool blocks, which every charge of
         // its granules is whole blocks of: the rule a load opens them by
         // (`memory::ledger::DeviceLedgers::open_records_pools_at`).
-        let blocks = super::size_pool_blocks(structured.granules(), allocations)
+        let blocks = super::size_pool_blocks_for_structured(&structured, allocations)
             .map_err(PlanError::ResourcePlanning)?;
-        for weight in self.target.iter_mut().filter(|weight| weight.stored_in_slots() && matches!(host, super::HostTier::Unified(_))) {
+        for weight in self.target.iter_mut().filter(|weight| weight.stored_in_slots() && mapped_bank) {
             let heads = stored_table_heads(definition, weight.role)?;
             let step_rows = heads
                 .checked_mul(magnitude_batching::MAX_CLASS_ROWS as u64)
@@ -237,7 +263,6 @@ impl ModelLoadPlan {
         );
         let bank = ExpertBankPlan {
             structured,
-            backend,
             has_side_queue,
             wddm,
             allocations,
@@ -268,6 +293,7 @@ impl ModelLoadPlan {
             paths: BankPaths::Unpriced,
             prefill_stage: None,
             recording: self.recorded_routes,
+            mapped_bank,
             residency,
         };
         for layer in bank.layers() {

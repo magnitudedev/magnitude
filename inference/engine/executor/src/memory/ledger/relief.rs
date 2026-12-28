@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 
 use crate::operation::RequestId;
 
-use super::admission::{Frees, Reclaim, ReclaimError};
+use super::admission::{Frees, Reclaim, ReclaimError, ReclaimOutcome};
 use super::changes::Claiming;
 use super::state::{EntryId, State};
 use super::view::Ledger;
@@ -42,6 +42,13 @@ pub enum ReliefBoundary {
     /// steps, so synchronous [`Reclaim::Backed`] reclaimers may drain
     /// background traffic and return memory immediately.
     Idle,
+    /// Between flights for speculative `CacheKind::Bank` competition
+    /// (`reclaim_over_bank_ceiling`, `admit_records_backing`): synchronous
+    /// [`Reclaim::Backed`] reclaimers may run, but only cache entries whose
+    /// per-byte [`Value`] yields to `CacheKind::Bank` are eligible, and
+    /// multi-entry reclaimers (such as `PrefixCache`) must re-value after each
+    /// eviction and stop once remaining entries outvalue the bank.
+    BankIdle,
     /// A flight is active on the owner thread (e.g. `observe_memory(None, ...)`
     /// or `MemoryProbe::running_pressure`): synchronous [`Reclaim::Backed`]
     /// reclaimers must not be invoked because waiting for active steps to go
@@ -61,6 +68,7 @@ pub struct ReliefPlan {
     yields: Vec<(EntryId, u64)>,
     preempt: Vec<RequestId>,
     covers: u64,
+    yields_protected: bool,
 }
 
 /// What executing a plan leaves its holder to do: the requests to preempt,
@@ -72,6 +80,9 @@ pub struct ReliefPlan {
 pub struct Owed {
     pub yielded: u64,
     pub reclaimed: u64,
+    /// True when at least one synchronous reclaimer reported
+    /// [`ReclaimOutcome::Pending`] (fenced GPU retirement still in flight).
+    pub pending: bool,
     pub exhausted: Vec<EntryId>,
     pub preempt: Vec<RequestId>,
 }
@@ -90,6 +101,12 @@ impl ReliefPlan {
     /// The store it relieves.
     pub fn store(&self) -> seismic::StoreIdentity {
         self.store.clone()
+    }
+
+    /// Whether this relief plan yields `CacheKind::GraphSlots` (`IdleClass`) or
+    /// `CacheKind::Prefix` (retained KV prefix cache).
+    pub fn yields_graph_slots_or_prefix(&self) -> bool {
+        self.yields_protected
     }
 }
 
@@ -119,7 +136,13 @@ impl State {
             .iter()
             .filter(|(id, _)| !exhausted.contains(id))
             .filter_map(|(id, entry)| match entry.holding {
-                Holding::Cache(kind) if entry.bytes > 0 && !excluded.contains(&kind) => Some((entry.value, kind, *id, entry.bytes)),
+                Holding::Cache(kind) if entry.bytes > 0 && !excluded.contains(&kind) => {
+                    let value = match kind {
+                        CacheKind::Bank => self.bank_eviction_value(entry.value),
+                        _ => entry.value,
+                    };
+                    Some((value, kind, *id, entry.bytes))
+                }
                 Holding::Pool(_) if entry.bytes > 0 && !excluded.contains(&CacheKind::Spare) => {
                     Some((entry.value, CacheKind::Spare, *id, entry.bytes))
                 }
@@ -127,12 +150,21 @@ impl State {
             })
             .collect();
         order.sort();
-        let mut plan = ReliefPlan { store: store.clone(), yields: Vec::new(), preempt: Vec::new(), covers: 0 };
-        for (_, _, id, bytes) in order {
+        let mut plan = ReliefPlan {
+            store: store.clone(),
+            yields: Vec::new(),
+            preempt: Vec::new(),
+            covers: 0,
+            yields_protected: false,
+        };
+        for (_, kind, id, bytes) in order {
             if plan.covers >= need {
                 break;
             }
             let yields = bytes.min(need - plan.covers);
+            if matches!(kind, CacheKind::GraphSlots | CacheKind::Prefix) {
+                plan.yields_protected = true;
+            }
             plan.yields.push((id, yields));
             plan.covers += yields;
         }
@@ -184,6 +216,7 @@ impl Ledger {
         assert_eq!(plan.store, self.store.identity, "invariant violated: a relief plan executes in its own store");
         let mut yielded = 0u64;
         let mut reclaimed = 0u64;
+        let mut pending = false;
         let mut exhausted = Vec::new();
         for (id, bytes) in plan.yields {
             let action = {
@@ -194,7 +227,7 @@ impl Ledger {
                     continue;
                 }
                 match (boundary, state.reclaim.get(&id)) {
-                    (ReliefBoundary::Idle, Some(Reclaim::Backed(weak))) => match weak.upgrade() {
+                    (ReliefBoundary::Idle | ReliefBoundary::BankIdle, Some(Reclaim::Backed(weak))) => match weak.upgrade() {
                         Some(reclaimer) => Some((reclaimer, need)),
                         None => {
                             exhausted.push(id);
@@ -202,7 +235,7 @@ impl Ledger {
                         }
                     },
                     (ReliefBoundary::InFlight, Some(Reclaim::Backed(_)))
-                    | (_, Some(Reclaim::Deferred | Reclaim::Unbacked) | None) => {
+                    | (_, Some(Reclaim::Unbacked) | None) => {
                         state.yields(id, need, false, false);
                         yielded += need;
                         None
@@ -210,11 +243,15 @@ impl Ledger {
                 }
             };
             if let Some((reclaimer, need)) = action {
-                match reclaimer.reclaim(need) {
-                    Ok(0) | Err(ReclaimError::AtFloor) => {
+                match reclaimer.reclaim(need, boundary) {
+                    Ok(ReclaimOutcome::Reclaimed(0) | ReclaimOutcome::AtFloor) => {
                         exhausted.push(id);
                     }
-                    Ok(freed) => {
+                    Ok(ReclaimOutcome::Pending) => {
+                        pending = true;
+                        exhausted.push(id);
+                    }
+                    Ok(ReclaimOutcome::Reclaimed(freed)) => {
                         reclaimed += freed;
                         yielded += freed;
                     }
@@ -224,6 +261,6 @@ impl Ledger {
                 }
             }
         }
-        Owed { yielded, reclaimed, exhausted, preempt: plan.preempt }
+        Owed { yielded, reclaimed, pending, exhausted, preempt: plan.preempt }
     }
 }

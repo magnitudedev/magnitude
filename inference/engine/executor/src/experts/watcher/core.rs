@@ -66,6 +66,9 @@ pub(in crate::experts) struct Layer {
     /// records only for non-draft layers, and draft decode steps only for
     /// draft layers.
     pub draft: bool,
+    /// Whether this layer reads host-RAM misses directly via zero-copy
+    /// (`ExpertBankPlan::direct_tier_for_group`) instead of CE DMA.
+    pub direct_tier: bool,
     /// Its experts: its map's extent.
     pub experts: usize,
     /// Its scratch window slots (`ExpertBankPlan::layer_window`).
@@ -568,9 +571,30 @@ pub(super) struct Core {
     /// which steps end beside serving (`Steps::frontier`).
     pub(super) retired: super::Step,
     pub(super) taken: Vec<Taken>,
+    /// Static EP expert ownership range `[start, end)` for non-draft layers on
+    /// `P >= 2` ranks (`None` when unsharded).
+    pub(super) owned_experts: Option<(usize, usize)>,
+    /// Pageable RAM overflow cache beside a discrete `Placer::Tier` host tier
+    /// (empty/disabled on unified memory or when pinned `HostTier` is uncapped).
+    pub(super) overflow: Arc<crate::experts::overflow::HostOverflow>,
 }
 
 impl Core {
+    /// Whether this rank owns `expert` at streamed visit layer `layer`
+    /// (always `true` when unsharded or for draft layers).
+    #[inline]
+    pub(super) fn owns_layer_expert(&self, layer: usize, expert: usize) -> bool {
+        match self.owned_experts {
+            None => true,
+            Some((start, end)) => self.layers[layer].draft || (start..end).contains(&expert),
+        }
+    }
+
+    /// Whether this rank owns `expert` at physical stack `stack`.
+    #[inline]
+    pub(super) fn owns_stack_expert(&self, stack: usize, expert: usize) -> bool {
+        self.owns_layer_expert(self.stack_rep(stack), expert)
+    }
     /// Physical expert stack index for visit layer `visit`.
     pub(super) fn stack(&self, visit: usize) -> usize {
         self.layers[visit].stack
@@ -635,6 +659,14 @@ impl Core {
                 deferred.push(std::mem::replace(&mut tensor.records, records));
             }
         }
+    }
+
+    /// Whether every group's host-writable tier tensors exist (`Group::tier`).
+    ///
+    /// False on unified banks whose `bank_stores` live in unmapped device-only
+    /// memory (`!mapped_bank`), where misses land via GPU `DeviceLanding`.
+    pub(super) fn has_tier(&self) -> bool {
+        self.groups.iter().all(|group| group.tier.is_some())
     }
 
     /// Each group's tier tensors' records with `evicted[group]` holes: what

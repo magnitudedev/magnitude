@@ -197,6 +197,29 @@ fn object_filters_do_not_shadow_object_keys() {
     );
 }
 
+/// A float is written as Python writes it, in `tojson` and in output: the
+/// shortest digits that read back as the same value.
+#[test]
+fn floats_are_written_with_the_shortest_digits_that_read_back() {
+    assert_eq!(
+        render(
+            "{{ [37.566535, 126.9779692, 1234567.89, 2.0, 0.1] | tojson }} \
+             {{ {'lat': 37.566535} | tojson }} {{ 126.9779692 | string }} \
+             {{ 126.9779692 }} {{ 'x=' ~ 126.9779692 }} {{ [126.9779692, 2.0] | join(',') }} \
+             {{ 0.1 + 0.2 }}"
+        ),
+        "[37.566535, 126.9779692, 1234567.89, 2.0, 0.1] {\"lat\": 37.566535} 126.9779692 \
+         126.9779692 x=126.9779692 126.9779692,2.0 0.30000000000000004"
+    );
+    assert_eq!(
+        render(
+            "{{ [1000000000000000.0, 10000000000000000.0, 0.0001, 0.00001, 0.00000015] | tojson }} \
+             {{ 0.00000015 }} {{ 100000000000000000000.0 }}"
+        ),
+        "[1000000000000000.0, 1e+16, 0.0001, 1e-05, 1.5e-07] 1.5e-07 1e+20"
+    );
+}
+
 #[test]
 fn tojson_sort_keys_and_from_json_roundtrip() {
     assert_eq!(
@@ -224,6 +247,49 @@ fn select_reject_tests_and_array_filters() {
              {{ [{'n': 2}, {'n': 5}] | sum(attribute='n', start=1) }}"
         ),
         "1,a 2 1,3 1,2 1,2,4 1 y True False True 8"
+    );
+}
+
+/// `map` with a filter name applies that filter to each item and passes it
+/// the arguments after the name.
+#[test]
+fn map_applies_a_filter_by_name_to_each_item() {
+    assert_eq!(
+        render(
+            "{{ ['string', 'null'] | map('upper') | list | tojson }} \
+             {{ [' a ', 'b '] | map('trim') | join('|') }} \
+             {{ ['a b', 'c d'] | map('replace', ' ', '_') | join(',') }} \
+             {{ ['1', '2'] | map('int') | sum }} \
+             {{ [[1, 2], [3]] | map('length') | join(',') }} \
+             {{ [{'a': 1}, {'a': 2}] | map(attribute='a') | map('string') | join('+') }}"
+        ),
+        "[\"STRING\", \"NULL\"] a|b a_b,c_d 3 2,1 1+2"
+    );
+}
+
+/// `trim` and the `strip` methods remove the whitespace Python's `str.strip`
+/// removes, which is more than ASCII's, and read the characters to remove
+/// as characters, not as bytes.
+#[test]
+fn trim_and_strip_remove_unicode_whitespace_and_whole_characters() {
+    assert_eq!(
+        render(
+            "{% set s = '\u{3000}\u{a0}hello\u{2003}\u{202f}' %}\
+             [{{ s | trim }}]|[{{ s.strip() }}]|[{{ s.lstrip() }}]|[{{ s.rstrip() }}]"
+        ),
+        "[hello]|[hello]|[hello\u{2003}\u{202f}]|[\u{3000}\u{a0}hello]"
+    );
+    assert_eq!(
+        render("[{{ '\u{2028} a\u{a0}b\u{3000}c\u{200b}\u{85}\n' | trim }}]"),
+        "[a\u{a0}b\u{3000}c\u{200b}]"
+    );
+    assert_eq!(
+        render(
+            "[{{ '\u{3001}hi\u{3002}' | trim('\u{3000}') }}]|\
+             [{{ '\u{3000}\u{3001}hi\u{3000}' | trim('\u{3000}') }}]|\
+             [{{ '日本日'.strip('日') }}]|[{{ 'éaé'.rstrip('é') }}]|[{{ '\n\nhi\n'.lstrip('\n') }}]"
+        ),
+        "[\u{3001}hi\u{3002}]|[\u{3001}hi]|[本]|[éa]|[hi\n]"
     );
 }
 
@@ -279,5 +345,351 @@ fn string_methods_negative_indexing_and_char_loops() {
              {% for ch in 'xyz' %}[{{ ch }}]{% endfor %}"
         ),
         "oh 2,4,2 a|b|c 2 val,val True,True a|b|c [a|b  c  ] [  a  b|c] bba,aaa x,y,z a-b-c [x][y][z]"
+    );
+}
+
+fn try_render(source: &str) -> Result<String, magnitude_templates::Error> {
+    let tmpl = Template::new(source, &Default::default())?;
+    tmpl.render(&Default::default(), 0)
+}
+
+#[test]
+fn arithmetic_traps_and_overflows_return_errors_instead_of_crashing() {
+    // Issue #482 PoC #1: division/modulo by zero in `is divisibleby`
+    assert!(try_render("{{ 7 is divisibleby 0 }}").is_err());
+    // INT64_MIN % -1 would trap with SIGFPE on x86_64 if unguarded
+    assert_eq!(
+        render("{{ -9223372036854775808 is divisibleby(-1) }}"),
+        "True"
+    );
+
+    // Binary `/` and `%` by zero
+    assert!(try_render("{{ 1 / 0 }}").is_err());
+    assert!(try_render("{{ 1 % 0 }}").is_err());
+
+    // Signed integer negation / abs overflow on INT64_MIN
+    assert!(try_render("{{ -(-9223372036854775808) }}").is_err());
+    assert!(try_render("{{ abs(-9223372036854775808) }}").is_err());
+    assert!(try_render("{{ (-9223372036854775808) | abs }}").is_err());
+
+    // Extreme slice steps must not overflow `i += step` into an infinite loop
+    assert_eq!(
+        render("{{ [1, 2, 3][0:3:9223372036854775807] | join(',') }}"),
+        "1"
+    );
+    assert_eq!(
+        render("{{ [1, 2, 3][2:0:-9223372036854775808] | join(',') }}"),
+        "3"
+    );
+}
+
+#[test]
+fn deeply_nested_and_malformed_templates_are_rejected_at_parse_time() {
+    // Issue #482 PoC #3: deeply nested parentheses
+    let deep_parens = format!("{{{{ {}1{} }}}}", "(".repeat(5000), ")".repeat(5000));
+    assert!(Template::new(&deep_parens, &Default::default()).is_err());
+
+    // Other recursive / chained AST depth vectors
+    let deep_lists = format!("{{{{ {}1{} }}}}", "[".repeat(500), "]".repeat(500));
+    let deep_dicts = format!("{{{{ {}1{} }}}}", "{'a':".repeat(500), "}".repeat(500));
+    let deep_ifs = format!(
+        "{}ok{}",
+        "{% if true %}".repeat(500),
+        "{% endif %}".repeat(500)
+    );
+    let deep_elifs = format!(
+        "{{% if false %}}0{}1{{% endif %}}",
+        "{% elif false %}0".repeat(500)
+    );
+    let deep_not = format!("{{{{ {}true }}}}", "not ".repeat(500));
+    let deep_ternary = format!("{{{{ {}1 }}}}", "0 if false else ".repeat(500));
+    let deep_add = format!("{{{{ 1{} }}}}", " + 1".repeat(5000));
+    let deep_calls = format!("{{{{ f{} }}}}", "()".repeat(500));
+    let deep_members = format!("{{{{ a{} }}}}", ".b".repeat(500));
+
+    for payload in [
+        deep_lists,
+        deep_dicts,
+        deep_ifs,
+        deep_elifs,
+        deep_not,
+        deep_ternary,
+        deep_add,
+        deep_calls,
+        deep_members,
+    ] {
+        assert!(
+            Template::new(&payload, &Default::default()).is_err(),
+            "expected parse rejection for payload of len {}",
+            payload.len()
+        );
+    }
+
+    // Malformed AST constructs must return errors instead of aborting on debug assertions
+    for malformed in [
+        "{% for 1 in [1] %}{% endfor %}",
+        "{% macro 1() %}{% endmacro %}",
+        "{{ 1 | 2 }}",
+        "{{ 1 is 2 }}",
+        "{{ f(1 = 2) }}",
+        "{{ 1 | f().x }}",
+        "{% filter 1 %}{% endfilter %}",
+        "{{ 'unterminated",
+        "{# unterminated comment",
+        "{{ } }}",
+    ] {
+        assert!(
+            Template::new(malformed, &Default::default()).is_err(),
+            "expected error for malformed template: {malformed}"
+        );
+    }
+}
+
+#[test]
+fn cyclic_values_and_runtime_recursion_return_errors_cleanly() {
+    // Issue #482 PoC #2: cyclic list rendered via gather_string_parts_recursive
+    assert!(try_render("{% set a = [1] %}{% do a.append(a) %}{{ a }}").is_err());
+    // Cyclic list/dict serialized via tojson / string / str (also exercises mark_used in caps_get)
+    assert!(try_render("{% set a = [1] %}{% do a.append(a) %}{{ a | tojson }}").is_err());
+    assert!(try_render("{% set a = [1] %}{% do a.append(a) %}{{ a | string }}").is_err());
+    assert!(try_render("{% set a = [1] %}{% do a.append(a) %}{{ str(a) }}").is_err());
+    assert!(try_render("{% set d = {} %}{% set d.self = d %}{{ d | tojson }}").is_err());
+    assert!(try_render("{% set d = {} %}{% set d.self = d %}{{ d | string }}").is_err());
+    assert!(try_render("{% set d = {} %}{% set d.self = d %}{{ str(d) }}").is_err());
+
+    // Self-recursive macro and mutual recursion through {% call %} / caller()
+    assert!(try_render("{% macro f() %}{{ f() }}{% endmacro %}{{ f() }}").is_err());
+    assert!(try_render(
+        "{% macro a() %}{{ caller() }}{% endmacro %}\
+         {% macro b() %}{% call a() %}{{ b() }}{% endcall %}{% endmacro %}\
+         {{ b() }}"
+    )
+    .is_err());
+
+    // Deeply nested non-cyclic tuple constructed iteratively via namespace:
+    // serialization fails cleanly and dropping the deep value chain does not overflow the stack.
+    assert!(try_render(
+        "{% set ns = namespace(t=(1, 0)) %}\
+         {% for i in range(400) %}{% set ns.t = (ns.t, 0) %}{% endfor %}\
+         {{ ns.t | tojson }}"
+    )
+    .is_err());
+    assert!(try_render(
+        "{% set ns = namespace(t=(1, 0)) %}\
+         {% for i in range(400) %}{% set ns.t = (ns.t, 0) %}{% endfor %}\
+         {{ ns.t }}"
+    )
+    .is_err());
+    assert_eq!(
+        render(
+            "{% set ns = namespace(t=(1, 0)) %}\
+             {% for i in range(400) %}{% set ns.t = (ns.t, 0) %}{% endfor %}\
+             {{ ns.t == ns.t }}"
+        ),
+        "False"
+    );
+
+    // Deeply nested JSON passed to from_json must be rejected before nlohmann builds a deep tree
+    assert!(try_render("{{ ('[' * 5000 + ']' * 5000) | from_json }}").is_err());
+
+    // Mutating probe inputs during caps_get inspection must not crash
+    assert!(Template::new("{% do messages.clear() %}", &Default::default()).is_err());
+}
+
+#[test]
+fn memory_and_cpu_exhaustion_payloads_are_bounded() {
+    // Issue #482 PoC #4: tojson with huge indent (32-bit overflow / multi-GB allocation)
+    assert!(try_render("{{ [[1]] | tojson(indent=2000000000) }}").is_err());
+    // Issue #482 item 4: huge range allocation
+    assert!(try_render("{{ range(0, 50000000) }}").is_err());
+
+    // Huge string repetition & exponential doubling
+    assert!(try_render("{{ 'a' * 1000000000 }}").is_err());
+    assert_eq!(render("{{ '' * 9000000000000 }}"), "");
+    assert!(try_render(
+        "{% set ns = namespace(s='a') %}\
+         {% for i in range(40) %}{% set ns.s = ns.s + ns.s %}{% endfor %}\
+         {{ ns.s }}"
+    )
+    .is_err());
+
+    // Exponential array doubling
+    assert!(try_render(
+        "{% set ns = namespace(a=[1]) %}\
+         {% for i in range(40) %}{% set ns.a = ns.a + ns.a %}{% endfor %}\
+         {{ ns.a | length }}"
+    )
+    .is_err());
+
+    // indent filter with huge or negative width
+    assert!(try_render("{{ 'a' | indent(2000000000) }}").is_err());
+    assert_eq!(render("{{ 'a' | indent(-5, first=true) }}"), "a");
+
+    // Quadratic replace expansion
+    assert!(try_render("{{ ('a' * 10000) | replace('a', 'b' * 10000) }}").is_err());
+
+    // Nested loop CPU exhaustion hits step budget
+    assert!(try_render(
+        "{% for i in range(5000) %}{% for j in range(5000) %}{% endfor %}{% endfor %}"
+    )
+    .is_err());
+}
+
+fn long_tool_call_request(calls: usize) -> magnitude_templates::Request {
+    let mut messages = vec![serde_json::json!({
+        "role": "user",
+        "content": "Run a sequence of diagnostic shell commands."
+    })];
+    for i in 1..=calls {
+        let tc_id = format!("call_bash_{i:04}");
+        messages.push(serde_json::json!({
+            "role": "assistant",
+            "content": null,
+            "tool_calls": [{
+                "id": tc_id,
+                "type": "function",
+                "function": {
+                    "name": "bash",
+                    "arguments": serde_json::json!({
+                        "command": format!("echo step_{i}"),
+                        "cwd": "/tmp"
+                    }).to_string()
+                }
+            }]
+        }));
+        messages.push(serde_json::json!({
+            "role": "tool",
+            "tool_call_id": tc_id,
+            "content": format!("step_{i}\n")
+        }));
+    }
+    let mut req = magnitude_templates::Request::new(messages, 946684800);
+    req.tools = vec![serde_json::json!({
+        "type": "function",
+        "function": {
+            "name": "bash",
+            "description": "Execute a shell command",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "command": {"type": "string"},
+                    "cwd": {"type": "string"}
+                },
+                "required": ["command"]
+            }
+        }
+    })];
+    req
+}
+
+#[test]
+fn long_tool_call_histories_render_without_hitting_step_limit() {
+    let special: magnitude_templates::SpecialTokens = [("bos_token", "<s>"), ("eos_token", "</s>")]
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .into();
+
+    // Muse-Glimmer-1.5 scans all messages and tool_calls per unnamed tool response (O(N^2)):
+    // verify 200, 400, and 600 sequential tool calls render cleanly.
+    let muse = Template::new(include_str!("assets/Muse-Glimmer-1.5-30B.jinja"), &special).unwrap();
+    for calls in [200, 400, 600] {
+        let req = long_tool_call_request(calls);
+        let prepared = muse
+            .prepare(&req)
+            .unwrap_or_else(|e| panic!("Muse-Glimmer-1.5 failed at {calls} tool calls: {e}"));
+        assert!(
+            prepared.description().prompt.contains(&format!("step_{calls}")),
+            "rendered prompt missing final tool result at {calls} calls"
+        );
+    }
+
+    // Other templates with quadratic message scans (Inkling 2, DeepSeek V3.2, Gemma 4)
+    // must also handle long tool-call transcripts cleanly.
+    let req_250 = long_tool_call_request(250);
+    for (name, source) in [
+        ("Inkling-2-Mini", include_str!("assets/Inkling-2-Mini.jinja")),
+        ("DeepSeek-V3.2", include_str!("assets/DeepSeek-V3.2.jinja")),
+        ("Gemma-4", include_str!("assets/gemma-4-12B-it.jinja")),
+    ] {
+        let tmpl = Template::new(source, &special).unwrap();
+        let prepared = tmpl
+            .prepare(&req_250)
+            .unwrap_or_else(|e| panic!("{name} failed at 250 tool calls: {e}"));
+        assert!(
+            prepared.description().prompt.contains("step_250"),
+            "{name} prompt missing final tool result"
+        );
+    }
+}
+
+#[test]
+fn runaway_loops_still_hit_step_ceiling_even_with_large_inputs() {
+    let tmpl = Template::new(
+        "{% for i in range(5000) %}{% for j in range(5000) %}{% endfor %}{% endfor %}",
+        &Default::default(),
+    )
+    .unwrap();
+
+    // Small/empty context trips at the base 2M step limit.
+    let err_small = tmpl.render(&Default::default(), 0).unwrap_err();
+    assert!(
+        err_small.message.contains("step limit (2000000)"),
+        "unexpected error for empty context: {}",
+        err_small.message
+    );
+
+    // Large context scales up to the 100M hard ceiling, still terminating cleanly.
+    let mut big_ctx = serde_json::Map::new();
+    big_ctx.insert(
+        "messages".into(),
+        serde_json::Value::Array(
+            (0..2000)
+                .map(|i| serde_json::json!({"role": "user", "content": format!("m{i}")}))
+                .collect(),
+        ),
+    );
+    let err_big = tmpl.render(&big_ctx, 0).unwrap_err();
+    assert!(
+        err_big.message.contains("step limit (100000000)"),
+        "unexpected error for large context: {}",
+        err_big.message
+    );
+}
+
+#[test]
+fn loop_scope_and_lazy_loop_variable_preserve_jinja_semantics() {
+    // Nested loops preserve outer loop metadata and loop variables after inner loops exit,
+    // including when an inner loop shadows `loop` or rebinds an outer variable.
+    assert_eq!(
+        render(
+            "{% set x = 'outer' %}\
+             {% for x in [1, 2] %}\
+               {{ loop.index }}:{{ x }}[\
+               {% for loop in ['a', 'b'] %}{{ loop }}{% endfor %}|\
+               {% for x in [9] %}{{ loop.first }}:{{ x }}{% endfor %}\
+               ]:{{ loop.last }}:{{ x }};\
+             {% endfor %}\
+             after={{ x }}"
+        ),
+        "1:1[ab|True:9]:False:1;2:2[ab|True:9]:True:2;after=outer"
+    );
+
+    // Shadowing `loop` with `{% set loop = ... %}` only affects the current iteration.
+    assert_eq!(
+        render(
+            "{% for x in [1, 2] %}\
+               {% if x == 1 %}{% set loop = 'custom' %}{{ loop }}{% else %}{{ loop.index }}{% endif %},\
+             {% endfor %}"
+        ),
+        "custom,2,"
+    );
+
+    // Macros and `{% call %}` blocks see the active loop object when invoked inside a loop.
+    assert_eq!(
+        render(
+            "{% macro show() %}{{ loop.index }}/{{ loop.length }}{% endmacro %}\
+             {% macro wrap() %}[{{ caller() }}]{% endmacro %}\
+             {% for x in ['a', 'b'] %}{{ show() }}{% call wrap() %}{{ loop.index0 }}{% endcall %};{% endfor %}"
+        ),
+        "1/2[0];2/2[1];"
     );
 }

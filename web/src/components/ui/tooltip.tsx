@@ -58,6 +58,7 @@ function ActionTooltip({
   label,
   trigger,
   disabled = false,
+  defaultOpen = false,
   side = "top",
   sideOffset,
   align,
@@ -66,12 +67,13 @@ function ActionTooltip({
   readonly label: ReactNode
   readonly trigger: ReactElement
   readonly disabled?: boolean
+  readonly defaultOpen?: boolean
 } & Pick<
   TooltipPrimitive.Positioner.Props,
   "align" | "alignOffset" | "side" | "sideOffset"
 >) {
   return (
-    <Tooltip disabled={disabled}>
+    <Tooltip disabled={disabled} defaultOpen={defaultOpen}>
       <TooltipTrigger render={trigger} />
       <TooltipContent
         side={side}

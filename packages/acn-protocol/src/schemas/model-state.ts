@@ -4,7 +4,7 @@ import {
   ProviderIdSchema,
   ProviderModelIdSchema,
   ReasoningEffortSchema,
-} from "@magnitudedev/ai/provider/model"
+} from "./model-ids"
 import { FSM } from "@magnitudedev/utils"
 import { HuggingFaceAccessSchema } from "./hugging-face"
 
@@ -92,12 +92,17 @@ export const ModelFailureSchema = Schema.Struct({
 })
 export type ModelFailure = typeof ModelFailureSchema.Type
 
+/** Which memory domain could not admit a model load. */
+export const MemoryShortageDomainSchema = Schema.Literal("gpu_memory", "system_memory", "storage")
+export type MemoryShortageDomain = typeof MemoryShortageDomainSchema.Type
+
 /** Why a model that fits the machine could not be given its memory. */
 export const MemoryShortageSchema = Schema.Union(
   /** Memory that cannot be moved is in the way. `availableBytes` is what a load may claim. */
   Schema.TaggedStruct("Blocked", {
     requiredBytes: NonNegativeSafeInteger,
     availableBytes: NonNegativeSafeInteger,
+    domain: Schema.optional(MemoryShortageDomainSchema),
   }),
 )
 export type MemoryShortage = typeof MemoryShortageSchema.Type
@@ -670,6 +675,7 @@ export const ModelAcquisitionFailureSchema = Schema.Union(
   }),
   Schema.TaggedStruct("SourceUnavailable", {}),
   Schema.TaggedStruct("HuggingFaceAccessRequired", { access: HuggingFaceAccessSchema }),
+  Schema.TaggedStruct("SourceAccessRefused", { message: NonEmptyString }),
   Schema.TaggedStruct("NetworkUnavailable", {}),
   Schema.TaggedStruct("ProxyAuthenticationRequired", {}),
   Schema.TaggedStruct("LocalStorageFailure", {}),
@@ -1226,6 +1232,9 @@ export type DrafterCandidateCategory = typeof DrafterCandidateCategorySchema.Typ
 export const DrafterLineageSchema = Schema.Literal("Exact", "Lineage", "Fingerprint", "None")
 export type DrafterLineage = typeof DrafterLineageSchema.Type
 
+export const DrafterWithheldReasonSchema = Schema.Literal("DoesNotFit")
+export type DrafterWithheldReason = typeof DrafterWithheldReasonSchema.Type
+
 export const DrafterCandidateSchema = Schema.Struct({
   category: DrafterCandidateCategorySchema,
   reference: DrafterReferenceSchema,
@@ -1237,6 +1246,7 @@ export const DrafterCandidateSchema = Schema.Struct({
   automatic: Schema.Boolean,
   onThisComputer: Schema.Boolean,
   method: Schema.optionalWith(SpeculativeMethodSchema, { as: "Option", exact: true }),
+  withheldReason: Schema.optional(DrafterWithheldReasonSchema),
 })
 export type DrafterCandidate = typeof DrafterCandidateSchema.Type
 
@@ -1262,6 +1272,61 @@ export const ContextChoiceSchema = Schema.Union(
   Schema.TaggedStruct("Fixed", { tokens: PositiveSafeInteger }),
 )
 export type ContextChoice = typeof ContextChoiceSchema.Type
+
+const finiteRange = (min: number, max: number) =>
+  Schema.Number.pipe(Schema.finite(), Schema.between(min, max))
+const finitePositiveUpTo = (max: number) =>
+  Schema.Number.pipe(Schema.finite(), Schema.greaterThan(0), Schema.lessThanOrEqualTo(max))
+
+/**
+ * Shared per-model sampling defaults applied by local inference APIs (Chat, `/v1/chat/completions`,
+ * `/anthropic/v1/messages`, `/v1/responses`) whenever a request omits a field.
+ */
+export const SamplingDefaultsSchema = Schema.Struct({
+  temperature: Schema.optionalWith(finiteRange(0, 2), { as: "Option", exact: true }),
+  topP: Schema.optionalWith(finitePositiveUpTo(1), { as: "Option", exact: true }),
+  topK: Schema.optionalWith(Schema.Number.pipe(Schema.int(), Schema.between(0, 1 << 24)), { as: "Option", exact: true }),
+  minP: Schema.optionalWith(finiteRange(0, 1), { as: "Option", exact: true }),
+  repetitionPenalty: Schema.optionalWith(finitePositiveUpTo(100), { as: "Option", exact: true }),
+  presencePenalty: Schema.optionalWith(finiteRange(-2, 2), { as: "Option", exact: true }),
+  frequencyPenalty: Schema.optionalWith(finiteRange(-2, 2), { as: "Option", exact: true }),
+})
+export type SamplingDefaults = typeof SamplingDefaultsSchema.Type
+export type SamplingDefaultKey = keyof SamplingDefaults
+
+export const SAMPLING_DEFAULT_KEYS: ReadonlyArray<SamplingDefaultKey> = [
+  "temperature",
+  "topP",
+  "topK",
+  "minP",
+  "repetitionPenalty",
+  "presencePenalty",
+  "frequencyPenalty",
+]
+
+export const EMPTY_SAMPLING_DEFAULTS: SamplingDefaults = {
+  temperature: Option.none(),
+  topP: Option.none(),
+  topK: Option.none(),
+  minP: Option.none(),
+  repetitionPenalty: Option.none(),
+  presencePenalty: Option.none(),
+  frequencyPenalty: Option.none(),
+}
+
+/** Engine standard defaults when neither the request nor the model specifies a value. */
+export const ENGINE_SAMPLING_DEFAULTS: Readonly<Record<SamplingDefaultKey, number>> = {
+  temperature: 1,
+  topP: 0.95,
+  topK: 20,
+  minP: 0,
+  repetitionPenalty: 1,
+  presencePenalty: 0,
+  frequencyPenalty: 0,
+}
+
+export const isEmptySamplingDefaults = (sampling: SamplingDefaults): boolean =>
+  SAMPLING_DEFAULT_KEYS.every((key) => Option.isNone(sampling[key]))
 
 /** How choosing a context rung changes the model's automatic drafter eligibility. */
 export const ContextDrafterEffectSchema = Schema.Union(
@@ -1315,9 +1380,6 @@ export type AttachedDrafter = typeof AttachedDrafterSchema.Type
 /** Which part of a model a targeted download fetches. */
 export const LocalModelPartSchema = Schema.Literal("Projector", "Drafter", "Update")
 export type LocalModelPart = typeof LocalModelPartSchema.Type
-
-export const DrafterWithheldReasonSchema = Schema.Literal("DoesNotFit", "NotFasterOnThisMachine")
-export type DrafterWithheldReason = typeof DrafterWithheldReasonSchema.Type
 
 /**
  * The single unified local model entity across Explore recommendations, added Hugging Face models,
@@ -1397,8 +1459,8 @@ export const LocalModelPreparationSchema = Schema.Struct({
 export type LocalModelPreparation = typeof LocalModelPreparationSchema.Type
 
 /**
- * `hidden` lists found models the user hid: custom models, and catalog models whose files are only in
- * an external location. They are never in `models` and never offered.
+ * `hidden` lists models on this computer the user hid from model selection (downloaded or found).
+ * Their files stay untouched; they are never in `models` and never offered in selection pickers.
  */
 export const LocalModelsStateSchema = Schema.Struct({
   preparation: LocalModelPreparationSchema,
@@ -1573,12 +1635,22 @@ export const CandidateInspectionUpdateSchema = Schema.Union(
 )
 export type CandidateInspectionUpdate = typeof CandidateInspectionUpdateSchema.Type
 
+/** A drafter bundled with a candidate target so context-rung previews account for its memory. */
+export const CandidateDrafterSchema = Schema.Struct({
+  reference: DrafterReferenceSchema,
+  method: SpeculativeMethodSchema,
+})
+export type CandidateDrafter = typeof CandidateDrafterSchema.Type
+
 /** What a drafter list is for: an existing model, or a candidate's chosen files. */
 export const DrafterTargetSchema = Schema.Union(
   Schema.TaggedStruct("Model", { modelId: ModelIdSchema }),
   Schema.TaggedStruct("Candidate", {
     source: CandidateSourceSchema,
     files: Schema.NonEmptyArray(NonEmptyString),
+    projector: Schema.optional(CandidateFileSchema),
+    drafter: Schema.optional(CandidateDrafterSchema),
+    context: Schema.optional(ContextChoiceSchema),
   }),
 )
 export type DrafterTarget = typeof DrafterTargetSchema.Type
@@ -1874,11 +1946,25 @@ export const LocalInferenceAcceleratorSchema = Schema.Struct({
     memoryDomainIds: Schema.Array(LocalInferenceMemoryDomainIdSchema),
   })),
 })
+export const LocalInferenceStoreMemoryLimitSchema = Schema.Struct({
+  maxBytes: Schema.optional(NonNegativeSafeInteger),
+  reserveBytes: Schema.optional(NonNegativeSafeInteger),
+})
+export type LocalInferenceStoreMemoryLimit = typeof LocalInferenceStoreMemoryLimitSchema.Type
+
 export const LocalInferenceMemoryDomainSchema = Schema.Struct({
   memoryDomainId: LocalInferenceMemoryDomainIdSchema,
   kind: Schema.Literal("System", "PhysicalDevice", "UnifiedMemory"),
   totalBytes: NonNegativeSafeInteger,
   availableBytes: Schema.optionalWith(NonNegativeSafeInteger, { as: "Option", exact: true }),
+  /** Effective allocation ceiling for Magnitude in this domain (after OS/driver and user limits). */
+  allocationCapacityBytes: Schema.optional(NonNegativeSafeInteger),
+  /** True when the OS, cgroup, or container bounds this store below its physical capacity. */
+  osLimited: Schema.optional(Schema.Boolean),
+  /** User-configured limit active on this domain, when set. */
+  configuredLimit: Schema.optional(LocalInferenceStoreMemoryLimitSchema),
+  /** Physical GPU identity owning this store, for discrete `PhysicalDevice` domains. */
+  physicalDeviceId: Schema.optional(LocalInferenceAcceleratorIdSchema),
 })
 /** The volume holding the model store: the bytes downloads may still write there, above its reserve. */
 export const LocalInferenceModelStorageSchema = Schema.Struct({
@@ -1917,6 +2003,8 @@ export const LocalInferenceHardwareSchema = Schema.Struct({
   /** The cores the engine's CPU pool runs on: the performance cores the service may run on, under its CPU quota. */
   cpuPoolCores: PositiveSafeInteger,
   totalSystemMemoryBytes: NonNegativeSafeInteger,
+  /** Stable GPU-addressable memory aperture of the active integrated GPU, when available. */
+  unifiedGpuCapacityBytes: Schema.optional(NonNegativeSafeInteger),
   accelerators: Schema.Array(LocalInferenceAcceleratorSchema),
   /** The primary active device: the one a resident model runs on, and otherwise the service's serving device. */
   activeDeviceId: LocalInferenceDeviceIdSchema,
@@ -1988,14 +2076,16 @@ export const RoomShortfallSchema = Schema.Struct({
 export type RoomShortfall = typeof RoomShortfallSchema.Type
 
 /**
- * The tested models in recommendation order, and the families Magnitude runs. The order and chosen rungs are final
- * only once `complete`: every rung of a listed model has been measured on this machine (`measured` of `rungs`), so
- * none is still counted as not fitting. Catalog entries no recommendation lists never hold it back. A rung is chosen
+ * The tested models in recommendation order, and the families Magnitude runs. The full order and every chosen rung are
+ * final once `complete` (`measured` of `rungs`); the top 3 Picks (and `roomShortfall`) are provably final earlier once
+ * `picksComplete` (every tie group from highest intelligence downward through at least 3 `meetsTarget` ladders has all
+ * rungs measured, or `complete` is true). Catalog entries no recommendation lists never hold it back. A rung is chosen
  * only with room to download it; `roomShortfall` names the first model that reaches the onboarding floor that would
  * lead instead, given more free disk.
  */
 export const RecommendationsSchema = Schema.Struct({
   complete: Schema.Boolean,
+  picksComplete: Schema.Boolean,
   measured: Schema.NonNegativeInt,
   rungs: Schema.NonNegativeInt,
   models: Schema.Array(RecommendedModelSchema),

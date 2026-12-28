@@ -1,8 +1,9 @@
 import { Option, Schema } from "effect"
 import { describe, expect, it } from "vitest"
-import { DrafterReferenceSchema } from "@magnitudedev/acn-protocol"
+import { DrafterReferenceSchema, type LocalInferenceHardware } from "@magnitudedev/acn-protocol"
 import { UnsupportedReason, type ModelAssessmentsSnapshot } from "@magnitudedev/icn-protocol/schemas"
 import { projectLocalModels, projectPresentLocalModel } from "./local-models"
+import { projectRecommendations } from "./recommendations"
 import { currentDownload, modelDownloadsFor } from "./custom-model-downloads"
 import type { ExploreModelSource, LocalModelSourcesState } from "./local-model-sources"
 import {
@@ -746,5 +747,84 @@ describe("local models state", () => {
       { _tag: "Unknown", kind: "SlidingWindowPattern", detail: "interleaved sliding window" },
       { _tag: "RopeScaling", kind: "longrope" },
     ]])
+  })
+
+  it("keeps an added NotInstalled Explore model Assessed and recommendations complete while installing, failed, or not installed", () => {
+    const modelId = "hf:owner/explore-GGUF/model-Q4_K_M.gguf"
+    const explore = exploreEntry(modelId, "explore-model", {
+      desired: {
+        metadata: {
+          format: "gguf",
+          architecture: "qwen35moe",
+          quantization: "q4_k_m",
+          quantizationName: "Q4_K_M",
+          storageBytes: 2_000,
+          maximumContextLength: Option.some(32_768),
+        },
+        profile: { contextLength: 32_768 },
+        speculativeMethod: Option.none(),
+      },
+      quant: {
+        repository: "owner/explore-GGUF",
+        revision: "rev1",
+        path: "model-Q4_K_M.gguf",
+        name: "Q4_K_M",
+        downloadBytes: 1_500,
+        projector: Option.none(),
+      },
+    })
+    const addedNotInstalled = customSource(nativeCustomModel({
+      modelId,
+      origin: { _tag: "Added", repository: "owner/explore-GGUF", commit: "rev1" },
+      sizeBytes: 0,
+      state: { _tag: "NotInstalled" },
+    }))
+    const hardware = {
+      modelStorage: Option.some({ freeBytes: 100_000 }),
+    } as unknown as LocalInferenceHardware
+
+    const projectWith = (downloads: Parameters<typeof projectLocalModels>[0]["downloads"], drafterWithheld = false) => {
+      const state = projectLocalModels({
+        source: { ...sources([addedNotInstalled]), exploreModels: [explore] },
+        assessment: assessments([modelId], drafterWithheld),
+        runtime: [],
+        config: customModelsConfig(),
+        downloads,
+      })
+      const recommendations = projectRecommendations({
+        models: state.models,
+        explore: [explore],
+        families: [],
+        hardware,
+        developerCountry: Option.none(),
+      })
+      return { row: state.models[0]!, recommendations }
+    }
+
+    const installing = projectWith([nativeDownload("d1", modelId, {
+      repository: "owner/explore-GGUF",
+      revision: "rev1",
+      path: "model-Q4_K_M.gguf",
+    }, { _tag: "Downloading", completedBytes: 500, totalBytes: 1_500, stage: "downloading", bytesPerSecond: 100 })])
+    expect(installing.row.acquisitionState._tag).toBe("Installing")
+    expect(installing.row.servingState._tag).toBe("Assessed")
+    expect(installing.recommendations.complete).toBe(true)
+
+    const failed = projectWith([nativeDownload("d1", modelId, {
+      repository: "owner/explore-GGUF",
+      revision: "rev1",
+      path: "model-Q4_K_M.gguf",
+    }, { _tag: "Failed", acknowledged: false, completedBytes: 500, totalBytes: 1_500, failure: { _tag: "NetworkUnavailable" } })])
+    expect(failed.row.acquisitionState._tag).toBe("InstallFailed")
+    expect(failed.row.servingState._tag).toBe("Assessed")
+    expect(failed.recommendations.complete).toBe(true)
+
+    const idle = projectWith([], true)
+    expect(idle.row.acquisitionState._tag).toBe("NotInstalled")
+    expect(idle.row.servingState._tag).toBe("Assessed")
+    if (idle.row.servingState._tag === "Assessed") {
+      expect(idle.row.servingState.metadata.storageBytes).toBe(1_500)
+    }
+    expect(idle.recommendations.complete).toBe(true)
   })
 })

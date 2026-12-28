@@ -21,9 +21,9 @@ use crate::programs::native_target_graph::{
     GatheredTable, PlannedWeights, StoredReadPorts, WeightPort, packed_weight, stored_table_rows, weight,
 };
 use crate::{NGramBinding, NGramGateForm, StateResourcePlan};
-use magnitude_family_contracts::{NGramHash, WeightKind, WeightScope};
+use magnitude_family_contracts::{InputBasis, NGramHash, WeightKind, WeightScope};
 use magnitude_kernels::{
-    ngram_add, ngram_gate, ngram_inject, ngram_rows, project_rows, stored_rows,
+    block_fwht_256, ngram_add, ngram_gate, ngram_inject, ngram_rows, project_rows, stored_rows,
 };
 use seismic::{Argument, Dim, Element, NativeGraph, NativePort, Table, WorkflowTensor};
 use std::sync::Arc;
@@ -31,6 +31,7 @@ use std::sync::Arc;
 pub(crate) struct NGramEntries<'a, G: GraphDraft + 'a> {
     pub rows: G::Binding<'a, ngram_rows::Entry>,
     pub stored: G::Binding<'a, stored_rows::Entry>,
+    pub rht: Option<G::Binding<'a, block_fwht_256::Entry>>,
     /// The key and value projections, by row range.
     pub key: G::Ranged<'a, project_rows::Entry>,
     pub value: G::Ranged<'a, project_rows::Entry>,
@@ -64,6 +65,7 @@ impl<'a> From<&'a NGramKernels> for NGramEntries<'a, NativeGraph> {
         Self {
             rows: &kernels.rows,
             stored: &kernels.stored,
+            rht: kernels.rht.as_ref(),
             key: &kernels.key,
             value: &kernels.value,
             gate: &kernels.gate,
@@ -79,6 +81,7 @@ impl<'a> From<&'a NGramKernels> for NGramEntries<'a, NativeGraph> {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct CheckedNGramEntries {
     stored: [(&'static str, Element); 2],
+    rht: Option<[(&'static str, Element); 1]>,
     key: [(&'static str, Element); 3],
     value: [(&'static str, Element); 3],
     norms: [(&'static str, Element); 1],
@@ -89,6 +92,7 @@ impl CheckedNGramEntries {
     pub(crate) fn new(binding: NGramBinding) -> Self {
         Self {
             stored: [("E", binding.table), ("A", binding.activation)],
+            rht: binding.input_basis.map(|_| [("A", binding.activation)]),
             key: [
                 ("A", binding.activation),
                 ("W", binding.key),
@@ -110,6 +114,7 @@ impl CheckedNGramEntries {
         NGramEntries {
             rows: G::bind(&[]),
             stored: G::bind(&self.stored),
+            rht: self.rht.as_ref().map(|rht| G::bind(&rht[..])),
             key: G::bind_ranged(&self.key),
             value: G::bind_ranged(&self.value),
             gate: G::bind(&self.norms),
@@ -139,6 +144,10 @@ pub(crate) struct NGramTopology<R = Argument<f64>, T = Table> {
     pub controls: ControlSource,
     /// The token window's element, and the convolution window's.
     pub windows: (Element, Option<Element>),
+    /// Active input-basis rotation when `key` or `value` is a trellis weight.
+    pub input_basis: Option<InputBasis>,
+    pub key_rht: bool,
+    pub value_rht: bool,
 }
 
 /// The n-gram hash's tables, as `ngram_rows` reads them, each sized by the
@@ -175,6 +184,9 @@ impl<R, T> NGramTopology<R, T> {
             epsilon: self.epsilon,
             controls: self.controls,
             windows: self.windows,
+            input_basis: self.input_basis,
+            key_rht: self.key_rht,
+            value_rht: self.value_rht,
         }
     }
 }
@@ -193,6 +205,9 @@ impl<R, T> Numbers<R> for NGramTopology<R, T> {
             epsilon: f(self.epsilon),
             controls: self.controls,
             windows: self.windows,
+            input_basis: self.input_basis,
+            key_rht: self.key_rht,
+            value_rht: self.value_rht,
         }
     }
 }
@@ -244,7 +259,7 @@ pub(crate) fn split(
     component_index: usize,
     controls: ControlSource,
 ) -> Result<(NGramTopology<f64, Arc<[u8]>>, NGramNumbers<u64>), GraphError> {
-    if crate::planning::NGramRowRule::of(hash) != binding.rule {
+    if crate::planning::NGramRowRule::of(hash, binding.rule.media_blocking != 0) != binding.rule {
         return Err("the n-gram row rule disagrees with its binding".into());
     }
     let (elements, numbers) = match binding.convolution {
@@ -282,6 +297,9 @@ pub(crate) fn split(
             epsilon: f64::from(epsilon),
             controls,
             windows: elements,
+            input_basis: binding.input_basis,
+            key_rht: binding.input_basis.is_some() && binding.key.is_trellis(),
+            value_rht: binding.input_basis.is_some() && binding.value.is_trellis(),
         },
         NGramNumbers { rows, slots, hidden: binding.hidden, width: binding.width, banks, slab_banks, token, window },
     ))
@@ -325,6 +343,7 @@ pub(crate) fn ngram<'a, G: GraphDraft + 'a>(
     constants: &mut Vec<GraphConstant>,
     residual: &WorkflowTensor,
     controls: Option<&RecurrentControlPorts>,
+    media_mask: Option<&WorkflowTensor>,
 ) -> Result<(WorkflowTensor, NGramPorts), GraphError> {
     let rows = &numbers.rows;
     let (s, h) = (Dim::from(topology.streams), &numbers.hidden);
@@ -400,12 +419,20 @@ pub(crate) fn ngram<'a, G: GraphDraft + 'a>(
             })
         }
     };
+    let media_mask = if rule.media_blocking != 0 {
+        media_mask
+            .cloned()
+            .ok_or("blocking n-gram input requires a media_mask port")?
+    } else {
+        GraphConstant::empty_of(graph, Element::i32(), &[0], constants)?
+    };
     let table_rows = graph
         .enqueue(
             entries.rows,
             &table_dimensions,
             ngram_rows::WorkflowArgs {
                 tokens: tokens.tensor().into(),
+                media_mask: (&media_mask).into(),
                 multipliers: rule_tables[0].port().tensor().into(),
                 sizes: rule_tables[1].port().tensor().into(),
                 offsets: rule_tables[2].port().tensor().into(),
@@ -426,7 +453,7 @@ pub(crate) fn ngram<'a, G: GraphDraft + 'a>(
 
     // Read and decode them: one table row of `width` per head, a batch
     // row's heads one after another.
-    let mut table = GatheredTable::of(graph, load, scope, WeightKind::NGramTable, weights)?;
+    let mut table = GatheredTable::of(graph, load, scope, WeightKind::NGramTable, weights, constants)?;
     let (decoded, table_ports) = stored_table_rows(
         graph,
         entries.stored,
@@ -461,12 +488,38 @@ pub(crate) fn ngram<'a, G: GraphDraft + 'a>(
             weight(graph, WeightKind::NGramConvolution)?,
         )),
     };
+    let decoded_rot = match (topology.input_basis, entries.rht) {
+        (Some(basis), Some(rht_entry)) => {
+            let (seed, layer, role) = basis.dense_fwht_args();
+            Some(crate::operators::routed::graph::apply_rht_2d(
+                graph,
+                rht_entry,
+                &decoded,
+                rows,
+                &embedding,
+                seed.into(),
+                layer.into(),
+                role,
+            )?)
+        }
+        (None, None) => None,
+        _ => return Err("n-gram rht entries disagree with its input basis".into()),
+    };
     let mut project = |graph: &mut G,
                        entry: G::Ranged<'a, project_rows::Entry>,
                        kind: WeightKind,
                        outputs: Dim,
+                       rotated: bool,
                        constants: &mut Vec<GraphConstant>| {
         let projection = packed_weight(graph, load, scope, kind, weights, constants)?;
+        let source: seismic::WorkflowTensorRef<'_> = if rotated {
+            decoded_rot
+                .as_ref()
+                .ok_or("n-gram rotated projection missing rotated decoded buffer")?
+                .into()
+        } else {
+            (&decoded).into()
+        };
         graph
             .enqueue(
                 G::pick(entry, rows),
@@ -479,7 +532,7 @@ pub(crate) fn ngram<'a, G: GraphDraft + 'a>(
                     ("WB", projection.operands.bound.extent.clone()),
                 ],
                 project_rows::WorkflowArgs {
-                    source: (&decoded).into(),
+                    source,
                     weight: (&projection.weight).into(),
                     weight_bound: (&projection.operands.bound.tensor).into(),
                     weight_scale: (&projection.operands.scale.tensor).into(),
@@ -487,12 +540,18 @@ pub(crate) fn ngram<'a, G: GraphDraft + 'a>(
             )
             .map(|result| result.value)
     };
-    let key = project(graph, entries.key, WeightKind::NGramKey, &s * h, constants)?;
-    let value = project(graph, entries.value, WeightKind::NGramValue, h.clone(), constants)?;
+    let key = project(graph, entries.key, WeightKind::NGramKey, &s * h, topology.key_rht, constants)?;
+    let value = project(graph, entries.value, WeightKind::NGramValue, h.clone(), topology.value_rht, constants)?;
     let scales = graph
         .enqueue(
             entries.gate,
-            &[("M", rows), ("H", h), ("S", &s), ("PR", &Dim::from(gate_form))],
+            &[
+                ("M", rows),
+                ("H", h),
+                ("S", &s),
+                ("PR", &Dim::from(gate_form)),
+                ("NM", &Dim::from(rule.media_blocking)),
+            ],
             ngram_gate::WorkflowArgs {
                 hidden: (&residual.reshape(&[rows, &s, h])).into(),
                 key: (&key.reshape(&[rows, &s, h])).into(),
@@ -500,6 +559,7 @@ pub(crate) fn ngram<'a, G: GraphDraft + 'a>(
                 key_norm: (&key_norm).into(),
                 query_norm: (&query_norm).into(),
                 form: (&form).into(),
+                media_mask: (&media_mask).into(),
                 epsilon: topology.epsilon.f32(),
             },
         )?

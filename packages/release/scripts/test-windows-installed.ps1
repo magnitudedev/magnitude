@@ -1,10 +1,16 @@
 param(
   [Parameter(Mandatory = $true)][string]$Directory,
   [Parameter(Mandatory = $true)][string]$Version,
+  [ValidateSet('windows-x64-msvc', 'windows-arm64-msvc')][string]$HostId = 'windows-x64-msvc',
   [switch]$RequireSignature
 )
 $ErrorActionPreference = 'Stop'
 $Directory = [IO.Path]::GetFullPath($Directory)
+if (-not $PSBoundParameters.ContainsKey('HostId') -and
+    (Test-Path -LiteralPath (Join-Path $Directory 'desktop-windows-arm64-msvc.artifact.json') -PathType Leaf) -and
+    -not (Test-Path -LiteralPath (Join-Path $Directory 'desktop-windows-x64-msvc.artifact.json') -PathType Leaf)) {
+  $HostId = 'windows-arm64-msvc'
+}
 $installation = Join-Path $env:LOCALAPPDATA 'Programs\Magnitude'
 if (Test-Path -LiteralPath $installation) { throw 'Installed acceptance requires a disposable Windows consumer without Magnitude installed.' }
 if ($RequireSignature -and [string]::IsNullOrWhiteSpace($env:MAGNITUDE_WINDOWS_PUBLISHER)) { throw 'Missing expected Windows publisher.' }
@@ -17,8 +23,8 @@ function AssertSignature([string]$Path, [switch]$AllowMicrosoftRuntime, [switch]
     throw "Invalid or untimestamped Authenticode signature: $Path (status=$($signature.Status))"
   }
   $signer = $signature.SignerCertificate.GetNameInfo([Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false)
-  if ($AllowMicrosoftRuntime -and [IO.Path]::GetFileName($Path) -match '^(msvcp140|vcruntime140(_1)?)\.dll$' -and
-      $signer -ceq 'Microsoft Windows Software Compatibility Publisher') {
+  if ($AllowMicrosoftRuntime -and [IO.Path]::GetFileName($Path) -match '^(msvcp140(_[12]|_atomic_wait|_codecvt_ids)?|vcruntime140(_1|_threads)?|concrt140)\.dll$' -and
+      $signer -cmatch '^(Microsoft Windows( Software Compatibility Publisher)?|Microsoft Corporation)$') {
     return
   }
   if ($AllowTrustedVendor -and $signer -cmatch '^Microsoft Windows') {
@@ -29,8 +35,9 @@ function AssertSignature([string]$Path, [switch]$AllowMicrosoftRuntime, [switch]
   }
 }
 
-$record = Get-Content -Raw -LiteralPath (Join-Path $Directory 'desktop-windows-x64-msvc.artifact.json') | ConvertFrom-Json
-if ($record.id -ne 'desktop-windows-x64-msvc' -or $record.filename -ne [IO.Path]::GetFileName($record.filename)) {
+$desktopId = "desktop-$HostId"
+$record = Get-Content -Raw -LiteralPath (Join-Path $Directory "$desktopId.artifact.json") | ConvertFrom-Json
+if ($record.id -ne $desktopId -or $record.filename -ne [IO.Path]::GetFileName($record.filename)) {
   throw 'Unexpected installer artifact identity.'
 }
 $installer = Join-Path $Directory $record.filename
@@ -78,12 +85,22 @@ $scratch = Join-Path ([IO.Path]::GetTempPath()) ('magnitude-installed-consumer-'
 New-Item -ItemType Directory $scratch | Out-Null
 try {
   foreach ($kind in @('cli', 'acn', 'icn-base')) {
-    & tar.exe -xzf (Join-Path $Directory "magnitude-$kind-windows-x64-msvc.tar.gz") -C $scratch
+    & tar.exe -xzf (Join-Path $Directory "magnitude-$kind-$HostId.tar.gz") -C $scratch
     if ($LASTEXITCODE -ne 0) { throw "Could not extract accepted $kind archive." }
   }
   $engine = Join-Path $scratch 'bin\magnitude-inference.exe'
   if (!(Test-Path -LiteralPath $engine -PathType Leaf)) { throw 'Missing accepted inference executable.' }
   AssertSignature $engine
+  # MSVC CRT DLLs must be app-local beside magnitude-inference.exe in bin\ so the Windows PE loader
+  # binds them ahead of any older copy in System32 (PATH is searched after System32).
+  foreach ($requiredCrt in @('msvcp140.dll', 'vcruntime140.dll')) {
+    if (!(Test-Path -LiteralPath (Join-Path $scratch "bin\$requiredCrt") -PathType Leaf)) {
+      throw "Missing app-local MSVC runtime library beside magnitude-inference.exe: bin\$requiredCrt"
+    }
+  }
+  foreach ($library in Get-ChildItem -LiteralPath (Join-Path $scratch 'bin') -Filter '*.dll' -File) {
+    AssertSignature $library.FullName -AllowMicrosoftRuntime
+  }
   foreach ($library in Get-ChildItem -LiteralPath (Join-Path $scratch 'runtime') -Filter '*.dll' -File) {
     # NVIDIA publishes the NVRTC redistributable without Authenticode signatures; the build
     # verifies its pinned archive digest and ships the libraries unmodified.

@@ -36,8 +36,12 @@ impl ElementUseSet {
     ) {
         if let Elem::Param(parameter) = element {
             let uses = self.entry(parameter);
-            uses.component_read = true;
-            uses.integer_code_read |= component.requires_integer_code();
+            if component.requires_packed() {
+                uses.component_read = true;
+                uses.integer_code_read |= component.requires_integer_code();
+            } else {
+                uses.decoded_read = true;
+            }
         }
     }
 

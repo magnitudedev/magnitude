@@ -10,6 +10,7 @@ use super::ranked;
 
 pub const SOFTMAX: i32 = 0;
 pub const SIGMOID: i32 = 1;
+pub const SIGMOID_LOGIT_BIAS: i32 = 3;
 
 pub const SUM: i32 = 1;
 pub const SUM_PLUS_EPSILON: i32 = 2;
@@ -31,7 +32,7 @@ pub fn scores(function: i32, values: &mut [f32]) {
                 *value /= total;
             }
         }
-        SIGMOID => {
+        SIGMOID | SIGMOID_LOGIT_BIAS => {
             for value in values.iter_mut() {
                 *value = 1.0 / (1.0 + (-*value).exp());
             }
@@ -57,12 +58,20 @@ pub fn normalized(normalization: i32, weight: f32, denominator: f32, epsilon: f3
 }
 
 /// Selects K = `routes.len()` experts of one row from its `scores` and the
-/// selection `bias`: ranked on score + bias (`ranked::rank`), rank r stored
-/// at slot K - 1 - r with its unbiased score in `weights`. `order` is E
-/// scratch indices.
+/// selection `bias`: ranked on `rank_values` + bias (`ranked::rank`, where
+/// `rank_values` is `scores` for codes 0/1/2 and raw logits for code 3), rank
+/// r stored at slot K - 1 - r with its unbiased score in `weights`. `order`
+/// is E scratch indices.
 #[inline(always)]
-pub fn top_k(scores: &[f32], bias: impl Fn(usize) -> f32, order: &mut [u32], routes: &mut [i32], weights: &mut [f32]) {
-    ranked::rank(order, |expert| scores[expert] + bias(expert));
+pub fn top_k(
+    rank_values: &[f32],
+    scores: &[f32],
+    bias: impl Fn(usize) -> f32,
+    order: &mut [u32],
+    routes: &mut [i32],
+    weights: &mut [f32],
+) {
+    ranked::rank(order, |expert| rank_values[expert] + bias(expert));
     let k = routes.len();
     for (rank, expert) in order[..k].iter().enumerate() {
         routes[k - 1 - rank] = *expert as i32;

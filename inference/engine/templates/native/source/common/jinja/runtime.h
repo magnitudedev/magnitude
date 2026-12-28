@@ -52,8 +52,108 @@ void enable_debug(bool enable);
 using visitor_pair = std::pair<std::string, std::vector<statement *>>;
 using visitor_fn = std::function<void(bool, statement *, std::vector<visitor_pair>)>;
 
+struct exec_state {
+    size_t depth = 0;
+    size_t steps = 0;
+    size_t max_depth = JINJA_RECURSIVE_LIMIT;
+    size_t max_steps = JINJA_DEFAULT_MAX_STEPS;
+    size_t max_output_bytes = JINJA_DEFAULT_MAX_OUTPUT_BYTES;
+    size_t max_collection_size = JINJA_DEFAULT_MAX_COLLECTION_SIZE;
+    bool fixed_max_steps = false;
+
+    void set_fixed_max_steps(size_t limit) {
+        max_steps = limit;
+        fixed_max_steps = true;
+    }
+
+    // Scale step budget with input size so legitimate quadratic message scans
+    // (e.g. tool-call lookup over long agent histories) succeed, while tiny or
+    // crafted inputs remain tightly bounded and runaway loops still hit a hard ceiling.
+    void scale_step_budget(size_t max_array_len, size_t total_nodes) {
+        if (fixed_max_steps) {
+            return;
+        }
+        uint64_t quad = 0;
+        if (max_array_len > 0) {
+            const uint64_t n = static_cast<uint64_t>(max_array_len);
+            if (n > JINJA_MAX_STEPS_CEILING / 64 / n) {
+                quad = JINJA_MAX_STEPS_CEILING;
+            } else {
+                quad = 64ULL * n * n;
+            }
+        }
+        uint64_t linear = 0;
+        if (total_nodes > 0) {
+            const uint64_t k = static_cast<uint64_t>(total_nodes);
+            if (k > JINJA_MAX_STEPS_CEILING / 128) {
+                linear = JINJA_MAX_STEPS_CEILING;
+            } else {
+                linear = 128ULL * k;
+            }
+        }
+        uint64_t budget = static_cast<uint64_t>(JINJA_DEFAULT_MAX_STEPS);
+        if (quad >= JINJA_MAX_STEPS_CEILING - budget) {
+            budget = JINJA_MAX_STEPS_CEILING;
+        } else {
+            budget += quad;
+        }
+        if (linear >= JINJA_MAX_STEPS_CEILING - budget) {
+            budget = JINJA_MAX_STEPS_CEILING;
+        } else {
+            budget += linear;
+        }
+        if (budget > max_steps) {
+            max_steps = static_cast<size_t>(budget);
+        }
+    }
+
+    void check_step(size_t cost = 1) {
+        if (cost > max_steps || steps > max_steps - cost) {
+            throw std::runtime_error("template execution exceeded step limit (" + std::to_string(max_steps) + ")");
+        }
+        steps += cost;
+    }
+    void check_output_bytes(size_t bytes) const {
+        if (bytes > max_output_bytes) {
+            throw std::runtime_error("template output exceeded byte limit (" + std::to_string(max_output_bytes) + ")");
+        }
+    }
+    void check_collection_size(size_t count) const {
+        if (count > max_collection_size) {
+            throw std::runtime_error("template collection exceeded size limit (" + std::to_string(max_collection_size) + ")");
+        }
+    }
+};
+
+// Lazy state for a `for` loop's `loop` variable, materialized only if the body reads `loop`.
+struct active_loop_state {
+    const std::vector<value> * items = nullptr;
+    size_t index = 0;
+    value materialized;
+
+    value & materialize() {
+        if (!materialized) {
+            auto loop_obj = mk_val<value_object>();
+            loop_obj->has_builtins = false; // loop object has no builtins
+            const size_t len = items->size();
+            loop_obj->insert("index", mk_val<value_int>(index + 1));
+            loop_obj->insert("index0", mk_val<value_int>(index));
+            loop_obj->insert("revindex", mk_val<value_int>(len - index));
+            loop_obj->insert("revindex0", mk_val<value_int>(len - index - 1));
+            loop_obj->insert("first", mk_val<value_bool>(index == 0));
+            loop_obj->insert("last", mk_val<value_bool>(index == len - 1));
+            loop_obj->insert("length", mk_val<value_int>(len));
+            loop_obj->insert("previtem", index > 0 ? (*items)[index - 1] : mk_val<value_undefined>("previtem"));
+            loop_obj->insert("nextitem", index < len - 1 ? (*items)[index + 1] : mk_val<value_undefined>("nextitem"));
+            materialized = std::move(loop_obj);
+        }
+        return materialized;
+    }
+};
+
 struct context {
     std::shared_ptr<std::string> src; // for debugging; use shared_ptr to avoid copying on scope creation
+    std::shared_ptr<exec_state> state; // shared across child/macro/caller scopes for unified depth & budget limits
     std::time_t current_time; // for functions that need current time
 
     bool is_get_stats = false; // whether to collect stats
@@ -61,7 +161,9 @@ struct context {
     visitor_fn visitor;
 
     // src is optional, used for error reporting
-    context(std::string src = "") : src(std::make_shared<std::string>(std::move(src))) {
+    context(std::string src = "")
+        : src(std::make_shared<std::string>(std::move(src))),
+          state(std::make_shared<exec_state>()) {
         env.reserve(16);
         auto v_true  = mk_val<value_bool>(true);
         auto v_false = mk_val<value_bool>(false);
@@ -78,21 +180,35 @@ struct context {
 
     context(const context & parent)
         : src(parent.src),
+          state(parent.state),
           current_time(parent.current_time),
           is_get_stats(parent.is_get_stats),
-          env(parent.env) {}
+          env(parent.env) {
+        if (parent.active_loop && !parent.active_loop_shadowed) {
+            env["loop"] = parent.active_loop->materialize();
+        }
+    }
 
     value * find_val(const std::string & name) {
+        if (active_loop && !active_loop_shadowed && name == "loop") {
+            return &active_loop->materialize();
+        }
         auto it = env.find(name);
         return it == env.end() ? nullptr : &it->second;
     }
 
     value get_val(const std::string & name) {
+        if (active_loop && !active_loop_shadowed && name == "loop") {
+            return active_loop->materialize();
+        }
         auto it = env.find(name);
         return it == env.end() ? mk_val<value_undefined>(name) : it->second;
     }
 
     void set_val(const std::string & name, const value & val) {
+        if (active_loop && name == "loop") {
+            active_loop_shadowed = true;
+        }
         if (iteration_assignments) {
             auto it = env.find(name);
             iteration_assignments->emplace_back(name, it != env.end() ? it->second : nullptr);
@@ -105,6 +221,24 @@ struct context {
             env[name] = val;
         }
     }
+
+    value save_env_binding(const std::string & name) const {
+        auto it = env.find(name);
+        return it != env.end() ? it->second : nullptr;
+    }
+
+    void restore_env_binding(const std::string & name, value prev) {
+        if (prev) {
+            env[name] = std::move(prev);
+        } else {
+            env.erase(name);
+        }
+    }
+
+    // Active `for` loop state for lazy `loop` object creation. Null outside a loop body;
+    // a copied context materializes `loop` into its own `env` and starts with null.
+    mutable active_loop_state * active_loop = nullptr;
+    bool active_loop_shadowed = false;
 
     // Each assignment made while a loop iteration runs, with the value its name had (null when it
     // had none), so the iteration's scope ends with it: Jinja gives every iteration of a loop body
@@ -127,6 +261,9 @@ struct context {
         auto obj = mk_val<value_object>();
         for (const auto & pair : env) {
             obj->insert(pair.first, pair.second);
+        }
+        if (active_loop && !active_loop_shadowed) {
+            obj->insert("loop", active_loop->materialize());
         }
         printf("Context Variables:\n%s\n", value_to_json(obj, 2).c_str());
     }
@@ -169,13 +306,17 @@ private:
 template<typename T>
 static void chk_type(const statement_ptr & ptr) {
     if (!ptr) return; // Allow null for optional fields
-    assert(dynamic_cast<T *>(ptr.get()) != nullptr);
+    if (dynamic_cast<T *>(ptr.get()) == nullptr) {
+        throw std::runtime_error("Unexpected AST node type: " + ptr->type());
+    }
 }
 
 template<typename T, typename U>
 static void chk_type(const statement_ptr & ptr) {
     if (!ptr) return;
-    assert(dynamic_cast<T *>(ptr.get()) != nullptr || dynamic_cast<U *>(ptr.get()) != nullptr);
+    if (dynamic_cast<T *>(ptr.get()) == nullptr && dynamic_cast<U *>(ptr.get()) == nullptr) {
+        throw std::runtime_error("Unexpected AST node type: " + ptr->type());
+    }
 }
 
 // Base Types
@@ -586,11 +727,11 @@ struct select_expression : public expression {
     }
     std::string type() const override { return "SelectExpression"; }
     value execute_impl(context & ctx) override {
-        auto predicate = test->execute_impl(ctx);
+        auto predicate = test->execute(ctx);
         if (!predicate->as_bool()) {
             return mk_val<value_undefined>();
         }
-        return lhs->execute_impl(ctx);
+        return lhs->execute(ctx);
     }
     void visit(context & ctx) override {
         ctx.visitor(false, this, {
@@ -771,20 +912,38 @@ struct rethrown_exception : public std::exception {
 
 //////////////////////
 
-static void gather_string_parts_recursive(const value & val, value_string & parts) {
+static void gather_string_parts_recursive(const value & val, value_string & parts, size_t & total_bytes, size_t max_bytes, int depth = 0) {
+    if (depth > JINJA_RECURSIVE_LIMIT) {
+        throw std::runtime_error("maximum recursion depth exceeded");
+    }
     // TODO: probably allow print value_none as "None" string? currently this breaks some templates
     if (is_val<value_string>(val)) {
         const auto & str_val = cast_val<value_string>(val)->val_str;
+        const size_t add = str_val.length();
+        if (add > max_bytes || total_bytes > max_bytes - add) {
+            throw std::runtime_error("template output exceeded byte limit (" + std::to_string(max_bytes) + ")");
+        }
+        total_bytes += add;
         parts->val_str.append(str_val);
     } else if (is_val<value_int>(val) || is_val<value_float>(val) || is_val<value_bool>(val)) {
         std::string str_val = val->as_string().str();
+        const size_t add = str_val.size();
+        if (add > max_bytes || total_bytes > max_bytes - add) {
+            throw std::runtime_error("template output exceeded byte limit (" + std::to_string(max_bytes) + ")");
+        }
+        total_bytes += add;
         parts->val_str.append(str_val);
     } else if (is_val<value_array>(val)) {
         const auto & items = cast_val<value_array>(val)->as_array();
         for (const auto & item : items) {
-            gather_string_parts_recursive(item, parts);
+            gather_string_parts_recursive(item, parts, total_bytes, max_bytes, depth + 1);
         }
     }
+}
+
+static void gather_string_parts_recursive(const value & val, value_string & parts) {
+    size_t total_bytes = parts->val_str.length();
+    gather_string_parts_recursive(val, parts, total_bytes, JINJA_DEFAULT_MAX_OUTPUT_BYTES, 0);
 }
 
 static std::string render_string_parts(const value_string & parts) {
@@ -808,9 +967,10 @@ struct runtime {
         return results;
     }
 
-    static value_string gather_string_parts(const value & val) {
+    static value_string gather_string_parts(const value & val, size_t max_bytes = JINJA_DEFAULT_MAX_OUTPUT_BYTES) {
         value_string parts = mk_val<value_string>();
-        gather_string_parts_recursive(val, parts);
+        size_t total_bytes = 0;
+        gather_string_parts_recursive(val, parts, total_bytes, max_bytes, 0);
         // join consecutive parts with the same type
         auto & p = parts->val_str.parts;
         if (p.empty()) {

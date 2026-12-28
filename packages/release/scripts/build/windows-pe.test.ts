@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterEach, describe, expect, it } from "vitest"
-import { inspectWindowsPeBuffer, verifyWindowsPeBinary } from "./windows-pe"
+import { inspectWindowsPeBuffer, verifyWindowsPeBinary, type WindowsPeArchitecture } from "./windows-pe"
 
 const tempRoots: string[] = []
 
@@ -27,17 +27,30 @@ const makeVersionString = (key: string, value: string): Buffer => {
   return out
 }
 
+const MACHINE_FOR_ARCH: Record<WindowsPeArchitecture, number> = {
+  x86: 0x014c,
+  x64: 0x8664,
+  arm64: 0xaa64,
+}
+
 const buildSyntheticPe = (options: {
+  readonly architecture?: WindowsPeArchitecture
+  readonly machine?: number
+  readonly magic?: number
   readonly signed?: boolean
   readonly rsrc?: Buffer
   readonly bun?: Buffer
 } = {}): Buffer => {
+  const architecture = options.architecture ?? "x64"
+  const isPe32Plus = options.magic !== undefined ? options.magic === 0x20b : architecture !== "x86"
+  const magic = options.magic ?? (isPe32Plus ? 0x20b : 0x10b)
+  const machine = options.machine ?? MACHINE_FOR_ARCH[architecture]
   const sections: Array<{ readonly name: string; readonly data: Buffer }> = []
   if (options.rsrc) sections.push({ name: ".rsrc", data: options.rsrc })
   if (options.bun) sections.push({ name: ".bun", data: options.bun })
 
   const peOff = 0x80
-  const optHeaderSize = 240 // PE32+ with 16 data directories
+  const optHeaderSize = isPe32Plus ? 240 : 224 // PE32+ / PE32 with 16 data directories
   const secTableOff = peOff + 24 + optHeaderSize
   let cursor = Math.max(0x400, align4(secTableOff + sections.length * 40))
 
@@ -58,16 +71,18 @@ const buildSyntheticPe = (options: {
   buf[3] = 0x00
   buf.writeUInt32LE(peOff, 0x3c)
   buf.writeUInt32LE(0x00004550, peOff) // PE\0\0
-  buf.writeUInt16LE(0x8664, peOff + 4) // x64
+  buf.writeUInt16LE(machine, peOff + 4)
   buf.writeUInt16LE(sectionRecords.length, peOff + 6)
   buf.writeUInt16LE(optHeaderSize, peOff + 20)
 
   const optOff = peOff + 24
-  buf.writeUInt16LE(0x20b, optOff) // PE32+
-  buf.writeUInt32LE(16, optOff + 108) // NumberOfRvaAndSizes
+  buf.writeUInt16LE(magic, optOff)
+  const numRvaOff = optOff + (isPe32Plus ? 108 : 92)
+  const ddOff = optOff + (isPe32Plus ? 112 : 96)
+  buf.writeUInt32LE(16, numRvaOff) // NumberOfRvaAndSizes
   if (options.signed) {
-    buf.writeUInt32LE(certOff, optOff + 112 + 4 * 8)
-    buf.writeUInt32LE(certSize, optOff + 112 + 4 * 8 + 4)
+    buf.writeUInt32LE(certOff, ddOff + 4 * 8)
+    buf.writeUInt32LE(certSize, ddOff + 4 * 8 + 4)
   }
 
   for (const [i, sec] of sectionRecords.entries()) {
@@ -148,5 +163,52 @@ describe("Windows PE binary hygiene validator", () => {
       .rejects.toThrow("invalid VS_VERSION_INFO InternalName")
     await expect(verifyWindowsPeBinary(file, { requireManifest: true }))
       .rejects.toThrow("missing an embedded Windows application manifest")
+  })
+
+  it.each([
+    { architecture: "x86" as const, machine: 0x014c },
+    { architecture: "x64" as const, machine: 0x8664 },
+    { architecture: "arm64" as const, machine: 0xaa64 },
+  ])("distinguishes COFF Machine $machine as $architecture (including embedded .bun PEs)", async ({ architecture }) => {
+    const embedded = buildSyntheticPe({ architecture, signed: true })
+    const binary = buildSyntheticPe({
+      architecture,
+      signed: true,
+      bun: Buffer.concat([Buffer.from("hdr"), embedded]),
+    })
+    const parsed = inspectWindowsPeBuffer(binary)
+    expect(parsed.architecture).toBe(architecture)
+    expect(parsed.signed).toBe(true)
+    expect(parsed.embeddedPesInBun).toHaveLength(1)
+    expect(parsed.embeddedPesInBun[0]!.architecture).toBe(architecture)
+    expect(parsed.embeddedPesInBun[0]!.signed).toBe(true)
+
+    const dir = mkdtempSync(join(tmpdir(), "magnitude-pe-test-"))
+    tempRoots.push(dir)
+    const file = join(dir, `binary-${architecture}.exe`)
+    writeFileSync(file, binary)
+
+    const verified = await verifyWindowsPeBinary(file, { expectedArchitecture: architecture, requireSigned: true })
+    expect(verified.architecture).toBe(architecture)
+
+    const wrongArchitecture: WindowsPeArchitecture = architecture === "arm64" ? "x64" : "arm64"
+    await expect(verifyWindowsPeBinary(file, { expectedArchitecture: wrongArchitecture }))
+      .rejects.toThrow(`PE architecture is ${architecture}, expected ${wrongArchitecture}`)
+  })
+
+  it("rejects unknown COFF machine values instead of guessing from PE32+ magic", () => {
+    const ia64 = buildSyntheticPe({ machine: 0x0200, magic: 0x20b })
+    expect(() => inspectWindowsPeBuffer(ia64)).toThrow("Unsupported Windows PE COFF machine: 0x0200")
+
+    const armThumb = buildSyntheticPe({ machine: 0x01c4, magic: 0x10b })
+    expect(() => inspectWindowsPeBuffer(armThumb)).toThrow("Unsupported Windows PE COFF machine: 0x01c4")
+  })
+
+  it("rejects mismatched COFF machine and optional header magic", () => {
+    const arm64WithPe32 = buildSyntheticPe({ architecture: "arm64", magic: 0x10b })
+    expect(() => inspectWindowsPeBuffer(arm64WithPe32)).toThrow("does not match optional header magic")
+
+    const x86WithPe32Plus = buildSyntheticPe({ architecture: "x86", magic: 0x20b })
+    expect(() => inspectWindowsPeBuffer(x86WithPe32Plus)).toThrow("does not match optional header magic")
   })
 })

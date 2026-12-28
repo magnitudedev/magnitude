@@ -18,7 +18,8 @@ pub use crate::repr::{
     DecodeComponent, DecodeDomain, DecodeRecipe, DecodeStep, DecodeTemp, FloatCodeFields,
     FloatCodeFormat, GridCodes, GridSigns, LocalBias, LocalCodes, LookupTable, Minifloat,
     MinimumSign, OperandRecipe, PlaneEncoding, PlaneField, PlaneRead, PlaneSchema,
-    QuantizedComponent, ScaleEncoding, ScaledCodes, ValueCodes, GRID_VALUES,
+    QuantizedComponent, ScaleEncoding, ScaledCodes, TrellisBank1, TrellisCodes, ValueCodes,
+    GRID_VALUES, TRELLIS_PACKET_VALUES, TRELLIS_SUPER_VALUES,
 };
 
 /// A weight's arithmetic (`DecodeAxes::profile`), what consumer forms state
@@ -328,7 +329,7 @@ pub enum SourceDialect {
 /// every cache identity. Registering a new entry changes no other entry's
 /// meaning nor its identity (`ids::registry_id`, keyed by what names it), so
 /// it changes no revision.
-pub const REGISTRY_REVISION: &str = "seismic-registry-v17";
+pub const REGISTRY_REVISION: &str = "seismic-registry-v18";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CapabilityInfo {
@@ -677,6 +678,36 @@ fn codebook_relative_rounding_noise(codes: &[f64], group: u32, has_bias: bool) -
 }
 
 impl RepresentationInfo {
+    /// Whether this representation uses Trellis/Elastic quantization (`el1..el8`).
+    pub fn is_trellis(&self) -> bool {
+        let packet = match &self.kind {
+            RepresentationKind::Packed(packet) => packet,
+            RepresentationKind::PackedRows(rows) => &rows.packet,
+            RepresentationKind::Dense(_) | RepresentationKind::External(_) => return false,
+        };
+        packet
+            .planes
+            .iter()
+            .any(|plane| matches!(plane.encoding, PlaneEncoding::Trellis(_)))
+    }
+
+    /// Whether this representation is a Dual-Bank or legacy residual Trellis format
+    /// (`el5..el8`, `el6_legacy`, `el8_legacy`) whose Bank-0 planes can be projected
+    /// in-place without reading the separate `codes_hi` refinement plane.
+    pub fn has_trellis_residual(&self) -> bool {
+        let packet = match &self.kind {
+            RepresentationKind::Packed(packet) => packet,
+            RepresentationKind::PackedRows(rows) => &rows.packet,
+            RepresentationKind::Dense(_) | RepresentationKind::External(_) => return false,
+        };
+        packet.planes.first().is_some_and(|plane| {
+            matches!(
+                plane.encoding,
+                PlaneEncoding::Trellis(trellis) if trellis.has_refinement()
+            )
+        })
+    }
+
     /// Closed-form relative RMS rounding noise of this representation's stored
     /// values (`b_weight_rel`), derived purely from its structural coding
     /// geometry (floating mantissa bits or representable value codebook).
@@ -721,6 +752,10 @@ impl RepresentationInfo {
             }
             PlaneEncoding::Grid(grid) => {
                 let codes: Vec<f64> = grid.codes().into_iter().map(f64::from).collect();
+                codebook_relative_rounding_noise(&codes, group, has_bias)
+            }
+            PlaneEncoding::Trellis(trellis) => {
+                let codes: Vec<f64> = trellis.codes().into_iter().map(f64::from).collect();
                 codebook_relative_rounding_noise(&codes, group, has_bias)
             }
             PlaneEncoding::SignedLocal { .. } => None,
@@ -1263,7 +1298,8 @@ impl PlaneInfo {
             PlaneEncoding::Dense(dtype) => dtype.bytes(),
             PlaneEncoding::Packed { .. }
             | PlaneEncoding::Grid(_)
-            | PlaneEncoding::SignedLocal { .. } => 4,
+            | PlaneEncoding::SignedLocal { .. }
+            | PlaneEncoding::Trellis(_) => 4,
             PlaneEncoding::FloatCode { .. } => 1,
         }
     }
@@ -1511,6 +1547,18 @@ pub enum RowPlaneContent {
         grid: &'static GridCodes,
         carried: Option<u32>,
     },
+    /// Elastic Matryoshka SignSwap trellis planes: `planes` LE `u32` words per
+    /// 32-value packet (`4 * planes` bytes per packet, `32 * planes` bytes per
+    /// 256-value superblock), placed whole as `grids` (`bits = planes` bits per
+    /// column) so every 32-value packet stays word-contiguous across all layouts.
+    Trellis {
+        planes: u32,
+        grid: &'static magnitude_ggml::tables::Grid,
+    },
+    /// Zero-LUT mid-riser residual codes of `Elastic6` and `Elastic8` (4 b/w),
+    /// stored row-contiguously in `RowPlaneRole::High` (`codes_hi`), copying packet plane
+    /// `plane` (`PlaneField::TrellisResidual`).
+    TrellisResidual { bits: u32, plane: u32 },
     /// Bits `[shift, shift + bits)` of every vector-code entry of the packet
     /// `words` plane, the part of an entry past its whole bytes (`grids`
     /// holds those), `bits` an entry in entry order: placed as a code plane
@@ -1618,8 +1666,11 @@ impl RowPlaneInfo {
         match self.content {
             RowPlaneContent::Codes { shift: 0, .. }
             | RowPlaneContent::Grids { .. }
+            | RowPlaneContent::Trellis { .. }
             | RowPlaneContent::Records { .. } => RowPlaneRole::Codes,
-            RowPlaneContent::Codes { .. } | RowPlaneContent::GridHigh { .. } => RowPlaneRole::High,
+            RowPlaneContent::Codes { .. }
+            | RowPlaneContent::GridHigh { .. }
+            | RowPlaneContent::TrellisResidual { .. } => RowPlaneRole::High,
             RowPlaneContent::Groups { level: CoefficientLevel::Local, .. } => RowPlaneRole::Scales,
             RowPlaneContent::Groups { level: CoefficientLevel::Super, .. }
             | RowPlaneContent::TileFactors { .. } => RowPlaneRole::Supers,
@@ -1637,7 +1688,11 @@ impl PackedRowLayout {
             .iter()
             .filter(|plane| match plane.content {
                 RowPlaneContent::Records { .. } => true,
-                RowPlaneContent::Codes { .. } | RowPlaneContent::Grids { .. } | RowPlaneContent::GridHigh { .. } => {
+                RowPlaneContent::Codes { .. }
+                | RowPlaneContent::Grids { .. }
+                | RowPlaneContent::Trellis { .. }
+                | RowPlaneContent::TrellisResidual { .. }
+                | RowPlaneContent::GridHigh { .. } => {
                     part == RowPart::Codes
                 }
                 RowPlaneContent::Groups { .. } | RowPlaneContent::TileFactors { .. } => {
@@ -1788,6 +1843,8 @@ impl PackedRowLayout {
         let (bits, grids, unit) = match self.planes[plane].content {
             RowPlaneContent::Codes { bits, .. } => (bits, false, 1),
             RowPlaneContent::Grids { bits, .. } => (bits, true, 1),
+            RowPlaneContent::Trellis { planes, .. } => (planes, true, 1),
+            RowPlaneContent::TrellisResidual { bits, .. } => (bits, true, 1),
             RowPlaneContent::GridHigh { bits, .. } => (bits, true, u64::from(GRID_VALUES)),
             RowPlaneContent::Records {
                 group, entry_bits, ..
@@ -1910,7 +1967,10 @@ impl PackedRowLayout {
             Layout::Rows16 => self.span_byte(geometry, row, packet, plane),
             Layout::Rows8 if matches!(
                 self.planes[plane].content,
-                RowPlaneContent::Grids { .. } | RowPlaneContent::GridHigh { .. }
+                RowPlaneContent::Grids { .. }
+                    | RowPlaneContent::Trellis { .. }
+                    | RowPlaneContent::TrellisResidual { .. }
+                    | RowPlaneContent::GridHigh { .. }
             ) => self.span_byte(geometry, row, packet, plane) + row % tile * group_bytes,
             Layout::Rows8 => return None,
             // A tile's group plane is `[row][plane bytes of a row]`: every
@@ -2069,6 +2129,13 @@ impl PackedRowLayout {
             )
         });
         if plane == 0 {
+            if let Some(index) = self
+                .planes
+                .iter()
+                .position(|candidate| matches!(candidate.content, RowPlaneContent::Trellis { .. }))
+            {
+                return (index, bit);
+            }
             let code_bits = self.packet.planes[0].entry_bits;
             let (code, code_bit) = (bit / code_bits, bit % code_bits);
             if let Some(index) = entries {
@@ -2087,6 +2154,11 @@ impl PackedRowLayout {
                     _ => None,
                 })
                 .expect("every code bit has one row code plane");
+        }
+        if let Some(index) = self.planes.iter().position(|candidate| {
+            matches!(candidate.content, RowPlaneContent::TrellisResidual { plane: p, .. } if p as usize == plane)
+        }) {
+            return (index, bit);
         }
         // The bytes of `planes` before `plane`'s, when it is one of them.
         let prefix = |planes: &[u32]| {
@@ -2139,6 +2211,8 @@ impl PackedRowLayout {
                 }
                 RowPlaneContent::Codes { .. }
                 | RowPlaneContent::Grids { .. }
+                | RowPlaneContent::Trellis { .. }
+                | RowPlaneContent::TrellisResidual { .. }
                 | RowPlaneContent::GridHigh { .. }
                 | RowPlaneContent::Records { .. } => None,
             })
@@ -2176,9 +2250,10 @@ impl PackedRowLayout {
     /// factors are not codes).
     pub fn code_bits(&self, plane: usize) -> u32 {
         match self.planes[plane].content {
-            RowPlaneContent::Codes { .. } | RowPlaneContent::Grids { .. } => {
-                self.column_bits(plane) * self.packet.group
-            }
+            RowPlaneContent::Codes { .. }
+            | RowPlaneContent::Grids { .. }
+            | RowPlaneContent::Trellis { .. }
+            | RowPlaneContent::TrellisResidual { .. } => self.column_bits(plane) * self.packet.group,
             RowPlaneContent::Records { entry_bits, .. } => {
                 self.packet.group / GRID_VALUES * entry_bits
             }
@@ -2192,7 +2267,10 @@ impl PackedRowLayout {
     /// Bits a column of code plane `plane` holds.
     pub(crate) fn column_bits(&self, plane: usize) -> u32 {
         match self.planes[plane].content {
-            RowPlaneContent::Codes { bits, .. } | RowPlaneContent::Grids { bits, .. } => bits,
+            RowPlaneContent::Codes { bits, .. }
+            | RowPlaneContent::Grids { bits, .. }
+            | RowPlaneContent::TrellisResidual { bits, .. } => bits,
+            RowPlaneContent::Trellis { planes, .. } => planes,
             RowPlaneContent::Records { .. }
             | RowPlaneContent::GridHigh { .. }
             | RowPlaneContent::Groups { .. }
@@ -2223,9 +2301,10 @@ impl PackedRowLayout {
             self.code_bit(geometry, index, row, column) + u64::from(share % bits)
         };
         match &self.planes[index].content {
-            RowPlaneContent::Codes { bits, .. } | RowPlaneContent::Grids { bits, .. } => {
-                code(*bits)
-            }
+            RowPlaneContent::Codes { bits, .. }
+            | RowPlaneContent::Grids { bits, .. }
+            | RowPlaneContent::TrellisResidual { bits, .. } => code(*bits),
+            RowPlaneContent::Trellis { planes, .. } => code(*planes),
             // The share bit's entry, placed at its first column.
             RowPlaneContent::GridHigh { bits, .. } => {
                 let column =
@@ -2899,7 +2978,7 @@ const K_SCALES: GgufField<'static> = GgufField {
 
 /// Every GGUF source, its block's fields stated in ggml's block layout
 /// (offsets in bits; d, dmin, m are binary16 unless stated).
-const GGUF_SOURCES: [GgufSource; 28] = [
+const GGUF_SOURCES: [GgufSource; 38] = [
     // block_q3_K: hmask[32] | qs[64] | scales[12] | d. A code: two
     // bits of qs, one of hmask; a scale code: four bits of scales[0..8],
     // two of scales[8..12].
@@ -3291,6 +3370,150 @@ const GGUF_SOURCES: [GgufSource; 28] = [
         resident: "fp8g128",
         block: GgufBlock::Grid(Grid::REGISTERED[2]),
     },
+    // Elastic Matryoshka SignSwap trellis (1..4 binary 8:4:2:1 planes, 256w):
+    // [scale_ue4m3: 1B | init_states: ceil(10*p/8) B | plane_0..plane_{p-1}: p*32 B].
+    // Repack transposes plane-major [k][g] u32 words into packet-interleaved [g][k].
+    GgufSource {
+        encoding: Encoding::Elastic1,
+        name: "gguf_elastic_1",
+        resident: "el4p1",
+        block: GgufBlock::Own {
+            fields: &[
+                bits!(Words: Part::tiled(3 * 8, 32, [(1, 256), (8, 32)])),
+                bits!(TrellisInit: Part::run(8, 8)),
+                bits!(BlockScale: Part::run(0, 8)),
+            ],
+        },
+    },
+    GgufSource {
+        encoding: Encoding::Elastic2,
+        name: "gguf_elastic_2",
+        resident: "el4p2",
+        block: GgufBlock::Own {
+            fields: &[
+                bits!(Words: Part::tiled(4 * 8, 32, [(2, 256), (8, 32)])),
+                bits!(TrellisInit: Part::run(8, 8)),
+                bits!(BlockScale: Part::run(0, 8)),
+            ],
+        },
+    },
+    GgufSource {
+        encoding: Encoding::Elastic3,
+        name: "gguf_elastic_3",
+        resident: "el4p3",
+        block: GgufBlock::Own {
+            fields: &[
+                bits!(Words: Part::tiled(5 * 8, 32, [(3, 256), (8, 32)])),
+                bits!(TrellisInit: Part::run(8, 8)),
+                bits!(BlockScale: Part::run(0, 8)),
+            ],
+        },
+    },
+    GgufSource {
+        encoding: Encoding::Elastic4,
+        name: "gguf_elastic_4",
+        resident: "el4p4",
+        block: GgufBlock::Own {
+            fields: &[
+                bits!(Words: Part::tiled(6 * 8, 32, [(4, 256), (8, 32)])),
+                bits!(TrellisInit: Part::run(8, 8)),
+                bits!(BlockScale: Part::run(0, 8)),
+            ],
+        },
+    },
+    // Strictly-nested Dual-Bank SignSwap (`EQ5..EQ8`):
+    // [ Bank 0: S_hi(1B) | init0(5B) | words0(128B) | Bank 1: S_lo_rel(1B) | init1(2..5B) | words1(32..128B) ]
+    GgufSource {
+        encoding: Encoding::Elastic5,
+        name: "gguf_elastic_5",
+        resident: "el5",
+        block: GgufBlock::Own {
+            fields: &[
+                bits!(Words: Part::tiled(6 * 8, 32, [(4, 256), (8, 32)])),
+                bits!(TrellisInit: Part::run(8, 8)),
+                bits!(TrellisBank1Init: Part::run(135 * 8, 8)),
+                bits!(TrellisResidual: Part::tiled(137 * 8, 32, [(1, 256), (8, 32)])),
+                bits!(BlockScale: Part::run(0, 8)),
+                bits!(TrellisResidualScale: Part::run(134 * 8, 8)),
+            ],
+        },
+    },
+    GgufSource {
+        encoding: Encoding::Elastic6,
+        name: "gguf_elastic_6",
+        resident: "el6",
+        block: GgufBlock::Own {
+            fields: &[
+                bits!(Words: Part::tiled(6 * 8, 32, [(4, 256), (8, 32)])),
+                bits!(TrellisInit: Part::run(8, 8)),
+                bits!(TrellisBank1Init: Part::run(135 * 8, 8)),
+                bits!(TrellisResidual: Part::tiled(138 * 8, 32, [(2, 256), (8, 32)])),
+                bits!(BlockScale: Part::run(0, 8)),
+                bits!(TrellisResidualScale: Part::run(134 * 8, 8)),
+            ],
+        },
+    },
+    GgufSource {
+        encoding: Encoding::Elastic7,
+        name: "gguf_elastic_7",
+        resident: "el7",
+        block: GgufBlock::Own {
+            fields: &[
+                bits!(Words: Part::tiled(6 * 8, 32, [(4, 256), (8, 32)])),
+                bits!(TrellisInit: Part::run(8, 8)),
+                bits!(TrellisBank1Init: Part::run(135 * 8, 8)),
+                bits!(TrellisResidual: Part::tiled(139 * 8, 32, [(3, 256), (8, 32)])),
+                bits!(BlockScale: Part::run(0, 8)),
+                bits!(TrellisResidualScale: Part::run(134 * 8, 8)),
+            ],
+        },
+    },
+    GgufSource {
+        encoding: Encoding::Elastic8,
+        name: "gguf_elastic_8",
+        resident: "el8",
+        block: GgufBlock::Own {
+            fields: &[
+                bits!(Words: Part::tiled(6 * 8, 32, [(4, 256), (8, 32)])),
+                bits!(TrellisInit: Part::run(8, 8)),
+                bits!(TrellisBank1Init: Part::run(135 * 8, 8)),
+                bits!(TrellisResidual: Part::tiled(140 * 8, 32, [(4, 256), (8, 32)])),
+                bits!(BlockScale: Part::run(0, 8)),
+                bits!(TrellisResidualScale: Part::run(134 * 8, 8)),
+            ],
+        },
+    },
+    // Temporary read-only legacy V3 zero-LUT Chunk 1 (`197 B` / `263 B`):
+    // - `el6_legacy` (`197 B`): [S_hi: 1B | init_states: 3B | trellis_codes: 64B | S_lo_rel: 1B | residual: 128B]
+    // - `el8_legacy` (`263 B`): [S_hi: 1B | init_states: 5B | trellis_codes: 128B | S_lo_rel: 1B | residual: 128B]
+    GgufSource {
+        encoding: Encoding::Elastic6Legacy,
+        name: "gguf_elastic_6_legacy",
+        resident: "el6_legacy",
+        block: GgufBlock::Own {
+            fields: &[
+                bits!(Words: Part::tiled(4 * 8, 32, [(2, 256), (8, 32)])),
+                bits!(TrellisInit: Part::run(8, 8)),
+                bits!(TrellisResidual: Part::run(69 * 8, 4)),
+                bits!(BlockScale: Part::run(0, 8)),
+                bits!(TrellisResidualScale: Part::run(68 * 8, 8)),
+            ],
+        },
+    },
+    GgufSource {
+        encoding: Encoding::Elastic8Legacy,
+        name: "gguf_elastic_8_legacy",
+        resident: "el8_legacy",
+        block: GgufBlock::Own {
+            fields: &[
+                bits!(Words: Part::tiled(6 * 8, 32, [(4, 256), (8, 32)])),
+                bits!(TrellisInit: Part::run(8, 8)),
+                bits!(TrellisResidual: Part::run(135 * 8, 4)),
+                bits!(BlockScale: Part::run(0, 8)),
+                bits!(TrellisResidualScale: Part::run(134 * 8, 8)),
+            ],
+        },
+    },
 ];
 
 impl GgufSource {
@@ -3585,20 +3808,18 @@ pub fn plane_element_dtype(representation: RepresentationId, plane: &str) -> DTy
 /// representations need no recipe.
 pub fn decode_recipe(id: RepresentationId, output: DType) -> Option<DecodeRecipe> {
     // A recipe is a pure function of the process-global registry; derive
-    // each one once rather than re-evaluating its reference math per query.
-    type Recipes = std::collections::HashMap<(RepresentationId, DType), Option<DecodeRecipe>>;
-    static RECIPES: std::sync::OnceLock<std::sync::RwLock<Recipes>> = std::sync::OnceLock::new();
-    let recipes = RECIPES.get_or_init(Default::default);
-    if let Some(known) = recipes.read().unwrap().get(&(id, output)) {
-        return known.clone();
-    }
-    let recipe =
-        internals::packed(id).map(|representation| representation.decode_recipe_to(output));
-    recipes
-        .write()
-        .unwrap()
-        .entry((id, output))
-        .or_insert(recipe)
+    // each one once in a lock-free table indexed by (representation, output).
+    static RECIPES: std::sync::OnceLock<Vec<std::sync::OnceLock<Option<DecodeRecipe>>>> =
+        std::sync::OnceLock::new();
+    let table = RECIPES.get_or_init(|| {
+        let count = representations().len() * DType::ALL.len();
+        (0..count).map(|_| std::sync::OnceLock::new()).collect()
+    });
+    let index = id.position() * DType::ALL.len() + usize::from(output.ordinal());
+    table[index]
+        .get_or_init(|| {
+            internals::packed(id).map(|representation| representation.decode_recipe_to(output))
+        })
         .clone()
 }
 
@@ -4132,7 +4353,8 @@ pub(crate) mod internals {
                 PlaneEncoding::Dense(dtype) => dtype.bytes(),
                 PlaneEncoding::Packed { .. }
                 | PlaneEncoding::Grid(_)
-                | PlaneEncoding::SignedLocal { .. } => 4,
+                | PlaneEncoding::SignedLocal { .. }
+                | PlaneEncoding::Trellis(_) => 4,
                 PlaneEncoding::FloatCode { .. } => 1,
             };
             let alignment64 = u64::from(alignment);
@@ -4211,13 +4433,14 @@ pub(crate) mod internals {
                 .map(|member| packet.planes[*member as usize].bytes_per_group)
                 .sum::<u32>()
         };
-        let scales = coefficients(&["coefficients"]);
+        let scales = coefficients(&["coefficients", "trellis_init", "trellis_bank1_init"]);
         let supers = coefficients(&[
             "scale_factor",
             "bias_factor",
             "scale",
             "bias",
             "block_scale",
+            "trellis_residual_scale",
         ]);
         assert!(
             !supers.is_empty(),
@@ -4312,6 +4535,33 @@ pub(crate) mod internals {
                 }
                 planes
             }
+            (PlaneEncoding::Trellis(trellis), _) => {
+                let mut planes = vec![RowPlaneInfo {
+                    name: "grids",
+                    bytes_per_group: group * trellis.planes / 8,
+                    content: RowPlaneContent::Trellis {
+                        planes: trellis.planes,
+                        grid: trellis.grid,
+                    },
+                }];
+                if let Some(high_bits) = trellis.bank1_row_bits() {
+                    let res_plane = packet
+                        .planes
+                        .iter()
+                        .position(|p| p.name == "trellis_residual")
+                        .expect("refined trellis representation has trellis_residual plane")
+                        as u32;
+                    planes.push(RowPlaneInfo {
+                        name: "codes_hi",
+                        bytes_per_group: group * high_bits / 8,
+                        content: RowPlaneContent::TrellisResidual {
+                            bits: high_bits,
+                            plane: res_plane,
+                        },
+                    });
+                }
+                planes
+            }
             // A low plane of whole bytes is `codes`.
             (_, bits) => {
                 let (low, high) = code_planes(bits)
@@ -4373,7 +4623,9 @@ pub(crate) mod internals {
                 }
                 RowPlaneContent::Codes { .. }
                 | RowPlaneContent::Grids { carried: None, .. }
+                | RowPlaneContent::Trellis { .. }
                 | RowPlaneContent::GridHigh { .. } => Vec::new(),
+                RowPlaneContent::TrellisResidual { plane, .. } => vec![*plane],
                 RowPlaneContent::Grids {
                     carried: Some(carried),
                     ..
@@ -4388,6 +4640,7 @@ pub(crate) mod internals {
                 plane.content,
                 RowPlaneContent::Codes { .. }
                     | RowPlaneContent::Grids { .. }
+                    | RowPlaneContent::Trellis { .. }
                     | RowPlaneContent::Records { .. }
             )
         }) {
@@ -4450,6 +4703,8 @@ pub(crate) mod internals {
                             // rows' k-block bytes, whole chunks; records
                             // run over the tile's rows whole.
                             RowPlaneContent::Grids { .. }
+                            | RowPlaneContent::Trellis { .. }
+                            | RowPlaneContent::TrellisResidual { .. }
                             | RowPlaneContent::GridHigh { .. }
                             | RowPlaneContent::Groups { .. }
                             | RowPlaneContent::TileFactors { .. }
@@ -4800,6 +5055,7 @@ pub(crate) mod internals {
                         PlaneEncoding::Grid(grid) => {
                             (grid.entry_bits(), 0, (1i64 << grid.entry_bits()) - 1)
                         }
+                        PlaneEncoding::Trellis(_) => (32, 0, (1i64 << 32) - 1),
                         PlaneEncoding::FloatCode { format } => {
                             (format.bits(), 0, (1i64 << format.bits()) - 1)
                         }
@@ -6099,6 +6355,88 @@ mod tests {
                 push(plane(
                     "scale",
                     PlaneRepackRecipe::BitRoutes(direct_bits(52, 2)),
+                ));
+            }
+            "gguf_elastic_1"
+            | "gguf_elastic_2"
+            | "gguf_elastic_3"
+            | "gguf_elastic_4"
+            | "gguf_elastic_5"
+            | "gguf_elastic_6"
+            | "gguf_elastic_7"
+            | "gguf_elastic_8"
+            | "gguf_elastic_6_legacy"
+            | "gguf_elastic_8_legacy" => {
+                // `(bank0_planes, dual_bank1_planes, legacy_res_bits)`
+                let (p, bank1_p, legacy_res_bits): (u32, u32, u32) = match source_name {
+                    "gguf_elastic_1" => (1, 0, 0),
+                    "gguf_elastic_2" => (2, 0, 0),
+                    "gguf_elastic_3" => (3, 0, 0),
+                    "gguf_elastic_4" => (4, 0, 0),
+                    "gguf_elastic_5" => (4, 1, 0),
+                    "gguf_elastic_6" => (4, 2, 0),
+                    "gguf_elastic_7" => (4, 3, 0),
+                    "gguf_elastic_8" => (4, 4, 0),
+                    "gguf_elastic_6_legacy" => (2, 0, 4),
+                    "gguf_elastic_8_legacy" => (4, 0, 4),
+                    _ => unreachable!(),
+                };
+                let init_bytes = (10 * p).div_ceil(8);
+                let code_start = 1 + init_bytes;
+                let mut words_bits = Vec::with_capacity((8 * p * 32) as usize);
+                for g in 0..8 {
+                    for k in 0..p {
+                        let byte_base = code_start + k * 32 + g * 4;
+                        for bit in 0..32 {
+                            words_bits.push(Some(byte_base * 8 + bit));
+                        }
+                    }
+                }
+                push(plane("words", PlaneRepackRecipe::BitRoutes(words_bits)));
+                push(plane(
+                    "trellis_init",
+                    PlaneRepackRecipe::BitRoutes(direct_bits(1, init_bytes)),
+                ));
+                if bank1_p > 0 {
+                    let bank1_start = code_start + p * 32;
+                    let init1_bytes = (10 * bank1_p).div_ceil(8);
+                    let code1_start = bank1_start + 1 + init1_bytes;
+                    let mut bank1_words_bits = Vec::with_capacity((8 * bank1_p * 32) as usize);
+                    for g in 0..8 {
+                        for k in 0..bank1_p {
+                            let byte_base = code1_start + k * 32 + g * 4;
+                            for bit in 0..32 {
+                                bank1_words_bits.push(Some(byte_base * 8 + bit));
+                            }
+                        }
+                    }
+                    push(plane(
+                        "trellis_bank1_init",
+                        PlaneRepackRecipe::BitRoutes(direct_bits(bank1_start + 1, init1_bytes)),
+                    ));
+                    push(plane(
+                        "trellis_residual",
+                        PlaneRepackRecipe::BitRoutes(bank1_words_bits),
+                    ));
+                    push(plane(
+                        "trellis_residual_scale",
+                        PlaneRepackRecipe::BitRoutes(direct_bits(bank1_start, 1)),
+                    ));
+                } else if legacy_res_bits > 0 {
+                    let res_scale_byte = code_start + p * 32;
+                    let res_bytes = 256 * legacy_res_bits / 8;
+                    push(plane(
+                        "trellis_residual",
+                        PlaneRepackRecipe::BitRoutes(direct_bits(res_scale_byte + 1, res_bytes)),
+                    ));
+                    push(plane(
+                        "trellis_residual_scale",
+                        PlaneRepackRecipe::BitRoutes(direct_bits(res_scale_byte, 1)),
+                    ));
+                }
+                push(plane(
+                    "block_scale",
+                    PlaneRepackRecipe::BitRoutes(direct_bits(0, 1)),
                 ));
             }
             _ => panic!("unknown external representation `{source_name}`"),

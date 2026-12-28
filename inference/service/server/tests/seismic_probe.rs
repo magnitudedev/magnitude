@@ -5,7 +5,12 @@ use std::process::Command;
 
 #[test]
 fn magnitude_inference_serves_seismic_probe_before_cli_parsing() {
-    let output = Command::new(env!("CARGO_BIN_EXE_magnitude-inference"))
+    // Cargo only sets `CARGO_BIN_EXE_*` during `cargo test`, not during
+    // `cargo clippy --all-targets` / `cargo check --all-targets`.
+    let Some(bin) = option_env!("CARGO_BIN_EXE_magnitude-inference") else {
+        panic!("CARGO_BIN_EXE_magnitude-inference is set by cargo test");
+    };
+    let output = Command::new(bin)
         .args([seismic::PROBE_COMMAND, "unsupported-backend", "dev", "probe"])
         .output()
         .expect("spawn magnitude-inference as a probe process");

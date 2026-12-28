@@ -26,7 +26,7 @@ self_cell = "1"
 # Offline formation coverage of native implementations (`seismic::coverage`).
 coverage = ["seismic-runtime/coverage"]
 # The recorded machines (`seismic::fixtures::recorded`), for other crates' tests.
-fixtures = ["seismic-topology/fixtures", "seismic-discovery/fixtures"]
+fixtures = ["seismic-topology/fixtures", "seismic-discovery/fixtures", "seismic-runtime/fixtures"]
 
 [lints]
 workspace = true

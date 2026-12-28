@@ -7,6 +7,7 @@ use magnitude_family_common::{ProjectorMetadata, Tensors, projector_type, rotary
 use magnitude_family_contracts::{
     ActivationDType, CellReduction, FamilyError, ImportTransform, MergerStage, PositionSampling,
     VisionActivation, VisionAttention, VisionAttentionScale, VisionAttentionSpan, VisionBlock,
+    VisionRotary,
     VisionDescription, VisionFeedForward, VisionLinear, VisionMerger, VisionNorm, VisionOperator,
     VisionPositions, VisionPreprocessing, VisionResampling, VisionResize, VisionStem, VisionUp,
     WeightDescriptor, checked_product,
@@ -184,7 +185,7 @@ pub fn describe_projector(
                 query_norm: None,
                 key_norm: None,
                 value_norm: None,
-                rotary_base: Some(rotary_base),
+                rotary: Some(VisionRotary::standard(rotary_base)),
                 scale: VisionAttentionScale::InverseSqrtWidth,
                 span: VisionAttentionSpan::Full,
                 output: biased(&mut tensors, &format!("{p}attn_out"), hidden, hidden, Vec::new())?,
@@ -239,6 +240,7 @@ pub fn describe_projector(
     let merger = VisionMerger {
         norm: None,
         reduction: CellReduction::Concatenate,
+        padding: Default::default(),
         standardize: None,
         projection_norm: None,
         stages: vec![
@@ -255,6 +257,7 @@ pub fn describe_projector(
         ],
         feed_forward: None,
         output_norm: None,
+        framing: None,
     };
     tensors.finish()?;
 

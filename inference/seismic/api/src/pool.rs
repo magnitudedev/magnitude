@@ -3,7 +3,7 @@
 
 use crate::{Charges, Contract, Device, TensorError};
 
-pub use seismic_runtime::pool::{block_bytes, BlockSize, BlockSizing, NativeAllocations, SizingError, BLOCK_ALIGNMENT};
+pub use seismic_runtime::pool::{block_bytes, block_bytes_for_capacity, BlockSize, BlockSizing, NativeAllocations, SizingError, BLOCK_ALIGNMENT};
 
 /// One store's granule pool on a device: blocks of the backend's plain
 /// allocations, each charged to the pool's ledger entry, cut into granules
@@ -137,6 +137,12 @@ impl Pool {
 
     pub fn return_freed(&self, freed: u64) -> Result<u64, TensorError> {
         self.inner.return_freed(freed)
+    }
+
+    /// Return every currently empty block to the OS or driver without vacating
+    /// partially-occupied blocks (infallible: submits no GPU work).
+    pub fn return_empty_blocks(&self) -> u64 {
+        self.inner.return_empty_blocks()
     }
 
     /// Synchronously return `freed` bytes to the OS or driver, waiting on any

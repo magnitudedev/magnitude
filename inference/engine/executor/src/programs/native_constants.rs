@@ -620,6 +620,24 @@ impl GraphConstant {
         Ok(port)
     }
 
+    /// Rank-2 absent F32 operand (`[0, 0]`), shared by every absent 2D routed
+    /// scale port (`[GS, GR]`, `[US, UR]`, `[DS, DR]`).
+    pub(crate) fn absent_2d<G: GraphDraft>(
+        graph: &mut G,
+        constants: &mut Vec<Self>,
+    ) -> Result<NativePort, GraphError> {
+        let declared = constants.iter().find_map(|constant| match &constant.source {
+            ConstantSource::Known { value, .. } if value.element == Element::f32() && *value.extents == [0, 0] => {
+                constant.port.clone()
+            }
+            _ => None,
+        });
+        if let Some(port) = declared {
+            return Ok(port);
+        }
+        Self::empty_port(graph, Element::f32(), &[0u64, 0u64], constants)
+    }
+
     /// A zero-extent F32 port `[rows, 0]` for a row argument its entry reads
     /// nothing of (the inject values of an output that joins a single
     /// residual stream, the previous pre of a Sinkhorn site mixing by its

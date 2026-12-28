@@ -31,8 +31,22 @@ impl GroupCodec {
         let (low, high) = values
             .iter()
             .fold((f32::INFINITY, f32::NEG_INFINITY), |(low, high), value| (low.min(*value), high.max(*value)));
-        let zero = F16::narrow(low);
-        let scale = F16::narrow((high - low) / levels as f32);
+        let (zero, scale) = if low.is_finite() && high.is_finite() {
+            let clow = low.clamp(-65504.0, 65504.0);
+            let chigh = high.clamp(-65504.0, 65504.0);
+            let zero = F16::narrow(clow);
+            let base = F16::widen(zero);
+            let mut scale = F16::narrow((chigh - clow) / levels as f32);
+            if (levels as f32).mul_add(F16::widen(scale), base) > 65504.0 {
+                scale = F16::narrow((65504.0 - base) / levels as f32);
+                if (levels as f32).mul_add(F16::widen(scale), base) > 65504.0 {
+                    scale = scale.saturating_sub(1);
+                }
+            }
+            (zero, scale)
+        } else {
+            (F16::narrow(low), F16::narrow((high - low) / levels as f32))
+        };
         let step = F16::widen(scale);
         let inverse = if step > 0.0 { 1.0 / step } else { 0.0 };
         Self { scale, zero, base: F16::widen(zero), inverse, levels }

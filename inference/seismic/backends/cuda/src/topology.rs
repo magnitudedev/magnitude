@@ -57,6 +57,10 @@ pub fn describe(diagnostics: &mut Vec<Diagnostic>) -> Vec<(CudaReport, Option<Pc
                 tracing::debug!(
                     ordinal,
                     name = %descriptor.name,
+                    compute_capability = %descriptor.compute_capability,
+                    driver_api = %descriptor.driver_api,
+                    integrated = descriptor.integrated,
+                    numa_node = descriptor.numa_node,
                     "described CUDA device"
                 );
                 described.push(descriptor);
@@ -73,6 +77,27 @@ pub fn describe(diagnostics: &mut Vec<Diagnostic>) -> Vec<(CudaReport, Option<Pc
         let (ordinal, uuid) = (descriptor.ordinal, descriptor.uuid);
         let [domain, bus, device] = descriptor.pci;
         let admission = descriptor.admission().map_err(|error| error.to_string());
+        match &admission {
+            Ok(()) => {
+                tracing::debug!(
+                    ordinal,
+                    name = %descriptor.name,
+                    compute_capability = %descriptor.compute_capability,
+                    driver_api = %descriptor.driver_api,
+                    "CUDA device admitted"
+                );
+            }
+            Err(reason) => {
+                tracing::warn!(
+                    ordinal,
+                    name = %descriptor.name,
+                    compute_capability = %descriptor.compute_capability,
+                    driver_api = %descriptor.driver_api,
+                    reason = %reason,
+                    "CUDA device rejected during admission"
+                );
+            }
+        }
         let memory = cuda_memory(
             descriptor.memory_is_host(),
             &admission,

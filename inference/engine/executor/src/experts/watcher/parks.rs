@@ -78,10 +78,18 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-/// Upper bound on timed condvar waits while a park head is unreached
-/// (`10 * IDLE`), preserving the exchange watchdog's `rested` guarantee while
-/// [`Keeping`] adapts the spin budget and poll interval to measured layer duration.
+/// Upper bound on timed wait notice latency reported to the exchange watchdog
+/// (`10 * IDLE`), preserving the watchdog's `rested` guarantee while
+/// [`Keeping`] adapts the micro-spin budget to measured layer duration.
 const MAX_POLL: Duration = Duration::from_micros(200);
+
+/// Bounded slice for blocking [`seismic::Timeline::wait`] calls (`vkWaitSemaphores`
+/// on Vulkan) while a park head is unreached after the initial micro-spin.
+/// Arrival wakes directly on the device timeline signal (~25–97 µs on Vulkan,
+/// bypassing OS timer-tick quantization such as Windows' 15.625 ms 64 Hz tick);
+/// the slice only bounds shutdown/retire re-check latency when the device never
+/// reaches `target`.
+const UNREACHED_WAIT_SLICE: Duration = Duration::from_millis(5);
 
 /// Which park of a streamed layer: which slot of the exchange its call
 /// waits on.
@@ -263,10 +271,16 @@ mod m20_keeping_tests {
     #[test]
     fn keeping_adapts_spin_and_poll_to_measured_layer_duration() {
         let mut keeping = Keeping::new(Rested::fixed(IDLE));
-        // Unmeasured defaults to IDLE active spin.
+        // Unmeasured defaults to IDLE active spin (disabled on macOS).
+        #[cfg(target_os = "macos")]
+        assert_eq!(keeping.active_spin_budget(), Duration::ZERO);
+        #[cfg(not(target_os = "macos"))]
         assert_eq!(keeping.active_spin_budget(), IDLE);
-        // Fast 80 µs layer -> 20 µs active spin, 40 µs max poll.
+        // Fast 80 µs layer -> 20 µs active spin (0 on macOS), 40 µs max poll.
         keeping.measured_layer = Some(Duration::from_micros(80));
+        #[cfg(target_os = "macos")]
+        assert_eq!(keeping.active_spin_budget(), Duration::ZERO);
+        #[cfg(not(target_os = "macos"))]
         assert_eq!(keeping.active_spin_budget(), Duration::from_micros(20));
         assert_eq!(keeping.max_poll_bound(), Duration::from_micros(40));
         // Slow 2 ms prefill layer -> capped at 10 * IDLE (200 µs).
@@ -312,6 +326,8 @@ pub(crate) struct Parks {
     /// Whether a park binds operations on the load's device: none where
     /// kernels wait in place, so nothing registers and no keeper runs.
     pub(super) kept: bool,
+    #[cfg(test)]
+    test_kept: std::sync::atomic::AtomicU8,
     timeline: seismic::Timeline<seismic::timeline::Parks>,
     layers: Vec<ParkLayer>,
     state: Mutex<State>,
@@ -355,6 +371,8 @@ impl Parks {
         Self {
             events,
             kept: !timeline.parks_in_kernels(),
+            #[cfg(test)]
+            test_kept: std::sync::atomic::AtomicU8::new(0),
             timeline,
             publications: layers
                 .iter()
@@ -417,7 +435,18 @@ impl Parks {
 
     /// Whether a park binds operations on the load's device (`!parks_in_kernels`).
     pub(crate) fn kept(&self) -> bool {
+        #[cfg(test)]
+        match self.test_kept.load(Ordering::Acquire) {
+            1 => return false,
+            2 => return true,
+            _ => {}
+        }
         self.kept
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_kept_for_test(&self, kept: bool) {
+        self.test_kept.store(if kept { 2 } else { 1 }, Ordering::Release);
     }
 
     /// The highest step whose `Front` submission has completed on the device
@@ -441,25 +470,33 @@ impl Parks {
         self.decode_front_visible[layer].load(Ordering::Acquire)
     }
 
+    /// Record that `DecodeFront` for `layer` has completed on the device
+    /// through step `through` without waking `events` (used on hit-only /
+    /// zero-DMA layers and `ParkKind::Land` completions where no file miss was
+    /// posted).
+    pub(crate) fn mark_decode_front_visible_quiet(&self, layer: usize, through: Step) {
+        if let Some(slot) = self.decode_front_visible.get(layer) {
+            slot.fetch_max(through, Ordering::Release);
+        }
+    }
+
     /// Record that unified `DecodeFront` for `layer` has completed on the
     /// device through step `through` (for boundary-parked backends such as
     /// Vulkan where unified decode gates on `DecodeReactor`'s timeline rather
     /// than `ParkKind::Land`), and wake the request service so `Look::look`
     /// can read its file request.
     pub(crate) fn mark_decode_front_visible(&self, layer: usize, through: Step) {
-        if let Some(slot) = self.decode_front_visible.get(layer) {
-            slot.fetch_max(through, Ordering::Release);
-        }
+        self.mark_decode_front_visible_quiet(layer, through);
         self.events.notify();
     }
 
     /// Exclusive upper bound of steps whose decode file requests at `layer`
     /// are host-visible for `Look::request`: unbounded (`live_end`) where
-    /// kernels wait in place (`!self.kept`) or while parked at a `Park`
+    /// kernels wait in place (`!self.kept()`) or while parked at a `Park`
     /// (`parked == true`), and up through the last completed unified
     /// `DecodeFront` (`Self::mark_decode_front_visible`) otherwise.
     pub(super) fn decode_visible_end(&self, layer: usize, parked: bool, live_end: Step) -> Step {
-        if !self.kept || parked {
+        if !self.kept() || parked {
             live_end
         } else {
             let visible = self.decode_front_visible(layer);
@@ -469,12 +506,12 @@ impl Parks {
 
     /// Exclusive upper bound of steps whose scratch requests at `layer` are
     /// host-visible for `Scratch::published`: unbounded (`live_end`) where
-    /// kernels wait in place (`!self.kept`), up through the last completed
+    /// kernels wait in place (`!self.kept()`), up through the last completed
     /// `Front` submission (`Self::mark_prefill_front_visible`) under
     /// `tier_copy_dma` where `OnceStage::Fill` registers no park, and
     /// `live_end` only while parked (`Self::parked`) otherwise.
     pub(super) fn scratch_visible_end(&self, layer: usize, tier_copy_dma: bool, live_end: Step) -> Step {
-        if !self.kept {
+        if !self.kept() {
             live_end
         } else if tier_copy_dma {
             let visible = self.prefill_front_visible(layer);
@@ -519,7 +556,7 @@ impl Parks {
     /// slot's request, stored last with system-scope release, orders the
     /// rest).
     pub(in crate::experts) fn published(&self, layer: usize, step: u64) -> bool {
-        if !self.kept {
+        if !self.kept() {
             return true;
         }
         let [registered, at] = self.publication(layer, step);
@@ -564,7 +601,7 @@ impl Parks {
         let state = self.state();
         match state.pending.front() {
             Some(head) => self.device_reached(&state, head.value),
-            None => !self.kept,
+            None => !self.kept(),
         }
     }
 
@@ -639,6 +676,9 @@ impl Parks {
                     break Stop::Unreached(value);
                 }
             }
+            if head.site.kind == ParkKind::Land {
+                self.mark_decode_front_visible_quiet(head.site.layer, head.sequence);
+            }
             if let Some((slots, lane, arrives)) = self.layers[head.site.layer].lane(head.site.kind) {
                 if arrives && !slots.requested(head.sequence, lane) {
                     slots.request(head.sequence, lane);
@@ -665,11 +705,13 @@ impl Parks {
     /// wait for what may settle the parks further, decided under the same
     /// lock as the settling, so no arrival between the two is missed: while
     /// the head is unreached, micro-spin briefly on the lock-free timeline
-    /// counter on the first empty look (`ACTIVE_SPIN`) and thereafter wait
-    /// interruptibly on `changed` with bounded backoff (`IDLE` -> `MAX_POLL`);
-    /// when empty or parked unanswered, block indefinitely on `changed` with
-    /// zero CPU wakeups. False once the load stopped or the device was lost
-    /// ([`Self::lose`]).
+    /// counter on the first empty look (`active_spin_budget`) and thereafter
+    /// block directly on `self.timeline.wait(target, UNREACHED_WAIT_SLICE)`
+    /// (`vkWaitSemaphores` on Vulkan) so arrival wakes on the GPU signal
+    /// without OS timer-tick quantization (`SleepConditionVariableSRW` 15.6 ms
+    /// ticks on Windows); when empty or parked unanswered, block indefinitely
+    /// on `changed` with zero CPU wakeups. False once the load stopped or the
+    /// device was lost ([`Self::lose`]).
     fn look(&self, keeping: &mut Keeping) -> bool {
         let mut state = self.state();
         if state.stopped || self.loss.get().is_some() {
@@ -719,8 +761,15 @@ impl Parks {
                     }
                     keeping.empty_polls = 1;
                 }
-                let rest = keeping.next_rest();
-                let _ = self.changed.wait_timeout(state, rest).expect("parks");
+                let _ = keeping.next_rest();
+                drop(state);
+                match self.timeline.wait(target, UNREACHED_WAIT_SLICE) {
+                    Ok(_) => {}
+                    Err(error) => {
+                        self.lose(&self.state(), format!("the device lost the parks' timeline: {error}"));
+                        return false;
+                    }
+                }
             }
             // Its own settling may have lost the device.
             Stop::Unanswered(_) | Stop::Empty if self.loss.get().is_some() => return false,
@@ -758,7 +807,7 @@ impl Parks {
     /// device is parked there and whether its slot answers it. None while
     /// another thread holds the parks (a stuck holder).
     pub(in crate::experts) fn describe(&self) -> Option<String> {
-        if !self.kept {
+        if !self.kept() {
             return Some("kernels wait in place: none kept".into());
         }
         let state = self.state.try_lock().ok()?;
@@ -1237,7 +1286,7 @@ mod tests {
             parks.rested().get(),
             MAX_POLL
         );
-        // Stopping interrupts the timed condvar wait promptly.
+        // Stopping interrupts the bounded timeline wait promptly.
         let stopping = Instant::now();
         parks.stop();
         keeper.join().unwrap();
@@ -1246,6 +1295,39 @@ mod tests {
             "stop() did not wake keeper promptly: {:?}",
             stopping.elapsed()
         );
+    }
+
+    /// When a layer's GPU work takes longer than the micro-spin budget
+    /// (`> MAX_POLL`, e.g. 1 ms on a 180B streamed MoE layer), the keeper
+    /// enters `self.timeline.wait` (`vkWaitSemaphores` on Vulkan) and wakes
+    /// directly on timeline arrival rather than waiting out `UNREACHED_WAIT_SLICE`
+    /// or coarse OS timer ticks (15.625 ms on Windows).
+    #[test]
+    fn post_spin_land_park_wakes_directly_on_timeline_arrival() {
+        let device = crate::test_support::open_backend(&Devices::discover(&[]).unwrap(), BackendName::Cpu).unwrap();
+        let parks = Arc::new(parks(&device));
+        let keeper = Parks::keep(parks.clone()).unwrap();
+        let land = ParkSite { layer: 0, kind: ParkKind::Land };
+
+        // Wait past the micro-spin budget (`MAX_POLL = 200 µs`) so the keeper
+        // is guaranteed to be inside `self.timeline.wait(target, UNREACHED_WAIT_SLICE)`.
+        parks.register(1, 7, land);
+        std::thread::sleep(Duration::from_millis(1));
+        let arrived = Instant::now();
+        parks.timeline.reach(1).unwrap();
+        assert!(
+            answered_within(&parks.timeline, 1, Duration::from_millis(50)),
+            "post-spin park 1 was not answered promptly"
+        );
+        let wake_latency = arrived.elapsed();
+        assert!(
+            wake_latency < UNREACHED_WAIT_SLICE,
+            "keeper took {wake_latency:?} after reach() (expected direct wake < UNREACHED_WAIT_SLICE {:?})",
+            UNREACHED_WAIT_SLICE
+        );
+
+        parks.stop();
+        keeper.join().unwrap();
     }
 
     /// Under `POLICY_RESOLVED == 1 && POLICY_WHOLE == 0` on a boundary-parked
@@ -1341,5 +1423,48 @@ mod tests {
         assert_eq!(parks.decode_visible_end(1, true, 10), 10);
         parks.kept = false;
         assert_eq!(parks.decode_visible_end(1, false, 10), 10);
+    }
+
+    /// On non-unified boundary-parked backends (`ParkKind::Land`), reaching the
+    /// land park timeline advances `decode_front_visible(layer)` for both
+    /// zero-miss (immediately opened) and miss (unanswered/parked) layers.
+    #[test]
+    fn land_park_reached_advances_decode_front_visible() {
+        let device = crate::test_support::open_backend(&Devices::discover(&[]).unwrap(), BackendName::Cpu).unwrap();
+        let make_layer = || ParkLayer {
+            file: slots(&device, SlotTable::file(4, 4)),
+            scratch: slots(&device, SlotTable::scratch(4, 2)),
+            site: Some(slots(&device, SlotTable::site(2, 4))),
+        };
+        let mut parks = Parks::new(
+            seismic::Timeline::new(&device).unwrap(),
+            vec![make_layer(), make_layer()],
+            Arc::default(),
+        );
+        parks.kept = true;
+
+        // Layer 0 step 7: zero-miss park (slot unanswered = false -> immediately popped on settle).
+        parks.register(1, 7, ParkSite { layer: 0, kind: ParkKind::Land });
+        // Layer 1 step 7: miss park (slot requested and unanswered -> remains parked).
+        parks.layers[1].file.request(7, 0);
+        parks.register(2, 7, ParkSite { layer: 1, kind: ParkKind::Land });
+
+        assert_eq!(parks.decode_front_visible(0), 0);
+        assert_eq!(parks.decode_front_visible(1), 0);
+
+        // Before timeline reaches 1: nothing visible.
+        assert!(!parks.settle());
+        assert_eq!(parks.decode_front_visible(0), 0);
+
+        // Timeline reaches 1 (zero-miss layer 0 completes DecodeFront).
+        parks.timeline.reach(1).unwrap();
+        assert!(parks.settle());
+        assert_eq!(parks.decode_front_visible(0), 7);
+        assert_eq!(parks.decode_front_visible(1), 0);
+
+        // Timeline reaches 2 (miss layer 1 completes DecodeFront, still parked unanswered).
+        parks.timeline.reach(2).unwrap();
+        assert!(!parks.settle());
+        assert_eq!(parks.decode_front_visible(1), 7);
     }
 }

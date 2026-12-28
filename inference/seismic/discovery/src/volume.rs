@@ -125,10 +125,11 @@ mod platform {
     /// The UUID udev names the block device by (`/dev/disk/by-uuid`). None
     /// for a filesystem without one: one on no block device (network,
     /// tmpfs, overlay), a block device udev names no device node of, a host
-    /// without udev's UUID links, or a device no link resolves to. Any
-    /// other read failure is an error.
-    fn filesystem_uuid(block: &Path) -> std::io::Result<Option<String>> {
-        let absent = |error: &std::io::Error| error.kind() == std::io::ErrorKind::NotFound;
+    /// without udev's UUID links, a restricted container refusing `/sys` or
+    /// `/dev/disk/by-uuid`, or a device no link resolves to. Any other read
+    /// failure is an error.
+    pub(super) fn filesystem_uuid(block: &Path) -> std::io::Result<Option<String>> {
+        let absent = seismic_memory::unanswered;
         let uevent = match std::fs::read_to_string(block.join("uevent")) {
             Ok(uevent) => uevent,
             Err(error) if absent(&error) => return Ok(None),
@@ -237,5 +238,12 @@ mod tests {
         assert_eq!(identify(&directory).unwrap(), volume);
         assert!(size(&directory).unwrap().value >= volume_available(&directory).unwrap().value);
         std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn filesystem_uuid_tolerates_missing_sysfs_block_entry() {
+        let missing = std::env::temp_dir().join(format!("seismic-missing-block-{}", std::process::id()));
+        assert_eq!(platform::filesystem_uuid(&missing).unwrap(), None);
     }
 }

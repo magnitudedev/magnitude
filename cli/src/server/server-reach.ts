@@ -15,7 +15,13 @@ export const withLocalService = <A, E>(origin: string, use: (client: MagnitudeCl
 
 export interface ServerReach {
   readonly endpoint: string
-  readonly network: Option.Option<Pick<NetworkAccessSettings, "enabled" | "bind" | "interfaces" | "port" | "pending" | "container">>
+  readonly network: Option.Option<
+    Pick<NetworkAccessSettings, "enabled" | "bind" | "interfaces" | "port" | "pending" | "container" | "remoteApp"> & {
+      readonly tls?: boolean
+      readonly reachableAddresses?: ReadonlyArray<string>
+      readonly warning?: Option.Option<string>
+    }
+  >
   readonly configPath: string
   /** Started by a service manager, which restarts it after Ctrl+C or a kill. */
   readonly service: boolean
@@ -23,7 +29,33 @@ export interface ServerReach {
   readonly kubernetes: boolean
 }
 
-const host = (address: string) => address.includes(":") ? `[${address}]` : address
+const host = (address: string) => address.includes(":") && !address.startsWith("[") ? `[${address}]` : address
+
+type ReachAddress = {
+  readonly address: string
+  readonly kind: NetworkAccessSettings["interfaces"][number]["kind"] | undefined
+}
+
+const reachAddresses = (
+  network: NonNullable<Option.Option.Value<ServerReach["network"]>>,
+): readonly ReachAddress[] => {
+  const kindByAddress = new Map(network.interfaces.map(entry => [entry.address, entry.kind]))
+  if (network.reachableAddresses !== undefined) {
+    const entries = network.reachableAddresses.map((address): ReachAddress => ({
+      address,
+      kind: kindByAddress.get(address),
+    }))
+    // Omit virtual adapters when listening on all interfaces alongside real ones,
+    // while keeping an explicit virtual-interface bind (the only address served).
+    const nonVirtual = entries.filter(entry => entry.kind !== "virtual")
+    return nonVirtual.length > 0 ? nonVirtual : entries
+  }
+  const configuredBind = Option.getOrUndefined(network.bind)
+  if (configuredBind !== undefined && configuredBind !== "0.0.0.0" && configuredBind !== "::") {
+    return [{ address: configuredBind, kind: kindByAddress.get(configuredBind) }]
+  }
+  return network.interfaces.filter(entry => entry.kind !== "virtual")
+}
 
 /** The SSH tunnel to the loopback endpoint, forwarding the same port on the other device. */
 const sshTunnel = (endpoint: string) => {
@@ -38,16 +70,38 @@ const sshTunnel = (endpoint: string) => {
  */
 export const renderServerReach = (reach: ServerReach): readonly string[] => {
   const network = Option.getOrUndefined(reach.network)
+  const scheme = network?.tls ? "https" : "http"
   if (network?.container) return renderContainerReach(reach, network)
   const lines = [`On this computer:   ${reach.endpoint}`]
-  const addresses = network?.enabled ? network.interfaces.filter(entry => entry.kind !== "virtual") : []
-  if (network?.enabled && addresses.length > 0) {
+  const warning = network?.warning !== undefined ? Option.getOrUndefined(network.warning) : undefined
+  const fallbackToLoopback = network?.enabled === true
+    && network.reachableAddresses !== undefined
+    && network.reachableAddresses.length === 0
+    && warning !== undefined
+  const addresses = network?.enabled && !fallbackToLoopback
+    ? reachAddresses(network)
+    : []
+  if (fallbackToLoopback) {
+    lines.push(
+      `Warning: ${warning}`,
+      `Or reach it through an SSH tunnel: ${sshTunnel(reach.endpoint)}`,
+    )
+  } else if (network?.enabled && addresses.length > 0) {
     lines.push("From other devices (inference API, send the network access key as a Bearer token):")
-    for (const entry of addresses) lines.push(`  http://${host(entry.address)}:${network.port}/inference/v1${entry.kind === "tailscale" ? "  (Tailscale)" : ""}`)
-    lines.push(`Browser app from another device: ${sshTunnel(reach.endpoint)}`)
+    for (const entry of addresses) lines.push(`  ${scheme}://${host(entry.address)}:${network.port}/inference/v1${entry.kind === "tailscale" ? "  (Tailscale)" : ""}`)
+    if (network.remoteApp) {
+      lines.push("Browser app from another device (sign in with the network access key):")
+      for (const entry of addresses) lines.push(`  ${scheme}://${host(entry.address)}:${network.port}${entry.kind === "tailscale" ? "  (Tailscale)" : ""}`)
+    } else {
+      lines.push(`Browser app from another device: ${sshTunnel(reach.endpoint)}`)
+    }
   } else if (network?.enabled) {
-    lines.push(`From other devices: http://<this machine>:${network.port}/inference/v1 (send the network access key as a Bearer token).`)
-    lines.push(`Browser app from another device: ${sshTunnel(reach.endpoint)}`)
+    lines.push(`From other devices: ${scheme}://<this machine>:${network.port}/inference/v1 (send the network access key as a Bearer token).`)
+    if (network.remoteApp) {
+      lines.push(`Browser app from another device: ${scheme}://<this machine>:${network.port} (sign in with the network access key).`)
+    } else {
+      lines.push(`Browser app from another device: ${sshTunnel(reach.endpoint)}`)
+    }
   } else {
     lines.push(
       "Only this computer can reach it. To use it from other devices, turn on network access in the browser app",
@@ -55,6 +109,7 @@ export const renderServerReach = (reach: ServerReach): readonly string[] => {
       `Or reach it through an SSH tunnel: ${sshTunnel(reach.endpoint)}`,
     )
   }
+  if (!fallbackToLoopback && warning !== undefined) lines.push(`Warning: ${warning}`)
   if (network?.pending) lines.push("A network access change applies when Magnitude restarts.")
   return lines
 }

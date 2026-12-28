@@ -11,14 +11,14 @@
     "./desktop-control": "./src/desktop-control.ts",
     "./boundary": "./src/boundary/index.ts",
     "./transport": "./src/transport/index.ts",
-    "./acn-identity": "./src/acn-identity.ts"
+    "./acn-identity": "./src/acn-identity.ts",
+    "./schemas/*": "./src/schemas/*.ts"
   },
   "scripts": {
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
     "@effect/platform": "^0.96.0",
-    "@magnitudedev/ai": "workspace:*",
     "@magnitudedev/icn-protocol": "workspace:*",
     "@magnitudedev/utils": "workspace:*",
     "effect": "^3.21.2",

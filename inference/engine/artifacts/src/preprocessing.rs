@@ -48,15 +48,30 @@ pub enum ImageResize {
         min_pixels: usize,
         max_pixels: usize,
     },
+    /// Aspect-preserving resize onto a patch-aligned canvas within a framed
+    /// decoder-token budget (`H_c * (W_c + 1) + 2 <= max_tokens` where
+    /// `H_c = ceil(H_p / merge)`, `W_c = ceil(W_p / merge)`), upscaling
+    /// smaller images to `min_pixels` first, centered on gray 127 (`[127/255; 3]`),
+    /// emitting patches in patch raster order rounded to BF16 (DeepSeek-V4.1).
+    FramedTokenBudget {
+        min_pixels: usize,
+        max_tokens: usize,
+    },
+    /// Aspect-preserving resize capping the longest edge at `max_size` pixels
+    /// and aligning both sides to whole cells `patch · merge` (Pixtral / Mistral 5).
+    LongestEdge { max_size: usize },
 }
 
-/// The separable, scale-aware (antialiasing) resampling filter.
+/// The separable resampling filter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Resampling {
-    /// PIL bicubic (a = −0.5, support 2).
+    /// PIL bicubic (a = −0.5, support 2, scale-aware antialiasing, RGB8 rounding).
     Bicubic,
-    /// PIL Lanczos (a = 3, support 3).
+    /// PIL Lanczos (a = 3, support 3, scale-aware antialiasing, RGB8 rounding).
     Lanczos,
+    /// OpenCV `INTER_CUBIC` on float32 pixels (a = −0.75, 4 taps, replicated
+    /// borders, no antialiasing, unclipped float output; Pixtral / Mistral 5).
+    BicubicF32,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -112,6 +127,8 @@ impl ImageProcessorConfig {
                 min_patches,
                 max_patches,
             } => min_patches == 0 || min_patches > max_patches || max_patches < merge_area,
+            ImageResize::FramedTokenBudget { max_tokens, .. } => max_tokens < 4,
+            ImageResize::LongestEdge { max_size } => max_size < factor,
         };
         if factor == 0
             || self.frames == 0
@@ -150,10 +167,19 @@ impl ImageProcessorConfig {
                 min_pixels,
                 max_pixels,
             } => (b"padded-canvas:ceil-align:black", [min_pixels, max_pixels]),
+            ImageResize::FramedTokenBudget {
+                min_pixels,
+                max_tokens,
+            } => (
+                b"framed-token-budget:patch-raster:gray127:bf16",
+                [min_pixels, max_tokens],
+            ),
+            ImageResize::LongestEdge { max_size } => (b"longest-edge:ceil-cell", [max_size, 0]),
         };
         let resampling: &[u8] = match self.resampling {
             Resampling::Bicubic => b"bicubic:a=-0.5:scale-aware-antialias:rgb8",
             Resampling::Lanczos => b"lanczos:a=3:scale-aware-antialias:rgb8",
+            Resampling::BicubicF32 => b"bicubic:a=-0.75:opencv-f32:unclipped",
         };
         for field in [
             resize,
@@ -214,6 +240,8 @@ impl ImageProcessor {
         let whole = |canvas| Target {
             canvas,
             content: canvas,
+            offset: (0, 0),
+            fill: [0.0; 3],
         };
         match self.config.resize {
             ImageResize::Slices { resolution, .. } => slicing::best_size(
@@ -255,6 +283,20 @@ impl ImageProcessor {
                 min_pixels,
                 max_pixels,
             } => padded_canvas(height, width, cell, min_pixels, max_pixels),
+            ImageResize::FramedTokenBudget {
+                min_pixels,
+                max_tokens,
+            } => framed_token_budget(
+                height,
+                width,
+                self.config.patch,
+                self.config.merge,
+                min_pixels,
+                max_tokens,
+            ),
+            ImageResize::LongestEdge { max_size } => {
+                longest_edge_size(height, width, cell, max_size).map(whole)
+            }
         }
     }
 
@@ -320,10 +362,12 @@ impl ImageProcessor {
                     let Target {
                         canvas: (h, w),
                         content: (content_h, content_w),
+                        offset,
+                        fill,
                     } = self.target(image.height() as usize, image.width() as usize)?;
                     self.prepared_rows(rows, h, w)?;
                     let content = resize(&source, content_w, content_h, self.config.resampling)?;
-                    vec![pad(content, w, h)]
+                    vec![pad(content, w, h, offset, fill)]
                 }
             };
             for crop in crops {
@@ -385,6 +429,34 @@ impl ImageProcessor {
     ) -> Result<(), String> {
         let patch = self.config.patch;
         let merge = self.config.merge;
+        let write_patch = |patch_y: usize, patch_x: usize, bf16: bool, output: &mut Vec<u8>| {
+            for channel in 0..3 {
+                for _frame in 0..self.config.frames {
+                    for y in 0..patch {
+                        for x in 0..patch {
+                            let pixel = image.get_pixel(
+                                (patch_x * patch + x) as u32,
+                                (patch_y * patch + y) as u32,
+                            )[channel];
+                            let mut normalized =
+                                (pixel - self.config.mean[channel]) / self.config.std[channel];
+                            if bf16 {
+                                normalized = round_f32_to_bf16(normalized);
+                            }
+                            output.extend_from_slice(&normalized.to_le_bytes());
+                        }
+                    }
+                }
+            }
+        };
+        if matches!(self.config.resize, ImageResize::FramedTokenBudget { .. }) {
+            for patch_y in 0..grid_height {
+                for patch_x in 0..grid_width {
+                    write_patch(patch_y, patch_x, true, output);
+                }
+            }
+            return Ok(());
+        }
         if grid_height % merge != 0 || grid_width % merge != 0 {
             return Err("image grid is not merge aligned".into());
         }
@@ -394,21 +466,7 @@ impl ImageProcessor {
                     for merge_x in 0..merge {
                         let patch_y = block_y * merge + merge_y;
                         let patch_x = block_x * merge + merge_x;
-                        for channel in 0..3 {
-                            for _frame in 0..self.config.frames {
-                                for y in 0..patch {
-                                    for x in 0..patch {
-                                        let pixel = image.get_pixel(
-                                            (patch_x * patch + x) as u32,
-                                            (patch_y * patch + y) as u32,
-                                        )[channel];
-                                        let normalized = (pixel - self.config.mean[channel])
-                                            / self.config.std[channel];
-                                        output.extend_from_slice(&normalized.to_le_bytes());
-                                    }
-                                }
-                            }
-                        }
+                        write_patch(patch_y, patch_x, false, output);
                     }
                 }
             }
@@ -417,21 +475,43 @@ impl ImageProcessor {
     }
 }
 
-/// A resized image's canvas and the content size inside it (the content's
-/// top-left corner is the canvas's).
+/// Round an F32 value to nearest-even BF16, represented back as F32.
+fn round_f32_to_bf16(value: f32) -> f32 {
+    let bits = value.to_bits();
+    if bits & 0x7fff_ffff > 0x7f80_0000 {
+        return value;
+    }
+    let lsb = (bits >> 16) & 1;
+    let rounded = bits.wrapping_add(0x7fff + lsb) & 0xffff_0000;
+    f32::from_bits(rounded)
+}
+
+/// A resized image's canvas, content size, paste offset `(y, x)`, and pad fill.
 #[derive(Clone, Copy, Debug)]
 struct Target {
     canvas: (usize, usize),
     content: (usize, usize),
+    offset: (i64, i64),
+    fill: [f32; 3],
 }
 
-/// `content` on a black canvas of `width` by `height`, at the top left.
-fn pad(content: image::Rgb32FImage, width: usize, height: usize) -> image::Rgb32FImage {
-    if content.width() as usize == width && content.height() as usize == height {
+/// `content` on a `fill`-colored canvas of `width` by `height` at `offset = (y, x)`.
+fn pad(
+    content: image::Rgb32FImage,
+    width: usize,
+    height: usize,
+    (offset_y, offset_x): (i64, i64),
+    fill: [f32; 3],
+) -> image::Rgb32FImage {
+    if content.width() as usize == width
+        && content.height() as usize == height
+        && offset_x == 0
+        && offset_y == 0
+    {
         return content;
     }
-    let mut canvas = image::Rgb32FImage::new(width as u32, height as u32);
-    image::imageops::replace(&mut canvas, &content, 0, 0);
+    let mut canvas = image::Rgb32FImage::from_pixel(width as u32, height as u32, image::Rgb(fill));
+    image::imageops::replace(&mut canvas, &content, offset_x, offset_y);
     canvas
 }
 
@@ -516,6 +596,118 @@ fn padded_canvas(
     Ok(Target {
         canvas: (canvas_height, canvas_width),
         content: (content(height, canvas_height), content(width, canvas_width)),
+        offset: (0, 0),
+        fill: [0.0; 3],
+    })
+}
+
+/// DeepSeek-V4.1 `plan_image_grid` + `ImageOps.pad(color=(127, 127, 127))`:
+/// upscale images below `min_pixels` while preserving aspect, ceil-align both
+/// sides to `patch`, shrink via `solve_resize_ratio` if the framed token block
+/// `H_c * (W_c + 1) + 2` exceeds `max_tokens` (where `H_c = ceil(H_p / merge)`,
+/// `W_c = ceil(W_p / merge)`), then contain and center-pad onto gray 127.
+fn framed_token_budget(
+    orig_height: usize,
+    orig_width: usize,
+    patch: usize,
+    merge: usize,
+    min_pixels: usize,
+    max_tokens: usize,
+) -> Result<Target, String> {
+    if max_tokens < 4 {
+        return Err("framed token budget holds no cell".into());
+    }
+    let cell = patch
+        .checked_mul(merge)
+        .ok_or("image cell side overflows")?;
+    let align_patch = |value: usize| -> Result<usize, String> {
+        value
+            .div_ceil(patch)
+            .checked_mul(patch)
+            .ok_or_else(|| String::from("resized image extent overflows"))
+    };
+    let mut width = orig_width;
+    let mut height = orig_height;
+    let orig_pixels = width
+        .checked_mul(height)
+        .ok_or("image pixel count overflows")?;
+    if min_pixels > 0 && orig_pixels > 0 && orig_pixels < min_pixels {
+        let ratio = (min_pixels as f64 / orig_pixels as f64).sqrt();
+        width = ((width as f64 * ratio) as usize).max(1);
+        height = ((height as f64 * ratio) as usize).max(1);
+    }
+    let mut best_width = align_patch(width)?;
+    let mut best_height = align_patch(height)?;
+    let framed_tokens = |bh: usize, bw: usize| -> Result<usize, String> {
+        let llm_h = (bh / patch).div_ceil(merge);
+        let llm_w = (bw / patch).div_ceil(merge);
+        llm_w
+            .checked_add(1)
+            .and_then(|row| llm_h.checked_mul(row))
+            .and_then(|grid| grid.checked_add(2))
+            .ok_or_else(|| String::from("framed token count overflows"))
+    };
+    if framed_tokens(best_height, best_width)? > max_tokens {
+        let ratio = height as f64 / width as f64;
+        let max_w_f = ((max_tokens - 2) as f64 / ratio + 0.25).sqrt() - 0.5;
+        let max_h_f = max_w_f * ratio;
+        if max_w_f < 1.0 {
+            best_height = ((max_tokens - 2) / 2)
+                .checked_mul(cell)
+                .ok_or("resized image extent overflows")?;
+            best_width = cell;
+        } else if max_h_f < 1.0 {
+            best_height = cell;
+            best_width = (max_tokens - 3)
+                .checked_mul(cell)
+                .ok_or("resized image extent overflows")?;
+        } else {
+            let beta = (max_w_f.floor() * cell as f64 / width as f64)
+                .min(max_h_f.floor() * cell as f64 / height as f64);
+            best_height = ((height as f64 * beta / patch as f64).floor() as usize)
+                .max(1)
+                .checked_mul(patch)
+                .ok_or("resized image extent overflows")?;
+            best_width = ((width as f64 * beta / patch as f64).floor() as usize)
+                .max(1)
+                .checked_mul(patch)
+                .ok_or("resized image extent overflows")?;
+        }
+        if best_height == 0
+            || best_width == 0
+            || framed_tokens(best_height, best_width)? > max_tokens
+        {
+            return Err("resized image exceeds framed token budget".into());
+        }
+    }
+    let im_ratio = orig_width as f64 / orig_height as f64;
+    let dest_ratio = best_width as f64 / best_height as f64;
+    let (content_height, content_width) = if im_ratio != dest_ratio {
+        if im_ratio > dest_ratio {
+            (
+                ((orig_height as f64 / orig_width as f64 * best_width as f64).round_ties_even()
+                    as usize)
+                    .clamp(1, best_height),
+                best_width,
+            )
+        } else {
+            (
+                best_height,
+                ((orig_width as f64 / orig_height as f64 * best_height as f64).round_ties_even()
+                    as usize)
+                    .clamp(1, best_width),
+            )
+        }
+    } else {
+        (best_height, best_width)
+    };
+    let offset_x = ((best_width - content_width) as f64 * 0.5).round_ties_even() as i64;
+    let offset_y = ((best_height - content_height) as f64 * 0.5).round_ties_even() as i64;
+    Ok(Target {
+        canvas: (best_height, best_width),
+        content: (content_height, content_width),
+        offset: (offset_y, offset_x),
+        fill: [127.0 / 255.0; 3],
     })
 }
 
@@ -753,6 +945,41 @@ fn patch_bounds_size(
     Ok((side(rows)?, side(columns)?))
 }
 
+/// Pixtral / Mistral 5 longest-edge resize: scale down proportionally if either
+/// side exceeds `max_size`, then align both sides up to multiples of `cell`
+/// (`patch · merge`) without exceeding `floor(max_size / cell) * cell`.
+fn longest_edge_size(
+    height: usize,
+    width: usize,
+    cell: usize,
+    max_size: usize,
+) -> Result<(usize, usize), String> {
+    if max_size < cell {
+        return Err("longest edge limit holds no cell".into());
+    }
+    let ratio = (height as f64 / max_size as f64).max(width as f64 / max_size as f64);
+    let (h, w) = if ratio > 1.0 {
+        (
+            (height as f64 / ratio).floor().max(1.0) as usize,
+            (width as f64 / ratio).floor().max(1.0) as usize,
+        )
+    } else {
+        (height, width)
+    };
+    let cap = (max_size / cell)
+        .checked_mul(cell)
+        .ok_or_else(|| String::from("resized image extent overflows"))?;
+    let align = |side: usize| -> Result<usize, String> {
+        let aligned = side
+            .div_ceil(cell)
+            .max(1)
+            .checked_mul(cell)
+            .ok_or_else(|| String::from("resized image extent overflows"))?;
+        Ok(aligned.min(cap))
+    };
+    Ok((align(h)?, align(w)?))
+}
+
 /// CPython's `hash((a, b))` of two small non-negative integers
 /// (`tupleobject.c`, xxHash lanes).
 fn python_pair_hash(a: u64, b: u64) -> u64 {
@@ -845,6 +1072,7 @@ impl Resampling {
         match self {
             Self::Bicubic => 2.0,
             Self::Lanczos => 3.0,
+            Self::BicubicF32 => unreachable!("BicubicF32 uses resize_bicubic_f32"),
         }
     }
 
@@ -852,6 +1080,7 @@ impl Resampling {
         match self {
             Self::Bicubic => cubic(value),
             Self::Lanczos => lanczos(value),
+            Self::BicubicF32 => unreachable!("BicubicF32 uses resize_bicubic_f32"),
         }
     }
 }
@@ -894,6 +1123,85 @@ fn filter_spans(
     Ok(spans)
 }
 
+fn resize_bicubic_f32(
+    source: &image::Rgb32FImage,
+    output_width: usize,
+    output_height: usize,
+) -> Result<image::Rgb32FImage, String> {
+    let source_width = source.width() as usize;
+    let source_height = source.height() as usize;
+    if source_width == 0 || source_height == 0 || output_width == 0 || output_height == 0 {
+        return Err("resize dimensions must be nonzero".into());
+    }
+    struct Taps {
+        idx: [usize; 4],
+        w: [f32; 4],
+    }
+    let make_taps = |n_dst: usize, n_src: usize| -> Vec<Taps> {
+        const A: f32 = -0.75;
+        let scale = n_src as f64 / n_dst as f64;
+        let max_src = (n_src - 1) as isize;
+        let mut res = Vec::with_capacity(n_dst);
+        for i in 0..n_dst {
+            let mut f = ((i as f64 + 0.5) * scale - 0.5) as f32;
+            let i0 = f.floor() as isize;
+            f -= i0 as f32;
+            let w0 = ((A * (f + 1.0) - 5.0 * A) * (f + 1.0) + 8.0 * A) * (f + 1.0) - 4.0 * A;
+            let w1 = ((A + 2.0) * f - (A + 3.0)) * f * f + 1.0;
+            let one_minus_f = 1.0 - f;
+            let w2 = ((A + 2.0) * one_minus_f - (A + 3.0)) * one_minus_f * one_minus_f + 1.0;
+            let w3 = 1.0 - w0 - w1 - w2;
+            let idx = [
+                (i0 - 1).clamp(0, max_src) as usize,
+                i0.clamp(0, max_src) as usize,
+                (i0 + 1).clamp(0, max_src) as usize,
+                (i0 + 2).clamp(0, max_src) as usize,
+            ];
+            res.push(Taps {
+                idx,
+                w: [w0, w1, w2, w3],
+            });
+        }
+        res
+    };
+    let tx = make_taps(output_width, source_width);
+    let ty = make_taps(output_height, source_height);
+    let intermediate_len = output_width
+        .checked_mul(source_height)
+        .and_then(|value| value.checked_mul(3))
+        .ok_or("bicubic intermediate extent overflows")?;
+    let mut intermediate = vec![0.0f32; intermediate_len];
+    for y in 0..source_height {
+        for (x, taps) in tx.iter().enumerate() {
+            let mut acc = [0.0f32; 3];
+            for k in 0..4 {
+                let pixel = source.get_pixel(taps.idx[k] as u32, y as u32);
+                let w = taps.w[k];
+                for c in 0..3 {
+                    acc[c] += pixel[c] * w;
+                }
+            }
+            let base = (y * output_width + x) * 3;
+            intermediate[base..base + 3].copy_from_slice(&acc);
+        }
+    }
+    let mut resized = image::Rgb32FImage::new(output_width as u32, output_height as u32);
+    for (y, taps) in ty.iter().enumerate() {
+        for x in 0..output_width {
+            let mut acc = [0.0f32; 3];
+            for k in 0..4 {
+                let base = (taps.idx[k] * output_width + x) * 3;
+                let w = taps.w[k];
+                for c in 0..3 {
+                    acc[c] += intermediate[base + c] * w;
+                }
+            }
+            resized.put_pixel(x as u32, y as u32, image::Rgb(acc));
+        }
+    }
+    Ok(resized)
+}
+
 fn resize(
     source: &image::Rgb32FImage,
     output_width: usize,
@@ -904,6 +1212,9 @@ fn resize(
     let source_height = source.height() as usize;
     if source_width == output_width && source_height == output_height {
         return Ok(source.clone());
+    }
+    if matches!(resampling, Resampling::BicubicF32) {
+        return resize_bicubic_f32(source, output_width, output_height);
     }
     let horizontal = filter_spans(source_width, output_width, resampling)?;
     let vertical = filter_spans(source_height, output_height, resampling)?;

@@ -7,7 +7,8 @@
 //!      backends so `routed_route_streamed`, `DecodeHits` (`late == 2`), and
 //!      `routed_down_project` run strictly in GPU L2/VRAM.
 //!    - `front_sources_host`: host-mapped pinned snapshot written by
-//!      `routed_stage_host` ONLY when waking `DecodeReactor`, ordered before
+//!      `routed_stage_host` ONLY when waking `DecodeReactor` for DMA/file work
+//!      (`READY_FLAG_FILE_PENDING | READY_FLAG_CE_DMA`), ordered before
 //!      `__threadfence_system()` + `st.release.sys` of `READY_RING_READY_GEN`.
 //!    - `back_sources`: Wave 1 (`DecodeBack_Host` / unmasked `back_sources_dev`).
 //!    - `file_sources`: Wave 2 (`DecodeBack_File` when `FlightMode::SplitWave`,
@@ -37,6 +38,12 @@ pub(crate) struct UnifiedDecodeFlight {
     pub back_sources: Tensor,
     pub file_sources: Tensor,
     pub ready_slot: Tensor,
+    /// Boundary-parked (`!parks_in_kernels`, Vulkan) `DecodeFront` completion
+    /// timeline signalled immediately before `land_gate`: proves `DecodeFront`
+    /// and its trailing `SHADER_WRITE -> HOST_READ` barrier have completed
+    /// before `DecodeReactor` reads `ready_slot`, `front_sources_host`, or
+    /// exposes `file` to `Look::look`. `None` on in-kernel-parked backends (CUDA).
+    pub front_done: Option<Timeline<seismic::timeline::Reached>>,
     pub land_gate: Timeline<seismic::timeline::Gate>,
     pub host_done: Timeline<seismic::timeline::Reached>,
     pub file_gate: Timeline<seismic::timeline::Gate>,
@@ -158,6 +165,11 @@ pub(crate) fn signal_zero_dma_with(
 /// Hardware timeline handles owned by one unified streamed decode bank.
 #[derive(Clone)]
 pub(crate) struct FlightGates {
+    /// Boundary-parked (`!parks_in_kernels`, Vulkan) `DecodeFront` completion
+    /// timeline signalled on `DecodeFront`'s existing submission right before
+    /// `land_gate`. `None` on in-kernel-parked backends (CUDA), where
+    /// `__threadfence_system()` + `st.release.sys` orders host visibility.
+    pub front_done: Option<Timeline<seismic::timeline::Reached>>,
     pub land_gate: Timeline<seismic::timeline::Gate>,
     pub land_gate_dev_addr: u64,
     pub host_done: Timeline<seismic::timeline::Reached>,
@@ -167,11 +179,19 @@ pub(crate) struct FlightGates {
 }
 
 impl FlightGates {
-    /// Allocate the 4 hardware timelines for `device`. Backends that expose
+    /// Allocate the hardware timelines for `device`. Backends that expose
     /// device-addressable 32-bit gate words (CUDA) enable GPU self-gating;
-    /// backends using `vk::Semaphore` timelines (Vulkan) leave dev addrs at `0`
-    /// so `DecodeReactor` handles the zero-DMA fast path.
+    /// boundary-parked backends (`!parks_in_kernels`, Vulkan) additionally
+    /// allocate `front_done` so `DecodeReactor` waits for `DecodeFront`'s
+    /// submission and trailing host-read barrier before reading `ready_slot`
+    /// or `front_sources_host`.
     pub(crate) fn new(device: &Device) -> Result<Self, String> {
+        let front_done = (!device.backend().parks_in_kernels())
+            .then(|| {
+                Timeline::<seismic::timeline::Reached>::new(device)
+                    .map_err(|err| format!("failed to create decode front_done timeline: {err}"))
+            })
+            .transpose()?;
         let land_gate = Timeline::<seismic::timeline::Gate>::new(device)
             .map_err(|err| format!("failed to create decode land gate timeline: {err}"))?;
         let land_gate_dev_addr = land_gate.device_address().unwrap_or(0);
@@ -183,6 +203,7 @@ impl FlightGates {
         let completed_gen = Timeline::<seismic::timeline::Reached>::new(device)
             .map_err(|err| format!("failed to create decode completed_gen timeline: {err}"))?;
         Ok(Self {
+            front_done,
             land_gate,
             land_gate_dev_addr,
             host_done,
@@ -190,6 +211,18 @@ impl FlightGates {
             file_gate_dev_addr,
             completed_gen,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_front_done(device: &Device) -> Result<Self, String> {
+        let mut gates = Self::new(device)?;
+        if gates.front_done.is_none() {
+            gates.front_done = Some(
+                Timeline::<seismic::timeline::Reached>::new(device)
+                    .map_err(|err| format!("failed to create decode front_done timeline: {err}"))?,
+            );
+        }
+        Ok(gates)
     }
 
     /// Best-effort unblock of BOTH `land_gate` and `file_gate` after a terminal
@@ -293,11 +326,12 @@ pub(crate) struct FlightSlotRing {
     slot_last_gen: Box<[AtomicU64]>,
     slot_direct_tier: Box<[AtomicBool]>,
     slot_mask_hits: Box<[AtomicBool]>,
-    /// Packed `(submitted_gen << 1) | u64::from(submitted_mask_hits)`.
+    slot_needs_pace: Box<[AtomicBool]>,
+    /// Packed `(submitted_gen << 2) | (u64::from(submitted_needs_pace) << 1) | u64::from(submitted_mask_hits)`.
     ///
-    /// Binding `mask_hits_back` atomically to `submitted_gen` prevents
-    /// ring-slot aliasing when a later uncommitted flight overwrites the same
-    /// ring slot without advancing `submitted_gen`.
+    /// Binding `mask_hits_back` and `needs_pace` atomically to `submitted_gen`
+    /// prevents ring-slot aliasing when a later uncommitted flight overwrites
+    /// the same ring slot without advancing `submitted_gen`.
     submitted_state: AtomicU64,
 }
 
@@ -309,6 +343,7 @@ impl FlightSlotRing {
             slot_last_gen: (0..slot_count).map(|_| AtomicU64::new(0)).collect(),
             slot_direct_tier: (0..slot_count).map(|_| AtomicBool::new(false)).collect(),
             slot_mask_hits: (0..slot_count).map(|_| AtomicBool::new(false)).collect(),
+            slot_needs_pace: (0..slot_count).map(|_| AtomicBool::new(false)).collect(),
             submitted_state: AtomicU64::new(0),
         }
     }
@@ -357,13 +392,21 @@ impl FlightSlotRing {
         check_reached(prev)
     }
 
-    /// Record `gen` and its graph-emitted `direct_tier` / `mask_hits_back`
-    /// contract as the live owner of `slot`. Caller MUST have verified
-    /// [`Self::slot_reusable`] returned `Ok(true)` and completed all fallible
-    /// lookups first.
-    pub(crate) fn publish_slot(&self, slot: usize, gen: u64, direct_tier: bool, mask_hits_back: bool) {
+    /// Record `gen` and its graph-emitted `direct_tier` / `mask_hits_back` /
+    /// `needs_pace` contract as the live owner of `slot`. Caller MUST have
+    /// verified [`Self::slot_reusable`] returned `Ok(true)` and completed all
+    /// fallible lookups first.
+    pub(crate) fn publish_slot(
+        &self,
+        slot: usize,
+        gen: u64,
+        direct_tier: bool,
+        mask_hits_back: bool,
+        needs_pace: bool,
+    ) {
         self.slot_direct_tier[slot].store(direct_tier, Ordering::Release);
         self.slot_mask_hits[slot].store(mask_hits_back, Ordering::Release);
+        self.slot_needs_pace[slot].store(needs_pace, Ordering::Release);
         self.slot_last_gen[slot].store(gen, Ordering::Release);
     }
 
@@ -384,33 +427,38 @@ impl FlightSlotRing {
         if released {
             self.slot_direct_tier[slot].store(false, Ordering::Release);
             self.slot_mask_hits[slot].store(false, Ordering::Release);
+            self.slot_needs_pace[slot].store(false, Ordering::Release);
         }
         released
     }
 
     pub(crate) fn commit(&self, gen: u64) {
         assert!(
-            gen < (1u64 << 63),
-            "flight generation exceeds 63-bit packed submitted state"
+            gen < (1u64 << 62),
+            "flight generation exceeds 62-bit packed submitted state"
         );
-        let mask_hits = if gen > 0 {
-            self.slot_mask_hits[self.slot_for(gen)].load(Ordering::Acquire)
+        let (mask_hits, needs_pace) = if gen > 0 {
+            let slot = self.slot_for(gen);
+            (
+                self.slot_mask_hits[slot].load(Ordering::Acquire),
+                self.slot_needs_pace[slot].load(Ordering::Acquire),
+            )
         } else {
-            false
+            (false, false)
         };
-        let packed = (gen << 1) | u64::from(mask_hits);
+        let packed = (gen << 2) | (u64::from(needs_pace) << 1) | u64::from(mask_hits);
         self.submitted_state.fetch_max(packed, Ordering::SeqCst);
     }
 
     pub(crate) fn submitted(&self, order: Ordering) -> u64 {
-        self.submitted_state.load(order) >> 1
+        self.submitted_state.load(order) >> 2
     }
 
-    /// Atomically return `(submitted_gen, submitted_mask_hits)` for the highest
-    /// committed flight without consulting any reusable ring slot.
-    pub(crate) fn submitted_with_mask_hits(&self, order: Ordering) -> (u64, bool) {
+    /// Atomically return `(submitted_gen, submitted_mask_hits, submitted_needs_pace)`
+    /// for the highest committed flight without consulting any reusable ring slot.
+    pub(crate) fn submitted_with_flags(&self, order: Ordering) -> (u64, bool, bool) {
         let packed = self.submitted_state.load(order);
-        (packed >> 1, (packed & 1) != 0)
+        (packed >> 2, (packed & 1) != 0, (packed & 2) != 0)
     }
 
     pub(crate) fn next_gen_peek(&self) -> u64 {
@@ -420,13 +468,19 @@ impl FlightSlotRing {
     #[cfg(test)]
     pub(crate) fn set_test_state(&self, next_gen: u64, submitted_gen: u64) {
         self.next_gen.store(next_gen, Ordering::Release);
-        let mask_hits = if submitted_gen > 0 {
-            self.slot_mask_hits[self.slot_for(submitted_gen)].load(Ordering::Acquire)
+        let (mask_hits, needs_pace) = if submitted_gen > 0 {
+            let slot = self.slot_for(submitted_gen);
+            (
+                self.slot_mask_hits[slot].load(Ordering::Acquire),
+                self.slot_needs_pace[slot].load(Ordering::Acquire),
+            )
         } else {
-            false
+            (false, false)
         };
-        self.submitted_state
-            .store((submitted_gen << 1) | u64::from(mask_hits), Ordering::Release);
+        self.submitted_state.store(
+            (submitted_gen << 2) | (u64::from(needs_pace) << 1) | u64::from(mask_hits),
+            Ordering::Release,
+        );
     }
 }
 
@@ -479,7 +533,7 @@ mod tests {
         let (gen1, slot1) = ring.allocate_generation();
         assert_eq!((gen1, slot1), (1, 0));
         assert!(ring.slot_reusable(slot1, &gates.completed_gen).unwrap());
-        ring.publish_slot(slot1, gen1, false, false);
+        ring.publish_slot(slot1, gen1, false, false, true);
         ring.commit(gen1);
         // While gen 1 is in flight, slot 0 MUST NOT be reusable.
         assert!(!ring.slot_reusable(slot1, &gates.completed_gen).unwrap());
@@ -492,7 +546,7 @@ mod tests {
         let (gen2, slot2) = ring.allocate_generation();
         assert_eq!((gen2, slot2), (2, 0));
         assert!(ring.slot_reusable(slot2, &gates.completed_gen).unwrap());
-        ring.publish_slot(slot2, gen2, false, false);
+        ring.publish_slot(slot2, gen2, false, false, true);
         ring.commit(gen2);
         assert!(!ring.slot_reusable(slot2, &gates.completed_gen).unwrap());
 
@@ -613,7 +667,7 @@ mod tests {
         // Failed partial issue AFTER publish (e.g. submit refusal) cleanly releases slot 0.
         let (gen4_failed, slot4) = ring.allocate_generation();
         assert_eq!((gen4_failed, slot4), (4, 0));
-        ring.publish_slot(slot4, gen4_failed, true, true);
+        ring.publish_slot(slot4, gen4_failed, true, true, false);
         assert!(ring.slot_direct_tier(slot4));
         assert!(ring.release_cancelled_slot(gen4_failed));
         assert!(!ring.slot_direct_tier(slot4));
@@ -623,7 +677,7 @@ mod tests {
         // --- Flight 3: Hit-only again on SAME slot 0 (gen 5) ---
         let (gen5, slot5) = ring.allocate_generation();
         assert_eq!((gen5, slot5), (5, 0));
-        ring.publish_slot(slot5, gen5, false, true);
+        ring.publish_slot(slot5, gen5, false, true, true);
         ring.commit(gen5);
         for c in 0..total_choices {
             front.store(c, (c % 4) as i32);
@@ -660,7 +714,7 @@ mod tests {
     fn timeline_query_and_second_gate_signal_failures_never_silently_succeed() {
         let ring = FlightSlotRing::new(1);
         let (gen1, slot0) = ring.allocate_generation();
-        ring.publish_slot(slot0, gen1, false, false);
+        ring.publish_slot(slot0, gen1, false, false, true);
 
         // 1. Failed `completed_gen` query must refuse ring reuse and keep slot leased.
         let reuse_err = ring
@@ -724,37 +778,37 @@ mod tests {
         let ring = FlightSlotRing::new(2);
         let (gen1, slot1) = ring.allocate_generation();
         assert_eq!((gen1, slot1), (1, 0));
-        ring.publish_slot(slot1, gen1, false, true);
+        ring.publish_slot(slot1, gen1, false, true, true);
         ring.commit(gen1);
-        assert_eq!(ring.submitted_with_mask_hits(Ordering::Acquire), (1, true));
+        assert_eq!(ring.submitted_with_flags(Ordering::Acquire), (1, true, true));
 
         let (gen2, slot2) = ring.allocate_generation();
         assert_eq!((gen2, slot2), (2, 1));
-        ring.publish_slot(slot2, gen2, false, false);
+        ring.publish_slot(slot2, gen2, true, false, false);
         ring.commit(gen2);
-        assert_eq!(ring.submitted_with_mask_hits(Ordering::Acquire), (2, false));
+        assert_eq!(ring.submitted_with_flags(Ordering::Acquire), (2, false, false));
 
         let (gen3, slot3) = ring.allocate_generation();
         assert_eq!((gen3, slot3), (3, 0));
         let (gen4, slot4) = ring.allocate_generation();
         assert_eq!((gen4, slot4), (4, 1));
-        // Overwrite slot 1 with an uncommitted SplitWave flight (`mask_hits_back = true`).
-        ring.publish_slot(slot4, gen4, false, true);
+        // Overwrite slot 1 with an uncommitted SplitWave flight (`mask_hits_back = true, needs_pace = true`).
+        ring.publish_slot(slot4, gen4, false, true, true);
         assert_eq!(
-            ring.submitted_with_mask_hits(Ordering::Acquire),
-            (2, false),
-            "uncommitted slot-aliasing flight must not mutate committed wave mode"
+            ring.submitted_with_flags(Ordering::Acquire),
+            (2, false, false),
+            "uncommitted slot-aliasing flight must not mutate committed wave/pace mode"
         );
 
-        // Committing a higher generation updates both generation and wave mode atomically.
+        // Committing a higher generation updates generation, wave mode, and pace mode atomically.
         let (gen5, slot5) = ring.allocate_generation();
         assert_eq!((gen5, slot5), (5, 0));
-        ring.publish_slot(slot5, gen5, false, true);
+        ring.publish_slot(slot5, gen5, false, true, true);
         ring.commit(gen5);
-        assert_eq!(ring.submitted_with_mask_hits(Ordering::Acquire), (5, true));
+        assert_eq!(ring.submitted_with_flags(Ordering::Acquire), (5, true, true));
 
         // Stale out-of-order commit never downgrades packed submitted state.
         ring.commit(gen2);
-        assert_eq!(ring.submitted_with_mask_hits(Ordering::Acquire), (5, true));
+        assert_eq!(ring.submitted_with_flags(Ordering::Acquire), (5, true, true));
     }
 }

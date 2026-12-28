@@ -21,6 +21,7 @@ export type UpdateOwner = "Desktop" | "Headless" | "None"
 export interface UpdateActionResult {
   readonly state: ApplicationUpdateState
   readonly owner: UpdateOwner
+  readonly restarting?: boolean
 }
 
 /**
@@ -155,6 +156,7 @@ export const updateFailureMessage = (
   state: ApplicationUpdateState,
   owner: UpdateOwner = "Desktop",
   standalone = false,
+  installed = false,
 ): Option.Option<string> => {
   if (action === "check" && state.check._tag === "Failed") {
     return Option.some(state.check.message)
@@ -166,12 +168,21 @@ export const updateFailureMessage = (
     if (state.transfer._tag === "Failed") {
       return Option.some(state.transfer.message)
     }
-    if (action === "install" && state.transfer._tag === "InstallationFailed") {
+    if (action === "install" && state.transfer._tag === "InstallationFailed" && !installed) {
       return Option.some(renderApplicationUpdate(state, owner, standalone).trimEnd())
     }
   }
   return Option.none()
 }
+
+const isDesktopRestarting = (result: UpdateActionResult) =>
+  result.owner === "Desktop" && (result.restarting ?? result.state.transfer._tag === "Ready")
+
+const isNoneInstalled = (result: UpdateActionResult) =>
+  result.owner === "None"
+  && result.state.transfer._tag === "Idle"
+  && result.state.check._tag !== "Succeeded"
+  && result.state.check._tag !== "Failed"
 
 /**
  * Orchestrates `magnitude update` / `magnitude update install` across all owners:
@@ -186,22 +197,36 @@ const runInstallAction = (
   pollInterval: Duration.DurationInput,
 ): Effect.Effect<UpdateActionResult & { readonly installed: boolean }, unknown> => Effect.gen(function* () {
   const pollStatus = Effect.suspend(() => runAction("status"))
-  if (Option.isSome(targetVersion)) {
-    const initial = yield* runAction("install", targetVersion)
-    if (initial.owner === "Desktop" && isTransferInProgress(initial.state)) {
-      const settled = yield* awaitUpdateTransfer(initial, pollStatus, pollInterval)
+  const finishInstall = (
+    result: UpdateActionResult,
+    target: Option.Option<string>,
+  ): Effect.Effect<UpdateActionResult & { readonly installed: boolean }, unknown> => Effect.gen(function* () {
+    if (result.owner !== "Desktop") {
+      return { ...result, installed: isNoneInstalled(result) }
+    }
+    if (isTransferInProgress(result.state)) {
+      const settled = yield* awaitUpdateTransfer(result, pollStatus, pollInterval)
       if (settled.owner === "Desktop" && settled.state.transfer._tag === "Ready") {
-        return { ...(yield* runAction("install", targetVersion)), installed: true }
+        const installed = yield* runAction("install", target)
+        return { ...installed, installed: isDesktopRestarting(installed) }
       }
       return { ...settled, installed: false }
     }
-    return { ...initial, installed: initial.owner === "None" || (initial.owner === "Desktop" && !isTransferInProgress(initial.state)) }
+    if (result.restarting === false && result.state.transfer._tag === "Ready") {
+      // A superseding or explicit download can finish staging before Desktop reads its reply state;
+      // Desktop did not schedule a restart on that call, so trigger the restart now.
+      const installed = yield* runAction("install", target)
+      return { ...installed, installed: isDesktopRestarting(installed) }
+    }
+    return { ...result, installed: isDesktopRestarting(result) }
+  })
+  if (Option.isSome(targetVersion)) {
+    return yield* finishInstall(yield* runAction("install", targetVersion), targetVersion)
   }
   const current = yield* runAction("status")
   if (current.owner !== "Desktop") {
     const result = yield* runAction("install", Option.none())
-    const upToDate = result.state.transfer._tag === "Idle" && result.state.check._tag === "Succeeded"
-    return { ...result, installed: result.owner === "None" && !upToDate }
+    return { ...result, installed: isNoneInstalled(result) }
   }
   const { transfer } = current.state
   if (
@@ -211,8 +236,7 @@ const runInstallAction = (
     || transfer._tag === "Closed"
     || Option.isSome(pinnedVersionOf(current.state))
   ) {
-    const result = yield* runAction("install", Option.none())
-    return { ...result, installed: result.owner === "Desktop" && result.state.transfer._tag === "Ready" }
+    return yield* finishInstall(yield* runAction("install", Option.none()), Option.none())
   }
   if (transfer._tag === "ImageAvailable" || transfer._tag === "Cancelling") {
     return { ...current, installed: false }
@@ -234,8 +258,7 @@ const runInstallAction = (
     active = yield* awaitUpdateTransfer(active, pollStatus, pollInterval)
   }
   if (active.owner === "Desktop" && (active.state.transfer._tag === "Ready" || active.state.transfer._tag === "InstallationFailed")) {
-    const result = yield* runAction("install", Option.none())
-    return { ...result, installed: result.owner === "Desktop" && result.state.transfer._tag === "Ready" }
+    return yield* finishInstall(yield* runAction("install", Option.none()), Option.none())
   }
   return { ...active, installed: false }
 })
@@ -265,7 +288,7 @@ export const updateCommand = (
       standalone: dependencies.isStandalone,
       result: run,
     }).pipe(Effect.flatMap(({ standalone, result }) => Option.match(
-      updateFailureMessage(action, result.state, result.owner, standalone),
+      updateFailureMessage(action, result.state, result.owner, standalone, result.installed),
       {
         onNone: () => Effect.succeed({ action, targetVersion, standalone, ...result }),
         onSome: (message) => Effect.fail(new UpdateCommandFailed({ message })),

@@ -54,6 +54,7 @@ impl DecodeAxes {
             ValueCodes::Fields(interpretation) => interpretation.kind(),
             ValueCodes::Grid(_) => CodeKind::Grid,
             ValueCodes::E4m3 => CodeKind::E4m3,
+            ValueCodes::Trellis(_) => CodeKind::Trellis,
         };
         let locals = match &self.coding {
             CodingAxes::Direct { .. } => Locals::Direct,
@@ -143,6 +144,7 @@ impl Weight {
                 ValueCodes::Fields(CodeInterpretation::Offset(offset) | CodeInterpretation::Odd(offset)) => {
                     i64::from(offset)
                 }
+                ValueCodes::Trellis(trellis) => i64::from(trellis.offset()),
                 ValueCodes::Fields(_) | ValueCodes::Grid(_) | ValueCodes::E4m3 => 0,
             }),
             Axis::Coeff => AxisValue::Coeff(self.axes.coding.kind()),

@@ -20,6 +20,9 @@ fn ngram_rows<L: Isa, E: Elements>(_l: L, cx: &Context<'_, E>, group: [u64; 3], 
         count: cx.dim_b() as usize,
     };
     let tokens = cx.arg_tokens();
+    let media_mask = cx.arg_media_mask();
+    let block_media = cx.dim_nm() != 0;
+    let is_blocked = |row: usize| block_media && media_mask.get([row]) != 0;
     let multipliers = cx.arg_multipliers();
     let sizes = cx.arg_sizes();
     let offsets = cx.arg_offsets();
@@ -29,8 +32,14 @@ fn ngram_rows<L: Isa, E: Elements>(_l: L, cx: &Context<'_, E>, group: [u64; 3], 
     let heads_per_order = cx.dim_p() as usize;
     let launch_rows = cx.dim_m() as usize;
     let item = group[0] as usize;
-    // The token of launch row `row`, stored as the window stores it.
-    let stored = |row: usize| tokens.get([row, 0]).wrapping_add(1) as u32;
+    // The token of launch row `row`, stored as the window stores it (0 for blocked media).
+    let stored = |row: usize| {
+        if is_blocked(row) {
+            0u32
+        } else {
+            tokens.get([row, 0]).wrapping_add(1) as u32
+        }
+    };
     if item >= launch_rows {
         let slot = slots.slot(item - launch_rows);
         if slot.lo == slot.hi {
@@ -59,6 +68,12 @@ fn ngram_rows<L: Isa, E: Elements>(_l: L, cx: &Context<'_, E>, group: [u64; 3], 
         }
         return;
     };
+    if is_blocked(item) {
+        for head in 0..heads {
+            put(head, -1, 0);
+        }
+        return;
+    }
     let local = item - slot.lo;
     let map = cx.arg_map();
     let mapped = cx.dim_v() > 0;

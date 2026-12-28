@@ -48,7 +48,7 @@ pub mod synthetic;
 pub use assess::{
     assess_execution_fit, assess_execution_fit_with_priced_bank, decode_demand, draft_demand,
     estimate_execution, launch_prices, lookahead, execution_memory_charge, execution_memory_charge_for_budget, PricedBankContext,
-    StructuralCharge, TargetLayoutCache, prepare_execution_assessment, AssessmentRequest,
+    StructuralCharge, TargetLayoutCache, ContextBoundsCacheScope, prepare_execution_assessment, AssessmentRequest,
     ColdSource, DomainFit, ExecutionAssessment, ExecutionFit, ExecutionShortfall, ExpertShares,
     FileOnly, MemoryBreakdown, ModelPlacement, PreparedDemands, PreparedExecutionAssessment,
     Residency,
@@ -67,7 +67,7 @@ pub use executor_costs::{
 pub use launches::{Declarations, Kernel, Launches, Words};
 #[cfg(feature = "machine-line")]
 pub use line::{Line, MachineLine, MachineLineError, Operand, Peak, Rate, Rows, Stream, Sweep};
-pub use cost::{copy_hits, copy_nanoseconds, expert_lines, host_lines, BankLines, Beside, HostLinesError, StoredCpuSite, POLICY_LAYOUT};
+pub use cost::{copy_hits, copy_nanoseconds, decode_dma_lines, expert_lines, host_lines, BankLines, Beside, DecodeDmaMode, HostLinesError, StoredCpuSite, POLICY_LAYOUT};
 pub use priced::Priced;
 pub(crate) use streaming_costs::CpuForm;
 #[cfg(feature = "machine-line")]

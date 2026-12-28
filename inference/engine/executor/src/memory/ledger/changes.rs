@@ -533,9 +533,23 @@ impl Sample {
     pub fn scripted(changes: &Changes, host: seismic::HostSample) -> Self {
         let at = host.at;
         let status = seismic::Status {
-            sample: seismic::Sample { taken: std::time::SystemTime::now(), host, volumes: Vec::new(), executors: Vec::new(), grants: Vec::new() },
+            sample: seismic::Sample {
+                taken: std::time::SystemTime::now(),
+                host,
+                volumes: Vec::new(),
+                executors: Vec::new(),
+                grants: Vec::new(),
+                memory_limits: seismic::MemoryLimits::default(),
+            },
             runtime: seismic::RuntimeStatus::default(),
         };
+        let (at, grant, status) = Sampled::settled(changes, &|| at, || None, &|| status.clone());
+        Self { status, grant, at }
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_status(changes: &Changes, status: seismic::Status) -> Self {
+        let at = status.sample.host.at;
         let (at, grant, status) = Sampled::settled(changes, &|| at, || None, &|| status.clone());
         Self { status, grant, at }
     }

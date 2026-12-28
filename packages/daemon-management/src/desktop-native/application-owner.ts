@@ -131,6 +131,6 @@ export const acquireDesktopInstallation = (directory: string) => Effect.gen(func
     if (Option.isSome(endpoint)) yield* requestApplication(endpoint.value, "Yield").pipe(Effect.ignore)
     yield* Effect.sleep("100 millis")
   }
-}).pipe(Effect.timeoutFail({ duration: "30 seconds", onTimeout: () => new ApplicationOwnershipFailed({
+}).pipe(Effect.timeoutFail({ duration: "45 seconds", onTimeout: () => new ApplicationOwnershipFailed({
   message: "The running `magnitude serve` has not stopped serving; the desktop app has not been installed.",
 }) }))

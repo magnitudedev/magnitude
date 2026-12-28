@@ -10,7 +10,7 @@ mod capabilities;
 mod components;
 mod execution_plan;
 mod imports;
-pub(crate) use imports::ImportPlan;
+pub use imports::ImportPlan;
 mod programs;
 mod prices;
 pub use prices::{PlanForms, PlanPrices, PlanSteps, StreamedPrefillCosts};
@@ -23,6 +23,7 @@ mod weights;
 pub use assessment::{
     AssessmentFit, AssessmentFitVerdict, AssessmentGraphResourceBounds, AssessmentHeaderBounds,
     AssessmentMemoryBounds, AssessmentMemoryCharge, AssessmentMemoryTerms, CONVERSATION_CHECKPOINTS,
+    MeshRankOverhead, VisionGraphRuntimeBounds,
     ComponentDemands, DeviceProcessBytes, HostProcessBytes, SealedGraphHostBytes, StoreDemands, TargetGraphBounds, UndraftedBounds, VisionGraphBounds, bank_growth_device_claim_bytes, device_claim_bytes_for_allocations, measurement_process_bytes,
 };
 pub(crate) use assessment::{deferred_bank_bytes, deferred_bank_bytes_of_bank, fit_depth};
@@ -36,7 +37,7 @@ pub use bank::{
     ExpertBankPlan, RecordTensor, RecordTensors, RoutedTensor, StagingPool, StoredPart, StoredStack,
     growth_target, BankSubstrate, BankTier, HostTier, LayerSite, Parking, Placer, PoolSlab, PREFILL_STAGE_SLOTS, PrefillStageRates,
 };
-pub(crate) use bank::{layer_homes, releasing};
+pub(crate) use bank::{BankSites, banked_weight_artifact, layer_homes, releasing};
 #[cfg(test)]
 pub(crate) use bank::routed_experts;
 pub use capabilities::{
@@ -53,7 +54,7 @@ pub use execution_plan::{
 };
 pub use programs::{
     BankedFeedForward, ConvolutionBinding, ConvolvedLayerBinding, CorrectorBinding, CorrectorLayerBinding,
-    DraftBlockBinding, DraftProgramPlan, DrafterProgramPlan, FeedForwardProgramSlot, HeadProgramPlan,
+    DraftBlockBinding, DraftProgramPlan, DraftShortlist, DrafterProgramPlan, FeedForwardProgramSlot, HeadProgramPlan,
     ImportProgramSlot, MarkovBinding, MixerProgramSlot, ProgramPlan, SelectorBinding,
     SharedHeadProgramPlan, StateProgramPlan, TapProgramPlan, TargetBlockProgramSlot,
     TargetProgramPlan, VisionProgramPlan,
@@ -84,7 +85,8 @@ pub use weights::{
 };
 
 pub(crate) use weights::{
-    activation_dtype, elements, leading_bytes, packing_run, resident_storage, stored_row_ranges, value_packets,
+    activation_dtype, elements, leading_bytes, packing_run, resident_activations, resident_storage,
+    stored_row_ranges, value_packets,
 };
 use weights::{
     planned_element, planned_readout, planned_scalable,

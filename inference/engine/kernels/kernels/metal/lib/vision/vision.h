@@ -268,11 +268,15 @@ inline void prepare_head(device const typename A::storage *source, device typena
         return normed ? (norm ? x * inverse * norm[i] : x * inverse) : x;
     };
     if (rotated) {
+        const float abs_log_base = metal::fabs(log_base);
+        const bool interleaved_axes = log_base < 0.0f;
         for (uint i = lane; i < 2 * P; i += 32) {
             const float x = value(i);
             const float y = value(i + 2 * P);
-            const float frequency = metal::precise::exp(-log_base * float(i % P) / float(P));
-            const float angle = float(coordinates[i / P]) * frequency;
+            const uint axis = i / P;
+            const float shift = (interleaved_axes && axis == 1u) ? 0.5f : 0.0f;
+            const float frequency = metal::precise::exp(-abs_log_base * (float(i % P) + shift) / float(P));
+            const float angle = float(coordinates[axis]) * frequency;
             float c;
             const float s = metal::precise::sincos(angle, c);
             target[i] = A::store(x * c - y * s);
@@ -449,15 +453,44 @@ inline void attend(device const typename A::native *qkv, element::Out<A> out, ui
         }
     }
 
-    const uint row = first_row + fm;
-    if (row >= rows)
-        return;
-    const float inverse = 1.0f / denominator;
-    for (uint d = 0; d < DB; ++d)
-        for (uint e = 0; e < 2; ++e)
-            if (d * 8 + fn + e < W)
-                out.put(ulong(row) * heads * W + ulong(head) * W + d * 8 + fn + e,
-                    output[d].thread_elements()[e] * inverse);
+    // Stage each simdgroup's output fragments through the free `keys` / `values`
+    // tiles via `simdgroup_store` and publish coalesced rows to `out` (avoiding
+    // direct `thread_elements()` scattered device stores on Metal 4).
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    constexpr uint ARRAY_FLOATS = (ATTEND_KEYS * PITCH * uint(sizeof(S))) / uint(sizeof(float));
+    constexpr uint PER_SIMD_FLOATS = ARRAY_FLOATS / 4u;
+    constexpr uint CHUNK_DB = (PER_SIMD_FLOATS / 64u) < DB ? (PER_SIMD_FLOATS / 64u) : DB;
+    static_assert(CHUNK_DB >= 1u, "each simdgroup stages at least one 8x8 output tile");
+    threadgroup float *stage = reinterpret_cast<threadgroup float *>(simd < 4u ? keys : values)
+        + (simd & 3u) * (CHUNK_DB * 64u);
+    if (fn == 0u)
+        stage[fm] = (first_row + fm < rows) ? (1.0f / denominator) : 0.0f;
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    const float lane_inv = (lane < 8u) ? stage[lane] : 0.0f;
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint d0 = 0u; d0 < DB; d0 += CHUNK_DB) {
+        const uint chunk = metal::min(CHUNK_DB, DB - d0);
+        const uint chunk_cols = chunk * 8u;
+        for (uint dc = 0u; dc < CHUNK_DB; ++dc) {
+            if (d0 + dc < DB)
+                simdgroup_store(output[d0 + dc], stage + dc * 8u, chunk_cols);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint r_off = 0u; r_off < 8u; ++r_off) {
+            const float inverse = simd_shuffle(lane_inv, ushort(r_off));
+            const uint row = first_row + r_off;
+            if (row >= rows)
+                continue;
+            const ulong base = ulong(row) * heads * W + ulong(head) * W;
+            threadgroup const float *src = stage + r_off * chunk_cols;
+            for (uint c = lane; c < chunk_cols; c += 32u) {
+                const uint col = d0 * 8u + c;
+                if (col < W)
+                    out.put(base + col, src[c] * inverse);
+            }
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
 }
 
 #if SEISMIC_HAS_TENSOR_OPS

@@ -57,19 +57,21 @@ native readout_features_rows for cpu from "cpu/readout_features_rows.rs":
 # capped in F32 from the projection, softcap * tanh(z / softcap), written
 # through the sigmoid identity tanh(y) = 2 / (1 + exp(-2y)) - 1 (no tanh
 # primitive); 0 publishes the projection unchanged.
-fn readout_head_rows[M, O, V, D, PT, NM, WS](hidden: &tensor[M, PT * D] f32,
+fn readout_head_rows[M, O, V, D, PT, NM, WS, RHT](hidden: &tensor[M, PT * D] f32,
     norm: &tensor[NM] NW, weight: &tensor[V, D] OW,
     out_rows: &tensor[O] i32, epsilon: f32, softcap: f32,
-    weight_scale: &tensor[WS] f32) -> tensor[O, V] f32
-    where WS >= 0 and WS <= 1 and NM >= 0 and ((NM == D and PT == 1) or (NM == 0 and PT >= 1)):
+    weight_scale: &tensor[WS] f32, rht: &host tensor[0, RHT] i32) -> tensor[O, V] f32
+    where WS >= 0 and (WS <= 1 or WS == V) and NM >= 0 and ((NM == D and PT == 1) or (NM == 0 and PT >= 1)) and RHT >= 0 and (RHT == 0 or (RHT <= 2 and D >= 256 and D % 256 == 0)):
     let mut selected = tensor[O, PT * D] f32
+    let mut norm_rows = tensor[O, D] A
     let mut features = tensor[O, D] A
     let mut sums = tensor[O, V] f32
     let mut logits = tensor[O, V] f32
     parallel for row in 0..O:
         parallel for col in 0..PT * D:
             selected[row, col] = hidden[out_rows[row], col]
-    form_input(selected, norm, features, epsilon)
+    form_input(selected, norm, norm_rows, epsilon)
+    apply_static_rht(norm_rows, features, i32(RHT))
     linear(features, weight, sums)
     scale_rows(sums, weight_scale, logits)
     parallel for row in 0..O:
@@ -82,8 +84,8 @@ fn readout_head_rows[M, O, V, D, PT, NM, WS](hidden: &tensor[M, PT * D] f32,
 # they stage, and from VERIFY_ROWS rows `stage` normalizes once into
 # `normalized`, which every other form reads.
 native readout_head_rows for metal from "metal/readout_head_rows.metal":
-    static (V, D, PT, NM, WS)
-    where WS <= 1
+    static (V, D, PT, NM, WS, RHT)
+    where RHT == 0 or operands(OW) == 0
     project dense single (weight)
     scratch normalized bytes (O * D * 2) when O > PROJECTION_GEMV_MAX_M or O >= MATRIX_FROM
     launch readout_head_rows_stage before batch when O > PROJECTION_GEMV_MAX_M or O >= MATRIX_FROM:
@@ -95,16 +97,16 @@ native readout_head_rows for metal from "metal/readout_head_rows.metal":
 # the norm prologue: at O = 1 the GEMV block forms its normalized row in
 # shared memory, else `stage` forms the rows.
 native readout_head_rows for cuda from "cuda/readout_head_rows.cu":
-    static (V, D, PT, NM, WS)
-    where WS <= 1
+    static (V, D, PT, NM, WS, RHT)
+    where RHT == 0 or operands(OW) == 0
     project dense single (weight) rows rms
     restate arithmetic SPLIT in [1, 2] default 1
 
 # Vulkan: the `dense` projection (single) over the normalized rows. The
 # vocabulary GEMV grid must stay within the 65535-group floor.
 native readout_head_rows for vulkan from "vulkan/readout_head_rows.comp":
-    static (V, D, PT, NM, WS)
-    where ceil_div(V, SIMDGROUPS * ROWS * 32 / LANES) <= device.max_grid_x and WS <= 1
+    static (V, D, PT, NM, WS, RHT)
+    where ceil_div(V, SIMDGROUPS * ROWS * 32 / LANES) <= device.max_grid_x and (RHT == 0 or operands(OW) == 0)
     project dense single (weight) rows rms
 
 # CPU: the CPU projection library (`cpu/lib/projection/projection.rs`). The
@@ -112,9 +114,14 @@ native readout_head_rows for vulkan from "vulkan/readout_head_rows.comp":
 # operator's `form` launch; the row launch gives each work item ROWS
 # vocabulary weight rows, projected against every operand row.
 native readout_head_rows for cpu from "cpu/readout_head_rows.rs":
-    static (WS)
-    where WS <= 1
+    static (WS, RHT)
+    where RHT == 0 or operands(OW) == 0
     project quantized tiled (OW) over (O, D) operand (hidden at (out_rows) normed (norm, epsilon))
+    scratch rht_rows bytes (O * D * 4) when RHT != 0
+    scratch rht_quantized bytes (max(ceil_div(O, Q8_ROWS) * Q8_ROWS * Q8_BYTES * ceil_div(D, Q8_VALUES), BF16_TILES * min(1, O / 16) * ceil_div(O, 16) * ceil_div(D, 32) * 1024)) when RHT != 0 and INT8 == 1
+    launch readout_head_rows_rht when RHT != 0:
+        threadgroups (O, 1, 1)
+        threads_per_threadgroup (1, 1, 1)
     launch readout_head_rows_rows:
         threadgroups (ceil_div(V, ROWS), 1, 1)
         threads_per_threadgroup (1, 1, 1)

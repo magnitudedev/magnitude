@@ -196,12 +196,19 @@ pub fn rotate_turns(coordinates: [i32; 2], quarter: usize, log_base: f32, cosine
     let (s0, s1) = sines[..2 * quarter].split_at_mut(quarter);
     let (coord0, coord1) = (coordinates[0] as f32, coordinates[1] as f32);
     let q = quarter as f32;
+    let abs_log_base = log_base.abs();
+    let shift1 = if log_base < 0.0 { 0.5 } else { 0.0 };
     for (i, ((c0, s0), (c1, s1))) in
         c0.iter_mut().zip(s0.iter_mut()).zip(c1.iter_mut().zip(s1.iter_mut())).enumerate()
     {
-        let inv_freq = (-log_base * i as f32 / q).exp();
-        (*s0, *c0) = seismic::cpu::math::sin_cos(coord0 * inv_freq);
-        (*s1, *c1) = seismic::cpu::math::sin_cos(coord1 * inv_freq);
+        let inv_freq0 = (-abs_log_base * i as f32 / q).exp();
+        let inv_freq1 = if shift1 != 0.0 {
+            (-abs_log_base * (i as f32 + shift1) / q).exp()
+        } else {
+            inv_freq0
+        };
+        (*s0, *c0) = seismic::cpu::math::sin_cos(coord0 * inv_freq0);
+        (*s1, *c1) = seismic::cpu::math::sin_cos(coord1 * inv_freq1);
     }
 }
 

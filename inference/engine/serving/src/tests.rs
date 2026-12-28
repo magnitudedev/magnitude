@@ -16,7 +16,9 @@ use magnitude_chat::reasoning::{EffortDomain, EffortMapping, ReasoningProfile};
 use magnitude_chat::request::{
     Entry, OutputFormat, PromptCache, SamplingControls, ToolCall, UserPart,
 };
-use magnitude_chat::{ChatError, ChatInput, EndOfGeneration, GenerationRequest, ReasoningIntent, ToolChoice};
+use magnitude_chat::{
+    ChatError, ChatInput, EndOfGeneration, GenerationRequest, ReasoningIntent, TokenId, ToolChoice,
+};
 use magnitude_engine::chat::{AppliedTemplate, ModelProperties};
 use magnitude_engine::error::RequestError;
 use serde_json::{Value, json};
@@ -28,10 +30,13 @@ use crate::chat::{
 };
 use crate::error::{ModelUnavailable, ServingError};
 use crate::source::{
-    GenerationEvent, GenerationStream, HostChat, LoadProgress, ModelInvocation, ModelLoadProgress,
-    ModelLoadStage, ServedModels,
+    BoundInvocation, GenerationEvent, GenerationStream, HostChat, LoadProgress, ModelInvocation,
+    ModelLoadProgress, ModelLoadStage, ModelLookup, ServedModels,
 };
-use crate::{Serving, anthropic, responses, router};
+use crate::{
+    MAX_CONCURRENT_INFERENCE_REQUESTS, STREAM_KEEPALIVE_INTERVAL, SamplingDefaults, Serving,
+    anthropic, responses, router,
+};
 
 // ---------------------------------------------------------------------------
 // Scripted model source
@@ -44,6 +49,9 @@ struct Script {
     output: Vec<(OutputEvent, Option<TimingSnapshot>)>,
     /// `None` completes normally; `Some` fails after the scripted output.
     failure: Option<ServingError>,
+    /// Simulated prefill duration after admission, ticking `Progress::Prefill`
+    /// every 200 ms just like `chat::session` before the first output token.
+    prefill_duration: Duration,
     /// Holds the stream open after output until the consumer goes away.
     hang: bool,
     /// Leading prompt tokens the completion reports as restored from cache.
@@ -67,6 +75,7 @@ impl Script {
             progress: Vec::new(),
             output,
             failure: None,
+            prefill_duration: Duration::ZERO,
             hang: false,
             cached_input_tokens: 0,
             termination: None,
@@ -128,6 +137,7 @@ struct Scripted {
     /// Binding never completes (models a load in progress).
     pending: bool,
     binding_failure: Option<ServingError>,
+    sampling_defaults: SamplingDefaults,
     observed: Arc<Observed>,
 }
 
@@ -138,8 +148,14 @@ impl Scripted {
             model: "test-model",
             pending: false,
             binding_failure: None,
+            sampling_defaults: SamplingDefaults::default(),
             observed: Arc::default(),
         }
+    }
+
+    fn with_sampling_defaults(mut self, sampling_defaults: SamplingDefaults) -> Self {
+        self.sampling_defaults = sampling_defaults;
+        self
     }
 }
 
@@ -178,6 +194,26 @@ impl ModelInvocation for ScriptedInvocation {
             };
             if !send(GenerationEvent::Admitted { prompt_tokens }).await {
                 return;
+            }
+            if !script.prefill_duration.is_zero() {
+                let tick = Duration::from_millis(200);
+                let prefill_start = tokio::time::Instant::now();
+                let mut step = 0_u64;
+                while prefill_start.elapsed() < script.prefill_duration {
+                    tokio::time::sleep(tick).await;
+                    step += 1;
+                    let completed_tokens = step.min(prompt_tokens.saturating_sub(1));
+                    if !send(GenerationEvent::Progress(Progress::Prefill {
+                        completed_tokens,
+                        total_tokens: prompt_tokens,
+                        cached_tokens: 0,
+                    }))
+                    .await
+                    {
+                        observed.cancelled.store(true, Ordering::Release);
+                        return;
+                    }
+                }
             }
             if !matches!(script.output.first(), Some((OutputEvent::Started, _)))
                 && !send(GenerationEvent::Output {
@@ -221,15 +257,16 @@ impl Drop for DropFlag {
 impl ServedModels for Scripted {
     fn invoke(
         &self,
-        model: &str,
+        model: Option<&str>,
         progress: Option<LoadProgress>,
-    ) -> BoxFuture<'_, Result<Box<dyn ModelInvocation>, ServingError>> {
-        let model = model.to_owned();
+    ) -> BoxFuture<'_, Result<BoundInvocation, ServingError>> {
+        let model = model.map(str::to_owned);
         Box::pin(async move {
             self.observed.invocations.fetch_add(1, Ordering::Relaxed);
-            if model != self.model {
+            if model.as_deref() != Some(self.model) {
+                let name = model.as_deref().unwrap_or("<omitted>");
                 return Err(ServingError::Model(ModelUnavailable::NotFound(format!(
-                    "model `{model}` is not served"
+                    "model `{name}` is not served"
                 ))));
             }
             if let Some(progress) = progress {
@@ -246,22 +283,35 @@ impl ServedModels for Scripted {
             if let Some(error) = &self.binding_failure {
                 return Err(error.clone());
             }
-            Ok(Box::new(ScriptedInvocation {
-                script: self.script.clone(),
-                model,
-                observed: self.observed.clone(),
-            }) as Box<dyn ModelInvocation>)
+            let resolved = self.model.to_owned();
+            Ok(BoundInvocation {
+                model: resolved.clone(),
+                invocation: Box::new(ScriptedInvocation {
+                    script: self.script.clone(),
+                    model: resolved,
+                    observed: self.observed.clone(),
+                }) as Box<dyn ModelInvocation>,
+                sampling_defaults: self.sampling_defaults,
+            })
         })
     }
 
-    fn host(&self, model: &str) -> BoxFuture<'_, Result<Arc<dyn HostChat>, ServingError>> {
-        let result = if model == self.model {
+    fn host(
+        &self,
+        lookup: ModelLookup<'_>,
+    ) -> BoxFuture<'_, Result<Arc<dyn HostChat>, ServingError>> {
+        let requested = match lookup {
+            ModelLookup::Inference(model) => model,
+            ModelLookup::Exact(model) => Some(model),
+        };
+        let result = if requested == Some(self.model) {
             Ok(Arc::new(ScriptedHost {
                 observed: self.observed.clone(),
             }) as Arc<dyn HostChat>)
         } else {
+            let name = requested.unwrap_or("<omitted>");
             Err(ServingError::Model(ModelUnavailable::NotFound(format!(
-                "model `{model}` is not installed"
+                "model `{name}` is not installed"
             ))))
         };
         Box::pin(std::future::ready(result))
@@ -397,7 +447,8 @@ fn request_from_json(value: Value) -> ChatCompletionRequest {
 }
 
 fn chat_request(value: Value) -> Result<GenerationRequest, crate::ApiError> {
-    adapt_request(request_from_json(value)).map(|adapted| adapted.request)
+    adapt_request(request_from_json(value))
+        .map(|adapted| adapted.request.into_generation_request(SamplingDefaults::default()))
 }
 
 fn stream_json(body: &str) -> Vec<Value> {
@@ -458,7 +509,8 @@ fn equivalent_wire_dialects_construct_equal_canonical_requests() {
         .unwrap(),
     )
     .unwrap()
-    .request;
+    .request
+    .into_generation_request(SamplingDefaults::default());
     let anthropic = anthropic::adapt(
         serde_json::from_value(json!({
             "model": "test-model",
@@ -472,7 +524,8 @@ fn equivalent_wire_dialects_construct_equal_canonical_requests() {
         .unwrap(),
     )
     .unwrap()
-    .request;
+    .request
+    .into_generation_request(SamplingDefaults::default());
     assert_eq!(chat, responses);
     assert_eq!(responses, anthropic);
 }
@@ -485,7 +538,8 @@ fn openai_adapters_do_not_invent_output_token_limits() {
         serde_json::from_value(json!({ "model": "test-model", "input": "hello" })).unwrap(),
     )
     .unwrap()
-    .request;
+    .request
+    .into_generation_request(SamplingDefaults::default());
     assert_eq!(responses.controls.max_output_tokens, None);
 }
 
@@ -788,12 +842,12 @@ fn chat_combines_leading_system_and_developer_instructions() {
 
 fn responses_request(value: Value) -> Result<GenerationRequest, crate::ApiError> {
     responses::adapt(serde_json::from_value(value).expect("request must decode"))
-        .map(|adapted| adapted.request)
+        .map(|adapted| adapted.request.into_generation_request(SamplingDefaults::default()))
 }
 
 fn anthropic_request(value: Value) -> Result<GenerationRequest, crate::ApiError> {
     anthropic::adapt(serde_json::from_value(value).expect("request must decode"))
-        .map(|adapted| adapted.request)
+        .map(|adapted| adapted.request.into_generation_request(SamplingDefaults::default()))
 }
 
 #[test]
@@ -1199,6 +1253,130 @@ fn anthropic_attribution_recognition_is_strictly_positional() {
     assert_eq!(anthropic_system(json!(malformed)).as_deref(), Some(malformed));
 }
 
+#[test]
+fn anthropic_accepts_claude_code_artifact_patterns_and_skips_server_tools() {
+    let request = anthropic_request(json!({
+        "model": "test-model",
+        "max_tokens": 16,
+        "messages": [{ "role": "user", "content": "hi" }],
+        "tools": [
+            { "type": "web_search_20250305", "name": "web_search", "max_uses": 5 },
+            { "type": "web_fetch_20250910", "name": "web_fetch" },
+            { "type": "code_execution_20250522", "name": "code_execution" },
+            { "type": "bash_20250124", "name": "bash" },
+            { "type": "text_editor_20250728", "name": "str_replace_based_edit_tool" },
+            {
+                "name": "Artifact",
+                "description": "Create or update an artifact",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "file_paths": {
+                            "type": "array",
+                            "items": { "type": "string", "pattern": r"^[^\0]*$" }
+                        }
+                    }
+                }
+            },
+            {
+                "type": "custom",
+                "name": "ArtifactData",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "name": {
+                            "type": "string",
+                            "pattern": r"^(?!\.\.?(?:\/|$))[A-Za-z0-9_\-.~:@+]{1,200}$"
+                        }
+                    }
+                }
+            }
+        ]
+    }))
+    .unwrap();
+    let definitions = request.input.tools.definitions();
+    let names: Vec<&str> = definitions.iter().map(|tool| tool.name.as_str()).collect();
+    assert_eq!(names, ["Artifact", "ArtifactData"]);
+    assert!(definitions[0]
+        .parameters
+        .violations(&json!({ "file_paths": ["README.md"] }))
+        .is_empty());
+    assert!(!definitions[0]
+        .parameters
+        .violations(&json!({ "file_paths": ["bad\u{0000}path"] }))
+        .is_empty());
+
+    // A request declaring only server tools adapts cleanly with no executable definitions.
+    for tool_choice in [None, Some(json!({ "type": "auto" }))] {
+        let mut body = json!({
+            "model": "test-model",
+            "max_tokens": 16,
+            "messages": [{ "role": "user", "content": "hi" }],
+            "tools": [{ "type": "web_search_20250305", "name": "web_search" }]
+        });
+        if let Some(choice) = tool_choice {
+            body["tool_choice"] = choice;
+        }
+        let server_only = anthropic_request(body).unwrap();
+        assert!(server_only.input.tools.definitions().is_empty());
+    }
+
+    // `count_tokens` shares `Tool` deserialization with Messages.
+    assert!(serde_json::from_value::<anthropic::CountTokensRequest>(json!({
+        "model": "test-model",
+        "messages": [{ "role": "user", "content": "hi" }],
+        "tools": [
+            { "type": "web_search_20250305", "name": "web_search" },
+            { "name": "Read", "input_schema": { "type": "object" } }
+        ]
+    }))
+    .is_ok());
+}
+
+#[test]
+fn anthropic_rejects_malformed_custom_tools_and_names_offending_schema_tool() {
+    for (tool, expected) in [
+        (json!({ "name": "broken" }), "malformed custom tool declaration"),
+        (
+            json!({ "type": "custom", "name": "broken" }),
+            "malformed custom tool declaration",
+        ),
+        (
+            json!({ "type": null, "name": "broken" }),
+            "malformed custom tool declaration",
+        ),
+        (
+            json!({ "type": "custom", "input_schema": { "type": "object" } }),
+            "malformed custom tool declaration",
+        ),
+        (json!({ "type": "" }), "tool declaration type must not be empty"),
+        (json!({ "type": 42 }), "tool declaration type must be a string"),
+        (json!("not-an-object"), "tool declaration must be an object"),
+    ] {
+        let error = anthropic_request(json!({
+            "model": "test-model",
+            "max_tokens": 16,
+            "messages": [{ "role": "user", "content": "hi" }],
+            "tools": [tool]
+        }))
+        .unwrap_err();
+        assert_eq!(error.body.message, expected);
+    }
+
+    let schema_error = anthropic_request(json!({
+        "model": "test-model",
+        "max_tokens": 16,
+        "messages": [{ "role": "user", "content": "hi" }],
+        "tools": [{ "name": "BrokenTool", "input_schema": { "type": "integr" } }]
+    }))
+    .unwrap_err();
+    assert!(
+        schema_error.body.message.starts_with("tool `BrokenTool`: invalid JSON schema"),
+        "unexpected error message: {}",
+        schema_error.body.message
+    );
+}
+
 // Replay closure: an empty generation is emitted as an empty assistant turn in
 // each protocol's native shape, so that shape must replay, as nothing.
 #[test]
@@ -1344,7 +1522,9 @@ fn maps_the_complete_chat_request_contract() {
             include_usage: true,
         })
     );
-    let request = adapted.request;
+    let request = adapted
+        .request
+        .into_generation_request(SamplingDefaults::default());
     assert_eq!(request.input.conversation.system(), Some("system"));
     assert_eq!(request.input.conversation.entries().len(), 2);
     assert!(matches!(
@@ -1399,7 +1579,9 @@ fn preserves_model_defaults_when_optional_controls_are_omitted() {
             include_usage: false,
         })
     );
-    let request = adapted.request;
+    let request = adapted
+        .request
+        .into_generation_request(SamplingDefaults::default());
     assert_eq!(request.input.tools.choice(), &ToolChoice::Auto);
     assert!(request.input.tools.parallel());
     assert_eq!(request.input.reasoning, ReasoningIntent::ModelDefault);
@@ -1483,6 +1665,7 @@ fn every_protocol_samples_with_the_same_defaults() {
         responses::adapt(serde_json::from_value(body).unwrap())
             .unwrap()
             .request
+            .into_generation_request(SamplingDefaults::default())
             .controls
             .sampling
     };
@@ -1496,6 +1679,7 @@ fn every_protocol_samples_with_the_same_defaults() {
         anthropic::adapt(serde_json::from_value(body).unwrap())
             .unwrap()
             .request
+            .into_generation_request(SamplingDefaults::default())
             .controls
             .sampling
     };
@@ -1538,6 +1722,7 @@ fn an_omitted_seed_is_fresh_per_request_and_an_explicit_seed_is_kept() {
         responses::adapt(serde_json::from_value(body).unwrap())
             .unwrap()
             .request
+            .into_generation_request(SamplingDefaults::default())
             .controls
             .sampling
             .seed
@@ -1554,6 +1739,7 @@ fn an_omitted_seed_is_fresh_per_request_and_an_explicit_seed_is_kept() {
         anthropic::adapt(serde_json::from_value(body).unwrap())
             .unwrap()
             .request
+            .into_generation_request(SamplingDefaults::default())
             .controls
             .sampling
             .seed
@@ -1696,6 +1882,33 @@ fn rejects_conflicting_or_lossy_request_controls() {
 }
 
 #[test]
+fn logit_bias_minus_hundred_suppresses_the_token() {
+    let suppressed = |patch: Value| {
+        let mut request = minimal_request();
+        request["logit_bias"] = patch;
+        chat_request(request).unwrap().controls.suppressed_tokens
+    };
+    assert!(chat_request(minimal_request()).unwrap().controls.suppressed_tokens.is_empty());
+    assert_eq!(
+        suppressed(json!({"5": -100, "7": -100.0})),
+        BTreeSet::from([TokenId(5), TokenId(7)])
+    );
+}
+
+#[test]
+fn logit_bias_rejects_what_it_cannot_enforce() {
+    let error = |bias: Value| {
+        let mut request = minimal_request();
+        request["logit_bias"] = bias;
+        chat_request(request).unwrap_err().body.message
+    };
+    assert!(error(json!({"abc": -100})).contains("not a token id"));
+    assert!(error(json!({"-3": -100})).contains("not a token id"));
+    assert!(error(json!({"5": -50})).contains("only supports -100"));
+    assert!(error(json!({"5": 100})).contains("only supports -100"));
+}
+
+#[test]
 fn normalizes_disabled_aliases_to_the_none_effort() {
     let mut request = minimal_request();
     request["reasoning_effort"] = json!("off");
@@ -1771,6 +1984,22 @@ fn chat_reasoning_object_and_enable_thinking_share_single_reasoning_intent() {
     let qoder_off = adapt(json!({"enable_thinking": false})).unwrap();
     assert_eq!(qoder_off.input.reasoning, ReasoningIntent::Disabled);
 
+    let agreeing_off = adapt(json!({
+        "enable_thinking": false,
+        "chat_template_kwargs": {"enable_thinking": false}
+    }))
+    .unwrap();
+    assert_eq!(agreeing_off.input.reasoning, ReasoningIntent::Disabled);
+    assert!(!agreeing_off.input.template_arguments.contains_key("enable_thinking"));
+
+    let agreeing_on = adapt(json!({
+        "enable_thinking": true,
+        "chat_template_kwargs": {"enable_thinking": true}
+    }))
+    .unwrap();
+    assert_eq!(agreeing_on.input.reasoning, ReasoningIntent::Enabled);
+    assert!(!agreeing_on.input.template_arguments.contains_key("enable_thinking"));
+
     let qoder_on = adapt(json!({"enable_thinking": true, "thinking_budget_tokens": 32})).unwrap();
     assert_eq!(qoder_on.input.reasoning, ReasoningIntent::Enabled);
     assert_eq!(qoder_on.controls.reasoning_budget.map(|b| b.get()), Some(32));
@@ -1785,7 +2014,10 @@ fn chat_reasoning_object_and_enable_thinking_share_single_reasoning_intent() {
         json!({"enable_thinking": true, "reasoning_effort": "high"}),
         json!({"thinking_budget_tokens": 64, "reasoning": {"max_tokens": 64}}),
         json!({"reasoning": {"effort": "high"}, "chat_template_kwargs": {"enable_thinking": true}}),
-        json!({"enable_thinking": false, "chat_template_kwargs": {"enable_thinking": false}}),
+        json!({"enable_thinking": false, "chat_template_kwargs": {"enable_thinking": true}}),
+        json!({"enable_thinking": true, "chat_template_kwargs": {"enable_thinking": false}}),
+        json!({"enable_thinking": false, "chat_template_kwargs": {"enable_thinking": "no"}}),
+        json!({"enable_thinking": false, "chat_template_kwargs": {"thinking": false}}),
         json!({"reasoning": {"enabled": false, "effort": "high"}}),
         json!({"reasoning": {"enabled": false, "max_tokens": 64}}),
         json!({"reasoning": {"enabled": false}, "thinking_budget_tokens": 64}),
@@ -1883,7 +2115,9 @@ fn chat_accepts_qoder_and_go_sdk_compat_payload() {
     .unwrap();
 
     assert_eq!(adapted.delivery, ChatDelivery::Complete);
-    let request = adapted.request;
+    let request = adapted
+        .request
+        .into_generation_request(SamplingDefaults::default());
     assert_eq!(request.input.reasoning, ReasoningIntent::Disabled);
     assert_eq!(
         request.controls.prompt_cache,
@@ -1985,15 +2219,18 @@ fn responses_accepts_optional_parameters_nullable_defaults_text_without_format_a
         .unwrap(),
     )
     .unwrap();
-    assert_eq!(adapted.request.input.output, OutputFormat::Text);
-    assert_eq!(adapted.request.input.tools.definitions().len(), 2);
-    assert!(adapted.request.input.tools.definitions()[0]
+    let request = adapted
+        .request
+        .into_generation_request(SamplingDefaults::default());
+    assert_eq!(request.input.output, OutputFormat::Text);
+    assert_eq!(request.input.tools.definitions().len(), 2);
+    assert!(request.input.tools.definitions()[0]
         .parameters
         .source()
         .is_empty());
-    assert_eq!(adapted.request.input.conversation.entries().len(), 4);
+    assert_eq!(request.input.conversation.entries().len(), 4);
     assert_eq!(
-        user(&adapted.request, 2),
+        user(&request, 2),
         [UserPart::Text("mid-turn rule".into())]
     );
 
@@ -2646,6 +2883,195 @@ async fn responses_conclude_items_in_output_order() {
     assert_eq!(Value::Array(stream.concluded.await.unwrap()), output);
 }
 
+/// Long cold prefills (> 900 s) emit ignored internal `Progress::Prefill` ticks
+/// every 200 ms while producing no tokens. Standard OpenAI Chat Completions
+/// clients ignore SSE comments (`:\n\n`) and time out (e.g. Hermes at 900 s)
+/// unless valid `chat.completion.chunk` data frames arrive periodically.
+#[tokio::test(start_paused = true)]
+async fn a_silent_chat_stream_keeps_emitting_keepalive_chunks_past_900s() {
+    let mut script = Script::text("hello");
+    script.admission = Ok(100_000);
+    script.prefill_duration = Duration::from_secs(960);
+
+    let response = app(Scripted::new(script))
+        .oneshot(
+            Request::post("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(minimal_request().to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let mut body = response.into_body();
+    let mut buffer = String::new();
+    let mut last_data_at = tokio::time::Instant::now();
+    let mut keepalives = 0_usize;
+    let mut chunks = Vec::new();
+    let mut saw_done = false;
+
+    while let Some(frame) = body.frame().await {
+        let bytes = frame.unwrap().into_data().unwrap();
+        buffer.push_str(std::str::from_utf8(&bytes).unwrap());
+        while let Some(newline) = buffer.find('\n') {
+            let line = buffer[..newline].trim_end_matches('\r').to_owned();
+            buffer.drain(..=newline);
+            let Some(payload) = line.strip_prefix("data: ") else {
+                continue;
+            };
+            let gap = last_data_at.elapsed();
+            assert!(
+                gap <= STREAM_KEEPALIVE_INTERVAL + Duration::from_secs(1),
+                "chat stream emitted no data chunk for {gap:?}"
+            );
+            last_data_at = tokio::time::Instant::now();
+            if payload == "[DONE]" {
+                saw_done = true;
+                continue;
+            }
+            let chunk: Value = serde_json::from_str(payload).unwrap();
+            assert_eq!(chunk["object"], "chat.completion.chunk");
+            if chunk["choices"] == json!([]) {
+                assert!(chunk.get("progress").is_none());
+                assert!(chunk.get("usage").is_none());
+                assert!(chunk.get("timings").is_none());
+                keepalives += 1;
+            }
+            chunks.push(chunk);
+        }
+    }
+
+    assert!(saw_done);
+    assert!(
+        keepalives >= 30,
+        "expected periodic keepalive chunks across 960 s prefill, got {keepalives}"
+    );
+    let content_chunks: Vec<&Value> = chunks
+        .iter()
+        .filter(|chunk| chunk["choices"] != json!([]))
+        .collect();
+    assert_eq!(content_chunks[0]["choices"][0]["delta"]["role"], "assistant");
+    assert_eq!(content_chunks[1]["choices"][0]["delta"]["content"], "hello");
+    assert_eq!(content_chunks[2]["choices"][0]["finish_reason"], "stop");
+}
+
+/// Long cold prefills on Anthropic Messages emit standard `event: ping`
+/// keepalives even while internal `Progress::Prefill` events tick every 200 ms.
+#[tokio::test(start_paused = true)]
+async fn a_silent_anthropic_stream_keeps_emitting_ping_events_past_900s() {
+    let mut script = Script::text("hello");
+    script.admission = Ok(100_000);
+    script.prefill_duration = Duration::from_secs(960);
+
+    let request = json!({
+        "model": "test-model",
+        "max_tokens": 32,
+        "stream": true,
+        "messages": [{ "role": "user", "content": "hi" }]
+    });
+    let response = app(Scripted::new(script))
+        .oneshot(
+            Request::post("/anthropic/v1/messages")
+                .header("content-type", "application/json")
+                .header("anthropic-version", "2023-06-01")
+                .body(Body::from(request.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let mut body = response.into_body();
+    let mut buffer = String::new();
+    let mut last_event_name: Option<String> = None;
+    let mut last_data_at = tokio::time::Instant::now();
+    let mut pings = 0_usize;
+    let mut events = Vec::new();
+
+    while let Some(frame) = body.frame().await {
+        let bytes = frame.unwrap().into_data().unwrap();
+        buffer.push_str(std::str::from_utf8(&bytes).unwrap());
+        while let Some(newline) = buffer.find('\n') {
+            let line = buffer[..newline].trim_end_matches('\r').to_owned();
+            buffer.drain(..=newline);
+            if let Some(name) = line.strip_prefix("event: ") {
+                last_event_name = Some(name.to_owned());
+                continue;
+            }
+            let Some(payload) = line.strip_prefix("data: ") else {
+                continue;
+            };
+            let gap = last_data_at.elapsed();
+            assert!(
+                gap <= STREAM_KEEPALIVE_INTERVAL + Duration::from_secs(1),
+                "anthropic stream emitted no data event for {gap:?}"
+            );
+            last_data_at = tokio::time::Instant::now();
+            let event: Value = serde_json::from_str(payload).unwrap();
+            if event["type"] == "ping" {
+                assert_eq!(last_event_name.as_deref(), Some("ping"));
+                pings += 1;
+            }
+            events.push(event);
+        }
+    }
+
+    assert!(
+        pings >= 30,
+        "expected periodic Anthropic ping events across 960 s prefill, got {pings}"
+    );
+    assert_eq!(events.first().unwrap()["type"], "message_start");
+    assert_eq!(events.last().unwrap()["type"], "message_stop");
+    assert!(events.iter().any(|event| {
+        event["type"] == "content_block_delta" && event["delta"]["text"] == "hello"
+    }));
+}
+
+/// Clients such as Codex abandon a Responses stream (SSE or WebSocket) after
+/// minutes without a protocol event. Long prefills with ignored internal
+/// progress ticks and silent compactions must both keep reporting
+/// `response.in_progress` with monotonic sequence numbers.
+#[tokio::test(start_paused = true)]
+async fn a_silent_response_stream_keeps_reporting_in_progress() {
+    for input in [
+        json!("hi"),
+        json!([{ "role": "user", "content": "hi" }, { "type": "compaction_trigger" }]),
+    ] {
+        let mut script = Script::text("partial");
+        script.admission = Ok(100_000);
+        script.prefill_duration = Duration::from_secs(960);
+        script.hang = true;
+        let request = serde_json::from_value(
+            json!({ "model": "test-model", "input": input, "stream": true }),
+        )
+        .expect("request must decode");
+        let mut stream = responses::start_response_stream(
+            Serving::new(Arc::new(Scripted::new(script))),
+            &axum::http::HeaderMap::new(),
+            request,
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{}", error.body.message));
+        let started = tokio::time::Instant::now();
+        let mut reports = 0_usize;
+        let mut expected_sequence = 0_u64;
+        while started.elapsed() < Duration::from_secs(960) {
+            let event = tokio::time::timeout(
+                STREAM_KEEPALIVE_INTERVAL + Duration::from_secs(1),
+                stream.events.recv(),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("the stream went silent past keepalive interval: {input}"))
+            .expect("the stream stays open");
+            assert_eq!(event["sequence_number"], json!(expected_sequence));
+            expected_sequence += 1;
+            reports += usize::from(event["type"] == "response.in_progress");
+        }
+        assert!(reports >= 30, "expected >= 30 in_progress reports, got {reports}");
+    }
+}
+
 #[tokio::test]
 async fn a_failed_response_concludes_nothing() {
     let mut script = Script::text("partial");
@@ -3154,5 +3580,1475 @@ async fn responses_end_a_call_cut_off_by_the_output_limit_incomplete_in_both_mod
     assert_eq!(
         Value::Array(stream.concluded.await.unwrap()),
         terminal["output"]
+    );
+}
+
+// Replay closure for streams: clients resend a cut-off call with the partial
+// arguments they received.
+#[tokio::test]
+async fn a_streamed_call_cut_off_by_the_output_limit_replays_as_input() {
+    let expected = [
+        json!({}),
+        json!({ "INVALID_JSON": "{\"path\":\"story.txt\",\"content\":\"Once" }),
+    ];
+    let replayed = |request: &GenerationRequest, index: usize| {
+        assistant(request, index)
+            .tool_calls
+            .iter()
+            .map(|exchange| Value::Object(exchange.call.arguments.clone()))
+            .collect::<Vec<_>>()
+    };
+
+    let (status, body) = post_chat(Scripted::new(cut_off_tool_call()), minimal_request()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let mut arguments = [String::new(), String::new()];
+    for chunk in stream_json(&body) {
+        let call = &chunk["choices"][0]["delta"]["tool_calls"][0];
+        if let Some(fragment) = call["function"]["arguments"].as_str() {
+            arguments[call["index"].as_u64().unwrap() as usize].push_str(fragment);
+        }
+    }
+    let request = chat_request(json!({
+        "model": "test-model",
+        "messages": [
+            { "role": "user", "content": "hi" },
+            {
+                "role": "assistant",
+                "content": "writing",
+                "tool_calls": [
+                    { "id": "call-1", "type": "function",
+                      "function": { "name": "lookup", "arguments": arguments[0] } },
+                    { "id": "call-2", "type": "function",
+                      "function": { "name": "write_file", "arguments": arguments[1] } }
+                ]
+            },
+            { "role": "tool", "tool_call_id": "call-1", "content": "found" },
+            { "role": "tool", "tool_call_id": "call-2", "content": "arguments are not valid JSON" }
+        ]
+    }))
+    .unwrap_or_else(|error| panic!("{}", error.body.message));
+    assert_eq!(replayed(&request, 1), expected);
+
+    let mut stream = start_response(cut_off_tool_call()).await;
+    let mut input = Vec::new();
+    while let Some(event) = stream.events.recv().await {
+        if event["type"] == "response.output_item.done" {
+            input.push(event["item"].clone());
+        }
+    }
+    input.push(json!({ "type": "function_call_output", "call_id": "call-1", "output": "found" }));
+    input.push(json!({
+        "type": "function_call_output", "call_id": "call-2", "output": "arguments are not valid JSON"
+    }));
+    let request = responses_request(json!({ "model": "test-model", "input": input }))
+        .unwrap_or_else(|error| panic!("{}", error.body.message));
+    assert_eq!(replayed(&request, 1), expected);
+}
+
+#[test]
+fn replayed_arguments_are_always_an_object() {
+    for (text, expected) in [
+        ("{\"q\":\"x\"}", json!({ "q": "x" })),
+        ("", json!({})),
+        (" \n", json!({})),
+        ("{\"q\":", json!({ "INVALID_JSON": "{\"q\":" })),
+        ("[1]", json!({ "INVALID_JSON": "[1]" })),
+        ("null", json!({ "INVALID_JSON": "null" })),
+    ] {
+        assert_eq!(
+            Value::Object(crate::chat::replayed_arguments(text)),
+            expected,
+            "{text:?}"
+        );
+    }
+}
+
+/// A model source that resolves omitted or non-canonical model names to its canonical model ID
+/// for inference requests while keeping `ModelLookup::Exact` strict.
+struct ResolvingSource {
+    canonical: String,
+    script: Script,
+    observed: Arc<Observed>,
+}
+
+impl ResolvingSource {
+    fn new(canonical: &str, script: Script) -> Self {
+        Self {
+            canonical: canonical.to_owned(),
+            script,
+            observed: Arc::default(),
+        }
+    }
+}
+
+impl ServedModels for ResolvingSource {
+    fn invoke(
+        &self,
+        model: Option<&str>,
+        _progress: Option<LoadProgress>,
+    ) -> BoxFuture<'_, Result<BoundInvocation, ServingError>> {
+        let requested = model.map(str::to_owned);
+        Box::pin(async move {
+            if let Some(raw) = requested.as_deref() {
+                if raw != self.canonical
+                    && (raw.starts_with("hf:") || raw.starts_with("local:"))
+                {
+                    return Err(ServingError::Model(ModelUnavailable::NotFound(format!(
+                        "Model '{raw}' is not installed. Currently loaded: {}.",
+                        self.canonical
+                    ))));
+                }
+            }
+            Ok(BoundInvocation {
+                model: self.canonical.clone(),
+                invocation: Box::new(ScriptedInvocation {
+                    script: self.script.clone(),
+                    model: self.canonical.clone(),
+                    observed: self.observed.clone(),
+                }) as Box<dyn ModelInvocation>,
+                sampling_defaults: SamplingDefaults::default(),
+            })
+        })
+    }
+
+    fn host(
+        &self,
+        lookup: ModelLookup<'_>,
+    ) -> BoxFuture<'_, Result<Arc<dyn HostChat>, ServingError>> {
+        let result = match lookup {
+            ModelLookup::Exact(model) if model != self.canonical => {
+                Err(ServingError::Model(ModelUnavailable::NotFound(format!(
+                    "model not found: {model}"
+                ))))
+            }
+            ModelLookup::Inference(Some(raw))
+                if raw != self.canonical
+                    && (raw.starts_with("hf:") || raw.starts_with("local:")) =>
+            {
+                Err(ServingError::Model(ModelUnavailable::NotFound(format!(
+                    "Model '{raw}' is not installed. Currently loaded: {}.",
+                    self.canonical
+                ))))
+            }
+            _ => Ok(Arc::new(ScriptedHost {
+                observed: self.observed.clone(),
+            }) as Arc<dyn HostChat>),
+        };
+        Box::pin(std::future::ready(result))
+    }
+}
+
+#[tokio::test]
+async fn omitted_and_aliased_models_echo_resolved_canonical_id_across_protocols() {
+    let canonical = "hf:unsloth/Qwen3.5-0.8B-GGUF/Qwen3.5-0.8B-Q4_K_M.gguf";
+    let app = || router(Serving::new(Arc::new(ResolvingSource::new(canonical, Script::text("ok")))));
+
+    // Chat completions: omitted model, empty model, generic alias.
+    for body in [
+        json!({ "messages": [{"role": "user", "content": "hi"}] }),
+        json!({ "model": "", "messages": [{"role": "user", "content": "hi"}] }),
+        json!({ "model": "local-model", "messages": [{"role": "user", "content": "hi"}] }),
+    ] {
+        let reply = send(app(), "/v1/chat/completions", &[], body).await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        let parsed: Value = serde_json::from_str(&reply.body).unwrap();
+        assert_eq!(parsed["model"], canonical);
+    }
+
+    // Responses (non-streaming and SSE): omitted model and generic alias.
+    for (body, stream) in [
+        (json!({ "input": "hi" }), false),
+        (json!({ "model": "auto", "input": "hi", "stream": true }), true),
+    ] {
+        let reply = send(app(), "/v1/responses", &[], body).await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        if stream {
+            let events = stream_json(&reply.body);
+            let completed = events.iter().find(|e| e["type"] == "response.completed").unwrap();
+            assert_eq!(completed["response"]["model"], canonical);
+        } else {
+            let parsed: Value = serde_json::from_str(&reply.body).unwrap();
+            assert_eq!(parsed["model"], canonical);
+        }
+    }
+
+    // Anthropic messages: omitted model and third-party Claude name echo canonical model,
+    // while Magnitude-Gateway-Model still takes precedence when set by the gateway proxy.
+    for body in [
+        json!({ "max_tokens": 8, "messages": [{"role": "user", "content": "hi"}] }),
+        json!({ "model": "claude-sonnet-4-5", "max_tokens": 8, "messages": [{"role": "user", "content": "hi"}] }),
+    ] {
+        let reply = send(app(), "/anthropic/v1/messages", ANTHROPIC, body).await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        let parsed: Value = serde_json::from_str(&reply.body).unwrap();
+        assert_eq!(parsed["model"], canonical);
+    }
+    let gateway_override = format!("anthropic-local/{canonical}");
+    let reply = send(
+        app(),
+        "/anthropic/v1/messages",
+        &[
+            ("anthropic-version", "2023-06-01"),
+            ("Magnitude-Gateway-Model", &gateway_override),
+        ],
+        json!({ "model": canonical, "max_tokens": 8, "messages": [{"role": "user", "content": "hi"}] }),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    let parsed: Value = serde_json::from_str(&reply.body).unwrap();
+    assert_eq!(parsed["model"], gateway_override);
+
+    // Anthropic count_tokens accepts omitted and aliased models.
+    let reply = send(
+        app(),
+        "/anthropic/v1/messages/count_tokens",
+        ANTHROPIC,
+        json!({ "model": "claude-sonnet-4-5", "messages": [{"role": "user", "content": "hi"}] }),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+
+    // Internal explicit endpoints remain strict (`Exact`).
+    let reply = send(
+        app(),
+        "/api/v1/chat/templates/apply",
+        &[],
+        json!({ "model": "local-model", "messages": [{"role": "user", "content": "hi"}] }),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND, "{}", reply.body);
+
+    // Explicit `hf:` miss does not silently fall back.
+    let reply = send(
+        app(),
+        "/v1/chat/completions",
+        &[],
+        json!({ "model": "hf:missing/repo/file.gguf", "messages": [{"role": "user", "content": "hi"}] }),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND, "{}", reply.body);
+    assert!(reply.body.contains("Currently loaded:"), "{}", reply.body);
+}
+
+#[tokio::test]
+async fn shutdown_ends_committed_chat_stream_and_cancels_generation() {
+    let mut script = Script::text("first");
+    script.hang = true;
+    let source = Scripted::new(script);
+    let observed = source.observed.clone();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let response = router(Serving::new(Arc::new(source)).with_shutdown(shutdown_rx))
+        .oneshot(
+            Request::post("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(minimal_request().to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body();
+    body.frame().await.unwrap().unwrap();
+    shutdown_tx.send_replace(true);
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while body.frame().await.is_some() {}
+    })
+    .await
+    .expect("shutdown ends the chat SSE stream");
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while !observed.cancelled.load(Ordering::Acquire) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("shutdown cancels the underlying chat generation");
+}
+
+/// Admission is bounded across the protocol routes: once
+/// [`MAX_CONCURRENT_INFERENCE_REQUESTS`] streams are live, the next request
+/// is shed before its body is read with the retryable overload refusal, and
+/// dropping a live stream frees its slot again.
+#[tokio::test]
+async fn inference_admission_sheds_beyond_the_concurrency_bound() {
+    let mut script = Script::text("held");
+    script.hang = true;
+    let app = app(Scripted::new(script));
+    let request = || {
+        Request::post("/v1/chat/completions")
+            .header("content-type", "application/json")
+            .body(Body::from(minimal_request().to_string()))
+            .unwrap()
+    };
+    let mut held = Vec::new();
+    for _ in 0..MAX_CONCURRENT_INFERENCE_REQUESTS {
+        let response = app.clone().oneshot(request()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        held.push(response);
+    }
+    let shed = send(app.clone(), "/v1/chat/completions", &[], minimal_request()).await;
+    assert_eq!(shed.status, StatusCode::SERVICE_UNAVAILABLE, "{}", shed.body);
+    assert_eq!(shed.headers[axum::http::header::RETRY_AFTER], "1");
+    assert!(shed.body.contains("\"code\":\"overloaded\""), "{}", shed.body);
+    drop(held);
+    let admitted = app.oneshot(request()).await.unwrap();
+    assert_eq!(admitted.status(), StatusCode::OK);
+}
+
+/// Anthropic routes shed with Anthropic's overloaded_error envelope (HTTP 529),
+/// not the OpenAI-shaped body the shared ApiError uses for other protocols.
+#[tokio::test]
+async fn anthropic_admission_overload_uses_overloaded_error_envelope() {
+    let mut script = Script::text("held");
+    script.hang = true;
+    let app = app(Scripted::new(script));
+    let mut held = Vec::new();
+    for _ in 0..MAX_CONCURRENT_INFERENCE_REQUESTS {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::post("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(minimal_request().to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        held.push(response);
+    }
+    let messages = send(
+        app.clone(),
+        "/anthropic/v1/messages",
+        ANTHROPIC,
+        json!({
+            "model": "test-model",
+            "max_tokens": 16,
+            "messages": [{"role": "user", "content": "hi"}]
+        }),
+    )
+    .await;
+    assert_eq!(messages.status.as_u16(), 529, "{}", messages.body);
+    assert_eq!(messages.headers[axum::http::header::RETRY_AFTER], "1");
+    let body: Value = serde_json::from_str(&messages.body).unwrap();
+    assert_eq!(body["type"], "error");
+    assert_eq!(body["error"]["type"], "overloaded_error");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("overloaded")
+    );
+    assert!(body["request_id"].as_str().unwrap().starts_with("req_icn_"));
+    assert!(
+        body.get("code").is_none(),
+        "OpenAI error fields must not appear: {body}"
+    );
+
+    let count = send(
+        app,
+        "/anthropic/v1/messages/count_tokens",
+        ANTHROPIC,
+        json!({
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "hi"}]
+        }),
+    )
+    .await;
+    assert_eq!(count.status.as_u16(), 529, "{}", count.body);
+    let body: Value = serde_json::from_str(&count.body).unwrap();
+    assert_eq!(body["type"], "error");
+    assert_eq!(body["error"]["type"], "overloaded_error");
+    drop(held);
+}
+
+/// Model properties is read-only metadata and must stay available when the
+/// inference admission bound is saturated.
+#[tokio::test]
+async fn model_properties_are_not_gated_by_inference_admission() {
+    let mut script = Script::text("held");
+    script.hang = true;
+    let app = app(Scripted::new(script));
+    let mut held = Vec::new();
+    for _ in 0..MAX_CONCURRENT_INFERENCE_REQUESTS {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::post("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(minimal_request().to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        held.push(response);
+    }
+    let shed = send(app.clone(), "/v1/chat/completions", &[], minimal_request()).await;
+    assert_eq!(shed.status, StatusCode::SERVICE_UNAVAILABLE, "{}", shed.body);
+
+    let props = send(app, "/api/v1/models/test-model/properties", &[], json!({})).await;
+    assert_eq!(props.status, StatusCode::OK, "{}", props.body);
+    let body: Value = serde_json::from_str(&props.body).unwrap();
+    assert_eq!(body["default_generation_settings"]["n_ctx"], 4096);
+    drop(held);
+}
+
+/// A Responses WebSocket keeps its admission permit until the socket closes,
+/// so open connections count against the bound the same way hanging streams do.
+#[tokio::test]
+async fn websocket_admission_holds_permit_until_socket_closes() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = app(Scripted::new(Script::text("ok")));
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let mut sockets = Vec::new();
+    for _ in 0..MAX_CONCURRENT_INFERENCE_REQUESTS {
+        let (ws, response) =
+            tokio_tungstenite::connect_async(format!("ws://{addr}/v1/responses"))
+                .await
+                .expect("websocket upgrade");
+        assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
+        sockets.push(ws);
+    }
+
+    let shed = raw_http_post(addr, "/v1/chat/completions", &minimal_request().to_string()).await;
+    assert!(
+        shed.starts_with("HTTP/1.1 503"),
+        "open websockets must occupy admission slots: {shed}"
+    );
+    assert!(shed.contains("\"code\":\"overloaded\""), "{shed}");
+
+    let mut closing = sockets.pop().expect("one socket to close");
+    closing.send(Message::Close(None)).await.unwrap();
+    while let Some(frame) = closing.next().await {
+        if matches!(frame, Ok(Message::Close(_)) | Err(_)) {
+            break;
+        }
+    }
+    drop(closing);
+
+    let mut admitted = None;
+    for _ in 0..50 {
+        let reply = raw_http_post(addr, "/v1/chat/completions", &minimal_request().to_string()).await;
+        if reply.starts_with("HTTP/1.1 200") {
+            admitted = Some(reply);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        admitted.is_some(),
+        "closing a websocket must free its admission permit"
+    );
+    drop(sockets);
+}
+
+async fn raw_http_post(addr: std::net::SocketAddr, path: &str, body: &str) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let request = format!(
+        "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut reply = Vec::new();
+    stream.read_to_end(&mut reply).await.unwrap();
+    String::from_utf8(reply).unwrap()
+}
+
+#[tokio::test]
+async fn shutdown_ends_committed_responses_stream_and_cancels_generation() {
+    let mut script = Script::text("first");
+    script.hang = true;
+    let source = Scripted::new(script);
+    let observed = source.observed.clone();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let response = router(Serving::new(Arc::new(source)).with_shutdown(shutdown_rx))
+        .oneshot(
+            Request::post("/v1/responses")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "test-model",
+                        "input": "hi",
+                        "stream": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body();
+    body.frame().await.unwrap().unwrap();
+    shutdown_tx.send_replace(true);
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while body.frame().await.is_some() {}
+    })
+    .await
+    .expect("shutdown ends the responses SSE stream");
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while !observed.cancelled.load(Ordering::Acquire) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("shutdown cancels the underlying responses generation");
+}
+
+#[tokio::test]
+async fn shutdown_ends_committed_anthropic_stream_and_cancels_generation() {
+    let mut script = Script::text("first");
+    script.hang = true;
+    let source = Scripted::new(script);
+    let observed = source.observed.clone();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let response = router(Serving::new(Arc::new(source)).with_shutdown(shutdown_rx))
+        .oneshot(
+            Request::post("/anthropic/v1/messages")
+                .header("content-type", "application/json")
+                .header(ANTHROPIC[0].0, ANTHROPIC[0].1)
+                .body(Body::from(
+                    json!({
+                        "model": "test-model",
+                        "max_tokens": 16,
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "stream": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body();
+    body.frame().await.unwrap().unwrap();
+    shutdown_tx.send_replace(true);
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while body.frame().await.is_some() {}
+    })
+    .await
+    .expect("shutdown ends the Anthropic SSE stream");
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while !observed.cancelled.load(Ordering::Acquire) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("shutdown cancels the underlying Anthropic generation");
+}
+
+#[tokio::test]
+async fn shutdown_cancels_inflight_non_streaming_request_with_503() {
+    let mut script = Script::text("first");
+    script.hang = true;
+    let source = Scripted::new(script);
+    let observed = source.observed.clone();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let serving_router = router(Serving::new(Arc::new(source)).with_shutdown(shutdown_rx));
+    let handle = tokio::spawn(async move {
+        serving_router
+            .oneshot(
+                Request::post("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "model": "test-model",
+                            "messages": [{"role": "user", "content": "hi"}],
+                            "stream": false
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    });
+    tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            let started = !observed.requests.lock().unwrap().is_empty();
+            if started {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("request should reach generation before shutdown");
+    shutdown_tx.send_replace(true);
+    let response = tokio::time::timeout(Duration::from_secs(1), handle)
+        .await
+        .expect("shutdown ends in-flight non-streaming request")
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(response.headers().get("retry-after").is_none());
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["error"]["code"], "server_shutting_down");
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while !observed.cancelled.load(Ordering::Acquire) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("shutdown cancels the underlying generation");
+}
+
+// ---------------------------------------------------------------------------
+// Issue #520 end-to-end HTTP test backed by a real synthetic Qwen3.5 vision HostArtifacts
+
+mod issue_520_qwen_vision_http {
+    use super::*;
+    use magnitude_engine::{
+        chat::{InputBound, apply_template, count_tokens, model_properties, prepare},
+        host::HostArtifacts,
+        options::{PackageOptions, ProjectorSelection},
+    };
+    use std::path::PathBuf;
+
+    struct TempFile(PathBuf);
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    enum GgufVal {
+        Str(String),
+        Bool(bool),
+        U64(u64),
+        F64(f64),
+        StrArr(Vec<String>),
+        U64Arr(Vec<u64>),
+        F64Arr(Vec<f64>),
+        BoolArr(Vec<bool>),
+    }
+
+    fn write_gguf(metadata: &[(&str, GgufVal)], tensors: &[(&str, Vec<u64>)]) -> Vec<u8> {
+        fn push_str(out: &mut Vec<u8>, s: &str) {
+            out.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            out.extend_from_slice(s.as_bytes());
+        }
+        let mut out = b"GGUF".to_vec();
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+        out.extend_from_slice(&(metadata.len() as u64).to_le_bytes());
+        for (k, v) in metadata {
+            push_str(&mut out, k);
+            match v {
+                GgufVal::Str(s) => {
+                    out.extend_from_slice(&8u32.to_le_bytes());
+                    push_str(&mut out, s);
+                }
+                GgufVal::Bool(b) => {
+                    out.extend_from_slice(&7u32.to_le_bytes());
+                    out.push(u8::from(*b));
+                }
+                GgufVal::U64(n) => {
+                    out.extend_from_slice(&10u32.to_le_bytes());
+                    out.extend_from_slice(&n.to_le_bytes());
+                }
+                GgufVal::F64(f) => {
+                    out.extend_from_slice(&12u32.to_le_bytes());
+                    out.extend_from_slice(&f.to_le_bytes());
+                }
+                GgufVal::StrArr(items) => {
+                    out.extend_from_slice(&9u32.to_le_bytes());
+                    out.extend_from_slice(&8u32.to_le_bytes());
+                    out.extend_from_slice(&(items.len() as u64).to_le_bytes());
+                    for s in items {
+                        push_str(&mut out, s);
+                    }
+                }
+                GgufVal::U64Arr(items) => {
+                    out.extend_from_slice(&9u32.to_le_bytes());
+                    out.extend_from_slice(&10u32.to_le_bytes());
+                    out.extend_from_slice(&(items.len() as u64).to_le_bytes());
+                    for n in items {
+                        out.extend_from_slice(&n.to_le_bytes());
+                    }
+                }
+                GgufVal::F64Arr(items) => {
+                    out.extend_from_slice(&9u32.to_le_bytes());
+                    out.extend_from_slice(&12u32.to_le_bytes());
+                    out.extend_from_slice(&(items.len() as u64).to_le_bytes());
+                    for f in items {
+                        out.extend_from_slice(&f.to_le_bytes());
+                    }
+                }
+                GgufVal::BoolArr(items) => {
+                    out.extend_from_slice(&9u32.to_le_bytes());
+                    out.extend_from_slice(&7u32.to_le_bytes());
+                    out.extend_from_slice(&(items.len() as u64).to_le_bytes());
+                    for b in items {
+                        out.push(u8::from(*b));
+                    }
+                }
+            }
+        }
+        let mut offset = 0u64;
+        for (name, shape) in tensors {
+            push_str(&mut out, name);
+            out.extend_from_slice(&(shape.len() as u32).to_le_bytes());
+            for dim in shape.iter().rev() {
+                out.extend_from_slice(&dim.to_le_bytes());
+            }
+            out.extend_from_slice(&0u32.to_le_bytes()); // F32
+            out.extend_from_slice(&offset.to_le_bytes());
+            let nbytes = shape.iter().product::<u64>() * 4;
+            offset = (offset + nbytes).div_ceil(32) * 32;
+        }
+        out.resize(out.len().div_ceil(32) * 32 + offset as usize, 0);
+        out
+    }
+
+    fn synthetic_qwen35_vision_host() -> Arc<HostArtifacts> {
+        synthetic_qwen35_host_with_template(
+            "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}",
+        )
+    }
+
+    fn synthetic_qwen35_host_with_template(template: &str) -> Arc<HostArtifacts> {
+        let mut alphabet: Vec<u8> = (33..=126).chain(161..=172).chain(174..=255).collect();
+        let mut codes: Vec<u32> = alphabet.iter().map(|&b| u32::from(b)).collect();
+        let mut next = 256;
+        for b in 0..=255 {
+            if !alphabet.contains(&b) {
+                alphabet.push(b);
+                codes.push(next);
+                next += 1;
+            }
+        }
+        let mut pieces = vec![String::new(); 256];
+        for (b, code) in alphabet.into_iter().zip(codes) {
+            pieces[b as usize] = char::from_u32(code).unwrap().to_string();
+        }
+        let specials = [
+            "<|im_start|>",
+            "<|im_end|>",
+            "<|vision_start|>",
+            "<|image_pad|>",
+            "<|vision_end|>",
+        ];
+        for s in specials {
+            pieces.push(s.into());
+        }
+        let vocab = pieces.len() as u64;
+        let token_types: Vec<u64> = (0..vocab).map(|i| if i >= 256 { 3 } else { 1 }).collect();
+        let target_meta = vec![
+            ("general.architecture", GgufVal::Str("qwen35".into())),
+            ("qwen35.block_count", GgufVal::U64(2)),
+            ("qwen35.full_attention_interval", GgufVal::U64(2)),
+            ("qwen35.embedding_length", GgufVal::U64(8)),
+            ("qwen35.feed_forward_length", GgufVal::U64(12)),
+            ("qwen35.context_length", GgufVal::U64(512)),
+            ("qwen35.attention.head_count", GgufVal::U64(2)),
+            ("qwen35.attention.head_count_kv", GgufVal::U64(1)),
+            ("qwen35.attention.key_length", GgufVal::U64(4)),
+            ("qwen35.attention.value_length", GgufVal::U64(4)),
+            ("qwen35.rope.dimension_count", GgufVal::U64(4)),
+            ("qwen35.ssm.conv_kernel", GgufVal::U64(3)),
+            ("qwen35.ssm.group_count", GgufVal::U64(1)),
+            ("qwen35.ssm.time_step_rank", GgufVal::U64(2)),
+            ("qwen35.ssm.state_size", GgufVal::U64(4)),
+            ("qwen35.ssm.inner_size", GgufVal::U64(8)),
+            ("qwen35.rope.freq_base", GgufVal::F64(10000.0)),
+            ("qwen35.attention.layer_norm_rms_epsilon", GgufVal::F64(1e-6)),
+            ("qwen35.rope.dimension_sections", GgufVal::U64Arr(vec![1, 1, 0, 0])),
+            ("tokenizer.ggml.model", GgufVal::Str("gpt2".into())),
+            ("tokenizer.ggml.pre", GgufVal::Str("qwen35".into())),
+            ("tokenizer.ggml.tokens", GgufVal::StrArr(pieces)),
+            ("tokenizer.ggml.token_type", GgufVal::U64Arr(token_types)),
+            ("tokenizer.ggml.merges", GgufVal::StrArr(Vec::new())),
+            ("tokenizer.ggml.eos_token_id", GgufVal::U64(257)),
+            ("tokenizer.chat_template", GgufVal::Str(template.into())),
+        ];
+        let target_tensors = vec![
+            ("token_embd.weight", vec![vocab, 8]),
+            ("output_norm.weight", vec![8]),
+            ("blk.0.attn_norm.weight", vec![8]),
+            ("blk.0.post_attention_norm.weight", vec![8]),
+            ("blk.0.attn_qkv.weight", vec![16, 8]),
+            ("blk.0.attn_gate.weight", vec![8, 8]),
+            ("blk.0.ssm_alpha.weight", vec![2, 8]),
+            ("blk.0.ssm_beta.weight", vec![2, 8]),
+            ("blk.0.ssm_conv1d.weight", vec![16, 3]),
+            ("blk.0.ssm_a", vec![2]),
+            ("blk.0.ssm_dt.bias", vec![2]),
+            ("blk.0.ssm_norm.weight", vec![4]),
+            ("blk.0.ssm_out.weight", vec![8, 8]),
+            ("blk.0.ffn_gate.weight", vec![12, 8]),
+            ("blk.0.ffn_up.weight", vec![12, 8]),
+            ("blk.0.ffn_down.weight", vec![8, 12]),
+            ("blk.1.attn_norm.weight", vec![8]),
+            ("blk.1.post_attention_norm.weight", vec![8]),
+            ("blk.1.attn_q.weight", vec![16, 8]),
+            ("blk.1.attn_k.weight", vec![4, 8]),
+            ("blk.1.attn_v.weight", vec![4, 8]),
+            ("blk.1.attn_q_norm.weight", vec![4]),
+            ("blk.1.attn_k_norm.weight", vec![4]),
+            ("blk.1.attn_output.weight", vec![8, 8]),
+            ("blk.1.ffn_gate.weight", vec![12, 8]),
+            ("blk.1.ffn_up.weight", vec![12, 8]),
+            ("blk.1.ffn_down.weight", vec![8, 12]),
+        ];
+        let proj_meta = vec![
+            ("general.architecture", GgufVal::Str("clip".into())),
+            ("general.type", GgufVal::Str("mmproj".into())),
+            ("clip.has_vision_encoder", GgufVal::Bool(true)),
+            ("clip.projector_type", GgufVal::Str("qwen3vl_merger".into())),
+            ("clip.vision.block_count", GgufVal::U64(1)),
+            ("clip.vision.embedding_length", GgufVal::U64(4)),
+            ("clip.vision.feed_forward_length", GgufVal::U64(8)),
+            ("clip.vision.attention.head_count", GgufVal::U64(1)),
+            ("clip.vision.patch_size", GgufVal::U64(2)),
+            ("clip.vision.spatial_merge_size", GgufVal::U64(2)),
+            ("clip.vision.image_size", GgufVal::U64(4)),
+            ("clip.vision.image_min_pixels", GgufVal::U64(16)),
+            ("clip.vision.image_max_pixels", GgufVal::U64(64)),
+            ("clip.vision.projection_dim", GgufVal::U64(8)),
+            ("clip.vision.attention.layer_norm_epsilon", GgufVal::F64(1e-6)),
+            ("clip.use_gelu", GgufVal::Bool(true)),
+            ("clip.vision.image_mean", GgufVal::F64Arr(vec![0.5; 3])),
+            ("clip.vision.image_std", GgufVal::F64Arr(vec![0.5; 3])),
+            ("clip.vision.is_deepstack_layers", GgufVal::BoolArr(vec![false])),
+        ];
+        let proj_tensors = vec![
+            ("v.patch_embd.weight", vec![4, 3, 2, 2]),
+            ("v.patch_embd.weight.1", vec![4, 3, 2, 2]),
+            ("v.patch_embd.bias", vec![4]),
+            ("v.position_embd.weight", vec![4, 4]),
+            ("v.blk.0.ln1.weight", vec![4]),
+            ("v.blk.0.ln1.bias", vec![4]),
+            ("v.blk.0.attn_qkv.weight", vec![12, 4]),
+            ("v.blk.0.attn_qkv.bias", vec![12]),
+            ("v.blk.0.attn_out.weight", vec![4, 4]),
+            ("v.blk.0.attn_out.bias", vec![4]),
+            ("v.blk.0.ln2.weight", vec![4]),
+            ("v.blk.0.ln2.bias", vec![4]),
+            ("v.blk.0.ffn_up.weight", vec![8, 4]),
+            ("v.blk.0.ffn_up.bias", vec![8]),
+            ("v.blk.0.ffn_down.weight", vec![4, 8]),
+            ("v.blk.0.ffn_down.bias", vec![4]),
+            ("v.post_ln.weight", vec![4]),
+            ("v.post_ln.bias", vec![4]),
+            ("mm.0.weight", vec![16, 16]),
+            ("mm.0.bias", vec![16]),
+            ("mm.2.weight", vec![8, 16]),
+            ("mm.2.bias", vec![8]),
+        ];
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let target_path = TempFile(
+            std::env::temp_dir().join(format!("issue520-qwen-{}-{stamp}.gguf", std::process::id())),
+        );
+        let proj_path = TempFile(
+            std::env::temp_dir().join(format!("issue520-proj-{}-{stamp}.gguf", std::process::id())),
+        );
+        std::fs::write(&target_path.0, write_gguf(&target_meta, &target_tensors)).unwrap();
+        std::fs::write(&proj_path.0, write_gguf(&proj_meta, &proj_tensors)).unwrap();
+        Arc::new(
+            HostArtifacts::open(&PackageOptions::single(
+                target_path.0.clone(),
+                ProjectorSelection::Explicit(proj_path.0.clone()),
+                None,
+            ))
+            .expect("synthetic Qwen3.5 vision host opens cleanly"),
+        )
+    }
+
+    struct HostBackedSource {
+        model: &'static str,
+        host: Arc<HostArtifacts>,
+    }
+
+    struct HostBackedInvocation {
+        host: Arc<HostArtifacts>,
+    }
+
+    impl ModelInvocation for HostBackedInvocation {
+        fn generate(self: Box<Self>, request: GenerationRequest) -> GenerationStream {
+            let host = self.host;
+            let (sender, receiver) = mpsc::channel(8);
+            tokio::spawn(async move {
+                match prepare(&host, &request.input, InputBound::Served) {
+                    Ok(prepared) => {
+                        let prompt_tokens = prepared.input.tokens().len() as u64;
+                        let _ = sender
+                            .send(GenerationEvent::Admitted { prompt_tokens })
+                            .await;
+                        let _ = sender
+                            .send(GenerationEvent::Output {
+                                event: OutputEvent::Started,
+                                snapshot: None,
+                            })
+                            .await;
+                        let _ = sender
+                            .send(GenerationEvent::Output {
+                                event: OutputEvent::TextDelta("explained".into()),
+                                snapshot: None,
+                            })
+                            .await;
+                        let _ = sender
+                            .send(GenerationEvent::Completed(completion(&Script::text("explained"))))
+                            .await;
+                    }
+                    Err(error) => {
+                        let _ = sender
+                            .send(GenerationEvent::Failed(ServingError::Chat(error)))
+                            .await;
+                    }
+                }
+            });
+            GenerationStream::new(receiver)
+        }
+    }
+
+    impl HostChat for HostBackedSource {
+        fn count(&self, input: &ChatInput) -> Result<u64, ServingError> {
+            count_tokens(&self.host, input).map_err(ServingError::Chat)
+        }
+        fn apply_template(&self, input: &ChatInput) -> Result<AppliedTemplate, ServingError> {
+            apply_template(&self.host, input).map_err(ServingError::Chat)
+        }
+        fn properties(&self) -> Result<ModelProperties, ServingError> {
+            model_properties(&self.host).map_err(ServingError::Chat)
+        }
+    }
+
+    impl ServedModels for HostBackedSource {
+        fn invoke(
+            &self,
+            model: Option<&str>,
+            _progress: Option<LoadProgress>,
+        ) -> BoxFuture<'_, Result<BoundInvocation, ServingError>> {
+            let ok = model.is_none() || model == Some(self.model);
+            let res = if ok {
+                Ok(BoundInvocation {
+                    model: self.model.to_owned(),
+                    invocation: Box::new(HostBackedInvocation {
+                        host: Arc::clone(&self.host),
+                    }) as Box<dyn ModelInvocation>,
+                    sampling_defaults: SamplingDefaults::default(),
+                })
+            } else {
+                Err(ServingError::Model(ModelUnavailable::NotFound("missing".into())))
+            };
+            Box::pin(std::future::ready(res))
+        }
+
+        fn host(
+            &self,
+            _lookup: ModelLookup<'_>,
+        ) -> BoxFuture<'_, Result<Arc<dyn HostChat>, ServingError>> {
+            Box::pin(std::future::ready(Ok(Arc::new(HostBackedSource {
+                model: self.model,
+                host: Arc::clone(&self.host),
+            }) as Arc<dyn HostChat>)))
+        }
+    }
+
+    const PNG_4X4_DATA_URL: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAIAAAAmkwkpAAAAEElEQVR4nGNocDgARwzEcQBsUhgBBV9MnwAAAABJRU5ErkJggg==";
+
+    #[tokio::test]
+    async fn issue_520_literal_qwen_vision_tokens_and_mixed_image_succeed_across_http_endpoints() {
+        let host = synthetic_qwen35_vision_host();
+        assert!(host.media_placeholder().is_some(), "vision projector must be bound");
+        let app = || {
+            router(Serving::new(Arc::new(HostBackedSource {
+                model: "qwen35-vl",
+                host: Arc::clone(&host),
+            })))
+        };
+
+        // 1. Exact Issue #520 payload + standalone <|image_pad|> across all HTTP endpoints.
+        for content in [
+            "Explain this literal text briefly: <|vision_start|><|image_pad|><|vision_end|>.",
+            "<|image_pad|>",
+        ] {
+            let reply = send(
+                app(),
+                "/v1/chat/completions",
+                &[],
+                json!({
+                    "model": "qwen35-vl",
+                    "messages": [{"role": "user", "content": content}],
+                    "max_tokens": 32
+                }),
+            )
+            .await;
+            assert_eq!(reply.status, StatusCode::OK, "chat/completions failed for {content:?}: {}", reply.body);
+
+            let reply = send(
+                app(),
+                "/v1/responses",
+                &[],
+                json!({
+                    "model": "qwen35-vl",
+                    "input": content
+                }),
+            )
+            .await;
+            assert_eq!(reply.status, StatusCode::OK, "responses failed for {content:?}: {}", reply.body);
+
+            let reply = send(
+                app(),
+                "/anthropic/v1/messages/count_tokens",
+                ANTHROPIC,
+                json!({
+                    "model": "qwen35-vl",
+                    "messages": [{"role": "user", "content": content}]
+                }),
+            )
+            .await;
+            assert_eq!(reply.status, StatusCode::OK, "count_tokens failed for {content:?}: {}", reply.body);
+
+            let reply = send(
+                app(),
+                "/api/v1/chat/templates/apply",
+                &[],
+                json!({
+                    "model": "qwen35-vl",
+                    "messages": [{"role": "user", "content": content}]
+                }),
+            )
+            .await;
+            assert_eq!(reply.status, StatusCode::OK, "apply_template failed for {content:?}: {}", reply.body);
+        }
+
+        // 2. Mixed 1-image + literal vision markers both before and after the real image!
+        let mixed_messages = json!([{
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Literal before: <|vision_start|><|image_pad|><|vision_end|> "},
+                {"type": "image_url", "image_url": {"url": PNG_4X4_DATA_URL}},
+                {"type": "text", "text": " Literal after: <|image_pad|> and <|vision_start|><|image_pad|><|vision_end|>."}
+            ]
+        }]);
+        let reply = send(
+            app(),
+            "/v1/chat/completions",
+            &[],
+            json!({
+                "model": "qwen35-vl",
+                "messages": mixed_messages,
+                "max_tokens": 32
+            }),
+        )
+        .await;
+        assert_eq!(reply.status, StatusCode::OK, "mixed image + literal failed: {}", reply.body);
+
+        let reply = send(
+            app(),
+            "/api/v1/chat/templates/apply",
+            &[],
+            json!({
+                "model": "qwen35-vl",
+                "messages": mixed_messages
+            }),
+        )
+        .await;
+        assert_eq!(reply.status, StatusCode::OK, "mixed apply_template failed: {}", reply.body);
+        let applied: Value = serde_json::from_str(&reply.body).unwrap();
+        let prompt = applied["prompt"].as_str().unwrap();
+        assert_eq!(
+            prompt.matches("<|vision_start|><|image_pad|><|vision_end|>").count(),
+            3,
+            "prompt must restore real placeholder and never leak internal sentinel: {prompt}"
+        );
+        assert!(
+            !prompt.contains("MAGNITUDE_MEDIA"),
+            "internal sentinel leaked into apply_template prompt: {prompt}"
+        );
+    }
+
+    #[tokio::test]
+    async fn issue_644_tools_and_response_format_work_across_chat_completions_and_responses() {
+        let host = synthetic_qwen35_host_with_template(include_str!(
+            "../../templates/tests/assets/Qwen3.5-4B.jinja"
+        ));
+        let app = || {
+            router(Serving::new(Arc::new(HostBackedSource {
+                model: "qwen35-vl",
+                host: Arc::clone(&host),
+            })))
+        };
+
+        let chat_tools = json!([{
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "description": "Get weather for a city",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"city": {"type": "string"}},
+                    "required": ["city"]
+                }
+            }
+        }]);
+        let json_schema_format = json!({
+            "type": "json_schema",
+            "json_schema": {
+                "name": "weather_report",
+                "strict": true,
+                "schema": {
+                    "type": "object",
+                    "properties": {"summary": {"type": "string"}},
+                    "required": ["summary"],
+                    "additionalProperties": false
+                }
+            }
+        });
+        let json_object_format = json!({ "type": "json_object" });
+
+        // 1. /v1/chat/completions with tools + json_schema across auto / required / none.
+        for tool_choice in ["auto", "required", "none"] {
+            let reply = send(
+                app(),
+                "/v1/chat/completions",
+                &[],
+                json!({
+                    "model": "qwen35-vl",
+                    "messages": [{"role": "user", "content": "Weather in Paris?"}],
+                    "tools": chat_tools,
+                    "tool_choice": tool_choice,
+                    "response_format": json_schema_format,
+                    "max_tokens": 32
+                }),
+            )
+            .await;
+            assert_eq!(
+                reply.status,
+                StatusCode::OK,
+                "chat/completions tools + json_schema (tool_choice={tool_choice}) failed: {}",
+                reply.body
+            );
+        }
+
+        // 2. /v1/chat/completions with tools + json_object.
+        let reply = send(
+            app(),
+            "/v1/chat/completions",
+            &[],
+            json!({
+                "model": "qwen35-vl",
+                "messages": [{"role": "user", "content": "Weather in Paris?"}],
+                "tools": chat_tools,
+                "response_format": json_object_format,
+                "max_tokens": 32
+            }),
+        )
+        .await;
+        assert_eq!(
+            reply.status,
+            StatusCode::OK,
+            "chat/completions tools + json_object failed: {}",
+            reply.body
+        );
+
+        // 3. /v1/chat/completions with tools + raw GBNF grammar remains rejected.
+        let reply = send(
+            app(),
+            "/v1/chat/completions",
+            &[],
+            json!({
+                "model": "qwen35-vl",
+                "messages": [{"role": "user", "content": "Weather in Paris?"}],
+                "tools": chat_tools,
+                "response_format": { "type": "grammar", "grammar": "root ::= \"yes\"" },
+                "max_tokens": 32
+            }),
+        )
+        .await;
+        assert_eq!(
+            reply.status,
+            StatusCode::BAD_REQUEST,
+            "chat/completions tools + raw grammar must be rejected: {}",
+            reply.body
+        );
+
+        // 4. /v1/responses with tools + text.format = json_schema and json_object.
+        let responses_tools = json!([{
+            "type": "function",
+            "name": "get_weather",
+            "description": "Get weather for a city",
+            "parameters": {
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+                "required": ["city"]
+            }
+        }]);
+        for text_format in [
+            json!({
+                "type": "json_schema",
+                "name": "weather_report",
+                "strict": true,
+                "schema": {
+                    "type": "object",
+                    "properties": {"summary": {"type": "string"}},
+                    "required": ["summary"],
+                    "additionalProperties": false
+                }
+            }),
+            json!({ "type": "json_object" }),
+        ] {
+            let reply = send(
+                app(),
+                "/v1/responses",
+                &[],
+                json!({
+                    "model": "qwen35-vl",
+                    "input": "Weather in Paris?",
+                    "tools": responses_tools,
+                    "text": { "format": text_format }
+                }),
+            )
+            .await;
+            assert_eq!(
+                reply.status,
+                StatusCode::OK,
+                "/v1/responses tools + {text_format} failed: {}",
+                reply.body
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn per_model_sampling_defaults_apply_across_all_protocols_with_request_override_precedence() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let defaults = SamplingDefaults {
+        temperature: Some(0.6),
+        top_p: Some(0.85),
+        top_k: Some(40),
+        min_p: Some(0.05),
+        repetition_penalty: Some(1.15),
+        presence_penalty: Some(0.4),
+        frequency_penalty: Some(-0.2),
+    };
+    let source = Scripted::new(Script::text("ok")).with_sampling_defaults(defaults);
+    let observed = source.observed.clone();
+    let router = app(source);
+
+    // 1. /v1/chat/completions (non-stream) — inherits all per-model defaults.
+    let reply = send(
+        router.clone(),
+        "/v1/chat/completions",
+        &[],
+        json!({
+            "model": "test-model",
+            "messages": [{ "role": "user", "content": "hello" }]
+        }),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+
+    // 2. /v1/chat/completions (stream with progress + explicit temperature override).
+    let reply = send(
+        router.clone(),
+        "/v1/chat/completions",
+        &[("Magnitude-Include-Progress", "true")],
+        json!({
+            "model": "test-model",
+            "stream": true,
+            "temperature": 0.2,
+            "messages": [{ "role": "user", "content": "hello" }]
+        }),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+
+    // 3. /anthropic/v1/messages (non-stream) — inherits repetition_penalty, min_p, etc.
+    let reply = send(
+        router.clone(),
+        "/anthropic/v1/messages",
+        &[],
+        json!({
+            "model": "test-model",
+            "max_tokens": 16,
+            "messages": [{ "role": "user", "content": "hello" }]
+        }),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+
+    // 4. /anthropic/v1/messages with explicit top_k override.
+    let reply = send(
+        router.clone(),
+        "/anthropic/v1/messages",
+        &[],
+        json!({
+            "model": "test-model",
+            "max_tokens": 16,
+            "top_k": 7,
+            "messages": [{ "role": "user", "content": "hello" }]
+        }),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+
+    // 5. /v1/responses (HTTP non-stream) — inherits all defaults including repetition_penalty.
+    let reply = send(
+        router.clone(),
+        "/v1/responses",
+        &[],
+        json!({
+            "model": "test-model",
+            "input": "hello"
+        }),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+
+    // 6. /v1/responses (HTTP SSE with explicit top_p override).
+    let reply = send(
+        router.clone(),
+        "/v1/responses",
+        &[],
+        json!({
+            "model": "test-model",
+            "stream": true,
+            "top_p": 0.5,
+            "input": "hello"
+        }),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+
+    // 7. /v1/responses (WebSocket) — inherits per-model defaults.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let ws_router = router.clone();
+    tokio::spawn(async move {
+        axum::serve(listener, ws_router).await.unwrap();
+    });
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/v1/responses"))
+        .await
+        .expect("websocket upgrade");
+    ws.send(Message::Text(
+        json!({
+            "type": "response.create",
+            "model": "test-model",
+            "input": "hello ws"
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    while let Some(Ok(Message::Text(text))) = ws.next().await {
+        let event: Value = serde_json::from_str(&text).unwrap();
+        if event["type"] == "response.completed" {
+            break;
+        }
+    }
+    let _ = ws.close(None).await;
+
+    let requests = observed.requests.lock().unwrap();
+    assert_eq!(requests.len(), 7);
+
+    let assert_all_defaults = |sampling: &SamplingControls| {
+        assert_eq!(sampling.temperature, 0.6);
+        assert_eq!(sampling.top_p, 0.85);
+        assert_eq!(sampling.top_k, 40);
+        assert_eq!(sampling.min_p, 0.05);
+        assert_eq!(sampling.repetition_penalty, 1.15);
+        assert_eq!(sampling.presence_penalty, 0.4);
+        assert_eq!(sampling.frequency_penalty, -0.2);
+    };
+
+    // 1. Chat non-stream
+    assert_all_defaults(&requests[0].1.controls.sampling);
+    // 2. Chat stream with explicit temperature=0.2, others from model defaults
+    assert_eq!(requests[1].1.controls.sampling.temperature, 0.2);
+    assert_eq!(requests[1].1.controls.sampling.repetition_penalty, 1.15);
+    assert_eq!(requests[1].1.controls.sampling.top_p, 0.85);
+    // 3. Anthropic non-stream
+    assert_all_defaults(&requests[2].1.controls.sampling);
+    // 4. Anthropic with explicit top_k=7
+    assert_eq!(requests[3].1.controls.sampling.top_k, 7);
+    assert_eq!(requests[3].1.controls.sampling.temperature, 0.6);
+    assert_eq!(requests[3].1.controls.sampling.repetition_penalty, 1.15);
+    // 5. Responses HTTP non-stream
+    assert_all_defaults(&requests[4].1.controls.sampling);
+    // 6. Responses HTTP SSE with explicit top_p=0.5
+    assert_eq!(requests[5].1.controls.sampling.top_p, 0.5);
+    assert_eq!(requests[5].1.controls.sampling.temperature, 0.6);
+    assert_eq!(requests[5].1.controls.sampling.repetition_penalty, 1.15);
+    // 7. Responses WebSocket
+    assert_all_defaults(&requests[6].1.controls.sampling);
+}
+
+#[tokio::test]
+async fn invalid_sampling_parameters_return_400_before_invoking_model() {
+    let source = Scripted::new(Script::text("ok")).with_sampling_defaults(SamplingDefaults {
+        temperature: Some(0.7),
+        ..SamplingDefaults::default()
+    });
+    let observed = source.observed.clone();
+    let router = app(source);
+
+    let cases = [
+        (
+            "/v1/chat/completions",
+            json!({
+                "model": "test-model",
+                "temperature": 3.0,
+                "messages": [{ "role": "user", "content": "hi" }]
+            }),
+        ),
+        (
+            "/v1/chat/completions",
+            json!({
+                "model": "test-model",
+                "repetition_penalty": 0.0,
+                "messages": [{ "role": "user", "content": "hi" }]
+            }),
+        ),
+        (
+            "/anthropic/v1/messages",
+            json!({
+                "model": "test-model",
+                "max_tokens": 16,
+                "top_p": 0.0,
+                "messages": [{ "role": "user", "content": "hi" }]
+            }),
+        ),
+        (
+            "/v1/responses",
+            json!({
+                "model": "test-model",
+                "temperature": -0.5,
+                "input": "hi"
+            }),
+        ),
+    ];
+
+    for (path, body) in cases {
+        let reply = send(router.clone(), path, &[], body).await;
+        assert_eq!(
+            reply.status,
+            StatusCode::BAD_REQUEST,
+            "{path} should return 400: {}",
+            reply.body
+        );
+    }
+    assert_eq!(
+        observed.invocations.load(Ordering::Relaxed),
+        0,
+        "invalid sampling parameters must fail before model invoke/load"
     );
 }

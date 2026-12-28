@@ -17,8 +17,9 @@
 
 mod program;
 
+pub(crate) use program::threads;
 use program::{
-    starts_on_scales, threads, PacketForms, RepackExecutor, RepackProgram, BLOCK, EXECUTION_BYTES,
+    starts_on_scales, PacketForms, RepackExecutor, RepackProgram, BLOCK, EXECUTION_BYTES,
 };
 pub use program::{ScaledCodeRows, ScaledCodesPlacement};
 use seismic_lang::ids::RepresentationId;
@@ -527,7 +528,7 @@ pub fn resolve(source: &str, target: &str) -> Option<&'static RowConversion> {
 
 /// The conversion of `source` into `target`, when one is registered into a
 /// row layout.
-fn conversion(
+pub(crate) fn conversion(
     source: RepresentationId,
     target: RepresentationId,
 ) -> Option<&'static RowConversion> {

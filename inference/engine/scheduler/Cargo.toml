@@ -16,7 +16,6 @@ tracing.workspace = true
 [dev-dependencies]
 # The controlled execution domain (`fixtures`), for the owner's tests.
 magnitude-executor = { path = "../executor", features = ["fixtures"] }
-seismic.workspace = true
 serde_json.workspace = true
 
 [lints]

@@ -3,16 +3,14 @@ import {
   LocalModelMutationFailed,
   ModelIdSchema,
   Models,
-  sameModelId,
+  Session,
   type ModelId,
 } from "@magnitudedev/acn-protocol"
 import { IcnLocalModels } from "@magnitudedev/icn"
-import { PROVIDER_ID as LOCAL_PROVIDER_ID } from "@magnitudedev/icn/provider"
-import type { CustomModelsConfig } from "@magnitudedev/storage"
+import { CustomModelsConfigSchema, type CustomModelsConfig } from "@magnitudedev/storage"
 import { AcnChanges } from "./changes"
 import { CustomModels, isHidden, localModelsConfiguration } from "./custom-models"
 import { ModelLocations } from "./model-locations"
-import { ModelSlotController } from "./model-slot-controller"
 
 /**
  * Delivers ACN's custom-model choices to ICN as one whole snapshot. Commands `push` it so ICN reflects
@@ -45,12 +43,11 @@ const pushFailed = () => new LocalModelMutationFailed({
 export const CustomModelReconcilerLive: Layer.Layer<
   CustomModelReconciler,
   never,
-  CustomModels | ModelLocations | IcnLocalModels | ModelSlotController | AcnChanges
+  CustomModels | ModelLocations | IcnLocalModels | AcnChanges
 > = Layer.scoped(CustomModelReconciler, Effect.gen(function* () {
   const customModels = yield* CustomModels
   const locations = yield* ModelLocations
   const localModels = yield* IcnLocalModels
-  const slots = yield* ModelSlotController
   const changes = yield* AcnChanges
   const lock = yield* Effect.makeSemaphore(1)
 
@@ -61,20 +58,14 @@ export const CustomModelReconcilerLive: Layer.Layer<
   }))
 
   const previous = yield* Ref.make(yield* customModels.get)
+  const sameSampling = Schema.equivalence(CustomModelsConfigSchema.pick("sampling"))
   const reconcile = (next: CustomModelsConfig) => Effect.gen(function* () {
-    const disappeared = disappearedCustomModels(yield* Ref.get(previous), next)
-    if (disappeared.length > 0) {
-      const snapshot = (yield* slots.state).slots
-      for (const slot of [snapshot.primary, snapshot.secondary]) {
-        if (slot._tag !== "Unassigned" && slot.selection.providerId === LOCAL_PROVIDER_ID
-          && disappeared.some((modelId) => sameModelId(modelId, slot.selection.providerModelId))) {
-          yield* slots.updateModelSlot(slot.slotId, Option.none())
-        }
-      }
-    }
-    yield* Ref.set(previous, next)
+    const prev = yield* Ref.getAndSet(previous, next)
     yield* push
     yield* changes.publish({ operation: Models.listModelLocations._tag })
+    if (!sameSampling({ sampling: prev.sampling }, { sampling: next.sampling })) {
+      yield* changes.publish({ operation: Session.listModelDefaults._tag })
+    }
   }).pipe(Effect.catchAllCause((cause) => Effect.logError("Unable to reconcile custom models").pipe(
     Effect.annotateLogs({ cause: Cause.pretty(cause).slice(0, 2_000) }),
   )))

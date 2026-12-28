@@ -318,3 +318,31 @@ fn due_job_preempts_ahead_backlog_in_o1() {
     until(|| ahead_jobs.iter().all(|job| job.ended.load(Ordering::Acquire) == 1));
     assert_eq!(handle.ahead_queued(), 0);
 }
+
+/// Regression for issue #536: if a container's `cpuset` is dynamically
+/// rebalanced (e.g. Proxmox LXC) so previously planned worker or runtime CPU
+/// IDs are no longer permitted (`sched_setaffinity` returns `EINVAL`),
+/// `HostCompute::serving_with_placement` must degrade gracefully and run jobs
+/// unpinned rather than failing model load.
+#[test]
+fn stale_disallowed_cpus_fall_back_gracefully_instead_of_failing_start() {
+    let _placement = crate::test_support::process_placement();
+    // Pick a CPU ID guaranteed not to be in this process's allowed set
+    // (still `< CPU_SETSIZE` = 1024 on Linux so `sched_setaffinity` is actually
+    // invoked and returns `EINVAL`).
+    let allowed = seismic::discover_processors();
+    let stale_cpu = (0..1024usize)
+        .rev()
+        .find(|cpu| !allowed.allowed().contains(cpu))
+        .expect("at least one disallowed CPU ID below 1024");
+    let threads = ComputeThreads {
+        nodes: vec![vec![stale_cpu]],
+        runtime: Arc::from([stale_cpu]),
+    };
+    let compute = HostCompute::serving_with_placement(Vec::new(), &threads, true)
+        .expect("stale cpuset must not fail HostCompute startup");
+    let job = Counted::new(4);
+    compute.handle().submit(job.clone());
+    until(|| job.ended.load(Ordering::Acquire) == 1);
+    assert_eq!(job.runs.iter().map(|r| r.load(Ordering::Acquire)).sum::<usize>(), 4);
+}

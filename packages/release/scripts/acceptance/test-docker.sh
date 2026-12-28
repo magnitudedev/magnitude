@@ -82,6 +82,8 @@ log "Key and Host checks passed"
 docker exec "$name" magnitude models pull "$model" || fail "models pull $model failed"
 canonical=''
 for ((i = 0; ; i++)); do
+  test "$(docker inspect --format '{{.State.Running}}' "$name")" = true \
+    || fail "container exited while downloading $model (exit $(docker inspect --format '{{.State.ExitCode}}' "$name"))"
   canonical=$(curl --silent --fail --max-time 30 -H "Authorization: Bearer $key" "$origin/inference/v1/models" \
     | grep -oE '"id":"hf:LiquidAI/LFM3-1\.7B-GGUF/[^"]+"' | head -n 1 | sed 's/^"id":"//;s/"$//' || true)
   test -n "$canonical" && break

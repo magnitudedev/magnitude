@@ -233,6 +233,6 @@ impl ExpertPass {
         let (bytes, flops) = self.of(self.kind(layer));
         let row = self.rates.compute(flops, 1.);
         let line = |storage| PassLine::of(self.rates.weights_in(storage, bytes, 1.), row);
-        matches!(self.host, HostReads::Read).then(|| Ok(GpuLines { link: line(Storage::Host)?, resident: line(Storage::Device)?, moves: Moves::NONE, baseline_dma: None, contended_link: None }))
+        matches!(self.host, HostReads::Read).then(|| Ok(GpuLines { link: line(Storage::Host)?, resident: line(Storage::Device)?, moves: Moves::NONE, baseline_dma: None, baseline_resident: None, baseline_contended_dma: None, contended_link: None }))
     }
 }

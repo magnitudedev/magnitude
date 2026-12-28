@@ -780,7 +780,8 @@ inline void gate_row(device const Storage *mixed, long covered, GateInput input,
 // the rows from `covered` on from zero raw outputs).
 template <uint LANE_ROWS, uint SPAN, typename Inputs, typename Rule>
 inline void step(Inputs inputs, Rule rule, GateInput gate, device const uchar *norm,
-    element::Out<activation::Act> gated, arrive::coherent_device<Storage> mixed, device atomic_uint *arrivals,
+    element::Out<activation::Act> gated, arrive::coherent_device<Storage> mixed,
+    arrive::coherent_device<atomic_uint> arrivals,
     device const slab::Table<element::F32> *delta, device const slab::Table<element::F32> *tape, Slot slot,
     long covered, uint3 group, threadgroup float *query_block, threadgroup float *key_block,
     threadgroup float *value_block, threadgroup float *beta_block, threadgroup float *decay_block,
@@ -805,7 +806,8 @@ inline void step(Inputs inputs, Rule rule, GateInput gate, device const uchar *n
 // threadgroup staging) and gates on arrival identically to `step`.
 template <uint LANE_ROWS>
 inline void step_prepared(PreparedConvolved prepared, GateInput gate, device const uchar *norm,
-    element::Out<activation::Act> gated, arrive::coherent_device<Storage> mixed, device atomic_uint *arrivals,
+    element::Out<activation::Act> gated, arrive::coherent_device<Storage> mixed,
+    arrive::coherent_device<atomic_uint> arrivals,
     device const slab::Table<element::F32> *delta, device const slab::Table<element::F32> *tape, Slot slot,
     long covered, uint3 group, threadgroup uint *last, uint thread_index, uint threads, uint simdgroup, uint lane,
     constant ulong *seismic_words) {

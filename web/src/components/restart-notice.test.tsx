@@ -1,7 +1,7 @@
 import { Option } from "effect"
 import { renderToStaticMarkup } from "react-dom/server"
 import { describe, expect, it } from "vitest"
-import { RestartNotice, reachableAt, restartReason } from "./restart-notice"
+import { RestartNotice, networkWarningTitle, reachableAt, restartReason } from "./restart-notice"
 
 describe("reachable address", () => {
   it("is none right after network access is turned on, while the service still listens on loopback only", () => {
@@ -40,5 +40,20 @@ describe("restart notice", () => {
     expect(render(true)).toContain("Restart Magnitude")
     expect(render(false)).not.toContain("Restart Magnitude")
     expect(render(false)).toContain("Restart the Magnitude server to apply them.")
+  })
+})
+
+describe("network warning title", () => {
+  it("names TLS when the warning is about network.tls instead of blaming the saved address", () => {
+    expect(networkWarningTitle('Cannot use network.tls key "/etc/magnitude/tls.key": ENOENT. Listening on 127.0.0.1 only until you fix network.tls and restart.'))
+      .toBe("Network TLS couldn’t be used")
+    expect(networkWarningTitle("network.tls needs network.bind set to one IP address of this computer other than loopback. Listening on 127.0.0.1 only."))
+      .toBe("Network TLS couldn’t be used")
+  })
+  it("names the saved address for bind warnings", () => {
+    expect(networkWarningTitle('Configured network.bind "192.0.2.1" is not available on this computer. Listening on 127.0.0.1 only until you choose an available address and restart.'))
+      .toBe("The saved network address couldn’t be used")
+    expect(networkWarningTitle('Ignoring network.bind "my-mac": it must be an IP address. Listening on all interfaces.'))
+      .toBe("The saved network address couldn’t be used")
   })
 })

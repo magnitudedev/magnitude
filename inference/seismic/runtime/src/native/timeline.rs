@@ -24,7 +24,7 @@
 //!
 //! | Backend | Timeline | Wait | Signal |
 //! |---|---|---|---|
-//! | Metal | two `MTLSharedEvent`s: the device's, which only command buffers signal, and the host's gate, which only the host signals | the command buffer after the node begins with `encodeWaitForEvent` on the gate | `encodeSignalEvent` on the device's |
+//! | Metal | two `MTLSharedEvent`s: the device's, which only command buffers signal, and the host's gate, which only the host signals | a gate already raised at encode time stays in the current command buffer; otherwise the work after the node is cut into a new command buffer held on the host until the host raises the gate (never committed to AGX parked on an unsignaled host `MTLSharedEvent`) and committed immediately once raised | `encodeSignalEvent` on the device's |
 //! | CUDA | two 32-bit words in mapped pinned host memory: the device's, which only the device's stream writes, and the host's gate, which only the host writes | `cuStreamWaitValue32` on the gate (cyclic `>=`) | `cuStreamWriteValue32` on the device's |
 //! | Vulkan | two timeline semaphores: the device's, which only the device raises, and the host's gate, which only the host raises | the queue submission after the node waits on the gate; the first one whose gate is not raised goes to the driver, which starts it as the host raises the gate, and every later one is held on the host until then (the driver holds one wait on the host, with nothing behind it) | the queue submission before the node signals the device's |
 //! | CPU | a value under a mutex | the run blocks before the node's launches | set when the launches before it return |
@@ -284,6 +284,16 @@ impl TimelineHost<Parks> {
     /// it cannot say.
     pub fn reached(&self, value: u64) -> Result<bool, ExecutionError> {
         self.inner.reached(value)
+    }
+
+    /// Wait at most `timeout` for the device to reach the park or publication
+    /// that took `value`, after which every device write before it is visible
+    /// to the host (on Vulkan, blocking on `vkWaitSemaphores` so arrival wakes
+    /// directly on the GPU signal without OS timer-tick quantization). Returns
+    /// whether the device reached `value`, or the device's loss where it cannot
+    /// say.
+    pub fn wait(&self, value: u64, timeout: Duration) -> Result<bool, ExecutionError> {
+        self.inner.wait(value, timeout)
     }
 
     /// The value the device has raised the timeline to; the device's loss

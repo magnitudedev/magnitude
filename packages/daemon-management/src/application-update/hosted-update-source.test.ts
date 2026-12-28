@@ -8,6 +8,7 @@ import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { describe, expect, it, vi } from "vitest"
 import {
+  type ArtifactDownloadError,
   currentHost,
   hostById,
   inferenceRequiredPaths,
@@ -16,7 +17,7 @@ import {
   releaseManifestDirectory,
   releaseTag,
 } from "@magnitudedev/release"
-import { UpdateClientMetadata, UpdateRelease, type UpdateCheck, type UpdateHardware, type UpdateOutcome } from "@magnitudedev/release/hosted-update"
+import { HostedUpdateCheckFailed, UpdateClientMetadata, UpdateRelease, type UpdateCheck, type UpdateHardware, type UpdateOutcome } from "@magnitudedev/release/hosted-update"
 import { PreparedUpdateStore } from "../desktop-native/prepared-update"
 import { UpdatePreferences } from "../desktop-native/update-preferences"
 import { ApplicationUpdateSource, makeApplicationUpdate } from "./application-update"
@@ -25,7 +26,8 @@ import { UpdateHardwareSource } from "./update-hardware"
 
 const checks: UpdateCheck[] = []
 let serverAvailable = true
-let downloadFailure: "integrity" | "stream" | undefined
+let downloadFailure: Partial<ArtifactDownloadError> | undefined
+let resolveFailure: HostedUpdateCheckFailed | undefined
 vi.mock("@magnitudedev/release/hosted-update", async importOriginal => {
   const actual = await importOriginal<typeof import("@magnitudedev/release/hosted-update")>()
   return {
@@ -34,9 +36,9 @@ vi.mock("@magnitudedev/release/hosted-update", async importOriginal => {
       checks.push(check)
       return serverAvailable ? Effect.succeed(Option.none()) : Effect.fail(new actual.HostedUpdateCheckFailed({ reason: "network" }))
     }),
-    resolveHostedDownload: () => Effect.succeed(new URL("https://example.com/installer")),
+    resolveHostedDownload: () => Effect.suspend((): Effect.Effect<URL, HostedUpdateCheckFailed> => resolveFailure ?? Effect.succeed(new URL("https://github.com/installer"))),
     downloadUpdateArtifact: (options: Parameters<typeof actual.downloadUpdateArtifact>[0]) => Effect.gen(function* () {
-      if (downloadFailure !== undefined) return yield* Effect.fail({ _tag: "ArtifactDownloadError", phase: downloadFailure, message: "fixture" })
+      if (downloadFailure !== undefined) return yield* Effect.fail({ _tag: "ArtifactDownloadError", ...downloadFailure })
       const fs = yield* FileSystem.FileSystem
       yield* fs.writeFileString(options.destination, "verified transfer fixture")
       if (Option.isSome(options.onProgress)) {
@@ -103,22 +105,35 @@ describe("hosted update transfer storage", () => {
 })
 
 describe("hosted update transfer failures", () => {
-  it("says a download that fails verification was refused, and any other failure that the download failed", async () => {
+  it("says why a download failed and what to do about it", async () => {
     const release = Schema.decodeUnknownSync(UpdateRelease)({ version: "2.0.0", bytes: 25, sha256: "a".repeat(64), signature: "A".repeat(86) + "==" })
     const root = await mkdtemp(join(tmpdir(), "hosted-update-failure-"))
-    const messages = async (phase: "integrity" | "stream") => {
-      downloadFailure = phase
+    const message = async (failure: typeof downloadFailure, resolving?: HostedUpdateCheckFailed) => {
+      downloadFailure = failure
+      resolveFailure = resolving
       try {
         return await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
           const source = yield* hostedUpdateSource({ ...options, dataDirectory: root }, () => Effect.void).pipe(
             Effect.provideService(PreparedUpdateStore, store(Option.none(), yield* Ref.make(0))), Effect.provideService(UpdateHardwareSource, hardwareSource(Option.none())))
           return yield* source.download(release, () => Effect.void).pipe(Effect.flip, Effect.map(error => error.message))
         })).pipe(Effect.provide(BunContext.layer)))
-      } finally { downloadFailure = undefined }
+      } finally { downloadFailure = resolveFailure = undefined }
     }
     try {
-      expect(await messages("integrity")).toBe("The download of Magnitude 2.0.0 did not match its signed size and checksum, so it was not installed.")
-      expect(await messages("stream")).toBe("Could not download Magnitude 2.0.0.")
+      expect(await message({ phase: "integrity", message: "artifact digest mismatch", transient: false }))
+        .toBe("The download of Magnitude 2.0.0 did not match its signed size and checksum, so it was not installed.")
+      expect(await message({ phase: "filesystem", message: "unable to write downloaded artifact", transient: false }))
+        .toBe(`Could not save the download of Magnitude 2.0.0. Check that the disk has free space and that Magnitude can write to ${root}.`)
+      expect(await message({ phase: "request", message: "range 0 TLS certificate error (ERR_CERT_AUTHORITY_INVALID)", transient: true, category: "tls" }))
+        .toBe("Could not download Magnitude 2.0.0 (TLS certificate error (ERR_CERT_AUTHORITY_INVALID) from github.com). If you're on a corporate network, ensure your organization's root CA is trusted by the system or set NODE_EXTRA_CA_CERTS.")
+      expect(await message({ phase: "request", message: "artifact endpoint returned HTTP 403", transient: false }))
+        .toBe("Could not download Magnitude 2.0.0 (HTTP 403 from github.com). The release host refused the download. Try again later.")
+      expect(await message({ phase: "request", message: "range 3 returned HTTP 503, expected 206", transient: true }))
+        .toBe("Could not download Magnitude 2.0.0 (HTTP 503, expected 206 from github.com). Check your internet connection.")
+      expect(await message(undefined, new HostedUpdateCheckFailed({ reason: "network", category: "dns", detail: "DNS lookup failed (ENOTFOUND)" })))
+        .toBe("Could not download Magnitude 2.0.0 (DNS lookup failed (ENOTFOUND) from example.com). Check your internet connection, VPN, or proxy settings.")
+      expect(await message(undefined, new HostedUpdateCheckFailed({ reason: "response", status: 401 })))
+        .toBe("Could not download Magnitude 2.0.0 (HTTP 401 from example.com). Check that your computer's clock is right, and check your VPN or proxy settings.")
     } finally { await rm(root, { recursive: true, force: true }) }
   })
 })

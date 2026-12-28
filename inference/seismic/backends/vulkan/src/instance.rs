@@ -1,8 +1,29 @@
 //! The Vulkan loader and instance.
 
 use ash::vk;
+use seismic_native_target::library::LoadedLibrary;
 use std::fmt;
 use std::sync::{Arc, Mutex, Weak};
+
+#[cfg(windows)]
+const VULKAN_LOADER_LIBRARY: &str = "vulkan-1.dll";
+
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "android",
+        target_os = "fuchsia"
+    ))
+))]
+const VULKAN_LOADER_LIBRARY: &str = "libvulkan.so.1";
+
+#[cfg(any(target_os = "android", target_os = "fuchsia"))]
+const VULKAN_LOADER_LIBRARY: &str = "libvulkan.so";
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+const VULKAN_LOADER_LIBRARY: &str = "libvulkan.dylib";
 
 /// Why the Vulkan loader or instance is unusable on this host.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -41,17 +62,46 @@ impl std::error::Error for LoaderError {}
 pub struct Instance {
     entry: ash::Entry,
     instance: ash::Instance,
+    // Kept alive for the lifetime of `entry` and `instance`: `Drop::drop`
+    // destroys `instance` first, then Rust drops fields in declaration order so
+    // the Vulkan loader library unloads last.
+    _library: LoadedLibrary,
 }
+
+static CURRENT: Mutex<Weak<Instance>> = Mutex::new(Weak::new());
 
 /// The process's instance, created when none is held, or why the loader is
 /// unusable.
 pub(crate) fn instance() -> Result<Arc<Instance>, LoaderError> {
-    static CURRENT: Mutex<Weak<Instance>> = Mutex::new(Weak::new());
     let mut current = CURRENT.lock().expect("the instance lock is never poisoned");
     if let Some(instance) = current.upgrade() {
         return Ok(instance);
     }
     let instance = Arc::new(Instance::create()?);
+    *current = Arc::downgrade(&instance);
+    Ok(instance)
+}
+
+/// Detach `stale` from the process's cached instance slot when it is still
+/// current (e.g. after `VK_ERROR_DEVICE_LOST`: on Windows `amdvlk64.dll`,
+/// pre-TDR `VkInstance`s stay poisoned even after the WDDM driver resets, so
+/// the next discovery or device open must create a fresh `VkInstance`).
+pub(crate) fn invalidate(stale: &Arc<Instance>) {
+    let mut current = CURRENT.lock().expect("the instance lock is never poisoned");
+    if current
+        .upgrade()
+        .is_some_and(|held| Arc::ptr_eq(&held, stale))
+    {
+        *current = Weak::new();
+    }
+}
+
+/// Create a brand-new Vulkan instance and install it as the process's current
+/// instance, replacing any cached pre-TDR instance. Existing holders of an
+/// older `Arc<Instance>` keep it alive safely until dropped.
+pub(crate) fn fresh() -> Result<Arc<Instance>, LoaderError> {
+    let instance = Arc::new(Instance::create()?);
+    let mut current = CURRENT.lock().expect("the instance lock is never poisoned");
     *current = Arc::downgrade(&instance);
     Ok(instance)
 }
@@ -129,9 +179,30 @@ where
 impl Instance {
     fn create() -> Result<Self, LoaderError> {
         tracing::debug!("loading Vulkan loader library");
-        // SAFETY: loading the system Vulkan loader library.
-        let entry = unsafe { ash::Entry::load() }
+        // SAFETY: loading the OS-installed Vulkan loader (`%SystemRoot%\System32\vulkan-1.dll`
+        // with `LOAD_LIBRARY_SEARCH_SYSTEM32` on Windows, preventing interception by
+        // third-party `vulkan-1.dll` copies in `PATH`, CWD, AppDir, or pre-loaded
+        // modules from other applications — #862).
+        let library = unsafe { LoadedLibrary::open_system(VULKAN_LOADER_LIBRARY) }
             .map_err(|error| LoaderError::Missing(error.to_string()))?;
+        let static_fn = ash::StaticFn::load_checked(|name| {
+            // SAFETY: `vkGetInstanceProcAddr` is a standard C entry point exported
+            // by the Vulkan loader library.
+            unsafe {
+                library
+                    .get::<*const std::ffi::c_void>(name.to_bytes_with_nul())
+                    .map(|symbol| *symbol)
+                    .unwrap_or(std::ptr::null())
+            }
+        })
+        .map_err(|error| LoaderError::Missing(format!("{}: {error}", library.path().display())))?;
+        // SAFETY: `static_fn` points into `library`, which is retained in
+        // `Self::_library` for the entire lifetime of `entry` and `instance`.
+        let entry = unsafe { ash::Entry::from_static_fn(static_fn) };
+        tracing::info!(
+            path = %library.path().display(),
+            "loaded Vulkan loader library"
+        );
         let version = unsafe { entry.try_enumerate_instance_version() }
             .map_err(|result| LoaderError::Call {
                 call: "vkEnumerateInstanceVersion",
@@ -161,7 +232,11 @@ impl Instance {
                 result,
             })?;
         tracing::debug!("Vulkan instance created");
-        Ok(Self { entry, instance })
+        Ok(Self {
+            entry,
+            instance,
+            _library: library,
+        })
     }
 
     pub(crate) fn entry(&self) -> &ash::Entry {

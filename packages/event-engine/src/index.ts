@@ -57,6 +57,8 @@ export {
   type UpdateAmbient,
   type WorkerInterruption,
   type WorkerRequirements,
+  type WorkerTransact,
+  type WorkerTransaction,
   type PartitionedWorkerDefinition,
   type UnpartitionedWorkerDefinition,
   type WorkerDefinitionBase,

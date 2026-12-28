@@ -5,11 +5,16 @@
 // their comb).
 #include "lib/projection/join.cuh"
 
+SEISMIC_PROGRAMMATIC_DEPENDENCY
+
 using Output = projection::OutputOf<element::F32, projection::AllRows, SEISMIC_DIM_SN, (SEISMIC_DIM_IN != 0),
                                     (SEISMIC_DIM_IN > SEISMIC_DIM_SN)>;
 
 extern "C" __global__ void stream_join(SEISMIC_KERNEL_PARAMS) {
     typedef unsigned long long u64;
+    seismic_dependency_wait();
+    if (static_cast<u64>(gridDim.x) <= static_cast<u64>(SEISMIC_DEVICE_UNITS))
+        seismic_dependents_launch();
     const float *y = reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_Y));
     const u64 index = (u64)blockIdx.x * blockDim.x + threadIdx.x;
     const u64 h = SEISMIC_DIM_H;

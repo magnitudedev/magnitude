@@ -107,7 +107,11 @@ impl UpstreamUpdates {
 
     /// Checks every added model whose last result is missing or due, and forgets the ones no
     /// longer added. Returns whether any model's update changed.
-    pub(crate) async fn check_due(&self, store: &ManagedModelStore, added: &[AddedModel]) -> bool {
+    pub(crate) async fn check_due(
+        &self,
+        store: &Arc<ManagedModelStore>,
+        added: &[AddedModel],
+    ) -> bool {
         let keys = added.iter().map(UpstreamKey::of).collect::<BTreeSet<_>>();
         let due = {
             let Ok(mut entries) = self.entries.lock() else {
@@ -170,7 +174,7 @@ impl UpstreamUpdates {
 /// The commit `main` has moved to when the target of a model pinned at `commit` has other content
 /// there. A target file that `main` no longer has is no update: the model cannot follow it.
 pub(crate) async fn upstream_update(
-    store: &ManagedModelStore,
+    store: &Arc<ManagedModelStore>,
     repository: &str,
     commit: &str,
     target: &[String],
@@ -180,7 +184,32 @@ pub(crate) async fn upstream_update(
         return Ok(None);
     }
     let pinned = store.hub_revision_files(repository, commit).await?;
-    Ok(target_changed(&pinned.files, &current.files, target).then_some(current.commit))
+    let resolved_target;
+    let effective_target = if target.iter().all(|path| pinned.files.contains_key(path)) {
+        target
+    } else if let Some(primary) = target
+        .first()
+        .filter(|path| pinned.files.contains_key(*path))
+    {
+        let request = magnitude_service_contracts::HuggingFaceRepositoryRequest {
+            repository: repository.to_owned(),
+            revision: commit.to_owned(),
+        };
+        let snapshot = crate::pinned_hugging_face_repository(store, request)
+            .await
+            .map_err(|error| error.to_string())?;
+        resolved_target = store
+            .resolve_snapshot_shards(&snapshot, Path::new(primary))
+            .await
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .map(|path| path.to_string_lossy().replace('\\', "/"))
+            .collect::<Vec<_>>();
+        &resolved_target
+    } else {
+        target
+    };
+    Ok(target_changed(&pinned.files, &current.files, effective_target).then_some(current.commit))
 }
 
 fn target_changed(

@@ -339,7 +339,7 @@ fn window_rows_cross_slab_edges_and_reuse_freed_slabs() {
             banks: 0,
         };
         let released = bindings.shrink(&next).unwrap();
-        assert_eq!(device.pool.return_freed(released).unwrap(), released);
+        assert_eq!(device.pool.return_freed_sync(released).unwrap(), released);
     }
     assert!(crossed, "the window spanned a slab edge");
     assert_eq!(store.occupied_rows(WINDOW), WINDOW_ROWS);
@@ -349,7 +349,7 @@ fn window_rows_cross_slab_edges_and_reuse_freed_slabs() {
     // returns it; the next growth adds the lowest unbacked index again.
     let before = device.tally.held();
     let released = bindings.shrink(&NextSteps::default()).unwrap();
-    assert_eq!(device.pool.return_freed(released).unwrap(), released);
+    assert_eq!(device.pool.return_freed_sync(released).unwrap(), released);
     let occupied_slabs = state
         .history_ranges(WINDOW)
         .iter()
@@ -395,7 +395,7 @@ fn freed_window_slab_index_is_reused_by_growth() {
     let charged = device.tally.held();
     let released = store.shrink(&NextSteps::default()).unwrap();
     assert!(released > 0);
-    assert_eq!(device.pool.return_freed(released).unwrap(), released);
+    assert_eq!(device.pool.return_freed_sync(released).unwrap(), released);
     assert_eq!(device.tally.held(), charged - released);
     assert_eq!(arena.borrow().backed_slabs(), BTreeSet::from([1]));
     // Growth backs the lowest unbacked index, the freed slab 0, again.
@@ -532,7 +532,7 @@ fn shrink_covers_every_domain() {
     // the window's two added slabs are freed, and the pool returns them.
     let released = store.shrink(&NextSteps::default()).unwrap();
     assert_eq!(released, 2 * device.pool.granule());
-    assert_eq!(device.pool.return_freed(released).unwrap(), released);
+    assert_eq!(device.pool.return_freed_sync(released).unwrap(), released);
     assert_eq!(device.tally.held(), charged - released);
     assert_eq!(store.domains[TOKEN.0].arena.borrow().slabs.len(), 1);
     assert_eq!(store.domains[WINDOW.0].arena.borrow().slabs.len(), 1);

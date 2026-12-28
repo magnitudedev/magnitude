@@ -257,15 +257,17 @@ impl TensorData {
         flat: usize,
         role: registry::QuantizedComponent,
     ) -> ReferenceScalar {
-        let Self::Encoded {
-            representation,
-            shape,
-            bytes,
-        } = self
-        else {
-            unreachable!("checked component needs encoded storage")
-        };
-        decode(*representation, shape, bytes, flat, Some(role))
+        match self {
+            Self::Encoded {
+                representation,
+                shape,
+                bytes,
+            } => decode(*representation, shape, bytes, flat, Some(role)),
+            Self::Dense { .. } if !role.requires_packed() => {
+                super::scalar::cast(role.dtype(), self.read_scalar(flat))
+            }
+            Self::Dense { .. } => unreachable!("checked component needs encoded storage"),
+        }
     }
 
     pub(super) fn write(&mut self, flat: usize, value: ReferenceScalar) {
@@ -601,6 +603,35 @@ impl registry::DecodeDomain for ReferenceDecode<'_> {
         ))
     }
 
+    fn interpret_trellis_code(
+        &mut self,
+        words_plane: &registry::PlaneSchema,
+        init_plane: &registry::PlaneSchema,
+        trellis: &'static registry::TrellisCodes,
+    ) -> Result<ReferenceScalar, Self::Error> {
+        let code = trellis.decode_element(
+            self.local as u32,
+            |g, k| {
+                let entry = u64::from(g * trellis.planes + k);
+                self.storage
+                    .read_plane(self.bytes, self.row, self.packet, words_plane.ordinal as usize, entry)
+                    .bits() as u32
+            },
+            |b| {
+                self.storage
+                    .read_plane(
+                        self.bytes,
+                        self.row,
+                        self.packet,
+                        init_plane.ordinal as usize,
+                        u64::from(b),
+                    )
+                    .bits() as u8
+            },
+        );
+        Ok(ReferenceScalar::I32(code))
+    }
+
     fn decode_float_code(
         &mut self,
         raw: &ReferenceScalar,
@@ -704,6 +735,7 @@ impl PlaneStorage<'_> {
         let (first, width) = match &schema.encoding {
             PlaneEncoding::Packed { .. }
             | PlaneEncoding::Grid(_)
+            | PlaneEncoding::Trellis(_)
             | PlaneEncoding::SignedLocal { .. }
             | PlaneEncoding::FloatCode { .. } => {
                 (entry as u32 * schema.entry_bits, schema.entry_bits)
@@ -735,6 +767,7 @@ impl PlaneStorage<'_> {
         match &schema.encoding {
             PlaneEncoding::Packed { .. }
             | PlaneEncoding::Grid(_)
+            | PlaneEncoding::Trellis(_)
             | PlaneEncoding::SignedLocal { .. }
             | PlaneEncoding::FloatCode { .. } => ReferenceScalar::U32(raw),
             PlaneEncoding::Dense(dtype) => {

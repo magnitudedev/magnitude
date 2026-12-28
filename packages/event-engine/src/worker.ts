@@ -20,6 +20,21 @@ export type WorkerHandlerError = ProjectionReadError | SignalCascadeExceeded
 
 export type Emit<Event, E = never> = (event: Event) => Effect.Effect<void, WorkerHandlerError | E>
 
+/** What a worker transaction decided: events to accept atomically under the acceptance lock, and its result. */
+export interface WorkerTransaction<Event, A = void> {
+  readonly events: readonly Event[]
+  readonly result: A
+}
+
+/** Runs a read-decide-commit transaction atomically under the engine's acceptance lock. */
+export type WorkerTransact<Event, E = never, Space extends AddressSpaceBase | never = never> = <
+  A = void,
+  BodyE = never,
+  R = never,
+>(
+  body: (context: { readonly read: ProjectionReader<Space> }) => Effect.Effect<WorkerTransaction<Event, A>, BodyE, R>,
+) => Effect.Effect<A, WorkerHandlerError | E | BodyE, R>
+
 /** Why a running handler's fiber was interrupted: its lane was interrupted, or its engine closed or was removed. */
 export type WorkerInterruption =
   | { readonly _tag: "Interrupted" }
@@ -42,6 +57,7 @@ export const Worker = {
 export interface WorkerHandlerContext<Event, E = never, Trigger = Event> {
   readonly event: Trigger
   readonly emit: Emit<Event, E>
+  readonly transact: WorkerTransact<Event, E>
   readonly read: ProjectionReader
   readonly update: UpdateAmbient
   /** The interruption of this handler's fiber, once it is interrupted. */
@@ -56,6 +72,7 @@ export interface PartitionedWorkerHandlerContext<
 > extends WorkerHandlerContext<Event, E, Trigger> {
   readonly address: Address<Space>
   readonly read: ProjectionReader<Space>
+  readonly transact: WorkerTransact<Event, E, Space>
 }
 
 export interface WorkerHandler<Event, E = never, R = never> {
@@ -74,6 +91,7 @@ export interface PartitionedWorkerHandler<Event, Space extends AddressSpaceBase,
 export interface WorkerSignalHandlerContext<Event, Payload, E = never> {
   readonly signal: SignalOccurrence<Payload>
   readonly emit: Emit<Event, E>
+  readonly transact: WorkerTransact<Event, E>
   readonly read: ProjectionReader
   readonly update: UpdateAmbient
   /** The interruption of this handler's fiber, once it is interrupted. */
@@ -84,6 +102,7 @@ export interface PartitionedWorkerSignalHandlerContext<Event, Payload, Space ext
   extends WorkerSignalHandlerContext<Event, Payload, E> {
   readonly address: Address<Space>
   readonly read: ProjectionReader<Space>
+  readonly transact: WorkerTransact<Event, E, Space>
 }
 
 export interface WorkerSignalHandler<Event, E = never, R = never> {

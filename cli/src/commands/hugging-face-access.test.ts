@@ -25,6 +25,8 @@ describe("a gated repository refused by Hugging Face", () => {
     expect(downloadFailureText({ _tag: "HuggingFaceAccessRequired", access: "AcceptTerms" }, Option.none()))
       .toBe("Accept this model's terms on Hugging Face, then try again. Some models also need the author's approval.")
     expect(downloadFailureText({ _tag: "SourceUnavailable" }, Option.some(TEST_REPOSITORY))).toBe("This model is not available from its source.")
+    expect(downloadFailureText({ _tag: "SourceAccessRefused", message: "This model is not available in your region." }, Option.some(TEST_REPOSITORY)))
+      .toBe("This model is not available in your region.")
   })
 
   it("shows a gated download failure in models list with the model's repository", () => {

@@ -13,6 +13,7 @@ export const WingetManifestInput = Schema.Struct({
     }),
   ),
   installerSha256: Schema.String.pipe(Schema.pattern(/^[0-9a-fA-F]{64}$/)),
+  arm64InstallerSha256: Schema.optional(Schema.String.pipe(Schema.pattern(/^[0-9a-fA-F]{64}$/))),
   releaseDate: Schema.String.pipe(Schema.pattern(/^\d{4}-\d{2}-\d{2}$/)),
   repository: Schema.optionalWith(Schema.String.pipe(Schema.pattern(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/)), {
     default: () => "magnitudedev/magnitude",
@@ -35,10 +36,13 @@ export const renderWingetManifests = (raw: WingetManifestInputEncoded): WingetMa
   const input = Schema.decodeUnknownSync(WingetManifestInput)(raw)
   const tag = `@magnitudedev/cli@${input.version}`
   const encodedTag = encodeURIComponent(tag)
-  const installerFile = windowsDesktopInstaller(input.version)
+  const installerFile = windowsDesktopInstaller("windows-x64-msvc", input.version)
   const installerUrl = `https://github.com/${input.repository}/releases/download/${encodedTag}/${installerFile}`
+  const arm64InstallerFile = windowsDesktopInstaller("windows-arm64-msvc", input.version)
+  const arm64InstallerUrl = `https://github.com/${input.repository}/releases/download/${encodedTag}/${arm64InstallerFile}`
   const releaseNotesUrl = `https://github.com/${input.repository}/releases/tag/${encodedTag}`
   const sha256 = input.installerSha256.toUpperCase()
+  const arm64Sha256 = input.arm64InstallerSha256?.toUpperCase()
   const directory = `manifests/m/MagnitudeAI/Magnitude/${input.version}`
 
   const versionYaml = [
@@ -79,6 +83,13 @@ export const renderWingetManifests = (raw: WingetManifestInputEncoded): WingetMa
     "- Architecture: x64",
     `  InstallerUrl: ${installerUrl}`,
     `  InstallerSha256: ${sha256}`,
+    ...(arm64Sha256 === undefined
+      ? []
+      : [
+        "- Architecture: arm64",
+        `  InstallerUrl: ${arm64InstallerUrl}`,
+        `  InstallerSha256: ${arm64Sha256}`,
+      ]),
     "ManifestType: installer",
     `ManifestVersion: ${WINGET_MANIFEST_VERSION}`,
     "",

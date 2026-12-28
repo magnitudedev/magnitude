@@ -12,7 +12,7 @@ import { containerImage } from "@magnitudedev/daemon-management/application-upda
 import { isDevelopmentBuild } from "../runtime/environment"
 import { CLI_VERSION } from "../version"
 import { announceAvailableUpdates, announceFailedUpdates, idleInstallationSystem, initializeContainerUpdates, initializeServeUpdates, makeAvailableNotice, makeDownloadedNotice, makeIdleInstallation, makeImageNotice, prepareServeStartup } from "../server/serve-updates"
-import { recordModelsBeforeUpdate, recordResidentModels, resumeResidentModels } from "../server/model-resumption"
+import { recordResidentModels, recordResidentModelsBestEffort, resumeResidentModels } from "../server/model-resumption"
 import { isContainer, renderNodeHint, requireWritableDataDirectory, unopenableRenderNodes } from "../server/container"
 import { resolveServeOwner } from "../server/serve-owner"
 import { readServerReach, renderServeReady } from "../server/server-reach"
@@ -52,12 +52,23 @@ export const runServe = () => Effect.runPromise(Effect.scoped(Effect.gen(functio
     : Option.none()
   const updateHooks = Option.isSome(idle) ? { installWhenIdle: idle.value.installWhenIdle, startupFailed: idle.value.startupFailed }
     : runtime._tag === "Installed" && !container ? { updateReady: yield* makeDownloadedNotice(notify) } : {}
+  const windowsProxyResolver = process.platform === "win32"
+    ? (probeHttpUrl: string, probeHttpsUrl: string) => NativeHost.pipe(
+        Effect.flatMap(native => native.resolveWindowsSystemProxy
+          ? native.resolveWindowsSystemProxy(probeHttpUrl, probeHttpsUrl)
+          : Effect.succeed(Option.none())),
+        Effect.map(Option.getOrUndefined),
+        Effect.provide(bundledWindowsNative.host),
+        Effect.orElseSucceed(() => undefined),
+      )
+    : undefined
   const proxyResolution = yield* resolveServiceProxyEnvironment({
     environment: process.env,
     platform: process.platform,
     allowKeychain: owner !== "service" && !process.env.SSH_CONNECTION && !process.env.SSH_TTY,
+    ...(windowsProxyResolver ? { resolveWindowsSystemProxy: windowsProxyResolver } : {}),
   })
-  const updateFetchLayer = proxyResolution.source === "macos-system"
+  const updateFetchLayer = proxyResolution.source === "macos-system" || proxyResolution.source === "windows-system"
     ? Layer.succeed(FetchHttpClient.Fetch, Object.assign(
       ((input: RequestInfo | URL, init?: RequestInit) => {
         const target = typeof input === "string" || input instanceof URL ? input : input.url
@@ -116,7 +127,10 @@ export const runServe = () => Effect.runPromise(Effect.scoped(Effect.gen(functio
       const now = Date.now()
       if (now - recorded < 10_000) return Effect.void
       return Ref.set(lastRecordedDesktop, now).pipe(Effect.zipRight(
-        recordResidentModels(profile.endpoint, stateDirectory, "Desktop").pipe(Effect.provideService(FileSystem.FileSystem, fs), Effect.ignore),
+        recordResidentModels(profile.endpoint, stateDirectory, "Desktop", { preservePendingHandoff: true }).pipe(
+          Effect.provideService(FileSystem.FileSystem, fs),
+          Effect.ignore,
+        ),
       ))
     })),
     replacedByDesktop,
@@ -134,8 +148,21 @@ export const runServe = () => Effect.runPromise(Effect.scoped(Effect.gen(functio
         : reason === "Restart" ? "Restarting the Magnitude server.\n"
         : reason === "InstallUpdate" ? "Stopping the service to install the downloaded update; clients reconnect when it is back.\n"
         : "Stopping the Magnitude server.\n") }).pipe(
-        // The version that starts after the update loads the same models again.
-        Effect.zipRight(reason === "InstallUpdate" ? recordModelsBeforeUpdate(profile.endpoint, stateDirectory).pipe(Effect.provideService(FileSystem.FileSystem, fs)) : Effect.void)),
+        // Hold off desktop polling briefly during takeover so Desktop consumes the handoff record first.
+        Effect.zipRight(reason === "DesktopTakeover" ? Ref.set(lastRecordedDesktop, Date.now()) : Effect.void),
+        // The owner that starts next loads the same models again.
+        Effect.zipRight(
+          reason === "InstallUpdate" || reason === "DesktopTakeover" || reason === "Restart"
+            ? Ref.get(ready).pipe(Effect.flatMap(wasReady => wasReady
+              ? recordResidentModelsBestEffort(
+                  profile.endpoint,
+                  stateDirectory,
+                  reason === "InstallUpdate" ? "Update" : reason === "DesktopTakeover" ? "Headless" : "Restart",
+                ).pipe(Effect.provideService(FileSystem.FileSystem, fs))
+              : Effect.void))
+            : Effect.void,
+        ),
+      ),
       stop: Deferred.await(stopped),
       observe: state => Ref.getAndSet(ready, state._tag === "Ready").pipe(Effect.flatMap(wasReady =>
         state._tag === "Ready" && !wasReady

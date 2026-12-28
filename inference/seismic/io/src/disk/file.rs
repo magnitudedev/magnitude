@@ -20,16 +20,23 @@ impl Fetched {
     /// Land `piece`'s parts: each one's bytes copied out of the buffer that
     /// holds them, which returns to the worker's `scratch` for the next piece.
     pub(crate) fn land(self, piece: &Piece, scratch: &mut Option<Buffer>) {
-        let Self::Held(mut buffer) = self else {
-            return;
-        };
-        let bytes = buffer.bytes_mut();
-        for part in &piece.parts {
-            // SAFETY: `part.length` bytes of the part's sink, which the pool
-            // writes alone until the job ends (`Reader::submit`).
-            unsafe { std::ptr::copy_nonoverlapping(bytes[part.from..].as_ptr(), part.sink.as_ptr(), part.length) };
+        if let Self::Held(mut buffer) = self {
+            let bytes = buffer.bytes_mut();
+            for part in &piece.parts {
+                // SAFETY: `part.length` bytes of the part's sink, which the pool
+                // writes alone until the job ends (`Reader::submit`).
+                unsafe { std::ptr::copy_nonoverlapping(bytes[part.from..].as_ptr(), part.sink.as_ptr(), part.length) };
+            }
+            *scratch = Some(buffer);
         }
-        *scratch = Some(buffer);
+        // Drain per-core x86 write-combining buffers when `part.sink` points
+        // into device-mapped `vkMapMemory` (`Contract::Upload`) storage before
+        // signaling completion to another thread or opening a GPU gate — covers
+        // both bounced `Held` copies and direct `Landed` reads (e.g. Windows
+        // synchronous `ReadFile` or cached fallback into WC mappings, #355/#612).
+        if !piece.parts.is_empty() {
+            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        }
     }
 }
 

@@ -150,6 +150,7 @@ struct Weights<readout::ProgressiveTop> {
         return {progressive_high(top + ulong(n) * top_stride, p), float(PROGRESSIVE_COARSE_SCALE) * s,
             PROGRESSIVE_COARSE_BIAS * s};
     }
+    readout::ProgressiveTop::packet packet_simd(uint n, uint p, uint) const { return packet(n, p); }
     // The planes keep no coefficient run (every packet has its own scale)
     // and no row tiles.
     packets::Block<readout::ProgressiveTop>::state run(uint, uint) const { return {}; }
@@ -193,6 +194,7 @@ struct Weights<readout::ProgressiveExact> {
             uint4(bit3[ulong(n) * bit3_stride + p], low[0], PROGRESSIVE_LOW_PLANES == 3u ? low[rest_plane] : 0u, PROGRESSIVE_LOW_PLANES == 3u ? low[2u * rest_plane] : 0u),
             float(scales[ulong(n) * scale_stride + p])};
     }
+    readout::ProgressiveExact::packet packet_simd(uint n, uint p, uint) const { return packet(n, p); }
     // The planes keep no coefficient run: every packet has its own scale.
     packets::Block<readout::ProgressiveExact>::state run(uint, uint) const { return {}; }
     readout::ProgressiveExact::packet packet(uint n, uint p,
@@ -338,19 +340,19 @@ struct Selection {
 // last to arrive publishes max(floor, raised), or -inf where the row's length
 // is not finite (no bound holds), and clears the keys. `bounds`: sync scratch,
 // SEISMIC_CONST_VERIFY_ROWS keys then the arrival counter.
-inline void publish(threadgroup atomic_uint *lowest, device atomic_uint *bounds, threadgroup uint *last, uint tiles,
-    uint rows, uint tid, device const float *floor, ulong floor_stride, device const float *lengths,
-    ulong length_stride, element::Out<element::F32> threshold, ulong threshold_stride) {
+inline void publish(threadgroup atomic_uint *lowest, coherent(device) device atomic_uint *bounds,
+    threadgroup uint *last, uint tiles, uint rows, uint tid, device const float *floor, ulong floor_stride,
+    device const float *lengths, ulong length_stride, element::Out<element::F32> threshold, ulong threshold_stride) {
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid < rows)
         atomic_fetch_max_explicit(&bounds[tid], atomic_load_explicit(&lowest[tid], memory_order_relaxed),
             memory_order_relaxed);
     if (arrive::last(&bounds[SEISMIC_CONST_VERIFY_ROWS], tiles, last, tid) && tid < rows) {
-        const uint k = atomic_load_explicit(&bounds[tid], memory_order_relaxed);
+        const uint k = atomic_fetch_add_explicit(&bounds[tid], 0u, memory_order_relaxed);
         const float raised = k == 0u ? -INFINITY : order::value(k);
         const float floored = floor ? metal::max(floor[tid * floor_stride], raised) : raised;
         threshold.put(tid * threshold_stride, metal::isfinite(lengths[tid * length_stride]) ? floored : -INFINITY);
-        atomic_store_explicit(&bounds[tid], 0u, memory_order_relaxed);
+        atomic_exchange_explicit(&bounds[tid], 0u, memory_order_relaxed);
     }
 }
 
@@ -432,7 +434,7 @@ inline void gather(device const uchar *features, ulong feature_stride, thread co
     device const float *radius_previous, device const float *radius_next, ulong radius_stride, device const float *coarse,
     ulong coarse_row, ulong coarse_col, device const float *floor, ulong floor_stride, device const float *lengths, ulong length_stride,
     thread const Selection &selection, element::Out<element::F32> out, ulong out_row, ulong out_col,
-    element::Out<element::F32> threshold, ulong threshold_stride, device atomic_uint *bounds, uint rows, uint vocabulary, uint d,
+    element::Out<element::F32> threshold, ulong threshold_stride, coherent(device) device atomic_uint *bounds, uint rows, uint vocabulary, uint d,
     threadgroup atomic_uint *lowest, threadgroup uint *last, threadgroup uint4 *stage, uint tile, uint tiles, uint tid,
     uint threads, uint simdgroups, uint sg, uint lane) {
     if (REFINE && tid < SEISMIC_CONST_VERIFY_ROWS)

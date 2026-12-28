@@ -104,6 +104,30 @@ pub trait ArtifactStore: Send + Sync {
 /// probes again.
 pub const PROBES: &str = "probes";
 
+/// Compute the content-addressed store key for device-property probe results
+/// serialized under `P::PROBES` for an executor whose serialized persistent
+/// identity is `identity_bytes` at probe `revision`.
+///
+/// Single owner shared by `seismic-runtime::probes` (writing/reading probes)
+/// and backends (`seismic-vulkan::stored_floor_probe_failure`) reading stored
+/// floor-probe outcomes during discovery.
+pub fn probe_artifact_key<P: seismic_lang::device::Probes>(
+    identity_bytes: &[u8],
+    revision: u32,
+) -> ArtifactKey {
+    let layout = P::PROBES
+        .iter()
+        .map(|(name, kind)| format!("{name}:{kind:?}"))
+        .collect::<Vec<_>>()
+        .join(";");
+    ArtifactKey::of(&[
+        PROBES.as_bytes(),
+        &revision.to_le_bytes(),
+        layout.as_bytes(),
+        identity_bytes,
+    ])
+}
+
 /// Artifacts held in memory for the life of the store: a store that keeps
 /// nothing between processes. Shared by every device opened with it, it
 /// forms each program once in the process.

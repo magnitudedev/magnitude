@@ -40,11 +40,12 @@ template <uint ROWS, uint LANES> constexpr uint down_region() {
 // tier record of `tier_down` read in place.
 template <uint ROWS, uint LANES>
 inline void down_project(device const uchar *product, device const int *routes, device const int *sources,
-    device const ulong *expert_down, device const ulong *tier_down, ulong m, uint first, ulong k, uint lane,
-    threadgroup float *projected, constant ulong *seismic_words) {
+    device const ulong *expert_down, device const ulong *tier_down, device const float *down_scale, ulong m,
+    uint first, ulong k, uint lane, threadgroup float *projected, constant ulong *seismic_words) {
     constexpr uint TILE = down_tile<ROWS, LANES>();
+    const int expert = routes[m * SEISMIC_ROUTES_STRIDE_0 + k * SEISMIC_ROUTES_STRIDE_1];
     const slab::Source source = decode_source(sources, ROUTED_SOURCE_ROWS, SEISMIC_SOURCES_STRIDE_1,
-        SEISMIC_SOURCES_STRIDE_2, m, k, routes[m * SEISMIC_ROUTES_STRIDE_0 + k * SEISMIC_ROUTES_STRIDE_1]);
+        SEISMIC_SOURCES_STRIDE_2, m, k, expert);
     if (source.none()) {
         // A choice reading no record (the CPU's, or a failed one): a zero
         // projection.
@@ -60,8 +61,15 @@ inline void down_project(device const uchar *product, device const int *routes, 
     // which this choice's simdgroup forms alone.
     const auto x = projection::operands<projection::OperandRecipe<packets::W0_OPERAND_RECIPE>::RECIPE>::lone_row(
         in, uint(SEISMIC_DIM_F), lane);
-    project_channels<packets::W0, ROWS, LANES, uint(SEISMIC_DIM_F), down_stage<LANES>()>(x, down, first,
-        uint(SEISMIC_DIM_H), uint(SEISMIC_DIM_F), projected, lane);
+    if constexpr (SEISMIC_DIM_DS != 0) {
+        const auto scale = projection::scale_ref<(SEISMIC_DIM_DR > 1)>(
+            down_scale, SEISMIC_DIM_DS, SEISMIC_DOWN_SCALE_STRIDE_0, ulong(expert), SEISMIC_DOWN_SCALE_STRIDE_1);
+        project_channels<packets::W0, ROWS, LANES, uint(SEISMIC_DIM_F), down_stage<LANES>()>(x, down, first,
+            uint(SEISMIC_DIM_H), uint(SEISMIC_DIM_F), projected, lane, scale);
+    } else {
+        project_channels<packets::W0, ROWS, LANES, uint(SEISMIC_DIM_F), down_stage<LANES>()>(x, down, first,
+            uint(SEISMIC_DIM_H), uint(SEISMIC_DIM_F), projected, lane, projection::Unscaled{});
+    }
 }
 
 // Gathered decode down projections: threadgroup `(group.x, u)` owns unique
@@ -71,19 +79,29 @@ inline void down_project(device const uchar *product, device const int *routes, 
 // Each choice's slot is published directly in A into `published`.
 template <uint ROWS, uint LANES, bool ONE = false, bool MATRIX = false, typename Published>
 inline void down_project_gathered(device const uchar *product, device const Worklist *worklist,
-    device const ulong *expert_down, device const ulong *tier_down, uint tile, uint u, uint group_first, uint tid,
-    uint sg, uint lane, threadgroup GatheredSummedShared<LANES, ONE, MATRIX> &tg, threadgroup uchar *shared,
-    Published published, constant ulong *seismic_words) {
+    device const ulong *expert_down, device const ulong *tier_down, device const float *down_scale, uint tile, uint u,
+    uint group_first, uint tid, uint sg, uint lane, threadgroup GatheredSummedShared<LANES, ONE, MATRIX> &tg,
+    threadgroup uchar *shared, Published published, constant ulong *seismic_words) {
     constexpr uint K = uint(SEISMIC_DIM_K);
     constexpr uint H = uint(SEISMIC_DIM_H);
     constexpr uint TILE = down_tile<ROWS, LANES>();
     const uint sg_first = group_first + sg * TILE;
     constexpr int RECIPE = projection::OperandRecipe<packets::W0_OPERAND_RECIPE>::RECIPE;
     const uint idx = ONE ? worklist_one_slot(u) : worklist_group_slot<MATRIX>(worklist->capacity, u);
-    project_gathered_expert<packets::W0, ROWS, LANES, K, uint(SEISMIC_DIM_F), H, RECIPE, ONE, MATRIX>(
-        product, SEISMIC_PRODUCT_STRIDE_0, SEISMIC_PRODUCT_STRIDE_1, SEISMIC_PRODUCT_STRIDE_2, worklist->entries[idx],
-        expert_down, tier_down, KERNEL_W0_LAYOUT(SEISMIC_DIM_F), sg_first, tile, tid, sg, lane, tg, shared,
-        published);
+    device const WorkEntry &entry = worklist->entries[idx];
+    if constexpr (SEISMIC_DIM_DS != 0) {
+        const auto scale = projection::scale_ref<(SEISMIC_DIM_DR > 1)>(
+            down_scale, SEISMIC_DIM_DS, SEISMIC_DOWN_SCALE_STRIDE_0, ulong(entry.expert), SEISMIC_DOWN_SCALE_STRIDE_1);
+        project_gathered_expert<packets::W0, ROWS, LANES, K, uint(SEISMIC_DIM_F), H, RECIPE, ONE, MATRIX>(
+            product, SEISMIC_PRODUCT_STRIDE_0, SEISMIC_PRODUCT_STRIDE_1, SEISMIC_PRODUCT_STRIDE_2, entry,
+            expert_down, tier_down, KERNEL_W0_LAYOUT(SEISMIC_DIM_F), sg_first, tile, tid, sg, lane, tg, shared,
+            published, scale);
+    } else {
+        project_gathered_expert<packets::W0, ROWS, LANES, K, uint(SEISMIC_DIM_F), H, RECIPE, ONE, MATRIX>(
+            product, SEISMIC_PRODUCT_STRIDE_0, SEISMIC_PRODUCT_STRIDE_1, SEISMIC_PRODUCT_STRIDE_2, entry,
+            expert_down, tier_down, KERNEL_W0_LAYOUT(SEISMIC_DIM_F), sg_first, tile, tid, sg, lane, tg, shared,
+            published);
+    }
 }
 
 } // namespace routed

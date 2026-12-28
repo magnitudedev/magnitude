@@ -176,7 +176,10 @@ pub struct SealedNodeShape {
 
 impl SealedNodeShape {
     pub fn of(schema: &CallSchema, implementation: &NativeImplementation) -> Self {
-        let arguments = super::abi::buffer_slots(schema, implementation) - 2;
+        let arguments = super::abi::bound(schema, implementation)
+            .into_iter()
+            .filter(|&bound| bound)
+            .count();
         let words = super::abi::native_word_count(schema, implementation);
         let conditions = implementation.launches.iter().map(|l| l.conditions.len()).sum();
         Self {
@@ -246,12 +249,16 @@ pub struct NodeCondition {
     pub encoded: seismic_lang::checked::Encoded,
 }
 
-/// A node result a run writes into the tensor bound to an external port
-/// (`NativeGraphDraft::store`) rather than into graph storage.
+/// A node result a run writes into the tensor bound to a port
+/// (`NativeGraphDraft::store` for a full external port, or
+/// `NativeGraphDraft::store_slice` for a leading-axis slice of an external or
+/// graph-local port) rather than into its own temporary graph storage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Store {
     result: WorkflowResultRef,
     port: u32,
+    leading_offset: u64,
+    sliced: bool,
 }
 
 /// Declare the external or local tensor `spec`, the graph's next port.
@@ -341,8 +348,10 @@ fn add_export(
 }
 
 /// Record that `result`, a result of one of the `nodes` enqueued so far, is
-/// written into the tensor bound to the external port `port`: each such port
-/// takes one result, and each result goes to one port.
+/// written into `port` (either the whole external port when `!sliced`, or a
+/// leading-axis slice starting at `leading_offset` of an external or local
+/// workspace port when `sliced`). Each result goes to at most one port.
+#[allow(clippy::too_many_arguments)]
 fn add_store(
     identity: u64,
     ports: &[PortSpec],
@@ -350,6 +359,8 @@ fn add_store(
     stores: &mut Vec<Store>,
     result: WorkflowResultRef,
     port: NativePort,
+    leading_offset: u64,
+    sliced: bool,
 ) -> Result<(), WorkflowError> {
     let ordinal = port.reference.result;
     if result.workflow != identity
@@ -360,11 +371,16 @@ fn add_store(
     {
         return Err(WorkflowError::CrossWorkflowResult);
     }
-    if ports.get(ordinal as usize).is_none_or(|spec| spec.local)
-        || stores
-            .iter()
-            .any(|store| store.port == ordinal || store.result == result)
-    {
+    let port_invalid = match ports.get(ordinal as usize) {
+        None => true,
+        Some(spec) if sliced => spec.owned_input,
+        Some(spec) => spec.local,
+    };
+    let conflict = stores.iter().any(|store| {
+        store.result == result
+            || (store.port == ordinal && (!sliced || !store.sliced))
+    });
+    if port_invalid || conflict {
         return Err(WorkflowError::NativePortMismatch {
             port: ordinal as usize,
         });
@@ -372,30 +388,105 @@ fn add_store(
     stores.push(Store {
         result,
         port: ordinal,
+        leading_offset,
+        sliced,
     });
     Ok(())
 }
 
-/// Every stored result is the exact tensor its port describes, and none is
-/// exported: the run's binding of the port is where it lives.
+/// Byte offset of `result` stored as a leading-axis slice of `port` starting
+/// at `leading_offset`, returning `None` if shape, strides, bounds, or
+/// [`BUFFER_ALIGNMENT`] fail validation.
+fn store_slice_offset(
+    port: &PortSpec,
+    result: &NativeTensorSpec,
+    leading_offset: u64,
+) -> Option<u64> {
+    if result.representation != port.representation || port.extents.is_empty() {
+        return None;
+    }
+    let chunk_rows = *result.extents.first()?;
+    let end = leading_offset.checked_add(chunk_rows)?;
+    let slice = layout::apply_view(
+        port.representation,
+        layout::ViewGeometry {
+            extents: port.extents.clone(),
+            strides: port.strides.clone(),
+            byte_offset: 0,
+            byte_len: port.byte_len,
+        },
+        &ViewOperation::LeadingSlice {
+            start: leading_offset,
+            end,
+        },
+    )
+    .ok()?;
+    if result.extents != slice.extents
+        || result.strides != slice.strides
+        || result.byte_len != slice.byte_len
+    {
+        return None;
+    }
+    if slice.byte_len > 0 && slice.byte_offset % BUFFER_ALIGNMENT != 0 {
+        return None;
+    }
+    Some(slice.byte_offset)
+}
+
+/// Every stored result matches its port (exact tensor for `store`, aligned
+/// non-overlapping leading slice for `store_slice`), and none is exported:
+/// the port's storage is where it lives.
 fn validate_stores<R: AsRef<[Option<NativeTensorSpec>]>>(
     stores: &[Store],
     ports: &[PortSpec],
     results: &[R],
     exports: &[WorkflowResultRef],
 ) -> Result<(), WorkflowError> {
+    let mut slice_ranges: Vec<(u32, u64, u64)> = Vec::new();
     for store in stores {
         let port = &ports[store.port as usize];
-        let exact = result_spec(results, store.result).is_some_and(|result| {
-            result.representation == port.representation
-                && result.extents == port.extents
-                && result.strides == port.strides
-                && result.byte_len == port.byte_len
-        });
-        if !exact || exports.contains(&store.result) {
+        let Some(result) = result_spec(results, store.result) else {
             return Err(WorkflowError::NativePortMismatch {
                 port: store.port as usize,
             });
+        };
+        if exports.contains(&store.result) {
+            return Err(WorkflowError::NativePortMismatch {
+                port: store.port as usize,
+            });
+        }
+        if store.sliced {
+            if store_slice_offset(port, result, store.leading_offset).is_none() {
+                return Err(WorkflowError::NativePortMismatch {
+                    port: store.port as usize,
+                });
+            }
+            let chunk_rows = result.extents[0];
+            if chunk_rows > 0 {
+                let start = store.leading_offset;
+                let end = start + chunk_rows;
+                if slice_ranges
+                    .iter()
+                    .any(|&(other_port, other_start, other_end)| {
+                        other_port == store.port && start < other_end && other_start < end
+                    })
+                {
+                    return Err(WorkflowError::NativePortMismatch {
+                        port: store.port as usize,
+                    });
+                }
+                slice_ranges.push((store.port, start, end));
+            }
+        } else {
+            let exact = result.representation == port.representation
+                && result.extents == port.extents
+                && result.strides == port.strides
+                && result.byte_len == port.byte_len;
+            if !exact {
+                return Err(WorkflowError::NativePortMismatch {
+                    port: store.port as usize,
+                });
+            }
         }
     }
     Ok(())
@@ -770,6 +861,25 @@ impl NativeGraphDraft {
         }))
     }
 
+    /// Declare one graph-local workspace tensor from representation and extents,
+    /// placed in the graph's workspace arena and writable by `store_slice`.
+    pub fn local(
+        &mut self,
+        representation: RepresentationId,
+        extents: &[u64],
+    ) -> Result<NativePort, TensorError> {
+        let layout = layout::canonical(representation, extents)?;
+        Ok(add_port(self.identity, &mut self.ports, PortSpec {
+            representation,
+            extents: extents.to_vec(),
+            strides: layout.strides,
+            byte_len: layout.byte_len,
+            local: true,
+            owned_input: false,
+            prewritten: false,
+        }))
+    }
+
     /// Allocate a graph-local mutable tensor from a checked parameter. The
     /// caller supplies only dimension values; Seismic derives representation,
     /// extents, strides, and bytes from the entry contract.
@@ -903,6 +1013,30 @@ impl NativeGraphDraft {
             &mut self.stores,
             result,
             port,
+            0,
+            false,
+        )
+    }
+
+    /// Write the node result `result` directly into a leading-axis slice of
+    /// `port` (external or graph-local workspace port) starting at
+    /// `leading_offset` rows, zero-copy. Sealing verifies shape, bounds,
+    /// disjointness across chunks, and [`BUFFER_ALIGNMENT`] of the byte offset.
+    pub fn store_slice(
+        &mut self,
+        result: WorkflowResultRef,
+        port: NativePort,
+        leading_offset: u64,
+    ) -> Result<(), WorkflowError> {
+        add_store(
+            self.identity,
+            &self.ports,
+            self.nodes.len(),
+            &mut self.stores,
+            result,
+            port,
+            leading_offset,
+            true,
         )
     }
 
@@ -1134,11 +1268,24 @@ impl NativeGraphDraft {
             marks: exact(self.marks),
             workspace_records: 0,
         };
+        let store_offsets: Vec<(WorkflowResultRef, u64)> = self
+            .stores
+            .iter()
+            .filter(|store| store.sliced)
+            .map(|store| {
+                let port = &self.ports[store.port as usize];
+                let spec = result_spec(&results, store.result)
+                    .expect("validated store_slice result exists");
+                let offset = store_slice_offset(port, spec, store.leading_offset)
+                    .expect("validated store_slice offset");
+                (store.result, offset)
+            })
+            .collect();
         for (node, ((kernel, arguments, shape), planned)) in
             shaped.into_iter().zip(&planned).enumerate()
         {
             executable
-                .seal_node(kernel, &arguments, shape, planned, &storage, &self.ports, node)
+                .seal_node(kernel, &arguments, shape, planned, &storage, &store_offsets, &self.ports, node)
                 .map_err(CallError::Workflow)?;
             executable.exclude(node, planned)?;
         }
@@ -1462,8 +1609,8 @@ struct StorageSignature {
     results: Vec<Vec<Option<RepresentationId>>>,
     edges: Vec<Vec<Option<(u32, u32)>>>,
     exports: Vec<(u32, u32)>,
-    /// Each stored result's (node, result, port).
-    stores: Vec<(u32, u32, u32)>,
+    /// Each stored result's (node, result, port, leading_offset, sliced).
+    stores: Vec<(u32, u32, u32, u64, bool)>,
     /// Per node, its condition and its shared result (ordinal, the result it
     /// shares).
     conditions: Vec<(Option<Condition>, Option<(u32, u32, u32)>)>,
@@ -1520,7 +1667,15 @@ fn storage_signature<N: AsRef<PlannedNode>, R: AsRef<[Option<NativeTensorSpec>]>
             .collect(),
         stores: stores
             .iter()
-            .map(|store| (store.result.node, store.result.result, store.port))
+            .map(|store| {
+                (
+                    store.result.node,
+                    store.result.result,
+                    store.port,
+                    store.leading_offset,
+                    store.sliced,
+                )
+            })
             .collect(),
         conditions: nodes
             .iter()
@@ -2094,6 +2249,27 @@ impl NativeGraphMetadataDraft {
             &mut self.stores,
             result,
             port,
+            0,
+            false,
+        )
+    }
+
+    /// `NativeGraphDraft::store_slice`.
+    pub fn store_slice(
+        &mut self,
+        result: WorkflowResultRef,
+        port: NativePort,
+        leading_offset: u64,
+    ) -> Result<(), WorkflowError> {
+        add_store(
+            self.identity,
+            &self.ports,
+            self.nodes.len(),
+            &mut self.stores,
+            result,
+            port,
+            leading_offset,
+            true,
         )
     }
 
@@ -3616,6 +3792,7 @@ struct Executable {
 }
 
 impl Executable {
+    #[allow(clippy::too_many_arguments)]
     fn seal_node(
         &mut self,
         kernel: Arc<NativePrepared>,
@@ -3623,9 +3800,16 @@ impl Executable {
         shape: super::CallShape,
         planned: &PlannedNode,
         storage: &StoragePlan,
+        store_offsets: &[(WorkflowResultRef, u64)],
         ports: &[PortSpec],
         node: usize,
     ) -> Result<(), WorkflowError> {
+        let store_offset = |producer: usize, ordinal: usize| -> u64 {
+            store_offsets
+                .iter()
+                .find(|&&(r, _)| r.node as usize == producer && r.result as usize == ordinal)
+                .map_or(0, |&(_, offset)| offset)
+        };
         let args = &planned.args;
         let schema = kernel.schema();
         let buffers = sealed_buffers(schema, kernel.implementation());
@@ -3654,7 +3838,12 @@ impl Executable {
                     None => (Region::External(reference.result), 0),
                 }
             } else {
-                storage.placements[reference.node as usize][reference.result as usize].site()
+                let (region, base) =
+                    storage.placements[reference.node as usize][reference.result as usize].site();
+                (
+                    region,
+                    base + store_offset(reference.node as usize, reference.result as usize),
+                )
             };
             let write = access.writer().is_some();
             match region {
@@ -3709,7 +3898,8 @@ impl Executable {
         }
         for (ordinal, result) in shape.results.iter().enumerate() {
             let Some(spec) = result else { continue };
-            let (region, offset) = storage.placements[node][ordinal].site();
+            let (region, base) = storage.placements[node][ordinal].site();
+            let offset = base + store_offset(node, ordinal);
             if let Region::External(port) = region {
                 self.external_writes[port as usize] = true;
             }
@@ -4221,6 +4411,21 @@ impl StorageTopology {
                 }
             }
         }
+        // Extend liveness of graph-local workspace ports targeted by `store_slice`
+        // across every writer chunk and every consumer of a stored chunk result.
+        for &(result, port) in stores {
+            let ordinal = port as usize;
+            if ports[ordinal].local {
+                let written = result.node as usize * 2 + 1;
+                port_first[ordinal] = Some(match port_first[ordinal] {
+                    Some(first) => first.min(written),
+                    None => written,
+                });
+                port_last[ordinal] = port_last[ordinal]
+                    .max(written)
+                    .max(last_use[result.node as usize][result.result as usize]);
+            }
+        }
         let mut upload_ports = Vec::new();
         let mut intervals = Vec::new();
         for (ordinal, port) in ports.iter().enumerate() {
@@ -4645,7 +4850,11 @@ pub fn plan_storage_with_links(
         })
         .collect();
     for &(result, port) in stores {
-        placements[result.node as usize][result.result as usize] = StoragePlacement::Port(port);
+        placements[result.node as usize][result.result as usize] = if ports[port as usize].local {
+            port_placements[port as usize].expect("local stored port is placed")
+        } else {
+            StoragePlacement::Port(port)
+        };
     }
     for (node, planned) in nodes.iter().enumerate() {
         if let Some((ordinal, primary)) = planned.share {
@@ -5662,6 +5871,29 @@ impl NativeGraphPlan {
     /// Where `charges` are of another device than the plan's.
     pub fn new_outputs(self: &Arc<Self>, charges: &Charges) -> Result<NativeGraphOutputs, TensorError> {
         Ok(self.outputs_from_arena(self.output_arena(charges)?, None))
+    }
+
+    /// Exported outputs backed by a shared [`NativeExecutionArena`] (exact
+    /// output-slot counterpart of [`Self::new_slot_in`]), allowing sequential
+    /// non-overlapping sublayers to share one bounded pool of output arenas
+    /// instead of allocating an independent output buffer per layer.
+    pub fn new_outputs_in(
+        self: &Arc<Self>,
+        arena: &NativeExecutionArena,
+    ) -> Result<NativeGraphOutputs, WorkflowError> {
+        if !Arc::ptr_eq(&arena.device, &self.device) {
+            return Err(WorkflowError::NativeGraphSlotMismatch);
+        }
+        if self.output_bytes > arena.bytes {
+            return Err(WorkflowError::NativeArenaTooSmall {
+                required: self.output_bytes,
+                capacity: arena.bytes,
+            });
+        }
+        let export_arena = (self.output_bytes != 0)
+            .then(|| arena.allocation.clone())
+            .flatten();
+        Ok(self.outputs_from_arena(export_arena, None))
     }
 
     /// A run's output arena, through `charges`; none for a plan that
@@ -7036,6 +7268,17 @@ impl NativeGraphFamilyActive<'_> {
     pub fn write_input(&mut self, port: NativePort, bytes: &[u8]) -> Result<(), TensorError> {
         self.slot.write_upload(port, bytes, true)
     }
+
+    /// Fill an owned input port directly in its idle upload buffer without an
+    /// intermediate host allocation.
+    pub fn write_input_with(
+        &mut self,
+        port: NativePort,
+        byte_len: usize,
+        fill: impl FnOnce(&mut [u8]),
+    ) -> Result<(), TensorError> {
+        self.slot.write_upload_with(port, true, byte_len, fill)
+    }
     pub fn attach(
         &mut self,
         bindings: NativeGraphBindings,
@@ -7086,9 +7329,18 @@ impl NativeGraphSlot {
         self.write_upload(port, bytes, false)
     }
 
-    /// Write an owned input port's bytes into the upload region; `idle`: no
-    /// device work can use it ([`TensorInner::write_idle`]).
-    fn write_upload(&mut self, port: NativePort, bytes: &[u8], idle: bool) -> Result<(), TensorError> {
+    /// Fill an owned input port directly in the slot's fixed upload region
+    /// without an intermediate host allocation.
+    pub fn write_input_with(
+        &mut self,
+        port: NativePort,
+        byte_len: usize,
+        fill: impl FnOnce(&mut [u8]),
+    ) -> Result<(), TensorError> {
+        self.write_upload_with(port, false, byte_len, fill)
+    }
+
+    fn upload_port_view(&self, port: NativePort) -> Result<Arc<TensorInner>, TensorError> {
         let ordinal = port.reference.result as usize;
         let owned = port.reference.workflow == self.plan.identity
             && port.reference.node == INPUT_NODE
@@ -7106,11 +7358,28 @@ impl NativeGraphSlot {
             )));
         };
         let upload = self.upload.as_ref().expect("planned upload region absent");
-        let view = self.plan.port_view(ordinal, &upload.host, offset);
+        Ok(self.plan.port_view(ordinal, &upload.host, offset))
+    }
+
+    /// Write an owned input port's bytes into the upload region; `idle`: no
+    /// device work can use it ([`TensorInner::write_idle`]).
+    fn write_upload(&mut self, port: NativePort, bytes: &[u8], idle: bool) -> Result<(), TensorError> {
+        let view = self.upload_port_view(port)?;
         match idle {
             true => view.write_idle(bytes),
             false => view.write_from_host(bytes),
         }
+    }
+
+    fn write_upload_with(
+        &mut self,
+        port: NativePort,
+        idle: bool,
+        byte_len: usize,
+        fill: impl FnOnce(&mut [u8]),
+    ) -> Result<(), TensorError> {
+        let view = self.upload_port_view(port)?;
+        view.write_with(idle, byte_len, fill)
     }
 
     /// Check the run's external bindings and output lease. Nodes were
@@ -7282,6 +7551,24 @@ impl NativeGraphOutputs {
             .and_then(Option::as_ref)
             .cloned()
             .ok_or(WorkflowError::MissingProducerResult)
+    }
+
+    /// Reset a completed run's outputs in place for reuse by the same plan
+    /// after all exported tensor handles have been released. A live export
+    /// prevents reuse of the same physical bytes.
+    pub fn reuse(mut self) -> Result<Self, WorkflowError> {
+        let retained = self
+            .locals
+            .iter()
+            .chain(self.outputs.iter().flatten())
+            .filter_map(Option::as_ref)
+            .any(|tensor| Arc::strong_count(tensor) != 1);
+        if retained {
+            return Err(WorkflowError::NativeExportStillLive);
+        }
+        self.submitted = false;
+        self.parks.clear();
+        Ok(self)
     }
 
     /// Return a family output slot after all exported tensor handles have
@@ -8218,7 +8505,21 @@ impl NativeGraphSequence {
         cuda_device: seismic_cuda::Device,
         reservation: super::WholeStepGraphReservation,
         graph: seismic_cuda::direct::DirectGraph,
+        boundaries: &[Vec<TimelineOperation>],
     ) -> CompiledWholeStep {
+        let timelines: Box<[CompiledWholeStepTimeline]> = boundaries
+            .iter()
+            .flat_map(|ops| ops.iter())
+            .map(|op| CompiledWholeStepTimeline {
+                timeline: Arc::clone(&op.timeline),
+                action: op.action,
+            })
+            .collect();
+        assert_eq!(
+            timelines.len(),
+            graph.words(),
+            "compiled whole-step timelines must match DirectGraph word nodes"
+        );
         let access: Box<[(Arc<Allocation>, bool)]> = merge_access(self.access)
             .into_iter()
             .filter(|(allocation, write)| *write || !allocation.storage().read_only())
@@ -8229,7 +8530,8 @@ impl NativeGraphSequence {
             has_writes |= *write;
             allocation.attach_whole_step(&tracker, *write);
         }
-        let graph = Arc::new(graph);
+        let is_host_gated = graph.is_host_gated();
+        let graph = Arc::new(std::sync::Mutex::new(graph));
         let retained: Arc<dyn std::any::Any + Send + Sync> = Arc::new((
             Arc::clone(&graph),
             Arc::clone(&tracker),
@@ -8241,6 +8543,8 @@ impl NativeGraphSequence {
             device: self.device,
             cuda_device,
             graph,
+            is_host_gated,
+            timelines,
             tracker,
             has_writes,
             clean_fill_epoch: AtomicU64::new(u64::MAX),
@@ -8253,7 +8557,7 @@ impl NativeGraphSequence {
 
     /// Compute the exact [`seismic_compiler::graph_cost::GraphCensus`] required
     /// to compile this CUDA sequence with [`Self::compile_whole_step`], or
-    /// `None` if ineligible (non-CUDA, empty, timelines, stamps, gates, or
+    /// `None` if ineligible (non-CUDA, empty, parks/publishes, stamps, gates, or
     /// transfer waits).
     pub fn whole_step_census(&self) -> Option<seismic_compiler::graph_cost::GraphCensus> {
         if !self.dag_ops.is_empty() {
@@ -8390,11 +8694,14 @@ impl NativeGraphSequence {
             return Ok(Err(self));
         };
         drop(_order);
-        Ok(Ok(self.finalize_compiled_whole_step(
+        let boundaries = list.boundaries;
+        let compiled = self.finalize_compiled_whole_step(
             cuda_device,
             reservation,
             graph,
-        )))
+            &boundaries,
+        );
+        Ok(Ok(compiled))
     }
 
     /// Compile this multi-lane DAG CUDA sequence into one reusable
@@ -8485,6 +8792,7 @@ impl NativeGraphSequence {
             cuda_device,
             reservation,
             graph,
+            &[],
         )))
     }
 
@@ -8504,6 +8812,60 @@ impl NativeGraphSequence {
     ) -> Result<(NativeGraphCompletion, super::transfer::TransferSync), CallError> {
         self.submit_inner(false, true)
             .map(|(completion, fence)| (completion, fence.expect("signal=true yields a fence")))
+    }
+
+    pub fn submit_on_transfer(
+        self,
+        transfer: &super::transfer::TransferInner,
+    ) -> Result<(u64, super::transfer::TransferSync), super::transfer::TransferError> {
+        use super::transfer::TransferError;
+        if self.runs.is_empty()
+            || !self.dag_ops.is_empty()
+            || !self.gate_waits.is_empty()
+            || !self.leading_copies.is_empty()
+            || !self.cuda_external_ops.is_empty()
+            || self.runs.iter().any(|run| !run.timelines.is_empty() || !run.stamps.is_empty())
+        {
+            return Err(TransferError::RefusedBeforeIssue(ExecutionError::SubmissionFailed(
+                "a sequence on a transfer queue is runs of launches alone".into(),
+            )));
+        }
+        super::transfer::TransferInner::wait_adopted_tensors(&self.binding_leases)?;
+        self.device
+            .pending_slab_repairs
+            .flush()
+            .map_err(TransferError::RefusedBeforeIssue)?;
+        let access = merge_access(self.access);
+        let runs = Arc::new(self.runs);
+        let nodes = runs
+            .iter()
+            .enumerate()
+            .flat_map(|(run, queued)| (0..queued.plan.topology.nodes.len()).map(move |node| (run, node)))
+            .collect::<Vec<_>>();
+        let boundaries = nodes.len() + 1;
+        let list = SequenceList {
+            runs: &runs,
+            nodes,
+            boundaries: vec![Vec::new(); boundaries],
+            stamps: vec![Vec::new(); boundaries],
+            cuda_external_ops: &[],
+            has_cuda_external_ops: false,
+            whole_step_hold_budget: None,
+            fail_direct_after_external_ops: None,
+            access_summary: std::sync::OnceLock::new(),
+        };
+        let fences = self.after_transfers.iter().collect::<Vec<_>>();
+        let submitted = transfer.enqueue_cuda_kernel_batch(
+            self.device.device_id(),
+            &fences,
+            &access,
+            runs.clone(),
+            |queue, value, wait_events, record_event| {
+                super::cuda::launch_on_transfer(queue, value, wait_events, record_event, &list)
+            },
+        );
+        drop(self.binding_leases);
+        submitted
     }
 
     /// [`Self::submit`], observing the work's device interval where
@@ -8653,10 +9015,32 @@ impl NativeGraphSequence {
 /// retaining all bound allocations, external-op module owners, and its private
 /// `GraphHold`, launching in one `cuGraphLaunch` without per-step sequence
 /// reconstruction.
+/// Dynamic timeline binding passed to [`CompiledWholeStep::launch_with_timelines`]
+/// matching the compiled sequence's `Wait` / `Signal` timeline operations in
+/// exact order.
+#[derive(Clone)]
+pub enum WholeStepTimelineBinding {
+    Wait {
+        timeline: Arc<TimelineHost<super::timeline::Gate>>,
+        value: u64,
+    },
+    Signal {
+        timeline: Arc<TimelineHost<super::timeline::Reached>>,
+        value: u64,
+    },
+}
+
+struct CompiledWholeStepTimeline {
+    timeline: Arc<TimelineInner>,
+    action: TimelineAction,
+}
+
 pub struct CompiledWholeStep {
     device: Arc<DeviceInner>,
     cuda_device: seismic_cuda::Device,
-    graph: Arc<seismic_cuda::direct::DirectGraph>,
+    graph: Arc<std::sync::Mutex<seismic_cuda::direct::DirectGraph>>,
+    is_host_gated: bool,
+    timelines: Box<[CompiledWholeStepTimeline]>,
     tracker: Arc<crate::driver::WholeStepTracker>,
     has_writes: bool,
     /// Last `WholeStepTracker::fill_epoch` verified to have zero active
@@ -8687,6 +9071,47 @@ impl CompiledWholeStep {
     /// hazards in O(1) steady-state via [`crate::driver::WholeStepTracker`] and
     /// never synchronizing the stream on post-launch event-record failure.
     pub fn launch(&self) -> Result<NativeGraphCompletion, CallError> {
+        self.launch_with_timelines(&[])
+    }
+
+    /// Variant of [`Self::launch`] that binds dynamic `Wait`/`Signal`
+    /// timeline word nodes via `cuGraphExecBatchMemOpNodeSetParams` before
+    /// issuing the whole-step graph.
+    pub fn launch_with_timelines(
+        &self,
+        bindings: &[WholeStepTimelineBinding],
+    ) -> Result<NativeGraphCompletion, CallError> {
+        if bindings.len() != self.timelines.len() {
+            return Err(CallError::Execution(ExecutionError::SubmissionFailed(
+                format!(
+                    "compiled whole-step expected {} timeline bindings, got {}",
+                    self.timelines.len(),
+                    bindings.len()
+                ),
+            )));
+        }
+        for (idx, (expected, binding)) in self.timelines.iter().zip(bindings).enumerate() {
+            let (tl, action) = match binding {
+                WholeStepTimelineBinding::Wait { timeline, .. } => {
+                    (timeline.inner(), TimelineAction::Wait)
+                }
+                WholeStepTimelineBinding::Signal { timeline, .. } => {
+                    (timeline.inner(), TimelineAction::Signal)
+                }
+            };
+            if expected.action != action || !Arc::ptr_eq(&expected.timeline, tl) {
+                return Err(CallError::Execution(ExecutionError::SubmissionFailed(
+                    format!("compiled whole-step timeline binding {idx} mismatched"),
+                )));
+            }
+        }
+        self.device
+            .pending_slab_repairs
+            .flush()
+            .map_err(CallError::Execution)?;
+        if self.is_host_gated && self.cuda_device.has_changing_memory_pending() {
+            self.cuda_device.wait_for_changing_memory();
+        }
         let permit = self
             .tracker
             .acquire_for_launch(self.has_writes)
@@ -8729,21 +9154,50 @@ impl CompiledWholeStep {
             .iter()
             .map(|fence| super::cuda::cuda_submission(fence.as_ref()))
             .collect();
+        let mut graph = self
+            .graph
+            .lock()
+            .expect("compiled whole-step graph lock is never poisoned");
+        let mut gates = Vec::new();
+        for (idx, binding) in bindings.iter().enumerate() {
+            let (tl, action, value) = match binding {
+                WholeStepTimelineBinding::Wait { timeline, value } => {
+                    gates.push((Arc::clone(timeline.inner()), *value));
+                    (timeline.inner(), TimelineAction::Wait, *value)
+                }
+                WholeStepTimelineBinding::Signal { timeline, value } => {
+                    (timeline.inner(), TimelineAction::Signal, *value)
+                }
+            };
+            if let Err(e) =
+                super::cuda::bind_whole_sequence_word(&mut graph, idx, tl, action, value)
+            {
+                drop(graph);
+                drop(permit);
+                return Err(CallError::Execution(e));
+            }
+        }
+        for (tl, value) in &gates {
+            tl.await_at(*value);
+        }
         let inject_fail = self
             .fail_next_event_record
             .swap(false, std::sync::atomic::Ordering::SeqCst);
-        match seismic_cuda::direct::DirectBatch::launch_whole_step_no_sync(
+        let launch_result = seismic_cuda::direct::DirectBatch::launch_whole_step_no_sync(
             &self.cuda_device,
             seismic_cuda::NativeStream::Compute,
-            &self.graph,
+            &graph,
             &after_subs,
             inject_fail,
-        ) {
+        );
+        drop(graph);
+        match launch_result {
             Ok(committed) => {
                 self.device.native.record_whole_step_replay();
-                let submission = super::NativeSubmission::from_cuda_direct(
+                let submission = super::NativeSubmission::from_cuda_direct_with_gates(
                     committed,
                     Arc::clone(&self.retained),
+                    gates,
                 );
                 let completion = submission.completion();
                 permit.finish_ok(completion, self.has_writes);
@@ -9734,6 +10188,11 @@ impl NativeGraphCompletion {
     /// Wait for the run and report its outcome.
     pub fn wait(self) -> Result<(), CallError> {
         self.submission.wait()
+    }
+    /// Wait for the run and report both its outcome and whether all committed
+    /// device work is proven drained (quiesced).
+    pub fn wait_outcome(self) -> crate::api::CompletionOutcome {
+        self.submission.wait_outcome()
     }
     /// The submission of the run (every run of a sequence), whose device
     /// time its trace reports ([`super::GraphPoint`]).

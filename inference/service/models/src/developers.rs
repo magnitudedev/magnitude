@@ -1,7 +1,8 @@
 //! Which lab develops a model, from the catalog's lab table. A catalog model names its lab. Any
 //! other model is attributed by what it carries: the organization of its Hugging Face repository,
 //! else the organization of a repository its GGUF declares as a base model, else the lab of the
-//! catalog model whose shape it has. Without any of them its developer is unknown.
+//! catalog model whose shape it has, else the lab of the catalog family whose architecture it
+//! declares. Without any of them its developer is unknown.
 
 use std::collections::BTreeMap;
 
@@ -12,6 +13,7 @@ use magnitude_service_contracts::models::{
 pub struct ModelDevelopers {
     labs: Vec<Lab>,
     catalog_repositories: BTreeMap<String, LabId>,
+    architecture_labs: BTreeMap<String, LabId>,
 }
 
 struct Lab {
@@ -26,14 +28,18 @@ pub struct DeveloperEvidence<'a> {
     pub repository: Option<&'a str>,
     pub base_repositories: &'a [String],
     pub variant_of: Option<&'a ModelId>,
+    pub architecture: Option<&'a str>,
 }
 
 impl ModelDevelopers {
     /// `labs` pairs each developer with its Hugging Face organizations; `catalog_repositories` maps
-    /// each curated target repository (lowercased) to its lab, which `labs` holds.
+    /// each curated target repository (lowercased) to its lab, and `architecture_labs` maps each
+    /// catalog family's declared GGUF architecture (lowercased) to its lab, both of which `labs`
+    /// holds.
     pub(crate) fn new(
         labs: impl IntoIterator<Item = (ModelDeveloper, Vec<String>)>,
         catalog_repositories: BTreeMap<String, LabId>,
+        architecture_labs: BTreeMap<String, LabId>,
     ) -> Self {
         Self {
             labs: labs
@@ -47,6 +53,7 @@ impl ModelDevelopers {
                 })
                 .collect(),
             catalog_repositories,
+            architecture_labs,
         }
     }
 
@@ -74,6 +81,12 @@ impl ModelDevelopers {
                     .get(&repository_id.as_str().to_lowercase())
                     .and_then(|lab| self.lab_developer(lab)),
                 ParsedModelId::Local { .. } => None,
+            })
+            .or_else(|| {
+                let architecture = evidence.architecture?.to_lowercase();
+                self.architecture_labs
+                    .get(&architecture)
+                    .and_then(|lab| self.lab_developer(lab))
             })
     }
 
@@ -110,6 +123,7 @@ mod tests {
                 repository: Some("qwen/Qwen3.5-4B"),
                 base_repositories: &bases,
                 variant_of: Some(&gemma),
+                architecture: Some("ergo"),
             })),
             Some("alibaba".to_owned())
         );
@@ -126,6 +140,7 @@ mod tests {
                 repository: Some("unsloth/Nemotron-GGUF"),
                 base_repositories: &bases,
                 variant_of: Some(&gemma),
+                architecture: Some("ergo"),
             })),
             Some("nvidia".to_owned())
         );
@@ -134,8 +149,25 @@ mod tests {
                 repository: Some("unsloth/gemma-GGUF"),
                 base_repositories: &[],
                 variant_of: Some(&gemma),
+                architecture: Some("ergo"),
             })),
             Some("google".to_owned())
+        );
+        assert_eq!(
+            lab(developers().resolve(DeveloperEvidence {
+                repository: Some("magnitudedev/Ergo-GGUF"),
+                architecture: Some("ergo"),
+                ..DeveloperEvidence::default()
+            })),
+            Some("amazon".to_owned())
+        );
+        assert_eq!(
+            lab(developers().resolve(DeveloperEvidence {
+                repository: Some("antirez/ergo-gguf"),
+                architecture: Some("ERGO"),
+                ..DeveloperEvidence::default()
+            })),
+            Some("amazon".to_owned())
         );
         assert_eq!(
             lab(developers().resolve(DeveloperEvidence {

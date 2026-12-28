@@ -179,6 +179,79 @@ impl Terms {
             self.intern(Term::Literal(text.into()))
         }
     }
+    /// Single Unicode scalar values guaranteed to be accepted by `id` as
+    /// one-character words. Used to absorb adjacent nullable subsets (such as
+    /// redundant `space` around a greedy scanner's `Repeat`).
+    fn single_chars(&self, id: TermId) -> CharSet {
+        match self.get(id) {
+            Term::Chars(set) => set.clone(),
+            Term::Literal(text) => {
+                let mut chars = text.chars();
+                match (chars.next(), chars.next()) {
+                    (Some(ch), None) => CharSet::singleton(ch),
+                    _ => CharSet::empty(),
+                }
+            }
+            Term::Alt(parts) => parts
+                .iter()
+                .fold(CharSet::empty(), |acc, &p| acc.union(&self.single_chars(p))),
+            Term::Repeat(part, min, max)
+                if *min <= 1 && max.is_none_or(|m| m >= 1) =>
+            {
+                self.single_chars(*part)
+            }
+            Term::NonEmpty(part) => self.single_chars(*part),
+            Term::Seq(parts) => {
+                let mut non_nullable = None;
+                for &part in parts {
+                    if !self.nullable(part) {
+                        if non_nullable.is_some() {
+                            return CharSet::empty();
+                        }
+                        non_nullable = Some(part);
+                    }
+                }
+                match non_nullable {
+                    Some(part) => self.single_chars(part),
+                    None => parts
+                        .iter()
+                        .fold(CharSet::empty(), |acc, &p| acc.union(&self.single_chars(p))),
+                }
+            }
+            Term::Repeat(_, _, _) => CharSet::empty(),
+        }
+    }
+
+    /// Whether every word in `id`'s language consists solely of characters in
+    /// `allowed` (`L(id) ⊆ allowed*`).
+    fn all_chars_in(&self, id: TermId, allowed: &CharSet) -> bool {
+        if allowed.is_empty() {
+            return id == EMPTY;
+        }
+        match self.get(id) {
+            Term::Chars(set) => set.is_subset_of(allowed),
+            Term::Literal(text) => text.chars().all(|ch| allowed.contains_scalar(ch as u32)),
+            Term::Seq(parts) | Term::Alt(parts) => {
+                parts.iter().all(|&p| self.all_chars_in(p, allowed))
+            }
+            Term::Repeat(part, _, _) | Term::NonEmpty(part) => self.all_chars_in(*part, allowed),
+        }
+    }
+
+    /// Whether `repeat` is an unbounded repetition `body{min,}` whose single-character
+    /// loop alphabet covers every character of the nullable term `absorbed`.
+    /// When true, `L(repeat · absorbed) == L(absorbed · repeat) == L(repeat)`.
+    fn repeat_absorbs(&self, repeat: TermId, absorbed: TermId) -> bool {
+        if !self.nullable(absorbed) {
+            return false;
+        }
+        let Term::Repeat(body, _, None) = *self.get(repeat) else {
+            return false;
+        };
+        let loop_chars = self.single_chars(body);
+        !loop_chars.is_empty() && self.all_chars_in(absorbed, &loop_chars)
+    }
+
     pub(crate) fn seq(&mut self, parts: impl IntoIterator<Item = TermId>) -> TermId {
         let mut flat = Vec::new();
         for part in parts {
@@ -187,21 +260,50 @@ impl Terms {
                 _ => flat.push(part),
             }
         }
-        match flat.len() {
+        // Absorb adjacent nullable subsets around unbounded repeats
+        // (e.g. `space` immediately before or after a wildcard/scanner loop).
+        let mut simplified = Vec::with_capacity(flat.len());
+        for part in flat {
+            while let Some(&prev) = simplified.last() {
+                if self.repeat_absorbs(part, prev) {
+                    simplified.pop();
+                } else {
+                    break;
+                }
+            }
+            if simplified
+                .last()
+                .is_some_and(|&prev| self.repeat_absorbs(prev, part))
+            {
+                continue;
+            }
+            simplified.push(part);
+        }
+        match simplified.len() {
             0 => EMPTY,
-            1 => flat[0],
-            _ => self.intern(Term::Seq(flat)),
+            1 => simplified[0],
+            _ => self.intern(Term::Seq(simplified)),
         }
     }
     /// Union of a non-empty list of operands.
+    ///
+    /// Left-factors alternatives that share a leading `TermId` prefix
+    /// (`A B | A C` -> `A (B | C)`, `A B | A` -> `A B?`) so downstream regex
+    /// derivative subsumption sees a single `Concat(Repeat, suffix)` instead of
+    /// an `Or` of `Concat` branches.
     pub(crate) fn alt(&mut self, parts: impl IntoIterator<Item = TermId>) -> TermId {
         let mut flat = BTreeSet::new();
         let mut empty = false;
         let mut operands = 0;
-        for part in parts {
+        let mut work = parts.into_iter().collect::<Vec<_>>();
+        while let Some(part) = work.pop() {
             operands += 1;
             match self.get(part) {
-                Term::Alt(inner) => flat.extend(inner.iter().copied()),
+                Term::Alt(inner) => work.extend(inner.iter().copied()),
+                Term::Repeat(inner, 0, Some(1)) => {
+                    empty = true;
+                    work.push(*inner);
+                }
                 _ if part == EMPTY => empty = true,
                 _ => {
                     flat.insert(part);
@@ -212,6 +314,83 @@ impl Terms {
             operands > 0,
             "a union needs an operand; no operand is the empty language"
         );
+        while flat.len() >= 2 {
+            // If a branch begins with an optional prefix `X? rest` and another
+            // branch begins with the same head as `X`, split `X? rest` into
+            // `X rest | rest` so left-factoring merges the shared `X` prefix.
+            // Repeat to a fixpoint because splitting one optional head can
+            // expose a second optional head (e.g. `partial? ("</think>" content)? calls`).
+            let head_of = |terms: &Terms, id: TermId| match terms.get(id) {
+                Term::Seq(seq) => seq[0],
+                _ => id,
+            };
+            let direct_heads: BTreeSet<TermId> =
+                flat.iter().map(|&term| head_of(self, term)).collect();
+            let mut expanded = BTreeSet::new();
+            let mut changed = false;
+            for &term in &flat {
+                let split = match self.get(term) {
+                    Term::Seq(seq) => match *self.get(seq[0]) {
+                        Term::Repeat(inner, 0, Some(1))
+                            if direct_heads.contains(&head_of(self, inner)) =>
+                        {
+                            Some((inner, seq[1..].to_vec()))
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some((inner, rest)) = split {
+                    changed = true;
+                    let with_inner = self.seq(std::iter::once(inner).chain(rest.iter().copied()));
+                    let without_inner = self.seq(rest);
+                    expanded.insert(with_inner);
+                    if without_inner == EMPTY {
+                        empty = true;
+                    } else {
+                        expanded.insert(without_inner);
+                    }
+                } else {
+                    expanded.insert(term);
+                }
+            }
+            flat = expanded;
+            if !changed {
+                break;
+            }
+        }
+        if flat.len() >= 2 {
+            let mut groups: BTreeMap<TermId, Vec<TermId>> = BTreeMap::new();
+            for &term in &flat {
+                let head = match self.get(term) {
+                    Term::Seq(seq) => seq[0],
+                    _ => term,
+                };
+                groups.entry(head).or_default().push(term);
+            }
+            if groups.len() < flat.len() {
+                let mut factored = BTreeSet::new();
+                for (head, members) in groups {
+                    if members.len() == 1 {
+                        factored.insert(members[0]);
+                    } else {
+                        let tails = members
+                            .into_iter()
+                            .map(|term| match self.get(term) {
+                                Term::Seq(seq) => {
+                                    let rest = seq[1..].to_vec();
+                                    self.seq(rest)
+                                }
+                                _ => EMPTY,
+                            })
+                            .collect::<Vec<_>>();
+                        let tail = self.alt(tails);
+                        factored.insert(self.seq([head, tail]));
+                    }
+                }
+                flat = factored;
+            }
+        }
         let union = match flat.len() {
             0 => EMPTY,
             1 => *flat.first().unwrap(),

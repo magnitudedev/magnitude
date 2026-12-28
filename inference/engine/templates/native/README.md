@@ -179,6 +179,180 @@ Patch 0041 ports Qwen4's chat format from upstream llama.cpp PR #33626 to `qwen3
 Qwen4's compact `<think>...</think>` layout (no newlines around the tags) by probing
 `enable_thinking = false` only when `inputs.has_continuation()` is set.
 
+Patch 0042 hardens the vendored Jinja lexer, parser, runtime, and value operations against
+denial-of-service crashes from crafted `tokenizer.chat_template` strings (#482): enforces a
+128-level recursion limit (`JINJA_RECURSIVE_LIMIT`) across parser descent, left-leaning AST
+chains, runtime execution (including recursive macros and `{% call %}`/`caller()`), string
+gathering, JSON serialization, `from_json`, string/repr conversion, hashing/equality, and stats
+marking; guards integer division/modulo by zero (`is divisibleby`, `/`, `%`), `INT64_MIN % -1`,
+and signed integer overflow traps (`-`, `abs`, `slice`, `range`, float-to-int conversions);
+replaces `assert()` in AST node validation (`chk_type` and `mk_stmt`) with catchable exceptions;
+adds iterative O(1)-stack `value_t` destruction for deeply nested values; and bounds per-render
+execution steps, output bytes, `tojson`/`indent` widths, and collection sizes (with tighter
+budgets during `caps_get` model-inspection probes).
+
+Patch 0043 makes reasoning-and-content tool preambles unambiguous across the differential autoparser
+and the Ministral 3, MiniMax-M3, and DeepSeek specialized handlers (#512). When a tool has a
+recursive schema (such as `"arguments": {"type": "object"}`), an optional reasoning block followed by
+unguarded `until(tool_marker)` lets content without reasoning begin with the reasoning opener and
+overrun unclosed or closed reasoning in GBNF, degrading the grammar to character-level Earley rules
+that can exceed llguidance's item limit over large vocabularies (e.g. GLM-5.3-Flash). When the
+generation prompt already leaves the reasoning opener unclosed (or the format is delimiter-only with
+no opening tag), closed reasoning is now mandatory before content and tool calls; when the model
+chooses whether to open reasoning, unwrapped content on the no-reasoning path is guarded with
+`unopened_text_grammar` and tool turns join directly without inserting leading `space` before the
+reasoning/content choice. `unopened_text_grammar` now decodes UTF-8 codepoints instead of raw bytes
+so multi-byte delimiters (such as DeepSeek's `<｜DSML｜...>`) emit valid Unicode GBNF character
+classes.
+
+Patch 0044 preserves typed `media_marker` content parts for the Inkling 2 specialized handler in
+`common/chat.cpp` (`render_message_to_json` / `msg_to_json_preserving_media`) instead of flattening
+them into plain strings, and deletes the string-splitting fallback in `common/parsers/inkling2.cpp`
+that hijacked plain user text containing literal `<|content_image|><|unused_200054|><|end_message|>`
+into `{"type": "image"}` (#520). When typed `media_marker` parts carry custom out-of-band sentinels,
+`inkling2.cpp` masks literal image placeholders inside text/tool strings across template rendering,
+substitutes each template-emitted image placeholder with its sentinel in prompt order, and unmasks
+literal text verbatim.
+
+Patch 0045 composes `response_format` (`json_schema` and `json_object`) with `tools` across all 17
+C++ format builders (the 16 specialized handlers and the generic differential autoparser) (#644).
+Under `tool_choice == NONE` (or without tools), turns remain `reasoning? + response_format`; under
+`tool_choice == REQUIRED`, turns require `reasoning? + tool_calls(1+)` with no `response_format`,
+free-text preamble, or unclosed reasoning (and the autoparser leaves `grammar` empty instead of
+falling back to a `response_format`-only grammar when the template lacks tool support); under
+`tool_choice == AUTO` with a JSON output schema, turns compose `reasoning? + (tool_calls(1+) |
+response_format)` with no free-text preamble or unclosed reasoning, preserving zero character
+lexemes and monotonic byte-by-byte streaming. It adds standalone and composed `response_format`
+support to the five handlers that previously lacked it (`muse-glimmer.cpp`, `kimi-k2.cpp`,
+`kimi-k3.cpp`, `functionary-v3-2.cpp`, `gigachat-v3.cpp`), standardizes `has_json_schema(inputs)`
+in `common/parsers/parsers.h` so empty `{}` schemas are handled uniformly, fences the
+`response_format` branch for bare-JSON `JSON_NATIVE` autoparser templates (`trigger_marker.empty()`)
+to eliminate GBNF overlap and streaming retraction, omits redundant leading `space` in
+`standard_json_tools` when `section_start` is empty and redundant adjacent `space`/recipient
+wildcards in `muse-glimmer.cpp`, aligns Gemma 4's `REQUIRED` PEG parser with its GBNF, and gates
+DeepSeek V4/V4.1 `response_format` Jinja context injection on `!require_tools`.
+
+Patch 0046 removes redundant trailing/surrounding `space` around greedy `until`/`until_one_of`
+scanners in `qwen3-coder.cpp`, `deepseek.cpp`, `gigachat-v3.cpp`, and `minicpm5.cpp`, and filters
+subsumed superstring delimiters in `gbnf_excluding_grammar` (`common/peg-parser.cpp`). Appending
+`space` after a scanner that already matches all whitespace (or keeping a superstring delimiter
+starting with `\n\n` alongside its suffix) creates an ambiguous whitespace DFA state that defeats
+llguidance's `bias_cache` and `SlicedBiasComputer` on every whitespace/content transition.
+
+Patch 0047 adds Mistral 5 ("NemoChonk", Tekken v15) detection, `enable_thinking: false` handling,
+and media-marker masking in `common/chat.cpp` and `common/parsers/ministral3.cpp`. Templates
+carrying `[MODEL_SETTINGS]` and `[CALL_ID]` route through the Ministral 3 parser with
+`MODEL_SETTINGS` JSON-schema injection, closed-prefix `[THINK][/THINK]` prefill with reasoning
+extraction disabled when `enable_thinking` is explicitly `false`, and recursive key+value `[IMG]`
+masking across `messages`, `tools`, `additional_context`, and `extra_context` with exact
+placeholder-count verification so literal `[IMG]` text inside user messages or `json_schema`
+definitions cannot collide with typed image placeholders.
+
+Patch 0048 writes a float as Python does, as upstream's `77390baa1` and `ad10e73c0` (llama.cpp PRs
+#30362 and #33820) do: the shortest digits that read back as the same value, with `.0` on a whole
+number, in `tojson`, the `string` filter, `{{ x }}`, `~` and `join`. The extracted revision wrote six
+significant digits in `tojson` and `string` (`126.9779692` became `126.978`, `1234567.89` became
+`1.23457e+06`, `2.0` became `2`) and six decimals in output (`1.5e-07` became `0.0`), so a float in
+a tool definition or in the arguments of a tool call in the history reached the model as another
+number.
+
+Patch 0049 updates `common/parsers/muse-glimmer.cpp` for Muse Glimmer 1.5. Its template introduces
+a `to=commentary<|message|>...<|eom|>` recipient for user-visible intermediate updates before or
+between tool calls (parsed as `content` alongside `to=self` reasoning, admitted in the tool
+grammar, and excluded from tool grammar triggers alongside `self` and `user`), and replaces
+`reasoning_strength` with a closed `reasoning_effort` domain (`low`, `medium`, `high`, `xhigh`)
+that rejects `"none"`, so disabling reasoning on a template reading `reasoning_effort` passes
+`"low"` instead of `reasoning_strength="none"` while still opening ` to=user<|message|>` when no
+tools are callable.
+
+Patch 0050 lists `enable_thinking` among the Ministral 3 handler's context variables beside
+`reasoning_effort`. Patch 0047 handles `enable_thinking: false` in the handler, not in the template,
+so reasoning inspection never probed the switch on a template such as Mistral 5's, and a request
+to disable reasoning was refused as unsupported.
+
+Patch 0053 makes the Gemma 4 tool grammar enforce a string argument's `format` (`date`, `time`,
+`date-time`, `uuid`) and `pattern`. Gemma 4 writes strings unescaped between `<|"|>` delimiters, so
+the pattern translation takes the spelling of characters as a parameter: JSON text as before, or the
+value itself. A pattern that admits every character of the delimiter could admit the delimiter, and
+stays loosened and recorded as before.
+
+Patch 0051 implements `map` with a filter name, as upstream's `59695669f` (llama.cpp PR #24033)
+does: `types | map('upper')` applies the named filter to each item, with the arguments after the
+name as the filter's own. The extracted revision implemented only `map(attribute=...)` and refused
+the filter form (`map: filter-mapping not implemented`), so a template using it did not render.
+Gemma 4's writes the item types of an array parameter with `map('upper')` when a tool lists several
+(`"items": {"type": ["string", "null"]}`), and every request carrying such a tool failed. The
+keyword-argument validation the same upstream commit adds to other filters is not ported.
+
+Patch 0052 makes `trim`, `strip`, `lstrip` and `rstrip` remove Unicode whitespace and read the
+characters to remove as code points, as upstream's `b9073e548` (llama.cpp PR #33461) does. The
+extracted revision tested each byte with `isspace`, so a template that trims message text kept an
+ideographic space (U+3000), a no-break space (U+00A0) or a line separator (U+2028) at the edge of a
+message where Jinja2 removes it, and `strip` with a multi-byte character removed bytes that other
+characters share and left text that is not UTF-8. Whitespace is what Python's `str.isspace`
+accepts. The `chars=none` handling and argument validation the same upstream commit adds in
+`common/jinja/value.cpp` are not ported.
+
+Patch 0054 ports llama.cpp `5de733437bc5` to the extracted parsers, including the local
+Ergo and Inkling variants. PEG rule names use tool and parameter indices because sanitizing
+names such as `list-databases` and `list_databases` gives the same identifier. The grammar
+still matches the original names in calls.
+
+Patch 0055 hardens `_raw_pattern_text` (Patch 0053) and `foreach_function` (Patch 0054): `_raw_pattern_text`
+escapes ASCII DEL (`0x7F`) in double-quoted GBNF literals and catches `unsupported_pattern` / `invalid_pattern`
+to return `std::nullopt` rather than throwing out of Gemma 4 grammar construction, and `foreach_function`
+returns early when `tools` is not a JSON array instead of indexing a non-array JSON value.
+
+Patch 0056 scales the Jinja execution step budget (`exec_state::scale_step_budget`) from the
+2,000,000 base limit up to a 100,000,000 hard ceiling based on input array length and total JSON
+nodes via `global_from_json` (#873, #878), so templates with quadratic message/tool scans (Muse
+Glimmer 1.5, Inkling 2, DeepSeek V3.2, Gemma 4) render long agent tool-call histories cleanly while
+empty/small inputs remain tightly bounded at 2M, capability probes stay pinned at 200K via
+`set_fixed_max_steps`, and runaway loops still hit the safety ceiling cleanly. It also routes
+`range()` through `exec_state::check_step` and streamlines `for_statement::execute_impl` to avoid
+per-loop environment map copies, per-item `std::function` closures, and eager 9-key `loop` object
+allocations unless `loop` is read.
+
+Patch 0057 adds a shared `common_chat_peg_builder::stray_reasoning_close` combinator
+(`gbnf(optional(space() + literal(trimmed) + space()), "")`) and threads it across all
+thinking-capable parsers (`chat-auto-parser-generator.cpp`, `qwen3-coder.cpp`, `ergo.cpp`,
+`ministral3.cpp`, `lfm2.cpp`, `minicpm5.cpp`, `deepseek.cpp`, `gemma4.cpp`, `minimax-m3.cpp`,
+`kimi-k2.cpp`) so that when `enable_thinking` is explicitly `false` (and not continuing an
+existing message), an optional stray leading closing tag (such as `</think>`, `[/THINK]`,
+`<ctrl2>`, `</mm:think>`, `<channel|>`, or a template-specific tag like `<|end_of_thought|>`)
+is cleanly consumed without leaking into `content` or `reasoning`, while remaining monotonic
+across byte-by-byte streaming, emitting nothing in GBNF, and preserving normal leading
+whitespace, mid-content literal mentions, and `enable_thinking: true` reasoning extraction.
+It also includes `has_continuation` in `parser_cache_key` (`parsers.cpp`), detects bare
+closing tags (such as Laguna's `<assistant></think>`) as `reasoning_closed_in_prefix` in the
+generic autoparser, matches `data.generation_prompt` literally in `ministral3.cpp` when
+`reasoning_closed_in_prefix` is set, and adds `reasoning_closed_in_prefix` handling to
+`minicpm5.cpp` and `gemma4.cpp`.
+
+Patch 0058 bounds cumulative non-trivial `common_chat_schema_builder::intersect` work in
+`common/json-schema.cpp` (`MAX_INTERSECT_STEPS = 1024`, `MAX_INTERSECT_BRANCHES = 64`) and
+guards `anyOf` distribution before cloning children past the budget (#892). Pathological
+`allOf` × `anyOf` products and diamond `$ref` DAGs record an `allOf` `REASON_UNENFORCED`
+relaxation and soundly keep one side (a superset of the intersection) instead of expanding
+exponentially in memory or emitting multi-megabyte GBNFs.
+
+Patch 0059 gates `stray_reasoning_close` strictly on `reasoning_closed_in_prefix && extract_reasoning`
+in `lfm2.cpp`, `kimi-k2.cpp`, `qwen3-coder.cpp`, and `chat-auto-parser-generator.cpp` (adding
+`reasoning_closed_in_prefix` / `parse_reasoning` handling to `kimi-k2.cpp` and removing the unused
+`thinking_opened` local in `lfm2.cpp`), matching `ergo.cpp`, `gemma4.cpp`, `minicpm5.cpp`, and
+`ministral3.cpp`. Templates that ignore `enable_thinking` and leave `<think>` to the model (such as
+`LFM2.5-1.2B-Thinking` and `Kimi-K2-Thinking`) no longer mutate the compiled parser on
+`enable_thinking: false` (#918).
+
+Patch 0060 aligns `parse_class` in `common/json-schema-to-grammar.cpp` with ECMA-262 Annex B
+`CharacterRangeOrUnion` when `-` is adjacent to a character class shorthand escape (`\d`, `\w`,
+`\s`) so native GBNF grammar construction agrees with `inference/engine/chat/src/schema.rs` (#920).
+When a class shorthand escape is followed by `-` and another atom before `]`, `parse_class` now
+consumes `-` and the right atom as literal union members rather than letting the right atom start a
+subsequent range (such as `[\d-a-f]` or `[\w--f]`), and when a single atom is followed by `-` and a
+class shorthand escape (such as `[a-\d]` or `[0-\d]`), it emits both operands and literal `-` as
+union members instead of throwing `Unsupported`.
+
 To refresh the extraction, use the provenance record and patch series in a maintainer workflow,
 then check in the resulting patched sources. Source preparation is deliberately not part of a
 consumer build.

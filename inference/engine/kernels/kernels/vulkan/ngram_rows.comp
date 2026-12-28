@@ -8,8 +8,15 @@
 #include <seismic/element.glsl>
 #include "lib/recurrent/versions.glsl"
 
-// The token of launch row `row`, stored as the window stores it.
+bool ngram_is_blocked(int row) {
+    return SEISMIC_DIM_NM != 0ul
+        && element_i32_at(SEISMIC_PTR(SEISMIC_BUFFER_MEDIA_MASK) + uint64_t(row) * SEISMIC_MEDIA_MASK_STRIDE_0 * 4ul) != 0;
+}
+
+// The token of launch row `row`, stored as the window stores it (0 for blocked media).
 uint ngram_stored_token(int row) {
+    if (ngram_is_blocked(row))
+        return 0u;
     return uint(element_i32_at(SEISMIC_PTR(SEISMIC_BUFFER_TOKENS) + uint64_t(row) * SEISMIC_TOKENS_STRIDE_0 * 4ul) + 1);
 }
 
@@ -70,7 +77,7 @@ void ngram_rows() {
     const uint64_t heads = uint64_t(context) * heads_per_order;
     const uint64_t first = uint64_t(row) * heads;
     const uint64_t slot_index = versions_slot_index_of_row(row);
-    if (slot_index == SEISMIC_DIM_B) {
+    if (slot_index == SEISMIC_DIM_B || ngram_is_blocked(row)) {
         for (uint64_t head = 0ul; head < heads; ++head)
             ngram_put(first + head, -1, 0);
         return;

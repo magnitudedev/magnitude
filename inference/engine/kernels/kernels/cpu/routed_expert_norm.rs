@@ -3,6 +3,7 @@
 // where `e = experts[b]`; out-of-range `e` writes zeros without reading `norm`.
 
 use lib::core::reduce;
+use lib::routed::routed;
 
 #[inline(always)]
 fn routed_expert_norm<L: Isa, E: Elements>(_l: L, cx: &Context<'_, E>, group: [u64; 3], shared: &mut [u8]) {
@@ -14,6 +15,15 @@ fn routed_expert_norm<L: Isa, E: Elements>(_l: L, cx: &Context<'_, E>, group: [u
     }
     let h = cx.dim_h() as usize;
     let e = cx.arg_experts().get([b]);
+    if cx.dim_x() > 0 {
+        if e < 0 || e as u64 >= cx.dim_x() {
+            return;
+        }
+        let (map, step) = (cx.arg_map(), cx.arg_step());
+        if routed::held(|w| map.get([e as usize, w]), |w| step.get([w])) == -1 {
+            return;
+        }
+    }
     // SAFETY: each work item writes its own (b, t) row.
     let mut out = unsafe { cx.arg_result().row_mut([b, t, 0]) };
     if e < 0 || e as u64 >= cx.dim_e() {

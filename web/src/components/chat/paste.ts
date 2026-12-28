@@ -12,3 +12,21 @@ export const PASTE_TOO_LONG = `That text is too long to paste into a message, wh
 
 /** The notice once the message is edited, a paste that fit included: a refused paste's notice no longer applies. */
 export const noticeAfterEdit = (notice: string | null): string | null => notice === PASTE_TOO_LONG ? null : notice
+
+/** Image files on a clipboard payload, checking `files` first and falling back to `items`. */
+export const clipboardImageFiles = (data: {
+  readonly files?: ArrayLike<File> | null
+  readonly items?: ArrayLike<{ readonly kind: string; readonly type: string; getAsFile(): File | null }> | null
+}): ReadonlyArray<File> => {
+  const fromFiles = Array.from(data.files ?? []).filter((file) => file.type.startsWith("image/"))
+  if (fromFiles.length > 0) return fromFiles
+  return Array.from(data.items ?? []).flatMap((item) => {
+    if (item.kind !== "file" || !item.type.startsWith("image/")) return []
+    const file = item.getAsFile()
+    return file ? [file] : []
+  })
+}
+
+/** Whether a drop event carries files to attach (text drops must keep default browser handling). */
+export const shouldInterceptDrop = (data: { readonly files?: ArrayLike<File> | null } | null | undefined): boolean =>
+  (data?.files?.length ?? 0) > 0

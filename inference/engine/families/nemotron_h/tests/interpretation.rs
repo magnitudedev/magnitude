@@ -179,7 +179,7 @@ fn check(definition: &ModelDefinition, expected: &Expected) {
                 assert_eq!(routed.router.score, ScoreFunction::Sigmoid);
                 assert!(matches!(
                     routed.router.selection,
-                    ExpertSelection::TopK { bias: Some(_) }
+                    ExpertSelection::TopK { bias: Some(_), .. }
                 ));
                 assert_eq!(
                     routed.router.normalization,

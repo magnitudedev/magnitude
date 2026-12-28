@@ -258,6 +258,14 @@ fn a_verify_pass_is_known_by_its_form() {
     assert!(!domain.verify_pass(&pass(WorkKind::Decode, 1, select_only, None)));
     assert!(!domain.verify_pass(&pass(WorkKind::Decode, 1, verify_demand, Some(crate::ChainEntry { position: 5 }))));
     assert!(!domain.verify_pass(&forward(RequestId(1), 0)));
+    // On non-fronting loads (e.g. DFlash2/DSpark), plain decode keeps
+    // `Demand::FEATURES` enabled (`taps() == true`), so it must NOT be
+    // classified as an untimed `FrontEntry::Verify` re-anchor pass; only a
+    // fronting load's 1-row feature-demanding transition is `verify_reanchor`.
+    assert_eq!(domain.is_verify_reanchor(false, false, true), domain.fronts());
+    assert!(!domain.is_verify_reanchor(true, false, true));
+    assert!(!domain.is_verify_reanchor(false, true, true));
+    assert!(!domain.is_verify_reanchor(false, false, false));
 }
 
 /// The owner's own work between flights (memory observation, and what it
@@ -625,7 +633,7 @@ fn no_chain_opens_behind_a_group_its_round_follows() {
 fn a_waiting_group_of_one_plans_no_chunk_behind() {
     let (mut domain, _) = chain_fixture();
     for (waiting, planned) in [(1, 0), (2, 1), (3, 2)] {
-        domain.family.waiting = waiting;
+        domain.with_family_mut(|f| f.waiting = waiting);
         let mut counted = None;
         domain
             .plan_prompt(Some(0.5), true, true, |chunks| {
@@ -822,7 +830,9 @@ fn spare_slabs_owed_wait_for_a_held_chain_and_release_once_it_ends() {
     let plan = ledger
         .plan_relief(spare, crate::memory::ledger::Relief::CacheOnly, crate::memory::ledger::Frees::RequestState)
         .expect("spare cache covers relief plan");
-    let _owed = domain.execute_relief(plan);
+    let _owed = ledger.change(|keeping| {
+        ledger.execute(&keeping.claims(), plan, crate::memory::ledger::ReliefBoundary::InFlight)
+    });
     assert!(domain.state_slabs.spare_owed() > 0);
 
     assert_eq!(
@@ -856,7 +866,7 @@ fn open_group_yields_spare_slabs_only_when_uncached_room_is_short() {
 
     let setup = || {
         let mut definition = super::fixtures::tiny_definition();
-        definition.decoder.context_limit = 2048;
+        definition.decoder.context_limit = 4096;
         let (mut domain, mut bindings) = super::fixtures::fixture_with_state_block_granules(
             definition,
             super::fixtures::limits(512, 3, false),
@@ -865,7 +875,7 @@ fn open_group_yields_spare_slabs_only_when_uncached_room_is_short() {
         );
         let (other, request) = (RequestId(802), RequestId(803));
         open(&mut domain, &mut bindings, other);
-        for chunk in 0..4 {
+        for chunk in 0..8 {
             let step = Operation::Forward {
                 request: other,
                 kind: WorkKind::Prefill,
@@ -930,8 +940,8 @@ fn open_group_yields_spare_slabs_only_when_uncached_room_is_short() {
         let device = domain.domain.device().clone();
         let demand = super::state::class_demand(
             &domain.execution,
-            &mut domain.resources,
-            &domain.family,
+            &domain.resources,
+            &*domain.family,
             &device,
             3,
             None,
@@ -944,7 +954,10 @@ fn open_group_yields_spare_slabs_only_when_uncached_room_is_short() {
         assert!(on_device > 0 && spare_before > 0, "test requires non-zero demand ({on_device}) and spare ({spare_before})");
 
         let uncached = est.free().saturating_sub(est.guarantee()).min(est.allocatable());
-        let short = spare_before.min(on_device).div_ceil(2);
+        // Leave uncached room strictly below `on_device` while keeping enough
+        // total room (`keep + spare_before`) to cover 16 KiB-page macOS CPU
+        // alignment overhead once `CacheKind::Spare` is synchronously yielded.
+        let short = spare_before.min(on_device).div_ceil(4);
         let keep = on_device - short;
         assert!(uncached > keep, "fixture uncached room ({uncached}) must exceed keep ({keep})");
         let pin_bytes = uncached - keep;
@@ -984,6 +997,99 @@ fn open_group_yields_spare_slabs_only_when_uncached_room_is_short() {
         });
         drop(pin);
     }
+}
+
+/// Synchronous `CacheKind::Spare` reclaim (`make_spare_reclaimer`) triggered
+/// during ledger relief (e.g. `open_group`, `grant_state_growth`, or
+/// `provision_output`) MUST preserve every slab backing live requests'
+/// reservations and next steps — only reclaiming genuinely surplus slabs
+/// beyond `shrink_next_steps` — so `can_reserve` never observes
+/// `StateRows { available: 0 }` immediately after `open_state` / `provision`.
+#[test]
+fn spare_reclaimer_preserves_live_request_reserved_slabs() {
+    use crate::memory::ledger::{CacheKind, CommittedKind};
+
+    let mut definition = super::fixtures::tiny_definition();
+    definition.decoder.context_limit = 4096;
+    let (mut domain, mut bindings) = super::fixtures::fixture_with_state_block_granules(
+        definition,
+        super::fixtures::limits(512, 3, false),
+        crate::platform::DeviceRequest::Backend(seismic::BackendName::Cpu),
+        1,
+    );
+    // First create genuinely surplus `CacheKind::Spare` slabs via a closed
+    // request so `make_spare_reclaimer` is guaranteed to run under pressure.
+    let (other, request) = (RequestId(804), RequestId(805));
+    open(&mut domain, &mut bindings, other);
+    for chunk in 0..4 {
+        let fill = Operation::Forward {
+            request: other,
+            kind: WorkKind::Prefill,
+            tokens: vec![crate::TokenId(1); 512],
+            position: chunk * 512,
+            conditioning: None,
+            demand: crate::batching::Demand::NONE,
+            select: Vec::new(),
+            committed: 512,
+            prime: None,
+            front: Vec::new(),
+            chain: None,
+        };
+        let flight = submit_reserved_target(&mut domain, bindings, vec![fill]);
+        let (pending, next) = finish_one(&mut domain, flight);
+        bindings = next;
+        domain
+            .reconcile(
+                pending,
+                PhysicalDecision { accepted_rows: 512, ahead: crate::AheadVerdict::default() },
+            )
+            .unwrap();
+    }
+    domain.close(other).unwrap();
+
+    domain
+        .install_input(request, PreparedModelInput::continuation_only())
+        .unwrap();
+    let unchained = domain.unchained(&mut bindings).expect("no chain is under way");
+    assert!(domain.open_state(unchained, request, None, 512).unwrap().is_empty());
+
+    let step = Operation::Forward {
+        request,
+        kind: WorkKind::Prefill,
+        tokens: vec![crate::TokenId(1); 512],
+        position: 0,
+        conditioning: None,
+        demand: crate::batching::Demand::NONE,
+        select: Vec::new(),
+        committed: 512,
+        prime: None,
+        front: Vec::new(),
+        chain: None,
+    };
+    domain.provision(&mut bindings, &[step.clone()], None).unwrap();
+    let reqs = domain.requirements(&[step]).unwrap();
+    domain
+        .can_reserve(&reqs)
+        .expect("provisioned request's backed slabs cover its first step");
+
+    // Force synchronous `CacheKind::Spare` reclaim via ledger pressure while
+    // `request` is live (mirroring `grant_state_growth(head)` / `provision_output`
+    // / `open_group` triggering `make_spare_reclaimer` on tight VRAM).
+    let ledger = domain.resources.ledgers().device().clone();
+    let est = ledger.estimate();
+    let spare = est.cache_of(CacheKind::Spare);
+    assert!(spare > 0, "closed request's surplus slabs must register as CacheKind::Spare");
+    let uncached = est.free().saturating_sub(est.guarantee()).min(est.allocatable());
+    let ask = uncached.saturating_add(spare);
+    let _ = ledger.change(|keeping| {
+        ledger.claim_at(&keeping.claims(), None, CommittedKind::Scratch, ask)
+    });
+
+    // Live request's provisioned slabs MUST still be backed (`free_rows >= 512`),
+    // never wiped out to `available: 0`.
+    domain
+        .can_reserve(&reqs)
+        .expect("synchronous CacheKind::Spare reclaim must not unback live request's provisioned slabs");
 }
 
 /// When `yield_state` releases granules inside a partially-occupied
@@ -1044,7 +1150,9 @@ fn release_yielded_does_not_return_pending_when_state_pool_owed_cannot_vacate() 
     let plan = ledger
         .plan_relief(spare, Relief::CacheOnly, Frees::RequestState)
         .expect("spare cache covers relief plan");
-    let _owed = domain.execute_relief(plan);
+    let _owed = ledger.change(|keeping| {
+        ledger.execute(&keeping.claims(), plan, crate::memory::ledger::ReliefBoundary::InFlight)
+    });
     assert!(domain.state_slabs.spare_owed() > 0, "spare slabs must be owed");
 
     let yielded = domain
@@ -1101,13 +1209,15 @@ fn release_yielded_preserves_pipelined_successor_when_state_pool_owed_cannot_vac
 
     let ledger = domain.resources.ledgers().device().clone();
     let granule = domain.state_pool().granule();
-    ledger.change(|_| domain.state_slabs.settle(&ledger, granule, 0, 0, 0));
+    ledger.change(|_| domain.state_slabs.settle(&ledger, (granule, 0, 0, 0), (0, 0, 0, 0)));
     let spare = ledger.estimate().cache_of(CacheKind::Spare);
     assert!(spare >= granule, "state_slabs spare entry must register as CacheKind::Spare");
     let plan = ledger
         .plan_relief(spare, Relief::CacheOnly, Frees::RequestState)
         .expect("spare cache covers relief plan");
-    let _owed = domain.execute_relief(plan);
+    let _owed = ledger.change(|keeping| {
+        ledger.execute(&keeping.claims(), plan, crate::memory::ledger::ReliefBoundary::InFlight)
+    });
     assert!(domain.state_slabs.spare_owed() > 0, "spare slabs must be owed");
     assert!(
         !domain.state_pool().can_return_freed(),
@@ -1163,7 +1273,7 @@ fn queueable_pauses_decode_continuation_for_idle_class_gap() {
         chain: Some(crate::ChainEntry { position: 1 }),
     };
 
-    domain.wants_idle_class_gap = true;
+    domain.wants_idle_class_gap.set(true);
     assert!(
         !domain
             .can_queue(&flight.work, &ops, queue::Behind::Continuation { operations: vec![chained_next.clone()] })
@@ -1180,7 +1290,7 @@ fn queueable_pauses_decode_continuation_for_idle_class_gap() {
     );
 
     // Clearing the gap flag restores normal decode pipelining.
-    domain.wants_idle_class_gap = false;
+    domain.wants_idle_class_gap.set(false);
     assert!(
         domain
             .can_queue(&flight.work, &ops, queue::Behind::Continuation { operations: vec![chained_next] })
@@ -1285,7 +1395,9 @@ fn yield_state_preserves_open_group_class_during_relief() {
     let plan = ledger
         .plan_relief(spare, Relief::CacheOnly, Frees::RequestState)
         .expect("spare cache covers relief plan");
-    let _owed = domain.execute_relief(plan);
+    let _owed = ledger.change(|keeping| {
+        ledger.execute(&keeping.claims(), plan, crate::memory::ledger::ReliefBoundary::InFlight)
+    });
     assert!(domain.state_slabs.spare_owed() > 0);
 
     let _ = domain
@@ -1337,13 +1449,14 @@ fn provision_binds_unbound_head_before_opening_group_class() {
     domain.close_group().unwrap();
     assert!(domain.idle_class.held_places().is_some(), "closed group populates IdleClass");
 
-    // Calling `bind_component(Head)` directly on an unbound head releases
-    // `IdleClass` before entering the import change.
+    // Calling `bind_component(Head)` with ample free VRAM preserves warm
+    // `IdleClass` instead of unconditionally dropping it; when VRAM is tight,
+    // `GraphSlotsReclaimer` reclaims `IdleClass` synchronously during import.
     domain.bind_component(ReservationLane::Head).unwrap();
     assert!(domain.family.head_is_bound(), "head is bound after bind_component");
     assert!(
-        domain.idle_class.held_places().is_none(),
-        "bind_component must synchronously release IdleClass before importing"
+        domain.idle_class.held_places().is_some(),
+        "bind_component must preserve warm IdleClass when free VRAM suffices"
     );
 
     // Unload the head again and verify `provision()` on a primed prompt group
@@ -1639,7 +1752,7 @@ fn a_refused_tier_copy_changes_neither_its_grid_nor_its_price() {
         }),
     };
     domain.measure_load(measures(8), &mut bindings).unwrap();
-    domain.family.bank.as_mut().unwrap().refuse_tier_copy = true;
+    domain.with_family_mut(|f| f.bank.as_mut().unwrap().refuse_tier_copy = true);
     let refused = domain.measure_load(measures(16), &mut bindings).unwrap_err();
     assert!(matches!(refused, DomainError::Invariant(_)), "{refused}");
     let bank = domain.family.bank.as_ref().unwrap();
@@ -1959,7 +2072,7 @@ fn a_holding_update_beside_a_shrinks_release_classifies_within_the_charge() {
         let (mut domain, mut bindings) = banked(backend, 4, 4);
         let row = bank_row(&domain);
         let optional = seismic::Tensor::zeros(&seismic::Charges::tally(domain.domain.device()), seismic::Element::bool(), &[row]).unwrap();
-        domain.family.optional = Some(optional);
+        domain.with_family_mut(|f| f.optional = Some(optional));
         assert_eq!(domain.shrink_expert_bank_by(&mut bindings, 1, unwatched()).unwrap(), BankStep::Begun(crate::planning::BankTier::Bank));
         // The first advance installs; the release is the bank's own thread's.
         assert!(domain.advance_expert_bank(unwatched()).unwrap().is_none());
@@ -2156,11 +2269,13 @@ fn vision_definition() -> ModelDefinition {
         merger: VisionMerger {
             norm: None,
             reduction: CellReduction::Concatenate,
+            padding: Default::default(),
             standardize: None,
             projection_norm: None,
             stages: Vec::new(),
             feed_forward: None,
             output_norm: None,
+            framing: None,
         },
     }));
     definition
@@ -2529,6 +2644,10 @@ fn deferred_priming_keeps_pending_completion_and_reports_device_failure() {
         domain.finish_priming(flight),
         Err(DomainError::Device(_))
     ));
+    assert!(
+        domain.host_turn.is_none(),
+        "failed deferred priming must not arm host_turn"
+    );
 }
 
 /// Form real owned state advances and a checked head launch, with controlled
@@ -2640,6 +2759,10 @@ fn publish_before_priming(
         panic!("the pending head must retain the binding right");
     };
     assert!(!priming.completion().is_complete());
+    assert!(
+        domain.host_turn.is_none(),
+        "detached priming flight must clear host_turn until finish_priming completes"
+    );
     (pending, priming)
 }
 
@@ -2673,8 +2796,16 @@ fn deferred_priming_commits_after_target_publication_and_releases_leases() {
     }));
     control.resolve(Ok(()));
     assert!(woke.load(Ordering::SeqCst));
+    let before_finish = Instant::now();
     let (finished, mut bindings) = domain.finish_priming(priming).unwrap();
+    let after_finish = Instant::now();
     assert_eq!(finished, request);
+    assert!(
+        domain.host_turn.is_some(),
+        "completed deferred priming must reopen host_turn"
+    );
+    let started = domain.service_start(&[request], after_finish);
+    assert!(started >= before_finish && started <= after_finish);
     let checkpoint = domain.resume_state(request).unwrap();
     assert_eq!(checkpoint.target.position(), 2);
     assert_eq!(checkpoint.head.as_ref().unwrap().position(), 1);
@@ -2743,7 +2874,15 @@ fn deferred_priming_aborts_when_its_target_chunk_is_rejected() {
     assert_eq!(domain.target_state(request).unwrap().position(), 0);
     assert!(domain.resume_state(request).is_err());
     control.resolve(Ok(()));
+    let before_finish = Instant::now();
     let (_, bindings) = domain.finish_priming(priming).unwrap();
+    let after_finish = Instant::now();
+    assert!(
+        domain.host_turn.is_some(),
+        "rejected target whose deferred priming aborted cleanly still reopens host_turn"
+    );
+    let started = domain.service_start(&[request], after_finish);
+    assert!(started >= before_finish && started <= after_finish);
     let checkpoint = domain.resume_state(request).unwrap();
     assert_eq!(checkpoint.target.position(), 0);
     assert_eq!(checkpoint.head.as_ref().unwrap().position(), 0);
@@ -2783,6 +2922,74 @@ fn deferred_priming_prevents_cancelled_request_retirement_until_completion() {
     assert_eq!(fresh.target.position(), 0);
     assert_eq!(fresh.head.as_ref().unwrap().position(), 0);
     domain.close(next).unwrap();
+}
+
+#[test]
+fn deferred_priming_service_start_uses_post_priming_turn_for_matching_target_and_head() {
+    // Same request's next target launch (e.g. Round-1 PLD verify) consumes the
+    // real post-priming turn rather than the pre-priming target completion.
+    {
+        let request = RequestId(97);
+        let (mut domain, flight, control) = target_with_pending_priming(request);
+        let (pending, priming) = publish_before_priming(&mut domain, flight);
+        domain
+            .reconcile(pending, PhysicalDecision::rows(2))
+            .unwrap();
+        assert!(domain.host_turn.is_none());
+        control.resolve(Ok(()));
+        let before_finish = Instant::now();
+        let (_, bindings) = domain.finish_priming(priming).unwrap();
+        let after_finish = Instant::now();
+        assert!(domain.host_turn.is_some());
+        let next_flight = submit_reserved_target(&mut domain, bindings, vec![forward(request, 2)]);
+        assert!(next_flight.work.runnable >= before_finish);
+        assert!(next_flight.work.runnable <= after_finish);
+        let (next_pending, _) = finish_one(&mut domain, next_flight);
+        domain
+            .reconcile(next_pending, PhysicalDecision::rows(1))
+            .unwrap();
+        domain.close(request).unwrap();
+    }
+    // A foreign request ignores the primed request's post-priming turn and
+    // starts at its own submission timestamp.
+    {
+        let request = RequestId(98);
+        let foreign = RequestId(100);
+        let (mut domain, flight, control) = target_with_pending_priming(request);
+        let (pending, priming) = publish_before_priming(&mut domain, flight);
+        domain
+            .reconcile(pending, PhysicalDecision::rows(2))
+            .unwrap();
+        control.resolve(Ok(()));
+        let (_, _bindings) = domain.finish_priming(priming).unwrap();
+        assert!(domain.host_turn.is_some());
+        let foreign_submitted = Instant::now();
+        assert_eq!(
+            domain.service_start(&[foreign], foreign_submitted),
+            foreign_submitted
+        );
+        domain.close(request).unwrap();
+    }
+    // Same request's next head launch (e.g. Round-1 neural draft) also consumes
+    // the post-priming turn via `service_start`, bracketed by `[before_finish, after_finish]`.
+    {
+        let request = RequestId(99);
+        let (mut domain, flight, control) = target_with_pending_priming(request);
+        let (pending, priming) = publish_before_priming(&mut domain, flight);
+        domain
+            .reconcile(pending, PhysicalDecision::rows(2))
+            .unwrap();
+        assert!(domain.host_turn.is_none());
+        control.resolve(Ok(()));
+        let before_finish = Instant::now();
+        let (_, _bindings) = domain.finish_priming(priming).unwrap();
+        let after_finish = Instant::now();
+        let head_submitted = Instant::now();
+        let head_start = domain.service_start(&[request], head_submitted);
+        assert!(head_start >= before_finish);
+        assert!(head_start <= after_finish);
+        domain.close(request).unwrap();
+    }
 }
 
 #[test]
@@ -3078,7 +3285,7 @@ fn host_rows_from_the_token_history_equal_the_device_rows() {
             .unwrap()
             .unwrap();
         // The statics the backend declares, of the rule's one owner.
-        let statics = crate::planning::NGramRowRule::of(hash)
+        let statics = crate::planning::NGramRowRule::of(hash, false)
             .statics()
             .into_iter()
             .filter(|(name, _)| implementation.statics.iter().any(|declared| declared == name))
@@ -3124,6 +3331,7 @@ fn host_rows_from_the_token_history_equal_the_device_rows() {
                     )
                     .unwrap(),
                     boundary: &ints(&charges, &[boundary.len() as u64], &boundary),
+                    media_mask: &ints(&charges, &[0], &[]),
                     segments: &ints(&charges, &[2, 2], &[0, rows as i32, rows as i32, rows as i32]),
                     stop: &ints(&charges, &[1], &[*stop]),
                     previous_bank: &ints(&charges, &[1], &[*source]),
@@ -3273,9 +3481,9 @@ fn an_expert_read_failure_fails_only_its_steps_sequences() {
     open(&mut domain, &mut bindings, first);
     open(&mut domain, &mut bindings, second);
     EXPERT_STEPS.with(|steps| {
-        *steps.borrow_mut() = Some(crate::experts::ExpertStep::failed(
+        steps.borrow_mut().push_back(Some(crate::experts::ExpertStep::failed(
             "expert record at 4096 of 1572864 bytes in model file 0: failed to fill whole buffer",
-        ))
+        )));
     });
     let flight = submit_reserved_target(
         &mut domain,
@@ -3330,6 +3538,7 @@ fn selected_definition(gated: bool) -> ModelDefinition {
         width: 64,
         query: IndexerQuery {
             input: IndexerInput::Hidden,
+            pre_norm: None,
             projection: WeightDescriptor::stored("indexer_q", vec![128, hidden]),
             norm: HeadNorm::Rms(norm("indexer_q_norm")),
             rounding: RowRounding::None,
@@ -3457,7 +3666,22 @@ fn selected_histories_follow_blocks_across_rollback() {
 /// with "a causal head in a drafting batch has no selection".)
 #[test]
 fn causal_heads_launch_apart_from_chained_drafts() {
-    let (domain, _bindings) = fixture_with(None, false, true);
+    let definition = crate::planning::fixtures::with_mtp_head(tiny_definition());
+    let manifest = tiny_manifest(&definition);
+    let method = crate::PlannedMethod::Mtp {
+        greedy_proposals: 3,
+        sampled_proposals: 3,
+        widths: crate::DraftWidths::Adaptive,
+    };
+    let (domain, _bindings) = fixture_over(
+        definition,
+        manifest,
+        limits(8, 1, false),
+        method,
+        None,
+        false,
+        platform::DeviceRequest::Backend(seismic::BackendName::Cpu),
+    );
     let select = SelectSpec {
         sampling: crate::Sampling::Greedy,
         seed: 0,
@@ -3614,7 +3838,7 @@ fn a_reconciled_verdict_reaches_the_expert_bank_by_its_step() {
     let stepped = || {
         let step = crate::experts::ExpertStep::unwatched();
         let sequence = step.sequence();
-        EXPERT_STEPS.with(|steps| *steps.borrow_mut() = Some(step));
+        EXPERT_STEPS.with(|steps| steps.borrow_mut().push_back(Some(step)));
         sequence
     };
     for backend in bank_backends() {
@@ -3727,7 +3951,7 @@ fn memory_probe_answer_emits_memory_read_trace_for_every_answered_generation() {
 
     let (domain, _bindings) = fixture(None);
     let seen = Arc::new(Mutex::new(Vec::new()));
-    tracing::subscriber::with_default(Capture(seen.clone()), || {
+    crate::test_support::with_test_tracing_subscriber(Capture(seen.clone()), || {
         let probe = domain.memory_probe();
         assert!(probe.read(None, false));
         drop(probe.answer(
@@ -3812,7 +4036,16 @@ fn in_flight_read_memory_and_running_pressure_defer_backed_reclaimer_until_idle(
     }
 
     impl CacheReclaimer for GuardedReclaimer {
-        fn reclaim(&self, need: u64) -> Result<u64, ReclaimError> {
+        fn reclaim(
+            &self,
+            need: u64,
+            boundary: crate::memory::ledger::ReliefBoundary,
+        ) -> Result<crate::memory::ledger::ReclaimOutcome, ReclaimError> {
+            assert_ne!(
+                boundary,
+                crate::memory::ledger::ReliefBoundary::InFlight,
+                "Reclaim::Backed must never run at InFlight boundary"
+            );
             assert!(
                 !self.in_flight.load(Ordering::Acquire),
                 "Reclaim::Backed must never run during in-flight read_memory or running_pressure"
@@ -3820,14 +4053,14 @@ fn in_flight_read_memory_and_running_pressure_defer_backed_reclaimer_until_idle(
             self.calls.fetch_add(1, Ordering::AcqRel);
             let mut guard = self.piece.lock().unwrap();
             let Some(cached) = guard.as_mut() else {
-                return Err(ReclaimError::AtFloor);
+                return Ok(crate::memory::ledger::ReclaimOutcome::AtFloor);
             };
             let cut = cached.bytes().min(need);
             if cut == 0 {
-                return Err(ReclaimError::AtFloor);
+                return Ok(crate::memory::ledger::ReclaimOutcome::AtFloor);
             }
             drop(cached.split(cut, CacheKind::Bank));
-            Ok(cut)
+            Ok(crate::memory::ledger::ReclaimOutcome::Reclaimed(cut))
         }
     }
 
@@ -4352,11 +4585,11 @@ fn chained_primed_chunks_admit_deferred_head_and_survive_reclaim() {
 
 /// QA Bugs A & B regression test:
 /// When `plan_relief_excluding` / `execute_relief` yields `CacheKind::Prefix`
-/// (`Reclaim::Deferred`, inside `PoolClass::State`), `state.yields` moves
+/// (`Reclaim::Deferred`, inside `PoolClass::HistoryState`), `state.yields` moves
 /// bytes from `state_pool.allocated` into `state_pool.releasing` (`shed`).
 /// After the prefix is evicted and `settle_state()` moves its slabs to spare
 /// (`spare_owed() == 0`), `release_yielded()` MUST still invoke `yield_state()`
-/// (because `pool_releasing(PoolClass::State) > 0`), return any freed blocks,
+/// (because `pool_releasing(PoolClass::HistoryState) > 0`), return any freed blocks,
 /// AND reconcile any unreleasable residual (e.g. granules sitting in
 /// partially-occupied blocks) back into `state_pool.allocated` so `shed`
 /// NEVER leaks across turns and `Estimate::free()` never shrinks monotonically.
@@ -4418,7 +4651,7 @@ fn prefix_and_pool_state_relief_reconciles_releasing_without_shed_leak() {
     domain.state_slabs.value_prefix(Value::NONE);
 
     // Also hold a concurrent `taken` releasing entry (`CacheKind::GraphSlots`)
-    // to prove reconciling `PoolClass::State` preserves other entries' `taken`.
+    // to prove reconciling `PoolClass::HistoryState` preserves other entries' `taken`.
     let gs_bytes = 64 << 10;
     let gs_claim = ledger
         .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::GroupClass, gs_bytes))
@@ -4426,14 +4659,23 @@ fn prefix_and_pool_state_relief_reconciles_releasing_without_shed_leak() {
     ledger
         .change(|_| gs_claim.entry().take(&gs_claim.entry().change(), gs_bytes, seismic::memory::Wiring::Pageable))
         .expect("allocate graph slots");
-    let gs_cache = ledger.change(|_| gs_claim.into_cache(CacheKind::GraphSlots, crate::memory::ledger::Reclaim::Deferred));
+    let gs_reclaimer = crate::memory::ledger::LocalReclaimer::new(|_, _| Ok(crate::memory::ledger::ReclaimOutcome::AtFloor));
+    let gs_cache = ledger.change(|_| {
+        gs_claim.into_cache(
+            CacheKind::GraphSlots,
+            crate::memory::ledger::Reclaim::Backed(
+                std::sync::Arc::downgrade(&gs_reclaimer) as std::sync::Weak<dyn crate::memory::ledger::CacheReclaimer>,
+            ),
+        )
+    });
     let free_before_gs_take = ledger.estimate().free();
-    assert_eq!(ledger.pool_releasing(PoolClass::State), 0);
+    assert_eq!(ledger.pool_releasing(PoolClass::HistoryState), 0);
     assert_eq!(ledger.estimate().releasing(), 0);
 
-    // Plan relief taking `CacheKind::Prefix` (`Reclaim::Deferred`) specifically,
-    // excluding `CacheKind::Spare` and `CacheKind::GraphSlots`, so `spare_owed()`
-    // stays 0 while `pool_releasing(PoolClass::State)` becomes `prefix_bytes`.
+    // Plan relief taking `CacheKind::Prefix` logically at `InFlight` (where
+    // synchronous `PrefixReclaimer` defers), excluding `CacheKind::Spare` and
+    // `CacheKind::GraphSlots`, so `spare_owed()` stays 0 while
+    // `pool_releasing(PoolClass::HistoryState)` becomes `prefix_bytes`.
     let plan = ledger
         .plan_relief(
             prefix_bytes,
@@ -4441,12 +4683,14 @@ fn prefix_and_pool_state_relief_reconciles_releasing_without_shed_leak() {
             Frees::RequestState,
         )
         .expect("prefix covers relief plan");
-    let owed = domain.execute_relief(plan);
+    let owed = ledger.change(|keeping| {
+        ledger.execute(&keeping.claims(), plan, crate::memory::ledger::ReliefBoundary::InFlight)
+    });
     assert!(owed.yielded > 0);
     assert!(domain.prefix_owed() > 0, "prefix must be owed after relief");
     assert!(
-        ledger.pool_releasing(PoolClass::State) > 0,
-        "yielding CacheKind::Prefix must mark PoolClass::State releasing"
+        ledger.pool_releasing(PoolClass::HistoryState) > 0,
+        "yielding CacheKind::Prefix must mark PoolClass::HistoryState releasing"
     );
 
     // Evict the retained prefix and settle slabs (exact `evict_owed_prefixes`
@@ -4471,9 +4715,9 @@ fn prefix_and_pool_state_relief_reconciles_releasing_without_shed_leak() {
         "release_yielded must shrink evicted prefix slabs even when spare_owed == 0, got {yielded:?}"
     );
     assert_eq!(
-        ledger.pool_releasing(PoolClass::State),
+        ledger.pool_releasing(PoolClass::HistoryState),
         0,
-        "PoolClass::State releasing must be reconciled to 0 (no shed leak)"
+        "PoolClass::HistoryState releasing must be reconciled to 0 (no shed leak)"
     );
     assert_eq!(ledger.estimate().releasing(), 0, "no leaked releasing bytes");
     assert_eq!(ledger.estimate().shed(), 0, "shed must be 0 after release_yielded");
@@ -4490,12 +4734,12 @@ fn prefix_and_pool_state_relief_reconciles_releasing_without_shed_leak() {
             .release_yielded(&mut bindings, crate::CompletionWake::new(|| {}))
             .unwrap();
         assert_eq!(yielded, super::Yielded::Nothing);
-        assert_eq!(ledger.pool_releasing(PoolClass::State), 0);
+        assert_eq!(ledger.pool_releasing(PoolClass::HistoryState), 0);
         assert_eq!(ledger.estimate().shed(), 0);
         assert_eq!(ledger.estimate().free(), free_stable);
     }
 
-    // Verify per-entry `releasing_taken` isolation: reconcile `PoolClass::State`
+    // Verify per-entry `releasing_taken` isolation: reconcile `PoolClass::HistoryState`
     // while `gs_cache` holds a concurrent entry without corrupting `shed`.
     let _gs_taker = ledger.change(|keeping| {
         let claiming = keeping.claims();
@@ -4510,7 +4754,7 @@ fn prefix_and_pool_state_relief_reconciles_releasing_without_shed_leak() {
     });
     drop(_gs_taker);
     drop(gs_cache);
-    assert_eq!(ledger.pool_releasing(PoolClass::State), 0);
+    assert_eq!(ledger.pool_releasing(PoolClass::HistoryState), 0);
     assert_eq!(ledger.estimate().shed(), 0);
     domain.close(live_req).unwrap();
 }
@@ -4635,7 +4879,6 @@ fn parked_drafter_restore_reclaims_bank_or_preserves_parked_for_target_only_deco
     let device_ledger = unified_ledgers.device().clone();
     let (split_ledgers, host_ledger) = unified_ledgers.with_split_host_store(1 << 30, 1 << 30);
 
-    let wake = || crate::CompletionWake::new(|| {});
     let greedy = |position| crate::SelectSpec {
         sampling: crate::Sampling::Greedy,
         seed: 1,
@@ -4646,21 +4889,28 @@ fn parked_drafter_restore_reclaims_bank_or_preserves_parked_for_target_only_deco
         history: None,
     };
 
-    let park_via_serving_heap = |domain: &mut ExecutorDomain<NativeFamily>, bindings: &mut StateBindings| {
+    let park_via_serving_heap = |domain: &mut ExecutorDomain<NativeFamily>, _bindings: &mut StateBindings| {
         domain.idle_optional();
         let cached = device_ledger.estimate().cache_of(CacheKind::Drafter);
         assert!(cached > 0, "idle drafter must hold CacheKind::Drafter before eviction");
         let plan = device_ledger
-            .plan_relief(cached, Relief::CacheOnly, Frees::Room)
+            .plan_relief(
+                cached,
+                Relief::CacheExcluding(&[
+                    CacheKind::Spare,
+                    CacheKind::GraphSlots,
+                    CacheKind::Prefix,
+                    CacheKind::Table,
+                    CacheKind::Bank,
+                    CacheKind::Vision,
+                ]),
+                Frees::Room,
+            )
             .expect("relief plan takes idle drafter");
         let relieved = device_ledger.change(|keeping| {
             device_ledger.execute(&keeping.claims(), plan, crate::memory::ledger::ReliefBoundary::Idle)
         });
-        assert!(relieved.yielded > 0);
-        assert!(matches!(
-            domain.release_yielded(bindings, wake()).unwrap(),
-            super::Yielded::Released { .. }
-        ));
+        assert!(relieved.reclaimed > 0, "idle relief synchronously parks idle drafter");
         assert!(domain.head_is_parked(), "evicted drafter must park to host RAM");
         assert!(!domain.head_is_bound(), "parked drafter must be unbound on device");
     };
@@ -4676,29 +4926,48 @@ fn parked_drafter_restore_reclaims_bank_or_preserves_parked_for_target_only_deco
     //    Restoring the parked drafter must synchronously reclaim `CacheKind::Bank`
     //    and rebind cleanly.
     let _records_pool = device_ledger.pool_block(
-        crate::memory::ledger::PoolClass::Records,
+        crate::memory::ledger::PoolClass::PRIMARY_RECORDS,
         std::num::NonZeroU64::new(own_bytes).unwrap(),
     );
-    domain.resources.set_test_ledgers(split_ledgers.clone());
+    domain.set_test_ledgers(split_ledgers.clone());
     park_via_serving_heap(&mut domain, &mut bindings);
     assert_eq!(domain.parked_drafter_bytes(), own_bytes);
 
-    domain.resources.set_test_ledgers(unified_ledgers.clone());
-    let bank_bytes = own_bytes * 2;
+    domain.set_test_ledgers(unified_ledgers.clone());
+    // Hold enough reclaimable `CacheKind::Bank` above floor to cover restored
+    // drafter weights plus binding constants/qualification buffers on both
+    // 4 KiB Linux and 16 KiB macOS pages while `free` alone stays below `own_bytes`.
+    let bank_bytes = own_bytes * 4;
     let bank_piece = device_ledger
         .cached(CacheKind::Bank, bank_bytes)
         .expect("backed bank cache fits");
     bank_piece.value(crate::memory::ledger::Value::NONE);
 
+    // Helper to pin logical `free` down to `keep` even when macOS's 1 s
+    // `host_statistics64` release lag leaves `credited > 0` (`free > allocatable`).
+    let pin_free_to = |keep: u64, msg: &str| {
+        let mut pins = Vec::new();
+        loop {
+            let est = device_ledger.estimate();
+            let over = est.free().saturating_sub(keep);
+            if over == 0 {
+                break;
+            }
+            let chunk = over.min(est.allocatable().max(1));
+            let claim = device_ledger.change(|keeping| {
+                device_ledger
+                    .claim_at(&keeping.claims(), None, CommittedKind::Load, chunk)
+                    .expect(msg)
+            });
+            pins.push(claim);
+        }
+        pins
+    };
+
     // Pin VRAM so `free` alone is strictly below `own_bytes`, forcing reclaim of `CacheKind::Bank`.
-    let free_before_pin = device_ledger.estimate().free();
     let keep_free = own_bytes / 2;
-    assert!(free_before_pin > keep_free);
-    let pin_reclaimable = device_ledger.change(|keeping| {
-        device_ledger
-            .claim_at(&keeping.claims(), None, CommittedKind::Scratch, free_before_pin - keep_free)
-            .expect("pin memory to force bank reclaim on restore")
-    });
+    assert!(device_ledger.estimate().free() > keep_free);
+    let pin_reclaimable = pin_free_to(keep_free, "pin memory to force bank reclaim on restore");
     assert!(device_ledger.estimate().free() < own_bytes);
 
     domain.bind_component(ReservationLane::Head).unwrap();
@@ -4716,10 +4985,10 @@ fn parked_drafter_restore_reclaims_bank_or_preserves_parked_for_target_only_deco
     // 2. Re-park the drafter, then constrain VRAM so `free + Bank < own_bytes`
     //    (simulating an active long-context prompt whose KV leaves VRAM short
     //    of `drafter_bytes` even at bank floor).
-    domain.resources.set_test_ledgers(split_ledgers.clone());
+    domain.set_test_ledgers(split_ledgers.clone());
     park_via_serving_heap(&mut domain, &mut bindings);
 
-    domain.resources.set_test_ledgers(unified_ledgers.clone());
+    domain.set_test_ledgers(unified_ledgers.clone());
     let request = RequestId(956);
     domain
         .install_input(request, PreparedModelInput::continuation_only())
@@ -4732,13 +5001,8 @@ fn parked_drafter_restore_reclaims_bank_or_preserves_parked_for_target_only_deco
         .expect("small bank cache fits");
     bank_piece_short.value(crate::memory::ledger::Value::NONE);
 
-    let free_now = device_ledger.estimate().free();
     let keep_short = own_bytes / 2; // `keep_short + small_bank = 0.75 * own_bytes < own_bytes`
-    let pin_short = device_ledger.change(|keeping| {
-        device_ledger
-            .claim_at(&keeping.claims(), None, CommittedKind::Scratch, free_now - keep_short)
-            .expect("pin memory below drafter_bytes")
-    });
+    let pin_short = pin_free_to(keep_short, "pin memory below drafter_bytes");
     let bank_before_provision = device_ledger.estimate().cache_of(CacheKind::Bank);
     assert!(bank_before_provision > 0, "bank cache must remain non-empty before provision");
 
@@ -4813,4 +5077,2117 @@ fn parked_drafter_restore_reclaims_bank_or_preserves_parked_for_target_only_deco
     drop(bindings);
     drop(domain);
     let _ = std::fs::remove_dir_all(&directory);
+}
+
+/// Regression for BUG-003: restoring a parked drafter head from host RAM during
+/// `provision()` (`bind_component(Head)`) — and synchronous ledger reclaim
+/// parking an idle drafter head — are one-time component lifecycle transitions,
+/// never steady-state per-round host work. Neither may leak into the next
+/// launch's `physical_duration()` / `launch_duration()` (`draft_ms` / `verify_ms`
+/// / `plain_ms`), while steady-state launches with an already-bound head must
+/// continue charging their own request's host turn.
+#[test]
+fn parked_drafter_restore_and_reclaim_never_charge_into_launch_duration() {
+    use crate::domain::serving_heap::{
+        DrafterYieldSignal, RUNTIME_YIELD_PLAIN_STREAK, RUNTIME_YIELD_REPROBE_BASE_STEPS,
+    };
+    use crate::memory::ledger::{CacheKind, Frees, Relief};
+
+    let (directory, _definition, mut domain, mut bindings) =
+        super::fixtures::loaded::drafted("bug003-restore-not-charged-to-draft-ms");
+    let unified_ledgers = domain.resources.ledgers().clone();
+    let device_ledger = unified_ledgers.device().clone();
+    let (split_ledgers, _host_ledger) = unified_ledgers.with_split_host_store(1 << 30, 1 << 30);
+
+    let greedy = |position| crate::SelectSpec {
+        sampling: crate::Sampling::Greedy,
+        seed: 1,
+        position,
+        domain: 0,
+        mask: None,
+        shaping: crate::Shaping::default(),
+        history: None,
+    };
+
+    // 1. Bind head, then runtime-yield it to host RAM via Trigger A (just like
+    //    a discrete GPU parking DFlash2 after a low-acceptance request).
+    domain.set_test_ledgers(split_ledgers.clone());
+    domain.bind_component(ReservationLane::Head).unwrap();
+    assert!(domain.head_is_bound());
+    for _ in 0..RUNTIME_YIELD_PLAIN_STREAK {
+        domain.served_round(true);
+    }
+    let yielded = domain
+        .evaluate_drafter_yield(
+            &mut bindings,
+            Some(DrafterYieldSignal {
+                plain_streak: RUNTIME_YIELD_PLAIN_STREAK,
+                draft_streak: 0,
+                draft_tps: None,
+                plain_seconds: None,
+            }),
+            None,
+        )
+        .unwrap();
+    assert!(yielded, "Trigger A yields resident drafter");
+    assert!(domain.head_is_parked(), "yielded drafter parks to host RAM on split ledgers");
+    assert!(!domain.head_is_bound());
+
+    // 2. Open the re-probe window at idle (head remains parked until the next
+    //    request's first head operation provisions it).
+    for _ in 0..RUNTIME_YIELD_REPROBE_BASE_STEPS {
+        domain.served_round(true);
+    }
+    domain.maybe_open_drafter_reprobe_at_idle();
+    assert!(!domain.drafter_is_runtime_yielded());
+    assert!(domain.head_is_parked(), "head stays parked until reprobe head op provisions");
+
+    // 3. New request runs target prefill (`Operation::Forward`), which finishes
+    //    and opens `host_turn` for this request.
+    let request = RequestId(957);
+    domain
+        .install_input(request, PreparedModelInput::continuation_only())
+        .unwrap();
+    assert!(domain.open_served(&mut bindings, request, None).unwrap().is_empty());
+    let prefill = Operation::Forward {
+        request,
+        kind: WorkKind::Prefill,
+        tokens: vec![TokenId(1), TokenId(2)],
+        position: 0,
+        conditioning: None,
+        demand: crate::batching::Demand::SELECT,
+        select: vec![greedy(1)],
+        committed: 2,
+        prime: None,
+        front: Vec::new(),
+        chain: None,
+    };
+    domain.provision(&mut bindings, std::slice::from_ref(&prefill), None).unwrap();
+    let target_flight = submit_reserved_target(&mut domain, bindings, vec![prefill]);
+    let (target_pending, returned) = finish_one(&mut domain, target_flight);
+    bindings = returned;
+    domain.reconcile(target_pending, PhysicalDecision::rows(2)).unwrap();
+    assert!(domain.host_turn.is_some(), "finished target flight opens host_turn");
+
+    // 4. Simulate slow work before/during parked drafter restore: `provision()`
+    //    restores the parked head from host RAM (`bind_component(Head)`), which
+    //    must drop the pre-bind `host_turn` so none of the gap or restore time
+    //    is charged into the head flight's `physical_duration()` / `launch_duration()`.
+    let gap = std::time::Duration::from_millis(80);
+    std::thread::sleep(gap);
+    let epoch_before_restore = domain.component_lifecycle_epoch();
+    let row_bytes = domain.head_conditioning_bytes();
+    let head_op = Operation::Head {
+        request,
+        phase: crate::HeadPhase::Generation,
+        tokens: vec![TokenId(2)],
+        conditioning: crate::FeatureRows::new(vec![0u8; row_bytes].into(), 1).unwrap().into(),
+        position: 0,
+        proposals: vec![greedy(1)],
+        form: crate::DraftForm::Chained,
+    };
+    domain.provision(&mut bindings, std::slice::from_ref(&head_op), None).unwrap();
+    assert!(domain.head_is_bound(), "provision restored parked drafter head");
+    assert!(!domain.head_is_parked());
+    assert!(
+        domain.component_lifecycle_epoch() > epoch_before_restore,
+        "restoring parked drafter must advance component_lifecycle_epoch"
+    );
+    assert!(domain.host_turn.is_none(), "bind_component must interrupt open host_turn");
+
+    let reserved = domain.reserve(&mut bindings, std::slice::from_ref(&head_op)).unwrap().into_resources();
+    let crate::ReservedResources::Head(workspace, output, advances) = reserved else {
+        panic!("head operation reserves head lane");
+    };
+    let head_flight = domain
+        .submit_head(bindings, std::slice::from_ref(&head_op), workspace, output, advances)
+        .unwrap_or_else(|failure| panic!("submit_head failed: {}", failure.error()));
+    let (mut head_pendings, returned) = domain.finish_head(head_flight).unwrap();
+    bindings = returned;
+    let head_pending = head_pendings.pop().expect("one head outcome");
+    let restored_duration = head_pending.physical_duration();
+    assert!(
+        restored_duration < gap,
+        "restored head launch must not include pre-bind/restore gap ({restored_duration:?} >= {gap:?})"
+    );
+    if let Some(launch) = head_pending.launch_duration() {
+        assert!(
+            launch.duration < gap,
+            "launch_duration must not include pre-bind/restore gap ({:?} >= {gap:?})",
+            launch.duration
+        );
+    }
+    domain.reconcile(head_pending, PhysicalDecision::rows(1)).unwrap();
+
+    // 5. Steady-state check: with the head already bound (`needs_bind == false`),
+    //    a genuine request host turn before the next head launch IS still charged.
+    let steady_gap = std::time::Duration::from_millis(25);
+    std::thread::sleep(steady_gap);
+    let head_op_2 = Operation::Head {
+        request,
+        phase: crate::HeadPhase::Generation,
+        tokens: vec![TokenId(3)],
+        conditioning: crate::FeatureRows::new(vec![0u8; row_bytes].into(), 1).unwrap().into(),
+        position: 1,
+        proposals: vec![greedy(2)],
+        form: crate::DraftForm::Chained,
+    };
+    domain.provision(&mut bindings, std::slice::from_ref(&head_op_2), None).unwrap();
+    let reserved = domain.reserve(&mut bindings, std::slice::from_ref(&head_op_2)).unwrap().into_resources();
+    let crate::ReservedResources::Head(workspace, output, advances) = reserved else {
+        panic!("head operation reserves head lane");
+    };
+    let head_flight_2 = domain
+        .submit_head(bindings, std::slice::from_ref(&head_op_2), workspace, output, advances)
+        .unwrap_or_else(|failure| panic!("second submit_head failed: {}", failure.error()));
+    let (mut head_pendings_2, returned) = domain.finish_head(head_flight_2).unwrap();
+    bindings = returned;
+    let head_pending_2 = head_pendings_2.pop().expect("second head outcome");
+    assert!(
+        head_pending_2.physical_duration() >= steady_gap,
+        "steady-state bound head launch must still charge its request's host turn ({:?} < {steady_gap:?})",
+        head_pending_2.physical_duration()
+    );
+    domain.reconcile(head_pending_2, PhysicalDecision::rows(1)).unwrap();
+
+    // 6. Synchronous ledger reclaim parking an idle drafter head (without calling
+    //    `bind_component` or clearing `host_turn`) must still invalidate any open
+    //    `host_turn` via `component_lifecycle_epoch`, so the next launch never
+    //    charges park time.
+    let epoch_before_reclaim = domain.component_lifecycle_epoch();
+    assert!(domain.host_turn.is_some(), "finished head flight opened host_turn");
+    std::thread::sleep(gap);
+    domain
+        .head_component
+        .idle(CacheKind::Drafter, &device_ledger.store());
+    let cached = device_ledger.estimate().cache_of(CacheKind::Drafter);
+    assert!(cached > 0, "idle drafter holds CacheKind::Drafter");
+    let plan = device_ledger
+        .plan_relief(
+            cached,
+            Relief::CacheExcluding(&[
+                CacheKind::Spare,
+                CacheKind::GraphSlots,
+                CacheKind::Prefix,
+                CacheKind::Table,
+                CacheKind::Bank,
+                CacheKind::Vision,
+            ]),
+            Frees::Room,
+        )
+        .expect("relief plan takes idle drafter");
+    let relieved = device_ledger.change(|keeping| {
+        device_ledger.execute(&keeping.claims(), plan, crate::memory::ledger::ReliefBoundary::Idle)
+    });
+    assert!(relieved.reclaimed > 0, "synchronous reclaim parks idle drafter");
+    assert!(domain.head_is_parked());
+    assert!(
+        domain.host_turn.is_some(),
+        "synchronous ledger reclaim does not hold &mut domain to clear host_turn"
+    );
+    assert!(
+        domain.component_lifecycle_epoch() > epoch_before_reclaim,
+        "synchronous reclaim parking drafter must advance component_lifecycle_epoch"
+    );
+    let decode = Operation::Forward {
+        request,
+        kind: WorkKind::Decode,
+        tokens: vec![TokenId(3)],
+        position: 2,
+        conditioning: None,
+        demand: crate::batching::Demand::SELECT,
+        select: vec![greedy(2)],
+        committed: 1,
+        prime: None,
+        front: Vec::new(),
+        chain: None,
+    };
+    domain.provision(&mut bindings, std::slice::from_ref(&decode), None).unwrap();
+    let decode_flight = submit_reserved_target(&mut domain, bindings, vec![decode]);
+    let (decode_pending, returned) = finish_one(&mut domain, decode_flight);
+    bindings = returned;
+    assert!(
+        decode_pending.physical_duration() < gap,
+        "launch after synchronous drafter park must not include park gap ({:?} >= {gap:?})",
+        decode_pending.physical_duration()
+    );
+    domain.reconcile(decode_pending, PhysicalDecision::rows(1)).unwrap();
+
+    domain.close(request).unwrap();
+    drop(bindings);
+    drop(domain);
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn shares_launch_enforces_target_row_slot_selection_and_logits_bounds() {
+    let select = SelectSpec {
+        sampling: crate::Sampling::Greedy,
+        seed: 0,
+        position: 0,
+        domain: 0,
+        mask: None,
+        shaping: crate::Shaping::default(),
+        history: None,
+    };
+    let make_forward = |request: u64, rows: usize, selects: usize, logits: bool| Operation::Forward {
+        request: RequestId(request),
+        kind: if rows > 1 && selects <= 1 {
+            WorkKind::Prefill
+        } else {
+            WorkKind::Decode
+        },
+        tokens: vec![TokenId(1); rows],
+        position: 0,
+        conditioning: None,
+        demand: if logits {
+            crate::batching::Demand::LOGITS
+        } else if selects > 0 {
+            crate::batching::Demand::SELECT
+        } else {
+            crate::batching::Demand::NONE
+        },
+        select: vec![select.clone(); selects],
+        committed: rows,
+        prime: None,
+        front: Vec::new(),
+        chain: None,
+    };
+    let test_limits = ResourceLimits {
+        max_launch_rows: 4,
+        max_prefill_rows: 4,
+        max_launch_slots: 3,
+        max_selected_rows: 2,
+        max_drafting_slots: 2,
+        exported_logits_rows: 2,
+        ..limits(4, 1, false)
+    };
+    let (domain, _bindings) = fixture_of(
+        tiny_definition(),
+        test_limits,
+        None,
+        false,
+        platform::DeviceRequest::Backend(seismic::BackendName::Cpu),
+    );
+
+    // Row limit (4): 4 + 1 = 5 rejected; lone 5 rejected.
+    assert!(domain.shares_launch(&[], &make_forward(1, 4, 0, false)));
+    assert!(!domain.shares_launch(&[], &make_forward(1, 5, 0, false)));
+    assert!(!domain.shares_launch(&[make_forward(1, 4, 0, false)], &make_forward(2, 1, 0, false)));
+    assert!(domain.shares_launch(&[make_forward(1, 2, 0, false)], &make_forward(2, 2, 0, false)));
+
+    // Slot limit (3): 3 slots admitted, 4th rejected.
+    let s1 = make_forward(1, 1, 0, false);
+    let s2 = make_forward(2, 1, 0, false);
+    let s3 = make_forward(3, 1, 0, false);
+    let s4 = make_forward(4, 1, 0, false);
+    assert!(domain.shares_launch(&[s1.clone(), s2.clone()], &s3));
+    assert!(!domain.shares_launch(&[s1, s2, s3], &s4));
+
+    // Selection limit (2): 2 selected admitted, 3rd rejected.
+    let sel1 = make_forward(1, 1, 1, false);
+    let sel2 = make_forward(2, 1, 1, false);
+    let sel3 = make_forward(3, 1, 1, false);
+    assert!(domain.shares_launch(std::slice::from_ref(&sel1), &sel2));
+    assert!(!domain.shares_launch(&[sel1, sel2], &sel3));
+
+    // Exported logits limit (2): 2 projected admitted, 3rd rejected.
+    let log1 = make_forward(1, 1, 0, true);
+    let log2 = make_forward(2, 1, 0, true);
+    let log3 = make_forward(3, 1, 0, true);
+    assert!(domain.shares_launch(std::slice::from_ref(&log1), &log2));
+    assert!(!domain.shares_launch(&[log1, log2], &log3));
+}
+
+#[test]
+fn shares_launch_enforces_head_launch_class_bounds_for_dspark_mtp_and_injection() {
+    let select = SelectSpec {
+        sampling: crate::Sampling::Greedy,
+        seed: 0,
+        position: 0,
+        domain: 0,
+        mask: None,
+        shaping: crate::Shaping::default(),
+        history: None,
+    };
+    let head = |request: u64, tokens: usize, proposals: usize, form: crate::DraftForm| Operation::Head {
+        request: RequestId(request),
+        phase: crate::HeadPhase::Generation,
+        tokens: vec![TokenId(1); tokens],
+        conditioning: crate::FeatureRows::new(vec![0u8; tokens * 4].into(), tokens)
+            .unwrap()
+            .into(),
+        position: 1,
+        proposals: vec![select.clone(); proposals],
+        form,
+    };
+
+    // Exact #488 reproduction: banked DSpark with proposals = 5, block_rows(5) = 5, VERIFY_ROWS = 16.
+    // slots = 1 (5 <= 16) and slots = 2 (10 <= 16) admitted; 3rd slot (row_class(3) = 4 -> 20 > 16) rejected.
+    let dspark_limits = ResourceLimits {
+        max_launch_rows: 32,
+        max_prefill_rows: 32,
+        max_launch_slots: 8,
+        max_selected_rows: 16,
+        max_drafting_slots: 8,
+        ..limits(32, 1, false)
+    };
+    let (dspark, _bindings) = banked_dspark_fixture(dspark_limits, 5);
+    assert!(dspark.draft_has_bank(), "banked DSpark fixture must expose draft_has_bank");
+    let d1 = head(1, 1, 5, crate::DraftForm::Block);
+    let d2 = head(2, 1, 5, crate::DraftForm::Block);
+    let d3 = head(3, 1, 5, crate::DraftForm::Block);
+    assert!(dspark.shares_launch(&[], &d1));
+    assert!(dspark.shares_launch(std::slice::from_ref(&d1), &d2));
+    assert!(
+        !dspark.shares_launch(&[d1.clone(), d2.clone()], &d3),
+        "banked DSpark must reject 3rd drafting slot (row_class(3)*5 = 20 > VERIFY_ROWS = 16)"
+    );
+    // Sibling 3: injection-only Operation::Head exceeding max_launch_rows or max_launch_slots.
+    let inj1 = head(1, 17, 0, crate::DraftForm::Block);
+    let inj2 = head(2, 16, 0, crate::DraftForm::Block);
+    assert!(dspark.shares_launch(&[], &inj1));
+    assert!(
+        !dspark.shares_launch(&[inj1], &inj2),
+        "injection-only Head launch exceeding max_launch_rows (33 > 32) must be rejected"
+    );
+    let eight_inj: Vec<Operation> = (1..=8)
+        .map(|id| head(id, 1, 0, crate::DraftForm::Block))
+        .collect();
+    assert!(dspark.shares_launch(&eight_inj[..7], &eight_inj[7]));
+    assert!(
+        !dspark.shares_launch(&eight_inj, &head(9, 1, 0, crate::DraftForm::Block)),
+        "injection-only Head launch exceeding max_launch_slots (9 > 8) must be rejected"
+    );
+
+    // Sibling 1: unbanked wide-block DFlash (block_rows(5) = 6, max_launch_rows = 16).
+    // slots = 1 (6 <= 16) and slots = 2 (12 <= 16) admitted; 3rd slot (row_class(3) = 4 -> 24 > 16) rejected.
+    let wide_limits = ResourceLimits {
+        max_launch_rows: 16,
+        max_prefill_rows: 16,
+        max_launch_slots: 4,
+        max_selected_rows: 8,
+        max_drafting_slots: 4,
+        ..limits(16, 1, false)
+    };
+    let (dflash, _bindings) = unbanked_dflash_fixture(wide_limits, 5);
+    assert!(!dflash.draft_has_bank());
+    assert!(dflash.shares_launch(std::slice::from_ref(&d1), &d2));
+    assert!(!dflash.shares_launch(&[d1, d2], &d3));
+
+    // Sibling 2: banked embedded causal MTP head (HeadSublayer banked -> entry_rows capped at VERIFY_ROWS = 16).
+    let mtp_limits = ResourceLimits {
+        max_launch_rows: 32,
+        max_prefill_rows: 32,
+        max_launch_slots: 8,
+        max_selected_rows: 8,
+        max_drafting_slots: 8,
+        ..limits(32, 1, false)
+    };
+    let (mtp, _bindings) = banked_mtp_fixture(mtp_limits, 3);
+    assert!(mtp.head_has_bank(), "banked MTP fixture must expose head_has_bank");
+    // 4 slots × 4 entry tokens = 16 entry rows (<= VERIFY_ROWS = 16) admitted; adding 5th slot -> 20 entry rows (row_class = 32 > 16) rejected.
+    let m1 = head(1, 4, 3, crate::DraftForm::Chained);
+    let m2 = head(2, 4, 3, crate::DraftForm::Chained);
+    let m3 = head(3, 4, 3, crate::DraftForm::Chained);
+    let m4 = head(4, 4, 3, crate::DraftForm::Chained);
+    let m5 = head(5, 4, 3, crate::DraftForm::Chained);
+    assert!(mtp.shares_launch(&[m1.clone(), m2.clone(), m3.clone()], &m4));
+    assert!(
+        !mtp.shares_launch(&[m1, m2, m3, m4], &m5),
+        "banked MTP drafting launch with entry_rows > VERIFY_ROWS (16) must be rejected"
+    );
+    // Causal-only (proposals = 0) on the same banked MTP head still admits > VERIFY_ROWS up to max_launch_rows.
+    assert!(mtp.shares_launch(
+        &[head(1, 16, 0, crate::DraftForm::Chained)],
+        &head(2, 16, 0, crate::DraftForm::Chained),
+    ));
+    assert!(!mtp.shares_launch(
+        &[head(1, 16, 0, crate::DraftForm::Chained)],
+        &head(2, 17, 0, crate::DraftForm::Chained),
+    ));
+}
+
+/// Regression (T4 P=1 multi-turn): a continuation opened from an earlier
+/// checkpoint has its partial last page blocked by a longer retained checkpoint
+/// in `PrefixCache`. When `relocate_store_tails` calls `grant_state_growth`
+/// under tight memory, synchronous `CacheKind::Prefix` reclaim evicts that
+/// longer checkpoint, unblocking the tail before `OwnedTailRelocation::prepare`.
+/// Re-reading `blocked_tails()` after growth skips the now-unnecessary
+/// relocation instead of failing with `"only a blocked last page is relocated"`.
+#[test]
+fn relocate_tails_handles_synchronous_prefix_eviction_during_growth() {
+    use crate::memory::ledger::{CacheKind, Value};
+
+    let mut definition = super::fixtures::tiny_definition();
+    definition.decoder.context_limit = 512;
+    let (mut domain, mut bindings) = super::fixtures::fixture_with_state_block_granules(
+        definition,
+        super::fixtures::limits(128, 2, false),
+        crate::platform::DeviceRequest::Backend(seismic::BackendName::Cpu),
+        1,
+    );
+    let history = domain.target_store.sole_history_domain().unwrap();
+    let slab_rows = domain.target_store.committed_rows(history).max(1);
+    let slabs_per_block = (domain.state_pool().block_bytes() / domain.state_pool().granule().max(1)).max(1) as usize;
+    // Fill block 0 (except 1 row off a page boundary) for `mid`, open `turn2`
+    // at `mid` while block 1 still has room, then let `turn1` fill block 1 up
+    // to `context_limit == 2 * slabs_per_block * slab_rows` for `full` so
+    // `free_rows == 0`, `free_granules == 0`, and no surplus block exists
+    // beyond `full` (forcing `grant_state_growth` to reclaim `CacheKind::Prefix`).
+    let mid_pos = slabs_per_block * slab_rows - 1;
+    let full_pos = 2 * slabs_per_block * slab_rows;
+    assert_eq!(full_pos, 512);
+
+    let advance_to = |domain: &mut ExecutorDomain<TestFamily>,
+                      mut bindings: StateBindings,
+                      req: RequestId,
+                      mut pos: usize,
+                      target: usize|
+     -> StateBindings {
+        while pos < target {
+            let step_rows = (target - pos).min(128);
+            let step = Operation::Forward {
+                request: req,
+                kind: WorkKind::Prefill,
+                tokens: vec![crate::TokenId(1); step_rows],
+                position: pos,
+                conditioning: None,
+                demand: crate::batching::Demand::NONE,
+                select: Vec::new(),
+                committed: step_rows,
+                prime: None,
+                front: Vec::new(),
+                chain: None,
+            };
+            let flight = submit_reserved_target(domain, bindings, vec![step]);
+            let (pending, next) = finish_one(domain, flight);
+            bindings = next;
+            domain
+                .reconcile(
+                    pending,
+                    PhysicalDecision {
+                        accepted_rows: step_rows,
+                        ahead: crate::AheadVerdict::default(),
+                    },
+                )
+                .unwrap();
+            pos += step_rows;
+        }
+        bindings
+    };
+
+    let turn1 = RequestId(950);
+    open(&mut domain, &mut bindings, turn1);
+    bindings = advance_to(&mut domain, bindings, turn1, 0, mid_pos);
+    let mid = domain.resume_state(turn1).expect("mid checkpoint");
+    // Advance `turn1` by 1 row first so `turn1` takes the remainder of `mid`'s
+    // partial last page in place (blocking `turn2`'s tail once `turn2` opens).
+    bindings = advance_to(&mut domain, bindings, turn1, mid_pos, mid_pos + 1);
+
+    // Turn 2 resumes at `mid` while block 1 still has room for its opening
+    // reservation, then `turn1` fills the rest of block 1 up to `context_limit`
+    // without allocating a third physical block.
+    let turn2 = RequestId(951);
+    domain
+        .install_input(turn2, PreparedModelInput::continuation_only())
+        .unwrap();
+    {
+        let unchained = domain.unchained(&mut bindings).expect("unchained");
+        assert!(
+            domain
+                .open_state(unchained, turn2, Some(&mid), mid_pos as u64)
+                .unwrap()
+                .is_empty()
+        );
+    }
+    drop(mid);
+
+    bindings = advance_to(&mut domain, bindings, turn1, mid_pos + 1, full_pos);
+    let full = domain.resume_state(turn1).expect("full checkpoint");
+    domain.close(turn1).unwrap();
+
+    // Register `full` as the sole evictable retained prefix.
+    let cached = std::rc::Rc::new(std::cell::RefCell::new(Some(full)));
+    let evictor_slot = cached.clone();
+    domain.register_prefix_evictor(std::rc::Rc::new(move || evictor_slot.borrow_mut().take().is_some()));
+    domain.settle_state();
+
+    assert!(
+        !domain.target_state(turn2).unwrap().blocked_tails().is_empty(),
+        "precondition: Turn 2's partial last page must be blocked by retained `full`"
+    );
+    assert_eq!(
+        domain.target_store.free_rows(history),
+        0,
+        "precondition: no free pages remain, so relocation growth must allocate a slab"
+    );
+    assert_eq!(
+        domain.state_pool().free_granules(),
+        0,
+        "precondition: no free pool granules remain, so relocation growth must allocate a physical block"
+    );
+    let ledger = domain.resources.ledgers().device().clone();
+    // Drain any non-prefix caches (e.g. `IdleClass` / `GraphSlots` left warm
+    // by Turn 1's prefills) so `CacheKind::Prefix` is the sole reclaimable
+    // cache when `grant_state_growth` runs under zero allocatable room.
+    ledger.reclaim_kinds(
+        u64::MAX,
+        crate::memory::ledger::ReliefBoundary::Idle,
+        |kind| kind != CacheKind::Prefix,
+    );
+    assert!(
+        ledger.estimate().cache_of(CacheKind::Prefix) > 0,
+        "precondition: `full`'s slabs must register as CacheKind::Prefix"
+    );
+    assert_eq!(
+        ledger.estimate().cache(),
+        ledger.estimate().cache_of(CacheKind::Prefix),
+        "precondition: CacheKind::Prefix must be the sole reclaimable cache"
+    );
+    domain.state_slabs.value_prefix(Value::NONE);
+
+    // Tighten physical budget to `allocated` (`allocatable == 0`), matching
+    // tight 12 GB VRAM so `grant_state_growth` inside `relocate_tails` must
+    // synchronously reclaim `CacheKind::Prefix` (evicting `full`).
+    let alloc = ledger.estimate().allocated();
+    let total = ledger.estimate().budget().max(alloc);
+    let at = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    ledger.read(
+        ledger.sampled(at),
+        crate::memory::supply::Reading::device(total, 0, NO_LAG),
+    );
+    assert_eq!(
+        ledger.estimate().allocatable(),
+        0,
+        "precondition: physical allocatable room must be zero"
+    );
+
+    let next_step = vec![forward(turn2, mid_pos)];
+    domain
+        .provision(&mut bindings, &next_step, None)
+        .expect("provision must succeed when synchronous prefix eviction unblocks the tail");
+    assert!(
+        cached.borrow().is_none(),
+        "synchronous prefix reclaim should have evicted `full`"
+    );
+    assert!(
+        domain.target_state(turn2).unwrap().blocked_tails().is_empty(),
+        "Turn 2's tail must be unblocked after provision"
+    );
+    let flight = submit_reserved_target(&mut domain, bindings, next_step);
+    let (pending, _bindings) = finish_one(&mut domain, flight);
+    domain.reconcile(pending, PhysicalDecision::rows(1)).unwrap();
+    assert_eq!(domain.resume_state(turn2).unwrap().target.position(), mid_pos + 1);
+}
+
+/// Companion regression: when `full` sits inside a multi-granule state pool
+/// block pinned by `turn2`, synchronous `CacheKind::Prefix` reclaim evicts
+/// `full` (unblocking `turn2`'s partial last page and freeing in-slab pages)
+/// without returning a whole block to the OS. `relocate_store_tails` must
+/// recognize the tail is now unblocked instead of failing with `Capacity`.
+#[test]
+fn relocate_tails_succeeds_when_prefix_eviction_unblocks_inside_pinned_block() {
+    use crate::memory::ledger::{CacheKind, Value};
+
+    let mut definition = super::fixtures::tiny_definition();
+    definition.decoder.context_limit = 1024;
+    let (mut domain, mut bindings) = super::fixtures::fixture_with_state_block_granules(
+        definition,
+        super::fixtures::limits(256, 2, false),
+        crate::platform::DeviceRequest::Backend(seismic::BackendName::Cpu),
+        4,
+    );
+    let history = domain.target_store.sole_history_domain().unwrap();
+    let slab_rows = domain.target_store.committed_rows(history).max(1);
+    let slabs_per_block = (domain.state_pool().block_bytes() / domain.state_pool().granule().max(1)).max(1) as usize;
+    assert!(
+        slabs_per_block >= 4,
+        "precondition: multi-granule state pool block required"
+    );
+    // `mid` pins slab 0 of block 0 at row 1 (off a page boundary); `turn2`
+    // opens at `mid` while block 0 still has room, then `turn1` fills every
+    // remaining slab of block 0 up to `context_limit == slabs_per_block * slab_rows`
+    // so `free_rows == 0`, `free_granules == 0`, and zero surplus block 1 exists,
+    // while evicting `full` cannot vacate block 0.
+    let mid_pos = 1usize;
+    let full_pos = slabs_per_block * slab_rows;
+    assert_eq!(full_pos, 1024);
+
+    let advance_to = |domain: &mut ExecutorDomain<TestFamily>,
+                      mut bindings: StateBindings,
+                      req: RequestId,
+                      mut pos: usize,
+                      target: usize|
+     -> StateBindings {
+        while pos < target {
+            let step_rows = (target - pos).min(256);
+            let step = Operation::Forward {
+                request: req,
+                kind: WorkKind::Prefill,
+                tokens: vec![crate::TokenId(1); step_rows],
+                position: pos,
+                conditioning: None,
+                demand: crate::batching::Demand::NONE,
+                select: Vec::new(),
+                committed: step_rows,
+                prime: None,
+                front: Vec::new(),
+                chain: None,
+            };
+            let flight = submit_reserved_target(domain, bindings, vec![step]);
+            let (pending, next) = finish_one(domain, flight);
+            bindings = next;
+            domain
+                .reconcile(
+                    pending,
+                    PhysicalDecision {
+                        accepted_rows: step_rows,
+                        ahead: crate::AheadVerdict::default(),
+                    },
+                )
+                .unwrap();
+            pos += step_rows;
+        }
+        bindings
+    };
+
+    let turn1 = RequestId(952);
+    open(&mut domain, &mut bindings, turn1);
+    bindings = advance_to(&mut domain, bindings, turn1, 0, mid_pos);
+    let mid = domain.resume_state(turn1).expect("mid checkpoint");
+    // Advance `turn1` by 1 row first so `turn1` takes the remainder of `mid`'s
+    // partial last page in place (blocking `turn2`'s tail once `turn2` opens).
+    bindings = advance_to(&mut domain, bindings, turn1, mid_pos, mid_pos + 1);
+
+    let turn2 = RequestId(953);
+    let page_rows = domain.target_store.history_page_rows(history);
+    domain
+        .install_input(turn2, PreparedModelInput::continuation_only())
+        .unwrap();
+    {
+        let unchained = domain.unchained(&mut bindings).expect("unchained");
+        assert!(
+            domain
+                .open_state(unchained, turn2, Some(&mid), page_rows as u64)
+                .unwrap()
+                .is_empty()
+        );
+    }
+    drop(mid);
+
+    bindings = advance_to(&mut domain, bindings, turn1, mid_pos + 1, full_pos);
+    let full = domain.resume_state(turn1).expect("full checkpoint");
+    domain.close(turn1).unwrap();
+
+    let cached = std::rc::Rc::new(std::cell::RefCell::new(Some(full)));
+    let evictor_slot = cached.clone();
+    domain.register_prefix_evictor(std::rc::Rc::new(move || evictor_slot.borrow_mut().take().is_some()));
+    domain.settle_state();
+
+    assert!(!domain.target_state(turn2).unwrap().blocked_tails().is_empty());
+    assert_eq!(domain.target_store.free_rows(history), 0);
+    assert_eq!(domain.state_pool().free_granules(), 0);
+    let ledger = domain.resources.ledgers().device().clone();
+    ledger.reclaim_kinds(
+        u64::MAX,
+        crate::memory::ledger::ReliefBoundary::Idle,
+        |kind| kind != CacheKind::Prefix,
+    );
+    assert!(ledger.estimate().cache_of(CacheKind::Prefix) > 0);
+    assert_eq!(ledger.estimate().cache(), ledger.estimate().cache_of(CacheKind::Prefix));
+    domain.state_slabs.value_prefix(Value::NONE);
+
+    // Tighten budget to `held_now` (`free == 0`), matching realistic tight
+    // VRAM where committed + prefix fills the budget: `pool_shortfall` is at
+    // most `CacheKind::Prefix` (3 granules), so `try_admit` invokes
+    // `make_prefix_reclaimer`, evicting `full` inside pinned block 0.
+    let est = ledger.estimate();
+    let held_now = est.budget().saturating_sub(est.free());
+    let supply_free = held_now.saturating_sub(est.allocated());
+    let total = est.budget().max(held_now);
+    let at = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    ledger.read(
+        ledger.sampled(at),
+        crate::memory::supply::Reading::device(total, supply_free, NO_LAG),
+    );
+    assert_eq!(ledger.estimate().free(), 0);
+
+    let next_step = vec![forward(turn2, mid_pos)];
+    domain
+        .provision(&mut bindings, &next_step, None)
+        .expect("provision must succeed once prefix eviction unblocks turn2 inside block 0");
+    assert!(cached.borrow().is_none());
+    assert!(domain.target_state(turn2).unwrap().blocked_tails().is_empty());
+    let flight = submit_reserved_target(&mut domain, bindings, next_step);
+    let (pending, _bindings) = finish_one(&mut domain, flight);
+    domain.reconcile(pending, PhysicalDecision::rows(1)).unwrap();
+    assert_eq!(domain.resume_state(turn2).unwrap().target.position(), mid_pos + 1);
+}
+
+/// Sibling regression in `grant_state_growth`: when a fresh request needs a
+/// slab under zero allocatable room and synchronous `CacheKind::Prefix` reclaim
+/// evicts a retained prefix inside a pinned multi-granule block (freeing pages
+/// inside the existing block without returning a whole block to the OS),
+/// `grant_state_growth` must re-evaluate `store_growth_alloc_bytes` after
+/// `reserve` fails and satisfy the demand from the freed in-block slabs.
+#[test]
+fn grant_state_growth_reuses_slabs_freed_by_prefix_eviction_inside_pinned_block() {
+    use crate::memory::ledger::{CacheKind, Value};
+
+    let mut definition = super::fixtures::tiny_definition();
+    definition.decoder.context_limit = 1024;
+    let (mut domain, mut bindings) = super::fixtures::fixture_with_state_block_granules(
+        definition,
+        super::fixtures::limits(256, 2, false),
+        crate::platform::DeviceRequest::Backend(seismic::BackendName::Cpu),
+        4,
+    );
+    let history = domain.target_store.sole_history_domain().unwrap();
+    let slab_rows = domain.target_store.committed_rows(history).max(1);
+    let slabs_per_block = (domain.state_pool().block_bytes() / domain.state_pool().granule().max(1)).max(1) as usize;
+    assert!(slabs_per_block >= 4);
+
+    // Advance `turn1` to an aligned page boundary inside slab 0, open `turn2`
+    // there while block 0 still has room, then let `turn1` fill every slab of
+    // block 0 up to `context_limit == slabs_per_block * slab_rows` so `turn2`
+    // pins slab 0 while `full` holds slabs `1..slabs_per_block` as
+    // `CacheKind::Prefix` with zero surplus block 1 allocated.
+    let page_rows = domain.target_store.history_page_rows(history);
+    let full_pos = slabs_per_block * slab_rows;
+    assert_eq!(full_pos, 1024);
+    let advance_to = |domain: &mut ExecutorDomain<TestFamily>,
+                      mut bindings: StateBindings,
+                      req: RequestId,
+                      mut pos: usize,
+                      target: usize|
+     -> StateBindings {
+        while pos < target {
+            let step_rows = (target - pos).min(256);
+            let step = Operation::Forward {
+                request: req,
+                kind: WorkKind::Prefill,
+                tokens: vec![crate::TokenId(1); step_rows],
+                position: pos,
+                conditioning: None,
+                demand: crate::batching::Demand::NONE,
+                select: Vec::new(),
+                committed: step_rows,
+                prime: None,
+                front: Vec::new(),
+                chain: None,
+            };
+            let flight = submit_reserved_target(domain, bindings, vec![step]);
+            let (pending, next) = finish_one(domain, flight);
+            bindings = next;
+            domain
+                .reconcile(
+                    pending,
+                    PhysicalDecision {
+                        accepted_rows: step_rows,
+                        ahead: crate::AheadVerdict::default(),
+                    },
+                )
+                .unwrap();
+            pos += step_rows;
+        }
+        bindings
+    };
+
+    let turn1 = RequestId(954);
+    open(&mut domain, &mut bindings, turn1);
+    bindings = advance_to(&mut domain, bindings, turn1, 0, page_rows);
+    let at_page = domain.resume_state(turn1).expect("page-aligned checkpoint");
+
+    let turn2 = RequestId(955);
+    domain
+        .install_input(turn2, PreparedModelInput::continuation_only())
+        .unwrap();
+    {
+        let unchained = domain.unchained(&mut bindings).expect("unchained");
+        assert!(
+            domain
+                .open_state_at(unchained, turn2, Some((&at_page, page_rows)), page_rows as u64)
+                .unwrap()
+                .is_empty()
+        );
+    }
+    drop(at_page);
+
+    bindings = advance_to(&mut domain, bindings, turn1, page_rows, full_pos);
+    let full = domain.resume_state(turn1).expect("full checkpoint");
+    domain.close(turn1).unwrap();
+
+    let cached = std::rc::Rc::new(std::cell::RefCell::new(Some(full)));
+    let evictor_slot = cached.clone();
+    domain.register_prefix_evictor(std::rc::Rc::new(move || evictor_slot.borrow_mut().take().is_some()));
+    domain.settle_state();
+
+    assert!(
+        domain.target_state(turn2).unwrap().blocked_tails().is_empty(),
+        "precondition: aligned boundary has no blocked tail"
+    );
+    assert_eq!(domain.target_store.free_rows(history), 0);
+    assert_eq!(domain.state_pool().free_granules(), 0);
+    let ledger = domain.resources.ledgers().device().clone();
+    ledger.reclaim_kinds(
+        u64::MAX,
+        crate::memory::ledger::ReliefBoundary::Idle,
+        |kind| kind != CacheKind::Prefix,
+    );
+    assert!(ledger.estimate().cache_of(CacheKind::Prefix) > 0);
+    assert_eq!(ledger.estimate().cache(), ledger.estimate().cache_of(CacheKind::Prefix));
+    domain.state_slabs.value_prefix(Value::NONE);
+
+    let est = ledger.estimate();
+    let held_now = est.budget().saturating_sub(est.free());
+    let supply_free = held_now.saturating_sub(est.allocated());
+    let total = est.budget().max(held_now);
+    let at = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    ledger.read(
+        ledger.sampled(at),
+        crate::memory::supply::Reading::device(total, supply_free, NO_LAG),
+    );
+    assert_eq!(ledger.estimate().free(), 0);
+
+    let demand = [RowDemand {
+        domain: history,
+        rows: page_rows,
+    }];
+    domain
+        .grant_state_growth(&mut bindings, false, &demand, &[], 0)
+        .expect("grant_state_growth must succeed using pages freed inside pinned block 0");
+    assert!(cached.borrow().is_none());
+    assert!(domain.target_store.free_rows(history) >= demand[0].rows);
+}
+
+/// Regression (#556): when a finished long-context turn retains prefix slabs
+/// beyond `RequestSlot` while `bank_free == 0` (tight VRAM), `StateSlabs::settle`
+/// must STILL register those already-allocated pool slabs as `CacheKind::Prefix`
+/// (with `make_prefix_reclaimer`) instead of stranding them in `Holding::Pool`
+/// as un-reclaimable `dev_spare_cache`, AND a mandatory 1-place `open_group`
+/// (`claim_group_class`, `places == min_places == 1`) must synchronously reclaim
+/// `CacheKind::Prefix` (and spend guarantee room if needed) instead of refusing
+/// with `claim_group_class ledger admission refused`.
+#[test]
+fn settle_under_zero_bank_free_registers_prefix_and_mandatory_open_group_reclaims_it() {
+    use crate::memory::ledger::{CacheKind, Value};
+
+    let mut definition = super::fixtures::tiny_definition();
+    definition.decoder.context_limit = 65536;
+    let (mut domain, mut bindings) = super::fixtures::fixture_with_state_block_granules(
+        definition,
+        super::fixtures::limits(512, 2, false),
+        crate::platform::DeviceRequest::Backend(seismic::BackendName::Cpu),
+        1,
+    );
+    let history = domain.target_store.sole_history_domain().unwrap();
+    let slab_rows = domain.target_store.committed_rows(history).max(1);
+    let target_rows = slab_rows * 6;
+
+    // 1. Run Turn 1 across multiple state slabs so `backed > RequestSlot`, then
+    //    retain a prefix checkpoint and close Turn 1 under `bank_free == 0`.
+    let turn1 = RequestId(960);
+    open(&mut domain, &mut bindings, turn1);
+    let mut pos = 0usize;
+    while pos < target_rows {
+        let step_rows = (target_rows - pos).min(512);
+        let step = Operation::Forward {
+            request: turn1,
+            kind: WorkKind::Prefill,
+            tokens: vec![crate::TokenId(1); step_rows],
+            position: pos,
+            conditioning: None,
+            demand: crate::batching::Demand::NONE,
+            select: Vec::new(),
+            committed: step_rows,
+            prime: None,
+            front: Vec::new(),
+            chain: None,
+        };
+        let flight = submit_reserved_target(&mut domain, bindings, vec![step]);
+        let (pending, next) = finish_one(&mut domain, flight);
+        bindings = next;
+        domain
+            .reconcile(
+                pending,
+                PhysicalDecision {
+                    accepted_rows: step_rows,
+                    ahead: crate::AheadVerdict::default(),
+                },
+            )
+            .unwrap();
+        pos += step_rows;
+    }
+    let retained = domain.resume_state(turn1).expect("retained checkpoint");
+    let cached = std::rc::Rc::new(std::cell::RefCell::new(Some(retained)));
+    let evictor_slot = cached.clone();
+    domain.register_prefix_evictor(std::rc::Rc::new(move || evictor_slot.borrow_mut().take().is_some()));
+
+    // Tighten budget BEFORE closing Turn 1 so `bank_free() == 0` when
+    // `domain.close(turn1)` runs `StateSlabs::settle` (matching a tight 24 GiB
+    // GPU with a discrete cache reserve band).
+    let ledger = domain.resources.ledgers().device().clone();
+    let reserve = 128 * 1024 * 1024;
+    let est_before = ledger.estimate();
+    let budget_tight = est_before.allocated().saturating_add(reserve / 2);
+    let at = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    ledger.read(
+        ledger.sampled(at),
+        crate::memory::supply::Reading::device(budget_tight, budget_tight.saturating_sub(est_before.allocated()), NO_LAG)
+            .with_cache_reserve(reserve)
+            .with_reserve_policy(crate::memory::supply::DiscreteCacheReservePolicy::Fixed),
+    );
+    assert_eq!(ledger.estimate().bank_free(), 0, "precondition: bank_free must be 0");
+
+    // Close Turn 1 and detach any warm IdleClass, then drain genuine unreferenced
+    // spare slabs so only retained prefix slabs remain in VRAM.
+    domain.close(turn1).unwrap();
+    domain.release_idle_class_now().unwrap();
+    domain.settle_state();
+    ledger.reclaim_kinds(
+        u64::MAX,
+        crate::memory::ledger::ReliefBoundary::Idle,
+        |kind| kind == CacheKind::Spare,
+    );
+    domain.settle_state();
+
+    let after_close = ledger.estimate();
+    assert!(
+        after_close.cache_of(CacheKind::Prefix) > 0,
+        "StateSlabs::settle under bank_free==0 must register retained prefix slabs as CacheKind::Prefix (got prefix={}, spare={})",
+        after_close.cache_of(CacheKind::Prefix),
+        after_close.cache_of(CacheKind::Spare),
+    );
+    assert_eq!(
+        after_close.cache_of(CacheKind::Spare),
+        0,
+        "retained prefix slabs must not strand in Holding::Pool as un-reclaimable dev_spare_cache"
+    );
+    domain.state_slabs.value_prefix(Value::NONE);
+
+    // Configure a mandatory 1-place elastic prefill arena matching a production
+    // model's prompt-group requirement (`on_device > 0` for `places = 1`).
+    let prefix_before = after_close.cache_of(CacheKind::Prefix);
+    domain.with_family_mut(|f| f.prefill_arena_bytes = prefix_before);
+
+    // 2. Open Turn 2 and require a mandatory 1-place prefill group (`512` rows >
+    //    `VERIFY_ROWS`) while uncached `free()` is strictly smaller than the
+    //    group's device demand (so ONLY reclaiming `CacheKind::Prefix` lets
+    //    `claim_group_class` succeed).
+    //    Restore non-reserve headroom while opening Turn 2's initial state slab
+    //    so proactive discrete-reserve admission reclaim (`#413`) does not
+    //    evict Turn 1's retained `CacheKind::Prefix` before `open_group` runs;
+    //    the reading below then tightens `free() < on_device <= free() + prefix`.
+    let at_open = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let open_alloc = ledger.estimate().allocated();
+    let open_budget = open_alloc.saturating_add(reserve * 2);
+    ledger.read(
+        ledger.sampled(at_open),
+        crate::memory::supply::Reading::device(open_budget, open_budget.saturating_sub(open_alloc), NO_LAG),
+    );
+    let turn2 = RequestId(961);
+    domain
+        .install_input(turn2, PreparedModelInput::continuation_only())
+        .unwrap();
+    {
+        let unchained = domain.unchained(&mut bindings).expect("unchained");
+        assert!(domain.open_state(unchained, turn2, None, 1).unwrap().is_empty());
+    }
+    let prefill_op = Operation::Forward {
+        request: turn2,
+        kind: WorkKind::Prefill,
+        tokens: vec![crate::TokenId(2); 512],
+        position: 0,
+        conditioning: None,
+        demand: crate::batching::Demand::NONE,
+        select: Vec::new(),
+        committed: 512,
+        prime: None,
+        front: Vec::new(),
+        chain: None,
+    };
+    let device = domain.domain.device().clone();
+    let demand = super::state::class_demand(
+        &domain.execution,
+        &domain.resources,
+        &*domain.family,
+        &device,
+        1,
+        Some(512),
+    )
+    .unwrap();
+    let (on_device, _) = domain.resources.ledgers().placed(&device, demand);
+    let est = ledger.estimate();
+    let prefix_before = est.cache_of(CacheKind::Prefix);
+    assert!(on_device > 0 && prefix_before > 0);
+
+    // Set budget so `free < on_device` while `free + prefix_before >= on_device`.
+    let held_now = est.budget().saturating_sub(est.free());
+    let base = held_now.max(est.allocated());
+    let target_budget = base
+        .saturating_sub(prefix_before)
+        .saturating_add(on_device)
+        .saturating_add(64 * 1024);
+    let supply_free = target_budget.saturating_sub(est.allocated());
+    let at2 = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    ledger.read(
+        ledger.sampled(at2),
+        crate::memory::supply::Reading::device(target_budget.max(est.allocated()), supply_free, NO_LAG),
+    );
+    assert!(
+        ledger.estimate().free() < on_device,
+        "precondition: uncached free ({}) must be below 1-place on_device ({on_device})",
+        ledger.estimate().free()
+    );
+
+    domain
+        .open_group(&mut bindings, &[prefill_op])
+        .expect("mandatory 1-place open_group must synchronously reclaim CacheKind::Prefix");
+    assert!(
+        cached.borrow().is_none(),
+        "mandatory 1-place open_group must invoke prefix_evictor to reclaim CacheKind::Prefix"
+    );
+    assert!(
+        domain.group_class.is_some(),
+        "open_group must succeed and hold active group_class after prefix reclaim"
+    );
+    domain.close(turn2).unwrap();
+}
+
+/// Issue #556 (Root Cause #6 + undersized `IdleClass` upgrade):
+/// 1. `fitting_prefill_rows(2048)` keeps full `2048` when device room suffices,
+///    steps down to the largest sealed row bucket (`1024`, `512`, ...) that
+///    fits when room is tight, and floors at `VERIFY_ROWS` (`16`, 0 arena)
+///    when room is smaller than the smallest prefill bucket.
+/// 2. `smaller_prefill_rows` returns a strictly smaller bucket on a mandatory
+///    1-place prefill capacity refusal and `None` at `<= VERIFY_ROWS`.
+/// 3. Upgrading a warm undersized `IdleClass` (e.g. `64`-row arena) to a
+///    larger bucket (`512`-row arena) releases the old `IdleClass` BEFORE
+///    claiming the new arena so `free + old_arena >= new_arena` succeeds even
+///    when `free < new_arena`.
+#[test]
+fn fitting_prefill_rows_steps_down_to_sealed_bucket_and_upgrades_idle_arena_without_doubling() {
+    let mut definition = super::fixtures::tiny_definition();
+    definition.decoder.context_limit = 2048;
+    let (mut domain, mut bindings) = super::fixtures::fixture_with_state_block_granules(
+        definition,
+        super::fixtures::limits(2048, 1, false),
+        crate::platform::DeviceRequest::Backend(seismic::BackendName::Cpu),
+        1,
+    );
+    let per_row: u64 = 256 * 1024; // 256 KiB/row -> 2048=512 MiB, 1024=256 MiB, 512=128 MiB, 64=16 MiB, 32=8 MiB
+    domain.with_family_mut(|f| f.prefill_arena_bytes_per_row = per_row);
+
+    let ledger = domain.resources.ledgers().device().clone();
+    let set_free = |target_free: u64, tick: u64| {
+        let est = ledger.estimate();
+        let held_now = est.budget().saturating_sub(est.free());
+        let base = held_now.max(est.allocated());
+        let budget = base.saturating_add(target_free);
+        let supply_free = budget.saturating_sub(est.allocated());
+        let at = std::time::Instant::now() + std::time::Duration::from_secs(tick);
+        ledger.read(
+            ledger.sampled(at),
+            crate::memory::supply::Reading::device(budget, supply_free, NO_LAG),
+        );
+    };
+
+    // 1. Plenty of room (> 512 MiB): preserves full 2048 rows (zero regression).
+    set_free(600 * 1024 * 1024, 10);
+    assert_eq!(domain.fitting_prefill_rows(2048), 2048);
+
+    // 2. Tight room (350 MiB < 512 MiB for 2048, >= 256 MiB for 1024): steps to 1024.
+    set_free(350 * 1024 * 1024, 20);
+    assert_eq!(domain.fitting_prefill_rows(2048), 1024);
+
+    // 3. Very tight room (140 MiB): steps to 512 (128 MiB).
+    set_free(140 * 1024 * 1024, 30);
+    assert_eq!(domain.fitting_prefill_rows(2048), 512);
+
+    // 4. Razor-tight room (4 MiB < 8 MiB for 32): steps to VERIFY_ROWS (16, 0 arena).
+    set_free(4 * 1024 * 1024, 40);
+    assert_eq!(
+        domain.fitting_prefill_rows(2048),
+        magnitude_kernels::constants::VERIFY_ROWS as usize
+    );
+
+    // 5. Reactive `smaller_prefill_rows` on a refused 1024-row prefill op.
+    let req = RequestId(970);
+    let make_op = |rows: usize| Operation::Forward {
+        request: req,
+        kind: WorkKind::Prefill,
+        tokens: vec![crate::TokenId(1); rows],
+        position: 0,
+        conditioning: None,
+        demand: crate::batching::Demand::NONE,
+        select: Vec::new(),
+        committed: rows,
+        prime: None,
+        front: Vec::new(),
+        chain: None,
+    };
+    set_free(140 * 1024 * 1024, 50);
+    assert_eq!(
+        domain.smaller_prefill_rows(&[make_op(1024)], 140 * 1024 * 1024),
+        Some(512)
+    );
+    assert_eq!(
+        domain.smaller_prefill_rows(
+            &[make_op(magnitude_kernels::constants::VERIFY_ROWS as usize)],
+            4 * 1024 * 1024,
+        ),
+        None
+    );
+
+    // 6. Undersized warm `IdleClass` upgrade without `old + new` VRAM doubling:
+    //    open 64-row arena (16 MiB), close into `IdleClass`, tighten budget so
+    //    `free < 128 MiB` while `free + 16 MiB >= 128 MiB`, then open 512-row
+    //    arena (128 MiB) -> must release warm 16 MiB `IdleClass` first and succeed.
+    domain
+        .install_input(req, PreparedModelInput::continuation_only())
+        .unwrap();
+    {
+        let unchained = domain.unchained(&mut bindings).expect("unchained");
+        assert!(domain.open_state(unchained, req, None, 64).unwrap().is_empty());
+    }
+    set_free(200 * 1024 * 1024, 60);
+    domain.open_group(&mut bindings, &[make_op(64)]).unwrap();
+    domain.close_group().unwrap();
+    assert_eq!(domain.idle_class.held_arena_bytes(), 64 * per_row);
+
+    // Hold a 16 MiB fake allocation on the ledger? No — `IdleClass` holds a
+    // `CacheKind::GraphSlots` claim for 16 MiB (its `fit_allocated` is 0 on
+    // `TestFamily` because `TestFamily::hold_group` allocates no real tensor,
+    // so verify `idle_class` is released when upgrading from 64 -> 512).
+    set_free(128 * 1024 * 1024 + 64 * 1024, 70);
+    domain.open_group(&mut bindings, &[make_op(512)]).unwrap();
+    assert_eq!(
+        domain.group_class.as_ref().expect("upgraded group_class").arena_bytes,
+        512 * per_row
+    );
+    assert_eq!(
+        domain.idle_class.held_places(),
+        None,
+        "undersized warm IdleClass must be released before upgrading arena"
+    );
+    domain.close(req).unwrap();
+}
+
+/// Issue #568 Pillar 3 (Runtime `max_allocation_bytes` governance):
+/// `ExecutorDomain::fitting_prefill_rows_for_room` must enforce
+/// `arena <= device.info().limits().max_allocation.bytes()` even when total
+/// `device_room` is unlimited, stepping down to the largest bucket whose arena
+/// fits a single allocation (and flooring at `VERIFY_ROWS` when even 32 rows
+/// would exceed `max_allocation_bytes`).
+#[test]
+fn fitting_prefill_rows_enforces_max_allocation_bytes_even_with_unlimited_room() {
+    let mut definition = super::fixtures::tiny_definition();
+    definition.decoder.context_limit = 2048;
+    let (mut domain, _bindings) = super::fixtures::fixture_with_state_block_granules(
+        definition,
+        super::fixtures::limits(2048, 1, false),
+        crate::platform::DeviceRequest::Backend(seismic::BackendName::Cpu),
+        1,
+    );
+    let max_alloc = domain.domain.device().info().limits().max_allocation.bytes();
+    assert!(max_alloc < u64::MAX, "CPU max_allocation must be finite ({max_alloc})");
+
+    // 512 * per_row <= max_alloc < 576 * per_row (next row_class above 512).
+    let per_row_512 = max_alloc / 550;
+    assert!(512u64.saturating_mul(per_row_512) <= max_alloc);
+    assert!(576u64.saturating_mul(per_row_512) > max_alloc);
+    domain.with_family_mut(|f| f.prefill_arena_bytes_per_row = per_row_512);
+    assert_eq!(
+        domain.fitting_prefill_rows_for_room(2048, u64::MAX, true),
+        512,
+        "unlimited device_room must still step down to 512 when larger buckets exceed max_allocation"
+    );
+
+    // Even 32 rows exceeds max_alloc -> floors at VERIFY_ROWS (16, 0 arena).
+    let per_row_huge = max_alloc / 10;
+    assert!(32u64.saturating_mul(per_row_huge) > max_alloc);
+    domain.with_family_mut(|f| f.prefill_arena_bytes_per_row = per_row_huge);
+    assert_eq!(
+        domain.fitting_prefill_rows_for_room(2048, u64::MAX, true),
+        magnitude_kernels::constants::VERIFY_ROWS as usize,
+        "when even 32 rows exceeds max_allocation, must floor cleanly at VERIFY_ROWS"
+    );
+}
+
+/// Closing or evicting a request referenced by a pipelined `Queue::Successor`
+/// must conclude/orphan the successor first so `queue` becomes empty,
+/// `queue_pinned` clears, and its `ExpertStep` completes (`steps_idle() == true`)
+/// instead of stranding a running step behind a retired/dormant request.
+/// Refused calls (in-flight predecessor or invalid peer in `release_state`)
+/// must leave the queued successor intact.
+#[test]
+fn close_and_release_state_conclude_queued_successor_and_free_running_steps() {
+    // 1. `close(request)` concludes a pending `Queue::Successor` and completes
+    //    its `ExpertStep` so `steps_idle()` returns `true`.
+    {
+        let (mut domain, mut bindings) = fixture_with(None, true, false);
+        let request = RequestId(980);
+        open(&mut domain, &mut bindings, request);
+
+        let successor_step = crate::experts::ExpertStep::unwatched();
+        let steps_idle = successor_step.idle_probe();
+        assert!(!steps_idle(), "live unwatched ExpertStep holds Steps::running == 1");
+        EXPERT_STEPS.with(|steps| {
+            let mut q = steps.borrow_mut();
+            q.clear();
+            q.push_back(None);
+            q.push_back(Some(successor_step));
+        });
+        let _bindings = queue_lookahead(&mut domain, bindings, request);
+        assert_eq!(domain.queued_steps(), 1);
+        assert!(domain.queue_pinned.get());
+        assert!(!steps_idle(), "queued successor keeps Steps::running == 1 until orphaned");
+
+        domain.close(request).unwrap();
+        assert!(domain.queue.is_empty(), "close() must conclude Queue::Successor");
+        assert!(!domain.queue_pinned.get(), "close() must clear queue_pinned");
+        assert!(steps_idle(), "close() must orphan Queue::Successor so steps_idle() becomes true");
+    }
+
+    // 2. `close(request)` while predecessor flight is still in flight refuses
+    //    without disturbing `Queue::Successor`.
+    {
+        let control = PendingControl::default();
+        let (mut domain, mut bindings) = fixture_with(Some(control.clone()), true, false);
+        let request = RequestId(981);
+        open(&mut domain, &mut bindings, request);
+        domain.plan_successors(vec![prefill(request, 1)]);
+        let flight = submit_reserved_target(&mut domain, bindings, vec![prefill(request, 0)]);
+        assert_eq!(domain.queued_steps(), 1);
+        let err = domain.close(request).unwrap_err();
+        assert!(err.contains("unresolved work"), "unexpected error: {err}");
+        assert_eq!(domain.queued_steps(), 1, "refused close() must preserve Queue::Successor");
+        control.resolve(Ok(()));
+        let (pending, _bindings) = finish_one(&mut domain, flight);
+        domain.reconcile(pending, PhysicalDecision::rows(1)).unwrap();
+        domain.close(request).unwrap();
+        assert!(domain.queue.is_empty());
+    }
+
+    // 3. `release_state(&[request])` concludes `Queue::Successor`, while an
+    //    atomically rejected `release_state(&[request, missing])` preserves it.
+    {
+        let (mut domain, mut bindings) = fixture_with(None, true, false);
+        let request = RequestId(982);
+        let missing = RequestId(983);
+        open(&mut domain, &mut bindings, request);
+
+        let successor_step = crate::experts::ExpertStep::unwatched();
+        let steps_idle = successor_step.idle_probe();
+        EXPERT_STEPS.with(|steps| {
+            let mut q = steps.borrow_mut();
+            q.clear();
+            q.push_back(None);
+            q.push_back(Some(successor_step));
+        });
+        let _bindings = queue_lookahead(&mut domain, bindings, request);
+        assert!(!steps_idle());
+
+        let err = domain.release_state(&[request, missing]).unwrap_err();
+        assert!(err.contains("no installed input"), "unexpected error: {err}");
+        assert_eq!(
+            domain.queued_steps(),
+            1,
+            "rejected release_state must not conclude Queue::Successor"
+        );
+        assert!(!steps_idle());
+
+        domain.release_state(&[request]).unwrap();
+        assert!(domain.queue.is_empty(), "release_state() must conclude Queue::Successor");
+        assert!(!domain.queue_pinned.get());
+        assert!(steps_idle(), "release_state() must release Steps::running");
+    }
+
+    // 4. Multi-request batch `[R1, R2]`: closing `R1` concludes the shared
+    //    `Queue::Successor` before dropping `R1`'s state, while `R2` remains
+    //    resident and can continue cleanly.
+    {
+        let (mut domain, mut bindings) = fixture_with(None, true, false);
+        let (r1, r2) = (RequestId(984), RequestId(985));
+        open(&mut domain, &mut bindings, r1);
+        open(&mut domain, &mut bindings, r2);
+        domain.plan_successors(vec![prefill(r1, 1), prefill(r2, 1)]);
+        let flight = submit_reserved_target(&mut domain, bindings, vec![prefill(r1, 0), prefill(r2, 0)]);
+        assert_eq!(domain.queued_steps(), 1);
+        let (outcomes, bindings) = domain.finish_target(flight).unwrap();
+        for pending in outcomes {
+            domain.reconcile(pending, PhysicalDecision::rows(1)).unwrap();
+        }
+        assert_eq!(domain.queued_steps(), 1);
+
+        domain.close(r1).unwrap();
+        assert!(domain.queue.is_empty(), "closing R1 must conclude shared Queue::Successor");
+        assert_eq!(domain.resume_state(r2).unwrap().target.position(), 1);
+
+        let flight = submit_reserved_target(&mut domain, bindings, vec![prefill(r2, 1)]);
+        let (pending, _bindings) = finish_one(&mut domain, flight);
+        domain.reconcile(pending, PhysicalDecision::rows(1)).unwrap();
+        assert_eq!(domain.resume_state(r2).unwrap().target.position(), 2);
+        domain.close(r2).unwrap();
+    }
+}
+
+/// Regression test for the `ReclaimOutcome::Pending` livelock in
+/// `Service::make_resident -> ExecutorDomain::open_state_at`:
+/// when a pending `Queue::Successor` holds an active `ExpertStep`
+/// (`steps_idle() == false`) and a new request's `open_state_at()` fails
+/// `device().reserve(...)` with `DomainError::Capacity(_)`, `open_state_at()`
+/// must have concluded `Queue::Successor` BEFORE `reserve()` so synchronous
+/// `CacheKind::Bank` (`SyncReclaim`) relief observes `steps_idle() == true`
+/// and reclaims bank bytes instead of returning `Pending` forever.
+#[test]
+fn open_state_at_concludes_queued_successor_before_capacity_refusal() {
+    use crate::memory::ledger::{CacheKind, Relief};
+    use std::sync::Arc;
+
+    let (mut domain, mut bindings) = banked_with(seismic::BackendName::Cpu, 4, 4, true);
+    let r1 = RequestId(990);
+    let r2 = RequestId(991);
+    open(&mut domain, &mut bindings, r1);
+
+    let successor_step = crate::experts::ExpertStep::unwatched();
+    let steps_idle: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(successor_step.idle_probe());
+    domain
+        .family
+        .bank
+        .as_ref()
+        .expect("banked fixture holds FakeBank")
+        .set_steps_idle_probe(Arc::clone(&steps_idle));
+    EXPERT_STEPS.with(|steps| {
+        let mut q = steps.borrow_mut();
+        q.clear();
+        q.push_back(None);
+        q.push_back(Some(successor_step));
+    });
+    let mut bindings = queue_lookahead(&mut domain, bindings, r1);
+    assert_eq!(domain.queued_steps(), 1);
+    assert!(domain.queue_pinned.get());
+    assert!(!steps_idle(), "queued successor must hold Steps::running == 1");
+
+    // Tighten device budget so free == 0 while `CacheKind::Bank` holds 3
+    // reclaimable slots above its 1-slot floor.
+    let ledger = domain.resources.ledgers().device().clone();
+    assert!(
+        ledger.estimate().cache_of(CacheKind::Bank) > 0,
+        "banked fixture must hold reclaimable CacheKind::Bank above floor"
+    );
+    let est = ledger.estimate();
+    let held_now = est.budget().saturating_sub(est.free());
+    let budget = held_now.max(est.allocated());
+    let supply_free = budget.saturating_sub(est.allocated());
+    let at = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    ledger.read(
+        ledger.sampled(at),
+        crate::memory::supply::Reading::device(budget, supply_free, NO_LAG),
+    );
+    assert_eq!(ledger.estimate().free(), 0, "device must have zero free room before Bank relief");
+
+    // Sanity check: while `Queue::Successor` is un-orphaned (`!steps_idle()`),
+    // `SyncReclaim` reports `Pending` and frees 0 bytes (reproducing the livelock).
+    let exhausted = std::collections::BTreeSet::new();
+    let pre_plan = domain
+        .plan_relief_excluding(ResourceKind::RequestState, 1, Relief::CacheOnly, &exhausted)
+        .expect("Bank cache covers relief plan");
+    let pre_owed = domain.execute_relief(pre_plan);
+    assert!(
+        pre_owed.pending && pre_owed.reclaimed == 0,
+        "before open_state_at concludes Queue::Successor, SyncReclaim must report Pending: {pre_owed:?}"
+    );
+
+    // Attempt to open `r2` with rows that require reclaiming `CacheKind::Bank`.
+    domain
+        .install_input(r2, PreparedModelInput::continuation_only())
+        .unwrap();
+    let open_rows = domain.execution.resources().target_state().context_rows as u64;
+    let open_err = {
+        let unchained = domain.unchained(&mut bindings).expect("no active chain");
+        domain
+            .open_state_at(unchained, r2, None, open_rows)
+            .expect_err("zero free room must return Capacity until Bank relief runs")
+    };
+    let DomainError::Capacity(capacity) = open_err else {
+        panic!("expected DomainError::Capacity, got {open_err:?}");
+    };
+
+    // Core invariant: even though `reserve()` failed with `Capacity`,
+    // `open_state_at()` concluded `Queue::Successor` first so `steps_idle()` is
+    // now `true` and `queue_pinned` is `false`.
+    assert!(
+        domain.queue.is_empty(),
+        "open_state_at() must conclude Queue::Successor before reserve() can fail with Capacity"
+    );
+    assert!(!domain.queue_pinned.get());
+    assert!(
+        steps_idle(),
+        "open_state_at() must orphan Queue::Successor so SyncReclaim sees steps_idle() == true"
+    );
+
+    // Synchronous Bank relief now succeeds instead of livelocking in `Pending`.
+    let plan = domain
+        .plan_relief_excluding(capacity.resource, capacity.lacks(), Relief::CacheOnly, &exhausted)
+        .expect("Bank cache covers the capacity shortfall");
+    let owed = domain.execute_relief(plan);
+    assert!(
+        !owed.pending && owed.reclaimed > 0,
+        "SyncReclaim must reclaim synchronously once Queue::Successor is concluded: {owed:?}"
+    );
+
+    // Retrying `open_state_at` for `r2` now succeeds!
+    {
+        let unchained = domain.unchained(&mut bindings).expect("no active chain");
+        domain
+            .open_state_at(unchained, r2, None, open_rows)
+            .expect("open_state_at must succeed after synchronous Bank reclaim");
+    }
+
+    domain.close(r2).unwrap();
+    domain.close(r1).unwrap();
+}
+
+/// Regression for issue #675: after runtime drafter yield unloads (UMA) or
+/// parks (discrete GPU) the optional drafter head and the idle re-probe window
+/// opens (`drafter_is_runtime_yielded() == false` while `!head_is_bound()`), a
+/// multi-chunk prompt whose leading chunks skip the drafter's prefill window
+/// (`prime: None`) and whose closing chunk seeds the drafter (`prime: Some(...)`)
+/// must NOT chain the primed chunk while the head is unbound. Instead:
+/// - leading unprimed chunks still chain together cleanly;
+/// - the chain stops before the primed closing chunk so `provision()` binds or
+///   restores the drafter head before `submit_target()` launches priming (never
+///   panicking at `family.rs:1228: head was bound before submission`).
+#[test]
+fn runtime_drafter_yield_reprobe_multi_chunk_prompt_seeding_rebinds_head() {
+    use crate::domain::serving_heap::{
+        DrafterYieldSignal, RUNTIME_YIELD_PLAIN_STREAK, RUNTIME_YIELD_REPROBE_BASE_STEPS,
+    };
+
+    let run_repro = |label: &str, split_host: bool| {
+        let (directory, _definition, mut domain, mut bindings) =
+            super::fixtures::loaded::drafted_chaining(label, 8, 6);
+        if split_host {
+            let unified_ledgers = domain.resources.ledgers().clone();
+            let (split_ledgers, _host_ledger) =
+                unified_ledgers.with_split_host_store(1 << 30, 1 << 30);
+            domain.set_test_ledgers(split_ledgers);
+        }
+
+        // 1. Bind the drafter head, then trigger Trigger A runtime drafter yield.
+        domain.bind_component(ReservationLane::Head).unwrap();
+        assert!(domain.head_is_bound());
+        for _ in 0..RUNTIME_YIELD_PLAIN_STREAK {
+            domain.served_round(true);
+        }
+        let yielded = domain
+            .evaluate_drafter_yield(
+                &mut bindings,
+                Some(DrafterYieldSignal {
+                    plain_streak: RUNTIME_YIELD_PLAIN_STREAK,
+                    draft_streak: 0,
+                    draft_tps: None,
+                    plain_seconds: None,
+                }),
+                None,
+            )
+            .unwrap();
+        assert!(yielded, "{label}: Trigger A must yield resident drafter");
+        assert!(domain.drafter_is_runtime_yielded());
+        assert!(!domain.head_is_bound(), "{label}: yielded drafter must be unbound");
+        assert_eq!(
+            domain.head_is_parked(),
+            split_host,
+            "{label}: discrete GPU parks to host RAM; UMA unloads"
+        );
+
+        // 2. Open the idle re-probe window: `drafter_is_runtime_yielded()` clears
+        //    while the drafter head remains unbound until the next request needs it.
+        for _ in 0..RUNTIME_YIELD_REPROBE_BASE_STEPS {
+            domain.served_round(true);
+        }
+        domain.maybe_open_drafter_reprobe_at_idle();
+        assert!(!domain.drafter_is_runtime_yielded());
+        assert!(!domain.head_is_bound());
+
+        // 3. Next request runs a 3-chunk prefill:
+        //    - chunk 0 & chunk 1 are outside the drafter window (`prime: None`),
+        //    - chunk 2 seeds the drafter at prompt end (`prime: Some(non-empty)`).
+        let request = RequestId(675);
+        open(&mut domain, &mut bindings, request);
+        let unprimed = |position: usize| Operation::Forward {
+            request,
+            kind: WorkKind::Prefill,
+            tokens: vec![TokenId(1)],
+            position,
+            conditioning: None,
+            demand: crate::batching::Demand::NONE,
+            select: Vec::new(),
+            committed: 1,
+            prime: None,
+            front: Vec::new(),
+            chain: None,
+        };
+        let chunk0 = unprimed(0);
+        let chunk1 = unprimed(1);
+        let chunk2_primed = Operation::Forward {
+            request,
+            kind: WorkKind::Prefill,
+            tokens: vec![TokenId(2), TokenId(3)],
+            position: 2,
+            conditioning: None,
+            demand: crate::batching::Demand::FEATURES,
+            select: Vec::new(),
+            committed: 2,
+            prime: Some(Priming {
+                tokens: vec![TokenId(3)],
+                position: 0,
+                boundary: false,
+                draft_from: 4,
+            }),
+            front: Vec::new(),
+            chain: None,
+        };
+
+        // Plan both successors ahead of chunk 0 (exact scheduler `plan_prompt` flow).
+        domain.plan_successors(vec![chunk1.clone(), chunk2_primed.clone()]);
+        domain
+            .provision(&mut bindings, std::slice::from_ref(&chunk0), None)
+            .unwrap();
+        let flight0 = submit_reserved_target(&mut domain, bindings, vec![chunk0]);
+        assert_eq!(
+            domain.queued_steps(),
+            1,
+            "{label}: unprimed chunk 1 must still chain behind chunk 0, stopping before primed chunk 2 while head is unbound"
+        );
+        let (pending0, returned) = finish_one(&mut domain, flight0);
+        bindings = returned;
+        domain.reconcile(pending0, PhysicalDecision::rows(1)).unwrap();
+
+        // Chunk 1 claims the queued step with the drafter still unbound.
+        domain
+            .provision(&mut bindings, std::slice::from_ref(&chunk1), None)
+            .unwrap();
+        let flight1 = submit_reserved_target(&mut domain, bindings, vec![chunk1]);
+        let (pending1, returned) = finish_one(&mut domain, flight1);
+        bindings = returned;
+        domain.reconcile(pending1, PhysicalDecision::rows(1)).unwrap();
+        assert!(
+            !domain.head_is_bound(),
+            "{label}: unprimed chunks 0..2 must not prematurely bind the drafter"
+        );
+
+        // Chunk 2 (prompt-end seeding) must bind/restore the drafter in `provision()`
+        // and submit + finish priming cleanly without panicking in `submit_head`.
+        domain
+            .provision(&mut bindings, std::slice::from_ref(&chunk2_primed), None)
+            .unwrap();
+        assert!(
+            domain.head_is_bound(),
+            "{label}: provision of primed closing chunk must re-bind the drafter head"
+        );
+        assert!(!domain.head_is_parked());
+        let flight2 = submit_reserved_target(&mut domain, bindings, vec![chunk2_primed]);
+        let (pending2, returned) = finish_one(&mut domain, flight2);
+        bindings = returned;
+        domain.reconcile(pending2, PhysicalDecision::rows(2)).unwrap();
+        let checkpoint = domain.resume_state(request).unwrap();
+        assert_eq!(checkpoint.target.position(), 4);
+        assert_eq!(checkpoint.head.as_ref().unwrap().position(), 1);
+
+        domain.close(request).unwrap();
+        drop(bindings);
+        drop(domain);
+        let _ = std::fs::remove_dir_all(&directory);
+    };
+
+    run_repro("issue675-uma-unloaded", false);
+    run_repro("issue675-discrete-parked", true);
+}
+
+/// Defense-in-depth for issue #675:
+/// 1. `claim_slots()` must refuse a queued primed chunk whenever `!head_is_bound()`
+///    so `provision()` concludes the stale chain and re-binds the head before
+///    submission instead of taking the claim fast-path.
+/// 2. `provision()` for an operation requiring the head must promote an
+///    `OptionalSlotState::Idle` drafter (`has_idle_cache() == true`) back to
+///    `Bound` so subsequent ledger claims inside `open_group()` /
+///    `provision_after_open()` can never synchronously reclaim and unbind it.
+/// 3. Restoring a parked drafter head while a warm `IdleClass` is held for a
+///    primed prefill chunk that needs a prefill arena must preserve the open
+///    `group_class` instead of closing it back into `IdleClass`.
+#[test]
+fn issue675_head_binding_invariants_across_claim_idle_and_parked_restore() {
+    let (directory, _definition, mut domain, mut bindings) =
+        super::fixtures::loaded::drafted_chaining("issue675-invariants", 8, 4);
+    let unified_ledgers = domain.resources.ledgers().clone();
+    let (split_ledgers, _host_ledger) = unified_ledgers.with_split_host_store(1 << 30, 1 << 30);
+    domain.set_test_ledgers(split_ledgers);
+
+    // 1. Queue a primed chunk while head IS bound, then unbind the head directly:
+    //    `claim_slots` must return `None` and `provision` must conclude the chain
+    //    and re-bind the head before submission succeeds.
+    domain.bind_component(ReservationLane::Head).unwrap();
+    assert!(domain.head_is_bound());
+    let req1 = RequestId(676);
+    open(&mut domain, &mut bindings, req1);
+    let c0 = Operation::Forward {
+        request: req1,
+        kind: WorkKind::Prefill,
+        tokens: vec![TokenId(1)],
+        position: 0,
+        conditioning: None,
+        demand: crate::batching::Demand::NONE,
+        select: Vec::new(),
+        committed: 1,
+        prime: None,
+        front: Vec::new(),
+        chain: None,
+    };
+    let c1_primed = Operation::Forward {
+        request: req1,
+        kind: WorkKind::Prefill,
+        tokens: vec![TokenId(2), TokenId(3)],
+        position: 1,
+        conditioning: None,
+        demand: crate::batching::Demand::FEATURES,
+        select: Vec::new(),
+        committed: 2,
+        prime: Some(Priming {
+            tokens: vec![TokenId(3)],
+            position: 0,
+            boundary: false,
+            draft_from: 3,
+        }),
+        front: Vec::new(),
+        chain: None,
+    };
+    domain.plan_successors(vec![c1_primed.clone()]);
+    domain
+        .provision(&mut bindings, std::slice::from_ref(&c0), None)
+        .unwrap();
+    let f0 = submit_reserved_target(&mut domain, bindings, vec![c0]);
+    assert_eq!(domain.queued_steps(), 1, "bound head allows chaining primed chunk 1");
+    let (p0, returned) = finish_one(&mut domain, f0);
+    bindings = returned;
+    domain.reconcile(p0, PhysicalDecision::rows(1)).unwrap();
+    assert!(
+        domain.claim_slots(std::slice::from_ref(&c1_primed)).is_some(),
+        "primed queued chunk is claimable while head stays bound"
+    );
+
+    // Unbind the head out from under the queued primed chunk.
+    domain.unbind(super::OptionalComponent::Drafter);
+    domain.head_component.unload();
+    assert!(!domain.head_is_bound());
+    assert!(
+        domain.claim_slots(std::slice::from_ref(&c1_primed)).is_none(),
+        "claim_slots must refuse a queued primed chunk when head is unbound"
+    );
+    domain
+        .provision(&mut bindings, std::slice::from_ref(&c1_primed), None)
+        .unwrap();
+    assert!(
+        domain.head_is_bound(),
+        "provision must conclude stale chain and re-bind head"
+    );
+    let f1 = submit_reserved_target(&mut domain, bindings, vec![c1_primed]);
+    let (p1, returned) = finish_one(&mut domain, f1);
+    bindings = returned;
+    domain.reconcile(p1, PhysicalDecision::rows(2)).unwrap();
+    domain.close(req1).unwrap();
+
+    // 2. Idle the bound drafter head, then provision a primed chunk without
+    //    going through `open_state_at`'s keep path: `bind_component` must
+    //    promote `head_component` from `Idle` back to `Bound` so subsequent
+    //    claims cannot reclaim it.
+    domain.idle_optional();
+    assert!(domain.head_is_bound());
+    assert!(domain.head_component.has_idle_cache());
+    let req2 = RequestId(677);
+    domain
+        .install_input(req2, PreparedModelInput::continuation_only())
+        .unwrap();
+    // Open resident state while `head_component` is manually re-idled afterward
+    // to exercise `bind_component`'s direct idle activation guard.
+    assert!(domain.open_served(&mut bindings, req2, None).unwrap().is_empty());
+    let device_store = domain.resources.ledgers().device().store();
+    domain
+        .head_component
+        .idle(crate::memory::ledger::CacheKind::Drafter, &device_store);
+    assert!(domain.head_component.has_idle_cache());
+    let primed_req2 = Operation::Forward {
+        request: req2,
+        kind: WorkKind::Prefill,
+        tokens: vec![TokenId(1), TokenId(2)],
+        position: 0,
+        conditioning: None,
+        demand: crate::batching::Demand::FEATURES,
+        select: Vec::new(),
+        committed: 2,
+        prime: Some(Priming {
+            tokens: vec![TokenId(2)],
+            position: 0,
+            boundary: false,
+            draft_from: 2,
+        }),
+        front: Vec::new(),
+        chain: None,
+    };
+    domain
+        .provision(&mut bindings, std::slice::from_ref(&primed_req2), None)
+        .unwrap();
+    assert!(domain.head_is_bound());
+    assert!(
+        !domain.head_component.has_idle_cache(),
+        "provision must activate an Idle head component back to Bound"
+    );
+    domain.close(req2).unwrap();
+
+    // 3. Seed a warm `IdleClass`, park the drafter to host RAM, then provision
+    //    a primed chunk requiring a prefill arena: `bind_component_preserving_group`
+    //    must keep `group_class` open AND restore the parked head.
+    let req3 = RequestId(678);
+    open(&mut domain, &mut bindings, req3);
+    let make_seed = |position: usize| Operation::Forward {
+        request: req3,
+        kind: WorkKind::Prefill,
+        tokens: vec![TokenId(1)],
+        position,
+        conditioning: None,
+        demand: crate::batching::Demand::NONE,
+        select: Vec::new(),
+        committed: 1,
+        prime: None,
+        front: Vec::new(),
+        chain: None,
+    };
+    domain.plan_successors(vec![make_seed(1)]);
+    domain.open_group(&mut bindings, &[make_seed(0)]).unwrap();
+    domain.close_group().unwrap();
+    assert!(domain.idle_class.held_places().is_some());
+
+    let changes = domain.resources.ledgers().changes().clone();
+    let parked = changes
+        .change(|keeping| {
+            domain.evict_optional_component(
+                &keeping.claims(),
+                super::OptionalComponent::Drafter,
+                super::ParkPolicy::PreferPark,
+            )
+        })
+        .unwrap();
+    assert!(parked && domain.head_is_parked() && !domain.head_is_bound());
+
+    // Promote warm `IdleClass` into `group_class` and restore the parked drafter
+    // with `bind_component_preserving_group` (the exact path `provision()` takes
+    // when `operations_need_prefill_arena` is true): BOTH `head_is_bound()` and
+    // `group_class.is_some()` must hold afterward.
+    domain.plan_successors(vec![make_seed(1)]);
+    domain.open_group(&mut bindings, &[make_seed(0)]).unwrap();
+    assert!(domain.group_class.is_some());
+    domain
+        .bind_component_preserving_group(ReservationLane::Head)
+        .unwrap();
+    assert!(domain.head_is_bound(), "parked drafter restored");
+    assert!(!domain.head_is_parked());
+    assert!(
+        domain.group_class.is_some(),
+        "restoring parked drafter over promoted group_class must preserve open group_class"
+    );
+
+    domain.close(req3).unwrap();
+    drop(bindings);
+    drop(domain);
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+/// Regression for Track 2 + FIX-5 (`8d6466b7c`):
+/// Calling `open_group()` while a speculative `Queue::Successor` is pending
+/// (holding a live unwatched `ExpertStep` with `queue_pinned == true`) must
+/// conclude/orphan the successor BEFORE checking `quiet()` or calling
+/// `claim_group_class` (`admit_units`), so `queue` becomes empty,
+/// `queue_pinned` clears, and `steps_idle()` becomes `true`.
+#[test]
+fn open_group_concludes_queued_successor_and_frees_running_steps() {
+    let (mut domain, mut bindings) = fixture_of(
+        tiny_definition(),
+        limits(64, 1, true),
+        None,
+        false,
+        platform::DeviceRequest::Automatic,
+    );
+    domain.with_family_mut(|f| f.prefill_arena_bytes = 64 * 1024);
+    let r1 = RequestId(985);
+    let r2 = RequestId(986);
+    open(&mut domain, &mut bindings, r1);
+    open(&mut domain, &mut bindings, r2);
+
+    let successor_step = crate::experts::ExpertStep::unwatched();
+    let steps_idle = successor_step.idle_probe();
+    EXPERT_STEPS.with(|steps| {
+        let mut q = steps.borrow_mut();
+        q.clear();
+        q.push_back(None);
+        q.push_back(Some(successor_step));
+    });
+    bindings = queue_lookahead(&mut domain, bindings, r1);
+    assert_eq!(domain.queued_steps(), 1);
+    assert!(domain.queue_pinned.get());
+    assert!(!steps_idle(), "queued successor holds Steps::running == 1");
+
+    // Opening a prefill group (> VERIFY_ROWS) for `r2` must conclude `r1`'s
+    // speculative `Queue::Successor` first so `queue_pinned` clears and
+    // `steps_idle()` is true.
+    let prefill_r2 = Operation::Forward {
+        request: r2,
+        kind: WorkKind::Prefill,
+        tokens: vec![crate::TokenId(1); 32],
+        position: 0,
+        conditioning: None,
+        demand: crate::batching::Demand::NONE,
+        select: Vec::new(),
+        committed: 32,
+        prime: None,
+        front: Vec::new(),
+        chain: None,
+    };
+    domain.open_group(&mut bindings, &[prefill_r2]).unwrap();
+    assert!(domain.queue.is_empty(), "open_group must conclude Queue::Successor");
+    assert!(!domain.queue_pinned.get(), "open_group must clear queue_pinned");
+    assert!(steps_idle(), "open_group must orphan Queue::Successor so steps_idle() becomes true");
+
+    let _ = domain.close_group();
+    domain.close(r2).unwrap();
+    domain.close(r1).unwrap();
+}
+
+/// Regression for #879: a separate drafter whose own embedding table is
+/// streamed (`Holding::Streamed` -> `DeviceTable`, whose directory, landing
+/// staging, and notice live in `Contract::Shared` host-mapped memory on
+/// discrete GPUs) must claim its `ClaimDemand` across both device and host
+/// stores rather than flattening `device + shared` into a device-only claim.
+/// Otherwise `ExecutorDomain::idle_optional()` panics in `Claim::into_cache`
+/// (`claims.rs:605`) with the exact `shared` byte shortfall on the device claim.
+#[test]
+fn discrete_streamed_draft_embedding_component_idles_into_cache_without_shortfall() {
+    use crate::domain::fixtures::loaded;
+    use crate::memory::ledger::CacheKind;
+    use crate::PlannedMethod;
+    use magnitude_artifacts::{
+        Package,
+        gguf::{Encoding, TensorDescriptor},
+    };
+    use magnitude_family_contracts::{
+        BlockAttention, BlockLayout, DraftDefinition, DraftEmbedding, DraftFusion, DraftMask,
+        DraftMethod, ResidualForm, RmsNorm, TapPoint, TokenId, WeightDescriptor,
+    };
+    use magnitude_state::KvCodec;
+    use seismic::BackendName;
+
+    let catalog = seismic::Devices::discover(&[]).expect("devices are discovered");
+    let backend = if crate::test_support::available(&catalog, BackendName::Cuda) {
+        BackendName::Cuda
+    } else {
+        BackendName::Cpu
+    };
+
+    let vocab = crate::streamed_table::STREAMED_TABLE_ROWS + 256;
+    let mut definition = crate::planning::fixtures::fixture_definition();
+    let hidden = definition.decoder.hidden;
+    definition.decoder.vocabulary = vocab;
+    definition.decoder.entry.embedding.shape = vec![vocab, hidden];
+    definition.decoder.exit.output.shape = vec![vocab, hidden];
+    let norm = |name: &str| RmsNorm {
+        weight: WeightDescriptor::stored(name, &[hidden]),
+        epsilon: 1e-6,
+    };
+    definition.draft = Some(DraftDefinition {
+        method: DraftMethod::DFlash,
+        convolutions: None,
+        taps: vec![TapPoint::Exit],
+        fusion: DraftFusion::Linear {
+            projection: WeightDescriptor::stored("draft_fusion", &[hidden, hidden]),
+            norm: norm("draft_fusion_norm"),
+        },
+        context_projections: None,
+        embedding: DraftEmbedding::Own(WeightDescriptor::stored(
+            "draft_token_embd",
+            &[vocab, hidden],
+        )),
+        output: None,
+        embedding_scale: 1.0,
+        residual: ResidualForm::Single,
+        blocks: definition.decoder.blocks.clone(),
+        block_attention: vec![BlockAttention::Bidirectional],
+        output_norm: norm("draft_output_norm"),
+        logit_softcap: Some(0.1),
+        block_size: 2,
+        mask: DraftMask::Token(TokenId(0)),
+        layout: BlockLayout::MaskSlots,
+        input_basis: None,
+    });
+    definition.validate().unwrap();
+
+    let target_manifest = crate::planning::fixtures::fixture_manifest(&definition);
+    let draft = definition.draft.as_ref().unwrap();
+    let mut draft_offset = 0u64;
+    let draft_tensors: Vec<TensorDescriptor> = crate::operators::draft::fusion_weights(draft)
+        .into_iter()
+        .chain(crate::operators::draft::draft_weights(draft).unwrap())
+        .map(|(_, descriptor)| {
+            let nbytes = descriptor.shape.iter().product::<u64>() * 2;
+            let tensor = TensorDescriptor {
+                name: descriptor.name.clone(),
+                shape: descriptor.shape.clone(),
+                encoding: Encoding::F16,
+                offset: draft_offset,
+                nbytes,
+            };
+            draft_offset += nbytes;
+            tensor
+        })
+        .collect();
+
+    let directory = std::env::temp_dir().join(format!(
+        "magnitude-streamed-draft-idle-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&directory).unwrap();
+    let target_path = directory.join("target.gguf");
+    let draft_path = directory.join("draft.gguf");
+    loaded::write_gguf_tensors(&target_manifest.target.tensors, &target_path, &|_| None);
+    loaded::write_gguf_tensors(&draft_tensors, &draft_path, &|_| None);
+
+    let package = Arc::new(
+        Package::open_without_projector(&target_path)
+            .unwrap()
+            .with_draft(&draft_path)
+            .unwrap(),
+    );
+    definition.artifact_identity = package.manifest().identity;
+    let definition = Rc::new(definition);
+
+    let method = PlannedMethod::DFlash {
+        proposals: 1,
+        widths: crate::DraftWidths::Adaptive,
+    };
+    let (mut domain, _bindings, _, _) = loaded::load_read(&loaded::LoadRequest {
+        catalog: &catalog,
+        definition: &definition,
+        package: &package,
+        backend,
+        limits: loaded::limits(4, false, 1, 0),
+        banked: loaded::Banked::Resident,
+        method,
+        codec: KvCodec::Dense,
+        machine: loaded::Machine::Live,
+        pass: None,
+    });
+
+    let head_demand = domain.execution.load().weight_demands().unwrap()[1];
+    assert!(head_demand.device > 0, "streamed draft has device weights");
+    assert!(
+        head_demand.shared > 0,
+        "streamed draft embedding must place DeviceTable directory/landing/notice in shared memory"
+    );
+
+    domain.bind_component(ReservationLane::Head).unwrap();
+    // Before the fix, on discrete GPUs (`has_separate_host()`), `import_component`
+    // over-claimed `head_demand.shared` on the device ledger while `DeviceTable`
+    // allocated those bytes on the host ledger, panicking here in `Claim::into_cache`.
+    domain.idle_optional();
+
+    let ledgers = domain.resources.ledgers().clone();
+    if ledgers.has_separate_host() {
+        assert!(
+            ledgers.host().estimate().cache_of(CacheKind::Drafter) >= head_demand.shared,
+            "idle drafter host cache must hold at least its shared DeviceTable bytes ({} >= {})",
+            ledgers.host().estimate().cache_of(CacheKind::Drafter),
+            head_demand.shared,
+        );
+    }
+    assert!(
+        ledgers.device().estimate().cache_of(CacheKind::Drafter) >= head_demand.device,
+        "idle drafter device cache must hold at least its device weight bytes"
+    );
+
+    domain.unload_component(OptionalComponent::Drafter, ());
+    assert_eq!(ledgers.device().estimate().cache_of(CacheKind::Drafter), 0);
+    assert_eq!(ledgers.host().estimate().cache_of(CacheKind::Drafter), 0);
+
+    drop(domain);
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn grant_state_growth_shortfall_reports_request_state_for_peer_preemption() {
+    use crate::memory::ledger::Relief;
+
+    let mut definition = super::fixtures::tiny_definition();
+    definition.decoder.context_limit = 1024;
+    let (mut domain, mut bindings) = super::fixtures::fixture_with_state_block_granules(
+        definition,
+        super::fixtures::limits(256, 2, false),
+        crate::platform::DeviceRequest::Backend(seismic::BackendName::Cpu),
+        4,
+    );
+    let history = domain.target_store.sole_history_domain().unwrap();
+    let slab_rows = domain.target_store.committed_rows(history).max(1);
+    let slabs_per_block =
+        (domain.state_pool().block_bytes() / domain.state_pool().granule().max(1)).max(1) as usize;
+
+    let req1 = RequestId(961);
+    let req2 = RequestId(962);
+    open(&mut domain, &mut bindings, req1);
+    open(&mut domain, &mut bindings, req2);
+
+    // Drain every cache entry and set live physical free bytes to 0 so the next
+    // state block growth in `grant_state_growth` refuses with `Short`.
+    let ledger = domain.resources.ledgers().device().clone();
+    ledger.reclaim_kinds(
+        u64::MAX,
+        crate::memory::ledger::ReliefBoundary::Idle,
+        |_| true,
+    );
+    let est = ledger.estimate();
+    let total = est.budget().max(est.allocated());
+    let at = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    ledger.read(
+        ledger.sampled(at),
+        crate::memory::supply::Reading::device(total, 0, NO_LAG),
+    );
+    assert_eq!(ledger.estimate().free(), 0);
+
+    // Request growth past block 0 (`(slabs_per_block + 2) * slab_rows`) forces a new block.
+    let demand = vec![RowDemand {
+        domain: history,
+        rows: (slabs_per_block + 2) * slab_rows,
+    }];
+    let err = domain
+        .grant_state_growth(&mut bindings, false, &demand, &[], 0)
+        .expect_err("zero physical free room must refuse state block growth");
+    let DomainError::Capacity(capacity) = err else {
+        panic!("expected DomainError::Capacity, got {err:?}");
+    };
+    assert_eq!(
+        capacity.resource,
+        ResourceKind::RequestState,
+        "grant_state_growth must report ResourceKind::RequestState so scheduler withdraws/preempts round peers (got {capacity:?})"
+    );
+    let evictable = std::collections::BTreeSet::from([req2]);
+    let plan = domain
+        .plan_relief(capacity.resource, 1, Relief::CacheAndRequests(&evictable))
+        .expect("RequestState relief must plan preemption of concurrent peer req2");
+    assert!(
+        plan.preempt().contains(&req2),
+        "expected relief plan to preempt req2, got {:?}",
+        plan.preempt()
+    );
 }

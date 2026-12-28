@@ -1,0 +1,594 @@
+diff --git a/common/chat-auto-parser-generator.cpp b/common/chat-auto-parser-generator.cpp
+index d1c0a1da8..15671242a 100644
+--- a/common/chat-auto-parser-generator.cpp
++++ b/common/chat-auto-parser-generator.cpp
+@@ -20,14 +20,53 @@ parser_build_context::parser_build_context(common_chat_peg_builder & p, const ge
+     inputs(inputs),
+     reasoning_parser(p.eps()) {}
+ 
+-// A tool turn: reasoning, then the text and calls that follow it. Without a
+-// required call the output may also end in reasoning that never closes; that
+-// reading is tried first, since the text after reasoning may begin with its
+-// opener, and as the last thing in the turn nothing follows it in the grammar.
+-static common_peg_parser tool_turn(const parser_build_context & ctx, const common_peg_parser & after_reasoning) {
+-    auto & p    = ctx.p;
+-    auto   turn = ctx.reasoning_parser + after_reasoning + p.end();
+-    if (ctx.unclosed_reasoning_parser && ctx.inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_REQUIRED) {
++// A tool turn: reasoning, then the text and calls that follow it.
++// - When reasoning is already open (the generation prompt left the opener
++//   unclosed, or the format is delimiter-only with no opening tag), closed
++//   reasoning is mandatory before content and tool calls.
++// - When the model chooses whether to open reasoning, unwrapped content on the
++//   no-reasoning path must not begin with the reasoning opener, or it collides
++//   with reasoning in GBNF (which has no ordered choice).
++// - Without a required call the output may also end in reasoning that never
++//   closes; that reading is tried first in PEG.
++static common_peg_parser tool_turn(const parser_build_context & ctx,
++                                   const common_peg_parser &    content_parser,
++                                   const std::string &          trigger_marker,
++                                   bool                         plain_content,
++                                   const common_peg_parser &    tool_calls) {
++    auto &     p             = ctx.p;
++    const bool require_tools = ctx.inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED;
++
++    if (!ctx.closed_reasoning_parser) {
++        auto content = p.text_before_calls(content_parser, ctx.inputs.tool_choice);
++        return content + tool_calls + p.end();
++    }
++
++    if (ctx.reasoning_opened) {
++        auto content = p.text_before_calls(content_parser, ctx.inputs.tool_choice);
++        auto turn    = *ctx.closed_reasoning_parser + content + tool_calls + p.end();
++        if (ctx.unclosed_reasoning_parser && !require_tools) {
++            return *ctx.unclosed_reasoning_parser | turn;
++        }
++        return turn;
++    }
++
++    if (require_tools) {
++        return ctx.reasoning_parser + p.space() + tool_calls + p.end();
++    }
++
++    auto content_rule = p.rule("content-text", content_parser);
++    auto preamble     = ctx.reasoning_parser + content_rule;
++    const std::string reasoning_start = ctx.reasoning ? trim_whitespace(ctx.reasoning->start) : std::string();
++    if (plain_content && !reasoning_start.empty() && !trigger_marker.empty()) {
++        static const std::string UNTHOUGHT_TEXT = "unthought-content";
++        preamble = p.gbnf(preamble, "(reasoning-block content-text | " + UNTHOUGHT_TEXT + ")");
++        if (ctx.unopened_rules) {
++            ctx.unopened_rules->push_back({ UNTHOUGHT_TEXT, reasoning_start, trigger_marker });
++        }
++    }
++    auto turn = preamble + tool_calls + p.end();
++    if (ctx.unclosed_reasoning_parser) {
+         return *ctx.unclosed_reasoning_parser | turn;
+     }
+     return turn;
+@@ -97,7 +136,8 @@ common_chat_params peg_generator::generate_parser(const common_chat_template &
+     }
+ 
+     common_chat_apply_cached_parser(tmpl, inputs, parser_generation_prompt, data, [&](common_chat_params & data) {
+-    auto parser = autoparser.build_parser(inputs, parser_generation_prompt);
++    std::vector<unopened_text_rule> unopened_rules;
++    auto parser = autoparser.build_parser(inputs, parser_generation_prompt, &unopened_rules);
+     data.parser = parser.save();
+ 
+     // Build grammar if tools are present
+@@ -115,6 +155,9 @@ common_chat_params peg_generator::generate_parser(const common_chat_template &
+         data.grammar_lazy = false;  // Enforce the whole completion, including trigger bytes.
+         data.grammar      = build_grammar([&](const common_grammar_builder & builder) {
+             parser.build_grammar(builder, data.grammar_lazy);
++            for (const auto & rule : unopened_rules) {
++                unopened_text_grammar(builder, rule.name, rule.open, rule.close, false);
++            }
+         });
+ 
+         // Set grammar triggers based on tool section markers (fall back to per-call markers)
+@@ -133,7 +176,9 @@ common_chat_params peg_generator::generate_parser(const common_chat_template &
+     return data;
+ }
+ 
+-common_peg_arena autoparser::build_parser(const generation_params & inputs, const std::string & generation_prompt) const {
++common_peg_arena autoparser::build_parser(const generation_params &         inputs,
++                                          const std::string &               generation_prompt,
++                                          std::vector<unopened_text_rule> * unopened_rules) const {
+     if (!analysis_complete) {
+         throw std::invalid_argument("Cannot call build_parser on autoparser without performing analysis first, call analyze_template(...)");
+     }
+@@ -154,6 +199,14 @@ common_peg_arena autoparser::build_parser(const generation_params & inputs, cons
+             }();
+ 
+         ctx.extracting_reasoning = extract_reasoning && reasoning.mode != reasoning_mode::NONE && !reasoning_closed_in_prefix;
++        ctx.reasoning_opened     = ctx.extracting_reasoning && !reasoning_end.empty() &&
++            (reasoning_start.empty() ||
++             [&]() {
++                 const auto pos = generation_prompt.rfind(reasoning_start);
++                 return pos != std::string::npos &&
++                        generation_prompt.find(reasoning_end, pos + reasoning_start.size()) == std::string::npos;
++             }());
++        ctx.unopened_rules       = unopened_rules;
+         ctx.content              = &content;
+         ctx.reasoning            = &reasoning;
+ 
+@@ -166,10 +219,13 @@ common_peg_arena autoparser::build_parser(const generation_params & inputs, cons
+         bool has_tools           = inputs.tools.is_array() && !inputs.tools.empty() && tools.format.mode != tool_format::NONE;
+         bool has_response_format = inputs.json_schema.is_object() && !inputs.json_schema.empty();
+         bool pure_content        = reasoning.mode == reasoning_mode::NONE || reasoning_closed_in_prefix;
++        bool is_tool_turn        = false;
+ 
+         if (has_response_format) {
+             auto response_format = p.rule("response-format", p.content(p.schema(p.json(), "response-format-schema", inputs.json_schema)));
+-            parser = ctx.reasoning_parser + p.space() + p.choice({
++            auto reasoning_part  = ctx.reasoning_opened && ctx.closed_reasoning_parser
++                ? *ctx.closed_reasoning_parser : ctx.reasoning_parser;
++            parser = reasoning_part + p.space() + p.choice({
+                 p.literal("```json") + p.space() + response_format + p.space() + p.literal("```"),
+                 p.space() + response_format  + p.space()
+             }) + p.end();
+@@ -177,11 +233,16 @@ common_peg_arena autoparser::build_parser(const generation_params & inputs, cons
+         } else if (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE && jinja_caps.supports_tool_calls) {
+             parser = tools.build_parser(ctx);
+             pure_content = false;
++            is_tool_turn = true;
+         } else {
+             parser = content.build_parser(ctx);
+         }
+         const std::string prefix_delimiter = reasoning_closed_in_prefix ? std::string() : reasoning_start;
+-        return pure_content ? p.prefix(generation_prompt, prefix_delimiter) + parser : p.prefix(generation_prompt, prefix_delimiter) << parser;
++        // Tool turns join directly with `+`: inserting `space` before a choice between
++        // reasoning and `unthought-content` would let whitespace-prefixed openers read two ways.
++        return (pure_content || is_tool_turn)
++            ? p.prefix(generation_prompt, prefix_delimiter) + parser
++            : p.prefix(generation_prompt, prefix_delimiter) << parser;
+     });
+ }
+ 
+@@ -195,14 +256,27 @@ common_peg_parser analyze_reasoning::build_parser(parser_build_context & ctx) co
+     if (mode == reasoning_mode::TAG_BASED || mode == reasoning_mode::TOOLS_ONLY) {
+         if (!end.empty()) {
+             auto text = p.reasoning(p.until(trim_whitespace(end)));
+-            if (!start.empty()) {
+-                // Standard tag-based: optional(<think>reasoning</think>)
+-                ctx.unclosed_reasoning_parser = p.optspace(start) + text + p.end();
+-                return p.optional(p.optspace(start) + text + p.optspace(end));
++            const std::string trimmed_start = trim_whitespace(start);
++            if (!trimmed_start.empty()) {
++                // Keep any optional trailing whitespace from `start`, never leading
++                // whitespace: leading whitespace before the opener would let
++                // `unthought-content` and reasoning match the same text.
++                std::string start_no_leading = start;
++                while (!start_no_leading.empty() &&
++                       std::isspace(static_cast<unsigned char>(start_no_leading.front()))) {
++                    start_no_leading.erase(start_no_leading.begin());
++                }
++                auto open   = p.optspace(start_no_leading);
++                auto closed = p.rule("reasoning-block", open + text + p.optspace(end));
++                ctx.closed_reasoning_parser   = closed;
++                ctx.unclosed_reasoning_parser = open + text + p.end();
++                return p.optional(closed);
+             }
+             // Delimiter-style (empty start)
++            auto closed = p.rule("reasoning-block", text + p.optspace(end));
++            ctx.closed_reasoning_parser   = closed;
+             ctx.unclosed_reasoning_parser = text + p.end();
+-            return p.optional(text + p.optspace(end));
++            return p.optional(closed);
+         }
+     }
+ 
+@@ -287,9 +361,10 @@ common_peg_parser analyze_tools::build_tool_parser_json_native(parser_build_cont
+     }
+ 
+     // Handle content wrappers if present
+-    auto content = ctx.content && ctx.content->is_always_wrapped() ? ctx.content->build_optional_wrapped(ctx)
+-                                                                   : p.optional(p.content(p.until(tool_start)));
+-    return tool_turn(ctx, p.text_before_calls(content, inputs.tool_choice) + tools_parser);
++    const bool wrapped_content = ctx.content && ctx.content->is_always_wrapped();
++    auto       content         = wrapped_content ? ctx.content->build_optional_wrapped(ctx)
++                                                 : p.content(p.until(tool_start));
++    return tool_turn(ctx, content, tool_start, !wrapped_content, tools_parser);
+ }
+ 
+ common_peg_parser analyze_tools::build_func_parser(common_chat_peg_builder & p, const std::string & name,
+@@ -416,9 +491,8 @@ common_peg_parser analyze_tools::build_tagged_turn(parser_build_context & ctx, c
+     }
+ 
+     std::string trigger_marker       = !format.section_start.empty() ? format.section_start : format.per_call_start;
+-    auto        content_before_tools = trigger_marker.empty() ? p.eps() : p.until(trigger_marker);
+-    auto        content              = p.optional(p.content(content_before_tools));
+-    return tool_turn(ctx, p.text_before_calls(content, inputs.tool_choice) + tool_calls);
++    auto        content_before_tools = trigger_marker.empty() ? p.eps() : p.content(p.until(trigger_marker));
++    return tool_turn(ctx, content_before_tools, trigger_marker, !trigger_marker.empty(), tool_calls);
+ }
+ 
+ common_peg_parser analyze_tools::build_tool_parser_tag_tagged(parser_build_context & ctx) const {
+diff --git a/common/chat-auto-parser.h b/common/chat-auto-parser.h
+index 8400e55d4..388fb3919 100644
+--- a/common/chat-auto-parser.h
++++ b/common/chat-auto-parser.h
+@@ -223,14 +223,25 @@ struct tool_id_analysis {
+ struct analyze_content;
+ struct analyze_reasoning;
+ 
++struct unopened_text_rule {
++    std::string name;
++    std::string open;
++    std::string close;
++};
++
+ struct parser_build_context {
+     common_chat_peg_builder & p;
+     const generation_params &         inputs;
+     common_peg_parser                 reasoning_parser;
++    // Closed reasoning block (non-optional), when the format extracts reasoning.
++    std::optional<common_peg_parser>  closed_reasoning_parser;
+     // Reasoning that opens and never closes, ending the output, when the
+     // format extracts tagged reasoning.
+     std::optional<common_peg_parser>  unclosed_reasoning_parser;
++    // Grammar rules that must be populated via unopened_text_grammar(..., false).
++    std::vector<unopened_text_rule> * unopened_rules       = nullptr;
+     bool                              extracting_reasoning = false;
++    bool                              reasoning_opened     = false;
+     const analyze_reasoning *         reasoning            = nullptr;
+     const analyze_content *           content              = nullptr;
+ 
+@@ -416,7 +427,9 @@ struct autoparser {
+     void analyze_template(const common_chat_template & tmpl);
+ 
+     // Build the PEG parser for this template
+-    common_peg_arena build_parser(const generation_params & inputs, const std::string & generation_prompt) const;
++    common_peg_arena build_parser(const generation_params &         inputs,
++                                  const std::string &               generation_prompt,
++                                  std::vector<unopened_text_rule> * unopened_rules = nullptr) const;
+ 
+   private:
+     // Collect tokens from entire analysis to preserve
+diff --git a/common/parsers/deepseek.cpp b/common/parsers/deepseek.cpp
+index e4d3f71e4..de0295634 100644
+--- a/common/parsers/deepseek.cpp
++++ b/common/parsers/deepseek.cpp
+@@ -1,5 +1,7 @@
+ #include "parsers.h"
+ 
++static const std::string DEEPSEEK_UNTHOUGHT_TEXT = "unthought-content";
++
+ // The DeepSeek V4 reference implementation renders consecutive tool results into a single
+ // user block, ordered by the tool call order of the preceding assistant message (matched
+ // by tool call id) rather than by the order they appear in the conversation.
+@@ -236,14 +238,14 @@ common_chat_params common_chat_params_init_deepseek_v3_2(const common_chat_templ
+         auto thought_text = p.eps();
+         if (thinking) {
+             thought_text = p.reasoning(p.until(THINK_END));
+-            reasoning = p.optional(THINK_START + thought_text + THINK_END);
++            reasoning    = p.optional(p.rule("reasoning-block", THINK_START + thought_text + THINK_END));
+         } else if (extract_reasoning) {
+             // Thinking disabled but reasoning extraction requested: the generation prompt
+             // contains an empty <think></think> pair (V3.2) or a bare </think> (V4) that
+             // must still be consumed.
+             reasoning = is_v4
+                 ? p.optional(p.literal(THINK_END))
+-                : p.optional(p.literal(THINK_START) + p.until(THINK_END) + p.literal(THINK_END));
++                : p.optional(p.rule("reasoning-block", p.literal(THINK_START) + p.until(THINK_END) + p.literal(THINK_END)));
+         }
+ 
+         if (has_response_format) {
+@@ -261,7 +263,8 @@ common_chat_params common_chat_params_init_deepseek_v3_2(const common_chat_templ
+         // Content may begin with anything, `<think>` included: the reasoning
+         // before it, if any, has closed.
+         auto content_before_tools = p.text_before_calls(
+-            p.content(p.until_one_of({ TC_SEPARATOR + FC_START, FC_START })) + p.space(), inputs.tool_choice);
++            p.rule("content-text", p.content(p.until_one_of({ TC_SEPARATOR + FC_START, FC_START })) + p.space()),
++            inputs.tool_choice);
+         if (opened) {
+             // The end of output also ends the reasoning when no call is
+             // required; as the last alternative, nothing follows it in the
+@@ -273,11 +276,19 @@ common_chat_params common_chat_params_init_deepseek_v3_2(const common_chat_templ
+             }
+             return generation_prompt + THINK_START + reasoning_text + after_reasoning + end;
+         }
+-        if (thinking && !require_tools) {
+-            // Reasoning the model opens and never closes ends with the output.
+-            // It is read first: content beginning with `<think>` would take it.
+-            auto unclosed = THINK_START + thought_text + end;
+-            return generation_prompt + (unclosed | (reasoning + content_before_tools + tool_calls)) + end;
++        if ((thinking || (extract_reasoning && !is_v4)) && !require_tools) {
++            // Text beginning with `<think>` reads as reasoning whenever it can, so
++            // content that no reasoning precedes never begins with it.
++            auto preamble = p.gbnf(
++                reasoning + content_before_tools,
++                "(reasoning-block content-text | " + DEEPSEEK_UNTHOUGHT_TEXT + ")");
++            if (thinking) {
++                // Reasoning the model opens and never closes ends with the output.
++                // It is read first: content beginning with `<think>` would take it.
++                auto unclosed = THINK_START + thought_text + end;
++                return generation_prompt + (unclosed | (preamble + tool_calls)) + end;
++            }
++            return generation_prompt + preamble + tool_calls + end;
+         }
+         return generation_prompt + reasoning + content_before_tools + tool_calls + end;
+     });
+@@ -288,6 +299,10 @@ common_chat_params common_chat_params_init_deepseek_v3_2(const common_chat_templ
+         data.grammar_lazy = false;  // Enforce the whole completion, including trigger bytes.
+         data.grammar      = build_grammar([&](const common_grammar_builder & builder) {
+             parser.build_grammar(builder, data.grammar_lazy);
++            if (!has_response_format && has_tool_calls && !opened &&
++                (thinking || (extract_reasoning && !is_v4)) && !require_tools) {
++                unopened_text_grammar(builder, DEEPSEEK_UNTHOUGHT_TEXT, THINK_START, FC_START, false);
++            }
+         });
+ 
+         data.grammar_triggers = {
+diff --git a/common/parsers/minimax-m3.cpp b/common/parsers/minimax-m3.cpp
+index 15714d040..893cdae41 100644
+--- a/common/parsers/minimax-m3.cpp
++++ b/common/parsers/minimax-m3.cpp
+@@ -1,5 +1,7 @@
+ #include "parsers.h"
+ 
++static const std::string MINIMAX_M3_UNTHOUGHT_TEXT = "unthought-content";
++
+ common_chat_params common_chat_params_init_minimax_m3(const common_chat_template &          tmpl,
+                                                              const autoparser::generation_params & inputs) {
+     common_chat_params data;
+@@ -43,6 +45,13 @@ common_chat_params common_chat_params_init_minimax_m3(const common_chat_template
+     auto include_grammar     = has_response_format || (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE);
+ 
+     const std::string GEN_PROMPT = data.generation_prompt;
++    const auto think_pos         = GEN_PROMPT.rfind(THINK_START);
++    const bool thinking          = extract_reasoning && inputs.enable_thinking.value_or(true);
++    const bool thinking_opened   =
++        thinking &&
++        think_pos != std::string::npos &&
++        GEN_PROMPT.find(THINK_END, think_pos + THINK_START.size()) == std::string::npos;
++    const bool require_tools     = inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED;
+ 
+     using mm3 = common_chat_peg_minimax_m3_mapper;
+ 
+@@ -62,17 +71,18 @@ common_chat_params common_chat_params_init_minimax_m3(const common_chat_template
+         auto generation_prompt = p.prefix(GEN_PROMPT, THINK_START);
+         auto end = p.end();
+ 
+-        const bool thinking = extract_reasoning && inputs.enable_thinking.value_or(true);
+         auto reasoning      = p.eps();
+         auto reasoning_text = p.eps();
++        auto block          = p.eps();
+         if (thinking) {
+             reasoning_text = p.reasoning(p.until(THINK_END));
+         }
+         if (extract_reasoning) {
+-            auto block = thinking
+-                             ? p.literal(THINK_START) + p.space() +
+-                                   p.ac(reasoning_text + p.literal(THINK_END), THINK_END)
+-                             : p.literal(THINK_START) + p.ac(p.until(THINK_END) + p.literal(THINK_END), THINK_END);
++            block = p.rule("reasoning-block",
++                thinking
++                    ? p.literal(THINK_START) + p.space() +
++                          p.ac(reasoning_text + p.literal(THINK_END), THINK_END)
++                    : p.literal(THINK_START) + p.ac(p.until(THINK_END) + p.literal(THINK_END), THINK_END));
+ 
+             // A turn without reasoning is prefixed with a bare </mm:think>, written either by the
+             // generation prompt (thinking_mode = "disabled") or by the model itself.
+@@ -84,7 +94,7 @@ common_chat_params common_chat_params_init_minimax_m3(const common_chat_template
+                 p.literal("```json") + p.space() +
+                 p.content(p.schema(p.json(), "response-format-schema", inputs.json_schema)) +
+                 p.space() + p.literal("```"));
+-            return generation_prompt + reasoning + response_format + end;
++            return generation_prompt + (thinking_opened ? block : reasoning) + response_format + end;
+         }
+ 
+         if (!has_tools || inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_NONE) {
+@@ -200,8 +210,6 @@ common_chat_params common_chat_params_init_minimax_m3(const common_chat_template
+             tool_choice |= p.rule("tool-" + name, func_parser);
+         });
+ 
+-        auto require_tools = inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED;
+-
+         common_peg_parser tool_calls = p.eps();
+         if (inputs.parallel_tool_calls) {
+             tool_calls = p.trigger_rule("tool-call",
+@@ -216,12 +224,28 @@ common_chat_params common_chat_params_init_minimax_m3(const common_chat_template
+             tool_calls = p.optional(tool_calls);
+         }
+ 
+-        auto content_before_tools = p.text_before_calls(p.content(p.until(FC_START)), inputs.tool_choice);
+-        if (thinking && !require_tools) {
+-            // Reasoning that never closes ends with the output. It is read
+-            // first: content beginning with the reasoning tag would take it.
+-            auto unclosed = p.literal(THINK_START) + p.space() + reasoning_text + end;
+-            return generation_prompt + (unclosed | (reasoning + content_before_tools + tool_calls)) + end;
++        auto content_before_tools = p.text_before_calls(p.rule("content-text", p.content(p.until(FC_START))), inputs.tool_choice);
++        if (thinking_opened) {
++            auto turn = block + content_before_tools + tool_calls;
++            if (!require_tools) {
++                auto unclosed = p.literal(THINK_START) + p.space() + reasoning_text + end;
++                return generation_prompt + (unclosed | turn) + end;
++            }
++            return generation_prompt + turn + end;
++        }
++        if (extract_reasoning && !require_tools) {
++            // Text beginning with <mm:think> reads as reasoning whenever it can, so
++            // content that no reasoning precedes never begins with it.
++            auto preamble = p.gbnf(
++                reasoning + content_before_tools,
++                "((reasoning-block | \"" + THINK_END + "\") content-text | " + MINIMAX_M3_UNTHOUGHT_TEXT + ")");
++            if (thinking) {
++                // Reasoning that never closes ends with the output. It is read
++                // first: content beginning with the reasoning tag would take it.
++                auto unclosed = p.literal(THINK_START) + p.space() + reasoning_text + end;
++                return generation_prompt + (unclosed | (preamble + tool_calls)) + end;
++            }
++            return generation_prompt + preamble + tool_calls + end;
+         }
+         return generation_prompt + reasoning + content_before_tools + tool_calls + end;
+     });
+@@ -232,6 +256,11 @@ common_chat_params common_chat_params_init_minimax_m3(const common_chat_template
+         data.grammar_lazy = false;  // Enforce the whole completion, including trigger bytes.
+         data.grammar      = build_grammar([&](const common_grammar_builder & builder) {
+             parser.build_grammar(builder, data.grammar_lazy);
++            if (!has_response_format && has_tools &&
++                inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE &&
++                !require_tools && extract_reasoning && !thinking_opened) {
++                unopened_text_grammar(builder, MINIMAX_M3_UNTHOUGHT_TEXT, THINK_START, FC_START, false);
++            }
+         });
+ 
+         data.grammar_triggers = {
+diff --git a/common/parsers/ministral3.cpp b/common/parsers/ministral3.cpp
+index 21cbd2b89..43a28331c 100644
+--- a/common/parsers/ministral3.cpp
++++ b/common/parsers/ministral3.cpp
+@@ -1,5 +1,7 @@
+ #include "parsers.h"
+ 
++static const std::string MINISTRAL3_UNTHOUGHT_TEXT = "unthought-content";
++
+ common_chat_params common_chat_params_init_ministral_3(const common_chat_template &    tmpl,
+                                                               const autoparser::generation_params & inputs) {
+     common_chat_params data;
+@@ -80,7 +82,7 @@ common_chat_params common_chat_params_init_ministral_3(const common_chat_templat
+         auto reasoning         = p.eps();
+         if (extract_reasoning) {
+             reasoning_text = p.reasoning(p.until("[/THINK]"));
+-            reasoning      = p.optional("[THINK]" + reasoning_text + "[/THINK]");
++            reasoning      = p.optional(p.rule("reasoning-block", ("[THINK]" + reasoning_text + "[/THINK]") + p.space()));
+         }
+ 
+         // Response format parser
+@@ -106,14 +108,17 @@ common_chat_params common_chat_params_init_ministral_3(const common_chat_templat
+             auto max_calls  = inputs.parallel_tool_calls ? -1 : 1;
+             auto tool_calls = p.trigger_rule("tool-call", p.repeat("[TOOL_CALLS]" + tool_choice, min_calls, max_calls));
+ 
+-            auto turn = reasoning << p.text_before_calls(p.content(p.until("[TOOL_CALLS]")), inputs.tool_choice)
+-                                  << tool_calls;
++            auto content  = p.text_before_calls(p.rule("content-text", p.content(p.until("[TOOL_CALLS]"))), inputs.tool_choice);
++            auto preamble = reasoning + content;
+             if (extract_reasoning && min_calls == 0) {
++                // Text beginning with [THINK] reads as reasoning whenever it can, so
++                // content that no reasoning precedes never begins with it.
++                preamble = p.gbnf(preamble, "(reasoning-block content-text | " + MINISTRAL3_UNTHOUGHT_TEXT + ")");
+                 // Reasoning that never closes ends with the output. It is read
+                 // first: content beginning with [THINK] would take it.
+-                return generation_prompt + (("[THINK]" + reasoning_text + p.end()) | turn);
++                return generation_prompt + (("[THINK]" + reasoning_text + p.end()) | (preamble + tool_calls)) + p.end();
+             }
+-            return generation_prompt + turn;
++            return generation_prompt + preamble + tool_calls + p.end();
+         }
+ 
+         // Content only parser
+@@ -128,6 +133,11 @@ common_chat_params common_chat_params_init_ministral_3(const common_chat_templat
+ 
+         data.grammar = build_grammar([&](const common_grammar_builder & builder) {
+             parser.build_grammar(builder, data.grammar_lazy);
++            if (!has_response_format && has_tools &&
++                inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE &&
++                inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_REQUIRED && extract_reasoning) {
++                unopened_text_grammar(builder, MINISTRAL3_UNTHOUGHT_TEXT, "[THINK]", "[TOOL_CALLS]", false);
++            }
+         });
+ 
+         data.grammar_triggers = {
+diff --git a/common/parsers/parsers.cpp b/common/parsers/parsers.cpp
+index 1f3a9e7db..db2624296 100644
+--- a/common/parsers/parsers.cpp
++++ b/common/parsers/parsers.cpp
+@@ -1,5 +1,7 @@
+ #include "parsers.h"
+ 
++#include "unicode.h"
++
+ #include <algorithm>
+ #include <cstddef>
+ #include <cstdio>
+@@ -199,21 +201,41 @@ void foreach_parameter(const json & function, const std::function<void(const com
+     }
+ }
+ 
++static std::vector<uint32_t> utf8_codepoints(const std::string & s) {
++    std::vector<uint32_t> out;
++    size_t pos = 0;
++    while (pos < s.size()) {
++        auto parsed = common_parse_utf8_codepoint(s, pos);
++        if (parsed.status == utf8_parse_result::SUCCESS) {
++            out.push_back(parsed.codepoint);
++            pos += parsed.bytes_consumed;
++        } else {
++            out.push_back(static_cast<unsigned char>(s[pos]));
++            pos += 1;
++        }
++    }
++    return out;
++}
++
+ // The rules are the product of a prefix check for `open` and a scanner for
+-// `close`.
++// `close`. Both markers are decoded as Unicode codepoints so multi-byte
++// delimiters (e.g. DeepSeek's `<｜DSML｜...>`) match GBNF character classes.
+ void unopened_text_grammar(const common_grammar_builder & builder,
+                            const std::string &            name,
+                            const std::string &            open,
+                            const std::string &            close,
+                            bool                           including) {
+-    std::set<char> letters(close.begin(), close.end());
+-    letters.insert(open.begin(), open.end());
++    const std::vector<uint32_t> open_cps  = utf8_codepoints(open);
++    const std::vector<uint32_t> close_cps = utf8_codepoints(close);
++    std::set<uint32_t> letters(close_cps.begin(), close_cps.end());
++    letters.insert(open_cps.begin(), open_cps.end());
+     // Progress through `open` (-1 once it can no longer match), and through `close`.
+     using state = std::pair<int, size_t>;
+-    const auto advance_close = [&](size_t matched, char c) {
+-        const std::string text = close.substr(0, matched) + c;
+-        for (size_t length = std::min(text.size(), close.size()); length > 0; length--) {
+-            if (text.compare(text.size() - length, length, close, 0, length) == 0) {
++    const auto advance_close = [&](size_t matched, uint32_t c) {
++        std::vector<uint32_t> text(close_cps.begin(), close_cps.begin() + static_cast<std::ptrdiff_t>(matched));
++        text.push_back(c);
++        for (size_t length = std::min(text.size(), close_cps.size()); length > 0; length--) {
++            if (std::equal(text.end() - static_cast<std::ptrdiff_t>(length), text.end(), close_cps.begin())) {
+                 return length;
+             }
+         }
+@@ -231,11 +253,17 @@ void unopened_text_grammar(const common_grammar_builder & builder,
+         pending.push_back(s);
+         return rule;
+     };
+-    const auto char_class = [](const std::set<char> & chars, bool negated) {
++    const auto char_class = [](const std::set<uint32_t> & chars, bool negated) {
+         std::string out = negated ? "[^" : "[";
+-        for (char c : chars) {
+-            char escaped[5];
+-            std::snprintf(escaped, sizeof(escaped), "\\x%02X", (unsigned char) c);
++        for (uint32_t c : chars) {
++            char escaped[12];
++            if (c <= 0xFF) {
++                std::snprintf(escaped, sizeof(escaped), "\\x%02X", c);
++            } else if (c <= 0xFFFF) {
++                std::snprintf(escaped, sizeof(escaped), "\\u%04X", c);
++            } else {
++                std::snprintf(escaped, sizeof(escaped), "\\U%08X", c);
++            }
+             out += escaped;
+         }
+         return out + "]";
+@@ -247,16 +275,16 @@ void unopened_text_grammar(const common_grammar_builder & builder,
+         if (!including) {
+             alternatives.push_back("");
+         }
+-        for (char c : letters) {
++        for (uint32_t c : letters) {
+             int next_open = -1;
+-            if (opened >= 0 && c == open[opened]) {
+-                if ((size_t) opened + 1 == open.size()) {
++            if (opened >= 0 && (size_t) opened < open_cps.size() && c == open_cps[opened]) {
++                if ((size_t) opened + 1 == open_cps.size()) {
+                     continue;  // the text begins with the opener
+                 }
+                 next_open = opened + 1;
+             }
+             const auto next_close = advance_close(closed, c);
+-            if (next_close < close.size()) {
++            if (next_close < close_cps.size()) {
+                 alternatives.push_back(char_class({ c }, false) + " " + name_of({ next_open, next_close }));
+             } else if (including) {
+                 alternatives.push_back(char_class({ c }, false));

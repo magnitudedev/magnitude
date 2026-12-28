@@ -27,7 +27,7 @@ use magnitude_artifacts::{
 use magnitude_family_common::{
     binders,
     rotary::{self, Yarn, YarnAmplitude},
-    HeaderError, Metadata, Tensors,
+    HeaderError, INPUT_BASIS_BLOCK_SIZE, Metadata, Tensors,
 };
 use magnitude_family_contracts::{
     checked_product, ActivationFunction, Affine, Attention, AttentionGate, AttentionSinks, Block,
@@ -649,6 +649,58 @@ pub fn inspect(
     } else {
         BlockLayout::MaskSlots
     };
+    let input_basis = m
+        .input_basis()
+        .map_err(|error| Error::Geometry(error.to_string()))?
+        .map(|basis| basis.to_contract());
+    let linear_fusion = matches!(fusion, DraftFusion::Linear { .. });
+    let rotated_blocks_supported =
+        residual == ResidualForm::Single && matches!(method, DraftMethod::DFlash2 { .. });
+    for tensor in &directory.tensors {
+        if !tensor.encoding.is_elastic() {
+            continue;
+        }
+        if input_basis.is_none() {
+            return Err(Error::Geometry(format!(
+                "trellis draft weight {:?} requires magnitude.input_basis metadata",
+                tensor.name
+            )));
+        }
+        let allowed_role = (linear_fusion && tensor.name == "fc.weight")
+            || (rotated_blocks_supported
+                && tensor.name.strip_prefix("blk.").is_some_and(|rest| {
+                    let Some((layer_str, suffix)) = rest.split_once('.') else {
+                        return false;
+                    };
+                    let Ok(layer) = layer_str.parse::<u64>() else {
+                        return false;
+                    };
+                    layer < block_count
+                        && matches!(
+                            suffix,
+                            "attn_q.weight"
+                                | "attn_k.weight"
+                                | "attn_v.weight"
+                                | "attn_output.weight"
+                                | "ffn_gate.weight"
+                                | "ffn_up.weight"
+                                | "ffn_down.weight"
+                        )
+                }));
+        if !allowed_role || tensor.shape.len() != 2 {
+            return Err(Error::Geometry(format!(
+                "draft weight {:?} is not an admitted trellis projection",
+                tensor.name
+            )));
+        }
+        let k = tensor.shape[1];
+        if k == 0 || !k.is_multiple_of(INPUT_BASIS_BLOCK_SIZE) {
+            return Err(Error::Geometry(format!(
+                "trellis draft weight {:?} input width ({k}) must be a non-zero multiple of {INPUT_BASIS_BLOCK_SIZE}",
+                tensor.name
+            )));
+        }
+    }
     binder.finish()?;
 
     let draft = DraftDefinition {
@@ -668,6 +720,7 @@ pub fn inspect(
         block_size,
         mask,
         layout,
+        input_basis,
     };
     m.finish()?;
     draft

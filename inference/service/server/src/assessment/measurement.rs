@@ -41,7 +41,7 @@ use seismic::PointKey;
 use seismic::measure::Record;
 use tokio::sync::{mpsc, watch};
 
-use crate::device_lock::{DeviceJob, DeviceLock, ResidentRoom};
+use crate::device_lock::{DeviceJob, DeviceLock, Requested, ResidentRoom};
 use crate::residency::worker::{JobWorker, RETIREMENT_RETRY};
 use crate::worker_process::WorkerLauncher;
 
@@ -105,6 +105,11 @@ pub trait StoredRecords: Clone + Send + Sync + 'static {
     fn unavailable(&self, reason: String) -> Self;
     /// When costs are permanently unavailable, the refusal reason.
     fn unavailable_reason(&self) -> Option<&str>;
+    /// Whether `other` has different graph memory pricing from `self` (for example,
+    /// `PointRequest::GraphCost` landed for the selected device or a secondary mesh device).
+    fn graph_cost_changed(&self, _other: &Self) -> bool {
+        false
+    }
 }
 
 impl StoredRecords for AssessmentSetup {
@@ -129,6 +134,53 @@ impl StoredRecords for AssessmentSetup {
             Measurements::Pending(_) | Measurements::Measured { .. } => None,
         }
     }
+
+    fn graph_cost_changed(&self, other: &Self) -> bool {
+        self.structure.selected.graph_cost != other.structure.selected.graph_cost
+            || self.structure.devices.len() != other.structure.devices.len()
+            || self
+                .structure
+                .devices
+                .iter()
+                .zip(&other.structure.devices)
+                .any(|(a, b)| a.graph_cost != b.graph_cost)
+    }
+}
+
+/// Publish `next` onto `status` only when the observable `MeasurementState` changes or `next`
+/// crosses a semantic measurement boundary:
+/// - stage transition (`Unmeasured -> Refining`, `Unmeasured -> Settled`, `Refining -> Settled`),
+/// - availability transition (`Unavailable` <-> measured/unmeasured),
+/// - `graph_cost` change (`PointRequest::GraphCost`), or
+/// - `just_settled` (a post-`Settled` refinement pass requested by a load returned to `Settled`).
+///
+/// Intermediate `Refining -> Refining` jobs with unchanged availability and `graph_cost` do NOT
+/// update `status`, avoiding redundant throwaway `AssessmentEnvironmentId` churn and full catalog
+/// re-assessment storms while live resident loads still reprice directly from disk via
+/// `resident.reprice()` after every job.
+fn publish_status<S: StoredRecords>(
+    status: &watch::Sender<MeasurementStatus<S>>,
+    state: MeasurementState,
+    next: S,
+    just_settled: bool,
+) -> bool {
+    status.send_if_modified(|current| {
+        let semantic_change = just_settled
+            || current.measurements.stage() != next.stage()
+            || current.measurements.unavailable_reason().is_some()
+                != next.unavailable_reason().is_some()
+            || current.measurements.graph_cost_changed(&next);
+        if semantic_change {
+            current.state = state;
+            current.measurements = next;
+            true
+        } else if current.state != state {
+            current.state = state;
+            true
+        } else {
+            false
+        }
+    })
 }
 
 /// The jobs in a row, of this service's run, that could not open the device, and why the last
@@ -174,6 +226,7 @@ fn contract_progress(progress: EngineMeasurementProgress) -> MeasurementProgress
 /// What a job's reader passes on, in order: its opening of the device, then each point it
 /// attempts and each record it stores, then the outcome.
 pub enum JobFrame {
+    Probed,
     Opened,
     Progress(EngineMeasurementProgress),
     Attempting(PointKey),
@@ -306,6 +359,7 @@ impl MeasuredMachine for ServiceMachine {
             let outcome = measure_worker(transport, request, |event| {
                 let _ = frames.blocking_send(match event {
                     MeasureEvent::Attempting(key) => JobFrame::Attempting(key),
+                    MeasureEvent::Probed => JobFrame::Probed,
                     MeasureEvent::Opened => JobFrame::Opened,
                     MeasureEvent::Progress(progress) => JobFrame::Progress(progress),
                     MeasureEvent::Recorded(key, record) => JobFrame::Recorded(key, record),
@@ -441,14 +495,15 @@ async fn run<M: MeasuredMachine>(
     // what it stored is read again once the device changes, as the job's records are after each
     // job, and requests it left run jobs again.
     let mut changes = device.changes();
+    let mut requests = device.requests();
     let mut backoff = FIRST_RETRY;
+    // What is stored, as the jobs read it: what is published may be unavailable instead
+    // (`published`), and intermediate `Refining` updates are coalesced until `Settled`.
+    let mut stage = status.borrow().measurements.stage();
     loop {
         if *shutdown.borrow() {
             return;
         }
-        // What is stored, as the jobs read it: what is published may be unavailable instead
-        // (`published`).
-        let mut stage = status.borrow().measurements.stage();
         // The jobs in a row that could not open the device, since one last did.
         let mut unopened: Option<Unopened> = None;
         while stage != Stage::Settled {
@@ -457,10 +512,12 @@ async fn run<M: MeasuredMachine>(
             }
             // A pool that is gone has no work left on the device.
             tokio::select! {
+                biased;
                 () = wait_shutdown(&mut shutdown) => return,
                 _ = settled.wait_for(|settled| *settled) => {}
             }
             let mut held = tokio::select! {
+                biased;
                 () = wait_shutdown(&mut shutdown) => return,
                 held = device.measurement() => held,
             };
@@ -480,7 +537,7 @@ async fn run<M: MeasuredMachine>(
                     Room::Unsized(error) => {
                         tracing::warn!(%error, "the measurement job's room could not be computed");
                         drop(held);
-                        if !retry(&status, &mut backoff, Duration::ZERO, &mut shutdown).await {
+                        if !retry(&status, &mut backoff, Duration::ZERO, &mut requests, &mut shutdown).await {
                             return;
                         }
                         continue;
@@ -490,6 +547,7 @@ async fn run<M: MeasuredMachine>(
                         let mut preemption = held.preemption();
                         drop(held);
                         tokio::select! {
+                            biased;
                             () = wait_shutdown(&mut shutdown) => return,
                             () = preemption.preempted() => {}
                         }
@@ -507,6 +565,7 @@ async fn run<M: MeasuredMachine>(
                 });
             }
             let started = tokio::time::Instant::now();
+            requests.mark_seen();
             let mut last_published: Option<(MeasurementProgress, tokio::time::Instant)> = None;
             let (end, released, failed_attempt) = run_job(&machine, held, &mut shutdown, |progress| {
                 if measured {
@@ -556,7 +615,7 @@ async fn run<M: MeasuredMachine>(
             if let Some((job, keys)) = released {
                 while let Err(error) = release_killed_attempts(&machine, job, &keys).await {
                     tracing::error!(error = %format!("{error:#}"), "a preempted measurement job's attempts could not be released");
-                    if !retry(&status, &mut backoff, Duration::ZERO, &mut shutdown).await {
+                    if !retry(&status, &mut backoff, Duration::ZERO, &mut requests, &mut shutdown).await {
                         return;
                     }
                 }
@@ -573,7 +632,7 @@ async fn run<M: MeasuredMachine>(
             }
             // The room was the model's again as the hold ended, and what the job stored prices its
             // experts, read from what is stored, measuring nothing.
-            let JobEnd { outcome, recorded, opened } = end;
+            let JobEnd { outcome, recorded, probed, opened } = end;
             if let (Some(resident), true) = (&beside, recorded > 0) {
                 resident.reprice();
             }
@@ -595,9 +654,13 @@ async fn run<M: MeasuredMachine>(
                 // stored before it was killed among it, as they already price the model it ran
                 // beside.
                 JobOutcome::Preempted => {
+                    let prev_stage = stage;
                     let stored = read_stored(&machine).await;
                     stage = stored.stage();
-                    status.send_replace(MeasurementStatus::stored(published(stored, unopened.as_ref())));
+                    let next = published(stored, unopened.as_ref());
+                    let state = MeasurementStatus::stored(next.clone()).state;
+                    let just_settled = prev_stage != Stage::Settled && stage == Stage::Settled;
+                    publish_status(&status, state, next, just_settled);
                     // Give a simultaneous process-group shutdown signal a turn before starting a
                     // replacement job.
                     tokio::task::yield_now().await;
@@ -646,54 +709,70 @@ async fn run<M: MeasuredMachine>(
                     true
                 }
             };
-            let progressed = recorded > 0 && !failed;
-            let measurements = read_stored(&machine).await;
-            stage = measurements.stage();
-            let measurements = published(measurements, unopened.as_ref());
+            let progressed = (recorded > 0 || probed > 0) && !failed;
+            let prev_stage = stage;
+            let stored = read_stored(&machine).await;
+            stage = stored.stage();
+            let measurements = published(stored, unopened.as_ref());
             let state = match measurements.stage() {
                 Stage::Unmeasured => MeasurementState::Measuring {
                     progress: last_published.map(|(progress, _)| progress),
                 },
                 Stage::Refining | Stage::Settled => MeasurementState::Measured,
             };
-            status.send_replace(MeasurementStatus {
-                state,
-                measurements,
-            });
+            let just_settled = prev_stage != Stage::Settled && stage == Stage::Settled;
+            publish_status(&status, state, measurements, just_settled);
             // It ended with what it measured stored: the next job takes the rest. One that stored
             // nothing, failed or hung otherwise fails: the next one, after the backoff, takes it.
             if stage == Stage::Settled || progressed {
                 backoff = FIRST_RETRY;
-            } else if !retry(&status, &mut backoff, started.elapsed(), &mut shutdown).await {
+            } else if !retry(&status, &mut backoff, started.elapsed(), &mut requests, &mut shutdown).await {
                 return;
             }
         }
         // The last state stands for as long as anything reads it, what is stored read again after
         // each change of the device: a load's requests leave it unsettled, and the jobs resume.
         tokio::select! {
-            () = status.closed() => return,
+            biased;
             () = wait_shutdown(&mut shutdown) => return,
+            () = status.closed() => return,
             () = changes.changed() => {}
         }
-        let measurements = read_stored(&machine).await;
-        status.send_modify(|status| status.measurements = measurements);
+        if *shutdown.borrow() {
+            return;
+        }
+        let stored = read_stored(&machine).await;
+        stage = stored.stage();
+        if stage == Stage::Settled {
+            status.send_modify(|status| status.measurements = stored);
+        } else if stage == Stage::Unmeasured {
+            publish_status(&status, MeasurementState::Unmeasured, stored, false);
+        }
     }
 }
 
 /// Wait out the backoff after a job that ran for `ran` failed, at least twice `ran` and at most
 /// [`LAST_RETRY`], which then doubles: reported as the state where what is stored gives
 /// assessment no costs yet, and otherwise only refining them, so the state stays `Measured`.
+/// Wakes immediately when an explicit [`DeviceLock::requested`] arrives (e.g. `models load` after
+/// VRAM contention clears) instead of stalling up to [`LAST_RETRY`].
 /// Returns `false` if `shutdown` fires before the backoff finishes.
 async fn retry<S: StoredRecords>(
     status: &watch::Sender<MeasurementStatus<S>>,
     backoff: &mut Duration,
     ran: Duration,
+    requests: &mut Requested,
     shutdown: &mut watch::Receiver<bool>,
 ) -> bool {
     let delay = (*backoff).max(ran.saturating_mul(2)).min(LAST_RETRY);
     retrying(status, delay);
     tokio::select! {
+        biased;
         () = wait_shutdown(shutdown) => return false,
+        () = requests.requested() => {
+            *backoff = FIRST_RETRY;
+            return true;
+        }
         () = tokio::time::sleep(delay) => {}
     }
     *backoff = delay.saturating_mul(2).min(LAST_RETRY);
@@ -719,6 +798,7 @@ fn retrying<S: StoredRecords>(status: &watch::Sender<MeasurementStatus<S>>, dela
 struct JobEnd {
     outcome: JobOutcome,
     recorded: usize,
+    probed: usize,
     opened: bool,
 }
 
@@ -781,23 +861,42 @@ async fn make_room<M: MeasuredMachine>(
     job: &mut DeviceJob,
     shutdown: &mut watch::Receiver<bool>,
 ) -> Room {
+    if *shutdown.borrow() {
+        return Room::Shutdown;
+    }
+    if job.check_preempted() {
+        return Room::Preempted;
+    }
     let room = {
         let machine = Arc::clone(machine);
-        magnitude_service_utils::blocking::run(move || machine.room()).await
+        let sizing = magnitude_service_utils::blocking::run(move || machine.room());
+        tokio::select! {
+            biased;
+            () = wait_shutdown(shutdown) => return Room::Shutdown,
+            () = job.preempted() => return Room::Preempted,
+            room = sizing => room,
+        }
     };
     let bytes = match room {
         Ok(bytes) => bytes,
         Err(error) => return Room::Unsized(format!("{error:#}")),
     };
+    if *shutdown.borrow() {
+        return Room::Shutdown;
+    }
+    if job.check_preempted() {
+        return Room::Preempted;
+    }
     tokio::select! {
+        biased;
+        () = wait_shutdown(shutdown) => Room::Shutdown,
+        () = job.preempted() => Room::Preempted,
         answer = resident.claim(bytes) => match answer {
             Ok(RoomAnswer::Made) => Room::Made,
             Ok(RoomAnswer::Refused(refusal)) => Room::Unmade(Unmade::Refused(refusal)),
             Ok(RoomAnswer::Released) => unreachable!("the job's room is released only by the end of its hold"),
             Err(error) => Room::Unmade(Unmade::Unanswered(error)),
         },
-        () = job.preempted() => Room::Preempted,
-        () = wait_shutdown(shutdown) => Room::Shutdown,
     }
 }
 
@@ -852,6 +951,19 @@ async fn run_job<M: MeasuredMachine>(
             JobEnd {
                 outcome: JobOutcome::Shutdown,
                 recorded: 0,
+                probed: 0,
+                opened: false,
+            },
+            None,
+            None,
+        );
+    }
+    if exclusive.check_preempted() {
+        return (
+            JobEnd {
+                outcome: JobOutcome::Preempted,
+                recorded: 0,
+                probed: 0,
                 opened: false,
             },
             None,
@@ -871,7 +983,7 @@ async fn run_job<M: MeasuredMachine>(
         Ok(started) => started,
         Err(error) => {
             let outcome = JobOutcome::Unstarted(format!("{error:#}"));
-            return (JobEnd { outcome, recorded: 0, opened: false }, None, None);
+            return (JobEnd { outcome, recorded: 0, probed: 0, opened: false }, None, None);
         }
     };
     // Beside an idle resident model, the room it made is credited by the job's footprint.
@@ -887,8 +999,13 @@ async fn run_job<M: MeasuredMachine>(
     let mut opened = false;
     // The records the job reported storing.
     let mut recorded = 0;
+    // Device-property probe completions reported by the job.
+    let mut probed = 0;
     let outcome = loop {
         tokio::select! {
+            biased;
+            () = wait_shutdown(shutdown) => break Err(Killed::Shutdown),
+            () = exclusive.preempted() => break Err(Killed::Preempted),
             frame = frames.recv() => {
                 match frame {
                     Some(JobFrame::Attempting(key)) => {
@@ -901,6 +1018,9 @@ async fn run_job<M: MeasuredMachine>(
                         );
                         active_point = Some(key.clone());
                         attempted.push(key);
+                    }
+                    Some(JobFrame::Probed) => {
+                        probed += 1;
                     }
                     Some(JobFrame::Opened) => {
                         tracing::info!(
@@ -925,8 +1045,6 @@ async fn run_job<M: MeasuredMachine>(
             }
             // Each frame ends the silence: a job is hung only once silent past its limit.
             () = tokio::time::sleep(hang_silence(opened)) => break Err(Killed::Hung),
-            () = exclusive.preempted() => break Err(Killed::Preempted),
-            () = wait_shutdown(shutdown) => break Err(Killed::Shutdown),
         }
     };
     let hung_diagnostics = matches!(outcome, Err(Killed::Hung)).then(|| process.diagnostics());
@@ -962,7 +1080,7 @@ async fn run_job<M: MeasuredMachine>(
         Ok(Err(_)) | Err(Killed::Hung | Killed::Shutdown) => true,
         Err(Killed::Preempted) => false,
     };
-    if recorded > 0 && !job_failed {
+    if (recorded > 0 || probed > 0) && !job_failed {
         exclusive.progressed();
     }
     let mut retiring = (process, exclusive);
@@ -1012,6 +1130,7 @@ async fn run_job<M: MeasuredMachine>(
                 JobEnd {
                     outcome: JobOutcome::Ended(outcome),
                     recorded,
+                    probed,
                     opened,
                 },
                 None,
@@ -1028,6 +1147,7 @@ async fn run_job<M: MeasuredMachine>(
                 active_point = Some(key.clone());
                 attempted.push(key);
             }
+            JobFrame::Probed => probed += 1,
             JobFrame::Opened => opened = true,
             JobFrame::Recorded(key, record) => {
                 recorded += 1;
@@ -1073,6 +1193,7 @@ async fn run_job<M: MeasuredMachine>(
         JobEnd {
             outcome,
             recorded,
+            probed,
             opened,
         },
         released.then_some((job, attempted)),
@@ -1154,6 +1275,9 @@ mod tests {
         refusals: AtomicUsize,
         /// Each job's start and what a resident model beside it was asked, in order.
         log: Arc<Mutex<Vec<String>>>,
+        /// Optional gate that pauses `MeasuredMachine::room()` until released, signaling
+        /// entry on the first channel and blocking on the second.
+        room_gate: Mutex<Option<(tokio::sync::oneshot::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
     }
 
     impl ScriptedMachine {
@@ -1168,6 +1292,7 @@ mod tests {
                 recorded_failures: Mutex::new(Vec::new()),
                 refusals: AtomicUsize::new(0),
                 log: Arc::default(),
+                room_gate: Mutex::new(None),
             })
         }
 
@@ -1248,6 +1373,10 @@ mod tests {
         }
 
         fn room(&self) -> anyhow::Result<u64> {
+            if let Some((entered, release)) = self.room_gate.lock().unwrap().take() {
+                let _ = entered.send(());
+                let _ = release.recv();
+            }
             Ok(SCRATCH)
         }
     }
@@ -2178,5 +2307,439 @@ mod tests {
         );
         shutdown_tx.send_replace(true);
         owner.ended().await;
+    }
+
+    /// Issue #448: when standing measurement is sleeping in retry backoff after a
+    /// transient `MeasureFailure::Busy` (e.g. VRAM contention), an explicit
+    /// `device.requested()` (from `models load`) wakes `retry()` immediately
+    /// instead of stalling up to `FIRST_RETRY`..`LAST_RETRY`.
+    #[tokio::test(start_paused = true)]
+    async fn models_load_requested_wakes_backed_off_retry_immediately() {
+        let (first, _, _a) = job(vec![JobFrame::Finished(Ok(vec![MeasureFailure::Busy {
+            reason: "driver refused allocation while VRAM busy".into(),
+        }]))]);
+        let record = Record::Measured(seismic::measure::Timing {
+            median: 1e-3,
+            interval: None,
+            samples: 1,
+        });
+        let (second, _, _b) = job(vec![
+            JobFrame::Recorded(key("probe"), record),
+            JobFrame::Finished(Ok(Vec::new())),
+        ]);
+        let machine = ScriptedMachine::new(vec![first, second], vec![PENDING, COMPLETE]);
+        let device = DeviceLock::default();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let began = tokio::time::Instant::now();
+        let (mut status, owner) = start(
+            machine.clone(),
+            PENDING,
+            device.clone(),
+            settled(),
+            shutdown_rx,
+        );
+        // Wait for the first busy job to enter backoff (`MeasurementState::Failed`).
+        status
+            .wait_for(|status| matches!(status.state, MeasurementState::Failed { .. }))
+            .await
+            .unwrap();
+        assert_eq!(machine.started.load(Ordering::SeqCst), 1);
+
+        // Advance only 1 second (well short of `FIRST_RETRY` = 40 s), then trigger
+        // `device.requested()` as `models load` does once VRAM frees up.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        device.requested();
+
+        let measured = status
+            .wait_for(|status| status.measurements == COMPLETE)
+            .await
+            .unwrap()
+            .clone();
+        assert_eq!(measured.state, MeasurementState::Measured);
+        assert_eq!(machine.started.load(Ordering::SeqCst), 2);
+        let elapsed = began.elapsed();
+        assert!(
+            elapsed < FIRST_RETRY / 2,
+            "explicit device.requested() must wake retry() immediately, not sleep {elapsed:?}"
+        );
+        shutdown_tx.send_replace(true);
+        owner.ended().await;
+    }
+
+    /// Issue #507: multi-job `Unmeasured -> Refining_1 -> Refining_2 -> Refining_3 -> Settled`
+    /// must publish to assessment only on semantic boundaries (`Unmeasured -> Measured` and
+    /// `Refining -> Settled`) rather than churning intermediate `Refining` environments, while
+    /// `resident.reprice()` still fires after every job that records new measurements.
+    #[tokio::test(start_paused = true)]
+    async fn multi_job_refining_publishes_only_measured_and_settled_while_repricing_resident() {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        struct VersionedStored {
+            stage: Stage,
+            version: u64,
+            unavailable: bool,
+            graph_cost: u64,
+        }
+
+        impl StoredRecords for VersionedStored {
+            fn stage(&self) -> Stage {
+                if self.unavailable {
+                    Stage::Settled
+                } else {
+                    self.stage
+                }
+            }
+
+            fn unavailable(&self, _: String) -> Self {
+                Self {
+                    stage: Stage::Settled,
+                    version: self.version,
+                    unavailable: true,
+                    graph_cost: self.graph_cost,
+                }
+            }
+
+            fn unavailable_reason(&self) -> Option<&str> {
+                self.unavailable.then_some("unavailable")
+            }
+
+            fn graph_cost_changed(&self, other: &Self) -> bool {
+                self.graph_cost != other.graph_cost
+            }
+        }
+
+        struct VersionedMachine {
+            jobs: Mutex<Vec<StartedJob>>,
+            stored: Mutex<VersionedStored>,
+            reads: Mutex<std::collections::VecDeque<VersionedStored>>,
+            started: AtomicUsize,
+        }
+
+        impl MeasuredMachine for VersionedMachine {
+            type Stored = VersionedStored;
+
+            fn stored(&self) -> VersionedStored {
+                if let Some(read) = self.reads.lock().unwrap().pop_front() {
+                    *self.stored.lock().unwrap() = read;
+                }
+                *self.stored.lock().unwrap()
+            }
+
+            fn start(&self, _time: Duration) -> anyhow::Result<StartedJob> {
+                self.started.fetch_add(1, Ordering::SeqCst);
+                let mut jobs = self.jobs.lock().unwrap();
+                anyhow::ensure!(!jobs.is_empty(), "no job is scripted");
+                Ok(jobs.remove(0))
+            }
+
+            fn release_killed(&self, _job: MeasureJob, _keys: &[PointKey]) -> anyhow::Result<()> {
+                Ok(())
+            }
+
+            fn room(&self) -> anyhow::Result<u64> {
+                Ok(SCRATCH)
+            }
+        }
+
+        let record = || {
+            Record::Measured(seismic::measure::Timing {
+                median: 1e-3,
+                interval: None,
+                samples: 3,
+            })
+        };
+        let (j1, _, _s1) = job(vec![
+            JobFrame::Recorded(key("required"), record()),
+            JobFrame::Finished(Ok(Vec::new())),
+        ]);
+        let (j2, _, _s2) = job(vec![
+            JobFrame::Recorded(key("format_a"), record()),
+            JobFrame::Finished(Ok(Vec::new())),
+        ]);
+        let (j3, _, _s3) = job(vec![
+            JobFrame::Recorded(key("format_b"), record()),
+            JobFrame::Finished(Ok(Vec::new())),
+        ]);
+        let (j4, _, _s4) = job(vec![
+            JobFrame::Recorded(key("final"), record()),
+            JobFrame::Finished(Ok(Vec::new())),
+        ]);
+        let initial = VersionedStored {
+            stage: Stage::Unmeasured,
+            version: 0,
+            unavailable: false,
+            graph_cost: 0,
+        };
+        let reads = vec![
+            VersionedStored { stage: Stage::Refining, version: 1, unavailable: false, graph_cost: 1 },
+            VersionedStored { stage: Stage::Refining, version: 2, unavailable: false, graph_cost: 1 },
+            VersionedStored { stage: Stage::Refining, version: 3, unavailable: false, graph_cost: 1 },
+            VersionedStored { stage: Stage::Settled, version: 4, unavailable: false, graph_cost: 1 },
+        ];
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let machine = Arc::new(VersionedMachine {
+            jobs: Mutex::new(vec![j1, j2, j3, j4]),
+            stored: Mutex::new(initial),
+            reads: Mutex::new(reads.into()),
+            started: AtomicUsize::new(0),
+        });
+
+        let device = DeviceLock::default();
+        let _resident = device.try_share().unwrap();
+        device.resident_idle(Some(IdleResident {
+            instance: ModelInstanceId("resident".to_owned()),
+            room: Arc::new(ScriptedRoom {
+                answer: RoomAnswer::Made,
+                log: Arc::clone(&log),
+            }),
+        }));
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (status, owner) = start(machine.clone(), initial, device, settled(), shutdown_rx);
+        let mut seen = status.clone();
+        let published_versions = tokio::spawn(async move {
+            let mut versions = Vec::new();
+            while seen.changed().await.is_ok() {
+                let s = seen.borrow_and_update().clone();
+                if s.state == MeasurementState::Measured {
+                    versions.push(s.measurements.version);
+                    if s.measurements.stage == Stage::Settled {
+                        break;
+                    }
+                }
+            }
+            versions
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(machine.started.load(Ordering::SeqCst), 4);
+        let reprices = log.lock().unwrap().iter().filter(|entry| *entry == "reprice").count();
+        assert_eq!(reprices, 4, "resident.reprice() must still fire after every job");
+        assert_eq!(
+            published_versions,
+            vec![1, 4],
+            "must publish only Unmeasured->Measured (v1) and Refining->Settled (v4), not intermediate Refining jobs: {published_versions:?}"
+        );
+        shutdown_tx.send_replace(true);
+        owner.ended().await;
+
+        // Also verify that a `graph_cost` change during `Refining` IS a semantic boundary
+        // and publishes immediately.
+        let (gc_status, mut gc_rx) = watch::channel(MeasurementStatus::stored(VersionedStored {
+            stage: Stage::Refining,
+            version: 1,
+            unavailable: false,
+            graph_cost: 1,
+        }));
+        assert!(
+            !publish_status(
+                &gc_status,
+                MeasurementState::Measured,
+                VersionedStored {
+                    stage: Stage::Refining,
+                    version: 2,
+                    unavailable: false,
+                    graph_cost: 1,
+                },
+                false,
+            ),
+            "unchanged graph_cost during Refining must not publish"
+        );
+        assert!(
+            publish_status(
+                &gc_status,
+                MeasurementState::Measured,
+                VersionedStored {
+                    stage: Stage::Refining,
+                    version: 3,
+                    unavailable: false,
+                    graph_cost: 2,
+                },
+                false,
+            ),
+            "graph_cost change during Refining must publish immediately"
+        );
+        assert!(gc_rx.has_changed().unwrap());
+        assert_eq!(gc_rx.borrow_and_update().measurements.version, 3);
+    }
+
+    /// On a probe-revision upgrade (`records/` already cached, only backend probes
+    /// unrun), a job that emits `JobFrame::Probed` with zero `Recorded` points
+    /// counts as progress: a partial probe job advances to the next job immediately
+    /// without retry backoff, and once all probes are stored the loop settles cleanly.
+    #[tokio::test(start_paused = true)]
+    async fn probe_only_upgrade_job_progresses_without_backoff() {
+        let (partial, _, _p1) = job(vec![
+            JobFrame::Probed,
+            JobFrame::Finished(Ok(vec![MeasureFailure::Probe {
+                reason: "probe `wide_accumulators` was not started before the job's deadline".into(),
+            }])),
+        ]);
+        let (final_probe, _, _p2) = job(vec![
+            JobFrame::Probed,
+            JobFrame::Finished(Ok(Vec::new())),
+        ]);
+        // Start in `Refining` (cached costs + unrun probes), stay `Refining` after
+        // the partial probe job, then become `COMPLETE` (`Settled`) after the second job.
+        let machine = ScriptedMachine::new(
+            vec![partial, final_probe],
+            vec![REFINING, COMPLETE],
+        );
+        let (shutdown_tx, shutdown) = watch::channel(false);
+        let (mut status, owner) = start(
+            machine.clone(),
+            REFINING,
+            DeviceLock::default(),
+            settled(),
+            shutdown,
+        );
+        let began = tokio::time::Instant::now();
+        status
+            .wait_for(|status| status.measurements.stage() == Stage::Settled)
+            .await
+            .unwrap();
+        assert_eq!(machine.started.load(Ordering::SeqCst), 2);
+        assert!(
+            began.elapsed() < FIRST_RETRY,
+            "partial probe-only job must progress without retry backoff, elapsed={:?}",
+            began.elapsed()
+        );
+        shutdown_tx.send_replace(true);
+        owner.ended().await;
+    }
+
+    /// Regression for the 18-35s beside-idle admission stall and spurious `IdleClass` eviction:
+    /// when a request arrives while `make_room()` is blocked inside `machine.room()`, `make_room()`
+    /// must preempt immediately, release the beside-idle `DeviceJob` so `admit_request()` unblocks
+    /// at once, and never call `resident.claim()` or `machine.start()`.
+    #[tokio::test(start_paused = true)]
+    async fn preemption_during_machine_room_admits_request_immediately_without_claiming_room() {
+        let machine = ScriptedMachine::new(Vec::new(), vec![PENDING]);
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *machine.room_gate.lock().unwrap() = Some((entered_tx, release_rx));
+
+        let device = DeviceLock::default();
+        let _resident = device.try_share().unwrap();
+        let idle = room(&machine, RoomAnswer::Made);
+        device.resident_idle(Some(idle));
+
+        let (shutdown_tx, shutdown) = watch::channel(false);
+        let (_status, owner) = start(
+            machine.clone(),
+            PENDING,
+            device.clone(),
+            settled(),
+            shutdown,
+        );
+
+        // Wait until `measurement::run` has acquired the beside-idle hold and entered `machine.room()`.
+        entered_rx
+            .await
+            .expect("measurement loop entered machine.room()");
+
+        // A request arrives while `machine.room()` is STILL blocked on `release_rx`!
+        device.resident_leased();
+        // `admit_request()` MUST unblock immediately without waiting for `machine.room()`.
+        let admit = tokio::spawn({
+            let device = device.clone();
+            async move { device.admit_request().await }
+        });
+        for _ in 0..64 {
+            if admit.is_finished() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            admit.is_finished(),
+            "admit_request must unblock immediately when preemption arrives during machine.room()"
+        );
+        admit.await.unwrap();
+        assert_eq!(
+            machine.log(),
+            vec!["release".to_owned()],
+            "preempted make_room must never call resident.claim() or machine.start()"
+        );
+        assert_eq!(machine.started.load(Ordering::SeqCst), 0);
+
+        // Shut down cleanly and unblock the detached blocking thread.
+        shutdown_tx.send_replace(true);
+        owner.ended().await;
+        let _ = release_tx.send(());
+    }
+
+    /// An already-preempted `DeviceJob` entering `make_room()` or `run_job()` must return
+    /// `Preempted` immediately without calling `resident.claim()` or `machine.start()`.
+    #[tokio::test(start_paused = true)]
+    async fn already_preempted_job_never_claims_room_or_spawns_worker() {
+        let (unused, _, _open) = job(Vec::new());
+        let machine = ScriptedMachine::new(vec![unused], vec![PENDING]);
+        let device = DeviceLock::default();
+        let _resident = device.try_share().unwrap();
+        let idle = room(&machine, RoomAnswer::Made);
+        device.resident_idle(Some(idle.clone()));
+        let mut held = device.measurement().await;
+        // Request arrives and preempts `held` BEFORE `make_room` or `run_job` starts.
+        device.resident_leased();
+        let (_shutdown_tx, mut shutdown) = watch::channel(false);
+        let room_outcome = make_room(&machine, idle.room.as_ref(), &mut held, &mut shutdown).await;
+        assert!(matches!(room_outcome, Room::Preempted));
+        assert!(
+            machine.log().is_empty(),
+            "already-preempted make_room must not call resident.claim(): {:?}",
+            machine.log()
+        );
+        drop(held);
+        drop(_resident);
+
+        // Same guarantee for `run_job`: an already-preempted exclusive hold must not call `machine.start()`.
+        let exclusive = device.try_job().expect("device is free");
+        let waiting_share = tokio::spawn({
+            let device = device.clone();
+            async move { device.share().await }
+        });
+        settle().await;
+        let (end, released, failed) = run_job(&machine, exclusive, &mut shutdown, |_| {}).await;
+        assert!(matches!(end.outcome, JobOutcome::Preempted));
+        assert!(released.is_none());
+        assert!(failed.is_none());
+        assert_eq!(machine.started.load(Ordering::SeqCst), 0);
+        drop(waiting_share.await.unwrap());
+    }
+
+    /// Regression for shutdown hanging when worker retirement releases `DeviceLock` and notifies
+    /// `changes` right as service shutdown begins: once `shutdown` is signaled, `measurement::run`
+    /// must exit immediately without waking on `changes.changed()` into a blocking `stored()` scan.
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_with_device_change_skips_read_stored() {
+        let machine = ScriptedMachine::new(Vec::new(), vec![COMPLETE]);
+        let device = DeviceLock::default();
+        let resident = device.try_share().expect("acquire resident share");
+        let (shutdown_tx, shutdown) = watch::channel(false);
+        let (_status, owner) = start(
+            machine.clone(),
+            COMPLETE,
+            device.clone(),
+            settled(),
+            shutdown,
+        );
+        settle().await;
+        assert_eq!(
+            machine.reads.lock().unwrap().len(),
+            1,
+            "settled measurement loop should park without calling stored()"
+        );
+
+        // Signal shutdown before retiring the resident share (matching StoreRuntime::shutdown_compute).
+        shutdown_tx.send_replace(true);
+        drop(resident);
+        owner.ended().await;
+
+        assert_eq!(
+            machine.reads.lock().unwrap().len(),
+            1,
+            "shutdown must win over changes.changed() and never invoke stored()"
+        );
     }
 }

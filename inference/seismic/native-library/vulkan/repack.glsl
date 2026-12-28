@@ -127,9 +127,39 @@ void repack_detail_zero_bytes(uint64_t place, uint64_t count) {
         element_u8_put(place + at, 0u);
 }
 
-// `bytes` bytes of the record words `words` from word `first` at `place`, in
-// stores of `unit` bytes (the record's alignments,
-// SEISMIC_CONVERSION_<C>_*_ALIGNMENT).
+// Macro-inlined store of `BYTES` bytes from `WORDS[FIRST..]` at `PLACE` in
+// stores of `UNIT` bytes (all compile-time constants at every call site):
+// avoids passing `uint words[C##_WORDS]` by value into non-inlined helpers and
+// avoids dynamic Function-array `OpAccessChain` indexing on drivers with
+// `inline_calls = false` (`AMD_PROPRIETARY` LLPC, Issues #355/#500).
+#define REPACK_DETAIL_STORE(PLACE, WORDS, FIRST, BYTES, UNIT) \
+    do { \
+        if ((BYTES) > 0u) { \
+            const uint64_t rds_place = (PLACE); \
+            if ((UNIT) == 16u) { \
+                [[unroll]] for (uint rds_at = 0u; rds_at < (BYTES) / 4u; rds_at += 4u) \
+                    element_uvec4_put(rds_place + 4ul * uint64_t(rds_at), \
+                        uvec4((WORDS)[(FIRST) + rds_at], (WORDS)[(FIRST) + rds_at + 1u], \
+                            (WORDS)[(FIRST) + rds_at + 2u], (WORDS)[(FIRST) + rds_at + 3u])); \
+            } else if ((UNIT) == 8u) { \
+                [[unroll]] for (uint rds_at = 0u; rds_at < (BYTES) / 4u; rds_at += 2u) \
+                    element_uvec2_put(rds_place + 4ul * uint64_t(rds_at), \
+                        uvec2((WORDS)[(FIRST) + rds_at], (WORDS)[(FIRST) + rds_at + 1u])); \
+            } else if ((UNIT) == 4u) { \
+                [[unroll]] for (uint rds_at = 0u; rds_at < (BYTES) / 4u; ++rds_at) \
+                    element_u32_put(rds_place + 4ul * uint64_t(rds_at), (WORDS)[(FIRST) + rds_at]); \
+            } else if ((UNIT) == 2u) { \
+                [[unroll]] for (uint rds_hw = 0u; rds_hw < (BYTES) / 2u; ++rds_hw) \
+                    element_u16_put(rds_place + 2ul * uint64_t(rds_hw), \
+                        (WORDS)[(FIRST) + rds_hw / 2u] >> (16u * (rds_hw % 2u))); \
+            } else { \
+                [[unroll]] for (uint rds_b = 0u; rds_b < (BYTES); ++rds_b) \
+                    element_u8_put(rds_place + uint64_t(rds_b), \
+                        (WORDS)[(FIRST) + rds_b / 4u] >> (8u * (rds_b % 4u))); \
+            } \
+        } \
+    } while (false)
+
 // C, S and D are complete ABI prefixes; paste their suffixes here so
 // conversion presence flags are not expanded while forwarding a prefix.
 #define REPACK_TILE(NAME, C, S, D) \
@@ -138,43 +168,8 @@ void repack_detail_zero_bytes(uint64_t place, uint64_t count) {
         int rows16[D##_LAYOUT_ROWS16]; \
         int unpadded[D##_GROUP_MULTIPLE == 1 ? 1 : -1]; \
     }; \
-    void NAME##_store(uint64_t place, uint words[C##_WORDS], uint first, uint bytes, uint unit) { \
-        if (unit == 16u) { \
-            [[unroll]] for (uint at = 0u; at < bytes / 4u; at += 4u) \
-                element_uvec4_put(place + 4u * at, \
-                    uvec4(words[first + at], words[first + at + 1u], words[first + at + 2u], words[first + at + 3u])); \
-        } else if (unit == 8u) { \
-            [[unroll]] for (uint at = 0u; at < bytes / 4u; at += 2u) \
-                element_uvec2_put(place + 4u * at, uvec2(words[first + at], words[first + at + 1u])); \
-        } else if (unit == 4u) { \
-            [[unroll]] for (uint at = 0u; at < bytes / 4u; ++at) \
-                element_u32_put(place + 4u * at, words[first + at]); \
-        } else if (unit == 2u) { \
-            [[unroll]] for (uint half_word = 0u; half_word < bytes / 2u; ++half_word) \
-                element_u16_put(place + 2u * half_word, words[first + half_word / 2u] >> (16u * (half_word % 2u))); \
-        } else { \
-            [[unroll]] for (uint byte = 0u; byte < bytes; ++byte) \
-                element_u8_put(place + byte, words[first + byte / 4u] >> (8u * (byte % 4u))); \
-        } \
-    } \
     uint NAME##_tile_columns() { \
         return uint(C##_UNIT_COLUMNS); \
-    } \
-    /* The unit's code words of the tile at `column0`, stored into row `row`. */ \
-    void NAME##_place_unit(uint64_t row, uint column0, uint words[C##_WORDS]) { \
-        const uint unit = column0 / NAME##_tile_columns(); \
-        NAME##_store(row + D##_ROW_CODES + uint64_t(unit) * (4u * C##_CODES_UNIT_WORDS), \
-            words, 0u, 4u * C##_CODES_UNIT_WORDS, C##_CODES_ALIGNMENT); \
-        NAME##_store(row + D##_ROW_HIGH + uint64_t(unit) * (4u * C##_HIGH_UNIT_WORDS), \
-            words, C##_CODES_UNIT_WORDS, 4u * C##_HIGH_UNIT_WORDS, C##_HIGH_ALIGNMENT); \
-    } \
-    /* The fixed words of the group at `column0`, stored into row `row`. */ \
-    void NAME##_place_fixed(uint64_t row, uint column0, uint words[C##_WORDS]) { \
-        const uint64_t group = column0 / uint(S##_LOGICAL_GROUP); \
-        NAME##_store(row + D##_ROW_SCALES + group * C##_SCALES_BYTES, words, \
-            C##_SCALES_WORD, C##_SCALES_BYTES, C##_SCALES_ALIGNMENT); \
-        NAME##_store(row + D##_ROW_SUPERS + group * C##_SUPERS_BYTES, words, \
-            C##_SUPERS_WORD, C##_SUPERS_BYTES, C##_SUPERS_ALIGNMENT); \
     } \
     /* The row's alignment tails, zero, by its last tile. */ \
     void NAME##_place_tails(uint64_t row, uint column0) { \
@@ -189,25 +184,41 @@ void repack_detail_zero_bytes(uint64_t place, uint64_t count) {
     } \
     void NAME##_place(uint64_t packet, uint64_t scale, uint64_t row, uint column0) { \
         const uint within = column0 % uint(S##_LOGICAL_GROUP); \
+        const uint unit = column0 / uint(C##_UNIT_COLUMNS); \
         uint words[C##_WORDS]; \
-        REPACK_DETAIL_PLANAR(S##_GRID_PLANAR)(C##_UNIT(packet, scale, within / NAME##_tile_columns(), words), \
-            C##_UNIT(packet, within / NAME##_tile_columns(), words)); \
-        NAME##_place_unit(row, column0, words); \
+        REPACK_DETAIL_PLANAR(S##_GRID_PLANAR)(C##_UNIT(packet, scale, within / uint(C##_UNIT_COLUMNS), words), \
+            C##_UNIT(packet, within / uint(C##_UNIT_COLUMNS), words)); \
+        REPACK_DETAIL_STORE(row + D##_ROW_CODES + uint64_t(unit) * (4ul * uint64_t(C##_CODES_UNIT_WORDS)), \
+            words, 0u, 4u * uint(C##_CODES_UNIT_WORDS), uint(C##_CODES_ALIGNMENT)); \
+        REPACK_DETAIL_STORE(row + D##_ROW_HIGH + uint64_t(unit) * (4ul * uint64_t(C##_HIGH_UNIT_WORDS)), \
+            words, uint(C##_CODES_UNIT_WORDS), 4u * uint(C##_HIGH_UNIT_WORDS), uint(C##_HIGH_ALIGNMENT)); \
         if (within == 0u) { \
+            const uint64_t group = uint64_t(column0 / uint(S##_LOGICAL_GROUP)); \
             REPACK_DETAIL_PLANAR(S##_GRID_PLANAR)(C##_FIXED(packet, scale, words), C##_FIXED(packet, words)); \
-            NAME##_place_fixed(row, column0, words); \
+            REPACK_DETAIL_STORE(row + D##_ROW_SCALES + group * uint64_t(C##_SCALES_BYTES), \
+                words, uint(C##_SCALES_WORD), uint(C##_SCALES_BYTES), uint(C##_SCALES_ALIGNMENT)); \
+            REPACK_DETAIL_STORE(row + D##_ROW_SUPERS + group * uint64_t(C##_SUPERS_BYTES), \
+                words, uint(C##_SUPERS_WORD), uint(C##_SUPERS_BYTES), uint(C##_SUPERS_ALIGNMENT)); \
         } \
         NAME##_place_tails(row, column0); \
     } \
     void NAME##_place_shared(uint packet, uint scale, uint64_t row, uint column0) { \
         const uint within = column0 % uint(S##_LOGICAL_GROUP); \
+        const uint unit = column0 / uint(C##_UNIT_COLUMNS); \
         uint words[C##_WORDS]; \
-        REPACK_DETAIL_PLANAR(S##_GRID_PLANAR)(C##_UNIT_SHARED(packet, scale, within / NAME##_tile_columns(), words), \
-            C##_UNIT_SHARED(packet, within / NAME##_tile_columns(), words)); \
-        NAME##_place_unit(row, column0, words); \
+        REPACK_DETAIL_PLANAR(S##_GRID_PLANAR)(C##_UNIT_SHARED(packet, scale, within / uint(C##_UNIT_COLUMNS), words), \
+            C##_UNIT_SHARED(packet, within / uint(C##_UNIT_COLUMNS), words)); \
+        REPACK_DETAIL_STORE(row + D##_ROW_CODES + uint64_t(unit) * (4ul * uint64_t(C##_CODES_UNIT_WORDS)), \
+            words, 0u, 4u * uint(C##_CODES_UNIT_WORDS), uint(C##_CODES_ALIGNMENT)); \
+        REPACK_DETAIL_STORE(row + D##_ROW_HIGH + uint64_t(unit) * (4ul * uint64_t(C##_HIGH_UNIT_WORDS)), \
+            words, uint(C##_CODES_UNIT_WORDS), 4u * uint(C##_HIGH_UNIT_WORDS), uint(C##_HIGH_ALIGNMENT)); \
         if (within == 0u) { \
+            const uint64_t group = uint64_t(column0 / uint(S##_LOGICAL_GROUP)); \
             REPACK_DETAIL_PLANAR(S##_GRID_PLANAR)(C##_FIXED_SHARED(packet, scale, words), C##_FIXED_SHARED(packet, words)); \
-            NAME##_place_fixed(row, column0, words); \
+            REPACK_DETAIL_STORE(row + D##_ROW_SCALES + group * uint64_t(C##_SCALES_BYTES), \
+                words, uint(C##_SCALES_WORD), uint(C##_SCALES_BYTES), uint(C##_SCALES_ALIGNMENT)); \
+            REPACK_DETAIL_STORE(row + D##_ROW_SUPERS + group * uint64_t(C##_SUPERS_BYTES), \
+                words, uint(C##_SUPERS_WORD), uint(C##_SUPERS_BYTES), uint(C##_SUPERS_ALIGNMENT)); \
         } \
         NAME##_place_tails(row, column0); \
     }

@@ -500,6 +500,7 @@ export function ContextDialog({
         downloadBytes: 0,
         drafterBytes: 0,
         drafterTarget: null,
+        assessmentStatus: previewRung.fits ? "Fits" : "DoesNotFit",
         fits: previewRung.fits,
         measuring: false,
         speed: previewRung.speed,

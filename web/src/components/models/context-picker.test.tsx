@@ -30,6 +30,7 @@ const makeQuant = (overrides: Partial<QuantView> = {}): QuantView => ({
   downloadBytes: 12 * GIB,
   drafterBytes: 0,
   drafterTarget: null,
+  assessmentStatus: overrides.fits === false ? "DoesNotFit" : "Fits",
   fits: true,
   measuring: false,
   speed: 62,
@@ -80,18 +81,13 @@ describe("context window UI", () => {
   })
 
   it("shows the warm bordered inline tight-fit Context row inside Details with one-click rescue and Change", () => {
-    const tightModel = {
+    const tightModel: OwnedModel = {
       modelId: "hf:owner/model/model-Q8.gguf",
       name: "Qwen3.6 35B",
-      searchText: "qwen3.6 35b q8_0",
       lab: undefined,
       country: null,
-      fineTuneOf: null,
-      source: "Hugging Face",
-      location: "/models",
-      managed: true,
-      hasUpdate: false,
-      contextLimit: 262_144,
+      developer: null,
+      license: null,
       quant: makeQuant({
         key: "hf:owner/model/model-Q8.gguf",
         name: "Q8_0",
@@ -100,16 +96,19 @@ describe("context window UI", () => {
         servedContext: null,
         tightFitContext: { tokens: 24_576, speed: 38 },
       }),
+      contextLimit: 262_144,
+      location: "/models",
+      found: false,
       drafter: null,
       drafterChoosable: false,
+      searchText: "qwen3.6 35b q8_0",
       unsupported: null,
       assessmentFailure: null,
       failure: null,
-      developer: null,
-      license: null,
-      missingProjectorBytes: 0,
-      otherQuants: null,
-    } as unknown as OwnedModel
+      managementPending: false,
+      managementNotices: [],
+      downloadFailure: null,
+    }
     const html = renderToStaticMarkup(
       <TooltipProvider>
         <YourModels

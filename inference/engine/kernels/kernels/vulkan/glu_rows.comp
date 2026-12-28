@@ -1,0 +1,36 @@
+// glu_rows (contract and portable body in feed_forward.seismic).
+#define KERNEL_A SEISMIC_ELEMENT_A
+#include "lib/core/activation.glsl"
+#include "lib/core/functions.glsl"
+
+void glu_rows() {
+    const uint idx = gl_WorkGroupID.x * gl_WorkGroupSize.x + gl_LocalInvocationIndex;
+    const uint f = uint(SEISMIC_DIM_F);
+    if (idx >= uint(SEISMIC_DIM_M) * f)
+        return;
+    const uint64_t row = uint64_t(idx / f);
+    const uint64_t col = uint64_t(idx % f);
+    float g = element_at(ACTIVATION_A, SEISMIC_PTR(SEISMIC_BUFFER_GATE),
+        row * SEISMIC_GATE_STRIDE_0 + col * SEISMIC_GATE_STRIDE_1);
+    float u = element_at(ACTIVATION_A, SEISMIC_PTR(SEISMIC_BUFFER_UP),
+        row * SEISMIC_UP_STRIDE_0 + col * SEISMIC_UP_STRIDE_1);
+    const int fn = int(SEISMIC_PARAM_ACTIVATION);
+    const uint limit_bits = uint(SEISMIC_PARAM_LIMIT);
+    float product;
+    if (fn == FUNCTIONS_SITU) {
+        const float gate_cap = uintBitsToFloat(limit_bits & 0xFFFF0000u);
+        const float up_cap = uintBitsToFloat((limit_bits & 0x0000FFFFu) << 16u);
+        const float gc = gate_cap > 0.0 ? functions_softcap(gate_cap, g) : g;
+        const float uc = up_cap > 0.0 ? functions_softcap(up_cap, u) : u;
+        const float sig = seismic_div_rn(1.0, 1.0 + exp(-g));
+        product = gc * sig * uc;
+    } else {
+        const float limit = uintBitsToFloat(limit_bits);
+        g = g > limit ? limit : g;
+        u = u > limit ? limit : u;
+        u = u < -limit ? -limit : u;
+        product = element_round(ACTIVATION_A, functions_activate(fn, g)) * u;
+    }
+    out_put(SEISMIC_RESULT_0_OUT,
+        row * SEISMIC_RESULT_0_STRIDE_0 + col * SEISMIC_RESULT_0_STRIDE_1, product);
+}

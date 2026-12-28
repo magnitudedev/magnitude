@@ -77,7 +77,7 @@ fn expand_scalar<B: PhysicalDialect>(
 ) -> ExpandedScalar {
     let types: Vec<_> = inputs.iter().map(|v| dtype(v.ty)).collect();
     let recipe = reference::scalar_recipe(op, &types);
-    expand_recipe(builder, &recipe, inputs)
+    expand_recipe(builder, recipe, inputs)
 }
 fn expand_recipe<B: PhysicalDialect>(
     builder: &mut PortableBuilder<'_, B>,
@@ -156,7 +156,7 @@ pub(crate) fn expand_total<B: PhysicalDialect>(
 ) -> PortableValue {
     let types: Vec<_> = inputs.iter().map(|v| dtype(v.ty)).collect();
     let recipe = reference::scalar_recipe(op, &types);
-    expand_total_recipe(builder, &recipe, inputs)
+    expand_total_recipe(builder, recipe, inputs)
 }
 pub(super) fn expand_total_recipe<B: PhysicalDialect>(
     builder: &mut PortableBuilder<'_, B>,

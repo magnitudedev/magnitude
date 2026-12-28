@@ -1,13 +1,26 @@
 import * as Command from "@effect/platform/Command"
 import { Effect, Schema } from "effect"
-import { accessSync, constants, statSync } from "node:fs"
+import { accessSync, constants, lstatSync, statSync } from "node:fs"
 import { delimiter, extname, resolve } from "node:path"
+import { envVar } from "./shell-env"
 
 export class HarnessCommandUnsupported extends Schema.TaggedError<HarnessCommandUnsupported>()("HarnessCommandUnsupported", {
   message: Schema.String,
 }) {}
 
 const DEFAULT_PATHEXT = ".COM;.EXE;.BAT;.CMD"
+// Windows MSIX App Execution Aliases (IO_REPARSE_TAG_APPEXECLINK under WindowsApps) reject
+// target-following stat/access with ERROR_CANT_ACCESS_FILE (mapped to EACCES/EINVAL/etc.),
+// while lstatSync inspects the alias entry itself.
+const WINDOWS_REPARSE_STAT_ERRORS = new Set(["EACCES", "EPERM", "EINVAL", "ENOSYS", "UNKNOWN"])
+
+export interface ExecutableFs {
+  readonly accessSync: (path: string, mode?: number) => void
+  readonly statSync: (path: string) => { isFile(): boolean }
+  readonly lstatSync: (path: string) => { isFile(): boolean; isSymbolicLink(): boolean }
+}
+
+const defaultFs: ExecutableFs = { accessSync, statSync, lstatSync }
 
 /**
  * Whether `candidate` is an existing file runnable on `platform` without invoking it.
@@ -15,11 +28,21 @@ const DEFAULT_PATHEXT = ".COM;.EXE;.BAT;.CMD"
 export const isExecutableFile = (
   candidate: string,
   platform: NodeJS.Platform = process.platform,
+  io: ExecutableFs = defaultFs,
 ): boolean => {
   try {
-    accessSync(candidate, platform === "win32" ? constants.F_OK : constants.X_OK)
-    return statSync(candidate).isFile()
-  } catch {
+    io.accessSync(candidate, platform === "win32" ? constants.F_OK : constants.X_OK)
+    return io.statSync(candidate).isFile()
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code
+    if (platform === "win32" && code !== undefined && WINDOWS_REPARSE_STAT_ERRORS.has(code)) {
+      try {
+        const entry = io.lstatSync(candidate)
+        return entry.isFile() || entry.isSymbolicLink()
+      } catch {
+        return false
+      }
+    }
     return false
   }
 }
@@ -33,7 +56,7 @@ export const findExecutable = (
   name: string,
   searchPath: string,
   platform: NodeJS.Platform = process.platform,
-  pathext: string | undefined = process.env.PATHEXT,
+  pathext: string | undefined = envVar(process.env, "PATHEXT", platform),
 ): string | undefined => {
   const windows = platform === "win32"
   const suffixes = windows

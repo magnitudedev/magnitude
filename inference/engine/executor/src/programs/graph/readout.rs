@@ -30,9 +30,9 @@ use magnitude_family_contracts::{
     Decoder, ExitNorm, ProgressiveCodeDepth, ProgressivePlane, WeightKind, WeightRole, WeightScope,
 };
 use magnitude_kernels::{
-    feature_rows, project_rows, readout_exact_rows, readout_features_rows, readout_head_rows,
-    readout_planes_rows, readout_project_rows, readout_refine_rows, readout_top_rows, sample_rows,
-    selection_notice, shape_rows, token_confidence,
+    block_fwht_256, feature_rows, project_rows, readout_exact_rows, readout_features_rows,
+    readout_head_rows, readout_planes_rows, readout_project_rows, readout_refine_rows,
+    readout_top_rows, sample_rows, selection_notice, shape_rows, token_confidence,
 };
 #[cfg(test)]
 use seismic::NativeGraphMetadata;
@@ -317,7 +317,11 @@ impl<G: GraphDraft, W: PlannedWeights + ?Sized> ProjectionBinding<G> for Planned
     }
 
     fn scale(&mut self, graph: &mut G, role: WeightRole) -> Result<(NativePort, Dim), GraphError> {
-        let extent = self.0.weight(role)?.scale.unwrap_or_else(|| Dim::from(0));
+        let extent = match self.0.weight(role)?.scale.as_deref() {
+            Some([extent]) => extent.clone(),
+            Some(other) => return Err(format!("readout scale for {role:?} expects 1D shape, got {other:?}").into()),
+            None => Dim::from(0),
+        };
         Ok((graph.port::<Dim>(Element::f32(), std::slice::from_ref(&extent))?, extent))
     }
 }
@@ -414,6 +418,7 @@ enum FeatureSource<'p> {
     /// A separate draft's fused taps: `fusion` projects the draft input rows.
     Taps {
         fusion: &'p crate::WeightPlan,
+        input_basis: Option<magnitude_family_contracts::InputBasis>,
     },
 }
 
@@ -424,7 +429,10 @@ impl<'p> FeatureSource<'p> {
             return Self::Residual { width };
         }
         match load.draft_fusion() {
-            Some(fusion) => Self::Taps { fusion },
+            Some(fusion) => Self::Taps {
+                fusion,
+                input_basis: load.draft_fusion_input_basis(),
+            },
             None => Self::Output,
         }
     }
@@ -480,6 +488,8 @@ enum FeatureEntries<'a, G: GraphDraft + 'a> {
     Residual(G::Binding<'a, feature_rows::Entry>),
     Output(G::Binding<'a, readout_features_rows::Entry>),
     Taps {
+        /// Optional `block_fwht_256` applied ahead of a rotated trellis fusion.
+        rht: Option<G::Binding<'a, block_fwht_256::Entry>>,
         /// The taps' fusion, by row range.
         fusion: G::Ranged<'a, project_rows::Entry>,
         features: G::Binding<'a, feature_rows::Entry>,
@@ -531,6 +541,8 @@ pub(crate) struct PreparedProjection {
     pub logits: Option<WorkflowTensor>,
     /// Present in selecting classes (`ReadoutKind::Selection`).
     pub selection: Option<PreparedSelection>,
+    /// Empty i32 constant ports (`token_rows`, `rht` host tags) bound to `[0]` i32.
+    pub empty_i32_ports: Vec<NativePort>,
 }
 
 #[derive(Clone)]
@@ -834,6 +846,13 @@ impl PreparedTargetReadoutGraphs {
                 &[],
             )
             .map_err(|error| error.to_string())?;
+            let absent_i32 = seismic::Tensor::from_host(
+                charges,
+                Element::i32(),
+                &[0],
+                &[],
+            )
+            .map_err(|error| error.to_string())?;
             if let Some(rows) = graph.final_rows() {
                 // A hyper-connection exit's partials have no norm: the
                 // port is empty.
@@ -865,6 +884,9 @@ impl PreparedTargetReadoutGraphs {
                             "the readout graph's head differs from the resident head".into(),
                         );
                     }
+                }
+                for port in &projection.empty_i32_ports {
+                    fixed.push((port, &absent_i32));
                 }
             }
             if let PreparedFeatureInputs::Taps(taps) = &graph.feature_inputs {
@@ -981,6 +1003,7 @@ impl PreparedTargetReadoutGraph {
             ),
             (FeatureSource::Output, _) => FeatureEntries::Output(&target.readout.features),
             (FeatureSource::Taps { .. }, Some(taps)) => FeatureEntries::Taps {
+                rht: taps.fusion_rht.as_ref(),
                 fusion: &taps.fusion,
                 features: &taps.features,
             },
@@ -1004,27 +1027,45 @@ impl PreparedTargetReadoutGraph {
                     final_row_ports(&mut prefix.graph, geometry, norm_plan, class).map_err(error)?
                 }
             };
-            let (packed, progressive) = match &target.readout.head {
-                ReadoutHeadKernels::Packed { head, .. } => (Some(head), None),
+            let (packed, packed_rht, progressive) = match &target.readout.head {
+                ReadoutHeadKernels::Packed { head, rht, .. } => (Some(head), rht.as_ref(), None),
                 ReadoutHeadKernels::Qualified {
                     packed,
                     progressive,
                     ..
                 } => {
-                    let ReadoutHeadKernels::Packed { head, .. } = packed.as_ref() else {
+                    let ReadoutHeadKernels::Packed { head, rht, .. } = packed.as_ref() else {
                         return Err(
                             "qualified target readout has no canonical packed kernel".into()
                         );
                     };
-                    (Some(head), Some(progressive))
+                    (Some(head), rht.as_ref(), Some(progressive))
                 }
             };
             // A class reads the form its scope is stored in: a qualified
             // scope's planes, through the certified levels or the full pass.
             let stored = head_plans.selected();
             let entries = match stored {
-                StoredHead::Packed { .. } => {
-                    HeadEntries::Packed(packed.ok_or("target readout has no packed recipe")?)
+                StoredHead::Packed { weight, .. } => {
+                    let rht_basis = geometry.input_basis.filter(|_| weight.is_trellis());
+                    if let Some(mode) = rht_basis.and_then(|b| b.static_rht_mode()) {
+                        HeadEntries::Packed {
+                            entry: packed.ok_or("target readout has no packed recipe")?,
+                            rht_mode: mode,
+                        }
+                    } else if let (Some(basis), Some((rht, project))) = (rht_basis, packed_rht) {
+                        HeadEntries::PackedRht {
+                            features: &target.readout.features,
+                            rht,
+                            project,
+                            basis,
+                        }
+                    } else {
+                        HeadEntries::Packed {
+                            entry: packed.ok_or("target readout has no packed recipe")?,
+                            rht_mode: 0,
+                        }
+                    }
                 }
                 StoredHead::Progressive { .. } => {
                     let kernels = progressive
@@ -1157,7 +1198,17 @@ fn feature_topology<'a, G: GraphDraft + 'a>(
                 .value;
             (PreparedFeatureInputs::Output(final_rows), out_rows, features)
         }
-        (FeatureEntries::Taps { fusion, features }, FeatureSource::Taps { fusion: plan }) => {
+        (
+            FeatureEntries::Taps {
+                rht,
+                fusion,
+                features,
+            },
+            FeatureSource::Taps {
+                fusion: plan,
+                input_basis,
+            },
+        ) => {
             let [_, width] = plan.shape[..] else {
                 return Err("the draft fusion is not a matrix".into());
             };
@@ -1166,6 +1217,24 @@ fn feature_topology<'a, G: GraphDraft + 'a>(
                 magnitude_family_contracts::ActivationDType::BF16 => Element::bf16(),
             };
             let taps = graph.port(activation, &[class.rows, width])?;
+            let rotated_taps = match (input_basis, rht) {
+                (Some(basis), Some(rht_entry)) => {
+                    let (seed, layer, role) = basis.dense_fwht_args();
+                    Some(crate::operators::routed::graph::apply_rht_2d(
+                        &mut graph,
+                        rht_entry,
+                        taps.tensor(),
+                        &Dim::from(class.rows),
+                        &Dim::from(width),
+                        seed.into(),
+                        layer.into(),
+                        role,
+                    )?)
+                }
+                (None, None) => None,
+                _ => return Err("tapped readout fusion rht entries disagree with input basis".into()),
+            };
+            let fusion_source = rotated_taps.as_ref().unwrap_or_else(|| taps.tensor());
             let weight = graph.weight_port(plan.resident, &plan.shape)?;
             // The fusion's resident second-level scale, or an absent scale.
             let scale_extent = plan.scale_extent();
@@ -1184,7 +1253,7 @@ fn feature_topology<'a, G: GraphDraft + 'a>(
                         ("WB", plan.bound),
                     ],
                     project_rows::WorkflowArgs {
-                        source: taps.tensor().into(),
+                        source: fusion_source.into(),
                         weight: weight.tensor().into(),
                         weight_scale: fusion_scale.tensor().into(),
                         weight_bound: fusion_bound.tensor().into(),
@@ -1227,7 +1296,16 @@ fn feature_topology<'a, G: GraphDraft + 'a>(
 /// The head entries of a readout graph, by its head plans; the packed
 /// projection's by row range.
 enum HeadEntries<'a, G: GraphDraft + 'a> {
-    Packed(G::Ranged<'a, readout_head_rows::Entry>),
+    Packed {
+        entry: G::Ranged<'a, readout_head_rows::Entry>,
+        rht_mode: u64,
+    },
+    PackedRht {
+        features: G::Binding<'a, readout_features_rows::Entry>,
+        rht: G::Binding<'a, block_fwht_256::Entry>,
+        project: G::Ranged<'a, readout_project_rows::Entry>,
+        basis: magnitude_family_contracts::InputBasis,
+    },
     Progressive {
         top: G::Binding<'a, readout_top_rows::Entry>,
         refine: G::Binding<'a, readout_refine_rows::Entry>,
@@ -1275,10 +1353,13 @@ pub(crate) enum ReadoutInput<'p> {
         form: InputForm,
         out_rows: &'p WorkflowTensor,
         epsilon: Argument<f32>,
+        rht_mode: u64,
     },
     PreparedFeatures {
         features: &'p WorkflowTensor,
         canonical_rows: Option<&'p WorkflowTensor>,
+        rht_mode: u64,
+        coarse_mode: u64,
     },
 }
 
@@ -1509,20 +1590,25 @@ pub(crate) fn project_readout<'a, G: GraphDraft + 'a>(
     }
 
     match (input, entries, ports) {
-        (ReadoutInput::RawRms { hidden, norm, form, out_rows, epsilon }, ProjectionEntries::RawPacked(entry),
+        (ReadoutInput::RawRms { hidden, norm, form, out_rows, epsilon, rht_mode }, ProjectionEntries::RawPacked(entry),
             ProjectionPorts::Packed { weight, scale, scale_extent }) => {
             if !geometry.columns.equals(&geometry.vocabulary) { return Err("raw packed full projection columns disagree with its table".into()); }
             let [parts, normalized] = form.dimensions(geometry.hidden.clone());
             // A projection's kernel is the range of the rows it projects.
             let entry = G::pick(entry, &geometry.projected);
+            let rht_constant = crate::programs::native_constants::GraphConstant::i32(graph, &[])?;
+            let rht = rht_constant.port().tensor().reshape(&[Dim::from(0u64), Dim::from(rht_mode)]);
+            constants.push(rht_constant);
             let dims = [("M", geometry.rows), ("O", geometry.projected), ("V", geometry.vocabulary),
-                ("D", geometry.hidden), parts, normalized, ("WS", scale_extent.clone())];
+                ("D", geometry.hidden), parts, normalized, ("WS", scale_extent.clone()),
+                ("RHT", Dim::from(rht_mode))];
             Ok(Readout { logits: graph.enqueue(entry, &dims, readout_head_rows::WorkflowArgs {
                 hidden: hidden.into(), norm: norm.into(), weight: weight.tensor().into(),
                 out_rows: out_rows.into(), weight_scale: scale.tensor().into(), epsilon, softcap,
+                rht: (&rht).into(),
             })?.value, certified: None })
         }
-        (ReadoutInput::PreparedFeatures { features, canonical_rows }, ProjectionEntries::PreparedPacked(entry),
+        (ReadoutInput::PreparedFeatures { features, canonical_rows, rht_mode, coarse_mode }, ProjectionEntries::PreparedPacked(entry),
             ProjectionPorts::Packed { weight, scale, scale_extent }) => {
             let entry = G::pick(entry, &geometry.projected);
             let operands = [geometry.projected.clone(), Dim::from(u64::from(canonical_rows.is_some())), geometry.columns.clone()];
@@ -1531,18 +1617,27 @@ pub(crate) fn project_readout<'a, G: GraphDraft + 'a>(
                 let rows = constant.port().tensor().reshape(&operands);
                 constants.push(constant); Some(rows)
             } else { None };
+            let rht_constant = crate::programs::native_constants::GraphConstant::i32(graph, &[])?;
+            let rht = rht_constant.port().tensor().reshape(&[Dim::from(0u64), Dim::from(rht_mode)]);
+            constants.push(rht_constant);
+            let coarse_constant = crate::programs::native_constants::GraphConstant::i32(graph, &[])?;
+            let coarse = coarse_constant.port().tensor().reshape(&[Dim::from(0u64), Dim::from(coarse_mode)]);
+            constants.push(coarse_constant);
             let indexed = canonical_rows.map(|rows| rows.reshape(&operands));
             let [projected, indexes, columns] = operands;
             let dims = [("O", projected), ("V", geometry.vocabulary), ("D", geometry.hidden),
-                ("S", columns), ("I", indexes), ("WS", scale_extent.clone())];
+                ("S", columns), ("I", indexes), ("WS", scale_extent.clone()),
+                ("RHT", Dim::from(rht_mode)), ("COARSE", Dim::from(coarse_mode))];
             let token_rows = match indexed.as_ref() { Some(rows) => rows.into(),
                 None => empty.as_ref().expect("implicit canonical rows own an empty operand").into() };
             Ok(Readout { logits: graph.enqueue(entry, &dims, readout_project_rows::WorkflowArgs {
                 features: features.into(), weight: weight.tensor().into(), token_rows,
                 weight_scale: scale.tensor().into(), softcap,
+                rht: (&rht).into(),
+                coarse: (&coarse).into(),
             })?.value, certified: None })
         }
-        (ReadoutInput::RawRms { hidden, norm, form, out_rows, epsilon }, ProjectionEntries::Progressive(entries),
+        (ReadoutInput::RawRms { hidden, norm, form, out_rows, epsilon, .. }, ProjectionEntries::Progressive(entries),
             ProjectionPorts::Progressive { depth, planes }) => {
             if !geometry.columns.equals(&geometry.vocabulary) { return Err("progressive full projection columns disagree with its table".into()); }
             let plane = |requested| planes.iter().find(|(kind, _)| *kind == requested).map(|(_, port)| port.tensor());
@@ -1759,15 +1854,109 @@ fn head_topology<'a, G: GraphDraft + 'a>(
         }
     );
     let head = plans.ports(&mut graph, certified, &mut PlannedPorts(weights))?;
-    let (rows, projection_entries) = match (entries, &head) {
-        (HeadEntries::Packed(entry), ProjectionPorts::Packed { scale_extent, .. })
-            if !certified =>
-        {
+    let mut constants = Vec::new();
+    let (rows, Readout { logits, certified }) = match (entries, &head) {
+        (
+            HeadEntries::Packed { entry, rht_mode },
+            ProjectionPorts::Packed { scale_extent, .. },
+        ) if !certified => {
             dimensions.push(("WS", scale_extent.clone()));
-            (
-                graph.input_for(G::first(entry), "out_rows", &dimensions)?,
+            dimensions.push(("RHT", Dim::from(rht_mode)));
+            let rows = graph.input_for(G::first(entry), "out_rows", &dimensions)?;
+            let readout = project_readout(
+                &mut graph,
                 ProjectionEntries::RawPacked(entry),
-            )
+                &head,
+                ReadoutInput::RawRms {
+                    hidden: hidden.tensor(),
+                    norm: norm.tensor(),
+                    form,
+                    out_rows: rows.tensor(),
+                    epsilon,
+                    rht_mode,
+                },
+                ProjectionGeometry {
+                    rows: rows_dim,
+                    projected,
+                    selected: selected.clone(),
+                    vocabulary: vocabulary.clone(),
+                    hidden: width,
+                    columns: vocabulary.clone(),
+                },
+                readout_softcap(geometry).into(),
+                Some(sampler),
+                &mut constants,
+            )?;
+            (rows, readout)
+        }
+        (
+            HeadEntries::PackedRht {
+                features: feat_entry,
+                rht: rht_entry,
+                project,
+                basis,
+            },
+            ProjectionPorts::Packed { .. },
+        ) if !certified => {
+            let hidden_3d = hidden.tensor().reshape(&[
+                rows_dim.clone(),
+                parts.1.clone(),
+                width.clone(),
+            ]);
+            let feat_dims = [
+                ("M", rows_dim.clone()),
+                ("O", projected.clone()),
+                ("D", width.clone()),
+                parts,
+                normalized,
+            ];
+            let rows = graph.input_for(feat_entry, "out_rows", &feat_dims)?;
+            let feat = graph
+                .enqueue::<readout_features_rows::Entry>(
+                    feat_entry,
+                    &feat_dims,
+                    readout_features_rows::WorkflowArgs {
+                        hidden: (&hidden_3d).into(),
+                        norm: norm.tensor().into(),
+                        out_rows: rows.tensor().into(),
+                        epsilon,
+                    },
+                )?
+                .value;
+            let (seed, layer, role) = basis.dense_fwht_args();
+            let feat_rot = crate::operators::routed::graph::apply_rht_2d(
+                &mut graph,
+                rht_entry,
+                &feat,
+                &projected,
+                &width,
+                seed.into(),
+                layer.into(),
+                role,
+            )?;
+            let readout = project_readout(
+                &mut graph,
+                ProjectionEntries::PreparedPacked(project),
+                &head,
+                ReadoutInput::PreparedFeatures {
+                    features: &feat_rot,
+                    canonical_rows: None,
+                    rht_mode: 0,
+                    coarse_mode: 0,
+                },
+                ProjectionGeometry {
+                    rows: rows_dim,
+                    projected,
+                    selected: selected.clone(),
+                    vocabulary: vocabulary.clone(),
+                    hidden: width,
+                    columns: vocabulary.clone(),
+                },
+                readout_softcap(geometry).into(),
+                Some(sampler),
+                &mut constants,
+            )?;
+            (rows, readout)
         }
         (
             HeadEntries::Progressive {
@@ -1783,41 +1972,41 @@ fn head_topology<'a, G: GraphDraft + 'a>(
             } else {
                 graph.input_for(planes, "out_rows", &dimensions)?
             };
-            (
-                rows,
+            let readout = project_readout(
+                &mut graph,
                 ProjectionEntries::Progressive(ProgressiveEntries {
                     top,
                     refine,
                     exact,
                     planes,
                 }),
-            )
+                &head,
+                ReadoutInput::RawRms {
+                    hidden: hidden.tensor(),
+                    norm: norm.tensor(),
+                    form,
+                    out_rows: rows.tensor(),
+                    epsilon,
+                    rht_mode: 0,
+                },
+                ProjectionGeometry {
+                    rows: rows_dim,
+                    projected,
+                    selected: selected.clone(),
+                    vocabulary: vocabulary.clone(),
+                    hidden: width,
+                    columns: vocabulary.clone(),
+                },
+                readout_softcap(geometry).into(),
+                Some(sampler),
+                &mut constants,
+            )?;
+            (rows, readout)
         }
         _ => return Err("readout head entries disagree with the physical projection".into()),
     };
-    let Readout { logits, certified } = project_readout(
-        &mut graph,
-        projection_entries,
-        &head,
-        ReadoutInput::RawRms {
-            hidden: hidden.tensor(),
-            norm: norm.tensor(),
-            form,
-            out_rows: rows.tensor(),
-            epsilon,
-        },
-        ProjectionGeometry {
-            rows: rows_dim,
-            projected,
-            selected: selected.clone(),
-            vocabulary: vocabulary.clone(),
-            hidden: width,
-            columns: vocabulary.clone(),
-        },
-        readout_softcap(geometry).into(),
-        Some(sampler),
-        &mut Vec::new(),
-    )?;
+    let empty_i32_ports: Vec<NativePort> =
+        constants.into_iter().map(|c| c.port().clone()).collect();
     if export {
         graph.export(&logits)?;
     }
@@ -1831,6 +2020,7 @@ fn head_topology<'a, G: GraphDraft + 'a>(
                 logit_rows: rows,
                 logits: exported,
                 selection: None,
+                empty_i32_ports,
             },
         });
     };
@@ -1886,6 +2076,7 @@ fn head_topology<'a, G: GraphDraft + 'a>(
                 selected,
                 token_rows,
             }),
+            empty_i32_ports,
         },
     })
 }
@@ -1948,7 +2139,7 @@ fn checked_feature_prefix<G: ElementBoundDraft>(
     let feature_elements = [("NW", norm), ("A", activation)];
     let fusion_elements = match source {
         FeatureSource::Output | FeatureSource::Residual { .. } => Vec::new(),
-        FeatureSource::Taps { fusion } => vec![
+        FeatureSource::Taps { fusion, .. } => vec![
             ("A", activation),
             ("W", fusion.resident),
             ("Y", Element::f32()),
@@ -1959,7 +2150,8 @@ fn checked_feature_prefix<G: ElementBoundDraft>(
     let entries = match source {
         FeatureSource::Residual { .. } => FeatureEntries::Residual(G::bind(&residual_elements[..])),
         FeatureSource::Output => FeatureEntries::Output(G::bind(&feature_elements[..])),
-        FeatureSource::Taps { .. } => FeatureEntries::Taps {
+        FeatureSource::Taps { input_basis, .. } => FeatureEntries::Taps {
+            rht: input_basis.map(|_| G::bind(&tap_feature_elements[..])),
             fusion: G::bind_ranged(&fusion_elements[..]),
             features: G::bind(&tap_feature_elements[..]),
         },
@@ -1996,10 +2188,34 @@ fn checked_readout_class_draft<G: ElementBoundDraft, W: PlannedWeights + ?Sized>
         StoredHead::Packed { weight, .. } => vec![("NW", norm), ("OW", weight), ("A", activation)],
         StoredHead::Progressive { .. } => Vec::new(),
     };
+    let prepared_elements = match head {
+        StoredHead::Packed { weight, .. } => vec![("OW", weight), ("A", activation)],
+        StoredHead::Progressive { .. } => Vec::new(),
+    };
     let normed_elements = [("NW", norm), ("A", activation)];
     let level_elements = [("A", activation)];
     let entries = match head {
-        StoredHead::Packed { .. } => HeadEntries::Packed(G::bind_ranged(&packed_elements[..])),
+        StoredHead::Packed { weight, .. } => {
+            let rht_basis = geometry.input_basis.filter(|_| weight.is_trellis());
+            if let Some(mode) = rht_basis.and_then(|b| b.static_rht_mode()) {
+                HeadEntries::Packed {
+                    entry: G::bind_ranged(&packed_elements[..]),
+                    rht_mode: mode,
+                }
+            } else if let Some(basis) = rht_basis {
+                HeadEntries::PackedRht {
+                    features: G::bind(&normed_elements[..]),
+                    rht: G::bind(&level_elements[..]),
+                    project: G::bind_ranged(&prepared_elements[..]),
+                    basis,
+                }
+            } else {
+                HeadEntries::Packed {
+                    entry: G::bind_ranged(&packed_elements[..]),
+                    rht_mode: 0,
+                }
+            }
+        }
         StoredHead::Progressive { .. } => HeadEntries::Progressive {
             top: G::bind(&normed_elements[..]),
             refine: G::bind(&level_elements[..]),
@@ -2748,56 +2964,72 @@ pub(crate) fn write_selection_rows(
     }
     let selected_class = sources.len();
     if let Some(shaping) = &ports.shaping {
-        let parameters = sources
-            .iter()
-            .flat_map(|&source| batch.shaping[source])
-            .flat_map(f32::to_le_bytes)
-            .collect::<Vec<_>>();
+        let param_bytes = selected_class * batch.shaping.first().map_or(0, |row| row.len()) * 4;
         active
-            .write_input(&shaping.parameters, &parameters)
+            .write_input_with(&shaping.parameters, param_bytes, |dst| {
+                let mut offset = 0;
+                for &source in sources {
+                    for value in batch.shaping[source] {
+                        dst[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+                        offset += 4;
+                    }
+                }
+            })
             .map_err(SubmitError::from)?;
-        let history = sources
-            .iter()
-            .flat_map(|&source| batch.history[source])
-            .flat_map(i32::to_le_bytes)
-            .collect::<Vec<_>>();
+        let history_bytes = selected_class * batch.history.first().map_or(0, |row| row.len()) * 4;
         active
-            .write_input(&shaping.history, &history)
+            .write_input_with(&shaping.history, history_bytes, |dst| {
+                let mut offset = 0;
+                for &source in sources {
+                    for value in batch.history[source] {
+                        dst[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+                        offset += 4;
+                    }
+                }
+            })
             .map_err(SubmitError::from)?;
     }
-    let draws = sources
-        .iter()
-        .flat_map(|&source| batch.draws[source])
-        .flat_map(u32::to_le_bytes)
-        .collect::<Vec<_>>();
-    active.write_input(&ports.draws, &draws).map_err(SubmitError::from)?;
-    if let Some(temperature) = &ports.temperature {
-        let divisors = sources
-            .iter()
-            .flat_map(|&source| score_divisor(batch.shaping[source][0]).to_le_bytes())
-            .collect::<Vec<_>>();
-        active.write_input(temperature, &divisors).map_err(SubmitError::from)?;
-    }
-    let mask_rows = sources
-        .iter()
-        .map(|&source| batch.mask_rows[source])
-        .collect::<Vec<_>>();
-    let constrained = mask_rows
-        .iter()
-        .flat_map(|&mask_row| i32::from(mask_row >= 0).to_le_bytes())
-        .collect::<Vec<_>>();
+    let draw_bytes = selected_class * batch.draws.first().map_or(0, |row| row.len()) * 4;
     active
-        .write_input(&ports.constrained, &constrained)
+        .write_input_with(&ports.draws, draw_bytes, |dst| {
+            let mut offset = 0;
+            for &source in sources {
+                for value in batch.draws[source] {
+                    dst[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+                    offset += 4;
+                }
+            }
+        })
         .map_err(SubmitError::from)?;
-    if mask_rows.iter().all(|&mask_row| mask_row < 0) {
+    if let Some(temperature) = &ports.temperature {
+        active
+            .write_input_with(temperature, selected_class * 4, |dst| {
+                for (index, &source) in sources.iter().enumerate() {
+                    let bytes = score_divisor(batch.shaping[source][0]).to_le_bytes();
+                    dst[index * 4..(index + 1) * 4].copy_from_slice(&bytes);
+                }
+            })
+            .map_err(SubmitError::from)?;
+    }
+    let mut any_constrained = false;
+    active
+        .write_input_with(&ports.constrained, selected_class * 4, |dst| {
+            for (index, &source) in sources.iter().enumerate() {
+                let mask_row = batch.mask_rows[source];
+                any_constrained |= mask_row >= 0;
+                dst[index * 4..(index + 1) * 4]
+                    .copy_from_slice(&i32::from(mask_row >= 0).to_le_bytes());
+            }
+        })
+        .map_err(SubmitError::from)?;
+    if !any_constrained {
         return Ok(());
     }
     if row_words > batch.mask_words {
         return Err(invalid("selection graph is wider than the vocabulary"));
     }
-    let mut masks = vec![0_u32; selected_class * row_words];
-    for (index, &mask_row) in mask_rows.iter().enumerate() {
-        let Ok(mask_row) = usize::try_from(mask_row) else {
+    for &source in sources {
+        let Ok(mask_row) = usize::try_from(batch.mask_rows[source]) else {
             continue;
         };
         let mask = batch
@@ -2807,13 +3039,34 @@ pub(crate) fn write_selection_rows(
         if mask.len() != batch.mask_words {
             return Err(invalid("selection mask width differs from the vocabulary"));
         }
-        masks[index * row_words..(index + 1) * row_words].copy_from_slice(&mask[..row_words]);
     }
-    let bytes = masks
-        .iter()
-        .flat_map(|word| word.to_le_bytes())
-        .collect::<Vec<_>>();
-    active.write_input(&ports.mask, &bytes).map_err(SubmitError::from)
+    let row_bytes = row_words * 4;
+    let expected_bytes = selected_class * row_bytes;
+    active
+        .write_input_with(&ports.mask, expected_bytes, |dst| {
+            for (index, &source) in sources.iter().enumerate() {
+                let row_dst = &mut dst[index * row_bytes..(index + 1) * row_bytes];
+                let Ok(mask_row) = usize::try_from(batch.mask_rows[source]) else {
+                    row_dst.fill(0);
+                    continue;
+                };
+                let src = &batch.masks[mask_row][..row_words];
+                #[cfg(target_endian = "little")]
+                {
+                    let src_bytes = unsafe {
+                        std::slice::from_raw_parts(src.as_ptr().cast::<u8>(), row_bytes)
+                    };
+                    row_dst.copy_from_slice(src_bytes);
+                }
+                #[cfg(not(target_endian = "little"))]
+                {
+                    for (dst_word, &word) in row_dst.chunks_exact_mut(4).zip(src) {
+                        dst_word.copy_from_slice(&word.to_le_bytes());
+                    }
+                }
+            }
+        })
+        .map_err(SubmitError::from)
 }
 
 #[cfg(test)]
@@ -3648,5 +3901,178 @@ mod select_tests {
             );
             assert!(expected - unbiased > 0.5, "row {row}: the bias decides ({expected} against {unbiased})");
         }
+    }
+
+    #[test]
+    fn zero_alloc_selection_mask_upload_enforces_constrained_and_unconstrained_rows() {
+        let catalog = seismic::Devices::discover(&[]).unwrap();
+        let device = crate::test_support::open_backend(&catalog, BackendName::Cpu).unwrap();
+        let (rows, vocabulary) = (2u64, 300u64);
+        let mask_words = vocabulary.div_ceil(32) as usize;
+        let extents = [
+            ("M", rows),
+            ("N", rows),
+            ("Sx", rows),
+            ("V", vocabulary),
+            ("Hn", super::HISTORY_TOKENS),
+        ];
+        let sample_impl = sample_rows::native_implementation(&device).unwrap().unwrap();
+        let sample = sample_rows::native_for_device(
+            &device,
+            &specialization(
+                &sample_impl.statics,
+                |fixed| sample_impl.default_specialization(fixed).unwrap(),
+                &extents,
+            ),
+        )
+        .unwrap();
+        let shape_impl = shape_rows::native_implementation(&device).unwrap().unwrap();
+        let shape = shape_rows::native_for_device(
+            &device,
+            &specialization(
+                &shape_impl.statics,
+                |fixed| shape_impl.default_specialization(fixed).unwrap(),
+                &extents,
+            ),
+        )
+        .unwrap();
+        let confidence_impl = token_confidence::native_implementation(&device).unwrap().unwrap();
+        let confidence = token_confidence::native_for_device(
+            &device,
+            &specialization(
+                &confidence_impl.statics,
+                |fixed| confidence_impl.default_specialization(fixed).unwrap(),
+                &extents,
+            ),
+        )
+        .unwrap();
+
+        let mut graph = device.native_graph();
+        let logits_port = GraphDraft::port(&mut graph, Element::f32(), &[rows, vocabulary]).unwrap();
+        let identity_port = GraphDraft::port(&mut graph, Element::i32(), &[rows]).unwrap();
+        let inputs =
+            selection_inputs(&mut graph, &sample, &Dim::from(rows), &Dim::from(vocabulary)).unwrap();
+        let ports = super::SelectionPorts {
+            shaping: None,
+            constrained: inputs.constrained.clone(),
+            mask: inputs.mask.clone(),
+            draws: inputs.draws.clone(),
+            temperature: None,
+        };
+        let result_port = GraphDraft::local_for(
+            &mut graph,
+            &sample,
+            "result",
+            &[("M", rows), ("V", vocabulary)],
+        )
+        .unwrap();
+        let confidence_port = GraphDraft::local_for(
+            &mut graph,
+            &confidence,
+            "confidence",
+            &[("M", rows), ("N", rows), ("V", vocabulary)],
+        )
+        .unwrap();
+        let mut logits = logits_port.tensor().clone();
+        let mut result = result_port.tensor().slice_leading(0, rows);
+        let mut confidences = confidence_port.tensor().slice_leading(0, rows);
+        select(
+            &mut graph,
+            SelectionEntries {
+                shape: &shape,
+                sample: &sample,
+                confidence: &confidence,
+            },
+            &Dim::from(vocabulary),
+            &mut logits,
+            None,
+            identity_port.tensor(),
+            &Dim::from(rows),
+            false,
+            inputs,
+            &mut result,
+            &mut confidences,
+        )
+        .unwrap();
+        GraphDraft::export(&mut graph, result_port.tensor()).unwrap();
+        let plan = GraphDraft::seal(graph).unwrap();
+
+        let charges = seismic::Charges::tally(&device);
+        let family = seismic::NativeGraphFamily::new(std::slice::from_ref(&plan), 0).unwrap();
+        let mut family_slot = family.new_slot(&charges, &[family.upload_bytes()]).unwrap();
+
+        // Row 0's argmax is token 7, but mask forces token 42.
+        // Row 1 is unconstrained and should pick its argmax token 107.
+        let mut host_logits = vec![0.0f32; (rows * vocabulary) as usize];
+        host_logits[7] = 10.0;
+        host_logits[42] = 5.0;
+        host_logits[vocabulary as usize + 107] = 10.0;
+        let mut row0_mask = vec![0u32; mask_words];
+        row0_mask[42 / 32] = 1u32 << (42 % 32);
+
+        let batch = magnitude_batching::TargetBatchUpload {
+            class: magnitude_batching::LaunchClass::covering(
+                rows as usize,
+                1,
+                magnitude_batching::Demand::SELECT,
+                magnitude_batching::ClassLimits {
+                    rows: 64,
+                    segments: 64,
+                    slots: 64,
+                },
+            )
+            .unwrap(),
+            actual_rows: rows as usize,
+            actual_slots: 1,
+            mask_words,
+            mask_count: 1,
+            tokens: &[],
+            coordinates: &[],
+            histories: &[],
+            row_slots: &[],
+            demand: &[],
+            segments: &[],
+            bank: &[],
+            previous_tape: &[],
+            following_bank: &[],
+            stop: &[],
+            front: &[],
+            plane_base: &[],
+            out_rows: &[],
+            select_rows: &[0, 1],
+            draws: &[[0; 6], [0; 6]],
+            mask_rows: &[0, -1],
+            masks: &[row0_mask.into()],
+            shaping: &[],
+            history: &[],
+        };
+        let mut bindings = plan.bindings();
+        let logits_tensor =
+            Tensor::from_host(&charges, Element::f32(), &[rows, vocabulary], &f32_bytes(&host_logits))
+                .unwrap();
+        let id_tensor = Tensor::from_host(
+            &charges,
+            Element::i32(),
+            &[rows],
+            &(0..rows as i32).flat_map(i32::to_le_bytes).collect::<Vec<_>>(),
+        )
+        .unwrap();
+        bindings.set(&charges, &logits_port, &logits_tensor).unwrap();
+        bindings.set(&charges, &identity_port, &id_tensor).unwrap();
+
+        let mut active = family_slot.activate(&plan).unwrap();
+        super::write_selection_rows(&batch, &mut active, &ports, &[0, 1], mask_words).unwrap();
+        let (outputs, completion) = active
+            .attach(bindings, plan.new_outputs(&charges).unwrap())
+            .unwrap()
+            .submit()
+            .unwrap();
+        completion.wait().unwrap();
+
+        let selected = words(&outputs.exported(result_port.tensor()).unwrap().read_to_host().unwrap())
+            .map(i32::from_le_bytes)
+            .collect::<Vec<_>>();
+        assert_eq!(selected[0], 42, "constrained row 0 must select masked token 42");
+        assert_eq!(selected[2], 107, "unconstrained row 1 must select argmax token 107");
     }
 }

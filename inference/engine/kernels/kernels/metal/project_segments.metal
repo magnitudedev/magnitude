@@ -47,10 +47,11 @@ typedef projection::operands<OPERAND_RECIPE> Operands;
     device const float *w3_bound [[buffer(SEISMIC_BUFFER_W3_BOUND)]],                   \
     constant ulong *seismic_words [[buffer(SEISMIC_BUFFER_WORDS)]]
 
-#define PROJECT_SEGMENTS_SCALED(EXTENT, SCALE, RESULT, STRIDE_0, STRIDE_1)              \
-    projection::scaling<(EXTENT != 0)>::wrap(                                           \
+#define PROJECT_SEGMENTS_SCALED(EXTENT, SCALE, STRIDE, RESULT, STRIDE_0, STRIDE_1)      \
+    projection::scaling<(EXTENT != 0), (EXTENT > 1), false>::wrap(                      \
         projection::Store<published>{RESULT, STRIDE_0, STRIDE_1, 0},                    \
-        projection::scale_factor(SCALE, EXTENT, 0, 0), 1.0f)
+        projection::dense_scale_ref<(EXTENT > 1)>(SCALE, EXTENT, STRIDE),               \
+        projection::ScaleRef<false>{1.0f})
 
 #define PROJECTION_N0 SEISMIC_DIM_N0
 #define PROJECTION_N1 SEISMIC_DIM_N1
@@ -68,13 +69,13 @@ typedef projection::operands<OPERAND_RECIPE> Operands;
     projection::Weights<packets::W1> w1{{w1_buf, KERNEL_W1_LAYOUT(k), k}};              \
     projection::Weights<packets::W2> w2{{w2_buf, KERNEL_W2_LAYOUT(k), k}};              \
     projection::Weights<packets::W3> w3{{w3_buf, KERNEL_W3_LAYOUT(k), k}};              \
-    const auto out0 = PROJECT_SEGMENTS_SCALED(SEISMIC_DIM_WS0, w0_scale,                \
+    const auto out0 = PROJECT_SEGMENTS_SCALED(SEISMIC_DIM_WS0, w0_scale, SEISMIC_W0_SCALE_STRIDE_0, \
         element::Out<published>(y0_cells), SEISMIC_RESULT_0_STRIDE_0, SEISMIC_RESULT_0_STRIDE_1); \
-    const auto out1 = PROJECT_SEGMENTS_SCALED(SEISMIC_DIM_WS1, w1_scale,                \
+    const auto out1 = PROJECT_SEGMENTS_SCALED(SEISMIC_DIM_WS1, w1_scale, SEISMIC_W1_SCALE_STRIDE_0, \
         element::Out<published>(y1_cells), SEISMIC_RESULT_1_STRIDE_0, SEISMIC_RESULT_1_STRIDE_1); \
-    const auto out2 = PROJECT_SEGMENTS_SCALED(SEISMIC_DIM_WS2, w2_scale,                \
+    const auto out2 = PROJECT_SEGMENTS_SCALED(SEISMIC_DIM_WS2, w2_scale, SEISMIC_W2_SCALE_STRIDE_0, \
         element::Out<published>(y2_cells), SEISMIC_RESULT_2_STRIDE_0, SEISMIC_RESULT_2_STRIDE_1); \
-    const auto out3 = PROJECT_SEGMENTS_SCALED(SEISMIC_DIM_WS3, w3_scale,                \
+    const auto out3 = PROJECT_SEGMENTS_SCALED(SEISMIC_DIM_WS3, w3_scale, SEISMIC_W3_SCALE_STRIDE_0, \
         element::Out<published>(y3_cells), SEISMIC_RESULT_3_STRIDE_0, SEISMIC_RESULT_3_STRIDE_1)
 
 #define PROJECTION_GEMV_INPUT(x) const auto x = raw

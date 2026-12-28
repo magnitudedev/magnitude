@@ -94,6 +94,9 @@ describe("model locations", () => {
     const unreadable = candidateErrorNotice(new ModelSourceUnavailable({ reason: "Unreadable", message: "Magnitude couldn't read this file.", retryable: false }))
     expect(unreadable).toMatchObject({ title: "Magnitude couldn’t read this model", description: "Magnitude couldn't read this file." })
     expect(unreadable.title).not.toMatch(/reach/i)
+    const refused = candidateErrorNotice(new ModelSourceUnavailable({ reason: "Refused", message: "This model is not available in your region.", retryable: false }))
+    expect(refused).toEqual({ title: "This model isn’t available", description: "This model is not available in your region.", retryable: false })
+    expect(refused.access).toBeUndefined()
     expect(candidateErrorNotice(new Error("transport")).title).toBe("Couldn’t reach the Magnitude service")
   })
   it("words a refused drafter from the engine's reasons", () => {
@@ -132,6 +135,12 @@ describe("native open dialog", () => {
     expect(calls).toEqual(["native Add a folder of models", "chose C:\\Models"])
     calls.length = 0
     choosePath(Option.none(), folder, path => calls.push(`chose ${path}`), () => calls.push("browse"))()
+    expect(calls).toEqual(["browse"])
+  })
+  it("falls back to browsing when the native folder dialog fails", () => {
+    const calls: string[] = []
+    const native: NativeOpenPath = (_, __, fail) => fail()
+    choosePath(Option.some(native), folder, path => calls.push(path), () => calls.push("browse"))()
     expect(calls).toEqual(["browse"])
   })
   it("adds nothing when the native dialog is cancelled", () => {

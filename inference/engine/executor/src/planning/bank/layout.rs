@@ -298,6 +298,14 @@ pub struct PrefillStageRates {
     /// Measured concurrent-DMA compute stall share (`TierCopyCosts::stall_share`,
     /// `1 - alone / beside` in `[0, 1)`), or `None` when unmeasured.
     pub stall_share: Option<StallShare>,
+    /// Measured routed zero-copy / SM-stage read line (`TierCopyCosts::sm_stage_byte_seconds`),
+    /// used alongside `h2d` and `step_round_trip` to match `TierServicePrices::from_lines`
+    /// in `ExpertBankPlan::direct_tier_for_group`.
+    pub sm_stage: Option<magnitude_cost_model::ReadLine>,
+    /// Measured host-synchronized GPU step round-trip latency
+    /// (`ExecutorCosts::step_round_trip_seconds`), used alongside `h2d` and
+    /// `sm_stage` to decide `ExpertBankPlan::direct_tier_for_group`.
+    pub step_round_trip: Option<magnitude_cost_model::Nanoseconds>,
 }
 
 /// One allocation of a bank (`ExpertBankPlan::layout`): how it is held, and
@@ -409,7 +417,13 @@ impl BankTier {
     /// The contract of the tier on `executor`, from the rule
     /// (`DeviceTopology::shared_ranges_lie_in_device_memory`).
     pub fn contract(self, topology: &seismic::DeviceTopology, executor: &seismic::Executor) -> seismic::Contract {
-        self.contract_where(topology.shared_ranges_lie_in_device_memory(executor))
+        let unified = topology.shared_ranges_lie_in_device_memory(executor);
+        match self {
+            Self::Bank if unified && !topology.upload_covers_device_memory(executor) => {
+                seismic::Contract::DeviceOnly
+            }
+            _ => self.contract_where(unified),
+        }
     }
 
     /// [`Self::contract`] on `device`.
@@ -435,6 +449,13 @@ pub struct BankSubstrate {
     /// Upper bound on CPU site worker threads on the target machine, derived
     /// from the target's `Machine::site_worker_bound` / `StoredCpuSite::workers`.
     pub(in crate::planning) site_workers: u64,
+    /// Whether unified `BankTier::Bank` record pools are host-visible
+    /// (`Contract::Upload`: true on ReBAR/UMA devices whose `Upload` reaches
+    /// device memory; false on non-ReBAR iGPUs whose carve-out is unmapped,
+    /// falling back to `Contract::DeviceOnly` without host `Group::tier` views).
+    pub mapped_bank: bool,
+    /// Recorded-graph cost model of the target device (`PlannedDevice::graph_cost`).
+    pub(in crate::planning) graph_cost: seismic::GraphCost,
 }
 
 impl BankSubstrate {
@@ -450,12 +471,32 @@ impl BankSubstrate {
             has_side_queue: backend.fills_beside_compute(),
             wddm: false,
             site_workers: 1,
+            mapped_bank: matches!(host, HostTier::Unified(_)),
+            graph_cost: seismic::GraphCost::None,
         }
+    }
+
+    pub fn with_graph_cost(mut self, graph_cost: seismic::GraphCost) -> Self {
+        self.graph_cost = graph_cost;
+        self
     }
 
     pub fn with_site_workers(mut self, site_workers: u64) -> Self {
         self.site_workers = site_workers.max(1);
         self
+    }
+
+    pub fn with_mapped_bank(mut self, mapped_bank: bool) -> Self {
+        self.mapped_bank = matches!(self.host, HostTier::Unified(_)) && mapped_bank;
+        self
+    }
+
+    /// Contract used for `bank_stores` (`BankAllocation::Records { tier: BankTier::Bank }`).
+    pub const fn bank_contract(&self) -> seismic::Contract {
+        match (self.host, self.mapped_bank) {
+            (HostTier::Unified(_), true) => seismic::Contract::Upload,
+            (HostTier::Linked, _) | (HostTier::Unified(_), false) => seismic::Contract::DeviceOnly,
+        }
     }
 }
 
@@ -1103,16 +1144,30 @@ impl ExpertBankPlan {
     /// double-buffered (`CONVERTER_SLOTS = 2`) discrete CUDA CE DMA H2D VRAM
     /// raw stage, or `None` (zero staging charge, SM-pull fallback) when:
     /// - disabled (non-CUDA, unified memory, whole-resident, or tight-VRAM
-    ///   `slots < 32`),
+    ///   `ceiling < 32`),
     /// - measured link/device rates (`self.prefill_stage`) are missing,
     /// - even `k = 1` exceeds one settled expert slot (`slot_bytes()`), or
     /// - `H2D_service (with HostTier CE contention) + VRAM_local_convert` does
     ///   not materially beat measured host-mapped `SM_pull_service`.
+    ///
+    /// Admitted for streamed banks (`!self.whole() && !self.resident`) even
+    /// when `self.may_hold_homes()` is true: an elastic bank that starts
+    /// partial (under competing desktop VRAM or long-context KV) or shrinks
+    /// during prefill still streams cold experts and needs CE DMA H2D instead
+    /// of falling back to 2.6× slower SM-pull, while its aligned double-buffer
+    /// footprint stays strictly within one settled slot (`slot_bytes()`).
     pub fn vram_stage_half_bytes(&self) -> Result<Option<(u64, RecordTensors<u64>)>, String> {
+        self.vram_stage_half_bytes_at(self.whole() || self.resident)
+    }
+
+    pub(crate) fn vram_stage_half_bytes_at(
+        &self,
+        whole: bool,
+    ) -> Result<Option<(u64, RecordTensors<u64>)>, String> {
         if !self.tier_copy_dma()
-            || self.backend != seismic::BackendName::Cuda
-            || self.whole()
-            || self.slots < 32
+            || self.backend() != seismic::BackendName::Cuda
+            || whole
+            || self.ceiling < 32
         {
             return Ok(None);
         }
@@ -1210,7 +1265,14 @@ impl ExpertBankPlan {
     }
 
     fn vram_stage_allocations(&self) -> Result<Option<RecordTensors<BankAllocation>>, String> {
-        let Some((_, halves)) = self.vram_stage_half_bytes()? else {
+        self.vram_stage_allocations_at(self.whole() || self.resident)
+    }
+
+    fn vram_stage_allocations_at(
+        &self,
+        whole: bool,
+    ) -> Result<Option<RecordTensors<BankAllocation>>, String> {
+        let Some((_, halves)) = self.vram_stage_half_bytes_at(whole)? else {
             return Ok(None);
         };
         let allocs = halves.try_map(|_, half| {
@@ -1223,6 +1285,27 @@ impl ExpertBankPlan {
             })
         })?;
         Ok(Some(allocs))
+    }
+
+    /// Physical device bytes of `BankLayout::vram_stage` (`0` when whole,
+    /// non-CUDA, unified, unmeasured, or SM-pull fallback).
+    pub(crate) fn vram_stage_bytes(&self) -> Result<u64, String> {
+        self.vram_stage_bytes_at(self.whole() || self.resident)
+    }
+
+    /// [`Self::vram_stage_bytes`] evaluated for whether the bank is `whole`.
+    pub(crate) fn vram_stage_bytes_at(&self, whole: bool) -> Result<u64, String> {
+        let Some(allocs) = self.vram_stage_allocations_at(whole)? else {
+            return Ok(0);
+        };
+        let mut total = 0u64;
+        for (_, alloc) in allocs.iter() {
+            let bytes = alloc.storage_demand(self.host())?.device;
+            total = total
+                .checked_add(bytes)
+                .ok_or_else(|| "vram stage bytes overflow".to_owned())?;
+        }
+        Ok(total)
     }
 }
 

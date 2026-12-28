@@ -18,10 +18,12 @@ const desktopSource = fileURLToPath(
   new URL("../../../desktop/src/", import.meta.url)
 )
 
+const isTestFile = (path: string): boolean => /\.test\.tsx?$/.test(path)
+
 const sourceFiles = (directory: string): readonly string[] =>
   readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
     const path = join(directory, entry.name)
-    return entry.isDirectory() ? sourceFiles(path) : [path]
+    return entry.isDirectory() ? sourceFiles(path) : isTestFile(path) ? [] : [path]
   })
 
 describe("Tailwind styling boundary", () => {
@@ -55,6 +57,7 @@ describe("Tailwind styling boundary", () => {
       /(?:rgb|hsl)a?\((?!\s*0\s*,\s*0\s*,\s*0\s*,)/i
     )
 
+    expect(components).not.toMatch(/\bamber-\d+\b/)
     const palettes = { blue, green, indigo, orange, red, rose, slate, violet }
     const invalidTokens = Array.from(
       components.matchAll(

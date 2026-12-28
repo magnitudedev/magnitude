@@ -34,7 +34,7 @@ pub enum ByteOrder {
     Big,
 }
 
-pub use magnitude_ggml::Encoding;
+pub use magnitude_ggml::{Encoding, RHT256_FIXED_SEED, RHT256_NEG_MASK};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Scalar {
@@ -905,7 +905,7 @@ impl StoredHeader {
             for dimension in tensor.shape.iter().rev() {
                 out.extend(dimension.to_le_bytes());
             }
-            out.extend((tensor.encoding as u32).to_le_bytes());
+            out.extend(tensor.encoding.ggml_id().to_le_bytes());
             out.extend(tensor.offset.to_le_bytes());
         }
         let length = aligned(count(out.len()), self.alignment()?)?;
@@ -1085,7 +1085,14 @@ pub fn read_skeleton(skeleton: Skeleton) -> Result<Directory, Error> {
 impl SharedHeader {
     /// The directory of this header ([`read_header`]).
     pub fn directory(&self) -> Result<Directory, Error> {
-        stored_directory(self, None).map(|(directory, _)| directory)
+        stored_directory(self, None, None).map(|(directory, _)| directory)
+    }
+
+    /// The directory of this header, using an optional file length hint solely to
+    /// disambiguate legacy `197 B`/`263 B` Elastic blocks on tags `10106`/`10108`
+    /// without rejecting truncated files.
+    pub fn directory_with_hint_size(&self, hint_size: Option<u64>) -> Result<Directory, Error> {
+        stored_directory(self, None, hint_size).map(|(directory, _)| directory)
     }
 }
 
@@ -1106,7 +1113,7 @@ fn open_header_file(path: &Path) -> Result<(std::fs::File, u64), Error> {
 /// only the physical presence of declared tensor bytes is deferred.
 pub fn inspect_header(path: impl AsRef<Path>) -> Result<Directory, Error> {
     let (mut file, size) = open_header_file(path.as_ref())?;
-    let (directory, _) = read_stored_directory_from_file(&mut file, size, None)?;
+    let (directory, _) = read_stored_directory_from_file(&mut file, size, None, Some(size))?;
     directory.require_execution_byte_order()?;
     Ok(directory)
 }
@@ -1139,7 +1146,7 @@ pub struct FileHeaders;
 impl HeaderSource for FileHeaders {
     fn header(&self, path: &Path) -> Result<FileHeader, Error> {
         let (mut file, size) = open_header_file(path)?;
-        let (directory, _) = read_stored_directory_from_file(&mut file, size, None)?;
+        let (directory, _) = read_stored_directory_from_file(&mut file, size, None, Some(size))?;
         directory.require_execution_byte_order()?;
         Ok(FileHeader { directory, size })
     }
@@ -1198,7 +1205,8 @@ const SPLIT_TENSORS: &str = "split.tensors.count";
 const MAX_SPLIT_SHARDS: u64 = 4096;
 
 /// This file's `(index, count)` within a split GGUF, or `None` when it is
-/// not split (no split metadata, or a count of one).
+/// not split (no split metadata, a count of one, or the count of zero that
+/// `gguf-split --merge` leaves in the whole file it writes).
 fn split_position(directory: &Directory) -> Result<Option<(u64, u64)>, SplitError> {
     let number = |key: &str| {
         directory
@@ -1211,7 +1219,7 @@ fn split_position(directory: &Directory) -> Result<Option<(u64, u64)>, SplitErro
             .transpose()
     };
     match (number(SPLIT_INDEX)?, number(SPLIT_COUNT)?) {
-        (None, None) | (Some(0), Some(1)) => Ok(None),
+        (None, None) | (Some(0), Some(0 | 1)) => Ok(None),
         (Some(index), Some(count)) if index < count => {
             if count > MAX_SPLIT_SHARDS {
                 return Err(SplitError::InconsistentMetadata(format!(
@@ -1422,36 +1430,88 @@ fn read_stored_directory<R: Read + Seek>(
     } else {
         None
     };
-    read_stored_directory_from_reader(source, require_size)
+    read_stored_directory_from_reader(source, require_size, require_size)
 }
 
 fn read_stored_directory_from_file(
     file: &mut std::fs::File,
     #[cfg_attr(not(unix), allow(unused_variables))] file_size: u64,
     require_size: Option<u64>,
+    hint_size: Option<u64>,
 ) -> Result<(Directory, Vec<StoredType>), Error> {
     #[cfg(unix)]
     if let Some(shared) = SharedHeader::read_mapped(file, file_size)? {
-        return stored_directory(&shared, require_size);
+        return stored_directory(&shared, require_size, hint_size);
     }
-    read_stored_directory_from_reader(file, require_size)
+    read_stored_directory_from_reader(file, require_size, hint_size)
 }
 
 fn read_stored_directory_from_reader<R: Read>(
     source: &mut R,
     require_size: Option<u64>,
+    hint_size: Option<u64>,
 ) -> Result<(Directory, Vec<StoredType>), Error> {
     let mut bytes = HeaderBytes::new();
     bytes.read(source)?;
     let length = bytes.bytes().len();
-    stored_directory(&bytes.into_shared(length)?, require_size)
+    stored_directory(&bytes.into_shared(length)?, require_size, hint_size)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ElasticLayoutVote {
+    DualBank,
+    Legacy,
+    Ambiguous,
+}
+
+/// Distinguish canonical Dual-Bank `EQ6`/`EQ8` (`202 B`/`268 B`) from temporary
+/// read-only legacy V3 `EQ6`/`EQ8` (`197 B`/`263 B`) on wire tags `10106`/`10108`
+/// using the tensor's available byte span to the next tensor (or file end).
+fn classify_elastic_layout(
+    nbytes_dual: u64,
+    nbytes_legacy: u64,
+    alignment: u64,
+    next_offset: Option<u64>,
+    tensor_offset: u64,
+    data_offset: u64,
+    hint_size: Option<u64>,
+) -> ElasticLayoutVote {
+    let aligned_dual = aligned(nbytes_dual, alignment).ok();
+    let aligned_legacy = aligned(nbytes_legacy, alignment).ok();
+    if let Some(avail) = next_offset.and_then(|next| next.checked_sub(tensor_offset)) {
+        let exact_dual = aligned_dual == Some(avail);
+        let exact_legacy = aligned_legacy == Some(avail);
+        if exact_legacy && !exact_dual {
+            return ElasticLayoutVote::Legacy;
+        }
+        if exact_dual && !exact_legacy {
+            return ElasticLayoutVote::DualBank;
+        }
+        return ElasticLayoutVote::Ambiguous;
+    }
+    if let Some(tail) = hint_size
+        .and_then(|file_size| data_offset.checked_add(tensor_offset).and_then(|s| file_size.checked_sub(s)))
+    {
+        let exact_dual = tail == nbytes_dual || aligned_dual == Some(tail);
+        let exact_legacy = tail == nbytes_legacy || aligned_legacy == Some(tail);
+        if exact_legacy && !exact_dual {
+            return ElasticLayoutVote::Legacy;
+        }
+        if exact_dual && !exact_legacy {
+            return ElasticLayoutVote::DualBank;
+        }
+    }
+    ElasticLayoutVote::Ambiguous
 }
 
 /// The directory of a walked GGUF header, with the stored type of each of its metadata values.
-/// With the `size` of its file, every tensor's bytes must lie within the file.
+/// With `require_size`, every tensor's bytes must lie within the file; `hint_size` (typically
+/// equal to `require_size` or the local file's length) is used only for exact-match legacy
+/// Elastic `197 B`/`263 B` disambiguation.
 fn stored_directory(
     shared: &SharedHeader,
-    size: Option<u64>,
+    require_size: Option<u64>,
+    hint_size: Option<u64>,
 ) -> Result<(Directory, Vec<StoredType>), Error> {
     let header = shared.header();
     let (metadata, types) = header
@@ -1460,7 +1520,20 @@ fn stored_directory(
         .map(|entry| (entry.metadata(shared.backing()), entry.head().stored))
         .unzip();
     let alignment = header.alignment;
+    let data_offset = header.data_offset as u64;
+    let effective_hint = require_size.or(hint_size);
+
+    // Precompute sorted offsets of all header tensors (including unknown types) so
+    // any `10106`/`10108` tensor can inspect the exact gap to the following tensor.
+    let mut all_offsets: Vec<u64> = header.tensors.iter().map(|t| t.offset).collect();
+    all_offsets.sort_unstable();
+    let next_offset_after = |offset: u64| -> Option<u64> {
+        let idx = all_offsets.partition_point(|&o| o <= offset);
+        all_offsets.get(idx).copied()
+    };
+
     let mut tensors = Vec::with_capacity(header.tensors.len());
+    let mut compat_candidates: Vec<(usize, Encoding, u64, ElasticLayoutVote)> = Vec::new();
     let mut unknown = std::collections::BTreeMap::<u32, u32>::new();
     let mut names = HashSet::with_capacity(header.tensors.len());
     let mut offsets_sorted = true;
@@ -1488,11 +1561,36 @@ fn stored_directory(
             return Err(invalid(format!("misaligned tensor {name:?}")));
         }
         let nbytes = stored_bytes(name, &shape, encoding)?;
+        let legacy_candidate = if let Some(legacy) = encoding.legacy_compat() {
+            let nbytes_legacy = stored_bytes(name, &shape, legacy)?;
+            let vote = classify_elastic_layout(
+                nbytes,
+                nbytes_legacy,
+                alignment,
+                next_offset_after(tensor.offset),
+                tensor.offset,
+                data_offset,
+                effective_hint,
+            );
+            Some((legacy, nbytes_legacy, vote))
+        } else {
+            None
+        };
+        // GGML tensors carry a fixed 4-element `ne` array whose unused higher
+        // dimensions are 1; `llama.cpp` (`write_tensor_meta`) writes all 4
+        // dims with trailing ones (e.g. `[3072, 262144, 1, 1]` for a 2-D
+        // matrix or `[3, 1, 1, 1]` for a 1-D vector). Canonicalize trailing
+        // unit axes to match `ggml_n_dims` before reversing to outermost-first
+        // order.
+        while shape.len() > 1 && shape.last() == Some(&1) {
+            shape.pop();
+        }
         shape.reverse();
         if tensor.offset < prev_offset {
             offsets_sorted = false;
         }
         prev_offset = tensor.offset;
+        let idx = tensors.len();
         tensors.push(TensorDescriptor {
             name: name.to_owned(),
             shape,
@@ -1500,9 +1598,31 @@ fn stored_directory(
             offset: tensor.offset,
             nbytes,
         });
+        if let Some((legacy, nbytes_legacy, vote)) = legacy_candidate {
+            compat_candidates.push((idx, legacy, nbytes_legacy, vote));
+        }
     }
 
-    let data_offset = header.data_offset as u64;
+    if !compat_candidates.is_empty() {
+        let any_legacy = compat_candidates
+            .iter()
+            .any(|&(_, _, _, v)| v == ElasticLayoutVote::Legacy);
+        let any_dual = compat_candidates
+            .iter()
+            .any(|&(_, _, _, v)| v == ElasticLayoutVote::DualBank);
+        if any_legacy && any_dual {
+            return Err(invalid(
+                "conflicting legacy and dual-bank Elastic tensor layouts in GGUF",
+            ));
+        }
+        if any_legacy {
+            for &(idx, legacy, nbytes_legacy, _) in &compat_candidates {
+                tensors[idx].encoding = legacy;
+                tensors[idx].nbytes = nbytes_legacy;
+            }
+        }
+    }
+
     let validate_span = |end: &mut u64, tensor: &TensorDescriptor| -> Result<(), Error> {
         let start = data_offset
             .checked_add(tensor.offset)
@@ -1510,7 +1630,7 @@ fn stored_directory(
         let next = start
             .checked_add(tensor.nbytes)
             .ok_or_else(|| invalid("GGUF tensor end overflows"))?;
-        if start < *end || size.is_some_and(|size| next > size) {
+        if start < *end || require_size.is_some_and(|size| next > size) {
             return Err(invalid(format!(
                 "overlapping or truncated tensor {:?}",
                 tensor.name

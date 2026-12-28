@@ -15,7 +15,7 @@
 using SourceElement = ELEMENT_OF(SEISMIC_ELEMENT_A);
 using Raw = projection::Plain<SourceElement, projection::AllRows>;
 using Pro = projection::Operands<projection::OperandRecipe<packets::W0_OPERAND_RECIPE>::RECIPE, Raw>;
-using Scaling = projection::scaling<(SEISMIC_DIM_WS != 0)>;
+using Scaling = projection::scaling<(SEISMIC_DIM_WS != 0), (SEISMIC_DIM_WS > 1), false>;
 
 // Group `group`'s source columns, weight rows, partials and output columns.
 #define GROUP_SOURCE(group) \
@@ -44,10 +44,14 @@ using Scaling = projection::scaling<(SEISMIC_DIM_WS != 0)>;
         SEISMIC_DIM_N),                                                                                   \
         projection::NoWeight{}
 #define PROJECTION_EPILOGUE(group)                                                                        \
-    Scaling::wrap(projection::Store<ELEMENT_OF(SEISMIC_ELEMENT_Y)>{SEISMIC_RESULT_0_OUT,   \
+    Scaling::wrap(projection::Store<ELEMENT_OF(SEISMIC_ELEMENT_Y)>{SEISMIC_RESULT_0_OUT,                  \
                                                                   SEISMIC_RESULT_0_STRIDE_0,              \
                                                                   (projection::u64)(group) * SEISMIC_DIM_N}, \
-                  projection::scale_factor(SEISMIC_PTR(SEISMIC_BUFFER_WEIGHT_SCALE), SEISMIC_DIM_WS, 0, 0), 1.0f)
+                  projection::dense_scale_ref<(SEISMIC_DIM_WS > 1)>(SEISMIC_PTR(SEISMIC_BUFFER_WEIGHT_SCALE), \
+                                                                    SEISMIC_DIM_WS,                       \
+                                                                    SEISMIC_WEIGHT_SCALE_STRIDE_0,        \
+                                                                    (projection::u64)(group) * SEISMIC_DIM_N), \
+                  projection::ScaleRef<false>{1.0f})
 
 #ifdef SEISMIC_FORMING_PROJECT_ROWS_STAGE
 template <unsigned INT8, unsigned K64, unsigned OPERAND>
