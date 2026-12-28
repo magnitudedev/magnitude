@@ -44,6 +44,8 @@ const settings = { temperature: Option.none(), maxOutputTokens: Option.none(), t
 type Script = { readonly chunks: ReadonlyArray<Native.ChatCompletionChunk>; readonly hang: boolean; readonly failWhen?: Deferred.Deferred<void>; readonly failure?: InferenceFailed["error"] }
 const hangs = (text: string): Script => ({ chunks: [chunk({ content: text })], hang: true })
 const answers = (text: string): Script => ({ chunks: [chunk({ content: text }), chunk({}, "stop")], hang: false })
+const refused = Effect.runSync(Effect.tap(Deferred.make<void>(), (gate) => Deferred.succeed(gate, undefined)))
+const tooLong: Script = { chunks: [], hang: false, failWhen: refused, failure: { type: "context_exceeded", message: "Too long.", retryable: false } }
 
 const harness = async (scripts: ReadonlyArray<Script>, contextLength = 32768, skills: readonly OfferedSkill[] = [], existingRoot?: string) => {
   const servedState = { contextLength, beforeModels: Effect.void as Effect.Effect<void> }
@@ -496,9 +498,6 @@ describe("turn control", () => {
   })
 
   it("ends a turn with compaction_failed when the engine refuses a first message as too long (no fake second step)", async () => {
-    const refused = Effect.runSync(Deferred.make<void>())
-    Effect.runSync(Deferred.succeed(refused, undefined))
-    const tooLong: Script = { chunks: [], hang: false, failWhen: refused, failure: { type: "context_exceeded", message: "Too long.", retryable: false } }
     const { layer, requests } = await harness([tooLong])
     const view = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
       yield* send("m1", "A very long first message")
@@ -506,6 +505,33 @@ describe("turn control", () => {
     }).pipe(Effect.provide(layer))))
     expect(Effect.runSync(Ref.get(requests))).toHaveLength(1)
     expect(view.transcript.entries.filter((entry) => entry._tag === "step")).toHaveLength(1)
+  })
+
+  it("tries the next message once after a first message that was too long, instead of failing turns forever", async () => {
+    const { layer } = await harness([tooLong])
+    const failures = (view: SessionView) => view.transcript.entries.filter((entry) => entry._tag === "notice" && entry.kind === "compaction_failed").length
+    const view = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      yield* send("m1", "A very long first message")
+      yield* until((current) => !current.session.running && failures(current) === 1)
+      yield* send("m2", "hi")
+      return yield* until((current) => !current.session.running && failures(current) > 1)
+    }).pipe(Effect.provide(layer))))
+    expect(failures(view)).toBe(2)
+    expect(view.transcript.pending).toHaveLength(0)
+    expect(view.transcript.entries.filter((entry) => entry._tag === "step")).toHaveLength(2)
+  })
+
+  it("answers after a first message that was too long once the model has room for it", async () => {
+    const { layer, requests } = await harness([tooLong, answers("Plenty of room now.")])
+    const view = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      yield* send("m1", "A very long first message")
+      yield* until((current) => !current.session.running && current.transcript.entries.some((entry) => entry._tag === "notice"))
+      yield* send("m2", "And now?", bigModel)
+      return yield* until((current) => !current.session.running && current.transcript.entries.filter((entry) => entry._tag === "step").length === 2)
+    }).pipe(Effect.provide(layer))))
+    const steps = view.transcript.entries.filter((entry) => entry._tag === "step")
+    expect(steps[1]?._tag === "step" && Option.exists(steps[1].end, (end) => end.outcome._tag === "completed")).toBe(true)
+    expect(JSON.stringify(Effect.runSync(Ref.get(requests))[1]!.messages)).toContain("A very long first message")
   })
 
   it("withdraws a pending message back to the composer", async () => {
