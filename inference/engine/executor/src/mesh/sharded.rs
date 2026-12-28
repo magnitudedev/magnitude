@@ -9305,6 +9305,15 @@ impl ShardedRank {
             (&prepared_entry.table, emb_tensor),
             (&prepared_entry.directory, dir_tensor),
         ];
+        if let Some(scale_port) = &prepared_entry.table_scale {
+            let scale_t = self
+                .resident
+                .embedding
+                .scale()
+                .ok_or("embedding table missing second-level scale tensor")?
+                .clone();
+            entry_fixed.push((scale_port, scale_t));
+        }
         let mut kept_tokens_rows_buf: Option<Tensor> = None;
         let mut kept_tokens_port: Option<NativePort> = None;
         if let Some(kt) = &prepared_entry.kept_tokens {
@@ -39059,7 +39068,7 @@ mod tests {
                 for extent in tensor.shape.iter().rev() {
                     header.extend_from_slice(&extent.to_le_bytes());
                 }
-                header.extend_from_slice(&(tensor.encoding as u32).to_le_bytes());
+                header.extend_from_slice(&tensor.encoding.ggml_id().to_le_bytes());
                 header.extend_from_slice(&(payload_len as u64).to_le_bytes());
                 payload_len += usize::try_from(tensor.nbytes).unwrap();
             }

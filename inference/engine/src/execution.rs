@@ -5936,7 +5936,7 @@ mod tests {
                 for extent in tensor.shape.iter().rev() {
                     header.extend_from_slice(&extent.to_le_bytes());
                 }
-                header.extend_from_slice(&(tensor.encoding as u32).to_le_bytes());
+                header.extend_from_slice(&tensor.encoding.ggml_id().to_le_bytes());
                 header.extend_from_slice(&(payload_len as u64).to_le_bytes());
                 payload_len += usize::try_from(tensor.nbytes).unwrap();
             }
@@ -6168,7 +6168,7 @@ mod tests {
                 for &dim in tensor.shape.iter().rev() {
                     header.extend_from_slice(&dim.to_le_bytes());
                 }
-                header.extend_from_slice(&(tensor.encoding as u32).to_le_bytes());
+                header.extend_from_slice(&tensor.encoding.ggml_id().to_le_bytes());
                 header.extend_from_slice(&(payload_len as u64).to_le_bytes());
                 payload_len += usize::try_from(tensor.nbytes).unwrap();
             }
@@ -6969,7 +6969,7 @@ mod tests {
                 for &dim in tensor.shape.iter().rev() {
                     header.extend_from_slice(&dim.to_le_bytes());
                 }
-                header.extend_from_slice(&(tensor.encoding as u32).to_le_bytes());
+                header.extend_from_slice(&tensor.encoding.ggml_id().to_le_bytes());
                 header.extend_from_slice(&(payload_len as u64).to_le_bytes());
                 payload_len += usize::try_from(tensor.nbytes).unwrap();
             }

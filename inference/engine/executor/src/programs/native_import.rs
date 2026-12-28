@@ -812,7 +812,7 @@ mod tests {
                 &2u32.to_le_bytes(),
                 &512u64.to_le_bytes(),
                 &17u64.to_le_bytes(),
-                &(Encoding::Q5K as u32).to_le_bytes(),
+                &Encoding::Q5K.ggml_id().to_le_bytes(),
                 &0u64.to_le_bytes(),
             ]
             .concat()

@@ -1509,7 +1509,8 @@ fn pattern_source(representation: &str) -> Option<(Element, Vec<u8>)> {
         "iq3s" => unit_packet(size, &[(0, &[0x00, 0x3c])]),
         // UE4M3 block scale 0x38 (1.0), zero initial state and words (fixed
         // point s = 0 -> [1, 8, -1, 4] * (2^planes - 1)), zero residual scale.
-        "el4p1" | "el4p2" | "el4p3" | "el4p4" | "el6" | "el8" => {
+        "el4p1" | "el4p2" | "el4p3" | "el4p4" | "el5" | "el6" | "el7" | "el8"
+        | "el6_legacy" | "el8_legacy" => {
             unit_packet(size, &[(0, &[0x38])])
         }
         _ => return None,

@@ -1727,8 +1727,8 @@ fn vulkan_adreno_x2_90_dense_expand_and_gated_delta_step_form() {
         check_max_threads("shape_rows", &[], &[("V", 262_144), ("Hn", 64)]);
         check_max_threads("rows_topk", &[], &[]);
         check_max_threads("routed_scratch_request", &[], &[("K", 8), ("E", 256)]);
-        check_max_threads("embedding_rows", &[("EW", q6k), ("A", bf16)], &[("D", 3840)]);
-        check_max_threads("embedding_rows", &[("EW", q8), ("A", bf16)], &[("D", 3840)]);
+        check_max_threads("embedding_rows", &[("EW", q6k), ("A", bf16)], &[("D", 3840), ("RHT", 0)]);
+        check_max_threads("embedding_rows", &[("EW", q8), ("A", bf16)], &[("D", 3840), ("RHT", 0)]);
         check_max_threads(
             "readout_head_rows",
             &[("A", bf16), ("NW", bf16), ("OW", q6k)],
@@ -1757,8 +1757,8 @@ fn vulkan_adreno_x2_90_dense_expand_and_gated_delta_step_form() {
             &[("NW", bf16), ("GW", q8), ("UW", q6k), ("A", bf16)],
             &[("F", 15360), ("GS", 0), ("H", 3840), ("LB", 0), ("NM", 3840), ("PT", 1), ("US", 0)],
         ),
-        request("embedding_rows", &[("EW", q6k), ("A", bf16)], &[("D", 3840)]),
-        request("embedding_rows", &[("EW", q8), ("A", bf16)], &[("D", 3840)]),
+        request("embedding_rows", &[("EW", q6k), ("A", bf16)], &[("D", 3840), ("RHT", 0)]),
+        request("embedding_rows", &[("EW", q8), ("A", bf16)], &[("D", 3840), ("RHT", 0)]),
         request(
             "readout_head_rows",
             &[("A", bf16), ("NW", bf16), ("OW", q6k)],
@@ -2209,7 +2209,7 @@ fn vulkan_amd_llpc_moe_draft_and_norm_kernels_form_without_hazards() {
             &[("NW", f32_el), ("GW", f32_el)],
             &[],
         ),
-        request("embedding_rows", &[("EW", w), ("A", bf16)], &[("D", 2048)]),
+        request("embedding_rows", &[("EW", w), ("A", bf16)], &[("D", 2048), ("RHT", 0)]),
         request(
             "routed_expert_norm",
             &[("A", bf16), ("NW", f32_el)],
@@ -5050,12 +5050,16 @@ fn vulkan_elastic_and_rht256_wave64_llpc_hazards() {
     let eq2 = Element::named("el4p2@rows16").unwrap();
     let eq3 = Element::named("el4p3@rows16").unwrap();
     let eq4 = Element::named("el4p4@rows16").unwrap();
+    let eq5 = Element::named("el5@rows16").unwrap();
     let eq6 = Element::named("el6@rows16").unwrap();
+    let eq7 = Element::named("el7@rows16").unwrap();
     let eq8 = Element::named("el8@rows16").unwrap();
+    let eq6_legacy = Element::named("el6_legacy@rows16").unwrap();
+    let eq8_legacy = Element::named("el8_legacy@rows16").unwrap();
 
     // Odd 256-block width K/H/D/F/S = 768 exercises Wave64 half divergence in all staging macros.
     let mut requests = Vec::new();
-    for eq in [eq1, eq2, eq3, eq4, eq6, eq8] {
+    for eq in [eq1, eq2, eq3, eq4, eq5, eq6, eq7, eq8, eq6_legacy, eq8_legacy] {
         requests.push(request(
             "project_rows",
             &[("A", bf16), ("W", eq), ("Y", bf16)],
@@ -5065,6 +5069,11 @@ fn vulkan_elastic_and_rht256_wave64_llpc_hazards() {
             "dense_output",
             &[("A", bf16), ("DW", eq)],
             &[("H", 768), ("SN", 1), ("IN", 0), ("F", 768), ("DS", 0)],
+        ));
+        requests.push(request(
+            "embedding_rows",
+            &[("EW", eq), ("A", bf16)],
+            &[("D", 768), ("RHT", 1)],
         ));
     }
     // Fused static RHT256 (`RHT=1`, `RHT_MASK=5` dual staging, `SRHT=1`, `SRHTD=1`) at odd width 768:
@@ -5828,7 +5837,7 @@ fn vulkan_adreno_x2_90_gemma4_12b_formation_clean() {
         }
     };
 
-    check_threads("embedding_rows", &[("EW", q6k), ("A", bf16)], &[("D", 3840)]);
+    check_threads("embedding_rows", &[("EW", q6k), ("A", bf16)], &[("D", 3840), ("RHT", 0)]);
     check_threads("post_norm_residual", &[("NW", bf16)], &[]);
     check_threads(
         "attention_project",
@@ -5875,7 +5884,7 @@ fn vulkan_adreno_x2_90_gemma4_12b_formation_clean() {
         request("repack_weight", &[("E", gguf_iq4_xs), ("U", iq4xs)], &[]),
         request("import_dense", &[("E", bf16), ("U", bf16)], &[]),
         // 2. Embedding & post-norm residual & readout features
-        request("embedding_rows", &[("EW", q6k), ("A", bf16)], &[("D", 3840)]),
+        request("embedding_rows", &[("EW", q6k), ("A", bf16)], &[("D", 3840), ("RHT", 0)]),
         request("post_norm_residual", &[("NW", bf16)], &[]),
         request("readout_features_rows", &[("A", bf16), ("NW", bf16)], &[("D", 3840), ("PT", 1), ("NM", 3840)]),
         // 3. Attention project (window + full V=0)
@@ -5946,7 +5955,7 @@ fn vulkan_adreno_x2_90_gemma4_12b_formation_clean() {
         request("sample_rows", &[], &[("V", 262_144)]),
     ];
     let nofp16_requests = vec![
-        request("embedding_rows", &[("EW", q6k), ("A", bf16)], &[("D", 3840)]),
+        request("embedding_rows", &[("EW", q6k), ("A", bf16)], &[("D", 3840), ("RHT", 0)]),
         request("readout_features_rows", &[("A", bf16), ("NW", bf16)], &[("D", 3840), ("PT", 1), ("NM", 3840)]),
         request(
             "attention_prefill_k8v4",

@@ -7014,9 +7014,11 @@ fn embedding_rows_read_the_slots_their_directory_names() {
                     EW: repr.resident(&device),
                     A: act.element(),
                 }),
-                &statics_on(&device, &[("D", d)]),
+                &statics_on(&device, &[("D", d), ("RHT", 0)]),
             )
             .unwrap();
+            let empty_scale = Tensor::from_host(&charges, Element::f32(), &[0], &[]).unwrap();
+            let zero_rht = i32_tensor(&device, &[0, 0], &[]);
             for rows in [1usize, 3, 8, 64, 513] {
                 // The second pair is a failed selection; statuses vary.
                 let selected = (0..rows)
@@ -7038,6 +7040,8 @@ fn embedding_rows_read_the_slots_their_directory_names() {
                             table: &resident,
                             tokens: &i32_tensor(&device, &[rows, 2], pairs),
                             directory,
+                            table_scale: &empty_scale,
+                            rht: &zero_rht,
                             scale: 1.0,
                             normalize: 0,
                             epsilon: 0.0,
@@ -7073,6 +7077,8 @@ fn embedding_rows_read_the_slots_their_directory_names() {
                             Input::Data(table.oracle()),
                             ints(&[rows, 2], &selected),
                             ints(&[logical, 1], &directory_values),
+                            floats(&[0], &[]),
+                            ints(&[0, 0], &[]),
                             Input::F32(1.0),
                             Input::I32(0),
                             Input::F32(0.0),
@@ -7098,6 +7104,229 @@ fn bf16_embedding_rows_decode_exactly_as_the_portable_body() {
     }
 }
 
+/// Pure Elastic (`ELASTIC_1..8` + legacy `EQ6`/`EQ8`) `token_embd.weight` with universal fixed
+/// `RHT256^{-1}` (`RHT = 1`), `WHT256` (`RHT = 2`), unrotated (`RHT = 0`),
+/// per-tensor (`WS = 1`) and per-row (`WS = V`) second-level scales, entry
+/// `scale` (`1.0`, `sqrt(D)`), and Muse `UnweightedRms` (`normalize = 1`) must
+/// match the exact unrotated F32 reference AND the Seismic portable body across
+/// every backend. Also verifies `RHT256` is NOT involutory (`R @ R != I`) while
+/// `RHT256^{-1}(RHT256(x)) == x` is exact.
+#[test]
+fn elastic_rht256_embedding_rows_decode_exactly_across_backends() {
+    const RHT256_NEG_MASK: [u32; 8] = magnitude_ggml::RHT256_NEG_MASK;
+    fn fwht_256_inplace(blk: &mut [f32]) {
+        let mut step = 1usize;
+        while step < 256 {
+            let stride = step * 2;
+            for base in (0..256).step_by(stride) {
+                for j in 0..step {
+                    let a = blk[base + j];
+                    let b = blk[base + j + step];
+                    blk[base + j] = a + b;
+                    blk[base + j + step] = a - b;
+                }
+            }
+            step = stride;
+        }
+        for v in blk.iter_mut() {
+            *v *= 1.0f32 / 16.0f32;
+        }
+    }
+    fn rht256_sign(lane: usize) -> f32 {
+        if ((RHT256_NEG_MASK[lane >> 5] >> (lane & 31)) & 1) != 0 { -1.0 } else { 1.0 }
+    }
+    fn fwd_rht256(row: &[f32]) -> Vec<f32> {
+        let mut out = row.to_vec();
+        for blk in out.chunks_exact_mut(256) {
+            for (lane, v) in blk.iter_mut().enumerate() {
+                *v *= rht256_sign(lane);
+            }
+            fwht_256_inplace(blk);
+        }
+        out
+    }
+    fn inv_basis(row: &[f32], mode: u64) -> Vec<f32> {
+        let mut out = row.to_vec();
+        if mode == 0 {
+            return out;
+        }
+        for blk in out.chunks_exact_mut(256) {
+            fwht_256_inplace(blk);
+            if mode == 1 {
+                for (lane, v) in blk.iter_mut().enumerate() {
+                    *v *= rht256_sign(lane);
+                }
+            }
+        }
+        out
+    }
+
+    // Algebraic sanity check: RHT256 is NOT involutory (R @ R != I), whereas
+    // inverse RHT256 ((y @ H) / 16 * D) recovers x exactly!
+    let probe: Vec<f32> = (0..512).map(|i| ((i * 37 + 11) % 199) as f32 - 99.0).collect();
+    let probe_fwd = fwd_rht256(&probe);
+    let probe_fwd_twice = fwd_rht256(&probe_fwd);
+    let probe_roundtrip = inv_basis(&probe_fwd, 1);
+    let diff_twice = probe
+        .iter()
+        .zip(&probe_fwd_twice)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    let diff_roundtrip = probe
+        .iter()
+        .zip(&probe_roundtrip)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(diff_twice > 1.0, "RHT256 must not be involutory, got max diff {diff_twice}");
+    assert!(diff_roundtrip < 1e-4, "RHT256^-1(RHT256(x)) must recover x, got {diff_roundtrip}");
+
+    let module = crate::common::kernels();
+    let act = Act::Bf16;
+    let (v, d) = (64usize, 512usize);
+    let per_tensor_scale = vec![0.375f32];
+    let per_row_scale: Vec<f32> = (0..v)
+        .map(|r| 0.375f32 * (0.5 + ((r * 13 + 7) % 29) as f32 / 29.0))
+        .collect();
+    // Mix valid rows and a -1 (failed selection -> all zeros) row.
+    let tokens = [0i32, 17, -1, 63, 31];
+    let pairs: Vec<i32> = tokens.iter().flat_map(|&t| [t, 0]).collect();
+
+    for device in devices() {
+        let charges = seismic::Charges::tally(&device);
+        for encoding in [
+            Encoding::Elastic1,
+            Encoding::Elastic2,
+            Encoding::Elastic3,
+            Encoding::Elastic4,
+            Encoding::Elastic5,
+            Encoding::Elastic6,
+            Encoding::Elastic7,
+            Encoding::Elastic8,
+            Encoding::Elastic6Legacy,
+            Encoding::Elastic8Legacy,
+        ] {
+            let repr = Repr::gguf(encoding);
+            let table = weight(repr, v, d, 101 + encoding as u64, 1.0);
+            let resident = table.tensor(&device);
+            let direct = i32_tensor(&device, &[0, 1], &[]);
+            let tok_tensor = i32_tensor(&device, &[tokens.len(), 2], &pairs);
+
+            for rht_mode in [0u64, 1, 2] {
+                let kernel = declared::prepared(
+                    &device,
+                    &embedding_rows::native_entry_with(embedding_rows::Elements {
+                        EW: repr.resident(&device),
+                        A: act.element(),
+                    }),
+                    &statics_on(&device, &[("D", d), ("RHT", rht_mode as usize)]),
+                )
+                .unwrap();
+                let rht_tag = i32_tensor(&device, &[0, rht_mode as usize], &[]);
+
+                for (ws_label, ws_vals) in [
+                    ("ws0", &[][..]),
+                    ("ws1", &per_tensor_scale[..]),
+                    ("wsV", &per_row_scale[..]),
+                ] {
+                    let scale_tensor = f32_tensor(&device, &[ws_vals.len()], ws_vals);
+                    for (entry_scale, normalize) in [
+                        (1.0f32, 0i32),
+                        ((d as f32).sqrt(), 0i32),
+                        (1.0f32, 1i32),
+                    ] {
+                        let out = kernel
+                            .call(&charges, embedding_rows::Args {
+                                table: &resident,
+                                tokens: &tok_tensor,
+                                directory: &direct,
+                                table_scale: &scale_tensor,
+                                rht: &rht_tag,
+                                scale: entry_scale,
+                                normalize,
+                                epsilon: 1e-6,
+                            })
+                            .unwrap();
+                        let got_r0 = read_act(act, &out.r0);
+                        let got_r1 = read_f32(&out.r1);
+                        assert_eq!(got_r0, got_r1, "r0 and r1 must match bit-for-bit");
+
+                        let (expected, bound): (Vec<f32>, Vec<f64>) = tokens
+                            .iter()
+                            .flat_map(|&t| {
+                                if t < 0 {
+                                    return vec![(0.0f32, 0.0f64); d];
+                                }
+                                let t_idx = t as usize;
+                                let unrot = inv_basis(table.row(t_idx), rht_mode);
+                                let table_factor = match ws_vals.len() {
+                                    0 => 1.0f32,
+                                    1 => ws_vals[0],
+                                    _ => ws_vals[t_idx],
+                                };
+                                let eff = entry_scale * table_factor;
+                                let scaled: Vec<f32> = unrot.into_iter().map(|x| x * eff).collect();
+                                let inv = if normalize != 0 {
+                                    let sq: f64 = scaled.iter().map(|&x| f64::from(x) * f64::from(x)).sum();
+                                    (1.0 / (sq / d as f64 + 1e-6).sqrt()) as f32
+                                } else {
+                                    1.0f32
+                                };
+                                scaled
+                                    .into_iter()
+                                    .map(|x| {
+                                        let y = x * inv;
+                                        // Allow 1 BF16 ULP for F32 reduction/butterfly reassociation.
+                                        (act.round(y), f64::from(y.abs()) / 128.0 + 1e-6)
+                                    })
+                                    .collect::<Vec<_>>()
+                            })
+                            .unzip();
+                        assert_within(
+                            &format!(
+                                "{:?} {encoding:?} rht={rht_mode} {ws_label} scale={entry_scale} norm={normalize}",
+                                device.backend()
+                            ),
+                            &got_r0,
+                            &expected,
+                            &bound,
+                        );
+
+                        // Cross-check Seismic portable interpreter on CPU for Elastic4 & Dual-Bank Elastic6 + RHT256 + wsV + normalize.
+                        if device.backend() == BackendName::Cpu
+                            && matches!(encoding, Encoding::Elastic4 | Encoding::Elastic6)
+                            && rht_mode == 1
+                            && ws_vals.len() == v
+                            && normalize == 1
+                        {
+                            let outcome = interpret(
+                                &module,
+                                "embedding_rows",
+                                &[("EW", repr.storage()), ("A", registry::dense(DType::BF16))],
+                                vec![
+                                    Input::Data(table.oracle()),
+                                    ints(&[tokens.len(), 2], &pairs),
+                                    ints(&[0, 1], &[]),
+                                    floats(&[ws_vals.len()], ws_vals),
+                                    ints(&[0, rht_mode as usize], &[]),
+                                    Input::F32(entry_scale),
+                                    Input::I32(normalize),
+                                    Input::F32(1e-6),
+                                ],
+                            );
+                            assert_within(
+                                "portable elastic4 rht256 wsV normalize",
+                                &result(&outcome, 1),
+                                &got_r1,
+                                &bound,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// A gather of `repr` rows decodes them exactly as the portable body.
 fn embedding_rows_decode_exactly_as_the_portable_body_on(device: &Device, repr: Repr) {
     let charges = seismic::Charges::tally(device);
@@ -7114,19 +7343,23 @@ fn embedding_rows_decode_exactly_as_the_portable_body_on(device: &Device, repr: 
             .iter()
             .flat_map(|token| [*token, 0])
             .collect::<Vec<_>>();
+        let empty_scale = Tensor::from_host(&charges, Element::f32(), &[0], &[]).unwrap();
+        let zero_rht = i32_tensor(&device, &[0, 0], &[]);
         let out = declared::prepared(
             &device,
             &embedding_rows::native_entry_with(embedding_rows::Elements {
                 EW: repr.resident(&device),
                 A: act.element(),
             }),
-            &statics_on(device, &[("D", d)]),
+            &statics_on(device, &[("D", d), ("RHT", 0)]),
         )
         .unwrap()
         .call(&charges, embedding_rows::Args {
             table: &table.tensor(&device),
             tokens: &i32_tensor(&device, &[rows, 2], &pairs),
             directory: &i32_tensor(&device, &[0, 1], &[]),
+            table_scale: &empty_scale,
+            rht: &zero_rht,
             scale: 1.0,
             normalize: 0,
             epsilon: 0.0,
@@ -7145,13 +7378,15 @@ fn embedding_rows_decode_exactly_as_the_portable_body_on(device: &Device, repr: 
                     EW: repr.resident(&device),
                     A: act.element(),
                 }),
-                &statics_on(device, &[("D", d)]),
+                &statics_on(device, &[("D", d), ("RHT", 0)]),
             )
             .unwrap()
             .call(&charges, embedding_rows::Args {
                 table: &table.tensor(&device),
                 tokens: &i32_tensor(&device, &[rows, 2], &pairs),
                 directory: &i32_tensor(&device, &[0, 1], &[]),
+                table_scale: &empty_scale,
+                rht: &zero_rht,
                 scale,
                 normalize,
                 epsilon: 1e-5,
@@ -7208,6 +7443,8 @@ fn embedding_rows_decode_exactly_as_the_portable_body_on(device: &Device, repr: 
                     Input::Data(table.oracle()),
                     ints(&[rows, 2], &pairs),
                     ints(&[0, 1], &[]),
+                    floats(&[0], &[]),
+                    ints(&[0, 0], &[]),
                     Input::F32(1.0),
                     Input::I32(0),
                     Input::F32(0.0),

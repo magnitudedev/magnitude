@@ -45,7 +45,7 @@ fn facts(path: &Path) -> anyhow::Result<Facts> {
     let mut types = BTreeMap::<u32, (String, u64)>::new();
     for tensor in &directory.tensors {
         types
-            .entry(tensor.encoding as u32)
+            .entry(tensor.encoding.ggml_id())
             .or_insert_with(|| (tensor.encoding.ggml_name().to_owned(), 0))
             .1 += 1;
     }

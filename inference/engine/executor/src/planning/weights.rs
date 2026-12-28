@@ -614,6 +614,9 @@ pub struct WeightScalePlan {
     pub stored_rows: u64,
     /// Row slice offset from `ImportTransform::Rows` (0 for unsliced weights).
     pub row_offset: u64,
+    /// Periodic row permutation from `ImportTransform::PermuteRows` (empty when
+    /// unpermuted), mapping logical row `g * P + i` to stored row `g * P + order[i]`.
+    pub row_permutation: Vec<u64>,
     /// Whether this weight is a 3D expert stack (`true`) or 2D matrix (`false`).
     pub stacked: bool,
     /// Whether a per-expert scalar scale on `ExpertDown` is folded into router
@@ -789,6 +792,18 @@ impl WeightPlan {
 pub struct EmbeddingBinding {
     pub table: Element,
     pub activation: Element,
+    /// Resident second-level scale form (`0` = none, `1` = per-tensor, `2` = per-row).
+    pub table_scale: u8,
+    /// Static inverse basis mode fused into `embedding_rows`
+    /// (`0` = none, `1` = inverse universal fixed `RHT256`, `2` = self-inverse `WHT256`).
+    pub rht_mode: u8,
+}
+
+impl EmbeddingBinding {
+    /// Static `RHT` mode fused into `embedding_rows` (`0`, `1`, or `2`).
+    pub const fn rht_mode(self) -> u64 {
+        self.rht_mode as u64
+    }
 }
 
 /// A rounding as the entries take it (`rounding.seismic`'s four scalars):
@@ -5638,6 +5653,11 @@ fn weight_scale(
         0
     };
     let row_offset = crate::import_transforms::row_scale_offset(descriptor);
+    let row_permutation = if row_tensor.is_some() {
+        crate::import_transforms::row_scale_permutation(descriptor)
+    } else {
+        Vec::new()
+    };
     let (stored_rows, rows) = if let Some(row_tensor) = row_tensor {
         let stored = inventory.get(row_tensor).ok_or_else(|| {
             format!(
@@ -5684,6 +5704,7 @@ fn weight_scale(
         row_tensor: row_tensor.map(str::to_owned),
         stored_rows,
         row_offset,
+        row_permutation,
         stacked,
         folded_per_expert,
         extent: matrices,

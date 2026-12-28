@@ -172,6 +172,41 @@ fn apply_static_rht[M, W](src: &tensor[M, W] A, dst: &mut tensor[M, W] A, mode: 
                 for lane in 0..256:
                     dst[row, block * 256 + lane] = buf[lane] * f32(0.0625)
 
+# Exact inverse of `apply_static_rht` in F32 (used by `embedding_rows` to
+# unrotate weights stored in the `rht256`/`wht256` input basis back to natural
+# space without intermediate activation rounding):
+#   forward: `y = ((x * D) @ H_256) / 16`
+#   inverse: `x = ((y @ H_256) / 16) * D`
+# Mode 0 leaves `dst` equal to `src`; mode 1 applies inverse fixed `RHT256`;
+# mode 2 applies self-inverse `WHT256` (`D = +1`).
+fn apply_inverse_static_rht[M, W](src: &tensor[M, W] f32, dst: &mut tensor[M, W] f32, mode: i32):
+    parallel for row in 0..M:
+        parallel for col in 0..W:
+            dst[row, col] = src[row, col]
+    if mode != 0:
+        let seed = u64(RHT_FIXED_SEED)
+        let mut role = u32(RHT_ROLE_RHT256_FIXED)
+        if mode == 2:
+            role = u32(RHT_ROLE_WHT256)
+        for row in 0..M:
+            for block in 0..W / 256:
+                let mut buf = tensor[256] f32
+                for lane in 0..256:
+                    buf[lane] = src[row, block * 256 + lane]
+                for stage in 0..8:
+                    let stride = 1 << stage
+                    for p in 0..128:
+                        let low = p % stride
+                        let base = (p - low) * 2 + low
+                        let partner = base + stride
+                        if base >= 0 and base < 256 and partner >= 0 and partner < 256:
+                            let a = buf[base]
+                            let b = buf[partner]
+                            buf[base] = a + b
+                            buf[partner] = a - b
+                for lane in 0..256:
+                    dst[row, block * 256 + lane] = buf[lane] * f32(0.0625) * rht_sign(seed, u32(0), role, u32(block), u32(lane))
+
 # The output-head transform. Bounds transform their two endpoints with this
 # same monotone operation; exact survivors publish it before token selection.
 fn cap_logit(z: f32, softcap: f32) -> f32:

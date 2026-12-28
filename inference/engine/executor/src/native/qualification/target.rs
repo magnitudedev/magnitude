@@ -219,19 +219,38 @@ impl<'a> QualificationView<'a> {
         Ok(admitted)
     }
 
-    /// The embedding's rows of a one-row table.
+    /// The embedding's rows of a small table (1 row without per-row scale,
+    /// 2 rows with per-row scale so `WS == V > 1` is exercised without
+    /// allocating a full vocabulary table).
     fn qualify_embedding(&self, charges: &seismic::Charges) -> Result<(), CatalogFailure> {
         let binding = self.plan.target().embedding();
         let label = format!("{binding:?}");
+        let scale_extent = u64::from(binding.table_scale);
+        let table_rows = scale_extent.max(1);
         let table = semantic_pattern(
             charges,
             binding.table,
-            &[1, self.geometry.hidden],
+            &[table_rows, self.geometry.hidden],
             "embedding_rows",
             &label,
         )?;
         let tokens = semantic_i32(charges, &[1, 2], &[0, 0], "embedding_rows", &label)?;
         let direct = semantic_i32(charges, &[0, 1], &[], "embedding_rows", &label)?;
+        let scale_values = vec![1.0f32; scale_extent as usize];
+        let table_scale = semantic_f32(
+            charges,
+            &[scale_extent],
+            &scale_values,
+            "embedding_rows",
+            &label,
+        )?;
+        let rht = semantic_zeros(
+            charges,
+            Element::i32(),
+            &[0, binding.rht_mode()],
+            "embedding_rows",
+            &label,
+        )?;
         let result = self
             .programs
             .target
@@ -240,6 +259,8 @@ impl<'a> QualificationView<'a> {
                 table: &table,
                 tokens: &tokens,
                 directory: &direct,
+                table_scale: &table_scale,
+                rht: &rht,
                 scale: 1.0,
                 normalize: 0,
                 epsilon: 0.0,

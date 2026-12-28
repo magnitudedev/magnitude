@@ -134,6 +134,8 @@ fn checked_embedding_graph_distinguishes_upload_from_selected_input() {
         ("D", definition.decoder.hidden),
         ("R", 0),
         ("F", 1),
+        ("WS", 0),
+        ("RHT", 0),
     ];
     let mut invalid = NativeGraphMetadata::new(BackendName::Cpu);
     let wrong_table = invalid.port(Element::f32(), &[1, 1]).unwrap();
@@ -141,6 +143,8 @@ fn checked_embedding_graph_distinguishes_upload_from_selected_input() {
         .input_for::<magnitude_kernels::embedding_rows::Entry>(&elements, "tokens", &dimensions)
         .unwrap();
     let direct = invalid.port(Element::i32(), &[0, 1]).unwrap();
+    let empty_scale = invalid.port(Element::f32(), &[0]).unwrap();
+    let zero_rht = invalid.port(Element::i32(), &[0, 0]).unwrap();
     let mismatch = invalid.enqueue::<magnitude_kernels::embedding_rows::Entry>(
         &elements,
         &dimensions,
@@ -148,6 +152,8 @@ fn checked_embedding_graph_distinguishes_upload_from_selected_input() {
             table: wrong_table.tensor().into(),
             tokens: tokens.tensor().into(),
             directory: direct.tensor().into(),
+            table_scale: empty_scale.tensor().into(),
+            rht: zero_rht.tensor().into(),
             scale: 1.0.into(),
             normalize: 0.into(),
             epsilon: 0.0.into(),

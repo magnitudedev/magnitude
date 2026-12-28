@@ -1250,6 +1250,7 @@ mod resource_template_tests {
                             EntryWidth {
                                 hidden: &seismic::Dim::from(geometry.hidden),
                                 transform: crate::programs::native_target_graph::entry::transform_arguments(embedding_transform(geometry)),
+                                rht_mode: crate::programs::native_target_graph::entry::embedding_rht_mode(geometry, weight.resident),
                             },
                             &seismic::Dim::from(rows),
                             source,
@@ -3034,7 +3035,7 @@ mod sinkhorn_graph_tests {
             if shared_weights.iter().any(|name| name == &tensor.name) {
                 tensor.encoding = Encoding::Elastic6;
                 let elements: u64 = tensor.shape.iter().product();
-                tensor.nbytes = (elements / 256) * 197;
+                tensor.nbytes = (elements / 256) * u64::from(Encoding::Elastic6.block_bytes());
             }
             tensor.offset = offset;
             offset += tensor.nbytes;

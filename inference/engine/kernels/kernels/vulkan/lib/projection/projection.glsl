@@ -1441,24 +1441,40 @@ vec2 projection_gemv_fma_f32_pair(projection_gemv_pair_codes c, uvec4 raw_e, uve
 #endif
 
 #if PACKETS_ANY_TRELLIS_PLANES_1
-#define PROJECTION_GEMV_SHUFFLE_CARRY_1(PL, PKT_OUT, SHUF) else if ((PL) == 1u) { const uint _pglp_c = subgroupShuffleUp((PKT_OUT).low.x, 1u); if (SHUF) (PKT_OUT).trellis_carry.x = _pglp_c & 0x3ffu; }
+#define PROJECTION_GEMV_SHUFFLE_CARRY_1(PL, WORDS_V, CARRY_V, SHUF) else if ((PL) == 1u) { const uint _pglp_c = subgroupShuffleUp((WORDS_V).x, 1u); if (SHUF) (CARRY_V).x = _pglp_c & 0x3ffu; }
 #else
-#define PROJECTION_GEMV_SHUFFLE_CARRY_1(PL, PKT_OUT, SHUF)
+#define PROJECTION_GEMV_SHUFFLE_CARRY_1(PL, WORDS_V, CARRY_V, SHUF)
 #endif
 #if PACKETS_ANY_TRELLIS_PLANES_2
-#define PROJECTION_GEMV_SHUFFLE_CARRY_2(PL, PKT_OUT, SHUF) else if ((PL) == 2u) { const uvec2 _pglp_c = subgroupShuffleUp((PKT_OUT).low.xy, 1u); if (SHUF) (PKT_OUT).trellis_carry.xy = _pglp_c & 0x3ffu; }
+#define PROJECTION_GEMV_SHUFFLE_CARRY_2(PL, WORDS_V, CARRY_V, SHUF) else if ((PL) == 2u) { const uvec2 _pglp_c = subgroupShuffleUp((WORDS_V).xy, 1u); if (SHUF) (CARRY_V).xy = _pglp_c & 0x3ffu; }
 #else
-#define PROJECTION_GEMV_SHUFFLE_CARRY_2(PL, PKT_OUT, SHUF)
+#define PROJECTION_GEMV_SHUFFLE_CARRY_2(PL, WORDS_V, CARRY_V, SHUF)
 #endif
 #if PACKETS_ANY_TRELLIS_PLANES_3
-#define PROJECTION_GEMV_SHUFFLE_CARRY_3(PL, PKT_OUT, SHUF) else if ((PL) == 3u) { const uvec3 _pglp_c = subgroupShuffleUp((PKT_OUT).low.xyz, 1u); if (SHUF) (PKT_OUT).trellis_carry.xyz = _pglp_c & 0x3ffu; }
+#define PROJECTION_GEMV_SHUFFLE_CARRY_3(PL, WORDS_V, CARRY_V, SHUF) else if ((PL) == 3u) { const uvec3 _pglp_c = subgroupShuffleUp((WORDS_V).xyz, 1u); if (SHUF) (CARRY_V).xyz = _pglp_c & 0x3ffu; }
 #else
-#define PROJECTION_GEMV_SHUFFLE_CARRY_3(PL, PKT_OUT, SHUF)
+#define PROJECTION_GEMV_SHUFFLE_CARRY_3(PL, WORDS_V, CARRY_V, SHUF)
 #endif
 #if PACKETS_ANY_TRELLIS_PLANES_4
-#define PROJECTION_GEMV_SHUFFLE_CARRY_4(PL, PKT_OUT, SHUF) else if ((PL) == 4u) { const uvec4 _pglp_c = subgroupShuffleUp((PKT_OUT).low, 1u); if (SHUF) (PKT_OUT).trellis_carry = _pglp_c & 0x3ffu; }
+#define PROJECTION_GEMV_SHUFFLE_CARRY_4(PL, WORDS_V, CARRY_V, SHUF) else if ((PL) == 4u) { const uvec4 _pglp_c = subgroupShuffleUp((WORDS_V), 1u); if (SHUF) (CARRY_V) = _pglp_c & 0x3ffu; }
 #else
-#define PROJECTION_GEMV_SHUFFLE_CARRY_4(PL, PKT_OUT, SHUF)
+#define PROJECTION_GEMV_SHUFFLE_CARRY_4(PL, WORDS_V, CARRY_V, SHUF)
+#endif
+
+#if PACKETS_ANY_TRELLIS_DUAL_BANK && !defined(PACKETS_CONFIG_TRELLIS_COARSE)
+#define PROJECTION_GEMV_SHUFFLE_TRELLIS_BANK1(KIND_VAR, PKT_OUT, SHUF) \
+    do { \
+        const uint _pglp_q = PACKETS_TRELLIS_BANK1_PLANES(KIND_VAR); \
+        if (_pglp_q > 0u) { \
+            if (false) {} \
+            PROJECTION_GEMV_SHUFFLE_CARRY_1(_pglp_q, (PKT_OUT).trellis_res, (PKT_OUT).trellis_res_carry, (SHUF)) \
+            PROJECTION_GEMV_SHUFFLE_CARRY_2(_pglp_q, (PKT_OUT).trellis_res, (PKT_OUT).trellis_res_carry, (SHUF)) \
+            PROJECTION_GEMV_SHUFFLE_CARRY_3(_pglp_q, (PKT_OUT).trellis_res, (PKT_OUT).trellis_res_carry, (SHUF)) \
+            PROJECTION_GEMV_SHUFFLE_CARRY_4(_pglp_q, (PKT_OUT).trellis_res, (PKT_OUT).trellis_res_carry, (SHUF)) \
+        } \
+    } while (false)
+#else
+#define PROJECTION_GEMV_SHUFFLE_TRELLIS_BANK1(KIND_VAR, PKT_OUT, SHUF) do {} while (false)
 #endif
 
 #define PROJECTION_GEMV_LOAD_TRELLIS_CORE(KIND_VAR, W_EXPR, ROW_VAR, P_VAR, SUB_EXPR, PKT_OUT) \
@@ -1471,10 +1487,11 @@ vec2 projection_gemv_fma_f32_pair(projection_gemv_pair_codes c, uvec4 raw_e, uve
             (W_EXPR).geometry, _pglp_abs, _pglp_shuf, _pglp_bcast, (PKT_OUT)); \
         const uint _pglp_pl = PACKETS_TRELLIS_PLANES(KIND_VAR); \
         if (false) {} \
-        PROJECTION_GEMV_SHUFFLE_CARRY_1(_pglp_pl, (PKT_OUT), _pglp_shuf) \
-        PROJECTION_GEMV_SHUFFLE_CARRY_2(_pglp_pl, (PKT_OUT), _pglp_shuf) \
-        PROJECTION_GEMV_SHUFFLE_CARRY_3(_pglp_pl, (PKT_OUT), _pglp_shuf) \
-        PROJECTION_GEMV_SHUFFLE_CARRY_4(_pglp_pl, (PKT_OUT), _pglp_shuf) \
+        PROJECTION_GEMV_SHUFFLE_CARRY_1(_pglp_pl, (PKT_OUT).low, (PKT_OUT).trellis_carry, _pglp_shuf) \
+        PROJECTION_GEMV_SHUFFLE_CARRY_2(_pglp_pl, (PKT_OUT).low, (PKT_OUT).trellis_carry, _pglp_shuf) \
+        PROJECTION_GEMV_SHUFFLE_CARRY_3(_pglp_pl, (PKT_OUT).low, (PKT_OUT).trellis_carry, _pglp_shuf) \
+        PROJECTION_GEMV_SHUFFLE_CARRY_4(_pglp_pl, (PKT_OUT).low, (PKT_OUT).trellis_carry, _pglp_shuf) \
+        PROJECTION_GEMV_SHUFFLE_TRELLIS_BANK1((KIND_VAR), (PKT_OUT), _pglp_shuf); \
         const float _pglp_s0 = seismic_shuffle((PKT_OUT).scale0, SEISMIC_LANE & ~7u); \
         if (_pglp_bcast) (PKT_OUT).scale0 = _pglp_s0; \
         PROJECTION_GEMV_SHUFFLE_TRELLIS_REL((PKT_OUT), _pglp_bcast); \
@@ -2424,10 +2441,11 @@ void projection_ord_gemm_fma_row(inout vec4 acc_lo, inout vec4 acc_hi, float xva
             (WT_VAR).geometry, _cm8_abs_p, _cm8_shuf, _cm8_bcast, (PKT_OUT)); \
         const uint _cm8_pl = PACKETS_TRELLIS_PLANES(KIND_VAR); \
         if (false) {} \
-        PROJECTION_GEMV_SHUFFLE_CARRY_1(_cm8_pl, (PKT_OUT), _cm8_shuf) \
-        PROJECTION_GEMV_SHUFFLE_CARRY_2(_cm8_pl, (PKT_OUT), _cm8_shuf) \
-        PROJECTION_GEMV_SHUFFLE_CARRY_3(_cm8_pl, (PKT_OUT), _cm8_shuf) \
-        PROJECTION_GEMV_SHUFFLE_CARRY_4(_cm8_pl, (PKT_OUT), _cm8_shuf) \
+        PROJECTION_GEMV_SHUFFLE_CARRY_1(_cm8_pl, (PKT_OUT).low, (PKT_OUT).trellis_carry, _cm8_shuf) \
+        PROJECTION_GEMV_SHUFFLE_CARRY_2(_cm8_pl, (PKT_OUT).low, (PKT_OUT).trellis_carry, _cm8_shuf) \
+        PROJECTION_GEMV_SHUFFLE_CARRY_3(_cm8_pl, (PKT_OUT).low, (PKT_OUT).trellis_carry, _cm8_shuf) \
+        PROJECTION_GEMV_SHUFFLE_CARRY_4(_cm8_pl, (PKT_OUT).low, (PKT_OUT).trellis_carry, _cm8_shuf) \
+        PROJECTION_GEMV_SHUFFLE_TRELLIS_BANK1((KIND_VAR), (PKT_OUT), _cm8_shuf); \
         const float _cm8_s0 = seismic_shuffle((PKT_OUT).scale0, SEISMIC_LANE & ~3u); \
         if (_cm8_bcast) (PKT_OUT).scale0 = _cm8_s0; \
         PROJECTION_CM8_SHUFFLE_REL((PKT_OUT), _cm8_bcast); \

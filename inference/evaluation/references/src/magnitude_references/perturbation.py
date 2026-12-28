@@ -207,8 +207,9 @@ def iq4_nl_moved(blocks: np.ndarray, rows: np.ndarray, scale_key: np.uint64, val
 def elastic_moved(blocks: np.ndarray, rows: np.ndarray, planes: int, residual_bits: int,
                   scale_key: np.uint64, rel_scale_key: np.uint64, res_key: np.uint64,
                   scale_moves: np.ndarray, res_moves: np.ndarray, out: np.ndarray) -> None:
-    """Elastic1..4/6/8 blocks [n, blocks a row, block_bytes] moved into `out`: byte 0 UE4M3 block scale, plus
-    for Elastic6/8 its relative UE4M3 scale and 4-bit mid-riser residual codes (trellis bitstreams preserved)."""
+    """Elastic1..8 (and legacy EQ6/EQ8) blocks [n, blocks a row, block_bytes] moved into `out`: byte 0 UE4M3
+    Bank-0 scale, plus Bank-1 / residual relative UE4M3 scale at `chunk0_bytes`, plus 4-bit mid-riser residual
+    codes for legacy `EQ6_LEGACY`/`EQ8_LEGACY` (trellis bitstreams preserved)."""
     count = blocks.shape[1]
     init_bytes = (10 * planes + 7) // 8
     chunk0_bytes = 1 + init_bytes + 32 * planes
@@ -218,8 +219,9 @@ def elastic_moved(blocks: np.ndarray, rows: np.ndarray, planes: int, residual_bi
             for i in range(blocks.shape[2]):
                 out[r, b, i] = blocks[r, b, i]
             out[r, b, 0] = scale_moves[draw(scale_key, block), blocks[r, b, 0]]
-            if residual_bits == 4:
+            if residual_bits > 0:
                 out[r, b, chunk0_bytes] = scale_moves[draw(rel_scale_key, block), blocks[r, b, chunk0_bytes]]
+            if residual_bits == 4:
                 first = block * 256
                 res_off = chunk0_bytes + 1
                 for k in range(128):

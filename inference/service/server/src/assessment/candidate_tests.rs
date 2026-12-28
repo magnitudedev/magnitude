@@ -145,7 +145,7 @@ impl Gguf {
             for dimension in shape.iter().rev() {
                 out.extend(dimension.to_le_bytes());
             }
-            out.extend((*encoding as u32).to_le_bytes());
+            out.extend(encoding.ggml_id().to_le_bytes());
             out.extend(offset.to_le_bytes());
             let bytes =
                 shape.iter().product::<u64>() / encoding.block_elements() * encoding.block_bytes();

@@ -31,33 +31,66 @@ from gguf.quants import MXFP4, dequantize as ggml_dequantize
 
 
 class ElasticType(IntEnum):
-    """Magnitude-native Elastic (Matryoshka SignSwap trellis) GGML tensor type IDs (`10100 + bits`)."""
+    """Magnitude-native Elastic (Matryoshka SignSwap trellis) GGML tensor type IDs (`10100 + bits`).
+
+    `EQ5..EQ8` use the canonical Unified Strictly-Nested Dual-Bank wire layout (`169 / 202 / 235 / 268 B`).
+    `EQ6_LEGACY` (`197 B`) and `EQ8_LEGACY` (`263 B`) are read-only compatibility variants sharing wire IDs
+    `10106` / `10108`, auto-detected from GGUF tensor spans by `parse_header`.
+    """
     EQ1 = 10101
     EQ2 = 10102
     EQ3 = 10103
     EQ4 = 10104
+    EQ5 = 10105
     EQ6 = 10106
+    EQ7 = 10107
     EQ8 = 10108
+    EQ6_LEGACY = -10106
+    EQ8_LEGACY = -10108
     # Legacy aliases accepted by `tensor_type_from_name` / existing callers; canonical `.name` is `EQ*`.
     ELASTIC_1 = 10101
     ELASTIC_2 = 10102
     ELASTIC_3 = 10103
     ELASTIC_4 = 10104
+    ELASTIC_5 = 10105
     ELASTIC_6 = 10106
+    ELASTIC_7 = 10107
     ELASTIC_8 = 10108
+    ELASTIC_6_LEGACY = -10106
+    ELASTIC_8_LEGACY = -10108
 
 
 TensorType = GGMLQuantizationType | ElasticType
 
-# (planes, residual_bits, block_elements, block_bytes) for Magnitude Elastic formats.
+# (planes, refinement_kind, block_elements, block_bytes) for Magnitude Elastic formats.
+# `refinement_kind`: 0 = single-bank (`EQ1..EQ4`), 4 = legacy 4-bit odd residual (`EQ6_LEGACY`/`EQ8_LEGACY`),
+# 5..8 = Dual-Bank (`EQ5..EQ8`, Bank-1 plane count `q = refinement_kind - 4`).
 ELASTIC_SPECS: dict[ElasticType, tuple[int, int, int, int]] = {
     ElasticType.EQ1: (1, 0, 256, 35),
     ElasticType.EQ2: (2, 0, 256, 68),
     ElasticType.EQ3: (3, 0, 256, 101),
     ElasticType.EQ4: (4, 0, 256, 134),
-    ElasticType.EQ6: (2, 4, 256, 197),
-    ElasticType.EQ8: (4, 4, 256, 263),
+    ElasticType.EQ5: (4, 5, 256, 169),
+    ElasticType.EQ6: (4, 6, 256, 202),
+    ElasticType.EQ7: (4, 7, 256, 235),
+    ElasticType.EQ8: (4, 8, 256, 268),
+    ElasticType.EQ6_LEGACY: (2, 4, 256, 197),
+    ElasticType.EQ8_LEGACY: (4, 4, 256, 263),
 }
+
+_ELASTIC_LEGACY_COMPAT: dict[ElasticType, ElasticType] = {
+    ElasticType.EQ6: ElasticType.EQ6_LEGACY,
+    ElasticType.EQ8: ElasticType.EQ8_LEGACY,
+}
+
+
+def wire_type_id(kind: TensorType) -> int:
+    """GGML wire type ID written to GGUF headers (legacy EQ6/EQ8 share 10106/10108)."""
+    if kind is ElasticType.EQ6_LEGACY:
+        return int(ElasticType.EQ6)
+    if kind is ElasticType.EQ8_LEGACY:
+        return int(ElasticType.EQ8)
+    return int(kind)
 
 
 def is_elastic(kind: TensorType) -> bool:
@@ -65,7 +98,7 @@ def is_elastic(kind: TensorType) -> bool:
 
 
 def parse_tensor_type(raw_id: int) -> TensorType:
-    if raw_id in ElasticType._value2member_map_:
+    if raw_id > 0 and raw_id in ElasticType._value2member_map_:
         return ElasticType(raw_id)
     return GGMLQuantizationType(raw_id)
 
@@ -189,7 +222,66 @@ class _Cursor:
         raise ValueError(f"unsupported GGUF value type {kind}")
 
 
-def parse_header(data: bytes) -> Header:
+def _align_up(value: int, alignment: int) -> int:
+    return -(-value // alignment) * alignment
+
+
+def _disambiguate_legacy_elastic(tensors: dict[str, TensorInfo], data_offset: int, alignment: int,
+                                 file_size: int | None) -> dict[str, TensorInfo]:
+    """Disambiguate legacy 197 B `EQ6` / 263 B `EQ8` from Dual-Bank 202 B / 268 B sharing GGML IDs 10106/10108."""
+    if not any(info.type in _ELASTIC_LEGACY_COMPAT for info in tensors.values()):
+        return tensors
+    sorted_offsets = sorted({info.offset for info in tensors.values()})
+    next_offset: dict[int, int] = {
+        sorted_offsets[i]: sorted_offsets[i + 1] for i in range(len(sorted_offsets) - 1)
+    }
+
+    votes: dict[str, str] = {}
+    saw_legacy = False
+    saw_dual = False
+    for name, info in tensors.items():
+        legacy = _ELASTIC_LEGACY_COMPAT.get(info.type)
+        if legacy is None or not info.shape or info.shape[0] % 256 != 0:
+            continue
+        n_blocks = int(np.prod(info.shape, dtype=np.int64)) // 256
+        nbytes_dual = n_blocks * ELASTIC_SPECS[info.type][3]
+        nbytes_leg = n_blocks * ELASTIC_SPECS[legacy][3]
+        aligned_dual = _align_up(nbytes_dual, alignment)
+        aligned_leg = _align_up(nbytes_leg, alignment)
+        nxt = next_offset.get(info.offset)
+        vote = "ambiguous"
+        if nxt is not None:
+            span = nxt - info.offset
+            if span == aligned_leg and span != aligned_dual:
+                vote = "legacy"
+            elif span == aligned_dual and span != aligned_leg:
+                vote = "dual"
+        elif file_size is not None and file_size >= data_offset + info.offset:
+            tail = file_size - data_offset - info.offset
+            matches_leg = tail in (nbytes_leg, aligned_leg)
+            matches_dual = tail in (nbytes_dual, aligned_dual)
+            if matches_leg and not matches_dual:
+                vote = "legacy"
+            elif matches_dual and not matches_leg:
+                vote = "dual"
+        votes[name] = vote
+        if vote == "legacy":
+            saw_legacy = True
+        elif vote == "dual":
+            saw_dual = True
+
+    if saw_legacy and saw_dual:
+        raise ValueError("conflicting legacy and dual-bank Elastic tensor layouts in GGUF")
+    if not saw_legacy:
+        return tensors
+    out = dict(tensors)
+    for name in votes:
+        info = out[name]
+        out[name] = TensorInfo(info.name, info.shape, _ELASTIC_LEGACY_COMPAT[info.type], info.offset)
+    return out
+
+
+def parse_header(data: bytes, *, file_size: int | None = None) -> Header:
     """Parse a complete header from the leading bytes of a GGUF file (HeaderIncomplete if too short)."""
     cursor = _Cursor(data)
     if cursor.take(4) != b"GGUF":
@@ -209,7 +301,8 @@ def parse_header(data: bytes) -> Header:
         shape = tuple(cursor.unpack("Q") for _ in range(dims))
         tensors[name] = TensorInfo(name, shape, parse_tensor_type(cursor.unpack("I")), cursor.unpack("Q"))
     alignment = metadata[ALIGNMENT_KEY].value if ALIGNMENT_KEY in metadata else DEFAULT_ALIGNMENT
-    data_offset = -(-cursor.offset // alignment) * alignment
+    data_offset = _align_up(cursor.offset, alignment)
+    tensors = _disambiguate_legacy_elastic(tensors, data_offset, alignment, file_size)
     return Header(metadata, tensors, data_offset)
 
 
@@ -233,7 +326,7 @@ class LocalSource(Source):
         size = 1 << 20
         while True:
             try:
-                self.header = parse_header(bytes(self.map[:size]))
+                self.header = parse_header(bytes(self.map[:size]), file_size=int(self.map.size))
                 break
             except HeaderIncomplete:
                 if size >= self.map.size:
@@ -265,11 +358,12 @@ class RemoteSource(Source):
         if cached is not None and cached.is_file():
             self.header = Header.from_json(json.loads(cached.read_text()))
             return
+        self.total_size: int | None = None
         size = 1 << 20
         while True:
             data = self.read(0, size, exact=False)
             try:
-                self.header = parse_header(data)
+                self.header = parse_header(data, file_size=self.total_size)
                 break
             except HeaderIncomplete:
                 if len(data) < size:
@@ -288,6 +382,12 @@ class RemoteSource(Source):
                 with urllib.request.urlopen(request, timeout=600) as response:
                     if response.status != 206:
                         raise RuntimeError(f"{self.url}: expected a partial response, got HTTP {response.status}")
+                    if self.total_size is None:
+                        content_range = response.headers.get("Content-Range", "")
+                        if "/" in content_range:
+                            total = content_range.rsplit("/", 1)[-1]
+                            if total.isdigit():
+                                self.total_size = int(total)
                     while block := response.read(1 << 24):
                         chunks.append(block)
                 break
@@ -458,50 +558,68 @@ ELASTIC_BASE_TABLE = _elastic_base_table()
 UE4M3_VALUES = _ue4m3_table()
 
 
+@numba.njit(inline="always")
+def _decode_trellis_bank(block: np.ndarray, bank_off: int, planes: int, base_table: np.ndarray,
+                         acc: np.ndarray) -> None:
+    """Decode one `TrellisBank(planes)` starting at `bank_off` into signed int32 `acc[256]`."""
+    init_bytes = (10 * planes + 7) // 8
+    words_off = bank_off + 1 + init_bytes
+    init_bits = np.uint64(0)
+    for ib in range(init_bytes):
+        init_bits |= np.uint64(block[bank_off + 1 + ib]) << np.uint64(8 * ib)
+    for i in range(256):
+        acc[i] = 0
+    for k in range(planes):
+        carry = (init_bits >> np.uint64(10 * k)) & np.uint64(0x3FF)
+        base_off = words_off + k * 32
+        for g in range(8):
+            o = base_off + 4 * g
+            w = (np.uint64(block[o])
+                 | (np.uint64(block[o + 1]) << np.uint64(8))
+                 | (np.uint64(block[o + 2]) << np.uint64(16))
+                 | (np.uint64(block[o + 3]) << np.uint64(24)))
+            stream = (carry << np.uint64(32)) | w
+            for q in range(8):
+                raw = (stream >> np.uint64(28 - 4 * q)) & np.uint64(0x3FFF)
+                sgn = raw >> np.uint64(10)
+                low = raw & np.uint64(0x3FF)
+                h = ((low * np.uint64(0x9E3779B1)) & np.uint64(0xFFFFFFFF)) >> np.uint64(21)
+                perm = (h >> np.uint64(9)) & np.uint64(3)
+                idx = h & np.uint64(511)
+                dst = 32 * g + 4 * q
+                for j in range(4):
+                    v = base_table[idx, j ^ int(perm)]
+                    u = -v if ((sgn >> np.uint64(j)) & np.uint64(1)) else v
+                    acc[dst + j] = (acc[dst + j] << 1) + u
+            carry = w & np.uint64(0x3FF)
+
+
 @numba.njit(nogil=True, cache=True)
 def elastic_values(blocks: np.ndarray, planes: int, residual_bits: int, base_table: np.ndarray,
                    ue4m3_table: np.ndarray, out: np.ndarray) -> None:
-    """Decode Magnitude Elastic1..4/6/8 blocks [n, block_bytes] into float32 [n, 256]."""
+    """Decode Magnitude Elastic1..8 (and legacy EQ6/EQ8) blocks [n, block_bytes] into float32 [n, 256]."""
     init_bytes = (10 * planes + 7) // 8
-    words_off = 1 + init_bytes
-    chunk0_bytes = words_off + 32 * planes
+    chunk0_bytes = 1 + init_bytes + 32 * planes
+    acc = np.empty(256, dtype=np.int32)
+    acc1 = np.empty(256, dtype=np.int32)
     for b in range(blocks.shape[0]):
-        scale = ue4m3_table[blocks[b, 0]]
-        init_bits = np.uint64(0)
-        for ib in range(init_bytes):
-            init_bits |= np.uint64(blocks[b, 1 + ib]) << np.uint64(8 * ib)
-        acc = np.zeros(256, dtype=np.int32)
-        for k in range(planes):
-            carry = (init_bits >> np.uint64(10 * k)) & np.uint64(0x3FF)
-            base_off = words_off + k * 32
-            for g in range(8):
-                o = base_off + 4 * g
-                w = (np.uint64(blocks[b, o])
-                     | (np.uint64(blocks[b, o + 1]) << np.uint64(8))
-                     | (np.uint64(blocks[b, o + 2]) << np.uint64(16))
-                     | (np.uint64(blocks[b, o + 3]) << np.uint64(24)))
-                stream = (carry << np.uint64(32)) | w
-                for q in range(8):
-                    raw = (stream >> np.uint64(28 - 4 * q)) & np.uint64(0x3FFF)
-                    sgn = raw >> np.uint64(10)
-                    low = raw & np.uint64(0x3FF)
-                    h = ((low * np.uint64(0x9E3779B1)) & np.uint64(0xFFFFFFFF)) >> np.uint64(21)
-                    perm = (h >> np.uint64(9)) & np.uint64(3)
-                    idx = h & np.uint64(511)
-                    dst = 32 * g + 4 * q
-                    for j in range(4):
-                        v = base_table[idx, j ^ int(perm)]
-                        u = -v if ((sgn >> np.uint64(j)) & np.uint64(1)) else v
-                        acc[dst + j] = (acc[dst + j] << 1) + u
-                carry = w & np.uint64(0x3FF)
+        row = blocks[b]
+        scale = ue4m3_table[row[0]]
+        _decode_trellis_bank(row, 0, planes, base_table, acc)
         if residual_bits == 0:
             for i in range(256):
                 out[b, i] = np.float32(acc[i]) * scale
+        elif residual_bits > 4:
+            q_planes = residual_bits - 4
+            rel_scale = ue4m3_table[row[chunk0_bytes]] * np.float32(1.0 / float(64 << q_planes))
+            _decode_trellis_bank(row, chunk0_bytes, q_planes, base_table, acc1)
+            for i in range(256):
+                out[b, i] = (np.float32(acc[i]) + rel_scale * np.float32(acc1[i])) * scale
         elif residual_bits == 4:
-            rel_scale = ue4m3_table[blocks[b, chunk0_bytes]] * np.float32(0.0625)
+            rel_scale = ue4m3_table[row[chunk0_bytes]] * np.float32(0.0625)
             res_off = chunk0_bytes + 1
             for r in range(128):
-                byte = int(blocks[b, res_off + r])
+                byte = int(row[res_off + r])
                 q0 = 2 * (byte & 0xF) - 15
                 q1 = 2 * ((byte >> 4) & 0xF) - 15
                 out[b, 2 * r] = (np.float32(acc[2 * r]) + rel_scale * np.float32(q0)) * scale
@@ -573,7 +691,7 @@ def encode_header(metadata: dict[str, Value], tensors: list[TensorInfo], alignme
         header += _string(key) + struct.pack("<I", value.kind) + _value(value.kind, value.value, value.item)
     for info in tensors:
         header += _string(info.name) + struct.pack(f"<I{len(info.shape)}QIQ", len(info.shape), *info.shape,
-                                                   info.type, info.offset)
+                                                   wire_type_id(info.type), info.offset)
     return bytes(header + bytes(-len(header) % alignment))
 
 

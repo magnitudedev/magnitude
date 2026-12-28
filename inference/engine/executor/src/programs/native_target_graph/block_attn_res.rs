@@ -1507,13 +1507,17 @@ impl PreparedBlockAttnRes {
             }),
             &[],
         )?;
+        let emb_rht_mode = crate::programs::native_target_graph::entry::embedding_rht_mode(
+            decoder,
+            emb_elem,
+        );
         let embedding = prepare_kernel(
             device,
             embedding_rows::native_entry_with(embedding_rows::Elements {
                 EW: emb_elem,
                 A: activation,
             }),
-            &[("D", hidden)],
+            &[("D", hidden), ("RHT", emb_rht_mode)],
         )?;
         let norm_rows = prepare_kernel(
             device,
@@ -2426,6 +2430,13 @@ impl BoundBlockAttnRes {
             magnitude_family_contracts::EmbeddingScale::Unit => 1.0f32,
             magnitude_family_contracts::EmbeddingScale::SqrtHidden => (decoder.hidden as f32).sqrt(),
         };
+        let empty_scale = f32_tensor(&self.charges, &[0], &[])?;
+        let emb_table_scale = emb_w.scale.as_ref().unwrap_or(&empty_scale);
+        let emb_rht_mode = crate::programs::native_target_graph::entry::embedding_rht_mode(
+            decoder,
+            emb_w.tensor.element(),
+        );
+        let rht_t = i32_tensor(&self.charges, &[0, emb_rht_mode], &[])?;
         let emb_out = self
             .prepared
             .embedding
@@ -2435,6 +2446,8 @@ impl BoundBlockAttnRes {
                     table: &emb_w.tensor,
                     tokens: &tok_t,
                     directory: &dir_t,
+                    table_scale: emb_table_scale,
+                    rht: &rht_t,
                     scale: emb_scale,
                     normalize: 0,
                     epsilon: 1e-6,

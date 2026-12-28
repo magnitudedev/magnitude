@@ -1059,7 +1059,7 @@ impl<'a> Preparation<'a> {
         let b = target.embedding();
         if let Some(kernel) = spec.fixed(
             &format!("{b:?}"),
-            &[("D", self.hidden)],
+            &[("D", self.hidden), ("RHT", b.rht_mode())],
             embedding_rows::native_entry_with(embedding_rows::Elements {
                 EW: b.table,
                 A: b.activation,
@@ -6053,7 +6053,7 @@ impl<'a> Preparation<'a> {
         let b = draft_plan.embedding();
         let embedding = self.spec.fixed(
             &format!("{b:?}"),
-            &[("D", self.hidden)],
+            &[("D", self.hidden), ("RHT", b.rht_mode())],
             embedding_rows::native_entry_with(embedding_rows::Elements {
                 EW: b.table,
                 A: b.activation,
@@ -6259,7 +6259,7 @@ impl<'a> Preparation<'a> {
                 let rank = markov.rank;
                 let embedding = self.spec.fixed(
                     &bindings,
-                    &[("D", rank)],
+                    &[("D", rank), ("RHT", 0)],
                     embedding_rows::native_entry_with(embedding_rows::Elements {
                         EW: markov.embedding,
                         A: activation,
@@ -6528,7 +6528,7 @@ impl<'a> Preparation<'a> {
             )?;
             let successor = self.spec.fixed(
                 &format!("selector EW={}", selector.successor.name()),
-                &[("D", selector.rank)],
+                &[("D", selector.rank), ("RHT", 0)],
                 embedding_rows::native_entry_with(embedding_rows::Elements {
                     EW: selector.successor,
                     A: activation,

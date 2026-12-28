@@ -1338,6 +1338,9 @@ fn embedding_rows(ctx: &Ctx) -> Vec<Variant> {
                     ),
                     // An empty directory: the tokens are the table's rows.
                     ctx.ints(&[0, 1], &[]),
+                    // No table second-level scale or static RHT.
+                    ctx.dense(f32e(), &[0], &[]),
+                    ctx.ints(&[0, 0], &[]),
                     // The Qwen entry: unscaled, not normalized.
                     f32s(1.0),
                     i32s(0),
@@ -1348,7 +1351,7 @@ fn embedding_rows(ctx: &Ctx) -> Vec<Variant> {
         Variant {
             label: label.into(),
             elements: vec![("EW", dense.unwrap_or_else(|| ctx.resident(tf))), ("A", a)],
-            statics: vec![("D", HIDDEN as u64)],
+            statics: vec![("D", HIDDEN as u64), ("RHT", 0)],
             every_configuration: true,
             cases,
         }

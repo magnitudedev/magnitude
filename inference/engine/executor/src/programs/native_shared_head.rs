@@ -311,6 +311,8 @@ struct SharedHeadForm<R = Argument<f64>, T = Table> {
     epsilon: R,
     /// `embedding_rows`' (`scale`, `normalize`, `epsilon`).
     embedding: (R, i32, R),
+    /// Static inverse RHT mode for `embedding_rows` (`0`, `1`, or `2`).
+    embedding_rht: u64,
     /// The head's own table as its scope is stored.
     projection: readout::StoredHead,
     /// Whether its passes select through the certified levels.
@@ -330,6 +332,7 @@ impl<R, T> Numbers<R> for SharedHeadForm<R, T> {
             shaped: self.shaped,
             epsilon: f(self.epsilon),
             embedding: (f(scale), normalize, f(epsilon)),
+            embedding_rht: self.embedding_rht,
             projection: self.projection,
             certified: self.certified,
             clustered: self.clustered,
@@ -346,6 +349,7 @@ impl<R, T> SharedHeadForm<R, T> {
             shaped: self.shaped,
             epsilon: self.epsilon,
             embedding: self.embedding,
+            embedding_rht: self.embedding_rht,
             projection: self.projection,
             certified: self.certified,
             clustered: self.clustered.map(&mut f),
@@ -468,11 +472,23 @@ fn split_shared_head(
             .split(&LayerBank::<NativeGraphMetadata>::Held, None, None)
         })
         .collect::<Result<(Vec<_>, Vec<_>), GraphError>>()?;
+    let target_table_element = load
+        .weight_by_role(WeightRole {
+            scope: WeightScope::Target,
+            kind: WeightKind::Embedding,
+        })
+        .ok_or("missing planned target embedding weight")?
+        .resident;
+    let embedding_rht = crate::programs::native_target_graph::embedding_rht_mode(
+        geometry.target,
+        target_table_element,
+    );
     let form = SharedHeadForm {
         steps: class.steps,
         shaped: class.shaped,
         epsilon: geometry.epsilon,
         embedding: (f64::from(scale), normalize, f64::from(embedding_epsilon)),
+        embedding_rht,
         projection: readout::HeadPlans::of(load, head)?.selected(),
         certified: geometry.plan.clustered.is_none()
             && readout::HeadPlans::for_recipe(load, head, head, true)?.certifies(class.slots),
@@ -517,6 +533,7 @@ fn shared_head_graph<'a, G: GraphDraft + 'a>(
         WeightScope::Target,
         WeightKind::Embedding,
         &mut weights,
+        &mut constants,
     )?;
     let input = packed_weight(
         &mut graph,
@@ -576,12 +593,20 @@ fn shared_head_graph<'a, G: GraphDraft + 'a>(
         })
         .transpose()?;
 
+    let rht_tag = GraphConstant::empty_of(
+        &mut graph,
+        Element::i32(),
+        &[0, topology.embedding_rht],
+        &mut constants,
+    )?;
     let embedding_dims = [
         ("M", slots.clone()),
         ("V", table.rows.clone()),
         ("D", hidden.clone()),
         ("R", Dim::from(0)),
         ("F", Dim::from(1)),
+        ("WS", table.scale_extent.clone()),
+        ("RHT", Dim::from(topology.embedding_rht)),
     ];
     let join_dims = [("M", slots.clone()), ("D", hidden.clone()), ("T", Dim::from(2))];
     let tokens = graph.input_for(entries.embedding, "tokens", &embedding_dims)?;
@@ -615,7 +640,12 @@ fn shared_head_graph<'a, G: GraphDraft + 'a>(
     for step in 0..topology.steps {
         // The first pass embeds the host's rows, a chained pass the rows
         // the device selected, a landed read of a table with landing slots.
-        let (gathered, table_rows) = (table.table.clone(), table.rows.clone());
+        let (gathered, table_rows, table_scale, scale_extent) = (
+            table.table.clone(),
+            table.rows.clone(),
+            table.scale.clone(),
+            table.scale_extent.clone(),
+        );
         let embed = |graph: &mut G,
                      tokens: seismic::WorkflowTensorRef<'_>,
                      directory: &RowDirectory| {
@@ -629,11 +659,15 @@ fn shared_head_graph<'a, G: GraphDraft + 'a>(
                             ("D", hidden.clone()),
                             ("R", directory.shape[0].clone()),
                             ("F", directory.shape[1].clone()),
+                            ("WS", scale_extent.clone()),
+                            ("RHT", Dim::from(topology.embedding_rht)),
                         ],
                         embedding_rows::WorkflowArgs {
                             table: (&gathered).into(),
                             tokens,
                             directory: (&directory.tensor).into(),
+                            table_scale: (&table_scale).into(),
+                            rht: (&rht_tag).into(),
                             scale,
                             normalize: normalize.into(),
                             epsilon: embedding_epsilon,

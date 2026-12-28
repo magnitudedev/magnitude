@@ -1632,8 +1632,8 @@ fn write_synthetic_llama_q4k_gguf(
         "{{ messages[0].content }}",
     );
 
-    let q4k_type = magnitude_artifacts::gguf::Encoding::Q4K as u32;
-    let f32_type = magnitude_artifacts::gguf::Encoding::F32 as u32;
+    let q4k_type = magnitude_artifacts::gguf::Encoding::Q4K.ggml_id();
+    let f32_type = magnitude_artifacts::gguf::Encoding::F32.ggml_id();
     let mut offset = 0u64;
     for (name, shape, is_q4k, nbytes) in &tensors {
         push_str(&mut hdr, name);
@@ -5994,8 +5994,8 @@ fn write_synthetic_qwen36_moe_q2k_gguf(
     push_kv_u32(&mut hdr, "tokenizer.ggml.eos_token_id", (vocab - 1) as u32);
     push_kv_str(&mut hdr, "tokenizer.chat_template", "{{ messages[0].content }}");
 
-    let q2k_type = magnitude_artifacts::gguf::Encoding::Q2K as u32;
-    let f32_type = magnitude_artifacts::gguf::Encoding::F32 as u32;
+    let q2k_type = magnitude_artifacts::gguf::Encoding::Q2K.ggml_id();
+    let f32_type = magnitude_artifacts::gguf::Encoding::F32.ggml_id();
     let mut offset = 0u64;
     for (name, shape, kind, nbytes) in &tensors {
         push_str(&mut hdr, name);
@@ -9329,8 +9329,8 @@ fn write_synthetic_ergo_gguf(
     push_kv_u32(&mut hdr, "tokenizer.ggml.eos_token_id", (vocab - 1) as u32);
     push_kv_str(&mut hdr, "tokenizer.chat_template", "{{ messages[0].content }}");
 
-    let q2k_type = magnitude_artifacts::gguf::Encoding::Q2K as u32;
-    let f32_type = magnitude_artifacts::gguf::Encoding::F32 as u32;
+    let q2k_type = magnitude_artifacts::gguf::Encoding::Q2K.ggml_id();
+    let f32_type = magnitude_artifacts::gguf::Encoding::F32.ggml_id();
     let mut offset = 0u64;
     for (name, shape, kind, nbytes) in &tensors {
         push_str(&mut hdr, name);

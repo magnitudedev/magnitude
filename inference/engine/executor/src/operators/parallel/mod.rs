@@ -115,6 +115,7 @@ pub(super) fn binding(
     sublayer: SublayerIndex,
     output: &OutputForm,
     hidden: u64,
+    input_basis: Option<magnitude_family_contracts::InputBasis>,
     lookup: impl Fn(WeightScope, WeightKind) -> Result<Element, PlanError>,
     scalable: impl Fn(WeightScope, WeightKind) -> Result<crate::ScalableWeight, PlanError>,
     activation: Element,
@@ -139,6 +140,14 @@ pub(super) fn binding(
             "parallel branch norms resident unlike the tail norm",
         ));
     }
+    let gate = scalable(dense, WeightKind::DenseGate)?.element;
+    let up = scalable(dense, WeightKind::DenseUp)?.element;
+    let down = scalable(dense, WeightKind::DenseDown)?.element;
+    if input_basis.is_some() && (gate.is_trellis() || up.is_trellis() || down.is_trellis()) {
+        return Err(PlanError::Unsupported(
+            "rotated trellis parallel dense FFN branch is unsupported",
+        ));
+    }
     Ok(ParallelBinding {
         hidden,
         dense: DenseBranchBinding {
@@ -146,9 +155,9 @@ pub(super) fn binding(
             function: super::dense_ffn::activation_code(branches.dense.up.activation()),
             limit: branches.dense.up.limit(),
             norm: lookup(dense, WeightKind::InputNorm)?,
-            gate: scalable(dense, WeightKind::DenseGate)?.element,
-            up: scalable(dense, WeightKind::DenseUp)?.element,
-            down: scalable(dense, WeightKind::DenseDown)?.element,
+            gate,
+            up,
+            down,
             activation,
         },
         routed: routed::binding(
@@ -156,6 +165,7 @@ pub(super) fn binding(
             &OutputForm::Residual,
             false,
             hidden,
+            input_basis,
             |kind| lookup(routed, kind),
             |kind| scalable(routed, kind),
             activation,

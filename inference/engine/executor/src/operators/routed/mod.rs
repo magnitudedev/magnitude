@@ -891,10 +891,24 @@ pub(super) fn fused_shape_key(routed: &RoutedFfn) -> String {
 pub(super) fn fused_binding(
     routed: &RoutedFfn,
     hidden: u64,
+    input_basis: Option<magnitude_family_contracts::InputBasis>,
     lookup: impl Fn(WeightKind) -> Result<Element, PlanError>,
     scalable: impl Fn(WeightKind) -> Result<ScalableWeight, PlanError>,
     activation: Element,
 ) -> Result<RoutedBinding, PlanError> {
+    let router = lookup(WeightKind::Router)?;
+    if input_basis.is_some()
+        && (router.is_trellis()
+            || (routed
+                .shared
+                .as_ref()
+                .is_some_and(|s| matches!(s.gate, SharedExpertGate::Sigmoid(_)))
+                && lookup(WeightKind::SharedRouter)?.is_trellis()))
+    {
+        return Err(PlanError::Unsupported(
+            "rotated trellis MoE router weight is unsupported",
+        ));
+    }
     let (gate, up, down) = (
         scalable(WeightKind::ExpertGate)?,
         scalable(WeightKind::ExpertUp)?,
@@ -926,7 +940,7 @@ pub(super) fn fused_binding(
             .intermediate,
         normalize_selected: routed.router.normalization == RouteNormalization::Sum,
         norm: lookup(WeightKind::InputNorm)?,
-        router: lookup(WeightKind::Router)?,
+        router,
         expert_gate: gate.element,
         expert_up: up.element,
         expert_down: down.element,
@@ -973,6 +987,7 @@ pub(super) fn binding(
     output: &OutputForm,
     plain_input: bool,
     hidden: u64,
+    input_basis: Option<magnitude_family_contracts::InputBasis>,
     lookup: impl Fn(WeightKind) -> Result<Element, PlanError>,
     scalable: impl Fn(WeightKind) -> Result<ScalableWeight, PlanError>,
     activation: Element,
@@ -1075,6 +1090,20 @@ pub(super) fn binding(
             _ => {}
         }
     }
+    let router = lookup(WeightKind::Router)?;
+    if input_basis.is_some()
+        && (router.is_trellis()
+            || (routed
+                .shared
+                .as_ref()
+                .is_some_and(|s| matches!(s.gate, SharedExpertGate::Sigmoid(_)))
+                && lookup(WeightKind::SharedRouter)?.is_trellis())
+            || latent.is_some_and(|(d, u)| d.is_trellis() || u.is_trellis()))
+    {
+        return Err(PlanError::Unsupported(
+            "rotated trellis MoE router or latent weight is unsupported",
+        ));
+    }
     let tail = super::tail(output, &lookup)?;
     Ok(GeneralRoutedBinding {
         shape,
@@ -1085,7 +1114,7 @@ pub(super) fn binding(
         } else {
             shortcut_norm.unwrap_or(norm)
         },
-        router: lookup(WeightKind::Router)?,
+        router,
         expert_gate,
         expert_up,
         expert_down: expert_down.element,

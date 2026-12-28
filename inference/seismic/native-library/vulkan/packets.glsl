@@ -225,7 +225,10 @@
 #define PACKETS_DETAIL_BIASED(AXES) (AXES(SEISMIC_AXIS_COEFF_BIAS) != 0 || AXES(SEISMIC_AXIS_CODES) == SEISMIC_CODES_OFFSET)
 #define PACKETS_ANY_BIASED PACKETS_DETAIL_SOME(PACKETS_DETAIL_BIASED)
 #define PACKETS_ANY_TRELLIS PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODES, SEISMIC_CODES_TRELLIS)
-#define PACKETS_ANY_TRELLIS_RESIDUAL (PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODE_HIGH_BITS, 2) || PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODE_HIGH_BITS, 4))
+#define PACKETS_ANY_TRELLIS_LEGACY_RES (PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODE_HIGH_BITS, 2) || PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODE_HIGH_BITS, 4))
+#define PACKETS_ANY_TRELLIS_DUAL_BANK (PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODE_HIGH_BITS, 5) || PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODE_HIGH_BITS, 6) \
+    || PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODE_HIGH_BITS, 7) || PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODE_HIGH_BITS, 8))
+#define PACKETS_ANY_TRELLIS_RESIDUAL (PACKETS_ANY_TRELLIS_LEGACY_RES || PACKETS_ANY_TRELLIS_DUAL_BANK)
 #define PACKETS_DETAIL_TRELLIS_OR_DENSE(AXES) (AXES(SEISMIC_AXIS_FORM) != SEISMIC_FORM_ROWS \
     || AXES(SEISMIC_AXIS_CODES) == SEISMIC_CODES_TRELLIS)
 #define PACKETS_ALL_TRELLIS_OR_DENSE (PACKETS_ANY_TRELLIS && PACKETS_DETAIL_ALL(PACKETS_DETAIL_TRELLIS_OR_DENSE))
@@ -233,6 +236,7 @@
 #define PACKETS_MIXED_TRELLIS_DENSE (PACKETS_ALL_TRELLIS_OR_DENSE && PACKETS_DETAIL_ANY_DENSE)
 #define PACKETS_IS_TRELLIS(kind) (PACKETS_DETAIL_AXIS((kind), SEISMIC_AXIS_CODES) == SEISMIC_CODES_TRELLIS)
 #define PACKETS_TRELLIS_PLANES(kind) uint(PACKETS_DETAIL_AXIS((kind), SEISMIC_AXIS_CODE_LOW_BITS))
+#define PACKETS_TRELLIS_BANK1_PLANES(kind) (uint(PACKETS_DETAIL_AXIS((kind), SEISMIC_AXIS_CODE_HIGH_BITS)) > 4u ? (uint(PACKETS_DETAIL_AXIS((kind), SEISMIC_AXIS_CODE_HIGH_BITS)) - 4u) : 0u)
 // Whether any bound weight slot takes operand recipe `R` (1, 2 or 3). Unbound
 // slots expand via `SEISMIC_AXES_NONE` to 0, so no `defined()` is needed inside
 // `#if PACKETS_ANY_OPERAND_RECIPE(R)`.
@@ -649,9 +653,12 @@ struct packets_packet {
 #endif
 #if PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODES, SEISMIC_CODES_TRELLIS)
     uvec4 trellis_carry; // Elastic trellis 10-bit carry-in state per plane
-#if PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODE_HIGH_BITS, 2) || PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODE_HIGH_BITS, 4)
-    uvec4 trellis_res;   // Zero-LUT Chunk 1 residual codes (`el6`/`el8`: 16 B 4-bit in .xyzw)
-    float trellis_rel_scale; // Relative residual scale `UE4M3(s_lo_rel) / 16`
+#if PACKETS_ANY_TRELLIS_RESIDUAL
+    uvec4 trellis_res;   // Bank-1 trellis words (`EQ5..EQ8`) or legacy residual codes (`el6_legacy`/`el8_legacy`)
+#if PACKETS_ANY_TRELLIS_DUAL_BANK && !defined(PACKETS_CONFIG_TRELLIS_COARSE)
+    uvec4 trellis_res_carry; // Bank-1 10-bit carry-in state per plane (`EQ5..EQ8`)
+#endif
+    float trellis_rel_scale; // Relative scale `UE4M3(s_lo_rel) * (1/(64<<q) or 1/16)`
 #endif
 #endif
     float scale0;    // the scales of the packet's (one or two) coefficient groups
@@ -1114,12 +1121,12 @@ void packets_detail_grid_codes(uvec2 point, uint signs,
 #define PACKETS_DETAIL_TRELLIS_LUT_GLOBAL(IDX) \
     PACKETS_DETAIL_CAT(GRIDS_TABLE_, PACKETS_DETAIL_TRELLIS_AXES(SEISMIC_AXIS_CODES_GRID))[(IDX)]
 
-// Plane-width-specialized Trellis guards: only emit the `CODE_LOW_BITS` arms
-// present in the pipeline's bound weight slots so SPIR-V stays compact.
-#define PACKETS_ANY_TRELLIS_PLANES_1 PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODE_LOW_BITS, 1)
-#define PACKETS_ANY_TRELLIS_PLANES_2 PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODE_LOW_BITS, 2)
-#define PACKETS_ANY_TRELLIS_PLANES_3 PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODE_LOW_BITS, 3)
-#define PACKETS_ANY_TRELLIS_PLANES_4 PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODE_LOW_BITS, 4)
+// Plane-width-specialized Trellis guards: cover both Bank 0 (`CODE_LOW_BITS`)
+// and Dual-Bank Bank 1 (`CODE_HIGH_BITS - 4`).
+#define PACKETS_ANY_TRELLIS_PLANES_1 (PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODE_LOW_BITS, 1) || PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODE_HIGH_BITS, 5))
+#define PACKETS_ANY_TRELLIS_PLANES_2 (PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODE_LOW_BITS, 2) || PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODE_HIGH_BITS, 6))
+#define PACKETS_ANY_TRELLIS_PLANES_3 (PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODE_LOW_BITS, 3) || PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODE_HIGH_BITS, 7))
+#define PACKETS_ANY_TRELLIS_PLANES_4 (PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODE_LOW_BITS, 4) || PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODE_HIGH_BITS, 8))
 
 #define PACKETS_DETAIL_TRELLIS_PLANE(W_VAL, C_VAL, LUT_FN, ACC_VAR, IS_FIRST) \
     do { \
@@ -1173,9 +1180,29 @@ void packets_detail_grid_codes(uvec2 point, uint signs,
     do { \
         const uint _ptr_rb = uint(PACKETS_DETAIL_AXIS((KIND_VAR), SEISMIC_AXIS_CODE_HIGH_BITS)); \
         if (false) {} \
+        PACKETS_DETAIL_TRELLIS_RES_DUAL(_ptr_rb, PKT_VAR, STEP_VAR, EVEN_VAR, ODD_VAR) \
         PACKETS_DETAIL_TRELLIS_RES_2B(_ptr_rb, PKT_VAR, STEP_VAR, EVEN_VAR, ODD_VAR) \
         PACKETS_DETAIL_TRELLIS_RES_4B(_ptr_rb, PKT_VAR, STEP_VAR, EVEN_VAR, ODD_VAR) \
     } while (false)
+#if PACKETS_ANY_TRELLIS_DUAL_BANK
+#define PACKETS_DETAIL_TRELLIS_RES_DUAL(RB_VAR, PKT_VAR, STEP_VAR, EVEN_VAR, ODD_VAR) \
+        else if ((RB_VAR) > 4u) { \
+            const uint _ptr_q = (RB_VAR) - 4u; \
+            const float _ptr_off = float(8388608u + 8u * ((1u << _ptr_q) - 1u)); \
+            uint _ptr_q0 = 0u, _ptr_q1 = 0u; \
+            for (uint _ptr_qi = 0u; _ptr_qi < 2u; ++_ptr_qi) { \
+                uint _ptr_qv; \
+                PACKETS_DETAIL_TRELLIS_QUAD_INLINE(_ptr_q, (PKT_VAR).trellis_res, (PKT_VAR).trellis_res_carry, 2u * (STEP_VAR) + _ptr_qi, _ptr_qv); \
+                if (_ptr_qi == 0u) _ptr_q0 = _ptr_qv; else _ptr_q1 = _ptr_qv; \
+            } \
+            const vec4 _ptr_lo = uintBitsToFloat(((uvec4(_ptr_q0) >> uvec4(0u, 8u, 16u, 24u)) & 0xffu) | 0x4b000000u) - _ptr_off; \
+            const vec4 _ptr_hi = uintBitsToFloat(((uvec4(_ptr_q1) >> uvec4(0u, 8u, 16u, 24u)) & 0xffu) | 0x4b000000u) - _ptr_off; \
+            (EVEN_VAR) = fma(vec4(_ptr_lo.x, _ptr_lo.z, _ptr_hi.x, _ptr_hi.z), vec4((PKT_VAR).trellis_rel_scale), (EVEN_VAR)); \
+            (ODD_VAR) = fma(vec4(_ptr_lo.y, _ptr_lo.w, _ptr_hi.y, _ptr_hi.w), vec4((PKT_VAR).trellis_rel_scale), (ODD_VAR)); \
+        }
+#else
+#define PACKETS_DETAIL_TRELLIS_RES_DUAL(RB_VAR, PKT_VAR, STEP_VAR, EVEN_VAR, ODD_VAR)
+#endif
 #if PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODE_HIGH_BITS, 2)
 #define PACKETS_DETAIL_TRELLIS_RES_2B(RB_VAR, PKT_VAR, STEP_VAR, EVEN_VAR, ODD_VAR) \
         else if ((RB_VAR) == 2u) { \
@@ -1443,7 +1470,67 @@ void packets_detail_coefficients(const int kind, uint64_t row, packets_rows16 ge
 
 #if PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODES, SEISMIC_CODES_TRELLIS)
 #if PACKETS_DETAIL_ANY_PACKED
+// Plane-width-specialized Trellis loads (shared by Bank 0 and Bank 1).
+#if PACKETS_ANY_TRELLIS_PLANES_1
+#define PACKETS_DETAIL_TRELLIS_LD_1(PL, ADDR, DST, MASK) else if ((PL) == 1u) { (DST).x = element_u32_at(ADDR) & (MASK); }
+#else
+#define PACKETS_DETAIL_TRELLIS_LD_1(PL, ADDR, DST, MASK)
+#endif
+#if PACKETS_ANY_TRELLIS_PLANES_2
+#define PACKETS_DETAIL_TRELLIS_LD_2(PL, ADDR, DST, MASK) else if ((PL) == 2u) { (DST).xy = element_uvec2_at(ADDR) & (MASK); }
+#else
+#define PACKETS_DETAIL_TRELLIS_LD_2(PL, ADDR, DST, MASK)
+#endif
+#if PACKETS_ANY_TRELLIS_PLANES_3
+#define PACKETS_DETAIL_TRELLIS_LD_3(PL, ADDR, DST, MASK) else if ((PL) == 3u) { (DST).x = element_u32_at(ADDR) & (MASK); (DST).y = element_u32_at((ADDR) + 4ul) & (MASK); (DST).z = element_u32_at((ADDR) + 8ul) & (MASK); }
+#else
+#define PACKETS_DETAIL_TRELLIS_LD_3(PL, ADDR, DST, MASK)
+#endif
+#if PACKETS_ANY_TRELLIS_PLANES_4
+#define PACKETS_DETAIL_TRELLIS_LD_4(PL, ADDR, DST, MASK) else if ((PL) == 4u) { (DST) = element_uvec4_at(ADDR) & (MASK); }
+#else
+#define PACKETS_DETAIL_TRELLIS_LD_4(PL, ADDR, DST, MASK)
+#endif
+
 #if PACKETS_ANY_TRELLIS_RESIDUAL
+#if !defined(PACKETS_CONFIG_TRELLIS_COARSE) && PACKETS_ANY_TRELLIS_DUAL_BANK
+#define PACKETS_DETAIL_TRELLIS_RES_LOAD_DUAL(RB_VAR, ROW_VAR, GEOM_VAR, P_VAR, IB0_VAR, IB_STRIDE_VAR, SKIP_C_VAR, PKT_OUT) \
+        else if ((RB_VAR) > 4u) { \
+            const uint _pltd_q = (RB_VAR) - 4u; \
+            const uint64_t _pltd_hi = (ROW_VAR) + (GEOM_VAR).high + uint64_t(4u * _pltd_q) * (P_VAR); \
+            if (false) {} \
+            PACKETS_DETAIL_TRELLIS_LD_1(_pltd_q, _pltd_hi, (PKT_OUT).trellis_res, 0xffffffffu) \
+            PACKETS_DETAIL_TRELLIS_LD_2(_pltd_q, _pltd_hi, (PKT_OUT).trellis_res, 0xffffffffu) \
+            PACKETS_DETAIL_TRELLIS_LD_3(_pltd_q, _pltd_hi, (PKT_OUT).trellis_res, 0xffffffffu) \
+            PACKETS_DETAIL_TRELLIS_LD_4(_pltd_q, _pltd_hi, (PKT_OUT).trellis_res, 0xffffffffu) \
+            if (((P_VAR) & 7u) == 0u) { \
+                const uint _pltd_ib1 = (10u * _pltd_q + 7u) / 8u; \
+                const uint64_t _pltd_ia = (ROW_VAR) + (GEOM_VAR).scales + uint64_t(((P_VAR) >> 3u) * (IB_STRIDE_VAR) + (IB0_VAR)); \
+                uint _pltd_lo32 = 0u, _pltd_hi32 = 0u; \
+                for (uint _pltd_i = 0u; _pltd_i < _pltd_ib1; ++_pltd_i) { \
+                    const uint _pltd_bv = element_u8_at(_pltd_ia + uint64_t(_pltd_i)); \
+                    if (_pltd_i < 4u) _pltd_lo32 |= _pltd_bv << (8u * _pltd_i); \
+                    else _pltd_hi32 = _pltd_bv; \
+                } \
+                (PKT_OUT).trellis_res_carry = uvec4( \
+                    _pltd_lo32 & 0x3ffu, \
+                    (_pltd_lo32 >> 10u) & 0x3ffu, \
+                    (_pltd_lo32 >> 20u) & 0x3ffu, \
+                    ((_pltd_lo32 >> 30u) | (_pltd_hi32 << 2u)) & 0x3ffu); \
+            } else if (!(SKIP_C_VAR)) { \
+                const uint64_t _pltd_prev = _pltd_hi - uint64_t(4u * _pltd_q); \
+                if (false) {} \
+                PACKETS_DETAIL_TRELLIS_LD_1(_pltd_q, _pltd_prev, (PKT_OUT).trellis_res_carry, 0x3ffu) \
+                PACKETS_DETAIL_TRELLIS_LD_2(_pltd_q, _pltd_prev, (PKT_OUT).trellis_res_carry, 0x3ffu) \
+                PACKETS_DETAIL_TRELLIS_LD_3(_pltd_q, _pltd_prev, (PKT_OUT).trellis_res_carry, 0x3ffu) \
+                PACKETS_DETAIL_TRELLIS_LD_4(_pltd_q, _pltd_prev, (PKT_OUT).trellis_res_carry, 0x3ffu) \
+            } \
+        }
+#define PACKETS_DETAIL_TRELLIS_ZERO_RES_CARRY(PKT_OUT) (PKT_OUT).trellis_res_carry = uvec4(0u);
+#else
+#define PACKETS_DETAIL_TRELLIS_RES_LOAD_DUAL(RB_VAR, ROW_VAR, GEOM_VAR, P_VAR, IB0_VAR, IB_STRIDE_VAR, SKIP_C_VAR, PKT_OUT)
+#define PACKETS_DETAIL_TRELLIS_ZERO_RES_CARRY(PKT_OUT)
+#endif
 #if !defined(PACKETS_CONFIG_TRELLIS_COARSE) && PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODE_HIGH_BITS, 2)
 #define PACKETS_DETAIL_TRELLIS_RES_LOAD_2B(RB_VAR, ROW_VAR, GEOM_VAR, P_VAR, PKT_OUT) \
         else if ((RB_VAR) == 2u) { (PKT_OUT).trellis_res.xy = element_uvec2_at((ROW_VAR) + (GEOM_VAR).high + 8ul * (P_VAR)); }
@@ -1457,57 +1544,38 @@ void packets_detail_coefficients(const int kind, uint64_t row, packets_rows16 ge
 #define PACKETS_DETAIL_TRELLIS_RES_LOAD_4B(RB_VAR, ROW_VAR, GEOM_VAR, P_VAR, PKT_OUT)
 #endif
 #if defined(PACKETS_CONFIG_TRELLIS_COARSE)
-#define PACKETS_DETAIL_TRELLIS_REL_SCALE(TWO_VAR) 0.0
+#define PACKETS_DETAIL_TRELLIS_REL_SCALE(RB_VAR, TWO_VAR) 0.0
 #else
-#define PACKETS_DETAIL_TRELLIS_REL_SCALE(TWO_VAR) (packets_detail_ue4m3((TWO_VAR) >> 8u) * 0.0625)
+#define PACKETS_DETAIL_TRELLIS_REL_SCALE(RB_VAR, TWO_VAR) \
+    (packets_detail_ue4m3((TWO_VAR) >> 8u) * ((RB_VAR) > 4u ? (1.0 / float(64u << ((RB_VAR) - 4u))) : 0.0625))
 #endif
-#define PACKETS_DETAIL_TRELLIS_LOAD_TAIL(KIND_VAR, ROW_VAR, GEOM_VAR, P_VAR, SKIP_SCALE_VAR, PKT_OUT) \
+#define PACKETS_DETAIL_TRELLIS_LOAD_TAIL(KIND_VAR, ROW_VAR, GEOM_VAR, P_VAR, IB0_VAR, IB_STRIDE_VAR, SKIP_C_VAR, SKIP_SCALE_VAR, PKT_OUT) \
     do { \
         const uint _pltt_rb = uint(PACKETS_DETAIL_AXIS((KIND_VAR), SEISMIC_AXIS_CODE_HIGH_BITS)); \
         (PKT_OUT).trellis_res = uvec4(0u); \
+        PACKETS_DETAIL_TRELLIS_ZERO_RES_CARRY(PKT_OUT) \
         (PKT_OUT).trellis_rel_scale = 0.0; \
         if (false) {} \
+        PACKETS_DETAIL_TRELLIS_RES_LOAD_DUAL(_pltt_rb, ROW_VAR, GEOM_VAR, P_VAR, IB0_VAR, IB_STRIDE_VAR, SKIP_C_VAR, PKT_OUT) \
         PACKETS_DETAIL_TRELLIS_RES_LOAD_2B(_pltt_rb, ROW_VAR, GEOM_VAR, P_VAR, PKT_OUT) \
         PACKETS_DETAIL_TRELLIS_RES_LOAD_4B(_pltt_rb, ROW_VAR, GEOM_VAR, P_VAR, PKT_OUT) \
         if (!(SKIP_SCALE_VAR)) { \
             if (_pltt_rb != 0u) { \
                 const uint _pltt_two = element_u16_at((ROW_VAR) + (GEOM_VAR).supers + 2ul * ((P_VAR) >> 3u)); \
                 (PKT_OUT).scale0 = packets_detail_ue4m3(_pltt_two & 0xffu); \
-                (PKT_OUT).trellis_rel_scale = PACKETS_DETAIL_TRELLIS_REL_SCALE(_pltt_two); \
+                (PKT_OUT).trellis_rel_scale = PACKETS_DETAIL_TRELLIS_REL_SCALE(_pltt_rb, _pltt_two); \
             } else { \
                 packets_detail_coefficients((KIND_VAR), (ROW_VAR), (GEOM_VAR), (P_VAR), (PKT_OUT)); \
             } \
         } \
     } while (false)
 #else
-#define PACKETS_DETAIL_TRELLIS_LOAD_TAIL(KIND_VAR, ROW_VAR, GEOM_VAR, P_VAR, SKIP_SCALE_VAR, PKT_OUT) \
+#define PACKETS_DETAIL_TRELLIS_LOAD_TAIL(KIND_VAR, ROW_VAR, GEOM_VAR, P_VAR, IB0_VAR, IB_STRIDE_VAR, SKIP_C_VAR, SKIP_SCALE_VAR, PKT_OUT) \
     do { \
         if (!(SKIP_SCALE_VAR)) { \
             packets_detail_coefficients((KIND_VAR), (ROW_VAR), (GEOM_VAR), (P_VAR), (PKT_OUT)); \
         } \
     } while (false)
-#endif
-
-// Plane-width-specialized Trellis loads (using `PACKETS_ANY_TRELLIS_PLANES_*` above).
-#if PACKETS_ANY_TRELLIS_PLANES_1
-#define PACKETS_DETAIL_TRELLIS_LD_1(PL, ADDR, DST, MASK) else if ((PL) == 1u) { (DST).x = element_u32_at(ADDR) & (MASK); }
-#else
-#define PACKETS_DETAIL_TRELLIS_LD_1(PL, ADDR, DST, MASK)
-#endif
-#if PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODE_LOW_BITS, 2)
-#define PACKETS_DETAIL_TRELLIS_LD_2(PL, ADDR, DST, MASK) else if ((PL) == 2u) { (DST).xy = element_uvec2_at(ADDR) & (MASK); }
-#else
-#define PACKETS_DETAIL_TRELLIS_LD_2(PL, ADDR, DST, MASK)
-#endif
-#if PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODE_LOW_BITS, 3)
-#define PACKETS_DETAIL_TRELLIS_LD_3(PL, ADDR, DST, MASK) else if ((PL) == 3u) { (DST).x = element_u32_at(ADDR) & (MASK); (DST).y = element_u32_at((ADDR) + 4ul) & (MASK); (DST).z = element_u32_at((ADDR) + 8ul) & (MASK); }
-#else
-#define PACKETS_DETAIL_TRELLIS_LD_3(PL, ADDR, DST, MASK)
-#endif
-#if PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODE_LOW_BITS, 4)
-#define PACKETS_DETAIL_TRELLIS_LD_4(PL, ADDR, DST, MASK) else if ((PL) == 4u) { (DST) = element_uvec4_at(ADDR) & (MASK); }
-#else
-#define PACKETS_DETAIL_TRELLIS_LD_4(PL, ADDR, DST, MASK)
 #endif
 
 // Entry-inlined Trellis packet load (zero `OpFunctionCall` and zero 100-byte
@@ -1523,6 +1591,10 @@ void packets_detail_coefficients(const int kind, uint64_t row, packets_rows16 ge
         (PKT_OUT).trellis_carry = uvec4(0u); \
         (PKT_OUT).scale0 = 0.0; \
         const uint _plt_pl = uint(PACKETS_DETAIL_AXIS(_plt_kind, SEISMIC_AXIS_CODE_LOW_BITS)); \
+        const uint _plt_rb = uint(PACKETS_DETAIL_AXIS(_plt_kind, SEISMIC_AXIS_CODE_HIGH_BITS)); \
+        const uint _plt_ib0 = (10u * _plt_pl + 7u) / 8u; \
+        const uint _plt_ib1 = _plt_rb > 4u ? ((10u * (_plt_rb - 4u) + 7u) / 8u) : 0u; \
+        const uint _plt_ib_stride = _plt_ib0 + _plt_ib1; \
         const uint64_t _plt_codes = _plt_row + _plt_geom.codes + uint64_t(4u * _plt_pl) * _plt_p; \
         if (false) {} \
         PACKETS_DETAIL_TRELLIS_LD_1(_plt_pl, _plt_codes, (PKT_OUT).low, 0xffffffffu) \
@@ -1530,10 +1602,9 @@ void packets_detail_coefficients(const int kind, uint64_t row, packets_rows16 ge
         PACKETS_DETAIL_TRELLIS_LD_3(_plt_pl, _plt_codes, (PKT_OUT).low, 0xffffffffu) \
         PACKETS_DETAIL_TRELLIS_LD_4(_plt_pl, _plt_codes, (PKT_OUT).low, 0xffffffffu) \
         if ((_plt_p & 7u) == 0u) { \
-            const uint _plt_ib = (10u * _plt_pl + 7u) / 8u; \
-            const uint64_t _plt_ia = _plt_row + _plt_geom.scales + uint64_t((_plt_p >> 3u) * _plt_ib); \
+            const uint64_t _plt_ia = _plt_row + _plt_geom.scales + uint64_t((_plt_p >> 3u) * _plt_ib_stride); \
             uint _plt_lo32 = 0u, _plt_hi32 = 0u; \
-            for (uint _plt_i = 0u; _plt_i < _plt_ib; ++_plt_i) { \
+            for (uint _plt_i = 0u; _plt_i < _plt_ib0; ++_plt_i) { \
                 const uint _plt_bv = element_u8_at(_plt_ia + uint64_t(_plt_i)); \
                 if (_plt_i < 4u) _plt_lo32 |= _plt_bv << (8u * _plt_i); \
                 else _plt_hi32 = _plt_bv; \
@@ -1551,7 +1622,7 @@ void packets_detail_coefficients(const int kind, uint64_t row, packets_rows16 ge
             PACKETS_DETAIL_TRELLIS_LD_3(_plt_pl, _plt_prev, (PKT_OUT).trellis_carry, 0x3ffu) \
             PACKETS_DETAIL_TRELLIS_LD_4(_plt_pl, _plt_prev, (PKT_OUT).trellis_carry, 0x3ffu) \
         } \
-        PACKETS_DETAIL_TRELLIS_LOAD_TAIL(_plt_kind, _plt_row, _plt_geom, _plt_p, _plt_skip_s, PKT_OUT); \
+        PACKETS_DETAIL_TRELLIS_LOAD_TAIL(_plt_kind, _plt_row, _plt_geom, _plt_p, _plt_ib0, _plt_ib_stride, _plt_skip_c, _plt_skip_s, PKT_OUT); \
     } while (false)
 #endif
 
@@ -1610,8 +1681,11 @@ packets_packet packets_load(const int kind, uint64_t row, packets_rows16 geometr
 #endif
 #if PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODES, SEISMIC_CODES_TRELLIS)
     packet.trellis_carry = uvec4(0u);
-#if PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODE_HIGH_BITS, 2) || PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODE_HIGH_BITS, 4)
+#if PACKETS_ANY_TRELLIS_RESIDUAL
     packet.trellis_res = uvec4(0u);
+#if PACKETS_ANY_TRELLIS_DUAL_BANK && !defined(PACKETS_CONFIG_TRELLIS_COARSE)
+    packet.trellis_res_carry = uvec4(0u);
+#endif
     packet.trellis_rel_scale = 0.0;
 #endif
 #endif
