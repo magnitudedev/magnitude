@@ -96,6 +96,23 @@ describe("file tools", () => {
     expect(Either.isLeft(miss) && failText(miss.left)).toContain("was not found")
   })
 
+  it("tolerates curly quotes, dashes and no-break spaces within a line, keeping the rest of the line", async () => {
+    const root = await mkdtemp(join(tmpdir(), "magnitude-tools-"))
+    const file = join(root, "letter.md")
+    await writeFile(file, "Hi Sam, it’s ready – see page\u00a04. It’s “final”.\nBest,\nAda\n")
+    const edited = await ok(editTool, { path: file, oldString: "it's ready - see page 4", newString: "it’s done" }, root)
+    expect(Option.getOrUndefined(edited.details)).toMatchObject({
+      changes: [{ replacements: Option.some(1), startLine: Option.some(1), before: Option.some("it’s ready – see page\u00a04") }],
+    })
+    expect(await readFile(file, "utf8")).toBe("Hi Sam, it’s done. It’s “final”.\nBest,\nAda\n")
+
+    await writeFile(file, "It’s one. It’s two.\nIt’s\n")
+    const ambiguous = await run(editTool, { path: file, oldString: "It's", newString: "It is" }, root)
+    expect(Either.isLeft(ambiguous) && failText(ambiguous.left)).toContain("appears 3 times")
+    await ok(editTool, { path: file, oldString: "It's", newString: "It is", replaceAll: true }, root)
+    expect(await readFile(file, "utf8")).toBe("It is one. It is two.\nIt is\n")
+  })
+
   it("edits through a link, keeps permissions and a BOM, leaves mixed line endings, and edits a Windows-1252 file in Windows-1252", async () => {
     const root = await mkdtemp(join(tmpdir(), "magnitude-tools-"))
     const real = join(root, "dotfiles-zshrc")
