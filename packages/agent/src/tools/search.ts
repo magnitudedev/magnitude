@@ -69,20 +69,28 @@ const including = (pattern: string) => {
  */
 const splitPattern = (pattern: string, folder: string | undefined, workingDirectory: string, homeDirectory: string) => Effect.gen(function* () {
   const path = yield* Path
-  const trimmed = withoutDotSlash(pattern.trim())
-  const rooted = path.isAbsolute(trimmed) || trimmed.startsWith("~")
-  if (!rooted && !/^\.\.[\\/]/.test(trimmed)) return { folder, pattern: trimmed }
-  const parts = (rooted ? yield* resolvePath(trimmed, workingDirectory, homeDirectory) : trimmed).split(/[\\/]/)
-  const wild = parts.findIndex((part) => GLOB_CHARACTER.test(part))
+  const trimmed = pattern.trim()
+  const relative = withoutDotSlash(trimmed)
+  let absolute: string
+  let base: string[] = []
+  if (/^\.\.[\\/]/.test(relative)) {
+    const from = yield* resolvePath(folder ?? workingDirectory, workingDirectory, homeDirectory)
+    absolute = path.resolve(from, trimmed)
+    base = from.split(/[\\/]/)
+  } else if (path.isAbsolute(trimmed) || trimmed.startsWith("~")) {
+    absolute = yield* resolvePath(trimmed, workingDirectory, homeDirectory)
+  } else {
+    return { folder, pattern: relative }
+  }
+  const parts = absolute.split(/[\\/]/)
+  // Folders inherited from the search path, such as [old], are literal.
+  let start = 0
+  while (start < base.length && base[start] === parts[start]) start++
+  const wild = parts.findIndex((part, index) => index >= start && GLOB_CHARACTER.test(part))
   const at = wild === -1 ? parts.length - 1 : wild
   const before = parts.slice(0, at).join(path.sep) || path.sep
-  const under = parts.slice(at).join("/")
-  if (!rooted) {
-    const from = yield* resolvePath(folder ?? workingDirectory, workingDirectory, homeDirectory)
-    return { folder: path.resolve(from, before), pattern: under }
-  }
   // A drive alone (`C:` from a pattern such as `C:\*.txt`) is the drive's root.
-  return { folder: /^[A-Za-z]:$/.test(before) ? `${before}${path.sep}` : before, pattern: under }
+  return { folder: /^[A-Za-z]:$/.test(before) ? `${before}${path.sep}` : before, pattern: parts.slice(at).join("/") }
 })
 
 const GlobInput = Schema.Struct({

@@ -318,7 +318,7 @@ describe("file tools", () => {
 
   it("matches a glob that starts with ./ or ../ from the folder searched", async () => {
     const root = await mkdtemp(join(tmpdir(), "magnitude-tools-"))
-    for (const file of ["project/src/app.ts", "project/src/.env", "shared/util.ts", "Pictures/list.txt", "[old]/app/a.txt", "[old]/b.md"]) {
+    for (const file of ["project/src/app.ts", "project/src/.env", "project/~/local.md", "shared/util.ts", "Pictures/list.txt", "[old]/app/a.txt", "[old]/b.md"]) {
       await ok(writeTool, { path: file, content: "needle" }, root)
     }
     const project = join(root, "project")
@@ -326,7 +326,9 @@ describe("file tools", () => {
     expect(await find("./src/*.ts")).toBe(join(project, "src/app.ts"))
     expect(await find("./**/*.ts")).toBe(join(project, "src/app.ts"))
     expect(await find("./src/.env")).toBe(join(project, "src/.env"))
+    expect(await find("./~/*.md")).toBe(join(project, "~/local.md"))
     expect(await find("../shared/*.ts")).toBe(join(root, "shared/util.ts"))
+    expect(await find("../shared/**/./*.ts")).toBe(join(root, "shared/util.ts"))
     // The search starts in the sibling folder itself, so a folder skipped in a home-wide search is still found.
     expect(await find("../Pictures/*.txt")).toBe(join(root, "Pictures/list.txt"))
     expect(await find("../*.md", "[old]/app")).toBe(join(root, "[old]/b.md"))
