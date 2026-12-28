@@ -75,6 +75,7 @@ import {
   renderContextRungs,
   renderHardware,
   manageModelContext,
+  manageModelSampling,
   setDevices,
   renderInspection,
   renderPreparation,
@@ -196,15 +197,15 @@ describe("inference command surface", () => {
     expect(memory.commands.map((command) => command.name())).toEqual(["show", "set", "reset"])
     const models = root.commands[3]!
     expect(models.commands.map((command) => command.name())).toEqual([
-      "list", "recommend", "search", "show", "pull", "cancel", "load", "stop", "rm", "drafter", "context", "hide", "unhide", "folders", "families",
+      "list", "recommend", "search", "show", "pull", "cancel", "load", "stop", "rm", "drafter", "context", "sampling", "hide", "unhide", "folders", "families",
     ])
-    expect(models.commands[13]!.commands.map((command) => command.name())).toEqual(["list", "add", "remove", "enable", "disable"])
+    expect(models.commands[14]!.commands.map((command) => command.name())).toEqual(["list", "add", "remove", "enable", "disable"])
     expect(models.commands[7]!.registeredArguments.map((argument) => argument.required)).toEqual([false])
   })
 
   it("accepts --json on every inference command", () => {
     const leaves = leafCommands(program())
-    expect(leaves.length).toBe(25)
+    expect(leaves.length).toBe(26)
     for (const command of leaves) {
       expect(command.options.map(({ long }) => long), command.name()).toContain("--json")
     }
@@ -236,6 +237,19 @@ describe("inference command surface", () => {
       "models rm": { arguments: ["<model-id>"], options: [] },
       "models drafter": { arguments: ["<model-id>", "<drafter>"], options: [] },
       "models context": { arguments: ["<model-id>", "[context]"], options: [] },
+      "models sampling": {
+        arguments: ["<model-id>"],
+        options: [
+          "--temperature",
+          "--top-p",
+          "--top-k",
+          "--min-p",
+          "--repetition-penalty",
+          "--presence-penalty",
+          "--frequency-penalty",
+          "--reset",
+        ],
+      },
       "models hide": { arguments: ["<model-id>"], options: [] },
       "models unhide": { arguments: ["<model-id>"], options: [] },
       "folders list": { arguments: [], options: [] },
@@ -2338,5 +2352,80 @@ describe("hardware output", () => {
     expect(pullErr.exitCode).toBe(1)
     expect(pullErr.stderr).toContain(`Fits at 131K context. Download with: magnitude models pull ${TEST_REPOSITORY}:Q4_K_M --context 131000`)
     expect(pullErr.stderr).not.toContain("--context 131k")
+  })
+
+  it("manages per-model shared sampling defaults via models sampling (show, update, merge, reset, json, validation)", async () => {
+    let stored = {
+      temperature: Option.none<number>(),
+      topP: Option.none<number>(),
+      topK: Option.none<number>(),
+      minP: Option.none<number>(),
+      repetitionPenalty: Option.none<number>(),
+      presencePenalty: Option.none<number>(),
+      frequencyPenalty: Option.none<number>(),
+    }
+    const getModelSampling = vi.fn(() => Effect.succeed({ sampling: stored }))
+    const setModelSampling = vi.fn(({ sampling }: { modelId: string; sampling: typeof stored }) => {
+      stored = sampling
+      return Effect.succeed({ sampling: stored })
+    })
+    const client = {
+      models: { getModelSampling, setModelSampling },
+    } as unknown as CliModelsClient
+    const provide = <A, E>(effect: Effect.Effect<A, E, CliModelsConnection>) =>
+      effect.pipe(Effect.provideService(CliModelsConnection, { connect: Effect.succeed(client) }))
+
+    // 1. Show mode with no flags renders engine defaults.
+    const shown = await capture(() => provide(manageModelSampling(FOUND_MODEL_ID, {})))
+    expect(shown.stderr).toBe("")
+    expect(shown.stdout).toContain(`Sampling defaults for ${FOUND_MODEL_ID}`)
+    expect(shown.stdout).toContain("Temperature")
+    expect(shown.stdout).toContain("Default")
+    expect(getModelSampling).toHaveBeenCalledTimes(1)
+    expect(setModelSampling).not.toHaveBeenCalled()
+
+    // 2. Setting temperature and repetition penalty persists overrides and outputs JSON cleanly.
+    const updated = await capture(() => provide(manageModelSampling(FOUND_MODEL_ID, {
+      temperature: "0.7",
+      repetitionPenalty: "1.15",
+      json: true,
+    })))
+    expect(updated.stderr).toBe("")
+    const parsed = JSON.parse(updated.stdout)
+    expect(parsed.modelId).toBe(FOUND_MODEL_ID)
+    expect(parsed.sampling).toEqual({ temperature: 0.7, repetitionPenalty: 1.15 })
+    expect(parsed.effective.temperature).toBe(0.7)
+    expect(parsed.effective.repetitionPenalty).toBe(1.15)
+    expect(parsed.effective.topK).toBe(20)
+
+    // 3. Updating another field preserves existing overrides, and 'default' clears one field.
+    const merged = await capture(() => provide(manageModelSampling(FOUND_MODEL_ID, {
+      topK: "40",
+      temperature: "default",
+      json: true,
+    })))
+    expect(merged.stderr).toBe("")
+    expect(JSON.parse(merged.stdout).sampling).toEqual({ topK: 40, repetitionPenalty: 1.15 })
+
+    // 4. --reset clears all overrides.
+    const reset = await capture(() => provide(manageModelSampling(FOUND_MODEL_ID, { reset: true })))
+    expect(reset.stderr).toBe("")
+    expect(reset.stdout).toContain(`Sampling defaults for ${FOUND_MODEL_ID} reset to engine defaults.`)
+    expect(Option.isNone(stored.repetitionPenalty)).toBe(true)
+    expect(Option.isNone(stored.topK)).toBe(true)
+
+    // 5. Validation errors: combining --reset with flags or out-of-range values fail before RPC.
+    const combinedErr = await capture(() => provide(manageModelSampling(FOUND_MODEL_ID, {
+      reset: true,
+      temperature: "0.5",
+    })))
+    expect(combinedErr.exitCode).toBe(1)
+    expect(combinedErr.stderr).toContain("Cannot combine --reset")
+
+    const rangeErr = await capture(() => provide(manageModelSampling(FOUND_MODEL_ID, {
+      temperature: "3.5",
+    })))
+    expect(rangeErr.exitCode).toBe(1)
+    expect(rangeErr.stderr).toContain("Invalid value for --temperature")
   })
 })

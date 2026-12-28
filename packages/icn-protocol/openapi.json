@@ -7707,6 +7707,12 @@
             "items": {
               "$ref": "#/components/schemas/ContextAttachment"
             }
+          },
+          "sampling": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SamplingAttachment"
+            }
           }
         },
         "additionalProperties": false
@@ -11834,6 +11840,58 @@
           "user",
           "assistant"
         ]
+      },
+      "SamplingAttachment": {
+        "type": "object",
+        "required": [
+          "modelId",
+          "sampling"
+        ],
+        "properties": {
+          "modelId": {
+            "$ref": "#/components/schemas/ModelId"
+          },
+          "sampling": {
+            "$ref": "#/components/schemas/SamplingParameters"
+          }
+        },
+        "additionalProperties": false
+      },
+      "SamplingParameters": {
+        "type": "object",
+        "description": "Per-model default sampling parameters applied by local inference APIs when a request omits them.",
+        "properties": {
+          "temperature": {
+            "type": "number",
+            "format": "float"
+          },
+          "topP": {
+            "type": "number",
+            "format": "float"
+          },
+          "topK": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "minP": {
+            "type": "number",
+            "format": "float"
+          },
+          "repetitionPenalty": {
+            "type": "number",
+            "format": "float"
+          },
+          "presencePenalty": {
+            "type": "number",
+            "format": "float"
+          },
+          "frequencyPenalty": {
+            "type": "number",
+            "format": "float"
+          }
+        },
+        "additionalProperties": false
       },
       "ServableModelBundle": {
         "oneOf": [

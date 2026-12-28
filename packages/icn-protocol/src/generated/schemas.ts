@@ -2172,6 +2172,10 @@ export const LocalModelsConfiguration = S.Struct({
   drafters: S.Array(S.suspend((): S.Schema<DrafterAttachment, DrafterAttachmentEncoded> => DrafterAttachment)),
   hidden: S.Array(S.suspend((): S.Schema<ModelId, ModelIdEncoded> => ModelId)),
   roots: S.Array(S.suspend((): S.Schema<ModelRoot, ModelRootEncoded> => ModelRoot)),
+  sampling: S.optionalWith(
+    S.Array(S.suspend((): S.Schema<SamplingAttachment, SamplingAttachmentEncoded> => SamplingAttachment)),
+    { exact: true, as: "Option" },
+  ),
 })
 export type LocalModelsConfiguration = S.Schema.Type<typeof LocalModelsConfiguration>
 export type LocalModelsConfigurationEncoded = S.Schema.Encoded<typeof LocalModelsConfiguration>
@@ -3953,6 +3957,25 @@ export type ResponseUsageEncoded = S.Schema.Encoded<typeof ResponseUsage>
 export const Role = S.Union(S.Literal("system"), S.Literal("user"), S.Literal("assistant"))
 export type Role = S.Schema.Type<typeof Role>
 export type RoleEncoded = S.Schema.Encoded<typeof Role>
+
+export const SamplingAttachment = S.Struct({
+  modelId: S.suspend((): S.Schema<ModelId, ModelIdEncoded> => ModelId),
+  sampling: S.suspend((): S.Schema<SamplingParameters, SamplingParametersEncoded> => SamplingParameters),
+})
+export type SamplingAttachment = S.Schema.Type<typeof SamplingAttachment>
+export type SamplingAttachmentEncoded = S.Schema.Encoded<typeof SamplingAttachment>
+
+export const SamplingParameters = S.Struct({
+  frequencyPenalty: S.optionalWith(S.Number, { exact: true, as: "Option" }),
+  minP: S.optionalWith(S.Number, { exact: true, as: "Option" }),
+  presencePenalty: S.optionalWith(S.Number, { exact: true, as: "Option" }),
+  repetitionPenalty: S.optionalWith(S.Number, { exact: true, as: "Option" }),
+  temperature: S.optionalWith(S.Number, { exact: true, as: "Option" }),
+  topK: S.optionalWith(S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)), { exact: true, as: "Option" }),
+  topP: S.optionalWith(S.Number, { exact: true, as: "Option" }),
+})
+export type SamplingParameters = S.Schema.Type<typeof SamplingParameters>
+export type SamplingParametersEncoded = S.Schema.Encoded<typeof SamplingParameters>
 
 export const ServableModelBundle = S.Union(
   S.extend(

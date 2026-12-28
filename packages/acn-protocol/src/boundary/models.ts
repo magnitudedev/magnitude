@@ -36,6 +36,7 @@ import {
   ModelCatalogStateSchema,
   CountryCodeSchema,
   RecommendationsSchema,
+  SamplingDefaultsSchema,
 } from "../schemas/model-state"
 
 const GetServingUsage = Rpc.make("GetServingUsage", { payload: ServingUsageRequest, success: ServingUsageSnapshot }).pipe(replaySafe)
@@ -251,6 +252,20 @@ const SetModelContext = Rpc.make("SetModelContext", {
   error: CustomModelMutationError,
 }).pipe(atMostOnce)
 
+/** Reads a model's shared per-model sampling defaults (absent fields use engine defaults). */
+const GetModelSampling = Rpc.make("GetModelSampling", {
+  payload: Schema.Struct({ modelId: ModelIdSchema }),
+  success: Schema.Struct({ sampling: SamplingDefaultsSchema }),
+  error: CustomModelMutationError,
+}).pipe(replaySafe)
+
+/** Sets or resets a model's shared per-model sampling defaults across Chat, local API, and connected agents. */
+const SetModelSampling = Rpc.make("SetModelSampling", {
+  payload: Schema.Struct({ modelId: ModelIdSchema, sampling: SamplingDefaultsSchema }),
+  success: Schema.Struct({ sampling: SamplingDefaultsSchema }),
+  error: CustomModelMutationError,
+}).pipe(atMostOnce)
+
 const HideModel = Rpc.make("HideModel", {
   payload: Schema.Struct({ modelId: ModelIdSchema }),
   success: Schema.Struct({}),
@@ -305,6 +320,8 @@ export const Models = {
   addHuggingFaceModel: AddHuggingFaceModel,
   setModelDrafter: SetModelDrafter,
   setModelContext: SetModelContext,
+  getModelSampling: GetModelSampling,
+  setModelSampling: SetModelSampling,
   hideModel: HideModel,
   unhideModel: UnhideModel,
   addModelFolder: AddModelFolder,
