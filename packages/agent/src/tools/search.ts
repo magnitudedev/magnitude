@@ -29,6 +29,9 @@ const WILDCARD_NAME = /[*?[][^/]*([,}]|$)/
 
 const GLOB_CHARACTER = /[*?[\]{}]/
 
+/** A pattern without a leading `./`, which ripgrep's paths never carry. */
+const withoutDotSlash = (pattern: string) => pattern.replace(/^(?:\.\/+)+/, "")
+
 /** A glob for every file name `pattern` could match, in any letter case. Only its plain ASCII text narrows the names. */
 const nameGlob = (pattern: string) => {
   const name = pattern.slice(pattern.lastIndexOf("/") + 1).replace(/\\.|\[[!^]?\]?[^\]]*\]|[?:]|[^\x00-\x7f]/gu, "*")
@@ -60,19 +63,33 @@ const including = (pattern: string) => {
 }
 
 /**
- * A glob given as a full path (`/Users/sam/Documents/*.pdf` or `~/Documents/*.pdf`), which ripgrep would match
- * against nothing, as the folder before its first wildcard and the pattern under it.
+ * A glob given as a full path (`/Users/sam/Documents/*.pdf` or `~/Documents/*.pdf`) or from a parent folder
+ * (`../notes/*.md`), which ripgrep would match against nothing, as the folder before its first wildcard and the
+ * pattern under it. A leading `./` is dropped, for the same reason.
  */
 const splitPattern = (pattern: string, folder: string | undefined, workingDirectory: string, homeDirectory: string) => Effect.gen(function* () {
   const path = yield* Path
   const trimmed = pattern.trim()
-  if (!path.isAbsolute(trimmed) && !trimmed.startsWith("~")) return { folder, pattern: trimmed }
-  const absolute = yield* resolvePath(trimmed, workingDirectory, homeDirectory)
+  const relative = withoutDotSlash(trimmed)
+  let absolute: string
+  let base: string[] = []
+  if (/^\.\.[\\/]/.test(relative)) {
+    const from = yield* resolvePath(folder ?? workingDirectory, workingDirectory, homeDirectory)
+    absolute = path.resolve(from, trimmed)
+    base = from.split(/[\\/]/)
+  } else if (path.isAbsolute(trimmed) || trimmed.startsWith("~")) {
+    absolute = yield* resolvePath(trimmed, workingDirectory, homeDirectory)
+  } else {
+    return { folder, pattern: relative }
+  }
   const parts = absolute.split(/[\\/]/)
-  const wild = parts.findIndex((part) => GLOB_CHARACTER.test(part))
+  // Folders inherited from the search path, such as [old], are literal.
+  let start = 0
+  while (start < base.length && base[start] === parts[start]) start++
+  const wild = parts.findIndex((part, index) => index >= start && GLOB_CHARACTER.test(part))
   const at = wild === -1 ? parts.length - 1 : wild
-  // A drive alone (`C:` from a pattern such as `C:\*.txt`) is the drive's root.
   const before = parts.slice(0, at).join(path.sep) || path.sep
+  // A drive alone (`C:` from a pattern such as `C:\*.txt`) is the drive's root.
   return { folder: /^[A-Za-z]:$/.test(before) ? `${before}${path.sep}` : before, pattern: parts.slice(at).join("/") }
 })
 
@@ -141,7 +158,7 @@ export const grepTool = defineTool({
     const info = yield* fs.stat(target).pipe(Effect.mapError(() => failure(`${target} does not exist.`)))
     const path = yield* Path
     const isFolder = info.type === "Directory"
-    const include = input.include === undefined ? undefined : including(input.include.trim())
+    const include = input.include === undefined ? undefined : including(withoutDotSlash(input.include.trim()))
     const args = ["-n", "--with-filename", "--null", "--no-heading", "--color", "never", ...(include?.args ?? []), "-e", input.pattern, isFolder ? "." : target]
     const cwd = isFolder ? target : path.dirname(target)
     // A file given as the path is searched whatever `include` says. ripgrep ends a path with NUL, except in its warning about a binary file.

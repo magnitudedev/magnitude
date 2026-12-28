@@ -316,6 +316,28 @@ describe("file tools", () => {
     }
   })
 
+  it("matches a glob that starts with ./ or ../ from the folder searched", async () => {
+    const root = await mkdtemp(join(tmpdir(), "magnitude-tools-"))
+    for (const file of ["project/src/app.ts", "project/src/.env", "project/~/local.md", "shared/util.ts", "Pictures/list.txt", "[old]/app/a.txt", "[old]/b.md"]) {
+      await ok(writeTool, { path: file, content: "needle" }, root)
+    }
+    const project = join(root, "project")
+    const find = async (pattern: string, path = project) => bodyText(await ok(globTool, { pattern, path }, root))
+    expect(await find("./src/*.ts")).toBe(join(project, "src/app.ts"))
+    expect(await find("./**/*.ts")).toBe(join(project, "src/app.ts"))
+    expect(await find("./src/.env")).toBe(join(project, "src/.env"))
+    expect(await find("./~/*.md")).toBe(join(project, "~/local.md"))
+    expect(await find("../shared/*.ts")).toBe(join(root, "shared/util.ts"))
+    expect(await find("../shared/**/./*.ts")).toBe(join(root, "shared/util.ts"))
+    // The search starts in the sibling folder itself, so a folder skipped in a home-wide search is still found.
+    expect(await find("../Pictures/*.txt")).toBe(join(root, "Pictures/list.txt"))
+    expect(await find("../*.md", "[old]/app")).toBe(join(root, "[old]/b.md"))
+    const sibling = await ok(globTool, { pattern: "../shared/*.ts", path: project }, root)
+    expect(Option.getOrUndefined(sibling.details)).toMatchObject({ _tag: "search", path: Option.some(join(root, "shared")) })
+    expect(await find("../../shared/util.ts", "project/src")).toBe(join(root, "shared/util.ts"))
+    expect(bodyText(await ok(grepTool, { pattern: "needle", include: "./src/*.ts", path: project }, root))).toBe(`${join(project, "src/app.ts")}:1: needle`)
+  })
+
   it("grounds relative paths, glob, grep, and shell in workingDirectory while allowing explicit ~ and absolute paths outside it", async () => {
     const home = await mkdtemp(join(tmpdir(), "magnitude-home-"))
     const project = join(home, "project")
