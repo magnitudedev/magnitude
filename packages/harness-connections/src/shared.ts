@@ -311,6 +311,7 @@ export const defineConnector = (definition: ConnectorDefinition): HarnessConnect
     skillInstallationTarget: definition.skillInstallationTarget,
     configurationFiles: definition.configurationFiles,
     selectedModel: definition.selectedModel,
+    ...(definition.takenOver === undefined ? {} : { takenOver: definition.takenOver }),
     connect: definition.connect,
     disconnect: definition.disconnect,
     detect: (searchPath) => {
