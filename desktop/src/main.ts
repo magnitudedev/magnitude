@@ -9,7 +9,7 @@ import { RunningFromDiskImage, runsFromDiskImage, startupFailureDetail } from ".
 import { nativeQuitFailureDecision, waitForDesktopQuit, type DesktopQuitIntent } from "./quit-failure"
 import { buildApplicationMenu, buildContextMenu } from "./application-menu"
 import { buildTrayMenu, MODEL_STATUS_ITEM } from "./tray-menu"
-import { loadTrayStatusRow } from "./tray-status"
+import { loadMacTray } from "./tray-status"
 import { initializeLoginStartup, makeLoginStartup, WINDOWS_APPLICATION_ID } from "./login-startup"
 import { ApplicationUpdateFailed, ApplicationUpdateSource, makeApplicationUpdate, unavailableApplicationUpdate, readLinuxUpdateMetadata, makeUpdateIdentity, makeUpdateSchedule, makeLinuxUpdateSource, makeWindowsUpdateSource, hostedUpdateSource, startMacForegroundInstallation, macStartupUpdateOperation, MAC_INSTALL_PREPARED_UPDATE_ARG } from "@magnitudedev/daemon-management/application-update"
 import { PreparedUpdateInstaller, reconcilePreparedUpdate, recordStartupFailure, installPreparedUpdate, UpdateHardwareSource, updateHardwareFromService, type UpdateInstallationIntent } from "@magnitudedev/daemon-management/application-update"
@@ -73,7 +73,9 @@ if (process.platform === "win32" && app.isPackaged) {
 }
 const here = dirname(fileURLToPath(import.meta.url))
 const root = resolve(here, "../../..")
-const background = process.argv.includes("--background") || (process.platform === "darwin" && app.isPackaged && app.getLoginItemSettings({ type: "mainAppService" }).wasOpenedAtLogin)
+// Electron records the login AppleEvent just before ready. Only read launch intent after that.
+const launchedInBackground = () => process.argv.includes("--background") || (process.platform === "darwin" && app.isPackaged && app.getLoginItemSettings({ type: "mainAppService" }).wasOpenedAtLogin)
+if (process.platform === "darwin" && !app.isPackaged) app.setActivationPolicy("accessory")
 const installPreparedUpdateOnly = process.platform === "darwin" && app.isPackaged && process.argv.includes(MAC_INSTALL_PREPARED_UPDATE_ARG)
 const applicationRuntime: ApplicationRuntime = app.isPackaged
   ? { _tag: "Installed", resourcesDirectory: process.resourcesPath, layout: "Desktop" }
@@ -101,6 +103,16 @@ let requestQuit: () => void = () => { earlyQuitRequested = true }
 app.on("before-quit", event => { if (!exiting) { event.preventDefault(); requestQuit() } })
 // OS-requested termination must retire the owned service before Electron exits.
 if (process.platform !== "win32") process.on("SIGTERM", () => requestQuit())
+// Accessory (LSUIElement) apps can open standalone native dialogs behind Finder with no Dock/Cmd+Tab entry.
+const focusMacStandaloneDialog = (promote: () => void = () => app.setActivationPolicy("regular")) => {
+  if (process.platform !== "darwin") return
+  promote()
+  app.focus({ steal: true })
+}
+const showFatalErrorBox = (title: string, content: string) => {
+  focusMacStandaloneDialog()
+  dialog.showErrorBox(title, content)
+}
 app.on("window-all-closed", () => {})
 const program = Effect.scoped(Effect.gen(function* () {
   const native = yield* NativeHost
@@ -111,6 +123,7 @@ const program = Effect.scoped(Effect.gen(function* () {
   }
   const stateDir = yield* applicationStateDirectory({ platform: process.platform, dataDirectory: dataDir, override: Option.fromNullable(stateOverride) })
   yield* Effect.promise(() => app.whenReady())
+  const background = launchedInBackground()
   yield* Effect.sync(() => handleAppProtocol(resolveRendererDir(here)))
   const owner = yield* acquireApplicationOwner(stateDir, { _tag: "Desktop", intent: background ? "EnsureRunning" : "ShowWindow" })
   if (owner._tag === "Forwarded") { exiting = true; app.quit(); return }
@@ -287,7 +300,7 @@ const program = Effect.scoped(Effect.gen(function* () {
   powerMonitor.on("resume", resumeUpdates)
   yield* Effect.addFinalizer(() => Effect.sync(() => powerMonitor.removeListener("resume", resumeUpdates)))
 
-  const statusRow = yield* loadTrayStatusRow(app.isPackaged
+  const macTray = yield* loadMacTray(app.isPackaged
     ? join(process.resourcesPath, "tray-status.node")
     : join(root, `desktop/dist/native/${process.platform}-${process.arch}/tray-status.node`))
   const nativeTray = Layer.succeed(NativeTrayFactory, { create: Effect.acquireRelease(Effect.try({ try: () => {
@@ -309,11 +322,11 @@ const program = Effect.scoped(Effect.gen(function* () {
     // With the live model row the tray pops its menu up itself: Electron keeps running
     // JavaScript during a menu it pops up, so the row updates while the menu is open.
     let shown: { readonly template: TrayMenu, readonly menu: Menu } | undefined
-    if (Option.isSome(statusRow)) {
+    if (Option.isSome(macTray)) {
       const popUp = () => {
         if (!shown) return
         const index = shown.template.findIndex(item => item.id === MODEL_STATUS_ITEM)
-        if (index >= 0) statusRow.value.expect(index)
+        if (index >= 0) macTray.value.expect(index)
         result.popUpContextMenu(shown.menu)
       }
       result.on("click", popUp)
@@ -321,7 +334,7 @@ const program = Effect.scoped(Effect.gen(function* () {
     }
     const setMenu = (template: TrayMenu) => {
       const menu = Menu.buildFromTemplate([...template])
-      if (Option.isSome(statusRow)) shown = { template, menu }
+      if (Option.isSome(macTray)) shown = { template, menu }
       else result.setContextMenu(menu)
     }
     return { tray: result, syncTheme, setMenu }
@@ -356,10 +369,33 @@ const program = Effect.scoped(Effect.gen(function* () {
       return next
     }))
   const windowShown = () => window !== undefined && !window.isDestroyed() && window.isVisible()
+  let wantsWindow = !background
+  const setMacDockVisible = (visible: boolean) => {
+    if (process.platform !== "darwin") return
+    if (Option.isSome(macTray)) macTray.value.setMainWindowOpen(visible)
+    else app.setActivationPolicy(visible ? "regular" : "accessory")
+  }
+  const setMainWindowOpen = (open: boolean) => {
+    wantsWindow = open
+    setMacDockVisible(open)
+  }
+  let standaloneDialogs = 0
+  const withStandaloneDialog = <A, E>(showDialog: Effect.Effect<A, E>): Effect.Effect<A, E> =>
+    Effect.acquireUseRelease(
+      Effect.sync(() => {
+        standaloneDialogs += 1
+        focusMacStandaloneDialog(() => setMacDockVisible(true))
+      }),
+      () => showDialog,
+      () => Effect.sync(() => {
+        standaloneDialogs -= 1
+        if (standaloneDialogs === 0 && !wantsWindow) setMainWindowOpen(false)
+      }),
+    )
   /** Errors raised while the window is shown appear in the app; native dialogs only when there is no window. */
   const showNotice = (notice: HostNotice) => windowShown()
     ? hostActions.publish({ _tag: "ShowNotice", notice })
-    : Effect.sync(() => dialog.showErrorBox(notice.title, notice.description))
+    : withStandaloneDialog(Effect.sync(() => dialog.showErrorBox(notice.title, notice.description)))
   const pendingQuitDecision = yield* Ref.make(Option.none<Deferred.Deferred<QuitFailureDecision>>())
   const decideQuitFailure: Effect.Effect<QuitFailureDecision, unknown> = Effect.suspend(() => windowShown()
     ? Effect.gen(function* () {
@@ -368,8 +404,7 @@ const program = Effect.scoped(Effect.gen(function* () {
       yield* hostActions.publish({ _tag: "QuitFailed" })
       return yield* Deferred.await(decision)
     })
-    : nativeQuitFailureDecision(options => dialog.showMessageBox(options)))
-  let wantsWindow = !background
+    : withStandaloneDialog(nativeQuitFailureDecision(options => dialog.showMessageBox(options))))
   let createWindow!: () => BrowserWindow
   const loadRenderer = (target: BrowserWindow | undefined = window) => {
     if (!target || target.isDestroyed()) return Effect.void
@@ -388,7 +423,7 @@ const program = Effect.scoped(Effect.gen(function* () {
   })
   const show = (page?: Page) => Ref.get(state).pipe(Effect.flatMap(current => current?._tag === "Stopping" || current?._tag === "Stopped" ? Effect.void : Effect.gen(function* () {
     if (page !== undefined) yield* hostActions.request(page)
-    wantsWindow = true
+    setMainWindowOpen(true)
     const target = window
     if (!target) return
     const action = yield* rendererRecovery.open
@@ -421,7 +456,7 @@ const program = Effect.scoped(Effect.gen(function* () {
         Effect.catchAll(() => Effect.void),
       )),
     }))
-    if (Option.isSome(statusRow) && Option.isSome(presentation.status)) statusRow.value.present(presentation.status.value)
+    if (Option.isSome(macTray) && Option.isSome(presentation.status)) macTray.value.present(presentation.status.value)
   })
   yield* refreshTray
   yield* updates.changes.pipe(Stream.map(value => (value.transfer._tag === "Ready" || value.transfer._tag === "InstallationFailed")), Stream.changes,
@@ -592,7 +627,12 @@ const program = Effect.scoped(Effect.gen(function* () {
     }
     nativeTheme.on("updated", syncWindowAppearance)
     value.once("closed", () => nativeTheme.removeListener("updated", syncWindowAppearance))
-    value.on("close", event => { if (!exiting) { event.preventDefault(); value.hide() } })
+    value.on("close", event => {
+      if (exiting) return
+      event.preventDefault()
+      value.hide()
+      setMainWindowOpen(false)
+    })
     value.on("unresponsive", () => {
       if (exiting) return
       run(Effect.gen(function* () {
@@ -795,7 +835,7 @@ Effect.runPromiseExit(program.pipe(
       void Effect.runPromiseExit(install).then(result => {
         if (Exit.isFailure(result)) {
           console.error(Cause.pretty(result.cause))
-          if (reopenAfterUpdate) dialog.showErrorBox("Magnitude could not install the update", "The update remains pending. Open Magnitude and try again.")
+          if (reopenAfterUpdate) showFatalErrorBox("Magnitude could not install the update", "The update remains pending. Open Magnitude and try again.")
         }
         app.quit()
       })
@@ -809,7 +849,7 @@ Effect.runPromiseExit(program.pipe(
     if (!canPresentErrors) { exiting = true; app.exit(1); return }
     const detail = startupFailureDetail(cause, process.platform === "darwin" && app.isPackaged && runsFromDiskImage(app.getPath("exe")))
     void app.whenReady().then(() => {
-      if (!background && !systemShutdownRequested) dialog.showErrorBox("Magnitude couldn’t continue", detail)
+      if (!launchedInBackground() && !systemShutdownRequested) showFatalErrorBox("Magnitude couldn’t continue", detail)
       exiting = true
       app.exit(1)
     })
