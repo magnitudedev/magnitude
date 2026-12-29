@@ -5262,6 +5262,57 @@ mod issue_520_qwen_vision_http {
                         "mongrel_kv": { "page_base64": b64 }
                     }),
                 ),
+                (
+                    "/v1/chat/completions",
+                    json!({
+                        "model": "test-model",
+                        "messages": [{"role": "user", "content": "q"}],
+                        "chat_template_kwargs": { "budget_tokens": 512 },
+                        "mongrel_kv": { "page_base64": b64 }
+                    }),
+                ),
+                (
+                    "/v1/chat/completions",
+                    json!({
+                        "model": "test-model",
+                        "messages": [{"role": "user", "content": "q"}],
+                        "chat_template_kwargs": { "preserve_thinking": true },
+                        "mongrel_kv": { "page_base64": b64 }
+                    }),
+                ),
+                (
+                    "/v1/chat/completions",
+                    json!({
+                        "model": "test-model",
+                        "messages": [{"role": "user", "content": "q"}],
+                        "chat_template_kwargs": { "output_config": {"effort": "high"} },
+                        "mongrel_kv": { "page_base64": b64 }
+                    }),
+                ),
+                (
+                    "/v1/chat/completions",
+                    json!({
+                        "model": "test-model",
+                        "messages": [{"role": "user", "content": "q"}],
+                        "mongrel_kv": { "page_base64": b64, "tenant_id": "tenant\u{0000}spoof" }
+                    }),
+                ),
+                (
+                    "/v1/chat/completions",
+                    json!({
+                        "model": "test-model",
+                        "messages": [{"role": "user", "content": "q"}],
+                        "mongrel_kv": { "page_base64": b64, "base_fingerprint": "fp\u{0000}spoof" }
+                    }),
+                ),
+                (
+                    "/v1/chat/completions",
+                    json!({
+                        "model": "test-model",
+                        "cache_salt": "salt\u{0000}spoof",
+                        "messages": [{"role": "user", "content": "q"}]
+                    }),
+                ),
             ];
             for (idx, (endpoint, body)) in thinking_bypasses.into_iter().enumerate() {
                 let r = send(make_inline_app(), endpoint, &[], body).await;

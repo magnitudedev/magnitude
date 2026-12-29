@@ -1664,6 +1664,56 @@ fn security_filesystem_confinement_symlinks_fifo_and_cache_salt_isolation() {
     assert_ne!(p_a.isolation_salt, p_a_off.isolation_salt);
     assert_eq!(p_a.pinned_crc32, crc32_ieee(&p_a.page_bytes));
 
+    // Embedded NUL bytes in salt inputs must fail closed (never panic).
+    assert!(
+        matches!(
+            load_and_verify_page(
+                &cfg,
+                &PageLoadRequest {
+                    source: PageSourceInput::DiskPath {
+                        page_path: &allowed_page,
+                        manifest_path: None,
+                        raw_path: None,
+                    },
+                    tenant_id: "tenant\0spoof",
+                    pos_offset: 0,
+                    captured_token_origin: None,
+                    expected_crc32: None,
+                    expected_sha256: None,
+                    request_system_prompt_sha256: None,
+                    request_base_fingerprint: None,
+                    enable_thinking: false,
+                },
+            ),
+            Err(MongrelKvError::Security(_))
+        ),
+        "embedded NUL in tenant_id must fail closed"
+    );
+    assert!(
+        matches!(
+            load_and_verify_page(
+                &cfg,
+                &PageLoadRequest {
+                    source: PageSourceInput::DiskPath {
+                        page_path: &allowed_page,
+                        manifest_path: None,
+                        raw_path: None,
+                    },
+                    tenant_id: "tenant-a",
+                    pos_offset: 0,
+                    captured_token_origin: None,
+                    expected_crc32: None,
+                    expected_sha256: None,
+                    request_system_prompt_sha256: None,
+                    request_base_fingerprint: Some("fp\0spoof"),
+                    enable_thinking: false,
+                },
+            ),
+            Err(MongrelKvError::Security(_))
+        ),
+        "embedded NUL in request_base_fingerprint must fail closed"
+    );
+
     // 6. [P1-3] Hardened `--mongrel-kv-hmac-key-file` permissions/symlink & startup policy gating.
     #[cfg(unix)]
     {

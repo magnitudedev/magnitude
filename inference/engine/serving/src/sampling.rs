@@ -7,7 +7,7 @@ use std::num::NonZeroU32;
 
 use magnitude_chat::request::{GenerationControls, PromptCache, SamplingControls};
 use magnitude_chat::{ChatInput, EndOfGeneration, GenerationRequest, TokenId};
-use magnitude_generation::VerifiedMongrelKvPayload;
+use magnitude_engine::mongrelkv::VerifiedMongrelKvPayload;
 
 use crate::error::ApiError;
 

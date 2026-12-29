@@ -137,11 +137,39 @@ pub(crate) fn template_args_enable_thinking(
             "thinking_budget"
             | "thinking_budget_tokens"
             | "max_thinking_tokens"
-            | "reasoning_budget" => {
+            | "reasoning_budget"
+            | "budget_tokens" => {
                 if !value.is_null() {
                     return true;
                 }
             }
+            "preserve_thinking" => match value {
+                Value::Bool(false) | Value::Null => {}
+                _ => return true,
+            },
+            "output_config" => match value {
+                Value::Null => {}
+                Value::Object(map) => {
+                    if map.get("budget_tokens").is_some_and(|v| !v.is_null())
+                        || map.get("thinking").is_some_and(|v| !matches!(v, Value::Bool(false) | Value::Null))
+                    {
+                        return true;
+                    }
+                    if let Some(effort) = map.get("effort") {
+                        let ok = matches!(effort, Value::Null)
+                            || effort.as_str().is_some_and(|s| {
+                                matches!(
+                                    s.trim().to_ascii_lowercase().as_str(),
+                                    "none" | "off" | "disabled"
+                                )
+                            });
+                        if !ok {
+                            return true;
+                        }
+                    }
+                }
+                _ => return true,
+            },
             "reasoning" => match value {
                 Value::Bool(false) | Value::Null => {}
                 Value::Object(map) => {

@@ -65,7 +65,7 @@ const USAGE: &str = "magnitude-engine --model TARGET.gguf [--projector PROJECTOR
 [--kv-codec dense|affine-k8v4] [--numerical-profile JSON_FILE] [--lookahead on|off] [--weight-cap BYTES | --device-room BYTES] [--telemetry URL] \
 [--device auto|metal|cuda|vulkan|cpu|SELECTOR] [--cache-dir DIR] \
 [--tuning-budget SECONDS] [--fresh-tuning] [--tuning-trace FILE] \
-[--enable-mongrel-kv-dir DIR]... [--allow-mongrel-kv-inline] [--mongrel-kv-hmac-key KEY] \
+[--enable-mongrel-kv-dir DIR]... [--allow-mongrel-kv-inline] [--mongrel-kv-hmac-key KEY | --mongrel-kv-hmac-key-file PATH] \
 [--mongrel-kv-base-fingerprint PATH] [--mongrel-kv-system-prompt-sha256 HEX] [--mongrel-kv-require-manifest]";
 
 /// The load's one weight bound, `given`: `--weight-cap` and `--device-room`

@@ -1801,6 +1801,9 @@ const MAX_CACHE_SALT_CHARS: usize = 1024;
 pub(crate) fn cache_salt(salt: Option<String>) -> Result<Option<String>, ApiError> {
     if let Some(salt) = &salt {
         require_non_empty(salt, "cache_salt")?;
+        if salt.as_bytes().contains(&0) {
+            return Err(ApiError::invalid("cache_salt must not contain NUL bytes"));
+        }
         if salt.chars().count() > MAX_CACHE_SALT_CHARS {
             return Err(ApiError::invalid(format!(
                 "cache_salt must be at most {MAX_CACHE_SALT_CHARS} characters"

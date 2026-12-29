@@ -17,11 +17,12 @@ use magnitude_family_contracts::{
     RotaryPlacement,
 };
 use mongrelkv::{
-    bf16_to_f32, compute_prefix_cache_isolation_salt, crc32_ieee, decode_mkkv_with_options,
+    bf16_to_f32, crc32_ieee, decode_mkkv_with_options,
     dequantize_hybrid_kv_to_f32, dequantize_mkkv_layer_to_f32, encode_mkkv_v2,
     escape_standard_cache_salt, f16_is_non_finite, f16_to_f32, f32_to_bf16, f32_to_f16,
     parse_manifest_json, quantize_mkkv_tensor, read_base_fingerprint_file, read_confined_file,
-    read_confined_page_bundle, rebase_rope_keys_f32, verify_page_security, BaseFingerprint,
+    read_confined_page_bundle, rebase_rope_keys_f32, try_compute_prefix_cache_isolation_salt,
+    verify_page_security, BaseFingerprint,
     CascadeStatePage, HybridEnvelope, MemoryPageManifest, PageFormat, PageSecurityPolicy,
     Qwen4StatePage, RopeStyle, MHSP_INDEXER_RING_ENTRIES, MHSP_LAYER_TYPE_GDN, MHSP_LAYER_TYPE_MTP,
     MHSP_LAYER_TYPE_QSA, MHSP_PRESENCE_CONV, MHSP_PRESENCE_GDN, MHSP_PRESENCE_INDEXER,
@@ -217,6 +218,21 @@ impl MongrelKvConfig {
             return Err(MongrelKvError::Disabled(
                 "MongrelKV policy flags (--mongrel-kv-*) require --enable-mongrel-kv-dir or --allow-mongrel-kv-inline"
                     .into(),
+            ));
+        }
+        if self
+            .security_policy
+            .expected_system_prompt_sha256
+            .as_deref()
+            .is_some_and(|s| s.as_bytes().contains(&0))
+            || self
+                .security_policy
+                .expected_base_fingerprint
+                .as_deref()
+                .is_some_and(|s| s.as_bytes().contains(&0))
+        {
+            return Err(MongrelKvError::Security(
+                "MongrelKV startup policy strings must not contain NUL bytes".into(),
             ));
         }
         Ok(())
@@ -557,13 +573,13 @@ pub fn load_and_verify_page(
         .or(request.request_base_fingerprint)
         .or(config.security_policy.expected_base_fingerprint.as_deref());
 
-    let isolation_salt = compute_prefix_cache_isolation_salt(
+    let isolation_salt = try_compute_prefix_cache_isolation_salt(
         request.tenant_id,
         &[pinned_sha256.as_str()],
         effective_sys,
         effective_bfp,
         request.pos_offset,
-    );
+    )?;
 
     Ok(VerifiedMongrelKvPayload {
         page_bytes,
