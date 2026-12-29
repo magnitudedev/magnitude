@@ -1,4 +1,4 @@
-import { useUiText } from "../i18n/draft"
+import { translateUi, useUiText, type UiTranslator } from "../i18n/draft"
 import { useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, type MouseEvent } from "react"
 import { Atom, RegistryContext, Result, useAtomSet, useAtomValue } from "@effect-atom/atom-react"
 import { Cause, Effect, Option, Schema } from "effect"
@@ -60,11 +60,11 @@ import type { ServiceObservation } from "../service-view"
 const openingMessage = Atom.keepAlive(Atom.make<{ readonly sessionId: SessionId; readonly entry: UserEntry } | null>(null))
 
 /** Formats the desktop notification shown when an agent turn pauses at the configured tool-call cap. */
-export const toolLimitPauseNotification = (sessionTitle: string, entry: NoticeEntry) => {
-  const summary = noticeText(entry)
+export const toolLimitPauseNotification = (sessionTitle: string, entry: NoticeEntry, trUi: UiTranslator = (source, params) => translateUi("en", source, params)) => {
+  const summary = noticeText(entry, trUi)
   const title = sessionTitle.trim()
   return {
-    title: "Agent paused",
+    title: trUi("Agent paused"),
     body: title.length > 0 ? `${title}: ${summary}` : summary,
   }
 }
@@ -171,8 +171,8 @@ function ChatView({
     if (fresh.length === 0) return
     for (const entry of fresh) seenToolLimits.current.add(entry.turnId)
     const latest = fresh.at(-1)!
-    Effect.runFork(session.notifyDesktop(toolLimitPauseNotification(view.session.title, latest)))
-  }, [session, view])
+    Effect.runFork(session.notifyDesktop(toolLimitPauseNotification(view.session.title, latest, trUi)))
+  }, [session, view, trUi])
 
   const { result: modelResult, local, models, preferred, resolveModelId, localFor, nameOf, contextFor } = useChatModels()
   const savedResult = useAtomValue(client.Session.ListModelDefaults({})).result

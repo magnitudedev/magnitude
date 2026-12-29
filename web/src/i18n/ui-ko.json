@@ -884,5 +884,12 @@
   "Preparing version {version}…": "{version} 버전 준비 중…",
   "Version {version} is ready. Restarting stops the running model and service.": "{version} 버전 설치 준비가 완료되었습니다. 다시 시작하면 실행 중인 모델과 서비스가 중지됩니다.",
   "Version {version} is available. Pull the new image and recreate the container.": "{version} 버전을 사용할 수 있습니다. 새 이미지를 가져온 뒤 컨테이너를 다시 생성하세요.",
-  "Install {version}": "{version} 설치"
+  "Install {version}": "{version} 설치",
+  "Agent paused": "에이전트 일시 중지됨",
+  "Stopped when Magnitude closed. Send a message to continue.": "Magnitude가 종료되면서 중지되었습니다. 메시지를 보내 계속하세요.",
+  "Paused after {limit} tool call. Send a message to continue.": "도구를 {limit}회 호출한 후 일시 중지되었습니다. 메시지를 보내 계속하세요.",
+  "Paused after {limit} tool calls. Send a message to continue.": "도구를 {limit}회 호출한 후 일시 중지되었습니다. 메시지를 보내 계속하세요.",
+  "The model could not finish this turn.": "모델이 이 턴을 완료하지 못했습니다.",
+  "This conversation no longer fits in the model’s context and could not be summarized. Start a new conversation to continue.": "이 대화가 모델의 컨텍스트에 더 이상 맞지 않으며 요약할 수도 없습니다. 계속하려면 새 대화를 시작하세요.",
+  "Stopped": "중지됨"
 }

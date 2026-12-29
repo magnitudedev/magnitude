@@ -60,5 +60,7 @@
   "Magnitude couldn’t register its terminal command. Check that your application is installed in a writable location.": "Magnitude가 터미널 명령을 등록할 수 없습니다. 쓰기 가능한 위치에 앱이 설치되어 있는지 확인하세요.",
   "Magnitude could not install the update": "Magnitude가 업데이트를 설치할 수 없음",
   "The update remains pending. Open Magnitude and try again.": "업데이트가 대기 중입니다. Magnitude를 열고 다시 시도하세요.",
-  "Magnitude couldn’t continue": "Magnitude를 계속 실행할 수 없음"
+  "Magnitude couldn’t continue": "Magnitude를 계속 실행할 수 없음",
+  "Quit Magnitude and open it again. If it still won’t start, reinstall the application. Your downloaded models and configuration are stored separately.": "Magnitude를 종료한 뒤 다시 여세요. 그래도 시작되지 않으면 앱을 다시 설치하세요. 다운로드한 모델과 설정은 별도로 저장됩니다.",
+  "Magnitude is running from its disk image. Drag it to your Applications folder, then open it from there.": "Magnitude가 디스크 이미지에서 실행 중입니다. 응용 프로그램 폴더로 드래그한 뒤 해당 위치에서 실행하세요."
 }

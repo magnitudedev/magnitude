@@ -1,3 +1,4 @@
+import { translateUi, type UiTranslator } from "../i18n/draft"
 import { renderToStaticMarkup } from "react-dom/server"
 import { Option } from "effect"
 import { describe, expect, it } from "vitest"
@@ -69,5 +70,17 @@ describe("tool-call limit pause desktop notification", () => {
       title: "Agent paused",
       body: "Paused after 100 tool calls. Send a message to continue.",
     })
+  })
+})
+
+describe("localized desktop tool-limit notification", () => {
+  it("keeps the exact user title and counter while translating first-party text", () => {
+    const korean: UiTranslator = (source, params) => translateUi("ko", source, params)
+    const entry: NoticeEntry = { _tag: "notice", time: 1000, kind: "tool_limit", turnId: TurnId.make("t-test"), toolCallLimit: Option.some(250) }
+    const result = toolLimitPauseNotification("Keep <title>", entry, korean)
+    expect(result.title).toBe("에이전트 일시 중지됨")
+    expect(result.body).toContain("Keep <title>: ")
+    expect(result.body).toContain("250회")
+    expect(result.body).not.toContain("Paused after")
   })
 })

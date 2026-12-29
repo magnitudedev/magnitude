@@ -1,4 +1,4 @@
-import { useUiText } from "../../i18n/draft"
+import { translateUi, useUiText, type UiTranslator } from "../../i18n/draft"
 import { memo, useEffect, useState } from "react"
 import { Effect, Option } from "effect"
 import { DEFAULT_MAX_TOOL_CALLS_PER_TURN, type LiveState, type NoticeEntry, type SessionId, type StoredFile, type TranscriptEntry, type UserPart } from "@magnitudedev/sdk"
@@ -242,20 +242,20 @@ function TurnEnd({ item, ended, notify }: { item: Extract<TimelineItem, { _tag: 
   )
 }
 
-export const noticeText = (entry: NoticeEntry): string => {
+export const noticeText = (entry: NoticeEntry, trUi: UiTranslator = (source, params) => translateUi("en", source, params)): string => {
   switch (entry.kind) {
     case "stopped":
-      return "Stopped"
+      return trUi("Stopped")
     case "closed":
-      return "Stopped when Magnitude closed. Send a message to continue."
+      return trUi("Stopped when Magnitude closed. Send a message to continue.")
     case "tool_limit": {
       const limit = Option.getOrElse(entry.toolCallLimit, () => DEFAULT_MAX_TOOL_CALLS_PER_TURN)
-      return `Paused after ${limit} tool ${limit === 1 ? "call" : "calls"}. Send a message to continue.`
+      return trUi(limit === 1 ? "Paused after {limit} tool call. Send a message to continue." : "Paused after {limit} tool calls. Send a message to continue.", { limit })
     }
     case "failed":
-      return "The model could not finish this turn."
+      return trUi("The model could not finish this turn.")
     case "compaction_failed":
-      return "This conversation no longer fits in the model’s context and could not be summarized. Start a new conversation to continue."
+      return trUi("This conversation no longer fits in the model’s context and could not be summarized. Start a new conversation to continue.")
   }
 }
 
@@ -308,7 +308,7 @@ export const Transcript = memo(function Transcript({
             return <TurnStatus key={item.key} live={live} started={item.started} />
           }
           case "notice":
-            return <p key={item.key} className="chat-notice" data-kind={item.entry.kind}>{noticeText(item.entry)}</p>
+            return <p key={item.key} className="chat-notice" data-kind={item.entry.kind}>{noticeText(item.entry, trUi)}</p>
           case "failure":
             return (
               <div key={item.key} role="alert" className="chat-notice" data-kind="failed">

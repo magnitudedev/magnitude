@@ -1,3 +1,4 @@
+import { knownNativeText } from "./native-i18n"
 import { Cause, Effect } from "effect"
 import { describe, expect, it } from "vitest"
 import { ApplicationControlFailed, ApplicationOwnershipFailed, serveApplicationControl } from "@magnitudedev/daemon-management/desktop-native"
@@ -26,5 +27,15 @@ describe("the startup error dialog", () => {
     const detail = startupFailureDetail(Cause.fail(failure), false)
     expect(detail).toContain(path)
     expect(detail).not.toBe(STARTUP_FAILED)
+  })
+})
+
+describe("localized startup advice", () => {
+  it("localizes only known startup guidance and preserves raw folder diagnostics", () => {
+    expect(knownNativeText("ko", STARTUP_FAILED)).toContain("다운로드한 모델")
+    expect(knownNativeText("ko", RUNNING_FROM_DISK_IMAGE)).toContain("응용 프로그램 폴더")
+    expect(knownNativeText("en", STARTUP_FAILED)).toBe(STARTUP_FAILED)
+    const raw = "Access denied: C:\\test\\models"
+    expect(knownNativeText("ko", raw)).toBe(raw)
   })
 })
