@@ -3,7 +3,7 @@ import { afterAll, describe, expect, it, vi } from "vitest"
 
 const target = new EventTarget()
 vi.stubGlobal("window", target)
-vi.stubGlobal("document", Object.assign(new EventTarget(), { visibilityState: "visible" }))
+vi.stubGlobal("document", Object.assign(new EventTarget(), { visibilityState: "visible", documentElement: { lang: "" } }))
 
 const { AppShell } = await import("./app")
 
