@@ -205,7 +205,7 @@ function RungRow({
             </Badge>
           )}
           {rung.drafterEffect?.kind === "withholds" && (
-            <Badge>Without {rung.drafterEffect.method} drafter</Badge>
+            <Badge>{trUi("Without {method} drafter", { method: rung.drafterEffect.method })}</Badge>
           )}
         </span>
         <span className="mt-0.5 block truncate text-xs text-slate-500">
@@ -227,7 +227,7 @@ function RungRow({
             </span>
             {bigSpeedup && (
               <span className="text-[11px] font-medium text-green-700 dark:text-green-400">
-                {speedupRatio.toFixed(1)}× faster
+                {trUi("{ratio}× faster", { ratio: speedupRatio.toFixed(1) })}
               </span>
             )}
           </span>
@@ -330,7 +330,7 @@ export function ContextPicker({
 
       {unfittingRange !== null && (
         <p className="mt-2.5 text-xs leading-5 text-slate-500 dark:text-slate-400">
-          {unfittingRange} need more memory on this computer.
+          {trUi("{range} need more memory on this computer.", { range: unfittingRange })}
         </p>
       )}
     </div>
@@ -540,7 +540,7 @@ export function ContextDialog({
         className="max-h-[88vh] overflow-y-auto sm:max-w-xl"
       >
         <DialogTitle className="pr-8 font-heading text-base font-semibold">
-          Context for {modelName}
+          {trUi("Context for {model}", { model: modelName })}
         </DialogTitle>
 
         <ContextPicker view={view} selection={selection} onSelect={setSelection} compact />
@@ -558,9 +558,7 @@ export function ContextDialog({
         )}
         {!unchanged && runningState === "idle-loaded" && (
           <p className="text-xs text-slate-500">
-            This model is currently loaded. It will unload now and reload at{" "}
-            {effectiveTokens ? formatContext(effectiveTokens) : trUi("the new setting")} on the next
-            request.
+            {trUi("This model is currently loaded. It will unload now and reload at {context} on the next request.", { context: effectiveTokens ? formatContext(effectiveTokens) : trUi("the new setting") })}
           </p>
         )}
 

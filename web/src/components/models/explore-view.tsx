@@ -1334,7 +1334,7 @@ export function ExploreView({
     </>}
     {results._tag === "Failed" && <>
       {searchPickCards && <div className="mb-4">{searchPickCards}</div>}
-      <p className="text-[13px] text-red-600 dark:text-red-400">{results.message}</p>
+      <p className="text-[13px] text-red-600 dark:text-red-400">{results.message === "Hugging Face search failed. Check your connection and try again." || results.message === "This search is longer than Hugging Face accepts. Shorten it." ? trUi(results.message) : results.message}</p>
     </>}
     {results._tag === "Results" && (() => {
       const visibleRows = exploreRowsView(results.rows, performanceFilter, sort)

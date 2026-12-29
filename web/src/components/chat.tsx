@@ -109,6 +109,7 @@ function ChatView({
   modelsSettled: { current: boolean }
 }) {
   const trUi = useUiText()
+  const [welcomeBefore, welcomeAfter] = trUi("What would you like to work on in {folder}?", { folder: "\u0000" }).split("\u0000")
   const client = useAgentClient()
   const session = useSession()
   const registry = useContext(RegistryContext)
@@ -338,7 +339,7 @@ function ChatView({
       }
       input.current?.focus()
     } catch (error) {
-      setNotice(error instanceof Error ? error.message : "Could not send message.")
+      setNotice(error instanceof Error ? error.message : trUi("Could not send message."))
       const typed = registry.get(draftAtom)
       const restored = mergeDrafts(current, typed)
       setDraft(invalidFolder ? { ...restored, cwd: undefined } : restored)
@@ -461,7 +462,7 @@ function ChatView({
               <div className="flex h-full min-h-40 items-center justify-center">
                 <MagnitudeMark className="chat-mark" />
                 <h2 className="workspace-welcome">
-                  What would you like to work on in{" "}
+                  {welcomeBefore}
                   <SessionFolderPicker
                     cwd={cwd}
                     homeDirectory={homeDirectory}
@@ -469,7 +470,7 @@ function ChatView({
                     recentSessions={recentSessions}
                     onChoose={chooseFolder}
                   />
-                  ?
+                  {welcomeAfter}
                 </h2>
               </div>
             ) : (

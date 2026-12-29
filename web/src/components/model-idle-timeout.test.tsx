@@ -1,5 +1,5 @@
 import { renderToStaticMarkup } from "react-dom/server"
-import type { ReactElement } from "react"
+import { act, create } from "react-test-renderer"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { Result } from "@effect-atom/atom-react"
 import { ServerSettingsFailed, type ModelIdleTimeoutMinutes, type ModelIdleTimeoutSettings } from "@magnitudedev/sdk"
@@ -129,17 +129,22 @@ describe("ModelIdleTimeoutRow", () => {
     expect(saveErrHtml).toContain("Engine refused timeout")
   })
 
-  it("wires ModelIdleTimeoutRow to SetModelIdleTimeout and ServerSettingsFailed messages", () => {
+  it("wires ModelIdleTimeoutRow to SetModelIdleTimeout and ServerSettingsFailed messages", async () => {
     fake.settings.current = Result.success({ minutes: 60 })
     fake.setResult.current = Result.fail(new ServerSettingsFailed({ message: "Disk read-only" }))
-    const row = ModelIdleTimeoutRow() as ReactElement<{
-      onChange: (minutes: ModelIdleTimeoutMinutes) => void
-      errorMessage: string | undefined
-    }>
-    expect(row.props.errorMessage).toBe("Disk read-only")
-    row.props.onChange(null)
-    expect(fake.setSpy).toHaveBeenCalledWith({ minutes: null })
-    row.props.onChange(15)
-    expect(fake.setSpy).toHaveBeenCalledWith({ minutes: 15 })
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true)
+    let rendered: ReturnType<typeof create> | undefined
+    try {
+      await act(async () => { rendered = create(<ModelIdleTimeoutRow />) })
+      const row = rendered!.root.findByType(ModelIdleTimeoutRowView)
+      expect(row.props.errorMessage).toBe("Disk read-only")
+      row.props.onChange(null)
+      expect(fake.setSpy).toHaveBeenCalledWith({ minutes: null })
+      row.props.onChange(15)
+      expect(fake.setSpy).toHaveBeenCalledWith({ minutes: 15 })
+    } finally {
+      if (rendered) await act(async () => rendered!.unmount())
+      vi.unstubAllGlobals()
+    }
   })
 })

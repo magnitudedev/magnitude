@@ -153,7 +153,7 @@ export function OnboardingSurface({
               className="group inline-flex cursor-pointer items-center gap-1.5 font-medium text-slate-500 transition-colors hover:text-blue-600 focus-visible:outline-2 focus-visible:outline-blue-500 dark:text-slate-400 dark:hover:text-blue-400"
             >
               <FolderOpenIcon aria-hidden="true" className="size-3.5 text-slate-400 transition-colors group-hover:text-blue-600 dark:group-hover:text-blue-400" />
-              <span>Existing ({existingCount})</span>
+              <span>{trUi("Existing ({count})", { count: existingCount })}</span>
               <ArrowRightIcon aria-hidden="true" className="size-3 text-slate-400 transition-colors group-hover:text-blue-600 dark:group-hover:text-blue-400" />
             </button>
           )}
@@ -232,7 +232,7 @@ export function OnboardingSurface({
                     <span className="truncate text-[15px] font-semibold">{picked.name}</span>
                     <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-blue-50 px-2 py-0.5 text-[11px] font-medium text-blue-700 dark:bg-blue-900/35 dark:text-blue-300">
                       <StarIcon weight="fill" aria-hidden="true" className="size-2.5" />
-                      Pick #{activeRank}
+                      {trUi("Pick #{rank}", { rank: activeRank })}
                     </span>
                     {owned.has(pickedQuant.key) && <Badge>{trUi("Downloaded")}</Badge>}
                   </div>

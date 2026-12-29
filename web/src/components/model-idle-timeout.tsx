@@ -103,6 +103,7 @@ export function ModelIdleTimeoutRowView({
 }
 
 export function ModelIdleTimeoutRow() {
+  const trUi = useUiText()
   const client = useAgentClient()
   const settings = useAtomValue(client.Configuration.GetModelIdleTimeout({})).result
   const save = useAtomSet(client.Configuration.SetModelIdleTimeout)
@@ -110,8 +111,8 @@ export function ModelIdleTimeoutRow() {
   const failed = !saving.waiting && Result.isFailure(saving)
   const errorMessage = failed
     ? Option.match(Cause.failureOption(saving.cause), {
-      onSome: error => error instanceof ServerSettingsFailed ? error.message : "Your previous idle unload setting is still in use.",
-      onNone: () => "Your previous idle unload setting is still in use.",
+      onSome: error => error instanceof ServerSettingsFailed ? error.message : trUi("Your previous idle unload setting is still in use."),
+      onNone: () => trUi("Your previous idle unload setting is still in use."),
     })
     : undefined
   return <ModelIdleTimeoutRowView

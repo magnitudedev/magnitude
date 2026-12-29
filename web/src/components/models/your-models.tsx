@@ -220,7 +220,7 @@ function Details({ model, onDrafter, onDisableDrafter, onContext, onQuickContext
           <span className="tabular-nums text-slate-600 dark:text-slate-300">
             {formatContext(model.quant.servedContext)}
             {model.contextLimit !== null && model.quant.servedContext < model.contextLimit && (
-              <span className="text-slate-500"> of {formatContext(model.contextLimit)}</span>
+              <span className="text-slate-500">{trUi(" of {context}", { context: formatContext(model.contextLimit) })}</span>
             )}
           </span>
         </span>
@@ -234,11 +234,11 @@ function Details({ model, onDrafter, onDisableDrafter, onContext, onQuickContext
       <span className="inline-flex flex-wrap items-center gap-2 rounded-md border border-orange-200 bg-orange-200/10 px-2.5 py-1 dark:border-orange-700/50 dark:bg-orange-700/10">
         <WarningCircleIcon aria-hidden="true" className="size-3.5 shrink-0 text-orange-600 dark:text-orange-400" />
         <span className="text-slate-800 dark:text-slate-200">
-          Needs {formatContext(tightFit.tokens)} or less to fit
+          {trUi("Needs {context} or less to fit", { context: formatContext(tightFit.tokens) })}
         </span>
         {onQuickContext && (
           <Button size="xs" variant="outline" onClick={event => { event.stopPropagation(); onQuickContext(tightFit.tokens) }}>
-            Use {formatContext(tightFit.tokens)}
+            {trUi("Use {context}", { context: formatContext(tightFit.tokens) })}
           </Button>
         )}
         {onContext && <Button size="xs" variant="ghost" onClick={event => { event.stopPropagation(); onContext() }}>{trUi("Change…")}</Button>}

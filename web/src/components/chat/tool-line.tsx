@@ -90,7 +90,7 @@ function OutputPage({ sessionId, blobId, offset, last, more }: { sessionId: Sess
     <pre className="chat-tool-output chat-tool-output-whole">{printedOutput(page.value.text)}</pre>
     {last && shown < page.value.totalLines && (
       <button type="button" className="chat-tool-open" onClick={more}>
-        Show more ({shown.toLocaleString()} of {page.value.totalLines.toLocaleString()} lines shown)
+        {trUi("Show more ({shown} of {total} lines shown)", { shown: shown.toLocaleString(), total: page.value.totalLines.toLocaleString() })}
       </button>
     )}
   </>

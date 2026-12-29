@@ -248,7 +248,7 @@ export function ChatSettingsFields({
               className="w-full rounded-md border border-slate-300 bg-white p-2 text-[13px] aria-invalid:border-red-600 aria-invalid:focus-visible:outline-none! dark:border-slate-700 dark:bg-slate-900 dark:aria-invalid:border-red-400"
             />
             <p className="mt-2 text-xs leading-5 text-slate-500">
-              One per line. Use {"\\n"} for a newline.
+              {trUi("One per line. Use {escape} for a newline.", { escape: "\\n" })}
             </p>
           </Setting>
         </div>
@@ -285,11 +285,11 @@ export function ModelContext({
             ? "—"
             : contextLimit === undefined
               ? number(context)
-              : `${number(context)} of ${number(contextLimit)}`}
+              : trUi("{context} of {limit}", { context: number(context), limit: number(contextLimit) })}
         </span>
       </div>
       <p className="mt-1 text-xs leading-5 text-slate-500 dark:text-slate-400">
-        {contextMode === "auto-limited" && "Largest context that fits on this computer. "}
+        {contextMode === "auto-limited" && trUi("Largest context that fits on this computer. ")}
         {trUi("Shared by Chat, the local API, and connected agents.")}{" "}
         {onOpenModels && (
           <button

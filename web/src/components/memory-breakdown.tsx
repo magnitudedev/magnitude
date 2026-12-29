@@ -1,4 +1,4 @@
-import { useUiText } from "../i18n/draft"
+import { useUiText, sharedUiText } from "../i18n/draft"
 import { Option } from "effect"
 import type { LocalInferenceHardware, ModelInstanceAllocation, ModelStreamingStatus } from "@magnitudedev/sdk"
 import {
@@ -37,12 +37,12 @@ function DomainMemoryBar({ layout, sharePercent }: { readonly layout: MemoryDoma
     <div className="settings-memory-header">
       <span className="settings-memory-domain-label">
         {domain.label}
-        {sharePercent !== undefined && <span className="ml-1.5 font-normal text-slate-400 dark:text-slate-500">· {sharePercent}% share</span>}
+        {sharePercent !== undefined && <span className="ml-1.5 font-normal text-slate-400 dark:text-slate-500">· {trUi("{percent}% share", { percent: sharePercent })}</span>}
       </span>
       <span className="settings-memory-total">
         {modelBytes !== null
-          ? <><strong data-memory-bytes={modelBytes}>{formatMemoryCapacity(modelBytes)}</strong><span>model · {formatMemoryCapacity(domain.totalBytes)} total</span></>
-          : <span>{formatMemoryCapacity(domain.totalBytes)} total</span>}
+          ? <><strong data-memory-bytes={modelBytes}>{formatMemoryCapacity(modelBytes)}</strong><span>{trUi("model · {total} total", { total: formatMemoryCapacity(domain.totalBytes) })}</span></>
+          : <span>{trUi("{total} total", { total: formatMemoryCapacity(domain.totalBytes) })}</span>}
       </span>
     </div>
     <div className={`settings-memory-bar${limitOverlay ? " has-limit" : ""}`} aria-hidden="true">
@@ -76,7 +76,7 @@ function DomainMemoryBar({ layout, sharePercent }: { readonly layout: MemoryDoma
           <div className="settings-memory-parts">
             {leftSegments.map(segment => <span key={segment.key} className="settings-memory-item">
               <span aria-hidden="true" className={`settings-memory-key ${segment.key}`} />
-              <span>{segment.label}</span>
+              <span>{sharedUiText(trUi)(segment.label)}</span>
               <strong data-memory-category={segment.label} data-bytes={segment.bytes}>{formatMemoryCapacity(segment.bytes)}</strong>
             </span>)}
             {freeBytes !== null && <span className="settings-memory-item">
@@ -91,7 +91,7 @@ function DomainMemoryBar({ layout, sharePercent }: { readonly layout: MemoryDoma
             </span>}
             {rightSegment !== null && <span className="settings-memory-item">
               <span aria-hidden="true" className="settings-memory-key other" />
-              <span>{rightSegment.label}</span>
+              <span>{sharedUiText(trUi)(rightSegment.label)}</span>
               <strong data-memory-category={rightSegment.label} data-bytes={rightSegment.bytes}>{formatMemoryCapacity(rightSegment.bytes)}</strong>
             </span>}
           </div>
@@ -127,15 +127,15 @@ function PlacementSummaryRow({ placement }: { readonly placement: ActivePlacemen
   const link = interconnectLabel(placement.interconnect)
   if (placement.activeGpuCount > 1) {
     const split = placement.splitPercents && placement.splitPercents.length > 1
-      ? placement.splitPercents.map(p => `${p}%`).join(" / ") + " split"
+      ? trUi("{split} split", { split: placement.splitPercents.map(p => `${p}%`).join(" / ") })
       : null
     const detail = [split, link].filter(Boolean).join(" · ")
     return <div className="settings-memory-placement" data-placement-summary="">
-      <span><strong>Across {placement.activeGpuCount}{" "}{trUi("GPUs")}</strong>{detail ? ` · ${detail}` : ""}</span>
+      <span><strong>{trUi("Across {count} GPUs", { count: placement.activeGpuCount })}</strong>{detail ? ` · ${detail}` : ""}</span>
     </div>
   }
   return <div className="settings-memory-placement" data-placement-summary="">
-    <span>Running on <strong>{trUi("GPU 1")}</strong> of {placement.totalGpuCount}</span>
+    <span>{trUi("Running on {gpu} of {total}", { gpu: "GPU 1", total: placement.totalGpuCount })}</span>
     {placement.singleGpuReason && <span className="settings-memory-placement-reason">{placement.singleGpuReason}</span>}
   </div>
 }
@@ -165,7 +165,7 @@ function ModelOnlyMemoryBar({ allocation }: { readonly allocation: Option.Option
       <div className="settings-memory-parts">
         {segments.map(segment => <span key={segment.label} className="settings-memory-item">
           <span aria-hidden="true" className={`settings-memory-key ${segment.color}`} />
-          <span>{segment.label}</span>
+          <span>{sharedUiText(trUi)(segment.label)}</span>
           <strong data-memory-category={segment.label} data-bytes={segment.bytes}>{formatMemoryCapacity(segment.bytes)}</strong>
         </span>)}
       </div>

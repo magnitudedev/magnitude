@@ -60,7 +60,7 @@ export function HarnessConnections({ connections, busy, canConnect, onConnect, o
           <details className="col-span-full mt-2 text-xs text-slate-500">
             <summary className="w-fit cursor-pointer">{trUi("Configuration files")}</summary>
             <ul className="my-2 space-y-1">{row.configurationFiles.map(file => <li key={file} className="break-all font-mono">{file}</li>)}</ul>
-            {models.length > 0 && <p>Run this in {platform === "win32" ? trUi("PowerShell") : "your terminal"} from your project folder.</p>}
+            {models.length > 0 && <p>{trUi("Run this in {terminal} from your project folder.", { terminal: platform === "win32" ? trUi("PowerShell") : trUi("your terminal") })}</p>}
             {id === "pi" && Option.isSome(row.plugin) && <a href="https://pi.dev/packages/@magnitudedev/pi-extension" target="_blank" rel="noreferrer">{trUi("Includes Pi extension ↗")}</a>}
             <button className="mt-2 underline" disabled={busy || !canConnect} onClick={() => onConnect(id)}>{trUi("Refresh connection")}</button>
           </details>
@@ -99,8 +99,8 @@ export function HarnessCommand({ harness, name, version, models, defaultModel, p
   if (!selected) return <p>{trUi("Download a compatible model to get a command for this agent.")}</p>
   const command = harnessCommand(harness, selected.id, platform, version)
   return <div className="space-y-2">
-    <div className="flex min-w-0 flex-col items-stretch gap-2 md:flex-row md:items-center md:gap-3"><div className="flex min-w-0 max-w-full shrink-0 items-center gap-2 md:max-w-[35%]"><Select items={models.map(model => ({ value: model.id, label: model.label }))} value={selected.id} onValueChange={setSelection}><SelectTrigger variant="inline" aria-label={`${name} model`} className="min-w-0 max-w-full py-1 text-slate-800 dark:text-slate-200"><SelectValue className="min-w-0"><span className="truncate" title={selected.label}>{selected.label}</span></SelectValue></SelectTrigger><SelectContent className="w-max min-w-64 max-w-[calc(100vw-2rem)]">{models.map(model => <SelectItem key={model.id} value={model.id}>{model.label}</SelectItem>)}</SelectContent></Select></div>
-    <CopyCommand key={command} command={command} label={`Copy ${name} command`} />
+    <div className="flex min-w-0 flex-col items-stretch gap-2 md:flex-row md:items-center md:gap-3"><div className="flex min-w-0 max-w-full shrink-0 items-center gap-2 md:max-w-[35%]"><Select items={models.map(model => ({ value: model.id, label: model.label }))} value={selected.id} onValueChange={setSelection}><SelectTrigger variant="inline" aria-label={trUi("{name} model", { name })} className="min-w-0 max-w-full py-1 text-slate-800 dark:text-slate-200"><SelectValue className="min-w-0"><span className="truncate" title={selected.label}>{selected.label}</span></SelectValue></SelectTrigger><SelectContent className="w-max min-w-64 max-w-[calc(100vw-2rem)]">{models.map(model => <SelectItem key={model.id} value={model.id}>{model.label}</SelectItem>)}</SelectContent></Select></div>
+    <CopyCommand key={command} command={command} label={trUi("Copy {name} command", { name })} />
     </div>
     {harness === "openclaw" && <><p className="text-xs">{trUi("With your gateway running, open the TUI, then enter this inside it to select the model for the current session:")}</p><CopyCommand key={selected.id} command={`/model magnitude/${selected.id}`} label={trUi("Copy OpenClaw model command")} /></>}
   </div>
