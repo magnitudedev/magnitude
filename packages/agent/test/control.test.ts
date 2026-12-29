@@ -531,7 +531,107 @@ describe("turn control", () => {
     }).pipe(Effect.provide(layer))))
     const steps = view.transcript.entries.filter((entry) => entry._tag === "step")
     expect(steps[1]?._tag === "step" && Option.exists(steps[1].end, (end) => end.outcome._tag === "completed")).toBe(true)
-    expect(JSON.stringify(Effect.runSync(Ref.get(requests))[1]!.messages)).toContain("A very long first message")
+    // Transcript retains the failed first message + notice while the prompt window drops the unaccepted oversized message.
+    expect(view.transcript.entries.some((entry) => entry._tag === "user" && partText(entry.parts) === "A very long first message")).toBe(true)
+    expect(view.transcript.entries.some((entry) => entry._tag === "notice" && entry.kind === "compaction_failed")).toBe(true)
+    const secondMessages = JSON.stringify(Effect.runSync(Ref.get(requests))[1]!.messages)
+    expect(secondMessages).toContain("And now?")
+    expect(secondMessages).not.toContain("A very long first message")
+  })
+
+  it("recovers on the same model after an oversized first message fails compaction, without duplicate overflow calls", async () => {
+    const oversized = `OVERSIZED_FIRST_${"z".repeat(4000)}`
+    const { layer, requests } = await harness([tooLong, answers("Recovered on same model.")])
+    const view = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      yield* send("m1", oversized, model)
+      yield* until((current) => !current.session.running && current.transcript.entries.some((entry) => entry._tag === "notice" && entry.kind === "compaction_failed"))
+      expect((yield* Ref.get(requests))).toHaveLength(1)
+      yield* send("m2", "Short follow-up", model)
+      return yield* until((current) => !current.session.running && current.transcript.entries.filter((entry) => entry._tag === "step").length === 2)
+    }).pipe(Effect.provide(layer))))
+    const all = Effect.runSync(Ref.get(requests))
+    expect(all).toHaveLength(2)
+    const secondMessages = JSON.stringify(all[1]!.messages)
+    expect(secondMessages).toContain("Short follow-up")
+    expect(secondMessages).not.toContain("OVERSIZED_FIRST_")
+    expect(view.transcript.entries.some((entry) => entry._tag === "user" && partText(entry.parts).includes("OVERSIZED_FIRST_"))).toBe(true)
+    expect(view.transcript.entries.some((entry) => entry._tag === "notice" && entry.kind === "compaction_failed")).toBe(true)
+  })
+
+  it("rolls back only the unaccepted oversized message after compacting prior history, preserving the summary", async () => {
+    // Exceed compactionTailTokens(32768) (~4681 tokens) so forced compaction summarizes both m0 and a0 into summary(through: a0).
+    const oversized = `OVERSIZED_SECOND_${"q".repeat(16_000)}`
+    const { layer, requests, root } = await harness([
+      answers("Reply to m0."),
+      tooLong,
+      answers("Compact summary of m0 and a0."),
+      tooLong,
+      answers("Recovered with summary intact."),
+    ])
+    const view = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      yield* send("m0", "Initial message m0")
+      yield* until((current) => !current.session.running && current.transcript.entries.filter((entry) => entry._tag === "step").length === 1)
+      yield* send("m1", oversized)
+      yield* until((current) => !current.session.running && current.transcript.entries.some((entry) => entry._tag === "notice" && entry.kind === "compaction_failed"))
+      yield* send("m2", "Short m2 after failure")
+      return yield* until((current) => !current.session.running && current.transcript.entries.filter((entry) => entry._tag === "step").length === 4)
+    }).pipe(Effect.provide(layer))))
+    const all = Effect.runSync(Ref.get(requests))
+    expect(all).toHaveLength(5)
+    const m2Messages = JSON.stringify(all[4]!.messages)
+    expect(m2Messages).toContain("Compact summary of m0 and a0.")
+    expect(m2Messages).toContain("Short m2 after failure")
+    expect(m2Messages).not.toContain("OVERSIZED_SECOND_")
+    expect(m2Messages).not.toContain("Initial message m0")
+    expect(view.transcript.entries.some((entry) => entry._tag === "user" && partText(entry.parts).includes("OVERSIZED_SECOND_"))).toBe(true)
+
+    // Session reload from events.sqlite folds identically (summary preserved, oversized m1 excluded).
+    const reloaded = await harness([answers("After reload.")], 32768, [], root)
+    await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      yield* send("m3", "After reload question")
+      return yield* until((current) => !current.session.running && current.transcript.entries.filter((entry) => entry._tag === "step").length === 5)
+    }).pipe(Effect.provide(reloaded.layer))))
+    const reloadedCalls = Effect.runSync(Ref.get(reloaded.requests))
+    expect(reloadedCalls).toHaveLength(1)
+    const reloadedMessages = JSON.stringify(reloadedCalls[0]!.messages)
+    expect(reloadedMessages).toContain("Compact summary of m0 and a0.")
+    expect(reloadedMessages).toContain("After reload question")
+    expect(reloadedMessages).not.toContain("OVERSIZED_SECOND_")
+  })
+
+  it("does not roll back a turn's user message after assistant progress, and skips zero-reduction compaction retries", async () => {
+    const folder = await mkdtemp(join(tmpdir(), "magnitude-agent-progress-"))
+    const filePath = join(folder, "note.txt")
+    await writeFile(filePath, "small file content")
+    const readCall = { index: 0, id: "r0", type: "function", function: { name: "read", arguments: JSON.stringify({ path: filePath }) } }
+    // Call 0: step 1 emits tool call -> assistant progress committed.
+    // Call 1: step 2 fails context_exceeded -> forced compaction of m1.
+    // Call 2: compaction fails context_exceeded; m1 is tiny so half-budget fitForSummary produces zero reduction -> skips doomed retry!
+    // Call 3: follow-up m2 sees m1 + assistant progress still intact.
+    const { layer, requests } = await harness([
+      { chunks: [chunk({ content: "Reading note", tool_calls: [readCall] }), chunk({}, "tool_calls")], hang: false },
+      tooLong,
+      tooLong,
+      answers("Kept m1 and progress."),
+    ])
+    try {
+      await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+        yield* send("m1", "KEEP_THIS_PROGRESS_PROMPT")
+        yield* until((current) => !current.session.running && current.transcript.entries.some((entry) => entry._tag === "notice" && entry.kind === "compaction_failed"))
+        // Exactly 3 calls (step 1 + step 2 overflow + 1 compaction attempt; zero-reduction retry skipped).
+        expect((yield* Ref.get(requests))).toHaveLength(3)
+        yield* send("m2", "Continue after progress")
+        return yield* until((current) => !current.session.running && current.transcript.entries.filter((entry) => entry._tag === "step").length === 3)
+      }).pipe(Effect.provide(layer))))
+      const all = Effect.runSync(Ref.get(requests))
+      expect(all).toHaveLength(4)
+      const nextMessages = JSON.stringify(all[3]!.messages)
+      expect(nextMessages).toContain("KEEP_THIS_PROGRESS_PROMPT")
+      expect(nextMessages).toContain("Reading note")
+      expect(nextMessages).toContain("Continue after progress")
+    } finally {
+      await rm(folder, { recursive: true, force: true })
+    }
   })
 
   it("withdraws a pending message back to the composer", async () => {

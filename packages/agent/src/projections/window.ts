@@ -65,6 +65,11 @@ export const WindowSummary = Schema.Struct({
 })
 export type WindowSummary = typeof WindowSummary.Type
 
+const ActiveTurn = Schema.Struct({
+  startEntryCount: Schema.Number,
+  hadAssistantProgress: Schema.Boolean,
+})
+
 export const WindowState = Schema.Struct({
   mode: AgentMode,
   entries: Schema.Array(WindowEntry),
@@ -86,6 +91,7 @@ export const WindowState = Schema.Struct({
   note: Schema.Option(Schema.String),
   forcedCompaction: Schema.Boolean,
   summarizing: Schema.Option(CompactionId),
+  activeTurn: Schema.Option(ActiveTurn),
 })
 export type WindowState = typeof WindowState.Type
 
@@ -170,6 +176,9 @@ const stepEntry = (step: NonNullable<Option.Option.Value<WindowState["step"]>>):
   ...step,
 })
 
+const markAssistantProgress = (activeTurn: WindowState["activeTurn"]): WindowState["activeTurn"] =>
+  Option.map(activeTurn, (turn) => (turn.hadAssistantProgress ? turn : { ...turn, hadAssistantProgress: true }))
+
 const STOPPED_NOTE = "The user stopped the previous turn."
 const SHUTDOWN_NOTE = "Magnitude closed before the previous turn finished."
 
@@ -234,8 +243,15 @@ export const Window = AgentEngine.Projection.singleton({
     note: Option.none(),
     forcedCompaction: false,
     summarizing: Option.none(),
+    activeTurn: Option.none(),
   } as WindowState,
   handlers: (on) => [
+    on.event("turn_started", ({ state }) =>
+      Projection.set<WindowState>({
+        ...state,
+        activeTurn: Option.some({ startEntryCount: state.entries.length, hadAssistantProgress: false }),
+      }),
+    ),
     on.event("message_sent", ({ event, state }) =>
       Projection.set<WindowState>({
         ...state,
@@ -309,7 +325,11 @@ export const Window = AgentEngine.Projection.singleton({
       const remainingCalls = state.openCalls.filter((call) => call.callId !== event.callId)
       const flushed = Option.match(state.step, {
         onNone: () => state,
-        onSome: (step) => ({ ...added(state, [stepEntry(step)]), step: Option.none() }),
+        onSome: (step) => ({
+          ...added(state, [stepEntry(step)]),
+          step: Option.none(),
+          activeTurn: markAssistantProgress(state.activeTurn),
+        }),
       })
       if (meta === undefined) {
         return Projection.set<WindowState>({ ...flushed, openCalls: remainingCalls })
@@ -345,14 +365,61 @@ export const Window = AgentEngine.Projection.singleton({
             onSome: (step) =>
               step.text.length === 0 && step.reasoning.length === 0 && step.toolCalls.length === 0
                 ? { ...reported, step: Option.none(), openCalls: [] }
-                : { ...added(reported, [stepEntry(step)]), step: Option.none(), openCalls: [] },
+                : {
+                    ...added(reported, [stepEntry(step)]),
+                    step: Option.none(),
+                    openCalls: [],
+                    activeTurn: markAssistantProgress(reported.activeTurn),
+                  },
           })
       const forcedCompaction = event.outcome._tag === "failed" && exceedsContext(event.outcome.failure)
       return Projection.set<WindowState>({ ...ended, forcedCompaction })
     }),
     // A forced compaction ends with the turn that needed it, so the next message always gets a step.
+    // If a turn fails with `compaction_failed` before any assistant progress, roll back its unaccepted
+    // user entries from the prompt window (while Transcript retains them) so follow-up messages recover.
     on.event("turn_ended", ({ event, state }) => {
-      const ended: WindowState = { ...state, forcedCompaction: false }
+      const rollbackUnacceptedUsers =
+        event.outcome._tag === "failed"
+        && event.outcome.reason === "compaction_failed"
+        && Option.isSome(state.activeTurn)
+        && !state.activeTurn.value.hadAssistantProgress
+
+      let entries = state.entries
+      let tokensSinceReport = state.tokensSinceReport
+      if (rollbackUnacceptedUsers) {
+        const startIdx = compactionStartIndex(state)
+        const floor = Math.max(state.activeTurn.value.startEntryCount, startIdx)
+        const kept: WindowEntry[] = []
+        let removedChars = 0
+        for (let i = 0; i < state.entries.length; i++) {
+          const entry = state.entries[i]!
+          if (i >= floor && entry._tag === "user") {
+            removedChars += charsOf(entry)
+            continue
+          }
+          kept.push(entry)
+        }
+        entries = kept
+        if (Option.isNone(state.promptTokens)) {
+          const summaryTokens = Option.match(state.summary, {
+            onNone: () => 0,
+            onSome: ({ content }) => tokensOfChars(content.reduce((sum, b) => sum + contentBlockChars(b), 0)),
+          })
+          const tailChars = kept.slice(startIdx).reduce((sum, entry) => sum + charsOf(entry), 0)
+          tokensSinceReport = summaryTokens + tokensOfChars(tailChars)
+        } else {
+          tokensSinceReport = Math.max(0, state.tokensSinceReport - tokensOfChars(removedChars))
+        }
+      }
+
+      const ended: WindowState = {
+        ...state,
+        entries,
+        tokensSinceReport,
+        forcedCompaction: false,
+        activeTurn: Option.none(),
+      }
       if (event.outcome._tag !== "interrupted") return Projection.set<WindowState>(ended)
       return Projection.set<WindowState>({
         ...ended,
@@ -389,6 +456,10 @@ export const Window = AgentEngine.Projection.singleton({
         summary: Option.some({ through: event.outcome.through, content: event.outcome.summary }),
         promptTokens: Option.none(),
         tokensSinceReport: tokensOfChars(summaryChars) + tokensOfChars(tailChars),
+        activeTurn: Option.map(state.activeTurn, (turn) => ({
+          ...turn,
+          startEntryCount: Math.max(turn.startEntryCount, nextIndex.value),
+        })),
       })
     }),
   ],
@@ -537,18 +608,25 @@ export const estimatedPromptTokens = (state: WindowState, prefixTokens: number) 
   state.tokensSinceReport +
   tokensOfChars(state.pending.reduce((sum, message) => sum + charsOf({ _tag: "user", ...message }), 0))
 
-/**
- * The conversation as the summary request carries it, within `budget` estimated tokens: whole when it
- * fits (preserving KV prefix cache); otherwise the oldest tool results give way to a short placeholder
- * until it fits. Entries keep their IDs and positions, so `CompactionThrough` resolves identically.
- */
-export const fitForSummary = (state: WindowState, budget: number): WindowState => {
+/** Estimated tokens currently carried in the visible summary window (active summary + visible entries). */
+export const summaryWindowTokens = (state: WindowState): number => {
   const from = compactionStartIndex(state)
   const summaryTokens = Option.match(state.summary, {
     onNone: () => 0,
     onSome: ({ content }) => tokensOfChars(content.reduce((sum, b) => sum + contentBlockChars(b), 0)),
   })
-  let total = summaryTokens + state.entries.slice(from).reduce((sum, entry) => sum + entryTokens(entry), 0)
+  return summaryTokens + state.entries.slice(from).reduce((sum, entry) => sum + entryTokens(entry), 0)
+}
+
+/**
+ * The conversation as the summary request carries it, within `budget` estimated tokens: whole when it
+ * fits (preserving KV prefix cache); otherwise the oldest tool results give way to a short placeholder
+ * until it fits, followed by oversized user messages if still above budget. Entries keep their IDs
+ * and positions, so `CompactionThrough` resolves identically.
+ */
+export const fitForSummary = (state: WindowState, budget: number): WindowState => {
+  const from = compactionStartIndex(state)
+  let total = summaryWindowTokens(state)
   if (total <= budget) return state
   const entries = [...state.entries]
   for (let index = from; index < entries.length && total > budget; index++) {
@@ -568,8 +646,36 @@ export const fitForSummary = (state: WindowState, budget: number): WindowState =
         details: Option.none(),
       },
     }
-    total -= entryTokens(entry) - entryTokens(removed)
-    entries[index] = removed
+    const delta = entryTokens(entry) - entryTokens(removed)
+    if (delta > 0) {
+      total -= delta
+      entries[index] = removed
+    }
+  }
+  for (let index = from; index < entries.length && total > budget; index++) {
+    const entry = entries[index]!
+    if (entry._tag !== "user") continue
+    const sizeKb = Math.max(1, Math.ceil(charsOf(entry) / 1024))
+    const preview = entry.parts
+      .filter((part): part is Extract<UserPart, { _tag: "text" }> => part._tag === "text")
+      .map((part) => part.text)
+      .join("\n")
+      .slice(0, 200)
+      .trimEnd()
+    const note = `[This message (${sizeKb} KB) was abbreviated so the conversation fits for its summary.]`
+    const abbreviated: WindowEntry = {
+      _tag: "user",
+      messageId: entry.messageId,
+      parts: [{
+        _tag: "text",
+        text: preview.length > 0 ? `${preview}\n${note}` : note,
+      }],
+    }
+    const delta = entryTokens(entry) - entryTokens(abbreviated)
+    if (delta > 0) {
+      total -= delta
+      entries[index] = abbreviated
+    }
   }
   return { ...state, entries }
 }

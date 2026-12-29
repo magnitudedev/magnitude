@@ -55,6 +55,7 @@ import {
   fitForSummary,
   selectCompactionThrough,
   sliceForCompaction,
+  summaryWindowTokens,
   validateCompactionThrough,
   visibleEntries,
   Window,
@@ -525,7 +526,7 @@ const runCompaction = (args: {
     })
 
     // Slice strictly at `through` BEFORE building the summary request so retained tail entries are never summarized.
-    const summarize = (budget: number) => Effect.gen(function* () {
+    const summarize = (windowForSummary: WindowState) => Effect.gen(function* () {
       const request = yield* buildRequest({
         host: args.host,
         toolsJson: args.toolsJson,
@@ -533,7 +534,7 @@ const runCompaction = (args: {
         model: args.config.model,
         capabilities: args.config.capabilities,
         params: { ...args.config.params, reasoningEffort: Option.none() },
-        window: fitForSummary(summaryWindow.value, budget),
+        window: windowForSummary,
         skills,
         sessionDirectory: args.current.directory,
         extra: [{ role: "user", content: COMPACTION_INSTRUCTION }],
@@ -546,10 +547,18 @@ const runCompaction = (args: {
       return yield* callModel(request, { id: `compaction:${compactionId}`, model: args.config.model }, progress)
     })
 
-    let outcome = yield* args.restore(summarize(summaryBudget)).pipe(Effect.exit)
+    const initialWindow = fitForSummary(summaryWindow.value, summaryBudget)
+    let outcome = yield* args.restore(summarize(initialWindow)).pipe(Effect.exit)
     if (outcome._tag === "Success" && (outcome.value._tag === "failed" || outcome.value.result.text.trim().length === 0)) {
       const tooLong = outcome.value._tag === "failed" && exceedsContext(outcome.value.failure)
-      outcome = yield* args.restore(summarize(tooLong ? summaryBudget / 2 : summaryBudget)).pipe(Effect.exit)
+      if (tooLong) {
+        const reducedWindow = fitForSummary(summaryWindow.value, summaryBudget / 2)
+        if (summaryWindowTokens(reducedWindow) < summaryWindowTokens(initialWindow)) {
+          outcome = yield* args.restore(summarize(reducedWindow)).pipe(Effect.exit)
+        }
+      } else {
+        outcome = yield* args.restore(summarize(initialWindow)).pipe(Effect.exit)
+      }
     }
 
     yield* args.update(ActivityAmbient, Option.some({ _tag: "compacting", active: false, phase: Option.none() }))

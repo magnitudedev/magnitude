@@ -70,6 +70,7 @@ const baseWindow = (entries: ReadonlyArray<WindowEntry>): WindowState => ({
   note: Option.none(),
   forcedCompaction: false,
   summarizing: Option.none(),
+  activeTurn: Option.none(),
 })
 
 describe("request.ts deterministic rendering invariants", () => {

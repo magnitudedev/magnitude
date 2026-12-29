@@ -159,6 +159,7 @@ const baseWindow = (entries: ReadonlyArray<WindowEntry>): WindowState => ({
   note: Option.none(),
   forcedCompaction: false,
   summarizing: Option.none(),
+  activeTurn: Option.none(),
 })
 
 const imageFile = (id: string, width: number | undefined, height: number | undefined, bytes = 200_000, mediaType = "image/png"): StoredFile => ({
