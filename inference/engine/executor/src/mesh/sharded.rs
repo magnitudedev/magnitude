@@ -17396,18 +17396,33 @@ impl ShardedMeshExecutor {
     /// `DeviceLedgers::reclaim`, and poll streamed banks with growth disabled
     /// so pressure relief never triggers bank expansion.
     pub fn reclaim_under_pressure(&mut self) -> u64 {
+        self.reclaim_under_pressure_with_standing(&|| crate::CompletionWake::new(|| {}))
+            .0
+    }
+
+    /// Like [`Self::reclaim_under_pressure`], forwarding `make_wake` into the
+    /// no-growth streamed-bank poll (`poll_streamed_banks_inner(..., false)`)
+    /// and returning `(reclaimed_bytes, standing)` so the worker can update
+    /// `bank_standing` and wake immediately while async bank shrinks finish.
+    pub fn reclaim_under_pressure_with_standing(
+        &mut self,
+        make_wake: &dyn Fn() -> crate::CompletionWake,
+    ) -> (u64, crate::MemoryStanding) {
         if self.quarantined {
-            return 0;
+            return (0, crate::MemoryStanding::Settled);
         }
         let mut returned = self.reclaim_idle_caches_in_scope(None, None);
-        if self.has_any_streamed_bank {
+        let standing = if self.has_any_streamed_bank {
             returned = returned.saturating_add(self.reclaim_streamed_banks_for(256 << 20).0);
             if returned == 0 {
-                returned = returned.saturating_add(self.reclaim_streamed_host_tiers_for(256 << 20));
+                returned =
+                    returned.saturating_add(self.reclaim_streamed_host_tiers_for(256 << 20));
             }
-            let _ = self.poll_streamed_banks_inner(&|| crate::CompletionWake::new(|| {}), false);
-        }
-        returned
+            self.poll_streamed_banks_inner(make_wake, false)
+        } else {
+            crate::MemoryStanding::Settled
+        };
+        (returned, standing)
     }
 
     /// Reclaim idle VRAM on rank 0 only (for rank-0-resident drafter and vision
