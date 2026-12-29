@@ -546,9 +546,10 @@ impl Executor {
     pub fn fills_beside_compute(&self) -> bool {
         self.backend().fills_beside_compute() && self.has_side_queue
     }
-    /// Whether this executor runs under Windows WDDM (`cuDeviceGetLuid`
-    /// returns `Some` on CUDA; always false on Linux, Windows TCC, and
-    /// non-CUDA backends).
+    /// Whether this executor runs under Windows WDDM: a non-CPU GPU whose
+    /// backend reports an adapter LUID matched to a Windows DXGI adapter in
+    /// `Reports::adapters` (always false on Linux including WSL2, macOS,
+    /// Windows TCC, and CPU).
     pub fn is_wddm(&self) -> bool {
         self.wddm
     }
