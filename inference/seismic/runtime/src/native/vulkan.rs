@@ -1157,6 +1157,14 @@ impl QueueSubmission {
         }
     }
 
+    fn ended(&self) -> Result<(), ExecutionError> {
+        match self {
+            Self::Measured(submission) => submission.ended(),
+            Self::Timed(submission) => submission.ended(),
+            Self::Unmeasured(submission) => submission.ended(),
+        }
+    }
+
     fn handed(&self) -> Option<(std::time::Instant, std::time::Instant)> {
         match self {
             Self::Measured(submission) => submission.handed(),
@@ -1575,6 +1583,23 @@ impl VulkanSubmission {
                     submission.finish()?;
                 }
                 self.observe()?;
+                Ok(())
+            }
+            VulkanSubmissionKind::Fill { queue, value, .. } => {
+                while !queue.wait(*value, std::time::Duration::from_secs(1))? {}
+                Ok(())
+            }
+        }
+    }
+
+    /// Wait for every handed-over device submission through this batch to end,
+    /// ignoring transient refusals of unissued batches that never ran.
+    pub(crate) fn ended(&self) -> Result<(), ExecutionError> {
+        match &self.kind {
+            VulkanSubmissionKind::Compute { submissions, .. } => {
+                for submission in submissions {
+                    submission.ended()?;
+                }
                 Ok(())
             }
             VulkanSubmissionKind::Fill { queue, value, .. } => {

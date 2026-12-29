@@ -1378,7 +1378,9 @@ fn vulkan_sited_devicecoherent_and_polaris_radv_iq3xxs_formation() {
 /// - zero `OpFunctionCall` instructions,
 /// - zero `OpCapability Float16`,
 /// - zero `WorkgroupMemoryExplicitLayoutKHR` on single-view/shared-free kernels,
-/// - at most one return per function when `maximal_reconvergence` is enabled.
+/// - at most one return per function when `maximal_reconvergence` is enabled,
+/// - zero vector-typed or non-`OpConstant`-mask `OpGroupNonUniformShuffleXor`
+///   instructions across every formed `dense_expand_gemv*` module.
 #[test]
 fn vulkan_adreno_x2_90_dense_expand_and_gated_delta_step_form() {
     use seismic::coverage::{form_requests_on, Configuration, Formation, Forming, Target, Verdict};
@@ -1436,6 +1438,7 @@ fn vulkan_adreno_x2_90_dense_expand_and_gated_delta_step_form() {
             const OP_TYPE_INT: u32 = 21;
             const OP_TYPE_VECTOR: u32 = 23;
             const OP_TYPE_FUNCTION: u32 = 33;
+            const OP_CONSTANT: u32 = 43;
             const OP_FUNCTION: u32 = 54;
             const OP_FUNCTION_END: u32 = 56;
             const OP_FUNCTION_CALL: u32 = 57;
@@ -1445,6 +1448,7 @@ fn vulkan_adreno_x2_90_dense_expand_and_gated_delta_step_form() {
             const OP_CONVERT_U_TO_F: u32 = 112;
             const OP_RETURN: u32 = 253;
             const OP_RETURN_VALUE: u32 = 254;
+            const OP_GROUP_NON_UNIFORM_SHUFFLE_XOR: u32 = 346;
             const DEC_ALIASED: u32 = 20;
             const STORAGE_WORKGROUP: u32 = 4;
             const CAP_FLOAT16: u32 = 9;
@@ -1493,6 +1497,11 @@ fn vulkan_adreno_x2_90_dense_expand_and_gated_delta_step_form() {
                 let mut aliased_ids = std::collections::HashSet::new();
                 let mut int8_types = std::collections::HashSet::new();
                 let mut int8_values = std::collections::HashSet::new();
+                let mut vector_types = std::collections::HashSet::new();
+                let mut constant_ids = std::collections::HashSet::new();
+                let mut shuffle_xor_total = 0usize;
+                let mut shuffle_xor_vec = 0usize;
+                let mut shuffle_xor_non_const_mask = 0usize;
                 let mut has_wmel = false;
                 while at < module.len() {
                     let words = (module[at] >> 16) as usize;
@@ -1512,8 +1521,14 @@ fn vulkan_adreno_x2_90_dense_expand_and_gated_delta_step_form() {
                         OP_TYPE_INT if words >= 4 && module[at + 2] == 8 => {
                             int8_types.insert(module[at + 1]);
                         }
-                        OP_TYPE_VECTOR if words >= 4 && int8_types.contains(&module[at + 2]) => {
-                            int8_types.insert(module[at + 1]);
+                        OP_TYPE_VECTOR if words >= 4 => {
+                            vector_types.insert(module[at + 1]);
+                            if int8_types.contains(&module[at + 2]) {
+                                int8_types.insert(module[at + 1]);
+                            }
+                        }
+                        OP_CONSTANT if words >= 3 => {
+                            constant_ids.insert(module[at + 2]);
                         }
                         OP_TYPE_FUNCTION => function_types += 1,
                         OP_FUNCTION => {
@@ -1528,6 +1543,15 @@ fn vulkan_adreno_x2_90_dense_expand_and_gated_delta_step_form() {
                         }
                         OP_VARIABLE if words >= 4 && module[at + 3] == STORAGE_WORKGROUP => {
                             workgroup_var_ids.push(module[at + 2]);
+                        }
+                        OP_GROUP_NON_UNIFORM_SHUFFLE_XOR if words >= 6 => {
+                            shuffle_xor_total += 1;
+                            if vector_types.contains(&module[at + 1]) {
+                                shuffle_xor_vec += 1;
+                            }
+                            if !constant_ids.contains(&module[at + 5]) {
+                                shuffle_xor_non_const_mask += 1;
+                            }
                         }
                         OP_CONVERT_S_TO_F | OP_CONVERT_U_TO_F
                             if words >= 4 && int8_values.contains(&module[at + 3]) =>
@@ -1547,7 +1571,7 @@ fn vulkan_adreno_x2_90_dense_expand_and_gated_delta_step_form() {
                 }
                 let workgroup_vars = workgroup_var_ids.len();
                 eprintln!(
-                    "[{label}] {}: words={} insts={} fns={} fn_types={} calls={} wg_vars={} wmel={} max_returns={}",
+                    "[{label}] {}: words={} insts={} fns={} fn_types={} calls={} wg_vars={} wmel={} max_returns={} shuf_xor={}(vec={},dyn={})",
                     entry.symbol,
                     module.len(),
                     inst_count,
@@ -1556,7 +1580,10 @@ fn vulkan_adreno_x2_90_dense_expand_and_gated_delta_step_form() {
                     function_calls,
                     workgroup_vars,
                     has_wmel,
-                    max_returns
+                    max_returns,
+                    shuffle_xor_total,
+                    shuffle_xor_vec,
+                    shuffle_xor_non_const_mask
                 );
                 if function_calls != 0 {
                     return Verdict::Failed(format!(
@@ -1592,6 +1619,26 @@ fn vulkan_adreno_x2_90_dense_expand_and_gated_delta_step_form() {
                         "[{label}] {} has {max_returns} returns in a function (expected <= 1 under merge_maximal_reconvergence_returns)",
                         entry.symbol
                     ));
+                }
+                if entry.symbol.starts_with("dense_expand_gemv") {
+                    if shuffle_xor_total == 0 {
+                        return Verdict::Failed(format!(
+                            "[{label}] {} expected scalar OpGroupNonUniformShuffleXor instructions, found 0",
+                            entry.symbol
+                        ));
+                    }
+                    if shuffle_xor_vec != 0 {
+                        return Verdict::Failed(format!(
+                            "[{label}] {} emitted {shuffle_xor_vec} vector OpGroupNonUniformShuffleXor instruction(s) (expected 0; #688)",
+                            entry.symbol
+                        ));
+                    }
+                    if shuffle_xor_non_const_mask != 0 {
+                        return Verdict::Failed(format!(
+                            "[{label}] {} emitted {shuffle_xor_non_const_mask} OpGroupNonUniformShuffleXor instruction(s) with non-OpConstant mask (expected 0; #688)",
+                            entry.symbol
+                        ));
+                    }
                 }
             }
             Verdict::Formed
@@ -7024,6 +7071,150 @@ fn issue_724_repack_weight_all_formats_form_under_inline_calls() {
         requests.len(),
         failed.join("\n")
     );
+}
+
+/// Regression check for Issue #978:
+/// On Wave64 GPUs (e.g. AMD Vega LLPC, both without and with
+/// `VK_KHR_shader_maximal_reconvergence`), `attention_prefill` with `KS > 0`
+/// (DeepSeek V4.1 Flash: `A=bf16`, stored-key `CodecSpec { key: Dense { dtype: BF16 },
+/// key_width: 512, value: Key, packing: 1 }`, `KV=1, G=64, W=512, VK=1, KS=512`)
+/// must form `attention_prefill_picks` cleanly and pass the Vulkan kernel
+/// contract (`uniformity::check`) and `spirv-val`. Previously, the lane-varying
+/// `if (!_ppk_live) return;` inside `PREFILL_PICKS_INLINE`'s `do { ... } while (false)`
+/// turned the macro wrapper into a lane-varying loop construct around
+/// `REDUCE_SUBGROUP_SUM_F32_INLINE`.
+#[test]
+fn issue_978_wave64_attention_prefill_picks_forms_for_amd_vega() {
+    use seismic::coverage::{form_requests_on, Configuration, Formation, Forming, Target, Verdict};
+    use std::collections::BTreeSet;
+    use std::sync::Mutex;
+
+    const AMD_VEGA_LLPC_NO_MR: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
+        subgroup_lanes: 64,
+        float16: true,
+        matrix: false,
+        matrix_hardware: false,
+        wide_accumulators: false,
+        mixed_dot: false,
+        rounding_rte_32: true,
+        denorm_preserve_32: true,
+        subgroup_uniform_control_flow: true,
+        maximal_reconvergence: false,
+        merge_maximal_reconvergence_returns: false,
+        inline_calls: seismic_vulkan::InlineCalls::None,
+        ..seismic_vulkan::FormationTarget::FLOOR
+    };
+    const AMD_VEGA_LLPC_MR: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
+        maximal_reconvergence: true,
+        merge_maximal_reconvergence_returns: true,
+        ..AMD_VEGA_LLPC_NO_MR
+    };
+    assert!(AMD_VEGA_LLPC_NO_MR.consistent());
+    assert!(AMD_VEGA_LLPC_MR.consistent());
+
+    struct Wave64PicksVerifier {
+        formed: Mutex<BTreeSet<(String, String)>>,
+    }
+
+    impl Forming for Wave64PicksVerifier {
+        fn form(&self, formation: Formation<'_>) -> Verdict {
+            let Target::Vulkan(facts) = formation.target else {
+                return Verdict::Failed("expected Vulkan target".into());
+            };
+            let label = if facts.maximal_reconvergence {
+                "W64_VEGA_MR"
+            } else {
+                "W64_VEGA_NO_MR"
+            };
+            for entry in &formation.program.entries {
+                let module = match seismic_vulkan::formation::form(
+                    &formation.program.text,
+                    entry,
+                    facts.environment(),
+                ) {
+                    Ok(module) => module,
+                    Err(error) => {
+                        return Verdict::Failed(format!("[{label}] {}: {error}", entry.symbol));
+                    }
+                };
+                if let Err(error) = seismic_vulkan::formation::validate(&module) {
+                    return Verdict::Failed(format!(
+                        "[{label}] {} failed spirv-val: {error}",
+                        entry.symbol
+                    ));
+                }
+                self.formed
+                    .lock()
+                    .unwrap()
+                    .insert((label.to_string(), entry.symbol.clone()));
+            }
+            Verdict::Formed
+        }
+    }
+
+    let module = magnitude_kernels::module().unwrap();
+    let toolchain = Toolchain::open(BackendName::Vulkan).expect("Vulkan forms on every host");
+    // DeepSeek V4.1 Flash window-MLA attention with compressed top-k picks:
+    // A=bf16, CodecSpec { key: Dense { dtype: BF16 }, key_width: 512, value: Key, packing: 1 },
+    // KV=1, G=64, W=2*P+S=512 (P=32, S=448), VK=1, KS=512.
+    let requests = vec![request(
+        "attention_prefill",
+        &[("A", Element::bf16())],
+        &[
+            ("KV", 1),
+            ("G", 64),
+            ("P", 32),
+            ("S", 448),
+            ("I", 0),
+            ("U", 0),
+            ("F", 1),
+            ("NQ", 0),
+            ("N", 1),
+            ("NV", 0),
+            ("B", 0),
+            ("SK", 1),
+            ("RA", 0),
+            ("RT", 0),
+            ("RO", 0),
+            ("VK", 1),
+            ("KR", 1),
+            ("AB", 0),
+            ("KS", 512),
+        ],
+    )];
+
+    let verifier = Wave64PicksVerifier {
+        formed: Mutex::new(BTreeSet::new()),
+    };
+    let results = form_requests_on(
+        &module,
+        &toolchain,
+        &verifier,
+        &requests,
+        &[
+            Configuration::Vulkan(AMD_VEGA_LLPC_NO_MR),
+            Configuration::Vulkan(AMD_VEGA_LLPC_MR),
+        ],
+        &Progress::default(),
+    );
+    let failed: Vec<_> = requests
+        .iter()
+        .zip(results)
+        .filter_map(|(r, res)| res.err().map(|e| format!("{r}: {e:?}")))
+        .collect();
+    assert!(
+        failed.is_empty(),
+        "Wave64 KS=512 attention_prefill failed:\n{}",
+        failed.join("\n")
+    );
+
+    let formed = verifier.formed.lock().unwrap();
+    for mode in ["W64_VEGA_NO_MR", "W64_VEGA_MR"] {
+        assert!(
+            formed.contains(&(mode.to_string(), "attention_prefill_picks".to_string())),
+            "[{mode}] expected `attention_prefill_picks` to be formed; saw {formed:?}"
+        );
+    }
 }
 
 /// Regression check: Dual-Bank `EQ5..EQ8` and legacy `EQ6_LEGACY`/`EQ8_LEGACY` packet

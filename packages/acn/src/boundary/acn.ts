@@ -144,6 +144,8 @@ export const AcnBoundaryLive = AcnRpcGroup.toLayer(Effect.gen(function* () {
       SetMaxToolCallsPerTurn: ({ maxToolCallsPerTurn }) => observeRpcDefects("SetMaxToolCallsPerTurn", serverSettings.setMaxToolCallsPerTurn(maxToolCallsPerTurn)),
       GetChatInstructions: () => observeRpcDefects("GetChatInstructions", serverSettings.chatInstructions),
       SetChatInstructions: ({ instructions }) => observeRpcDefects("SetChatInstructions", serverSettings.setChatInstructions(instructions)),
+      GetChatFontSize: () => observeRpcDefects("GetChatFontSize", serverSettings.chatFontSize),
+      SetChatFontSize: ({ chatFontSize }) => observeRpcDefects("SetChatFontSize", serverSettings.setChatFontSize(chatFontSize)),
       GetOnboarding: () => observeRpcDefects("GetOnboarding", serverSettings.onboarding),
       CompleteOnboarding: () => observeRpcDefects("CompleteOnboarding", serverSettings.completeOnboarding.pipe(Effect.as({}))),
 
@@ -256,6 +258,18 @@ export const AcnBoundaryLive = AcnRpcGroup.toLayer(Effect.gen(function* () {
         observeRpcDefects(
           "SetModelContext",
           customModelCommands.setModelContext(modelId, context),
+        ),
+
+      GetModelSampling: ({ modelId }) =>
+        observeRpcDefects(
+          "GetModelSampling",
+          customModelCommands.getModelSampling(modelId),
+        ),
+
+      SetModelSampling: ({ modelId, sampling }) =>
+        observeRpcDefects(
+          "SetModelSampling",
+          customModelCommands.setModelSampling(modelId, sampling),
         ),
 
       HideModel: ({ modelId }) =>

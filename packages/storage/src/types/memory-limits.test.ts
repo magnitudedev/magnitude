@@ -19,6 +19,8 @@ describe("memoryLimits config schema and helpers", () => {
       autoDownloadUpdates: Option.none(),
       pinnedVersion: Option.none(),
       appearance: Option.none(),
+      uiZoom: Option.none(),
+      chatFontSize: Option.none(),
       modelsDirectory: Option.none(),
       devices: Option.none(),
       modelIdleTimeoutMinutes: Option.none(),

@@ -292,22 +292,22 @@ export function buildMemoryLimitsPayload(
       nextHost = updated.maxBytes === undefined && updated.reserveBytes === undefined ? undefined : updated
     } else {
       const updated: { maxBytes?: number; reserveBytes?: number } = { ...(nextVram ?? {}) }
+      // Single-GPU slider writes to `vram`; migrate any per-device `reserveBytes` and remove
+      // the per-device entry completely so it cannot shadow `vram.maxBytes` under whole-struct
+      // `devices[id] ?? vram` precedence.
+      if (meta.physicalDeviceId && nextDevices[meta.physicalDeviceId]) {
+        const devReserve = nextDevices[meta.physicalDeviceId]?.reserveBytes
+        if (devReserve !== undefined && devReserve > 0 && updated.reserveBytes === undefined) {
+          updated.reserveBytes = devReserve
+        }
+        delete nextDevices[meta.physicalDeviceId]
+      }
       if (clamped === null) {
         delete updated.maxBytes
       } else {
         updated.maxBytes = clamped
       }
       nextVram = updated.maxBytes === undefined && updated.reserveBytes === undefined ? undefined : updated
-      // Clear any stale single-GPU per-device override when edited via the single-GPU slider.
-      if (meta.physicalDeviceId && nextDevices[meta.physicalDeviceId]) {
-        const devCopy: { maxBytes?: number; reserveBytes?: number } = { ...nextDevices[meta.physicalDeviceId] }
-        delete devCopy.maxBytes
-        if (devCopy.reserveBytes === undefined) {
-          delete nextDevices[meta.physicalDeviceId]
-        } else {
-          nextDevices[meta.physicalDeviceId] = devCopy
-        }
-      }
     }
   }
 

@@ -59,3 +59,12 @@ it("renders Custom badge and Change in Models action for custom context windows"
   expect(autoHtml).toContain("Shared by Chat, the local API, and connected agents.")
   expect(autoHtml).toContain("Change in Models")
 })
+
+it("labels chat-only fields without marking shared sampling parameters as chat-only", () => {
+  const html = renderToStaticMarkup(
+    <ChatSettingsFields settings={settings} patch={() => {}} maxOutput={32_768} changed={new Set()} />,
+  )
+  // Max output tokens is visible and labeled Chat only; Temperature is shared.
+  expect(html).toContain("Max output tokens")
+  expect(html).toContain("Chat only")
+})

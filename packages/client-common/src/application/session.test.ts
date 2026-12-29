@@ -74,6 +74,7 @@ describe("host actions", () => {
       Layer.provide(Layer.succeed(ApplicationHost, {
         window: Option.none(),
         appearance: { read: Effect.succeed("system" as const), save: () => Effect.void },
+        zoom: Option.none(),
         shell: Option.some({
           actions: Stream.concat(Stream.fromIterable(actions), Stream.execute(Deferred.succeed(delivered, undefined))),
           presentModel: () => Effect.void,

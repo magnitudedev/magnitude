@@ -54,6 +54,7 @@ import {
   type ModelId,
   type ModelLocation,
   type ModelLocationError,
+  type SamplingDefaults,
 } from "@magnitudedev/acn-protocol"
 import { formatContextArgument } from "@magnitudedev/utils"
 import {
@@ -70,6 +71,7 @@ import {
   addedModel,
   configuredContextChoice,
   configuredDrafter,
+  configuredSamplingDefaults,
   CustomModels,
   drafterSettingReference,
   isHidden,
@@ -77,6 +79,7 @@ import {
   withContextChoice,
   withDrafterChoice,
   withLocationEnabled,
+  withSamplingDefaults,
 } from "./custom-models"
 import { CustomModelReconciler } from "./custom-model-reconciler"
 import {
@@ -160,6 +163,13 @@ export interface CustomModelCommandsApi {
     modelId: ModelId,
     context: ContextChoice,
   ) => Effect.Effect<{ readonly context: ContextChoice }, CustomModelMutationError>
+  readonly getModelSampling: (
+    modelId: ModelId,
+  ) => Effect.Effect<{ readonly sampling: SamplingDefaults }, CustomModelMutationError>
+  readonly setModelSampling: (
+    modelId: ModelId,
+    sampling: SamplingDefaults,
+  ) => Effect.Effect<{ readonly sampling: SamplingDefaults }, CustomModelMutationError>
   readonly hide: (modelId: ModelId) => Effect.Effect<void, LocalModelMutationFailed>
   readonly unhide: (modelId: ModelId) => Effect.Effect<void, LocalModelMutationFailed>
   readonly addFolder: (path: string) => Effect.Effect<void, ModelLocationError>
@@ -1110,6 +1120,23 @@ export const makeCustomModelCommandsLive = (
         withContextChoice(config, modelId, context)] as const))
       yield* settle
       return { context }
+    }).pipe(Effect.catchAll(toMutation)),
+
+    getModelSampling: (requested) => Effect.gen(function* () {
+      const row = yield* rowFor(requested)
+      if (Option.isNone(row)) return yield* notFound(requested)
+      const config = yield* customModels.get
+      return { sampling: configuredSamplingDefaults(config, row.value.modelId) }
+    }).pipe(Effect.catchAll(toMutation)),
+
+    setModelSampling: (requested, sampling) => Effect.gen(function* () {
+      const row = yield* rowFor(requested)
+      if (Option.isNone(row)) return yield* notFound(requested)
+      const modelId = row.value.modelId
+      yield* customModels.modify((config) => Effect.succeed([undefined,
+        withSamplingDefaults(config, modelId, sampling)] as const))
+      yield* reconciler.push
+      return { sampling }
     }).pipe(Effect.catchAll(toMutation)),
 
     hide: (requested) => Effect.gen(function* () {

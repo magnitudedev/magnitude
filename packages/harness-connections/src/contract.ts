@@ -146,6 +146,8 @@ export interface HarnessConnector {
   readonly configurationFiles: ReadonlyArray<string>
   readonly detect: (searchPath: string) => Effect.Effect<Option.Option<HarnessInstallation>, never, CommandExecutor.CommandExecutor>
   readonly selectedModel: Effect.Effect<Option.Option<ProviderModelId>, unknown, FileSystem.FileSystem | Path.Path>
+  /** Whether the user's own endpoint is where Magnitude's was, for a harness that has one place for both. */
+  readonly takenOver?: Effect.Effect<boolean, unknown, FileSystem.FileSystem | Path.Path>
   readonly connect: (
     spec: HarnessConnectionSpec,
   ) => Effect.Effect<

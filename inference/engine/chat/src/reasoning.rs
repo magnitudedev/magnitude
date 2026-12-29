@@ -8,7 +8,7 @@ use std::{
     sync::Arc,
 };
 
-pub const DETECTOR: &str = "v4-reasoning-2";
+pub const DETECTOR: &str = "v4-reasoning-3";
 pub const CONTROLS: &[&str] = &[
     "enable_thinking",
     "thinking",
@@ -311,6 +311,38 @@ struct EffortPolicy {
     rejected: bool,
     fallback: bool,
 }
+enum EffortProbe {
+    Admitted(Observed),
+    Fallback(Observed),
+    None,
+}
+fn has_thinking_signal(outcomes: &Outcomes) -> bool {
+    outcomes.iter().flatten().any(|s| {
+        s.thinking || s.prompt.contains("<think>") || s.prompt.contains("<reasoning>")
+    })
+}
+/// Pick the unique canonical effort represented by a silent shared fallback.
+///
+/// When a shared-fallback template routes its default to the fallback branch
+/// without naming that effort in the rendered output, the default is uniquely
+/// identified when either only one canonical effort in `EFFORTS` falls into the
+/// fallback, or exactly one fallback effort lies strictly between the lowest
+/// and highest admitted efforts in the ordinal scale.
+fn select_silent_fallback_default(
+    admitted: &[Observed],
+    mut fallback_options: Vec<Observed>,
+) -> Option<Observed> {
+    if fallback_options.len() == 1 {
+        return fallback_options.pop();
+    }
+    let min_rank = admitted.iter().filter_map(|(m, _)| rank(&m.effort)).min()?;
+    let max_rank = admitted.iter().filter_map(|(m, _)| rank(&m.effort)).max()?;
+    let mut interior = fallback_options
+        .into_iter()
+        .filter(|(m, _)| rank(&m.effort).is_some_and(|r| r > min_rank && r < max_rank));
+    let candidate = interior.next()?;
+    interior.next().is_none().then_some(candidate)
+}
 fn comparable(base: &Outcomes, candidate: &Outcomes) -> bool {
     base.iter().any(Option::is_some)
         && base
@@ -469,16 +501,22 @@ impl Probe<'_> {
         base: &Outcomes,
         invalid: &Outcomes,
         policy: EffortPolicy,
-    ) -> Result<Option<Observed>, String> {
+    ) -> Result<EffortProbe, String> {
         let mut selected: Option<Observed> = None;
+        let mut fallback: Option<Observed> = None;
         for spelling in spellings {
             let mut controls = enabled.clone();
             controls.insert("reasoning_effort".into(), json!(spelling));
             let outcomes = self.render(&controls);
-            if !comparable(base, &outcomes)
-                || (!policy.rejected
-                    && (!policy.fallback || (outcomes == *invalid && !names(&outcomes, effort))))
+            if !comparable(base, &outcomes) {
+                continue;
+            }
+            if !policy.rejected
+                && (!policy.fallback || (outcomes == *invalid && !names(&outcomes, effort)))
             {
+                if policy.fallback && *spelling == effort && outcomes == *invalid {
+                    fallback = Some(observed(effort, controls, outcomes));
+                }
                 continue;
             }
             if let Some((_, previous)) = &selected {
@@ -489,7 +527,13 @@ impl Probe<'_> {
                 selected = Some(observed(effort, controls, outcomes));
             }
         }
-        Ok(selected)
+        Ok(match selected {
+            Some(option) => EffortProbe::Admitted(option),
+            None => match fallback {
+                Some(option) => EffortProbe::Fallback(option),
+                None => EffortProbe::None,
+            },
+        })
     }
 }
 fn shapes() -> Vec<Request> {
@@ -709,21 +753,29 @@ fn inspect_reasoning_impl(
         let probe_efforts = rejected || fallback;
         // When a toggle already supplies the disabled `"none"` option,
         // `disabled_effort` is never used.
-        let disabled_effort = if probe_efforts && (!pruned || !has_toggle) {
-            probe
-                .effort(
-                    "none",
-                    &["none", "off", "no_think", "disabled"],
-                    &enabled,
-                    &effort_base,
-                    &invalid[0],
-                    effort_policy,
-                )?
-                .filter(|(_, outcomes)| !opens_reasoning(outcomes))
+        let (mut disabled_effort, disabled_fallback) = if probe_efforts && (!pruned || !has_toggle)
+        {
+            match probe.effort(
+                "none",
+                &["none", "off", "no_think", "disabled"],
+                &enabled,
+                &effort_base,
+                &invalid[0],
+                effort_policy,
+            )? {
+                EffortProbe::Admitted(option) if !opens_reasoning(&option.1) => {
+                    (Some(option), None)
+                }
+                EffortProbe::Fallback(option) if !opens_reasoning(&option.1) => {
+                    (None, Some(option))
+                }
+                _ => (None, None),
+            }
         } else {
-            None
+            (None, None)
         };
         let mut options: Vec<Observed> = vec![];
+        let mut fallback_options: Vec<Observed> = vec![];
         if probe_efforts {
             let probed = seismic_threads::pool::par_for_results(EFFORTS, |&(effort, spellings)| {
                 let mut local = Probe {
@@ -743,9 +795,14 @@ fn inspect_reasoning_impl(
                     effort_policy,
                 )
             })?;
-            for ((effort, _), maybe_option) in EFFORTS.iter().zip(probed) {
-                let Some(mut option) = maybe_option else {
-                    continue;
+            for ((effort, _), probed_option) in EFFORTS.iter().zip(probed) {
+                let mut option = match probed_option {
+                    EffortProbe::Admitted(option) => option,
+                    EffortProbe::Fallback(option) => {
+                        fallback_options.push(option);
+                        continue;
+                    }
+                    EffortProbe::None => continue,
                 };
                 if let Some(index) = options.iter().position(|existing| existing.1 == option.1) {
                     if names(&option.1, &options[index].0.effort) && !names(&option.1, effort) {
@@ -757,6 +814,37 @@ fn inspect_reasoning_impl(
                     option.0.aliases.push(existing.0.effort);
                 }
                 options.push(option);
+            }
+            let effort_base_claimed = (has_toggle && off == effort_base)
+                || disabled_effort
+                    .as_ref()
+                    .is_some_and(|(_, outcomes)| *outcomes == effort_base)
+                || options
+                    .iter()
+                    .any(|(_, outcomes)| *outcomes == effort_base);
+            if fallback
+                && !rejected
+                && !options.is_empty()
+                && effort_base == invalid[0]
+                && !effort_base_claimed
+            {
+                if !has_toggle
+                    && disabled_effort.is_none()
+                    && !has_thinking_signal(&effort_base)
+                    && options
+                        .iter()
+                        .any(|(_, outcomes)| has_thinking_signal(outcomes))
+                {
+                    disabled_effort = disabled_fallback;
+                } else if let Some(silent_default) =
+                    select_silent_fallback_default(&options, fallback_options)
+                {
+                    let pos = options
+                        .iter()
+                        .position(|(m, _)| rank(&m.effort) > rank(&silent_default.0.effort))
+                        .unwrap_or(options.len());
+                    options.insert(pos, silent_default);
+                }
             }
         }
         (rejected, fallback, disabled_effort, options)
@@ -780,10 +868,7 @@ fn inspect_reasoning_impl(
         options.insert(0, disabled);
     }
     if options.is_empty() {
-        let thinking = preserve
-            || baseline.iter().chain(&on).flatten().any(|s| {
-                s.thinking || s.prompt.contains("<think>") || s.prompt.contains("<reasoning>")
-            });
+        let thinking = preserve || has_thinking_signal(&baseline) || has_thinking_signal(&on);
         options.push(observed(
             if thinking { "high" } else { "none" },
             Controls::new(),

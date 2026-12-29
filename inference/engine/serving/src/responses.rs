@@ -25,11 +25,11 @@ use futures_util::{SinkExt, Stream, StreamExt};
 use futures_util::stream::SplitSink;
 use magnitude_chat::output::{Completion, Output, OutputEvent, Progress, Termination};
 use magnitude_chat::request::{
-    AssistantTurn, Conversation, Entry, GenerationControls, OutputFormat, PromptCache,
-    ToolCall, ToolDefinition, ToolExchange, ToolResultPart, Tools, UserPart,
+    AssistantTurn, Conversation, Entry, OutputFormat, PromptCache, ToolCall, ToolDefinition,
+    ToolExchange, ToolResultPart, Tools, UserPart,
 };
 use magnitude_chat::schema::JsonSchema;
-use magnitude_chat::{ChatInput, EndOfGeneration, GenerationRequest, ReasoningIntent, ToolChoice};
+use magnitude_chat::{ChatInput, EndOfGeneration, ReasoningIntent, ToolChoice};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use tokio::sync::{mpsc, oneshot};
@@ -42,7 +42,7 @@ use crate::chat::{
     progress_value,
 };
 use crate::error::{ApiError, ApiErrorBody, ErrorResponse, ServingError};
-use crate::sampling::{SamplingRequest, sampling};
+use crate::sampling::{PreparedGenerationRequest, SamplingRequest, validate_sampling};
 use crate::source::{GenerationEvent, GenerationStream, LoadProgress, ModelLoadProgress};
 use crate::{
     STREAM_KEEPALIVE_INTERVAL, Serving, include_progress, is_shutdown, media, or_shutdown,
@@ -1356,7 +1356,7 @@ impl ToSchema for ResponseTool {
 
 pub struct AdaptedResponseRequest {
     pub model: Option<String>,
-    pub request: GenerationRequest,
+    pub request: PreparedGenerationRequest,
     pub projection: ResponseProjection,
 }
 
@@ -1465,7 +1465,7 @@ pub fn adapt(request: ResponseCreateRequest) -> Result<AdaptedResponseRequest, A
                 .ok_or_else(|| ApiError::invalid("max_output_tokens must be positive"))
         })
         .transpose()?;
-    let sampling = sampling(SamplingRequest {
+    let sampling = validate_sampling(SamplingRequest {
         temperature: request.temperature,
         top_p: request.top_p,
         seed: request.seed,
@@ -1473,7 +1473,7 @@ pub fn adapt(request: ResponseCreateRequest) -> Result<AdaptedResponseRequest, A
     })?;
     Ok(AdaptedResponseRequest {
         model,
-        request: GenerationRequest {
+        request: PreparedGenerationRequest {
             input: ChatInput {
                 conversation,
                 tools,
@@ -1481,15 +1481,13 @@ pub fn adapt(request: ResponseCreateRequest) -> Result<AdaptedResponseRequest, A
                 output,
                 template_arguments: Map::new(),
             },
-            controls: GenerationControls {
-                max_output_tokens,
-                sampling,
-                stops: Vec::new(),
-                end_of_generation: EndOfGeneration::Stop,
-                reasoning_budget: None,
-                suppressed_tokens: BTreeSet::new(),
-                prompt_cache: PromptCache::Allowed { partition },
-            },
+            max_output_tokens,
+            sampling,
+            stops: Vec::new(),
+            end_of_generation: EndOfGeneration::Stop,
+            reasoning_budget: None,
+            suppressed_tokens: BTreeSet::new(),
+            prompt_cache: PromptCache::Allowed { partition },
         },
         projection,
     })
@@ -1902,7 +1900,11 @@ pub async fn responses(
     .map_err(|error| ApiError::from(error).with_param("model"))?;
     let (output, completion) = or_shutdown(
         state.shutdown(),
-        collect(bound.invocation.generate(adapted.request)),
+        collect(
+            bound
+                .invocation
+                .generate(adapted.request.into_generation_request(bound.sampling_defaults)),
+        ),
     )
     .await?
     .map_err(|error| ApiError::from(error).with_param("input"))?;
@@ -2014,7 +2016,9 @@ pub(crate) async fn start_response_stream(
             match bound {
                 Ok(bound) => {
                     projector.set_model(bound.model);
-                    let stream = bound.invocation.generate(adapted.request);
+                    let stream = bound
+                        .invocation
+                        .generate(adapted.request.into_generation_request(bound.sampling_defaults));
                     project(stream, Vec::new(), projector, true, shutdown).await;
                 }
                 Err(error) => projector.fail(&ApiError::from(error).body).await,
@@ -2036,7 +2040,9 @@ pub(crate) async fn start_response_stream(
         adapted.projection,
         concluded_sender,
     );
-    let mut stream = bound.invocation.generate(adapted.request);
+    let mut stream = bound
+        .invocation
+        .generate(adapted.request.into_generation_request(bound.sampling_defaults));
     let (_, before) = or_shutdown(state.shutdown(), admitted(&mut stream))
         .await?
         .map_err(|error| ApiError::from(error).with_param("input"))?;

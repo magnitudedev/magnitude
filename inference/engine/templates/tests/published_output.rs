@@ -1011,3 +1011,97 @@ mod gbnf {
         }
     }
 }
+
+#[test]
+fn ecma_class_shorthand_hyphens_match_schema_semantics() {
+    use magnitude_templates::{Relaxation, RelaxationReason, RelaxationSubject};
+
+    let template = Template::new(LLAMA32, &special("<|begin_of_text|>", "<|eot_id|>")).unwrap();
+    let accepts = |grammar: &gbnf::Grammar, prefix: &str, value: &str| -> bool {
+        let mut state = grammar.start();
+        for c in prefix.chars() {
+            let Some(next) = grammar.advance(&state, c) else {
+                return false;
+            };
+            state = next;
+        }
+        let encoded = serde_json::to_string(value).unwrap();
+        for c in encoded.chars() {
+            let Some(next) = grammar.advance(&state, c) else {
+                return false;
+            };
+            state = next;
+        }
+        state.admits_end()
+    };
+
+    let cases: &[(&str, &[&str], &[&str])] = &[
+        (
+            r"^[\w-\.]+@([\w-]+\.)+[\w-]{2,4}$",
+            &["alice.bob-1@sub-domain.example.com"],
+            &["alice!bob@example.com", "not-an-email"],
+        ),
+        (r"^[\w-\.]+$", &["foo-bar.baz_1"], &["foo!bar", "a b"]),
+        (r"^[a-\w]+$", &["a-z_9"], &["!", " "]),
+        (r"^[\d-a]+$", &["0-9a"], &["b", "z"]),
+        (r"^[a-\d]+$", &["a-5"], &["b", "."]),
+        (r"^[0-\d]+$", &["0-5"], &["a", "."]),
+        (r"^[a-z-\d]+$", &["a", "m", "z", "-", "5"], &[".", "!"]),
+        (r"^[\d-\s]+$", &["5- \t"], &["a", "!"]),
+        // Annex B `ClassAtom - ClassAtom` consumes both atoms on a class-escape union:
+        // `[\d-a-f]` admits digits, `-`, `a`, `f` (NOT `c`).
+        (r"^[\d-a-f]+$", &["0", "-", "a", "f"], &["c", "e", "z"]),
+        // `[\w--f]` parses `\w--` as union + literal `f` (NOT range `'-'..='f'`, so `.` is refused).
+        (r"^[\w--f]+$", &["a", "-", "f", "0"], &[".", "/", "!"]),
+        // `[a-\d--0]` parses `a-\d` as union, then `--0` as range `'-'..='0'` (includes `.`, `/`).
+        (r"^[a-\d--0]+$", &["a", "-", "5", ".", "/", "0"], &["!", "b"]),
+        // `[a-c--\d]` parses `a-c` as range, then `--\d` as union (does NOT include `.`).
+        (r"^[a-c--\d]+$", &["a", "b", "c", "-", "5"], &[".", "d"]),
+    ];
+
+    for (pattern, accepted, rejected) in cases {
+        let mut req = Request::new(vec![json!({"role": "user", "content": "emit value"})], 946684800);
+        req.json_schema = Some(json!({"type": "string", "pattern": pattern}));
+        let prepared = template
+            .prepare(&req)
+            .unwrap_or_else(|e| panic!("pattern {pattern} failed prepare: {e}"));
+        let description = prepared.description();
+        assert!(
+            description.relaxations.is_empty(),
+            "pattern {pattern} should compile cleanly without relaxations, got {:?}",
+            description.relaxations
+        );
+        let grammar = gbnf::Grammar::parse(&description.grammar);
+        for value in *accepted {
+            assert!(
+                accepts(&grammar, &description.grammar_initial_prefix, value),
+                "grammar for {pattern} must accept {value:?}\ngrammar:\n{}",
+                description.grammar
+            );
+        }
+        for value in *rejected {
+            assert!(
+                !accepts(&grammar, &description.grammar_initial_prefix, value),
+                "grammar for {pattern} must reject {value:?}\ngrammar:\n{}",
+                description.grammar
+            );
+        }
+    }
+
+    // `\p{...}` next to `-` is not treated as a valid class shorthand; grammar building relaxes it.
+    for invalid in [r"^[\p{L}-a]+$", r"^[a-\p{L}]+$"] {
+        let mut req = Request::new(vec![json!({"role": "user", "content": "emit value"})], 946684800);
+        req.json_schema = Some(json!({"type": "string", "pattern": invalid}));
+        let prepared = template.prepare(&req).unwrap();
+        assert_eq!(
+            prepared.description().relaxations,
+            vec![Relaxation {
+                subject: RelaxationSubject::Output,
+                path: "#".into(),
+                keyword: "pattern".into(),
+                reason: RelaxationReason::Unenforced,
+            }],
+            "pattern {invalid} must not be lowered as a shorthand escape"
+        );
+    }
+}

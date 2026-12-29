@@ -23,8 +23,13 @@ describe("AppShell", () => {
       expect(html).toContain('aria-label="Resize sidebar"')
       expect(html.indexOf('aria-label="Resize sidebar"')).toBeGreaterThan(html.indexOf("</main>"))
       expect(html).toContain("--chat-max-width:760px")
+      expect(html).toContain('data-chat-font-size="default"')
       for (const label of ["Chat", "Models", "Connections", "Settings"]) expect(html).toContain('aria-label="' + label + '"')
       expect(html).not.toContain(">Docs<")
+    }
+    for (const size of ["small", "default", "large", "xlarge"] as const) {
+      const html = renderToStaticMarkup(<AppShell page="chat" chatFontSize={size} platform="darwin"><div /></AppShell>)
+      expect(html).toContain(`data-chat-font-size="${size}"`)
     }
   })
 })

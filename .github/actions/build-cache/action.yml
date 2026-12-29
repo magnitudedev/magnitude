@@ -13,9 +13,9 @@ inputs:
     required: false
     default: "true"
   cache_size:
-    description: Maximum local sccache directory size (integer + unit, e.g. 2G or 1536M)
+    description: Maximum local sccache directory size (integer + unit, e.g. 3G or 1536M)
     required: false
-    default: "2G"
+    default: "3G"
 runs:
   using: composite
   steps:

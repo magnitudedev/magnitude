@@ -3,6 +3,7 @@ import {
   HuggingFaceFormModelIdSchema,
   HuggingFaceRepositoryIdSchema,
   ModelIdSchema,
+  SamplingDefaultsSchema,
 } from '@magnitudedev/acn-protocol'
 import { Option, ParseResult, Schema } from 'effect'
 
@@ -139,6 +140,7 @@ export const CustomModelsConfigSchema = Schema.Struct({
   hidden: Schema.optionalWith(validItems(ModelIdOrLegacySchema), { default: () => [] }),
   drafters: Schema.optionalWith(validEntries(ModelIdOrLegacySchema, DrafterSettingSchema), { default: () => ({}) }),
   contexts: Schema.optionalWith(validEntries(ModelIdOrLegacySchema, ContextSettingSchema), { default: () => ({}) }),
+  sampling: Schema.optionalWith(validEntries(ModelIdOrLegacySchema, SamplingDefaultsSchema), { default: () => ({}) }),
 })
 export type CustomModelsConfig = Schema.Schema.Type<typeof CustomModelsConfigSchema>
 

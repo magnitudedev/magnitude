@@ -2451,5 +2451,30 @@ describe("candidate projector, drafter, and context threading (O9-S2)", () => {
     expect(result.drafter).toEqual(Option.none())
     expect(result.withheldReason).toBe("DoesNotFit")
   })
+
+  it("reads and updates per-model shared sampling defaults via getModelSampling and setModelSampling", async () => {
+    const { run, recorded } = harness()
+    const initial = await run((commands) => commands.getModelSampling(foundId))
+    expect(Option.isNone(initial.sampling.temperature)).toBe(true)
+
+    const updated = {
+      temperature: Option.some(0.65),
+      topP: Option.none(),
+      topK: Option.some(32),
+      minP: Option.none(),
+      repetitionPenalty: Option.some(1.12),
+      presencePenalty: Option.none(),
+      frequencyPenalty: Option.none(),
+    }
+    const after = await run((commands, models) => Effect.gen(function* () {
+      const saved = yield* commands.setModelSampling(foundId, updated)
+      const readBack = yield* commands.getModelSampling(foundId)
+      return { saved, readBack, config: yield* models.get }
+    }))
+    expect(after.saved.sampling).toEqual(updated)
+    expect(after.readBack.sampling).toEqual(updated)
+    expect(after.config.sampling[foundId]).toEqual(updated)
+    expect(recorded.pushes).toBeGreaterThanOrEqual(1)
+  })
 })
 

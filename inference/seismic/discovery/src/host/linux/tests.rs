@@ -1817,3 +1817,65 @@ fn linux_7x_gpu_reclaim_counts_as_clean_cache_and_stays_disjoint_from_gpu_active
         "NUMA allowed_nodes must credit per-node GPUReclaim"
     );
 }
+
+/// Regression for #961 (`@declan2010`, Linux 7.0 AMD RADV Renoir APU, 62.2 GiB RAM):
+/// When lazy GTT allocations fault from `MemFree` and `GPUReclaim` into
+/// `GPUActive` on Request 1, `bounded_kernel_misc_reclaimable` must drop
+/// `supply` by the exact bytes moved into `GPUActive` without double-counting
+/// `GPUReclaim` or letting `GPUActive` clip unrelated `file_clean` / `MemFree`.
+#[test]
+fn linux_7x_gpu_reclaim_transition_to_gpu_active_conserves_supply_without_double_count() {
+    let before = Machine::new("linux-7x-renoir-before-req1");
+    before.file(
+        "/proc/meminfo",
+        "MemTotal:       65244576 kB\n\
+         MemFree:        30000000 kB\n\
+         Active(file):    1000000 kB\n\
+         Inactive(file):   800000 kB\n\
+         Active(anon):   20000000 kB\n\
+         Inactive(anon):  1000000 kB\n\
+         Dirty:                 0 kB\n\
+         Writeback:             0 kB\n\
+         SReclaimable:     500000 kB\n\
+         SUnreclaim:       500000 kB\n\
+         KReclaimable:     500000 kB\n\
+         GPUActive:       3000000 kB\n\
+         GPUReclaim:      5000000 kB\n\
+         SwapTotal:       8388604 kB\n\
+         SwapFree:        8388604 kB\n",
+    );
+    let s0 = sample(&*before);
+
+    // Request 1 faults 12,000,000 kB into GPUActive: 5,000,000 kB reused from
+    // GPUReclaim + 7,000,000 kB allocated from MemFree.
+    let after = Machine::new("linux-7x-renoir-after-req1");
+    after.file(
+        "/proc/meminfo",
+        "MemTotal:       65244576 kB\n\
+         MemFree:        23000000 kB\n\
+         Active(file):    1000000 kB\n\
+         Inactive(file):   800000 kB\n\
+         Active(anon):   20000000 kB\n\
+         Inactive(anon):  1000000 kB\n\
+         Dirty:                 0 kB\n\
+         Writeback:             0 kB\n\
+         SReclaimable:     500000 kB\n\
+         SUnreclaim:       500000 kB\n\
+         KReclaimable:     500000 kB\n\
+         GPUActive:      15000000 kB\n\
+         GPUReclaim:            0 kB\n\
+         SwapTotal:       8388604 kB\n\
+         SwapFree:        8388604 kB\n",
+    );
+    let s1 = sample(&*after);
+
+    let imm0 = u64::try_from(s0.supply.free_beyond_target).unwrap() + s0.supply.clean_cache;
+    let imm1 = u64::try_from(s1.supply.free_beyond_target).unwrap() + s1.supply.clean_cache;
+    assert_eq!(
+        imm0 - imm1,
+        12_000_000u64 * 1024,
+        "transitioning 5M kB GPUReclaim + 7M kB MemFree into GPUActive must reduce immediate supply by exact 12M kB"
+    );
+    assert_eq!(s1.supply.clean_cache, 1_800_000u64 * 1024);
+    assert!(s1.supply.total() <= s1.total);
+}

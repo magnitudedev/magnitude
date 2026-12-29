@@ -64,10 +64,12 @@ impl ServedModels for ServiceModels {
                 engine: resident.client,
                 release: ReleaseGuard::new(release),
             };
+            let sampling_defaults = self.instances.sampling_defaults(&resolved_model);
             Ok(BoundInvocation {
                 model: resolved_model.to_string(),
                 invocation: Box::new(EngineInvocation::new(invocation, SESSION_LIMITS))
                     as Box<dyn ModelInvocation>,
+                sampling_defaults,
             })
         })
     }

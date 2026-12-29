@@ -64,6 +64,9 @@ export const stepResultBudgetBytes = (contextLength: number | undefined, promptT
 /** The most lines a tool result keeps, whatever its bytes. */
 export const OUTPUT_LINE_LIMIT = 2000
 
-/** The default and longest time a shell command may run in the foreground. */
-export const SHELL_DEFAULT_TIMEOUT_MS = 120_000
-export const SHELL_MAX_TIMEOUT_MS = 600_000
+/** The shortest, default and longest time a shell command may run in the foreground, in seconds. */
+export const SHELL_MIN_TIMEOUT_SECONDS = 1
+export const SHELL_DEFAULT_TIMEOUT_SECONDS = 120
+export const SHELL_MAX_TIMEOUT_SECONDS = 600
+export const SHELL_DEFAULT_TIMEOUT_MS = SHELL_DEFAULT_TIMEOUT_SECONDS * 1_000
+export const SHELL_MAX_TIMEOUT_MS = SHELL_MAX_TIMEOUT_SECONDS * 1_000

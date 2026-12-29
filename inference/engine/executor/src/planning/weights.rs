@@ -4190,6 +4190,20 @@ impl ModelLoadPlan {
         self.streamed_embedding.is_some()
     }
 
+    /// Upper bound on weight storage bytes that switching the target embedding
+    /// to its streamed (`DeviceTable`) fallback could reclaim (`0` when no
+    /// fallback exists).
+    pub(crate) fn streamed_embedding_reclaimable_bytes(&self) -> u64 {
+        let Some(streamed) = self.streamed_embedding.as_ref() else {
+            return 0;
+        };
+        self.target
+            .iter()
+            .find(|w| w.role == streamed.role)
+            .and_then(|whole| self.weight_storage_bytes(whole).ok())
+            .unwrap_or(u64::MAX)
+    }
+
     /// Replace the target's opportunistically whole embedding weight with its
     /// streamed (`DeviceTable`) fallback, reclaiming the whole table's bytes
     /// (e.g. for resident expert slots in a partial streamed MoE bank). Returns

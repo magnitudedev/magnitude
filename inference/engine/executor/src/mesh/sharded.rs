@@ -3926,7 +3926,7 @@ struct ChainStepState<'a> {
     place_pre: &'a mut Vec<Vec<Option<Tensor>>>,
     pending: Vec<Option<NativeGraphSequence>>,
     pending_ngram_indices: Vec<Vec<usize>>,
-    queued_ngram_reads: QueuedNGramReads,
+    queued_ngram_reads: &'a mut QueuedNGramReads,
     partial_ptrs: Vec<u64>,
     partial_tensors: Vec<Option<Tensor>>,
     step_kept_tensors: Vec<Tensor>,
@@ -4794,7 +4794,21 @@ impl QueuedNGramReads {
 
     /// Finalize every tracked `StoredTable` read after GPU drain and before
     /// consuming outputs or committing sequence state.
-    fn finish(mut self, gpu_quiesced: bool, abort_reason: &str) -> Result<(), String> {
+    fn finish(self, gpu_quiesced: bool, abort_reason: &str) -> Result<(), String> {
+        self.finish_after_step(gpu_quiesced, false, abort_reason)
+    }
+
+    /// Finalize every tracked `StoredTable` read after GPU drain. When
+    /// `gpu_quiesced && step_failed`, `Issued` entries are also idempotently
+    /// abandoned so any read whose submission was transiently refused before
+    /// executing (e.g. Vulkan `transient_refusals`) advances its `read`
+    /// timeline without poisoning `StoredTable`.
+    fn finish_after_step(
+        mut self,
+        gpu_quiesced: bool,
+        step_failed: bool,
+        abort_reason: &str,
+    ) -> Result<(), String> {
         let entries = std::mem::take(&mut self.entries);
         if entries.is_empty() {
             return Ok(());
@@ -4833,6 +4847,20 @@ impl QueuedNGramReads {
                             "stored table step {} failed: {}",
                             entry.value, failure.error
                         ));
+                    }
+                }
+                if step_failed {
+                    if let Err(e) = entry.table.abandon(entry.value) {
+                        entry
+                            .table
+                            .abort(format!("abandon step {} failed: {e}", entry.value));
+                        aborted_tables.push(Arc::as_ptr(&entry.table));
+                        if first_err.is_none() {
+                            first_err = Some(format!(
+                                "stored table abandon step {} failed: {e}",
+                                entry.value
+                            ));
+                        }
                     }
                 }
             }
@@ -19587,7 +19615,7 @@ impl ShardedMeshExecutor {
                     let mut ok = true;
                     let mut drained_ranks = vec![false; p];
                     for (r_idx, comp) in launched {
-                        if comp.wait().is_ok() {
+                        if comp.wait_outcome().is_drained() {
                             drained_ranks[r_idx] = true;
                         } else {
                             ok = false;
@@ -19608,8 +19636,11 @@ impl ShardedMeshExecutor {
                         .device_group
                         .collectives_mut()
                         .finish_whole_step(whole_gate, ok);
-                    let _ = queued_ngram_reads
-                        .finish(ok, "mesh partial whole-step aborted");
+                    let _ = queued_ngram_reads.finish_after_step(
+                        ok,
+                        true,
+                        "mesh partial whole-step aborted",
+                    );
                     if ok {
                         drop(fallback_seqs);
                         drop(fallback_logits);
@@ -19656,19 +19687,32 @@ impl ShardedMeshExecutor {
             let t2 = Instant::now();
 
             let mut wait_err: Option<String> = None;
+            let mut all_drained_ok = true;
             for (_, comp) in completions {
-                if let Err(e) = comp.wait() {
-                    if wait_err.is_none() {
-                        wait_err = Some(format!("GPU completion failed: {e}"));
+                match comp.wait_outcome() {
+                    seismic::CompletionOutcome::Completed => {}
+                    seismic::CompletionOutcome::DrainedWithError(e) => {
+                        if wait_err.is_none() {
+                            wait_err = Some(format!("GPU completion failed: {e}"));
+                        }
+                    }
+                    seismic::CompletionOutcome::Undrained(e) => {
+                        all_drained_ok = false;
+                        if wait_err.is_none() {
+                            wait_err = Some(format!("GPU completion failed: {e}"));
+                        }
                     }
                 }
             }
-            let all_drained_ok = wait_err.is_none();
             let _ = self
                 .device_group
                 .collectives_mut()
                 .finish_whole_step(whole_gate, all_drained_ok);
-            if let Err(e) = queued_ngram_reads.finish(all_drained_ok, "mesh whole-step unfenced") {
+            if let Err(e) = queued_ngram_reads.finish_after_step(
+                all_drained_ok,
+                wait_err.is_some(),
+                "mesh whole-step unfenced",
+            ) {
                 if wait_err.is_none() {
                     wait_err = Some(e);
                 }
@@ -19676,9 +19720,15 @@ impl ShardedMeshExecutor {
             let t3 = Instant::now();
 
             if let Some(e) = wait_err {
-                self.quarantine_row_class(class_key);
-                std::mem::forget(fallback_logits);
-                std::mem::forget(residual_tensors);
+                if all_drained_ok {
+                    drop(fallback_logits);
+                    drop(residual_tensors);
+                    let _ = self.recycle_or_discard_quiescent_row_class(class_key);
+                } else {
+                    self.quarantine_row_class(class_key);
+                    std::mem::forget(fallback_logits);
+                    std::mem::forget(residual_tensors);
+                }
                 let seq_back = self.mesh_state.abort(advance);
                 return Err((seq_back, e));
             }
@@ -20183,12 +20233,14 @@ impl ShardedMeshExecutor {
                             .collectives_mut()
                             .pipelined_all_reduce_drain(cuda_streams)
                     } {
+                        any_unfenced = true;
                         if wait_err.is_none() {
                             wait_err = Some(format!("copy-engine AllReduce drain failed: {e}"));
                         }
                     }
                 }
             }
+            let mut completions_drained = true;
             if !any_unfenced {
                 if argmax_enqueued {
                     if let Err(e) = self
@@ -20196,13 +20248,23 @@ impl ShardedMeshExecutor {
                         .collectives()
                         .wait_argmax_f32(&argmax_participated)
                     {
+                        completions_drained = false;
                         wait_err = Some(format!("device argmax wait failed: {e}"));
                     }
                 }
                 for comp in completions {
-                    if let Err(e) = comp.wait() {
-                        if wait_err.is_none() {
-                            wait_err = Some(format!("GPU completion failed: {e}"));
+                    match comp.wait_outcome() {
+                        seismic::CompletionOutcome::Completed => {}
+                        seismic::CompletionOutcome::DrainedWithError(e) => {
+                            if wait_err.is_none() {
+                                wait_err = Some(format!("GPU completion failed: {e}"));
+                            }
+                        }
+                        seismic::CompletionOutcome::Undrained(e) => {
+                            completions_drained = false;
+                            if wait_err.is_none() {
+                                wait_err = Some(format!("GPU completion failed: {e}"));
+                            }
                         }
                     }
                 }
@@ -20220,8 +20282,12 @@ impl ShardedMeshExecutor {
                     );
                 }
             }
-            let gpu_quiesced = !any_unfenced && wait_err.is_none();
-            if let Err(e) = queued_ngram_reads.finish(gpu_quiesced, "mesh step unfenced") {
+            let gpu_quiesced = !any_unfenced && completions_drained;
+            if let Err(e) = queued_ngram_reads.finish_after_step(
+                gpu_quiesced,
+                step_result.is_err() || wait_err.is_some(),
+                "mesh step unfenced",
+            ) {
                 if step_result.is_ok() {
                     step_result = Err(e);
                 }
@@ -20257,8 +20323,8 @@ impl ShardedMeshExecutor {
             }
             let t3 = Instant::now();
 
-            let logit_tensors = match (step_result, wait_err, any_unfenced) {
-                (Ok(tensors), None, false) => {
+            let logit_tensors = match (step_result, wait_err, gpu_quiesced) {
+                (Ok(tensors), None, true) => {
                     if !pending_router_captures.is_empty() {
                         match finalize_router_captures(rows, self.hidden, pending_router_captures) {
                             Ok(captured) => self.last_router_captures = captured,
@@ -20275,7 +20341,10 @@ impl ShardedMeshExecutor {
                     drop(probe_retained_tensors);
                     tensors
                 }
-                (Err(e), None, false) => {
+                (step_res, wait_res, true) => {
+                    let e = wait_res
+                        .or_else(|| step_res.err())
+                        .unwrap_or_else(|| "mesh step failed".into());
                     drop(pending_router_captures);
                     drop(probe_retained_tensors);
                     drop(residual_tensors);
@@ -20283,7 +20352,7 @@ impl ShardedMeshExecutor {
                     let seq_back = self.mesh_state.abort(advance);
                     return Err((seq_back, e));
                 }
-                (step_res, wait_res, _) => {
+                (step_res, wait_res, false) => {
                     let e = wait_res
                         .or_else(|| step_res.err())
                         .unwrap_or_else(|| "mesh step did not prove GPU quiescence".into());
@@ -22537,11 +22606,21 @@ impl ShardedMeshExecutor {
         let t2 = Instant::now();
         let mut wait_err: Option<String> = None;
         let mut drain_ok = false;
+        let mut completions_drained = true;
         if !any_unfenced {
             for comp in completions.drain(..) {
-                if let Err(e) = comp.wait() {
-                    if wait_err.is_none() {
-                        wait_err = Some(format!("GPU completion failed: {e}"));
+                match comp.wait_outcome() {
+                    seismic::CompletionOutcome::Completed => {}
+                    seismic::CompletionOutcome::DrainedWithError(e) => {
+                        if wait_err.is_none() {
+                            wait_err = Some(format!("GPU completion failed: {e}"));
+                        }
+                    }
+                    seismic::CompletionOutcome::Undrained(e) => {
+                        completions_drained = false;
+                        if wait_err.is_none() {
+                            wait_err = Some(format!("GPU completion failed: {e}"));
+                        }
                     }
                 }
             }
@@ -22551,6 +22630,7 @@ impl ShardedMeshExecutor {
                     .collectives()
                     .wait_argmax_f32(&argmax_participated)
                 {
+                    completions_drained = false;
                     if wait_err.is_none() {
                         wait_err = Some(format!("wait argmax failed: {e}"));
                     }
@@ -22582,26 +22662,30 @@ impl ShardedMeshExecutor {
             }
         }
         let t3 = Instant::now();
-        let gpu_quiesced = !any_unfenced && drain_ok && wait_err.is_none();
-        if let Err(e) = queued_ngram_reads.finish(gpu_quiesced, "pipelined prefill unfenced") {
+        let gpu_quiesced = !any_unfenced && drain_ok && completions_drained;
+        if let Err(e) = queued_ngram_reads.finish_after_step(
+            gpu_quiesced,
+            step_result.is_err() || wait_err.is_some(),
+            "pipelined prefill unfenced",
+        ) {
             if step_result.is_ok() {
                 step_result = Err(e);
             }
         }
 
         let logit_tensors = match (step_result, wait_err) {
-            (Ok(v), None) if drain_ok && !any_unfenced => v,
+            (Ok(v), None) if gpu_quiesced => v,
             (step_res, wait_res) => {
                 let err_msg = match (step_res, wait_res) {
                     (Err(e), _) => e,
                     (Ok(logits), Some(e)) => {
-                        if any_unfenced || !drain_ok {
+                        if !gpu_quiesced {
                             std::mem::forget(logits);
                         }
                         e
                     }
                     (Ok(logits), None) => {
-                        if any_unfenced || !drain_ok {
+                        if !gpu_quiesced {
                             std::mem::forget(logits);
                         }
                         "pipelined prefill did not prove GPU quiescence".into()
@@ -24087,7 +24171,8 @@ impl ShardedMeshExecutor {
             bank_group_reads: &bank_group_reads,
         };
 
-        let step_result = (|| -> Result<(Vec<Option<Tensor>>, Vec<Tensor>), String> {
+        let mut queued_ngram_reads = QueuedNGramReads::new();
+        let mut step_result = (|| -> Result<(Vec<Option<Tensor>>, Vec<Tensor>), String> {
             let pending: Vec<Option<NativeGraphSequence>> = self
                 .ranks
                 .iter()
@@ -24107,7 +24192,7 @@ impl ShardedMeshExecutor {
                 place_pre: &mut place_pre,
                 pending,
                 pending_ngram_indices: vec![Vec::new(); p],
-                queued_ngram_reads: QueuedNGramReads::new(),
+                queued_ngram_reads: &mut queued_ngram_reads,
                 partial_ptrs: vec![0; p],
                 partial_tensors: vec![None; p],
                 step_kept_tensors: Vec::new(),
@@ -24177,7 +24262,6 @@ impl ShardedMeshExecutor {
 
             // 5c. Exit (optional `hc_collapse` + `readout`) ONLY on the last place.
             let logit_tensors = self.run_chain_exit_phase(&plan, &mut state)?;
-            let _ = state.queued_ngram_reads.finish(true, "chain");
             Ok((logit_tensors, state.step_kept_tensors))
         })();
         let t2 = Instant::now();
@@ -24196,10 +24280,12 @@ impl ShardedMeshExecutor {
                         .collectives_mut()
                         .pipelined_all_reduce_drain(cuda_streams)
                 } {
+                    any_unfenced = true;
                     wait_err = Some(format!("chain copy-engine AllReduce drain failed: {e}"));
                 }
             }
         }
+        let mut completions_drained = true;
         if !any_unfenced {
             if argmax_enqueued {
                 if let Err(e) = self
@@ -24207,15 +24293,25 @@ impl ShardedMeshExecutor {
                     .collectives()
                     .wait_argmax_f32(&argmax_participated)
                 {
+                    completions_drained = false;
                     if wait_err.is_none() {
                         wait_err = Some(format!("chain device argmax wait failed: {e}"));
                     }
                 }
             }
             for comp in completions {
-                if let Err(e) = comp.wait() {
-                    if wait_err.is_none() {
-                        wait_err = Some(format!("chain GPU completion failed: {e}"));
+                match comp.wait_outcome() {
+                    seismic::CompletionOutcome::Completed => {}
+                    seismic::CompletionOutcome::DrainedWithError(e) => {
+                        if wait_err.is_none() {
+                            wait_err = Some(format!("chain GPU completion failed: {e}"));
+                        }
+                    }
+                    seismic::CompletionOutcome::Undrained(e) => {
+                        completions_drained = false;
+                        if wait_err.is_none() {
+                            wait_err = Some(format!("chain GPU completion failed: {e}"));
+                        }
                     }
                 }
             }
@@ -24232,7 +24328,16 @@ impl ShardedMeshExecutor {
                 );
             }
         }
-        let gpu_quiesced = !any_unfenced && wait_err.is_none();
+        let gpu_quiesced = !any_unfenced && completions_drained;
+        if let Err(e) = queued_ngram_reads.finish_after_step(
+            gpu_quiesced,
+            step_result.is_err() || wait_err.is_some(),
+            "chain step unfenced",
+        ) {
+            if step_result.is_ok() {
+                step_result = Err(e);
+            }
+        }
         {
             let mut drain_errs = Vec::new();
             for rank in self.ranks.iter() {
@@ -24267,9 +24372,13 @@ impl ShardedMeshExecutor {
         }
         let t3 = Instant::now();
 
-        let (logit_tensors, step_kept_tensors) = match (step_result, wait_err, any_unfenced) {
-            (Ok(res), None, false) => res,
-            (Err(e), None, false) => {
+        let (logit_tensors, step_kept_tensors) = match (step_result, wait_err, gpu_quiesced) {
+            (Ok(res), None, true) => res,
+            (step_res, wait_res, true) => {
+                let e = wait_res
+                    .or_else(|| step_res.as_ref().err().cloned())
+                    .unwrap_or_else(|| "chain step failed".into());
+                drop(step_res);
                 drop(conditioning_outputs);
                 drop(conditioning_staging);
                 drop(place_pre);
@@ -24282,7 +24391,7 @@ impl ShardedMeshExecutor {
                 let seq_back = self.mesh_state.abort_chain(chain_advance);
                 return Err((seq_back, e));
             }
-            (step_res, wait_res, _) => {
+            (step_res, wait_res, false) => {
                 let e = wait_res
                     .or_else(|| step_res.as_ref().err().cloned())
                     .unwrap_or_else(|| "chain step did not prove GPU quiescence".into());
@@ -24977,9 +25086,14 @@ impl ShardedMeshExecutor {
                         && bank.parks().prefill_front_visible(rank_layer_idx[r_idx]) < last_seq;
                     Ok(Some((comp, has_issue_failure, needs_visibility)))
                 },
-                |comp| {
-                    comp.wait()
-                        .map_err(|e| (classify_launch_error(&e), e.to_string()))
+                |comp| match comp.wait_outcome() {
+                    seismic::CompletionOutcome::Completed => Ok(()),
+                    seismic::CompletionOutcome::DrainedWithError(e) => {
+                        Err((FailedRankDisposition::NotSubmitted, e.to_string()))
+                    }
+                    seismic::CompletionOutcome::Undrained(e) => {
+                        Err((FailedRankDisposition::Uncertain, e.to_string()))
+                    }
                 },
                 |event| match event {
                     GroupedFrontEvent::Issued(r_idx) => {
@@ -27940,9 +28054,14 @@ fn run_grouped_rank_windows_and_combine(work: &mut GroupedRankWork<'_>) -> Resul
                     GroupedPassAction::CloseEmpty => tracked.close_empty(),
                     GroupedPassAction::Quarantine => tracked.quarantine(),
                 },
-                |comp| {
-                    comp.wait()
-                        .map_err(|e| (classify_launch_error(&e), e.to_string()))
+                |comp| match comp.wait_outcome() {
+                    seismic::CompletionOutcome::Completed => Ok(()),
+                    seismic::CompletionOutcome::DrainedWithError(e) => {
+                        Err((FailedRankDisposition::NotSubmitted, e.to_string()))
+                    }
+                    seismic::CompletionOutcome::Undrained(e) => {
+                        Err((FailedRankDisposition::Uncertain, e.to_string()))
+                    }
                 },
             )?;
         }
@@ -28202,9 +28321,14 @@ fn queue_grouped_streamed_ffn_layer(
                     && bank.parks().prefill_front_visible(rank_layer_idx[r_idx]) < step_seq;
                 Ok(Some((comp, has_issue_failure, needs_visibility)))
             },
-            |comp| {
-                comp.wait()
-                    .map_err(|e| (classify_launch_error(&e), e.to_string()))
+            |comp| match comp.wait_outcome() {
+                seismic::CompletionOutcome::Completed => Ok(()),
+                seismic::CompletionOutcome::DrainedWithError(e) => {
+                    Err((FailedRankDisposition::NotSubmitted, e.to_string()))
+                }
+                seismic::CompletionOutcome::Undrained(e) => {
+                    Err((FailedRankDisposition::Uncertain, e.to_string()))
+                }
             },
             |event| match event {
                 GroupedFrontEvent::Issued(r_idx) => {
@@ -29393,6 +29517,44 @@ mod tests {
                 table.queue(StepRows::Known(vec![vec![3]])).is_err(),
                 "uncertain failure must abort the StoredTable"
             );
+            drop(table);
+            let _ = std::fs::remove_file(path);
+        }
+
+        // 4. Drained transient refusal on an already-issued read (e.g. Vulkan
+        //    `transient_refusals` where `Device::ended` drained prior work and
+        //    the issued submission never ran) -> `finish_after_step(true, true, ...)`
+        //    advances the read timeline without poisoning `StoredTable` so retry
+        //    succeeds immediately.
+        {
+            let (path, table) = make_table("issued-transient-refusal", 4);
+            let mut guard = QueuedNGramReads::new();
+            let (step1, idx1) = guard
+                .queue(&table, StepRows::Known(vec![vec![1, 2, 3, 4]]))
+                .unwrap();
+            guard.mark_issued(&[idx1]);
+            // Note: `step1.read` was NOT reached by the GPU (submission was
+            // transiently refused after draining prior work).
+            guard
+                .finish_after_step(true, true, "transient refusal after drain")
+                .unwrap();
+            assert!(
+                step1.read.reached(step1.value).unwrap(),
+                "transiently refused issued read must advance read timeline"
+            );
+
+            let mut retry_guard = QueuedNGramReads::new();
+            let (step2, idx2) = retry_guard
+                .queue(&table, StepRows::Known(vec![vec![5, 6, 7, 8]]))
+                .expect("StoredTable must remain healthy after drained transient refusal");
+            retry_guard.mark_issued(&[idx2]);
+            assert!(
+                step2.gate.wait_signalled(step2.value, Duration::from_secs(5)).unwrap(),
+                "retry step gate must open without wedging"
+            );
+            step2.read.reach(step2.value).unwrap();
+            retry_guard.finish(true, "unused").unwrap();
+
             drop(table);
             let _ = std::fs::remove_file(path);
         }
@@ -36661,6 +36823,7 @@ mod tests {
             least: 2 << 20,
             granularity: 2 << 20,
             max_allocation: 1 << 30,
+            target_pool_objects: 0,
         };
         let plan_exact = plan_sharded_state_with_method(
             &def_r0,

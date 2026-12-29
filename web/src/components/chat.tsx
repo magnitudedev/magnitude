@@ -19,6 +19,7 @@ import {
   type WithdrawnMessage,
 } from "@magnitudedev/sdk"
 import {
+  chatSendSettings,
   chatStartingSettings,
   draftSendable,
   emptyDraft,
@@ -190,7 +191,8 @@ function ChatView({
     const modelId = rawModelId ? resolveModelId(rawModelId) : undefined
     const model = models.find((m) => m.id === modelId)
     const base = model ? chatStartingSettings(model, saved) : sessionRequestSettings(none())
-    const { model: _, reasoningEffort: defaultEffort, ...settings } = base
+    const defaultEffort = base.reasoningEffort
+    const settings = model ? chatSendSettings(model, saved) : (() => { const { model: _, reasoningEffort: __, ...rest } = base; return rest })()
     const selected = Option.orElse(prefs.reasoningEffort, () => defaultEffort)
     const reasoningEffort = reasoningEffortFor(model, selected)
     const settingsValid = Schema.is(Schema.typeSchema(RequestedTurnSettings))(settings)

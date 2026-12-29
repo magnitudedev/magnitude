@@ -19,7 +19,7 @@ pub mod error;
 mod media;
 pub mod properties;
 pub mod responses;
-mod sampling;
+pub mod sampling;
 pub mod source;
 mod wire;
 #[cfg(test)]
@@ -50,6 +50,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 pub use error::{ApiError, ApiErrorBody, ErrorResponse, ModelUnavailable, ServingError};
 pub use media::MAX_HTTP_BODY_BYTES;
+pub use sampling::{PreparedGenerationRequest, SamplingDefaults};
 pub use source::{
     BoundInvocation, GenerationEvent, GenerationStream, HostChat, LoadProgress, ModelInvocation,
     ModelLoadProgress, ModelLoadStage, ModelLookup, ServedModels,

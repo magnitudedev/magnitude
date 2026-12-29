@@ -2,7 +2,7 @@ import { Option } from "effect"
 import { describe, expect, it } from "vitest"
 import type { StepEntry, ToolCallEntry, TranscriptEntry } from "@magnitudedev/sdk"
 import { emptyDraft, mergeDrafts, restoreToDraft } from "./draft"
-import { activitySummary, blockSummary, duration, editDiff, editLineCounts, idleLive, printedOutput, resolvedFileChange, thoughtLabel, thoughtMs, timeline, toolLine, type TimelineItem } from "./presentation"
+import { activitySummary, blockSummary, commandDetailsNote, duration, editDiff, editLineCounts, formatCommandDuration, idleLive, printedOutput, resolvedFileChange, thoughtLabel, thoughtMs, timeline, toolLine, type TimelineItem } from "./presentation"
 
 const live = idleLive
 
@@ -26,8 +26,65 @@ describe("tool lines", () => {
     expect(toolLine(call("1", "read", { path: "/u/notes.md" })).label).toBe("Reading")
     const read = toolLine(call("1", "read", { path: "/u/notes.md" }, done({ _tag: "file_read", path: "/u/notes.md", kind: "file", startLine: Option.some(1), endLine: Option.some(3), totalLines: Option.some(3) })))
     expect([read.label, Option.getOrUndefined(read.target), Option.getOrUndefined(read.path)]).toEqual(["Read", "notes.md", "/u/notes.md"])
-    const ran = toolLine(call("2", "shell", { command: "ls -la" }, done({ _tag: "command", workdir: Option.some("/u"), exitCode: Option.some(2), signal: Option.none(), durationMs: 5, timedOut: false })))
+    const ran = toolLine(call("2", "shell", { command: "ls -la" }, done({ _tag: "command", workdir: Option.some("/u"), exitCode: Option.some(2), signal: Option.none(), durationMs: 5, timedOut: false, timeoutMs: Option.some(120_000) })))
     expect([ran.label, Option.getOrUndefined(ran.detail)]).toEqual(["Ran", "exit code 2"])
+  })
+
+  it("shows the effective timeout on timed-out shell calls and formats expanded command notes", () => {
+    expect([0, 180, 999, 1_000, 1_500, 120_000, 120_100].map(formatCommandDuration)).toEqual([
+      "0ms", "180ms", "999ms", "1s", "1.5s", "120s", "120.1s",
+    ])
+
+    const timedOut120 = call("t1", "shell", { command: "sleep 300" }, done({
+      _tag: "command", workdir: Option.some("/u"), exitCode: Option.none(), signal: Option.none(),
+      durationMs: 120_100, timedOut: true, timeoutMs: Option.some(120_000),
+    }))
+    expect(Option.getOrUndefined(toolLine(timedOut120).detail)).toBe("timed out after 120s")
+
+    const timedOutLegacyMs = call("t2", "shell", { command: "sleep 1", timeout: 180 }, done({
+      _tag: "command", workdir: Option.some("/u"), exitCode: Option.none(), signal: Option.none(),
+      durationMs: 185, timedOut: true, timeoutMs: Option.some(180),
+    }))
+    expect(Option.getOrUndefined(toolLine(timedOutLegacyMs).detail)).toBe("timed out after 180ms")
+
+    const timedOutLegacyNone = call("t3", "shell", { command: "sleep 300" }, done({
+      _tag: "command", workdir: Option.some("/u"), exitCode: Option.none(), signal: Option.none(),
+      durationMs: 120_100, timedOut: true, timeoutMs: Option.none(),
+    }))
+    expect(Option.getOrUndefined(toolLine(timedOutLegacyNone).detail)).toBe("timed out")
+
+    expect(commandDetailsNote(timedOut120, {
+      _tag: "command", workdir: Option.some("/u"), exitCode: Option.none(), signal: Option.none(),
+      durationMs: 120_100, timedOut: true, timeoutMs: Option.some(120_000),
+    }, false)).toBe("Timed out after 120s limit. Took 120.1s.")
+
+    expect(commandDetailsNote(timedOutLegacyMs, {
+      _tag: "command", workdir: Option.some("/u"), exitCode: Option.none(), signal: Option.none(),
+      durationMs: 185, timedOut: true, timeoutMs: Option.some(180),
+    }, true)).toBe("Timed out after 180ms limit. Took 185ms.")
+
+    expect(commandDetailsNote(timedOutLegacyNone, {
+      _tag: "command", workdir: Option.some("/u"), exitCode: Option.none(), signal: Option.none(),
+      durationMs: 120_100, timedOut: true, timeoutMs: Option.none(),
+    }, false)).toBe("Timed out. Took 120.1s.")
+
+    const customCall = call("t4", "shell", { command: "make", timeoutSeconds: 300 })
+    const customDetails = {
+      _tag: "command" as const, workdir: Option.some("/u"), exitCode: Option.some(0), signal: Option.none(),
+      durationMs: 4_200, timedOut: false, timeoutMs: Option.some(300_000),
+    }
+    expect(commandDetailsNote(customCall, customDetails, true)).toBe("Took 4.2s (300s timeout).")
+    expect(commandDetailsNote(customCall, customDetails, false)).toBe("No output. Took 4.2s (300s timeout).")
+
+    const defaultCall = call("t5", "shell", { command: "mkdir foo" })
+    const defaultDetails = {
+      _tag: "command" as const, workdir: Option.some("/u"), exitCode: Option.some(0), signal: Option.none(),
+      durationMs: 15, timedOut: false, timeoutMs: Option.some(120_000),
+    }
+    expect(commandDetailsNote(defaultCall, defaultDetails, false)).toBe("No output. Took 15ms.")
+    expect(commandDetailsNote(defaultCall, defaultDetails, true)).toBeUndefined()
+    expect(commandDetailsNote(defaultCall, { ...defaultDetails, exitCode: Option.some(2) }, false)).toBe("No output. Exit code 2. Took 15ms.")
+    expect(commandDetailsNote(defaultCall, { ...defaultDetails, exitCode: Option.none(), signal: Option.some("SIGSEGV") }, false)).toBe("No output. Ended by signal SIGSEGV. Took 15ms.")
   })
 
   it("read a call cut off as stopped", () => {
@@ -105,7 +162,7 @@ describe("timeline", () => {
   })
 
   it("keeps a message delivered between a turn's steps inside that turn, ending it once", () => {
-    const ran = call("c1", "shell", { command: "ls" }, done({ _tag: "command", workdir: Option.some("/u"), exitCode: Option.some(0), signal: Option.none(), durationMs: 5, timedOut: false }))
+    const ran = call("c1", "shell", { command: "ls" }, done({ _tag: "command", workdir: Option.some("/u"), exitCode: Option.some(0), signal: Option.none(), durationMs: 5, timedOut: false, timeoutMs: Option.some(120_000) }))
     const entries = [
       user("u1", "list files"),
       step("s1", "t1", [], [ran]),
@@ -138,7 +195,7 @@ const said = (text: string) => ({ _tag: "text" as const, text, time: { started: 
 const sentAt = (id: string, text: string, time: number): TranscriptEntry => ({ _tag: "user", id: id as never, time, parts: [{ _tag: "text", text }] })
 const endingAt = (entry: StepEntry, time: number): StepEntry => ({ ...entry, end: Option.map(entry.end, (end) => ({ ...end, time })) })
 const ran = (id: string, command: string, exit = 0) =>
-  call(id, "shell", { command }, done({ _tag: "command", workdir: Option.some("/u"), exitCode: Option.some(exit), signal: Option.none(), durationMs: 5, timedOut: false }))
+  call(id, "shell", { command }, done({ _tag: "command", workdir: Option.some("/u"), exitCode: Option.some(exit), signal: Option.none(), durationMs: 5, timedOut: false, timeoutMs: Option.some(120_000) }))
 const edited = (id: string, path: string) =>
   call(id, "edit", { path }, done({
     _tag: "file_change",

@@ -1,9 +1,36 @@
 import { AgentMode, MaxToolCallsPerTurn } from '@magnitudedev/acn-protocol/schemas/agent-event'
-import { ChatPromptText, MAX_CHAT_PROMPT_LENGTH } from '@magnitudedev/acn-protocol/schemas/server-settings'
+import {
+  CHAT_FONT_SIZES,
+  ChatFontSize,
+  ChatPromptText,
+  DEFAULT_CHAT_FONT_SIZE,
+  DEFAULT_UI_ZOOM,
+  MAX_CHAT_PROMPT_LENGTH,
+  MAX_UI_ZOOM,
+  MIN_UI_ZOOM,
+  UI_ZOOM_LEVELS,
+  UiZoom,
+  formatUiZoomPercent,
+  snapUiZoom,
+  stepUiZoom,
+} from '@magnitudedev/acn-protocol/schemas/server-settings'
 import { Option, Schema } from 'effect'
 import { CustomModelsConfigSchema } from './custom-models'
 
-export { MAX_CHAT_PROMPT_LENGTH }
+export {
+  CHAT_FONT_SIZES,
+  ChatFontSize,
+  DEFAULT_CHAT_FONT_SIZE,
+  DEFAULT_UI_ZOOM,
+  MAX_CHAT_PROMPT_LENGTH,
+  MAX_UI_ZOOM,
+  MIN_UI_ZOOM,
+  UI_ZOOM_LEVELS,
+  UiZoom,
+  formatUiZoomPercent,
+  snapUiZoom,
+  stepUiZoom,
+}
 
 /**
  * Normalizes a configured chat prompt (`chatInstructions` or `chatSystemPrompt`).
@@ -194,6 +221,8 @@ export const MagnitudeConfigSchema = Schema.Struct({
   autoDownloadUpdates: SerializableOptional(Schema.Boolean),
   pinnedVersion: SerializableOptional(SemverVersionSchema),
   appearance: SerializableOptional(Schema.Literal("system", "light", "dark")),
+  uiZoom: SerializableOptional(UiZoom),
+  chatFontSize: SerializableOptional(ChatFontSize),
   modelsDirectory: SerializableOptional(Schema.NonEmptyTrimmedString.pipe(Schema.maxLength(4_096))),
   devices: SerializableOptional(GpuDevicesConfigSchema),
   // Minutes a loaded model stays resident without requests; null disables idle unloading, absent means 60.

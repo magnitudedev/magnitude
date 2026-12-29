@@ -3008,11 +3008,18 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         }
     }
 
+    /// The device store's ledger estimate now (`Ledger::estimate`): what the
+    /// load holds committed, what evictable cache it holds, and what
+    /// unallocated room remains.
+    pub fn device_estimate(&self) -> crate::memory::ledger::Estimate {
+        self.resources.ledgers().device().estimate()
+    }
+
     /// What the process holds in the device's store now, by its ledger
     /// (`Estimate::allocated`): what a release or growth is recorded
     /// beside.
     pub fn held_bytes(&self) -> u64 {
-        self.resources.ledgers().device().estimate().allocated()
+        self.device_estimate().allocated()
     }
 
     /// What the process holds in `tier`'s store now, by its ledger

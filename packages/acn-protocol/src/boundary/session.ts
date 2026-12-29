@@ -8,6 +8,7 @@ import { RawMentionOccurrence, RawMessageUploads } from "../schemas/attachments"
 import { ResponseReasoningEffort } from "../schemas/model-call"
 import { ServingModelId } from "../schemas/serving-usage"
 import { AgentMode } from "../schemas/agent-event"
+import { SamplingDefaultsSchema } from "../schemas/model-state"
 import { SessionPage } from "../schemas/transcript"
 import {
   BlobBytes,
@@ -24,19 +25,15 @@ import {
 // its own earlier effect and does nothing. Limits here are command policy: stored events constrain
 // structure only, so a limit can change without making any stored event undecodable.
 
-const range = (min: number, max: number) => Schema.Number.pipe(Schema.finite(), Schema.between(min, max))
-const positiveUpTo = (max: number) =>
-  Schema.Number.pipe(Schema.finite(), Schema.greaterThan(0), Schema.lessThanOrEqualTo(max))
-
 export const RequestedTurnSettings = Schema.Struct({
-  temperature: optional(range(0, 2)),
+  temperature: SamplingDefaultsSchema.fields.temperature,
   maxOutputTokens: optional(Schema.Number.pipe(Schema.int(), Schema.between(1, 2_000_000))),
-  topP: optional(positiveUpTo(1)),
-  topK: optional(Schema.Number.pipe(Schema.int(), Schema.between(0, 1 << 24))),
-  minP: optional(range(0, 1)),
-  repetitionPenalty: optional(positiveUpTo(100)),
-  presencePenalty: optional(range(-2, 2)),
-  frequencyPenalty: optional(range(-2, 2)),
+  topP: SamplingDefaultsSchema.fields.topP,
+  topK: SamplingDefaultsSchema.fields.topK,
+  minP: SamplingDefaultsSchema.fields.minP,
+  repetitionPenalty: SamplingDefaultsSchema.fields.repetitionPenalty,
+  presencePenalty: SamplingDefaultsSchema.fields.presencePenalty,
+  frequencyPenalty: SamplingDefaultsSchema.fields.frequencyPenalty,
   seed: optional(Schema.Number.pipe(Schema.int(), Schema.between(0, 0xffffffff))),
   stop: Schema.Array(Schema.String.pipe(Schema.minLength(1), Schema.maxLength(1024))).pipe(Schema.maxItems(16)),
 })

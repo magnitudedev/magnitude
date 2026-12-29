@@ -2,7 +2,7 @@ import { useState, type ReactNode } from "react"
 import { Option } from "effect"
 import { useAtomValue, Result } from "@effect-atom/atom-react"
 import type { BlobId, ContentBlock, SessionId, StoredFile, ToolCallEntry } from "@magnitudedev/sdk"
-import { editDiff, editLineCounts, printedOutput, resolvedFileChange, toolLine, useAgentClient, type ToolKind, type ToolLine } from "@magnitudedev/client-common"
+import { commandDetailsNote, editDiff, editLineCounts, printedOutput, resolvedFileChange, toolLine, useAgentClient, type ToolKind, type ToolLine } from "@magnitudedev/client-common"
 import {
   CaretRightIcon,
   SidebarSimpleIcon,
@@ -241,7 +241,15 @@ function ToolDetailsView({
       const details = Option.getOrUndefined(outcome.details)
 
       if (details?._tag === "command") {
-        return <ContentBlocksView blocks={outcome.content} sessionId={sessionId} openBlob={openBlob} command />
+        const hasOutput = outcome.content.some((block) =>
+          block._tag === "file" || block.text.length > 0 || Option.isSome(block.saved) || Option.exists(block.truncated, Boolean))
+        const note = commandDetailsNote(call, details, hasOutput)
+        return (
+          <>
+            {note && <p className="chat-tool-note">{note}</p>}
+            <ContentBlocksView blocks={outcome.content} sessionId={sessionId} openBlob={openBlob} command />
+          </>
+        )
       }
 
       if (details?._tag === "file_change") {

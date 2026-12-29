@@ -344,6 +344,28 @@ in `lfm2.cpp`, `kimi-k2.cpp`, `qwen3-coder.cpp`, and `chat-auto-parser-generator
 `LFM2.5-1.2B-Thinking` and `Kimi-K2-Thinking`) no longer mutate the compiled parser on
 `enable_thinking: false` (#918).
 
+Patch 0060 aligns `parse_class` in `common/json-schema-to-grammar.cpp` with ECMA-262 Annex B
+`CharacterRangeOrUnion` when `-` is adjacent to a character class shorthand escape (`\d`, `\w`,
+`\s`) so native GBNF grammar construction agrees with `inference/engine/chat/src/schema.rs` (#920).
+When a class shorthand escape is followed by `-` and another atom before `]`, `parse_class` now
+consumes `-` and the right atom as literal union members rather than letting the right atom start a
+subsequent range (such as `[\d-a-f]` or `[\w--f]`), and when a single atom is followed by `-` and a
+class shorthand escape (such as `[a-\d]` or `[0-\d]`), it emits both operands and literal `-` as
+union members instead of throwing `Unsupported`.
+
+Patch 0061 adds `parse_numeric_negation_expression` to `common/jinja/parser.cpp` so unary `-` is
+accepted at the start of any operand expression, including when the lexer classifies `-` after a
+keyword such as `else` or `not` as `additive_binary_operator` (as in NemoChonk's
+`... if condition else -1`) (#955). It reuses the existing `unary_expression` numeric negation
+evaluator and `depth_guard`.
+
+Patch 0062 gates synthetic `[THINK][/THINK]` prefix closing in `common/parsers/ministral3.cpp` on
+`!is_v15` so Mistral v15 (NemoChonk) templates — whose `[MODEL_SETTINGS]` block declares an explicit
+closed `reasoning_effort` domain (`low`, `high`, `max`) without a disabled mode — no longer
+synthesize a fake `enable_thinking: false` `[THINK][/THINK]` prefill or mutate the compiled parser
+when `enable_thinking` is false, while older Ministral 3 templates (`!is_v15`) keep their existing
+behavior.
+
 To refresh the extraction, use the provenance record and patch series in a maintainer workflow,
 then check in the resulting patched sources. Source preparation is deliberately not part of a
 consumer build.

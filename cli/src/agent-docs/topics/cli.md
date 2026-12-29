@@ -44,7 +44,7 @@ magnitude devices list
 magnitude devices set <auto | device-numbers...>
 magnitude memory show
 magnitude memory set [--ram-max <size>] [--ram-reserve <size>] [--vram-max <size>] [--vram-reserve <size>] [--device <device>]
-magnitude memory reset
+magnitude memory reset [--device <device>]
 magnitude models list [--all] [--hidden]
 magnitude models recommend [--country <code>] [--limit <count>]
 magnitude models search <query> [--limit <count>] [--more <cursor>]
@@ -102,6 +102,8 @@ engine's developer `detail`), and drafter verdicts. Optional fields are omitted 
 stay on stderr with a nonzero exit in both modes; with `--json` an error is one JSON document,
 `{"error": {"message": "...", "code": "..."}}`, whose `code` is a stable snake_case identifier. No command prompts or reads standard input: where
 a choice is needed it takes the app's default and prints what it chose.
+
+`memory` inspects and configures RAM and VRAM caps and reserves. Per-GPU limits set with `memory set --device <device>` replace the global `vram` default for that GPU rather than stacking with it; `memory show` lists each pool's active limit source, `memory reset --device <device>` clears a single GPU's override so it inherits the global default, and `memory reset` clears all limits.
 
 `models` finds, downloads, and runs models. `models recommend` lists the tested models for this
 computer at the quant chosen for each, with every quant of its ladder; `models search` searches

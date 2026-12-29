@@ -57,9 +57,11 @@ export const CurlReleaseUploadTransport = Layer.succeed(ReleaseUploadTransport, 
     const responsePath = join(temporary, "response.json")
     const responseHeadersPath = join(temporary, "response.headers")
     // Keep credentials out of process arguments and transfer logs.
-    yield* fs.writeFileString(headersPath, `Authorization: Bearer ${token}\nAccept: application/vnd.github+json\nX-GitHub-Api-Version: 2022-11-28\nContent-Type: application/octet-stream\nConnection: close\n`, { mode: 0o600 })
+    // Disable HTTP 100-continue (`Expect:`) so large POST uploads stream immediately instead of
+    // stalling until `--max-time` on GitHub's upload edge.
+    yield* fs.writeFileString(headersPath, `Authorization: Bearer ${token}\nAccept: application/vnd.github+json\nX-GitHub-Api-Version: 2022-11-28\nContent-Type: application/octet-stream\nConnection: close\nExpect:\n`, { mode: 0o600 })
     const child = yield* Command.make("curl", "--http1.1", "--show-error",
-      "--connect-timeout", "15", "--max-time", "180", "--speed-time", "30", "--speed-limit", "1024",
+      "--connect-timeout", "15", "--max-time", "90", "--speed-time", "30", "--speed-limit", "1024",
       "--header", `@${headersPath}`, "--request", "POST", "--upload-file", file.path,
       "--output", responsePath, "--dump-header", responseHeadersPath,
       "--write-out", "%{json}", url,

@@ -146,7 +146,19 @@ struct SchedulerState {
     active_total: usize,
     active_background: usize,
     active_idle_drip: usize,
+    background_pauses: usize,
+    idle_drip_pauses: usize,
     waiters: [std::collections::VecDeque<tokio::sync::oneshot::Sender<SchedulerPermit>>; 5],
+    background_idle_waiters: Vec<tokio::sync::oneshot::Sender<()>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PauseScope {
+    /// Pause all non-`Interactive` tiers (`LocalModels`, `CatalogFrontier`,
+    /// `BackgroundCatalog`, `IdleDrip`) while admitting `Interactive`.
+    Background,
+    /// Pause only `IdleDrip` while admitting all higher tiers.
+    IdleDrip,
 }
 
 impl SchedulerState {
@@ -179,10 +191,13 @@ impl SchedulerState {
             AssessmentPriority::LocalModels
             | AssessmentPriority::CatalogFrontier
             | AssessmentPriority::BackgroundCatalog => {
-                self.active_background < background_concurrency
+                self.background_pauses == 0 && self.active_background < background_concurrency
             }
             AssessmentPriority::IdleDrip => {
-                self.active_background < background_concurrency && self.active_idle_drip == 0
+                self.background_pauses == 0
+                    && self.idle_drip_pauses == 0
+                    && self.active_background < background_concurrency
+                    && self.active_idle_drip == 0
             }
         }
     }
@@ -201,11 +216,39 @@ impl SchedulerState {
         self.active_total -= 1;
         if priority != AssessmentPriority::Interactive {
             self.active_background -= 1;
+            if self.active_background == 0 {
+                for waiter in self.background_idle_waiters.drain(..) {
+                    let _ = waiter.send(());
+                }
+            }
         }
         if priority == AssessmentPriority::IdleDrip {
             self.active_idle_drip -= 1;
         }
     }
+}
+
+/// RAII pause hold on an [`AssessmentScheduler`]. Dropping it decrements the
+/// pause counter and wakes eligible queued waiters automatically.
+pub(crate) struct SchedulerPauseGuard {
+    scheduler: Option<Arc<AssessmentScheduler>>,
+    scope: PauseScope,
+}
+
+impl Drop for SchedulerPauseGuard {
+    fn drop(&mut self) {
+        if let Some(scheduler) = self.scheduler.take() {
+            scheduler.resume(self.scope);
+        }
+    }
+}
+
+/// RAII guard holding background assessment queues paused while a foreground
+/// model load is active. Dropping it immediately resumes queued background
+/// assessments.
+pub struct ForegroundLoadGuard {
+    _background: SchedulerPauseGuard,
+    _idle_drip: SchedulerPauseGuard,
 }
 
 /// Single-owner 5-tier priority scheduler for assessment work:
@@ -256,7 +299,10 @@ impl AssessmentScheduler {
                 active_total: 0,
                 active_background: 0,
                 active_idle_drip: 0,
+                background_pauses: 0,
+                idle_drip_pauses: 0,
                 waiters: std::array::from_fn(|_| std::collections::VecDeque::new()),
+                background_idle_waiters: Vec::new(),
             }),
         })
     }
@@ -305,6 +351,49 @@ impl AssessmentScheduler {
             .expect("assessment scheduler lock poisoned");
         state.record_release(priority);
         dispatch_locked(self, &mut state);
+    }
+
+    pub(crate) fn pause(self: &Arc<Self>, scope: PauseScope) -> SchedulerPauseGuard {
+        let mut state = self
+            .state
+            .lock()
+            .expect("assessment scheduler lock poisoned");
+        match scope {
+            PauseScope::Background => state.background_pauses += 1,
+            PauseScope::IdleDrip => state.idle_drip_pauses += 1,
+        }
+        SchedulerPauseGuard {
+            scheduler: Some(Arc::clone(self)),
+            scope,
+        }
+    }
+
+    fn resume(self: &Arc<Self>, scope: PauseScope) {
+        let mut state = self
+            .state
+            .lock()
+            .expect("assessment scheduler lock poisoned");
+        match scope {
+            PauseScope::Background => state.background_pauses -= 1,
+            PauseScope::IdleDrip => state.idle_drip_pauses -= 1,
+        }
+        dispatch_locked(self, &mut state);
+    }
+
+    pub(crate) async fn wait_background_idle(self: &Arc<Self>) {
+        let rx = {
+            let mut state = self
+                .state
+                .lock()
+                .expect("assessment scheduler lock poisoned");
+            if state.active_background == 0 {
+                return;
+            }
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            state.background_idle_waiters.push(tx);
+            rx
+        };
+        let _ = rx.await;
     }
 
     #[cfg(test)]
@@ -492,6 +581,33 @@ impl ModelAssessor {
 
     pub fn release_catalog(&self) -> &Arc<ReleaseCatalog> {
         &self.release_catalog
+    }
+
+    /// Pause background assessment queues while a foreground model load runs,
+    /// without blocking `Interactive` assessments or in-flight preparations
+    /// that already hold a cache `OnceCell`.
+    pub fn pause_background_for_load(&self) -> ForegroundLoadGuard {
+        ForegroundLoadGuard {
+            _background: self.background_scheduler.pause(PauseScope::Background),
+            _idle_drip: self.preparation_scheduler.pause(PauseScope::IdleDrip),
+        }
+    }
+
+    /// Pause background assessment queues for the lifetime of an active
+    /// foreground model load, wait briefly for any currently running
+    /// background preparation closures to finish so caches are not evicted out
+    /// from under them, and then release cached preparations and release
+    /// headers. Dropping the returned [`ForegroundLoadGuard`] resumes
+    /// background assessments automatically.
+    pub async fn quiesce_and_release_caches_for_load(&self) -> ForegroundLoadGuard {
+        let guard = self.pause_background_for_load();
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            self.preparation_scheduler.wait_background_idle(),
+        )
+        .await;
+        self.release_caches();
+        guard
     }
 
     /// Release cached model preparations and decompressed release planner headers,
@@ -2283,6 +2399,61 @@ mod tests {
         assert_eq!(scheduler.active_counts(), (1, 1, 0));
         // Drop rx_future WITHOUT polling it again: must drop the buffered SchedulerPermit and release!
         drop(rx_future);
+        assert_eq!(scheduler.active_counts(), (0, 0, 0));
+    }
+
+    #[tokio::test]
+    async fn foreground_pause_blocks_background_allows_interactive_and_resumes_on_drop() {
+        let scheduler = AssessmentScheduler::new(2, 3);
+        let in_flight = scheduler.acquire(AssessmentPriority::BackgroundCatalog).await;
+
+        let pause = scheduler.pause(PauseScope::Background);
+
+        // New background tiers must wait while paused, while Interactive is admitted immediately.
+        let s_bg = Arc::clone(&scheduler);
+        let bg_task = tokio::spawn(async move {
+            let _permit = s_bg.acquire(AssessmentPriority::LocalModels).await;
+        });
+        let s_drip = Arc::clone(&scheduler);
+        let drip_task = tokio::spawn(async move {
+            let _permit = s_drip.acquire(AssessmentPriority::IdleDrip).await;
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        assert!(!bg_task.is_finished(), "background work must remain paused");
+        assert!(!drip_task.is_finished(), "idle drip must remain paused");
+
+        let interactive = tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            scheduler.acquire(AssessmentPriority::Interactive),
+        )
+        .await
+        .expect("Interactive must not be blocked by foreground background pause");
+        drop(interactive);
+
+        // wait_background_idle completes as soon as the already-running background permit drops.
+        let s_idle = Arc::clone(&scheduler);
+        let idle_wait = tokio::spawn(async move {
+            s_idle.wait_background_idle().await;
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        assert!(!idle_wait.is_finished(), "must wait for in-flight background work");
+        drop(in_flight);
+        tokio::time::timeout(std::time::Duration::from_millis(100), idle_wait)
+            .await
+            .expect("idle wait must wake once in-flight background work finishes")
+            .unwrap();
+        assert!(!bg_task.is_finished(), "paused background waiters stay queued after drain");
+
+        // Dropping the pause guard immediately resumes queued background waiters.
+        drop(pause);
+        tokio::time::timeout(std::time::Duration::from_millis(100), bg_task)
+            .await
+            .expect("background waiter must wake after pause drops")
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_millis(100), drip_task)
+            .await
+            .expect("idle drip waiter must wake after pause drops")
+            .unwrap();
         assert_eq!(scheduler.active_counts(), (0, 0, 0));
     }
 }
