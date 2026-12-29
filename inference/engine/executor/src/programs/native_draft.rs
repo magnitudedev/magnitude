@@ -2893,14 +2893,13 @@ impl<'r, 'a, G: GraphDraft + 'a> BlockPass<'r, 'a, G> {
             self.model.token_scope,
             WeightKind::Embedding,
             weights,
-            constants,
         )?;
         // The empty directory: every table this graph gathers, it gathers by
         // the host's rows or the rows of a table held whole (`gathered_table`).
         let direct = table.by_rows(graph, constants)?;
         let (tokens, residual, layers) = self.backbone(
             graph,
-            (&table, &direct),
+            (&mut table, &direct),
             layer_weights,
             injection,
             drafting,
@@ -2939,7 +2938,7 @@ impl<'r, 'a, G: GraphDraft + 'a> BlockPass<'r, 'a, G> {
     fn backbone(
         &self,
         graph: &mut G,
-        (table, direct): (&GatheredTable, &RowDirectory),
+        (table, direct): (&mut GatheredTable, &RowDirectory),
         layer_weights: &[Option<AttentionWeights>],
         injection: &[Option<LayerPorts>],
         drafting: &[DraftingLayer<AttentionPass<Dim, AttentionTopology>>],
@@ -2951,6 +2950,7 @@ impl<'r, 'a, G: GraphDraft + 'a> BlockPass<'r, 'a, G> {
     ) -> Result<(NativePort, WorkflowTensor, Vec<LayerPorts>), GraphError> {
         let (entries, numbers, planned) = (self.entries, self.numbers, &self.numbers.weights);
         let (hidden, rows, block_rows, epsilon) = (&numbers.hidden, self.rows, self.class.block_rows, self.epsilon);
+        let (table_scale, scale_extent) = table.scale(graph, planned, weights, constants)?;
         let rht_tag = GraphConstant::empty_of(
             graph,
             Element::i32(),
@@ -2963,7 +2963,7 @@ impl<'r, 'a, G: GraphDraft + 'a> BlockPass<'r, 'a, G> {
             ("D", hidden.clone()),
             ("R", direct.shape[0].clone()),
             ("F", direct.shape[1].clone()),
-            ("WS", table.scale_extent.clone()),
+            ("WS", scale_extent.clone()),
             ("RHT", Dim::from(self.model.embedding_rht_mode)),
         ];
         let tokens = graph.input_for(entries.embedding, "tokens", &embedding_dims)?;
@@ -2975,7 +2975,7 @@ impl<'r, 'a, G: GraphDraft + 'a> BlockPass<'r, 'a, G> {
                     table: (&table.table).into(),
                     tokens: tokens.tensor().into(),
                     directory: (&direct.tensor).into(),
-                    table_scale: (&table.scale).into(),
+                    table_scale: (&table_scale).into(),
                     rht: (&rht_tag).into(),
                     scale: self.embedding_scale,
                     normalize: 0.into(),
@@ -5144,12 +5144,8 @@ fn correct_candidates<'a, G: GraphDraft + 'a>(
     // The candidates' token rows (rows the device selects, a landed read of
     // a table with landing slots): their embeddings, projected into the
     // corrector width unless it is the draft's.
-    let (gathered, table_rows, table_scale, scale_extent) = (
-        path.table.table.clone(),
-        path.table.rows.clone(),
-        path.table.scale.clone(),
-        path.table.scale_extent.clone(),
-    );
+    let (table_scale, scale_extent) = path.table.scale(graph, planned, weights, constants)?;
+    let (gathered, table_rows) = (path.table.table.clone(), path.table.rows.clone());
     let rht_tag = GraphConstant::empty_of(
         graph,
         Element::i32(),

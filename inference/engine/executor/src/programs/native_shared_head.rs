@@ -533,7 +533,6 @@ fn shared_head_graph<'a, G: GraphDraft + 'a>(
         WeightScope::Target,
         WeightKind::Embedding,
         &mut weights,
-        &mut constants,
     )?;
     let input = packed_weight(
         &mut graph,
@@ -599,13 +598,15 @@ fn shared_head_graph<'a, G: GraphDraft + 'a>(
         &[0, topology.embedding_rht],
         &mut constants,
     )?;
+    let (table_scale, scale_extent) =
+        table.scale(&mut graph, planned, &mut weights, &mut constants)?;
     let embedding_dims = [
         ("M", slots.clone()),
         ("V", table.rows.clone()),
         ("D", hidden.clone()),
         ("R", Dim::from(0)),
         ("F", Dim::from(1)),
-        ("WS", table.scale_extent.clone()),
+        ("WS", scale_extent.clone()),
         ("RHT", Dim::from(topology.embedding_rht)),
     ];
     let join_dims = [("M", slots.clone()), ("D", hidden.clone()), ("T", Dim::from(2))];
@@ -640,12 +641,7 @@ fn shared_head_graph<'a, G: GraphDraft + 'a>(
     for step in 0..topology.steps {
         // The first pass embeds the host's rows, a chained pass the rows
         // the device selected, a landed read of a table with landing slots.
-        let (gathered, table_rows, table_scale, scale_extent) = (
-            table.table.clone(),
-            table.rows.clone(),
-            table.scale.clone(),
-            table.scale_extent.clone(),
-        );
+        let (gathered, table_rows) = (table.table.clone(), table.rows.clone());
         let embed = |graph: &mut G,
                      tokens: seismic::WorkflowTensorRef<'_>,
                      directory: &RowDirectory| {

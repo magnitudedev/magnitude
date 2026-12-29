@@ -453,7 +453,7 @@ pub(crate) fn ngram<'a, G: GraphDraft + 'a>(
 
     // Read and decode them: one table row of `width` per head, a batch
     // row's heads one after another.
-    let mut table = GatheredTable::of(graph, load, scope, WeightKind::NGramTable, weights, constants)?;
+    let mut table = GatheredTable::of(graph, load, scope, WeightKind::NGramTable, weights)?;
     let (decoded, table_ports) = stored_table_rows(
         graph,
         entries.stored,

@@ -68,7 +68,8 @@ use crate::{
         native_target_graph::{
             complete, selection_scores,
             BankPort, CheckedLandingEntries, GatheredTable, GraphPark, GraphTimeline, GraphWeights,
-            LandedReadPorts, LandingEntries, TARGET_TABLE, WeightPart, WeightPort, weight,
+            LandedReadPorts, LandingEntries, PlannedWeights, TARGET_TABLE, WeightPart, WeightPort,
+            weight,
         },
     },
 };
@@ -1154,6 +1155,14 @@ fn head_graph_draft<'a, G: GraphDraft + 'a>(
     // feed-forward sublayers ([`head_sublayer`]).
     let head = WeightScope::HeadBlock(0);
     let mut constants = Vec::new();
+    // `draft_rows` has no second-level scale operand; reject a scaled token table.
+    if planned.weight(TARGET_TABLE)?.scale.is_some() {
+        return Err(format!(
+            "token table {:?} has a second-level scale unsupported by draft_rows",
+            TARGET_TABLE
+        )
+        .into());
+    }
     // The entry pass embeds the host's tokens, a chained pass the tokens
     // the device selected.
     let mut table = GatheredTable::of(
@@ -1162,7 +1171,6 @@ fn head_graph_draft<'a, G: GraphDraft + 'a>(
         WeightScope::Target,
         WeightKind::Embedding,
         &mut weights,
-        &mut constants,
     )?;
     let embedding_norm = weight!(head, WeightKind::HeadEmbeddingNorm);
     let hidden_norm = weight!(head, WeightKind::HeadHiddenNorm);

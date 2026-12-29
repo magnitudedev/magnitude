@@ -574,9 +574,6 @@ pub(crate) struct GatheredTable {
     pub table: WorkflowTensor,
     /// The rows of `table`: the readers' `V`.
     pub rows: Dim,
-    /// Resident second-level scale (`[0]`, `[1]`, or `[V]`), and its extent `WS`.
-    pub scale: WorkflowTensor,
-    pub scale_extent: Dim,
     role: WeightRole,
     /// The shape of a streamed table's directory; `[0, 1]` of a table held
     /// whole.
@@ -586,6 +583,10 @@ pub(crate) struct GatheredTable {
     /// The directory's port, declared by the graph's first read of selected
     /// rows: a graph that reads none has no such port.
     directory: Option<RowDirectory>,
+    /// Resident second-level scale (`[0]`, `[1]`, or `[V]`) and its extent
+    /// `WS`, declared by the graph's first scaled read: a reader with no scale
+    /// port (`stored_rows`, `draft_rows`) declares none.
+    scale: Option<(WorkflowTensor, Dim)>,
 }
 
 impl GatheredTable {
@@ -596,25 +597,38 @@ impl GatheredTable {
         scope: WeightScope,
         kind: WeightKind,
         ports: &mut Vec<(WeightPort, NativePort)>,
-        constants: &mut Vec<GraphConstant>,
     ) -> Result<Self, GraphError> {
         let role = WeightRole { scope, kind };
         let view = weights.weight(role)?;
         let table = weight_port(graph, weights, role, WeightPart::Values, ports)?
             .tensor()
             .clone();
-        let (scale_port, scale_extent) = weight_scale_port(graph, weights, role, ports, constants)?;
-        let scale = scale_port.tensor().clone();
         Ok(Self {
             table,
             rows: view.table_rows()?,
-            scale,
-            scale_extent,
             role,
             directory_shape: view.directory,
             direct: None,
             directory: None,
+            scale: None,
         })
+    }
+
+    /// The table's second-level scale (`[0]`, `[1]`, or `[V]`) and its extent
+    /// `WS`, declared by the graph's first scaled read: a reader with no scale
+    /// port (`stored_rows`, `draft_rows`) declares none.
+    pub(crate) fn scale<G: GraphDraft>(
+        &mut self,
+        graph: &mut G,
+        weights: &(impl PlannedWeights + ?Sized),
+        ports: &mut Vec<(WeightPort, NativePort)>,
+        constants: &mut Vec<GraphConstant>,
+    ) -> Result<(WorkflowTensor, Dim), GraphError> {
+        if let Some(scale) = &self.scale {
+            return Ok(scale.clone());
+        }
+        let (port, extent) = weight_scale_port(graph, weights, self.role, ports, constants)?;
+        Ok(self.scale.insert((port.tensor().clone(), extent)).clone())
     }
 
     /// The directory of a read of the table's own rows, as the host gives
@@ -939,6 +953,13 @@ pub(crate) fn stored_table_rows<'a, G: GraphDraft + 'a>(
     let view = weights.weight(table.role)?;
     if !matches!(view.holding, ViewHolding::Streamed(StreamedFill::Stored)) {
         return Err(format!("planned weight {:?} is not a stored table", table.role).into());
+    }
+    if view.scale.is_some() {
+        return Err(format!(
+            "stored table {:?} has a second-level scale unsupported by stored_rows",
+            table.role
+        )
+        .into());
     }
     let [records, record_rows, width] = &view.shape[..] else {
         return Err(format!("stored table {:?} is not records of rows", table.role).into());
