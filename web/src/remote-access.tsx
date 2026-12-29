@@ -1,4 +1,4 @@
-import { useUiText } from "./i18n/draft"
+import { useUiText, useLocale, type UiTranslator, translateUi } from "./i18n/draft"
 import { createContext, useContext, useMemo, useState, type ReactNode } from "react"
 import { Atom, Result, useAtomSet, useAtomValue } from "@effect-atom/atom-react"
 import { Effect, Option } from "effect"
@@ -43,33 +43,34 @@ export const signOut = (origin: string) => withFetch(signOutRemotely(origin)).pi
 
 type SignInError = SignInFailure | ServiceUnavailable | InvalidServiceResponse
 
-const failureMessage = (failure: Option.Option<SignInError>) => {
+const failureMessage = (failure: Option.Option<SignInError>, trUi: UiTranslator = (source, params) => translateUi("en", source, params)) => {
   const value = Option.getOrUndefined(failure)
-  if (value?._tag === "SignInThrottled") return { title: "Too many attempts", description: `Wait ${value.retryAfterSeconds === 1 ? "a second" : `${value.retryAfterSeconds} seconds`}, then try again.` }
-  if (value?._tag !== "SignInRefused") return { title: "Can’t reach Magnitude", description: "Check that Magnitude is running on that computer and that this device can reach it." }
+  if (value?._tag === "SignInThrottled") return { title: trUi("Too many attempts"), description: value.retryAfterSeconds === 1 ? trUi("Wait a second, then try again.") : trUi("Wait {seconds} seconds, then try again.", { seconds: value.retryAfterSeconds }) }
+  if (value?._tag !== "SignInRefused") return { title: trUi("Can’t reach Magnitude"), description: trUi("Check that Magnitude is running on that computer and that this device can reach it.") }
   switch (value.reason) {
-    case "WrongKey": return { title: "That key didn’t work", description: "Check Settings → Network on the host, network.apiKey in config.json, or docker logs / MAGNITUDE_NETWORK_KEY in Docker." }
-    case "NoKey": return { title: "No key is set", description: "Generate a key in Settings → Network, set network.apiKey in config.json, or set MAGNITUDE_NETWORK_KEY and restart Magnitude." }
-    case "NetworkAccessOff": return { title: "Network access is off", description: "Turn on Network access and Remote web interface in Settings on the computer running Magnitude." }
-    case "CrossOrigin": return { title: "Couldn’t sign in", description: "Open Magnitude using its own address, then try again." }
+    case "WrongKey": return { title: trUi("That key didn’t work"), description: trUi("Check Settings → Network on the host, network.apiKey in config.json, or docker logs / MAGNITUDE_NETWORK_KEY in Docker.") }
+    case "NoKey": return { title: trUi("No key is set"), description: trUi("Generate a key in Settings → Network, set network.apiKey in config.json, or set MAGNITUDE_NETWORK_KEY and restart Magnitude.") }
+    case "NetworkAccessOff": return { title: trUi("Network access is off"), description: trUi("Turn on Network access and Remote web interface in Settings on the computer running Magnitude.") }
+    case "CrossOrigin": return { title: trUi("Couldn’t sign in"), description: trUi("Open Magnitude using its own address, then try again.") }
   }
 }
 
 /** The page a browser on another device shows until it signs in with the Network access key. */
 export function SignIn({ origin, keyConfigured, onSignedIn }: { origin: string; keyConfigured: boolean; onSignedIn: () => void }) {
   const trUi = useUiText()
+  const locale = useLocale()
   const [key, setKey] = useState("")
   const action = useMemo(() => Atom.fn((value: string) => withFetch(signInRemotely(origin, value)).pipe(Effect.tap(() => Effect.sync(onSignedIn)))), [origin, onSignedIn])
   const submit = useAtomSet(action)
   const result = useAtomValue(action)
-  const error = Result.isFailure(result) && !result.waiting ? failureMessage(Result.error(result)) : undefined
+  const error = Result.isFailure(result) && !result.waiting ? failureMessage(Result.error(result), trUi) : undefined
   return <main className="flex min-h-dvh items-center justify-center bg-slate-50 px-4 py-10 text-slate-900 dark:bg-slate-925 dark:text-slate-100">
     <div className="w-full max-w-sm">
       <div className="mb-6 flex items-center gap-2.5"><MagnitudeMark className="size-8" /><span className="font-heading text-lg font-semibold">{trUi("Magnitude")}</span></div>
       <form className="rounded-lg border border-slate-300 bg-white p-6 dark:border-slate-750 dark:bg-slate-850" onSubmit={event => { event.preventDefault(); if (key.trim()) submit(key.trim()) }}>
         <h1 className="font-heading text-xl font-semibold tracking-tight">{trUi("Sign in")}</h1>
         {keyConfigured ? <>
-          <p className="mt-2 text-sm text-slate-500">Enter the network access key from Settings → Network, <code className="font-mono">network.apiKey</code> in <code className="font-mono">config.json</code>, or your container’s <code className="font-mono">docker logs</code> / <code className="font-mono">MAGNITUDE_NETWORK_KEY</code>.</p>
+          <p className="mt-2 text-sm text-slate-500">{locale === "ko" ? <>설정 → 네트워크, <code className="font-mono">config.json</code>의 <code className="font-mono">network.apiKey</code> 또는 컨테이너의 <code className="font-mono">docker logs</code> / <code className="font-mono">MAGNITUDE_NETWORK_KEY</code>에서 네트워크 접근 키를 확인해 입력하세요.</> : <>Enter the network access key from Settings → Network, <code className="font-mono">network.apiKey</code> in <code className="font-mono">config.json</code>, or your container’s <code className="font-mono">docker logs</code> / <code className="font-mono">MAGNITUDE_NETWORK_KEY</code>.</>}</p>
           <label className="mt-5 block text-sm font-medium" htmlFor="network-access-key">{trUi("Network access key")}</label>
           <Input id="network-access-key" type="password" autoComplete="current-password" autoFocus spellCheck={false} value={key} onChange={event => setKey(event.target.value)} className="mt-1.5 font-mono" />
           {error && <ErrorNotice className="mt-4" title={error.title} description={error.description} />}

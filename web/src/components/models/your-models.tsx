@@ -140,8 +140,8 @@ function DeleteModelDialog({ model, open, onOpenChange, onDelete }: {
   const trUi = useUiText()
   return <Dialog open={open} onOpenChange={onOpenChange}>
     <DialogContent showCloseButton={false}>
-      <DialogTitle className="font-heading text-base font-semibold">{trUi("Delete")}{" "}{model.name}{model.quant.bits > 0 ? ` ${model.quant.bits}-bit` : ""}?</DialogTitle>
-      <p className="text-[13px] text-slate-600 dark:text-slate-400">This removes its {formatStorageSize(model.quant.sizeBytes)} of files from this computer.{model.unsupported === null && " You can download it again later."}</p>
+      <DialogTitle className="font-heading text-base font-semibold">{trUi("Delete {name}?", { name: model.name + (model.quant.bits > 0 ? " " + model.quant.bits + "-bit" : "") })}</DialogTitle>
+      <p className="text-[13px] text-slate-600 dark:text-slate-400">{trUi("This removes its {size} of files from this computer.", { size: formatStorageSize(model.quant.sizeBytes) })}{model.unsupported === null && trUi(" You can download it again later.")}</p>
       <div className="flex justify-end gap-2">
         <Button variant="ghost" onClick={() => onOpenChange(false)}>{trUi("Cancel")}</Button>
         <Button variant="destructive" disabled={model.managementPending} onClick={() => { onOpenChange(false); onDelete() }}><TrashIcon />{trUi("Delete")}</Button>

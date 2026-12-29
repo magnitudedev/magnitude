@@ -30,7 +30,7 @@ export function OtherApps({ origin, model, platform, remote = false, networkAcce
         <div className="workspace-protocols">
           {(["OpenAI", "Anthropic"] as const).map((p) => (
             <button key={p} aria-pressed={p === protocol} onClick={() => setProtocol(p)}>
-              {p} compatible
+              {trUi("{protocol} compatible", { protocol: p })}
             </button>
           ))}
         </div>
@@ -38,12 +38,12 @@ export function OtherApps({ origin, model, platform, remote = false, networkAcce
         <div className="workspace-endpoints">
           <div className="workspace-endpoint">
             <h3>{trUi("Base URL")}</h3>
-            <CopyCommand key={protocol} label={"Copy " + protocol + " base URL"} command={urls[protocol]} />
+            <CopyCommand key={protocol} label={trUi("Copy {protocol} base URL", { protocol })} command={urls[protocol]} />
           </div>
         </div>
         <div className="workspace-api-help">
           <span>
-            {remote ? "Send the Network access key · Copy the key from Network access in " : networkAccess ? "Any API key works · Other devices use the address and API key under Network access in " : "Any API key works · "}
+            {remote ? trUi("Send the Network access key · Copy the key from Network access in ") : networkAccess ? trUi("Any API key works · Other devices use the address and API key under Network access in ") : trUi("Any API key works · ")}
             <button onClick={onOpenSettings}>{remote || networkAccess ? trUi("Settings") : trUi("Network access in Settings")}</button>
           </span>
           {protocol === "OpenAI" && (

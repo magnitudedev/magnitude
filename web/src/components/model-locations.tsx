@@ -127,12 +127,12 @@ export function ModelLocationsView() {
   const removing = useAtomValue(client.Models.RemoveModelFolder)
   const [choosing, setChoosing] = useState(false)
   const native = useNativeOpenPath()
-  const chooseFolder = choosePath(native, { title: "Add a folder of models", defaultPath: Option.none() }, path => addFolder({ path }), () => setChoosing(true))
+  const chooseFolder = choosePath(native, { title: trUi("Add a folder of models"), defaultPath: Option.none() }, path => addFolder({ path }), () => setChoosing(true))
   const busy = toggling.waiting || adding.waiting || removing.waiting
   const notice: NoticeContent | undefined = busy ? undefined
-    : Result.isFailure(adding) ? Option.match(Cause.failureOption(adding.cause), { onNone: () => ({ title: "The folder wasn’t added" }), onSome: modelLocationErrorNotice })
-    : Result.isFailure(removing) ? Option.match(Cause.failureOption(removing.cause), { onNone: () => ({ title: "The folder wasn’t removed" }), onSome: modelLocationErrorNotice })
-    : Result.isFailure(toggling) ? { title: "The location wasn’t changed", description: "Try again." }
+    : Result.isFailure(adding) ? Option.match(Cause.failureOption(adding.cause), { onNone: () => ({ title: trUi("The folder wasn’t added") }), onSome: error => modelLocationErrorNotice(error, trUi) })
+    : Result.isFailure(removing) ? Option.match(Cause.failureOption(removing.cause), { onNone: () => ({ title: trUi("The folder wasn’t removed") }), onSome: modelLocationErrorNotice })
+    : Result.isFailure(toggling) ? { title: trUi("The location wasn’t changed"), description: trUi("Try again.") }
     : undefined
   return <>
     <p className="mb-5 text-[13px] text-slate-600 dark:text-slate-400">{trUi("Where Magnitude looks for GGUF files. It reads them and never changes them.")}</p>

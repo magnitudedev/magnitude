@@ -1,3 +1,4 @@
+import { UiText } from "../i18n/draft"
 import { Component, type ErrorInfo, type ReactNode } from "react"
 import { ErrorNotice, NoticeAction } from "./error-notice"
 
@@ -48,7 +49,7 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
         <ErrorNotice
           title={this.props.title}
           description={this.props.description}
-          actions={<NoticeAction onClick={this.reset}>{this.props.actionLabel ?? "Try again"}</NoticeAction>}
+          actions={<NoticeAction onClick={this.reset}>{this.props.actionLabel ?? <UiText source="Try again" />}</NoticeAction>}
         />
       </div>
     )

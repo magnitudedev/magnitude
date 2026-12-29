@@ -1,4 +1,4 @@
-import { useUiText } from "../../i18n/draft"
+import { useUiText, UiText } from "../../i18n/draft"
 import { useContext, useEffect, useMemo, useRef, useState } from "react"
 import { Equal, Option } from "effect"
 import { Atom, RegistryContext, Result, useAtomSet, useAtomValue } from "@effect-atom/atom-react"
@@ -475,7 +475,7 @@ function DownloadButton({ quant, size, disabled, start }: { quant: QuantView; si
   if (status._tag === "Starting") return <Button disabled><CircleNotchIcon className="motion-safe:animate-spin" />{trUi("Starting…")}</Button>
   const contents = downloadContents({ drafter: null }, quant)
   const notice = status._tag === "InstallFailed" ? { ...modelCommandNotice(status.failure), retryable: true }
-    : status._tag === "AddFailed" ? candidateErrorNotice(status.error) : undefined
+    : status._tag === "AddFailed" ? candidateErrorNotice(status.error, trUi) : undefined
   return <div className="space-y-2">
     {notice && <CandidateErrorNotice notice={notice} />}
     <span className="flex flex-wrap items-center justify-end gap-3">
@@ -527,6 +527,7 @@ export function useDownload(
   selections: Readonly<Record<string, DrafterSelection>>,
   contextSelections: Readonly<Record<string, ContextChoice>> = {},
 ) {
+  const trUi = useUiText()
   const client = useAgentClient()
   const install = useAtomSet(client.Models.SyncLocalModel)
   const add = useAtomSet(client.Models.AddHuggingFaceModel)
@@ -538,10 +539,10 @@ export function useDownload(
     const existing = byId.get(quant.key) ?? (quant.onThisComputer ? byId.get(quant.onThisComputer) : undefined)
     const transfer = existing ? transferOf(existing) : undefined
     if (transfer) return <Button disabled><CircleNotchIcon className="motion-safe:animate-spin" />{transferLabel(transfer).text}</Button>
-    if (existing && onThisComputer(existing)) return <Button disabled variant="outline"><CheckIcon />Downloaded</Button>
+    if (existing && onThisComputer(existing)) return <Button disabled variant="outline"><CheckIcon />{trUi("Downloaded")}</Button>
     const hidden = hiddenById.get(quant.key) ?? (quant.onThisComputer ? hiddenById.get(quant.onThisComputer) : undefined)
-    if (hidden && onThisComputer(hidden)) return <Button variant="outline" onClick={() => unhide(hidden.modelId)}><EyeIcon />Show in Your models</Button>
-    if (quant.onThisComputer) return <Button disabled variant="outline"><CheckIcon />Downloaded</Button>
+    if (hidden && onThisComputer(hidden)) return <Button variant="outline" onClick={() => unhide(hidden.modelId)}><EyeIcon />{trUi("Show in Your models")}</Button>
+    if (quant.onThisComputer) return <Button disabled variant="outline"><CheckIcon />{trUi("Downloaded")}</Button>
     const choice = effectiveContextChoice(quant, contextSelections)
     const downloadable = quant.fits || (choice._tag === "Fixed" && quant.tightFitContext != null)
     const context = choice._tag === "Fixed" ? Option.some(choice) : Option.none<ContextChoice>()
@@ -583,7 +584,7 @@ const drafterFor = (
       return <DrafterSection key={quant.key} target={target} selection={selections[quant.key] ?? AUTO_DRAFTER} onSelect={selection => select(quant.key, selection)} />
     }
     return model.checking
-      ? <span role="status" className="flex items-center gap-1.5 text-xs text-slate-500"><CircleNotchIcon aria-hidden="true" className="size-3.5 motion-safe:animate-spin" />Finding a drafter…</span>
+      ? <span role="status" className="flex items-center gap-1.5 text-xs text-slate-500"><CircleNotchIcon aria-hidden="true" className="size-3.5 motion-safe:animate-spin" /><UiText source="Finding a drafter…" /></span>
       : null
   }
 

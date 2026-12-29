@@ -98,3 +98,8 @@ export function useUiText(): UiTranslator {
   const locale = useLocale()
   return useCallback((source, params) => translateUi(locale, source, params), [locale])
 }
+
+/** Text-only component for pure JSX-producing helpers and class boundaries. */
+export function UiText({ source, params }: { source: UiMessage; params?: MessageParams }): string {
+  return useUiText()(source, params)
+}

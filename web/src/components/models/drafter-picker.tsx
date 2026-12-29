@@ -38,6 +38,7 @@ export type EnteredDrafter =
  * drafter not yet checked or refused, give way to the preselected one.
  */
 export function useDrafters(target: DrafterTarget, selection: DrafterSelection) {
+  const trUi = useUiText()
   const client = useAgentClient()
   const reference = selection._tag === "Entered" ? Option.some(selection.reference) : Option.none<string>()
   const listed = useAtomValue(client.Models.ListDrafterCandidates({ target, other: Option.none() })).result
@@ -45,7 +46,7 @@ export function useDrafters(target: DrafterTarget, selection: DrafterSelection) 
   const candidates = Result.isSuccess(listed) ? listed.value.candidates : null
   const entered: EnteredDrafter = Option.isNone(reference) ? { _tag: "Idle" }
     : Result.isSuccess(checked) && !checked.waiting ? { _tag: "Checked", entered: checked.value.entered }
-    : Result.isFailure(checked) ? { _tag: "Failed", message: Option.match(Cause.failureOption(checked.cause), { onNone: () => "Check the reference, then try again.", onSome: error => candidateErrorNotice(error).description ?? "Check the reference, then try again." }) }
+    : Result.isFailure(checked) ? { _tag: "Failed", message: Option.match(Cause.failureOption(checked.cause), { onNone: () => trUi("Check the reference, then try again."), onSome: error => candidateErrorNotice(error, trUi).description ?? trUi("Check the reference, then try again.") }) }
     : { _tag: "Checking" }
   const preselected = preselectedDrafterCandidate(candidates ?? [])
   const picked = selection._tag === "Candidate"

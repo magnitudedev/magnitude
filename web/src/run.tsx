@@ -55,20 +55,20 @@ function SessionGate({ platform }: { platform: string | undefined }) {
   return <BootShell platform={platform} />
 }
 
+function ApplicationErrorBoundary({ children }: { children: ReactNode }) {
+  const trUi = useUiText()
+  return <ErrorBoundary className="p-6" title={trUi("Magnitude ran into an unexpected error")} description={trUi("Reload this window to continue.")} actionLabel={trUi("Reload")} onReset={() => window.location.reload()}>{children}</ErrorBoundary>
+}
+
+function BootFailure() {
+  const trUi = useUiText()
+  return <div className="p-6"><ErrorNotice title={trUi("Magnitude couldn’t open")} description={trUi("Quit Magnitude and open it again.")} /></div>
+}
+
 /** Renders the app into `#root` for one host; this is the entry's single Effect boundary. */
 export const renderApplication = <E,>(entry: ApplicationEntry<E>) => {
   const root = createRoot(document.getElementById("root")!)
-  const renderWithBoundary = (content: ReactNode) => root.render(
-    <ErrorBoundary
-      className="p-6"
-      title="Magnitude ran into an unexpected error"
-      description="Reload this window to continue."
-      actionLabel="Reload"
-      onReset={() => window.location.reload()}
-    >
-      {content}
-    </ErrorBoundary>,
-  )
+  const renderWithBoundary = (content: ReactNode) => root.render(<ApplicationErrorBoundary>{content}</ApplicationErrorBoundary>)
   const platform = Option.getOrUndefined(Option.map(entry.host.window, window => window.platform))
   if (platform !== undefined) document.documentElement.dataset.desktopPlatform = platform
   const boot = Effect.gen(function* () {
@@ -109,6 +109,6 @@ export const renderApplication = <E,>(entry: ApplicationEntry<E>) => {
   })
   Effect.runPromise(boot).catch(error => {
     console.error(error)
-    root.render(<div className="p-6"><ErrorNotice title="Magnitude couldn’t open" description="Quit Magnitude and open it again." /></div>)
+    root.render(<BootFailure />)
   })
 }
