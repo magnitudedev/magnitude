@@ -1,7 +1,7 @@
 import { Rpc, RpcGroup, type RpcClient, type RpcClientError } from "@effect/rpc"
 import { atMostOnce, replaySafe } from "@magnitudedev/sdk"
 import { AppearancePreference, ApplicationSnapshot, UiZoom } from "@magnitudedev/sdk/desktop-host"
-import { ModelTrayPresentation, HostAction as ApplicationAction, HostNotification, QuitFailureDecision } from "@magnitudedev/client-common/application/contracts"
+import { ModelTrayPresentation, HostAction as ApplicationAction, HostNotification, QuitFailureDecision, UiLocale } from "@magnitudedev/client-common/application/contracts"
 import { Schema } from "effect"
 
 export { ApplicationPage as Page, ModelTrayPresentation, HostAction as ApplicationAction, HostNotice, HostNotification } from "@magnitudedev/client-common/application/contracts"
@@ -20,6 +20,7 @@ export const InferenceHostRpcs = RpcGroup.make(
   Rpc.make("Actions", { payload: Unit, success: ApplicationAction, error: HostError, stream: true }),
   Rpc.make("PresentModel", { payload: ModelTrayPresentation, success: Unit, error: HostError }).pipe(atMostOnce),
   Rpc.make("GetAppearance", { payload: Unit, success: AppearancePreference, error: HostError }).pipe(replaySafe),
+  Rpc.make("SetUiLocale", { payload: Schema.Struct({ locale: UiLocale }), success: Unit, error: HostError }).pipe(atMostOnce),
   Rpc.make("SetAppearance", { payload: Schema.Struct({ preference: AppearancePreference }), success: Unit, error: HostError }).pipe(atMostOnce),
   Rpc.make("GetUiZoom", { payload: Unit, success: UiZoom, error: HostError }).pipe(replaySafe),
   Rpc.make("SetUiZoom", { payload: Schema.Struct({ zoom: UiZoom }), success: UiZoom, error: HostError }).pipe(atMostOnce),
@@ -35,6 +36,7 @@ export interface DesktopApi {
   readonly observe: (value: (snapshot: typeof ApplicationSnapshot.Encoded) => void, error: (message: string) => void) => () => void
   readonly actions: (value: (action: typeof ApplicationAction.Encoded) => void, error: (message: string) => void) => () => void
   readonly presentModel: (value: typeof ModelTrayPresentation.Encoded) => Promise<void>
+  readonly setUiLocale: (locale: UiLocale) => Promise<void>
   readonly getAppearance: () => Promise<AppearancePreference>
   readonly setAppearance: (preference: AppearancePreference) => Promise<void>
   readonly getUiZoom: () => Promise<UiZoom>

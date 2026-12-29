@@ -1,4 +1,4 @@
-import { useUiText } from "./i18n/draft"
+import { useUiText, type Locale, getUiLocale, subscribeUiLocale } from "./i18n/draft"
 import "./styles/tailwind.css"
 import { createRoot } from "react-dom/client"
 import { useMemo, type ReactNode } from "react"
@@ -33,6 +33,8 @@ export interface ApplicationEntry<E> {
   readonly canSignIn: boolean
   /** A desktop window reconnects whenever its owner restarts the service; a browser retries on its own schedule. */
   readonly reconnect: "Automatic" | "OnConnect"
+  /** Desktop may mirror presentation language in its native UI; browser has no native host. */
+  readonly onLocaleChange?: (locale: Locale) => void
 }
 
 /** The app before it has reached the service: a non-interactive Chat skeleton for returning users, or onboarding when this window hasn’t finished it. */
@@ -68,6 +70,16 @@ function BootFailure() {
 /** Renders the app into `#root` for one host; this is the entry's single Effect boundary. */
 export const renderApplication = <E,>(entry: ApplicationEntry<E>) => {
   const root = createRoot(document.getElementById("root")!)
+  if (entry.onLocaleChange) {
+    let last: Locale | undefined
+    const sync = () => {
+      const locale = getUiLocale()
+      if (locale !== last) { last = locale; entry.onLocaleChange?.(locale) }
+    }
+    sync()
+    const unsubscribe = subscribeUiLocale(sync)
+    window.addEventListener("pagehide", event => { if (!event.persisted) unsubscribe() })
+  }
   const renderWithBoundary = (content: ReactNode) => root.render(<ApplicationErrorBoundary>{content}</ApplicationErrorBoundary>)
   const platform = Option.getOrUndefined(Option.map(entry.host.window, window => window.platform))
   if (platform !== undefined) document.documentElement.dataset.desktopPlatform = platform

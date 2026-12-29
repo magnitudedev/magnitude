@@ -1,6 +1,17 @@
 import { Schema } from "effect"
 import { HuggingFaceArtifactSelectorSchema, HuggingFaceRepositoryIdSchema } from "@magnitudedev/sdk/desktop-host"
 
+/** The language of client-visible labels only, never an agent or model setting. */
+export const UiLocale = Schema.Literal("en", "ko")
+export type UiLocale = typeof UiLocale.Type
+export function resolveUiLocale(languages: readonly string[]): UiLocale {
+  for (const language of languages) {
+    const primary = language.trim().toLowerCase().replace(/_/g, "-").split("-")[0]
+    if (primary === "ko" || primary === "en") return primary
+  }
+  return "en"
+}
+
 export const ApplicationPage = Schema.Literal("models", "chat", "connections", "usage", "settings")
 export type ApplicationPage = typeof ApplicationPage.Type
 /** The pages shown in the main area; the others open Settings over it. */

@@ -1,4 +1,5 @@
 import { useCallback, useSyncExternalStore } from "react"
+import { resolveUiLocale, type UiLocale } from "@magnitudedev/client-common/application/contracts"
 import uiKo from "./ui-ko.json"
 
 export const en = {
@@ -14,7 +15,7 @@ export const en = {
 export type MessageKey = keyof typeof en
 export type Messages = Record<MessageKey, string>
 export type MessageParams = Record<string, string | number>
-export type Locale = "en" | "ko"
+export type Locale = UiLocale
 export type LanguagePreference = "system" | Locale
 export const ko: Messages = {
   settings: "설정", general: "일반", language: "언어", system: "시스템",
@@ -26,13 +27,7 @@ export const ko: Messages = {
   appearance: "모양", skills: "스킬", storage: "저장 공간", network: "네트워크",
   usage: "사용량", about: "정보",
 }
-export function resolveLocale(languages: readonly string[]): Locale {
-  for (const language of languages) {
-    const primary = language.trim().toLowerCase().replace(/_/g, "-").split("-")[0]
-    if (primary === "ko" || primary === "en") return primary
-  }
-  return "en"
-}
+export const resolveLocale = resolveUiLocale
 export function translate(locale: Locale, key: MessageKey, params?: MessageParams): string {
   const message = locale === "ko" ? ko[key] || en[key] : en[key]
   return message.replace(/\{(\w+)\}/g, (placeholder, name: string) => params?.[name] === undefined ? placeholder : String(params[name]))
@@ -71,6 +66,9 @@ export function setLanguagePreference(next: LanguagePreference): void {
 export function useLanguagePreference(): LanguagePreference {
   return useSyncExternalStore(subscribe, () => preference, () => "system" as const)
 }
+export const getUiLocale = language
+export const subscribeUiLocale = subscribe
+
 export function useLocale(): Locale {
   return useSyncExternalStore(subscribe, language, () => "en" as const)
 }
