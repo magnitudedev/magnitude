@@ -361,8 +361,8 @@ function LaunchAtLoginRow() {
   const current = Result.isSuccess(state) ? state.value : null
   const enabled = current?._tag === "Enabled" || current?._tag === "RequiresApproval"
   const hint = current?._tag === "Unavailable" ? current.message
-    : current?._tag === "RequiresApproval" ? "Allow Magnitude in your system login settings to finish enabling startup."
-    : "Starts in the background with its tray icon."
+    : current?._tag === "RequiresApproval" ? trUi("Allow Magnitude in your system login settings to finish enabling startup.")
+    : trUi("Starts in the background with its tray icon.")
   const alert = !change.waiting && Result.isFailure(change) ? <ErrorNotice title={trUi("Couldn’t update launch at login")} description={trUi("Check Magnitude’s status in your system startup settings.")} /> : Result.isFailure(state) ? <ErrorNotice title={trUi("Couldn’t check launch at login")} description={trUi("Magnitude can’t confirm whether it will open when you sign in.")} /> : undefined
   return <SettingsRow label={trUi("Launch at login")} hint={Result.isInitial(state) ? <SkeletonLine className="h-4 text-xs" width="160px" /> : hint} alert={alert}
     control={current && <Switch aria-label={trUi("Launch at login")} checked={enabled} disabled={current._tag === "Unavailable" || change.waiting} onCheckedChange={checked => set(checked)} />} />
@@ -383,7 +383,7 @@ function ModelStorageRow() {
     if (current) setPreviousPath(current.active)
     save({ path: next })
   }
-  const chooseFolder = choosePath(native, { title: "Choose a folder for downloaded models", defaultPath: current ? Option.some(current.path) : Option.none() }, path => applyPath(Option.some(path)), () => setChoosing(true))
+  const chooseFolder = choosePath(native, { title: trUi("Choose a folder for downloaded models"), defaultPath: current ? Option.some(current.path) : Option.none() }, path => applyPath(Option.some(path)), () => setChoosing(true))
   const failure = firstFailure([saving])
   const refusal = failure ? Option.flatMap(Cause.failureOption(failure.cause), error => error instanceof ServerSettingsFailed ? Option.some(error.message) : Option.none()) : Option.none<string>()
   const switchedLive = current !== null && current.path === current.active && previousPath !== null && previousPath !== current.active
@@ -391,8 +391,8 @@ function ModelStorageRow() {
     <FolderPicker open={choosing} onOpenChange={setChoosing} initialPath={current ? Option.some(current.path) : Option.none()}
       title={trUi("Choose a folder for downloaded models")} description={trUi("Folders on the computer running Magnitude.")} confirmLabel={trUi("Use this folder")}
       onChoose={path => applyPath(Option.some(path))} />
-    <SettingsRow label={trUi("Model storage")} alert={!busy && failure ? <ErrorNotice title={trUi("The model folder wasn’t saved")} description={Option.getOrElse(refusal, () => "Check that the folder is available and writable, then try again.")} /> : Result.isFailure(settings) ? <ErrorNotice title={trUi("Couldn’t read the model folder setting")} description={trUi("The folder used by the running service has not been changed.")} /> : current && Option.isSome(current.warning) ? <ErrorNotice severity="warning" title={current.source === "Configured" ? trUi("Model folder blocks application updates") : trUi("The saved model folder can’t be used")} description={current.warning.value} /> : undefined}
-      hint={current ? <span className="block truncate" title={current.path}>{trUi("Current path is")}{" "}<span className="text-slate-700 dark:text-slate-300" data-testid="model-storage-path">{current.path}</span>{current.source === "Default" && " (default)"}</span>  : Result.isInitial(settings) ? <SkeletonLine className="h-4 text-xs" width="220px" /> : undefined}
+    <SettingsRow label={trUi("Model storage")} alert={!busy && failure ? <ErrorNotice title={trUi("The model folder wasn’t saved")} description={Option.getOrElse(refusal, () => trUi("Check that the folder is available and writable, then try again."))} /> : Result.isFailure(settings) ? <ErrorNotice title={trUi("Couldn’t read the model folder setting")} description={trUi("The folder used by the running service has not been changed.")} /> : current && Option.isSome(current.warning) ? <ErrorNotice severity="warning" title={current.source === "Configured" ? trUi("Model folder blocks application updates") : trUi("The saved model folder can’t be used")} description={current.warning.value} /> : undefined}
+      hint={current ? <span className="block truncate" title={current.path}>{trUi("Current path is")}{" "}<span className="text-slate-700 dark:text-slate-300" data-testid="model-storage-path">{current.path}</span>{current.source === "Default" && trUi(" (default)")}</span>  : Result.isInitial(settings) ? <SkeletonLine className="h-4 text-xs" width="220px" /> : undefined}
       control={<>
         {(current?.source === "Configured" || (current && Option.isSome(current.warning))) && <Button size="sm" variant="ghost" disabled={busy} onClick={() => applyPath(Option.none())}>{trUi("Use default")}</Button>}
         <Button size="sm" variant="outline" disabled={!current || busy} onClick={chooseFolder}><FolderOpenIcon />{busy ? trUi("Switching…") : trUi("Change…")}</Button>
@@ -465,14 +465,14 @@ function NetworkAccessRows() {
   const reachable = current ? Option.getOrUndefined(reachableAt(current)) : undefined
   return <>
     {disconnect.dialog}
-    <SettingsRow label={trUi("Network access")} hint={current ? <>{managed ? "Set by the container: it accepts connections on every interface with an API key. MAGNITUDE_NETWORK_KEY sets the key and MAGNITUDE_ALLOWED_HOSTS adds host names. " : remote ? "Network access settings can only be changed on the computer running Magnitude. " : "Let other devices on your network use Magnitude for inference. "}<a href={managed ? "https://docs.magnitude.dev/installation/docker" : "https://docs.magnitude.dev/api/network-access"} target="_blank" rel="noreferrer" className="inline-flex items-center gap-0.5 font-medium text-slate-700 hover:underline dark:text-slate-300">{managed ? trUi("Docker guide") : trUi("Network access guide")}<ArrowUpRightIcon aria-hidden="true" className="size-3" /></a></> : Result.isInitial(settings) ? <SkeletonLine className="h-4 text-xs" width="240px" /> : undefined}
+    <SettingsRow label={trUi("Network access")} hint={current ? <>{managed ? trUi("Set by the container: it accepts connections on every interface with an API key. MAGNITUDE_NETWORK_KEY sets the key and MAGNITUDE_ALLOWED_HOSTS adds host names. ") : remote ? trUi("Network access settings can only be changed on the computer running Magnitude. ") : trUi("Let other devices on your network use Magnitude for inference. ")}<a href={managed ? "https://docs.magnitude.dev/installation/docker" : "https://docs.magnitude.dev/api/network-access"} target="_blank" rel="noreferrer" className="inline-flex items-center gap-0.5 font-medium text-slate-700 hover:underline dark:text-slate-300">{managed ? trUi("Docker guide") : trUi("Network access guide")}<ArrowUpRightIcon aria-hidden="true" className="size-3" /></a></> : Result.isInitial(settings) ? <SkeletonLine className="h-4 text-xs" width="240px" /> : undefined}
       alert={!busy && failure ? <ErrorNotice title={trUi("Network settings weren’t saved")} description={trUi("Your previous saved settings are still in use.")} /> : Result.isFailure(settings) ? <ErrorNotice title={trUi("Couldn’t read network settings")} description={trUi("The running service’s network settings have not been changed.")} /> : current && Option.isSome(current.warning) ? <ErrorNotice severity="warning" title={networkWarningTitle(current.warning.value)} description={current.warning.value} /> : undefined}
       control={current && <Switch aria-label={trUi("Network access")} checked={current.enabled} disabled={busy} onCheckedChange={checked => checked ? update({ enabled: Option.some(true) }) : disconnect.warn("TurnOffNetworkAccess", () => update({ enabled: Option.some(false) }))} />}>
       {current?.pending && !managed && <div className="mt-2"><RestartRequired storage={Option.none()} network={Option.some(current)} /></div>}
     </SettingsRow>
     {current?.enabled && <>
       {!managed && <SettingsRow nested label={trUi("Address")} hint={current.interfaces.length === 0 ? trUi("No network interfaces were found.") : trUi("Which of this computer's addresses accepts connections.")}
-        control={<Select disabled={busy} items={[{ value: ALL_INTERFACES, label: "All interfaces" }, ...current.interfaces.map(entry => ({ value: entry.address, label: `${entry.address} (${entry.kind === "tailscale" ? "Tailscale" : entry.name})` }))]}
+        control={<Select disabled={busy} items={[{ value: ALL_INTERFACES, label: trUi("All interfaces") }, ...current.interfaces.map(entry => ({ value: entry.address, label: `${entry.address} (${entry.kind === "tailscale" ? "Tailscale" : entry.name})` }))]}
           value={Option.getOrElse(current.bind, () => ALL_INTERFACES)} onValueChange={value => value === ALL_INTERFACES || value === null ? update({ bind: Option.some<NetworkBind>({ _tag: "AllInterfaces" }) }) : disconnect.warn("ChangeAddress", () => update({ bind: Option.some<NetworkBind>({ _tag: "Address", address: String(value) }) }))}>
           <SelectTrigger aria-label={trUi("Network address")} className="min-w-56"><SelectValue /></SelectTrigger>
           <SelectContent>{[<SelectItem key={ALL_INTERFACES} value={ALL_INTERFACES}>{trUi("All interfaces")}</SelectItem>, ...current.interfaces.map(entry => <SelectItem key={entry.address} value={entry.address}>{entry.address} ({entry.kind === "tailscale" ? trUi("Tailscale") : entry.name})</SelectItem>)]}</SelectContent>
@@ -486,7 +486,7 @@ function NetworkAccessRows() {
         control={<Switch aria-label={trUi("Remote web interface")} checked={current.remoteApp} disabled={busy} onCheckedChange={checked => update({ remoteApp: Option.some(checked) })} />}>
         {current.remoteApp && reachable && !managed && !current.pending && <div className="mt-2"><CopyCommand command={webAppUrl(reachable, current.port, current.tls)} label={trUi("Copy web interface URL")} /></div>}
       </SettingsRow>
-      {reachable && !managed && <SettingsRow nested label={trUi("Reachable at")} hint={`Use this as the OpenAI-compatible base URL on other devices${current.requireApiKey ? ", with the API key above" : ""}. Anthropic-compatible apps use /inference/anthropic on the same address.`}>
+      {reachable && !managed && <SettingsRow nested label={trUi("Reachable at")} hint={current.requireApiKey ? trUi("All interfaces") : trUi("Use this as the OpenAI-compatible base URL on other devices, with the API key above. Anthropic-compatible apps use /inference/anthropic on the same address.")}>
         <div className="mt-2"><CopyCommand command={inferenceUrl(reachable, current.port, current.tls)} label={trUi("Copy base URL")} /></div>
       </SettingsRow>}
     </>}
@@ -508,7 +508,7 @@ function AutomaticUpdatesRow() {
   const closed = snapshot?.transfer._tag === "Closed"
   return <SettingsRow label={trUi("Automatic updates")}
     hint={status._tag === "Reading" ? <SkeletonLine className="h-4 text-xs" width="200px" />
-      : status._tag === "Known" && Option.isSome(pinned) ? `Paused while pinned to ${pinned.value}.`
+      : status._tag === "Known" && Option.isSome(pinned) ? trUi("Paused while pinned to {version}.", { version: pinned.value })
       : status._tag === "Known" ? trUi("Download updates in the background when they are available.")
       : status._tag === "NotInThisBuild" ? status.reason
       : undefined}
@@ -522,7 +522,7 @@ function AutomaticUpdatesRow() {
       <Switch aria-label={trUi("Automatic updates")} checked={status._tag === "Known" && Option.isNone(pinned) && status.autoDownload} disabled={status._tag !== "Known" || Option.isSome(pinned) || saving.waiting || unpinning.waiting || closed} onCheckedChange={checked => setAutoDownload(checked)} />
     </div>} />
 }
-const failedUpdatePhrase = { verify: "couldn’t be verified", install: "failed to install", authorization: "wasn’t authorized to install", startup: "failed to start" } as const
+const failedUpdatePhrase = { verify: " · It couldn’t be verified on this computer, so it isn’t downloaded automatically.", install: " · It failed to install on this computer, so it isn’t downloaded automatically.", authorization: " · It wasn’t authorized to install on this computer, so it isn’t downloaded automatically.", startup: " · It failed to start on this computer, so it isn’t downloaded automatically." } as const
 
 function AboutRow() {
   const trUi = useUiText()
@@ -537,26 +537,25 @@ function AboutRow() {
   const version = runningVersion
     ? Option.match(pinned, {
       onNone: () => `Magnitude ${runningVersion}`,
-      onSome: value => value === runningVersion ? `Magnitude ${runningVersion} · Pinned` : `Magnitude ${runningVersion} · Pinned to ${value}`,
+      onSome: value => value === runningVersion ? trUi("Magnitude {version} · Pinned", { version: runningVersion }) : trUi("Magnitude {version} · Pinned to {target}", { version: runningVersion, target: value }),
     })
     : Result.isFailure(health) ? "Magnitude" : <SkeletonLine className="h-5 text-sm" width="120px" />
   const current: UpdateTransfer | undefined = snapshot?.transfer
-  const message = !current ? Result.isFailure(observation) ? "Update status unavailable." : "Reading update status…"
+  const message = !current ? Result.isFailure(observation) ? trUi("Update status unavailable.") : trUi("Reading update status…")
     : current._tag === "Idle" ? Option.match(pinned, {
-      onNone: () => snapshot?.check._tag === "Succeeded" ? "You’re up to date." : "Checks for updates automatically.",
-      onSome: () => "Automatic updates are paused.",
+      onNone: () => snapshot?.check._tag === "Succeeded" ? trUi("You’re up to date.") : trUi("Checks for updates automatically."),
+      onSome: () => trUi("Automatic updates are paused."),
     })
     : current._tag === "Available" ? Option.match(pinned, {
-      onNone: () => `Version ${current.version} is available · ${formatStorageSize(current.bytes)}${Option.match(current.failed, {
-        onNone: () => "", onSome: failed => ` · It ${failedUpdatePhrase[failed]} on this computer, so it isn’t downloaded automatically.` })}`,
-      onSome: value => `Pinned to ${value} · Version ${current.version} is available.`,
+      onNone: () => trUi("Version {version} is available · {size}{detail}", { version: current.version, size: formatStorageSize(current.bytes), detail: Option.match(current.failed, { onNone: () => "", onSome: failed => trUi(failedUpdatePhrase[failed]) }) }),
+      onSome: value => trUi("Pinned to {target} · Version {version} is available.", { target: value, version: current.version }),
     })
-    : current._tag === "Downloading" ? `Downloading version ${current.version} · ${formatStorageSize(current.completed)} of ${formatStorageSize(current.total)}`
-    : current._tag === "Cancelling" ? "Stopping automatic download…"
-    : current._tag === "Staging" ? `Preparing version ${current.version}…`
-    : current._tag === "Ready" ? `Version ${current.version} is ready. Restarting stops the running model and service.`
-    : current._tag === "ImageAvailable" ? `Version ${current.version} is available. Pull the new image and recreate the container.`
-    : current._tag === "Closed" ? "Magnitude is quitting…" : current._tag === "Unavailable" ? "Updates aren’t available right now." : undefined
+    : current._tag === "Downloading" ? trUi("Downloading version {version} · {done} of {total}", { version: current.version, done: formatStorageSize(current.completed), total: formatStorageSize(current.total) })
+    : current._tag === "Cancelling" ? trUi("Stopping automatic download…")
+    : current._tag === "Staging" ? trUi("Preparing version {version}…", { version: current.version })
+    : current._tag === "Ready" ? trUi("Version {version} is ready. Restarting stops the running model and service.", { version: current.version })
+    : current._tag === "ImageAvailable" ? trUi("Version {version} is available. Pull the new image and recreate the container.", { version: current.version })
+    : current._tag === "Closed" ? trUi("Magnitude is quitting…") : current._tag === "Unavailable" ? trUi("Updates aren’t available right now.") : undefined
   const actionFailure = firstFailure([checking, downloading, restarting, discarding])
   const checkFailed = snapshot?.check._tag === "Failed"
   const installable = current?._tag === "Ready" || current?._tag === "InstallationFailed"
@@ -567,11 +566,11 @@ function AboutRow() {
       : canManageUpdates && current?._tag === "Available" && Option.isNone(pinned) ? <NoticeAction disabled={busy} onClick={() => download()}>{trUi("Download update")}</NoticeAction>
       : current && !["Unavailable", "Closed"].includes(current._tag) ? <NoticeAction disabled={busy} onClick={() => check()}>{trUi("Check for updates")}</NoticeAction> : null}
   </>
-  const restartLabel = installable && current.explicit ? `Restart to install ${current.version}` : "Restart to update"
+  const restartLabel = installable && current.explicit ? trUi("Restart to install {version}", { version: current.version }) : trUi("Restart to update")
   return <>{dialog}<SettingsRow label={version} hint={Result.isInitial(observation) ? <SkeletonLine className="h-4 text-xs" width="160px" /> : message}
     children={current?._tag === "ImageAvailable" && <div className="mt-2"><CopyCommand command={`docker pull ${current.image}`} label={trUi("Copy pull command")} /></div>}
     alert={hasFailure && !busy ? <ErrorNotice
-      title={Result.isFailure(discarding) && !discarding.waiting ? trUi("Couldn’t discard the update") : current?._tag === "InstallationFailed" ? `Update ${current.version} wasn’t completed` : checkFailed ? trUi("Couldn’t check for updates") : trUi("The update couldn’t finish")}
+      title={Result.isFailure(discarding) && !discarding.waiting ? trUi("Couldn’t discard the update") : current?._tag === "InstallationFailed" ? trUi("Update {version} wasn’t completed", { version: current.version }) : checkFailed ? trUi("Couldn’t check for updates") : trUi("The update couldn’t finish")}
       description={updateAlertDescription(snapshot)}
       actions={actions} /> : undefined}
     control={hasFailure ? busy ? <span className="text-xs text-slate-500">{trUi("Working…")}</span> : null : <>
@@ -620,10 +619,10 @@ function VersionRow() {
   const error = firstFailure([settingPin, installingVersion])
   const errorMessage = error
     ? Option.match(Cause.failureOption(error.cause), {
-      onNone: () => "Check your connection before trying again.",
+      onNone: () => trUi("Check your connection before trying again."),
       onSome: failure => typeof failure === "object" && failure !== null && "message" in failure && typeof failure.message === "string"
         ? failure.message
-        : "Check your connection before trying again.",
+        : trUi("Check your connection before trying again."),
     })
     : undefined
   const onSelect = (next: string | null) => {
@@ -640,17 +639,17 @@ function VersionRow() {
     }
     setSelectedTarget(next)
   }
-  const hint = versionsState._tag === "Loading" ? "Loading releases…"
-    : versionsState._tag === "Failed" ? "Offline · saved in ~/.magnitude/config.json"
-    : isDocker ? "Choose a tag to copy its pull command."
-    : "Saved in ~/.magnitude/config.json"
+  const hint = versionsState._tag === "Loading" ? trUi("Loading releases…")
+    : versionsState._tag === "Failed" ? trUi("Offline · saved in ~/.magnitude/config.json")
+    : isDocker ? trUi("Choose a tag to copy its pull command.")
+    : trUi("Saved in ~/.magnitude/config.json")
   return <>
     <ConfirmDialog
       open={confirmTarget !== null}
       onOpenChange={open => { if (!open) setSelectedTarget(null) }}
-      title={confirmTarget ? (isRevert ? `Revert to Magnitude ${confirmTarget}?` : `Switch to Magnitude ${confirmTarget}?`) : ""}
-      description={confirmTarget ? `Magnitude will download ${confirmTarget}, pin to it, and pause automatic updates.` : undefined}
-      confirmLabel={confirmTarget ? `Install ${confirmTarget}` : trUi("Install")}
+      title={confirmTarget ? (isRevert ? trUi("Revert to Magnitude {version}?", { version: confirmTarget }) : trUi("Switch to Magnitude {version}?", { version: confirmTarget })) : ""}
+      description={confirmTarget ? trUi("Magnitude will download {version}, pin to it, and pause automatic updates.", { version: confirmTarget }) : undefined}
+      confirmLabel={confirmTarget ? trUi("Install {version}", { version: confirmTarget }) : trUi("Install")}
       onConfirm={() => {
         if (!confirmTarget) return
         const target = confirmTarget
@@ -686,7 +685,7 @@ function SignOutRow() {
   const action = useMemo(() => Atom.fn((_: void) => signOut(origin)), [origin])
   const run = useAtomSet(action)
   const signingOut = useAtomValue(action)
-  return <SettingsRow label={trUi("Signed in from another device")} hint={`This browser controls Magnitude at ${new URL(origin).host}.`}
+  return <SettingsRow label={trUi("Signed in from another device")} hint={trUi("This browser controls Magnitude at {host}.", { host: new URL(origin).host })}
     alert={Result.isFailure(signingOut) && !signingOut.waiting ? <ErrorNotice title={trUi("Couldn’t sign out")} description={trUi("Check that this device can still reach Magnitude, then try again.")} /> : undefined}
     control={<Button size="sm" variant="outline" disabled={signingOut.waiting} onClick={() => run()}>{trUi("Sign out")}</Button>} />
 }
