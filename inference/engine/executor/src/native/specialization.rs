@@ -17,11 +17,16 @@ use seismic::{
 use std::ops::Range;
 
 type ImplementationCacheKey = (&'static str, Vec<(&'static str, seismic::Element)>);
-type AdmittedStaticsKey = (
+pub(super) type PreparedKey = (
     &'static str,
     Vec<(&'static str, seismic::Element)>,
     NativeSpecialization,
 );
+pub(super) type PreparedKernelMap =
+    std::collections::HashMap<PreparedKey, Box<dyn std::any::Any + Send>>;
+pub(super) type PlannedFormation<'a> = Box<
+    dyn FnOnce() -> Result<(PreparedKey, Box<dyn std::any::Any + Send>), CatalogFailure> + Send + 'a,
+>;
 
 pub(super) struct Specializer<'a> {
     backend: BackendName,
@@ -37,17 +42,21 @@ pub(super) struct Specializer<'a> {
     /// Per-walk cache of already-verified `(entry, elements, specialization)`
     /// domain admissions so `domain_statics` does not repeat `walk_admissible`
     /// on identical layer/range statics.
-    admitted_statics: std::cell::RefCell<std::collections::HashSet<AdmittedStaticsKey>>,
+    admitted_statics: std::cell::RefCell<std::collections::HashSet<PreparedKey>>,
     /// Per-walk cache of prepared `NativeKernel<E>` (`Arc`-backed) in
     /// `Mode::Prepare` so layers sharing an identical `(entry, elements,
     /// specialization)` reuse one prepared kernel without re-running
     /// `module.entry`, `InvocationContract`, or Metal/CUDA source rendering.
-    prepared: std::collections::HashMap<AdmittedStaticsKey, Box<dyn std::any::Any>>,
+    prepared: PreparedKernelMap,
 }
 
 enum Mode<'a> {
     /// Prepare each entry on the device.
     Prepare(&'a Device),
+    /// Walk the program through a serving tuner without compiling anything yet,
+    /// collecting every unique `(entry, elements, specialization)` formation
+    /// so they can be formed in parallel before assembling the typed catalog.
+    Collect(&'a Device, PlannedFormations<'a>),
     /// A tuning count or census walks the program through its tuner; it
     /// forms nothing and every entry comes back `None`.
     Count(seismic::device::DeviceProperties),
@@ -57,6 +66,67 @@ enum Mode<'a> {
     /// A listing names the request of every entry the walk would prepare,
     /// without a device; every entry comes back `None`.
     List(Vec<KernelRequest>),
+}
+
+/// Unique program formations collected during a serving walk so they can be
+/// formed in parallel on `Workers` before assembling `NativePreparationCache`.
+#[derive(Default)]
+pub(super) struct PlannedFormations<'a> {
+    seen: std::collections::HashSet<PreparedKey>,
+    formations: Vec<PlannedFormation<'a>>,
+}
+
+impl<'a> PlannedFormations<'a> {
+    fn add<E: Entry>(
+        &mut self,
+        device: &'a Device,
+        entry: BoundEntry<E>,
+        bindings: &str,
+        specialization: &NativeSpecialization,
+    ) {
+        let key = (E::NAME, entry.elements().to_vec(), specialization.clone());
+        if !self.seen.insert(key.clone()) {
+            return;
+        }
+        let bindings = bindings.to_owned();
+        let specialization = specialization.clone();
+        self.formations.push(Box::new(move || {
+            let kernel = prepare_program(device, entry, &specialization)
+                .map_err(|error| failure(E::NAME, &bindings, error.to_string()))?;
+            Ok((key, Box::new(kernel) as Box<dyn std::any::Any + Send>))
+        }));
+    }
+}
+
+/// The result of a `Mode::Collect` walk: its deduplicated formation closures
+/// plus the specializer's warmed implementation/admission caches, ready to be
+/// turned into a `Mode::Prepare` specializer once parallel formation finishes.
+pub(super) struct CollectedSpecializer<'a> {
+    device: &'a Device,
+    backend: BackendName,
+    tensor_operations: bool,
+    implementations: std::cell::RefCell<
+        std::collections::HashMap<ImplementationCacheKey, std::rc::Rc<seismic::OnDevice>>,
+    >,
+    admitted_statics: std::cell::RefCell<std::collections::HashSet<PreparedKey>>,
+    formations: Vec<PlannedFormation<'a>>,
+}
+
+impl<'a> CollectedSpecializer<'a> {
+    pub(super) fn take_formations(&mut self) -> Vec<PlannedFormation<'a>> {
+        std::mem::take(&mut self.formations)
+    }
+
+    pub(super) fn into_prepare(self, prepared: PreparedKernelMap) -> Specializer<'a> {
+        Specializer {
+            backend: self.backend,
+            tensor_operations: self.tensor_operations,
+            mode: Mode::Prepare(self.device),
+            implementations: self.implementations,
+            admitted_statics: self.admitted_statics,
+            prepared,
+        }
+    }
 }
 
 /// The formation of one entry without tuning parameters, on any thread:
@@ -417,7 +487,7 @@ fn domain_statics_with_cache(
     elements: &[(&'static str, seismic::Element)],
     bindings: &str,
     values: &[(&str, u64)],
-    admitted: Option<&std::cell::RefCell<std::collections::HashSet<AdmittedStaticsKey>>>,
+    admitted: Option<&std::cell::RefCell<std::collections::HashSet<PreparedKey>>>,
 ) -> Result<NativeSpecialization, CatalogFailure> {
     let mut specialization = NativeSpecialization::new();
     for name in &implementation.statics {
@@ -535,6 +605,33 @@ impl<'a> Specializer<'a> {
         )
     }
 
+    /// A specializer that collects every unique `(entry, elements,
+    /// specialization)` formation across a serving walk without compiling any
+    /// program yet, so they can be formed in parallel on `Workers`.
+    pub fn collect(device: &'a Device) -> Self {
+        Self::with_mode(
+            device.backend(),
+            device.forms_tensor_operations(),
+            Mode::Collect(device, PlannedFormations::default()),
+        )
+    }
+
+    /// Finish a `Mode::Collect` walk and extract its deduplicated formation
+    /// closures along with the warmed implementation/admission caches.
+    pub fn into_collected(self) -> CollectedSpecializer<'a> {
+        let Mode::Collect(device, planned) = self.mode else {
+            panic!("only a collecting specializer produces planned formations")
+        };
+        CollectedSpecializer {
+            device,
+            backend: self.backend,
+            tensor_operations: self.tensor_operations,
+            implementations: self.implementations,
+            admitted_statics: self.admitted_statics,
+            formations: planned.formations,
+        }
+    }
+
     /// A specializer for a tuning count or census of `device`'s programs,
     /// which forms nothing.
     pub fn count(device: &Device) -> Self {
@@ -584,7 +681,7 @@ impl<'a> Specializer<'a> {
     pub fn into_untuned(self) -> UntunedEntries<'a> {
         match self.mode {
             Mode::CountUntuned(_, untuned) => untuned,
-            Mode::Prepare(_) | Mode::Count(_) | Mode::List(_) => {
+            Mode::Prepare(_) | Mode::Collect(..) | Mode::Count(_) | Mode::List(_) => {
                 panic!("only a search's count collects untuned entries")
             }
         }
@@ -613,7 +710,7 @@ impl<'a> Specializer<'a> {
     pub fn into_requests(self) -> Vec<KernelRequest> {
         match self.mode {
             Mode::List(requests) => requests,
-            Mode::Prepare(_) | Mode::Count(_) | Mode::CountUntuned(..) => {
+            Mode::Prepare(_) | Mode::Collect(..) | Mode::Count(_) | Mode::CountUntuned(..) => {
                 panic!("only a listing names requests")
             }
         }
@@ -642,7 +739,7 @@ impl<'a> Specializer<'a> {
                     )
                 });
         let bound = std::rc::Rc::new(match &self.mode {
-            Mode::Prepare(device) | Mode::CountUntuned(device, _) => {
+            Mode::Prepare(device) | Mode::Collect(device, _) | Mode::CountUntuned(device, _) => {
                 implementation.at_device(device.properties())
             }
             Mode::Count(properties) => implementation.at_device(properties),
@@ -697,6 +794,10 @@ impl<'a> Specializer<'a> {
                 self.prepared.insert(key, Box::new(kernel.clone()));
                 Ok(Some(kernel))
             }
+            Mode::Collect(device, planned) => {
+                planned.add(*device, entry, bindings, specialization);
+                Ok(None)
+            }
             Mode::Count(_) => Ok(None),
             Mode::CountUntuned(device, untuned) => {
                 if !tuned {
@@ -742,7 +843,7 @@ impl<'a> Specializer<'a> {
             Some(&self.admitted_statics),
         )?;
         let specialization = match &self.mode {
-            Mode::Prepare(_) | Mode::CountUntuned(..) => implementation
+            Mode::Prepare(_) | Mode::Collect(..) | Mode::CountUntuned(..) => implementation
                 .default_specialization(&statics)
                 .map_err(|error| failure(E::NAME, bindings, error.to_string()))?,
             Mode::Count(_) | Mode::List(_) => statics,
@@ -1420,5 +1521,58 @@ mod tests {
                     panic!("sample_rows default_specialization on {backend:?}: {e:?}")
                 });
         }
+    }
+
+    #[test]
+    fn collect_mode_deduplicates_formations_and_populates_prepare_cache() {
+        use magnitude_kernels::import_dense;
+        use seismic::Element;
+
+        let device = seismic::Devices::discover(&[])
+            .expect("discover devices")
+            .open_backend(BackendName::Cpu)
+            .expect("open CPU device");
+        let entry = || {
+            import_dense::native_entry_with(import_dense::Elements {
+                E: Element::f32(),
+                U: Element::f32(),
+            })
+        };
+
+        let mut collector = Specializer::collect(&device);
+        assert!(collector.fixed("f32->f32", &[], entry()).unwrap().is_none());
+        // A duplicate request with identical `(entry, elements, specialization)`
+        // must be deduplicated so parallel formation compiles each once.
+        assert!(collector.fixed("f32->f32", &[], entry()).unwrap().is_none());
+
+        let mut collected = collector.into_collected();
+        let formations = collected.take_formations();
+        assert_eq!(formations.len(), 1, "duplicate entry must be collected once");
+
+        let workers = seismic::Workers::new(2);
+        let slots: Vec<std::sync::Mutex<Option<PlannedFormation<'_>>>> = formations
+            .into_iter()
+            .map(|formation| std::sync::Mutex::new(Some(formation)))
+            .collect();
+        let outcomes = workers.each(&slots, |slot| {
+            slot.lock().unwrap().take().unwrap()()
+        });
+        let mut prepared = PreparedKernelMap::new();
+        for outcome in outcomes {
+            let (key, kernel) = outcome.expect("CPU import_dense prepares on worker thread");
+            prepared.insert(key, kernel);
+        }
+        assert_eq!(prepared.len(), 1);
+
+        let mut spec = collected.into_prepare(prepared);
+        let first = spec
+            .fixed("f32->f32", &[], entry())
+            .unwrap()
+            .expect("prepared kernel served from pre-populated map");
+        let second = spec
+            .fixed("f32->f32", &[], entry())
+            .unwrap()
+            .expect("repeat call reuses cached kernel");
+        drop((first, second));
     }
 }

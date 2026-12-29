@@ -1425,6 +1425,10 @@ pub mod device {
         pub fn staff(&self, workers: Option<Arc<seismic_native_target::workers::Workers>>) {
             self.programs.staff(workers);
         }
+        /// The formation worker pool currently lent to this device via [`Self::staff`], if any.
+        pub fn staffed_workers(&self) -> Option<Arc<seismic_native_target::workers::Workers>> {
+            self.programs.workers()
+        }
         /// Create a formation worker pool sized for this device's backend and
         /// live OS-managed host RAM supply ([`formation_worker_count`]),
         /// preventing high-core-count machines with tight OS-visible RAM (e.g.

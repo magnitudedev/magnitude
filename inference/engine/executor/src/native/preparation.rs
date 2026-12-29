@@ -233,8 +233,6 @@ impl NativePreparationCache {
             *device.properties(),
         ));
         let began = std::time::Instant::now();
-        let mut spec = Specializer::new(device);
-        let import = imports(&mut spec, plan)?;
         let owner = AttestedPrograms::owner(charges)?;
         let objective = super::tuning::Objective::new(graph_demand.terms.clone());
         let walks = Walks {
@@ -251,7 +249,40 @@ impl NativePreparationCache {
         let invocations = invocation_demand(&walks, device, load, objective)?;
         let demanded = began.elapsed();
         let forming = device.programs_formed();
+        // Phase 1: walk the model once without compiling to resolve all stored
+        // tuning choices (failing fast on `UnpreparedUnits::Report`) and
+        // collect every unique `(entry, elements, specialization)` formation.
+        let mut collector = Specializer::collect(device);
+        let _ = imports(&mut collector, plan)?;
+        let (mut collected, tuner) = {
+            let mut collection = walks.preparation(
+                collector,
+                Tuning::Tuner(Box::new(Tuner::serve(
+                    charges,
+                    tuning,
+                    limits,
+                    TuningWeights::deferred(charges, load, tuning.weights),
+                    invocations,
+                    unprepared,
+                ))),
+            );
+            let _ = collection.walk(plan)?;
+            (collection.spec.into_collected(), collection.tuning.into_tuner())
+        };
+        // Phase 2: form all unique programs in parallel across the device's
+        // formation worker pool, reporting `TuningEvent::Compiling` progress
+        // whenever any programs actually compile (warm 0-compile loads stay
+        // cleanly on `Initializing`).
+        let formations = collected.take_formations();
+        let workers = device
+            .staffed_workers()
+            .unwrap_or_else(|| device.formation_workers());
+        let prepared_kernels =
+            form_planned_in_parallel(device, &workers, formations, tuning.observer)?;
+        // Phase 3: assemble the typed catalog from the already-formed kernel
+        // map and already-resolved tuner choices (O(1) map lookups).
         let (
+            import,
             glue,
             target,
             attention_rel_bias,
@@ -263,17 +294,9 @@ impl NativePreparationCache {
             unprepared,
             readout_choices,
         ) = {
-            let mut preparation = walks.preparation(
-                spec,
-                Tuning::Tuner(Box::new(Tuner::serve(
-                    charges,
-                    tuning,
-                    limits,
-                    TuningWeights::new(charges, load, tuning.weights, &import),
-                    invocations,
-                    unprepared,
-                ))),
-            );
+            let mut spec = collected.into_prepare(prepared_kernels);
+            let import = imports(&mut spec, plan)?;
+            let mut preparation = walks.preparation(spec, Tuning::Tuner(tuner));
             let glue = preparation.walk(plan)?;
             let Preparation {
                 tuning,
@@ -289,6 +312,7 @@ impl NativePreparationCache {
             let tuner = tuning.into_tuner();
             let unprepared = tuner.unprepared();
             (
+                import,
                 glue,
                 target,
                 attention_rel_bias,
@@ -459,6 +483,55 @@ fn invocation_demand(
         None,
     )?;
     Ok(demand.into_invocations())
+}
+
+/// Form every collected unique `(entry, elements, specialization)` kernel in
+/// parallel across `workers`. Emits [`super::tuning::TuningEvent::Compiling`]
+/// progress once any program actually compiles (leaving warm 0-compile loads
+/// cleanly in `Initializing`).
+fn form_planned_in_parallel<'a>(
+    device: &Device,
+    workers: &seismic::Workers,
+    formations: Vec<super::specialization::PlannedFormation<'a>>,
+    observer: &dyn super::tuning::TuningObserver,
+) -> Result<super::specialization::PreparedKernelMap, CatalogFailure> {
+    let total = formations.len();
+    let mut prepared = super::specialization::PreparedKernelMap::with_capacity(total);
+    if total == 0 {
+        return Ok(prepared);
+    }
+    let compiles_before = device.programs_formed().compiles;
+    let mut reported_compiling = false;
+    let slots: Vec<std::sync::Mutex<Option<super::specialization::PlannedFormation<'a>>>> =
+        formations
+            .into_iter()
+            .map(|formation| std::sync::Mutex::new(Some(formation)))
+            .collect();
+    let chunk_size = ((workers.width() + 1) * 2).max(8);
+    for chunk in slots.chunks(chunk_size) {
+        let outcomes = workers.each(chunk, |slot| {
+            let formation = slot
+                .lock()
+                .expect("a planned formation is taken once")
+                .take()
+                .expect("a planned formation runs once");
+            formation()
+        });
+        for outcome in outcomes {
+            let (key, kernel) = outcome?;
+            prepared.insert(key, kernel);
+        }
+        if !reported_compiling && device.programs_formed().compiles > compiles_before {
+            reported_compiling = true;
+        }
+        if reported_compiling {
+            observer.event(&super::tuning::TuningEvent::Compiling {
+                completed: prepared.len(),
+                total,
+            });
+        }
+    }
+    Ok(prepared)
 }
 
 /// The requests of the native kernels preparing `plan` on `backend` prepares,

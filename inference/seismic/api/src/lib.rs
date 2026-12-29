@@ -901,6 +901,10 @@ impl Device {
     pub fn staff(&self, workers: Option<Arc<Workers>>) {
         self.inner.staff(workers)
     }
+    /// The formation worker pool currently lent to this device via [`Self::staff`], if any.
+    pub fn staffed_workers(&self) -> Option<Arc<Workers>> {
+        self.inner.staffed_workers()
+    }
     /// Create a formation worker pool sized for this device's backend and live
     /// OS-managed host RAM supply ([`formation_worker_count`]).
     pub fn formation_workers(&self) -> Arc<Workers> {
@@ -2909,7 +2913,7 @@ impl<'device, E: Entry> FeedbackPreparation<'device, E> {
 /// a direct-native graph, but is not a portable workflow/compiler candidate.
 pub struct NativeKernel<E: Entry> {
     inner: Arc<seismic_runtime::api::kernel::NativePreparedAny>,
-    marker: std::marker::PhantomData<E>,
+    marker: std::marker::PhantomData<fn() -> E>,
 }
 
 /// Tensor-result native calls from any prepared entries on one device,

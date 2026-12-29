@@ -1264,6 +1264,7 @@ impl NativeAssetKey {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct LogicalEntryKey {
+    pub(crate) entry: EntryId,
     pub(crate) stable: seismic_lang::ids::StableEntryId,
     pub(crate) bindings: ElementBindings,
 }
@@ -1322,6 +1323,7 @@ pub(crate) fn cached_logical_entry(
     bindings: &ElementBindings,
 ) -> Result<Arc<CachedLogicalEntry>, seismic_lang::checked::SourceError> {
     let key = LogicalEntryKey {
+        entry,
         stable: entry_info(module, entry).stable,
         bindings: bindings.clone(),
     };
@@ -1761,6 +1763,7 @@ pub(crate) fn offered_cached(
     bindings: &ElementBindings,
 ) -> Option<Arc<OnDevice>> {
     let key = LogicalEntryKey {
+        entry,
         stable: entry_info(module, entry).stable,
         bindings: bindings.clone(),
     };
