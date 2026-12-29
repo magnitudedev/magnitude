@@ -1,3 +1,4 @@
+import uiKo from "./ui-ko.json"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { act, create } from "react-test-renderer"
 
@@ -93,4 +94,23 @@ describe("language preferences", () => {
     await act(async () => { root!.unmount() })
   })
 
+})
+
+describe("Korean presentation catalog", () => {
+  it("keeps every placeholder and rejects empty or corrupted translations", async () => {
+    const { i18n } = await setup(["ko-KR"])
+    const fields = (text: string) => [...text.matchAll(/\{(\w+)\}/g)].map(match => match[1]).sort()
+    for (const [source, translation] of Object.entries(uiKo)) {
+      expect(translation.trim(), source).not.toBe("")
+      expect(translation, source).not.toContain("\uFFFD")
+      expect(fields(translation), source).toEqual(fields(source))
+      const params = Object.fromEntries(fields(source).map(field => [field, "VALUE_" + field]))
+      const en = i18n.translateUi("en", source as keyof typeof uiKo, params)
+      const ko = i18n.translateUi("ko", source as keyof typeof uiKo, params)
+      for (const field of fields(source)) {
+        expect(en, source).toContain(params[field])
+        expect(ko, source).toContain(params[field])
+      }
+    }
+  })
 })
