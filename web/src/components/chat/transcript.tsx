@@ -1,3 +1,4 @@
+import { useUiText } from "../../i18n/draft"
 import { memo, useEffect, useState } from "react"
 import { Effect, Option } from "effect"
 import { DEFAULT_MAX_TOOL_CALLS_PER_TURN, type LiveState, type NoticeEntry, type SessionId, type StoredFile, type TranscriptEntry, type UserPart } from "@magnitudedev/sdk"
@@ -209,6 +210,7 @@ export function ActivityRow({
 
 /** Copying a message's text, shown with its time when the message is hovered. */
 function CopyText({ text, label, notify }: { text: string; label: string; notify: (text: string) => void }) {
+  const trUi = useUiText()
   const [copied, setCopied] = useState(false)
   useEffect(() => {
     if (!copied) return
@@ -216,7 +218,7 @@ function CopyText({ text, label, notify }: { text: string; label: string; notify
     return () => clearTimeout(timer)
   }, [copied])
   return (
-    <button type="button" className="chat-message-action" aria-label={copied ? "Copied" : label} disabled={text.length === 0}
+    <button type="button" className="chat-message-action" aria-label={copied ? trUi("Copied") : label} disabled={text.length === 0}
       onClick={() => Effect.runFork(writeClipboardText(text).pipe(Effect.match({ onSuccess: () => setCopied(true), onFailure: () => notify("Couldn't copy to the clipboard.") })))}>
       {copied ? <CheckIcon /> : <CopyIcon />}
     </button>
@@ -225,6 +227,7 @@ function CopyText({ text, label, notify }: { text: string; label: string; notify
 
 /** Timing and copy actions belong only to completed responses. */
 function TurnEnd({ item, ended, notify }: { item: Extract<TimelineItem, { _tag: "turn_end" }>; ended: number; notify: (text: string) => void }) {
+  const trUi = useUiText()
   const { prefillTokensPerSecond, tokensPerSecond } = turnMetrics(item.steps)
   return (
     <div className="chat-turn-end">
@@ -233,7 +236,7 @@ function TurnEnd({ item, ended, notify }: { item: Extract<TimelineItem, { _tag: 
         <SentAt time={ended} />
         {prefillTokensPerSecond !== undefined && <span>· Prefill {number(Math.round(prefillTokensPerSecond))} tok/s</span>}
         {tokensPerSecond !== undefined && <span>· Decode {number(Math.round(tokensPerSecond))} tok/s</span>}
-        {item.text.length > 0 && <CopyText text={item.text} label="Copy response" notify={notify} />}
+        {item.text.length > 0 && <CopyText text={item.text} label={trUi("Copy response")} notify={notify} />}
       </span>
     </div>
   )
@@ -267,6 +270,7 @@ export const Transcript = memo(function Transcript({
   running: boolean
   actions: TranscriptActions
 }) {
+  const trUi = useUiText()
   const items = timeline(entries, live, running)
   // The timeline keeps the last activity open between steps. Once the engine reports
   // a new wait, let that phase take over from the previous tool or thought.
@@ -309,7 +313,7 @@ export const Transcript = memo(function Transcript({
             return (
               <div key={item.key} role="alert" className="chat-notice" data-kind="failed">
                 {item.headline}
-                <details className="chat-failure-detail"><summary>Details</summary><pre>{item.detail}</pre></details>
+                <details className="chat-failure-detail"><summary>{trUi("Details")}</summary><pre>{item.detail}</pre></details>
               </div>
             )
           case "compaction":
@@ -317,20 +321,21 @@ export const Transcript = memo(function Transcript({
             return (
               <div key={item.key} className="chat-divider">
                 {Option.exists(item.entry.end, (end) => end.outcome._tag === "completed")
-                  ? "Earlier conversation summarized"
+                  ? trUi("Earlier conversation summarized")
                   : Option.exists(item.entry.end, (end) => end.outcome._tag === "interrupted")
-                  ? "Stopped summarizing"
-                  : "Couldn't summarize the earlier conversation"}
+                  ? trUi("Stopped summarizing")
+                  : trUi("Couldn't summarize the earlier conversation")}
               </div>
             )
           case "model_switched":
-            return <div key={item.key} className="chat-divider">Switched to {actions.modelName(item.entry.model)}</div>
+            return <div key={item.key} className="chat-divider">{trUi("Switched to")}{" "}{actions.modelName(item.entry.model)}</div>
         }
   }
 })
 
 /** A user message: its attachments/mentions and text, with its time and a copy button under it on hover. */
 function UserMessage({ item, actions }: { item: Extract<TimelineItem, { _tag: "user" }>; actions: TranscriptActions }) {
+  const trUi = useUiText()
   const chips = item.entry.parts.filter((part): part is Exclude<UserPart, { _tag: "text" }> => part._tag !== "text")
   const text = userPartsText(item.entry.parts)
   return (
@@ -348,7 +353,7 @@ function UserMessage({ item, actions }: { item: Extract<TimelineItem, { _tag: "u
         </div>
       )}
       <span className="chat-message-actions -mt-1">
-        {text.length > 0 && <CopyText text={text} label="Copy message" notify={actions.notify} />}
+        {text.length > 0 && <CopyText text={text} label={trUi("Copy message")} notify={actions.notify} />}
         <SentAt time={item.entry.time} />
       </span>
     </div>

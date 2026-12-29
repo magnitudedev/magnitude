@@ -1,3 +1,4 @@
+import { useUiText } from "../i18n/draft"
 import { useId, useState } from "react"
 import { Option } from "effect"
 import type { LocalInferenceHardware } from "@magnitudedev/sdk"
@@ -16,6 +17,7 @@ export function HardwareSummary({
   expanded?: boolean
   onExpandedChange?: (expanded: boolean) => void
 }) {
+  const trUi = useUiText()
   const [localOpen, setLocalOpen] = useState(false)
   const open = expanded ?? localOpen
   const setOpen = onExpandedChange ?? setLocalOpen
@@ -66,7 +68,7 @@ export function HardwareSummary({
     }
   })
   return (
-    <section aria-label={`Your machine: ${machine}`} className="mb-5">
+    <section data-ui-region="your-machine" aria-label={`Your machine: ${machine}`} className="mb-5">
       <button
         type="button"
         aria-expanded={open}
@@ -79,7 +81,7 @@ export function HardwareSummary({
           className="size-4 shrink-0"
         />
         <span className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1">
-          <span>Your machine:</span>
+          <span>{trUi("Your machine:")}</span>
           <span className="font-medium text-slate-700 dark:text-slate-300">
             {machine}
           </span>
@@ -88,12 +90,12 @@ export function HardwareSummary({
           <span aria-hidden="true">·</span>
           <span>
             {capacity(value.totalSystemMemoryBytes)}{" "}
-            {unified ? "unified memory" : "RAM"}
+            {unified ? trUi("unified memory") : trUi("RAM")}
           </span>
           {details.cpuInference && (
             <>
               <span aria-hidden="true">·</span>
-              <span>CPU inference</span>
+              <span>{trUi("CPU inference")}</span>
             </>
           )}
         </span>

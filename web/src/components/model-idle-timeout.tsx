@@ -1,3 +1,4 @@
+import { useUiText } from "../i18n/draft"
 import { Cause, Option } from "effect"
 import { Result, useAtomSet, useAtomValue } from "@effect-atom/atom-react"
 import { useAgentClient } from "@magnitudedev/client-common"
@@ -64,13 +65,14 @@ export function ModelIdleTimeoutRowView({
   readonly errorMessage: string | undefined
   readonly onChange: (minutes: ModelIdleTimeoutMinutes) => void
 }) {
+  const trUi = useUiText()
   const current = Result.isSuccess(settings) ? settings.value : null
   const options = current ? buildIdleTimeoutOptions(current.minutes) : []
   const selectedValue = current ? idleTimeoutValue(current.minutes) : undefined
   const alert = !saving && errorMessage !== undefined
-    ? <ErrorNotice title="The idle unload setting wasn’t saved" description={errorMessage} />
+    ? <ErrorNotice title={trUi("The idle unload setting wasn’t saved")} description={errorMessage} />
     : Result.isFailure(settings)
-    ? <ErrorNotice title="Couldn’t read the idle unload setting" description="The running service’s idle timeout has not been changed." />
+    ? <ErrorNotice title={trUi("Couldn’t read the idle unload setting")} description={trUi("The running service’s idle timeout has not been changed.")} />
     : undefined
   const control = current
     ? <Select
@@ -84,7 +86,7 @@ export function ModelIdleTimeoutRowView({
           onChange(parsed)
         }}
       >
-        <SelectTrigger aria-label="Unload idle models" className="w-44 text-[13px]"><SelectValue /></SelectTrigger>
+        <SelectTrigger aria-label={trUi("Unload idle models")} className="w-44 text-[13px]"><SelectValue /></SelectTrigger>
         <SelectContent>
           {options.map(option => <SelectItem key={option.value} value={option.value}>{option.label}</SelectItem>)}
         </SelectContent>
@@ -93,8 +95,8 @@ export function ModelIdleTimeoutRowView({
     ? <Skeleton aria-hidden="true" className="h-8 w-44" />
     : undefined
   return <SettingsRow
-    label="Unload idle models"
-    hint="Frees memory after a model sits unused."
+    label={trUi("Unload idle models")}
+    hint={trUi("Frees memory after a model sits unused.")}
     alert={alert}
     control={control}
   />

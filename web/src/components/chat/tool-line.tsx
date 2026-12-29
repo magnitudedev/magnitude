@@ -1,3 +1,4 @@
+import { useUiText } from "../../i18n/draft"
 import { useState, type ReactNode } from "react"
 import { Option } from "effect"
 import { useAtomValue, Result } from "@effect-atom/atom-react"
@@ -79,10 +80,11 @@ function FullOutput({ sessionId, blobId }: { sessionId: SessionId; blobId: BlobI
 }
 
 function OutputPage({ sessionId, blobId, offset, last, more }: { sessionId: SessionId; blobId: BlobId; offset: number; last: boolean; more: () => void }) {
+  const trUi = useUiText()
   const client = useAgentClient()
   const page = useAtomValue(client.Session.ReadToolOutput({ sessionId, blobId, offset, limit: OUTPUT_PAGE_LINES })).result
-  if (Result.isInitial(page)) return <p className="chat-tool-note">Loading the full output…</p>
-  if (Result.isFailure(page)) return <p className="chat-tool-note">The full output could not be loaded.</p>
+  if (Result.isInitial(page)) return <p className="chat-tool-note">{trUi("Loading the full output…")}</p>
+  if (Result.isFailure(page)) return <p className="chat-tool-note">{trUi("The full output could not be loaded.")}</p>
   const shown = Math.min(offset + OUTPUT_PAGE_LINES, page.value.totalLines)
   return <>
     <pre className="chat-tool-output chat-tool-output-whole">{printedOutput(page.value.text)}</pre>
@@ -137,6 +139,7 @@ function CommandTextBlock({ block, sessionId }: { block: Extract<ContentBlock, {
 
 /** One non-command text block, with independent access to its own saved blob when spilled. */
 function TextBlockView({ block, sessionId }: { block: Extract<ContentBlock, { _tag: "text" }>; sessionId: SessionId }) {
+  const trUi = useUiText()
   const [full, setFull] = useState(false)
   const savedFile = Option.getOrUndefined(block.saved)
   const truncated = Option.exists(block.truncated, Boolean)
@@ -148,10 +151,10 @@ function TextBlockView({ block, sessionId }: { block: Extract<ContentBlock, { _t
       {block.text.length > 0 && <pre className="chat-tool-output">{block.text}</pre>}
       {savedFile && (
         <button type="button" className="chat-tool-open" onClick={() => setFull(true)}>
-          {Option.exists(savedFile.truncated, Boolean) ? "Show saved partial output" : "Show full output"}
+          {Option.exists(savedFile.truncated, Boolean) ? trUi("Show saved partial output") : trUi("Show full output")}
         </button>
       )}
-      {!savedFile && truncated && <p className="chat-tool-note">Output truncated.</p>}
+      {!savedFile && truncated && <p className="chat-tool-note">{trUi("Output truncated.")}</p>}
     </>
   )
 }
@@ -207,6 +210,7 @@ function ToolDetailsView({
   openBlob: (file: StoredFile) => void
   tail?: string
 }) {
+  const trUi = useUiText()
   return Option.match(call.end, {
     onNone: () => (
       <>
@@ -230,7 +234,7 @@ function ToolDetailsView({
         const isCommand = Option.exists(outcome.details, (d) => d._tag === "command") || call.name === "shell"
         return (
           <>
-            <p className="chat-tool-note">{Option.isSome(call.started) ? "Stopped before it finished." : "Not run."}</p>
+            <p className="chat-tool-note">{Option.isSome(call.started) ? trUi("Stopped before it finished.") : trUi("Not run.")}</p>
             {Option.isSome(outcome.content) && (
               <ContentBlocksView blocks={outcome.content.value} sessionId={sessionId} openBlob={openBlob} command={isCommand} />
             )}

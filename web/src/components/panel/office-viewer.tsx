@@ -1,3 +1,4 @@
+import { useUiText } from "../../i18n/draft"
 import { useEffect, useRef, useState } from "react"
 import { DocxEditor, type DocxEditorRef } from "@betteroffice/docx-react"
 import "@betteroffice/docx-react/styles.css"
@@ -44,6 +45,7 @@ const CJK_TEXT = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\u
 
 /** A presentation, opened with the standard faces and opened again with the CJK faces once its text turns out to need them. */
 function Presentation({ data, name, onFailed }: { data: Uint8Array; name: string; onFailed: (error: unknown) => void }) {
+  const trUi = useUiText()
   const [set, setSet] = useState<FontSet>("standard")
   const [fonts, setFonts] = useState<ReadonlyArray<PptxFontFace>>()
   useEffect(() => {
@@ -51,11 +53,11 @@ function Presentation({ data, name, onFailed }: { data: Uint8Array; name: string
     loadPresentationFonts(set).then((loaded) => live && setFonts(loaded), (error: unknown) => live && onFailed(error))
     return () => { live = false }
   }, [set])
-  if (!fonts) return <Note>Loading…</Note>
+  if (!fonts) return <Note>{trUi("Loading…")}</Note>
   const checkScripts = (api: PptxAsyncEditorApi) => {
     if (set === "standard") api.exportMarkdown().then((exported) => { if (exported.ok && CJK_TEXT.test(exported.content.markdown)) setSet("with-cjk") }, () => {})
   }
-  return <PptxEditor key={set} file={data} fileName={name} fonts={fonts} readOnly showToolbar={false} downloadOnSave={false} loadingIndicator={<Note>Loading…</Note>} onReady={checkScripts} onError={onFailed} className="panel-office" />
+  return <PptxEditor key={set} file={data} fileName={name} fonts={fonts} readOnly showToolbar={false} downloadOnSave={false} loadingIndicator={<Note>{trUi("Loading…")}</Note>} onReady={checkScripts} onError={onFailed} className="panel-office" />
 }
 
 /** A page's width at 100%, letter size at 96 pixels an inch, and the room kept around it. */
@@ -98,6 +100,7 @@ function WordDocument({ data, name, onFailed }: { data: Uint8Array; name: string
 
 /** A Word document, spreadsheet or presentation, shown read-only with its engine in a worker of its own. */
 export default function OfficeViewer({ kind, data, name }: { kind: OfficeKind; data: Uint8Array; name: string }) {
+  const trUi = useUiText()
   const [failed, setFailed] = useState(false)
   useEffect(() => setFailed(false), [data])
   const onFailed = (error: unknown) => {
@@ -109,7 +112,7 @@ export default function OfficeViewer({ kind, data, name }: { kind: OfficeKind; d
     case "word":
       return <WordDocument data={data} name={name} onFailed={onFailed} />
     case "excel":
-      return <XlsxEditor file={data} fileName={name} readOnly toolbar={<EditorToolbar.FormulaBar />} downloadOnSave={false} loadingIndicator={<Note>Loading…</Note>} onError={onFailed} className="panel-office" />
+      return <XlsxEditor file={data} fileName={name} readOnly toolbar={<EditorToolbar.FormulaBar />} downloadOnSave={false} loadingIndicator={<Note>{trUi("Loading…")}</Note>} onError={onFailed} className="panel-office" />
     case "powerpoint":
       return <Presentation data={data} name={name} onFailed={onFailed} />
   }

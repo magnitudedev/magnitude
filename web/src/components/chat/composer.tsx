@@ -1,3 +1,4 @@
+import { useUiText } from "../../i18n/draft"
 import { useLayoutEffect, useRef, useState, type ReactNode } from "react"
 import { flushSync } from "react-dom"
 import { Option } from "effect"
@@ -113,6 +114,7 @@ function PendingRow({
   onSendNow: () => Promise<boolean>
   onEdit: () => Promise<boolean>
 }) {
+  const trUi = useUiText()
   // One withdrawal per queued message: Edit again would return its text a second time.
   const [state, setState] = useState<"idle" | "sending" | "withdrawing">("idle")
   const acting = state === "withdrawing" || (state === "sending" && running)
@@ -123,10 +125,10 @@ function PendingRow({
     <div className="chat-pending-row">
       <span className="chat-pending-text" title={rawText}>{text.replace(/\s+/g, " ")}</span>
       {running && (
-        <ActionTooltip label="Send now" trigger={
+        <ActionTooltip label={trUi("Send now")} trigger={
           <button
             type="button"
-            aria-label="Send now"
+            aria-label={trUi("Send now")}
             className="chat-pending-action"
             disabled={acting}
             onClick={() => {
@@ -137,10 +139,10 @@ function PendingRow({
           ><PaperPlaneRightIcon /></button>
         } />
       )}
-      <ActionTooltip label="Edit" trigger={
+      <ActionTooltip label={trUi("Edit")} trigger={
         <button
           type="button"
-          aria-label="Edit queued message"
+          aria-label={trUi("Edit queued message")}
           className="chat-pending-action"
           disabled={acting}
           onClick={() => {
@@ -197,6 +199,7 @@ export function Composer({
   expanded?: boolean
   onToggleExpanded?: () => void
 }) {
+  const trUi = useUiText()
   const client = useAgentClient()
   const files = useRef<HTMLInputElement>(null)
   const [mention, setMention] = useState<{ start: number; query: string } | undefined>(undefined)
@@ -333,7 +336,7 @@ export function Composer({
   return (
     <div className="chat-composer-stack" data-expanded={expanded || undefined}>
       {pending.length > 0 && (
-        <div className="chat-pending" aria-label="Queued messages">
+        <div className="chat-pending" aria-label={trUi("Queued messages")}>
           {pending.map((message) => (
             <PendingRow key={message.id} message={message} running={running} onSendNow={() => onSendNow(message)} onEdit={() => onEditPending(message)} />
           ))}
@@ -385,7 +388,7 @@ export function Composer({
         <div className="chat-composer-input-row">
           <div className="chat-composer-input-wrap">
           {skillOptions.length > 0 && (
-            <div role="listbox" aria-label="Skills" className="chat-mention-menu">
+            <div role="listbox" aria-label={trUi("Skills")} className="chat-mention-menu">
               {skillOptions.map((skill, index) => (
                 <button
                   key={skill.id}
@@ -405,7 +408,7 @@ export function Composer({
             </div>
           )}
           {mention !== undefined && candidates.length > 0 && (
-            <div role="listbox" aria-label="Files" className="chat-mention-menu">
+            <div role="listbox" aria-label={trUi("Files")} className="chat-mention-menu">
               {candidates.map((candidate, index) => (
                 <button
                   key={candidate.path}
@@ -435,8 +438,8 @@ export function Composer({
             autoFocus
             rows={2}
             maxLength={MESSAGE_CHARS}
-            aria-label="Message"
-            placeholder={running ? "Add to the conversation…" : "Ask Magnitude to do something…"}
+            aria-label={trUi("Message")}
+            placeholder={running ? trUi("Add to the conversation…") : trUi("Ask Magnitude to do something…")}
             value={draft.text}
             onChange={(event) => {
               const text = event.target.value
@@ -512,12 +515,12 @@ export function Composer({
           {onToggleExpanded && (expanded || grown) && (
             <ActionTooltip
               side="top"
-              label={expanded ? "Collapse editor (Esc)" : "Expand editor"}
+              label={expanded ? trUi("Collapse editor (Esc)") : trUi("Expand editor")}
               trigger={
                 <button
                   type="button"
                   className="chat-composer-expand"
-                  aria-label={expanded ? "Collapse prompt editor" : "Expand prompt editor"}
+                  aria-label={expanded ? trUi("Collapse prompt editor") : trUi("Expand prompt editor")}
                   aria-expanded={expanded}
                   onClick={() => {
                     onToggleExpanded()
@@ -544,13 +547,13 @@ export function Composer({
             <div className="mr-2 flex min-w-0 items-center overflow-hidden">{controls}</div>
           {/* A running turn can always be stopped, also while a message to queue is being written. */}
           {running && (
-            <Button type="button" size="icon" className="shrink-0" variant={canSend ? "outline" : "default"} aria-label="Stop" disabled={stopping}
+            <Button type="button" size="icon" className="shrink-0" variant={canSend ? "outline" : "default"} aria-label={trUi("Stop")} disabled={stopping}
               onClick={() => { onStop(); inputRef.current?.focus() }}>
               <SquareIcon weight="fill" />
             </Button>
           )}
           {(!running || canSend) && (
-            <Button type="submit" size="icon" className={running ? "ml-1 shrink-0" : "shrink-0"} aria-label={running ? "Queue message" : "Send message"} disabled={!canSend}>
+            <Button type="submit" size="icon" className={running ? "ml-1 shrink-0" : "shrink-0"} aria-label={running ? trUi("Queue message") : trUi("Send message")} disabled={!canSend}>
               {sending ? <CircleNotchIcon className="motion-safe:animate-spin" /> : <ArrowUpIcon weight="bold" />}
             </Button>
           )}
@@ -567,6 +570,7 @@ export function Composer({
  * so it uploads files from this device and browses that computer's folders in the app.
  */
 function AddMenu({ cwd, onSkill, onFiles, onFolder, onUpload, input }: { cwd: string; onSkill: (skill: Skill) => void; onFiles: (paths: ReadonlyArray<string>) => void; onFolder: (path: string) => void; onUpload: () => void; input: React.RefObject<HTMLTextAreaElement | null> }) {
+  const trUi = useUiText()
   const native = useNativeOpenPath()
   const [open, setOpen] = useState(false)
   const [choosingSkill, setChoosingSkill] = useState(false)
@@ -592,39 +596,39 @@ function AddMenu({ cwd, onSkill, onFiles, onFolder, onUpload, input }: { cwd: st
   }
   return <>
     <Popover.Root open={open} onOpenChange={changeOpen}>
-      <ActionTooltip label="Add files, a folder or a skill" trigger={<Popover.Trigger aria-label="Add files, a folder or a skill" className="chat-composer-icon"><PlusIcon /></Popover.Trigger>} />
+      <ActionTooltip label={trUi("Add files, a folder or a skill")} trigger={<Popover.Trigger aria-label={trUi("Add files, a folder or a skill")} className="chat-composer-icon"><PlusIcon /></Popover.Trigger>} />
       <Popover.Portal>
         <Popover.Positioner side="top" align="start" sideOffset={6} className="isolate z-50">
           <Popover.Popup finalFocus={input} className={choosingSkill ? "chat-popover w-80" : "chat-popover w-48"}>
             {choosingSkill ? (
               <>
                 <div className="chat-skill-search">
-                  <button type="button" aria-label="Back" className="chat-skill-back" onClick={() => { setChoosingSkill(false); setQuery("") }}><ArrowLeftIcon /></button>
+                  <button type="button" aria-label={trUi("Back")} className="chat-skill-back" onClick={() => { setChoosingSkill(false); setQuery("") }}><ArrowLeftIcon /></button>
                   <MagnifyingGlassIcon aria-hidden="true" className="size-4 shrink-0 opacity-60" />
-                  <input autoFocus type="search" aria-label="Search skills" placeholder="Search skills" value={query} onChange={(event) => setQuery(event.target.value)}
+                  <input autoFocus type="search" aria-label={trUi("Search skills")} placeholder={trUi("Search skills")} value={query} onChange={(event) => setQuery(event.target.value)}
                     onKeyDown={(event) => { if (event.key === "Enter" && shown[0]) { event.preventDefault(); onSkill(shown[0]); changeOpen(false) } }} />
                 </div>
-                <div className="chat-popover-list" role="listbox" aria-label="Skills">
+                <div className="chat-popover-list" role="listbox" aria-label={trUi("Skills")}>
                   {shown.map((skill) => (
                     <button key={skill.id} type="button" role="option" aria-selected={false} onClick={() => { onSkill(skill); changeOpen(false) }}>
                       <span className="chat-popover-row"><LightningIcon className="size-4 shrink-0" /><span className="truncate">{skill.name}</span></span>
                       <span className="chat-skill-description">{skill.description}</span>
                     </button>
                   ))}
-                  {shown.length === 0 && <p className="chat-skill-empty">{skills.length === 0 ? "No skills yet. Add them in Settings, under Skills." : "No skills match."}</p>}
+                  {shown.length === 0 && <p className="chat-skill-empty">{skills.length === 0 ? trUi("No skills yet. Add them in Settings, under Skills.") : trUi("No skills match.")}</p>}
                 </div>
               </>
             ) : (
               <div className="chat-popover-list">
-                <button type="button" onClick={chooseFiles}><span className="chat-popover-row"><FileIcon className="size-4 shrink-0" />Add files</span></button>
-                <button type="button" onClick={chooseFolder}><span className="chat-popover-row"><FolderIcon className="size-4 shrink-0" />Add a folder</span></button>
-                <button type="button" onClick={() => setChoosingSkill(true)}><span className="chat-popover-row"><LightningIcon className="size-4 shrink-0" />Use a skill</span></button>
+                <button type="button" onClick={chooseFiles}><span className="chat-popover-row"><FileIcon className="size-4 shrink-0" />{trUi("Add files")}</span></button>
+                <button type="button" onClick={chooseFolder}><span className="chat-popover-row"><FolderIcon className="size-4 shrink-0" />{trUi("Add a folder")}</span></button>
+                <button type="button" onClick={() => setChoosingSkill(true)}><span className="chat-popover-row"><LightningIcon className="size-4 shrink-0" />{trUi("Use a skill")}</span></button>
               </div>
             )}
           </Popover.Popup>
         </Popover.Positioner>
       </Popover.Portal>
     </Popover.Root>
-    <FolderPicker open={browsing} onOpenChange={setBrowsing} initialPath={Option.some(cwd)} title="Add a folder" description="Choose a folder on the computer running Magnitude to mention in your message." confirmLabel="Add folder" onChoose={onFolder} />
+    <FolderPicker open={browsing} onOpenChange={setBrowsing} initialPath={Option.some(cwd)} title={trUi("Add a folder")} description={trUi("Choose a folder on the computer running Magnitude to mention in your message.")} confirmLabel={trUi("Add folder")} onChoose={onFolder} />
   </>
 }

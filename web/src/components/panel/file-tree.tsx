@@ -1,3 +1,4 @@
+import { useUiText } from "../../i18n/draft"
 import { useEffect, useMemo, useRef, useState } from "react"
 import { Result, useAtomValue } from "@effect-atom/atom-react"
 import { Option } from "effect"
@@ -61,6 +62,7 @@ export function FileTree({ root, rootPath, selected, onOpen, onRoot, onClose }: 
   onRoot: (path: string) => void
   onClose: (() => void) | undefined
 }) {
+  const trUi = useUiText()
   const [reading, setReading] = useState<ReadonlyArray<string>>([""])
   const [read, setRead] = useState<ReadonlySet<string>>(() => new Set())
   const [query, setQuery] = useState("")
@@ -129,8 +131,8 @@ export function FileTree({ root, rootPath, selected, onOpen, onRoot, onClose }: 
       <TreeHeader rootPath={rootPath} onRoot={onRoot} onClose={onClose} />
       <label className="panel-tree-search">
         <MagnifyingGlassIcon aria-hidden="true" />
-        <input type="search" placeholder="Search files" aria-label="Search files" value={query} onChange={(event) => setQuery(event.target.value)} />
-        {query && <button type="button" aria-label="Clear search" onClick={() => setQuery("")}><XIcon /></button>}
+        <input type="search" placeholder={trUi("Search files")} aria-label={trUi("Search files")} value={query} onChange={(event) => setQuery(event.target.value)} />
+        {query && <button type="button" aria-label={trUi("Clear search")} onClick={() => setQuery("")}><XIcon /></button>}
       </label>
       {query.trim()
         ? <SearchResults rootPath={rootPath} query={query.trim()} onOpen={onOpen} onFolder={(path) => { setQuery(""); onRoot(path) }} />
@@ -141,6 +143,7 @@ export function FileTree({ root, rootPath, selected, onOpen, onRoot, onClose }: 
 }
 
 function TreeHeader({ rootPath, onRoot, onClose }: { rootPath: string; onRoot: (path: string) => void; onClose: (() => void) | undefined }) {
+  const trUi = useUiText()
   const native = useNativeOpenPath()
   const [browsing, setBrowsing] = useState(false)
   const choose = choosePath(native, { title: "Show a folder", defaultPath: Option.some(rootPath) }, onRoot, () => setBrowsing(true))
@@ -148,23 +151,24 @@ function TreeHeader({ rootPath, onRoot, onClose }: { rootPath: string; onRoot: (
     <div className="panel-tree-head">
       <FolderIcon aria-hidden="true" className="shrink-0" />
       <span className="truncate" title={rootPath}>{baseName(rootPath)}</span>
-      <ActionTooltip label="Show another folder" side="bottom" trigger={
-        <button type="button" className="panel-icon-button ml-auto" aria-label="Show another folder" onClick={choose}><FolderOpenIcon /></button>
+      <ActionTooltip label={trUi("Show another folder")} side="bottom" trigger={
+        <button type="button" className="panel-icon-button ml-auto" aria-label={trUi("Show another folder")} onClick={choose}><FolderOpenIcon /></button>
       } />
-      {onClose && <button type="button" className="panel-icon-button" aria-label="Close file tree" title="Close file tree" onClick={onClose}><XIcon /></button>}
-      <FolderPicker open={browsing} onOpenChange={setBrowsing} initialPath={Option.some(rootPath)} title="Show a folder" description="Choose the folder the file tree starts from." confirmLabel="Show folder" onChoose={onRoot} />
+      {onClose && <button type="button" className="panel-icon-button" aria-label={trUi("Close file tree")} title={trUi("Close file tree")} onClick={onClose}><XIcon /></button>}
+      <FolderPicker open={browsing} onOpenChange={setBrowsing} initialPath={Option.some(rootPath)} title={trUi("Show a folder")} description={trUi("Choose the folder the file tree starts from.")} confirmLabel={trUi("Show folder")} onChoose={onRoot} />
     </div>
   )
 }
 
 function SearchResults({ rootPath, query, onOpen, onFolder }: { rootPath: string; query: string; onOpen: (path: string) => void; onFolder: (path: string) => void }) {
+  const trUi = useUiText()
   const client = useAgentClient()
   const result = useAtomValue(client.Files.SearchMentions({ cwd: rootPath, query, limit: 60, visibleLimit: 60, includeRecent: false })).result
-  if (Result.isInitial(result)) return <p className="panel-note">Searching…</p>
-  if (Result.isFailure(result)) return <p className="panel-note">This folder couldn’t be searched.</p>
-  if (result.value.candidates.length === 0) return <p className="panel-note">No files match.</p>
+  if (Result.isInitial(result)) return <p className="panel-note">{trUi("Searching…")}</p>
+  if (Result.isFailure(result)) return <p className="panel-note">{trUi("This folder couldn’t be searched.")}</p>
+  if (result.value.candidates.length === 0) return <p className="panel-note">{trUi("No files match.")}</p>
   return (
-    <ul className="panel-tree-results" aria-label="Search results">
+    <ul className="panel-tree-results" aria-label={trUi("Search results")}>
       {result.value.candidates.map((candidate) => {
         const path = /^(\/|[A-Za-z]:[\\/])/.test(candidate.path) ? candidate.path : joinPath(rootPath, candidate.path.replace(/\/$/, ""))
         const folder = candidate.kind === "directory"

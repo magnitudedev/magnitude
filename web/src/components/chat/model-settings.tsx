@@ -1,3 +1,4 @@
+import { useUiText } from "../../i18n/draft"
 import { useRef, useState, type ReactNode } from "react"
 import { ArrowCounterClockwiseIcon, CheckIcon } from "@phosphor-icons/react"
 import { Option } from "effect"
@@ -46,19 +47,21 @@ function customFields(settings: SessionRequestSettings, model: InferenceModel) {
 export const chatSettingsTarget = Atom.keepAlive(Atom.make<string | null>(null))
 
 function ChatGeneralSettings() {
+  const trUi = useUiText()
+  const options = permissionOptions(trUi)
   const { Configuration } = useAgentClient()
   const current = useAtomValue(Configuration.GetDefaultChatMode({})).result
   const save = useAtomSet(Configuration.SetDefaultChatMode)
   const saving = useAtomValue(Configuration.SetDefaultChatMode)
   const error = errorText(current) ?? (!saving.waiting && errorText(saving))
   return <SettingsGroup>
-    <SettingsRow label="Default permissions" hint="Applies to new chats. You can change permissions in each chat."
+    <SettingsRow label={trUi("Default permissions")} hint={trUi("Applies to new chats. You can change permissions in each chat.")}
       alert={error && <p role="alert" className="text-xs text-red-600 dark:text-red-400">{error}</p>}
       control={Result.isSuccess(current) && (
-        <Select items={permissionOptions} value={current.value} disabled={saving.waiting}
+        <Select items={options} value={current.value} disabled={saving.waiting}
           onValueChange={mode => { if (mode && mode !== current.value) save({ mode }) }}>
-          <SelectTrigger aria-label="Default permissions" className="w-44 text-[13px]"><SelectValue /></SelectTrigger>
-          <SelectContent>{permissionOptions.map(({ value, label }) => <SelectItem key={value} value={value}>{label}</SelectItem>)}</SelectContent>
+          <SelectTrigger aria-label={trUi("Default permissions")} className="w-44 text-[13px]"><SelectValue /></SelectTrigger>
+          <SelectContent>{options.map(({ value, label }) => <SelectItem key={value} value={value}>{label}</SelectItem>)}</SelectContent>
         </Select>
       )} />
     <ToolCallLimitRow />
@@ -80,13 +83,14 @@ export function ChatModelSettings(props: ChatSettingsProps) {
  * itself chooses only its model and thinking level.
  */
 function PerModelSettings({ onOpenModels, initialModel }: ChatSettingsProps) {
+  const trUi = useUiText()
   const client = useAgentClient()
   const { result, local, models, localFor, nameOf, contextFor, contextLimitFor } = useChatModels()
   const savedResult = useAtomValue(client.Session.ListModelDefaults({})).result
   const [chosen, setChosen] = useState<string | undefined>(undefined)
   // The model on show, so the default stays put when another model loads or a list refresh reorders the picker.
   const shown = useRef<string | undefined>(undefined)
-  if (Result.isFailure(result) || Result.isFailure(savedResult)) return <ErrorNotice title="Couldn’t read chat settings" description={errorText(Result.isFailure(result) ? result : savedResult) ?? "Try again."} />
+  if (Result.isFailure(result) || Result.isFailure(savedResult)) return <ErrorNotice title={trUi("Couldn’t read chat settings")} description={errorText(Result.isFailure(result) ? result : savedResult) ?? trUi("Try again.")} />
   if (chatModelsPending({ servable: result, local, defaults: savedResult, models })) return <ChatModelSettingsSkeleton />
   if (!Result.isSuccess(result) || !Result.isSuccess(savedResult)) return null
   const saved = savedResult.value
@@ -105,12 +109,12 @@ function PerModelSettings({ onOpenModels, initialModel }: ChatSettingsProps) {
   // A shortcut to a model chat can't use now (it stopped fitting or went away since): say so instead of opening
   // another model's settings, which could then be edited by mistake.
   if (initialModel !== undefined && targeted === undefined && chosen === undefined && pickerModels.length > 0) return <SettingsGroup>
-    <SettingsRow label="Model defaults" hint="This model is unavailable in Chat. Choose another model to edit its defaults."
+    <SettingsRow label={trUi("Model defaults")} hint={trUi("This model is unavailable in Chat. Choose another model to edit its defaults.")}
       control={<ModelSettingsPicker models={pickerModels} model={undefined} onModel={setChosen} />} />
   </SettingsGroup>
   const current = pickerModels.find(entry => entry.model.id === (chosen ?? targeted ?? shown.current)) ?? pickerModels[0]
   const model = current?.model
-  if (!current || !model) return <p className="mt-4 text-sm text-slate-500">Download a model to set its chat defaults.</p>
+  if (!current || !model) return <p className="mt-4 text-sm text-slate-500">{trUi("Download a model to set its chat defaults.")}</p>
   shown.current = model.id
   const localModel = localFor(model.id)
   const limit = contextLimitFor(model)
@@ -128,6 +132,7 @@ function PerModelSettings({ onOpenModels, initialModel }: ChatSettingsProps) {
 
 /** One model's settings, saved a moment after each change; Reset returns it to its standard settings. */
 function ModelSettings({ model, saved, picker }: { model: InferenceModel; saved: SavedModelDefaults; picker: ReactNode }) {
+  const trUi = useUiText()
   const client = useAgentClient()
   const save = useAtomSet(client.Session.SaveModelDefaults)
   const clear = useAtomSet(client.Session.ClearModelDefaults)
@@ -186,19 +191,19 @@ function ModelSettings({ model, saved, picker }: { model: InferenceModel; saved:
   return <>
     <SettingsRow
       label={<span className="inline-flex flex-wrap items-center gap-x-3">
-        Model defaults
+        {trUi("Model defaults")}
         <span role="status" className="inline-flex items-center gap-1 text-xs font-normal text-slate-500 dark:text-slate-400">
           {status === "Saved" && <CheckIcon aria-hidden="true" className="size-3.5" />}
           {status}
         </span>
       </span>}
-      hint="Sampling defaults apply to Chat, the local API, and connected agents when a client doesn’t specify a value."
+      hint={trUi("Sampling defaults apply to Chat, the local API, and connected agents when a client doesn’t specify a value.")}
       control={<div className="flex min-w-0 items-center gap-2 md:max-lg:max-w-56">
-        <ActionTooltip label={customized ? "Reset this model to its defaults" : "These settings are already at their defaults."} trigger={
+        <ActionTooltip label={customized ? trUi("Reset this model to its defaults") : trUi("These settings are already at their defaults.")} trigger={
           <span className={customized ? "inline-flex shrink-0" : "inline-flex shrink-0 cursor-not-allowed"}>
-            <button type="button" aria-label="Reset to standard" onClick={reset} disabled={!customized || (action === "reset" && clearing.waiting)}
+            <button type="button" aria-label={trUi("Reset to standard")} onClick={reset} disabled={!customized || (action === "reset" && clearing.waiting)}
               className="inline-flex h-8 items-center gap-1.5 rounded-md px-2 text-xs font-medium text-slate-600 enabled:hover:bg-slate-100 disabled:pointer-events-none disabled:opacity-50 dark:text-slate-300 dark:enabled:hover:bg-slate-800">
-              <ArrowCounterClockwiseIcon aria-hidden="true" className="size-3.5" />Reset
+              <ArrowCounterClockwiseIcon aria-hidden="true" className="size-3.5" />{trUi("Reset")}
             </button>
           </span>
         } />
@@ -206,12 +211,12 @@ function ModelSettings({ model, saved, picker }: { model: InferenceModel; saved:
       </div>}
     />
     {levels.length > 1 && <SettingsRow
-      label={<span className="inline-flex items-center gap-1.5">Thinking{overrides.has("reasoningEffort") && <CustomLabel />}</span>}
-      hint="Chat only. You can override this in each chat."
-      control={<div role="radiogroup" aria-label="Default thinking level" className="model-picker-levels">
+      label={<span className="inline-flex items-center gap-1.5">{trUi("Thinking")}{overrides.has("reasoningEffort") && <CustomLabel />}</span>}
+      hint={trUi("Chat only. You can override this in each chat.")}
+      control={<div role="radiogroup" aria-label={trUi("Default thinking level")} className="model-picker-levels">
         {levels.map(level => <button key={level.value} type="button" role="radio" aria-checked={level.value === effort} onClick={() => patch({ reasoningEffort: Option.some(level.value) })}>{level.label}</button>)}
       </div>} />}
-    {error && <ErrorNotice title={action === "reset" ? "Couldn’t reset this model" : "These settings weren’t saved"} description={error} />}
+    {error && <ErrorNotice title={action === "reset" ? trUi("Couldn’t reset this model") : trUi("These settings weren’t saved")} description={error} />}
     <ChatSettingsFields settings={shown} patch={patch}
       maxOutput={model.top_provider.max_completion_tokens || undefined} changed={overrides} invalid={invalid} />
   </>

@@ -1,3 +1,4 @@
+import { useUiText } from "../../i18n/draft"
 import { useState, type ReactNode } from "react"
 import { Option } from "effect"
 import { Result, useAtomSet } from "@effect-atom/atom-react"
@@ -170,6 +171,7 @@ export function ModelsScreen({ onExplore, onOpenFolders, empty }: {
   onOpenFolders?: () => void
   empty?: ReactNode
 }) {
+  const trUi = useUiText()
   const models = useLocalModels()
   const hardware = useLocalInferenceHardware()
   const mutations = useLocalModelMutations()
@@ -181,7 +183,7 @@ export function ModelsScreen({ onExplore, onOpenFolders, empty }: {
   // The models chat can use, the same list Settings → Chat offers, by local model id: only these get a settings shortcut.
   const chat = useChatModels()
   const chatModels = new Set(chat.models.flatMap(model => { const found = chat.localFor(model.id); return found ? [String(found.modelId)] : [] }))
-  if (Result.isFailure(models)) return <ErrorNotice title="Couldn’t load your models" description="Model information is unavailable. Check the service in Settings." />
+  if (Result.isFailure(models)) return <ErrorNotice title={trUi("Couldn’t load your models")} description={trUi("Model information is unavailable. Check the service in Settings.")} />
   if (!Result.isSuccess(models) || !Result.isSuccess(hardware)) return <ModelsSkeleton />
   const memory = deriveHardwareRoles(hardware.value).servingMemory
   const onComputer = models.value.models.filter(model => Option.isSome(model.origin) || model.acquisitionState._tag !== "NotInstalled")
@@ -227,18 +229,18 @@ export function ModelsScreen({ onExplore, onOpenFolders, empty }: {
         <HuggingFaceLogo className="size-6" />
       </span>
       <div className="space-y-1">
-        <p className="text-sm font-medium text-slate-900 dark:text-slate-100">No models on this computer yet</p>
-        <p className="text-xs text-slate-500">Download a Magnitude Pick, search Hugging Face, or point to an existing GGUF folder</p>
+        <p className="text-sm font-medium text-slate-900 dark:text-slate-100">{trUi("No models on this computer yet")}</p>
+        <p className="text-xs text-slate-500">{trUi("Download a Magnitude Pick, search Hugging Face, or point to an existing GGUF folder")}</p>
       </div>
       <div className="mt-1 flex flex-wrap items-center justify-center gap-2">
         <Button size="sm" onClick={() => onExplore({ query: "", first: null })}>
-          Explore models
+          {trUi("Explore models")}
           <ArrowRightIcon aria-hidden="true" />
         </Button>
         {onOpenFolders && (
           <Button size="sm" variant="outline" onClick={onOpenFolders}>
             <FolderOpenIcon aria-hidden="true" />
-            Model folders
+            {trUi("Model folders")}
           </Button>
         )}
       </div>

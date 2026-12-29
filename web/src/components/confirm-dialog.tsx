@@ -1,3 +1,4 @@
+import { useUiText } from "../i18n/draft"
 import type { ReactNode } from "react"
 import {
   AlertDialog,
@@ -20,6 +21,7 @@ export function ConfirmDialog({ open, onOpenChange, title, description, confirmL
   destructive?: boolean
   onConfirm: () => void
 }) {
+  const trUi = useUiText()
   return <AlertDialog open={open} onOpenChange={onOpenChange}>
     <AlertDialogContent>
       <AlertDialogHeader>
@@ -27,7 +29,7 @@ export function ConfirmDialog({ open, onOpenChange, title, description, confirmL
         {description && <AlertDialogDescription>{description}</AlertDialogDescription>}
       </AlertDialogHeader>
       <AlertDialogFooter>
-        <AlertDialogCancel>Cancel</AlertDialogCancel>
+        <AlertDialogCancel>{trUi("Cancel")}</AlertDialogCancel>
         <AlertDialogAction variant={destructive ? "destructive" : "default"} onClick={() => { onOpenChange(false); onConfirm() }}>{confirmLabel}</AlertDialogAction>
       </AlertDialogFooter>
     </AlertDialogContent>

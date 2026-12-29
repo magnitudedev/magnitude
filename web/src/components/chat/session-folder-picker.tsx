@@ -1,3 +1,4 @@
+import { useUiText } from "../../i18n/draft"
 import { useState } from "react"
 import { Option } from "effect"
 import { Popover } from "@base-ui/react/popover"
@@ -22,6 +23,7 @@ export function SessionFolderPicker({
   recentSessions: ReadonlyArray<{ readonly cwd: string }>
   onChoose: (folder: string) => void
 }) {
+  const trUi = useUiText()
   const native = useNativeOpenPath()
   const [open, setOpen] = useState(false)
   const [browsing, setBrowsing] = useState(false)
@@ -49,7 +51,7 @@ export function SessionFolderPicker({
         <Popover.Portal>
           <Popover.Positioner side="bottom" align="center" sideOffset={8} className="isolate z-50">
             <Popover.Popup className="chat-popover w-64">
-              <div className="chat-popover-list" role="listbox" aria-label="Working folders">
+              <div className="chat-popover-list" role="listbox" aria-label={trUi("Working folders")}>
                 {folders.map((folder) => {
                   const active = sameFolder(folder, cwd, homeDirectory, platform)
                   const name = folderLabel(folder, homeDirectory, platform)
@@ -84,7 +86,7 @@ export function SessionFolderPicker({
                 >
                   <span className="chat-popover-row">
                     <FolderOpenIcon aria-hidden="true" className="size-4 shrink-0 opacity-75" />
-                    <span>Choose folder…</span>
+                    <span>{trUi("Choose folder…")}</span>
                   </span>
                 </button>
               </div>
@@ -96,9 +98,9 @@ export function SessionFolderPicker({
         open={browsing}
         onOpenChange={setBrowsing}
         initialPath={Option.some(cwd)}
-        title="Choose working folder"
-        description="Relative paths and searches for this chat will start in this folder."
-        confirmLabel="Use folder"
+        title={trUi("Choose working folder")}
+        description={trUi("Relative paths and searches for this chat will start in this folder.")}
+        confirmLabel={trUi("Use folder")}
         onChoose={onChoose}
       />
     </>

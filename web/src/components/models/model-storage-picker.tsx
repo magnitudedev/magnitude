@@ -1,3 +1,4 @@
+import { useUiText } from "../../i18n/draft"
 import { useEffect, useRef, useState } from "react"
 import { Cause, Option } from "effect"
 import { Result, useAtomSet, useAtomValue } from "@effect-atom/atom-react"
@@ -22,6 +23,7 @@ export const compactStoragePath = (path: string): string => {
  * in-place (synced with Settings → Model storage).
  */
 export function ModelStorageInline({ freeDiskBytes }: { freeDiskBytes: number | null }) {
+  const trUi = useUiText()
   const client = useAgentClient()
   const settings = useAtomValue(client.Configuration.GetModelStorage({})).result
   const save = useAtomSet(client.Configuration.SetModelStorage)
@@ -86,7 +88,7 @@ export function ModelStorageInline({ freeDiskBytes }: { freeDiskBytes: number | 
 
   return <div className="relative inline-flex max-w-full flex-col items-start">
     <FolderPicker open={choosing} onOpenChange={setChoosing} initialPath={Option.some(current.path)}
-      title="Choose a folder for downloaded models" description="Folders on the computer running Magnitude." confirmLabel="Use this folder"
+      title={trUi("Choose a folder for downloaded models")} description={trUi("Folders on the computer running Magnitude.")} confirmLabel={trUi("Use this folder")}
       onChoose={path => applyPath(Option.some(path))} />
     <button ref={trigger} type="button" disabled={busy} aria-expanded={open} aria-haspopup="menu" onClick={() => setOpen(value => !value)}
       title={`Download location: ${current.path}`}
@@ -94,7 +96,7 @@ export function ModelStorageInline({ freeDiskBytes }: { freeDiskBytes: number | 
       {busy
         ? <CircleNotchIcon aria-hidden="true" className="size-3.5 shrink-0 text-blue-600 motion-safe:animate-spin dark:text-blue-400" />
         : <FolderSimpleIcon aria-hidden="true" className="size-3.5 shrink-0 text-slate-400 group-hover:text-slate-600 dark:text-slate-500 dark:group-hover:text-slate-300" />}
-      <span className="shrink-0">{busy ? "Switching folder…" : "Save to"}</span>
+      <span className="shrink-0">{busy ? trUi("Switching folder…") : trUi("Save to")}</span>
       {!busy && <span className="min-w-0 truncate font-medium text-slate-700 underline decoration-slate-300 decoration-dotted underline-offset-2 group-hover:text-slate-900 group-hover:decoration-slate-500 dark:text-slate-300 dark:decoration-slate-600 dark:group-hover:text-slate-100 dark:group-hover:decoration-slate-400" data-testid="onboarding-storage-path">{compactStoragePath(current.path)}</span>}
       {!busy && <CaretDownIcon aria-hidden="true" className={cn("size-3 shrink-0 text-slate-400 transition-transform group-hover:text-slate-600 dark:group-hover:text-slate-300", open && "rotate-180")} />}
     </button>
@@ -102,8 +104,8 @@ export function ModelStorageInline({ freeDiskBytes }: { freeDiskBytes: number | 
     {open && <div ref={menu} role="menu" className="absolute bottom-full left-0 z-30 mb-2 w-80 max-w-[calc(100vw-3rem)] rounded-xl border border-slate-200 bg-white p-2 shadow-lg dark:border-slate-700 dark:bg-slate-850">
       <div className="px-2 py-1.5">
         <div className="flex items-center justify-between gap-2 text-[11px] font-medium text-slate-500 dark:text-slate-400">
-          <span>Model storage</span>
-          {freeDiskBytes !== null && <span className="tabular-nums">{formatStorageSize(freeDiskBytes)} free</span>}
+          <span>{trUi("Model storage")}</span>
+          {freeDiskBytes !== null && <span className="tabular-nums">{formatStorageSize(freeDiskBytes)}{" "}{trUi("free")}</span>}
         </div>
         <p className="mt-1 break-all font-mono text-[11px] text-slate-700 dark:text-slate-300">{current.path}</p>
       </div>
@@ -111,7 +113,7 @@ export function ModelStorageInline({ freeDiskBytes }: { freeDiskBytes: number | 
       <button type="button" role="menuitem" onClick={chooseFolder}
         className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs font-medium text-slate-700 hover:bg-slate-100 focus-visible:outline-2 focus-visible:outline-blue-500 dark:text-slate-200 dark:hover:bg-slate-800">
         <FolderOpenIcon aria-hidden="true" className="size-3.5 text-slate-500 dark:text-slate-400" />
-        Choose folder…
+        {trUi("Choose folder…")}
       </button>
       {current.source === "Configured" && <button type="button" role="menuitem" onClick={() => applyPath(Option.none())}
         className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-slate-600 hover:bg-slate-100 focus-visible:outline-2 focus-visible:outline-blue-500 dark:text-slate-300 dark:hover:bg-slate-800">

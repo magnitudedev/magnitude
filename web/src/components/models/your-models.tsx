@@ -1,3 +1,4 @@
+import { useUiText } from "../../i18n/draft"
 import { Fragment, useEffect, useRef, useState, type ReactNode } from "react"
 import { ArrowRightIcon, CaretDownIcon, CaretRightIcon, ChatCircleIcon, CheckIcon, CubeIcon, DotsThreeIcon, EyeIcon, EyeSlashIcon, FolderOpenIcon, FunnelSimpleIcon, MagnifyingGlassIcon, PlusIcon, TrashIcon, WarningCircleIcon } from "@phosphor-icons/react"
 import { filterAndSortModels, formatContext, formatStorageSize, PENDING_DRAFTER_LABEL, type LocalModelSort, type ModelMetrics } from "@magnitudedev/client-common"
@@ -87,9 +88,10 @@ function useDismiss(open: boolean, close: () => void) {
 
 /** Explore models, beside the Models page title whether or not any are downloaded. */
 export function ExploreModelsButton({ onClick }: { onClick: () => void }) {
+  const trUi = useUiText()
   return <Button variant="outline" onClick={onClick}>
     <HuggingFaceLogo className="size-[18px]" />
-    Explore models
+    {trUi("Explore models")}
     <ArrowRightIcon className="size-4" />
   </Button>
 }
@@ -108,22 +110,23 @@ function FindToggle({ value, onChange, placeholder }: { value: string; onChange:
 
 /** One small menu for filters; what's chosen stays shown in the menu and as a count on the button. */
 function FilterMenu({ filters, setFilters, labs }: { filters: ModelFilters; setFilters: (filters: ModelFilters) => void; labs: readonly ModelLab[] }) {
+  const trUi = useUiText()
   const [open, setOpen] = useState(false)
   const ref = useDismiss(open, () => setOpen(false))
   const active = (filters.lab ? 1 : 0) + (filters.usOnly ? 1 : 0) + (filters.fitsOnly ? 1 : 0)
   return <span ref={ref} className="relative inline-flex">
-    <Button size="icon-sm" variant={active > 0 ? "secondary" : "ghost"} data-testid="local-models-filter" aria-label={active > 0 ? `Filter (${active} on)` : "Filter"} aria-haspopup="menu" aria-expanded={open} title="Filter" onClick={() => setOpen(value => !value)} className="relative">
+    <Button size="icon-sm" variant={active > 0 ? "secondary" : "ghost"} data-testid="local-models-filter" aria-label={active > 0 ? `Filter (${active} on)` : trUi("Filter")} aria-haspopup="menu" aria-expanded={open} title={trUi("Filter")} onClick={() => setOpen(value => !value)} className="relative">
       <FunnelSimpleIcon />
       {active > 0 && <ActiveControlDot />}
     </Button>
-    {open && <div role="menu" aria-label="Filter your models" className="absolute right-0 top-8 z-30 w-56 rounded-lg border border-slate-200 bg-white p-1.5 text-[13px] text-slate-800 shadow-lg dark:border-slate-750 dark:bg-slate-850 dark:text-slate-200">
-      <p className="px-2 pb-1 pt-1.5 text-[11px] font-medium text-slate-500">Lab</p>
+    {open && <div role="menu" aria-label={trUi("Filter your models")} className="absolute right-0 top-8 z-30 w-56 rounded-lg border border-slate-200 bg-white p-1.5 text-[13px] text-slate-800 shadow-lg dark:border-slate-750 dark:bg-slate-850 dark:text-slate-200">
+      <p className="px-2 pb-1 pt-1.5 text-[11px] font-medium text-slate-500">{trUi("Lab")}</p>
       {[null, ...labs].map(lab => <button key={lab?.name ?? "any"} type="button" onClick={() => setFilters({ ...filters, lab })} className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-slate-800">
-        {lab ? <LabLogo lab={lab} className="size-4" /> : <CubeIcon className="size-4 text-slate-400" />}{lab?.name ?? "Any lab"}{(filters.lab?.name ?? null) === (lab?.name ?? null) && <CheckIcon className="ml-auto size-3.5 text-blue-600" />}
+        {lab ? <LabLogo lab={lab} className="size-4" /> : <CubeIcon className="size-4 text-slate-400" />}{lab?.name ?? trUi("Any lab")}{(filters.lab?.name ?? null) === (lab?.name ?? null) && <CheckIcon className="ml-auto size-3.5 text-blue-600" />}
       </button>)}
       <div className="my-1 border-t border-slate-200 dark:border-slate-750" />
-      <label className="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 hover:bg-slate-100 dark:hover:bg-slate-800"><input type="checkbox" checked={filters.fitsOnly === true} onChange={event => setFilters({ ...filters, fitsOnly: event.target.checked })} className="accent-blue-600" />Fits on this machine</label>
-      <label className="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 hover:bg-slate-100 dark:hover:bg-slate-800"><input type="checkbox" checked={filters.usOnly} onChange={event => setFilters({ ...filters, usOnly: event.target.checked })} className="accent-blue-600" />Only US developers</label>
+      <label className="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 hover:bg-slate-100 dark:hover:bg-slate-800"><input type="checkbox" checked={filters.fitsOnly === true} onChange={event => setFilters({ ...filters, fitsOnly: event.target.checked })} className="accent-blue-600" />{trUi("Fits on this machine")}</label>
+      <label className="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 hover:bg-slate-100 dark:hover:bg-slate-800"><input type="checkbox" checked={filters.usOnly} onChange={event => setFilters({ ...filters, usOnly: event.target.checked })} className="accent-blue-600" />{trUi("Only US developers")}</label>
     </div>}
   </span>
 }
@@ -134,13 +137,14 @@ function DeleteModelDialog({ model, open, onOpenChange, onDelete }: {
   onOpenChange: (open: boolean) => void
   onDelete: () => void
 }) {
+  const trUi = useUiText()
   return <Dialog open={open} onOpenChange={onOpenChange}>
     <DialogContent showCloseButton={false}>
-      <DialogTitle className="font-heading text-base font-semibold">Delete {model.name}{model.quant.bits > 0 ? ` ${model.quant.bits}-bit` : ""}?</DialogTitle>
+      <DialogTitle className="font-heading text-base font-semibold">{trUi("Delete")}{" "}{model.name}{model.quant.bits > 0 ? ` ${model.quant.bits}-bit` : ""}?</DialogTitle>
       <p className="text-[13px] text-slate-600 dark:text-slate-400">This removes its {formatStorageSize(model.quant.sizeBytes)} of files from this computer.{model.unsupported === null && " You can download it again later."}</p>
       <div className="flex justify-end gap-2">
-        <Button variant="ghost" onClick={() => onOpenChange(false)}>Cancel</Button>
-        <Button variant="destructive" disabled={model.managementPending} onClick={() => { onOpenChange(false); onDelete() }}><TrashIcon />Delete</Button>
+        <Button variant="ghost" onClick={() => onOpenChange(false)}>{trUi("Cancel")}</Button>
+        <Button variant="destructive" disabled={model.managementPending} onClick={() => { onOpenChange(false); onDelete() }}><TrashIcon />{trUi("Delete")}</Button>
       </div>
     </DialogContent>
   </Dialog>
@@ -157,19 +161,20 @@ function ModelMenu({ model, onChatSettings, onExploreQuants, onHide, onRemove }:
   onHide: () => void
   onRemove: () => void
 }) {
+  const trUi = useUiText()
   const [open, setOpen] = useState(false)
   const [confirming, setConfirming] = useState(false)
   const ref = useDismiss(open, () => setOpen(false))
   const item = "flex w-full items-center gap-2 rounded px-2 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-slate-800"
   return <span ref={ref} className="relative">
-    <Button size="icon-sm" variant="ghost" aria-label="More" onClick={() => setOpen(value => !value)}><DotsThreeIcon className="size-4" /></Button>
+    <Button size="icon-sm" variant="ghost" aria-label={trUi("More")} onClick={() => setOpen(value => !value)}><DotsThreeIcon className="size-4" /></Button>
     {open && <div className="absolute right-0 top-8 z-20 w-48 rounded-lg border border-slate-200 bg-white p-1 text-[13px] text-slate-800 shadow-lg dark:border-slate-750 dark:bg-slate-850 dark:text-slate-200">
-      {onChatSettings && <button type="button" onClick={() => { setOpen(false); onChatSettings() }} className={item}><ChatCircleIcon className="size-3.5" />Chat settings</button>}
-      <button type="button" onClick={() => { setOpen(false); onExploreQuants() }} className={item}><MagnifyingGlassIcon className="size-3.5" />Explore other quants</button>
-      <button type="button" disabled={model.managementPending} onClick={() => { setOpen(false); onHide() }} className={cn(item, "disabled:opacity-50")}><EyeSlashIcon className="size-3.5" />Hide model</button>
+      {onChatSettings && <button type="button" onClick={() => { setOpen(false); onChatSettings() }} className={item}><ChatCircleIcon className="size-3.5" />{trUi("Chat settings")}</button>}
+      <button type="button" onClick={() => { setOpen(false); onExploreQuants() }} className={item}><MagnifyingGlassIcon className="size-3.5" />{trUi("Explore other quants")}</button>
+      <button type="button" disabled={model.managementPending} onClick={() => { setOpen(false); onHide() }} className={cn(item, "disabled:opacity-50")}><EyeSlashIcon className="size-3.5" />{trUi("Hide model")}</button>
       {!model.found && <>
         <div className="my-1 border-t border-slate-200 dark:border-slate-750" />
-        <button type="button" disabled={model.managementPending} onClick={() => { setOpen(false); setConfirming(true) }} className={cn(item, "text-red-600 disabled:opacity-50 dark:text-red-400")}><TrashIcon className="size-3.5" />Delete…</button>
+        <button type="button" disabled={model.managementPending} onClick={() => { setOpen(false); setConfirming(true) }} className={cn(item, "text-red-600 disabled:opacity-50 dark:text-red-400")}><TrashIcon className="size-3.5" />{trUi("Delete…")}</button>
       </>}
     </div>}
     {!model.found && <DeleteModelDialog model={model} open={confirming} onOpenChange={setConfirming} onDelete={onRemove} />}
@@ -192,6 +197,7 @@ function Details({ model, onDrafter, onDisableDrafter, onContext, onQuickContext
   onContext?: () => void
   onQuickContext?: (tokens: number) => void
 }) {
+  const trUi = useUiText()
   const tightFit = !model.quant.fits ? model.quant.tightFitContext : null
   const pinnedDrafterDoesNotFit = !model.quant.fits
     && !model.quant.measuring
@@ -209,7 +215,7 @@ function Details({ model, onDrafter, onDisableDrafter, onContext, onQuickContext
       </span>
     : model.quant.servedContext !== null
       ? <span className="inline-flex items-center gap-1.5 text-slate-700 dark:text-slate-300">
-          <span>Auto</span>
+          <span>{trUi("Auto")}</span>
           <span className="text-slate-400">·</span>
           <span className="tabular-nums text-slate-600 dark:text-slate-300">
             {formatContext(model.quant.servedContext)}
@@ -218,11 +224,11 @@ function Details({ model, onDrafter, onDisableDrafter, onContext, onQuickContext
             )}
           </span>
         </span>
-      : <span className="text-slate-500">Auto (32K min)</span>
+      : <span className="text-slate-500">{trUi("Auto (32K min)")}</span>
 
   const rows: readonly (readonly [string, ReactNode])[] = [
     ...(model.activeDevices ? [["GPUs", <span className="text-slate-700 dark:text-slate-300">{model.activeDevices}</span>] as const] : []),
-    ["Source", model.quant.repository ? <span className="inline-flex min-w-0 items-center gap-1 text-slate-700 dark:text-slate-300"><HuggingFaceLogo className="size-3.5" /><RepositoryLink repository={model.quant.repository} /></span> : <span className="text-slate-500">Not matched to a Hugging Face repo</span>],
+    ["Source", model.quant.repository ? <span className="inline-flex min-w-0 items-center gap-1 text-slate-700 dark:text-slate-300"><HuggingFaceLogo className="size-3.5" /><RepositoryLink repository={model.quant.repository} /></span> : <span className="text-slate-500">{trUi("Not matched to a Hugging Face repo")}</span>],
     ...(model.location ? [["Location", <span className="truncate font-mono text-[11px] text-slate-600 dark:text-slate-400">{model.location}</span>] as const] : []),
     ...(model.unsupported === null ? [["Context", tightFit ? (
       <span className="inline-flex flex-wrap items-center gap-2 rounded-md border border-orange-200 bg-orange-200/10 px-2.5 py-1 dark:border-orange-700/50 dark:bg-orange-700/10">
@@ -235,25 +241,25 @@ function Details({ model, onDrafter, onDisableDrafter, onContext, onQuickContext
             Use {formatContext(tightFit.tokens)}
           </Button>
         )}
-        {onContext && <Button size="xs" variant="ghost" onClick={event => { event.stopPropagation(); onContext() }}>Change…</Button>}
+        {onContext && <Button size="xs" variant="ghost" onClick={event => { event.stopPropagation(); onContext() }}>{trUi("Change…")}</Button>}
       </span>
     ) : (
       <span className="flex flex-wrap items-center gap-2">
         {contextLabel}
-        {onContext && <Button size="xs" variant="ghost" onClick={event => { event.stopPropagation(); onContext() }}>Change…</Button>}
+        {onContext && <Button size="xs" variant="ghost" onClick={event => { event.stopPropagation(); onContext() }}>{trUi("Change…")}</Button>}
       </span>
     )] as const] : []),
     ["Drafter", <span className="flex flex-wrap items-center gap-2">
       {model.drafter !== null
         ? model.drafter.attached
           ? <span className="rounded border border-slate-300 px-1.5 text-[11px] font-medium text-slate-600 dark:border-slate-600 dark:text-slate-300">{model.drafter.method}{model.drafter.sizeBytes !== null && model.drafter.sizeBytes > 0 && ` · ${formatStorageSize(model.drafter.sizeBytes)}`}</span>
-          : model.drafterChoosable && <Button size="xs" variant="outline" onClick={event => { event.stopPropagation(); onDrafter() }}><PlusIcon />Add {model.drafter.method} drafter{model.drafter.sizeBytes !== null && model.drafter.sizeBytes > 0 && ` · ${formatStorageSize(model.drafter.sizeBytes)}`}</Button>
+          : model.drafterChoosable && <Button size="xs" variant="outline" onClick={event => { event.stopPropagation(); onDrafter() }}><PlusIcon />{trUi("Add")}{" "}{model.drafter.method} drafter{model.drafter.sizeBytes !== null && model.drafter.sizeBytes > 0 && ` · ${formatStorageSize(model.drafter.sizeBytes)}`}</Button>
         : model.drafterPending
           ? <span className="text-slate-500">{PENDING_DRAFTER_LABEL}</span>
           : model.drafterWithheldNote
             ? <span className="text-slate-500">{model.drafterWithheldNote}</span>
-            : <span className="text-slate-500">None</span>}
-      {model.drafterChoosable && (model.drafter === null || model.drafter.attached) && !model.drafterPending && <Button size="xs" variant="ghost" onClick={event => { event.stopPropagation(); onDrafter() }}>{model.drafter === null ? "Choose…" : "Change…"}</Button>}
+            : <span className="text-slate-500">{trUi("None")}</span>}
+      {model.drafterChoosable && (model.drafter === null || model.drafter.attached) && !model.drafterPending && <Button size="xs" variant="ghost" onClick={event => { event.stopPropagation(); onDrafter() }}>{model.drafter === null ? trUi("Choose…") : trUi("Change…")}</Button>}
     </span>],
     ...(model.failure ? [["Last failure", <span className="block min-w-0 flex-1"><span className={model.failure.severity === "info" ? "text-slate-600 dark:text-slate-400" : "text-red-600 dark:text-red-400"}>{model.failure.summary}</span>{model.failure.detail && <FailureDetails text={model.failure.detail} />}</span>] as const] : []),
     ...(model.developer ? [["Developer", <span className="text-slate-700 dark:text-slate-300">{model.developer}{model.license && <span className="text-slate-500"> · {model.license}</span>}</span>] as const] : []),
@@ -265,19 +271,19 @@ function Details({ model, onDrafter, onDisableDrafter, onContext, onQuickContext
       : pinnedDrafterDoesNotFit ? (
         <div className="inline-flex flex-wrap items-center gap-2 rounded-md border border-orange-200 bg-orange-200/10 px-2.5 py-1.5 text-xs dark:border-orange-700/50 dark:bg-orange-700/10">
           <WarningCircleIcon aria-hidden="true" className="size-3.5 shrink-0 text-orange-600 dark:text-orange-400" />
-          <span className="text-slate-800 dark:text-slate-200">Doesn’t fit with this drafter.</span>
+          <span className="text-slate-800 dark:text-slate-200">{trUi("Doesn’t fit with this drafter.")}</span>
           <Button size="xs" variant="outline" onClick={event => { event.stopPropagation(); (onDisableDrafter ?? onDrafter)() }}>
-            Turn off drafter
+            {trUi("Turn off drafter")}
           </Button>
         </div>
       )
       : <p className="text-xs text-slate-500">{model.quant.measuring
-          ? "Measuring how it runs on your machine…"
+          ? trUi("Measuring how it runs on your machine…")
           : model.quant.assessmentStatus === "Unassessed"
-            ? "Not assessed yet."
+            ? trUi("Not assessed yet.")
             : model.quant.assessmentStatus === "Unsupported"
-              ? "Unsupported on this computer."
-              : tightFit ? `Doesn’t fit at ${formatContext(model.quant.customContext ?? 32_768)} context.` : "Doesn’t fit on this computer"}</p>}
+              ? trUi("Unsupported on this computer.")
+              : tightFit ? `Doesn’t fit at ${formatContext(model.quant.customContext ?? 32_768)} context.` : trUi("Doesn’t fit on this computer")}</p>}
     <dl className="grid grid-cols-[80px_minmax(0,1fr)] items-center gap-x-4 gap-y-2 text-xs">
       {rows.map(([label, value]) => <Fragment key={label}><dt className="text-slate-500">{label}</dt><dd className="flex min-w-0 items-center">{value}</dd></Fragment>)}
     </dl>
@@ -311,13 +317,14 @@ function HiddenRow({ model, onUnhide, onDelete }: {
   onUnhide: (model: OwnedModel) => void
   onDelete?: (model: OwnedModel) => void
 }) {
+  const trUi = useUiText()
   const [confirming, setConfirming] = useState(false)
   return <div className="flex items-center gap-4 px-4 py-2.5">
     <LabMark lab={model.lab} className="size-7 opacity-60" />
     <span className="min-w-0 flex-1">
       <span className="flex items-center gap-2">
         <span className="truncate text-[13px] font-medium text-slate-600 dark:text-slate-400">{model.name}</span>
-        <span className="shrink-0 rounded bg-slate-100 px-1.5 py-0.5 text-[11px] font-medium text-slate-500 dark:bg-slate-800 dark:text-slate-400">Hidden</span>
+        <span className="shrink-0 rounded bg-slate-100 px-1.5 py-0.5 text-[11px] font-medium text-slate-500 dark:bg-slate-800 dark:text-slate-400">{trUi("Hidden")}</span>
       </span>
       <span className="block truncate text-xs text-slate-500">
         {model.quant.bits > 0 && <>{model.quant.bits}-bit · </>}
@@ -330,9 +337,9 @@ function HiddenRow({ model, onUnhide, onDelete }: {
       <span className="shrink-0 text-right text-[13px] tabular-nums text-slate-500">{formatStorageSize(model.quant.sizeBytes)}</span>
     )}
     <span className="flex shrink-0 items-center gap-1.5">
-      <Button size="sm" variant="outline" disabled={model.managementPending} onClick={() => onUnhide(model)}><EyeIcon />Show</Button>
+      <Button size="sm" variant="outline" disabled={model.managementPending} onClick={() => onUnhide(model)}><EyeIcon />{trUi("Show")}</Button>
       {!model.found && onDelete && (
-        <Button size="icon-sm" variant="ghost" disabled={model.managementPending} aria-label={`Delete ${model.name}`} title="Delete…" className="text-slate-400 hover:text-red-600 dark:hover:text-red-400" onClick={() => setConfirming(true)}>
+        <Button size="icon-sm" variant="ghost" disabled={model.managementPending} aria-label={`Delete ${model.name}`} title={trUi("Delete…")} className="text-slate-400 hover:text-red-600 dark:hover:text-red-400" onClick={() => setConfirming(true)}>
           <TrashIcon className="size-3.5" />
         </Button>
       )}
@@ -363,6 +370,7 @@ export function Hidden({ models, onUnhide, onDelete, defaultOpen = false }: {
 
 /** Calm bottom-of-page kick-out card on Your models leading users directly to Explore on Hugging Face. */
 export function ExploreKickoutCard({ onExplore }: { onExplore: () => void }) {
+  const trUi = useUiText()
   return (
     <div className={cn(cardClass, "mt-5 flex flex-wrap items-center justify-between gap-4 px-5 py-4")}>
       <div className="flex min-w-0 items-center gap-3.5">
@@ -371,15 +379,15 @@ export function ExploreKickoutCard({ onExplore }: { onExplore: () => void }) {
         </span>
         <div className="min-w-0">
           <p className="text-[13px] font-medium text-slate-900 dark:text-slate-100">
-            Explore more models on Hugging Face
+            {trUi("Explore more models on Hugging Face")}
           </p>
           <p className="text-xs text-slate-500">
-            Search any GGUF quant, finetune, or uncensored variant — assessed for your machine
+            {trUi("Search any GGUF quant, finetune, or uncensored variant — assessed for your machine")}
           </p>
         </div>
       </div>
       <Button variant="outline" size="sm" onClick={onExplore}>
-        Explore
+        {trUi("Explore")}
         <ArrowRightIcon aria-hidden="true" />
       </Button>
     </div>
@@ -403,6 +411,7 @@ export function YourModels({ models, action, onChatSettings, hasChatSettings, on
   onOpenFolders?: () => void
   defaultOpen?: string | null
 }) {
+  const trUi = useUiText()
   const [open, setOpen] = useState<string | null>(defaultOpen)
   const [find, setFind] = useState("")
   const [filters, setFilters] = useState<ModelFilters>({ lab: null, usOnly: false, fitsOnly: false })
@@ -413,23 +422,23 @@ export function YourModels({ models, action, onChatSettings, hasChatSettings, on
   const countLabel = shown.length === models.length
     ? (shown.length === 1 ? "1 downloaded model" : `${shown.length} downloaded models`)
     : `Showing ${shown.length} of ${models.length} models`
-  return <section aria-label="Your models">
+  return <section data-ui-region="your-models" aria-label={trUi("Your models")}>
     <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
       <span className="tabular-nums">{sortSummary ? `${countLabel} · ${sortSummary}` : countLabel}</span>
       <div className="flex items-center gap-1">
         {onOpenFolders && (
           <Button size="sm" variant="ghost" onClick={onOpenFolders} className="h-7 gap-1.5 px-2 text-xs text-slate-500 hover:text-slate-800 dark:hover:text-slate-200">
             <FolderOpenIcon aria-hidden="true" className="size-3.5" />
-            Model folders
+            {trUi("Model folders")}
           </Button>
         )}
-        <FindToggle value={find} onChange={setFind} placeholder="Find in your models" />
-        <ModelSortMenu value={sort} onChange={setSort} options={LOCAL_SORT_OPTIONS} label="Sort your models" testId="local-models-sort" />
+        <FindToggle value={find} onChange={setFind} placeholder={trUi("Find in your models")} />
+        <ModelSortMenu value={sort} onChange={setSort} options={LOCAL_SORT_OPTIONS} label={trUi("Sort your models")} testId="local-models-sort" />
         <FilterMenu filters={filters} setFilters={setFilters} labs={labs} />
       </div>
     </div>
     <div className="divide-y divide-slate-200 rounded-xl border border-slate-200 bg-white dark:divide-slate-750 dark:border-slate-750 dark:bg-slate-850">
-      {shown.length === 0 && <p className="px-4 py-3 text-[13px] text-slate-500">No models match.</p>}
+      {shown.length === 0 && <p className="px-4 py-3 text-[13px] text-slate-500">{trUi("No models match.")}</p>}
       {shown.map(model => {
         const isOpen = open === model.modelId
         return <div key={model.modelId} className={cn("first:rounded-t-xl last:rounded-b-xl", isOpen && "bg-slate-50 dark:bg-slate-800/40")}>

@@ -1,3 +1,4 @@
+import { useUiText } from "./i18n/draft"
 import "./styles/tailwind.css"
 import { createRoot } from "react-dom/client"
 import { useMemo, type ReactNode } from "react"
@@ -46,10 +47,11 @@ function BootShell({ platform }: { platform: string | undefined }) {
 }
 
 function SessionGate({ platform }: { platform: string | undefined }) {
+  const trUi = useUiText()
   const client = useAgentClient()
   const session = useAtomValue(useMemo(() => client.runtime.atom(ApplicationSession), [client]))
   if (Result.isSuccess(session)) return <SessionProvider session={session.value}><App /></SessionProvider>
-  if (Result.isFailure(session)) return <div className="p-6"><ErrorNotice title="Magnitude couldn’t open" description="Reload this window. If it still won’t open, restart Magnitude." /></div>
+  if (Result.isFailure(session)) return <div className="p-6"><ErrorNotice title={trUi("Magnitude couldn’t open")} description={trUi("Reload this window. If it still won’t open, restart Magnitude.")} /></div>
   return <BootShell platform={platform} />
 }
 

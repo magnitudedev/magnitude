@@ -1,3 +1,4 @@
+import { useUiText } from "../../i18n/draft"
 import { useContext, useEffect, useMemo, useRef, useState } from "react"
 import { Equal, Option } from "effect"
 import { Atom, RegistryContext, Result, useAtomSet, useAtomValue } from "@effect-atom/atom-react"
@@ -469,8 +470,9 @@ interface ExploreProps {
 }
 
 function DownloadButton({ quant, size, disabled, start }: { quant: QuantView; size: number; disabled: boolean; start: () => void }) {
+  const trUi = useUiText()
   const status = useLocalModelDownloadStatus(quant.key, quant.repository, quant.name)
-  if (status._tag === "Starting") return <Button disabled><CircleNotchIcon className="motion-safe:animate-spin" />Starting…</Button>
+  if (status._tag === "Starting") return <Button disabled><CircleNotchIcon className="motion-safe:animate-spin" />{trUi("Starting…")}</Button>
   const contents = downloadContents({ drafter: null }, quant)
   const notice = status._tag === "InstallFailed" ? { ...modelCommandNotice(status.failure), retryable: true }
     : status._tag === "AddFailed" ? candidateErrorNotice(status.error) : undefined
@@ -478,7 +480,7 @@ function DownloadButton({ quant, size, disabled, start }: { quant: QuantView; si
     {notice && <CandidateErrorNotice notice={notice} />}
     <span className="flex flex-wrap items-center justify-end gap-3">
       {contents && <span className="text-xs text-slate-500">{contents}</span>}
-      <Button disabled={disabled} onClick={start}><DownloadSimpleIcon />Download {formatStorageSize(size)}</Button>
+      <Button disabled={disabled} onClick={start}><DownloadSimpleIcon />{trUi("Download")}{" "}{formatStorageSize(size)}</Button>
     </span>
   </div>
 }
@@ -554,7 +556,8 @@ export function useDownload(
 
 /** A catalog model's drafter, which comes with it: named beside its download, with the bytes it adds. */
 function CatalogDrafter({ drafter }: { drafter: NonNullable<OfferedModel["drafter"]> }) {
-  return <span className="inline-flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-400" title="A drafter is a small model that drafts tokens ahead to speed up replies.">
+  const trUi = useUiText()
+  return <span className="inline-flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-400" title={trUi("A drafter is a small model that drafts tokens ahead to speed up replies.")}>
     <LightningIcon weight="fill" className="size-3.5 text-orange-500" />
     <span>Using <span className="font-medium text-slate-800 dark:text-slate-200">{drafter.method} drafter</span></span>
     {drafter.sizeBytes > 0 && <span className="text-slate-500">· {formatStorageSize(drafter.sizeBytes)}</span>}

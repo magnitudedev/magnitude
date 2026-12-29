@@ -1,3 +1,4 @@
+import { useUiText, useLocale, translateUi, type Locale } from "../../i18n/draft"
 import { useMemo, useRef, useState } from "react"
 import { Atom, Result, useAtomMount, useAtomValue } from "@effect-atom/atom-react"
 import { Cause, Effect, Fiber, Option, Stream } from "effect"
@@ -34,30 +35,34 @@ export const thinkingLabel = (ms: number) => ms < 1000 ? "Thinking" : `Thinking 
 
 /** "Thinking for 12s", counting up from when the thought began. */
 export function ThinkingFor({ started }: { started: number }) {
-  return <>{thinkingLabel(useNow() - started)}</>
+  const trUi = useUiText()
+  const elapsed = useNow() - started
+  return <>{elapsed < 1000 ? trUi("Thinking") : trUi("Thinking for {duration}", { duration: duration(elapsed) })}</>
 }
 
 /** When a message was sent, as people say it: "Just now", "5m ago", "2hr ago", then its date and time once a day old. */
-export const sentAt = (time: number, now: number) => {
+export const sentAt = (time: number, now: number, locale: Locale = "en") => {
   const minutes = Math.floor((now - time) / 60_000)
-  if (minutes < 1) return "Just now"
-  if (minutes < 60) return `${minutes}m ago`
+  if (minutes < 1) return translateUi(locale, "Just now")
+  if (minutes < 60) return translateUi(locale, "{count}m ago", { count: minutes })
   const hours = Math.floor(minutes / 60)
-  if (hours < 24) return `${hours}hr ago`
+  if (hours < 24) return translateUi(locale, "{count}hr ago", { count: hours })
   const date = new Date(time)
-  const day = date.toLocaleDateString(undefined, { month: "short", day: "numeric", ...(date.getFullYear() === new Date(now).getFullYear() ? {} : { year: "numeric" }) })
-  const clock = date.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" }).replace(/\s?([AaPp])\.?[Mm]\.?$/, (_, half: string) => `${half.toLowerCase()}m`)
+  const day = date.toLocaleDateString(locale === "ko" ? "ko-KR" : "en-US", { month: "short", day: "numeric", ...(date.getFullYear() === new Date(now).getFullYear() ? {} : { year: "numeric" }) })
+  const clock = date.toLocaleTimeString(locale === "ko" ? "ko-KR" : "en-US", { hour: "numeric", minute: "2-digit" }).replace(/\s?([AaPp])\.?[Mm]\.?$/, (_, half: string) => `${half.toLowerCase()}m`)
   return `${day}, ${clock}`
 }
 
 /** `sentAt` for a message, kept current while it shows. */
 export function SentAt({ time }: { time: number }) {
   const now = useNow()
-  return <time dateTime={new Date(time).toISOString()} title={new Date(time).toLocaleString()}>{sentAt(time, now)}</time>
+  const locale = useLocale()
+  return <time dateTime={new Date(time).toISOString()} title={new Date(time).toLocaleString(locale === "ko" ? "ko-KR" : "en-US")}>{sentAt(time, now, locale)}</time>
 }
 
 /** Copying a message's text, shown with its time when the message is hovered. */
 export function CopyText({ text, label, notify }: { text: string; label: string; notify: (text: string) => void }) {
+  const trUi = useUiText()
   const [copied, setCopied] = useState(false)
   const copying = useRef<Fiber.RuntimeFiber<void, never> | null>(null)
   useAtomMount(useMemo(() => Atom.make(Effect.addFinalizer(() =>
@@ -70,12 +75,12 @@ export function CopyText({ text, label, notify }: { text: string; label: string;
       Effect.tap(() => Effect.sync(() => setCopied(false))),
       Effect.catchAll(() => Effect.sync(() => {
         setCopied(false)
-        notify("Couldn’t copy to the clipboard.")
+        notify(trUi("Couldn’t copy to the clipboard."))
       })),
     ))
   }
   return (
-    <button type="button" className="chat-message-action" aria-label={copied ? "Copied" : label} title={label} disabled={text.length === 0} onClick={copy}>
+    <button type="button" className="chat-message-action" aria-label={copied ? trUi("Copied") : label} title={label} disabled={text.length === 0} onClick={copy}>
       {copied ? <CheckIcon /> : <CopyIcon />}
     </button>
   )

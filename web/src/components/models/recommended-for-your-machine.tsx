@@ -1,3 +1,4 @@
+import { useUiText } from "../../i18n/draft"
 import { useState, type ReactNode } from "react"
 import { CircleNotchIcon, WarningCircleIcon } from "@phosphor-icons/react"
 import type { HardwareBenchmarkView } from "./benchmark"
@@ -86,8 +87,9 @@ export function RecommendedForYourMachine({ recommendations, placeholder, benchm
   usOnly: boolean; setUsOnly: (value: boolean) => void; owned: ReadonlySet<string>; selection: RecommendedSelection
   footer?: (model: OfferedModel, quant: QuantView) => ReactNode; className?: string
 }) {
-  return <Section title="Recommended for your machine" {...(className === undefined ? {} : { className })}
-    aside={<label className="flex shrink-0 cursor-pointer items-center gap-2 whitespace-nowrap text-xs text-slate-600 dark:text-slate-400"><input type="checkbox" checked={usOnly} onChange={event => setUsOnly(event.target.checked)} className="accent-blue-600" />Only models from US developers</label>}>
+  const trUi = useUiText()
+  return <Section title={trUi("Recommended for your machine")} {...(className === undefined ? {} : { className })}
+    aside={<label className="flex shrink-0 cursor-pointer items-center gap-2 whitespace-nowrap text-xs text-slate-600 dark:text-slate-400"><input type="checkbox" checked={usOnly} onChange={event => setUsOnly(event.target.checked)} className="accent-blue-600" />{trUi("Only models from US developers")}</label>}>
     {placeholder ? <div className="relative">
       <div className={benchmark ? "opacity-45" : undefined}>{placeholder}</div>
       {benchmark && <BenchmarkStatus benchmark={benchmark} overlay />}
@@ -98,7 +100,7 @@ export function RecommendedForYourMachine({ recommendations, placeholder, benchm
           onToggle={() => selection.toggle(model.key)}
           quantChoice={selection.selected === model.key ? selection.quantChoice : null} onQuantChoice={selection.chooseQuant}
           {...(footer ? { footer: (quant: QuantView) => footer(model, quant) } : {})} />)}
-        {recommendations.length === 0 && <p className="text-[13px] text-slate-500">No model runs well on this computer yet.</p>}
+        {recommendations.length === 0 && <p className="text-[13px] text-slate-500">{trUi("No model runs well on this computer yet.")}</p>}
       </div>
     </>}
   </Section>

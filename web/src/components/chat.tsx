@@ -1,3 +1,4 @@
+import { useUiText } from "../i18n/draft"
 import { useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, type MouseEvent } from "react"
 import { Atom, RegistryContext, Result, useAtomSet, useAtomValue } from "@effect-atom/atom-react"
 import { Cause, Effect, Option, Schema } from "effect"
@@ -78,6 +79,7 @@ export const newToolLimitNotices = (
   )
 
 export function ChatPage({ observation }: { observation?: ServiceObservation }) {
+  const trUi = useUiText()
   const id = useAtomValue(selectedSession)
   const select = useAtomSet(selectedSession)
   const [, updatePanel] = usePanel()
@@ -88,7 +90,7 @@ export function ChatPage({ observation }: { observation?: ServiceObservation }) 
     if (service?._tag !== "Ready") {
       modelsSettled.current = false
       if (Result.isFailure(observation.service)) {
-        return <ErrorNotice title="Magnitude needs your attention" description="The inference service is unavailable." />
+        return <ErrorNotice title={trUi("Magnitude needs your attention")} description={trUi("The inference service is unavailable.")} />
       }
       const stopping = service?._tag === "Stopping"
       return <ChatSkeleton startingService={!stopping} stoppingService={stopping} existing={id !== null} />
@@ -106,6 +108,7 @@ function ChatView({
   select: (id: SessionId | null) => void
   modelsSettled: { current: boolean }
 }) {
+  const trUi = useUiText()
   const client = useAgentClient()
   const session = useSession()
   const registry = useContext(RegistryContext)
@@ -429,7 +432,7 @@ function ChatView({
   const loadingConversation = id !== null && Result.isInitial(watched) && opening?.sessionId !== id
 
   return (
-    <section aria-label="Chat" className="flex min-h-0 flex-1 flex-col">
+    <section data-ui-region="chat" aria-label={trUi("Chat")} className="flex min-h-0 flex-1 flex-col">
       <div className="mb-4 flex shrink-0 items-center justify-between gap-3">
         {loadingConversation ? (
           <SkeletonLine className="h-7 text-[17px]" width="12rem" />
@@ -438,7 +441,7 @@ function ChatView({
         )}
         <Button variant="ghost" className="shrink-0" disabled={sendState.waiting} onClick={() => select(null)}>
           <PlusIcon />
-          New chat
+          {trUi("New chat")}
         </Button>
       </div>
       <div className="relative flex min-h-0 flex-1">
@@ -451,9 +454,9 @@ function ChatView({
             ) : loadingConversation ? (
               <ChatTranscriptSkeleton />
             ) : id && removed ? (
-              <p className="py-10 text-sm text-slate-500">This conversation was deleted.</p>
+              <p className="py-10 text-sm text-slate-500">{trUi("This conversation was deleted.")}</p>
             ) : Result.isFailure(watched) ? (
-              <ErrorNotice title="Couldn’t open this chat" description={errorText(watched) ?? "Please try again."} />
+              <ErrorNotice title={trUi("Couldn’t open this chat")} description={errorText(watched) ?? trUi("Please try again.")} />
             ) : !view || view.transcript.entries.length === 0 ? (
               <div className="flex h-full min-h-40 items-center justify-center">
                 <MagnitudeMark className="chat-mark" />
@@ -484,14 +487,14 @@ function ChatView({
             {(notice || error) && (
               <div role="alert" className="mb-3 flex items-start justify-between gap-3 text-xs leading-5 text-red-600 dark:text-red-400">
                 <span>{notice ?? error}</span>
-                <button type="button" aria-label="Dismiss notice" onClick={() => setNotice(null)}><XIcon /></button>
+                <button type="button" aria-label={trUi("Dismiss notice")} onClick={() => setNotice(null)}><XIcon /></button>
               </div>
             )}
             {visionBlocked && (
-              <p role="alert" className="mb-3 text-xs text-orange-700 dark:text-orange-400">This model cannot view images. Choose a vision model or remove the attached image.</p>
+              <p role="alert" className="mb-3 text-xs text-orange-700 dark:text-orange-400">{trUi("This model cannot view images. Choose a vision model or remove the attached image.")}</p>
             )}
-            {!settingsValid && <p role="alert" className="mb-3 text-xs text-red-600 dark:text-red-400">Check this model’s values in Settings → Chat before sending.</p>}
-            {overflows && <p className="mb-2 text-xs text-slate-500">The conversation will be compacted to fit this model.</p>}
+            {!settingsValid && <p role="alert" className="mb-3 text-xs text-red-600 dark:text-red-400">{trUi("Check this model’s values in Settings → Chat before sending.")}</p>}
+            {overflows && <p className="mb-2 text-xs text-slate-500">{trUi("The conversation will be compacted to fit this model.")}</p>}
             <Composer
               cwd={cwd}
               draft={draft}

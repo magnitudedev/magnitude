@@ -1,3 +1,4 @@
+import { useUiText } from "../../i18n/draft"
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from "react"
 import { useAtom, useAtomValue } from "@effect-atom/atom-react"
 import { Option } from "effect"
@@ -11,6 +12,7 @@ import { MIN_PANEL_WIDTH, MIN_CHAT_WIDTH, panelWidth, usePreferredWidths, useTre
 
 /** The strip and both window controls stay put while the document slides over the space chat gives up. */
 export function SidePanel({ platform, sidebarHidden }: { platform: string | undefined; sidebarHidden: boolean }) {
+  const trUi = useUiText()
   const [state, update] = usePanel()
   const sessionCwd = useAtomValue(activeSessionCwd)
   const dock = useRef<HTMLDivElement>(null)
@@ -70,9 +72,9 @@ export function SidePanel({ platform, sidebarHidden }: { platform: string | unde
   }
   const tabs = <>
     {state.tabs.length === 1 && current && Option.isNone(current.target)
-      ? <span className="workspace-filename">Open a file</span>
+      ? <span className="workspace-filename">{trUi("Open a file")}</span>
       : <>
-        <div className="workspace-tabs" role="tablist" aria-label="Right panel tabs">
+        <div className="workspace-tabs" role="tablist" aria-label={trUi("Right panel tabs")}>
           {state.tabs.map(tab => {
             const active = tab.id === current?.id
             const dirty = unsaved.includes(tab.id)
@@ -86,15 +88,15 @@ export function SidePanel({ platform, sidebarHidden }: { platform: string | unde
                 <Icon size={15} /><span>{name}</span>
               </button>
               <span className="workspace-tab-end">
-                {dirty && <i aria-label="Unsaved changes" />}
+                {dirty && <i aria-label={trUi("Unsaved changes")} />}
                 <button className="workspace-icon" aria-label={"Close " + name} onClick={() => requestClose(tab.id)}><XIcon /></button>
               </span>
             </div>
           })}
         </div>
         <span className="workspace-add">
-          <ActionTooltip side="bottom" label="Open another file" trigger={
-            <button className="workspace-icon" aria-label="Open another file" onClick={() => update((s, id) => addTab(s, id, sessionCwd))}><PlusIcon size={18} /></button>
+          <ActionTooltip side="bottom" label={trUi("Open another file")} trigger={
+            <button className="workspace-icon" aria-label={trUi("Open another file")} onClick={() => update((s, id) => addTab(s, id, sessionCwd))}><PlusIcon size={18} /></button>
           } />
         </span>
       </>}
@@ -114,7 +116,7 @@ export function SidePanel({ platform, sidebarHidden }: { platform: string | unde
     <div ref={dock} id="right-panel" className="workspace-dock" inert={!state.open}
       data-open={state.open} data-expanded={expanded} style={{"--panel-size": width + "px"} as CSSProperties}>
       {width > 0 && current && <CodeHighlighting>
-        <aside aria-label="Right panel" className="workspace-inspector" data-expanded={expanded}>
+        <aside aria-label={trUi("Right panel")} className="workspace-inspector" data-expanded={expanded}>
           {!expanded && <PanelResizeHandle width={width} space={layout.space} min={min} onResize={next => savePreferred(kind, next)} />}
           <FilesTab key={current.id} tab={current} width={width} platform={platform} tabs={tabs} canDock={canDock}
             closing={closing === current.id} cancelClose={() => setClosing(null)} close={() => close(current.id)} />
@@ -132,13 +134,14 @@ export function SidePanel({ platform, sidebarHidden }: { platform: string | unde
 
 /** The panel's left edge: drag it, or use the arrow keys, to set the width for what the panel shows. */
 function PanelResizeHandle({ width, space, onResize, min }: { width: number; space: number; onResize: (width: number) => void; min: number }) {
+  const trUi = useUiText()
   const clamp = (next: number) => Math.min(Math.max(min, next), Math.max(min, space - MIN_CHAT_WIDTH))
   return (
     <div
       className="workspace-resize"
       role="separator"
       aria-orientation="vertical"
-      aria-label="Resize right panel"
+      aria-label={trUi("Resize right panel")}
       aria-valuemin={min} aria-valuemax={space - MIN_CHAT_WIDTH} aria-valuenow={Math.round(width)}
       tabIndex={0}
       onPointerDown={(event) => {

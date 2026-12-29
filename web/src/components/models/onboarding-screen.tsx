@@ -1,3 +1,4 @@
+import { useUiText } from "../../i18n/draft"
 import { useState } from "react"
 import { Option } from "effect"
 import { Result, useAtomSet } from "@effect-atom/atom-react"
@@ -16,6 +17,7 @@ import { recommendationsSettled, recommendedForYourMachine, useRecommendations }
 
 /** First run on the service's data: the machine, models already found, and the top recommendations that run well here. */
 export function OnboardingScreen() {
+  const trUi = useUiText()
   const session = useSession()
   const complete = useAtomSet(session.completeOnboarding)
   const hardware = useLocalInferenceHardware()
@@ -34,12 +36,12 @@ export function OnboardingScreen() {
   const startupRetry = service?._tag === "Starting" ? service.retry : undefined
   const now = useRetryNowMillis(startupRetry !== undefined)
   const startupAlert = startupRetry
-    ? <ErrorNotice severity="warning" title="Magnitude is having trouble starting" description={formatStartupRetryDescription(startupRetry, now)} />
+    ? <ErrorNotice severity="warning" title={trUi("Magnitude is having trouble starting")} description={formatStartupRetryDescription(startupRetry, now)} />
     : service?._tag === "Failed"
-      ? <ErrorNotice title="Magnitude’s service couldn’t start" description={service.message}
-          actions={observation.canRetry ? <NoticeAction onClick={() => retryService()}>Retry</NoticeAction> : undefined} />
+      ? <ErrorNotice title={trUi("Magnitude’s service couldn’t start")} description={service.message}
+          actions={observation.canRetry ? <NoticeAction onClick={() => retryService()}>{trUi("Retry")}</NoticeAction> : undefined} />
       : service?._tag === "Unreachable"
-        ? <ErrorNotice title="Can’t reach Magnitude" description="This page can’t connect to the Magnitude service and keeps trying." />
+        ? <ErrorNotice title={trUi("Can’t reach Magnitude")} description={trUi("This page can’t connect to the Magnitude service and keeps trying.")} />
         : undefined
   const preparation = local?.preparation
   const plural = (count: number, noun: string) => `${count} ${noun}${count === 1 ? "" : "s"}`

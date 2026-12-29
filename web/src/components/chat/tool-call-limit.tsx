@@ -1,3 +1,4 @@
+import { useUiText } from "../../i18n/draft"
 import { Cause, Option } from "effect"
 import { Result, useAtomSet, useAtomValue } from "@effect-atom/atom-react"
 import { useAgentClient } from "@magnitudedev/client-common"
@@ -64,13 +65,14 @@ export function ToolCallLimitRowView({
   readonly errorMessage: string | undefined
   readonly onChange: (maxToolCallsPerTurn: MaxToolCallsPerTurn) => void
 }) {
+  const trUi = useUiText()
   const current = Result.isSuccess(settings) ? settings.value : null
   const options = current ? buildToolCallLimitOptions(current.maxToolCallsPerTurn) : []
   const selectedValue = current ? toolCallLimitValue(current.maxToolCallsPerTurn) : undefined
   const alert = !saving && errorMessage !== undefined
-    ? <ErrorNotice title="The tool-call limit wasn’t saved" description={errorMessage} />
+    ? <ErrorNotice title={trUi("The tool-call limit wasn’t saved")} description={errorMessage} />
     : Result.isFailure(settings)
-    ? <ErrorNotice title="Couldn’t read the tool-call limit" description="Turns will continue using the default of 100 tool calls." />
+    ? <ErrorNotice title={trUi("Couldn’t read the tool-call limit")} description={trUi("Turns will continue using the default of 100 tool calls.")} />
     : undefined
   const control = current
     ? <Select
@@ -84,7 +86,7 @@ export function ToolCallLimitRowView({
           onChange(parsed)
         }}
       >
-        <SelectTrigger aria-label="Tool calls per turn" className="w-44 text-[13px]"><SelectValue /></SelectTrigger>
+        <SelectTrigger aria-label={trUi("Tool calls per turn")} className="w-44 text-[13px]"><SelectValue /></SelectTrigger>
         <SelectContent>
           {options.map(option => <SelectItem key={option.value} value={option.value}>{option.label}</SelectItem>)}
         </SelectContent>
@@ -93,8 +95,8 @@ export function ToolCallLimitRowView({
     ? <Skeleton aria-hidden="true" className="h-8 w-44" />
     : undefined
   return <SettingsRow
-    label="Tool calls per turn"
-    hint="Pauses a turn after this many tool calls so you can review or continue."
+    label={trUi("Tool calls per turn")}
+    hint={trUi("Pauses a turn after this many tool calls so you can review or continue.")}
     alert={alert}
     control={control}
   />

@@ -1,3 +1,4 @@
+import { useUiText } from "../../i18n/draft"
 import { useEffect, useRef, useState, type ReactNode } from "react"
 import { Atom, Result, useAtom, useAtomSet, useAtomValue } from "@effect-atom/atom-react"
 import { Cause, Effect, Exit, Option } from "effect"
@@ -42,6 +43,7 @@ export function FilesTab({ tab, width, platform, tabs, canDock, closing, cancelC
   cancelClose: () => void
   close: () => void
 }) {
+  const trUi = useUiText()
   const client = useAgentClient()
   const [panel, update] = usePanel()
   const sessionCwd = useAtomValue(activeSessionCwd)
@@ -144,28 +146,28 @@ export function FilesTab({ tab, width, platform, tabs, canDock, closing, cancelC
       {editable && Option.isSome(path) && <LoadedText key={path.value} cwd={sessionCwd} path={path.value} onText={setLoaded} />}
       <div className="workspace-panelhead">
         {tabs}
-        {preview && editing && <button className="workspace-icon" aria-label="Resume editing" onClick={() => setPreview(false)}><PencilSimpleIcon size={18} /></button>}
+        {preview && editing && <button className="workspace-icon" aria-label={trUi("Resume editing")} onClick={() => setPreview(false)}><PencilSimpleIcon size={18} /></button>}
         <Menu.Root>
-          <Menu.Trigger aria-label="Panel options" className="workspace-icon"><DotsThreeIcon size={20} weight="bold" /></Menu.Trigger>
+          <Menu.Trigger aria-label={trUi("Panel options")} className="workspace-icon"><DotsThreeIcon size={20} weight="bold" /></Menu.Trigger>
           <Menu.Portal>
             <Menu.Positioner sideOffset={5} align="end" className="workspace-menu-layer">
               <Menu.Popup className="workspace-panel-menu">
                 {editing ? <>
-                  <Menu.Item onClick={() => setPreview(!preview)}><EyeIcon />{preview ? "Resume editing" : "Preview draft"}</Menu.Item>
-                  {dirty && <Menu.Item onClick={() => setDiscard(true)}><ArrowCounterClockwiseIcon />Discard changes</Menu.Item>}
-                </> : formatted && <Menu.Item onClick={() => setSource(!source)}>{source ? <EyeIcon /> : <CodeIcon />}{source ? "Show preview" : "Show source"}</Menu.Item>}
+                  <Menu.Item onClick={() => setPreview(!preview)}><EyeIcon />{preview ? trUi("Resume editing") : trUi("Preview draft")}</Menu.Item>
+                  {dirty && <Menu.Item onClick={() => setDiscard(true)}><ArrowCounterClockwiseIcon />{trUi("Discard changes")}</Menu.Item>}
+                </> : formatted && <Menu.Item onClick={() => setSource(!source)}>{source ? <EyeIcon /> : <CodeIcon />}{source ? trUi("Show preview") : trUi("Show source")}</Menu.Item>}
                 {canDock && <Menu.Item onClick={() => update(s => setExpanded(s, !s.expanded))}>
-                  {panel.expanded ? <ArrowsInSimpleIcon /> : <ArrowsOutSimpleIcon />}{panel.expanded ? "Restore panel" : "Expand panel"}
+                  {panel.expanded ? <ArrowsInSimpleIcon /> : <ArrowsOutSimpleIcon />}{panel.expanded ? trUi("Restore panel") : trUi("Expand panel")}
                 </Menu.Item>}
-                <Menu.Item onClick={() => update((s, id) => addTab(s, id, sessionCwd))}><PlusIcon />Open another file</Menu.Item>
-                {!treeFills && <Menu.Item onClick={() => update(s => setTree(s, tab.id, !tab.tree))}><TreeViewIcon />{tab.tree ? "Hide file tree" : "Show file tree"}</Menu.Item>}
-                {!editing && tab.back.length > 0 && <Menu.Item onClick={() => update(s => goBack(s, tab.id))}><CaretLeftIcon />Back</Menu.Item>}
-                {!editing && tab.forward.length > 0 && <Menu.Item onClick={() => update(s => goForward(s, tab.id))}><CaretRightIcon />Forward</Menu.Item>}
+                <Menu.Item onClick={() => update((s, id) => addTab(s, id, sessionCwd))}><PlusIcon />{trUi("Open another file")}</Menu.Item>
+                {!treeFills && <Menu.Item onClick={() => update(s => setTree(s, tab.id, !tab.tree))}><TreeViewIcon />{tab.tree ? trUi("Hide file tree") : trUi("Show file tree")}</Menu.Item>}
+                {!editing && tab.back.length > 0 && <Menu.Item onClick={() => update(s => goBack(s, tab.id))}><CaretLeftIcon />{trUi("Back")}</Menu.Item>}
+                {!editing && tab.forward.length > 0 && <Menu.Item onClick={() => update(s => goForward(s, tab.id))}><CaretRightIcon />{trUi("Forward")}</Menu.Item>}
                 {file && <>
                   <Menu.Separator />
-                  <Menu.Item onClick={() => openPath({path: file})}><ArrowSquareOutIcon />Open in default app</Menu.Item>
+                  <Menu.Item onClick={() => openPath({path: file})}><ArrowSquareOutIcon />{trUi("Open in default app")}</Menu.Item>
                   <Menu.Item onClick={() => revealPath({path: file})}><FolderOpenIcon />{revealLabel(platform)}</Menu.Item>
-                  <Menu.Item onClick={() => Effect.runFork(Effect.ignore(writeClipboardText(file)))}><CopyIcon />Copy path</Menu.Item>
+                  <Menu.Item onClick={() => Effect.runFork(Effect.ignore(writeClipboardText(file)))}><CopyIcon />{trUi("Copy path")}</Menu.Item>
                 </>}
               </Menu.Popup>
             </Menu.Positioner>
@@ -175,12 +177,12 @@ export function FilesTab({ tab, width, platform, tabs, canDock, closing, cancelC
       {editing && (closing || discard) && (
         <Dialog open onOpenChange={next => { if (!next && !saving) { cancelClose(); setDiscard(false) } }}>
           <DialogContent className="workspace-confirm" showCloseButton={false}>
-            <DialogTitle>{closing ? "Save changes before closing?" : "Discard changes?"}</DialogTitle>
-            <DialogDescription>{editing.path.split(/[\\/]/).at(-1)} has unsaved edits.</DialogDescription>
+            <DialogTitle>{closing ? trUi("Save changes before closing?") : trUi("Discard changes?")}</DialogTitle>
+            <DialogDescription>{editing.path.split(/[\\/]/).at(-1)}{" "}{trUi("has unsaved edits.")}</DialogDescription>
             <div className="workspace-confirm-actions">
-              <button disabled={saving} onClick={() => { cancelClose(); setDiscard(false) }}>Cancel</button>
-              <button disabled={saving} className="workspace-discard" onClick={finish}>Discard</button>
-              {closing && <button disabled={saving} className="workspace-save" onClick={() => void save(editing.base)}>Save</button>}
+              <button disabled={saving} onClick={() => { cancelClose(); setDiscard(false) }}>{trUi("Cancel")}</button>
+              <button disabled={saving} className="workspace-discard" onClick={finish}>{trUi("Discard")}</button>
+              {closing && <button disabled={saving} className="workspace-save" onClick={() => void save(editing.base)}>{trUi("Save")}</button>}
             </div>
           </DialogContent>
         </Dialog>
@@ -189,9 +191,9 @@ export function FilesTab({ tab, width, platform, tabs, canDock, closing, cancelC
         <div role="alert" className="panel-banner">
           {problem._tag === "changed"
             ? <>
-              <span>This file changed on disk since you started editing.</span>
-              <button type="button" onClick={finish}>Reload</button>
-              <button type="button" onClick={() => Option.match(loaded, { onNone: () => {}, onSome: (latest) => void save(latest) })}>Overwrite</button>
+              <span>{trUi("This file changed on disk since you started editing.")}</span>
+              <button type="button" onClick={finish}>{trUi("Reload")}</button>
+              <button type="button" onClick={() => Option.match(loaded, { onNone: () => {}, onSome: (latest) => void save(latest) })}>{trUi("Overwrite")}</button>
             </>
             : <span>{problem.message}</span>}
         </div>
@@ -228,12 +230,12 @@ export function FilesTab({ tab, width, platform, tabs, canDock, closing, cancelC
               />
             ) : (
               <div className="panel-tree p-4 space-y-3">
-                <p className="panel-note p-0">This folder couldn’t be opened.</p>
+                <p className="panel-note p-0">{trUi("This folder couldn’t be opened.")}</p>
                 <button type="button" className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800" onClick={chooseFallbackRoot}>
                   <FolderOpenIcon className="size-3.5" aria-hidden="true" />
-                  Show another folder
+                  {trUi("Show another folder")}
                 </button>
-                <FolderPicker open={browsingRoot} onOpenChange={setBrowsingRoot} initialPath={Option.none()} title="Show a folder" description="Choose the folder the file tree starts from." confirmLabel="Show folder" onChoose={(folder) => update((state) => setRoot(state, tab.id, folder))} />
+                <FolderPicker open={browsingRoot} onOpenChange={setBrowsingRoot} initialPath={Option.none()} title={trUi("Show a folder")} description={trUi("Choose the folder the file tree starts from.")} confirmLabel={trUi("Show folder")} onChoose={(folder) => update((state) => setRoot(state, tab.id, folder))} />
               </div>
             )}
             {!treeFills && <ColumnResizeHandle width={treeWidth} onResize={setTreeWidth} max={width - MIN_FILE_WIDTH} />}
@@ -254,13 +256,14 @@ function LoadedText({ cwd, path, onText }: { cwd: string; path: string; onText: 
 }
 
 function ColumnResizeHandle({ width, onResize, max }: { width: number; onResize: (width: number) => void; max: number }) {
+  const trUi = useUiText()
   const start = useRef<{ x: number; width: number } | null>(null)
   return (
     <div
       className="panel-column-resize"
       role="separator"
       aria-orientation="vertical"
-      aria-label="Resize file tree"
+      aria-label={trUi("Resize file tree")}
       aria-valuenow={width}
       tabIndex={0}
       onPointerDown={(event) => {

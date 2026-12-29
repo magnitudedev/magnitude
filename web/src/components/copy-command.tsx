@@ -1,3 +1,4 @@
+import { useUiText } from "../i18n/draft"
 import { ErrorNotice, NoticeAction } from "./error-notice"
 import { Effect, Fiber } from "effect"
 import { Atom, useAtomMount } from "@effect-atom/atom-react"
@@ -7,6 +8,7 @@ import { writeClipboardText } from "../lib/clipboard"
 
 /** A command shown inline; the whole control copies it and highlights on hover. */
 export function CopyCommand({ command, label, multiline = false }: { command: string; label: string; multiline?: boolean }) {
+  const trUi = useUiText()
   const [copied, setCopied] = useState(false)
   const [failed, setFailed] = useState(false)
   const copying = useRef<Fiber.RuntimeFiber<void, never> | null>(null)
@@ -25,7 +27,7 @@ export function CopyCommand({ command, label, multiline = false }: { command: st
       <code className={`min-w-0 flex-1 text-xs text-slate-800 dark:text-slate-200 ${multiline ? "whitespace-pre-wrap leading-5 [overflow-wrap:anywhere]" : "truncate"}`}>{command}</code>
       {copied ? <CheckIcon aria-hidden="true" className="size-4 shrink-0 text-green-500" /> : <CopyIcon aria-hidden="true" className="size-4 shrink-0" />}
     </button>
-    {copied && <span role="status" className="sr-only">Command copied</span>}
-    {failed && <ErrorNotice title="Couldn’t copy to the clipboard" className="mt-2" actions={<NoticeAction onClick={copy}>Copy again</NoticeAction>} />}
+    {copied && <span role="status" className="sr-only">{trUi("Command copied")}</span>}
+    {failed && <ErrorNotice title={trUi("Couldn’t copy to the clipboard")} className="mt-2" actions={<NoticeAction onClick={copy}>{trUi("Copy again")}</NoticeAction>} />}
   </div>
 }

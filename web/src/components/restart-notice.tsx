@@ -1,3 +1,4 @@
+import { useUiText } from "../i18n/draft"
 import type { ReactNode } from "react"
 import { Array, Option } from "effect"
 import type { NetworkAccessSettings } from "@magnitudedev/sdk"
@@ -33,10 +34,11 @@ export function RestartNotice({ reason, canRestart, failed, restarting, onRestar
   readonly onRestart: () => void
   readonly children?: ReactNode
 }) {
+  const trUi = useUiText()
   return <ErrorNotice severity={failed ? "error" : "info"}
-    title={failed ? "Magnitude couldn’t restart" : "Restart to apply your changes"}
+    title={failed ? trUi("Magnitude couldn’t restart") : trUi("Restart to apply your changes")}
     description={canRestart ? reason : `${reason} Restart the Magnitude server to apply them.`}
-    actions={canRestart ? <NoticeAction disabled={restarting} onClick={onRestart}>Restart Magnitude</NoticeAction> : undefined}>
+    actions={canRestart ? <NoticeAction disabled={restarting} onClick={onRestart}>{trUi("Restart Magnitude")}</NoticeAction> : undefined}>
     {children}
   </ErrorNotice>
 }

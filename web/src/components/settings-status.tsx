@@ -1,3 +1,4 @@
+import { useUiText } from "../i18n/draft"
 import { useMemo } from "react"
 import { Atom, Result, useAtomSet, useAtomValue } from "@effect-atom/atom-react"
 import { Option } from "effect"
@@ -27,6 +28,7 @@ const loadLabels: Record<ModelLoadStage, string> = {
 }
 
 export function SettingsStatus({ observation }: { observation: ServiceObservation }) {
+  const trUi = useUiText()
   const session = useSession()
   const models = useLocalModels()
   const hardware = useLocalInferenceHardware()
@@ -103,8 +105,8 @@ export function SettingsStatus({ observation }: { observation: ServiceObservatio
       ...(mesh?.singleGpuReason ? { singleGpuReason: mesh.singleGpuReason } : {}),
     }
   }, [residency, hardware])
-  return <section aria-label="Status" className="mt-7">
-    <h2 className="mb-2 px-1 text-xs font-medium uppercase tracking-wide text-slate-500">Status</h2>
+  return <section aria-label={trUi("Status")} className="mt-7">
+    <h2 className="mb-2 px-1 text-xs font-medium uppercase tracking-wide text-slate-500">{trUi("Status")}</h2>
     <div className="settings-status-card" aria-busy={reading}>
       <div className="settings-status-top">
         <div className="settings-status-model">
@@ -117,22 +119,22 @@ export function SettingsStatus({ observation }: { observation: ServiceObservatio
         </div>
         <div className="settings-status-controls">
           {activity && <span className="settings-status-activity" role="status"><CircleNotchIcon aria-hidden="true" className="motion-safe:animate-spin" /><span>{activity}</span>{fraction !== null && <strong>{formatModelLoadPercentage(fraction)}</strong>}</span>}
-          {active && <Button size="sm" variant="outline" className="settings-status-action" disabled={stopping.pending || residency?._tag === "Stopping"} onClick={() => stop()}>{loading ? "Cancel" : "Stop model"}</Button>}
-          {service?._tag === "Failed" && observation.canRetry && <Button size="sm" variant="outline" disabled={retrying.waiting} onClick={() => retry()}>Retry service</Button>}
-          {(service?._tag === "Unreachable" || service?._tag === "Reconnecting") && <Button size="sm" variant="outline" disabled={reconnecting.waiting} onClick={() => reconnect()}>Reconnect</Button>}
+          {active && <Button size="sm" variant="outline" className="settings-status-action" disabled={stopping.pending || residency?._tag === "Stopping"} onClick={() => stop()}>{loading ? trUi("Cancel") : trUi("Stop model")}</Button>}
+          {service?._tag === "Failed" && observation.canRetry && <Button size="sm" variant="outline" disabled={retrying.waiting} onClick={() => retry()}>{trUi("Retry service")}</Button>}
+          {(service?._tag === "Unreachable" || service?._tag === "Reconnecting") && <Button size="sm" variant="outline" disabled={reconnecting.waiting} onClick={() => reconnect()}>{trUi("Reconnect")}</Button>}
         </div>
       </div>
       <MemoryFigures allocation={allocation} hardware={Result.value(hardware)} reading={reading} pendingLabel={pendingLabel} {...(placement ? { placement } : {})} />
       <div className="empty:hidden space-y-2 px-4 pb-3">
-        {startupRetry && <ErrorNotice severity="warning" title="Magnitude is having trouble starting" description={formatStartupRetryDescription(startupRetry, retryNow)} />}
-        {service && "message" in service && <ErrorNotice title={service._tag === "CleanupFailed" ? "Couldn’t confirm the service has stopped" : "The service couldn’t start"} description={service._tag === "CleanupFailed" ? "Some background work may still be running. Quit Magnitude to retry cleanup." : service.message} />}
-        {Result.isFailure(observation.service) && <ErrorNotice title="Couldn’t read service status" description="Magnitude can’t confirm the service’s current state." />}
-        {service?._tag === "Unreachable" && <ErrorNotice title="Can’t reach Magnitude" description="Check that Magnitude is running and this device can reach it. This page keeps trying to reconnect." />}
-        {Result.isFailure(models) && ready && <ErrorNotice title="Couldn’t read model status" description="Magnitude can’t confirm which model is loaded or its memory usage." />}
-        {Option.isSome(stopping.failure) && <ErrorNotice title="Couldn’t stop the model" description={stopping.failure.value} />}
-        {Result.isFailure(retrying) && !retrying.waiting && <ErrorNotice title="Couldn’t retry the service" description="Try again, or restart Magnitude." />}
-        {Result.isFailure(reconnecting) && !reconnecting.waiting && <ErrorNotice title="Couldn’t reconnect" description="Check that Magnitude is running. This page keeps trying automatically." />}
-        {Option.isSome(observation.tray) && observation.tray.value._tag === "Unavailable" && <ErrorNotice severity="warning" title="The tray icon isn’t available" description="Closing this window keeps Magnitude running. Open it again from your applications menu." />}
+        {startupRetry && <ErrorNotice severity="warning" title={trUi("Magnitude is having trouble starting")} description={formatStartupRetryDescription(startupRetry, retryNow)} />}
+        {service && "message" in service && <ErrorNotice title={service._tag === "CleanupFailed" ? trUi("Couldn’t confirm the service has stopped") : trUi("The service couldn’t start")} description={service._tag === "CleanupFailed" ? trUi("Some background work may still be running. Quit Magnitude to retry cleanup.") : service.message} />}
+        {Result.isFailure(observation.service) && <ErrorNotice title={trUi("Couldn’t read service status")} description={trUi("Magnitude can’t confirm the service’s current state.")} />}
+        {service?._tag === "Unreachable" && <ErrorNotice title={trUi("Can’t reach Magnitude")} description={trUi("Check that Magnitude is running and this device can reach it. This page keeps trying to reconnect.")} />}
+        {Result.isFailure(models) && ready && <ErrorNotice title={trUi("Couldn’t read model status")} description={trUi("Magnitude can’t confirm which model is loaded or its memory usage.")} />}
+        {Option.isSome(stopping.failure) && <ErrorNotice title={trUi("Couldn’t stop the model")} description={stopping.failure.value} />}
+        {Result.isFailure(retrying) && !retrying.waiting && <ErrorNotice title={trUi("Couldn’t retry the service")} description={trUi("Try again, or restart Magnitude.")} />}
+        {Result.isFailure(reconnecting) && !reconnecting.waiting && <ErrorNotice title={trUi("Couldn’t reconnect")} description={trUi("Check that Magnitude is running. This page keeps trying automatically.")} />}
+        {Option.isSome(observation.tray) && observation.tray.value._tag === "Unavailable" && <ErrorNotice severity="warning" title={trUi("The tray icon isn’t available")} description={trUi("Closing this window keeps Magnitude running. Open it again from your applications menu.")} />}
       </div>
     </div>
   </section>

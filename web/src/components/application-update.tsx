@@ -1,3 +1,4 @@
+import { useUiText } from "../i18n/draft"
 import { Result, useAtomSet, useAtomValue } from "@effect-atom/atom-react"
 import { ArrowCircleUpIcon, ArrowClockwiseIcon, CircleNotchIcon } from "@phosphor-icons/react"
 import { useAgentClient, type ApplicationPage } from "@magnitudedev/client-common"
@@ -232,12 +233,13 @@ const iconClass = "size-[18px] shrink-0"
 
 /** A title, then the version and what a click does, so the row says which release and how to get it. */
 function PillText({ title, detail, attention = false }: { title: string; detail: string; attention?: boolean }) {
+  const trUi = useUiText()
   return <>
     <span className="flex min-w-0 flex-1 flex-col">
       <span className="truncate text-sm font-medium leading-5">{title}</span>
       <span className="truncate text-xs leading-4 text-slate-500 dark:text-slate-400">{detail}</span>
     </span>
-    {attention && <span aria-label="Needs attention" className="size-2 shrink-0 rounded-full bg-orange-400" />}
+    {attention && <span aria-label={trUi("Needs attention")} className="size-2 shrink-0 rounded-full bg-orange-400" />}
   </>
 }
 
@@ -245,17 +247,18 @@ function PillText({ title, detail, attention = false }: { title: string; detail:
 export function UpdatePill({ update, busy, onDownload, onRestart, onOpenSettings }: {
   update: SidebarUpdate; busy: boolean; onDownload: () => void; onRestart: () => void; onOpenSettings: () => void
 }) {
+  const trUi = useUiText()
   switch (update._tag) {
     case "None": return null
     case "Available": return <button type="button" data-update-pill="Available" disabled={busy} className={pillAction}
       title={update.previouslyFailed ? `Version ${update.version} didn’t install last time. Open Settings for details.` : `Download version ${update.version}`}
       onClick={update.previouslyFailed ? onOpenSettings : onDownload}>
       <ArrowCircleUpIcon weight="fill" aria-hidden="true" className={iconClass} />
-      <PillText title="Update available" detail={update.previouslyFailed ? `${update.version} · See Settings` : `Click to download ${update.version}`} attention={update.previouslyFailed} />
+      <PillText title={trUi("Update available")} detail={update.previouslyFailed ? `${update.version} · See Settings` : `Click to download ${update.version}`} attention={update.previouslyFailed} />
     </button>
     case "ImageAvailable": return <button type="button" data-update-pill="ImageAvailable" className={pillAction} title={`Version ${update.version} is available as a new image`} onClick={onOpenSettings}>
       <ArrowCircleUpIcon weight="fill" aria-hidden="true" className={iconClass} />
-      <PillText title="Update available" detail={`${update.version} · See Settings`} />
+      <PillText title={trUi("Update available")} detail={`${update.version} · See Settings`} />
     </button>
     case "Downloading":
     case "Preparing": {
@@ -264,7 +267,7 @@ export function UpdatePill({ update, busy, onDownload, onRestart, onOpenSettings
       return <div role="status" data-update-pill={update._tag} title={`${update._tag === "Preparing" ? "Preparing" : "Downloading"} version ${update.version}`}
         className={`${pillBase} border-blue-200 text-blue-700 dark:border-blue-400/20 dark:text-blue-400`}>
         <CircleNotchIcon aria-hidden="true" className={`${iconClass} motion-safe:animate-spin`} />
-        <PillText title={update._tag === "Preparing" ? "Preparing update" : "Downloading"} detail={detail} />
+        <PillText title={update._tag === "Preparing" ? trUi("Preparing update") : trUi("Downloading")} detail={detail} />
         {Option.isSome(percent) && <span aria-hidden="true" className="absolute inset-x-0 bottom-0 h-0.5 bg-blue-100 dark:bg-slate-700">
           <span className="block h-full bg-blue-500 transition-[width] duration-300 motion-reduce:transition-none" style={{ width: `${percent.value}%` }} />
         </span>}
@@ -274,7 +277,7 @@ export function UpdatePill({ update, busy, onDownload, onRestart, onOpenSettings
       title={update.retry ? `Version ${update.version} didn’t finish installing. Click to restart and try again.` : `Restart Magnitude to install version ${update.version}. Restarting stops the running model and service.`}
       onClick={onRestart}>
       <ArrowClockwiseIcon weight="bold" aria-hidden="true" className={iconClass} />
-      <PillText title="Click to restart" detail={update.retry ? `${update.version} didn’t install` : `Update ${update.version} ready`} attention={update.retry} />
+      <PillText title={trUi("Click to restart")} detail={update.retry ? `${update.version} didn’t install` : `Update ${update.version} ready`} attention={update.retry} />
     </button>
   }
 }

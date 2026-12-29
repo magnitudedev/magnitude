@@ -1,3 +1,4 @@
+import { useUiText } from "./i18n/draft"
 import { createContext, useContext, useMemo, useState, type ReactNode } from "react"
 import { Atom, Result, useAtomSet, useAtomValue } from "@effect-atom/atom-react"
 import { Effect, Option } from "effect"
@@ -56,6 +57,7 @@ const failureMessage = (failure: Option.Option<SignInError>) => {
 
 /** The page a browser on another device shows until it signs in with the Network access key. */
 export function SignIn({ origin, keyConfigured, onSignedIn }: { origin: string; keyConfigured: boolean; onSignedIn: () => void }) {
+  const trUi = useUiText()
   const [key, setKey] = useState("")
   const action = useMemo(() => Atom.fn((value: string) => withFetch(signInRemotely(origin, value)).pipe(Effect.tap(() => Effect.sync(onSignedIn)))), [origin, onSignedIn])
   const submit = useAtomSet(action)
@@ -63,16 +65,16 @@ export function SignIn({ origin, keyConfigured, onSignedIn }: { origin: string; 
   const error = Result.isFailure(result) && !result.waiting ? failureMessage(Result.error(result)) : undefined
   return <main className="flex min-h-dvh items-center justify-center bg-slate-50 px-4 py-10 text-slate-900 dark:bg-slate-925 dark:text-slate-100">
     <div className="w-full max-w-sm">
-      <div className="mb-6 flex items-center gap-2.5"><MagnitudeMark className="size-8" /><span className="font-heading text-lg font-semibold">Magnitude</span></div>
+      <div className="mb-6 flex items-center gap-2.5"><MagnitudeMark className="size-8" /><span className="font-heading text-lg font-semibold">{trUi("Magnitude")}</span></div>
       <form className="rounded-lg border border-slate-300 bg-white p-6 dark:border-slate-750 dark:bg-slate-850" onSubmit={event => { event.preventDefault(); if (key.trim()) submit(key.trim()) }}>
-        <h1 className="font-heading text-xl font-semibold tracking-tight">Sign in</h1>
+        <h1 className="font-heading text-xl font-semibold tracking-tight">{trUi("Sign in")}</h1>
         {keyConfigured ? <>
           <p className="mt-2 text-sm text-slate-500">Enter the network access key from Settings → Network, <code className="font-mono">network.apiKey</code> in <code className="font-mono">config.json</code>, or your container’s <code className="font-mono">docker logs</code> / <code className="font-mono">MAGNITUDE_NETWORK_KEY</code>.</p>
-          <label className="mt-5 block text-sm font-medium" htmlFor="network-access-key">Network access key</label>
+          <label className="mt-5 block text-sm font-medium" htmlFor="network-access-key">{trUi("Network access key")}</label>
           <Input id="network-access-key" type="password" autoComplete="current-password" autoFocus spellCheck={false} value={key} onChange={event => setKey(event.target.value)} className="mt-1.5 font-mono" />
           {error && <ErrorNotice className="mt-4" title={error.title} description={error.description} />}
-          <Button type="submit" className="mt-5 w-full" disabled={!key.trim() || result.waiting}>Sign in</Button>
-        </> : <ErrorNotice className="mt-4" title="No key is set" description="Generate a key in Settings → Network, set network.apiKey in config.json, or set MAGNITUDE_NETWORK_KEY and restart Magnitude, then reload this page." />}
+          <Button type="submit" className="mt-5 w-full" disabled={!key.trim() || result.waiting}>{trUi("Sign in")}</Button>
+        </> : <ErrorNotice className="mt-4" title={trUi("No key is set")} description={trUi("Generate a key in Settings → Network, set network.apiKey in config.json, or set MAGNITUDE_NETWORK_KEY and restart Magnitude, then reload this page.")} />}
       </form>
     </div>
   </main>

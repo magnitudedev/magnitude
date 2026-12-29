@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs"
 import { fileURLToPath } from "node:url"
 import { renderToStaticMarkup } from "react-dom/server"
-import type { ReactElement } from "react"
+import { act, create } from "react-test-renderer"
 import { Option } from "effect"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { Result } from "@effect-atom/atom-react"
@@ -187,16 +187,21 @@ describe("ChatFontSizeRow", () => {
     expect(readError).toContain("Couldn’t read your saved text size")
   })
 
-  it("wires ChatFontSizeRow to SetChatFontSize and ServerSettingsFailed messages", () => {
+  it("wires ChatFontSizeRow to SetChatFontSize and ServerSettingsFailed messages", async () => {
     fake.settings.current = Result.success({ chatFontSize: "default" })
     fake.setResult.current = Result.fail(new ServerSettingsFailed({ message: "Permission denied" }))
-    const row = ChatFontSizeRow() as ReactElement<{
-      onChange: (size: ChatFontSize) => void
-      errorMessage: string | undefined
-    }>
-    expect(row.props.errorMessage).toBe("Permission denied")
-    row.props.onChange("xlarge")
-    expect(fake.setSpy).toHaveBeenCalledWith({ chatFontSize: "xlarge" })
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true)
+    let rendered: ReturnType<typeof create> | undefined
+    try {
+      await act(async () => { rendered = create(<ChatFontSizeRow />) })
+      const row = rendered!.root.findByType(ChatFontSizeRowView)
+      expect(row.props.errorMessage).toBe("Permission denied")
+      row.props.onChange("xlarge")
+      expect(fake.setSpy).toHaveBeenCalledWith({ chatFontSize: "xlarge" })
+    } finally {
+      if (rendered) await act(async () => rendered!.unmount())
+      vi.unstubAllGlobals()
+    }
   })
 })
 

@@ -30,7 +30,7 @@ describe("Tailwind styling boundary", () => {
   it("keeps one CSS entrypoint", () => {
     const cssFiles = sourceFiles(sourceRoot)
       .filter((path) => extname(path) === ".css")
-      .map((path) => path.slice(sourceRoot.length))
+      .map((path) => path.slice(sourceRoot.length).replace(/\\/g, "/"))
 
     expect(cssFiles).toEqual(["styles/tailwind.css"])
   })

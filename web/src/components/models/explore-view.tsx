@@ -1,3 +1,4 @@
+import { useUiText } from "../../i18n/draft"
 import { Fragment, useEffect, useRef, useState, type ReactNode } from "react"
 import {
   ArrowRightIcon,
@@ -235,6 +236,7 @@ export function SupportedFamiliesDropdown({
   families: readonly RunnableFamily[]
   onSelectFamily: (query: string) => void
 }) {
+  const trUi = useUiText()
   const [open, setOpen] = useState(false)
   const [hovered, setHovered] = useState<string | null>(null)
   const ref = useRef<HTMLDivElement>(null)
@@ -260,7 +262,7 @@ export function SupportedFamiliesDropdown({
         className="h-11 gap-2 rounded-lg border-slate-200 bg-white px-3.5 text-xs font-medium text-slate-600 hover:text-slate-900 dark:border-slate-750 dark:bg-slate-850 dark:text-slate-300 dark:hover:text-slate-100"
       >
         <InfoIcon aria-hidden="true" className="size-4 text-slate-400" />
-        <span>Supported families</span>
+        <span>{trUi("Supported families")}</span>
         <CaretDownIcon aria-hidden="true" className={cn("size-3 text-slate-400 transition-transform", open && "rotate-180")} />
       </Button>
       {open && (
@@ -269,7 +271,7 @@ export function SupportedFamiliesDropdown({
           className="absolute right-0 top-12 z-30 w-80 rounded-xl border border-slate-200 bg-white p-2 shadow-xl dark:border-slate-750 dark:bg-slate-850"
         >
           <p className="px-2 pb-1.5 pt-1 text-[11px] font-medium uppercase tracking-wide text-slate-500">
-            Click a family to search Hugging Face
+            {trUi("Click a family to search Hugging Face")}
           </p>
           <div className="space-y-0.5" onMouseLeave={() => setHovered(null)}>
             {families.map(family => {
@@ -282,7 +284,7 @@ export function SupportedFamiliesDropdown({
                   >
                     <LabMark lab={family.lab} className="size-4 opacity-70" />
                     <span className="min-w-0 flex-1 truncate">{family.models}</span>
-                    <Badge tone="amber">Coming soon</Badge>
+                    <Badge tone="amber">{trUi("Coming soon")}</Badge>
                   </div>
                 )
               }
@@ -312,7 +314,7 @@ export function SupportedFamiliesDropdown({
                       isHovered ? "opacity-100" : "opacity-0",
                     )}
                   >
-                    Search
+                    {trUi("Search")}
                     <ArrowRightIcon aria-hidden="true" className="size-3" />
                   </span>
                 </button>
@@ -320,7 +322,7 @@ export function SupportedFamiliesDropdown({
             })}
           </div>
           <p className="mt-2 border-t border-slate-200 px-2 pb-1 pt-2.5 text-xs text-slate-500 dark:border-slate-750">
-            Any GGUF quant, finetune, or uncensored variant built on these families runs too.
+            {trUi("Any GGUF quant, finetune, or uncensored variant built on these families runs too.")}
           </p>
         </div>
       )}
@@ -395,6 +397,7 @@ export type ExploreResults =
 
 /** The end of a batch of results: reaching it asks for the next batch. */
 function NextPage({ onReach }: { onReach: () => void }) {
+  const trUi = useUiText()
   const ref = useRef<HTMLDivElement>(null)
   const reach = useRef(onReach)
   reach.current = onReach
@@ -405,7 +408,7 @@ function NextPage({ onReach }: { onReach: () => void }) {
     observer.observe(target)
     return () => observer.disconnect()
   }, [])
-  return <div ref={ref} className="mt-2 flex justify-center"><Button variant="ghost" size="sm" onClick={() => reach.current()}>More results</Button></div>
+  return <div ref={ref} className="mt-2 flex justify-center"><Button variant="ghost" size="sm" onClick={() => reach.current()}>{trUi("More results")}</Button></div>
 }
 
 /** Hover dwell before warming a collapsed repository's full quant list. */
@@ -422,6 +425,7 @@ function OfferedCard({ model, expanded, prefetched, onPrefetch, download, drafte
   contexts: ((model: OfferedModel, quant: QuantView) => ReactNode) | undefined
   notices: ((model: OfferedModel, quant: QuantView) => ReactNode) | undefined
 }) {
+  const trUi = useUiText()
   const [showAllRepoQuants, setShowAllRepoQuants] = useState(false)
   const canViewAllRepoQuants = model.catalog && model.quants.some(quant => quant.repository !== null)
   const opened = useOpened(model, model.catalog ? (expanded && showAllRepoQuants) : (expanded || prefetched), model.catalog && showAllRepoQuants)
@@ -456,7 +460,7 @@ function OfferedCard({ model, expanded, prefetched, onPrefetch, download, drafte
             onClick={() => setShowAllRepoQuants(value => !value)}
             className="cursor-pointer text-xs font-medium text-blue-600 hover:underline dark:text-blue-400"
           >
-            {showAllRepoQuants ? "Show recommended quants" : "View all repo quants"}
+            {showAllRepoQuants ? trUi("Show recommended quants") : trUi("View all repo quants")}
           </button>
         </div>
       ) : undefined}
@@ -501,6 +505,7 @@ function ExpandedPickPanel({
   contexts?: ((model: OfferedModel, quant: QuantView) => ReactNode) | undefined
   notices?: ((model: OfferedModel, quant: QuantView) => ReactNode) | undefined
 }) {
+  const trUi = useUiText()
   const activeModel = useOpened(model, showAllQuants, true)
   const displayModel = showAllQuants ? activeModel : model
   const current = displayModel.quants.find(quant => quant.key === quantChoice)
@@ -534,13 +539,13 @@ function ExpandedPickPanel({
               onClick={onToggleAllQuants}
               className="cursor-pointer text-xs font-medium text-blue-600 hover:underline dark:text-blue-400"
             >
-              {showAllQuants ? "Show recommended quants" : "View all repo quants"}
+              {showAllQuants ? trUi("Show recommended quants") : trUi("View all repo quants")}
             </button>
           )}
           <button
             type="button"
             onClick={onClose}
-            aria-label="Close details"
+            aria-label={trUi("Close details")}
             className="cursor-pointer rounded p-0.5 text-slate-400 transition-colors hover:text-slate-700 dark:hover:text-slate-200"
           >
             <XIcon className="size-4" />
@@ -552,7 +557,7 @@ function ExpandedPickPanel({
         {showAllQuants && displayModel.checking ? (
           <p role="status" className="flex items-center gap-2 py-4 text-xs text-slate-500">
             <CircleNotchIcon aria-hidden="true" className="size-4 motion-safe:animate-spin" />
-            Checking every quant in this repository…
+            {trUi("Checking every quant in this repository…")}
           </p>
         ) : showAllQuants ? (
           <QuantList
@@ -599,6 +604,7 @@ function ExpandedPickPanel({
 
 /** Model lab mark with an optional green corner check badge + hover tooltip when already downloaded. */
 function PickLabMark({ lab, downloaded }: { lab: ModelLab | undefined; downloaded: boolean }) {
+  const trUi = useUiText()
   const [hovered, setHovered] = useState(false)
   return (
     <span className="relative mt-0.5 shrink-0">
@@ -606,7 +612,7 @@ function PickLabMark({ lab, downloaded }: { lab: ModelLab | undefined; downloade
       {downloaded && (
         <>
           <span
-            aria-label="Downloaded"
+            aria-label={trUi("Downloaded")}
             onMouseEnter={() => setHovered(true)}
             onMouseLeave={() => setHovered(false)}
             className="absolute -bottom-1 -right-1 inline-flex cursor-pointer items-center justify-center"
@@ -626,7 +632,7 @@ function PickLabMark({ lab, downloaded }: { lab: ModelLab | undefined; downloade
               className="pointer-events-none absolute bottom-full left-0 z-30 mb-2 inline-flex items-center gap-1.5 whitespace-nowrap rounded-md border border-slate-200 bg-slate-900 px-2 py-1 text-[11px] font-medium text-slate-100 shadow-lg dark:border-slate-700 dark:bg-slate-925"
             >
               <span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-green-400" />
-              Downloaded
+              {trUi("Downloaded")}
             </span>
           )}
         </>
@@ -669,16 +675,17 @@ function MagnitudePicksSection({
   contexts?: ((model: OfferedModel, quant: QuantView) => ReactNode) | undefined
   notices?: ((model: OfferedModel, quant: QuantView) => ReactNode) | undefined
 }) {
+  const trUi = useUiText()
   if (picks.length === 0 && !roomNote) return null
   const activePick = expandedKey ? picks.find(entry => entry.model.key === expandedKey)?.model ?? null : null
   const gridCols = picks.length === 1 ? "grid-cols-1" : picks.length === 2 ? "grid-cols-1 md:grid-cols-2" : "grid-cols-1 md:grid-cols-3"
 
   return (
-    <section className="mb-7" aria-label="Magnitude Picks">
+    <section className="mb-7" data-ui-region="magnitude-picks" aria-label={trUi("Magnitude Picks")}>
       <div className="mb-2.5 flex items-center justify-between">
         <span className="inline-flex items-center gap-1.5 font-heading text-sm font-semibold text-slate-900 dark:text-slate-100">
           <StarIcon weight="fill" aria-hidden="true" className="size-3.5 text-blue-500" />
-          Magnitude Picks
+          {trUi("Magnitude Picks")}
         </span>
       </div>
 
@@ -792,36 +799,37 @@ function UncheckedCard({ repository, name, lab, gated, retrying, retry, huggingF
   showSignInFeedback: boolean
   onStartSignIn: () => void
 }) {
+  const trUi = useUiText()
   const hfState = huggingFace?.state ?? "SignedIn"
   const description = !gated
     ? "Couldn't check how this runs here."
     : hfState === "SignedOut"
-      ? <>Gated on Hugging Face. Sign in and <RepositoryLink repository={repository}>accept its terms</RepositoryLink> to check this model.</>
+      ? <>Gated on Hugging Face. Sign in and <RepositoryLink repository={repository}>{trUi("accept its terms")}</RepositoryLink> to check this model.</>
       : hfState === "SigningIn"
-        ? <>Gated on Hugging Face. Finish signing in, then <RepositoryLink repository={repository}>accept its terms</RepositoryLink> to check this model.</>
+        ? <>Gated on Hugging Face. Finish signing in, then <RepositoryLink repository={repository}>{trUi("accept its terms")}</RepositoryLink> to check this model.</>
         : "Gated on Hugging Face. Accept its terms on Hugging Face to check this model."
   const actions = !gated
     ? <Button size="sm" variant="outline" disabled={retrying} onClick={retry}>
-        {retrying ? <><CircleNotchIcon aria-hidden="true" className="motion-safe:animate-spin" />Checking…</> : "Try again"}
+        {retrying ? <><CircleNotchIcon aria-hidden="true" className="motion-safe:animate-spin" />{trUi("Checking…")}</> : trUi("Try again")}
       </Button>
     : hfState === "SignedOut" && huggingFace
       ? <Button size="sm" variant="outline" disabled={retrying || huggingFace.starting} onClick={onStartSignIn}>
           {retrying
-            ? <><CircleNotchIcon aria-hidden="true" className="motion-safe:animate-spin" />Checking…</>
+            ? <><CircleNotchIcon aria-hidden="true" className="motion-safe:animate-spin" />{trUi("Checking…")}</>
             : huggingFace.starting
-              ? <><CircleNotchIcon aria-hidden="true" className="motion-safe:animate-spin" />Signing in…</>
-              : "Sign in"}
+              ? <><CircleNotchIcon aria-hidden="true" className="motion-safe:animate-spin" />{trUi("Signing in…")}</>
+              : trUi("Sign in")}
         </Button>
       : hfState === "SigningIn"
         ? <Button size="sm" variant="outline" disabled>
-            <CircleNotchIcon aria-hidden="true" className="motion-safe:animate-spin" />Signing in…
+            <CircleNotchIcon aria-hidden="true" className="motion-safe:animate-spin" />{trUi("Signing in…")}
           </Button>
         : <span className="flex shrink-0 items-center gap-1.5">
             <a href={huggingFaceRepositoryUrl(repository)} target="_blank" rel="noreferrer" className={buttonVariants({ variant: "outline", size: "sm" })}>
-              Accept terms<ArrowUpRightIcon aria-hidden="true" />
+              {trUi("Accept terms")}<ArrowUpRightIcon aria-hidden="true" />
             </a>
             <Button size="sm" variant="ghost" disabled={retrying} onClick={retry}>
-              {retrying ? <><CircleNotchIcon aria-hidden="true" className="motion-safe:animate-spin" />Checking…</> : "Check again"}
+              {retrying ? <><CircleNotchIcon aria-hidden="true" className="motion-safe:animate-spin" />{trUi("Checking…")}</> : trUi("Check again")}
             </Button>
           </span>
   return <div className={cn(cardClass, "px-4 py-3")}>
@@ -880,15 +888,16 @@ function UnsupportedResultsDisclosure({ items }: { items: readonly UnsupportedSe
 
 /** Before a search when no live Popular feed is supplied: fallback prompt. */
 export function ExploreIdle({ withPicks = false }: { withPicks?: boolean }) {
+  const trUi = useUiText()
   if (withPicks) {
     return <div className="mt-3 flex flex-col items-center gap-2 rounded-xl border border-dashed border-slate-200 px-6 py-8 text-center dark:border-slate-750">
       <HuggingFaceLogo className="size-6" />
-      <p className="text-[13px] text-slate-500">Or search for anything else — Hugging Face results show here</p>
+      <p className="text-[13px] text-slate-500">{trUi("Or search for anything else — Hugging Face results show here")}</p>
     </div>
   }
   return <div className={cn(cardClass, "flex flex-col items-center gap-3 px-6 py-12 text-center")}>
     <HuggingFaceLogo className="size-8" />
-    <p className="text-[13px] text-slate-500">Results from Hugging Face show here</p>
+    <p className="text-[13px] text-slate-500">{trUi("Results from Hugging Face show here")}</p>
   </div>
 }
 
@@ -989,6 +998,7 @@ export function ExploreView({
   defaultSort?: ExploreModelSort
   defaultFilter?: ModelPerformanceFilter
 }) {
+  const trUi = useUiText()
   const [chosen, setExpanded] = useState<string | null | undefined>(undefined)
   const [expandedPick, setExpandedPick] = useState<string | null>(null)
   const [showAllPickQuants, setShowAllPickQuants] = useState(false)
@@ -1044,15 +1054,15 @@ export function ExploreView({
           No loaded {itemLabel} match {summary}
         </p>
         <p className="max-w-md text-xs text-slate-500">
-          Try lowering the speed threshold, resetting filters, or checking more models from Hugging Face.
+          {trUi("Try lowering the speed threshold, resetting filters, or checking more models from Hugging Face.")}
         </p>
         <div className="mt-1 flex flex-wrap items-center justify-center gap-2">
           <Button size="sm" variant="outline" onClick={() => setPerformanceFilter(EMPTY_PERFORMANCE_FILTER)}>
-            Reset filters
+            {trUi("Reset filters")}
           </Button>
           {(more?._tag === "Auto" || more?._tag === "Manual") && (
             <Button size="sm" variant="ghost" onClick={more.onMore}>
-              Check more {itemLabel}
+              {trUi("Check more")}{" "}{itemLabel}
             </Button>
           )}
         </div>
@@ -1134,7 +1144,7 @@ export function ExploreView({
             onClick={resetOrdering}
             className="cursor-pointer font-medium text-blue-600 hover:underline dark:text-blue-400"
           >
-            Reset
+            {trUi("Reset")}
           </button>
         )}
       </span>
@@ -1163,18 +1173,18 @@ export function ExploreView({
     const renderTooLargeSection = () => showTooLargeDivider ? (
       <div className={readyRows.length > 0 || (popular._tag === "Ready" && popular.checking) ? "mt-5" : undefined}>
         <div className="mb-2.5 flex items-center gap-3">
-          <span className="text-xs font-medium text-slate-500">Needs more memory</span>
+          <span className="text-xs font-medium text-slate-500">{trUi("Needs more memory")}</span>
           <span aria-hidden="true" className="h-px flex-1 bg-slate-200 dark:bg-slate-750" />
         </div>
         {renderRows(tooLargeRows)}
       </div>
     ) : null
     return (
-      <section aria-label="Popular on Hugging Face">
+      <section data-ui-region="popular-hugging-face" aria-label={trUi("Popular on Hugging Face")}>
         <div className="mb-2.5 flex min-h-7 flex-wrap items-center justify-between gap-2">
           <span className="inline-flex items-center gap-2 font-heading text-sm font-semibold leading-5 text-slate-900 dark:text-slate-100">
             <HuggingFaceLogo className="size-4 shrink-0" />
-            <span>Popular on Hugging Face</span>
+            <span>{trUi("Popular on Hugging Face")}</span>
             {inlineStatusLabel && (
               <span
                 role="status"
@@ -1187,7 +1197,7 @@ export function ExploreView({
             )}
           </span>
           <div className="flex items-center gap-1">
-            <div role="tablist" aria-label="Popular on Hugging Face category" className="flex items-center gap-1">
+            <div role="tablist" data-ui-region="popular-category" aria-label={trUi("Popular on Hugging Face category")} className="flex items-center gap-1">
               {POPULAR_TABS.map(tab => (
                 <button
                   key={tab.id}
@@ -1214,7 +1224,7 @@ export function ExploreView({
               value={sort}
               onChange={setSort}
               options={EXPLORE_SORT_OPTIONS}
-              label="Sort models"
+              label={trUi("Sort models")}
               disabled={!hasPopularRows}
               testId="explore-sort"
             />
@@ -1241,19 +1251,19 @@ export function ExploreView({
               ? renderRows(visiblePopular)
               : popularBackfilling
                 ? <>
-                    <SearchStatus>Checking more models…</SearchStatus>
+                    <SearchStatus>{trUi("Checking more models…")}</SearchStatus>
                     <OfferedModelsSkeleton count={2} />
                   </>
                 : renderFilteredEmpty(popular.more, "models")}
             {visiblePopular.length > 0 && (
               popular.more?._tag === "Loading" ? (
-                <div className="mt-2"><SearchStatus className="mt-4">Loading more models…</SearchStatus><OfferedModelsSkeleton count={2} /></div>
+                <div className="mt-2"><SearchStatus className="mt-4">{trUi("Loading more models…")}</SearchStatus><OfferedModelsSkeleton count={2} /></div>
               ) : popular.more?._tag === "Checking" || popularBackfilling ? (
-                <div className="mt-2"><SearchStatus className="mt-3">Checking more models…</SearchStatus></div>
+                <div className="mt-2"><SearchStatus className="mt-3">{trUi("Checking more models…")}</SearchStatus></div>
               ) : (popular.more?._tag === "Auto" || popular.more?._tag === "Manual") ? (
                 <div className="mt-3 flex justify-center">
                   <Button variant="ghost" size="sm" onClick={popular.more.onMore}>
-                    {hasActiveFilter ? "Check more models" : "More models"}
+                    {hasActiveFilter ? trUi("Check more models") : trUi("More models")}
                   </Button>
                 </div>
               ) : null
@@ -1271,14 +1281,14 @@ export function ExploreView({
             {(popular.more?._tag === "Auto" || popular.more?._tag === "Manual") && (
               <div className="mt-3 flex justify-center">
                 <Button variant="ghost" size="sm" onClick={popular.more.onMore}>
-                  More models
+                  {trUi("More models")}
                 </Button>
               </div>
             )}
           </>
         ) : (
           <p className="text-[13px] text-slate-500">
-            No runnable models found in this category right now. Try searching Hugging Face above.
+            {trUi("No runnable models found in this category right now. Try searching Hugging Face above.")}
           </p>
         )}
     </section>
@@ -1318,7 +1328,7 @@ export function ExploreView({
     )}
     {results._tag === "Searching" && <>
       {searchPickCards && <div className="mb-4">{searchPickCards}</div>}
-      <SearchStatus>Searching Hugging Face…</SearchStatus>
+      <SearchStatus>{trUi("Searching Hugging Face…")}</SearchStatus>
       <OfferedModelsSkeleton count={searchPickCards ? 2 : 3} />
     </>}
     {results._tag === "Failed" && <>
@@ -1335,7 +1345,7 @@ export function ExploreView({
           <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
             {renderOrderCaption(visibleRows.length, results.rows.length, "result")}
             <div className="flex items-center gap-1">
-              <ModelSortMenu value={sort} onChange={setSort} options={EXPLORE_SORT_OPTIONS} label="Sort results" testId="explore-sort" />
+              <ModelSortMenu value={sort} onChange={setSort} options={EXPLORE_SORT_OPTIONS} label={trUi("Sort results")} testId="explore-sort" />
               <ExploreFilterMenu filter={performanceFilter} onChange={setPerformanceFilter} testId="explore-filter" />
             </div>
           </div>
@@ -1346,22 +1356,22 @@ export function ExploreView({
             ? renderRows(visibleRows)
             : searchBackfilling
               ? <>
-                  <SearchStatus>Checking more models…</SearchStatus>
+                  <SearchStatus>{trUi("Checking more models…")}</SearchStatus>
                   <OfferedModelsSkeleton count={2} />
                 </>
               : renderFilteredEmpty(results.more, "results")}
           {visibleRows.length > 0 && (
-            results.more?._tag === "Loading" ? <div className="mt-2"><SearchStatus className="mt-4">Loading more results…</SearchStatus><OfferedModelsSkeleton count={2} /></div>
-              : results.more?._tag === "Checking" || searchBackfilling ? <div className="mt-2"><SearchStatus className="mt-4">Checking more models…</SearchStatus><OfferedModelsSkeleton count={2} /></div>
+            results.more?._tag === "Loading" ? <div className="mt-2"><SearchStatus className="mt-4">{trUi("Loading more results…")}</SearchStatus><OfferedModelsSkeleton count={2} /></div>
+              : results.more?._tag === "Checking" || searchBackfilling ? <div className="mt-2"><SearchStatus className="mt-4">{trUi("Checking more models…")}</SearchStatus><OfferedModelsSkeleton count={2} /></div>
               : results.more?._tag === "Auto"
                 ? (hasActiveFilter
-                    ? <div className="mt-3 flex justify-center"><Button variant="ghost" size="sm" onClick={results.more.onMore}>Check more results</Button></div>
+                    ? <div className="mt-3 flex justify-center"><Button variant="ghost" size="sm" onClick={results.more.onMore}>{trUi("Check more results")}</Button></div>
                     : <NextPage onReach={results.more.onMore} />)
-              : results.more?._tag === "Manual" ? <div className="mt-2 flex justify-center"><Button variant="ghost" size="sm" onClick={results.more.onMore}>{hasActiveFilter ? "Check more results" : "More results"}</Button></div>
+              : results.more?._tag === "Manual" ? <div className="mt-2 flex justify-center"><Button variant="ghost" size="sm" onClick={results.more.onMore}>{hasActiveFilter ? trUi("Check more results") : trUi("More results")}</Button></div>
               : null
           )}
         </> : results.more?._tag === "Loading" || results.more?._tag === "Checking" ? <>
-          <SearchStatus>{searchPickCards ? "Checking Hugging Face models…" : "Checking models…"}</SearchStatus>
+          <SearchStatus>{searchPickCards ? trUi("Checking Hugging Face models…") : trUi("Checking models…")}</SearchStatus>
           <OfferedModelsSkeleton count={searchPickCards ? 2 : 3} />
         </> : results.more?._tag === "Manual" ? <div>
           <p className="max-w-lg text-[13px] text-slate-500">
@@ -1369,7 +1379,7 @@ export function ExploreView({
               ? `No other models in the most downloaded Hugging Face results for “${query.trim()}” run in Magnitude yet.`
               : `No models in the most downloaded Hugging Face results for “${query.trim()}” run in Magnitude yet. ${runnableSummary(families)}`}
           </p>
-          <div className="mt-3"><Button variant="outline" size="sm" onClick={results.more.onMore}>Check more results</Button></div>
+          <div className="mt-3"><Button variant="outline" size="sm" onClick={results.more.onMore}>{trUi("Check more results")}</Button></div>
         </div> : <p className="max-w-lg text-[13px] text-slate-500">
           {searchPickCards
             ? `No other models on Hugging Face match “${query.trim()}”.`
@@ -1389,13 +1399,13 @@ export function ExploreView({
         <Input
           value={query}
           onChange={event => selectQuery(event.target.value)}
-          placeholder="Search Hugging Face for any model, quant, or finetune — or paste a link"
+          placeholder={trUi("Search Hugging Face for any model, quant, or finetune — or paste a link")}
           className="h-11 bg-white pl-10 pr-9 text-sm dark:bg-slate-850"
         />
         {query && (
           <button
             type="button"
-            aria-label="Clear search"
+            aria-label={trUi("Clear search")}
             onClick={() => selectQuery("")}
             className="absolute right-3 top-1/2 -translate-y-1/2 cursor-pointer text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
           >

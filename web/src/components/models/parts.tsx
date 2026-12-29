@@ -1,3 +1,4 @@
+import { useUiText } from "../../i18n/draft"
 import { useState, type ReactNode } from "react"
 import { Button } from "../ui/button"
 import { Skeleton } from "../ui/skeleton"
@@ -29,9 +30,10 @@ export const formatDownloads = (count: number): string => {
 }
 
 export function DownloadsCount({ count }: { count: number }) {
+  const trUi = useUiText()
   return <span title={`${count.toLocaleString()} downloads on Hugging Face in the last 30 days`} className="inline-flex items-center gap-0.5 whitespace-nowrap tabular-nums">
     <DownloadSimpleIcon aria-hidden="true" className="size-3 shrink-0" />
-    {formatDownloads(count)} / mo
+    {formatDownloads(count)}{" "}{trUi("/ mo")}
   </span>
 }
 
@@ -66,6 +68,7 @@ export function Speed({ quant }: { quant: QuantView }) {
 
 /** Context, with a quiet icon + ActionTooltip when custom or limited by this machine. */
 export function ContextText({ quant, limit, modelName }: { quant: QuantView; limit: number | null; modelName: string }) {
+  const trUi = useUiText()
   if (quant.servedContext === null) return null
   if (quant.customContext != null) {
     const tooltip = limit !== null && quant.servedContext < limit
@@ -76,7 +79,7 @@ export function ContextText({ quant, limit, modelName }: { quant: QuantView; lim
         label={tooltip}
         trigger={
           <span data-context-tip="custom" className="inline-flex items-center gap-1 whitespace-nowrap">
-            {formatContext(quant.servedContext)} context
+            {formatContext(quant.servedContext)}{" "}{trUi("context")}
             <SlidersHorizontalIcon aria-hidden="true" className="size-3 text-slate-400 dark:text-slate-500" />
           </span>
         }
@@ -90,14 +93,14 @@ export function ContextText({ quant, limit, modelName }: { quant: QuantView; lim
         label={tooltip}
         trigger={
           <span data-context-tip="hardware-limited" className="inline-flex items-center gap-1 whitespace-nowrap">
-            {formatContext(quant.servedContext)} context
+            {formatContext(quant.servedContext)}{" "}{trUi("context")}
             <WarningCircleIcon aria-hidden="true" className="size-3 text-orange-600 dark:text-orange-400" />
           </span>
         }
       />
     )
   }
-  return <span className="whitespace-nowrap">{formatContext(quant.servedContext)} context</span>
+  return <span className="whitespace-nowrap">{formatContext(quant.servedContext)}{" "}{trUi("context")}</span>
 }
 
 /** A repository's page on Hugging Face as an icon alone, beside a name that does something else when clicked. */
@@ -243,6 +246,7 @@ export function RankBadge({ rank, active = false }: { rank: number; active?: boo
  * kept on disk to save memory, where each token reads only a few rows.
  */
 export function PlacementBar({ quant }: { quant: QuantView }) {
+  const trUi = useUiText()
   const tiers = quant.placement.filter(tier => tier.bytes > 0)
   const total = tiers.reduce((sum, tier) => sum + tier.bytes, 0)
   if (total === 0) return null
@@ -278,7 +282,7 @@ export function PlacementBar({ quant }: { quant: QuantView }) {
     return undefined
   }
   return <div>
-    <p className="mb-2 text-xs font-medium text-slate-700 dark:text-slate-300">{bits ? `How ${bits} runs on your machine` : "How this model runs on your machine"}</p>
+    <p className="mb-2 text-xs font-medium text-slate-700 dark:text-slate-300">{bits ? `How ${bits} runs on your machine` : trUi("How this model runs on your machine")}</p>
     <div className="flex gap-0.5">
       {tiers.map(tier => <div key={tier.kind} className={cn("h-2 min-w-1 rounded-full", tierColor[tier.kind])} style={{ width: `${tier.bytes / total * 100}%` }} />)}
     </div>
@@ -344,6 +348,7 @@ export function visibleLadderRungs(
 export function QuantLadder({ quants, selected, recommended, owned, limit, onSelect }: {
   quants: readonly QuantView[]; selected: string | null; recommended: string | null; owned: ReadonlySet<string>; limit: number | null; onSelect: (key: string) => void
 }) {
+  const trUi = useUiText()
   const visible = visibleLadderRungs(quants, recommended, owned, selected)
   return <div className="grid gap-2" style={{ gridTemplateColumns: `repeat(${visible.length}, minmax(0, 1fr))` }}>
     {visible.map(quant => {
@@ -354,7 +359,7 @@ export function QuantLadder({ quants, selected, recommended, owned, limit, onSel
       const metric = noRoom
         ? `Needs ${formatStorageSize(quant.missingDiskBytes)} more disk`
         : quant.measuring
-          ? <span aria-label="Measuring" title="Measuring speed on this computer" className="inline-flex items-center gap-1.5 text-slate-400 dark:text-slate-500"><CircleNotchIcon className="size-3.5 motion-safe:animate-spin" /></span>
+          ? <span aria-label={trUi("Measuring")} title={trUi("Measuring speed on this computer")} className="inline-flex items-center gap-1.5 text-slate-400 dark:text-slate-500"><CircleNotchIcon className="size-3.5 motion-safe:animate-spin" /></span>
           : quant.fits && quant.speed !== null
             ? formatEstSpeed(quant.speed)
             : tightOnly && quant.tightFitContext!.speed !== null
@@ -363,12 +368,12 @@ export function QuantLadder({ quants, selected, recommended, owned, limit, onSel
       return <button key={quant.key} type="button" disabled={!selectable} onClick={() => onSelect(quant.key)} title={quant.quality ?? undefined}
         className={cn("flex min-w-0 flex-col items-start rounded-lg border px-3 py-2.5 text-left", (!selectable && !quant.measuring) && "opacity-40", active ? "border-blue-600 bg-blue-50/60 ring-1 ring-blue-600/30 dark:border-blue-400 dark:bg-slate-800" : "border-slate-200 bg-white hover:border-slate-300 dark:border-slate-750 dark:bg-slate-850")}>
         <span className="flex w-full items-center justify-between gap-1 whitespace-nowrap text-[13px] font-medium"><span>{bitWidthLabel(quant.bits) ?? quant.name}</span>
-          {owned.has(quant.key) || Boolean(quant.onThisComputer) ? <Badge>Downloaded</Badge> : recommended === quant.key && <Badge tone="blue">Best</Badge>}</span>
+          {owned.has(quant.key) || Boolean(quant.onThisComputer) ? <Badge>{trUi("Downloaded")}</Badge> : recommended === quant.key && <Badge tone="blue">{trUi("Best")}</Badge>}</span>
         <span className="w-full truncate text-[11px] text-slate-500">{quantSource(quant)}</span>
         {tightOnly ? (
           <span className="w-full truncate text-[11px] text-slate-500">Fits at {formatContext(quant.tightFitContext!.tokens)}</span>
         ) : quant.fits && quant.servedContext !== null && limit !== null && quant.servedContext < limit && (
-          <span className="w-full truncate text-[11px] text-slate-500">{formatContext(quant.servedContext)} context</span>
+          <span className="w-full truncate text-[11px] text-slate-500">{formatContext(quant.servedContext)}{" "}{trUi("context")}</span>
         )}
         <span className="mt-2.5 flex w-full items-baseline justify-between gap-2 tabular-nums">
           <span className={cn("whitespace-nowrap text-[13px] font-medium", (quant.measuring || noRoom) && "font-normal text-slate-500", noRoom && "truncate text-[11px]")}>{metric}</span>
@@ -383,6 +388,7 @@ export function QuantLadder({ quants, selected, recommended, owned, limit, onSel
 export function QuantList({ quants, selected, recommended, owned, onSelect }: {
   quants: readonly QuantView[]; selected: string | null; recommended: string | null; owned: ReadonlySet<string>; onSelect: (key: string) => void
 }) {
+  const trUi = useUiText()
   return <div className="divide-y divide-slate-200 overflow-hidden rounded-lg border border-slate-200 bg-white dark:divide-slate-750 dark:border-slate-750 dark:bg-slate-850">
     {quants.map(quant => {
       const active = selected === quant.key
@@ -397,9 +403,9 @@ export function QuantList({ quants, selected, recommended, owned, onSelect }: {
         <span className={cn("font-medium", active && "text-blue-700 dark:text-blue-400")}>{bits ?? "—"}</span>
         <span className="flex min-w-0 items-center gap-1 text-xs text-slate-500"><span className="truncate">{source}</span>{quant.repository && <RepositoryIconLink repository={quant.repository} />}</span>
         <span>
-          {owned.has(quant.key) || Boolean(quant.onThisComputer) ? <Badge>Downloaded</Badge>
-            : recommended === quant.key ? <Badge tone="blue">Best</Badge>
-            : tightOnly && <Badge>{formatContext(quant.tightFitContext!.tokens)} context</Badge>}
+          {owned.has(quant.key) || Boolean(quant.onThisComputer) ? <Badge>{trUi("Downloaded")}</Badge>
+            : recommended === quant.key ? <Badge tone="blue">{trUi("Best")}</Badge>
+            : tightOnly && <Badge>{formatContext(quant.tightFitContext!.tokens)}{" "}{trUi("context")}</Badge>}
         </span>
         <span className="whitespace-nowrap text-right text-xs tabular-nums text-slate-700 dark:text-slate-300">
           {quant.fits && quant.speed !== null
@@ -547,6 +553,7 @@ function MemoryLimitSliderRow({
   readonly onToggleGpu?: (enabled: boolean) => void
   readonly onChangeMaxGb: (next: number | null) => void
 }) {
+  const trUi = useUiText()
   const DomainIcon = domain.kind === "PhysicalDevice" ? GraphicsCardIcon : MemoryIcon
   const rangeSpan = domain.maxGb - domain.minGb
   const fillPct = rangeSpan > 0
@@ -588,21 +595,21 @@ function MemoryLimitSliderRow({
               {domain.isCustom ? (
                 <>
                   <strong className="font-semibold text-slate-900 dark:text-slate-100">
-                    {domain.configuredMaxGb} GB
+                    {domain.configuredMaxGb}{" "}{trUi("GB")}
                   </strong>
-                  <span className="text-slate-400 dark:text-slate-500"> of {domain.totalGb} GB</span>
+                  <span className="text-slate-400 dark:text-slate-500"> of {domain.totalGb}{" "}{trUi("GB")}</span>
                 </>
               ) : (
                 <>
-                  <span className="font-medium text-slate-600 dark:text-slate-300">Auto</span>
+                  <span className="font-medium text-slate-600 dark:text-slate-300">{trUi("Auto")}</span>
                   <span className="text-slate-400 dark:text-slate-500">
-                    {" "}· up to {domain.autoMaxGb} GB
+                    {" "}· up to {domain.autoMaxGb}{" "}{trUi("GB")}
                   </span>
                 </>
               )}
             </span>
           ) : (
-            <span className="text-xs text-slate-400 dark:text-slate-500">Off</span>
+            <span className="text-xs text-slate-400 dark:text-slate-500">{trUi("Off")}</span>
           )}
 
           {showGpuToggle && onToggleGpu && (
@@ -670,7 +677,7 @@ function MemoryLimitSliderRow({
                 onClick={() => onChangeMaxGb(null)}
                 className="cursor-pointer text-[11px] font-medium text-slate-500 transition-colors hover:text-slate-800 focus-visible:outline-2 focus-visible:outline-blue-500 dark:text-slate-400 dark:hover:text-slate-200"
               >
-                Auto
+                {trUi("Auto")}
               </button>
             )}
           </div>
@@ -682,6 +689,7 @@ function MemoryLimitSliderRow({
 
 /** Single-line summary of the machine for the Models page: name, memory tiers and free disk, separated by spacing. */
 export function MachineStrip({ machine, formFactor }: { machine: MachineView; formFactor?: string }) {
+  const trUi = useUiText()
   const active = activeMachineGpus(machine)
   const several = machine.gpus.length > 1
   const pooledBytes = active.reduce((sum, gpu) => sum + gpu.memoryBytes, 0)
@@ -703,10 +711,10 @@ export function MachineStrip({ machine, formFactor }: { machine: MachineView; fo
       ? null
       : `${active.length} of ${machine.gpus.length} GPUs`
     : chipDetail
-  return <div aria-label={`Your machine: ${machine.name}`} className="mb-5 flex flex-wrap items-center gap-x-5 gap-y-1.5 text-xs text-slate-500">
+  return <div data-ui-region="your-machine" aria-label={`Your machine: ${machine.name}`} className="mb-5 flex flex-wrap items-center gap-x-5 gap-y-1.5 text-xs text-slate-500">
     <span className="inline-flex min-w-0 items-center gap-1.5">
       <DeviceIcon aria-hidden="true" className="size-3.5 shrink-0 text-slate-400 dark:text-slate-500" />
-      <span>Your machine:</span>
+      <span>{trUi("Your machine:")}</span>
       <span className="truncate font-medium text-slate-700 dark:text-slate-200">{machine.name}</span>
       {subtitle && <span className="truncate text-slate-500">{subtitle}</span>}
     </span>
@@ -728,6 +736,7 @@ export function MachineCard({
   gpuPicker?: MachineGpuPickerProps
   memoryLimits?: MachineMemoryLimitsProps
 }) {
+  const trUi = useUiText()
   const [drawerOpen, setDrawerOpen] = useState(
     memoryLimits?.defaultExpanded ?? gpuPicker?.defaultExpanded ?? false,
   )
@@ -767,7 +776,7 @@ export function MachineCard({
       <div className="flex min-w-52 flex-1 items-start gap-4">
         {machine.photo && <MachinePhoto photo={machine.photo} />}
         <div className="min-w-0 flex-1">
-          <h2 className="font-heading text-base font-semibold leading-snug">Your machine</h2>
+          <h2 className="font-heading text-base font-semibold leading-snug">{trUi("Your machine")}</h2>
           <p className="mt-1 truncate text-[13px] text-slate-700 dark:text-slate-300">
             {machine.name}
             {subtitle && <span className="text-slate-500"> · {subtitle}</span>}
@@ -784,13 +793,13 @@ export function MachineCard({
                     onClick={() => setDrawerOpen(value => !value)}
                     className="inline-flex shrink-0 cursor-pointer items-center gap-0.5 whitespace-nowrap font-medium text-slate-700 transition-colors hover:text-slate-900 hover:underline underline-offset-2 focus-visible:outline-2 focus-visible:outline-blue-500 dark:text-slate-300 dark:hover:text-slate-100"
                   >
-                    <span>Manage</span>
+                    <span>{trUi("Manage")}</span>
                     <CaretDownIcon aria-hidden="true" className={cn("size-3 transition-transform", drawerOpen && "rotate-180")} />
                   </button>
                   {pending && (
                     <span role="status" aria-live="polite" className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap text-blue-600 dark:text-blue-400">
                       <CircleNotchIcon aria-hidden="true" className="size-3 shrink-0 motion-safe:animate-spin" />
-                      <span>Updating…</span>
+                      <span>{trUi("Updating…")}</span>
                     </span>
                   )}
                 </>
@@ -840,19 +849,19 @@ export function MachineCard({
 
         {!drawerOpen && memoryLimits.error && (
           <div className="border-t border-slate-200 px-5 py-3 dark:border-slate-750">
-            <ErrorNotice title="Memory limits couldn’t be updated" description={memoryLimits.error} />
+            <ErrorNotice title={trUi("Memory limits couldn’t be updated")} description={memoryLimits.error} />
           </div>
         )}
 
         {drawerOpen && (
           <div className="space-y-4 border-t border-slate-200/80 bg-slate-50/50 px-5 py-4 dark:border-slate-750/80 dark:bg-slate-900/25">
             {memoryLimits.error && (
-              <ErrorNotice title="Memory limits couldn’t be updated" description={memoryLimits.error} />
+              <ErrorNotice title={trUi("Memory limits couldn’t be updated")} description={memoryLimits.error} />
             )}
 
             <div className="flex items-center justify-between gap-2">
               <span className="text-xs text-slate-500 dark:text-slate-400">
-                Max memory Magnitude can use for models
+                {trUi("Max memory Magnitude can use for models")}
               </span>
               {memoryLimits.customized ? (
                 <button
@@ -861,12 +870,12 @@ export function MachineCard({
                   onClick={memoryLimits.onResetToAuto}
                   className="cursor-pointer text-xs font-medium text-slate-500 transition-colors hover:text-slate-900 focus-visible:outline-2 focus-visible:outline-blue-500 dark:text-slate-400 dark:hover:text-slate-100"
                 >
-                  Reset to Auto
+                  {trUi("Reset to Auto")}
                 </button>
               ) : memoryLimits.justSaved ? (
                 <span className="inline-flex items-center gap-1 text-xs font-medium text-green-600 dark:text-green-400">
                   <CheckIcon className="size-3.5" />
-                  Saved
+                  {trUi("Saved")}
                 </span>
               ) : null}
             </div>
@@ -898,7 +907,7 @@ export function MachineCard({
                   title={
                     memoryLimits.loadedModelName
                       ? `Applying new limits will stop ${memoryLimits.loadedModelName}.`
-                      : "Applies to the next loaded model."
+                      : trUi("Applies to the next loaded model.")
                   }
                 >
                   {memoryLimits.loadedModelName ? (
@@ -908,7 +917,7 @@ export function MachineCard({
                         className="size-3.5 shrink-0 text-orange-600 dark:text-orange-400"
                       />
                       <span className="min-w-0 truncate text-slate-600 dark:text-slate-300">
-                        Applying stops{" "}
+                        {trUi("Applying stops")}{" "}
                         <strong className="font-medium text-slate-900 dark:text-slate-100">
                           {memoryLimits.loadedModelName}
                         </strong>
@@ -916,7 +925,7 @@ export function MachineCard({
                     </>
                   ) : (
                     <span className="min-w-0 truncate text-slate-500 dark:text-slate-400">
-                      Applies to the next loaded model.
+                      {trUi("Applies to the next loaded model.")}
                     </span>
                   )}
                 </div>
@@ -927,13 +936,13 @@ export function MachineCard({
                     disabled={memoryLimits.pending}
                     onClick={memoryLimits.onCancelDraft}
                   >
-                    Cancel
+                    {trUi("Cancel")}
                   </Button>
                   <Button size="sm" disabled={memoryLimits.pending} onClick={memoryLimits.onApply}>
                     {memoryLimits.pending ? (
                       <>
                         <CircleNotchIcon className="motion-safe:animate-spin" />
-                        Applying…
+                        {trUi("Applying…")}
                       </>
                     ) : (
                       "Apply"
@@ -948,19 +957,19 @@ export function MachineCard({
     )}
     {!memoryLimits && several && gpuPicker && !drawerOpen && pickerError && (
       <div className="border-t border-slate-200 px-5 py-3 dark:border-slate-750">
-        <ErrorNotice title="GPU selection couldn’t be updated" description={pickerError} />
+        <ErrorNotice title={trUi("GPU selection couldn’t be updated")} description={pickerError} />
       </div>
     )}
     {!memoryLimits && several && gpuPicker && drawerOpen && (
       <div className="space-y-3 border-t border-slate-200 bg-slate-50/40 px-5 py-3.5 dark:border-slate-750 dark:bg-slate-900/25">
-        {pickerError && <ErrorNotice title="GPU selection couldn’t be updated" description={pickerError} />}
+        {pickerError && <ErrorNotice title={trUi("GPU selection couldn’t be updated")} description={pickerError} />}
         <div className="flex items-center justify-between gap-4">
           <div>
-            <p className="text-[13px] font-medium text-slate-800 dark:text-slate-200">Automatic</p>
-            <p className="text-xs text-slate-500">Use all compatible GPUs and split models automatically based on memory and speed.</p>
+            <p className="text-[13px] font-medium text-slate-800 dark:text-slate-200">{trUi("Automatic")}</p>
+            <p className="text-xs text-slate-500">{trUi("Use all compatible GPUs and split models automatically based on memory and speed.")}</p>
           </div>
           <Switch
-            aria-label="Automatic GPU selection"
+            aria-label={trUi("Automatic GPU selection")}
             checked={gpuPicker.mode === "automatic"}
             disabled={pending}
             onCheckedChange={checked => gpuPicker.onModeChange(checked ? "automatic" : "custom")}
@@ -968,11 +977,11 @@ export function MachineCard({
         </div>
         <div className="space-y-1.5">
           <div className="flex items-center justify-between gap-2 px-0.5 text-[11px] text-slate-500">
-            <span className="font-medium uppercase tracking-wide">Detected GPUs</span>
+            <span className="font-medium uppercase tracking-wide">{trUi("Detected GPUs")}</span>
             {pending
               ? <span role="status" aria-live="polite" className="inline-flex items-center gap-1 text-blue-600 dark:text-blue-400">
                   <CircleNotchIcon aria-hidden="true" className="size-3 shrink-0 motion-safe:animate-spin" />
-                  <span>Updating GPU selection…</span>
+                  <span>{trUi("Updating GPU selection…")}</span>
                 </span>
               : link && active.length > 1 && <span>Connected via {link}</span>}
           </div>
@@ -987,17 +996,17 @@ export function MachineCard({
                   <GraphicsCardIcon className="size-4 shrink-0 text-slate-400" />
                   <div className="min-w-0">
                     <p className={cn("truncate text-[13px] font-medium", checked ? "text-slate-800 dark:text-slate-200" : "text-slate-400 dark:text-slate-500")}>
-                      GPU {index + 1} · {gpu.name}
+                      {trUi("GPU")}{" "}{index + 1} · {gpu.name}
                     </p>
                     <p className="text-xs text-slate-500">
-                      {formatMemoryCapacity(gpu.memoryBytes)} VRAM
+                      {formatMemoryCapacity(gpu.memoryBytes)}{" "}{trUi("VRAM")}
                       {gpu.backend ? ` · ${gpu.backend}` : ""}
                       {gpu.unavailableReason && <span className="text-orange-700 dark:text-orange-300"> · {gpu.unavailableReason}</span>}
                     </p>
                   </div>
                 </div>
                 {gpuPicker.mode === "automatic"
-                  ? <span className="text-xs font-medium text-slate-500 dark:text-slate-400">{unavailable ? "Not used" : "Active"}</span>
+                  ? <span className="text-xs font-medium text-slate-500 dark:text-slate-400">{unavailable ? trUi("Not used") : trUi("Active")}</span>
                   : <Switch
                       aria-label={`Use GPU ${index + 1} (${gpu.name})`}
                       checked={checked}
@@ -1010,10 +1019,10 @@ export function MachineCard({
         </div>
         {gpuPicker.mode === "automatic" && heterogeneous && <p className="flex items-start gap-1.5 text-xs text-slate-500">
           <InfoIcon aria-hidden="true" className="mt-0.5 size-3.5 shrink-0 text-slate-400" />
-          <span>Mismatched GPUs are balanced automatically. Faster or larger GPUs take a larger share of each model.</span>
+          <span>{trUi("Mismatched GPUs are balanced automatically. Faster or larger GPUs take a larger share of each model.")}</span>
         </p>}
         {gpuPicker.mode === "custom" && <p className="text-xs text-slate-500">
-          Toggle individual GPUs on or off. Model fit and speed estimates update immediately for your selected GPUs.
+          {trUi("Toggle individual GPUs on or off. Model fit and speed estimates update immediately for your selected GPUs.")}
         </p>}
       </div>
     )}
@@ -1057,10 +1066,11 @@ export function ModelCardShell({ lab, title, badge, note, detail, quant, sizeLab
 
 /** A catalog model's drafter withheld so the quant fits on this machine: quiet note + tooltip instead of vanishing. */
 export function WithheldCatalogDrafter({ method, fits, note }: { method: string; fits: boolean; note?: string | null }) {
+  const trUi = useUiText()
   const tooltip = note ?? `${method} drafter is turned off because this model only fits on your machine without it.`
   return <span className="inline-flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400" title={tooltip}>
     <LightningIcon weight="fill" aria-hidden="true" className="size-3.5 text-slate-400 dark:text-slate-500" />
-    <span>{method} drafter off</span>
-    <span className="text-slate-400 dark:text-slate-500">· {fits ? "only fits without it" : "doesn’t fit with it"}</span>
+    <span>{method}{" "}{trUi("drafter off")}</span>
+    <span className="text-slate-400 dark:text-slate-500">· {fits ? trUi("only fits without it") : trUi("doesn’t fit with it")}</span>
   </span>
 }

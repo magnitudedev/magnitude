@@ -74,4 +74,23 @@ describe("language preferences", () => {
     i18n.setLanguagePreference("ko")
     expect(document.documentElement.lang).toBe("ko")
   })
+
+  it("updates a real composer alert in place without changing the raw service message or its action", async () => {
+    const { i18n } = await setup(["en-US"])
+    const { ComposerAlert } = await import("../components/chat/composer-alert")
+    const onDismiss = vi.fn()
+    const raw = "Access denied: C:\\test\\model.gguf"
+    let root: ReturnType<typeof create>
+    await act(async () => { root = create(<ComposerAlert text={raw} onDismiss={onDismiss} />) })
+    expect(root!.root.findByType("button").props["aria-label"]).toBe("Dismiss notice")
+    await act(async () => { i18n.setLanguagePreference("ko") })
+    expect(root!.root.findByType("button").props["aria-label"]).toBe("알림 닫기")
+    expect(root!.root.findByType("span").children).toEqual([raw])
+    root!.root.findByType("button").props.onClick()
+    expect(onDismiss).toHaveBeenCalledTimes(1)
+    await act(async () => { i18n.setLanguagePreference("en") })
+    expect(root!.root.findByType("button").props["aria-label"]).toBe("Dismiss notice")
+    await act(async () => { root!.unmount() })
+  })
+
 })
