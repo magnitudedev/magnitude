@@ -55,6 +55,10 @@ pub trait ElasticBank {
         false
     }
 
+    fn host_holds_whole(&self) -> bool {
+        false
+    }
+
     /// Starve the bank's host for `duration` from now: its pulse does not
     /// beat and no answer is written meanwhile, so a step's waits that spin
     /// then end before their answers (a test's). Whether it has a host to

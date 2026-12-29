@@ -395,6 +395,10 @@ impl ElasticBank for ServedBank {
         self.bank.all_whole_published()
     }
 
+    fn host_holds_whole(&self) -> bool {
+        self.bank.host_slots() >= self.bank.plan.max_slots()
+    }
+
     #[cfg(test)]
     fn starve(&self, duration: std::time::Duration) -> bool {
         self.bank.starve(duration);
