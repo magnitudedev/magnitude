@@ -29,6 +29,11 @@ pub struct LoadPools {
     pub recurrent: Option<seismic::Pool>,
     pub records: Option<Vec<seismic::Pool>>,
     pub host: Option<Vec<seismic::Pool>>,
+    /// True when `state` / `recurrent` were opened via [`Self::open_sharded_at`]
+    /// using growing `CommittedKind::StateTables` charges so `MeshStateStore`
+    /// and `ShardedDrafterRuntime` can reuse them directly without opening
+    /// duplicate pools.
+    pub(crate) sharded_growing_state: bool,
 }
 
 impl LoadPools {
@@ -68,7 +73,7 @@ impl LoadPools {
             target_state.recurrent_granule,
         )?;
         let Some(plan) = execution.load().expert_bank() else {
-            return Ok(Self { state, recurrent, records: None, host: None });
+            return Ok(Self { state, recurrent, records: None, host: None, sharded_growing_state: false });
         };
         let records = ledgers.open_records_pools_at(
             reading,
@@ -87,7 +92,94 @@ impl LoadPools {
                 )
             })
             .transpose()?;
-        Ok(Self { state, recurrent, records: Some(records), host })
+        Ok(Self { state, recurrent, records: Some(records), host, sharded_growing_state: false })
+    }
+
+    /// Open pools for a sharded multi-GPU rank (`ShardedMeshExecutor`):
+    /// opens `state` and `recurrent` through `ledgers.growing_charges(...,
+    /// CommittedKind::StateTables)` (shared directly by `MeshStateStore`,
+    /// `ShardedDrafterRuntime`, and non-banked `StoredSlots::Whole` without
+    /// opening duplicate `PoolClass::HistoryState` / `RecurrentState` pools)
+    /// and opens banked `records` / `host` pools identically to [`Self::open_at`].
+    pub fn open_sharded_at(
+        device: &Device,
+        ledgers: &crate::memory::ledger::DeviceLedgers,
+        reading: Option<&crate::memory::ledger::DeviceReading>,
+        execution: &crate::planning::ExecutionPlan,
+    ) -> Result<Self, crate::memory::ledger::OpenPoolError> {
+        use crate::memory::ledger::{CommittedKind, OpenPoolError};
+        let target_state = execution.resources().target_state();
+        let allocations = device.native_allocations();
+        let state_charges = ledgers.growing_charges(device, CommittedKind::StateTables);
+        let pool_charges = seismic::PoolCharges::one(&state_charges);
+        let history_block = seismic::block_bytes(seismic::BlockSizing {
+            granule: target_state.granule,
+            allocations,
+        })
+        .map_err(|e| OpenPoolError::Internal(format!("size sharded KV pool block: {e:?}")))?;
+        let state = seismic::Pool::open(
+            &pool_charges,
+            seismic::Contract::DeviceOnly,
+            target_state.granule,
+            history_block.bytes,
+        )
+        .map_err(|e| OpenPoolError::Internal(format!("open sharded KV pool: {e}")))?;
+        let recurrent = match target_state.recurrent_granule {
+            Some(rec_granule) => {
+                let rec_block = seismic::block_bytes(seismic::BlockSizing {
+                    granule: rec_granule,
+                    allocations,
+                })
+                .map_err(|e| {
+                    OpenPoolError::Internal(format!("size sharded recurrent pool block: {e:?}"))
+                })?;
+                Some(
+                    seismic::Pool::open(
+                        &pool_charges,
+                        seismic::Contract::DeviceOnly,
+                        rec_granule,
+                        rec_block.bytes,
+                    )
+                    .map_err(|e| {
+                        OpenPoolError::Internal(format!("open sharded recurrent pool: {e}"))
+                    })?,
+                )
+            }
+            None => None,
+        };
+        let Some(plan) = execution.load().expert_bank() else {
+            return Ok(Self {
+                state,
+                recurrent,
+                records: None,
+                host: None,
+                sharded_growing_state: true,
+            });
+        };
+        let records = ledgers.open_records_pools_at(
+            reading,
+            device,
+            plan.bank_contract(),
+            plan.granules(),
+        )?;
+        let host = plan
+            .tiered()
+            .then(|| {
+                ledgers.open_records_pools_at(
+                    reading,
+                    device,
+                    plan.lent_contract(BankTier::Host),
+                    plan.granules(),
+                )
+            })
+            .transpose()?;
+        Ok(Self {
+            state,
+            recurrent,
+            records: Some(records),
+            host,
+            sharded_growing_state: true,
+        })
     }
 }
 

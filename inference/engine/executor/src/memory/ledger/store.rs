@@ -975,6 +975,28 @@ impl DeviceLedgers {
         Ok(MeasurementCharges { charges, _held: held })
     }
 
+    /// Open a growing committed entry of `kind` in each store `device` reaches
+    /// and wrap them in [`seismic::Charges`]. Allocations made through the
+    /// returned charges are tracked on the store's ledger (including `--vram-max`
+    /// enforcement) and released automatically as allocations drop.
+    ///
+    /// # Panics
+    /// Where `device` reaches a store these ledgers do not keep.
+    pub fn growing_charges(
+        &self,
+        device: &seismic::Device,
+        kind: CommittedKind,
+    ) -> seismic::Charges {
+        device.charges(|store| {
+            let ledger = self.keeping(store).unwrap_or_else(|| {
+                panic!(
+                    "invariant violated: device reaches {store:?}, a store its ledgers do not keep"
+                )
+            });
+            Arc::new(ledger.growing(kind))
+        })
+    }
+
     /// Mint temporary non-yielding [`seismic::Charges`] for bounded transient
     /// allocations (such as idle-boundary rehome wave-copy scratch or
     /// `<= 16 MiB` disk import upload buffers) whose backing tensors drop
