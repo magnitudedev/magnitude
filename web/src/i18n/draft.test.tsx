@@ -125,3 +125,19 @@ it("localizes upload limits without changing user filenames or acceptance rules"
     .toEqual(Option.some(name + "의 크기가 이미지 최대 용량인 8 MB를 초과하여 첨부하지 않았습니다."))
   expect(uploadProblem([], { name, size: 10, image: true }, tr)).toEqual(Option.none())
 })
+it("localizes structured tool activity and keeps command and diagnostic data unmodified", async () => {
+  const { i18n } = await setup(["ko-KR"])
+  const { toolLine, thoughtLabel } = await import("@magnitudedev/client-common")
+  const { Option } = await import("effect")
+  const tr = i18n.sharedUiText((source, params) => i18n.translateUi("ko", source, params))
+  const command = "echo {literal}"
+  const line = toolLine({ id: "test" as never, name: "shell", input: JSON.stringify({ command }), started: Option.some(0), end: Option.none() }, tr)
+  expect(line.label).toBe("실행 중")
+  expect(Option.getOrThrow(line.target)).toBe(command)
+  expect(line.kind).toBe("shell")
+  expect(thoughtLabel(500, false, tr)).toBe("1초 미만 추론함")
+  const path = "/synthetic/{name}.txt"
+  const read = toolLine({ id: "test-read" as never, name: "read", input: JSON.stringify({ path }), started: Option.some(0), end: Option.none() }, tr)
+  expect(read.label).toBe("읽는 중")
+  expect(Option.getOrThrow(read.path)).toBe(path)
+})
