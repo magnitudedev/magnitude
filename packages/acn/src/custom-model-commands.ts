@@ -54,6 +54,7 @@ import {
   type ModelId,
   type ModelLocation,
   type ModelLocationError,
+  type SamplingDefaults,
 } from "@magnitudedev/acn-protocol"
 import { formatContextArgument } from "@magnitudedev/utils"
 import {
@@ -70,6 +71,7 @@ import {
   addedModel,
   configuredContextChoice,
   configuredDrafter,
+  configuredSamplingDefaults,
   CustomModels,
   drafterSettingReference,
   isHidden,
@@ -77,6 +79,7 @@ import {
   withContextChoice,
   withDrafterChoice,
   withLocationEnabled,
+  withSamplingDefaults,
 } from "./custom-models"
 import { CustomModelReconciler } from "./custom-model-reconciler"
 import {
@@ -160,6 +163,13 @@ export interface CustomModelCommandsApi {
     modelId: ModelId,
     context: ContextChoice,
   ) => Effect.Effect<{ readonly context: ContextChoice }, CustomModelMutationError>
+  readonly getModelSampling: (
+    modelId: ModelId,
+  ) => Effect.Effect<{ readonly sampling: SamplingDefaults }, CustomModelMutationError>
+  readonly setModelSampling: (
+    modelId: ModelId,
+    sampling: SamplingDefaults,
+  ) => Effect.Effect<{ readonly sampling: SamplingDefaults }, CustomModelMutationError>
   readonly hide: (modelId: ModelId) => Effect.Effect<void, LocalModelMutationFailed>
   readonly unhide: (modelId: ModelId) => Effect.Effect<void, LocalModelMutationFailed>
   readonly addFolder: (path: string) => Effect.Effect<void, ModelLocationError>
@@ -978,10 +988,60 @@ export const makeCustomModelCommandsLive = (
         })
       }
       const requestedContext = Option.getOrElse(context, (): ContextChoice => ({ _tag: "Auto" }))
-      const candidateProjector = Option.isSome(inspection.projector) ? { projector: inspection.projector.value } : {}
+      if (requestedContext._tag === "Auto" && !force) {
+        if (assessment === undefined) {
+          return yield* new LocalModelMutationFailed({
+            code: "assessment_failed",
+            message: `Magnitude couldn't assess ${selected.label} on this computer. Download it anyway with --force.`,
+            retryable: true,
+          })
+        }
+        if (assessment._tag === "DoesNotFit") {
+          return yield* new ModelVersionNotRunnable({
+            reference,
+            version: selected.label,
+            verdict: {
+              _tag: "DoesNotFit",
+              deficitBytes: assessment.deficitBytes,
+              tightFitContextTokens: Option.map(assessment.tightFitContext, ({ tokens }) => tokens),
+            },
+          })
+        }
+      }
+      const existing = Option.flatMap(selected.onThisComputer, Schema.decodeUnknownOption(ModelIdSchema))
+      const modelId = Option.getOrElse(existing, () => selected.modelId)
+      const hfId = Option.orElse(
+        Option.flatMap(existing, Schema.decodeUnknownOption(HuggingFaceFormModelIdSchema)),
+        () => Schema.decodeUnknownOption(HuggingFaceFormModelIdSchema)(selected.modelId),
+      )
+      if (Option.isNone(hfId)) {
+        return yield* new InvalidModelReference({ reference, message: "Selected version does not have a Hugging Face ID." })
+      }
+      const candidate = {
+        _tag: "Candidate",
+        source,
+        files: selected.files,
+        ...(Option.isSome(inspection.projector) ? { projector: inspection.projector.value } : {}),
+        ...(requestedContext._tag === "Fixed" ? { context: requestedContext } : {}),
+      } satisfies DrafterTarget
+      const target: DrafterTarget = Option.isSome(existing) ? { _tag: "Model", modelId } : candidate
+      const chosen = yield* (drafter._tag === "Auto" && force
+        ? chooseDrafter(target, drafter).pipe(
+            Effect.catchIf(
+              (error) => error._tag === "ModelSourceUnavailable" && error.reason !== "ServiceUnreachable",
+              (error) => Effect.logWarning(
+                `Skipping automatic drafter selection for ${reference} (--force): ${error.message}`,
+              ).pipe(Effect.as(Option.none<DrafterCandidate>())),
+            ),
+          )
+        : chooseDrafter(target, drafter))
       if (requestedContext._tag === "Fixed") {
+        const selectedDrafter = Option.getOrUndefined(chosen)
+        const candidateDrafter = selectedDrafter?.verdict._tag === "Bound"
+          ? { drafter: { reference: selectedDrafter.reference, method: selectedDrafter.verdict.method } }
+          : {}
         const { rungsResponse, matched } = yield* resolveContextRung(
-          { _tag: "Candidate", source, files: selected.files, ...candidateProjector },
+          { ...candidate, ...candidateDrafter },
           requestedContext.tokens,
           { allowUnfit: force },
         )
@@ -996,51 +1056,7 @@ export const makeCustomModelCommandsLive = (
             },
           })
         }
-      } else if (assessment === undefined && !force) {
-        return yield* new LocalModelMutationFailed({
-          code: "assessment_failed",
-          message: `Magnitude couldn't assess ${selected.label} on this computer. Download it anyway with --force.`,
-          retryable: true,
-        })
-      } else if (assessment?._tag === "DoesNotFit" && !force) {
-        return yield* new ModelVersionNotRunnable({
-          reference,
-          version: selected.label,
-          verdict: {
-            _tag: "DoesNotFit",
-            deficitBytes: assessment.deficitBytes,
-            tightFitContextTokens: Option.map(assessment.tightFitContext, ({ tokens }) => tokens),
-          },
-        })
       }
-      const existing = Option.flatMap(selected.onThisComputer, Schema.decodeUnknownOption(ModelIdSchema))
-      const modelId = Option.getOrElse(existing, () => selected.modelId)
-      const hfId = Option.orElse(
-        Option.flatMap(existing, Schema.decodeUnknownOption(HuggingFaceFormModelIdSchema)),
-        () => Schema.decodeUnknownOption(HuggingFaceFormModelIdSchema)(selected.modelId),
-      )
-      if (Option.isNone(hfId)) {
-        return yield* new InvalidModelReference({ reference, message: "Selected version does not have a Hugging Face ID." })
-      }
-      const target: DrafterTarget = Option.isSome(existing)
-        ? { _tag: "Model", modelId }
-        : {
-            _tag: "Candidate",
-            source,
-            files: selected.files,
-            ...candidateProjector,
-            ...(requestedContext._tag === "Fixed" ? { context: requestedContext } : {}),
-          }
-      const chosen = yield* (drafter._tag === "Auto" && force
-        ? chooseDrafter(target, drafter).pipe(
-            Effect.catchIf(
-              (error) => error._tag === "ModelSourceUnavailable" && error.reason !== "ServiceUnreachable",
-              (error) => Effect.logWarning(
-                `Skipping automatic drafter selection for ${reference} (--force): ${error.message}`,
-              ).pipe(Effect.as(Option.none<DrafterCandidate>())),
-            ),
-          )
-        : chooseDrafter(target, drafter))
       const added = Option.isSome(existing)
         ? Option.none()
         : Option.some([hfId.value, {
@@ -1104,6 +1120,23 @@ export const makeCustomModelCommandsLive = (
         withContextChoice(config, modelId, context)] as const))
       yield* settle
       return { context }
+    }).pipe(Effect.catchAll(toMutation)),
+
+    getModelSampling: (requested) => Effect.gen(function* () {
+      const row = yield* rowFor(requested)
+      if (Option.isNone(row)) return yield* notFound(requested)
+      const config = yield* customModels.get
+      return { sampling: configuredSamplingDefaults(config, row.value.modelId) }
+    }).pipe(Effect.catchAll(toMutation)),
+
+    setModelSampling: (requested, sampling) => Effect.gen(function* () {
+      const row = yield* rowFor(requested)
+      if (Option.isNone(row)) return yield* notFound(requested)
+      const modelId = row.value.modelId
+      yield* customModels.modify((config) => Effect.succeed([undefined,
+        withSamplingDefaults(config, modelId, sampling)] as const))
+      yield* reconciler.push
+      return { sampling }
     }).pipe(Effect.catchAll(toMutation)),
 
     hide: (requested) => Effect.gen(function* () {

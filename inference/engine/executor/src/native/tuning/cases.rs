@@ -193,6 +193,8 @@ pub(crate) struct DenseExpandTuning {
     pub epsilon: f32,
     /// When true, inputs are already normalized (`PT = 1, NM = 0`).
     pub pre_normed: bool,
+    /// Static `RHT` mode fused into `dense_expand` (`0` = none).
+    pub rht: u64,
 }
 
 pub(crate) struct DenseExpandCase {
@@ -206,6 +208,7 @@ pub(crate) struct DenseExpandCase {
     gate_bound: Tensor,
     up_bound: Tensor,
     glu_limit: Tensor,
+    rht: Tensor,
     epsilon: f32,
     function: i32,
 }
@@ -264,6 +267,7 @@ impl EntryTuning for DenseExpandTuning {
             ("GS", scale_extent(inputs, &self.scopes, self.gate_kind)?),
             ("US", scale_extent(inputs, &self.scopes, self.up_kind)?),
             ("LB", crate::operators::glu_limit_word(self.limit)),
+            ("RHT", self.rht),
         ];
         statics.extend(packing_statics(
             inputs,
@@ -318,6 +322,7 @@ impl EntryTuning for DenseExpandTuning {
                     gate_bound: inputs.bound(scope, self.gate_kind)?,
                     up_bound: inputs.bound(scope, self.up_kind)?,
                     glu_limit: inputs.i32s(&[0, crate::operators::glu_limit_word(self.limit)], &[])?,
+                    rht: inputs.i32s(&[0, self.rht], &[])?,
                     gate,
                     epsilon: self.epsilon,
                     function: self.function,
@@ -340,6 +345,7 @@ impl EntryTuning for DenseExpandTuning {
             gate_bound: &case.gate_bound,
             up_bound: &case.up_bound,
             glu_limit: &case.glu_limit,
+            rht: &case.rht,
         }
     }
 

@@ -225,6 +225,7 @@ const makeApplicationSession = Effect.gen(function* () {
     retryService,
     readAppearance: host.appearance.read,
     saveAppearance: (preference: AppearancePreference) => host.appearance.save(preference),
+    zoom: host.zoom,
     clientWindow: host.window,
     openPathDialog: Option.map(host.shell, shell => shell.chooseOpenPath),
     notifyDesktop,

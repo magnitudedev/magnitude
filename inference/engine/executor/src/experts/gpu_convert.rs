@@ -1,5 +1,5 @@
 //! Non-spinning GPU-side prefill expert conversion (`routed_round` on
-//! `NativeQueue::Fill`) for discrete CUDA (`Placer::Tier`, `tier_copy_dma`).
+//! a `Transfer` stream) for discrete CUDA (`Placer::Tier`, `tier_copy_dma`).
 //!
 //! Converts cold NVMe conveyor reads (`ConveyorCarrier::HostTier`, host-pinned)
 //! directly into dynamic `ScratchRing` VRAM slots using the already-attested
@@ -10,10 +10,11 @@
 use crate::experts::Words;
 use crate::planning::{ExpertBankPlan, RecordTensors};
 use magnitude_kernels::{constants, routed_round};
-use seismic::{Charges, Device, Element, NativeGraphCompletion, NativeGraphPlan, NativeGraphSlot, NativeKernel, NativePort, NativeQueue, Tensor, Transfer, TransferItem, TransferRun, TransferSync};
+use seismic::{Charges, Device, Element, NativeGraphPlan, NativeGraphSlot, NativeKernel, NativePort, NativeQueue, Tensor, Transfer, TransferItem, TransferRun, TransferSync};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 /// One batch of cold experts to convert on the GPU from host-pinned conveyor
 /// records into dynamic `ScratchRing` VRAM slots.
@@ -41,7 +42,7 @@ pub(in crate::experts) trait PrefillConverter: Send + Sync {
     fn max_batch(&self, layer: usize) -> usize;
 
     /// Try to enqueue `batch` asynchronously for non-spinning submission on
-    /// `NativeQueue::Fill` (zero CUDA driver calls inside `no_blocking_allocation`).
+    /// a `Transfer` stream (zero CUDA driver calls inside `no_blocking_allocation`).
     /// - `Ok(None)`: all double-buffered converter slots are busy; caller retries
     ///   after an in-flight batch settles.
     /// - `Ok(Some(completion))`: enqueued; caller MUST keep every
@@ -161,7 +162,7 @@ struct PendingSubmit {
     h2d_pairs: Vec<(u32, u32)>,
     in_use: Arc<AtomicBool>,
     /// Single-owner physical VRAM raw-staging slot lease shared across ALL
-    /// compiled plans (released only after `Fill` completion succeeds; stays
+    /// compiled plans (released only after the conversion completes; stays
     /// quarantined on error after H2D enqueue).
     stage_in_use: Option<Arc<AtomicBool>>,
     submitted: Arc<AtomicBool>,
@@ -171,7 +172,7 @@ struct PendingSubmit {
 }
 
 struct PendingWait {
-    completion: NativeGraphCompletion,
+    sync: TransferSync,
     in_use: Arc<AtomicBool>,
     stage_in_use: Option<Arc<AtomicBool>>,
     done: Arc<AtomicBool>,
@@ -183,6 +184,7 @@ struct ConverterState {
     /// Dedicated H2D Copy Engine queue isolated from `Copies` (`LINK_D2H`
     /// warming) so raw H2D and converted D2H run full-duplex on PCIe.
     h2d_transfer: Option<Transfer>,
+    round_transfer: Transfer,
     /// Single owner of the `CONVERTER_SLOTS` physical VRAM raw-staging halves
     /// shared across ALL compiled plans so two plans can NEVER alias the same
     /// VRAM staging range.
@@ -307,7 +309,7 @@ fn compile_round_plan(
 
     let compiled = Arc::new(
         graph
-            .seal()
+            .seal_launched()
             .map_err(|err| format!("seal gpu prefill routed_round: {err}"))?,
     );
     let mut slots = Vec::with_capacity(CONVERTER_SLOTS);
@@ -410,8 +412,8 @@ fn compile_round_plan(
 }
 
 /// Real CUDA `PrefillConverter` backed by the attested `routed_round` kernel
-/// launched non-spinning on `NativeQueue::Fill`. Dedicated submit & wait
-/// threads execute `submit_signaled()` and `completion.wait()` strictly outside
+/// launched non-spinning on a `Transfer` stream. Dedicated submit & wait
+/// threads execute `submit_on_transfer()` and `sync.wait()` strictly outside
 /// `residency` and `no_blocking_allocation` scopes and push-wake `Events`.
 pub(in crate::experts) struct CudaPrefillConverter {
     state: Arc<ConverterState>,
@@ -438,6 +440,8 @@ impl CudaPrefillConverter {
             ),
             None => None,
         };
+        let round_transfer = Transfer::new(&device)
+            .map_err(|err| format!("gpu prefill round transfer queue: {err}"))?;
         let mut plan_by_key: HashMap<(usize, u64, u64), usize> = HashMap::new();
         let mut plans: Vec<CompiledRoundPlan> = Vec::new();
         let mut layers: Vec<LayerRoundBinding> = Vec::with_capacity(plan.layers().len());
@@ -555,6 +559,7 @@ impl CudaPrefillConverter {
         let state = Arc::new(ConverterState {
             device,
             h2d_transfer,
+            round_transfer,
             stage_in_use,
             plans,
             layers,
@@ -563,10 +568,13 @@ impl CudaPrefillConverter {
         let wait_events = events.clone();
         let _wait_thread = seismic::threads::spawn("gpu-prefill-wait", move || {
             while let Ok(pending) = wait_rx.recv() {
-                let outcome = pending
-                    .completion
-                    .wait()
-                    .map_err(|err| format!("gpu prefill convert failed: {err}"));
+                let outcome = loop {
+                    match pending.sync.wait(Duration::from_secs(1)) {
+                        Ok(true) => break Ok(()),
+                        Ok(false) => {}
+                        Err(err) => break Err(format!("gpu prefill convert failed: {err}")),
+                    }
+                };
                 if outcome.is_ok() {
                     pending.in_use.store(false, Ordering::Release);
                     if let Some(stage_flag) = &pending.stage_in_use {
@@ -596,12 +604,12 @@ impl CudaPrefillConverter {
                             .set(&unallocating, port, tensor)
                             .map_err(|err| format!("bind gpu prefill routed_round: {err}"))
                     };
-                    let mut h2d_enqueued = false;
-                    let submit_result = (|| -> Result<(NativeGraphCompletion, TransferSync), String> {
+                    let mut enqueued = false;
+                    let submit_result = (|| -> Result<TransferSync, String> {
                         // When VRAM raw staging is active, copy raw experts from
                         // host-pinned `Conveyor` -> VRAM `vram_stage` on the
                         // dedicated CE DMA H2D queue (zero SM contention), then
-                        // chain `NativeQueue::Fill` via GPU-side
+                        // chain the round's `Transfer` stream via GPU-side
                         // `follow_transfer(h2d_sync)` so `routed_round` converts
                         // VRAM -> VRAM at full HBM bandwidth.
                         let stage_views = req
@@ -639,8 +647,11 @@ impl CudaPrefillConverter {
                             }
                             let (_ticket, sync) = transfer
                                 .copy_synced(&items)
-                                .map_err(|err| format!("gpu prefill ce h2d: {err}"))?;
-                            h2d_enqueued = true;
+                                .map_err(|err| {
+                                    enqueued |= !err.refused_before_issue();
+                                    format!("gpu prefill ce h2d: {err}")
+                                })?;
+                            enqueued = true;
                             Some(sync)
                         } else {
                             None
@@ -688,34 +699,23 @@ impl CudaPrefillConverter {
                             .queue(&mut sequence)
                             .map_err(|err| format!("gpu prefill queue: {err}"))?;
                         sequence
-                            .submit_signaled()
-                            .map_err(|err| format!("gpu prefill submit_signaled: {err}"))
+                            .submit_on_transfer(&submit_state.round_transfer)
+                            .map(|(_value, sync)| sync)
+                            .map_err(|err| {
+                                enqueued |= !err.refused_before_issue();
+                                format!("gpu prefill submit_on_transfer: {err}")
+                            })
                     })();
                     drop(slot);
 
                     match submit_result {
-                        Ok((completion, _sync)) if completion.has_issue_failure() => {
-                            let err = "gpu prefill convert reported issue failure".to_owned();
-                            *req.sync.lock().expect("gpu prefill sync") = Some(Err(err.clone()));
-                            req.submitted.store(true, Ordering::Release);
-                            *req.result.lock().expect("gpu prefill convert result") = Some(Err(err));
-                            req.done.store(true, Ordering::Release);
-                            let _ = wait_tx.send(PendingWait {
-                                completion,
-                                in_use: Arc::new(AtomicBool::new(true)),
-                                stage_in_use: None,
-                                done: Arc::new(AtomicBool::new(false)),
-                                result: Arc::new(Mutex::new(None)),
-                            });
-                            events.notify();
-                        }
-                        Ok((completion, sync)) => {
-                            *req.sync.lock().expect("gpu prefill sync") = Some(Ok(Some(sync)));
+                        Ok(sync) => {
+                            *req.sync.lock().expect("gpu prefill sync") = Some(Ok(Some(sync.clone())));
                             req.submitted.store(true, Ordering::Release);
                             events.notify();
                             if wait_tx
                                 .send(PendingWait {
-                                    completion,
+                                    sync,
                                     in_use: req.in_use,
                                     stage_in_use: req.stage_in_use,
                                     done: req.done.clone(),
@@ -731,10 +731,10 @@ impl CudaPrefillConverter {
                         }
                         Err(err) => {
                             // Only release the physical VRAM raw-staging slot if
-                            // CE DMA H2D was NOT enqueued; if H2D already ran,
-                            // keep the slot quarantined so uncertain GPU DMA
-                            // cannot alias a later batch.
-                            if !h2d_enqueued {
+                            // neither CE DMA H2D nor the round was enqueued; if
+                            // either already ran, keep the slot quarantined so
+                            // uncertain GPU work cannot alias a later batch.
+                            if !enqueued {
                                 req.in_use.store(false, Ordering::Release);
                                 if let Some(stage_flag) = &req.stage_in_use {
                                     stage_flag.store(false, Ordering::Release);
@@ -855,7 +855,7 @@ impl PrefillConverter for CudaPrefillConverter {
         }
 
         // 4. Hand off to `gpu-prefill-submit` thread so CE DMA `copy_synced()`
-        //    and `submit_signaled()` never touch CUDA driver mutexes inside
+        //    and `submit_on_transfer()` never touch CUDA driver mutexes inside
         //    `no_blocking_allocation`.
         let h2d_pairs = if stage_slot.is_some() {
             batch

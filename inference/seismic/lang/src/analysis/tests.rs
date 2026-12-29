@@ -134,6 +134,7 @@ fn dense_expand_weights_are_packed_planes_and_its_row_table_is_discrete() {
             ("gate_bound", "f32"),
             ("up_bound", "f32"),
             ("glu_limit", "discrete"),
+            ("rht", "discrete"),
         ]
     );
     assert_eq!(

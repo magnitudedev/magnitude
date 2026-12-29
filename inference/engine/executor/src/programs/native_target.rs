@@ -90,14 +90,6 @@ fn step_bytes(step: u64, front: u32, active_rows: u32) -> Vec<u8> {
         .collect()
 }
 
-/// Observe every run, even after a failure, so none is still executing when
-/// the caller regains the storage the runs use. The first failure is reported.
-fn wait_all(completions: Vec<NativeGraphCompletion>) -> Result<(), SubmitError> {
-    completions.into_iter().fold(Ok(()), |outcome, completion| {
-        outcome.and(completion.wait().map_err(SubmitError::from_call))
-    })
-}
-
 /// Doubling submission-chunk schedule (`4, 8, 16, 32, 32, …` runs per queue
 /// submission, capped at [`Self::MAX_LIMIT`]): the single owner used both by
 /// [`StepSubmitter`] at execution time and by
@@ -450,32 +442,55 @@ impl<'p> StepSubmitter<'p> {
         self.pending_landed.push(read);
     }
 
-    /// After a failure, once `wait_all` has observed already-submitted runs
-    /// (`drained == true` iff every submitted compute run is proven complete):
-    /// retire the stored-table reads of already-submitted runs so their failure
-    /// records are not leaked, settle decode DMA landings safely by their
-    /// `ComputeUse` state, and abandon the stored-table steps of runs never
-    /// submitted (whose landed reads drop unsubmitted).
+    /// Whether `self.device` has a separate host-staging store (discrete GPU)
+    /// rather than a single unified memory pool.
+    fn split_host(&self) -> bool {
+        !crate::memory::ledger::shares_host(&self.device)
+    }
+
+    /// After a failure, once every already-submitted completion has been
+    /// observed (`drained == true` iff every submitted compute run is proven
+    /// quiescent): retire the stored-table reads of already-submitted runs
+    /// (idempotently advancing the read timeline if a Vulkan transient refusal
+    /// dropped a held submission before it ran), settle decode DMA landings
+    /// safely, and abandon the stored-table steps of runs never submitted.
+    ///
+    /// `StoredTable::abort` is called ONLY when `drained == false` (genuine
+    /// drain failure / `Unfenced` / `DeviceLost`) or if advancing the read
+    /// timeline via `abandon` itself fails.
     fn abandon_unsubmitted(self, drained: bool, error: &SubmitError) {
         for (bank, max_gen) in self.decode_reactor_banks {
             let _ = bank.drain_decode_reactor_through(max_gen);
         }
         drop(self.pending_prefill_dma);
         for read in self.reads {
-            if !drained {
+            if drained {
+                if let Err(reason) = read.table.abandon(read.value) {
+                    read.table
+                        .abort(format!("abandon step {} failed: {reason}", read.value));
+                }
+            } else {
                 read.table.abort(error.to_string());
             }
             read.table.retire(read.value);
         }
         for read in self.pending_reads {
             if drained {
-                let _ = read.table.abandon(read.value);
+                if let Err(reason) = read.table.abandon(read.value) {
+                    read.table
+                        .abort(format!("abandon step {} failed: {reason}", read.value));
+                }
+                read.table.retire(read.value);
             } else {
                 read.table.abort(error.to_string());
             }
         }
         for read in self.prequeued_reads {
-            let _ = read.table.abandon(read.value);
+            if let Err(reason) = read.table.abandon(read.value) {
+                read.table
+                    .abort(format!("abandon step {} failed: {reason}", read.value));
+            }
+            read.table.retire(read.value);
         }
     }
 
@@ -516,6 +531,26 @@ impl<'p> StepSubmitter<'p> {
         steps
     }
 
+    /// Normalize `error` against `split_host`, observe every remaining
+    /// completion outcome (never short-circuiting so all in-flight runs drain),
+    /// and settle `StoredTable` reads without poisoning tables when the device
+    /// is proven drained.
+    fn finalize_refusal(
+        self,
+        error: SubmitError,
+        split_host: bool,
+        remaining_outcomes: impl IntoIterator<Item = seismic::CompletionOutcome>,
+    ) -> SubmitError {
+        let error = error.normalize_resource(split_host);
+        let mut remaining_drained = true;
+        for outcome in remaining_outcomes {
+            remaining_drained &= outcome.is_drained();
+        }
+        let drained = !self.wait_failed && remaining_drained && !error.is_device_lost();
+        self.abandon_unsubmitted(drained, &error);
+        error
+    }
+
     /// The refusal of a chain whose runs failed to queue (`queue_chain`):
     /// runs already submitted are observed, the rest abandoned, and each
     /// expert step refused.
@@ -524,15 +559,15 @@ impl<'p> StepSubmitter<'p> {
         // it matter only for draining the device. Runs still queued
         // are dropped unsubmitted, and their stored-table steps
         // read nothing.
-        let remaining_drained = wait_all(
-            std::mem::take(&mut self.completions)
+        let split_host = self.split_host();
+        let completions = std::mem::take(&mut self.completions);
+        let error = self.finalize_refusal(
+            error,
+            split_host,
+            completions
                 .into_iter()
-                .map(|(_, completion)| completion)
-                .collect(),
-        )
-        .is_ok();
-        let drained = !self.wait_failed && remaining_drained && !error.is_device_lost();
-        self.abandon_unsubmitted(drained, &error);
+                .map(|(_, completion)| completion.wait_outcome()),
+        );
         // The device is past the chain's runs: each step is refused,
         // none fed, as no run of the chain's is known to have written
         // its records. A watcher that panicked fails the load.
@@ -581,9 +616,18 @@ impl<'p> StepSubmitter<'p> {
             self.pending_unified.is_none(),
             "host-gated unified flight must flush immediately as the terminal graph of its sequence"
         );
+        let split_host = self.split_host();
         let (outputs, spans) = match sampled {
-            true => ready.queue_sampled(&mut self.sequence).map(|(outputs, spans)| (outputs, Some(spans))).map_err(SubmitError::from_call)?,
-            false => (ready.queue(&mut self.sequence).map_err(SubmitError::from_call)?, None),
+            true => ready
+                .queue_sampled(&mut self.sequence)
+                .map(|(outputs, spans)| (outputs, Some(spans)))
+                .map_err(|err| SubmitError::from_call_for(err, split_host))?,
+            false => (
+                ready
+                    .queue(&mut self.sequence)
+                    .map_err(|err| SubmitError::from_call_for(err, split_host))?,
+                None,
+            ),
         };
         register(&outputs)?;
         if let Some(flight) = unified {
@@ -631,10 +675,18 @@ impl<'p> StepSubmitter<'p> {
             }
             return Ok(());
         }
+        let split_host = self.split_host();
         let mut sequence = self.device.native_sequence(NativeQueue::Fill);
-        let outputs = ready.queue(&mut sequence).map_err(SubmitError::from_call)?;
+        let outputs = ready
+            .queue(&mut sequence)
+            .map_err(|err| SubmitError::from_call_for(err, split_host))?;
         register(&outputs);
-        self.completions.push((0, sequence.submit().map_err(SubmitError::from_call)?));
+        self.completions.push((
+            0,
+            sequence
+                .submit()
+                .map_err(|err| SubmitError::from_call_for(err, split_host))?,
+        ));
         Ok(())
     }
 
@@ -828,7 +880,7 @@ impl<'p> StepSubmitter<'p> {
                 if let Some((bank, gen)) = unified {
                     bank.fail_unified_decode_flights(gen, "GPU compute sequence submission failed");
                 }
-                Err(SubmitError::from_call(err))
+                Err(SubmitError::from_call_for(err, self.split_host()))
             }
         }
     }
@@ -924,7 +976,10 @@ impl<'p> StepSubmitter<'p> {
     /// CUDA, timeline semaphore wait on Vulkan) before running any work queued
     /// in the current compute sequence.
     fn follow_transfer(&mut self, sync: seismic::TransferSync) -> Result<(), SubmitError> {
-        self.sequence.follow_transfer(sync).map_err(SubmitError::from_call)
+        let split_host = self.split_host();
+        self.sequence
+            .follow_transfer(sync)
+            .map_err(|err| SubmitError::from_call_for(err, split_host))
     }
 
     /// Adaptive non-blocking poll budget derived from the most recently
@@ -943,9 +998,32 @@ impl<'p> StepSubmitter<'p> {
         }
     }
 
+    /// Interpret one awaited completion outcome: `DrainedWithError` (such as a
+    /// partial-issue `Capacity` refusal whose committed prefix drained cleanly
+    /// or a Vulkan `transient_refusals` refusal after `Device::ended` drained)
+    /// returns the normalized `SubmitError` WITHOUT setting `self.wait_failed`.
+    /// Only `Undrained` (`CallError::Unfenced`, `DeviceLost`, timeout, or CUDA
+    /// synchronize fault) marks `self.wait_failed = true`.
+    fn record_wait_outcome(
+        &mut self,
+        outcome: seismic::CompletionOutcome,
+        split_host: bool,
+    ) -> Result<(), SubmitError> {
+        match outcome {
+            seismic::CompletionOutcome::Completed => Ok(()),
+            seismic::CompletionOutcome::DrainedWithError(err) => {
+                Err(SubmitError::from_call_for(err, split_host))
+            }
+            seismic::CompletionOutcome::Undrained(err) => {
+                self.wait_failed = true;
+                Err(SubmitError::from_call_for(err, split_host))
+            }
+        }
+    }
+
     /// Wait on a submission's completion event, polling non-blockingly for an
     /// adaptive fraction of the measured layer duration before falling back to
-    /// blocking `wait()`.
+    /// blocking `wait_outcome()`.
     /// Holds zero residency locks and uses zero `cuStreamWaitValue32`.
     fn wait_completion(&mut self, completion: Option<NativeGraphCompletion>) -> Result<(), SubmitError> {
         if let Some(completion) = completion {
@@ -959,10 +1037,8 @@ impl<'p> StepSubmitter<'p> {
                     std::thread::yield_now();
                 }
             }
-            if let Err(err) = completion.wait() {
-                self.wait_failed = true;
-                return Err(SubmitError::from_call(err));
-            }
+            let split_host = self.split_host();
+            self.record_wait_outcome(completion.wait_outcome(), split_host)?;
             self.last_wait = Some(started.elapsed());
             self.schedule = self.schedule.after_drain();
         }
@@ -4943,5 +5019,281 @@ mod row_window_tests {
             super::StepSubmitter::fast_poll_budget(Some(std::time::Duration::from_millis(5))),
             std::time::Duration::ZERO,
         );
+    }
+}
+
+#[cfg(test)]
+mod stored_table_refusal_drain_tests {
+    use super::StepSubmitter;
+    use crate::planning::DirectoryForm;
+    use crate::stored_table::{RowRange, StepRows, StoredSlots, StoredTable};
+    use crate::{ResourceKind, SubmitError};
+    use magnitude_family_contracts::WeightDescriptor;
+    use seismic::{CallError, CompletionOutcome, ExecutionError, RefusalReading};
+    use seismic_io::{CachePolicy, Reader};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    const ROWS: u64 = 16;
+    const WIDTH: u64 = 160;
+    const ROW_BYTES: usize = 90;
+
+    fn make_stored_table(tag: &str, slots: u64) -> (std::path::PathBuf, seismic::Device, Arc<StoredTable>) {
+        let stored = seismic::Element::named("gguf_iq4_nl").unwrap();
+        let resident = seismic::Element::named("iq4g32s@rows16").unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "magnitude-submitter-drain-{tag}-{}.bin",
+            std::process::id()
+        ));
+        let mut bytes = vec![0u8; 64 + (ROWS as usize) * ROW_BYTES];
+        for row in 0..ROWS {
+            let raw: Vec<u8> = (0..ROW_BYTES)
+                .map(|b| (row as usize * 7 + b * 13) as u8)
+                .collect();
+            let encoded = resident.repack_source(stored, &[1, WIDTH], raw).unwrap();
+            let off = 64 + (row as usize) * ROW_BYTES;
+            bytes[off..off + ROW_BYTES].copy_from_slice(&encoded);
+        }
+        std::fs::write(&path, bytes).unwrap();
+
+        let device = crate::test_support::open_backend(
+            &seismic::Devices::discover(&[]).unwrap(),
+            seismic::BackendName::Cpu,
+        )
+        .unwrap();
+        let charges = seismic::Charges::tally(&device);
+        let regions = [seismic::SlabRegion {
+            element: resident,
+            row_shape: vec![slots, WIDTH],
+        }];
+        let slab = seismic::SlabLayout::for_regions(1, 1, &regions).unwrap();
+        let granule = slab.slab_bytes.next_multiple_of(slab.slab_alignment);
+        let entry: Arc<dyn seismic::memory::Entry> =
+            Arc::new(seismic::memory::Tally::unbounded(seismic::StoreIdentity::HostRam));
+        let pool = seismic::Pool::open(
+            &seismic::PoolCharges::one(&device.charges_in(seismic::Contract::Shared, entry)),
+            seismic::Contract::Shared,
+            granule,
+            2 * granule,
+        )
+        .unwrap();
+        let table = StoredTable::new(
+            &charges,
+            &WeightDescriptor::stored("ngram_drain_test", [ROWS, WIDTH]),
+            stored,
+            resident,
+            ROWS,
+            WIDTH,
+            StoredSlots::Whole {
+                pool,
+                records: 1,
+                record_rows: slots,
+            },
+            DirectoryForm::Hashed,
+            vec![RowRange {
+                source: Reader::open(&path, CachePolicy::Uncached).unwrap(),
+                first: 64,
+                bytes: ROW_BYTES,
+            }],
+            None,
+        )
+        .unwrap();
+        (path, device, Arc::new(table))
+    }
+
+    /// Bug 1 Path A (`#961`/`#954`/`#355`): a mid-submit `has_issue_failure`
+    /// `Capacity` refusal whose committed prefix drained cleanly
+    /// (`CompletionOutcome::DrainedWithError`) must keep `drained == true`,
+    /// must NOT poison `StoredTable`, and must allow an immediate retry.
+    #[test]
+    fn mid_submit_issue_failure_capacity_keeps_drained_and_allows_retry() {
+        let (path, device, table) = make_stored_table("issue-failure-capacity", 4);
+        let mut submitter = StepSubmitter::new(&device, None, true);
+
+        // Step 1 was submitted and executed on the GPU.
+        let step1 = table.queue(StepRows::Known(vec![vec![0, 1]])).unwrap();
+        assert!(step1.gate.wait_signalled(step1.value, Duration::from_secs(5)).unwrap());
+        step1.read.reach(step1.value).unwrap();
+        submitter.reads.push(super::StoredRead::new(table.clone(), step1.value));
+
+        // Step 2 was queued into the sequence that hit a mid-submit partial
+        // issue failure (`DeviceRefused` after its committed prefix drained).
+        let step2 = table.queue(StepRows::Known(vec![vec![2, 3]])).unwrap();
+        submitter.reads(table.clone(), step2.value);
+
+        let refusal = CallError::Execution(ExecutionError::DeviceRefused {
+            required: 0,
+            reading: RefusalReading::Host,
+        });
+        let err = submitter
+            .record_wait_outcome(CompletionOutcome::DrainedWithError(refusal), false)
+            .expect_err("DrainedWithError must return Err");
+        assert!(!submitter.wait_failed, "drained capacity refusal must not set wait_failed");
+        assert!(
+            matches!(err, SubmitError::Capacity(ref c) if c.resource == ResourceKind::DeviceMemory),
+            "unified memory refusal must normalize to DeviceMemory, got {err:?}"
+        );
+
+        let final_err = submitter.finalize_refusal(err, false, [CompletionOutcome::Completed]);
+        assert!(
+            !final_err.to_string().contains("HostStaging"),
+            "unified memory refusal must never label HostStaging: {final_err}"
+        );
+        assert!(
+            step2.read.reached(step2.value).unwrap(),
+            "unsubmitted read must be cleanly abandoned on the read timeline"
+        );
+
+        // Immediate retry after memory relief must succeed without hitting an
+        // aborted StoredTable!
+        let retry = table
+            .queue(StepRows::Known(vec![vec![4, 5, 6, 7]]))
+            .expect("StoredTable must NOT be poisoned after drained capacity refusal");
+        assert!(retry.gate.wait_signalled(retry.value, Duration::from_secs(5)).unwrap());
+        retry.read.reach(retry.value).unwrap();
+
+        drop(table);
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// Bug 1 Path B (`#961`/`#954`/`#355`): Vulkan `transient_refusals`
+    /// `Device::wait` drains all prior GPU work and then returns
+    /// `DeviceRefused` (`CompletionOutcome::DrainedWithError`). Even when a
+    /// previously flushed read in `self.reads` never executed on the GPU,
+    /// `finalize_refusal` must treat the device as drained, cleanly advance
+    /// both `reads` and `pending_reads` via `abandon`, and NOT poison
+    /// `StoredTable`.
+    #[test]
+    fn vulkan_transient_refusal_on_remaining_completion_keeps_drained_and_allows_retry() {
+        let (path, device, table) = make_stored_table("vulkan-transient-refusal", 4);
+        let mut submitter = StepSubmitter::new(&device, None, true);
+
+        // Step 1 was moved into `self.reads` by `finish_flush()`, then held
+        // behind a Vulkan gate and dropped by `record_transient_refusal`
+        // (so the GPU never signaled `step1.read`).
+        let step1 = table.queue(StepRows::Known(vec![vec![0, 1]])).unwrap();
+        submitter.reads.push(super::StoredRead::new(table.clone(), step1.value));
+
+        // Step 2 is still in `pending_reads`.
+        let step2 = table.queue(StepRows::Known(vec![vec![2, 3]])).unwrap();
+        submitter.reads(table.clone(), step2.value);
+
+        let refusal = ExecutionError::DeviceRefused {
+            required: 0,
+            reading: RefusalReading::HeapReserve {
+                heap: 0,
+                budget: 32 << 30,
+                usage: (32 << 30) - (128 << 20),
+                reserve: 128 << 20,
+            },
+        };
+        let submit_err = SubmitError::from_execution(refusal.clone());
+        let final_err = submitter.finalize_refusal(
+            submit_err,
+            false,
+            [CompletionOutcome::DrainedWithError(CallError::Execution(refusal))],
+        );
+        assert!(
+            matches!(final_err, SubmitError::Capacity(ref c) if c.resource == ResourceKind::DeviceMemory),
+            "unified memory HeapReserve refusal must normalize to DeviceMemory, got {final_err:?}"
+        );
+        assert!(
+            !final_err.to_string().contains("HostStaging"),
+            "unified memory refusal must never label HostStaging: {final_err}"
+        );
+        assert!(step1.read.reached(step1.value).unwrap());
+        assert!(step2.read.reached(step2.value).unwrap());
+
+        // Subsequent retry needing all 4 slots succeeds immediately without
+        // wedging or hitting an aborted table.
+        let retry = table
+            .queue(StepRows::Known(vec![vec![4, 5, 6, 7]]))
+            .expect("StoredTable must remain healthy after drained Vulkan transient refusal");
+        assert!(retry.gate.wait_signalled(retry.value, Duration::from_secs(5)).unwrap());
+        retry.read.reach(retry.value).unwrap();
+
+        drop(table);
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// Correctness invariant: genuine drain failures (`CallError::Unfenced` or
+    /// `ExecutionError::DeviceLost` -> `CompletionOutcome::Undrained`) MUST
+    /// still `abort()` `StoredTable`, and unified-memory (`!split_host`) abort
+    /// diagnostics must still normalize `HostStaging` -> `DeviceMemory`.
+    #[test]
+    fn genuine_drain_failure_unfenced_and_device_lost_still_abort_stored_table() {
+        // Case 1: `record_wait_outcome` observes `CallError::Unfenced`.
+        {
+            let (path, device, table) = make_stored_table("genuine-unfenced", 4);
+            let mut submitter = StepSubmitter::new(&device, None, true);
+            let step1 = table.queue(StepRows::Known(vec![vec![0, 1]])).unwrap();
+            submitter.reads.push(super::StoredRead::new(table.clone(), step1.value));
+
+            let unfenced = CallError::Unfenced {
+                issue: Box::new(CallError::Execution(ExecutionError::DeviceRefused {
+                    required: 0,
+                    reading: RefusalReading::Host,
+                })),
+                fence: ExecutionError::SubmissionFailed("fence timed out".into()),
+            };
+            let err = submitter
+                .record_wait_outcome(CompletionOutcome::Undrained(unfenced), false)
+                .expect_err("Unfenced must fail");
+            assert!(submitter.wait_failed, "Undrained wait must set wait_failed");
+            let _ = submitter.finalize_refusal(err, false, []);
+
+            let queued_err = table
+                .queue(StepRows::Known(vec![vec![2]]))
+                .err()
+                .expect("Unfenced drain failure MUST abort StoredTable");
+            assert!(
+                queued_err.contains("the stored table was aborted"),
+                "unexpected error: {queued_err}"
+            );
+
+            drop(table);
+            let _ = std::fs::remove_file(path);
+        }
+
+        // Case 2: remaining completion observes `DeviceLost` (`Undrained`),
+        // with a unified-memory `Host` capacity trigger error -> must abort
+        // StoredTable AND normalize abort reason away from `HostStaging`.
+        {
+            let (path, device, table) = make_stored_table("genuine-device-lost", 4);
+            let mut submitter = StepSubmitter::new(&device, None, true);
+            let step1 = table.queue(StepRows::Known(vec![vec![0, 1]])).unwrap();
+            submitter.reads(table.clone(), step1.value);
+
+            let trigger = SubmitError::from_execution(ExecutionError::DeviceRefused {
+                required: 0,
+                reading: RefusalReading::Host,
+            });
+            let lost = CallError::Execution(ExecutionError::DeviceLost("GPU hung".into()));
+            let _ = submitter.finalize_refusal(
+                trigger,
+                false,
+                [CompletionOutcome::Undrained(lost)],
+            );
+
+            let queued_err = table
+                .queue(StepRows::Known(vec![vec![2]]))
+                .err()
+                .expect("DeviceLost during drain MUST abort StoredTable");
+            assert!(
+                queued_err.contains("the stored table was aborted"),
+                "unexpected error: {queued_err}"
+            );
+            assert!(
+                !queued_err.contains("HostStaging"),
+                "unified-memory abort reason must never burn HostStaging: {queued_err}"
+            );
+            assert!(
+                queued_err.contains("DeviceMemory"),
+                "unified-memory abort reason must label DeviceMemory: {queued_err}"
+            );
+
+            drop(table);
+            let _ = std::fs::remove_file(path);
+        }
     }
 }

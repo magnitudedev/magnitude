@@ -287,8 +287,7 @@ common_peg_arena autoparser::build_parser(const generation_params &         inpu
         }
         const std::string prefix_delimiter = reasoning_closed_in_prefix ? std::string() : reasoning_start;
         auto prefix = p.prefix(generation_prompt, prefix_delimiter);
-        if (reasoning_disabled && !inputs.has_continuation() && extract_reasoning &&
-            !ctx.reasoning_opened && reasoning.mode != reasoning_mode::NONE && !reasoning_end.empty()) {
+        if (reasoning_closed_in_prefix && extract_reasoning) {
             prefix = prefix + p.stray_reasoning_close(reasoning_end);
         }
         // Tool turns join directly with `+`: inserting `space` before a choice between

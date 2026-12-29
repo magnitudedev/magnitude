@@ -435,7 +435,7 @@ fn packed(
     let planes = recipe
         .planes()
         .iter()
-        .filter(|plane| plane.field != PlaneField::TrellisInit)
+        .filter(|plane| !matches!(plane.field, PlaneField::TrellisInit | PlaneField::TrellisBank1Init))
         .map(|plane| Plane {
             field: plane.field,
             group: plane.group,

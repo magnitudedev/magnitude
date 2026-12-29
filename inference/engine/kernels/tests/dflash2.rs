@@ -1324,11 +1324,11 @@ fn vulkan_dflash2_spirv_profiles_validate_and_inline_barriers() {
             // `inline_calls = false`), and `MESA_RADV` (`inline_calls = true`).
             let mut amd_prop = base;
             amd_prop.merge_maximal_reconvergence_returns = base.maximal_reconvergence;
-            amd_prop.inline_calls = false;
+            amd_prop.inline_calls = seismic_vulkan::InlineCalls::None;
 
             let mut radv = base;
             radv.merge_maximal_reconvergence_returns = false;
-            radv.inline_calls = true;
+            radv.inline_calls = seismic_vulkan::InlineCalls::InlineAndOptimize;
 
             const OP_NAME: u32 = 5;
             const OP_ENTRY_POINT: u32 = 15;

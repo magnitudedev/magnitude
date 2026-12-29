@@ -31,7 +31,67 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 /// Version of these passes and of the emitted contract; part of the
 /// formation identity and SPIR-V cache key, so a kept module was formed
 /// under the current contract.
-pub const SEAL_VERSION: u32 = 19;
+pub const SEAL_VERSION: u32 = 20;
+
+/// How helper function calls are lowered in shipped SPIR-V.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum InlineCalls {
+    /// Keep helper function calls as glslang emitted them (NVIDIA,
+    /// `AMD_PROPRIETARY`, `AMD_OPEN_SOURCE`, etc.). Individual shaders that
+    /// require call inlining across barriers and LDS opt in via
+    /// `#pragma seismic_inline_calls` (`formation::INLINE_CALLS_PRAGMA`).
+    None,
+    /// Inline helper calls (`InlineExhaustive` + `EliminateDeadFunctions` +
+    /// `DeadBranchElim` + `AggressiveDCE` + dead variable/constant cleanup,
+    /// preceded by `DeadBranchElim` + `MergeReturn` whenever
+    /// `merge_maximal_reconvergence_returns` or a called helper has an early
+    /// return), while preserving glslang's canonical non-SSA structured CFG
+    /// (zero `OpPhi`, unmerged 4-block `OpLoopMerge` loops).
+    ///
+    /// Scoped to `vk::DriverId::QUALCOMM_PROPRIETARY` (Adreno QGLC, Issue
+    /// #688), where un-inlined array-passing call chains hit an internal
+    /// assertion error in `vkCreateComputePipelines`, while `#724`'s
+    /// post-inline `SSARewrite` (`OpPhi`) + `CFGCleanup` / `BlockMerge`
+    /// (collapsed `OpLoopMerge` headers and continue targets) cause QGLC
+    /// (`E17.52.16.00`, driver `32.0.187.1`) to reject `compute_numerics`'s
+    /// `gemv` probe with `VK_ERROR_UNKNOWN`.
+    InlineOnly,
+    /// Inline helper calls and run the post-inline SPIR-V bloat reduction
+    /// pipeline (`promote_function_struct_access_chains`, `SSARewrite`,
+    /// `InsertExtractElim`, `demote_limited_use_narrow_constants`,
+    /// `fold_constant_int_bool_branches`, `DeadBranchElim`, `CFGCleanup`,
+    /// `BlockMerge`, `eliminate_dead_function_locals`, dead variable/constant
+    /// cleanup, and `CompactIds`).
+    ///
+    /// Scoped to `vk::DriverId::MESA_RADV` and
+    /// `vk::DriverId::INTEL_OPEN_SOURCE_MESA` (Mesa ANV, Issues #356/#724),
+    /// whose `spirv_to_nir` frontend handles SSA `OpPhi` and merged loop
+    /// blocks cleanly and benefits from 78–85% SPIR-V word reduction to avoid
+    /// multi-minute cold compiles.
+    InlineAndOptimize,
+}
+
+impl InlineCalls {
+    /// Whether helper calls are inlined into `main` in shipped SPIR-V.
+    pub const fn is_enabled(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    /// Whether `#724`'s post-inline SSA/CFG optimization passes run after
+    /// inlining.
+    pub const fn optimizes(self) -> bool {
+        matches!(self, Self::InlineAndOptimize)
+    }
+
+    /// Stable token used in `FormationTarget::identity()` and cache keys.
+    pub const fn identity(self) -> &'static str {
+        match self {
+            Self::None => "false",
+            Self::InlineOnly => "plain",
+            Self::InlineAndOptimize => "true",
+        }
+    }
+}
 
 /// The execution modes a sealed module declares beyond the fixed ones.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,17 +125,8 @@ pub struct Environment {
     /// `vkCreateComputePipelines`; disabled elsewhere because `MergeReturn`
     /// regressed `attention_decode_k8v4` by +17.67% on NVIDIA Vulkan.
     pub merge_maximal_reconvergence_returns: bool,
-    /// Helper function calls are inlined into `main` in shipped SPIR-V
-    /// (`InlineExhaustive` + `EliminateDeadFunctions` + `DeadBranchElim` +
-    /// `AggressiveDCE`, preceded by `DeadBranchElim` + `MergeReturn` whenever
-    /// `merge_maximal_reconvergence_returns` or a called helper has an early
-    /// return). Scoped to `vk::DriverId::MESA_RADV` (where Mesa 23.x's
-    /// `nir_inline_functions` / `nir_opt_copy_prop_vars` exhibits exponential
-    /// compile time and multi-gigabyte RAM blowup on deeply nested SPIR-V call
-    /// graphs) and `vk::DriverId::QUALCOMM_PROPRIETARY` (where Adreno QGLC hits
-    /// an internal assertion error in `vkCreateComputePipelines` on un-inlined
-    /// array-passing call chains, Issue #688).
-    pub inline_calls: bool,
+    /// How helper function calls are lowered in shipped SPIR-V ([`InlineCalls`]).
+    pub inline_calls: InlineCalls,
 }
 
 const OP_EXTENSION: u32 = 10;
@@ -1138,7 +1189,7 @@ mod tests {
         subgroup_uniform_control_flow: false,
         maximal_reconvergence: true,
         merge_maximal_reconvergence_returns: false,
-        inline_calls: false,
+        inline_calls: InlineCalls::None,
     };
 
     /// Whether `module` declares `MaximallyReconvergesKHR` on its entry

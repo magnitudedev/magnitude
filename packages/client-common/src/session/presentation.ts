@@ -1,6 +1,7 @@
 import { Option } from "effect"
 import { decodeRate } from "@magnitudedev/sdk"
 import type {
+  CommandDetails,
   CompactionEntry,
   FileChange,
   LiveState,
@@ -136,6 +137,50 @@ export const duration = (ms: number) => {
   return `${Math.floor(total / 3600)}h ${Math.floor((total % 3600) / 60)}m`
 }
 
+/** Formats a shell timeout or short command duration concisely for UI: "180ms", "1.5s", "120s". */
+export const formatCommandDuration = (ms: number): string => {
+  const roundedMs = Math.round(Math.max(0, ms))
+  if (roundedMs < 1000) return `${roundedMs}ms`
+  const seconds = roundedMs / 1000
+  return Number.isInteger(seconds) ? `${seconds}s` : `${Number(seconds.toFixed(1))}s`
+}
+
+/**
+ * Concise status/timing note shown when expanding a completed shell call:
+ * always present when timed out, when a custom timeout was requested, or when there is no output
+ * (so expanding never renders blank).
+ */
+export const commandDetailsNote = (
+  call: Pick<ToolCallEntry, "input">,
+  details: CommandDetails,
+  hasOutput: boolean,
+): string | undefined => {
+  const took = formatCommandDuration(details.durationMs)
+  if (details.timedOut) {
+    return Option.match(details.timeoutMs, {
+      onNone: () => `Timed out. Took ${took}.`,
+      onSome: (limitMs) => `Timed out after ${formatCommandDuration(limitMs)} limit. Took ${took}.`,
+    })
+  }
+  const input = parseInput(call.input)
+  const customTimeout = typeof input.timeoutSeconds === "number" || typeof input.timeout === "number"
+  const timeoutPart = customTimeout && Option.isSome(details.timeoutMs)
+    ? ` (${formatCommandDuration(details.timeoutMs.value)} timeout)`
+    : ""
+  if (!hasOutput) {
+    const status = Option.isSome(details.exitCode) && details.exitCode.value !== 0
+      ? ` Exit code ${details.exitCode.value}.`
+      : Option.isSome(details.signal)
+      ? ` Ended by signal ${details.signal.value}.`
+      : ""
+    return `No output.${status} Took ${took}${timeoutPart}.`
+  }
+  if (customTimeout && Option.isSome(details.timeoutMs)) {
+    return `Took ${took} (${formatCommandDuration(details.timeoutMs.value)} timeout).`
+  }
+  return undefined
+}
+
 /** Whether a call was cut off before `tool_call_started`, so it never ran. */
 export const notRun = (call: ToolCallEntry) =>
   Option.isNone(call.started) && Option.exists(call.end, ({ outcome }) => outcome._tag === "interrupted")
@@ -213,7 +258,10 @@ export const toolLine = (call: ToolCallEntry): ToolLine => {
       const d = Option.getOrUndefined(details)
       const exit = d?._tag === "command" ? Option.getOrUndefined(d.exitCode) : undefined
       const detail = d?._tag === "command" && d.timedOut
-        ? "timed out"
+        ? Option.match(d.timeoutMs, {
+            onNone: () => "timed out",
+            onSome: (timeoutMs) => `timed out after ${formatCommandDuration(timeoutMs)}`,
+          })
         : exit !== undefined && exit !== 0
         ? `exit code ${exit}`
         : d?._tag === "command" && Option.isSome(d.signal)

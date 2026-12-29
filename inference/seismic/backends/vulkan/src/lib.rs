@@ -36,6 +36,7 @@ pub use device_info::{
     DeviceType, FormationTarget, Limits, MemoryHeap, MemoryLayout, MemoryType, Probed, Properties,
     SUBGROUP_WIDTH,
 };
+pub use seal::InlineCalls;
 pub use graph_cost::{graph_cost, UNMEASURED as UNMEASURED_GRAPH_COST};
 pub use watchdog::WatchdogBudget;
 
@@ -222,7 +223,7 @@ mod tests {
             subgroup_uniform_control_flow: true,
             maximal_reconvergence: true,
             merge_maximal_reconvergence_returns: false,
-            inline_calls: false,
+            inline_calls: InlineCalls::None,
         };
         // Sealed as for a module that relies on its selections rejoining.
         let sealed = seal::seal(&compiled, declared, true, false).expect("seal");
@@ -317,7 +318,7 @@ mod tests {
             subgroup_uniform_control_flow: true,
             maximal_reconvergence: false,
             merge_maximal_reconvergence_returns: false,
-            inline_calls: false,
+            inline_calls: InlineCalls::None,
         };
         // Each invocation starts at its lane: they leave at different
         // iterations.

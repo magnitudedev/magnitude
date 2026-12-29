@@ -118,8 +118,7 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
 
     auto parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
         auto generation_prompt = p.literal(parser_prefix);
-        if (supports_reasoning && reasoning_disabled && !inputs.has_continuation() &&
-            extract_reasoning && !thinking_opened) {
+        if (reasoning_closed_in_prefix && extract_reasoning) {
             generation_prompt = generation_prompt + p.stray_reasoning_close("</think>");
         }
 

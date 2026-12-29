@@ -324,11 +324,13 @@ impl<'a> Tensors<'a> {
         }
         // A `<stem>.scale` already bound explicitly by the family is an
         // architectural parameter (such as Gemma 4's `ffn_gate_inp.scale` and
-        // `ffn_down_exps.scale`), never a quantization companion scale.
-        let Some(scale) = self
-            .lookup(&name)
-            .filter(|scale| !self.bound.contains(scale.name.as_str()))
-        else {
+        // `ffn_down_exps.scale`), never a quantization companion scale. A scale
+        // already claimed as a companion scale (e.g. tied `token_embd.weight`
+        // bound for both `embedding` and `output`) still attaches on re-bind.
+        let Some(scale) = self.lookup(&name).filter(|scale| {
+            !self.bound.contains(scale.name.as_str())
+                || self.companion_bound.contains(scale.name.as_str())
+        }) else {
             if let Some(recipe) = declared {
                 return Err(HeaderError::OperandRecipe {
                     tensor: weight.to_owned(),
@@ -403,10 +405,10 @@ impl<'a> Tensors<'a> {
         let Some(name) = ImportTransform::companion_row_scale(weight) else {
             return Ok(None);
         };
-        let Some(row_scale) = self
-            .lookup(&name)
-            .filter(|scale| !self.bound.contains(scale.name.as_str()))
-        else {
+        let Some(row_scale) = self.lookup(&name).filter(|scale| {
+            !self.bound.contains(scale.name.as_str())
+                || self.companion_bound.contains(scale.name.as_str())
+        }) else {
             return Ok(None);
         };
         let stored = self.stored(weight)?;
@@ -1221,6 +1223,33 @@ mod tests {
                 },
                 ImportTransform::ScaleByRow {
                     tensor: "blk.0.dense.row_scale".into(),
+                },
+            ]
+        );
+
+        // Tied embedding (`token_embd.weight` bound twice for `embedding` and `output`)
+        // must preserve both `.scale` and `.row_scale` on both descriptors.
+        let tied = stored(vec![
+            ("token_embd.weight", vec![128, 256], Encoding::Elastic6),
+            ("token_embd.scale", vec![1], Encoding::F32),
+            ("token_embd.row_scale", vec![128], Encoding::F16),
+        ]);
+        let tm = Metadata::new(&tied, "arch");
+        let mut tt = Tensors::new(&tm).unwrap();
+        let emb = tt.bind("token_embd.weight", &[128, 256]).unwrap();
+        let out = tt.bind("token_embd.weight", &[128, 256]).unwrap();
+        tt.finish().unwrap();
+        tm.finish().unwrap();
+        assert_eq!(emb.transforms, out.transforms);
+        assert_eq!(
+            out.transforms,
+            [
+                ImportTransform::ScaleByTensor {
+                    tensor: "token_embd.scale".into(),
+                    activations: ScaledActivations::Rounded,
+                },
+                ImportTransform::ScaleByRow {
+                    tensor: "token_embd.row_scale".into(),
                 },
             ]
         );

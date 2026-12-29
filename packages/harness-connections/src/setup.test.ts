@@ -5,9 +5,10 @@ import { parse as parseYaml } from "yaml"
 import { describe, expect, it } from "vitest"
 import { HARNESS_PRIORITY, ProviderModelIdSchema, ReasoningEffortSchema, harnessCommand } from "@magnitudedev/sdk"
 import { HarnessModelSchema } from "./contract"
+import { hermesProviderConfig } from "./connectors/hermes"
 import { openCodeProviderConfig } from "./connectors/opencode"
 import { piProviderConfig } from "./connectors/pi"
-import { LOCAL_TOKEN, harnessEndpoints } from "./shared"
+import { LOCAL_TOKEN, harnessEndpoints, hermesLocalModelId } from "./shared"
 import { describeHarnessSetup, type SetupPlatform } from "./setup"
 
 const high = ReasoningEffortSchema.make("high")
@@ -18,6 +19,14 @@ const model = Schema.decodeUnknownSync(HarnessModelSchema)({
   contextWindow: 65_536,
   maxOutputTokens: 16_384,
   capabilities: { vision: true, tools: true, structuredOutput: true, reasoning: { supported: true, efforts: [high], defaultEffort: high } },
+})
+const nonReasoningModel = Schema.decodeUnknownSync(HarnessModelSchema)({
+  id: ProviderModelIdSchema.make("llama3.2-3b:gguf:q4"),
+  name: "Llama 3.2 3B (Q4)",
+  description: "A non-reasoning local test model.",
+  contextWindow: 32_768,
+  maxOutputTokens: 16_384,
+  capabilities: { vision: false, tools: true, structuredOutput: true, reasoning: { supported: false, efforts: [] } },
 })
 const key = "mag-test-network-key"
 const origin = "http://192.168.1.20:10100"
@@ -77,5 +86,26 @@ describe("browser harness setup", () => {
     expect(remoteClaude).toMatchObject({ env: { ANTHROPIC_AUTH_TOKEN: key, ANTHROPIC_BASE_URL: `${origin}/inference/anthropic/proxies/claude-code` } })
     const localClaude = parsed(blocks(describeHarnessSetup({ harness: "claude-code" as never, models: [model], model, platform: "darwin", origin, key: Option.none(), updatedAt }).prompt)[0]!)
     expect(localClaude).not.toHaveProperty("env.ANTHROPIC_AUTH_TOKEN")
+  })
+
+  it("omits Hermes agent.reasoning_overrides for reasoning-only models and includes none only for non-reasoning models", () => {
+    const endpoints = harnessEndpoints(origin)
+    const reasoningOnlySetup = describeHarnessSetup({ harness: "hermes" as never, models: [model], model, platform: "darwin", origin, key: Option.none(), updatedAt })
+    const reasoningOnlyConfig = parsed(blocks(reasoningOnlySetup.prompt)[0]!)
+    expect(reasoningOnlyConfig).toEqual({
+      providers: { magnitude: { ...hermesProviderConfig([model], endpoints.hermes), api_key: LOCAL_TOKEN } },
+      model: { provider: "custom:magnitude", default: hermesLocalModelId(model.id) },
+    })
+    expect(reasoningOnlyConfig).not.toHaveProperty("agent")
+    expect(reasoningOnlySetup.prompt).toContain("— the Magnitude provider and default model")
+
+    const mixedSetup = describeHarnessSetup({ harness: "hermes" as never, models: [model, nonReasoningModel], model, platform: "darwin", origin, key: Option.none(), updatedAt })
+    const mixedConfig = parsed(blocks(mixedSetup.prompt)[0]!)
+    expect(mixedConfig).toEqual({
+      providers: { magnitude: { ...hermesProviderConfig([model, nonReasoningModel], endpoints.hermes), api_key: LOCAL_TOKEN } },
+      model: { provider: "custom:magnitude", default: hermesLocalModelId(model.id) },
+      agent: { reasoning_overrides: { [hermesLocalModelId(nonReasoningModel.id)]: "none" } },
+    })
+    expect(mixedSetup.prompt).toContain("— the Magnitude provider, default model, and reasoning setting")
   })
 })

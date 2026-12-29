@@ -43,7 +43,7 @@ use crate::syntax::ast;
 use crate::types::{DType, Elem, TensorType, ValueType};
 use prove::Facts;
 use resolve::{BodySig, Declared, Located, Resolved};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// What a local binds, for the checker's ownership and storage analysis. Not
 /// part of the checked representation: the canonical type records what a value
@@ -98,7 +98,7 @@ pub(crate) struct Checker<'a> {
     /// them that is not proved is checked at run time instead of rejected.
     pub data_symbols: HashSet<SymbolId>,
     /// Reached source versions; Local.value remains the declaration identity.
-    pub source_values: HashMap<LocalId, ir::SourceValue>,
+    pub source_values: BTreeMap<LocalId, ir::SourceValue>,
     /// Runtime-bounded range views: (start, end, parent extent, realized-length atom).
     pub dyn_views: Vec<(Option<CheckedExpr>, Option<CheckedExpr>, IntExpr, SymbolId)>,
     /// Active independent (`parallel for`) loops: (captured floor, binder).
@@ -139,7 +139,7 @@ impl<'a> Checker<'a> {
             facts: Facts::new(),
 
             data_symbols: HashSet::new(),
-            source_values: HashMap::new(),
+            source_values: BTreeMap::new(),
             dyn_views: Vec::new(),
             logical_parallel: Vec::new(),
             divergence: vec![0],

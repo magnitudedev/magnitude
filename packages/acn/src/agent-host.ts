@@ -1,11 +1,17 @@
 import { FileSystem } from "@effect/platform"
 import { Effect, Layer } from "effect"
-import { AgentSettings, AgentSkills, InferenceObserver, SessionListObserver } from "@magnitudedev/agent"
+import {
+  AgentSettings,
+  AgentSkills,
+  EMPTY_AGENT_PROMPT_SETTINGS,
+  InferenceObserver,
+  SessionListObserver,
+} from "@magnitudedev/agent"
 import { DEFAULT_MAX_TOOL_CALLS_PER_TURN, Session } from "@magnitudedev/acn-protocol"
 import { makeGlobalStorage } from "@magnitudedev/storage"
 import { AcnChanges } from "./changes"
 import { InferenceActivity } from "./inference-activity"
-import { readMaxToolCallsPerTurn } from "./server-settings"
+import { readAgentPromptSettings, readMaxToolCallsPerTurn } from "./server-settings"
 import { ServingUsage, ServingUsageRecord } from "./serving-usage"
 import { SkillCatalog } from "./skills/service"
 
@@ -53,6 +59,10 @@ export const AgentSettingsLive = (dataDir: string) =>
         maxToolCallsPerTurn: readMaxToolCallsPerTurn(configFile).pipe(
           Effect.provideService(FileSystem.FileSystem, fs),
           Effect.orElseSucceed(() => DEFAULT_MAX_TOOL_CALLS_PER_TURN),
+        ),
+        prompt: readAgentPromptSettings(configFile).pipe(
+          Effect.provideService(FileSystem.FileSystem, fs),
+          Effect.orElseSucceed(() => EMPTY_AGENT_PROMPT_SETTINGS),
         ),
       })
     }),

@@ -3,7 +3,7 @@ import { Millis, optional, tagged, versioned } from "./codec"
 import { BlobId, CompactionId, MessageId, StepId, ToolCallId, TurnId } from "./identifier"
 import { ServingModelId } from "./serving-usage"
 import { ModelFailure, ResponseReasoningEffort, ResponseTimings, ResponseUsage } from "./model-call"
-import { ToolDetails } from "./tool-display"
+import { ToolDetails, ToolDetailsV1 } from "./tool-display"
 
 // The 14 persisted observations an agent session's log is made of.
 // Events store immutable facts once with zero duplication and zero baked prompt/UI prose.
@@ -118,6 +118,22 @@ export const StepOutcome = Schema.Union(
   tagged("steered", {}),
 )
 export type StepOutcome = typeof StepOutcome.Type
+
+const ToolCallOutcomeV1 = Schema.Union(
+  tagged("completed", {
+    content: Schema.Array(ContentBlock),
+    details: optional(ToolDetailsV1),
+  }),
+  tagged("failed", {
+    message: Schema.String,
+    content: optional(Schema.Array(ContentBlock)),
+    details: optional(ToolDetailsV1),
+  }),
+  tagged("interrupted", {
+    content: optional(Schema.Array(ContentBlock)),
+    details: optional(ToolDetailsV1),
+  }),
+)
 
 /** Unified outcome vocabulary for tool execution. */
 export const ToolCallOutcome = Schema.Union(
@@ -278,6 +294,12 @@ export const ToolCallEnded = tagged("tool_call_ended", {
 })
 export type ToolCallEnded = typeof ToolCallEnded.Type
 
+const ToolCallEndedV1 = tagged("tool_call_ended", {
+  ...envelope,
+  callId: ToolCallId,
+  outcome: ToolCallOutcomeV1,
+})
+
 // --- Compaction (2) ---
 
 export const CompactionStarted = tagged("compaction_started", { ...envelope, compactionId: CompactionId })
@@ -322,7 +344,7 @@ export const StoredAgentEventVersions: { readonly [Type in AgentEvent["_tag"]]: 
   step_tool_call: 1,
   step_ended: 1,
   tool_call_started: 1,
-  tool_call_ended: 1,
+  tool_call_ended: 2,
   compaction_started: 1,
   compaction_ended: 1,
 }
@@ -347,7 +369,10 @@ export const StoredAgentEvents: {
   step_tool_call: versioned({ version: StoredAgentEventVersions.step_tool_call, schema: StepToolCall }),
   step_ended: versioned({ version: StoredAgentEventVersions.step_ended, schema: StepEnded }),
   tool_call_started: versioned({ version: StoredAgentEventVersions.tool_call_started, schema: ToolCallStarted }),
-  tool_call_ended: versioned({ version: StoredAgentEventVersions.tool_call_ended, schema: ToolCallEnded }),
+  tool_call_ended: versioned(
+    { version: StoredAgentEventVersions.tool_call_ended, schema: ToolCallEnded },
+    [{ version: 1, schema: ToolCallEndedV1 }],
+  ),
   compaction_started: versioned({ version: StoredAgentEventVersions.compaction_started, schema: CompactionStarted }),
   compaction_ended: versioned({ version: StoredAgentEventVersions.compaction_ended, schema: CompactionEnded }),
 }

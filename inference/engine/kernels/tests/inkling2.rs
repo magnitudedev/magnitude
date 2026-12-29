@@ -1622,6 +1622,7 @@ fn situ_activation_in_dense_expand_parity() {
                 ("GS", 0),
                 ("US", 0),
                 ("LB", lb),
+                ("RHT", 0),
             ] {
                 spec = spec.with_static(name, val);
             }
@@ -1629,7 +1630,7 @@ fn situ_activation_in_dense_expand_parity() {
                 spec = spec.with_static("GB", 0).with_static("UB", 0);
             }
         } else {
-            spec = spec.with_static("GS", 0).with_static("US", 0);
+            spec = spec.with_static("GS", 0).with_static("US", 0).with_static("RHT", 0);
         }
         let kernel = declared::prepared(
             &device,
@@ -1665,6 +1666,7 @@ fn situ_activation_in_dense_expand_parity() {
                 gate_bound: &empty_f32,
                 up_bound: &empty_f32,
                 glu_limit: &glu_limit,
+                rht: &i32_tensor(&device, &[0, 0], &[]),
             })
             .unwrap()
             .value;
@@ -2098,7 +2100,8 @@ fn project_segments_parity() {
                     .with_static("K", k as u64)
                     .with_static("N", n as u64)
                     .with_static("WS", ws)
-                    .with_static("WB", 0);
+                    .with_static("WB", 0)
+                    .with_static("RHT", 0);
                 let row_k = declared::prepared(
                     &device,
                     &project_rows::native_entry_with(project_rows::Elements {
@@ -2117,6 +2120,7 @@ fn project_segments_parity() {
                             weight: w,
                             weight_scale: s,
                             weight_bound: &empty_b,
+                            rht: &i32_tensor(&device, &[0, 0], &[]),
                         },
                     )
                     .unwrap()
@@ -3371,6 +3375,7 @@ fn cuda_dense_bf16_int8_imma_prefill() {
             .with_static("N", n as u64)
             .with_static("WS", 0)
             .with_static("WB", 0)
+            .with_static("RHT", 0)
             .with_param("INT8", 0);
         let row_spec_s8 = row_spec_ref.clone().with_param("INT8", 1);
 
@@ -3394,11 +3399,13 @@ fn cuda_dense_bf16_int8_imma_prefill() {
                 }
             }
             let x_t = bf16_tensor(&device, &[m as u64, k as u64], &x_vals);
+            let no_rht = i32_tensor(&device, &[0, 0], &[]);
             let make_args = || project_rows::Args {
                 source: &x_t,
                 weight: &w_t,
                 weight_scale: &empty_f,
                 weight_bound: &empty_f,
+                rht: &no_rht,
             };
             let ref_out = read_f32(&row_k_ref.call(&charges, make_args()).unwrap().value);
             let s8_out = read_f32(&row_k_s8.call(&charges, make_args()).unwrap().value);
@@ -4107,7 +4114,8 @@ fn metal_wave14_block_attn_res_winners_parity() {
                 .with_static("K", k)
                 .with_static("N", n)
                 .with_static("WS", 0)
-                .with_static("WB", 0);
+                .with_static("WB", 0)
+                .with_static("RHT", 0);
             let ref_spec = imp.default_specialization(&base_statics).unwrap();
             let mut cand_spec = ref_spec.clone();
             for &(pname, pval) in &overrides {
@@ -4126,6 +4134,7 @@ fn metal_wave14_block_attn_res_winners_parity() {
                 &[g * n, k],
                 &pattern((g * n * k) as usize, 313, 0.5),
             );
+            let no_rht = i32_tensor(&device, &[0, 0], &[]);
             let ref_out = k_ref
                 .call(
                     &charges,
@@ -4134,6 +4143,7 @@ fn metal_wave14_block_attn_res_winners_parity() {
                         weight: &w_t,
                         weight_scale: &empty_f32,
                         weight_bound: &empty_f32,
+                        rht: &no_rht,
                     },
                 )
                 .unwrap()
@@ -4151,6 +4161,7 @@ fn metal_wave14_block_attn_res_winners_parity() {
                             weight: &w_t,
                             weight_scale: &empty_f32,
                             weight_bound: &empty_f32,
+                            rht: &no_rht,
                         },
                     )
                     .unwrap()
@@ -4356,7 +4367,8 @@ fn cuda_operand1_f16_acc_mma_parity() {
                 .with_static("G", 1)
                 .with_static("K", k)
                 .with_static("N", n)
-                .with_static("WS", 0);
+                .with_static("WS", 0)
+                .with_static("RHT", 0);
             let ref_spec = imp.default_specialization(&base_statics).unwrap().with_param("OPERAND", 0);
             let cand_spec = imp.default_specialization(&base_statics).unwrap().with_param("OPERAND", 1);
             let k_ref = entry.prepare(&device, &ref_spec).unwrap();
@@ -4364,6 +4376,7 @@ fn cuda_operand1_f16_acc_mma_parity() {
 
             let src_t = bf16_tensor(&device, &[m as u64, k], &pattern(m * k as usize, 401, x_scale));
             let w_t = bf16_tensor(&device, &[n, k], &pattern((n * k) as usize, 403, w_scale));
+            let no_rht = i32_tensor(&device, &[0, 0], &[]);
             let ref_vals = read_bf16_or_f32(
                 &k_ref
                     .call(&charges, project_rows::Args {
@@ -4371,6 +4384,7 @@ fn cuda_operand1_f16_acc_mma_parity() {
                         weight: &w_t,
                         weight_scale: &empty_f32,
                         weight_bound: &empty_f32,
+                        rht: &no_rht,
                     })
                     .unwrap()
                     .value,
@@ -4382,6 +4396,7 @@ fn cuda_operand1_f16_acc_mma_parity() {
                         weight: &w_t,
                         weight_scale: &empty_f32,
                         weight_bound: &empty_f32,
+                        rht: &no_rht,
                     })
                     .unwrap()
                     .value,
@@ -4492,7 +4507,8 @@ fn cuda_operand1_f16_acc_mma_parity() {
                 .with_static("G", 1)
                 .with_static("K", k)
                 .with_static("N", n)
-                .with_static("WS", 0);
+                .with_static("WS", 0)
+                .with_static("RHT", 0);
             let ref_spec = imp
                 .default_specialization(&base_statics)
                 .unwrap()
@@ -4519,6 +4535,7 @@ fn cuda_operand1_f16_acc_mma_parity() {
             }
             let src_t = bf16_tensor(&device, &[m as u64, k], &src_vals);
             let w_t = bf16_tensor(&device, &[n, k], &w_vals);
+            let no_rht = i32_tensor(&device, &[0, 0], &[]);
             let ref_vals = read_bf16_or_f32(
                 &k_ref
                     .call(&charges, project_rows::Args {
@@ -4526,6 +4543,7 @@ fn cuda_operand1_f16_acc_mma_parity() {
                         weight: &w_t,
                         weight_scale: &empty_f32,
                         weight_bound: &empty_f32,
+                        rht: &no_rht,
                     })
                     .unwrap()
                     .value,
@@ -4537,6 +4555,7 @@ fn cuda_operand1_f16_acc_mma_parity() {
                         weight: &w_t,
                         weight_scale: &empty_f32,
                         weight_bound: &empty_f32,
+                        rht: &no_rht,
                     })
                     .unwrap()
                     .value,

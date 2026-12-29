@@ -75,7 +75,7 @@ fn packed(id: seismic_lang::ids::RepresentationId, storage: u32) -> String {
         ValueCodes::Trellis(trellis) => ("PackedRows", format!(
             "Trellis<{}, {}, {}, {least}, {greatest}>",
             trellis.planes,
-            trellis.residual_bits,
+            trellis.high_axis(),
             magnitude_ggml::tables::GRIDS
                 .iter()
                 .position(|known| *known == trellis.grid)

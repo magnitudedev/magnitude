@@ -3797,3 +3797,238 @@ fn issue_413_bug2_wddm_vidmm_reserve_breach_with_bank_spare_shrinks_and_never_os
     drop(bank_entry);
     drop(committed);
 }
+
+/// Regression test for Bug #10 Part 1: `bank_physical_headroom` must align
+/// with `State::entry_take` when unbacked committed claims (`held_now >
+/// physical_resident`, e.g. `win-a10` 24 GiB WDDM with reserved-not-yet-
+/// allocated request/prefill slots) exceed `physical_resident`:
+/// 1. `ledger_avail` uses `occupied = max(physical_resident, held_now)`, NOT
+///    `physical_resident` alone.
+/// 2. `live_wddm` deducts `unbacked = held_now - physical_resident` from
+///    `live_avail`.
+/// 3. Activates whenever `physical_resident > held_now` even if `bank_spare == 0`
+///    and `live_wddm.is_none()`.
+/// 4. `derive_with_device_reserve` subtracts `device_growth_reserve` from
+///    `device_room.available` consistently.
+#[test]
+fn bank_physical_headroom_bounds_by_held_now_when_unbacked_exceeds_physical_resident() {
+    use crate::memory::ledger::{
+        CacheKind, CommittedKind, DeviceGrant, DeviceLedgers, Ledgers, LoadShape, PoolClass,
+        Reclaim, Sample,
+    };
+    use crate::memory::supply::{wddm_local_cache_reserve, DiscreteCacheReservePolicy};
+    use std::num::NonZeroU64;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+    // Exact `win-a10` 24 GiB WDDM discrete GPU envelope.
+    const TOTAL: u64 = 24 * GIB;
+    const WDDM_BUDGET: u64 = 22 * GIB;
+    let wddm_reserve = wddm_local_cache_reserve(WDDM_BUDGET);
+    const BLOCK_BYTES: u64 = 16 * MIB;
+    const SLOT_BYTES: u64 = 16 * MIB;
+
+    let t0 = Instant::now();
+    let scope = Ledgers::new();
+    let shape = Arc::new(LoadShape { stores: Vec::new() });
+    let mk_host = |at: Instant| seismic::HostSample {
+        at,
+        page_bytes: 4096,
+        total: 64 * GIB,
+        supply: seismic::Supply {
+            free_beyond_target: (32 * GIB) as i64,
+            clean_cache: 0,
+            cold_reclaimable: 0,
+        },
+        reclaim_band: 0,
+        counted: seismic::Counted { at, lag: Duration::ZERO },
+        cold: seismic::ColdPages::default(),
+        evicted_anon: 0,
+        swap_used: 0,
+        own_reclaimed: None,
+        wired: None,
+        harm: None,
+        pressure: None,
+        psi_stall_us: None,
+        lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
+        applied_floor: 0,
+        user_reserve: 0,
+        user_cap: None,
+        commit_headroom: None,
+    };
+    let s0 = Sample::scripted(scope.changes(), mk_host(t0));
+    let (ledgers, _) = DeviceLedgers::discrete_in(&scope, shape.clone()).read_granted(
+        &s0,
+        DeviceGrant::Own {
+            capacity: TOTAL,
+            free: WDDM_BUDGET,
+            cache_reserve: wddm_reserve,
+            reserve_policy: DiscreteCacheReservePolicy::WddmLocal,
+        },
+    );
+    let ledger = ledgers.device().clone();
+    let records_pool = ledger
+        .pool_block(PoolClass::PRIMARY_RECORDS, NonZeroU64::new(BLOCK_BYTES).unwrap())
+        .blocks;
+
+    // Physically allocated: 16 GiB model/load + 4 GiB bank = 20 GiB resident,
+    // leaving 2 GiB below WDDM_BUDGET (1 GiB above `wddm_reserve`), plus
+    // 1 GiB of unbacked committed claims (`held_now = 21 GiB > physical_resident = 20 GiB`).
+    let load_phys = 16 * GIB;
+    let bank_phys = 4 * GIB;
+    let unbacked_committed = 1 * GIB;
+    let load_claim = ledger
+        .change(|k| ledger.claim_at(&k.claims(), None, CommittedKind::Load, load_phys))
+        .expect("load fits");
+    ledger
+        .change(|_| load_claim.entry().take(&load_claim.entry().change(), load_phys, seismic::memory::Wiring::Pageable))
+        .expect("load allocates");
+    let unbacked_claim = ledger
+        .change(|k| ledger.claim_at(&k.claims(), None, CommittedKind::Arena, unbacked_committed))
+        .expect("unbacked claim fits");
+    let bank_claim = ledger
+        .change(|k| ledger.backing(&k.claims(), PoolClass::PRIMARY_RECORDS, bank_phys))
+        .expect("bank fits");
+    ledger
+        .change(|_| records_pool.take(&records_pool.change(), bank_phys, seismic::memory::Wiring::Pageable))
+        .expect("bank allocates");
+    let bank_entry = bank_claim.into_backed_cache(CacheKind::Bank, Reclaim::Unbacked);
+
+    let phys_left = WDDM_BUDGET - (load_phys + bank_phys);
+    let read_wddm = |at: Instant| {
+        let s = Sample::scripted(scope.changes(), mk_host(at));
+        ledgers.read_granted(
+            &s,
+            DeviceGrant::Own {
+                capacity: TOTAL,
+                free: phys_left,
+                cache_reserve: wddm_reserve,
+                reserve_policy: DiscreteCacheReservePolicy::WddmLocal,
+            },
+        );
+    };
+    read_wddm(t0 + Duration::from_secs(1));
+    read_wddm(t0 + Duration::from_secs(120));
+
+    let est = ledger.estimate();
+    assert_eq!(est.physical_resident(), load_phys + bank_phys);
+    assert_eq!(est.held_now(), load_phys + bank_phys + unbacked_committed);
+    assert!(est.held_now() > est.physical_resident());
+
+    // 1 & 2. With live DXGI reporting `left = 2 GiB`, deducting `unbacked = 1 GiB`
+    //        leaves `available == phys_left - wddm_reserve - unbacked - rise`
+    //        (matching `State::entry_take`).
+    let live_dxgi = seismic::DeviceLocalHeadroom {
+        budget: WDDM_BUDGET,
+        left: phys_left,
+    };
+    let room = bank_physical_headroom(&est, false, Some(live_dxgi))
+        .expect("live WDDM bounds headroom");
+    assert_eq!(room.excess, 0);
+    let expected_avail = phys_left
+        .saturating_sub(wddm_reserve)
+        .saturating_sub(unbacked_committed)
+        .saturating_sub(est.guarantee().max(est.peak_guarantee()));
+    assert_eq!(
+        room.available, expected_avail,
+        "bank_physical_headroom must deduct unbacked held_now - physical_resident from both ledger_avail and live_avail"
+    );
+
+    // 4. `derive_with_device_reserve` applies `device_growth_reserve` consistently
+    //    to `device_room.available`.
+    drop(unbacked_claim);
+    read_wddm(t0 + Duration::from_secs(180));
+    let est_free = ledger.estimate();
+    let room_free = bank_physical_headroom(&est_free, false, Some(live_dxgi))
+        .expect("live WDDM room");
+    assert!(room_free.available >= 512 * MIB, "headroom available once unbacked claim drops");
+    let at_slots = bank_phys / SLOT_BYTES;
+    let reserve = room_free.available;
+    let targets = [HoldingTarget {
+        holding: BankHolding::Experts,
+        tier: BankTier::Bank,
+        at: at_slots,
+        owed: 0,
+        prefill_reserve: 0,
+        device_headroom: Some(room_free),
+        shape: BankShape::new(BLOCK_BYTES, 1, at_slots + 64, at_slots + 64),
+        charge: Box::new(|s| s * SLOT_BYTES),
+    }];
+    let derived = derive_with_device_reserve(&ledgers, &targets, reserve);
+    assert_eq!(
+        derived[0].1, at_slots,
+        "device_growth_reserve must bound device_room.available in derive_with_device_reserve"
+    );
+
+    // 3. Non-WDDM store with `bank_spare == 0` and `live_wddm == None`, where
+    //    `physical_resident > held_now` (yielded `taken` releasing cache whose
+    //    physical bytes have not yet been freed while the taker already freed),
+    //    STILL activates `bank_physical_headroom`.
+    let scope_nw = Ledgers::new();
+    let s_nw = Sample::scripted(scope_nw.changes(), mk_host(t0));
+    let (non_wddm, _) = DeviceLedgers::discrete_in(&scope_nw, shape).read_granted(
+        &s_nw,
+        DeviceGrant::Own {
+            capacity: WDDM_BUDGET,
+            free: WDDM_BUDGET,
+            cache_reserve: 512 * MIB,
+            reserve_policy: DiscreteCacheReservePolicy::Fixed,
+        },
+    );
+    let nw_ledger = non_wddm.device().clone();
+    // Hold `WDDM_BUDGET - 512 MiB` logically committed (unbacked, so
+    // `allocatable` keeps headroom) + `512 MiB` physically allocated backed
+    // cache (`GraphSlots`) so `held_now == WDDM_BUDGET` (`free == 0`).
+    let nw_fill_bytes = WDDM_BUDGET - 512 * MIB;
+    let nw_fill = nw_ledger
+        .change(|k| nw_ledger.claim_at(&k.claims(), None, CommittedKind::Load, nw_fill_bytes))
+        .expect("nw fill fits");
+    let releasing_claim = nw_ledger
+        .change(|k| nw_ledger.claim_at(&k.claims(), None, CommittedKind::GroupClass, 512 * MIB))
+        .expect("releasing claim fits");
+    let releasing_entry = releasing_claim.entry();
+    nw_ledger
+        .change(|_| releasing_entry.take(&releasing_entry.change(), 512 * MIB, seismic::memory::Wiring::Pageable))
+        .expect("releasing entry allocates");
+    let reclaimer = crate::memory::ledger::LocalReclaimer::new(|_, _| {
+        Ok(crate::memory::ledger::ReclaimOutcome::AtFloor)
+    });
+    let releasing_cache = releasing_claim.into_cache(
+        CacheKind::GraphSlots,
+        Reclaim::Backed(
+            Arc::downgrade(&reclaimer) as std::sync::Weak<dyn crate::memory::ledger::CacheReclaimer>,
+        ),
+    );
+    // `taker.entry().take(512 MiB)` sees `free == 0` and yields
+    // `releasing_cache` with `taken = true` (`releasing = 512 MiB`, `shed = 0`).
+    let taker = nw_ledger
+        .change(|k| nw_ledger.claim_at(&k.claims(), None, CommittedKind::Arena, 0))
+        .expect("0-byte taker fits");
+    nw_ledger
+        .change(|_| taker.entry().take(&taker.entry().change(), 512 * MIB, seismic::memory::Wiring::Pageable))
+        .expect("taker yields releasing_cache with taken = true");
+    nw_ledger.change(|_| taker.entry().freed(&taker.entry().change(), 512 * MIB, seismic::memory::Wiring::Pageable));
+    drop(taker);
+    drop(nw_fill);
+
+    let nw_est = nw_ledger.estimate();
+    assert_eq!(nw_est.bank_spare(), 0);
+    assert!(
+        nw_est.physical_resident() > nw_est.held_now(),
+        "precondition: physical_resident ({}) > held_now ({})",
+        nw_est.physical_resident(),
+        nw_est.held_now()
+    );
+    assert!(
+        bank_physical_headroom(&nw_est, false, None).is_some(),
+        "bank_physical_headroom must activate when physical_resident > held_now even with bank_spare == 0"
+    );
+
+    nw_ledger.change(|_| releasing_entry.freed(&releasing_entry.change(), 512 * MIB, seismic::memory::Wiring::Pageable));
+    drop(releasing_cache);
+    drop(bank_entry);
+    ledger.change(|_| records_pool.freed(&records_pool.change(), bank_phys, seismic::memory::Wiring::Pageable));
+    drop(load_claim);
+}

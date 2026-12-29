@@ -18,8 +18,8 @@ pub use crate::repr::{
     DecodeComponent, DecodeDomain, DecodeRecipe, DecodeStep, DecodeTemp, FloatCodeFields,
     FloatCodeFormat, GridCodes, GridSigns, LocalBias, LocalCodes, LookupTable, Minifloat,
     MinimumSign, OperandRecipe, PlaneEncoding, PlaneField, PlaneRead, PlaneSchema,
-    QuantizedComponent, ScaleEncoding, ScaledCodes, TrellisCodes, ValueCodes, GRID_VALUES,
-    TRELLIS_PACKET_VALUES, TRELLIS_SUPER_VALUES,
+    QuantizedComponent, ScaleEncoding, ScaledCodes, TrellisBank1, TrellisCodes, ValueCodes,
+    GRID_VALUES, TRELLIS_PACKET_VALUES, TRELLIS_SUPER_VALUES,
 };
 
 /// A weight's arithmetic (`DecodeAxes::profile`), what consumer forms state
@@ -329,7 +329,7 @@ pub enum SourceDialect {
 /// every cache identity. Registering a new entry changes no other entry's
 /// meaning nor its identity (`ids::registry_id`, keyed by what names it), so
 /// it changes no revision.
-pub const REGISTRY_REVISION: &str = "seismic-registry-v17";
+pub const REGISTRY_REVISION: &str = "seismic-registry-v18";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CapabilityInfo {
@@ -691,19 +691,19 @@ impl RepresentationInfo {
             .any(|plane| matches!(plane.encoding, PlaneEncoding::Trellis(_)))
     }
 
-    /// Whether this representation is a residual Trellis format (`el6`, `el8`)
-    /// whose Chunk-0 base planes (`P0+P1` / `P0..P3`) can be projected in-place
-    /// without reading the separate `codes_hi` residual plane.
+    /// Whether this representation is a Dual-Bank or legacy residual Trellis format
+    /// (`el5..el8`, `el6_legacy`, `el8_legacy`) whose Bank-0 planes can be projected
+    /// in-place without reading the separate `codes_hi` refinement plane.
     pub fn has_trellis_residual(&self) -> bool {
         let packet = match &self.kind {
             RepresentationKind::Packed(packet) => packet,
             RepresentationKind::PackedRows(rows) => &rows.packet,
             RepresentationKind::Dense(_) | RepresentationKind::External(_) => return false,
         };
-        packet.planes.iter().any(|plane| {
+        packet.planes.first().is_some_and(|plane| {
             matches!(
                 plane.encoding,
-                PlaneEncoding::Trellis(trellis) if trellis.residual_bits > 0
+                PlaneEncoding::Trellis(trellis) if trellis.has_refinement()
             )
         })
     }
@@ -2978,7 +2978,7 @@ const K_SCALES: GgufField<'static> = GgufField {
 
 /// Every GGUF source, its block's fields stated in ggml's block layout
 /// (offsets in bits; d, dmin, m are binary16 unless stated).
-const GGUF_SOURCES: [GgufSource; 34] = [
+const GGUF_SOURCES: [GgufSource; 38] = [
     // block_q3_K: hmask[32] | qs[64] | scales[12] | d. A code: two
     // bits of qs, one of hmask; a scale code: four bits of scales[0..8],
     // two of scales[8..12].
@@ -3421,13 +3421,75 @@ const GGUF_SOURCES: [GgufSource; 34] = [
             ],
         },
     },
-    // Unified Elastic V3 zero-LUT Chunk 1:
-    // - `el6` (`197 B`): [S_hi: 1B | init_states: 3B | trellis_codes: 64B | S_lo_rel: 1B | residual: 128B]
-    // - `el8` (`263 B`): [S_hi: 1B | init_states: 5B | trellis_codes: 128B | S_lo_rel: 1B | residual: 128B]
+    // Strictly-nested Dual-Bank SignSwap (`EQ5..EQ8`):
+    // [ Bank 0: S_hi(1B) | init0(5B) | words0(128B) | Bank 1: S_lo_rel(1B) | init1(2..5B) | words1(32..128B) ]
+    GgufSource {
+        encoding: Encoding::Elastic5,
+        name: "gguf_elastic_5",
+        resident: "el5",
+        block: GgufBlock::Own {
+            fields: &[
+                bits!(Words: Part::tiled(6 * 8, 32, [(4, 256), (8, 32)])),
+                bits!(TrellisInit: Part::run(8, 8)),
+                bits!(TrellisBank1Init: Part::run(135 * 8, 8)),
+                bits!(TrellisResidual: Part::tiled(137 * 8, 32, [(1, 256), (8, 32)])),
+                bits!(BlockScale: Part::run(0, 8)),
+                bits!(TrellisResidualScale: Part::run(134 * 8, 8)),
+            ],
+        },
+    },
     GgufSource {
         encoding: Encoding::Elastic6,
         name: "gguf_elastic_6",
         resident: "el6",
+        block: GgufBlock::Own {
+            fields: &[
+                bits!(Words: Part::tiled(6 * 8, 32, [(4, 256), (8, 32)])),
+                bits!(TrellisInit: Part::run(8, 8)),
+                bits!(TrellisBank1Init: Part::run(135 * 8, 8)),
+                bits!(TrellisResidual: Part::tiled(138 * 8, 32, [(2, 256), (8, 32)])),
+                bits!(BlockScale: Part::run(0, 8)),
+                bits!(TrellisResidualScale: Part::run(134 * 8, 8)),
+            ],
+        },
+    },
+    GgufSource {
+        encoding: Encoding::Elastic7,
+        name: "gguf_elastic_7",
+        resident: "el7",
+        block: GgufBlock::Own {
+            fields: &[
+                bits!(Words: Part::tiled(6 * 8, 32, [(4, 256), (8, 32)])),
+                bits!(TrellisInit: Part::run(8, 8)),
+                bits!(TrellisBank1Init: Part::run(135 * 8, 8)),
+                bits!(TrellisResidual: Part::tiled(139 * 8, 32, [(3, 256), (8, 32)])),
+                bits!(BlockScale: Part::run(0, 8)),
+                bits!(TrellisResidualScale: Part::run(134 * 8, 8)),
+            ],
+        },
+    },
+    GgufSource {
+        encoding: Encoding::Elastic8,
+        name: "gguf_elastic_8",
+        resident: "el8",
+        block: GgufBlock::Own {
+            fields: &[
+                bits!(Words: Part::tiled(6 * 8, 32, [(4, 256), (8, 32)])),
+                bits!(TrellisInit: Part::run(8, 8)),
+                bits!(TrellisBank1Init: Part::run(135 * 8, 8)),
+                bits!(TrellisResidual: Part::tiled(140 * 8, 32, [(4, 256), (8, 32)])),
+                bits!(BlockScale: Part::run(0, 8)),
+                bits!(TrellisResidualScale: Part::run(134 * 8, 8)),
+            ],
+        },
+    },
+    // Temporary read-only legacy V3 zero-LUT Chunk 1 (`197 B` / `263 B`):
+    // - `el6_legacy` (`197 B`): [S_hi: 1B | init_states: 3B | trellis_codes: 64B | S_lo_rel: 1B | residual: 128B]
+    // - `el8_legacy` (`263 B`): [S_hi: 1B | init_states: 5B | trellis_codes: 128B | S_lo_rel: 1B | residual: 128B]
+    GgufSource {
+        encoding: Encoding::Elastic6Legacy,
+        name: "gguf_elastic_6_legacy",
+        resident: "el6_legacy",
         block: GgufBlock::Own {
             fields: &[
                 bits!(Words: Part::tiled(4 * 8, 32, [(2, 256), (8, 32)])),
@@ -3439,9 +3501,9 @@ const GGUF_SOURCES: [GgufSource; 34] = [
         },
     },
     GgufSource {
-        encoding: Encoding::Elastic8,
-        name: "gguf_elastic_8",
-        resident: "el8",
+        encoding: Encoding::Elastic8Legacy,
+        name: "gguf_elastic_8_legacy",
+        resident: "el8_legacy",
         block: GgufBlock::Own {
             fields: &[
                 bits!(Words: Part::tiled(6 * 8, 32, [(4, 256), (8, 32)])),
@@ -4371,7 +4433,7 @@ pub(crate) mod internals {
                 .map(|member| packet.planes[*member as usize].bytes_per_group)
                 .sum::<u32>()
         };
-        let scales = coefficients(&["coefficients", "trellis_init"]);
+        let scales = coefficients(&["coefficients", "trellis_init", "trellis_bank1_init"]);
         let supers = coefficients(&[
             "scale_factor",
             "bias_factor",
@@ -4482,18 +4544,18 @@ pub(crate) mod internals {
                         grid: trellis.grid,
                     },
                 }];
-                if trellis.residual_bits > 0 {
+                if let Some(high_bits) = trellis.bank1_row_bits() {
                     let res_plane = packet
                         .planes
                         .iter()
                         .position(|p| p.name == "trellis_residual")
-                        .expect("residual trellis representation has trellis_residual plane")
+                        .expect("refined trellis representation has trellis_residual plane")
                         as u32;
                     planes.push(RowPlaneInfo {
                         name: "codes_hi",
-                        bytes_per_group: group * trellis.residual_bits / 8,
+                        bytes_per_group: group * high_bits / 8,
                         content: RowPlaneContent::TrellisResidual {
-                            bits: trellis.residual_bits,
+                            bits: high_bits,
                             plane: res_plane,
                         },
                     });
@@ -6299,15 +6361,24 @@ mod tests {
             | "gguf_elastic_2"
             | "gguf_elastic_3"
             | "gguf_elastic_4"
+            | "gguf_elastic_5"
             | "gguf_elastic_6"
-            | "gguf_elastic_8" => {
-                let (p, res_bits): (u32, u32) = match source_name {
-                    "gguf_elastic_1" => (1, 0),
-                    "gguf_elastic_2" => (2, 0),
-                    "gguf_elastic_3" => (3, 0),
-                    "gguf_elastic_4" => (4, 0),
-                    "gguf_elastic_6" => (2, 4),
-                    "gguf_elastic_8" => (4, 4),
+            | "gguf_elastic_7"
+            | "gguf_elastic_8"
+            | "gguf_elastic_6_legacy"
+            | "gguf_elastic_8_legacy" => {
+                // `(bank0_planes, dual_bank1_planes, legacy_res_bits)`
+                let (p, bank1_p, legacy_res_bits): (u32, u32, u32) = match source_name {
+                    "gguf_elastic_1" => (1, 0, 0),
+                    "gguf_elastic_2" => (2, 0, 0),
+                    "gguf_elastic_3" => (3, 0, 0),
+                    "gguf_elastic_4" => (4, 0, 0),
+                    "gguf_elastic_5" => (4, 1, 0),
+                    "gguf_elastic_6" => (4, 2, 0),
+                    "gguf_elastic_7" => (4, 3, 0),
+                    "gguf_elastic_8" => (4, 4, 0),
+                    "gguf_elastic_6_legacy" => (2, 0, 4),
+                    "gguf_elastic_8_legacy" => (4, 0, 4),
                     _ => unreachable!(),
                 };
                 let init_bytes = (10 * p).div_ceil(8);
@@ -6326,9 +6397,34 @@ mod tests {
                     "trellis_init",
                     PlaneRepackRecipe::BitRoutes(direct_bits(1, init_bytes)),
                 ));
-                if res_bits > 0 {
+                if bank1_p > 0 {
+                    let bank1_start = code_start + p * 32;
+                    let init1_bytes = (10 * bank1_p).div_ceil(8);
+                    let code1_start = bank1_start + 1 + init1_bytes;
+                    let mut bank1_words_bits = Vec::with_capacity((8 * bank1_p * 32) as usize);
+                    for g in 0..8 {
+                        for k in 0..bank1_p {
+                            let byte_base = code1_start + k * 32 + g * 4;
+                            for bit in 0..32 {
+                                bank1_words_bits.push(Some(byte_base * 8 + bit));
+                            }
+                        }
+                    }
+                    push(plane(
+                        "trellis_bank1_init",
+                        PlaneRepackRecipe::BitRoutes(direct_bits(bank1_start + 1, init1_bytes)),
+                    ));
+                    push(plane(
+                        "trellis_residual",
+                        PlaneRepackRecipe::BitRoutes(bank1_words_bits),
+                    ));
+                    push(plane(
+                        "trellis_residual_scale",
+                        PlaneRepackRecipe::BitRoutes(direct_bits(bank1_start, 1)),
+                    ));
+                } else if legacy_res_bits > 0 {
                     let res_scale_byte = code_start + p * 32;
-                    let res_bytes = 256 * res_bits / 8;
+                    let res_bytes = 256 * legacy_res_bits / 8;
                     push(plane(
                         "trellis_residual",
                         PlaneRepackRecipe::BitRoutes(direct_bits(res_scale_byte + 1, res_bytes)),

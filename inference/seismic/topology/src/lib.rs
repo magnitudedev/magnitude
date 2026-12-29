@@ -39,6 +39,7 @@ pub use model::{
     GrantKind, GrantSource, Host, Identity, InterconnectKind, KindId, Limits, NativeAllocations,
     PhysicalDevice, PhysicalDeviceId, PhysicalIdentity, Reported, ReportedBy, Revision, Store,
     StoreId, StoreIdentity, StoreKind, TransferPath, TransferPathId, VolumeId,
+    WDDM_TARGET_POOL_OBJECTS,
 };
 pub use placement::{
     is_secondary_window_heap, is_usable_unified_heap, mirrors_upload_to_device, place, Contract,

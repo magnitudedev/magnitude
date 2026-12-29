@@ -536,21 +536,29 @@ pub fn bank_physical_headroom(
             excess,
         });
     }
-    if estimate.bank_spare() == 0 && live_wddm.is_none() {
+    if estimate.bank_spare() == 0
+        && live_wddm.is_none()
+        && estimate.physical_resident() <= estimate.held_now()
+    {
         return None;
     }
     let rise = estimate.guarantee().max(estimate.peak_guarantee());
     let reclaimable = estimate
         .yielding_cache()
         .saturating_add(estimate.releasable_spare());
+    let occupied = estimate.physical_resident().max(estimate.held_now());
     let ledger_avail = limit
-        .saturating_sub(estimate.physical_resident())
+        .saturating_sub(occupied)
         .saturating_sub(rise)
         .saturating_add(reclaimable);
     let available = match live_wddm {
         Some((left, reserve)) => {
+            let unbacked = estimate
+                .held_now()
+                .saturating_sub(estimate.physical_resident());
             let live_avail = left
                 .saturating_sub(reserve)
+                .saturating_sub(unbacked)
                 .saturating_sub(rise)
                 .saturating_add(reclaimable);
             ledger_avail.min(live_avail)
@@ -633,7 +641,8 @@ pub fn derive_with_device_reserve<'t>(
                 .saturating_sub(device_growth_reserve);
                 let mut external_over = estimate.held_non_yielding().saturating_sub(limit);
                 if let Some(device_room) = members.iter().find_map(|target| target.device_headroom) {
-                    let device_grow = total_above_floor.saturating_add(device_room.available);
+                    let device_grow = total_above_floor
+                        .saturating_add(device_room.available.saturating_sub(device_growth_reserve));
                     grow_room = grow_room.min(device_grow);
                     if device_room.excess > 0 {
                         let device_hold = total_above_floor.saturating_sub(device_room.excess);

@@ -614,6 +614,9 @@ pub struct WeightScalePlan {
     pub stored_rows: u64,
     /// Row slice offset from `ImportTransform::Rows` (0 for unsliced weights).
     pub row_offset: u64,
+    /// Periodic row permutation from `ImportTransform::PermuteRows` (empty when
+    /// unpermuted), mapping logical row `g * P + i` to stored row `g * P + order[i]`.
+    pub row_permutation: Vec<u64>,
     /// Whether this weight is a 3D expert stack (`true`) or 2D matrix (`false`).
     pub stacked: bool,
     /// Whether a per-expert scalar scale on `ExpertDown` is folded into router
@@ -789,6 +792,18 @@ impl WeightPlan {
 pub struct EmbeddingBinding {
     pub table: Element,
     pub activation: Element,
+    /// Resident second-level scale form (`0` = none, `1` = per-tensor, `2` = per-row).
+    pub table_scale: u8,
+    /// Static inverse basis mode fused into `embedding_rows`
+    /// (`0` = none, `1` = inverse universal fixed `RHT256`, `2` = self-inverse `WHT256`).
+    pub rht_mode: u8,
+}
+
+impl EmbeddingBinding {
+    /// Static `RHT` mode fused into `embedding_rows` (`0`, `1`, or `2`).
+    pub const fn rht_mode(self) -> u64 {
+        self.rht_mode as u64
+    }
 }
 
 /// A rounding as the entries take it (`rounding.seismic`'s four scalars):
@@ -1976,10 +1991,10 @@ impl AttentionBinding {
         }
     }
 
-    /// Static `RHT` mode fused into residual `attention_output` (`0` = none).
+    /// Static `RHT` mode fused into `attention_output` (residual tail) or
+    /// `project_rows` (post-norm / gated post-norm tail) (`0` = none).
     pub fn fused_rht_out(&self) -> u64 {
         if self.rht_out()
-            && matches!(self.tail, SublayerTail::Residual)
             && self.output.operand_recipe() == seismic::OperandRecipe::Rounded
         {
             self.static_rht_mode().unwrap_or(0)
@@ -2328,7 +2343,49 @@ impl DenseBinding {
         self.input_basis.is_some() && self.down.is_trellis()
     }
 
-    /// Whether any projection in this dense FFN runs `block_fwht_256`.
+    /// Static basis rotation mode (`1` fixed `RHT256`, `2` pure `WHT256`) when
+    /// `input_basis` is a static mode that fuses directly into dense kernels.
+    pub fn static_rht_mode(&self) -> Option<u64> {
+        self.input_basis.and_then(|b| b.static_rht_mode())
+    }
+
+    /// Static `RHT` mode fused into gated `dense_expand` (`0` = none).
+    pub fn fused_rht_up(&self) -> u64 {
+        if self.rht_up()
+            && self
+                .gate
+                .is_some_and(|g| g.operand_recipe() == seismic::OperandRecipe::Rounded)
+            && self.up.operand_recipe() == seismic::OperandRecipe::Rounded
+        {
+            self.static_rht_mode().unwrap_or(0)
+        } else {
+            0
+        }
+    }
+
+    /// Static `RHT` mode fused into post-norm `project_rows` for `down` (`0` = none).
+    pub fn fused_rht_down(&self) -> u64 {
+        if self.rht_down()
+            && !matches!(self.tail, SublayerTail::Residual)
+            && self.down.operand_recipe() == seismic::OperandRecipe::Rounded
+        {
+            self.static_rht_mode().unwrap_or(0)
+        } else {
+            0
+        }
+    }
+
+    /// Whether `gate`/`up` require an external `block_fwht_256` launch.
+    pub fn needs_external_rht_up(&self) -> bool {
+        self.rht_up() && self.fused_rht_up() == 0
+    }
+
+    /// Whether `down` requires an external `block_fwht_256` launch.
+    pub fn needs_external_rht_down(&self) -> bool {
+        self.rht_down() && self.fused_rht_down() == 0
+    }
+
+    /// Whether any projection in this dense FFN uses online RHT (fused or external).
     pub fn uses_rht(&self) -> bool {
         self.rht_up() || self.rht_down()
     }
@@ -4133,6 +4190,20 @@ impl ModelLoadPlan {
         self.streamed_embedding.is_some()
     }
 
+    /// Upper bound on weight storage bytes that switching the target embedding
+    /// to its streamed (`DeviceTable`) fallback could reclaim (`0` when no
+    /// fallback exists).
+    pub(crate) fn streamed_embedding_reclaimable_bytes(&self) -> u64 {
+        let Some(streamed) = self.streamed_embedding.as_ref() else {
+            return 0;
+        };
+        self.target
+            .iter()
+            .find(|w| w.role == streamed.role)
+            .and_then(|whole| self.weight_storage_bytes(whole).ok())
+            .unwrap_or(u64::MAX)
+    }
+
     /// Replace the target's opportunistically whole embedding weight with its
     /// streamed (`DeviceTable`) fallback, reclaiming the whole table's bytes
     /// (e.g. for resident expert slots in a partial streamed MoE bank). Returns
@@ -5638,6 +5709,11 @@ fn weight_scale(
         0
     };
     let row_offset = crate::import_transforms::row_scale_offset(descriptor);
+    let row_permutation = if row_tensor.is_some() {
+        crate::import_transforms::row_scale_permutation(descriptor)
+    } else {
+        Vec::new()
+    };
     let (stored_rows, rows) = if let Some(row_tensor) = row_tensor {
         let stored = inventory.get(row_tensor).ok_or_else(|| {
             format!(
@@ -5684,6 +5760,7 @@ fn weight_scale(
         row_tensor: row_tensor.map(str::to_owned),
         stored_rows,
         row_offset,
+        row_permutation,
         stacked,
         folded_per_expert,
         extent: matrices,

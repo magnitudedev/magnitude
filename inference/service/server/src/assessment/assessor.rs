@@ -142,11 +142,80 @@ impl AssessmentPriority {
     }
 }
 
+/// Background priority tiers admitted through `ModelAssessor::background_scheduler`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum BackgroundPriority {
+    /// Installed ready local models (enrichment + assessment); directly gates Chat & `/v1/models`.
+    LocalModels,
+    /// Top-ECI global & top-3 US uninstalled Explore ladders + their drafter fits.
+    CatalogFrontier,
+    /// Remaining lower-ECI catalog ladders, tail refinish, Hub enrichment.
+    BackgroundCatalog,
+    /// Concurrency-1 background Popular HF warming; yields to all higher tiers.
+    IdleDrip,
+}
+
+impl BackgroundPriority {
+    pub(crate) const fn as_assessment_priority(self) -> AssessmentPriority {
+        match self {
+            Self::LocalModels => AssessmentPriority::LocalModels,
+            Self::CatalogFrontier => AssessmentPriority::CatalogFrontier,
+            Self::BackgroundCatalog => AssessmentPriority::BackgroundCatalog,
+            Self::IdleDrip => AssessmentPriority::IdleDrip,
+        }
+    }
+}
+
+impl From<BackgroundPriority> for AssessmentPriority {
+    fn from(priority: BackgroundPriority) -> Self {
+        priority.as_assessment_priority()
+    }
+}
+
+/// RAII permit proving the caller has already been admitted through
+/// `ModelAssessor::background_scheduler` (lock level `L0'`) at a background tier before touching
+/// `DeviceLock` (`L1`), per-key gates / preparation `OnceCell`s (`L2`), or the non-pausable
+/// `preparation_scheduler` (`L3`).
+pub struct BackgroundPermit {
+    _permit: SchedulerPermit,
+    priority: BackgroundPriority,
+}
+
+impl BackgroundPermit {
+    pub(crate) fn priority(&self) -> BackgroundPriority {
+        self.priority
+    }
+}
+
+/// Compile-time proof of admission for assessment work entering `HostDevice::share` (`L1`),
+/// per-key gates / preparation `OnceCell`s (`L2`), or `preparation_scheduler` (`L3`).
+///
+/// Interactive callers bypass `background_scheduler`; every background tier (including
+/// [`BackgroundPriority::IdleDrip`]) must borrow an already-acquired [`BackgroundPermit`], making
+/// it a compile error for background work to acquire `DeviceLock`, gates, `OnceCell`, or
+/// `preparation_scheduler` without first clearing `L0'`.
+#[derive(Clone, Copy)]
+pub enum AssessmentAdmission<'a> {
+    Interactive,
+    Background(&'a BackgroundPermit),
+}
+
+impl AssessmentAdmission<'_> {
+    pub(crate) fn priority(self) -> AssessmentPriority {
+        match self {
+            Self::Interactive => AssessmentPriority::Interactive,
+            Self::Background(permit) => permit.priority().as_assessment_priority(),
+        }
+    }
+}
+
 struct SchedulerState {
     active_total: usize,
     active_background: usize,
     active_idle_drip: usize,
+    background_pauses: usize,
     waiters: [std::collections::VecDeque<tokio::sync::oneshot::Sender<SchedulerPermit>>; 5],
+    background_idle_waiters: Vec<tokio::sync::oneshot::Sender<()>>,
 }
 
 impl SchedulerState {
@@ -179,10 +248,12 @@ impl SchedulerState {
             AssessmentPriority::LocalModels
             | AssessmentPriority::CatalogFrontier
             | AssessmentPriority::BackgroundCatalog => {
-                self.active_background < background_concurrency
+                self.background_pauses == 0 && self.active_background < background_concurrency
             }
             AssessmentPriority::IdleDrip => {
-                self.active_background < background_concurrency && self.active_idle_drip == 0
+                self.background_pauses == 0
+                    && self.active_background < background_concurrency
+                    && self.active_idle_drip == 0
             }
         }
     }
@@ -201,10 +272,60 @@ impl SchedulerState {
         self.active_total -= 1;
         if priority != AssessmentPriority::Interactive {
             self.active_background -= 1;
+            if self.active_background == 0 {
+                for waiter in self.background_idle_waiters.drain(..) {
+                    let _ = waiter.send(());
+                }
+            }
         }
         if priority == AssessmentPriority::IdleDrip {
             self.active_idle_drip -= 1;
         }
+    }
+}
+
+/// RAII pause hold on an [`AssessmentScheduler`]. Dropping it decrements the
+/// pause counter and wakes eligible queued waiters automatically.
+pub(crate) struct SchedulerPauseGuard {
+    scheduler: Option<Arc<AssessmentScheduler>>,
+}
+
+impl Drop for SchedulerPauseGuard {
+    fn drop(&mut self) {
+        if let Some(scheduler) = self.scheduler.take() {
+            scheduler.resume();
+        }
+    }
+}
+
+/// RAII guard holding `background_scheduler` (`L0'`) paused across all four background tiers
+/// (`LocalModels`, `CatalogFrontier`, `BackgroundCatalog`, `IdleDrip`) while a foreground model
+/// load is active. Leaf `preparation_scheduler` (`L3`) is non-pausable by construction so
+/// already-admitted background work always drains cleanly. Dropping this guard immediately
+/// resumes queued background assessments.
+pub struct ForegroundLoadGuard {
+    _background: SchedulerPauseGuard,
+}
+
+/// Strictly non-pausable leaf scheduler (`L3`) for synchronous engine assessment closures
+/// (`prepare_model_assessment*`, `finish_model_assessment_at_tiers`, `assess_tight_fit_context`,
+/// `assess_context_rungs`). Exposes no `pause` method by construction so nothing held at
+/// `L1`/`L2` (`DeviceLock`, `gates`, `work_gates`, `OnceCell`) can ever block behind a
+/// foreground pause.
+pub(crate) struct PreparationScheduler(Arc<AssessmentScheduler>);
+
+impl PreparationScheduler {
+    pub(crate) fn for_host() -> Self {
+        Self(AssessmentScheduler::for_host())
+    }
+
+    pub(crate) async fn wait_background_idle(&self) {
+        self.0.wait_background_idle().await;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_counts(&self) -> (usize, usize, usize) {
+        self.0.active_counts()
     }
 }
 
@@ -256,7 +377,9 @@ impl AssessmentScheduler {
                 active_total: 0,
                 active_background: 0,
                 active_idle_drip: 0,
+                background_pauses: 0,
                 waiters: std::array::from_fn(|_| std::collections::VecDeque::new()),
+                background_idle_waiters: Vec::new(),
             }),
         })
     }
@@ -305,6 +428,54 @@ impl AssessmentScheduler {
             .expect("assessment scheduler lock poisoned");
         state.record_release(priority);
         dispatch_locked(self, &mut state);
+    }
+
+    pub(crate) fn pause(self: &Arc<Self>) -> SchedulerPauseGuard {
+        let mut state = self
+            .state
+            .lock()
+            .expect("assessment scheduler lock poisoned");
+        state.background_pauses += 1;
+        SchedulerPauseGuard {
+            scheduler: Some(Arc::clone(self)),
+        }
+    }
+
+    fn resume(self: &Arc<Self>) {
+        let mut state = self
+            .state
+            .lock()
+            .expect("assessment scheduler lock poisoned");
+        state.background_pauses -= 1;
+        dispatch_locked(self, &mut state);
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn acquire_background(
+        self: &Arc<Self>,
+        priority: BackgroundPriority,
+    ) -> BackgroundPermit {
+        let permit = self.acquire(priority.as_assessment_priority()).await;
+        BackgroundPermit {
+            _permit: permit,
+            priority,
+        }
+    }
+
+    pub(crate) async fn wait_background_idle(self: &Arc<Self>) {
+        let rx = {
+            let mut state = self
+                .state
+                .lock()
+                .expect("assessment scheduler lock poisoned");
+            if state.active_background == 0 {
+                return;
+            }
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            state.background_idle_waiters.push(tx);
+            rx
+        };
+        let _ = rx.await;
     }
 
     #[cfg(test)]
@@ -371,11 +542,12 @@ pub struct ModelAssessor {
     /// concurrent subscribers cannot fan out and saturate desktop CPUs.
     background_concurrency: usize,
     background_scheduler: Arc<AssessmentScheduler>,
-    /// Single-owner 4-tier priority scheduler for synchronous engine assessment closures
-    /// (`prepare_model_assessment*`, `finish_model_assessment_at_tiers`, `assess_tight_fit_context`,
-    /// `assess_context_rungs`). Kept separate from `background_scheduler` so leaf preparations
-    /// never deadlock when invoked from background tasks that already hold a background permit.
-    preparation_scheduler: Arc<AssessmentScheduler>,
+    /// Strictly non-pausable leaf priority scheduler (`L3`) for synchronous engine assessment
+    /// closures (`prepare_model_assessment*`, `finish_model_assessment_at_tiers`,
+    /// `assess_tight_fit_context`, `assess_context_rungs`). Kept separate from
+    /// `background_scheduler` (`L0'`) so leaf preparations never deadlock when invoked from
+    /// background tasks that already hold a `BackgroundPermit`, `DeviceLock`, or cache gate.
+    preparation_scheduler: PreparationScheduler,
 }
 
 impl ModelAssessor {
@@ -402,7 +574,7 @@ impl ModelAssessor {
                 background_concurrency,
                 background_concurrency,
             ),
-            preparation_scheduler: AssessmentScheduler::for_host(),
+            preparation_scheduler: PreparationScheduler::for_host(),
         }
     }
 
@@ -412,35 +584,42 @@ impl ModelAssessor {
         self.background_concurrency
     }
 
-    /// Acquire one permit from the shared background assessment scheduler at `priority`.
+    /// Acquire one permit from the shared background assessment scheduler (`L0'`) at `priority`.
     pub(crate) async fn acquire_background_permit(
         &self,
-        priority: AssessmentPriority,
-    ) -> SchedulerPermit {
-        self.background_scheduler.acquire(priority).await
+        priority: BackgroundPriority,
+    ) -> BackgroundPermit {
+        let permit = self
+            .background_scheduler
+            .acquire(priority.as_assessment_priority())
+            .await;
+        BackgroundPermit {
+            _permit: permit,
+            priority,
+        }
     }
 
     /// Execute one synchronous engine assessment closure (`prepare_model_assessment*`,
     /// `finish_model_assessment_at_tiers`, `assess_tight_fit_context`, `assess_context_rungs`) on
-    /// the blocking pool under `preparation_scheduler` at `priority`.
-    pub(crate) async fn run_preparation_with_priority<T, F>(
+    /// the blocking pool under the non-pausable `preparation_scheduler` (`L3`).
+    pub(crate) async fn run_preparation_with_admission<T, F>(
         &self,
-        priority: AssessmentPriority,
+        admission: AssessmentAdmission<'_>,
         work: F,
     ) -> T
     where
         T: Send + 'static,
         F: FnOnce() -> T + Send + 'static,
     {
-        run_with_preparation_permit(&self.preparation_scheduler, priority, work).await
+        run_with_preparation_permit(&self.preparation_scheduler.0, admission.priority(), work).await
     }
 
-    /// Execute one synchronous engine assessment closure under `preparation_scheduler` at
-    /// `priority`, aborting immediately without consuming CPU if `cancelled` is set before
-    /// queuing, after waking, or inside the blocking closure before calling `work`.
-    pub(crate) async fn run_preparation_cancellable_with_priority<T, F>(
+    /// Execute one synchronous engine assessment closure under the non-pausable
+    /// `preparation_scheduler` (`L3`), aborting immediately without consuming CPU if `cancelled`
+    /// is set before queuing, after waking, or inside the blocking closure before calling `work`.
+    pub(crate) async fn run_preparation_cancellable_with_admission<T, F>(
         &self,
-        priority: AssessmentPriority,
+        admission: AssessmentAdmission<'_>,
         cancelled: &Arc<std::sync::atomic::AtomicBool>,
         work: F,
     ) -> Option<T>
@@ -449,8 +628,8 @@ impl ModelAssessor {
         F: FnOnce() -> T + Send + 'static,
     {
         run_with_preparation_permit_cancellable(
-            &self.preparation_scheduler,
-            priority,
+            &self.preparation_scheduler.0,
+            admission.priority(),
             cancelled,
             work,
         )
@@ -494,6 +673,32 @@ impl ModelAssessor {
         &self.release_catalog
     }
 
+    /// Pause `background_scheduler` (`L0'`) across all four background tiers while a foreground
+    /// model load runs, without blocking `Interactive` assessments or already-admitted background
+    /// work draining through the non-pausable `preparation_scheduler` (`L3`).
+    pub fn pause_background_for_load(&self) -> ForegroundLoadGuard {
+        ForegroundLoadGuard {
+            _background: self.background_scheduler.pause(),
+        }
+    }
+
+    /// Pause background assessment queues for the lifetime of an active
+    /// foreground model load, wait briefly for any currently running
+    /// background preparation closures to finish so caches are not evicted out
+    /// from under them, and then release cached preparations and release
+    /// headers. Dropping the returned [`ForegroundLoadGuard`] resumes
+    /// background assessments automatically.
+    pub async fn quiesce_and_release_caches_for_load(&self) -> ForegroundLoadGuard {
+        let guard = self.pause_background_for_load();
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            self.preparation_scheduler.wait_background_idle(),
+        )
+        .await;
+        self.release_caches();
+        guard
+    }
+
     /// Release cached model preparations and decompressed release planner headers,
     /// then ask the platform allocator to return freed pages to the OS so
     /// `magnitude-main` does not hold gigabytes of stale planning graphs when a
@@ -516,6 +721,11 @@ impl ModelAssessor {
             .lock()
             .expect("assessment preparations lock poisoned")
             .len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn preparation_active_counts(&self) -> (usize, usize, usize) {
+        self.preparation_scheduler.active_counts()
     }
 
     /// Resolve a bundle's exact material: release headers for a catalog bundle, installed files
@@ -604,13 +814,13 @@ impl ModelAssessor {
     pub(crate) async fn assess_rungs_for_bundle(
         &self,
         bundle: ServableModelBundle,
-        priority: AssessmentPriority,
+        admission: AssessmentAdmission<'_>,
     ) -> Result<Option<(u32, Vec<ContextRungAssessment>)>, InventoryError> {
         let environment = self.environment();
-        let prepared = Box::pin(self.prepare_bundle_cached_with_priority(
+        let prepared = Box::pin(self.prepare_bundle_cached_with_admission(
             &environment,
             bundle,
-            priority,
+            admission,
         ))
         .await
         .map_err(|failure| InventoryError::ModelOperation {
@@ -618,7 +828,7 @@ impl ModelAssessor {
             message: failure.message,
             retryable: failure.retryable,
         })?;
-        self.assess_rungs_prepared(prepared, environment, priority)
+        self.assess_rungs_prepared(prepared, environment, admission)
             .await
     }
 
@@ -635,13 +845,14 @@ impl ModelAssessor {
         )
     }
 
-    /// Resolve and prepare `bundle` on `environment`'s structure at `priority`, reusing any prior
-    /// preparation for `(environment.structure_id, bundle_key)` and deduplicating concurrent work.
-    pub async fn prepare_bundle_cached_with_priority(
+    /// Resolve and prepare `bundle` on `environment`'s structure under `admission`, reusing any
+    /// prior preparation for `(environment.structure_id, bundle_key)` and deduplicating concurrent
+    /// work.
+    pub async fn prepare_bundle_cached_with_admission(
         &self,
         environment: &AssessmentEnvironment,
         bundle: ServableModelBundle,
-        priority: AssessmentPriority,
+        admission: AssessmentAdmission<'_>,
     ) -> PreparationResult {
         let bundle_key = servable_model_bundle_key_for_bundle(&bundle);
         let cache_key = (Arc::clone(&environment.structure_id), bundle_key.clone());
@@ -649,7 +860,7 @@ impl ModelAssessor {
         let structure = Arc::clone(&environment.setup.structure);
         let result = cell
             .get_or_try_init(|| {
-                self.prepare_bundle_uncached(structure, bundle_key, bundle, priority)
+                self.prepare_bundle_uncached(structure, bundle_key, bundle, admission)
             })
             .await
             .map(Arc::clone);
@@ -675,7 +886,7 @@ impl ModelAssessor {
         structure: Arc<AssessmentStructure>,
         bundle_key: ServableModelBundleKey,
         bundle: ServableModelBundle,
-        priority: AssessmentPriority,
+        admission: AssessmentAdmission<'_>,
     ) -> PreparationResult {
         if let Some(headers) = self
             .release_catalog
@@ -685,7 +896,7 @@ impl ModelAssessor {
             let package =
                 engine_release_material(&bundle, &headers).map_err(assessment_drop_failure)?;
             let prepared = self
-                .run_preparation_with_priority(priority, move || {
+                .run_preparation_with_admission(admission, move || {
                     prepare_model_assessment_from(&package, &headers, &structure)
                 })
                 .await
@@ -698,7 +909,7 @@ impl ModelAssessor {
             .map_err(assessment_drop_failure)?;
         let package = engine_material(&resolved).map_err(assessment_drop_failure)?;
         let prepared = self
-            .run_preparation_with_priority(priority, move || {
+            .run_preparation_with_admission(admission, move || {
                 // The resolved material (a catalog bundle's materialized headers) lives until
                 // preparation has read it.
                 let _material = resolved;
@@ -748,20 +959,20 @@ impl ModelAssessor {
         Ok((prepared, fallback_context))
     }
 
-    /// One attempt at `work` at [`AssessmentPriority::Interactive`] (for on-demand serving/load
+    /// One attempt at `work` at [`AssessmentAdmission::Interactive`] (for on-demand serving/load
     /// paths). `Ok` carries the target's terminal disposition; `Err` is an operational failure the
     /// pool records as `Dropped`.
     pub async fn assess(&self, work: AssessmentWork) -> Result<AssessmentOutcome, InventoryError> {
-        self.assess_with_priority(work, AssessmentPriority::Interactive)
+        self.assess_with_admission(work, AssessmentAdmission::Interactive)
             .await
     }
 
-    /// One attempt at `work` scheduled at `priority`. `Ok` carries the target's terminal
+    /// One attempt at `work` scheduled under `admission`. `Ok` carries the target's terminal
     /// disposition; `Err` is an operational failure the pool records as `Dropped`.
-    pub async fn assess_with_priority(
+    pub async fn assess_with_admission(
         &self,
         work: AssessmentWork,
-        priority: AssessmentPriority,
+        admission: AssessmentAdmission<'_>,
     ) -> Result<AssessmentOutcome, InventoryError> {
         let AssessmentWork {
             key,
@@ -789,10 +1000,10 @@ impl ModelAssessor {
                 result: Ok(cached),
             });
         }
-        let prepared = match Box::pin(self.prepare_bundle_cached_with_priority(
+        let prepared = match Box::pin(self.prepare_bundle_cached_with_admission(
             &environment,
             configuration.bundle,
-            priority,
+            admission,
         ))
         .await
         {
@@ -806,7 +1017,7 @@ impl ModelAssessor {
         };
         let assessed = Box::pin(assess_prepared(
             &self.preparation_scheduler,
-            priority,
+            admission,
             prepared,
             &bundle_key,
             profile,
@@ -994,7 +1205,7 @@ impl ModelAssessor {
         &self,
         prepared: Arc<PreparedModelAssessment>,
         environment: Arc<AssessmentEnvironment>,
-        priority: AssessmentPriority,
+        admission: AssessmentAdmission<'_>,
     ) -> Result<Option<(u32, Vec<ContextRungAssessment>)>, InventoryError> {
         let context_limit = match prepared.as_ref() {
             PreparedModelAssessment::Unsupported { .. } => return Ok(None),
@@ -1003,7 +1214,7 @@ impl ModelAssessor {
         let depths = performance_depths(context_limit);
         let engine_environment = Arc::clone(&environment);
         let rungs = self
-            .run_preparation_with_priority(priority, move || {
+            .run_preparation_with_admission(admission, move || {
                 assess_context_rungs(&prepared, &engine_environment.setup, &depths, PROFILE_SEQUENCES)
             })
             .await
@@ -1061,8 +1272,8 @@ pub(crate) fn tight_fit_from_execution(execution: Option<ModelExecution>) -> Opt
 }
 
 async fn assess_prepared(
-    scheduler: &Arc<AssessmentScheduler>,
-    priority: AssessmentPriority,
+    scheduler: &PreparationScheduler,
+    admission: AssessmentAdmission<'_>,
     prepared: Arc<PreparedModelAssessment>,
     bundle_key: &ServableModelBundleKey,
     profile: ModelAssessmentProfile,
@@ -1073,7 +1284,7 @@ async fn assess_prepared(
     let check_tight_fit = profile.context_choice.is_auto();
     let engine_environment = Arc::clone(&environment);
     let started = std::time::Instant::now();
-    let assessed = run_with_preparation_permit(scheduler, priority, move || {
+    let assessed = run_with_preparation_permit(&scheduler.0, admission.priority(), move || {
         let setup = &engine_environment.setup;
         let outcome = finish_model_assessment_at_tiers(
             &prepared,
@@ -2283,6 +2494,61 @@ mod tests {
         assert_eq!(scheduler.active_counts(), (1, 1, 0));
         // Drop rx_future WITHOUT polling it again: must drop the buffered SchedulerPermit and release!
         drop(rx_future);
+        assert_eq!(scheduler.active_counts(), (0, 0, 0));
+    }
+
+    #[tokio::test]
+    async fn foreground_pause_blocks_background_allows_interactive_and_resumes_on_drop() {
+        let scheduler = AssessmentScheduler::new(2, 3);
+        let in_flight = scheduler.acquire(AssessmentPriority::BackgroundCatalog).await;
+
+        let pause = scheduler.pause();
+
+        // New background tiers must wait while paused, while Interactive is admitted immediately.
+        let s_bg = Arc::clone(&scheduler);
+        let bg_task = tokio::spawn(async move {
+            let _permit = s_bg.acquire(AssessmentPriority::LocalModels).await;
+        });
+        let s_drip = Arc::clone(&scheduler);
+        let drip_task = tokio::spawn(async move {
+            let _permit = s_drip.acquire(AssessmentPriority::IdleDrip).await;
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        assert!(!bg_task.is_finished(), "background work must remain paused");
+        assert!(!drip_task.is_finished(), "idle drip must remain paused");
+
+        let interactive = tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            scheduler.acquire(AssessmentPriority::Interactive),
+        )
+        .await
+        .expect("Interactive must not be blocked by foreground background pause");
+        drop(interactive);
+
+        // wait_background_idle completes as soon as the already-running background permit drops.
+        let s_idle = Arc::clone(&scheduler);
+        let idle_wait = tokio::spawn(async move {
+            s_idle.wait_background_idle().await;
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        assert!(!idle_wait.is_finished(), "must wait for in-flight background work");
+        drop(in_flight);
+        tokio::time::timeout(std::time::Duration::from_millis(100), idle_wait)
+            .await
+            .expect("idle wait must wake once in-flight background work finishes")
+            .unwrap();
+        assert!(!bg_task.is_finished(), "paused background waiters stay queued after drain");
+
+        // Dropping the pause guard immediately resumes queued background waiters.
+        drop(pause);
+        tokio::time::timeout(std::time::Duration::from_millis(100), bg_task)
+            .await
+            .expect("background waiter must wake after pause drops")
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_millis(100), drip_task)
+            .await
+            .expect("idle drip waiter must wake after pause drops")
+            .unwrap();
         assert_eq!(scheduler.active_counts(), (0, 0, 0));
     }
 }

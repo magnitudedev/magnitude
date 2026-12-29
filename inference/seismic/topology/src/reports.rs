@@ -522,6 +522,7 @@ pub fn build(revision: Revision, reports: &Reports) -> DeviceTopology {
                     least: 0,
                     granularity: reports.page,
                     max_allocation: reports.cpu.max_allocation,
+                    target_pool_objects: 0,
                 }),
             },
             tensor_operations: false,
@@ -577,6 +578,7 @@ pub fn build(revision: Revision, reports: &Reports) -> DeviceTopology {
                     least: 0,
                     granularity: reports.page,
                     max_allocation: metal.max_allocation,
+                    target_pool_objects: 0,
                 }),
             },
             tensor_operations: metal.tensor_operations,
@@ -654,12 +656,15 @@ pub fn build(revision: Revision, reports: &Reports) -> DeviceTopology {
                     least: 0,
                     granularity: cuda.allocation_granularity,
                     max_allocation: cuda.max_allocation,
+                    target_pool_objects: 0,
                 }),
             },
             tensor_operations: false,
             prefers_direct_prefill: cuda.prefers_direct_prefill,
             has_side_queue: true,
-            wddm: cuda.luid.is_some(),
+            wddm: cuda
+                .luid
+                .is_some_and(|luid| reports.adapters.iter().any(|adapter| adapter.luid == luid)),
             properties: cuda.properties,
         });
         let Ok((usable, contracts)) = placement else {
@@ -757,6 +762,11 @@ pub fn build(revision: Revision, reports: &Reports) -> DeviceTopology {
                     plan_placements(&vulkan.kinds, matches!(decided, Decided::Host))?;
                 Ok((decided, contracts))
             });
+        let wddm = vulkan.kind != ExecutorKind::Cpu
+            && vulkan
+                .memory
+                .luid
+                .is_some_and(|luid| reports.adapters.iter().any(|adapter| adapter.luid == luid));
         let mut executor = builder.executor(ExecutorReport {
             physical,
             selector: ExecutorSelector::Vulkan { uuid: vulkan.uuid },
@@ -773,12 +783,17 @@ pub fn build(revision: Revision, reports: &Reports) -> DeviceTopology {
                     least,
                     granularity: 1,
                     max_allocation: vulkan.max_allocation,
+                    target_pool_objects: if wddm {
+                        crate::WDDM_TARGET_POOL_OBJECTS
+                    } else {
+                        0
+                    },
                 }),
             },
             tensor_operations: false,
             prefers_direct_prefill: false,
             has_side_queue: vulkan.has_side_queue,
-            wddm: vulkan.kind != ExecutorKind::Cpu && vulkan.memory.luid.is_some(),
+            wddm,
             properties: vulkan.properties,
         });
         let Ok((decided, contracts)) = placement else {

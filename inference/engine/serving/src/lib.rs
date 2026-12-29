@@ -20,7 +20,7 @@ mod media;
 pub mod mongrelkv;
 pub mod properties;
 pub mod responses;
-mod sampling;
+pub mod sampling;
 pub mod source;
 mod wire;
 #[cfg(test)]
@@ -52,6 +52,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 pub use error::{ApiError, ApiErrorBody, ErrorResponse, ModelUnavailable, ServingError};
 pub use media::MAX_HTTP_BODY_BYTES;
 pub use mongrelkv::MongrelKvRequest;
+pub use sampling::{PreparedGenerationRequest, SamplingDefaults};
 pub use source::{
     BoundInvocation, GenerationEvent, GenerationStream, HostChat, LoadProgress, ModelInvocation,
     ModelLoadProgress, ModelLoadStage, ModelLookup, ServedModels,

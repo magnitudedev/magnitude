@@ -1,6 +1,6 @@
 import { useCallback, useMemo } from "react"
 import { Atom, Registry, Result, useAtomSet, useAtomValue } from "@effect-atom/atom-react"
-import { Cause, Context, Effect, Layer, Option, Schema } from "effect"
+import { Cause, Context, Data, Effect, Layer, Option, Schema } from "effect"
 import { Mutation, QueryClient } from "@magnitudedev/effect-query"
 import { Models } from "../operations"
 import {
@@ -42,6 +42,21 @@ export interface LocalModelCommandStatus {
   readonly pendingOperations: ReadonlyArray<LocalModelCommand>
   readonly failures: ReadonlyArray<LocalModelCommandFailure>
 }
+
+export type LocalModelDownloadStatus =
+  | { readonly _tag: "Idle" }
+  | { readonly _tag: "Starting" }
+  | { readonly _tag: "InstallFailed"; readonly failure: LocalModelCommandFailure }
+  | { readonly _tag: "AddFailed"; readonly error: unknown }
+
+const idleDownload: LocalModelDownloadStatus = { _tag: "Idle" }
+
+const isInstallRequest = (entry: Mutation.State<Mutation.Any>): entry is Mutation.State<typeof Models.SyncLocalModel> =>
+  entry.mutation === Models.SyncLocalModel
+
+const isAddRequest = (entry: Mutation.State<Mutation.Any>): entry is Mutation.State<typeof Models.AddHuggingFaceModel> =>
+  entry.mutation === Models.AddHuggingFaceModel
+
 /** Select exact model/command outcomes; a domain failure is displayed from its richer resource state. */
 export const localModelCommandStatus = (modelId: ModelId, commands: ReadonlyArray<ReadonlyArray<ModelCommandObservation>>, model: Option.Option<LocalModel>): LocalModelCommandStatus => {
   const latest = commands.flatMap(history => {
@@ -114,6 +129,23 @@ const makeLocalModels = Effect.gen(function* () {
     observeCommand(Models.SetModelContext, "context"),
     observeCommand(Models.HideModel, "hide"), observeCommand(Models.UnhideModel, "unhide"),
   ])
+  const downloadRequests = yield* Mutation.state({
+    filters: { predicate: entry => isInstallRequest(entry) || isAddRequest(entry) },
+  })
+  // Inspection can change which command the same quant offers. Use their shared submission order.
+  const downloadStatus = Atom.family(([modelId, repository, version]: readonly [string, string | null, string]) => Atom.make((get): LocalModelDownloadStatus => {
+    const latest = get(downloadRequests).findLast(entry =>
+      isInstallRequest(entry) ? entry.input.modelId === modelId
+        : isAddRequest(entry) && entry.input.repository === repository
+          && Option.isNone(entry.input.revision) && Option.contains(entry.input.version, version),
+    )
+    if (latest === undefined) return idleDownload
+    if (latest.result.waiting) return { _tag: "Starting" }
+    if (!Result.isFailure(latest.result)) return idleDownload
+    return isInstallRequest(latest)
+      ? { _tag: "InstallFailed", failure: localModelCommandFailure("install", latest.result.cause) }
+      : { _tag: "AddFailed", error: Option.getOrUndefined(Cause.failureOption(latest.result.cause)) }
+  }))
   const commandStatus = Atom.family((modelId: ModelId) => Atom.make(get => {
     const observed = get(state)
     const model = Result.isSuccess(observed) ? Option.fromNullable(observed.value.models.find(value => value.modelId === modelId)) : Option.none<LocalModel>()
@@ -138,6 +170,7 @@ const makeLocalModels = Effect.gen(function* () {
     hidden,
     commandStatus,
     commandStatuses,
+    downloadStatus,
     stopStatus,
     load: (modelId: ModelId) => Mutation.execute(load, { modelId }).pipe(provideRegistry),
     stop: Mutation.execute(stop, {}).pipe(provideRegistry),
@@ -209,6 +242,17 @@ export function useLocalModelStopStatus(): LocalModelStopStatus {
   const status = useMemo(() => Atom.make(get => Result.map(get(service), models => get(models.stopStatus))), [service])
   const result = useAtomValue(status)
   return Result.isSuccess(result) ? result.value : { pending: false, failure: Option.none() }
+}
+
+export function useLocalModelDownloadStatus(modelId: string, repository: string | null, version: string): LocalModelDownloadStatus {
+  const client = useAgentClient()
+  const service = useMemo(() => client.runtime.atom(LocalModels), [client])
+  const status = useMemo(() => Atom.make(get => Result.map(
+    get(service),
+    models => get(models.downloadStatus(Data.tuple(modelId, repository, version))),
+  )), [service, modelId, repository, version])
+  const result = useAtomValue(status)
+  return Result.isSuccess(result) ? result.value : idleDownload
 }
 
 const EMPTY_COMMAND_STATUSES: ReadonlyMap<ModelId, LocalModelCommandStatus> = new Map()

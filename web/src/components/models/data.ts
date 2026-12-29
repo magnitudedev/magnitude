@@ -2,7 +2,7 @@ import { Option } from "effect"
 import { comparisonTokensPerSecond, localModelResidency, type DrafterTarget, type LocalModel, type LocalModelAssessment, type LocalModelDeveloper, type LocalModelFamily, type ModelResidency, type ModelTransferProgress, type RecommendedModel, type SpeculativeMethod, type UnsupportedLocalModel } from "@magnitudedev/sdk"
 import { describeModelLoadFailure, drafterCandidateSelectable, drafterWithheldNote, fitPlacementPhrase, modelDownloadFailureMessage, modelFailureLabel, formatStorageSize, ladderBitWidths, localModelQuantName, localModelSizeBytes, quantBitWidth, unsupportedReasonMessages, type LocalModelCommandStatus, type ServingMemory } from "@magnitudedev/client-common"
 import { labForDeveloper } from "../model-logo"
-import { modelCommandNotice } from "../model-error"
+import { modelCommandNotice, modelRemovalNotice } from "../model-error"
 import type { DiscoveredModel } from "./onboarding"
 import type { OfferedModel } from "./expanding-model"
 import type { RunnableFamily } from "./explore-view"
@@ -246,10 +246,26 @@ export const ownedModel = (
   model: LocalModel,
   memory: ServingMemory,
   commandStatus?: LocalModelCommandStatus,
+  section: "visible" | "hidden" = "visible",
 ): OwnedModel => {
   const developer = Option.getOrNull(developerOf(model))
   const assessment = assessmentOf(model)
-  const quant = quantOf(model, memory)
+  const assessed = quantOf(model, memory)
+  // The service may leave a model whose files aren't here in Assessing for good, so its row never waits on that.
+  const quant = model.acquisitionState._tag === "NotInstalled" ? { ...assessed, measuring: false } : assessed
+  const acquisition = model.acquisitionState
+  const removalPending = acquisition._tag === "Removing" || (commandStatus?.pendingOperations.includes("remove") ?? false)
+  const managementPending = removalPending || (commandStatus?.pendingOperations.some(
+    operation => operation === "hide" || operation === "unhide",
+  ) ?? false)
+  const visibilityOperation = section === "hidden" ? "unhide" : "hide"
+  const removalFailure = commandStatus?.failures.find(({ operation }) => operation === "remove")
+  const visibilityFailure = commandStatus?.failures.find(({ operation }) => operation === visibilityOperation)
+  const removalNotice = removalPending ? undefined
+    : acquisition._tag === "RemoveFailed" ? modelRemovalNotice(acquisition.failure)
+    : removalFailure ? modelCommandNotice(removalFailure) : undefined
+  const visibilityNotice = visibilityFailure ? modelCommandNotice(visibilityFailure) : undefined
+  const managementNotices = [removalNotice, visibilityNotice].filter(notice => notice !== undefined)
   return {
     modelId: model.modelId,
     name: model.presentation.displayName,
@@ -270,6 +286,8 @@ export const ownedModel = (
     unsupported: unsupportedOf(assessment),
     assessmentFailure: model.servingState._tag === "Failed" ? (model.servingState.failure.message || "Couldn’t check how this model runs") : null,
     failure: failureOf(model, commandStatus),
+    managementPending,
+    managementNotices,
     downloadFailure: model.acquisitionState._tag === "InstallFailed" || model.acquisitionState._tag === "UpdateFailed" ? modelDownloadFailureMessage(model.acquisitionState.failure) : null,
     activeDevices: activeDevicesLabel(model),
   }

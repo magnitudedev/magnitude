@@ -33,4 +33,29 @@ describe("host actions", () => {
     expect(yield* nothingWithin(actions.subscribe)).toBe(true)
   }))))
 
+  it("tracks active subscribers and signals when all subscribers disconnect", () => Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+    const actions = yield* makeHostActions
+    expect(yield* actions.hasSubscriber).toBe(false)
+
+    const sub1 = yield* Effect.fork(Stream.runDrain(actions.subscribe))
+    yield* Effect.sleep("10 millis")
+    expect(yield* actions.hasSubscriber).toBe(true)
+
+    const waitingNoSubs = yield* Effect.fork(actions.awaitNoSubscribers)
+    yield* Effect.sleep("10 millis")
+    expect((yield* Fiber.poll(waitingNoSubs))._tag).toBe("None")
+
+    const sub2 = yield* Effect.fork(Stream.runDrain(actions.subscribe))
+    yield* Effect.sleep("10 millis")
+    yield* Fiber.interrupt(sub1)
+    yield* Effect.sleep("10 millis")
+    // Still 1 active subscriber.
+    expect(yield* actions.hasSubscriber).toBe(true)
+    expect((yield* Fiber.poll(waitingNoSubs))._tag).toBe("None")
+
+    yield* Fiber.interrupt(sub2)
+    yield* Fiber.join(waitingNoSubs).pipe(Effect.timeout("1 second"))
+    expect(yield* actions.hasSubscriber).toBe(false)
+  }))))
+
 })

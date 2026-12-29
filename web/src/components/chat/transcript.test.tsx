@@ -29,7 +29,7 @@ const ran = (id: string, command: string): ToolCallEntry => ({
     outcome: {
       _tag: "completed",
       content: [],
-      details: Option.some({ _tag: "command", workdir: Option.some("/u"), exitCode: Option.some(0), signal: Option.none(), durationMs: 1, timedOut: false }),
+      details: Option.some({ _tag: "command", workdir: Option.some("/u"), exitCode: Option.some(0), signal: Option.none(), durationMs: 1, timedOut: false, timeoutMs: Option.none() }),
     },
   }),
 })
@@ -413,5 +413,115 @@ describe("ToolLineRow preserves every recorded block, saved spill, interrupted/f
     expect(exactHtml).toContain("chat-tool-diff")
     expect(exactHtml).toContain("return a - b")
     expect(exactHtml).toContain("return a * b")
+  })
+
+  it("shows timeout and duration info for timed-out, custom-timeout, and empty-output shell calls instead of blank details", () => {
+    const timedOutEmpty: ToolCallEntry = {
+      id: "c-to-empty" as never,
+      name: "shell",
+      input: JSON.stringify({ command: "sleep 300" }),
+      started: Option.some(0),
+      end: Option.some({
+        time: 120_100,
+        outcome: {
+          _tag: "completed",
+          content: [],
+          details: Option.some({
+            _tag: "command",
+            workdir: Option.some("/u"),
+            exitCode: Option.none(),
+            signal: Option.none(),
+            durationMs: 120_100,
+            timedOut: true,
+            timeoutMs: Option.some(120_000),
+          }),
+        },
+      }),
+    }
+    const timedOutHtml = renderOpen(timedOutEmpty)
+    expect(timedOutHtml).toContain("timed out after 120s")
+    expect(timedOutHtml).toContain("Timed out after 120s limit. Took 120.1s.")
+
+    const legacySubSecond: ToolCallEntry = {
+      id: "c-to-ms" as never,
+      name: "shell",
+      input: JSON.stringify({ command: "sleep 5", timeout: 180 }),
+      started: Option.some(0),
+      end: Option.some({
+        time: 185,
+        outcome: {
+          _tag: "completed",
+          content: [{ _tag: "text", text: "partial stdout", saved: Option.none(), truncated: Option.none() }],
+          details: Option.some({
+            _tag: "command",
+            workdir: Option.some("/u"),
+            exitCode: Option.none(),
+            signal: Option.none(),
+            durationMs: 185,
+            timedOut: true,
+            timeoutMs: Option.some(180),
+          }),
+        },
+      }),
+    }
+    const legacyMsHtml = renderOpen(legacySubSecond)
+    expect(legacyMsHtml).toContain("timed out after 180ms")
+    expect(legacyMsHtml).toContain("Timed out after 180ms limit. Took 185ms.")
+    expect(legacyMsHtml).toContain("partial stdout")
+
+    const legacyNone: ToolCallEntry = {
+      id: "c-to-none" as never,
+      name: "shell",
+      input: JSON.stringify({ command: "sleep 300" }),
+      started: Option.some(0),
+      end: Option.some({
+        time: 120_100,
+        outcome: {
+          _tag: "completed",
+          content: [],
+          details: Option.some({
+            _tag: "command",
+            workdir: Option.some("/u"),
+            exitCode: Option.none(),
+            signal: Option.none(),
+            durationMs: 120_100,
+            timedOut: true,
+            timeoutMs: Option.none(),
+          }),
+        },
+      }),
+    }
+    const legacyNoneHtml = renderOpen(legacyNone)
+    expect(legacyNoneHtml).toContain(">timed out</span>")
+    expect(legacyNoneHtml).toContain("Timed out. Took 120.1s.")
+
+    const customTimeout: ToolCallEntry = {
+      id: "c-custom-to" as never,
+      name: "shell",
+      input: JSON.stringify({ command: "make build", timeoutSeconds: 300 }),
+      started: Option.some(0),
+      end: Option.some({
+        time: 4_200,
+        outcome: {
+          _tag: "completed",
+          content: [{ _tag: "text", text: "Build succeeded", saved: Option.none(), truncated: Option.none() }],
+          details: Option.some({
+            _tag: "command",
+            workdir: Option.some("/u"),
+            exitCode: Option.some(0),
+            signal: Option.none(),
+            durationMs: 4_200,
+            timedOut: false,
+            timeoutMs: Option.some(300_000),
+          }),
+        },
+      }),
+    }
+    const customHtml = renderOpen(customTimeout)
+    expect(customHtml).toContain("Took 4.2s (300s timeout).")
+    expect(customHtml).toContain("Build succeeded")
+
+    const emptyOkHtml = renderOpen(ran("c-empty-ok", "mkdir -p dist"))
+    expect(emptyOkHtml).toContain("No output. Took 1ms.")
   })
 })

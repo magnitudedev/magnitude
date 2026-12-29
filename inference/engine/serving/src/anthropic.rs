@@ -13,11 +13,11 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use magnitude_chat::output::{Completion, Output, OutputEvent, Termination, TokenUsage};
 use magnitude_chat::request::{
-    AssistantTurn, Conversation, Entry, GenerationControls, OutputFormat, PromptCache, ToolCall,
-    ToolDefinition, ToolExchange, ToolResultPart, Tools, UserPart,
+    AssistantTurn, Conversation, Entry, OutputFormat, PromptCache, ToolCall, ToolDefinition,
+    ToolExchange, ToolResultPart, Tools, UserPart,
 };
 use magnitude_chat::schema::JsonSchema;
-use magnitude_chat::{ChatInput, EndOfGeneration, GenerationRequest, ReasoningIntent, ToolChoice};
+use magnitude_chat::{ChatInput, EndOfGeneration, ReasoningIntent, ToolChoice};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use tokio::sync::mpsc;
@@ -28,7 +28,7 @@ use utoipa::{PartialSchema, ToSchema};
 
 use crate::chat::{ReasoningEffortRequest, admitted, collect, ended_without_outcome};
 use crate::error::{ApiError, ServingError, insert_retry_after};
-use crate::sampling::{SamplingRequest, sampling};
+use crate::sampling::{PreparedGenerationRequest, SamplingRequest, validate_sampling};
 use crate::source::{GenerationEvent, GenerationStream};
 use crate::{
     STREAM_KEEPALIVE_INTERVAL, Serving, media, or_shutdown, shutdown_triggered, until_shutdown,
@@ -373,7 +373,7 @@ impl ToSchema for Tool {
 
 pub struct AdaptedRequest {
     pub model: Option<String>,
-    pub request: GenerationRequest,
+    pub request: PreparedGenerationRequest,
     pub stream: bool,
 }
 
@@ -437,7 +437,7 @@ pub fn adapt_with_config(
     for stop in &request.stop_sequences {
         crate::chat::require_non_empty(stop, "stop sequence")?;
     }
-    let sampling = sampling(SamplingRequest {
+    let sampling = validate_sampling(SamplingRequest {
         temperature: request.temperature,
         top_p: request.top_p,
         top_k: request.top_k,
@@ -446,18 +446,16 @@ pub fn adapt_with_config(
     })?;
     Ok(AdaptedRequest {
         model: adapted.model,
-        request: GenerationRequest {
+        request: PreparedGenerationRequest {
             input: adapted.input,
-            controls: GenerationControls {
-                max_output_tokens: Some(max_tokens),
-                sampling,
-                stops: request.stop_sequences,
-                end_of_generation: EndOfGeneration::Stop,
-                reasoning_budget: adapted.reasoning_budget,
-                suppressed_tokens: BTreeSet::new(),
-                prompt_cache,
-                mongrel_kv,
-            },
+            max_output_tokens: Some(max_tokens),
+            sampling,
+            stops: request.stop_sequences,
+            end_of_generation: EndOfGeneration::Stop,
+            reasoning_budget: adapted.reasoning_budget,
+            suppressed_tokens: BTreeSet::new(),
+            prompt_cache,
+            mongrel_kv,
         },
         stream: request.stream,
     })
@@ -1514,7 +1512,9 @@ async fn messages(
         .map(str::to_owned)
         .unwrap_or(bound.model);
     let id = state.next_id("msg_icn_");
-    let mut stream = bound.invocation.generate(adapted.request);
+    let mut stream = bound
+        .invocation
+        .generate(adapted.request.into_generation_request(bound.sampling_defaults));
     if !adapted.stream {
         let (output, completion) = or_shutdown(state.shutdown(), collect(stream))
             .await?

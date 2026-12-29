@@ -1357,6 +1357,23 @@ pub enum InventoryError {
     Internal(String),
 }
 
+impl InventoryError {
+    /// Whether a failure may not recur: the Hub or the disk failed to answer, or something was busy,
+    /// rather than an answer that something isn't there or can't be used.
+    #[must_use]
+    pub fn transient(&self) -> bool {
+        match self {
+            Self::Upstream(_)
+            | Self::Io(_)
+            | Self::NotReady(_)
+            | Self::Busy(_)
+            | Self::ConcurrentMutation(_) => true,
+            Self::ModelOperation { retryable, .. } => *retryable,
+            _ => false,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

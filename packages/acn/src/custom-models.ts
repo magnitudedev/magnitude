@@ -11,6 +11,8 @@ import {
   SubscriptionRef,
 } from "effect"
 import {
+  EMPTY_SAMPLING_DEFAULTS,
+  isEmptySamplingDefaults,
   LocalModelMutationFailed,
   ModelIdSchema,
   parseModelId,
@@ -21,6 +23,7 @@ import {
   type HuggingFaceFormModelId,
   type DrafterReference,
   type ModelId,
+  type SamplingDefaults,
 } from "@magnitudedev/acn-protocol"
 import {
   CustomModelsConfigSchema,
@@ -230,6 +233,28 @@ export const withContextChoice = (
   }
 }
 
+/** A model's configured per-model sampling defaults, or all-empty when unset. */
+export const configuredSamplingDefaults = (
+  config: CustomModelsConfig,
+  modelId: string,
+): SamplingDefaults => {
+  const found = Object.entries(config.sampling).find(([id]) => sameModelId(id, modelId))?.[1]
+  return found ?? EMPTY_SAMPLING_DEFAULTS
+}
+
+/** Stores a model's shared sampling defaults; all-default is stored by leaving the model out. */
+export const withSamplingDefaults = (
+  config: CustomModelsConfig,
+  modelId: string,
+  sampling: SamplingDefaults,
+): CustomModelsConfig => {
+  const entries = Object.fromEntries(Object.entries(config.sampling).filter(([id]) => !sameModelId(id, modelId)))
+  return {
+    ...config,
+    sampling: isEmptySamplingDefaults(sampling) ? entries : { ...entries, [modelId]: sampling },
+  }
+}
+
 /** Whether a model is hidden, by its ID with any `local:` label. */
 export const isHidden = (config: CustomModelsConfig, modelId: ModelId): boolean =>
   config.hidden.some((hidden) => sameModelId(hidden, modelId))
@@ -264,7 +289,18 @@ export const withCanonicalReferences = (
     const renamed = canonical(id)
     return Option.isSome(renamed) ? [[renamed.value, tokens] as const] : []
   })
-  return { ...config, hidden, drafters: Object.fromEntries(drafters), contexts: Object.fromEntries(contexts) }
+  const sampling = Object.entries(config.sampling).flatMap(([id, defaults]) => {
+    if (defaults === undefined || isEmptySamplingDefaults(defaults)) return []
+    const renamed = canonical(id)
+    return Option.isSome(renamed) ? [[renamed.value, defaults] as const] : []
+  })
+  return {
+    ...config,
+    hidden,
+    drafters: Object.fromEntries(drafters),
+    contexts: Object.fromEntries(contexts),
+    sampling: Object.fromEntries(sampling),
+  }
 }
 
 const isCanonicalModelId = Schema.is(ModelIdSchema)
@@ -309,6 +345,22 @@ export const localModelsConfiguration = (
   contexts: Option.some(Object.entries(config.contexts).flatMap(([modelId, tokens]): readonly Native.ContextAttachment[] =>
     tokens !== undefined && isCanonicalModelId(modelId)
       ? [{ modelId, context: { _tag: "Fixed", tokens } }]
+      : [],
+  )),
+  sampling: Option.some(Object.entries(config.sampling).flatMap(([modelId, sampling]): readonly Native.SamplingAttachment[] =>
+    sampling !== undefined && !isEmptySamplingDefaults(sampling) && isCanonicalModelId(modelId)
+      ? [{
+          modelId,
+          sampling: {
+            temperature: sampling.temperature,
+            topP: sampling.topP,
+            topK: sampling.topK,
+            minP: sampling.minP,
+            repetitionPenalty: sampling.repetitionPenalty,
+            presencePenalty: sampling.presencePenalty,
+            frequencyPenalty: sampling.frequencyPenalty,
+          },
+        }]
       : [],
   )),
 })

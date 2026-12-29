@@ -612,6 +612,7 @@ pub(crate) struct PreparedRnnDraft {
     pub(crate) draft: DraftDefinition,
     pub(crate) active_vocab: u64,
     pub(crate) hidden: u64,
+    pub(crate) embedding_rht_mode: u64,
     pub(crate) layer_history: Vec<(u64, u32)>,
     pub(crate) budget: RnnDraftBudget,
     device: Device,
@@ -623,6 +624,7 @@ impl PreparedRnnDraft {
         draft: DraftDefinition,
         active_vocab: u64,
         hidden: u64,
+        embedding_rht_mode: u64,
         layer_history: Vec<(u64, u32)>,
         budget: RnnDraftBudget,
     ) -> Self {
@@ -630,6 +632,7 @@ impl PreparedRnnDraft {
             draft,
             active_vocab,
             hidden,
+            embedding_rht_mode,
             layer_history,
             budget,
             device: device.clone(),
@@ -702,7 +705,7 @@ impl PreparedRnnDraft {
                         W: q4_lm.element(),
                         Y: Element::f32(),
                     }),
-                    &[("G", 1), ("K", k), ("N", n), ("WS", 0), ("WB", 0)],
+                    &[("G", 1), ("K", k), ("N", n), ("WS", 0), ("WB", 0), ("RHT", 0)],
                 )
                 .is_ok()
             {
@@ -743,6 +746,7 @@ impl PreparedRnnDraft {
                     ("N", n),
                     ("WS", w.scale_extent()),
                     ("WB", w.bound_extent()),
+                    ("RHT", 0),
                 ],
             ) {
                 projects.insert(key, kernel);
@@ -770,12 +774,18 @@ impl PreparedRnnDraft {
 
         // Prepare GPU `embedding_rows` kernel for target embedding table.
         let emb_table = resident.embedding.tensor().clone();
+        let emb_table_scale = resident.embedding.scale().cloned();
+        let emb_rht_mode = self.embedding_rht_mode;
         let emb_entry = embedding_rows::native_entry_with(embedding_rows::Elements {
             EW: emb_table.element(),
             A: Element::bf16(),
         });
-        let emb_kernel = prepare_kernel(&self.device, emb_entry, &[("D", self.hidden)])
-            .map_err(SubmitError::execution)?;
+        let emb_kernel = prepare_kernel(
+            &self.device,
+            emb_entry,
+            &[("D", self.hidden), ("RHT", emb_rht_mode)],
+        )
+        .map_err(SubmitError::execution)?;
 
         // Pre-read small 1-D / tiny host weights once at bind time (norms, mask,
         // fuse weights, and small Markov RNN weights).
@@ -910,7 +920,7 @@ impl PreparedRnnDraft {
                         EW: markov_emb_gpu.element(),
                         A: Element::bf16(),
                     }),
-                    &[("D", ru)],
+                    &[("D", ru), ("RHT", 0)],
                 )
                 .ok();
 
@@ -1054,12 +1064,15 @@ impl PreparedRnnDraft {
             NativeExecutionArena::new(charges, self.budget.workspace_arena_bytes)
                 .map_err(SubmitError::from_tensor)?;
 
+        let emb_rht_tag = i32_tensor(charges, &[0, emb_rht_mode], &[])?;
         let num_layers = self.draft.blocks.len();
         Ok(BoundRnnDraft {
             prepared: self.clone(),
             weights,
             lm_head,
             emb_table,
+            emb_table_scale,
+            emb_rht_tag,
             emb_kernel,
             readout_project,
             top_k_kernel,
@@ -1163,6 +1176,8 @@ pub(crate) struct BoundRnnDraft {
     weights: HashMap<WeightRole, BoundWeight>,
     lm_head: BoundWeight,
     emb_table: Tensor,
+    emb_table_scale: Option<Tensor>,
+    emb_rht_tag: Tensor,
     emb_kernel: NativeKernel<embedding_rows::Entry>,
     readout_project: Option<NativeKernel<readout_project_rows::Entry>>,
     top_k_kernel: Option<NativeKernel<draft_top_k::Entry>>,
@@ -1281,6 +1296,8 @@ impl BoundRnnDraft {
         let nu = n as usize;
         let scale_t = w.scale.as_ref().unwrap_or(&self.empty_f32);
         let bound_t = w.bound.as_ref().unwrap_or(&self.empty_f32);
+        let no_rht = Tensor::from_host(&self.charges, Element::i32(), &[0, 0], &[])
+            .map_err(SubmitError::from)?;
         let mut all_out = Vec::with_capacity(rows * nu);
         let mut start = 0usize;
         while start < rows {
@@ -1298,6 +1315,7 @@ impl BoundRnnDraft {
                         weight: &w.tensor,
                         weight_scale: scale_t,
                         weight_bound: bound_t,
+                        rht: &no_rht,
                     },
                 )
                 .map_err(SubmitError::from_call)?
@@ -1382,6 +1400,14 @@ impl BoundRnnDraft {
                 (scale_p.clone(), scale_t.clone()),
                 (id_rows_p.clone(), id_rows_t),
             ];
+            let empty_rht_t =
+                Tensor::from_host(&self.charges, Element::i32(), &[0, 0], &[])
+                    .map_err(SubmitError::from)?;
+            let empty_rht_p = graph
+                .port(Element::i32(), &[0, 0])
+                .map_err(SubmitError::from)?;
+            static_binds.push((empty_rht_p.clone(), empty_rht_t.clone()));
+            owned.push(empty_rht_t);
             let logits = if let Some(rp_k) = &self.readout_project {
                 let active_s = self.prepared.active_vocab.min(v);
                 let empty_tok_t =
@@ -1392,14 +1418,6 @@ impl BoundRnnDraft {
                     .map_err(SubmitError::from)?;
                 static_binds.push((empty_tok_p.clone(), empty_tok_t.clone()));
                 owned.push(empty_tok_t);
-                let empty_rht_t =
-                    Tensor::from_host(&self.charges, Element::i32(), &[0, 0], &[])
-                        .map_err(SubmitError::from)?;
-                let empty_rht_p = graph
-                    .port(Element::i32(), &[0, 0])
-                    .map_err(SubmitError::from)?;
-                static_binds.push((empty_rht_p.clone(), empty_rht_t.clone()));
-                owned.push(empty_rht_t);
                 graph
                     .enqueue(
                         rp_k,
@@ -1429,6 +1447,7 @@ impl BoundRnnDraft {
                             weight: weight.tensor().into(),
                             weight_scale: scale_p.tensor().into(),
                             weight_bound: bound_p.tensor().into(),
+                            rht: empty_rht_p.tensor().into(),
                         },
                     )
                     .map_err(SubmitError::from)?
@@ -1867,6 +1886,14 @@ impl BoundRnnDraft {
                 .map_err(SubmitError::from)?
                 .value;
 
+            let empty_rht_t =
+                Tensor::from_host(&self.charges, Element::i32(), &[0, 0], &[])
+                    .map_err(SubmitError::from)?;
+            let empty_rht_p = graph
+                .port(Element::i32(), &[0, 0])
+                .map_err(SubmitError::from)?;
+            static_binds.push((empty_rht_p.clone(), empty_rht_t.clone()));
+            owned.push(empty_rht_t);
             let logits = if let Some(rp_k) = &self.readout_project {
                 let active_s = self.prepared.active_vocab.min(v);
                 let empty_tok_t =
@@ -1877,14 +1904,6 @@ impl BoundRnnDraft {
                     .map_err(SubmitError::from)?;
                 static_binds.push((empty_tok_p.clone(), empty_tok_t.clone()));
                 owned.push(empty_tok_t);
-                let empty_rht_t =
-                    Tensor::from_host(&self.charges, Element::i32(), &[0, 0], &[])
-                        .map_err(SubmitError::from)?;
-                let empty_rht_p = graph
-                    .port(Element::i32(), &[0, 0])
-                    .map_err(SubmitError::from)?;
-                static_binds.push((empty_rht_p.clone(), empty_rht_t.clone()));
-                owned.push(empty_rht_t);
                 graph
                     .enqueue(
                         rp_k,
@@ -1914,6 +1933,7 @@ impl BoundRnnDraft {
                             weight: weight.tensor().into(),
                             weight_scale: scale_p.tensor().into(),
                             weight_bound: bound_p.tensor().into(),
+                            rht: empty_rht_p.tensor().into(),
                         },
                     )
                     .map_err(SubmitError::from)?
@@ -2179,6 +2199,8 @@ impl BoundRnnDraft {
 
             let empty_f32_p = graph.port(Element::f32(), &[0]).map_err(SubmitError::from)?;
             let empty_dir_p = graph.port(Element::i32(), &[0, 1]).map_err(SubmitError::from)?;
+            let zero_rht_p = graph.port(Element::i32(), &[0, 0]).map_err(SubmitError::from)?;
+            let zero_rht_t = i32_tensor(&self.charges, &[0, 0], &[])?;
             let id_rows_p = graph.port(Element::i32(), &[m]).map_err(SubmitError::from)?;
             let zero_h_init_p = graph.port(Element::f32(), &[m, r]).map_err(SubmitError::from)?;
             let zero_he_h_p = graph.port(Element::f32(), &[m, r3]).map_err(SubmitError::from)?;
@@ -2201,6 +2223,7 @@ impl BoundRnnDraft {
 
             let mut owned = vec![
                 empty_dir_t.clone(),
+                zero_rht_t.clone(),
                 id_rows_t.clone(),
                 zero_h_init_t.clone(),
                 zero_he_h_t.clone(),
@@ -2212,6 +2235,7 @@ impl BoundRnnDraft {
                 empty_gate_s_h_t.clone(),
             ];
             let mut static_binds: Vec<(NativePort, Tensor)> = vec![
+                (zero_rht_p.clone(), zero_rht_t),
                 (w_frnn_p.clone(), self.markov.w_frnn_gpu.clone()),
                 (rnn_b_p.clone(), self.markov.rnn_b_gpu.clone()),
                 (w_x_p.clone(), self.markov.w_x_gpu.clone()),
@@ -2310,6 +2334,8 @@ impl BoundRnnDraft {
                             table: markov_emb_p.tensor().into(),
                             tokens: (&prev_tok).into(),
                             directory: empty_dir_p.tensor().into(),
+                            table_scale: empty_f32_p.tensor().into(),
+                            rht: zero_rht_p.tensor().into(),
                             scale: 1.0f32.into(),
                             normalize: 0i32.into(),
                             epsilon: 1e-6f32.into(),
@@ -2396,15 +2422,15 @@ impl BoundRnnDraft {
                     .map_err(SubmitError::from)?
                     .value;
 
-                let logits = if let Some(rp_k) = &self.readout_project {
-                    let empty_rht_t =
-                        Tensor::from_host(&self.charges, Element::i32(), &[0, 0], &[])
-                            .map_err(SubmitError::from)?;
-                    let empty_rht_p = graph
-                        .port(Element::i32(), &[0, 0])
+                let empty_rht_t =
+                    Tensor::from_host(&self.charges, Element::i32(), &[0, 0], &[])
                         .map_err(SubmitError::from)?;
-                    static_binds.push((empty_rht_p.clone(), empty_rht_t.clone()));
-                    owned.push(empty_rht_t);
+                let empty_rht_p = graph
+                    .port(Element::i32(), &[0, 0])
+                    .map_err(SubmitError::from)?;
+                static_binds.push((empty_rht_p.clone(), empty_rht_t.clone()));
+                owned.push(empty_rht_t);
+                let logits = if let Some(rp_k) = &self.readout_project {
                     graph
                         .enqueue(
                             rp_k,
@@ -2429,6 +2455,7 @@ impl BoundRnnDraft {
                                 weight: lm_w_p.tensor().into(),
                                 weight_scale: lm_scale_p.tensor().into(),
                                 weight_bound: lm_bound_p_opt.as_ref().unwrap().tensor().into(),
+                                rht: empty_rht_p.tensor().into(),
                             },
                         )
                         .map_err(SubmitError::from)?
@@ -2612,6 +2639,7 @@ impl BoundRnnDraft {
         let tok_pairs: Vec<i32> = rows.iter().flat_map(|&r| [r, 0]).collect();
         let tok_t = i32_tensor(&self.charges, &[m as u64, 2], &tok_pairs)?;
         let dir_t = i32_tensor(&self.charges, &[0, 1], &[])?;
+        let emb_table_scale = self.emb_table_scale.as_ref().unwrap_or(&self.empty_f32);
         let out = self
             .emb_kernel
             .call(
@@ -2620,6 +2648,8 @@ impl BoundRnnDraft {
                     table: &self.emb_table,
                     tokens: &tok_t,
                     directory: &dir_t,
+                    table_scale: emb_table_scale,
+                    rht: &self.emb_rht_tag,
                     scale: self.prepared.draft.embedding_scale as f32,
                     normalize: 0,
                     epsilon: 1e-6,
@@ -2810,6 +2840,7 @@ impl BoundRnnDraft {
                         ("N", kv_dim),
                         ("WS", wk.scale_extent()),
                         ("WB", wk.bound_extent()),
+                        ("RHT", 0),
                     ],
                 )
                 .map_err(SubmitError::execution)?;
@@ -2826,9 +2857,19 @@ impl BoundRnnDraft {
                         ("N", kv_dim),
                         ("WS", wv.scale_extent()),
                         ("WB", wv.bound_extent()),
+                        ("RHT", 0),
                     ],
                 )
                 .map_err(SubmitError::execution)?;
+
+                let empty_rht_t =
+                    Tensor::from_host(&self.charges, Element::i32(), &[0, 0], &[])
+                        .map_err(SubmitError::from)?;
+                let empty_rht_p = graph
+                    .port(Element::i32(), &[0, 0])
+                    .map_err(SubmitError::from)?;
+                static_binds.push((empty_rht_p.clone(), empty_rht_t.clone()));
+                owned.push(empty_rht_t);
 
                 let k_out = graph
                     .enqueue(
@@ -2838,6 +2879,7 @@ impl BoundRnnDraft {
                             weight: wk_p.tensor().into(),
                             weight_scale: wk_s_p.tensor().into(),
                             weight_bound: wk_b_p.tensor().into(),
+                            rht: empty_rht_p.tensor().into(),
                         },
                     )
                     .map_err(SubmitError::from)?
@@ -2852,6 +2894,7 @@ impl BoundRnnDraft {
                             weight: wv_p.tensor().into(),
                             weight_scale: wv_s_p.tensor().into(),
                             weight_bound: wv_b_p.tensor().into(),
+                            rht: empty_rht_p.tensor().into(),
                         },
                     )
                     .map_err(SubmitError::from)?
@@ -3212,9 +3255,17 @@ impl BoundRnnDraft {
                             ("N", out_n),
                             ("WS", w.scale_extent()),
                             ("WB", w.bound_extent()),
+                            ("RHT", 0),
                         ],
                     )
                     .map_err(SubmitError::execution)?;
+                    let rht_p = graph
+                        .port(Element::i32(), &[0, 0])
+                        .map_err(SubmitError::from)?;
+                    let rht_t = Tensor::from_host(&self.charges, Element::i32(), &[0, 0], &[])
+                        .map_err(SubmitError::from)?;
+                    static_binds.push((rht_p.clone(), rht_t.clone()));
+                    owned.push(rht_t);
                     Ok(graph
                         .enqueue(
                             &pk,
@@ -3223,6 +3274,7 @@ impl BoundRnnDraft {
                                 weight: wp.tensor().into(),
                                 weight_scale: sp.tensor().into(),
                                 weight_bound: bp.tensor().into(),
+                                rht: rht_p.tensor().into(),
                             },
                         )
                         .map_err(SubmitError::from)?
@@ -3490,6 +3542,7 @@ impl BoundRnnDraft {
                         ("GB", wg.bound_extent()),
                         ("UB", wu.bound_extent()),
                         ("LB", 0),
+                        ("RHT", 0),
                     ],
                 )
                 .map_err(SubmitError::execution)?;
@@ -3513,6 +3566,7 @@ impl BoundRnnDraft {
                             gate_bound: wg_b_p.tensor().into(),
                             up_bound: wu_b_p.tensor().into(),
                             glu_limit: (&glu_limit).into(),
+                            rht: (&glu_limit).into(),
                         },
                     )
                     .map_err(SubmitError::from)?
@@ -4611,7 +4665,7 @@ mod tests {
                 EW: Element::bf16(),
                 A: Element::bf16(),
             }),
-            &[("D", hu)],
+            &[("D", hu), ("RHT", 0)],
         )
         .unwrap();
         let markov_emb_kernel = prepare_kernel(
@@ -4620,7 +4674,7 @@ mod tests {
                 EW: Element::bf16(),
                 A: Element::bf16(),
             }),
-            &[("D", ru)],
+            &[("D", ru), ("RHT", 0)],
         )
         .unwrap();
         let frnn_linear = prepare_kernel(
@@ -4690,7 +4744,7 @@ mod tests {
                 W: Element::bf16(),
                 Y: Element::f32(),
             }),
-            &[("G", 1), ("K", hu), ("N", vu), ("WS", 0), ("WB", 0)],
+            &[("G", 1), ("K", hu), ("N", vu), ("WS", 0), ("WB", 0), ("RHT", 0)],
         ) {
             projects.insert((Element::bf16(), Element::bf16(), Element::f32(), hu, vu, 0, 0), pk);
         }
@@ -4746,6 +4800,7 @@ mod tests {
                 draft_def,
                 vu,
                 hu,
+                0,
                 Vec::new(),
                 RnnDraftBudget::default(),
             ),
@@ -4756,6 +4811,8 @@ mod tests {
                 bound: None,
             },
             emb_table: emb_t,
+            emb_table_scale: None,
+            emb_rht_tag: i32_tensor(&charges, &[0, 0], &[]).unwrap(),
             emb_kernel,
             readout_project,
             top_k_kernel: Some(top_k_kernel),

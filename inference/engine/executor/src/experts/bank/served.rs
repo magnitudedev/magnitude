@@ -679,9 +679,31 @@ impl ElasticBank for ServedBank {
         let from = self.holding_charge(holding, at)?;
         let bytes = self.holding_charge(holding, to)? - from;
         let ledger = ledgers.of(tier);
-        let Ok(claim) = ledger.change(|keeping| match tier {
-            BankTier::Host => ledger.backing_pinned(&keeping.claims(), bytes),
-            BankTier::Bank => ledger.backing(&keeping.claims(), ledger.records_class(), bytes),
+        let mut exact_alloc = match holding {
+            BankHolding::Experts => Some(self.bank.new_block_bytes(BankTier::Bank, to)),
+            BankHolding::Host => Some(self.bank.new_block_bytes(BankTier::Host, to)),
+            BankHolding::Table { .. } => None,
+        };
+        if let Some(exact) = exact_alloc {
+            if exact > 0
+                && !self.records_releasing(tier)
+                && ledger.estimate().bank_spare() > 0
+                && self.bank.return_free_blocks(tier, exact)? > 0
+            {
+                exact_alloc = Some(self.bank.new_block_bytes(tier, to));
+            }
+        }
+        let Ok(claim) = ledger.change(|keeping| match (tier, exact_alloc) {
+            (BankTier::Host, Some(exact)) => {
+                ledger.backing_pinned_exact(&keeping.claims(), bytes, exact)
+            }
+            (BankTier::Host, None) => ledger.backing_pinned(&keeping.claims(), bytes),
+            (BankTier::Bank, Some(exact)) => {
+                ledger.backing_exact(&keeping.claims(), ledger.records_class(), bytes, exact)
+            }
+            (BankTier::Bank, None) => {
+                ledger.backing(&keeping.claims(), ledger.records_class(), bytes)
+            }
         }) else {
             return Ok(BankStep::Deferred);
         };

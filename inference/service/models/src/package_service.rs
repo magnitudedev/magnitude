@@ -4,10 +4,11 @@ use std::path::{Path, PathBuf};
 use futures_util::future::BoxFuture;
 use magnitude_service_contracts::models::{
     InstalledModelPackage, InstalledModelPackages, InstalledModelPackagesResponse,
-    ModelBundleInput, ModelFailure, ModelFile, ModelFileId, ModelFileRelationship, ModelFileRole,
-    ModelId, ModelPackage, ModelPackageId, ModelPackageInstallationOrigin, ModelPackageOperand,
-    ModelPackageProperties, ModelPackageSource, PackageValidation, ResolvedServableModelBundle,
-    ServableModelBundle, ServingProfile,
+    LocalModelsConfiguration, ModelBundleInput, ModelFailure, ModelFile, ModelFileId,
+    ModelFileRelationship, ModelFileRole, ModelId, ModelPackage, ModelPackageId,
+    ModelPackageInstallationOrigin, ModelPackageOperand, ModelPackageProperties,
+    ModelPackageSource, PackageValidation, ResolvedServableModelBundle, ServableModelBundle,
+    ServingProfile,
 };
 use magnitude_service_contracts::{
     ComponentRelationship, ComponentRole, ContentIdentity, ExternalOrigin, HubCacheOwner,
@@ -778,12 +779,18 @@ impl ManagedModelStore {
     /// Whether a copy outside Magnitude's store is a found model the configuration hides: by the
     /// ID it has as a found model, or by the Explore model whose exact target it is.
     pub(crate) fn hidden_occurrence(&self, record: &InstalledPackageRecord) -> bool {
+        self.local_models_configuration_snapshot()
+            .is_ok_and(|configuration| self.hidden_occurrence_in(record, &configuration))
+    }
+
+    pub(crate) fn hidden_occurrence_in(
+        &self,
+        record: &InstalledPackageRecord,
+        configuration: &LocalModelsConfiguration,
+    ) -> bool {
         if record.installed.origin == ModelPackageInstallationOrigin::Magnitude {
             return false;
         }
-        let Ok(configuration) = self.local_models.read() else {
-            return false;
-        };
         let package = &record.installed.package;
         record
             .model_id()

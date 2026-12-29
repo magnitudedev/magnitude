@@ -2526,6 +2526,7 @@ pub(crate) fn attention<'a, G: GraphDraft + 'a>(
     let query = match (inject_only, &numbers.absorbed, kernels.absorbed, &weights.absorbed) {
         (true, ..) | (false, None, None, None) => query,
         (false, Some(absorbed), Some(entry), Some(packed)) => {
+            let no_rht = GraphConstant::empty_of(graph, Element::i32(), &[0, 0u64], constants)?;
             graph
                 .enqueue(
                     G::pick(entry, &rows),
@@ -2536,12 +2537,14 @@ pub(crate) fn attention<'a, G: GraphDraft + 'a>(
                         ("N", absorbed.keys.clone()),
                         ("WS", packed.operands.scale.extent.clone()),
                         ("WB", packed.operands.bound.extent.clone()),
+                        ("RHT", Dim::from(0u64)),
                     ],
                     project_rows::WorkflowArgs {
                         source: (&query.reshape(&[rows.clone(), query_rows])).into(),
                         weight: (&packed.weight).into(),
                         weight_scale: (&packed.operands.scale.tensor).into(),
                         weight_bound: (&packed.operands.bound.tensor).into(),
+                        rht: (&no_rht).into(),
                     },
                 )?
                 .value
@@ -2725,6 +2728,7 @@ pub(crate) fn attention<'a, G: GraphDraft + 'a>(
             (heads.clone(), width.clone()),
         ),
         (Some(grouped), Some(entry), Some(packed)) => {
+            let no_rht = GraphConstant::empty_of(graph, Element::i32(), &[0, 0u64], constants)?;
             let products = graph
                 .enqueue(
                     G::pick(entry, &rows),
@@ -2735,12 +2739,14 @@ pub(crate) fn attention<'a, G: GraphDraft + 'a>(
                         ("N", grouped.rank.clone()),
                         ("WS", packed.operands.scale.extent.clone()),
                         ("WB", packed.operands.bound.extent.clone()),
+                        ("RHT", Dim::from(0u64)),
                     ],
                     project_rows::WorkflowArgs {
                         source: (&attended.reshape(&[rows.clone(), &heads * width])).into(),
                         weight: (&packed.weight).into(),
                         weight_scale: (&packed.operands.scale.tensor).into(),
                         weight_bound: (&packed.operands.bound.tensor).into(),
+                        rht: (&no_rht).into(),
                     },
                 )?
                 .value;
@@ -2837,6 +2843,7 @@ pub(crate) fn attention<'a, G: GraphDraft + 'a>(
                 },
                 epsilon.f32(),
                 scale.f32(),
+                fused_rht_out,
             )?;
             constants.push(out_rows);
             mixed
@@ -2865,6 +2872,7 @@ pub(crate) fn attention<'a, G: GraphDraft + 'a>(
                     outputs: hidden.clone(),
                 },
                 epsilon.f32(),
+                fused_rht_out,
             )?;
             constants.push(out_rows);
             mixed
@@ -2877,6 +2885,12 @@ pub(crate) fn attention<'a, G: GraphDraft + 'a>(
             Some(PostNorm::ProjectOnly),
         ) => {
             let inputs = q * w;
+            let out_rht_tag = GraphConstant::empty_of(
+                graph,
+                Element::i32(),
+                &[0, fused_rht_out],
+                constants,
+            )?;
             project_output_rows(
                 graph,
                 project,
@@ -2885,6 +2899,8 @@ pub(crate) fn attention<'a, G: GraphDraft + 'a>(
                 &rows,
                 &inputs,
                 &hidden,
+                fused_rht_out,
+                (&out_rht_tag).into(),
             )?
         }
         _ => return Err("attention output entries disagree with its post-norm weight".into()),

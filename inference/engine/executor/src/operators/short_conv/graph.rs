@@ -301,6 +301,7 @@ pub(crate) fn short_conv<'a, G: GraphDraft + 'a>(
                 },
                 epsilon.f32(),
                 scale.f32(),
+                0,
             )?;
             constants.push(out_rows);
             mixed
@@ -325,6 +326,7 @@ pub(crate) fn short_conv<'a, G: GraphDraft + 'a>(
                     outputs: shape.hidden.clone(),
                 },
                 epsilon.f32(),
+                0,
             )?;
             constants.push(out_rows);
             mixed

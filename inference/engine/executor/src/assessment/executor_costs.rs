@@ -3073,6 +3073,7 @@ struct ExpandCase {
     bound: Tensor,
     /// No clamp: the host port `[0, LB]` at LB = 0.
     glu_limit: Tensor,
+    rht: Tensor,
 }
 
 impl ExpandCase {
@@ -3121,6 +3122,7 @@ impl ExpandCase {
         let scale = zeros(Element::f32(), &[0])?;
         let bound = zeros(Element::f32(), &[bound_extent(weight)])?;
         let glu_limit = zeros(Element::i32(), &[0, GluLimit::word(None)])?;
+        let rht = zeros(Element::i32(), &[0, 0])?;
         Ok(gates
             .into_iter()
             .zip(ups)
@@ -3133,6 +3135,7 @@ impl ExpandCase {
                 scale: scale.clone(),
                 bound: bound.clone(),
                 glu_limit: glu_limit.clone(),
+                rht: rht.clone(),
             })
             .collect())
     }
@@ -3151,6 +3154,7 @@ impl ExpandCase {
             gate_bound: &self.bound,
             up_bound: &self.bound,
             glu_limit: &self.glu_limit,
+            rht: &self.rht,
         }
     }
 }
@@ -3257,6 +3261,7 @@ fn expand(weight: Element, features: u64) -> Formation<dense_expand::Entry> {
             ("GB", bound),
             ("UB", bound),
             ("LB", GluLimit::word(None)),
+            ("RHT", 0),
         ],
     )
 }
@@ -4042,6 +4047,7 @@ fn composition_chain(
                     gate_bound: expand_bound.tensor().into(),
                     up_bound: expand_bound.tensor().into(),
                     glu_limit: (&crate::operators::glu_limit(rows.tensor(), None)).into(),
+                    rht: (&crate::operators::rht_mode(rows.tensor(), 0)).into(),
                 },
             )
             .map_err(|cause| error(&cause))?

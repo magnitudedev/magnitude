@@ -104,6 +104,14 @@ impl CustomModelEnrichmentResult {
     }
 }
 
+/// The bundle and configured choices projected from the same local-models settings.
+pub struct ServingModelSnapshot {
+    pub configuration: ModelServingConfiguration,
+    pub drafter_choice: DrafterChoice,
+    pub context_choice: ContextChoice,
+    pub hidden: bool,
+}
+
 /// Lineage and drafter recommendation for local models. It is called while the local-models
 /// list is projected, so it answers from what it already knows and does no I/O; when its
 /// knowledge changes it calls [`ModelDomainResolver::custom_model_enrichment_changed`]. A model
@@ -364,14 +372,28 @@ impl ModelDomainResolver {
         self.custom_serving_configuration(model_id)
     }
 
+    /// Run a serving selection against one settings revision. If settings change while projecting
+    /// the model or selecting its profile, discard the outcome and try again. The callback may
+    /// run more than once and must not commit the selection itself.
+    pub fn with_current_serving_model<T>(
+        &self,
+        model_id: &ModelId,
+        mut select: impl FnMut(ServingModelSnapshot) -> T,
+    ) -> Result<T, InventoryError> {
+        loop {
+            let revision = self.inventory.local_models_configuration_snapshot()?;
+            let selected = self.serving_model_in(model_id, &revision).map(&mut select);
+            let current = self.inventory.local_models_configuration_snapshot()?;
+            if Arc::ptr_eq(&revision, &current) {
+                return selected;
+            }
+        }
+    }
+
     /// The configured drafter choice for `model_id` (`DrafterChoice::Auto` when unconfigured).
     pub fn drafter_choice(&self, model_id: &ModelId) -> Result<DrafterChoice, InventoryError> {
-        let configuration = self.inventory.local_models_configuration()?;
-        Ok(configuration
-            .drafters
-            .iter()
-            .find(|attachment| attachment.model_id == *model_id)
-            .map_or(DrafterChoice::Auto, |attachment| attachment.drafter.clone()))
+        let configuration = self.inventory.local_models_configuration_snapshot()?;
+        Ok(configured_drafter_choice(&configuration, model_id))
     }
 
     /// The configuration to assess for `subject`: the local model's serving configuration if
@@ -524,8 +546,15 @@ impl ModelDomainResolver {
     }
 
     pub(crate) fn local_projection(&self) -> Result<LocalProjection, InventoryError> {
+        let configuration = self.inventory.local_models_configuration_snapshot()?;
+        self.local_projection_in(&configuration)
+    }
+
+    fn local_projection_in(
+        &self,
+        configuration: &LocalModelsConfiguration,
+    ) -> Result<LocalProjection, InventoryError> {
         let installed = self.inventory.installed_packages_response()?;
-        let configuration = self.inventory.local_models_configuration()?;
         let enrichment = self
             .local
             .enrichment
@@ -538,7 +567,7 @@ impl ModelDomainResolver {
             })?;
         let mut projection = project(
             &records,
-            &configuration,
+            configuration,
             &self.catalog,
             enrichment.as_ref(),
             &self.inventory,
@@ -749,12 +778,21 @@ impl ModelDomainResolver {
         &self,
         model_id: &ModelId,
     ) -> Result<ModelServingConfiguration, InventoryError> {
-        let projection = self.local_projection()?;
-        let projected = projection
+        self.with_current_serving_model(model_id, |model| model.configuration)
+    }
+
+    fn serving_model_in(
+        &self,
+        model_id: &ModelId,
+        configuration: &LocalModelsConfiguration,
+    ) -> Result<ServingModelSnapshot, InventoryError> {
+        let projection = self.local_projection_in(configuration)?;
+        let (hidden, projected) = projection
             .models
             .into_iter()
-            .chain(projection.hidden)
-            .find(|projected| projected.model.model_id == *model_id)
+            .map(|model| (false, model))
+            .chain(projection.hidden.into_iter().map(|model| (true, model)))
+            .find(|(_, projected)| projected.model.model_id == *model_id)
             .ok_or_else(|| InventoryError::NotFound(model_id.to_string()))?;
         if let Some(Withheld { architecture, reason }) = projected.withheld {
             return Err(InventoryError::ModelUnsupported {
@@ -764,13 +802,19 @@ impl ModelDomainResolver {
                 })],
             });
         }
-        projected
+        let bundle = projected
             .configuration
             .map_err(|failure| InventoryError::ModelOperation {
                 code: failure.code,
                 message: failure.message,
                 retryable: failure.retryable,
-            })
+            })?;
+        Ok(ServingModelSnapshot {
+            configuration: bundle,
+            drafter_choice: configured_drafter_choice(configuration, model_id),
+            context_choice: projected.model.context_choice,
+            hidden,
+        })
     }
 }
 
@@ -1241,7 +1285,7 @@ fn project(
         let hidden_copy = group
             .occurrences
             .iter()
-            .any(|occurrence| inventory.hidden_occurrence(occurrence.record));
+            .any(|occurrence| inventory.hidden_occurrence_in(occurrence.record, configuration));
         let Some(projected) = context.model(model_id, added, &group) else {
             continue;
         };
@@ -1336,6 +1380,17 @@ struct ModelContext<'a> {
     cache: &'a crate::ModelCache,
     occurrences: &'a [Occurrence<'a>],
     present: &'a BTreeMap<ModelPackageId, &'a InstalledModelPackage>,
+}
+
+fn configured_drafter_choice(
+    configuration: &LocalModelsConfiguration,
+    model_id: &ModelId,
+) -> DrafterChoice {
+    configuration
+        .drafters
+        .iter()
+        .find(|attachment| attachment.model_id == *model_id)
+        .map_or(DrafterChoice::Auto, |attachment| attachment.drafter.clone())
 }
 
 impl ModelContext<'_> {
@@ -1668,11 +1723,7 @@ impl ModelContext<'_> {
 impl ModelContext<'_> {
     /// The drafter choice the configuration makes for a model; none is automatic.
     fn choice(&self, model_id: &ModelId) -> DrafterChoice {
-        self.configuration
-            .drafters
-            .iter()
-            .find(|attachment| attachment.model_id == *model_id)
-            .map_or(DrafterChoice::Auto, |attachment| attachment.drafter.clone())
+        configured_drafter_choice(self.configuration, model_id)
     }
 
     /// The context choice the configuration makes for a model; none is automatic.
@@ -2362,9 +2413,9 @@ mod tests {
         RecommendableModelCatalog,
     };
     use magnitude_service_contracts::models::{
-        DrafterAttachment, DrafterCategory, DrafterLineage, DrafterVerdict, LocalModel,
-        LocalModelLabel, LocalModelOrigin, LocalModelState, ModelAssessmentSubject, ModelRoot,
-        ModelRootKind, ParsedModelId,
+        ContextAttachment, DrafterAttachment, DrafterCategory, DrafterLineage, DrafterVerdict,
+        LocalModel, LocalModelLabel, LocalModelOrigin, LocalModelState, ModelAssessmentSubject,
+        ModelRoot, ModelRootKind, ParsedModelId,
     };
     use magnitude_service_contracts::{ContentIdentity, ModelInventory as _};
     use sha2::{Digest, Sha256};
@@ -8364,6 +8415,69 @@ mod tests {
             fixture.resolver.serving_configuration(&id).unwrap().bundle,
             ServableModelBundle::SpeculativeDecoding { .. }
         ));
+    }
+
+    #[tokio::test]
+    async fn serving_selection_retries_when_the_drafter_changes_during_the_verdict() {
+        let fixture = Fixture::new().await;
+        let folder = fixture.root.join("models");
+        let target = folder.join("target.gguf");
+        let drafter = folder.join("drafter.gguf");
+        write_model(&target, "target");
+        write_dflash_drafter(&drafter, "drafter");
+        let model_id = local_id(&target);
+        let reference = DrafterReference::Local { path: drafter };
+        fixture
+            .resolver
+            .set_custom_model_enrichment(judges(reference.clone(), SpeculativeMethod::DFlash2));
+
+        let mut configuration = roots(vec![root(ModelRootKind::Folder, &folder)]);
+        let manual_drafter = DrafterChoice::Reference { reference };
+        configuration.drafters.push(DrafterAttachment {
+            model_id: model_id.clone(),
+            drafter: manual_drafter.clone(),
+        });
+        fixture.apply(configuration.clone()).await;
+        configuration.drafters[0].drafter = DrafterChoice::None;
+        let fixed_context = ContextChoice::Fixed { tokens: 32_768 };
+        configuration.contexts.push(ContextAttachment {
+            model_id: model_id.clone(),
+            context: fixed_context,
+        });
+
+        let resolver = Arc::clone(&fixture.resolver);
+        let runtime = tokio::runtime::Handle::current();
+        let selected = tokio::task::spawn_blocking(move || {
+            let mut next_configuration = Some(configuration);
+            resolver.with_current_serving_model(&model_id, |snapshot| {
+                if let Some(configuration) = next_configuration.take() {
+                    assert!(matches!(
+                        snapshot.configuration.bundle,
+                        ServableModelBundle::SpeculativeDecoding { .. }
+                    ));
+                    assert_eq!(snapshot.drafter_choice, manual_drafter);
+                    assert_eq!(snapshot.context_choice, ContextChoice::Auto);
+                    // The settings are already visible to requests, before local-model listeners
+                    // are notified through the resolver. A matching old verdict must be discarded.
+                    assert!(
+                        runtime
+                            .block_on(resolver.inventory.configure_local_models(configuration))
+                            .unwrap()
+                    );
+                }
+                snapshot
+            })
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+        assert!(matches!(
+            selected.configuration.bundle,
+            ServableModelBundle::Standalone { .. }
+        ));
+        assert_eq!(selected.drafter_choice, DrafterChoice::None);
+        assert_eq!(selected.context_choice, fixed_context);
     }
 
     #[tokio::test]

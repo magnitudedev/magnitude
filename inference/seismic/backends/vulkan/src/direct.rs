@@ -1684,6 +1684,13 @@ impl<T: Timing> DirectSubmission<T> {
         self.device.wait(self.value)
     }
 
+    /// Wait for every prior submission handed to the device through this batch
+    /// to end, ignoring a transient refusal of this batch itself (which never
+    /// ran on the device): `Ok(())` proves GPU quiescence through `self.value`.
+    pub fn ended(&self) -> Result<(), ExecutionError> {
+        self.device.ended(self.value)
+    }
+
     /// The `(semaphore, value)` timeline pair this submission signals on
     /// completion, for cross-queue device waits (`TransferQueue::copy_after`).
     pub fn timeline_wait(&self) -> (vk::Semaphore, u64) {

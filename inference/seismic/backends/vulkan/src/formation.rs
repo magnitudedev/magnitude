@@ -238,7 +238,10 @@ fn compiled(
     // `MAXM`/`ROWS`/`PAIRED` in GEMV shaders under `inline_calls = false`) do
     // not ship hundreds of dead subgroup ops and multi-return helpers (#716).
     let merges_returns = environment.merge_maximal_reconvergence_returns;
-    let inline_calls = environment.inline_calls || requests_inline_calls(source);
+    let inline_calls = match environment.inline_calls {
+        seal::InlineCalls::None if requests_inline_calls(source) => seal::InlineCalls::InlineOnly,
+        other => other,
+    };
     Ok((
         shipped(sealed, &joins, merges_returns, inline_calls)?,
         reads_subgroups,
@@ -1208,7 +1211,7 @@ fn shipped(
     module: Vec<u32>,
     joins: &[uniformity::HardwareJoin],
     merges_returns: bool,
-    inline_calls: bool,
+    inline_calls: seal::InlineCalls,
 ) -> Result<Vec<u32>, NativeCompilationError> {
     use spirv_tools::assembler::{Assembler, AssemblerOptions};
     const OP_FUNCTION_CALL: u32 = 57;
@@ -1299,8 +1302,9 @@ fn shipped(
         shipped
     };
     let mut stripped = false;
-    let merge_for_inline = inline_calls && (merges_returns || has_called_early_return_helper(&shipped)?);
-    if merge_for_inline || inline_calls {
+    let merge_for_inline =
+        inline_calls.is_enabled() && (merges_returns || has_called_early_return_helper(&shipped)?);
+    if inline_calls.optimizes() {
         // 1. Inline helper calls (merging early returns first when required).
         let mut inline_passes = Vec::with_capacity(4);
         if merge_for_inline {
@@ -1330,11 +1334,16 @@ fn shipped(
         // `demote_limited_use_narrow_constants` immediately lowers any such
         // illegal narrow constant back into a legal 32-bit `OpConstant` plus
         // entry-block width conversion before the next validated pass.
+        // `PrivateToLocal` is deliberately omitted from the shipped pipeline
+        // (unlike the unshipped `promoted()` analysis pass): demoting file-scope
+        // `Private` register-file arrays (e.g. `gemm.glsl`'s `projection_gemm_*`
+        // arrays) into `Function` locals in `main` leaves dynamic `Function`-
+        // array `OpAccessChain`s when loops are not unrolled, while `#724`'s
+        // dead-branch folding only needs `Function`-scope struct/scalar locals.
         shipped = promote_function_struct_access_chains(&shipped).map_err(malformed)?;
         shipped = optimized(
             &shipped,
             &[
-                spirv_tools::opt::Passes::PrivateToLocal,
                 spirv_tools::opt::Passes::SSARewrite,
                 spirv_tools::opt::Passes::InsertExtractElim,
             ],
@@ -1365,6 +1374,27 @@ fn shipped(
                 spirv_tools::opt::Passes::CompactIds,
             ],
         )?;
+        stripped = true;
+    } else if inline_calls.is_enabled() {
+        // Plain inlining (`QUALCOMM_PROPRIETARY` Adreno QGLC, Issue #688;
+        // `#pragma seismic_inline_calls`): inline helper calls and drop dead
+        // branches/variables/constants while preserving glslang's canonical
+        // non-SSA CFG (zero `OpPhi`, unmerged 4-block `OpLoopMerge` loops).
+        let mut passes = Vec::with_capacity(9);
+        if merge_for_inline {
+            passes.push(spirv_tools::opt::Passes::DeadBranchElim);
+            passes.push(spirv_tools::opt::Passes::MergeReturn);
+        }
+        passes.extend_from_slice(&[
+            spirv_tools::opt::Passes::InlineExhaustive,
+            spirv_tools::opt::Passes::EliminateDeadFunctions,
+            spirv_tools::opt::Passes::DeadBranchElim,
+            spirv_tools::opt::Passes::AggressiveDCE,
+            spirv_tools::opt::Passes::RemoveUnusedInterfaceVariables,
+            spirv_tools::opt::Passes::DeadVariableElimination,
+            spirv_tools::opt::Passes::EliminateDeadConstant,
+        ]);
+        shipped = optimized(&shipped, &passes)?;
         stripped = true;
     } else if merges_returns {
         shipped = optimized(
@@ -2739,7 +2769,10 @@ fn eliminate_dead_function_locals(module: &[u32]) -> Result<Vec<u32>, seal::Malf
         // another pointer).
         let mut read_roots = std::collections::HashSet::<u32>::new();
         for (idx, i) in instructions.iter().enumerate() {
-            if dead[idx] || is_annotation_or_name(i.opcode) {
+            if dead[idx]
+                || is_annotation_or_name(i.opcode)
+                || matches!(i.opcode, 2..=11 | 14..=17 | 43 | 46 | 50 | 317 | 330 | 331)
+            {
                 continue;
             }
             let w = words_of(i);
@@ -4064,7 +4097,7 @@ mod tests {
         subgroup_uniform_control_flow: true,
         maximal_reconvergence: false,
         merge_maximal_reconvergence_returns: false,
-        inline_calls: false,
+        inline_calls: seal::InlineCalls::None,
     };
 
     /// `body` as the launch `probe` of a source with a u64 and a float
@@ -4685,7 +4718,7 @@ mod tests {
         let helper = "uint64_t helper(uint x) { return uint64_t(x) + 1ul; }";
         let glsl = source(helper, "data.x[gl_WorkGroupID.x] = helper(gl_WorkGroupID.x);");
         let inlined_env = seal::Environment {
-            inline_calls: true,
+            inline_calls: seal::InlineCalls::InlineAndOptimize,
             ..ENVIRONMENT
         };
         let inlined = compile(&glsl, "probe", inlined_env).expect("compiles");
@@ -4791,7 +4824,7 @@ mod tests {
             "uint x = gl_WorkGroupID.x; data.x[x] = early_helper(x) + loop_helper(x);",
         );
         let radv_env = seal::Environment {
-            inline_calls: true,
+            inline_calls: seal::InlineCalls::InlineAndOptimize,
             merge_maximal_reconvergence_returns: false,
             ..ENVIRONMENT
         };
@@ -4852,7 +4885,7 @@ mod tests {
         let amd_env = seal::Environment {
             maximal_reconvergence: true,
             merge_maximal_reconvergence_returns: true,
-            inline_calls: false,
+            inline_calls: seal::InlineCalls::None,
             ..ENVIRONMENT
         };
 
@@ -4912,7 +4945,7 @@ mod tests {
         let amd_env = seal::Environment {
             maximal_reconvergence: true,
             merge_maximal_reconvergence_returns: true,
-            inline_calls: false,
+            inline_calls: seal::InlineCalls::None,
             ..ENVIRONMENT
         };
         let amd = compile(&glsl, "probe", amd_env).expect("compiles for AMD LLPC");
@@ -5010,7 +5043,7 @@ void main() { SEISMIC_KERNEL(); }
                 seal::Environment {
                     maximal_reconvergence: true,
                     merge_maximal_reconvergence_returns: true,
-                    inline_calls: false,
+                    inline_calls: seal::InlineCalls::None,
                     ..ENVIRONMENT
                 },
             ),
@@ -5019,7 +5052,7 @@ void main() { SEISMIC_KERNEL(); }
                 seal::Environment {
                     maximal_reconvergence: true,
                     merge_maximal_reconvergence_returns: false,
-                    inline_calls: true,
+                    inline_calls: seal::InlineCalls::InlineAndOptimize,
                     ..ENVIRONMENT
                 },
             ),
@@ -5028,7 +5061,7 @@ void main() { SEISMIC_KERNEL(); }
                 seal::Environment {
                     maximal_reconvergence: true,
                     merge_maximal_reconvergence_returns: true,
-                    inline_calls: true,
+                    inline_calls: seal::InlineCalls::InlineOnly,
                     ..ENVIRONMENT
                 },
             ),
@@ -5188,7 +5221,7 @@ void main() {{ SEISMIC_KERNEL(); }}
             float16: false,
             maximal_reconvergence: true,
             merge_maximal_reconvergence_returns: true,
-            inline_calls: true,
+            inline_calls: seal::InlineCalls::InlineOnly,
             ..ENVIRONMENT
         };
         let module = compile(&glsl, "probe", qualcomm_env).expect("QUALCOMM_PROPRIETARY formation succeeds");
@@ -5501,7 +5534,7 @@ void main() {
 ";
         let env = crate::seal::Environment {
             maximal_reconvergence: true,
-            inline_calls: true,
+            inline_calls: seal::InlineCalls::InlineAndOptimize,
             ..ENVIRONMENT
         };
         let module = compile(glsl, "main", env).expect("inline_calls shader forms");
@@ -5569,7 +5602,7 @@ void main() {
 ";
         let env = crate::seal::Environment {
             maximal_reconvergence: true,
-            inline_calls: true,
+            inline_calls: seal::InlineCalls::InlineAndOptimize,
             ..ENVIRONMENT
         };
         let module = compile(glsl, "main", env).expect("subvector construct shader forms");
@@ -5697,7 +5730,7 @@ void main() {
 ";
         let env = crate::seal::Environment {
             maximal_reconvergence: true,
-            inline_calls: true,
+            inline_calls: seal::InlineCalls::InlineAndOptimize,
             ..ENVIRONMENT
         };
         let module = compile(glsl, "main", env)
@@ -5709,5 +5742,216 @@ void main() {
             .filter(|i| i.opcode == OP_FUNCTION_CALL)
             .count();
         assert_eq!(calls, 0, "all helper calls must be inlined");
+    }
+
+    /// Regression for Issue #688 (`0.3.55` Qualcomm Adreno X2-90 regression):
+    /// `InlineCalls::InlineOnly` (`QUALCOMM_PROPRIETARY`) must inline all
+    /// helper calls and prune dead `OpTypeFunction` declarations while
+    /// preserving glslang's canonical non-SSA CFG (0 `OpPhi`, unmerged 4-block
+    /// `OpLoopMerge` loops whose header ends in `OpBranch` and whose continue
+    /// target is distinct from the loop body), whereas
+    /// `InlineCalls::InlineAndOptimize` (`MESA_RADV` / `INTEL_OPEN_SOURCE_MESA`)
+    /// runs `#724`'s SSA/CFG reduction passes.
+    #[test]
+    fn inline_only_preserves_canonical_non_ssa_loop_cfg_for_qualcomm_adreno() {
+        const OP_TYPE_FUNCTION: u32 = 33;
+        const OP_FUNCTION: u32 = 54;
+        const OP_FUNCTION_CALL: u32 = 57;
+        const OP_PHI: u32 = 245;
+        const OP_LOOP_MERGE: u32 = 246;
+        const OP_BRANCH: u32 = 249;
+        const OP_BRANCH_CONDITIONAL: u32 = 250;
+
+        let glsl = "\
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+layout(local_size_x = 32) in;
+layout(push_constant, scalar) uniform push_t { uint64_t src; uint64_t dst; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer ro_f32 { float v; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer wo_f32 { float v; };
+float scale_val(float x) { return x * 2.0; }
+void main() {
+    uint lane = gl_SubgroupInvocationID;
+    float acc = scale_val(ro_f32(src + uint64_t(lane) * 4ul).v);
+    [[unroll]] for (uint mask = 16u; mask > 0u; mask >>= 1u) {
+        acc = acc + subgroupShuffleXor(acc, mask);
+    }
+    uint pick = (lane == 0u) ? 1u : ((lane == 1u) ? 2u : 3u);
+    wo_f32(dst + uint64_t(lane) * 4ul).v = acc + float(pick);
+}
+";
+        let adreno_env = seal::Environment {
+            inline_calls: seal::InlineCalls::InlineOnly,
+            ..ENVIRONMENT
+        };
+        let adreno = compile(glsl, "main", adreno_env).expect("InlineOnly compiles");
+        validate(&adreno).expect("InlineOnly passes spirv-val");
+        let adreno_insns = seal::instructions(&adreno).unwrap();
+        assert_eq!(adreno_insns.iter().filter(|i| i.opcode == OP_FUNCTION_CALL).count(), 0);
+        assert_eq!(adreno_insns.iter().filter(|i| i.opcode == OP_FUNCTION).count(), 1);
+        assert_eq!(adreno_insns.iter().filter(|i| i.opcode == OP_TYPE_FUNCTION).count(), 1);
+        assert_eq!(
+            adreno_insns.iter().filter(|i| i.opcode == OP_PHI).count(),
+            0,
+            "InlineOnly must emit 0 OpPhi for Qualcomm QGLC (#688)"
+        );
+        let loop_merges: Vec<usize> = adreno_insns
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| i.opcode == OP_LOOP_MERGE)
+            .map(|(idx, _)| idx)
+            .collect();
+        assert!(!loop_merges.is_empty(), "expected at least one OpLoopMerge");
+        for idx in loop_merges {
+            assert_eq!(
+                adreno_insns[idx + 1].opcode,
+                OP_BRANCH,
+                "InlineOnly OpLoopMerge must keep separate condition block (unconditional OpBranch)"
+            );
+        }
+
+        // Mesa RADV/ANV (`InlineAndOptimize`) still runs SSA/CFG reduction.
+        let mesa_env = seal::Environment {
+            inline_calls: seal::InlineCalls::InlineAndOptimize,
+            ..ENVIRONMENT
+        };
+        let mesa = compile(glsl, "main", mesa_env).expect("InlineAndOptimize compiles");
+        validate(&mesa).expect("InlineAndOptimize passes spirv-val");
+        let mesa_insns = seal::instructions(&mesa).unwrap();
+        assert_eq!(mesa_insns.iter().filter(|i| i.opcode == OP_FUNCTION_CALL).count(), 0);
+        assert!(
+            mesa_insns.iter().any(|i| i.opcode == OP_PHI)
+                || mesa_insns.windows(2).any(|w| w[0].opcode == OP_LOOP_MERGE && w[1].opcode == OP_BRANCH_CONDITIONAL),
+            "InlineAndOptimize must still run #724 SSA/CFG optimization for Mesa ANV/RADV"
+        );
+        assert!(
+            mesa.len() < adreno.len(),
+            "InlineAndOptimize ({} words) should remain smaller than InlineOnly ({} words)",
+            mesa.len(),
+            adreno.len()
+        );
+    }
+
+    /// `InlineCalls::InlineAndOptimize` must NOT run `PrivateToLocal` on the
+    /// shipped module: file-scope `Private` register-file arrays with dynamic
+    /// indexing (such as `gemm.glsl`'s `projection_gemm_*` arrays) must remain
+    /// `Private` rather than becoming `Function`-scope arrays with dynamic
+    /// `OpAccessChain`s, while `#724`'s constant struct-field dead-branch
+    /// folding still eliminates unreachable branches.
+    #[test]
+    fn inline_and_optimize_keeps_private_arrays_private_while_folding_dead_branches() {
+        const OP_TYPE_ARRAY: u32 = 28;
+        const OP_TYPE_POINTER: u32 = 32;
+        const OP_CONSTANT: u32 = 43;
+        const OP_FUNCTION_CALL: u32 = 57;
+        const OP_VARIABLE: u32 = 59;
+        const STORAGE_PRIVATE: u32 = 6;
+        const STORAGE_FUNCTION: u32 = 7;
+        const DEAD_SENTINEL: u32 = 0x5A5A_7788;
+
+        let glsl = "\
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+layout(local_size_x = 32) in;
+layout(push_constant, scalar) uniform push_t { uint64_t src; uint64_t dst; uint n; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer ro_u32_t { uint v; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer wo_u32_t { uint v; };
+uint priv_reg[8];
+struct cfg_t { uint mode; uint64_t dst; };
+void run_tile(cfg_t c, uint tid, uint count) {
+    for (uint i = 0u; i < count; ++i) {
+        priv_reg[i & 7u] = ro_u32_t(src + uint64_t(tid * 8u + i) * 4ul).v;
+    }
+    uint acc = priv_reg[(tid + count) & 7u];
+    if (c.mode == 1u) {
+        acc ^= 0x5A5A7788u;
+    }
+    wo_u32_t(c.dst + uint64_t(tid) * 4ul).v = acc;
+}
+void main() {
+    const cfg_t c = cfg_t(0u, dst);
+    run_tile(c, gl_LocalInvocationIndex, n);
+}
+";
+        let env = seal::Environment {
+            maximal_reconvergence: true,
+            inline_calls: seal::InlineCalls::InlineAndOptimize,
+            ..ENVIRONMENT
+        };
+        let module = compile(glsl, "main", env).expect("InlineAndOptimize shader forms");
+        validate(&module).expect("formed module passes spirv-val");
+
+        let insns = seal::instructions(&module).unwrap();
+        assert_eq!(
+            insns.iter().filter(|i| i.opcode == OP_FUNCTION_CALL).count(),
+            0,
+            "all helper calls must be inlined"
+        );
+        let has_dead_sentinel = insns
+            .iter()
+            .any(|i| i.opcode == OP_CONSTANT && i.words == 4 && module[i.start + 3] == DEAD_SENTINEL);
+        assert!(
+            !has_dead_sentinel,
+            "dead struct-constant branch sentinel 0x{DEAD_SENTINEL:08x} must still be folded"
+        );
+
+        let mut array_types = std::collections::HashSet::new();
+        let mut private_array_ptrs = std::collections::HashSet::new();
+        let mut function_array_ptrs = std::collections::HashSet::new();
+        for insn in &insns {
+            match insn.opcode {
+                OP_TYPE_ARRAY if insn.words >= 4 => {
+                    array_types.insert(module[insn.start + 1]);
+                }
+                OP_TYPE_POINTER if insn.words >= 4 => {
+                    let result_id = module[insn.start + 1];
+                    let storage = module[insn.start + 2];
+                    let pointee = module[insn.start + 3];
+                    if array_types.contains(&pointee) {
+                        if storage == STORAGE_PRIVATE {
+                            private_array_ptrs.insert(result_id);
+                        } else if storage == STORAGE_FUNCTION {
+                            function_array_ptrs.insert(result_id);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let private_array_vars = insns
+            .iter()
+            .filter(|i| {
+                i.opcode == OP_VARIABLE
+                    && i.words >= 4
+                    && module[i.start + 3] == STORAGE_PRIVATE
+                    && private_array_ptrs.contains(&module[i.start + 1])
+            })
+            .count();
+        let function_array_vars = insns
+            .iter()
+            .filter(|i| {
+                i.opcode == OP_VARIABLE
+                    && i.words >= 4
+                    && module[i.start + 3] == STORAGE_FUNCTION
+                    && function_array_ptrs.contains(&module[i.start + 1])
+            })
+            .count();
+        assert_eq!(
+            private_array_vars, 1,
+            "file-scope Private array must stay in Private storage class"
+        );
+        assert_eq!(
+            function_array_vars, 0,
+            "file-scope Private array must not be demoted to Function storage class"
+        );
     }
 }

@@ -36,7 +36,7 @@ use magnitude_family_contracts::{
     UnweightedRms, ValueNorm,
     ValueSource, WeightDescriptor,
 };
-use magnitude_family_common::{rotary, Metadata, Tensors};
+use magnitude_family_common::{rotary, INPUT_BASIS_BLOCK_SIZE, Metadata, Tensors};
 
 pub const ARCHITECTURE: &str = "muse-glimmer";
 
@@ -94,8 +94,17 @@ pub fn inspect_components(
         return Err(invalid("not a Muse Glimmer artifact"));
     }
     let m = Metadata::new(directory, ARCHITECTURE);
+    let input_basis = m.input_basis()?;
     let layers = m.bounded_block_count("block_count")?;
     let hidden = m.integer("embedding_length")?;
+    if let Some(basis) = input_basis {
+        if !hidden.is_multiple_of(INPUT_BASIS_BLOCK_SIZE) {
+            return Err(invalid(format!(
+                "Muse Glimmer: {} input basis requires embedding_length ({hidden}) to be divisible by {INPUT_BASIS_BLOCK_SIZE}",
+                basis.kind_name(),
+            )));
+        }
+    }
     let intermediate = m.integer("feed_forward_length")?;
     let heads = m.integer("attention.head_count")?;
     let kv_heads = m.integer("attention.head_count_kv")?;
@@ -262,7 +271,7 @@ pub fn inspect_components(
                 softcap,
                 unpadded_vocabulary: None,
             },
-            input_basis: None,
+            input_basis: input_basis.map(|b| b.to_contract()),
         },
         head: None,
         vision: projector

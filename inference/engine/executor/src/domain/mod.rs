@@ -40,6 +40,7 @@ mod queue;
 pub use queue::Unchained;
 mod reconcile;
 mod state;
+pub(crate) use state::reclaim_host_for_aperture;
 pub(crate) use state::claimed_through;
 pub use state::request_slot_bytes;
 mod target;
@@ -1115,6 +1116,12 @@ struct GrowthRefusal {
     non_bank_held: u64,
     budget: u64,
     ceiling_slots: u64,
+    /// Whether retired `IdleClass` (`CacheKind::GraphSlots`) in this tier's
+    /// store was already yielding to `Bank` when the refusal occurred. Only a
+    /// `false -> true` valuation flip reopens the latch; an unchanged
+    /// `true -> true` state stays latched to prevent a 70 ms per-token retry
+    /// spin when `IdleClass` cannot satisfy the refused allocation.
+    idle_class_yielded: bool,
     at: Instant,
     backoff: std::time::Duration,
 }
@@ -1125,6 +1132,7 @@ impl GrowthRefusal {
         est: &crate::memory::ledger::Estimate,
         tier: crate::planning::BankTier,
         slots: u64,
+        idle_bytes_in_store: u64,
         now: Instant,
     ) -> Self {
         let budget = match tier {
@@ -1136,10 +1144,14 @@ impl GrowthRefusal {
         });
         let prev_budget = prev.map_or(0, |p| p.budget);
         let ceiling_slots = prev.map_or(slots, |p| p.ceiling_slots.max(slots));
+        let idle_class_yielded = idle_bytes_in_store > 0
+            && est.cache_of(crate::memory::ledger::CacheKind::GraphSlots) > 0
+            && est.graph_slots_yield_to_bank();
         Self {
             non_bank_held: non_bank_held(est),
             budget: budget.max(prev_budget),
             ceiling_slots,
+            idle_class_yielded,
             at: now,
             backoff,
         }
@@ -1166,6 +1178,7 @@ impl GrowthRefusal {
         &mut self,
         est: &crate::memory::ledger::Estimate,
         tier: crate::planning::BankTier,
+        idle_bytes_in_store: u64,
         now: Instant,
     ) {
         let budget = match tier {
@@ -1174,6 +1187,9 @@ impl GrowthRefusal {
         };
         self.non_bank_held = non_bank_held(est);
         self.budget = self.budget.max(budget);
+        self.idle_class_yielded = idle_bytes_in_store > 0
+            && est.cache_of(crate::memory::ledger::CacheKind::GraphSlots) > 0
+            && est.graph_slots_yield_to_bank();
         self.at = now;
         self.backoff = self.backoff.saturating_mul(2).min(MAX_REFUSAL_BACKOFF);
     }
@@ -3015,11 +3031,18 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         }
     }
 
+    /// The device store's ledger estimate now (`Ledger::estimate`): what the
+    /// load holds committed, what evictable cache it holds, and what
+    /// unallocated room remains.
+    pub fn device_estimate(&self) -> crate::memory::ledger::Estimate {
+        self.resources.ledgers().device().estimate()
+    }
+
     /// What the process holds in the device's store now, by its ledger
     /// (`Estimate::allocated`): what a release or growth is recorded
     /// beside.
     pub fn held_bytes(&self) -> u64 {
-        self.resources.ledgers().device().estimate().allocated()
+        self.device_estimate().allocated()
     }
 
     /// What the process holds in `tier`'s store now, by its ledger

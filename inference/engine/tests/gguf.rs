@@ -68,7 +68,7 @@ fn container(
     b.value
 }
 fn entry() -> Entry<'static> {
-    ("weight", vec![256, 2], Encoding::Q4K as u32, 0)
+    ("weight", vec![256, 2], Encoding::Q4K.ggml_id(), 0)
 }
 fn read(bytes: Vec<u8>) -> Result<gguf::Directory, Error> {
     gguf::read_directory(&mut Cursor::new(bytes))
@@ -356,7 +356,7 @@ fn every_prefix_of_a_real_header_walks_as_the_whole_header_cut_short() {
             let mut shape = tensor.dimensions().collect::<Vec<_>>();
             shape.reverse();
             assert_eq!(
-                (descriptor.name.as_str(), &descriptor.shape, descriptor.encoding as u32, descriptor.offset),
+                (descriptor.name.as_str(), &descriptor.shape, descriptor.encoding.ggml_id(), descriptor.offset),
                 (tensor.name, &shape, tensor.type_id, tensor.offset),
                 "{name}"
             );

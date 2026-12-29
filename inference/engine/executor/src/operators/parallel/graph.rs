@@ -223,6 +223,7 @@ pub(crate) fn parallel<'a, G: GraphDraft + 'a>(
                     ("GB", gate.operands.bound.extent.clone()),
                     ("UB", up.operands.bound.extent.clone()),
                     ("LB", Dim::from(crate::operators::glu_limit_word(expansion.limit))),
+                    ("RHT", Dim::from(0u64)),
                 ],
             ]
             .concat(),
@@ -239,6 +240,7 @@ pub(crate) fn parallel<'a, G: GraphDraft + 'a>(
                 gate_bound: (&gate.operands.bound.tensor).into(),
                 up_bound: (&up.operands.bound.tensor).into(),
                 glu_limit: (&crate::operators::glu_limit(out_rows.port().tensor(), expansion.limit)).into(),
+                rht: (&crate::operators::rht_mode(out_rows.port().tensor(), 0)).into(),
             },
         )?
         .value;
@@ -252,12 +254,14 @@ pub(crate) fn parallel<'a, G: GraphDraft + 'a>(
                 ("N", hidden.clone()),
                 ("WS", down.operands.scale.extent.clone()),
                 ("WB", down.operands.bound.extent.clone()),
+                ("RHT", Dim::from(0u64)),
             ],
             project_rows::WorkflowArgs {
                 source: (&product).into(),
                 weight: (&down.weight).into(),
                 weight_scale: (&down.operands.scale.tensor).into(),
                 weight_bound: (&down.operands.bound.tensor).into(),
+                rht: (&crate::operators::rht_mode(out_rows.port().tensor(), 0)).into(),
             },
         )?
         .value;

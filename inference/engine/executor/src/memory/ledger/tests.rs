@@ -8179,3 +8179,294 @@ fn reserve_resuming_credits_in_place_prefix_transfer_without_double_counting() {
     drop(slot);
     drop(state_pool);
 }
+
+/// Regression test for Bug #10 Part 2: `Ledger::backing_exact` for
+/// `PoolClass::Records(_)` must NEVER credit non-fungible spare granules from
+/// another heterogeneous expert pool (e.g. Pool A's 384 MiB `bank_spare`)
+/// toward new physical blocks required by Pool B (`exact_alloc > 0`), and must
+/// enforce `limit = min(budget, cap)` on BOTH `physical_resident + exact_alloc`
+/// and `held_now + exact_alloc` (matching `State::entry_take`).
+#[test]
+fn backing_exact_does_not_credit_non_fungible_records_spare_across_heterogeneous_pools() {
+    use seismic::memory::Wiring::Pageable;
+
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+    const TOTAL: u64 = 16 * GIB;
+    const BANK_RESERVE: u64 = 512 * MIB;
+    const BANK_CEILING: u64 = TOTAL - BANK_RESERVE; // 15.5 GiB
+    const BLOCK: u64 = 64 * MIB;
+
+    let scope = Ledgers::new();
+    let sample0 = Sample::scripted(scope.changes(), host_sample(64 * GIB, 32 * GIB));
+    let (ledgers, _) = DeviceLedgers::discrete_in(&scope, shape()).read_granted(
+        &sample0,
+        DeviceGrant::Own {
+            capacity: TOTAL,
+            free: TOTAL,
+            cache_reserve: BANK_RESERVE,
+            reserve_policy: crate::memory::supply::DiscreteCacheReservePolicy::Fixed,
+        },
+    );
+    let ledger = ledgers.device().clone();
+    let t0 = Instant::now();
+    ledger.read(
+        ledger.sampled(t0),
+        Reading::device(TOTAL, TOTAL, NOW)
+            .with_cache_reserve(BANK_RESERVE)
+            .with_reserve_policy(crate::memory::supply::DiscreteCacheReservePolicy::Fixed),
+    );
+    assert_eq!(ledger.estimate().budget(), TOTAL);
+    assert_eq!(ledger.estimate().bank_hold_ceiling(), BANK_CEILING);
+
+    let records_pool = ledger
+        .pool_block(PoolClass::PRIMARY_RECORDS, NonZeroU64::new(BLOCK).unwrap())
+        .blocks;
+
+    // 1. Hold 5 GiB committed + 10 GiB bank cache + 384 MiB non-fungible
+    //    `bank_spare` from Pool A -> `physical_resident = 15.375 GiB` (only
+    //    128 MiB below `bank_budget = 15.5 GiB`), while `held_now = 15 GiB`.
+    let base_committed = 5 * GIB;
+    let base_claim = ledger
+        .change(|k| ledger.claim_at(&k.claims(), None, CommittedKind::Load, base_committed))
+        .expect("base committed fits");
+    ledger
+        .change(|_| base_claim.entry().take(&base_claim.entry().change(), base_committed, Pageable))
+        .expect("base committed allocates");
+
+    let initial_bank = 10 * GIB;
+    let pool_a_spare = 384 * MIB;
+    let bank_claim = ledger
+        .change(|k| ledger.backing(&k.claims(), PoolClass::PRIMARY_RECORDS, initial_bank))
+        .expect("initial bank fits");
+    let bank_cached = bank_claim.into_backed_cache(CacheKind::Bank, Reclaim::Unbacked);
+    ledger
+        .change(|_| records_pool.take(&records_pool.change(), initial_bank + pool_a_spare, Pageable))
+        .expect("initial records blocks fit");
+    assert_eq!(ledger.estimate().bank_spare(), pool_a_spare);
+    assert_eq!(ledger.estimate().physical_resident(), BANK_CEILING - 128 * MIB);
+
+    // 2. Pool B needs 256 MiB of brand-new physical blocks (`bytes = 256 MiB`,
+    //    `exact_alloc = 256 MiB`). Legacy `backing()` would credit Pool A's
+    //    384 MiB `own_spare`, take the `external == 0` fast path, and then
+    //    explode inside `State::entry_take`! `backing_exact` must refuse
+    //    upfront because `physical_resident + 256 MiB > bank_budget (15.5 GiB)`.
+    assert!(
+        ledger
+            .change(|k| {
+                ledger.backing_exact(&k.claims(), PoolClass::PRIMARY_RECORDS, 256 * MIB, 256 * MIB)
+            })
+            .is_err(),
+        "backing_exact must not credit non-fungible Pool A spare toward Pool B's 256 MiB new blocks"
+    );
+
+    // 3. A 128 MiB new block for Pool B fits (`physical_resident + 128 MiB == BANK_CEILING`)
+    //    and succeeds cleanly, and `records_pool.take(128 MiB)` then succeeds too.
+    let ok_claim = ledger
+        .change(|k| {
+            ledger.backing_exact(&k.claims(), PoolClass::PRIMARY_RECORDS, 128 * MIB, 128 * MIB)
+        })
+        .expect("128 MiB new block fits within bank_budget");
+    drop(ok_claim);
+
+    // 4. With `exact_alloc == 0` (reusing Pool B's own spare granules) while
+    //    `held_now <= limit && physical_resident <= limit`, `backing_exact`
+    //    takes the fast path cleanly. Conversely, if an unbacked committed
+    //    claim pushes `held_now` to `BANK_CEILING - 64 MiB`, even when
+    //    `physical_resident` still has 128 MiB of room, a 128 MiB `exact_alloc`
+    //    is refused because `held_now + exact_alloc > bank_budget`.
+    let zero_alloc = ledger
+        .change(|k| {
+            ledger.backing_exact(&k.claims(), PoolClass::PRIMARY_RECORDS, 64 * MIB, 0)
+        })
+        .expect("exact_alloc == 0 with held_now <= limit and physical_resident <= limit uses own spare");
+    drop(zero_alloc);
+
+    let unbacked = ledger
+        .change(|k| ledger.claim_at(&k.claims(), None, CommittedKind::Arena, 64 * MIB))
+        .expect("unbacked committed claim fits");
+    assert_eq!(ledger.estimate().held_now(), BANK_CEILING - 64 * MIB);
+    assert_eq!(ledger.estimate().physical_resident(), BANK_CEILING - 128 * MIB);
+    assert!(
+        ledger
+            .change(|k| {
+                ledger.backing_exact(&k.claims(), PoolClass::PRIMARY_RECORDS, 128 * MIB, 128 * MIB)
+            })
+            .is_err(),
+        "backing_exact must enforce bank_budget on held_now + exact_alloc as well as physical_resident + exact_alloc"
+    );
+
+    drop(unbacked);
+    drop(bank_cached);
+    ledger.change(|_| records_pool.freed(&records_pool.change(), initial_bank + pool_a_spare, Pageable));
+    drop(base_claim);
+}
+
+#[test]
+fn discrete_user_cap_subtracts_nvml_own_untracked_and_never_overshoots() {
+    use crate::memory::supply::DiscreteCacheReservePolicy;
+
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+    const TOTAL: u64 = 24 * GIB;
+    const USER_CAP: u64 = 12 * GIB;
+    const RESERVE: u64 = 512 * MIB;
+    const OWN_UNTRACKED_1: u64 = 1228 * MIB; // ~1.2 GiB
+    const OWN_UNTRACKED_2: u64 = 2048 * MIB; // 2.0 GiB
+
+    struct ScriptedFootprint(std::sync::Mutex<seismic::ProcessFootprint>);
+    impl Footprints for ScriptedFootprint {
+        fn footprint(
+            &self,
+            _: seismic::ProcessId,
+            _: &seismic::StoreIdentity,
+        ) -> seismic::ProcessFootprint {
+            *self.0.lock().unwrap()
+        }
+    }
+
+    let fp = Arc::new(ScriptedFootprint(std::sync::Mutex::new(
+        seismic::ProcessFootprint::Observed(OWN_UNTRACKED_1),
+    )));
+    let scope = Ledgers::footprinted(fp.clone());
+    let store_id = seismic::StoreIdentity::DeviceMemory(seismic::PhysicalIdentity::Uuid([0xA1; 16]));
+    let ledger = scope.ledger(store_id, shape());
+    let mut clock = Clock::new();
+    let limit = seismic::StoreMemoryLimit {
+        max_bytes: Some(USER_CAP),
+        reserve_bytes: None,
+    };
+
+    // Initial reading: 0 ledger-allocated, 1.2 GiB untracked driver/NCCL overhead.
+    ledger.read(
+        ledger.sampled(clock.next()),
+        Reading::device_with_limits(TOTAL, TOTAL - OWN_UNTRACKED_1, NOW, limit)
+            .with_cache_reserve(RESERVE)
+            .with_reserve_policy(DiscreteCacheReservePolicy::Fixed),
+    );
+    let est0 = ledger.estimate();
+    assert_eq!(est0.own_untracked(), OWN_UNTRACKED_1);
+    assert_eq!(est0.budget(), USER_CAP - OWN_UNTRACKED_1);
+    assert_eq!(est0.allocatable(), USER_CAP - OWN_UNTRACKED_1);
+    assert!(
+        est0.bank_hold_ceiling() <= USER_CAP - OWN_UNTRACKED_1 - RESERVE,
+        "bank_hold_ceiling ({}) must reserve at least {RESERVE} below effective user_cap ({})",
+        est0.bank_hold_ceiling(),
+        USER_CAP - OWN_UNTRACKED_1
+    );
+    assert_eq!(est0.bank_hold_ceiling(), USER_CAP - OWN_UNTRACKED_1 - RESERVE);
+
+    // Fill ledger-tracked allocations right up to bank_hold_ceiling().
+    let fill = est0.bank_hold_ceiling();
+    let _held = commit(&ledger, fill);
+    *fp.0.lock().unwrap() = seismic::ProcessFootprint::Observed(fill + OWN_UNTRACKED_1);
+    ledger.read(
+        ledger.sampled(clock.next()),
+        Reading::device_with_limits(TOTAL, TOTAL - fill - OWN_UNTRACKED_1, NOW, limit)
+            .with_cache_reserve(RESERVE)
+            .with_reserve_policy(DiscreteCacheReservePolicy::Fixed),
+    );
+    let est1 = ledger.estimate();
+    assert_eq!(est1.own_untracked(), OWN_UNTRACKED_1);
+    assert_eq!(est1.budget(), USER_CAP - OWN_UNTRACKED_1);
+    assert_eq!(est1.bank_reserve_excess(), 0);
+    assert_eq!(est1.allocatable(), RESERVE);
+
+    // Mid-run untracked growth (+820 MiB): own_untracked rises to 2.0 GiB,
+    // lowering effective_user_cap and bank_hold_ceiling() so bank_reserve_excess() > 0.
+    *fp.0.lock().unwrap() = seismic::ProcessFootprint::Observed(fill + OWN_UNTRACKED_2);
+    ledger.read(
+        ledger.sampled(clock.next()),
+        Reading::device_with_limits(TOTAL, TOTAL - fill - OWN_UNTRACKED_2, NOW, limit)
+            .with_cache_reserve(RESERVE)
+            .with_reserve_policy(DiscreteCacheReservePolicy::Fixed),
+    );
+    let est2 = ledger.estimate();
+    assert_eq!(est2.own_untracked(), OWN_UNTRACKED_2);
+    assert_eq!(est2.budget(), USER_CAP - OWN_UNTRACKED_2);
+    assert_eq!(est2.bank_hold_ceiling(), USER_CAP - OWN_UNTRACKED_2 - RESERVE);
+    assert_eq!(
+        est2.bank_reserve_excess(),
+        OWN_UNTRACKED_2 - OWN_UNTRACKED_1,
+        "mid-run own_untracked growth must raise bank_reserve_excess() by exact delta"
+    );
+
+    // WDDM fallback when NVML is Unobserved: per-process `others` becomes `own_untracked`.
+    *fp.0.lock().unwrap() = seismic::ProcessFootprint::Unobserved;
+    ledger.read(
+        ledger.sampled(clock.next()),
+        Reading::device_with_limits(TOTAL, TOTAL - fill - OWN_UNTRACKED_2, NOW, limit)
+            .with_reserve_policy(DiscreteCacheReservePolicy::WddmLocal),
+    );
+    let est_wddm = ledger.estimate();
+    assert_eq!(est_wddm.own_untracked(), OWN_UNTRACKED_2);
+    assert_eq!(est_wddm.budget(), USER_CAP - OWN_UNTRACKED_2);
+}
+
+#[test]
+fn discrete_user_cap_ignores_other_processes_when_nvml_isolates_own_footprint() {
+    use crate::memory::supply::DiscreteCacheReservePolicy;
+
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+    const TOTAL: u64 = 24 * GIB;
+    const USER_CAP: u64 = 12 * GIB;
+    const RESERVE: u64 = 512 * MIB;
+    const ALLOCATED: u64 = 4 * GIB;
+    const EXTERNAL_PROC: u64 = 6 * GIB;
+    const OWN_UNTRACKED: u64 = 400 * MIB;
+
+    struct ScriptedFootprint(std::sync::Mutex<seismic::ProcessFootprint>);
+    impl Footprints for ScriptedFootprint {
+        fn footprint(
+            &self,
+            _: seismic::ProcessId,
+            _: &seismic::StoreIdentity,
+        ) -> seismic::ProcessFootprint {
+            *self.0.lock().unwrap()
+        }
+    }
+
+    let fp = Arc::new(ScriptedFootprint(std::sync::Mutex::new(
+        seismic::ProcessFootprint::Observed(OWN_UNTRACKED),
+    )));
+    let scope = Ledgers::footprinted(fp.clone());
+    let store_id = seismic::StoreIdentity::DeviceMemory(seismic::PhysicalIdentity::Uuid([0xA2; 16]));
+    let ledger = scope.ledger(store_id, shape());
+    let mut clock = Clock::new();
+    let limit = seismic::StoreMemoryLimit {
+        max_bytes: Some(USER_CAP),
+        reserve_bytes: None,
+    };
+
+    // Initial reading with 6 GiB external process + 400 MiB own untracked (`others = 6.4 GiB`).
+    ledger.read(
+        ledger.sampled(clock.next()),
+        Reading::device_with_limits(TOTAL, TOTAL - EXTERNAL_PROC - OWN_UNTRACKED, NOW, limit)
+            .with_cache_reserve(RESERVE)
+            .with_reserve_policy(DiscreteCacheReservePolicy::Fixed),
+    );
+    let _held = commit(&ledger, ALLOCATED);
+    *fp.0.lock().unwrap() = seismic::ProcessFootprint::Observed(ALLOCATED + OWN_UNTRACKED);
+    ledger.read(
+        ledger.sampled(clock.next()),
+        Reading::device_with_limits(
+            TOTAL,
+            TOTAL - ALLOCATED - EXTERNAL_PROC - OWN_UNTRACKED,
+            NOW,
+            limit,
+        )
+        .with_cache_reserve(RESERVE)
+        .with_reserve_policy(DiscreteCacheReservePolicy::Fixed),
+    );
+
+    let est = ledger.estimate();
+    assert_eq!(est.others(), EXTERNAL_PROC + OWN_UNTRACKED);
+    assert_eq!(
+        est.own_untracked(),
+        OWN_UNTRACKED,
+        "NVML must isolate our own 400 MiB untracked VRAM instead of charging external process's 6 GiB"
+    );
+    assert_eq!(est.budget(), USER_CAP - OWN_UNTRACKED);
+    assert_eq!(est.bank_hold_ceiling(), USER_CAP - OWN_UNTRACKED - RESERVE);
+}

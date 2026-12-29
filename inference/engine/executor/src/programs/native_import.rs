@@ -86,6 +86,25 @@ fn stream_stored(
     source.stream(offset, length, Want::undated(0.), sink)
 }
 
+/// A leading slice of a packed expert stack is one contiguous file range.
+/// Keep separate scales and appended rows on the gathering path. Check the
+/// whole stack first so a valid prefix cannot hide a malformed tensor.
+fn raw_expert_shard(stored: &Stored, slice: &crate::mesh::AxisSlice) -> Option<Stored> {
+    let crate::mesh::AxisSlice::Leading { start, len } = *slice else {
+        return None;
+    };
+    let Stored::GgmlBlocks { source, offset, nbytes, shape, grid: None, parts, .. } = stored else {
+        return None;
+    };
+    if !parts.is_empty()
+        || offset.checked_add(*nbytes)? > source.size()
+        || stored.source_element()?.canonical_byte_len(shape).ok()? != *nbytes
+    {
+        return None;
+    }
+    stored.slice_experts(start, len)
+}
+
 /// Write a staged upload from its stored source, the one way every import
 /// does: where the host addresses the upload in place (host memory, unified
 /// memory), the stored range read straight into it; otherwise each chunk of
@@ -103,6 +122,8 @@ pub(crate) fn fill_staged_source(
             let transformed =
                 crate::import_transforms::upload_bytes(plan, stored, raw).map_err(transfer)?;
             slice_transformed_upload_bytes(plan, stored, &transformed).map_err(transfer)?
+        } else if let Some(shard) = raw_expert_shard(stored, &plan.slice) {
+            return fill_raw_source(&shard, upload);
         } else {
             crate::mesh::slice_stored_upload_bytes(stored, &plan.slice).map_err(transfer)?
         };
@@ -131,6 +152,11 @@ pub(crate) fn fill_staged_source(
         }
         return upload.write_from_host(&bytes).map_err(|error| transfer(error.to_string()));
     }
+    fill_raw_source(stored, upload)
+}
+
+fn fill_raw_source(stored: &Stored, upload: &mut Tensor) -> Result<(), SubmitError> {
+    let transfer = |error: String| SubmitError::Device(DeviceError::Transfer(error));
     let (source, offset, length) = stored.file_range();
     if upload.byte_len() != length {
         return Err(transfer("staged source byte length differs from its tensor".into()));
@@ -636,6 +662,57 @@ mod tests {
     }
 
     #[test]
+    fn leading_experts_use_disjoint_file_ranges() {
+        use crate::mesh::AxisSlice;
+        use magnitude_artifacts::{FileSource, gguf::Encoding};
+        use std::{fs, sync::Arc};
+
+        // An unaligned header and two matrices per expert. Each IQ2_XXS
+        // block holds 256 elements in 66 bytes.
+        let stride = 2 * 3 * 66;
+        let bytes = (0..37 + 7 * stride).map(|i| i as u8).collect::<Vec<_>>();
+        let path = std::env::temp_dir()
+            .join(format!("magnitude-sharded-import-{}", std::process::id()));
+        fs::write(&path, &bytes).unwrap();
+        let source = Arc::new(FileSource::open(&path).unwrap());
+        fs::remove_file(&path).unwrap();
+        let stack = |offset, nbytes| Stored::GgmlBlocks {
+            source: source.clone(),
+            offset,
+            nbytes,
+            shape: vec![7, 2, 3, 256],
+            encoding: Encoding::Iq2Xxs,
+            grid: None,
+            parts: Vec::new(),
+        };
+        let stored = stack(37, 7 * stride);
+        let mut uploaded = Vec::new();
+        for (start, len) in [(0, 3), (3, 1), (4, 3)] {
+            let slice = AxisSlice::Leading { start, len };
+            let shard = raw_expert_shard(&stored, &slice).unwrap();
+            let (_, offset, size) = shard.file_range();
+            assert_eq!((offset, size), (37 + start * stride, len * stride));
+            let base = uploaded.len();
+            uploaded.resize(base + size as usize, 0);
+            stream_stored(&shard, &mut |at, chunk| {
+                let from = base + at as usize;
+                uploaded[from..from + chunk.len()].copy_from_slice(chunk);
+                Ok(())
+            })
+            .unwrap();
+        }
+        assert_eq!(uploaded, &bytes[37..]);
+        assert!(raw_expert_shard(&stored, &AxisSlice::Rows { start: 0, len: 1 }).is_none());
+        assert!(raw_expert_shard(&stored, &AxisSlice::Leading { start: 6, len: 2 }).is_none());
+
+        // The first expert fits in both cases. The full range must still
+        // fit in the file and match the block layout, even if divisible.
+        let first = AxisSlice::Leading { start: 0, len: 1 };
+        assert!(raw_expert_shard(&stack(38, 7 * stride), &first).is_none());
+        assert!(raw_expert_shard(&stack(37, 7 * (stride - 1)), &first).is_none());
+    }
+
+    #[test]
     fn import_views_keep_the_row_axis_and_packing_axis() {
         assert_eq!(import_view(&[2560]).unwrap(), [1, 1, 2560]);
         assert_eq!(import_view(&[9216, 2560]).unwrap(), [1, 9216, 2560]);
@@ -735,7 +812,7 @@ mod tests {
                 &2u32.to_le_bytes(),
                 &512u64.to_le_bytes(),
                 &17u64.to_le_bytes(),
-                &(Encoding::Q5K as u32).to_le_bytes(),
+                &Encoding::Q5K.ggml_id().to_le_bytes(),
                 &0u64.to_le_bytes(),
             ]
             .concat()

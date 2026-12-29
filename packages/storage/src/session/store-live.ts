@@ -193,7 +193,7 @@ export const SessionStoreLive = Layer.scoped(
     const fs = yield* FileSystem.FileSystem
     const path = yield* Path.Path
     const root = storage.paths.sessionsRoot
-    const directory = (id: SessionId) => path.join(root, id)
+    const directory = (id: SessionId) => storage.paths.sessionDir(id)
     const file = (id: SessionId) => path.join(directory(id), eventsFile)
 
     const connections = yield* ScopedCache.make({
@@ -232,7 +232,7 @@ export const SessionStoreLive = Layer.scoped(
       }))),
     )
 
-    const exists = (id: SessionId) => fs.exists(file(id)).pipe(Effect.catchAll(unavailable))
+    const exists = (id: SessionId) => Effect.suspend(() => fs.exists(file(id)).pipe(Effect.catchAll(unavailable)))
 
     const record = (id: SessionId) => Effect.flatMap(exists(id), (present) => present
       ? use(id, (db) => Effect.catchAll(recordOf(id, db), (error): Effect.Effect<never, SessionStoreError> =>
@@ -290,7 +290,9 @@ export const SessionStoreLive = Layer.scoped(
         const present = yield* fs.exists(root).pipe(Effect.catchAll(unavailable))
         if (!present) return []
         const names = yield* fs.readDirectory(root).pipe(Effect.catchAll(unavailable))
-        const ids = names.filter((name) => !name.startsWith(".")).map((name) => SessionId.make(name))
+        const ids = Array.filterMap(names, (name) =>
+          name.startsWith(".") ? Option.none() : Schema.decodeUnknownOption(SessionId)(name),
+        )
         const records = yield* Effect.forEach(ids, (id) => record(id).pipe(
           Effect.catchAll((error) => Effect.as(Effect.logWarning("Skipped an unreadable session").pipe(Effect.annotateLogs({ session: id, error: error._tag })), Option.none<SessionRecord>())),
         ), { concurrency: 8 })

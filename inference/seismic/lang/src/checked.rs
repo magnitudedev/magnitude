@@ -594,6 +594,16 @@ impl CheckedModule {
         })
     }
 
+    /// Raw stored native asset source for `entry` and `backend` (`Cow::Borrowed`
+    /// for embedded release bundles), for zero-copy cache keying.
+    pub fn native_asset_cow(
+        &self,
+        entry: EntryId,
+        backend: BackendName,
+    ) -> Option<&Cow<'static, str>> {
+        self.assets.get(&(entry, backend))
+    }
+
     /// The source set this module was checked from, for diagnostics and
     /// build-script fingerprinting only.
     pub fn sources(&self) -> &SourceSet {
@@ -1235,6 +1245,24 @@ impl<I: std::borrow::Borrow<NativeImplementation>> DeviceBound<I> {
         self.preferred_specialization(statics, |parameter| &parameter.default)
     }
 
+    /// Whether any declared entry or launch parameter specifies a numerical
+    /// validation `reference` distinct from its `default`. When `false`,
+    /// [`Self::reference_specialization`] is guaranteed to equal
+    /// [`Self::default_specialization`].
+    pub fn has_distinct_reference(&self) -> bool {
+        let implementation = self.implementation();
+        implementation
+            .params
+            .iter()
+            .chain(
+                implementation
+                    .launches
+                    .iter()
+                    .flat_map(|launch| &launch.params),
+            )
+            .any(|parameter| parameter.reference.is_some())
+    }
+
     /// The numerical-validation reference configuration at the given static
     /// values: every parameter at its declared `reference` (falling back to
     /// `default` when `reference` is `None`) when that configuration is
@@ -1739,14 +1767,24 @@ impl NativeImplementation {
     }
 
     /// Whether the configurations of the implementation are those of every
-    /// formation of it: its `where` reads no element, as it does once
-    /// instantiated at its bindings ([`Self::at_elements`]). Otherwise which
-    /// configurations are admissible depends on the bindings, and
-    /// enumerating or validating them is `Unbound`.
+    /// formation of it on every device: its `where` reads no element, as it
+    /// does once instantiated at its bindings ([`Self::at_elements`]), and no
+    /// device property, as it does once bound on a device
+    /// ([`Self::at_device`]). Otherwise which configurations are admissible
+    /// depends on the bindings or the device, and enumerating or validating
+    /// them is `Unbound`.
     fn enumerable(&self) -> Result<(), NativeSpecializationError> {
-        match self.constraint.as_ref().and_then(NativeCondition::element_read) {
+        let Some(constraint) = &self.constraint else {
+            return Ok(());
+        };
+        if let Some((element, query)) = constraint.element_read() {
+            return Err(NativeSpecializationError::Unbound(query.spelled(element)));
+        }
+        let mut devices = Vec::new();
+        constraint.device_reads(&mut devices);
+        match devices.first() {
             None => Ok(()),
-            Some((element, query)) => Err(NativeSpecializationError::Unbound(query.spelled(element))),
+            Some(name) => Err(NativeSpecializationError::Unbound(format!("device.{name}"))),
         }
     }
 
@@ -3439,9 +3477,10 @@ pub enum NativeSpecializationError {
         low: u64,
         high: u64,
     },
-    /// The `where` condition reads an element (this read), so the
-    /// configurations are those of the implementation at its bindings
-    /// ([`NativeImplementation::at_elements`]), not of the declaration.
+    /// The `where` condition reads an element or a device property (this
+    /// read), so the configurations are those of the implementation at its
+    /// bindings ([`NativeImplementation::at_elements`]) or on a device
+    /// ([`NativeImplementation::at_device`]), not of the declaration.
     Unbound(String),
 }
 

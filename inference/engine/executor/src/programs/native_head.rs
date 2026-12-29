@@ -68,7 +68,8 @@ use crate::{
         native_target_graph::{
             complete, selection_scores,
             BankPort, CheckedLandingEntries, GatheredTable, GraphPark, GraphTimeline, GraphWeights,
-            LandedReadPorts, LandingEntries, TARGET_TABLE, WeightPart, WeightPort, weight,
+            LandedReadPorts, LandingEntries, PlannedWeights, TARGET_TABLE, WeightPart, WeightPort,
+            weight,
         },
     },
 };
@@ -1153,6 +1154,15 @@ fn head_graph_draft<'a, G: GraphDraft + 'a>(
     // The one supported head block: its own weights, then its attention and
     // feed-forward sublayers ([`head_sublayer`]).
     let head = WeightScope::HeadBlock(0);
+    let mut constants = Vec::new();
+    // `draft_rows` has no second-level scale operand; reject a scaled token table.
+    if planned.weight(TARGET_TABLE)?.scale.is_some() {
+        return Err(format!(
+            "token table {:?} has a second-level scale unsupported by draft_rows",
+            TARGET_TABLE
+        )
+        .into());
+    }
     // The entry pass embeds the host's tokens, a chained pass the tokens
     // the device selected.
     let mut table = GatheredTable::of(
@@ -1166,7 +1176,6 @@ fn head_graph_draft<'a, G: GraphDraft + 'a>(
     let hidden_norm = weight!(head, WeightKind::HeadHiddenNorm);
     let combine = weight!(head, WeightKind::HeadCombine);
     let inject_only = topology.drafting.is_none();
-    let mut constants = Vec::new();
     // Draft head sublayers add their outputs to the residual (admission).
     let attention_weights = AttentionWeights::planned(
         &mut graph,
@@ -4384,7 +4393,7 @@ mod composition_tests {
                 if tensor.name == definition.decoder.exit.output.name {
                     let elems: u64 = tensor.shape.iter().product();
                     tensor.encoding = Encoding::Elastic6;
-                    tensor.nbytes = (elems / 256) * 197;
+                    tensor.nbytes = (elems / 256) * u64::from(Encoding::Elastic6.block_bytes());
                 }
                 tensor.offset = offset;
                 offset += tensor.nbytes;

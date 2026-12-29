@@ -260,3 +260,41 @@ fn gemma4_required_call_admits_no_text_before_it() {
     }
     assert!(accepts(ToolChoice::Auto, &format!("Sure.{call}")));
 }
+
+#[test]
+fn gemma4_required_markers_admit_no_spelling() {
+    use magnitude_generation::Constraint;
+
+    let tokenizer = support::marker_tokenizer(
+        "<eos>",
+        &["<|channel>", "<channel|>", "<|tool_call>", "<tool_call|>", "<|\"|>"],
+    );
+    let mut request = ChatRequest::new(
+        vec![json!({"role":"user","content":"Look it up."})],
+        946684800,
+    );
+    request.tools = vec![json!({"type":"function","function":{
+        "name":"lookup","description":"Lookup",
+        "parameters":{"type":"object","properties":{"key":{"type":"string"}},"required":["key"]}
+    }})];
+    request.tool_choice = ToolChoice::Required;
+    let prepared =
+        PreparedChat::prepare(&gemma4(), &tokenizer, &request, &TemplateSelection::default())
+            .unwrap();
+    let plan = prepared.input().constraint.clone().unwrap();
+    let mut state = vocabulary(&tokenizer).bind(&plan.grammar, &plan.prefix).unwrap();
+    let output = "<|channel>thought\nI should.<channel|><|tool_call>call:lookup{key:<|\"|>a < b<|\"|>}<tool_call|>";
+    let tokens = tokenizer.encode(output, SpecialTokens::Recognize).unwrap();
+    let less = TokenId(b'<'.into());
+    let mut spelled = Vec::new();
+    for token in tokens {
+        let mask = Constraint::mask(&state).unwrap();
+        let allowed = |token: TokenId| mask[token.0 as usize / 32] & (1 << (token.0 % 32)) != 0;
+        assert!(allowed(token), "{token:?}");
+        if token.0 > 256 {
+            spelled.push(allowed(less));
+        }
+        state = state.advance(&[token]).unwrap();
+    }
+    assert_eq!(spelled, [false, true, false, false, true, false]);
+}

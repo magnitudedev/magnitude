@@ -15,12 +15,14 @@ use crate::direct::{DirectBatch, DirectLaunch};
 use crate::formation::{self, DirectModule};
 use crate::memory::Buffer;
 use crate::seal::Environment;
+#[cfg(test)]
+use crate::seal::InlineCalls;
 use seismic_lang::device::ProbeResult;
 use seismic_native_target::{ProgramEntry, ProgramStatistic, StatisticValue};
 
 /// The revision of these probes: their kernels and expected results. It
 /// keys their stored results, so a change runs them again.
-pub const REVISION: u32 = 11;
+pub const REVISION: u32 = 12;
 
 /// What every probe kernel declares: the floor's extensions it uses and the
 /// argument block.
@@ -2132,7 +2134,7 @@ mod activation_math_tests {
             subgroup_uniform_control_flow: false,
             maximal_reconvergence: false,
             merge_maximal_reconvergence_returns: false,
-            inline_calls: false,
+            inline_calls: InlineCalls::None,
         };
         let words = formation::form(&source, &entry, env)
             .unwrap_or_else(|error| panic!("activation math kernel failed to form: {error}"));
@@ -2506,7 +2508,7 @@ mod capability_probe_tests {
             subgroup_uniform_control_flow: false,
             maximal_reconvergence: false,
             merge_maximal_reconvergence_returns: false,
-            inline_calls: false,
+            inline_calls: InlineCalls::None,
         };
         let words = formation::form(&source, &entry, env)
             .expect("software fp16 kernel forms cleanly without float16");
@@ -2735,7 +2737,11 @@ mod capability_probe_tests {
             constants: Vec::new(),
         };
         let source = denorm_preserve_32_source();
-        for inline_calls in [false, true] {
+        for inline_calls in [
+            InlineCalls::None,
+            InlineCalls::InlineOnly,
+            InlineCalls::InlineAndOptimize,
+        ] {
             let env = Environment {
                 float16: false,
                 rounding_rte_32: false,
@@ -2769,11 +2775,11 @@ mod capability_probe_tests {
             }
             assert!(
                 has_cap && has_mode_32,
-                "denorm_preserve_32 (inline={inline_calls}) must declare OpCapability DenormPreserve and OpExecutionMode DenormPreserve 32"
+                "denorm_preserve_32 (inline={inline_calls:?}) must declare OpCapability DenormPreserve and OpExecutionMode DenormPreserve 32"
             );
             assert!(
                 !has_wmel && ptr_access_chains == 0,
-                "denorm_preserve_32 (inline={inline_calls}) must use plain shared uint[] and explicit BDA"
+                "denorm_preserve_32 (inline={inline_calls:?}) must use plain shared uint[] and explicit BDA"
             );
         }
 
@@ -2881,7 +2887,7 @@ mod capability_probe_tests {
             subgroup_uniform_control_flow: false,
             maximal_reconvergence: false,
             merge_maximal_reconvergence_returns: false,
-            inline_calls: false,
+            inline_calls: InlineCalls::None,
         };
         let words = formation::form(&source, &entry, env).expect("shader_fma_32 forms cleanly");
         let bound = crate::seal::fma_khr(&words).expect("seal::fma_khr rewrites fma");
@@ -2942,13 +2948,20 @@ mod capability_probe_tests {
                 subgroup_uniform_control_flow: true,
                 maximal_reconvergence: false,
                 merge_maximal_reconvergence_returns: false,
-                inline_calls: false,
+                inline_calls: InlineCalls::None,
             };
             assert!(
                 formation::form(&source, &entry, env_no_mr).is_err(),
                 "maximal_reconvergence probe (lanes={lanes}) must require maximal_reconvergence"
             );
-            for (merge_returns, inline_calls) in [(false, false), (false, true), (true, false), (true, true)] {
+            for (merge_returns, inline_calls) in [
+                (false, InlineCalls::None),
+                (false, InlineCalls::InlineOnly),
+                (false, InlineCalls::InlineAndOptimize),
+                (true, InlineCalls::None),
+                (true, InlineCalls::InlineOnly),
+                (true, InlineCalls::InlineAndOptimize),
+            ] {
                 let env_mr = Environment {
                     maximal_reconvergence: true,
                     merge_maximal_reconvergence_returns: merge_returns,
@@ -2956,7 +2969,7 @@ mod capability_probe_tests {
                     ..env_no_mr
                 };
                 let words = formation::form(&source, &entry, env_mr)
-                    .unwrap_or_else(|e| panic!("maximal_reconvergence (lanes={lanes}, merge={merge_returns}, inline={inline_calls}) failed: {e}"));
+                    .unwrap_or_else(|e| panic!("maximal_reconvergence (lanes={lanes}, merge={merge_returns}, inline={inline_calls:?}) failed: {e}"));
                 let mut has_mr = false;
                 let mut idx = 5usize;
                 while idx < words.len() {
@@ -3029,6 +3042,9 @@ mod capability_probe_tests {
         const OP_BITFIELD_S_EXTRACT: u32 = 202;
         const OP_BITFIELD_U_EXTRACT: u32 = 203;
         const OP_CONTROL_BARRIER: u32 = 224;
+        const OP_PHI: u32 = 245;
+        const OP_LOOP_MERGE: u32 = 246;
+        const OP_BRANCH_CONDITIONAL: u32 = 250;
         const OP_GROUP_NON_UNIFORM_FIRST: u32 = 333;
         const OP_GROUP_NON_UNIFORM_LAST: u32 = 365;
         const CAP_GROUP_NON_UNIFORM: u32 = 61;
@@ -3039,10 +3055,10 @@ mod capability_probe_tests {
         const ADDRESSING_PSB64: u32 = 5348;
         const MEMORY_MODEL_VULKAN: u32 = 3;
 
-        // Probe REVISION must be >= 11 to invalidate cached revision-10
-        // compute_numerics failures caused by unprobed DenormPreserve 32 on
-        // Linux RADV/ACO GFX6-9 (#717, #749, #757).
-        const { assert!(REVISION >= 11) };
+        // Probe REVISION must be >= 12 to invalidate cached 0.3.55 revision-11
+        // compute_numerics gemv failures on Qualcomm Adreno X2-90 (#688), in
+        // addition to revision-10 failures on RADV/ACO GFX6-9 (#717/#749/#757).
+        const { assert!(REVISION >= 12) };
 
         let entry = ProgramEntry {
             symbol: "main".into(),
@@ -3059,7 +3075,7 @@ mod capability_probe_tests {
                     subgroup_uniform_control_flow: false,
                     maximal_reconvergence: false,
                     merge_maximal_reconvergence_returns: false,
-                    inline_calls: false,
+                    inline_calls: InlineCalls::None,
                 },
             ),
             (
@@ -3071,11 +3087,11 @@ mod capability_probe_tests {
                     subgroup_uniform_control_flow: false,
                     maximal_reconvergence: false,
                     merge_maximal_reconvergence_returns: false,
-                    inline_calls: true,
+                    inline_calls: InlineCalls::InlineAndOptimize,
                 },
             ),
-            // Exact Qualcomm Adreno X2-90 (32.0.181.0, E17.52.12.00) compute_numerics
-            // probe environment (#688).
+            // Exact Qualcomm Adreno X2-90 (32.0.181.0 / 32.0.187.1, QGLC)
+            // compute_numerics probe environment (#688).
             (
                 "adreno-x2-90",
                 Environment {
@@ -3085,7 +3101,7 @@ mod capability_probe_tests {
                     subgroup_uniform_control_flow: true,
                     maximal_reconvergence: false,
                     merge_maximal_reconvergence_returns: false,
-                    inline_calls: true,
+                    inline_calls: InlineCalls::InlineOnly,
                 },
             ),
         ];
@@ -3113,6 +3129,8 @@ mod capability_probe_tests {
                     let mut fn_types = 0usize;
                     let mut fn_defs = 0usize;
                     let mut fn_calls = 0usize;
+                    let mut phi_count = 0usize;
+                    let mut collapsed_loop_headers = 0usize;
                     let mut entry_fn = None;
                     let mut current_fn = None;
                     let mut workgroup_vars = 0usize;
@@ -3163,6 +3181,13 @@ mod capability_probe_tests {
                             }
                             OP_FUNCTION_END => current_fn = None,
                             OP_FUNCTION_CALL => fn_calls += 1,
+                            OP_PHI => phi_count += 1,
+                            OP_LOOP_MERGE => {
+                                let next_idx = idx + count;
+                                if next_idx < words.len() && (words[next_idx] & 0xffff) == OP_BRANCH_CONDITIONAL {
+                                    collapsed_loop_headers += 1;
+                                }
+                            }
                             OP_VARIABLE if words[idx + 3] == STORAGE_WORKGROUP => {
                                 workgroup_vars += 1;
                                 if workgroup_struct_ptrs.contains(&words[idx + 1]) {
@@ -3203,12 +3228,22 @@ mod capability_probe_tests {
                             "compute_numerics repack (env={env_name}) must not set REQUIRE_FULL_SUBGROUPS (#688)"
                         );
                     }
-                    if env.inline_calls {
+                    if env.inline_calls.is_enabled() {
                         assert_eq!(fn_calls, 0, "compute_numerics {label} (env={env_name}) must inline all calls");
                         assert_eq!(fn_defs, 1, "compute_numerics {label} (env={env_name}) must keep only main");
                         assert_eq!(
                             fn_types, 1,
                             "compute_numerics {label} (env={env_name}) must strip dead OpTypeFunction declarations (#688)"
+                        );
+                    }
+                    if env.inline_calls == InlineCalls::InlineOnly {
+                        assert_eq!(
+                            phi_count, 0,
+                            "compute_numerics {label} (lanes={lanes}, env={env_name}) must preserve non-SSA CFG with 0 OpPhi for Qualcomm QGLC (#688)"
+                        );
+                        assert_eq!(
+                            collapsed_loop_headers, 0,
+                            "compute_numerics {label} (lanes={lanes}, env={env_name}) must keep unmerged canonical OpLoopMerge headers for Qualcomm QGLC (#688)"
                         );
                     }
                     assert!(
@@ -3425,7 +3460,7 @@ mod capability_probe_tests {
                 subgroup_uniform_control_flow: false,
                 maximal_reconvergence: false,
                 merge_maximal_reconvergence_returns: false,
-                inline_calls: false,
+                inline_calls: InlineCalls::None,
             },
             Environment {
                 float16: true,
@@ -3434,7 +3469,7 @@ mod capability_probe_tests {
                 subgroup_uniform_control_flow: true,
                 maximal_reconvergence: true,
                 merge_maximal_reconvergence_returns: false,
-                inline_calls: true,
+                inline_calls: InlineCalls::InlineAndOptimize,
             },
         ] {
             let words = formation::form(&source, &entry, env)

@@ -14,6 +14,7 @@ const host: ApplicationHost = {
     ),
     save: preference => Effect.try({ try: () => window.localStorage.setItem(APPEARANCE_KEY, preference), catch: () => new ApplicationHostFailed({ message: "The appearance could not be saved in this browser." }) }),
   },
+  zoom: Option.none(),
   shell: Option.none(),
 }
 

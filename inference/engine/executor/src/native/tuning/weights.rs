@@ -124,12 +124,17 @@ pub(crate) fn held_elsewhere(tensor: &Tensor) -> bool {
     matches!(Tensor::reclaimable_bytes([tensor]), Ok(0))
 }
 
+enum ImportSource<'a> {
+    Borrowed(&'a ImportKernels),
+    Deferred(Option<ImportKernels>),
+}
+
 pub(crate) struct TuningWeights<'a> {
     /// What the imported weights are allocated through: the tuning's.
     charges: &'a seismic::Charges,
     load: &'a ModelLoadPlan,
     source: &'a dyn TuningWeightSource,
-    import: &'a ImportKernels,
+    import: ImportSource<'a>,
     resident: HashMap<Stack, Tensor>,
     /// The packing bounds the imports made (`WeightPlan::bound`), released
     /// once neither `resident` nor any built input binds them: a small
@@ -206,9 +211,48 @@ impl<'a> TuningWeights<'a> {
             charges,
             load,
             source,
-            import,
+            import: ImportSource::Borrowed(import),
             resident: HashMap::new(),
             bounds: HashMap::new(),
+        }
+    }
+
+    /// Tuning weights whose [`ImportKernels`] are formed during
+    /// [`super::Tuner::enter_census_with_imports`] and installed before any
+    /// weight input is built.
+    pub fn deferred(
+        charges: &'a seismic::Charges,
+        load: &'a ModelLoadPlan,
+        source: &'a dyn TuningWeightSource,
+    ) -> Self {
+        Self {
+            charges,
+            load,
+            source,
+            import: ImportSource::Deferred(None),
+            resident: HashMap::new(),
+            bounds: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn has_imports(&self) -> bool {
+        match &self.import {
+            ImportSource::Borrowed(_) => true,
+            ImportSource::Deferred(installed) => installed.is_some(),
+        }
+    }
+
+    pub(crate) fn install_imports(&mut self, imports: ImportKernels) {
+        self.import = ImportSource::Deferred(Some(imports));
+    }
+
+    fn imports(&self) -> &ImportKernels {
+        match &self.import {
+            ImportSource::Borrowed(import) => import,
+            ImportSource::Deferred(Some(import)) => import,
+            ImportSource::Deferred(None) => {
+                panic!("tuning weights requested before census installed import kernels")
+            }
         }
     }
 
@@ -287,7 +331,7 @@ impl<'a> TuningWeights<'a> {
             .then(|| Tensor::zeros(self.charges, Element::f32(), &[plan.bound]))
             .transpose()?;
         let handle = self
-            .import
+            .imports()
             .attested(ImportProgramSlot::of(plan))
             .ok_or_else(|| {
                 format!(
