@@ -210,7 +210,7 @@ function Details({ model, onDrafter, onDisableDrafter, onContext, onQuickContext
           {formatContext(model.quant.customContext)}
         </span>
         {model.contextLimit !== null && model.quant.customContext < model.contextLimit && (
-          <span className="text-slate-500">of {formatContext(model.contextLimit)}</span>
+          <span className="text-slate-500">{trUi("of {context}", { context: formatContext(model.contextLimit) })}</span>
         )}
       </span>
     : model.quant.servedContext !== null
@@ -327,7 +327,7 @@ function HiddenRow({ model, onUnhide, onDelete }: {
         <span className="shrink-0 rounded bg-slate-100 px-1.5 py-0.5 text-[11px] font-medium text-slate-500 dark:bg-slate-800 dark:text-slate-400">{trUi("Hidden")}</span>
       </span>
       <span className="block truncate text-xs text-slate-500">
-        {model.quant.bits > 0 && <>{model.quant.bits}-bit · </>}
+        {model.quant.bits > 0 && <>{trUi("{bits}-bit", { bits: model.quant.bits })} · </>}
         {model.quant.publisher ? `${model.quant.publisher} ` : ""}{model.quant.name}
         {model.found && model.location && <> · {model.location}</>}
       </span>

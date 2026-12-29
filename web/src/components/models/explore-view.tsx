@@ -593,7 +593,7 @@ function ExpandedPickPanel({
             onClick={() => onExploreFinetunes(model.name)}
             className="inline-flex cursor-pointer items-center gap-1.5 text-xs font-medium text-blue-600 transition-colors hover:text-blue-700 hover:underline dark:text-blue-400 dark:hover:text-blue-300"
           >
-            <span>Explore finetunes &amp; uncensored versions</span>
+            <span>{trUi("Explore finetunes & uncensored versions")}</span>
             <ArrowRightIcon aria-hidden="true" className="size-3" />
           </button>
         </div>

@@ -224,7 +224,7 @@ function ChatView({
   const scroller = useRef<HTMLDivElement>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const failed = (result: Result.Result<unknown, unknown>) => {
-    setNotice(errorText(result) ?? "This action could not be completed. Please try again.")
+    setNotice(errorText(result) ?? trUi("This action could not be completed. Please try again."))
   }
   const [submitting, setSubmitting] = useState(false)
   const [composerExpanded, setComposerExpanded] = useState(false)

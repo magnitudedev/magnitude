@@ -174,15 +174,7 @@ export function CustomInstructionsRowView({
           />
           {current.hasSystemPromptOverride && (
             <p className="mt-2 text-xs leading-5 text-slate-500 dark:text-slate-400">
-              {trUi("A custom base system prompt is active via")}{" "}
-              <code className="rounded bg-slate-100 px-1 py-0.5 font-mono text-[11px] text-slate-700 dark:bg-slate-800 dark:text-slate-300">
-                chatSystemPrompt
-              </code>{" "}
-              in{" "}
-              <code className="rounded bg-slate-100 px-1 py-0.5 font-mono text-[11px] text-slate-700 dark:bg-slate-800 dark:text-slate-300">
-                config.json
-              </code>
-              {trUi(". These instructions are appended to it.")}
+              {trUi("A custom base system prompt is active via {setting} in {file}. These instructions are appended to it.", { setting: "chatSystemPrompt", file: "config.json" })}
             </p>
           )}
         </div>

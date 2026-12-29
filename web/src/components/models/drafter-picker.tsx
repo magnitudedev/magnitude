@@ -218,7 +218,7 @@ export function DrafterDialog({ model, bits, onClose, onChoose }: {
   const turningOff = Option.isNone(chosen) && Option.isSome(model.drafter)
   return <Dialog open onOpenChange={open => { if (!open) onClose() }}>
     <DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-xl">
-      <DialogTitle className="font-heading text-base font-semibold">{trUi("Drafter for {name}", { name: model.presentation.displayName })}{bits > 0 && <span className="font-normal text-slate-500"> · {bits}-bit</span>}</DialogTitle>
+      <DialogTitle className="font-heading text-base font-semibold">{trUi("Drafter for {name}", { name: model.presentation.displayName })}{bits > 0 && <span className="font-normal text-slate-500"> · {trUi("{bits}-bit", { bits })}</span>}</DialogTitle>
       <p className="-mt-2 text-[13px] text-slate-600 dark:text-slate-400">{trUi("A small model that drafts tokens ahead to speed up replies.")}</p>
       <DrafterPicker target={target} selection={selection} onSelect={setSelection} />
       <div className="flex justify-end gap-2">

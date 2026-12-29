@@ -560,7 +560,7 @@ function CatalogDrafter({ drafter }: { drafter: NonNullable<OfferedModel["drafte
   const trUi = useUiText()
   return <span className="inline-flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-400" title={trUi("A drafter is a small model that drafts tokens ahead to speed up replies.")}>
     <LightningIcon weight="fill" className="size-3.5 text-orange-500" />
-    <span>Using <span className="font-medium text-slate-800 dark:text-slate-200">{drafter.method} drafter</span></span>
+    <span>{trUi("Using ")}<span className="font-medium text-slate-800 dark:text-slate-200">{trUi("{method} drafter", { method: drafter.method })}</span></span>
     {drafter.sizeBytes > 0 && <span className="text-slate-500">· {formatStorageSize(drafter.sizeBytes)}</span>}
   </span>
 }
@@ -637,7 +637,7 @@ const noticeFor = (selections: Readonly<Record<string, ContextChoice>>) =>
     if (choice._tag !== "Fixed") return null
     return (
       <p className="text-xs leading-5 text-slate-500 dark:text-slate-400">
-        {formatContext(choice.tokens)} context selected so {quant.name} fits on this computer.
+        <UiText source="{context} context selected so {quant} fits on this computer." params={{ context: formatContext(choice.tokens), quant: quant.name }} />
       </p>
     )
   }

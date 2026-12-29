@@ -54,24 +54,24 @@ export function ExpandingModel({ model, note, featured = false, expanded, onTogg
   const sizeLabel = model.catalog
     ? featured
       ? model.quants.length > 1 && isRecommended
-        ? `Best: ${currentBitsOrName}`
+        ? trUi("Best: {quant}", { quant: currentBitsOrName })
         : currentBitsOrName
-      : "on disk"
+      : trUi("on disk")
     : multiQuantRepo && isRecommended
-      ? `Best: ${current.name}`
+      ? trUi("Best: {quant}", { quant: current.name })
       : current.name
   const detail = model.catalog
     ? featured
       ? <DetailItems items={[
           model.quants.length > 1 && <span className="whitespace-nowrap">{model.quants.length}{" "}{trUi("quants")}</span>,
-          model.drafter && !current.drafterWithheld && <span className="whitespace-nowrap">{model.drafter.method} drafter</span>,
+          model.drafter && !current.drafterWithheld && <span className="whitespace-nowrap">{trUi("{method} drafter", { method: model.drafter.method })}</span>,
           current.repository ? <RepositoryLink repository={current.repository}>{quantSource(current)}</RepositoryLink> : quantSource(current),
           model.country === "US" && "🇺🇸",
         ]} />
       : <DetailItems items={[
           current.bits > 0 && <span className="font-medium text-slate-700 dark:text-slate-300">{current.bits}-bit</span>,
           current.repository ? <RepositoryLink repository={current.repository}>{quantSource(current)}</RepositoryLink> : quantSource(current),
-          model.fineTuneOf && `Finetune of ${model.fineTuneOf}`,
+          model.fineTuneOf && trUi("Finetune of {model}", { model: model.fineTuneOf }),
           model.drafter && !current.drafterWithheld && model.drafter.method,
           current.servedContext !== null && <ContextText quant={current} limit={model.contextLimit} modelName={model.name} />,
           model.country === "US" && "🇺🇸",
@@ -82,7 +82,7 @@ export function ExpandingModel({ model, note, featured = false, expanded, onTogg
           ? <RepositoryLink repository={current.repository}>{model.uploader ?? current.publisher ?? current.repository}</RepositoryLink>
           : (model.uploader ?? current.publisher ?? null),
         multiQuantRepo && <span className="whitespace-nowrap">{totalQuants}{" "}{trUi("quants")}</span>,
-        model.fineTuneOf && <span className="truncate">Finetune of {model.fineTuneOf}</span>,
+        model.fineTuneOf && <span className="truncate">{trUi("Finetune of {model}", { model: model.fineTuneOf })}</span>,
         model.country === "US" && "🇺🇸",
       ]} />
   const badge = featured

@@ -1326,5 +1326,12 @@
   "Finetune of {model}": "{model}의 미세 조정 모델",
   "Explore finetunes & uncensored versions": "미세 조정 및 검열 제한 없는 버전 탐색",
   "+{size} memory": "+{size} 메모리",
-  "Using ": "사용 중: "
+  "Using ": "사용 중: ",
+  "Best: {quant}": "추천: {quant}",
+  "{method} drafter": "{method} 드래프터",
+  "{context} context selected so {quant} fits on this computer.": "이 컴퓨터에서 {quant}을(를) 실행할 수 있도록 {context} 컨텍스트를 선택했습니다.",
+  "of {context}": " / {context}",
+  "{bits}-bit": "{bits}비트",
+  "This action could not be completed. Please try again.": "작업을 완료하지 못했습니다. 다시 시도하세요.",
+  "A custom base system prompt is active via {setting} in {file}. These instructions are appended to it.": "{file}의 {setting} 항목에서 사용자 지정 기본 시스템 프롬프트를 사용 중입니다. 이 지침은 해당 프롬프트에 추가됩니다."
 }
