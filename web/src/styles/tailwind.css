@@ -1,6 +1,7 @@
 @import "@fontsource-variable/inter/wght.css";
 @import "@fontsource-variable/inter/wght-italic.css";
 @import "@fontsource-variable/martian-mono/wght.css";
+@import "@fontsource-variable/noto-sans-kr/wght.css";
 @import "tailwindcss" source(none);
 @import "tw-animate-css";
 @import "shadcn/tailwind.css";
@@ -174,11 +175,11 @@
   --animate-shimmer: shimmer 1.5s infinite;
 }
 
-/* Keep the Latin design fonts and prefer installed Korean glyphs over generic mono fallbacks. */
+/* Preserve the original Latin faces and use a bundled variable-weight Korean glyph fallback. */
 :root[lang="ko"] {
-  --font-sans: "Inter Variable", Inter, "Apple SD Gothic Neo", "Malgun Gothic", "Noto Sans CJK KR", "Noto Sans KR", system-ui, sans-serif;
-  --font-heading: "Martian Mono Variable", "Martian Mono", "Apple SD Gothic Neo", "Malgun Gothic", "Noto Sans CJK KR", "Noto Sans KR", ui-monospace, monospace;
-  --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Malgun Gothic", "Noto Sans Mono CJK KR", "Noto Sans CJK KR", monospace;
+  --font-sans: "Inter Variable", Inter, "Noto Sans KR Variable", "Apple SD Gothic Neo", "Malgun Gothic", "Noto Sans CJK KR", "Noto Sans KR", system-ui, sans-serif;
+  --font-heading: "Martian Mono Variable", "Martian Mono", "Noto Sans KR Variable", "Apple SD Gothic Neo", "Malgun Gothic", "Noto Sans CJK KR", "Noto Sans KR", ui-monospace, monospace;
+  --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", "Noto Sans KR Variable", "Malgun Gothic", "Noto Sans Mono CJK KR", "Noto Sans CJK KR", monospace;
 }
 
 @layer base {
