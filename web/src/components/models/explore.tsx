@@ -1042,6 +1042,7 @@ export function PopularModelsPreloader() {
 
 /** Explore models on the service's data: curated Magnitude Picks + Popular on Hugging Face in idle, and live Hugging Face search. */
 export function Explore(props: ExploreProps) {
+  const trUi = useUiText()
   const client = useAgentClient()
   const account = useAtomValue(client.HuggingFace.GetHuggingFaceAccount({})).result
   const { signIn, starting, failure, deviceCode, copyCode, openVerification } = useHuggingFaceSignIn()
@@ -1167,8 +1168,8 @@ export function Explore(props: ExploreProps) {
   const contexts = contextFor(props.memory, contextSelections, selections, (key, choice) => setContextSelections(current => ({ ...current, [key]: choice })))
   const notices = noticeFor(contextSelections)
   const idlePicks = useMemo(
-    () => recommendedForYourMachine(props.recommendations.offered, props.owned),
-    [props.recommendations.offered, props.owned],
+    () => recommendedForYourMachine(props.recommendations.offered, props.owned, trUi),
+    [props.recommendations.offered, props.owned, trUi],
   )
   const matchedPicks = useMemo(
     () => trimmed === "" ? [] : matchingRecommendations(trimmed, props.recommendations.offered, props.owned, props.first),

@@ -1,4 +1,4 @@
-import { useUiText } from "../../i18n/draft"
+import { useUiText, type UiTranslator } from "../../i18n/draft"
 import { useState } from "react"
 import { Option } from "effect"
 import { Result, useAtomValue } from "@effect-atom/atom-react"
@@ -131,13 +131,13 @@ function Radio({ checked, disabled }: { checked: boolean; disabled?: boolean }) 
   )
 }
 
-function placementSummary(rung: ContextRungPreview): string {
+function placementSummary(rung: ContextRungPreview, trUi: UiTranslator): string {
   const residency =
     rung.residency === "Resident"
-      ? "All in memory"
+      ? trUi("All in memory")
       : rung.residentFraction !== undefined
-        ? `Streamed · ${Math.round(rung.residentFraction * 100)}% in memory`
-        : "Streamed"
+        ? trUi("Streamed · {percent}% in memory", { percent: Math.round(rung.residentFraction * 100) })
+        : trUi("Streamed")
   return `${residency} · ${formatStorageSize(rung.memoryBytes)}`
 }
 
@@ -209,7 +209,7 @@ function RungRow({
           )}
         </span>
         <span className="mt-0.5 block truncate text-xs text-slate-500">
-          {placementSummary(rung)}
+          {placementSummary(rung, trUi)}
         </span>
       </span>
       <span className="shrink-0 text-right tabular-nums">
@@ -306,7 +306,7 @@ export function ContextPicker({
                   <Badge tone="blue">{trUi("Recommended")}</Badge>
                 </span>
                 <span className="mt-0.5 block truncate text-xs text-slate-500">
-                  {placementSummary(autoPreview)}
+                  {placementSummary(autoPreview, trUi)}
                 </span>
               </span>
               <span className="shrink-0 text-right text-xs tabular-nums text-slate-600 dark:text-slate-300">
@@ -520,13 +520,13 @@ export function ContextDialog({
 
   const actionLabel = unchanged
     ? selection._tag === "Auto"
-      ? "Keep Automatic"
-      : `Keep ${formatContext(selection.tokens)} context`
+      ? trUi("Keep Automatic")
+      : trUi("Keep {context} context", { context: formatContext(selection.tokens) })
     : selection._tag === "Auto"
       ? view.autoRung !== null
-        ? `Use Automatic (${formatContext(view.autoRung)})`
-        : "Use Automatic"
-      : `Use ${formatContext(selection.tokens)} context`
+        ? trUi("Use Automatic ({context})", { context: formatContext(view.autoRung) })
+        : trUi("Use Automatic")
+      : trUi("Use {context} context", { context: formatContext(selection.tokens) })
 
   return (
     <Dialog

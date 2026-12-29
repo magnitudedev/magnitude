@@ -418,7 +418,7 @@ export function YourModels({ models, action, onChatSettings, hasChatSettings, on
   const [sort, setSort] = useState<LocalModelSort>("default")
   const labs = modelLabs.filter(lab => models.some(model => model.lab?.name === lab.name))
   const shown = matchingModels(models, filters, find, sort)
-  const sortSummary = formatSortSummary(sort)
+  const sortSummary = formatSortSummary(sort, trUi)
   const countLabel = shown.length === models.length
     ? (shown.length === 1 ? "1 downloaded model" : `${shown.length} downloaded models`)
     : `Showing ${shown.length} of ${models.length} models`

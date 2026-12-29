@@ -1,4 +1,4 @@
-import { useUiText } from "../../i18n/draft"
+import { useUiText, translateUi, type UiTranslator } from "../../i18n/draft"
 import { useState, type ReactNode } from "react"
 import { Button } from "../ui/button"
 import { Skeleton } from "../ui/skeleton"
@@ -15,7 +15,7 @@ export const cardClass = "rounded-xl border border-slate-200 bg-white dark:borde
 
 export const formatSpeed = (speed: number) => speed < 1 ? "<1 tok/s" : `${Math.round(speed)} tok/s`
 
-export const formatEstSpeed = (speed: number) => `Est. ${formatSpeed(speed)}`
+export const formatEstSpeed = (speed: number, trUi: UiTranslator = (source, params) => translateUi("en", source, params)) => trUi("Est. {speed}", { speed: formatSpeed(speed) })
 
 export const formatDownloads = (count: number): string => {
   if (count >= 1_000_000) {
@@ -50,20 +50,21 @@ export function LabMark({ lab, className = "size-8" }: { lab: ModelLab | undefin
 export const labByName = (name: string | null) => name === null ? undefined : modelLabs.find(lab => lab.name === name)
 
 /** What to say for a quant with no speed yet: measuring, or its assessment outcome. */
-export const fitLabel = (quant: QuantView) => {
-  if (quant.measuring) return "Measuring…"
+export const fitLabel = (quant: QuantView, trUi: UiTranslator = (source, params) => translateUi("en", source, params)) => {
+  if (quant.measuring) return trUi("Measuring…")
   switch (quant.assessmentStatus) {
-    case "Fits": return "Speed unavailable"
-    case "DoesNotFit": return "Doesn’t fit"
-    case "Unsupported": return "Unsupported"
-    case "Unassessed": return "Not assessed"
+    case "Fits": return trUi("Speed unavailable")
+    case "DoesNotFit": return trUi("Doesn’t fit")
+    case "Unsupported": return trUi("Unsupported")
+    case "Unassessed": return trUi("Not assessed")
   }
 }
 
 /** An estimate, so it stays small and muted. */
 export function Speed({ quant }: { quant: QuantView }) {
-  if (!quant.fits || quant.speed === null) return <span className="text-xs text-slate-500">{fitLabel(quant)}</span>
-  return <span title={`Estimated decode speed in a long agent conversation.${quant.phrase ? ` ${quant.phrase}.` : ""}`} className="whitespace-nowrap text-xs tabular-nums text-slate-500">{formatEstSpeed(quant.speed)}</span>
+  const trUi = useUiText()
+  if (!quant.fits || quant.speed === null) return <span className="text-xs text-slate-500">{fitLabel(quant, trUi)}</span>
+  return <span title={trUi("Estimated decode speed in a long agent conversation.{detail}", { detail: quant.phrase ? " " + quant.phrase + "." : "" })} className="whitespace-nowrap text-xs tabular-nums text-slate-500">{formatEstSpeed(quant.speed, trUi)}</span>
 }
 
 /** Context, with a quiet icon + ActionTooltip when custom or limited by this machine. */
@@ -362,10 +363,10 @@ export function QuantLadder({ quants, selected, recommended, owned, limit, onSel
         : quant.measuring
           ? <span aria-label={trUi("Measuring")} title={trUi("Measuring speed on this computer")} className="inline-flex items-center gap-1.5 text-slate-400 dark:text-slate-500"><CircleNotchIcon className="size-3.5 motion-safe:animate-spin" /></span>
           : quant.fits && quant.speed !== null
-            ? formatEstSpeed(quant.speed)
+            ? formatEstSpeed(quant.speed, trUi)
             : tightOnly && quant.tightFitContext!.speed !== null
-              ? formatEstSpeed(quant.tightFitContext!.speed)
-              : fitLabel(quant)
+              ? formatEstSpeed(quant.tightFitContext!.speed, trUi)
+              : fitLabel(quant, trUi)
       return <button key={quant.key} type="button" disabled={!selectable} onClick={() => onSelect(quant.key)} title={quant.quality ?? undefined}
         className={cn("flex min-w-0 flex-col items-start rounded-lg border px-3 py-2.5 text-left", (!selectable && !quant.measuring) && "opacity-40", active ? "border-blue-600 bg-blue-50/60 ring-1 ring-blue-600/30 dark:border-blue-400 dark:bg-slate-800" : "border-slate-200 bg-white hover:border-slate-300 dark:border-slate-750 dark:bg-slate-850")}>
         <span className="flex w-full items-center justify-between gap-1 whitespace-nowrap text-[13px] font-medium"><span>{bitWidthLabel(quant.bits) ?? quant.name}</span>
@@ -410,10 +411,10 @@ export function QuantList({ quants, selected, recommended, owned, onSelect }: {
         </span>
         <span className="whitespace-nowrap text-right text-xs tabular-nums text-slate-700 dark:text-slate-300">
           {quant.fits && quant.speed !== null
-            ? formatEstSpeed(quant.speed)
+            ? formatEstSpeed(quant.speed, trUi)
             : tightOnly && quant.tightFitContext!.speed !== null
-              ? formatEstSpeed(quant.tightFitContext!.speed)
-              : fitLabel(quant)}
+              ? formatEstSpeed(quant.tightFitContext!.speed, trUi)
+              : fitLabel(quant, trUi)}
         </span>
         <span className="whitespace-nowrap text-right text-xs tabular-nums text-slate-500">{formatStorageSize(quant.sizeBytes)}</span>
       </div>
@@ -1031,10 +1032,11 @@ export function MachineCard({
 }
 
 /** A selectable model card whose header summarizes the chosen quant and whose body opens in place. */
-export function ModelCardShell({ lab, title, badge, note, detail, quant, sizeLabel = "on disk", disclosure = "check", featured = false, active, onSelect, children }: {
+export function ModelCardShell({ lab, title, badge, note, detail, quant, sizeLabel, disclosure = "check", featured = false, active, onSelect, children }: {
   lab: ModelLab | undefined; title: string; badge?: ReactNode; note?: string | undefined; detail: ReactNode; quant: QuantView
   sizeLabel?: ReactNode; disclosure?: "check" | "chevron"; featured?: boolean; active: boolean; onSelect: () => void; children?: ReactNode
 }) {
+  const trUi = useUiText()
   return <div className={cn(
     "overflow-hidden rounded-xl border bg-white transition-colors dark:bg-slate-850",
     active
@@ -1053,8 +1055,8 @@ export function ModelCardShell({ lab, title, badge, note, detail, quant, sizeLab
       </span>
       <span className="flex items-center gap-4">
         <span className="grid grid-cols-[96px_minmax(80px,130px)] gap-4 text-right">
-          <span><span className="block whitespace-nowrap text-[14px] font-medium tabular-nums text-slate-900 dark:text-slate-100">{quant.fits && quant.speed !== null ? formatEstSpeed(quant.speed) : "—"}</span><span className="block whitespace-nowrap text-[11px] text-slate-500">{quant.phrase ?? fitLabel(quant)}</span></span>
-          <span className="min-w-0"><span className="block whitespace-nowrap text-[14px] font-medium tabular-nums text-slate-900 dark:text-slate-100">{formatStorageSize(quant.sizeBytes)}</span><span className="block truncate whitespace-nowrap text-[11px] text-slate-500">{sizeLabel}</span></span>
+          <span><span className="block whitespace-nowrap text-[14px] font-medium tabular-nums text-slate-900 dark:text-slate-100">{quant.fits && quant.speed !== null ? formatEstSpeed(quant.speed, trUi) : "—"}</span><span className="block whitespace-nowrap text-[11px] text-slate-500">{quant.phrase ?? fitLabel(quant, trUi)}</span></span>
+          <span className="min-w-0"><span className="block whitespace-nowrap text-[14px] font-medium tabular-nums text-slate-900 dark:text-slate-100">{formatStorageSize(quant.sizeBytes)}</span><span className="block truncate whitespace-nowrap text-[11px] text-slate-500">{sizeLabel ?? trUi("on disk")}</span></span>
         </span>
         {disclosure === "chevron"
           ? <CaretDownIcon aria-hidden="true" className={cn("size-4 shrink-0 text-slate-400 transition-transform", active && "rotate-180 text-blue-600 dark:text-blue-400")} />

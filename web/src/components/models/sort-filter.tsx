@@ -1,4 +1,4 @@
-import { useUiText } from "../../i18n/draft"
+import { useUiText, translateUi, sharedUiText, type UiTranslator } from "../../i18n/draft"
 import { useEffect, useRef, useState } from "react"
 import { ArrowsDownUpIcon, CheckIcon, FunnelSimpleIcon } from "@phosphor-icons/react"
 import {
@@ -31,19 +31,19 @@ export const EXPLORE_SORT_OPTIONS: readonly SortOption<ExploreModelSort>[] = [
 ]
 
 /** Short inline label describing an active non-default sort, or null for default order. */
-export const formatSortSummary = (sort: LocalModelSort): string | null => {
+export const formatSortSummary = (sort: LocalModelSort, trUi: UiTranslator = (source, params) => translateUi("en", source, params)): string | null => {
   switch (sort) {
     case "default": return null
-    case "speed": return "Fastest first"
-    case "size": return "Smallest first"
-    case "name": return "Name (A–Z)"
+    case "speed": return trUi("Fastest first")
+    case "size": return trUi("Smallest first")
+    case "name": return trUi("Name (A–Z)")
   }
 }
 
 /** Human-readable summary of active performance filters for inline captions and empty states. */
-export const describePerformanceFilter = (filter: ModelPerformanceFilter): string => {
+export const describePerformanceFilter = (filter: ModelPerformanceFilter, trUi: UiTranslator = (source, params) => translateUi("en", source, params)): string => {
   const parts: string[] = []
-  if (filter.fitsOnly) parts.push("Fits on this machine")
+  if (filter.fitsOnly) parts.push(trUi("Fits on this machine"))
   if (filter.minSpeed !== null) parts.push(`≥ ${filter.minSpeed} tok/s`)
   return parts.join(" · ")
 }
@@ -106,10 +106,10 @@ export function ModelSortMenu<T extends string>({
         variant={isCustom ? "secondary" : "ghost"}
         disabled={disabled}
         data-testid={testId}
-        aria-label={`${label}: ${selected.label}`}
+        aria-label={`${label}: ${sharedUiText(trUi)(selected.label)}`}
         aria-haspopup="menu"
         aria-expanded={!disabled && open}
-        title={`${label}: ${selected.label}`}
+        title={`${label}: ${sharedUiText(trUi)(selected.label)}`}
         onClick={() => setOpen(current => !current)}
         className="relative"
       >
@@ -138,8 +138,8 @@ export function ModelSortMenu<T extends string>({
                 className="flex w-full cursor-pointer items-center justify-between gap-2 rounded px-2 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-slate-800"
               >
                 <span className="min-w-0">
-                  <span className="block truncate">{option.label}</span>
-                  {option.hint && <span className="block text-[11px] text-slate-500">{option.hint}</span>}
+                  <span className="block truncate">{sharedUiText(trUi)(option.label)}</span>
+                  {option.hint && <span className="block text-[11px] text-slate-500">{sharedUiText(trUi)(option.hint)}</span>}
                 </span>
                 {active && <CheckIcon aria-hidden="true" className="size-3.5 shrink-0 text-blue-600 dark:text-blue-400" />}
               </button>
@@ -180,10 +180,10 @@ export function ExploreFilterMenu({
         variant={active ? "secondary" : "ghost"}
         disabled={disabled}
         data-testid={testId}
-        aria-label={activeCount > 0 ? `Filter (${activeCount} on)` : trUi("Filter")}
+        aria-label={activeCount > 0 ? trUi("Filter ({count} on)", { count: activeCount }) : trUi("Filter")}
         aria-haspopup="menu"
         aria-expanded={!disabled && open}
-        title={active ? `Filter: ${describePerformanceFilter(filter)}` : trUi("Filter")}
+        title={active ? trUi("Filter: {summary}", { summary: describePerformanceFilter(filter, trUi) }) : trUi("Filter")}
         onClick={() => setOpen(current => !current)}
         className="relative"
       >

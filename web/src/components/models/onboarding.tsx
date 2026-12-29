@@ -241,7 +241,7 @@ export function OnboardingSurface({
                 </div>
                 <div className="shrink-0 text-right tabular-nums">
                   <p className="text-[13px] font-medium">
-                    {pickedQuant.fits && pickedQuant.speed !== null ? formatEstSpeed(pickedQuant.speed) : fitLabel(pickedQuant)}
+                    {pickedQuant.fits && pickedQuant.speed !== null ? formatEstSpeed(pickedQuant.speed, trUi) : fitLabel(pickedQuant, trUi)}
                   </p>
                   <p className="text-xs text-slate-500">{pickedQuant.phrase ?? formatStorageSize(pickedQuant.sizeBytes)}</p>
                 </div>

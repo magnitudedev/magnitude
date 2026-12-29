@@ -1,4 +1,4 @@
-import { useUiText } from "../../i18n/draft"
+import { useUiText, type UiTranslator } from "../../i18n/draft"
 import { useState } from "react"
 import { Cause, Option } from "effect"
 import { Result, useAtomValue } from "@effect-atom/atom-react"
@@ -195,14 +195,14 @@ export function DrafterSection({ target, selection, onSelect }: { target: Drafte
 }
 
 /** What confirming a drafter choice for a model already here does, as its button says it. */
-const dialogAction = (model: LocalModel, selection: DrafterSelection, chosen: Option.Option<DrafterCandidate>) => {
+const dialogAction = (model: LocalModel, selection: DrafterSelection, chosen: Option.Option<DrafterCandidate>, trUi: UiTranslator) => {
   const attached = Option.map(model.drafter, drafter => referenceKey(drafter.reference))
   return Option.match(chosen, {
-    onNone: () => Option.isSome(attached) ? "Turn off drafter" : "Keep without a drafter",
+    onNone: () => Option.isSome(attached) ? trUi("Turn off drafter") : trUi("Keep without a drafter"),
     onSome: candidate => {
-      if (Option.contains(attached, referenceKey(candidate.reference)) && selection._tag !== "None") return "Keep this drafter"
+      if (Option.contains(attached, referenceKey(candidate.reference)) && selection._tag !== "None") return trUi("Keep this drafter")
       const download = drafterCandidateDownloadBytes(candidate)
-      return download > 0 ? `Download ${formatStorageSize(download)} and use` : "Use this drafter"
+      return download > 0 ? trUi("Download {size} and use", { size: formatStorageSize(download) }) : trUi("Use this drafter")
     },
   })
 }
@@ -218,12 +218,12 @@ export function DrafterDialog({ model, bits, onClose, onChoose }: {
   const turningOff = Option.isNone(chosen) && Option.isSome(model.drafter)
   return <Dialog open onOpenChange={open => { if (!open) onClose() }}>
     <DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-xl">
-      <DialogTitle className="font-heading text-base font-semibold">Drafter for {model.presentation.displayName}{bits > 0 && <span className="font-normal text-slate-500"> · {bits}-bit</span>}</DialogTitle>
+      <DialogTitle className="font-heading text-base font-semibold">{trUi("Drafter for {name}", { name: model.presentation.displayName })}{bits > 0 && <span className="font-normal text-slate-500"> · {bits}-bit</span>}</DialogTitle>
       <p className="-mt-2 text-[13px] text-slate-600 dark:text-slate-400">{trUi("A small model that drafts tokens ahead to speed up replies.")}</p>
       <DrafterPicker target={target} selection={selection} onSelect={setSelection} />
       <div className="flex justify-end gap-2">
         <Button variant="ghost" onClick={onClose}>{trUi("Cancel")}</Button>
-        <Button disabled={candidates === null} variant={turningOff ? "outline" : "default"} onClick={() => { onChoose(drafterChoice(selection, chosen)); onClose() }}>{dialogAction(model, selection, chosen)}</Button>
+        <Button disabled={candidates === null} variant={turningOff ? "outline" : "default"} onClick={() => { onChoose(drafterChoice(selection, chosen)); onClose() }}>{dialogAction(model, selection, chosen, trUi)}</Button>
       </div>
     </DialogContent>
   </Dialog>

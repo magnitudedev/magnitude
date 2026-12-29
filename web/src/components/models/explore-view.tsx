@@ -727,7 +727,7 @@ function MagnitudePicksSection({
               <span className="mt-4 block w-full space-y-2 tabular-nums">
                 <span className="flex min-h-5 items-center justify-between gap-2">
                   <span className="whitespace-nowrap text-xs font-semibold text-slate-900 dark:text-slate-100">
-                    {best.fits && best.speed !== null ? formatEstSpeed(best.speed) : fitLabel(best)}
+                    {best.fits && best.speed !== null ? formatEstSpeed(best.speed, trUi) : fitLabel(best, trUi)}
                   </span>
                   {drafterMethod && (
                     <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded bg-slate-100 px-1.5 py-0.5 text-[11px] font-medium text-slate-600 dark:bg-slate-800 dark:text-slate-300">
@@ -744,7 +744,7 @@ function MagnitudePicksSection({
                     <span className="my-1 block h-1.5 rounded-full bg-slate-100 dark:bg-slate-800" />
                   )}
                   <span className="mt-1 flex items-baseline justify-between gap-2 text-[11px]">
-                    <span className="truncate text-slate-500 dark:text-slate-400">{best.phrase ?? fitLabel(best)}</span>
+                    <span className="truncate text-slate-500 dark:text-slate-400">{best.phrase ?? fitLabel(best, trUi)}</span>
                     <span className="shrink-0 whitespace-nowrap font-medium text-slate-700 dark:text-slate-300">{formatStorageSize(best.sizeBytes)}</span>
                   </span>
                 </span>
@@ -1047,7 +1047,7 @@ export function ExploreView({
     ? <div className="space-y-2">{filteredPicks.map(({ model, note }) => card(model, note, false, true))}</div>
     : null
   const renderFilteredEmpty = (more: ExploreMore, itemLabel: string) => {
-    const summary = describePerformanceFilter(performanceFilter)
+    const summary = describePerformanceFilter(performanceFilter, trUi)
     return (
       <div className={cn(cardClass, "flex flex-col items-center gap-2.5 px-6 py-8 text-center")}>
         <p className="text-[13px] font-medium text-slate-800 dark:text-slate-200">
@@ -1097,8 +1097,8 @@ export function ExploreView({
   )
 
   const hasActiveFilter = isPerformanceFilterActive(performanceFilter)
-  const sortSummary = formatSortSummary(sort)
-  const filterSummary = describePerformanceFilter(performanceFilter)
+  const sortSummary = formatSortSummary(sort, trUi)
+  const filterSummary = describePerformanceFilter(performanceFilter, trUi)
   const filterScopeSuffix = `${performanceFilter.fitsOnly ? "1" : "0"}:${performanceFilter.minSpeed ?? "any"}`
 
   const activeFeed = results._tag === "Results"

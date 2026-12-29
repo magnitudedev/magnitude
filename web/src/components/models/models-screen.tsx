@@ -125,15 +125,15 @@ export function modelRowAction(
         </span>
       }
     }
-    return <Status busy={view.quant.measuring}>{fitLabel(view.quant)}</Status>
+    return <Status busy={view.quant.measuring}>{fitLabel(view.quant, trUi)}</Status>
   }
   if (loadPending) return <Status busy>{trUi("Loading…")}</Status>
   if (residency?._tag === "Failed" || view.failure !== null) {
     const label = view.failure?.label ?? (residency?._tag === "Failed" ? modelFailureLabel(residency.failure, sharedUiText(trUi)) : trUi("Couldn’t load"))
-    return <span className="flex items-center gap-2"><Status tone={view.failure?.severity === "info" ? "muted" : "failed"} title={view.failure?.summary}>{label}</Status>{view.quant.measuring ? <Status busy>{fitLabel(view.quant)}</Status> : load}</span>
+    return <span className="flex items-center gap-2"><Status tone={view.failure?.severity === "info" ? "muted" : "failed"} title={view.failure?.summary}>{label}</Status>{view.quant.measuring ? <Status busy>{fitLabel(view.quant, trUi)}</Status> : load}</span>
   }
   // Standing hardware measurements block engine loads with 409 prices_pending; keep Load out of reach until settled.
-  if (view.quant.measuring) return <Status busy>{fitLabel(view.quant)}</Status>
+  if (view.quant.measuring) return <Status busy>{fitLabel(view.quant, trUi)}</Status>
   return load
 }
 

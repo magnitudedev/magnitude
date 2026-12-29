@@ -29,7 +29,7 @@ export function OnboardingScreen() {
   const local = Result.isSuccess(models) ? models.value : null
   const found = (local?.models ?? []).filter((model) => Option.exists(model.origin, origin => origin._tag === "Found"))
   const owned = new Set((local?.models ?? []).filter(onThisComputer).map(model => String(model.modelId)))
-  const offered = recommendedForYourMachine(recommendations.offered, owned)
+  const offered = recommendedForYourMachine(recommendations.offered, owned, trUi)
   const observation = useServiceObservation()
   const retryService = useAtomSet(session.retryService)
   const service = Result.isSuccess(observation.service) ? observation.service.value : null
